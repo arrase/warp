@@ -1,5 +1,6 @@
 #pragma once
 
+#include "warpinfer/hash.hpp"
 #include "warpinfer/safetensors.hpp"
 
 #include <cstddef>
@@ -13,10 +14,6 @@
 #include <vector>
 
 namespace warpinfer {
-
-// SHA-256 helpers implemented with OpenSSL EVP (lowercase 64-char hex digest).
-[[nodiscard]] Result<std::string> sha256_hex(std::span<const std::byte> data);
-[[nodiscard]] Result<std::string> sha256_file(const std::filesystem::path& path);
 
 struct GoldenTensorEntry {
     std::string name;

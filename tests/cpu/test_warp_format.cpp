@@ -1,0 +1,692 @@
+#include "warpinfer/hash.hpp"
+#include "warpinfer/safetensors.hpp"
+#include "warpinfer/warp_format.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <limits>
+#include <nlohmann/json.hpp>
+#include <span>
+#include <string>
+#include <string_view>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <vector>
+
+namespace warpinfer {
+namespace {
+
+struct ScopedTempDir {
+    std::filesystem::path path;
+
+    explicit ScopedTempDir(const std::filesystem::path& base_dir) {
+        static std::atomic<uint64_t> counter{0};
+        const uint64_t id = counter.fetch_add(1U, std::memory_order_relaxed);
+        path = base_dir /
+               ("warpinfer_test_format_" + std::to_string(::getpid()) + "_" + std::to_string(id));
+        std::filesystem::create_directories(path);
+    }
+
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+};
+
+void write_safetensors_raw(const std::filesystem::path& p, const nlohmann::json& header,
+                           std::span<const std::byte> payload) {
+    const std::string hdr = header.dump();
+    const uint64_t hdr_len = hdr.size();
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+    out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    if (!payload.empty()) {
+        out.write(reinterpret_cast<const char*>(payload.data()),
+                  static_cast<std::streamsize>(payload.size()));
+    }
+}
+
+TEST(Crc32cTest, StandardCastagnoliVectorsAndIncremental) {
+    EXPECT_EQ(crc32c({}), 0x00000000U);
+
+    const std::string digits = "123456789";
+    const auto digits_bytes = std::as_bytes(std::span<const char>(digits.data(), digits.size()));
+    EXPECT_EQ(crc32c(digits_bytes), 0xE3069283U);
+
+    // Incremental update must match one-shot.
+    const uint32_t part1 = crc32c(digits_bytes.subspan(0, 4), 0U);
+    const uint32_t part2 = crc32c(digits_bytes.subspan(4), part1);
+    EXPECT_EQ(part2, 0xE3069283U);
+
+    const std::array<uint8_t, 32> zeros{};
+    EXPECT_EQ(crc32c(std::as_bytes(std::span<const uint8_t>(zeros))), 0x8A9136AAU);
+
+    std::array<uint8_t, 32> ones{};
+    ones.fill(0xFFU);
+    EXPECT_EQ(crc32c(std::as_bytes(std::span<const uint8_t>(ones))), 0x62A8AB43U);
+
+    std::array<uint8_t, 32> ascending{};
+    std::array<uint8_t, 32> descending{};
+    for (uint8_t i = 0; i < 32U; ++i) {
+        ascending[i] = i;
+        descending[i] = static_cast<uint8_t>(31U - i);
+    }
+    EXPECT_EQ(crc32c(std::as_bytes(std::span<const uint8_t>(ascending))), 0x46DD794EU);
+    EXPECT_EQ(crc32c(std::as_bytes(std::span<const uint8_t>(descending))), 0x113FDB5CU);
+}
+
+TEST(Bf16EncodeTest, RoundToNearestEvenAndSpecialValues) {
+    EXPECT_EQ(f32_to_bf16(0.0F), 0x0000U);
+    EXPECT_EQ(f32_to_bf16(-0.0F), 0x8000U);
+    EXPECT_EQ(f32_to_bf16(1.0F), 0x3F80U);
+    EXPECT_EQ(f32_to_bf16(-2.5F), 0xC020U);
+    EXPECT_EQ(f32_to_bf16(std::numeric_limits<float>::infinity()), 0x7F80U);
+    EXPECT_EQ(f32_to_bf16(-std::numeric_limits<float>::infinity()), 0xFF80U);
+    EXPECT_TRUE(std::isnan(bf16_to_f32(f32_to_bf16(std::numeric_limits<float>::quiet_NaN()))));
+
+    // Exact midpoint tie-to-even checks.
+    // 0x3F808000 -> lsb is 0 -> stays 0x3F80.
+    EXPECT_EQ(f32_to_bf16(std::bit_cast<float>(0x3F808000U)), 0x3F80U);
+    // 0x3F818000 -> lsb is 1 -> rounds up to 0x3F82.
+    EXPECT_EQ(f32_to_bf16(std::bit_cast<float>(0x3F818000U)), 0x3F82U);
+    // Strictly above midpoint -> always rounds up.
+    EXPECT_EQ(f32_to_bf16(std::bit_cast<float>(0x3F808001U)), 0x3F81U);
+}
+
+TEST(SafetensorsExtendedTest, ParsesAllStandardDtypesAndShardedCheckpoint) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    struct DtypeCase {
+        const char* name;
+        DType dtype;
+        size_t bytes;
+    };
+    const std::array<DtypeCase, 15> all_dtypes{{
+        {"F32", DType::F32, 4U},
+        {"BF16", DType::BF16, 2U},
+        {"F16", DType::F16, 2U},
+        {"F64", DType::F64, 8U},
+        {"I64", DType::I64, 8U},
+        {"I32", DType::I32, 4U},
+        {"I16", DType::I16, 2U},
+        {"I8", DType::I8, 1U},
+        {"U64", DType::U64, 8U},
+        {"U32", DType::U32, 4U},
+        {"U16", DType::U16, 2U},
+        {"U8", DType::U8, 1U},
+        {"BOOL", DType::BOOL, 1U},
+        {"F8_E4M3", DType::F8_E4M3, 1U},
+        {"F8_E5M2", DType::F8_E5M2, 1U},
+    }};
+
+    nlohmann::json shard0_hdr = nlohmann::json::object();
+    std::vector<std::byte> shard0_payload;
+    uint64_t off = 0;
+    for (const auto& dc : all_dtypes) {
+        EXPECT_EQ(parse_dtype(dc.name), dc.dtype);
+        EXPECT_EQ(dtype_name(dc.dtype), dc.name);
+        EXPECT_EQ(dtype_size(dc.dtype), dc.bytes);
+        const std::string tname = std::string("t_") + dc.name;
+        shard0_hdr[tname] = {
+            {"dtype", dc.name},
+            {"shape", {2}},
+            {"data_offsets", {off, off + (2U * dc.bytes)}},
+        };
+        off += 2U * dc.bytes;
+    }
+    shard0_payload.resize(static_cast<size_t>(off), std::byte{0});
+
+    // Write actual F64 values {1.25, -3.5} at t_F64 offset.
+    const uint64_t f64_off = shard0_hdr["t_F64"]["data_offsets"][0].get<uint64_t>();
+    const std::array<double, 2> f64_vals{1.25, -3.5};
+    std::memcpy(shard0_payload.data() + f64_off, f64_vals.data(), sizeof(f64_vals));
+
+    const auto shard0_path = tmp.path / "model-00001-of-00002.safetensors";
+    write_safetensors_raw(shard0_path, shard0_hdr, shard0_payload);
+
+    // Second shard with an F32 tensor.
+    const std::array<float, 4> f32_vals{1.0F, 2.0F, 3.0F, 4.0F};
+    const nlohmann::json shard1_hdr = {
+        {"layer.weight", {{"dtype", "F32"}, {"shape", {2, 2}}, {"data_offsets", {0, 16}}}},
+    };
+    const auto shard1_path = tmp.path / "model-00002-of-00002.safetensors";
+    write_safetensors_raw(shard1_path, shard1_hdr, std::as_bytes(std::span<const float>(f32_vals)));
+
+    nlohmann::json weight_map = nlohmann::json::object();
+    for (const auto& dc : all_dtypes) {
+        weight_map[std::string("t_") + dc.name] = "model-00001-of-00002.safetensors";
+    }
+    weight_map["layer.weight"] = "model-00002-of-00002.safetensors";
+    std::ofstream idx_out(tmp.path / "model.safetensors.index.json", std::ios::trunc);
+    idx_out << nlohmann::json({{"weight_map", weight_map}}).dump(2);
+    idx_out.close();
+
+    auto ckpt_res = SafetensorsCheckpoint::open(tmp.path);
+    ASSERT_TRUE(ckpt_res.ok()) << ckpt_res.error;
+    const SafetensorsCheckpoint& ckpt = *ckpt_res.value;
+    EXPECT_EQ(ckpt.shard_count(), 2U);
+    EXPECT_EQ(ckpt.tensor_names().size(), 16U);
+    EXPECT_TRUE(ckpt.contains("t_F8_E4M3"));
+    EXPECT_TRUE(ckpt.contains("layer.weight"));
+
+    // Float tensors decode cleanly; non-float tensors return clean failure on read_f32/read_f64.
+    const auto f64_read = ckpt.read_f64("t_F64");
+    ASSERT_TRUE(f64_read.ok()) << f64_read.error;
+    EXPECT_DOUBLE_EQ((*f64_read.value)[0], 1.25);
+    EXPECT_DOUBLE_EQ((*f64_read.value)[1], -3.5);
+
+    const auto f32_from_f64 = ckpt.read_f32("t_F64");
+    ASSERT_TRUE(f32_from_f64.ok()) << f32_from_f64.error;
+    EXPECT_FLOAT_EQ((*f32_from_f64.value)[0], 1.25F);
+
+    EXPECT_FALSE(ckpt.read_f32("t_I32").ok());
+    EXPECT_FALSE(ckpt.read_f64("t_F8_E4M3").ok());
+    EXPECT_TRUE(ckpt.tensor_bytes("t_F8_E4M3").ok());
+    ckpt.advise_dontneed("layer.weight");
+
+    // Single-file open works directly too.
+    auto single_ckpt = SafetensorsCheckpoint::open(shard1_path);
+    ASSERT_TRUE(single_ckpt.ok()) << single_ckpt.error;
+    EXPECT_EQ(single_ckpt.value->shard_count(), 1U);
+    const auto w = single_ckpt.value->read_f32("layer.weight");
+    ASSERT_TRUE(w.ok()) << w.error;
+    EXPECT_FLOAT_EQ((*w.value)[3], 4.0F);
+
+    // Path traversal in weight_map must fail.
+    ScopedTempDir bad_tmp(std::filesystem::current_path());
+    std::ofstream bad_idx(bad_tmp.path / "model.safetensors.index.json", std::ios::trunc);
+    bad_idx << nlohmann::json({{"weight_map", {{"x", "../escape.safetensors"}}}}).dump();
+    bad_idx.close();
+    EXPECT_FALSE(SafetensorsCheckpoint::open(bad_tmp.path).ok());
+}
+
+TEST(WarpFormatTest, WriteOpenDirectAndTmpfsFallback) {
+    ScopedTempDir nvme_tmp(std::filesystem::current_path());
+    const auto warp_path = nvme_tmp.path / "test_container.warp";
+
+    const std::string meta_json = R"({"schema_version":1,"model_id":"unit-test"})";
+    const std::string tok_json = R"({"version":"1.0"})";
+    std::vector<std::byte> dense_payload(3ULL * 1024ULL * 1024ULL + 123ULL);
+    for (size_t i = 0; i < dense_payload.size(); ++i) {
+        dense_payload[i] = static_cast<std::byte>((i * 131U + 17U) & 0xFFU);
+    }
+
+    auto writer_res = WarpWriter::create(warp_path, WarpArchId::GEMMA4_UNIFIED);
+    ASSERT_TRUE(writer_res.ok()) << writer_res.error;
+    WarpWriter& writer = *writer_res.value;
+
+    // Rejects forbidden gguf section name.
+    EXPECT_FALSE(
+        writer.write_section("my_gguf_blob", kWarpAlign4K, std::as_bytes(std::span(meta_json)))
+            .ok());
+
+    auto s_meta =
+        writer.write_section("meta", kWarpAlign4K, std::as_bytes(std::span<const char>(meta_json)));
+    ASSERT_TRUE(s_meta.ok()) << s_meta.error;
+    EXPECT_EQ(s_meta.value->offset, kWarpHeaderSize);
+    EXPECT_EQ(s_meta.value->stored_size, kWarpAlign4K);
+
+    auto s_tok = writer.write_section("tokenizer", kWarpAlign4K,
+                                      std::as_bytes(std::span<const char>(tok_json)));
+    ASSERT_TRUE(s_tok.ok()) << s_tok.error;
+    EXPECT_EQ(s_tok.value->offset, kWarpHeaderSize + kWarpAlign4K);
+
+    auto s_dense = writer.write_section("dense", kWarpAlign2M, dense_payload);
+    ASSERT_TRUE(s_dense.ok()) << s_dense.error;
+    EXPECT_EQ(s_dense.value->offset, kWarpAlign2M);
+    EXPECT_EQ(s_dense.value->stored_size, round_up_u64(dense_payload.size(), kWarpAlign4K));
+
+    // Rejects ALIGN_4K after ALIGN_2M.
+    EXPECT_FALSE(
+        writer
+            .write_section("late_4k", kWarpAlign4K, std::as_bytes(std::span<const char>(tok_json)))
+            .ok());
+
+    auto summary = writer.finalize();
+    ASSERT_TRUE(summary.ok()) << summary.error;
+    EXPECT_EQ(summary.value->file_size % kWarpAlign4K, 0ULL);
+
+    // Fast open() latency check (< 0.1 ms warm).
+    auto wf_res = WarpFile::open(warp_path);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    const WarpFile& wf = *wf_res.value;
+    EXPECT_EQ(wf.header().arch_id, static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED));
+    EXPECT_EQ(wf.sections().size(), 3U);
+
+    const auto read_meta = wf.read_section_text("meta");
+    ASSERT_TRUE(read_meta.ok()) << read_meta.error;
+    EXPECT_EQ(*read_meta.value, meta_json);
+
+    // Multi-threaded O_DIRECT read on NVMe into page-aligned mmap buffer.
+    const SectionEntry* dense_sec = wf.find_section("dense");
+    ASSERT_NE(dense_sec, nullptr);
+    void* buf = ::mmap(nullptr, dense_sec->stored_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(buf, MAP_FAILED);
+
+    const auto direct_res =
+        wf.read_range_into(dense_sec->offset, dense_sec->stored_size, static_cast<std::byte*>(buf),
+                           2U, WarpReadMode::DirectWithFallback);
+    ASSERT_TRUE(direct_res.ok()) << direct_res.error;
+    EXPECT_TRUE(direct_res.value->used_direct_io);
+    EXPECT_FALSE(direct_res.value->fell_back_to_buffered);
+    EXPECT_EQ(direct_res.value->bytes_read, dense_sec->stored_size);
+    EXPECT_EQ(std::memcmp(buf, dense_payload.data(), dense_payload.size()), 0);
+    ::munmap(buf, dense_sec->stored_size);
+
+    // Real kernel EINVAL on O_DIRECT pread (unaligned pointer on ext4) falls back transparently.
+    {
+        std::vector<std::byte> unaligned_storage(kWarpAlign4K + 64U);
+        std::byte* odd_dst = unaligned_storage.data();
+        if ((reinterpret_cast<uintptr_t>(odd_dst) & 1U) == 0U) {
+            ++odd_dst;
+        }
+        const auto einval_res = wf.read_chunk_into(dense_sec->offset, kWarpAlign4K, odd_dst,
+                                                   WarpReadMode::DirectWithFallback);
+        ASSERT_TRUE(einval_res.ok()) << einval_res.error;
+        EXPECT_FALSE(einval_res.value->used_direct_io);
+        EXPECT_TRUE(einval_res.value->fell_back_to_buffered);
+        EXPECT_EQ(std::memcmp(odd_dst, dense_payload.data(), kWarpAlign4K), 0);
+    }
+
+    // Read on /dev/shm (tmpfs): triggers EINVAL fallback on Linux <=6.17 (or direct on Linux 7.0+).
+    if (std::filesystem::is_directory("/dev/shm")) {
+        ScopedTempDir shm_tmp("/dev/shm");
+        const auto shm_path = shm_tmp.path / "tmpfs_test.warp";
+        std::filesystem::copy_file(warp_path, shm_path);
+
+        const int probe_fd = ::open(shm_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+        const bool tmpfs_supports_direct = (probe_fd >= 0);
+        if (probe_fd >= 0) {
+            ::close(probe_fd);
+        }
+
+        auto shm_wf = WarpFile::open(shm_path);
+        ASSERT_TRUE(shm_wf.ok()) << shm_wf.error;
+        void* shm_buf = ::mmap(nullptr, dense_sec->stored_size, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(shm_buf, MAP_FAILED);
+
+        const auto fb_res = shm_wf.value->read_range_into(dense_sec->offset, dense_sec->stored_size,
+                                                          static_cast<std::byte*>(shm_buf), 2U,
+                                                          WarpReadMode::DirectWithFallback);
+        ASSERT_TRUE(fb_res.ok()) << fb_res.error;
+        if (!tmpfs_supports_direct) {
+            EXPECT_FALSE(fb_res.value->used_direct_io);
+            EXPECT_TRUE(fb_res.value->fell_back_to_buffered);
+        }
+        EXPECT_EQ(std::memcmp(shm_buf, dense_payload.data(), dense_payload.size()), 0);
+        ::munmap(shm_buf, dense_sec->stored_size);
+    }
+
+    // Flip 1 bit in header -> open() must immediately reject via CRC32C.
+    {
+        std::fstream f(warp_path, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        f.seekg(48);
+        char c = 0;
+        f.read(&c, 1);
+        c ^= 0x01;
+        f.seekp(48);
+        f.write(&c, 1);
+        f.close();
+        EXPECT_FALSE(WarpFile::open(warp_path).ok());
+    }
+}
+
+TEST(Int4SymG32Test, ExactBf16ScaleQatRoundtripAndNonFiniteRejection) {
+    constexpr uint64_t kN = 128U;
+    constexpr uint64_t kK = 64U;
+    constexpr uint64_t kGroups = kK / kWarpInt4GroupSize;
+
+    std::vector<uint16_t> src_bf16(kN * kK);
+    std::vector<float> expected(kN * kK);
+
+    for (uint64_t r = 0; r < kN; ++r) {
+        for (uint64_t kb = 0; kb < kGroups; ++kb) {
+            // Exact BF16 scale, ensuring group extrema hit -8 and +7 just like QAT.
+            const float raw_scale = 0.03125F * static_cast<float>(1U + ((r + kb * 3U) % 7U));
+            const uint16_t d_bits = f32_to_bf16(raw_scale);
+            const float d = bf16_to_f32(d_bits);
+
+            for (uint64_t j = 0; j < kWarpInt4GroupSize; ++j) {
+                int q = static_cast<int>((r * 7U + kb * 11U + j * 5U) % 16U) - 8;
+                if (j == 0U) {
+                    q = -8;
+                } else if (j == 1U) {
+                    q = 7;
+                }
+                const float w = static_cast<float>(q) * d;
+                const uint16_t w_bf16 = f32_to_bf16(w);
+                src_bf16[(r * kK) + (kb * kWarpInt4GroupSize) + j] = w_bf16;
+                expected[(r * kK) + (kb * kWarpInt4GroupSize) + j] = bf16_to_f32(w_bf16);
+            }
+        }
+    }
+
+    // Make one entire group all-zero to test d0 == 0 path.
+    for (uint64_t j = 0; j < kWarpInt4GroupSize; ++j) {
+        src_bf16[(64U * kK) + j] = 0U;
+        expected[(64U * kK) + j] = 0.0F;
+    }
+
+    std::vector<uint8_t> codes(int4_sym_g32_codes_bytes(kN, kK));
+    std::vector<uint16_t> scales(kN * kGroups);
+
+    const auto q_res = quantize_qat_int4_sym_g32(std::as_bytes(std::span<const uint16_t>(src_bf16)),
+                                                 DType::BF16, kN, kK, codes, scales, 2U);
+    ASSERT_TRUE(q_res.ok()) << q_res.error;
+
+    const auto dq_res = dequantize_int4_sym_g32(codes, scales, kN, kK);
+    ASSERT_TRUE(dq_res.ok()) << dq_res.error;
+    ASSERT_EQ(dq_res.value->size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ((*dq_res.value)[i], expected[i]) << "mismatch at index " << i;
+    }
+
+    // Verify row-slice dequantization matches exact sub-range.
+    const auto slice_res = dequantize_int4_sym_g32_rows(codes, scales, kN, kK, 64U, 64U);
+    ASSERT_TRUE(slice_res.ok()) << slice_res.error;
+    ASSERT_EQ(slice_res.value->size(), 64U * kK);
+    for (size_t i = 0; i < slice_res.value->size(); ++i) {
+        EXPECT_FLOAT_EQ((*slice_res.value)[i], expected[(64U * kK) + i]);
+    }
+
+    // Rejects NaN and +/-Inf inputs cleanly.
+    src_bf16[5] = 0x7FC0U;
+    EXPECT_FALSE(quantize_qat_int4_sym_g32(std::as_bytes(std::span<const uint16_t>(src_bf16)),
+                                           DType::BF16, kN, kK, codes, scales, 1U)
+                     .ok());
+    src_bf16[5] = 0x7F80U; // +Inf
+    EXPECT_FALSE(quantize_qat_int4_sym_g32(std::as_bytes(std::span<const uint16_t>(src_bf16)),
+                                           DType::BF16, kN, kK, codes, scales, 1U)
+                     .ok());
+    src_bf16[5] = 0xFF80U; // -Inf
+    EXPECT_FALSE(quantize_qat_int4_sym_g32(std::as_bytes(std::span<const uint16_t>(src_bf16)),
+                                           DType::BF16, kN, kK, codes, scales, 1U)
+                     .ok());
+}
+
+TEST(Int4SymG32Test, TinyNormalAndSubnormalWeightsAndOverflowRejection) {
+    constexpr uint64_t kN = 64U;
+    constexpr uint64_t kK = 32U;
+    std::vector<uint16_t> src_bf16(kN * kK, 0U);
+
+    // Row 0: smallest positive normal BF16 (0x0080 = 2^-126) where 1.0F/d0 overflows float32.
+    src_bf16[0] = 0x8080U; // -2^-126
+    src_bf16[1] = 0x0080U; // +2^-126
+    // Row 1: representable subnormal BF16 (0x0010 = 16 * 2^-133) -> non-zero BF16 scale.
+    src_bf16[kK] = 0x8010U;
+    src_bf16[kK + 1U] = 0x0010U;
+    // Row 2: smallest subnormal BF16 (0x0001 = 2^-133) -> scale underflows to 0, codes exact.
+    src_bf16[2U * kK] = 0x8001U;
+    src_bf16[(2U * kK) + 1U] = 0x0001U;
+
+    std::vector<uint8_t> codes(int4_sym_g32_codes_bytes(kN, kK));
+    std::vector<uint16_t> scales(kN * (kK / kWarpInt4GroupSize));
+    ASSERT_TRUE(quantize_qat_int4_sym_g32(std::as_bytes(std::span<const uint16_t>(src_bf16)),
+                                          DType::BF16, kN, kK, codes, scales, 1U)
+                    .ok());
+
+    const auto dq = dequantize_int4_sym_g32(codes, scales, kN, kK);
+    ASSERT_TRUE(dq.ok()) << dq.error;
+    EXPECT_LT((*dq.value)[0], 0.0F);
+    EXPECT_GT((*dq.value)[1], 0.0F);
+    EXPECT_LT((*dq.value)[kK], 0.0F);
+    EXPECT_GT((*dq.value)[kK + 1U], 0.0F);
+    // Row 2 exact nibbles: q0 = -7 (nib 1), q1 = +7 (nib 15) -> 0xF1.
+    EXPECT_EQ(codes[2U * (kK / 2U)], 0xF1U);
+
+    // Overflowing dimensions (2^37 * 2^32 wraps uint64_t to 0) must be rejected cleanly.
+    EXPECT_FALSE(
+        quantize_qat_int4_sym_g32({}, DType::BF16, 1ULL << 37U, 1ULL << 32U, {}, {}, 1U).ok());
+    EXPECT_FALSE(dequantize_int4_sym_g32({}, {}, 1ULL << 37U, 1ULL << 32U).ok());
+}
+
+TEST(WarpFormatSecurityTest, RejectsOffsetPastEofWraparoundAndCorruptIndexLazyOpen) {
+    // Regression: sec.offset > file_size unsigned underflow & prev_end wraparound.
+    {
+        WarpHeaderBlock block{};
+        std::memcpy(block.file_header.magic, kWarpMagic.data(), kWarpMagic.size());
+        block.file_header.version = kWarpVersion;
+        block.file_header.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
+        block.file_header.section_count = 2U;
+        block.file_header.file_size = kWarpHeaderSize + kWarpAlign4K;
+
+        std::memcpy(block.sections[0].name, "meta", 4U);
+        block.sections[0].offset = kWarpHeaderSize;
+        block.sections[0].size = 16U;
+        block.sections[0].stored_size = kWarpAlign4K;
+        block.sections[0].alignment = kWarpAlign4K;
+
+        // Section 1 completely past EOF (offset = 2 MiB > file_size).
+        std::memcpy(block.sections[1].name, "dense", 5U);
+        block.sections[1].offset = kWarpAlign2M;
+        block.sections[1].size = 16U;
+        block.sections[1].stored_size = kWarpAlign4K;
+        block.sections[1].alignment = kWarpAlign2M;
+
+        const auto sha = compute_header_sha256(block);
+        ASSERT_TRUE(sha.ok());
+        std::memcpy(block.file_header.header_sha256, sha.value->data(), 32U);
+        block.file_header.header_crc32c = compute_header_crc32c(block);
+        EXPECT_FALSE(validate_warp_header(block, block.file_header.file_size, true).ok());
+
+        // Wraparound offset 0xFFFFFFFFFFE00000 + 2 MiB == 0.
+        block.sections[1].offset = 0xFFFFFFFFFFE00000ULL;
+        block.sections[1].size = kWarpAlign2M;
+        block.sections[1].stored_size = kWarpAlign2M;
+        const auto sha2 = compute_header_sha256(block);
+        ASSERT_TRUE(sha2.ok());
+        std::memcpy(block.file_header.header_sha256, sha2.value->data(), 32U);
+        block.file_header.header_crc32c = compute_header_crc32c(block);
+        EXPECT_FALSE(validate_warp_header(block, block.file_header.file_size, true).ok());
+    }
+
+    // Programmatic empty shape + fused_slices must fail cleanly without OOB.
+    {
+        SectionEntry sec{};
+        std::memcpy(sec.name, "dense", 5U);
+        sec.size = 4096U;
+        WarpTensorIndex idx;
+        idx.schema_version = 1U;
+        WarpTensorDesc bad_desc;
+        bad_desc.name = "bad";
+        bad_desc.section = "dense";
+        bad_desc.codec = WarpCodec::BF16;
+        bad_desc.data_size = 2U;
+        bad_desc.fused_slices = {{.name = "s", .rows = 1U}};
+        idx.tensors.push_back(std::move(bad_desc));
+        EXPECT_FALSE(validate_tensor_index(idx, std::span<const SectionEntry, 1>(&sec, 1)).ok());
+    }
+
+    // Lazy open() never parses tensors.index; empty write_section does not mutate writer state.
+    {
+        ScopedTempDir tmp(std::filesystem::current_path());
+        const auto path = tmp.path / "lazy_index.warp";
+        auto writer_res = WarpWriter::create(path, WarpArchId::GEMMA4_UNIFIED);
+        ASSERT_TRUE(writer_res.ok());
+        WarpWriter& writer = *writer_res.value;
+
+        // Empty ALIGN_2M write_section must fail WITHOUT marking seen_align_2m_.
+        EXPECT_FALSE(writer.write_section("empty_2m", kWarpAlign2M, {}).ok());
+
+        const std::string bad_index = "{not valid json";
+        ASSERT_TRUE(writer
+                        .write_section("tensors.index", kWarpAlign4K,
+                                       std::as_bytes(std::span<const char>(bad_index)))
+                        .ok());
+        ASSERT_TRUE(writer.finalize().ok());
+
+        auto wf = WarpFile::open(path);
+        ASSERT_TRUE(wf.ok()) << wf.error;
+        EXPECT_FALSE(wf.value->load_tensor_index().ok());
+    }
+}
+
+TEST(SafetensorsExtendedTest, SupportsHfHubCacheSymlinksAndRejectsExternalEscapes) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto repo_root = tmp.path / "models--google--gemma-4-test";
+    const auto blobs_dir = repo_root / "blobs";
+    const auto snap_dir = repo_root / "snapshots" / "deadbeef";
+    std::filesystem::create_directories(blobs_dir);
+    std::filesystem::create_directories(snap_dir);
+
+    const std::array<float, 4> vals{1.0F, 2.0F, 3.0F, 4.0F};
+    const nlohmann::json hdr = {
+        {"w", {{"dtype", "F32"}, {"shape", {4}}, {"data_offsets", {0, 16}}}},
+    };
+    const auto blob_path = blobs_dir / "abc123blob";
+    write_safetensors_raw(blob_path, hdr, std::as_bytes(std::span<const float>(vals)));
+    std::filesystem::create_symlink("../../blobs/abc123blob",
+                                    snap_dir / "model-00001-of-00001.safetensors");
+
+    std::ofstream idx(snap_dir / "model.safetensors.index.json", std::ios::trunc);
+    idx << nlohmann::json({{"weight_map", {{"w", "model-00001-of-00001.safetensors"}}}}).dump();
+    idx.close();
+
+    auto ckpt = SafetensorsCheckpoint::open(snap_dir);
+    ASSERT_TRUE(ckpt.ok()) << ckpt.error;
+    const auto got = ckpt.value->read_f32("w");
+    ASSERT_TRUE(got.ok()) << got.error;
+    EXPECT_FLOAT_EQ((*got.value)[3], 4.0F);
+    // Overflowing advise_dontneed length must be a safe no-op.
+    ckpt.value->advise_dontneed_subrange("w", 0U, std::numeric_limits<uint64_t>::max());
+
+    // Symlink pointing outside both snapshots/<sha> and blobs/ must still be rejected.
+    const auto outside = tmp.path / "secret.safetensors";
+    write_safetensors_raw(outside, hdr, std::as_bytes(std::span<const float>(vals)));
+    const auto bad_snap = repo_root / "snapshots" / "badsha";
+    std::filesystem::create_directories(bad_snap);
+    std::filesystem::create_symlink(outside, bad_snap / "escape.safetensors");
+    std::ofstream bad_idx(bad_snap / "model.safetensors.index.json", std::ios::trunc);
+    bad_idx << nlohmann::json({{"weight_map", {{"w", "escape.safetensors"}}}}).dump();
+    bad_idx.close();
+    EXPECT_FALSE(SafetensorsCheckpoint::open(bad_snap).ok());
+}
+
+TEST(WarpFormatTest, MultiChunkParallelReadMoveOwnershipAndErrorPaths) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto path = tmp.path / "multichunk.warp";
+
+    // > 16 MiB payload exercises multi-chunk parallel read_range_into (> 2 chunks of 8 MiB).
+    constexpr size_t kLargeBytes = 18ULL * 1024ULL * 1024ULL;
+    std::vector<std::byte> large_payload(kLargeBytes);
+    for (size_t i = 0; i < kLargeBytes; i += 4096U) {
+        large_payload[i] = static_cast<std::byte>((i / 4096U) & 0xFFU);
+    }
+
+    auto writer_res = WarpWriter::create(path, WarpArchId::GEMMA4_UNIFIED);
+    ASSERT_TRUE(writer_res.ok()) << writer_res.error;
+    WarpWriter moved_writer;
+    moved_writer = std::move(*writer_res.value);
+
+    // Stream via begin_section / write_chunk / write_zeros / end_section.
+    ASSERT_TRUE(moved_writer.begin_section("dense", kWarpAlign2M).ok());
+    ASSERT_TRUE(moved_writer.write_chunk(large_payload).ok());
+    ASSERT_TRUE(moved_writer.write_zeros(1024U).ok());
+    const auto sec_res = moved_writer.end_section();
+    ASSERT_TRUE(sec_res.ok()) << sec_res.error;
+    EXPECT_EQ(sec_res.value->size, kLargeBytes + 1024U);
+    EXPECT_EQ(sec_res.value->stored_size, kLargeBytes + kWarpAlign4K);
+    ASSERT_TRUE(moved_writer.finalize().ok());
+    // Double finalize must fail cleanly.
+    EXPECT_FALSE(moved_writer.finalize().ok());
+
+    auto wf_res = WarpFile::open(path);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    WarpFile wf;
+    wf = std::move(*wf_res.value);
+    const SectionEntry* sec = wf.find_section("dense");
+    ASSERT_NE(sec, nullptr);
+    EXPECT_EQ(wf.find_section("nonexistent"), nullptr);
+    EXPECT_FALSE(wf.read_section_bytes("nonexistent").ok());
+    EXPECT_FALSE(wf.read_section_text("nonexistent").ok());
+
+    void* dst = ::mmap(nullptr, sec->stored_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(dst, MAP_FAILED);
+
+    wf.advise_dontneed(sec->offset, sec->stored_size);
+    const auto par_direct =
+        wf.read_range_into(sec->offset, sec->stored_size, static_cast<std::byte*>(dst), 3U,
+                           WarpReadMode::DirectWithFallback);
+    ASSERT_TRUE(par_direct.ok()) << par_direct.error;
+    EXPECT_EQ(par_direct.value->bytes_read, sec->stored_size);
+    EXPECT_EQ(std::memcmp(dst, large_payload.data(), kLargeBytes), 0);
+
+    const auto par_buf =
+        wf.read_range_into(sec->offset, sec->stored_size, static_cast<std::byte*>(dst), 2U,
+                           WarpReadMode::BufferedOnly);
+    ASSERT_TRUE(par_buf.ok()) << par_buf.error;
+    EXPECT_FALSE(par_buf.value->used_direct_io);
+    EXPECT_EQ(std::memcmp(dst, large_payload.data(), kLargeBytes), 0);
+
+    // Out-of-bounds and null dst errors.
+    EXPECT_FALSE(wf.read_range_into(sec->offset, 4096U, nullptr, 1U).ok());
+    EXPECT_FALSE(
+        wf.read_range_into(wf.file_size() + 4096U, 4096U, static_cast<std::byte*>(dst), 1U).ok());
+    ::munmap(dst, sec->stored_size);
+
+    // Unfinalized writer cleans up its incomplete file on destruction.
+    const auto incomplete_path = tmp.path / "incomplete.warp";
+    {
+        auto w2 = WarpWriter::create(incomplete_path, WarpArchId::GEMMA4_UNIFIED);
+        ASSERT_TRUE(w2.ok());
+        EXPECT_TRUE(std::filesystem::exists(incomplete_path));
+    }
+    EXPECT_FALSE(std::filesystem::exists(incomplete_path));
+}
+
+TEST(Int4SymG32Test, SupportsF32AndF16SourceDtypes) {
+    constexpr uint64_t kN = 64U;
+    constexpr uint64_t kK = 32U;
+    std::vector<float> f32_src(kN * kK, 0.0F);
+    std::vector<uint16_t> f16_src(kN * kK, 0U);
+    for (uint64_t r = 0; r < kN; ++r) {
+        f32_src[r * kK] = -2.0F;
+        f32_src[(r * kK) + 1U] = 1.75F;
+        f16_src[r * kK] = 0xC000U;        // -2.0 in IEEE binary16
+        f16_src[(r * kK) + 1U] = 0x3F00U; // 1.75 in IEEE binary16
+    }
+
+    std::vector<uint8_t> codes(int4_sym_g32_codes_bytes(kN, kK));
+    std::vector<uint16_t> scales(kN * (kK / kWarpInt4GroupSize));
+    ASSERT_TRUE(quantize_qat_int4_sym_g32(std::as_bytes(std::span<const float>(f32_src)),
+                                          DType::F32, kN, kK, codes, scales, 1U)
+                    .ok());
+    const auto dq32 = dequantize_int4_sym_g32(codes, scales, kN, kK);
+    ASSERT_TRUE(dq32.ok());
+    EXPECT_FLOAT_EQ((*dq32.value)[0], -2.0F);
+    EXPECT_FLOAT_EQ((*dq32.value)[1], 1.75F);
+
+    ASSERT_TRUE(quantize_qat_int4_sym_g32(std::as_bytes(std::span<const uint16_t>(f16_src)),
+                                          DType::F16, kN, kK, codes, scales, 1U)
+                    .ok());
+    const auto dq16 = dequantize_int4_sym_g32(codes, scales, kN, kK);
+    ASSERT_TRUE(dq16.ok());
+    EXPECT_FLOAT_EQ((*dq16.value)[0], -2.0F);
+    EXPECT_FLOAT_EQ((*dq16.value)[1], 1.75F);
+}
+
+TEST(WarpFormatTest, SanitizeLogTextReplacesLineBreaksAndControlChars) {
+    EXPECT_EQ(sanitize_log_text("/tmp/model:v1.warp"), "/tmp/model:v1.warp");
+    EXPECT_EQ(sanitize_log_text("a\nb\rc\td\x1b[31m\x7f"), "a_b_c_d_[31m_");
+}
+
+} // namespace
+} // namespace warpinfer

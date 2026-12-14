@@ -357,5 +357,97 @@ TEST(BenchCliTest, RejectsInvalidOrMissingFlags) {
     EXPECT_FALSE(parse_bench_cli_args(low_iters).ok());
 }
 
+TEST(BenchCliTest, ParsesL1IoSuiteFlagsAndNormalizesLevel) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("--level"), std::string_view::npos);
+    EXPECT_NE(usage.find("--suite"), std::string_view::npos);
+    EXPECT_NE(usage.find("--file"), std::string_view::npos);
+    EXPECT_NE(usage.find("--io-mib"), std::string_view::npos);
+    EXPECT_NE(usage.find("--threads"), std::string_view::npos);
+
+    const std::vector<std::string_view> default_io_args{
+        "--level", "l1", "--suite", "io", "--file", "/tmp/model.warp",
+    };
+    const auto default_res = parse_bench_cli_args(default_io_args);
+    ASSERT_TRUE(default_res.ok());
+    EXPECT_FALSE(default_res.options.show_help);
+    EXPECT_FALSE(default_res.options.self_test);
+    EXPECT_EQ(default_res.options.level, "l1");
+    EXPECT_EQ(default_res.options.suite, "io");
+    EXPECT_EQ(default_res.options.file_path, "/tmp/model.warp");
+    EXPECT_EQ(default_res.options.io_mib, 512);
+    EXPECT_EQ(default_res.options.threads, 0);
+    EXPECT_EQ(default_res.options.warmup, 10);
+    EXPECT_EQ(default_res.options.iters, 50);
+
+    const std::vector<std::string_view> upper_level_args{
+        "--level", "L1", "--suite", "io", "--file", "/tmp/model.warp",
+    };
+    const auto upper_res = parse_bench_cli_args(upper_level_args);
+    ASSERT_TRUE(upper_res.ok());
+    EXPECT_EQ(upper_res.options.level, "l1");
+
+    const std::vector<std::string_view> full_io_args{
+        "--level",  "l1", "--suite",   "io", "--file",   "/tmp/model.warp",
+        "--io-mib", "0",  "--threads", "4",  "--output", "/tmp/io.json",
+        "--warmup", "2",  "--iters",   "35",
+    };
+    const auto full_res = parse_bench_cli_args(full_io_args);
+    ASSERT_TRUE(full_res.ok());
+    EXPECT_FALSE(full_res.options.self_test);
+    EXPECT_EQ(full_res.options.level, "l1");
+    EXPECT_EQ(full_res.options.suite, "io");
+    EXPECT_EQ(full_res.options.file_path, "/tmp/model.warp");
+    EXPECT_EQ(full_res.options.io_mib, 0);
+    EXPECT_EQ(full_res.options.threads, 4);
+    EXPECT_EQ(full_res.options.output_path, "/tmp/io.json");
+    EXPECT_EQ(full_res.options.warmup, 2);
+    EXPECT_EQ(full_res.options.iters, 35);
+}
+
+TEST(BenchCliTest, RejectsInvalidL1IoSuiteCombinations) {
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"--level", "l1", "--suite", "io"},
+        {"--level", "l1", "--suite", "io", "--file", ""},
+        {"--level", "l1", "--suite", "io", "--file"},
+        {"--level", "l1", "--file", "/tmp/a.warp"},
+        {"--suite", "io", "--file", "/tmp/a.warp"},
+        {"--file", "/tmp/a.warp"},
+        {"--level", "l2", "--suite", "io", "--file", "/tmp/a.warp"},
+        {"--level", "", "--suite", "io", "--file", "/tmp/a.warp"},
+        {"--level", "l1", "--suite", "gemm", "--file", "/tmp/a.warp"},
+        {"--level", "l1", "--suite", "", "--file", "/tmp/a.warp"},
+        {"--self-test", "--level", "l1"},
+        {"--self-test", "--suite", "io"},
+        {"--self-test", "--file", "/tmp/a.warp"},
+        {"--self-test", "--level", "l1", "--suite", "io", "--file", "/tmp/a.warp"},
+        {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--io-mib", "-1"},
+        {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--io-mib", "abc"},
+        {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--io-mib"},
+        {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--threads", "-1"},
+        {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--threads", "xyz"},
+        {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--threads"},
+        {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--warmup", "0"},
+        {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--iters", "29"},
+    };
+
+    for (const auto& args : invalid_cases) {
+        const auto res = parse_bench_cli_args(args);
+        EXPECT_FALSE(res.ok());
+        EXPECT_FALSE(res.error.empty());
+    }
+}
+
+TEST(MetaModelIdTest, ExtractsStringModelIdOrReturnsNullopt) {
+    EXPECT_EQ(extract_meta_model_id(R"({"schema_version":1,"model_id":"gemma4:12b-it-qat"})"),
+              std::optional<std::string>("gemma4:12b-it-qat"));
+    EXPECT_EQ(extract_meta_model_id(R"({"schema_version":1})"), std::nullopt);
+    EXPECT_EQ(extract_meta_model_id(R"({"model_id":""})"), std::nullopt);
+    EXPECT_EQ(extract_meta_model_id(R"({"model_id":123})"), std::nullopt);
+    EXPECT_EQ(extract_meta_model_id(R"({"model_id":null})"), std::nullopt);
+    EXPECT_EQ(extract_meta_model_id("not json"), std::nullopt);
+    EXPECT_EQ(extract_meta_model_id("[]"), std::nullopt);
+}
+
 } // namespace
 } // namespace warpinfer

@@ -1,0 +1,182 @@
+#pragma once
+
+#include "warpinfer/safetensors.hpp"
+#include "warpinfer/warp_format.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace warpinfer {
+
+enum class HostRegisterMode : uint8_t {
+    Portable,       // cudaHostRegisterPortable (DMA-only host arena)
+    PortableMapped, // cudaHostRegisterPortable | cudaHostRegisterMapped + cudaHostGetDevicePointer
+};
+
+enum class RegisterOrder : uint8_t {
+    PostRead, // Optimal default: O_DIRECT/pread first, then cudaHostRegister
+    PreRead,  // Benchmark comparison: cudaHostRegister first, then O_DIRECT/pread
+};
+
+struct PinnedLoadOptions {
+    size_t num_threads = 0; // 0 = auto
+    HostRegisterMode register_mode = HostRegisterMode::Portable;
+    RegisterOrder register_order = RegisterOrder::PostRead;
+    WarpReadMode read_mode = WarpReadMode::DirectWithFallback;
+};
+
+// Move-only RAII 2 MiB-aligned anonymous mmap arena registered with CUDA.
+class PinnedWarpArena {
+  public:
+    PinnedWarpArena() = default;
+    ~PinnedWarpArena();
+
+    PinnedWarpArena(const PinnedWarpArena&) = delete;
+    PinnedWarpArena& operator=(const PinnedWarpArena&) = delete;
+    PinnedWarpArena(PinnedWarpArena&& other) noexcept;
+    PinnedWarpArena& operator=(PinnedWarpArena&& other) noexcept;
+
+    [[nodiscard]] static Result<PinnedWarpArena> allocate_unregistered(size_t logical_size);
+    [[nodiscard]] Result<bool> register_with_cuda(HostRegisterMode mode);
+
+    [[nodiscard]] std::byte* data() noexcept { return ptr_; }
+    [[nodiscard]] const std::byte* data() const noexcept { return ptr_; }
+    [[nodiscard]] size_t size() const noexcept { return logical_size_; }
+    [[nodiscard]] size_t mapped_size() const noexcept { return mapped_size_; }
+    [[nodiscard]] void* device_ptr() const noexcept { return device_ptr_; }
+    [[nodiscard]] bool is_registered() const noexcept { return registered_; }
+    [[nodiscard]] const WarpReadStats& read_stats() const noexcept { return read_stats_; }
+
+    void set_read_stats(const WarpReadStats& stats) noexcept { read_stats_ = stats; }
+
+  private:
+    void reset() noexcept;
+
+    std::byte* ptr_ = nullptr;
+    size_t logical_size_ = 0;
+    size_t mapped_size_ = 0;
+    void* device_ptr_ = nullptr;
+    bool registered_ = false;
+    WarpReadStats read_stats_{};
+};
+
+// Loads .warp ranges/sections into 2 MiB-aligned Pinned Host RAM (read-first + cudaHostRegister).
+class PinnedWarpLoader {
+  public:
+    [[nodiscard]] static Result<PinnedWarpArena> load_range(const WarpFile& file,
+                                                            uint64_t file_offset,
+                                                            uint64_t logical_bytes,
+                                                            const PinnedLoadOptions& opts = {});
+
+    [[nodiscard]] static Result<PinnedWarpArena> load_section(const WarpFile& file,
+                                                              std::string_view section_name,
+                                                              const PinnedLoadOptions& opts = {});
+};
+
+struct VramStreamOptions {
+    size_t num_threads = 0;                        // 0 = auto (bounded 1..8)
+    size_t slot_bytes = 16ULL * 1024ULL * 1024ULL; // Per-slot staging size (16-32 MiB typical)
+    WarpReadMode read_mode = WarpReadMode::DirectWithFallback;
+};
+
+// Streams .warp ranges/sections directly from O_DIRECT/pread into GPU VRAM using
+// double-buffered pinned host staging slots overlapped with per-worker cudaMemcpyAsync.
+class WarpVramStreamer {
+  public:
+    [[nodiscard]] static Result<WarpReadStats>
+    stream_range(const WarpFile& file, uint64_t file_offset, uint64_t copy_bytes,
+                 uint64_t aligned_read_bytes, void* dst_vram, size_t dst_capacity,
+                 const VramStreamOptions& opts = {});
+
+    [[nodiscard]] static Result<WarpReadStats> stream_section(const WarpFile& file,
+                                                              std::string_view section_name,
+                                                              void* dst_vram, size_t dst_capacity,
+                                                              const VramStreamOptions& opts = {});
+};
+
+// Move-only RAII contiguous GPU VRAM arena (cudaMalloc / cudaFree).
+class CudaDeviceArena {
+  public:
+    CudaDeviceArena() = default;
+    ~CudaDeviceArena();
+
+    CudaDeviceArena(const CudaDeviceArena&) = delete;
+    CudaDeviceArena& operator=(const CudaDeviceArena&) = delete;
+    CudaDeviceArena(CudaDeviceArena&& other) noexcept;
+    CudaDeviceArena& operator=(CudaDeviceArena&& other) noexcept;
+
+    [[nodiscard]] static Result<CudaDeviceArena> allocate(size_t bytes);
+
+    [[nodiscard]] void* data() noexcept { return ptr_; }
+    [[nodiscard]] const void* data() const noexcept { return ptr_; }
+    [[nodiscard]] size_t size() const noexcept { return size_; }
+
+  private:
+    void reset() noexcept;
+
+    void* ptr_ = nullptr;
+    size_t size_ = 0;
+};
+
+enum class TensorPlacement : uint8_t {
+    Skip,
+    Vram,
+    PinnedHostPortable,
+    PinnedHostMapped,
+};
+
+using TensorPlacementFn = std::function<TensorPlacement(const TensorInfo&)>;
+
+struct SafetensorsStagingOptions {
+    size_t staging_slot_bytes = 16ULL * 1024ULL * 1024ULL;
+    bool advise_dontneed = true;
+};
+
+struct StagedTensorView {
+    std::string name;
+    DType dtype = DType::BF16;
+    std::vector<uint64_t> shape;
+    uint64_t nbytes = 0;
+    TensorPlacement placement = TensorPlacement::Skip;
+    uint64_t arena_offset = 0;
+    std::byte* host_ptr = nullptr;
+    void* device_ptr = nullptr;
+};
+
+struct StagedSafetensorsStats {
+    size_t vram_tensors = 0;
+    uint64_t vram_bytes = 0;
+    size_t pinned_portable_tensors = 0;
+    uint64_t pinned_portable_bytes = 0;
+    size_t pinned_mapped_tensors = 0;
+    uint64_t pinned_mapped_bytes = 0;
+    size_t skipped_tensors = 0;
+    uint64_t skipped_bytes = 0;
+    size_t madvise_calls = 0;
+};
+
+struct StagedSafetensorsResult {
+    CudaDeviceArena vram_arena;
+    PinnedWarpArena pinned_portable_arena;
+    PinnedWarpArena pinned_mapped_arena;
+    StringMap<StagedTensorView> tensors;
+    StagedSafetensorsStats stats;
+
+    [[nodiscard]] const StagedTensorView* find(std::string_view name) const noexcept;
+};
+
+// Streams selected Safetensors tensors from mmap with per-tensor placement routing
+// (VRAM via double-buffered pinned staging + cudaMemcpyAsync, Pinned Host RAM [mapped or
+// DMA-only], or Skip) and calls madvise(..., MADV_DONTNEED) after streaming ranges.
+class SafetensorsCudaStaging {
+  public:
+    [[nodiscard]] static Result<StagedSafetensorsResult>
+    load(const SafetensorsCheckpoint& checkpoint, const TensorPlacementFn& route,
+         const SafetensorsStagingOptions& opts = {});
+};
+
+} // namespace warpinfer

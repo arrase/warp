@@ -44,6 +44,7 @@ macro(warpinfer_apply_compiler_flags)
   if(WARPINFER_ENABLE_COVERAGE)
     add_compile_options(
       $<$<COMPILE_LANGUAGE:CXX>:--coverage>
+      $<$<COMPILE_LANGUAGE:CXX>:-fprofile-update=atomic>
     )
     add_link_options(--coverage)
   endif()

@@ -185,7 +185,20 @@ template <typename Fn>
 struct BenchCliOptions {
     bool show_help = false;
     bool self_test = false;
+    std::string level;
+    std::string suite;
+    std::string file_path;
+    int io_mib = 512;
+    int threads = 0;
     std::string output_path;
+    int warmup = 10;
+    int iters = 50;
+};
+
+struct IoBenchOptions {
+    std::string file_path;
+    int io_mib = 512;
+    int threads = 0;
     int warmup = 10;
     int iters = 50;
 };
@@ -200,6 +213,7 @@ struct BenchCliParseResult {
 
 [[nodiscard]] BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args);
 [[nodiscard]] std::string_view bench_cli_usage() noexcept;
+[[nodiscard]] std::optional<std::string> extract_meta_model_id(std::string_view meta_json);
 
 [[nodiscard]] std::string_view build_git_sha() noexcept;
 [[nodiscard]] std::string_view build_type_name() noexcept;
@@ -211,5 +225,6 @@ struct BenchCliParseResult {
 [[nodiscard]] std::vector<double> measure_gpu_ms(int warmup, int iters,
                                                  const std::function<void()>& launch_fn);
 [[nodiscard]] BenchResult run_self_test(int warmup, int iters);
+[[nodiscard]] BenchResult run_io_bench(const IoBenchOptions& options);
 
 } // namespace warpinfer

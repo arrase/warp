@@ -97,7 +97,9 @@ TEST(SafetensorsDTypeTest, HelpersAndParsing) {
     EXPECT_EQ(parse_dtype("F32"), DType::F32);
     EXPECT_EQ(parse_dtype("BF16"), DType::BF16);
     EXPECT_EQ(parse_dtype("F16"), DType::F16);
-    EXPECT_EQ(parse_dtype("I32"), std::nullopt);
+    EXPECT_EQ(parse_dtype("I32"), DType::I32);
+    EXPECT_EQ(parse_dtype("F8_E4M3"), DType::F8_E4M3);
+    EXPECT_EQ(parse_dtype("UNKNOWN"), std::nullopt);
     EXPECT_EQ(parse_dtype(""), std::nullopt);
 }
 
@@ -623,7 +625,9 @@ TEST(SafetensorsOpenTest, MoveAssignTensorBytesAndMissingLookups) {
 
     const auto bad_dtype = tmp.path / "bad_dtype.safetensors";
     const std::string dtype_hdr =
-        nlohmann::json({{"t", {{"dtype", "I8"}, {"shape", {1}}, {"data_offsets", {0, 1}}}}}).dump();
+        nlohmann::json(
+            {{"t", {{"dtype", "INVALID_DTYPE"}, {"shape", {1}}, {"data_offsets", {0, 1}}}}})
+            .dump();
     write_safetensors_raw(bad_dtype, dtype_hdr.size(), dtype_hdr, {});
     EXPECT_FALSE(SafetensorsFile::open(bad_dtype).ok());
 
