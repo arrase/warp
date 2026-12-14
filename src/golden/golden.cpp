@@ -1,5 +1,7 @@
 #include "warpinfer/golden.hpp"
 
+#include "json_parse.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -16,6 +18,7 @@ namespace warpinfer {
 
 namespace {
 
+using detail::parse_u64;
 using StringSet = std::unordered_set<std::string, StringHash, std::equal_to<>>;
 
 constexpr int kGoldenSchemaVersion = 1;
@@ -37,25 +40,6 @@ bool is_valid_sha256_hex(std::string_view hex) noexcept {
     return hex.size() == 64 && std::ranges::all_of(hex, [](char c) {
                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
            });
-}
-
-bool parse_u64(const nlohmann::json& j, uint64_t& out) {
-    if (j.is_boolean()) {
-        return false;
-    }
-    if (j.is_number_unsigned()) {
-        out = j.get<uint64_t>();
-        return true;
-    }
-    if (j.is_number_integer()) {
-        const int64_t v = j.get<int64_t>();
-        if (v < 0) {
-            return false;
-        }
-        out = static_cast<uint64_t>(v);
-        return true;
-    }
-    return false;
 }
 
 Result<uint64_t> checked_shape_numel(std::span<const uint64_t> shape) {
@@ -520,38 +504,41 @@ Result<double> max_abs_err(std::span<const double> ref, std::span<const double> 
     return Result<double>::success(max_err);
 }
 
-Result<double> cosine_similarity(std::span<const double> ref, std::span<const double> got) {
-    if (ref.size() != got.size()) {
-        return Result<double>::failure("cosine_similarity size mismatch between ref and got");
-    }
+namespace {
 
+Result<std::pair<double, double>>
+compute_pair_norms(std::string_view op, std::span<const double> ref, std::span<const double> got) {
+    if (ref.size() != got.size()) {
+        return Result<std::pair<double, double>>::failure(std::string(op) +
+                                                          " size mismatch between ref and got");
+    }
     const Result<double> norm_ref = l2_norm(ref);
     if (!norm_ref.ok()) {
-        return Result<double>::failure("cosine_similarity: " + norm_ref.error);
+        return Result<std::pair<double, double>>::failure(std::string(op) + ": " + norm_ref.error);
     }
     const Result<double> norm_got = l2_norm(got);
     if (!norm_got.ok()) {
-        return Result<double>::failure("cosine_similarity: " + norm_got.error);
+        return Result<std::pair<double, double>>::failure(std::string(op) + ": " + norm_got.error);
     }
+    return Result<std::pair<double, double>>::success({*norm_ref.value, *norm_got.value});
+}
 
-    return cosine_from_norms(ref, got, *norm_ref.value, *norm_got.value);
+} // namespace
+
+Result<double> cosine_similarity(std::span<const double> ref, std::span<const double> got) {
+    const auto norms = compute_pair_norms("cosine_similarity", ref, got);
+    if (!norms.ok()) {
+        return Result<double>::failure(norms.error);
+    }
+    return cosine_from_norms(ref, got, norms.value->first, norms.value->second);
 }
 
 Result<double> rel_l2_err(std::span<const double> ref, std::span<const double> got) {
-    if (ref.size() != got.size()) {
-        return Result<double>::failure("rel_l2_err size mismatch between ref and got");
+    const auto norms = compute_pair_norms("rel_l2_err", ref, got);
+    if (!norms.ok()) {
+        return Result<double>::failure(norms.error);
     }
-
-    const Result<double> norm_ref = l2_norm(ref);
-    if (!norm_ref.ok()) {
-        return Result<double>::failure("rel_l2_err: " + norm_ref.error);
-    }
-    const Result<double> norm_got = l2_norm(got);
-    if (!norm_got.ok()) {
-        return Result<double>::failure("rel_l2_err: " + norm_got.error);
-    }
-
-    return rel_l2_from_norms(ref, got, *norm_ref.value, *norm_got.value);
+    return rel_l2_from_norms(ref, got, norms.value->first, norms.value->second);
 }
 
 namespace {

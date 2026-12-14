@@ -1,5 +1,7 @@
 #include "warpinfer/safetensors.hpp"
 
+#include "json_parse.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cerrno>
@@ -15,24 +17,7 @@ namespace warpinfer {
 
 namespace {
 
-bool parse_u64(const nlohmann::json& j, uint64_t& out) {
-    if (j.is_boolean()) {
-        return false;
-    }
-    if (j.is_number_unsigned()) {
-        out = j.get<uint64_t>();
-        return true;
-    }
-    if (j.is_number_integer()) {
-        const int64_t v = j.get<int64_t>();
-        if (v < 0) {
-            return false;
-        }
-        out = static_cast<uint64_t>(v);
-        return true;
-    }
-    return false;
-}
+using detail::parse_u64;
 
 bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) {
