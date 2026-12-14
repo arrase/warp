@@ -13,7 +13,7 @@ int main(int argc, char** argv) {
 
     const warpinfer::VerifyCliParseResult parsed = warpinfer::parse_verify_cli_args(args);
     if (!parsed.ok()) {
-        std::cerr << "error: " << parsed.error << '\n';
+        std::cerr << "error: " << warpinfer::sanitize_log_text(parsed.error) << '\n';
         if (parsed.show_usage) {
             std::cerr << warpinfer::verify_cli_usage();
         }

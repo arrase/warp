@@ -244,7 +244,7 @@ void verify_sections_sha256(int fd, std::span<const SectionEntry> active_section
         std::atomic<size_t> next_work{0};
         auto run_worker = [&](std::vector<std::byte>& buf) {
             for (;;) {
-                const size_t pos = next_work.fetch_add(1U, std::memory_order_relaxed);
+                const size_t pos = next_work.fetch_add(1U);
                 if (pos >= nsec) {
                     return;
                 }
@@ -465,13 +465,15 @@ std::string verify_report_to_json(const VerifyReport& report) {
 
 std::string verify_report_to_text(const VerifyReport& report) {
     std::ostringstream oss;
-    oss << (report.valid ? "PASS" : "FAIL") << " " << report.path.string() << '\n';
+    oss << (report.valid ? "PASS" : "FAIL") << " " << sanitize_log_text(report.path.string())
+        << '\n';
     oss << "  file_size: " << report.file_size << " B\n";
-    oss << "  arch: " << (report.arch_name.empty() ? "unknown" : report.arch_name) << " ("
-        << report.arch_id << ")\n";
+    oss << "  arch: "
+        << (report.arch_name.empty() ? std::string("unknown") : sanitize_log_text(report.arch_name))
+        << " (" << report.arch_id << ")\n";
     oss << "  mode: " << (report.quick ? "quick" : "full") << '\n';
     oss << "  header_crc32c: " << std::format("0x{:08x}", report.header_crc32c) << '\n';
-    oss << "  header_sha256: " << report.header_sha256_hex << '\n';
+    oss << "  header_sha256: " << sanitize_log_text(report.header_sha256_hex) << '\n';
     oss << "  sections: " << report.section_count << ", tensors: " << report.tensor_count << '\n';
 
     for (const VerifySectionReport& sec : report.sections) {
@@ -481,15 +483,15 @@ std::string verify_report_to_text(const VerifyReport& report) {
         } else if (sec.sha256_verified) {
             sha_status = "ok";
         }
-        oss << "  - " << sec.name << ": offset=" << sec.offset << " size=" << sec.size
-            << " stored=" << sec.stored_size << " align=" << sec.alignment
+        oss << "  - " << sanitize_log_text(sec.name) << ": offset=" << sec.offset
+            << " size=" << sec.size << " stored=" << sec.stored_size << " align=" << sec.alignment
             << " sha256=" << sha_status << '\n';
     }
 
     if (!report.errors.empty()) {
         oss << "Errors:\n";
         for (const std::string& err : report.errors) {
-            oss << "  * " << err << '\n';
+            oss << "  * " << sanitize_log_text(err) << '\n';
         }
     }
     return oss.str();

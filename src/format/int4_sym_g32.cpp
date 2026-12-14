@@ -151,15 +151,15 @@ bool run_quantize_tiles(const std::byte* src, uint64_t num_tiles, uint64_t k, ui
 
     auto worker = [&] {
         for (;;) {
-            if (saw_non_finite.load(std::memory_order_relaxed)) {
+            if (saw_non_finite.load()) {
                 return;
             }
-            const uint64_t tile = next_tile.fetch_add(1ULL, std::memory_order_relaxed);
+            const uint64_t tile = next_tile.fetch_add(1ULL);
             if (tile >= num_tiles) {
                 return;
             }
             if (!quantize_row_tile<SrcDType>(src, tile, k, codes_out, scales_out)) {
-                saw_non_finite.store(true, std::memory_order_relaxed);
+                saw_non_finite.store(true);
                 return;
             }
         }
@@ -176,7 +176,7 @@ bool run_quantize_tiles(const std::byte* src, uint64_t num_tiles, uint64_t k, ui
         worker();
     }
 
-    return !saw_non_finite.load(std::memory_order_relaxed);
+    return !saw_non_finite.load();
 }
 
 } // namespace

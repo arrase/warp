@@ -13,7 +13,6 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -266,29 +265,35 @@ Result<bool> stream_vram_tensors(const SafetensorsCheckpoint& checkpoint,
                                  std::span<const PlannedTensor> planned,
                                  uint64_t max_vram_tensor_bytes, size_t staging_slot_bytes,
                                  bool advise_dontneed, void* vram_base, size_t& madvise_calls) {
-    std::optional<StagingWorkerState> worker;
-    size_t vram_slot_bytes = 0;
-    size_t num_slots = 1U;
-
-    if (max_vram_tensor_bytes > 0U) {
-        vram_slot_bytes =
-            static_cast<size_t>(std::min<uint64_t>(staging_slot_bytes, max_vram_tensor_bytes));
-        uint64_t total_chunks = 0;
-        for (const PlannedTensor& item : planned) {
-            if (item.placement == TensorPlacement::Vram && !item.src_bytes.empty()) {
-                total_chunks += (item.src_bytes.size() + vram_slot_bytes - 1ULL) / vram_slot_bytes;
-                if (total_chunks >= 2ULL) {
-                    break;
+    if (max_vram_tensor_bytes == 0U) {
+        if (advise_dontneed) {
+            for (const PlannedTensor& item : planned) {
+                if (item.placement == TensorPlacement::Vram) {
+                    checkpoint.advise_dontneed(item.info->name);
+                    madvise_calls += 1U;
                 }
             }
         }
-        num_slots = (total_chunks <= 1ULL) ? 1U : 2U;
-        auto worker_res = StagingWorkerState::create(vram_slot_bytes, num_slots);
-        if (!worker_res.ok()) {
-            return Result<bool>::failure(std::move(worker_res.error));
-        }
-        worker.emplace(std::move(*worker_res.value));
+        return Result<bool>::success(true);
     }
+
+    const auto vram_slot_bytes =
+        static_cast<size_t>(std::min<uint64_t>(staging_slot_bytes, max_vram_tensor_bytes));
+    uint64_t total_chunks = 0;
+    for (const PlannedTensor& item : planned) {
+        if (item.placement == TensorPlacement::Vram && !item.src_bytes.empty()) {
+            total_chunks += (item.src_bytes.size() + vram_slot_bytes - 1ULL) / vram_slot_bytes;
+            if (total_chunks >= 2ULL) {
+                break;
+            }
+        }
+    }
+    const size_t num_slots = (total_chunks <= 1ULL) ? 1U : 2U;
+    auto worker_res = StagingWorkerState::create(vram_slot_bytes, num_slots);
+    if (!worker_res.ok()) {
+        return Result<bool>::failure(std::move(worker_res.error));
+    }
+    StagingWorkerState worker = std::move(*worker_res.value);
 
     std::array<bool, 2> pending{false, false};
     size_t turn = 0;
@@ -308,7 +313,7 @@ Result<bool> stream_vram_tensors(const SafetensorsCheckpoint& checkpoint,
                 }
 
                 if (pending[s]) {
-                    const cudaError_t ev_err = cudaEventSynchronize(worker->events[s]);
+                    const cudaError_t ev_err = cudaEventSynchronize(worker.events[s]);
                     if (ev_err != cudaSuccess) {
                         return Result<bool>::failure(
                             cuda_error_msg("cudaEventSynchronize failed", ev_err));
@@ -318,16 +323,16 @@ Result<bool> stream_vram_tensors(const SafetensorsCheckpoint& checkpoint,
 
                 const auto chunk = static_cast<size_t>(
                     std::min<uint64_t>(vram_slot_bytes, item.src_bytes.size() - copied));
-                std::memcpy(worker->aligned_slots[s], item.src_bytes.data() + copied, chunk);
+                std::memcpy(worker.aligned_slots[s], item.src_bytes.data() + copied, chunk);
 
                 const cudaError_t copy_err =
-                    cudaMemcpyAsync(dst_vram + copied, worker->aligned_slots[s], chunk,
-                                    cudaMemcpyHostToDevice, worker->stream);
+                    cudaMemcpyAsync(dst_vram + copied, worker.aligned_slots[s], chunk,
+                                    cudaMemcpyHostToDevice, worker.stream);
                 if (copy_err != cudaSuccess) {
                     return Result<bool>::failure(
                         cuda_error_msg("cudaMemcpyAsync H2D failed", copy_err));
                 }
-                const cudaError_t rec_err = cudaEventRecord(worker->events[s], worker->stream);
+                const cudaError_t rec_err = cudaEventRecord(worker.events[s], worker.stream);
                 if (rec_err != cudaSuccess) {
                     return Result<bool>::failure(cuda_error_msg("cudaEventRecord failed", rec_err));
                 }
@@ -342,11 +347,9 @@ Result<bool> stream_vram_tensors(const SafetensorsCheckpoint& checkpoint,
         }
     }
 
-    if (worker.has_value()) {
-        const cudaError_t sync_err = cudaStreamSynchronize(worker->stream);
-        if (sync_err != cudaSuccess) {
-            return Result<bool>::failure(cuda_error_msg("cudaStreamSynchronize failed", sync_err));
-        }
+    const cudaError_t sync_err = cudaStreamSynchronize(worker.stream);
+    if (sync_err != cudaSuccess) {
+        return Result<bool>::failure(cuda_error_msg("cudaStreamSynchronize failed", sync_err));
     }
 
     return Result<bool>::success(true);
@@ -399,7 +402,7 @@ void copy_host_arena_parallel(const SafetensorsCheckpoint& checkpoint,
             chunks += 1U;
         }
         if (remaining) {
-            remaining[t].store(chunks, std::memory_order_relaxed);
+            remaining[t].store(chunks);
         }
     }
 
@@ -409,14 +412,13 @@ void copy_host_arena_parallel(const SafetensorsCheckpoint& checkpoint,
 
         auto run_worker = [&] {
             for (;;) {
-                const size_t idx = next_task.fetch_add(1U, std::memory_order_relaxed);
+                const size_t idx = next_task.fetch_add(1U);
                 if (idx >= tasks.size()) {
                     break;
                 }
                 const HostCopyTask& task = tasks[idx];
                 std::memcpy(task.dst, task.src, task.len);
-                if (advise_dontneed && remaining[task.host_tensor_idx].fetch_sub(
-                                           1U, std::memory_order_acq_rel) == 1U) {
+                if (advise_dontneed && remaining[task.host_tensor_idx].fetch_sub(1U) == 1U) {
                     checkpoint.advise_dontneed(host_tensors[task.host_tensor_idx]->info->name);
                 }
             }
@@ -535,7 +537,7 @@ struct VramStreamSharedState {
         if (err_msg.empty()) {
             err_msg = std::move(msg);
         }
-        failed.store(true, std::memory_order_relaxed);
+        failed.store(true);
     }
 };
 
@@ -552,10 +554,10 @@ void run_vram_stream_worker(VramStreamSharedState& shared, StagingWorkerState& s
     size_t turn = 0;
 
     for (;;) {
-        if (shared.failed.load(std::memory_order_relaxed)) {
+        if (shared.failed.load()) {
             break;
         }
-        const uint64_t chunk_idx = shared.next_chunk.fetch_add(1ULL, std::memory_order_relaxed);
+        const uint64_t chunk_idx = shared.next_chunk.fetch_add(1ULL);
         if (chunk_idx >= shared.num_chunks) {
             break;
         }
@@ -608,10 +610,10 @@ void run_vram_stream_worker(VramStreamSharedState& shared, StagingWorkerState& s
     }
 
     if (local_used_direct) {
-        shared.any_direct.store(true, std::memory_order_relaxed);
+        shared.any_direct.store(true);
     }
     if (local_fell_back) {
-        shared.any_fallback.store(true, std::memory_order_relaxed);
+        shared.any_fallback.store(true);
     }
 
     const cudaError_t sync_err = cudaStreamSynchronize(state.stream);
@@ -875,15 +877,14 @@ Result<WarpReadStats> WarpVramStreamer::stream_range(const WarpFile& file, uint6
         run_vram_stream_worker(shared, workers[0]);
     }
 
-    if (shared.failed.load(std::memory_order_relaxed)) {
+    if (shared.failed.load()) {
         return Result<WarpReadStats>::failure(std::move(shared.err_msg));
     }
 
     WarpReadStats stats;
     stats.bytes_read = aligned_read_bytes;
-    stats.fell_back_to_buffered = shared.any_fallback.load(std::memory_order_relaxed);
-    stats.used_direct_io =
-        shared.any_direct.load(std::memory_order_relaxed) && !stats.fell_back_to_buffered;
+    stats.fell_back_to_buffered = shared.any_fallback.load();
+    stats.used_direct_io = shared.any_direct.load() && !stats.fell_back_to_buffered;
     return Result<WarpReadStats>::success(stats);
 }
 

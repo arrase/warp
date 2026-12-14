@@ -119,6 +119,18 @@ static_assert(offsetof(WarpHeaderBlock, sections) == 128U);
 [[nodiscard]] bool is_valid_section_name(std::string_view name) noexcept;
 [[nodiscard]] bool contains_forbidden_gguf(std::string_view name) noexcept;
 
+// Replaces CR/LF and ASCII control characters so CLI/text output cannot forge log lines.
+[[nodiscard]] inline std::string sanitize_log_text(std::string_view input) {
+    std::string out(input);
+    for (char& ch : out) {
+        const auto uc = static_cast<unsigned char>(ch);
+        if (ch == '\n' || ch == '\r' || uc < 0x20U || uc == 0x7FU) {
+            ch = '_';
+        }
+    }
+    return out;
+}
+
 // Computes header_sha256 (with header_crc32c=0 and header_sha256=0) and header_crc32c (with
 // header_crc32c=0, after header_sha256 is populated).
 [[nodiscard]] Result<std::array<uint8_t, 32>> compute_header_sha256(const WarpHeaderBlock& block);
@@ -130,7 +142,7 @@ static_assert(offsetof(WarpHeaderBlock, sections) == 128U);
                                                 uint64_t actual_file_size,
                                                 bool verify_merkle_sha256 = false);
 
-// ---- tensors.index schema (lazy-loaded; never parsed inside WarpFile::open()) ----
+// ---- tensors.index schema (lazy-loaded; never parsed during file open) ----
 
 enum class WarpCodec : uint8_t {
     INT4_SYM_G32,
@@ -337,6 +349,7 @@ class WarpWriter {
     void close_and_cleanup_incomplete() noexcept;
 
     std::filesystem::path path_;
+    std::filesystem::path parent_dir_;
     int fd_ = -1;
     WarpArchId arch_id_ = WarpArchId::GEMMA4_UNIFIED;
     uint64_t format_flags_ = 0U;

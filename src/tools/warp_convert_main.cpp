@@ -1,9 +1,22 @@
 #include "warpinfer/warp_convert.hpp"
 
-#include <iomanip>
 #include <iostream>
+#include <string>
 #include <string_view>
 #include <vector>
+
+namespace {
+
+std::string format_u32_hex(uint32_t value) {
+    constexpr std::string_view kHex = "0123456789abcdef";
+    std::string out = "0x00000000";
+    for (size_t i = 0; i < 8U; ++i) {
+        out[9U - i] = kHex[(value >> (4U * static_cast<unsigned>(i))) & 0xFU];
+    }
+    return out;
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
     std::vector<std::string_view> args;
@@ -14,7 +27,7 @@ int main(int argc, char** argv) {
 
     const warpinfer::ConvertCliParseResult parsed = warpinfer::parse_convert_cli_args(args);
     if (!parsed.ok()) {
-        std::cerr << "error: " << parsed.error << '\n';
+        std::cerr << "error: " << warpinfer::sanitize_log_text(parsed.error) << '\n';
         if (parsed.show_usage) {
             std::cerr << warpinfer::convert_cli_usage();
         }
@@ -27,19 +40,19 @@ int main(int argc, char** argv) {
 
     const auto result = warpinfer::convert_hf_to_warp(parsed.options.convert);
     if (!result.ok()) {
-        std::cerr << "error: " << result.error << '\n';
+        std::cerr << "error: " << warpinfer::sanitize_log_text(result.error) << '\n';
         return 1;
     }
 
     const warpinfer::ConvertSummary& summary = *result.value;
-    std::cout << "Converted " << summary.output_path.string() << '\n'
-              << "  model_id: " << summary.model_id << '\n'
+    std::cout << "Converted " << warpinfer::sanitize_log_text(summary.output_path.string()) << '\n'
+              << "  model_id: " << warpinfer::sanitize_log_text(summary.model_id) << '\n'
               << "  arch: " << warpinfer::warp_arch_name(summary.arch_id) << '\n'
               << "  file_size: " << summary.file_size << " B\n"
               << "  sections: " << summary.section_count << ", tensors: " << summary.tensor_count
               << " (INT4_SYM_G32: " << summary.quantized_tensors << ")\n"
-              << "  header_crc32c: 0x" << std::hex << std::setfill('0') << std::setw(8)
-              << summary.header_crc32c << std::dec << '\n'
-              << "  header_sha256: " << summary.header_sha256_hex << '\n';
+              << "  header_crc32c: " << format_u32_hex(summary.header_crc32c) << '\n'
+              << "  header_sha256: " << warpinfer::sanitize_log_text(summary.header_sha256_hex)
+              << '\n';
     return 0;
 }
