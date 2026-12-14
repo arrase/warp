@@ -1,0 +1,135 @@
+#pragma once
+
+#include <algorithm>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <errno.h>
+#include <limits>
+#include <span>
+#include <string_view>
+#include <thread>
+#include <unistd.h>
+
+namespace warpinfer::detail {
+
+class ScopedFd {
+  public:
+    explicit ScopedFd(int fd) noexcept : fd_(fd) {}
+    ~ScopedFd() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+
+    [[nodiscard]] int get() const noexcept { return fd_; }
+
+  private:
+    int fd_ = -1;
+};
+
+[[nodiscard]] inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0U && b > std::numeric_limits<uint64_t>::max() / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+[[nodiscard]] inline bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (b > std::numeric_limits<uint64_t>::max() - a) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+[[nodiscard]] inline bool parse_cli_size(std::string_view text, size_t& out) noexcept {
+    if (text.empty()) {
+        return false;
+    }
+    size_t val = 0;
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, val);
+    if (ec != std::errc{} || ptr != end) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+[[nodiscard]] inline size_t default_worker_threads(size_t max_threads = 16U) noexcept {
+    const unsigned int hw = std::thread::hardware_concurrency();
+    if (hw == 0U) {
+        return std::min<size_t>(4U, max_threads);
+    }
+    return std::clamp<size_t>(hw, 1U, max_threads);
+}
+
+[[nodiscard]] inline bool read_exact_pread(int fd, std::byte* dst, uint64_t len, uint64_t offset,
+                                           int& out_errno) noexcept {
+    uint64_t done = 0;
+    while (done < len) {
+        const ssize_t r = ::pread(fd, dst + done, static_cast<size_t>(len - done),
+                                  static_cast<off_t>(offset + done));
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            out_errno = errno;
+            return false;
+        }
+        if (r == 0) {
+            out_errno = 0;
+            return false;
+        }
+        done += static_cast<uint64_t>(r);
+    }
+    return true;
+}
+
+// Fast 4-way unrolled 64-bit zero check (portable strict-aliasing-clean memcpy).
+[[nodiscard]] inline bool all_bytes_zero_u64(std::span<const std::byte> data) noexcept {
+    const std::byte* ptr = data.data();
+    size_t len = data.size();
+
+    while (len >= 32U) {
+        uint64_t w0 = 0;
+        uint64_t w1 = 0;
+        uint64_t w2 = 0;
+        uint64_t w3 = 0;
+        std::memcpy(&w0, ptr, 8U);
+        std::memcpy(&w1, ptr + 8U, 8U);
+        std::memcpy(&w2, ptr + 16U, 8U);
+        std::memcpy(&w3, ptr + 24U, 8U);
+        if ((w0 | w1 | w2 | w3) != 0ULL) {
+            return false;
+        }
+        ptr += 32U;
+        len -= 32U;
+    }
+    while (len >= 8U) {
+        uint64_t w = 0;
+        std::memcpy(&w, ptr, 8U);
+        if (w != 0ULL) {
+            return false;
+        }
+        ptr += 8U;
+        len -= 8U;
+    }
+    while (len > 0U) {
+        if (*ptr != std::byte{0}) {
+            return false;
+        }
+        ++ptr;
+        --len;
+    }
+    return true;
+}
+
+} // namespace warpinfer::detail

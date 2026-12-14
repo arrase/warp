@@ -3,14 +3,11 @@
 #include "json_parse.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <limits>
-#include <memory>
 #include <nlohmann/json.hpp>
-#include <openssl/evp.h>
 #include <sstream>
 #include <unordered_set>
 
@@ -23,23 +20,8 @@ using StringSet = std::unordered_set<std::string, StringHash, std::equal_to<>>;
 
 constexpr int kGoldenSchemaVersion = 1;
 
-std::string bytes_to_hex(std::span<const std::byte> digest) {
-    static constexpr std::string_view kHex = "0123456789abcdef";
-    std::string out;
-    out.reserve(digest.size() * 2);
-    for (const std::byte byte : digest) {
-        const auto hi = std::to_integer<size_t>(byte >> 4U);
-        const auto lo = std::to_integer<size_t>(byte & std::byte{0x0FU});
-        out.push_back(kHex[hi]);
-        out.push_back(kHex[lo]);
-    }
-    return out;
-}
-
-bool is_valid_sha256_hex(std::string_view hex) noexcept {
-    return hex.size() == 64 && std::ranges::all_of(hex, [](char c) {
-               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-           });
+bool is_golden_float_dtype(DType dtype) noexcept {
+    return dtype == DType::F32 || dtype == DType::BF16 || dtype == DType::F16;
 }
 
 Result<uint64_t> checked_shape_numel(std::span<const uint64_t> shape) {
@@ -142,69 +124,6 @@ Result<double> rel_l2_from_norms(std::span<const double> ref, std::span<const do
 }
 
 } // namespace
-
-Result<std::string> sha256_hex(std::span<const std::byte> data) {
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
-    if (!ctx) {
-        return Result<std::string>::failure("OpenSSL EVP_MD_CTX_new failed");
-    }
-    if (EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) {
-        return Result<std::string>::failure("OpenSSL EVP_DigestInit_ex(SHA-256) failed");
-    }
-    if (!data.empty() && EVP_DigestUpdate(ctx.get(), data.data(), data.size()) != 1) {
-        return Result<std::string>::failure("OpenSSL EVP_DigestUpdate failed");
-    }
-
-    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-    unsigned int digest_len = 0;
-    if (EVP_DigestFinal_ex(ctx.get(), digest.data(), &digest_len) != 1 || digest_len != 32U) {
-        return Result<std::string>::failure("OpenSSL EVP_DigestFinal_ex failed");
-    }
-    return Result<std::string>::success(
-        bytes_to_hex(std::as_bytes(std::span<const unsigned char>(digest.data(), digest_len))));
-}
-
-Result<std::string> sha256_file(const std::filesystem::path& path) {
-    if (std::error_code ec; !std::filesystem::is_regular_file(path, ec) || ec) {
-        return Result<std::string>::failure("not a regular file: '" + path.string() + "'");
-    }
-
-    std::ifstream stream(path, std::ios::binary);
-    if (!stream.is_open()) {
-        return Result<std::string>::failure("failed to open file for SHA-256: '" + path.string() +
-                                            "'");
-    }
-
-    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
-    if (!ctx) {
-        return Result<std::string>::failure("OpenSSL EVP_MD_CTX_new failed");
-    }
-    if (EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) {
-        return Result<std::string>::failure("OpenSSL EVP_DigestInit_ex(SHA-256) failed");
-    }
-
-    std::array<char, 65536> buffer{};
-    while (stream) {
-        stream.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const std::streamsize count = stream.gcount();
-        if (count > 0 &&
-            EVP_DigestUpdate(ctx.get(), buffer.data(), static_cast<size_t>(count)) != 1) {
-            return Result<std::string>::failure("OpenSSL EVP_DigestUpdate failed");
-        }
-    }
-    if (stream.bad()) {
-        return Result<std::string>::failure("I/O error while hashing file: '" + path.string() +
-                                            "'");
-    }
-
-    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-    unsigned int digest_len = 0;
-    if (EVP_DigestFinal_ex(ctx.get(), digest.data(), &digest_len) != 1 || digest_len != 32U) {
-        return Result<std::string>::failure("OpenSSL EVP_DigestFinal_ex failed");
-    }
-    return Result<std::string>::success(
-        bytes_to_hex(std::as_bytes(std::span<const unsigned char>(digest.data(), digest_len))));
-}
 
 namespace {
 
@@ -344,7 +263,7 @@ Result<GoldenTensorEntry> parse_manifest_tensor_entry(const nlohmann::json& entr
     }
 
     const std::optional<DType> dtype = parse_dtype(dtype_it->get_ref<const std::string&>());
-    if (!dtype.has_value()) {
+    if (!dtype.has_value() || !is_golden_float_dtype(*dtype)) {
         return Result<GoldenTensorEntry>::failure("unsupported dtype '" +
                                                   dtype_it->get_ref<const std::string&>() +
                                                   "' for tensor '" + name + "'");

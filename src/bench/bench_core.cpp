@@ -430,6 +430,49 @@ bool parse_cli_int(std::string_view text, int& out) noexcept {
 
 bool parse_value_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
                       BenchCliParseResult& result) {
+    if (arg == "--level") {
+        if (index >= args.size() || args[index].empty()) {
+            result.error = "--level requires a non-empty value";
+            return false;
+        }
+        result.options.level = (args[index] == "L1") ? "l1" : std::string(args[index]);
+        ++index;
+        return true;
+    }
+    if (arg == "--suite") {
+        if (index >= args.size() || args[index].empty()) {
+            result.error = "--suite requires a non-empty value";
+            return false;
+        }
+        result.options.suite = std::string(args[index]);
+        ++index;
+        return true;
+    }
+    if (arg == "--file") {
+        if (index >= args.size() || args[index].empty()) {
+            result.error = "--file requires a non-empty file path";
+            return false;
+        }
+        result.options.file_path = std::string(args[index]);
+        ++index;
+        return true;
+    }
+    if (arg == "--io-mib") {
+        if (index >= args.size() || !parse_cli_int(args[index], result.options.io_mib)) {
+            result.error = "--io-mib requires an integer value";
+            return false;
+        }
+        ++index;
+        return true;
+    }
+    if (arg == "--threads") {
+        if (index >= args.size() || !parse_cli_int(args[index], result.options.threads)) {
+            result.error = "--threads requires an integer value";
+            return false;
+        }
+        ++index;
+        return true;
+    }
     if (arg == "--output") {
         if (index >= args.size() || args[index].empty()) {
             result.error = "--output requires a non-empty file path";
@@ -462,12 +505,37 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
 
 } // namespace
 
+std::optional<std::string> extract_meta_model_id(std::string_view meta_json) {
+    const nlohmann::json parsed = nlohmann::json::parse(meta_json, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) {
+        return std::nullopt;
+    }
+    const auto it = parsed.find("model_id");
+    if (it == parsed.end() || !it->is_string()) {
+        return std::nullopt;
+    }
+    std::string model_id = it->get<std::string>();
+    if (model_id.empty()) {
+        return std::nullopt;
+    }
+    return model_id;
+}
+
 std::string_view bench_cli_usage() noexcept {
-    return "Usage: warp-bench --self-test [--output <path>] [--warmup <N>] [--iters <N>]\n"
+    return "Usage:\n"
+           "  warp-bench --self-test [--output <path>] [--warmup <N>] [--iters <N>]\n"
+           "  warp-bench --level l1 --suite io --file <path.warp> [--io-mib <N>] [--threads <T>]\n"
+           "             [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "\n"
            "Options:\n"
            "  --self-test        Run trivial CUDA self-test benchmark and emit "
            "bench_result.v1.json\n"
+           "  --level <level>    Benchmark level (supported: l1)\n"
+           "  --suite <suite>    Benchmark suite (supported for l1: io)\n"
+           "  --file <path>      Input .warp file path (required for --level l1 --suite io)\n"
+           "  --io-mib <N>       Slice size in MiB for L1 io suite (default: 512; 0 = full "
+           "dense + embeddings)\n"
+           "  --threads <T>      I/O worker threads for L1 io suite (default: 0 = auto)\n"
            "  --output <path>    Write JSON output to file instead of stdout\n"
            "  --warmup <N>       Warmup iterations (default: 10, minimum: 1)\n"
            "  --iters <N>        Measured iterations (default: 50, minimum: 30)\n"
@@ -493,8 +561,44 @@ BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args)
         }
     }
 
+    const bool has_suite_flags = !result.options.level.empty() || !result.options.suite.empty() ||
+                                 !result.options.file_path.empty();
+    if (result.options.self_test && has_suite_flags) {
+        result.error = "--self-test cannot be combined with --level, --suite, or --file";
+        return result;
+    }
+    if (!result.options.self_test && !has_suite_flags) {
+        result.error =
+            "missing mode flag; pass --self-test or --level l1 --suite io --file <path.warp> (see "
+            "--help)";
+        return result;
+    }
     if (!result.options.self_test) {
-        result.error = "missing mode flag; pass --self-test (see --help)";
+        if (result.options.level.empty() || result.options.suite.empty()) {
+            result.error = "--level and --suite must both be specified";
+            return result;
+        }
+        if (result.options.level != "l1") {
+            result.error =
+                std::format("unsupported --level '{}' (expected 'l1')", result.options.level);
+            return result;
+        }
+        if (result.options.suite != "io") {
+            result.error = std::format("unsupported --suite '{}' for level 'l1' (expected 'io')",
+                                       result.options.suite);
+            return result;
+        }
+        if (result.options.file_path.empty()) {
+            result.error = "--file <path.warp> is required for --level l1 --suite io";
+            return result;
+        }
+    }
+    if (result.options.io_mib < 0) {
+        result.error = "--io-mib must be >= 0";
+        return result;
+    }
+    if (result.options.threads < 0) {
+        result.error = "--threads must be >= 0";
         return result;
     }
     if (result.options.warmup < kMinWarmupIters) {

@@ -41,16 +41,45 @@ target_include_directories(warp_platform PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
-add_library(warp_golden STATIC
-  src/golden/safetensors.cpp
-  src/golden/golden.cpp
+add_library(warp_format STATIC
+  src/format/hash.cpp
+  src/format/safetensors.cpp
+  src/format/warp_format.cpp
+  src/format/warp_index.cpp
+  src/format/int4_sym_g32.cpp
+  src/format/warp_convert.cpp
+  src/format/warp_verify.cpp
 )
-target_include_directories(warp_golden PUBLIC
+target_include_directories(warp_format PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
-target_link_libraries(warp_golden PRIVATE
+target_link_libraries(warp_format PRIVATE
   nlohmann_json::nlohmann_json
   OpenSSL::Crypto
+  Threads::Threads
+)
+
+add_library(warp_loader STATIC
+  src/loader/warp_loader.cpp
+)
+target_include_directories(warp_loader PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(warp_loader
+  PUBLIC warp_format
+  PRIVATE CUDA::cudart_static Threads::Threads
+)
+
+add_library(warp_golden STATIC
+  src/golden/golden.cpp
+)
+target_include_directories(warp_golden
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/format"
+)
+target_link_libraries(warp_golden
+  PUBLIC warp_format
+  PRIVATE nlohmann_json::nlohmann_json
 )
 
 add_library(warp_bench_core STATIC
@@ -77,10 +106,30 @@ set_target_properties(warp_bench PROPERTIES
 )
 target_link_libraries(warp_bench
   PUBLIC warp_bench_core
-  PRIVATE CUDA::cudart_static
+  PRIVATE warp_loader CUDA::cudart_static
 )
 
 # Executables
+add_executable(warp-convert
+  src/tools/warp_convert_main.cpp
+)
+set_target_properties(warp-convert PROPERTIES
+  OUTPUT_NAME warp-convert
+)
+target_link_libraries(warp-convert PRIVATE
+  warp_format
+)
+
+add_executable(warp-verify
+  src/tools/warp_verify_main.cpp
+)
+set_target_properties(warp-verify PROPERTIES
+  OUTPUT_NAME warp-verify
+)
+target_link_libraries(warp-verify PRIVATE
+  warp_format
+)
+
 add_executable(warp-bench
   src/bench/main.cpp
 )
@@ -118,6 +167,22 @@ warpinfer_add_cpu_test(
 )
 
 warpinfer_add_cpu_test(
+  NAME test_warp_format
+  SOURCES tests/cpu/test_warp_format.cpp
+  LIBS warp_format nlohmann_json::nlohmann_json
+)
+
+warpinfer_add_cpu_test(
+  NAME test_warp_convert_verify
+  SOURCES tests/cpu/test_warp_convert_verify.cpp
+  LIBS warp_format warp_golden nlohmann_json::nlohmann_json
+  DEFS
+    WARPINFER_CONVERT_BIN="$<TARGET_FILE:warp-convert>"
+    WARPINFER_VERIFY_BIN="$<TARGET_FILE:warp-verify>"
+)
+add_dependencies(test_warp_convert_verify warp-convert warp-verify)
+
+warpinfer_add_cpu_test(
   NAME test_golden
   SOURCES tests/cpu/test_golden.cpp
   LIBS warp_golden nlohmann_json::nlohmann_json
@@ -136,7 +201,13 @@ warpinfer_add_gpu_test(
 )
 
 warpinfer_add_gpu_test(
+  NAME test_warp_loader
+  SOURCES tests/gpu/test_warp_loader.cu
+  LIBS warp_loader
+)
+
+warpinfer_add_gpu_test(
   NAME test_bench_gpu
   SOURCES tests/gpu/test_bench_gpu.cu
-  LIBS warp_bench nlohmann_json::nlohmann_json
+  LIBS warp_bench warp_format nlohmann_json::nlohmann_json
 )

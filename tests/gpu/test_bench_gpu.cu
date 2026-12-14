@@ -1,15 +1,155 @@
 #include "warpinfer/bench.hpp"
+#include "warpinfer/hash.hpp"
+#include "warpinfer/warp_format.hpp"
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <nlohmann/json.hpp>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace warpinfer {
 namespace {
+
+struct ScopedTempFile {
+    std::filesystem::path path;
+
+    explicit ScopedTempFile(std::filesystem::path file_path) : path(std::move(file_path)) {}
+
+    ~ScopedTempFile() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+
+    ScopedTempFile(const ScopedTempFile&) = delete;
+    ScopedTempFile& operator=(const ScopedTempFile&) = delete;
+};
+
+struct ExpectedIoCase {
+    std::string_view id;
+    std::string_view metric;
+    std::string_view unit;
+    std::string_view direction;
+    std::optional<double> sla_limit;
+    double pinned_ram_peak_mib;
+};
+
+void write_patterned_section(WarpWriter& writer, std::string_view name, uint32_t alignment,
+                             uint64_t total_bytes, uint8_t seed) {
+    ASSERT_TRUE(writer.begin_section(name, alignment).ok());
+    constexpr size_t kChunkBytes = 256U * 1024U;
+    std::vector<std::byte> chunk(kChunkBytes);
+    for (size_t i = 0; i < chunk.size(); ++i) {
+        chunk[i] = static_cast<std::byte>((i + seed) & 0xFFU);
+    }
+    uint64_t remaining = total_bytes;
+    while (remaining > 0ULL) {
+        const auto to_write = static_cast<size_t>(std::min<uint64_t>(remaining, chunk.size()));
+        ASSERT_TRUE(writer.write_chunk(std::span<const std::byte>(chunk.data(), to_write)).ok());
+        remaining -= to_write;
+    }
+    ASSERT_TRUE(writer.end_section().ok());
+}
+
+std::string write_synthetic_warp(const std::filesystem::path& path, std::string_view model_id,
+                                 uint64_t embeddings_bytes, uint64_t dense_bytes) {
+    auto created = WarpWriter::create(path, WarpArchId::GEMMA4_UNIFIED);
+    if (!created.ok()) {
+        throw std::runtime_error("WarpWriter::create failed: " + created.error);
+    }
+    WarpWriter writer = std::move(*created.value);
+
+    const std::string meta_json =
+        std::string(R"({"schema_version":1,"model_id":")") + std::string(model_id) + R"("})";
+    const auto meta_span = std::as_bytes(std::span<const char>(meta_json.data(), meta_json.size()));
+    auto meta_res = writer.write_section("meta", kWarpAlign4K, meta_span);
+    if (!meta_res.ok()) {
+        throw std::runtime_error("write_section(meta) failed: " + meta_res.error);
+    }
+
+    if (embeddings_bytes > 0ULL) {
+        write_patterned_section(writer, "embeddings", kWarpAlign2M, embeddings_bytes, 0x11U);
+    }
+    write_patterned_section(writer, "dense", kWarpAlign2M, dense_bytes, 0x5AU);
+
+    auto summary = writer.finalize();
+    if (!summary.ok()) {
+        throw std::runtime_error("WarpWriter::finalize failed: " + summary.error);
+    }
+    return bytes_to_hex(std::as_bytes(std::span<const uint8_t, 32>(summary.value->header_sha256)));
+}
+
+void assert_valid_io_result(const BenchResult& result, std::string_view expected_model_id,
+                            std::string_view expected_sha256, double expected_pinned_mib) {
+    EXPECT_EQ(result.schema_version, 1U);
+    EXPECT_FALSE(result.git_sha.empty());
+    EXPECT_FALSE(result.cuda_version.empty());
+    EXPECT_FALSE(result.driver_version.empty());
+    EXPECT_FALSE(result.gpu_name.empty());
+    EXPECT_FALSE(result.gpu_slug.empty());
+    EXPECT_GT(result.sm_count, 0);
+    EXPECT_GT(result.vram_usable_mib, 0.0);
+    EXPECT_FALSE(result.cpu_model.empty());
+    EXPECT_FALSE(result.cpu_isa.empty());
+    ASSERT_TRUE(result.model_id.has_value());
+    EXPECT_EQ(*result.model_id, expected_model_id);
+    ASSERT_TRUE(result.model_sha256.has_value());
+    EXPECT_EQ(*result.model_sha256, expected_sha256);
+    EXPECT_TRUE(is_valid_sha256_hex(*result.model_sha256));
+    EXPECT_EQ(result.throttled, is_throttled(result.clocks_event_reasons));
+
+    const std::array<ExpectedIoCase, 5> expected{{
+        {"io_warp_open_latency", "warp_open_latency", "ms", "lower_is_better", 0.1, 0.0},
+        {"io_odirect_post_register_bw", "odirect_post_register_bw", "GB/s", "higher_is_better",
+         std::nullopt, expected_pinned_mib},
+        {"io_odirect_pre_register_bw", "odirect_pre_register_bw", "GB/s", "higher_is_better",
+         std::nullopt, expected_pinned_mib},
+        {"io_pread_post_register_bw", "pread_post_register_bw", "GB/s", "higher_is_better",
+         std::nullopt, expected_pinned_mib},
+        {"io_post_vs_pre_register_speedup", "post_vs_pre_register_speedup", "x", "higher_is_better",
+         std::nullopt, expected_pinned_mib},
+    }};
+
+    ASSERT_EQ(result.cases.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const BenchCase& c = result.cases[i];
+        const ExpectedIoCase& exp = expected[i];
+        EXPECT_EQ(c.id, exp.id);
+        EXPECT_EQ(c.level, "L1");
+        EXPECT_EQ(c.suite, "io");
+        EXPECT_EQ(c.metric, exp.metric);
+        EXPECT_EQ(c.unit, exp.unit);
+        EXPECT_EQ(c.direction, exp.direction);
+        EXPECT_EQ(c.sla_limit, exp.sla_limit);
+        EXPECT_DOUBLE_EQ(c.pinned_ram_peak_mib, exp.pinned_ram_peak_mib);
+        EXPECT_GT(c.stats.min, 0.0);
+        EXPECT_LE(c.stats.min, c.stats.p50);
+        EXPECT_LE(c.stats.p50, c.stats.p95);
+        EXPECT_LE(c.stats.p95, c.stats.p99);
+        EXPECT_GE(c.stats.iqr, 0.0);
+        EXPECT_GE(c.vram_peak_mib, 0.0);
+        EXPECT_GT(c.rss_peak_mib, 0.0);
+        ASSERT_TRUE(c.telemetry.has_value());
+        EXPECT_GT(c.telemetry->sm_clock_mhz_after, 0U);
+        EXPECT_GT(c.telemetry->mem_clock_mhz_after, 0U);
+        EXPECT_GT(c.telemetry->temp_c_after, 0U);
+    }
+
+#ifdef NDEBUG
+    EXPECT_LT(result.cases[0].stats.p95, 0.1);
+#endif
+}
 
 TEST(BenchGpuTest, SelfTestProducesValidResultAndTelemetryOnHardware) {
     const BenchResult result = run_self_test(10, 50);
@@ -91,6 +231,101 @@ TEST(BenchGpuTest, SelfTestProducesValidResultAndTelemetryOnHardware) {
 TEST(BenchGpuTest, RejectsInvalidWarmupOrL1IterationCount) {
     EXPECT_THROW((void)run_self_test(0, 30), std::invalid_argument);
     EXPECT_THROW((void)run_self_test(1, 29), std::invalid_argument);
+}
+
+TEST(BenchGpuTest, IoBenchRunsFiveCasesAndSerializesV1Json) {
+    const ScopedTempFile tmp(std::filesystem::current_path() /
+                             (".test_bench_io_slice_" + std::to_string(::getpid()) + ".warp"));
+    constexpr uint64_t kFourMib = 4ULL * 1024ULL * 1024ULL;
+    const std::string expected_sha256 =
+        write_synthetic_warp(tmp.path, "synthetic:io-slice", 0ULL, kFourMib);
+
+    const BenchResult result = run_io_bench(IoBenchOptions{
+        .file_path = tmp.path.string(),
+        .io_mib = 2,
+        .threads = 2,
+        .warmup = 1,
+        .iters = 30,
+    });
+
+    assert_valid_io_result(result, "synthetic:io-slice", expected_sha256, 2.0);
+
+    const auto j = nlohmann::json::parse(to_json(result));
+    EXPECT_EQ(j.at("schema_version").get<uint32_t>(), 1U);
+    EXPECT_EQ(j.at("model_id").get<std::string>(), "synthetic:io-slice");
+    EXPECT_EQ(j.at("model_sha256").get<std::string>(), expected_sha256);
+    ASSERT_TRUE(j.at("cases").is_array());
+    ASSERT_EQ(j.at("cases").size(), 5U);
+    EXPECT_DOUBLE_EQ(j.at("cases").at(0).at("sla_limit").get<double>(), 0.1);
+    EXPECT_DOUBLE_EQ(j.at("cases").at(0).at("pinned_ram_peak_mib").get<double>(), 0.0);
+    for (size_t i = 1; i < 5U; ++i) {
+        const auto& jc = j.at("cases").at(i);
+        EXPECT_TRUE(jc.at("sla_limit").is_null());
+        EXPECT_DOUBLE_EQ(jc.at("pinned_ram_peak_mib").get<double>(), 2.0);
+        EXPECT_LE(jc.at("min").get<double>(), jc.at("p50").get<double>());
+        EXPECT_LE(jc.at("p50").get<double>(), jc.at("p95").get<double>());
+        EXPECT_LE(jc.at("p95").get<double>(), jc.at("p99").get<double>());
+    }
+}
+
+TEST(BenchGpuTest, IoBenchSupportsFullArenaModeZeroMib) {
+    const ScopedTempFile tmp(std::filesystem::current_path() /
+                             (".test_bench_io_full_" + std::to_string(::getpid()) + ".warp"));
+    constexpr uint64_t kTwoMib = 2ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kFourMib = 4ULL * 1024ULL * 1024ULL;
+    const std::string expected_sha256 =
+        write_synthetic_warp(tmp.path, "synthetic:io-full", kTwoMib, kFourMib);
+
+    const BenchResult result = run_io_bench(IoBenchOptions{
+        .file_path = tmp.path.string(),
+        .io_mib = 0,
+        .threads = 0,
+        .warmup = 1,
+        .iters = 30,
+    });
+
+    assert_valid_io_result(result, "synthetic:io-full", expected_sha256, 6.0);
+}
+
+TEST(BenchGpuTest, IoBenchAlignsOddIoMibToTwoMib) {
+    EXPECT_EQ(IoBenchOptions{}.iters, 50);
+
+    const ScopedTempFile tmp(std::filesystem::current_path() /
+                             (".test_bench_io_odd_" + std::to_string(::getpid()) + ".warp"));
+    constexpr uint64_t kFourMib = 4ULL * 1024ULL * 1024ULL;
+    const std::string expected_sha256 =
+        write_synthetic_warp(tmp.path, "synthetic:io-odd", 0ULL, kFourMib);
+
+    const BenchResult result = run_io_bench(IoBenchOptions{
+        .file_path = tmp.path.string(),
+        .io_mib = 3,
+        .threads = 2,
+        .warmup = 1,
+        .iters = 30,
+    });
+
+    assert_valid_io_result(result, "synthetic:io-odd", expected_sha256, 2.0);
+}
+
+TEST(BenchGpuTest, IoBenchRejectsInvalidOptions) {
+    EXPECT_THROW((void)run_io_bench(IoBenchOptions{.file_path = "", .warmup = 1, .iters = 30}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)run_io_bench(
+                     IoBenchOptions{.file_path = "/tmp/missing.warp", .warmup = 0, .iters = 30}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)run_io_bench(
+                     IoBenchOptions{.file_path = "/tmp/missing.warp", .warmup = 1, .iters = 29}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)run_io_bench(IoBenchOptions{
+                     .file_path = "/tmp/missing.warp", .io_mib = -1, .warmup = 1, .iters = 30}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)run_io_bench(IoBenchOptions{
+                     .file_path = "/tmp/missing.warp", .threads = -1, .warmup = 1, .iters = 30}),
+                 std::invalid_argument);
+    EXPECT_THROW(
+        (void)run_io_bench(IoBenchOptions{
+            .file_path = "/nonexistent/warpinfer_missing_io_bench.warp", .warmup = 1, .iters = 30}),
+        std::runtime_error);
 }
 
 } // namespace

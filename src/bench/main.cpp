@@ -51,7 +51,15 @@ int main(int argc, char** argv) {
 
     try {
         const warpinfer::BenchResult result =
-            warpinfer::run_self_test(parsed.options.warmup, parsed.options.iters);
+            parsed.options.self_test
+                ? warpinfer::run_self_test(parsed.options.warmup, parsed.options.iters)
+                : warpinfer::run_io_bench(warpinfer::IoBenchOptions{
+                      .file_path = parsed.options.file_path,
+                      .io_mib = parsed.options.io_mib,
+                      .threads = parsed.options.threads,
+                      .warmup = parsed.options.warmup,
+                      .iters = parsed.options.iters,
+                  });
         if (!write_json_output(parsed.options.output_path, warpinfer::to_json(result))) {
             return 1;
         }

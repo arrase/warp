@@ -37,19 +37,19 @@
 ---
 
 > [!NOTE]
-> **Active Development — 1 / 27 sprints completed.**
+> **Active Development — 2 / 27 sprints completed.**
 > WarpInfer is built incrementally across 6 milestones (`v0.0` → `v1.0`) from the [MVP v1.0 Design Specification](docs/design/warpinfer_mvp_v1_spec.md).
 
 ## Roadmap
 
 **Legend:** ✅ Completed · 🔄 In Progress · ⬜ Pending
 
-### `v0.0` — Foundation, CI Guardrails & `warp-convert` Core `(1/2)`
+### `v0.0` — Foundation, CI Guardrails & `warp-convert` Core `(2/2)`
 
 | # | Step | Status |
 | :---: | :--- | :---: |
 | **01** | [Build System, Multi-ISA Detection & CI Guardrails](docs/phases/01_v0.0_build_multi_isa_and_ci_guardrails.md) | ✅ Completed |
-| **02** | [`.warp` Container, `O_DIRECT` Loader & `warp-convert` Core](docs/phases/02_v0.0_warp_container_loader_and_convert_core.md) | ⬜ Pending |
+| **02** | [`.warp` Container, `O_DIRECT` Loader & `warp-convert` Core](docs/phases/02_v0.0_warp_container_loader_and_convert_core.md) | ✅ Completed |
 
 ### `v0.1` — Dense Text Vertical Slice, VMM & C-ABI `(0/7)`
 
