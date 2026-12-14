@@ -263,6 +263,12 @@ class SafetensorsCheckpoint {
         size_t tensor_index = 0;
     };
 
+    [[nodiscard]] static Result<SafetensorsCheckpoint>
+    open_single_file(const std::filesystem::path& canon_file);
+    [[nodiscard]] static Result<SafetensorsCheckpoint>
+    open_indexed_dir(const std::filesystem::path& canon_dir,
+                     const std::filesystem::path& index_path);
+
     std::filesystem::path root_dir_;
     std::vector<SafetensorsFile> shards_;
     std::vector<std::string> tensor_names_;

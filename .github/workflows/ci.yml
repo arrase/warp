@@ -194,6 +194,7 @@ jobs:
             --merge-lines \
             --exclude-throw-branches \
             --exclude-unreachable-branches \
+            --gcov-ignore-parse-errors=negative_hits.warn_once_per_file \
             --sonarqube-metric line \
             --sonarqube coverage-cpp.xml \
             build-coverage

@@ -307,11 +307,12 @@ void write_synthetic_gemma4_checkpoint(const std::filesystem::path& dir,
 
 std::vector<double> decode_raw_to_f64(std::span<const std::byte> raw, WarpCodec codec) {
     if (codec == WarpCodec::F32) {
-        const size_t n = raw.size() / sizeof(float);
+        const size_t n = raw.size() / sizeof(uint32_t);
         std::vector<double> out(n);
         for (size_t i = 0; i < n; ++i) {
             uint32_t bits = 0;
-            std::memcpy(&bits, raw.data() + (i * sizeof(float)), sizeof(bits));
+            const auto slice = raw.subspan(i * sizeof(bits), sizeof(bits));
+            std::memcpy(&bits, slice.data(), sizeof(bits));
             out[i] = static_cast<double>(std::bit_cast<float>(bits));
         }
         return out;
@@ -320,7 +321,8 @@ std::vector<double> decode_raw_to_f64(std::span<const std::byte> raw, WarpCodec 
     std::vector<double> out(n);
     for (size_t i = 0; i < n; ++i) {
         uint16_t bits = 0;
-        std::memcpy(&bits, raw.data() + (i * sizeof(uint16_t)), sizeof(bits));
+        const auto slice = raw.subspan(i * sizeof(bits), sizeof(bits));
+        std::memcpy(&bits, slice.data(), sizeof(bits));
         out[i] = (codec == WarpCodec::BF16) ? bf16_to_f64(bits) : f16_to_f64(bits);
     }
     return out;
@@ -1201,36 +1203,6 @@ bool read_fd_exact_at(int fd, std::byte* dst, uint64_t len, uint64_t offset) {
     return true;
 }
 
-std::vector<double> decode_float_bytes_to_f64(std::span<const std::byte> bytes, WarpCodec codec) {
-    std::vector<double> out;
-    if (codec == WarpCodec::BF16) {
-        const size_t count = bytes.size() / 2U;
-        out.resize(count);
-        for (size_t i = 0; i < count; ++i) {
-            uint16_t bits = 0;
-            std::memcpy(&bits, bytes.data() + (i * 2U), sizeof(bits));
-            out[i] = bf16_to_f64(bits);
-        }
-    } else if (codec == WarpCodec::F32) {
-        const size_t count = bytes.size() / 4U;
-        out.resize(count);
-        for (size_t i = 0; i < count; ++i) {
-            uint32_t bits = 0;
-            std::memcpy(&bits, bytes.data() + (i * 4U), sizeof(bits));
-            out[i] = static_cast<double>(std::bit_cast<float>(bits));
-        }
-    } else if (codec == WarpCodec::F16) {
-        const size_t count = bytes.size() / 2U;
-        out.resize(count);
-        for (size_t i = 0; i < count; ++i) {
-            uint16_t bits = 0;
-            std::memcpy(&bits, bytes.data() + (i * 2U), sizeof(bits));
-            out[i] = f16_to_f64(bits);
-        }
-    }
-    return out;
-}
-
 struct ResolvedWarpSlice {
     const WarpTensorDesc* desc = nullptr;
     uint64_t row_start = 0;
@@ -1316,6 +1288,79 @@ uint64_t count_qat_lattice_mismatches(std::span<const double> ref_vals,
     return mismatches;
 }
 
+struct RealOracleParitySummary {
+    uint64_t total_lattice_mismatches = 0;
+    uint64_t total_quantized_elems = 0;
+    size_t quantized_checked = 0;
+    size_t float_checked = 0;
+    double min_cosine = 1.0;
+    double max_rel_l2 = 0.0;
+};
+
+void verify_oracle_float_tensor(const WarpFile& wf, const SectionEntry& sec,
+                                const WarpTensorDesc& desc, const GoldenTensorEntry& entry,
+                                std::span<const double> ref_f64, RealOracleParitySummary& summary) {
+    const uint64_t elem_bytes = (desc.codec == WarpCodec::F32) ? 4ULL : 2ULL;
+    const uint64_t read_bytes = static_cast<uint64_t>(ref_f64.size()) * elem_bytes;
+    ASSERT_LE(read_bytes, desc.data_size) << entry.name;
+    std::vector<std::byte> raw(static_cast<size_t>(read_bytes));
+    ASSERT_TRUE(
+        read_fd_exact_at(wf.buffered_fd(), raw.data(), read_bytes, sec.offset + desc.data_offset))
+        << entry.name;
+    const std::vector<double> got_f64 = decode_raw_to_f64(raw, desc.codec);
+    const CompareReport cmp = compare_tensors(
+        ref_f64, got_f64, entry.shape,
+        Tolerances{.max_abs_err = 0.0, .max_rel_l2_err = 0.0, .min_cosine_similarity = 1.0});
+    EXPECT_TRUE(cmp.passed) << entry.name << ": " << cmp.error;
+    ++summary.float_checked;
+}
+
+void verify_oracle_int4_tensor(const WarpFile& wf, const SectionEntry& sec,
+                               const ResolvedWarpSlice& slice, const GoldenTensorEntry& entry,
+                               std::span<const double> ref_f64, RealOracleParitySummary& summary) {
+    const WarpTensorDesc& desc = *slice.desc;
+    ASSERT_EQ(desc.shape.size(), 2U);
+    const uint64_t n = desc.shape[0];
+    const uint64_t k = desc.shape[1];
+    ASSERT_EQ(entry.shape.size(), 2U);
+    ASSERT_EQ(entry.shape[0], slice.row_count) << entry.name;
+    ASSERT_EQ(entry.shape[1], k) << entry.name;
+
+    std::vector<uint8_t> codes(static_cast<size_t>(desc.data_size));
+    std::vector<uint16_t> scales(static_cast<size_t>(desc.scales_size / sizeof(uint16_t)));
+    ASSERT_TRUE(read_fd_exact_at(wf.buffered_fd(), reinterpret_cast<std::byte*>(codes.data()),
+                                 desc.data_size, sec.offset + desc.data_offset))
+        << entry.name;
+    ASSERT_TRUE(read_fd_exact_at(wf.buffered_fd(), reinterpret_cast<std::byte*>(scales.data()),
+                                 desc.scales_size, sec.offset + desc.scales_offset))
+        << entry.name;
+
+    const uint64_t mismatches =
+        count_qat_lattice_mismatches(ref_f64, codes, k, slice.row_start, slice.row_count);
+    EXPECT_EQ(mismatches, 0ULL) << "Lattice mismatches in " << entry.name;
+    summary.total_lattice_mismatches += mismatches;
+    summary.total_quantized_elems += slice.row_count * k;
+
+    const auto dq_f32 =
+        dequantize_int4_sym_g32_rows(codes, scales, n, k, slice.row_start, slice.row_count);
+    ASSERT_TRUE(dq_f32.ok()) << entry.name << ": " << dq_f32.error;
+    std::vector<double> got_f64(dq_f32.value->size());
+    for (size_t i = 0; i < dq_f32.value->size(); ++i) {
+        got_f64[i] = static_cast<double>((*dq_f32.value)[i]);
+    }
+
+    const Tolerances qat_tol{
+        .max_abs_err = 1.0,
+        .max_rel_l2_err = 0.003,
+        .min_cosine_similarity = 0.99999,
+    };
+    const CompareReport cmp = compare_tensors(ref_f64, got_f64, entry.shape, qat_tol);
+    EXPECT_TRUE(cmp.passed) << entry.name << ": " << cmp.error;
+    summary.min_cosine = std::min(summary.min_cosine, cmp.metrics.cosine_similarity);
+    summary.max_rel_l2 = std::max(summary.max_rel_l2, cmp.metrics.rel_l2_err);
+    ++summary.quantized_checked;
+}
+
 TEST(RealModelOracleParityTest, VerifiesRealWarpAgainstWarpGoldenOracleWhenConfigured) {
     const char* golden_env = std::getenv("WARPINFER_GOLDEN_DIR");
     const char* warp_env = std::getenv("WARPINFER_REAL_WARP_PATH");
@@ -1324,12 +1369,21 @@ TEST(RealModelOracleParityTest, VerifiesRealWarpAgainstWarpGoldenOracleWhenConfi
         GTEST_SKIP() << "Set WARPINFER_GOLDEN_DIR and WARPINFER_REAL_WARP_PATH to run real-model "
                         "oracle parity";
     }
+    if (std::strstr(golden_env, "..") != nullptr || std::strstr(warp_env, "..") != nullptr) {
+        FAIL() << "Environment paths must not contain '..' traversal segments";
+    }
+
+    std::error_code ec;
+    const std::filesystem::path warp_canon = std::filesystem::canonical(warp_env, ec);
+    ASSERT_FALSE(ec) << "Invalid WARPINFER_REAL_WARP_PATH: " << ec.message();
+    ASSERT_TRUE(std::filesystem::is_regular_file(warp_canon, ec)) << warp_canon;
+    ASSERT_EQ(warp_canon.extension(), ".warp") << warp_canon;
 
     const auto pkg_res = GoldenPackage::open(golden_env);
     ASSERT_TRUE(pkg_res.ok()) << pkg_res.error;
     const GoldenPackage& pkg = *pkg_res.value;
 
-    const auto wf_res = WarpFile::open(warp_env);
+    const auto wf_res = WarpFile::open(warp_canon);
     ASSERT_TRUE(wf_res.ok()) << wf_res.error;
     const WarpFile& wf = *wf_res.value;
 
@@ -1337,91 +1391,32 @@ TEST(RealModelOracleParityTest, VerifiesRealWarpAgainstWarpGoldenOracleWhenConfi
     ASSERT_TRUE(idx_res.ok()) << idx_res.error;
     const WarpTensorIndex& index = *idx_res.value;
 
-    uint64_t total_lattice_mismatches = 0;
-    uint64_t total_quantized_elems = 0;
-    size_t quantized_checked = 0;
-    size_t float_checked = 0;
-    double min_cosine = 1.0;
-    double max_rel_l2 = 0.0;
-
+    RealOracleParitySummary summary;
     for (const GoldenTensorEntry& entry : pkg.tensors()) {
         const auto ref_f64 = pkg.read_f64(entry.name);
         ASSERT_TRUE(ref_f64.ok()) << entry.name << ": " << ref_f64.error;
 
         const auto resolved = resolve_oracle_tensor_in_index(index, entry.name);
         ASSERT_TRUE(resolved.has_value()) << "Oracle tensor missing from .warp: " << entry.name;
-        const WarpTensorDesc& desc = *resolved->desc;
-        const SectionEntry* sec = wf.find_section(desc.section);
-        ASSERT_NE(sec, nullptr) << desc.section;
+        const SectionEntry* sec = wf.find_section(resolved->desc->section);
+        ASSERT_NE(sec, nullptr) << resolved->desc->section;
 
-        if (desc.codec != WarpCodec::INT4_SYM_G32) {
-            const uint64_t elem_bytes = (desc.codec == WarpCodec::F32) ? 4ULL : 2ULL;
-            const uint64_t read_bytes = static_cast<uint64_t>(ref_f64.value->size()) * elem_bytes;
-            ASSERT_LE(read_bytes, desc.data_size) << entry.name;
-            std::vector<std::byte> raw(static_cast<size_t>(read_bytes));
-            ASSERT_TRUE(read_fd_exact_at(wf.buffered_fd(), raw.data(), read_bytes,
-                                         sec->offset + desc.data_offset))
-                << entry.name;
-            const std::vector<double> got_f64 = decode_float_bytes_to_f64(raw, desc.codec);
-            const CompareReport cmp = compare_tensors(*ref_f64.value, got_f64, entry.shape,
-                                                      Tolerances{.max_abs_err = 0.0,
-                                                                 .max_rel_l2_err = 0.0,
-                                                                 .min_cosine_similarity = 1.0});
-            EXPECT_TRUE(cmp.passed) << entry.name << ": " << cmp.error;
-            ++float_checked;
-            continue;
+        if (resolved->desc->codec != WarpCodec::INT4_SYM_G32) {
+            verify_oracle_float_tensor(wf, *sec, *resolved->desc, entry, *ref_f64.value, summary);
+        } else {
+            verify_oracle_int4_tensor(wf, *sec, *resolved, entry, *ref_f64.value, summary);
         }
-
-        ASSERT_EQ(desc.shape.size(), 2U);
-        const uint64_t n = desc.shape[0];
-        const uint64_t k = desc.shape[1];
-        ASSERT_EQ(entry.shape.size(), 2U);
-        ASSERT_EQ(entry.shape[0], resolved->row_count) << entry.name;
-        ASSERT_EQ(entry.shape[1], k) << entry.name;
-
-        std::vector<uint8_t> codes(static_cast<size_t>(desc.data_size));
-        std::vector<uint16_t> scales(static_cast<size_t>(desc.scales_size / sizeof(uint16_t)));
-        ASSERT_TRUE(read_fd_exact_at(wf.buffered_fd(), reinterpret_cast<std::byte*>(codes.data()),
-                                     desc.data_size, sec->offset + desc.data_offset))
-            << entry.name;
-        ASSERT_TRUE(read_fd_exact_at(wf.buffered_fd(), reinterpret_cast<std::byte*>(scales.data()),
-                                     desc.scales_size, sec->offset + desc.scales_offset))
-            << entry.name;
-
-        const uint64_t mismatches = count_qat_lattice_mismatches(
-            *ref_f64.value, codes, k, resolved->row_start, resolved->row_count);
-        EXPECT_EQ(mismatches, 0ULL) << "Lattice mismatches in " << entry.name;
-        total_lattice_mismatches += mismatches;
-        total_quantized_elems += resolved->row_count * k;
-
-        const auto dq_f32 = dequantize_int4_sym_g32_rows(codes, scales, n, k, resolved->row_start,
-                                                         resolved->row_count);
-        ASSERT_TRUE(dq_f32.ok()) << entry.name << ": " << dq_f32.error;
-        std::vector<double> got_f64(dq_f32.value->size());
-        for (size_t i = 0; i < dq_f32.value->size(); ++i) {
-            got_f64[i] = static_cast<double>((*dq_f32.value)[i]);
-        }
-
-        const Tolerances qat_tol{
-            .max_abs_err = 1.0,
-            .max_rel_l2_err = 0.003,
-            .min_cosine_similarity = 0.99999,
-        };
-        const CompareReport cmp = compare_tensors(*ref_f64.value, got_f64, entry.shape, qat_tol);
-        EXPECT_TRUE(cmp.passed) << entry.name << ": " << cmp.error;
-        min_cosine = std::min(min_cosine, cmp.metrics.cosine_similarity);
-        max_rel_l2 = std::max(max_rel_l2, cmp.metrics.rel_l2_err);
-        ++quantized_checked;
     }
 
-    EXPECT_GT(float_checked, 0U);
-    EXPECT_GT(quantized_checked, 0U);
-    EXPECT_EQ(total_lattice_mismatches, 0ULL);
-    std::cout << "[RealOracleParity] float_tensors=" << float_checked
-              << " quantized_tensors=" << quantized_checked
-              << " quantized_elems=" << total_quantized_elems
-              << " lattice_mismatches=" << total_lattice_mismatches << " min_cosine=" << min_cosine
-              << " max_rel_l2=" << max_rel_l2 << '\n';
+    EXPECT_GT(summary.float_checked, 0U);
+    EXPECT_GT(summary.quantized_checked, 0U);
+    EXPECT_EQ(summary.total_lattice_mismatches, 0ULL);
+    std::cout << "[RealOracleParity] float_tensors=" << summary.float_checked
+              << " quantized_tensors=" << summary.quantized_checked
+              << " quantized_elems=" << summary.total_quantized_elems
+              << " lattice_mismatches=" << summary.total_lattice_mismatches
+              << " min_cosine=" << summary.min_cosine << " max_rel_l2=" << summary.max_rel_l2
+              << '\n';
 }
 
 #if defined(WARPINFER_CONVERT_BIN) && defined(WARPINFER_VERIFY_BIN)

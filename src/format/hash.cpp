@@ -13,7 +13,7 @@ namespace {
 
 constexpr uint32_t kCrc32cPolyReflected = 0x82F63B78U;
 
-consteval std::array<std::array<uint32_t, 256>, 8> make_crc32c_tables() noexcept {
+constexpr auto kCrc32cTables = []() constexpr noexcept {
     std::array<std::array<uint32_t, 256>, 8> tables{};
     for (uint32_t i = 0; i < 256U; ++i) {
         uint32_t crc = i;
@@ -29,9 +29,7 @@ consteval std::array<std::array<uint32_t, 256>, 8> make_crc32c_tables() noexcept
         }
     }
     return tables;
-}
-
-constexpr auto kCrc32cTables = make_crc32c_tables();
+}();
 
 } // namespace
 

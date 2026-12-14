@@ -151,21 +151,85 @@ Result<bool> validate_file_header(const WarpHeaderBlock& block, uint64_t actual_
     return Result<bool>::success(true);
 }
 
+struct SectionLayoutState {
+    uint64_t file_size = 0;
+    uint64_t expected_next_4k = kWarpHeaderSize;
+    uint64_t prev_end = kWarpHeaderSize;
+    bool seen_2m = false;
+};
+
+Result<std::string_view> validate_single_section_entry(const SectionEntry& sec, uint32_t index,
+                                                       SectionLayoutState& layout) {
+    std::string_view name;
+    if (!validate_section_name_field(sec, name)) {
+        return Result<std::string_view>::failure("invalid or forbidden section name at index " +
+                                                 std::to_string(index));
+    }
+    if (sec.alignment != kWarpAlign4K && sec.alignment != kWarpAlign2M) {
+        return Result<std::string_view>::failure("invalid alignment for section '" +
+                                                 std::string(name) + "'");
+    }
+    if (sec.flags != 0U) {
+        return Result<std::string_view>::failure("non-zero reserved flags in section '" +
+                                                 std::string(name) + "'");
+    }
+    if (!all_bytes_zero_u64(std::as_bytes(std::span<const uint8_t>(sec.reserved)))) {
+        return Result<std::string_view>::failure("non-zero reserved bytes in section '" +
+                                                 std::string(name) + "'");
+    }
+    if (sec.size == 0ULL) {
+        return Result<std::string_view>::failure("section '" + std::string(name) +
+                                                 "' has zero size");
+    }
+    if (sec.size > std::numeric_limits<uint64_t>::max() - (kWarpAlign4K - 1ULL)) {
+        return Result<std::string_view>::failure("section '" + std::string(name) +
+                                                 "' size overflow");
+    }
+    if (sec.stored_size != round_up_u64(sec.size, kWarpAlign4K)) {
+        return Result<std::string_view>::failure("section '" + std::string(name) +
+                                                 "' stored_size mismatch");
+    }
+    if (sec.offset < kWarpHeaderSize || (sec.offset % sec.alignment) != 0ULL) {
+        return Result<std::string_view>::failure("section '" + std::string(name) +
+                                                 "' offset misaligned");
+    }
+    // Check bounds against file_size BEFORE any addition/subtraction to prevent wraparound.
+    if (sec.offset > layout.file_size || sec.stored_size > layout.file_size - sec.offset) {
+        return Result<std::string_view>::failure("section '" + std::string(name) +
+                                                 "' extends beyond file_size");
+    }
+    if (sec.offset < layout.prev_end) {
+        return Result<std::string_view>::failure("section '" + std::string(name) +
+                                                 "' overlaps or is not strictly monotonic");
+    }
+    if (sec.alignment == kWarpAlign4K) {
+        if (layout.seen_2m) {
+            return Result<std::string_view>::failure("ALIGN_4K section '" + std::string(name) +
+                                                     "' appears after an ALIGN_2M section");
+        }
+        if (sec.offset != layout.expected_next_4k) {
+            return Result<std::string_view>::failure("ALIGN_4K section '" + std::string(name) +
+                                                     "' is not packed contiguously after header");
+        }
+        layout.expected_next_4k = sec.offset + sec.stored_size;
+    } else {
+        layout.seen_2m = true;
+    }
+    layout.prev_end = sec.offset + sec.stored_size;
+    return Result<std::string_view>::success(name);
+}
+
 Result<bool> validate_section_entries(const WarpHeaderBlock& block) {
     const FileHeader& hdr = block.file_header;
     std::array<std::string_view, kWarpMaxSections> names{};
-
-    bool seen_2m = false;
-    uint64_t expected_next_4k = kWarpHeaderSize;
-    uint64_t prev_end = kWarpHeaderSize;
+    SectionLayoutState layout{.file_size = hdr.file_size};
 
     for (uint32_t i = 0; i < hdr.section_count; ++i) {
-        const SectionEntry& sec = block.sections[i];
-        std::string_view name;
-        if (!validate_section_name_field(sec, name)) {
-            return Result<bool>::failure("invalid or forbidden section name at index " +
-                                         std::to_string(i));
+        auto name_res = validate_single_section_entry(block.sections[i], i, layout);
+        if (!name_res.ok()) {
+            return Result<bool>::failure(std::move(name_res.error));
         }
+        const std::string_view name = *name_res.value;
         if (hdr.section_count <= 32U) {
             for (uint32_t prev = 0; prev < i; ++prev) {
                 if (names[prev] == name) {
@@ -175,56 +239,6 @@ Result<bool> validate_section_entries(const WarpHeaderBlock& block) {
             }
         }
         names[i] = name;
-
-        if (sec.alignment != kWarpAlign4K && sec.alignment != kWarpAlign2M) {
-            return Result<bool>::failure("invalid alignment for section '" + std::string(name) +
-                                         "'");
-        }
-        if (sec.flags != 0U) {
-            return Result<bool>::failure("non-zero reserved flags in section '" +
-                                         std::string(name) + "'");
-        }
-        if (!all_bytes_zero_u64(std::as_bytes(std::span<const uint8_t>(sec.reserved)))) {
-            return Result<bool>::failure("non-zero reserved bytes in section '" +
-                                         std::string(name) + "'");
-        }
-        if (sec.size == 0ULL) {
-            return Result<bool>::failure("section '" + std::string(name) + "' has zero size");
-        }
-        if (sec.size > std::numeric_limits<uint64_t>::max() - (kWarpAlign4K - 1ULL)) {
-            return Result<bool>::failure("section '" + std::string(name) + "' size overflow");
-        }
-        const uint64_t expected_stored = round_up_u64(sec.size, kWarpAlign4K);
-        if (sec.stored_size != expected_stored) {
-            return Result<bool>::failure("section '" + std::string(name) +
-                                         "' stored_size mismatch");
-        }
-        if (sec.offset < kWarpHeaderSize || (sec.offset % sec.alignment) != 0ULL) {
-            return Result<bool>::failure("section '" + std::string(name) + "' offset misaligned");
-        }
-        // Check bounds against file_size BEFORE any addition/subtraction to prevent wraparound.
-        if (sec.offset > hdr.file_size || sec.stored_size > hdr.file_size - sec.offset) {
-            return Result<bool>::failure("section '" + std::string(name) +
-                                         "' extends beyond file_size");
-        }
-        if (sec.offset < prev_end) {
-            return Result<bool>::failure("section '" + std::string(name) +
-                                         "' overlaps or is not strictly monotonic");
-        }
-        if (sec.alignment == kWarpAlign4K) {
-            if (seen_2m) {
-                return Result<bool>::failure("ALIGN_4K section '" + std::string(name) +
-                                             "' appears after an ALIGN_2M section");
-            }
-            if (sec.offset != expected_next_4k) {
-                return Result<bool>::failure("ALIGN_4K section '" + std::string(name) +
-                                             "' is not packed contiguously after header");
-            }
-            expected_next_4k = sec.offset + sec.stored_size;
-        } else {
-            seen_2m = true;
-        }
-        prev_end = sec.offset + sec.stored_size;
     }
 
     if (hdr.section_count > 32U) {
@@ -299,42 +313,28 @@ Result<std::array<uint8_t, 32>> compute_header_sha256(const WarpHeaderBlock& blo
         return Result<std::array<uint8_t, 32>>::failure(std::move(hasher.error));
     }
 
-    const auto* raw = reinterpret_cast<const std::byte*>(&block);
-    constexpr size_t kCrcOff = offsetof(FileHeader, header_crc32c);
-    constexpr size_t kCrcSize = sizeof(FileHeader::header_crc32c);
-    constexpr size_t kShaOff = offsetof(FileHeader, header_sha256);
-    constexpr size_t kShaSize = sizeof(FileHeader::header_sha256);
-    constexpr std::array<std::byte, kShaSize> kZeros{};
+    FileHeader canonical_header = block.file_header;
+    canonical_header.header_crc32c = 0U;
+    std::memset(canonical_header.header_sha256, 0, sizeof(canonical_header.header_sha256));
 
-    const std::array<std::span<const std::byte>, 5> parts{
-        {
-            {raw, kCrcOff},
-            {kZeros.data(), kCrcSize},
-            {raw + kCrcOff + kCrcSize, kShaOff - (kCrcOff + kCrcSize)},
-            {kZeros.data(), kShaSize},
-            {raw + kShaOff + kShaSize, sizeof(WarpHeaderBlock) - (kShaOff + kShaSize)},
-        },
-    };
-    for (const auto part : parts) {
-        if (auto upd = hasher.value->update(part); !upd.ok()) {
-            return Result<std::array<uint8_t, 32>>::failure(std::move(upd.error));
-        }
+    if (auto upd = hasher.value->update(
+            std::as_bytes(std::span<const FileHeader, 1>(&canonical_header, 1)));
+        !upd.ok()) {
+        return Result<std::array<uint8_t, 32>>::failure(std::move(upd.error));
+    }
+    if (auto upd = hasher.value->update(std::as_bytes(std::span(block.sections))); !upd.ok()) {
+        return Result<std::array<uint8_t, 32>>::failure(std::move(upd.error));
     }
     return hasher.value->finalize();
 }
 
 uint32_t compute_header_crc32c(const WarpHeaderBlock& block) noexcept {
-    const auto* raw = reinterpret_cast<const std::byte*>(&block);
-    constexpr size_t kCrcOff = offsetof(FileHeader, header_crc32c);
-    constexpr size_t kCrcSize = sizeof(FileHeader::header_crc32c);
-    constexpr std::array<std::byte, kCrcSize> kZeroCrc{};
+    FileHeader canonical_header = block.file_header;
+    canonical_header.header_crc32c = 0U;
 
-    uint32_t crc = crc32c(std::span<const std::byte>(raw, kCrcOff), 0U);
-    crc = crc32c(std::span<const std::byte>(kZeroCrc), crc);
-    crc = crc32c(std::span<const std::byte>(raw + kCrcOff + kCrcSize,
-                                            sizeof(WarpHeaderBlock) - (kCrcOff + kCrcSize)),
-                 crc);
-    return crc;
+    const uint32_t crc =
+        crc32c(std::as_bytes(std::span<const FileHeader, 1>(&canonical_header, 1)), 0U);
+    return crc32c(std::as_bytes(std::span(block.sections)), crc);
 }
 
 Result<bool> validate_warp_header(const WarpHeaderBlock& block, uint64_t actual_file_size,

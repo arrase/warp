@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -478,6 +479,147 @@ void build_staged_views(std::span<const PlannedTensor> planned, StagedSafetensor
     }
 }
 
+Result<bool> validate_stream_range_args(const WarpFile& file, uint64_t file_offset,
+                                        uint64_t copy_bytes, uint64_t aligned_read_bytes,
+                                        const void* dst_vram, size_t dst_capacity,
+                                        const VramStreamOptions& opts) {
+    if (file.buffered_fd() < 0) {
+        return Result<bool>::failure("WarpFile is not open");
+    }
+    if (copy_bytes == 0U) {
+        return Result<bool>::failure("stream_range copy_bytes must be > 0");
+    }
+    if (dst_vram == nullptr) {
+        return Result<bool>::failure("stream_range dst_vram is null");
+    }
+    if (copy_bytes > dst_capacity) {
+        return Result<bool>::failure("stream_range copy_bytes exceeds dst_capacity");
+    }
+    if (aligned_read_bytes < copy_bytes) {
+        return Result<bool>::failure("stream_range aligned_read_bytes < copy_bytes");
+    }
+    if ((aligned_read_bytes % kWarpAlign4K) != 0ULL || (file_offset % kWarpAlign4K) != 0ULL) {
+        return Result<bool>::failure(
+            "stream_range file_offset and aligned_read_bytes must be 4096-byte aligned");
+    }
+    if (file_offset > file.file_size() || aligned_read_bytes > file.file_size() - file_offset) {
+        return Result<bool>::failure("stream_range extends past end of .warp file");
+    }
+    if (opts.slot_bytes < kWarpAlign4K || (opts.slot_bytes % kWarpAlign4K) != 0U) {
+        return Result<bool>::failure("stream_range slot_bytes must be a positive multiple of 4096");
+    }
+    return Result<bool>::success(true);
+}
+
+struct VramStreamSharedState {
+    const WarpFile* file = nullptr;
+    std::byte* dst_bytes = nullptr;
+    uint64_t file_offset = 0;
+    uint64_t copy_bytes = 0;
+    uint64_t aligned_read_bytes = 0;
+    uint64_t slot_bytes = 0;
+    uint64_t num_chunks = 0;
+    size_t slots_per_worker = 1;
+    int device_id = 0;
+    WarpReadMode read_mode = WarpReadMode::DirectWithFallback;
+
+    std::atomic<uint64_t> next_chunk{0};
+    std::atomic<bool> failed{false};
+    std::atomic<bool> any_direct{false};
+    std::atomic<bool> any_fallback{false};
+    std::mutex err_mu;
+    std::string err_msg;
+
+    void record_error(std::string msg) {
+        std::scoped_lock lock(err_mu);
+        if (err_msg.empty()) {
+            err_msg = std::move(msg);
+        }
+        failed.store(true, std::memory_order_relaxed);
+    }
+};
+
+void run_vram_stream_worker(VramStreamSharedState& shared, StagingWorkerState& state) {
+    const cudaError_t set_err = cudaSetDevice(shared.device_id);
+    if (set_err != cudaSuccess) {
+        shared.record_error(cuda_error_msg("cudaSetDevice failed in streamer worker", set_err));
+        return;
+    }
+
+    bool local_used_direct = false;
+    bool local_fell_back = false;
+    std::array<bool, 2> pending{false, false};
+    size_t turn = 0;
+
+    for (;;) {
+        if (shared.failed.load(std::memory_order_relaxed)) {
+            break;
+        }
+        const uint64_t chunk_idx = shared.next_chunk.fetch_add(1ULL, std::memory_order_relaxed);
+        if (chunk_idx >= shared.num_chunks) {
+            break;
+        }
+
+        const size_t s = turn;
+        if (shared.slots_per_worker > 1U) {
+            turn ^= 1U;
+        }
+
+        if (pending[s]) {
+            const cudaError_t ev_err = cudaEventSynchronize(state.events[s]);
+            if (ev_err != cudaSuccess) {
+                shared.record_error(cuda_error_msg("cudaEventSynchronize failed", ev_err));
+                break;
+            }
+            pending[s] = false;
+        }
+
+        const uint64_t rel = chunk_idx * shared.slot_bytes;
+        const uint64_t read_len =
+            std::min<uint64_t>(shared.slot_bytes, shared.aligned_read_bytes - rel);
+        const uint64_t xfer_len = (rel < shared.copy_bytes)
+                                      ? std::min<uint64_t>(read_len, shared.copy_bytes - rel)
+                                      : 0ULL;
+
+        auto read_res = shared.file->read_chunk_into(shared.file_offset + rel, read_len,
+                                                     state.aligned_slots[s], shared.read_mode);
+        if (!read_res.ok()) {
+            shared.record_error(std::move(read_res.error));
+            break;
+        }
+        local_used_direct = local_used_direct || read_res.value->used_direct_io;
+        local_fell_back = local_fell_back || read_res.value->fell_back_to_buffered;
+
+        if (xfer_len > 0U) {
+            const cudaError_t copy_err = cudaMemcpyAsync(
+                shared.dst_bytes + rel, state.aligned_slots[s], static_cast<size_t>(xfer_len),
+                cudaMemcpyHostToDevice, state.stream);
+            if (copy_err != cudaSuccess) {
+                shared.record_error(cuda_error_msg("cudaMemcpyAsync H2D failed", copy_err));
+                break;
+            }
+            const cudaError_t rec_err = cudaEventRecord(state.events[s], state.stream);
+            if (rec_err != cudaSuccess) {
+                shared.record_error(cuda_error_msg("cudaEventRecord failed", rec_err));
+                break;
+            }
+            pending[s] = true;
+        }
+    }
+
+    if (local_used_direct) {
+        shared.any_direct.store(true, std::memory_order_relaxed);
+    }
+    if (local_fell_back) {
+        shared.any_fallback.store(true, std::memory_order_relaxed);
+    }
+
+    const cudaError_t sync_err = cudaStreamSynchronize(state.stream);
+    if (sync_err != cudaSuccess) {
+        shared.record_error(cuda_error_msg("cudaStreamSynchronize failed", sync_err));
+    }
+}
+
 } // namespace
 
 // ---- PinnedWarpArena ----
@@ -676,31 +818,10 @@ Result<WarpReadStats> WarpVramStreamer::stream_range(const WarpFile& file, uint6
                                                      uint64_t aligned_read_bytes, void* dst_vram,
                                                      size_t dst_capacity,
                                                      const VramStreamOptions& opts) {
-    if (file.buffered_fd() < 0) {
-        return Result<WarpReadStats>::failure("WarpFile is not open");
-    }
-    if (copy_bytes == 0U) {
-        return Result<WarpReadStats>::failure("stream_range copy_bytes must be > 0");
-    }
-    if (dst_vram == nullptr) {
-        return Result<WarpReadStats>::failure("stream_range dst_vram is null");
-    }
-    if (copy_bytes > dst_capacity) {
-        return Result<WarpReadStats>::failure("stream_range copy_bytes exceeds dst_capacity");
-    }
-    if (aligned_read_bytes < copy_bytes) {
-        return Result<WarpReadStats>::failure("stream_range aligned_read_bytes < copy_bytes");
-    }
-    if ((aligned_read_bytes % kWarpAlign4K) != 0ULL || (file_offset % kWarpAlign4K) != 0ULL) {
-        return Result<WarpReadStats>::failure(
-            "stream_range file_offset and aligned_read_bytes must be 4096-byte aligned");
-    }
-    if (file_offset > file.file_size() || aligned_read_bytes > file.file_size() - file_offset) {
-        return Result<WarpReadStats>::failure("stream_range extends past end of .warp file");
-    }
-    if (opts.slot_bytes < kWarpAlign4K || (opts.slot_bytes % kWarpAlign4K) != 0U) {
-        return Result<WarpReadStats>::failure(
-            "stream_range slot_bytes must be a positive multiple of 4096");
+    if (auto valid = validate_stream_range_args(file, file_offset, copy_bytes, aligned_read_bytes,
+                                                dst_vram, dst_capacity, opts);
+        !valid.ok()) {
+        return Result<WarpReadStats>::failure(std::move(valid.error));
     }
 
     int device_id = 0;
@@ -731,122 +852,38 @@ Result<WarpReadStats> WarpVramStreamer::stream_range(const WarpFile& file, uint6
         workers.push_back(std::move(*state.value));
     }
 
-    auto* const dst_bytes = static_cast<std::byte*>(dst_vram);
-    std::atomic<uint64_t> next_chunk{0};
-    std::atomic<bool> failed{false};
-    std::atomic<bool> any_direct{false};
-    std::atomic<bool> any_fallback{false};
-    std::mutex err_mu;
-    std::string err_msg;
-
-    auto record_error = [&](std::string msg) {
-        std::scoped_lock lock(err_mu);
-        if (err_msg.empty()) {
-            err_msg = std::move(msg);
-        }
-        failed.store(true, std::memory_order_relaxed);
-    };
-
-    auto run_worker = [&](size_t worker_idx) {
-        StagingWorkerState& state = workers[worker_idx];
-        const cudaError_t set_err = cudaSetDevice(device_id);
-        if (set_err != cudaSuccess) {
-            record_error(cuda_error_msg("cudaSetDevice failed in streamer worker", set_err));
-            return;
-        }
-
-        bool local_used_direct = false;
-        bool local_fell_back = false;
-        std::array<bool, 2> pending{false, false};
-        size_t turn = 0;
-
-        for (;;) {
-            if (failed.load(std::memory_order_relaxed)) {
-                break;
-            }
-            const uint64_t chunk_idx = next_chunk.fetch_add(1ULL, std::memory_order_relaxed);
-            if (chunk_idx >= num_chunks) {
-                break;
-            }
-
-            const size_t s = turn;
-            if (slots_per_worker > 1U) {
-                turn ^= 1U;
-            }
-
-            if (pending[s]) {
-                const cudaError_t ev_err = cudaEventSynchronize(state.events[s]);
-                if (ev_err != cudaSuccess) {
-                    record_error(cuda_error_msg("cudaEventSynchronize failed", ev_err));
-                    break;
-                }
-                pending[s] = false;
-            }
-
-            const uint64_t rel = chunk_idx * slot_bytes;
-            const uint64_t read_len = std::min<uint64_t>(slot_bytes, aligned_read_bytes - rel);
-            const uint64_t xfer_len =
-                (rel < copy_bytes) ? std::min<uint64_t>(read_len, copy_bytes - rel) : 0ULL;
-
-            auto read_res = file.read_chunk_into(file_offset + rel, read_len,
-                                                 state.aligned_slots[s], opts.read_mode);
-            if (!read_res.ok()) {
-                record_error(std::move(read_res.error));
-                break;
-            }
-            local_used_direct = local_used_direct || read_res.value->used_direct_io;
-            local_fell_back = local_fell_back || read_res.value->fell_back_to_buffered;
-
-            if (xfer_len > 0U) {
-                const cudaError_t copy_err = cudaMemcpyAsync(
-                    dst_bytes + rel, state.aligned_slots[s], static_cast<size_t>(xfer_len),
-                    cudaMemcpyHostToDevice, state.stream);
-                if (copy_err != cudaSuccess) {
-                    record_error(cuda_error_msg("cudaMemcpyAsync H2D failed", copy_err));
-                    break;
-                }
-                const cudaError_t rec_err = cudaEventRecord(state.events[s], state.stream);
-                if (rec_err != cudaSuccess) {
-                    record_error(cuda_error_msg("cudaEventRecord failed", rec_err));
-                    break;
-                }
-                pending[s] = true;
-            }
-        }
-
-        if (local_used_direct) {
-            any_direct.store(true, std::memory_order_relaxed);
-        }
-        if (local_fell_back) {
-            any_fallback.store(true, std::memory_order_relaxed);
-        }
-
-        const cudaError_t sync_err = cudaStreamSynchronize(state.stream);
-        if (sync_err != cudaSuccess) {
-            record_error(cuda_error_msg("cudaStreamSynchronize failed", sync_err));
-        }
-    };
+    VramStreamSharedState shared;
+    shared.file = &file;
+    shared.dst_bytes = static_cast<std::byte*>(dst_vram);
+    shared.file_offset = file_offset;
+    shared.copy_bytes = copy_bytes;
+    shared.aligned_read_bytes = aligned_read_bytes;
+    shared.slot_bytes = slot_bytes;
+    shared.num_chunks = num_chunks;
+    shared.slots_per_worker = slots_per_worker;
+    shared.device_id = device_id;
+    shared.read_mode = opts.read_mode;
 
     if (num_workers == 1U) {
-        run_worker(0U);
+        run_vram_stream_worker(shared, workers[0]);
     } else {
         std::vector<std::jthread> pool;
         pool.reserve(num_workers - 1U);
         for (size_t i = 1; i < num_workers; ++i) {
-            pool.emplace_back(run_worker, i);
+            pool.emplace_back(run_vram_stream_worker, std::ref(shared), std::ref(workers[i]));
         }
-        run_worker(0U);
+        run_vram_stream_worker(shared, workers[0]);
     }
 
-    if (failed.load(std::memory_order_relaxed)) {
-        return Result<WarpReadStats>::failure(std::move(err_msg));
+    if (shared.failed.load(std::memory_order_relaxed)) {
+        return Result<WarpReadStats>::failure(std::move(shared.err_msg));
     }
 
     WarpReadStats stats;
     stats.bytes_read = aligned_read_bytes;
-    stats.fell_back_to_buffered = any_fallback.load(std::memory_order_relaxed);
+    stats.fell_back_to_buffered = shared.any_fallback.load(std::memory_order_relaxed);
     stats.used_direct_io =
-        any_direct.load(std::memory_order_relaxed) && !stats.fell_back_to_buffered;
+        shared.any_direct.load(std::memory_order_relaxed) && !stats.fell_back_to_buffered;
     return Result<WarpReadStats>::success(stats);
 }
 

@@ -492,6 +492,87 @@ void SafetensorsFile::advise_sequential() const noexcept {
     }
 }
 
+Result<SafetensorsCheckpoint>
+SafetensorsCheckpoint::open_single_file(const std::filesystem::path& canon_file) {
+    auto sf = SafetensorsFile::open(canon_file);
+    if (!sf.ok()) {
+        return Result<SafetensorsCheckpoint>::failure(std::move(sf.error));
+    }
+    SafetensorsCheckpoint ckpt;
+    ckpt.root_dir_ = canon_file.parent_path();
+    ckpt.shards_.push_back(std::move(*sf.value));
+    const auto& tensors = ckpt.shards_[0].tensors();
+    ckpt.tensor_names_.reserve(tensors.size());
+    ckpt.index_.reserve(tensors.size());
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        ckpt.tensor_names_.push_back(tensors[i].name);
+        ckpt.index_.try_emplace(tensors[i].name, Ref{.shard_index = 0, .tensor_index = i});
+    }
+    return Result<SafetensorsCheckpoint>::success(std::move(ckpt));
+}
+
+Result<SafetensorsCheckpoint>
+SafetensorsCheckpoint::open_indexed_dir(const std::filesystem::path& canon_dir,
+                                        const std::filesystem::path& index_path) {
+    std::ifstream stream(index_path, std::ios::binary);
+    if (!stream.is_open()) {
+        return Result<SafetensorsCheckpoint>::failure("failed to open '" + index_path.string() +
+                                                      "'");
+    }
+    const nlohmann::json doc = nlohmann::json::parse(stream, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object()) {
+        return Result<SafetensorsCheckpoint>::failure("malformed JSON in '" + index_path.string() +
+                                                      "'");
+    }
+    const auto wm_it = doc.find("weight_map");
+    if (wm_it == doc.end() || !wm_it->is_object() || wm_it->empty()) {
+        return Result<SafetensorsCheckpoint>::failure("missing or empty weight_map in '" +
+                                                      index_path.string() + "'");
+    }
+
+    SafetensorsCheckpoint ckpt;
+    ckpt.root_dir_ = canon_dir;
+    StringMap<size_t> shard_indices;
+    ckpt.index_.reserve(wm_it->size());
+    ckpt.tensor_names_.reserve(wm_it->size());
+
+    for (auto it = wm_it->begin(); it != wm_it->end(); ++it) {
+        if (!it.value().is_string()) {
+            return Result<SafetensorsCheckpoint>::failure("non-string shard filename for tensor '" +
+                                                          it.key() + "'");
+        }
+        const auto& shard_name = it.value().get_ref<const std::string&>();
+        auto shard_it = shard_indices.find(shard_name);
+        if (shard_it == shard_indices.end()) {
+            auto resolved = resolve_shard_path(canon_dir, shard_name);
+            if (!resolved.ok()) {
+                return Result<SafetensorsCheckpoint>::failure(std::move(resolved.error));
+            }
+            auto opened = SafetensorsFile::open(*resolved.value);
+            if (!opened.ok()) {
+                return Result<SafetensorsCheckpoint>::failure(std::move(opened.error));
+            }
+            const size_t new_idx = ckpt.shards_.size();
+            ckpt.shards_.push_back(std::move(*opened.value));
+            shard_it = shard_indices.emplace(shard_name, new_idx).first;
+        }
+
+        const size_t s_idx = shard_it->second;
+        const SafetensorsFile& shard = ckpt.shards_[s_idx];
+        const TensorInfo* info = shard.find(it.key());
+        if (info == nullptr) {
+            return Result<SafetensorsCheckpoint>::failure(
+                "tensor '" + it.key() + "' missing from shard '" + shard_name + "'");
+        }
+        const auto t_idx = static_cast<size_t>(info - shard.tensors().data());
+        ckpt.tensor_names_.push_back(it.key());
+        ckpt.index_.try_emplace(it.key(), Ref{.shard_index = s_idx, .tensor_index = t_idx});
+    }
+
+    std::ranges::sort(ckpt.tensor_names_);
+    return Result<SafetensorsCheckpoint>::success(std::move(ckpt));
+}
+
 Result<SafetensorsCheckpoint> SafetensorsCheckpoint::open(const std::filesystem::path& path) {
     std::error_code ec;
     const std::filesystem::path canon = std::filesystem::canonical(path, ec);
@@ -501,21 +582,7 @@ Result<SafetensorsCheckpoint> SafetensorsCheckpoint::open(const std::filesystem:
     }
 
     if (std::filesystem::is_regular_file(canon, ec)) {
-        auto sf = SafetensorsFile::open(canon);
-        if (!sf.ok()) {
-            return Result<SafetensorsCheckpoint>::failure(std::move(sf.error));
-        }
-        SafetensorsCheckpoint ckpt;
-        ckpt.root_dir_ = canon.parent_path();
-        ckpt.shards_.push_back(std::move(*sf.value));
-        const auto& tensors = ckpt.shards_[0].tensors();
-        ckpt.tensor_names_.reserve(tensors.size());
-        ckpt.index_.reserve(tensors.size());
-        for (size_t i = 0; i < tensors.size(); ++i) {
-            ckpt.tensor_names_.push_back(tensors[i].name);
-            ckpt.index_.try_emplace(tensors[i].name, Ref{.shard_index = 0, .tensor_index = i});
-        }
-        return Result<SafetensorsCheckpoint>::success(std::move(ckpt));
+        return open_single_file(canon);
     }
 
     if (!std::filesystem::is_directory(canon, ec)) {
@@ -525,68 +592,12 @@ Result<SafetensorsCheckpoint> SafetensorsCheckpoint::open(const std::filesystem:
 
     const std::filesystem::path index_path = canon / "model.safetensors.index.json";
     if (std::filesystem::is_regular_file(index_path, ec)) {
-        std::ifstream stream(index_path, std::ios::binary);
-        if (!stream.is_open()) {
-            return Result<SafetensorsCheckpoint>::failure("failed to open '" + index_path.string() +
-                                                          "'");
-        }
-        const nlohmann::json doc = nlohmann::json::parse(stream, nullptr, false);
-        if (doc.is_discarded() || !doc.is_object()) {
-            return Result<SafetensorsCheckpoint>::failure("malformed JSON in '" +
-                                                          index_path.string() + "'");
-        }
-        const auto wm_it = doc.find("weight_map");
-        if (wm_it == doc.end() || !wm_it->is_object() || wm_it->empty()) {
-            return Result<SafetensorsCheckpoint>::failure("missing or empty weight_map in '" +
-                                                          index_path.string() + "'");
-        }
-
-        SafetensorsCheckpoint ckpt;
-        ckpt.root_dir_ = canon;
-        StringMap<size_t> shard_indices;
-        ckpt.index_.reserve(wm_it->size());
-        ckpt.tensor_names_.reserve(wm_it->size());
-
-        for (auto it = wm_it->begin(); it != wm_it->end(); ++it) {
-            if (!it.value().is_string()) {
-                return Result<SafetensorsCheckpoint>::failure(
-                    "non-string shard filename for tensor '" + it.key() + "'");
-            }
-            const auto& shard_name = it.value().get_ref<const std::string&>();
-            auto shard_it = shard_indices.find(shard_name);
-            if (shard_it == shard_indices.end()) {
-                auto resolved = resolve_shard_path(canon, shard_name);
-                if (!resolved.ok()) {
-                    return Result<SafetensorsCheckpoint>::failure(std::move(resolved.error));
-                }
-                auto opened = SafetensorsFile::open(*resolved.value);
-                if (!opened.ok()) {
-                    return Result<SafetensorsCheckpoint>::failure(std::move(opened.error));
-                }
-                const size_t new_idx = ckpt.shards_.size();
-                ckpt.shards_.push_back(std::move(*opened.value));
-                shard_it = shard_indices.emplace(shard_name, new_idx).first;
-            }
-
-            const size_t s_idx = shard_it->second;
-            const SafetensorsFile& shard = ckpt.shards_[s_idx];
-            const TensorInfo* info = shard.find(it.key());
-            if (info == nullptr) {
-                return Result<SafetensorsCheckpoint>::failure(
-                    "tensor '" + it.key() + "' missing from shard '" + shard_name + "'");
-            }
-            const auto t_idx = static_cast<size_t>(info - shard.tensors().data());
-            ckpt.tensor_names_.push_back(it.key());
-            ckpt.index_.try_emplace(it.key(), Ref{.shard_index = s_idx, .tensor_index = t_idx});
-        }
-
-        std::ranges::sort(ckpt.tensor_names_);
-        return Result<SafetensorsCheckpoint>::success(std::move(ckpt));
+        return open_indexed_dir(canon, index_path);
     }
 
     const std::filesystem::path single_model = canon / "model.safetensors";
     if (std::filesystem::is_regular_file(single_model, ec)) {
-        return open(single_model);
+        return open_single_file(single_model);
     }
 
     std::vector<std::filesystem::path> found_files;
@@ -596,7 +607,7 @@ Result<SafetensorsCheckpoint> SafetensorsCheckpoint::open(const std::filesystem:
         }
     }
     if (found_files.size() == 1U) {
-        return open(found_files[0]);
+        return open_single_file(found_files[0]);
     }
     return Result<SafetensorsCheckpoint>::failure(
         "no model.safetensors.index.json or unambiguous .safetensors file in '" + canon.string() +
