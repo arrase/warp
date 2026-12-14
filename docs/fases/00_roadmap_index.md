@@ -1,6 +1,6 @@
 # Índice Maestro de Fases / Sprints de Implementación — WarpInfer MVP v1.0
 
-> **Documento fuente vinculante:** [warpinfer_mvp_v1_spec.md](../warpinfer_mvp_v1_spec.md) (`v1.0, Rev. 1.1`, `sm_120`, `CUDA 13.1`, Multimodal, `103,000 – 142,000 LOC`).
+> **Documento fuente vinculante:** [warpinfer_mvp_v1_spec.md](../desing/warpinfer_mvp_v1_spec.md) (`v1.0, Rev. 1.1`, `sm_120`, `CUDA 13.1`, Multimodal, `103,000 – 142,000 LOC`).
 >
 > **Propósito de este directorio:** Desglosar la construcción completa de WarpInfer desde `0 LOC` hasta el **MVP v1.0 en producción** en **26 sprints granulares y secuenciales** alineados con los 6 escalones oficiales (`v0.0` → `v1.0`). Cada fichero define con precisión **qué se construye**, **cuál es el objetivo final del sprint**, **qué artefactos/objetos tangibles existen al terminarlo**, **qué funciona y cómo se comprueba/valida empíricamente**, e incluye **pegados literalmente los fragmentos normativos correspondientes** de la especificación maestra.
 
