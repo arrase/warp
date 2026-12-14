@@ -18,6 +18,7 @@ jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       security-events: write # Required to upload SARIF results to GitHub Code Scanning.
@@ -40,17 +41,25 @@ jobs:
         if: matrix.language == 'c-cpp'
         uses: $/.github/actions/setup-cuda-deps
 
+      - name: Configure CMake before CodeQL tracing
+        if: matrix.language == 'c-cpp'
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
       - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           queries: security-and-quality
 
-      - name: Build C++ targets
+      - name: Build C/C++ translation units (excluding nvcc)
         if: matrix.language == 'c-cpp'
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build
+          mapfile -t cxx_objs < <(
+            jq -r --arg prefix "$PWD/build/" \
+              '.[] | select(.file | test("\\.(c|cc|cpp|cxx)$")) | .output | ltrimstr($prefix)' \
+              build/compile_commands.json
+          )
+          ninja -C build "${cxx_objs[@]}"
 
       - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
