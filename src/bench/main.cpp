@@ -44,8 +44,10 @@ int main(int argc, char** argv) {
     int warmup = 10;
     int iters = 50;
 
-    for (int i = 1; i < argc; ++i) {
+    int i = 1;
+    while (i < argc) {
         const std::string_view arg(argv[i]);
+        ++i;
         if (arg == "--help" || arg == "-h") {
             print_usage(std::cout);
             return 0;
@@ -55,35 +57,28 @@ int main(int argc, char** argv) {
             continue;
         }
         if (arg == "--output") {
-            if (i + 1 >= argc || std::string_view(argv[i + 1]).empty()) {
+            if (i >= argc || std::string_view(argv[i]).empty()) {
                 std::cerr << "error: --output requires a non-empty file path\n";
                 return 1;
             }
-            output_path = argv[++i];
+            output_path = argv[i];
+            ++i;
             continue;
         }
         if (arg == "--warmup") {
-            if (i + 1 >= argc) {
+            if (i >= argc || !parse_int(argv[i], warmup)) {
                 std::cerr << "error: --warmup requires an integer value\n";
                 return 1;
             }
             ++i;
-            if (!parse_int(argv[i], warmup)) {
-                std::cerr << "error: --warmup requires an integer value\n";
-                return 1;
-            }
             continue;
         }
         if (arg == "--iters") {
-            if (i + 1 >= argc) {
+            if (i >= argc || !parse_int(argv[i], iters)) {
                 std::cerr << "error: --iters requires an integer value\n";
                 return 1;
             }
             ++i;
-            if (!parse_int(argv[i], iters)) {
-                std::cerr << "error: --iters requires an integer value\n";
-                return 1;
-            }
             continue;
         }
         std::cerr << "error: unknown argument '" << arg << "'\n";

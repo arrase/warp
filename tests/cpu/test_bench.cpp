@@ -121,7 +121,7 @@ TEST(MeasureCpuTest, ExecutesWarmupAndMeasuredIterations) {
     EXPECT_THROW((void)measure_cpu_ms(1, 0, [] {}), std::invalid_argument);
 }
 
-TEST(JsonSchemaTest, SerializesExactV1SchemaNullablesAndThrottleDerivation) {
+BenchResult make_sample_bench_result() {
     BenchResult result;
     result.git_sha = "deadbeef";
     result.build_type = "Release";
@@ -167,7 +167,11 @@ TEST(JsonSchemaTest, SerializesExactV1SchemaNullablesAndThrottleDerivation) {
 
     result.cases.push_back(case_unthrottled);
     result.cases.push_back(case_no_telemetry);
+    return result;
+}
 
+TEST(JsonSchemaTest, SerializesExactV1RootMetadata) {
+    const BenchResult result = make_sample_bench_result();
     const auto j = nlohmann::json::parse(to_json(result));
 
     const std::set<std::string> expected_root_keys{
@@ -194,7 +198,11 @@ TEST(JsonSchemaTest, SerializesExactV1SchemaNullablesAndThrottleDerivation) {
     EXPECT_EQ(j.at("clocks_event_reasons").get<uint64_t>(), 0x04ULL);
     EXPECT_TRUE(j.at("model_id").is_null());
     EXPECT_TRUE(j.at("model_sha256").is_null());
+}
 
+TEST(JsonSchemaTest, SerializesExactV1CasesNullablesAndThrottleDerivation) {
+    BenchResult result = make_sample_bench_result();
+    const auto j = nlohmann::json::parse(to_json(result));
     ASSERT_EQ(j.at("cases").size(), 2U);
 
     const std::set<std::string> expected_case_keys{

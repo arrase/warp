@@ -231,6 +231,156 @@ Result<std::string> sha256_file(const std::filesystem::path& path) {
         bytes_to_hex(std::span<const unsigned char>(digest.data(), digest_len)));
 }
 
+namespace {
+
+struct VerifiedManifestFiles {
+    std::unordered_map<std::string, std::string> hashes;
+    std::unordered_map<std::string, std::filesystem::path> paths;
+};
+
+Result<nlohmann::json> load_manifest_json(const std::filesystem::path& root_canon) {
+    const std::filesystem::path manifest_path = root_canon / "manifest.json";
+    std::ifstream manifest_stream(manifest_path, std::ios::binary);
+    if (!manifest_stream.is_open()) {
+        return Result<nlohmann::json>::failure("missing manifest.json in '" + root_canon.string() +
+                                               "'");
+    }
+    const nlohmann::json manifest = nlohmann::json::parse(manifest_stream, nullptr, false);
+    if (manifest.is_discarded() || !manifest.is_object()) {
+        return Result<nlohmann::json>::failure("malformed manifest.json in '" +
+                                               root_canon.string() + "'");
+    }
+    return Result<nlohmann::json>::success(manifest);
+}
+
+Result<VerifiedManifestFiles> verify_manifest_files(const std::filesystem::path& root_canon,
+                                                    const nlohmann::json& hashes_obj) {
+    VerifiedManifestFiles verified;
+    for (auto it = hashes_obj.begin(); it != hashes_obj.end(); ++it) {
+        if (!it.value().is_string()) {
+            return Result<VerifiedManifestFiles>::failure("invalid SHA-256 value for '" + it.key() +
+                                                          "'");
+        }
+        const auto& expected_hex = it.value().get_ref<const std::string&>();
+        if (!is_valid_sha256_hex(expected_hex)) {
+            return Result<VerifiedManifestFiles>::failure("SHA-256 digest for '" + it.key() +
+                                                          "' must be 64 lowercase hex characters");
+        }
+
+        auto resolved = resolve_package_file(root_canon, it.key());
+        if (!resolved.ok()) {
+            return Result<VerifiedManifestFiles>::failure(resolved.error);
+        }
+
+        auto actual_hash = sha256_file(*resolved.value);
+        if (!actual_hash.ok()) {
+            return Result<VerifiedManifestFiles>::failure(actual_hash.error);
+        }
+        if (*actual_hash.value != expected_hex) {
+            return Result<VerifiedManifestFiles>::failure("SHA-256 mismatch for '" + it.key() +
+                                                          "': expected " + expected_hex + ", got " +
+                                                          *actual_hash.value);
+        }
+
+        verified.hashes.emplace(it.key(), expected_hex);
+        verified.paths.emplace(it.key(), std::move(*resolved.value));
+    }
+    return Result<VerifiedManifestFiles>::success(std::move(verified));
+}
+
+Result<GoldenTensorEntry>
+parse_manifest_tensor_entry(const nlohmann::json& entry,
+                            const std::unordered_map<std::string, std::filesystem::path>& paths,
+                            std::unordered_set<std::string>& seen_names,
+                            std::unordered_map<std::string, SafetensorsFile>& open_files) {
+    if (!entry.is_object()) {
+        return Result<GoldenTensorEntry>::failure("manifest tensors entry is not an object");
+    }
+
+    const auto name_it = entry.find("name");
+    const auto file_it = entry.find("file");
+    const auto dtype_it = entry.find("dtype");
+    const auto shape_it = entry.find("shape");
+    if (name_it == entry.end() || !name_it->is_string() ||
+        name_it->get_ref<const std::string&>().empty() || file_it == entry.end() ||
+        !file_it->is_string() || dtype_it == entry.end() || !dtype_it->is_string() ||
+        shape_it == entry.end() || !shape_it->is_array()) {
+        return Result<GoldenTensorEntry>::failure(
+            "manifest tensors entry has missing or invalid fields");
+    }
+
+    const auto& name = name_it->get_ref<const std::string&>();
+    if (!seen_names.insert(name).second) {
+        return Result<GoldenTensorEntry>::failure("duplicate tensor in manifest: '" + name + "'");
+    }
+
+    const auto& rel_file = file_it->get_ref<const std::string&>();
+    const auto path_it = paths.find(rel_file);
+    if (path_it == paths.end()) {
+        std::string msg = "tensor '";
+        msg.append(name);
+        msg.append("' references file absent from files_sha256: '");
+        msg.append(rel_file);
+        msg.push_back('\'');
+        return Result<GoldenTensorEntry>::failure(std::move(msg));
+    }
+
+    const std::optional<DType> dtype = parse_dtype(dtype_it->get_ref<const std::string&>());
+    if (!dtype.has_value()) {
+        return Result<GoldenTensorEntry>::failure("unsupported dtype '" +
+                                                  dtype_it->get_ref<const std::string&>() +
+                                                  "' for tensor '" + name + "'");
+    }
+
+    std::vector<uint64_t> shape;
+    shape.reserve(shape_it->size());
+    for (const nlohmann::json& dim_json : *shape_it) {
+        uint64_t dim = 0;
+        if (!parse_u64(dim_json, dim)) {
+            return Result<GoldenTensorEntry>::failure("invalid shape dimension for tensor '" +
+                                                      name + "'");
+        }
+        shape.push_back(dim);
+    }
+
+    if (!open_files.contains(rel_file)) {
+        auto sf = SafetensorsFile::open(path_it->second);
+        if (!sf.ok()) {
+            return Result<GoldenTensorEntry>::failure(sf.error);
+        }
+        open_files.emplace(rel_file, std::move(*sf.value));
+    }
+
+    const SafetensorsFile& sf = open_files.at(rel_file);
+    const TensorInfo* info = sf.find(name);
+    if (info == nullptr) {
+        std::string msg = "tensor '";
+        msg.append(name);
+        msg.append("' missing from safetensors file '");
+        msg.append(rel_file);
+        msg.push_back('\'');
+        return Result<GoldenTensorEntry>::failure(std::move(msg));
+    }
+    if (info->dtype != *dtype) {
+        return Result<GoldenTensorEntry>::failure("dtype mismatch for tensor '" + name +
+                                                  "': manifest=" + std::string(dtype_name(*dtype)) +
+                                                  ", file=" + std::string(dtype_name(info->dtype)));
+    }
+    if (info->shape != shape) {
+        return Result<GoldenTensorEntry>::failure("shape mismatch for tensor '" + name +
+                                                  "' between manifest and safetensors file");
+    }
+
+    return Result<GoldenTensorEntry>::success(GoldenTensorEntry{
+        .name = name,
+        .file = rel_file,
+        .dtype = *dtype,
+        .shape = std::move(shape),
+    });
+}
+
+} // namespace
+
 Result<GoldenPackage> GoldenPackage::open(const std::filesystem::path& dir) {
     std::error_code ec;
     const std::filesystem::path root_canon = std::filesystem::canonical(dir, ec);
@@ -239,18 +389,11 @@ Result<GoldenPackage> GoldenPackage::open(const std::filesystem::path& dir) {
                                               dir.string() + "'");
     }
 
-    const std::filesystem::path manifest_path = root_canon / "manifest.json";
-    std::ifstream manifest_stream(manifest_path, std::ios::binary);
-    if (!manifest_stream.is_open()) {
-        return Result<GoldenPackage>::failure("missing manifest.json in '" + root_canon.string() +
-                                              "'");
+    auto manifest_res = load_manifest_json(root_canon);
+    if (!manifest_res.ok()) {
+        return Result<GoldenPackage>::failure(std::move(manifest_res.error));
     }
-
-    const nlohmann::json manifest = nlohmann::json::parse(manifest_stream, nullptr, false);
-    if (manifest.is_discarded() || !manifest.is_object()) {
-        return Result<GoldenPackage>::failure("malformed manifest.json in '" + root_canon.string() +
-                                              "'");
-    }
+    const nlohmann::json& manifest = *manifest_res.value;
 
     const auto sv_it = manifest.find("schema_version");
     if (sv_it == manifest.end() || sv_it->is_boolean() || !sv_it->is_number_integer() ||
@@ -275,38 +418,9 @@ Result<GoldenPackage> GoldenPackage::open(const std::filesystem::path& dir) {
         return Result<GoldenPackage>::failure("manifest files_sha256 must be a non-empty object");
     }
 
-    GoldenPackage pkg;
-    pkg.repo_id_ = repo_it->get<std::string>();
-    pkg.revision_ = rev_it->get<std::string>();
-
-    std::unordered_map<std::string, std::filesystem::path> resolved_paths;
-    for (auto it = hashes_it->begin(); it != hashes_it->end(); ++it) {
-        if (!it.value().is_string()) {
-            return Result<GoldenPackage>::failure("invalid SHA-256 value for '" + it.key() + "'");
-        }
-        const auto& expected_hex = it.value().get_ref<const std::string&>();
-        if (!is_valid_sha256_hex(expected_hex)) {
-            return Result<GoldenPackage>::failure("SHA-256 digest for '" + it.key() +
-                                                  "' must be 64 lowercase hex characters");
-        }
-
-        auto resolved = resolve_package_file(root_canon, it.key());
-        if (!resolved.ok()) {
-            return Result<GoldenPackage>::failure(resolved.error);
-        }
-
-        auto actual_hash = sha256_file(*resolved.value);
-        if (!actual_hash.ok()) {
-            return Result<GoldenPackage>::failure(actual_hash.error);
-        }
-        if (*actual_hash.value != expected_hex) {
-            return Result<GoldenPackage>::failure("SHA-256 mismatch for '" + it.key() +
-                                                  "': expected " + expected_hex + ", got " +
-                                                  *actual_hash.value);
-        }
-
-        pkg.files_sha256_.emplace(it.key(), expected_hex);
-        resolved_paths.emplace(it.key(), std::move(*resolved.value));
+    auto verified_files = verify_manifest_files(root_canon, *hashes_it);
+    if (!verified_files.ok()) {
+        return Result<GoldenPackage>::failure(std::move(verified_files.error));
     }
 
     const auto tensors_it = manifest.find("tensors");
@@ -314,94 +428,20 @@ Result<GoldenPackage> GoldenPackage::open(const std::filesystem::path& dir) {
         return Result<GoldenPackage>::failure("manifest tensors must be a non-empty array");
     }
 
+    GoldenPackage pkg;
+    pkg.repo_id_ = repo_it->get<std::string>();
+    pkg.revision_ = rev_it->get<std::string>();
+    pkg.files_sha256_ = std::move(verified_files.value->hashes);
+
     std::unordered_set<std::string> seen_names;
-    for (size_t i = 0; i < tensors_it->size(); ++i) {
-        const nlohmann::json& entry = (*tensors_it)[i];
-        if (!entry.is_object()) {
-            return Result<GoldenPackage>::failure("manifest tensors entry is not an object");
+    for (const nlohmann::json& entry : *tensors_it) {
+        auto parsed =
+            parse_manifest_tensor_entry(entry, verified_files.value->paths, seen_names, pkg.files_);
+        if (!parsed.ok()) {
+            return Result<GoldenPackage>::failure(std::move(parsed.error));
         }
-
-        const auto name_it = entry.find("name");
-        const auto file_it = entry.find("file");
-        const auto dtype_it = entry.find("dtype");
-        const auto shape_it = entry.find("shape");
-        if (name_it == entry.end() || !name_it->is_string() ||
-            name_it->get_ref<const std::string&>().empty() || file_it == entry.end() ||
-            !file_it->is_string() || dtype_it == entry.end() || !dtype_it->is_string() ||
-            shape_it == entry.end() || !shape_it->is_array()) {
-            return Result<GoldenPackage>::failure(
-                "manifest tensors entry has missing or invalid fields");
-        }
-
-        const auto& name = name_it->get_ref<const std::string&>();
-        if (!seen_names.insert(name).second) {
-            return Result<GoldenPackage>::failure("duplicate tensor in manifest: '" + name + "'");
-        }
-
-        const auto& rel_file = file_it->get_ref<const std::string&>();
-        const auto path_it = resolved_paths.find(rel_file);
-        if (path_it == resolved_paths.end()) {
-            std::string msg = "tensor '";
-            msg.append(name);
-            msg.append("' references file absent from files_sha256: '");
-            msg.append(rel_file);
-            msg.push_back('\'');
-            return Result<GoldenPackage>::failure(std::move(msg));
-        }
-
-        const std::optional<DType> dtype = parse_dtype(dtype_it->get_ref<const std::string&>());
-        if (!dtype.has_value()) {
-            return Result<GoldenPackage>::failure("unsupported dtype '" +
-                                                  dtype_it->get_ref<const std::string&>() +
-                                                  "' for tensor '" + name + "'");
-        }
-
-        std::vector<uint64_t> shape;
-        shape.reserve(shape_it->size());
-        for (const nlohmann::json& dim_json : *shape_it) {
-            uint64_t dim = 0;
-            if (!parse_u64(dim_json, dim)) {
-                return Result<GoldenPackage>::failure("invalid shape dimension for tensor '" +
-                                                      name + "'");
-            }
-            shape.push_back(dim);
-        }
-
-        if (!pkg.files_.contains(rel_file)) {
-            auto sf = SafetensorsFile::open(path_it->second);
-            if (!sf.ok()) {
-                return Result<GoldenPackage>::failure(sf.error);
-            }
-            pkg.files_.emplace(rel_file, std::move(*sf.value));
-        }
-
-        const SafetensorsFile& sf = pkg.files_.at(rel_file);
-        const TensorInfo* info = sf.find(name);
-        if (info == nullptr) {
-            std::string msg = "tensor '";
-            msg.append(name);
-            msg.append("' missing from safetensors file '");
-            msg.append(rel_file);
-            msg.push_back('\'');
-            return Result<GoldenPackage>::failure(std::move(msg));
-        }
-        if (info->dtype != *dtype) {
-            return Result<GoldenPackage>::failure("dtype mismatch for tensor '" + name +
-                                                  "': manifest=" + std::string(dtype_name(*dtype)) +
-                                                  ", file=" + std::string(dtype_name(info->dtype)));
-        }
-        if (info->shape != shape) {
-            return Result<GoldenPackage>::failure("shape mismatch for tensor '" + name +
-                                                  "' between manifest and safetensors file");
-        }
-
-        pkg.tensor_index_.emplace(name, pkg.tensors_.size());
-        pkg.tensors_.push_back(GoldenTensorEntry{
-            .name = name,
-            .file = rel_file,
-            .dtype = *dtype,
-            .shape = std::move(shape),
-        });
+        pkg.tensor_index_.emplace(parsed.value->name, pkg.tensors_.size());
+        pkg.tensors_.push_back(std::move(*parsed.value));
     }
 
     return Result<GoldenPackage>::success(std::move(pkg));

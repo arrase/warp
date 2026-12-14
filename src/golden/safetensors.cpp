@@ -42,6 +42,73 @@ bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     return true;
 }
 
+Result<TensorInfo> parse_tensor_entry(const std::string& name, const nlohmann::json& entry,
+                                      uint64_t data_section_offset, uint64_t data_section_size) {
+    if (!entry.is_object()) {
+        return Result<TensorInfo>::failure("tensor entry '" + name + "' is not a JSON object");
+    }
+
+    const auto dtype_it = entry.find("dtype");
+    const auto shape_it = entry.find("shape");
+    const auto offsets_it = entry.find("data_offsets");
+    if (dtype_it == entry.end() || !dtype_it->is_string() || shape_it == entry.end() ||
+        !shape_it->is_array() || offsets_it == entry.end() || !offsets_it->is_array() ||
+        offsets_it->size() != 2) {
+        return Result<TensorInfo>::failure(
+            "tensor entry '" + name + "' is missing required fields (dtype, shape, data_offsets)");
+    }
+
+    const std::optional<DType> dtype = parse_dtype(dtype_it->get_ref<const std::string&>());
+    if (!dtype.has_value()) {
+        return Result<TensorInfo>::failure("unsupported dtype '" +
+                                           dtype_it->get_ref<const std::string&>() +
+                                           "' for tensor '" + name + "'");
+    }
+
+    std::vector<uint64_t> shape;
+    shape.reserve(shape_it->size());
+    uint64_t elem_count = 1;
+    for (const nlohmann::json& dim_json : *shape_it) {
+        uint64_t dim = 0;
+        if (!parse_u64(dim_json, dim)) {
+            return Result<TensorInfo>::failure("invalid dimension in shape for tensor '" + name +
+                                               "'");
+        }
+        if (!checked_mul_u64(elem_count, dim, elem_count)) {
+            return Result<TensorInfo>::failure("shape element count overflow for tensor '" + name +
+                                               "'");
+        }
+        shape.push_back(dim);
+    }
+
+    uint64_t expected_nbytes = 0;
+    if (!checked_mul_u64(elem_count, static_cast<uint64_t>(dtype_size(*dtype)), expected_nbytes)) {
+        return Result<TensorInfo>::failure("tensor byte size overflow for tensor '" + name + "'");
+    }
+
+    uint64_t begin_off = 0;
+    uint64_t end_off = 0;
+    if (!parse_u64((*offsets_it)[0], begin_off) || !parse_u64((*offsets_it)[1], end_off)) {
+        return Result<TensorInfo>::failure("invalid data_offsets for tensor '" + name + "'");
+    }
+    if (begin_off > end_off || end_off > data_section_size) {
+        return Result<TensorInfo>::failure("data_offsets out of bounds for tensor '" + name + "'");
+    }
+
+    const uint64_t actual_nbytes = end_off - begin_off;
+    if (actual_nbytes != expected_nbytes) {
+        return Result<TensorInfo>::failure("byte length mismatch for tensor '" + name + "'");
+    }
+
+    TensorInfo info;
+    info.name = name;
+    info.dtype = *dtype;
+    info.shape = std::move(shape);
+    info.data_offset = data_section_offset + begin_off;
+    info.nbytes = actual_nbytes;
+    return Result<TensorInfo>::success(std::move(info));
+}
+
 } // namespace
 
 std::optional<DType> parse_dtype(std::string_view name) noexcept {
@@ -203,79 +270,12 @@ Result<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path)
         if (it.key() == "__metadata__") {
             continue;
         }
-        const std::string& name = it.key();
-        const nlohmann::json& entry = it.value();
-        if (!entry.is_object()) {
-            return Result<SafetensorsFile>::failure("tensor entry '" + name +
-                                                    "' is not a JSON object");
+        auto parsed =
+            parse_tensor_entry(it.key(), it.value(), file.data_section_offset_, data_section_size);
+        if (!parsed.ok()) {
+            return Result<SafetensorsFile>::failure(std::move(parsed.error));
         }
-
-        const auto dtype_it = entry.find("dtype");
-        const auto shape_it = entry.find("shape");
-        const auto offsets_it = entry.find("data_offsets");
-        if (dtype_it == entry.end() || !dtype_it->is_string() || shape_it == entry.end() ||
-            !shape_it->is_array() || offsets_it == entry.end() || !offsets_it->is_array() ||
-            offsets_it->size() != 2) {
-            return Result<SafetensorsFile>::failure(
-                "tensor entry '" + name +
-                "' is missing required fields (dtype, shape, data_offsets)");
-        }
-
-        const std::optional<DType> dtype = parse_dtype(dtype_it->get_ref<const std::string&>());
-        if (!dtype.has_value()) {
-            return Result<SafetensorsFile>::failure("unsupported dtype '" +
-                                                    dtype_it->get_ref<const std::string&>() +
-                                                    "' for tensor '" + name + "'");
-        }
-
-        std::vector<uint64_t> shape;
-        shape.reserve(shape_it->size());
-        uint64_t elem_count = 1;
-        for (const nlohmann::json& dim_json : *shape_it) {
-            uint64_t dim = 0;
-            if (!parse_u64(dim_json, dim)) {
-                return Result<SafetensorsFile>::failure("invalid dimension in shape for tensor '" +
-                                                        name + "'");
-            }
-            if (!checked_mul_u64(elem_count, dim, elem_count)) {
-                return Result<SafetensorsFile>::failure(
-                    "shape element count overflow for tensor '" + name + "'");
-            }
-            shape.push_back(dim);
-        }
-
-        uint64_t expected_nbytes = 0;
-        if (!checked_mul_u64(elem_count, static_cast<uint64_t>(dtype_size(*dtype)),
-                             expected_nbytes)) {
-            return Result<SafetensorsFile>::failure("tensor byte size overflow for tensor '" +
-                                                    name + "'");
-        }
-
-        uint64_t begin_off = 0;
-        uint64_t end_off = 0;
-        if (!parse_u64((*offsets_it)[0], begin_off) || !parse_u64((*offsets_it)[1], end_off)) {
-            return Result<SafetensorsFile>::failure("invalid data_offsets for tensor '" + name +
-                                                    "'");
-        }
-        if (begin_off > end_off || end_off > data_section_size) {
-            return Result<SafetensorsFile>::failure("data_offsets out of bounds for tensor '" +
-                                                    name + "'");
-        }
-
-        const uint64_t actual_nbytes = end_off - begin_off;
-        if (actual_nbytes != expected_nbytes) {
-            return Result<SafetensorsFile>::failure("byte length mismatch for tensor '" + name +
-                                                    "'");
-        }
-
-        TensorInfo info;
-        info.name = name;
-        info.dtype = *dtype;
-        info.shape = std::move(shape);
-        info.data_offset = file.data_section_offset_ + begin_off;
-        info.nbytes = actual_nbytes;
-
-        file.tensors_.push_back(std::move(info));
+        file.tensors_.push_back(std::move(*parsed.value));
     }
 
     std::ranges::sort(file.tensors_,
