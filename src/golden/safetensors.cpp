@@ -112,14 +112,15 @@ Result<TensorInfo> parse_tensor_entry(const std::string& name, const nlohmann::j
 } // namespace
 
 std::optional<DType> parse_dtype(std::string_view name) noexcept {
+    using enum DType;
     if (name == "F32") {
-        return DType::F32;
+        return F32;
     }
     if (name == "BF16") {
-        return DType::BF16;
+        return BF16;
     }
     if (name == "F16") {
-        return DType::F16;
+        return F16;
     }
     return std::nullopt;
 }
@@ -258,9 +259,9 @@ Result<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path)
     file.data_section_offset_ = 8U + header_len;
     const uint64_t data_section_size = static_cast<uint64_t>(fsize) - file.data_section_offset_;
 
-    const char* header_begin = reinterpret_cast<const char*>(file.mapping_ + 8);
-    const char* header_end = header_begin + header_len;
-    const nlohmann::json header = nlohmann::json::parse(header_begin, header_end, nullptr, false);
+    std::string header_json(static_cast<size_t>(header_len), '\0');
+    std::memcpy(header_json.data(), file.mapping_ + 8, static_cast<size_t>(header_len));
+    const nlohmann::json header = nlohmann::json::parse(header_json, nullptr, false);
     if (header.is_discarded() || !header.is_object()) {
         return Result<SafetensorsFile>::failure("malformed JSON header in safetensors file '" +
                                                 path.string() + "'");
@@ -282,14 +283,14 @@ Result<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path)
                       [](const TensorInfo& a, const TensorInfo& b) { return a.name < b.name; });
     file.index_.reserve(file.tensors_.size());
     for (size_t i = 0; i < file.tensors_.size(); ++i) {
-        file.index_.emplace(file.tensors_[i].name, i);
+        file.index_.try_emplace(file.tensors_[i].name, i);
     }
 
     return Result<SafetensorsFile>::success(std::move(file));
 }
 
 const TensorInfo* SafetensorsFile::find(std::string_view name) const {
-    const auto it = index_.find(std::string(name));
+    const auto it = index_.find(name);
     if (it == index_.end()) {
         return nullptr;
     }

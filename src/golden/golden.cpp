@@ -16,30 +16,27 @@ namespace warpinfer {
 
 namespace {
 
+using StringSet = std::unordered_set<std::string, StringHash, std::equal_to<>>;
+
 constexpr int kGoldenSchemaVersion = 1;
 
-std::string bytes_to_hex(std::span<const unsigned char> digest) {
-    static constexpr char kHex[] = "0123456789abcdef";
+std::string bytes_to_hex(std::span<const std::byte> digest) {
+    static constexpr std::string_view kHex = "0123456789abcdef";
     std::string out;
     out.reserve(digest.size() * 2);
-    for (unsigned char byte : digest) {
-        out.push_back(kHex[byte >> 4U]);
-        out.push_back(kHex[byte & 0x0FU]);
+    for (const std::byte byte : digest) {
+        const auto hi = std::to_integer<size_t>(byte >> 4U);
+        const auto lo = std::to_integer<size_t>(byte & std::byte{0x0FU});
+        out.push_back(kHex[hi]);
+        out.push_back(kHex[lo]);
     }
     return out;
 }
 
 bool is_valid_sha256_hex(std::string_view hex) noexcept {
-    if (hex.size() != 64) {
-        return false;
-    }
-    for (char c : hex) {
-        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-        if (!ok) {
-            return false;
-        }
-    }
-    return true;
+    return hex.size() == 64 && std::ranges::all_of(hex, [](char c) {
+               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           });
 }
 
 bool parse_u64(const nlohmann::json& j, uint64_t& out) {
@@ -103,12 +100,7 @@ Result<std::filesystem::path> resolve_package_file(const std::filesystem::path& 
 }
 
 bool all_finite(std::span<const double> values) noexcept {
-    for (double v : values) {
-        if (!std::isfinite(v)) {
-            return false;
-        }
-    }
-    return true;
+    return std::ranges::all_of(values, [](double v) { return std::isfinite(v); });
 }
 
 Result<double> cosine_from_norms(std::span<const double> ref, std::span<const double> got,
@@ -185,12 +177,11 @@ Result<std::string> sha256_hex(std::span<const std::byte> data) {
         return Result<std::string>::failure("OpenSSL EVP_DigestFinal_ex failed");
     }
     return Result<std::string>::success(
-        bytes_to_hex(std::span<const unsigned char>(digest.data(), digest_len)));
+        bytes_to_hex(std::as_bytes(std::span<const unsigned char>(digest.data(), digest_len))));
 }
 
 Result<std::string> sha256_file(const std::filesystem::path& path) {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+    if (std::error_code ec; !std::filesystem::is_regular_file(path, ec) || ec) {
         return Result<std::string>::failure("not a regular file: '" + path.string() + "'");
     }
 
@@ -228,14 +219,14 @@ Result<std::string> sha256_file(const std::filesystem::path& path) {
         return Result<std::string>::failure("OpenSSL EVP_DigestFinal_ex failed");
     }
     return Result<std::string>::success(
-        bytes_to_hex(std::span<const unsigned char>(digest.data(), digest_len)));
+        bytes_to_hex(std::as_bytes(std::span<const unsigned char>(digest.data(), digest_len))));
 }
 
 namespace {
 
 struct VerifiedManifestFiles {
-    std::unordered_map<std::string, std::string> hashes;
-    std::unordered_map<std::string, std::filesystem::path> paths;
+    StringMap<std::string> hashes;
+    StringMap<std::filesystem::path> paths;
 };
 
 Result<nlohmann::json> load_manifest_json(const std::filesystem::path& root_canon) {
@@ -282,8 +273,8 @@ Result<VerifiedManifestFiles> verify_manifest_files(const std::filesystem::path&
                                                           *actual_hash.value);
         }
 
-        verified.hashes.emplace(it.key(), expected_hex);
-        verified.paths.emplace(it.key(), std::move(*resolved.value));
+        verified.hashes.try_emplace(it.key(), expected_hex);
+        verified.paths.try_emplace(it.key(), std::move(*resolved.value));
     }
     return Result<VerifiedManifestFiles>::success(std::move(verified));
 }
@@ -332,11 +323,10 @@ Result<GoldenTensorEntry> verify_tensor_in_file(const SafetensorsFile& sf, const
     });
 }
 
-Result<GoldenTensorEntry>
-parse_manifest_tensor_entry(const nlohmann::json& entry,
-                            const std::unordered_map<std::string, std::filesystem::path>& paths,
-                            std::unordered_set<std::string>& seen_names,
-                            std::unordered_map<std::string, SafetensorsFile>& open_files) {
+Result<GoldenTensorEntry> parse_manifest_tensor_entry(const nlohmann::json& entry,
+                                                      const StringMap<std::filesystem::path>& paths,
+                                                      StringSet& seen_names,
+                                                      StringMap<SafetensorsFile>& open_files) {
     if (!entry.is_object()) {
         return Result<GoldenTensorEntry>::failure("manifest tensors entry is not an object");
     }
@@ -386,7 +376,7 @@ parse_manifest_tensor_entry(const nlohmann::json& entry,
         if (!sf.ok()) {
             return Result<GoldenTensorEntry>::failure(sf.error);
         }
-        open_files.emplace(rel_file, std::move(*sf.value));
+        open_files.try_emplace(rel_file, std::move(*sf.value));
     }
 
     return verify_tensor_in_file(open_files.at(rel_file), name, rel_file, *dtype,
@@ -409,8 +399,8 @@ Result<GoldenPackage> GoldenPackage::open(const std::filesystem::path& dir) {
     }
     const nlohmann::json& manifest = *manifest_res.value;
 
-    const auto sv_it = manifest.find("schema_version");
-    if (sv_it == manifest.end() || sv_it->is_boolean() || !sv_it->is_number_integer() ||
+    if (const auto sv_it = manifest.find("schema_version");
+        sv_it == manifest.end() || sv_it->is_boolean() || !sv_it->is_number_integer() ||
         sv_it->get<int64_t>() != kGoldenSchemaVersion) {
         return Result<GoldenPackage>::failure("manifest schema_version must be 1");
     }
@@ -447,14 +437,14 @@ Result<GoldenPackage> GoldenPackage::open(const std::filesystem::path& dir) {
     pkg.revision_ = rev_it->get<std::string>();
     pkg.files_sha256_ = std::move(verified_files.value->hashes);
 
-    std::unordered_set<std::string> seen_names;
+    StringSet seen_names;
     for (const nlohmann::json& entry : *tensors_it) {
         auto parsed =
             parse_manifest_tensor_entry(entry, verified_files.value->paths, seen_names, pkg.files_);
         if (!parsed.ok()) {
             return Result<GoldenPackage>::failure(std::move(parsed.error));
         }
-        pkg.tensor_index_.emplace(parsed.value->name, pkg.tensors_.size());
+        pkg.tensor_index_.try_emplace(parsed.value->name, pkg.tensors_.size());
         pkg.tensors_.push_back(std::move(*parsed.value));
     }
 
@@ -462,7 +452,7 @@ Result<GoldenPackage> GoldenPackage::open(const std::filesystem::path& dir) {
 }
 
 const GoldenTensorEntry* GoldenPackage::find_tensor(std::string_view name) const {
-    const auto it = tensor_index_.find(std::string(name));
+    const auto it = tensor_index_.find(name);
     if (it == tensor_index_.end()) {
         return nullptr;
     }
@@ -564,6 +554,43 @@ Result<double> rel_l2_err(std::span<const double> ref, std::span<const double> g
     return rel_l2_from_norms(ref, got, *norm_ref.value, *norm_got.value);
 }
 
+namespace {
+
+double log_sum_exp(std::span<const double> logits) noexcept {
+    const double max_val = *std::ranges::max_element(logits);
+    double sum_exp = 0.0;
+    for (double v : logits) {
+        sum_exp += std::exp(v - max_val);
+    }
+    return max_val + std::log(sum_exp);
+}
+
+Result<double> kld_row(std::span<const double> ref_row, std::span<const double> got_row) {
+    const double lse_r = log_sum_exp(ref_row);
+    const double lse_g = log_sum_exp(got_row);
+    if (!std::isfinite(lse_r) || !std::isfinite(lse_g)) {
+        return Result<double>::failure("kld log_softmax produced non-finite value");
+    }
+
+    double row_kl = 0.0;
+    for (size_t j = 0; j < ref_row.size(); ++j) {
+        const double log_p = ref_row[j] - lse_r;
+        const double log_q = got_row[j] - lse_g;
+        if (!std::isfinite(log_p) || !std::isfinite(log_q)) {
+            return Result<double>::failure("kld log probability overflowed to non-finite value");
+        }
+        if (const double p = std::exp(log_p); p > 0.0) {
+            row_kl += p * (log_p - log_q);
+        }
+    }
+    if (!std::isfinite(row_kl)) {
+        return Result<double>::failure("kld row accumulation produced non-finite value");
+    }
+    return Result<double>::success(row_kl);
+}
+
+} // namespace
+
 Result<double> kld(std::span<const double> ref, std::span<const double> got,
                    std::span<const uint64_t> shape) {
     if (ref.size() != got.size()) {
@@ -588,48 +615,16 @@ Result<double> kld(std::span<const double> ref, std::span<const double> got,
     }
 
     const uint64_t rows = *total.value / vocab;
+    const auto vocab_sz = static_cast<size_t>(vocab);
     double total_kl = 0.0;
 
     for (uint64_t r = 0; r < rows; ++r) {
         const auto base = static_cast<size_t>(r * vocab);
-
-        double max_r = ref[base];
-        double max_g = got[base];
-        for (uint64_t j = 1; j < vocab; ++j) {
-            max_r = std::max(max_r, ref[base + static_cast<size_t>(j)]);
-            max_g = std::max(max_g, got[base + static_cast<size_t>(j)]);
+        const auto row_kl = kld_row(ref.subspan(base, vocab_sz), got.subspan(base, vocab_sz));
+        if (!row_kl.ok()) {
+            return Result<double>::failure(row_kl.error);
         }
-
-        double sum_exp_r = 0.0;
-        double sum_exp_g = 0.0;
-        for (uint64_t j = 0; j < vocab; ++j) {
-            sum_exp_r += std::exp(ref[base + static_cast<size_t>(j)] - max_r);
-            sum_exp_g += std::exp(got[base + static_cast<size_t>(j)] - max_g);
-        }
-
-        const double lse_r = max_r + std::log(sum_exp_r);
-        const double lse_g = max_g + std::log(sum_exp_g);
-        if (!std::isfinite(lse_r) || !std::isfinite(lse_g)) {
-            return Result<double>::failure("kld log_softmax produced non-finite value");
-        }
-
-        double row_kl = 0.0;
-        for (uint64_t j = 0; j < vocab; ++j) {
-            const double log_p = ref[base + static_cast<size_t>(j)] - lse_r;
-            const double log_q = got[base + static_cast<size_t>(j)] - lse_g;
-            if (!std::isfinite(log_p) || !std::isfinite(log_q)) {
-                return Result<double>::failure(
-                    "kld log probability overflowed to non-finite value");
-            }
-            const double p = std::exp(log_p);
-            if (p > 0.0) {
-                row_kl += p * (log_p - log_q);
-            }
-        }
-        if (!std::isfinite(row_kl)) {
-            return Result<double>::failure("kld row accumulation produced non-finite value");
-        }
-        total_kl += row_kl;
+        total_kl += *row_kl.value;
     }
 
     const double mean_kl = total_kl / static_cast<double>(rows);

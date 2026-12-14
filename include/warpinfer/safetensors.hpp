@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -12,6 +13,17 @@
 #include <vector>
 
 namespace warpinfer {
+
+struct StringHash {
+    using is_transparent = void;
+
+    [[nodiscard]] size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+};
+
+template <typename V>
+using StringMap = std::unordered_map<std::string, V, StringHash, std::equal_to<>>;
 
 template <typename T> struct Result {
     std::optional<T> value;
@@ -32,23 +44,25 @@ enum class DType : uint8_t {
 };
 
 [[nodiscard]] constexpr size_t dtype_size(DType dtype) noexcept {
+    using enum DType;
     switch (dtype) {
-    case DType::F32:
+    case F32:
         return 4;
-    case DType::BF16:
-    case DType::F16:
+    case BF16:
+    case F16:
         return 2;
     }
     return 0;
 }
 
 [[nodiscard]] constexpr std::string_view dtype_name(DType dtype) noexcept {
+    using enum DType;
     switch (dtype) {
-    case DType::F32:
+    case F32:
         return "F32";
-    case DType::BF16:
+    case BF16:
         return "BF16";
-    case DType::F16:
+    case F16:
         return "F16";
     }
     return "";
@@ -101,7 +115,7 @@ class SafetensorsFile {
     size_t file_size_ = 0;
     uint64_t data_section_offset_ = 0;
     std::vector<TensorInfo> tensors_;
-    std::unordered_map<std::string, size_t> index_;
+    StringMap<size_t> index_;
 };
 
 } // namespace warpinfer

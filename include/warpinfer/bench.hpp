@@ -1,9 +1,11 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -84,6 +86,8 @@ struct BenchResult {
     std::vector<BenchCase> cases;
 };
 
+struct DlHandle;
+struct NvmlDevice;
 struct NvmlMemory;
 struct NvmlProcessInfoV2;
 
@@ -99,24 +103,24 @@ class NvmlSession {
 
     [[nodiscard]] bool available() const noexcept;
     [[nodiscard]] std::string driver_version() const;
-    [[nodiscard]] void* device_by_pci_bus_id(const char* pci_bus_id) const noexcept;
-    [[nodiscard]] std::optional<NvmlSample> sample_device(void* device) const noexcept;
-    [[nodiscard]] std::optional<double> query_total_vram_mib(void* device) const noexcept;
-    [[nodiscard]] std::optional<double> current_process_vram_mib(void* device) const;
+    [[nodiscard]] NvmlDevice* device_by_pci_bus_id(const char* pci_bus_id) const noexcept;
+    [[nodiscard]] std::optional<NvmlSample> sample_device(NvmlDevice* device) const noexcept;
+    [[nodiscard]] std::optional<double> query_total_vram_mib(NvmlDevice* device) const noexcept;
+    [[nodiscard]] std::optional<double> current_process_vram_mib(NvmlDevice* device) const;
 
   private:
     using InitFn = int (*)();
     using ShutdownFn = int (*)();
     using DriverVersionFn = int (*)(char*, unsigned int);
-    using DeviceByPciBusIdFn = int (*)(const char*, void**);
-    using ClockInfoFn = int (*)(void*, int, unsigned int*);
-    using PowerUsageFn = int (*)(void*, unsigned int*);
-    using TemperatureFn = int (*)(void*, int, unsigned int*);
-    using ClocksEventReasonsFn = int (*)(void*, unsigned long long*);
-    using MemoryInfoFn = int (*)(void*, NvmlMemory*);
-    using ComputeProcessesFn = int (*)(void*, unsigned int*, NvmlProcessInfoV2*);
+    using DeviceByPciBusIdFn = int (*)(const char*, NvmlDevice**);
+    using ClockInfoFn = int (*)(NvmlDevice*, int, unsigned int*);
+    using PowerUsageFn = int (*)(NvmlDevice*, unsigned int*);
+    using TemperatureFn = int (*)(NvmlDevice*, int, unsigned int*);
+    using ClocksEventReasonsFn = int (*)(NvmlDevice*, unsigned long long*);
+    using MemoryInfoFn = int (*)(NvmlDevice*, NvmlMemory*);
+    using ComputeProcessesFn = int (*)(NvmlDevice*, unsigned int*, NvmlProcessInfoV2*);
 
-    void* handle_ = nullptr;
+    DlHandle* handle_ = nullptr;
     bool initialized_ = false;
     InitFn fn_init_ = nullptr;
     ShutdownFn fn_shutdown_ = nullptr;
@@ -151,8 +155,31 @@ class NvmlSession {
 
 [[nodiscard]] BenchStats compute_stats(const std::vector<double>& samples);
 [[nodiscard]] std::string normalize_gpu_slug(std::string_view gpu_name, double total_vram_mib);
-[[nodiscard]] std::vector<double> measure_cpu_ms(int warmup, int iters,
-                                                 const std::function<void()>& fn);
+
+template <typename Fn>
+[[nodiscard]] std::vector<double> measure_cpu_ms(int warmup, int iters, Fn&& fn) {
+    if (warmup < kMinWarmupIters) {
+        throw std::invalid_argument("warmup must be >= 1");
+    }
+    if (iters < 1) {
+        throw std::invalid_argument("iters must be >= 1");
+    }
+
+    for (int i = 0; i < warmup; ++i) {
+        fn();
+    }
+
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(iters));
+    for (int i = 0; i < iters; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        fn();
+        const auto t1 = std::chrono::steady_clock::now();
+        samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
+    return samples;
+}
+
 [[nodiscard]] std::string to_json(const BenchResult& result);
 
 struct BenchCliOptions {

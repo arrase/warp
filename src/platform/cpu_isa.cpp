@@ -19,22 +19,23 @@ constexpr uint32_t kLeaf7Sub1EaxAvxVnni = 1U << 4U;
 } // namespace
 
 CpuIsa detect_cpu_isa(const CpuIdSnapshot& snapshot) noexcept {
+    using enum CpuIsa;
     if (snapshot.max_basic_leaf < 7U) {
-        return CpuIsa::SSE2;
+        return SSE2;
     }
     if ((snapshot.leaf1_ecx & kLeaf1EcxAvx2Prereqs) != kLeaf1EcxAvx2Prereqs) {
-        return CpuIsa::SSE2;
+        return SSE2;
     }
     if ((snapshot.xcr0 & kXcr0SseAvxMask) != kXcr0SseAvxMask) {
-        return CpuIsa::SSE2;
+        return SSE2;
     }
     if ((snapshot.leaf7_0_ebx & kLeaf7EbxAvx2) == 0U) {
-        return CpuIsa::SSE2;
+        return SSE2;
     }
     if (snapshot.leaf7_0_eax >= 1U && (snapshot.leaf7_1_eax & kLeaf7Sub1EaxAvxVnni) != 0U) {
-        return CpuIsa::AVX2_VNNI;
+        return AVX2_VNNI;
     }
-    return CpuIsa::AVX2;
+    return AVX2;
 }
 
 CpuIsa detect_cpu_isa() noexcept {
@@ -75,12 +76,13 @@ CpuIsa detect_cpu_isa() noexcept {
 }
 
 std::string_view cpu_isa_name(CpuIsa isa) noexcept {
+    using enum CpuIsa;
     switch (isa) {
-    case CpuIsa::SSE2:
+    case SSE2:
         return "SSE2";
-    case CpuIsa::AVX2:
+    case AVX2:
         return "AVX2";
-    case CpuIsa::AVX2_VNNI:
+    case AVX2_VNNI:
         return "AVX2+VNNI";
     }
     return "SSE2";

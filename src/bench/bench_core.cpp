@@ -6,11 +6,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
-#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -45,8 +46,8 @@ constexpr int kNvmlTemperatureGpu = 0;
 constexpr unsigned int kNvmlDriverVersionBufSize = 80;
 constexpr double kBytesPerMib = 1024.0 * 1024.0;
 
-template <typename Fn> bool load_symbol(void* handle, const char* name, Fn& out) noexcept {
-    void* sym = ::dlsym(handle, name);
+template <typename Fn> bool load_symbol(DlHandle* handle, const char* name, Fn& out) noexcept {
+    const auto* sym = ::dlsym(handle, name);
     if (sym == nullptr) {
         out = nullptr;
         return false;
@@ -96,7 +97,7 @@ NvmlSession::NvmlSession(const char* library_path) noexcept {
         return;
     }
 
-    handle_ = ::dlopen(library_path, RTLD_LAZY | RTLD_LOCAL);
+    handle_ = static_cast<DlHandle*>(::dlopen(library_path, RTLD_LAZY | RTLD_LOCAL));
     if (handle_ == nullptr) {
         return;
     }
@@ -138,25 +139,25 @@ std::string NvmlSession::driver_version() const {
     if (!initialized_ || fn_driver_version_ == nullptr) {
         return {};
     }
-    char buf[kNvmlDriverVersionBufSize]{};
-    if (fn_driver_version_(buf, kNvmlDriverVersionBufSize) != kNvmlSuccess) {
+    std::array<char, kNvmlDriverVersionBufSize> buf{};
+    if (fn_driver_version_(buf.data(), kNvmlDriverVersionBufSize) != kNvmlSuccess) {
         return {};
     }
-    return std::string(buf);
+    return {buf.data()};
 }
 
-void* NvmlSession::device_by_pci_bus_id(const char* pci_bus_id) const noexcept {
+NvmlDevice* NvmlSession::device_by_pci_bus_id(const char* pci_bus_id) const noexcept {
     if (!initialized_ || pci_bus_id == nullptr || fn_device_by_pci_ == nullptr) {
         return nullptr;
     }
-    void* device = nullptr;
+    NvmlDevice* device = nullptr;
     if (fn_device_by_pci_(pci_bus_id, &device) != kNvmlSuccess) {
         return nullptr;
     }
     return device;
 }
 
-std::optional<NvmlSample> NvmlSession::sample_device(void* device) const noexcept {
+std::optional<NvmlSample> NvmlSession::sample_device(NvmlDevice* device) const noexcept {
     if (!initialized_ || device == nullptr) {
         return std::nullopt;
     }
@@ -206,7 +207,7 @@ std::optional<NvmlSample> NvmlSession::sample_device(void* device) const noexcep
     return sample;
 }
 
-std::optional<double> NvmlSession::query_total_vram_mib(void* device) const noexcept {
+std::optional<double> NvmlSession::query_total_vram_mib(NvmlDevice* device) const noexcept {
     if (!initialized_ || device == nullptr || fn_memory_info_ == nullptr) {
         return std::nullopt;
     }
@@ -217,7 +218,7 @@ std::optional<double> NvmlSession::query_total_vram_mib(void* device) const noex
     return static_cast<double>(mem.total) / kBytesPerMib;
 }
 
-std::optional<double> NvmlSession::current_process_vram_mib(void* device) const {
+std::optional<double> NvmlSession::current_process_vram_mib(NvmlDevice* device) const {
     if (!initialized_ || device == nullptr || fn_compute_processes_ == nullptr) {
         return std::nullopt;
     }
@@ -300,35 +301,11 @@ std::string normalize_gpu_slug(std::string_view gpu_name, double total_vram_mib)
     }
 
     // Physical GPU VRAM reported by CUDA/NVML is <= nominal GiB due to firmware/display carveouts.
-    const long long vram_gib =
-        static_cast<long long>(std::ceil(std::max(0.0, total_vram_mib) / 1024.0));
+    const auto vram_gib = static_cast<long long>(std::ceil(std::max(0.0, total_vram_mib) / 1024.0));
     slug.push_back('_');
     slug += std::to_string(vram_gib);
     slug.push_back('g');
     return slug;
-}
-
-std::vector<double> measure_cpu_ms(int warmup, int iters, const std::function<void()>& fn) {
-    if (warmup < kMinWarmupIters) {
-        throw std::invalid_argument("warmup must be >= 1");
-    }
-    if (iters < 1) {
-        throw std::invalid_argument("iters must be >= 1");
-    }
-
-    for (int i = 0; i < warmup; ++i) {
-        fn();
-    }
-
-    std::vector<double> samples;
-    samples.reserve(static_cast<size_t>(iters));
-    for (int i = 0; i < iters; ++i) {
-        const auto t0 = std::chrono::steady_clock::now();
-        fn();
-        const auto t1 = std::chrono::steady_clock::now();
-        samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-    }
-    return samples;
 }
 
 std::string to_json(const BenchResult& result) {
@@ -478,7 +455,7 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
         ++index;
         return true;
     }
-    result.error = "unknown argument '" + std::string(arg) + "'";
+    result.error = std::format("unknown argument '{}'", arg);
     result.show_usage = true;
     return false;
 }
@@ -521,11 +498,11 @@ BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args)
         return result;
     }
     if (result.options.warmup < kMinWarmupIters) {
-        result.error = "--warmup must be >= " + std::to_string(kMinWarmupIters);
+        result.error = std::format("--warmup must be >= {}", kMinWarmupIters);
         return result;
     }
     if (result.options.iters < kMinL1Iters) {
-        result.error = "--iters must be >= " + std::to_string(kMinL1Iters);
+        result.error = std::format("--iters must be >= {}", kMinL1Iters);
         return result;
     }
     return result;

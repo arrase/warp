@@ -130,7 +130,7 @@ BenchResult run_self_test(int warmup, int iters) {
     size_t min_free_observed = free_before;
 
     NvmlSession nvml;
-    void* nvml_device = nvml.device_by_pci_bus_id(pci_bus_id);
+    NvmlDevice* nvml_device = nvml.device_by_pci_bus_id(pci_bus_id);
 
     std::string driver_version = nvml.driver_version();
     if (driver_version.empty()) {

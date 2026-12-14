@@ -38,8 +38,7 @@ class GoldenPackage {
 
     [[nodiscard]] const std::string& repo_id() const noexcept { return repo_id_; }
     [[nodiscard]] const std::string& revision() const noexcept { return revision_; }
-    [[nodiscard]] const std::unordered_map<std::string, std::string>&
-    files_sha256() const noexcept {
+    [[nodiscard]] const StringMap<std::string>& files_sha256() const noexcept {
         return files_sha256_;
     }
     [[nodiscard]] const std::vector<GoldenTensorEntry>& tensors() const noexcept {
@@ -52,10 +51,10 @@ class GoldenPackage {
   private:
     std::string repo_id_;
     std::string revision_;
-    std::unordered_map<std::string, std::string> files_sha256_;
+    StringMap<std::string> files_sha256_;
     std::vector<GoldenTensorEntry> tensors_;
-    std::unordered_map<std::string, size_t> tensor_index_;
-    std::unordered_map<std::string, SafetensorsFile> files_;
+    StringMap<size_t> tensor_index_;
+    StringMap<SafetensorsFile> files_;
 };
 
 // Canonical comparison metrics in f64; every function fails strictly on NaN/Inf or size mismatch.
