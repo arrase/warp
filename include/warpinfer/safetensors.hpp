@@ -97,7 +97,7 @@ class SafetensorsFile {
   private:
     void reset() noexcept;
 
-    const std::byte* mapping_ = nullptr;
+    std::byte* mapping_ = nullptr;
     size_t file_size_ = 0;
     uint64_t data_section_offset_ = 0;
     std::vector<TensorInfo> tensors_;

@@ -611,4 +611,154 @@ TEST(SafetensorsOpenTest, RejectsInvalidOffsetsByteLengthAndShapeOverflow) {
     }
 }
 
+TEST(SafetensorsOpenTest, MoveAssignTensorBytesAndMissingLookups) {
+    ScopedTempDir tmp;
+    EXPECT_FALSE(SafetensorsFile::open(tmp.path / "does_not_exist.safetensors").ok());
+    EXPECT_FALSE(SafetensorsFile::open(tmp.path).ok());
+
+    const auto bad_entry = tmp.path / "bad_entry.safetensors";
+    const std::string bad_hdr = nlohmann::json({{"t", 123}}).dump();
+    write_safetensors_raw(bad_entry, bad_hdr.size(), bad_hdr, {});
+    EXPECT_FALSE(SafetensorsFile::open(bad_entry).ok());
+
+    const auto bad_dtype = tmp.path / "bad_dtype.safetensors";
+    const std::string dtype_hdr =
+        nlohmann::json({{"t", {{"dtype", "I8"}, {"shape", {1}}, {"data_offsets", {0, 1}}}}}).dump();
+    write_safetensors_raw(bad_dtype, dtype_hdr.size(), dtype_hdr, {});
+    EXPECT_FALSE(SafetensorsFile::open(bad_dtype).ok());
+
+    const auto valid_path = tmp.path / "valid.safetensors";
+    const std::string valid_hdr =
+        nlohmann::json({{"w", {{"dtype", "F32"}, {"shape", {2}}, {"data_offsets", {0, 8}}}}})
+            .dump();
+    const std::array<float, 2> payload{1.0f, 2.0f};
+    write_safetensors_raw(valid_path, valid_hdr.size(), valid_hdr,
+                          std::as_bytes(std::span<const float>(payload)));
+
+    auto opened = SafetensorsFile::open(valid_path);
+    ASSERT_TRUE(opened.ok()) << opened.error;
+    SafetensorsFile moved;
+    moved = std::move(*opened.value);
+    EXPECT_GT(moved.file_size(), 8u);
+    EXPECT_EQ(moved.data_section_offset(), 8u + valid_hdr.size());
+
+    const auto raw = moved.tensor_bytes("w");
+    ASSERT_TRUE(raw.ok()) << raw.error;
+    EXPECT_EQ(raw.value->size(), 8u);
+    EXPECT_FALSE(moved.tensor_bytes("absent").ok());
+    EXPECT_FALSE(moved.read_f32("absent").ok());
+    EXPECT_FALSE(moved.read_f64("absent").ok());
+}
+
+TEST(GoldenPackageTest, RejectsInvalidManifestHeadersAndPaths) {
+    ScopedTempDir tmp;
+    EXPECT_FALSE(GoldenPackage::open(tmp.path / "missing_dir").ok());
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    auto write_manifest = [&](const std::string& content) {
+        std::ofstream out(tmp.path / "manifest.json", std::ios::binary | std::ios::trunc);
+        out << content;
+    };
+
+    write_manifest("{broken");
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    write_manifest(nlohmann::json({{"schema_version", 2}}).dump());
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    write_manifest(nlohmann::json({{"schema_version", 1}, {"repo_id", ""}}).dump());
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    write_manifest(
+        nlohmann::json({{"schema_version", 1}, {"repo_id", "r"}, {"revision", ""}}).dump());
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    write_manifest(nlohmann::json({{"schema_version", 1},
+                                   {"repo_id", "r"},
+                                   {"revision", "1"},
+                                   {"files_sha256", nlohmann::json::object()}})
+                       .dump());
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    write_manifest(nlohmann::json({{"schema_version", 1},
+                                   {"repo_id", "r"},
+                                   {"revision", "1"},
+                                   {"files_sha256", {{"a.safetensors", "not-hex"}}}})
+                       .dump());
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    const std::string fake_hex(64, 'a');
+    write_manifest(nlohmann::json({{"schema_version", 1},
+                                   {"repo_id", "r"},
+                                   {"revision", "1"},
+                                   {"files_sha256", {{"../escape.safetensors", fake_hex}}}})
+                       .dump());
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+}
+
+TEST(GoldenPackageTest, RejectsInvalidTensorEntriesAndMissingLookups) {
+    ScopedTempDir tmp;
+    const auto sf_path = tmp.path / "t.safetensors";
+    const std::string sf_hdr =
+        nlohmann::json({{"w", {{"dtype", "F32"}, {"shape", {2}}, {"data_offsets", {0, 8}}}}})
+            .dump();
+    const std::array<float, 2> payload{1.0f, 2.0f};
+    write_safetensors_raw(sf_path, sf_hdr.size(), sf_hdr,
+                          std::as_bytes(std::span<const float>(payload)));
+    const auto hash = sha256_file(sf_path);
+    ASSERT_TRUE(hash.ok());
+
+    auto manifest_with_tensors = [&](const nlohmann::json& tensors_arr) {
+        std::ofstream out(tmp.path / "manifest.json", std::ios::binary | std::ios::trunc);
+        out << nlohmann::json({{"schema_version", 1},
+                               {"repo_id", "r"},
+                               {"revision", "1"},
+                               {"files_sha256", {{"t.safetensors", *hash.value}}},
+                               {"tensors", tensors_arr}})
+                   .dump();
+    };
+
+    manifest_with_tensors(nlohmann::json::array());
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    manifest_with_tensors(nlohmann::json::array({123}));
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    manifest_with_tensors(nlohmann::json::array(
+        {{{"name", "w"}, {"file", "other.safetensors"}, {"dtype", "F32"}, {"shape", {2}}}}));
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    manifest_with_tensors(nlohmann::json::array(
+        {{{"name", "w"}, {"file", "t.safetensors"}, {"dtype", "I8"}, {"shape", {2}}}}));
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    manifest_with_tensors(nlohmann::json::array(
+        {{{"name", "w"}, {"file", "t.safetensors"}, {"dtype", "F32"}, {"shape", {-1}}}}));
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    manifest_with_tensors(nlohmann::json::array(
+        {{{"name", "missing"}, {"file", "t.safetensors"}, {"dtype", "F32"}, {"shape", {2}}}}));
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    manifest_with_tensors(nlohmann::json::array(
+        {{{"name", "w"}, {"file", "t.safetensors"}, {"dtype", "F16"}, {"shape", {2}}}}));
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    manifest_with_tensors(nlohmann::json::array(
+        {{{"name", "w"}, {"file", "t.safetensors"}, {"dtype", "F32"}, {"shape", {3}}}}));
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    manifest_with_tensors(nlohmann::json::array(
+        {{{"name", "w"}, {"file", "t.safetensors"}, {"dtype", "F32"}, {"shape", {2}}},
+         {{"name", "w"}, {"file", "t.safetensors"}, {"dtype", "F32"}, {"shape", {2}}}}));
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+
+    manifest_with_tensors(nlohmann::json::array(
+        {{{"name", "w"}, {"file", "t.safetensors"}, {"dtype", "F32"}, {"shape", {2}}}}));
+    const auto pkg = GoldenPackage::open(tmp.path);
+    ASSERT_TRUE(pkg.ok()) << pkg.error;
+    EXPECT_FALSE(pkg.value->read_f32("absent").ok());
+    EXPECT_FALSE(pkg.value->read_f64("absent").ok());
+}
+
 } // namespace

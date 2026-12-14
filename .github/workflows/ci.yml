@@ -192,6 +192,9 @@ jobs:
             --exclude '.*\.cu$' \
             --exclude '.*\.cuh$' \
             --merge-lines \
+            --exclude-throw-branches \
+            --exclude-unreachable-branches \
+            --sonarqube-metric line \
             --sonarqube coverage-cpp.xml \
             build-coverage
           jq '[.[] | select((.file | endswith(".cu") | not) and (.file | endswith(".cuh") | not))]' \

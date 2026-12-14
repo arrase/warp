@@ -273,10 +273,71 @@ TEST(JsonSchemaTest, SerializesExactV1CasesNullablesAndThrottleDerivation) {
     EXPECT_EQ(j_explicit.at("clocks_event_reasons").get<uint64_t>(), 0ULL);
 }
 
-TEST(HostMetadataTest, ReportsCpuModelIsaAndRssWithoutGpu) {
+TEST(HostMetadataTest, ReportsCpuModelIsaBuildInfoAndRssWithoutGpu) {
     EXPECT_FALSE(detect_cpu_model().empty());
     EXPECT_FALSE(detect_host_cpu_isa().empty());
+    EXPECT_FALSE(build_git_sha().empty());
+    EXPECT_FALSE(build_type_name().empty());
     EXPECT_GT(rss_peak_mib(), 0.0);
+    EXPECT_EQ(normalize_gpu_slug("NVIDIA", 0.0), "gpu_0g");
+}
+
+TEST(NvmlSessionTest, DegradesGracefullyWhenLibraryUnavailableOrNull) {
+    const NvmlSession null_session(nullptr);
+    EXPECT_FALSE(null_session.available());
+    EXPECT_TRUE(null_session.driver_version().empty());
+    EXPECT_EQ(null_session.device_by_pci_bus_id("0000:01:00.0"), nullptr);
+    EXPECT_FALSE(null_session.sample_device(nullptr).has_value());
+    EXPECT_FALSE(null_session.query_total_vram_mib(nullptr).has_value());
+    EXPECT_FALSE(null_session.current_process_vram_mib(nullptr).has_value());
+
+    const NvmlSession missing_session("/nonexistent/libnvidia-ml.so.1");
+    EXPECT_FALSE(missing_session.available());
+}
+
+TEST(BenchCliTest, ParsesValidFlagsAndHelp) {
+    EXPECT_FALSE(bench_cli_usage().empty());
+
+    const std::vector<std::string_view> help_args{"--help"};
+    const auto help_res = parse_bench_cli_args(help_args);
+    ASSERT_TRUE(help_res.ok());
+    EXPECT_TRUE(help_res.options.show_help);
+
+    const std::vector<std::string_view> full_args{
+        "--self-test", "--output", "/tmp/out.json", "--warmup", "3", "--iters", "40",
+    };
+    const auto full_res = parse_bench_cli_args(full_args);
+    ASSERT_TRUE(full_res.ok());
+    EXPECT_FALSE(full_res.options.show_help);
+    EXPECT_TRUE(full_res.options.self_test);
+    EXPECT_EQ(full_res.options.output_path, "/tmp/out.json");
+    EXPECT_EQ(full_res.options.warmup, 3);
+    EXPECT_EQ(full_res.options.iters, 40);
+}
+
+TEST(BenchCliTest, RejectsInvalidOrMissingFlags) {
+    const std::vector<std::string_view> empty_args{};
+    EXPECT_FALSE(parse_bench_cli_args(empty_args).ok());
+
+    const std::vector<std::string_view> bad_flag{"--unknown"};
+    const auto bad_flag_res = parse_bench_cli_args(bad_flag);
+    EXPECT_FALSE(bad_flag_res.ok());
+    EXPECT_TRUE(bad_flag_res.show_usage);
+
+    const std::vector<std::string_view> empty_output{"--self-test", "--output", ""};
+    EXPECT_FALSE(parse_bench_cli_args(empty_output).ok());
+
+    const std::vector<std::string_view> bad_warmup{"--self-test", "--warmup", "abc"};
+    EXPECT_FALSE(parse_bench_cli_args(bad_warmup).ok());
+
+    const std::vector<std::string_view> low_warmup{"--self-test", "--warmup", "0"};
+    EXPECT_FALSE(parse_bench_cli_args(low_warmup).ok());
+
+    const std::vector<std::string_view> bad_iters{"--self-test", "--iters", ""};
+    EXPECT_FALSE(parse_bench_cli_args(bad_iters).ok());
+
+    const std::vector<std::string_view> low_iters{"--self-test", "--iters", "10"};
+    EXPECT_FALSE(parse_bench_cli_args(low_iters).ok());
 }
 
 } // namespace

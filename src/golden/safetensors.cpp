@@ -201,7 +201,7 @@ SafetensorsFile& SafetensorsFile::operator=(SafetensorsFile&& other) noexcept {
 
 void SafetensorsFile::reset() noexcept {
     if (mapping_ != nullptr) {
-        ::munmap(const_cast<std::byte*>(mapping_), file_size_);
+        ::munmap(mapping_, file_size_);
         mapping_ = nullptr;
         file_size_ = 0;
         data_section_offset_ = 0;
@@ -245,7 +245,7 @@ Result<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path)
     }
 
     SafetensorsFile file;
-    file.mapping_ = static_cast<const std::byte*>(mapped);
+    file.mapping_ = static_cast<std::byte*>(mapped);
     file.file_size_ = fsize;
 
     uint64_t header_len = 0;

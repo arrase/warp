@@ -288,6 +288,50 @@ Result<VerifiedManifestFiles> verify_manifest_files(const std::filesystem::path&
     return Result<VerifiedManifestFiles>::success(std::move(verified));
 }
 
+Result<std::vector<uint64_t>> parse_shape_array(const nlohmann::json& shape_json,
+                                                const std::string& name) {
+    std::vector<uint64_t> shape;
+    shape.reserve(shape_json.size());
+    for (const nlohmann::json& dim_json : shape_json) {
+        uint64_t dim = 0;
+        if (!parse_u64(dim_json, dim)) {
+            return Result<std::vector<uint64_t>>::failure("invalid shape dimension for tensor '" +
+                                                          name + "'");
+        }
+        shape.push_back(dim);
+    }
+    return Result<std::vector<uint64_t>>::success(std::move(shape));
+}
+
+Result<GoldenTensorEntry> verify_tensor_in_file(const SafetensorsFile& sf, const std::string& name,
+                                                const std::string& rel_file, DType dtype,
+                                                std::vector<uint64_t> shape) {
+    const TensorInfo* info = sf.find(name);
+    if (info == nullptr) {
+        std::string msg = "tensor '";
+        msg.append(name);
+        msg.append("' missing from safetensors file '");
+        msg.append(rel_file);
+        msg.push_back('\'');
+        return Result<GoldenTensorEntry>::failure(std::move(msg));
+    }
+    if (info->dtype != dtype) {
+        return Result<GoldenTensorEntry>::failure("dtype mismatch for tensor '" + name +
+                                                  "': manifest=" + std::string(dtype_name(dtype)) +
+                                                  ", file=" + std::string(dtype_name(info->dtype)));
+    }
+    if (info->shape != shape) {
+        return Result<GoldenTensorEntry>::failure("shape mismatch for tensor '" + name +
+                                                  "' between manifest and safetensors file");
+    }
+    return Result<GoldenTensorEntry>::success(GoldenTensorEntry{
+        .name = name,
+        .file = rel_file,
+        .dtype = dtype,
+        .shape = std::move(shape),
+    });
+}
+
 Result<GoldenTensorEntry>
 parse_manifest_tensor_entry(const nlohmann::json& entry,
                             const std::unordered_map<std::string, std::filesystem::path>& paths,
@@ -332,15 +376,9 @@ parse_manifest_tensor_entry(const nlohmann::json& entry,
                                                   "' for tensor '" + name + "'");
     }
 
-    std::vector<uint64_t> shape;
-    shape.reserve(shape_it->size());
-    for (const nlohmann::json& dim_json : *shape_it) {
-        uint64_t dim = 0;
-        if (!parse_u64(dim_json, dim)) {
-            return Result<GoldenTensorEntry>::failure("invalid shape dimension for tensor '" +
-                                                      name + "'");
-        }
-        shape.push_back(dim);
+    auto shape_res = parse_shape_array(*shape_it, name);
+    if (!shape_res.ok()) {
+        return Result<GoldenTensorEntry>::failure(std::move(shape_res.error));
     }
 
     if (!open_files.contains(rel_file)) {
@@ -351,32 +389,8 @@ parse_manifest_tensor_entry(const nlohmann::json& entry,
         open_files.emplace(rel_file, std::move(*sf.value));
     }
 
-    const SafetensorsFile& sf = open_files.at(rel_file);
-    const TensorInfo* info = sf.find(name);
-    if (info == nullptr) {
-        std::string msg = "tensor '";
-        msg.append(name);
-        msg.append("' missing from safetensors file '");
-        msg.append(rel_file);
-        msg.push_back('\'');
-        return Result<GoldenTensorEntry>::failure(std::move(msg));
-    }
-    if (info->dtype != *dtype) {
-        return Result<GoldenTensorEntry>::failure("dtype mismatch for tensor '" + name +
-                                                  "': manifest=" + std::string(dtype_name(*dtype)) +
-                                                  ", file=" + std::string(dtype_name(info->dtype)));
-    }
-    if (info->shape != shape) {
-        return Result<GoldenTensorEntry>::failure("shape mismatch for tensor '" + name +
-                                                  "' between manifest and safetensors file");
-    }
-
-    return Result<GoldenTensorEntry>::success(GoldenTensorEntry{
-        .name = name,
-        .file = rel_file,
-        .dtype = *dtype,
-        .shape = std::move(shape),
-    });
+    return verify_tensor_in_file(open_files.at(rel_file), name, rel_file, *dtype,
+                                 std::move(*shape_res.value));
 }
 
 } // namespace

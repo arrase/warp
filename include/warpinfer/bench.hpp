@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -153,6 +154,25 @@ class NvmlSession {
 [[nodiscard]] std::vector<double> measure_cpu_ms(int warmup, int iters,
                                                  const std::function<void()>& fn);
 [[nodiscard]] std::string to_json(const BenchResult& result);
+
+struct BenchCliOptions {
+    bool show_help = false;
+    bool self_test = false;
+    std::string output_path;
+    int warmup = 10;
+    int iters = 50;
+};
+
+struct BenchCliParseResult {
+    BenchCliOptions options;
+    std::string error;
+    bool show_usage = false;
+
+    [[nodiscard]] bool ok() const noexcept { return error.empty(); }
+};
+
+[[nodiscard]] BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args);
+[[nodiscard]] std::string_view bench_cli_usage() noexcept;
 
 [[nodiscard]] std::string_view build_git_sha() noexcept;
 [[nodiscard]] std::string_view build_type_name() noexcept;

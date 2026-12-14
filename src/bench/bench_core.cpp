@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -431,6 +432,103 @@ double rss_peak_mib() noexcept {
     }
     // On Linux, ru_maxrss is reported in KiB.
     return static_cast<double>(ru.ru_maxrss) / 1024.0;
+}
+
+namespace {
+
+bool parse_cli_int(std::string_view text, int& out) noexcept {
+    if (text.empty()) {
+        return false;
+    }
+    int value = 0;
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, value);
+    if (ec != std::errc{} || ptr != end) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+bool parse_value_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
+                      BenchCliParseResult& result) {
+    if (arg == "--output") {
+        if (index >= args.size() || args[index].empty()) {
+            result.error = "--output requires a non-empty file path";
+            return false;
+        }
+        result.options.output_path = std::string(args[index]);
+        ++index;
+        return true;
+    }
+    if (arg == "--warmup") {
+        if (index >= args.size() || !parse_cli_int(args[index], result.options.warmup)) {
+            result.error = "--warmup requires an integer value";
+            return false;
+        }
+        ++index;
+        return true;
+    }
+    if (arg == "--iters") {
+        if (index >= args.size() || !parse_cli_int(args[index], result.options.iters)) {
+            result.error = "--iters requires an integer value";
+            return false;
+        }
+        ++index;
+        return true;
+    }
+    result.error = "unknown argument '" + std::string(arg) + "'";
+    result.show_usage = true;
+    return false;
+}
+
+} // namespace
+
+std::string_view bench_cli_usage() noexcept {
+    return "Usage: warp-bench --self-test [--output <path>] [--warmup <N>] [--iters <N>]\n"
+           "\n"
+           "Options:\n"
+           "  --self-test        Run trivial CUDA self-test benchmark and emit "
+           "bench_result.v1.json\n"
+           "  --output <path>    Write JSON output to file instead of stdout\n"
+           "  --warmup <N>       Warmup iterations (default: 10, minimum: 1)\n"
+           "  --iters <N>        Measured iterations (default: 50, minimum: 30)\n"
+           "  --help             Show this help message\n";
+}
+
+BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args) {
+    BenchCliParseResult result;
+    size_t index = 0;
+    while (index < args.size()) {
+        const std::string_view arg = args[index];
+        ++index;
+        if (arg == "--help" || arg == "-h") {
+            result.options.show_help = true;
+            return result;
+        }
+        if (arg == "--self-test") {
+            result.options.self_test = true;
+            continue;
+        }
+        if (!parse_value_flag(arg, args, index, result)) {
+            return result;
+        }
+    }
+
+    if (!result.options.self_test) {
+        result.error = "missing mode flag; pass --self-test (see --help)";
+        return result;
+    }
+    if (result.options.warmup < kMinWarmupIters) {
+        result.error = "--warmup must be >= " + std::to_string(kMinWarmupIters);
+        return result;
+    }
+    if (result.options.iters < kMinL1Iters) {
+        result.error = "--iters must be >= " + std::to_string(kMinL1Iters);
+        return result;
+    }
+    return result;
 }
 
 } // namespace warpinfer

@@ -140,9 +140,7 @@ def format_value(value: float) -> str:
 def format_signed_pct(pct: float) -> str:
     if math.isinf(pct):
         return "-inf%" if pct < 0.0 else "+inf%"
-    rounded = round(pct, 2)
-    if rounded == 0.0:
-        rounded = 0.0
+    rounded = round(pct, 2) + 0.0
     return f"{rounded:+.2f}%"
 
 
@@ -151,9 +149,7 @@ def format_roofline_metric(cur_val: float | None, base_val: float | None) -> str
         return "-"
     if base_val is None:
         return f"{cur_val:.1f}%"
-    delta = round(cur_val - base_val, 1)
-    if delta == 0.0:
-        delta = 0.0
+    delta = round(cur_val - base_val, 1) + 0.0
     return f"{cur_val:.1f}% ({delta:+.1f}pp)"
 
 
@@ -172,13 +168,9 @@ def format_roofline(
 
 def format_vram_delta(base_vram: float, cur_vram: float) -> str:
     delta = cur_vram - base_vram
-    delta_rounded = round(delta, 1)
-    if delta_rounded == 0.0:
-        delta_rounded = 0.0
+    delta_rounded = round(delta, 1) + 0.0
     if base_vram > 0.0:
-        pct = round((delta / base_vram) * 100.0, 1)
-        if pct == 0.0:
-            pct = 0.0
+        pct = round((delta / base_vram) * 100.0, 1) + 0.0
         return f"{cur_vram:.1f} ({delta_rounded:+.1f}, {pct:+.1f}%)"
     return f"{cur_vram:.1f} ({delta_rounded:+.1f})"
 
@@ -442,7 +434,7 @@ def main() -> int:
     try:
         baseline = load_json(args.baseline)
         current = load_json(args.current)
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
