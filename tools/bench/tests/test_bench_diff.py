@@ -455,13 +455,19 @@ def test_throttled_fails(where: str) -> None:
 
 
 @pytest.mark.parametrize("bad_version", [0, 2, "1", True, None])
-def test_schema_version_mismatch_fails(bad_version: Any) -> None:
+def test_schema_version_mismatch_fails(tmp_path: Path, bad_version: Any) -> None:
     base = make_result([make_case()])
     cur = make_result([make_case()], schema_version=bad_version)
 
     _, violations = compare_runs(base, cur)
 
     assert any("schema_version" in v for v in violations)
+
+    base_path, cur_path = write_pair(tmp_path, base, cur)
+    strict_proc = run_cli("--strict", str(base_path), str(cur_path))
+    nonstrict_proc = run_cli(str(base_path), str(cur_path))
+    assert strict_proc.returncode == 1
+    assert nonstrict_proc.returncode == 1
 
 
 def test_gpu_slug_mismatch_fails() -> None:

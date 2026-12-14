@@ -23,6 +23,8 @@ function(warpinfer_check_forbidden_flags)
 endfunction()
 
 macro(warpinfer_apply_compiler_flags)
+  warpinfer_check_forbidden_flags()
+
   set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
   set(CMAKE_CXX_EXTENSIONS OFF)

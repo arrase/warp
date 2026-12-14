@@ -360,19 +360,18 @@ def _validate_run_metadata(baseline: dict[str, Any], current: dict[str, Any]) ->
     return violations
 
 
-def compare_runs(baseline: dict[str, Any], current: dict[str, Any]) -> tuple[str, list[str]]:
+def _validate_documents(baseline: dict[str, Any], current: dict[str, Any]) -> list[str]:
     schema_violations: list[str] = []
     if not is_schema_v1(baseline):
         schema_violations.append(f"baseline schema_version must be 1, got {baseline.get('schema_version')!r}")
     if not is_schema_v1(current):
         schema_violations.append(f"current schema_version must be 1, got {current.get('schema_version')!r}")
     if schema_violations:
-        return render_report([], schema_violations), schema_violations
+        return schema_violations
+    return validate_v1_structure("baseline", baseline) + validate_v1_structure("current", current)
 
-    structural_errors = validate_v1_structure("baseline", baseline) + validate_v1_structure("current", current)
-    if structural_errors:
-        return render_report([], structural_errors), structural_errors
 
+def _compare_valid_runs(baseline: dict[str, Any], current: dict[str, Any]) -> tuple[str, list[str]]:
     violations = _validate_run_metadata(baseline, current)
     current_by_id = {case["id"]: case for case in current["cases"]}
     baseline_ids = {case["id"] for case in baseline["cases"]}
@@ -395,6 +394,13 @@ def compare_runs(baseline: dict[str, Any], current: dict[str, Any]) -> tuple[str
             rows.append(row)
 
     return render_report(rows, violations), violations
+
+
+def compare_runs(baseline: dict[str, Any], current: dict[str, Any]) -> tuple[str, list[str]]:
+    doc_errors = _validate_documents(baseline, current)
+    if doc_errors:
+        return render_report([], doc_errors), doc_errors
+    return _compare_valid_runs(baseline, current)
 
 
 def reject_non_finite(constant: str) -> NoReturn:
@@ -438,16 +444,14 @@ def main() -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    report, violations = compare_runs(baseline, current)
+    doc_errors = _validate_documents(baseline, current)
+    if doc_errors:
+        print(render_report([], doc_errors))
+        return 1
+
+    report, violations = _compare_valid_runs(baseline, current)
     print(report)
     if violations and args.strict:
-        return 1
-    if (
-        violations
-        and is_schema_v1(baseline)
-        and is_schema_v1(current)
-        and (validate_v1_structure("baseline", baseline) or validate_v1_structure("current", current))
-    ):
         return 1
     return 0
 

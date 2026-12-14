@@ -149,6 +149,8 @@ TEST(CheckCuIncludesTest, CharLiteralWithDoubleQuoteBeforeBlockCommentPasses) {
 TEST(CheckCuIncludesTest, IgnoredBuildAndVenvDirectoriesPass) {
     TempTree tree;
     tree.write_file("build/gen.cu", "#include \"a.cu\"\n");
+    tree.write_file("build-coverage/gen.cu", "#include \"a.cu\"\n");
+    tree.write_file("build_debug/gen.cu", "#include \"a.cu\"\n");
     tree.write_file("nested/build/gen.cu", "#include \"a.cu\"\n");
     tree.write_file(".venv/pkg/gen.cu", "#include \"a.cu\"\n");
     tree.write_file("tools/golden/.venv/gen.cu", "#include \"a.cu\"\n");
