@@ -1,0 +1,614 @@
+#include "warpinfer/golden.hpp"
+#include "warpinfer/safetensors.hpp"
+
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <limits>
+#include <nlohmann/json.hpp>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+using namespace warpinfer;
+
+struct ScopedTempDir {
+    std::filesystem::path path;
+
+    ScopedTempDir() {
+        static std::atomic<uint64_t> counter{0};
+        const uint64_t id = counter.fetch_add(1, std::memory_order_relaxed);
+        path = std::filesystem::temp_directory_path() /
+               ("warpinfer_test_golden_" + std::to_string(::getpid()) + "_" + std::to_string(id));
+        std::filesystem::create_directories(path);
+    }
+
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+};
+
+std::filesystem::path fixture_dir() {
+    return std::filesystem::path(WARPINFER_SOURCE_DIR) / "tests" / "fixtures" / "golden_synthetic";
+}
+
+void copy_fixture_to(const std::filesystem::path& dst) {
+    for (const auto& entry : std::filesystem::directory_iterator(fixture_dir())) {
+        std::filesystem::copy_file(entry.path(), dst / entry.path().filename(),
+                                   std::filesystem::copy_options::overwrite_existing);
+    }
+}
+
+nlohmann::json read_json(const std::filesystem::path& p) {
+    std::ifstream in(p);
+    nlohmann::json j;
+    in >> j;
+    return j;
+}
+
+void write_json(const std::filesystem::path& p, const nlohmann::json& j) {
+    std::ofstream out(p, std::ios::trunc);
+    out << j.dump(2) << '\n';
+}
+
+void write_raw_bytes(const std::filesystem::path& p, std::span<const std::byte> data) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    if (!data.empty()) {
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size()));
+    }
+}
+
+void write_safetensors_raw(const std::filesystem::path& p, uint64_t header_len,
+                           std::string_view header_bytes, std::span<const std::byte> payload) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(&header_len), sizeof(header_len));
+    if (!header_bytes.empty()) {
+        out.write(header_bytes.data(), static_cast<std::streamsize>(header_bytes.size()));
+    }
+    if (!payload.empty()) {
+        out.write(reinterpret_cast<const char*>(payload.data()),
+                  static_cast<std::streamsize>(payload.size()));
+    }
+}
+
+TEST(SafetensorsDTypeTest, HelpersAndParsing) {
+    EXPECT_EQ(dtype_size(DType::F32), 4u);
+    EXPECT_EQ(dtype_size(DType::BF16), 2u);
+    EXPECT_EQ(dtype_size(DType::F16), 2u);
+
+    EXPECT_EQ(dtype_name(DType::F32), "F32");
+    EXPECT_EQ(dtype_name(DType::BF16), "BF16");
+    EXPECT_EQ(dtype_name(DType::F16), "F16");
+
+    EXPECT_EQ(parse_dtype("F32"), DType::F32);
+    EXPECT_EQ(parse_dtype("BF16"), DType::BF16);
+    EXPECT_EQ(parse_dtype("F16"), DType::F16);
+    EXPECT_EQ(parse_dtype("I32"), std::nullopt);
+    EXPECT_EQ(parse_dtype(""), std::nullopt);
+}
+
+TEST(PortableFloatDecodeTest, Bf16NormalsSubnormalsZeroInfNaN) {
+    // +0.0 and -0.0
+    const float pos_zero = bf16_to_f32(0x0000u);
+    EXPECT_EQ(pos_zero, 0.0f);
+    EXPECT_FALSE(std::signbit(pos_zero));
+
+    const float neg_zero = bf16_to_f32(0x8000u);
+    EXPECT_EQ(neg_zero, 0.0f);
+    EXPECT_TRUE(std::signbit(neg_zero));
+
+    // Normals
+    EXPECT_FLOAT_EQ(bf16_to_f32(0x3F80u), 1.0f);
+    EXPECT_FLOAT_EQ(bf16_to_f32(0xBF80u), -1.0f);
+    EXPECT_FLOAT_EQ(bf16_to_f32(0xC020u), -2.5f);
+    EXPECT_DOUBLE_EQ(bf16_to_f64(0x3F00u), 0.5);
+    // Max finite BF16: (2 - 2^-7) * 2^127
+    EXPECT_EQ(std::bit_cast<uint32_t>(bf16_to_f32(0x7F7Fu)), 0x7F7F0000u);
+    // Min positive normal BF16: 2^-126
+    EXPECT_FLOAT_EQ(bf16_to_f32(0x0080u), std::ldexp(1.0f, -126));
+
+    // Subnormals: smallest positive 2^-133, largest subnormal 127 * 2^-133, negative
+    EXPECT_FLOAT_EQ(bf16_to_f32(0x0001u), std::ldexp(1.0f, -133));
+    EXPECT_FLOAT_EQ(bf16_to_f32(0x007Fu), std::ldexp(127.0f, -133));
+    EXPECT_FLOAT_EQ(bf16_to_f32(0x8001u), -std::ldexp(1.0f, -133));
+
+    // +Inf and -Inf
+    const float pos_inf = bf16_to_f32(0x7F80u);
+    EXPECT_TRUE(std::isinf(pos_inf));
+    EXPECT_FALSE(std::signbit(pos_inf));
+
+    const float neg_inf = bf16_to_f32(0xFF80u);
+    EXPECT_TRUE(std::isinf(neg_inf));
+    EXPECT_TRUE(std::signbit(neg_inf));
+
+    // Quiet and signaling NaN
+    EXPECT_TRUE(std::isnan(bf16_to_f32(0x7FC0u)));
+    EXPECT_TRUE(std::isnan(bf16_to_f32(0x7F81u)));
+    EXPECT_TRUE(std::isnan(bf16_to_f32(0xFFC1u)));
+    EXPECT_TRUE(std::isnan(bf16_to_f64(0x7FC0u)));
+}
+
+TEST(PortableFloatDecodeTest, F16NormalsSubnormalsZeroInfNaN) {
+    // +0.0 and -0.0
+    const float pos_zero = f16_to_f32(0x0000u);
+    EXPECT_EQ(pos_zero, 0.0f);
+    EXPECT_FALSE(std::signbit(pos_zero));
+
+    const float neg_zero = f16_to_f32(0x8000u);
+    EXPECT_EQ(neg_zero, 0.0f);
+    EXPECT_TRUE(std::signbit(neg_zero));
+
+    // Normals
+    EXPECT_FLOAT_EQ(f16_to_f32(0x3C00u), 1.0f);
+    EXPECT_FLOAT_EQ(f16_to_f32(0xBC00u), -1.0f);
+    EXPECT_FLOAT_EQ(f16_to_f32(0xC000u), -2.0f);
+    EXPECT_DOUBLE_EQ(f16_to_f64(0x3800u), 0.5);
+    // Max finite F16: 65504.0
+    EXPECT_FLOAT_EQ(f16_to_f32(0x7BFFu), 65504.0f);
+    // Min positive normal F16: 2^-14
+    EXPECT_FLOAT_EQ(f16_to_f32(0x0400u), std::ldexp(1.0f, -14));
+
+    // Subnormals: 2^-24, 2^-15 (0x0200), 1023 * 2^-24 (0x03FF), negative -2^-24 (0x8001)
+    EXPECT_FLOAT_EQ(f16_to_f32(0x0001u), std::ldexp(1.0f, -24));
+    EXPECT_FLOAT_EQ(f16_to_f32(0x0200u), std::ldexp(1.0f, -15));
+    EXPECT_FLOAT_EQ(f16_to_f32(0x03FFu), std::ldexp(1023.0f, -24));
+    EXPECT_FLOAT_EQ(f16_to_f32(0x8001u), -std::ldexp(1.0f, -24));
+    EXPECT_DOUBLE_EQ(f16_to_f64(0x03FFu), std::ldexp(1023.0, -24));
+
+    // +Inf and -Inf
+    const float pos_inf = f16_to_f32(0x7C00u);
+    EXPECT_TRUE(std::isinf(pos_inf));
+    EXPECT_FALSE(std::signbit(pos_inf));
+
+    const float neg_inf = f16_to_f32(0xFC00u);
+    EXPECT_TRUE(std::isinf(neg_inf));
+    EXPECT_TRUE(std::signbit(neg_inf));
+
+    // Quiet and signaling NaN
+    EXPECT_TRUE(std::isnan(f16_to_f32(0x7E00u)));
+    EXPECT_TRUE(std::isnan(f16_to_f32(0x7C01u)));
+    EXPECT_TRUE(std::isnan(f16_to_f32(0xFE01u)));
+    EXPECT_TRUE(std::isnan(f16_to_f64(0x7E00u)));
+}
+
+TEST(Sha256Test, KnownVectors) {
+    const auto empty_hash = sha256_hex(std::span<const std::byte>{});
+    ASSERT_TRUE(empty_hash.ok()) << empty_hash.error;
+    EXPECT_EQ(*empty_hash.value,
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+
+    const std::string abc = "abc";
+    const auto abc_bytes = std::as_bytes(std::span<const char>(abc.data(), abc.size()));
+    const auto abc_hash = sha256_hex(abc_bytes);
+    ASSERT_TRUE(abc_hash.ok()) << abc_hash.error;
+    EXPECT_EQ(*abc_hash.value, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
+TEST(GoldenPackageTest, LoadSyntheticFixtureAndVerifyAllDtypes) {
+    const auto pkg_res = GoldenPackage::open(fixture_dir());
+    ASSERT_TRUE(pkg_res.ok()) << pkg_res.error;
+    const GoldenPackage& pkg = *pkg_res.value;
+
+    EXPECT_EQ(pkg.repo_id(), "warpinfer/synthetic-layer");
+    EXPECT_EQ(pkg.revision(), "v0.0-s1");
+    EXPECT_EQ(pkg.files_sha256().size(), 1u);
+    EXPECT_EQ(pkg.tensors().size(), 6u);
+
+    const GoldenTensorEntry* norm = pkg.find_tensor("layer0.norm_weight");
+    ASSERT_NE(norm, nullptr);
+    EXPECT_EQ(norm->dtype, DType::F32);
+    EXPECT_EQ(norm->shape, (std::vector<uint64_t>{16}));
+
+    const GoldenTensorEntry* hidden = pkg.find_tensor("layer0.hidden_bf16");
+    ASSERT_NE(hidden, nullptr);
+    EXPECT_EQ(hidden->dtype, DType::BF16);
+    EXPECT_EQ(hidden->shape, (std::vector<uint64_t>{4, 16}));
+
+    const GoldenTensorEntry* proj = pkg.find_tensor("layer0.proj_f16");
+    ASSERT_NE(proj, nullptr);
+    EXPECT_EQ(proj->dtype, DType::F16);
+    EXPECT_EQ(proj->shape, (std::vector<uint64_t>{8, 16}));
+
+    const GoldenTensorEntry* logits_f32 = pkg.find_tensor("layer0.logits_f32");
+    ASSERT_NE(logits_f32, nullptr);
+    EXPECT_EQ(logits_f32->dtype, DType::F32);
+    EXPECT_EQ(logits_f32->shape, (std::vector<uint64_t>{4, 12}));
+
+    for (const GoldenTensorEntry& entry : pkg.tensors()) {
+        const auto f32 = pkg.read_f32(entry.name);
+        const auto f64 = pkg.read_f64(entry.name);
+        ASSERT_TRUE(f32.ok()) << f32.error;
+        ASSERT_TRUE(f64.ok()) << f64.error;
+        ASSERT_EQ(f32.value->size(), f64.value->size());
+        for (size_t i = 0; i < f32.value->size(); ++i) {
+            EXPECT_TRUE(std::isfinite((*f64.value)[i]));
+            EXPECT_DOUBLE_EQ(static_cast<double>((*f32.value)[i]), (*f64.value)[i]);
+        }
+
+        Tolerances exact;
+        if (entry.shape.size() == 2 && entry.name.find("logits") != std::string::npos) {
+            exact.max_kld = 0.0;
+        }
+        const CompareReport report = compare_tensors(*f64.value, *f64.value, entry.shape, exact);
+        EXPECT_TRUE(report.passed) << entry.name << ": " << report.error;
+        EXPECT_DOUBLE_EQ(report.metrics.max_abs_err, 0.0);
+        EXPECT_DOUBLE_EQ(report.metrics.rel_l2_err, 0.0);
+        EXPECT_DOUBLE_EQ(report.metrics.cosine_similarity, 1.0);
+        if (exact.max_kld.has_value()) {
+            ASSERT_TRUE(report.metrics.kld.has_value());
+            EXPECT_DOUBLE_EQ(*report.metrics.kld, 0.0);
+        }
+    }
+
+    // Altering a single value fails exact tolerance.
+    const auto ref_logits = pkg.read_f64("layer0.logits_f32");
+    ASSERT_TRUE(ref_logits.ok());
+    std::vector<double> perturbed = *ref_logits.value;
+    perturbed[7] += 1e-4;
+    const CompareReport failed = compare_tensors(*ref_logits.value, perturbed, logits_f32->shape,
+                                                 Tolerances{.max_abs_err = 0.0,
+                                                            .max_rel_l2_err = 0.0,
+                                                            .min_cosine_similarity = 1.0,
+                                                            .max_kld = 0.0});
+    EXPECT_FALSE(failed.passed);
+    EXPECT_GT(failed.metrics.max_abs_err, 0.0);
+
+    // Cross-dtype logits comparison (F32 vs BF16 / F16) passes bounded parity.
+    const auto bf16_logits = pkg.read_f64("layer0.logits_bf16");
+    const auto f16_logits = pkg.read_f64("layer0.logits_f16");
+    ASSERT_TRUE(bf16_logits.ok());
+    ASSERT_TRUE(f16_logits.ok());
+
+    const Tolerances bf16_tol{
+        .max_abs_err = 0.05,
+        .max_rel_l2_err = 0.01,
+        .min_cosine_similarity = 0.999,
+        .max_kld = 1e-3,
+    };
+    const CompareReport bf16_cmp =
+        compare_tensors(*ref_logits.value, *bf16_logits.value, logits_f32->shape, bf16_tol);
+    EXPECT_TRUE(bf16_cmp.passed) << bf16_cmp.error;
+
+    const CompareReport f16_cmp =
+        compare_tensors(*ref_logits.value, *f16_logits.value, logits_f32->shape, bf16_tol);
+    EXPECT_TRUE(f16_cmp.passed) << f16_cmp.error;
+}
+
+TEST(GoldenPackageTest, CorruptSha256OrPayloadFailsOpen) {
+    // Case 1: tampered hash in manifest.json
+    {
+        ScopedTempDir tmp;
+        copy_fixture_to(tmp.path);
+        const auto manifest_path = tmp.path / "manifest.json";
+        nlohmann::json manifest = read_json(manifest_path);
+        manifest["files_sha256"]["tensors.safetensors"] = std::string(64, '0');
+        write_json(manifest_path, manifest);
+
+        const auto res = GoldenPackage::open(tmp.path);
+        EXPECT_FALSE(res.ok());
+    }
+
+    // Case 2: single flipped byte in tensors.safetensors
+    {
+        ScopedTempDir tmp;
+        copy_fixture_to(tmp.path);
+        const auto st_path = tmp.path / "tensors.safetensors";
+        std::fstream f(st_path, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        f.seekg(-1, std::ios::end);
+        char b = 0;
+        f.read(&b, 1);
+        b ^= 0x01;
+        f.seekp(-1, std::ios::end);
+        f.write(&b, 1);
+        f.close();
+
+        const auto res = GoldenPackage::open(tmp.path);
+        EXPECT_FALSE(res.ok());
+    }
+
+    // Case 3: tampered tensor dtype in manifest.json
+    {
+        ScopedTempDir tmp;
+        copy_fixture_to(tmp.path);
+        const auto manifest_path = tmp.path / "manifest.json";
+        nlohmann::json manifest = read_json(manifest_path);
+        manifest["tensors"][0]["dtype"] = "F32"; // layer0.hidden_bf16 is BF16
+        write_json(manifest_path, manifest);
+
+        const auto res = GoldenPackage::open(tmp.path);
+        EXPECT_FALSE(res.ok());
+    }
+
+    // Case 4: tampered shape in manifest.json
+    {
+        ScopedTempDir tmp;
+        copy_fixture_to(tmp.path);
+        const auto manifest_path = tmp.path / "manifest.json";
+        nlohmann::json manifest = read_json(manifest_path);
+        manifest["tensors"][0]["shape"] = nlohmann::json::array({99, 99});
+        write_json(manifest_path, manifest);
+
+        const auto res = GoldenPackage::open(tmp.path);
+        EXPECT_FALSE(res.ok());
+    }
+}
+
+TEST(GoldenMetricsTest, ExactValuesAndZeroVectorEdgeCase) {
+    const std::vector<double> a{3.0, 4.0};
+    const std::vector<double> b{3.0, 5.0};
+
+    const auto norm_a = l2_norm(a);
+    ASSERT_TRUE(norm_a.ok());
+    EXPECT_DOUBLE_EQ(*norm_a.value, 5.0);
+
+    const auto abs_err = max_abs_err(a, b);
+    ASSERT_TRUE(abs_err.ok());
+    EXPECT_DOUBLE_EQ(*abs_err.value, 1.0);
+
+    const auto rel_err = rel_l2_err(a, b);
+    ASSERT_TRUE(rel_err.ok());
+    EXPECT_NEAR(*rel_err.value, 0.2, 1e-15);
+
+    const auto cos_ab = cosine_similarity(a, b);
+    ASSERT_TRUE(cos_ab.ok());
+    EXPECT_NEAR(*cos_ab.value, 29.0 / (5.0 * std::sqrt(34.0)), 1e-15);
+
+    // Zero-vector edge case: ||ref|| == ||got|| == 0 -> rel_l2_err == 0.0, cosine == 1.0.
+    const std::vector<double> zeros{0.0, 0.0, 0.0, 0.0};
+    const auto z_norm = l2_norm(zeros);
+    ASSERT_TRUE(z_norm.ok());
+    EXPECT_DOUBLE_EQ(*z_norm.value, 0.0);
+
+    const auto z_rel = rel_l2_err(zeros, zeros);
+    ASSERT_TRUE(z_rel.ok());
+    EXPECT_DOUBLE_EQ(*z_rel.value, 0.0);
+
+    const auto z_cos = cosine_similarity(zeros, zeros);
+    ASSERT_TRUE(z_cos.ok());
+    EXPECT_DOUBLE_EQ(*z_cos.value, 1.0);
+
+    const std::vector<uint64_t> z_shape{4};
+    const CompareReport z_report = compare_tensors(zeros, zeros, z_shape);
+    EXPECT_TRUE(z_report.passed) << z_report.error;
+
+    // ||ref|| == 0 with ||got|| > 0 must fail rel_l2_err cleanly (never return Inf).
+    const std::vector<double> nonzero{0.0, 1.0, 0.0, 0.0};
+    EXPECT_FALSE(rel_l2_err(zeros, nonzero).ok());
+    EXPECT_FALSE(compare_tensors(zeros, nonzero, z_shape).passed);
+}
+
+TEST(GoldenMetricsTest, Kld1D2D3DAndShiftInvariance) {
+    // Analytic single row: p = [0.5, 0.5], q = [0.25, 0.75]
+    // KL(p || q) = 0.5 * ln(2) + 0.5 * ln(2/3) = 0.5 * ln(4/3)
+    const double expected_row_kl = 0.5 * std::log(4.0 / 3.0);
+
+    const std::vector<double> r1{0.0, 0.0};
+    const std::vector<double> g1{0.0, std::log(3.0)};
+    const std::vector<uint64_t> s1{2};
+    const auto kl1 = kld(r1, g1, s1);
+    ASSERT_TRUE(kl1.ok()) << kl1.error;
+    EXPECT_NEAR(*kl1.value, expected_row_kl, 1e-14);
+
+    // Shift invariance with large logits (verifies stable log_softmax).
+    const std::vector<double> r1_shifted{1000.0, 1000.0};
+    const std::vector<double> g1_shifted{-500.0, -500.0 + std::log(3.0)};
+    const auto kl1_shifted = kld(r1_shifted, g1_shifted, s1);
+    ASSERT_TRUE(kl1_shifted.ok()) << kl1_shifted.error;
+    EXPECT_NEAR(*kl1_shifted.value, expected_row_kl, 1e-13);
+
+    // 2D [T=2, V=2]: row 0 exact (KL=0), row 1 KL=expected_row_kl -> mean = 0.5 * expected_row_kl.
+    const std::vector<double> r2{1.0, 2.0, 0.0, 0.0};
+    const std::vector<double> g2{1.0, 2.0, 0.0, std::log(3.0)};
+    const std::vector<uint64_t> s2{2, 2};
+    const auto kl2 = kld(r2, g2, s2);
+    ASSERT_TRUE(kl2.ok()) << kl2.error;
+    EXPECT_NEAR(*kl2.value, 0.5 * expected_row_kl, 1e-14);
+
+    // 3D [B=2, T=2, V=2]: 2 exact rows + 2 analytic rows -> mean = 0.5 * expected_row_kl.
+    const std::vector<double> r3{
+        1.0, 2.0, 0.0, 0.0, -1.0, 0.5, 0.0, 0.0,
+    };
+    const std::vector<double> g3{
+        1.0, 2.0, 0.0, std::log(3.0), -1.0, 0.5, 0.0, std::log(3.0),
+    };
+    const std::vector<uint64_t> s3{2, 2, 2};
+    const auto kl3 = kld(r3, g3, s3);
+    ASSERT_TRUE(kl3.ok()) << kl3.error;
+    EXPECT_NEAR(*kl3.value, 0.5 * expected_row_kl, 1e-14);
+
+    // Shape mismatch or V == 0 must fail.
+    EXPECT_FALSE(kld(r2, g2, std::vector<uint64_t>{3, 2}).ok());
+    EXPECT_FALSE(kld(r2, g2, std::vector<uint64_t>{2, 0}).ok());
+    EXPECT_FALSE(kld(r2, g2, std::vector<uint64_t>{}).ok());
+}
+
+TEST(GoldenMetricsTest, NonFiniteInputsStrictlyFailEveryMetric) {
+    const std::vector<double> bad_values{
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity(),
+    };
+    const std::vector<double> clean{1.0, -2.0, 0.5, 3.0};
+    const std::vector<uint64_t> shape{2, 2};
+    const Tolerances loose{
+        .max_abs_err = 1e9,
+        .max_rel_l2_err = 1e9,
+        .min_cosine_similarity = -1.0,
+        .max_kld = 1e9,
+    };
+
+    for (double bad : bad_values) {
+        std::vector<double> poisoned = clean;
+        poisoned[2] = bad;
+
+        EXPECT_FALSE(l2_norm(poisoned).ok());
+
+        EXPECT_FALSE(max_abs_err(poisoned, clean).ok());
+        EXPECT_FALSE(max_abs_err(clean, poisoned).ok());
+
+        EXPECT_FALSE(cosine_similarity(poisoned, clean).ok());
+        EXPECT_FALSE(cosine_similarity(clean, poisoned).ok());
+
+        EXPECT_FALSE(rel_l2_err(poisoned, clean).ok());
+        EXPECT_FALSE(rel_l2_err(clean, poisoned).ok());
+
+        EXPECT_FALSE(kld(poisoned, clean, shape).ok());
+        EXPECT_FALSE(kld(clean, poisoned, shape).ok());
+
+        EXPECT_FALSE(compare_tensors(poisoned, clean, shape, loose).passed);
+        EXPECT_FALSE(compare_tensors(clean, poisoned, shape, loose).passed);
+    }
+}
+
+TEST(GoldenMetricsTest, DiagnosticsPreserveDoublePrecision) {
+    const std::vector<double> ref{1.0, 0.0};
+    const std::vector<double> got{1.0, 1e-5};
+    const std::vector<uint64_t> shape{2};
+    const Tolerances tol{
+        .max_abs_err = 1.0,
+        .max_rel_l2_err = 1.0,
+        .min_cosine_similarity = 1.0,
+    };
+    const CompareReport report = compare_tensors(ref, got, shape, tol);
+    EXPECT_FALSE(report.passed);
+    EXPECT_EQ(report.error.find("cosine_similarity 1 < 1"), std::string::npos) << report.error;
+    EXPECT_NE(report.error.find("0.9999999999"), std::string::npos) << report.error;
+}
+
+TEST(SafetensorsOpenTest, RejectsTruncatedAndInvalidHeaders) {
+    ScopedTempDir tmp;
+
+    // 0-byte file
+    const auto empty_path = tmp.path / "empty.safetensors";
+    write_raw_bytes(empty_path, {});
+    EXPECT_FALSE(SafetensorsFile::open(empty_path).ok());
+
+    // < 8-byte file
+    const auto short_path = tmp.path / "short.safetensors";
+    const std::array<std::byte, 5> five_bytes{};
+    write_raw_bytes(short_path, five_bytes);
+    EXPECT_FALSE(SafetensorsFile::open(short_path).ok());
+
+    // header_len == 0
+    const auto zero_hdr = tmp.path / "zero_hdr.safetensors";
+    write_safetensors_raw(zero_hdr, 0u, "{}", {});
+    EXPECT_FALSE(SafetensorsFile::open(zero_hdr).ok());
+
+    // header_len > file_size - 8
+    const auto oversized_hdr = tmp.path / "oversized_hdr.safetensors";
+    write_safetensors_raw(oversized_hdr, 1024u, "{}", {});
+    EXPECT_FALSE(SafetensorsFile::open(oversized_hdr).ok());
+
+    // header_len == UINT64_MAX (guards against 8 + header_len integer wraparound)
+    const auto wrap_hdr = tmp.path / "wrap_hdr.safetensors";
+    write_safetensors_raw(wrap_hdr, std::numeric_limits<uint64_t>::max(), "{}", {});
+    EXPECT_FALSE(SafetensorsFile::open(wrap_hdr).ok());
+
+    // Malformed JSON header
+    const auto bad_json = tmp.path / "bad_json.safetensors";
+    const std::string broken = "{not-valid-json";
+    write_safetensors_raw(bad_json, broken.size(), broken, {});
+    EXPECT_FALSE(SafetensorsFile::open(bad_json).ok());
+}
+
+TEST(SafetensorsOpenTest, SkipsMetadataAndReadsValidTensor) {
+    ScopedTempDir tmp;
+    const auto valid_path = tmp.path / "with_meta.safetensors";
+
+    const nlohmann::json header = {
+        {"__metadata__", {{"format", "pt"}, {"source", "unit-test"}}},
+        {"w", {{"dtype", "F32"}, {"shape", {2}}, {"data_offsets", {0, 8}}}},
+    };
+    const std::string header_str = header.dump();
+    const std::array<float, 2> payload{1.5f, -3.25f};
+    write_safetensors_raw(valid_path, header_str.size(), header_str,
+                          std::as_bytes(std::span<const float>(payload)));
+
+    const auto sf_res = SafetensorsFile::open(valid_path);
+    ASSERT_TRUE(sf_res.ok()) << sf_res.error;
+    EXPECT_EQ(sf_res.value->tensors().size(), 1u);
+    EXPECT_EQ(sf_res.value->find("__metadata__"), nullptr);
+    ASSERT_NE(sf_res.value->find("w"), nullptr);
+
+    const auto vals = sf_res.value->read_f32("w");
+    ASSERT_TRUE(vals.ok()) << vals.error;
+    ASSERT_EQ(vals.value->size(), 2u);
+    EXPECT_FLOAT_EQ((*vals.value)[0], 1.5f);
+    EXPECT_FLOAT_EQ((*vals.value)[1], -3.25f);
+}
+
+TEST(SafetensorsOpenTest, RejectsInvalidOffsetsByteLengthAndShapeOverflow) {
+    ScopedTempDir tmp;
+    const std::array<std::byte, 8> payload8{};
+
+    // begin_off > end_off
+    {
+        const auto p = tmp.path / "reversed_offsets.safetensors";
+        const std::string hdr =
+            nlohmann::json({{"t", {{"dtype", "F32"}, {"shape", {1}}, {"data_offsets", {8, 4}}}}})
+                .dump();
+        write_safetensors_raw(p, hdr.size(), hdr, payload8);
+        EXPECT_FALSE(SafetensorsFile::open(p).ok());
+    }
+
+    // end_off > data_section_size
+    {
+        const auto p = tmp.path / "oob_offsets.safetensors";
+        const std::string hdr =
+            nlohmann::json({{"t", {{"dtype", "F32"}, {"shape", {4}}, {"data_offsets", {0, 16}}}}})
+                .dump();
+        write_safetensors_raw(p, hdr.size(), hdr, payload8);
+        EXPECT_FALSE(SafetensorsFile::open(p).ok());
+    }
+
+    // Byte-length mismatch against shape * dtype_size (shape [4] F32 = 16 B, offsets cover 8 B)
+    {
+        const auto p = tmp.path / "nbytes_mismatch.safetensors";
+        const std::string hdr =
+            nlohmann::json({{"t", {{"dtype", "F32"}, {"shape", {4}}, {"data_offsets", {0, 8}}}}})
+                .dump();
+        write_safetensors_raw(p, hdr.size(), hdr, payload8);
+        EXPECT_FALSE(SafetensorsFile::open(p).ok());
+    }
+
+    // Shape dimension multiplication overflow (2^32 * 2^32 = 2^64)
+    {
+        const auto p = tmp.path / "shape_mul_overflow.safetensors";
+        const std::string hdr = nlohmann::json({{"t",
+                                                 {{"dtype", "F32"},
+                                                  {"shape", {uint64_t{1} << 32, uint64_t{1} << 32}},
+                                                  {"data_offsets", {0, 0}}}}})
+                                    .dump();
+        write_safetensors_raw(p, hdr.size(), hdr, {});
+        EXPECT_FALSE(SafetensorsFile::open(p).ok());
+    }
+
+    // Element count * dtype_size overflow (2^62 * 4 = 2^64)
+    {
+        const auto p = tmp.path / "nbytes_mul_overflow.safetensors";
+        const std::string hdr =
+            nlohmann::json(
+                {{"t",
+                  {{"dtype", "F32"}, {"shape", {uint64_t{1} << 62}}, {"data_offsets", {0, 0}}}}})
+                .dump();
+        write_safetensors_raw(p, hdr.size(), hdr, {});
+        EXPECT_FALSE(SafetensorsFile::open(p).ok());
+    }
+}
+
+} // namespace

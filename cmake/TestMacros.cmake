@@ -1,0 +1,25 @@
+function(warpinfer_add_cpu_test)
+  cmake_parse_arguments(ARG "" "NAME" "SOURCES;LIBS;DEFS" ${ARGN})
+  add_executable(${ARG_NAME} ${ARG_SOURCES})
+  target_link_libraries(${ARG_NAME} PRIVATE GTest::gtest_main ${ARG_LIBS})
+  if(ARG_DEFS)
+    target_compile_definitions(${ARG_NAME} PRIVATE ${ARG_DEFS})
+  endif()
+  add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME})
+  set_tests_properties(${ARG_NAME} PROPERTIES LABELS "cpu")
+endfunction()
+
+function(warpinfer_add_gpu_test)
+  cmake_parse_arguments(ARG "" "NAME" "SOURCES;LIBS;DEFS" ${ARGN})
+  add_executable(${ARG_NAME} ${ARG_SOURCES})
+  set_target_properties(${ARG_NAME} PROPERTIES
+    CUDA_RUNTIME_LIBRARY Static
+    CUDA_SEPARABLE_COMPILATION OFF
+  )
+  target_link_libraries(${ARG_NAME} PRIVATE GTest::gtest_main ${ARG_LIBS})
+  if(ARG_DEFS)
+    target_compile_definitions(${ARG_NAME} PRIVATE ${ARG_DEFS})
+  endif()
+  add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME})
+  set_tests_properties(${ARG_NAME} PROPERTIES LABELS "gpu")
+endfunction()
