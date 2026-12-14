@@ -7,7 +7,6 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
-#include <vector>
 
 namespace {
 
@@ -23,7 +22,7 @@ CommandResult run_check_script(const fs::path& target_dir) {
 
     int pipefd[2];
     if (pipe(pipefd) != 0) {
-        return {-1, ""};
+        return {.exit_code = -1, .output = ""};
     }
 
     const pid_t pid = fork();
@@ -55,7 +54,7 @@ CommandResult run_check_script(const fs::path& target_dir) {
     int status = 0;
     waitpid(pid, &status, 0);
     const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    return {code, output};
+    return {.exit_code = code, .output = output};
 }
 
 class TempTree {
@@ -72,7 +71,7 @@ class TempTree {
         fs::remove_all(root_, ec);
     }
 
-    const fs::path& path() const { return root_; }
+    [[nodiscard]] const fs::path& path() const { return root_; }
 
     void write_file(const fs::path& rel, const std::string& content) const {
         const fs::path full = root_ / rel;
