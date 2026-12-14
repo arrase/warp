@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <cstddef>
@@ -19,12 +20,22 @@ namespace warpinfer::detail {
 
 inline constexpr uint64_t kMaxWarpTextSectionBytes = 64ULL * 1024ULL * 1024ULL;
 
-[[nodiscard]] inline int open_no_eintr(const char* path, int flags, mode_t mode = 0U) noexcept {
+[[nodiscard]] inline int open_proc_fd(int source_fd, int extra_flags = 0) noexcept {
+    if (source_fd < 0) {
+        return -1;
+    }
+    constexpr std::string_view kPrefix = "/proc/self/fd/";
+    std::array<char, 32> proc_fd_path{};
+    std::memcpy(proc_fd_path.data(), kPrefix.data(), kPrefix.size());
+    const auto [ptr, ec] = std::to_chars(proc_fd_path.data() + kPrefix.size(),
+                                         proc_fd_path.data() + proc_fd_path.size() - 1U, source_fd);
+    if (ec != std::errc{}) {
+        return -1;
+    }
+    *ptr = '\0';
     int fd = -1;
     do {
-        const bool has_creat =
-            (static_cast<unsigned int>(flags) & static_cast<unsigned int>(O_CREAT)) != 0U;
-        fd = has_creat ? ::open(path, flags, mode) : ::open(path, flags);
+        fd = ::open(proc_fd_path.data(), O_RDONLY | O_CLOEXEC | extra_flags);
     } while (fd < 0 && errno == EINTR);
     return fd;
 }

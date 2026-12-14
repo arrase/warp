@@ -7,9 +7,9 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
-#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <format>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -26,7 +26,7 @@ using detail::all_bytes_zero_u64;
 using detail::checked_round_up_u64;
 using detail::default_worker_threads;
 using detail::kMaxWarpTextSectionBytes;
-using detail::open_no_eintr;
+using detail::open_proc_fd;
 using detail::read_exact_pread;
 using detail::ScopedFd;
 
@@ -35,25 +35,115 @@ constexpr uint64_t kBufferedSliceChunkBytes = 1ULL * 1024ULL * 1024ULL;
 constexpr size_t kMaxReadThreads = 64U;
 constexpr size_t kZeroChunkBytes = 65536U;
 
-int open_proc_fd_readonly(int source_fd, int extra_flags) noexcept {
-    if (source_fd < 0) {
-        return -1;
-    }
-    char proc_fd_path[32]{};
-    const int n = std::snprintf(proc_fd_path, sizeof(proc_fd_path), "/proc/self/fd/%d", source_fd);
-    if (n <= 0 || std::cmp_greater_equal(n, sizeof(proc_fd_path))) {
-        return -1;
-    }
-    return open_no_eintr(proc_fd_path, O_RDONLY | O_CLOEXEC | extra_flags);
+bool has_parent_traversal(const std::filesystem::path& path) {
+    return std::ranges::any_of(path,
+                               [](const std::filesystem::path& part) { return part == ".."; });
 }
 
-bool has_parent_traversal(const std::filesystem::path& path) {
-    for (const auto& part : path) {
-        if (part == "..") {
-            return true;
+struct BufferedSliceState {
+    int buffered_fd = -1;
+    uint64_t file_offset = 0;
+    uint64_t base_len = 0;
+    uint64_t rem_len = 0;
+    std::byte* dst = nullptr;
+    std::atomic<bool> failed{false};
+    std::atomic<const char*> fatal_err{nullptr};
+    std::mutex err_mu;
+    std::string err_msg;
+
+    void record_error(std::string msg) {
+        std::scoped_lock lock(err_mu);
+        if (err_msg.empty()) {
+            err_msg = std::move(msg);
         }
+        failed.store(true);
     }
-    return false;
+};
+
+void run_buffered_slice_worker(BufferedSliceState& state, size_t worker_idx) noexcept {
+    try {
+        const auto idx_u64 = static_cast<uint64_t>(worker_idx);
+        const uint64_t rel_start =
+            (idx_u64 * state.base_len) + std::min<uint64_t>(idx_u64, state.rem_len);
+        const uint64_t slice_len = state.base_len + (idx_u64 < state.rem_len ? 1ULL : 0ULL);
+
+        const ScopedFd local_fd(open_proc_fd(state.buffered_fd));
+        int read_fd = state.buffered_fd;
+        if (local_fd.get() >= 0) {
+            read_fd = local_fd.get();
+            (void)::posix_fadvise(read_fd, static_cast<off_t>(state.file_offset + rel_start),
+                                  static_cast<off_t>(slice_len), POSIX_FADV_SEQUENTIAL);
+        }
+
+        uint64_t done = 0;
+        while (done < slice_len && !state.failed.load()) {
+            const uint64_t chunk = std::min<uint64_t>(kBufferedSliceChunkBytes, slice_len - done);
+            if (int err = 0; !read_exact_pread(read_fd, state.dst + rel_start + done, chunk,
+                                               state.file_offset + rel_start + done, err)) {
+                const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
+                state.record_error("buffered pread failed: " + detail);
+                return;
+            }
+            done += chunk;
+        }
+    } catch (const std::bad_alloc&) {
+        state.fatal_err.store("worker out of memory");
+        state.failed.store(true);
+    } catch (const std::exception&) {
+        state.fatal_err.store("worker threw unexpected exception");
+        state.failed.store(true);
+    }
+}
+
+Result<WarpReadStats> read_range_buffered(int buffered_fd, uint64_t file_offset,
+                                          uint64_t byte_length, std::byte* dst, size_t num_threads,
+                                          bool fell_back) {
+    const size_t threads = (num_threads == 0U) ? default_worker_threads(4U)
+                                               : std::min<size_t>(num_threads, kMaxReadThreads);
+    const uint64_t max_useful = std::max<uint64_t>(
+        1ULL, (byte_length + kBufferedSliceChunkBytes - 1ULL) / kBufferedSliceChunkBytes);
+    const auto active_threads = static_cast<size_t>(std::min<uint64_t>(threads, max_useful));
+
+    if (active_threads <= 1U) {
+        if (int err = 0; !read_exact_pread(buffered_fd, dst, byte_length, file_offset, err)) {
+            const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
+            return Result<WarpReadStats>::failure("buffered pread failed: " + detail);
+        }
+        return Result<WarpReadStats>::success(WarpReadStats{
+            .bytes_read = byte_length,
+            .used_direct_io = false,
+            .fell_back_to_buffered = fell_back,
+        });
+    }
+
+    BufferedSliceState state;
+    state.buffered_fd = buffered_fd;
+    state.file_offset = file_offset;
+    state.base_len = byte_length / active_threads;
+    state.rem_len = byte_length % active_threads;
+    state.dst = dst;
+
+    {
+        std::vector<std::jthread> pool;
+        pool.reserve(active_threads - 1U);
+        for (size_t i = 1; i < active_threads; ++i) {
+            pool.emplace_back(run_buffered_slice_worker, std::ref(state), i);
+        }
+        run_buffered_slice_worker(state, 0U);
+    }
+
+    if (state.failed.load()) {
+        if (const char* fatal = state.fatal_err.load(); fatal != nullptr && state.err_msg.empty()) {
+            state.err_msg = fatal;
+        }
+        return Result<WarpReadStats>::failure(std::move(state.err_msg));
+    }
+
+    return Result<WarpReadStats>::success(WarpReadStats{
+        .bytes_read = byte_length,
+        .used_direct_io = false,
+        .fell_back_to_buffered = fell_back,
+    });
 }
 
 Result<bool> write_all_fd(int fd, std::span<const std::byte> data) {
@@ -430,7 +520,7 @@ int WarpFile::direct_fd() const noexcept {
     }
     // Reopen the already-validated inode via /proc/self/fd to get an independent O_DIRECT
     // open file description without a pathname TOCTOU race or heap allocation.
-    const int opened = open_proc_fd_readonly(buffered_fd_, O_DIRECT);
+    const int opened = open_proc_fd(buffered_fd_, O_DIRECT);
 
     const int candidate = (opened >= 0) ? opened : kDirectFdUnavailable;
     int expected = kDirectFdUninit;
@@ -448,7 +538,10 @@ void WarpFile::prepare_direct_io() const noexcept {
 }
 
 Result<WarpFile> WarpFile::open(const std::filesystem::path& path) {
-    const int raw_fd = open_no_eintr(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int raw_fd = -1;
+    do {
+        raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (raw_fd < 0 && errno == EINTR);
     if (raw_fd < 0) {
         return Result<WarpFile>::failure("failed to open .warp file '" + path.string() +
                                          "': " + std::strerror(errno));
@@ -475,9 +568,8 @@ Result<WarpFile> WarpFile::open(const std::filesystem::path& path) {
 
     // Uninitialized on stack: read_exact_pread unconditionally fills all 65,536 bytes on success.
     WarpHeaderBlock block; // NOLINT(cppcoreguidelines-pro-type-member-init)
-    int read_err = 0;
-    if (!read_exact_pread(file.buffered_fd_, reinterpret_cast<std::byte*>(&block), sizeof(block),
-                          0U, read_err)) {
+    if (int read_err = 0; !read_exact_pread(file.buffered_fd_, reinterpret_cast<std::byte*>(&block),
+                                            sizeof(block), 0U, read_err)) {
         const std::string detail = (read_err != 0) ? std::strerror(read_err) : "unexpected EOF";
         return Result<WarpFile>::failure("failed to read 64 KiB header from '" + path.string() +
                                          "': " + detail);
@@ -655,100 +747,11 @@ Result<WarpReadStats> WarpFile::read_range_into(uint64_t file_offset, uint64_t b
         prepare_direct_io();
     }
 
-    const bool use_buffered_contiguous =
-        (mode == WarpReadMode::BufferedOnly) || (direct_fd() < 0) || direct_pread_failed_.load();
-    if (use_buffered_contiguous) {
-        const bool fell_back = (mode == WarpReadMode::DirectWithFallback);
-        const size_t threads = (num_threads == 0U) ? default_worker_threads(4U)
-                                                   : std::min<size_t>(num_threads, kMaxReadThreads);
-        const uint64_t max_useful = std::max<uint64_t>(
-            1ULL, (byte_length + kBufferedSliceChunkBytes - 1ULL) / kBufferedSliceChunkBytes);
-        const auto active_threads = static_cast<size_t>(std::min<uint64_t>(threads, max_useful));
-
-        if (active_threads <= 1U) {
-            int err = 0;
-            if (!read_exact_pread(buffered_fd_, dst, byte_length, file_offset, err)) {
-                const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
-                return Result<WarpReadStats>::failure("buffered pread failed: " + detail);
-            }
-            return Result<WarpReadStats>::success(WarpReadStats{
-                .bytes_read = byte_length,
-                .used_direct_io = false,
-                .fell_back_to_buffered = fell_back,
-            });
-        }
-
-        const uint64_t base_len = byte_length / active_threads;
-        const uint64_t rem_len = byte_length % active_threads;
-        std::atomic<bool> failed{false};
-        std::atomic<const char*> fatal_err{nullptr};
-        std::mutex err_mu;
-        std::string err_msg;
-
-        auto buffered_worker = [&](size_t worker_idx) {
-            try {
-                const uint64_t rel_start =
-                    (static_cast<uint64_t>(worker_idx) * base_len) +
-                    std::min<uint64_t>(static_cast<uint64_t>(worker_idx), rem_len);
-                const uint64_t slice_len =
-                    base_len + (static_cast<uint64_t>(worker_idx) < rem_len ? 1ULL : 0ULL);
-
-                const ScopedFd local_fd(open_proc_fd_readonly(buffered_fd_, 0));
-                int read_fd = buffered_fd_;
-                if (local_fd.get() >= 0) {
-                    read_fd = local_fd.get();
-                    (void)::posix_fadvise(read_fd, static_cast<off_t>(file_offset + rel_start),
-                                          static_cast<off_t>(slice_len), POSIX_FADV_SEQUENTIAL);
-                }
-
-                uint64_t done = 0;
-                while (done < slice_len && !failed.load()) {
-                    const uint64_t chunk =
-                        std::min<uint64_t>(kBufferedSliceChunkBytes, slice_len - done);
-                    int err = 0;
-                    if (!read_exact_pread(read_fd, dst + rel_start + done, chunk,
-                                          file_offset + rel_start + done, err)) {
-                        const std::string detail =
-                            (err != 0) ? std::strerror(err) : "unexpected EOF";
-                        std::scoped_lock lock(err_mu);
-                        if (err_msg.empty()) {
-                            err_msg = "buffered pread failed: " + detail;
-                        }
-                        failed.store(true);
-                        return;
-                    }
-                    done += chunk;
-                }
-            } catch (const std::bad_alloc&) {
-                fatal_err.store("worker out of memory");
-                failed.store(true);
-            } catch (...) {
-                fatal_err.store("worker threw unexpected exception");
-                failed.store(true);
-            }
-        };
-
-        {
-            std::vector<std::jthread> pool;
-            pool.reserve(active_threads - 1U);
-            for (size_t i = 1; i < active_threads; ++i) {
-                pool.emplace_back(buffered_worker, i);
-            }
-            buffered_worker(0U);
-        }
-
-        if (failed.load()) {
-            if (const char* fatal = fatal_err.load(); fatal != nullptr && err_msg.empty()) {
-                err_msg = fatal;
-            }
-            return Result<WarpReadStats>::failure(std::move(err_msg));
-        }
-
-        return Result<WarpReadStats>::success(WarpReadStats{
-            .bytes_read = byte_length,
-            .used_direct_io = false,
-            .fell_back_to_buffered = fell_back,
-        });
+    if (const bool use_buffered_contiguous = (mode == WarpReadMode::BufferedOnly) ||
+                                             (direct_fd() < 0) || direct_pread_failed_.load();
+        use_buffered_contiguous) {
+        return read_range_buffered(buffered_fd_, file_offset, byte_length, dst, num_threads,
+                                   mode == WarpReadMode::DirectWithFallback);
     }
 
     const size_t threads = (num_threads == 0U) ? default_worker_threads(8U)
@@ -805,7 +808,7 @@ Result<WarpReadStats> WarpFile::read_range_into(uint64_t file_offset, uint64_t b
         } catch (const std::bad_alloc&) {
             fatal_err.store("worker out of memory");
             failed.store(true);
-        } catch (...) {
+        } catch (const std::exception&) {
             fatal_err.store("worker threw unexpected exception");
             failed.store(true);
         }
@@ -849,12 +852,13 @@ WarpWriter::~WarpWriter() {
 
 WarpWriter::WarpWriter(WarpWriter&& other) noexcept
     : target_path_(std::move(other.target_path_)), tmp_path_(std::move(other.tmp_path_)),
-      parent_dir_(std::move(other.parent_dir_)), fd_(other.fd_), arch_id_(other.arch_id_),
-      format_flags_(other.format_flags_), cursor_(other.cursor_),
+      parent_dir_(std::move(other.parent_dir_)), dir_fd_(other.dir_fd_), fd_(other.fd_),
+      arch_id_(other.arch_id_), format_flags_(other.format_flags_), cursor_(other.cursor_),
       seen_align_2m_(other.seen_align_2m_), finalized_(other.finalized_),
       io_failed_(other.io_failed_), in_section_(other.in_section_),
       active_section_(other.active_section_), active_hasher_(std::move(other.active_hasher_)),
       sections_(std::move(other.sections_)) {
+    other.dir_fd_ = -1;
     other.fd_ = -1;
     other.finalized_ = true;
     other.in_section_ = false;
@@ -867,6 +871,7 @@ WarpWriter& WarpWriter::operator=(WarpWriter&& other) noexcept {
         target_path_ = std::move(other.target_path_);
         tmp_path_ = std::move(other.tmp_path_);
         parent_dir_ = std::move(other.parent_dir_);
+        dir_fd_ = other.dir_fd_;
         fd_ = other.fd_;
         arch_id_ = other.arch_id_;
         format_flags_ = other.format_flags_;
@@ -878,6 +883,7 @@ WarpWriter& WarpWriter::operator=(WarpWriter&& other) noexcept {
         active_section_ = other.active_section_;
         active_hasher_ = std::move(other.active_hasher_);
         sections_ = std::move(other.sections_);
+        other.dir_fd_ = -1;
         other.fd_ = -1;
         other.finalized_ = true;
         other.in_section_ = false;
@@ -890,6 +896,10 @@ void WarpWriter::close_and_cleanup_incomplete() noexcept {
     if (fd_ >= 0) {
         ::close(fd_);
         fd_ = -1;
+    }
+    if (dir_fd_ >= 0) {
+        ::close(dir_fd_);
+        dir_fd_ = -1;
     }
     if (finalized_ || tmp_path_.empty() || parent_dir_.empty()) {
         return;
@@ -923,7 +933,10 @@ Result<WarpWriter> WarpWriter::create(const std::filesystem::path& path, WarpArc
         return Result<WarpWriter>::failure("reserved format_flags must be 0");
     }
     const std::filesystem::path fname = path.filename();
-    if (path.empty() || fname.empty() || fname == "." || fname == "..") {
+    const std::string fname_str = fname.string();
+    if (path.empty() || fname.empty() || fname == "." || fname == ".." ||
+        fname_str.find_first_of("/\\") != std::string::npos ||
+        fname_str.find('\0') != std::string::npos) {
         return Result<WarpWriter>::failure("invalid output .warp file path: '" + path.string() +
                                            "'");
     }
@@ -946,25 +959,47 @@ Result<WarpWriter> WarpWriter::create(const std::filesystem::path& path, WarpArc
                                            parent_raw.string() + "': " + canon_ec.message());
     }
 
-    static std::atomic<uint64_t> tmp_seq{0};
-    const uint64_t seq = tmp_seq.fetch_add(1U, std::memory_order_relaxed);
-    std::filesystem::path target_path = parent_canon / fname;
-    std::filesystem::path tmp_path =
-        parent_canon /
-        (fname.string() + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(seq));
+    const std::filesystem::path target_path =
+        std::filesystem::weakly_canonical(parent_canon / fname, canon_ec);
+    const std::filesystem::path target_rel = target_path.lexically_relative(parent_canon);
+    if (canon_ec || target_rel.empty() || target_rel.is_absolute() ||
+        has_parent_traversal(target_rel) || target_path.parent_path() != parent_canon) {
+        return Result<WarpWriter>::failure("output .warp path escapes target directory: '" +
+                                           path.string() + "'");
+    }
 
-    const int fd = open_no_eintr(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-                                 S_IRUSR | S_IWUSR | S_IRGRP);
+    int raw_dir_fd = -1;
+    do {
+        raw_dir_fd = ::open(parent_canon.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (raw_dir_fd < 0 && errno == EINTR);
+    if (raw_dir_fd < 0) {
+        const int open_err = errno;
+        return Result<WarpWriter>::failure("failed to open output directory '" +
+                                           parent_canon.string() + "': " + std::strerror(open_err));
+    }
+    ScopedFd scoped_dir(raw_dir_fd);
+
+    static std::atomic<uint64_t> tmp_seq{0};
+    const uint64_t seq = tmp_seq.fetch_add(1U);
+    const std::string tmp_name = std::format(".warpinfer.tmp.{}.{}", ::getpid(), seq);
+
+    int fd = -1;
+    do {
+        fd = ::openat(scoped_dir.get(), tmp_name.c_str(),
+                      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                      S_IRUSR | S_IWUSR | S_IRGRP);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         const int open_err = errno;
-        return Result<WarpWriter>::failure("failed to create temporary .warp file '" +
-                                           tmp_path.string() + "': " + std::strerror(open_err));
+        return Result<WarpWriter>::failure("failed to create temporary .warp file '" + tmp_name +
+                                           "': " + std::strerror(open_err));
     }
 
     WarpWriter writer;
+    writer.dir_fd_ = scoped_dir.release();
     writer.fd_ = fd;
-    writer.target_path_ = std::move(target_path);
-    writer.tmp_path_ = std::move(tmp_path);
+    writer.target_path_ = target_path;
+    writer.tmp_path_ = parent_canon / tmp_name;
     writer.parent_dir_ = parent_canon;
     writer.arch_id_ = arch_id;
     writer.format_flags_ = format_flags;
@@ -1225,21 +1260,38 @@ Result<WarpWriteSummary> WarpWriter::finalize() {
                                                  std::strerror(errno));
     }
 
-    if (::rename(tmp_path_.c_str(), target_path_.c_str()) != 0) {
+    std::error_code ec;
+    const std::filesystem::path base = std::filesystem::canonical(parent_dir_, ec);
+    const std::filesystem::path src =
+        ec ? std::filesystem::path{} : std::filesystem::canonical(tmp_path_, ec);
+    const std::filesystem::path dst =
+        ec ? std::filesystem::path{} : std::filesystem::weakly_canonical(target_path_, ec);
+    const std::filesystem::path src_rel = src.lexically_relative(base);
+    const std::filesystem::path dst_rel = dst.lexically_relative(base);
+    if (ec || src_rel.empty() || src_rel.is_absolute() || has_parent_traversal(src_rel) ||
+        src.parent_path() != base || dst_rel.empty() || dst_rel.is_absolute() ||
+        has_parent_traversal(dst_rel) || dst.parent_path() != base) {
         io_failed_ = true;
-        return Result<WarpWriteSummary>::failure(
-            "failed to rename temporary .warp file '" + tmp_path_.string() + "' to '" +
-            target_path_.string() + "': " + std::strerror(errno));
+        return Result<WarpWriteSummary>::failure("failed to validate .warp output paths inside '" +
+                                                 parent_dir_.string() + "'");
     }
 
-    const int dir_fd = open_no_eintr(parent_dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir_fd >= 0) {
-        const ScopedFd scoped_dir(dir_fd);
+    std::filesystem::rename(src, dst, ec);
+    if (ec) {
+        io_failed_ = true;
+        return Result<WarpWriteSummary>::failure("failed to rename temporary .warp file '" +
+                                                 src.string() + "' to '" + dst.string() +
+                                                 "': " + ec.message());
+    }
+
+    if (dir_fd_ >= 0) {
         int dir_sync = -1;
         do {
-            dir_sync = ::fsync(scoped_dir.get());
+            dir_sync = ::fsync(dir_fd_);
         } while (dir_sync != 0 && errno == EINTR);
         (void)dir_sync;
+        ::close(dir_fd_);
+        dir_fd_ = -1;
     }
 
     finalized_ = true;

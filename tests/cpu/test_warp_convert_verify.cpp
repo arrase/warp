@@ -1651,5 +1651,104 @@ TEST(CliExecutablesTest, EndToEndWarpConvertAndWarpVerifyBinaries) {
 }
 #endif
 
+TEST(WarpConvertNegativeTest, RejectsNonFiniteDenseLinearWeightAndCleansUp) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
+    bool injected = false;
+    for (SyntheticTensor& t : tensors) {
+        if (t.name.ends_with(".self_attn.q_proj.weight")) {
+            ASSERT_GE(t.raw_bytes.size(), sizeof(uint16_t));
+            const uint16_t bf16_nan = 0x7FC0U;
+            std::memcpy(t.raw_bytes.data(), &bf16_nan, sizeof(bf16_nan));
+            injected = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(injected);
+
+    const auto ckpt_dir = tmp.path / "nan_dense_ckpt";
+    write_synthetic_gemma4_checkpoint(ckpt_dir, tensors, false);
+
+    const auto out_warp = tmp.path / "nan_dense_out.warp";
+    ConvertOptions opts;
+    opts.input_dir = ckpt_dir;
+    opts.output_path = out_warp;
+    opts.num_threads = 2U;
+
+    const auto conv = convert_hf_to_warp(opts);
+    EXPECT_FALSE(conv.ok());
+    EXPECT_NE(conv.error.find("non-finite"), std::string::npos) << conv.error;
+    EXPECT_FALSE(std::filesystem::exists(out_warp));
+    for (const auto& entry : std::filesystem::directory_iterator(tmp.path)) {
+        EXPECT_EQ(entry.path().filename().string().find(".tmp."), std::string::npos)
+            << "leftover temp file: " << entry.path();
+    }
+}
+
+TEST(WarpVerifyNegativeTest, MetaNonObjectFootprintAndSingleThreadVerifyPaths) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto ckpt_dir = tmp.path / "ckpt_verify_paths";
+    write_synthetic_gemma4_checkpoint(ckpt_dir, build_synthetic_gemma4_tensors(), false);
+
+    const auto ok_warp = tmp.path / "ok.warp";
+    ConvertOptions opts;
+    opts.input_dir = ckpt_dir;
+    opts.output_path = ok_warp;
+    opts.num_threads = 2U;
+    ASSERT_TRUE(convert_hf_to_warp(opts).ok());
+
+    // Single-threaded full verify on valid .warp file.
+    const VerifyReport single_ok =
+        verify_warp_file(ok_warp, VerifyOptions{.quick = false, .num_threads = 1U});
+    ASSERT_TRUE(single_ok.valid) << verify_report_to_text(single_ok);
+    for (const auto& sec : single_ok.sections) {
+        EXPECT_TRUE(sec.sha256_verified);
+    }
+
+    // Corrupt a byte inside the dense payload -> single-thread verify catches SHA-256 mismatch.
+    const auto bad_payload_warp = tmp.path / "bad_payload.warp";
+    std::filesystem::copy_file(ok_warp, bad_payload_warp);
+    {
+        auto wf = WarpFile::open(bad_payload_warp);
+        ASSERT_TRUE(wf.ok());
+        const SectionEntry* dense = wf.value->find_section("dense");
+        ASSERT_NE(dense, nullptr);
+        std::fstream f(bad_payload_warp, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        f.seekg(static_cast<std::streamoff>(dense->offset));
+        char b = 0;
+        f.read(&b, 1);
+        b ^= 0x55;
+        f.seekp(static_cast<std::streamoff>(dense->offset));
+        f.write(&b, 1);
+    }
+    const VerifyReport single_bad =
+        verify_warp_file(bad_payload_warp, VerifyOptions{.quick = false, .num_threads = 1U});
+    EXPECT_FALSE(single_bad.valid);
+
+    // Meta section with non-object footprint JSON.
+    const auto bad_fp_warp = tmp.path / "bad_footprint.warp";
+    {
+        auto w = WarpWriter::create(bad_fp_warp, WarpArchId::GEMMA4_UNIFIED);
+        ASSERT_TRUE(w.ok()) << w.error;
+        const std::string bad_meta =
+            R"({"schema_version":1,"model_id":"test","arch":"gemma4_unified","footprint":42})";
+        ASSERT_TRUE(w.value
+                        ->write_section("meta", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(bad_meta)))
+                        .ok());
+        ASSERT_TRUE(w.value->finalize().ok());
+    }
+    const VerifyReport bad_fp_rep = verify_warp_file(bad_fp_warp, VerifyOptions{.quick = true});
+    EXPECT_FALSE(bad_fp_rep.valid);
+    bool saw_fp_err = false;
+    for (const std::string& e : bad_fp_rep.errors) {
+        if (e.find("footprint must be a JSON object") != std::string::npos) {
+            saw_fp_err = true;
+        }
+    }
+    EXPECT_TRUE(saw_fp_err) << verify_report_to_text(bad_fp_rep);
+}
+
 } // namespace
 } // namespace warpinfer

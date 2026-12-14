@@ -24,78 +24,107 @@ constexpr float kHalfMinusUlpF32 = 0.49999997F;
 // 64 groups * 64 rows * 2 B = 8 KiB tile_scales working set, resident inside L1d.
 constexpr uint64_t kScaleKbBlock = 64ULL;
 
+inline __m128i load_u128(const std::byte* ptr) noexcept {
+    __m128i vec{};
+    std::memcpy(&vec, ptr, sizeof(vec));
+    return vec;
+}
+
 template <DType SrcDType>
-inline bool decode_group_32_sse2(const std::byte* src, uint64_t group_elem, __m128* w) noexcept {
+inline bool decode_group_32_sse2(const std::byte* src, uint64_t group_elem,
+                                 std::array<float, kWarpInt4GroupSize>& w, float& w_min,
+                                 float& w_max) noexcept {
+    __m128 vmin = _mm_set1_ps(std::numeric_limits<float>::infinity());
+    __m128 vmax = _mm_set1_ps(-std::numeric_limits<float>::infinity());
+    auto store_and_reduce = [&](size_t idx, __m128 v) noexcept {
+        _mm_store_ps(w.data() + (idx * 4U), v);
+        vmin = _mm_min_ps(vmin, v);
+        vmax = _mm_max_ps(vmax, v);
+    };
+
     if constexpr (SrcDType == DType::BF16) {
         const std::byte* const ptr = src + (group_elem * 2ULL);
-        const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
-        const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 16U));
-        const __m128i r2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 32U));
-        const __m128i r3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + 48U));
+        const __m128i r0 = load_u128(ptr);
+        const __m128i r1 = load_u128(ptr + 16U);
+        const __m128i r2 = load_u128(ptr + 32U);
+        const __m128i r3 = load_u128(ptr + 48U);
 
         const __m128i exp_mask = _mm_set1_epi16(static_cast<short>(0x7F80));
         const __m128i nf0 = _mm_cmpeq_epi16(_mm_and_si128(r0, exp_mask), exp_mask);
         const __m128i nf1 = _mm_cmpeq_epi16(_mm_and_si128(r1, exp_mask), exp_mask);
         const __m128i nf2 = _mm_cmpeq_epi16(_mm_and_si128(r2, exp_mask), exp_mask);
         const __m128i nf3 = _mm_cmpeq_epi16(_mm_and_si128(r3, exp_mask), exp_mask);
-        const __m128i nf_any = _mm_or_si128(_mm_or_si128(nf0, nf1), _mm_or_si128(nf2, nf3));
-        if (_mm_movemask_epi8(nf_any) != 0) {
+        if (const __m128i nf_any = _mm_or_si128(_mm_or_si128(nf0, nf1), _mm_or_si128(nf2, nf3));
+            _mm_movemask_epi8(nf_any) != 0) {
             return false;
         }
 
         const __m128i zero = _mm_setzero_si128();
-        w[0] = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, r0));
-        w[1] = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, r0));
-        w[2] = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, r1));
-        w[3] = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, r1));
-        w[4] = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, r2));
-        w[5] = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, r2));
-        w[6] = _mm_castsi128_ps(_mm_unpacklo_epi16(zero, r3));
-        w[7] = _mm_castsi128_ps(_mm_unpackhi_epi16(zero, r3));
-        return true;
+        store_and_reduce(0U, _mm_castsi128_ps(_mm_unpacklo_epi16(zero, r0)));
+        store_and_reduce(1U, _mm_castsi128_ps(_mm_unpackhi_epi16(zero, r0)));
+        store_and_reduce(2U, _mm_castsi128_ps(_mm_unpacklo_epi16(zero, r1)));
+        store_and_reduce(3U, _mm_castsi128_ps(_mm_unpackhi_epi16(zero, r1)));
+        store_and_reduce(4U, _mm_castsi128_ps(_mm_unpacklo_epi16(zero, r2)));
+        store_and_reduce(5U, _mm_castsi128_ps(_mm_unpackhi_epi16(zero, r2)));
+        store_and_reduce(6U, _mm_castsi128_ps(_mm_unpacklo_epi16(zero, r3)));
+        store_and_reduce(7U, _mm_castsi128_ps(_mm_unpackhi_epi16(zero, r3)));
     } else if constexpr (SrcDType == DType::F32) {
         const std::byte* const ptr = src + (group_elem * 4ULL);
         const __m128i exp_mask = _mm_set1_epi32(0x7F800000);
         __m128i nf_any = _mm_setzero_si128();
         for (size_t i = 0; i < 8U; ++i) {
-            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + (i * 16U)));
+            const __m128i raw = load_u128(ptr + (i * 16U));
             nf_any = _mm_or_si128(nf_any, _mm_cmpeq_epi32(_mm_and_si128(raw, exp_mask), exp_mask));
-            w[i] = _mm_castsi128_ps(raw);
+            store_and_reduce(i, _mm_castsi128_ps(raw));
         }
-        return _mm_movemask_epi8(nf_any) == 0;
+        if (_mm_movemask_epi8(nf_any) != 0) {
+            return false;
+        }
     } else {
         std::array<uint16_t, kWarpInt4GroupSize> raw{};
         std::memcpy(raw.data(), src + (group_elem * 2ULL), sizeof(raw));
-        alignas(16) std::array<float, kWarpInt4GroupSize> tmp{};
         uint32_t nonfinite = 0U;
         for (size_t j = 0; j < kWarpInt4GroupSize; ++j) {
             nonfinite |= static_cast<uint32_t>((raw[j] & 0x7C00U) == 0x7C00U);
-            tmp[j] = f16_to_f32(raw[j]);
+            w[j] = f16_to_f32(raw[j]);
         }
         if (nonfinite != 0U) {
             return false;
         }
         for (size_t i = 0; i < 8U; ++i) {
-            w[i] = _mm_loadu_ps(tmp.data() + (i * 4U));
+            const __m128 v = _mm_load_ps(w.data() + (i * 4U));
+            vmin = _mm_min_ps(vmin, v);
+            vmax = _mm_max_ps(vmax, v);
         }
-        return true;
     }
+
+    vmin = _mm_min_ps(vmin, _mm_movehl_ps(vmin, vmin));
+    vmin = _mm_min_ps(vmin, _mm_shuffle_ps(vmin, vmin, 0x55));
+    w_min = _mm_cvtss_f32(vmin);
+
+    vmax = _mm_max_ps(vmax, _mm_movehl_ps(vmax, vmax));
+    vmax = _mm_max_ps(vmax, _mm_shuffle_ps(vmax, vmax, 0x55));
+    w_max = _mm_cvtss_f32(vmax);
+    return true;
 }
 
-inline uint16_t quantize_group_fast_sse2(const __m128* w, float d0_f32,
-                                         uint8_t* codes_grp) noexcept {
+inline uint16_t quantize_group_fast_sse2(const std::array<float, kWarpInt4GroupSize>& w,
+                                         float d0_f32, uint8_t* codes_grp) noexcept {
     const __m128 v_inv_d0 = _mm_set1_ps(1.0F / d0_f32);
     const __m128 v_lo = _mm_set1_ps(-8.0F);
     const __m128 v_hi = _mm_set1_ps(7.0F);
     const __m128 v_sign_mask = _mm_set1_ps(-0.0F);
     const __m128 v_half = _mm_set1_ps(kHalfMinusUlpF32);
+    const __m128i v_eight = _mm_set1_epi16(static_cast<short>(8));
+    const __m128i mask_lo = _mm_set1_epi16(static_cast<short>(0x000F));
+    const __m128i zero = _mm_setzero_si128();
 
-    __m128i q16[4]{};
-    __m128i qq = _mm_setzero_si128();
+    __m128i qq = zero;
     __m128d acc_lo = _mm_setzero_pd();
     __m128d acc_hi = _mm_setzero_pd();
 
-    auto quantize_vec4 = [&](const __m128 wv) noexcept -> __m128i {
+    auto quantize_vec4 = [&](size_t idx) noexcept {
+        const __m128 wv = _mm_load_ps(w.data() + (idx * 4U));
         const __m128 xc = _mm_min_ps(_mm_max_ps(_mm_mul_ps(wv, v_inv_d0), v_lo), v_hi);
         const __m128 bias = _mm_or_ps(_mm_and_ps(xc, v_sign_mask), v_half);
         const __m128i qi = _mm_cvttps_epi32(_mm_add_ps(xc, bias));
@@ -106,11 +135,13 @@ inline uint16_t quantize_group_fast_sse2(const __m128* w, float d0_f32,
     };
 
     for (size_t pair = 0; pair < 4U; ++pair) {
-        const __m128i qi0 = quantize_vec4(w[2U * pair]);
-        const __m128i qi1 = quantize_vec4(w[(2U * pair) + 1U]);
-        const __m128i q16_pair = _mm_packs_epi32(qi0, qi1);
-        q16[pair] = q16_pair;
+        const __m128i q16_pair =
+            _mm_packs_epi32(quantize_vec4(2U * pair), quantize_vec4((2U * pair) + 1U));
         qq = _mm_add_epi32(qq, _mm_madd_epi16(q16_pair, q16_pair));
+        const __m128i u8 = _mm_packus_epi16(_mm_add_epi16(q16_pair, v_eight), zero);
+        const __m128i p = _mm_or_si128(_mm_and_si128(u8, mask_lo), _mm_srli_epi16(u8, 4));
+        const auto packed4 = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(p, zero)));
+        std::memcpy(codes_grp + (pair * 4U), &packed4, sizeof(packed4));
     }
 
     qq = _mm_add_epi32(qq, _mm_srli_si128(qq, 8));
@@ -120,28 +151,14 @@ inline uint16_t quantize_group_fast_sse2(const __m128* w, float d0_f32,
     const __m128d acc = _mm_add_pd(acc_lo, acc_hi);
     const double sum_wq = _mm_cvtsd_f64(acc) + _mm_cvtsd_f64(_mm_unpackhi_pd(acc, acc));
 
-    const __m128i v_eight = _mm_set1_epi16(static_cast<short>(8));
-    const __m128i u8_lo =
-        _mm_packus_epi16(_mm_add_epi16(q16[0], v_eight), _mm_add_epi16(q16[1], v_eight));
-    const __m128i u8_hi =
-        _mm_packus_epi16(_mm_add_epi16(q16[2], v_eight), _mm_add_epi16(q16[3], v_eight));
-    const __m128i mask_lo = _mm_set1_epi16(static_cast<short>(0x000F));
-    const __m128i p_lo = _mm_or_si128(_mm_and_si128(u8_lo, mask_lo), _mm_srli_epi16(u8_lo, 4));
-    const __m128i p_hi = _mm_or_si128(_mm_and_si128(u8_hi, mask_lo), _mm_srli_epi16(u8_hi, 4));
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(codes_grp), _mm_packus_epi16(p_lo, p_hi));
-
     // d0_f32 >= 1e-30F guarantees the extremum weight quantizes to -8 or +7, so sum_qq >= 49.
     return f32_to_bf16(static_cast<float>(sum_wq / static_cast<double>(sum_qq)));
 }
 
-inline uint16_t quantize_group_tiny_f64(const __m128* w, float w_min, float w_max,
-                                        uint8_t* codes_grp) noexcept {
+[[gnu::noinline, gnu::cold]] uint16_t
+quantize_group_tiny_f64(const std::array<float, kWarpInt4GroupSize>& w, float w_min, float w_max,
+                        uint8_t* codes_grp) noexcept {
     // Tiny normal/subnormal weights: compute inv_d0 in double so 1/d0 never overflows.
-    alignas(16) std::array<float, kWarpInt4GroupSize> w_scalar{};
-    for (size_t i = 0; i < 8U; ++i) {
-        _mm_storeu_ps(w_scalar.data() + (i * 4U), w[i]);
-    }
-
     const double d0 = std::max(-static_cast<double>(w_min) / 8.0, static_cast<double>(w_max) / 7.0);
     const double inv_d0 = 1.0 / d0;
     double sum_wq = 0.0;
@@ -149,10 +166,10 @@ inline uint16_t quantize_group_tiny_f64(const __m128* w, float w_min, float w_ma
     std::array<int, kWarpInt4GroupSize> q{};
 
     for (size_t j = 0; j < kWarpInt4GroupSize; ++j) {
-        const long rounded = std::lround(static_cast<double>(w_scalar[j]) * inv_d0);
+        const long rounded = std::lround(static_cast<double>(w[j]) * inv_d0);
         const int qi = static_cast<int>(std::clamp<long>(rounded, -8L, 7L));
         q[j] = qi;
-        sum_wq += static_cast<double>(w_scalar[j]) * static_cast<double>(qi);
+        sum_wq += static_cast<double>(w[j]) * static_cast<double>(qi);
         sum_qq += qi * qi;
     }
 
@@ -166,14 +183,34 @@ inline uint16_t quantize_group_tiny_f64(const __m128* w, float w_min, float w_ma
 }
 
 template <DType SrcDType>
+inline bool quantize_single_group(const std::byte* src, uint64_t group_elem, uint8_t* codes_grp,
+                                  uint16_t& out_scale) noexcept {
+    alignas(16) std::array<float, kWarpInt4GroupSize> w{};
+    float w_min = 0.0F;
+    float w_max = 0.0F;
+    if (!decode_group_32_sse2<SrcDType>(src, group_elem, w, w_min, w_max)) {
+        return false;
+    }
+
+    const float d0_f32 = std::max(-w_min / 8.0F, w_max / 7.0F);
+    if (d0_f32 <= 0.0F) {
+        std::memset(codes_grp, 0x88, 16U);
+        out_scale = 0U;
+    } else if (d0_f32 >= kFastFloatScaleFloor) {
+        out_scale = quantize_group_fast_sse2(w, d0_f32, codes_grp);
+    } else {
+        out_scale = quantize_group_tiny_f64(w, w_min, w_max, codes_grp);
+    }
+    return true;
+}
+
+template <DType SrcDType>
 bool quantize_row_tile(const std::byte* src, uint64_t tile_idx, uint64_t k, uint8_t* codes_out,
                        uint16_t* scales_out) noexcept {
     const uint64_t row_base = tile_idx * kWarpInt4ScaleTileN;
     const uint64_t k_groups = k / kWarpInt4GroupSize;
     const uint64_t half_k = k / 2ULL;
     uint16_t* const tile_scales = scales_out + (tile_idx * k_groups * kWarpInt4ScaleTileN);
-
-    __m128 w[8]{};
 
     for (uint64_t kb0 = 0; kb0 < k_groups; kb0 += kScaleKbBlock) {
         const uint64_t kb_end = std::min<uint64_t>(kb0 + kScaleKbBlock, k_groups);
@@ -184,47 +221,11 @@ bool quantize_row_tile(const std::byte* src, uint64_t tile_idx, uint64_t k, uint
 
             for (uint64_t kb = kb0; kb < kb_end; ++kb) {
                 const uint64_t group_elem = src_row_elem + (kb * kWarpInt4GroupSize);
-                if (!decode_group_32_sse2<SrcDType>(src, group_elem, w)) {
+                uint16_t scale_bf16 = 0U;
+                if (!quantize_single_group<SrcDType>(src, group_elem, codes_row + (kb * 16ULL),
+                                                     scale_bf16)) {
                     return false;
                 }
-
-                __m128 vmin0 = _mm_min_ps(w[0], w[1]);
-                __m128 vmax0 = _mm_max_ps(w[0], w[1]);
-                const __m128 vmin1 = _mm_min_ps(w[2], w[3]);
-                const __m128 vmax1 = _mm_max_ps(w[2], w[3]);
-                __m128 vmin2 = _mm_min_ps(w[4], w[5]);
-                __m128 vmax2 = _mm_max_ps(w[4], w[5]);
-                const __m128 vmin3 = _mm_min_ps(w[6], w[7]);
-                const __m128 vmax3 = _mm_max_ps(w[6], w[7]);
-
-                vmin0 = _mm_min_ps(vmin0, vmin1);
-                vmax0 = _mm_max_ps(vmax0, vmax1);
-                vmin2 = _mm_min_ps(vmin2, vmin3);
-                vmax2 = _mm_max_ps(vmax2, vmax3);
-
-                __m128 vmin = _mm_min_ps(vmin0, vmin2);
-                __m128 vmax = _mm_max_ps(vmax0, vmax2);
-
-                vmin = _mm_min_ps(vmin, _mm_movehl_ps(vmin, vmin));
-                vmin = _mm_min_ps(vmin, _mm_shuffle_ps(vmin, vmin, 0x55));
-                const float w_min = _mm_cvtss_f32(vmin);
-
-                vmax = _mm_max_ps(vmax, _mm_movehl_ps(vmax, vmax));
-                vmax = _mm_max_ps(vmax, _mm_shuffle_ps(vmax, vmax, 0x55));
-                const float w_max = _mm_cvtss_f32(vmax);
-
-                const float d0_f32 = std::max(-w_min / 8.0F, w_max / 7.0F);
-                uint16_t scale_bf16 = 0U;
-                uint8_t* const codes_grp = codes_row + (kb * 16ULL);
-
-                if (d0_f32 <= 0.0F) {
-                    std::memset(codes_grp, 0x88, 16U);
-                } else if (d0_f32 >= kFastFloatScaleFloor) {
-                    scale_bf16 = quantize_group_fast_sse2(w, d0_f32, codes_grp);
-                } else {
-                    scale_bf16 = quantize_group_tiny_f64(w, w_min, w_max, codes_grp);
-                }
-
                 tile_scales[(kb * kWarpInt4ScaleTileN) + r_local] = scale_bf16;
             }
         }

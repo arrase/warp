@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -314,6 +315,65 @@ Result<StagedTensorPlan> plan_staged_tensors(const SafetensorsCheckpoint& checkp
     return Result<StagedTensorPlan>::success(std::move(plan));
 }
 
+struct VramStagingSink {
+    StagingWorkerState& worker;
+    std::byte* vram_base = nullptr;
+    size_t slot_bytes = 0;
+    size_t num_slots = 1;
+    std::array<bool, 2> pending{false, false};
+    size_t turn = 0;
+
+    Result<bool> acquire_slot(size_t& out_slot) {
+        const size_t s = turn;
+        if (num_slots > 1U) {
+            turn ^= 1U;
+        }
+        if (pending[s]) {
+            if (const cudaError_t ev_err = cudaEventSynchronize(worker.events[s]);
+                ev_err != cudaSuccess) {
+                return Result<bool>::failure(cuda_error_msg("cudaEventSynchronize failed", ev_err));
+            }
+            pending[s] = false;
+        }
+        out_slot = s;
+        return Result<bool>::success(true);
+    }
+
+    Result<bool> submit_slot(size_t s, uint64_t vram_offset, size_t len) {
+        std::byte* const dst_vram = vram_base + vram_offset;
+        if (const cudaError_t copy_err = cudaMemcpyAsync(dst_vram, worker.aligned_slots[s], len,
+                                                         cudaMemcpyHostToDevice, worker.stream);
+            copy_err != cudaSuccess) {
+            return Result<bool>::failure(cuda_error_msg("cudaMemcpyAsync H2D failed", copy_err));
+        }
+        if (const cudaError_t rec_err = cudaEventRecord(worker.events[s], worker.stream);
+            rec_err != cudaSuccess) {
+            return Result<bool>::failure(cuda_error_msg("cudaEventRecord failed", rec_err));
+        }
+        pending[s] = true;
+        return Result<bool>::success(true);
+    }
+
+    Result<bool> stream_large_tensor(const PlannedTensor& item, DontneedRangeFlusher& flusher) {
+        uint64_t copied = 0;
+        while (copied < item.src_bytes.size()) {
+            size_t s = 0;
+            if (auto res = acquire_slot(s); !res.ok()) {
+                return res;
+            }
+            const auto chunk =
+                static_cast<size_t>(std::min<uint64_t>(slot_bytes, item.src_bytes.size() - copied));
+            std::memcpy(worker.aligned_slots[s], item.src_bytes.data() + copied, chunk);
+            if (auto res = submit_slot(s, item.arena_offset + copied, chunk); !res.ok()) {
+                return res;
+            }
+            flusher.record(item.shard_index, item.info->data_offset + copied, chunk);
+            copied += chunk;
+        }
+        return Result<bool>::success(true);
+    }
+};
+
 Result<bool> stream_vram_tensors(const SafetensorsCheckpoint& checkpoint,
                                  std::span<const PlannedTensor> planned, uint64_t vram_total,
                                  size_t staging_slot_bytes, bool advise_dontneed, void* vram_base,
@@ -330,51 +390,23 @@ Result<bool> stream_vram_tensors(const SafetensorsCheckpoint& checkpoint,
         return Result<bool>::failure(std::move(worker_res.error));
     }
     StagingWorkerState worker = std::move(*worker_res.value);
-
-    std::array<bool, 2> pending{false, false};
-    size_t turn = 0;
+    VramStagingSink sink{
+        .worker = worker,
+        .vram_base = static_cast<std::byte*>(vram_base),
+        .slot_bytes = vram_slot_bytes,
+        .num_slots = num_slots,
+    };
 
     bool batch_open = false;
     size_t batch_slot = 0;
     uint64_t batch_arena_start = 0;
     size_t batch_len = 0;
 
-    auto acquire_slot = [&](size_t& out_slot) -> Result<bool> {
-        const size_t s = turn;
-        if (num_slots > 1U) {
-            turn ^= 1U;
-        }
-        if (pending[s]) {
-            const cudaError_t ev_err = cudaEventSynchronize(worker.events[s]);
-            if (ev_err != cudaSuccess) {
-                return Result<bool>::failure(cuda_error_msg("cudaEventSynchronize failed", ev_err));
-            }
-            pending[s] = false;
-        }
-        out_slot = s;
-        return Result<bool>::success(true);
-    };
-
-    auto submit_slot = [&](size_t s, uint64_t vram_offset, size_t len) -> Result<bool> {
-        auto* const dst_vram = static_cast<std::byte*>(vram_base) + vram_offset;
-        const cudaError_t copy_err = cudaMemcpyAsync(dst_vram, worker.aligned_slots[s], len,
-                                                     cudaMemcpyHostToDevice, worker.stream);
-        if (copy_err != cudaSuccess) {
-            return Result<bool>::failure(cuda_error_msg("cudaMemcpyAsync H2D failed", copy_err));
-        }
-        const cudaError_t rec_err = cudaEventRecord(worker.events[s], worker.stream);
-        if (rec_err != cudaSuccess) {
-            return Result<bool>::failure(cuda_error_msg("cudaEventRecord failed", rec_err));
-        }
-        pending[s] = true;
-        return Result<bool>::success(true);
-    };
-
-    auto flush_batch = [&]() -> Result<bool> {
+    auto flush_batch = [&sink, &batch_open, &batch_slot, &batch_arena_start, &batch_len] {
         if (!batch_open) {
             return Result<bool>::success(true);
         }
-        auto res = submit_slot(batch_slot, batch_arena_start, batch_len);
+        auto res = sink.submit_slot(batch_slot, batch_arena_start, batch_len);
         batch_open = false;
         batch_len = 0;
         return res;
@@ -391,20 +423,8 @@ Result<bool> stream_vram_tensors(const SafetensorsCheckpoint& checkpoint,
             if (auto res = flush_batch(); !res.ok()) {
                 return res;
             }
-            uint64_t copied = 0;
-            while (copied < item.src_bytes.size()) {
-                size_t s = 0;
-                if (auto res = acquire_slot(s); !res.ok()) {
-                    return res;
-                }
-                const auto chunk = static_cast<size_t>(
-                    std::min<uint64_t>(vram_slot_bytes, item.src_bytes.size() - copied));
-                std::memcpy(worker.aligned_slots[s], item.src_bytes.data() + copied, chunk);
-                if (auto res = submit_slot(s, item.arena_offset + copied, chunk); !res.ok()) {
-                    return res;
-                }
-                flusher.record(item.shard_index, item.info->data_offset + copied, chunk);
-                copied += chunk;
+            if (auto res = sink.stream_large_tensor(item, flusher); !res.ok()) {
+                return res;
             }
             continue;
         }
@@ -417,7 +437,7 @@ Result<bool> stream_vram_tensors(const SafetensorsCheckpoint& checkpoint,
         }
 
         if (!batch_open) {
-            if (auto res = acquire_slot(batch_slot); !res.ok()) {
+            if (auto res = sink.acquire_slot(batch_slot); !res.ok()) {
                 return res;
             }
             batch_arena_start = item.arena_offset;
@@ -446,8 +466,8 @@ Result<bool> stream_vram_tensors(const SafetensorsCheckpoint& checkpoint,
     }
     flusher.flush();
 
-    const cudaError_t sync_err = cudaStreamSynchronize(worker.stream);
-    if (sync_err != cudaSuccess) {
+    if (const cudaError_t sync_err = cudaStreamSynchronize(worker.stream);
+        sync_err != cudaSuccess) {
         return Result<bool>::failure(cuda_error_msg("cudaStreamSynchronize failed", sync_err));
     }
 
@@ -495,7 +515,7 @@ void copy_host_arena_parallel(const SafetensorsCheckpoint& checkpoint,
         const size_t num_workers = std::min<size_t>(default_stream_threads(), tasks.size());
         std::atomic<size_t> next_task{0};
 
-        auto run_worker = [&]() noexcept {
+        auto run_worker = [&next_task, &tasks]() noexcept {
             for (;;) {
                 const size_t idx = next_task.fetch_add(1U);
                 if (idx >= tasks.size()) {
@@ -603,7 +623,7 @@ Result<bool> validate_stream_range_args(const WarpFile& file, uint64_t file_offs
     return Result<bool>::success(true);
 }
 
-struct VramStreamSharedState {
+struct VramStreamConfig {
     const WarpFile* file = nullptr;
     std::byte* dst_bytes = nullptr;
     std::byte* aligned_slab = nullptr;
@@ -618,7 +638,10 @@ struct VramStreamSharedState {
     size_t active_slots_per_worker = 1;
     int device_id = 0;
     WarpReadMode read_mode = WarpReadMode::DirectWithFallback;
+};
 
+struct VramStreamSharedState {
+    VramStreamConfig cfg;
     std::atomic<uint64_t> next_chunk{0};
     std::atomic<bool> failed{false};
     std::atomic<bool> any_direct{false};
@@ -637,10 +660,106 @@ struct VramStreamSharedState {
     }
 };
 
+struct StreamSyncOnUnwind {
+    cudaStream_t stream = nullptr;
+
+    explicit StreamSyncOnUnwind(cudaStream_t s) noexcept : stream(s) {}
+    ~StreamSyncOnUnwind() {
+        if (stream != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+        }
+    }
+
+    StreamSyncOnUnwind(const StreamSyncOnUnwind&) = delete;
+    StreamSyncOnUnwind& operator=(const StreamSyncOnUnwind&) = delete;
+    StreamSyncOnUnwind(StreamSyncOnUnwind&&) = delete;
+    StreamSyncOnUnwind& operator=(StreamSyncOnUnwind&&) = delete;
+};
+
+struct FailWorkersOnUnwind {
+    std::atomic<bool>* failed = nullptr;
+
+    explicit FailWorkersOnUnwind(std::atomic<bool>* flag) noexcept : failed(flag) {}
+    ~FailWorkersOnUnwind() {
+        if (failed != nullptr) {
+            failed->store(true);
+        }
+    }
+
+    FailWorkersOnUnwind(const FailWorkersOnUnwind&) = delete;
+    FailWorkersOnUnwind& operator=(const FailWorkersOnUnwind&) = delete;
+    FailWorkersOnUnwind(FailWorkersOnUnwind&&) = delete;
+    FailWorkersOnUnwind& operator=(FailWorkersOnUnwind&&) = delete;
+};
+
+bool enqueue_vram_chunk_h2d(VramStreamSharedState& shared, uint64_t rel, uint64_t xfer_len,
+                            const std::byte* slot_ptr, cudaEvent_t slot_event) {
+    cudaError_t copy_err = cudaSuccess;
+    cudaError_t rec_err = cudaSuccess;
+    {
+        std::scoped_lock lock(shared.stream_mu);
+        copy_err =
+            cudaMemcpyAsync(shared.cfg.dst_bytes + rel, slot_ptr, static_cast<size_t>(xfer_len),
+                            cudaMemcpyHostToDevice, shared.cfg.stream);
+        if (copy_err == cudaSuccess) {
+            rec_err = cudaEventRecord(slot_event, shared.cfg.stream);
+        }
+    }
+    if (copy_err != cudaSuccess) {
+        shared.record_error(cuda_error_msg("cudaMemcpyAsync H2D failed", copy_err));
+        return false;
+    }
+    if (rec_err != cudaSuccess) {
+        shared.record_error(cuda_error_msg("cudaEventRecord failed", rec_err));
+        return false;
+    }
+    return true;
+}
+
+bool process_vram_stream_chunk(VramStreamSharedState& shared, size_t worker_idx, uint64_t chunk_idx,
+                               size_t slot_idx, std::array<bool, 2>& pending,
+                               bool& local_used_direct, bool& local_fell_back) {
+    const VramStreamConfig& cfg = shared.cfg;
+    const size_t global_slot = (worker_idx * cfg.slot_stride) + slot_idx;
+    std::byte* const slot_ptr = cfg.aligned_slab + (global_slot * cfg.slot_bytes);
+    cudaEvent_t slot_event = cfg.events[global_slot];
+
+    if (pending[slot_idx]) {
+        if (const cudaError_t ev_err = cudaEventSynchronize(slot_event); ev_err != cudaSuccess) {
+            shared.record_error(cuda_error_msg("cudaEventSynchronize failed", ev_err));
+            return false;
+        }
+        pending[slot_idx] = false;
+    }
+
+    const uint64_t rel = chunk_idx * static_cast<uint64_t>(cfg.slot_bytes);
+    const uint64_t read_len =
+        std::min<uint64_t>(static_cast<uint64_t>(cfg.slot_bytes), cfg.aligned_read_bytes - rel);
+    const uint64_t xfer_len =
+        (rel < cfg.copy_bytes) ? std::min<uint64_t>(read_len, cfg.copy_bytes - rel) : 0ULL;
+
+    auto read_res =
+        cfg.file->read_chunk_into(cfg.file_offset + rel, read_len, slot_ptr, cfg.read_mode);
+    if (!read_res.ok()) {
+        shared.record_error(std::move(read_res.error));
+        return false;
+    }
+    local_used_direct = local_used_direct || read_res.value->used_direct_io;
+    local_fell_back = local_fell_back || read_res.value->fell_back_to_buffered;
+
+    if (xfer_len > 0U) {
+        if (!enqueue_vram_chunk_h2d(shared, rel, xfer_len, slot_ptr, slot_event)) {
+            return false;
+        }
+        pending[slot_idx] = true;
+    }
+    return true;
+}
+
 void run_vram_stream_worker(VramStreamSharedState& shared, size_t worker_idx) noexcept {
     try {
-        const cudaError_t set_err = cudaSetDevice(shared.device_id);
-        if (set_err != cudaSuccess) {
+        if (const cudaError_t set_err = cudaSetDevice(shared.cfg.device_id);
+            set_err != cudaSuccess) {
             shared.record_error(cuda_error_msg("cudaSetDevice failed in streamer worker", set_err));
             return;
         }
@@ -650,70 +769,18 @@ void run_vram_stream_worker(VramStreamSharedState& shared, size_t worker_idx) no
         std::array<bool, 2> pending{false, false};
         size_t turn = 0;
 
-        for (;;) {
-            if (shared.failed.load()) {
-                break;
-            }
+        while (!shared.failed.load()) {
             const uint64_t chunk_idx = shared.next_chunk.fetch_add(1ULL);
-            if (chunk_idx >= shared.num_chunks) {
+            if (chunk_idx >= shared.cfg.num_chunks) {
                 break;
             }
-
             const size_t s = turn;
-            if (shared.active_slots_per_worker > 1U) {
+            if (shared.cfg.active_slots_per_worker > 1U) {
                 turn ^= 1U;
             }
-
-            const size_t global_slot = (worker_idx * shared.slot_stride) + s;
-            std::byte* const slot_ptr = shared.aligned_slab + (global_slot * shared.slot_bytes);
-            cudaEvent_t slot_event = shared.events[global_slot];
-
-            if (pending[s]) {
-                const cudaError_t ev_err = cudaEventSynchronize(slot_event);
-                if (ev_err != cudaSuccess) {
-                    shared.record_error(cuda_error_msg("cudaEventSynchronize failed", ev_err));
-                    break;
-                }
-                pending[s] = false;
-            }
-
-            const uint64_t rel = chunk_idx * static_cast<uint64_t>(shared.slot_bytes);
-            const uint64_t read_len = std::min<uint64_t>(static_cast<uint64_t>(shared.slot_bytes),
-                                                         shared.aligned_read_bytes - rel);
-            const uint64_t xfer_len = (rel < shared.copy_bytes)
-                                          ? std::min<uint64_t>(read_len, shared.copy_bytes - rel)
-                                          : 0ULL;
-
-            auto read_res = shared.file->read_chunk_into(shared.file_offset + rel, read_len,
-                                                         slot_ptr, shared.read_mode);
-            if (!read_res.ok()) {
-                shared.record_error(std::move(read_res.error));
+            if (!process_vram_stream_chunk(shared, worker_idx, chunk_idx, s, pending,
+                                           local_used_direct, local_fell_back)) {
                 break;
-            }
-            local_used_direct = local_used_direct || read_res.value->used_direct_io;
-            local_fell_back = local_fell_back || read_res.value->fell_back_to_buffered;
-
-            if (xfer_len > 0U) {
-                cudaError_t copy_err = cudaSuccess;
-                cudaError_t rec_err = cudaSuccess;
-                {
-                    std::scoped_lock lock(shared.stream_mu);
-                    copy_err = cudaMemcpyAsync(shared.dst_bytes + rel, slot_ptr,
-                                               static_cast<size_t>(xfer_len),
-                                               cudaMemcpyHostToDevice, shared.stream);
-                    if (copy_err == cudaSuccess) {
-                        rec_err = cudaEventRecord(slot_event, shared.stream);
-                    }
-                }
-                if (copy_err != cudaSuccess) {
-                    shared.record_error(cuda_error_msg("cudaMemcpyAsync H2D failed", copy_err));
-                    break;
-                }
-                if (rec_err != cudaSuccess) {
-                    shared.record_error(cuda_error_msg("cudaEventRecord failed", rec_err));
-                    break;
-                }
-                pending[s] = true;
             }
         }
 
@@ -726,10 +793,25 @@ void run_vram_stream_worker(VramStreamSharedState& shared, size_t worker_idx) no
     } catch (const std::bad_alloc&) {
         shared.fatal_err.store("vram stream worker out of memory");
         shared.failed.store(true);
-    } catch (...) {
+    } catch (const std::exception&) {
         shared.fatal_err.store("vram stream worker threw unexpected exception");
         shared.failed.store(true);
     }
+}
+
+void dispatch_vram_stream_workers(VramStreamSharedState& shared, size_t active_workers) {
+    if (active_workers == 1U) {
+        run_vram_stream_worker(shared, 0U);
+        return;
+    }
+    std::vector<std::jthread> pool;
+    pool.reserve(active_workers - 1U);
+    FailWorkersOnUnwind fail_guard(&shared.failed);
+    for (size_t i = 1; i < active_workers; ++i) {
+        pool.emplace_back(run_vram_stream_worker, std::ref(shared), i);
+    }
+    fail_guard.failed = nullptr;
+    run_vram_stream_worker(shared, 0U);
 }
 
 } // namespace
@@ -998,8 +1080,8 @@ Result<WarpVramStreamer> WarpVramStreamer::create_pool(size_t num_workers, size_
     impl->device_id = device_id;
     impl->read_mode = read_mode;
 
-    const cudaError_t s_err = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
-    if (s_err != cudaSuccess) {
+    if (const cudaError_t s_err = cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking);
+        s_err != cudaSuccess) {
         return Result<WarpVramStreamer>::failure(
             cuda_error_msg("cudaStreamCreateWithFlags failed", s_err));
     }
@@ -1007,8 +1089,8 @@ Result<WarpVramStreamer> WarpVramStreamer::create_pool(size_t num_workers, size_
     impl->events.reserve(total_slots);
     for (size_t i = 0; i < total_slots; ++i) {
         cudaEvent_t ev = nullptr;
-        const cudaError_t e_err = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
-        if (e_err != cudaSuccess) {
+        if (const cudaError_t e_err = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+            e_err != cudaSuccess) {
             return Result<WarpVramStreamer>::failure(
                 cuda_error_msg("cudaEventCreateWithFlags failed", e_err));
         }
@@ -1016,8 +1098,8 @@ Result<WarpVramStreamer> WarpVramStreamer::create_pool(size_t num_workers, size_
     }
 
     void* raw = nullptr;
-    const cudaError_t h_err = cudaHostAlloc(&raw, slab_bytes, cudaHostAllocPortable);
-    if (h_err != cudaSuccess) {
+    if (const cudaError_t h_err = cudaHostAlloc(&raw, slab_bytes, cudaHostAllocPortable);
+        h_err != cudaSuccess) {
         return Result<WarpVramStreamer>::failure(cuda_error_msg("cudaHostAlloc failed", h_err));
     }
     if ((reinterpret_cast<uintptr_t>(raw) % kWarpAlign4K) == 0U) {
@@ -1026,9 +1108,9 @@ Result<WarpVramStreamer> WarpVramStreamer::create_pool(size_t num_workers, size_
     } else {
         (void)cudaFreeHost(raw);
         void* fallback_raw = nullptr;
-        const cudaError_t fb_err =
-            cudaHostAlloc(&fallback_raw, slab_bytes + kWarpAlign4K, cudaHostAllocPortable);
-        if (fb_err != cudaSuccess) {
+        if (const cudaError_t fb_err =
+                cudaHostAlloc(&fallback_raw, slab_bytes + kWarpAlign4K, cudaHostAllocPortable);
+            fb_err != cudaSuccess) {
             return Result<WarpVramStreamer>::failure(
                 cuda_error_msg("cudaHostAlloc failed", fb_err));
         }
@@ -1051,6 +1133,7 @@ Result<WarpVramStreamer> WarpVramStreamer::create(const VramStreamOptions& opts)
     return create_pool(num_workers, 2U, opts.slot_bytes, opts.read_mode);
 }
 
+// Streams a 4 KiB-aligned .warp range into GPU VRAM via overlapped pinned staging and async H2D.
 Result<WarpReadStats> WarpVramStreamer::stream_range_into(const WarpFile& file,
                                                           uint64_t file_offset, uint64_t copy_bytes,
                                                           uint64_t aligned_read_bytes,
@@ -1065,15 +1148,14 @@ Result<WarpReadStats> WarpVramStreamer::stream_range_into(const WarpFile& file,
     }
 
     int current_device = 0;
-    const cudaError_t dev_err = cudaGetDevice(&current_device);
-    if (dev_err != cudaSuccess) {
+    if (const cudaError_t dev_err = cudaGetDevice(&current_device); dev_err != cudaSuccess) {
         return Result<WarpReadStats>::failure(cuda_error_msg("cudaGetDevice failed", dev_err));
     }
     if (current_device != impl_->device_id) {
         return Result<WarpReadStats>::failure(
-            "WarpVramStreamer CUDA device mismatch (created on device " +
-            std::to_string(impl_->device_id) + ", called on device " +
-            std::to_string(current_device) + ")");
+            std::format("WarpVramStreamer CUDA device mismatch (created on device {}, called on "
+                        "device {})",
+                        impl_->device_id, current_device));
     }
 
     if (impl_->read_mode == WarpReadMode::DirectWithFallback) {
@@ -1082,58 +1164,32 @@ Result<WarpReadStats> WarpVramStreamer::stream_range_into(const WarpFile& file,
 
     const auto slot_bytes_u64 = static_cast<uint64_t>(impl_->slot_bytes);
     const uint64_t num_chunks = ((aligned_read_bytes - 1ULL) / slot_bytes_u64) + 1ULL;
-    const size_t active_slots_per_worker = (num_chunks == 1ULL) ? 1U : impl_->slots_per_worker;
     const auto active_workers = static_cast<size_t>(
         std::min<uint64_t>(impl_->num_workers, std::max<uint64_t>(1ULL, num_chunks / 2ULL)));
 
     VramStreamSharedState shared;
-    shared.file = &file;
-    shared.dst_bytes = static_cast<std::byte*>(dst_vram);
-    shared.aligned_slab = impl_->aligned_slab;
-    shared.events = impl_->events;
-    shared.stream = impl_->stream;
-    shared.file_offset = file_offset;
-    shared.copy_bytes = copy_bytes;
-    shared.aligned_read_bytes = aligned_read_bytes;
-    shared.slot_bytes = impl_->slot_bytes;
-    shared.num_chunks = num_chunks;
-    shared.slot_stride = impl_->slots_per_worker;
-    shared.active_slots_per_worker = active_slots_per_worker;
-    shared.device_id = impl_->device_id;
-    shared.read_mode = impl_->read_mode;
-
-    struct StreamSyncOnUnwind {
-        cudaStream_t stream = nullptr;
-        ~StreamSyncOnUnwind() {
-            if (stream != nullptr) {
-                (void)cudaStreamSynchronize(stream);
-            }
-        }
-    };
-    struct FailWorkersOnUnwind {
-        std::atomic<bool>* failed = nullptr;
-        ~FailWorkersOnUnwind() {
-            if (failed != nullptr) {
-                failed->store(true);
-            }
-        }
+    shared.cfg = VramStreamConfig{
+        .file = &file,
+        .dst_bytes = static_cast<std::byte*>(dst_vram),
+        .aligned_slab = impl_->aligned_slab,
+        .events = impl_->events,
+        .stream = impl_->stream,
+        .file_offset = file_offset,
+        .copy_bytes = copy_bytes,
+        .aligned_read_bytes = aligned_read_bytes,
+        .slot_bytes = impl_->slot_bytes,
+        .num_chunks = num_chunks,
+        .slot_stride = impl_->slots_per_worker,
+        .active_slots_per_worker = (num_chunks == 1ULL) ? 1U : impl_->slots_per_worker,
+        .device_id = impl_->device_id,
+        .read_mode = impl_->read_mode,
     };
 
-    StreamSyncOnUnwind sync_guard{impl_->stream};
-    if (active_workers == 1U) {
-        run_vram_stream_worker(shared, 0U);
-    } else {
-        std::vector<std::jthread> pool;
-        pool.reserve(active_workers - 1U);
-        FailWorkersOnUnwind fail_guard{&shared.failed};
-        for (size_t i = 1; i < active_workers; ++i) {
-            pool.emplace_back(run_vram_stream_worker, std::ref(shared), i);
-        }
-        fail_guard.failed = nullptr;
-        run_vram_stream_worker(shared, 0U);
-    }
-
+    // Synchronize the CUDA stream on stack unwind so async H2D never reads a freed slab.
+    StreamSyncOnUnwind sync_guard(impl_->stream);
+    dispatch_vram_stream_workers(shared, active_workers);
     sync_guard.stream = nullptr;
+
     const cudaError_t sync_err = cudaStreamSynchronize(impl_->stream);
     if (shared.failed.load()) {
         if (!shared.err_msg.empty()) {

@@ -162,7 +162,10 @@ Result<std::string> sha256_hex(std::span<const std::byte> data) {
 }
 
 Result<std::string> sha256_file(const std::filesystem::path& path) {
-    const int raw_fd = detail::open_no_eintr(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int raw_fd = -1;
+    do {
+        raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    } while (raw_fd < 0 && errno == EINTR);
     if (raw_fd < 0) {
         const int err = errno;
         return Result<std::string>::failure("failed to open file for SHA-256: '" + path.string() +

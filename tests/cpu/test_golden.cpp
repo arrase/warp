@@ -16,6 +16,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -796,6 +797,35 @@ TEST(GoldenPackageTest, RejectsInvalidTensorEntriesAndMissingLookups) {
     ASSERT_TRUE(pkg.ok()) << pkg.error;
     EXPECT_FALSE(pkg.value->read_f32("absent").ok());
     EXPECT_FALSE(pkg.value->read_f64("absent").ok());
+}
+
+TEST(HashTest, Sha256FileRejectsFifoWithoutBlockingDirectoryAndUnreadableFile) {
+    ScopedTempDir tmp;
+
+    // Directory is not a regular file.
+    const auto dir_res = sha256_file(tmp.path);
+    EXPECT_FALSE(dir_res.ok());
+    EXPECT_NE(dir_res.error.find("not a regular file"), std::string::npos) << dir_res.error;
+
+    // FIFO must be rejected immediately via O_NONBLOCK without hanging.
+    const auto fifo_path = tmp.path / "test_pipe.fifo";
+    ASSERT_EQ(::mkfifo(fifo_path.c_str(), 0600), 0);
+    const auto fifo_res = sha256_file(fifo_path);
+    EXPECT_FALSE(fifo_res.ok());
+    EXPECT_NE(fifo_res.error.find("not a regular file"), std::string::npos) << fifo_res.error;
+
+    // Unreadable file fails cleanly on open.
+    if (::geteuid() != 0U) {
+        const auto locked = tmp.path / "locked.bin";
+        {
+            std::ofstream out(locked, std::ios::binary);
+            out << "secret";
+        }
+        ASSERT_EQ(::chmod(locked.c_str(), 0000), 0);
+        const auto locked_res = sha256_file(locked);
+        (void)::chmod(locked.c_str(), 0600);
+        EXPECT_FALSE(locked_res.ok());
+    }
 }
 
 } // namespace

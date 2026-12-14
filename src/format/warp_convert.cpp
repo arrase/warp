@@ -842,102 +842,108 @@ Result<bool> write_dense_slot(WarpWriter& writer, const SafetensorsCheckpoint& c
     return Result<bool>::success(true);
 }
 
+struct DenseStreamState {
+    WarpWriter* writer = nullptr;
+    const SafetensorsCheckpoint* ckpt = nullptr;
+    std::array<DenseWriteSlot, 2> slots;
+    uint64_t dense_written = 0;
+    std::atomic<bool> failed{false};
+    std::atomic<const char*> fatal_err{nullptr};
+    std::string writer_err;
+};
+
+void release_dense_slot(DenseWriteSlot*& held) noexcept {
+    if (held != nullptr) {
+        held->empty.release();
+        held = nullptr;
+    }
+}
+
+void run_dense_writer(DenseStreamState& state) noexcept {
+    DenseWriteSlot* held = nullptr;
+    try {
+        size_t c_idx = 0;
+        for (;;) {
+            DenseWriteSlot& slot = state.slots[c_idx & 1U];
+            slot.full.acquire();
+            held = &slot;
+            if (slot.pt == nullptr) {
+                release_dense_slot(held);
+                return;
+            }
+            if (auto res = write_dense_slot(*state.writer, *state.ckpt, slot, state.dense_written);
+                !res.ok()) {
+                state.writer_err = std::move(res.error);
+                state.failed.store(true);
+                release_dense_slot(held);
+                return;
+            }
+            release_dense_slot(held);
+            ++c_idx;
+        }
+    } catch (const std::bad_alloc&) {
+        state.fatal_err.store("worker out of memory");
+        state.failed.store(true);
+        release_dense_slot(held);
+    } catch (const std::exception&) {
+        state.fatal_err.store("worker threw unexpected exception");
+        state.failed.store(true);
+        release_dense_slot(held);
+    }
+}
+
+Result<bool> prepare_dense_slot(const SafetensorsCheckpoint& ckpt, const PlannedTensor& pt,
+                                size_t num_threads, DenseWriteSlot& slot) noexcept {
+    if (pt.desc.codec != WarpCodec::INT4_SYM_G32) {
+        return Result<bool>::success(true);
+    }
+    try {
+        return quantize_planned_int4(ckpt, pt, num_threads, slot.codes, slot.scales);
+    } catch (const std::bad_alloc&) {
+        return Result<bool>::failure("quantization out of memory");
+    } catch (const std::exception&) {
+        return Result<bool>::failure("quantization threw unexpected exception");
+    }
+}
+
 Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
                                   const Gemma4LayoutPlan& layout, size_t num_threads) {
     if (auto b = writer.begin_section("dense", kWarpAlign2M); !b.ok()) {
         return b;
     }
 
-    std::array<DenseWriteSlot, 2> slots;
-    uint64_t dense_written = 0;
-    std::atomic<bool> failed{false};
-    std::atomic<const char*> fatal_err{nullptr};
-    std::string writer_err;
+    DenseStreamState state;
+    state.writer = &writer;
+    state.ckpt = &ckpt;
     std::string producer_err;
-    const char* producer_fatal = nullptr;
-
-    auto writer_fn = [&] {
-        DenseWriteSlot* held = nullptr;
-        auto release_held = [&]() noexcept {
-            if (held != nullptr) {
-                held->empty.release();
-                held = nullptr;
-            }
-        };
-        try {
-            size_t c_idx = 0;
-            for (;;) {
-                DenseWriteSlot& slot = slots[c_idx & 1U];
-                slot.full.acquire();
-                held = &slot;
-                if (slot.pt == nullptr) {
-                    release_held();
-                    return;
-                }
-                auto res = write_dense_slot(writer, ckpt, slot, dense_written);
-                if (!res.ok()) {
-                    writer_err = std::move(res.error);
-                    failed.store(true);
-                    release_held();
-                    return;
-                }
-                release_held();
-                ++c_idx;
-            }
-        } catch (const std::bad_alloc&) {
-            fatal_err.store("worker out of memory");
-            failed.store(true);
-            release_held();
-        } catch (...) {
-            fatal_err.store("worker threw unexpected exception");
-            failed.store(true);
-            release_held();
-        }
-    };
 
     {
-        std::jthread writer_thread(writer_fn);
+        std::jthread writer_thread(run_dense_writer, std::ref(state));
         bool sent_eof = false;
         size_t p_idx = 0;
         for (const PlannedTensor& pt : layout.dense_plan) {
-            DenseWriteSlot& slot = slots[p_idx & 1U];
+            DenseWriteSlot& slot = state.slots[p_idx & 1U];
             slot.empty.acquire();
-            if (failed.load()) {
+            if (state.failed.load()) {
                 slot.empty.release();
                 sent_eof = true;
                 break;
             }
-            if (pt.desc.codec == WarpCodec::INT4_SYM_G32) {
-                Result<bool> q = Result<bool>::success(true);
-                try {
-                    q = quantize_planned_int4(ckpt, pt, num_threads, slot.codes, slot.scales);
-                } catch (const std::bad_alloc&) {
-                    producer_fatal = "quantization out of memory";
-                } catch (...) {
-                    producer_fatal = "quantization threw unexpected exception";
-                }
-                if (producer_fatal != nullptr) {
-                    slot.pt = nullptr;
-                    slot.full.release();
-                    sent_eof = true;
-                    break;
-                }
-                if (!q.ok()) {
-                    producer_err = std::move(q.error);
-                    slot.pt = nullptr;
-                    slot.full.release();
-                    sent_eof = true;
-                    break;
-                }
+            if (auto q = prepare_dense_slot(ckpt, pt, num_threads, slot); !q.ok()) {
+                producer_err = std::move(q.error);
+                slot.pt = nullptr;
+                slot.full.release();
+                sent_eof = true;
+                break;
             }
             slot.pt = &pt;
             slot.full.release();
             ++p_idx;
         }
         if (!sent_eof) {
-            DenseWriteSlot& eof_slot = slots[p_idx & 1U];
+            DenseWriteSlot& eof_slot = state.slots[p_idx & 1U];
             eof_slot.empty.acquire();
-            if (!failed.load()) {
+            if (!state.failed.load()) {
                 eof_slot.pt = nullptr;
                 eof_slot.full.release();
             } else {
@@ -946,19 +952,16 @@ Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoin
         }
     }
 
-    if (const char* fatal = fatal_err.load(); fatal != nullptr) {
+    if (const char* fatal = state.fatal_err.load(); fatal != nullptr) {
         return Result<bool>::failure(fatal);
     }
-    if (producer_fatal != nullptr) {
-        return Result<bool>::failure(producer_fatal);
-    }
-    if (!writer_err.empty()) {
-        return Result<bool>::failure(std::move(writer_err));
+    if (!state.writer_err.empty()) {
+        return Result<bool>::failure(std::move(state.writer_err));
     }
     if (!producer_err.empty()) {
         return Result<bool>::failure(std::move(producer_err));
     }
-    if (dense_written != layout.dense_size) {
+    if (state.dense_written != layout.dense_size) {
         return Result<bool>::failure("internal error: dense written byte count mismatch");
     }
     auto end_res = writer.end_section();
@@ -1000,10 +1003,10 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
     }
     WarpWriter& writer = *writer_res.value;
 
-    const uint64_t planned_total = compute_planned_warp_file_size(
-        meta_text.size(), tokenizer_bytes.size(), tensor_index_text.size(), layout.embeddings_size,
-        layout.dense_size);
-    if (planned_total > 0ULL) {
+    if (const uint64_t planned_total = compute_planned_warp_file_size(
+            meta_text.size(), tokenizer_bytes.size(), tensor_index_text.size(),
+            layout.embeddings_size, layout.dense_size);
+        planned_total > 0ULL) {
         writer.preallocate(planned_total);
     }
 

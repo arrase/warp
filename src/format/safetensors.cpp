@@ -20,7 +20,6 @@ namespace warpinfer {
 namespace {
 
 using detail::checked_mul_u64;
-using detail::open_no_eintr;
 using detail::parse_u64;
 using detail::ScopedFd;
 
@@ -259,7 +258,10 @@ void SafetensorsFile::reset() noexcept {
 }
 
 Result<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path) {
-    const int raw_fd = open_no_eintr(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int raw_fd = -1;
+    do {
+        raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (raw_fd < 0 && errno == EINTR);
     if (raw_fd < 0) {
         return Result<SafetensorsFile>::failure("failed to open safetensors file '" +
                                                 path.string() + "': " + std::strerror(errno));

@@ -356,6 +356,7 @@ class WarpWriter {
     std::filesystem::path target_path_;
     std::filesystem::path tmp_path_;
     std::filesystem::path parent_dir_;
+    int dir_fd_ = -1;
     int fd_ = -1;
     WarpArchId arch_id_ = WarpArchId::GEMMA4_UNIFIED;
     uint64_t format_flags_ = 0U;
