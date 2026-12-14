@@ -24,4 +24,4 @@ Follow KISS and YAGNI strictly: implement only what the active sprint specifies 
 
 ### Binding Architectural Exceptions (From the MVP Spec)
 
-Do **not** pull third-party libraries where the specification explicitly forbids them
+Do **not** pull third-party libraries where the specification explicitly forbids them.
