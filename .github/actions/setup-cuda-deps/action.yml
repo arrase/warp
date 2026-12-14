@@ -1,0 +1,25 @@
+name: Setup C++ and CUDA 13.1 build dependencies
+description: Install Ninja, C++ libraries, and minimal CUDA 13.1 compiler packages on Ubuntu 24.04.
+
+runs:
+  using: composite
+  steps:
+    - name: Install build dependencies and CUDA 13.1 compiler
+      shell: bash
+      run: |
+        set -euo pipefail
+        keyring_deb="cuda-keyring_1.1-1_all.deb"
+        curl -fsSLO "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/${keyring_deb}"
+        echo "d2a6b11c096396d868758b86dab1823b25e14d70333f1dfa74da5ddaf6a06dba  ${keyring_deb}" | sha256sum -c -
+        sudo dpkg -i "${keyring_deb}"
+        rm -f "${keyring_deb}"
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          ninja-build \
+          libssl-dev \
+          libgtest-dev \
+          nlohmann-json3-dev \
+          cuda-nvcc-13-1 \
+          cuda-cudart-dev-13-1
+        echo "/usr/local/cuda-13.1/bin" >> "$GITHUB_PATH"
+        echo "CUDAToolkit_ROOT=/usr/local/cuda-13.1" >> "$GITHUB_ENV"
