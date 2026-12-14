@@ -683,5 +683,10 @@ TEST(Int4SymG32Test, SupportsF32AndF16SourceDtypes) {
     EXPECT_FLOAT_EQ((*dq16.value)[1], 1.75F);
 }
 
+TEST(WarpFormatTest, SanitizeLogTextReplacesLineBreaksAndControlChars) {
+    EXPECT_EQ(sanitize_log_text("/tmp/model:v1.warp"), "/tmp/model:v1.warp");
+    EXPECT_EQ(sanitize_log_text("a\nb\rc\td\x1b[31m\x7f"), "a_b_c_d_[31m_");
+}
+
 } // namespace
 } // namespace warpinfer
