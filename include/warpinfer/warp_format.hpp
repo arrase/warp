@@ -120,7 +120,16 @@ static_assert(offsetof(WarpHeaderBlock, sections) == 128U);
 [[nodiscard]] bool contains_forbidden_gguf(std::string_view name) noexcept;
 
 // Replaces CR/LF and ASCII control characters so CLI/text output cannot forge log lines.
-[[nodiscard]] std::string sanitize_log_text(std::string_view input);
+[[nodiscard]] inline std::string sanitize_log_text(std::string_view input) {
+    std::string out(input);
+    for (char& ch : out) {
+        const auto uc = static_cast<unsigned char>(ch);
+        if (ch == '\n' || ch == '\r' || uc < 0x20U || uc == 0x7FU) {
+            ch = '_';
+        }
+    }
+    return out;
+}
 
 // Computes header_sha256 (with header_crc32c=0 and header_sha256=0) and header_crc32c (with
 // header_crc32c=0, after header_sha256 is populated).

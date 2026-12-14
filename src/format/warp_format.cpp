@@ -11,7 +11,6 @@
 #include <fcntl.h>
 #include <limits>
 #include <mutex>
-#include <regex>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -306,20 +305,6 @@ std::string_view section_entry_name(const SectionEntry& entry) noexcept {
     }
     const auto len = static_cast<size_t>(static_cast<const char*>(nul) - entry.name);
     return {entry.name, len};
-}
-
-std::string sanitize_log_text(std::string_view input) {
-    static const std::regex kLineBreaks("[\r\n]");
-    std::string out = std::regex_replace(std::string(input), kLineBreaks, "_");
-    std::ranges::replace(out, '\n', '_');
-    std::ranges::replace(out, '\r', '_');
-    for (char& ch : out) {
-        const auto uc = static_cast<unsigned char>(ch);
-        if (uc < 0x20U || uc == 0x7FU) {
-            ch = '_';
-        }
-    }
-    return out;
 }
 
 Result<std::array<uint8_t, 32>> compute_header_sha256(const WarpHeaderBlock& block) {
