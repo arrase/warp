@@ -59,6 +59,9 @@ enum class WarpArchId : uint8_t {
 }
 
 [[nodiscard]] constexpr uint64_t round_up_u64(uint64_t value, uint64_t alignment) noexcept {
+    if (alignment <= 1ULL) {
+        return value;
+    }
     return ((value + alignment - 1ULL) / alignment) * alignment;
 }
 
@@ -333,6 +336,8 @@ class WarpWriter {
     [[nodiscard]] static Result<WarpWriter> create(const std::filesystem::path& path,
                                                    WarpArchId arch_id, uint64_t format_flags = 0U);
 
+    void preallocate(uint64_t total_bytes) const noexcept;
+
     [[nodiscard]] Result<bool> begin_section(std::string_view name, uint32_t alignment,
                                              uint32_t flags = 0U);
     [[nodiscard]] Result<bool> write_chunk(std::span<const std::byte> data);
@@ -348,7 +353,8 @@ class WarpWriter {
   private:
     void close_and_cleanup_incomplete() noexcept;
 
-    std::filesystem::path path_;
+    std::filesystem::path target_path_;
+    std::filesystem::path tmp_path_;
     std::filesystem::path parent_dir_;
     int fd_ = -1;
     WarpArchId arch_id_ = WarpArchId::GEMMA4_UNIFIED;
@@ -356,6 +362,7 @@ class WarpWriter {
     uint64_t cursor_ = 0;
     bool seen_align_2m_ = false;
     bool finalized_ = false;
+    bool io_failed_ = false;
 
     bool in_section_ = false;
     SectionEntry active_section_{};

@@ -159,4 +159,46 @@ TEST(CheckCuIncludesTest, IgnoredBuildAndVenvDirectoriesPass) {
     EXPECT_EQ(res.exit_code, 0) << res.output;
 }
 
+TEST(CheckCuIncludesTest, CuhFileIncludingCuFails) {
+    TempTree tree;
+    tree.write_file("include/helper.cuh", "#pragma once\n#include \"bad.cu\"\n");
+
+    const CommandResult res = run_check_script(tree.path());
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_NE(res.output.find("helper.cuh:2:"), std::string::npos) << res.output;
+}
+
+TEST(CheckCuIncludesTest, LineSplicedIncludeFails) {
+    TempTree tree;
+    tree.write_file("src/spliced.cu", "// ok\n#include \\\n\"bad.cu\"\n");
+
+    const CommandResult res = run_check_script(tree.path());
+    EXPECT_EQ(res.exit_code, 1);
+    EXPECT_NE(res.output.find("spliced.cu:2:"), std::string::npos) << res.output;
+}
+
+TEST(CheckCuIncludesTest, RawStringLiteralsAreTrackedAccurately) {
+    TempTree clean_tree;
+    clean_tree.write_file("src/raw_ok.cu", "const char* a = R\"(\n"
+                                           "#include \"bad.cu\"\n"
+                                           ")\";\n"
+                                           "const char* b = R\"delim(\n"
+                                           "#include <also_bad.cu>\n"
+                                           ")delim\";\n");
+    const CommandResult clean_res = run_check_script(clean_tree.path());
+    EXPECT_EQ(clean_res.exit_code, 0) << clean_res.output;
+
+    TempTree bad_tree;
+    bad_tree.write_file("src/raw_bad.cu", "const char* a = R\"(\" /*)\";\n"
+                                          "const char* b = R\"tag(\n"
+                                          "\" /*\n"
+                                          "#include \"inside.cu\"\n"
+                                          ")tag\";\n"
+                                          "#include \"bad.cu\"\n");
+    const CommandResult bad_res = run_check_script(bad_tree.path());
+    EXPECT_EQ(bad_res.exit_code, 1);
+    EXPECT_NE(bad_res.output.find("raw_bad.cu:6:"), std::string::npos) << bad_res.output;
+    EXPECT_EQ(bad_res.output.find("inside.cu"), std::string::npos) << bad_res.output;
+}
+
 } // namespace

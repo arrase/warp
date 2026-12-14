@@ -1,4 +1,5 @@
 #include "warpinfer/golden.hpp"
+#include "warpinfer/hash.hpp"
 #include "warpinfer/safetensors.hpp"
 
 #include <array>
@@ -6,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -198,6 +200,25 @@ TEST(Sha256Test, KnownVectors) {
     const auto abc_hash = sha256_hex(abc_bytes);
     ASSERT_TRUE(abc_hash.ok()) << abc_hash.error;
     EXPECT_EQ(*abc_hash.value, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    // Rejects double-finalize and update-after-finalize.
+    auto hasher_res = Sha256Hasher::create();
+    ASSERT_TRUE(hasher_res.ok()) << hasher_res.error;
+    ASSERT_TRUE(hasher_res.value->update(abc_bytes).ok());
+    const auto first_digest = hasher_res.value->finalize();
+    ASSERT_TRUE(first_digest.ok()) << first_digest.error;
+    EXPECT_FALSE(hasher_res.value->finalize().ok());
+    EXPECT_FALSE(hasher_res.value->update(abc_bytes).ok());
+
+    // sha256_file handles regular file, rejects directory and missing path.
+    ScopedTempDir tmp;
+    const auto file_path = tmp.path / "abc.bin";
+    write_raw_bytes(file_path, abc_bytes);
+    const auto file_hash = sha256_file(file_path);
+    ASSERT_TRUE(file_hash.ok()) << file_hash.error;
+    EXPECT_EQ(*file_hash.value, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    EXPECT_FALSE(sha256_file(tmp.path).ok());
+    EXPECT_FALSE(sha256_file(tmp.path / "does_not_exist.bin").ok());
 }
 
 TEST(GoldenPackageTest, LoadSyntheticFixtureAndVerifyAllDtypes) {
@@ -526,6 +547,18 @@ TEST(SafetensorsOpenTest, RejectsTruncatedAndInvalidHeaders) {
     const std::string broken = "{not-valid-json";
     write_safetensors_raw(bad_json, broken.size(), broken, {});
     EXPECT_FALSE(SafetensorsFile::open(bad_json).ok());
+
+    // 101 MiB sparse file with header_len = 100 MiB + 1 must be rejected without OOM.
+    constexpr uint64_t kOversizedHeaderLen = (100ULL * 1024ULL * 1024ULL) + 1ULL;
+    constexpr uint64_t kSparseFileSize = 101ULL * 1024ULL * 1024ULL;
+    const auto sparse_path = tmp.path / "sparse_oversized_hdr.safetensors";
+    const int fd = ::open(sparse_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::ftruncate(fd, static_cast<off_t>(kSparseFileSize)), 0);
+    ASSERT_EQ(::pwrite(fd, &kOversizedHeaderLen, sizeof(kOversizedHeaderLen), 0),
+              static_cast<ssize_t>(sizeof(kOversizedHeaderLen)));
+    ::close(fd);
+    EXPECT_FALSE(SafetensorsFile::open(sparse_path).ok());
 }
 
 TEST(SafetensorsOpenTest, SkipsMetadataAndReadsValidTensor) {

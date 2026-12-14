@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -78,15 +79,34 @@ class PinnedWarpLoader {
 };
 
 struct VramStreamOptions {
-    size_t num_threads = 0;                        // 0 = auto (bounded 1..8)
-    size_t slot_bytes = 16ULL * 1024ULL * 1024ULL; // Per-slot staging size (16-32 MiB typical)
+    size_t num_threads = 0;                       // 0 = auto (bounded 1..8, explicit capped at 16)
+    size_t slot_bytes = 4ULL * 1024ULL * 1024ULL; // Per-slot staging size (4 MiB default)
     WarpReadMode read_mode = WarpReadMode::DirectWithFallback;
 };
 
-// Streams .warp ranges/sections directly from O_DIRECT/pread into GPU VRAM using
-// double-buffered pinned host staging slots overlapped with per-worker cudaMemcpyAsync.
+// Move-only RAII streamer that reads .warp ranges/sections via O_DIRECT/pread into GPU VRAM
+// using a reusable contiguous double-buffered pinned host slab and a shared CUDA stream.
 class WarpVramStreamer {
   public:
+    WarpVramStreamer() noexcept;
+    ~WarpVramStreamer();
+
+    WarpVramStreamer(const WarpVramStreamer&) = delete;
+    WarpVramStreamer& operator=(const WarpVramStreamer&) = delete;
+    WarpVramStreamer(WarpVramStreamer&& other) noexcept;
+    WarpVramStreamer& operator=(WarpVramStreamer&& other) noexcept;
+
+    [[nodiscard]] static Result<WarpVramStreamer> create(const VramStreamOptions& opts = {});
+
+    [[nodiscard]] Result<WarpReadStats> stream_range_into(const WarpFile& file,
+                                                          uint64_t file_offset, uint64_t copy_bytes,
+                                                          uint64_t aligned_read_bytes,
+                                                          void* dst_vram, size_t dst_capacity);
+
+    [[nodiscard]] Result<WarpReadStats> stream_section_into(const WarpFile& file,
+                                                            std::string_view section_name,
+                                                            void* dst_vram, size_t dst_capacity);
+
     [[nodiscard]] static Result<WarpReadStats>
     stream_range(const WarpFile& file, uint64_t file_offset, uint64_t copy_bytes,
                  uint64_t aligned_read_bytes, void* dst_vram, size_t dst_capacity,
@@ -96,6 +116,16 @@ class WarpVramStreamer {
                                                               std::string_view section_name,
                                                               void* dst_vram, size_t dst_capacity,
                                                               const VramStreamOptions& opts = {});
+
+  private:
+    struct Impl;
+
+    [[nodiscard]] static Result<WarpVramStreamer> create_pool(size_t num_workers,
+                                                              size_t slots_per_worker,
+                                                              size_t slot_bytes,
+                                                              WarpReadMode read_mode);
+
+    std::unique_ptr<Impl> impl_;
 };
 
 // Move-only RAII contiguous GPU VRAM arena (cudaMalloc / cudaFree).

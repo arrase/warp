@@ -7,6 +7,21 @@
 
 namespace {
 
+struct DeviceBuffer {
+    uint8_t* ptr = nullptr;
+
+    DeviceBuffer() = default;
+    ~DeviceBuffer() {
+        if (ptr != nullptr) {
+            cudaFree(ptr);
+        }
+    }
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+
+    bool alloc(std::size_t bytes) { return cudaMalloc(&ptr, bytes) == cudaSuccess; }
+};
+
 __global__ void read_byte_kernel(const uint8_t* src, std::size_t offset, uint8_t* sink) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         *sink = src[offset];
@@ -15,80 +30,96 @@ __global__ void read_byte_kernel(const uint8_t* src, std::size_t offset, uint8_t
 
 int run_clean() {
     constexpr std::size_t kSize = 64;
-    uint8_t* buf = nullptr;
-    uint8_t* sink = nullptr;
-    if (cudaMalloc(&buf, kSize) != cudaSuccess || cudaMalloc(&sink, 1) != cudaSuccess) {
+    DeviceBuffer buf;
+    DeviceBuffer sink;
+    if (!buf.alloc(kSize) || !sink.alloc(1)) {
         return 1;
     }
-    if (cudaMemset(buf, 0x2A, kSize) != cudaSuccess) {
+    if (cudaMemset(buf.ptr, 0x2A, kSize) != cudaSuccess) {
         return 1;
     }
 
-    read_byte_kernel<<<1, 1>>>(buf, 16, sink);
+    read_byte_kernel<<<1, 1>>>(buf.ptr, 16, sink.ptr);
     if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
         return 1;
     }
 
     uint8_t host_val = 0;
-    if (cudaMemcpy(&host_val, sink, 1, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    if (cudaMemcpy(&host_val, sink.ptr, 1, cudaMemcpyDeviceToHost) != cudaSuccess) {
         return 1;
     }
-
-    cudaFree(sink);
-    cudaFree(buf);
     return host_val == 0x2A ? 0 : 1;
 }
 
 int run_red_control() {
     constexpr std::size_t kSize = 17;
-    uint8_t* buf = nullptr;
-    uint8_t* sink = nullptr;
-    if (cudaMalloc(&buf, kSize) != cudaSuccess || cudaMalloc(&sink, 1) != cudaSuccess) {
+    DeviceBuffer buf;
+    DeviceBuffer sink;
+    if (!buf.alloc(kSize) || !sink.alloc(1)) {
         return 1;
     }
-    if (cudaMemset(buf, 0x11, kSize) != cudaSuccess) {
+    if (cudaMemset(buf.ptr, 0x11, kSize) != cudaSuccess) {
         return 1;
     }
 
     // Intentional 1-byte over-read immediately past the 17-byte allocation.
-    read_byte_kernel<<<1, 1>>>(buf, kSize, sink);
-    const cudaError_t err = cudaDeviceSynchronize();
-
-    cudaFree(sink);
-    cudaFree(buf);
+    read_byte_kernel<<<1, 1>>>(buf.ptr, kSize, sink.ptr);
+    const cudaError_t launch_err = cudaGetLastError();
+    const cudaError_t err = (launch_err != cudaSuccess) ? launch_err : cudaDeviceSynchronize();
     return err == cudaSuccess ? 0 : 1;
 }
 
 int run_band_control() {
-    constexpr std::size_t kTwoMiB = 2u * 1024u * 1024u;
-    uint8_t* buf_a = nullptr;
-    uint8_t* buf_b = nullptr;
-    uint8_t* sink = nullptr;
+    constexpr std::size_t kTwoMiB = 2U * 1024U * 1024U;
+    DeviceBuffer buf_a;
+    DeviceBuffer buf_b;
+    DeviceBuffer sink;
 
     // Allocate both 2 MiB buffers back-to-back so CUDA's 2 MiB allocator places
     // them contiguously when --padding is disabled, and separated by the guard
     // band when --padding 65536 is active.
-    if (cudaMalloc(&buf_a, kTwoMiB) != cudaSuccess || cudaMalloc(&buf_b, kTwoMiB) != cudaSuccess ||
-        cudaMalloc(&sink, 1) != cudaSuccess) {
+    if (!buf_a.alloc(kTwoMiB) || !buf_b.alloc(kTwoMiB) || !sink.alloc(1)) {
         return 1;
     }
-    if (cudaMemset(buf_a, 0x33, kTwoMiB) != cudaSuccess ||
-        cudaMemset(buf_b, 0x44, kTwoMiB) != cudaSuccess) {
+    if (cudaMemset(buf_a.ptr, 0x33, kTwoMiB) != cudaSuccess ||
+        cudaMemset(buf_b.ptr, 0x44, kTwoMiB) != cudaSuccess) {
         return 1;
     }
 
-    const uint8_t* lower =
-        (reinterpret_cast<std::uintptr_t>(buf_a) < reinterpret_cast<std::uintptr_t>(buf_b)) ? buf_a
-                                                                                            : buf_b;
+    const auto addr_a = reinterpret_cast<std::uintptr_t>(buf_a.ptr);
+    const auto addr_b = reinterpret_cast<std::uintptr_t>(buf_b.ptr);
+    const uint8_t* lower = (addr_a < addr_b) ? buf_a.ptr : buf_b.ptr;
+    const uint8_t* upper = (lower == buf_a.ptr) ? buf_b.ptr : buf_a.ptr;
+    const uint8_t expected_byte = (upper == buf_b.ptr) ? 0x44U : 0x33U;
 
     // Intentional 1-byte over-read into the boundary between adjacent 2 MiB allocations.
-    read_byte_kernel<<<1, 1>>>(lower, kTwoMiB, sink);
-    const cudaError_t err = cudaDeviceSynchronize();
+    read_byte_kernel<<<1, 1>>>(lower, kTwoMiB, sink.ptr);
+    const cudaError_t launch_err = cudaGetLastError();
+    const cudaError_t err = (launch_err != cudaSuccess) ? launch_err : cudaDeviceSynchronize();
+    if (err != cudaSuccess) {
+        return 1;
+    }
 
-    cudaFree(sink);
-    cudaFree(buf_b);
-    cudaFree(buf_a);
-    return err == cudaSuccess ? 0 : 1;
+    const std::uintptr_t stride =
+        reinterpret_cast<std::uintptr_t>(upper) - reinterpret_cast<std::uintptr_t>(lower);
+    if (stride != kTwoMiB) {
+        std::fprintf(stderr,
+                     "band_control: expected contiguous 2 MiB allocations (stride %zu, got %zu)\n",
+                     kTwoMiB, static_cast<std::size_t>(stride));
+        return 1;
+    }
+
+    uint8_t host_val = 0;
+    if (cudaMemcpy(&host_val, sink.ptr, 1, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        std::fprintf(stderr, "band_control: cudaMemcpy of sink failed\n");
+        return 1;
+    }
+    if (host_val != expected_byte) {
+        std::fprintf(stderr, "band_control: expected masked read 0x%02x, got 0x%02x\n",
+                     static_cast<unsigned>(expected_byte), static_cast<unsigned>(host_val));
+        return 1;
+    }
+    return 0;
 }
 
 } // namespace

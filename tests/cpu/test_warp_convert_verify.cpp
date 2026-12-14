@@ -385,6 +385,30 @@ void rewrite_warp_replacing_section(const std::filesystem::path& src_path,
     ASSERT_TRUE(wf_res.ok()) << wf_res.error;
     const WarpFile& wf = *wf_res.value;
 
+    std::optional<std::string> synced_meta_text;
+    if (target_section != "meta" && wf.find_section("meta") != nullptr) {
+        auto meta_text = wf.read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        nlohmann::json meta_json = nlohmann::json::parse(*meta_text.value);
+        if (meta_json.is_object() && meta_json.contains("footprint") &&
+            meta_json["footprint"].is_object()) {
+            meta_json["footprint"][std::string(target_section)] =
+                static_cast<uint64_t>(replacement.size());
+            uint64_t meta_size = 0;
+            std::string candidate;
+            for (int iter = 0; iter < 8; ++iter) {
+                meta_json["footprint"]["meta"] = meta_size;
+                candidate = meta_json.dump(2) + "\n";
+                if (candidate.size() == meta_size) {
+                    break;
+                }
+                meta_size = candidate.size();
+            }
+            ASSERT_EQ(candidate.size(), meta_size);
+            synced_meta_text = std::move(candidate);
+        }
+    }
+
     auto writer_res = WarpWriter::create(dst_path, static_cast<WarpArchId>(wf.header().arch_id));
     ASSERT_TRUE(writer_res.ok()) << writer_res.error;
     WarpWriter& writer = *writer_res.value;
@@ -393,6 +417,10 @@ void rewrite_warp_replacing_section(const std::filesystem::path& src_path,
         const std::string_view name = section_entry_name(sec);
         if (name == target_section) {
             auto w = writer.write_section(name, sec.alignment, replacement);
+            ASSERT_TRUE(w.ok()) << w.error;
+        } else if (name == "meta" && synced_meta_text.has_value()) {
+            auto w = writer.write_section(name, sec.alignment,
+                                          std::as_bytes(std::span<const char>(*synced_meta_text)));
             ASSERT_TRUE(w.ok()) << w.error;
         } else {
             auto bytes = wf.read_section_bytes(name);
@@ -869,6 +897,61 @@ TEST(WarpVerifyNegativeTest, RejectsHeaderPayloadPaddingOrderGgufTruncationAndBa
     // 10l. data_offset + data_size > section.size.
     run_bad_index_case("data_exceeds_section", "exceeds section bounds",
                        [](nlohmann::json& doc) { doc["tensors"][0]["data_offset"] = 256U; });
+
+    // 11. Corrupted meta section cases (arch, model_id, footprint consistency).
+    auto base_meta_text = wf_base.value->read_section_text("meta");
+    ASSERT_TRUE(base_meta_text.ok()) << base_meta_text.error;
+    const nlohmann::json base_meta_json = nlohmann::json::parse(*base_meta_text.value);
+
+    auto run_bad_meta_case = [&](std::string_view tag, std::string_view expected_substr,
+                                 const std::function<void(nlohmann::json&)>& mutate,
+                                 bool converge_meta_footprint) {
+        nlohmann::json mutated = base_meta_json;
+        mutate(mutated);
+        std::string text;
+        if (converge_meta_footprint && mutated.contains("footprint") &&
+            mutated["footprint"].is_object() && mutated["footprint"].contains("meta")) {
+            uint64_t meta_size = 0;
+            for (int iter = 0; iter < 8; ++iter) {
+                mutated["footprint"]["meta"] = meta_size;
+                text = mutated.dump(2) + "\n";
+                if (text.size() == meta_size) {
+                    break;
+                }
+                meta_size = text.size();
+            }
+            ASSERT_EQ(text.size(), meta_size) << tag;
+        } else {
+            text = mutated.dump(2) + "\n";
+        }
+        const auto p = tmp.path / ("bad_meta_" + std::string(tag) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, "meta",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport quick_rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick_rep.valid) << tag;
+        ASSERT_FALSE(quick_rep.errors.empty()) << tag;
+        EXPECT_NE(quick_rep.errors[0].find(expected_substr), std::string::npos)
+            << "tag=" << tag << " actual=" << quick_rep.errors[0];
+    };
+
+    run_bad_meta_case(
+        "arch_mismatch", "meta section arch does not match",
+        [](nlohmann::json& doc) { doc["arch"] = "gemma4_moe"; }, true);
+    run_bad_meta_case(
+        "empty_model_id", "meta section model_id",
+        [](nlohmann::json& doc) { doc["model_id"] = ""; }, true);
+    run_bad_meta_case(
+        "tampered_footprint", "footprint size mismatch",
+        [](nlohmann::json& doc) {
+            doc["footprint"]["dense"] = doc["footprint"]["dense"].get<uint64_t>() + 1ULL;
+        },
+        true);
+    run_bad_meta_case(
+        "missing_footprint_section", "footprint",
+        [](nlohmann::json& doc) { doc["footprint"].erase("dense"); }, false);
+    run_bad_meta_case(
+        "extra_footprint_section", "footprint entry count",
+        [](nlohmann::json& doc) { doc["footprint"]["bogus"] = 123ULL; }, true);
 }
 
 TEST(WarpVerifyNegativeTest, RejectsMerkleRootMismatchAndHeaderReservedFlags) {
@@ -1015,6 +1098,74 @@ TEST(WarpVerifyNegativeTest, RejectsNonZeroTrailingPaddingAndAlign2MGap) {
     }
 }
 
+TEST(WarpVerifyOverlappedTest, Verifies64MiBSparseSectionAndDetectsBitFlip) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto p = tmp.path / "overlapped_64m.warp";
+
+    constexpr uint64_t kSectionSize = 64ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kSectionOffset = kWarpAlign2M;
+    constexpr uint64_t kTotalSize = kSectionOffset + kSectionSize;
+
+    // Compute SHA-256 of 64 MiB of zeros in 1 MiB chunks without allocating 64 MiB.
+    auto hasher_res = Sha256Hasher::create();
+    ASSERT_TRUE(hasher_res.ok()) << hasher_res.error;
+    const std::vector<std::byte> zero_1m(1ULL * 1024ULL * 1024ULL, std::byte{0});
+    for (size_t i = 0; i < 64U; ++i) {
+        ASSERT_TRUE(hasher_res.value->update(zero_1m).ok());
+    }
+    const auto zero_digest = hasher_res.value->finalize();
+    ASSERT_TRUE(zero_digest.ok()) << zero_digest.error;
+
+    WarpHeaderBlock blk{};
+    std::memcpy(blk.file_header.magic, kWarpMagic.data(), kWarpMagic.size());
+    blk.file_header.version = kWarpVersion;
+    blk.file_header.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
+    blk.file_header.section_count = 1U;
+    blk.file_header.file_size = kTotalSize;
+    std::memcpy(blk.sections[0].name, "dense", 5U);
+    blk.sections[0].offset = kSectionOffset;
+    blk.sections[0].size = kSectionSize;
+    blk.sections[0].stored_size = kSectionSize;
+    blk.sections[0].alignment = kWarpAlign2M;
+    std::memcpy(blk.sections[0].sha256, zero_digest.value->data(), 32U);
+
+    const auto hdr_sha = compute_header_sha256(blk);
+    ASSERT_TRUE(hdr_sha.ok()) << hdr_sha.error;
+    std::memcpy(blk.file_header.header_sha256, hdr_sha.value->data(), 32U);
+    blk.file_header.header_crc32c = compute_header_crc32c(blk);
+
+    {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out.write(reinterpret_cast<const char*>(&blk), sizeof(blk));
+        ASSERT_TRUE(out.good());
+    }
+    std::filesystem::resize_file(p, kTotalSize);
+
+    const VerifyReport ok_rep =
+        verify_warp_file(p, VerifyOptions{.quick = false, .num_threads = 2U});
+    EXPECT_TRUE(ok_rep.valid) << (ok_rep.errors.empty() ? "" : ok_rep.errors[0]);
+    ASSERT_EQ(ok_rep.sections.size(), 1U);
+    EXPECT_TRUE(ok_rep.sections[0].sha256_verified);
+
+    // Flip 1 bit in the middle of the 64 MiB section -> overlapped verifier catches SHA-256 mismatch.
+    {
+        std::fstream f(p, std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(f.is_open());
+        f.seekp(static_cast<std::streamoff>(kSectionOffset + (32ULL * 1024ULL * 1024ULL)));
+        const char flipped = 0x01;
+        f.write(&flipped, 1);
+        ASSERT_TRUE(f.good());
+    }
+    const VerifyReport bad_rep =
+        verify_warp_file(p, VerifyOptions{.quick = false, .num_threads = 2U});
+    EXPECT_FALSE(bad_rep.valid);
+    ASSERT_FALSE(bad_rep.errors.empty());
+    EXPECT_NE(bad_rep.errors[0].find("SHA-256 mismatch"), std::string::npos) << bad_rep.errors[0];
+    ASSERT_EQ(bad_rep.sections.size(), 1U);
+    EXPECT_FALSE(bad_rep.sections[0].sha256_verified);
+}
+
 TEST(WarpConvertVerifyTest, HfHubCacheSymlinkShardedCheckpoint) {
     ScopedTempDir tmp(std::filesystem::current_path());
     const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
@@ -1107,6 +1258,23 @@ TEST(WarpConvertNegativeTest, RejectsInvalidCheckpoints) {
         opts.input_dir = dir;
         opts.output_path = tmp.path / "no_tok.warp";
         EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+
+    // Untied lm_head (tie_word_embeddings == false) must fail fast.
+    {
+        const auto dir = tmp.path / "untied_lm_head";
+        write_synthetic_gemma4_checkpoint(dir, tensors, false);
+        std::ifstream cfg_in(dir / "config.json");
+        nlohmann::json cfg = nlohmann::json::parse(cfg_in);
+        cfg["tie_word_embeddings"] = false;
+        cfg["text_config"]["tie_word_embeddings"] = false;
+        write_text_file(dir / "config.json", cfg.dump(2));
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "untied_lm_head.warp";
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("tie_word_embeddings=false"), std::string::npos) << res.error;
     }
 }
 
@@ -1369,7 +1537,15 @@ TEST(RealModelOracleParityTest, VerifiesRealWarpAgainstWarpGoldenOracleWhenConfi
         GTEST_SKIP() << "Set WARPINFER_GOLDEN_DIR and WARPINFER_REAL_WARP_PATH to run real-model "
                         "oracle parity";
     }
-    if (std::strstr(golden_env, "..") != nullptr || std::strstr(warp_env, "..") != nullptr) {
+    auto has_parent_component = [](const char* raw_path) {
+        for (const auto& part : std::filesystem::path(raw_path)) {
+            if (part == "..") {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (has_parent_component(golden_env) || has_parent_component(warp_env)) {
         FAIL() << "Environment paths must not contain '..' traversal segments";
     }
 

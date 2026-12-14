@@ -106,7 +106,7 @@ jobs:
             coverage-golden.xml
 
   cpp:
-    name: C++20 / CUDA 13.1 Build, CPU Tests & clang-tidy
+    name: C++20 / CUDA 13.1 Build, CPU Tests, ASan/UBSan & clang-tidy
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -127,25 +127,47 @@ jobs:
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build
 
-      - name: Verify static CUDA runtime linkage
+      - name: Verify CUDA linkage invariants
         run: |
-          if ldd build/warp-bench | grep -q 'libcudart'; then
-            echo "error: warp-bench must link libcudart_static.a, not libcudart.so" >&2
-            ldd build/warp-bench
-            exit 1
-          fi
+          for bin in build/warp-bench build/red_control build/test_gpu_smoke build/test_warp_loader build/test_bench_gpu; do
+            ldd_out="$(ldd "${bin}")"
+            if grep -q 'libcudart' <<<"${ldd_out}"; then
+              echo "error: ${bin} must link libcudart_static.a, not libcudart.so" >&2
+              echo "${ldd_out}" >&2
+              exit 1
+            fi
+          done
+          for bin in build/warp-convert build/warp-verify build/test_cpu_isa build/test_check_cu_includes build/test_warp_format build/test_warp_convert_verify build/test_golden build/test_bench; do
+            ldd_out="$(ldd "${bin}")"
+            if grep -q 'libcuda' <<<"${ldd_out}"; then
+              echo "error: ${bin} must not link libcuda or libcudart" >&2
+              echo "${ldd_out}" >&2
+              exit 1
+            fi
+          done
 
       - name: Verify forbidden compiler flags are rejected
         run: |
-          if cmake -B build-bad-native -G Ninja -DCMAKE_CXX_FLAGS="-march=native" 2>/dev/null; then
-            echo "error: CMake accepted forbidden -march=native flag" >&2
+          for flag in "-march=native" "-mtune=native" "-mavx2" "-mavx512f" "-mf16c" "-msse4.2"; do
+            if cmake -B build-bad-flag -G Ninja -DCMAKE_CXX_FLAGS="${flag}" 2>/dev/null; then
+              echo "error: CMake accepted forbidden CXX flag ${flag}" >&2
+              exit 1
+            fi
+            rm -rf build-bad-flag
+          done
+          if cmake -B build-bad-arch -G Ninja -DCMAKE_CUDA_FLAGS="-arch=sm_120a" 2>/dev/null; then
+            echo "error: CMake accepted forbidden CUDA flag -arch=sm_120a" >&2
+            exit 1
+          fi
+          if cmake -B build-bad-cuda-arch -G Ninja -DCMAKE_CUDA_ARCHITECTURES="120a-real" 2>/dev/null; then
+            echo "error: CMake accepted forbidden global CMAKE_CUDA_ARCHITECTURES=120a-real" >&2
             exit 1
           fi
           if cmake -B build-bad-rdc -G Ninja -DCMAKE_CUDA_SEPARABLE_COMPILATION=ON 2>/dev/null; then
             echo "error: CMake accepted forbidden CUDA separable compilation" >&2
             exit 1
           fi
-          rm -rf build-bad-native build-bad-rdc
+          rm -rf build-bad-arch build-bad-cuda-arch build-bad-rdc
 
       - name: Run CPU tests
         run: ctest --test-dir build -L cpu --output-on-failure
@@ -154,6 +176,18 @@ jobs:
         run: |
           mapfile -t cpp_files < <(find src -type f -name '*.cpp' | sort)
           uvx clang-tidy==23.1.6 -p build "${cpp_files[@]}"
+
+      - name: CPU sanitizer tests (ASan + UBSan)
+        run: |
+          cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan --target \
+            warp-convert warp-verify \
+            test_cpu_isa test_check_cu_includes test_warp_format \
+            test_warp_convert_verify test_golden test_bench
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build-asan -L cpu --output-on-failure
 
   sonarcloud:
     name: SonarQube Cloud
