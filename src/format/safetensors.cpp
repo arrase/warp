@@ -21,6 +21,9 @@ namespace {
 
 using detail::checked_mul_u64;
 using detail::parse_u64;
+using detail::ScopedFd;
+
+constexpr uint64_t kMaxSafetensorsHeaderBytes = 100ULL * 1024ULL * 1024ULL;
 
 uint64_t host_page_size() noexcept {
     static const uint64_t kPageSize = []() noexcept -> uint64_t {
@@ -255,43 +258,41 @@ void SafetensorsFile::reset() noexcept {
 }
 
 Result<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path) {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
+    int raw_fd = -1;
+    do {
+        raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (raw_fd < 0 && errno == EINTR);
+    if (raw_fd < 0) {
         return Result<SafetensorsFile>::failure("failed to open safetensors file '" +
                                                 path.string() + "': " + std::strerror(errno));
     }
+    ScopedFd fd(raw_fd);
 
     struct stat st{};
-    if (::fstat(fd, &st) != 0) {
-        const int err = errno;
-        ::close(fd);
+    if (::fstat(fd.get(), &st) != 0) {
         return Result<SafetensorsFile>::failure("failed to stat safetensors file '" +
-                                                path.string() + "': " + std::strerror(err));
+                                                path.string() + "': " + std::strerror(errno));
     }
 
     if (!S_ISREG(st.st_mode)) {
-        ::close(fd);
         return Result<SafetensorsFile>::failure("safetensors path is not a regular file: '" +
                                                 path.string() + "'");
     }
 
     if (st.st_size < 8) {
-        ::close(fd);
         return Result<SafetensorsFile>::failure(
             "safetensors file is smaller than 8-byte header length: '" + path.string() + "'");
     }
 
     const auto fsize = static_cast<size_t>(st.st_size);
-    void* mapped = ::mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    void* mapped = ::mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd.get(), 0);
     if (mapped == MAP_FAILED) {
-        const int mmap_err = errno;
-        ::close(fd);
         return Result<SafetensorsFile>::failure("failed to mmap safetensors file '" +
-                                                path.string() + "': " + std::strerror(mmap_err));
+                                                path.string() + "': " + std::strerror(errno));
     }
 
     SafetensorsFile file;
-    file.fd_ = fd;
+    file.fd_ = fd.release();
     file.mapping_ = static_cast<std::byte*>(mapped);
     file.file_size_ = fsize;
 
@@ -299,6 +300,10 @@ Result<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path)
     std::memcpy(&header_len, file.mapping_, sizeof(header_len));
     if (header_len == 0U || header_len > static_cast<uint64_t>(fsize - 8U)) {
         return Result<SafetensorsFile>::failure("invalid safetensors header length in '" +
+                                                path.string() + "'");
+    }
+    if (header_len > kMaxSafetensorsHeaderBytes) {
+        return Result<SafetensorsFile>::failure("safetensors header exceeds 100 MiB limit in '" +
                                                 path.string() + "'");
     }
 
@@ -601,8 +606,16 @@ Result<SafetensorsCheckpoint> SafetensorsCheckpoint::open(const std::filesystem:
     }
 
     std::vector<std::filesystem::path> found_files;
-    for (const auto& entry : std::filesystem::directory_iterator(canon, ec)) {
-        if (entry.is_regular_file(ec) && entry.path().extension() == ".safetensors") {
+    ec.clear();
+    std::filesystem::directory_iterator dir_it(canon, ec);
+    if (ec) {
+        return Result<SafetensorsCheckpoint>::failure("failed to list checkpoint directory '" +
+                                                      canon.string() + "': " + ec.message());
+    }
+    for (const auto& entry : dir_it) {
+        std::error_code entry_ec;
+        if (entry.is_regular_file(entry_ec) && !entry_ec &&
+            entry.path().extension() == ".safetensors") {
             found_files.push_back(entry.path());
         }
     }
@@ -674,6 +687,13 @@ void SafetensorsCheckpoint::advise_dontneed_subrange(std::string_view name, uint
     }
     const uint64_t clamped = std::min<uint64_t>(length, info.nbytes - rel_offset);
     shard.advise_dontneed(info.data_offset + rel_offset, clamped);
+}
+
+void SafetensorsCheckpoint::advise_dontneed_range(size_t shard_index, uint64_t offset,
+                                                  uint64_t length) const noexcept {
+    if (shard_index < shards_.size()) {
+        shards_[shard_index].advise_dontneed(offset, length);
+    }
 }
 
 void SafetensorsCheckpoint::advise_sequential() const noexcept {

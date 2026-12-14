@@ -1,3 +1,4 @@
+#include "git_sha.hpp"
 #include "warpinfer/bench.hpp"
 #include "warpinfer/cpu_isa.hpp"
 
@@ -163,17 +164,14 @@ std::optional<NvmlSample> NvmlSession::sample_device(NvmlDevice* device) const n
     }
 
     NvmlSample sample;
-    bool any_ok = false;
 
     if (fn_clock_info_ != nullptr) {
         unsigned int clock_mhz = 0;
         if (fn_clock_info_(device, kNvmlClockSm, &clock_mhz) == kNvmlSuccess) {
             sample.sm_clock_mhz = clock_mhz;
-            any_ok = true;
         }
         if (fn_clock_info_(device, kNvmlClockMem, &clock_mhz) == kNvmlSuccess) {
             sample.mem_clock_mhz = clock_mhz;
-            any_ok = true;
         }
     }
 
@@ -181,7 +179,6 @@ std::optional<NvmlSample> NvmlSession::sample_device(NvmlDevice* device) const n
         unsigned int power_mw = 0;
         if (fn_power_usage_(device, &power_mw) == kNvmlSuccess) {
             sample.power_w = static_cast<double>(power_mw) / 1000.0;
-            any_ok = true;
         }
     }
 
@@ -189,19 +186,19 @@ std::optional<NvmlSample> NvmlSession::sample_device(NvmlDevice* device) const n
         unsigned int temp_c = 0;
         if (fn_temperature_(device, kNvmlTemperatureGpu, &temp_c) == kNvmlSuccess) {
             sample.temp_c = temp_c;
-            any_ok = true;
         }
     }
 
+    bool reasons_ok = false;
     if (fn_clocks_event_reasons_ != nullptr) {
         unsigned long long reasons = 0;
         if (fn_clocks_event_reasons_(device, &reasons) == kNvmlSuccess) {
             sample.clocks_event_reasons = static_cast<uint64_t>(reasons);
-            any_ok = true;
+            reasons_ok = true;
         }
     }
 
-    if (!any_ok) {
+    if (!reasons_ok) {
         return std::nullopt;
     }
     return sample;
@@ -254,6 +251,9 @@ BenchStats compute_stats(const std::vector<double>& samples) {
     if (samples.empty()) {
         throw std::invalid_argument("compute_stats requires at least one sample");
     }
+    if (!std::ranges::all_of(samples, [](double v) { return std::isfinite(v); })) {
+        throw std::invalid_argument("compute_stats requires finite samples");
+    }
 
     std::vector<double> sorted = samples;
     std::ranges::sort(sorted);
@@ -271,6 +271,9 @@ BenchStats compute_stats(const std::vector<double>& samples) {
 }
 
 std::string normalize_gpu_slug(std::string_view gpu_name, double total_vram_mib) {
+    if (!std::isfinite(total_vram_mib) || total_vram_mib > 1e15) {
+        throw std::invalid_argument("normalize_gpu_slug requires finite total_vram_mib");
+    }
     std::vector<std::string> tokens;
     std::string current;
 

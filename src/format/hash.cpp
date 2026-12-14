@@ -1,11 +1,16 @@
 #include "warpinfer/hash.hpp"
 
+#include "format_internal.hpp"
+
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstring>
-#include <fstream>
+#include <fcntl.h>
 #include <memory>
 #include <openssl/evp.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace warpinfer {
 
@@ -82,6 +87,7 @@ bool is_valid_sha256_hex(std::string_view hex) noexcept {
 
 struct Sha256Hasher::Impl {
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx{nullptr, &EVP_MD_CTX_free};
+    bool finalized = false;
 };
 
 Sha256Hasher::Sha256Hasher() noexcept = default;
@@ -106,6 +112,9 @@ Result<bool> Sha256Hasher::update(std::span<const std::byte> data) {
     if (!impl_ || !impl_->ctx) {
         return Result<bool>::failure("Sha256Hasher is not initialized");
     }
+    if (impl_->finalized) {
+        return Result<bool>::failure("Sha256Hasher is already finalized");
+    }
     if (!data.empty() && EVP_DigestUpdate(impl_->ctx.get(), data.data(), data.size()) != 1) {
         return Result<bool>::failure("OpenSSL EVP_DigestUpdate failed");
     }
@@ -116,6 +125,10 @@ Result<std::array<uint8_t, 32>> Sha256Hasher::finalize() {
     if (!impl_ || !impl_->ctx) {
         return Result<std::array<uint8_t, 32>>::failure("Sha256Hasher is not initialized");
     }
+    if (impl_->finalized) {
+        return Result<std::array<uint8_t, 32>>::failure("Sha256Hasher is already finalized");
+    }
+    impl_->finalized = true;
     std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
     unsigned int digest_len = 0;
     if (EVP_DigestFinal_ex(impl_->ctx.get(), digest.data(), &digest_len) != 1 ||
@@ -149,14 +162,25 @@ Result<std::string> sha256_hex(std::span<const std::byte> data) {
 }
 
 Result<std::string> sha256_file(const std::filesystem::path& path) {
-    if (std::error_code ec; !std::filesystem::is_regular_file(path, ec) || ec) {
-        return Result<std::string>::failure("not a regular file: '" + path.string() + "'");
-    }
-
-    std::ifstream stream(path, std::ios::binary);
-    if (!stream.is_open()) {
+    int raw_fd = -1;
+    do {
+        raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    } while (raw_fd < 0 && errno == EINTR);
+    if (raw_fd < 0) {
+        const int err = errno;
         return Result<std::string>::failure("failed to open file for SHA-256: '" + path.string() +
-                                            "'");
+                                            "': " + std::strerror(err));
+    }
+    const detail::ScopedFd fd(raw_fd);
+
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0) {
+        const int err = errno;
+        return Result<std::string>::failure("failed to stat file for SHA-256: '" + path.string() +
+                                            "': " + std::strerror(err));
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return Result<std::string>::failure("not a regular file: '" + path.string() + "'");
     }
 
     auto hasher = Sha256Hasher::create();
@@ -164,21 +188,24 @@ Result<std::string> sha256_file(const std::filesystem::path& path) {
         return Result<std::string>::failure(std::move(hasher.error));
     }
 
-    std::array<char, 65536> buffer{};
-    while (stream) {
-        stream.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const std::streamsize count = stream.gcount();
-        if (count > 0) {
-            auto upd = hasher.value->update(
-                std::as_bytes(std::span<const char>(buffer.data(), static_cast<size_t>(count))));
-            if (!upd.ok()) {
-                return Result<std::string>::failure(std::move(upd.error));
+    std::array<std::byte, 65536> buffer{};
+    for (;;) {
+        const ssize_t got = ::read(fd.get(), buffer.data(), buffer.size());
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
             }
+            return Result<std::string>::failure("I/O error while hashing file: '" + path.string() +
+                                                "': " + std::strerror(errno));
         }
-    }
-    if (stream.bad()) {
-        return Result<std::string>::failure("I/O error while hashing file: '" + path.string() +
-                                            "'");
+        if (got == 0) {
+            break;
+        }
+        auto upd = hasher.value->update(
+            std::span<const std::byte>(buffer.data(), static_cast<size_t>(got)));
+        if (!upd.ok()) {
+            return Result<std::string>::failure(std::move(upd.error));
+        }
     }
 
     auto digest = hasher.value->finalize();

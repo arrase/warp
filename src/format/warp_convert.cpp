@@ -5,15 +5,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <new>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <semaphore>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -24,10 +28,11 @@ namespace {
 
 using detail::checked_add_u64;
 using detail::checked_mul_u64;
+using detail::checked_round_up_u64;
 using detail::parse_cli_size;
 using detail::parse_u64;
 
-constexpr uint64_t kStreamChunkBytes = 16ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kStreamChunkBytes = 1ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kMaxHiddenLayers = 4096ULL;
 constexpr std::string_view kDefaultGemma4ModelId = "gemma4:12b-it-qat";
 constexpr std::string_view kDefaultGemma4Repo = "google/gemma-4-12B-it-qat-q4_0-unquantized";
@@ -236,6 +241,11 @@ Result<Gemma4Config> parse_gemma4_config(const nlohmann::json& config) {
         out.tie_word_embeddings = root_tie_it->get<bool>();
     }
 
+    if (!out.tie_word_embeddings) {
+        return Result<Gemma4Config>::failure(
+            "untied lm_head (tie_word_embeddings=false) is not yet supported for gemma4_unified");
+    }
+
     return Result<Gemma4Config>::success(std::move(out));
 }
 
@@ -339,9 +349,10 @@ Result<PlannedTensor> plan_passthrough_tensor(const SafetensorsCheckpoint& ckpt,
         }
     }
 
-    const uint64_t offset = round_up_u64(cursor, kWarpPlaneAlign);
+    uint64_t offset = 0;
     uint64_t next_cursor = 0;
-    if (!checked_add_u64(offset, info->nbytes, next_cursor)) {
+    if (!checked_round_up_u64(cursor, kWarpPlaneAlign, offset) ||
+        !checked_add_u64(offset, info->nbytes, next_cursor)) {
         return Result<PlannedTensor>::failure("section size overflow planning tensor '" + name +
                                               "'");
     }
@@ -422,14 +433,16 @@ Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt, const 
         return Result<PlannedTensor>::failure("INT4_SYM_G32 size overflow for '" + name + "'");
     }
 
-    const uint64_t codes_offset = round_up_u64(cursor, kWarpPlaneAlign);
+    uint64_t codes_offset = 0;
     uint64_t codes_end = 0;
-    if (!checked_add_u64(codes_offset, codes_size, codes_end)) {
+    if (!checked_round_up_u64(cursor, kWarpPlaneAlign, codes_offset) ||
+        !checked_add_u64(codes_offset, codes_size, codes_end)) {
         return Result<PlannedTensor>::failure("section overflow on codes for '" + name + "'");
     }
-    const uint64_t scales_offset = round_up_u64(codes_end, kWarpPlaneAlign);
+    uint64_t scales_offset = 0;
     uint64_t scales_end = 0;
-    if (!checked_add_u64(scales_offset, scales_size, scales_end)) {
+    if (!checked_round_up_u64(codes_end, kWarpPlaneAlign, scales_offset) ||
+        !checked_add_u64(scales_offset, scales_size, scales_end)) {
         return Result<PlannedTensor>::failure("section overflow on scales for '" + name + "'");
     }
     cursor = scales_end;
@@ -783,10 +796,17 @@ Result<bool> quantize_planned_int4(const SafetensorsCheckpoint& ckpt, const Plan
                                      num_threads);
 }
 
-Result<bool> write_dense_tensor(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
-                                const PlannedTensor& pt, size_t num_threads,
-                                std::vector<uint8_t>& codes_buf, std::vector<uint16_t>& scales_buf,
-                                uint64_t& dense_written) {
+struct DenseWriteSlot {
+    const PlannedTensor* pt = nullptr;
+    std::vector<uint8_t> codes;
+    std::vector<uint16_t> scales;
+    std::binary_semaphore empty{1};
+    std::binary_semaphore full{0};
+};
+
+Result<bool> write_dense_slot(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
+                              const DenseWriteSlot& slot, uint64_t& dense_written) {
+    const PlannedTensor& pt = *slot.pt;
     if (pt.desc.data_offset > dense_written) {
         if (auto z = writer.write_zeros(pt.desc.data_offset - dense_written); !z.ok()) {
             return z;
@@ -802,10 +822,7 @@ Result<bool> write_dense_tensor(WarpWriter& writer, const SafetensorsCheckpoint&
         return Result<bool>::success(true);
     }
 
-    if (auto q = quantize_planned_int4(ckpt, pt, num_threads, codes_buf, scales_buf); !q.ok()) {
-        return q;
-    }
-    if (auto w = write_bytes_chunked(writer, std::as_bytes(std::span<const uint8_t>(codes_buf)));
+    if (auto w = write_bytes_chunked(writer, std::as_bytes(std::span<const uint8_t>(slot.codes)));
         !w.ok()) {
         return w;
     }
@@ -817,7 +834,7 @@ Result<bool> write_dense_tensor(WarpWriter& writer, const SafetensorsCheckpoint&
         }
         dense_written = pt.desc.scales_offset;
     }
-    if (auto w = write_bytes_chunked(writer, std::as_bytes(std::span<const uint16_t>(scales_buf)));
+    if (auto w = write_bytes_chunked(writer, std::as_bytes(std::span<const uint16_t>(slot.scales)));
         !w.ok()) {
         return w;
     }
@@ -825,22 +842,126 @@ Result<bool> write_dense_tensor(WarpWriter& writer, const SafetensorsCheckpoint&
     return Result<bool>::success(true);
 }
 
+struct DenseStreamState {
+    WarpWriter* writer = nullptr;
+    const SafetensorsCheckpoint* ckpt = nullptr;
+    std::array<DenseWriteSlot, 2> slots;
+    uint64_t dense_written = 0;
+    std::atomic<bool> failed{false};
+    std::atomic<const char*> fatal_err{nullptr};
+    std::string writer_err;
+};
+
+void release_dense_slot(DenseWriteSlot*& held) noexcept {
+    if (held != nullptr) {
+        held->empty.release();
+        held = nullptr;
+    }
+}
+
+void run_dense_writer(DenseStreamState& state) noexcept {
+    DenseWriteSlot* held = nullptr;
+    try {
+        size_t c_idx = 0;
+        for (;;) {
+            DenseWriteSlot& slot = state.slots[c_idx & 1U];
+            slot.full.acquire();
+            held = &slot;
+            if (slot.pt == nullptr) {
+                release_dense_slot(held);
+                return;
+            }
+            if (auto res = write_dense_slot(*state.writer, *state.ckpt, slot, state.dense_written);
+                !res.ok()) {
+                state.writer_err = std::move(res.error);
+                state.failed.store(true);
+                release_dense_slot(held);
+                return;
+            }
+            release_dense_slot(held);
+            ++c_idx;
+        }
+    } catch (const std::bad_alloc&) {
+        state.fatal_err.store("worker out of memory");
+        state.failed.store(true);
+        release_dense_slot(held);
+    } catch (const std::exception&) {
+        state.fatal_err.store("worker threw unexpected exception");
+        state.failed.store(true);
+        release_dense_slot(held);
+    }
+}
+
+Result<bool> prepare_dense_slot(const SafetensorsCheckpoint& ckpt, const PlannedTensor& pt,
+                                size_t num_threads, DenseWriteSlot& slot) noexcept {
+    if (pt.desc.codec != WarpCodec::INT4_SYM_G32) {
+        return Result<bool>::success(true);
+    }
+    try {
+        return quantize_planned_int4(ckpt, pt, num_threads, slot.codes, slot.scales);
+    } catch (const std::bad_alloc&) {
+        return Result<bool>::failure("quantization out of memory");
+    } catch (const std::exception&) {
+        return Result<bool>::failure("quantization threw unexpected exception");
+    }
+}
+
 Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
                                   const Gemma4LayoutPlan& layout, size_t num_threads) {
     if (auto b = writer.begin_section("dense", kWarpAlign2M); !b.ok()) {
         return b;
     }
-    uint64_t dense_written = 0;
-    std::vector<uint8_t> codes_buf;
-    std::vector<uint16_t> scales_buf;
-    for (const PlannedTensor& pt : layout.dense_plan) {
-        if (auto r = write_dense_tensor(writer, ckpt, pt, num_threads, codes_buf, scales_buf,
-                                        dense_written);
-            !r.ok()) {
-            return r;
+
+    DenseStreamState state;
+    state.writer = &writer;
+    state.ckpt = &ckpt;
+    std::string producer_err;
+
+    {
+        std::jthread writer_thread(run_dense_writer, std::ref(state));
+        bool sent_eof = false;
+        size_t p_idx = 0;
+        for (const PlannedTensor& pt : layout.dense_plan) {
+            DenseWriteSlot& slot = state.slots[p_idx & 1U];
+            slot.empty.acquire();
+            if (state.failed.load()) {
+                slot.empty.release();
+                sent_eof = true;
+                break;
+            }
+            if (auto q = prepare_dense_slot(ckpt, pt, num_threads, slot); !q.ok()) {
+                producer_err = std::move(q.error);
+                slot.pt = nullptr;
+                slot.full.release();
+                sent_eof = true;
+                break;
+            }
+            slot.pt = &pt;
+            slot.full.release();
+            ++p_idx;
+        }
+        if (!sent_eof) {
+            DenseWriteSlot& eof_slot = state.slots[p_idx & 1U];
+            eof_slot.empty.acquire();
+            if (!state.failed.load()) {
+                eof_slot.pt = nullptr;
+                eof_slot.full.release();
+            } else {
+                eof_slot.empty.release();
+            }
         }
     }
-    if (dense_written != layout.dense_size) {
+
+    if (const char* fatal = state.fatal_err.load(); fatal != nullptr) {
+        return Result<bool>::failure(fatal);
+    }
+    if (!state.writer_err.empty()) {
+        return Result<bool>::failure(std::move(state.writer_err));
+    }
+    if (!producer_err.empty()) {
+        return Result<bool>::failure(std::move(producer_err));
+    }
+    if (state.dense_written != layout.dense_size) {
         return Result<bool>::failure("internal error: dense written byte count mismatch");
     }
     auto end_res = writer.end_section();
@@ -848,6 +969,26 @@ Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoin
         return Result<bool>::failure(std::move(end_res.error));
     }
     return Result<bool>::success(true);
+}
+
+uint64_t compute_planned_warp_file_size(uint64_t meta_size, uint64_t tok_size, uint64_t index_size,
+                                        uint64_t emb_size, uint64_t dense_size) noexcept {
+    uint64_t cur = kWarpHeaderSize;
+    uint64_t stored = 0;
+    const auto sections = std::to_array<std::pair<uint64_t, uint32_t>>({
+        {meta_size, kWarpAlign4K},
+        {tok_size, kWarpAlign4K},
+        {index_size, kWarpAlign4K},
+        {emb_size, kWarpAlign2M},
+        {dense_size, kWarpAlign2M},
+    });
+    for (const auto& [sz, align] : sections) {
+        if (!checked_round_up_u64(cur, align, cur) ||
+            !checked_round_up_u64(sz, kWarpAlign4K, stored) || !checked_add_u64(cur, stored, cur)) {
+            return 0ULL;
+        }
+    }
+    return cur;
 }
 
 Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, WarpArchId arch_id,
@@ -861,6 +1002,13 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
         return Result<WarpWriteSummary>::failure(std::move(writer_res.error));
     }
     WarpWriter& writer = *writer_res.value;
+
+    if (const uint64_t planned_total = compute_planned_warp_file_size(
+            meta_text.size(), tokenizer_bytes.size(), tensor_index_text.size(),
+            layout.embeddings_size, layout.dense_size);
+        planned_total > 0ULL) {
+        writer.preallocate(planned_total);
+    }
 
     if (auto s = writer.write_section("meta", kWarpAlign4K,
                                       std::as_bytes(std::span<const char>(meta_text)));

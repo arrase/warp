@@ -1,4 +1,5 @@
 #include "warpinfer/golden.hpp"
+#include "warpinfer/hash.hpp"
 #include "warpinfer/safetensors.hpp"
 
 #include <array>
@@ -6,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -14,6 +16,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -198,6 +201,25 @@ TEST(Sha256Test, KnownVectors) {
     const auto abc_hash = sha256_hex(abc_bytes);
     ASSERT_TRUE(abc_hash.ok()) << abc_hash.error;
     EXPECT_EQ(*abc_hash.value, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    // Rejects double-finalize and update-after-finalize.
+    auto hasher_res = Sha256Hasher::create();
+    ASSERT_TRUE(hasher_res.ok()) << hasher_res.error;
+    ASSERT_TRUE(hasher_res.value->update(abc_bytes).ok());
+    const auto first_digest = hasher_res.value->finalize();
+    ASSERT_TRUE(first_digest.ok()) << first_digest.error;
+    EXPECT_FALSE(hasher_res.value->finalize().ok());
+    EXPECT_FALSE(hasher_res.value->update(abc_bytes).ok());
+
+    // sha256_file handles regular file, rejects directory and missing path.
+    ScopedTempDir tmp;
+    const auto file_path = tmp.path / "abc.bin";
+    write_raw_bytes(file_path, abc_bytes);
+    const auto file_hash = sha256_file(file_path);
+    ASSERT_TRUE(file_hash.ok()) << file_hash.error;
+    EXPECT_EQ(*file_hash.value, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    EXPECT_FALSE(sha256_file(tmp.path).ok());
+    EXPECT_FALSE(sha256_file(tmp.path / "does_not_exist.bin").ok());
 }
 
 TEST(GoldenPackageTest, LoadSyntheticFixtureAndVerifyAllDtypes) {
@@ -526,6 +548,18 @@ TEST(SafetensorsOpenTest, RejectsTruncatedAndInvalidHeaders) {
     const std::string broken = "{not-valid-json";
     write_safetensors_raw(bad_json, broken.size(), broken, {});
     EXPECT_FALSE(SafetensorsFile::open(bad_json).ok());
+
+    // 101 MiB sparse file with header_len = 100 MiB + 1 must be rejected without OOM.
+    constexpr uint64_t kOversizedHeaderLen = (100ULL * 1024ULL * 1024ULL) + 1ULL;
+    constexpr uint64_t kSparseFileSize = 101ULL * 1024ULL * 1024ULL;
+    const auto sparse_path = tmp.path / "sparse_oversized_hdr.safetensors";
+    const int fd = ::open(sparse_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::ftruncate(fd, static_cast<off_t>(kSparseFileSize)), 0);
+    ASSERT_EQ(::pwrite(fd, &kOversizedHeaderLen, sizeof(kOversizedHeaderLen), 0),
+              static_cast<ssize_t>(sizeof(kOversizedHeaderLen)));
+    ::close(fd);
+    EXPECT_FALSE(SafetensorsFile::open(sparse_path).ok());
 }
 
 TEST(SafetensorsOpenTest, SkipsMetadataAndReadsValidTensor) {
@@ -763,6 +797,35 @@ TEST(GoldenPackageTest, RejectsInvalidTensorEntriesAndMissingLookups) {
     ASSERT_TRUE(pkg.ok()) << pkg.error;
     EXPECT_FALSE(pkg.value->read_f32("absent").ok());
     EXPECT_FALSE(pkg.value->read_f64("absent").ok());
+}
+
+TEST(HashTest, Sha256FileRejectsFifoWithoutBlockingDirectoryAndUnreadableFile) {
+    ScopedTempDir tmp;
+
+    // Directory is not a regular file.
+    const auto dir_res = sha256_file(tmp.path);
+    EXPECT_FALSE(dir_res.ok());
+    EXPECT_NE(dir_res.error.find("not a regular file"), std::string::npos) << dir_res.error;
+
+    // FIFO must be rejected immediately via O_NONBLOCK without hanging.
+    const auto fifo_path = tmp.path / "test_pipe.fifo";
+    ASSERT_EQ(::mkfifo(fifo_path.c_str(), 0600), 0);
+    const auto fifo_res = sha256_file(fifo_path);
+    EXPECT_FALSE(fifo_res.ok());
+    EXPECT_NE(fifo_res.error.find("not a regular file"), std::string::npos) << fifo_res.error;
+
+    // Unreadable file fails cleanly on open.
+    if (::geteuid() != 0U) {
+        const auto locked = tmp.path / "locked.bin";
+        {
+            std::ofstream out(locked, std::ios::binary);
+            out << "secret";
+        }
+        ASSERT_EQ(::chmod(locked.c_str(), 0000), 0);
+        const auto locked_res = sha256_file(locked);
+        (void)::chmod(locked.c_str(), 0600);
+        EXPECT_FALSE(locked_res.ok());
+    }
 }
 
 } // namespace

@@ -27,38 +27,71 @@ done
 
 TARGET_ARGS=("$@")
 
-verify_cuda_13_1() {
+cuda_version_at_least_13_1() {
+  local major="$1"
+  local minor="$2"
+  ((10#${major} > 13 || (10#${major} == 13 && 10#${minor} >= 1)))
+}
+
+verify_cuda_min_version() {
   local sanitizer="$1"
-  local real_path cuda_root
+  local real_path cuda_root output
+  local nvcc_re='release ([0-9]+)\.([0-9]+)'
+  local json_re='"version"[[:space:]]*:[[:space:]]*"([0-9]+)\.([0-9]+)'
   real_path="$(readlink -f -- "${sanitizer}")"
   cuda_root="$(cd -- "$(dirname -- "${real_path}")/.." && pwd)"
 
   # Compute Sanitizer prints calendar versioning (e.g. 2025.4.1.0) rather than
-  # the CUDA SDK version, so check the owning toolkit's nvcc / version.json too.
-  if [[ -x "${cuda_root}/bin/nvcc" ]] && "${cuda_root}/bin/nvcc" --version 2>/dev/null | grep -q 'release 13\.1'; then
-    return 0
+  # the CUDA SDK version, so check the owning toolkit's nvcc / version.json.
+  if [[ -x "${cuda_root}/bin/nvcc" ]]; then
+    output="$("${cuda_root}/bin/nvcc" --version 2>/dev/null || true)"
+    if [[ "${output}" =~ ${nvcc_re} ]]; then
+      if cuda_version_at_least_13_1 "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; then
+        return 0
+      fi
+      return 1
+    fi
   fi
-  if [[ -f "${cuda_root}/version.json" ]] && grep -q '"13\.1' "${cuda_root}/version.json"; then
-    return 0
-  fi
-  if "${sanitizer}" --version 2>/dev/null | grep -q '13\.1'; then
-    return 0
+  if [[ -f "${cuda_root}/version.json" ]]; then
+    output="$(cat -- "${cuda_root}/version.json" 2>/dev/null || true)"
+    if [[ "${output}" =~ ${json_re} ]]; then
+      if cuda_version_at_least_13_1 "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"; then
+        return 0
+      fi
+      return 1
+    fi
   fi
   return 1
 }
 
-if [[ -x "/usr/local/cuda-13.1/bin/compute-sanitizer" ]]; then
-  SANITIZER="/usr/local/cuda-13.1/bin/compute-sanitizer"
-elif command -v compute-sanitizer >/dev/null 2>&1; then
-  SANITIZER="$(command -v compute-sanitizer)"
+SANITIZER=""
+if [[ -n "${CUDAToolkit_ROOT:-}" ]]; then
+  candidate="${CUDAToolkit_ROOT}/bin/compute-sanitizer"
+  if [[ ! -x "${candidate}" ]]; then
+    echo "error: compute-sanitizer not found under CUDAToolkit_ROOT (${CUDAToolkit_ROOT})" >&2
+    exit 1
+  fi
+  if ! verify_cuda_min_version "${candidate}"; then
+    echo "error: ${candidate} requires CUDA >= 13.1" >&2
+    exit 1
+  fi
+  SANITIZER="${candidate}"
 else
-  echo "error: compute-sanitizer (CUDA 13.1) not found" >&2
-  exit 1
-fi
-
-if ! verify_cuda_13_1 "${SANITIZER}"; then
-  echo "error: ${SANITIZER} does not belong to CUDA 13.1" >&2
-  exit 1
+  candidates=()
+  if path_san="$(command -v compute-sanitizer 2>/dev/null)"; then
+    candidates+=("${path_san}")
+  fi
+  candidates+=("/usr/local/cuda/bin/compute-sanitizer" "/usr/local/cuda-13.1/bin/compute-sanitizer")
+  for candidate in "${candidates[@]}"; do
+    if [[ -x "${candidate}" ]] && verify_cuda_min_version "${candidate}"; then
+      SANITIZER="${candidate}"
+      break
+    fi
+  done
+  if [[ -z "${SANITIZER}" ]]; then
+    echo "error: compute-sanitizer (CUDA >= 13.1) not found" >&2
+    exit 1
+  fi
 fi
 
 if [[ -z "${RED_CONTROL}" ]]; then
@@ -79,12 +112,32 @@ if [[ -z "${RED_CONTROL}" || ! -x "${RED_CONTROL}" ]]; then
   exit 1
 fi
 
-SANITIZER_FLAGS=(
+BASE_SANITIZER_FLAGS=(
   --tool memcheck
-  --padding 65536
   --leak-check no
   --error-exitcode 1
 )
+
+SANITIZER_FLAGS=(
+  "${BASE_SANITIZER_FLAGS[@]}"
+  --padding 65536
+)
+
+run_unpadded_band_baseline() {
+  local output status=0
+  output="$("${SANITIZER}" "${BASE_SANITIZER_FLAGS[@]}" "${RED_CONTROL}" "--band-control" 2>&1)" || status=$?
+  if [[ "${status}" -ne 0 ]]; then
+    echo "FAIL: unpadded --band-control exited with status ${status} (expected masking without --padding)" >&2
+    echo "${output}" >&2
+    exit 1
+  fi
+  if ! grep -Fq "ERROR SUMMARY: 0 errors" <<<"${output}"; then
+    echo "FAIL: unpadded --band-control did not report 'ERROR SUMMARY: 0 errors'" >&2
+    echo "${output}" >&2
+    exit 1
+  fi
+  echo "[run_sanitizer] OK: unpadded --band-control masked adjacent 2 MiB over-read (ERROR SUMMARY: 0 errors)"
+}
 
 run_positive_control() {
   local mode="$1"
@@ -127,6 +180,7 @@ run_clean_check() {
 }
 
 run_positive_control "--red-control"
+run_unpadded_band_baseline
 run_positive_control "--band-control"
 run_clean_check "clean red_control" "${RED_CONTROL}"
 

@@ -1,18 +1,44 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <errno.h>
+#include <fcntl.h>
 #include <limits>
 #include <span>
 #include <string_view>
+#include <sys/types.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 namespace warpinfer::detail {
+
+inline constexpr uint64_t kMaxWarpTextSectionBytes = 64ULL * 1024ULL * 1024ULL;
+
+[[nodiscard]] inline int open_proc_fd(int source_fd, int extra_flags = 0) noexcept {
+    if (source_fd < 0) {
+        return -1;
+    }
+    constexpr std::string_view kPrefix = "/proc/self/fd/";
+    std::array<char, 32> proc_fd_path{};
+    std::memcpy(proc_fd_path.data(), kPrefix.data(), kPrefix.size());
+    const auto [ptr, ec] = std::to_chars(proc_fd_path.data() + kPrefix.size(),
+                                         proc_fd_path.data() + proc_fd_path.size() - 1U, source_fd);
+    if (ec != std::errc{}) {
+        return -1;
+    }
+    *ptr = '\0';
+    int fd = -1;
+    do {
+        fd = ::open(proc_fd_path.data(), O_RDONLY | O_CLOEXEC | extra_flags);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
 
 class ScopedFd {
   public:
@@ -27,6 +53,7 @@ class ScopedFd {
     ScopedFd& operator=(const ScopedFd&) = delete;
 
     [[nodiscard]] int get() const noexcept { return fd_; }
+    [[nodiscard]] int release() noexcept { return std::exchange(fd_, -1); }
 
   private:
     int fd_ = -1;
@@ -45,6 +72,25 @@ class ScopedFd {
         return false;
     }
     out = a + b;
+    return true;
+}
+
+[[nodiscard]] inline bool checked_round_up_u64(uint64_t value, uint64_t alignment,
+                                               uint64_t& out) noexcept {
+    if (alignment <= 1ULL) {
+        out = value;
+        return true;
+    }
+    const uint64_t rem = value % alignment;
+    if (rem == 0ULL) {
+        out = value;
+        return true;
+    }
+    const uint64_t pad = alignment - rem;
+    if (value > std::numeric_limits<uint64_t>::max() - pad) {
+        return false;
+    }
+    out = value + pad;
     return true;
 }
 

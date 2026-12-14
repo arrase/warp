@@ -5,9 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 #include <limits>
 #include <thread>
 
@@ -21,34 +21,187 @@ using detail::checked_mul_u64;
 constexpr float kFastFloatScaleFloor = 1e-30F;
 // Bit-exact with std::lround(clamp(x, -8, 7)) across all finite float32 values on [-8, 7].
 constexpr float kHalfMinusUlpF32 = 0.49999997F;
+// 64 groups * 64 rows * 2 B = 8 KiB tile_scales working set, resident inside L1d.
+constexpr uint64_t kScaleKbBlock = 64ULL;
+
+inline __m128i load_u128(const std::byte* ptr) noexcept {
+    __m128i vec{};
+    std::memcpy(&vec, ptr, sizeof(vec));
+    return vec;
+}
 
 template <DType SrcDType>
-inline bool decode_group_32(const std::byte* src, uint64_t group_elem,
-                            std::array<float, kWarpInt4GroupSize>& w) noexcept {
-    uint32_t nonfinite = 0U;
+inline bool decode_group_32_sse2(const std::byte* src, uint64_t group_elem,
+                                 std::array<float, kWarpInt4GroupSize>& w, float& w_min,
+                                 float& w_max) noexcept {
+    __m128 vmin = _mm_set1_ps(std::numeric_limits<float>::infinity());
+    __m128 vmax = _mm_set1_ps(-std::numeric_limits<float>::infinity());
+    auto store_and_reduce = [&](size_t idx, __m128 v) noexcept {
+        _mm_store_ps(w.data() + (idx * 4U), v);
+        vmin = _mm_min_ps(vmin, v);
+        vmax = _mm_max_ps(vmax, v);
+    };
+
     if constexpr (SrcDType == DType::BF16) {
-        std::array<uint16_t, kWarpInt4GroupSize> raw{};
-        std::memcpy(raw.data(), src + (group_elem * 2ULL), sizeof(raw));
-        for (uint64_t j = 0; j < kWarpInt4GroupSize; ++j) {
-            nonfinite |= static_cast<uint32_t>((raw[j] & 0x7F80U) == 0x7F80U);
-            w[j] = bf16_to_f32(raw[j]);
+        const std::byte* const ptr = src + (group_elem * 2ULL);
+        const __m128i r0 = load_u128(ptr);
+        const __m128i r1 = load_u128(ptr + 16U);
+        const __m128i r2 = load_u128(ptr + 32U);
+        const __m128i r3 = load_u128(ptr + 48U);
+
+        const __m128i exp_mask = _mm_set1_epi16(static_cast<short>(0x7F80));
+        const __m128i nf0 = _mm_cmpeq_epi16(_mm_and_si128(r0, exp_mask), exp_mask);
+        const __m128i nf1 = _mm_cmpeq_epi16(_mm_and_si128(r1, exp_mask), exp_mask);
+        const __m128i nf2 = _mm_cmpeq_epi16(_mm_and_si128(r2, exp_mask), exp_mask);
+        const __m128i nf3 = _mm_cmpeq_epi16(_mm_and_si128(r3, exp_mask), exp_mask);
+        if (const __m128i nf_any = _mm_or_si128(_mm_or_si128(nf0, nf1), _mm_or_si128(nf2, nf3));
+            _mm_movemask_epi8(nf_any) != 0) {
+            return false;
         }
+
+        const __m128i zero = _mm_setzero_si128();
+        store_and_reduce(0U, _mm_castsi128_ps(_mm_unpacklo_epi16(zero, r0)));
+        store_and_reduce(1U, _mm_castsi128_ps(_mm_unpackhi_epi16(zero, r0)));
+        store_and_reduce(2U, _mm_castsi128_ps(_mm_unpacklo_epi16(zero, r1)));
+        store_and_reduce(3U, _mm_castsi128_ps(_mm_unpackhi_epi16(zero, r1)));
+        store_and_reduce(4U, _mm_castsi128_ps(_mm_unpacklo_epi16(zero, r2)));
+        store_and_reduce(5U, _mm_castsi128_ps(_mm_unpackhi_epi16(zero, r2)));
+        store_and_reduce(6U, _mm_castsi128_ps(_mm_unpacklo_epi16(zero, r3)));
+        store_and_reduce(7U, _mm_castsi128_ps(_mm_unpackhi_epi16(zero, r3)));
     } else if constexpr (SrcDType == DType::F32) {
-        std::array<uint32_t, kWarpInt4GroupSize> raw{};
-        std::memcpy(raw.data(), src + (group_elem * 4ULL), sizeof(raw));
-        for (uint64_t j = 0; j < kWarpInt4GroupSize; ++j) {
-            nonfinite |= static_cast<uint32_t>((raw[j] & 0x7F800000U) == 0x7F800000U);
-            w[j] = std::bit_cast<float>(raw[j]);
+        const std::byte* const ptr = src + (group_elem * 4ULL);
+        const __m128i exp_mask = _mm_set1_epi32(0x7F800000);
+        __m128i nf_any = _mm_setzero_si128();
+        for (size_t i = 0; i < 8U; ++i) {
+            const __m128i raw = load_u128(ptr + (i * 16U));
+            nf_any = _mm_or_si128(nf_any, _mm_cmpeq_epi32(_mm_and_si128(raw, exp_mask), exp_mask));
+            store_and_reduce(i, _mm_castsi128_ps(raw));
+        }
+        if (_mm_movemask_epi8(nf_any) != 0) {
+            return false;
         }
     } else {
         std::array<uint16_t, kWarpInt4GroupSize> raw{};
         std::memcpy(raw.data(), src + (group_elem * 2ULL), sizeof(raw));
-        for (uint64_t j = 0; j < kWarpInt4GroupSize; ++j) {
+        uint32_t nonfinite = 0U;
+        for (size_t j = 0; j < kWarpInt4GroupSize; ++j) {
             nonfinite |= static_cast<uint32_t>((raw[j] & 0x7C00U) == 0x7C00U);
             w[j] = f16_to_f32(raw[j]);
         }
+        if (nonfinite != 0U) {
+            return false;
+        }
+        for (size_t i = 0; i < 8U; ++i) {
+            const __m128 v = _mm_load_ps(w.data() + (i * 4U));
+            vmin = _mm_min_ps(vmin, v);
+            vmax = _mm_max_ps(vmax, v);
+        }
     }
-    return nonfinite == 0U;
+
+    vmin = _mm_min_ps(vmin, _mm_movehl_ps(vmin, vmin));
+    vmin = _mm_min_ps(vmin, _mm_shuffle_ps(vmin, vmin, 0x55));
+    w_min = _mm_cvtss_f32(vmin);
+
+    vmax = _mm_max_ps(vmax, _mm_movehl_ps(vmax, vmax));
+    vmax = _mm_max_ps(vmax, _mm_shuffle_ps(vmax, vmax, 0x55));
+    w_max = _mm_cvtss_f32(vmax);
+    return true;
+}
+
+inline uint16_t quantize_group_fast_sse2(const std::array<float, kWarpInt4GroupSize>& w,
+                                         float d0_f32, uint8_t* codes_grp) noexcept {
+    const __m128 v_inv_d0 = _mm_set1_ps(1.0F / d0_f32);
+    const __m128 v_lo = _mm_set1_ps(-8.0F);
+    const __m128 v_hi = _mm_set1_ps(7.0F);
+    const __m128 v_sign_mask = _mm_set1_ps(-0.0F);
+    const __m128 v_half = _mm_set1_ps(kHalfMinusUlpF32);
+    const __m128i v_eight = _mm_set1_epi16(static_cast<short>(8));
+    const __m128i mask_lo = _mm_set1_epi16(static_cast<short>(0x000F));
+    const __m128i zero = _mm_setzero_si128();
+
+    __m128i qq = zero;
+    __m128d acc_lo = _mm_setzero_pd();
+    __m128d acc_hi = _mm_setzero_pd();
+
+    auto quantize_vec4 = [&](size_t idx) noexcept {
+        const __m128 wv = _mm_load_ps(w.data() + (idx * 4U));
+        const __m128 xc = _mm_min_ps(_mm_max_ps(_mm_mul_ps(wv, v_inv_d0), v_lo), v_hi);
+        const __m128 bias = _mm_or_ps(_mm_and_ps(xc, v_sign_mask), v_half);
+        const __m128i qi = _mm_cvttps_epi32(_mm_add_ps(xc, bias));
+        acc_lo = _mm_add_pd(acc_lo, _mm_mul_pd(_mm_cvtps_pd(wv), _mm_cvtepi32_pd(qi)));
+        acc_hi = _mm_add_pd(acc_hi, _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(wv, wv)),
+                                               _mm_cvtepi32_pd(_mm_srli_si128(qi, 8))));
+        return qi;
+    };
+
+    for (size_t pair = 0; pair < 4U; ++pair) {
+        const __m128i q16_pair =
+            _mm_packs_epi32(quantize_vec4(2U * pair), quantize_vec4((2U * pair) + 1U));
+        qq = _mm_add_epi32(qq, _mm_madd_epi16(q16_pair, q16_pair));
+        const __m128i u8 = _mm_packus_epi16(_mm_add_epi16(q16_pair, v_eight), zero);
+        const __m128i p = _mm_or_si128(_mm_and_si128(u8, mask_lo), _mm_srli_epi16(u8, 4));
+        const auto packed4 = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(p, zero)));
+        std::memcpy(codes_grp + (pair * 4U), &packed4, sizeof(packed4));
+    }
+
+    qq = _mm_add_epi32(qq, _mm_srli_si128(qq, 8));
+    qq = _mm_add_epi32(qq, _mm_srli_si128(qq, 4));
+    const int sum_qq = _mm_cvtsi128_si32(qq);
+
+    const __m128d acc = _mm_add_pd(acc_lo, acc_hi);
+    const double sum_wq = _mm_cvtsd_f64(acc) + _mm_cvtsd_f64(_mm_unpackhi_pd(acc, acc));
+
+    // d0_f32 >= 1e-30F guarantees the extremum weight quantizes to -8 or +7, so sum_qq >= 49.
+    return f32_to_bf16(static_cast<float>(sum_wq / static_cast<double>(sum_qq)));
+}
+
+[[gnu::noinline, gnu::cold]] uint16_t
+quantize_group_tiny_f64(const std::array<float, kWarpInt4GroupSize>& w, float w_min, float w_max,
+                        uint8_t* codes_grp) noexcept {
+    // Tiny normal/subnormal weights: compute inv_d0 in double so 1/d0 never overflows.
+    const double d0 = std::max(-static_cast<double>(w_min) / 8.0, static_cast<double>(w_max) / 7.0);
+    const double inv_d0 = 1.0 / d0;
+    double sum_wq = 0.0;
+    int sum_qq = 0;
+    std::array<int, kWarpInt4GroupSize> q{};
+
+    for (size_t j = 0; j < kWarpInt4GroupSize; ++j) {
+        const long rounded = std::lround(static_cast<double>(w[j]) * inv_d0);
+        const int qi = static_cast<int>(std::clamp<long>(rounded, -8L, 7L));
+        q[j] = qi;
+        sum_wq += static_cast<double>(w[j]) * static_cast<double>(qi);
+        sum_qq += qi * qi;
+    }
+
+    const double d_ls = (sum_qq > 0) ? (sum_wq / static_cast<double>(sum_qq)) : d0;
+    for (size_t b = 0; b < 16U; ++b) {
+        const auto lo = static_cast<uint32_t>(q[2U * b] + 8);
+        const auto hi = static_cast<uint32_t>(q[(2U * b) + 1U] + 8);
+        codes_grp[b] = static_cast<uint8_t>(lo | (hi << 4U));
+    }
+    return f32_to_bf16(static_cast<float>(d_ls));
+}
+
+template <DType SrcDType>
+inline bool quantize_single_group(const std::byte* src, uint64_t group_elem, uint8_t* codes_grp,
+                                  uint16_t& out_scale) noexcept {
+    alignas(16) std::array<float, kWarpInt4GroupSize> w{};
+    float w_min = 0.0F;
+    float w_max = 0.0F;
+    if (!decode_group_32_sse2<SrcDType>(src, group_elem, w, w_min, w_max)) {
+        return false;
+    }
+
+    const float d0_f32 = std::max(-w_min / 8.0F, w_max / 7.0F);
+    if (d0_f32 <= 0.0F) {
+        std::memset(codes_grp, 0x88, 16U);
+        out_scale = 0U;
+    } else if (d0_f32 >= kFastFloatScaleFloor) {
+        out_scale = quantize_group_fast_sse2(w, d0_f32, codes_grp);
+    } else {
+        out_scale = quantize_group_tiny_f64(w, w_min, w_max, codes_grp);
+    }
+    return true;
 }
 
 template <DType SrcDType>
@@ -59,84 +212,22 @@ bool quantize_row_tile(const std::byte* src, uint64_t tile_idx, uint64_t k, uint
     const uint64_t half_k = k / 2ULL;
     uint16_t* const tile_scales = scales_out + (tile_idx * k_groups * kWarpInt4ScaleTileN);
 
-    std::array<float, kWarpInt4GroupSize> w{};
-    std::array<int, kWarpInt4GroupSize> q{};
+    for (uint64_t kb0 = 0; kb0 < k_groups; kb0 += kScaleKbBlock) {
+        const uint64_t kb_end = std::min<uint64_t>(kb0 + kScaleKbBlock, k_groups);
+        for (uint64_t r_local = 0; r_local < kWarpInt4ScaleTileN; ++r_local) {
+            const uint64_t row = row_base + r_local;
+            const uint64_t src_row_elem = row * k;
+            uint8_t* const codes_row = codes_out + (row * half_k);
 
-    for (uint64_t r_local = 0; r_local < kWarpInt4ScaleTileN; ++r_local) {
-        const uint64_t row = row_base + r_local;
-        const uint64_t src_row_elem = row * k;
-        uint8_t* const codes_row = codes_out + (row * half_k);
-
-        for (uint64_t kb = 0; kb < k_groups; ++kb) {
-            const uint64_t group_elem = src_row_elem + (kb * kWarpInt4GroupSize);
-            if (!decode_group_32<SrcDType>(src, group_elem, w)) {
-                return false;
+            for (uint64_t kb = kb0; kb < kb_end; ++kb) {
+                const uint64_t group_elem = src_row_elem + (kb * kWarpInt4GroupSize);
+                uint16_t scale_bf16 = 0U;
+                if (!quantize_single_group<SrcDType>(src, group_elem, codes_row + (kb * 16ULL),
+                                                     scale_bf16)) {
+                    return false;
+                }
+                tile_scales[(kb * kWarpInt4ScaleTileN) + r_local] = scale_bf16;
             }
-
-            float w_min = w[0];
-            float w_max = w[0];
-            for (uint64_t j = 1; j < kWarpInt4GroupSize; ++j) {
-                w_min = std::min(w_min, w[j]);
-                w_max = std::max(w_max, w[j]);
-            }
-
-            const float d0_f32 = std::max(-w_min / 8.0F, w_max / 7.0F);
-            uint16_t scale_bf16 = 0U;
-            uint8_t* const codes_grp = codes_row + (kb * 16ULL);
-
-            if (d0_f32 <= 0.0F) {
-                std::memset(codes_grp, 0x88, 16U);
-            } else if (d0_f32 >= kFastFloatScaleFloor) {
-                const float inv_d0 = 1.0F / d0_f32;
-                double sum_wq = 0.0;
-                int sum_qq = 0;
-
-                for (uint64_t j = 0; j < kWarpInt4GroupSize; ++j) {
-                    const float xc = std::clamp(w[j] * inv_d0, -8.0F, 7.0F);
-                    const float bias = (xc >= 0.0F) ? kHalfMinusUlpF32 : -kHalfMinusUlpF32;
-                    const int qi = static_cast<int>(xc + bias);
-                    q[j] = qi;
-                    sum_wq += static_cast<double>(w[j]) * static_cast<double>(qi);
-                    sum_qq += qi * qi;
-                }
-
-                const float d_ls = (sum_qq > 0)
-                                       ? static_cast<float>(sum_wq / static_cast<double>(sum_qq))
-                                       : d0_f32;
-                scale_bf16 = f32_to_bf16(d_ls);
-
-                for (uint64_t b = 0; b < 16U; ++b) {
-                    const auto lo = static_cast<uint32_t>(q[2U * b] + 8);
-                    const auto hi = static_cast<uint32_t>(q[(2U * b) + 1U] + 8);
-                    codes_grp[b] = static_cast<uint8_t>(lo | (hi << 4U));
-                }
-            } else {
-                // Tiny normal/subnormal weights: compute inv_d0 in double so 1/d0 never overflows.
-                const double d0 =
-                    std::max(-static_cast<double>(w_min) / 8.0, static_cast<double>(w_max) / 7.0);
-                const double inv_d0 = 1.0 / d0;
-                double sum_wq = 0.0;
-                int sum_qq = 0;
-
-                for (uint64_t j = 0; j < kWarpInt4GroupSize; ++j) {
-                    const long rounded = std::lround(static_cast<double>(w[j]) * inv_d0);
-                    const int qi = static_cast<int>(std::clamp<long>(rounded, -8L, 7L));
-                    q[j] = qi;
-                    sum_wq += static_cast<double>(w[j]) * static_cast<double>(qi);
-                    sum_qq += qi * qi;
-                }
-
-                const double d_ls = (sum_qq > 0) ? (sum_wq / static_cast<double>(sum_qq)) : d0;
-                scale_bf16 = f32_to_bf16(static_cast<float>(d_ls));
-
-                for (uint64_t b = 0; b < 16U; ++b) {
-                    const auto lo = static_cast<uint32_t>(q[2U * b] + 8);
-                    const auto hi = static_cast<uint32_t>(q[(2U * b) + 1U] + 8);
-                    codes_grp[b] = static_cast<uint8_t>(lo | (hi << 4U));
-                }
-            }
-
-            tile_scales[(kb * kWarpInt4ScaleTileN) + r_local] = scale_bf16;
         }
     }
 
@@ -218,7 +309,8 @@ Result<bool> quantize_qat_int4_sym_g32(std::span<const std::byte> src_bytes, DTy
 
     const uint64_t num_tiles = n / kWarpInt4ScaleTileN;
     const size_t hw = std::max<size_t>(1U, std::thread::hardware_concurrency());
-    const size_t requested = (num_threads == 0U) ? hw : num_threads;
+    const size_t max_threads = std::max<size_t>(hw, 64U);
+    const size_t requested = (num_threads == 0U) ? hw : std::min<size_t>(num_threads, max_threads);
     // Cap threads so tiny matrices do not pay OS thread spawn overhead for < 2 tiles/thread.
     const uint64_t useful_threads = std::max<uint64_t>(1ULL, (num_tiles + 1ULL) / 2ULL);
     const auto active_threads = static_cast<size_t>(std::min<uint64_t>(requested, useful_threads));

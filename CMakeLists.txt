@@ -1,10 +1,10 @@
-cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.25)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerFlags)
 warpinfer_check_forbidden_flags()
 
-set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "Target CUDA architecture" FORCE)
+set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "Target CUDA architecture")
 set(CMAKE_CUDA_RUNTIME_LIBRARY Static CACHE STRING "CUDA runtime library" FORCE)
 set(CMAKE_CUDA_SEPARABLE_COMPILATION OFF CACHE BOOL "Disable CUDA separable compilation" FORCE)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -21,17 +21,25 @@ warpinfer_apply_compiler_flags()
 include(Dependencies)
 include(TestMacros)
 
+set(WARPINFER_GIT_SHA_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/git_sha.hpp")
 execute_process(
-  COMMAND git rev-parse HEAD
-  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-  OUTPUT_VARIABLE WARPINFER_GIT_SHA
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-  RESULT_VARIABLE _git_rev_parse_result
-  ERROR_QUIET
+  COMMAND "${CMAKE_COMMAND}"
+    "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
+    "-DOUTPUT_FILE=${WARPINFER_GIT_SHA_HEADER}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateGitSha.cmake"
+  RESULT_VARIABLE _git_sha_init_result
 )
-if(NOT _git_rev_parse_result EQUAL 0 OR WARPINFER_GIT_SHA STREQUAL "")
-  set(WARPINFER_GIT_SHA "unknown")
+if(NOT _git_sha_init_result EQUAL 0)
+  message(FATAL_ERROR "Failed to generate ${WARPINFER_GIT_SHA_HEADER}")
 endif()
+add_custom_target(warp_git_sha ALL
+  COMMAND "${CMAKE_COMMAND}"
+    "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
+    "-DOUTPUT_FILE=${WARPINFER_GIT_SHA_HEADER}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateGitSha.cmake"
+  BYPRODUCTS "${WARPINFER_GIT_SHA_HEADER}"
+  COMMENT "Refreshing WARPINFER_GIT_SHA"
+)
 
 # Libraries
 add_library(warp_platform STATIC
@@ -85,15 +93,16 @@ target_link_libraries(warp_golden
 add_library(warp_bench_core STATIC
   src/bench/bench_core.cpp
 )
-target_include_directories(warp_bench_core PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+add_dependencies(warp_bench_core warp_git_sha)
+target_include_directories(warp_bench_core
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 target_link_libraries(warp_bench_core
   PUBLIC warp_platform
   PRIVATE nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS}
 )
 target_compile_definitions(warp_bench_core PRIVATE
-  WARPINFER_GIT_SHA="${WARPINFER_GIT_SHA}"
   WARPINFER_BUILD_TYPE="$<CONFIG>"
 )
 

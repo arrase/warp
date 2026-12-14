@@ -248,6 +248,7 @@ class SafetensorsCheckpoint {
     void advise_dontneed(std::string_view name) const noexcept;
     void advise_dontneed_subrange(std::string_view name, uint64_t rel_offset,
                                   uint64_t length) const noexcept;
+    void advise_dontneed_range(size_t shard_index, uint64_t offset, uint64_t length) const noexcept;
     void advise_sequential() const noexcept;
 
     [[nodiscard]] const std::vector<std::string>& tensor_names() const noexcept {

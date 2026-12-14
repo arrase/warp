@@ -2,6 +2,7 @@
 #include "warpinfer/hash.hpp"
 #include "warpinfer/warp_format.hpp"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -90,6 +91,17 @@ std::string write_synthetic_warp(const std::filesystem::path& path, std::string_
     return bytes_to_hex(std::as_bytes(std::span<const uint8_t, 32>(summary.value->header_sha256)));
 }
 
+bool probe_direct_io_supported(const std::filesystem::path& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    alignas(kWarpAlign4K) std::array<std::byte, kWarpAlign4K> probe_buf{};
+    const ssize_t got = ::pread(fd, probe_buf.data(), probe_buf.size(), 0);
+    ::close(fd);
+    return got == static_cast<ssize_t>(probe_buf.size());
+}
+
 void assert_valid_io_result(const BenchResult& result, std::string_view expected_model_id,
                             std::string_view expected_sha256, double expected_pinned_mib) {
     EXPECT_EQ(result.schema_version, 1U);
@@ -162,14 +174,13 @@ TEST(BenchGpuTest, SelfTestProducesValidResultAndTelemetryOnHardware) {
     EXPECT_FALSE(result.gpu_slug.empty());
     const size_t underscore = result.gpu_slug.rfind('_');
     ASSERT_NE(underscore, std::string::npos);
+    EXPECT_GT(underscore, 0U);
     ASSERT_GT(result.gpu_slug.size(), underscore + 2);
     ASSERT_EQ(result.gpu_slug.back(), 'g');
     const int slug_gib =
         std::stoi(result.gpu_slug.substr(underscore + 1, result.gpu_slug.size() - underscore - 2));
     EXPECT_GT(slug_gib, 0);
-    if (result.gpu_name == "NVIDIA GeForce RTX 5060 Ti") {
-        EXPECT_EQ(result.gpu_slug, "rtx5060ti_16g");
-    }
+    EXPECT_GE(static_cast<double>(slug_gib) * 1024.0, result.vram_usable_mib);
     EXPECT_GT(result.sm_count, 0);
     EXPECT_GT(result.vram_usable_mib, 0.0);
     EXPECT_FALSE(result.cpu_model.empty());
@@ -239,6 +250,9 @@ TEST(BenchGpuTest, IoBenchRunsFiveCasesAndSerializesV1Json) {
     constexpr uint64_t kFourMib = 4ULL * 1024ULL * 1024ULL;
     const std::string expected_sha256 =
         write_synthetic_warp(tmp.path, "synthetic:io-slice", 0ULL, kFourMib);
+    if (!probe_direct_io_supported(tmp.path)) {
+        GTEST_SKIP() << "current_path() does not support O_DIRECT";
+    }
 
     const BenchResult result = run_io_bench(IoBenchOptions{
         .file_path = tmp.path.string(),
@@ -275,6 +289,9 @@ TEST(BenchGpuTest, IoBenchSupportsFullArenaModeZeroMib) {
     constexpr uint64_t kFourMib = 4ULL * 1024ULL * 1024ULL;
     const std::string expected_sha256 =
         write_synthetic_warp(tmp.path, "synthetic:io-full", kTwoMib, kFourMib);
+    if (!probe_direct_io_supported(tmp.path)) {
+        GTEST_SKIP() << "current_path() does not support O_DIRECT";
+    }
 
     const BenchResult result = run_io_bench(IoBenchOptions{
         .file_path = tmp.path.string(),
@@ -295,6 +312,9 @@ TEST(BenchGpuTest, IoBenchAlignsOddIoMibToTwoMib) {
     constexpr uint64_t kFourMib = 4ULL * 1024ULL * 1024ULL;
     const std::string expected_sha256 =
         write_synthetic_warp(tmp.path, "synthetic:io-odd", 0ULL, kFourMib);
+    if (!probe_direct_io_supported(tmp.path)) {
+        GTEST_SKIP() << "current_path() does not support O_DIRECT";
+    }
 
     const BenchResult result = run_io_bench(IoBenchOptions{
         .file_path = tmp.path.string(),
@@ -326,6 +346,29 @@ TEST(BenchGpuTest, IoBenchRejectsInvalidOptions) {
         (void)run_io_bench(IoBenchOptions{
             .file_path = "/nonexistent/warpinfer_missing_io_bench.warp", .warmup = 1, .iters = 30}),
         std::runtime_error);
+}
+
+TEST(BenchGpuTest, IoBenchRejectsDirectIoFallbackOnTmpfs) {
+    if (!std::filesystem::is_directory("/dev/shm")) {
+        GTEST_SKIP() << "/dev/shm is unavailable";
+    }
+    const ScopedTempFile tmp(std::filesystem::path("/dev/shm") /
+                             (".test_bench_io_tmpfs_" + std::to_string(::getpid()) + ".warp"));
+    constexpr uint64_t kTwoMib = 2ULL * 1024ULL * 1024ULL;
+    (void)write_synthetic_warp(tmp.path, "synthetic:io-tmpfs", 0ULL, kTwoMib);
+
+    if (probe_direct_io_supported(tmp.path)) {
+        GTEST_SKIP() << "/dev/shm supports O_DIRECT on this kernel";
+    }
+
+    EXPECT_THROW((void)run_io_bench(IoBenchOptions{
+                     .file_path = tmp.path.string(),
+                     .io_mib = 2,
+                     .threads = 1,
+                     .warmup = 1,
+                     .iters = 30,
+                 }),
+                 std::runtime_error);
 }
 
 } // namespace

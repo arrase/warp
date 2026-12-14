@@ -25,8 +25,8 @@ def make_case(
     unit: str = "GB/s",
     direction: str = "higher_is_better",
     p50: float = 100.0,
-    p95: float = 98.0,
-    p99: float = 97.0,
+    p95: float = 102.0,
+    p99: float = 103.0,
     min_val: float = 96.0,
     iqr: float = 1.0,
     vram_peak_mib: float = 512.0,
@@ -71,13 +71,14 @@ def make_result(
     cases: list[dict[str, Any]],
     *,
     schema_version: Any = 1,
+    build_type: Any = "Release",
     gpu_slug: str = "rtx5060ti_16g",
     throttled: bool = False,
 ) -> dict[str, Any]:
     return {
         "schema_version": schema_version,
         "git_sha": "abc1234",
-        "build_type": "Release",
+        "build_type": build_type,
         "cuda_version": "13.1",
         "driver_version": "570.124",
         "gpu_name": "NVIDIA GeForce RTX 5060 Ti",
@@ -533,7 +534,7 @@ def test_compare_runs_rejects_non_finite_floats(bad_value: float) -> None:
     assert any("must be a finite number" in v for v in violations)
 
 
-@pytest.mark.parametrize("missing_key", ["gpu_slug", "throttled", "cases"])
+@pytest.mark.parametrize("missing_key", ["build_type", "gpu_slug", "throttled", "cases"])
 def test_missing_required_root_key_fails_cleanly(
     tmp_path: Path,
     missing_key: str,
@@ -609,3 +610,77 @@ def test_cli_invalid_json_exits_nonzero(tmp_path: Path) -> None:
 
     assert proc.returncode == 1
     assert "error:" in proc.stderr
+
+
+@pytest.mark.parametrize("where", ["baseline", "current"])
+def test_duplicate_case_ids_fail_in_strict_and_non_strict_modes(tmp_path: Path, where: str) -> None:
+    dup_cases = [make_case(case_id="dup_case"), make_case(case_id="dup_case")]
+    single_case = [make_case(case_id="dup_case")]
+    base = make_result(dup_cases if where == "baseline" else single_case)
+    cur = make_result(dup_cases if where == "current" else single_case)
+
+    _, violations = compare_runs(base, cur)
+    assert any("duplicate case id" in v for v in violations)
+
+    base_path, cur_path = write_pair(tmp_path, base, cur)
+    strict_proc = run_cli("--strict", str(base_path), str(cur_path))
+    nonstrict_proc = run_cli(str(base_path), str(cur_path))
+    assert strict_proc.returncode == 1
+    assert nonstrict_proc.returncode == 1
+    assert "duplicate case id" in strict_proc.stdout
+    assert "duplicate case id" in nonstrict_proc.stdout
+
+
+@pytest.mark.parametrize("where", ["baseline", "current"])
+def test_non_release_build_type_fails_strict_and_renders_table_non_strict(
+    tmp_path: Path,
+    where: str,
+) -> None:
+    base = make_result([make_case()], build_type="Debug" if where == "baseline" else "Release")
+    cur = make_result([make_case()], build_type="Debug" if where == "current" else "Release")
+    base_path, cur_path = write_pair(tmp_path, base, cur)
+
+    strict_proc = run_cli("--strict", str(base_path), str(cur_path))
+    nonstrict_proc = run_cli(str(base_path), str(cur_path))
+
+    assert strict_proc.returncode == 1
+    assert nonstrict_proc.returncode == 0
+    assert "| Case | Level | Metric |" in strict_proc.stdout
+    assert "| Case | Level | Metric |" in nonstrict_proc.stdout
+    assert f"{where} build_type must be 'Release'" in strict_proc.stdout
+    assert f"{where} build_type must be 'Release'" in nonstrict_proc.stdout
+
+
+def test_non_string_build_type_fails_structurally(tmp_path: Path) -> None:
+    base = make_result([make_case()])
+    cur = make_result([make_case()], build_type=123)
+    base_path, cur_path = write_pair(tmp_path, base, cur)
+
+    proc = run_cli(str(base_path), str(cur_path))
+
+    assert proc.returncode == 1
+    assert "'build_type' must be a string" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("base_p50", "cur_p50", "should_fail"),
+    [
+        (0.0, -1.0, True),
+        (-2.0, -3.0, True),
+        (0.0, 0.0, False),
+        (0.0, 5.0, False),
+    ],
+)
+def test_higher_is_better_non_positive_baseline_regression(
+    base_p50: float,
+    cur_p50: float,
+    should_fail: bool,
+) -> None:
+    base = make_result([make_case(direction="higher_is_better", p50=base_p50)])
+    cur = make_result([make_case(direction="higher_is_better", p50=cur_p50)])
+
+    report, violations = compare_runs(base, cur)
+
+    assert bool(violations) is should_fail
+    if should_fail:
+        assert "-inf% (p50)" in report

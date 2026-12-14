@@ -3,6 +3,7 @@
 #include "warpinfer/warp_loader.hpp"
 
 #include <cuda_runtime.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -208,18 +209,31 @@ struct IoCaseTelemetry {
 struct IoSampleWindow {
     const GpuBenchContext& ctx;
     std::optional<NvmlSample> nvml_before;
-    std::optional<double> vram_nvml_before;
-    size_t free_before_case = 0;
+    std::optional<double> max_vram_nvml_;
+    size_t min_free_observed_ = 0;
 
     explicit IoSampleWindow(const GpuBenchContext& bench_ctx)
         : ctx(bench_ctx), nvml_before(ctx.nvml.sample_device(ctx.nvml_device)),
-          vram_nvml_before(ctx.nvml.current_process_vram_mib(ctx.nvml_device)) {
+          max_vram_nvml_(ctx.nvml.current_process_vram_mib(ctx.nvml_device)) {
         size_t total_dummy = 0;
-        cuda_check(cudaMemGetInfo(&free_before_case, &total_dummy), "cudaMemGetInfo");
+        cuda_check(cudaMemGetInfo(&min_free_observed_, &total_dummy), "cudaMemGetInfo");
     }
 
     IoSampleWindow(const IoSampleWindow&) = delete;
     IoSampleWindow& operator=(const IoSampleWindow&) = delete;
+
+    void sample_peak() {
+        size_t free_now = 0;
+        size_t total_dummy = 0;
+        cuda_check(cudaMemGetInfo(&free_now, &total_dummy), "cudaMemGetInfo");
+        min_free_observed_ = std::min(min_free_observed_, free_now);
+
+        if (const auto nvml_now = ctx.nvml.current_process_vram_mib(ctx.nvml_device);
+            nvml_now.has_value()) {
+            max_vram_nvml_ =
+                max_vram_nvml_.has_value() ? std::max(*max_vram_nvml_, *nvml_now) : *nvml_now;
+        }
+    }
 
     [[nodiscard]] IoCaseTelemetry finish() const {
         const auto nvml_after = ctx.nvml.sample_device(ctx.nvml_device);
@@ -230,8 +244,8 @@ struct IoSampleWindow {
 
         IoCaseTelemetry out;
         out.vram_peak_mib =
-            compute_vram_peak_mib(ctx.free_before, std::min(free_before_case, free_after_case),
-                                  vram_nvml_before, vram_nvml_after);
+            compute_vram_peak_mib(ctx.free_before, std::min(min_free_observed_, free_after_case),
+                                  max_vram_nvml_, vram_nvml_after);
         out.rss_peak_mib = rss_peak_mib();
         if (nvml_before.has_value() && nvml_after.has_value()) {
             out.telemetry = make_telemetry(*nvml_before, *nvml_after);
@@ -410,13 +424,17 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
     result.model_sha256 = file.header_sha256_hex();
     result.cases.reserve(5U);
 
+    // Flush dirty pages so POSIX_FADV_DONTNEED actually evicts freshly written files.
+    (void)::fdatasync(file.buffered_fd());
+
     auto advise_ranges_dontneed = [&]() noexcept {
         for (const ByteRange& range : ranges) {
             file.advise_dontneed(range.offset, range.bytes);
         }
     };
 
-    auto run_load_iter = [&](const PinnedLoadOptions& load_opts) -> double {
+    auto run_load_iter = [&](const PinnedLoadOptions& load_opts,
+                             IoSampleWindow* window = nullptr) -> double {
         advise_ranges_dontneed();
         std::vector<PinnedWarpArena> arenas;
         arenas.reserve(ranges.size());
@@ -427,9 +445,18 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
             if (!loaded.ok()) {
                 throw std::runtime_error("PinnedWarpLoader::load_range failed: " + loaded.error);
             }
+            if (load_opts.read_mode == WarpReadMode::DirectWithFallback &&
+                !loaded.value->read_stats().used_direct_io) {
+                throw std::runtime_error(
+                    "O_DIRECT read fell back to buffered I/O; --suite io requires a filesystem "
+                    "supporting O_DIRECT");
+            }
             arenas.push_back(std::move(*loaded.value));
         }
         const auto t1 = std::chrono::steady_clock::now();
+        if (window != nullptr) {
+            window->sample_peak();
+        }
 
         const double elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
         return (static_cast<double>(total_bytes) / kBytesPerGb) / std::max(elapsed_sec, 1e-12);
@@ -473,72 +500,73 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
         .register_order = RegisterOrder::PreRead,
         .read_mode = WarpReadMode::DirectWithFallback,
     };
+    const PinnedLoadOptions pread_post_opts{
+        .num_threads = num_threads,
+        .register_mode = HostRegisterMode::Portable,
+        .register_order = RegisterOrder::PostRead,
+        .read_mode = WarpReadMode::BufferedOnly,
+    };
 
     std::vector<double> post_bw;
     std::vector<double> pre_bw;
+    std::vector<double> pread_bw;
     std::vector<double> speedups;
-    IoCaseTelemetry odirect_telemetry;
+    IoCaseTelemetry io_telemetry;
     {
-        const IoSampleWindow window(ctx);
+        IoSampleWindow window(ctx);
         for (int i = 0; i < options.warmup; ++i) {
             (void)run_load_iter(odirect_post_opts);
             (void)run_load_iter(odirect_pre_opts);
+            (void)run_load_iter(pread_post_opts);
         }
 
         const auto iters = static_cast<size_t>(options.iters);
         post_bw.reserve(iters);
         pre_bw.reserve(iters);
+        pread_bw.reserve(iters);
         speedups.reserve(iters);
         for (int i = 0; i < options.iters; ++i) {
             double post_sample = 0.0;
             double pre_sample = 0.0;
-            if ((i % 2) == 0) {
-                post_sample = run_load_iter(odirect_post_opts);
-                pre_sample = run_load_iter(odirect_pre_opts);
-            } else {
-                pre_sample = run_load_iter(odirect_pre_opts);
-                post_sample = run_load_iter(odirect_post_opts);
+            double pread_sample = 0.0;
+            switch (i % 3) {
+            case 0:
+                post_sample = run_load_iter(odirect_post_opts, &window);
+                pre_sample = run_load_iter(odirect_pre_opts, &window);
+                pread_sample = run_load_iter(pread_post_opts, &window);
+                break;
+            case 1:
+                pre_sample = run_load_iter(odirect_pre_opts, &window);
+                pread_sample = run_load_iter(pread_post_opts, &window);
+                post_sample = run_load_iter(odirect_post_opts, &window);
+                break;
+            default:
+                pread_sample = run_load_iter(pread_post_opts, &window);
+                post_sample = run_load_iter(odirect_post_opts, &window);
+                pre_sample = run_load_iter(odirect_pre_opts, &window);
+                break;
             }
             post_bw.push_back(post_sample);
             pre_bw.push_back(pre_sample);
+            pread_bw.push_back(pread_sample);
             speedups.push_back(post_sample / pre_sample);
         }
-        odirect_telemetry = window.finish();
+        io_telemetry = window.finish();
+        advise_ranges_dontneed();
     }
 
     result.cases.push_back(make_io_case("io_odirect_post_register_bw", "odirect_post_register_bw",
                                         "GB/s", "higher_is_better", std::nullopt, pinned_mib,
-                                        post_bw, odirect_telemetry));
+                                        post_bw, io_telemetry));
     result.cases.push_back(make_io_case("io_odirect_pre_register_bw", "odirect_pre_register_bw",
                                         "GB/s", "higher_is_better", std::nullopt, pinned_mib,
-                                        pre_bw, odirect_telemetry));
-
-    {
-        const PinnedLoadOptions pread_post_opts{
-            .num_threads = num_threads,
-            .register_mode = HostRegisterMode::Portable,
-            .register_order = RegisterOrder::PostRead,
-            .read_mode = WarpReadMode::BufferedOnly,
-        };
-        const IoSampleWindow window(ctx);
-        for (int i = 0; i < options.warmup; ++i) {
-            (void)run_load_iter(pread_post_opts);
-        }
-        std::vector<double> pread_bw;
-        pread_bw.reserve(static_cast<size_t>(options.iters));
-        for (int i = 0; i < options.iters; ++i) {
-            pread_bw.push_back(run_load_iter(pread_post_opts));
-        }
-        const IoCaseTelemetry pread_telemetry = window.finish();
-        advise_ranges_dontneed();
-        result.cases.push_back(make_io_case("io_pread_post_register_bw", "pread_post_register_bw",
-                                            "GB/s", "higher_is_better", std::nullopt, pinned_mib,
-                                            pread_bw, pread_telemetry));
-    }
-
+                                        pre_bw, io_telemetry));
+    result.cases.push_back(make_io_case("io_pread_post_register_bw", "pread_post_register_bw",
+                                        "GB/s", "higher_is_better", std::nullopt, pinned_mib,
+                                        pread_bw, io_telemetry));
     result.cases.push_back(make_io_case("io_post_vs_pre_register_speedup",
                                         "post_vs_pre_register_speedup", "x", "higher_is_better",
-                                        std::nullopt, pinned_mib, speedups, odirect_telemetry));
+                                        std::nullopt, pinned_mib, speedups, io_telemetry));
 
     finalize_result_telemetry(result);
     return result;

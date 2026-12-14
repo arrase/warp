@@ -4,14 +4,17 @@
 #include "json_parse.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <format>
+#include <new>
 #include <nlohmann/json.hpp>
 #include <numeric>
+#include <semaphore>
 #include <span>
 #include <sstream>
 #include <string>
@@ -27,15 +30,33 @@ namespace {
 
 using detail::all_bytes_zero_u64;
 using detail::default_worker_threads;
+using detail::kMaxWarpTextSectionBytes;
+using detail::open_proc_fd;
 using detail::parse_cli_size;
 using detail::parse_u64;
 using detail::read_exact_pread;
 using detail::ScopedFd;
 
-constexpr size_t kVerifyChunkBytes = 4U * 1024U * 1024U;
+constexpr uint64_t kVerifyChunkBytes = 1ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kVerifyEvictWindowBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kVerifyOverlapThresholdBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr size_t kMaxVerifyThreads = 64U;
 constexpr uint64_t kMetaSchemaVersion = 1ULL;
 
+int open_worker_fd(int source_fd) noexcept {
+    const int worker_fd = open_proc_fd(source_fd);
+    if (worker_fd >= 0) {
+        (void)::posix_fadvise(worker_fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    }
+    return worker_fd;
+}
+
 Result<std::string> read_section_text_fd(int fd, const SectionEntry& sec) {
+    if (sec.size > kMaxWarpTextSectionBytes) {
+        return Result<std::string>::failure("text section '" +
+                                            std::string(section_entry_name(sec)) +
+                                            "' exceeds maximum allowed size (64 MiB)");
+    }
     std::string text(static_cast<size_t>(sec.size), '\0');
     int err = 0;
     if (!read_exact_pread(fd, reinterpret_cast<std::byte*>(text.data()), sec.size, sec.offset,
@@ -80,6 +101,150 @@ Result<bool> verify_zero_range(int fd, uint64_t offset, uint64_t length, std::st
     return Result<bool>::success(true);
 }
 
+struct VerifyReadSlot {
+    std::vector<std::byte> buf;
+    size_t len = 0;
+    std::binary_semaphore empty{1};
+    std::binary_semaphore full{0};
+};
+
+struct OverlappedHashState {
+    int fd = -1;
+    const SectionEntry* sec = nullptr;
+    std::string_view name;
+    std::array<VerifyReadSlot, 2> slots;
+    std::atomic<bool> stop{false};
+    std::atomic<const char*> fatal_err{nullptr};
+    std::string reader_err;
+
+    void evict_range(uint64_t& evicted_up_to, uint64_t target_end) const noexcept {
+        if (target_end > evicted_up_to) {
+            (void)::posix_fadvise(fd, static_cast<off_t>(evicted_up_to),
+                                  static_cast<off_t>(target_end - evicted_up_to),
+                                  POSIX_FADV_DONTNEED);
+            evicted_up_to = target_end;
+        }
+    }
+};
+
+void release_reader_eof(VerifyReadSlot*& held) noexcept {
+    if (held != nullptr) {
+        held->len = 0U;
+        held->full.release();
+        held = nullptr;
+    }
+}
+
+void run_overlapped_reader(OverlappedHashState& state) noexcept {
+    const SectionEntry& sec = *state.sec;
+    const uint64_t stored_end = sec.offset + sec.stored_size;
+    VerifyReadSlot* held = nullptr;
+    uint64_t evicted_up_to = sec.offset;
+
+    try {
+        uint64_t done = 0;
+        size_t slot_idx = 0;
+        while (done < sec.size && !state.stop.load()) {
+            VerifyReadSlot& slot = state.slots[slot_idx & 1U];
+            slot.empty.acquire();
+            held = &slot;
+            if (state.stop.load()) {
+                state.evict_range(evicted_up_to, stored_end);
+                release_reader_eof(held);
+                return;
+            }
+            const auto chunk =
+                static_cast<size_t>(std::min<uint64_t>(sec.size - done, kVerifyChunkBytes));
+            if (int err = 0;
+                !read_exact_pread(state.fd, slot.buf.data(), chunk, sec.offset + done, err)) {
+                const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
+                state.reader_err =
+                    std::format("failed reading section '{}' for SHA-256: {}", state.name, detail);
+                state.stop.store(true);
+                state.evict_range(evicted_up_to, stored_end);
+                release_reader_eof(held);
+                return;
+            }
+            done += chunk;
+            if (const uint64_t read_end = sec.offset + done;
+                read_end - evicted_up_to >= kVerifyEvictWindowBytes) {
+                state.evict_range(evicted_up_to, read_end);
+            }
+            slot.len = chunk;
+            held = nullptr;
+            slot.full.release();
+            ++slot_idx;
+        }
+        state.evict_range(evicted_up_to, stored_end);
+        if (!state.stop.load()) {
+            VerifyReadSlot& eof_slot = state.slots[slot_idx & 1U];
+            eof_slot.empty.acquire();
+            eof_slot.len = 0U;
+            eof_slot.full.release();
+        }
+    } catch (const std::bad_alloc&) {
+        state.fatal_err.store("worker out of memory");
+        state.stop.store(true);
+        state.evict_range(evicted_up_to, stored_end);
+        release_reader_eof(held);
+    } catch (const std::exception&) {
+        state.fatal_err.store("worker threw unexpected exception");
+        state.stop.store(true);
+        state.evict_range(evicted_up_to, stored_end);
+        release_reader_eof(held);
+    }
+}
+
+// Overlaps sequential pread I/O with SHA-256 hashing via a double-buffered slot ring.
+Result<bool> hash_section_overlapped(int fd, const SectionEntry& sec, Sha256Hasher& hasher) {
+    OverlappedHashState state;
+    state.fd = fd;
+    state.sec = &sec;
+    state.name = section_entry_name(sec);
+    state.slots[0].buf.resize(static_cast<size_t>(kVerifyChunkBytes));
+    state.slots[1].buf.resize(static_cast<size_t>(kVerifyChunkBytes));
+
+    Result<bool> hash_res = Result<bool>::success(true);
+    {
+        std::jthread reader(run_overlapped_reader, std::ref(state));
+        size_t c_idx = 0;
+        bool running = true;
+        while (running) {
+            VerifyReadSlot& slot = state.slots[c_idx & 1U];
+            slot.full.acquire();
+            const size_t n = slot.len;
+            if (n == 0U) {
+                slot.empty.release();
+                running = false;
+                continue;
+            }
+            Result<bool> upd = Result<bool>::success(true);
+            try {
+                upd = hasher.update(std::span<const std::byte>(slot.buf.data(), n));
+            } catch (...) {
+                state.stop.store(true);
+                slot.empty.release();
+                throw;
+            }
+            if (!upd.ok()) {
+                hash_res = std::move(upd);
+                state.stop.store(true);
+                running = false;
+            }
+            slot.empty.release();
+            ++c_idx;
+        }
+    }
+
+    if (const char* fatal = state.fatal_err.load(); fatal != nullptr) {
+        return Result<bool>::failure(fatal);
+    }
+    if (!state.reader_err.empty()) {
+        return Result<bool>::failure(std::move(state.reader_err));
+    }
+    return hash_res;
+}
+
 Result<bool> verify_section_sha256(int fd, const SectionEntry& sec, std::vector<std::byte>& buf) {
     auto hasher_res = Sha256Hasher::create();
     if (!hasher_res.ok()) {
@@ -87,35 +252,40 @@ Result<bool> verify_section_sha256(int fd, const SectionEntry& sec, std::vector<
     }
     Sha256Hasher& hasher = *hasher_res.value;
 
-    const auto need = static_cast<size_t>(std::min<uint64_t>(kVerifyChunkBytes, sec.size));
-    if (buf.size() < need) {
-        buf.resize(need);
-    }
-
-    auto drop_pages = [&]() noexcept {
-        (void)::posix_fadvise(fd, static_cast<off_t>(sec.offset),
-                              static_cast<off_t>(sec.stored_size), POSIX_FADV_DONTNEED);
-    };
-
     const std::string_view name = section_entry_name(sec);
-    uint64_t done = 0;
-    while (done < sec.size) {
-        const auto chunk = static_cast<size_t>(std::min<uint64_t>(sec.size - done, need));
-        int err = 0;
-        if (!read_exact_pread(fd, buf.data(), chunk, sec.offset + done, err)) {
-            drop_pages();
-            const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
-            return Result<bool>::failure(
-                std::format("failed reading section '{}' for SHA-256: {}", name, detail));
+    if (sec.size >= kVerifyOverlapThresholdBytes) {
+        if (auto r = hash_section_overlapped(fd, sec, hasher); !r.ok()) {
+            return r;
         }
-        if (auto u = hasher.update(std::span<const std::byte>(buf.data(), chunk)); !u.ok()) {
-            drop_pages();
-            return u;
+    } else {
+        const auto need = static_cast<size_t>(std::min<uint64_t>(kVerifyChunkBytes, sec.size));
+        if (buf.size() < need) {
+            buf.resize(need);
         }
-        done += chunk;
-    }
 
-    drop_pages();
+        auto drop_pages = [&]() noexcept {
+            (void)::posix_fadvise(fd, static_cast<off_t>(sec.offset),
+                                  static_cast<off_t>(sec.stored_size), POSIX_FADV_DONTNEED);
+        };
+
+        uint64_t done = 0;
+        while (done < sec.size) {
+            const auto chunk = static_cast<size_t>(std::min<uint64_t>(sec.size - done, need));
+            int err = 0;
+            if (!read_exact_pread(fd, buf.data(), chunk, sec.offset + done, err)) {
+                drop_pages();
+                const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
+                return Result<bool>::failure(
+                    std::format("failed reading section '{}' for SHA-256: {}", name, detail));
+            }
+            if (auto u = hasher.update(std::span<const std::byte>(buf.data(), chunk)); !u.ok()) {
+                drop_pages();
+                return u;
+            }
+            done += chunk;
+        }
+        drop_pages();
+    }
 
     auto digest_res = hasher.finalize();
     if (!digest_res.ok()) {
@@ -133,7 +303,9 @@ Result<bool> verify_section_sha256(int fd, const SectionEntry& sec, std::vector<
     return Result<bool>::success(true);
 }
 
-void verify_meta_section(int fd, const SectionEntry& meta_sec, std::vector<std::string>& errors) {
+void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
+                         std::span<const SectionEntry> active_sections,
+                         std::vector<std::string>& errors) {
     auto meta_text = read_section_text_fd(fd, meta_sec);
     if (!meta_text.ok()) {
         errors.push_back(std::move(meta_text.error));
@@ -145,9 +317,44 @@ void verify_meta_section(int fd, const SectionEntry& meta_sec, std::vector<std::
         return;
     }
     const auto sv_it = doc.find("schema_version");
-    uint64_t sv = 0;
-    if (sv_it == doc.end() || !parse_u64(*sv_it, sv) || sv != kMetaSchemaVersion) {
+    if (uint64_t sv = 0; sv_it == doc.end() || !parse_u64(*sv_it, sv) || sv != kMetaSchemaVersion) {
         errors.emplace_back("meta section schema_version must be 1");
+    }
+    if (const auto mid_it = doc.find("model_id"); mid_it == doc.end() || !mid_it->is_string() ||
+                                                  mid_it->get_ref<const std::string&>().empty()) {
+        errors.emplace_back("meta section model_id must be a non-empty string");
+    }
+    const std::string_view expected_arch = warp_arch_name(static_cast<WarpArchId>(arch_id));
+    if (const auto arch_it = doc.find("arch");
+        arch_it == doc.end() || !arch_it->is_string() ||
+        arch_it->get_ref<const std::string&>() != expected_arch) {
+        errors.push_back(
+            std::format("meta section arch does not match header arch '{}'", expected_arch));
+    }
+    const auto fp_it = doc.find("footprint");
+    if (fp_it == doc.end() || !fp_it->is_object()) {
+        errors.emplace_back("meta section footprint must be a JSON object");
+        return;
+    }
+    if (fp_it->size() != active_sections.size()) {
+        errors.push_back(
+            std::format("meta section footprint entry count ({}) does not match section count ({})",
+                        fp_it->size(), active_sections.size()));
+    }
+    for (const SectionEntry& sec : active_sections) {
+        const std::string sec_name(section_entry_name(sec));
+        const auto entry_it = fp_it->find(sec_name);
+        if (entry_it == fp_it->end()) {
+            errors.push_back(
+                std::format("meta section footprint is missing section '{}'", sec_name));
+            continue;
+        }
+        uint64_t recorded_size = 0;
+        if (!parse_u64(*entry_it, recorded_size) || recorded_size != sec.size) {
+            errors.push_back(std::format(
+                "meta section footprint size mismatch for section '{}' (expected {}, got {})",
+                sec_name, sec.size, entry_it->dump()));
+        }
     }
 }
 
@@ -170,12 +377,12 @@ void verify_tensor_index_section(int fd, const SectionEntry& index_sec,
     }
 }
 
-void verify_meta_and_index(int fd, std::span<const SectionEntry> active_sections,
+void verify_meta_and_index(int fd, uint32_t arch_id, std::span<const SectionEntry> active_sections,
                            VerifyReport& report) {
     for (const SectionEntry& sec : active_sections) {
         const std::string_view name = section_entry_name(sec);
         if (name == "meta") {
-            verify_meta_section(fd, sec, report.errors);
+            verify_meta_section(fd, sec, arch_id, active_sections, report.errors);
         } else if (name == "tensors.index") {
             verify_tensor_index_section(fd, sec, active_sections, report);
         }
@@ -220,59 +427,86 @@ void verify_padding_and_gaps(int fd, std::span<const SectionEntry> active_sectio
     }
 }
 
+struct VerifyPoolState {
+    int fd = -1;
+    std::span<const SectionEntry> active_sections;
+    std::span<const size_t> work_order;
+    std::vector<std::string> sec_errors;
+    std::vector<uint8_t> sec_verified;
+    std::atomic<size_t> next_work{0};
+    std::atomic<bool> failed{false};
+    std::atomic<const char*> fatal_err{nullptr};
+};
+
+void run_verify_section_worker(VerifyPoolState& state, bool own_fd,
+                               std::vector<std::byte>* external_buf) noexcept {
+    try {
+        const ScopedFd local_fd(own_fd ? open_worker_fd(state.fd) : -1);
+        const int worker_fd = (local_fd.get() >= 0) ? local_fd.get() : state.fd;
+        std::vector<std::byte> local_buf;
+        std::vector<std::byte>& buf = (external_buf != nullptr) ? *external_buf : local_buf;
+        while (!state.failed.load()) {
+            const size_t pos = state.next_work.fetch_add(1U);
+            if (pos >= state.work_order.size()) {
+                return;
+            }
+            const size_t idx = state.work_order[pos];
+            if (auto res = verify_section_sha256(worker_fd, state.active_sections[idx], buf);
+                res.ok()) {
+                state.sec_verified[idx] = 1U;
+            } else {
+                state.sec_errors[idx] = std::move(res.error);
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        state.fatal_err.store("worker out of memory");
+        state.failed.store(true);
+    } catch (const std::exception&) {
+        state.fatal_err.store("worker threw unexpected exception");
+        state.failed.store(true);
+    }
+}
+
 void verify_sections_sha256(int fd, std::span<const SectionEntry> active_sections,
                             size_t num_threads, std::vector<std::byte>& reuse_buf,
                             VerifyReport& report) {
     const size_t nsec = active_sections.size();
     std::vector<size_t> work_order(nsec);
     std::iota(work_order.begin(), work_order.end(), 0U);
-    std::ranges::sort(work_order, [&](size_t a, size_t b) {
+    std::ranges::sort(work_order, [active_sections](size_t a, size_t b) {
         return active_sections[a].size > active_sections[b].size;
     });
 
-    std::vector<std::string> sec_errors(nsec);
-    const size_t requested = (num_threads == 0U) ? default_worker_threads(8U) : num_threads;
+    VerifyPoolState state;
+    state.fd = fd;
+    state.active_sections = active_sections;
+    state.work_order = work_order;
+    state.sec_errors.resize(nsec);
+    state.sec_verified.assign(nsec, 0U);
+
+    const size_t requested = (num_threads == 0U) ? default_worker_threads(8U)
+                                                 : std::min<size_t>(num_threads, kMaxVerifyThreads);
     const size_t active_threads = std::min<size_t>(requested, std::max<size_t>(1U, nsec));
 
     if (active_threads <= 1U) {
-        for (size_t idx : work_order) {
-            if (auto res = verify_section_sha256(fd, active_sections[idx], reuse_buf); !res.ok()) {
-                sec_errors[idx] = std::move(res.error);
-            }
-        }
+        run_verify_section_worker(state, false, &reuse_buf);
     } else {
-        std::atomic<size_t> next_work{0};
-        auto run_worker = [&](std::vector<std::byte>& buf) {
-            for (;;) {
-                const size_t pos = next_work.fetch_add(1U);
-                if (pos >= nsec) {
-                    return;
-                }
-                const size_t idx = work_order[pos];
-                if (auto res = verify_section_sha256(fd, active_sections[idx], buf); !res.ok()) {
-                    sec_errors[idx] = std::move(res.error);
-                }
-            }
-        };
-
-        {
-            std::vector<std::jthread> pool;
-            pool.reserve(active_threads - 1U);
-            for (size_t t = 1; t < active_threads; ++t) {
-                pool.emplace_back([&] {
-                    std::vector<std::byte> local_buf;
-                    run_worker(local_buf);
-                });
-            }
-            run_worker(reuse_buf);
+        std::vector<std::jthread> pool;
+        pool.reserve(active_threads - 1U);
+        for (size_t t = 1; t < active_threads; ++t) {
+            pool.emplace_back(run_verify_section_worker, std::ref(state), true, nullptr);
         }
+        run_verify_section_worker(state, false, &reuse_buf);
     }
 
+    if (const char* fatal = state.fatal_err.load(); fatal != nullptr) {
+        report.errors.emplace_back(fatal);
+    }
     for (size_t i = 0; i < nsec; ++i) {
-        if (sec_errors[i].empty()) {
+        if (state.sec_verified[i] != 0U) {
             report.sections[i].sha256_verified = true;
-        } else {
-            report.errors.push_back(std::move(sec_errors[i]));
+        } else if (!state.sec_errors[i].empty()) {
+            report.errors.push_back(std::move(state.sec_errors[i]));
         }
     }
 }
@@ -343,7 +577,10 @@ VerifyReport verify_warp_file(const std::filesystem::path& path, const VerifyOpt
     report.path = path;
     report.quick = options.quick;
 
-    const int raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int raw_fd = -1;
+    do {
+        raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (raw_fd < 0 && errno == EINTR);
     if (raw_fd < 0) {
         report.errors.push_back("failed to open .warp file '" + path.string() +
                                 "': " + std::strerror(errno));
@@ -419,7 +656,7 @@ VerifyReport verify_warp_file(const std::filesystem::path& path, const VerifyOpt
         });
     }
 
-    verify_meta_and_index(fd.get(), active_sections, report);
+    verify_meta_and_index(fd.get(), block.file_header.arch_id, active_sections, report);
 
     if (!options.quick) {
         (void)::posix_fadvise(fd.get(), 0, 0, POSIX_FADV_SEQUENTIAL);

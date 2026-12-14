@@ -19,7 +19,7 @@ SMALL_VALUE_THRESHOLD = 10.0
 
 VALID_LEVELS = ("L1", "L2", "L3")
 VALID_DIRECTIONS = ("higher_is_better", "lower_is_better")
-REQUIRED_ROOT_KEYS = ("throttled", "gpu_slug", "cases")
+REQUIRED_ROOT_KEYS = ("build_type", "throttled", "gpu_slug", "cases")
 REQUIRED_CASE_KEYS = (
     "id",
     "level",
@@ -107,17 +107,23 @@ def validate_v1_structure(label: str, doc: dict[str, Any]) -> list[str]:
     if missing_root:
         return [f"{label}: missing required root key(s): {', '.join(missing_root)}"]
 
-    errors: list[str] = []
+    errors = [
+        f"{label}: '{key}' must be a string" for key in ("build_type", "gpu_slug") if not isinstance(doc[key], str)
+    ]
     if not isinstance(doc["throttled"], bool):
         errors.append(f"{label}: 'throttled' must be a boolean")
-    if not isinstance(doc["gpu_slug"], str):
-        errors.append(f"{label}: 'gpu_slug' must be a string")
     if not isinstance(doc["cases"], list):
         errors.append(f"{label}: 'cases' must be a list")
         return errors
 
+    seen_ids: set[str] = set()
     for idx, case in enumerate(doc["cases"]):
         errors.extend(_validate_case_structure(label, idx, case))
+        if isinstance(case, dict) and "id" in case and isinstance(case["id"], str):
+            case_id = case["id"]
+            if case_id in seen_ids:
+                errors.append(f"{label} cases[{idx}] ({case_id!r}): duplicate case id")
+            seen_ids.add(case_id)
     return errors
 
 
@@ -227,7 +233,9 @@ def check_performance(base: dict[str, Any], cur: dict[str, Any]) -> tuple[str, l
         regression = (
             (base_val - cur_val) / base_val if direction == "higher_is_better" else (cur_val - base_val) / base_val
         )
-    elif direction == "lower_is_better" and cur_val > base_val:
+    elif (direction == "lower_is_better" and cur_val > base_val) or (
+        direction == "higher_is_better" and cur_val < base_val
+    ):
         regression = math.inf
     else:
         regression = 0.0
@@ -351,6 +359,10 @@ def _evaluate_new_case(cur: dict[str, Any]) -> tuple[list[str], list[str]]:
 
 def _validate_run_metadata(baseline: dict[str, Any], current: dict[str, Any]) -> list[str]:
     violations: list[str] = []
+    if baseline["build_type"] != "Release":
+        violations.append(f"baseline build_type must be 'Release', got {baseline['build_type']!r}")
+    if current["build_type"] != "Release":
+        violations.append(f"current build_type must be 'Release', got {current['build_type']!r}")
     if baseline["throttled"]:
         violations.append("baseline run was throttled (throttled=true)")
     if current["throttled"]:

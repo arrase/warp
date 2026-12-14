@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <stdexcept>
@@ -57,7 +58,16 @@ TEST(BenchStatsTest, HandlesSingleSampleAndRejectsEmpty) {
     EXPECT_THROW((void)compute_stats({}), std::invalid_argument);
 }
 
+TEST(BenchStatsTest, RejectsNonFiniteSamples) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    EXPECT_THROW((void)compute_stats({1.0, nan, 3.0}), std::invalid_argument);
+    EXPECT_THROW((void)compute_stats({1.0, inf, 3.0}), std::invalid_argument);
+    EXPECT_THROW((void)compute_stats({1.0, -inf, 3.0}), std::invalid_argument);
+}
+
 TEST(GpuSlugTest, NormalizesTargetBlackwellAndVendorPrefixedNames) {
+    EXPECT_EQ(normalize_gpu_slug("NVIDIA GeForce RTX 5060 Ti", 8151.0), "rtx5060ti_8g");
     EXPECT_EQ(normalize_gpu_slug("NVIDIA GeForce RTX 5060 Ti", 16311.0), "rtx5060ti_16g");
     EXPECT_EQ(normalize_gpu_slug("NVIDIA GeForce RTX 5060 Ti", 15846.75), "rtx5060ti_16g");
     EXPECT_EQ(normalize_gpu_slug("NVIDIA GeForce RTX 5090", 32607.0), "rtx5090_32g");
@@ -65,6 +75,19 @@ TEST(GpuSlugTest, NormalizesTargetBlackwellAndVendorPrefixedNames) {
     EXPECT_EQ(normalize_gpu_slug("NVIDIA RTX PRO 4000", 24576.0), "rtxpro4000_24g");
     EXPECT_EQ(normalize_gpu_slug("NVIDIA Quadro RTX 6000", 24576.0), "rtx6000_24g");
     EXPECT_EQ(normalize_gpu_slug("NVIDIA Tesla H100", 81920.0), "h100_80g");
+}
+
+TEST(GpuSlugTest, RejectsNonFiniteOrOutOfRangeVram) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    EXPECT_THROW((void)normalize_gpu_slug("NVIDIA GeForce RTX 5060 Ti", inf),
+                 std::invalid_argument);
+    EXPECT_THROW((void)normalize_gpu_slug("NVIDIA GeForce RTX 5060 Ti", -inf),
+                 std::invalid_argument);
+    EXPECT_THROW((void)normalize_gpu_slug("NVIDIA GeForce RTX 5060 Ti", nan),
+                 std::invalid_argument);
+    EXPECT_THROW((void)normalize_gpu_slug("NVIDIA GeForce RTX 5060 Ti", 1e16),
+                 std::invalid_argument);
 }
 
 TEST(ThrottleMaskTest, MatchesExactHardwareAndThermalSlowdownBitsOnly) {
