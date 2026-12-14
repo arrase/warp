@@ -141,12 +141,20 @@ BenchResult make_sample_bench_result() {
     case_unthrottled.metric = "kernel_latency";
     case_unthrottled.unit = "ms";
     case_unthrottled.direction = "lower_is_better";
-    case_unthrottled.stats = BenchStats{1.2, 1.4, 1.5, 1.0, 0.2};
+    case_unthrottled.stats = BenchStats{.p50 = 1.2, .p95 = 1.4, .p99 = 1.5, .min = 1.0, .iqr = 0.2};
     case_unthrottled.vram_peak_mib = 128.0;
     case_unthrottled.pinned_ram_peak_mib = 0.0;
     case_unthrottled.rss_peak_mib = 64.0;
     case_unthrottled.telemetry = NvmlTelemetry{
-        2400U, 2600U, 7000U, 7001U, 25.5, 45.2, 42U, 46U, 0x04ULL,
+        .sm_clock_mhz_before = 2400U,
+        .sm_clock_mhz_after = 2600U,
+        .mem_clock_mhz_before = 7000U,
+        .mem_clock_mhz_after = 7001U,
+        .power_w_before = 25.5,
+        .power_w_after = 45.2,
+        .temp_c_before = 42U,
+        .temp_c_after = 46U,
+        .clocks_event_reasons = 0x04ULL,
     };
 
     BenchCase case_no_telemetry;
@@ -156,7 +164,8 @@ BenchResult make_sample_bench_result() {
     case_no_telemetry.metric = "throughput";
     case_no_telemetry.unit = "tok/s";
     case_no_telemetry.direction = "higher_is_better";
-    case_no_telemetry.stats = BenchStats{150.0, 155.0, 158.0, 145.0, 4.0};
+    case_no_telemetry.stats =
+        BenchStats{.p50 = 150.0, .p95 = 155.0, .p99 = 158.0, .min = 145.0, .iqr = 4.0};
     case_no_telemetry.vram_peak_mib = 2048.0;
     case_no_telemetry.pinned_ram_peak_mib = 0.0;
     case_no_telemetry.rss_peak_mib = 512.0;
@@ -256,7 +265,15 @@ TEST(JsonSchemaTest, SerializesExactV1CasesNullablesAndThrottleDerivation) {
     result.model_id = "gemma4:12b-it-qat";
     result.model_sha256 = "0123456789abcdef";
     result.cases[1].telemetry = NvmlTelemetry{
-        2000U, 1800U, 7000U, 7000U, 150.0, 140.0, 82U, 85U, 0x20ULL,
+        .sm_clock_mhz_before = 2000U,
+        .sm_clock_mhz_after = 1800U,
+        .mem_clock_mhz_before = 7000U,
+        .mem_clock_mhz_after = 7000U,
+        .power_w_before = 150.0,
+        .power_w_after = 140.0,
+        .temp_c_before = 82U,
+        .temp_c_after = 85U,
+        .clocks_event_reasons = 0x20ULL,
     };
 
     const auto j_throttled = nlohmann::json::parse(to_json(result));

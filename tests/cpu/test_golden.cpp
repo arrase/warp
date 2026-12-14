@@ -86,9 +86,9 @@ void write_safetensors_raw(const std::filesystem::path& p, uint64_t header_len,
 }
 
 TEST(SafetensorsDTypeTest, HelpersAndParsing) {
-    EXPECT_EQ(dtype_size(DType::F32), 4u);
-    EXPECT_EQ(dtype_size(DType::BF16), 2u);
-    EXPECT_EQ(dtype_size(DType::F16), 2u);
+    EXPECT_EQ(dtype_size(DType::F32), 4U);
+    EXPECT_EQ(dtype_size(DType::BF16), 2U);
+    EXPECT_EQ(dtype_size(DType::F16), 2U);
 
     EXPECT_EQ(dtype_name(DType::F32), "F32");
     EXPECT_EQ(dtype_name(DType::BF16), "BF16");
@@ -103,86 +103,86 @@ TEST(SafetensorsDTypeTest, HelpersAndParsing) {
 
 TEST(PortableFloatDecodeTest, Bf16NormalsSubnormalsZeroInfNaN) {
     // +0.0 and -0.0
-    const float pos_zero = bf16_to_f32(0x0000u);
-    EXPECT_EQ(pos_zero, 0.0f);
+    const float pos_zero = bf16_to_f32(0x0000U);
+    EXPECT_EQ(pos_zero, 0.0F);
     EXPECT_FALSE(std::signbit(pos_zero));
 
-    const float neg_zero = bf16_to_f32(0x8000u);
-    EXPECT_EQ(neg_zero, 0.0f);
+    const float neg_zero = bf16_to_f32(0x8000U);
+    EXPECT_EQ(neg_zero, 0.0F);
     EXPECT_TRUE(std::signbit(neg_zero));
 
     // Normals
-    EXPECT_FLOAT_EQ(bf16_to_f32(0x3F80u), 1.0f);
-    EXPECT_FLOAT_EQ(bf16_to_f32(0xBF80u), -1.0f);
-    EXPECT_FLOAT_EQ(bf16_to_f32(0xC020u), -2.5f);
-    EXPECT_DOUBLE_EQ(bf16_to_f64(0x3F00u), 0.5);
+    EXPECT_FLOAT_EQ(bf16_to_f32(0x3F80U), 1.0F);
+    EXPECT_FLOAT_EQ(bf16_to_f32(0xBF80U), -1.0F);
+    EXPECT_FLOAT_EQ(bf16_to_f32(0xC020U), -2.5F);
+    EXPECT_DOUBLE_EQ(bf16_to_f64(0x3F00U), 0.5);
     // Max finite BF16: (2 - 2^-7) * 2^127
-    EXPECT_EQ(std::bit_cast<uint32_t>(bf16_to_f32(0x7F7Fu)), 0x7F7F0000u);
+    EXPECT_EQ(std::bit_cast<uint32_t>(bf16_to_f32(0x7F7FU)), 0x7F7F0000U);
     // Min positive normal BF16: 2^-126
-    EXPECT_FLOAT_EQ(bf16_to_f32(0x0080u), std::ldexp(1.0f, -126));
+    EXPECT_FLOAT_EQ(bf16_to_f32(0x0080U), std::ldexp(1.0F, -126));
 
     // Subnormals: smallest positive 2^-133, largest subnormal 127 * 2^-133, negative
-    EXPECT_FLOAT_EQ(bf16_to_f32(0x0001u), std::ldexp(1.0f, -133));
-    EXPECT_FLOAT_EQ(bf16_to_f32(0x007Fu), std::ldexp(127.0f, -133));
-    EXPECT_FLOAT_EQ(bf16_to_f32(0x8001u), -std::ldexp(1.0f, -133));
+    EXPECT_FLOAT_EQ(bf16_to_f32(0x0001U), std::ldexp(1.0F, -133));
+    EXPECT_FLOAT_EQ(bf16_to_f32(0x007FU), std::ldexp(127.0F, -133));
+    EXPECT_FLOAT_EQ(bf16_to_f32(0x8001U), -std::ldexp(1.0F, -133));
 
     // +Inf and -Inf
-    const float pos_inf = bf16_to_f32(0x7F80u);
+    const float pos_inf = bf16_to_f32(0x7F80U);
     EXPECT_TRUE(std::isinf(pos_inf));
     EXPECT_FALSE(std::signbit(pos_inf));
 
-    const float neg_inf = bf16_to_f32(0xFF80u);
+    const float neg_inf = bf16_to_f32(0xFF80U);
     EXPECT_TRUE(std::isinf(neg_inf));
     EXPECT_TRUE(std::signbit(neg_inf));
 
     // Quiet and signaling NaN
-    EXPECT_TRUE(std::isnan(bf16_to_f32(0x7FC0u)));
-    EXPECT_TRUE(std::isnan(bf16_to_f32(0x7F81u)));
-    EXPECT_TRUE(std::isnan(bf16_to_f32(0xFFC1u)));
-    EXPECT_TRUE(std::isnan(bf16_to_f64(0x7FC0u)));
+    EXPECT_TRUE(std::isnan(bf16_to_f32(0x7FC0U)));
+    EXPECT_TRUE(std::isnan(bf16_to_f32(0x7F81U)));
+    EXPECT_TRUE(std::isnan(bf16_to_f32(0xFFC1U)));
+    EXPECT_TRUE(std::isnan(bf16_to_f64(0x7FC0U)));
 }
 
 TEST(PortableFloatDecodeTest, F16NormalsSubnormalsZeroInfNaN) {
     // +0.0 and -0.0
-    const float pos_zero = f16_to_f32(0x0000u);
-    EXPECT_EQ(pos_zero, 0.0f);
+    const float pos_zero = f16_to_f32(0x0000U);
+    EXPECT_EQ(pos_zero, 0.0F);
     EXPECT_FALSE(std::signbit(pos_zero));
 
-    const float neg_zero = f16_to_f32(0x8000u);
-    EXPECT_EQ(neg_zero, 0.0f);
+    const float neg_zero = f16_to_f32(0x8000U);
+    EXPECT_EQ(neg_zero, 0.0F);
     EXPECT_TRUE(std::signbit(neg_zero));
 
     // Normals
-    EXPECT_FLOAT_EQ(f16_to_f32(0x3C00u), 1.0f);
-    EXPECT_FLOAT_EQ(f16_to_f32(0xBC00u), -1.0f);
-    EXPECT_FLOAT_EQ(f16_to_f32(0xC000u), -2.0f);
-    EXPECT_DOUBLE_EQ(f16_to_f64(0x3800u), 0.5);
+    EXPECT_FLOAT_EQ(f16_to_f32(0x3C00U), 1.0F);
+    EXPECT_FLOAT_EQ(f16_to_f32(0xBC00U), -1.0F);
+    EXPECT_FLOAT_EQ(f16_to_f32(0xC000U), -2.0F);
+    EXPECT_DOUBLE_EQ(f16_to_f64(0x3800U), 0.5);
     // Max finite F16: 65504.0
-    EXPECT_FLOAT_EQ(f16_to_f32(0x7BFFu), 65504.0f);
+    EXPECT_FLOAT_EQ(f16_to_f32(0x7BFFU), 65504.0F);
     // Min positive normal F16: 2^-14
-    EXPECT_FLOAT_EQ(f16_to_f32(0x0400u), std::ldexp(1.0f, -14));
+    EXPECT_FLOAT_EQ(f16_to_f32(0x0400U), std::ldexp(1.0F, -14));
 
     // Subnormals: 2^-24, 2^-15 (0x0200), 1023 * 2^-24 (0x03FF), negative -2^-24 (0x8001)
-    EXPECT_FLOAT_EQ(f16_to_f32(0x0001u), std::ldexp(1.0f, -24));
-    EXPECT_FLOAT_EQ(f16_to_f32(0x0200u), std::ldexp(1.0f, -15));
-    EXPECT_FLOAT_EQ(f16_to_f32(0x03FFu), std::ldexp(1023.0f, -24));
-    EXPECT_FLOAT_EQ(f16_to_f32(0x8001u), -std::ldexp(1.0f, -24));
-    EXPECT_DOUBLE_EQ(f16_to_f64(0x03FFu), std::ldexp(1023.0, -24));
+    EXPECT_FLOAT_EQ(f16_to_f32(0x0001U), std::ldexp(1.0F, -24));
+    EXPECT_FLOAT_EQ(f16_to_f32(0x0200U), std::ldexp(1.0F, -15));
+    EXPECT_FLOAT_EQ(f16_to_f32(0x03FFU), std::ldexp(1023.0F, -24));
+    EXPECT_FLOAT_EQ(f16_to_f32(0x8001U), -std::ldexp(1.0F, -24));
+    EXPECT_DOUBLE_EQ(f16_to_f64(0x03FFU), std::ldexp(1023.0, -24));
 
     // +Inf and -Inf
-    const float pos_inf = f16_to_f32(0x7C00u);
+    const float pos_inf = f16_to_f32(0x7C00U);
     EXPECT_TRUE(std::isinf(pos_inf));
     EXPECT_FALSE(std::signbit(pos_inf));
 
-    const float neg_inf = f16_to_f32(0xFC00u);
+    const float neg_inf = f16_to_f32(0xFC00U);
     EXPECT_TRUE(std::isinf(neg_inf));
     EXPECT_TRUE(std::signbit(neg_inf));
 
     // Quiet and signaling NaN
-    EXPECT_TRUE(std::isnan(f16_to_f32(0x7E00u)));
-    EXPECT_TRUE(std::isnan(f16_to_f32(0x7C01u)));
-    EXPECT_TRUE(std::isnan(f16_to_f32(0xFE01u)));
-    EXPECT_TRUE(std::isnan(f16_to_f64(0x7E00u)));
+    EXPECT_TRUE(std::isnan(f16_to_f32(0x7E00U)));
+    EXPECT_TRUE(std::isnan(f16_to_f32(0x7C01U)));
+    EXPECT_TRUE(std::isnan(f16_to_f32(0xFE01U)));
+    EXPECT_TRUE(std::isnan(f16_to_f64(0x7E00U)));
 }
 
 TEST(Sha256Test, KnownVectors) {
@@ -205,8 +205,8 @@ TEST(GoldenPackageTest, LoadSyntheticFixtureAndVerifyAllDtypes) {
 
     EXPECT_EQ(pkg.repo_id(), "warpinfer/synthetic-layer");
     EXPECT_EQ(pkg.revision(), "v0.0-s1");
-    EXPECT_EQ(pkg.files_sha256().size(), 1u);
-    EXPECT_EQ(pkg.tensors().size(), 6u);
+    EXPECT_EQ(pkg.files_sha256().size(), 1U);
+    EXPECT_EQ(pkg.tensors().size(), 6U);
 
     const GoldenTensorEntry* norm = pkg.find_tensor("layer0.norm_weight");
     ASSERT_NE(norm, nullptr);
@@ -506,12 +506,12 @@ TEST(SafetensorsOpenTest, RejectsTruncatedAndInvalidHeaders) {
 
     // header_len == 0
     const auto zero_hdr = tmp.path / "zero_hdr.safetensors";
-    write_safetensors_raw(zero_hdr, 0u, "{}", {});
+    write_safetensors_raw(zero_hdr, 0U, "{}", {});
     EXPECT_FALSE(SafetensorsFile::open(zero_hdr).ok());
 
     // header_len > file_size - 8
     const auto oversized_hdr = tmp.path / "oversized_hdr.safetensors";
-    write_safetensors_raw(oversized_hdr, 1024u, "{}", {});
+    write_safetensors_raw(oversized_hdr, 1024U, "{}", {});
     EXPECT_FALSE(SafetensorsFile::open(oversized_hdr).ok());
 
     // header_len == UINT64_MAX (guards against 8 + header_len integer wraparound)
@@ -535,21 +535,21 @@ TEST(SafetensorsOpenTest, SkipsMetadataAndReadsValidTensor) {
         {"w", {{"dtype", "F32"}, {"shape", {2}}, {"data_offsets", {0, 8}}}},
     };
     const std::string header_str = header.dump();
-    const std::array<float, 2> payload{1.5f, -3.25f};
+    const std::array<float, 2> payload{1.5F, -3.25F};
     write_safetensors_raw(valid_path, header_str.size(), header_str,
                           std::as_bytes(std::span<const float>(payload)));
 
     const auto sf_res = SafetensorsFile::open(valid_path);
     ASSERT_TRUE(sf_res.ok()) << sf_res.error;
-    EXPECT_EQ(sf_res.value->tensors().size(), 1u);
+    EXPECT_EQ(sf_res.value->tensors().size(), 1U);
     EXPECT_EQ(sf_res.value->find("__metadata__"), nullptr);
     ASSERT_NE(sf_res.value->find("w"), nullptr);
 
     const auto vals = sf_res.value->read_f32("w");
     ASSERT_TRUE(vals.ok()) << vals.error;
-    ASSERT_EQ(vals.value->size(), 2u);
-    EXPECT_FLOAT_EQ((*vals.value)[0], 1.5f);
-    EXPECT_FLOAT_EQ((*vals.value)[1], -3.25f);
+    ASSERT_EQ(vals.value->size(), 2U);
+    EXPECT_FLOAT_EQ((*vals.value)[0], 1.5F);
+    EXPECT_FLOAT_EQ((*vals.value)[1], -3.25F);
 }
 
 TEST(SafetensorsOpenTest, RejectsInvalidOffsetsByteLengthAndShapeOverflow) {
@@ -631,7 +631,7 @@ TEST(SafetensorsOpenTest, MoveAssignTensorBytesAndMissingLookups) {
     const std::string valid_hdr =
         nlohmann::json({{"w", {{"dtype", "F32"}, {"shape", {2}}, {"data_offsets", {0, 8}}}}})
             .dump();
-    const std::array<float, 2> payload{1.0f, 2.0f};
+    const std::array<float, 2> payload{1.0F, 2.0F};
     write_safetensors_raw(valid_path, valid_hdr.size(), valid_hdr,
                           std::as_bytes(std::span<const float>(payload)));
 
@@ -639,12 +639,12 @@ TEST(SafetensorsOpenTest, MoveAssignTensorBytesAndMissingLookups) {
     ASSERT_TRUE(opened.ok()) << opened.error;
     SafetensorsFile moved;
     moved = std::move(*opened.value);
-    EXPECT_GT(moved.file_size(), 8u);
-    EXPECT_EQ(moved.data_section_offset(), 8u + valid_hdr.size());
+    EXPECT_GT(moved.file_size(), 8U);
+    EXPECT_EQ(moved.data_section_offset(), 8U + valid_hdr.size());
 
     const auto raw = moved.tensor_bytes("w");
     ASSERT_TRUE(raw.ok()) << raw.error;
-    EXPECT_EQ(raw.value->size(), 8u);
+    EXPECT_EQ(raw.value->size(), 8U);
     EXPECT_FALSE(moved.tensor_bytes("absent").ok());
     EXPECT_FALSE(moved.read_f32("absent").ok());
     EXPECT_FALSE(moved.read_f64("absent").ok());
@@ -702,7 +702,7 @@ TEST(GoldenPackageTest, RejectsInvalidTensorEntriesAndMissingLookups) {
     const std::string sf_hdr =
         nlohmann::json({{"w", {{"dtype", "F32"}, {"shape", {2}}, {"data_offsets", {0, 8}}}}})
             .dump();
-    const std::array<float, 2> payload{1.0f, 2.0f};
+    const std::array<float, 2> payload{1.0F, 2.0F};
     write_safetensors_raw(sf_path, sf_hdr.size(), sf_hdr,
                           std::as_bytes(std::span<const float>(payload)));
     const auto hash = sha256_file(sf_path);
