@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "repo_id": "warpinfer/synthetic-layer",
+  "revision": "v0.0-s1",
+  "files_sha256": {
+    "tensors.safetensors": "a158fd0843da3c135eb14926d6709a93234bd58337ff5675de92cf89ff45ca4b"
+  },
+  "tensors": [
+    {
+      "name": "layer0.hidden_bf16",
+      "file": "tensors.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        4,
+        16
+      ]
+    },
+    {
+      "name": "layer0.logits_bf16",
+      "file": "tensors.safetensors",
+      "dtype": "BF16",
+      "shape": [
+        4,
+        12
+      ]
+    },
+    {
+      "name": "layer0.logits_f16",
+      "file": "tensors.safetensors",
+      "dtype": "F16",
+      "shape": [
+        4,
+        12
+      ]
+    },
+    {
+      "name": "layer0.logits_f32",
+      "file": "tensors.safetensors",
+      "dtype": "F32",
+      "shape": [
+        4,
+        12
+      ]
+    },
+    {
+      "name": "layer0.norm_weight",
+      "file": "tensors.safetensors",
+      "dtype": "F32",
+      "shape": [
+        16
+      ]
+    },
+    {
+      "name": "layer0.proj_f16",
+      "file": "tensors.safetensors",
+      "dtype": "F16",
+      "shape": [
+        8,
+        16
+      ]
+    }
+  ]
+}

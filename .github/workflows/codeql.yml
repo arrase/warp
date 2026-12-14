@@ -1,0 +1,66 @@
+name: CodeQL
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # Required to upload SARIF results to GitHub Code Scanning.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: c-cpp
+            build-mode: manual
+          - language: python
+            build-mode: none
+          - language: actions
+            build-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup C++ and CUDA 13.1 dependencies
+        if: matrix.language == 'c-cpp'
+        uses: $/.github/actions/setup-cuda-deps
+
+      - name: Configure CMake before CodeQL tracing
+        if: matrix.language == 'c-cpp'
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          queries: security-and-quality
+
+      - name: Build C/C++ translation units (excluding nvcc)
+        if: matrix.language == 'c-cpp'
+        run: |
+          mapfile -t cxx_objs < <(
+            jq -r --arg prefix "$PWD/build/" \
+              '.[] | select(.file | test("\\.(c|cc|cpp|cxx)$")) | .output | ltrimstr($prefix)' \
+              build/compile_commands.json
+          )
+          ninja -C build "${cxx_objs[@]}"
+
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: /language:${{ matrix.language }}

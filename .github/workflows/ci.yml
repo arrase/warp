@@ -1,0 +1,210 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint & Format
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Check CUDA include guardrail
+        run: ./tools/check_cu_includes.sh
+
+      - name: ShellCheck
+        run: shellcheck tools/*.sh
+
+      - name: C++/CUDA format (clang-format)
+        run: |
+          find include src tests -type f \( -name '*.hpp' -o -name '*.cpp' -o -name '*.cu' -o -name '*.cuh' \) -print0 \
+            | xargs -0 uvx clang-format==23.1.5 --dry-run --Werror
+
+      - name: Python checks (tools/bench)
+        working-directory: tools/bench
+        run: |
+          uv sync --frozen
+          uv run ruff check .
+          uv run ruff format --check .
+          uv run mypy bench_diff.py tests
+
+      - name: Python checks (tools/golden)
+        working-directory: tools/golden
+        run: |
+          uv sync --frozen
+          uv run ruff check .
+          uv run ruff format --check .
+          uv run mypy src/warp_golden tests
+
+  python-tests:
+    name: Python Tests (${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Test tools/bench
+        working-directory: tools/bench
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          uv sync --frozen --python "$PYTHON_VERSION"
+          uv run pytest --cov --cov-report=xml:../../coverage-bench.xml --cov-report=term
+
+      - name: Test tools/golden
+        working-directory: tools/golden
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          uv sync --frozen --python "$PYTHON_VERSION"
+          uv run pytest --cov --cov-report=xml:../../coverage-golden.xml --cov-report=term
+
+      - name: Upload Python coverage
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-coverage
+          path: |
+            coverage-bench.xml
+            coverage-golden.xml
+
+  cpp:
+    name: C++20 / CUDA 13.1 Build, CPU Tests & clang-tidy
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Setup C++ and CUDA 13.1 dependencies
+        uses: $/.github/actions/setup-cuda-deps
+
+      - name: Configure and build (Release)
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+
+      - name: Verify static CUDA runtime linkage
+        run: |
+          if ldd build/warp-bench | grep -q 'libcudart'; then
+            echo "error: warp-bench must link libcudart_static.a, not libcudart.so" >&2
+            ldd build/warp-bench
+            exit 1
+          fi
+
+      - name: Verify forbidden compiler flags are rejected
+        run: |
+          if cmake -B build-bad-native -G Ninja -DCMAKE_CXX_FLAGS="-march=native" 2>/dev/null; then
+            echo "error: CMake accepted forbidden -march=native flag" >&2
+            exit 1
+          fi
+          if cmake -B build-bad-rdc -G Ninja -DCMAKE_CUDA_SEPARABLE_COMPILATION=ON 2>/dev/null; then
+            echo "error: CMake accepted forbidden CUDA separable compilation" >&2
+            exit 1
+          fi
+          rm -rf build-bad-native build-bad-rdc
+
+      - name: Run CPU tests
+        run: ctest --test-dir build -L cpu --output-on-failure
+
+      - name: Static analysis (clang-tidy)
+        run: |
+          mapfile -t cpp_files < <(find src -type f -name '*.cpp' | sort)
+          uvx clang-tidy==23.1.6 -p build "${cpp_files[@]}"
+
+  sonarcloud:
+    name: SonarQube Cloud
+    needs: python-tests
+    # Secrets are not exposed to pull requests from forks.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read # Required by SonarQube Cloud to decorate pull requests.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Setup C++ and CUDA 13.1 dependencies
+        uses: $/.github/actions/setup-cuda-deps
+
+      - name: Build with coverage and run CPU tests
+        run: |
+          cmake -B build-coverage -G Ninja -DCMAKE_BUILD_TYPE=Debug -DWARPINFER_ENABLE_COVERAGE=ON
+          cmake --build build-coverage
+          ctest --test-dir build-coverage -L cpu --output-on-failure
+
+      - name: Generate C++ coverage and compilation database
+        run: |
+          uvx gcovr==8.9 \
+            --root . \
+            --filter 'src/' \
+            --filter 'include/' \
+            --exclude '.*\.cu$' \
+            --exclude '.*\.cuh$' \
+            --merge-lines \
+            --exclude-throw-branches \
+            --exclude-unreachable-branches \
+            --sonarqube-metric line \
+            --sonarqube coverage-cpp.xml \
+            build-coverage
+          jq '[.[] | select((.file | endswith(".cu") | not) and (.file | endswith(".cuh") | not))]' \
+            build-coverage/compile_commands.json > build-coverage/compile_commands_cxx.json
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-coverage
+
+      - name: SonarQube Cloud Scan
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
