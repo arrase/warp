@@ -1,4 +1,6 @@
-<h1 align="center">Warp</h1>
+<p align="center">
+  <img src="assets/warp-logo.png" alt="Warp — Inference Engine" width="240" height="278">
+</p>
 
 <p align="center">
   <strong>Linux x86-64 multimodal inference engine targeting NVIDIA Blackwell (<code>sm_120</code>, CUDA 13.1).</strong>
