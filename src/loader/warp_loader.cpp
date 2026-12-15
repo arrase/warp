@@ -967,7 +967,7 @@ void run_post_read_registrar(PostReadPipelineState& state) noexcept {
             RegisterSlice slice{};
             {
                 std::unique_lock lock(state.queue_mu);
-                state.queue_cv.wait(lock, [&state]() {
+                state.queue_cv.wait(lock, [&state] {
                     return state.failed.load() || state.next_pending < state.pending.size() ||
                            state.readers_done;
                 });
@@ -1027,8 +1027,9 @@ Result<WarpReadStats> load_range_post_read_overlapped(const WarpFile& file, uint
     const uint64_t num_chunks = ((read_len - 1ULL) / kPostReadChunkBytes) + 1ULL;
     const size_t requested_threads =
         (opts.num_threads == 0U) ? default_stream_threads() : opts.num_threads;
-    const auto active_readers = static_cast<size_t>(
-        std::min<uint64_t>(std::min<size_t>(requested_threads, kMaxVramStreamThreads), num_chunks));
+    const size_t capped_threads = std::min<size_t>(requested_threads, kMaxVramStreamThreads);
+    const auto active_readers =
+        static_cast<size_t>(std::min<uint64_t>(static_cast<uint64_t>(capped_threads), num_chunks));
 
     PostReadPipelineState state;
     state.file = &file;
