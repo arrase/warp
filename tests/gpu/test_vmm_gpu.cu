@@ -1,10 +1,10 @@
 #include "vmm_test_helpers.cuh"
-#include "warpinfer.h"
-#include "warpinfer/host_memory.hpp"
-#include "warpinfer/nvml.hpp"
-#include "warpinfer/prober_core.hpp"
-#include "warpinfer/vmm.hpp"
-#include "warpinfer/vmm_arenas.hpp"
+#include "warp.h"
+#include "warp/host_memory.hpp"
+#include "warp/nvml.hpp"
+#include "warp/prober_core.hpp"
+#include "warp/vmm.hpp"
+#include "warp/vmm_arenas.hpp"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 using vmm_test::device_ptr_cast;
@@ -139,7 +139,7 @@ __global__ void vectorized_overread_128b_kernel(const uint8_t* src, uint8_t* dst
 // memcheck (--check-bulk-copy=yes) bounds-checks each individual `cp.async.bulk` instruction
 // against the single 2 MiB `cuMemMap` allocation containing its start address and does not
 // coalesce adjacent `cuMemMap` ranges inside the same `cuMemAddressReserve` (even between two
-// regular RW 2 MiB pages). Because all WarpInfer arenas/tensors/KV sub-blocks/scratch slices are
+// regular RW 2 MiB pages). Because all Warp arenas/tensors/KV sub-blocks/scratch slices are
 // >= 256 B aligned (dividing 2 MiB), production 128 B TMA tiles never straddle a 2 MiB boundary
 // in a single instruction — speculative TMA prefetch crosses page_end as an aligned 128 B tile
 // starting at page_end (or split 64 B + 64 B transfers).
@@ -431,7 +431,7 @@ TEST(VmmGpuTest, GranularityCapabilitiesAndAccessFlags) {
 
     StreamQuiescer quiescer(ops);
     ScopedStreamRegistration stream_reg(quiescer, stream.handle());
-    ASSERT_EQ(stream_reg.register_now(), WI_OK);
+    ASSERT_EQ(stream_reg.register_now(), WARP_OK);
 
     VirtualArenaConfig arena_cfg{};
     arena_cfg.virtual_bytes = 3ULL * kVmmPageBytes;
@@ -448,7 +448,7 @@ TEST(VmmGpuTest, GranularityCapabilitiesAndAccessFlags) {
     const auto expect_access = [&](size_t page_idx, VmmAccessProt expected) {
         VmmAccessProt actual = VmmAccessProt::None;
         ASSERT_EQ(ops.mem_get_access(ops.ctx, ops.device_index, arena.page_va(page_idx), &actual),
-                  WI_OK);
+                  WARP_OK);
         EXPECT_EQ(actual, expected) << "page_idx=" << page_idx;
     };
 
@@ -456,19 +456,19 @@ TEST(VmmGpuTest, GranularityCapabilitiesAndAccessFlags) {
         ASSERT_NO_FATAL_FAILURE(expect_access(i, VmmAccessProt::Read));
     }
 
-    ASSERT_EQ(arena.map_page(0U), WI_OK);
+    ASSERT_EQ(arena.map_page(0U), WARP_OK);
     ASSERT_NO_FATAL_FAILURE(expect_access(0U, VmmAccessProt::ReadWrite));
     ASSERT_NO_FATAL_FAILURE(expect_access(1U, VmmAccessProt::Read));
     ASSERT_NO_FATAL_FAILURE(expect_access(2U, VmmAccessProt::Read));
     ASSERT_NO_FATAL_FAILURE(expect_access(3U, VmmAccessProt::Read));
 
-    ASSERT_EQ(arena.map_page(2U), WI_OK);
+    ASSERT_EQ(arena.map_page(2U), WARP_OK);
     ASSERT_NO_FATAL_FAILURE(expect_access(0U, VmmAccessProt::ReadWrite));
     ASSERT_NO_FATAL_FAILURE(expect_access(1U, VmmAccessProt::Read));
     ASSERT_NO_FATAL_FAILURE(expect_access(2U, VmmAccessProt::ReadWrite));
     ASSERT_NO_FATAL_FAILURE(expect_access(3U, VmmAccessProt::Read));
 
-    ASSERT_EQ(arena.unmap_page(0U), WI_OK);
+    ASSERT_EQ(arena.unmap_page(0U), WARP_OK);
     ASSERT_NO_FATAL_FAILURE(expect_access(0U, VmmAccessProt::Read));
     ASSERT_NO_FATAL_FAILURE(expect_access(1U, VmmAccessProt::Read));
     ASSERT_NO_FATAL_FAILURE(expect_access(2U, VmmAccessProt::ReadWrite));
@@ -492,7 +492,7 @@ TEST(VmmGpuTest, ZeroPageFullRangeAndOverReadVectorizedAndTma) {
 
     StreamQuiescer quiescer(ops);
     ScopedStreamRegistration stream_reg(quiescer, stream.handle());
-    ASSERT_EQ(stream_reg.register_now(), WI_OK);
+    ASSERT_EQ(stream_reg.register_now(), WARP_OK);
 
     KvArenaConfig kv_cfg{};
     kv_cfg.va_capacity_bytes = 2ULL * kVmmPageBytes;
@@ -558,7 +558,7 @@ TEST(VmmGpuTest, ZeroPageFullRangeAndOverReadVectorizedAndTma) {
               cudaSuccess);
     ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
 
-    ASSERT_EQ(kv.release_block(kv_blocks.back()), WI_OK);
+    ASSERT_EQ(kv.release_block(kv_blocks.back()), WARP_OK);
     kv_blocks.pop_back();
     const auto reclaimed = kv.reclaim_empty_pages();
     ASSERT_TRUE(reclaimed.ok()) << reclaimed.error;
@@ -569,7 +569,7 @@ TEST(VmmGpuTest, ZeroPageFullRangeAndOverReadVectorizedAndTma) {
     VmmAccessProt slot1_prot = VmmAccessProt::None;
     ASSERT_EQ(
         ops.mem_get_access(ops.ctx, ops.device_index, kv.virtual_arena().page_va(1U), &slot1_prot),
-        WI_OK);
+        WARP_OK);
     EXPECT_EQ(slot1_prot, VmmAccessProt::Read);
 
     ASSERT_NO_FATAL_FAILURE(verify_overread_boundary("VA_KV page0 -> newly unmapped Zero-Page",
@@ -587,7 +587,7 @@ TEST(VmmGpuTest, ZeroPageFullRangeAndOverReadVectorizedAndTma) {
 
     VmmAccessProt kv_guard_prot = VmmAccessProt::None;
     ASSERT_EQ(ops.mem_get_access(ops.ctx, ops.device_index, kv.guard_page_va(), &kv_guard_prot),
-              WI_OK);
+              WARP_OK);
     EXPECT_EQ(kv_guard_prot, VmmAccessProt::Read);
 
     ASSERT_NO_FATAL_FAILURE(verify_overread_boundary("VA_KV last data page -> trailing guard page",
@@ -605,10 +605,10 @@ TEST(VmmGpuTest, ZeroPageFullRangeAndOverReadVectorizedAndTma) {
     VmmAccessProt internal_guard_prot = VmmAccessProt::None;
     ASSERT_EQ(ops.mem_get_access(ops.ctx, ops.device_index, scratch.virtual_arena().page_va(111U),
                                  &slab111_prot),
-              WI_OK);
+              WARP_OK);
     ASSERT_EQ(ops.mem_get_access(ops.ctx, ops.device_index, scratch.internal_guard_va(),
                                  &internal_guard_prot),
-              WI_OK);
+              WARP_OK);
     EXPECT_EQ(slab111_prot, VmmAccessProt::ReadWrite);
     EXPECT_EQ(internal_guard_prot, VmmAccessProt::Read);
 
@@ -639,7 +639,7 @@ TEST(VmmGpuTest, VirtualAddressStabilityBoundariesAndCudaGraphWithoutRecapture) 
 
     StreamQuiescer quiescer(ops);
     ScopedStreamRegistration stream_reg(quiescer, stream.handle());
-    ASSERT_EQ(stream_reg.register_now(), WI_OK);
+    ASSERT_EQ(stream_reg.register_now(), WARP_OK);
 
     KvArenaConfig kv_cfg{};
     kv_cfg.va_capacity_bytes = 4ULL * kMiB;
@@ -691,7 +691,7 @@ TEST(VmmGpuTest, VirtualAddressStabilityBoundariesAndCudaGraphWithoutRecapture) 
 
     // Stage scratch_B in EncoderRegion page 0 before Run #1 so LIFO stays ordered cleanly.
     const size_t encoder_page0_idx = scratch.slab_pages() + 1U;
-    ASSERT_EQ(scratch.map_encoder_range(0U, 1U), WI_OK);
+    ASSERT_EQ(scratch.map_encoder_range(0U, 1U), WARP_OK);
     const VmmPhysHandle scratch_b = scratch.virtual_arena().page_handle(encoder_page0_idx);
     ASSERT_NE(scratch_b, 0ULL);
     ASSERT_NE(scratch_b, scratch_a);
@@ -722,11 +722,11 @@ TEST(VmmGpuTest, VirtualAddressStabilityBoundariesAndCudaGraphWithoutRecapture) 
     const std::array<uint32_t, 2> host_block_table = {blocks[0], kv.guard_block_id()};
     ASSERT_EQ(kv.upload_block_table_async(bt_slice.value->va, host_block_table.size(),
                                           host_block_table, stream.handle()),
-              WI_OK);
+              WARP_OK);
     ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
 
     // Unmap VA_KV page 1 -> handle_B (0x22) moves to TOP of PhysicalPageReservoir LIFO.
-    ASSERT_EQ(kv.release_block(blocks.back()), WI_OK);
+    ASSERT_EQ(kv.release_block(blocks.back()), WARP_OK);
     blocks.pop_back();
     const auto reclaimed = kv.reclaim_empty_pages();
     ASSERT_TRUE(reclaimed.ok()) << reclaimed.error;
@@ -776,13 +776,13 @@ TEST(VmmGpuTest, VirtualAddressStabilityBoundariesAndCudaGraphWithoutRecapture) 
     EXPECT_EQ(report1.scratch_before_last, 0x33U);
 
     // Remap VA_KV page 0: pops handle_B (0x22) BEFORE releasing handle_A (0x12).
-    ASSERT_EQ(kv.replace_mapped_page(0U), WI_OK);
+    ASSERT_EQ(kv.replace_mapped_page(0U), WARP_OK);
     EXPECT_EQ(kv.base_va(), kv_base);
     EXPECT_EQ(kv.virtual_arena().page_handle(0U), handle_b);
 
     // Unmap EncoderRegion page 0 (pushes scratch_B onto LIFO) and swap VA_Scratch slab page 0.
-    ASSERT_EQ(scratch.unmap_encoder_range(0U, 1U), WI_OK);
-    ASSERT_EQ(scratch.replace_slab_page(0U), WI_OK);
+    ASSERT_EQ(scratch.unmap_encoder_range(0U, 1U), WARP_OK);
+    ASSERT_EQ(scratch.replace_slab_page(0U), WARP_OK);
     EXPECT_EQ(scratch.slab_base_va(), scratch_base);
     EXPECT_EQ(scratch.virtual_arena().page_handle(0U), scratch_b);
 
@@ -813,7 +813,7 @@ TEST(VmmGpuTest, VirtualAddressStabilityBoundariesAndCudaGraphWithoutRecapture) 
     EXPECT_EQ(report2.scratch_before_last, 0x44U);
 
     // Pop scratch_A back into EncoderRegion page 0 and confirm it was untouched by Run #2.
-    ASSERT_EQ(scratch.map_encoder_range(0U, 1U), WI_OK);
+    ASSERT_EQ(scratch.map_encoder_range(0U, 1U), WARP_OK);
     ASSERT_EQ(scratch.virtual_arena().page_handle(encoder_page0_idx), scratch_a);
     uint8_t scratch_a_first = 0xFFU;
     uint8_t scratch_a_last = 0xFFU;
@@ -849,15 +849,15 @@ TEST(VmmGpuTest, VirtualAddressStabilityBoundariesAndCudaGraphWithoutRecapture) 
 }
 
 TEST(VmmGpuTest, ZeroLeakCyclesAndTenThousandKvRandomCycles) {
-    wi_prober_options_t probe_opts{};
-    probe_opts.struct_size = static_cast<uint32_t>(sizeof(wi_prober_options_t));
+    warp_prober_options_t probe_opts{};
+    probe_opts.struct_size = static_cast<uint32_t>(sizeof(warp_prober_options_t));
     probe_opts.device_index = 0;
     probe_opts.desktop_reserve_bytes = 0ULL;
-    probe_opts.flags = WI_PROBER_FLAG_SKIP_BENCHMARKS;
+    probe_opts.flags = WARP_PROBER_FLAG_SKIP_BENCHMARKS;
 
-    wi_prober_result_t probe_res{};
-    probe_res.struct_size = static_cast<uint32_t>(sizeof(wi_prober_result_t));
-    ASSERT_EQ(wi_prober_run(&probe_opts, &probe_res), WI_OK);
+    warp_prober_result_t probe_res{};
+    probe_res.struct_size = static_cast<uint32_t>(sizeof(warp_prober_result_t));
+    ASSERT_EQ(warp_prober_run(&probe_opts, &probe_res), WARP_OK);
 
     TierBudgetInput budget_in{};
     budget_in.vram_total_bytes = probe_res.vram_total_bytes;
@@ -887,7 +887,7 @@ TEST(VmmGpuTest, ZeroLeakCyclesAndTenThousandKvRandomCycles) {
 
     StreamQuiescer quiescer(ops);
     ScopedStreamRegistration stream_reg(quiescer, stream.handle());
-    ASSERT_EQ(stream_reg.register_now(), WI_OK);
+    ASSERT_EQ(stream_reg.register_now(), WARP_OK);
 
     const NvmlSession& nvml = NvmlSession::shared();
     NvmlDevice* const nvml_dev =
@@ -900,16 +900,16 @@ TEST(VmmGpuTest, ZeroLeakCyclesAndTenThousandKvRandomCycles) {
         warm_va_cfg.trailing_guard_pages = 1U;
         auto warm_va = VirtualArena::create(*reservoir, quiescer, warm_va_cfg);
         ASSERT_TRUE(warm_va.ok()) << warm_va.error;
-        ASSERT_EQ(warm_va.value->map_range(0U, 4U), WI_OK);
-        ASSERT_EQ(warm_va.value->unmap_range(0U, 4U), WI_OK);
+        ASSERT_EQ(warm_va.value->map_range(0U, 4U), WARP_OK);
+        ASSERT_EQ(warm_va.value->unmap_range(0U, 4U), WARP_OK);
     }
     {
         auto warm_scratch = ScratchArena::create(*reservoir, quiescer, ScratchArenaConfig{});
         ASSERT_TRUE(warm_scratch.ok()) << warm_scratch.error;
-        ASSERT_EQ(warm_scratch.value->map_encoder_range(0U, 8U), WI_OK);
-        ASSERT_EQ(warm_scratch.value->unmap_encoder_range(0U, 8U), WI_OK);
+        ASSERT_EQ(warm_scratch.value->map_encoder_range(0U, 8U), WARP_OK);
+        ASSERT_EQ(warm_scratch.value->unmap_encoder_range(0U, 8U), WARP_OK);
     }
-    ASSERT_EQ(reservoir->trim_free_pool(0U), WI_OK);
+    ASSERT_EQ(reservoir->trim_free_pool(0U), WARP_OK);
     ASSERT_EQ(reservoir->in_use_pages(), 0U);
     ASSERT_EQ(reservoir->free_pool_pages(), 0U);
     ASSERT_EQ(reservoir->created_pages(), 0U);
@@ -929,9 +929,9 @@ TEST(VmmGpuTest, ZeroLeakCyclesAndTenThousandKvRandomCycles) {
             auto va_out = VirtualArena::create(*reservoir, quiescer, va_cfg);
             ASSERT_TRUE(va_out.ok()) << va_out.error;
             VirtualArena arena = std::move(*va_out.value);
-            ASSERT_EQ(arena.map_range(0U, 4U), WI_OK);
+            ASSERT_EQ(arena.map_range(0U, 4U), WARP_OK);
             EXPECT_EQ(arena.mapped_pages(), 4U);
-            ASSERT_EQ(arena.unmap_range(0U, 4U), WI_OK);
+            ASSERT_EQ(arena.unmap_range(0U, 4U), WARP_OK);
             EXPECT_EQ(arena.mapped_pages(), 0U);
         }
         EXPECT_EQ(reservoir->in_use_pages(), 0U);
@@ -946,11 +946,11 @@ TEST(VmmGpuTest, ZeroLeakCyclesAndTenThousandKvRandomCycles) {
             EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
             EXPECT_EQ(reservoir->in_use_pages(), 112U);
 
-            ASSERT_EQ(scratch.map_encoder_range(0U, 8U), WI_OK);
+            ASSERT_EQ(scratch.map_encoder_range(0U, 8U), WARP_OK);
             EXPECT_EQ(scratch.encoder_mapped_pages(), 8U);
             EXPECT_EQ(reservoir->in_use_pages(), 120U);
 
-            ASSERT_EQ(scratch.unmap_encoder_range(0U, 8U), WI_OK);
+            ASSERT_EQ(scratch.unmap_encoder_range(0U, 8U), WARP_OK);
             EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
             EXPECT_EQ(reservoir->in_use_pages(), 112U);
         }
@@ -988,7 +988,7 @@ TEST(VmmGpuTest, ZeroLeakCyclesAndTenThousandKvRandomCycles) {
             auto& live = live_blocks[idx];
             for (const LiveBlock& entry : live) {
                 for (uint32_t r = 0U; r < entry.refs; ++r) {
-                    ASSERT_EQ(arena.release_block(entry.id), WI_OK);
+                    ASSERT_EQ(arena.release_block(entry.id), WARP_OK);
                 }
             }
             live.clear();
@@ -1017,19 +1017,19 @@ TEST(VmmGpuTest, ZeroLeakCyclesAndTenThousandKvRandomCycles) {
                     EXPECT_EQ(arena.ref_count(*blk.value), 1U);
                     max_mapped_observed = std::max(max_mapped_observed, arena.mapped_pages());
                 } else {
-                    ASSERT_EQ(blk.status, WI_REFUSED_CAPACITY) << blk.error;
+                    ASSERT_EQ(blk.status, WARP_REFUSED_CAPACITY) << blk.error;
                     EXPECT_EQ(arena.mapped_pages(), arena.max_pages());
                 }
             } else if (do_retain && !live.empty()) {
                 const size_t pos = static_cast<size_t>(rng() % live.size());
-                ASSERT_EQ(arena.retain_block(live[pos].id), WI_OK);
+                ASSERT_EQ(arena.retain_block(live[pos].id), WARP_OK);
                 ++live[pos].refs;
                 EXPECT_EQ(arena.ref_count(live[pos].id), live[pos].refs);
             } else if (!live.empty()) {
                 const size_t pos = (!growing && ((rng() & 1ULL) != 0ULL))
                                        ? (live.size() - 1U)
                                        : static_cast<size_t>(rng() % live.size());
-                ASSERT_EQ(arena.release_block(live[pos].id), WI_OK);
+                ASSERT_EQ(arena.release_block(live[pos].id), WARP_OK);
                 --live[pos].refs;
                 EXPECT_EQ(arena.ref_count(live[pos].id), live[pos].refs);
                 if (live[pos].refs == 0U) {
@@ -1062,7 +1062,7 @@ TEST(VmmGpuTest, ZeroLeakCyclesAndTenThousandKvRandomCycles) {
     EXPECT_EQ(reservoir->in_use_pages(), 0U);
     EXPECT_EQ(reservoir->free_pool_pages(), reservoir->created_pages());
 
-    ASSERT_EQ(reservoir->trim_free_pool(0U), WI_OK);
+    ASSERT_EQ(reservoir->trim_free_pool(0U), WARP_OK);
     EXPECT_EQ(reservoir->free_pool_pages(), 0U);
     EXPECT_EQ(reservoir->created_pages(), 0U);
 
@@ -1083,4 +1083,4 @@ TEST(VmmGpuTest, ZeroLeakCyclesAndTenThousandKvRandomCycles) {
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

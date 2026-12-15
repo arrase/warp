@@ -1,12 +1,12 @@
-#include "warpinfer.h"
-#include "warpinfer/cpu_isa.hpp"
-#include "warpinfer/cpu_topology.hpp"
-#include "warpinfer/cuda_driver_loader.hpp"
-#include "warpinfer/host_memory.hpp"
-#include "warpinfer/nvml.hpp"
-#include "warpinfer/pinned_host_memory.hpp"
-#include "warpinfer/platform.hpp"
-#include "warpinfer/prober_core.hpp"
+#include "warp.h"
+#include "warp/cpu_isa.hpp"
+#include "warp/cpu_topology.hpp"
+#include "warp/cuda_driver_loader.hpp"
+#include "warp/host_memory.hpp"
+#include "warp/nvml.hpp"
+#include "warp/pinned_host_memory.hpp"
+#include "warp/platform.hpp"
+#include "warp/prober_core.hpp"
 
 #include <cuda_runtime.h>
 
@@ -29,14 +29,14 @@
 
 namespace {
 
-static_assert(sizeof(wi_prober_options_t) == 24U);
-static_assert(alignof(wi_prober_options_t) == 8U);
-static_assert(std::is_standard_layout_v<wi_prober_options_t> &&
-              std::is_trivially_copyable_v<wi_prober_options_t>);
-static_assert(sizeof(wi_prober_result_t) == 1992U);
-static_assert(alignof(wi_prober_result_t) == 8U);
-static_assert(std::is_standard_layout_v<wi_prober_result_t> &&
-              std::is_trivially_copyable_v<wi_prober_result_t>);
+static_assert(sizeof(warp_prober_options_t) == 24U);
+static_assert(alignof(warp_prober_options_t) == 8U);
+static_assert(std::is_standard_layout_v<warp_prober_options_t> &&
+              std::is_trivially_copyable_v<warp_prober_options_t>);
+static_assert(sizeof(warp_prober_result_t) == 1992U);
+static_assert(alignof(warp_prober_result_t) == 8U);
+static_assert(std::is_standard_layout_v<warp_prober_result_t> &&
+              std::is_trivially_copyable_v<warp_prober_result_t>);
 
 constexpr size_t kPcieBenchBytes = 16ULL * 1024ULL * 1024ULL;
 constexpr unsigned int kGddr7BlockThreads = 256U;
@@ -74,7 +74,7 @@ struct MmaClockSample {
 };
 
 struct TensorBurstMeasurement {
-    warpinfer::TensorBurstSample sample{};
+    warp::TensorBurstSample sample{};
     uint32_t sustained_sm_clock_mhz = 0U;
 };
 
@@ -98,34 +98,34 @@ template <size_t N> void copy_cstr(char (&dst)[N], std::string_view src) noexcep
     dst[len] = '\0';
 }
 
-[[nodiscard]] constexpr double tier_nominal_gib(wi_gpu_tier_t tier) noexcept {
+[[nodiscard]] constexpr double tier_nominal_gib(warp_gpu_tier_t tier) noexcept {
     switch (tier) {
-    case WI_TIER_16G:
+    case WARP_TIER_16G:
         return 16.0;
-    case WI_TIER_24G:
+    case WARP_TIER_24G:
         return 24.0;
-    case WI_TIER_32G:
+    case WARP_TIER_32G:
         return 32.0;
-    case WI_TIER_48G:
+    case WARP_TIER_48G:
         return 48.0;
-    case WI_TIER_96G:
+    case WARP_TIER_96G:
         return 96.0;
-    case WI_TIER_UNKNOWN:
+    case WARP_TIER_UNKNOWN:
         break;
     }
     return 0.0;
 }
 
-wi_cpu_isa_t to_wi_cpu_isa(warpinfer::CpuIsa isa) noexcept {
+warp_cpu_isa_t to_warp_cpu_isa(warp::CpuIsa isa) noexcept {
     switch (isa) {
-    case warpinfer::CpuIsa::SSE2:
-        return WI_CPU_ISA_SSE2;
-    case warpinfer::CpuIsa::AVX2:
-        return WI_CPU_ISA_AVX2;
-    case warpinfer::CpuIsa::AVX2_VNNI:
-        return WI_CPU_ISA_AVX2_VNNI;
+    case warp::CpuIsa::SSE2:
+        return WARP_CPU_ISA_SSE2;
+    case warp::CpuIsa::AVX2:
+        return WARP_CPU_ISA_AVX2;
+    case warp::CpuIsa::AVX2_VNNI:
+        return WARP_CPU_ISA_AVX2_VNNI;
     }
-    return WI_CPU_ISA_SSE2;
+    return WARP_CPU_ISA_SSE2;
 }
 
 struct DriverNameFns {
@@ -136,13 +136,13 @@ struct DriverNameFns {
     CuDeviceGetNameFn device_get_name = nullptr;
 
     DriverNameFns() noexcept {
-        (void)warpinfer::resolve_cuda_driver_fn("cuDeviceGet", device_get);
-        (void)warpinfer::resolve_cuda_driver_fn("cuDeviceGetName", device_get_name);
+        (void)warp::resolve_cuda_driver_fn("cuDeviceGet", device_get);
+        (void)warp::resolve_cuda_driver_fn("cuDeviceGetName", device_get_name);
     }
 };
 
 [[nodiscard]] bool query_gpu_name(int device_index,
-                                  std::array<char, WI_PROBER_NAME_BUF_SIZE>& out_name) noexcept {
+                                  std::array<char, WARP_PROBER_NAME_BUF_SIZE>& out_name) noexcept {
     static const DriverNameFns fns;
     if (fns.device_get != nullptr && fns.device_get_name != nullptr) {
         int cu_dev = 0;
@@ -337,31 +337,31 @@ __global__ void __launch_bounds__(128, 8)
 }
 
 template <size_t Passes>
-[[nodiscard]] wi_status_t compute_event_median_ms(const ScopedCudaEvent* events,
-                                                  double& out_median_ms) noexcept {
+[[nodiscard]] warp_status_t compute_event_median_ms(const ScopedCudaEvent* events,
+                                                    double& out_median_ms) noexcept {
     std::array<float, Passes> times_ms{};
     for (size_t k = 0; k < Passes; ++k) {
         if (cudaEventElapsedTime(&times_ms[k], events[k].get(), events[k + 1U].get()) !=
             cudaSuccess) {
-            return WI_ERR_CUDA;
+            return WARP_ERR_CUDA;
         }
     }
     std::sort(times_ms.begin(), times_ms.end());
     out_median_ms = static_cast<double>(times_ms[Passes / 2U]);
-    return WI_OK;
+    return WARP_OK;
 }
 
 template <size_t Passes>
-[[nodiscard]] wi_status_t compute_event_median_bw(const ScopedCudaEvent* events,
-                                                  double transfer_bytes,
-                                                  double& out_bw_gbs) noexcept {
+[[nodiscard]] warp_status_t compute_event_median_bw(const ScopedCudaEvent* events,
+                                                    double transfer_bytes,
+                                                    double& out_bw_gbs) noexcept {
     double median_ms = 0.0;
-    if (const wi_status_t status = compute_event_median_ms<Passes>(events, median_ms);
-        status != WI_OK) {
+    if (const warp_status_t status = compute_event_median_ms<Passes>(events, median_ms);
+        status != WARP_OK) {
         return status;
     }
     out_bw_gbs = (median_ms > 0.0) ? (transfer_bytes / (median_ms * 1e-3) / 1e9) : 0.0;
-    return WI_OK;
+    return WARP_OK;
 }
 
 [[nodiscard]] uint32_t
@@ -389,39 +389,39 @@ median_sm_clock_mhz(const std::array<MmaClockSample, kMmaTotalTimedPasses>& samp
 }
 
 template <MmaKind Kind>
-[[nodiscard]] wi_status_t enqueue_mma_burst(uint32_t grid, int iters, uint32_t seed,
-                                            MmaClockSample* dev_samples, cudaStream_t stream,
-                                            const ScopedCudaEvent* events) noexcept {
+[[nodiscard]] warp_status_t enqueue_mma_burst(uint32_t grid, int iters, uint32_t seed,
+                                              MmaClockSample* dev_samples, cudaStream_t stream,
+                                              const ScopedCudaEvent* events) noexcept {
     mma_burst_kernel<Kind><<<grid, kMmaBlockThreads, 0, stream>>>(iters, seed, nullptr);
     if (cudaGetLastError() != cudaSuccess ||
         cudaEventRecord(events[0].get(), stream) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     for (size_t k = 0; k < kMmaTimedPasses; ++k) {
         mma_burst_kernel<Kind><<<grid, kMmaBlockThreads, 0, stream>>>(iters, seed, dev_samples + k);
         if (cudaGetLastError() != cudaSuccess ||
             cudaEventRecord(events[k + 1U].get(), stream) != cudaSuccess) {
-            return WI_ERR_CUDA;
+            return WARP_ERR_CUDA;
         }
     }
-    return WI_OK;
+    return WARP_OK;
 }
 
-[[nodiscard]] wi_status_t
+[[nodiscard]] warp_status_t
 measure_gddr7_bw(ScopedDeviceBuffer& dev_src, uint64_t gddr7_bytes, uint32_t sm_count,
                  cudaStream_t stream, const std::array<ScopedCudaEvent, kBenchEventCount>& events,
                  double& out_bw_gbs) noexcept {
     if (gddr7_bytes == 0ULL) {
         out_bw_gbs = 0.0;
-        return WI_OK;
+        return WARP_OK;
     }
 
     const auto alloc_bytes = static_cast<size_t>(gddr7_bytes);
     if (dev_src.allocate(alloc_bytes) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     if (cudaMemsetAsync(dev_src.get(), 0x5A, alloc_bytes, stream) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
 
     static_assert(sizeof(uint4) == 16U && alignof(uint4) == 16U);
@@ -444,50 +444,50 @@ measure_gddr7_bw(ScopedDeviceBuffer& dev_src, uint64_t gddr7_bytes, uint32_t sm_
     for (size_t i = 0; i < kGddr7WarmupPasses; ++i) {
         gddr7_read_u128_kernel<<<grid, kGddr7BlockThreads, 0, stream>>>(src_u128, count);
         if (cudaGetLastError() != cudaSuccess) {
-            return WI_ERR_CUDA;
+            return WARP_ERR_CUDA;
         }
     }
 
     if (cudaEventRecord(events[0].get(), stream) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     for (size_t k = 0; k < kGddr7TimedPasses; ++k) {
         gddr7_read_u128_kernel<<<grid, kGddr7BlockThreads, 0, stream>>>(src_u128, count);
         if (cudaGetLastError() != cudaSuccess ||
             cudaEventRecord(events[k + 1U].get(), stream) != cudaSuccess) {
-            return WI_ERR_CUDA;
+            return WARP_ERR_CUDA;
         }
     }
     if (cudaEventSynchronize(events[kGddr7TimedPasses].get()) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
 
     return compute_event_median_bw<kGddr7TimedPasses>(events.data(),
                                                       static_cast<double>(gddr7_bytes), out_bw_gbs);
 }
 
-[[nodiscard]] wi_status_t
+[[nodiscard]] warp_status_t
 measure_tensor_bursts(uint32_t sm_count, cudaStream_t stream,
                       const std::array<ScopedCudaEvent, kBenchEventCount>& events,
                       TensorBurstMeasurement& out) noexcept {
     ScopedDeviceBuffer dev_samples_buf;
     if (dev_samples_buf.allocate(sizeof(MmaClockSample) * kMmaTotalTimedPasses) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     StreamSyncOnUnwind sync_before_free(stream);
 
     auto* const dev_samples = static_cast<MmaClockSample*>(dev_samples_buf.get());
     const uint32_t grid = sm_count * kMmaBlocksPerSm;
 
-    if (const wi_status_t status = enqueue_mma_burst<MmaKind::Int8>(
+    if (const warp_status_t status = enqueue_mma_burst<MmaKind::Int8>(
             grid, kMmaInt8Iters, kMmaInt8Seed, dev_samples, stream, events.data());
-        status != WI_OK) {
+        status != WARP_OK) {
         return status;
     }
-    if (const wi_status_t status = enqueue_mma_burst<MmaKind::Bf16>(
+    if (const warp_status_t status = enqueue_mma_burst<MmaKind::Bf16>(
             grid, kMmaBf16Iters, kMmaBf16Seed, dev_samples + kMmaTimedPasses, stream,
             events.data() + kMmaEventsPerKind);
-        status != WI_OK) {
+        status != WARP_OK) {
         return status;
     }
 
@@ -495,19 +495,20 @@ measure_tensor_bursts(uint32_t sm_count, cudaStream_t stream,
     if (cudaMemcpyAsync(host_samples.data(), dev_samples, sizeof(host_samples),
                         cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
         cudaStreamSynchronize(stream) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     sync_before_free.dismiss();
 
     double int8_ms = 0.0;
     double bf16_ms = 0.0;
-    if (const wi_status_t status = compute_event_median_ms<kMmaTimedPasses>(events.data(), int8_ms);
-        status != WI_OK) {
+    if (const warp_status_t status =
+            compute_event_median_ms<kMmaTimedPasses>(events.data(), int8_ms);
+        status != WARP_OK) {
         return status;
     }
-    if (const wi_status_t status =
+    if (const warp_status_t status =
             compute_event_median_ms<kMmaTimedPasses>(events.data() + kMmaEventsPerKind, bf16_ms);
-        status != WI_OK) {
+        status != WARP_OK) {
         return status;
     }
 
@@ -520,76 +521,76 @@ measure_tensor_bursts(uint32_t sm_count, cudaStream_t stream,
     out.sample.int8_ns = int8_ms * 1e6;
     out.sample.bf16_ns = bf16_ms * 1e6;
     out.sustained_sm_clock_mhz = median_sm_clock_mhz(host_samples);
-    return WI_OK;
+    return WARP_OK;
 }
 
-[[nodiscard]] wi_status_t
+[[nodiscard]] warp_status_t
 measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream,
                 const std::array<ScopedCudaEvent, kBenchEventCount>& events, double& out_h2d_gbs,
                 double& out_d2h_gbs) noexcept {
     if (cudaMemcpyAsync(dev_ptr, host_ptr, bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
         cudaEventRecord(events[0].get(), stream) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     for (size_t k = 0; k < kPcieTimedPasses; ++k) {
         if (cudaMemcpyAsync(dev_ptr, host_ptr, bytes, cudaMemcpyHostToDevice, stream) !=
                 cudaSuccess ||
             cudaEventRecord(events[k + 1U].get(), stream) != cudaSuccess) {
-            return WI_ERR_CUDA;
+            return WARP_ERR_CUDA;
         }
     }
 
     if (cudaMemcpyAsync(host_ptr, dev_ptr, bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
         cudaEventRecord(events[kPcieEventsPerDir].get(), stream) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     for (size_t k = 0; k < kPcieTimedPasses; ++k) {
         if (cudaMemcpyAsync(host_ptr, dev_ptr, bytes, cudaMemcpyDeviceToHost, stream) !=
                 cudaSuccess ||
             cudaEventRecord(events[kPcieEventsPerDir + k + 1U].get(), stream) != cudaSuccess) {
-            return WI_ERR_CUDA;
+            return WARP_ERR_CUDA;
         }
     }
 
     if (cudaEventSynchronize(events[kBenchEventCount - 1U].get()) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
 
     const auto transfer_bytes = static_cast<double>(bytes);
-    if (const wi_status_t h2d_status =
+    if (const warp_status_t h2d_status =
             compute_event_median_bw<kPcieTimedPasses>(events.data(), transfer_bytes, out_h2d_gbs);
-        h2d_status != WI_OK) {
+        h2d_status != WARP_OK) {
         return h2d_status;
     }
     return compute_event_median_bw<kPcieTimedPasses>(events.data() + kPcieEventsPerDir,
                                                      transfer_bytes, out_d2h_gbs);
 }
 
-[[nodiscard]] wi_status_t run_prober_impl(const wi_prober_options_t* opts,
-                                          wi_prober_result_t* out) {
+[[nodiscard]] warp_status_t run_prober_impl(const warp_prober_options_t* opts,
+                                            warp_prober_result_t* out) {
     // Step 0: C-ABI validation strictly before touching CUDA.
     if (out == nullptr) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
-    if (out->struct_size != sizeof(wi_prober_result_t)) {
-        return WI_ERR_STRUCT_SIZE;
+    if (out->struct_size != sizeof(warp_prober_result_t)) {
+        return WARP_ERR_STRUCT_SIZE;
     }
 
     int32_t device_index = 0;
     uint64_t desktop_reserve_bytes = 0ULL;
-    uint32_t flags = WI_PROBER_FLAG_NONE;
+    uint32_t flags = WARP_PROBER_FLAG_NONE;
     if (opts != nullptr) {
-        if (opts->struct_size != sizeof(wi_prober_options_t)) {
-            return WI_ERR_STRUCT_SIZE;
+        if (opts->struct_size != sizeof(warp_prober_options_t)) {
+            return WARP_ERR_STRUCT_SIZE;
         }
-        if ((opts->flags & ~WI_PROBER_FLAG_SKIP_BENCHMARKS) != 0U) {
-            return WI_ERR_INVALID_ARG;
+        if ((opts->flags & ~WARP_PROBER_FLAG_SKIP_BENCHMARKS) != 0U) {
+            return WARP_ERR_INVALID_ARG;
         }
         if (opts->reserved != 0U) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         if (opts->device_index < 0) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         device_index = opts->device_index;
         desktop_reserve_bytes = opts->desktop_reserve_bytes;
@@ -597,29 +598,29 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
     }
 
     std::memset(out, 0, sizeof(*out));
-    out->struct_size = static_cast<uint32_t>(sizeof(wi_prober_result_t));
+    out->struct_size = static_cast<uint32_t>(sizeof(warp_prober_result_t));
 
     // Step 1: Pre-timer CUDA primary context & cached NVML device initialization.
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     if (device_index >= dev_count) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     if (cudaSetDevice(device_index) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     if (cudaFree(nullptr) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
-    std::array<char, WI_PROBER_PCI_BUS_ID_SIZE> pci_bus_id{};
+    std::array<char, WARP_PROBER_PCI_BUS_ID_SIZE> pci_bus_id{};
     if (cudaDeviceGetPCIBusId(pci_bus_id.data(), static_cast<int>(pci_bus_id.size()),
                               device_index) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
-    const warpinfer::NvmlSession& nvml = warpinfer::NvmlSession::shared();
-    warpinfer::NvmlDevice* const nvml_dev = nvml.device_by_pci_bus_id(pci_bus_id.data());
+    const warp::NvmlSession& nvml = warp::NvmlSession::shared();
+    warp::NvmlDevice* const nvml_dev = nvml.device_by_pci_bus_id(pci_bus_id.data());
 
     // Step 2: Start post-context timer and introspect GPU + Host.
     const auto t0 = std::chrono::steady_clock::now();
@@ -630,24 +631,24 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
             cudaSuccess ||
         cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device_index) !=
             cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     if (cc_major != 12 || cc_minor != 0) {
-        return WI_ERR_UNSUPPORTED_GPU;
+        return WARP_ERR_UNSUPPORTED_GPU;
     }
 
     int sm_count_raw = 0;
     if (cudaDeviceGetAttribute(&sm_count_raw, cudaDevAttrMultiProcessorCount, device_index) !=
             cudaSuccess ||
         sm_count_raw <= 0) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     const auto sm_count = static_cast<uint32_t>(sm_count_raw);
 
     int clock_khz_raw = 0;
     if (cudaDeviceGetAttribute(&clock_khz_raw, cudaDevAttrClockRate, device_index) != cudaSuccess ||
         clock_khz_raw < 0) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     const auto sm_clock_khz = static_cast<uint32_t>(clock_khz_raw);
     const uint32_t sm_clock_rated_mhz = sm_clock_khz / 1000U;
@@ -655,7 +656,7 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
     int l2_cache_raw = 0;
     if (cudaDeviceGetAttribute(&l2_cache_raw, cudaDevAttrL2CacheSize, device_index) !=
         cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     const uint64_t l2_cache_bytes = (l2_cache_raw > 0) ? static_cast<uint64_t>(l2_cache_raw) : 0ULL;
 
@@ -664,26 +665,25 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
         (void)cudaGetLastError();
         host_numa_id = -1;
     }
-    const int32_t gpu_numa_node = (host_numa_id >= 0)
-                                      ? static_cast<int32_t>(host_numa_id)
-                                      : warpinfer::read_pci_numa_node(pci_bus_id.data());
+    const int32_t gpu_numa_node = (host_numa_id >= 0) ? static_cast<int32_t>(host_numa_id)
+                                                      : warp::read_pci_numa_node(pci_bus_id.data());
 
-    std::array<char, WI_PROBER_NAME_BUF_SIZE> gpu_name{};
+    std::array<char, WARP_PROBER_NAME_BUF_SIZE> gpu_name{};
     if (!query_gpu_name(device_index, gpu_name)) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
 
     size_t vram_free_raw = 0;
     size_t vram_total_raw = 0;
     if (cudaMemGetInfo(&vram_free_raw, &vram_total_raw) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     const auto vram_free_bytes = static_cast<uint64_t>(vram_free_raw);
     const auto vram_total_bytes = static_cast<uint64_t>(vram_total_raw);
 
     int runtime_ver = 0;
     if (cudaRuntimeGetVersion(&runtime_ver) != cudaSuccess) {
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
 
     const bool nvml_available = nvml.available() && (nvml_dev != nullptr);
@@ -705,40 +705,38 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
     const auto nvml_max_sm_clock = nvml.query_max_sm_clock_mhz(nvml_dev);
     std::optional<uint32_t> nvml_active_sm_clock;
 
-    const bool is_geforce = warpinfer::classify_is_geforce(nvml_brand, gpu_name.data());
-    const bool is_desktop = warpinfer::classify_is_desktop(nvml_display_active, nvml_gfx_procs,
-                                                           vram_total_bytes, vram_free_bytes);
+    const bool is_geforce = warp::classify_is_geforce(nvml_brand, gpu_name.data());
+    const bool is_desktop = warp::classify_is_desktop(nvml_display_active, nvml_gfx_procs,
+                                                      vram_total_bytes, vram_free_bytes);
 
-    const warpinfer::TierBudgetOutcome tier_outcome =
-        warpinfer::compute_tier_budget(warpinfer::TierBudgetInput{
-            .vram_total_bytes = vram_total_bytes,
-            .vram_free_bytes = vram_free_bytes,
-            .desktop_reserve_bytes = desktop_reserve_bytes,
-            .sm_count = sm_count,
-        });
+    const warp::TierBudgetOutcome tier_outcome = warp::compute_tier_budget(warp::TierBudgetInput{
+        .vram_total_bytes = vram_total_bytes,
+        .vram_free_bytes = vram_free_bytes,
+        .desktop_reserve_bytes = desktop_reserve_bytes,
+        .sm_count = sm_count,
+    });
     if (!tier_outcome.ok()) {
         return tier_outcome.status;
     }
-    const warpinfer::TierBudget& tier_budget = *tier_outcome.budget;
+    const warp::TierBudget& tier_budget = *tier_outcome.budget;
 
     const double total_vram_mib_for_slug = tier_nominal_gib(tier_budget.tier) * 1024.0;
-    const std::string gpu_slug =
-        warpinfer::normalize_gpu_slug(gpu_name.data(), total_vram_mib_for_slug);
+    const std::string gpu_slug = warp::normalize_gpu_slug(gpu_name.data(), total_vram_mib_for_slug);
 
-    const warpinfer::CpuTopologyInfo topo = warpinfer::probe_cpu_topology();
-    const warpinfer::CpuIsa cpu_isa = warpinfer::detect_cpu_isa();
-    const std::string cpu_model = warpinfer::detect_cpu_model();
-    const warpinfer::HostMemorySnapshot host_mem = warpinfer::probe_host_memory();
+    const warp::CpuTopologyInfo topo = warp::probe_cpu_topology();
+    const warp::CpuIsa cpu_isa = warp::detect_cpu_isa();
+    const std::string cpu_model = warp::detect_cpu_model();
+    const warp::HostMemorySnapshot host_mem = warp::probe_host_memory();
 
     // Step 3: Two-stage empirical microbenchmarks or <2 ms metadata-only skip path.
-    const bool skip_benchmarks = (flags & WI_PROBER_FLAG_SKIP_BENCHMARKS) != 0U;
+    const bool skip_benchmarks = (flags & WARP_PROBER_FLAG_SKIP_BENCHMARKS) != 0U;
     double gddr7_bw_gbs = 0.0;
     double ddr_bw_gbs = 0.0;
     double pcie_h2d_gbs = 0.0;
     double pcie_d2h_gbs = 0.0;
     uint32_t sm_clock_mhz = 0U;
-    warpinfer::TensorCoreCeilings ceilings{};
-    warpinfer::NvmlPcieLinkInfo pcie_link{};
+    warp::TensorCoreCeilings ceilings{};
+    warp::NvmlPcieLinkInfo pcie_link{};
 
     if (skip_benchmarks) {
         pcie_link = nvml.query_pcie_link(nvml_dev);
@@ -747,26 +745,26 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
         ScopedCudaStream stream;
         std::array<ScopedCudaEvent, kBenchEventCount> events;
         if (stream.create() != cudaSuccess) {
-            return WI_ERR_CUDA;
+            return WARP_ERR_CUDA;
         }
         for (ScopedCudaEvent& ev : events) {
             if (ev.create() != cudaSuccess) {
-                return WI_ERR_CUDA;
+                return WARP_ERR_CUDA;
             }
         }
 
         const uint64_t gddr7_bytes =
-            warpinfer::compute_gddr7_bench_buffer_bytes(l2_cache_bytes, vram_free_bytes);
+            warp::compute_gddr7_bench_buffer_bytes(l2_cache_bytes, vram_free_bytes);
         ScopedDeviceBuffer dev_src;
 
         // Stage 1 (CONCURRENT): GDDR7 streaming read + MMA bursts || Host CPU SSE2 DDR scan.
         std::exception_ptr ddr_exception;
-        wi_status_t gpu_stage1_status = WI_OK;
+        warp_status_t gpu_stage1_status = WARP_OK;
         TensorBurstMeasurement tensor_burst{};
         {
             std::jthread ddr_thread([&]() noexcept {
                 try {
-                    ddr_bw_gbs = warpinfer::measure_cpu_ddr_bw_gbs(
+                    ddr_bw_gbs = warp::measure_cpu_ddr_bw_gbs(
                         topo.worker_cpu_ids, topo.cpu_llc_bytes,
                         host_mem.effective_host_avail_bytes, 0ULL, topo.numa_node_count);
                 } catch (...) {
@@ -776,7 +774,7 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
 
             gpu_stage1_status = measure_gddr7_bw(dev_src, gddr7_bytes, sm_count, stream.get(),
                                                  events, gddr7_bw_gbs);
-            if (gpu_stage1_status == WI_OK) {
+            if (gpu_stage1_status == WARP_OK) {
                 gpu_stage1_status =
                     measure_tensor_bursts(sm_count, stream.get(), events, tensor_burst);
             }
@@ -784,39 +782,38 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
         if (ddr_exception) {
             std::rethrow_exception(ddr_exception);
         }
-        if (gpu_stage1_status != WI_OK) {
+        if (gpu_stage1_status != WARP_OK) {
             return gpu_stage1_status;
         }
         sm_clock_mhz = tensor_burst.sustained_sm_clock_mhz;
-        ceilings = warpinfer::tensor_ceilings_from_bursts(tensor_burst.sample);
+        ceilings = warp::tensor_ceilings_from_bursts(tensor_burst.sample);
 
         // Stage 2 (SEQUENTIAL after Stage 1): PCIe H2D & D2H (16 MiB).
         if (dev_src.get() == nullptr || gddr7_bytes < kPcieBenchBytes) {
             if (dev_src.allocate(kPcieBenchBytes) != cudaSuccess) {
-                return WI_ERR_CUDA;
+                return WARP_ERR_CUDA;
             }
         }
 
-        auto host_outcome =
-            warpinfer::PinnedHostMemory::global(host_mem.max_pinned_ram_budget_bytes)
-                .reserve_unregistered(kPcieBenchBytes);
+        auto host_outcome = warp::PinnedHostMemory::global(host_mem.max_pinned_ram_budget_bytes)
+                                .reserve_unregistered(kPcieBenchBytes);
         if (!host_outcome.ok()) {
             return host_outcome.status;
         }
-        warpinfer::PinnedHostMemory::CudaPinned host_buf = std::move(*host_outcome.block);
+        warp::PinnedHostMemory::CudaPinned host_buf = std::move(*host_outcome.block);
         StreamSyncOnUnwind sync_before_unpin(stream.get());
 
         // Let cudaHostRegister populate and pin the MADV_NOHUGEPAGE 4 KiB pages in one kernel pass.
-        if (const warpinfer::Result<bool> pin_res =
-                host_buf.pin_with_cuda(warpinfer::HostRegisterMode::Portable);
+        if (const warp::Result<bool> pin_res =
+                host_buf.pin_with_cuda(warp::HostRegisterMode::Portable);
             !pin_res.ok()) {
-            return WI_ERR_CUDA;
+            return WARP_ERR_CUDA;
         }
 
-        if (const wi_status_t pcie_status =
+        if (const warp_status_t pcie_status =
                 measure_pcie_bw(dev_src.get(), host_buf.data(), kPcieBenchBytes, stream.get(),
                                 events, pcie_h2d_gbs, pcie_d2h_gbs);
-            pcie_status != WI_OK) {
+            pcie_status != WARP_OK) {
             return pcie_status;
         }
         sync_before_unpin.dismiss();
@@ -867,12 +864,12 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
     out->p2_quantum_us = tier_budget.p2_quantum_us;
     out->benchmarks_skipped = skip_benchmarks ? 1U : 0U;
 
-    out->cpu_isa = static_cast<uint32_t>(to_wi_cpu_isa(cpu_isa));
+    out->cpu_isa = static_cast<uint32_t>(to_warp_cpu_isa(cpu_isa));
     out->cpu_physical_cores = topo.physical_cores;
     out->cpu_p_cores = topo.p_cores;
     out->cpu_e_cores = topo.e_cores;
     const size_t worker_count =
-        std::min<size_t>(topo.worker_cpu_ids.size(), static_cast<size_t>(WI_PROBER_MAX_WORKERS));
+        std::min<size_t>(topo.worker_cpu_ids.size(), static_cast<size_t>(WARP_PROBER_MAX_WORKERS));
     out->cpu_worker_count = static_cast<uint32_t>(worker_count);
     out->cpu_is_hybrid = topo.is_hybrid ? 1U : 0U;
     for (size_t i = 0; i < worker_count; ++i) {
@@ -921,18 +918,18 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
 
     const auto t1 = std::chrono::steady_clock::now();
     out->probe_duration_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    return WI_OK;
+    return WARP_OK;
 }
 
 } // namespace
 
-extern "C" wi_status_t wi_prober_run(const wi_prober_options_t* opts,
-                                     wi_prober_result_t* out) noexcept {
+extern "C" warp_status_t warp_prober_run(const warp_prober_options_t* opts,
+                                         warp_prober_result_t* out) noexcept {
     try {
         return run_prober_impl(opts, out);
     } catch (const std::bad_alloc&) {
-        return WI_ERR_OUT_OF_MEMORY;
+        return WARP_ERR_OUT_OF_MEMORY;
     } catch (...) {
-        return WI_ERR_INTERNAL;
+        return WARP_ERR_INTERNAL;
     }
 }

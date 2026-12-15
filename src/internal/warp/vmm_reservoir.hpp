@@ -1,6 +1,6 @@
 #pragma once
 
-#include "warpinfer/vmm_types.hpp"
+#include "warp/vmm_types.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -9,7 +9,7 @@
 #include <mutex>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 // Non-reentrant provider returning live pinned/512 GPU MMU table overhead in bytes.
 using PinnedMmuBytesProvider = std::function<uint64_t()>;
@@ -45,10 +45,10 @@ class PhysicalPageReservoir {
     PhysicalPageReservoir& operator=(PhysicalPageReservoir&&) = delete;
 
     [[nodiscard]] VmmOutcome<VmmPhysHandle> acquire_page();
-    [[nodiscard]] wi_status_t release_page(VmmPhysHandle handle) noexcept;
-    [[nodiscard]] wi_status_t reserve_pages(size_t target_created_pages);
+    [[nodiscard]] warp_status_t release_page(VmmPhysHandle handle) noexcept;
+    [[nodiscard]] warp_status_t reserve_pages(size_t target_created_pages);
     void set_max_pages(uint64_t max_pages) noexcept;
-    [[nodiscard]] wi_status_t trim_free_pool(size_t max_free_pages = 0U) noexcept;
+    [[nodiscard]] warp_status_t trim_free_pool(size_t max_free_pages = 0U) noexcept;
 
     [[nodiscard]] const VmmDriverOps& ops() const noexcept { return ops_; }
     [[nodiscard]] size_t min_granularity_bytes() const noexcept { return min_granularity_bytes_; }
@@ -81,7 +81,7 @@ class PhysicalPageReservoir {
         size_t count_ = 0U;
     };
 
-    [[nodiscard]] wi_status_t check_live_headroom_locked() const;
+    [[nodiscard]] warp_status_t check_live_headroom_locked() const;
     [[nodiscard]] VmmOutcome<VmmPhysHandle> create_physical_page_locked() const;
 
     VmmDriverOps ops_{};
@@ -97,4 +97,4 @@ class PhysicalPageReservoir {
     HandleSet in_use_handles_;
 };
 
-} // namespace warpinfer
+} // namespace warp

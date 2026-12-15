@@ -1,26 +1,26 @@
 #pragma once
 
-#include "warpinfer/vmm_arenas.hpp"
+#include "warp/vmm_arenas.hpp"
 
 #include <cstddef>
 #include <cstdint>
 
-namespace warpinfer::detail {
+namespace warp::detail {
 
-static_assert(sizeof(size_t) == sizeof(uint64_t), "WarpInfer targets Linux x86-64 exclusively");
+static_assert(sizeof(size_t) == sizeof(uint64_t), "Warp targets Linux x86-64 exclusively");
 
 [[nodiscard]] constexpr bool is_vmm_page_aligned_nonzero(uint64_t bytes) noexcept {
     return bytes != 0ULL && (bytes % kVmmPageBytes) == 0ULL;
 }
 
-[[nodiscard]] inline wi_status_t check_arena_ready(const VirtualArena& arena) noexcept {
+[[nodiscard]] inline warp_status_t check_arena_ready(const VirtualArena& arena) noexcept {
     if (!arena.valid()) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     if (arena.is_poisoned()) {
         return arena.poison_status();
     }
-    return WI_OK;
+    return WARP_OK;
 }
 
 [[nodiscard]] inline bool checked_range_in_bounds(size_t start, size_t count,
@@ -30,4 +30,4 @@ static_assert(sizeof(size_t) == sizeof(uint64_t), "WarpInfer targets Linux x86-6
            end <= static_cast<uint64_t>(limit);
 }
 
-} // namespace warpinfer::detail
+} // namespace warp::detail

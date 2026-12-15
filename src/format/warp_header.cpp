@@ -1,4 +1,4 @@
-#include "warpinfer/warp_format.hpp"
+#include "warp/warp_format.hpp"
 
 #include "format_internal.hpp"
 
@@ -12,7 +12,7 @@
 #include <string_view>
 #include <utility>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -291,4 +291,4 @@ Result<bool> validate_warp_header(const WarpHeaderBlock& block, uint64_t actual_
     return validate_section_entries(block);
 }
 
-} // namespace warpinfer
+} // namespace warp

@@ -14,5 +14,5 @@ coverage*.xml
 .cache/
 .sonar/
 .scannerwork/
-.warpinfer_golden/
+.warp_golden/
 golden_cache/

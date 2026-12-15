@@ -1,4 +1,4 @@
-#include "warpinfer/warp_convert.hpp"
+#include "warp/warp_convert.hpp"
 
 #include <iostream>
 #include <string>
@@ -25,34 +25,33 @@ int main(int argc, char** argv) {
         args.emplace_back(argv[i]);
     }
 
-    const warpinfer::ConvertCliParseResult parsed = warpinfer::parse_convert_cli_args(args);
+    const warp::ConvertCliParseResult parsed = warp::parse_convert_cli_args(args);
     if (!parsed.ok()) {
-        std::cerr << "error: " << warpinfer::sanitize_log_text(parsed.error) << '\n';
+        std::cerr << "error: " << warp::sanitize_log_text(parsed.error) << '\n';
         if (parsed.show_usage) {
-            std::cerr << warpinfer::convert_cli_usage();
+            std::cerr << warp::convert_cli_usage();
         }
         return 1;
     }
     if (parsed.options.show_help) {
-        std::cout << warpinfer::convert_cli_usage();
+        std::cout << warp::convert_cli_usage();
         return 0;
     }
 
-    const auto result = warpinfer::convert_hf_to_warp(parsed.options.convert);
+    const auto result = warp::convert_hf_to_warp(parsed.options.convert);
     if (!result.ok()) {
-        std::cerr << "error: " << warpinfer::sanitize_log_text(result.error) << '\n';
+        std::cerr << "error: " << warp::sanitize_log_text(result.error) << '\n';
         return 1;
     }
 
-    const warpinfer::ConvertSummary& summary = *result.value;
-    std::cout << "Converted " << warpinfer::sanitize_log_text(summary.output_path.string()) << '\n'
-              << "  model_id: " << warpinfer::sanitize_log_text(summary.model_id) << '\n'
-              << "  arch: " << warpinfer::warp_arch_name(summary.arch_id) << '\n'
+    const warp::ConvertSummary& summary = *result.value;
+    std::cout << "Converted " << warp::sanitize_log_text(summary.output_path.string()) << '\n'
+              << "  model_id: " << warp::sanitize_log_text(summary.model_id) << '\n'
+              << "  arch: " << warp::warp_arch_name(summary.arch_id) << '\n'
               << "  file_size: " << summary.file_size << " B\n"
               << "  sections: " << summary.section_count << ", tensors: " << summary.tensor_count
               << " (INT4_SYM_G32: " << summary.quantized_tensors << ")\n"
               << "  header_crc32c: " << format_u32_hex(summary.header_crc32c) << '\n'
-              << "  header_sha256: " << warpinfer::sanitize_log_text(summary.header_sha256_hex)
-              << '\n';
+              << "  header_sha256: " << warp::sanitize_log_text(summary.header_sha256_hex) << '\n';
     return 0;
 }

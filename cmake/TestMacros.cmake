@@ -1,4 +1,4 @@
-function(warpinfer_add_cpu_test)
+function(warp_add_cpu_test)
   cmake_parse_arguments(ARG "" "NAME" "SOURCES;LIBS;DEFS" ${ARGN})
   add_executable(${ARG_NAME} ${ARG_SOURCES})
   target_link_libraries(${ARG_NAME} PRIVATE GTest::gtest_main ${ARG_LIBS})
@@ -12,7 +12,7 @@ function(warpinfer_add_cpu_test)
   set_tests_properties(${ARG_NAME} PROPERTIES LABELS "cpu")
 endfunction()
 
-function(warpinfer_add_gpu_test)
+function(warp_add_gpu_test)
   cmake_parse_arguments(ARG "" "NAME" "SOURCES;LIBS;DEFS" ${ARGN})
   add_executable(${ARG_NAME} ${ARG_SOURCES})
   set_target_properties(${ARG_NAME} PROPERTIES

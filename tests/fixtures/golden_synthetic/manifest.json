@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "repo_id": "warpinfer/synthetic-layer",
+  "repo_id": "warp/synthetic-layer",
   "revision": "v0.0-s1",
   "files_sha256": {
     "tensors.safetensors": "a158fd0843da3c135eb14926d6709a93234bd58337ff5675de92cf89ff45ca4b"

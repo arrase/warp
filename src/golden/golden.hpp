@@ -1,7 +1,7 @@
 #pragma once
 
-#include "warpinfer/hash.hpp"
-#include "warpinfer/safetensors.hpp"
+#include "warp/hash.hpp"
+#include "warp/safetensors.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 struct GoldenTensorEntry {
     std::string name;
@@ -90,4 +90,4 @@ struct CompareReport {
                                             std::span<const uint64_t> shape,
                                             const Tolerances& tolerances = Tolerances{});
 
-} // namespace warpinfer
+} // namespace warp

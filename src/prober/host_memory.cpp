@@ -1,4 +1,4 @@
-#include "warpinfer/host_memory.hpp"
+#include "warp/host_memory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,11 +26,11 @@
 #include <unistd.h>
 #include <utility>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
-static_assert(sizeof(size_t) == sizeof(uint64_t), "WarpInfer targets Linux x86-64 exclusively");
+static_assert(sizeof(size_t) == sizeof(uint64_t), "Warp targets Linux x86-64 exclusively");
 
 [[nodiscard]] constexpr bool is_ascii_space(char ch) noexcept {
     return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
@@ -314,7 +314,7 @@ void accumulate_cgroup_ancestor(const std::filesystem::path& dir, CgroupMemoryIn
     return std::error_code(err, std::generic_category()).message();
 }
 
-[[nodiscard]] HostReserveOutcome make_reserve_failure(wi_status_t status, std::string msg) {
+[[nodiscard]] HostReserveOutcome make_reserve_failure(warp_status_t status, std::string msg) {
     return HostReserveOutcome{
         .block = std::nullopt,
         .status = status,
@@ -801,14 +801,14 @@ HostPinnedBudgetTracker::~HostPinnedBudgetTracker() = default;
 
 HostReserveOutcome HostPinnedBudgetTracker::reserve(size_t logical_size) {
     if (logical_size == 0U) {
-        return make_reserve_failure(WI_ERR_INVALID_ARG,
+        return make_reserve_failure(WARP_ERR_INVALID_ARG,
                                     "HostPinnedBudgetTracker logical_size must be > 0");
     }
 
     if (constexpr uint64_t kMaxLogicalSize =
             std::numeric_limits<uint64_t>::max() - kHugePageAlign2M - (kPageAlign4K - 1ULL);
         static_cast<uint64_t>(logical_size) > kMaxLogicalSize) {
-        return make_reserve_failure(WI_ERR_INVALID_ARG,
+        return make_reserve_failure(WARP_ERR_INVALID_ARG,
                                     "HostPinnedBudgetTracker logical_size overflow");
     }
 
@@ -819,14 +819,15 @@ HostReserveOutcome HostPinnedBudgetTracker::reserve(size_t logical_size) {
 
     if (auto err = admit_pending_reservation(*state_, mapped_size_u64, driver_ram, mmu_vram);
         err.has_value()) {
-        return make_reserve_failure(WI_REFUSED_CAPACITY, std::move(*err));
+        return make_reserve_failure(WARP_REFUSED_CAPACITY, std::move(*err));
     }
     PendingReleaseGuard pending_guard(*state_, mapped_size_u64, driver_ram, mmu_vram);
 
     const auto mapped_size = static_cast<size_t>(mapped_size_u64);
     const MmapResult mapped = mmap_aligned_2m(mapped_size);
     if (mapped.ptr == nullptr) {
-        const wi_status_t status = (mapped.err == ENOMEM) ? WI_ERR_OUT_OF_MEMORY : WI_ERR_INTERNAL;
+        const warp_status_t status =
+            (mapped.err == ENOMEM) ? WARP_ERR_OUT_OF_MEMORY : WARP_ERR_INTERNAL;
         return make_reserve_failure(status, "mmap failed for HostPinnedBlock: " +
                                                 errno_message(mapped.err));
     }
@@ -837,7 +838,7 @@ HostReserveOutcome HostPinnedBudgetTracker::reserve(size_t logical_size) {
     bool nohugepage_applied = false;
     if (needs_nohugepage_advice(cma_free_provider_)) {
         if (::madvise(mmap_guard.get(), mapped_size, MADV_NOHUGEPAGE) != 0) {
-            return make_reserve_failure(WI_ERR_INTERNAL,
+            return make_reserve_failure(WARP_ERR_INTERNAL,
                                         "madvise(MADV_NOHUGEPAGE) failed: " + errno_message(errno));
         }
         nohugepage_applied = true;
@@ -850,7 +851,7 @@ HostReserveOutcome HostPinnedBudgetTracker::reserve(size_t logical_size) {
                           nohugepage_applied, state_);
     return HostReserveOutcome{
         .block = std::move(block),
-        .status = WI_OK,
+        .status = WARP_OK,
         .error = {},
     };
 }
@@ -891,4 +892,4 @@ void HostPinnedBudgetTracker::set_budgets(uint64_t host_pinned_budget_bytes,
     state_->vram_mmu_budget_bytes.store(vram_mmu_budget_bytes);
 }
 
-} // namespace warpinfer
+} // namespace warp

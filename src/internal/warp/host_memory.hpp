@@ -1,6 +1,6 @@
 #pragma once
 
-#include "warpinfer.h"
+#include "warp.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +12,7 @@
 #include <string>
 #include <string_view>
 
-namespace warpinfer {
+namespace warp {
 
 inline constexpr uint64_t kKiB = 1024ULL;
 inline constexpr uint64_t kMiB = 1024ULL * kKiB;
@@ -179,10 +179,10 @@ class HostPinnedBlock {
 
 struct HostReserveOutcome {
     std::optional<HostPinnedBlock> block;
-    wi_status_t status = WI_OK;
+    warp_status_t status = WARP_OK;
     std::string error;
 
-    [[nodiscard]] bool ok() const noexcept { return status == WI_OK && block.has_value(); }
+    [[nodiscard]] bool ok() const noexcept { return status == WARP_OK && block.has_value(); }
 };
 
 class HostPinnedBudgetTracker {
@@ -215,4 +215,4 @@ class HostPinnedBudgetTracker {
     CmaFreeProvider cma_free_provider_;
 };
 
-} // namespace warpinfer
+} // namespace warp

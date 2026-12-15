@@ -1,4 +1,4 @@
-function(warpinfer_check_forbidden_flags)
+function(warp_check_forbidden_flags)
   if(CMAKE_CUDA_SEPARABLE_COMPILATION)
     message(FATAL_ERROR "CMAKE_CUDA_SEPARABLE_COMPILATION must be OFF (-rdc=true is forbidden).")
   endif()
@@ -37,8 +37,8 @@ function(warpinfer_check_forbidden_flags)
   endforeach()
 endfunction()
 
-macro(warpinfer_apply_compiler_flags)
-  warpinfer_check_forbidden_flags()
+macro(warp_apply_compiler_flags)
+  warp_check_forbidden_flags()
 
   set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -56,7 +56,7 @@ macro(warpinfer_apply_compiler_flags)
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-march=x86-64,-Wall,-Wextra>
   )
 
-  if(WARPINFER_ENABLE_COVERAGE)
+  if(WARP_ENABLE_COVERAGE)
     add_compile_options(
       $<$<COMPILE_LANGUAGE:CXX>:--coverage>
       $<$<COMPILE_LANGUAGE:CXX>:-fprofile-update=atomic>

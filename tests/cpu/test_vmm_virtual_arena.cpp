@@ -1,7 +1,7 @@
 #include "fake_vmm_driver.hpp"
-#include "warpinfer.h"
-#include "warpinfer/host_memory.hpp"
-#include "warpinfer/vmm_arenas.hpp"
+#include "warp.h"
+#include "warp/host_memory.hpp"
+#include "warp/vmm_arenas.hpp"
 
 #include <gtest/gtest.h>
 
@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 using vmm_test::create_reservoir_or_fail;
@@ -44,31 +44,31 @@ TEST(VirtualArenaTest, CreationLayoutContiguousSetAccessAndInvalidConfigs) {
     {
         auto out = VirtualArena::create(*res, quiescer, VirtualArenaConfig{});
         EXPECT_FALSE(out.ok());
-        EXPECT_EQ(out.status, WI_ERR_INVALID_ARG);
+        EXPECT_EQ(out.status, WARP_ERR_INVALID_ARG);
 
         out = VirtualArena::create(*res, quiescer, make_arena_cfg(kVmmPageBytes + 4096ULL, 1U));
         EXPECT_FALSE(out.ok());
-        EXPECT_EQ(out.status, WI_ERR_INVALID_ARG);
+        EXPECT_EQ(out.status, WARP_ERR_INVALID_ARG);
 
         out = VirtualArena::create(*res, quiescer, make_arena_cfg(kVmmPageBytes, 0U));
         EXPECT_FALSE(out.ok());
-        EXPECT_EQ(out.status, WI_ERR_INVALID_ARG);
+        EXPECT_EQ(out.status, WARP_ERR_INVALID_ARG);
 
         out = VirtualArena::create(
             *res, quiescer,
             make_arena_cfg(align_down_u64(std::numeric_limits<uint64_t>::max(), kVmmPageBytes),
                            2U));
         EXPECT_FALSE(out.ok());
-        EXPECT_EQ(out.status, WI_ERR_INVALID_ARG);
+        EXPECT_EQ(out.status, WARP_ERR_INVALID_ARG);
 
         out = VirtualArena::create(*res, quiescer, make_arena_cfg(2ULL * kVmmPageBytes, 1U, {2U}));
         EXPECT_FALSE(out.ok());
-        EXPECT_EQ(out.status, WI_ERR_INVALID_ARG);
+        EXPECT_EQ(out.status, WARP_ERR_INVALID_ARG);
 
         out = VirtualArena::create(*res, quiescer,
                                    make_arena_cfg(4ULL * kVmmPageBytes, 1U, {1U, 1U}));
         EXPECT_FALSE(out.ok());
-        EXPECT_EQ(out.status, WI_ERR_INVALID_ARG);
+        EXPECT_EQ(out.status, WARP_ERR_INVALID_ARG);
     }
 
     // Valid arena with internal + trailing guard pages issues 1 contiguous mem_set_access(Read).
@@ -90,7 +90,7 @@ TEST(VirtualArenaTest, CreationLayoutContiguousSetAccessAndInvalidConfigs) {
         EXPECT_EQ(arena.reserved_bytes(), 6U * kVmmPageBytes);
         EXPECT_EQ(arena.mapped_pages(), 0U);
         EXPECT_FALSE(arena.is_poisoned());
-        EXPECT_EQ(arena.poison_status(), WI_OK);
+        EXPECT_EQ(arena.poison_status(), WARP_OK);
 
         EXPECT_FALSE(arena.is_guard_page(0U));
         EXPECT_TRUE(arena.is_guard_page(1U));
@@ -139,10 +139,10 @@ TEST(VirtualArenaTest, CreationFaultInjectionZeroLeaks) {
         {
             auto res = create_reservoir_or_fail(driver, 8ULL);
             ASSERT_NE(res, nullptr);
-            driver.inject_fault(f.op, f.call_num, WI_ERR_CUDA);
+            driver.inject_fault(f.op, f.call_num, WARP_ERR_CUDA);
             auto out = VirtualArena::create(*res, quiescer, make_arena_cfg(4ULL * kVmmPageBytes));
             EXPECT_FALSE(out.ok()) << f.label;
-            EXPECT_EQ(out.status, WI_ERR_CUDA) << f.label;
+            EXPECT_EQ(out.status, WARP_ERR_CUDA) << f.label;
             EXPECT_EQ(driver.live_reservation_count(), 0U) << f.label;
             EXPECT_EQ(driver.active_mapping_count(), 0U) << f.label;
         }
@@ -153,11 +153,11 @@ TEST(VirtualArenaTest, CreationFaultInjectionZeroLeaks) {
 TEST(VirtualArenaTest, HappyPathTransitionsOrder) {
     FakeVmmDriver driver;
     StreamQuiescer quiescer(driver.make_ops());
-    ASSERT_EQ(quiescer.register_stream(make_stream(0x1U)), WI_OK);
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x1U)), WARP_OK);
     {
         auto res = create_reservoir_or_fail(driver, 16ULL);
         ASSERT_NE(res, nullptr);
-        ASSERT_EQ(res->reserve_pages(4U), WI_OK);
+        ASSERT_EQ(res->reserve_pages(4U), WARP_OK);
 
         auto out = VirtualArena::create(*res, quiescer, make_arena_cfg(4ULL * kVmmPageBytes));
         ASSERT_TRUE(out.ok());
@@ -168,7 +168,7 @@ TEST(VirtualArenaTest, HappyPathTransitionsOrder) {
 
         // Zero -> RW.
         driver.clear_events();
-        ASSERT_EQ(arena.map_page(0U), WI_OK);
+        ASSERT_EQ(arena.map_page(0U), WARP_OK);
         EXPECT_EQ(driver.events(), exact_transition);
         EXPECT_TRUE(arena.is_page_mapped(0U));
         EXPECT_EQ(arena.mapped_pages(), 1U);
@@ -180,7 +180,7 @@ TEST(VirtualArenaTest, HappyPathTransitionsOrder) {
 
         // RW_A -> RW_B (acquires B before releasing A so handle_B != handle_A).
         driver.clear_events();
-        ASSERT_EQ(arena.replace_page(0U), WI_OK);
+        ASSERT_EQ(arena.replace_page(0U), WARP_OK);
         EXPECT_EQ(driver.events(), exact_transition);
         const VmmPhysHandle handle_b = arena.page_handle(0U);
         EXPECT_NE(handle_b, 0ULL);
@@ -192,7 +192,7 @@ TEST(VirtualArenaTest, HappyPathTransitionsOrder) {
 
         // RW -> Zero.
         driver.clear_events();
-        ASSERT_EQ(arena.unmap_page(0U), WI_OK);
+        ASSERT_EQ(arena.unmap_page(0U), WARP_OK);
         EXPECT_EQ(driver.events(), exact_transition);
         EXPECT_FALSE(arena.is_page_mapped(0U));
         EXPECT_EQ(arena.mapped_pages(), 0U);
@@ -201,20 +201,20 @@ TEST(VirtualArenaTest, HappyPathTransitionsOrder) {
 
         // Batched map_range and unsorted map_pages under single quiesce each.
         const uint64_t sync_before = driver.sync_calls();
-        ASSERT_EQ(arena.map_range(1U, 2U), WI_OK);
+        ASSERT_EQ(arena.map_range(1U, 2U), WARP_OK);
         EXPECT_EQ(driver.sync_calls(), sync_before + 1ULL);
         EXPECT_EQ(arena.mapped_pages(), 2U);
         EXPECT_TRUE(arena.is_page_mapped(1U));
         EXPECT_TRUE(arena.is_page_mapped(2U));
 
         const std::array<size_t, 2U> sparse = {3U, 0U};
-        ASSERT_EQ(arena.map_pages(sparse), WI_OK);
+        ASSERT_EQ(arena.map_pages(sparse), WARP_OK);
         EXPECT_EQ(driver.sync_calls(), sync_before + 2ULL);
         EXPECT_EQ(arena.mapped_pages(), 4U);
 
-        ASSERT_EQ(arena.unmap_pages(sparse), WI_OK);
+        ASSERT_EQ(arena.unmap_pages(sparse), WARP_OK);
         EXPECT_EQ(arena.mapped_pages(), 2U);
-        ASSERT_EQ(arena.unmap_range(1U, 2U), WI_OK);
+        ASSERT_EQ(arena.unmap_range(1U, 2U), WARP_OK);
         EXPECT_EQ(arena.mapped_pages(), 0U);
     }
     driver.expect_zero_leaks();
@@ -223,7 +223,7 @@ TEST(VirtualArenaTest, HappyPathTransitionsOrder) {
 TEST(VirtualArenaTest, RecoverableMapFaultRollback) {
     FakeVmmDriver driver;
     StreamQuiescer quiescer(driver.make_ops());
-    ASSERT_EQ(quiescer.register_stream(make_stream(0x2U)), WI_OK);
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x2U)), WARP_OK);
     {
         auto res = create_reservoir_or_fail(driver, 16ULL);
         ASSERT_NE(res, nullptr);
@@ -232,10 +232,10 @@ TEST(VirtualArenaTest, RecoverableMapFaultRollback) {
         VirtualArena arena = std::move(*out.value);
 
         // Multi-page MemCreate fault on 3rd page returns first 2 pages to LIFO without quiesce.
-        driver.inject_fault(VmmOp::MemCreate, 3ULL, WI_ERR_OUT_OF_MEMORY);
+        driver.inject_fault(VmmOp::MemCreate, 3ULL, WARP_ERR_OUT_OF_MEMORY);
         const uint64_t sync_before = driver.sync_calls();
         const std::array<size_t, 3U> batch = {0U, 1U, 2U};
-        EXPECT_EQ(arena.map_pages(batch), WI_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(arena.map_pages(batch), WARP_ERR_OUT_OF_MEMORY);
         EXPECT_EQ(driver.sync_calls(), sync_before);
         EXPECT_FALSE(arena.is_poisoned());
         EXPECT_EQ(arena.mapped_pages(), 0U);
@@ -243,21 +243,21 @@ TEST(VirtualArenaTest, RecoverableMapFaultRollback) {
         EXPECT_EQ(res->free_pool_pages(), 2U);
 
         // StreamSynchronize fault during map_pages and map_range releases all acquired handles.
-        driver.inject_fault(VmmOp::StreamSynchronize, 1ULL, WI_ERR_CUDA);
-        EXPECT_EQ(arena.map_pages(batch), WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::StreamSynchronize, 1ULL, WARP_ERR_CUDA);
+        EXPECT_EQ(arena.map_pages(batch), WARP_ERR_CUDA);
         EXPECT_FALSE(arena.is_poisoned());
         EXPECT_EQ(arena.mapped_pages(), 0U);
         EXPECT_EQ(res->in_use_pages(), 0U);
 
-        driver.inject_fault(VmmOp::StreamSynchronize, 1ULL, WI_ERR_CUDA);
-        EXPECT_EQ(arena.map_range(0U, 3U), WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::StreamSynchronize, 1ULL, WARP_ERR_CUDA);
+        EXPECT_EQ(arena.map_range(0U, 3U), WARP_ERR_CUDA);
         EXPECT_FALSE(arena.is_poisoned());
         EXPECT_EQ(arena.mapped_pages(), 0U);
         EXPECT_EQ(res->in_use_pages(), 0U);
 
         // MemUnmap fault during map_page keeps ZeroPageRead, not poisoned.
-        driver.inject_fault(VmmOp::MemUnmap, 1ULL, WI_ERR_CUDA);
-        EXPECT_EQ(arena.map_page(0U), WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemUnmap, 1ULL, WARP_ERR_CUDA);
+        EXPECT_EQ(arena.map_page(0U), WARP_ERR_CUDA);
         EXPECT_FALSE(arena.is_poisoned());
         EXPECT_FALSE(arena.is_page_mapped(0U));
         EXPECT_EQ(res->in_use_pages(), 0U);
@@ -265,8 +265,8 @@ TEST(VirtualArenaTest, RecoverableMapFaultRollback) {
         EXPECT_EQ(driver.mapping_prot(arena.page_va(0U)), VmmAccessProt::Read);
 
         // MemMap fault during map_pages rolls back slot 0 and returns all handles.
-        driver.inject_fault(VmmOp::MemMap, 1ULL, WI_ERR_CUDA);
-        EXPECT_EQ(arena.map_pages(batch), WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_CUDA);
+        EXPECT_EQ(arena.map_pages(batch), WARP_ERR_CUDA);
         EXPECT_FALSE(arena.is_poisoned());
         EXPECT_EQ(arena.mapped_pages(), 0U);
         EXPECT_EQ(res->in_use_pages(), 0U);
@@ -277,8 +277,8 @@ TEST(VirtualArenaTest, RecoverableMapFaultRollback) {
         }
 
         // MemSetAccess fault during map_page rolls back to ZeroPageRead.
-        driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WI_ERR_CUDA);
-        EXPECT_EQ(arena.map_page(1U), WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WARP_ERR_CUDA);
+        EXPECT_EQ(arena.map_page(1U), WARP_ERR_CUDA);
         EXPECT_FALSE(arena.is_poisoned());
         EXPECT_FALSE(arena.is_page_mapped(1U));
         EXPECT_EQ(res->in_use_pages(), 0U);
@@ -287,14 +287,14 @@ TEST(VirtualArenaTest, RecoverableMapFaultRollback) {
 
         // Mid-batch MemMap fault on 2nd page rolls back prefix cleanly in both map_pages &
         // map_range.
-        driver.inject_fault(VmmOp::MemMap, 2ULL, WI_ERR_CUDA);
-        EXPECT_EQ(arena.map_pages(batch), WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemMap, 2ULL, WARP_ERR_CUDA);
+        EXPECT_EQ(arena.map_pages(batch), WARP_ERR_CUDA);
         EXPECT_FALSE(arena.is_poisoned());
         EXPECT_EQ(arena.mapped_pages(), 0U);
         EXPECT_EQ(res->in_use_pages(), 0U);
 
-        driver.inject_fault(VmmOp::MemMap, 2ULL, WI_ERR_CUDA);
-        EXPECT_EQ(arena.map_range(0U, 3U), WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemMap, 2ULL, WARP_ERR_CUDA);
+        EXPECT_EQ(arena.map_range(0U, 3U), WARP_ERR_CUDA);
         EXPECT_FALSE(arena.is_poisoned());
         EXPECT_EQ(arena.mapped_pages(), 0U);
         EXPECT_EQ(res->in_use_pages(), 0U);
@@ -333,38 +333,38 @@ TEST(VirtualArenaTest, TerminalPoisonedRollbackPaths) {
 
             switch (kind) {
             case RollbackFailKind::MapThenRollbackMapZero:
-                driver.inject_fault(VmmOp::MemMap, 1ULL, WI_ERR_CUDA);
-                driver.inject_fault(VmmOp::MemMap, 2ULL, WI_ERR_INTERNAL);
+                driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_CUDA);
+                driver.inject_fault(VmmOp::MemMap, 2ULL, WARP_ERR_INTERNAL);
                 break;
             case RollbackFailKind::MapThenRollbackSetAccessRead:
-                driver.inject_fault(VmmOp::MemMap, 1ULL, WI_ERR_CUDA);
-                driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WI_ERR_INTERNAL);
+                driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_CUDA);
+                driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WARP_ERR_INTERNAL);
                 break;
             case RollbackFailKind::SetAccessThenRollbackUnmap:
-                driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WI_ERR_CUDA);
-                driver.inject_fault(VmmOp::MemUnmap, 2ULL, WI_ERR_INTERNAL);
+                driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WARP_ERR_CUDA);
+                driver.inject_fault(VmmOp::MemUnmap, 2ULL, WARP_ERR_INTERNAL);
                 break;
             case RollbackFailKind::SetAccessThenRollbackMapZero:
-                driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WI_ERR_CUDA);
-                driver.inject_fault(VmmOp::MemMap, 2ULL, WI_ERR_INTERNAL);
+                driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WARP_ERR_CUDA);
+                driver.inject_fault(VmmOp::MemMap, 2ULL, WARP_ERR_INTERNAL);
                 break;
             case RollbackFailKind::SetAccessThenRollbackSetAccessRead:
-                driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WI_ERR_CUDA);
-                driver.inject_fault(VmmOp::MemSetAccess, 2ULL, WI_ERR_INTERNAL);
+                driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WARP_ERR_CUDA);
+                driver.inject_fault(VmmOp::MemSetAccess, 2ULL, WARP_ERR_INTERNAL);
                 break;
             }
 
-            EXPECT_EQ(arena.map_page(0U), WI_ERR_CUDA);
+            EXPECT_EQ(arena.map_page(0U), WARP_ERR_CUDA);
             EXPECT_TRUE(arena.is_poisoned());
-            EXPECT_EQ(arena.poison_status(), WI_ERR_CUDA);
+            EXPECT_EQ(arena.poison_status(), WARP_ERR_CUDA);
 
             // Poisoned arena must reject all subsequent operations with the original error.
             const uint64_t unmaps_before = driver.unmap_calls();
-            EXPECT_EQ(arena.map_page(1U), WI_ERR_CUDA);
-            EXPECT_EQ(arena.unmap_page(0U), WI_ERR_CUDA);
-            EXPECT_EQ(arena.replace_page(0U), WI_ERR_CUDA);
-            EXPECT_EQ(arena.map_range(0U, 1U), WI_ERR_CUDA);
-            EXPECT_EQ(arena.unmap_range(0U, 1U), WI_ERR_CUDA);
+            EXPECT_EQ(arena.map_page(1U), WARP_ERR_CUDA);
+            EXPECT_EQ(arena.unmap_page(0U), WARP_ERR_CUDA);
+            EXPECT_EQ(arena.replace_page(0U), WARP_ERR_CUDA);
+            EXPECT_EQ(arena.map_range(0U, 1U), WARP_ERR_CUDA);
+            EXPECT_EQ(arena.unmap_range(0U, 1U), WARP_ERR_CUDA);
             EXPECT_EQ(driver.unmap_calls(), unmaps_before);
         }
         driver.expect_zero_leaks();
@@ -372,9 +372,9 @@ TEST(VirtualArenaTest, TerminalPoisonedRollbackPaths) {
 }
 
 TEST(VirtualArenaTest, MultiPagePrefixRollbackPreservesOriginalError) {
-    // Regression (Major #4): page 0 maps OK, page 1 fails with WI_ERR_CUDA, page 0 prefix rollback
-    // fails with a distinct error (WI_ERR_OUT_OF_MEMORY) -> map_pages/map_range MUST return
-    // WI_ERR_CUDA AND record poison_status() == WI_ERR_CUDA (never overwriting with OOM).
+    // Regression (Major #4): page 0 maps OK, page 1 fails with WARP_ERR_CUDA, page 0 prefix rollback
+    // fails with a distinct error (WARP_ERR_OUT_OF_MEMORY) -> map_pages/map_range MUST return
+    // WARP_ERR_CUDA AND record poison_status() == WARP_ERR_CUDA (never overwriting with OOM).
     enum class PrefixRollbackStep : uint8_t {
         RollbackUnmap,
         RollbackMapZero,
@@ -395,27 +395,28 @@ TEST(VirtualArenaTest, MultiPagePrefixRollbackPreservesOriginalError) {
                 ASSERT_TRUE(out.ok());
                 VirtualArena arena = std::move(*out.value);
 
-                // Page 0 maps OK (MemMap #1); page 1 fails (MemMap #2) with WI_ERR_CUDA and rolls
+                // Page 0 maps OK (MemMap #1); page 1 fails (MemMap #2) with WARP_ERR_CUDA and rolls
                 // back slot 1 cleanly (MemMap #3, MemSetAccess #2). Then page 0 prefix rollback
-                // fails with distinct WI_ERR_OUT_OF_MEMORY.
-                driver.inject_fault(VmmOp::MemMap, 2ULL, WI_ERR_CUDA);
+                // fails with distinct WARP_ERR_OUT_OF_MEMORY.
+                driver.inject_fault(VmmOp::MemMap, 2ULL, WARP_ERR_CUDA);
                 switch (step) {
                 case PrefixRollbackStep::RollbackUnmap:
-                    driver.inject_fault(VmmOp::MemUnmap, 3ULL, WI_ERR_OUT_OF_MEMORY);
+                    driver.inject_fault(VmmOp::MemUnmap, 3ULL, WARP_ERR_OUT_OF_MEMORY);
                     break;
                 case PrefixRollbackStep::RollbackMapZero:
-                    driver.inject_fault(VmmOp::MemMap, 4ULL, WI_ERR_OUT_OF_MEMORY);
+                    driver.inject_fault(VmmOp::MemMap, 4ULL, WARP_ERR_OUT_OF_MEMORY);
                     break;
                 case PrefixRollbackStep::RollbackSetAccessRead:
-                    driver.inject_fault(VmmOp::MemSetAccess, 3ULL, WI_ERR_OUT_OF_MEMORY);
+                    driver.inject_fault(VmmOp::MemSetAccess, 3ULL, WARP_ERR_OUT_OF_MEMORY);
                     break;
                 }
 
                 const std::array<size_t, 3U> batch = {0U, 1U, 2U};
-                const wi_status_t st = use_range ? arena.map_range(0U, 3U) : arena.map_pages(batch);
-                EXPECT_EQ(st, WI_ERR_CUDA);
+                const warp_status_t st =
+                    use_range ? arena.map_range(0U, 3U) : arena.map_pages(batch);
+                EXPECT_EQ(st, WARP_ERR_CUDA);
                 EXPECT_TRUE(arena.is_poisoned());
-                EXPECT_EQ(arena.poison_status(), WI_ERR_CUDA);
+                EXPECT_EQ(arena.poison_status(), WARP_ERR_CUDA);
             }
             driver.expect_zero_leaks();
         }
@@ -423,7 +424,7 @@ TEST(VirtualArenaTest, MultiPagePrefixRollbackPreservesOriginalError) {
 }
 
 TEST(VirtualArenaTest, InvalidDriverBaseVaUnsortedDuplicatesAndResetSyncFault) {
-    // Driver returning base_va == 0, misaligned base_va, or overflowing base_va -> WI_ERR_INTERNAL
+    // Driver returning base_va == 0, misaligned base_va, or overflowing base_va -> WARP_ERR_INTERNAL
     // with zero leaks.
     const std::array<VmmDevicePtr, 3U> bad_vas = {
         0ULL,
@@ -440,7 +441,7 @@ TEST(VirtualArenaTest, InvalidDriverBaseVaUnsortedDuplicatesAndResetSyncFault) {
             const auto out =
                 VirtualArena::create(*res, quiescer, make_arena_cfg(2ULL * kVmmPageBytes));
             EXPECT_FALSE(out.ok()) << "bad_va=" << bad_va;
-            EXPECT_EQ(out.status, WI_ERR_INTERNAL) << "bad_va=" << bad_va;
+            EXPECT_EQ(out.status, WARP_ERR_INTERNAL) << "bad_va=" << bad_va;
         }
         driver.expect_zero_leaks();
     }
@@ -450,7 +451,7 @@ TEST(VirtualArenaTest, InvalidDriverBaseVaUnsortedDuplicatesAndResetSyncFault) {
     {
         FakeVmmDriver driver;
         StreamQuiescer quiescer(driver.make_ops());
-        ASSERT_EQ(quiescer.register_stream(make_stream(0x88U)), WI_OK);
+        ASSERT_EQ(quiescer.register_stream(make_stream(0x88U)), WARP_OK);
         {
             auto res = create_reservoir_or_fail(driver, 8ULL);
             ASSERT_NE(res, nullptr);
@@ -460,22 +461,22 @@ TEST(VirtualArenaTest, InvalidDriverBaseVaUnsortedDuplicatesAndResetSyncFault) {
 
             // Unsorted non-adjacent duplicates rejected cleanly.
             const std::array<size_t, 3U> unsorted_dup = {2U, 0U, 2U};
-            EXPECT_EQ(arena.map_pages(unsorted_dup), WI_ERR_INVALID_ARG);
+            EXPECT_EQ(arena.map_pages(unsorted_dup), WARP_ERR_INVALID_ARG);
             EXPECT_EQ(arena.mapped_pages(), 0U);
 
             // Unsorted valid batch succeeds and unmaps in unsorted order cleanly.
             const std::array<size_t, 4U> unsorted_valid = {3U, 0U, 2U, 1U};
-            ASSERT_EQ(arena.map_pages(unsorted_valid), WI_OK);
+            ASSERT_EQ(arena.map_pages(unsorted_valid), WARP_OK);
             EXPECT_EQ(arena.mapped_pages(), 4U);
-            EXPECT_EQ(arena.unmap_pages(unsorted_dup), WI_ERR_INVALID_ARG);
+            EXPECT_EQ(arena.unmap_pages(unsorted_dup), WARP_ERR_INVALID_ARG);
             EXPECT_EQ(arena.mapped_pages(), 4U);
             const std::array<size_t, 4U> unsorted_unmap = {2U, 0U, 3U, 1U};
-            ASSERT_EQ(arena.unmap_pages(unsorted_unmap), WI_OK);
+            ASSERT_EQ(arena.unmap_pages(unsorted_unmap), WARP_OK);
             EXPECT_EQ(arena.mapped_pages(), 0U);
 
             // reset() when stream_synchronize faults during teardown must still unmap & free all.
-            ASSERT_EQ(arena.map_page(1U), WI_OK);
-            driver.inject_fault(VmmOp::StreamSynchronize, 1ULL, WI_ERR_CUDA);
+            ASSERT_EQ(arena.map_page(1U), WARP_OK);
+            driver.inject_fault(VmmOp::StreamSynchronize, 1ULL, WARP_ERR_CUDA);
             arena.reset();
             EXPECT_FALSE(arena.valid());
             EXPECT_EQ(res->in_use_pages(), 0U);
@@ -491,34 +492,34 @@ TEST(VirtualArenaTest, UnmapAndReplaceFaultInjectionAndPoisonedTeardown) {
     {
         FakeVmmDriver driver;
         StreamQuiescer quiescer(driver.make_ops());
-        ASSERT_EQ(quiescer.register_stream(make_stream(0x3U)), WI_OK);
+        ASSERT_EQ(quiescer.register_stream(make_stream(0x3U)), WARP_OK);
         {
             auto res = create_reservoir_or_fail(driver, 8ULL);
             ASSERT_NE(res, nullptr);
             auto out = VirtualArena::create(*res, quiescer, make_arena_cfg(2ULL * kVmmPageBytes));
             ASSERT_TRUE(out.ok());
             VirtualArena arena = std::move(*out.value);
-            ASSERT_EQ(arena.map_page(0U), WI_OK);
+            ASSERT_EQ(arena.map_page(0U), WARP_OK);
             const VmmPhysHandle h0 = arena.page_handle(0U);
 
-            driver.inject_fault(VmmOp::StreamSynchronize, 1ULL, WI_ERR_CUDA);
-            EXPECT_EQ(arena.unmap_page(0U), WI_ERR_CUDA);
+            driver.inject_fault(VmmOp::StreamSynchronize, 1ULL, WARP_ERR_CUDA);
+            EXPECT_EQ(arena.unmap_page(0U), WARP_ERR_CUDA);
             EXPECT_FALSE(arena.is_poisoned());
             EXPECT_TRUE(arena.is_page_mapped(0U));
             EXPECT_EQ(arena.page_handle(0U), h0);
 
-            driver.inject_fault(VmmOp::MemUnmap, 1ULL, WI_ERR_CUDA);
-            EXPECT_EQ(arena.unmap_page(0U), WI_ERR_CUDA);
+            driver.inject_fault(VmmOp::MemUnmap, 1ULL, WARP_ERR_CUDA);
+            EXPECT_EQ(arena.unmap_page(0U), WARP_ERR_CUDA);
             EXPECT_FALSE(arena.is_poisoned());
             EXPECT_TRUE(arena.is_page_mapped(0U));
             EXPECT_EQ(arena.page_handle(0U), h0);
             EXPECT_EQ(res->in_use_pages(), 1U);
 
             // Fault on MemMap(Zero) during unmap_page poisons arena and returns physical handle.
-            driver.inject_fault(VmmOp::MemMap, 1ULL, WI_ERR_INTERNAL);
-            EXPECT_EQ(arena.unmap_page(0U), WI_ERR_INTERNAL);
+            driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_INTERNAL);
+            EXPECT_EQ(arena.unmap_page(0U), WARP_ERR_INTERNAL);
             EXPECT_TRUE(arena.is_poisoned());
-            EXPECT_EQ(arena.poison_status(), WI_ERR_INTERNAL);
+            EXPECT_EQ(arena.poison_status(), WARP_ERR_INTERNAL);
             EXPECT_EQ(res->in_use_pages(), 0U);
         }
         driver.expect_zero_leaks();
@@ -534,12 +535,12 @@ TEST(VirtualArenaTest, UnmapAndReplaceFaultInjectionAndPoisonedTeardown) {
             auto out = VirtualArena::create(*res, quiescer, make_arena_cfg(2ULL * kVmmPageBytes));
             ASSERT_TRUE(out.ok());
             VirtualArena arena = std::move(*out.value);
-            ASSERT_EQ(arena.map_page(0U), WI_OK);
+            ASSERT_EQ(arena.map_page(0U), WARP_OK);
 
-            driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WI_ERR_CUDA);
-            EXPECT_EQ(arena.unmap_page(0U), WI_ERR_CUDA);
+            driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WARP_ERR_CUDA);
+            EXPECT_EQ(arena.unmap_page(0U), WARP_ERR_CUDA);
             EXPECT_TRUE(arena.is_poisoned());
-            EXPECT_EQ(arena.poison_status(), WI_ERR_CUDA);
+            EXPECT_EQ(arena.poison_status(), WARP_ERR_CUDA);
             EXPECT_EQ(res->in_use_pages(), 0U);
         }
         driver.expect_zero_leaks();
@@ -549,39 +550,39 @@ TEST(VirtualArenaTest, UnmapAndReplaceFaultInjectionAndPoisonedTeardown) {
     {
         FakeVmmDriver driver;
         StreamQuiescer quiescer(driver.make_ops());
-        ASSERT_EQ(quiescer.register_stream(make_stream(0x4U)), WI_OK);
+        ASSERT_EQ(quiescer.register_stream(make_stream(0x4U)), WARP_OK);
         {
             auto res = create_reservoir_or_fail(driver, 8ULL);
             ASSERT_NE(res, nullptr);
             auto out = VirtualArena::create(*res, quiescer, make_arena_cfg(2ULL * kVmmPageBytes));
             ASSERT_TRUE(out.ok());
             VirtualArena arena = std::move(*out.value);
-            ASSERT_EQ(arena.map_page(0U), WI_OK);
+            ASSERT_EQ(arena.map_page(0U), WARP_OK);
             const VmmPhysHandle h0 = arena.page_handle(0U);
 
             // MemCreate fails (free pool is empty).
-            driver.inject_fault(VmmOp::MemCreate, 1ULL, WI_ERR_OUT_OF_MEMORY);
-            EXPECT_EQ(arena.replace_page(0U), WI_ERR_OUT_OF_MEMORY);
+            driver.inject_fault(VmmOp::MemCreate, 1ULL, WARP_ERR_OUT_OF_MEMORY);
+            EXPECT_EQ(arena.replace_page(0U), WARP_ERR_OUT_OF_MEMORY);
             EXPECT_FALSE(arena.is_poisoned());
             EXPECT_EQ(arena.page_handle(0U), h0);
 
             // StreamSynchronize fails -> keeps h0, returns acquired B to pool.
-            driver.inject_fault(VmmOp::StreamSynchronize, 1ULL, WI_ERR_CUDA);
-            EXPECT_EQ(arena.replace_page(0U), WI_ERR_CUDA);
+            driver.inject_fault(VmmOp::StreamSynchronize, 1ULL, WARP_ERR_CUDA);
+            EXPECT_EQ(arena.replace_page(0U), WARP_ERR_CUDA);
             EXPECT_FALSE(arena.is_poisoned());
             EXPECT_EQ(arena.page_handle(0U), h0);
             EXPECT_EQ(res->in_use_pages(), 1U);
 
             // MemUnmap fails -> keeps h0, returns B to pool.
-            driver.inject_fault(VmmOp::MemUnmap, 1ULL, WI_ERR_CUDA);
-            EXPECT_EQ(arena.replace_page(0U), WI_ERR_CUDA);
+            driver.inject_fault(VmmOp::MemUnmap, 1ULL, WARP_ERR_CUDA);
+            EXPECT_EQ(arena.replace_page(0U), WARP_ERR_CUDA);
             EXPECT_FALSE(arena.is_poisoned());
             EXPECT_EQ(arena.page_handle(0U), h0);
             EXPECT_EQ(res->in_use_pages(), 1U);
 
             // MemMap(B) fails -> rolls back to ZeroPageRead, both A and B returned to pool.
-            driver.inject_fault(VmmOp::MemMap, 1ULL, WI_ERR_CUDA);
-            EXPECT_EQ(arena.replace_page(0U), WI_ERR_CUDA);
+            driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_CUDA);
+            EXPECT_EQ(arena.replace_page(0U), WARP_ERR_CUDA);
             EXPECT_FALSE(arena.is_poisoned());
             EXPECT_FALSE(arena.is_page_mapped(0U));
             EXPECT_EQ(arena.mapped_pages(), 0U);
@@ -590,20 +591,20 @@ TEST(VirtualArenaTest, UnmapAndReplaceFaultInjectionAndPoisonedTeardown) {
             EXPECT_EQ(driver.mapping_prot(arena.page_va(0U)), VmmAccessProt::Read);
 
             // Re-map and fail MemSetAccess(RW) -> rolls back to ZeroPageRead cleanly.
-            ASSERT_EQ(arena.map_page(0U), WI_OK);
-            driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WI_ERR_CUDA);
-            EXPECT_EQ(arena.replace_page(0U), WI_ERR_CUDA);
+            ASSERT_EQ(arena.map_page(0U), WARP_OK);
+            driver.inject_fault(VmmOp::MemSetAccess, 1ULL, WARP_ERR_CUDA);
+            EXPECT_EQ(arena.replace_page(0U), WARP_ERR_CUDA);
             EXPECT_FALSE(arena.is_poisoned());
             EXPECT_FALSE(arena.is_page_mapped(0U));
             EXPECT_EQ(res->in_use_pages(), 0U);
 
             // Re-map and fail both MemMap(B) and rollback MemMap(Zero) -> terminal poisoned.
-            ASSERT_EQ(arena.map_page(0U), WI_OK);
-            driver.inject_fault(VmmOp::MemMap, 1ULL, WI_ERR_CUDA);
-            driver.inject_fault(VmmOp::MemMap, 2ULL, WI_ERR_INTERNAL);
-            EXPECT_EQ(arena.replace_page(0U), WI_ERR_CUDA);
+            ASSERT_EQ(arena.map_page(0U), WARP_OK);
+            driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_CUDA);
+            driver.inject_fault(VmmOp::MemMap, 2ULL, WARP_ERR_INTERNAL);
+            EXPECT_EQ(arena.replace_page(0U), WARP_ERR_CUDA);
             EXPECT_TRUE(arena.is_poisoned());
-            EXPECT_EQ(arena.poison_status(), WI_ERR_CUDA);
+            EXPECT_EQ(arena.poison_status(), WARP_ERR_CUDA);
         }
         driver.expect_zero_leaks();
     }
@@ -623,48 +624,48 @@ TEST(VirtualArenaTest, NegativeControlsAndMoveSemantics) {
         VirtualArena arena = std::move(*out.value);
 
         // Guard pages (internal 2, trailing 4) and out-of-range page (5) rejected.
-        EXPECT_EQ(arena.map_page(2U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.map_page(4U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.map_page(5U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.unmap_page(2U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.unmap_page(4U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.unmap_page(5U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.replace_page(0U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.replace_page(2U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.replace_page(5U), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.map_page(2U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.map_page(4U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.map_page(5U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.unmap_page(2U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.unmap_page(4U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.unmap_page(5U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.replace_page(0U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.replace_page(2U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.replace_page(5U), WARP_ERR_INVALID_ARG);
 
         // Ranges crossing guard or overflowing rejected.
-        EXPECT_EQ(arena.map_range(1U, 2U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.map_range(3U, 2U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.map_range(std::numeric_limits<size_t>::max(), 2U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.unmap_range(std::numeric_limits<size_t>::max(), 2U), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.map_range(1U, 2U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.map_range(3U, 2U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.map_range(std::numeric_limits<size_t>::max(), 2U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.unmap_range(std::numeric_limits<size_t>::max(), 2U), WARP_ERR_INVALID_ARG);
 
         // Empty batch/range is a valid no-op.
-        EXPECT_EQ(arena.map_pages({}), WI_OK);
-        EXPECT_EQ(arena.unmap_pages({}), WI_OK);
-        EXPECT_EQ(arena.map_range(0U, 0U), WI_OK);
-        EXPECT_EQ(arena.unmap_range(0U, 0U), WI_OK);
+        EXPECT_EQ(arena.map_pages({}), WARP_OK);
+        EXPECT_EQ(arena.unmap_pages({}), WARP_OK);
+        EXPECT_EQ(arena.map_range(0U, 0U), WARP_OK);
+        EXPECT_EQ(arena.unmap_range(0U, 0U), WARP_OK);
 
         // Duplicate indices in batch rejected.
         const std::array<size_t, 2U> dup = {0U, 0U};
-        EXPECT_EQ(arena.map_pages(dup), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.map_pages(dup), WARP_ERR_INVALID_ARG);
 
         // Map already-mapped and double-unmap rejected.
-        ASSERT_EQ(arena.map_page(0U), WI_OK);
-        EXPECT_EQ(arena.map_page(0U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.unmap_pages(dup), WI_ERR_INVALID_ARG);
-        ASSERT_EQ(arena.unmap_page(0U), WI_OK);
-        EXPECT_EQ(arena.unmap_page(0U), WI_ERR_INVALID_ARG);
+        ASSERT_EQ(arena.map_page(0U), WARP_OK);
+        EXPECT_EQ(arena.map_page(0U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.unmap_pages(dup), WARP_ERR_INVALID_ARG);
+        ASSERT_EQ(arena.unmap_page(0U), WARP_OK);
+        EXPECT_EQ(arena.unmap_page(0U), WARP_ERR_INVALID_ARG);
 
         // Move constructor and move assignment (including overwriting a live arena).
-        ASSERT_EQ(arena.map_page(1U), WI_OK);
+        ASSERT_EQ(arena.map_page(1U), WARP_OK);
         const VmmDevicePtr orig_va = arena.base_va();
         VirtualArena moved_ctor(steal(arena));
         EXPECT_FALSE(arena.valid());
         EXPECT_EQ(arena.base_va(), 0ULL);
-        EXPECT_EQ(arena.map_page(0U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.unmap_page(0U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(arena.replace_page(0U), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.map_page(0U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.unmap_page(0U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(arena.replace_page(0U), WARP_ERR_INVALID_ARG);
         EXPECT_TRUE(moved_ctor.valid());
         EXPECT_EQ(moved_ctor.base_va(), orig_va);
         EXPECT_EQ(moved_ctor.mapped_pages(), 1U);
@@ -672,7 +673,7 @@ TEST(VirtualArenaTest, NegativeControlsAndMoveSemantics) {
         auto out2 = VirtualArena::create(*res, quiescer, make_arena_cfg(2ULL * kVmmPageBytes));
         ASSERT_TRUE(out2.ok());
         VirtualArena target = std::move(*out2.value);
-        ASSERT_EQ(target.map_page(0U), WI_OK);
+        ASSERT_EQ(target.map_page(0U), WARP_OK);
         EXPECT_EQ(res->in_use_pages(), 2U);
 
         move_assign(target, moved_ctor);
@@ -686,4 +687,4 @@ TEST(VirtualArenaTest, NegativeControlsAndMoveSemantics) {
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

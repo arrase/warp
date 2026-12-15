@@ -1,9 +1,9 @@
 #pragma once
 
-#include "warpinfer/nvml.hpp"
-#include "warpinfer/platform.hpp"
-#include "warpinfer/prober_core.hpp"
-#include "warpinfer/warp_format.hpp"
+#include "warp/nvml.hpp"
+#include "warp/platform.hpp"
+#include "warp/prober_core.hpp"
+#include "warp/warp_format.hpp"
 
 #include <chrono>
 #include <compare>
@@ -16,7 +16,7 @@
 #include <string_view>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 inline constexpr uint32_t kBenchSchemaVersion = 1;
 inline constexpr int kMinWarmupIters = 1;
@@ -195,4 +195,4 @@ struct BenchCliParseResult {
 [[nodiscard]] BenchResult run_vmm_bench(const VmmBenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options);
 
-} // namespace warpinfer
+} // namespace warp

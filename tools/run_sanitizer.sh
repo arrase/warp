@@ -95,8 +95,8 @@ else
 fi
 
 if [[ -z "${RED_CONTROL}" ]]; then
-  if [[ -n "${WARPINFER_BUILD_DIR:-}" && -x "${WARPINFER_BUILD_DIR}/red_control" ]]; then
-    RED_CONTROL="${WARPINFER_BUILD_DIR}/red_control"
+  if [[ -n "${WARP_BUILD_DIR:-}" && -x "${WARP_BUILD_DIR}/red_control" ]]; then
+    RED_CONTROL="${WARP_BUILD_DIR}/red_control"
   elif [[ -x "${REPO_ROOT}/build/red_control" ]]; then
     RED_CONTROL="${REPO_ROOT}/build/red_control"
   elif [[ ${#TARGET_ARGS[@]} -gt 0 ]]; then
@@ -108,7 +108,7 @@ if [[ -z "${RED_CONTROL}" ]]; then
 fi
 
 if [[ -z "${RED_CONTROL}" || ! -x "${RED_CONTROL}" ]]; then
-  echo "error: red_control binary not found; pass --red-control <path> or set WARPINFER_BUILD_DIR" >&2
+  echo "error: red_control binary not found; pass --red-control <path> or set WARP_BUILD_DIR" >&2
   exit 1
 fi
 

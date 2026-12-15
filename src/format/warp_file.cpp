@@ -1,4 +1,4 @@
-#include "warpinfer/warp_format.hpp"
+#include "warp/warp_format.hpp"
 
 #include "format_internal.hpp"
 
@@ -21,7 +21,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -587,4 +587,4 @@ void WarpFile::advise_dontneed(uint64_t offset, uint64_t length) const noexcept 
     }
 }
 
-} // namespace warpinfer
+} // namespace warp

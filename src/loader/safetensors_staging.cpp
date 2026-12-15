@@ -1,4 +1,4 @@
-#include "warpinfer/warp_loader.hpp"
+#include "warp/warp_loader.hpp"
 
 #include "loader_internal.hpp"
 
@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -678,4 +678,4 @@ SafetensorsCudaStaging::load(const SafetensorsCheckpoint& checkpoint,
     return Result<StagedSafetensorsResult>::success(std::move(result));
 }
 
-} // namespace warpinfer
+} // namespace warp

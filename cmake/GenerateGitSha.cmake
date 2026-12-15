@@ -14,7 +14,7 @@ get_filename_component(_output_dir "${OUTPUT_FILE}" DIRECTORY)
 file(MAKE_DIRECTORY "${_output_dir}")
 
 set(_tmp_file "${OUTPUT_FILE}.tmp")
-file(WRITE "${_tmp_file}" "#pragma once\n#define WARPINFER_GIT_SHA \"${_sha}\"\n")
+file(WRITE "${_tmp_file}" "#pragma once\n#define WARP_GIT_SHA \"${_sha}\"\n")
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_tmp_file}" "${OUTPUT_FILE}"
   RESULT_VARIABLE _copy_result

@@ -1,7 +1,7 @@
-#include "warpinfer/vmm.hpp"
+#include "warp/vmm.hpp"
 
-#include "warpinfer/cuda_driver_loader.hpp"
-#include "warpinfer/pinned_host_memory.hpp"
+#include "warp/cuda_driver_loader.hpp"
+#include "warp/pinned_host_memory.hpp"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -12,7 +12,7 @@
 #include <string>
 #include <utility>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 constexpr unsigned int kVmmCudaDriverVersion = 10020U;
@@ -100,31 +100,31 @@ struct VmmDriverTable {
     return missing;
 }
 
-[[nodiscard]] wi_status_t map_cu_result(CUresult res) noexcept {
+[[nodiscard]] warp_status_t map_cu_result(CUresult res) noexcept {
     switch (res) {
     case CUDA_SUCCESS:
-        return WI_OK;
+        return WARP_OK;
     case CUDA_ERROR_OUT_OF_MEMORY:
-        return WI_ERR_OUT_OF_MEMORY;
+        return WARP_ERR_OUT_OF_MEMORY;
     case CUDA_ERROR_INVALID_VALUE:
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     case CUDA_ERROR_NOT_SUPPORTED:
-        return WI_ERR_UNSUPPORTED_GPU;
+        return WARP_ERR_UNSUPPORTED_GPU;
     default:
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
 }
 
-[[nodiscard]] wi_status_t map_cuda_error(cudaError_t err) noexcept {
+[[nodiscard]] warp_status_t map_cuda_error(cudaError_t err) noexcept {
     switch (err) {
     case cudaSuccess:
-        return WI_OK;
+        return WARP_OK;
     case cudaErrorMemoryAllocation:
-        return WI_ERR_OUT_OF_MEMORY;
+        return WARP_ERR_OUT_OF_MEMORY;
     case cudaErrorInvalidValue:
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     default:
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
 }
 
@@ -145,21 +145,21 @@ struct VmmDriverTable {
     return prop;
 }
 
-[[nodiscard]] wi_status_t ensure_primary_context(int device_index, std::string& out_error) {
+[[nodiscard]] warp_status_t ensure_primary_context(int device_index, std::string& out_error) {
     if (device_index < 0) {
         out_error = "device_index must be >= 0";
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
 
     int dev_count = 0;
     if (const cudaError_t err = cudaGetDeviceCount(&dev_count); err != cudaSuccess) {
         out_error = std::string("cudaGetDeviceCount failed: ") + cudaGetErrorString(err);
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
     if (device_index >= dev_count) {
         out_error = "device_index " + std::to_string(device_index) +
                     " out of range (device_count=" + std::to_string(dev_count) + ")";
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
 
     if (const cudaError_t err = cudaSetDevice(device_index); err != cudaSuccess) {
@@ -171,13 +171,13 @@ struct VmmDriverTable {
                     cudaGetErrorString(err);
         return map_cuda_error(err);
     }
-    return WI_OK;
+    return WARP_OK;
 }
 
-wi_status_t cuda_query_vmm_support(VmmDriverContext* ctx, int device,
-                                   bool* out_supported) noexcept {
+warp_status_t cuda_query_vmm_support(VmmDriverContext* ctx, int device,
+                                     bool* out_supported) noexcept {
     if (ctx == nullptr || out_supported == nullptr) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     const auto* const table = reinterpret_cast<const VmmDriverTable*>(ctx);
     CUdevice cu_dev = 0;
@@ -191,13 +191,13 @@ wi_status_t cuda_query_vmm_support(VmmDriverContext* ctx, int device,
         return map_cu_result(res);
     }
     *out_supported = (supported == 1);
-    return WI_OK;
+    return WARP_OK;
 }
 
-wi_status_t cuda_get_allocation_granularity(VmmDriverContext* ctx, int device,
-                                            size_t* out_granularity) noexcept {
+warp_status_t cuda_get_allocation_granularity(VmmDriverContext* ctx, int device,
+                                              size_t* out_granularity) noexcept {
     if (ctx == nullptr || out_granularity == nullptr) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     const auto* const table = reinterpret_cast<const VmmDriverTable*>(ctx);
     const CUmemAllocationProp prop = make_device_alloc_prop(device);
@@ -205,10 +205,10 @@ wi_status_t cuda_get_allocation_granularity(VmmDriverContext* ctx, int device,
                                                                CU_MEM_ALLOC_GRANULARITY_MINIMUM));
 }
 
-wi_status_t cuda_mem_get_info(VmmDriverContext* /*ctx*/, int device, uint64_t* out_free_bytes,
-                              uint64_t* out_total_bytes) noexcept {
+warp_status_t cuda_mem_get_info(VmmDriverContext* /*ctx*/, int device, uint64_t* out_free_bytes,
+                                uint64_t* out_total_bytes) noexcept {
     if (out_free_bytes == nullptr || out_total_bytes == nullptr) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     int current_device = -1;
     if (const cudaError_t err = cudaGetDevice(&current_device); err != cudaSuccess) {
@@ -231,13 +231,13 @@ wi_status_t cuda_mem_get_info(VmmDriverContext* /*ctx*/, int device, uint64_t* o
     }
     *out_free_bytes = static_cast<uint64_t>(free_sz);
     *out_total_bytes = static_cast<uint64_t>(total_sz);
-    return WI_OK;
+    return WARP_OK;
 }
 
-wi_status_t cuda_mem_create(VmmDriverContext* ctx, int device, size_t bytes,
-                            VmmPhysHandle* out_handle) noexcept {
+warp_status_t cuda_mem_create(VmmDriverContext* ctx, int device, size_t bytes,
+                              VmmPhysHandle* out_handle) noexcept {
     if (ctx == nullptr || out_handle == nullptr) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     const auto* const table = reinterpret_cast<const VmmDriverTable*>(ctx);
     const CUmemAllocationProp prop = make_device_alloc_prop(device);
@@ -246,21 +246,21 @@ wi_status_t cuda_mem_create(VmmDriverContext* ctx, int device, size_t bytes,
         return map_cu_result(res);
     }
     *out_handle = static_cast<VmmPhysHandle>(handle);
-    return WI_OK;
+    return WARP_OK;
 }
 
-wi_status_t cuda_mem_release(VmmDriverContext* ctx, VmmPhysHandle handle) noexcept {
+warp_status_t cuda_mem_release(VmmDriverContext* ctx, VmmPhysHandle handle) noexcept {
     if (ctx == nullptr) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     const auto* const table = reinterpret_cast<const VmmDriverTable*>(ctx);
     return map_cu_result(table->mem_release(static_cast<CUmemGenericAllocationHandle>(handle)));
 }
 
-wi_status_t cuda_mem_address_reserve(VmmDriverContext* ctx, size_t bytes, size_t alignment,
-                                     VmmDevicePtr* out_va) noexcept {
+warp_status_t cuda_mem_address_reserve(VmmDriverContext* ctx, size_t bytes, size_t alignment,
+                                       VmmDevicePtr* out_va) noexcept {
     if (ctx == nullptr || out_va == nullptr || alignment == 0U) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     const auto* const table = reinterpret_cast<const VmmDriverTable*>(ctx);
     CUdeviceptr ptr = 0ULL;
@@ -269,39 +269,39 @@ wi_status_t cuda_mem_address_reserve(VmmDriverContext* ctx, size_t bytes, size_t
         return map_cu_result(res);
     }
     *out_va = static_cast<VmmDevicePtr>(ptr);
-    return WI_OK;
+    return WARP_OK;
 }
 
-wi_status_t cuda_mem_address_free(VmmDriverContext* ctx, VmmDevicePtr va, size_t bytes) noexcept {
+warp_status_t cuda_mem_address_free(VmmDriverContext* ctx, VmmDevicePtr va, size_t bytes) noexcept {
     if (ctx == nullptr) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     const auto* const table = reinterpret_cast<const VmmDriverTable*>(ctx);
     return map_cu_result(table->mem_address_free(static_cast<CUdeviceptr>(va), bytes));
 }
 
-wi_status_t cuda_mem_map(VmmDriverContext* ctx, VmmDevicePtr va, size_t bytes, size_t offset,
-                         VmmPhysHandle handle) noexcept {
+warp_status_t cuda_mem_map(VmmDriverContext* ctx, VmmDevicePtr va, size_t bytes, size_t offset,
+                           VmmPhysHandle handle) noexcept {
     if (ctx == nullptr) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     const auto* const table = reinterpret_cast<const VmmDriverTable*>(ctx);
     return map_cu_result(table->mem_map(static_cast<CUdeviceptr>(va), bytes, offset,
                                         static_cast<CUmemGenericAllocationHandle>(handle), 0ULL));
 }
 
-wi_status_t cuda_mem_unmap(VmmDriverContext* ctx, VmmDevicePtr va, size_t bytes) noexcept {
+warp_status_t cuda_mem_unmap(VmmDriverContext* ctx, VmmDevicePtr va, size_t bytes) noexcept {
     if (ctx == nullptr) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     const auto* const table = reinterpret_cast<const VmmDriverTable*>(ctx);
     return map_cu_result(table->mem_unmap(static_cast<CUdeviceptr>(va), bytes));
 }
 
-wi_status_t cuda_mem_set_access(VmmDriverContext* ctx, int device, VmmDevicePtr va, size_t bytes,
-                                VmmAccessProt prot) noexcept {
+warp_status_t cuda_mem_set_access(VmmDriverContext* ctx, int device, VmmDevicePtr va, size_t bytes,
+                                  VmmAccessProt prot) noexcept {
     if (ctx == nullptr) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     const auto* const table = reinterpret_cast<const VmmDriverTable*>(ctx);
     CUmemAccessDesc desc{};
@@ -311,10 +311,10 @@ wi_status_t cuda_mem_set_access(VmmDriverContext* ctx, int device, VmmDevicePtr 
     return map_cu_result(table->mem_set_access(static_cast<CUdeviceptr>(va), bytes, &desc, 1U));
 }
 
-wi_status_t cuda_mem_get_access(VmmDriverContext* ctx, int device, VmmDevicePtr va,
-                                VmmAccessProt* out_prot) noexcept {
+warp_status_t cuda_mem_get_access(VmmDriverContext* ctx, int device, VmmDevicePtr va,
+                                  VmmAccessProt* out_prot) noexcept {
     if (ctx == nullptr || out_prot == nullptr) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     const auto* const table = reinterpret_cast<const VmmDriverTable*>(ctx);
     const CUmemLocation loc{CU_MEM_LOCATION_TYPE_DEVICE, device};
@@ -326,29 +326,29 @@ wi_status_t cuda_mem_get_access(VmmDriverContext* ctx, int device, VmmDevicePtr 
     switch (flags) {
     case static_cast<unsigned long long>(CU_MEM_ACCESS_FLAGS_PROT_NONE):
         *out_prot = VmmAccessProt::None;
-        return WI_OK;
+        return WARP_OK;
     case static_cast<unsigned long long>(CU_MEM_ACCESS_FLAGS_PROT_READ):
         *out_prot = VmmAccessProt::Read;
-        return WI_OK;
+        return WARP_OK;
     case static_cast<unsigned long long>(CU_MEM_ACCESS_FLAGS_PROT_READWRITE):
         *out_prot = VmmAccessProt::ReadWrite;
-        return WI_OK;
+        return WARP_OK;
     default:
-        return WI_ERR_CUDA;
+        return WARP_ERR_CUDA;
     }
 }
 
-wi_status_t cuda_mem_memset_async(VmmDriverContext* /*ctx*/, VmmDevicePtr va, int value,
-                                  size_t bytes, VmmStreamHandle stream) noexcept {
+warp_status_t cuda_mem_memset_async(VmmDriverContext* /*ctx*/, VmmDevicePtr va, int value,
+                                    size_t bytes, VmmStreamHandle stream) noexcept {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     void* const dst = reinterpret_cast<void*>(static_cast<uintptr_t>(va));
     return map_cuda_error(
         cudaMemsetAsync(dst, value, bytes, reinterpret_cast<cudaStream_t>(stream)));
 }
 
-wi_status_t cuda_mem_memcpy_h2d_async(VmmDriverContext* /*ctx*/, VmmDevicePtr dst_va,
-                                      const std::byte* src_host, size_t bytes,
-                                      VmmStreamHandle stream) noexcept {
+warp_status_t cuda_mem_memcpy_h2d_async(VmmDriverContext* /*ctx*/, VmmDevicePtr dst_va,
+                                        const std::byte* src_host, size_t bytes,
+                                        VmmStreamHandle stream) noexcept {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     void* const dst = reinterpret_cast<void*>(static_cast<uintptr_t>(dst_va));
     return map_cuda_error(cudaMemcpyAsync(dst, static_cast<const void*>(src_host), bytes,
@@ -356,7 +356,7 @@ wi_status_t cuda_mem_memcpy_h2d_async(VmmDriverContext* /*ctx*/, VmmDevicePtr ds
                                           reinterpret_cast<cudaStream_t>(stream)));
 }
 
-wi_status_t cuda_stream_synchronize(VmmDriverContext* /*ctx*/, VmmStreamHandle stream) noexcept {
+warp_status_t cuda_stream_synchronize(VmmDriverContext* /*ctx*/, VmmStreamHandle stream) noexcept {
     return map_cuda_error(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream)));
 }
 
@@ -364,14 +364,14 @@ wi_status_t cuda_stream_synchronize(VmmDriverContext* /*ctx*/, VmmStreamHandle s
 
 VmmOutcome<VmmCudaDeviceInfo> query_cuda_vmm_device_info(int device_index) {
     std::string init_error;
-    if (const wi_status_t st = ensure_primary_context(device_index, init_error); st != WI_OK) {
+    if (const warp_status_t st = ensure_primary_context(device_index, init_error); st != WARP_OK) {
         return VmmOutcome<VmmCudaDeviceInfo>::failure(st, std::move(init_error));
     }
 
     const VmmDriverTable& table = cached_vmm_driver_table();
     if (!table.all_resolved) {
         return VmmOutcome<VmmCudaDeviceInfo>::failure(
-            WI_ERR_UNSUPPORTED_GPU,
+            WARP_ERR_UNSUPPORTED_GPU,
             "failed to resolve required CUDA VMM driver symbol(s) (v10020): " +
                 format_missing_symbols(table));
     }
@@ -394,8 +394,8 @@ VmmOutcome<VmmCudaDeviceInfo> query_cuda_vmm_device_info(int device_index) {
     }
     if (supported != 1) {
         return VmmOutcome<VmmCudaDeviceInfo>::failure(
-            WI_ERR_UNSUPPORTED_GPU, "CUDA device " + std::to_string(device_index) +
-                                        " does not support Virtual Memory Management");
+            WARP_ERR_UNSUPPORTED_GPU, "CUDA device " + std::to_string(device_index) +
+                                          " does not support Virtual Memory Management");
     }
 
     const CUmemAllocationProp prop = make_device_alloc_prop(device_index);
@@ -409,9 +409,9 @@ VmmOutcome<VmmCudaDeviceInfo> query_cuda_vmm_device_info(int device_index) {
     }
     if (!is_valid_vmm_granularity(min_granularity)) {
         return VmmOutcome<VmmCudaDeviceInfo>::failure(
-            WI_ERR_UNSUPPORTED_GPU, "CUDA device " + std::to_string(device_index) +
-                                        " reported unsupported VMM minimum granularity: " +
-                                        std::to_string(min_granularity) + " bytes");
+            WARP_ERR_UNSUPPORTED_GPU, "CUDA device " + std::to_string(device_index) +
+                                          " reported unsupported VMM minimum granularity: " +
+                                          std::to_string(min_granularity) + " bytes");
     }
 
     return VmmOutcome<VmmCudaDeviceInfo>::success(VmmCudaDeviceInfo{
@@ -456,4 +456,4 @@ PhysicalPageReservoirConfig make_cuda_reservoir_config(const TierBudget& budget,
         [&pinned]() noexcept { return pinned.active_mmu_vram_overhead_bytes(); }, init_stream);
 }
 
-} // namespace warpinfer
+} // namespace warp

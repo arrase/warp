@@ -1,8 +1,8 @@
+#include "warp/hash.hpp"
+#include "warp/warp_convert.hpp"
+#include "warp/warp_format.hpp"
+#include "warp/warp_verify.hpp"
 #include "warp_convert_test_helpers.hpp"
-#include "warpinfer/hash.hpp"
-#include "warpinfer/warp_convert.hpp"
-#include "warpinfer/warp_format.hpp"
-#include "warpinfer/warp_verify.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 void patch_header_and_resign(const std::filesystem::path& path,
@@ -681,4 +681,4 @@ TEST(WarpVerifyNegativeTest, MetaNonObjectFootprintAndSingleThreadVerifyPaths) {
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

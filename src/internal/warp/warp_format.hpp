@@ -1,7 +1,7 @@
 #pragma once
 
-#include "warpinfer/hash.hpp"
-#include "warpinfer/safetensors.hpp"
+#include "warp/hash.hpp"
+#include "warp/safetensors.hpp"
 
 #include <array>
 #include <atomic>
@@ -16,9 +16,9 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
-inline constexpr std::array<char, 8> kWarpMagic = {'W', 'A', 'R', 'P', 'I', 'N', 'F', 'R'};
+inline constexpr std::array<char, 8> kWarpMagic = {'W', 'A', 'R', 'P', 'F', 'I', 'L', 'E'};
 inline constexpr uint32_t kWarpVersion = 1U;
 inline constexpr uint64_t kWarpHeaderSize = 65536ULL;
 inline constexpr size_t kWarpMaxSections = 511U;
@@ -374,4 +374,4 @@ class WarpWriter {
     std::vector<SectionEntry> sections_;
 };
 
-} // namespace warpinfer
+} // namespace warp

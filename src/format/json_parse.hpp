@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <nlohmann/json.hpp>
 
-namespace warpinfer::detail {
+namespace warp::detail {
 
 inline bool parse_u64(const nlohmann::json& j, uint64_t& out) {
     if (j.is_boolean()) {
@@ -24,4 +24,4 @@ inline bool parse_u64(const nlohmann::json& j, uint64_t& out) {
     return false;
 }
 
-} // namespace warpinfer::detail
+} // namespace warp::detail

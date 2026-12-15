@@ -1,8 +1,8 @@
 #pragma once
 
-#include "warpinfer/vmm_reservoir.hpp"
+#include "warp/vmm_reservoir.hpp"
 
-namespace warpinfer {
+namespace warp {
 
 struct VmmCudaDeviceInfo {
     int device_index = 0;
@@ -23,4 +23,4 @@ struct VmmCudaDeviceInfo {
 make_cuda_reservoir_config(const TierBudget& budget, uint64_t desktop_reserve_bytes,
                            VmmStreamHandle init_stream = nullptr);
 
-} // namespace warpinfer
+} // namespace warp

@@ -1,9 +1,9 @@
 #include "golden.hpp"
+#include "warp/safetensors.hpp"
+#include "warp/warp_convert.hpp"
+#include "warp/warp_format.hpp"
+#include "warp/warp_verify.hpp"
 #include "warp_convert_test_helpers.hpp"
-#include "warpinfer/safetensors.hpp"
-#include "warpinfer/warp_convert.hpp"
-#include "warpinfer/warp_format.hpp"
-#include "warpinfer/warp_verify.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,7 +27,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 std::vector<double> decode_raw_to_f64(std::span<const std::byte> raw, WarpCodec codec) {
@@ -762,11 +762,11 @@ void verify_oracle_int4_tensor(const WarpFile& wf, const SectionEntry& sec,
 }
 
 TEST(RealModelOracleParityTest, VerifiesRealWarpAgainstWarpGoldenOracleWhenConfigured) {
-    const char* golden_env = std::getenv("WARPINFER_GOLDEN_DIR");
-    const char* warp_env = std::getenv("WARPINFER_REAL_WARP_PATH");
+    const char* golden_env = std::getenv("WARP_GOLDEN_DIR");
+    const char* warp_env = std::getenv("WARP_REAL_WARP_PATH");
     if (golden_env == nullptr || golden_env[0] == '\0' || warp_env == nullptr ||
         warp_env[0] == '\0') {
-        GTEST_SKIP() << "Set WARPINFER_GOLDEN_DIR and WARPINFER_REAL_WARP_PATH to run real-model "
+        GTEST_SKIP() << "Set WARP_GOLDEN_DIR and WARP_REAL_WARP_PATH to run real-model "
                         "oracle parity";
     }
     auto has_parent_component = [](const char* raw_path) {
@@ -783,7 +783,7 @@ TEST(RealModelOracleParityTest, VerifiesRealWarpAgainstWarpGoldenOracleWhenConfi
 
     std::error_code ec;
     const std::filesystem::path warp_canon = std::filesystem::canonical(warp_env, ec);
-    ASSERT_FALSE(ec) << "Invalid WARPINFER_REAL_WARP_PATH: " << ec.message();
+    ASSERT_FALSE(ec) << "Invalid WARP_REAL_WARP_PATH: " << ec.message();
     ASSERT_TRUE(std::filesystem::is_regular_file(warp_canon, ec)) << warp_canon;
     ASSERT_EQ(warp_canon.extension(), ".warp") << warp_canon;
 
@@ -827,7 +827,7 @@ TEST(RealModelOracleParityTest, VerifiesRealWarpAgainstWarpGoldenOracleWhenConfi
               << '\n';
 }
 
-#if defined(WARPINFER_CONVERT_BIN) && defined(WARPINFER_VERIFY_BIN)
+#if defined(WARP_CONVERT_BIN) && defined(WARP_VERIFY_BIN)
 int run_process(const std::vector<std::string>& argv_vec) {
     const pid_t pid = ::fork();
     if (pid == 0) {
@@ -853,20 +853,20 @@ TEST(CliExecutablesTest, EndToEndWarpConvertAndWarpVerifyBinaries) {
     const auto out_warp = tmp.path / "cli_out.warp";
     write_synthetic_gemma4_checkpoint(ckpt_dir, build_synthetic_gemma4_tensors(), false);
 
-    EXPECT_EQ(run_process({WARPINFER_CONVERT_BIN, "--help"}), 0);
-    EXPECT_NE(run_process({WARPINFER_CONVERT_BIN, "--bogus"}), 0);
-    EXPECT_NE(run_process({WARPINFER_CONVERT_BIN, "--input", (tmp.path / "missing").string(),
-                           "--output", out_warp.string()}),
+    EXPECT_EQ(run_process({WARP_CONVERT_BIN, "--help"}), 0);
+    EXPECT_NE(run_process({WARP_CONVERT_BIN, "--bogus"}), 0);
+    EXPECT_NE(run_process({WARP_CONVERT_BIN, "--input", (tmp.path / "missing").string(), "--output",
+                           out_warp.string()}),
               0);
-    EXPECT_EQ(run_process({WARPINFER_CONVERT_BIN, "--input", ckpt_dir.string(), "--output",
+    EXPECT_EQ(run_process({WARP_CONVERT_BIN, "--input", ckpt_dir.string(), "--output",
                            out_warp.string(), "--threads", "2"}),
               0);
 
-    EXPECT_EQ(run_process({WARPINFER_VERIFY_BIN, "--help"}), 0);
-    EXPECT_NE(run_process({WARPINFER_VERIFY_BIN, "--bogus"}), 0);
-    EXPECT_EQ(run_process({WARPINFER_VERIFY_BIN, out_warp.string(), "--quick"}), 0);
-    EXPECT_EQ(run_process({WARPINFER_VERIFY_BIN, out_warp.string(), "--json"}), 0);
-    EXPECT_EQ(run_process({WARPINFER_VERIFY_BIN, out_warp.string()}), 0);
+    EXPECT_EQ(run_process({WARP_VERIFY_BIN, "--help"}), 0);
+    EXPECT_NE(run_process({WARP_VERIFY_BIN, "--bogus"}), 0);
+    EXPECT_EQ(run_process({WARP_VERIFY_BIN, out_warp.string(), "--quick"}), 0);
+    EXPECT_EQ(run_process({WARP_VERIFY_BIN, out_warp.string(), "--json"}), 0);
+    EXPECT_EQ(run_process({WARP_VERIFY_BIN, out_warp.string()}), 0);
 
     // Tamper 1 bit in header -> warp-verify must exit non-zero.
     {
@@ -879,9 +879,9 @@ TEST(CliExecutablesTest, EndToEndWarpConvertAndWarpVerifyBinaries) {
         f.seekp(128);
         f.write(&b, 1);
     }
-    EXPECT_NE(run_process({WARPINFER_VERIFY_BIN, out_warp.string()}), 0);
+    EXPECT_NE(run_process({WARP_VERIFY_BIN, out_warp.string()}), 0);
 }
 #endif
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

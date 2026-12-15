@@ -1,5 +1,5 @@
-#include "warpinfer.h"
-#include "warpinfer/prober_core.hpp"
+#include "warp.h"
+#include "warp/prober_core.hpp"
 
 #include <cstddef>
 #include <iostream>
@@ -12,5 +12,5 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
-    return warpinfer::run_probe_cli(args, wi_prober_run, std::cout, std::cerr);
+    return warp::run_probe_cli(args, warp_prober_run, std::cout, std::cerr);
 }

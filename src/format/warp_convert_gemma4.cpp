@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer::detail {
+namespace warp::detail {
 
 namespace {
 
@@ -553,4 +553,4 @@ Result<std::string> build_gemma4_meta_json(const ConvertOptions& options, WarpAr
         "failed to converge meta footprint byte size to fixed point");
 }
 
-} // namespace warpinfer::detail
+} // namespace warp::detail

@@ -1,8 +1,8 @@
 #pragma once
 
-#include "warpinfer.h"
-#include "warpinfer/host_memory.hpp"
-#include "warpinfer/prober_core.hpp"
+#include "warp.h"
+#include "warp/host_memory.hpp"
+#include "warp/prober_core.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 inline constexpr uint64_t kVmmPageBytes = kHugePageAlign2M;
 inline constexpr uint32_t kVmmPageShift = 21U;
@@ -40,15 +40,15 @@ enum class VmmAccessProt : uint8_t {
 
 template <typename T> struct VmmOutcome {
     std::optional<T> value;
-    wi_status_t status = WI_OK;
+    warp_status_t status = WARP_OK;
     std::string error;
 
-    [[nodiscard]] bool ok() const noexcept { return status == WI_OK && value.has_value(); }
+    [[nodiscard]] bool ok() const noexcept { return status == WARP_OK && value.has_value(); }
     [[nodiscard]] explicit operator bool() const noexcept { return ok(); }
 
-    static VmmOutcome<T> success(T val) { return VmmOutcome<T>{std::move(val), WI_OK, {}}; }
+    static VmmOutcome<T> success(T val) { return VmmOutcome<T>{std::move(val), WARP_OK, {}}; }
 
-    static VmmOutcome<T> failure(wi_status_t st, std::string msg = {}) {
+    static VmmOutcome<T> failure(warp_status_t st, std::string msg = {}) {
         return VmmOutcome<T>{std::nullopt, st, std::move(msg)};
     }
 };
@@ -66,34 +66,34 @@ struct VmmDriverOps {
     VmmDriverContext* ctx = nullptr;
     int device_index = 0;
 
-    wi_status_t (*query_vmm_support)(VmmDriverContext* ctx, int device,
-                                     bool* out_supported) noexcept = nullptr;
-    wi_status_t (*get_allocation_granularity)(VmmDriverContext* ctx, int device,
-                                              size_t* out_granularity) noexcept = nullptr;
-    wi_status_t (*mem_get_info)(VmmDriverContext* ctx, int device, uint64_t* out_free_bytes,
-                                uint64_t* out_total_bytes) noexcept = nullptr;
-    wi_status_t (*mem_create)(VmmDriverContext* ctx, int device, size_t bytes,
-                              VmmPhysHandle* out_handle) noexcept = nullptr;
-    wi_status_t (*mem_release)(VmmDriverContext* ctx, VmmPhysHandle handle) noexcept = nullptr;
-    wi_status_t (*mem_address_reserve)(VmmDriverContext* ctx, size_t bytes, size_t alignment,
-                                       VmmDevicePtr* out_va) noexcept = nullptr;
-    wi_status_t (*mem_address_free)(VmmDriverContext* ctx, VmmDevicePtr va,
-                                    size_t bytes) noexcept = nullptr;
-    wi_status_t (*mem_map)(VmmDriverContext* ctx, VmmDevicePtr va, size_t bytes, size_t offset,
-                           VmmPhysHandle handle) noexcept = nullptr;
-    wi_status_t (*mem_unmap)(VmmDriverContext* ctx, VmmDevicePtr va,
-                             size_t bytes) noexcept = nullptr;
-    wi_status_t (*mem_set_access)(VmmDriverContext* ctx, int device, VmmDevicePtr va, size_t bytes,
-                                  VmmAccessProt prot) noexcept = nullptr;
-    wi_status_t (*mem_get_access)(VmmDriverContext* ctx, int device, VmmDevicePtr va,
-                                  VmmAccessProt* out_prot) noexcept = nullptr;
-    wi_status_t (*mem_memset_async)(VmmDriverContext* ctx, VmmDevicePtr va, int value, size_t bytes,
-                                    VmmStreamHandle stream) noexcept = nullptr;
-    wi_status_t (*mem_memcpy_h2d_async)(VmmDriverContext* ctx, VmmDevicePtr dst_va,
-                                        const std::byte* src_host, size_t bytes,
+    warp_status_t (*query_vmm_support)(VmmDriverContext* ctx, int device,
+                                       bool* out_supported) noexcept = nullptr;
+    warp_status_t (*get_allocation_granularity)(VmmDriverContext* ctx, int device,
+                                                size_t* out_granularity) noexcept = nullptr;
+    warp_status_t (*mem_get_info)(VmmDriverContext* ctx, int device, uint64_t* out_free_bytes,
+                                  uint64_t* out_total_bytes) noexcept = nullptr;
+    warp_status_t (*mem_create)(VmmDriverContext* ctx, int device, size_t bytes,
+                                VmmPhysHandle* out_handle) noexcept = nullptr;
+    warp_status_t (*mem_release)(VmmDriverContext* ctx, VmmPhysHandle handle) noexcept = nullptr;
+    warp_status_t (*mem_address_reserve)(VmmDriverContext* ctx, size_t bytes, size_t alignment,
+                                         VmmDevicePtr* out_va) noexcept = nullptr;
+    warp_status_t (*mem_address_free)(VmmDriverContext* ctx, VmmDevicePtr va,
+                                      size_t bytes) noexcept = nullptr;
+    warp_status_t (*mem_map)(VmmDriverContext* ctx, VmmDevicePtr va, size_t bytes, size_t offset,
+                             VmmPhysHandle handle) noexcept = nullptr;
+    warp_status_t (*mem_unmap)(VmmDriverContext* ctx, VmmDevicePtr va,
+                               size_t bytes) noexcept = nullptr;
+    warp_status_t (*mem_set_access)(VmmDriverContext* ctx, int device, VmmDevicePtr va,
+                                    size_t bytes, VmmAccessProt prot) noexcept = nullptr;
+    warp_status_t (*mem_get_access)(VmmDriverContext* ctx, int device, VmmDevicePtr va,
+                                    VmmAccessProt* out_prot) noexcept = nullptr;
+    warp_status_t (*mem_memset_async)(VmmDriverContext* ctx, VmmDevicePtr va, int value,
+                                      size_t bytes, VmmStreamHandle stream) noexcept = nullptr;
+    warp_status_t (*mem_memcpy_h2d_async)(VmmDriverContext* ctx, VmmDevicePtr dst_va,
+                                          const std::byte* src_host, size_t bytes,
+                                          VmmStreamHandle stream) noexcept = nullptr;
+    warp_status_t (*stream_synchronize)(VmmDriverContext* ctx,
                                         VmmStreamHandle stream) noexcept = nullptr;
-    wi_status_t (*stream_synchronize)(VmmDriverContext* ctx,
-                                      VmmStreamHandle stream) noexcept = nullptr;
 
     [[nodiscard]] bool valid() const noexcept;
 };
@@ -111,8 +111,8 @@ class CudaGraphsPoolBudget {
 
     [[nodiscard]] static CudaGraphsPoolBudget from_tier_budget(const TierBudget& budget) noexcept;
 
-    [[nodiscard]] wi_status_t try_reserve(uint64_t bytes = kEstimatedBytesPerGraph) noexcept;
-    [[nodiscard]] wi_status_t release(uint64_t bytes = kEstimatedBytesPerGraph) noexcept;
+    [[nodiscard]] warp_status_t try_reserve(uint64_t bytes = kEstimatedBytesPerGraph) noexcept;
+    [[nodiscard]] warp_status_t release(uint64_t bytes = kEstimatedBytesPerGraph) noexcept;
 
     [[nodiscard]] uint64_t capacity_bytes() const noexcept;
     [[nodiscard]] uint64_t reserved_bytes() const noexcept;
@@ -149,23 +149,23 @@ class StreamQuiescer {
     StreamQuiescer(StreamQuiescer&&) = delete;
     StreamQuiescer& operator=(StreamQuiescer&&) = delete;
 
-    [[nodiscard]] wi_status_t register_stream(VmmStreamHandle stream);
-    [[nodiscard]] wi_status_t unregister_stream(VmmStreamHandle stream) noexcept;
+    [[nodiscard]] warp_status_t register_stream(VmmStreamHandle stream);
+    [[nodiscard]] warp_status_t unregister_stream(VmmStreamHandle stream) noexcept;
     [[nodiscard]] size_t registered_stream_count() const noexcept;
 
     [[nodiscard]] ExecutionGuard acquire_execution_guard() const;
 
-    template <typename Fn> [[nodiscard]] wi_status_t quiesce_and_run(Fn&& fn) {
+    template <typename Fn> [[nodiscard]] warp_status_t quiesce_and_run(Fn&& fn) {
         const std::unique_lock gate_lock(gate_mu_);
         const std::scoped_lock stream_lock(streams_mu_);
-        if (const wi_status_t st = sync_registered_streams_locked(); st != WI_OK) {
+        if (const warp_status_t st = sync_registered_streams_locked(); st != WARP_OK) {
             return st;
         }
         return std::forward<Fn>(fn)();
     }
 
   private:
-    [[nodiscard]] wi_status_t sync_registered_streams_locked() const noexcept;
+    [[nodiscard]] warp_status_t sync_registered_streams_locked() const noexcept;
 
     VmmDriverOps ops_{};
     mutable std::shared_mutex gate_mu_;
@@ -173,4 +173,4 @@ class StreamQuiescer {
     std::vector<VmmStreamHandle> streams_;
 };
 
-} // namespace warpinfer
+} // namespace warp

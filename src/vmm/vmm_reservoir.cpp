@@ -1,4 +1,4 @@
-#include "warpinfer/vmm_reservoir.hpp"
+#include "warp/vmm_reservoir.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -13,11 +13,11 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
-static_assert(sizeof(size_t) == sizeof(uint64_t), "WarpInfer targets Linux x86-64 exclusively");
+static_assert(sizeof(size_t) == sizeof(uint64_t), "Warp targets Linux x86-64 exclusively");
 
 // Non-throwing scoped lock over std::mutex's POSIX handle so noexcept methods satisfy
 // clang-tidy bugprone-exception-escape without invoking std::mutex::lock()'s throw path.
@@ -61,67 +61,67 @@ class PhysHandleGuard {
     VmmPhysHandle handle_;
 };
 
-[[nodiscard]] wi_status_t check_live_headroom(const VmmDriverOps& ops,
-                                              uint64_t desktop_reserve_bytes,
-                                              uint64_t pinned_mmu_bytes) noexcept {
+[[nodiscard]] warp_status_t check_live_headroom(const VmmDriverOps& ops,
+                                                uint64_t desktop_reserve_bytes,
+                                                uint64_t pinned_mmu_bytes) noexcept {
     uint64_t free_bytes = 0ULL;
     uint64_t total_bytes = 0ULL;
-    if (const wi_status_t st =
+    if (const warp_status_t st =
             ops.mem_get_info(ops.ctx, ops.device_index, &free_bytes, &total_bytes);
-        st != WI_OK) {
+        st != WARP_OK) {
         return st;
     }
 
     uint64_t required_free = 0ULL;
     if (!checked_add_u64(kVmmPageBytes, desktop_reserve_bytes, required_free) ||
         !checked_add_u64(required_free, pinned_mmu_bytes, required_free)) {
-        return WI_REFUSED_CAPACITY;
+        return WARP_REFUSED_CAPACITY;
     }
     if (free_bytes < required_free) {
-        return WI_REFUSED_CAPACITY;
+        return WARP_REFUSED_CAPACITY;
     }
-    return WI_OK;
+    return WARP_OK;
 }
 
-[[nodiscard]] wi_status_t initialize_zero_page(const VmmDriverOps& ops, VmmPhysHandle zero_handle,
-                                               VmmStreamHandle init_stream) noexcept {
+[[nodiscard]] warp_status_t initialize_zero_page(const VmmDriverOps& ops, VmmPhysHandle zero_handle,
+                                                 VmmStreamHandle init_stream) noexcept {
     VmmDevicePtr temp_va = 0ULL;
-    if (const wi_status_t st =
+    if (const warp_status_t st =
             ops.mem_address_reserve(ops.ctx, kVmmPageBytes, kVmmPageBytes, &temp_va);
-        st != WI_OK) {
+        st != WARP_OK) {
         return st;
     }
     if (temp_va == 0ULL || (temp_va % kVmmPageBytes) != 0ULL) {
         if (temp_va != 0ULL) {
             (void)ops.mem_address_free(ops.ctx, temp_va, kVmmPageBytes);
         }
-        return WI_ERR_INTERNAL;
+        return WARP_ERR_INTERNAL;
     }
 
-    if (const wi_status_t st = ops.mem_map(ops.ctx, temp_va, kVmmPageBytes, 0U, zero_handle);
-        st != WI_OK) {
+    if (const warp_status_t st = ops.mem_map(ops.ctx, temp_va, kVmmPageBytes, 0U, zero_handle);
+        st != WARP_OK) {
         (void)ops.mem_address_free(ops.ctx, temp_va, kVmmPageBytes);
         return st;
     }
 
-    wi_status_t init_status = ops.mem_set_access(ops.ctx, ops.device_index, temp_va, kVmmPageBytes,
-                                                 VmmAccessProt::ReadWrite);
-    if (init_status == WI_OK) {
+    warp_status_t init_status = ops.mem_set_access(ops.ctx, ops.device_index, temp_va,
+                                                   kVmmPageBytes, VmmAccessProt::ReadWrite);
+    if (init_status == WARP_OK) {
         init_status = ops.mem_memset_async(ops.ctx, temp_va, 0, kVmmPageBytes, init_stream);
     }
-    if (init_status == WI_OK) {
+    if (init_status == WARP_OK) {
         // Mandatory explicit sync before unmapping/freeing temp VA to guarantee cross-alias
         // coherence for all subsequent PROT_READ aliases of zero_handle.
         init_status = ops.stream_synchronize(ops.ctx, init_stream);
     }
 
-    const wi_status_t unmap_status = ops.mem_unmap(ops.ctx, temp_va, kVmmPageBytes);
-    const wi_status_t free_status = ops.mem_address_free(ops.ctx, temp_va, kVmmPageBytes);
+    const warp_status_t unmap_status = ops.mem_unmap(ops.ctx, temp_va, kVmmPageBytes);
+    const warp_status_t free_status = ops.mem_address_free(ops.ctx, temp_va, kVmmPageBytes);
 
-    if (init_status != WI_OK) {
+    if (init_status != WARP_OK) {
         return init_status;
     }
-    if (unmap_status != WI_OK) {
+    if (unmap_status != WARP_OK) {
         return unmap_status;
     }
     return free_status;
@@ -161,26 +161,26 @@ VmmOutcome<uint64_t> round_up_vmm_size(uint64_t requested_bytes,
     if (granularity_bytes == 0ULL) {
         return VmmOutcome<uint64_t>{
             .value = std::nullopt,
-            .status = WI_ERR_INVALID_ARG,
+            .status = WARP_ERR_INVALID_ARG,
             .error = {},
         };
     }
     if (requested_bytes == 0ULL) {
-        return VmmOutcome<uint64_t>{.value = 0ULL, .status = WI_OK, .error = {}};
+        return VmmOutcome<uint64_t>{.value = 0ULL, .status = WARP_OK, .error = {}};
     }
     const uint64_t rem = requested_bytes % granularity_bytes;
     if (rem == 0ULL) {
-        return VmmOutcome<uint64_t>{.value = requested_bytes, .status = WI_OK, .error = {}};
+        return VmmOutcome<uint64_t>{.value = requested_bytes, .status = WARP_OK, .error = {}};
     }
     uint64_t rounded = 0ULL;
     if (!checked_add_u64(requested_bytes, granularity_bytes - rem, rounded)) {
         return VmmOutcome<uint64_t>{
             .value = std::nullopt,
-            .status = WI_ERR_INVALID_ARG,
+            .status = WARP_ERR_INVALID_ARG,
             .error = {},
         };
     }
-    return VmmOutcome<uint64_t>{.value = rounded, .status = WI_OK, .error = {}};
+    return VmmOutcome<uint64_t>{.value = rounded, .status = WARP_OK, .error = {}};
 }
 
 uint64_t default_reservoir_max_pages(const TierBudget& budget) noexcept {
@@ -208,31 +208,31 @@ CudaGraphsPoolBudget CudaGraphsPoolBudget::from_tier_budget(const TierBudget& bu
     return CudaGraphsPoolBudget(budget.cuda_graphs_pool_bytes);
 }
 
-wi_status_t CudaGraphsPoolBudget::try_reserve(uint64_t bytes) noexcept {
+warp_status_t CudaGraphsPoolBudget::try_reserve(uint64_t bytes) noexcept {
     if (bytes == 0ULL) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     const NoexceptMutexLock lock(mu_);
     uint64_t next_reserved = 0ULL;
     if (!checked_add_u64(reserved_bytes_, bytes, next_reserved) ||
         next_reserved > capacity_bytes_) {
-        return WI_REFUSED_CAPACITY;
+        return WARP_REFUSED_CAPACITY;
     }
     reserved_bytes_ = next_reserved;
     peak_reserved_bytes_ = std::max(peak_reserved_bytes_, reserved_bytes_);
-    return WI_OK;
+    return WARP_OK;
 }
 
-wi_status_t CudaGraphsPoolBudget::release(uint64_t bytes) noexcept {
+warp_status_t CudaGraphsPoolBudget::release(uint64_t bytes) noexcept {
     if (bytes == 0ULL) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     const NoexceptMutexLock lock(mu_);
     if (bytes > reserved_bytes_) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     reserved_bytes_ -= bytes;
-    return WI_OK;
+    return WARP_OK;
 }
 
 uint64_t CudaGraphsPoolBudget::capacity_bytes() const noexcept {
@@ -262,24 +262,24 @@ uint64_t CudaGraphsPoolBudget::estimated_remaining_graphs() const noexcept {
 
 StreamQuiescer::StreamQuiescer(const VmmDriverOps& ops) noexcept : ops_(ops) {}
 
-wi_status_t StreamQuiescer::register_stream(VmmStreamHandle stream) {
+warp_status_t StreamQuiescer::register_stream(VmmStreamHandle stream) {
     const std::scoped_lock lock(streams_mu_);
     if (std::ranges::find(streams_, stream) != streams_.end()) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     streams_.push_back(stream);
-    return WI_OK;
+    return WARP_OK;
 }
 
-wi_status_t StreamQuiescer::unregister_stream(VmmStreamHandle stream) noexcept {
+warp_status_t StreamQuiescer::unregister_stream(VmmStreamHandle stream) noexcept {
     const NoexceptMutexLock lock(streams_mu_);
     const auto it = std::ranges::find(streams_, stream);
     if (it == streams_.end()) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     std::move(it + 1, streams_.end(), it);
     streams_.pop_back();
-    return WI_OK;
+    return WARP_OK;
 }
 
 size_t StreamQuiescer::registered_stream_count() const noexcept {
@@ -291,16 +291,16 @@ StreamQuiescer::ExecutionGuard StreamQuiescer::acquire_execution_guard() const {
     return ExecutionGuard(gate_mu_);
 }
 
-wi_status_t StreamQuiescer::sync_registered_streams_locked() const noexcept {
+warp_status_t StreamQuiescer::sync_registered_streams_locked() const noexcept {
     if (ops_.stream_synchronize == nullptr) {
-        return WI_ERR_INTERNAL;
+        return WARP_ERR_INTERNAL;
     }
     for (VmmStreamHandle stream : streams_) {
-        if (const wi_status_t st = ops_.stream_synchronize(ops_.ctx, stream); st != WI_OK) {
+        if (const warp_status_t st = ops_.stream_synchronize(ops_.ctx, stream); st != WARP_OK) {
             return st;
         }
     }
-    return WI_OK;
+    return WARP_OK;
 }
 
 // ---- PhysicalPageReservoir::HandleSet ----
@@ -433,59 +433,60 @@ VmmOutcome<std::unique_ptr<PhysicalPageReservoir>>
 PhysicalPageReservoir::create(const VmmDriverOps& ops, PhysicalPageReservoirConfig config) {
     if (!ops.valid()) {
         return VmmOutcome<std::unique_ptr<PhysicalPageReservoir>>::failure(
-            WI_ERR_INVALID_ARG, "VmmDriverOps table is incomplete or device_index < 0");
+            WARP_ERR_INVALID_ARG, "VmmDriverOps table is incomplete or device_index < 0");
     }
     if (config.max_pages < 1ULL) {
         return VmmOutcome<std::unique_ptr<PhysicalPageReservoir>>::failure(
-            WI_REFUSED_CAPACITY, "PhysicalPageReservoir max_pages must be >= 1 for the Zero-Page");
+            WARP_REFUSED_CAPACITY,
+            "PhysicalPageReservoir max_pages must be >= 1 for the Zero-Page");
     }
 
     bool supported = false;
-    if (const wi_status_t st = ops.query_vmm_support(ops.ctx, ops.device_index, &supported);
-        st != WI_OK) {
+    if (const warp_status_t st = ops.query_vmm_support(ops.ctx, ops.device_index, &supported);
+        st != WARP_OK) {
         return VmmOutcome<std::unique_ptr<PhysicalPageReservoir>>::failure(
             st, "failed to query GPU VMM support");
     }
     if (!supported) {
         return VmmOutcome<std::unique_ptr<PhysicalPageReservoir>>::failure(
-            WI_ERR_UNSUPPORTED_GPU, "GPU does not support CUDA Virtual Memory Management");
+            WARP_ERR_UNSUPPORTED_GPU, "GPU does not support CUDA Virtual Memory Management");
     }
 
     size_t granularity = 0U;
-    if (const wi_status_t st =
+    if (const warp_status_t st =
             ops.get_allocation_granularity(ops.ctx, ops.device_index, &granularity);
-        st != WI_OK) {
+        st != WARP_OK) {
         return VmmOutcome<std::unique_ptr<PhysicalPageReservoir>>::failure(
             st, "failed to query VMM allocation granularity");
     }
     if (!is_valid_vmm_granularity(granularity)) {
         return VmmOutcome<std::unique_ptr<PhysicalPageReservoir>>::failure(
-            WI_ERR_UNSUPPORTED_GPU, "VMM allocation granularity does not divide 2 MiB");
+            WARP_ERR_UNSUPPORTED_GPU, "VMM allocation granularity does not divide 2 MiB");
     }
 
-    if (const wi_status_t headroom = check_live_headroom(
+    if (const warp_status_t headroom = check_live_headroom(
             ops, config.desktop_reserve_bytes,
             config.pinned_mmu_vram_bytes_provider ? config.pinned_mmu_vram_bytes_provider() : 0ULL);
-        headroom != WI_OK) {
+        headroom != WARP_OK) {
         return VmmOutcome<std::unique_ptr<PhysicalPageReservoir>>::failure(
             headroom, "insufficient live VRAM headroom for VMM Zero-Page");
     }
 
     VmmPhysHandle zero_handle = 0ULL;
-    if (const wi_status_t st =
+    if (const warp_status_t st =
             ops.mem_create(ops.ctx, ops.device_index, kVmmPageBytes, &zero_handle);
-        st != WI_OK) {
+        st != WARP_OK) {
         return VmmOutcome<std::unique_ptr<PhysicalPageReservoir>>::failure(
             st, "failed to allocate 2 MiB Zero-Page physical handle");
     }
     if (zero_handle == 0ULL) {
         return VmmOutcome<std::unique_ptr<PhysicalPageReservoir>>::failure(
-            WI_ERR_INTERNAL, "VMM driver returned null Zero-Page physical handle");
+            WARP_ERR_INTERNAL, "VMM driver returned null Zero-Page physical handle");
     }
     PhysHandleGuard zero_guard(ops, zero_handle);
 
-    if (const wi_status_t init_st = initialize_zero_page(ops, zero_handle, config.init_stream);
-        init_st != WI_OK) {
+    if (const warp_status_t init_st = initialize_zero_page(ops, zero_handle, config.init_stream);
+        init_st != WARP_OK) {
         return VmmOutcome<std::unique_ptr<PhysicalPageReservoir>>::failure(
             init_st, "failed to zero-initialize 2 MiB VMM Zero-Page");
     }
@@ -496,36 +497,37 @@ PhysicalPageReservoir::create(const VmmDriverOps& ops, PhysicalPageReservoirConf
     return VmmOutcome<std::unique_ptr<PhysicalPageReservoir>>::success(std::move(reservoir));
 }
 
-wi_status_t PhysicalPageReservoir::check_live_headroom_locked() const {
+warp_status_t PhysicalPageReservoir::check_live_headroom_locked() const {
     const uint64_t pinned_mmu_bytes = pinned_mmu_provider_ ? pinned_mmu_provider_() : 0ULL;
     return check_live_headroom(ops_, desktop_reserve_bytes_, pinned_mmu_bytes);
 }
 
 VmmOutcome<VmmPhysHandle> PhysicalPageReservoir::create_physical_page_locked() const {
-    if (const wi_status_t headroom = check_live_headroom_locked(); headroom != WI_OK) {
+    if (const warp_status_t headroom = check_live_headroom_locked(); headroom != WARP_OK) {
         return VmmOutcome<VmmPhysHandle>{.value = std::nullopt, .status = headroom, .error = {}};
     }
 
     VmmPhysHandle handle = 0ULL;
-    if (const wi_status_t st = ops_.mem_create(ops_.ctx, ops_.device_index, kVmmPageBytes, &handle);
-        st != WI_OK) {
+    if (const warp_status_t st =
+            ops_.mem_create(ops_.ctx, ops_.device_index, kVmmPageBytes, &handle);
+        st != WARP_OK) {
         return VmmOutcome<VmmPhysHandle>{.value = std::nullopt, .status = st, .error = {}};
     }
     if (handle == 0ULL || handle == zero_page_handle_) {
         return VmmOutcome<VmmPhysHandle>{
             .value = std::nullopt,
-            .status = WI_ERR_INTERNAL,
+            .status = WARP_ERR_INTERNAL,
             .error = {},
         };
     }
-    return VmmOutcome<VmmPhysHandle>{.value = handle, .status = WI_OK, .error = {}};
+    return VmmOutcome<VmmPhysHandle>{.value = handle, .status = WARP_OK, .error = {}};
 }
 
 VmmOutcome<VmmPhysHandle> PhysicalPageReservoir::acquire_page() {
     const std::scoped_lock lock(mu_);
     if (const uint64_t allocatable_cap = sat_sub_u64(max_pages_, 1ULL);
         static_cast<uint64_t>(in_use_handles_.size()) >= allocatable_cap) {
-        return VmmOutcome<VmmPhysHandle>::failure(WI_REFUSED_CAPACITY,
+        return VmmOutcome<VmmPhysHandle>::failure(WARP_REFUSED_CAPACITY,
                                                   "PhysicalPageReservoir max_pages cap reached");
     }
     if (!free_pool_.empty()) {
@@ -554,23 +556,23 @@ VmmOutcome<VmmPhysHandle> PhysicalPageReservoir::acquire_page() {
     return VmmOutcome<VmmPhysHandle>::success(handle);
 }
 
-wi_status_t PhysicalPageReservoir::release_page(VmmPhysHandle handle) noexcept {
+warp_status_t PhysicalPageReservoir::release_page(VmmPhysHandle handle) noexcept {
     const NoexceptMutexLock lock(mu_);
     if (handle == 0ULL || handle == zero_page_handle_ || !in_use_handles_.erase(handle)) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     free_pool_.push_back(handle);
-    return WI_OK;
+    return WARP_OK;
 }
 
-wi_status_t PhysicalPageReservoir::reserve_pages(size_t target_created_pages) {
+warp_status_t PhysicalPageReservoir::reserve_pages(size_t target_created_pages) {
     const std::scoped_lock lock(mu_);
     if (const uint64_t allocatable_cap = sat_sub_u64(max_pages_, 1ULL);
         static_cast<uint64_t>(target_created_pages) > allocatable_cap) {
-        return WI_REFUSED_CAPACITY;
+        return WARP_REFUSED_CAPACITY;
     }
     if (created_pages_ >= target_created_pages) {
-        return WI_OK;
+        return WARP_OK;
     }
 
     free_pool_.reserve(target_created_pages);
@@ -583,7 +585,7 @@ wi_status_t PhysicalPageReservoir::reserve_pages(size_t target_created_pages) {
         free_pool_.push_back(*created.value);
         ++created_pages_;
     }
-    return WI_OK;
+    return WARP_OK;
 }
 
 void PhysicalPageReservoir::set_max_pages(uint64_t max_pages) noexcept {
@@ -591,19 +593,19 @@ void PhysicalPageReservoir::set_max_pages(uint64_t max_pages) noexcept {
     max_pages_ = max_pages;
 }
 
-wi_status_t PhysicalPageReservoir::trim_free_pool(size_t max_free_pages) noexcept {
+warp_status_t PhysicalPageReservoir::trim_free_pool(size_t max_free_pages) noexcept {
     const NoexceptMutexLock lock(mu_);
     if (free_pool_.size() <= max_free_pages) {
-        return WI_OK;
+        return WARP_OK;
     }
 
     // Release the coldest idle pages from index 0 forward, keeping the TLB-warmest LIFO top.
     const size_t target_release = free_pool_.size() - max_free_pages;
     size_t released_count = 0U;
-    wi_status_t fail_status = WI_OK;
+    warp_status_t fail_status = WARP_OK;
     for (; released_count < target_release; ++released_count) {
-        if (const wi_status_t st = ops_.mem_release(ops_.ctx, free_pool_[released_count]);
-            st != WI_OK) {
+        if (const warp_status_t st = ops_.mem_release(ops_.ctx, free_pool_[released_count]);
+            st != WARP_OK) {
             fail_status = st;
             break;
         }
@@ -640,4 +642,4 @@ size_t PhysicalPageReservoir::in_use_pages() const noexcept {
     return in_use_handles_.size();
 }
 
-} // namespace warpinfer
+} // namespace warp

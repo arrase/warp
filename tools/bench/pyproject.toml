@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "warpinfer-bench"
+name = "warp-bench"
 version = "0.0.1"
-description = "Benchmark comparison and CI regression gate for WarpInfer"
+description = "Benchmark comparison and CI regression gate for Warp"
 requires-python = ">=3.12,<3.14"
 dependencies = []
 

@@ -1,4 +1,4 @@
-#include "warpinfer/warp_convert.hpp"
+#include "warp/warp_convert.hpp"
 
 #include "format_internal.hpp"
 #include "warp_convert_internal.hpp"
@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer::detail {
+namespace warp::detail {
 
 namespace {
 
@@ -145,9 +145,9 @@ void detect_hf_cache_provenance(const std::filesystem::path& input_dir, std::str
     out_repo = std::string(rest.substr(0, sep)) + "/" + std::string(rest.substr(sep + 2U));
 }
 
-} // namespace warpinfer::detail
+} // namespace warp::detail
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -320,4 +320,4 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options) {
     return Result<ConvertSummary>::success(std::move(out));
 }
 
-} // namespace warpinfer
+} // namespace warp

@@ -1,4 +1,4 @@
-#include "warpinfer/warp_verify.hpp"
+#include "warp/warp_verify.hpp"
 
 #include <iostream>
 #include <string_view>
@@ -11,27 +11,27 @@ int main(int argc, char** argv) {
         args.emplace_back(argv[i]);
     }
 
-    const warpinfer::VerifyCliParseResult parsed = warpinfer::parse_verify_cli_args(args);
+    const warp::VerifyCliParseResult parsed = warp::parse_verify_cli_args(args);
     if (!parsed.ok()) {
-        std::cerr << "error: " << warpinfer::sanitize_log_text(parsed.error) << '\n';
+        std::cerr << "error: " << warp::sanitize_log_text(parsed.error) << '\n';
         if (parsed.show_usage) {
-            std::cerr << warpinfer::verify_cli_usage();
+            std::cerr << warp::verify_cli_usage();
         }
         return 1;
     }
     if (parsed.options.show_help) {
-        std::cout << warpinfer::verify_cli_usage();
+        std::cout << warp::verify_cli_usage();
         return 0;
     }
 
-    const warpinfer::VerifyReport report =
-        warpinfer::verify_warp_file(parsed.options.input_path, parsed.options.verify);
+    const warp::VerifyReport report =
+        warp::verify_warp_file(parsed.options.input_path, parsed.options.verify);
     if (parsed.options.json_output) {
-        std::cout << warpinfer::verify_report_to_json(report) << '\n';
+        std::cout << warp::verify_report_to_json(report) << '\n';
     } else if (report.valid) {
-        std::cout << warpinfer::verify_report_to_text(report);
+        std::cout << warp::verify_report_to_text(report);
     } else {
-        std::cerr << warpinfer::verify_report_to_text(report);
+        std::cerr << warp::verify_report_to_text(report);
     }
     return report.valid ? 0 : 1;
 }

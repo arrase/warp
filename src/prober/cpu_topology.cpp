@@ -1,6 +1,6 @@
-#include "warpinfer/cpu_topology.hpp"
+#include "warp/cpu_topology.hpp"
 
-#include "warpinfer/host_memory.hpp"
+#include "warp/host_memory.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 constexpr uint32_t kMaxCpuRangeSpan = 65536U;
@@ -712,4 +712,4 @@ int32_t read_pci_numa_node(std::string_view pci_bus_id, const std::filesystem::p
     return *node;
 }
 
-} // namespace warpinfer
+} // namespace warp

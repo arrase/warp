@@ -1,4 +1,4 @@
-#include "warpinfer/safetensors.hpp"
+#include "warp/safetensors.hpp"
 
 #include "format_internal.hpp"
 #include "json_parse.hpp"
@@ -15,7 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -710,4 +710,4 @@ size_t SafetensorsCheckpoint::tensor_shard_index(std::string_view name) const no
     return it->second.shard_index;
 }
 
-} // namespace warpinfer
+} // namespace warp

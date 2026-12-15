@@ -8,8 +8,8 @@ resolution-markers = [
 
 [manifest]
 members = [
+    "warp-bench",
     "warp-golden",
-    "warpinfer-bench",
 ]
 
 [manifest.dependency-groups]
@@ -1228,6 +1228,11 @@ wheels = [
 ]
 
 [[package]]
+name = "warp-bench"
+version = "0.0.1"
+source = { editable = "bench" }
+
+[[package]]
 name = "warp-golden"
 version = "0.0.1"
 source = { editable = "golden" }
@@ -1254,8 +1259,3 @@ requires-dist = [
     { name = "transformers", marker = "extra == 'hf'" },
 ]
 provides-extras = ["hf"]
-
-[[package]]
-name = "warpinfer-bench"
-version = "0.0.1"
-source = { editable = "bench" }

@@ -1,8 +1,8 @@
-#include "warpinfer/cpu_isa.hpp"
+#include "warp/cpu_isa.hpp"
 
 #include <gtest/gtest.h>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 constexpr uint32_t kFma = 1U << 12;
@@ -116,4 +116,4 @@ TEST(CpuIsaTest, LiveHostDetectionIsValidAndDeterministic) {
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

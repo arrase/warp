@@ -1,5 +1,5 @@
 #include "vmm_internal.hpp"
-#include "warpinfer/vmm_arenas.hpp"
+#include "warp/vmm_arenas.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -9,17 +9,17 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
-[[nodiscard]] wi_status_t validate_encoder_range(size_t encoder_pages, size_t rel_start_page,
-                                                 size_t page_count) noexcept {
+[[nodiscard]] warp_status_t validate_encoder_range(size_t encoder_pages, size_t rel_start_page,
+                                                   size_t page_count) noexcept {
     if (page_count == 0U ||
         !detail::checked_range_in_bounds(rel_start_page, page_count, encoder_pages)) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
-    return WI_OK;
+    return WARP_OK;
 }
 
 } // namespace
@@ -44,7 +44,7 @@ VmmOutcome<ScratchSlice> ScratchSlice::subslice(uint64_t rel_offset,
     if (!valid() || bytes == 0ULL) {
         return VmmOutcome<ScratchSlice>{
             .value = std::nullopt,
-            .status = WI_ERR_INVALID_ARG,
+            .status = WARP_ERR_INVALID_ARG,
             .error = {},
         };
     }
@@ -52,7 +52,7 @@ VmmOutcome<ScratchSlice> ScratchSlice::subslice(uint64_t rel_offset,
         !checked_add_u64(rel_offset, bytes, rel_end) || rel_end > size_bytes) {
         return VmmOutcome<ScratchSlice>{
             .value = std::nullopt,
-            .status = WI_ERR_INVALID_ARG,
+            .status = WARP_ERR_INVALID_ARG,
             .error = {},
         };
     }
@@ -62,13 +62,13 @@ VmmOutcome<ScratchSlice> ScratchSlice::subslice(uint64_t rel_offset,
         !checked_add_u64(offset_bytes, rel_offset, sub_offset)) {
         return VmmOutcome<ScratchSlice>{
             .value = std::nullopt,
-            .status = WI_ERR_INVALID_ARG,
+            .status = WARP_ERR_INVALID_ARG,
             .error = {},
         };
     }
     return VmmOutcome<ScratchSlice>{
         .value = ScratchSlice{.va = sub_va, .offset_bytes = sub_offset, .size_bytes = bytes},
-        .status = WI_OK,
+        .status = WARP_OK,
         .error = {},
     };
 }
@@ -87,7 +87,7 @@ ScratchArena::ScratchArena(ScratchArena&& other) noexcept
       cursor_(std::exchange(other.cursor_, 0ULL)),
       peak_used_bytes_(std::exchange(other.peak_used_bytes_, 0ULL)),
       next_mark_token_(std::exchange(other.next_mark_token_, 1ULL)),
-      slab_fault_status_(std::exchange(other.slab_fault_status_, WI_OK)),
+      slab_fault_status_(std::exchange(other.slab_fault_status_, WARP_OK)),
       active_marks_(std::move(other.active_marks_)) {}
 
 ScratchArena& ScratchArena::operator=(ScratchArena&& other) noexcept {
@@ -101,14 +101,14 @@ ScratchArena& ScratchArena::operator=(ScratchArena&& other) noexcept {
         cursor_ = std::exchange(other.cursor_, 0ULL);
         peak_used_bytes_ = std::exchange(other.peak_used_bytes_, 0ULL);
         next_mark_token_ = std::exchange(other.next_mark_token_, 1ULL);
-        slab_fault_status_ = std::exchange(other.slab_fault_status_, WI_OK);
+        slab_fault_status_ = std::exchange(other.slab_fault_status_, WARP_OK);
         active_marks_ = std::move(other.active_marks_);
     }
     return *this;
 }
 
-wi_status_t ScratchArena::check_slab_ready() const noexcept {
-    if (const wi_status_t ready = detail::check_arena_ready(arena_); ready != WI_OK) {
+warp_status_t ScratchArena::check_slab_ready() const noexcept {
+    if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return ready;
     }
     return slab_fault_status_;
@@ -119,7 +119,7 @@ VmmOutcome<ScratchArena> ScratchArena::create(PhysicalPageReservoir& reservoir,
                                               const ScratchArenaConfig& config) {
     if (!detail::is_vmm_page_aligned_nonzero(config.slab_bytes) ||
         !detail::is_vmm_page_aligned_nonzero(config.encoder_region_bytes)) {
-        return VmmOutcome<ScratchArena>::failure(WI_ERR_INVALID_ARG,
+        return VmmOutcome<ScratchArena>::failure(WARP_ERR_INVALID_ARG,
                                                  "invalid ScratchArenaConfig dimensions");
     }
 
@@ -131,7 +131,7 @@ VmmOutcome<ScratchArena> ScratchArena::create(PhysicalPageReservoir& reservoir,
         !checked_add_u64(slab_pages_u64, 1ULL, encoder_start_u64) ||
         !checked_add_u64(encoder_start_u64, encoder_pages_u64, virtual_pages_u64) ||
         !checked_mul_u64(virtual_pages_u64, kVmmPageBytes, virtual_bytes_u64)) {
-        return VmmOutcome<ScratchArena>::failure(WI_ERR_INVALID_ARG,
+        return VmmOutcome<ScratchArena>::failure(WARP_ERR_INVALID_ARG,
                                                  "ScratchArena virtual size overflow");
     }
 
@@ -147,7 +147,7 @@ VmmOutcome<ScratchArena> ScratchArena::create(PhysicalPageReservoir& reservoir,
     }
 
     // Map the always-resident RW slab immediately; EncoderRegion stays 100% Zero-Page RO at rest.
-    if (const wi_status_t st = arena_out.value->map_range(0U, slab_pages); st != WI_OK) {
+    if (const warp_status_t st = arena_out.value->map_range(0U, slab_pages); st != WARP_OK) {
         return VmmOutcome<ScratchArena>::failure(
             st, "ScratchArena failed to map always-resident RW slab");
     }
@@ -163,11 +163,11 @@ VmmOutcome<ScratchArena> ScratchArena::create(PhysicalPageReservoir& reservoir,
 }
 
 VmmOutcome<ScratchSlice> ScratchArena::alloc(uint64_t bytes, uint64_t align) {
-    if (const wi_status_t ready = check_slab_ready(); ready != WI_OK) {
+    if (const warp_status_t ready = check_slab_ready(); ready != WARP_OK) {
         return VmmOutcome<ScratchSlice>::failure(ready, "ScratchArena is not ready");
     }
     if (bytes == 0ULL || align == 0ULL || align > kVmmPageBytes || !std::has_single_bit(align)) {
-        return VmmOutcome<ScratchSlice>::failure(WI_ERR_INVALID_ARG,
+        return VmmOutcome<ScratchSlice>::failure(WARP_ERR_INVALID_ARG,
                                                  "invalid ScratchArena alloc size or alignment");
     }
 
@@ -176,7 +176,7 @@ VmmOutcome<ScratchSlice> ScratchArena::alloc(uint64_t bytes, uint64_t align) {
 
     uint64_t end = 0ULL;
     if (!checked_add_u64(aligned, bytes, end) || end > slab_bytes()) {
-        return VmmOutcome<ScratchSlice>::failure(WI_REFUSED_CAPACITY,
+        return VmmOutcome<ScratchSlice>::failure(WARP_REFUSED_CAPACITY,
                                                  "ScratchArena slab capacity exceeded");
     }
 
@@ -190,7 +190,7 @@ VmmOutcome<ScratchSlice> ScratchArena::alloc(uint64_t bytes, uint64_t align) {
 }
 
 ScratchMark ScratchArena::mark() {
-    if (check_slab_ready() != WI_OK) {
+    if (check_slab_ready() != WARP_OK) {
         return ScratchMark{.offset_bytes = 0ULL, .token = 0ULL};
     }
     const ScratchMark current{.offset_bytes = cursor_, .token = next_mark_token_++};
@@ -198,8 +198,8 @@ ScratchMark ScratchArena::mark() {
     return current;
 }
 
-wi_status_t ScratchArena::reset(ScratchMark mark) noexcept {
-    if (const wi_status_t ready = check_slab_ready(); ready != WI_OK) {
+warp_status_t ScratchArena::reset(ScratchMark mark) noexcept {
+    if (const warp_status_t ready = check_slab_ready(); ready != WARP_OK) {
         return ready;
     }
     for (size_t i = active_marks_.size(); i-- > 0U;) {
@@ -209,10 +209,10 @@ wi_status_t ScratchArena::reset(ScratchMark mark) noexcept {
             while (active_marks_.size() > i) {
                 active_marks_.pop_back();
             }
-            return WI_OK;
+            return WARP_OK;
         }
     }
-    return WI_ERR_INVALID_ARG;
+    return WARP_ERR_INVALID_ARG;
 }
 
 void ScratchArena::reset_all() noexcept {
@@ -220,43 +220,43 @@ void ScratchArena::reset_all() noexcept {
     active_marks_.clear();
 }
 
-wi_status_t ScratchArena::map_encoder_range(size_t rel_start_page, size_t page_count) {
-    if (const wi_status_t ready = check_slab_ready(); ready != WI_OK) {
+warp_status_t ScratchArena::map_encoder_range(size_t rel_start_page, size_t page_count) {
+    if (const warp_status_t ready = check_slab_ready(); ready != WARP_OK) {
         return ready;
     }
-    if (const wi_status_t st = validate_encoder_range(encoder_pages_, rel_start_page, page_count);
-        st != WI_OK) {
+    if (const warp_status_t st = validate_encoder_range(encoder_pages_, rel_start_page, page_count);
+        st != WARP_OK) {
         return st;
     }
     const size_t mapped_before = arena_.mapped_pages();
-    const wi_status_t st = arena_.map_range(encoder_start_page_ + rel_start_page, page_count);
+    const warp_status_t st = arena_.map_range(encoder_start_page_ + rel_start_page, page_count);
     encoder_mapped_pages_ += arena_.mapped_pages() - mapped_before;
     return st;
 }
 
-wi_status_t ScratchArena::unmap_encoder_range(size_t rel_start_page, size_t page_count) {
-    if (const wi_status_t ready = check_slab_ready(); ready != WI_OK) {
+warp_status_t ScratchArena::unmap_encoder_range(size_t rel_start_page, size_t page_count) {
+    if (const warp_status_t ready = check_slab_ready(); ready != WARP_OK) {
         return ready;
     }
-    if (const wi_status_t st = validate_encoder_range(encoder_pages_, rel_start_page, page_count);
-        st != WI_OK) {
+    if (const warp_status_t st = validate_encoder_range(encoder_pages_, rel_start_page, page_count);
+        st != WARP_OK) {
         return st;
     }
     const size_t mapped_before = arena_.mapped_pages();
-    const wi_status_t st = arena_.unmap_range(encoder_start_page_ + rel_start_page, page_count);
+    const warp_status_t st = arena_.unmap_range(encoder_start_page_ + rel_start_page, page_count);
     encoder_mapped_pages_ -= mapped_before - arena_.mapped_pages();
     return st;
 }
 
-wi_status_t ScratchArena::replace_slab_page(size_t slab_page_idx) {
-    if (const wi_status_t ready = check_slab_ready(); ready != WI_OK) {
+warp_status_t ScratchArena::replace_slab_page(size_t slab_page_idx) {
+    if (const warp_status_t ready = check_slab_ready(); ready != WARP_OK) {
         return ready;
     }
     if (slab_page_idx >= slab_pages_) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
-    const wi_status_t st = arena_.replace_page(slab_page_idx);
-    if (st != WI_OK && !arena_.is_page_mapped(slab_page_idx)) {
+    const warp_status_t st = arena_.replace_page(slab_page_idx);
+    if (st != WARP_OK && !arena_.is_page_mapped(slab_page_idx)) {
         slab_fault_status_ = st;
     }
     return st;
@@ -271,8 +271,8 @@ void ScratchArena::reset_arena() noexcept {
     cursor_ = 0ULL;
     peak_used_bytes_ = 0ULL;
     next_mark_token_ = 1ULL;
-    slab_fault_status_ = WI_OK;
+    slab_fault_status_ = WARP_OK;
     active_marks_.clear();
 }
 
-} // namespace warpinfer
+} // namespace warp

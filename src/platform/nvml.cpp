@@ -1,4 +1,4 @@
-#include "warpinfer/nvml.hpp"
+#include "warp/nvml.hpp"
 
 #include <dlfcn.h>
 #include <unistd.h>
@@ -19,7 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 constexpr const char* kDefaultNvmlLibrary = "libnvidia-ml.so.1";
@@ -539,4 +539,4 @@ NvmlPcieLinkInfo NvmlSession::query_pcie_link(NvmlDevice* device) const noexcept
     return info;
 }
 
-} // namespace warpinfer
+} // namespace warp

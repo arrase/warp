@@ -133,7 +133,7 @@ def write_package(
 def generate_synthetic_package(
     output_dir: Path,
     seed: int = 42,
-    repo_id: str = "warpinfer/synthetic-layer",
+    repo_id: str = "warp/synthetic-layer",
     revision: str = "v0.0-s1",
 ) -> dict[str, Any]:
     tensors = build_synthetic_tensors(seed)

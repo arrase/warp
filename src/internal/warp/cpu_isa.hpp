@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string_view>
 
-namespace warpinfer {
+namespace warp {
 
 enum class CpuIsa : uint8_t {
     SSE2,
@@ -24,4 +24,4 @@ struct CpuIdSnapshot {
 [[nodiscard]] CpuIsa detect_cpu_isa() noexcept;
 [[nodiscard]] std::string_view cpu_isa_name(CpuIsa isa) noexcept;
 
-} // namespace warpinfer
+} // namespace warp

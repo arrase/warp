@@ -1,7 +1,7 @@
 #include "bench.hpp"
 #include "l2_flush.hpp"
-#include "warpinfer/hash.hpp"
-#include "warpinfer/warp_format.hpp"
+#include "warp/hash.hpp"
+#include "warp/warp_format.hpp"
 
 #include <fcntl.h>
 #include <gtest/gtest.h>
@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 struct ScopedTempFile {
@@ -595,7 +595,7 @@ TEST(BenchGpuTest, IoBenchRejectsInvalidOptions) {
                  std::invalid_argument);
     EXPECT_THROW(
         (void)run_io_bench(IoBenchOptions{
-            .file_path = "/nonexistent/warpinfer_missing_io_bench.warp", .warmup = 1, .iters = 30}),
+            .file_path = "/nonexistent/warp_missing_io_bench.warp", .warmup = 1, .iters = 30}),
         std::runtime_error);
 }
 
@@ -767,4 +767,4 @@ TEST(BenchGpuTest, GemmRefBenchRejectsInvalidOptions) {
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

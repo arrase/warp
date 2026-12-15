@@ -4,7 +4,7 @@
 #include <string>
 #include <utility>
 
-namespace warpinfer {
+namespace warp {
 
 template <typename T> struct Result {
     std::optional<T> value;
@@ -18,4 +18,4 @@ template <typename T> struct Result {
     static Result<T> failure(std::string msg) { return Result<T>{std::nullopt, std::move(msg)}; }
 };
 
-} // namespace warpinfer
+} // namespace warp

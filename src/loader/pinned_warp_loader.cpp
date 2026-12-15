@@ -1,4 +1,4 @@
-#include "warpinfer/warp_loader.hpp"
+#include "warp/warp_loader.hpp"
 
 #include "format_internal.hpp"
 #include "loader_internal.hpp"
@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -429,4 +429,4 @@ Result<PinnedWarpArena> PinnedWarpLoader::load_section(const WarpFile& file,
     return load_range(file, sec->offset, sec->size, opts);
 }
 
-} // namespace warpinfer
+} // namespace warp

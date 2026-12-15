@@ -1,4 +1,4 @@
-#include "warpinfer/platform.hpp"
+#include "warp/platform.hpp"
 
 #include <cpuid.h>
 
@@ -12,7 +12,7 @@
 #include <string>
 #include <string_view>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 std::string trim_ascii(std::string_view sv) {
@@ -107,4 +107,4 @@ std::string detect_cpu_model() {
     return detect_cpu_model("/proc/cpuinfo");
 }
 
-} // namespace warpinfer
+} // namespace warp

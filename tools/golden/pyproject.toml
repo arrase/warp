@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "warp-golden"
 version = "0.0.1"
-description = "Golden reference package generator and verifier for WarpInfer"
+description = "Golden reference package generator and verifier for Warp"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "ml_dtypes>=0.5",

@@ -1,8 +1,8 @@
 #pragma once
 
 #include "bench.hpp"
-#include "warpinfer.h"
-#include "warpinfer/nvml.hpp"
+#include "warp.h"
+#include "warp/nvml.hpp"
 
 #include <cuda_runtime.h>
 #include <pthread.h>
@@ -15,7 +15,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace warpinfer::bench_detail {
+namespace warp::bench_detail {
 
 inline constexpr double kBytesPerMib = 1024.0 * 1024.0;
 
@@ -44,7 +44,7 @@ struct ScopedCudaEvent {
 // migration and idle frequency scaling do not skew latency measurements.
 class ScopedCpuPin {
   public:
-    explicit ScopedCpuPin(const wi_prober_result_t& probe) noexcept {
+    explicit ScopedCpuPin(const warp_prober_result_t& probe) noexcept {
         // worker_cpu_ids[0] is only a P-core when >=2 P-cores exist (1 reserved + >=1 worker)
         // or in a homogeneous 1-P-core-only cpuset; 1 P-core + >=1 E-core puts an E-core first.
         const bool first_worker_is_p_core =
@@ -85,7 +85,7 @@ class ScopedCpuPin {
 };
 
 struct GpuBenchContext {
-    wi_prober_result_t probe_res{};
+    warp_prober_result_t probe_res{};
     size_t free_before = 0;
     size_t total_bytes = 0;
     const NvmlSession& nvml = NvmlSession::shared();
@@ -94,18 +94,18 @@ struct GpuBenchContext {
     explicit GpuBenchContext(int device_index = 0) {
         // Run hardware prober before snapshotting baseline free VRAM so its temporary staging
         // buffers are freed before free_before is captured.
-        const wi_prober_options_t probe_opts{
-            static_cast<uint32_t>(sizeof(wi_prober_options_t)),
+        const warp_prober_options_t probe_opts{
+            static_cast<uint32_t>(sizeof(warp_prober_options_t)),
             static_cast<int32_t>(device_index),
             0ULL,
-            WI_PROBER_FLAG_NONE,
+            WARP_PROBER_FLAG_NONE,
             0U,
         };
-        probe_res.struct_size = static_cast<uint32_t>(sizeof(wi_prober_result_t));
-        const wi_status_t probe_status = wi_prober_run(&probe_opts, &probe_res);
-        if (probe_status != WI_OK) {
-            throw std::runtime_error(std::string("wi_prober_run failed: ") +
-                                     std::string(wi_status_name(probe_status)));
+        probe_res.struct_size = static_cast<uint32_t>(sizeof(warp_prober_result_t));
+        const warp_status_t probe_status = warp_prober_run(&probe_opts, &probe_res);
+        if (probe_status != WARP_OK) {
+            throw std::runtime_error(std::string("warp_prober_run failed: ") +
+                                     std::string(warp_status_name(probe_status)));
         }
 
         cuda_check(cudaSetDevice(device_index), "cudaSetDevice");
@@ -125,7 +125,8 @@ struct GpuBenchContext {
         result.sm_count = static_cast<int>(probe_res.sm_count);
         result.vram_usable_mib = static_cast<double>(free_before) / kBytesPerMib;
         result.cpu_model = probe_res.cpu_model;
-        result.cpu_isa = std::string(wi_cpu_isa_name(static_cast<wi_cpu_isa_t>(probe_res.cpu_isa)));
+        result.cpu_isa =
+            std::string(warp_cpu_isa_name(static_cast<warp_cpu_isa_t>(probe_res.cpu_isa)));
         result.prober_roofline = prober_roofline_from_result(probe_res);
         return result;
     }
@@ -207,4 +208,4 @@ struct BenchSampleWindow {
     }
 };
 
-} // namespace warpinfer::bench_detail
+} // namespace warp::bench_detail

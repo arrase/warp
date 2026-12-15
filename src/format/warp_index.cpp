@@ -1,4 +1,4 @@
-#include "warpinfer/warp_format.hpp"
+#include "warp/warp_format.hpp"
 
 #include "format_internal.hpp"
 #include "json_parse.hpp"
@@ -8,7 +8,7 @@
 #include <nlohmann/json.hpp>
 #include <unordered_set>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -415,4 +415,4 @@ Result<bool> validate_tensor_index(const WarpTensorIndex& index,
     return Result<bool>::success(true);
 }
 
-} // namespace warpinfer
+} // namespace warp

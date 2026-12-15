@@ -1,5 +1,5 @@
 #include "bench.hpp"
-#include "warpinfer/cublaslt.hpp"
+#include "warp/cublaslt.hpp"
 
 #include <dlfcn.h>
 #include <gtest/gtest.h>
@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 std::set<std::string> object_keys(const nlohmann::json& obj) {
@@ -820,8 +820,7 @@ TEST(GemmRefCoreTest, ComputesExactBytesMbuAndMfuAcrossAllPrecisions) {
 
 class FakeCublasLtControl {
   public:
-    FakeCublasLtControl()
-        : handle_(::dlopen(WARPINFER_FAKE_CUBLASLT_PATH, RTLD_LAZY | RTLD_LOCAL)) {
+    FakeCublasLtControl() : handle_(::dlopen(WARP_FAKE_CUBLASLT_PATH, RTLD_LAZY | RTLD_LOCAL)) {
         if (handle_ == nullptr) {
             const char* const dl_err = ::dlerror();
             throw std::runtime_error(std::string("dlopen(fake_cublaslt) failed: ") +
@@ -879,7 +878,7 @@ TEST(CublasLtSessionTest, HandlesMissingLibraryMissingSymbolsAndUnavailableCalls
     const std::array<const char*, 3> bad_paths = {
         nullptr,
         "/nonexistent/libcublasLt.so.13",
-        WARPINFER_FAKE_NVML_PATH,
+        WARP_FAKE_NVML_PATH,
     };
 
     for (const char* path : bad_paths) {
@@ -954,7 +953,7 @@ TEST(CublasLtSessionTest, HandlesMissingLibraryMissingSymbolsAndUnavailableCalls
 TEST(CublasLtSessionTest, ExercisesAllEntryPointsWithFakeLibrary) {
     FakeCublasLtControl ctrl;
 
-    const CublasLtSession session(WARPINFER_FAKE_CUBLASLT_PATH);
+    const CublasLtSession session(WARP_FAKE_CUBLASLT_PATH);
     ASSERT_TRUE(session.available());
 
     ctrl.set_fail_create(1);
@@ -1038,4 +1037,4 @@ TEST(CublasLtSessionTest, ExercisesAllEntryPointsWithFakeLibrary) {
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

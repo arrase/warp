@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer::detail {
+namespace warp::detail {
 
 namespace {
 
@@ -399,4 +399,4 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
     return writer.finalize();
 }
 
-} // namespace warpinfer::detail
+} // namespace warp::detail

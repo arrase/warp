@@ -1,4 +1,4 @@
-#include "warpinfer/cublaslt.hpp"
+#include "warp/cublaslt.hpp"
 
 #include <dlfcn.h>
 
@@ -10,7 +10,7 @@
 #include <span>
 #include <utility>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 constexpr const char* kDefaultCublasLtLibrary = "libcublasLt.so.13";
@@ -289,4 +289,4 @@ cublasStatus_t CublasLtSession::matmul(const CublasLtMatmulArgs& args) const noe
                                    args.workspace_size_in_bytes, args.stream);
 }
 
-} // namespace warpinfer
+} // namespace warp

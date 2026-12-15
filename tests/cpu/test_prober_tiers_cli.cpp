@@ -1,7 +1,7 @@
-#include "warpinfer.h"
-#include "warpinfer/host_memory.hpp"
-#include "warpinfer/nvml.hpp"
-#include "warpinfer/prober_core.hpp"
+#include "warp.h"
+#include "warp/host_memory.hpp"
+#include "warp/nvml.hpp"
+#include "warp/prober_core.hpp"
 
 #include <gtest/gtest.h>
 
@@ -21,7 +21,7 @@
 #include <string_view>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 std::set<std::string> object_keys(const nlohmann::json& obj) {
@@ -135,8 +135,8 @@ struct Sm120SkuSpec {
     uint32_t sm_count;
     uint64_t nominal_vram_bytes;
     uint64_t real_vram_bytes;
-    wi_gpu_tier_t expected_tier;
-    wi_profile_t expected_profile;
+    warp_gpu_tier_t expected_tier;
+    warp_profile_t expected_profile;
     bool expected_cpu_moe;
     uint64_t expected_cublaslt_bytes;
     uint64_t expected_nominal_graphs_bytes;
@@ -180,7 +180,7 @@ TEST_P(Sm120TierMatrixTest, VerifiesNominalRealDesktopAndHeadlessBudgets) {
                                                 .desktop_reserve_bytes = v.desktop_reserve,
                                                 .sm_count = sku.sm_count});
         ASSERT_TRUE(outcome.ok());
-        ASSERT_EQ(outcome.status, WI_OK);
+        ASSERT_EQ(outcome.status, WARP_OK);
         const TierBudget& b = *outcome.budget;
 
         EXPECT_EQ(b.tier, sku.expected_tier);
@@ -223,8 +223,8 @@ INSTANTIATE_TEST_SUITE_P(All8Sm120Skus, Sm120TierMatrixTest,
                                           .sm_count = 36U,
                                           .nominal_vram_bytes = 16ULL * kGiB,
                                           .real_vram_bytes = 15852ULL * kMiB,
-                                          .expected_tier = WI_TIER_16G,
-                                          .expected_profile = WI_PROFILE_HYBRID_ELASTIC,
+                                          .expected_tier = WARP_TIER_16G,
+                                          .expected_profile = WARP_PROFILE_HYBRID_ELASTIC,
                                           .expected_cpu_moe = true,
                                           .expected_cublaslt_bytes = 32ULL * kMiB,
                                           .expected_nominal_graphs_bytes = 492ULL * kMiB,
@@ -238,8 +238,8 @@ INSTANTIATE_TEST_SUITE_P(All8Sm120Skus, Sm120TierMatrixTest,
                                           .sm_count = 70U,
                                           .nominal_vram_bytes = 16ULL * kGiB,
                                           .real_vram_bytes = 15852ULL * kMiB,
-                                          .expected_tier = WI_TIER_16G,
-                                          .expected_profile = WI_PROFILE_HYBRID_ELASTIC,
+                                          .expected_tier = WARP_TIER_16G,
+                                          .expected_profile = WARP_PROFILE_HYBRID_ELASTIC,
                                           .expected_cpu_moe = true,
                                           .expected_cublaslt_bytes = 64ULL * kMiB,
                                           .expected_nominal_graphs_bytes = 492ULL * kMiB,
@@ -253,8 +253,8 @@ INSTANTIATE_TEST_SUITE_P(All8Sm120Skus, Sm120TierMatrixTest,
                                           .sm_count = 84U,
                                           .nominal_vram_bytes = 16ULL * kGiB,
                                           .real_vram_bytes = 15852ULL * kMiB,
-                                          .expected_tier = WI_TIER_16G,
-                                          .expected_profile = WI_PROFILE_HYBRID_ELASTIC,
+                                          .expected_tier = WARP_TIER_16G,
+                                          .expected_profile = WARP_PROFILE_HYBRID_ELASTIC,
                                           .expected_cpu_moe = true,
                                           .expected_cublaslt_bytes = 64ULL * kMiB,
                                           .expected_nominal_graphs_bytes = 492ULL * kMiB,
@@ -268,8 +268,8 @@ INSTANTIATE_TEST_SUITE_P(All8Sm120Skus, Sm120TierMatrixTest,
                                           .sm_count = 70U,
                                           .nominal_vram_bytes = 24ULL * kGiB,
                                           .real_vram_bytes = 23040ULL * kMiB,
-                                          .expected_tier = WI_TIER_24G,
-                                          .expected_profile = WI_PROFILE_HYBRID_ELASTIC,
+                                          .expected_tier = WARP_TIER_24G,
+                                          .expected_profile = WARP_PROFILE_HYBRID_ELASTIC,
                                           .expected_cpu_moe = true,
                                           .expected_cublaslt_bytes = 64ULL * kMiB,
                                           .expected_nominal_graphs_bytes = 738ULL * kMiB,
@@ -283,8 +283,8 @@ INSTANTIATE_TEST_SUITE_P(All8Sm120Skus, Sm120TierMatrixTest,
                                           .sm_count = 82U,
                                           .nominal_vram_bytes = 32ULL * kGiB,
                                           .real_vram_bytes = 30720ULL * kMiB,
-                                          .expected_tier = WI_TIER_32G,
-                                          .expected_profile = WI_PROFILE_FULL_RESIDENT,
+                                          .expected_tier = WARP_TIER_32G,
+                                          .expected_profile = WARP_PROFILE_FULL_RESIDENT,
                                           .expected_cpu_moe = false,
                                           .expected_cublaslt_bytes = 64ULL * kMiB,
                                           .expected_nominal_graphs_bytes = 984ULL * kMiB,
@@ -298,8 +298,8 @@ INSTANTIATE_TEST_SUITE_P(All8Sm120Skus, Sm120TierMatrixTest,
                                           .sm_count = 170U,
                                           .nominal_vram_bytes = 32ULL * kGiB,
                                           .real_vram_bytes = 32607ULL * kMiB,
-                                          .expected_tier = WI_TIER_32G,
-                                          .expected_profile = WI_PROFILE_FULL_RESIDENT,
+                                          .expected_tier = WARP_TIER_32G,
+                                          .expected_profile = WARP_PROFILE_FULL_RESIDENT,
                                           .expected_cpu_moe = false,
                                           .expected_cublaslt_bytes = 64ULL * kMiB,
                                           .expected_nominal_graphs_bytes = 984ULL * kMiB,
@@ -313,8 +313,8 @@ INSTANTIATE_TEST_SUITE_P(All8Sm120Skus, Sm120TierMatrixTest,
                                           .sm_count = 110U,
                                           .nominal_vram_bytes = 48ULL * kGiB,
                                           .real_vram_bytes = 46080ULL * kMiB,
-                                          .expected_tier = WI_TIER_48G,
-                                          .expected_profile = WI_PROFILE_FULL_RESIDENT,
+                                          .expected_tier = WARP_TIER_48G,
+                                          .expected_profile = WARP_PROFILE_FULL_RESIDENT,
                                           .expected_cpu_moe = false,
                                           .expected_cublaslt_bytes = 128ULL * kMiB,
                                           .expected_nominal_graphs_bytes = 1024ULL * kMiB,
@@ -328,8 +328,8 @@ INSTANTIATE_TEST_SUITE_P(All8Sm120Skus, Sm120TierMatrixTest,
                                           .sm_count = 188U,
                                           .nominal_vram_bytes = 96ULL * kGiB,
                                           .real_vram_bytes = 92160ULL * kMiB,
-                                          .expected_tier = WI_TIER_96G,
-                                          .expected_profile = WI_PROFILE_FULL_RESIDENT,
+                                          .expected_tier = WARP_TIER_96G,
+                                          .expected_profile = WARP_PROFILE_FULL_RESIDENT,
                                           .expected_cpu_moe = false,
                                           .expected_cublaslt_bytes = 128ULL * kMiB,
                                           .expected_nominal_graphs_bytes = 1024ULL * kMiB,
@@ -343,29 +343,29 @@ INSTANTIATE_TEST_SUITE_P(All8Sm120Skus, Sm120TierMatrixTest,
                          });
 
 TEST(TierBudgetEdgeCasesTest, RejectsUnsupportedVramZeroSmsAndChecksBoundaries) {
-    // 8 GB RTX 5060 Ti (< 12 GiB usable VRAM) -> WI_ERR_UNSUPPORTED_GPU.
+    // 8 GB RTX 5060 Ti (< 12 GiB usable VRAM) -> WARP_ERR_UNSUPPORTED_GPU.
     const auto gpu_8g = compute_tier_budget(TierBudgetInput{.vram_total_bytes = 8ULL * kGiB,
                                                             .vram_free_bytes = 7ULL * kGiB,
                                                             .desktop_reserve_bytes = 0ULL,
                                                             .sm_count = 36U});
     EXPECT_FALSE(gpu_8g.ok());
-    EXPECT_EQ(gpu_8g.status, WI_ERR_UNSUPPORTED_GPU);
+    EXPECT_EQ(gpu_8g.status, WARP_ERR_UNSUPPORTED_GPU);
 
-    // 16 GB card pushed below 12 GiB by desktop_reserve -> WI_ERR_UNSUPPORTED_GPU.
+    // 16 GB card pushed below 12 GiB by desktop_reserve -> WARP_ERR_UNSUPPORTED_GPU.
     const auto below_12g = compute_tier_budget(TierBudgetInput{.vram_total_bytes = 16ULL * kGiB,
                                                                .vram_free_bytes = 12ULL * kGiB,
                                                                .desktop_reserve_bytes = 1ULL,
                                                                .sm_count = 36U});
     EXPECT_FALSE(below_12g.ok());
-    EXPECT_EQ(below_12g.status, WI_ERR_UNSUPPORTED_GPU);
+    EXPECT_EQ(below_12g.status, WARP_ERR_UNSUPPORTED_GPU);
 
-    // sm_count == 0 -> WI_ERR_INVALID_ARG.
+    // sm_count == 0 -> WARP_ERR_INVALID_ARG.
     const auto zero_sm = compute_tier_budget(TierBudgetInput{.vram_total_bytes = 16ULL * kGiB,
                                                              .vram_free_bytes = 15ULL * kGiB,
                                                              .desktop_reserve_bytes = 0ULL,
                                                              .sm_count = 0U});
     EXPECT_FALSE(zero_sm.ok());
-    EXPECT_EQ(zero_sm.status, WI_ERR_INVALID_ARG);
+    EXPECT_EQ(zero_sm.status, WARP_ERR_INVALID_ARG);
 
     // Odd SM counts align backfill_sms down to an even number.
     const auto odd_65 = compute_tier_budget(TierBudgetInput{.vram_total_bytes = 16ULL * kGiB,
@@ -385,14 +385,14 @@ TEST(TierBudgetEdgeCasesTest, RejectsUnsupportedVramZeroSmsAndChecksBoundaries) 
     EXPECT_EQ(odd_129.budget->green_ctx_backfill_sms, 112U);
 
     // Tier classification boundaries.
-    EXPECT_EQ(classify_gpu_tier(20ULL * kGiB - 1ULL), WI_TIER_16G);
-    EXPECT_EQ(classify_gpu_tier(20ULL * kGiB), WI_TIER_24G);
-    EXPECT_EQ(classify_gpu_tier(28ULL * kGiB - 1ULL), WI_TIER_24G);
-    EXPECT_EQ(classify_gpu_tier(28ULL * kGiB), WI_TIER_32G);
-    EXPECT_EQ(classify_gpu_tier(40ULL * kGiB - 1ULL), WI_TIER_32G);
-    EXPECT_EQ(classify_gpu_tier(40ULL * kGiB), WI_TIER_48G);
-    EXPECT_EQ(classify_gpu_tier(72ULL * kGiB - 1ULL), WI_TIER_48G);
-    EXPECT_EQ(classify_gpu_tier(72ULL * kGiB), WI_TIER_96G);
+    EXPECT_EQ(classify_gpu_tier(20ULL * kGiB - 1ULL), WARP_TIER_16G);
+    EXPECT_EQ(classify_gpu_tier(20ULL * kGiB), WARP_TIER_24G);
+    EXPECT_EQ(classify_gpu_tier(28ULL * kGiB - 1ULL), WARP_TIER_24G);
+    EXPECT_EQ(classify_gpu_tier(28ULL * kGiB), WARP_TIER_32G);
+    EXPECT_EQ(classify_gpu_tier(40ULL * kGiB - 1ULL), WARP_TIER_32G);
+    EXPECT_EQ(classify_gpu_tier(40ULL * kGiB), WARP_TIER_48G);
+    EXPECT_EQ(classify_gpu_tier(72ULL * kGiB - 1ULL), WARP_TIER_48G);
+    EXPECT_EQ(classify_gpu_tier(72ULL * kGiB), WARP_TIER_96G);
 }
 
 TEST(Gddr7BenchBufferTest, ClampsByL2AndAvailableVram) {
@@ -454,34 +454,34 @@ TEST(ProbeCliAndFormattersTest, ParsesCliNamesAndFormatsTextAndJson) {
     EXPECT_TRUE(bad_flag_res.show_usage);
 
     // Enum name tables (using only UBSan-valid enum bit-range values).
-    EXPECT_EQ(wi_status_name(WI_OK), "WI_OK");
-    EXPECT_EQ(wi_status_name(WI_ERR_INVALID_ARG), "WI_ERR_INVALID_ARG");
-    EXPECT_EQ(wi_status_name(WI_ERR_STRUCT_SIZE), "WI_ERR_STRUCT_SIZE");
-    EXPECT_EQ(wi_status_name(WI_ERR_CUDA), "WI_ERR_CUDA");
-    EXPECT_EQ(wi_status_name(WI_ERR_UNSUPPORTED_GPU), "WI_ERR_UNSUPPORTED_GPU");
-    EXPECT_EQ(wi_status_name(WI_ERR_OUT_OF_MEMORY), "WI_ERR_OUT_OF_MEMORY");
-    EXPECT_EQ(wi_status_name(WI_REFUSED_CAPACITY), "WI_REFUSED_CAPACITY");
-    EXPECT_EQ(wi_status_name(WI_ERR_INTERNAL), "WI_ERR_INTERNAL");
+    EXPECT_EQ(warp_status_name(WARP_OK), "WARP_OK");
+    EXPECT_EQ(warp_status_name(WARP_ERR_INVALID_ARG), "WARP_ERR_INVALID_ARG");
+    EXPECT_EQ(warp_status_name(WARP_ERR_STRUCT_SIZE), "WARP_ERR_STRUCT_SIZE");
+    EXPECT_EQ(warp_status_name(WARP_ERR_CUDA), "WARP_ERR_CUDA");
+    EXPECT_EQ(warp_status_name(WARP_ERR_UNSUPPORTED_GPU), "WARP_ERR_UNSUPPORTED_GPU");
+    EXPECT_EQ(warp_status_name(WARP_ERR_OUT_OF_MEMORY), "WARP_ERR_OUT_OF_MEMORY");
+    EXPECT_EQ(warp_status_name(WARP_REFUSED_CAPACITY), "WARP_REFUSED_CAPACITY");
+    EXPECT_EQ(warp_status_name(WARP_ERR_INTERNAL), "WARP_ERR_INTERNAL");
 
-    EXPECT_EQ(wi_tier_name(WI_TIER_UNKNOWN), "UNKNOWN");
-    EXPECT_EQ(wi_tier_name(WI_TIER_16G), "16G");
-    EXPECT_EQ(wi_tier_name(WI_TIER_24G), "24G");
-    EXPECT_EQ(wi_tier_name(WI_TIER_32G), "32G");
-    EXPECT_EQ(wi_tier_name(WI_TIER_48G), "48G");
-    EXPECT_EQ(wi_tier_name(WI_TIER_96G), "96G");
-    EXPECT_EQ(wi_tier_name(static_cast<wi_gpu_tier_t>(7)), "UNKNOWN");
+    EXPECT_EQ(warp_tier_name(WARP_TIER_UNKNOWN), "UNKNOWN");
+    EXPECT_EQ(warp_tier_name(WARP_TIER_16G), "16G");
+    EXPECT_EQ(warp_tier_name(WARP_TIER_24G), "24G");
+    EXPECT_EQ(warp_tier_name(WARP_TIER_32G), "32G");
+    EXPECT_EQ(warp_tier_name(WARP_TIER_48G), "48G");
+    EXPECT_EQ(warp_tier_name(WARP_TIER_96G), "96G");
+    EXPECT_EQ(warp_tier_name(static_cast<warp_gpu_tier_t>(7)), "UNKNOWN");
 
-    EXPECT_EQ(wi_profile_name(WI_PROFILE_HYBRID_ELASTIC), "HYBRID_ELASTIC");
-    EXPECT_EQ(wi_profile_name(WI_PROFILE_FULL_RESIDENT), "FULL_RESIDENT");
+    EXPECT_EQ(warp_profile_name(WARP_PROFILE_HYBRID_ELASTIC), "HYBRID_ELASTIC");
+    EXPECT_EQ(warp_profile_name(WARP_PROFILE_FULL_RESIDENT), "FULL_RESIDENT");
 
-    EXPECT_EQ(wi_cpu_isa_name(WI_CPU_ISA_SSE2), "SSE2");
-    EXPECT_EQ(wi_cpu_isa_name(WI_CPU_ISA_AVX2), "AVX2");
-    EXPECT_EQ(wi_cpu_isa_name(WI_CPU_ISA_AVX2_VNNI), "AVX2+VNNI");
-    EXPECT_EQ(wi_cpu_isa_name(static_cast<wi_cpu_isa_t>(3)), "UNKNOWN");
+    EXPECT_EQ(warp_cpu_isa_name(WARP_CPU_ISA_SSE2), "SSE2");
+    EXPECT_EQ(warp_cpu_isa_name(WARP_CPU_ISA_AVX2), "AVX2");
+    EXPECT_EQ(warp_cpu_isa_name(WARP_CPU_ISA_AVX2_VNNI), "AVX2+VNNI");
+    EXPECT_EQ(warp_cpu_isa_name(static_cast<warp_cpu_isa_t>(3)), "UNKNOWN");
 
     // Formatters (text + JSON) on populated result with cgroup_limited=1 & unlimited memlock.
-    wi_prober_result_t res{};
-    res.struct_size = static_cast<uint32_t>(sizeof(wi_prober_result_t));
+    warp_prober_result_t res{};
+    res.struct_size = static_cast<uint32_t>(sizeof(warp_prober_result_t));
     res.device_index = 0;
     copy_cstr_field(res.gpu_name, "NVIDIA GeForce RTX 5060 Ti");
     copy_cstr_field(res.gpu_slug, "rtx5060ti_16g");
@@ -505,15 +505,15 @@ TEST(ProbeCliAndFormattersTest, ParsesCliNamesAndFormatsTextAndJson) {
     res.pcie_curr_width = 8U;
     res.pcie_max_gen = 5U;
     res.pcie_max_width = 8U;
-    res.tier = WI_TIER_16G;
-    res.tier_default_profile = WI_PROFILE_HYBRID_ELASTIC;
+    res.tier = WARP_TIER_16G;
+    res.tier_default_profile = WARP_PROFILE_HYBRID_ELASTIC;
     res.cpu_moe_capable = 1U;
     res.green_ctx_enabled = 0U;
     res.green_ctx_p0_sms = 0U;
     res.green_ctx_backfill_sms = 36U;
     res.p2_quantum_us = 700U;
     res.benchmarks_skipped = 0U;
-    res.cpu_isa = WI_CPU_ISA_AVX2_VNNI;
+    res.cpu_isa = WARP_CPU_ISA_AVX2_VNNI;
     res.cpu_physical_cores = 10U;
     res.cpu_p_cores = 6U;
     res.cpu_e_cores = 4U;
@@ -607,7 +607,7 @@ TEST(ProbeCliAndFormattersTest, ParsesCliNamesAndFormatsTextAndJson) {
 
     // Alternate formatter branches: cgroup_limited=0, benchmarks_skipped=1, 0 workers, RTX PRO,
     // Headless, finite memlock.
-    wi_prober_result_t alt{};
+    warp_prober_result_t alt{};
     alt.is_geforce = 0U;
     alt.is_desktop = 0U;
     alt.nvml_available = 0U;
@@ -639,7 +639,8 @@ TEST(ProbeCliRunnerTest, HandlesHelpInvalidArgsErrorsFormattingAndSla) {
         std::ostringstream err;
         const std::array<std::string_view, 1> args{"--help"};
         const int rc = run_probe_cli(
-            args, [](const wi_prober_options_t*, wi_prober_result_t*) { return WI_ERR_INTERNAL; },
+            args,
+            [](const warp_prober_options_t*, warp_prober_result_t*) { return WARP_ERR_INTERNAL; },
             out, err);
         EXPECT_EQ(rc, 0);
         EXPECT_EQ(out.str(), probe_cli_usage());
@@ -680,70 +681,70 @@ TEST(ProbeCliRunnerTest, HandlesHelpInvalidArgsErrorsFormattingAndSla) {
         EXPECT_NE(err.str().find("null"), std::string::npos);
     }
 
-    // 5. Stub run_fn returning WI_ERR_UNSUPPORTED_GPU exits 1 and prints status name.
+    // 5. Stub run_fn returning WARP_ERR_UNSUPPORTED_GPU exits 1 and prints status name.
     {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = run_probe_cli(
             {},
-            [](const wi_prober_options_t* opts, wi_prober_result_t* res) {
+            [](const warp_prober_options_t* opts, warp_prober_result_t* res) {
                 EXPECT_NE(opts, nullptr);
                 EXPECT_NE(res, nullptr);
-                return WI_ERR_UNSUPPORTED_GPU;
+                return WARP_ERR_UNSUPPORTED_GPU;
             },
             out, err);
         EXPECT_EQ(rc, 1);
         EXPECT_TRUE(out.str().empty());
-        EXPECT_NE(err.str().find("WI_ERR_UNSUPPORTED_GPU"), std::string::npos);
+        EXPECT_NE(err.str().find("WARP_ERR_UNSUPPORTED_GPU"), std::string::npos);
     }
 
-    auto make_stub = [](double duration_ms, wi_prober_options_t* captured_opts) -> ProbeRunFn {
-        return
-            [duration_ms, captured_opts](const wi_prober_options_t* opts, wi_prober_result_t* res) {
-                if (captured_opts != nullptr && opts != nullptr) {
-                    *captured_opts = *opts;
-                }
-                copy_cstr_field(res->gpu_name, "NVIDIA GeForce RTX 5060 Ti");
-                copy_cstr_field(res->gpu_slug, "rtx5060ti_16g");
-                copy_cstr_field(res->pci_bus_id, "0000:01:00.0");
-                copy_cstr_field(res->cuda_version, "13.1");
-                copy_cstr_field(res->driver_version, "595.112.07");
-                copy_cstr_field(res->cpu_model, "Test CPU");
-                res->device_index = opts->device_index;
-                res->tier = WI_TIER_16G;
-                res->tier_default_profile = WI_PROFILE_HYBRID_ELASTIC;
-                res->cpu_isa = WI_CPU_ISA_AVX2_VNNI;
-                res->benchmarks_skipped =
-                    ((opts->flags & WI_PROBER_FLAG_SKIP_BENCHMARKS) != 0U) ? 1U : 0U;
-                res->probe_duration_ms = duration_ms;
-                return WI_OK;
-            };
+    auto make_stub = [](double duration_ms, warp_prober_options_t* captured_opts) -> ProbeRunFn {
+        return [duration_ms, captured_opts](const warp_prober_options_t* opts,
+                                            warp_prober_result_t* res) {
+            if (captured_opts != nullptr && opts != nullptr) {
+                *captured_opts = *opts;
+            }
+            copy_cstr_field(res->gpu_name, "NVIDIA GeForce RTX 5060 Ti");
+            copy_cstr_field(res->gpu_slug, "rtx5060ti_16g");
+            copy_cstr_field(res->pci_bus_id, "0000:01:00.0");
+            copy_cstr_field(res->cuda_version, "13.1");
+            copy_cstr_field(res->driver_version, "595.112.07");
+            copy_cstr_field(res->cpu_model, "Test CPU");
+            res->device_index = opts->device_index;
+            res->tier = WARP_TIER_16G;
+            res->tier_default_profile = WARP_PROFILE_HYBRID_ELASTIC;
+            res->cpu_isa = WARP_CPU_ISA_AVX2_VNNI;
+            res->benchmarks_skipped =
+                ((opts->flags & WARP_PROBER_FLAG_SKIP_BENCHMARKS) != 0U) ? 1U : 0U;
+            res->probe_duration_ms = duration_ms;
+            return WARP_OK;
+        };
     };
 
-    // 6. Stub run_fn returning WI_OK with probe_duration_ms = 42.5: text, --json, and --check-sla.
+    // 6. Stub run_fn returning WARP_OK with probe_duration_ms = 42.5: text, --json, and --check-sla.
     {
         std::ostringstream out;
         std::ostringstream err;
-        wi_prober_options_t captured{};
+        warp_prober_options_t captured{};
         const std::array<std::string_view, 1> args{"--check-sla"};
         const int rc = run_probe_cli(args, make_stub(42.5, &captured), out, err);
         EXPECT_EQ(rc, 0);
-        EXPECT_EQ(captured.struct_size, static_cast<uint32_t>(sizeof(wi_prober_options_t)));
+        EXPECT_EQ(captured.struct_size, static_cast<uint32_t>(sizeof(warp_prober_options_t)));
         EXPECT_EQ(captured.device_index, 0);
-        EXPECT_EQ(captured.flags, WI_PROBER_FLAG_NONE);
+        EXPECT_EQ(captured.flags, WARP_PROBER_FLAG_NONE);
         EXPECT_NE(out.str().find("NVIDIA GeForce RTX 5060 Ti"), std::string::npos);
         EXPECT_TRUE(err.str().empty());
     }
     {
         std::ostringstream out;
         std::ostringstream err;
-        wi_prober_options_t captured{};
+        warp_prober_options_t captured{};
         const std::array<std::string_view, 5> args{"--device", "2", "--skip-benchmarks", "--json",
                                                    "--check-sla"};
         const int rc = run_probe_cli(args, make_stub(42.5, &captured), out, err);
         EXPECT_EQ(rc, 0);
         EXPECT_EQ(captured.device_index, 2);
-        EXPECT_EQ(captured.flags, WI_PROBER_FLAG_SKIP_BENCHMARKS);
+        EXPECT_EQ(captured.flags, WARP_PROBER_FLAG_SKIP_BENCHMARKS);
         EXPECT_TRUE(err.str().empty());
         const auto parsed = nlohmann::json::parse(out.str());
         EXPECT_EQ(parsed.at("device_index").get<int>(), 2);
@@ -765,4 +766,4 @@ TEST(ProbeCliRunnerTest, HandlesHelpInvalidArgsErrorsFormattingAndSla) {
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

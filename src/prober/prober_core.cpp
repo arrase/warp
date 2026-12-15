@@ -1,7 +1,7 @@
-#include "warpinfer/prober_core.hpp"
+#include "warp/prober_core.hpp"
 
-#include "warpinfer/host_memory.hpp"
-#include "warpinfer/nvml.hpp"
+#include "warp/host_memory.hpp"
+#include "warp/nvml.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -21,7 +21,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 constexpr uint32_t kUnknownNvmlBrand = 0U;
@@ -140,7 +140,7 @@ constexpr double kSm120Nvfp4ToInt8Ratio = 2.0;
     return true;
 }
 
-[[nodiscard]] nlohmann::json make_roofline_json(const wi_prober_result_t& res) {
+[[nodiscard]] nlohmann::json make_roofline_json(const warp_prober_result_t& res) {
     const ProberRoofline roofline = prober_roofline_from_result(res);
     return {
         {"gddr7_bw_gbs", roofline.gddr7_bw_gbs},
@@ -158,7 +158,7 @@ constexpr double kSm120Nvfp4ToInt8Ratio = 2.0;
     };
 }
 
-void append_gpu_json(nlohmann::json& root, const wi_prober_result_t& res) {
+void append_gpu_json(nlohmann::json& root, const warp_prober_result_t& res) {
     root["device_index"] = res.device_index;
     root["gpu_name"] = std::string(bounded_cstr(res.gpu_name));
     root["gpu_slug"] = std::string(bounded_cstr(res.gpu_slug));
@@ -183,10 +183,10 @@ void append_gpu_json(nlohmann::json& root, const wi_prober_result_t& res) {
     root["l2_cache_bytes"] = res.l2_cache_bytes;
 }
 
-void append_budget_json(nlohmann::json& root, const wi_prober_result_t& res) {
-    root["tier"] = wi_tier_name(static_cast<wi_gpu_tier_t>(res.tier));
+void append_budget_json(nlohmann::json& root, const warp_prober_result_t& res) {
+    root["tier"] = warp_tier_name(static_cast<warp_gpu_tier_t>(res.tier));
     root["tier_default_profile"] =
-        wi_profile_name(static_cast<wi_profile_t>(res.tier_default_profile));
+        warp_profile_name(static_cast<warp_profile_t>(res.tier_default_profile));
     root["cpu_moe_capable"] = res.cpu_moe_capable != 0U;
     root["green_ctx_enabled"] = res.green_ctx_enabled != 0U;
     root["green_ctx_p0_sms"] = res.green_ctx_p0_sms;
@@ -203,16 +203,16 @@ void append_budget_json(nlohmann::json& root, const wi_prober_result_t& res) {
     root["vram_budget_for_arenas_bytes"] = res.vram_budget_for_arenas_bytes;
 }
 
-void append_cpu_json(nlohmann::json& root, const wi_prober_result_t& res) {
+void append_cpu_json(nlohmann::json& root, const warp_prober_result_t& res) {
     const size_t worker_count =
-        std::min<size_t>(res.cpu_worker_count, static_cast<size_t>(WI_PROBER_MAX_WORKERS));
+        std::min<size_t>(res.cpu_worker_count, static_cast<size_t>(WARP_PROBER_MAX_WORKERS));
     nlohmann::json worker_ids = nlohmann::json::array();
     for (size_t i = 0; i < worker_count; ++i) {
         worker_ids.push_back(res.worker_cpu_ids[i]);
     }
     root["cpu_model"] = std::string(bounded_cstr(res.cpu_model));
     root["numa_node_count"] = res.numa_node_count;
-    root["cpu_isa"] = wi_cpu_isa_name(static_cast<wi_cpu_isa_t>(res.cpu_isa));
+    root["cpu_isa"] = warp_cpu_isa_name(static_cast<warp_cpu_isa_t>(res.cpu_isa));
     root["cpu_physical_cores"] = res.cpu_physical_cores;
     root["cpu_p_cores"] = res.cpu_p_cores;
     root["cpu_e_cores"] = res.cpu_e_cores;
@@ -222,7 +222,7 @@ void append_cpu_json(nlohmann::json& root, const wi_prober_result_t& res) {
     root["cpu_llc_bytes"] = res.cpu_llc_bytes;
 }
 
-void append_host_memory_json(nlohmann::json& root, const wi_prober_result_t& res) {
+void append_host_memory_json(nlohmann::json& root, const warp_prober_result_t& res) {
     root["cma_nohugepage_required"] = res.cma_nohugepage_required != 0U;
     root["cgroup_limited"] = res.cgroup_limited != 0U;
     root["host_mem_total_bytes"] = res.host_mem_total_bytes;
@@ -313,7 +313,7 @@ bool classify_is_desktop(std::optional<bool> nvml_display_active,
            ((vram_total_bytes - vram_free_bytes) > kDesktopVramFallbackBytes);
 }
 
-ProberRoofline prober_roofline_from_result(const wi_prober_result_t& res) noexcept {
+ProberRoofline prober_roofline_from_result(const warp_prober_result_t& res) noexcept {
     ProberRoofline roofline;
     roofline.gddr7_bw_gbs = res.gddr7_bw_gbs;
     roofline.ddr_bw_gbs = res.ddr_bw_gbs;
@@ -330,34 +330,34 @@ ProberRoofline prober_roofline_from_result(const wi_prober_result_t& res) noexce
     return roofline;
 }
 
-wi_gpu_tier_t classify_gpu_tier(uint64_t vram_total_bytes) noexcept {
+warp_gpu_tier_t classify_gpu_tier(uint64_t vram_total_bytes) noexcept {
     if (vram_total_bytes < kTier20GiB) {
-        return WI_TIER_16G;
+        return WARP_TIER_16G;
     }
     if (vram_total_bytes < kTier28GiB) {
-        return WI_TIER_24G;
+        return WARP_TIER_24G;
     }
     if (vram_total_bytes < kTier40GiB) {
-        return WI_TIER_32G;
+        return WARP_TIER_32G;
     }
     if (vram_total_bytes < kTier72GiB) {
-        return WI_TIER_48G;
+        return WARP_TIER_48G;
     }
-    return WI_TIER_96G;
+    return WARP_TIER_96G;
 }
 
 TierBudgetOutcome compute_tier_budget(const TierBudgetInput& input) noexcept {
     if (input.sm_count == 0U) {
-        return {.budget = std::nullopt, .status = WI_ERR_INVALID_ARG};
+        return {.budget = std::nullopt, .status = WARP_ERR_INVALID_ARG};
     }
 
     const uint64_t vram_usable_bytes =
         sat_sub_u64(input.vram_free_bytes, input.desktop_reserve_bytes);
     if (vram_usable_bytes < kMinUsableVramBytes) {
-        return {.budget = std::nullopt, .status = WI_ERR_UNSUPPORTED_GPU};
+        return {.budget = std::nullopt, .status = WARP_ERR_UNSUPPORTED_GPU};
     }
 
-    const wi_gpu_tier_t tier = classify_gpu_tier(input.vram_total_bytes);
+    const warp_gpu_tier_t tier = classify_gpu_tier(input.vram_total_bytes);
 
     const uint64_t three_pct = (input.vram_total_bytes / 100ULL) * 3ULL +
                                ((input.vram_total_bytes % 100ULL) * 3ULL) / 100ULL;
@@ -367,7 +367,7 @@ TierBudgetOutcome compute_tier_budget(const TierBudgetInput& input) noexcept {
     uint64_t cublaslt_workspaces_bytes = kCublasLtSingleBytes;
     if (input.sm_count >= kGreenCtxSmallSmThreshold) {
         cublaslt_workspaces_bytes =
-            (tier >= WI_TIER_48G) ? kCublasLtDualLargeBytes : kCublasLtDualStandardBytes;
+            (tier >= WARP_TIER_48G) ? kCublasLtDualLargeBytes : kCublasLtDualStandardBytes;
     }
 
     const uint64_t base_runtime_overhead_bytes =
@@ -375,9 +375,9 @@ TierBudgetOutcome compute_tier_budget(const TierBudgetInput& input) noexcept {
 
     TierBudget budget;
     budget.tier = tier;
-    const bool is_small_tier = (tier == WI_TIER_16G || tier == WI_TIER_24G);
+    const bool is_small_tier = (tier == WARP_TIER_16G || tier == WARP_TIER_24G);
     budget.tier_default_profile =
-        is_small_tier ? WI_PROFILE_HYBRID_ELASTIC : WI_PROFILE_FULL_RESIDENT;
+        is_small_tier ? WARP_PROFILE_HYBRID_ELASTIC : WARP_PROFILE_FULL_RESIDENT;
     budget.cpu_moe_capable = is_small_tier;
     budget.vram_usable_bytes = vram_usable_bytes;
     budget.va_scratch_bytes = kVaScratchBytes;
@@ -404,7 +404,7 @@ TierBudgetOutcome compute_tier_budget(const TierBudgetInput& input) noexcept {
         budget.p2_quantum_us = kP2QuantumHighSmUs;
     }
 
-    return {.budget = budget, .status = WI_OK};
+    return {.budget = budget, .status = WARP_OK};
 }
 
 uint64_t compute_gddr7_bench_buffer_bytes(uint64_t l2_cache_bytes,
@@ -421,63 +421,63 @@ uint64_t compute_gddr7_bench_buffer_bytes(uint64_t l2_cache_bytes,
     return std::clamp(target, lo, cap);
 }
 
-std::string_view wi_status_name(wi_status_t status) noexcept {
+std::string_view warp_status_name(warp_status_t status) noexcept {
     switch (status) {
-    case WI_OK:
-        return "WI_OK";
-    case WI_ERR_INVALID_ARG:
-        return "WI_ERR_INVALID_ARG";
-    case WI_ERR_STRUCT_SIZE:
-        return "WI_ERR_STRUCT_SIZE";
-    case WI_ERR_CUDA:
-        return "WI_ERR_CUDA";
-    case WI_ERR_UNSUPPORTED_GPU:
-        return "WI_ERR_UNSUPPORTED_GPU";
-    case WI_ERR_OUT_OF_MEMORY:
-        return "WI_ERR_OUT_OF_MEMORY";
-    case WI_REFUSED_CAPACITY:
-        return "WI_REFUSED_CAPACITY";
-    case WI_ERR_INTERNAL:
-        return "WI_ERR_INTERNAL";
+    case WARP_OK:
+        return "WARP_OK";
+    case WARP_ERR_INVALID_ARG:
+        return "WARP_ERR_INVALID_ARG";
+    case WARP_ERR_STRUCT_SIZE:
+        return "WARP_ERR_STRUCT_SIZE";
+    case WARP_ERR_CUDA:
+        return "WARP_ERR_CUDA";
+    case WARP_ERR_UNSUPPORTED_GPU:
+        return "WARP_ERR_UNSUPPORTED_GPU";
+    case WARP_ERR_OUT_OF_MEMORY:
+        return "WARP_ERR_OUT_OF_MEMORY";
+    case WARP_REFUSED_CAPACITY:
+        return "WARP_REFUSED_CAPACITY";
+    case WARP_ERR_INTERNAL:
+        return "WARP_ERR_INTERNAL";
     }
-    return "WI_ERR_UNKNOWN";
+    return "WARP_ERR_UNKNOWN";
 }
 
-std::string_view wi_tier_name(wi_gpu_tier_t tier) noexcept {
+std::string_view warp_tier_name(warp_gpu_tier_t tier) noexcept {
     switch (tier) {
-    case WI_TIER_UNKNOWN:
+    case WARP_TIER_UNKNOWN:
         return "UNKNOWN";
-    case WI_TIER_16G:
+    case WARP_TIER_16G:
         return "16G";
-    case WI_TIER_24G:
+    case WARP_TIER_24G:
         return "24G";
-    case WI_TIER_32G:
+    case WARP_TIER_32G:
         return "32G";
-    case WI_TIER_48G:
+    case WARP_TIER_48G:
         return "48G";
-    case WI_TIER_96G:
+    case WARP_TIER_96G:
         return "96G";
     }
     return "UNKNOWN";
 }
 
-std::string_view wi_profile_name(wi_profile_t profile) noexcept {
+std::string_view warp_profile_name(warp_profile_t profile) noexcept {
     switch (profile) {
-    case WI_PROFILE_HYBRID_ELASTIC:
+    case WARP_PROFILE_HYBRID_ELASTIC:
         return "HYBRID_ELASTIC";
-    case WI_PROFILE_FULL_RESIDENT:
+    case WARP_PROFILE_FULL_RESIDENT:
         return "FULL_RESIDENT";
     }
     return "UNKNOWN";
 }
 
-std::string_view wi_cpu_isa_name(wi_cpu_isa_t isa) noexcept {
+std::string_view warp_cpu_isa_name(warp_cpu_isa_t isa) noexcept {
     switch (isa) {
-    case WI_CPU_ISA_SSE2:
+    case WARP_CPU_ISA_SSE2:
         return "SSE2";
-    case WI_CPU_ISA_AVX2:
+    case WARP_CPU_ISA_AVX2:
         return "AVX2";
-    case WI_CPU_ISA_AVX2_VNNI:
+    case WARP_CPU_ISA_AVX2_VNNI:
         return "AVX2+VNNI";
     }
     return "UNKNOWN";
@@ -521,9 +521,9 @@ ProbeCliParseResult parse_probe_cli_args(std::span<const std::string_view> args)
     return result;
 }
 
-std::string format_probe_result_text(const wi_prober_result_t& res) {
+std::string format_probe_result_text(const warp_prober_result_t& res) {
     const size_t worker_count =
-        std::min<size_t>(res.cpu_worker_count, static_cast<size_t>(WI_PROBER_MAX_WORKERS));
+        std::min<size_t>(res.cpu_worker_count, static_cast<size_t>(WARP_PROBER_MAX_WORKERS));
     const std::span<const uint32_t> workers(res.worker_cpu_ids, worker_count);
 
     std::string out;
@@ -558,8 +558,9 @@ std::string format_probe_result_text(const wi_prober_result_t& res) {
         bounded_cstr(res.cuda_version), bounded_cstr(res.driver_version), res.sm_clock_mhz,
         res.sm_clock_rated_mhz, res.nvml_max_sm_clock_mhz, res.nvml_active_sm_clock_mhz,
         bytes_to_mib(res.l2_cache_bytes), res.pcie_curr_gen, res.pcie_curr_width, res.pcie_max_gen,
-        res.pcie_max_width, res.gpu_numa_node, wi_tier_name(static_cast<wi_gpu_tier_t>(res.tier)),
-        wi_profile_name(static_cast<wi_profile_t>(res.tier_default_profile)),
+        res.pcie_max_width, res.gpu_numa_node,
+        warp_tier_name(static_cast<warp_gpu_tier_t>(res.tier)),
+        warp_profile_name(static_cast<warp_profile_t>(res.tier_default_profile)),
         (res.cpu_moe_capable != 0U) ? "yes" : "no", bytes_to_gib(res.vram_total_bytes),
         bytes_to_gib(res.vram_free_bytes), bytes_to_gib(res.desktop_reserve_bytes),
         bytes_to_gib(res.vram_usable_bytes), bytes_to_mib(res.base_runtime_overhead_bytes),
@@ -568,7 +569,7 @@ std::string format_probe_result_text(const wi_prober_result_t& res) {
         bytes_to_gib(res.vram_budget_for_arenas_bytes),
         (res.green_ctx_enabled != 0U) ? "yes" : "no", res.green_ctx_p0_sms,
         res.green_ctx_backfill_sms, res.p2_quantum_us, bounded_cstr(res.cpu_model),
-        wi_cpu_isa_name(static_cast<wi_cpu_isa_t>(res.cpu_isa)),
+        warp_cpu_isa_name(static_cast<warp_cpu_isa_t>(res.cpu_isa)),
         (res.cpu_is_hybrid != 0U) ? "Hybrid" : "Homogeneous", res.cpu_physical_cores,
         res.cpu_p_cores, res.cpu_e_cores, res.cpu_worker_count, format_worker_ids(workers),
         bytes_to_mib(res.cpu_llc_bytes), res.numa_node_count,
@@ -622,7 +623,7 @@ std::string format_probe_result_text(const wi_prober_result_t& res) {
     return out;
 }
 
-std::string probe_result_to_json(const wi_prober_result_t& res) {
+std::string probe_result_to_json(const warp_prober_result_t& res) {
     nlohmann::json root = nlohmann::json::object();
     append_gpu_json(root, res);
     append_budget_json(root, res);
@@ -653,17 +654,17 @@ int run_probe_cli(std::span<const std::string_view> args, const ProbeRunFn& run_
         return 1;
     }
 
-    wi_prober_options_t opts{};
+    warp_prober_options_t opts{};
     opts.struct_size = static_cast<uint32_t>(sizeof(opts));
     opts.device_index = parsed.options.device_index;
     opts.flags =
-        parsed.options.skip_benchmarks ? WI_PROBER_FLAG_SKIP_BENCHMARKS : WI_PROBER_FLAG_NONE;
+        parsed.options.skip_benchmarks ? WARP_PROBER_FLAG_SKIP_BENCHMARKS : WARP_PROBER_FLAG_NONE;
 
-    wi_prober_result_t result{};
+    warp_prober_result_t result{};
     result.struct_size = static_cast<uint32_t>(sizeof(result));
 
-    if (const wi_status_t status = run_fn(&opts, &result); status != WI_OK) {
-        err << "error: wi_prober_run failed with " << wi_status_name(status) << " ("
+    if (const warp_status_t status = run_fn(&opts, &result); status != WARP_OK) {
+        err << "error: warp_prober_run failed with " << warp_status_name(status) << " ("
             << static_cast<int>(status) << ")\n";
         return 1;
     }
@@ -682,4 +683,4 @@ int run_probe_cli(std::span<const std::string_view> args, const ProbeRunFn& run_
     return 0;
 }
 
-} // namespace warpinfer
+} // namespace warp

@@ -1,8 +1,8 @@
 #include "fake_vmm_driver.hpp"
-#include "warpinfer.h"
-#include "warpinfer/host_memory.hpp"
-#include "warpinfer/prober_core.hpp"
-#include "warpinfer/vmm_arenas.hpp"
+#include "warp.h"
+#include "warp/host_memory.hpp"
+#include "warp/prober_core.hpp"
+#include "warp/vmm_arenas.hpp"
 
 #include <gtest/gtest.h>
 
@@ -11,7 +11,7 @@
 #include <limits>
 #include <utility>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 using vmm_test::create_reservoir_or_fail;
@@ -96,7 +96,7 @@ TEST(ScratchArenaTest, DefaultLayoutZeroPhysicalEncoderAtRestAndInvalidConfigs) 
                 ScratchArenaConfig{.slab_bytes = 4ULL * kVmmPageBytes,
                                    .encoder_region_bytes = 2ULL * kVmmPageBytes});
             EXPECT_FALSE(cap_fail.ok());
-            EXPECT_EQ(cap_fail.status, WI_REFUSED_CAPACITY);
+            EXPECT_EQ(cap_fail.status, WARP_REFUSED_CAPACITY);
             EXPECT_EQ(small_res->in_use_pages(), 0U);
         }
         small_drv.expect_zero_leaks();
@@ -135,17 +135,17 @@ TEST(ScratchArenaTest, LinearBumpMarkAllocatorAndScratchSlice) {
         EXPECT_EQ(sub.value->size_bytes, 192ULL);
         EXPECT_TRUE(a.overlaps(*sub.value));
 
-        EXPECT_EQ(a.subslice(0ULL, 0ULL).status, WI_ERR_INVALID_ARG);
-        EXPECT_EQ(a.subslice(257ULL, 1ULL).status, WI_ERR_INVALID_ARG);
-        EXPECT_EQ(a.subslice(128ULL, 129ULL).status, WI_ERR_INVALID_ARG);
+        EXPECT_EQ(a.subslice(0ULL, 0ULL).status, WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(a.subslice(257ULL, 1ULL).status, WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(a.subslice(128ULL, 129ULL).status, WARP_ERR_INVALID_ARG);
         EXPECT_EQ(a.subslice(std::numeric_limits<uint64_t>::max(), 16ULL).status,
-                  WI_ERR_INVALID_ARG);
-        EXPECT_EQ(overflow_va.subslice(32ULL, 16ULL).status, WI_ERR_INVALID_ARG);
+                  WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(overflow_va.subslice(32ULL, 16ULL).status, WARP_ERR_INVALID_ARG);
         const ScratchSlice overflow_off{.va = 0x10000ULL,
                                         .offset_bytes =
                                             std::numeric_limits<uint64_t>::max() - 16ULL,
                                         .size_bytes = 128ULL};
-        EXPECT_EQ(overflow_off.subslice(32ULL, 16ULL).status, WI_ERR_INVALID_ARG);
+        EXPECT_EQ(overflow_off.subslice(32ULL, 16ULL).status, WARP_ERR_INVALID_ARG);
     }
 
     FakeVmmDriver driver;
@@ -185,36 +185,36 @@ TEST(ScratchArenaTest, LinearBumpMarkAllocatorAndScratchSlice) {
 
         // Forged and tampered marks rejected.
         EXPECT_EQ(scratch.reset(ScratchMark{.offset_bytes = 0ULL, .token = 0ULL}),
-                  WI_ERR_INVALID_ARG);
+                  WARP_ERR_INVALID_ARG);
         EXPECT_EQ(scratch.reset(ScratchMark{.offset_bytes = 0ULL, .token = 999999ULL}),
-                  WI_ERR_INVALID_ARG);
+                  WARP_ERR_INVALID_ARG);
         EXPECT_EQ(scratch.reset(ScratchMark{.offset_bytes = m_inner.offset_bytes + 1ULL,
                                             .token = m_inner.token}),
-                  WI_ERR_INVALID_ARG);
+                  WARP_ERR_INVALID_ARG);
 
         // Outer mark unwind succeeds, pops inner mark, preserves peak.
-        ASSERT_EQ(scratch.reset(m_outer), WI_OK);
+        ASSERT_EQ(scratch.reset(m_outer), WARP_OK);
         EXPECT_EQ(scratch.used_bytes(), m_outer.offset_bytes);
         EXPECT_EQ(scratch.peak_used_bytes(), peak_after_inner);
 
         // Stale inner mark and double reset of outer mark rejected.
-        EXPECT_EQ(scratch.reset(m_inner), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.reset(m_outer), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.reset(m_inner), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.reset(m_outer), WARP_ERR_INVALID_ARG);
 
         // reset_all unwinds to 0, invalidates active marks, preserves peak.
         const ScratchMark m_before_all = scratch.mark();
         scratch.reset_all();
         EXPECT_EQ(scratch.used_bytes(), 0ULL);
         EXPECT_EQ(scratch.peak_used_bytes(), peak_after_inner);
-        EXPECT_EQ(scratch.reset(m_before_all), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.reset(m_before_all), WARP_ERR_INVALID_ARG);
 
         // Invalid alloc arguments (including align > kVmmPageBytes), overflow, and over-capacity.
-        EXPECT_EQ(scratch.alloc(0ULL, 256ULL).status, WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.alloc(64ULL, 0ULL).status, WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.alloc(64ULL, 3ULL).status, WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.alloc(64ULL, 300ULL).status, WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.alloc(1024ULL, 2ULL * kVmmPageBytes).status, WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.alloc(64ULL, 1ULL << 63U).status, WI_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.alloc(0ULL, 256ULL).status, WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.alloc(64ULL, 0ULL).status, WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.alloc(64ULL, 3ULL).status, WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.alloc(64ULL, 300ULL).status, WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.alloc(1024ULL, 2ULL * kVmmPageBytes).status, WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.alloc(64ULL, 1ULL << 63U).status, WARP_ERR_INVALID_ARG);
 
         // Exact kVmmPageBytes alignment is valid because slab_base_va() is 2 MiB-aligned.
         const auto page_aligned = scratch.alloc(1024ULL, kVmmPageBytes);
@@ -222,13 +222,13 @@ TEST(ScratchArenaTest, LinearBumpMarkAllocatorAndScratchSlice) {
         EXPECT_EQ(page_aligned.value->va % kVmmPageBytes, 0ULL);
         scratch.reset_all();
 
-        EXPECT_EQ(scratch.alloc(scratch.slab_bytes() + 1ULL, 256ULL).status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(scratch.alloc(scratch.slab_bytes() + 1ULL, 256ULL).status, WARP_REFUSED_CAPACITY);
         ASSERT_TRUE(scratch.alloc(1ULL, 1ULL).ok());
         const auto overflow_bytes = scratch.alloc(std::numeric_limits<uint64_t>::max(), 256ULL);
         EXPECT_FALSE(overflow_bytes.ok());
-        EXPECT_EQ(overflow_bytes.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(overflow_bytes.status, WARP_REFUSED_CAPACITY);
         EXPECT_EQ(scratch.alloc(scratch.remaining_bytes() + 1ULL, 1ULL).status,
-                  WI_REFUSED_CAPACITY);
+                  WARP_REFUSED_CAPACITY);
     }
     driver.expect_zero_leaks();
 }
@@ -236,7 +236,7 @@ TEST(ScratchArenaTest, LinearBumpMarkAllocatorAndScratchSlice) {
 TEST(ScratchArenaTest, EncoderRegionMappingReplaceSlabPageAndMoveSemantics) {
     FakeVmmDriver driver;
     StreamQuiescer quiescer(driver.make_ops());
-    ASSERT_EQ(quiescer.register_stream(make_stream(0x50U)), WI_OK);
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x50U)), WARP_OK);
     {
         auto res = create_reservoir_or_fail(driver, 16ULL);
         ASSERT_NE(res, nullptr);
@@ -248,7 +248,7 @@ TEST(ScratchArenaTest, EncoderRegionMappingReplaceSlabPageAndMoveSemantics) {
         ScratchArena scratch = std::move(*out.value);
 
         // Map and unmap encoder page ranges.
-        ASSERT_EQ(scratch.map_encoder_range(1U, 3U), WI_OK);
+        ASSERT_EQ(scratch.map_encoder_range(1U, 3U), WARP_OK);
         EXPECT_EQ(scratch.encoder_mapped_pages(), 3U);
         EXPECT_EQ(scratch.virtual_arena().mapped_pages(), 7U);
         EXPECT_EQ(driver.mapping_prot(scratch.encoder_base_va()), VmmAccessProt::Read);
@@ -260,34 +260,34 @@ TEST(ScratchArenaTest, EncoderRegionMappingReplaceSlabPageAndMoveSemantics) {
         EXPECT_EQ(driver.mapping_prot(scratch.trailing_guard_va()), VmmAccessProt::Read);
 
         // Bounds, zero page_count, overflow, and double-map/unmap rejections.
-        EXPECT_EQ(scratch.map_encoder_range(0U, 0U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.unmap_encoder_range(0U, 0U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.map_encoder_range(1U, 1U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.map_encoder_range(6U, 1U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.map_encoder_range(5U, 2U), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.map_encoder_range(0U, 0U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.unmap_encoder_range(0U, 0U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.map_encoder_range(1U, 1U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.map_encoder_range(6U, 1U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.map_encoder_range(5U, 2U), WARP_ERR_INVALID_ARG);
         EXPECT_EQ(scratch.map_encoder_range(std::numeric_limits<size_t>::max(), 1U),
-                  WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.unmap_encoder_range(0U, 1U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.unmap_encoder_range(6U, 1U), WI_ERR_INVALID_ARG);
+                  WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.unmap_encoder_range(0U, 1U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.unmap_encoder_range(6U, 1U), WARP_ERR_INVALID_ARG);
         EXPECT_EQ(scratch.unmap_encoder_range(std::numeric_limits<size_t>::max(), 2U),
-                  WI_ERR_INVALID_ARG);
+                  WARP_ERR_INVALID_ARG);
 
         // Fault injection during unmap_encoder_range keeps encoder_mapped_pages accurate.
-        driver.inject_fault(VmmOp::MemUnmap, 1ULL, WI_ERR_CUDA);
-        EXPECT_EQ(scratch.unmap_encoder_range(1U, 2U), WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemUnmap, 1ULL, WARP_ERR_CUDA);
+        EXPECT_EQ(scratch.unmap_encoder_range(1U, 2U), WARP_ERR_CUDA);
         EXPECT_EQ(scratch.encoder_mapped_pages(), 3U);
 
-        ASSERT_EQ(scratch.unmap_encoder_range(1U, 2U), WI_OK);
+        ASSERT_EQ(scratch.unmap_encoder_range(1U, 2U), WARP_OK);
         EXPECT_EQ(scratch.encoder_mapped_pages(), 1U);
-        ASSERT_EQ(scratch.unmap_encoder_range(3U, 1U), WI_OK);
+        ASSERT_EQ(scratch.unmap_encoder_range(3U, 1U), WARP_OK);
         EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
         EXPECT_EQ(scratch.virtual_arena().mapped_pages(), 4U);
 
         // replace_slab_page valid + out-of-slab rejection.
         const VmmPhysHandle old_slab0 = scratch.virtual_arena().page_handle(0U);
-        ASSERT_EQ(scratch.replace_slab_page(0U), WI_OK);
+        ASSERT_EQ(scratch.replace_slab_page(0U), WARP_OK);
         EXPECT_NE(scratch.virtual_arena().page_handle(0U), old_slab0);
-        EXPECT_EQ(scratch.replace_slab_page(4U), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.replace_slab_page(4U), WARP_ERR_INVALID_ARG);
 
         // Move constructor, move assignment, moved-from reset(mark), and reset_arena().
         const ScratchMark m_before_move = scratch.mark();
@@ -295,13 +295,13 @@ TEST(ScratchArenaTest, EncoderRegionMappingReplaceSlabPageAndMoveSemantics) {
         ScratchArena moved(steal(scratch));
         EXPECT_FALSE(scratch.valid());
         EXPECT_FALSE(scratch.alloc(256ULL).ok());
-        EXPECT_EQ(scratch.reset(m_before_move), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.map_encoder_range(0U, 1U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.unmap_encoder_range(0U, 1U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(scratch.replace_slab_page(0U), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.reset(m_before_move), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.map_encoder_range(0U, 1U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.unmap_encoder_range(0U, 1U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.replace_slab_page(0U), WARP_ERR_INVALID_ARG);
         EXPECT_TRUE(moved.valid());
         EXPECT_EQ(moved.slab_base_va(), orig_va);
-        EXPECT_EQ(moved.reset(m_before_move), WI_OK);
+        EXPECT_EQ(moved.reset(m_before_move), WARP_OK);
 
         ScratchArena assigned;
         move_assign(assigned, moved);
@@ -320,7 +320,7 @@ TEST(ScratchArenaTest, ReplaceSlabPageRollbackBlocksAllOperations) {
     // status rather than handing out slices backed by the read-only Zero-Page.
     FakeVmmDriver driver;
     StreamQuiescer quiescer(driver.make_ops());
-    ASSERT_EQ(quiescer.register_stream(make_stream(0x51U)), WI_OK);
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x51U)), WARP_OK);
     {
         auto res = create_reservoir_or_fail(driver, 16ULL);
         ASSERT_NE(res, nullptr);
@@ -333,10 +333,10 @@ TEST(ScratchArenaTest, ReplaceSlabPageRollbackBlocksAllOperations) {
 
         ASSERT_TRUE(scratch.alloc(256ULL).ok());
         const ScratchMark saved_mark = scratch.mark();
-        ASSERT_EQ(scratch.map_encoder_range(0U, 1U), WI_OK);
+        ASSERT_EQ(scratch.map_encoder_range(0U, 1U), WARP_OK);
 
-        driver.inject_fault(VmmOp::MemMap, 1ULL, WI_ERR_OUT_OF_MEMORY);
-        EXPECT_EQ(scratch.replace_slab_page(0U), WI_ERR_OUT_OF_MEMORY);
+        driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(scratch.replace_slab_page(0U), WARP_ERR_OUT_OF_MEMORY);
         EXPECT_FALSE(scratch.virtual_arena().is_poisoned());
         EXPECT_FALSE(scratch.virtual_arena().is_page_mapped(0U));
         EXPECT_EQ(driver.mapping_handle(scratch.slab_base_va()), res->zero_page_handle());
@@ -344,12 +344,12 @@ TEST(ScratchArenaTest, ReplaceSlabPageRollbackBlocksAllOperations) {
 
         const auto alloc_out = scratch.alloc(256ULL);
         EXPECT_FALSE(alloc_out.ok());
-        EXPECT_EQ(alloc_out.status, WI_ERR_OUT_OF_MEMORY);
-        EXPECT_EQ(scratch.reset(saved_mark), WI_ERR_OUT_OF_MEMORY);
-        EXPECT_EQ(scratch.map_encoder_range(1U, 1U), WI_ERR_OUT_OF_MEMORY);
-        EXPECT_EQ(scratch.unmap_encoder_range(0U, 1U), WI_ERR_OUT_OF_MEMORY);
-        EXPECT_EQ(scratch.replace_slab_page(1U), WI_ERR_OUT_OF_MEMORY);
-        EXPECT_EQ(scratch.replace_slab_page(0U), WI_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(alloc_out.status, WARP_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(scratch.reset(saved_mark), WARP_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(scratch.map_encoder_range(1U, 1U), WARP_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(scratch.unmap_encoder_range(0U, 1U), WARP_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(scratch.replace_slab_page(1U), WARP_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(scratch.replace_slab_page(0U), WARP_ERR_OUT_OF_MEMORY);
     }
     driver.expect_zero_leaks();
 }
@@ -362,11 +362,11 @@ TEST(ScratchArenaTest, PostPoisonEnforcementCreateFailureAndCrossArenaOverlaps) 
         {
             auto res = create_reservoir_or_fail(driver, 16ULL);
             ASSERT_NE(res, nullptr);
-            driver.inject_fault(VmmOp::MemAddressReserve, 1ULL, WI_ERR_OUT_OF_MEMORY);
+            driver.inject_fault(VmmOp::MemAddressReserve, 1ULL, WARP_ERR_OUT_OF_MEMORY);
             const auto out = ScratchArena::create(
                 *res, quiescer, make_scratch_cfg(2ULL * kVmmPageBytes, 2ULL * kVmmPageBytes));
             EXPECT_FALSE(out.ok());
-            EXPECT_EQ(out.status, WI_ERR_OUT_OF_MEMORY);
+            EXPECT_EQ(out.status, WARP_ERR_OUT_OF_MEMORY);
         }
         driver.expect_zero_leaks();
     }
@@ -397,16 +397,16 @@ TEST(ScratchArenaTest, PostPoisonEnforcementCreateFailureAndCrossArenaOverlaps) 
             EXPECT_FALSE(slice_b.value->overlaps(*slice_a.value));
 
             const ScratchMark saved_mark = scratch_a.mark();
-            ASSERT_EQ(scratch_a.map_encoder_range(0U, 1U), WI_OK);
+            ASSERT_EQ(scratch_a.map_encoder_range(0U, 1U), WARP_OK);
             const uint64_t used_before = scratch_a.used_bytes();
 
             // Poison scratch_a via encoder unmap MemMap(Zero) fault (slab remains RW).
-            driver.inject_fault(VmmOp::MemMap, 1ULL, WI_ERR_OUT_OF_MEMORY);
-            EXPECT_EQ(scratch_a.unmap_encoder_range(0U, 1U), WI_ERR_OUT_OF_MEMORY);
+            driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_OUT_OF_MEMORY);
+            EXPECT_EQ(scratch_a.unmap_encoder_range(0U, 1U), WARP_ERR_OUT_OF_MEMORY);
             ASSERT_TRUE(scratch_a.virtual_arena().is_poisoned());
-            ASSERT_EQ(scratch_a.virtual_arena().poison_status(), WI_ERR_OUT_OF_MEMORY);
+            ASSERT_EQ(scratch_a.virtual_arena().poison_status(), WARP_ERR_OUT_OF_MEMORY);
 
-            const wi_status_t expected = scratch_a.virtual_arena().poison_status();
+            const warp_status_t expected = scratch_a.virtual_arena().poison_status();
             const auto alloc_out = scratch_a.alloc(256ULL);
             EXPECT_FALSE(alloc_out.ok());
             EXPECT_EQ(alloc_out.status, expected);
@@ -427,4 +427,4 @@ TEST(ScratchArenaTest, PostPoisonEnforcementCreateFailureAndCrossArenaOverlaps) 
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

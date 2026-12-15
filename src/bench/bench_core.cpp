@@ -1,7 +1,7 @@
 #include "bench.hpp"
 #include "git_sha.hpp"
-#include "warpinfer/cpu_isa.hpp"
-#include "warpinfer/host_memory.hpp"
+#include "warp/cpu_isa.hpp"
+#include "warp/host_memory.hpp"
 
 #include <sys/resource.h>
 
@@ -16,7 +16,7 @@
 #include <string_view>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 double percentile(const std::vector<double>& sorted, double p) noexcept {
@@ -189,11 +189,11 @@ std::string to_json(const BenchResult& result) {
 }
 
 std::string_view build_git_sha() noexcept {
-    return WARPINFER_GIT_SHA;
+    return WARP_GIT_SHA;
 }
 
 std::string_view build_type_name() noexcept {
-    return WARPINFER_BUILD_TYPE;
+    return WARP_BUILD_TYPE;
 }
 
 std::string_view detect_host_cpu_isa() noexcept {
@@ -566,4 +566,4 @@ BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args)
     return result;
 }
 
-} // namespace warpinfer
+} // namespace warp

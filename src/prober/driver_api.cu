@@ -1,4 +1,4 @@
-#include "warpinfer/cuda_driver_loader.hpp"
+#include "warp/cuda_driver_loader.hpp"
 
 #include <cuda_runtime.h>
 #include <dlfcn.h>
@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 constexpr const char* kLibCudaSoname = "libcuda.so.1";
@@ -98,4 +98,4 @@ void* resolve_cuda_driver_symbol(const char* symbol, unsigned int cuda_version) 
     return CudaDriverLoader::instance().resolve(symbol, cuda_version);
 }
 
-} // namespace warpinfer
+} // namespace warp

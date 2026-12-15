@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 enum class HybridCoreType : uint8_t {
     Unknown = 0,
@@ -48,4 +48,4 @@ compute_ddr_bench_working_set_bytes(uint64_t cpu_llc_bytes,
                                             uint64_t working_set_override_bytes = 0ULL,
                                             uint32_t numa_node_count = 1U);
 
-} // namespace warpinfer
+} // namespace warp

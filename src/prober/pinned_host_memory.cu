@@ -1,4 +1,4 @@
-#include "warpinfer/pinned_host_memory.hpp"
+#include "warp/pinned_host_memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -7,7 +7,7 @@
 #include <string>
 #include <utility>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -196,7 +196,7 @@ PinnedHostMemory::ReserveOutcome PinnedHostMemory::reserve_unregistered(size_t l
     if (!raw.ok()) {
         return ReserveOutcome{std::nullopt, raw.status, std::move(raw.error)};
     }
-    return ReserveOutcome{CudaPinned(std::move(*raw.block)), WI_OK, {}};
+    return ReserveOutcome{CudaPinned(std::move(*raw.block)), WARP_OK, {}};
 }
 
-} // namespace warpinfer
+} // namespace warp

@@ -1,8 +1,8 @@
 #pragma once
 
-#include "warpinfer.h"
-#include "warpinfer/host_memory.hpp"
-#include "warpinfer/vmm_reservoir.hpp"
+#include "warp.h"
+#include "warp/host_memory.hpp"
+#include "warp/vmm_reservoir.hpp"
 
 #include <gtest/gtest.h>
 
@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer::vmm_test {
+namespace warp::vmm_test {
 
 enum class VmmOp : uint8_t {
     QueryVmmSupport = 0U,
@@ -114,7 +114,7 @@ class FakeVmmDriver {
 
     // Schedules a deterministic failure on the Nth subsequent invocation (1-based) of `op`.
     // Multiple faults may be queued on the same op (e.g., call 1 primary + call 2 rollback).
-    void inject_fault(VmmOp op, uint64_t fail_on_call_number, wi_status_t status) {
+    void inject_fault(VmmOp op, uint64_t fail_on_call_number, warp_status_t status) {
         const std::lock_guard<std::mutex> lock(mu_);
         faults_[op_index(op)].push_back(
             FaultRule{.remaining_calls = fail_on_call_number, .status = status});
@@ -291,117 +291,118 @@ class FakeVmmDriver {
 
     struct FaultRule {
         uint64_t remaining_calls = 0ULL;
-        wi_status_t status = WI_ERR_CUDA;
+        warp_status_t status = WARP_ERR_CUDA;
     };
 
     static FakeVmmDriver* self_from(VmmDriverContext* ctx) noexcept {
         return reinterpret_cast<FakeVmmDriver*>(ctx);
     }
 
-    template <typename Fn> static wi_status_t invoke_noexcept(Fn&& fn) noexcept {
+    template <typename Fn> static warp_status_t invoke_noexcept(Fn&& fn) noexcept {
         try {
             return fn();
         } catch (...) {
-            return WI_ERR_INTERNAL;
+            return WARP_ERR_INTERNAL;
         }
     }
 
-    static wi_status_t thunk_query_vmm_support(VmmDriverContext* ctx, int device,
-                                               bool* out_supported) noexcept {
+    static warp_status_t thunk_query_vmm_support(VmmDriverContext* ctx, int device,
+                                                 bool* out_supported) noexcept {
         return invoke_noexcept([ctx, device, out_supported]() {
             return self_from(ctx)->query_vmm_support(device, out_supported);
         });
     }
 
-    static wi_status_t thunk_get_allocation_granularity(VmmDriverContext* ctx, int device,
-                                                        size_t* out_granularity) noexcept {
+    static warp_status_t thunk_get_allocation_granularity(VmmDriverContext* ctx, int device,
+                                                          size_t* out_granularity) noexcept {
         return invoke_noexcept([ctx, device, out_granularity]() {
             return self_from(ctx)->get_allocation_granularity(device, out_granularity);
         });
     }
 
-    static wi_status_t thunk_mem_get_info(VmmDriverContext* ctx, int device,
-                                          uint64_t* out_free_bytes,
-                                          uint64_t* out_total_bytes) noexcept {
+    static warp_status_t thunk_mem_get_info(VmmDriverContext* ctx, int device,
+                                            uint64_t* out_free_bytes,
+                                            uint64_t* out_total_bytes) noexcept {
         return invoke_noexcept([ctx, device, out_free_bytes, out_total_bytes]() {
             return self_from(ctx)->mem_get_info(device, out_free_bytes, out_total_bytes);
         });
     }
 
-    static wi_status_t thunk_mem_create(VmmDriverContext* ctx, int device, size_t bytes,
-                                        VmmPhysHandle* out_handle) noexcept {
+    static warp_status_t thunk_mem_create(VmmDriverContext* ctx, int device, size_t bytes,
+                                          VmmPhysHandle* out_handle) noexcept {
         return invoke_noexcept([ctx, device, bytes, out_handle]() {
             return self_from(ctx)->mem_create(device, bytes, out_handle);
         });
     }
 
-    static wi_status_t thunk_mem_release(VmmDriverContext* ctx, VmmPhysHandle handle) noexcept {
+    static warp_status_t thunk_mem_release(VmmDriverContext* ctx, VmmPhysHandle handle) noexcept {
         return invoke_noexcept([ctx, handle]() { return self_from(ctx)->mem_release(handle); });
     }
 
-    static wi_status_t thunk_mem_address_reserve(VmmDriverContext* ctx, size_t bytes,
-                                                 size_t alignment, VmmDevicePtr* out_va) noexcept {
+    static warp_status_t thunk_mem_address_reserve(VmmDriverContext* ctx, size_t bytes,
+                                                   size_t alignment,
+                                                   VmmDevicePtr* out_va) noexcept {
         return invoke_noexcept([ctx, bytes, alignment, out_va]() {
             return self_from(ctx)->mem_address_reserve(bytes, alignment, out_va);
         });
     }
 
-    static wi_status_t thunk_mem_address_free(VmmDriverContext* ctx, VmmDevicePtr va,
-                                              size_t bytes) noexcept {
+    static warp_status_t thunk_mem_address_free(VmmDriverContext* ctx, VmmDevicePtr va,
+                                                size_t bytes) noexcept {
         return invoke_noexcept(
             [ctx, va, bytes]() { return self_from(ctx)->mem_address_free(va, bytes); });
     }
 
-    static wi_status_t thunk_mem_map(VmmDriverContext* ctx, VmmDevicePtr va, size_t bytes,
-                                     size_t offset, VmmPhysHandle handle) noexcept {
+    static warp_status_t thunk_mem_map(VmmDriverContext* ctx, VmmDevicePtr va, size_t bytes,
+                                       size_t offset, VmmPhysHandle handle) noexcept {
         return invoke_noexcept([ctx, va, bytes, offset, handle]() {
             return self_from(ctx)->mem_map(va, bytes, offset, handle);
         });
     }
 
-    static wi_status_t thunk_mem_unmap(VmmDriverContext* ctx, VmmDevicePtr va,
-                                       size_t bytes) noexcept {
+    static warp_status_t thunk_mem_unmap(VmmDriverContext* ctx, VmmDevicePtr va,
+                                         size_t bytes) noexcept {
         return invoke_noexcept([ctx, va, bytes]() { return self_from(ctx)->mem_unmap(va, bytes); });
     }
 
-    static wi_status_t thunk_mem_set_access(VmmDriverContext* ctx, int device, VmmDevicePtr va,
-                                            size_t bytes, VmmAccessProt prot) noexcept {
+    static warp_status_t thunk_mem_set_access(VmmDriverContext* ctx, int device, VmmDevicePtr va,
+                                              size_t bytes, VmmAccessProt prot) noexcept {
         return invoke_noexcept([ctx, device, va, bytes, prot]() {
             return self_from(ctx)->mem_set_access(device, va, bytes, prot);
         });
     }
 
-    static wi_status_t thunk_mem_get_access(VmmDriverContext* ctx, int device, VmmDevicePtr va,
-                                            VmmAccessProt* out_prot) noexcept {
+    static warp_status_t thunk_mem_get_access(VmmDriverContext* ctx, int device, VmmDevicePtr va,
+                                              VmmAccessProt* out_prot) noexcept {
         return invoke_noexcept([ctx, device, va, out_prot]() {
             return self_from(ctx)->mem_get_access(device, va, out_prot);
         });
     }
 
-    static wi_status_t thunk_mem_memset_async(VmmDriverContext* ctx, VmmDevicePtr va, int value,
-                                              size_t bytes, VmmStreamHandle stream) noexcept {
+    static warp_status_t thunk_mem_memset_async(VmmDriverContext* ctx, VmmDevicePtr va, int value,
+                                                size_t bytes, VmmStreamHandle stream) noexcept {
         return invoke_noexcept([ctx, va, value, bytes, stream]() {
             return self_from(ctx)->mem_memset_async(va, value, bytes, stream);
         });
     }
 
-    static wi_status_t thunk_mem_memcpy_h2d_async(VmmDriverContext* ctx, VmmDevicePtr dst_va,
-                                                  const std::byte* src_host, size_t bytes,
-                                                  VmmStreamHandle stream) noexcept {
+    static warp_status_t thunk_mem_memcpy_h2d_async(VmmDriverContext* ctx, VmmDevicePtr dst_va,
+                                                    const std::byte* src_host, size_t bytes,
+                                                    VmmStreamHandle stream) noexcept {
         return invoke_noexcept([ctx, dst_va, src_host, bytes, stream]() {
             return self_from(ctx)->mem_memcpy_h2d_async(dst_va, src_host, bytes, stream);
         });
     }
 
-    static wi_status_t thunk_stream_synchronize(VmmDriverContext* ctx,
-                                                VmmStreamHandle stream) noexcept {
+    static warp_status_t thunk_stream_synchronize(VmmDriverContext* ctx,
+                                                  VmmStreamHandle stream) noexcept {
         return invoke_noexcept(
             [ctx, stream]() { return self_from(ctx)->stream_synchronize(stream); });
     }
 
-    wi_status_t check_fault_locked(VmmOp op) {
+    warp_status_t check_fault_locked(VmmOp op) {
         auto& rules = faults_[op_index(op)];
-        wi_status_t triggered = WI_OK;
+        warp_status_t triggered = WARP_OK;
         std::vector<FaultRule> remaining;
         remaining.reserve(rules.size());
         for (FaultRule rule : rules) {
@@ -409,7 +410,7 @@ class FakeVmmDriver {
                 continue;
             }
             --rule.remaining_calls;
-            if (rule.remaining_calls == 0ULL && triggered == WI_OK) {
+            if (rule.remaining_calls == 0ULL && triggered == WARP_OK) {
                 triggered = rule.status;
             } else if (rule.remaining_calls > 0ULL) {
                 remaining.push_back(rule);
@@ -450,57 +451,58 @@ class FakeVmmDriver {
         return false;
     }
 
-    wi_status_t query_vmm_support(int /*device*/, bool* out_supported) {
+    warp_status_t query_vmm_support(int /*device*/, bool* out_supported) {
         const std::lock_guard<std::mutex> lock(mu_);
         events_.emplace_back("QueryVmmSupport");
-        if (const wi_status_t st = check_fault_locked(VmmOp::QueryVmmSupport); st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::QueryVmmSupport); st != WARP_OK) {
             return st;
         }
         if (out_supported == nullptr) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         *out_supported = vmm_supported_;
-        return WI_OK;
+        return WARP_OK;
     }
 
-    wi_status_t get_allocation_granularity(int /*device*/, size_t* out_granularity) {
+    warp_status_t get_allocation_granularity(int /*device*/, size_t* out_granularity) {
         const std::lock_guard<std::mutex> lock(mu_);
         events_.emplace_back("GetGranularity");
-        if (const wi_status_t st = check_fault_locked(VmmOp::GetAllocationGranularity);
-            st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::GetAllocationGranularity);
+            st != WARP_OK) {
             return st;
         }
         if (out_granularity == nullptr) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         *out_granularity = min_granularity_;
-        return WI_OK;
+        return WARP_OK;
     }
 
-    wi_status_t mem_get_info(int /*device*/, uint64_t* out_free_bytes, uint64_t* out_total_bytes) {
+    warp_status_t mem_get_info(int /*device*/, uint64_t* out_free_bytes,
+                               uint64_t* out_total_bytes) {
         const std::lock_guard<std::mutex> lock(mu_);
         events_.emplace_back("MemGetInfo");
-        if (const wi_status_t st = check_fault_locked(VmmOp::MemGetInfo); st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::MemGetInfo); st != WARP_OK) {
             return st;
         }
         if (out_free_bytes == nullptr || out_total_bytes == nullptr) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         *out_free_bytes = vram_free_bytes_;
         *out_total_bytes = vram_total_bytes_;
-        return WI_OK;
+        return WARP_OK;
     }
 
-    wi_status_t mem_create(int /*device*/, size_t bytes, VmmPhysHandle* out_handle) {
+    warp_status_t mem_create(int /*device*/, size_t bytes, VmmPhysHandle* out_handle) {
         const std::lock_guard<std::mutex> lock(mu_);
         ++create_calls_;
         events_.emplace_back("Create");
-        if (const wi_status_t st = check_fault_locked(VmmOp::MemCreate); st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::MemCreate); st != WARP_OK) {
             return st;
         }
         if (out_handle == nullptr || bytes == 0U || min_granularity_ == 0U ||
             (bytes % min_granularity_) != 0U) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         if (next_create_handle_override_.has_value()) {
             const VmmPhysHandle forced = *next_create_handle_override_;
@@ -509,41 +511,41 @@ class FakeVmmDriver {
                 live_phys_handles_.try_emplace(forced, PhysAlloc{.size = bytes, .zeroed = false});
             }
             *out_handle = forced;
-            return WI_OK;
+            return WARP_OK;
         }
         const VmmPhysHandle handle = next_handle_++;
         live_phys_handles_.try_emplace(handle, PhysAlloc{.size = bytes, .zeroed = false});
         vram_free_bytes_ = sat_sub_u64(vram_free_bytes_, bytes);
         *out_handle = handle;
-        return WI_OK;
+        return WARP_OK;
     }
 
-    wi_status_t mem_release(VmmPhysHandle handle) {
+    warp_status_t mem_release(VmmPhysHandle handle) {
         const std::lock_guard<std::mutex> lock(mu_);
         ++release_calls_;
         events_.emplace_back("Release");
-        if (const wi_status_t st = check_fault_locked(VmmOp::MemRelease); st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::MemRelease); st != WARP_OK) {
             return st;
         }
         const auto it = live_phys_handles_.find(handle);
         if (it == live_phys_handles_.end()) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         vram_free_bytes_ += it->second.size;
         live_phys_handles_.erase(it);
-        return WI_OK;
+        return WARP_OK;
     }
 
-    wi_status_t mem_address_reserve(size_t bytes, size_t alignment, VmmDevicePtr* out_va) {
+    warp_status_t mem_address_reserve(size_t bytes, size_t alignment, VmmDevicePtr* out_va) {
         const std::lock_guard<std::mutex> lock(mu_);
         ++reserve_calls_;
         events_.emplace_back("Reserve");
-        if (const wi_status_t st = check_fault_locked(VmmOp::MemAddressReserve); st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::MemAddressReserve); st != WARP_OK) {
             return st;
         }
         if (out_va == nullptr || bytes == 0U || alignment == 0U ||
             !std::has_single_bit(alignment) || (bytes % kVmmPageBytes) != 0U) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         if (next_reserve_va_override_.has_value()) {
             const VmmDevicePtr forced = *next_reserve_va_override_;
@@ -553,11 +555,11 @@ class FakeVmmDriver {
                 live_va_reservations_.try_emplace(forced, bytes);
             }
             *out_va = forced;
-            return WI_OK;
+            return WARP_OK;
         }
         const uint64_t va = align_up_u64(next_va_cursor_, alignment);
         if (va > std::numeric_limits<uint64_t>::max() - bytes) {
-            return WI_ERR_OUT_OF_MEMORY;
+            return WARP_ERR_OUT_OF_MEMORY;
         }
         last_reserve_alignment_ = alignment;
         live_va_reservations_.try_emplace(va, bytes);
@@ -567,135 +569,137 @@ class FakeVmmDriver {
                               ? (end + kVmmPageBytes)
                               : end;
         *out_va = va;
-        return WI_OK;
+        return WARP_OK;
     }
 
-    wi_status_t mem_address_free(VmmDevicePtr va, size_t bytes) {
+    warp_status_t mem_address_free(VmmDevicePtr va, size_t bytes) {
         const std::lock_guard<std::mutex> lock(mu_);
         ++free_calls_;
         events_.emplace_back("Free");
-        if (const wi_status_t st = check_fault_locked(VmmOp::MemAddressFree); st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::MemAddressFree); st != WARP_OK) {
             return st;
         }
         const auto it = live_va_reservations_.find(va);
         if (it == live_va_reservations_.end() || it->second != bytes) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         if (has_overlapping_mapping_locked(va, bytes)) {
-            return WI_ERR_CUDA;
+            return WARP_ERR_CUDA;
         }
         live_va_reservations_.erase(it);
-        return WI_OK;
+        return WARP_OK;
     }
 
-    wi_status_t mem_map(VmmDevicePtr va, size_t bytes, size_t offset, VmmPhysHandle handle) {
+    warp_status_t mem_map(VmmDevicePtr va, size_t bytes, size_t offset, VmmPhysHandle handle) {
         const std::lock_guard<std::mutex> lock(mu_);
         ++map_calls_;
         events_.emplace_back("Map");
-        if (const wi_status_t st = check_fault_locked(VmmOp::MemMap); st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::MemMap); st != WARP_OK) {
             return st;
         }
         if (bytes == 0U || (va % kVmmPageBytes) != 0ULL || (bytes % kVmmPageBytes) != 0U ||
             va > std::numeric_limits<uint64_t>::max() - bytes) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         const auto phys_it = live_phys_handles_.find(handle);
         if (phys_it == live_phys_handles_.end() || offset > phys_it->second.size ||
             bytes > phys_it->second.size - offset) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         if (!is_inside_live_reservation_locked(va, bytes)) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         if (has_overlapping_mapping_locked(va, bytes)) {
-            return WI_ERR_CUDA;
+            return WARP_ERR_CUDA;
         }
         if (bytes != kVmmPageBytes) {
             all_single_page_mappings_ = false;
         }
         active_mappings_.try_emplace(
             va, Mapping{.size = bytes, .handle = handle, .prot = VmmAccessProt::None});
-        return WI_OK;
+        return WARP_OK;
     }
 
-    wi_status_t mem_unmap(VmmDevicePtr va, size_t bytes) {
+    warp_status_t mem_unmap(VmmDevicePtr va, size_t bytes) {
         const std::lock_guard<std::mutex> lock(mu_);
         ++unmap_calls_;
         events_.emplace_back("Unmap");
-        if (const wi_status_t st = check_fault_locked(VmmOp::MemUnmap); st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::MemUnmap); st != WARP_OK) {
             return st;
         }
         const auto it = active_mappings_.find(va);
         if (it == active_mappings_.end() || it->second.size != bytes) {
-            return WI_ERR_CUDA;
+            return WARP_ERR_CUDA;
         }
         active_mappings_.erase(it);
-        return WI_OK;
+        return WARP_OK;
     }
 
-    wi_status_t mem_set_access(int /*device*/, VmmDevicePtr va, size_t bytes, VmmAccessProt prot) {
+    warp_status_t mem_set_access(int /*device*/, VmmDevicePtr va, size_t bytes,
+                                 VmmAccessProt prot) {
         const std::lock_guard<std::mutex> lock(mu_);
         ++set_access_calls_;
         events_.emplace_back("SetAccess");
-        if (const wi_status_t st = check_fault_locked(VmmOp::MemSetAccess); st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::MemSetAccess); st != WARP_OK) {
             return st;
         }
         if (bytes == 0U || (va % kVmmPageBytes) != 0ULL || (bytes % kVmmPageBytes) != 0U ||
             va > std::numeric_limits<uint64_t>::max() - bytes) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         const size_t page_count = bytes / kVmmPageBytes;
         for (size_t i = 0U; i < page_count; ++i) {
             const VmmDevicePtr page_va = va + (static_cast<uint64_t>(i) * kVmmPageBytes);
             const auto it = active_mappings_.find(page_va);
             if (it == active_mappings_.end() || it->second.size != kVmmPageBytes) {
-                return WI_ERR_CUDA;
+                return WARP_ERR_CUDA;
             }
         }
         for (size_t i = 0U; i < page_count; ++i) {
             const VmmDevicePtr page_va = va + (static_cast<uint64_t>(i) * kVmmPageBytes);
             active_mappings_.at(page_va).prot = prot;
         }
-        return WI_OK;
+        return WARP_OK;
     }
 
-    wi_status_t mem_get_access(int /*device*/, VmmDevicePtr va, VmmAccessProt* out_prot) {
+    warp_status_t mem_get_access(int /*device*/, VmmDevicePtr va, VmmAccessProt* out_prot) {
         const std::lock_guard<std::mutex> lock(mu_);
         ++get_access_calls_;
         events_.emplace_back("GetAccess");
-        if (const wi_status_t st = check_fault_locked(VmmOp::MemGetAccess); st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::MemGetAccess); st != WARP_OK) {
             return st;
         }
         if (out_prot == nullptr) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         for (const auto& [m_va, m] : active_mappings_) {
             if (va >= m_va && va < m_va + m.size) {
                 *out_prot = m.prot;
-                return WI_OK;
+                return WARP_OK;
             }
         }
         if (is_inside_live_reservation_locked(va, 1U)) {
             *out_prot = VmmAccessProt::None;
-            return WI_OK;
+            return WARP_OK;
         }
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
 
-    wi_status_t mem_memset_async(VmmDevicePtr va, int value, size_t bytes, VmmStreamHandle stream) {
+    warp_status_t mem_memset_async(VmmDevicePtr va, int value, size_t bytes,
+                                   VmmStreamHandle stream) {
         const std::lock_guard<std::mutex> lock(mu_);
         ++memset_calls_;
         events_.emplace_back("Memset");
-        if (const wi_status_t st = check_fault_locked(VmmOp::MemMemsetAsync); st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::MemMemsetAsync); st != WARP_OK) {
             return st;
         }
         if (bytes == 0U || va > std::numeric_limits<uint64_t>::max() - bytes) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         const auto it = active_mappings_.find(va);
         if (it == active_mappings_.end() || it->second.size < bytes ||
             it->second.prot != VmmAccessProt::ReadWrite) {
-            return WI_ERR_CUDA;
+            return WARP_ERR_CUDA;
         }
         last_memset_stream_ = stream;
         if (value == 0 && bytes == it->second.size) {
@@ -704,19 +708,19 @@ class FakeVmmDriver {
                     PendingZero{.stream = stream, .handle = it->second.handle});
             }
         }
-        return WI_OK;
+        return WARP_OK;
     }
 
-    wi_status_t mem_memcpy_h2d_async(VmmDevicePtr dst_va, const std::byte* src_host, size_t bytes,
-                                     VmmStreamHandle stream) {
+    warp_status_t mem_memcpy_h2d_async(VmmDevicePtr dst_va, const std::byte* src_host, size_t bytes,
+                                       VmmStreamHandle stream) {
         const std::lock_guard<std::mutex> lock(mu_);
         ++memcpy_h2d_calls_;
         events_.emplace_back("MemcpyH2D");
-        if (const wi_status_t st = check_fault_locked(VmmOp::MemMemcpyH2dAsync); st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::MemMemcpyH2dAsync); st != WARP_OK) {
             return st;
         }
         if (dst_va == 0ULL || (bytes > 0U && src_host == nullptr)) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
         std::vector<std::byte> buf(bytes);
         if (bytes > 0U) {
@@ -724,15 +728,15 @@ class FakeVmmDriver {
         }
         h2d_copies_[dst_va] = std::move(buf);
         last_memcpy_stream_ = stream;
-        return WI_OK;
+        return WARP_OK;
     }
 
-    wi_status_t stream_synchronize(VmmStreamHandle stream) {
+    warp_status_t stream_synchronize(VmmStreamHandle stream) {
         const std::lock_guard<std::mutex> lock(mu_);
         ++sync_calls_;
         events_.emplace_back("StreamSync");
         synced_streams_.push_back(stream);
-        if (const wi_status_t st = check_fault_locked(VmmOp::StreamSynchronize); st != WI_OK) {
+        if (const warp_status_t st = check_fault_locked(VmmOp::StreamSynchronize); st != WARP_OK) {
             return st;
         }
         std::vector<PendingZero> remaining;
@@ -748,7 +752,7 @@ class FakeVmmDriver {
             }
         }
         pending_zero_fills_ = std::move(remaining);
-        return WI_OK;
+        return WARP_OK;
     }
 
     mutable std::mutex mu_;
@@ -797,9 +801,9 @@ class FakeVmmDriver {
     cfg.pinned_mmu_vram_bytes_provider = std::move(pinned_provider);
     cfg.init_stream = init_stream;
     auto out = PhysicalPageReservoir::create(driver.make_ops(), std::move(cfg));
-    EXPECT_TRUE(out.ok()) << "reservoir create failed: status=" << wi_status_name(out.status)
+    EXPECT_TRUE(out.ok()) << "reservoir create failed: status=" << warp_status_name(out.status)
                           << " err=" << out.error;
     return out.ok() ? std::move(*out.value) : nullptr;
 }
 
-} // namespace warpinfer::vmm_test
+} // namespace warp::vmm_test

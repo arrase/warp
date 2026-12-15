@@ -1,8 +1,8 @@
 #include "fake_vmm_driver.hpp"
-#include "warpinfer.h"
-#include "warpinfer/host_memory.hpp"
-#include "warpinfer/prober_core.hpp"
-#include "warpinfer/vmm_reservoir.hpp"
+#include "warp.h"
+#include "warp/host_memory.hpp"
+#include "warp/prober_core.hpp"
+#include "warp/vmm_reservoir.hpp"
 
 #include <gtest/gtest.h>
 
@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 using vmm_test::create_reservoir_or_fail;
@@ -53,70 +53,70 @@ TEST(FakeVmmDriverTest, EnforcesStrictCudaVmmContractsAndGetAccess) {
     ASSERT_TRUE(ops.valid());
 
     VmmDevicePtr va = 0ULL;
-    EXPECT_EQ(ops.mem_address_reserve(ops.ctx, 2U * kVmmPageBytes, 0U, &va), WI_ERR_INVALID_ARG);
-    ASSERT_EQ(ops.mem_address_reserve(ops.ctx, 2U * kVmmPageBytes, kVmmPageBytes, &va), WI_OK);
+    EXPECT_EQ(ops.mem_address_reserve(ops.ctx, 2U * kVmmPageBytes, 0U, &va), WARP_ERR_INVALID_ARG);
+    ASSERT_EQ(ops.mem_address_reserve(ops.ctx, 2U * kVmmPageBytes, kVmmPageBytes, &va), WARP_OK);
     EXPECT_EQ(va % kVmmPageBytes, 0ULL);
     EXPECT_EQ(driver.reservation_size(va), 2U * kVmmPageBytes);
 
     VmmPhysHandle h1 = 0ULL;
     VmmPhysHandle h2 = 0ULL;
-    ASSERT_EQ(ops.mem_create(ops.ctx, 0, kVmmPageBytes, &h1), WI_OK);
-    ASSERT_EQ(ops.mem_create(ops.ctx, 0, kVmmPageBytes, &h2), WI_OK);
+    ASSERT_EQ(ops.mem_create(ops.ctx, 0, kVmmPageBytes, &h1), WARP_OK);
+    ASSERT_EQ(ops.mem_create(ops.ctx, 0, kVmmPageBytes, &h2), WARP_OK);
     EXPECT_EQ(h1, 1ULL);
     EXPECT_EQ(h2, 2ULL);
 
     // Reject unknown handle or outside reservation.
-    EXPECT_EQ(ops.mem_map(ops.ctx, va, kVmmPageBytes, 0U, 999ULL), WI_ERR_INVALID_ARG);
+    EXPECT_EQ(ops.mem_map(ops.ctx, va, kVmmPageBytes, 0U, 999ULL), WARP_ERR_INVALID_ARG);
     EXPECT_EQ(ops.mem_map(ops.ctx, va + (4ULL * kVmmPageBytes), kVmmPageBytes, 0U, h1),
-              WI_ERR_INVALID_ARG);
+              WARP_ERR_INVALID_ARG);
 
-    ASSERT_EQ(ops.mem_map(ops.ctx, va, kVmmPageBytes, 0U, h1), WI_OK);
+    ASSERT_EQ(ops.mem_map(ops.ctx, va, kVmmPageBytes, 0U, h1), WARP_OK);
     // Reject mapping over an already mapped page.
-    EXPECT_EQ(ops.mem_map(ops.ctx, va, kVmmPageBytes, 0U, h2), WI_ERR_CUDA);
+    EXPECT_EQ(ops.mem_map(ops.ctx, va, kVmmPageBytes, 0U, h2), WARP_ERR_CUDA);
     // Reject freeing VA while sub-range is still mapped.
-    EXPECT_EQ(ops.mem_address_free(ops.ctx, va, 2U * kVmmPageBytes), WI_ERR_CUDA);
+    EXPECT_EQ(ops.mem_address_free(ops.ctx, va, 2U * kVmmPageBytes), WARP_ERR_CUDA);
     // Reject contiguous set_access spanning an unmapped gap (without mutating page 0).
     EXPECT_EQ(ops.mem_set_access(ops.ctx, 0, va, 2U * kVmmPageBytes, VmmAccessProt::Read),
-              WI_ERR_CUDA);
+              WARP_ERR_CUDA);
 
     VmmAccessProt prot = VmmAccessProt::ReadWrite;
-    ASSERT_EQ(ops.mem_get_access(ops.ctx, 0, va, &prot), WI_OK);
+    ASSERT_EQ(ops.mem_get_access(ops.ctx, 0, va, &prot), WARP_OK);
     EXPECT_EQ(prot, VmmAccessProt::None);
     EXPECT_EQ(driver.get_access_calls(), 1ULL);
 
     // Memset requires ReadWrite.
-    EXPECT_EQ(ops.mem_memset_async(ops.ctx, va, 0, kVmmPageBytes, nullptr), WI_ERR_CUDA);
-    ASSERT_EQ(ops.mem_set_access(ops.ctx, 0, va, kVmmPageBytes, VmmAccessProt::Read), WI_OK);
-    EXPECT_EQ(ops.mem_memset_async(ops.ctx, va, 0, kVmmPageBytes, nullptr), WI_ERR_CUDA);
+    EXPECT_EQ(ops.mem_memset_async(ops.ctx, va, 0, kVmmPageBytes, nullptr), WARP_ERR_CUDA);
+    ASSERT_EQ(ops.mem_set_access(ops.ctx, 0, va, kVmmPageBytes, VmmAccessProt::Read), WARP_OK);
+    EXPECT_EQ(ops.mem_memset_async(ops.ctx, va, 0, kVmmPageBytes, nullptr), WARP_ERR_CUDA);
 
-    ASSERT_EQ(ops.mem_map(ops.ctx, va + kVmmPageBytes, kVmmPageBytes, 0U, h2), WI_OK);
+    ASSERT_EQ(ops.mem_map(ops.ctx, va + kVmmPageBytes, kVmmPageBytes, 0U, h2), WARP_OK);
     ASSERT_EQ(ops.mem_set_access(ops.ctx, 0, va, 2U * kVmmPageBytes, VmmAccessProt::ReadWrite),
-              WI_OK);
-    ASSERT_EQ(ops.mem_get_access(ops.ctx, 0, va + kVmmPageBytes, &prot), WI_OK);
+              WARP_OK);
+    ASSERT_EQ(ops.mem_get_access(ops.ctx, 0, va + kVmmPageBytes, &prot), WARP_OK);
     EXPECT_EQ(prot, VmmAccessProt::ReadWrite);
 
     // Fault injection on mem_get_access.
-    driver.inject_fault(VmmOp::MemGetAccess, 1ULL, WI_ERR_CUDA);
-    EXPECT_EQ(ops.mem_get_access(ops.ctx, 0, va, &prot), WI_ERR_CUDA);
+    driver.inject_fault(VmmOp::MemGetAccess, 1ULL, WARP_ERR_CUDA);
+    EXPECT_EQ(ops.mem_get_access(ops.ctx, 0, va, &prot), WARP_ERR_CUDA);
 
     // Pending zero-fill only commits on stream_synchronize.
     const VmmStreamHandle s1 = make_stream(0xA0U);
-    ASSERT_EQ(ops.mem_memset_async(ops.ctx, va, 0, kVmmPageBytes, s1), WI_OK);
+    ASSERT_EQ(ops.mem_memset_async(ops.ctx, va, 0, kVmmPageBytes, s1), WARP_OK);
     EXPECT_FALSE(driver.is_handle_zeroed(h1));
-    ASSERT_EQ(ops.stream_synchronize(ops.ctx, make_stream(0xB0U)), WI_OK);
+    ASSERT_EQ(ops.stream_synchronize(ops.ctx, make_stream(0xB0U)), WARP_OK);
     EXPECT_FALSE(driver.is_handle_zeroed(h1));
-    ASSERT_EQ(ops.stream_synchronize(ops.ctx, s1), WI_OK);
+    ASSERT_EQ(ops.stream_synchronize(ops.ctx, s1), WARP_OK);
     EXPECT_TRUE(driver.is_handle_zeroed(h1));
 
     // Reject unmap size mismatch or unmapped VA.
-    EXPECT_EQ(ops.mem_unmap(ops.ctx, va, 2U * kVmmPageBytes), WI_ERR_CUDA);
-    EXPECT_EQ(ops.mem_unmap(ops.ctx, va + (4ULL * kVmmPageBytes), kVmmPageBytes), WI_ERR_CUDA);
+    EXPECT_EQ(ops.mem_unmap(ops.ctx, va, 2U * kVmmPageBytes), WARP_ERR_CUDA);
+    EXPECT_EQ(ops.mem_unmap(ops.ctx, va + (4ULL * kVmmPageBytes), kVmmPageBytes), WARP_ERR_CUDA);
 
-    ASSERT_EQ(ops.mem_unmap(ops.ctx, va, kVmmPageBytes), WI_OK);
-    ASSERT_EQ(ops.mem_unmap(ops.ctx, va + kVmmPageBytes, kVmmPageBytes), WI_OK);
-    ASSERT_EQ(ops.mem_address_free(ops.ctx, va, 2U * kVmmPageBytes), WI_OK);
-    ASSERT_EQ(ops.mem_release(ops.ctx, h1), WI_OK);
-    ASSERT_EQ(ops.mem_release(ops.ctx, h2), WI_OK);
+    ASSERT_EQ(ops.mem_unmap(ops.ctx, va, kVmmPageBytes), WARP_OK);
+    ASSERT_EQ(ops.mem_unmap(ops.ctx, va + kVmmPageBytes, kVmmPageBytes), WARP_OK);
+    ASSERT_EQ(ops.mem_address_free(ops.ctx, va, 2U * kVmmPageBytes), WARP_OK);
+    ASSERT_EQ(ops.mem_release(ops.ctx, h1), WARP_OK);
+    ASSERT_EQ(ops.mem_release(ops.ctx, h2), WARP_OK);
     EXPECT_EQ(driver.reserve_calls(), 2ULL);
     EXPECT_EQ(driver.free_calls(), 2ULL);
     EXPECT_EQ(driver.create_calls(), 2ULL);
@@ -231,7 +231,7 @@ TEST(VmmArithmeticAndOpsTest, GranularityValidationAndRounding) {
     // Zero granularity and overflow near UINT64_MAX.
     r = round_up_vmm_size(4096ULL, 0ULL);
     EXPECT_FALSE(r.ok());
-    EXPECT_EQ(r.status, WI_ERR_INVALID_ARG);
+    EXPECT_EQ(r.status, WARP_ERR_INVALID_ARG);
 
     constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
     const uint64_t max_mult = align_down_u64(kMax, kVmmPageBytes);
@@ -245,21 +245,21 @@ TEST(VmmArithmeticAndOpsTest, GranularityValidationAndRounding) {
 
     r = round_up_vmm_size(max_mult + 1ULL, kVmmPageBytes);
     EXPECT_FALSE(r.ok());
-    EXPECT_EQ(r.status, WI_ERR_INVALID_ARG);
+    EXPECT_EQ(r.status, WARP_ERR_INVALID_ARG);
 
     r = round_up_vmm_size(kMax, kVmmPageBytes);
     EXPECT_FALSE(r.ok());
-    EXPECT_EQ(r.status, WI_ERR_INVALID_ARG);
+    EXPECT_EQ(r.status, WARP_ERR_INVALID_ARG);
 
     // VmmOutcome helpers.
     const auto ok_out = VmmOutcome<int>::success(42);
     EXPECT_TRUE(ok_out.ok());
     EXPECT_TRUE(static_cast<bool>(ok_out));
     EXPECT_EQ(*ok_out.value, 42);
-    const auto err_out = VmmOutcome<int>::failure(WI_ERR_CUDA, "failed");
+    const auto err_out = VmmOutcome<int>::failure(WARP_ERR_CUDA, "failed");
     EXPECT_FALSE(err_out.ok());
     EXPECT_FALSE(static_cast<bool>(err_out));
-    EXPECT_EQ(err_out.status, WI_ERR_CUDA);
+    EXPECT_EQ(err_out.status, WARP_ERR_CUDA);
     EXPECT_EQ(err_out.error, "failed");
 }
 
@@ -305,10 +305,10 @@ TEST(VmmArithmeticAndOpsTest, DriverOpsValidationAndUnsupportedGpuRejection) {
         cfg.max_pages = 4ULL;
         auto out = PhysicalPageReservoir::create(empty_ops, cfg);
         EXPECT_FALSE(out.ok());
-        EXPECT_EQ(out.status, WI_ERR_INVALID_ARG);
+        EXPECT_EQ(out.status, WARP_ERR_INVALID_ARG);
     }
 
-    // vmm_supported == false -> WI_ERR_UNSUPPORTED_GPU.
+    // vmm_supported == false -> WARP_ERR_UNSUPPORTED_GPU.
     {
         FakeVmmDriver unsupported_drv;
         unsupported_drv.set_vmm_supported(false);
@@ -316,11 +316,11 @@ TEST(VmmArithmeticAndOpsTest, DriverOpsValidationAndUnsupportedGpuRejection) {
         cfg.max_pages = 4ULL;
         auto out = PhysicalPageReservoir::create(unsupported_drv.make_ops(), cfg);
         EXPECT_FALSE(out.ok());
-        EXPECT_EQ(out.status, WI_ERR_UNSUPPORTED_GPU);
+        EXPECT_EQ(out.status, WARP_ERR_UNSUPPORTED_GPU);
         unsupported_drv.expect_zero_leaks();
     }
 
-    // Invalid granularities (0, 3 MiB, 4 MiB) -> WI_ERR_UNSUPPORTED_GPU.
+    // Invalid granularities (0, 3 MiB, 4 MiB) -> WARP_ERR_UNSUPPORTED_GPU.
     for (const size_t bad_gran : std::array<size_t, 3U>{0U, 3U * kMiB, 4U * kMiB}) {
         FakeVmmDriver bad_gran_drv;
         bad_gran_drv.set_min_granularity(bad_gran);
@@ -328,7 +328,7 @@ TEST(VmmArithmeticAndOpsTest, DriverOpsValidationAndUnsupportedGpuRejection) {
         cfg.max_pages = 4ULL;
         auto out = PhysicalPageReservoir::create(bad_gran_drv.make_ops(), cfg);
         EXPECT_FALSE(out.ok()) << "bad_gran=" << bad_gran;
-        EXPECT_EQ(out.status, WI_ERR_UNSUPPORTED_GPU) << "bad_gran=" << bad_gran;
+        EXPECT_EQ(out.status, WARP_ERR_UNSUPPORTED_GPU) << "bad_gran=" << bad_gran;
         bad_gran_drv.expect_zero_leaks();
     }
 
@@ -354,15 +354,15 @@ TEST(VmmTierBudgetAndGraphsPoolTest, SingleDeductionAcrossAllGpuTiers) {
         uint64_t free_gib;
         uint64_t desktop_reserve;
         uint32_t sm_count;
-        wi_gpu_tier_t expected_tier;
+        warp_gpu_tier_t expected_tier;
     };
 
     const std::array<TierCase, 5U> cases = {{
-        {16ULL, 15ULL, kDesktopVramFallbackBytes, 36U, WI_TIER_16G},
-        {24ULL, 23ULL, 0ULL, 64U, WI_TIER_24G},
-        {32ULL, 31ULL, kDesktopVramFallbackBytes, 128U, WI_TIER_32G},
-        {48ULL, 47ULL, 0ULL, 144U, WI_TIER_48G},
-        {96ULL, 95ULL, 0ULL, 188U, WI_TIER_96G},
+        {16ULL, 15ULL, kDesktopVramFallbackBytes, 36U, WARP_TIER_16G},
+        {24ULL, 23ULL, 0ULL, 64U, WARP_TIER_24G},
+        {32ULL, 31ULL, kDesktopVramFallbackBytes, 128U, WARP_TIER_32G},
+        {48ULL, 47ULL, 0ULL, 144U, WARP_TIER_48G},
+        {96ULL, 95ULL, 0ULL, 188U, WARP_TIER_96G},
     }};
 
     for (const TierCase& tc : cases) {
@@ -426,12 +426,12 @@ TEST(VmmTierBudgetAndGraphsPoolTest, CudaGraphsPoolBudgetLifecycleErrorsAndThrea
     EXPECT_EQ(pool.estimated_remaining_graphs(), cap / kEstimatedBytesPerGraph);
 
     // Reject 0-byte reserve and release.
-    EXPECT_EQ(pool.try_reserve(0ULL), WI_ERR_INVALID_ARG);
-    EXPECT_EQ(pool.release(0ULL), WI_ERR_INVALID_ARG);
-    EXPECT_EQ(pool.release(kEstimatedBytesPerGraph), WI_ERR_INVALID_ARG);
+    EXPECT_EQ(pool.try_reserve(0ULL), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(pool.release(0ULL), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(pool.release(kEstimatedBytesPerGraph), WARP_ERR_INVALID_ARG);
 
     // Default reserve (22 MiB) & custom reserve.
-    EXPECT_EQ(pool.try_reserve(), WI_OK);
+    EXPECT_EQ(pool.try_reserve(), WARP_OK);
     EXPECT_EQ(pool.reserved_bytes(), kEstimatedBytesPerGraph);
     EXPECT_EQ(pool.peak_reserved_bytes(), kEstimatedBytesPerGraph);
     EXPECT_EQ(pool.available_bytes(), cap - kEstimatedBytesPerGraph);
@@ -439,25 +439,25 @@ TEST(VmmTierBudgetAndGraphsPoolTest, CudaGraphsPoolBudgetLifecycleErrorsAndThrea
               (cap - kEstimatedBytesPerGraph) / kEstimatedBytesPerGraph);
 
     const uint64_t rem = pool.available_bytes();
-    EXPECT_EQ(pool.try_reserve(rem + 1ULL), WI_REFUSED_CAPACITY);
-    EXPECT_EQ(pool.try_reserve(std::numeric_limits<uint64_t>::max()), WI_REFUSED_CAPACITY);
+    EXPECT_EQ(pool.try_reserve(rem + 1ULL), WARP_REFUSED_CAPACITY);
+    EXPECT_EQ(pool.try_reserve(std::numeric_limits<uint64_t>::max()), WARP_REFUSED_CAPACITY);
     EXPECT_EQ(pool.reserved_bytes(), kEstimatedBytesPerGraph);
 
     // Exact fill to capacity.
-    EXPECT_EQ(pool.try_reserve(rem), WI_OK);
+    EXPECT_EQ(pool.try_reserve(rem), WARP_OK);
     EXPECT_EQ(pool.available_bytes(), 0ULL);
     EXPECT_EQ(pool.peak_reserved_bytes(), cap);
     EXPECT_EQ(pool.estimated_remaining_graphs(), 0ULL);
-    EXPECT_EQ(pool.try_reserve(1ULL), WI_REFUSED_CAPACITY);
+    EXPECT_EQ(pool.try_reserve(1ULL), WARP_REFUSED_CAPACITY);
 
     // Release preserves peak; underflow and double-release rejected.
-    EXPECT_EQ(pool.release(rem), WI_OK);
+    EXPECT_EQ(pool.release(rem), WARP_OK);
     EXPECT_EQ(pool.reserved_bytes(), kEstimatedBytesPerGraph);
     EXPECT_EQ(pool.peak_reserved_bytes(), cap);
-    EXPECT_EQ(pool.release(kEstimatedBytesPerGraph + 1ULL), WI_ERR_INVALID_ARG);
-    EXPECT_EQ(pool.release(), WI_OK);
+    EXPECT_EQ(pool.release(kEstimatedBytesPerGraph + 1ULL), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(pool.release(), WARP_OK);
     EXPECT_EQ(pool.reserved_bytes(), 0ULL);
-    EXPECT_EQ(pool.release(), WI_ERR_INVALID_ARG);
+    EXPECT_EQ(pool.release(), WARP_ERR_INVALID_ARG);
     EXPECT_EQ(pool.peak_reserved_bytes(), cap);
 
     // Multi-threaded contention under std::jthread.
@@ -471,11 +471,11 @@ TEST(VmmTierBudgetAndGraphsPoolTest, CudaGraphsPoolBudgetLifecycleErrorsAndThrea
         for (size_t t = 0U; t < kThreads; ++t) {
             workers.emplace_back([&mt_pool, &errors]() {
                 for (size_t i = 0U; i < kIters; ++i) {
-                    if (mt_pool.try_reserve(1ULL * kMiB) != WI_OK) {
+                    if (mt_pool.try_reserve(1ULL * kMiB) != WARP_OK) {
                         errors.fetch_add(1ULL);
                         continue;
                     }
-                    if (mt_pool.release(1ULL * kMiB) != WI_OK) {
+                    if (mt_pool.release(1ULL * kMiB) != WARP_OK) {
                         errors.fetch_add(1ULL);
                     }
                 }
@@ -543,7 +543,7 @@ TEST(PhysicalPageReservoirTest, CreateFaultInjectionAtEveryStepZeroLeaks) {
         cfg.max_pages = 0ULL;
         auto out = PhysicalPageReservoir::create(driver.make_ops(), cfg);
         EXPECT_FALSE(out.ok());
-        EXPECT_EQ(out.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(out.status, WARP_REFUSED_CAPACITY);
         driver.expect_zero_leaks();
     }
 
@@ -557,28 +557,28 @@ TEST(PhysicalPageReservoirTest, CreateFaultInjectionAtEveryStepZeroLeaks) {
         cfg.pinned_mmu_vram_bytes_provider = []() noexcept { return 4ULL * kMiB; };
         auto out = PhysicalPageReservoir::create(driver.make_ops(), std::move(cfg));
         EXPECT_FALSE(out.ok());
-        EXPECT_EQ(out.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(out.status, WARP_REFUSED_CAPACITY);
         driver.expect_zero_leaks();
     }
 
     struct FaultCase {
         VmmOp op;
-        wi_status_t status;
+        warp_status_t status;
         const char* name;
     };
 
     const std::array<FaultCase, 11U> cases = {{
-        {VmmOp::QueryVmmSupport, WI_ERR_CUDA, "query_vmm_support"},
-        {VmmOp::GetAllocationGranularity, WI_ERR_CUDA, "get_allocation_granularity"},
-        {VmmOp::MemGetInfo, WI_ERR_CUDA, "mem_get_info"},
-        {VmmOp::MemCreate, WI_ERR_OUT_OF_MEMORY, "mem_create"},
-        {VmmOp::MemAddressReserve, WI_ERR_OUT_OF_MEMORY, "mem_address_reserve"},
-        {VmmOp::MemMap, WI_ERR_CUDA, "mem_map"},
-        {VmmOp::MemSetAccess, WI_ERR_CUDA, "mem_set_access"},
-        {VmmOp::MemMemsetAsync, WI_ERR_CUDA, "mem_memset_async"},
-        {VmmOp::StreamSynchronize, WI_ERR_CUDA, "stream_synchronize"},
-        {VmmOp::MemUnmap, WI_ERR_CUDA, "mem_unmap"},
-        {VmmOp::MemAddressFree, WI_ERR_CUDA, "mem_address_free"},
+        {VmmOp::QueryVmmSupport, WARP_ERR_CUDA, "query_vmm_support"},
+        {VmmOp::GetAllocationGranularity, WARP_ERR_CUDA, "get_allocation_granularity"},
+        {VmmOp::MemGetInfo, WARP_ERR_CUDA, "mem_get_info"},
+        {VmmOp::MemCreate, WARP_ERR_OUT_OF_MEMORY, "mem_create"},
+        {VmmOp::MemAddressReserve, WARP_ERR_OUT_OF_MEMORY, "mem_address_reserve"},
+        {VmmOp::MemMap, WARP_ERR_CUDA, "mem_map"},
+        {VmmOp::MemSetAccess, WARP_ERR_CUDA, "mem_set_access"},
+        {VmmOp::MemMemsetAsync, WARP_ERR_CUDA, "mem_memset_async"},
+        {VmmOp::StreamSynchronize, WARP_ERR_CUDA, "stream_synchronize"},
+        {VmmOp::MemUnmap, WARP_ERR_CUDA, "mem_unmap"},
+        {VmmOp::MemAddressFree, WARP_ERR_CUDA, "mem_address_free"},
     }};
 
     for (const FaultCase& fc : cases) {
@@ -610,7 +610,7 @@ TEST(PhysicalPageReservoirTest, LazyCreationStaticCapSetMaxPagesAndLifo) {
         ASSERT_NE(res1, nullptr);
         const auto fail_cap = res1->acquire_page();
         EXPECT_FALSE(fail_cap.ok());
-        EXPECT_EQ(fail_cap.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(fail_cap.status, WARP_REFUSED_CAPACITY);
     }
     driver.expect_zero_leaks();
 
@@ -635,7 +635,7 @@ TEST(PhysicalPageReservoirTest, LazyCreationStaticCapSetMaxPagesAndLifo) {
         EXPECT_EQ(res->max_pages(), 3ULL);
         const auto refused_lowered = res->acquire_page();
         EXPECT_FALSE(refused_lowered.ok());
-        EXPECT_EQ(refused_lowered.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(refused_lowered.status, WARP_REFUSED_CAPACITY);
 
         // Raise cap to 5 (4 allocatable pages): 3rd & 4th succeed, 5th refused.
         res->set_max_pages(5ULL);
@@ -648,15 +648,15 @@ TEST(PhysicalPageReservoirTest, LazyCreationStaticCapSetMaxPagesAndLifo) {
 
         const auto refused_cap = res->acquire_page();
         EXPECT_FALSE(refused_cap.ok());
-        EXPECT_EQ(refused_cap.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(refused_cap.status, WARP_REFUSED_CAPACITY);
 
         // TLB-warm LIFO ordering without calling mem_release.
         const uint64_t releases_before = driver.release_calls();
         const uint64_t creates_before = driver.create_calls();
-        EXPECT_EQ(res->release_page(*a1.value), WI_OK);
-        EXPECT_EQ(res->release_page(*a2.value), WI_OK);
-        EXPECT_EQ(res->release_page(*a3.value), WI_OK);
-        EXPECT_EQ(res->release_page(*a4.value), WI_OK);
+        EXPECT_EQ(res->release_page(*a1.value), WARP_OK);
+        EXPECT_EQ(res->release_page(*a2.value), WARP_OK);
+        EXPECT_EQ(res->release_page(*a3.value), WARP_OK);
+        EXPECT_EQ(res->release_page(*a4.value), WARP_OK);
         EXPECT_EQ(driver.release_calls(), releases_before);
         EXPECT_EQ(res->in_use_pages(), 0U);
         EXPECT_EQ(res->free_pool_pages(), 4U);
@@ -673,10 +673,10 @@ TEST(PhysicalPageReservoirTest, LazyCreationStaticCapSetMaxPagesAndLifo) {
         EXPECT_EQ(*r1.value, *a1.value);
         EXPECT_EQ(driver.create_calls(), creates_before);
 
-        EXPECT_EQ(res->release_page(*r1.value), WI_OK);
-        EXPECT_EQ(res->release_page(*r2.value), WI_OK);
-        EXPECT_EQ(res->release_page(*r3.value), WI_OK);
-        EXPECT_EQ(res->release_page(*r4.value), WI_OK);
+        EXPECT_EQ(res->release_page(*r1.value), WARP_OK);
+        EXPECT_EQ(res->release_page(*r2.value), WARP_OK);
+        EXPECT_EQ(res->release_page(*r3.value), WARP_OK);
+        EXPECT_EQ(res->release_page(*r4.value), WARP_OK);
     }
     driver.expect_zero_leaks();
 }
@@ -697,14 +697,14 @@ TEST(PhysicalPageReservoirTest, LiveHeadroomGuardOverflowAndDriverErrors) {
         const uint64_t creates_before = driver.create_calls();
         auto fail_low = res->acquire_page();
         EXPECT_FALSE(fail_low.ok());
-        EXPECT_EQ(fail_low.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(fail_low.status, WARP_REFUSED_CAPACITY);
         EXPECT_EQ(driver.create_calls(), creates_before);
 
         // Exact boundary passes.
         driver.set_vram_free_bytes(112ULL * kMiB);
         auto ok_exact = res->acquire_page();
         ASSERT_TRUE(ok_exact.ok());
-        EXPECT_EQ(res->release_page(*ok_exact.value), WI_OK);
+        EXPECT_EQ(res->release_page(*ok_exact.value), WARP_OK);
 
         // Growing dynamic pinned MMU provider triggers headroom refusal on next create.
         driver.set_vram_free_bytes(130ULL * kMiB);
@@ -713,29 +713,29 @@ TEST(PhysicalPageReservoirTest, LiveHeadroomGuardOverflowAndDriverErrors) {
         pinned_mmu_bytes.store(30ULL * kMiB);
         auto fail_pinned = res->acquire_page();
         EXPECT_FALSE(fail_pinned.ok());
-        EXPECT_EQ(fail_pinned.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(fail_pinned.status, WARP_REFUSED_CAPACITY);
 
-        // Overflow in 2 MiB + desktop_reserve + pinned_mmu_bytes -> WI_REFUSED_CAPACITY.
+        // Overflow in 2 MiB + desktop_reserve + pinned_mmu_bytes -> WARP_REFUSED_CAPACITY.
         pinned_mmu_bytes.store(std::numeric_limits<uint64_t>::max() - (50ULL * kMiB));
         driver.set_vram_free_bytes(std::numeric_limits<uint64_t>::max());
         auto fail_overflow = res->acquire_page();
         EXPECT_FALSE(fail_overflow.ok());
-        EXPECT_EQ(fail_overflow.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(fail_overflow.status, WARP_REFUSED_CAPACITY);
 
         // Driver error on mem_get_info and mem_create propagates cleanly.
         pinned_mmu_bytes.store(0ULL);
         driver.set_vram_free_bytes(10ULL * kGiB);
-        driver.inject_fault(VmmOp::MemGetInfo, 1ULL, WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemGetInfo, 1ULL, WARP_ERR_CUDA);
         auto fail_info = res->acquire_page();
         EXPECT_FALSE(fail_info.ok());
-        EXPECT_EQ(fail_info.status, WI_ERR_CUDA);
+        EXPECT_EQ(fail_info.status, WARP_ERR_CUDA);
 
-        driver.inject_fault(VmmOp::MemCreate, 1ULL, WI_ERR_OUT_OF_MEMORY);
+        driver.inject_fault(VmmOp::MemCreate, 1ULL, WARP_ERR_OUT_OF_MEMORY);
         auto fail_create = res->acquire_page();
         EXPECT_FALSE(fail_create.ok());
-        EXPECT_EQ(fail_create.status, WI_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(fail_create.status, WARP_ERR_OUT_OF_MEMORY);
 
-        EXPECT_EQ(res->release_page(*p1.value), WI_OK);
+        EXPECT_EQ(res->release_page(*p1.value), WARP_OK);
     }
     driver.expect_zero_leaks();
 }
@@ -747,28 +747,28 @@ TEST(PhysicalPageReservoirTest, ReservePagesTrimColdestFirstAndFaultMidLoop) {
         ASSERT_NE(res, nullptr);
 
         // Reserve 0 is a no-op; reserve > (max_pages - 1) fails capacity.
-        EXPECT_EQ(res->reserve_pages(0U), WI_OK);
+        EXPECT_EQ(res->reserve_pages(0U), WARP_OK);
         EXPECT_EQ(res->created_pages(), 0U);
-        EXPECT_EQ(res->reserve_pages(8U), WI_REFUSED_CAPACITY);
+        EXPECT_EQ(res->reserve_pages(8U), WARP_REFUSED_CAPACITY);
         EXPECT_EQ(res->created_pages(), 0U);
 
         // Normal reserve_pages(4) + idempotent smaller reserve_pages(2).
-        EXPECT_EQ(res->reserve_pages(4U), WI_OK);
+        EXPECT_EQ(res->reserve_pages(4U), WARP_OK);
         EXPECT_EQ(res->created_pages(), 4U);
         EXPECT_EQ(res->free_pool_pages(), 4U);
         EXPECT_EQ(res->in_use_pages(), 0U);
-        EXPECT_EQ(res->reserve_pages(2U), WI_OK);
+        EXPECT_EQ(res->reserve_pages(2U), WARP_OK);
         EXPECT_EQ(res->created_pages(), 4U);
 
         // Mid-loop headroom failure during reserve_pages(7): allows only 1 more page then refuses.
         driver.set_vram_free_bytes((100ULL * kMiB) + (2ULL * kVmmPageBytes) - 1ULL);
-        EXPECT_EQ(res->reserve_pages(7U), WI_REFUSED_CAPACITY);
+        EXPECT_EQ(res->reserve_pages(7U), WARP_REFUSED_CAPACITY);
         EXPECT_EQ(res->created_pages(), 5U);
         EXPECT_EQ(res->free_pool_pages(), 5U);
 
         // Drain all 5 and trim to 0 so we can test exact LIFO coldest-first eviction.
         driver.set_vram_free_bytes(10ULL * kGiB);
-        EXPECT_EQ(res->trim_free_pool(0U), WI_OK);
+        EXPECT_EQ(res->trim_free_pool(0U), WARP_OK);
         EXPECT_EQ(res->created_pages(), 0U);
         EXPECT_EQ(res->free_pool_pages(), 0U);
 
@@ -777,13 +777,13 @@ TEST(PhysicalPageReservoirTest, ReservePagesTrimColdestFirstAndFaultMidLoop) {
         auto h3 = res->acquire_page();
         auto h4 = res->acquire_page();
         ASSERT_TRUE(h1.ok() && h2.ok() && h3.ok() && h4.ok());
-        EXPECT_EQ(res->release_page(*h1.value), WI_OK); // coldest
-        EXPECT_EQ(res->release_page(*h2.value), WI_OK);
-        EXPECT_EQ(res->release_page(*h3.value), WI_OK);
-        EXPECT_EQ(res->release_page(*h4.value), WI_OK); // hottest LIFO top
+        EXPECT_EQ(res->release_page(*h1.value), WARP_OK); // coldest
+        EXPECT_EQ(res->release_page(*h2.value), WARP_OK);
+        EXPECT_EQ(res->release_page(*h3.value), WARP_OK);
+        EXPECT_EQ(res->release_page(*h4.value), WARP_OK); // hottest LIFO top
 
         // trim_free_pool(2) releases coldest h1, h2 and keeps warm top h3, h4.
-        EXPECT_EQ(res->trim_free_pool(2U), WI_OK);
+        EXPECT_EQ(res->trim_free_pool(2U), WARP_OK);
         EXPECT_EQ(res->created_pages(), 2U);
         EXPECT_EQ(res->free_pool_pages(), 2U);
         EXPECT_FALSE(driver.is_handle_live(*h1.value));
@@ -792,7 +792,7 @@ TEST(PhysicalPageReservoirTest, ReservePagesTrimColdestFirstAndFaultMidLoop) {
         EXPECT_TRUE(driver.is_handle_live(*h4.value));
 
         // Trim above current free pool is a no-op.
-        EXPECT_EQ(res->trim_free_pool(10U), WI_OK);
+        EXPECT_EQ(res->trim_free_pool(10U), WARP_OK);
         EXPECT_EQ(res->free_pool_pages(), 2U);
 
         // Verify warm LIFO top is preserved (h4 then h3).
@@ -806,14 +806,14 @@ TEST(PhysicalPageReservoirTest, ReservePagesTrimColdestFirstAndFaultMidLoop) {
         auto h5 = res->acquire_page();
         auto h6 = res->acquire_page();
         ASSERT_TRUE(h5.ok() && h6.ok());
-        EXPECT_EQ(res->release_page(*top2.value), WI_OK);
-        EXPECT_EQ(res->release_page(*top1.value), WI_OK);
-        EXPECT_EQ(res->release_page(*h5.value), WI_OK);
-        EXPECT_EQ(res->release_page(*h6.value), WI_OK);
+        EXPECT_EQ(res->release_page(*top2.value), WARP_OK);
+        EXPECT_EQ(res->release_page(*top1.value), WARP_OK);
+        EXPECT_EQ(res->release_page(*h5.value), WARP_OK);
+        EXPECT_EQ(res->release_page(*h6.value), WARP_OK);
         EXPECT_EQ(res->free_pool_pages(), 4U);
 
-        driver.inject_fault(VmmOp::MemRelease, 2ULL, WI_ERR_CUDA);
-        EXPECT_EQ(res->trim_free_pool(0U), WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemRelease, 2ULL, WARP_ERR_CUDA);
+        EXPECT_EQ(res->trim_free_pool(0U), WARP_ERR_CUDA);
         // 1st handle released, 2nd failed -> 3 remain live in free_pool_ (+ 1 Zero-Page).
         EXPECT_EQ(res->free_pool_pages(), 3U);
         EXPECT_EQ(res->created_pages(), 3U);
@@ -828,15 +828,15 @@ TEST(PhysicalPageReservoirTest, RejectsInvalidDoubleZeroAndUnknownReleases) {
         auto res = create_reservoir_or_fail(driver, 4ULL);
         ASSERT_NE(res, nullptr);
 
-        EXPECT_EQ(res->release_page(0ULL), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(res->release_page(res->zero_page_handle()), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(res->release_page(999999ULL), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(res->release_page(0ULL), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(res->release_page(res->zero_page_handle()), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(res->release_page(999999ULL), WARP_ERR_INVALID_ARG);
 
         auto h = res->acquire_page();
         ASSERT_TRUE(h.ok());
-        EXPECT_EQ(res->release_page(*h.value), WI_OK);
+        EXPECT_EQ(res->release_page(*h.value), WARP_OK);
         // Double release must fail deterministically.
-        EXPECT_EQ(res->release_page(*h.value), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(res->release_page(*h.value), WARP_ERR_INVALID_ARG);
         EXPECT_EQ(res->in_use_pages(), 0U);
         EXPECT_EQ(res->free_pool_pages(), 1U);
     }
@@ -871,7 +871,7 @@ TEST(PhysicalPageReservoirTest, MultithreadedAcquireReleaseContention) {
                             held.push_back(*out.value);
                         }
                         for (const VmmPhysHandle h : held) {
-                            if (res->release_page(h) != WI_OK) {
+                            if (res->release_page(h) != WARP_OK) {
                                 errors.fetch_add(1ULL);
                             }
                         }
@@ -888,7 +888,7 @@ TEST(PhysicalPageReservoirTest, MultithreadedAcquireReleaseContention) {
 }
 
 TEST(PhysicalPageReservoirTest, InvalidDriverReturnValuesZeroLeaks) {
-    // zero_handle == 0 returned by mem_create -> WI_ERR_INTERNAL, zero leaks.
+    // zero_handle == 0 returned by mem_create -> WARP_ERR_INTERNAL, zero leaks.
     {
         FakeVmmDriver driver;
         driver.override_next_create_handle(0ULL);
@@ -896,11 +896,11 @@ TEST(PhysicalPageReservoirTest, InvalidDriverReturnValuesZeroLeaks) {
         cfg.max_pages = 4ULL;
         const auto out = PhysicalPageReservoir::create(driver.make_ops(), cfg);
         EXPECT_FALSE(out.ok());
-        EXPECT_EQ(out.status, WI_ERR_INTERNAL);
+        EXPECT_EQ(out.status, WARP_ERR_INTERNAL);
         driver.expect_zero_leaks();
     }
 
-    // temp_va == 0 returned by mem_address_reserve -> WI_ERR_INTERNAL, zero leaks.
+    // temp_va == 0 returned by mem_address_reserve -> WARP_ERR_INTERNAL, zero leaks.
     {
         FakeVmmDriver driver;
         driver.override_next_reserve_va(0ULL);
@@ -908,11 +908,11 @@ TEST(PhysicalPageReservoirTest, InvalidDriverReturnValuesZeroLeaks) {
         cfg.max_pages = 4ULL;
         const auto out = PhysicalPageReservoir::create(driver.make_ops(), cfg);
         EXPECT_FALSE(out.ok());
-        EXPECT_EQ(out.status, WI_ERR_INTERNAL);
+        EXPECT_EQ(out.status, WARP_ERR_INTERNAL);
         driver.expect_zero_leaks();
     }
 
-    // Misaligned temp_va returned by mem_address_reserve -> WI_ERR_INTERNAL, freed, zero leaks.
+    // Misaligned temp_va returned by mem_address_reserve -> WARP_ERR_INTERNAL, freed, zero leaks.
     {
         FakeVmmDriver driver;
         driver.override_next_reserve_va(0x1000001000ULL);
@@ -920,7 +920,7 @@ TEST(PhysicalPageReservoirTest, InvalidDriverReturnValuesZeroLeaks) {
         cfg.max_pages = 4ULL;
         const auto out = PhysicalPageReservoir::create(driver.make_ops(), cfg);
         EXPECT_FALSE(out.ok());
-        EXPECT_EQ(out.status, WI_ERR_INTERNAL);
+        EXPECT_EQ(out.status, WARP_ERR_INTERNAL);
         driver.expect_zero_leaks();
     }
 
@@ -934,12 +934,12 @@ TEST(PhysicalPageReservoirTest, InvalidDriverReturnValuesZeroLeaks) {
             driver.override_next_create_handle(0ULL);
             const auto null_h = res->acquire_page();
             EXPECT_FALSE(null_h.ok());
-            EXPECT_EQ(null_h.status, WI_ERR_INTERNAL);
+            EXPECT_EQ(null_h.status, WARP_ERR_INTERNAL);
 
             driver.override_next_create_handle(res->zero_page_handle());
             const auto zero_h = res->acquire_page();
             EXPECT_FALSE(zero_h.ok());
-            EXPECT_EQ(zero_h.status, WI_ERR_INTERNAL);
+            EXPECT_EQ(zero_h.status, WARP_ERR_INTERNAL);
             EXPECT_EQ(res->created_pages(), 0U);
             EXPECT_EQ(res->in_use_pages(), 0U);
         }
@@ -962,7 +962,7 @@ TEST(PhysicalPageReservoirTest, LoweredMaxPagesEnforcedWithFreePool) {
             h = *out.value;
         }
         for (const VmmPhysHandle h : pages) {
-            ASSERT_EQ(res->release_page(h), WI_OK);
+            ASSERT_EQ(res->release_page(h), WARP_OK);
         }
         ASSERT_EQ(res->free_pool_pages(), 4U);
         ASSERT_EQ(res->in_use_pages(), 0U);
@@ -979,12 +979,12 @@ TEST(PhysicalPageReservoirTest, LoweredMaxPagesEnforcedWithFreePool) {
 
         const auto refused = res->acquire_page();
         EXPECT_FALSE(refused.ok());
-        EXPECT_EQ(refused.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(refused.status, WARP_REFUSED_CAPACITY);
         EXPECT_EQ(res->in_use_pages(), 2U);
         EXPECT_EQ(res->free_pool_pages(), 2U);
 
-        ASSERT_EQ(res->release_page(*a1.value), WI_OK);
-        ASSERT_EQ(res->release_page(*a2.value), WI_OK);
+        ASSERT_EQ(res->release_page(*a1.value), WARP_OK);
+        ASSERT_EQ(res->release_page(*a2.value), WARP_OK);
         ASSERT_EQ(res->free_pool_pages(), 4U);
         ASSERT_EQ(res->in_use_pages(), 0U);
 
@@ -992,14 +992,14 @@ TEST(PhysicalPageReservoirTest, LoweredMaxPagesEnforcedWithFreePool) {
         res->set_max_pages(1ULL);
         const auto refused_cap1 = res->acquire_page();
         EXPECT_FALSE(refused_cap1.ok());
-        EXPECT_EQ(refused_cap1.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(refused_cap1.status, WARP_REFUSED_CAPACITY);
         EXPECT_EQ(res->in_use_pages(), 0U);
         EXPECT_EQ(res->free_pool_pages(), 4U);
 
         res->set_max_pages(0ULL);
         const auto refused_cap0 = res->acquire_page();
         EXPECT_FALSE(refused_cap0.ok());
-        EXPECT_EQ(refused_cap0.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(refused_cap0.status, WARP_REFUSED_CAPACITY);
     }
     driver.expect_zero_leaks();
 }
@@ -1029,16 +1029,16 @@ TEST(PhysicalPageReservoirTest, HandleSetBackwardShiftEraseStress) {
 
         // Erase alternating (even) handles to trigger backward-shift across probe clusters.
         for (size_t i = 0U; i < kInitialHandles; i += 2U) {
-            ASSERT_EQ(res->release_page(handles[i]), WI_OK);
+            ASSERT_EQ(res->release_page(handles[i]), WARP_OK);
             active.erase(handles[i]);
         }
         EXPECT_EQ(res->in_use_pages(), kInitialHandles / 2U);
 
         // Erased handles must fail double-release; unknown handles also rejected.
         for (size_t i = 0U; i < kInitialHandles; i += 2U) {
-            EXPECT_EQ(res->release_page(handles[i]), WI_ERR_INVALID_ARG);
+            EXPECT_EQ(res->release_page(handles[i]), WARP_ERR_INVALID_ARG);
         }
-        EXPECT_EQ(res->release_page(0xDEADBEEFULL), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(res->release_page(0xDEADBEEFULL), WARP_ERR_INVALID_ARG);
 
         // Re-insert the 16 released handles + grow to 48 (triggers rehash + new clusters).
         for (size_t i = 0U; i < kPeakHandles - (kInitialHandles / 2U); ++i) {
@@ -1053,9 +1053,9 @@ TEST(PhysicalPageReservoirTest, HandleSetBackwardShiftEraseStress) {
         const std::vector<VmmPhysHandle> ordered(active.begin(), active.end());
         for (size_t i = ordered.size(); i-- > 0U;) {
             if ((i % 3U) != 0U) {
-                ASSERT_EQ(res->release_page(ordered[i]), WI_OK);
+                ASSERT_EQ(res->release_page(ordered[i]), WARP_OK);
                 active.erase(ordered[i]);
-                EXPECT_EQ(res->release_page(ordered[i]), WI_ERR_INVALID_ARG);
+                EXPECT_EQ(res->release_page(ordered[i]), WARP_ERR_INVALID_ARG);
             }
         }
         const size_t freed_now = kPeakHandles - active.size();
@@ -1067,11 +1067,11 @@ TEST(PhysicalPageReservoirTest, HandleSetBackwardShiftEraseStress) {
         EXPECT_EQ(res->in_use_pages(), kPeakHandles);
 
         for (const VmmPhysHandle h : active) {
-            ASSERT_EQ(res->release_page(h), WI_OK);
+            ASSERT_EQ(res->release_page(h), WARP_OK);
         }
         EXPECT_EQ(res->in_use_pages(), 0U);
         for (const VmmPhysHandle h : active) {
-            EXPECT_EQ(res->release_page(h), WI_ERR_INVALID_ARG);
+            EXPECT_EQ(res->release_page(h), WARP_ERR_INVALID_ARG);
         }
     }
     driver.expect_zero_leaks();
@@ -1091,27 +1091,27 @@ TEST(StreamQuiescerTest, RegistrationSyncFailureAbortAndNullOps) {
     bool ran = false;
     EXPECT_EQ(quiescer.quiesce_and_run([&ran]() {
         ran = true;
-        return WI_OK;
+        return WARP_OK;
     }),
-              WI_OK);
+              WARP_OK);
     EXPECT_TRUE(ran);
     EXPECT_EQ(driver.sync_calls(), 0ULL);
 
     const VmmStreamHandle s1 = make_stream(0x10U);
     const VmmStreamHandle s2 = make_stream(0x20U);
-    EXPECT_EQ(quiescer.register_stream(nullptr), WI_OK);
-    EXPECT_EQ(quiescer.register_stream(s1), WI_OK);
-    EXPECT_EQ(quiescer.register_stream(s2), WI_OK);
+    EXPECT_EQ(quiescer.register_stream(nullptr), WARP_OK);
+    EXPECT_EQ(quiescer.register_stream(s1), WARP_OK);
+    EXPECT_EQ(quiescer.register_stream(s2), WARP_OK);
     EXPECT_EQ(quiescer.registered_stream_count(), 3U);
 
     // Reject duplicate registrations and unknown unregistrations.
-    EXPECT_EQ(quiescer.register_stream(nullptr), WI_ERR_INVALID_ARG);
-    EXPECT_EQ(quiescer.register_stream(s1), WI_ERR_INVALID_ARG);
-    EXPECT_EQ(quiescer.unregister_stream(make_stream(0x99U)), WI_ERR_INVALID_ARG);
+    EXPECT_EQ(quiescer.register_stream(nullptr), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(quiescer.register_stream(s1), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(quiescer.unregister_stream(make_stream(0x99U)), WARP_ERR_INVALID_ARG);
     EXPECT_EQ(quiescer.registered_stream_count(), 3U);
 
-    EXPECT_EQ(quiescer.unregister_stream(s1), WI_OK);
-    EXPECT_EQ(quiescer.unregister_stream(s1), WI_ERR_INVALID_ARG);
+    EXPECT_EQ(quiescer.unregister_stream(s1), WARP_OK);
+    EXPECT_EQ(quiescer.unregister_stream(s1), WARP_ERR_INVALID_ARG);
     EXPECT_EQ(quiescer.registered_stream_count(), 2U);
 
     // Quiesce syncs remaining streams (nullptr and s2) and runs fn.
@@ -1119,9 +1119,9 @@ TEST(StreamQuiescerTest, RegistrationSyncFailureAbortAndNullOps) {
     ran = false;
     EXPECT_EQ(quiescer.quiesce_and_run([&ran]() {
         ran = true;
-        return WI_OK;
+        return WARP_OK;
     }),
-              WI_OK);
+              WARP_OK);
     EXPECT_TRUE(ran);
     const auto synced = driver.synced_streams();
     ASSERT_EQ(synced.size(), 2U);
@@ -1129,31 +1129,31 @@ TEST(StreamQuiescerTest, RegistrationSyncFailureAbortAndNullOps) {
     EXPECT_EQ(synced[1], s2);
 
     // Failure on stream_synchronize #2 aborts immediately without calling fn.
-    driver.inject_fault(VmmOp::StreamSynchronize, 2ULL, WI_ERR_CUDA);
+    driver.inject_fault(VmmOp::StreamSynchronize, 2ULL, WARP_ERR_CUDA);
     ran = false;
     EXPECT_EQ(quiescer.quiesce_and_run([&ran]() {
         ran = true;
-        return WI_OK;
+        return WARP_OK;
     }),
-              WI_ERR_CUDA);
+              WARP_ERR_CUDA);
     EXPECT_FALSE(ran);
 
     // Null ops stream_synchronize fails cleanly without running fn.
     StreamQuiescer bad_quiescer(VmmDriverOps{});
-    EXPECT_EQ(bad_quiescer.register_stream(s1), WI_OK);
+    EXPECT_EQ(bad_quiescer.register_stream(s1), WARP_OK);
     ran = false;
     EXPECT_EQ(bad_quiescer.quiesce_and_run([&ran]() {
         ran = true;
-        return WI_OK;
+        return WARP_OK;
     }),
-              WI_ERR_INTERNAL);
+              WARP_ERR_INTERNAL);
     EXPECT_FALSE(ran);
 }
 
 TEST(StreamQuiescerTest, ExecutionGuardAndQuiesceMutualExclusionDeterministic) {
     FakeVmmDriver driver;
     StreamQuiescer quiescer(driver.make_ops());
-    ASSERT_EQ(quiescer.register_stream(make_stream(0x42U)), WI_OK);
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x42U)), WARP_OK);
 
     // Default-constructed and moved ExecutionGuard ownership.
     {
@@ -1198,13 +1198,13 @@ TEST(StreamQuiescerTest, ExecutionGuardAndQuiesceMutualExclusionDeterministic) {
         std::jthread quiesce_thread([&quiescer, &quiescer_started, &guards_released,
                                      &quiesce_entered, &saw_guards_released]() {
             quiescer_started.count_down();
-            const wi_status_t st = quiescer.quiesce_and_run(
+            const warp_status_t st = quiescer.quiesce_and_run(
                 [&guards_released, &quiesce_entered, &saw_guards_released]() {
                     saw_guards_released.store(guards_released.load());
                     quiesce_entered.store(true);
-                    return WI_OK;
+                    return WARP_OK;
                 });
-            EXPECT_EQ(st, WI_OK);
+            EXPECT_EQ(st, WARP_OK);
         });
 
         quiescer_started.wait();
@@ -1230,14 +1230,14 @@ TEST(StreamQuiescerTest, ExecutionGuardAndQuiesceMutualExclusionDeterministic) {
 
         std::jthread quiesce_thread([&quiescer, &in_quiesce, &allow_quiesce_exit,
                                      &quiesce_finished]() {
-            const wi_status_t st =
+            const warp_status_t st =
                 quiescer.quiesce_and_run([&in_quiesce, &allow_quiesce_exit, &quiesce_finished]() {
                     in_quiesce.count_down();
                     allow_quiesce_exit.wait();
                     quiesce_finished.store(true);
-                    return WI_OK;
+                    return WARP_OK;
                 });
-            EXPECT_EQ(st, WI_OK);
+            EXPECT_EQ(st, WARP_OK);
         });
 
         in_quiesce.wait();
@@ -1263,4 +1263,4 @@ TEST(StreamQuiescerTest, ExecutionGuardAndQuiesceMutualExclusionDeterministic) {
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

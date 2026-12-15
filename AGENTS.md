@@ -1,10 +1,10 @@
-# WarpInfer — Agent Guidelines
+# Warp — Agent Guidelines
 
 ## 1. Project Overview & Source of Truth
 
-WarpInfer is an inference engine built with a C++20/CUDA core and a Rust host layer.
+Warp is an inference engine built with a C++20/CUDA core and a Rust host layer.
 
-- **Authoritative specification:** [docs/design/warpinfer_mvp_v1_spec.md](docs/design/warpinfer_mvp_v1_spec.md)
+- **Authoritative specification:** [docs/design/warp_mvp_v1_spec.md](docs/design/warp_mvp_v1_spec.md)
 - **Sprint roadmap:** [docs/phases/00_roadmap_index.md](docs/phases/00_roadmap_index.md)
 
 Follow KISS and YAGNI strictly: implement only what the active sprint specifies and do not scaffold speculative code or empty directories for later sprints.
@@ -13,7 +13,7 @@ Follow KISS and YAGNI strictly: implement only what the active sprint specifies 
 
 ## 2. Target Scope & Hardware-Verified Extensibility
 
-- **Strict target scope:** WarpInfer exclusively targets **Linux x86-64** and **NVIDIA Blackwell (`sm_120`, CUDA 13.1+)**. Do not add support for other operating systems, CPU architectures, or non-`sm_120` GPU architectures.
+- **Strict target scope:** Warp exclusively targets **Linux x86-64** and **NVIDIA Blackwell (`sm_120`, CUDA 13.1+)**. Do not add support for other operating systems, CPU architectures, or non-`sm_120` GPU architectures.
 - **Test-backed hardware code only:** Only implement hardware-specific code paths (e.g., CPU SIMD tiers, GPU features) that can be directly verified on real hardware. Do **not** ship untested ISA paths or speculative hardware backends.
 - **Cleanly organized for future growth:** Keep interfaces, dispatch seams, and module boundaries clean and well-structured so the codebase can be easily extended in the future (e.g., additional CPU ISAs, model families, or contributor extensions) without premature abstractions or architectural lock-in.
 
@@ -21,8 +21,8 @@ Follow KISS and YAGNI strictly: implement only what the active sprint specifies 
 
 ## 3. Do Not Reinvent the Wheel & Reference Proven Implementations
 
-- **Third-party libraries first:** Whenever a problem is not part of WarpInfer's core custom compute/runtime differentiation, prefer mature, well-tested, actively maintained third-party libraries over hand-rolled implementations.
-- **Learn from proven open-source implementations:** While WarpInfer introduces novel ideas, many underlying components have already been solved successfully in established projects. Before building custom implementations from scratch, study and use proven reference implementations (respecting licenses) so our own code avoids known pitfalls and is robust from day one.
+- **Third-party libraries first:** Whenever a problem is not part of Warp's core custom compute/runtime differentiation, prefer mature, well-tested, actively maintained third-party libraries over hand-rolled implementations.
+- **Learn from proven open-source implementations:** While Warp introduces novel ideas, many underlying components have already been solved successfully in established projects. Before building custom implementations from scratch, study and use proven reference implementations (respecting licenses) so our own code avoids known pitfalls and is robust from day one.
 
 ### Binding Architectural Exceptions (From the MVP Spec)
 
@@ -67,7 +67,7 @@ Every pending sprint phase (`docs/phases/04_*.md`–`27_*.md`; Phases 01–03 we
 ## 6. Modularity, Visibility & Anti-Bloat Discipline
 
 - **Bounded translation units & test files:** Aim for **≤ 600–800 LOC** per `.cpp`/`.cu` source or test file; split along cohesive responsibility seams instead of appending monolithically.
-- **Strict header visibility:** Keep `include/warpinfer.h` as the sole public C99 ABI header under `include/`. Place internal engine C++/CUDA headers in `src/internal/warpinfer/` (keeping module-private details inside `src/<module>/`), and keep benchmark and golden harness headers isolated in `src/bench/` and `src/golden/`.
+- **Strict header visibility:** Keep `include/warp.h` as the sole public C99 ABI header under `include/`. Place internal engine C++/CUDA headers in `src/internal/warp/` (keeping module-private details inside `src/<module>/`), and keep benchmark and golden harness headers isolated in `src/bench/` and `src/golden/`.
 - **Zero anticipatory scaffolding:** Never add regions, abstractions, or hooks for later milestones (e.g., Phases 10–27) inside earlier sprints before the sprint that actually exercises them on real hardware.
 - **Signal-dense tests within the LOC budget:** Favor parameterized/table-driven tests and shared fixtures over repetitive copy-pasted blocks so total codebase volume stays within the specification's `106k–146k LOC` budget.
 - **No `.warp` format duplication in Rust:** When the Rust host enters (Phases 09/24/25), delegate `.warp` header/`meta` inspection (`< 1 ms`, CPU-only, zero GPU wake-up) and per-section `SHA-256` verification (OpenSSL hardware-accelerated + `O_DIRECT`/`FADV_DONTNEED`, zero page-cache pollution during concurrent inference) to the existing CPU-only `libwarp_format.a` layer rather than re-implementing `.warp` parsing in Rust.

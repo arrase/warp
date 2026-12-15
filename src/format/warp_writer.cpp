@@ -1,4 +1,4 @@
-#include "warpinfer/warp_format.hpp"
+#include "warp/warp_format.hpp"
 
 #include "format_internal.hpp"
 
@@ -19,7 +19,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -345,7 +345,7 @@ Result<WarpWriter> WarpWriter::create(const std::filesystem::path& path, WarpArc
 
     static std::atomic<uint64_t> tmp_seq{0};
     const uint64_t seq = tmp_seq.fetch_add(1U);
-    const std::string tmp_name = std::format(".warpinfer.tmp.{}.{}", ::getpid(), seq);
+    const std::string tmp_name = std::format(".warp.tmp.{}.{}", ::getpid(), seq);
 
     int fd = -1;
     do {
@@ -583,4 +583,4 @@ Result<WarpWriteSummary> WarpWriter::finalize() {
     return Result<WarpWriteSummary>::success(std::move(summary));
 }
 
-} // namespace warpinfer
+} // namespace warp

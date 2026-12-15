@@ -1,6 +1,6 @@
 #pragma once
 
-#include "warpinfer/result.hpp"
+#include "warp/result.hpp"
 
 #include <bit>
 #include <cstddef>
@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 struct StringHash {
     using is_transparent = void;
@@ -270,4 +270,4 @@ class SafetensorsCheckpoint {
     StringMap<Ref> index_;
 };
 
-} // namespace warpinfer
+} // namespace warp

@@ -11,7 +11,7 @@
 #include <sstream>
 #include <unordered_set>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -642,4 +642,4 @@ CompareReport compare_tensors(std::span<const double> ref, std::span<const doubl
     return report;
 }
 
-} // namespace warpinfer
+} // namespace warp

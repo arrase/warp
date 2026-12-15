@@ -1,6 +1,6 @@
 #pragma once
 
-#include "warpinfer/warp_format.hpp"
+#include "warp/warp_format.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -9,7 +9,7 @@
 #include <string>
 #include <string_view>
 
-namespace warpinfer {
+namespace warp {
 
 struct ConvertOptions {
     std::filesystem::path input_dir;
@@ -50,4 +50,4 @@ struct ConvertCliParseResult {
 
 [[nodiscard]] Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options);
 
-} // namespace warpinfer
+} // namespace warp

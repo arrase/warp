@@ -1,6 +1,6 @@
-#include "warpinfer/cpu_topology.hpp"
+#include "warp/cpu_topology.hpp"
 
-#include "warpinfer/host_memory.hpp"
+#include "warp/host_memory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,7 +18,7 @@
 #include <thread>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 constexpr uint64_t kMinWorkingSetBytes = 64ULL * kMiB;
@@ -368,4 +368,4 @@ double measure_cpu_ddr_bw_gbs(std::span<const uint32_t> worker_cpu_ids, uint64_t
     return (static_cast<double>(measured_bytes) / median_s) / 1e9;
 }
 
-} // namespace warpinfer
+} // namespace warp

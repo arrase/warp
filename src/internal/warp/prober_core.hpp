@@ -1,6 +1,6 @@
 #pragma once
 
-#include "warpinfer.h"
+#include "warp.h"
 
 #include <cstdint>
 #include <functional>
@@ -10,7 +10,7 @@
 #include <string>
 #include <string_view>
 
-namespace warpinfer {
+namespace warp {
 
 inline constexpr uint64_t kDesktopVramFallbackBytes =
     (11ULL * 1024ULL * 1024ULL * 1024ULL) / 10ULL; // 1.1 GiB (1,181,116,006 B)
@@ -57,8 +57,8 @@ struct TierBudgetInput {
 };
 
 struct TierBudget {
-    wi_gpu_tier_t tier = WI_TIER_UNKNOWN;
-    wi_profile_t tier_default_profile = WI_PROFILE_HYBRID_ELASTIC;
+    warp_gpu_tier_t tier = WARP_TIER_UNKNOWN;
+    warp_profile_t tier_default_profile = WARP_PROFILE_HYBRID_ELASTIC;
     bool cpu_moe_capable = false;
     uint64_t vram_usable_bytes = 0;
     uint64_t va_scratch_bytes = 0;
@@ -74,9 +74,9 @@ struct TierBudget {
 
 struct TierBudgetOutcome {
     std::optional<TierBudget> budget;
-    wi_status_t status = WI_OK;
+    warp_status_t status = WARP_OK;
 
-    [[nodiscard]] bool ok() const noexcept { return status == WI_OK && budget.has_value(); }
+    [[nodiscard]] bool ok() const noexcept { return status == WARP_OK && budget.has_value(); }
 };
 
 struct ProbeCliOptions {
@@ -104,25 +104,26 @@ tensor_ceilings_from_bursts(const TensorBurstSample& sample) noexcept;
                                        std::optional<uint32_t> nvml_graphics_procs,
                                        uint64_t vram_total_bytes,
                                        uint64_t vram_free_bytes) noexcept;
-[[nodiscard]] ProberRoofline prober_roofline_from_result(const wi_prober_result_t& res) noexcept;
+[[nodiscard]] ProberRoofline prober_roofline_from_result(const warp_prober_result_t& res) noexcept;
 
-[[nodiscard]] wi_gpu_tier_t classify_gpu_tier(uint64_t vram_total_bytes) noexcept;
+[[nodiscard]] warp_gpu_tier_t classify_gpu_tier(uint64_t vram_total_bytes) noexcept;
 [[nodiscard]] TierBudgetOutcome compute_tier_budget(const TierBudgetInput& input) noexcept;
 [[nodiscard]] uint64_t compute_gddr7_bench_buffer_bytes(uint64_t l2_cache_bytes,
                                                         uint64_t vram_free_bytes) noexcept;
 
-[[nodiscard]] std::string_view wi_status_name(wi_status_t status) noexcept;
-[[nodiscard]] std::string_view wi_tier_name(wi_gpu_tier_t tier) noexcept;
-[[nodiscard]] std::string_view wi_profile_name(wi_profile_t profile) noexcept;
-[[nodiscard]] std::string_view wi_cpu_isa_name(wi_cpu_isa_t isa) noexcept;
+[[nodiscard]] std::string_view warp_status_name(warp_status_t status) noexcept;
+[[nodiscard]] std::string_view warp_tier_name(warp_gpu_tier_t tier) noexcept;
+[[nodiscard]] std::string_view warp_profile_name(warp_profile_t profile) noexcept;
+[[nodiscard]] std::string_view warp_cpu_isa_name(warp_cpu_isa_t isa) noexcept;
 
-using ProbeRunFn = std::function<wi_status_t(const wi_prober_options_t*, wi_prober_result_t*)>;
+using ProbeRunFn =
+    std::function<warp_status_t(const warp_prober_options_t*, warp_prober_result_t*)>;
 
 [[nodiscard]] ProbeCliParseResult parse_probe_cli_args(std::span<const std::string_view> args);
 [[nodiscard]] std::string_view probe_cli_usage() noexcept;
-[[nodiscard]] std::string format_probe_result_text(const wi_prober_result_t& res);
-[[nodiscard]] std::string probe_result_to_json(const wi_prober_result_t& res);
+[[nodiscard]] std::string format_probe_result_text(const warp_prober_result_t& res);
+[[nodiscard]] std::string probe_result_to_json(const warp_prober_result_t& res);
 [[nodiscard]] int run_probe_cli(std::span<const std::string_view> args, const ProbeRunFn& run_fn,
                                 std::ostream& out, std::ostream& err);
 
-} // namespace warpinfer
+} // namespace warp

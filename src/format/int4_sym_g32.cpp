@@ -1,4 +1,4 @@
-#include "warpinfer/warp_format.hpp"
+#include "warp/warp_format.hpp"
 
 #include "format_internal.hpp"
 
@@ -12,7 +12,7 @@
 #include <limits>
 #include <thread>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -431,4 +431,4 @@ Result<std::vector<float>> dequantize_int4_sym_g32(std::span<const uint8_t> code
     return dequantize_int4_sym_g32_rows(codes, scales, n, k, 0ULL, n);
 }
 
-} // namespace warpinfer
+} // namespace warp

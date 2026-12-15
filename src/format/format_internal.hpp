@@ -16,7 +16,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace warpinfer::detail {
+namespace warp::detail {
 
 inline constexpr uint64_t kMaxWarpTextSectionBytes = 64ULL * 1024ULL * 1024ULL;
 
@@ -178,4 +178,4 @@ class ScopedFd {
     return true;
 }
 
-} // namespace warpinfer::detail
+} // namespace warp::detail

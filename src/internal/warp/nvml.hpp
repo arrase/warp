@@ -5,7 +5,7 @@
 #include <optional>
 #include <string>
 
-namespace warpinfer {
+namespace warp {
 
 // HwSlowdown (0x08) | SwThermalSlowdown (0x20) | HwThermalSlowdown (0x40) | HwPowerBrakeSlowdown (0x80).
 // Explicitly excludes GpuIdle (0x01), ApplicationsClocksSetting (0x02), SwPowerCap (0x04),
@@ -132,4 +132,4 @@ class NvmlSession {
     return t;
 }
 
-} // namespace warpinfer
+} // namespace warp

@@ -1,9 +1,9 @@
 #include "bench.hpp"
 #include "bench_gpu_common.cuh"
-#include "warpinfer.h"
-#include "warpinfer/pinned_host_memory.hpp"
-#include "warpinfer/vmm.hpp"
-#include "warpinfer/vmm_arenas.hpp"
+#include "warp.h"
+#include "warp/pinned_host_memory.hpp"
+#include "warp/vmm.hpp"
+#include "warp/vmm_arenas.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 using bench_detail::BenchSampleWindow;
@@ -31,14 +31,14 @@ using bench_detail::ScopedCpuPin;
 constexpr uint64_t kVmmBenchMaxPages = 8ULL;
 constexpr auto kVmmWarmupMinDuration = std::chrono::milliseconds(100);
 
-std::string format_vmm_error(wi_status_t status, const std::string& detail) {
-    return detail.empty() ? std::string(wi_status_name(status)) : detail;
+std::string format_vmm_error(warp_status_t status, const std::string& detail) {
+    return detail.empty() ? std::string(warp_status_name(status)) : detail;
 }
 
-void vmm_check(wi_status_t status, const char* context) {
-    if (status != WI_OK) {
+void vmm_check(warp_status_t status, const char* context) {
+    if (status != WARP_OK) {
         throw std::runtime_error(std::string(context) +
-                                 " failed: " + std::string(wi_status_name(status)));
+                                 " failed: " + std::string(warp_status_name(status)));
     }
 }
 
@@ -127,9 +127,9 @@ class ScopedRawVmmSlot {
 
     void unmap() { vmm_check(raw_unmap(), "cuMemUnmap"); }
 
-    [[nodiscard]] wi_status_t raw_map_and_set_access() noexcept {
-        if (const wi_status_t map_st = ops_.mem_map(ops_.ctx, va_, kVmmPageBytes, 0U, phys_);
-            map_st != WI_OK) {
+    [[nodiscard]] warp_status_t raw_map_and_set_access() noexcept {
+        if (const warp_status_t map_st = ops_.mem_map(ops_.ctx, va_, kVmmPageBytes, 0U, phys_);
+            map_st != WARP_OK) {
             return map_st;
         }
         mapped_ = true;
@@ -137,9 +137,9 @@ class ScopedRawVmmSlot {
                                    VmmAccessProt::ReadWrite);
     }
 
-    [[nodiscard]] wi_status_t raw_unmap() noexcept {
-        const wi_status_t unmap_st = ops_.mem_unmap(ops_.ctx, va_, kVmmPageBytes);
-        if (unmap_st == WI_OK) {
+    [[nodiscard]] warp_status_t raw_unmap() noexcept {
+        const warp_status_t unmap_st = ops_.mem_unmap(ops_.ctx, va_, kVmmPageBytes);
+        if (unmap_st == WARP_OK) {
             mapped_ = false;
         }
         return unmap_st;
@@ -188,7 +188,7 @@ BenchCase run_vmm_unmap_case(const GpuBenchContext& ctx, const VmmDriverOps& ops
     samples.reserve(static_cast<size_t>(options.iters));
     for (int i = 0; i < options.iters; ++i) {
         const auto t0 = std::chrono::steady_clock::now();
-        const wi_status_t st = slot.raw_unmap();
+        const warp_status_t st = slot.raw_unmap();
         const auto t1 = std::chrono::steady_clock::now();
         vmm_check(st, "cuMemUnmap");
         samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
@@ -219,7 +219,7 @@ BenchCase run_vmm_map_set_access_case(const GpuBenchContext& ctx, const VmmDrive
     samples.reserve(static_cast<size_t>(options.iters));
     for (int i = 0; i < options.iters; ++i) {
         const auto t0 = std::chrono::steady_clock::now();
-        const wi_status_t st = slot.raw_map_and_set_access();
+        const warp_status_t st = slot.raw_map_and_set_access();
         const auto t1 = std::chrono::steady_clock::now();
         vmm_check(st, "cuMemMap+cuMemSetAccess");
         samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
@@ -264,7 +264,7 @@ BenchCase run_vmm_remap_case(const GpuBenchContext& ctx, PhysicalPageReservoir& 
     samples.reserve(static_cast<size_t>(options.iters));
     for (int i = 0; i < options.iters; ++i) {
         const auto t0 = std::chrono::steady_clock::now();
-        const wi_status_t st = arena.replace_page(0U);
+        const warp_status_t st = arena.replace_page(0U);
         const auto t1 = std::chrono::steady_clock::now();
         vmm_check(st, "VirtualArena::replace_page");
         samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
@@ -327,4 +327,4 @@ BenchResult run_vmm_bench(const VmmBenchOptions& options) {
     return result;
 }
 
-} // namespace warpinfer
+} // namespace warp

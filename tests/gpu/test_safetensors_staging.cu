@@ -1,6 +1,6 @@
 #include "warp_loader_test_helpers.cuh"
 
-#include "warpinfer/warp_loader.hpp"
+#include "warp/warp_loader.hpp"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 using loader_test::launch_copy_bytes;
@@ -338,4 +338,4 @@ TEST(WarpLoaderGpuTest, SafetensorsCudaStagingCoalesces500SmallVramTensors) {
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

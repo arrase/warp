@@ -1,6 +1,6 @@
 #pragma once
 
-#include "warpinfer/vmm_reservoir.hpp"
+#include "warp/vmm_reservoir.hpp"
 
 #include <array>
 #include <cstddef>
@@ -10,7 +10,7 @@
 #include <span>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 struct VirtualArenaConfig {
     uint64_t virtual_bytes = 0ULL; // Must be > 0 and multiple of 2 MiB (excludes trailing guards)
@@ -37,13 +37,13 @@ class VmmSlotTable {
     void prepare(size_t usable_pages, size_t total_pages, std::span<const size_t> internal_guards);
     void activate(VmmDevicePtr base_va) noexcept { base_va_ = base_va; }
 
-    [[nodiscard]] wi_status_t apply_map_locked(PhysicalPageReservoir& reservoir,
-                                               const VmmPageSet& pages,
-                                               std::span<const VmmPhysHandle> acquired) noexcept;
-    [[nodiscard]] wi_status_t unmap_locked(PhysicalPageReservoir& reservoir,
-                                           const VmmPageSet& pages) noexcept;
-    [[nodiscard]] wi_status_t replace_locked(PhysicalPageReservoir& reservoir, size_t page_idx,
-                                             VmmPhysHandle handle_b) noexcept;
+    [[nodiscard]] warp_status_t apply_map_locked(PhysicalPageReservoir& reservoir,
+                                                 const VmmPageSet& pages,
+                                                 std::span<const VmmPhysHandle> acquired) noexcept;
+    [[nodiscard]] warp_status_t unmap_locked(PhysicalPageReservoir& reservoir,
+                                             const VmmPageSet& pages) noexcept;
+    [[nodiscard]] warp_status_t replace_locked(PhysicalPageReservoir& reservoir, size_t page_idx,
+                                               VmmPhysHandle handle_b) noexcept;
     void unmap_all_locked(const VmmDriverOps& ops) noexcept;
     void release_all_handles(PhysicalPageReservoir& reservoir) noexcept;
 
@@ -53,7 +53,7 @@ class VmmSlotTable {
     [[nodiscard]] size_t usable_pages() const noexcept { return usable_pages_; }
     [[nodiscard]] size_t mapped_pages() const noexcept { return mapped_pages_; }
     [[nodiscard]] bool is_poisoned() const noexcept { return poisoned_; }
-    [[nodiscard]] wi_status_t poison_status() const noexcept { return poison_status_; }
+    [[nodiscard]] warp_status_t poison_status() const noexcept { return poison_status_; }
 
     [[nodiscard]] bool is_guard_page(size_t page_idx) const noexcept;
     [[nodiscard]] bool is_page_mapped(size_t page_idx) const noexcept;
@@ -74,22 +74,22 @@ class VmmSlotTable {
         bool is_guard = false;
     };
 
-    void mark_poisoned(wi_status_t err) noexcept;
-    [[nodiscard]] wi_status_t rollback_slot_to_zero_locked(const PhysicalPageReservoir& reservoir,
-                                                           size_t page_idx,
-                                                           wi_status_t original_err) noexcept;
-    [[nodiscard]] wi_status_t transition_slot_locked(const PhysicalPageReservoir& reservoir,
-                                                     size_t page_idx, VmmPhysHandle target_phys,
-                                                     VmmPhysHandle& out_prev_phys,
-                                                     wi_status_t poison_err = WI_OK) noexcept;
+    void mark_poisoned(warp_status_t err) noexcept;
+    [[nodiscard]] warp_status_t rollback_slot_to_zero_locked(const PhysicalPageReservoir& reservoir,
+                                                             size_t page_idx,
+                                                             warp_status_t original_err) noexcept;
+    [[nodiscard]] warp_status_t transition_slot_locked(const PhysicalPageReservoir& reservoir,
+                                                       size_t page_idx, VmmPhysHandle target_phys,
+                                                       VmmPhysHandle& out_prev_phys,
+                                                       warp_status_t poison_err = WARP_OK) noexcept;
     void rollback_mapped_prefix_locked(PhysicalPageReservoir& reservoir, const VmmPageSet& pages,
-                                       size_t mapped_count, wi_status_t original_err) noexcept;
+                                       size_t mapped_count, warp_status_t original_err) noexcept;
 
     VmmDevicePtr base_va_ = 0ULL;
     size_t usable_pages_ = 0U;
     size_t mapped_pages_ = 0U;
     bool poisoned_ = false;
-    wi_status_t poison_status_ = WI_OK;
+    warp_status_t poison_status_ = WARP_OK;
     std::vector<Slot> slots_;
 };
 
@@ -111,16 +111,16 @@ class VirtualArena {
                                                          StreamQuiescer& quiescer,
                                                          const VirtualArenaConfig& config);
 
-    [[nodiscard]] wi_status_t map_page(size_t page_idx);
-    [[nodiscard]] wi_status_t map_pages(std::span<const size_t> page_indices);
-    [[nodiscard]] wi_status_t map_range(size_t start_page, size_t page_count);
+    [[nodiscard]] warp_status_t map_page(size_t page_idx);
+    [[nodiscard]] warp_status_t map_pages(std::span<const size_t> page_indices);
+    [[nodiscard]] warp_status_t map_range(size_t start_page, size_t page_count);
 
-    [[nodiscard]] wi_status_t unmap_page(size_t page_idx);
-    [[nodiscard]] wi_status_t unmap_pages(std::span<const size_t> page_indices);
-    [[nodiscard]] wi_status_t unmap_range(size_t start_page, size_t page_count);
+    [[nodiscard]] warp_status_t unmap_page(size_t page_idx);
+    [[nodiscard]] warp_status_t unmap_pages(std::span<const size_t> page_indices);
+    [[nodiscard]] warp_status_t unmap_range(size_t start_page, size_t page_count);
 
     // Acquires handle B before releasing handle A (defeats LIFO reuse) and transitions RW_A -> RW_B.
-    [[nodiscard]] wi_status_t replace_page(size_t page_idx);
+    [[nodiscard]] warp_status_t replace_page(size_t page_idx);
 
     void reset() noexcept;
 
@@ -136,7 +136,7 @@ class VirtualArena {
     [[nodiscard]] size_t trailing_guard_pages() const noexcept { return trailing_guard_pages_; }
     [[nodiscard]] size_t mapped_pages() const noexcept { return slots_.mapped_pages(); }
     [[nodiscard]] bool is_poisoned() const noexcept { return slots_.is_poisoned(); }
-    [[nodiscard]] wi_status_t poison_status() const noexcept { return slots_.poison_status(); }
+    [[nodiscard]] warp_status_t poison_status() const noexcept { return slots_.poison_status(); }
 
     [[nodiscard]] bool is_guard_page(size_t page_idx) const noexcept;
     [[nodiscard]] bool is_page_mapped(size_t page_idx) const noexcept;
@@ -174,20 +174,20 @@ class KvArena {
 
     // Hot-path O(1) allocation / reference counting (release_block never unmaps or quiesces).
     [[nodiscard]] VmmOutcome<uint32_t> acquire_block();
-    [[nodiscard]] wi_status_t retain_block(uint32_t block_id) noexcept;
-    [[nodiscard]] wi_status_t release_block(uint32_t block_id) noexcept;
+    [[nodiscard]] warp_status_t retain_block(uint32_t block_id) noexcept;
+    [[nodiscard]] warp_status_t release_block(uint32_t block_id) noexcept;
 
     // Slow-path O(k) tail-first batched reclamation of live_blocks == 0 pages under one quiesce.
     [[nodiscard]] VmmOutcome<size_t>
     reclaim_empty_pages(size_t max_pages_to_reclaim = std::numeric_limits<size_t>::max());
 
     // Fixed-VA block-table H2D upload helper for CUDA Graphs (validates live IDs + guard sentinel).
-    [[nodiscard]] wi_status_t
+    [[nodiscard]] warp_status_t
     upload_block_table_async(VmmDevicePtr fixed_dst_va, size_t dst_capacity_entries,
                              std::span<const uint32_t> block_ids,
                              VmmStreamHandle stream = nullptr) const noexcept;
 
-    [[nodiscard]] wi_status_t replace_mapped_page(size_t page_idx);
+    [[nodiscard]] warp_status_t replace_mapped_page(size_t page_idx);
     void set_max_pages(size_t max_pages) noexcept;
     void reset() noexcept;
 
@@ -292,12 +292,12 @@ class ScratchArena {
 
     [[nodiscard]] VmmOutcome<ScratchSlice> alloc(uint64_t bytes, uint64_t align = 256ULL);
     [[nodiscard]] ScratchMark mark();
-    [[nodiscard]] wi_status_t reset(ScratchMark mark) noexcept;
+    [[nodiscard]] warp_status_t reset(ScratchMark mark) noexcept;
     void reset_all() noexcept;
 
-    [[nodiscard]] wi_status_t map_encoder_range(size_t rel_start_page, size_t page_count);
-    [[nodiscard]] wi_status_t unmap_encoder_range(size_t rel_start_page, size_t page_count);
-    [[nodiscard]] wi_status_t replace_slab_page(size_t slab_page_idx);
+    [[nodiscard]] warp_status_t map_encoder_range(size_t rel_start_page, size_t page_count);
+    [[nodiscard]] warp_status_t unmap_encoder_range(size_t rel_start_page, size_t page_count);
+    [[nodiscard]] warp_status_t replace_slab_page(size_t slab_page_idx);
     void reset_arena() noexcept;
 
     [[nodiscard]] bool valid() const noexcept { return arena_.valid(); }
@@ -326,7 +326,7 @@ class ScratchArena {
     [[nodiscard]] const VirtualArena& virtual_arena() const noexcept { return arena_; }
 
   private:
-    [[nodiscard]] wi_status_t check_slab_ready() const noexcept;
+    [[nodiscard]] warp_status_t check_slab_ready() const noexcept;
 
     VirtualArena arena_;
     size_t slab_pages_ = 0U;
@@ -336,8 +336,8 @@ class ScratchArena {
     uint64_t cursor_ = 0ULL;
     uint64_t peak_used_bytes_ = 0ULL;
     uint64_t next_mark_token_ = 1ULL;
-    wi_status_t slab_fault_status_ = WI_OK;
+    warp_status_t slab_fault_status_ = WARP_OK;
     std::vector<ScratchMark> active_marks_;
 };
 
-} // namespace warpinfer
+} // namespace warp

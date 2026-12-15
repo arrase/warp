@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace warpinfer {
+namespace warp {
 
 class L2Flush {
   public:
@@ -30,4 +30,4 @@ class L2Flush {
     int fill_value_ = 0;
 };
 
-} // namespace warpinfer
+} // namespace warp

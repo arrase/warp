@@ -1,7 +1,7 @@
-#include "warpinfer/hash.hpp"
-#include "warpinfer/safetensors.hpp"
-#include "warpinfer/warp_format.hpp"
-#include "warpinfer/warp_verify.hpp"
+#include "warp/hash.hpp"
+#include "warp/safetensors.hpp"
+#include "warp/warp_format.hpp"
+#include "warp/warp_verify.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,7 +25,7 @@
 #include <unistd.h>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 struct ScopedTempDir {
@@ -35,7 +35,7 @@ struct ScopedTempDir {
         static std::atomic<uint64_t> counter{0};
         const uint64_t id = counter.fetch_add(1U, std::memory_order_relaxed);
         path = base_dir /
-               ("warpinfer_test_format_" + std::to_string(::getpid()) + "_" + std::to_string(id));
+               ("warp_test_format_" + std::to_string(::getpid()) + "_" + std::to_string(id));
         std::filesystem::create_directories(path);
     }
 
@@ -1293,4 +1293,4 @@ TEST(WarpFormatTest, WarpWriterEdgeCasesMovePreallocateAndPathContainment) {
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

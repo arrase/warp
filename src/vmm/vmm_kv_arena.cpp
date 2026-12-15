@@ -1,5 +1,5 @@
 #include "vmm_internal.hpp"
-#include "warpinfer/vmm_arenas.hpp"
+#include "warp/vmm_arenas.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -185,7 +185,8 @@ VmmOutcome<KvArena> KvArena::create(PhysicalPageReservoir& reservoir, StreamQuie
                                     const KvArenaConfig& config) {
     const auto geom = resolve_kv_sub_block_geometry(config.sub_block_bytes);
     if (!geom.has_value() || !detail::is_vmm_page_aligned_nonzero(config.va_capacity_bytes)) {
-        return VmmOutcome<KvArena>::failure(WI_ERR_INVALID_ARG, "invalid KvArenaConfig parameters");
+        return VmmOutcome<KvArena>::failure(WARP_ERR_INVALID_ARG,
+                                            "invalid KvArenaConfig parameters");
     }
 
     const uint64_t num_pages_u64 = config.va_capacity_bytes / kVmmPageBytes;
@@ -193,7 +194,7 @@ VmmOutcome<KvArena> KvArena::create(PhysicalPageReservoir& reservoir, StreamQuie
     if (!checked_mul_u64(num_pages_u64, static_cast<uint64_t>(geom->blocks_per_page),
                          total_blocks_u64) ||
         total_blocks_u64 >= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-        return VmmOutcome<KvArena>::failure(WI_ERR_INVALID_ARG,
+        return VmmOutcome<KvArena>::failure(WARP_ERR_INVALID_ARG,
                                             "KvArena block count exceeds uint32_t addressability");
     }
 
@@ -252,7 +253,7 @@ uint32_t KvArena::allocate_from_page_unchecked(size_t page_idx) noexcept {
 
 VmmOutcome<uint32_t> KvArena::acquire_block() {
     if (!valid()) {
-        return VmmOutcome<uint32_t>::failure(WI_ERR_INVALID_ARG, "KvArena is not initialized");
+        return VmmOutcome<uint32_t>::failure(WARP_ERR_INVALID_ARG, "KvArena is not initialized");
     }
     if (arena_.is_poisoned()) {
         return VmmOutcome<uint32_t>::failure(arena_.poison_status(), "KvArena is poisoned");
@@ -265,15 +266,16 @@ VmmOutcome<uint32_t> KvArena::acquire_block() {
 
     // Slow grow path: map lowest-index unmapped page under cap.
     if (arena_.mapped_pages() >= max_pages_) {
-        return VmmOutcome<uint32_t>::failure(WI_REFUSED_CAPACITY, "KvArena max_pages cap reached");
+        return VmmOutcome<uint32_t>::failure(WARP_REFUSED_CAPACITY,
+                                             "KvArena max_pages cap reached");
     }
     const auto next_page = unmapped_pages_.find_first_set();
     if (!next_page.has_value()) {
-        return VmmOutcome<uint32_t>::failure(WI_REFUSED_CAPACITY,
+        return VmmOutcome<uint32_t>::failure(WARP_REFUSED_CAPACITY,
                                              "KvArena virtual capacity exhausted");
     }
 
-    if (const wi_status_t st = arena_.map_page(*next_page); st != WI_OK) {
+    if (const warp_status_t st = arena_.map_page(*next_page); st != WARP_OK) {
         return VmmOutcome<uint32_t>::failure(st, "KvArena failed to map physical page");
     }
 
@@ -283,31 +285,31 @@ VmmOutcome<uint32_t> KvArena::acquire_block() {
     return VmmOutcome<uint32_t>::success(allocate_from_page_unchecked(*next_page));
 }
 
-wi_status_t KvArena::retain_block(uint32_t block_id) noexcept {
-    if (const wi_status_t ready = detail::check_arena_ready(arena_); ready != WI_OK) {
+warp_status_t KvArena::retain_block(uint32_t block_id) noexcept {
+    if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return ready;
     }
     if (block_id >= total_blocks_ || ref_counts_[block_id] == 0U ||
         !pages_[block_id >> blocks_per_page_shift_].mapped) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     if (ref_counts_[block_id] == std::numeric_limits<uint32_t>::max()) {
-        return WI_REFUSED_CAPACITY;
+        return WARP_REFUSED_CAPACITY;
     }
     ++ref_counts_[block_id];
-    return WI_OK;
+    return WARP_OK;
 }
 
-wi_status_t KvArena::release_block(uint32_t block_id) noexcept {
-    if (const wi_status_t ready = detail::check_arena_ready(arena_); ready != WI_OK) {
+warp_status_t KvArena::release_block(uint32_t block_id) noexcept {
+    if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return ready;
     }
     if (block_id >= total_blocks_ || ref_counts_[block_id] == 0U) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     --ref_counts_[block_id];
     if (ref_counts_[block_id] > 0U) {
-        return WI_OK;
+        return WARP_OK;
     }
 
     const auto page_idx = static_cast<size_t>(block_id >> blocks_per_page_shift_);
@@ -328,12 +330,12 @@ wi_status_t KvArena::release_block(uint32_t block_id) noexcept {
     } else if (meta.live_blocks == 0U) {
         unmapped_pages_.set(page_idx);
     }
-    return WI_OK;
+    return WARP_OK;
 }
 
 VmmOutcome<size_t> KvArena::reclaim_empty_pages(size_t max_pages_to_reclaim) {
     if (!valid()) {
-        return VmmOutcome<size_t>::failure(WI_ERR_INVALID_ARG, "KvArena is not initialized");
+        return VmmOutcome<size_t>::failure(WARP_ERR_INVALID_ARG, "KvArena is not initialized");
     }
     if (arena_.is_poisoned()) {
         return VmmOutcome<size_t>::failure(arena_.poison_status(), "KvArena is poisoned");
@@ -357,7 +359,7 @@ VmmOutcome<size_t> KvArena::reclaim_empty_pages(size_t max_pages_to_reclaim) {
         to_reclaim.push_back(*next);
     }
 
-    const wi_status_t st = arena_.unmap_pages(to_reclaim);
+    const warp_status_t st = arena_.unmap_pages(to_reclaim);
     for (const size_t page_idx : to_reclaim) {
         if (!arena_.is_page_mapped(page_idx)) {
             pages_[page_idx].mapped = false;
@@ -366,28 +368,28 @@ VmmOutcome<size_t> KvArena::reclaim_empty_pages(size_t max_pages_to_reclaim) {
             unmapped_pages_.set(page_idx);
         }
     }
-    if (st != WI_OK) {
+    if (st != WARP_OK) {
         return VmmOutcome<size_t>::failure(st, "KvArena failed to reclaim empty pages");
     }
     return VmmOutcome<size_t>::success(to_reclaim.size());
 }
 
-wi_status_t KvArena::upload_block_table_async(VmmDevicePtr fixed_dst_va,
-                                              size_t dst_capacity_entries,
-                                              std::span<const uint32_t> block_ids,
-                                              VmmStreamHandle stream) const noexcept {
-    if (const wi_status_t ready = detail::check_arena_ready(arena_); ready != WI_OK) {
+warp_status_t KvArena::upload_block_table_async(VmmDevicePtr fixed_dst_va,
+                                                size_t dst_capacity_entries,
+                                                std::span<const uint32_t> block_ids,
+                                                VmmStreamHandle stream) const noexcept {
+    if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return ready;
     }
     if (fixed_dst_va == 0ULL || block_ids.size() > dst_capacity_entries) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     uint64_t copy_bytes = 0ULL;
     if (uint64_t dst_end = 0ULL;
         !checked_mul_u64(static_cast<uint64_t>(block_ids.size()),
                          static_cast<uint64_t>(sizeof(uint32_t)), copy_bytes) ||
         !checked_add_u64(fixed_dst_va, copy_bytes, dst_end)) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
     for (const uint32_t id : block_ids) {
         if (id == guard_block_id()) {
@@ -395,11 +397,11 @@ wi_status_t KvArena::upload_block_table_async(VmmDevicePtr fixed_dst_va,
         }
         if (id >= total_blocks_ || ref_counts_[id] == 0U ||
             !pages_[id >> blocks_per_page_shift_].mapped) {
-            return WI_ERR_INVALID_ARG;
+            return WARP_ERR_INVALID_ARG;
         }
     }
     if (block_ids.empty()) {
-        return WI_OK;
+        return WARP_OK;
     }
 
     const VmmDriverOps& ops = reservoir_->ops();
@@ -407,15 +409,15 @@ wi_status_t KvArena::upload_block_table_async(VmmDevicePtr fixed_dst_va,
                                     static_cast<size_t>(copy_bytes), stream);
 }
 
-wi_status_t KvArena::replace_mapped_page(size_t page_idx) {
-    if (const wi_status_t ready = detail::check_arena_ready(arena_); ready != WI_OK) {
+warp_status_t KvArena::replace_mapped_page(size_t page_idx) {
+    if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return ready;
     }
     if (page_idx >= pages_.size() || !pages_[page_idx].mapped) {
-        return WI_ERR_INVALID_ARG;
+        return WARP_ERR_INVALID_ARG;
     }
-    const wi_status_t st = arena_.replace_page(page_idx);
-    if (st != WI_OK && !arena_.is_page_mapped(page_idx)) {
+    const warp_status_t st = arena_.replace_page(page_idx);
+    if (st != WARP_OK && !arena_.is_page_mapped(page_idx)) {
         pages_[page_idx].mapped = false;
         mapped_with_free_.clear(page_idx);
         empty_mapped_pages_.clear(page_idx);
@@ -464,7 +466,7 @@ VmmOutcome<VmmDevicePtr> KvArena::block_va(uint32_t block_id) const noexcept {
     if (!valid() || block_id > guard_block_id()) {
         return VmmOutcome<VmmDevicePtr>{
             .value = std::nullopt,
-            .status = WI_ERR_INVALID_ARG,
+            .status = WARP_ERR_INVALID_ARG,
             .error = {},
         };
     }
@@ -472,9 +474,9 @@ VmmOutcome<VmmDevicePtr> KvArena::block_va(uint32_t block_id) const noexcept {
         static_cast<uint64_t>(block_id) * static_cast<uint64_t>(sub_block_bytes_);
     return VmmOutcome<VmmDevicePtr>{
         .value = base_va() + byte_offset,
-        .status = WI_OK,
+        .status = WARP_OK,
         .error = {},
     };
 }
 
-} // namespace warpinfer
+} // namespace warp

@@ -1,4 +1,4 @@
-#include "warpinfer/warp_loader.hpp"
+#include "warp/warp_loader.hpp"
 
 #include "loader_internal.hpp"
 
@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -555,4 +555,4 @@ Result<CudaDeviceArena> CudaDeviceArena::allocate(size_t bytes) {
     return Result<CudaDeviceArena>::success(std::move(arena));
 }
 
-} // namespace warpinfer
+} // namespace warp

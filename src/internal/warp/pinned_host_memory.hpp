@@ -1,8 +1,8 @@
 #pragma once
 
-#include "warpinfer.h"
-#include "warpinfer/host_memory.hpp"
-#include "warpinfer/result.hpp"
+#include "warp.h"
+#include "warp/host_memory.hpp"
+#include "warp/result.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 enum class HostRegisterMode : uint8_t {
     Portable,       // cudaHostRegisterPortable (DMA-only host arena)
@@ -70,10 +70,10 @@ class PinnedHostMemory {
 
     struct ReserveOutcome {
         std::optional<CudaPinned> block;
-        wi_status_t status = WI_OK;
+        warp_status_t status = WARP_OK;
         std::string error;
 
-        [[nodiscard]] bool ok() const noexcept { return status == WI_OK && block.has_value(); }
+        [[nodiscard]] bool ok() const noexcept { return status == WARP_OK && block.has_value(); }
     };
 
     explicit PinnedHostMemory(uint64_t host_pinned_budget_bytes,
@@ -119,4 +119,4 @@ class PinnedHostMemory {
     HostPinnedBudgetTracker tracker_;
 };
 
-} // namespace warpinfer
+} // namespace warp

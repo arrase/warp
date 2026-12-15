@@ -1,4 +1,4 @@
-#include "warpinfer/hash.hpp"
+#include "warp/hash.hpp"
 
 #include "format_internal.hpp"
 
@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -215,4 +215,4 @@ Result<std::string> sha256_file(const std::filesystem::path& path) {
         bytes_to_hex(std::as_bytes(std::span<const uint8_t>(*digest.value))));
 }
 
-} // namespace warpinfer
+} // namespace warp

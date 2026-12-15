@@ -1,6 +1,6 @@
 #include "golden.hpp"
-#include "warpinfer/hash.hpp"
-#include "warpinfer/safetensors.hpp"
+#include "warp/hash.hpp"
+#include "warp/safetensors.hpp"
 
 #include <array>
 #include <atomic>
@@ -22,7 +22,7 @@
 
 namespace {
 
-using namespace warpinfer;
+using namespace warp;
 
 struct ScopedTempDir {
     std::filesystem::path path;
@@ -31,7 +31,7 @@ struct ScopedTempDir {
         static std::atomic<uint64_t> counter{0};
         const uint64_t id = counter.fetch_add(1, std::memory_order_relaxed);
         path = std::filesystem::temp_directory_path() /
-               ("warpinfer_test_golden_" + std::to_string(::getpid()) + "_" + std::to_string(id));
+               ("warp_test_golden_" + std::to_string(::getpid()) + "_" + std::to_string(id));
         std::filesystem::create_directories(path);
     }
 
@@ -45,7 +45,7 @@ struct ScopedTempDir {
 };
 
 std::filesystem::path fixture_dir() {
-    return std::filesystem::path(WARPINFER_SOURCE_DIR) / "tests" / "fixtures" / "golden_synthetic";
+    return std::filesystem::path(WARP_SOURCE_DIR) / "tests" / "fixtures" / "golden_synthetic";
 }
 
 void copy_fixture_to(const std::filesystem::path& dst) {
@@ -227,7 +227,7 @@ TEST(GoldenPackageTest, LoadSyntheticFixtureAndVerifyAllDtypes) {
     ASSERT_TRUE(pkg_res.ok()) << pkg_res.error;
     const GoldenPackage& pkg = *pkg_res.value;
 
-    EXPECT_EQ(pkg.repo_id(), "warpinfer/synthetic-layer");
+    EXPECT_EQ(pkg.repo_id(), "warp/synthetic-layer");
     EXPECT_EQ(pkg.revision(), "v0.0-s1");
     EXPECT_EQ(pkg.files_sha256().size(), 1U);
     EXPECT_EQ(pkg.tensors().size(), 6U);

@@ -10,7 +10,7 @@
 #include <string>
 #include <utility>
 
-namespace warpinfer {
+namespace warp {
 
 L2Flush::L2Flush() noexcept = default;
 
@@ -83,4 +83,4 @@ bool L2Flush::valid() const noexcept {
     return buffer_ != nullptr && bytes_ > 0U;
 }
 
-} // namespace warpinfer
+} // namespace warp

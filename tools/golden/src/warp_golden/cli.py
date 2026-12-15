@@ -20,7 +20,7 @@ from warp_golden.package import (
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="warp-golden",
-        description="Generate and verify WarpInfer golden reference packages.",
+        description="Generate and verify Warp golden reference packages.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -28,12 +28,12 @@ def _build_parser() -> argparse.ArgumentParser:
     gen.add_argument(
         "--output",
         default="",
-        help="Output package directory (falls back to WARPINFER_GOLDEN_DIR).",
+        help="Output package directory (falls back to WARP_GOLDEN_DIR).",
     )
     gen.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
     gen.add_argument(
         "--repo-id",
-        default="warpinfer/synthetic-layer",
+        default="warp/synthetic-layer",
         help="Repository identifier recorded in manifest.json.",
     )
     gen.add_argument(
@@ -55,7 +55,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ext.add_argument(
         "--output",
         default="",
-        help="Output package directory (falls back to WARPINFER_GOLDEN_DIR).",
+        help="Output package directory (falls back to WARP_GOLDEN_DIR).",
     )
     ext.add_argument(
         "--repo-id",
@@ -86,9 +86,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _resolve_output_dir(output_arg: str) -> Path:
-    output_raw = output_arg or os.environ.get("WARPINFER_GOLDEN_DIR", "")
+    output_raw = output_arg or os.environ.get("WARP_GOLDEN_DIR", "")
     if not output_raw:
-        raise GoldenError("--output is required when WARPINFER_GOLDEN_DIR is not set")
+        raise GoldenError("--output is required when WARP_GOLDEN_DIR is not set")
     return Path(output_raw)
 
 

@@ -1,9 +1,9 @@
 #include "bench.hpp"
 #include "bench_gpu_common.cuh"
-#include "warpinfer.h"
-#include "warpinfer/pinned_host_memory.hpp"
-#include "warpinfer/warp_format.hpp"
-#include "warpinfer/warp_loader.hpp"
+#include "warp.h"
+#include "warp/pinned_host_memory.hpp"
+#include "warp/warp_format.hpp"
+#include "warp/warp_loader.hpp"
 
 #include <cuda_runtime.h>
 #include <unistd.h>
@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -534,21 +534,21 @@ BenchResult run_prober_bench(const ProberBenchOptions& options) {
     PinnedHostMemory::global().reset_peak();
     BenchSampleWindow window(ctx);
 
-    const wi_prober_options_t probe_opts{
-        static_cast<uint32_t>(sizeof(wi_prober_options_t)),
+    const warp_prober_options_t probe_opts{
+        static_cast<uint32_t>(sizeof(warp_prober_options_t)),
         static_cast<int32_t>(options.device_index),
         0ULL,
-        WI_PROBER_FLAG_NONE,
+        WARP_PROBER_FLAG_NONE,
         0U,
     };
-    wi_prober_result_t probe_res{};
+    warp_prober_result_t probe_res{};
 
     for (int i = 0; i < options.warmup; ++i) {
-        probe_res.struct_size = static_cast<uint32_t>(sizeof(wi_prober_result_t));
-        const wi_status_t status = wi_prober_run(&probe_opts, &probe_res);
-        if (status != WI_OK) {
-            throw std::runtime_error(std::string("wi_prober_run warmup failed: ") +
-                                     std::string(wi_status_name(status)));
+        probe_res.struct_size = static_cast<uint32_t>(sizeof(warp_prober_result_t));
+        const warp_status_t status = warp_prober_run(&probe_opts, &probe_res);
+        if (status != WARP_OK) {
+            throw std::runtime_error(std::string("warp_prober_run warmup failed: ") +
+                                     std::string(warp_status_name(status)));
         }
     }
 
@@ -557,13 +557,13 @@ BenchResult run_prober_bench(const ProberBenchOptions& options) {
     std::vector<double> samples;
     samples.reserve(static_cast<size_t>(options.iters));
     for (int i = 0; i < options.iters; ++i) {
-        probe_res.struct_size = static_cast<uint32_t>(sizeof(wi_prober_result_t));
+        probe_res.struct_size = static_cast<uint32_t>(sizeof(warp_prober_result_t));
         const auto t0 = std::chrono::steady_clock::now();
-        const wi_status_t status = wi_prober_run(&probe_opts, &probe_res);
+        const warp_status_t status = warp_prober_run(&probe_opts, &probe_res);
         const auto t1 = std::chrono::steady_clock::now();
-        if (status != WI_OK) {
-            throw std::runtime_error(std::string("wi_prober_run failed: ") +
-                                     std::string(wi_status_name(status)));
+        if (status != WARP_OK) {
+            throw std::runtime_error(std::string("warp_prober_run failed: ") +
+                                     std::string(warp_status_name(status)));
         }
         samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
         if (i == 0 || (i + 1) == options.iters) {
@@ -594,4 +594,4 @@ BenchResult run_prober_bench(const ProberBenchOptions& options) {
     return result;
 }
 
-} // namespace warpinfer
+} // namespace warp

@@ -1,7 +1,7 @@
 #include "prober_test_helpers.hpp"
 
-#include "warpinfer/cpu_topology.hpp"
-#include "warpinfer/host_memory.hpp"
+#include "warp/cpu_topology.hpp"
+#include "warp/host_memory.hpp"
 
 #include <gtest/gtest.h>
 
@@ -17,7 +17,7 @@
 #include <string_view>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 using prober_test::ScopedTempDir;
@@ -301,4 +301,4 @@ TEST(CpuTopologyLiveAndDdrBenchTest, LiveProbeWorkingSetAndFastSse2DdrBench) {
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

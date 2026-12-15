@@ -1,4 +1,4 @@
-#include "warpinfer/warp_verify.hpp"
+#include "warp/warp_verify.hpp"
 
 #include "format_internal.hpp"
 #include "json_parse.hpp"
@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 namespace {
 
@@ -740,4 +740,4 @@ std::string verify_report_to_text(const VerifyReport& report) {
     return oss.str();
 }
 
-} // namespace warpinfer
+} // namespace warp

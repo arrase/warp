@@ -1,6 +1,6 @@
 #include "vmm_test_helpers.cuh"
-#include "warpinfer/vmm.hpp"
-#include "warpinfer/vmm_arenas.hpp"
+#include "warp/vmm.hpp"
+#include "warp/vmm_arenas.hpp"
 
 #include <cuda_runtime.h>
 
@@ -11,18 +11,18 @@
 
 namespace {
 
-using warpinfer::PhysicalPageReservoir;
-using warpinfer::PhysicalPageReservoirConfig;
-using warpinfer::StreamQuiescer;
-using warpinfer::VirtualArena;
-using warpinfer::VirtualArenaConfig;
-using warpinfer::VmmAccessProt;
-using warpinfer::VmmDevicePtr;
-using warpinfer::VmmDriverOps;
-using warpinfer::vmm_test::device_ptr_cast;
-using warpinfer::vmm_test::ScopedCudaStream;
-using warpinfer::vmm_test::ScopedDeviceBuffer;
-using warpinfer::vmm_test::ScopedStreamRegistration;
+using warp::PhysicalPageReservoir;
+using warp::PhysicalPageReservoirConfig;
+using warp::StreamQuiescer;
+using warp::VirtualArena;
+using warp::VirtualArenaConfig;
+using warp::VmmAccessProt;
+using warp::VmmDevicePtr;
+using warp::VmmDriverOps;
+using warp::vmm_test::device_ptr_cast;
+using warp::vmm_test::ScopedCudaStream;
+using warp::vmm_test::ScopedDeviceBuffer;
+using warp::vmm_test::ScopedStreamRegistration;
 
 __global__ void read_zero_page_byte_kernel(const uint8_t* src, uint8_t* dst) {
     if (blockIdx.x == 0U && threadIdx.x == 0U) {
@@ -39,7 +39,7 @@ __global__ void write_zero_page_byte_kernel(uint8_t* dst) {
 } // namespace
 
 int main() {
-    const auto ops_out = warpinfer::make_cuda_vmm_driver_ops(0);
+    const auto ops_out = warp::make_cuda_vmm_driver_ops(0);
     if (!ops_out.ok()) {
         std::fprintf(stderr, "vmm_prot_read_fault: make_cuda_vmm_driver_ops failed: %s\n",
                      ops_out.error.c_str());
@@ -67,14 +67,14 @@ int main() {
 
     StreamQuiescer quiescer(ops);
     ScopedStreamRegistration stream_reg(quiescer, stream.handle());
-    if (const wi_status_t st = stream_reg.register_now(); st != WI_OK) {
+    if (const warp_status_t st = stream_reg.register_now(); st != WARP_OK) {
         std::fprintf(stderr, "vmm_prot_read_fault: register_stream failed (%d)\n",
                      static_cast<int>(st));
         return 1;
     }
 
     VirtualArenaConfig arena_cfg{};
-    arena_cfg.virtual_bytes = warpinfer::kVmmPageBytes;
+    arena_cfg.virtual_bytes = warp::kVmmPageBytes;
     arena_cfg.trailing_guard_pages = 1U;
     auto arena_out = VirtualArena::create(*reservoir, quiescer, arena_cfg);
     if (!arena_out.ok()) {
@@ -86,8 +86,9 @@ int main() {
 
     const VmmDevicePtr guard_va = arena.page_va(1U);
     VmmAccessProt guard_prot = VmmAccessProt::None;
-    if (const wi_status_t st = ops.mem_get_access(ops.ctx, ops.device_index, guard_va, &guard_prot);
-        st != WI_OK || guard_prot != VmmAccessProt::Read) {
+    if (const warp_status_t st =
+            ops.mem_get_access(ops.ctx, ops.device_index, guard_va, &guard_prot);
+        st != WARP_OK || guard_prot != VmmAccessProt::Read) {
         std::fprintf(stderr,
                      "vmm_prot_read_fault: expected PROT_READ on guard page (status=%d prot=%u)\n",
                      static_cast<int>(st), static_cast<unsigned>(guard_prot));

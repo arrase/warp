@@ -1,6 +1,6 @@
 #include "fake_vmm_driver.hpp"
-#include "warpinfer.h"
-#include "warpinfer/vmm_arenas.hpp"
+#include "warp.h"
+#include "warp/vmm_arenas.hpp"
 
 #include <gtest/gtest.h>
 
@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 using vmm_test::create_reservoir_or_fail;
@@ -43,7 +43,7 @@ TEST_P(KvArenaParamTest, AntiPinningPackingHotPathSeparationAndRefCount) {
 
     FakeVmmDriver driver;
     StreamQuiescer quiescer(driver.make_ops());
-    ASSERT_EQ(quiescer.register_stream(make_stream(0x10U)), WI_OK);
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x10U)), WARP_OK);
     {
         auto res = create_reservoir_or_fail(driver, 16ULL);
         ASSERT_NE(res, nullptr);
@@ -91,11 +91,11 @@ TEST_P(KvArenaParamTest, AntiPinningPackingHotPathSeparationAndRefCount) {
         // Prefix Cache ref_count transitions on block 0.
         const uint32_t b0 = allocated[0];
         EXPECT_EQ(kv.ref_count(b0), 1U);
-        EXPECT_EQ(kv.retain_block(b0), WI_OK);
-        EXPECT_EQ(kv.retain_block(b0), WI_OK);
+        EXPECT_EQ(kv.retain_block(b0), WARP_OK);
+        EXPECT_EQ(kv.retain_block(b0), WARP_OK);
         EXPECT_EQ(kv.ref_count(b0), 3U);
-        EXPECT_EQ(kv.release_block(b0), WI_OK);
-        EXPECT_EQ(kv.release_block(b0), WI_OK);
+        EXPECT_EQ(kv.release_block(b0), WARP_OK);
+        EXPECT_EQ(kv.release_block(b0), WARP_OK);
         EXPECT_EQ(kv.ref_count(b0), 1U);
 
         // Free 2 blocks in page 0 (slot 5 and slot B-1), 1 in page 1, and the sole block in page 2.
@@ -103,18 +103,18 @@ TEST_P(KvArenaParamTest, AntiPinningPackingHotPathSeparationAndRefCount) {
         const uint32_t p0_slot_b = allocated[expected_bpp - 1U];
         const uint32_t p1_slot = allocated[expected_bpp + 3U];
         const uint32_t p2_slot = allocated[2U * expected_bpp];
-        ASSERT_EQ(kv.release_block(p0_slot_a), WI_OK);
-        ASSERT_EQ(kv.release_block(p0_slot_b), WI_OK);
-        ASSERT_EQ(kv.release_block(p1_slot), WI_OK);
-        ASSERT_EQ(kv.release_block(p2_slot), WI_OK);
+        ASSERT_EQ(kv.release_block(p0_slot_a), WARP_OK);
+        ASSERT_EQ(kv.release_block(p0_slot_b), WARP_OK);
+        ASSERT_EQ(kv.release_block(p1_slot), WARP_OK);
+        ASSERT_EQ(kv.release_block(p2_slot), WARP_OK);
         EXPECT_EQ(kv.page_live_blocks(2U), 0U);
 
-        // Double-free, retain-on-freed, guard_block_id, and OOB must fail with WI_ERR_INVALID_ARG.
-        EXPECT_EQ(kv.release_block(p2_slot), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(kv.retain_block(p2_slot), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(kv.release_block(kv.guard_block_id()), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(kv.retain_block(kv.guard_block_id()), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(kv.release_block(std::numeric_limits<uint32_t>::max()), WI_ERR_INVALID_ARG);
+        // Double-free, retain-on-freed, guard_block_id, and OOB must fail with WARP_ERR_INVALID_ARG.
+        EXPECT_EQ(kv.release_block(p2_slot), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(kv.retain_block(p2_slot), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(kv.release_block(kv.guard_block_id()), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(kv.retain_block(kv.guard_block_id()), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(kv.release_block(std::numeric_limits<uint32_t>::max()), WARP_ERR_INVALID_ARG);
         EXPECT_EQ(kv.ref_count(kv.guard_block_id()), 0U);
         EXPECT_EQ(kv.page_live_blocks(kv.total_virtual_pages()), 0U);
         EXPECT_EQ(kv.page_occupancy_mask(kv.total_virtual_pages()),
@@ -156,7 +156,7 @@ TEST_P(KvArenaParamTest, TailFirstBatchedReclaimFaultSyncUploadMaxPagesAndReplac
 
     FakeVmmDriver driver;
     StreamQuiescer quiescer(driver.make_ops());
-    ASSERT_EQ(quiescer.register_stream(make_stream(0x20U)), WI_OK);
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x20U)), WARP_OK);
     {
         auto res = create_reservoir_or_fail(driver, 16ULL);
         ASSERT_NE(res, nullptr);
@@ -179,7 +179,7 @@ TEST_P(KvArenaParamTest, TailFirstBatchedReclaimFaultSyncUploadMaxPagesAndReplac
         }
         const auto over_cap = kv.acquire_block();
         EXPECT_FALSE(over_cap.ok());
-        EXPECT_EQ(over_cap.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(over_cap.status, WARP_REFUSED_CAPACITY);
 
         // Raise max_pages to 4 and map pages 2 & 3.
         kv.set_max_pages(4U);
@@ -197,7 +197,7 @@ TEST_P(KvArenaParamTest, TailFirstBatchedReclaimFaultSyncUploadMaxPagesAndReplac
         const std::array<uint32_t, 4U> table = {blocks[0], blocks[bpp], blocks[0],
                                                 kv.guard_block_id()};
         const uint64_t h2d_before = driver.memcpy_h2d_calls();
-        ASSERT_EQ(kv.upload_block_table_async(dst_va, 4U, table, copy_stream), WI_OK);
+        ASSERT_EQ(kv.upload_block_table_async(dst_va, 4U, table, copy_stream), WARP_OK);
         EXPECT_EQ(driver.memcpy_h2d_calls(), h2d_before + 1ULL);
         EXPECT_EQ(driver.last_memcpy_stream(), copy_stream);
         const auto copied = driver.h2d_copy_at(dst_va);
@@ -208,34 +208,36 @@ TEST_P(KvArenaParamTest, TailFirstBatchedReclaimFaultSyncUploadMaxPagesAndReplac
         EXPECT_EQ(decoded, table);
 
         // Empty table upload is OK; invalid arguments, overflow, freed/OOB IDs, & fault rejected.
-        EXPECT_EQ(kv.upload_block_table_async(dst_va, 4U, {}, copy_stream), WI_OK);
-        EXPECT_EQ(kv.upload_block_table_async(0ULL, 4U, table, copy_stream), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(kv.upload_block_table_async(dst_va, 3U, table, copy_stream), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(kv.upload_block_table_async(dst_va, 4U, {}, copy_stream), WARP_OK);
+        EXPECT_EQ(kv.upload_block_table_async(0ULL, 4U, table, copy_stream), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(kv.upload_block_table_async(dst_va, 3U, table, copy_stream),
+                  WARP_ERR_INVALID_ARG);
         EXPECT_EQ(kv.upload_block_table_async(std::numeric_limits<uint64_t>::max() - 4ULL, 4U,
                                               table, copy_stream),
-                  WI_ERR_INVALID_ARG);
+                  WARP_ERR_INVALID_ARG);
         const std::array<uint32_t, 1U> bad_id = {kv.guard_block_id() + 1U};
-        EXPECT_EQ(kv.upload_block_table_async(dst_va, 4U, bad_id, copy_stream), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(kv.upload_block_table_async(dst_va, 4U, bad_id, copy_stream),
+                  WARP_ERR_INVALID_ARG);
 
-        driver.inject_fault(VmmOp::MemMemcpyH2dAsync, 1ULL, WI_ERR_CUDA);
-        EXPECT_EQ(kv.upload_block_table_async(dst_va, 4U, table, copy_stream), WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemMemcpyH2dAsync, 1ULL, WARP_ERR_CUDA);
+        EXPECT_EQ(kv.upload_block_table_async(dst_va, 4U, table, copy_stream), WARP_ERR_CUDA);
 
         // Replace mapped page 1; invalid page index rejected.
         const VmmPhysHandle old_p1 = kv.virtual_arena().page_handle(1U);
-        ASSERT_EQ(kv.replace_mapped_page(1U), WI_OK);
+        ASSERT_EQ(kv.replace_mapped_page(1U), WARP_OK);
         EXPECT_NE(kv.virtual_arena().page_handle(1U), old_p1);
-        EXPECT_EQ(kv.replace_mapped_page(4U), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(kv.replace_mapped_page(4U), WARP_ERR_INVALID_ARG);
 
         // Release all blocks in pages 0, 2, 3 and keep 1 live block in page 1.
         for (uint32_t b : blocks) {
             if (b != blocks[bpp]) {
-                ASSERT_EQ(kv.release_block(b), WI_OK);
+                ASSERT_EQ(kv.release_block(b), WARP_OK);
             }
         }
         // Uploading table containing a freed block must fail.
         const std::array<uint32_t, 1U> freed_id = {blocks[0]};
         EXPECT_EQ(kv.upload_block_table_async(dst_va, 4U, freed_id, copy_stream),
-                  WI_ERR_INVALID_ARG);
+                  WARP_ERR_INVALID_ARG);
 
         // reclaim_empty_pages(0) is a no-op with 0 syncs.
         const uint64_t syncs0 = driver.sync_calls();
@@ -256,20 +258,20 @@ TEST_P(KvArenaParamTest, TailFirstBatchedReclaimFaultSyncUploadMaxPagesAndReplac
         EXPECT_TRUE(kv.virtual_arena().is_page_mapped(1U));
 
         // Unmapped page cannot be replaced.
-        EXPECT_EQ(kv.replace_mapped_page(2U), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(kv.replace_mapped_page(2U), WARP_ERR_INVALID_ARG);
 
         // Fault injection on reclaim_empty_pages syncs metadata cleanly so page 0 remains usable.
-        driver.inject_fault(VmmOp::MemUnmap, 1ULL, WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemUnmap, 1ULL, WARP_ERR_CUDA);
         const auto rec_fail = kv.reclaim_empty_pages();
         EXPECT_FALSE(rec_fail.ok());
-        EXPECT_EQ(rec_fail.status, WI_ERR_CUDA);
+        EXPECT_EQ(rec_fail.status, WARP_ERR_CUDA);
         EXPECT_TRUE(kv.virtual_arena().is_page_mapped(0U));
 
         // Page 0 is still synced as mapped & free -> acquires without extra map!
         auto reuse = kv.acquire_block();
         ASSERT_TRUE(reuse.ok());
         EXPECT_EQ(*reuse.value / bpp, 0U);
-        ASSERT_EQ(kv.release_block(*reuse.value), WI_OK);
+        ASSERT_EQ(kv.release_block(*reuse.value), WARP_OK);
 
         // Now reclaim page 0 cleanly, then verify 0-empty no-op.
         const auto rec1 = kv.reclaim_empty_pages();
@@ -284,7 +286,7 @@ TEST_P(KvArenaParamTest, TailFirstBatchedReclaimFaultSyncUploadMaxPagesAndReplac
         EXPECT_EQ(driver.sync_calls(), syncs_empty);
 
         // Free last live block, reclaim, then test live set_max_pages(0) & acquire fault recovery.
-        ASSERT_EQ(kv.release_block(blocks[bpp]), WI_OK);
+        ASSERT_EQ(kv.release_block(blocks[bpp]), WARP_OK);
         const auto rec_last = kv.reclaim_empty_pages();
         ASSERT_TRUE(rec_last.ok());
         EXPECT_EQ(*rec_last.value, 1U);
@@ -293,13 +295,13 @@ TEST_P(KvArenaParamTest, TailFirstBatchedReclaimFaultSyncUploadMaxPagesAndReplac
         kv.set_max_pages(0U);
         const auto cap0 = kv.acquire_block();
         EXPECT_FALSE(cap0.ok());
-        EXPECT_EQ(cap0.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(cap0.status, WARP_REFUSED_CAPACITY);
 
         kv.set_max_pages(2U);
-        driver.inject_fault(VmmOp::MemMap, 1ULL, WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_CUDA);
         const auto map_fail = kv.acquire_block();
         EXPECT_FALSE(map_fail.ok());
-        EXPECT_EQ(map_fail.status, WI_ERR_CUDA);
+        EXPECT_EQ(map_fail.status, WARP_ERR_CUDA);
         EXPECT_EQ(kv.mapped_pages(), 0U);
         EXPECT_EQ(kv.live_blocks(), 0U);
 
@@ -328,16 +330,16 @@ TEST(KvArenaTest, InvalidConfigsMultiArenaSharingMultiWordBitsetAndMoveSemantics
         for (const uint32_t bad_sb : bad_sub_blocks) {
             auto out = KvArena::create(*res, quiescer, make_kv_cfg(2ULL * kVmmPageBytes, bad_sb));
             EXPECT_FALSE(out.ok()) << "bad_sb=" << bad_sb;
-            EXPECT_EQ(out.status, WI_ERR_INVALID_ARG) << "bad_sb=" << bad_sb;
+            EXPECT_EQ(out.status, WARP_ERR_INVALID_ARG) << "bad_sb=" << bad_sb;
         }
 
         auto bad_zero = KvArena::create(*res, quiescer, make_kv_cfg(0ULL));
         EXPECT_FALSE(bad_zero.ok());
-        EXPECT_EQ(bad_zero.status, WI_ERR_INVALID_ARG);
+        EXPECT_EQ(bad_zero.status, WARP_ERR_INVALID_ARG);
 
         auto bad_align = KvArena::create(*res, quiescer, make_kv_cfg(kVmmPageBytes + 4096ULL));
         EXPECT_FALSE(bad_align.ok());
-        EXPECT_EQ(bad_align.status, WI_ERR_INVALID_ARG);
+        EXPECT_EQ(bad_align.status, WARP_ERR_INVALID_ARG);
 
         // 16 KiB sub-blocks = 128/page -> 2^25 pages = 64 TiB -> total_blocks == 2^32 (overflow).
         const uint64_t overflow_va_16k = (1ULL << 25U) * kVmmPageBytes;
@@ -345,7 +347,7 @@ TEST(KvArenaTest, InvalidConfigsMultiArenaSharingMultiWordBitsetAndMoveSemantics
         auto bad_overflow =
             KvArena::create(*res, quiescer, make_kv_cfg(overflow_va_16k, kKvSubBlock16KiB));
         EXPECT_FALSE(bad_overflow.ok());
-        EXPECT_EQ(bad_overflow.status, WI_ERR_INVALID_ARG);
+        EXPECT_EQ(bad_overflow.status, WARP_ERR_INVALID_ARG);
         EXPECT_EQ(driver.reserve_calls(), reserves_before);
 
         // Two independent KvArenas (64 KiB SWA + 16 KiB Global) sharing one PhysicalPageReservoir.
@@ -368,11 +370,11 @@ TEST(KvArenaTest, InvalidConfigsMultiArenaSharingMultiWordBitsetAndMoveSemantics
         KvArena swa_moved(steal(swa));
         EXPECT_FALSE(swa.valid());
         EXPECT_FALSE(swa.acquire_block().ok());
-        EXPECT_EQ(swa.retain_block(0U), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(swa.release_block(0U), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(swa.retain_block(0U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(swa.release_block(0U), WARP_ERR_INVALID_ARG);
         EXPECT_FALSE(swa.reclaim_empty_pages().ok());
-        EXPECT_EQ(swa.upload_block_table_async(0x1000ULL, 1U, {}), WI_ERR_INVALID_ARG);
-        EXPECT_EQ(swa.replace_mapped_page(0U), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(swa.upload_block_table_async(0x1000ULL, 1U, {}), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(swa.replace_mapped_page(0U), WARP_ERR_INVALID_ARG);
         EXPECT_FALSE(swa.block_va(0U).ok());
         EXPECT_TRUE(swa_moved.valid());
         EXPECT_EQ(swa_moved.live_blocks(), 1U);
@@ -402,8 +404,8 @@ TEST(KvArenaTest, InvalidConfigsMultiArenaSharingMultiWordBitsetAndMoveSemantics
         EXPECT_EQ(big.mapped_pages(), kManyPages);
 
         // Free one slot in word 1 (page 70) and word 2 (page 129): acquire must pick page 70 first.
-        ASSERT_EQ(big.release_block(many_ids[(70U * kBpp64K) + 3U]), WI_OK);
-        ASSERT_EQ(big.release_block(many_ids[(129U * kBpp64K) + 1U]), WI_OK);
+        ASSERT_EQ(big.release_block(many_ids[(70U * kBpp64K) + 3U]), WARP_OK);
+        ASSERT_EQ(big.release_block(many_ids[(129U * kBpp64K) + 1U]), WARP_OK);
         auto picked = big.acquire_block();
         ASSERT_TRUE(picked.ok());
         EXPECT_EQ(*picked.value / kBpp64K, 70U);
@@ -413,7 +415,7 @@ TEST(KvArenaTest, InvalidConfigsMultiArenaSharingMultiWordBitsetAndMoveSemantics
             for (uint32_t s = 0U; s < kBpp64K; ++s) {
                 const uint32_t id = static_cast<uint32_t>((p * kBpp64K) + s);
                 if (big.ref_count(id) > 0U) {
-                    ASSERT_EQ(big.release_block(id), WI_OK);
+                    ASSERT_EQ(big.release_block(id), WARP_OK);
                 }
             }
         }
@@ -425,13 +427,13 @@ TEST(KvArenaTest, InvalidConfigsMultiArenaSharingMultiWordBitsetAndMoveSemantics
         // Mid-batch reclaim fault (page 1 unmaps, page 0 MemUnmap fails -> metadata synced).
         for (size_t p = 0U; p < 64U; ++p) {
             for (uint32_t s = 0U; s < kBpp64K; ++s) {
-                ASSERT_EQ(big.release_block(static_cast<uint32_t>((p * kBpp64K) + s)), WI_OK);
+                ASSERT_EQ(big.release_block(static_cast<uint32_t>((p * kBpp64K) + s)), WARP_OK);
             }
         }
-        driver.inject_fault(VmmOp::MemUnmap, 2ULL, WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemUnmap, 2ULL, WARP_ERR_CUDA);
         const auto mid_fail = big.reclaim_empty_pages(3U);
         EXPECT_FALSE(mid_fail.ok());
-        EXPECT_EQ(mid_fail.status, WI_ERR_CUDA);
+        EXPECT_EQ(mid_fail.status, WARP_ERR_CUDA);
         EXPECT_EQ(big.mapped_pages(), 63U);
         const auto rec_rest = big.reclaim_empty_pages();
         ASSERT_TRUE(rec_rest.ok());
@@ -448,7 +450,7 @@ TEST(KvArenaTest, ReplaceMappedPageRollbackWithLiveBlocksAndReuse) {
     // page 0 must return to unmapped_pages_ so it is cleanly reused rather than stranded.
     FakeVmmDriver driver;
     StreamQuiescer quiescer(driver.make_ops());
-    ASSERT_EQ(quiescer.register_stream(make_stream(0x21U)), WI_OK);
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x21U)), WARP_OK);
     {
         auto res = create_reservoir_or_fail(driver, 8ULL);
         ASSERT_NE(res, nullptr);
@@ -464,8 +466,8 @@ TEST(KvArenaTest, ReplaceMappedPageRollbackWithLiveBlocksAndReuse) {
         ASSERT_EQ(kv.mapped_pages(), 1U);
         ASSERT_EQ(kv.live_blocks(), 1U);
 
-        driver.inject_fault(VmmOp::MemMap, 1ULL, WI_ERR_CUDA);
-        EXPECT_EQ(kv.replace_mapped_page(0U), WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_CUDA);
+        EXPECT_EQ(kv.replace_mapped_page(0U), WARP_ERR_CUDA);
         EXPECT_FALSE(kv.virtual_arena().is_poisoned());
         EXPECT_FALSE(kv.virtual_arena().is_page_mapped(0U));
         EXPECT_EQ(kv.mapped_pages(), 0U);
@@ -473,11 +475,11 @@ TEST(KvArenaTest, ReplaceMappedPageRollbackWithLiveBlocksAndReuse) {
         EXPECT_EQ(driver.mapping_prot(kv.virtual_arena().page_va(0U)), VmmAccessProt::Read);
 
         const std::array<uint32_t, 1U> tbl = {b};
-        EXPECT_EQ(kv.retain_block(b), WI_ERR_INVALID_ARG);
+        EXPECT_EQ(kv.retain_block(b), WARP_ERR_INVALID_ARG);
         EXPECT_EQ(kv.upload_block_table_async(0x5000000000ULL, 1U, tbl, make_stream(0x77U)),
-                  WI_ERR_INVALID_ARG);
+                  WARP_ERR_INVALID_ARG);
 
-        EXPECT_EQ(kv.release_block(b), WI_OK);
+        EXPECT_EQ(kv.release_block(b), WARP_OK);
         EXPECT_EQ(kv.live_blocks(), 0U);
         EXPECT_EQ(kv.page_live_blocks(0U), 0U);
         EXPECT_EQ(kv.mapped_pages(), 0U);
@@ -490,20 +492,20 @@ TEST(KvArenaTest, ReplaceMappedPageRollbackWithLiveBlocksAndReuse) {
         EXPECT_EQ(kv.mapped_pages(), 1U);
         EXPECT_EQ(kv.live_blocks(), 1U);
         EXPECT_TRUE(kv.virtual_arena().is_page_mapped(0U));
-        EXPECT_EQ(kv.retain_block(*reacquired.value), WI_OK);
+        EXPECT_EQ(kv.retain_block(*reacquired.value), WARP_OK);
         const std::array<uint32_t, 1U> ok_tbl = {*reacquired.value};
         EXPECT_EQ(kv.upload_block_table_async(0x5000000000ULL, 1U, ok_tbl, make_stream(0x77U)),
-                  WI_OK);
+                  WARP_OK);
 
         // Also test rollback when page 0 is mapped with 0 live blocks (must clear
         // empty_mapped_pages_ and immediately return page 0 to unmapped_pages_).
-        ASSERT_EQ(kv.release_block(*reacquired.value), WI_OK);
-        ASSERT_EQ(kv.release_block(*reacquired.value), WI_OK);
+        ASSERT_EQ(kv.release_block(*reacquired.value), WARP_OK);
+        ASSERT_EQ(kv.release_block(*reacquired.value), WARP_OK);
         ASSERT_EQ(kv.live_blocks(), 0U);
         ASSERT_EQ(kv.mapped_pages(), 1U);
 
-        driver.inject_fault(VmmOp::MemMap, 1ULL, WI_ERR_CUDA);
-        EXPECT_EQ(kv.replace_mapped_page(0U), WI_ERR_CUDA);
+        driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_CUDA);
+        EXPECT_EQ(kv.replace_mapped_page(0U), WARP_ERR_CUDA);
         EXPECT_FALSE(kv.virtual_arena().is_poisoned());
         EXPECT_EQ(kv.mapped_pages(), 0U);
         const auto rec_empty = kv.reclaim_empty_pages();
@@ -539,14 +541,14 @@ TEST(KvArenaTest, PostPoisonEnforcementRejectsAllOperations) {
         const uint32_t b1 = *p1_blk.value;
         ASSERT_EQ(b1 / kv.blocks_per_page(), 1U);
 
-        // Poison underlying arena with WI_ERR_OUT_OF_MEMORY via replace_mapped_page(0).
-        driver.inject_fault(VmmOp::MemMap, 1ULL, WI_ERR_OUT_OF_MEMORY);
-        driver.inject_fault(VmmOp::MemMap, 2ULL, WI_ERR_CUDA);
-        EXPECT_EQ(kv.replace_mapped_page(0U), WI_ERR_OUT_OF_MEMORY);
+        // Poison underlying arena with WARP_ERR_OUT_OF_MEMORY via replace_mapped_page(0).
+        driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_OUT_OF_MEMORY);
+        driver.inject_fault(VmmOp::MemMap, 2ULL, WARP_ERR_CUDA);
+        EXPECT_EQ(kv.replace_mapped_page(0U), WARP_ERR_OUT_OF_MEMORY);
         ASSERT_TRUE(kv.virtual_arena().is_poisoned());
-        ASSERT_EQ(kv.virtual_arena().poison_status(), WI_ERR_OUT_OF_MEMORY);
+        ASSERT_EQ(kv.virtual_arena().poison_status(), WARP_ERR_OUT_OF_MEMORY);
 
-        const wi_status_t expected = kv.virtual_arena().poison_status();
+        const warp_status_t expected = kv.virtual_arena().poison_status();
         const auto acq = kv.acquire_block();
         EXPECT_FALSE(acq.ok());
         EXPECT_EQ(acq.status, expected);
@@ -571,10 +573,10 @@ TEST(KvArenaTest, VirtualCapacityExhaustionCreateFailureAndMultiWordTailFirstRec
         {
             auto res = create_reservoir_or_fail(driver, 8ULL);
             ASSERT_NE(res, nullptr);
-            driver.inject_fault(VmmOp::MemAddressReserve, 1ULL, WI_ERR_OUT_OF_MEMORY);
+            driver.inject_fault(VmmOp::MemAddressReserve, 1ULL, WARP_ERR_OUT_OF_MEMORY);
             const auto out = KvArena::create(*res, quiescer, make_kv_cfg(2ULL * kVmmPageBytes));
             EXPECT_FALSE(out.ok());
-            EXPECT_EQ(out.status, WI_ERR_OUT_OF_MEMORY);
+            EXPECT_EQ(out.status, WARP_ERR_OUT_OF_MEMORY);
         }
         driver.expect_zero_leaks();
     }
@@ -597,7 +599,7 @@ TEST(KvArenaTest, VirtualCapacityExhaustionCreateFailureAndMultiWordTailFirstRec
             }
             const auto exhausted = kv.acquire_block();
             EXPECT_FALSE(exhausted.ok());
-            EXPECT_EQ(exhausted.status, WI_REFUSED_CAPACITY);
+            EXPECT_EQ(exhausted.status, WARP_REFUSED_CAPACITY);
         }
         driver.expect_zero_leaks();
     }
@@ -625,8 +627,8 @@ TEST(KvArenaTest, VirtualCapacityExhaustionCreateFailureAndMultiWordTailFirstRec
             ASSERT_EQ(kv.mapped_pages(), kSummarySpanPages);
 
             // Free 1 slot in word 1 (page 70, summary 0) and word 64 (page 4097, summary 1).
-            ASSERT_EQ(kv.release_block(static_cast<uint32_t>((70U * kBpp64K) + 2U)), WI_OK);
-            ASSERT_EQ(kv.release_block(static_cast<uint32_t>((4097U * kBpp64K) + 1U)), WI_OK);
+            ASSERT_EQ(kv.release_block(static_cast<uint32_t>((70U * kBpp64K) + 2U)), WARP_OK);
+            ASSERT_EQ(kv.release_block(static_cast<uint32_t>((4097U * kBpp64K) + 1U)), WARP_OK);
             const auto first_pick = kv.acquire_block();
             ASSERT_TRUE(first_pick.ok());
             EXPECT_EQ(*first_pick.value / kBpp64K, 70U);
@@ -638,7 +640,7 @@ TEST(KvArenaTest, VirtualCapacityExhaustionCreateFailureAndMultiWordTailFirstRec
             const std::array<size_t, 6U> sparse_empty = {5U, 64U, 129U, 4095U, 4096U, 4097U};
             for (const size_t p : sparse_empty) {
                 for (uint32_t s = 0U; s < kBpp64K; ++s) {
-                    ASSERT_EQ(kv.release_block(static_cast<uint32_t>((p * kBpp64K) + s)), WI_OK);
+                    ASSERT_EQ(kv.release_block(static_cast<uint32_t>((p * kBpp64K) + s)), WARP_OK);
                 }
             }
 
@@ -673,4 +675,4 @@ TEST(KvArenaTest, VirtualCapacityExhaustionCreateFailureAndMultiWordTailFirstRec
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

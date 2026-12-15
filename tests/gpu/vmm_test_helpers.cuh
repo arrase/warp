@@ -1,14 +1,14 @@
 #pragma once
 
-#include "warpinfer.h"
-#include "warpinfer/vmm_arenas.hpp"
+#include "warp.h"
+#include "warp/vmm_arenas.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
 
-namespace warpinfer::vmm_test {
+namespace warp::vmm_test {
 
 template <typename T> [[nodiscard]] T* device_ptr_cast(VmmDevicePtr va) noexcept {
     return reinterpret_cast<T*>(static_cast<uintptr_t>(va));
@@ -57,9 +57,9 @@ class ScopedStreamRegistration {
     ScopedStreamRegistration(ScopedStreamRegistration&&) = delete;
     ScopedStreamRegistration& operator=(ScopedStreamRegistration&&) = delete;
 
-    [[nodiscard]] wi_status_t register_now() {
-        const wi_status_t st = quiescer_->register_stream(stream_);
-        registered_ = (st == WI_OK);
+    [[nodiscard]] warp_status_t register_now() {
+        const warp_status_t st = quiescer_->register_stream(stream_);
+        registered_ = (st == WARP_OK);
         return st;
     }
 
@@ -99,4 +99,4 @@ class ScopedDeviceBuffer {
     size_t bytes_ = 0U;
 };
 
-} // namespace warpinfer::vmm_test
+} // namespace warp::vmm_test

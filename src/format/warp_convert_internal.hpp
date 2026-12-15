@@ -1,8 +1,8 @@
 #pragma once
 
-#include "warpinfer/safetensors.hpp"
-#include "warpinfer/warp_convert.hpp"
-#include "warpinfer/warp_format.hpp"
+#include "warp/safetensors.hpp"
+#include "warp/warp_convert.hpp"
+#include "warp/warp_format.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,7 +13,7 @@
 #include <string_view>
 #include <vector>
 
-namespace warpinfer::detail {
+namespace warp::detail {
 
 struct Gemma4Config {
     WarpArchId arch_id = WarpArchId::GEMMA4_UNIFIED;
@@ -74,4 +74,4 @@ stream_warp_sections(const ConvertOptions& options, WarpArchId arch_id,
                      std::span<const std::byte> tokenizer_bytes, std::string_view tensor_index_text,
                      const LayoutPlan& layout);
 
-} // namespace warpinfer::detail
+} // namespace warp::detail

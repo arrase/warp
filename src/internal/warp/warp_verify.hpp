@@ -1,6 +1,6 @@
 #pragma once
 
-#include "warpinfer/warp_format.hpp"
+#include "warp/warp_format.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 struct VerifyOptions {
     bool quick = false;
@@ -65,4 +65,4 @@ struct VerifyCliParseResult {
 [[nodiscard]] std::string verify_report_to_json(const VerifyReport& report);
 [[nodiscard]] std::string verify_report_to_text(const VerifyReport& report);
 
-} // namespace warpinfer
+} // namespace warp

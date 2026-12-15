@@ -1,8 +1,8 @@
-#include "warpinfer/cpu_isa.hpp"
+#include "warp/cpu_isa.hpp"
 
 #include <cpuid.h>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 constexpr uint32_t kLeaf1EcxFma = 1U << 12U;
@@ -88,4 +88,4 @@ std::string_view cpu_isa_name(CpuIsa isa) noexcept {
     return "SSE2";
 }
 
-} // namespace warpinfer
+} // namespace warp

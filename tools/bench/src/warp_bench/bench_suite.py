@@ -1,4 +1,4 @@
-"""Smart WarpInfer benchmark suite runner (check / update)."""
+"""Smart Warp benchmark suite runner (check / update)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
 GEMM_REF_FILENAME = "l1_gemm_ref.json"
 MODEL_INDEPENDENT_SUITES = ("prober", "vmm")
 
-WARP_MAGIC = b"WARPINFR"
+WARP_MAGIC = b"WARPFILE"
 WARP_VERSION = 1
 WARP_HEADER_SIZE = 65536
 WARP_MAX_SECTIONS = 511
@@ -353,7 +353,7 @@ def run_update(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) ->
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run WarpInfer L1 benchmark suites with automatic reference caching.")
+    parser = argparse.ArgumentParser(description="Run Warp L1 benchmark suites with automatic reference caching.")
     subparsers = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (
         ("check", "Run code-dependent suites against baselines and check/smoke-run stale reference."),

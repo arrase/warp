@@ -1,6 +1,6 @@
 #pragma once
 
-#include "warpinfer/safetensors.hpp"
+#include "warp/safetensors.hpp"
 
 #include <array>
 #include <cstddef>
@@ -11,7 +11,7 @@
 #include <string>
 #include <string_view>
 
-namespace warpinfer {
+namespace warp {
 
 // Portable software slicing-by-8 Castagnoli CRC32C (reflected polynomial 0x82F63B78).
 // Compiled under -march=x86-64 with zero SSE4.2/VEX/EVEX instructions.
@@ -41,4 +41,4 @@ class Sha256Hasher {
 [[nodiscard]] Result<std::string> sha256_hex(std::span<const std::byte> data);
 [[nodiscard]] Result<std::string> sha256_file(const std::filesystem::path& path);
 
-} // namespace warpinfer
+} // namespace warp

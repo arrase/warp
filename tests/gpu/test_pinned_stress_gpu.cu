@@ -1,5 +1,5 @@
-#include "warpinfer/host_memory.hpp"
-#include "warpinfer/pinned_host_memory.hpp"
+#include "warp/host_memory.hpp"
+#include "warp/pinned_host_memory.hpp"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -15,7 +15,7 @@
 #include <string_view>
 #include <utility>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 [[nodiscard]] std::optional<uint64_t> parse_hex_u64(std::string_view token) noexcept {
@@ -383,4 +383,4 @@ TEST(PinnedStressGpuTest, PinRangeKeepsRegisteredRangesSortedWhenPinnedOutOfOrde
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

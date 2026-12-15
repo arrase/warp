@@ -1,10 +1,10 @@
 #include "prober_test_helpers.hpp"
 
-#include "warpinfer.h"
-#include "warpinfer/host_memory.hpp"
-#include "warpinfer/nvml.hpp"
-#include "warpinfer/platform.hpp"
-#include "warpinfer/result.hpp"
+#include "warp.h"
+#include "warp/host_memory.hpp"
+#include "warp/nvml.hpp"
+#include "warp/platform.hpp"
+#include "warp/result.hpp"
 
 #include <gtest/gtest.h>
 
@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 using prober_test::FakeNvmlControl;
@@ -196,7 +196,7 @@ TEST(FakeNvmlSessionTest, HandlesInitFailureLifecycleCachingAndFallbacks) {
     // 1. nvmlInit_v2 failure -> unavailable session and zero shutdown calls.
     ctrl.set_fail_init(1);
     {
-        const NvmlSession failed(WARPINFER_FAKE_NVML_PATH);
+        const NvmlSession failed(WARP_FAKE_NVML_PATH);
         EXPECT_FALSE(failed.available());
         EXPECT_TRUE(failed.driver_version().empty());
         EXPECT_EQ(failed.device_by_pci_bus_id("0000:01:00.0"), nullptr);
@@ -206,7 +206,7 @@ TEST(FakeNvmlSessionTest, HandlesInitFailureLifecycleCachingAndFallbacks) {
     // 2. Full lifecycle, caching, dynamic queries, fallbacks, process modes, and RAII shutdown.
     ctrl.reset();
     {
-        const NvmlSession session(WARPINFER_FAKE_NVML_PATH);
+        const NvmlSession session(WARP_FAKE_NVML_PATH);
         ASSERT_TRUE(session.available());
         EXPECT_EQ(ctrl.get_shutdown_count(), 0U);
 
@@ -775,7 +775,7 @@ TEST(HostPinnedCmaSmapsTest, TokenMatcherAndMadvNohugepageViaProcSelfSmaps) {
         const size_t logical = static_cast<size_t>(2ULL * kMiB + 123ULL);
         auto res = tracker.reserve(logical);
         ASSERT_TRUE(res.ok()) << res.error;
-        ASSERT_EQ(res.status, WI_OK);
+        ASSERT_EQ(res.status, WARP_OK);
 
         const HostPinnedBlock& block = *res.block;
         EXPECT_TRUE(static_cast<bool>(block));
@@ -928,22 +928,22 @@ TEST(HostPinnedAdmissionTest, RejectsInvalidArgsHostBudgetAndMmuBudgetWithoutMut
 
     HostPinnedBudgetTracker tracker(exact_host_cost - 1ULL, 0ULL, []() { return 0ULL; });
 
-    // logical_size == 0 -> WI_ERR_INVALID_ARG.
+    // logical_size == 0 -> WARP_ERR_INVALID_ARG.
     const auto zero_res = tracker.reserve(0U);
     EXPECT_FALSE(zero_res.ok());
-    EXPECT_EQ(zero_res.status, WI_ERR_INVALID_ARG);
+    EXPECT_EQ(zero_res.status, WARP_ERR_INVALID_ARG);
     EXPECT_EQ(tracker.active_pinned_bytes(), 0ULL);
 
-    // logical_size overflow -> WI_ERR_INVALID_ARG.
+    // logical_size overflow -> WARP_ERR_INVALID_ARG.
     const auto ovf_res = tracker.reserve(std::numeric_limits<size_t>::max());
     EXPECT_FALSE(ovf_res.ok());
-    EXPECT_EQ(ovf_res.status, WI_ERR_INVALID_ARG);
+    EXPECT_EQ(ovf_res.status, WARP_ERR_INVALID_ARG);
     EXPECT_EQ(tracker.active_pinned_bytes(), 0ULL);
 
-    // Exceeds host pinned budget by 1 byte -> WI_REFUSED_CAPACITY, counters untouched.
+    // Exceeds host pinned budget by 1 byte -> WARP_REFUSED_CAPACITY, counters untouched.
     const auto too_big = tracker.reserve(static_cast<size_t>(block_size));
     EXPECT_FALSE(too_big.ok());
-    EXPECT_EQ(too_big.status, WI_REFUSED_CAPACITY);
+    EXPECT_EQ(too_big.status, WARP_REFUSED_CAPACITY);
     EXPECT_EQ(tracker.active_pinned_bytes(), 0ULL);
     EXPECT_EQ(tracker.peak_pinned_bytes(), 0ULL);
     EXPECT_EQ(tracker.active_driver_ram_overhead_bytes(), 0ULL);
@@ -957,7 +957,7 @@ TEST(HostPinnedAdmissionTest, RejectsInvalidArgsHostBudgetAndMmuBudgetWithoutMut
 
     const auto second = tracker.reserve(static_cast<size_t>(kPageAlign4K));
     EXPECT_FALSE(second.ok());
-    EXPECT_EQ(second.status, WI_REFUSED_CAPACITY);
+    EXPECT_EQ(second.status, WARP_REFUSED_CAPACITY);
     EXPECT_EQ(tracker.active_pinned_bytes(), block_size);
     EXPECT_EQ(tracker.active_driver_ram_overhead_bytes(), block_drv);
     EXPECT_EQ(tracker.active_mmu_vram_overhead_bytes(), expected_mmu);
@@ -972,7 +972,7 @@ TEST(HostPinnedAdmissionTest, RejectsInvalidArgsHostBudgetAndMmuBudgetWithoutMut
 
     const auto mmu_refused = tracker.reserve(static_cast<size_t>(kPageAlign4K));
     EXPECT_FALSE(mmu_refused.ok());
-    EXPECT_EQ(mmu_refused.status, WI_REFUSED_CAPACITY);
+    EXPECT_EQ(mmu_refused.status, WARP_REFUSED_CAPACITY);
     EXPECT_EQ(tracker.active_pinned_bytes(), 2ULL * kMiB);
     EXPECT_EQ(tracker.active_mmu_vram_overhead_bytes(), mmu_2m);
 }
@@ -1001,7 +1001,7 @@ TEST(HostPinnedConcurrencyTest, MultiThreadedReserveReleaseReturnsCleanlyToZero)
                         }
                         outcome.block->reset();
                     } else {
-                        EXPECT_EQ(outcome.status, WI_REFUSED_CAPACITY);
+                        EXPECT_EQ(outcome.status, WARP_REFUSED_CAPACITY);
                     }
                 }
             });
@@ -1018,4 +1018,4 @@ TEST(HostPinnedConcurrencyTest, MultiThreadedReserveReleaseReturnsCleanlyToZero)
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

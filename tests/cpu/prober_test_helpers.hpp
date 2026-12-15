@@ -14,7 +14,7 @@
 #include <system_error>
 #include <unistd.h>
 
-namespace warpinfer::prober_test {
+namespace warp::prober_test {
 
 class ScopedTempDir {
   public:
@@ -22,7 +22,7 @@ class ScopedTempDir {
         static std::atomic<uint64_t> counter{0};
         const uint64_t id = counter.fetch_add(1U, std::memory_order_relaxed);
         path_ = std::filesystem::temp_directory_path() /
-                ("warpinfer_test_prober_" + std::to_string(::getpid()) + "_" + std::to_string(id));
+                ("warp_test_prober_" + std::to_string(::getpid()) + "_" + std::to_string(id));
         std::filesystem::create_directories(path_);
     }
 
@@ -90,8 +90,8 @@ class FakeNvmlControl {
         reset();
     }
 
-#ifdef WARPINFER_FAKE_NVML_PATH
-    FakeNvmlControl() : FakeNvmlControl(WARPINFER_FAKE_NVML_PATH) {}
+#ifdef WARP_FAKE_NVML_PATH
+    FakeNvmlControl() : FakeNvmlControl(WARP_FAKE_NVML_PATH) {}
 #endif
 
     ~FakeNvmlControl() noexcept {
@@ -141,4 +141,4 @@ class FakeNvmlControl {
     void* handle_ = nullptr;
 };
 
-} // namespace warpinfer::prober_test
+} // namespace warp::prober_test

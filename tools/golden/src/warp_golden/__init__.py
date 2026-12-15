@@ -1,4 +1,4 @@
-"""Golden reference package generator and verifier for WarpInfer."""
+"""Golden reference package generator and verifier for Warp."""
 
 from warp_golden.package import (
     ALLOWED_DTYPES,

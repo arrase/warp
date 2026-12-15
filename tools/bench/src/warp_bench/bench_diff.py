@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare two WarpInfer bench_result.v1.json files and enforce CI gates."""
+"""Compare two Warp bench_result.v1.json files and enforce CI gates."""
 
 from __future__ import annotations
 
@@ -462,7 +462,7 @@ def load_json(path: Path) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Compare WarpInfer bench_result.v1.json files and enforce CI gates.")
+    parser = argparse.ArgumentParser(description="Compare Warp bench_result.v1.json files and enforce CI gates.")
     parser.add_argument(
         "--strict",
         action="store_true",

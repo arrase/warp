@@ -8,12 +8,12 @@
 // address without coalescing adjacent `cuMemMap` ranges (even between two regular RW 2 MiB pages).
 // Hardware sm_120 GMMU executes this straddling transfer cleanly, and `compute-sanitizer`
 // `--tool initcheck`, `--tool racecheck`, and `--tool synccheck` all pass with 0 errors.
-// Production WarpInfer TMA kernels keep 128 B transfers 128 B-aligned (never straddling a 2 MiB
+// Production Warp TMA kernels keep 128 B transfers 128 B-aligned (never straddling a 2 MiB
 // `cuMemMap` boundary in a single instruction) so they stay 100% memcheck-clean.
 
 #include "vmm_test_helpers.cuh"
-#include "warpinfer/vmm.hpp"
-#include "warpinfer/vmm_arenas.hpp"
+#include "warp/vmm.hpp"
+#include "warp/vmm_arenas.hpp"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 using vmm_test::device_ptr_cast;
@@ -123,7 +123,7 @@ TEST(VmmTmaStraddleTest, Single128BTmaStraddlingTwoMiBBoundaryReadsExactZeroPage
 
     StreamQuiescer quiescer(ops);
     ScopedStreamRegistration stream_reg(quiescer, stream.handle());
-    ASSERT_EQ(stream_reg.register_now(), WI_OK);
+    ASSERT_EQ(stream_reg.register_now(), WARP_OK);
 
     ScopedDeviceBuffer out_buf;
     ASSERT_EQ(out_buf.allocate(128U), cudaSuccess);
@@ -151,7 +151,7 @@ TEST(VmmTmaStraddleTest, Single128BTmaStraddlingTwoMiBBoundaryReadsExactZeroPage
               cudaSuccess);
     ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
 
-    ASSERT_EQ(kv.release_block(blocks.back()), WI_OK);
+    ASSERT_EQ(kv.release_block(blocks.back()), WARP_OK);
     blocks.pop_back();
     const auto reclaimed = kv.reclaim_empty_pages();
     ASSERT_TRUE(reclaimed.ok()) << reclaimed.error;
@@ -187,4 +187,4 @@ TEST(VmmTmaStraddleTest, Single128BTmaStraddlingTwoMiBBoundaryReadsExactZeroPage
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

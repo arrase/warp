@@ -7,7 +7,7 @@
 #include <memory>
 #include <span>
 
-namespace warpinfer {
+namespace warp {
 
 struct CublasLtHeuristicRequest {
     cublasLtHandle_t handle = nullptr;
@@ -109,4 +109,4 @@ class CublasLtSession {
     std::shared_ptr<const Backend> backend_;
 };
 
-} // namespace warpinfer
+} // namespace warp

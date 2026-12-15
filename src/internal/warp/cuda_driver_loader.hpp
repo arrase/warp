@@ -3,7 +3,7 @@
 #include <cstring>
 #include <mutex>
 
-namespace warpinfer {
+namespace warp {
 
 inline constexpr unsigned int kDefaultCudaDriverVersion = 13010U;
 
@@ -48,4 +48,4 @@ resolve_cuda_driver_fn(const char* symbol, Fn& out,
     return true;
 }
 
-} // namespace warpinfer
+} // namespace warp

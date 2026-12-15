@@ -206,7 +206,7 @@ jobs:
 
       - name: Build with coverage and run CPU tests
         run: |
-          cmake -B build-coverage -G Ninja -DCMAKE_BUILD_TYPE=Debug -DWARPINFER_ENABLE_COVERAGE=ON
+          cmake -B build-coverage -G Ninja -DCMAKE_BUILD_TYPE=Debug -DWARP_ENABLE_COVERAGE=ON
           cmake --build build-coverage
           ctest --test-dir build-coverage -L cpu --output-on-failure
 

@@ -1,71 +1,71 @@
-#ifndef WARPINFER_H
-#define WARPINFER_H
+#ifndef WARP_H
+#define WARP_H
 
 #include <stdint.h>
 
 #ifdef __cplusplus
-#define WI_INTERNAL_NOEXCEPT noexcept
+#define WARP_INTERNAL_NOEXCEPT noexcept
 extern "C" {
 #else
-#define WI_INTERNAL_NOEXCEPT
+#define WARP_INTERNAL_NOEXCEPT
 #endif
 
-#define WI_PROBER_FLAG_NONE 0U
-#define WI_PROBER_FLAG_SKIP_BENCHMARKS (1U << 0U)
+#define WARP_PROBER_FLAG_NONE 0U
+#define WARP_PROBER_FLAG_SKIP_BENCHMARKS (1U << 0U)
 
-#define WI_PROBER_MAX_WORKERS 256U
-#define WI_PROBER_NAME_BUF_SIZE 128U
-#define WI_PROBER_PCI_BUS_ID_SIZE 32U
-#define WI_PROBER_VERSION_BUF_SIZE 64U
+#define WARP_PROBER_MAX_WORKERS 256U
+#define WARP_PROBER_NAME_BUF_SIZE 128U
+#define WARP_PROBER_PCI_BUS_ID_SIZE 32U
+#define WARP_PROBER_VERSION_BUF_SIZE 64U
 
-typedef enum wi_status_t {
-    WI_OK = 0,
-    WI_ERR_INVALID_ARG = 1,
-    WI_ERR_STRUCT_SIZE = 2,
-    WI_ERR_CUDA = 3,
-    WI_ERR_UNSUPPORTED_GPU = 4,
-    WI_ERR_OUT_OF_MEMORY = 5,
-    WI_REFUSED_CAPACITY = 6,
-    WI_ERR_INTERNAL = 7
-} wi_status_t;
+typedef enum warp_status_t {
+    WARP_OK = 0,
+    WARP_ERR_INVALID_ARG = 1,
+    WARP_ERR_STRUCT_SIZE = 2,
+    WARP_ERR_CUDA = 3,
+    WARP_ERR_UNSUPPORTED_GPU = 4,
+    WARP_ERR_OUT_OF_MEMORY = 5,
+    WARP_REFUSED_CAPACITY = 6,
+    WARP_ERR_INTERNAL = 7
+} warp_status_t;
 
-typedef enum wi_gpu_tier_t {
-    WI_TIER_UNKNOWN = 0,
-    WI_TIER_16G = 1,
-    WI_TIER_24G = 2,
-    WI_TIER_32G = 3,
-    WI_TIER_48G = 4,
-    WI_TIER_96G = 5
-} wi_gpu_tier_t;
+typedef enum warp_gpu_tier_t {
+    WARP_TIER_UNKNOWN = 0,
+    WARP_TIER_16G = 1,
+    WARP_TIER_24G = 2,
+    WARP_TIER_32G = 3,
+    WARP_TIER_48G = 4,
+    WARP_TIER_96G = 5
+} warp_gpu_tier_t;
 
-typedef enum wi_profile_t {
-    WI_PROFILE_HYBRID_ELASTIC = 0,
-    WI_PROFILE_FULL_RESIDENT = 1
-} wi_profile_t;
+typedef enum warp_profile_t {
+    WARP_PROFILE_HYBRID_ELASTIC = 0,
+    WARP_PROFILE_FULL_RESIDENT = 1
+} warp_profile_t;
 
-typedef enum wi_cpu_isa_t {
-    WI_CPU_ISA_SSE2 = 0,
-    WI_CPU_ISA_AVX2 = 1,
-    WI_CPU_ISA_AVX2_VNNI = 2
-} wi_cpu_isa_t;
+typedef enum warp_cpu_isa_t {
+    WARP_CPU_ISA_SSE2 = 0,
+    WARP_CPU_ISA_AVX2 = 1,
+    WARP_CPU_ISA_AVX2_VNNI = 2
+} warp_cpu_isa_t;
 
-typedef struct wi_prober_options_t {
+typedef struct warp_prober_options_t {
     uint32_t struct_size;
     int32_t device_index;
     uint64_t desktop_reserve_bytes;
     uint32_t flags;
     uint32_t reserved;
-} wi_prober_options_t;
+} warp_prober_options_t;
 
-typedef struct wi_prober_result_t {
+typedef struct warp_prober_result_t {
     uint32_t struct_size;
     int32_t device_index;
-    char gpu_name[WI_PROBER_NAME_BUF_SIZE];
-    char gpu_slug[WI_PROBER_NAME_BUF_SIZE];
-    char pci_bus_id[WI_PROBER_PCI_BUS_ID_SIZE];
-    char cuda_version[WI_PROBER_VERSION_BUF_SIZE];
-    char driver_version[WI_PROBER_VERSION_BUF_SIZE];
-    char cpu_model[WI_PROBER_NAME_BUF_SIZE];
+    char gpu_name[WARP_PROBER_NAME_BUF_SIZE];
+    char gpu_slug[WARP_PROBER_NAME_BUF_SIZE];
+    char pci_bus_id[WARP_PROBER_PCI_BUS_ID_SIZE];
+    char cuda_version[WARP_PROBER_VERSION_BUF_SIZE];
+    char driver_version[WARP_PROBER_VERSION_BUF_SIZE];
+    char cpu_model[WARP_PROBER_NAME_BUF_SIZE];
     uint32_t compute_major;
     uint32_t compute_minor;
     uint32_t sm_count;
@@ -134,16 +134,16 @@ typedef struct wi_prober_result_t {
     double int8_tops;
     double nvfp4_tflops;
     double probe_duration_ms;
-    uint32_t worker_cpu_ids[WI_PROBER_MAX_WORKERS];
-} wi_prober_result_t;
+    uint32_t worker_cpu_ids[WARP_PROBER_MAX_WORKERS];
+} warp_prober_result_t;
 
-wi_status_t wi_prober_run(const wi_prober_options_t* opts,
-                          wi_prober_result_t* out) WI_INTERNAL_NOEXCEPT;
+warp_status_t warp_prober_run(const warp_prober_options_t* opts,
+                              warp_prober_result_t* out) WARP_INTERNAL_NOEXCEPT;
 
-#undef WI_INTERNAL_NOEXCEPT
+#undef WARP_INTERNAL_NOEXCEPT
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* WARPINFER_H */
+#endif /* WARP_H */

@@ -1,8 +1,8 @@
 #include "bench.hpp"
 #include "bench_gpu_common.cuh"
 #include "l2_flush.hpp"
-#include "warpinfer/cublaslt.hpp"
-#include "warpinfer/warp_format.hpp"
+#include "warp/cublaslt.hpp"
+#include "warp/warp_format.hpp"
 
 #include <cuda_runtime.h>
 
@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 using bench_detail::BenchSampleWindow;
@@ -611,4 +611,4 @@ BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options) {
     return result;
 }
 
-} // namespace warpinfer
+} // namespace warp

@@ -1,8 +1,8 @@
 #pragma once
 
-#include "warpinfer/pinned_host_memory.hpp"
-#include "warpinfer/safetensors.hpp"
-#include "warpinfer/warp_format.hpp"
+#include "warp/pinned_host_memory.hpp"
+#include "warp/safetensors.hpp"
+#include "warp/warp_format.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,7 +13,7 @@
 #include <string_view>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 
 enum class RegisterOrder : uint8_t {
     PostRead, // Optimal default: O_DIRECT/pread first, then cudaHostRegister
@@ -196,4 +196,4 @@ class SafetensorsCudaStaging {
          const SafetensorsStagingOptions& opts = {});
 };
 
-} // namespace warpinfer
+} // namespace warp

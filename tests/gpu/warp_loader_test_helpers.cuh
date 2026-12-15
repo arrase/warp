@@ -1,6 +1,6 @@
 #pragma once
 
-#include "warpinfer/warp_loader.hpp"
+#include "warp/warp_loader.hpp"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer::loader_test {
+namespace warp::loader_test {
 
 struct ScopedTempDir {
     std::filesystem::path path;
@@ -26,8 +26,8 @@ struct ScopedTempDir {
     explicit ScopedTempDir(const std::filesystem::path& base_dir) {
         static std::atomic<uint64_t> counter{0};
         const uint64_t id = counter.fetch_add(1U, std::memory_order_relaxed);
-        path = base_dir / ("warpinfer_gpu_loader_test_" + std::to_string(::getpid()) + "_" +
-                           std::to_string(id));
+        path = base_dir /
+               ("warp_gpu_loader_test_" + std::to_string(::getpid()) + "_" + std::to_string(id));
         std::filesystem::create_directories(path);
     }
 
@@ -174,4 +174,4 @@ inline void write_safetensors_shard(const std::filesystem::path& path,
     ASSERT_TRUE(out.good()) << "failed to write shard " << path;
 }
 
-} // namespace warpinfer::loader_test
+} // namespace warp::loader_test

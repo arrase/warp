@@ -11,7 +11,7 @@ target_link_libraries(warp_bench_core
   PRIVATE nlohmann_json::nlohmann_json
 )
 target_compile_definitions(warp_bench_core PRIVATE
-  WARPINFER_BUILD_TYPE="$<CONFIG>"
+  WARP_BUILD_TYPE="$<CONFIG>"
 )
 
 add_library(warp_bench STATIC

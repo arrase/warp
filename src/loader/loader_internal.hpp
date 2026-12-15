@@ -1,6 +1,6 @@
 #pragma once
 
-#include "warpinfer/warp_format.hpp"
+#include "warp/warp_format.hpp"
 
 #include <cuda_runtime.h>
 
@@ -12,7 +12,7 @@
 #include <string_view>
 #include <thread>
 
-namespace warpinfer::detail {
+namespace warp::detail {
 
 inline constexpr size_t kMaxVramStreamThreads = 16U;
 
@@ -50,4 +50,4 @@ struct FailWorkersOnUnwind {
     FailWorkersOnUnwind& operator=(FailWorkersOnUnwind&&) = delete;
 };
 
-} // namespace warpinfer::detail
+} // namespace warp::detail

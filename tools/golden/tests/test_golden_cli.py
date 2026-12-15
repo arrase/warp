@@ -58,7 +58,7 @@ def test_generate_and_verify_roundtrip(tmp_path: Path) -> None:
             "--seed",
             "123",
             "--repo-id",
-            "warpinfer/test-layer",
+            "warp/test-layer",
             "--revision",
             "rev-1",
         ]
@@ -68,7 +68,7 @@ def test_generate_and_verify_roundtrip(tmp_path: Path) -> None:
 
     manifest = _load_manifest(pkg_dir)
     assert manifest["schema_version"] == 1
-    assert manifest["repo_id"] == "warpinfer/test-layer"
+    assert manifest["repo_id"] == "warp/test-layer"
     assert manifest["revision"] == "rev-1"
     assert TENSORS_FILENAME in manifest["files_sha256"]
     assert len(manifest["files_sha256"][TENSORS_FILENAME]) == 64
@@ -96,13 +96,13 @@ def test_generate_and_verify_roundtrip(tmp_path: Path) -> None:
 
 def test_generate_uses_env_var_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pkg_dir = tmp_path / "env_pkg"
-    monkeypatch.setenv("WARPINFER_GOLDEN_DIR", str(pkg_dir))
+    monkeypatch.setenv("WARP_GOLDEN_DIR", str(pkg_dir))
     assert run_cli(["generate"]) == 0
     assert run_cli(["verify", str(pkg_dir)]) == 0
 
 
 def test_generate_without_output_or_env_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("WARPINFER_GOLDEN_DIR", raising=False)
+    monkeypatch.delenv("WARP_GOLDEN_DIR", raising=False)
     assert run_cli(["generate"]) == 1
 
 
@@ -123,7 +123,7 @@ def test_bf16_exact_ieee_bytes(tmp_path: Path) -> None:
 
     manifest = {
         "schema_version": 1,
-        "repo_id": "warpinfer/bf16-exact",
+        "repo_id": "warp/bf16-exact",
         "revision": "v0",
         "files_sha256": {TENSORS_FILENAME: sha256_file(tensors_path)},
         "tensors": [{"name": "w", "file": TENSORS_FILENAME, "dtype": "BF16", "shape": [4]}],
@@ -228,7 +228,7 @@ def test_verify_rejects_non_finite_values(tmp_path: Path, dtype_name: str, np_dt
 
     manifest = {
         "schema_version": 1,
-        "repo_id": "warpinfer/non-finite",
+        "repo_id": "warp/non-finite",
         "revision": "v0",
         "files_sha256": {TENSORS_FILENAME: sha256_file(tensors_path)},
         "tensors": [{"name": "bad", "file": TENSORS_FILENAME, "dtype": dtype_name, "shape": [4]}],
@@ -398,7 +398,7 @@ def test_extract_qat_sharded_checkpoint_roundtrip(tmp_path: Path) -> None:
             "--output",
             str(pkg_dir),
             "--repo-id",
-            "warpinfer/sharded-test",
+            "warp/sharded-test",
             "--revision",
             "rev-sharded",
         ]
@@ -407,7 +407,7 @@ def test_extract_qat_sharded_checkpoint_roundtrip(tmp_path: Path) -> None:
     assert run_cli(["verify", str(pkg_dir)]) == 0
 
     manifest = _load_manifest(pkg_dir)
-    assert manifest["repo_id"] == "warpinfer/sharded-test"
+    assert manifest["repo_id"] == "warp/sharded-test"
     assert manifest["revision"] == "rev-sharded"
 
     exported_names = {entry["name"] for entry in manifest["tensors"]}
@@ -452,7 +452,7 @@ def test_extract_qat_env_fallback_and_snapshot_revision(tmp_path: Path, monkeypa
         vocab_size=32,
     )
 
-    monkeypatch.setenv("WARPINFER_GOLDEN_DIR", str(pkg_dir))
+    monkeypatch.setenv("WARP_GOLDEN_DIR", str(pkg_dir))
     assert run_cli(["extract-qat", "--input", str(ckpt_dir)]) == 0
     assert run_cli(["verify", str(pkg_dir)]) == 0
 
@@ -495,7 +495,7 @@ def test_extract_qat_explicit_layers_deduplicates(tmp_path: Path) -> None:
 def test_extract_qat_without_output_or_env_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ckpt_dir = tmp_path / "hf_no_out"
     _create_synthetic_qat_checkpoint(ckpt_dir, layer_types=["sliding_attention"], vocab_size=16)
-    monkeypatch.delenv("WARPINFER_GOLDEN_DIR", raising=False)
+    monkeypatch.delenv("WARP_GOLDEN_DIR", raising=False)
     assert run_cli(["extract-qat", "--input", str(ckpt_dir)]) == 1
 
 

@@ -18,7 +18,7 @@ struct CommandResult {
 };
 
 CommandResult run_check_script(const fs::path& target_dir) {
-    const fs::path script = fs::path(WARPINFER_SOURCE_DIR) / "tools" / "check_cu_includes.sh";
+    const fs::path script = fs::path(WARP_SOURCE_DIR) / "tools" / "check_cu_includes.sh";
 
     int pipefd[2];
     if (pipe(pipefd) != 0) {
@@ -61,7 +61,7 @@ class TempTree {
   public:
     TempTree() {
         static std::atomic<int> counter{0};
-        root_ = fs::temp_directory_path() / ("warpinfer_cu_inc_" + std::to_string(getpid()) + "_" +
+        root_ = fs::temp_directory_path() / ("warp_cu_inc_" + std::to_string(getpid()) + "_" +
                                              std::to_string(counter.fetch_add(1)));
         fs::create_directories(root_);
     }
@@ -85,7 +85,7 @@ class TempTree {
 };
 
 TEST(CheckCuIncludesTest, CleanRepoTreePasses) {
-    const CommandResult res = run_check_script(fs::path(WARPINFER_SOURCE_DIR));
+    const CommandResult res = run_check_script(fs::path(WARP_SOURCE_DIR));
     EXPECT_EQ(res.exit_code, 0) << res.output;
 }
 

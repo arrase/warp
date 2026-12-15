@@ -1,6 +1,6 @@
 #include "warp_loader_test_helpers.cuh"
 
-#include "warpinfer/warp_loader.hpp"
+#include "warp/warp_loader.hpp"
 
 #include <cuda_runtime.h>
 #include <fcntl.h>
@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 using loader_test::launch_copy_bytes;
@@ -650,4 +650,4 @@ TEST(WarpLoaderGpuTest, PinnedLoaderMultiSliceTmpfsFallbackOnDevShm) {
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp

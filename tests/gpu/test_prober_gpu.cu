@@ -1,9 +1,9 @@
-#include "warpinfer.h"
-#include "warpinfer/cuda_driver_loader.hpp"
-#include "warpinfer/host_memory.hpp"
-#include "warpinfer/pinned_host_memory.hpp"
-#include "warpinfer/prober_core.hpp"
-#include "warpinfer/warp_loader.hpp"
+#include "warp.h"
+#include "warp/cuda_driver_loader.hpp"
+#include "warp/host_memory.hpp"
+#include "warp/pinned_host_memory.hpp"
+#include "warp/prober_core.hpp"
+#include "warp/warp_loader.hpp"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-namespace warpinfer {
+namespace warp {
 namespace {
 
 __global__ void copy_mapped_bytes_kernel(const uint8_t* src, uint8_t* dst, size_t count) {
@@ -34,9 +34,9 @@ __global__ void copy_mapped_bytes_kernel(const uint8_t* src, uint8_t* dst, size_
     }
 }
 
-[[nodiscard]] wi_prober_result_t make_empty_prober_result() noexcept {
-    wi_prober_result_t res{};
-    res.struct_size = static_cast<uint32_t>(sizeof(wi_prober_result_t));
+[[nodiscard]] warp_prober_result_t make_empty_prober_result() noexcept {
+    warp_prober_result_t res{};
+    res.struct_size = static_cast<uint32_t>(sizeof(warp_prober_result_t));
     return res;
 }
 
@@ -117,8 +117,8 @@ __global__ void copy_mapped_bytes_kernel(const uint8_t* src, uint8_t* dst, size_
     return std::nullopt;
 }
 
-void verify_common_metadata(const wi_prober_result_t& res) {
-    EXPECT_EQ(res.struct_size, static_cast<uint32_t>(sizeof(wi_prober_result_t)));
+void verify_common_metadata(const warp_prober_result_t& res) {
+    EXPECT_EQ(res.struct_size, static_cast<uint32_t>(sizeof(warp_prober_result_t)));
     EXPECT_EQ(res.device_index, 0);
     EXPECT_NE(res.gpu_name[0], '\0');
     EXPECT_NE(res.gpu_slug[0], '\0');
@@ -141,12 +141,12 @@ void verify_common_metadata(const wi_prober_result_t& res) {
     EXPECT_GT(res.vram_budget_for_arenas_bytes, 0ULL);
     EXPECT_EQ(res.vram_budget_for_arenas_bytes,
               sat_sub_u64(res.vram_usable_bytes, res.base_runtime_overhead_bytes));
-    EXPECT_NE(res.tier, static_cast<uint32_t>(WI_TIER_UNKNOWN));
+    EXPECT_NE(res.tier, static_cast<uint32_t>(WARP_TIER_UNKNOWN));
     EXPECT_GT(res.sm_clock_rated_mhz, 0U);
 
     EXPECT_GT(res.cpu_physical_cores, 0U);
     EXPECT_GE(res.cpu_worker_count, 1U);
-    EXPECT_LE(res.cpu_worker_count, WI_PROBER_MAX_WORKERS);
+    EXPECT_LE(res.cpu_worker_count, WARP_PROBER_MAX_WORKERS);
     std::unordered_set<uint32_t> seen_workers;
     seen_workers.reserve(res.cpu_worker_count);
     for (uint32_t i = 0; i < res.cpu_worker_count; ++i) {
@@ -161,7 +161,7 @@ void verify_common_metadata(const wi_prober_result_t& res) {
     EXPECT_LE(res.max_mlock_budget_bytes, res.max_pinned_ram_budget_bytes);
 }
 
-void verify_full_prober_result(const wi_prober_result_t& res, bool under_sanitizer) {
+void verify_full_prober_result(const warp_prober_result_t& res, bool under_sanitizer) {
     verify_common_metadata(res);
     EXPECT_EQ(res.benchmarks_skipped, 0U);
     EXPECT_GT(res.probe_duration_ms, 0.0);
@@ -232,52 +232,52 @@ void verify_full_prober_result(const wi_prober_result_t& res, bool under_sanitiz
 TEST(ProberGpuTest, FullProberRunMeetsSlaAndReportsAccurateHardware) {
     const bool under_sanitizer = is_under_compute_sanitizer();
 
-    wi_prober_result_t warmup = make_empty_prober_result();
-    ASSERT_EQ(wi_prober_run(nullptr, &warmup), WI_OK);
+    warp_prober_result_t warmup = make_empty_prober_result();
+    ASSERT_EQ(warp_prober_run(nullptr, &warmup), WARP_OK);
 
-    wi_prober_result_t res_null = make_empty_prober_result();
-    ASSERT_EQ(wi_prober_run(nullptr, &res_null), WI_OK);
+    warp_prober_result_t res_null = make_empty_prober_result();
+    ASSERT_EQ(warp_prober_run(nullptr, &res_null), WARP_OK);
     verify_full_prober_result(res_null, under_sanitizer);
 
-    wi_prober_options_t explicit_opts{};
-    explicit_opts.struct_size = static_cast<uint32_t>(sizeof(wi_prober_options_t));
+    warp_prober_options_t explicit_opts{};
+    explicit_opts.struct_size = static_cast<uint32_t>(sizeof(warp_prober_options_t));
     explicit_opts.device_index = 0;
     explicit_opts.desktop_reserve_bytes = 0ULL;
-    explicit_opts.flags = WI_PROBER_FLAG_NONE;
+    explicit_opts.flags = WARP_PROBER_FLAG_NONE;
     explicit_opts.reserved = 0U;
 
-    wi_prober_result_t res_explicit = make_empty_prober_result();
-    ASSERT_EQ(wi_prober_run(&explicit_opts, &res_explicit), WI_OK);
+    warp_prober_result_t res_explicit = make_empty_prober_result();
+    ASSERT_EQ(warp_prober_run(&explicit_opts, &res_explicit), WARP_OK);
     verify_full_prober_result(res_explicit, under_sanitizer);
 }
 
 TEST(ProberGpuTest, SkipBenchmarksFastPathAllocatesZeroBuffersAndMeetsThreeMs) {
-    wi_prober_options_t opts{};
-    opts.struct_size = static_cast<uint32_t>(sizeof(wi_prober_options_t));
+    warp_prober_options_t opts{};
+    opts.struct_size = static_cast<uint32_t>(sizeof(warp_prober_options_t));
     opts.device_index = 0;
     opts.desktop_reserve_bytes = 0ULL;
-    opts.flags = WI_PROBER_FLAG_SKIP_BENCHMARKS;
+    opts.flags = WARP_PROBER_FLAG_SKIP_BENCHMARKS;
     opts.reserved = 0U;
 
     for (int i = 0; i < 2; ++i) {
-        wi_prober_result_t warmup = make_empty_prober_result();
-        ASSERT_EQ(wi_prober_run(&opts, &warmup), WI_OK);
+        warp_prober_result_t warmup = make_empty_prober_result();
+        ASSERT_EQ(warp_prober_run(&opts, &warmup), WARP_OK);
     }
     EXPECT_EQ(PinnedHostMemory::global().active_pinned_bytes(), 0ULL);
     PinnedHostMemory::global().reset_peak();
 
-    std::array<wi_prober_result_t, 3> results{
+    std::array<warp_prober_result_t, 3> results{
         make_empty_prober_result(),
         make_empty_prober_result(),
         make_empty_prober_result(),
     };
-    std::array<wi_status_t, 3> statuses{WI_ERR_INTERNAL, WI_ERR_INTERNAL, WI_ERR_INTERNAL};
+    std::array<warp_status_t, 3> statuses{WARP_ERR_INTERNAL, WARP_ERR_INTERNAL, WARP_ERR_INTERNAL};
 
     struct rusage ru_before{};
     struct rusage ru_after{};
     ASSERT_EQ(::getrusage(RUSAGE_SELF, &ru_before), 0);
     for (size_t i = 0; i < results.size(); ++i) {
-        statuses[i] = wi_prober_run(&opts, &results[i]);
+        statuses[i] = warp_prober_run(&opts, &results[i]);
     }
     ASSERT_EQ(::getrusage(RUSAGE_SELF, &ru_after), 0);
 
@@ -289,8 +289,8 @@ TEST(ProberGpuTest, SkipBenchmarksFastPathAllocatesZeroBuffersAndMeetsThreeMs) {
 
     std::array<double, 3> durations_ms{};
     for (size_t i = 0; i < results.size(); ++i) {
-        ASSERT_EQ(statuses[i], WI_OK);
-        const wi_prober_result_t& res = results[i];
+        ASSERT_EQ(statuses[i], WARP_OK);
+        const warp_prober_result_t& res = results[i];
         verify_common_metadata(res);
         EXPECT_EQ(res.benchmarks_skipped, 1U);
         EXPECT_EQ(res.sm_clock_mhz, 0U);
@@ -320,42 +320,42 @@ TEST(ProberGpuTest, SkipBenchmarksFastPathAllocatesZeroBuffersAndMeetsThreeMs) {
 TEST(ProberGpuTest, DesktopReserveAndValidationEdgeCases) {
     constexpr uint64_t kReserveBytes = 256ULL * kMiB;
 
-    wi_prober_options_t reserve_opts{};
-    reserve_opts.struct_size = static_cast<uint32_t>(sizeof(wi_prober_options_t));
+    warp_prober_options_t reserve_opts{};
+    reserve_opts.struct_size = static_cast<uint32_t>(sizeof(warp_prober_options_t));
     reserve_opts.device_index = 0;
     reserve_opts.desktop_reserve_bytes = kReserveBytes;
-    reserve_opts.flags = WI_PROBER_FLAG_SKIP_BENCHMARKS;
+    reserve_opts.flags = WARP_PROBER_FLAG_SKIP_BENCHMARKS;
     reserve_opts.reserved = 0U;
 
-    wi_prober_result_t res = make_empty_prober_result();
-    ASSERT_EQ(wi_prober_run(&reserve_opts, &res), WI_OK);
+    warp_prober_result_t res = make_empty_prober_result();
+    ASSERT_EQ(warp_prober_run(&reserve_opts, &res), WARP_OK);
     EXPECT_EQ(res.desktop_reserve_bytes, kReserveBytes);
     EXPECT_EQ(res.vram_usable_bytes, sat_sub_u64(res.vram_free_bytes, kReserveBytes));
     EXPECT_EQ(res.vram_budget_for_arenas_bytes,
               sat_sub_u64(res.vram_usable_bytes, res.base_runtime_overhead_bytes));
 
-    wi_prober_options_t full_reserve_opts = reserve_opts;
+    warp_prober_options_t full_reserve_opts = reserve_opts;
     full_reserve_opts.desktop_reserve_bytes = res.vram_total_bytes;
-    wi_prober_result_t rejected = make_empty_prober_result();
-    EXPECT_EQ(wi_prober_run(&full_reserve_opts, &rejected), WI_ERR_UNSUPPORTED_GPU);
+    warp_prober_result_t rejected = make_empty_prober_result();
+    EXPECT_EQ(warp_prober_run(&full_reserve_opts, &rejected), WARP_ERR_UNSUPPORTED_GPU);
 
-    wi_prober_options_t bad_dev_opts = reserve_opts;
+    warp_prober_options_t bad_dev_opts = reserve_opts;
     bad_dev_opts.device_index = 999;
     bad_dev_opts.desktop_reserve_bytes = 0ULL;
-    wi_prober_result_t bad_dev_res = make_empty_prober_result();
-    EXPECT_EQ(wi_prober_run(&bad_dev_opts, &bad_dev_res), WI_ERR_INVALID_ARG);
+    warp_prober_result_t bad_dev_res = make_empty_prober_result();
+    EXPECT_EQ(warp_prober_run(&bad_dev_opts, &bad_dev_res), WARP_ERR_INVALID_ARG);
 
-    wi_prober_options_t bad_reserved_opts = reserve_opts;
+    warp_prober_options_t bad_reserved_opts = reserve_opts;
     bad_reserved_opts.desktop_reserve_bytes = 0ULL;
     bad_reserved_opts.reserved = 1U;
-    wi_prober_result_t bad_reserved_res = make_empty_prober_result();
-    EXPECT_EQ(wi_prober_run(&bad_reserved_opts, &bad_reserved_res), WI_ERR_INVALID_ARG);
+    warp_prober_result_t bad_reserved_res = make_empty_prober_result();
+    EXPECT_EQ(warp_prober_run(&bad_reserved_opts, &bad_reserved_res), WARP_ERR_INVALID_ARG);
 }
 
 TEST(ProberGpuTest, LazyDriverApiLoaderResolvesWithoutDynamicLinkage) {
     EXPECT_NE(resolve_cuda_driver_symbol("cuDriverGetVersion"), nullptr);
     EXPECT_NE(resolve_cuda_driver_symbol("cuMemGetInfo"), nullptr);
-    EXPECT_EQ(resolve_cuda_driver_symbol("cuWarpInferNonExistentSymbol_v999"), nullptr);
+    EXPECT_EQ(resolve_cuda_driver_symbol("cuWarpNonExistentSymbol_v999"), nullptr);
 
     using CuDriverGetVersionFn = int (*)(int*);
     CuDriverGetVersionFn get_version = nullptr;
@@ -444,7 +444,7 @@ TEST(ProberGpuTest, PinnedHostMemoryTwoPhaseLifecycleAndAccounting) {
 
         auto over_host = manager.reserve_unregistered(kBlockBytes);
         EXPECT_FALSE(over_host.ok());
-        EXPECT_EQ(over_host.status, WI_REFUSED_CAPACITY);
+        EXPECT_EQ(over_host.status, WARP_REFUSED_CAPACITY);
         EXPECT_EQ(manager.active_pinned_bytes(), 2ULL * kBlockBytes);
     }
 
@@ -456,7 +456,7 @@ TEST(ProberGpuTest, PinnedHostMemoryTwoPhaseLifecycleAndAccounting) {
     PinnedHostMemory mmu_tight(64ULL * kMiB, expected_mmu_each / 2ULL);
     auto over_mmu = mmu_tight.reserve_unregistered(kBlockBytes);
     EXPECT_FALSE(over_mmu.ok());
-    EXPECT_EQ(over_mmu.status, WI_REFUSED_CAPACITY);
+    EXPECT_EQ(over_mmu.status, WARP_REFUSED_CAPACITY);
     EXPECT_EQ(mmu_tight.active_pinned_bytes(), 0ULL);
     EXPECT_EQ(mmu_tight.active_mmu_vram_overhead_bytes(), 0ULL);
 }
@@ -488,4 +488,4 @@ TEST(ProberGpuTest, PinnedWarpArenaIntegratesWithGlobalPinnedHostMemory) {
 }
 
 } // namespace
-} // namespace warpinfer
+} // namespace warp
