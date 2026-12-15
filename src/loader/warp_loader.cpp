@@ -1,6 +1,9 @@
 #include "warpinfer/warp_loader.hpp"
 
+#include "format_internal.hpp"
+
 #include <cuda_runtime.h>
+#include <fcntl.h>
 
 #include <algorithm>
 #include <array>
@@ -19,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -918,11 +922,53 @@ struct StopPipelineOnUnwind {
     StopPipelineOnUnwind& operator=(StopPipelineOnUnwind&&) = delete;
 };
 
+int prepare_worker_buffered_fd(const PostReadPipelineConfig& cfg, int& read_fd) noexcept {
+    read_fd = -1;
+    if (cfg.read_mode != WarpReadMode::BufferedOnly) {
+        return -1;
+    }
+    // Per-worker file description avoids shared file->f_ra readahead thrashing on buffered
+    // pread, matching WarpFile::read_range_into().
+    const int local_fd = detail::open_proc_fd(cfg.file->buffered_fd());
+    read_fd = (local_fd >= 0) ? local_fd : cfg.file->buffered_fd();
+    if (read_fd >= 0) {
+        (void)::posix_fadvise(read_fd, static_cast<off_t>(cfg.file_offset),
+                              static_cast<off_t>(cfg.read_len), POSIX_FADV_SEQUENTIAL);
+    }
+    return local_fd;
+}
+
+bool read_post_read_chunk(PostReadPipelineState& state, int buffered_read_fd, uint64_t rel,
+                          uint64_t len, bool& local_direct, bool& local_fallback) {
+    if (buffered_read_fd >= 0) {
+        if (int err = 0; !detail::read_exact_pread(buffered_read_fd, state.cfg.arena->data() + rel,
+                                                   len, state.cfg.file_offset + rel, err)) {
+            const std::string detail_msg =
+                (err != 0) ? std::generic_category().message(err) : "unexpected EOF";
+            state.record_error("buffered pread failed: " + detail_msg);
+            return false;
+        }
+        return true;
+    }
+    auto read_res = state.cfg.file->read_chunk_into(
+        state.cfg.file_offset + rel, len, state.cfg.arena->data() + rel, state.cfg.read_mode);
+    if (!read_res.ok()) {
+        state.record_error(std::move(read_res.error));
+        return false;
+    }
+    local_direct = local_direct || read_res.value->used_direct_io;
+    local_fallback = local_fallback || read_res.value->fell_back_to_buffered;
+    return true;
+}
+
 void run_post_read_reader(PostReadPipelineState& state) noexcept {
     try {
         constexpr uint64_t kSliceBytes = PinnedWarpLoader::kRegisterSliceBytes;
         bool local_direct = false;
         bool local_fallback = false;
+        int buffered_read_fd = -1;
+        const detail::ScopedFd local_buffered_fd(
+            prepare_worker_buffered_fd(state.cfg, buffered_read_fd));
 
         while (!state.failed.load()) {
             const uint64_t chunk_idx = state.next_chunk.fetch_add(1ULL);
@@ -931,15 +977,10 @@ void run_post_read_reader(PostReadPipelineState& state) noexcept {
             }
             const uint64_t rel = chunk_idx * kPostReadChunkBytes;
             const uint64_t len = std::min<uint64_t>(kPostReadChunkBytes, state.cfg.read_len - rel);
-            auto read_res =
-                state.cfg.file->read_chunk_into(state.cfg.file_offset + rel, len,
-                                                state.cfg.arena->data() + rel, state.cfg.read_mode);
-            if (!read_res.ok()) {
-                state.record_error(std::move(read_res.error));
+            if (!read_post_read_chunk(state, buffered_read_fd, rel, len, local_direct,
+                                      local_fallback)) {
                 return;
             }
-            local_direct = local_direct || read_res.value->used_direct_io;
-            local_fallback = local_fallback || read_res.value->fell_back_to_buffered;
 
             const auto slice_idx = static_cast<size_t>(rel / kSliceBytes);
             if (state.slice_remaining[slice_idx].fetch_sub(1U, std::memory_order_acq_rel) == 1U) {

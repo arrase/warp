@@ -117,8 +117,9 @@ target_link_libraries(warp_format PRIVATE
 add_library(warp_loader STATIC
   src/loader/warp_loader.cpp
 )
-target_include_directories(warp_loader PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+target_include_directories(warp_loader
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/format"
 )
 target_link_libraries(warp_loader
   PUBLIC warp_format warp_prober

@@ -1047,6 +1047,27 @@ TEST(WarpLoaderGpuTest, PinnedLoaderMultiSlicePostReadPortableAndMappedOnNvme) {
                 << "zero-copy GPU mismatch at offset " << off;
         }
     }
+
+    // BufferedOnly multi-slice PostRead load: exercises per-worker buffered fd + sequential
+    // readahead across multiple 32 MiB registration slices.
+    {
+        PinnedLoadOptions opts;
+        opts.num_threads = 4U;
+        opts.register_mode = HostRegisterMode::Portable;
+        opts.register_order = RegisterOrder::PostRead;
+        opts.read_mode = WarpReadMode::BufferedOnly;
+
+        auto arena_res = PinnedWarpLoader::load_section(*wf_res.value, "dense", opts);
+        ASSERT_TRUE(arena_res.ok()) << arena_res.error;
+        const PinnedWarpArena& arena = *arena_res.value;
+
+        EXPECT_TRUE(arena.is_registered());
+        EXPECT_EQ(arena.registered_ranges().size(), 3U);
+        EXPECT_FALSE(arena.read_stats().used_direct_io);
+        EXPECT_FALSE(arena.read_stats().fell_back_to_buffered);
+        EXPECT_EQ(arena.read_stats().bytes_read, arena.mapped_size());
+        EXPECT_EQ(std::memcmp(arena.data(), payload.data(), payload.size()), 0);
+    }
 }
 
 TEST(WarpLoaderGpuTest, PinnedLoaderMultiSliceTmpfsFallbackOnDevShm) {
