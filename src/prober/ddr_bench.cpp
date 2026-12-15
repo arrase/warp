@@ -81,22 +81,28 @@ void pin_current_thread(uint32_t cpu_id) noexcept {
     CPU_FREE(set);
 }
 
-uint64_t stream_read_sse2(const __m128i* ptr, size_t num_bytes) noexcept {
-    const size_t num_vecs = num_bytes / sizeof(__m128i);
+__m128i load_vec128(const std::byte* ptr) noexcept {
+    __m128i vec{};
+    std::memcpy(&vec, ptr, sizeof(vec));
+    return vec;
+}
+
+uint64_t stream_read_sse2(const std::byte* ptr, size_t num_bytes) noexcept {
+    constexpr size_t kVecBytes = sizeof(__m128i);
     __m128i acc0 = _mm_setzero_si128();
     __m128i acc1 = _mm_setzero_si128();
     __m128i acc2 = _mm_setzero_si128();
     __m128i acc3 = _mm_setzero_si128();
 
-    for (size_t i = 0; i + 8U <= num_vecs; i += 8U) {
-        acc0 = _mm_xor_si128(acc0, _mm_load_si128(ptr + i));
-        acc1 = _mm_xor_si128(acc1, _mm_load_si128(ptr + i + 1U));
-        acc2 = _mm_xor_si128(acc2, _mm_load_si128(ptr + i + 2U));
-        acc3 = _mm_xor_si128(acc3, _mm_load_si128(ptr + i + 3U));
-        acc0 = _mm_xor_si128(acc0, _mm_load_si128(ptr + i + 4U));
-        acc1 = _mm_xor_si128(acc1, _mm_load_si128(ptr + i + 5U));
-        acc2 = _mm_xor_si128(acc2, _mm_load_si128(ptr + i + 6U));
-        acc3 = _mm_xor_si128(acc3, _mm_load_si128(ptr + i + 7U));
+    for (size_t off = 0; off + kChunkBytes <= num_bytes; off += kChunkBytes) {
+        acc0 = _mm_xor_si128(acc0, load_vec128(ptr + off));
+        acc1 = _mm_xor_si128(acc1, load_vec128(ptr + off + kVecBytes));
+        acc2 = _mm_xor_si128(acc2, load_vec128(ptr + off + (2U * kVecBytes)));
+        acc3 = _mm_xor_si128(acc3, load_vec128(ptr + off + (3U * kVecBytes)));
+        acc0 = _mm_xor_si128(acc0, load_vec128(ptr + off + (4U * kVecBytes)));
+        acc1 = _mm_xor_si128(acc1, load_vec128(ptr + off + (5U * kVecBytes)));
+        acc2 = _mm_xor_si128(acc2, load_vec128(ptr + off + (6U * kVecBytes)));
+        acc3 = _mm_xor_si128(acc3, load_vec128(ptr + off + (7U * kVecBytes)));
     }
 
     const __m128i combined = _mm_xor_si128(_mm_xor_si128(acc0, acc1), _mm_xor_si128(acc2, acc3));
@@ -171,32 +177,31 @@ struct PhaseTimer {
 
 template <typename CompletionFn>
 void run_static_ddr_worker(size_t idx, uint32_t cpu_id, WorkerSlice slice, std::byte* base_bytes,
-                           const __m128i* base_vecs, std::barrier<CompletionFn>& sync_point) {
+                           std::barrier<CompletionFn>& sync_point) {
     pin_current_thread(cpu_id);
     first_touch_range(base_bytes, slice.offset, slice.size, idx);
 
-    const __m128i* const slice_vecs = base_vecs + (slice.offset / sizeof(__m128i));
+    const std::byte* const slice_bytes = base_bytes + slice.offset;
 
     sync_point.arrive_and_wait();
-    do_not_optimize(stream_read_sse2(slice_vecs, slice.size));
+    do_not_optimize(stream_read_sse2(slice_bytes, slice.size));
     sync_point.arrive_and_wait();
 
     for (size_t pass = 0; pass < kTimedPasses; ++pass) {
-        do_not_optimize(stream_read_sse2(slice_vecs, slice.size));
+        do_not_optimize(stream_read_sse2(slice_bytes, slice.size));
         sync_point.arrive_and_wait();
     }
 }
 
-uint64_t scan_dynamic_pass(const __m128i* base_vecs, size_t chunk_count,
+uint64_t scan_dynamic_pass(const std::byte* base_bytes, size_t chunk_count,
                            std::atomic<size_t>& next_chunk) noexcept {
-    constexpr size_t kChunkVecs = kDynamicChunkBytes / sizeof(__m128i);
     uint64_t acc = 0ULL;
     for (;;) {
         const size_t chunk = next_chunk.fetch_add(1U);
         if (chunk >= chunk_count) {
             break;
         }
-        acc ^= stream_read_sse2(base_vecs + (chunk * kChunkVecs), kDynamicChunkBytes);
+        acc ^= stream_read_sse2(base_bytes + (chunk * kDynamicChunkBytes), kDynamicChunkBytes);
     }
     return acc;
 }
@@ -206,7 +211,6 @@ struct DynamicDdrContext {
     std::atomic<size_t> touch_cursor{0U};
     std::atomic<size_t> pass_cursor{0U};
     std::byte* base_bytes = nullptr;
-    const __m128i* base_vecs = nullptr;
 };
 
 template <typename CompletionFn>
@@ -223,11 +227,11 @@ void run_dynamic_ddr_worker(size_t idx, uint32_t cpu_id, DynamicDdrContext& ctx,
     }
 
     sync_point.arrive_and_wait();
-    do_not_optimize(scan_dynamic_pass(ctx.base_vecs, ctx.chunk_count, ctx.pass_cursor));
+    do_not_optimize(scan_dynamic_pass(ctx.base_bytes, ctx.chunk_count, ctx.pass_cursor));
     sync_point.arrive_and_wait();
 
     for (size_t pass = 0; pass < kTimedPasses; ++pass) {
-        do_not_optimize(scan_dynamic_pass(ctx.base_vecs, ctx.chunk_count, ctx.pass_cursor));
+        do_not_optimize(scan_dynamic_pass(ctx.base_bytes, ctx.chunk_count, ctx.pass_cursor));
         sync_point.arrive_and_wait();
     }
 }
@@ -315,7 +319,6 @@ double measure_cpu_ddr_bw_gbs(std::span<const uint32_t> worker_cpu_ids, uint64_t
     }
 
     std::byte* const base_bytes = mapping.data();
-    const auto* const base_vecs = reinterpret_cast<const __m128i*>(base_bytes);
     std::array<double, kTimedPasses> pass_durations_s{};
     size_t measured_bytes = 0U;
 
@@ -325,7 +328,6 @@ double measure_cpu_ddr_bw_gbs(std::span<const uint32_t> worker_cpu_ids, uint64_t
         DynamicDdrContext ctx{
             .chunk_count = chunk_count,
             .base_bytes = base_bytes,
-            .base_vecs = base_vecs,
         };
         std::barrier<PhaseTimer> sync_point(static_cast<std::ptrdiff_t>(num_workers),
                                             PhaseTimer(pass_durations_s, &ctx.pass_cursor));
@@ -348,15 +350,14 @@ double measure_cpu_ddr_bw_gbs(std::span<const uint32_t> worker_cpu_ids, uint64_t
         measured_bytes = partition.total_bytes;
         std::barrier<PhaseTimer> sync_point(static_cast<std::ptrdiff_t>(num_workers),
                                             PhaseTimer(pass_durations_s, nullptr));
-        run_worker_pool(
-            num_workers, sync_point,
-            [worker_cpu_ids, &partition, base_bytes, base_vecs, &sync_point](size_t idx) {
-                const uint32_t cpu_id = worker_cpu_ids[idx];
-                const WorkerSlice slice = partition.slices[idx];
-                return [base_bytes, base_vecs, &sync_point, idx, cpu_id, slice] {
-                    run_static_ddr_worker(idx, cpu_id, slice, base_bytes, base_vecs, sync_point);
-                };
-            });
+        run_worker_pool(num_workers, sync_point,
+                        [worker_cpu_ids, &partition, base_bytes, &sync_point](size_t idx) {
+                            const uint32_t cpu_id = worker_cpu_ids[idx];
+                            const WorkerSlice slice = partition.slices[idx];
+                            return [base_bytes, &sync_point, idx, cpu_id, slice] {
+                                run_static_ddr_worker(idx, cpu_id, slice, base_bytes, sync_point);
+                            };
+                        });
     }
 
     std::ranges::sort(pass_durations_s);

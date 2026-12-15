@@ -109,33 +109,26 @@ class ScopedCpuSet {
   public:
     ScopedCpuSet() noexcept = default;
 
-    explicit ScopedCpuSet(size_t num_cpus) noexcept
-        : set_(CPU_ALLOC(num_cpus)), bytes_(set_ != nullptr ? CPU_ALLOC_SIZE(num_cpus) : 0U) {
-        if (set_ != nullptr) {
-            CPU_ZERO_S(bytes_, set_);
-        }
-    }
+    explicit ScopedCpuSet(size_t num_cpus) noexcept { (void)allocate(num_cpus); }
 
     ~ScopedCpuSet() noexcept { reset(); }
 
     ScopedCpuSet(const ScopedCpuSet&) = delete;
     ScopedCpuSet& operator=(const ScopedCpuSet&) = delete;
     ScopedCpuSet(ScopedCpuSet&&) = delete;
+    ScopedCpuSet& operator=(ScopedCpuSet&&) = delete;
 
-    ScopedCpuSet& operator=(ScopedCpuSet&& other) noexcept {
-        if (this != &other) {
-            reset();
-            set_ = std::exchange(other.set_, nullptr);
-            bytes_ = std::exchange(other.bytes_, 0U);
+    bool allocate(size_t num_cpus) noexcept {
+        reset();
+        set_ = CPU_ALLOC(num_cpus);
+        if (set_ == nullptr) {
+            return false;
         }
-        return *this;
+        bytes_ = CPU_ALLOC_SIZE(num_cpus);
+        CPU_ZERO_S(bytes_, set_);
+        return true;
     }
 
-    [[nodiscard]] bool valid() const noexcept { return set_ != nullptr; }
-    [[nodiscard]] cpu_set_t* get() const noexcept { return set_; }
-    [[nodiscard]] size_t bytes() const noexcept { return bytes_; }
-
-  private:
     void reset() noexcept {
         if (set_ != nullptr) {
             CPU_FREE(set_);
@@ -144,6 +137,11 @@ class ScopedCpuSet {
         }
     }
 
+    [[nodiscard]] bool valid() const noexcept { return set_ != nullptr; }
+    [[nodiscard]] cpu_set_t* get() const noexcept { return set_; }
+    [[nodiscard]] size_t bytes() const noexcept { return bytes_; }
+
+  private:
     cpu_set_t* set_ = nullptr;
     size_t bytes_ = 0U;
 };
@@ -191,18 +189,18 @@ class ScopedAffinityRestore {
     ScopedAffinityRestore() noexcept {
         for (auto num_cpus = static_cast<size_t>(CPU_SETSIZE); num_cpus <= kMaxDynamicCpuCount;
              num_cpus *= 2U) {
-            ScopedCpuSet set(num_cpus);
-            if (!set.valid()) {
+            if (!saved_.allocate(num_cpus)) {
                 return;
             }
-            if (::sched_getaffinity(0, set.bytes(), set.get()) == 0) {
-                saved_ = std::move(set);
+            if (::sched_getaffinity(0, saved_.bytes(), saved_.get()) == 0) {
                 return;
             }
             if (errno != EINVAL) {
+                saved_.reset();
                 return;
             }
         }
+        saved_.reset();
     }
 
     ~ScopedAffinityRestore() noexcept {
