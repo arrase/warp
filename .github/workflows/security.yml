@@ -29,13 +29,9 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Audit tools/bench dependencies
-        working-directory: tools/bench
-        run: uv export --frozen --no-hashes --no-emit-project | uvx pip-audit==2.10.1 -r /dev/stdin
-
-      - name: Audit tools/golden dependencies
-        working-directory: tools/golden
-        run: uv export --frozen --no-hashes --no-emit-project | uvx pip-audit==2.10.1 -r /dev/stdin
+      - name: Audit tools workspace dependencies
+        working-directory: tools
+        run: uv export --frozen --all-packages --no-hashes --no-emit-workspace | uvx pip-audit==2.10.1 -r /dev/stdin
 
   dependency-review:
     name: Dependency review

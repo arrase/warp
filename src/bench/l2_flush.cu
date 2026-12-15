@@ -1,4 +1,4 @@
-#include "warpinfer/l2_flush.hpp"
+#include "l2_flush.hpp"
 
 #include <cuda_runtime.h>
 

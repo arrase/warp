@@ -1,6 +1,6 @@
-#include "warpinfer/bench.hpp"
+#include "bench.hpp"
+#include "l2_flush.hpp"
 #include "warpinfer/hash.hpp"
-#include "warpinfer/l2_flush.hpp"
 #include "warpinfer/warp_format.hpp"
 
 #include <fcntl.h>

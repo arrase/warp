@@ -1,7 +1,7 @@
+#include "bench.hpp"
 #include "bench_gpu_common.cuh"
-#include "warpinfer/bench.hpp"
+#include "l2_flush.hpp"
 #include "warpinfer/cublaslt.hpp"
-#include "warpinfer/l2_flush.hpp"
 #include "warpinfer/warp_format.hpp"
 
 #include <cuda_runtime.h>

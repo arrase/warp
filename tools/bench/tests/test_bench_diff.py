@@ -1,4 +1,4 @@
-"""Tests for tools/bench/bench_diff.py."""
+"""Tests for warp_bench.bench_diff."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ from typing import Any
 
 import pytest
 
-from bench_diff import compare_runs
+from warp_bench.bench_diff import compare_runs
 
-BENCH_DIFF_SCRIPT = Path(__file__).resolve().parent.parent / "bench_diff.py"
+BENCH_DIFF_SCRIPT = Path(__file__).resolve().parents[1] / "src" / "warp_bench" / "bench_diff.py"
 
 
 def make_case(

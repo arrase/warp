@@ -1,0 +1,43 @@
+add_library(warp_bench_core STATIC
+  bench_core.cpp
+)
+add_dependencies(warp_bench_core warp_git_sha)
+target_include_directories(warp_bench_core
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
+  PRIVATE "${CMAKE_BINARY_DIR}/generated"
+)
+target_link_libraries(warp_bench_core
+  PUBLIC warp_platform warp_prober_core warp_format
+  PRIVATE nlohmann_json::nlohmann_json
+)
+target_compile_definitions(warp_bench_core PRIVATE
+  WARPINFER_BUILD_TYPE="$<CONFIG>"
+)
+
+add_library(warp_bench STATIC
+  bench_gpu.cu
+  bench_gemm_ref.cu
+  bench_vmm.cu
+  l2_flush.cu
+)
+set_target_properties(warp_bench PROPERTIES
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+target_link_libraries(warp_bench
+  PUBLIC warp_bench_core
+  PRIVATE warp_loader warp_cublaslt warp_vmm CUDA::cudart_static
+)
+
+add_executable(warp-bench
+  main.cpp
+)
+set_target_properties(warp-bench PROPERTIES
+  OUTPUT_NAME warp-bench
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+target_link_libraries(warp-bench PRIVATE
+  warp_bench
+  CUDA::cudart_static
+)

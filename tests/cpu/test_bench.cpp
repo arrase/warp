@@ -1,4 +1,4 @@
-#include "warpinfer/bench.hpp"
+#include "bench.hpp"
 #include "warpinfer/cublaslt.hpp"
 
 #include <dlfcn.h>
@@ -10,6 +10,7 @@
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -350,6 +351,45 @@ TEST(JsonSchemaTest, SerializesPopulatedProberRooflineWithFrozenKeys) {
     EXPECT_EQ(jr.at("l2_cache_bytes").get<uint64_t>(), 33554432ULL);
     EXPECT_EQ(jr.at("cpu_llc_bytes").get<uint64_t>(), 31457280ULL);
     EXPECT_DOUBLE_EQ(jr.at("probe_duration_ms").get<double>(), 28.4);
+}
+
+TEST(JsonSchemaTest, FormatsEachCaseOnSingleCompactLineAndEmptyCasesInline) {
+    const BenchResult result = make_sample_bench_result();
+    const std::string json_text = to_json(result);
+    const auto parsed = nlohmann::json::parse(json_text);
+    ASSERT_EQ(parsed.at("cases").size(), 2U);
+
+    std::istringstream stream(json_text);
+    std::string line;
+    bool in_cases = false;
+    std::vector<std::string> case_lines;
+    while (std::getline(stream, line)) {
+        if (line == "  \"cases\": [") {
+            in_cases = true;
+            continue;
+        }
+        if (in_cases) {
+            if (line == "  ],") {
+                break;
+            }
+            case_lines.push_back(line);
+        }
+    }
+
+    ASSERT_TRUE(in_cases);
+    ASSERT_EQ(case_lines.size(), 2U);
+    EXPECT_TRUE(case_lines[0].starts_with("    {"));
+    EXPECT_TRUE(case_lines[0].ends_with("},"));
+    EXPECT_TRUE(case_lines[1].starts_with("    {"));
+    EXPECT_TRUE(case_lines[1].ends_with("}"));
+    EXPECT_EQ(nlohmann::json::parse(case_lines[0].substr(4U, case_lines[0].size() - 5U)),
+              parsed.at("cases").at(0));
+    EXPECT_EQ(nlohmann::json::parse(case_lines[1].substr(4U)), parsed.at("cases").at(1));
+
+    const std::string empty_text = to_json(BenchResult{});
+    const auto parsed_empty = nlohmann::json::parse(empty_text);
+    ASSERT_TRUE(parsed_empty.at("cases").empty());
+    EXPECT_NE(empty_text.find("  \"cases\": [],\n"), std::string::npos);
 }
 
 TEST(HostMetadataTest, ReportsCpuModelIsaBuildInfoAndRssWithoutGpu) {

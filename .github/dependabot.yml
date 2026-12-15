@@ -1,9 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: "uv"
-    directories:
-      - "/tools/bench"
-      - "/tools/golden"
+    directory: "/tools"
     schedule:
       interval: "weekly"
     cooldown:

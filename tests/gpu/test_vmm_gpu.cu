@@ -4,7 +4,7 @@
 #include "warpinfer/nvml.hpp"
 #include "warpinfer/prober_core.hpp"
 #include "warpinfer/vmm.hpp"
-#include "warpinfer/vmm_core.hpp"
+#include "warpinfer/vmm_arenas.hpp"
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>

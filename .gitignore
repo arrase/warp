@@ -1,7 +1,6 @@
 build/
 build-coverage/
 .venv/
-tools/*/.venv/
 __pycache__/
 *.pyc
 .pytest_cache/

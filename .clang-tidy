@@ -27,6 +27,6 @@ Checks: >-
   -readability-math-missing-parentheses,
   -readability-use-anyofallof
 WarningsAsErrors: '*'
-HeaderFilterRegex: '.*/(include/warpinfer|src)/.*'
+HeaderFilterRegex: '.*/src/.*'
 ExcludeHeaderFilterRegex: '.*/(_deps|build|build-coverage)/.*'
 FormatStyle: file

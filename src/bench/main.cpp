@@ -1,4 +1,4 @@
-#include "warpinfer/bench.hpp"
+#include "bench.hpp"
 
 #include <exception>
 #include <fstream>

@@ -1,0 +1,887 @@
+#include "golden.hpp"
+#include "warp_convert_test_helpers.hpp"
+#include "warpinfer/safetensors.hpp"
+#include "warpinfer/warp_convert.hpp"
+#include "warpinfer/warp_format.hpp"
+#include "warpinfer/warp_verify.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <iostream>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace warpinfer {
+namespace {
+
+std::vector<double> decode_raw_to_f64(std::span<const std::byte> raw, WarpCodec codec) {
+    if (codec == WarpCodec::F32) {
+        const size_t n = raw.size() / sizeof(uint32_t);
+        std::vector<double> out(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t bits = 0;
+            const auto slice = raw.subspan(i * sizeof(bits), sizeof(bits));
+            std::memcpy(&bits, slice.data(), sizeof(bits));
+            out[i] = static_cast<double>(std::bit_cast<float>(bits));
+        }
+        return out;
+    }
+    const size_t n = raw.size() / sizeof(uint16_t);
+    std::vector<double> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        uint16_t bits = 0;
+        const auto slice = raw.subspan(i * sizeof(bits), sizeof(bits));
+        std::memcpy(&bits, slice.data(), sizeof(bits));
+        out[i] = (codec == WarpCodec::BF16) ? bf16_to_f64(bits) : f16_to_f64(bits);
+    }
+    return out;
+}
+
+std::vector<double> floats_to_doubles(std::span<const float> vals) {
+    std::vector<double> out(vals.size());
+    for (size_t i = 0; i < vals.size(); ++i) {
+        out[i] = static_cast<double>(vals[i]);
+    }
+    return out;
+}
+
+TEST(WarpConvertVerifyTest, SingleFileAndShardedRoundtripBitExactParity) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
+
+    StringMap<const SyntheticTensor*> by_name;
+    for (const SyntheticTensor& t : tensors) {
+        by_name.emplace(t.name, &t);
+    }
+
+    const auto single_dir = tmp.path / "models--google--gemma-4-12B-it-qat-q4_0-unquantized" /
+                            "snapshots" / "deadbeef1234";
+    const auto sharded_dir = tmp.path / "sharded_ckpt";
+    write_synthetic_gemma4_checkpoint(single_dir, tensors, false);
+    write_synthetic_gemma4_checkpoint(sharded_dir, tensors, true);
+
+    const auto single_warp = tmp.path / "single.warp";
+    const auto sharded_warp = tmp.path / "sharded.warp";
+
+    ConvertOptions single_opts;
+    single_opts.input_dir = single_dir;
+    single_opts.output_path = single_warp;
+    single_opts.num_threads = 2U;
+    const auto single_res = convert_hf_to_warp(single_opts);
+    ASSERT_TRUE(single_res.ok()) << single_res.error;
+    EXPECT_EQ(single_res.value->arch_id, WarpArchId::GEMMA4_UNIFIED);
+    EXPECT_EQ(single_res.value->model_id, "gemma4:12b-it-qat");
+    EXPECT_EQ(single_res.value->section_count, 5U);
+    EXPECT_EQ(single_res.value->tensor_count, 24U);
+    EXPECT_EQ(single_res.value->quantized_tensors, 8U);
+
+    ConvertOptions sharded_opts;
+    sharded_opts.input_dir = sharded_dir;
+    sharded_opts.output_path = sharded_warp;
+    sharded_opts.upstream_repo = "google/gemma-4-12B-it-qat-q4_0-unquantized";
+    sharded_opts.upstream_revision = "deadbeef1234";
+    sharded_opts.num_threads = 2U;
+    const auto sharded_res = convert_hf_to_warp(sharded_opts);
+    ASSERT_TRUE(sharded_res.ok()) << sharded_res.error;
+    // Single-file and sharded checkpoints with identical metadata & weights must be deterministic.
+    EXPECT_EQ(single_res.value->header_sha256_hex, sharded_res.value->header_sha256_hex);
+    EXPECT_EQ(single_res.value->file_size, sharded_res.value->file_size);
+
+    const std::array<std::filesystem::path, 2> warp_paths{single_warp, sharded_warp};
+    for (const std::filesystem::path& warp_path : warp_paths) {
+        const VerifyReport quick = verify_warp_file(warp_path, VerifyOptions{.quick = true});
+        EXPECT_TRUE(quick.valid) << verify_report_to_text(quick);
+        EXPECT_TRUE(quick.quick);
+        EXPECT_EQ(quick.section_count, 5U);
+        EXPECT_EQ(quick.tensor_count, 24U);
+        for (const auto& s : quick.sections) {
+            EXPECT_FALSE(s.sha256_verified);
+        }
+
+        const VerifyReport full =
+            verify_warp_file(warp_path, VerifyOptions{.quick = false, .num_threads = 2U});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+        EXPECT_FALSE(full.quick);
+        EXPECT_TRUE(full.errors.empty());
+        EXPECT_EQ(full.arch_name, "gemma4_unified");
+        for (const auto& s : full.sections) {
+            EXPECT_TRUE(s.sha256_verified) << s.name;
+        }
+
+        // Verify JSON and text serialization.
+        const nlohmann::json report_json = nlohmann::json::parse(verify_report_to_json(full));
+        EXPECT_TRUE(report_json.at("valid").get<bool>());
+        EXPECT_EQ(report_json.at("arch_name").get<std::string>(), "gemma4_unified");
+        EXPECT_EQ(report_json.at("section_count").get<uint32_t>(), 5U);
+        EXPECT_EQ(report_json.at("tensor_count").get<size_t>(), 24U);
+        EXPECT_EQ(report_json.at("sections").size(), 5U);
+        EXPECT_NE(verify_report_to_text(full).find("PASS"), std::string::npos);
+
+        // Inspect meta section fields and exact footprint sizes.
+        auto wf_res = WarpFile::open(warp_path);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        const WarpFile& wf = *wf_res.value;
+
+        auto meta_text = wf.read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_EQ(meta.at("schema_version").get<int>(), 1);
+        EXPECT_EQ(meta.at("model_id").get<std::string>(), "gemma4:12b-it-qat");
+        EXPECT_EQ(meta.at("arch").get<std::string>(), "gemma4_unified");
+        EXPECT_EQ(meta.at("pipeline").get<std::string>(), "A");
+        EXPECT_EQ(meta.at("upstream_repo").get<std::string>(),
+                  "google/gemma-4-12B-it-qat-q4_0-unquantized");
+        EXPECT_EQ(meta.at("upstream_revision").get<std::string>(), "deadbeef1234");
+        EXPECT_EQ(meta.at("tokenizer_format").get<std::string>(), "hf_tokenizer_json");
+        EXPECT_TRUE(meta.at("capabilities").at("tie_word_embeddings").get<bool>());
+        EXPECT_FALSE(meta.at("capabilities").at("vision").get<bool>());
+        EXPECT_TRUE(meta.at("hf_config").is_object());
+        EXPECT_TRUE(meta.at("generation_config").is_object());
+        EXPECT_TRUE(meta.at("tokenizer_config").is_object());
+        EXPECT_TRUE(meta.at("chat_template").is_string());
+
+        const nlohmann::json& fp = meta.at("footprint");
+        for (const std::string_view sec_name :
+             {"meta", "tokenizer", "tensors.index", "embeddings", "dense"}) {
+            const SectionEntry* sec = wf.find_section(sec_name);
+            ASSERT_NE(sec, nullptr) << sec_name;
+            EXPECT_EQ(fp.at(std::string(sec_name)).get<uint64_t>(), sec->size) << sec_name;
+        }
+
+        // Verify tensors.index exact execution order and fused_slices.
+        auto idx_res = wf.load_tensor_index();
+        ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+        const WarpTensorIndex& idx = *idx_res.value;
+        ASSERT_EQ(idx.tensors.size(), 24U);
+
+        const std::vector<std::string> expected_order{
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+            "model.language_model.layers.0.self_attn.qkv_proj.weight",
+            "model.language_model.layers.0.self_attn.q_norm.weight",
+            "model.language_model.layers.0.self_attn.k_norm.weight",
+            "model.language_model.layers.0.self_attn.o_proj.weight",
+            "model.language_model.layers.0.post_attention_layernorm.weight",
+            "model.language_model.layers.0.pre_feedforward_layernorm.weight",
+            "model.language_model.layers.0.mlp.gate_up_proj.weight",
+            "model.language_model.layers.0.mlp.down_proj.weight",
+            "model.language_model.layers.0.post_feedforward_layernorm.weight",
+            "model.language_model.layers.0.layer_scalar",
+            "model.language_model.layers.1.input_layernorm.weight",
+            "model.language_model.layers.1.self_attn.qk_proj.weight",
+            "model.language_model.layers.1.self_attn.q_norm.weight",
+            "model.language_model.layers.1.self_attn.k_norm.weight",
+            "model.language_model.layers.1.self_attn.o_proj.weight",
+            "model.language_model.layers.1.post_attention_layernorm.weight",
+            "model.language_model.layers.1.pre_feedforward_layernorm.weight",
+            "model.language_model.layers.1.mlp.gate_up_proj.weight",
+            "model.language_model.layers.1.mlp.down_proj.weight",
+            "model.language_model.layers.1.post_feedforward_layernorm.weight",
+            "model.language_model.layers.1.layer_scalar",
+            "model.language_model.norm.weight",
+        };
+        for (size_t i = 0; i < expected_order.size(); ++i) {
+            EXPECT_EQ(idx.tensors[i].name, expected_order[i]) << "at index " << i;
+        }
+
+        // Verify F32 norms/scalars are never downcast.
+        const WarpTensorDesc* f32_norm =
+            idx.find("model.language_model.layers.0.input_layernorm.weight");
+        ASSERT_NE(f32_norm, nullptr);
+        EXPECT_EQ(f32_norm->codec, WarpCodec::F32);
+        const WarpTensorDesc* f32_scalar = idx.find("model.language_model.layers.1.layer_scalar");
+        ASSERT_NE(f32_scalar, nullptr);
+        EXPECT_EQ(f32_scalar->codec, WarpCodec::F32);
+
+        // Verify fused_slices metadata.
+        const WarpTensorDesc* qkv0 =
+            idx.find("model.language_model.layers.0.self_attn.qkv_proj.weight");
+        ASSERT_NE(qkv0, nullptr);
+        ASSERT_EQ(qkv0->fused_slices.size(), 3U);
+        EXPECT_EQ(qkv0->fused_slices[0].name, "q_proj");
+        EXPECT_EQ(qkv0->fused_slices[0].rows, 128U);
+        EXPECT_EQ(qkv0->fused_slices[1].name, "k_proj");
+        EXPECT_EQ(qkv0->fused_slices[1].rows, 64U);
+        EXPECT_EQ(qkv0->fused_slices[2].name, "v_proj");
+        EXPECT_EQ(qkv0->fused_slices[2].rows, 64U);
+
+        const WarpTensorDesc* qk1 =
+            idx.find("model.language_model.layers.1.self_attn.qk_proj.weight");
+        ASSERT_NE(qk1, nullptr);
+        ASSERT_EQ(qk1->fused_slices.size(), 2U);
+        EXPECT_EQ(qk1->fused_slices[0].name, "q_proj");
+        EXPECT_EQ(qk1->fused_slices[0].rows, 128U);
+        EXPECT_EQ(qk1->fused_slices[1].name, "k_proj");
+        EXPECT_EQ(qk1->fused_slices[1].rows, 64U);
+
+        // Numerical bit-exact round-trip check for EVERY tensor via compare_tensors().
+        auto emb_bytes_res = wf.read_section_bytes("embeddings");
+        ASSERT_TRUE(emb_bytes_res.ok()) << emb_bytes_res.error;
+        auto dense_bytes_res = wf.read_section_bytes("dense");
+        ASSERT_TRUE(dense_bytes_res.ok()) << dense_bytes_res.error;
+
+        const Tolerances exact_tol{
+            .max_abs_err = 0.0,
+            .max_rel_l2_err = 0.0,
+            .min_cosine_similarity = 1.0,
+        };
+
+        for (const WarpTensorDesc& desc : idx.tensors) {
+            const auto& sec_bytes =
+                (desc.section == "embeddings") ? *emb_bytes_res.value : *dense_bytes_res.value;
+
+            if (desc.codec != WarpCodec::INT4_SYM_G32) {
+                const auto it = by_name.find(desc.name);
+                ASSERT_NE(it, by_name.end()) << desc.name;
+                const auto raw_span = std::span<const std::byte>(
+                    sec_bytes.data() + desc.data_offset, static_cast<size_t>(desc.data_size));
+                ASSERT_EQ(raw_span.size(), it->second->raw_bytes.size()) << desc.name;
+                EXPECT_EQ(
+                    std::memcmp(raw_span.data(), it->second->raw_bytes.data(), raw_span.size()), 0)
+                    << desc.name;
+
+                const std::vector<double> got = decode_raw_to_f64(raw_span, desc.codec);
+                const CompareReport cmp =
+                    compare_tensors(it->second->expected_f64, got, desc.shape, exact_tol);
+                EXPECT_TRUE(cmp.passed) << desc.name << ": " << cmp.error;
+                EXPECT_DOUBLE_EQ(cmp.metrics.max_abs_err, 0.0) << desc.name;
+                EXPECT_DOUBLE_EQ(cmp.metrics.rel_l2_err, 0.0) << desc.name;
+                EXPECT_DOUBLE_EQ(cmp.metrics.cosine_similarity, 1.0) << desc.name;
+                continue;
+            }
+
+            EXPECT_EQ(desc.scales_dtype, kWarpInt4ScalesDtype) << desc.name;
+            EXPECT_EQ(desc.scale_layout, kWarpInt4ScaleLayout) << desc.name;
+            EXPECT_EQ(desc.codes_layout, kWarpInt4CodesLayout) << desc.name;
+
+            const auto codes_span = std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(sec_bytes.data() + desc.data_offset),
+                static_cast<size_t>(desc.data_size));
+            const auto scales_span = std::span<const uint16_t>(
+                reinterpret_cast<const uint16_t*>(sec_bytes.data() + desc.scales_offset),
+                static_cast<size_t>(desc.scales_size / sizeof(uint16_t)));
+
+            if (desc.fused_slices.empty()) {
+                const auto it = by_name.find(desc.name);
+                ASSERT_NE(it, by_name.end()) << desc.name;
+                auto dq =
+                    dequantize_int4_sym_g32(codes_span, scales_span, desc.shape[0], desc.shape[1]);
+                ASSERT_TRUE(dq.ok()) << dq.error;
+                const std::vector<double> got = floats_to_doubles(*dq.value);
+                const CompareReport cmp =
+                    compare_tensors(it->second->expected_f64, got, desc.shape, exact_tol);
+                EXPECT_TRUE(cmp.passed) << desc.name << ": " << cmp.error;
+                EXPECT_DOUBLE_EQ(cmp.metrics.max_abs_err, 0.0) << desc.name;
+                EXPECT_DOUBLE_EQ(cmp.metrics.rel_l2_err, 0.0) << desc.name;
+                EXPECT_DOUBLE_EQ(cmp.metrics.cosine_similarity, 1.0) << desc.name;
+            } else {
+                const size_t suffix_pos = desc.name.rfind('.');
+                ASSERT_NE(suffix_pos, std::string::npos);
+                const size_t proj_pos = desc.name.rfind('.', suffix_pos - 1U);
+                ASSERT_NE(proj_pos, std::string::npos);
+                const std::string module_prefix = desc.name.substr(0, proj_pos + 1U);
+
+                uint64_t row_start = 0;
+                for (const WarpFusedSlice& slice : desc.fused_slices) {
+                    const std::string src_name = module_prefix + slice.name + ".weight";
+                    const auto it = by_name.find(src_name);
+                    ASSERT_NE(it, by_name.end()) << src_name;
+
+                    auto dq = dequantize_int4_sym_g32_rows(codes_span, scales_span, desc.shape[0],
+                                                           desc.shape[1], row_start, slice.rows);
+                    ASSERT_TRUE(dq.ok()) << dq.error;
+                    const std::vector<double> got = floats_to_doubles(*dq.value);
+                    const CompareReport cmp = compare_tensors(it->second->expected_f64, got,
+                                                              it->second->shape, exact_tol);
+                    EXPECT_TRUE(cmp.passed) << src_name << ": " << cmp.error;
+                    EXPECT_DOUBLE_EQ(cmp.metrics.max_abs_err, 0.0) << src_name;
+                    EXPECT_DOUBLE_EQ(cmp.metrics.rel_l2_err, 0.0) << src_name;
+                    EXPECT_DOUBLE_EQ(cmp.metrics.cosine_similarity, 1.0) << src_name;
+                    row_start += slice.rows;
+                }
+            }
+        }
+    }
+}
+
+TEST(WarpConvertVerifyTest, HfHubCacheSymlinkShardedCheckpoint) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
+
+    const auto repo_dir = tmp.path / "models--google--gemma-4-test";
+    const auto blobs_dir = repo_dir / "blobs";
+    const auto snap_dir = repo_dir / "snapshots" / "0123456789abcdef";
+    std::filesystem::create_directories(blobs_dir);
+    write_synthetic_gemma4_metadata(snap_dir);
+
+    const size_t split = tensors.size() / 2U;
+    const auto blob1 = blobs_dir / "sha256_blob_00001";
+    const auto blob2 = blobs_dir / "sha256_blob_00002";
+    write_safetensors_file(blob1, std::span<const SyntheticTensor>(tensors).subspan(0, split));
+    write_safetensors_file(blob2, std::span<const SyntheticTensor>(tensors).subspan(split));
+
+    std::filesystem::create_symlink("../../blobs/sha256_blob_00001",
+                                    snap_dir / "model-00001-of-00002.safetensors");
+    std::filesystem::create_symlink("../../blobs/sha256_blob_00002",
+                                    snap_dir / "model-00002-of-00002.safetensors");
+
+    nlohmann::json weight_map = nlohmann::json::object();
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        weight_map[tensors[i].name] =
+            (i < split) ? "model-00001-of-00002.safetensors" : "model-00002-of-00002.safetensors";
+    }
+    write_text_file(snap_dir / "model.safetensors.index.json",
+                    nlohmann::json({{"weight_map", std::move(weight_map)}}).dump(2));
+
+    const auto out_warp = tmp.path / "hf_hub_symlink.warp";
+    ConvertOptions opts;
+    opts.input_dir = std::filesystem::relative(snap_dir, std::filesystem::current_path());
+    opts.output_path = out_warp;
+    opts.num_threads = 2U;
+
+    const auto conv = convert_hf_to_warp(opts);
+    ASSERT_TRUE(conv.ok()) << conv.error;
+    EXPECT_EQ(conv.value->section_count, 5U);
+    EXPECT_EQ(conv.value->tensor_count, 24U);
+    EXPECT_EQ(conv.value->quantized_tensors, 8U);
+
+    const VerifyReport full =
+        verify_warp_file(out_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+    ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+    for (const auto& sec : full.sections) {
+        EXPECT_TRUE(sec.sha256_verified) << sec.name;
+    }
+
+    auto wf_res = WarpFile::open(out_warp);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    auto meta_text = wf_res.value->read_section_text("meta");
+    ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+    const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+    EXPECT_EQ(meta.at("upstream_repo").get<std::string>(), "google/gemma-4-test");
+    EXPECT_EQ(meta.at("upstream_revision").get<std::string>(), "0123456789abcdef");
+}
+
+TEST(WarpConvertNegativeTest, RejectsInvalidCheckpoints) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
+
+    // Unsupported model_type (e.g. llama or unimplemented gemma4 MoE).
+    for (const std::string_view bad_type : {"llama", "gemma4"}) {
+        const auto dir = tmp.path / ("bad_arch_" + std::string(bad_type));
+        write_synthetic_gemma4_checkpoint(dir, tensors, false);
+        write_text_file(
+            dir / "config.json",
+            nlohmann::json({{"model_type", bad_type}, {"num_hidden_layers", 2}}).dump());
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / ("bad_arch_" + std::string(bad_type) + ".warp");
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok()) << bad_type;
+        EXPECT_NE(res.error.find("unsupported model_type"), std::string::npos) << res.error;
+    }
+
+    // Missing model_type in config.json.
+    {
+        const auto dir = tmp.path / "missing_model_type";
+        write_synthetic_gemma4_checkpoint(dir, tensors, false);
+        write_text_file(dir / "config.json", R"({"num_hidden_layers":2})");
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "missing_model_type.warp";
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("missing model_type"), std::string::npos) << res.error;
+    }
+
+    // Scale overflowing F16 (> 65504.0) in dense linear weight must fail cleanly and clean up.
+    {
+        std::vector<SyntheticTensor> ovf_tensors = tensors;
+        bool injected = false;
+        for (SyntheticTensor& t : ovf_tensors) {
+            if (t.name.ends_with(".self_attn.q_proj.weight")) {
+                const std::array<uint16_t, 2> huge_pair{f32_to_bf16(-1e6F), f32_to_bf16(1e6F)};
+                ASSERT_GE(t.raw_bytes.size(), sizeof(huge_pair));
+                std::memcpy(t.raw_bytes.data(), huge_pair.data(), sizeof(huge_pair));
+                injected = true;
+                break;
+            }
+        }
+        ASSERT_TRUE(injected);
+        const auto dir = tmp.path / "ovf_scale_ckpt";
+        write_synthetic_gemma4_checkpoint(dir, ovf_tensors, false);
+        const auto out_warp = tmp.path / "ovf_scale.warp";
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = out_warp;
+        opts.num_threads = 2U;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("overflow"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(out_warp));
+    }
+
+    // Invalid JSON in optional generation_config.json.
+    {
+        const auto dir = tmp.path / "bad_gen_cfg";
+        write_synthetic_gemma4_checkpoint(dir, tensors, false);
+        write_text_file(dir / "generation_config.json", "{not valid json");
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "bad_gen_cfg.warp";
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+
+    // Missing required tokenizer.json.
+    {
+        const auto dir = tmp.path / "no_tok";
+        write_synthetic_gemma4_checkpoint(dir, tensors, false);
+        std::filesystem::remove(dir / "tokenizer.json");
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "no_tok.warp";
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+
+    // Untied lm_head (tie_word_embeddings == false) must fail fast.
+    {
+        const auto dir = tmp.path / "untied_lm_head";
+        write_synthetic_gemma4_checkpoint(dir, tensors, false);
+        std::ifstream cfg_in(dir / "config.json");
+        nlohmann::json cfg = nlohmann::json::parse(cfg_in);
+        cfg["tie_word_embeddings"] = false;
+        cfg["text_config"]["tie_word_embeddings"] = false;
+        write_text_file(dir / "config.json", cfg.dump(2));
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "untied_lm_head.warp";
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("tie_word_embeddings=false"), std::string::npos) << res.error;
+    }
+}
+
+TEST(WarpConvertNegativeTest, RejectsNonFiniteDenseLinearWeightAndCleansUp) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
+    bool injected = false;
+    for (SyntheticTensor& t : tensors) {
+        if (t.name.ends_with(".self_attn.q_proj.weight")) {
+            ASSERT_GE(t.raw_bytes.size(), sizeof(uint16_t));
+            const uint16_t bf16_nan = 0x7FC0U;
+            std::memcpy(t.raw_bytes.data(), &bf16_nan, sizeof(bf16_nan));
+            injected = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(injected);
+
+    const auto ckpt_dir = tmp.path / "nan_dense_ckpt";
+    write_synthetic_gemma4_checkpoint(ckpt_dir, tensors, false);
+
+    const auto out_warp = tmp.path / "nan_dense_out.warp";
+    ConvertOptions opts;
+    opts.input_dir = ckpt_dir;
+    opts.output_path = out_warp;
+    opts.num_threads = 2U;
+
+    const auto conv = convert_hf_to_warp(opts);
+    EXPECT_FALSE(conv.ok());
+    EXPECT_NE(conv.error.find("non-finite"), std::string::npos) << conv.error;
+    EXPECT_FALSE(std::filesystem::exists(out_warp));
+    for (const auto& entry : std::filesystem::directory_iterator(tmp.path)) {
+        EXPECT_EQ(entry.path().filename().string().find(".tmp."), std::string::npos)
+            << "leftover temp file: " << entry.path();
+    }
+}
+
+TEST(CliParserTest, ParsesConvertAndVerifyArguments) {
+    // warp-convert valid full options.
+    {
+        const std::array<std::string_view, 12> args{
+            "--input",
+            "/tmp/hf",
+            "--output",
+            "/tmp/out.warp",
+            "--model-id",
+            "gemma4:test",
+            "--threads",
+            "4",
+            "--upstream-repo",
+            "org/mod",
+            "--upstream-revision",
+            "rev42",
+        };
+        const ConvertCliParseResult res = parse_convert_cli_args(args);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_FALSE(res.options.show_help);
+        EXPECT_EQ(res.options.convert.input_dir, "/tmp/hf");
+        EXPECT_EQ(res.options.convert.output_path, "/tmp/out.warp");
+        EXPECT_EQ(res.options.convert.model_id, "gemma4:test");
+        EXPECT_EQ(res.options.convert.num_threads, 4U);
+        EXPECT_EQ(res.options.convert.upstream_repo, "org/mod");
+        EXPECT_EQ(res.options.convert.upstream_revision, "rev42");
+    }
+
+    // warp-convert --help & errors.
+    {
+        const std::array<std::string_view, 1> help_args{"--help"};
+        const ConvertCliParseResult help = parse_convert_cli_args(help_args);
+        EXPECT_TRUE(help.ok());
+        EXPECT_TRUE(help.options.show_help);
+        EXPECT_FALSE(convert_cli_usage().empty());
+
+        const std::array<std::string_view, 2> missing_out{"--input", "/tmp/hf"};
+        EXPECT_FALSE(parse_convert_cli_args(missing_out).ok());
+
+        const std::array<std::string_view, 6> bad_threads{
+            "--input", "/tmp/hf", "--output", "/tmp/out.warp", "--threads", "abc",
+        };
+        EXPECT_FALSE(parse_convert_cli_args(bad_threads).ok());
+
+        const std::array<std::string_view, 1> unknown{"--bogus"};
+        EXPECT_FALSE(parse_convert_cli_args(unknown).ok());
+    }
+
+    // warp-verify valid options & errors.
+    {
+        const std::array<std::string_view, 5> args{
+            "/tmp/model.warp", "--quick", "--json", "--threads", "2",
+        };
+        const VerifyCliParseResult res = parse_verify_cli_args(args);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_FALSE(res.options.show_help);
+        EXPECT_EQ(res.options.input_path, "/tmp/model.warp");
+        EXPECT_TRUE(res.options.verify.quick);
+        EXPECT_TRUE(res.options.json_output);
+        EXPECT_EQ(res.options.verify.num_threads, 2U);
+    }
+
+    {
+        const std::array<std::string_view, 1> help_args{"-h"};
+        const VerifyCliParseResult help = parse_verify_cli_args(help_args);
+        EXPECT_TRUE(help.ok());
+        EXPECT_TRUE(help.options.show_help);
+        EXPECT_FALSE(verify_cli_usage().empty());
+
+        const std::array<std::string_view, 1> no_path{"--quick"};
+        EXPECT_FALSE(parse_verify_cli_args(no_path).ok());
+
+        const std::array<std::string_view, 2> two_paths{"a.warp", "b.warp"};
+        EXPECT_FALSE(parse_verify_cli_args(two_paths).ok());
+
+        const std::array<std::string_view, 2> bad_flag{"a.warp", "--nope"};
+        EXPECT_FALSE(parse_verify_cli_args(bad_flag).ok());
+    }
+}
+
+bool read_fd_exact_at(int fd, std::byte* dst, uint64_t len, uint64_t offset) {
+    uint64_t done = 0;
+    while (done < len) {
+        const ssize_t r = ::pread(fd, dst + done, static_cast<size_t>(len - done),
+                                  static_cast<off_t>(offset + done));
+        if (r <= 0) {
+            return false;
+        }
+        done += static_cast<uint64_t>(r);
+    }
+    return true;
+}
+
+struct ResolvedWarpSlice {
+    const WarpTensorDesc* desc = nullptr;
+    uint64_t row_start = 0;
+    uint64_t row_count = 0;
+};
+
+std::optional<ResolvedWarpSlice> resolve_oracle_tensor_in_index(const WarpTensorIndex& index,
+                                                                std::string_view oracle_name) {
+    if (const WarpTensorDesc* direct = index.find(oracle_name); direct != nullptr) {
+        const uint64_t rows = direct->shape.empty() ? 0ULL : direct->shape[0];
+        return ResolvedWarpSlice{.desc = direct, .row_start = 0ULL, .row_count = rows};
+    }
+
+    for (const WarpTensorDesc& desc : index.tensors) {
+        if (desc.fused_slices.empty()) {
+            continue;
+        }
+        const size_t dot_weight = desc.name.rfind(".weight");
+        if (dot_weight == std::string::npos) {
+            continue;
+        }
+        const size_t last_dot = desc.name.rfind('.', dot_weight - 1U);
+        if (last_dot == std::string::npos) {
+            continue;
+        }
+        const std::string_view prefix(desc.name.data(), last_dot + 1U);
+        uint64_t row_cursor = 0;
+        for (const WarpFusedSlice& slice : desc.fused_slices) {
+            const std::string candidate = std::string(prefix) + slice.name + ".weight";
+            if (candidate == oracle_name) {
+                return ResolvedWarpSlice{
+                    .desc = &desc,
+                    .row_start = row_cursor,
+                    .row_count = slice.rows,
+                };
+            }
+            row_cursor += slice.rows;
+        }
+    }
+    return std::nullopt;
+}
+
+uint64_t count_qat_lattice_mismatches(std::span<const double> ref_vals,
+                                      std::span<const uint8_t> codes, uint64_t k,
+                                      uint64_t row_start, uint64_t row_count) {
+    const uint64_t half_k = k / 2ULL;
+    const uint64_t k_groups = k / kWarpInt4GroupSize;
+    uint64_t mismatches = 0;
+
+    for (uint64_t r = 0; r < row_count; ++r) {
+        const uint8_t* codes_row = codes.data() + ((row_start + r) * half_k);
+        const double* ref_row = ref_vals.data() + (r * k);
+        for (uint64_t kb = 0; kb < k_groups; ++kb) {
+            const double* grp = ref_row + (kb * kWarpInt4GroupSize);
+            double w_min = grp[0];
+            double w_max = grp[0];
+            for (uint64_t j = 1; j < kWarpInt4GroupSize; ++j) {
+                w_min = std::min(w_min, grp[j]);
+                w_max = std::max(w_max, grp[j]);
+            }
+            const double d0 = std::max(-w_min / 8.0, w_max / 7.0);
+            const uint8_t* codes_grp = codes_row + (kb * 16ULL);
+            for (uint64_t b = 0; b < 16U; ++b) {
+                const uint8_t packed = codes_grp[b];
+                const int q0_got = static_cast<int>(packed & 0x0FU) - 8;
+                const int q1_got = static_cast<int>(packed >> 4U) - 8;
+                const int q0_exp = (d0 <= 0.0) ? 0
+                                               : static_cast<int>(std::clamp<long>(
+                                                     std::lround(grp[2U * b] / d0), -8L, 7L));
+                const int q1_exp = (d0 <= 0.0)
+                                       ? 0
+                                       : static_cast<int>(std::clamp<long>(
+                                             std::lround(grp[(2U * b) + 1U] / d0), -8L, 7L));
+                if (q0_got != q0_exp) {
+                    ++mismatches;
+                }
+                if (q1_got != q1_exp) {
+                    ++mismatches;
+                }
+            }
+        }
+    }
+    return mismatches;
+}
+
+struct RealOracleParitySummary {
+    uint64_t total_lattice_mismatches = 0;
+    uint64_t total_quantized_elems = 0;
+    size_t quantized_checked = 0;
+    size_t float_checked = 0;
+    double min_cosine = 1.0;
+    double max_rel_l2 = 0.0;
+};
+
+void verify_oracle_float_tensor(const WarpFile& wf, const SectionEntry& sec,
+                                const WarpTensorDesc& desc, const GoldenTensorEntry& entry,
+                                std::span<const double> ref_f64, RealOracleParitySummary& summary) {
+    const uint64_t elem_bytes = (desc.codec == WarpCodec::F32) ? 4ULL : 2ULL;
+    const uint64_t read_bytes = static_cast<uint64_t>(ref_f64.size()) * elem_bytes;
+    ASSERT_LE(read_bytes, desc.data_size) << entry.name;
+    std::vector<std::byte> raw(static_cast<size_t>(read_bytes));
+    ASSERT_TRUE(
+        read_fd_exact_at(wf.buffered_fd(), raw.data(), read_bytes, sec.offset + desc.data_offset))
+        << entry.name;
+    const std::vector<double> got_f64 = decode_raw_to_f64(raw, desc.codec);
+    const CompareReport cmp = compare_tensors(
+        ref_f64, got_f64, entry.shape,
+        Tolerances{.max_abs_err = 0.0, .max_rel_l2_err = 0.0, .min_cosine_similarity = 1.0});
+    EXPECT_TRUE(cmp.passed) << entry.name << ": " << cmp.error;
+    ++summary.float_checked;
+}
+
+void verify_oracle_int4_tensor(const WarpFile& wf, const SectionEntry& sec,
+                               const ResolvedWarpSlice& slice, const GoldenTensorEntry& entry,
+                               std::span<const double> ref_f64, RealOracleParitySummary& summary) {
+    const WarpTensorDesc& desc = *slice.desc;
+    ASSERT_EQ(desc.shape.size(), 2U);
+    const uint64_t n = desc.shape[0];
+    const uint64_t k = desc.shape[1];
+    ASSERT_EQ(entry.shape.size(), 2U);
+    ASSERT_EQ(entry.shape[0], slice.row_count) << entry.name;
+    ASSERT_EQ(entry.shape[1], k) << entry.name;
+
+    std::vector<uint8_t> codes(static_cast<size_t>(desc.data_size));
+    std::vector<uint16_t> scales(static_cast<size_t>(desc.scales_size / sizeof(uint16_t)));
+    ASSERT_TRUE(read_fd_exact_at(wf.buffered_fd(), reinterpret_cast<std::byte*>(codes.data()),
+                                 desc.data_size, sec.offset + desc.data_offset))
+        << entry.name;
+    ASSERT_TRUE(read_fd_exact_at(wf.buffered_fd(), reinterpret_cast<std::byte*>(scales.data()),
+                                 desc.scales_size, sec.offset + desc.scales_offset))
+        << entry.name;
+
+    const uint64_t mismatches =
+        count_qat_lattice_mismatches(ref_f64, codes, k, slice.row_start, slice.row_count);
+    EXPECT_EQ(mismatches, 0ULL) << "Lattice mismatches in " << entry.name;
+    summary.total_lattice_mismatches += mismatches;
+    summary.total_quantized_elems += slice.row_count * k;
+
+    const auto dq_f32 =
+        dequantize_int4_sym_g32_rows(codes, scales, n, k, slice.row_start, slice.row_count);
+    ASSERT_TRUE(dq_f32.ok()) << entry.name << ": " << dq_f32.error;
+    std::vector<double> got_f64(dq_f32.value->size());
+    for (size_t i = 0; i < dq_f32.value->size(); ++i) {
+        got_f64[i] = static_cast<double>((*dq_f32.value)[i]);
+    }
+
+    const Tolerances qat_tol{
+        .max_abs_err = 1.0,
+        .max_rel_l2_err = 0.003,
+        .min_cosine_similarity = 0.99999,
+    };
+    const CompareReport cmp = compare_tensors(ref_f64, got_f64, entry.shape, qat_tol);
+    EXPECT_TRUE(cmp.passed) << entry.name << ": " << cmp.error;
+    summary.min_cosine = std::min(summary.min_cosine, cmp.metrics.cosine_similarity);
+    summary.max_rel_l2 = std::max(summary.max_rel_l2, cmp.metrics.rel_l2_err);
+    ++summary.quantized_checked;
+}
+
+TEST(RealModelOracleParityTest, VerifiesRealWarpAgainstWarpGoldenOracleWhenConfigured) {
+    const char* golden_env = std::getenv("WARPINFER_GOLDEN_DIR");
+    const char* warp_env = std::getenv("WARPINFER_REAL_WARP_PATH");
+    if (golden_env == nullptr || golden_env[0] == '\0' || warp_env == nullptr ||
+        warp_env[0] == '\0') {
+        GTEST_SKIP() << "Set WARPINFER_GOLDEN_DIR and WARPINFER_REAL_WARP_PATH to run real-model "
+                        "oracle parity";
+    }
+    auto has_parent_component = [](const char* raw_path) {
+        for (const auto& part : std::filesystem::path(raw_path)) {
+            if (part == "..") {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (has_parent_component(golden_env) || has_parent_component(warp_env)) {
+        FAIL() << "Environment paths must not contain '..' traversal segments";
+    }
+
+    std::error_code ec;
+    const std::filesystem::path warp_canon = std::filesystem::canonical(warp_env, ec);
+    ASSERT_FALSE(ec) << "Invalid WARPINFER_REAL_WARP_PATH: " << ec.message();
+    ASSERT_TRUE(std::filesystem::is_regular_file(warp_canon, ec)) << warp_canon;
+    ASSERT_EQ(warp_canon.extension(), ".warp") << warp_canon;
+
+    const auto pkg_res = GoldenPackage::open(golden_env);
+    ASSERT_TRUE(pkg_res.ok()) << pkg_res.error;
+    const GoldenPackage& pkg = *pkg_res.value;
+
+    const auto wf_res = WarpFile::open(warp_canon);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    const WarpFile& wf = *wf_res.value;
+
+    const auto idx_res = wf.load_tensor_index();
+    ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+    const WarpTensorIndex& index = *idx_res.value;
+
+    RealOracleParitySummary summary;
+    for (const GoldenTensorEntry& entry : pkg.tensors()) {
+        const auto ref_f64 = pkg.read_f64(entry.name);
+        ASSERT_TRUE(ref_f64.ok()) << entry.name << ": " << ref_f64.error;
+
+        const auto resolved = resolve_oracle_tensor_in_index(index, entry.name);
+        ASSERT_TRUE(resolved.has_value()) << "Oracle tensor missing from .warp: " << entry.name;
+        const SectionEntry* sec = wf.find_section(resolved->desc->section);
+        ASSERT_NE(sec, nullptr) << resolved->desc->section;
+
+        if (resolved->desc->codec != WarpCodec::INT4_SYM_G32) {
+            verify_oracle_float_tensor(wf, *sec, *resolved->desc, entry, *ref_f64.value, summary);
+        } else {
+            verify_oracle_int4_tensor(wf, *sec, *resolved, entry, *ref_f64.value, summary);
+        }
+    }
+
+    EXPECT_GT(summary.float_checked, 0U);
+    EXPECT_GT(summary.quantized_checked, 0U);
+    EXPECT_EQ(summary.total_lattice_mismatches, 0ULL);
+    std::cout << "[RealOracleParity] float_tensors=" << summary.float_checked
+              << " quantized_tensors=" << summary.quantized_checked
+              << " quantized_elems=" << summary.total_quantized_elems
+              << " lattice_mismatches=" << summary.total_lattice_mismatches
+              << " min_cosine=" << summary.min_cosine << " max_rel_l2=" << summary.max_rel_l2
+              << '\n';
+}
+
+#if defined(WARPINFER_CONVERT_BIN) && defined(WARPINFER_VERIFY_BIN)
+int run_process(const std::vector<std::string>& argv_vec) {
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        std::vector<char*> c_argv;
+        c_argv.reserve(argv_vec.size() + 1U);
+        for (const std::string& arg : argv_vec) {
+            c_argv.push_back(const_cast<char*>(arg.c_str()));
+        }
+        c_argv.push_back(nullptr);
+        ::execv(c_argv[0], c_argv.data());
+        ::_exit(127);
+    }
+    int status = 0;
+    if (pid < 0 || ::waitpid(pid, &status, 0) < 0) {
+        return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+TEST(CliExecutablesTest, EndToEndWarpConvertAndWarpVerifyBinaries) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto ckpt_dir = tmp.path / "hf_cli";
+    const auto out_warp = tmp.path / "cli_out.warp";
+    write_synthetic_gemma4_checkpoint(ckpt_dir, build_synthetic_gemma4_tensors(), false);
+
+    EXPECT_EQ(run_process({WARPINFER_CONVERT_BIN, "--help"}), 0);
+    EXPECT_NE(run_process({WARPINFER_CONVERT_BIN, "--bogus"}), 0);
+    EXPECT_NE(run_process({WARPINFER_CONVERT_BIN, "--input", (tmp.path / "missing").string(),
+                           "--output", out_warp.string()}),
+              0);
+    EXPECT_EQ(run_process({WARPINFER_CONVERT_BIN, "--input", ckpt_dir.string(), "--output",
+                           out_warp.string(), "--threads", "2"}),
+              0);
+
+    EXPECT_EQ(run_process({WARPINFER_VERIFY_BIN, "--help"}), 0);
+    EXPECT_NE(run_process({WARPINFER_VERIFY_BIN, "--bogus"}), 0);
+    EXPECT_EQ(run_process({WARPINFER_VERIFY_BIN, out_warp.string(), "--quick"}), 0);
+    EXPECT_EQ(run_process({WARPINFER_VERIFY_BIN, out_warp.string(), "--json"}), 0);
+    EXPECT_EQ(run_process({WARPINFER_VERIFY_BIN, out_warp.string()}), 0);
+
+    // Tamper 1 bit in header -> warp-verify must exit non-zero.
+    {
+        std::fstream f(out_warp, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        f.seekg(128);
+        char b = 0;
+        f.read(&b, 1);
+        b ^= 0x01;
+        f.seekp(128);
+        f.write(&b, 1);
+    }
+    EXPECT_NE(run_process({WARPINFER_VERIFY_BIN, out_warp.string()}), 0);
+}
+#endif
+
+} // namespace
+} // namespace warpinfer

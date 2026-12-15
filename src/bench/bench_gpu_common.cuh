@@ -1,7 +1,7 @@
 #pragma once
 
+#include "bench.hpp"
 #include "warpinfer.h"
-#include "warpinfer/bench.hpp"
 #include "warpinfer/nvml.hpp"
 
 #include <cuda_runtime.h>

@@ -60,4 +60,14 @@ Every pending sprint phase (`docs/phases/04_*.md`–`27_*.md`; Phases 01–03 we
   - Direct `compute-sanitizer` passes (`--tool memcheck` and `--tool initcheck`, plus `--tool racecheck` and `--tool synccheck` whenever the phase introduces or modifies kernels using synchronization, shared memory, or PDL) on clean GPU test binaries.
   - Clean `.clang-format` and `.clang-tidy` checks.
   - For every Rust crate touched by the phase (Phase 09 onward): `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo fmt --check`.
-  - `tools/bench/bench_diff.py` non-regression verification whenever the phase touches memory, I/O, or hot compute kernels, alongside the Static Analysis Gate in `§4`.
+  - `uv run --project tools bench-diff` (`tools/bench/src/warp_bench/bench_diff.py`) non-regression verification whenever the phase touches memory, I/O, or hot compute kernels, alongside the Static Analysis Gate in `§4`.
+
+---
+
+## 6. Modularity, Visibility & Anti-Bloat Discipline
+
+- **Bounded translation units & test files:** Aim for **≤ 600–800 LOC** per `.cpp`/`.cu` source or test file; split along cohesive responsibility seams instead of appending monolithically.
+- **Strict header visibility:** Keep `include/warpinfer.h` as the sole public C99 ABI header under `include/`. Place internal engine C++/CUDA headers in `src/internal/warpinfer/` (keeping module-private details inside `src/<module>/`), and keep benchmark and golden harness headers isolated in `src/bench/` and `src/golden/`.
+- **Zero anticipatory scaffolding:** Never add regions, abstractions, or hooks for later milestones (e.g., Phases 10–27) inside earlier sprints before the sprint that actually exercises them on real hardware.
+- **Signal-dense tests within the LOC budget:** Favor parameterized/table-driven tests and shared fixtures over repetitive copy-pasted blocks so total codebase volume stays within the specification's `106k–146k LOC` budget.
+- **No `.warp` format duplication in Rust:** When the Rust host enters (Phases 09/24/25), delegate `.warp` header/`meta` inspection (`< 1 ms`, CPU-only, zero GPU wake-up) and per-section `SHA-256` verification (OpenSSL hardware-accelerated + `O_DIRECT`/`FADV_DONTNEED`, zero page-cache pollution during concurrent inference) to the existing CPU-only `libwarp_format.a` layer rather than re-implementing `.warp` parsing in Rust.
