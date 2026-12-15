@@ -3,6 +3,7 @@
 #include "format_internal.hpp"
 #include "json_parse.hpp"
 
+#include <format>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <unordered_set>
@@ -153,9 +154,9 @@ Result<bool> validate_fused_slices_for_desc(const WarpTensorDesc& desc) {
         sum += slice.rows;
     }
     if (sum != desc.shape[0]) {
-        return Result<bool>::failure("fused_slices row sum (" + std::to_string(sum) +
-                                     ") != shape[0] (" + std::to_string(desc.shape[0]) +
-                                     ") for tensor '" + desc.name + "'");
+        return Result<bool>::failure(
+            std::format("fused_slices row sum ({}) != shape[0] ({}) for tensor '{}'", sum,
+                        desc.shape[0], desc.name));
     }
     return Result<bool>::success(true);
 }
@@ -179,6 +180,42 @@ Result<bool> validate_plane_range(const std::string& tensor_name, const std::str
     return Result<bool>::success(true);
 }
 
+Result<bool> validate_int4_codec_and_sizes(const WarpTensorDesc& desc) {
+    if (desc.shape.size() != 2U) {
+        return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name + "' must be 2D");
+    }
+    const uint64_t n = desc.shape[0];
+    const uint64_t k = desc.shape[1];
+    if ((n % kWarpInt4ScaleTileN) != 0ULL || (k % kWarpInt4GroupSize) != 0ULL) {
+        return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name +
+                                     "' requires N % 64 == 0 and K % 32 == 0");
+    }
+    if (desc.scales_dtype != "BF16") {
+        return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name +
+                                     "' scales_dtype must be 'BF16'");
+    }
+    if (desc.scale_layout != "tile_n64_k32") {
+        return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name +
+                                     "' scale_layout must be 'tile_n64_k32'");
+    }
+    if (desc.group_size != kWarpInt4GroupSize) {
+        return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name +
+                                     "' group_size must be 32");
+    }
+    if (uint64_t expected_codes = 0;
+        !checked_mul_u64(n, k / 2ULL, expected_codes) || desc.data_size != expected_codes) {
+        return Result<bool>::failure("INT4_SYM_G32 codes data_size mismatch for tensor '" +
+                                     desc.name + "'");
+    }
+    if (uint64_t expected_scales = 0;
+        !checked_mul_u64(n, (k / kWarpInt4GroupSize) * sizeof(uint16_t), expected_scales) ||
+        desc.scales_size != expected_scales) {
+        return Result<bool>::failure("INT4_SYM_G32 scales_size mismatch for tensor '" + desc.name +
+                                     "'");
+    }
+    return Result<bool>::success(true);
+}
+
 Result<bool> validate_codec_and_sizes(const WarpTensorDesc& desc) {
     if (desc.shape.empty()) {
         return Result<bool>::failure("empty shape for tensor '" + desc.name + "'");
@@ -190,39 +227,7 @@ Result<bool> validate_codec_and_sizes(const WarpTensorDesc& desc) {
     }
 
     if (desc.codec == WarpCodec::INT4_SYM_G32) {
-        if (desc.shape.size() != 2U) {
-            return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name + "' must be 2D");
-        }
-        const uint64_t n = desc.shape[0];
-        const uint64_t k = desc.shape[1];
-        if ((n % kWarpInt4ScaleTileN) != 0ULL || (k % kWarpInt4GroupSize) != 0ULL) {
-            return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name +
-                                         "' requires N % 64 == 0 and K % 32 == 0");
-        }
-        if (desc.scales_dtype != "BF16") {
-            return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name +
-                                         "' scales_dtype must be 'BF16'");
-        }
-        if (desc.scale_layout != "tile_n64_k32") {
-            return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name +
-                                         "' scale_layout must be 'tile_n64_k32'");
-        }
-        if (desc.group_size != kWarpInt4GroupSize) {
-            return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name +
-                                         "' group_size must be 32");
-        }
-        uint64_t expected_codes = 0;
-        if (!checked_mul_u64(n, k / 2ULL, expected_codes) || desc.data_size != expected_codes) {
-            return Result<bool>::failure("INT4_SYM_G32 codes data_size mismatch for tensor '" +
-                                         desc.name + "'");
-        }
-        uint64_t expected_scales = 0;
-        if (!checked_mul_u64(n, (k / kWarpInt4GroupSize) * sizeof(uint16_t), expected_scales) ||
-            desc.scales_size != expected_scales) {
-            return Result<bool>::failure("INT4_SYM_G32 scales_size mismatch for tensor '" +
-                                         desc.name + "'");
-        }
-        return Result<bool>::success(true);
+        return validate_int4_codec_and_sizes(desc);
     }
 
     uint64_t numel = 1U;
@@ -231,9 +236,9 @@ Result<bool> validate_codec_and_sizes(const WarpTensorDesc& desc) {
             return Result<bool>::failure("shape overflow for tensor '" + desc.name + "'");
         }
     }
-    const uint64_t elem_bytes = (desc.codec == WarpCodec::F32) ? 4ULL : 2ULL;
-    uint64_t expected_bytes = 0;
-    if (!checked_mul_u64(numel, elem_bytes, expected_bytes) || desc.data_size != expected_bytes) {
+    if (uint64_t expected_bytes = 0;
+        !checked_mul_u64(numel, (desc.codec == WarpCodec::F32) ? 4ULL : 2ULL, expected_bytes) ||
+        desc.data_size != expected_bytes) {
         return Result<bool>::failure("data_size mismatch for tensor '" + desc.name + "'");
     }
     return Result<bool>::success(true);
@@ -308,10 +313,9 @@ Result<WarpTensorIndex> parse_tensor_index(std::string_view json_text) {
         return Result<WarpTensorIndex>::failure("malformed tensors.index JSON");
     }
 
-    const auto sv_it = doc.find("schema_version");
-    uint64_t schema_version = 0;
-    if (sv_it == doc.end() || !parse_u64(*sv_it, schema_version) ||
-        schema_version != kTensorIndexSchemaVersion) {
+    if (uint64_t schema_version = 0; !doc.contains("schema_version") ||
+                                     !parse_u64(doc.at("schema_version"), schema_version) ||
+                                     schema_version != kTensorIndexSchemaVersion) {
         return Result<WarpTensorIndex>::failure("tensors.index schema_version must be 1");
     }
 

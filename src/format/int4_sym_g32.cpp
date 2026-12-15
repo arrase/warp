@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <emmintrin.h>
 #include <limits>
@@ -167,7 +168,7 @@ quantize_group_tiny_f64(const std::array<float, kWarpInt4GroupSize>& w, float w_
 
     for (size_t j = 0; j < kWarpInt4GroupSize; ++j) {
         const long rounded = std::lround(static_cast<double>(w[j]) * inv_d0);
-        const int qi = static_cast<int>(std::clamp<long>(rounded, -8L, 7L));
+        const auto qi = static_cast<int>(std::clamp<long>(rounded, -8L, 7L));
         q[j] = qi;
         sum_wq += static_cast<double>(w[j]) * static_cast<double>(qi);
         sum_qq += qi * qi;
@@ -205,6 +206,21 @@ inline bool quantize_single_group(const std::byte* src, uint64_t group_elem, uin
 }
 
 template <DType SrcDType>
+inline bool quantize_row_kblock(const std::byte* src, uint64_t src_row_elem, uint64_t kb0,
+                                uint64_t kb_end, uint8_t* codes_row,
+                                uint16_t* row_scales) noexcept {
+    for (uint64_t kb = kb0; kb < kb_end; ++kb) {
+        uint16_t scale_bf16 = 0U;
+        if (!quantize_single_group<SrcDType>(src, src_row_elem + (kb * kWarpInt4GroupSize),
+                                             codes_row + (kb * 16ULL), scale_bf16)) {
+            return false;
+        }
+        row_scales[kb * kWarpInt4ScaleTileN] = scale_bf16;
+    }
+    return true;
+}
+
+template <DType SrcDType>
 bool quantize_row_tile(const std::byte* src, uint64_t tile_idx, uint64_t k, uint8_t* codes_out,
                        uint16_t* scales_out) noexcept {
     const uint64_t row_base = tile_idx * kWarpInt4ScaleTileN;
@@ -215,18 +231,9 @@ bool quantize_row_tile(const std::byte* src, uint64_t tile_idx, uint64_t k, uint
     for (uint64_t kb0 = 0; kb0 < k_groups; kb0 += kScaleKbBlock) {
         const uint64_t kb_end = std::min<uint64_t>(kb0 + kScaleKbBlock, k_groups);
         for (uint64_t r_local = 0; r_local < kWarpInt4ScaleTileN; ++r_local) {
-            const uint64_t row = row_base + r_local;
-            const uint64_t src_row_elem = row * k;
-            uint8_t* const codes_row = codes_out + (row * half_k);
-
-            for (uint64_t kb = kb0; kb < kb_end; ++kb) {
-                const uint64_t group_elem = src_row_elem + (kb * kWarpInt4GroupSize);
-                uint16_t scale_bf16 = 0U;
-                if (!quantize_single_group<SrcDType>(src, group_elem, codes_row + (kb * 16ULL),
-                                                     scale_bf16)) {
-                    return false;
-                }
-                tile_scales[(kb * kWarpInt4ScaleTileN) + r_local] = scale_bf16;
+            if (const uint64_t row = row_base + r_local; !quantize_row_kblock<SrcDType>(
+                    src, row * k, kb0, kb_end, codes_out + (row * half_k), tile_scales + r_local)) {
+                return false;
             }
         }
     }
@@ -240,7 +247,7 @@ bool run_quantize_tiles(const std::byte* src, uint64_t num_tiles, uint64_t k, ui
     std::atomic<uint64_t> next_tile{0};
     std::atomic<bool> saw_non_finite{false};
 
-    auto worker = [&] {
+    auto worker = [src, num_tiles, k, codes_out, scales_out, &next_tile, &saw_non_finite] {
         for (;;) {
             if (saw_non_finite.load()) {
                 return;
@@ -288,8 +295,8 @@ Result<bool> quantize_qat_int4_sym_g32(std::span<const std::byte> src_bytes, DTy
     uint64_t expected_src_bytes = 0;
     uint64_t expected_codes = 0;
     uint64_t expected_scales = 0;
-    const uint64_t k_groups = k / kWarpInt4GroupSize;
-    if (!checked_mul_u64(n, k, total_elems) ||
+    if (const uint64_t k_groups = k / kWarpInt4GroupSize;
+        !checked_mul_u64(n, k, total_elems) ||
         !checked_mul_u64(total_elems, static_cast<uint64_t>(dtype_size(src_dtype)),
                          expected_src_bytes) ||
         !checked_mul_u64(n, k / 2ULL, expected_codes) ||
@@ -378,9 +385,9 @@ Result<std::vector<float>> dequantize_int4_sym_g32_rows(std::span<const uint8_t>
             float* const dst_grp = dst_row + (kb * kWarpInt4GroupSize);
 
             for (uint64_t b = 0; b < 16U; ++b) {
-                const uint8_t packed = codes_grp[b];
-                const int q0 = static_cast<int>(packed & 0x0FU) - 8;
-                const int q1 = static_cast<int>(packed >> 4U) - 8;
+                const std::byte packed{codes_grp[b]};
+                const int q0 = std::to_integer<int>(packed & std::byte{0x0F}) - 8;
+                const int q1 = std::to_integer<int>(packed >> 4U) - 8;
                 dst_grp[2U * b] = static_cast<float>(q0) * d;
                 dst_grp[(2U * b) + 1U] = static_cast<float>(q1) * d;
             }

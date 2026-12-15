@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <format>
-#include <fstream>
+#include <memory>
 #include <new>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -17,8 +19,9 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <system_error>
 #include <thread>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -53,29 +56,42 @@ std::optional<WarpCodec> float_dtype_to_codec(DType dtype) noexcept {
 }
 
 template <typename Buffer> Result<Buffer> read_regular_file(const std::filesystem::path& path) {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec)) {
-        return Result<Buffer>::failure("required file not found: '" + path.string() + "'");
+    int raw_fd = -1;
+    do {
+        raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (raw_fd < 0 && errno == EINTR);
+    if (raw_fd < 0) {
+        if (errno == ENOENT || errno == ENOTDIR) {
+            return Result<Buffer>::failure(
+                std::format("required file not found: '{}'", path.string()));
+        }
+        return Result<Buffer>::failure(std::format("failed to open '{}'", path.string()));
     }
-    const uint64_t size = std::filesystem::file_size(path, ec);
-    if (ec) {
-        return Result<Buffer>::failure("failed to stat '" + path.string() + "': " + ec.message());
+    const detail::ScopedFd fd(raw_fd);
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0) {
+        return Result<Buffer>::failure(
+            std::format("failed to stat '{}': {}", path.string(),
+                        std::error_code(errno, std::generic_category()).message()));
     }
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        return Result<Buffer>::failure("failed to open '" + path.string() + "'");
+    if (!S_ISREG(st.st_mode)) {
+        return Result<Buffer>::failure(std::format("required file not found: '{}'", path.string()));
     }
+    if (st.st_size < 0) {
+        return Result<Buffer>::failure(std::format("failed to stat '{}'", path.string()));
+    }
+    const auto size = static_cast<uint64_t>(st.st_size);
     Buffer data;
     data.resize(static_cast<size_t>(size));
-    if (size > 0ULL) {
-        if constexpr (std::is_same_v<Buffer, std::string>) {
-            in.read(data.data(), static_cast<std::streamsize>(size));
-        } else {
-            in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(size));
-        }
-        if (!in.good() || std::cmp_not_equal(in.gcount(), size)) {
-            return Result<Buffer>::failure("failed to read '" + path.string() + "'");
-        }
+    if (int read_err = 0;
+        size > 0ULL &&
+        !detail::read_exact_pread(fd.get(), std::as_writable_bytes(std::span(data)).data(), size,
+                                  0ULL, read_err)) {
+        const std::string err_detail =
+            (read_err != 0) ? std::error_code(read_err, std::generic_category()).message()
+                            : "unexpected EOF";
+        return Result<Buffer>::failure(
+            std::format("failed to read '{}': {}", path.string(), err_detail));
     }
     return Result<Buffer>::success(std::move(data));
 }
@@ -144,9 +160,8 @@ void detect_hf_cache_provenance(const std::filesystem::path& input_dir, std::str
     if (parent.filename() != "snapshots") {
         return;
     }
-    const std::string rev = clean.filename().string();
-    if (!rev.empty()) {
-        out_revision = rev;
+    if (std::string rev = clean.filename().string(); !rev.empty()) {
+        out_revision = std::move(rev);
     }
 
     const std::string model_dir = parent.parent_path().filename().string();
@@ -169,77 +184,105 @@ struct Gemma4Config {
     std::vector<std::string> layer_types;
 };
 
-Result<Gemma4Config> parse_gemma4_config(const nlohmann::json& config) {
+Result<const nlohmann::json*> resolve_text_config(const nlohmann::json& config) {
     if (!config.is_object()) {
-        return Result<Gemma4Config>::failure("config.json root must be a JSON object");
+        return Result<const nlohmann::json*>::failure("config.json root must be a JSON object");
     }
-
-    const nlohmann::json* text_cfg = &config;
     if (const auto tc_it = config.find("text_config"); tc_it != config.end()) {
         if (tc_it->is_object()) {
-            text_cfg = &(*tc_it);
-        } else if (!tc_it->is_null()) {
-            return Result<Gemma4Config>::failure("config.json text_config must be a JSON object");
+            return Result<const nlohmann::json*>::success(std::to_address(tc_it));
+        }
+        if (!tc_it->is_null()) {
+            return Result<const nlohmann::json*>::failure(
+                "config.json text_config must be a JSON object");
         }
     }
+    return Result<const nlohmann::json*>::success(&config);
+}
 
-    std::string_view root_model_type;
-    if (const auto it = config.find("model_type"); it != config.end() && it->is_string()) {
-        root_model_type = it->get_ref<const std::string&>();
+std::string_view find_json_string(const nlohmann::json& obj, std::string_view key) {
+    if (const auto it = obj.find(key); it != obj.end() && it->is_string()) {
+        return it->get_ref<const std::string&>();
     }
-    std::string_view text_model_type;
-    if (const auto it = text_cfg->find("model_type"); it != text_cfg->end() && it->is_string()) {
-        text_model_type = it->get_ref<const std::string&>();
+    return {};
+}
+
+Result<std::optional<bool>> parse_optional_json_bool(const nlohmann::json& obj,
+                                                     std::string_view key) {
+    if (const auto it = obj.find(key); it != obj.end() && !it->is_null()) {
+        if (!it->is_boolean()) {
+            return Result<std::optional<bool>>::failure(std::format("{} must be a boolean", key));
+        }
+        return Result<std::optional<bool>>::success(it->get<bool>());
     }
-    if (root_model_type != "gemma4_unified" && text_model_type != "gemma4_unified_text") {
+    return Result<std::optional<bool>>::success(std::nullopt);
+}
+
+Result<std::vector<std::string>> parse_layer_types(const nlohmann::json& text_cfg,
+                                                   uint64_t num_hidden_layers) {
+    const auto lt_it = text_cfg.find("layer_types");
+    if (lt_it == text_cfg.end() || lt_it->is_null()) {
+        return Result<std::vector<std::string>>::success({});
+    }
+    if (!lt_it->is_array() || lt_it->size() != num_hidden_layers) {
+        return Result<std::vector<std::string>>::failure(
+            "layer_types must be an array of length num_hidden_layers");
+    }
+    std::vector<std::string> layer_types;
+    layer_types.reserve(lt_it->size());
+    for (const nlohmann::json& item : *lt_it) {
+        if (!item.is_string()) {
+            return Result<std::vector<std::string>>::failure("layer_types entries must be strings");
+        }
+        layer_types.push_back(item.get<std::string>());
+    }
+    return Result<std::vector<std::string>>::success(std::move(layer_types));
+}
+
+Result<Gemma4Config> parse_gemma4_config(const nlohmann::json& config) {
+    auto text_cfg_res = resolve_text_config(config);
+    if (!text_cfg_res.ok()) {
+        return Result<Gemma4Config>::failure(std::move(text_cfg_res.error));
+    }
+    const nlohmann::json& text_cfg = **text_cfg_res.value;
+
+    if (find_json_string(config, "model_type") != "gemma4_unified" &&
+        find_json_string(text_cfg, "model_type") != "gemma4_unified_text") {
         return Result<Gemma4Config>::failure(
             "unsupported model_type (expected 'gemma4_unified' or 'gemma4_unified_text')");
     }
 
     Gemma4Config out;
-    const auto nlayers_it = text_cfg->find("num_hidden_layers");
-    if (nlayers_it == text_cfg->end() || !parse_u64(*nlayers_it, out.num_hidden_layers) ||
+    if (const auto nlayers_it = text_cfg.find("num_hidden_layers");
+        nlayers_it == text_cfg.end() || !parse_u64(*nlayers_it, out.num_hidden_layers) ||
         out.num_hidden_layers == 0ULL || out.num_hidden_layers > kMaxHiddenLayers) {
         return Result<Gemma4Config>::failure(
             "config.json missing valid positive integer num_hidden_layers");
     }
 
-    if (const auto keqv_it = text_cfg->find("attention_k_eq_v");
-        keqv_it != text_cfg->end() && !keqv_it->is_null()) {
-        if (!keqv_it->is_boolean()) {
-            return Result<Gemma4Config>::failure("attention_k_eq_v must be a boolean");
-        }
-        out.attention_k_eq_v = keqv_it->get<bool>();
+    auto keqv_res = parse_optional_json_bool(text_cfg, "attention_k_eq_v");
+    if (!keqv_res.ok()) {
+        return Result<Gemma4Config>::failure(std::move(keqv_res.error));
     }
+    out.attention_k_eq_v = keqv_res.value->value_or(false);
 
-    if (const auto lt_it = text_cfg->find("layer_types");
-        lt_it != text_cfg->end() && !lt_it->is_null()) {
-        if (!lt_it->is_array() || lt_it->size() != out.num_hidden_layers) {
-            return Result<Gemma4Config>::failure(
-                "layer_types must be an array of length num_hidden_layers");
-        }
-        out.layer_types.reserve(lt_it->size());
-        for (const nlohmann::json& item : *lt_it) {
-            if (!item.is_string()) {
-                return Result<Gemma4Config>::failure("layer_types entries must be strings");
-            }
-            out.layer_types.push_back(item.get<std::string>());
-        }
+    auto lt_res = parse_layer_types(text_cfg, out.num_hidden_layers);
+    if (!lt_res.ok()) {
+        return Result<Gemma4Config>::failure(std::move(lt_res.error));
     }
+    out.layer_types = std::move(*lt_res.value);
 
-    if (const auto tie_it = text_cfg->find("tie_word_embeddings");
-        tie_it != text_cfg->end() && !tie_it->is_null()) {
-        if (!tie_it->is_boolean()) {
-            return Result<Gemma4Config>::failure("tie_word_embeddings must be a boolean");
-        }
-        out.tie_word_embeddings = tie_it->get<bool>();
-    } else if (const auto root_tie_it = config.find("tie_word_embeddings");
-               root_tie_it != config.end() && !root_tie_it->is_null()) {
-        if (!root_tie_it->is_boolean()) {
-            return Result<Gemma4Config>::failure("tie_word_embeddings must be a boolean");
-        }
-        out.tie_word_embeddings = root_tie_it->get<bool>();
+    auto tie_res = parse_optional_json_bool(text_cfg, "tie_word_embeddings");
+    if (!tie_res.ok()) {
+        return Result<Gemma4Config>::failure(std::move(tie_res.error));
     }
+    if (!tie_res.value->has_value()) {
+        tie_res = parse_optional_json_bool(config, "tie_word_embeddings");
+        if (!tie_res.ok()) {
+            return Result<Gemma4Config>::failure(std::move(tie_res.error));
+        }
+    }
+    out.tie_word_embeddings = tie_res.value->value_or(true);
 
     if (!out.tie_word_embeddings) {
         return Result<Gemma4Config>::failure(
@@ -321,20 +364,20 @@ Result<Gemma4MetaInputs> load_gemma4_inputs(const std::filesystem::path& input_d
 }
 
 Result<PlannedTensor> plan_passthrough_tensor(const SafetensorsCheckpoint& ckpt,
-                                              const std::string& name, const std::string& section,
+                                              std::string_view name, std::string_view section,
                                               uint64_t& cursor) {
     const TensorInfo* info = ckpt.find(name);
     if (info == nullptr) {
-        return Result<PlannedTensor>::failure("missing required tensor '" + name + "'");
+        return Result<PlannedTensor>::failure(std::format("missing required tensor '{}'", name));
     }
     const auto codec = float_dtype_to_codec(info->dtype);
     if (!codec.has_value()) {
-        return Result<PlannedTensor>::failure("tensor '" + name + "' has unsupported dtype '" +
-                                              std::string(dtype_name(info->dtype)) +
-                                              "' (expected BF16/F16/F32)");
+        return Result<PlannedTensor>::failure(
+            std::format("tensor '{}' has unsupported dtype '{}' (expected BF16/F16/F32)", name,
+                        dtype_name(info->dtype)));
     }
     if (info->nbytes == 0ULL) {
-        return Result<PlannedTensor>::failure("tensor '" + name + "' is empty");
+        return Result<PlannedTensor>::failure(std::format("tensor '{}' is empty", name));
     }
 
     std::vector<uint64_t> shape = info->shape;
@@ -343,8 +386,8 @@ Result<PlannedTensor> plan_passthrough_tensor(const SafetensorsCheckpoint& ckpt,
     } else {
         for (uint64_t dim : shape) {
             if (dim == 0ULL) {
-                return Result<PlannedTensor>::failure("tensor '" + name +
-                                                      "' has zero dimension in shape");
+                return Result<PlannedTensor>::failure(
+                    std::format("tensor '{}' has zero dimension in shape", name));
             }
         }
     }
@@ -353,8 +396,8 @@ Result<PlannedTensor> plan_passthrough_tensor(const SafetensorsCheckpoint& ckpt,
     uint64_t next_cursor = 0;
     if (!checked_round_up_u64(cursor, kWarpPlaneAlign, offset) ||
         !checked_add_u64(offset, info->nbytes, next_cursor)) {
-        return Result<PlannedTensor>::failure("section size overflow planning tensor '" + name +
-                                              "'");
+        return Result<PlannedTensor>::failure(
+            std::format("section size overflow planning tensor '{}'", name));
     }
     cursor = next_cursor;
 
@@ -365,7 +408,7 @@ Result<PlannedTensor> plan_passthrough_tensor(const SafetensorsCheckpoint& ckpt,
     planned.desc.shape = std::move(shape);
     planned.desc.data_offset = offset;
     planned.desc.data_size = info->nbytes;
-    planned.src_names.push_back(name);
+    planned.src_names.emplace_back(name);
     return Result<PlannedTensor>::success(std::move(planned));
 }
 
@@ -405,9 +448,8 @@ Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt, const 
             shared_k = info->shape[1];
         } else if (info->shape[1] != shared_k) {
             return Result<PlannedTensor>::failure(
-                "fused tensor '" + name + "' slice '" + slice.src_name + "' K dimension (" +
-                std::to_string(info->shape[1]) + ") does not match (" + std::to_string(shared_k) +
-                ")");
+                std::format("fused tensor '{}' slice '{}' K dimension ({}) does not match ({})",
+                            name, slice.src_name, info->shape[1], shared_k));
         }
         if (!checked_add_u64(total_n, info->shape[0], total_n)) {
             return Result<PlannedTensor>::failure("row count overflow for fused tensor '" + name +
@@ -420,9 +462,9 @@ Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt, const 
     }
 
     if ((total_n % kWarpInt4ScaleTileN) != 0ULL || (shared_k % kWarpInt4GroupSize) != 0ULL) {
-        return Result<PlannedTensor>::failure(
-            "INT4_SYM_G32 tensor '" + name + "' requires N % 64 == 0 and K % 32 == 0 (got [" +
-            std::to_string(total_n) + ", " + std::to_string(shared_k) + "])");
+        return Result<PlannedTensor>::failure(std::format(
+            "INT4_SYM_G32 tensor '{}' requires N % 64 == 0 and K % 32 == 0 (got [{}, {}])", name,
+            total_n, shared_k));
     }
 
     uint64_t codes_size = 0;
@@ -464,7 +506,7 @@ Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt, const 
     return Result<PlannedTensor>::success(std::move(planned));
 }
 
-Result<bool> append_dense_passthrough(const SafetensorsCheckpoint& ckpt, const std::string& name,
+Result<bool> append_dense_passthrough(const SafetensorsCheckpoint& ckpt, std::string_view name,
                                       Gemma4LayoutPlan& plan) {
     auto pt = plan_passthrough_tensor(ckpt, name, "dense", plan.dense_size);
     if (!pt.ok()) {
@@ -474,11 +516,12 @@ Result<bool> append_dense_passthrough(const SafetensorsCheckpoint& ckpt, const s
     return Result<bool>::success(true);
 }
 
-Result<bool> append_dense_passthroughs(const SafetensorsCheckpoint& ckpt, const std::string& prefix,
+Result<bool> append_dense_passthroughs(const SafetensorsCheckpoint& ckpt, std::string_view prefix,
                                        std::span<const std::string_view> suffixes,
                                        Gemma4LayoutPlan& plan) {
     for (const std::string_view suffix : suffixes) {
-        if (auto r = append_dense_passthrough(ckpt, prefix + std::string(suffix), plan); !r.ok()) {
+        if (auto r = append_dense_passthrough(ckpt, std::format("{}{}", prefix, suffix), plan);
+            !r.ok()) {
             return r;
         }
     }
@@ -512,9 +555,9 @@ Result<bool> plan_gemma4_layer_qkv(const SafetensorsCheckpoint& ckpt, const Gemm
                                  plan);
     }
 
-    const bool is_full_attn =
-        (layer_idx < cfg.layer_types.size() && cfg.layer_types[layer_idx] == "full_attention");
-    if (cfg.attention_k_eq_v && is_full_attn) {
+    if (const bool is_full_attn =
+            (layer_idx < cfg.layer_types.size() && cfg.layer_types[layer_idx] == "full_attention");
+        cfg.attention_k_eq_v && is_full_attn) {
         return append_dense_int4(ckpt, prefix + "self_attn.qk_proj.weight",
                                  {
                                      {.label = "q_proj", .src_name = q_name},
@@ -527,7 +570,7 @@ Result<bool> plan_gemma4_layer_qkv(const SafetensorsCheckpoint& ckpt, const Gemm
 
 Result<bool> plan_gemma4_layer(const SafetensorsCheckpoint& ckpt, const Gemma4Config& cfg,
                                uint64_t layer_idx, Gemma4LayoutPlan& plan) {
-    const std::string prefix = "model.language_model.layers." + std::to_string(layer_idx) + ".";
+    const std::string prefix = std::format("model.language_model.layers.{}.", layer_idx);
     constexpr std::array<std::string_view, 2> kQkNorms = {
         "self_attn.q_norm.weight",
         "self_attn.k_norm.weight",
@@ -671,8 +714,7 @@ Result<bool> write_bytes_chunked(WarpWriter& writer, std::span<const std::byte> 
     size_t offset = 0;
     while (offset < data.size()) {
         const size_t len = std::min<size_t>(kStreamChunkBytes, data.size() - offset);
-        auto res = writer.write_chunk(data.subspan(offset, len));
-        if (!res.ok()) {
+        if (auto res = writer.write_chunk(data.subspan(offset, len)); !res.ok()) {
             return res;
         }
         offset += len;
@@ -906,6 +948,37 @@ Result<bool> prepare_dense_slot(const SafetensorsCheckpoint& ckpt, const Planned
     }
 }
 
+std::string produce_dense_slots(const SafetensorsCheckpoint& ckpt,
+                                std::span<const PlannedTensor> dense_plan, size_t num_threads,
+                                DenseStreamState& state) {
+    size_t p_idx = 0;
+    for (const PlannedTensor& pt : dense_plan) {
+        DenseWriteSlot& slot = state.slots[p_idx & 1U];
+        slot.empty.acquire();
+        if (state.failed.load()) {
+            slot.empty.release();
+            return {};
+        }
+        if (auto q = prepare_dense_slot(ckpt, pt, num_threads, slot); !q.ok()) {
+            slot.pt = nullptr;
+            slot.full.release();
+            return std::move(q.error);
+        }
+        slot.pt = &pt;
+        slot.full.release();
+        ++p_idx;
+    }
+    DenseWriteSlot& eof_slot = state.slots[p_idx & 1U];
+    eof_slot.empty.acquire();
+    if (!state.failed.load()) {
+        eof_slot.pt = nullptr;
+        eof_slot.full.release();
+    } else {
+        eof_slot.empty.release();
+    }
+    return {};
+}
+
 Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
                                   const Gemma4LayoutPlan& layout, size_t num_threads) {
     if (auto b = writer.begin_section("dense", kWarpAlign2M); !b.ok()) {
@@ -919,37 +992,7 @@ Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoin
 
     {
         std::jthread writer_thread(run_dense_writer, std::ref(state));
-        bool sent_eof = false;
-        size_t p_idx = 0;
-        for (const PlannedTensor& pt : layout.dense_plan) {
-            DenseWriteSlot& slot = state.slots[p_idx & 1U];
-            slot.empty.acquire();
-            if (state.failed.load()) {
-                slot.empty.release();
-                sent_eof = true;
-                break;
-            }
-            if (auto q = prepare_dense_slot(ckpt, pt, num_threads, slot); !q.ok()) {
-                producer_err = std::move(q.error);
-                slot.pt = nullptr;
-                slot.full.release();
-                sent_eof = true;
-                break;
-            }
-            slot.pt = &pt;
-            slot.full.release();
-            ++p_idx;
-        }
-        if (!sent_eof) {
-            DenseWriteSlot& eof_slot = state.slots[p_idx & 1U];
-            eof_slot.empty.acquire();
-            if (!state.failed.load()) {
-                eof_slot.pt = nullptr;
-                eof_slot.full.release();
-            } else {
-                eof_slot.empty.release();
-            }
-        }
+        producer_err = produce_dense_slots(ckpt, layout.dense_plan, num_threads, state);
     }
 
     if (const char* fatal = state.fatal_err.load(); fatal != nullptr) {
@@ -964,8 +1007,7 @@ Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoin
     if (state.dense_written != layout.dense_size) {
         return Result<bool>::failure("internal error: dense written byte count mismatch");
     }
-    auto end_res = writer.end_section();
-    if (!end_res.ok()) {
+    if (auto end_res = writer.end_section(); !end_res.ok()) {
         return Result<bool>::failure(std::move(end_res.error));
     }
     return Result<bool>::success(true);
@@ -1042,7 +1084,7 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
 
 bool parse_convert_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
                         ConvertCliParseResult& result) {
-    auto require_non_empty = [&](std::string_view flag, std::string& target) -> bool {
+    auto require_non_empty = [args, &index, &result](std::string_view flag, std::string& target) {
         if (index >= args.size() || args[index].empty()) {
             result.error = std::format("{} requires a non-empty value", flag);
             result.show_usage = true;
@@ -1138,8 +1180,8 @@ ConvertCliParseResult parse_convert_cli_args(std::span<const std::string_view> a
 }
 
 Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options) {
-    std::error_code ec;
-    if (options.input_dir.empty() || !std::filesystem::is_directory(options.input_dir, ec)) {
+    if (std::error_code ec;
+        options.input_dir.empty() || !std::filesystem::is_directory(options.input_dir, ec)) {
         return Result<ConvertSummary>::failure("input_dir does not exist or is not a directory: '" +
                                                options.input_dir.string() + "'");
     }

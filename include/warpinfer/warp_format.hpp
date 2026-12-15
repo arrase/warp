@@ -66,26 +66,26 @@ enum class WarpArchId : uint8_t {
 }
 
 struct FileHeader {
-    char magic[8];
+    std::array<char, 8> magic;
     uint32_t version;
     uint32_t arch_id;
     uint64_t format_flags;
     uint32_t section_count;
     uint32_t header_crc32c;
     uint64_t file_size;
-    uint8_t header_sha256[32];
-    uint8_t reserved[56];
+    std::array<uint8_t, 32> header_sha256;
+    std::array<uint8_t, 56> reserved;
 };
 
 struct SectionEntry {
-    char name[48];
+    std::array<char, 48> name;
     uint64_t offset;
     uint64_t size;
     uint64_t stored_size;
     uint32_t alignment;
     uint32_t flags;
-    uint8_t sha256[32];
-    uint8_t reserved[16];
+    std::array<uint8_t, 32> sha256;
+    std::array<uint8_t, 16> reserved;
 };
 
 struct WarpHeaderBlock {

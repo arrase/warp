@@ -501,20 +501,20 @@ TEST(WarpFormatSecurityTest, RejectsOffsetPastEofWraparoundAndCorruptIndexLazyOp
     // Regression: sec.offset > file_size unsigned underflow & prev_end wraparound.
     {
         WarpHeaderBlock block{};
-        std::memcpy(block.file_header.magic, kWarpMagic.data(), kWarpMagic.size());
+        block.file_header.magic = kWarpMagic;
         block.file_header.version = kWarpVersion;
         block.file_header.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
         block.file_header.section_count = 2U;
         block.file_header.file_size = kWarpHeaderSize + kWarpAlign4K;
 
-        std::memcpy(block.sections[0].name, "meta", 4U);
+        std::memcpy(block.sections[0].name.data(), "meta", 4U);
         block.sections[0].offset = kWarpHeaderSize;
         block.sections[0].size = 16U;
         block.sections[0].stored_size = kWarpAlign4K;
         block.sections[0].alignment = kWarpAlign4K;
 
         // Section 1 completely past EOF (offset = 2 MiB > file_size).
-        std::memcpy(block.sections[1].name, "dense", 5U);
+        std::memcpy(block.sections[1].name.data(), "dense", 5U);
         block.sections[1].offset = kWarpAlign2M;
         block.sections[1].size = 16U;
         block.sections[1].stored_size = kWarpAlign4K;
@@ -522,7 +522,7 @@ TEST(WarpFormatSecurityTest, RejectsOffsetPastEofWraparoundAndCorruptIndexLazyOp
 
         const auto sha = compute_header_sha256(block);
         ASSERT_TRUE(sha.ok());
-        std::memcpy(block.file_header.header_sha256, sha.value->data(), 32U);
+        block.file_header.header_sha256 = *sha.value;
         block.file_header.header_crc32c = compute_header_crc32c(block);
         EXPECT_FALSE(validate_warp_header(block, block.file_header.file_size, true).ok());
 
@@ -532,7 +532,7 @@ TEST(WarpFormatSecurityTest, RejectsOffsetPastEofWraparoundAndCorruptIndexLazyOp
         block.sections[1].stored_size = kWarpAlign2M;
         const auto sha2 = compute_header_sha256(block);
         ASSERT_TRUE(sha2.ok());
-        std::memcpy(block.file_header.header_sha256, sha2.value->data(), 32U);
+        block.file_header.header_sha256 = *sha2.value;
         block.file_header.header_crc32c = compute_header_crc32c(block);
         EXPECT_FALSE(validate_warp_header(block, block.file_header.file_size, true).ok());
     }
@@ -540,7 +540,7 @@ TEST(WarpFormatSecurityTest, RejectsOffsetPastEofWraparoundAndCorruptIndexLazyOp
     // Programmatic empty shape + fused_slices must fail cleanly without OOB.
     {
         SectionEntry sec{};
-        std::memcpy(sec.name, "dense", 5U);
+        std::memcpy(sec.name.data(), "dense", 5U);
         sec.size = 4096U;
         WarpTensorIndex idx;
         idx.schema_version = 1U;
@@ -863,13 +863,13 @@ TEST(WarpFormatSecurityTest, RejectsOversizedTextSectionSparseFile) {
     constexpr uint64_t kTotalBytes = kWarpHeaderSize + kHugeMetaBytes;
 
     WarpHeaderBlock block{};
-    std::memcpy(block.file_header.magic, kWarpMagic.data(), kWarpMagic.size());
+    block.file_header.magic = kWarpMagic;
     block.file_header.version = kWarpVersion;
     block.file_header.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
     block.file_header.section_count = 1U;
     block.file_header.file_size = kTotalBytes;
 
-    std::memcpy(block.sections[0].name, "meta", 4U);
+    std::memcpy(block.sections[0].name.data(), "meta", 4U);
     block.sections[0].offset = kWarpHeaderSize;
     block.sections[0].size = kHugeMetaBytes;
     block.sections[0].stored_size = kHugeMetaBytes;
@@ -877,7 +877,7 @@ TEST(WarpFormatSecurityTest, RejectsOversizedTextSectionSparseFile) {
 
     const auto hdr_sha = compute_header_sha256(block);
     ASSERT_TRUE(hdr_sha.ok()) << hdr_sha.error;
-    std::memcpy(block.file_header.header_sha256, hdr_sha.value->data(), 32U);
+    block.file_header.header_sha256 = *hdr_sha.value;
     block.file_header.header_crc32c = compute_header_crc32c(block);
 
     const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);

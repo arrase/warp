@@ -5,6 +5,7 @@
 #include <sys/resource.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <format>
@@ -176,87 +177,169 @@ bool parse_cli_int(std::string_view text, int& out) noexcept {
     return true;
 }
 
+struct StringFlagSpec {
+    std::string_view name;
+    std::string BenchCliOptions::* target = nullptr;
+    std::string_view error_msg;
+};
+
+struct IntFlagSpec {
+    std::string_view name;
+    int BenchCliOptions::* target = nullptr;
+    std::string_view error_msg;
+};
+
+constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
+    {
+        .name = "--level",
+        .target = &BenchCliOptions::level,
+        .error_msg = "--level requires a non-empty value",
+    },
+    {
+        .name = "--suite",
+        .target = &BenchCliOptions::suite,
+        .error_msg = "--suite requires a non-empty value",
+    },
+    {
+        .name = "--file",
+        .target = &BenchCliOptions::file_path,
+        .error_msg = "--file requires a non-empty file path",
+    },
+    {
+        .name = "--output",
+        .target = &BenchCliOptions::output_path,
+        .error_msg = "--output requires a non-empty file path",
+    },
+});
+
+constexpr auto kIntFlags = std::to_array<IntFlagSpec>({
+    {
+        .name = "--device",
+        .target = &BenchCliOptions::device_index,
+        .error_msg = "--device requires an integer value",
+    },
+    {
+        .name = "--io-mib",
+        .target = &BenchCliOptions::io_mib,
+        .error_msg = "--io-mib requires an integer value",
+    },
+    {
+        .name = "--threads",
+        .target = &BenchCliOptions::threads,
+        .error_msg = "--threads requires an integer value",
+    },
+    {
+        .name = "--warmup",
+        .target = &BenchCliOptions::warmup,
+        .error_msg = "--warmup requires an integer value",
+    },
+    {
+        .name = "--iters",
+        .target = &BenchCliOptions::iters,
+        .error_msg = "--iters requires an integer value",
+    },
+});
+
+bool consume_non_empty_string(std::span<const std::string_view> args, size_t& index,
+                              std::string_view error_msg, std::string& out, std::string& error) {
+    if (index >= args.size() || args[index].empty()) {
+        error = error_msg;
+        return false;
+    }
+    out = args[index];
+    ++index;
+    return true;
+}
+
+bool consume_int_value(std::span<const std::string_view> args, size_t& index,
+                       std::string_view error_msg, int& out, std::string& error) {
+    if (index >= args.size() || !parse_cli_int(args[index], out)) {
+        error = error_msg;
+        return false;
+    }
+    ++index;
+    return true;
+}
+
 bool parse_value_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
                       BenchCliParseResult& result) {
-    if (arg == "--level") {
-        if (index >= args.size() || args[index].empty()) {
-            result.error = "--level requires a non-empty value";
+    if (const auto* const it = std::ranges::find(kStringFlags, arg, &StringFlagSpec::name);
+        it != kStringFlags.end()) {
+        if (!consume_non_empty_string(args, index, it->error_msg, result.options.*it->target,
+                                      result.error)) {
             return false;
         }
-        result.options.level = (args[index] == "L1") ? "l1" : std::string(args[index]);
-        ++index;
+        if (arg == "--level" && result.options.level == "L1") {
+            result.options.level = "l1";
+        }
         return true;
     }
-    if (arg == "--suite") {
-        if (index >= args.size() || args[index].empty()) {
-            result.error = "--suite requires a non-empty value";
-            return false;
-        }
-        result.options.suite = std::string(args[index]);
-        ++index;
-        return true;
-    }
-    if (arg == "--file") {
-        if (index >= args.size() || args[index].empty()) {
-            result.error = "--file requires a non-empty file path";
-            return false;
-        }
-        result.options.file_path = std::string(args[index]);
-        ++index;
-        return true;
-    }
-    if (arg == "--device") {
-        if (index >= args.size() || !parse_cli_int(args[index], result.options.device_index)) {
-            result.error = "--device requires an integer value";
-            return false;
-        }
-        ++index;
-        return true;
-    }
-    if (arg == "--io-mib") {
-        if (index >= args.size() || !parse_cli_int(args[index], result.options.io_mib)) {
-            result.error = "--io-mib requires an integer value";
-            return false;
-        }
-        ++index;
-        return true;
-    }
-    if (arg == "--threads") {
-        if (index >= args.size() || !parse_cli_int(args[index], result.options.threads)) {
-            result.error = "--threads requires an integer value";
-            return false;
-        }
-        ++index;
-        return true;
-    }
-    if (arg == "--output") {
-        if (index >= args.size() || args[index].empty()) {
-            result.error = "--output requires a non-empty file path";
-            return false;
-        }
-        result.options.output_path = std::string(args[index]);
-        ++index;
-        return true;
-    }
-    if (arg == "--warmup") {
-        if (index >= args.size() || !parse_cli_int(args[index], result.options.warmup)) {
-            result.error = "--warmup requires an integer value";
-            return false;
-        }
-        ++index;
-        return true;
-    }
-    if (arg == "--iters") {
-        if (index >= args.size() || !parse_cli_int(args[index], result.options.iters)) {
-            result.error = "--iters requires an integer value";
-            return false;
-        }
-        ++index;
-        return true;
+    if (const auto* const it = std::ranges::find(kIntFlags, arg, &IntFlagSpec::name);
+        it != kIntFlags.end()) {
+        return consume_int_value(args, index, it->error_msg, result.options.*it->target,
+                                 result.error);
     }
     result.error = std::format("unknown argument '{}'", arg);
     result.show_usage = true;
     return false;
+}
+
+std::string validate_l1_suite(const BenchCliOptions& options) {
+    if (options.suite == "io") {
+        if (options.file_path.empty()) {
+            return "--file <path.warp> is required for --level l1 --suite io";
+        }
+        return {};
+    }
+    if (options.suite == "prober") {
+        if (!options.file_path.empty()) {
+            return "--file is not accepted for --level l1 --suite prober";
+        }
+        return {};
+    }
+    return std::format("unsupported --suite '{}' for level 'l1' (expected 'io' or 'prober')",
+                       options.suite);
+}
+
+std::string validate_mode_options(const BenchCliOptions& options) {
+    const bool has_suite_flags =
+        !options.level.empty() || !options.suite.empty() || !options.file_path.empty();
+    if (options.self_test) {
+        if (has_suite_flags) {
+            return "--self-test cannot be combined with --level, --suite, or --file";
+        }
+        return {};
+    }
+    if (!has_suite_flags) {
+        return "missing mode flag; pass --self-test or --level l1 --suite <io|prober> (see "
+               "--help)";
+    }
+    if (options.level.empty() || options.suite.empty()) {
+        return "--level and --suite must both be specified";
+    }
+    if (options.level != "l1") {
+        return std::format("unsupported --level '{}' (expected 'l1')", options.level);
+    }
+    return validate_l1_suite(options);
+}
+
+std::string validate_numeric_options(const BenchCliOptions& options) {
+    if (options.device_index < 0) {
+        return "--device must be >= 0";
+    }
+    if (options.io_mib < 0) {
+        return "--io-mib must be >= 0";
+    }
+    if (options.threads < 0) {
+        return "--threads must be >= 0";
+    }
+    if (options.warmup < kMinWarmupIters) {
+        return std::format("--warmup must be >= {}", kMinWarmupIters);
+    }
+    if (options.iters < kMinL1Iters) {
+        return std::format("--iters must be >= {}", kMinL1Iters);
+    }
+    return {};
 }
 
 } // namespace
@@ -322,64 +405,11 @@ BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args)
         }
     }
 
-    const bool has_suite_flags = !result.options.level.empty() || !result.options.suite.empty() ||
-                                 !result.options.file_path.empty();
-    if (result.options.self_test && has_suite_flags) {
-        result.error = "--self-test cannot be combined with --level, --suite, or --file";
+    result.error = validate_mode_options(result.options);
+    if (!result.error.empty()) {
         return result;
     }
-    if (!result.options.self_test && !has_suite_flags) {
-        result.error =
-            "missing mode flag; pass --self-test or --level l1 --suite <io|prober> (see --help)";
-        return result;
-    }
-    if (!result.options.self_test) {
-        if (result.options.level.empty() || result.options.suite.empty()) {
-            result.error = "--level and --suite must both be specified";
-            return result;
-        }
-        if (result.options.level != "l1") {
-            result.error =
-                std::format("unsupported --level '{}' (expected 'l1')", result.options.level);
-            return result;
-        }
-        if (result.options.suite == "io") {
-            if (result.options.file_path.empty()) {
-                result.error = "--file <path.warp> is required for --level l1 --suite io";
-                return result;
-            }
-        } else if (result.options.suite == "prober") {
-            if (!result.options.file_path.empty()) {
-                result.error = "--file is not accepted for --level l1 --suite prober";
-                return result;
-            }
-        } else {
-            result.error =
-                std::format("unsupported --suite '{}' for level 'l1' (expected 'io' or 'prober')",
-                            result.options.suite);
-            return result;
-        }
-    }
-    if (result.options.device_index < 0) {
-        result.error = "--device must be >= 0";
-        return result;
-    }
-    if (result.options.io_mib < 0) {
-        result.error = "--io-mib must be >= 0";
-        return result;
-    }
-    if (result.options.threads < 0) {
-        result.error = "--threads must be >= 0";
-        return result;
-    }
-    if (result.options.warmup < kMinWarmupIters) {
-        result.error = std::format("--warmup must be >= {}", kMinWarmupIters);
-        return result;
-    }
-    if (result.options.iters < kMinL1Iters) {
-        result.error = std::format("--iters must be >= {}", kMinL1Iters);
-        return result;
-    }
+    result.error = validate_numeric_options(result.options);
     return result;
 }
 

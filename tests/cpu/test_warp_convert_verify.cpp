@@ -348,7 +348,7 @@ void patch_header_and_resign(const std::filesystem::path& path,
     mutator(block);
     const auto sha = compute_header_sha256(block);
     ASSERT_TRUE(sha.ok()) << sha.error;
-    std::memcpy(block.file_header.header_sha256, sha.value->data(), 32U);
+    block.file_header.header_sha256 = *sha.value;
     block.file_header.header_crc32c = compute_header_crc32c(block);
 
     std::fstream out(path, std::ios::in | std::ios::out | std::ios::binary);
@@ -810,8 +810,8 @@ TEST(WarpVerifyNegativeTest, RejectsHeaderPayloadPaddingOrderGgufTruncationAndBa
         const auto p = tmp.path / ("forbidden_" + std::string(bad_name) + ".warp");
         std::filesystem::copy_file(base_warp, p);
         patch_header_and_resign(p, [&](WarpHeaderBlock& blk) {
-            std::memset(blk.sections[0].name, 0, sizeof(blk.sections[0].name));
-            std::memcpy(blk.sections[0].name, bad_name.data(), bad_name.size());
+            blk.sections[0].name.fill('\0');
+            std::memcpy(blk.sections[0].name.data(), bad_name.data(), bad_name.size());
         });
         EXPECT_FALSE(verify_warp_file(p).valid) << bad_name;
     }
@@ -1117,21 +1117,21 @@ TEST(WarpVerifyOverlappedTest, Verifies64MiBSparseSectionAndDetectsBitFlip) {
     ASSERT_TRUE(zero_digest.ok()) << zero_digest.error;
 
     WarpHeaderBlock blk{};
-    std::memcpy(blk.file_header.magic, kWarpMagic.data(), kWarpMagic.size());
+    blk.file_header.magic = kWarpMagic;
     blk.file_header.version = kWarpVersion;
     blk.file_header.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
     blk.file_header.section_count = 1U;
     blk.file_header.file_size = kTotalSize;
-    std::memcpy(blk.sections[0].name, "dense", 5U);
+    std::memcpy(blk.sections[0].name.data(), "dense", 5U);
     blk.sections[0].offset = kSectionOffset;
     blk.sections[0].size = kSectionSize;
     blk.sections[0].stored_size = kSectionSize;
     blk.sections[0].alignment = kWarpAlign2M;
-    std::memcpy(blk.sections[0].sha256, zero_digest.value->data(), 32U);
+    blk.sections[0].sha256 = *zero_digest.value;
 
     const auto hdr_sha = compute_header_sha256(blk);
     ASSERT_TRUE(hdr_sha.ok()) << hdr_sha.error;
-    std::memcpy(blk.file_header.header_sha256, hdr_sha.value->data(), 32U);
+    blk.file_header.header_sha256 = *hdr_sha.value;
     blk.file_header.header_crc32c = compute_header_crc32c(blk);
 
     {

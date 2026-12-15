@@ -27,3 +27,13 @@ Follow KISS and YAGNI strictly: implement only what the active sprint specifies 
 ### Binding Architectural Exceptions (From the MVP Spec)
 
 Do **not** pull third-party libraries where the specification explicitly forbids them.
+
+---
+
+## 4. Static Analysis Gate (SonarQube & CodeQL)
+
+Every pull request and `main` merge must finish with **zero open SonarQube issues, zero unreviewed Security Hotspots, and zero open CodeQL alerts**.
+
+- **Resolve every finding explicitly:** Never leave findings open just because the Quality Gate is green. Fix every actionable issue in code (keeping edits minimal and KISS); close a finding as `falsepositive` (with a concise technical justification) only when strictly required by an external ABI/API or architectural contract (e.g., ISO C99 FFI headers, CUDA `void*` device pointers, intentional immortal driver singletons, or logical mutators behind smart pointers).
+- **Expect multiple iterations:** Refactoring for SonarQube frequently surfaces secondary findings on the next scan (e.g., Rule of Zero/Five, encapsulation, casts, `if` init-statements, nesting, cognitive complexity). After every push, wait for CI, SonarQube Cloud, and CodeQL to complete, re-query every open issue/hotspot/alert, and iterate until the count reaches **0**.
+- **Re-verify `main` after merge:** After merging a PR, wait for the `main` workflows to finish and re-check both SonarQube (`branch="main"`) and CodeQL (`refs/heads/main`) so no issue or alert remains open on the default branch.

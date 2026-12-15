@@ -40,7 +40,7 @@ constexpr auto kCrc32cTables = []() constexpr noexcept {
 
 uint32_t crc32c(std::span<const std::byte> data, uint32_t init) noexcept {
     uint32_t crc = ~init;
-    const auto* ptr = reinterpret_cast<const uint8_t*>(data.data());
+    const std::byte* ptr = data.data();
     size_t len = data.size();
 
     while (len >= 8U) {
@@ -58,7 +58,7 @@ uint32_t crc32c(std::span<const std::byte> data, uint32_t init) noexcept {
     }
 
     while (len > 0U) {
-        crc = kCrc32cTables[0][(crc ^ *ptr) & 0xFFU] ^ (crc >> 8U);
+        crc = kCrc32cTables[0][(crc ^ std::to_integer<uint32_t>(*ptr)) & 0xFFU] ^ (crc >> 8U);
         ++ptr;
         --len;
     }
@@ -90,14 +90,14 @@ struct Sha256Hasher::Impl {
     bool finalized = false;
 };
 
-Sha256Hasher::Sha256Hasher() noexcept = default;
-Sha256Hasher::~Sha256Hasher() = default;
-Sha256Hasher::Sha256Hasher(Sha256Hasher&&) noexcept = default;
-Sha256Hasher& Sha256Hasher::operator=(Sha256Hasher&&) noexcept = default;
+void Sha256Hasher::ImplDeleter::operator()(Impl* ptr) const noexcept {
+    std::default_delete<Impl>{}(ptr);
+}
 
 Result<Sha256Hasher> Sha256Hasher::create() {
     Sha256Hasher hasher;
-    hasher.impl_ = std::make_unique<Impl>();
+    auto impl = std::make_unique<Impl>();
+    hasher.impl_.reset(impl.release());
     hasher.impl_->ctx.reset(EVP_MD_CTX_new());
     if (!hasher.impl_->ctx) {
         return Result<Sha256Hasher>::failure("OpenSSL EVP_MD_CTX_new failed");
@@ -130,8 +130,8 @@ Result<std::array<uint8_t, 32>> Sha256Hasher::finalize() {
     }
     impl_->finalized = true;
     std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-    unsigned int digest_len = 0;
-    if (EVP_DigestFinal_ex(impl_->ctx.get(), digest.data(), &digest_len) != 1 ||
+    if (unsigned int digest_len = 0;
+        EVP_DigestFinal_ex(impl_->ctx.get(), digest.data(), &digest_len) != 1 ||
         digest_len != 32U) {
         return Result<std::array<uint8_t, 32>>::failure("OpenSSL EVP_DigestFinal_ex failed");
     }
@@ -145,8 +145,7 @@ Result<std::array<uint8_t, 32>> sha256_bytes(std::span<const std::byte> data) {
     if (!hasher.ok()) {
         return Result<std::array<uint8_t, 32>>::failure(std::move(hasher.error));
     }
-    auto upd = hasher.value->update(data);
-    if (!upd.ok()) {
+    if (auto upd = hasher.value->update(data); !upd.ok()) {
         return Result<std::array<uint8_t, 32>>::failure(std::move(upd.error));
     }
     return hasher.value->finalize();
@@ -201,9 +200,9 @@ Result<std::string> sha256_file(const std::filesystem::path& path) {
         if (got == 0) {
             break;
         }
-        auto upd = hasher.value->update(
-            std::span<const std::byte>(buffer.data(), static_cast<size_t>(got)));
-        if (!upd.ok()) {
+        if (auto upd = hasher.value->update(
+                std::span<const std::byte>(buffer.data(), static_cast<size_t>(got)));
+            !upd.ok()) {
             return Result<std::string>::failure(std::move(upd.error));
         }
     }

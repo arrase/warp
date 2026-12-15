@@ -21,7 +21,8 @@ using StringSet = std::unordered_set<std::string, StringHash, std::equal_to<>>;
 constexpr int kGoldenSchemaVersion = 1;
 
 bool is_golden_float_dtype(DType dtype) noexcept {
-    return dtype == DType::F32 || dtype == DType::BF16 || dtype == DType::F16;
+    using enum DType;
+    return dtype == F32 || dtype == BF16 || dtype == F16;
 }
 
 Result<uint64_t> checked_shape_numel(std::span<const uint64_t> shape) {

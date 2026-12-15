@@ -24,21 +24,16 @@ namespace warpinfer {
 // Streaming SHA-256 hasher backed by OpenSSL EVP.
 class Sha256Hasher {
   public:
-    Sha256Hasher() noexcept;
-    ~Sha256Hasher();
-
-    Sha256Hasher(const Sha256Hasher&) = delete;
-    Sha256Hasher& operator=(const Sha256Hasher&) = delete;
-    Sha256Hasher(Sha256Hasher&&) noexcept;
-    Sha256Hasher& operator=(Sha256Hasher&&) noexcept;
-
     [[nodiscard]] static Result<Sha256Hasher> create();
     [[nodiscard]] Result<bool> update(std::span<const std::byte> data);
     [[nodiscard]] Result<std::array<uint8_t, 32>> finalize();
 
   private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    struct ImplDeleter {
+        void operator()(Impl* ptr) const noexcept;
+    };
+    std::unique_ptr<Impl, ImplDeleter> impl_;
 };
 
 // One-shot SHA-256 helpers implemented with OpenSSL EVP.

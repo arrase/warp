@@ -310,9 +310,9 @@ Result<SafetensorsFile> SafetensorsFile::open(const std::filesystem::path& path)
     file.data_section_offset_ = 8U + header_len;
     const uint64_t data_section_size = static_cast<uint64_t>(fsize) - file.data_section_offset_;
 
-    const std::string_view header_sv(reinterpret_cast<const char*>(file.mapping_ + 8U),
-                                     static_cast<size_t>(header_len));
-    const nlohmann::json header = nlohmann::json::parse(header_sv, nullptr, false);
+    std::string header_json(static_cast<size_t>(header_len), '\0');
+    std::memcpy(header_json.data(), file.mapping_ + 8U, header_json.size());
+    const nlohmann::json header = nlohmann::json::parse(header_json, nullptr, false);
     if (header.is_discarded() || !header.is_object()) {
         return Result<SafetensorsFile>::failure("malformed JSON header in safetensors file '" +
                                                 path.string() + "'");
@@ -559,7 +559,7 @@ SafetensorsCheckpoint::open_indexed_dir(const std::filesystem::path& canon_dir,
             }
             const size_t new_idx = ckpt.shards_.size();
             ckpt.shards_.push_back(std::move(*opened.value));
-            shard_it = shard_indices.emplace(shard_name, new_idx).first;
+            shard_it = shard_indices.try_emplace(shard_name, new_idx).first;
         }
 
         const size_t s_idx = shard_it->second;
@@ -595,13 +595,13 @@ Result<SafetensorsCheckpoint> SafetensorsCheckpoint::open(const std::filesystem:
             "checkpoint path is neither a regular file nor a directory: '" + path.string() + "'");
     }
 
-    const std::filesystem::path index_path = canon / "model.safetensors.index.json";
-    if (std::filesystem::is_regular_file(index_path, ec)) {
+    if (const std::filesystem::path index_path = canon / "model.safetensors.index.json";
+        std::filesystem::is_regular_file(index_path, ec)) {
         return open_indexed_dir(canon, index_path);
     }
 
-    const std::filesystem::path single_model = canon / "model.safetensors";
-    if (std::filesystem::is_regular_file(single_model, ec)) {
+    if (const std::filesystem::path single_model = canon / "model.safetensors";
+        std::filesystem::is_regular_file(single_model, ec)) {
         return open_single_file(single_model);
     }
 

@@ -73,14 +73,6 @@ struct VramStreamOptions {
 // using a reusable contiguous double-buffered pinned host slab and a shared CUDA stream.
 class WarpVramStreamer {
   public:
-    WarpVramStreamer() noexcept;
-    ~WarpVramStreamer();
-
-    WarpVramStreamer(const WarpVramStreamer&) = delete;
-    WarpVramStreamer& operator=(const WarpVramStreamer&) = delete;
-    WarpVramStreamer(WarpVramStreamer&& other) noexcept;
-    WarpVramStreamer& operator=(WarpVramStreamer&& other) noexcept;
-
     [[nodiscard]] static Result<WarpVramStreamer> create(const VramStreamOptions& opts = {});
 
     [[nodiscard]] Result<WarpReadStats> stream_range_into(const WarpFile& file,
@@ -104,13 +96,16 @@ class WarpVramStreamer {
 
   private:
     struct Impl;
+    struct ImplDeleter {
+        void operator()(Impl* ptr) const noexcept;
+    };
 
     [[nodiscard]] static Result<WarpVramStreamer> create_pool(size_t num_workers,
                                                               size_t slots_per_worker,
                                                               size_t slot_bytes,
                                                               WarpReadMode read_mode);
 
-    std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Impl, ImplDeleter> impl_;
 };
 
 // Move-only RAII contiguous GPU VRAM arena (cudaMalloc / cudaFree).

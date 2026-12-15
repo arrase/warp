@@ -58,14 +58,26 @@ Result<std::string> read_section_text_fd(int fd, const SectionEntry& sec) {
                                             "' exceeds maximum allowed size (64 MiB)");
     }
     std::string text(static_cast<size_t>(sec.size), '\0');
-    int err = 0;
-    if (!read_exact_pread(fd, reinterpret_cast<std::byte*>(text.data()), sec.size, sec.offset,
-                          err)) {
+    if (int err = 0; !read_exact_pread(fd, std::as_writable_bytes(std::span<char>(text)).data(),
+                                       sec.size, sec.offset, err)) {
         const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
         return Result<std::string>::failure("failed to read section '" +
                                             std::string(section_entry_name(sec)) + "': " + detail);
     }
     return Result<std::string>::success(std::move(text));
+}
+
+std::string format_nonzero_byte_error(std::span<const std::byte> chunk_span, uint64_t chunk_offset,
+                                      std::string_view label) {
+    for (size_t i = 0; i < chunk_span.size(); ++i) {
+        if (chunk_span[i] != std::byte{0}) {
+            const uint64_t bad_offset = chunk_offset + i;
+            const auto bad_byte = static_cast<unsigned int>(chunk_span[i]);
+            return std::format("non-zero byte 0x{:02x} in {} at file offset {}", bad_byte, label,
+                               bad_offset);
+        }
+    }
+    return std::format("non-zero byte in {} at file offset {}", label, chunk_offset);
 }
 
 Result<bool> verify_zero_range(int fd, uint64_t offset, uint64_t length, std::string_view label,
@@ -78,23 +90,15 @@ Result<bool> verify_zero_range(int fd, uint64_t offset, uint64_t length, std::st
     uint64_t done = 0;
     while (done < length) {
         const auto chunk = static_cast<size_t>(std::min<uint64_t>(length - done, need));
-        int err = 0;
-        if (!read_exact_pread(fd, buf.data(), chunk, offset + done, err)) {
+        if (int err = 0; !read_exact_pread(fd, buf.data(), chunk, offset + done, err)) {
             const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
             return Result<bool>::failure(
                 std::format("failed reading {} at offset {}: {}", label, offset + done, detail));
         }
-        const std::span<const std::byte> chunk_span(buf.data(), chunk);
-        if (!all_bytes_zero_u64(chunk_span)) {
-            for (size_t i = 0; i < chunk; ++i) {
-                if (chunk_span[i] != std::byte{0}) {
-                    const uint64_t bad_offset = offset + done + i;
-                    const auto bad_byte = static_cast<unsigned int>(chunk_span[i]);
-                    return Result<bool>::failure(
-                        std::format("non-zero byte 0x{:02x} in {} at file offset {}", bad_byte,
-                                    label, bad_offset));
-                }
-            }
+        if (const std::span<const std::byte> chunk_span(buf.data(), chunk);
+            !all_bytes_zero_u64(chunk_span)) {
+            return Result<bool>::failure(
+                format_nonzero_byte_error(chunk_span, offset + done, label));
         }
         done += chunk;
     }
@@ -263,7 +267,7 @@ Result<bool> verify_section_sha256(int fd, const SectionEntry& sec, std::vector<
             buf.resize(need);
         }
 
-        auto drop_pages = [&]() noexcept {
+        auto drop_pages = [fd, &sec]() noexcept {
             (void)::posix_fadvise(fd, static_cast<off_t>(sec.offset),
                                   static_cast<off_t>(sec.stored_size), POSIX_FADV_DONTNEED);
         };
@@ -271,8 +275,7 @@ Result<bool> verify_section_sha256(int fd, const SectionEntry& sec, std::vector<
         uint64_t done = 0;
         while (done < sec.size) {
             const auto chunk = static_cast<size_t>(std::min<uint64_t>(sec.size - done, need));
-            int err = 0;
-            if (!read_exact_pread(fd, buf.data(), chunk, sec.offset + done, err)) {
+            if (int err = 0; !read_exact_pread(fd, buf.data(), chunk, sec.offset + done, err)) {
                 drop_pages();
                 const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
                 return Result<bool>::failure(
@@ -291,7 +294,7 @@ Result<bool> verify_section_sha256(int fd, const SectionEntry& sec, std::vector<
     if (!digest_res.ok()) {
         return Result<bool>::failure(std::move(digest_res.error));
     }
-    if (std::memcmp(digest_res.value->data(), sec.sha256, 32U) != 0) {
+    if (*digest_res.value != sec.sha256) {
         const std::string expected_hex =
             bytes_to_hex(std::as_bytes(std::span<const uint8_t, 32>(sec.sha256)));
         const std::string actual_hex =
@@ -349,8 +352,8 @@ void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
                 std::format("meta section footprint is missing section '{}'", sec_name));
             continue;
         }
-        uint64_t recorded_size = 0;
-        if (!parse_u64(*entry_it, recorded_size) || recorded_size != sec.size) {
+        if (uint64_t recorded_size = 0;
+            !parse_u64(*entry_it, recorded_size) || recorded_size != sec.size) {
             errors.push_back(std::format(
                 "meta section footprint size mismatch for section '{}' (expected {}, got {})",
                 sec_name, sec.size, entry_it->dump()));
@@ -467,6 +470,12 @@ void run_verify_section_worker(VerifyPoolState& state, bool own_fd,
     }
 }
 
+size_t compute_verify_threads(size_t num_threads, size_t nsec) noexcept {
+    const size_t requested = (num_threads == 0U) ? default_worker_threads(8U)
+                                                 : std::min<size_t>(num_threads, kMaxVerifyThreads);
+    return std::min<size_t>(requested, std::max<size_t>(1U, nsec));
+}
+
 void verify_sections_sha256(int fd, std::span<const SectionEntry> active_sections,
                             size_t num_threads, std::vector<std::byte>& reuse_buf,
                             VerifyReport& report) {
@@ -484,11 +493,8 @@ void verify_sections_sha256(int fd, std::span<const SectionEntry> active_section
     state.sec_errors.resize(nsec);
     state.sec_verified.assign(nsec, 0U);
 
-    const size_t requested = (num_threads == 0U) ? default_worker_threads(8U)
-                                                 : std::min<size_t>(num_threads, kMaxVerifyThreads);
-    const size_t active_threads = std::min<size_t>(requested, std::max<size_t>(1U, nsec));
-
-    if (active_threads <= 1U) {
+    if (const size_t active_threads = compute_verify_threads(num_threads, nsec);
+        active_threads <= 1U) {
         run_verify_section_worker(state, false, &reuse_buf);
     } else {
         std::vector<std::jthread> pool;
@@ -618,9 +624,9 @@ VerifyReport verify_warp_file(const std::filesystem::path& path, const VerifyOpt
 
     // Uninitialized on stack: read_exact_pread unconditionally fills all 65,536 bytes on success.
     WarpHeaderBlock block; // NOLINT(cppcoreguidelines-pro-type-member-init)
-    int read_err = 0;
-    if (!read_exact_pread(fd.get(), reinterpret_cast<std::byte*>(&block), sizeof(block), 0U,
-                          read_err)) {
+    if (int read_err = 0; !read_exact_pread(
+            fd.get(), std::as_writable_bytes(std::span<WarpHeaderBlock, 1>(&block, 1)).data(),
+            sizeof(block), 0U, read_err)) {
         const std::string detail = (read_err != 0) ? std::strerror(read_err) : "unexpected EOF";
         report.errors.push_back("failed to read 64 KiB header: " + detail);
         return report;

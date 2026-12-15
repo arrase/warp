@@ -37,10 +37,10 @@ size_t default_stream_threads() noexcept {
     return static_cast<size_t>(std::clamp(hw, 1U, 8U));
 }
 
-std::byte* align_ptr_up(void* raw, size_t alignment) noexcept {
+std::byte* align_ptr_up(std::byte* raw, size_t alignment) noexcept {
     const auto base_addr = reinterpret_cast<uintptr_t>(raw);
     const auto aligned_addr = static_cast<uintptr_t>(round_up_u64(base_addr, alignment));
-    return static_cast<std::byte*>(raw) + static_cast<size_t>(aligned_addr - base_addr);
+    return raw + static_cast<size_t>(aligned_addr - base_addr);
 }
 
 // Double-buffered pinned staging state (1 non-blocking stream, 2 events, 2 4 KiB-aligned slots).
@@ -110,21 +110,22 @@ struct StagingWorkerState {
             return Result<StagingWorkerState>::failure("invalid staging slot_bytes");
         }
         StagingWorkerState state;
-        const cudaError_t s_err = cudaStreamCreateWithFlags(&state.stream, cudaStreamNonBlocking);
-        if (s_err != cudaSuccess) {
+        if (const cudaError_t s_err =
+                cudaStreamCreateWithFlags(&state.stream, cudaStreamNonBlocking);
+            s_err != cudaSuccess) {
             return Result<StagingWorkerState>::failure(
                 cuda_error_msg("cudaStreamCreateWithFlags failed", s_err));
         }
         for (size_t s = 0; s < num_slots; ++s) {
-            const cudaError_t e_err =
-                cudaEventCreateWithFlags(&state.events[s], cudaEventDisableTiming);
-            if (e_err != cudaSuccess) {
+            if (const cudaError_t e_err =
+                    cudaEventCreateWithFlags(&state.events[s], cudaEventDisableTiming);
+                e_err != cudaSuccess) {
                 return Result<StagingWorkerState>::failure(
                     cuda_error_msg("cudaEventCreateWithFlags failed", e_err));
             }
             void* raw = nullptr;
-            const cudaError_t h_err = cudaHostAlloc(&raw, slot_bytes, cudaHostAllocPortable);
-            if (h_err != cudaSuccess) {
+            if (const cudaError_t h_err = cudaHostAlloc(&raw, slot_bytes, cudaHostAllocPortable);
+                h_err != cudaSuccess) {
                 return Result<StagingWorkerState>::failure(
                     cuda_error_msg("cudaHostAlloc failed", h_err));
             }
@@ -134,14 +135,15 @@ struct StagingWorkerState {
             } else {
                 (void)cudaFreeHost(raw);
                 void* fallback_raw = nullptr;
-                const cudaError_t fb_err =
-                    cudaHostAlloc(&fallback_raw, slot_bytes + kWarpAlign4K, cudaHostAllocPortable);
-                if (fb_err != cudaSuccess) {
+                if (const cudaError_t fb_err = cudaHostAlloc(
+                        &fallback_raw, slot_bytes + kWarpAlign4K, cudaHostAllocPortable);
+                    fb_err != cudaSuccess) {
                     return Result<StagingWorkerState>::failure(
                         cuda_error_msg("cudaHostAlloc failed", fb_err));
                 }
                 state.raw_slots[s] = fallback_raw;
-                state.aligned_slots[s] = align_ptr_up(fallback_raw, kWarpAlign4K);
+                state.aligned_slots[s] =
+                    align_ptr_up(static_cast<std::byte*>(fallback_raw), kWarpAlign4K);
             }
         }
         return Result<StagingWorkerState>::success(std::move(state));
@@ -241,8 +243,9 @@ bool advance_arena_offset(uint64_t& running_total, uint64_t tensor_bytes,
     return true;
 }
 
+template <typename PlacementFn>
 Result<StagedTensorPlan> plan_staged_tensors(const SafetensorsCheckpoint& checkpoint,
-                                             const TensorPlacementFn& route) {
+                                             const PlacementFn& route) {
     StagedTensorPlan plan;
     const auto& names = checkpoint.tensor_names();
     plan.tensors.reserve(names.size());
@@ -283,29 +286,30 @@ Result<StagedTensorPlan> plan_staged_tensors(const SafetensorsCheckpoint& checkp
     });
 
     for (PlannedTensor& item : plan.tensors) {
+        using enum TensorPlacement;
         switch (item.placement) {
-        case TensorPlacement::Vram:
+        case Vram:
             if (!advance_arena_offset(plan.vram_total, item.info->nbytes, item.arena_offset)) {
                 return Result<StagedTensorPlan>::failure("VRAM arena size overflow");
             }
             plan.stats.vram_tensors += 1U;
             plan.stats.vram_bytes += item.info->nbytes;
             break;
-        case TensorPlacement::PinnedHostPortable:
+        case PinnedHostPortable:
             if (!advance_arena_offset(plan.portable_total, item.info->nbytes, item.arena_offset)) {
                 return Result<StagedTensorPlan>::failure("PinnedHostPortable arena size overflow");
             }
             plan.stats.pinned_portable_tensors += 1U;
             plan.stats.pinned_portable_bytes += item.info->nbytes;
             break;
-        case TensorPlacement::PinnedHostMapped:
+        case PinnedHostMapped:
             if (!advance_arena_offset(plan.mapped_total, item.info->nbytes, item.arena_offset)) {
                 return Result<StagedTensorPlan>::failure("PinnedHostMapped arena size overflow");
             }
             plan.stats.pinned_mapped_tensors += 1U;
             plan.stats.pinned_mapped_bytes += item.info->nbytes;
             break;
-        case TensorPlacement::Skip:
+        case Skip:
             break;
         }
     }
@@ -320,6 +324,10 @@ struct VramStagingSink {
     size_t num_slots = 1;
     std::array<bool, 2> pending{false, false};
     size_t turn = 0;
+    bool batch_open = false;
+    size_t batch_slot = 0;
+    uint64_t batch_arena_start = 0;
+    size_t batch_len = 0;
 
     Result<bool> acquire_slot(size_t& out_slot) {
         const size_t s = turn;
@@ -352,6 +360,16 @@ struct VramStagingSink {
         return Result<bool>::success(true);
     }
 
+    Result<bool> flush_batch() {
+        if (!batch_open) {
+            return Result<bool>::success(true);
+        }
+        auto res = submit_slot(batch_slot, batch_arena_start, batch_len);
+        batch_open = false;
+        batch_len = 0;
+        return res;
+    }
+
     Result<bool> stream_large_tensor(const PlannedTensor& item, DontneedRangeFlusher& flusher) {
         uint64_t copied = 0;
         while (copied < item.src_bytes.size()) {
@@ -369,6 +387,47 @@ struct VramStagingSink {
             copied += chunk;
         }
         return Result<bool>::success(true);
+    }
+
+    Result<bool> append_to_batch(const PlannedTensor& item, DontneedRangeFlusher& flusher) {
+        if (batch_open &&
+            ((item.arena_offset + item.src_bytes.size()) - batch_arena_start) > slot_bytes) {
+            if (auto res = flush_batch(); !res.ok()) {
+                return res;
+            }
+        }
+        if (!batch_open) {
+            if (auto res = acquire_slot(batch_slot); !res.ok()) {
+                return res;
+            }
+            batch_arena_start = item.arena_offset;
+            batch_len = 0;
+            batch_open = true;
+        }
+
+        const auto rel_offset = static_cast<size_t>(item.arena_offset - batch_arena_start);
+        if (rel_offset > batch_len) {
+            std::memset(worker.aligned_slots[batch_slot] + batch_len, 0, rel_offset - batch_len);
+        }
+        std::memcpy(worker.aligned_slots[batch_slot] + rel_offset, item.src_bytes.data(),
+                    item.src_bytes.size());
+        batch_len = rel_offset + item.src_bytes.size();
+        flusher.record(item.shard_index, item.info->data_offset, item.src_bytes.size());
+
+        if (batch_len == slot_bytes) {
+            return flush_batch();
+        }
+        return Result<bool>::success(true);
+    }
+
+    Result<bool> stream_tensor(const PlannedTensor& item, DontneedRangeFlusher& flusher) {
+        if (item.src_bytes.size() > slot_bytes) {
+            if (auto res = flush_batch(); !res.ok()) {
+                return res;
+            }
+            return stream_large_tensor(item, flusher);
+        }
+        return append_to_batch(item, flusher);
     }
 };
 
@@ -394,72 +453,18 @@ Result<bool> stream_vram_tensors(const SafetensorsCheckpoint& checkpoint,
         .slot_bytes = vram_slot_bytes,
         .num_slots = num_slots,
     };
-
-    bool batch_open = false;
-    size_t batch_slot = 0;
-    uint64_t batch_arena_start = 0;
-    size_t batch_len = 0;
-
-    auto flush_batch = [&sink, &batch_open, &batch_slot, &batch_arena_start, &batch_len] {
-        if (!batch_open) {
-            return Result<bool>::success(true);
-        }
-        auto res = sink.submit_slot(batch_slot, batch_arena_start, batch_len);
-        batch_open = false;
-        batch_len = 0;
-        return res;
-    };
-
     DontneedRangeFlusher flusher(checkpoint, madvise_calls, kAdviseWindowBytes, advise_dontneed);
 
     for (const PlannedTensor& item : planned) {
         if (item.placement != TensorPlacement::Vram || item.src_bytes.empty()) {
             continue;
         }
-
-        if (item.src_bytes.size() > vram_slot_bytes) {
-            if (auto res = flush_batch(); !res.ok()) {
-                return res;
-            }
-            if (auto res = sink.stream_large_tensor(item, flusher); !res.ok()) {
-                return res;
-            }
-            continue;
-        }
-
-        if (batch_open &&
-            ((item.arena_offset + item.src_bytes.size()) - batch_arena_start) > vram_slot_bytes) {
-            if (auto res = flush_batch(); !res.ok()) {
-                return res;
-            }
-        }
-
-        if (!batch_open) {
-            if (auto res = sink.acquire_slot(batch_slot); !res.ok()) {
-                return res;
-            }
-            batch_arena_start = item.arena_offset;
-            batch_len = 0;
-            batch_open = true;
-        }
-
-        const auto rel_offset = static_cast<size_t>(item.arena_offset - batch_arena_start);
-        if (rel_offset > batch_len) {
-            std::memset(worker.aligned_slots[batch_slot] + batch_len, 0, rel_offset - batch_len);
-        }
-        std::memcpy(worker.aligned_slots[batch_slot] + rel_offset, item.src_bytes.data(),
-                    item.src_bytes.size());
-        batch_len = rel_offset + item.src_bytes.size();
-        flusher.record(item.shard_index, item.info->data_offset, item.src_bytes.size());
-
-        if (batch_len == vram_slot_bytes) {
-            if (auto res = flush_batch(); !res.ok()) {
-                return res;
-            }
+        if (auto res = sink.stream_tensor(item, flusher); !res.ok()) {
+            return res;
         }
     }
 
-    if (auto res = flush_batch(); !res.ok()) {
+    if (auto res = sink.flush_batch(); !res.ok()) {
         return res;
     }
     flusher.flush();
@@ -472,21 +477,8 @@ Result<bool> stream_vram_tensors(const SafetensorsCheckpoint& checkpoint,
     return Result<bool>::success(true);
 }
 
-void copy_host_arena_parallel(const SafetensorsCheckpoint& checkpoint,
-                              std::span<const PlannedTensor> planned, std::byte* portable_base,
-                              std::byte* mapped_base, bool advise_dontneed, size_t& madvise_calls) {
-    std::vector<const PlannedTensor*> host_tensors;
-    host_tensors.reserve(planned.size());
-    for (const PlannedTensor& item : planned) {
-        if (item.placement == TensorPlacement::PinnedHostPortable ||
-            item.placement == TensorPlacement::PinnedHostMapped) {
-            host_tensors.push_back(&item);
-        }
-    }
-    if (host_tensors.empty()) {
-        return;
-    }
-
+std::vector<HostCopyTask> build_host_copy_tasks(std::span<const PlannedTensor* const> host_tensors,
+                                                std::byte* portable_base, std::byte* mapped_base) {
     std::vector<HostCopyTask> tasks;
     tasks.reserve(host_tensors.size());
 
@@ -508,33 +500,54 @@ void copy_host_arena_parallel(const SafetensorsCheckpoint& checkpoint,
             off += chunk;
         }
     }
+    return tasks;
+}
 
-    if (!tasks.empty()) {
-        const size_t num_workers = std::min<size_t>(default_stream_threads(), tasks.size());
-        std::atomic<size_t> next_task{0};
+void run_host_copy_tasks(std::span<const HostCopyTask> tasks) {
+    if (tasks.empty()) {
+        return;
+    }
+    const size_t num_workers = std::min<size_t>(default_stream_threads(), tasks.size());
+    std::atomic<size_t> next_task{0};
 
-        auto run_worker = [&next_task, &tasks]() noexcept {
-            for (;;) {
-                const size_t idx = next_task.fetch_add(1U);
-                if (idx >= tasks.size()) {
-                    break;
-                }
-                const HostCopyTask& task = tasks[idx];
-                std::memcpy(task.dst, task.src, task.len);
-            }
-        };
+    auto run_worker = [&next_task, tasks]() noexcept {
+        for (size_t idx = next_task.fetch_add(1U); idx < tasks.size();
+             idx = next_task.fetch_add(1U)) {
+            const HostCopyTask& task = tasks[idx];
+            std::memcpy(task.dst, task.src, task.len);
+        }
+    };
 
-        if (num_workers == 1U) {
-            run_worker();
-        } else {
-            std::vector<std::jthread> pool;
-            pool.reserve(num_workers - 1U);
-            for (size_t i = 1; i < num_workers; ++i) {
-                pool.emplace_back(run_worker);
-            }
-            run_worker();
+    if (num_workers == 1U) {
+        run_worker();
+        return;
+    }
+    std::vector<std::jthread> pool;
+    pool.reserve(num_workers - 1U);
+    for (size_t i = 1; i < num_workers; ++i) {
+        pool.emplace_back(run_worker);
+    }
+    run_worker();
+}
+
+void copy_host_arena_parallel(const SafetensorsCheckpoint& checkpoint,
+                              std::span<const PlannedTensor> planned, std::byte* portable_base,
+                              std::byte* mapped_base, bool advise_dontneed, size_t& madvise_calls) {
+    std::vector<const PlannedTensor*> host_tensors;
+    host_tensors.reserve(planned.size());
+    for (const PlannedTensor& item : planned) {
+        if (item.placement == TensorPlacement::PinnedHostPortable ||
+            item.placement == TensorPlacement::PinnedHostMapped) {
+            host_tensors.push_back(&item);
         }
     }
+    if (host_tensors.empty()) {
+        return;
+    }
+
+    const std::vector<HostCopyTask> tasks =
+        build_host_copy_tasks(host_tensors, portable_base, mapped_base);
+    run_host_copy_tasks(tasks);
 
     if (advise_dontneed) {
         DontneedRangeFlusher flusher(checkpoint, madvise_calls, 0U, true);
@@ -557,19 +570,20 @@ void build_staged_views(std::span<const PlannedTensor> planned, StagedSafetensor
         view.placement = item.placement;
         view.arena_offset = item.arena_offset;
 
+        using enum TensorPlacement;
         switch (item.placement) {
-        case TensorPlacement::Vram:
+        case Vram:
             if (result.vram_arena.data() != nullptr) {
                 view.device_ptr =
                     static_cast<std::byte*>(result.vram_arena.data()) + item.arena_offset;
             }
             break;
-        case TensorPlacement::PinnedHostPortable:
+        case PinnedHostPortable:
             if (result.pinned_portable_arena.data() != nullptr) {
                 view.host_ptr = result.pinned_portable_arena.data() + item.arena_offset;
             }
             break;
-        case TensorPlacement::PinnedHostMapped:
+        case PinnedHostMapped:
             if (result.pinned_mapped_arena.data() != nullptr) {
                 view.host_ptr = result.pinned_mapped_arena.data() + item.arena_offset;
             }
@@ -578,11 +592,11 @@ void build_staged_views(std::span<const PlannedTensor> planned, StagedSafetensor
                                   item.arena_offset;
             }
             break;
-        case TensorPlacement::Skip:
+        case Skip:
             break;
         }
 
-        result.tensors.emplace(item.info->name, std::move(view));
+        result.tensors.try_emplace(item.info->name, std::move(view));
     }
 }
 
@@ -767,7 +781,7 @@ void run_vram_stream_worker(VramStreamSharedState& shared, size_t worker_idx) no
         std::array<bool, 2> pending{false, false};
         size_t turn = 0;
 
-        while (!shared.failed.load()) {
+        for (bool ok = true; ok && !shared.failed.load();) {
             const uint64_t chunk_idx = shared.next_chunk.fetch_add(1ULL);
             if (chunk_idx >= shared.cfg.num_chunks) {
                 break;
@@ -776,10 +790,8 @@ void run_vram_stream_worker(VramStreamSharedState& shared, size_t worker_idx) no
             if (shared.cfg.active_slots_per_worker > 1U) {
                 turn ^= 1U;
             }
-            if (!process_vram_stream_chunk(shared, worker_idx, chunk_idx, s, pending,
-                                           local_used_direct, local_fell_back)) {
-                break;
-            }
+            ok = process_vram_stream_chunk(shared, worker_idx, chunk_idx, s, pending,
+                                           local_used_direct, local_fell_back);
         }
 
         if (local_used_direct) {
@@ -862,8 +874,7 @@ Result<PinnedWarpArena> PinnedWarpLoader::load_range(const WarpFile& file, uint6
     PinnedWarpArena arena = std::move(*arena_res.value);
 
     if (opts.register_order == RegisterOrder::PreRead) {
-        auto reg_res = arena.register_with_cuda(opts.register_mode);
-        if (!reg_res.ok()) {
+        if (auto reg_res = arena.register_with_cuda(opts.register_mode); !reg_res.ok()) {
             return Result<PinnedWarpArena>::failure(std::move(reg_res.error));
         }
         auto read_res = file.read_range_into(file_offset, read_len, arena.data(), opts.num_threads,
@@ -880,8 +891,7 @@ Result<PinnedWarpArena> PinnedWarpLoader::load_range(const WarpFile& file, uint6
     if (!read_res.ok()) {
         return Result<PinnedWarpArena>::failure(std::move(read_res.error));
     }
-    auto reg_res = arena.register_with_cuda(opts.register_mode);
-    if (!reg_res.ok()) {
+    if (auto reg_res = arena.register_with_cuda(opts.register_mode); !reg_res.ok()) {
         return Result<PinnedWarpArena>::failure(std::move(reg_res.error));
     }
     arena.set_read_stats(*read_res.value);
@@ -941,10 +951,9 @@ struct WarpVramStreamer::Impl {
     }
 };
 
-WarpVramStreamer::WarpVramStreamer() noexcept = default;
-WarpVramStreamer::~WarpVramStreamer() = default;
-WarpVramStreamer::WarpVramStreamer(WarpVramStreamer&& other) noexcept = default;
-WarpVramStreamer& WarpVramStreamer::operator=(WarpVramStreamer&& other) noexcept = default;
+void WarpVramStreamer::ImplDeleter::operator()(Impl* ptr) const noexcept {
+    std::default_delete<Impl>{}(ptr);
+}
 
 Result<WarpVramStreamer> WarpVramStreamer::create_pool(size_t num_workers, size_t slots_per_worker,
                                                        size_t slot_bytes, WarpReadMode read_mode) {
@@ -962,8 +971,7 @@ Result<WarpVramStreamer> WarpVramStreamer::create_pool(size_t num_workers, size_
     const size_t slab_bytes = total_slots * slot_bytes;
 
     int device_id = 0;
-    const cudaError_t dev_err = cudaGetDevice(&device_id);
-    if (dev_err != cudaSuccess) {
+    if (const cudaError_t dev_err = cudaGetDevice(&device_id); dev_err != cudaSuccess) {
         return Result<WarpVramStreamer>::failure(cuda_error_msg("cudaGetDevice failed", dev_err));
     }
 
@@ -1009,11 +1017,11 @@ Result<WarpVramStreamer> WarpVramStreamer::create_pool(size_t num_workers, size_
                 cuda_error_msg("cudaHostAlloc failed", fb_err));
         }
         impl->raw_slab = fallback_raw;
-        impl->aligned_slab = align_ptr_up(fallback_raw, kWarpAlign4K);
+        impl->aligned_slab = align_ptr_up(static_cast<std::byte*>(fallback_raw), kWarpAlign4K);
     }
 
     WarpVramStreamer streamer;
-    streamer.impl_ = std::move(impl);
+    streamer.impl_.reset(impl.release());
     return Result<WarpVramStreamer>::success(std::move(streamer));
 }
 
@@ -1202,8 +1210,7 @@ Result<CudaDeviceArena> CudaDeviceArena::allocate(size_t bytes) {
         return Result<CudaDeviceArena>::failure("CudaDeviceArena size must be > 0");
     }
     void* dev_ptr = nullptr;
-    const cudaError_t err = cudaMalloc(&dev_ptr, bytes);
-    if (err != cudaSuccess) {
+    if (const cudaError_t err = cudaMalloc(&dev_ptr, bytes); err != cudaSuccess) {
         return Result<CudaDeviceArena>::failure(cuda_error_msg("cudaMalloc failed", err));
     }
     CudaDeviceArena arena;
