@@ -12,12 +12,13 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from bench_diff import load_json
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
+GEMM_REF_FILENAME = "l1_gemm_ref.json"
 
 WARP_MAGIC = b"WARPINFR"
 WARP_VERSION = 1
@@ -31,6 +32,26 @@ class ProbeEnvironment:
     gpu_slug: str
     cuda_version: str
     driver_version: str
+
+
+def _find_meta_section_range(table_bytes: bytes) -> tuple[int, int] | None:
+    for raw_name, offset, size, _, _, _, _, _ in WARP_SECTION_ENTRY_STRUCT.iter_unpack(table_bytes):
+        name = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        if name == "meta":
+            return offset, size
+    return None
+
+
+def _read_meta_model_id(handle: BinaryIO, offset: int, size: int, warp_path: Path) -> str | None:
+    handle.seek(offset)
+    meta_bytes = handle.read(size)
+    if len(meta_bytes) != size:
+        raise ValueError(f"{warp_path}: truncated meta section")
+    meta_obj = json.loads(meta_bytes.decode("utf-8"))
+    if not isinstance(meta_obj, dict):
+        return None
+    model_id = meta_obj.get("model_id")
+    return model_id if isinstance(model_id, str) and model_id else None
 
 
 def read_warp_model_id(warp_path: Path) -> str | None:
@@ -48,19 +69,10 @@ def read_warp_model_id(warp_path: Path) -> str | None:
         if len(table_bytes) != table_size:
             raise ValueError(f"{warp_path}: truncated .warp section table")
 
-        for raw_name, offset, size, _, _, _, _, _ in WARP_SECTION_ENTRY_STRUCT.iter_unpack(table_bytes):
-            name = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-            if name == "meta":
-                handle.seek(offset)
-                meta_bytes = handle.read(size)
-                if len(meta_bytes) != size:
-                    raise ValueError(f"{warp_path}: truncated meta section")
-                meta_obj = json.loads(meta_bytes.decode("utf-8"))
-                if not isinstance(meta_obj, dict):
-                    return None
-                model_id = meta_obj.get("model_id")
-                return model_id if isinstance(model_id, str) and model_id else None
-    return None
+        meta_range = _find_meta_section_range(table_bytes)
+        if meta_range is None:
+            return None
+        return _read_meta_model_id(handle, meta_range[0], meta_range[1], warp_path)
 
 
 def probe_environment(build_dir: Path) -> ProbeEnvironment:
@@ -175,7 +187,7 @@ def _check_baseline_suite(
 def run_check(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) -> int:
     env = probe_environment(build_dir)
     baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
-    reference_path = benchmarks_dir / "reference" / env.gpu_slug / "l1_gemm_ref.json"
+    reference_path = benchmarks_dir / "reference" / env.gpu_slug / GEMM_REF_FILENAME
 
     with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
         tmp_dir = Path(tmp_name)
@@ -196,7 +208,7 @@ def run_check(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) -> 
                     f"[bench_suite] RUN l1_gemm_ref: reference missing or environment/model changed "
                     f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={model_id})"
                 )
-                tmp_ref = tmp_dir / "l1_gemm_ref.json"
+                tmp_ref = tmp_dir / GEMM_REF_FILENAME
                 ref_doc = run_warp_bench(build_dir, "gemm_ref", tmp_ref, warp_file)
                 if ref_doc.get("throttled"):
                     print(
@@ -234,7 +246,7 @@ def _run_for_update(
 def run_update(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) -> int:
     env = probe_environment(build_dir)
     baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
-    reference_path = benchmarks_dir / "reference" / env.gpu_slug / "l1_gemm_ref.json"
+    reference_path = benchmarks_dir / "reference" / env.gpu_slug / GEMM_REF_FILENAME
 
     with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
         tmp_dir = Path(tmp_name)

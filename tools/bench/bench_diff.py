@@ -216,6 +216,15 @@ def check_vram(case_id: str, base_vram: float, cur_vram: float) -> list[str]:
     return []
 
 
+def _compute_regression(base_val: float, cur_val: float, direction: str) -> float:
+    if base_val > 0.0:
+        return (base_val - cur_val) / base_val if direction == "higher_is_better" else (cur_val - base_val) / base_val
+    is_worse = (direction == "lower_is_better" and cur_val > base_val) or (
+        direction == "higher_is_better" and cur_val < base_val
+    )
+    return math.inf if is_worse else 0.0
+
+
 def check_performance(base: dict[str, Any], cur: dict[str, Any]) -> tuple[str, list[str]]:
     case_id = cur["id"]
     level = cur["level"]
@@ -230,16 +239,7 @@ def check_performance(base: dict[str, Any], cur: dict[str, Any]) -> tuple[str, l
 
     base_val = base[stat_key]
     cur_val = cur[stat_key]
-    if base_val > 0.0:
-        regression = (
-            (base_val - cur_val) / base_val if direction == "higher_is_better" else (cur_val - base_val) / base_val
-        )
-    elif (direction == "lower_is_better" and cur_val > base_val) or (
-        direction == "higher_is_better" and cur_val < base_val
-    ):
-        regression = math.inf
-    else:
-        regression = 0.0
+    regression = _compute_regression(base_val, cur_val, direction)
 
     # Positive delta always represents an improvement; negative represents a regression.
     improvement_pct = -regression * 100.0

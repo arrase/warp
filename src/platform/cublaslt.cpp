@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <span>
 #include <utility>
 
 namespace warpinfer {
@@ -13,7 +14,10 @@ namespace {
 
 constexpr const char* kDefaultCublasLtLibrary = "libcublasLt.so.13";
 
-template <typename Fn> bool load_symbol(void* handle, const char* name, Fn& out) noexcept {
+struct CublasLtDlHandle;
+
+template <typename Fn>
+bool load_symbol(CublasLtDlHandle* handle, const char* name, Fn& out) noexcept {
     const auto* sym = ::dlsym(handle, name);
     if (sym == nullptr) {
         out = nullptr;
@@ -71,7 +75,7 @@ class CublasLtSession::Backend {
         MatmulFn matmul = nullptr;
     };
 
-    Backend(void* dl_handle, bool is_immortal) noexcept
+    Backend(CublasLtDlHandle* dl_handle, bool is_immortal) noexcept
         : handle_(dl_handle), immortal_(is_immortal) {
         ready_ = load_symbol(handle_, "cublasLtCreate", syms_.create) &&
                  load_symbol(handle_, "cublasLtDestroy", syms_.destroy) &&
@@ -116,7 +120,7 @@ class CublasLtSession::Backend {
         }
         const int dl_flags =
             is_immortal ? (RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE) : (RTLD_LAZY | RTLD_LOCAL);
-        void* const dl_handle = ::dlopen(library_path, dl_flags);
+        auto* const dl_handle = static_cast<CublasLtDlHandle*>(::dlopen(library_path, dl_flags));
         if (dl_handle == nullptr) {
             return {};
         }
@@ -143,33 +147,28 @@ class CublasLtSession::Backend {
     }
 
   private:
-    void* handle_ = nullptr;
+    CublasLtDlHandle* handle_ = nullptr;
     bool immortal_ = false;
     bool ready_ = false;
     Symbols syms_{};
 };
 
-CublasLtSession::CublasLtSession(std::shared_ptr<const Backend> backend) noexcept
-    : backend_(std::move(backend)) {}
-
-CublasLtSession::~CublasLtSession() noexcept = default;
-CublasLtSession::CublasLtSession(CublasLtSession&&) noexcept = default;
-CublasLtSession& CublasLtSession::operator=(CublasLtSession&&) noexcept = default;
-
-CublasLtSession CublasLtSession::open(const char* library_path) noexcept {
+CublasLtSession::CublasLtSession(const char* library_path) noexcept {
     if (library_path == nullptr) {
-        return {};
+        return;
     }
     if (std::strcmp(library_path, kDefaultCublasLtLibrary) == 0) {
-        return CublasLtSession(Backend::shared());
+        backend_ = Backend::shared();
+        return;
     }
-    return CublasLtSession(Backend::create(library_path, false));
+    backend_ = Backend::create(library_path, false);
 }
+
+CublasLtSession::~CublasLtSession() noexcept = default;
 
 const CublasLtSession& CublasLtSession::shared() noexcept {
     // Immortal heap root avoids static destruction order issues while staying LSan-reachable.
-    static const auto* const kInstance =
-        new (std::nothrow) CublasLtSession(open(kDefaultCublasLtLibrary));
+    static const auto* const kInstance = new (std::nothrow) CublasLtSession();
     if (kInstance == nullptr) {
         std::abort();
     }
@@ -210,14 +209,14 @@ cublasStatus_t CublasLtSession::matmul_desc_destroy(cublasLtMatmulDesc_t desc) c
     return backend_->syms().matmul_desc_destroy(desc);
 }
 
-cublasStatus_t CublasLtSession::matmul_desc_set_attribute(cublasLtMatmulDesc_t desc,
-                                                          cublasLtMatmulDescAttributes_t attr,
-                                                          const void* buf,
-                                                          size_t size_in_bytes) const noexcept {
+cublasStatus_t
+CublasLtSession::set_matmul_desc_attr_bytes(cublasLtMatmulDesc_t desc,
+                                            cublasLtMatmulDescAttributes_t attr,
+                                            std::span<const std::byte> data) const noexcept {
     if (!available()) {
         return CUBLAS_STATUS_NOT_INITIALIZED;
     }
-    return backend_->syms().matmul_desc_set_attribute(desc, attr, buf, size_in_bytes);
+    return backend_->syms().matmul_desc_set_attribute(desc, attr, data.data(), data.size());
 }
 
 cublasStatus_t CublasLtSession::matrix_layout_create(cublasLtMatrixLayout_t* layout,
@@ -253,40 +252,36 @@ CublasLtSession::matmul_preference_destroy(cublasLtMatmulPreference_t pref) cons
     return backend_->syms().matmul_preference_destroy(pref);
 }
 
-cublasStatus_t CublasLtSession::matmul_preference_set_attribute(
-    cublasLtMatmulPreference_t pref, cublasLtMatmulPreferenceAttributes_t attr, const void* buf,
-    size_t size_in_bytes) const noexcept {
+cublasStatus_t
+CublasLtSession::set_matmul_preference_attr_bytes(cublasLtMatmulPreference_t pref,
+                                                  cublasLtMatmulPreferenceAttributes_t attr,
+                                                  std::span<const std::byte> data) const noexcept {
     if (!available()) {
         return CUBLAS_STATUS_NOT_INITIALIZED;
     }
-    return backend_->syms().matmul_preference_set_attribute(pref, attr, buf, size_in_bytes);
+    return backend_->syms().matmul_preference_set_attribute(pref, attr, data.data(), data.size());
 }
 
-cublasStatus_t CublasLtSession::matmul_algo_get_heuristic(
-    cublasLtHandle_t handle, cublasLtMatmulDesc_t op_desc, cublasLtMatrixLayout_t a_desc,
-    cublasLtMatrixLayout_t b_desc, cublasLtMatrixLayout_t c_desc, cublasLtMatrixLayout_t d_desc,
-    cublasLtMatmulPreference_t pref, int requested_algo_count,
-    cublasLtMatmulHeuristicResult_t* results, int* return_algo_count) const noexcept {
+cublasStatus_t
+CublasLtSession::matmul_algo_get_heuristic(const CublasLtHeuristicRequest& req,
+                                           std::span<cublasLtMatmulHeuristicResult_t> results,
+                                           int& return_algo_count) const noexcept {
     if (!available()) {
         return CUBLAS_STATUS_NOT_INITIALIZED;
     }
-    return backend_->syms().matmul_algo_get_heuristic(handle, op_desc, a_desc, b_desc, c_desc,
-                                                      d_desc, pref, requested_algo_count, results,
-                                                      return_algo_count);
+    return backend_->syms().matmul_algo_get_heuristic(
+        req.handle, req.op_desc, req.a_desc, req.b_desc, req.c_desc, req.d_desc, req.pref,
+        static_cast<int>(results.size()), results.data(), &return_algo_count);
 }
 
-cublasStatus_t CublasLtSession::matmul(
-    cublasLtHandle_t handle, cublasLtMatmulDesc_t compute_desc, const void* alpha, const void* a,
-    cublasLtMatrixLayout_t a_desc, const void* b, cublasLtMatrixLayout_t b_desc, const void* beta,
-    const void* c, cublasLtMatrixLayout_t c_desc, void* d, cublasLtMatrixLayout_t d_desc,
-    const cublasLtMatmulAlgo_t* algo, void* workspace, size_t workspace_size_in_bytes,
-    cudaStream_t stream) const noexcept {
+cublasStatus_t CublasLtSession::matmul(const CublasLtMatmulArgs& args) const noexcept {
     if (!available()) {
         return CUBLAS_STATUS_NOT_INITIALIZED;
     }
-    return backend_->syms().matmul(handle, compute_desc, alpha, a, a_desc, b, b_desc, beta, c,
-                                   c_desc, d, d_desc, algo, workspace, workspace_size_in_bytes,
-                                   stream);
+    return backend_->syms().matmul(args.handle, args.compute_desc, args.alpha, args.a, args.a_desc,
+                                   args.b, args.b_desc, args.beta, args.c, args.c_desc, args.d,
+                                   args.d_desc, args.algo, args.workspace,
+                                   args.workspace_size_in_bytes, args.stream);
 }
 
 } // namespace warpinfer

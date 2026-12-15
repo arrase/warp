@@ -757,33 +757,60 @@ class FakeCublasLtControl {
 };
 
 TEST(CublasLtSessionTest, HandlesMissingLibraryMissingSymbolsAndUnavailableCalls) {
-    const std::array<CublasLtSession, 4> bad_sessions = {
-        CublasLtSession{},
-        CublasLtSession::open(nullptr),
-        CublasLtSession::open("/nonexistent/libcublasLt.so.13"),
-        CublasLtSession::open(WARPINFER_FAKE_NVML_PATH),
+    const std::array<const char*, 3> bad_paths = {
+        nullptr,
+        "/nonexistent/libcublasLt.so.13",
+        WARPINFER_FAKE_NVML_PATH,
     };
 
-    for (const CublasLtSession& session : bad_sessions) {
+    for (const char* path : bad_paths) {
+        const CublasLtSession session(path);
         EXPECT_FALSE(session.available());
         cublasLtHandle_t handle = nullptr;
         cublasLtMatmulDesc_t desc = nullptr;
         cublasLtMatrixLayout_t layout = nullptr;
         cublasLtMatmulPreference_t pref = nullptr;
-        cublasLtMatmulHeuristicResult_t heur{};
+        std::array<cublasLtMatmulHeuristicResult_t, 1> heuristics{};
         int found = 0;
-        const float alpha = 1.0f;
-        const float beta = 0.0f;
+        const float alpha = 1.0F;
+        const float beta = 0.0F;
         const cublasOperation_t trans = CUBLAS_OP_N;
-        const size_t ws = 0;
+        const size_t ws = 0U;
+
+        const CublasLtHeuristicRequest heur_req{
+            .handle = handle,
+            .op_desc = desc,
+            .a_desc = layout,
+            .b_desc = layout,
+            .c_desc = layout,
+            .d_desc = layout,
+            .pref = pref,
+        };
+        const CublasLtMatmulArgs matmul_args{
+            .handle = handle,
+            .compute_desc = desc,
+            .alpha = std::as_bytes(std::span<const float, 1>(&alpha, 1U)).data(),
+            .a = nullptr,
+            .a_desc = layout,
+            .b = nullptr,
+            .b_desc = layout,
+            .beta = std::as_bytes(std::span<const float, 1>(&beta, 1U)).data(),
+            .c = nullptr,
+            .c_desc = layout,
+            .d = nullptr,
+            .d_desc = layout,
+            .algo = &heuristics[0].algo,
+            .workspace = nullptr,
+            .workspace_size_in_bytes = 0U,
+            .stream = nullptr,
+        };
 
         EXPECT_EQ(session.create(&handle), CUBLAS_STATUS_NOT_INITIALIZED);
         EXPECT_EQ(session.destroy(handle), CUBLAS_STATUS_NOT_INITIALIZED);
         EXPECT_EQ(session.matmul_desc_create(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
                   CUBLAS_STATUS_NOT_INITIALIZED);
         EXPECT_EQ(session.matmul_desc_destroy(desc), CUBLAS_STATUS_NOT_INITIALIZED);
-        EXPECT_EQ(session.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans,
-                                                    sizeof(trans)),
+        EXPECT_EQ(session.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, trans),
                   CUBLAS_STATUS_NOT_INITIALIZED);
         EXPECT_EQ(session.matrix_layout_create(&layout, CUDA_R_16BF, 16, 16, 16),
                   CUBLAS_STATUS_NOT_INITIALIZED);
@@ -791,81 +818,94 @@ TEST(CublasLtSessionTest, HandlesMissingLibraryMissingSymbolsAndUnavailableCalls
         EXPECT_EQ(session.matmul_preference_create(&pref), CUBLAS_STATUS_NOT_INITIALIZED);
         EXPECT_EQ(session.matmul_preference_destroy(pref), CUBLAS_STATUS_NOT_INITIALIZED);
         EXPECT_EQ(session.matmul_preference_set_attribute(
-                      pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)),
+                      pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, ws),
                   CUBLAS_STATUS_NOT_INITIALIZED);
-        EXPECT_EQ(session.matmul_algo_get_heuristic(handle, desc, layout, layout, layout, layout,
-                                                    pref, 1, &heur, &found),
+        EXPECT_EQ(session.matmul_algo_get_heuristic(heur_req, heuristics, found),
                   CUBLAS_STATUS_NOT_INITIALIZED);
-        EXPECT_EQ(session.matmul(handle, desc, &alpha, nullptr, layout, nullptr, layout, &beta,
-                                 nullptr, layout, nullptr, layout, &heur.algo, nullptr, 0, nullptr),
-                  CUBLAS_STATUS_NOT_INITIALIZED);
+        EXPECT_EQ(session.matmul(matmul_args), CUBLAS_STATUS_NOT_INITIALIZED);
     }
 
     // Exercise default shared() singleton without assuming libcublasLt.so.13 is present on CPU CI.
     (void)CublasLtSession::shared().available();
-    const CublasLtSession default_opened = CublasLtSession::open();
+    const CublasLtSession default_opened;
     EXPECT_EQ(default_opened.available(), CublasLtSession::shared().available());
 }
 
-TEST(CublasLtSessionTest, ExercisesAllEntryPointsAndMoveSemanticsWithFakeLibrary) {
+TEST(CublasLtSessionTest, ExercisesAllEntryPointsWithFakeLibrary) {
     FakeCublasLtControl ctrl;
 
-    CublasLtSession session = CublasLtSession::open(WARPINFER_FAKE_CUBLASLT_PATH);
+    const CublasLtSession session(WARPINFER_FAKE_CUBLASLT_PATH);
     ASSERT_TRUE(session.available());
-
-    CublasLtSession moved_ctor(std::move(session));
-    EXPECT_TRUE(moved_ctor.available());
-    CublasLtSession moved_assign;
-    moved_assign = std::move(moved_ctor);
-    ASSERT_TRUE(moved_assign.available());
 
     ctrl.set_fail_create(1);
     cublasLtHandle_t failed_handle = nullptr;
-    EXPECT_EQ(moved_assign.create(&failed_handle), CUBLAS_STATUS_NOT_INITIALIZED);
+    EXPECT_EQ(session.create(&failed_handle), CUBLAS_STATUS_NOT_INITIALIZED);
     ctrl.set_fail_create(0);
 
     cublasLtHandle_t handle = nullptr;
-    ASSERT_EQ(moved_assign.create(&handle), CUBLAS_STATUS_SUCCESS);
+    ASSERT_EQ(session.create(&handle), CUBLAS_STATUS_SUCCESS);
     ASSERT_NE(handle, nullptr);
 
     cublasLtMatmulDesc_t desc = nullptr;
-    ASSERT_EQ(moved_assign.matmul_desc_create(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
+    ASSERT_EQ(session.matmul_desc_create(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
               CUBLAS_STATUS_SUCCESS);
     const cublasOperation_t trans_a = CUBLAS_OP_T;
-    ASSERT_EQ(moved_assign.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a,
-                                                     sizeof(trans_a)),
+    ASSERT_EQ(session.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, trans_a),
               CUBLAS_STATUS_SUCCESS);
 
     cublasLtMatrixLayout_t layout = nullptr;
-    ASSERT_EQ(moved_assign.matrix_layout_create(&layout, CUDA_R_16BF, 64, 32, 64),
+    ASSERT_EQ(session.matrix_layout_create(&layout, CUDA_R_16BF, 64, 32, 64),
               CUBLAS_STATUS_SUCCESS);
 
     cublasLtMatmulPreference_t pref = nullptr;
-    ASSERT_EQ(moved_assign.matmul_preference_create(&pref), CUBLAS_STATUS_SUCCESS);
+    ASSERT_EQ(session.matmul_preference_create(&pref), CUBLAS_STATUS_SUCCESS);
     const size_t max_ws = 1024U;
-    ASSERT_EQ(moved_assign.matmul_preference_set_attribute(
-                  pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws)),
+    ASSERT_EQ(session.matmul_preference_set_attribute(
+                  pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, max_ws),
               CUBLAS_STATUS_SUCCESS);
 
-    cublasLtMatmulHeuristicResult_t heur{};
+    std::array<cublasLtMatmulHeuristicResult_t, 1> heuristics{};
     int found = 0;
-    ASSERT_EQ(moved_assign.matmul_algo_get_heuristic(handle, desc, layout, layout, layout, layout,
-                                                     pref, 1, &heur, &found),
+    const CublasLtHeuristicRequest heur_req{
+        .handle = handle,
+        .op_desc = desc,
+        .a_desc = layout,
+        .b_desc = layout,
+        .c_desc = layout,
+        .d_desc = layout,
+        .pref = pref,
+    };
+    ASSERT_EQ(session.matmul_algo_get_heuristic(heur_req, heuristics, found),
               CUBLAS_STATUS_SUCCESS);
     EXPECT_EQ(found, 1);
-    EXPECT_EQ(heur.algo.data[0], 42ULL);
+    EXPECT_EQ(heuristics[0].algo.data[0], 42ULL);
 
-    const float alpha = 1.0f;
-    const float beta = 0.0f;
-    ASSERT_EQ(moved_assign.matmul(handle, desc, &alpha, nullptr, layout, nullptr, layout, &beta,
-                                  nullptr, layout, nullptr, layout, &heur.algo, nullptr, 0,
-                                  nullptr),
-              CUBLAS_STATUS_SUCCESS);
+    const float alpha = 1.0F;
+    const float beta = 0.0F;
+    const CublasLtMatmulArgs matmul_args{
+        .handle = handle,
+        .compute_desc = desc,
+        .alpha = std::as_bytes(std::span<const float, 1>(&alpha, 1U)).data(),
+        .a = nullptr,
+        .a_desc = layout,
+        .b = nullptr,
+        .b_desc = layout,
+        .beta = std::as_bytes(std::span<const float, 1>(&beta, 1U)).data(),
+        .c = nullptr,
+        .c_desc = layout,
+        .d = nullptr,
+        .d_desc = layout,
+        .algo = &heuristics[0].algo,
+        .workspace = nullptr,
+        .workspace_size_in_bytes = 0U,
+        .stream = nullptr,
+    };
+    ASSERT_EQ(session.matmul(matmul_args), CUBLAS_STATUS_SUCCESS);
 
-    EXPECT_EQ(moved_assign.matmul_preference_destroy(pref), CUBLAS_STATUS_SUCCESS);
-    EXPECT_EQ(moved_assign.matrix_layout_destroy(layout), CUBLAS_STATUS_SUCCESS);
-    EXPECT_EQ(moved_assign.matmul_desc_destroy(desc), CUBLAS_STATUS_SUCCESS);
-    EXPECT_EQ(moved_assign.destroy(handle), CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(session.matmul_preference_destroy(pref), CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(session.matrix_layout_destroy(layout), CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(session.matmul_desc_destroy(desc), CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(session.destroy(handle), CUBLAS_STATUS_SUCCESS);
 
     EXPECT_EQ(ctrl.get_matmul_calls(), 1U);
     EXPECT_EQ(ctrl.get_total_calls(), 13U);

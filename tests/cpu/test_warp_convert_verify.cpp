@@ -1283,11 +1283,9 @@ TEST(WarpConvertNegativeTest, RejectsInvalidCheckpoints) {
         bool injected = false;
         for (SyntheticTensor& t : ovf_tensors) {
             if (t.name.ends_with(".self_attn.q_proj.weight")) {
-                ASSERT_GE(t.raw_bytes.size(), 2U * sizeof(uint16_t));
-                const uint16_t neg_huge = f32_to_bf16(-1e6F);
-                const uint16_t pos_huge = f32_to_bf16(1e6F);
-                std::memcpy(t.raw_bytes.data(), &neg_huge, sizeof(neg_huge));
-                std::memcpy(t.raw_bytes.data() + sizeof(uint16_t), &pos_huge, sizeof(pos_huge));
+                const std::array<uint16_t, 2> huge_pair{f32_to_bf16(-1e6F), f32_to_bf16(1e6F)};
+                ASSERT_GE(t.raw_bytes.size(), sizeof(huge_pair));
+                std::memcpy(t.raw_bytes.data(), huge_pair.data(), sizeof(huge_pair));
                 injected = true;
                 break;
             }

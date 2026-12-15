@@ -835,7 +835,7 @@ struct RegisterSlice {
     size_t bytes = 0;
 };
 
-struct PostReadPipelineState {
+struct PostReadPipelineConfig {
     const WarpFile* file = nullptr;
     PinnedWarpArena* arena = nullptr;
     uint64_t file_offset = 0;
@@ -844,6 +844,10 @@ struct PostReadPipelineState {
     HostRegisterMode register_mode = HostRegisterMode::Portable;
     WarpReadMode read_mode = WarpReadMode::DirectWithFallback;
     int device_id = 0;
+};
+
+struct PostReadPipelineState {
+    PostReadPipelineConfig cfg;
 
     std::atomic<uint64_t> next_chunk{0};
     std::deque<std::atomic<size_t>> slice_remaining;
@@ -909,13 +913,14 @@ void run_post_read_reader(PostReadPipelineState& state) noexcept {
 
         while (!state.failed.load()) {
             const uint64_t chunk_idx = state.next_chunk.fetch_add(1ULL);
-            if (chunk_idx >= state.num_chunks) {
+            if (chunk_idx >= state.cfg.num_chunks) {
                 break;
             }
             const uint64_t rel = chunk_idx * kPostReadChunkBytes;
-            const uint64_t len = std::min<uint64_t>(kPostReadChunkBytes, state.read_len - rel);
-            auto read_res = state.file->read_chunk_into(state.file_offset + rel, len,
-                                                        state.arena->data() + rel, state.read_mode);
+            const uint64_t len = std::min<uint64_t>(kPostReadChunkBytes, state.cfg.read_len - rel);
+            auto read_res =
+                state.cfg.file->read_chunk_into(state.cfg.file_offset + rel, len,
+                                                state.cfg.arena->data() + rel, state.cfg.read_mode);
             if (!read_res.ok()) {
                 state.record_error(std::move(read_res.error));
                 return;
@@ -927,7 +932,7 @@ void run_post_read_reader(PostReadPipelineState& state) noexcept {
             if (state.slice_remaining[slice_idx].fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
                 const uint64_t slice_off = static_cast<uint64_t>(slice_idx) * kSliceBytes;
                 const uint64_t slice_len =
-                    std::min<uint64_t>(kSliceBytes, state.read_len - slice_off);
+                    std::min<uint64_t>(kSliceBytes, state.cfg.read_len - slice_off);
                 {
                     std::scoped_lock lock(state.queue_mu);
                     state.pending.push_back(RegisterSlice{
@@ -958,7 +963,8 @@ void run_post_read_reader(PostReadPipelineState& state) noexcept {
 
 void run_post_read_registrar(PostReadPipelineState& state) noexcept {
     try {
-        if (const cudaError_t set_err = cudaSetDevice(state.device_id); set_err != cudaSuccess) {
+        if (const cudaError_t set_err = cudaSetDevice(state.cfg.device_id);
+            set_err != cudaSuccess) {
             state.record_error(cuda_error_msg("cudaSetDevice failed in registrar", set_err));
             return;
         }
@@ -980,7 +986,7 @@ void run_post_read_registrar(PostReadPipelineState& state) noexcept {
             }
 
             if (auto reg_res =
-                    state.arena->pin_range(slice.offset, slice.bytes, state.register_mode);
+                    state.cfg.arena->pin_range(slice.offset, slice.bytes, state.cfg.register_mode);
                 !reg_res.ok()) {
                 state.record_error(std::move(reg_res.error));
                 return;
@@ -1032,14 +1038,16 @@ Result<WarpReadStats> load_range_post_read_overlapped(const WarpFile& file, uint
         static_cast<size_t>(std::min<uint64_t>(static_cast<uint64_t>(capped_threads), num_chunks));
 
     PostReadPipelineState state;
-    state.file = &file;
-    state.arena = &arena;
-    state.file_offset = file_offset;
-    state.read_len = read_len;
-    state.num_chunks = num_chunks;
-    state.register_mode = opts.register_mode;
-    state.read_mode = opts.read_mode;
-    state.device_id = device_id;
+    state.cfg = PostReadPipelineConfig{
+        .file = &file,
+        .arena = &arena,
+        .file_offset = file_offset,
+        .read_len = read_len,
+        .num_chunks = num_chunks,
+        .register_mode = opts.register_mode,
+        .read_mode = opts.read_mode,
+        .device_id = device_id,
+    };
     state.pending.reserve(num_slices);
     for (size_t s = 0; s < num_slices; ++s) {
         const uint64_t slice_off = static_cast<uint64_t>(s) * kSliceBytes;

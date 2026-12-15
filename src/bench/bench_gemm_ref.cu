@@ -241,12 +241,10 @@ void configure_matmul_desc(const CublasLtSession& lt, cublasLtMatmulDesc_t desc,
                            GemmRefPrecision precision, const void* scale_a, const void* scale_b) {
     const cublasOperation_t trans_a = CUBLAS_OP_T;
     const cublasOperation_t trans_b = CUBLAS_OP_N;
-    cublas_check(
-        lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a)),
-        "cublasLtMatmulDescSetAttribute(TRANSA)");
-    cublas_check(
-        lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)),
-        "cublasLtMatmulDescSetAttribute(TRANSB)");
+    cublas_check(lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, trans_a),
+                 "cublasLtMatmulDescSetAttribute(TRANSA)");
+    cublas_check(lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, trans_b),
+                 "cublasLtMatmulDescSetAttribute(TRANSB)");
 
     if (precision == GemmRefPrecision::BF16) {
         return;
@@ -255,18 +253,16 @@ void configure_matmul_desc(const CublasLtSession& lt, cublasLtMatmulDesc_t desc,
         const cublasLtMatmulMatrixScale_t scale_mode =
             (precision == GemmRefPrecision::NVFP4) ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
                                                    : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-        cublas_check(lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
-                                                  &scale_mode, sizeof(scale_mode)),
-                     "cublasLtMatmulDescSetAttribute(A_SCALE_MODE)");
-        cublas_check(lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
-                                                  &scale_mode, sizeof(scale_mode)),
-                     "cublasLtMatmulDescSetAttribute(B_SCALE_MODE)");
+        cublas_check(
+            lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, scale_mode),
+            "cublasLtMatmulDescSetAttribute(A_SCALE_MODE)");
+        cublas_check(
+            lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, scale_mode),
+            "cublasLtMatmulDescSetAttribute(B_SCALE_MODE)");
     }
-    cublas_check(lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &scale_a,
-                                              sizeof(scale_a)),
+    cublas_check(lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, scale_a),
                  "cublasLtMatmulDescSetAttribute(A_SCALE_POINTER)");
-    cublas_check(lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &scale_b,
-                                              sizeof(scale_b)),
+    cublas_check(lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, scale_b),
                  "cublasLtMatmulDescSetAttribute(B_SCALE_POINTER)");
 }
 
@@ -294,13 +290,44 @@ struct GemmMatmulCall {
     cublasLtMatrixLayout_t output_layout = nullptr;
 };
 
+CublasLtMatmulArgs make_matmul_args(const GemmExecEnv& env, const GemmMatmulCall& op,
+                                    const float& alpha, const float& beta,
+                                    const cublasLtMatmulAlgo_t& algo) noexcept {
+    return CublasLtMatmulArgs{
+        .handle = env.handle,
+        .compute_desc = op.op,
+        .alpha = std::as_bytes(std::span<const float, 1>(&alpha, 1U)).data(),
+        .a = static_cast<const std::byte*>(op.weight),
+        .a_desc = op.weight_layout,
+        .b = static_cast<const std::byte*>(op.activation),
+        .b_desc = op.activation_layout,
+        .beta = std::as_bytes(std::span<const float, 1>(&beta, 1U)).data(),
+        .c = static_cast<const std::byte*>(op.output),
+        .c_desc = op.output_layout,
+        .d = static_cast<std::byte*>(op.output),
+        .d_desc = op.output_layout,
+        .algo = &algo,
+        .workspace = static_cast<std::byte*>(env.workspace),
+        .workspace_size_in_bytes = kWorkspaceBytes,
+        .stream = env.stream,
+    };
+}
+
 std::optional<cublasLtMatmulAlgo_t> autotune_algo(const GemmExecEnv& env, const GemmMatmulCall& op,
                                                   bool need_l2_flush) {
     std::array<cublasLtMatmulHeuristicResult_t, kMaxHeuristicAlgos> heuristics{};
     int found = 0;
-    const cublasStatus_t heur_status = env.lt.matmul_algo_get_heuristic(
-        env.handle, op.op, op.weight_layout, op.activation_layout, op.output_layout,
-        op.output_layout, env.pref, kMaxHeuristicAlgos, heuristics.data(), &found);
+    const CublasLtHeuristicRequest heur_req{
+        .handle = env.handle,
+        .op_desc = op.op,
+        .a_desc = op.weight_layout,
+        .b_desc = op.activation_layout,
+        .c_desc = op.output_layout,
+        .d_desc = op.output_layout,
+        .pref = env.pref,
+    };
+    const cublasStatus_t heur_status =
+        env.lt.matmul_algo_get_heuristic(heur_req, heuristics, found);
     if (heur_status != CUBLAS_STATUS_SUCCESS || found <= 0) {
         return std::nullopt;
     }
@@ -316,10 +343,8 @@ std::optional<cublasLtMatmulAlgo_t> autotune_algo(const GemmExecEnv& env, const 
         if (cand.state != CUBLAS_STATUS_SUCCESS || cand.workspaceSize > kWorkspaceBytes) {
             continue;
         }
-        if (env.lt.matmul(env.handle, op.op, &alpha, op.weight, op.weight_layout, op.activation,
-                          op.activation_layout, &beta, op.output, op.output_layout, op.output,
-                          op.output_layout, &cand.algo, env.workspace, kWorkspaceBytes,
-                          env.stream) != CUBLAS_STATUS_SUCCESS) {
+        const CublasLtMatmulArgs args = make_matmul_args(env, op, alpha, beta, cand.algo);
+        if (env.lt.matmul(args) != CUBLAS_STATUS_SUCCESS) {
             (void)cudaGetLastError();
             continue;
         }
@@ -339,10 +364,7 @@ std::optional<cublasLtMatmulAlgo_t> autotune_algo(const GemmExecEnv& env, const 
                 trial_ok = false;
                 break;
             }
-            if (env.lt.matmul(env.handle, op.op, &alpha, op.weight, op.weight_layout, op.activation,
-                              op.activation_layout, &beta, op.output, op.output_layout, op.output,
-                              op.output_layout, &cand.algo, env.workspace, kWorkspaceBytes,
-                              env.stream) != CUBLAS_STATUS_SUCCESS) {
+            if (env.lt.matmul(args) != CUBLAS_STATUS_SUCCESS) {
                 trial_ok = false;
                 break;
             }
@@ -410,14 +432,11 @@ benchmark_gemm_case(const GemmExecEnv& env, GemmRefPrecision precision, GemmShap
 
     const float alpha = 1.0f;
     const float beta = 0.0f;
+    const CublasLtMatmulArgs matmul_args = make_matmul_args(env, call, alpha, beta, *best_algo);
     BenchSampleWindow window(env.ctx);
 
     for (int i = 0; i < env.warmup; ++i) {
-        cublas_check(env.lt.matmul(env.handle, call.op, &alpha, call.weight, call.weight_layout,
-                                   call.activation, call.activation_layout, &beta, call.output,
-                                   call.output_layout, call.output, call.output_layout,
-                                   &(*best_algo), env.workspace, kWorkspaceBytes, env.stream),
-                     "cublasLtMatmul(warmup)");
+        cublas_check(env.lt.matmul(matmul_args), "cublasLtMatmul(warmup)");
     }
     cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(warmup)");
 
@@ -428,11 +447,7 @@ benchmark_gemm_case(const GemmExecEnv& env, GemmRefPrecision precision, GemmShap
             cuda_check(env.l2_flush.flush(env.stream), "L2Flush::flush");
         }
         cuda_check(cudaEventRecord(env.start_event, env.stream), "cudaEventRecord(start)");
-        cublas_check(env.lt.matmul(env.handle, call.op, &alpha, call.weight, call.weight_layout,
-                                   call.activation, call.activation_layout, &beta, call.output,
-                                   call.output_layout, call.output, call.output_layout,
-                                   &(*best_algo), env.workspace, kWorkspaceBytes, env.stream),
-                     "cublasLtMatmul");
+        cublas_check(env.lt.matmul(matmul_args), "cublasLtMatmul");
         cuda_check(cudaEventRecord(env.stop_event, env.stream), "cudaEventRecord(stop)");
         cuda_check(cudaEventSynchronize(env.stop_event), "cudaEventSynchronize");
 
@@ -531,9 +546,8 @@ BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options) {
     const ProberRoofline roofline = result.prober_roofline.value_or(ProberRoofline{});
     const ScopedCublasLtHandle lt_handle(lt);
     const ScopedMatmulPreference pref(lt);
-    cublas_check(lt.matmul_preference_set_attribute(pref.pref,
-                                                    CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                    &kWorkspaceBytes, sizeof(kWorkspaceBytes)),
+    cublas_check(lt.matmul_preference_set_attribute(
+                     pref.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, kWorkspaceBytes),
                  "cublasLtMatmulPreferenceSetAttribute(MAX_WORKSPACE_BYTES)");
 
     const ScopedDeviceMem workspace(kWorkspaceBytes);

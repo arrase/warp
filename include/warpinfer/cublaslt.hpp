@@ -5,21 +5,49 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 
 namespace warpinfer {
 
+struct CublasLtHeuristicRequest {
+    cublasLtHandle_t handle = nullptr;
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    cublasLtMatrixLayout_t c_desc = nullptr;
+    cublasLtMatrixLayout_t d_desc = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+};
+
+struct CublasLtMatmulArgs {
+    cublasLtHandle_t handle = nullptr;
+    cublasLtMatmulDesc_t compute_desc = nullptr;
+    const std::byte* alpha = nullptr;
+    const std::byte* a = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    const std::byte* b = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    const std::byte* beta = nullptr;
+    const std::byte* c = nullptr;
+    cublasLtMatrixLayout_t c_desc = nullptr;
+    std::byte* d = nullptr;
+    cublasLtMatrixLayout_t d_desc = nullptr;
+    const cublasLtMatmulAlgo_t* algo = nullptr;
+    std::byte* workspace = nullptr;
+    size_t workspace_size_in_bytes = 0U;
+    cudaStream_t stream = nullptr;
+};
+
 class CublasLtSession {
   public:
-    CublasLtSession() noexcept = default;
+    explicit CublasLtSession(const char* library_path = "libcublasLt.so.13") noexcept;
     ~CublasLtSession() noexcept;
 
     CublasLtSession(const CublasLtSession&) = delete;
     CublasLtSession& operator=(const CublasLtSession&) = delete;
-    CublasLtSession(CublasLtSession&&) noexcept;
-    CublasLtSession& operator=(CublasLtSession&&) noexcept;
+    CublasLtSession(CublasLtSession&&) = delete;
+    CublasLtSession& operator=(CublasLtSession&&) = delete;
 
-    [[nodiscard]] static CublasLtSession
-    open(const char* library_path = "libcublasLt.so.13") noexcept;
     [[nodiscard]] static const CublasLtSession& shared() noexcept;
 
     [[nodiscard]] bool available() const noexcept;
@@ -31,10 +59,14 @@ class CublasLtSession {
                                                     cublasComputeType_t compute_type,
                                                     cudaDataType_t scale_type) const noexcept;
     [[nodiscard]] cublasStatus_t matmul_desc_destroy(cublasLtMatmulDesc_t desc) const noexcept;
+
+    template <typename T>
     [[nodiscard]] cublasStatus_t matmul_desc_set_attribute(cublasLtMatmulDesc_t desc,
                                                            cublasLtMatmulDescAttributes_t attr,
-                                                           const void* buf,
-                                                           size_t size_in_bytes) const noexcept;
+                                                           const T& value) const noexcept {
+        return set_matmul_desc_attr_bytes(desc, attr,
+                                          std::as_bytes(std::span<const T, 1>(&value, 1U)));
+    }
 
     [[nodiscard]] cublasStatus_t matrix_layout_create(cublasLtMatrixLayout_t* layout,
                                                       cudaDataType_t type, uint64_t rows,
@@ -46,28 +78,33 @@ class CublasLtSession {
     matmul_preference_create(cublasLtMatmulPreference_t* pref) const noexcept;
     [[nodiscard]] cublasStatus_t
     matmul_preference_destroy(cublasLtMatmulPreference_t pref) const noexcept;
+
+    template <typename T>
     [[nodiscard]] cublasStatus_t
     matmul_preference_set_attribute(cublasLtMatmulPreference_t pref,
-                                    cublasLtMatmulPreferenceAttributes_t attr, const void* buf,
-                                    size_t size_in_bytes) const noexcept;
-
-    [[nodiscard]] cublasStatus_t matmul_algo_get_heuristic(
-        cublasLtHandle_t handle, cublasLtMatmulDesc_t op_desc, cublasLtMatrixLayout_t a_desc,
-        cublasLtMatrixLayout_t b_desc, cublasLtMatrixLayout_t c_desc, cublasLtMatrixLayout_t d_desc,
-        cublasLtMatmulPreference_t pref, int requested_algo_count,
-        cublasLtMatmulHeuristicResult_t* results, int* return_algo_count) const noexcept;
+                                    cublasLtMatmulPreferenceAttributes_t attr,
+                                    const T& value) const noexcept {
+        return set_matmul_preference_attr_bytes(pref, attr,
+                                                std::as_bytes(std::span<const T, 1>(&value, 1U)));
+    }
 
     [[nodiscard]] cublasStatus_t
-    matmul(cublasLtHandle_t handle, cublasLtMatmulDesc_t compute_desc, const void* alpha,
-           const void* a, cublasLtMatrixLayout_t a_desc, const void* b,
-           cublasLtMatrixLayout_t b_desc, const void* beta, const void* c,
-           cublasLtMatrixLayout_t c_desc, void* d, cublasLtMatrixLayout_t d_desc,
-           const cublasLtMatmulAlgo_t* algo, void* workspace, size_t workspace_size_in_bytes,
-           cudaStream_t stream) const noexcept;
+    matmul_algo_get_heuristic(const CublasLtHeuristicRequest& req,
+                              std::span<cublasLtMatmulHeuristicResult_t> results,
+                              int& return_algo_count) const noexcept;
+
+    [[nodiscard]] cublasStatus_t matmul(const CublasLtMatmulArgs& args) const noexcept;
 
   private:
     class Backend;
-    explicit CublasLtSession(std::shared_ptr<const Backend> backend) noexcept;
+
+    [[nodiscard]] cublasStatus_t
+    set_matmul_desc_attr_bytes(cublasLtMatmulDesc_t desc, cublasLtMatmulDescAttributes_t attr,
+                               std::span<const std::byte> data) const noexcept;
+    [[nodiscard]] cublasStatus_t
+    set_matmul_preference_attr_bytes(cublasLtMatmulPreference_t pref,
+                                     cublasLtMatmulPreferenceAttributes_t attr,
+                                     std::span<const std::byte> data) const noexcept;
 
     std::shared_ptr<const Backend> backend_;
 };
