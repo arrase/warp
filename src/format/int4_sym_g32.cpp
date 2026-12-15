@@ -20,10 +20,18 @@ using detail::checked_mul_u64;
 
 // Below this threshold, 1.0F / d0 risks overflow or subnormal precision loss -> use double path.
 constexpr float kFastFloatScaleFloor = 1e-30F;
+// Maximum finite IEEE-754 binary16 scale value.
+constexpr double kMaxF16Scale = 65504.0;
 // Bit-exact with std::lround(clamp(x, -8, 7)) across all finite float32 values on [-8, 7].
 constexpr float kHalfMinusUlpF32 = 0.49999997F;
 // 64 groups * 64 rows * 2 B = 8 KiB tile_scales working set, resident inside L1d.
 constexpr uint64_t kScaleKbBlock = 64ULL;
+
+enum class QuantizeStatus : uint8_t {
+    Ok,
+    NonFiniteWeight,
+    ScaleOverflow,
+};
 
 inline __m128i load_u128(const std::byte* ptr) noexcept {
     __m128i vec{};
@@ -109,8 +117,8 @@ inline bool decode_group_32_sse2(const std::byte* src, uint64_t group_elem,
     return true;
 }
 
-inline uint16_t quantize_group_fast_sse2(const std::array<float, kWarpInt4GroupSize>& w,
-                                         float d0_f32, uint8_t* codes_grp) noexcept {
+inline double quantize_group_fast_sse2(const std::array<float, kWarpInt4GroupSize>& w, float d0_f32,
+                                       uint8_t* codes_grp) noexcept {
     const __m128 v_inv_d0 = _mm_set1_ps(1.0F / d0_f32);
     const __m128 v_lo = _mm_set1_ps(-8.0F);
     const __m128 v_hi = _mm_set1_ps(7.0F);
@@ -153,10 +161,10 @@ inline uint16_t quantize_group_fast_sse2(const std::array<float, kWarpInt4GroupS
     const double sum_wq = _mm_cvtsd_f64(acc) + _mm_cvtsd_f64(_mm_unpackhi_pd(acc, acc));
 
     // d0_f32 >= 1e-30F guarantees the extremum weight quantizes to -8 or +7, so sum_qq >= 49.
-    return f32_to_bf16(static_cast<float>(sum_wq / static_cast<double>(sum_qq)));
+    return sum_wq / static_cast<double>(sum_qq);
 }
 
-[[gnu::noinline, gnu::cold]] uint16_t
+[[gnu::noinline, gnu::cold]] double
 quantize_group_tiny_f64(const std::array<float, kWarpInt4GroupSize>& w, float w_min, float w_max,
                         uint8_t* codes_grp) noexcept {
     // Tiny normal/subnormal weights: compute inv_d0 in double so 1/d0 never overflows.
@@ -180,49 +188,55 @@ quantize_group_tiny_f64(const std::array<float, kWarpInt4GroupSize>& w, float w_
         const auto hi = static_cast<uint32_t>(q[(2U * b) + 1U] + 8);
         codes_grp[b] = static_cast<uint8_t>(lo | (hi << 4U));
     }
-    return f32_to_bf16(static_cast<float>(d_ls));
+    return d_ls;
 }
 
 template <DType SrcDType>
-inline bool quantize_single_group(const std::byte* src, uint64_t group_elem, uint8_t* codes_grp,
-                                  uint16_t& out_scale) noexcept {
+inline QuantizeStatus quantize_single_group(const std::byte* src, uint64_t group_elem,
+                                            uint8_t* codes_grp, uint16_t& out_scale) noexcept {
     alignas(16) std::array<float, kWarpInt4GroupSize> w{};
     float w_min = 0.0F;
     float w_max = 0.0F;
     if (!decode_group_32_sse2<SrcDType>(src, group_elem, w, w_min, w_max)) {
-        return false;
+        return QuantizeStatus::NonFiniteWeight;
     }
 
     const float d0_f32 = std::max(-w_min / 8.0F, w_max / 7.0F);
     if (d0_f32 <= 0.0F) {
         std::memset(codes_grp, 0x88, 16U);
         out_scale = 0U;
-    } else if (d0_f32 >= kFastFloatScaleFloor) {
-        out_scale = quantize_group_fast_sse2(w, d0_f32, codes_grp);
-    } else {
-        out_scale = quantize_group_tiny_f64(w, w_min, w_max, codes_grp);
+        return QuantizeStatus::Ok;
     }
-    return true;
+
+    const double d_ls = (d0_f32 >= kFastFloatScaleFloor)
+                            ? quantize_group_fast_sse2(w, d0_f32, codes_grp)
+                            : quantize_group_tiny_f64(w, w_min, w_max, codes_grp);
+    if (!std::isfinite(d_ls) || d_ls > kMaxF16Scale) {
+        return QuantizeStatus::ScaleOverflow;
+    }
+    out_scale = f32_to_f16(static_cast<float>(d_ls));
+    return QuantizeStatus::Ok;
 }
 
 template <DType SrcDType>
-inline bool quantize_row_kblock(const std::byte* src, uint64_t src_row_elem, uint64_t kb0,
-                                uint64_t kb_end, uint8_t* codes_row,
-                                uint16_t* row_scales) noexcept {
+inline QuantizeStatus quantize_row_kblock(const std::byte* src, uint64_t src_row_elem, uint64_t kb0,
+                                          uint64_t kb_end, uint8_t* codes_row,
+                                          uint16_t* row_scales) noexcept {
     for (uint64_t kb = kb0; kb < kb_end; ++kb) {
-        uint16_t scale_bf16 = 0U;
-        if (!quantize_single_group<SrcDType>(src, src_row_elem + (kb * kWarpInt4GroupSize),
-                                             codes_row + (kb * 16ULL), scale_bf16)) {
-            return false;
+        uint16_t scale_f16 = 0U;
+        if (const QuantizeStatus st = quantize_single_group<SrcDType>(
+                src, src_row_elem + (kb * kWarpInt4GroupSize), codes_row + (kb * 16ULL), scale_f16);
+            st != QuantizeStatus::Ok) {
+            return st;
         }
-        row_scales[kb * kWarpInt4ScaleTileN] = scale_bf16;
+        row_scales[kb * kWarpInt4ScaleTileN] = scale_f16;
     }
-    return true;
+    return QuantizeStatus::Ok;
 }
 
 template <DType SrcDType>
-bool quantize_row_tile(const std::byte* src, uint64_t tile_idx, uint64_t k, uint8_t* codes_out,
-                       uint16_t* scales_out) noexcept {
+QuantizeStatus quantize_row_tile(const std::byte* src, uint64_t tile_idx, uint64_t k,
+                                 uint8_t* codes_out, uint16_t* scales_out) noexcept {
     const uint64_t row_base = tile_idx * kWarpInt4ScaleTileN;
     const uint64_t k_groups = k / kWarpInt4GroupSize;
     const uint64_t half_k = k / 2ULL;
@@ -231,33 +245,38 @@ bool quantize_row_tile(const std::byte* src, uint64_t tile_idx, uint64_t k, uint
     for (uint64_t kb0 = 0; kb0 < k_groups; kb0 += kScaleKbBlock) {
         const uint64_t kb_end = std::min<uint64_t>(kb0 + kScaleKbBlock, k_groups);
         for (uint64_t r_local = 0; r_local < kWarpInt4ScaleTileN; ++r_local) {
-            if (const uint64_t row = row_base + r_local; !quantize_row_kblock<SrcDType>(
-                    src, row * k, kb0, kb_end, codes_out + (row * half_k), tile_scales + r_local)) {
-                return false;
+            const uint64_t row = row_base + r_local;
+            if (const QuantizeStatus st = quantize_row_kblock<SrcDType>(
+                    src, row * k, kb0, kb_end, codes_out + (row * half_k), tile_scales + r_local);
+                st != QuantizeStatus::Ok) {
+                return st;
             }
         }
     }
 
-    return true;
+    return QuantizeStatus::Ok;
 }
 
 template <DType SrcDType>
-bool run_quantize_tiles(const std::byte* src, uint64_t num_tiles, uint64_t k, uint8_t* codes_out,
-                        uint16_t* scales_out, size_t active_threads) {
+QuantizeStatus run_quantize_tiles(const std::byte* src, uint64_t num_tiles, uint64_t k,
+                                  uint8_t* codes_out, uint16_t* scales_out, size_t active_threads) {
     std::atomic<uint64_t> next_tile{0};
-    std::atomic<bool> saw_non_finite{false};
+    std::atomic<QuantizeStatus> first_err{QuantizeStatus::Ok};
 
-    auto worker = [src, num_tiles, k, codes_out, scales_out, &next_tile, &saw_non_finite] {
+    auto worker = [src, num_tiles, k, codes_out, scales_out, &next_tile, &first_err] {
         for (;;) {
-            if (saw_non_finite.load()) {
+            if (first_err.load() != QuantizeStatus::Ok) {
                 return;
             }
             const uint64_t tile = next_tile.fetch_add(1ULL);
             if (tile >= num_tiles) {
                 return;
             }
-            if (!quantize_row_tile<SrcDType>(src, tile, k, codes_out, scales_out)) {
-                saw_non_finite.store(true);
+            if (const QuantizeStatus st =
+                    quantize_row_tile<SrcDType>(src, tile, k, codes_out, scales_out);
+                st != QuantizeStatus::Ok) {
+                QuantizeStatus expected = QuantizeStatus::Ok;
+                first_err.compare_exchange_strong(expected, st);
                 return;
             }
         }
@@ -274,7 +293,7 @@ bool run_quantize_tiles(const std::byte* src, uint64_t num_tiles, uint64_t k, ui
         worker();
     }
 
-    return !saw_non_finite.load();
+    return first_err.load();
 }
 
 } // namespace
@@ -322,21 +341,27 @@ Result<bool> quantize_qat_int4_sym_g32(std::span<const std::byte> src_bytes, DTy
     const uint64_t useful_threads = std::max<uint64_t>(1ULL, (num_tiles + 1ULL) / 2ULL);
     const auto active_threads = static_cast<size_t>(std::min<uint64_t>(requested, useful_threads));
 
-    bool ok = false;
+    QuantizeStatus status = QuantizeStatus::Ok;
     if (src_dtype == DType::BF16) {
-        ok = run_quantize_tiles<DType::BF16>(src_bytes.data(), num_tiles, k, codes_out.data(),
-                                             scales_out.data(), active_threads);
+        status = run_quantize_tiles<DType::BF16>(src_bytes.data(), num_tiles, k, codes_out.data(),
+                                                 scales_out.data(), active_threads);
     } else if (src_dtype == DType::F32) {
-        ok = run_quantize_tiles<DType::F32>(src_bytes.data(), num_tiles, k, codes_out.data(),
-                                            scales_out.data(), active_threads);
+        status = run_quantize_tiles<DType::F32>(src_bytes.data(), num_tiles, k, codes_out.data(),
+                                                scales_out.data(), active_threads);
     } else {
-        ok = run_quantize_tiles<DType::F16>(src_bytes.data(), num_tiles, k, codes_out.data(),
-                                            scales_out.data(), active_threads);
+        status = run_quantize_tiles<DType::F16>(src_bytes.data(), num_tiles, k, codes_out.data(),
+                                                scales_out.data(), active_threads);
     }
 
-    if (!ok) {
+    switch (status) {
+    case QuantizeStatus::NonFiniteWeight:
         return Result<bool>::failure("non-finite weight (NaN or Inf) encountered during QAT "
                                      "INT4_SYM_G32 quantization");
+    case QuantizeStatus::ScaleOverflow:
+        return Result<bool>::failure("INT4_SYM_G32 F16 scale overflow (> 65504.0 or non-finite) "
+                                     "encountered during QAT quantization");
+    case QuantizeStatus::Ok:
+        break;
     }
     return Result<bool>::success(true);
 }
@@ -380,7 +405,7 @@ Result<std::vector<float>> dequantize_int4_sym_g32_rows(std::span<const uint8_t>
         float* const dst_row = out.data() + (r * k);
 
         for (uint64_t kb = 0; kb < k_groups; ++kb) {
-            const float d = bf16_to_f32(scales[int4_sym_g32_scale_index(row, kb, k_groups)]);
+            const float d = f16_to_f32(scales[int4_sym_g32_scale_index(row, kb, k_groups)]);
             const uint8_t* const codes_grp = codes_row + (kb * 16ULL);
             float* const dst_grp = dst_row + (kb * kWarpInt4GroupSize);
 

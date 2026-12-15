@@ -129,6 +129,102 @@ TEST(Bf16EncodeTest, RoundToNearestEvenAndSpecialValues) {
     EXPECT_EQ(f32_to_bf16(std::bit_cast<float>(0x3F808001U)), 0x3F81U);
 }
 
+TEST(F16EncodeTest, RoundToNearestEvenSubnormalsAndSpecialValues) {
+    EXPECT_EQ(f32_to_f16(0.0F), 0x0000U);
+    EXPECT_EQ(f32_to_f16(-0.0F), 0x8000U);
+    EXPECT_EQ(f32_to_f16(1.0F), 0x3C00U);
+    EXPECT_EQ(f32_to_f16(-1.0F), 0xBC00U);
+    EXPECT_EQ(f32_to_f16(0.1F), 0x2E66U);
+
+    // Max finite F16 (65504.0) and overflow boundaries to +/-Inf.
+    EXPECT_EQ(f32_to_f16(65504.0F), 0x7BFFU);
+    EXPECT_EQ(f32_to_f16(-65504.0F), 0xFBFFU);
+    EXPECT_EQ(f32_to_f16(std::bit_cast<float>(0x477FEFFFU)), 0x7BFFU);
+    EXPECT_EQ(f32_to_f16(65520.0F), 0x7C00U);
+    EXPECT_EQ(f32_to_f16(-65520.0F), 0xFC00U);
+    EXPECT_EQ(f32_to_f16(65536.0F), 0x7C00U);
+    EXPECT_EQ(f32_to_f16(-65536.0F), 0xFC00U);
+    EXPECT_EQ(f32_to_f16(1e20F), 0x7C00U);
+    EXPECT_EQ(f32_to_f16(-1e20F), 0xFC00U);
+    EXPECT_EQ(f32_to_f16(std::numeric_limits<float>::infinity()), 0x7C00U);
+    EXPECT_EQ(f32_to_f16(-std::numeric_limits<float>::infinity()), 0xFC00U);
+
+    // NaN preservation.
+    const uint16_t pos_nan = f32_to_f16(std::numeric_limits<float>::quiet_NaN());
+    const uint16_t neg_nan = f32_to_f16(-std::numeric_limits<float>::quiet_NaN());
+    EXPECT_TRUE(std::isnan(f16_to_f32(pos_nan)));
+    EXPECT_TRUE(std::isnan(f16_to_f32(neg_nan)));
+    EXPECT_EQ(pos_nan & 0x7C00U, 0x7C00U);
+    EXPECT_NE(pos_nan & 0x03FFU, 0U);
+
+    // Subnormals, underflow to signed zero, and subnormal-to-normal rounding boundary.
+    EXPECT_EQ(f32_to_f16(std::ldexp(1.0F, -24)), 0x0001U);
+    EXPECT_EQ(f32_to_f16(-std::ldexp(1.0F, -24)), 0x8001U);
+    EXPECT_EQ(f32_to_f16(std::ldexp(1.0F, -25)), 0x0000U); // exact half -> even 0
+    EXPECT_EQ(f32_to_f16(std::bit_cast<float>(std::bit_cast<uint32_t>(std::ldexp(1.0F, -25)) + 1U)),
+              0x0001U);
+    EXPECT_EQ(f32_to_f16(std::ldexp(1.5F, -24)), 0x0002U); // tie -> round up to even 2
+    EXPECT_EQ(f32_to_f16(std::ldexp(2.5F, -24)), 0x0002U); // tie -> round down to even 2
+    EXPECT_EQ(f32_to_f16(std::ldexp(1023.0F, -24)), 0x03FFU);
+    EXPECT_EQ(f32_to_f16(std::bit_cast<float>(0x387FDFFFU)), 0x03FFU); // just below norm midpoint
+    EXPECT_EQ(f32_to_f16(std::ldexp(1023.5F, -24)), 0x0400U); // tie -> rounds up to min normal
+    EXPECT_EQ(f32_to_f16(std::ldexp(1.0F, -14)), 0x0400U);    // min normal
+    EXPECT_EQ(f32_to_f16(std::ldexp(1.0F, -30)), 0x0000U);
+    EXPECT_EQ(f32_to_f16(-std::ldexp(1.0F, -30)), 0x8000U);
+
+    // Normal RNE half-to-even ties around 1.0 (ULP = 2^-10, half-ULP = 2^-11).
+    EXPECT_EQ(f32_to_f16(std::bit_cast<float>(0x3F801000U)), 0x3C00U); // lsb 0 -> round down
+    EXPECT_EQ(f32_to_f16(std::bit_cast<float>(0x3F803000U)), 0x3C02U); // lsb 1 -> round up
+    EXPECT_EQ(f32_to_f16(std::bit_cast<float>(0x3F801001U)), 0x3C01U); // above midpoint -> round up
+
+    // Exhaustive round-trip across all 65,536 binary16 encodings.
+    for (uint32_t raw = 0; raw <= 0xFFFFU; ++raw) {
+        const auto bits = static_cast<uint16_t>(raw);
+        const float decoded = f16_to_f32(bits);
+        const uint16_t reencoded = f32_to_f16(decoded);
+        if ((bits & 0x7C00U) == 0x7C00U && (bits & 0x03FFU) != 0U) {
+            EXPECT_TRUE(std::isnan(f16_to_f32(reencoded))) << "bits=0x" << std::hex << bits;
+        } else {
+            EXPECT_EQ(reencoded, bits) << "bits=0x" << std::hex << bits;
+        }
+    }
+}
+
+TEST(WarpFormatTest, ArchIdsAndNamesMatchHfModelTypes) {
+    EXPECT_FALSE(is_valid_warp_arch_id(0U));
+    EXPECT_TRUE(is_valid_warp_arch_id(1U));
+    EXPECT_TRUE(is_valid_warp_arch_id(2U));
+    EXPECT_TRUE(is_valid_warp_arch_id(3U));
+    EXPECT_TRUE(is_valid_warp_arch_id(4U));
+    EXPECT_FALSE(is_valid_warp_arch_id(5U));
+    EXPECT_FALSE(is_valid_warp_arch_id(255U));
+
+    EXPECT_EQ(warp_arch_name(WarpArchId::GEMMA4_UNIFIED), "gemma4_unified");
+    EXPECT_EQ(warp_arch_name(WarpArchId::GEMMA4), "gemma4");
+    EXPECT_EQ(warp_arch_name(WarpArchId::QWEN3_5), "qwen3_5");
+    EXPECT_EQ(warp_arch_name(WarpArchId::QWEN4EXP), "qwen4exp");
+
+    ScopedTempDir tmp(std::filesystem::current_path());
+    EXPECT_FALSE(WarpWriter::create(tmp.path / "bad_arch.warp", static_cast<WarpArchId>(5U)).ok());
+
+    WarpHeaderBlock block{};
+    block.file_header.magic = kWarpMagic;
+    block.file_header.version = kWarpVersion;
+    block.file_header.arch_id = 5U;
+    block.file_header.section_count = 1U;
+    block.file_header.file_size = kWarpHeaderSize + kWarpAlign4K;
+    std::memcpy(block.sections[0].name.data(), "meta", 4U);
+    block.sections[0].offset = kWarpHeaderSize;
+    block.sections[0].size = 16U;
+    block.sections[0].stored_size = kWarpAlign4K;
+    block.sections[0].alignment = kWarpAlign4K;
+    const auto sha = compute_header_sha256(block);
+    ASSERT_TRUE(sha.ok());
+    block.file_header.header_sha256 = *sha.value;
+    block.file_header.header_crc32c = compute_header_crc32c(block);
+    EXPECT_FALSE(validate_warp_header(block, block.file_header.file_size, true).ok());
+}
+
 TEST(SafetensorsExtendedTest, ParsesAllStandardDtypesAndShardedCheckpoint) {
     ScopedTempDir tmp(std::filesystem::current_path());
 
@@ -388,7 +484,7 @@ TEST(WarpFormatTest, WriteOpenDirectAndTmpfsFallback) {
     }
 }
 
-TEST(Int4SymG32Test, ExactBf16ScaleQatRoundtripAndNonFiniteRejection) {
+TEST(Int4SymG32Test, ExactF16ScaleQatRoundtripAndNonFiniteRejection) {
     constexpr uint64_t kN = 128U;
     constexpr uint64_t kK = 64U;
     constexpr uint64_t kGroups = kK / kWarpInt4GroupSize;
@@ -398,10 +494,10 @@ TEST(Int4SymG32Test, ExactBf16ScaleQatRoundtripAndNonFiniteRejection) {
 
     for (uint64_t r = 0; r < kN; ++r) {
         for (uint64_t kb = 0; kb < kGroups; ++kb) {
-            // Exact BF16 scale, ensuring group extrema hit -8 and +7 just like QAT.
+            // Exact F16 scale (also exact when multiplied by q in [-8, 7] in BF16).
             const float raw_scale = 0.03125F * static_cast<float>(1U + ((r + kb * 3U) % 7U));
-            const uint16_t d_bits = f32_to_bf16(raw_scale);
-            const float d = bf16_to_f32(d_bits);
+            const uint16_t d_bits = f32_to_f16(raw_scale);
+            const float d = f16_to_f32(d_bits);
 
             for (uint64_t j = 0; j < kWarpInt4GroupSize; ++j) {
                 int q = static_cast<int>((r * 7U + kb * 11U + j * 5U) % 16U) - 8;
@@ -438,6 +534,32 @@ TEST(Int4SymG32Test, ExactBf16ScaleQatRoundtripAndNonFiniteRejection) {
         EXPECT_FLOAT_EQ((*dq_res.value)[i], expected[i]) << "mismatch at index " << i;
     }
 
+    // Verify F16 10-bit mantissa scale precision (0x3C01 = 1 + 2^-10 is lost in BF16, exact in F16).
+    {
+        constexpr uint64_t kPrecN = 64U;
+        constexpr uint64_t kPrecK = 32U;
+        const uint16_t f16_scale_bits = 0x3C01U;
+        const float f16_scale = f16_to_f32(f16_scale_bits);
+        std::vector<float> src_f32(kPrecN * kPrecK, 0.0F);
+        src_f32[0] = -8.0F * f16_scale;
+        src_f32[1] = 7.0F * f16_scale;
+        src_f32[2] = 3.0F * f16_scale;
+
+        std::vector<uint8_t> prec_codes(int4_sym_g32_codes_bytes(kPrecN, kPrecK));
+        std::vector<uint16_t> prec_scales(kPrecN);
+        const auto prec_q =
+            quantize_qat_int4_sym_g32(std::as_bytes(std::span<const float>(src_f32)), DType::F32,
+                                      kPrecN, kPrecK, prec_codes, prec_scales, 1U);
+        ASSERT_TRUE(prec_q.ok()) << prec_q.error;
+        EXPECT_EQ(prec_scales[0], f16_scale_bits);
+
+        const auto prec_dq = dequantize_int4_sym_g32(prec_codes, prec_scales, kPrecN, kPrecK);
+        ASSERT_TRUE(prec_dq.ok()) << prec_dq.error;
+        EXPECT_FLOAT_EQ((*prec_dq.value)[0], src_f32[0]);
+        EXPECT_FLOAT_EQ((*prec_dq.value)[1], src_f32[1]);
+        EXPECT_FLOAT_EQ((*prec_dq.value)[2], src_f32[2]);
+    }
+
     // Verify row-slice dequantization matches exact sub-range.
     const auto slice_res = dequantize_int4_sym_g32_rows(codes, scales, kN, kK, 64U, 64U);
     ASSERT_TRUE(slice_res.ok()) << slice_res.error;
@@ -466,12 +588,14 @@ TEST(Int4SymG32Test, TinyNormalAndSubnormalWeightsAndOverflowRejection) {
     constexpr uint64_t kK = 32U;
     std::vector<uint16_t> src_bf16(kN * kK, 0U);
 
-    // Row 0: smallest positive normal BF16 (0x0080 = 2^-126) where 1.0F/d0 overflows float32.
+    // Row 0: smallest positive normal BF16 (0x0080 = 2^-126) where 1.0F/d0 overflows float32 ->
+    // exercises tiny-f64 path; F16 scale underflows cleanly to 0, nibbles remain exact.
     src_bf16[0] = 0x8080U; // -2^-126
     src_bf16[1] = 0x0080U; // +2^-126
-    // Row 1: representable subnormal BF16 (0x0010 = 16 * 2^-133) -> non-zero BF16 scale.
-    src_bf16[kK] = 0x8010U;
-    src_bf16[kK + 1U] = 0x0010U;
+    // Row 1: representable F16 subnormal scale (d = 2^-20 = 0x0010 in F16) -> non-zero F16 scale.
+    const float sub_scale = std::ldexp(1.0F, -20);
+    src_bf16[kK] = f32_to_bf16(-8.0F * sub_scale);
+    src_bf16[kK + 1U] = f32_to_bf16(7.0F * sub_scale);
     // Row 2: smallest subnormal BF16 (0x0001 = 2^-133) -> scale underflows to 0, codes exact.
     src_bf16[2U * kK] = 0x8001U;
     src_bf16[(2U * kK) + 1U] = 0x0001U;
@@ -484,12 +608,50 @@ TEST(Int4SymG32Test, TinyNormalAndSubnormalWeightsAndOverflowRejection) {
 
     const auto dq = dequantize_int4_sym_g32(codes, scales, kN, kK);
     ASSERT_TRUE(dq.ok()) << dq.error;
-    EXPECT_LT((*dq.value)[0], 0.0F);
-    EXPECT_GT((*dq.value)[1], 0.0F);
-    EXPECT_LT((*dq.value)[kK], 0.0F);
-    EXPECT_GT((*dq.value)[kK + 1U], 0.0F);
-    // Row 2 exact nibbles: q0 = -7 (nib 1), q1 = +7 (nib 15) -> 0xF1.
+    // Row 0 & 2: tiny scales underflow cleanly to 0 in F16 while codes stay exact (q0=-7, q1=+7).
+    EXPECT_EQ(scales[0], 0U);
+    EXPECT_EQ(codes[0], 0xF1U);
+    EXPECT_EQ(scales[2], 0U);
     EXPECT_EQ(codes[2U * (kK / 2U)], 0xF1U);
+    // Row 1: F16 subnormal scale round-trips bit-exact.
+    EXPECT_EQ(scales[1], 0x0010U);
+    EXPECT_FLOAT_EQ((*dq.value)[kK], -8.0F * sub_scale);
+    EXPECT_FLOAT_EQ((*dq.value)[kK + 1U], 7.0F * sub_scale);
+
+    // Max finite F16 scale (65504.0) is accepted and encodes as 0x7BFF.
+    {
+        std::vector<float> max_f32(kN * kK, 0.0F);
+        max_f32[0] = -8.0F * 65504.0F;
+        max_f32[1] = 7.0F * 65504.0F;
+        const auto ok_res = quantize_qat_int4_sym_g32(
+            std::as_bytes(std::span<const float>(max_f32)), DType::F32, kN, kK, codes, scales, 1U);
+        ASSERT_TRUE(ok_res.ok()) << ok_res.error;
+        EXPECT_EQ(scales[0], 0x7BFFU);
+        const auto max_dq = dequantize_int4_sym_g32(codes, scales, kN, kK);
+        ASSERT_TRUE(max_dq.ok()) << max_dq.error;
+        EXPECT_FLOAT_EQ((*max_dq.value)[0], -8.0F * 65504.0F);
+        EXPECT_FLOAT_EQ((*max_dq.value)[1], 7.0F * 65504.0F);
+    }
+
+    // Scales overflowing F16 (> 65504.0) must be rejected cleanly (never silently encoded as Inf).
+    {
+        std::vector<float> ovf_f32(kN * kK, 0.0F);
+        ovf_f32[0] = -8.0F * 65536.0F;
+        ovf_f32[1] = 7.0F * 65536.0F;
+        const auto ovf_res = quantize_qat_int4_sym_g32(
+            std::as_bytes(std::span<const float>(ovf_f32)), DType::F32, kN, kK, codes, scales, 1U);
+        EXPECT_FALSE(ovf_res.ok());
+        EXPECT_NE(ovf_res.error.find("overflow"), std::string::npos) << ovf_res.error;
+
+        std::vector<uint16_t> ovf_bf16(kN * kK, 0U);
+        ovf_bf16[0] = f32_to_bf16(-1e6F);
+        ovf_bf16[1] = f32_to_bf16(1e6F);
+        const auto ovf_bf16_res =
+            quantize_qat_int4_sym_g32(std::as_bytes(std::span<const uint16_t>(ovf_bf16)),
+                                      DType::BF16, kN, kK, codes, scales, 2U);
+        EXPECT_FALSE(ovf_bf16_res.ok());
+        EXPECT_NE(ovf_bf16_res.error.find("overflow"), std::string::npos) << ovf_bf16_res.error;
+    }
 
     // Overflowing dimensions (2^37 * 2^32 wraps uint64_t to 0) must be rejected cleanly.
     EXPECT_FALSE(
@@ -910,7 +1072,7 @@ TEST(SafetensorsExtendedTest, RejectsUnreadableCheckpointDirectory) {
     EXPECT_FALSE(res.ok());
 }
 
-TEST(Int4SymG32Test, MultiBlockScaleTilingMatchesExactBf16Values) {
+TEST(Int4SymG32Test, MultiBlockScaleTilingMatchesExactF16Values) {
     // K = 2112 -> 66 groups > 64-group L1d tile block, exercising multi-block tiling.
     constexpr uint64_t kN = 64U;
     constexpr uint64_t kK = 2112U;
@@ -921,7 +1083,7 @@ TEST(Int4SymG32Test, MultiBlockScaleTilingMatchesExactBf16Values) {
     for (uint64_t r = 0; r < kN; ++r) {
         for (uint64_t kb = 0; kb < kGroups; ++kb) {
             const float raw_scale = 0.0625F * static_cast<float>(1U + ((r + kb) % 5U));
-            const float d = bf16_to_f32(f32_to_bf16(raw_scale));
+            const float d = f16_to_f32(f32_to_f16(raw_scale));
             for (uint64_t j = 0; j < kWarpInt4GroupSize; ++j) {
                 int q = static_cast<int>((r * 3U + kb * 7U + j * 5U) % 16U) - 8;
                 if (j == 0U) {

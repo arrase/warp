@@ -43,6 +43,34 @@ Result<std::vector<WarpFusedSlice>> parse_fused_slices(const nlohmann::json& sli
     return Result<std::vector<WarpFusedSlice>>::success(std::move(slices));
 }
 
+Result<bool> parse_int4_metadata(const nlohmann::json& item, WarpTensorDesc& desc) {
+    const auto soff_it = item.find("scales_offset");
+    const auto ssz_it = item.find("scales_size");
+    const auto sd_it = item.find("scales_dtype");
+    const auto sl_it = item.find("scale_layout");
+    const auto cl_it = item.find("codes_layout");
+    const auto gs_it = item.find("group_size");
+    if (soff_it == item.end() || ssz_it == item.end() || sd_it == item.end() ||
+        !sd_it->is_string() || sl_it == item.end() || !sl_it->is_string() || cl_it == item.end() ||
+        !cl_it->is_string() || gs_it == item.end()) {
+        return Result<bool>::failure(
+            "INT4_SYM_G32 tensor '" + desc.name +
+            "' is missing scales_offset/scales_size/scales_dtype/scale_layout/"
+            "codes_layout/group_size");
+    }
+    uint64_t gs = 0;
+    if (!parse_u64(*soff_it, desc.scales_offset) || !parse_u64(*ssz_it, desc.scales_size) ||
+        !parse_u64(*gs_it, gs) || gs > std::numeric_limits<uint32_t>::max()) {
+        return Result<bool>::failure("invalid scales metadata integers for INT4_SYM_G32 tensor '" +
+                                     desc.name + "'");
+    }
+    desc.scales_dtype = sd_it->get<std::string>();
+    desc.scale_layout = sl_it->get<std::string>();
+    desc.codes_layout = cl_it->get<std::string>();
+    desc.group_size = static_cast<uint32_t>(gs);
+    return Result<bool>::success(true);
+}
+
 Result<WarpTensorDesc> parse_tensor_desc(const nlohmann::json& item) {
     if (!item.is_object()) {
         return Result<WarpTensorDesc>::failure("tensor index entry must be a JSON object");
@@ -103,27 +131,9 @@ Result<WarpTensorDesc> parse_tensor_desc(const nlohmann::json& item) {
     }
 
     if (desc.codec == WarpCodec::INT4_SYM_G32) {
-        const auto soff_it = item.find("scales_offset");
-        const auto ssz_it = item.find("scales_size");
-        const auto sd_it = item.find("scales_dtype");
-        const auto sl_it = item.find("scale_layout");
-        const auto gs_it = item.find("group_size");
-        if (soff_it == item.end() || ssz_it == item.end() || sd_it == item.end() ||
-            !sd_it->is_string() || sl_it == item.end() || !sl_it->is_string() ||
-            gs_it == item.end()) {
-            return Result<WarpTensorDesc>::failure(
-                "INT4_SYM_G32 tensor '" + desc.name +
-                "' is missing scales_offset/scales_size/scales_dtype/scale_layout/group_size");
+        if (auto meta_ok = parse_int4_metadata(item, desc); !meta_ok.ok()) {
+            return Result<WarpTensorDesc>::failure(std::move(meta_ok.error));
         }
-        uint64_t gs = 0;
-        if (!parse_u64(*soff_it, desc.scales_offset) || !parse_u64(*ssz_it, desc.scales_size) ||
-            !parse_u64(*gs_it, gs) || gs > std::numeric_limits<uint32_t>::max()) {
-            return Result<WarpTensorDesc>::failure(
-                "invalid scales metadata integers for INT4_SYM_G32 tensor '" + desc.name + "'");
-        }
-        desc.scales_dtype = sd_it->get<std::string>();
-        desc.scale_layout = sl_it->get<std::string>();
-        desc.group_size = static_cast<uint32_t>(gs);
     }
 
     return Result<WarpTensorDesc>::success(std::move(desc));
@@ -190,13 +200,20 @@ Result<bool> validate_int4_codec_and_sizes(const WarpTensorDesc& desc) {
         return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name +
                                      "' requires N % 64 == 0 and K % 32 == 0");
     }
-    if (desc.scales_dtype != "BF16") {
-        return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name +
-                                     "' scales_dtype must be 'BF16'");
+    if (desc.scales_dtype != kWarpInt4ScalesDtype) {
+        return Result<bool>::failure(std::format("INT4_SYM_G32 tensor '{}' scales_dtype must be "
+                                                 "'{}'",
+                                                 desc.name, kWarpInt4ScalesDtype));
     }
-    if (desc.scale_layout != "tile_n64_k32") {
-        return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name +
-                                     "' scale_layout must be 'tile_n64_k32'");
+    if (desc.scale_layout != kWarpInt4ScaleLayout) {
+        return Result<bool>::failure(std::format("INT4_SYM_G32 tensor '{}' scale_layout must be "
+                                                 "'{}'",
+                                                 desc.name, kWarpInt4ScaleLayout));
+    }
+    if (desc.codes_layout != kWarpInt4CodesLayout) {
+        return Result<bool>::failure(std::format("INT4_SYM_G32 tensor '{}' codes_layout must be "
+                                                 "'{}'",
+                                                 desc.name, kWarpInt4CodesLayout));
     }
     if (desc.group_size != kWarpInt4GroupSize) {
         return Result<bool>::failure("INT4_SYM_G32 tensor '" + desc.name +
@@ -295,6 +312,7 @@ std::string serialize_tensor_index(const WarpTensorIndex& index) {
             obj["scales_size"] = desc.scales_size;
             obj["scales_dtype"] = desc.scales_dtype;
             obj["scale_layout"] = desc.scale_layout;
+            obj["codes_layout"] = desc.codes_layout;
             obj["group_size"] = desc.group_size;
         }
         arr.push_back(std::move(obj));

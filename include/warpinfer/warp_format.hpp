@@ -27,18 +27,22 @@ inline constexpr uint32_t kWarpAlign2M = 2097152U;
 inline constexpr uint64_t kWarpPlaneAlign = 256ULL;
 inline constexpr uint32_t kWarpInt4GroupSize = 32U;
 inline constexpr uint32_t kWarpInt4ScaleTileN = 64U;
+inline constexpr std::string_view kWarpInt4ScalesDtype = "F16";
+inline constexpr std::string_view kWarpInt4ScaleLayout = "tile_n64_k32";
+inline constexpr std::string_view kWarpInt4CodesLayout = "row_k_lo_hi";
 
 enum class WarpArchId : uint8_t {
-    GEMMA4_UNIFIED = 1U,
-    GEMMA4_MOE = 2U,
-    PPLX_DECIDER = 3U,
-    QWEN4_EXP = 4U,
-    EMBEDDINGGEMMA2 = 5U,
+    GEMMA4_UNIFIED = 1U, // HF model_type "gemma4_unified"
+    GEMMA4 = 2U,         // HF model_type "gemma4" (MoE)
+    QWEN3_5 = 3U,        // HF model_type "qwen3_5" (verify on download, Phase 10)
+    QWEN4EXP = 4U,       // HF model_type "qwen4exp" (verify on download, Phase 21)
+    // Note: embeddinggemma-2 currently loads via Safetensors; its HF model_type will be
+    // re-added here if the Phase 20 .warp v1 packaging design note is adopted.
 };
 
 [[nodiscard]] constexpr bool is_valid_warp_arch_id(uint32_t raw) noexcept {
     return raw >= static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED) &&
-           raw <= static_cast<uint32_t>(WarpArchId::EMBEDDINGGEMMA2);
+           raw <= static_cast<uint32_t>(WarpArchId::QWEN4EXP);
 }
 
 [[nodiscard]] constexpr std::string_view warp_arch_name(WarpArchId arch) noexcept {
@@ -46,14 +50,12 @@ enum class WarpArchId : uint8_t {
     switch (arch) {
     case GEMMA4_UNIFIED:
         return "gemma4_unified";
-    case GEMMA4_MOE:
-        return "gemma4_moe";
-    case PPLX_DECIDER:
-        return "pplx_decider";
-    case QWEN4_EXP:
-        return "qwen4_exp";
-    case EMBEDDINGGEMMA2:
-        return "embeddinggemma2";
+    case GEMMA4:
+        return "gemma4";
+    case QWEN3_5:
+        return "qwen3_5";
+    case QWEN4EXP:
+        return "qwen4exp";
     }
     return "";
 }
@@ -189,8 +191,9 @@ struct WarpTensorDesc {
     // Populated for INT4_SYM_G32 tensors.
     uint64_t scales_offset = 0;
     uint64_t scales_size = 0;
-    std::string scales_dtype;
-    std::string scale_layout;
+    std::string scales_dtype; // "F16"
+    std::string scale_layout; // "tile_n64_k32"
+    std::string codes_layout; // "row_k_lo_hi": codes [N, K/2], byte[b] = nib(2b) | nib(2b+1) << 4
     uint32_t group_size = 0;
 };
 
@@ -206,7 +209,7 @@ struct WarpTensorIndex {
 [[nodiscard]] Result<bool> validate_tensor_index(const WarpTensorIndex& index,
                                                  std::span<const SectionEntry> sections);
 
-// ---- INT4_SYM_G32 SoA codec helpers (tile_n64_k32 BF16 scales) ----
+// ---- INT4_SYM_G32 SoA codec helpers (tile_n64_k32 F16 scales) ----
 
 [[nodiscard]] constexpr uint64_t int4_sym_g32_codes_bytes(uint64_t n, uint64_t k) noexcept {
     return n * (k / 2ULL);
@@ -223,7 +226,7 @@ struct WarpTensorIndex {
 }
 
 // Quantizes a [N, K] matrix (BF16/F16/F32 source bytes) into INT4_SYM_G32 SoA codes [N, K/2]
-// and tile_n64_k32 BF16 scales [N/64, K/32, 64] using QAT d0 + 1-step least-squares refinement.
+// and tile_n64_k32 F16 scales [N/64, K/32, 64] using QAT d0 + 1-step least-squares refinement.
 // N must be a positive multiple of 64, K must be a positive multiple of 32.
 [[nodiscard]] Result<bool> quantize_qat_int4_sym_g32(std::span<const std::byte> src_bytes,
                                                      DType src_dtype, uint64_t n, uint64_t k,
