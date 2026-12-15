@@ -6,6 +6,8 @@
 #include "warpinfer/warp_loader.hpp"
 
 #include <cuda_runtime.h>
+#include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -33,6 +35,47 @@ using bench_detail::kBytesPerMib;
 using bench_detail::ScopedCudaEvent;
 
 constexpr double kBytesPerGb = 1e9;
+constexpr auto kOpenWarmupMinDuration = std::chrono::milliseconds(100);
+
+// Pins the current thread to a single P-core for microsecond CPU benchmarks so hybrid P/E
+// migration and idle frequency scaling do not skew io_warp_open_latency.
+class ScopedCpuPin {
+  public:
+    explicit ScopedCpuPin(const wi_prober_result_t& probe) noexcept {
+        if (probe.cpu_p_cores == 0U || probe.cpu_worker_count == 0U) {
+            return;
+        }
+        const uint32_t cpu_id = probe.worker_cpu_ids[0];
+        if (cpu_id >= static_cast<uint32_t>(CPU_SETSIZE)) {
+            return;
+        }
+        CPU_ZERO(&saved_);
+        if (::pthread_getaffinity_np(::pthread_self(), sizeof(saved_), &saved_) != 0) {
+            return;
+        }
+        cpu_set_t target;
+        CPU_ZERO(&target);
+        CPU_SET(cpu_id, &target);
+        if (::pthread_setaffinity_np(::pthread_self(), sizeof(target), &target) == 0) {
+            restored_ = true;
+        }
+    }
+
+    ~ScopedCpuPin() noexcept {
+        if (restored_) {
+            (void)::pthread_setaffinity_np(::pthread_self(), sizeof(saved_), &saved_);
+        }
+    }
+
+    ScopedCpuPin(const ScopedCpuPin&) = delete;
+    ScopedCpuPin& operator=(const ScopedCpuPin&) = delete;
+    ScopedCpuPin(ScopedCpuPin&&) = delete;
+    ScopedCpuPin& operator=(ScopedCpuPin&&) = delete;
+
+  private:
+    cpu_set_t saved_{};
+    bool restored_ = false;
+};
 constexpr double kWarpOpenSlaMs = 0.1;
 constexpr size_t kSelfTestBytes = 4ULL * 1024ULL * 1024ULL;
 constexpr size_t kSelfTestElems = kSelfTestBytes / sizeof(float);
@@ -397,9 +440,12 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
     const auto num_threads = static_cast<size_t>(options.threads);
 
     {
+        const ScopedCpuPin pin_open_core(ctx.probe_res);
         PinnedHostMemory::global().reset_peak();
         const BenchSampleWindow window(ctx);
-        for (int i = 0; i < options.warmup; ++i) {
+        const auto warmup_deadline = std::chrono::steady_clock::now() + kOpenWarmupMinDuration;
+        for (int i = 0; i < options.warmup || std::chrono::steady_clock::now() < warmup_deadline;
+             ++i) {
             auto reopened = WarpFile::open(warp_path);
             if (!reopened.ok()) {
                 throw std::runtime_error("WarpFile::open failed: " + reopened.error);
