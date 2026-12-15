@@ -3,8 +3,10 @@
 #include "warpinfer/nvml.hpp"
 #include "warpinfer/platform.hpp"
 #include "warpinfer/prober_core.hpp"
+#include "warpinfer/warp_format.hpp"
 
 #include <chrono>
+#include <compare>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -123,6 +125,39 @@ struct ProberBenchOptions {
     int iters = 50;
 };
 
+struct GemmShape {
+    uint64_t n = 0;
+    uint64_t k = 0;
+
+    [[nodiscard]] auto operator<=>(const GemmShape&) const noexcept = default;
+};
+
+enum class GemmRefPrecision : uint8_t {
+    BF16,
+    FP8,
+    MXFP8,
+    NVFP4,
+};
+
+struct GemmRefMetrics {
+    uint64_t weight_bytes = 0;
+    uint64_t scale_bytes = 0;
+    uint64_t activation_bytes = 0;
+    uint64_t output_bytes = 0;
+    uint64_t total_bytes = 0;
+    double flops = 0.0;
+    std::optional<double> mbu_pct;
+    std::optional<double> mfu_pct;
+};
+
+struct GemmRefBenchOptions {
+    std::string file_path;
+    int device_index = 0;
+    int warmup = 10;
+    int iters = 50;
+    std::vector<uint64_t> m_values;
+};
+
 struct BenchCliParseResult {
     BenchCliOptions options;
     std::string error;
@@ -134,17 +169,23 @@ struct BenchCliParseResult {
 [[nodiscard]] BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args);
 [[nodiscard]] std::string_view bench_cli_usage() noexcept;
 [[nodiscard]] std::optional<std::string> extract_meta_model_id(std::string_view meta_json);
+[[nodiscard]] std::string_view gemm_ref_precision_name(GemmRefPrecision precision) noexcept;
+[[nodiscard]] std::vector<GemmShape> extract_gemm_ref_shapes(const WarpTensorIndex& index);
+[[nodiscard]] GemmRefMetrics compute_gemm_ref_metrics(GemmRefPrecision precision, uint64_t n,
+                                                      uint64_t k, uint64_t m, double p50_ms,
+                                                      const ProberRoofline& roofline) noexcept;
 
 [[nodiscard]] std::string_view build_git_sha() noexcept;
 [[nodiscard]] std::string_view build_type_name() noexcept;
 [[nodiscard]] std::string_view detect_host_cpu_isa() noexcept;
 [[nodiscard]] double rss_peak_mib() noexcept;
 
-// Implemented in bench_gpu.cu (libwarp_bench.a).
+// Implemented in bench_gpu.cu and bench_gemm_ref.cu (libwarp_bench.a).
 [[nodiscard]] std::vector<double> measure_gpu_ms(int warmup, int iters,
                                                  const std::function<void()>& launch_fn);
 [[nodiscard]] BenchResult run_self_test(int warmup, int iters, int device_index = 0);
 [[nodiscard]] BenchResult run_io_bench(const IoBenchOptions& options);
 [[nodiscard]] BenchResult run_prober_bench(const ProberBenchOptions& options);
+[[nodiscard]] BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options);
 
 } // namespace warpinfer

@@ -1,5 +1,6 @@
 #include "warpinfer/bench.hpp"
 #include "warpinfer/hash.hpp"
+#include "warpinfer/l2_flush.hpp"
 #include "warpinfer/warp_format.hpp"
 
 #include <fcntl.h>
@@ -531,6 +532,143 @@ TEST(BenchGpuTest, IoBenchRejectsDirectIoFallbackOnTmpfs) {
                      .iters = 30,
                  }),
                  std::runtime_error);
+}
+
+std::string write_synthetic_gemm_warp(const std::filesystem::path& path, std::string_view model_id,
+                                      uint64_t n, uint64_t k) {
+    auto created = WarpWriter::create(path, WarpArchId::GEMMA4_UNIFIED);
+    if (!created.ok()) {
+        throw std::runtime_error("WarpWriter::create failed: " + created.error);
+    }
+    WarpWriter writer = std::move(*created.value);
+
+    const std::string meta_json =
+        std::string(R"({"schema_version":1,"model_id":")") + std::string(model_id) + R"("})";
+    const auto meta_span = std::as_bytes(std::span<const char>(meta_json.data(), meta_json.size()));
+    auto meta_res = writer.write_section("meta", kWarpAlign4K, meta_span);
+    if (!meta_res.ok()) {
+        throw std::runtime_error("write_section(meta) failed: " + meta_res.error);
+    }
+
+    const uint64_t dense_bytes = n * k * 2ULL;
+    WarpTensorIndex index;
+    WarpTensorDesc desc;
+    desc.name = "layer0.proj.weight";
+    desc.section = "dense";
+    desc.codec = WarpCodec::BF16;
+    desc.shape = {n, k};
+    desc.data_offset = 0ULL;
+    desc.data_size = dense_bytes;
+    index.tensors.push_back(std::move(desc));
+    const std::string index_json = serialize_tensor_index(index);
+    const auto index_span =
+        std::as_bytes(std::span<const char>(index_json.data(), index_json.size()));
+    auto idx_res = writer.write_section("tensors.index", kWarpAlign4K, index_span);
+    if (!idx_res.ok()) {
+        throw std::runtime_error("write_section(tensors.index) failed: " + idx_res.error);
+    }
+
+    write_patterned_section(writer, "dense", kWarpAlign2M, dense_bytes, 0x3CU);
+
+    auto summary = writer.finalize();
+    if (!summary.ok()) {
+        throw std::runtime_error("WarpWriter::finalize failed: " + summary.error);
+    }
+    return bytes_to_hex(std::as_bytes(std::span<const uint8_t, 32>(summary.value->header_sha256)));
+}
+
+TEST(BenchGpuTest, L2FlushAllocatesMovesAndFlushesCleanly) {
+    L2Flush empty;
+    EXPECT_FALSE(empty.valid());
+    EXPECT_EQ(empty.bytes(), 0U);
+    EXPECT_EQ(empty.flush(), cudaErrorInvalidValue);
+
+    L2Flush min_flush(0ULL);
+    EXPECT_TRUE(min_flush.valid());
+    EXPECT_EQ(min_flush.bytes(), L2Flush::kMinFlushBytes);
+    EXPECT_EQ(min_flush.flush(), cudaSuccess);
+
+    L2Flush moved(std::move(min_flush));
+    EXPECT_TRUE(moved.valid());
+    EXPECT_FALSE(min_flush.valid());
+    EXPECT_EQ(moved.flush(), cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
+TEST(BenchGpuTest, GemmRefBenchRunsAllFourPrecisionsOnSyntheticWarp) {
+    const ScopedTempFile tmp(std::filesystem::current_path() /
+                             (".test_bench_gemm_ref_" + std::to_string(::getpid()) + ".warp"));
+    const std::string expected_sha256 =
+        write_synthetic_gemm_warp(tmp.path, "synthetic:gemm-ref", 128ULL, 128ULL);
+
+    const BenchResult result = run_gemm_ref_bench(GemmRefBenchOptions{
+        .file_path = tmp.path.string(),
+        .device_index = 0,
+        .warmup = 1,
+        .iters = 30,
+        .m_values = {1ULL, 32ULL},
+    });
+
+    EXPECT_EQ(result.schema_version, 1U);
+    assert_valid_prober_roofline(result.prober_roofline);
+    ASSERT_TRUE(result.model_id.has_value());
+    EXPECT_EQ(*result.model_id, "synthetic:gemm-ref");
+    ASSERT_TRUE(result.model_sha256.has_value());
+    EXPECT_EQ(*result.model_sha256, expected_sha256);
+
+    const std::set<std::string> expected_ids{
+        "gemm_ref_bf16_n128_k128_m1",  "gemm_ref_bf16_n128_k128_m32",
+        "gemm_ref_fp8_n128_k128_m1",   "gemm_ref_fp8_n128_k128_m32",
+        "gemm_ref_mxfp8_n128_k128_m1", "gemm_ref_mxfp8_n128_k128_m32",
+        "gemm_ref_nvfp4_n128_k128_m1", "gemm_ref_nvfp4_n128_k128_m32",
+    };
+    ASSERT_EQ(result.cases.size(), expected_ids.size());
+
+    std::set<std::string> seen_ids;
+    for (const BenchCase& c : result.cases) {
+        seen_ids.insert(c.id);
+        EXPECT_EQ(c.level, "L1");
+        EXPECT_EQ(c.suite, "gemm_ref");
+        EXPECT_EQ(c.metric, "gemm_latency");
+        EXPECT_EQ(c.unit, "ms");
+        EXPECT_EQ(c.direction, "lower_is_better");
+        EXPECT_GT(c.stats.min, 0.0);
+        EXPECT_LE(c.stats.min, c.stats.p50);
+        EXPECT_LE(c.stats.p50, c.stats.p95);
+        EXPECT_LE(c.stats.p95, c.stats.p99);
+        EXPECT_GE(c.stats.iqr, 0.0);
+        ASSERT_TRUE(c.mbu_pct.has_value());
+        EXPECT_GT(*c.mbu_pct, 0.0);
+        ASSERT_TRUE(c.mfu_pct.has_value());
+        EXPECT_GT(*c.mfu_pct, 0.0);
+        EXPECT_GT(c.vram_peak_mib, 0.0);
+        EXPECT_DOUBLE_EQ(c.pinned_ram_peak_mib, 0.0);
+        EXPECT_GT(c.rss_peak_mib, 0.0);
+        ASSERT_TRUE(c.telemetry.has_value());
+    }
+    EXPECT_EQ(seen_ids, expected_ids);
+}
+
+TEST(BenchGpuTest, GemmRefBenchRejectsInvalidOptions) {
+    EXPECT_THROW((void)run_gemm_ref_bench(GemmRefBenchOptions{
+                     .file_path = "", .warmup = 1, .iters = 30, .m_values = {}}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)run_gemm_ref_bench(GemmRefBenchOptions{.file_path = "/tmp/missing.warp",
+                                                              .device_index = -1,
+                                                              .warmup = 1,
+                                                              .iters = 30,
+                                                              .m_values = {}}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)run_gemm_ref_bench(GemmRefBenchOptions{
+                     .file_path = "/tmp/missing.warp", .warmup = 0, .iters = 30, .m_values = {}}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)run_gemm_ref_bench(GemmRefBenchOptions{
+                     .file_path = "/tmp/missing.warp", .warmup = 1, .iters = 29, .m_values = {}}),
+                 std::invalid_argument);
+    EXPECT_THROW(
+        (void)run_gemm_ref_bench(GemmRefBenchOptions{
+            .file_path = "/tmp/missing.warp", .warmup = 1, .iters = 30, .m_values = {0ULL}}),
+        std::invalid_argument);
 }
 
 } // namespace

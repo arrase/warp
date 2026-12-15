@@ -291,14 +291,21 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
         }
         return {};
     }
+    if (options.suite == "gemm_ref") {
+        if (options.file_path.empty()) {
+            return "--file <path.warp> is required for --level l1 --suite gemm_ref";
+        }
+        return {};
+    }
     if (options.suite == "prober") {
         if (!options.file_path.empty()) {
             return "--file is not accepted for --level l1 --suite prober";
         }
         return {};
     }
-    return std::format("unsupported --suite '{}' for level 'l1' (expected 'io' or 'prober')",
-                       options.suite);
+    return std::format(
+        "unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', or 'gemm_ref')",
+        options.suite);
 }
 
 std::string validate_mode_options(const BenchCliOptions& options) {
@@ -311,8 +318,8 @@ std::string validate_mode_options(const BenchCliOptions& options) {
         return {};
     }
     if (!has_suite_flags) {
-        return "missing mode flag; pass --self-test or --level l1 --suite <io|prober> (see "
-               "--help)";
+        return "missing mode flag; pass --self-test or --level l1 --suite <io|prober|gemm_ref> "
+               "(see --help)";
     }
     if (options.level.empty() || options.suite.empty()) {
         return "--level and --suite must both be specified";
@@ -360,6 +367,78 @@ std::optional<std::string> extract_meta_model_id(std::string_view meta_json) {
     return model_id;
 }
 
+std::string_view gemm_ref_precision_name(GemmRefPrecision precision) noexcept {
+    constexpr std::array<std::string_view, 4> kNames{"bf16", "fp8", "mxfp8", "nvfp4"};
+    const auto idx = static_cast<size_t>(precision);
+    return idx < kNames.size() ? kNames[idx] : std::string_view{};
+}
+
+std::vector<GemmShape> extract_gemm_ref_shapes(const WarpTensorIndex& index) {
+    std::vector<GemmShape> shapes;
+    for (const WarpTensorDesc& tensor : index.tensors) {
+        if ((tensor.section != "dense" && tensor.section != "embeddings") ||
+            tensor.shape.size() != 2U || tensor.shape[0] == 0ULL || tensor.shape[1] == 0ULL) {
+            continue;
+        }
+        shapes.push_back(GemmShape{.n = tensor.shape[0], .k = tensor.shape[1]});
+    }
+    std::ranges::sort(shapes);
+    const auto dupes = std::ranges::unique(shapes);
+    shapes.erase(dupes.begin(), dupes.end());
+    return shapes;
+}
+
+GemmRefMetrics compute_gemm_ref_metrics(GemmRefPrecision precision, uint64_t n, uint64_t k,
+                                        uint64_t m, double p50_ms,
+                                        const ProberRoofline& roofline) noexcept {
+    GemmRefMetrics metrics{};
+    double ceiling_tflops = 0.0;
+
+    switch (precision) {
+    case GemmRefPrecision::BF16:
+        metrics.weight_bytes = n * k * 2ULL;
+        metrics.scale_bytes = 0ULL;
+        metrics.activation_bytes = m * k * 2ULL;
+        ceiling_tflops = roofline.bf16_tflops;
+        break;
+    case GemmRefPrecision::FP8:
+        metrics.weight_bytes = n * k;
+        metrics.scale_bytes = 2ULL * sizeof(float);
+        metrics.activation_bytes = m * k;
+        ceiling_tflops = roofline.fp8_tflops;
+        break;
+    case GemmRefPrecision::MXFP8:
+        metrics.weight_bytes = n * k;
+        metrics.scale_bytes = (n + m) * (k / 32ULL);
+        metrics.activation_bytes = m * k;
+        ceiling_tflops = roofline.fp8_tflops;
+        break;
+    case GemmRefPrecision::NVFP4:
+        metrics.weight_bytes = (n * k) / 2ULL;
+        metrics.scale_bytes = (n + m) * (k / 16ULL);
+        metrics.activation_bytes = (m * k) / 2ULL;
+        ceiling_tflops = roofline.nvfp4_tflops;
+        break;
+    }
+
+    metrics.output_bytes = m * n * 2ULL;
+    metrics.total_bytes = metrics.weight_bytes + metrics.scale_bytes + metrics.activation_bytes +
+                          metrics.output_bytes;
+    metrics.flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
+
+    if (std::isfinite(p50_ms) && p50_ms > 0.0) {
+        if (roofline.gddr7_bw_gbs > 0.0) {
+            const double achieved_gbs = static_cast<double>(metrics.total_bytes) / (p50_ms * 1e6);
+            metrics.mbu_pct = (achieved_gbs / roofline.gddr7_bw_gbs) * 100.0;
+        }
+        if (ceiling_tflops > 0.0) {
+            const double achieved_tflops = metrics.flops / (p50_ms * 1e9);
+            metrics.mfu_pct = (achieved_tflops / ceiling_tflops) * 100.0;
+        }
+    }
+    return metrics;
+}
+
 std::string_view bench_cli_usage() noexcept {
     return "Usage:\n"
            "  warp-bench --self-test [--device <id>] [--output <path>] [--warmup <N>] [--iters "
@@ -369,13 +448,15 @@ std::string_view bench_cli_usage() noexcept {
            "  warp-bench --level l1 --suite prober [--device <id>] [--output <path>] [--warmup "
            "<N>]\n"
            "             [--iters <N>]\n"
+           "  warp-bench --level l1 --suite gemm_ref --file <path.warp> [--device <id>]\n"
+           "             [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "\n"
            "Options:\n"
            "  --self-test        Run trivial CUDA self-test benchmark and emit "
            "bench_result.v1.json\n"
            "  --level <level>    Benchmark level (supported: l1)\n"
-           "  --suite <suite>    Benchmark suite (supported for l1: io, prober)\n"
-           "  --file <path>      Input .warp file path (required for --level l1 --suite io)\n"
+           "  --suite <suite>    Benchmark suite (supported for l1: io, prober, gemm_ref)\n"
+           "  --file <path>      Input .warp file path (required for l1 suites: io, gemm_ref)\n"
            "  --device <id>      CUDA device index (default: 0)\n"
            "  --io-mib <N>       Slice size in MiB for L1 io suite (default: 512; 0 = full "
            "dense + embeddings)\n"

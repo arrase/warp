@@ -28,13 +28,14 @@ REQUIRED_CASE_KEYS = (
     "direction",
     "p50",
     "p95",
+    "iqr",
     "vram_peak_mib",
     "sla_limit",
     "mbu_pct",
     "mfu_pct",
 )
 REQUIRED_STRING_CASE_KEYS = ("id", "level", "metric", "unit", "direction")
-REQUIRED_NUMERIC_CASE_KEYS = ("p50", "p95", "vram_peak_mib")
+REQUIRED_NUMERIC_CASE_KEYS = ("p50", "p95", "iqr", "vram_peak_mib")
 NULLABLE_NUMERIC_CASE_KEYS = ("sla_limit", "mbu_pct", "mfu_pct")
 
 TABLE_HEADERS = [
@@ -244,12 +245,19 @@ def check_performance(base: dict[str, Any], cur: dict[str, Any]) -> tuple[str, l
     improvement_pct = -regression * 100.0
     delta_str = f"{format_signed_pct(improvement_pct)} ({stat_key})"
 
-    if regression > max_regression:
+    noise = (base["iqr"] + cur["iqr"]) / (2.0 * base_val) if base_val > 0.0 else 0.0
+    effective_limit = max(max_regression, noise)
+    if regression > effective_limit:
+        limit_detail = (
+            f"limit -{effective_limit * 100.0:.1f}% (noise floor {noise * 100.0:.1f}%)"
+            if noise > max_regression
+            else f"limit -{effective_limit * 100.0:.1f}%"
+        )
         return delta_str, [
             (
                 f"{case_id}: {level} performance regression on {stat_key} "
                 f"({format_value(base_val)} -> {format_value(cur_val)} {cur['unit']}, "
-                f"{format_signed_pct(improvement_pct)}, limit -{max_regression * 100.0:.0f}%)"
+                f"{format_signed_pct(improvement_pct)}, {limit_detail})"
             )
         ]
     return delta_str, []

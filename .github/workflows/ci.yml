@@ -48,7 +48,7 @@ jobs:
           uv sync --frozen
           uv run ruff check .
           uv run ruff format --check .
-          uv run mypy bench_diff.py tests
+          uv run mypy bench_diff.py bench_suite.py tests
 
       - name: Python checks (tools/golden)
         working-directory: tools/golden
@@ -139,8 +139,8 @@ jobs:
             build/test_prober_gpu \
             build/test_pinned_stress_gpu; do
             ldd_out="$(ldd "${bin}")"
-            if grep -q 'libcuda' <<<"${ldd_out}"; then
-              echo "error: ${bin} must not dynamically link libcuda.so.1 or libcudart.so" >&2
+            if grep -qE 'libcuda|libcublasLt' <<<"${ldd_out}"; then
+              echo "error: ${bin} must not dynamically link libcuda.so.1, libcudart.so, or libcublasLt" >&2
               echo "${ldd_out}" >&2
               exit 1
             fi
@@ -157,8 +157,8 @@ jobs:
             build/test_prober_core \
             build/test_c99_abi; do
             ldd_out="$(ldd "${bin}")"
-            if grep -q 'libcuda' <<<"${ldd_out}"; then
-              echo "error: ${bin} must not link libcuda or libcudart" >&2
+            if grep -qE 'libcuda|libcublasLt' <<<"${ldd_out}"; then
+              echo "error: ${bin} must not link libcuda, libcudart, or libcublasLt" >&2
               echo "${ldd_out}" >&2
               exit 1
             fi
@@ -207,7 +207,7 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-asan --target \
-            warp-convert warp-verify fake_nvml \
+            warp-convert warp-verify fake_nvml fake_cublaslt \
             test_cpu_isa test_check_cu_includes test_warp_format \
             test_warp_convert_verify test_golden test_bench \
             test_prober_core test_c99_abi

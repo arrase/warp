@@ -1,0 +1,470 @@
+"""Tests for tools/bench/bench_suite.py."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import bench_suite
+from bench_suite import (
+    WARP_FILE_HEADER_STRUCT,
+    WARP_MAGIC,
+    WARP_SECTION_ENTRY_STRUCT,
+    WARP_VERSION,
+    ProbeEnvironment,
+    main,
+    probe_environment,
+    read_warp_model_id,
+    reference_matches,
+)
+
+
+def write_fake_warp(path: Path, meta_payload: bytes | None, *, section_name: str = "meta") -> Path:
+    sections: list[tuple[str, bytes]] = []
+    if meta_payload is not None:
+        sections.append((section_name, meta_payload))
+
+    data_offset = 65536
+    entries = bytearray()
+    payloads = bytearray()
+    for name, payload in sections:
+        name_bytes = name.encode("utf-8").ljust(48, b"\x00")[:48]
+        entries.extend(
+            WARP_SECTION_ENTRY_STRUCT.pack(
+                name_bytes,
+                data_offset + len(payloads),
+                len(payload),
+                len(payload),
+                4096,
+                0,
+                b"\x00" * 32,
+                b"\x00" * 16,
+            )
+        )
+        payloads.extend(payload)
+
+    file_size = data_offset + len(payloads)
+    header = WARP_FILE_HEADER_STRUCT.pack(
+        WARP_MAGIC,
+        WARP_VERSION,
+        1,
+        0,
+        len(sections),
+        0,
+        file_size,
+        b"\x00" * 32,
+        b"\x00" * 56,
+    )
+    padding = b"\x00" * (data_offset - len(header) - len(entries))
+    path.write_bytes(header + bytes(entries) + padding + bytes(payloads))
+    return path
+
+
+def make_bench_doc(
+    *,
+    gpu_slug: str = "rtx5060ti_16g",
+    cuda_version: str = "13.1",
+    driver_version: str = "595.112.07",
+    model_id: str | None = "gemma4:12b-it-qat",
+    throttled: bool = False,
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "git_sha": "abc1234",
+        "build_type": "Release",
+        "cuda_version": cuda_version,
+        "driver_version": driver_version,
+        "gpu_name": "NVIDIA GeForce RTX 5060 Ti",
+        "gpu_slug": gpu_slug,
+        "sm_count": 36,
+        "vram_usable_mib": 15200.0,
+        "cpu_model": "Test CPU",
+        "cpu_isa": "AVX2",
+        "prober_roofline": None,
+        "throttled": throttled,
+        "clocks_event_reasons": 0x20 if throttled else 0,
+        "model_id": model_id,
+        "model_sha256": None,
+        "cases": [],
+    }
+
+
+def make_probe_stdout(
+    *,
+    gpu_slug: str = "rtx5060ti_16g",
+    cuda_version: str = "13.1",
+    driver_version: str = "595.112.07",
+) -> str:
+    return json.dumps(
+        {
+            "gpu_slug": gpu_slug,
+            "cuda_version": cuda_version,
+            "driver_version": driver_version,
+        }
+    )
+
+
+def test_read_warp_model_id_valid_and_edge_cases(tmp_path: Path) -> None:
+    good = write_fake_warp(tmp_path / "good.warp", b'{"schema_version":1,"model_id":"gemma4:12b-it-qat"}')
+    assert read_warp_model_id(good) == "gemma4:12b-it-qat"
+
+    no_meta = write_fake_warp(tmp_path / "no_meta.warp", None)
+    assert read_warp_model_id(no_meta) is None
+
+    empty_id = write_fake_warp(tmp_path / "empty.warp", b'{"model_id":""}')
+    assert read_warp_model_id(empty_id) is None
+
+    non_dict = write_fake_warp(tmp_path / "list.warp", b"[]")
+    assert read_warp_model_id(non_dict) is None
+
+    truncated = tmp_path / "trunc.warp"
+    truncated.write_bytes(b"WARP")
+    with pytest.raises(ValueError, match=r"truncated \.warp header"):
+        read_warp_model_id(truncated)
+
+    bad_magic = tmp_path / "bad_magic.warp"
+    bad_magic.write_bytes(b"X" * WARP_FILE_HEADER_STRUCT.size)
+    with pytest.raises(ValueError, match=r"invalid \.warp v1 header"):
+        read_warp_model_id(bad_magic)
+
+    trunc_table = tmp_path / "trunc_table.warp"
+    trunc_table.write_bytes(
+        WARP_FILE_HEADER_STRUCT.pack(WARP_MAGIC, WARP_VERSION, 1, 0, 2, 0, 65536, b"\x00" * 32, b"\x00" * 56)
+    )
+    with pytest.raises(ValueError, match=r"truncated \.warp section table"):
+        read_warp_model_id(trunc_table)
+
+    trunc_meta = tmp_path / "trunc_meta.warp"
+    header = WARP_FILE_HEADER_STRUCT.pack(WARP_MAGIC, WARP_VERSION, 1, 0, 1, 0, 65536, b"\x00" * 32, b"\x00" * 56)
+    entry = WARP_SECTION_ENTRY_STRUCT.pack(
+        b"meta".ljust(48, b"\x00"), 65536, 64, 64, 4096, 0, b"\x00" * 32, b"\x00" * 16
+    )
+    trunc_meta.write_bytes(header + entry)
+    with pytest.raises(ValueError, match="truncated meta section"):
+        read_warp_model_id(trunc_meta)
+
+
+def test_probe_environment_parses_and_validates(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def fake_ok(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert cmd[-2:] == ["--skip-benchmarks", "--json"]
+        return subprocess.CompletedProcess(cmd, 0, stdout=make_probe_stdout(), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_ok)
+    env = probe_environment(tmp_path)
+    assert env == ProbeEnvironment("rtx5060ti_16g", "13.1", "595.112.07")
+
+    def fake_fail(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no GPU")
+
+    monkeypatch.setattr(subprocess, "run", fake_fail)
+    with pytest.raises(RuntimeError, match="warp-probe failed: no GPU"):
+        probe_environment(tmp_path)
+
+    def fake_non_obj(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_non_obj)
+    with pytest.raises(ValueError, match="must be an object"):
+        probe_environment(tmp_path)
+
+    def fake_missing_key(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"gpu_slug":"rtx5060ti_16g"}', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_missing_key)
+    with pytest.raises(ValueError, match="missing non-empty 'cuda_version'"):
+        probe_environment(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, True),
+        ({"gpu_slug": "rtx5090_32g"}, False),
+        ({"cuda_version": "13.2"}, False),
+        ({"driver_version": "596.00"}, False),
+        ({"model_id": "other:model"}, False),
+    ],
+)
+def test_reference_matches_all_four_keys(
+    tmp_path: Path,
+    overrides: dict[str, Any],
+    expected: bool,
+) -> None:
+    env = ProbeEnvironment("rtx5060ti_16g", "13.1", "595.112.07")
+    ref_path = tmp_path / "l1_gemm_ref.json"
+    ref_path.write_text(json.dumps(make_bench_doc(**overrides)), encoding="utf-8")
+
+    assert reference_matches(ref_path, env, "gemma4:12b-it-qat") is expected
+    assert reference_matches(ref_path, env, None) is False
+    assert reference_matches(tmp_path / "missing.json", env, "gemma4:12b-it-qat") is False
+
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{bad", encoding="utf-8")
+    assert reference_matches(corrupt, env, "gemma4:12b-it-qat") is False
+
+
+def _make_fake_subprocess(
+    *,
+    throttled_suites: set[str] | None = None,
+    diff_fail_suites: set[str] | None = None,
+    bench_fail_suite: str | None = None,
+    recorded_cmds: list[list[str]],
+    env_doc: dict[str, str] | None = None,
+) -> Any:
+    throttled = throttled_suites or set()
+    diff_fail = diff_fail_suites or set()
+    probe_fields = env_doc or {
+        "gpu_slug": "rtx5060ti_16g",
+        "cuda_version": "13.1",
+        "driver_version": "595.112.07",
+    }
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(cmd)
+        exe = Path(cmd[0]).name
+        if exe == "warp-probe":
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(probe_fields), stderr="")
+        if exe == "warp-bench":
+            suite = cmd[cmd.index("--suite") + 1]
+            if suite == bench_fail_suite:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"{suite} boom")
+            out_path = Path(cmd[cmd.index("--output") + 1])
+            doc = make_bench_doc(
+                gpu_slug=probe_fields["gpu_slug"],
+                cuda_version=probe_fields["cuda_version"],
+                driver_version=probe_fields["driver_version"],
+                model_id="gemma4:12b-it-qat" if suite != "prober" else None,
+                throttled=suite in throttled,
+            )
+            out_path.write_text(json.dumps(doc), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if len(cmd) >= 2 and Path(cmd[1]).name == "bench_diff.py":
+            baseline_name = Path(cmd[-2]).name
+            suite = baseline_name.removeprefix("l1_").removesuffix(".json")
+            if suite in diff_fail:
+                return subprocess.CompletedProcess(cmd, 1, stdout="Result: FAIL\n", stderr="diff err\n")
+            return subprocess.CompletedProcess(cmd, 0, stdout="Result: PASS\n", stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    return fake_run
+
+
+def test_check_skips_matching_gemm_ref_and_checks_baselines(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    benchmarks_dir = tmp_path / "benchmarks"
+    baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
+    reference_dir = benchmarks_dir / "reference" / "rtx5060ti_16g"
+    baselines_dir.mkdir(parents=True)
+    reference_dir.mkdir(parents=True)
+    (baselines_dir / "l1_prober.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
+    (reference_dir / "l1_gemm_ref.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
+    warp_file = write_fake_warp(tmp_path / "model.warp", b'{"model_id":"gemma4:12b-it-qat"}')
+
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded))
+
+    rc = main(
+        [
+            "check",
+            "--warp-file",
+            str(warp_file),
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "SKIP l1_gemm_ref" in out
+    bench_suites_run = [cmd[cmd.index("--suite") + 1] for cmd in recorded if Path(cmd[0]).name == "warp-bench"]
+    assert bench_suites_run == ["prober", "io"]
+
+
+def test_check_reruns_gemm_ref_when_driver_changes_and_warns_if_throttled(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    benchmarks_dir = tmp_path / "benchmarks"
+    baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
+    reference_dir = benchmarks_dir / "reference" / "rtx5060ti_16g"
+    baselines_dir.mkdir(parents=True)
+    reference_dir.mkdir(parents=True)
+    (baselines_dir / "l1_prober.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
+    (reference_dir / "l1_gemm_ref.json").write_text(
+        json.dumps(make_bench_doc(driver_version="590.00")), encoding="utf-8"
+    )
+    warp_file = write_fake_warp(tmp_path / "model.warp", b'{"model_id":"gemma4:12b-it-qat"}')
+
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        _make_fake_subprocess(throttled_suites={"gemm_ref"}, recorded_cmds=recorded),
+    )
+
+    rc = main(
+        [
+            "check",
+            "--warp-file",
+            str(warp_file),
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "RUN l1_gemm_ref" in captured.out
+    assert "bench_suite.py update" in captured.out
+    assert "WARNING: l1_gemm_ref run was throttled" in captured.err
+    bench_suites_run = [cmd[cmd.index("--suite") + 1] for cmd in recorded if Path(cmd[0]).name == "warp-bench"]
+    assert bench_suites_run == ["prober", "io", "gemm_ref"]
+
+
+def test_check_fails_on_missing_baseline_or_diff_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    benchmarks_dir = tmp_path / "benchmarks"
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded))
+
+    rc_missing = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
+    assert rc_missing == 1
+    assert "missing baseline" in capsys.readouterr().err
+
+    baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
+    baselines_dir.mkdir(parents=True)
+    (baselines_dir / "l1_prober.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        _make_fake_subprocess(diff_fail_suites={"prober"}, recorded_cmds=recorded),
+    )
+    rc_diff = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
+    captured = capsys.readouterr()
+    assert rc_diff == 1
+    assert "Result: FAIL" in captured.out
+    assert "diff err" in captured.err
+
+
+def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    benchmarks_dir = tmp_path / "benchmarks"
+    warp_file = write_fake_warp(tmp_path / "model.warp", b'{"model_id":"gemma4:12b-it-qat"}')
+
+    recorded_first: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_first))
+    rc1 = main(
+        [
+            "update",
+            "--warp-file",
+            str(warp_file),
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc1 == 0
+    assert (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_prober.json").is_file()
+    assert (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_io.json").is_file()
+    assert (benchmarks_dir / "reference" / "rtx5060ti_16g" / "l1_gemm_ref.json").is_file()
+    assert [cmd[cmd.index("--suite") + 1] for cmd in recorded_first if Path(cmd[0]).name == "warp-bench"] == [
+        "prober",
+        "io",
+        "gemm_ref",
+    ]
+
+    recorded_second: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_second))
+    rc2 = main(
+        [
+            "update",
+            "--warp-file",
+            str(warp_file),
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc2 == 0
+    assert "SKIP l1_gemm_ref" in capsys.readouterr().out
+    assert [cmd[cmd.index("--suite") + 1] for cmd in recorded_second if Path(cmd[0]).name == "warp-bench"] == [
+        "prober",
+        "io",
+    ]
+
+
+@pytest.mark.parametrize("throttled_suite", ["prober", "io", "gemm_ref"])
+def test_update_refuses_to_write_any_json_when_throttled(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    throttled_suite: str,
+) -> None:
+    benchmarks_dir = tmp_path / "benchmarks"
+    warp_file = write_fake_warp(tmp_path / "model.warp", b'{"model_id":"gemma4:12b-it-qat"}')
+
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        _make_fake_subprocess(throttled_suites={throttled_suite}, recorded_cmds=recorded),
+    )
+
+    rc = main(
+        [
+            "update",
+            "--warp-file",
+            str(warp_file),
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+
+    assert rc == 1
+    assert "refusing to update benchmarks" in capsys.readouterr().err
+    assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_prober.json").exists()
+    assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_io.json").exists()
+    assert not (benchmarks_dir / "reference" / "rtx5060ti_16g" / "l1_gemm_ref.json").exists()
+
+
+def test_main_handles_warp_bench_error_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        _make_fake_subprocess(bench_fail_suite="prober", recorded_cmds=recorded),
+    )
+
+    rc = main(["update", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(tmp_path / "benchmarks")])
+    assert rc == 1
+    assert "warp-bench (prober) failed: prober boom" in capsys.readouterr().err
+    assert bench_suite.BENCH_DIFF_SCRIPT.name == "bench_diff.py"
