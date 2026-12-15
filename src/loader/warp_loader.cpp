@@ -976,8 +976,9 @@ void run_post_read_reader(PostReadPipelineState& state) noexcept {
                 break;
             }
             const uint64_t rel = chunk_idx * kPostReadChunkBytes;
-            const uint64_t len = std::min<uint64_t>(kPostReadChunkBytes, state.cfg.read_len - rel);
-            if (!read_post_read_chunk(state, buffered_read_fd, rel, len, local_direct,
+            if (const uint64_t len =
+                    std::min<uint64_t>(kPostReadChunkBytes, state.cfg.read_len - rel);
+                !read_post_read_chunk(state, buffered_read_fd, rel, len, local_direct,
                                       local_fallback)) {
                 return;
             }
