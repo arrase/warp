@@ -28,6 +28,10 @@ Follow KISS and YAGNI strictly: implement only what the active sprint specifies 
 
 Do **not** pull third-party libraries where the specification explicitly forbids them.
 
+### cuBLASLt Reference Gate for Custom GEMM Kernels
+
+No custom GEMM kernel is merged unless it beats, in `warp-bench`, the `cuBLASLt` reference for the same shape and precision (`benchmarks/reference/<gpu_slug>/l1_gemm_ref.json`), or it provides a fusion `cuBLASLt` cannot express, documented with measurements in the PR.
+
 ---
 
 ## 4. Static Analysis Gate (SonarQube & CodeQL)

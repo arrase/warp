@@ -28,13 +28,14 @@ REQUIRED_CASE_KEYS = (
     "direction",
     "p50",
     "p95",
+    "iqr",
     "vram_peak_mib",
     "sla_limit",
     "mbu_pct",
     "mfu_pct",
 )
 REQUIRED_STRING_CASE_KEYS = ("id", "level", "metric", "unit", "direction")
-REQUIRED_NUMERIC_CASE_KEYS = ("p50", "p95", "vram_peak_mib")
+REQUIRED_NUMERIC_CASE_KEYS = ("p50", "p95", "iqr", "vram_peak_mib")
 NULLABLE_NUMERIC_CASE_KEYS = ("sla_limit", "mbu_pct", "mfu_pct")
 
 TABLE_HEADERS = [
@@ -93,6 +94,11 @@ def _validate_case_structure(label: str, idx: int, case: object) -> list[str]:
         f"{label} cases[{idx}] ({case_id!r}): '{key}' must be a finite number"
         for key in REQUIRED_NUMERIC_CASE_KEYS
         if not is_finite_number(case[key])
+    )
+    errors.extend(
+        f"{label} cases[{idx}] ({case_id!r}): '{key}' must be >= 0"
+        for key in ("iqr", "vram_peak_mib")
+        if is_finite_number(case[key]) and case[key] < 0
     )
     errors.extend(
         f"{label} cases[{idx}] ({case_id!r}): '{key}' must be null or a finite number"
@@ -215,6 +221,35 @@ def check_vram(case_id: str, base_vram: float, cur_vram: float) -> list[str]:
     return []
 
 
+def _compute_regression(base_val: float, cur_val: float, direction: str) -> float:
+    if base_val > 0.0:
+        return (base_val - cur_val) / base_val if direction == "higher_is_better" else (cur_val - base_val) / base_val
+    is_worse = (direction == "lower_is_better" and cur_val > base_val) or (
+        direction == "higher_is_better" and cur_val < base_val
+    )
+    return math.inf if is_worse else 0.0
+
+
+def _compute_noise_floor(base: dict[str, Any], cur: dict[str, Any], base_val: float) -> float:
+    if base_val <= 0.0:
+        return 0.0
+    return 0.5 * ((float(base["iqr"]) / base_val) + (float(cur["iqr"]) / base_val))
+
+
+def _is_regression_violation(
+    regression: float,
+    noise: float,
+    effective_limit: float,
+    *,
+    throughput_collapsed: bool,
+) -> bool:
+    if throughput_collapsed or not math.isfinite(noise):
+        return True
+    if math.isinf(regression):
+        return regression > 0.0
+    return regression > effective_limit
+
+
 def check_performance(base: dict[str, Any], cur: dict[str, Any]) -> tuple[str, list[str]]:
     case_id = cur["id"]
     level = cur["level"]
@@ -229,27 +264,26 @@ def check_performance(base: dict[str, Any], cur: dict[str, Any]) -> tuple[str, l
 
     base_val = base[stat_key]
     cur_val = cur[stat_key]
-    if base_val > 0.0:
-        regression = (
-            (base_val - cur_val) / base_val if direction == "higher_is_better" else (cur_val - base_val) / base_val
-        )
-    elif (direction == "lower_is_better" and cur_val > base_val) or (
-        direction == "higher_is_better" and cur_val < base_val
-    ):
-        regression = math.inf
-    else:
-        regression = 0.0
+    regression = _compute_regression(base_val, cur_val, direction)
 
     # Positive delta always represents an improvement; negative represents a regression.
     improvement_pct = -regression * 100.0
     delta_str = f"{format_signed_pct(improvement_pct)} ({stat_key})"
 
-    if regression > max_regression:
+    noise = _compute_noise_floor(base, cur, base_val)
+    effective_limit = max(max_regression, noise) if math.isfinite(noise) else max_regression
+    throughput_collapsed = direction == "higher_is_better" and base_val > 0.0 and cur_val <= 0.0
+    if _is_regression_violation(regression, noise, effective_limit, throughput_collapsed=throughput_collapsed):
+        limit_detail = (
+            f"limit -{effective_limit * 100.0:.1f}% (noise floor {noise * 100.0:.1f}%)"
+            if math.isfinite(noise) and noise > max_regression
+            else f"limit -{effective_limit * 100.0:.1f}%"
+        )
         return delta_str, [
             (
                 f"{case_id}: {level} performance regression on {stat_key} "
                 f"({format_value(base_val)} -> {format_value(cur_val)} {cur['unit']}, "
-                f"{format_signed_pct(improvement_pct)}, limit -{max_regression * 100.0:.0f}%)"
+                f"{format_signed_pct(improvement_pct)}, {limit_detail})"
             )
         ]
     return delta_str, []

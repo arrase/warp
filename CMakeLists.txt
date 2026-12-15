@@ -54,6 +54,20 @@ target_link_libraries(warp_platform PRIVATE
   ${CMAKE_DL_LIBS}
 )
 
+add_library(warp_cublaslt STATIC
+  src/platform/cublaslt.cpp
+)
+target_include_directories(warp_cublaslt PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_include_directories(warp_cublaslt SYSTEM PUBLIC
+  ${CUDAToolkit_INCLUDE_DIRS}
+)
+target_link_libraries(warp_cublaslt
+  PUBLIC warp_platform
+  PRIVATE ${CMAKE_DL_LIBS}
+)
+
 add_library(warp_prober_core STATIC
   src/prober/host_memory.cpp
   src/prober/cpu_topology.cpp
@@ -103,8 +117,9 @@ target_link_libraries(warp_format PRIVATE
 add_library(warp_loader STATIC
   src/loader/warp_loader.cpp
 )
-target_include_directories(warp_loader PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+target_include_directories(warp_loader
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/format"
 )
 target_link_libraries(warp_loader
   PUBLIC warp_format warp_prober
@@ -132,7 +147,7 @@ target_include_directories(warp_bench_core
   PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 target_link_libraries(warp_bench_core
-  PUBLIC warp_platform warp_prober_core
+  PUBLIC warp_platform warp_prober_core warp_format
   PRIVATE nlohmann_json::nlohmann_json
 )
 target_compile_definitions(warp_bench_core PRIVATE
@@ -141,6 +156,8 @@ target_compile_definitions(warp_bench_core PRIVATE
 
 add_library(warp_bench STATIC
   src/bench/bench_gpu.cu
+  src/bench/bench_gemm_ref.cu
+  src/bench/l2_flush.cu
 )
 set_target_properties(warp_bench PROPERTIES
   CUDA_RUNTIME_LIBRARY Static
@@ -148,7 +165,7 @@ set_target_properties(warp_bench PROPERTIES
 )
 target_link_libraries(warp_bench
   PUBLIC warp_bench_core
-  PRIVATE warp_loader CUDA::cudart_static
+  PRIVATE warp_loader warp_cublaslt CUDA::cudart_static
 )
 
 # Executables
@@ -244,12 +261,6 @@ warpinfer_add_cpu_test(
   DEFS WARPINFER_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 
-warpinfer_add_cpu_test(
-  NAME test_bench
-  SOURCES tests/cpu/test_bench.cpp
-  LIBS warp_bench_core nlohmann_json::nlohmann_json
-)
-
 add_library(fake_nvml SHARED
   tests/cpu/fake_nvml.c
 )
@@ -265,6 +276,35 @@ target_compile_options(fake_nvml PRIVATE
   -Werror
   -Wpedantic
 )
+
+add_library(fake_cublaslt SHARED
+  tests/cpu/fake_cublaslt.c
+)
+set_target_properties(fake_cublaslt PROPERTIES
+  C_STANDARD 99
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+)
+target_include_directories(fake_cublaslt SYSTEM PRIVATE
+  ${CUDAToolkit_INCLUDE_DIRS}
+)
+target_compile_options(fake_cublaslt PRIVATE
+  -march=x86-64
+  -Wall
+  -Wextra
+  -Werror
+  -Wpedantic
+)
+
+warpinfer_add_cpu_test(
+  NAME test_bench
+  SOURCES tests/cpu/test_bench.cpp
+  LIBS warp_bench_core warp_cublaslt nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS}
+  DEFS
+    WARPINFER_FAKE_CUBLASLT_PATH="$<TARGET_FILE:fake_cublaslt>"
+    WARPINFER_FAKE_NVML_PATH="$<TARGET_FILE:fake_nvml>"
+)
+add_dependencies(test_bench fake_cublaslt fake_nvml)
 
 warpinfer_add_cpu_test(
   NAME test_prober_core

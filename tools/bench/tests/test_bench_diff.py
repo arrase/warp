@@ -363,6 +363,7 @@ def test_sla_falls_back_to_baseline_and_checks_new_cases() -> None:
                 direction="lower_is_better",
                 p50=1.5,
                 p95=1.9,
+                iqr=0.05,
                 sla_limit=2.0,
             )
         ]
@@ -376,6 +377,7 @@ def test_sla_falls_back_to_baseline_and_checks_new_cases() -> None:
                 direction="lower_is_better",
                 p50=1.5,
                 p95=2.05,
+                iqr=0.05,
                 sla_limit=None,
             ),
             make_case(
@@ -554,7 +556,7 @@ def test_missing_required_root_key_fails_cleanly(
     assert "Traceback" not in nonstrict_proc.stderr
 
 
-@pytest.mark.parametrize("missing_key", ["p50", "p95", "vram_peak_mib", "direction"])
+@pytest.mark.parametrize("missing_key", ["p50", "p95", "iqr", "vram_peak_mib", "direction"])
 def test_missing_required_case_key_fails_cleanly(
     tmp_path: Path,
     missing_key: str,
@@ -684,3 +686,101 @@ def test_higher_is_better_non_positive_baseline_regression(
     assert bool(violations) is should_fail
     if should_fail:
         assert "-inf% (p50)" in report
+
+
+def test_noise_aware_gate_absorbs_high_noise_small_regression() -> None:
+    # Combined relative IQR = (8.0 + 8.0) / (2 * 100.0) = 8%, absorbing a 5% L1 regression.
+    base = make_result([make_case(level="L1", direction="higher_is_better", p50=100.0, iqr=8.0)])
+    cur = make_result([make_case(level="L1", direction="higher_is_better", p50=95.0, iqr=8.0)])
+
+    _, violations = compare_runs(base, cur)
+
+    assert not violations
+
+
+def test_noise_aware_gate_fails_low_noise_and_reports_noise_floor() -> None:
+    # Low noise (1% IQR) with 4% L1 regression fails against the 3.0% base limit.
+    base_low = make_result([make_case(level="L1", direction="higher_is_better", p50=100.0, iqr=1.0)])
+    cur_low = make_result([make_case(level="L1", direction="higher_is_better", p50=96.0, iqr=1.0)])
+    _, low_violations = compare_runs(base_low, cur_low)
+    assert len(low_violations) == 1
+    assert "limit -3.0%" in low_violations[0]
+    assert "noise floor" not in low_violations[0]
+
+    # High noise (8% IQR) with 10% L1 regression still fails and reports the 8.0% noise floor.
+    base_high = make_result([make_case(level="L1", direction="higher_is_better", p50=100.0, iqr=8.0)])
+    cur_high = make_result([make_case(level="L1", direction="higher_is_better", p50=90.0, iqr=8.0)])
+    _, high_violations = compare_runs(base_high, cur_high)
+    assert len(high_violations) == 1
+    assert "limit -8.0% (noise floor 8.0%)" in high_violations[0]
+
+
+def test_noise_aware_gate_leaves_sla_and_vram_unchanged() -> None:
+    base = make_result(
+        [
+            make_case(
+                level="L1",
+                unit="ms",
+                direction="lower_is_better",
+                p50=10.0,
+                p95=15.0,
+                iqr=5.0,
+                vram_peak_mib=400.0,
+                sla_limit=20.0,
+            )
+        ]
+    )
+    cur = make_result(
+        [
+            make_case(
+                level="L1",
+                unit="ms",
+                direction="lower_is_better",
+                p50=12.0,
+                p95=25.0,
+                iqr=5.0,
+                vram_peak_mib=420.0,
+                sla_limit=20.0,
+            )
+        ]
+    )
+
+    _, violations = compare_runs(base, cur)
+
+    assert len(violations) == 2
+    assert any("SLA violated" in v for v in violations)
+    assert any("vram_peak_mib regression" in v for v in violations)
+
+
+@pytest.mark.parametrize(("field", "bad_val"), [("iqr", -0.1), ("vram_peak_mib", -1.0)])
+def test_negative_iqr_or_vram_fails_structurally(field: str, bad_val: float) -> None:
+    base = make_result([make_case()])
+    cur_case = make_case()
+    cur_case[field] = bad_val
+    cur = make_result([cur_case])
+
+    _, violations = compare_runs(base, cur)
+
+    assert any(f"'{field}' must be >= 0" in v for v in violations)
+
+
+def test_overflowing_noise_and_infinite_regression_cannot_waive_failure() -> None:
+    base = make_result([make_case(level="L1", unit="ms", direction="lower_is_better", p50=1e-309, iqr=1e308)])
+    cur = make_result([make_case(level="L1", unit="ms", direction="lower_is_better", p50=1.0, iqr=1e308)])
+
+    report, violations = compare_runs(base, cur)
+
+    assert len(violations) == 1
+    assert "performance regression" in violations[0]
+    assert "-inf% (p50)" in report
+
+
+@pytest.mark.parametrize("cur_p50", [0.0, -5.0])
+def test_total_throughput_collapse_cannot_be_waived_by_noise(cur_p50: float) -> None:
+    base = make_result([make_case(level="L1", direction="higher_is_better", p50=100.0, iqr=1.0)])
+    cur = make_result([make_case(level="L1", direction="higher_is_better", p50=cur_p50, iqr=250.0)])
+
+    _, violations = compare_runs(base, cur)
+
+    assert len(violations) == 1
+    assert "performance regression" in violations[0]

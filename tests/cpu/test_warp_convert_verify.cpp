@@ -75,8 +75,8 @@ SyntheticTensor make_qat_bf16_tensor(std::string name, uint64_t n, uint64_t k, u
             }
             const float raw_scale =
                 0.03125F * static_cast<float>(1U + ((seed + r + (kb * 3U)) % 7U));
-            const uint16_t d_bits = f32_to_bf16(raw_scale);
-            const float d = bf16_to_f32(d_bits);
+            const uint16_t d_bits = f32_to_f16(raw_scale);
+            const float d = f16_to_f32(d_bits);
 
             for (uint64_t j = 0; j < kWarpInt4GroupSize; ++j) {
                 int q = static_cast<int>((seed + (r * 7U) + (kb * 11U) + (j * 5U)) % 16U) - 8;
@@ -638,6 +638,10 @@ TEST(WarpConvertVerifyTest, SingleFileAndShardedRoundtripBitExactParity) {
                 continue;
             }
 
+            EXPECT_EQ(desc.scales_dtype, kWarpInt4ScalesDtype) << desc.name;
+            EXPECT_EQ(desc.scale_layout, kWarpInt4ScaleLayout) << desc.name;
+            EXPECT_EQ(desc.codes_layout, kWarpInt4CodesLayout) << desc.name;
+
             const auto codes_span = std::span<const uint8_t>(
                 reinterpret_cast<const uint8_t*>(sec_bytes.data() + desc.data_offset),
                 static_cast<size_t>(desc.data_size));
@@ -882,9 +886,9 @@ TEST(WarpVerifyNegativeTest, RejectsHeaderPayloadPaddingOrderGgufTruncationAndBa
         doc["tensors"][2]["scales_size"] = doc["tensors"][2]["scales_size"].get<uint64_t>() + 256U;
     });
 
-    // 10i. scales_dtype != "BF16".
-    run_bad_index_case("bad_scales_dtype", "scales_dtype must be 'BF16'",
-                       [](nlohmann::json& doc) { doc["tensors"][2]["scales_dtype"] = "F16"; });
+    // 10i. scales_dtype != "F16" (legacy "BF16" must be rejected).
+    run_bad_index_case("bad_scales_dtype", "scales_dtype must be 'F16'",
+                       [](nlohmann::json& doc) { doc["tensors"][2]["scales_dtype"] = "BF16"; });
 
     // 10j. group_size != 32.
     run_bad_index_case("bad_group_size", "group_size must be 32",
@@ -897,6 +901,24 @@ TEST(WarpVerifyNegativeTest, RejectsHeaderPayloadPaddingOrderGgufTruncationAndBa
     // 10l. data_offset + data_size > section.size.
     run_bad_index_case("data_exceeds_section", "exceeds section bounds",
                        [](nlohmann::json& doc) { doc["tensors"][0]["data_offset"] = 256U; });
+
+    // 10m. Missing codes_layout on INT4_SYM_G32 tensor -> rejected.
+    run_bad_index_case("missing_codes_layout", "codes_layout",
+                       [](nlohmann::json& doc) { doc["tensors"][2].erase("codes_layout"); });
+
+    // 10n. Unknown codes_layout on INT4_SYM_G32 tensor -> rejected.
+    run_bad_index_case("unknown_codes_layout", "codes_layout must be 'row_k_lo_hi'",
+                       [](nlohmann::json& doc) { doc["tensors"][2]["codes_layout"] = "marlin"; });
+
+    // 10o. Removed arch_id == 5 in header -> rejected by both WarpFile::open and verify_warp_file.
+    {
+        const auto p = tmp.path / "bad_arch_id_5.warp";
+        std::filesystem::copy_file(base_warp, p);
+        patch_header_and_resign(p, [](WarpHeaderBlock& blk) { blk.file_header.arch_id = 5U; });
+        EXPECT_FALSE(WarpFile::open(p).ok());
+        EXPECT_FALSE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        EXPECT_FALSE(verify_warp_file(p, VerifyOptions{.quick = false}).valid);
+    }
 
     // 11. Corrupted meta section cases (arch, model_id, footprint consistency).
     auto base_meta_text = wf_base.value->read_section_text("meta");
@@ -936,7 +958,7 @@ TEST(WarpVerifyNegativeTest, RejectsHeaderPayloadPaddingOrderGgufTruncationAndBa
 
     run_bad_meta_case(
         "arch_mismatch", "meta section arch does not match",
-        [](nlohmann::json& doc) { doc["arch"] = "gemma4_moe"; }, true);
+        [](nlohmann::json& doc) { doc["arch"] = "gemma4"; }, true);
     run_bad_meta_case(
         "empty_model_id", "meta section model_id",
         [](nlohmann::json& doc) { doc["model_id"] = ""; }, true);
@@ -1227,15 +1249,59 @@ TEST(WarpConvertNegativeTest, RejectsInvalidCheckpoints) {
     ScopedTempDir tmp(std::filesystem::current_path());
     const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
 
-    // Unsupported model_type.
-    {
-        const auto dir = tmp.path / "bad_arch";
+    // Unsupported model_type (e.g. llama or unimplemented gemma4 MoE).
+    for (const std::string_view bad_type : {"llama", "gemma4"}) {
+        const auto dir = tmp.path / ("bad_arch_" + std::string(bad_type));
         write_synthetic_gemma4_checkpoint(dir, tensors, false);
-        write_text_file(dir / "config.json", R"({"model_type":"llama","num_hidden_layers":2})");
+        write_text_file(
+            dir / "config.json",
+            nlohmann::json({{"model_type", bad_type}, {"num_hidden_layers", 2}}).dump());
         ConvertOptions opts;
         opts.input_dir = dir;
-        opts.output_path = tmp.path / "bad_arch.warp";
-        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+        opts.output_path = tmp.path / ("bad_arch_" + std::string(bad_type) + ".warp");
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok()) << bad_type;
+        EXPECT_NE(res.error.find("unsupported model_type"), std::string::npos) << res.error;
+    }
+
+    // Missing model_type in config.json.
+    {
+        const auto dir = tmp.path / "missing_model_type";
+        write_synthetic_gemma4_checkpoint(dir, tensors, false);
+        write_text_file(dir / "config.json", R"({"num_hidden_layers":2})");
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "missing_model_type.warp";
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("missing model_type"), std::string::npos) << res.error;
+    }
+
+    // Scale overflowing F16 (> 65504.0) in dense linear weight must fail cleanly and clean up.
+    {
+        std::vector<SyntheticTensor> ovf_tensors = tensors;
+        bool injected = false;
+        for (SyntheticTensor& t : ovf_tensors) {
+            if (t.name.ends_with(".self_attn.q_proj.weight")) {
+                const std::array<uint16_t, 2> huge_pair{f32_to_bf16(-1e6F), f32_to_bf16(1e6F)};
+                ASSERT_GE(t.raw_bytes.size(), sizeof(huge_pair));
+                std::memcpy(t.raw_bytes.data(), huge_pair.data(), sizeof(huge_pair));
+                injected = true;
+                break;
+            }
+        }
+        ASSERT_TRUE(injected);
+        const auto dir = tmp.path / "ovf_scale_ckpt";
+        write_synthetic_gemma4_checkpoint(dir, ovf_tensors, false);
+        const auto out_warp = tmp.path / "ovf_scale.warp";
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = out_warp;
+        opts.num_threads = 2U;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("overflow"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(out_warp));
     }
 
     // Invalid JSON in optional generation_config.json.

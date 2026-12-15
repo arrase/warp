@@ -35,8 +35,8 @@ constexpr uint64_t kCublasLtSingleBytes = 32ULL * kMiB;
 constexpr uint64_t kCublasLtDualStandardBytes = 64ULL * kMiB;
 constexpr uint64_t kCublasLtDualLargeBytes = 128ULL * kMiB;
 
-constexpr uint64_t kGddr7BenchMinBytes = 64ULL * kMiB;
-constexpr uint64_t kGddr7BenchMaxBytes = 256ULL * kMiB;
+constexpr uint64_t kGddr7BenchMinBytes = 128ULL * kMiB;
+constexpr uint64_t kGddr7BenchMaxBytes = 512ULL * kMiB;
 
 constexpr uint32_t kGreenCtxSmallSmThreshold = 64U;
 constexpr uint32_t kGreenCtxLargeSmThreshold = 128U;
@@ -45,11 +45,14 @@ constexpr uint32_t kGreenCtxLargeP0Sms = 16U;
 constexpr uint32_t kP2QuantumLowSmUs = 700U;
 constexpr uint32_t kP2QuantumHighSmUs = 1200U;
 
-constexpr double kSm120Bf16GeForceOps = 512.0;
-constexpr double kSm120Bf16ProOps = 1024.0;
-constexpr double kSm120Fp8Ops = 2048.0;
-constexpr double kSm120Int8Ops = 2048.0;
-constexpr double kSm120Nvfp4Ops = 4096.0;
+// sm_120 hardware tensor-core rate ratios relative to INT8 (m16n8k32):
+// FP8 block_scale matches INT8 (1.0x) and NVFP4 runs at 2.0x INT8.
+constexpr double kSm120Fp8ToInt8Ratio = 1.0;
+constexpr double kSm120Nvfp4ToInt8Ratio = 2.0;
+
+[[nodiscard]] double burst_rate_tops(double ops, double elapsed_ns) noexcept {
+    return (ops > 0.0 && elapsed_ns > 0.0) ? ((ops / elapsed_ns) * 1e-3) : 0.0;
+}
 
 [[nodiscard]] double bytes_to_mib(uint64_t bytes) noexcept {
     return static_cast<double>(bytes) / static_cast<double>(kMiB);
@@ -169,7 +172,7 @@ void append_gpu_json(nlohmann::json& root, const wi_prober_result_t& res) {
     root["is_desktop"] = res.is_desktop != 0U;
     root["nvml_available"] = res.nvml_available != 0U;
     root["gpu_numa_node"] = res.gpu_numa_node;
-    root["sm_clock_khz"] = res.sm_clock_khz;
+    root["sm_clock_rated_mhz"] = res.sm_clock_rated_mhz;
     root["sm_clock_mhz"] = res.sm_clock_mhz;
     root["nvml_max_sm_clock_mhz"] = res.nvml_max_sm_clock_mhz;
     root["nvml_active_sm_clock_mhz"] = res.nvml_active_sm_clock_mhz;
@@ -291,17 +294,12 @@ std::string normalize_gpu_slug(std::string_view gpu_name, double total_vram_mib)
     return slug;
 }
 
-TensorCoreCeilings compute_sm120_tensor_ceilings(uint32_t sm_count, uint32_t clock_khz,
-                                                 bool is_geforce) noexcept {
-    const auto sms = static_cast<double>(sm_count);
-    const double clock_ghz = static_cast<double>(clock_khz) * 1e-6;
-    const double bf16_ops = is_geforce ? kSm120Bf16GeForceOps : kSm120Bf16ProOps;
-
+TensorCoreCeilings tensor_ceilings_from_bursts(const TensorBurstSample& sample) noexcept {
     TensorCoreCeilings ceilings;
-    ceilings.bf16_tflops = sms * bf16_ops * clock_ghz * 1e-3;
-    ceilings.fp8_tflops = sms * kSm120Fp8Ops * clock_ghz * 1e-3;
-    ceilings.int8_tops = sms * kSm120Int8Ops * clock_ghz * 1e-3;
-    ceilings.nvfp4_tflops = sms * kSm120Nvfp4Ops * clock_ghz * 1e-3;
+    ceilings.bf16_tflops = burst_rate_tops(sample.bf16_ops, sample.bf16_ns);
+    ceilings.int8_tops = burst_rate_tops(sample.int8_ops, sample.int8_ns);
+    ceilings.fp8_tflops = ceilings.int8_tops * kSm120Fp8ToInt8Ratio;
+    ceilings.nvfp4_tflops = ceilings.int8_tops * kSm120Nvfp4ToInt8Ratio;
     return ceilings;
 }
 
@@ -417,9 +415,9 @@ uint64_t compute_gddr7_bench_buffer_bytes(uint64_t l2_cache_bytes,
         return 0ULL;
     }
     const uint64_t lo = std::min(kGddr7BenchMinBytes, cap);
-    const uint64_t target = (l2_cache_bytes >= (cap / 2ULL))
+    const uint64_t target = (l2_cache_bytes >= (cap / 4ULL))
                                 ? cap
-                                : align_up_u64(l2_cache_bytes * 2ULL, kHugePageAlign2M);
+                                : align_up_u64(l2_cache_bytes * 4ULL, kHugePageAlign2M);
     return std::clamp(target, lo, cap);
 }
 
@@ -532,7 +530,8 @@ std::string format_probe_result_text(const wi_prober_result_t& res) {
     out += std::format(
         "GPU [{}]: {} ({}) [pci={}, cc=sm_{}{}, SMs={}, {}, {}, NVML={}]\n"
         "  Versions: CUDA {}, Driver {}\n"
-        "  Clocks: SM {} MHz (NVML max={} MHz, active={} MHz), L2={:.1f} MiB\n"
+        "  Clocks: SM sustained={} MHz, rated={} MHz (NVML max={} MHz, active={} MHz), L2={:.1f} "
+        "MiB\n"
         "  PCIe: Gen{} x{} (max Gen{} x{}), GPU NUMA node={}\n"
         "\n"
         "VRAM & Tier Budget:\n"
@@ -557,9 +556,9 @@ std::string format_probe_result_text(const wi_prober_result_t& res) {
         (res.is_geforce != 0U) ? "GeForce" : "RTX PRO",
         (res.is_desktop != 0U) ? "Desktop" : "Headless", (res.nvml_available != 0U) ? "yes" : "no",
         bounded_cstr(res.cuda_version), bounded_cstr(res.driver_version), res.sm_clock_mhz,
-        res.nvml_max_sm_clock_mhz, res.nvml_active_sm_clock_mhz, bytes_to_mib(res.l2_cache_bytes),
-        res.pcie_curr_gen, res.pcie_curr_width, res.pcie_max_gen, res.pcie_max_width,
-        res.gpu_numa_node, wi_tier_name(static_cast<wi_gpu_tier_t>(res.tier)),
+        res.sm_clock_rated_mhz, res.nvml_max_sm_clock_mhz, res.nvml_active_sm_clock_mhz,
+        bytes_to_mib(res.l2_cache_bytes), res.pcie_curr_gen, res.pcie_curr_width, res.pcie_max_gen,
+        res.pcie_max_width, res.gpu_numa_node, wi_tier_name(static_cast<wi_gpu_tier_t>(res.tier)),
         wi_profile_name(static_cast<wi_profile_t>(res.tier_default_profile)),
         (res.cpu_moe_capable != 0U) ? "yes" : "no", bytes_to_gib(res.vram_total_bytes),
         bytes_to_gib(res.vram_free_bytes), bytes_to_gib(res.desktop_reserve_bytes),
@@ -597,8 +596,7 @@ std::string format_probe_result_text(const wi_prober_result_t& res) {
         "  Bandwidth: GDDR7={:.1f} GB/s, DDR={:.1f} GB/s, PCIe H2D={:.1f} GB/s, PCIe D2H={:.1f} "
         "GB/s\n"
         "  sm_120 Tensor Cores: BF16={:.1f} TFLOPS, FP8={:.1f} TFLOPS, INT8={:.1f} TOPS, "
-        "NVFP4={:.1f} TFLOPS\n"
-        "  Probe Duration: {:.2f} ms (SLA < {:.1f} ms)\n",
+        "NVFP4={:.1f} TFLOPS\n",
         bytes_to_gib(res.effective_host_total_bytes), bytes_to_gib(res.effective_host_avail_bytes),
         bytes_to_gib(res.os_ram_reserve_bytes), bytes_to_gib(res.max_pinned_ram_budget_bytes),
         format_bytes_or_unlimited(res.rlimit_memlock_bytes), bytes_to_mib(res.vm_lck_bytes),
@@ -606,7 +604,20 @@ std::string format_probe_result_text(const wi_prober_result_t& res) {
         bytes_to_gib(res.max_mlock_budget_bytes),
         (res.benchmarks_skipped != 0U) ? "benchmarks skipped" : "measured", res.gddr7_bw_gbs,
         res.ddr_bw_gbs, res.pcie_h2d_gbs, res.pcie_d2h_gbs, res.bf16_tflops, res.fp8_tflops,
-        res.int8_tops, res.nvfp4_tflops, res.probe_duration_ms, kProberSlaLimitMs);
+        res.int8_tops, res.nvfp4_tflops);
+
+    if (res.sm_count > 0U && res.sm_clock_mhz > 0U) {
+        const double sm_clk_mhz_total =
+            static_cast<double>(res.sm_count) * static_cast<double>(res.sm_clock_mhz);
+        const double bf16_ops_per_sm_clk = (res.bf16_tflops * 1e6) / sm_clk_mhz_total;
+        const double int8_ops_per_sm_clk = (res.int8_tops * 1e6) / sm_clk_mhz_total;
+        out +=
+            std::format("  Measured Tensor Rate: BF16={:.0f} ops/SM/clk, INT8={:.0f} ops/SM/clk\n",
+                        bf16_ops_per_sm_clk, int8_ops_per_sm_clk);
+    }
+
+    out += std::format("  Probe Duration: {:.2f} ms (SLA < {:.1f} ms)\n", res.probe_duration_ms,
+                       kProberSlaLimitMs);
 
     return out;
 }

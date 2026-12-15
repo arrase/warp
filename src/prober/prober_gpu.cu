@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -45,6 +46,48 @@ constexpr size_t kPcieTimedPasses = 3U;
 constexpr size_t kPcieEventsPerDir = kPcieTimedPasses + 1U;
 constexpr size_t kBenchEventCount = kPcieEventsPerDir * 2U;
 static_assert(kBenchEventCount >= kGddr7TimedPasses + 1U);
+
+constexpr uint32_t kProberSinkSentinel = 0x9E3779B9U;
+
+constexpr unsigned int kMmaBlockThreads = 128U;
+constexpr unsigned int kMmaBlocksPerSm = 8U;
+constexpr unsigned int kMmaWarpsPerBlock = kMmaBlockThreads / 32U;
+constexpr int kMmaChains = 8;
+constexpr int kMmaInt8Iters = 4096;
+constexpr int kMmaBf16Iters = 2048;
+constexpr uint32_t kMmaInt8Seed = 0x01010101U;
+constexpr uint32_t kMmaBf16Seed = 0x3C003C00U;
+constexpr double kMmaInt8OpsPerInstr = 8192.0;
+constexpr double kMmaBf16OpsPerInstr = 4096.0;
+constexpr size_t kMmaTimedPasses = 3U;
+constexpr size_t kMmaEventsPerKind = kMmaTimedPasses + 1U;
+constexpr size_t kMmaTotalTimedPasses = kMmaTimedPasses * 2U;
+static_assert(kBenchEventCount >= kMmaEventsPerKind * 2U);
+
+__device__ uint32_t g_prober_sink = 0U;
+
+struct MmaClockSample {
+    uint64_t clk_start = 0ULL;
+    uint64_t clk_end = 0ULL;
+    uint64_t ns_start = 0ULL;
+    uint64_t ns_end = 0ULL;
+};
+
+struct TensorBurstMeasurement {
+    warpinfer::TensorBurstSample sample{};
+    uint32_t sustained_sm_clock_mhz = 0U;
+};
+
+enum class MmaKind : uint8_t {
+    Int8 = 0U,
+    Bf16 = 1U,
+};
+
+__device__ __forceinline__ uint64_t read_globaltimer_ns() noexcept {
+    unsigned long long ns = 0ULL;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns));
+    return static_cast<uint64_t>(ns);
+}
 
 template <size_t N> void copy_cstr(char (&dst)[N], std::string_view src) noexcept {
     static_assert(N > 0U);
@@ -217,28 +260,85 @@ class StreamSyncOnUnwind {
     cudaStream_t stream_ = nullptr;
 };
 
-__global__ void __launch_bounds__(256, 6)
-    gddr7_copy_u256_kernel(const ulonglong4_32a* __restrict__ src, ulonglong4_32a* __restrict__ dst,
-                           uint32_t count) {
-    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint32_t stride = gridDim.x * blockDim.x;
-    const uint32_t unroll_stride = stride * 2U;
-    uint32_t i = tid;
-    for (; i + stride < count; i += unroll_stride) {
-        const ulonglong4_32a v0 = src[i];
-        const ulonglong4_32a v1 = src[i + stride];
-        dst[i] = v0;
-        dst[i + stride] = v1;
+__global__ void __launch_bounds__(256)
+    gddr7_read_u128_kernel(const uint4* __restrict__ src, size_t count) {
+    uint32_t acc = 0U;
+    const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+    size_t i = (static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x)) +
+               static_cast<size_t>(threadIdx.x);
+    for (; i + (3ULL * stride) < count; i += 4ULL * stride) {
+        const uint4 a = __ldcs(src + i);
+        const uint4 b = __ldcs(src + i + stride);
+        const uint4 c = __ldcs(src + i + (2ULL * stride));
+        const uint4 d = __ldcs(src + i + (3ULL * stride));
+        acc ^= a.x ^ a.y ^ a.z ^ a.w ^ b.x ^ b.y ^ b.z ^ b.w ^ c.x ^ c.y ^ c.z ^ c.w ^ d.x ^ d.y ^
+               d.z ^ d.w;
     }
     for (; i < count; i += stride) {
-        dst[i] = src[i];
+        const uint4 a = __ldcs(src + i);
+        acc ^= a.x ^ a.y ^ a.z ^ a.w;
+    }
+    if (acc == kProberSinkSentinel) {
+        g_prober_sink = acc;
+    }
+}
+
+template <MmaKind Kind>
+__global__ void __launch_bounds__(128, 8)
+    mma_burst_kernel(int iters, uint32_t seed, MmaClockSample* sample) {
+    const uint32_t a0 = seed;
+    const uint32_t a1 = seed | 0x00010001U;
+    const uint32_t a2 = seed | 0x00020002U;
+    const uint32_t a3 = seed | 0x00030003U;
+    const uint32_t b0 = seed | 0x00040004U;
+    const uint32_t b1 = seed | 0x00050005U;
+    uint32_t acc[kMmaChains][4] = {};
+
+    const bool record_clock = (sample != nullptr) && (blockIdx.x == 0U) && (threadIdx.x == 0U);
+    uint64_t clk_start = 0ULL;
+    uint64_t ns_start = 0ULL;
+    if (record_clock) {
+        clk_start = static_cast<uint64_t>(clock64());
+        ns_start = read_globaltimer_ns();
+    }
+
+    for (int it = 0; it < iters; ++it) {
+#pragma unroll
+        for (int c = 0; c < kMmaChains; ++c) {
+            if constexpr (Kind == MmaKind::Int8) {
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+r"(acc[c][0]), "+r"(acc[c][1]), "+r"(acc[c][2]), "+r"(acc[c][3])
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            } else {
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+r"(acc[c][0]), "+r"(acc[c][1]), "+r"(acc[c][2]), "+r"(acc[c][3])
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+    }
+
+    if (record_clock) {
+        sample->clk_start = clk_start;
+        sample->clk_end = static_cast<uint64_t>(clock64());
+        sample->ns_start = ns_start;
+        sample->ns_end = read_globaltimer_ns();
+    }
+
+    uint32_t sink_acc = 0U;
+#pragma unroll
+    for (int c = 0; c < kMmaChains; ++c) {
+        sink_acc ^= acc[c][0] ^ acc[c][1] ^ acc[c][2] ^ acc[c][3];
+    }
+    if (sink_acc == kProberSinkSentinel) {
+        g_prober_sink = sink_acc;
     }
 }
 
 template <size_t Passes>
-[[nodiscard]] wi_status_t compute_event_median_bw(const ScopedCudaEvent* events,
-                                                  double transfer_bytes,
-                                                  double& out_bw_gbs) noexcept {
+[[nodiscard]] wi_status_t compute_event_median_ms(const ScopedCudaEvent* events,
+                                                  double& out_median_ms) noexcept {
     std::array<float, Passes> times_ms{};
     for (size_t k = 0; k < Passes; ++k) {
         if (cudaEventElapsedTime(&times_ms[k], events[k].get(), events[k + 1U].get()) !=
@@ -247,8 +347,63 @@ template <size_t Passes>
         }
     }
     std::sort(times_ms.begin(), times_ms.end());
-    const double median_ms = static_cast<double>(times_ms[Passes / 2U]);
+    out_median_ms = static_cast<double>(times_ms[Passes / 2U]);
+    return WI_OK;
+}
+
+template <size_t Passes>
+[[nodiscard]] wi_status_t compute_event_median_bw(const ScopedCudaEvent* events,
+                                                  double transfer_bytes,
+                                                  double& out_bw_gbs) noexcept {
+    double median_ms = 0.0;
+    if (const wi_status_t status = compute_event_median_ms<Passes>(events, median_ms);
+        status != WI_OK) {
+        return status;
+    }
     out_bw_gbs = (median_ms > 0.0) ? (transfer_bytes / (median_ms * 1e-3) / 1e9) : 0.0;
+    return WI_OK;
+}
+
+[[nodiscard]] uint32_t
+median_sm_clock_mhz(const std::array<MmaClockSample, kMmaTotalTimedPasses>& samples) noexcept {
+    std::array<double, kMmaTotalTimedPasses> clocks_mhz{};
+    size_t valid_count = 0U;
+    for (const MmaClockSample& s : samples) {
+        if (s.clk_end > s.clk_start && s.ns_end > s.ns_start) {
+            const double cycles = static_cast<double>(s.clk_end - s.clk_start);
+            const double ns = static_cast<double>(s.ns_end - s.ns_start);
+            clocks_mhz[valid_count] = (cycles / ns) * 1e3;
+            ++valid_count;
+        }
+    }
+    if (valid_count == 0U) {
+        return 0U;
+    }
+    std::sort(clocks_mhz.begin(), clocks_mhz.end());
+    const size_t first_valid = kMmaTotalTimedPasses - valid_count;
+    const size_t mid = first_valid + (valid_count / 2U);
+    const double median_mhz = ((valid_count % 2U) == 0U)
+                                  ? (0.5 * (clocks_mhz[mid - 1U] + clocks_mhz[mid]))
+                                  : clocks_mhz[mid];
+    return static_cast<uint32_t>(std::llround(median_mhz));
+}
+
+template <MmaKind Kind>
+[[nodiscard]] wi_status_t enqueue_mma_burst(uint32_t grid, int iters, uint32_t seed,
+                                            MmaClockSample* dev_samples, cudaStream_t stream,
+                                            const ScopedCudaEvent* events) noexcept {
+    mma_burst_kernel<Kind><<<grid, kMmaBlockThreads, 0, stream>>>(iters, seed, nullptr);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaEventRecord(events[0].get(), stream) != cudaSuccess) {
+        return WI_ERR_CUDA;
+    }
+    for (size_t k = 0; k < kMmaTimedPasses; ++k) {
+        mma_burst_kernel<Kind><<<grid, kMmaBlockThreads, 0, stream>>>(iters, seed, dev_samples + k);
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaEventRecord(events[k + 1U].get(), stream) != cudaSuccess) {
+            return WI_ERR_CUDA;
+        }
+    }
     return WI_OK;
 }
 
@@ -262,35 +417,32 @@ measure_gddr7_bw(ScopedDeviceBuffer& dev_src, uint64_t gddr7_bytes, uint32_t sm_
     }
 
     const auto alloc_bytes = static_cast<size_t>(gddr7_bytes);
-    ScopedDeviceBuffer dev_dst;
-    if (dev_src.allocate(alloc_bytes) != cudaSuccess ||
-        dev_dst.allocate(alloc_bytes) != cudaSuccess) {
+    if (dev_src.allocate(alloc_bytes) != cudaSuccess) {
         return WI_ERR_CUDA;
     }
-
     if (cudaMemsetAsync(dev_src.get(), 0x5A, alloc_bytes, stream) != cudaSuccess) {
         return WI_ERR_CUDA;
     }
 
-    static_assert(sizeof(ulonglong4_32a) == 32U && alignof(ulonglong4_32a) == 32U);
-    const auto count = static_cast<uint32_t>(alloc_bytes / sizeof(ulonglong4_32a));
-    const uint32_t blocks_needed = (count + kGddr7BlockThreads - 1U) / kGddr7BlockThreads;
+    static_assert(sizeof(uint4) == 16U && alignof(uint4) == 16U);
+    const size_t count = alloc_bytes / sizeof(uint4);
+    const size_t blocks_needed = (count + kGddr7BlockThreads - 1U) / kGddr7BlockThreads;
     int blocks_per_sm = 1;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, gddr7_copy_u256_kernel,
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, gddr7_read_u128_kernel,
                                                       static_cast<int>(kGddr7BlockThreads),
                                                       0U) != cudaSuccess) {
         (void)cudaGetLastError();
         blocks_per_sm = 1;
     }
-    const uint32_t full_wave_grid =
-        std::max(1U, sm_count * static_cast<uint32_t>(std::max(blocks_per_sm, 1)));
-    const uint32_t grid = std::max(1U, std::min(blocks_needed, full_wave_grid));
+    const size_t full_wave_grid = std::max<size_t>(
+        1U, static_cast<size_t>(sm_count) * static_cast<size_t>(std::max(blocks_per_sm, 1)));
+    const auto grid =
+        static_cast<unsigned int>(std::max<size_t>(1U, std::min(blocks_needed, full_wave_grid)));
 
-    const auto* src_u256 = static_cast<const ulonglong4_32a*>(dev_src.get());
-    auto* dst_u256 = static_cast<ulonglong4_32a*>(dev_dst.get());
+    const auto* const src_u128 = static_cast<const uint4*>(dev_src.get());
 
     for (size_t i = 0; i < kGddr7WarmupPasses; ++i) {
-        gddr7_copy_u256_kernel<<<grid, kGddr7BlockThreads, 0, stream>>>(src_u256, dst_u256, count);
+        gddr7_read_u128_kernel<<<grid, kGddr7BlockThreads, 0, stream>>>(src_u128, count);
         if (cudaGetLastError() != cudaSuccess) {
             return WI_ERR_CUDA;
         }
@@ -300,7 +452,7 @@ measure_gddr7_bw(ScopedDeviceBuffer& dev_src, uint64_t gddr7_bytes, uint32_t sm_
         return WI_ERR_CUDA;
     }
     for (size_t k = 0; k < kGddr7TimedPasses; ++k) {
-        gddr7_copy_u256_kernel<<<grid, kGddr7BlockThreads, 0, stream>>>(src_u256, dst_u256, count);
+        gddr7_read_u128_kernel<<<grid, kGddr7BlockThreads, 0, stream>>>(src_u128, count);
         if (cudaGetLastError() != cudaSuccess ||
             cudaEventRecord(events[k + 1U].get(), stream) != cudaSuccess) {
             return WI_ERR_CUDA;
@@ -310,8 +462,65 @@ measure_gddr7_bw(ScopedDeviceBuffer& dev_src, uint64_t gddr7_bytes, uint32_t sm_
         return WI_ERR_CUDA;
     }
 
-    return compute_event_median_bw<kGddr7TimedPasses>(
-        events.data(), 2.0 * static_cast<double>(gddr7_bytes), out_bw_gbs);
+    return compute_event_median_bw<kGddr7TimedPasses>(events.data(),
+                                                      static_cast<double>(gddr7_bytes), out_bw_gbs);
+}
+
+[[nodiscard]] wi_status_t
+measure_tensor_bursts(uint32_t sm_count, cudaStream_t stream,
+                      const std::array<ScopedCudaEvent, kBenchEventCount>& events,
+                      TensorBurstMeasurement& out) noexcept {
+    ScopedDeviceBuffer dev_samples_buf;
+    if (dev_samples_buf.allocate(sizeof(MmaClockSample) * kMmaTotalTimedPasses) != cudaSuccess) {
+        return WI_ERR_CUDA;
+    }
+    StreamSyncOnUnwind sync_before_free(stream);
+
+    auto* const dev_samples = static_cast<MmaClockSample*>(dev_samples_buf.get());
+    const uint32_t grid = sm_count * kMmaBlocksPerSm;
+
+    if (const wi_status_t status = enqueue_mma_burst<MmaKind::Int8>(
+            grid, kMmaInt8Iters, kMmaInt8Seed, dev_samples, stream, events.data());
+        status != WI_OK) {
+        return status;
+    }
+    if (const wi_status_t status = enqueue_mma_burst<MmaKind::Bf16>(
+            grid, kMmaBf16Iters, kMmaBf16Seed, dev_samples + kMmaTimedPasses, stream,
+            events.data() + kMmaEventsPerKind);
+        status != WI_OK) {
+        return status;
+    }
+
+    std::array<MmaClockSample, kMmaTotalTimedPasses> host_samples{};
+    if (cudaMemcpyAsync(host_samples.data(), dev_samples, sizeof(host_samples),
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        return WI_ERR_CUDA;
+    }
+    sync_before_free.dismiss();
+
+    double int8_ms = 0.0;
+    double bf16_ms = 0.0;
+    if (const wi_status_t status = compute_event_median_ms<kMmaTimedPasses>(events.data(), int8_ms);
+        status != WI_OK) {
+        return status;
+    }
+    if (const wi_status_t status =
+            compute_event_median_ms<kMmaTimedPasses>(events.data() + kMmaEventsPerKind, bf16_ms);
+        status != WI_OK) {
+        return status;
+    }
+
+    const double total_warps = static_cast<double>(grid) * static_cast<double>(kMmaWarpsPerBlock);
+    const double chains = static_cast<double>(kMmaChains);
+    out.sample.int8_ops =
+        total_warps * static_cast<double>(kMmaInt8Iters) * chains * kMmaInt8OpsPerInstr;
+    out.sample.bf16_ops =
+        total_warps * static_cast<double>(kMmaBf16Iters) * chains * kMmaBf16OpsPerInstr;
+    out.sample.int8_ns = int8_ms * 1e6;
+    out.sample.bf16_ns = bf16_ms * 1e6;
+    out.sustained_sm_clock_mhz = median_sm_clock_mhz(host_samples);
+    return WI_OK;
 }
 
 [[nodiscard]] wi_status_t
@@ -441,7 +650,7 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
         return WI_ERR_CUDA;
     }
     const auto sm_clock_khz = static_cast<uint32_t>(clock_khz_raw);
-    const uint32_t sm_clock_mhz = sm_clock_khz / 1000U;
+    const uint32_t sm_clock_rated_mhz = sm_clock_khz / 1000U;
 
     int l2_cache_raw = 0;
     if (cudaDeviceGetAttribute(&l2_cache_raw, cudaDevAttrL2CacheSize, device_index) !=
@@ -512,9 +721,6 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
     }
     const warpinfer::TierBudget& tier_budget = *tier_outcome.budget;
 
-    const warpinfer::TensorCoreCeilings ceilings =
-        warpinfer::compute_sm120_tensor_ceilings(sm_count, sm_clock_khz, is_geforce);
-
     const double total_vram_mib_for_slug = tier_nominal_gib(tier_budget.tier) * 1024.0;
     const std::string gpu_slug =
         warpinfer::normalize_gpu_slug(gpu_name.data(), total_vram_mib_for_slug);
@@ -530,6 +736,8 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
     double ddr_bw_gbs = 0.0;
     double pcie_h2d_gbs = 0.0;
     double pcie_d2h_gbs = 0.0;
+    uint32_t sm_clock_mhz = 0U;
+    warpinfer::TensorCoreCeilings ceilings{};
     warpinfer::NvmlPcieLinkInfo pcie_link{};
 
     if (skip_benchmarks) {
@@ -551,9 +759,10 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
             warpinfer::compute_gddr7_bench_buffer_bytes(l2_cache_bytes, vram_free_bytes);
         ScopedDeviceBuffer dev_src;
 
-        // Stage 1 (CONCURRENT): GDDR7 SM 256-bit D2D copy || Host CPU SSE2 DDR scan.
+        // Stage 1 (CONCURRENT): GDDR7 streaming read + MMA bursts || Host CPU SSE2 DDR scan.
         std::exception_ptr ddr_exception;
-        wi_status_t gddr7_status = WI_OK;
+        wi_status_t gpu_stage1_status = WI_OK;
+        TensorBurstMeasurement tensor_burst{};
         {
             std::jthread ddr_thread([&]() noexcept {
                 try {
@@ -565,15 +774,21 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
                 }
             });
 
-            gddr7_status = measure_gddr7_bw(dev_src, gddr7_bytes, sm_count, stream.get(), events,
-                                            gddr7_bw_gbs);
+            gpu_stage1_status = measure_gddr7_bw(dev_src, gddr7_bytes, sm_count, stream.get(),
+                                                 events, gddr7_bw_gbs);
+            if (gpu_stage1_status == WI_OK) {
+                gpu_stage1_status =
+                    measure_tensor_bursts(sm_count, stream.get(), events, tensor_burst);
+            }
         }
         if (ddr_exception) {
             std::rethrow_exception(ddr_exception);
         }
-        if (gddr7_status != WI_OK) {
-            return gddr7_status;
+        if (gpu_stage1_status != WI_OK) {
+            return gpu_stage1_status;
         }
+        sm_clock_mhz = tensor_burst.sustained_sm_clock_mhz;
+        ceilings = warpinfer::tensor_ceilings_from_bursts(tensor_burst.sample);
 
         // Stage 2 (SEQUENTIAL after Stage 1): PCIe H2D & D2H (16 MiB).
         if (dev_src.get() == nullptr || gddr7_bytes < kPcieBenchBytes) {
@@ -634,7 +849,7 @@ measure_pcie_bw(void* dev_ptr, void* host_ptr, size_t bytes, cudaStream_t stream
     out->nvml_available = nvml_available ? 1U : 0U;
     out->gpu_numa_node = gpu_numa_node;
     out->numa_node_count = topo.numa_node_count;
-    out->sm_clock_khz = sm_clock_khz;
+    out->sm_clock_rated_mhz = sm_clock_rated_mhz;
     out->sm_clock_mhz = sm_clock_mhz;
     out->nvml_max_sm_clock_mhz = nvml_max_sm_clock.value_or(0U);
     out->nvml_active_sm_clock_mhz = nvml_active_sm_clock.value_or(0U);

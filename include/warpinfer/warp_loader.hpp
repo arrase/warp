@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -32,6 +33,7 @@ class PinnedWarpArena {
     [[nodiscard]] static Result<PinnedWarpArena> allocate_unregistered(size_t logical_size);
     [[nodiscard]] static Result<PinnedWarpArena> allocate_unregistered(size_t logical_size,
                                                                        PinnedHostMemory& manager);
+    [[nodiscard]] Result<bool> pin_range(size_t offset, size_t bytes, HostRegisterMode mode);
     [[nodiscard]] Result<bool> register_with_cuda(HostRegisterMode mode);
 
     [[nodiscard]] std::byte* data() noexcept { return pinned_.data(); }
@@ -39,6 +41,9 @@ class PinnedWarpArena {
     [[nodiscard]] size_t size() const noexcept { return pinned_.logical_size(); }
     [[nodiscard]] size_t mapped_size() const noexcept { return pinned_.mapped_size(); }
     [[nodiscard]] void* device_ptr() const noexcept { return pinned_.device_ptr(); }
+    [[nodiscard]] std::span<const std::span<std::byte>> registered_ranges() const noexcept {
+        return pinned_.registered_ranges();
+    }
     [[nodiscard]] bool is_registered() const noexcept { return pinned_.is_registered(); }
     [[nodiscard]] bool nohugepage_applied() const noexcept { return pinned_.nohugepage_applied(); }
     [[nodiscard]] const WarpReadStats& read_stats() const noexcept { return read_stats_; }
@@ -53,6 +58,8 @@ class PinnedWarpArena {
 // Loads .warp ranges/sections into 2 MiB-aligned Pinned Host RAM (read-first + cudaHostRegister).
 class PinnedWarpLoader {
   public:
+    static constexpr size_t kRegisterSliceBytes = 32ULL * 1024ULL * 1024ULL;
+
     [[nodiscard]] static Result<PinnedWarpArena> load_range(const WarpFile& file,
                                                             uint64_t file_offset,
                                                             uint64_t logical_bytes,

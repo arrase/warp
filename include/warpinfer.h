@@ -74,8 +74,8 @@ typedef struct wi_prober_result_t {
     uint32_t nvml_available;
     int32_t gpu_numa_node;
     uint32_t numa_node_count;
-    uint32_t sm_clock_khz;
-    uint32_t sm_clock_mhz;
+    uint32_t sm_clock_rated_mhz; /* cudaDevAttrClockRate / 1000 (telemetry only) */
+    uint32_t sm_clock_mhz;       /* sustained SM clock under tensor-core load (0 if skipped) */
     uint32_t nvml_max_sm_clock_mhz;
     uint32_t nvml_active_sm_clock_mhz;
     uint32_t pcie_curr_gen;

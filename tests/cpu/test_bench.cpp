@@ -1,13 +1,18 @@
 #include "warpinfer/bench.hpp"
+#include "warpinfer/cublaslt.hpp"
 
+#include <dlfcn.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace warpinfer {
@@ -477,6 +482,8 @@ TEST(BenchCliTest, RejectsInvalidL1IoSuiteCombinations) {
         {"--self-test", "--level", "l1"},
         {"--self-test", "--suite", "io"},
         {"--self-test", "--file", "/tmp/a.warp"},
+        {"--self-test", "--io-mib", "64"},
+        {"--self-test", "--threads", "2"},
         {"--self-test", "--level", "l1", "--suite", "io", "--file", "/tmp/a.warp"},
         {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--io-mib", "-1"},
         {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--io-mib", "abc"},
@@ -551,6 +558,8 @@ TEST(BenchCliTest, RejectsInvalidProberSuiteAndDeviceFlags) {
         {"--device", "0"},
         {"--level", "l1", "--suite", "prober", "--warmup", "0"},
         {"--level", "l1", "--suite", "prober", "--iters", "29"},
+        {"--level", "l1", "--suite", "prober", "--io-mib", "64"},
+        {"--level", "l1", "--suite", "prober", "--threads", "2"},
     };
 
     for (const auto& args : invalid_cases) {
@@ -569,6 +578,372 @@ TEST(MetaModelIdTest, ExtractsStringModelIdOrReturnsNullopt) {
     EXPECT_EQ(extract_meta_model_id(R"({"model_id":null})"), std::nullopt);
     EXPECT_EQ(extract_meta_model_id("not json"), std::nullopt);
     EXPECT_EQ(extract_meta_model_id("[]"), std::nullopt);
+}
+
+TEST(BenchCliTest, ParsesL1GemmRefSuiteAndRejectsMissingFile) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("gemm_ref"), std::string_view::npos);
+
+    const std::vector<std::string_view> valid_args{
+        "--level",         "L1",       "--suite", "gemm_ref", "--file",
+        "/tmp/model.warp", "--device", "1",       "--output", "/tmp/gemm.json",
+        "--warmup",        "3",        "--iters", "32",
+    };
+    const auto parsed = parse_bench_cli_args(valid_args);
+    ASSERT_TRUE(parsed.ok());
+    EXPECT_EQ(parsed.options.level, "l1");
+    EXPECT_EQ(parsed.options.suite, "gemm_ref");
+    EXPECT_EQ(parsed.options.file_path, "/tmp/model.warp");
+    EXPECT_EQ(parsed.options.device_index, 1);
+    EXPECT_EQ(parsed.options.output_path, "/tmp/gemm.json");
+    EXPECT_EQ(parsed.options.warmup, 3);
+    EXPECT_EQ(parsed.options.iters, 32);
+
+    const std::vector<std::string_view> missing_file{"--level", "l1", "--suite", "gemm_ref"};
+    EXPECT_FALSE(parse_bench_cli_args(missing_file).ok());
+
+    const std::vector<std::string_view> gemm_ref_io_mib{
+        "--level", "l1", "--suite", "gemm_ref", "--file", "/tmp/model.warp", "--io-mib", "64",
+    };
+    EXPECT_FALSE(parse_bench_cli_args(gemm_ref_io_mib).ok());
+
+    const std::vector<std::string_view> gemm_ref_threads{
+        "--level", "l1", "--suite", "gemm_ref", "--file", "/tmp/model.warp", "--threads", "2",
+    };
+    EXPECT_FALSE(parse_bench_cli_args(gemm_ref_threads).ok());
+}
+
+TEST(GemmRefCoreTest, ExtractsUniqueSorted2DShapesFromDenseAndEmbeddings) {
+    auto make_desc = [](std::string name, std::string section, std::vector<uint64_t> shape) {
+        WarpTensorDesc d;
+        d.name = std::move(name);
+        d.section = std::move(section);
+        d.shape = std::move(shape);
+        return d;
+    };
+    WarpTensorIndex index;
+    index.tensors = {
+        make_desc("norm.weight", "dense", {3840ULL}),
+        make_desc("qkv.0", "dense", {6144ULL, 3840ULL}),
+        make_desc("qkv.1", "dense", {6144ULL, 3840ULL}),
+        make_desc("mlp.up", "dense", {30720ULL, 3840ULL}),
+        make_desc("embed", "embeddings", {262144ULL, 3840ULL}),
+        make_desc("experts.0", "experts", {4096ULL, 4096ULL}),
+        make_desc("zero.dim", "dense", {0ULL, 3840ULL}),
+        make_desc("cube.3d", "dense", {8ULL, 64ULL, 64ULL}),
+    };
+
+    const std::vector<GemmShape> shapes = extract_gemm_ref_shapes(index);
+    const std::vector<GemmShape> expected{
+        GemmShape{.n = 6144ULL, .k = 3840ULL},
+        GemmShape{.n = 30720ULL, .k = 3840ULL},
+        GemmShape{.n = 262144ULL, .k = 3840ULL},
+    };
+    EXPECT_EQ(shapes, expected);
+}
+
+TEST(GemmRefCoreTest, ComputesExactBytesMbuAndMfuAcrossAllPrecisions) {
+    EXPECT_EQ(gemm_ref_precision_name(GemmRefPrecision::BF16), "bf16");
+    EXPECT_EQ(gemm_ref_precision_name(GemmRefPrecision::FP8), "fp8");
+    EXPECT_EQ(gemm_ref_precision_name(GemmRefPrecision::MXFP8), "mxfp8");
+    EXPECT_EQ(gemm_ref_precision_name(GemmRefPrecision::NVFP4), "nvfp4");
+    EXPECT_TRUE(gemm_ref_precision_name(static_cast<GemmRefPrecision>(99)).empty());
+
+    const ProberRoofline roofline{
+        .gddr7_bw_gbs = 424.0,
+        .bf16_tflops = 50.0,
+        .fp8_tflops = 200.0,
+        .nvfp4_tflops = 400.0,
+    };
+
+    // BF16: W = 2*N*K, scale = 0, X = 2*M*K, Y = 2*M*N.
+    const GemmRefMetrics bf16 =
+        compute_gemm_ref_metrics(GemmRefPrecision::BF16, 1024ULL, 512ULL, 16ULL, 0.5, roofline);
+    EXPECT_EQ(bf16.weight_bytes, 1024ULL * 512ULL * 2ULL);
+    EXPECT_EQ(bf16.scale_bytes, 0ULL);
+    EXPECT_EQ(bf16.activation_bytes, 16ULL * 512ULL * 2ULL);
+    EXPECT_EQ(bf16.output_bytes, 16ULL * 1024ULL * 2ULL);
+    EXPECT_EQ(bf16.total_bytes, bf16.weight_bytes + bf16.activation_bytes + bf16.output_bytes);
+    EXPECT_DOUBLE_EQ(bf16.flops, 2.0 * 16.0 * 1024.0 * 512.0);
+    ASSERT_TRUE(bf16.mbu_pct.has_value());
+    ASSERT_TRUE(bf16.mfu_pct.has_value());
+    EXPECT_NEAR(*bf16.mbu_pct,
+                (static_cast<double>(bf16.total_bytes) / (0.5 * 1e6)) / 424.0 * 100.0, 1e-9);
+    EXPECT_NEAR(*bf16.mfu_pct, (bf16.flops / (0.5 * 1e9)) / 50.0 * 100.0, 1e-9);
+
+    // FP8 per-tensor: W = N*K, scale = 8, X = M*K, Y = 2*M*N.
+    const GemmRefMetrics fp8 =
+        compute_gemm_ref_metrics(GemmRefPrecision::FP8, 1024ULL, 512ULL, 32ULL, 0.25, roofline);
+    EXPECT_EQ(fp8.weight_bytes, 1024ULL * 512ULL);
+    EXPECT_EQ(fp8.scale_bytes, 8ULL);
+    EXPECT_EQ(fp8.activation_bytes, 32ULL * 512ULL);
+    EXPECT_EQ(fp8.output_bytes, 32ULL * 1024ULL * 2ULL);
+    ASSERT_TRUE(fp8.mfu_pct.has_value());
+    EXPECT_NEAR(*fp8.mfu_pct, (fp8.flops / (0.25 * 1e9)) / 200.0 * 100.0, 1e-9);
+
+    // MXFP8 VEC32: scale = (N + M) * (K / 32).
+    const GemmRefMetrics mxfp8 =
+        compute_gemm_ref_metrics(GemmRefPrecision::MXFP8, 1024ULL, 512ULL, 32ULL, 0.25, roofline);
+    EXPECT_EQ(mxfp8.weight_bytes, 1024ULL * 512ULL);
+    EXPECT_EQ(mxfp8.scale_bytes, (1024ULL + 32ULL) * (512ULL / 32ULL));
+    EXPECT_EQ(mxfp8.activation_bytes, 32ULL * 512ULL);
+    EXPECT_EQ(mxfp8.output_bytes, 32ULL * 1024ULL * 2ULL);
+    ASSERT_TRUE(mxfp8.mfu_pct.has_value());
+    EXPECT_NEAR(*mxfp8.mfu_pct, (mxfp8.flops / (0.25 * 1e9)) / 200.0 * 100.0, 1e-9);
+
+    // NVFP4 VEC16: W = N*K/2, scale = (N + M) * (K / 16), X = M*K/2, Y = 2*M*N.
+    const GemmRefMetrics nvfp4 =
+        compute_gemm_ref_metrics(GemmRefPrecision::NVFP4, 1024ULL, 512ULL, 64ULL, 0.1, roofline);
+    EXPECT_EQ(nvfp4.weight_bytes, (1024ULL * 512ULL) / 2ULL);
+    EXPECT_EQ(nvfp4.scale_bytes, (1024ULL + 64ULL) * (512ULL / 16ULL));
+    EXPECT_EQ(nvfp4.activation_bytes, (64ULL * 512ULL) / 2ULL);
+    EXPECT_EQ(nvfp4.output_bytes, 64ULL * 1024ULL * 2ULL);
+    ASSERT_TRUE(nvfp4.mfu_pct.has_value());
+    EXPECT_NEAR(*nvfp4.mfu_pct, (nvfp4.flops / (0.1 * 1e9)) / 400.0 * 100.0, 1e-9);
+
+    // Non-positive latency or zero roofline returns nullopt ratios.
+    const GemmRefMetrics zero_ms =
+        compute_gemm_ref_metrics(GemmRefPrecision::BF16, 128ULL, 128ULL, 1ULL, 0.0, roofline);
+    EXPECT_FALSE(zero_ms.mbu_pct.has_value());
+    EXPECT_FALSE(zero_ms.mfu_pct.has_value());
+
+    const GemmRefMetrics zero_roof = compute_gemm_ref_metrics(GemmRefPrecision::BF16, 128ULL,
+                                                              128ULL, 1ULL, 1.0, ProberRoofline{});
+    EXPECT_FALSE(zero_roof.mbu_pct.has_value());
+    EXPECT_FALSE(zero_roof.mfu_pct.has_value());
+
+    // Unaligned dimensions use ceiling division so block scales and packed nibbles are never
+    // undercounted.
+    const GemmRefMetrics unaligned_mxfp8 =
+        compute_gemm_ref_metrics(GemmRefPrecision::MXFP8, 3ULL, 17ULL, 1ULL, 1.0, roofline);
+    EXPECT_EQ(unaligned_mxfp8.weight_bytes, 51ULL);
+    EXPECT_EQ(unaligned_mxfp8.scale_bytes, 4ULL);
+    EXPECT_EQ(unaligned_mxfp8.activation_bytes, 17ULL);
+
+    const GemmRefMetrics unaligned_nvfp4 =
+        compute_gemm_ref_metrics(GemmRefPrecision::NVFP4, 3ULL, 17ULL, 1ULL, 1.0, roofline);
+    EXPECT_EQ(unaligned_nvfp4.weight_bytes, 26ULL);
+    EXPECT_EQ(unaligned_nvfp4.scale_bytes, 8ULL);
+    EXPECT_EQ(unaligned_nvfp4.activation_bytes, 9ULL);
+}
+
+class FakeCublasLtControl {
+  public:
+    FakeCublasLtControl()
+        : handle_(::dlopen(WARPINFER_FAKE_CUBLASLT_PATH, RTLD_LAZY | RTLD_LOCAL)) {
+        if (handle_ == nullptr) {
+            const char* const dl_err = ::dlerror();
+            throw std::runtime_error(std::string("dlopen(fake_cublaslt) failed: ") +
+                                     (dl_err != nullptr ? dl_err : "unknown error"));
+        }
+        try {
+            reset = load_fn<void (*)()>("fake_cublaslt_reset");
+            set_fail_create = load_fn<void (*)(int)>("fake_cublaslt_set_fail_create");
+            get_total_calls = load_fn<unsigned int (*)()>("fake_cublaslt_get_total_calls");
+            get_matmul_calls = load_fn<unsigned int (*)()>("fake_cublaslt_get_matmul_calls");
+        } catch (...) {
+            (void)::dlclose(handle_);
+            handle_ = nullptr;
+            throw;
+        }
+        reset();
+    }
+
+    ~FakeCublasLtControl() noexcept {
+        if (reset != nullptr) {
+            reset();
+        }
+        if (handle_ != nullptr) {
+            (void)::dlclose(handle_);
+        }
+    }
+
+    FakeCublasLtControl(const FakeCublasLtControl&) = delete;
+    FakeCublasLtControl& operator=(const FakeCublasLtControl&) = delete;
+    FakeCublasLtControl(FakeCublasLtControl&&) = delete;
+    FakeCublasLtControl& operator=(FakeCublasLtControl&&) = delete;
+
+    void (*reset)() = nullptr;
+    void (*set_fail_create)(int) = nullptr;
+    unsigned int (*get_total_calls)() = nullptr;
+    unsigned int (*get_matmul_calls)() = nullptr;
+
+  private:
+    template <typename Fn> [[nodiscard]] Fn load_fn(const char* name) const {
+        void* const sym = ::dlsym(handle_, name);
+        if (sym == nullptr) {
+            throw std::runtime_error(std::string("missing fake_cublaslt symbol: ") + name);
+        }
+        Fn fn = nullptr;
+        static_assert(sizeof(fn) == sizeof(sym));
+        // NOLINTNEXTLINE(bugprone-bitwise-pointer-cast)
+        std::memcpy(static_cast<void*>(&fn), static_cast<const void*>(&sym), sizeof(fn));
+        return fn;
+    }
+
+    void* handle_ = nullptr;
+};
+
+TEST(CublasLtSessionTest, HandlesMissingLibraryMissingSymbolsAndUnavailableCalls) {
+    const std::array<const char*, 3> bad_paths = {
+        nullptr,
+        "/nonexistent/libcublasLt.so.13",
+        WARPINFER_FAKE_NVML_PATH,
+    };
+
+    for (const char* path : bad_paths) {
+        const CublasLtSession session(path);
+        EXPECT_FALSE(session.available());
+        cublasLtHandle_t handle = nullptr;
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t layout = nullptr;
+        cublasLtMatmulPreference_t pref = nullptr;
+        std::array<cublasLtMatmulHeuristicResult_t, 1> heuristics{};
+        int found = 99;
+        const float alpha = 1.0F;
+        const float beta = 0.0F;
+        const cublasOperation_t trans = CUBLAS_OP_N;
+        const size_t ws = 0U;
+
+        const CublasLtHeuristicRequest heur_req{
+            .handle = handle,
+            .op_desc = desc,
+            .a_desc = layout,
+            .b_desc = layout,
+            .c_desc = layout,
+            .d_desc = layout,
+            .pref = pref,
+        };
+        const CublasLtMatmulArgs matmul_args{
+            .handle = handle,
+            .compute_desc = desc,
+            .alpha = std::as_bytes(std::span<const float, 1>(&alpha, 1U)).data(),
+            .a = nullptr,
+            .a_desc = layout,
+            .b = nullptr,
+            .b_desc = layout,
+            .beta = std::as_bytes(std::span<const float, 1>(&beta, 1U)).data(),
+            .c = nullptr,
+            .c_desc = layout,
+            .d = nullptr,
+            .d_desc = layout,
+            .algo = &heuristics[0].algo,
+            .workspace = nullptr,
+            .workspace_size_in_bytes = 0U,
+            .stream = nullptr,
+        };
+
+        EXPECT_EQ(session.create(&handle), CUBLAS_STATUS_NOT_INITIALIZED);
+        EXPECT_EQ(session.destroy(handle), CUBLAS_STATUS_NOT_INITIALIZED);
+        EXPECT_EQ(session.matmul_desc_create(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
+                  CUBLAS_STATUS_NOT_INITIALIZED);
+        EXPECT_EQ(session.matmul_desc_destroy(desc), CUBLAS_STATUS_NOT_INITIALIZED);
+        EXPECT_EQ(session.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, trans),
+                  CUBLAS_STATUS_NOT_INITIALIZED);
+        EXPECT_EQ(session.matrix_layout_create(&layout, CUDA_R_16BF, 16, 16, 16),
+                  CUBLAS_STATUS_NOT_INITIALIZED);
+        EXPECT_EQ(session.matrix_layout_destroy(layout), CUBLAS_STATUS_NOT_INITIALIZED);
+        EXPECT_EQ(session.matmul_preference_create(&pref), CUBLAS_STATUS_NOT_INITIALIZED);
+        EXPECT_EQ(session.matmul_preference_destroy(pref), CUBLAS_STATUS_NOT_INITIALIZED);
+        EXPECT_EQ(session.matmul_preference_set_attribute(
+                      pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, ws),
+                  CUBLAS_STATUS_NOT_INITIALIZED);
+        EXPECT_EQ(session.matmul_algo_get_heuristic(heur_req, heuristics, found),
+                  CUBLAS_STATUS_NOT_INITIALIZED);
+        EXPECT_EQ(found, 0);
+        EXPECT_EQ(session.matmul(matmul_args), CUBLAS_STATUS_NOT_INITIALIZED);
+    }
+
+    // Exercise default shared() singleton without assuming libcublasLt.so.13 is present on CPU CI.
+    (void)CublasLtSession::shared().available();
+    const CublasLtSession default_opened;
+    EXPECT_EQ(default_opened.available(), CublasLtSession::shared().available());
+}
+
+TEST(CublasLtSessionTest, ExercisesAllEntryPointsWithFakeLibrary) {
+    FakeCublasLtControl ctrl;
+
+    const CublasLtSession session(WARPINFER_FAKE_CUBLASLT_PATH);
+    ASSERT_TRUE(session.available());
+
+    ctrl.set_fail_create(1);
+    cublasLtHandle_t failed_handle = nullptr;
+    EXPECT_EQ(session.create(&failed_handle), CUBLAS_STATUS_NOT_INITIALIZED);
+    ctrl.set_fail_create(0);
+
+    cublasLtHandle_t handle = nullptr;
+    ASSERT_EQ(session.create(&handle), CUBLAS_STATUS_SUCCESS);
+    ASSERT_NE(handle, nullptr);
+
+    cublasLtMatmulDesc_t desc = nullptr;
+    ASSERT_EQ(session.matmul_desc_create(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
+              CUBLAS_STATUS_SUCCESS);
+    const cublasOperation_t trans_a = CUBLAS_OP_T;
+    ASSERT_EQ(session.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, trans_a),
+              CUBLAS_STATUS_SUCCESS);
+
+    cublasLtMatrixLayout_t layout = nullptr;
+    ASSERT_EQ(session.matrix_layout_create(&layout, CUDA_R_16BF, 64, 32, 64),
+              CUBLAS_STATUS_SUCCESS);
+
+    cublasLtMatmulPreference_t pref = nullptr;
+    ASSERT_EQ(session.matmul_preference_create(&pref), CUBLAS_STATUS_SUCCESS);
+    const size_t max_ws = 1024U;
+    ASSERT_EQ(session.matmul_preference_set_attribute(
+                  pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, max_ws),
+              CUBLAS_STATUS_SUCCESS);
+
+    std::array<cublasLtMatmulHeuristicResult_t, 1> heuristics{};
+    int found = 0;
+    const CublasLtHeuristicRequest heur_req{
+        .handle = handle,
+        .op_desc = desc,
+        .a_desc = layout,
+        .b_desc = layout,
+        .c_desc = layout,
+        .d_desc = layout,
+        .pref = pref,
+    };
+    ASSERT_EQ(session.matmul_algo_get_heuristic(heur_req, heuristics, found),
+              CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(found, 1);
+    EXPECT_EQ(heuristics[0].algo.data[0], 42ULL);
+
+    int empty_found = 7;
+    EXPECT_EQ(session.matmul_algo_get_heuristic(
+                  heur_req, std::span<cublasLtMatmulHeuristicResult_t>{}, empty_found),
+              CUBLAS_STATUS_INVALID_VALUE);
+    EXPECT_EQ(empty_found, 0);
+
+    const float alpha = 1.0F;
+    const float beta = 0.0F;
+    const CublasLtMatmulArgs matmul_args{
+        .handle = handle,
+        .compute_desc = desc,
+        .alpha = std::as_bytes(std::span<const float, 1>(&alpha, 1U)).data(),
+        .a = nullptr,
+        .a_desc = layout,
+        .b = nullptr,
+        .b_desc = layout,
+        .beta = std::as_bytes(std::span<const float, 1>(&beta, 1U)).data(),
+        .c = nullptr,
+        .c_desc = layout,
+        .d = nullptr,
+        .d_desc = layout,
+        .algo = &heuristics[0].algo,
+        .workspace = nullptr,
+        .workspace_size_in_bytes = 0U,
+        .stream = nullptr,
+    };
+    ASSERT_EQ(session.matmul(matmul_args), CUBLAS_STATUS_SUCCESS);
+
+    EXPECT_EQ(session.matmul_preference_destroy(pref), CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(session.matrix_layout_destroy(layout), CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(session.matmul_desc_destroy(desc), CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(session.destroy(handle), CUBLAS_STATUS_SUCCESS);
+
+    EXPECT_EQ(ctrl.get_matmul_calls(), 1U);
+    EXPECT_EQ(ctrl.get_total_calls(), 13U);
 }
 
 } // namespace

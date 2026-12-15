@@ -42,6 +42,13 @@ struct TensorCoreCeilings {
     double nvfp4_tflops = 0.0;
 };
 
+struct TensorBurstSample {
+    double int8_ops = 0.0;
+    double bf16_ops = 0.0;
+    double int8_ns = 0.0;
+    double bf16_ns = 0.0;
+};
+
 struct TierBudgetInput {
     uint64_t vram_total_bytes = 0;
     uint64_t vram_free_bytes = 0;
@@ -92,7 +99,7 @@ struct ProbeCliParseResult {
                                        std::string_view gpu_name) noexcept;
 [[nodiscard]] std::string normalize_gpu_slug(std::string_view gpu_name, double total_vram_mib);
 [[nodiscard]] TensorCoreCeilings
-compute_sm120_tensor_ceilings(uint32_t sm_count, uint32_t clock_khz, bool is_geforce) noexcept;
+tensor_ceilings_from_bursts(const TensorBurstSample& sample) noexcept;
 [[nodiscard]] bool classify_is_desktop(std::optional<bool> nvml_display_active,
                                        std::optional<uint32_t> nvml_graphics_procs,
                                        uint64_t vram_total_bytes,

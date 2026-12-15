@@ -1,3 +1,4 @@
+#include "bench_gpu_common.cuh"
 #include "warpinfer.h"
 #include "warpinfer/bench.hpp"
 #include "warpinfer/pinned_host_memory.hpp"
@@ -5,6 +6,8 @@
 #include "warpinfer/warp_loader.hpp"
 
 #include <cuda_runtime.h>
+#include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -22,33 +25,65 @@ namespace warpinfer {
 
 namespace {
 
-constexpr double kBytesPerMib = 1024.0 * 1024.0;
+using bench_detail::BenchSampleWindow;
+using bench_detail::CaseTelemetry;
+using bench_detail::compute_vram_peak_mib;
+using bench_detail::cuda_check;
+using bench_detail::finalize_result_telemetry;
+using bench_detail::GpuBenchContext;
+using bench_detail::kBytesPerMib;
+using bench_detail::ScopedCudaEvent;
+
 constexpr double kBytesPerGb = 1e9;
+constexpr auto kOpenWarmupMinDuration = std::chrono::milliseconds(100);
+
+// Pins the current thread to a single P-core for microsecond CPU benchmarks so hybrid P/E
+// migration and idle frequency scaling do not skew io_warp_open_latency.
+class ScopedCpuPin {
+  public:
+    explicit ScopedCpuPin(const wi_prober_result_t& probe) noexcept {
+        // worker_cpu_ids[0] is only a P-core when >=2 P-cores exist (1 reserved + >=1 worker)
+        // or in a homogeneous 1-P-core-only cpuset; 1 P-core + >=1 E-core puts an E-core first.
+        const bool first_worker_is_p_core =
+            (probe.cpu_p_cores >= 2U) || (probe.cpu_p_cores == 1U && probe.cpu_e_cores == 0U);
+        if (!first_worker_is_p_core || probe.cpu_worker_count == 0U) {
+            return;
+        }
+        const uint32_t cpu_id = probe.worker_cpu_ids[0];
+        if (cpu_id >= static_cast<uint32_t>(CPU_SETSIZE)) {
+            return;
+        }
+        CPU_ZERO(&saved_);
+        if (::pthread_getaffinity_np(::pthread_self(), sizeof(saved_), &saved_) != 0) {
+            return;
+        }
+        cpu_set_t target;
+        CPU_ZERO(&target);
+        CPU_SET(cpu_id, &target);
+        if (::pthread_setaffinity_np(::pthread_self(), sizeof(target), &target) == 0) {
+            restored_ = true;
+        }
+    }
+
+    ~ScopedCpuPin() noexcept {
+        if (restored_) {
+            (void)::pthread_setaffinity_np(::pthread_self(), sizeof(saved_), &saved_);
+        }
+    }
+
+    ScopedCpuPin(const ScopedCpuPin&) = delete;
+    ScopedCpuPin& operator=(const ScopedCpuPin&) = delete;
+    ScopedCpuPin(ScopedCpuPin&&) = delete;
+    ScopedCpuPin& operator=(ScopedCpuPin&&) = delete;
+
+  private:
+    cpu_set_t saved_{};
+    bool restored_ = false;
+};
 constexpr double kWarpOpenSlaMs = 0.1;
 constexpr size_t kSelfTestBytes = 4ULL * 1024ULL * 1024ULL;
 constexpr size_t kSelfTestElems = kSelfTestBytes / sizeof(float);
 constexpr unsigned int kSelfTestBlockSize = 256;
-
-void cuda_check(cudaError_t err, const char* context) {
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string(context) + ": " + cudaGetErrorString(err));
-    }
-}
-
-struct ScopedCudaEvent {
-    cudaEvent_t event = nullptr;
-
-    ScopedCudaEvent() { cuda_check(cudaEventCreate(&event), "cudaEventCreate"); }
-
-    ~ScopedCudaEvent() {
-        if (event != nullptr) {
-            cudaEventDestroy(event);
-        }
-    }
-
-    ScopedCudaEvent(const ScopedCudaEvent&) = delete;
-    ScopedCudaEvent& operator=(const ScopedCudaEvent&) = delete;
-};
 
 struct ScopedCudaBuffer {
     float* ptr = nullptr;
@@ -64,74 +99,6 @@ struct ScopedCudaBuffer {
     ScopedCudaBuffer(const ScopedCudaBuffer&) = delete;
     ScopedCudaBuffer& operator=(const ScopedCudaBuffer&) = delete;
 };
-
-struct GpuBenchContext {
-    wi_prober_result_t probe_res{};
-    size_t free_before = 0;
-    size_t total_bytes = 0;
-    const NvmlSession& nvml = NvmlSession::shared();
-    NvmlDevice* nvml_device = nullptr;
-
-    explicit GpuBenchContext(int device_index = 0) {
-        // Run hardware prober before snapshotting baseline free VRAM so its temporary staging
-        // buffers are freed before free_before is captured.
-        const wi_prober_options_t probe_opts{
-            static_cast<uint32_t>(sizeof(wi_prober_options_t)),
-            static_cast<int32_t>(device_index),
-            0ULL,
-            WI_PROBER_FLAG_NONE,
-            0U,
-        };
-        probe_res.struct_size = static_cast<uint32_t>(sizeof(wi_prober_result_t));
-        const wi_status_t probe_status = wi_prober_run(&probe_opts, &probe_res);
-        if (probe_status != WI_OK) {
-            throw std::runtime_error(std::string("wi_prober_run failed: ") +
-                                     std::string(wi_status_name(probe_status)));
-        }
-
-        cuda_check(cudaMemGetInfo(&free_before, &total_bytes), "cudaMemGetInfo");
-        nvml_device = nvml.device_by_pci_bus_id(probe_res.pci_bus_id);
-    }
-
-    [[nodiscard]] BenchResult make_result() const {
-        BenchResult result;
-        result.schema_version = kBenchSchemaVersion;
-        result.git_sha = std::string(build_git_sha());
-        result.build_type = std::string(build_type_name());
-        result.cuda_version = probe_res.cuda_version;
-        result.driver_version = probe_res.driver_version;
-        result.gpu_name = probe_res.gpu_name;
-        result.gpu_slug = probe_res.gpu_slug;
-        result.sm_count = static_cast<int>(probe_res.sm_count);
-        result.vram_usable_mib = static_cast<double>(free_before) / kBytesPerMib;
-        result.cpu_model = probe_res.cpu_model;
-        result.cpu_isa = std::string(wi_cpu_isa_name(static_cast<wi_cpu_isa_t>(probe_res.cpu_isa)));
-        result.prober_roofline = prober_roofline_from_result(probe_res);
-        return result;
-    }
-};
-
-double compute_vram_peak_mib(size_t free_baseline, size_t min_free_observed,
-                             const std::optional<double>& vram_nvml_before,
-                             const std::optional<double>& vram_nvml_after) noexcept {
-    if (vram_nvml_before.has_value() || vram_nvml_after.has_value()) {
-        return std::max(vram_nvml_before.value_or(0.0), vram_nvml_after.value_or(0.0));
-    }
-    const size_t delta_bytes =
-        (free_baseline > min_free_observed) ? (free_baseline - min_free_observed) : 0;
-    return static_cast<double>(delta_bytes) / kBytesPerMib;
-}
-
-void finalize_result_telemetry(BenchResult& result) noexcept {
-    uint64_t combined_reasons = result.clocks_event_reasons;
-    for (const BenchCase& bench_case : result.cases) {
-        if (bench_case.telemetry.has_value()) {
-            combined_reasons |= bench_case.telemetry->clocks_event_reasons;
-        }
-    }
-    result.clocks_event_reasons = combined_reasons;
-    result.throttled = result.throttled || is_throttled(combined_reasons);
-}
 
 struct ByteRange {
     uint64_t offset = 0;
@@ -188,60 +155,6 @@ std::vector<ByteRange> select_io_ranges(const WarpFile& file, int io_mib) {
     return ranges;
 }
 
-struct CaseTelemetry {
-    double vram_peak_mib = 0.0;
-    double rss_peak_mib = 0.0;
-    std::optional<NvmlTelemetry> telemetry;
-};
-
-struct BenchSampleWindow {
-    const GpuBenchContext& ctx;
-    std::optional<NvmlSample> nvml_before;
-    std::optional<double> max_vram_nvml_;
-    size_t min_free_observed_ = 0;
-
-    explicit BenchSampleWindow(const GpuBenchContext& bench_ctx)
-        : ctx(bench_ctx), nvml_before(ctx.nvml.sample_device(ctx.nvml_device)),
-          max_vram_nvml_(ctx.nvml.current_process_vram_mib(ctx.nvml_device)) {
-        size_t total_dummy = 0;
-        cuda_check(cudaMemGetInfo(&min_free_observed_, &total_dummy), "cudaMemGetInfo");
-    }
-
-    BenchSampleWindow(const BenchSampleWindow&) = delete;
-    BenchSampleWindow& operator=(const BenchSampleWindow&) = delete;
-
-    void sample_peak() {
-        size_t free_now = 0;
-        size_t total_dummy = 0;
-        cuda_check(cudaMemGetInfo(&free_now, &total_dummy), "cudaMemGetInfo");
-        min_free_observed_ = std::min(min_free_observed_, free_now);
-
-        if (const auto nvml_now = ctx.nvml.current_process_vram_mib(ctx.nvml_device);
-            nvml_now.has_value()) {
-            max_vram_nvml_ =
-                max_vram_nvml_.has_value() ? std::max(*max_vram_nvml_, *nvml_now) : *nvml_now;
-        }
-    }
-
-    [[nodiscard]] CaseTelemetry finish() const {
-        const auto nvml_after = ctx.nvml.sample_device(ctx.nvml_device);
-        const auto vram_nvml_after = ctx.nvml.current_process_vram_mib(ctx.nvml_device);
-        size_t free_after_case = 0;
-        size_t total_dummy = 0;
-        cuda_check(cudaMemGetInfo(&free_after_case, &total_dummy), "cudaMemGetInfo");
-
-        CaseTelemetry out;
-        out.vram_peak_mib =
-            compute_vram_peak_mib(ctx.free_before, std::min(min_free_observed_, free_after_case),
-                                  max_vram_nvml_, vram_nvml_after);
-        out.rss_peak_mib = rss_peak_mib();
-        if (nvml_before.has_value() && nvml_after.has_value()) {
-            out.telemetry = make_telemetry(*nvml_before, *nvml_after);
-        }
-        return out;
-    }
-};
-
 BenchCase make_io_case(std::string id, std::string metric, std::string unit, std::string direction,
                        std::optional<double> sla_limit, double pinned_ram_peak_mib,
                        const std::vector<double>& samples, const CaseTelemetry& telemetry) {
@@ -259,6 +172,75 @@ BenchCase make_io_case(std::string id, std::string metric, std::string unit, std
     bench_case.sla_limit = sla_limit;
     bench_case.telemetry = telemetry.telemetry;
     return bench_case;
+}
+
+void stream_ranges_once(const WarpFile& file, const std::vector<ByteRange>& ranges,
+                        WarpVramStreamer& streamer, CudaDeviceArena& vram_arena) {
+    for (const ByteRange& range : ranges) {
+        auto stats = streamer.stream_range_into(file, range.offset, range.bytes, range.bytes,
+                                                vram_arena.data(), vram_arena.size());
+        if (!stats.ok()) {
+            throw std::runtime_error("WarpVramStreamer::stream_range_into failed: " + stats.error);
+        }
+        if (!stats.value->used_direct_io) {
+            throw std::runtime_error(
+                "O_DIRECT VRAM stream fell back to buffered I/O; --suite io requires a filesystem "
+                "supporting O_DIRECT");
+        }
+    }
+}
+
+BenchCase run_io_vram_stream_case(const GpuBenchContext& ctx, const WarpFile& file,
+                                  const std::vector<ByteRange>& ranges, uint64_t total_bytes,
+                                  uint64_t max_range_bytes, const IoBenchOptions& options) {
+    auto vram_res = CudaDeviceArena::allocate(static_cast<size_t>(max_range_bytes));
+    if (!vram_res.ok()) {
+        throw std::runtime_error("CudaDeviceArena::allocate failed: " + vram_res.error);
+    }
+    CudaDeviceArena vram_arena = std::move(*vram_res.value);
+
+    auto streamer_res = WarpVramStreamer::create(VramStreamOptions{
+        .num_threads = static_cast<size_t>(options.threads),
+        .read_mode = WarpReadMode::DirectWithFallback,
+    });
+    if (!streamer_res.ok()) {
+        throw std::runtime_error("WarpVramStreamer::create failed: " + streamer_res.error);
+    }
+    WarpVramStreamer streamer = std::move(*streamer_res.value);
+
+    auto advise_dontneed = [&]() noexcept {
+        for (const ByteRange& range : ranges) {
+            file.advise_dontneed(range.offset, range.bytes);
+        }
+    };
+
+    BenchSampleWindow window(ctx);
+    for (int i = 0; i < options.warmup; ++i) {
+        advise_dontneed();
+        stream_ranges_once(file, ranges, streamer, vram_arena);
+    }
+
+    PinnedHostMemory::global().reset_peak();
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(options.iters));
+    for (int i = 0; i < options.iters; ++i) {
+        advise_dontneed();
+        const auto t0 = std::chrono::steady_clock::now();
+        stream_ranges_once(file, ranges, streamer, vram_arena);
+        const auto t1 = std::chrono::steady_clock::now();
+        window.sample_peak();
+        const double elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+        samples.push_back((static_cast<double>(total_bytes) / kBytesPerGb) /
+                          std::max(elapsed_sec, 1e-12));
+    }
+
+    const double pinned_mib =
+        static_cast<double>(PinnedHostMemory::global().peak_pinned_bytes()) / kBytesPerMib;
+    const CaseTelemetry telemetry = window.finish();
+    advise_dontneed();
+
+    return make_io_case("io_vram_stream_bw", "vram_stream_bw", "GB/s", "higher_is_better",
+                        std::nullopt, pinned_mib, samples, telemetry);
 }
 
 __global__ void self_test_fma_kernel(float* data, size_t count, float scale, float bias) {
@@ -406,8 +388,10 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
 
     const std::vector<ByteRange> ranges = select_io_ranges(file, options.io_mib);
     uint64_t total_bytes = 0;
+    uint64_t max_range_bytes = 0;
     for (const ByteRange& range : ranges) {
         total_bytes += range.bytes;
+        max_range_bytes = std::max(max_range_bytes, range.bytes);
     }
     if (total_bytes == 0ULL) {
         throw std::runtime_error("selected .warp benchmark range is empty");
@@ -417,7 +401,7 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
     BenchResult result = ctx.make_result();
     result.model_id = std::move(model_id);
     result.model_sha256 = file.header_sha256_hex();
-    result.cases.reserve(5U);
+    result.cases.reserve(6U);
 
     // Flush dirty pages so POSIX_FADV_DONTNEED actually evicts freshly written files.
     (void)::fdatasync(file.buffered_fd());
@@ -460,9 +444,12 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
     const auto num_threads = static_cast<size_t>(options.threads);
 
     {
+        const ScopedCpuPin pin_open_core(ctx.probe_res);
         PinnedHostMemory::global().reset_peak();
         const BenchSampleWindow window(ctx);
-        for (int i = 0; i < options.warmup; ++i) {
+        const auto warmup_deadline = std::chrono::steady_clock::now() + kOpenWarmupMinDuration;
+        for (int i = 0; i < options.warmup || std::chrono::steady_clock::now() < warmup_deadline;
+             ++i) {
             auto reopened = WarpFile::open(warp_path);
             if (!reopened.ok()) {
                 throw std::runtime_error("WarpFile::open failed: " + reopened.error);
@@ -570,6 +557,8 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
     result.cases.push_back(make_io_case("io_post_vs_pre_register_speedup",
                                         "post_vs_pre_register_speedup", "x", "higher_is_better",
                                         std::nullopt, io_pinned_mib, speedups, io_telemetry));
+    result.cases.push_back(
+        run_io_vram_stream_case(ctx, file, ranges, total_bytes, max_range_bytes, options));
 
     finalize_result_telemetry(result);
     return result;

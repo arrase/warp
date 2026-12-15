@@ -178,6 +178,7 @@ void detect_hf_cache_provenance(const std::filesystem::path& input_dir, std::str
 }
 
 struct Gemma4Config {
+    WarpArchId arch_id = WarpArchId::GEMMA4_UNIFIED;
     uint64_t num_hidden_layers = 0;
     bool attention_k_eq_v = false;
     bool tie_word_embeddings = true;
@@ -239,6 +240,23 @@ Result<std::vector<std::string>> parse_layer_types(const nlohmann::json& text_cf
     return Result<std::vector<std::string>>::success(std::move(layer_types));
 }
 
+Result<WarpArchId> arch_id_from_hf_config(const nlohmann::json& config,
+                                          const nlohmann::json& text_cfg) {
+    const std::string_view root_type = find_json_string(config, "model_type");
+    const std::string_view text_type = find_json_string(text_cfg, "model_type");
+    const std::string_view model_type = !root_type.empty() ? root_type : text_type;
+    if (model_type == "gemma4_unified" || model_type == "gemma4_unified_text") {
+        return Result<WarpArchId>::success(WarpArchId::GEMMA4_UNIFIED);
+    }
+    if (model_type.empty()) {
+        return Result<WarpArchId>::failure(
+            "config.json missing model_type (expected 'gemma4_unified' or 'gemma4_unified_text')");
+    }
+    return Result<WarpArchId>::failure(std::format("unsupported model_type '{}' (expected "
+                                                   "'gemma4_unified' or 'gemma4_unified_text')",
+                                                   model_type));
+}
+
 Result<Gemma4Config> parse_gemma4_config(const nlohmann::json& config) {
     auto text_cfg_res = resolve_text_config(config);
     if (!text_cfg_res.ok()) {
@@ -246,13 +264,13 @@ Result<Gemma4Config> parse_gemma4_config(const nlohmann::json& config) {
     }
     const nlohmann::json& text_cfg = **text_cfg_res.value;
 
-    if (find_json_string(config, "model_type") != "gemma4_unified" &&
-        find_json_string(text_cfg, "model_type") != "gemma4_unified_text") {
-        return Result<Gemma4Config>::failure(
-            "unsupported model_type (expected 'gemma4_unified' or 'gemma4_unified_text')");
+    auto arch_res = arch_id_from_hf_config(config, text_cfg);
+    if (!arch_res.ok()) {
+        return Result<Gemma4Config>::failure(std::move(arch_res.error));
     }
 
     Gemma4Config out;
+    out.arch_id = *arch_res.value;
     if (const auto nlayers_it = text_cfg.find("num_hidden_layers");
         nlayers_it == text_cfg.end() || !parse_u64(*nlayers_it, out.num_hidden_layers) ||
         out.num_hidden_layers == 0ULL || out.num_hidden_layers > kMaxHiddenLayers) {
@@ -302,7 +320,7 @@ struct SliceSpec {
     std::string src_name;
 };
 
-struct Gemma4LayoutPlan {
+struct LayoutPlan {
     PlannedTensor embed_plan;
     std::vector<PlannedTensor> dense_plan;
     uint64_t embeddings_size = 0;
@@ -499,15 +517,16 @@ Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt, const 
     planned.desc.fused_slices = std::move(fused_slices);
     planned.desc.scales_offset = scales_offset;
     planned.desc.scales_size = scales_size;
-    planned.desc.scales_dtype = "BF16";
-    planned.desc.scale_layout = "tile_n64_k32";
+    planned.desc.scales_dtype = std::string(kWarpInt4ScalesDtype);
+    planned.desc.scale_layout = std::string(kWarpInt4ScaleLayout);
+    planned.desc.codes_layout = std::string(kWarpInt4CodesLayout);
     planned.desc.group_size = kWarpInt4GroupSize;
     planned.src_names = std::move(src_names);
     return Result<PlannedTensor>::success(std::move(planned));
 }
 
 Result<bool> append_dense_passthrough(const SafetensorsCheckpoint& ckpt, std::string_view name,
-                                      Gemma4LayoutPlan& plan) {
+                                      LayoutPlan& plan) {
     auto pt = plan_passthrough_tensor(ckpt, name, "dense", plan.dense_size);
     if (!pt.ok()) {
         return Result<bool>::failure(std::move(pt.error));
@@ -518,7 +537,7 @@ Result<bool> append_dense_passthrough(const SafetensorsCheckpoint& ckpt, std::st
 
 Result<bool> append_dense_passthroughs(const SafetensorsCheckpoint& ckpt, std::string_view prefix,
                                        std::span<const std::string_view> suffixes,
-                                       Gemma4LayoutPlan& plan) {
+                                       LayoutPlan& plan) {
     for (const std::string_view suffix : suffixes) {
         if (auto r = append_dense_passthrough(ckpt, std::format("{}{}", prefix, suffix), plan);
             !r.ok()) {
@@ -529,7 +548,7 @@ Result<bool> append_dense_passthroughs(const SafetensorsCheckpoint& ckpt, std::s
 }
 
 Result<bool> append_dense_int4(const SafetensorsCheckpoint& ckpt, const std::string& name,
-                               const std::vector<SliceSpec>& slices, Gemma4LayoutPlan& plan) {
+                               const std::vector<SliceSpec>& slices, LayoutPlan& plan) {
     auto pt = plan_int4_tensor(ckpt, name, slices, plan.dense_size);
     if (!pt.ok()) {
         return Result<bool>::failure(std::move(pt.error));
@@ -541,7 +560,7 @@ Result<bool> append_dense_int4(const SafetensorsCheckpoint& ckpt, const std::str
 
 Result<bool> plan_gemma4_layer_qkv(const SafetensorsCheckpoint& ckpt, const Gemma4Config& cfg,
                                    uint64_t layer_idx, const std::string& prefix,
-                                   Gemma4LayoutPlan& plan) {
+                                   LayoutPlan& plan) {
     const std::string q_name = prefix + "self_attn.q_proj.weight";
     const std::string k_name = prefix + "self_attn.k_proj.weight";
     const std::string v_name = prefix + "self_attn.v_proj.weight";
@@ -569,7 +588,7 @@ Result<bool> plan_gemma4_layer_qkv(const SafetensorsCheckpoint& ckpt, const Gemm
 }
 
 Result<bool> plan_gemma4_layer(const SafetensorsCheckpoint& ckpt, const Gemma4Config& cfg,
-                               uint64_t layer_idx, Gemma4LayoutPlan& plan) {
+                               uint64_t layer_idx, LayoutPlan& plan) {
     const std::string prefix = std::format("model.language_model.layers.{}.", layer_idx);
     constexpr std::array<std::string_view, 2> kQkNorms = {
         "self_attn.q_norm.weight",
@@ -621,27 +640,26 @@ Result<bool> plan_gemma4_layer(const SafetensorsCheckpoint& ckpt, const Gemma4Co
     return append_dense_passthroughs(ckpt, prefix, kTailWeights, plan);
 }
 
-Result<Gemma4LayoutPlan> plan_gemma4_layout(const SafetensorsCheckpoint& ckpt,
-                                            const Gemma4Config& cfg) {
-    Gemma4LayoutPlan plan;
+Result<LayoutPlan> plan_gemma4_layout(const SafetensorsCheckpoint& ckpt, const Gemma4Config& cfg) {
+    LayoutPlan plan;
     auto embed_res = plan_passthrough_tensor(ckpt, "model.language_model.embed_tokens.weight",
                                              "embeddings", plan.embeddings_size);
     if (!embed_res.ok()) {
-        return Result<Gemma4LayoutPlan>::failure(std::move(embed_res.error));
+        return Result<LayoutPlan>::failure(std::move(embed_res.error));
     }
     plan.embed_plan = std::move(*embed_res.value);
     plan.dense_plan.reserve(static_cast<size_t>((cfg.num_hidden_layers * 11ULL) + 1ULL));
 
     for (uint64_t i = 0; i < cfg.num_hidden_layers; ++i) {
         if (auto r = plan_gemma4_layer(ckpt, cfg, i, plan); !r.ok()) {
-            return Result<Gemma4LayoutPlan>::failure(std::move(r.error));
+            return Result<LayoutPlan>::failure(std::move(r.error));
         }
     }
     if (auto r = append_dense_passthrough(ckpt, "model.language_model.norm.weight", plan);
         !r.ok()) {
-        return Result<Gemma4LayoutPlan>::failure(std::move(r.error));
+        return Result<LayoutPlan>::failure(std::move(r.error));
     }
-    return Result<Gemma4LayoutPlan>::success(std::move(plan));
+    return Result<LayoutPlan>::success(std::move(plan));
 }
 
 Result<std::string> build_gemma4_meta_json(const ConvertOptions& options, WarpArchId arch_id,
@@ -980,7 +998,7 @@ std::string produce_dense_slots(const SafetensorsCheckpoint& ckpt,
 }
 
 Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
-                                  const Gemma4LayoutPlan& layout, size_t num_threads) {
+                                  const LayoutPlan& layout, size_t num_threads) {
     if (auto b = writer.begin_section("dense", kWarpAlign2M); !b.ok()) {
         return b;
     }
@@ -1038,7 +1056,7 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
                                               std::string_view meta_text,
                                               std::span<const std::byte> tokenizer_bytes,
                                               std::string_view tensor_index_text,
-                                              const Gemma4LayoutPlan& layout) {
+                                              const LayoutPlan& layout) {
     auto writer_res = WarpWriter::create(options.output_path, arch_id);
     if (!writer_res.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(writer_res.error));
@@ -1194,7 +1212,7 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options) {
         return Result<ConvertSummary>::failure(std::move(inputs_res.error));
     }
     Gemma4MetaInputs& meta_inputs = *inputs_res.value;
-    constexpr WarpArchId kArchId = WarpArchId::GEMMA4_UNIFIED;
+    const WarpArchId arch_id = meta_inputs.parsed_config.arch_id;
 
     auto ckpt_res = SafetensorsCheckpoint::open(options.input_dir);
     if (!ckpt_res.ok()) {
@@ -1207,7 +1225,7 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options) {
     if (!layout_res.ok()) {
         return Result<ConvertSummary>::failure(std::move(layout_res.error));
     }
-    const Gemma4LayoutPlan& layout = *layout_res.value;
+    const LayoutPlan& layout = *layout_res.value;
 
     WarpTensorIndex tensor_index;
     tensor_index.schema_version = 1U;
@@ -1223,12 +1241,12 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options) {
     meta_inputs.tensor_index_size = static_cast<uint64_t>(tensor_index_text.size());
     meta_inputs.embeddings_size = layout.embeddings_size;
     meta_inputs.dense_size = layout.dense_size;
-    auto meta_text_res = build_gemma4_meta_json(options, kArchId, model_id, meta_inputs);
+    auto meta_text_res = build_gemma4_meta_json(options, arch_id, model_id, meta_inputs);
     if (!meta_text_res.ok()) {
         return Result<ConvertSummary>::failure(std::move(meta_text_res.error));
     }
 
-    auto summary_res = stream_warp_sections(options, kArchId, ckpt, *meta_text_res.value,
+    auto summary_res = stream_warp_sections(options, arch_id, ckpt, *meta_text_res.value,
                                             meta_inputs.tokenizer_bytes, tensor_index_text, layout);
     if (!summary_res.ok()) {
         return Result<ConvertSummary>::failure(std::move(summary_res.error));
@@ -1237,7 +1255,7 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options) {
     ConvertSummary out;
     out.output_path = options.output_path;
     out.model_id = model_id;
-    out.arch_id = kArchId;
+    out.arch_id = arch_id;
     out.file_size = summary_res.value->file_size;
     out.header_crc32c = summary_res.value->header_crc32c;
     out.header_sha256_hex =

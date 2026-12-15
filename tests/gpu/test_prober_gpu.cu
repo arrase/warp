@@ -142,15 +142,7 @@ void verify_common_metadata(const wi_prober_result_t& res) {
     EXPECT_EQ(res.vram_budget_for_arenas_bytes,
               sat_sub_u64(res.vram_usable_bytes, res.base_runtime_overhead_bytes));
     EXPECT_NE(res.tier, static_cast<uint32_t>(WI_TIER_UNKNOWN));
-
-    EXPECT_GT(res.bf16_tflops, 0.0);
-    EXPECT_GT(res.fp8_tflops, 0.0);
-    EXPECT_GT(res.int8_tops, 0.0);
-    EXPECT_GT(res.nvfp4_tflops, 0.0);
-    EXPECT_DOUBLE_EQ(res.fp8_tflops, res.int8_tops);
-    EXPECT_DOUBLE_EQ(res.nvfp4_tflops, 2.0 * res.fp8_tflops);
-    const double expected_fp8_to_bf16 = (res.is_geforce != 0U) ? 4.0 : 2.0;
-    EXPECT_DOUBLE_EQ(res.fp8_tflops, expected_fp8_to_bf16 * res.bf16_tflops);
+    EXPECT_GT(res.sm_clock_rated_mhz, 0U);
 
     EXPECT_GT(res.cpu_physical_cores, 0U);
     EXPECT_GE(res.cpu_worker_count, 1U);
@@ -184,6 +176,47 @@ void verify_full_prober_result(const wi_prober_result_t& res, bool under_sanitiz
     } else {
         EXPECT_GT(res.gddr7_bw_gbs, 0.0);
     }
+    int mem_clock_khz = 0;
+    int mem_bus_bits = 0;
+    if (cudaDeviceGetAttribute(&mem_clock_khz, cudaDevAttrMemoryClockRate, res.device_index) ==
+            cudaSuccess &&
+        cudaDeviceGetAttribute(&mem_bus_bits, cudaDevAttrGlobalMemoryBusWidth, res.device_index) ==
+            cudaSuccess &&
+        mem_clock_khz > 0 && mem_bus_bits > 0) {
+        const double theoretical_gbs = 2.0 * static_cast<double>(mem_clock_khz) *
+                                       (static_cast<double>(mem_bus_bits) / 8.0) * 1e-6;
+        EXPECT_LE(res.gddr7_bw_gbs, theoretical_gbs);
+    } else {
+        (void)cudaGetLastError();
+    }
+
+    EXPECT_GT(res.sm_clock_mhz, 0U);
+    if (res.nvml_max_sm_clock_mhz > 0U) {
+        EXPECT_LE(res.sm_clock_mhz, res.nvml_max_sm_clock_mhz);
+    }
+
+    EXPECT_GT(res.bf16_tflops, 0.0);
+    EXPECT_GT(res.fp8_tflops, 0.0);
+    EXPECT_GT(res.int8_tops, 0.0);
+    EXPECT_GT(res.nvfp4_tflops, 0.0);
+    EXPECT_DOUBLE_EQ(res.fp8_tflops, res.int8_tops);
+    EXPECT_DOUBLE_EQ(res.nvfp4_tflops, 2.0 * res.int8_tops);
+
+    if (!under_sanitizer) {
+        const double sm_clk_mhz_total =
+            static_cast<double>(res.sm_count) * static_cast<double>(res.sm_clock_mhz);
+        const double int8_ops_per_sm_clk = (res.int8_tops * 1e6) / sm_clk_mhz_total;
+        const double bf16_ops_per_sm_clk = (res.bf16_tflops * 1e6) / sm_clk_mhz_total;
+        EXPECT_GE(int8_ops_per_sm_clk, 1900.0);
+        EXPECT_LE(int8_ops_per_sm_clk, 2100.0);
+        const bool bf16_near_512 =
+            (bf16_ops_per_sm_clk >= 512.0 * 0.94) && (bf16_ops_per_sm_clk <= 512.0 * 1.06);
+        const bool bf16_near_1024 =
+            (bf16_ops_per_sm_clk >= 1024.0 * 0.94) && (bf16_ops_per_sm_clk <= 1024.0 * 1.06);
+        EXPECT_TRUE(bf16_near_512 || bf16_near_1024)
+            << "measured BF16 ops/SM/clk=" << bf16_ops_per_sm_clk;
+    }
+
     EXPECT_GT(res.ddr_bw_gbs, 1.0);
     EXPECT_GT(res.pcie_h2d_gbs, 0.5);
     EXPECT_GT(res.pcie_d2h_gbs, 0.5);
@@ -260,10 +293,15 @@ TEST(ProberGpuTest, SkipBenchmarksFastPathAllocatesZeroBuffersAndMeetsThreeMs) {
         const wi_prober_result_t& res = results[i];
         verify_common_metadata(res);
         EXPECT_EQ(res.benchmarks_skipped, 1U);
+        EXPECT_EQ(res.sm_clock_mhz, 0U);
         EXPECT_DOUBLE_EQ(res.gddr7_bw_gbs, 0.0);
         EXPECT_DOUBLE_EQ(res.ddr_bw_gbs, 0.0);
         EXPECT_DOUBLE_EQ(res.pcie_h2d_gbs, 0.0);
         EXPECT_DOUBLE_EQ(res.pcie_d2h_gbs, 0.0);
+        EXPECT_DOUBLE_EQ(res.bf16_tflops, 0.0);
+        EXPECT_DOUBLE_EQ(res.fp8_tflops, 0.0);
+        EXPECT_DOUBLE_EQ(res.int8_tops, 0.0);
+        EXPECT_DOUBLE_EQ(res.nvfp4_tflops, 0.0);
         EXPECT_GT(res.probe_duration_ms, 0.0);
         durations_ms[i] = res.probe_duration_ms;
     }

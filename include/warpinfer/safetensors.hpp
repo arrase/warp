@@ -168,6 +168,11 @@ enum class DType : uint8_t {
     return static_cast<uint16_t>(bits >> 16U);
 }
 
+// IEEE-754 binary32 -> binary16 RNE via compiler _Float16 (__truncsfhf2 on -march=x86-64, no VEX).
+[[nodiscard]] inline uint16_t f32_to_f16(float value) noexcept {
+    return std::bit_cast<uint16_t>(static_cast<_Float16>(value));
+}
+
 struct TensorInfo {
     std::string name;
     DType dtype = DType::F32;
