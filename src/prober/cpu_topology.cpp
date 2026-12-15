@@ -12,6 +12,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <filesystem>
+#include <format>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -119,9 +120,7 @@ class ScopedCpuSet {
 
     ScopedCpuSet(const ScopedCpuSet&) = delete;
     ScopedCpuSet& operator=(const ScopedCpuSet&) = delete;
-
-    ScopedCpuSet(ScopedCpuSet&& other) noexcept
-        : set_(std::exchange(other.set_, nullptr)), bytes_(std::exchange(other.bytes_, 0U)) {}
+    ScopedCpuSet(ScopedCpuSet&&) = delete;
 
     ScopedCpuSet& operator=(ScopedCpuSet&& other) noexcept {
         if (this != &other) {
@@ -252,8 +251,9 @@ bool query_cpuid_has_hybrid() noexcept {
 }
 
 HybridCoreType query_cpuid_core_type_on_cpu(uint32_t cpu_id) noexcept {
+    using enum HybridCoreType;
     if (!pin_current_thread_to_cpu(cpu_id)) {
-        return HybridCoreType::Unknown;
+        return Unknown;
     }
 
     unsigned int eax = 0;
@@ -262,22 +262,22 @@ HybridCoreType query_cpuid_core_type_on_cpu(uint32_t cpu_id) noexcept {
     unsigned int edx = 0;
     __cpuid_count(0U, 0U, eax, ebx, ecx, edx);
     if (eax < kCpuidHybridLeaf) {
-        return HybridCoreType::Unknown;
+        return Unknown;
     }
     __cpuid_count(kCpuidHybridLeaf, 0U, eax, ebx, ecx, edx);
     const uint32_t core_type = (eax >> 24U) & 0xFFU;
-    if (core_type == static_cast<uint32_t>(HybridCoreType::Core)) {
-        return HybridCoreType::Core;
+    if (core_type == static_cast<uint32_t>(Core)) {
+        return Core;
     }
-    if (core_type == static_cast<uint32_t>(HybridCoreType::Atom)) {
-        return HybridCoreType::Atom;
+    if (core_type == static_cast<uint32_t>(Atom)) {
+        return Atom;
     }
-    return HybridCoreType::Unknown;
+    return Unknown;
 }
 
 std::vector<uint32_t> read_core_siblings(const std::filesystem::path& sys_root, uint32_t cpu_id) {
     const auto topo_dir =
-        sys_root / "devices/system/cpu" / ("cpu" + std::to_string(cpu_id)) / "topology";
+        sys_root / "devices/system/cpu" / std::format("cpu{}", cpu_id) / "topology";
     if (const auto text = read_small_regular_file(topo_dir / "core_cpus_list"); text.has_value()) {
         auto parsed = parse_cpu_list(*text);
         if (!parsed.empty()) {
@@ -342,9 +342,9 @@ struct HybridSplit {
 HybridSplit classify_by_cpuid(const std::vector<uint32_t>& physical_core_reps,
                               const CpuTopologyHooks& hooks) {
     HybridSplit split;
-    const bool cpuid_hybrid =
-        hooks.cpuid_has_hybrid.has_value() ? *hooks.cpuid_has_hybrid : query_cpuid_has_hybrid();
-    if (!cpuid_hybrid) {
+    if (const bool cpuid_hybrid =
+            hooks.cpuid_has_hybrid.has_value() ? *hooks.cpuid_has_hybrid : query_cpuid_has_hybrid();
+        !cpuid_hybrid) {
         split.p_core_ids = physical_core_reps;
         return split;
     }
@@ -378,9 +378,9 @@ HybridSplit classify_hybrid_cores(const std::vector<uint32_t>& physical_core_rep
     const auto pmu_atom_cpus = read_optional_cpu_list(hooks.sys_root / "devices/cpu_atom/cpus");
     const auto pmu_lowpower_cpus =
         read_optional_cpu_list(hooks.sys_root / "devices/cpu_lowpower/cpus");
-    const bool has_pmu_hybrid_sysfs =
-        !pmu_core_cpus.empty() || !pmu_atom_cpus.empty() || !pmu_lowpower_cpus.empty();
-    if (!has_pmu_hybrid_sysfs) {
+    if (const bool has_pmu_hybrid_sysfs =
+            !pmu_core_cpus.empty() || !pmu_atom_cpus.empty() || !pmu_lowpower_cpus.empty();
+        !has_pmu_hybrid_sysfs) {
         return classify_by_cpuid(physical_core_reps, hooks);
     }
 
@@ -446,7 +446,7 @@ class ScopedDir {
 struct BestCacheEntry {
     uint32_t level = 0;
     uint64_t size_bytes = 0;
-    std::string entry_path;
+    std::filesystem::path entry_path;
 };
 
 struct CpuLlcEntry {
@@ -462,23 +462,16 @@ struct CacheInstanceKey {
     auto operator<=>(const CacheInstanceKey&) const = default;
 };
 
-void read_cache_index_entry(std::string& entry_path, BestCacheEntry& best) {
-    const size_t entry_len = entry_path.size();
-
-    entry_path.append("/type");
-    const auto type_text = read_small_regular_file(entry_path);
-    entry_path.resize(entry_len);
+void read_cache_index_entry(const std::filesystem::path& entry_path, BestCacheEntry& best) {
+    const auto type_text = read_small_regular_file(entry_path / "type");
     if (!type_text.has_value()) {
         return;
     }
-    const std::string_view type = trim_ascii(*type_text);
-    if (type != "Unified" && type != "Data") {
+    if (const std::string_view type = trim_ascii(*type_text); type != "Unified" && type != "Data") {
         return;
     }
 
-    entry_path.append("/level");
-    const auto level_text = read_small_regular_file(entry_path);
-    entry_path.resize(entry_len);
+    const auto level_text = read_small_regular_file(entry_path / "level");
     if (!level_text.has_value()) {
         return;
     }
@@ -487,9 +480,7 @@ void read_cache_index_entry(std::string& entry_path, BestCacheEntry& best) {
         return;
     }
 
-    entry_path.append("/size");
-    const auto size_text = read_small_regular_file(entry_path);
-    entry_path.resize(entry_len);
+    const auto size_text = read_small_regular_file(entry_path / "size");
     if (!size_text.has_value()) {
         return;
     }
@@ -507,34 +498,27 @@ void read_cache_index_entry(std::string& entry_path, BestCacheEntry& best) {
 
 std::optional<CpuLlcEntry> find_cpu_llc_entry(const std::filesystem::path& sys_root,
                                               uint32_t cpu_id) {
-    std::string path_buf = (sys_root / "devices/system/cpu").string();
-    path_buf += "/cpu";
-    path_buf += std::to_string(cpu_id);
-    path_buf += "/cache";
+    const std::filesystem::path cache_dir =
+        sys_root / "devices/system/cpu" / std::format("cpu{}", cpu_id) / "cache";
 
-    const ScopedDir dir(path_buf.c_str());
+    const ScopedDir dir(cache_dir.c_str());
     if (!dir.valid()) {
         return std::nullopt;
     }
 
-    const size_t cache_dir_len = path_buf.size();
     BestCacheEntry best;
     while (const dirent* const ent = ::readdir(dir.get())) {
         if (std::strncmp(ent->d_name, "index", 5U) != 0) {
             continue;
         }
-        path_buf.resize(cache_dir_len);
-        path_buf.push_back('/');
-        path_buf.append(ent->d_name);
-        read_cache_index_entry(path_buf, best);
+        read_cache_index_entry(cache_dir / ent->d_name, best);
     }
 
     if (best.level == 0U || best.size_bytes == 0ULL) {
         return std::nullopt;
     }
 
-    best.entry_path.append("/shared_cpu_list");
-    std::vector<uint32_t> shared_cpus = read_optional_cpu_list(best.entry_path);
+    std::vector<uint32_t> shared_cpus = read_optional_cpu_list(best.entry_path / "shared_cpu_list");
     if (shared_cpus.empty()) {
         shared_cpus.push_back(cpu_id);
     }
@@ -608,8 +592,7 @@ uint64_t parse_sysfs_cache_size(std::string_view text) noexcept {
 
     uint64_t multiplier = 1ULL;
     std::string_view digits = trimmed;
-    const char suffix = trimmed.back();
-    switch (suffix) {
+    switch (const char suffix = trimmed.back(); suffix) {
     case 'K':
     case 'k':
         multiplier = kKiB;

@@ -137,6 +137,109 @@ constexpr double kSm120Nvfp4Ops = 4096.0;
     return true;
 }
 
+[[nodiscard]] nlohmann::json make_roofline_json(const wi_prober_result_t& res) {
+    const ProberRoofline roofline = prober_roofline_from_result(res);
+    return {
+        {"gddr7_bw_gbs", roofline.gddr7_bw_gbs},
+        {"ddr_bw_gbs", roofline.ddr_bw_gbs},
+        {"pcie_h2d_gbs", roofline.pcie_h2d_gbs},
+        {"pcie_d2h_gbs", roofline.pcie_d2h_gbs},
+        {"bf16_tflops", roofline.bf16_tflops},
+        {"fp8_tflops", roofline.fp8_tflops},
+        {"int8_tops", roofline.int8_tops},
+        {"nvfp4_tflops", roofline.nvfp4_tflops},
+        {"sm_clock_mhz", roofline.sm_clock_mhz},
+        {"l2_cache_bytes", roofline.l2_cache_bytes},
+        {"cpu_llc_bytes", roofline.cpu_llc_bytes},
+        {"probe_duration_ms", roofline.probe_duration_ms},
+    };
+}
+
+void append_gpu_json(nlohmann::json& root, const wi_prober_result_t& res) {
+    root["device_index"] = res.device_index;
+    root["gpu_name"] = std::string(bounded_cstr(res.gpu_name));
+    root["gpu_slug"] = std::string(bounded_cstr(res.gpu_slug));
+    root["pci_bus_id"] = std::string(bounded_cstr(res.pci_bus_id));
+    root["cuda_version"] = std::string(bounded_cstr(res.cuda_version));
+    root["driver_version"] = std::string(bounded_cstr(res.driver_version));
+    root["compute_major"] = res.compute_major;
+    root["compute_minor"] = res.compute_minor;
+    root["sm_count"] = res.sm_count;
+    root["is_geforce"] = res.is_geforce != 0U;
+    root["is_desktop"] = res.is_desktop != 0U;
+    root["nvml_available"] = res.nvml_available != 0U;
+    root["gpu_numa_node"] = res.gpu_numa_node;
+    root["sm_clock_khz"] = res.sm_clock_khz;
+    root["sm_clock_mhz"] = res.sm_clock_mhz;
+    root["nvml_max_sm_clock_mhz"] = res.nvml_max_sm_clock_mhz;
+    root["nvml_active_sm_clock_mhz"] = res.nvml_active_sm_clock_mhz;
+    root["pcie_curr_gen"] = res.pcie_curr_gen;
+    root["pcie_curr_width"] = res.pcie_curr_width;
+    root["pcie_max_gen"] = res.pcie_max_gen;
+    root["pcie_max_width"] = res.pcie_max_width;
+    root["l2_cache_bytes"] = res.l2_cache_bytes;
+}
+
+void append_budget_json(nlohmann::json& root, const wi_prober_result_t& res) {
+    root["tier"] = wi_tier_name(static_cast<wi_gpu_tier_t>(res.tier));
+    root["tier_default_profile"] =
+        wi_profile_name(static_cast<wi_profile_t>(res.tier_default_profile));
+    root["cpu_moe_capable"] = res.cpu_moe_capable != 0U;
+    root["green_ctx_enabled"] = res.green_ctx_enabled != 0U;
+    root["green_ctx_p0_sms"] = res.green_ctx_p0_sms;
+    root["green_ctx_backfill_sms"] = res.green_ctx_backfill_sms;
+    root["p2_quantum_us"] = res.p2_quantum_us;
+    root["vram_total_bytes"] = res.vram_total_bytes;
+    root["vram_free_bytes"] = res.vram_free_bytes;
+    root["vram_usable_bytes"] = res.vram_usable_bytes;
+    root["desktop_reserve_bytes"] = res.desktop_reserve_bytes;
+    root["va_scratch_bytes"] = res.va_scratch_bytes;
+    root["cuda_graphs_pool_bytes"] = res.cuda_graphs_pool_bytes;
+    root["cublaslt_workspaces_bytes"] = res.cublaslt_workspaces_bytes;
+    root["base_runtime_overhead_bytes"] = res.base_runtime_overhead_bytes;
+    root["vram_budget_for_arenas_bytes"] = res.vram_budget_for_arenas_bytes;
+}
+
+void append_cpu_json(nlohmann::json& root, const wi_prober_result_t& res) {
+    const size_t worker_count =
+        std::min<size_t>(res.cpu_worker_count, static_cast<size_t>(WI_PROBER_MAX_WORKERS));
+    nlohmann::json worker_ids = nlohmann::json::array();
+    for (size_t i = 0; i < worker_count; ++i) {
+        worker_ids.push_back(res.worker_cpu_ids[i]);
+    }
+    root["cpu_model"] = std::string(bounded_cstr(res.cpu_model));
+    root["numa_node_count"] = res.numa_node_count;
+    root["cpu_isa"] = wi_cpu_isa_name(static_cast<wi_cpu_isa_t>(res.cpu_isa));
+    root["cpu_physical_cores"] = res.cpu_physical_cores;
+    root["cpu_p_cores"] = res.cpu_p_cores;
+    root["cpu_e_cores"] = res.cpu_e_cores;
+    root["cpu_worker_count"] = res.cpu_worker_count;
+    root["cpu_is_hybrid"] = res.cpu_is_hybrid != 0U;
+    root["worker_cpu_ids"] = std::move(worker_ids);
+    root["cpu_llc_bytes"] = res.cpu_llc_bytes;
+}
+
+void append_host_memory_json(nlohmann::json& root, const wi_prober_result_t& res) {
+    root["cma_nohugepage_required"] = res.cma_nohugepage_required != 0U;
+    root["cgroup_limited"] = res.cgroup_limited != 0U;
+    root["host_mem_total_bytes"] = res.host_mem_total_bytes;
+    root["host_mem_available_bytes"] = res.host_mem_available_bytes;
+    root["cma_total_bytes"] = res.cma_total_bytes;
+    root["cma_free_bytes"] = res.cma_free_bytes;
+    root["cgroup_limit_bytes"] = res.cgroup_limit_bytes;
+    root["cgroup_current_bytes"] = res.cgroup_current_bytes;
+    root["cgroup_inactive_file_bytes"] = res.cgroup_inactive_file_bytes;
+    root["cgroup_available_bytes"] = res.cgroup_available_bytes;
+    root["effective_host_total_bytes"] = res.effective_host_total_bytes;
+    root["effective_host_avail_bytes"] = res.effective_host_avail_bytes;
+    root["os_ram_reserve_bytes"] = res.os_ram_reserve_bytes;
+    root["max_pinned_ram_budget_bytes"] = res.max_pinned_ram_budget_bytes;
+    root["rlimit_memlock_bytes"] = res.rlimit_memlock_bytes;
+    root["vm_lck_bytes"] = res.vm_lck_bytes;
+    root["rlimit_memlock_remaining_bytes"] = res.rlimit_memlock_remaining_bytes;
+    root["max_mlock_budget_bytes"] = res.max_mlock_budget_bytes;
+}
+
 } // namespace
 
 bool classify_is_geforce(std::optional<uint32_t> nvml_brand, std::string_view gpu_name) noexcept {
@@ -509,106 +612,14 @@ std::string format_probe_result_text(const wi_prober_result_t& res) {
 }
 
 std::string probe_result_to_json(const wi_prober_result_t& res) {
-    const size_t worker_count =
-        std::min<size_t>(res.cpu_worker_count, static_cast<size_t>(WI_PROBER_MAX_WORKERS));
-    nlohmann::json worker_ids = nlohmann::json::array();
-    for (size_t i = 0; i < worker_count; ++i) {
-        worker_ids.push_back(res.worker_cpu_ids[i]);
-    }
-
-    const ProberRoofline roofline = prober_roofline_from_result(res);
-    nlohmann::json roofline_json{
-        {"gddr7_bw_gbs", roofline.gddr7_bw_gbs},
-        {"ddr_bw_gbs", roofline.ddr_bw_gbs},
-        {"pcie_h2d_gbs", roofline.pcie_h2d_gbs},
-        {"pcie_d2h_gbs", roofline.pcie_d2h_gbs},
-        {"bf16_tflops", roofline.bf16_tflops},
-        {"fp8_tflops", roofline.fp8_tflops},
-        {"int8_tops", roofline.int8_tops},
-        {"nvfp4_tflops", roofline.nvfp4_tflops},
-        {"sm_clock_mhz", roofline.sm_clock_mhz},
-        {"l2_cache_bytes", roofline.l2_cache_bytes},
-        {"cpu_llc_bytes", roofline.cpu_llc_bytes},
-        {"probe_duration_ms", roofline.probe_duration_ms},
-    };
-
-    const std::string_view tier_name = wi_tier_name(static_cast<wi_gpu_tier_t>(res.tier));
-    const std::string_view profile_name =
-        wi_profile_name(static_cast<wi_profile_t>(res.tier_default_profile));
-    const std::string_view cpu_isa_name = wi_cpu_isa_name(static_cast<wi_cpu_isa_t>(res.cpu_isa));
-
-    const nlohmann::json root{
-        {"device_index", res.device_index},
-        {"gpu_name", std::string(bounded_cstr(res.gpu_name))},
-        {"gpu_slug", std::string(bounded_cstr(res.gpu_slug))},
-        {"pci_bus_id", std::string(bounded_cstr(res.pci_bus_id))},
-        {"cuda_version", std::string(bounded_cstr(res.cuda_version))},
-        {"driver_version", std::string(bounded_cstr(res.driver_version))},
-        {"cpu_model", std::string(bounded_cstr(res.cpu_model))},
-        {"compute_major", res.compute_major},
-        {"compute_minor", res.compute_minor},
-        {"sm_count", res.sm_count},
-        {"is_geforce", res.is_geforce != 0U},
-        {"is_desktop", res.is_desktop != 0U},
-        {"nvml_available", res.nvml_available != 0U},
-        {"gpu_numa_node", res.gpu_numa_node},
-        {"numa_node_count", res.numa_node_count},
-        {"sm_clock_khz", res.sm_clock_khz},
-        {"sm_clock_mhz", res.sm_clock_mhz},
-        {"nvml_max_sm_clock_mhz", res.nvml_max_sm_clock_mhz},
-        {"nvml_active_sm_clock_mhz", res.nvml_active_sm_clock_mhz},
-        {"pcie_curr_gen", res.pcie_curr_gen},
-        {"pcie_curr_width", res.pcie_curr_width},
-        {"pcie_max_gen", res.pcie_max_gen},
-        {"pcie_max_width", res.pcie_max_width},
-        {"tier", tier_name},
-        {"tier_default_profile", profile_name},
-        {"cpu_moe_capable", res.cpu_moe_capable != 0U},
-        {"green_ctx_enabled", res.green_ctx_enabled != 0U},
-        {"green_ctx_p0_sms", res.green_ctx_p0_sms},
-        {"green_ctx_backfill_sms", res.green_ctx_backfill_sms},
-        {"p2_quantum_us", res.p2_quantum_us},
-        {"benchmarks_skipped", res.benchmarks_skipped != 0U},
-        {"cpu_isa", cpu_isa_name},
-        {"cpu_physical_cores", res.cpu_physical_cores},
-        {"cpu_p_cores", res.cpu_p_cores},
-        {"cpu_e_cores", res.cpu_e_cores},
-        {"cpu_worker_count", res.cpu_worker_count},
-        {"cpu_is_hybrid", res.cpu_is_hybrid != 0U},
-        {"worker_cpu_ids", std::move(worker_ids)},
-        {"cma_nohugepage_required", res.cma_nohugepage_required != 0U},
-        {"cgroup_limited", res.cgroup_limited != 0U},
-        {"l2_cache_bytes", res.l2_cache_bytes},
-        {"vram_total_bytes", res.vram_total_bytes},
-        {"vram_free_bytes", res.vram_free_bytes},
-        {"vram_usable_bytes", res.vram_usable_bytes},
-        {"desktop_reserve_bytes", res.desktop_reserve_bytes},
-        {"va_scratch_bytes", res.va_scratch_bytes},
-        {"cuda_graphs_pool_bytes", res.cuda_graphs_pool_bytes},
-        {"cublaslt_workspaces_bytes", res.cublaslt_workspaces_bytes},
-        {"base_runtime_overhead_bytes", res.base_runtime_overhead_bytes},
-        {"vram_budget_for_arenas_bytes", res.vram_budget_for_arenas_bytes},
-        {"cpu_llc_bytes", res.cpu_llc_bytes},
-        {"host_mem_total_bytes", res.host_mem_total_bytes},
-        {"host_mem_available_bytes", res.host_mem_available_bytes},
-        {"cma_total_bytes", res.cma_total_bytes},
-        {"cma_free_bytes", res.cma_free_bytes},
-        {"cgroup_limit_bytes", res.cgroup_limit_bytes},
-        {"cgroup_current_bytes", res.cgroup_current_bytes},
-        {"cgroup_inactive_file_bytes", res.cgroup_inactive_file_bytes},
-        {"cgroup_available_bytes", res.cgroup_available_bytes},
-        {"effective_host_total_bytes", res.effective_host_total_bytes},
-        {"effective_host_avail_bytes", res.effective_host_avail_bytes},
-        {"os_ram_reserve_bytes", res.os_ram_reserve_bytes},
-        {"max_pinned_ram_budget_bytes", res.max_pinned_ram_budget_bytes},
-        {"rlimit_memlock_bytes", res.rlimit_memlock_bytes},
-        {"vm_lck_bytes", res.vm_lck_bytes},
-        {"rlimit_memlock_remaining_bytes", res.rlimit_memlock_remaining_bytes},
-        {"max_mlock_budget_bytes", res.max_mlock_budget_bytes},
-        {"probe_duration_ms", res.probe_duration_ms},
-        {"prober_roofline", std::move(roofline_json)},
-    };
-
+    nlohmann::json root = nlohmann::json::object();
+    append_gpu_json(root, res);
+    append_budget_json(root, res);
+    append_cpu_json(root, res);
+    append_host_memory_json(root, res);
+    root["benchmarks_skipped"] = res.benchmarks_skipped != 0U;
+    root["probe_duration_ms"] = res.probe_duration_ms;
+    root["prober_roofline"] = make_roofline_json(res);
     return root.dump(2);
 }
 
@@ -640,8 +651,7 @@ int run_probe_cli(std::span<const std::string_view> args, const ProbeRunFn& run_
     wi_prober_result_t result{};
     result.struct_size = static_cast<uint32_t>(sizeof(result));
 
-    const wi_status_t status = run_fn(&opts, &result);
-    if (status != WI_OK) {
+    if (const wi_status_t status = run_fn(&opts, &result); status != WI_OK) {
         err << "error: wi_prober_run failed with " << wi_status_name(status) << " ("
             << static_cast<int>(status) << ")\n";
         return 1;

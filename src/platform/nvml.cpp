@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -40,6 +42,14 @@ struct CachedDeviceStaticInfo {
     std::optional<uint32_t> max_pcie_width;
 };
 
+struct TransparentStringHash {
+    using is_transparent = void;
+
+    [[nodiscard]] size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+};
+
 template <typename Fn> bool load_symbol(DlHandle* handle, const char* name, Fn& out) noexcept {
     const auto* sym = ::dlsym(handle, name);
     if (sym == nullptr) {
@@ -53,8 +63,8 @@ template <typename Fn> bool load_symbol(DlHandle* handle, const char* name, Fn& 
     return true;
 }
 
-std::optional<uint32_t> query_device_uint(int (*fn)(NvmlDevice*, unsigned int*),
-                                          NvmlDevice* device) noexcept {
+template <typename QueryFn>
+std::optional<uint32_t> query_device_uint(QueryFn fn, NvmlDevice* device) noexcept {
     if (fn == nullptr) {
         return std::nullopt;
     }
@@ -65,8 +75,9 @@ std::optional<uint32_t> query_device_uint(int (*fn)(NvmlDevice*, unsigned int*),
     return static_cast<uint32_t>(value);
 }
 
-std::optional<uint32_t> query_indexed_uint(int (*fn)(NvmlDevice*, int, unsigned int*),
-                                           NvmlDevice* device, int index) noexcept {
+template <typename IndexedQueryFn>
+std::optional<uint32_t> query_indexed_uint(IndexedQueryFn fn, NvmlDevice* device,
+                                           int index) noexcept {
     if (fn == nullptr) {
         return std::nullopt;
     }
@@ -89,7 +100,8 @@ std::optional<double> find_self_vram_mib(std::span<const NvmlProcessInfoV2> info
 
 } // namespace
 
-struct NvmlSession::Backend {
+class NvmlSession::Backend {
+  public:
     using InitFn = int (*)();
     using ShutdownFn = int (*)();
     using DriverVersionFn = int (*)(char*, unsigned int);
@@ -102,57 +114,58 @@ struct NvmlSession::Backend {
     using MemoryInfoV2Fn = int (*)(NvmlDevice*, NvmlMemoryV2*);
     using ProcessesFn = int (*)(NvmlDevice*, unsigned int*, NvmlProcessInfoV2*);
 
+    struct Symbols {
+        InitFn fn_init = nullptr;
+        ShutdownFn fn_shutdown = nullptr;
+        DriverVersionFn fn_driver_version = nullptr;
+        DeviceByPciBusIdFn fn_device_by_pci = nullptr;
+        ClockInfoFn fn_clock_info = nullptr;
+        ClockInfoFn fn_max_clock_info = nullptr;
+        DeviceUintFn fn_power_usage = nullptr;
+        TemperatureFn fn_temperature = nullptr;
+        ClocksEventReasonsFn fn_clocks_event_reasons = nullptr;
+        MemoryInfoFn fn_memory_info = nullptr;
+        MemoryInfoV2Fn fn_memory_info_v2 = nullptr;
+        ProcessesFn fn_compute_processes = nullptr;
+        ProcessesFn fn_graphics_processes = nullptr;
+        DeviceUintFn fn_brand = nullptr;
+        DeviceUintFn fn_display_active = nullptr;
+        DeviceUintFn fn_curr_pcie_gen = nullptr;
+        DeviceUintFn fn_curr_pcie_width = nullptr;
+        DeviceUintFn fn_max_pcie_gen = nullptr;
+        DeviceUintFn fn_max_pcie_width = nullptr;
+    };
+
     DlHandle* handle = nullptr;
     bool immortal = false;
     bool initialized = false;
-    InitFn fn_init = nullptr;
-    ShutdownFn fn_shutdown = nullptr;
-    DriverVersionFn fn_driver_version = nullptr;
-    DeviceByPciBusIdFn fn_device_by_pci = nullptr;
-    ClockInfoFn fn_clock_info = nullptr;
-    ClockInfoFn fn_max_clock_info = nullptr;
-    DeviceUintFn fn_power_usage = nullptr;
-    TemperatureFn fn_temperature = nullptr;
-    ClocksEventReasonsFn fn_clocks_event_reasons = nullptr;
-    MemoryInfoFn fn_memory_info = nullptr;
-    MemoryInfoV2Fn fn_memory_info_v2 = nullptr;
-    ProcessesFn fn_compute_processes = nullptr;
-    ProcessesFn fn_graphics_processes = nullptr;
-    DeviceUintFn fn_brand = nullptr;
-    DeviceUintFn fn_display_active = nullptr;
-    DeviceUintFn fn_curr_pcie_gen = nullptr;
-    DeviceUintFn fn_curr_pcie_width = nullptr;
-    DeviceUintFn fn_max_pcie_gen = nullptr;
-    DeviceUintFn fn_max_pcie_width = nullptr;
-
+    Symbols syms{};
     std::string cached_driver_version;
-    mutable std::mutex cache_mu;
-    mutable std::unordered_map<std::string, NvmlDevice*> pci_device_cache;
-    mutable std::unordered_map<NvmlDevice*, CachedDeviceStaticInfo> static_device_cache;
 
     Backend(DlHandle* dl_handle, bool is_immortal) noexcept
         : handle(dl_handle), immortal(is_immortal) {
-        load_symbol(handle, "nvmlInit_v2", fn_init);
-        load_symbol(handle, "nvmlShutdown", fn_shutdown);
-        load_symbol(handle, "nvmlSystemGetDriverVersion", fn_driver_version);
-        load_symbol(handle, "nvmlDeviceGetHandleByPciBusId_v2", fn_device_by_pci);
-        load_symbol(handle, "nvmlDeviceGetClockInfo", fn_clock_info);
-        load_symbol(handle, "nvmlDeviceGetMaxClockInfo", fn_max_clock_info);
-        load_symbol(handle, "nvmlDeviceGetPowerUsage", fn_power_usage);
-        load_symbol(handle, "nvmlDeviceGetTemperature", fn_temperature);
-        load_symbol(handle, "nvmlDeviceGetCurrentClocksEventReasons", fn_clocks_event_reasons);
-        load_symbol(handle, "nvmlDeviceGetMemoryInfo", fn_memory_info);
-        load_symbol(handle, "nvmlDeviceGetMemoryInfo_v2", fn_memory_info_v2);
-        load_symbol(handle, "nvmlDeviceGetComputeRunningProcesses_v3", fn_compute_processes);
-        load_symbol(handle, "nvmlDeviceGetGraphicsRunningProcesses_v3", fn_graphics_processes);
-        load_symbol(handle, "nvmlDeviceGetBrand", fn_brand);
-        load_symbol(handle, "nvmlDeviceGetDisplayActive", fn_display_active);
-        load_symbol(handle, "nvmlDeviceGetCurrPcieLinkGeneration", fn_curr_pcie_gen);
-        load_symbol(handle, "nvmlDeviceGetCurrPcieLinkWidth", fn_curr_pcie_width);
-        load_symbol(handle, "nvmlDeviceGetMaxPcieLinkGeneration", fn_max_pcie_gen);
-        load_symbol(handle, "nvmlDeviceGetMaxPcieLinkWidth", fn_max_pcie_width);
+        load_symbol(handle, "nvmlInit_v2", syms.fn_init);
+        load_symbol(handle, "nvmlShutdown", syms.fn_shutdown);
+        load_symbol(handle, "nvmlSystemGetDriverVersion", syms.fn_driver_version);
+        load_symbol(handle, "nvmlDeviceGetHandleByPciBusId_v2", syms.fn_device_by_pci);
+        load_symbol(handle, "nvmlDeviceGetClockInfo", syms.fn_clock_info);
+        load_symbol(handle, "nvmlDeviceGetMaxClockInfo", syms.fn_max_clock_info);
+        load_symbol(handle, "nvmlDeviceGetPowerUsage", syms.fn_power_usage);
+        load_symbol(handle, "nvmlDeviceGetTemperature", syms.fn_temperature);
+        load_symbol(handle, "nvmlDeviceGetCurrentClocksEventReasons", syms.fn_clocks_event_reasons);
+        load_symbol(handle, "nvmlDeviceGetMemoryInfo", syms.fn_memory_info);
+        load_symbol(handle, "nvmlDeviceGetMemoryInfo_v2", syms.fn_memory_info_v2);
+        load_symbol(handle, "nvmlDeviceGetComputeRunningProcesses_v3", syms.fn_compute_processes);
+        load_symbol(handle, "nvmlDeviceGetGraphicsRunningProcesses_v3", syms.fn_graphics_processes);
+        load_symbol(handle, "nvmlDeviceGetBrand", syms.fn_brand);
+        load_symbol(handle, "nvmlDeviceGetDisplayActive", syms.fn_display_active);
+        load_symbol(handle, "nvmlDeviceGetCurrPcieLinkGeneration", syms.fn_curr_pcie_gen);
+        load_symbol(handle, "nvmlDeviceGetCurrPcieLinkWidth", syms.fn_curr_pcie_width);
+        load_symbol(handle, "nvmlDeviceGetMaxPcieLinkGeneration", syms.fn_max_pcie_gen);
+        load_symbol(handle, "nvmlDeviceGetMaxPcieLinkWidth", syms.fn_max_pcie_width);
 
-        if (fn_init != nullptr && fn_shutdown != nullptr && fn_init() == kNvmlSuccess) {
+        if (syms.fn_init != nullptr && syms.fn_shutdown != nullptr &&
+            syms.fn_init() == kNvmlSuccess) {
             initialized = true;
         }
     }
@@ -161,8 +174,8 @@ struct NvmlSession::Backend {
         if (immortal) {
             return;
         }
-        if (initialized && fn_shutdown != nullptr) {
-            fn_shutdown();
+        if (initialized && syms.fn_shutdown != nullptr) {
+            syms.fn_shutdown();
         }
         if (handle != nullptr) {
             ::dlclose(handle);
@@ -175,28 +188,41 @@ struct NvmlSession::Backend {
     Backend& operator=(Backend&&) = delete;
 
     void init_cached_driver_version() {
-        if (fn_driver_version == nullptr) {
+        if (syms.fn_driver_version == nullptr) {
             return;
         }
         std::array<char, kNvmlDriverVersionBufSize> buf{};
-        if (fn_driver_version(buf.data(), kNvmlDriverVersionBufSize) != kNvmlSuccess) {
+        if (syms.fn_driver_version(buf.data(), kNvmlDriverVersionBufSize) != kNvmlSuccess) {
             return;
         }
         buf.back() = '\0';
         cached_driver_version = buf.data();
     }
 
+    [[nodiscard]] NvmlDevice* find_cached_pci_device(std::string_view key) const {
+        const std::scoped_lock lock(cache_mu_);
+        if (const auto it = pci_device_cache_.find(key); it != pci_device_cache_.end()) {
+            return it->second;
+        }
+        return nullptr;
+    }
+
+    void cache_pci_device(std::string_view key, NvmlDevice* device) const {
+        const std::scoped_lock lock(cache_mu_);
+        pci_device_cache_.try_emplace(std::string(key), device);
+    }
+
     template <typename QueryFn>
-    std::optional<uint32_t>
+    [[nodiscard]] std::optional<uint32_t>
     query_cached_static_u32(NvmlDevice* device,
                             std::optional<uint32_t> CachedDeviceStaticInfo::* field,
                             QueryFn query_fn) const noexcept {
         std::optional<uint32_t> value;
         try {
             {
-                const std::scoped_lock lock(cache_mu);
-                if (const auto it = static_device_cache.find(device);
-                    it != static_device_cache.end() && (it->second.*field).has_value()) {
+                const std::scoped_lock lock(cache_mu_);
+                if (const auto it = static_device_cache_.find(device);
+                    it != static_device_cache_.end() && (it->second.*field).has_value()) {
                     return it->second.*field;
                 }
             }
@@ -204,18 +230,19 @@ struct NvmlSession::Backend {
             if (!value.has_value()) {
                 return std::nullopt;
             }
-            const std::scoped_lock lock(cache_mu);
-            static_device_cache[device].*field = value;
+            const std::scoped_lock lock(cache_mu_);
+            static_device_cache_[device].*field = value;
             return value;
         } catch (...) {
             return value.has_value() ? value : query_fn();
         }
     }
 
-    std::optional<uint32_t>
+    template <typename Getter>
+    [[nodiscard]] std::optional<uint32_t>
     query_cached_device_uint(NvmlDevice* device,
                              std::optional<uint32_t> CachedDeviceStaticInfo::* field,
-                             DeviceUintFn fn) const noexcept {
+                             Getter fn) const noexcept {
         if (fn == nullptr) {
             return std::nullopt;
         }
@@ -223,8 +250,8 @@ struct NvmlSession::Backend {
             device, field, [fn, device]() noexcept { return query_device_uint(fn, device); });
     }
 
-    static std::shared_ptr<const Backend> create(const char* library_path,
-                                                 bool is_immortal) noexcept {
+    [[nodiscard]] static std::shared_ptr<const Backend> create(const char* library_path,
+                                                               bool is_immortal) noexcept {
         if (library_path == nullptr) {
             return {};
         }
@@ -254,12 +281,18 @@ struct NvmlSession::Backend {
         return backend;
     }
 
-    static std::shared_ptr<const Backend> shared() noexcept {
+    [[nodiscard]] static std::shared_ptr<const Backend> shared() noexcept {
         // Immortal heap root avoids static destruction order issues while staying LSan-reachable.
         static const auto* const kShared =
             new (std::nothrow) std::shared_ptr<const Backend>(create(kDefaultNvmlLibrary, true));
         return kShared != nullptr ? *kShared : std::shared_ptr<const Backend>{};
     }
+
+  private:
+    mutable std::mutex cache_mu_;
+    mutable std::unordered_map<std::string, NvmlDevice*, TransparentStringHash, std::equal_to<>>
+        pci_device_cache_;
+    mutable std::unordered_map<NvmlDevice*, CachedDeviceStaticInfo> static_device_cache_;
 };
 
 NvmlSession::NvmlSession(const char* library_path) noexcept {
@@ -296,30 +329,26 @@ std::string NvmlSession::driver_version() const {
 }
 
 NvmlDevice* NvmlSession::device_by_pci_bus_id(const char* pci_bus_id) const noexcept {
-    if (!available() || pci_bus_id == nullptr || backend_->fn_device_by_pci == nullptr) {
+    if (!available() || pci_bus_id == nullptr || backend_->syms.fn_device_by_pci == nullptr) {
         return nullptr;
     }
+    const std::string_view key(pci_bus_id);
     NvmlDevice* device = nullptr;
     try {
-        const std::string key(pci_bus_id);
-        {
-            const std::scoped_lock lock(backend_->cache_mu);
-            if (const auto it = backend_->pci_device_cache.find(key);
-                it != backend_->pci_device_cache.end()) {
-                return it->second;
-            }
+        if (NvmlDevice* cached = backend_->find_cached_pci_device(key); cached != nullptr) {
+            return cached;
         }
-        if (backend_->fn_device_by_pci(pci_bus_id, &device) != kNvmlSuccess || device == nullptr) {
+        if (backend_->syms.fn_device_by_pci(pci_bus_id, &device) != kNvmlSuccess ||
+            device == nullptr) {
             return nullptr;
         }
-        const std::scoped_lock lock(backend_->cache_mu);
-        backend_->pci_device_cache.emplace(key, device);
+        backend_->cache_pci_device(key, device);
         return device;
     } catch (...) {
         if (device != nullptr) {
             return device;
         }
-        if (backend_->fn_device_by_pci(pci_bus_id, &device) != kNvmlSuccess) {
+        if (backend_->syms.fn_device_by_pci(pci_bus_id, &device) != kNvmlSuccess) {
             return nullptr;
         }
         return device;
@@ -327,26 +356,27 @@ NvmlDevice* NvmlSession::device_by_pci_bus_id(const char* pci_bus_id) const noex
 }
 
 std::optional<NvmlSample> NvmlSession::sample_device(NvmlDevice* device) const noexcept {
-    if (!available() || device == nullptr || backend_->fn_clocks_event_reasons == nullptr) {
+    if (!available() || device == nullptr || backend_->syms.fn_clocks_event_reasons == nullptr) {
         return std::nullopt;
     }
 
     unsigned long long reasons = 0;
-    if (backend_->fn_clocks_event_reasons(device, &reasons) != kNvmlSuccess) {
+    if (backend_->syms.fn_clocks_event_reasons(device, &reasons) != kNvmlSuccess) {
         return std::nullopt;
     }
 
     NvmlSample sample;
     sample.clocks_event_reasons = static_cast<uint64_t>(reasons);
     sample.sm_clock_mhz =
-        query_indexed_uint(backend_->fn_clock_info, device, kNvmlClockSm).value_or(0U);
+        query_indexed_uint(backend_->syms.fn_clock_info, device, kNvmlClockSm).value_or(0U);
     sample.mem_clock_mhz =
-        query_indexed_uint(backend_->fn_clock_info, device, kNvmlClockMem).value_or(0U);
-    if (const auto power_mw = query_device_uint(backend_->fn_power_usage, device)) {
+        query_indexed_uint(backend_->syms.fn_clock_info, device, kNvmlClockMem).value_or(0U);
+    if (const auto power_mw = query_device_uint(backend_->syms.fn_power_usage, device);
+        power_mw.has_value()) {
         sample.power_w = static_cast<double>(*power_mw) / 1000.0;
     }
     sample.temp_c =
-        query_indexed_uint(backend_->fn_temperature, device, kNvmlTemperatureGpu).value_or(0U);
+        query_indexed_uint(backend_->syms.fn_temperature, device, kNvmlTemperatureGpu).value_or(0U);
     return sample;
 }
 
@@ -354,10 +384,10 @@ std::optional<NvmlMemoryBytes> NvmlSession::query_memory_bytes(NvmlDevice* devic
     if (!available() || device == nullptr) {
         return std::nullopt;
     }
-    if (backend_->fn_memory_info_v2 != nullptr) {
+    if (backend_->syms.fn_memory_info_v2 != nullptr) {
         NvmlMemoryV2 mem{};
         mem.version = kNvmlMemoryV2Version;
-        if (backend_->fn_memory_info_v2(device, &mem) == kNvmlSuccess) {
+        if (backend_->syms.fn_memory_info_v2(device, &mem) == kNvmlSuccess) {
             return NvmlMemoryBytes{
                 .total_bytes = static_cast<uint64_t>(mem.total),
                 .reserved_bytes = static_cast<uint64_t>(mem.reserved),
@@ -367,9 +397,9 @@ std::optional<NvmlMemoryBytes> NvmlSession::query_memory_bytes(NvmlDevice* devic
             };
         }
     }
-    if (backend_->fn_memory_info != nullptr) {
+    if (backend_->syms.fn_memory_info != nullptr) {
         NvmlMemory mem{};
-        if (backend_->fn_memory_info(device, &mem) == kNvmlSuccess) {
+        if (backend_->syms.fn_memory_info(device, &mem) == kNvmlSuccess) {
             return NvmlMemoryBytes{
                 .total_bytes = static_cast<uint64_t>(mem.total),
                 .reserved_bytes = 0,
@@ -391,13 +421,13 @@ std::optional<double> NvmlSession::query_total_vram_mib(NvmlDevice* device) cons
 }
 
 std::optional<double> NvmlSession::current_process_vram_mib(NvmlDevice* device) const {
-    if (!available() || device == nullptr || backend_->fn_compute_processes == nullptr) {
+    if (!available() || device == nullptr || backend_->syms.fn_compute_processes == nullptr) {
         return std::nullopt;
     }
 
     std::array<NvmlProcessInfoV2, kInitialProcessBufSize> stack_buf{};
     auto count = static_cast<unsigned int>(stack_buf.size());
-    int status = backend_->fn_compute_processes(device, &count, stack_buf.data());
+    int status = backend_->syms.fn_compute_processes(device, &count, stack_buf.data());
     if (status == kNvmlSuccess) {
         return find_self_vram_mib(
             std::span(stack_buf).first(std::min<size_t>(count, stack_buf.size())));
@@ -414,7 +444,7 @@ std::optional<double> NvmlSession::current_process_vram_mib(NvmlDevice* device) 
         }
         heap_buf.resize(static_cast<size_t>(count) + kProcessBufSlack);
         count = static_cast<unsigned int>(heap_buf.size());
-        status = backend_->fn_compute_processes(device, &count, heap_buf.data());
+        status = backend_->syms.fn_compute_processes(device, &count, heap_buf.data());
         if (status != kNvmlErrorInsufficientSize) {
             break;
         }
@@ -431,14 +461,14 @@ std::optional<uint32_t> NvmlSession::query_brand(NvmlDevice* device) const noexc
         return std::nullopt;
     }
     return backend_->query_cached_device_uint(device, &CachedDeviceStaticInfo::brand,
-                                              backend_->fn_brand);
+                                              backend_->syms.fn_brand);
 }
 
 std::optional<bool> NvmlSession::query_display_active(NvmlDevice* device) const noexcept {
     if (!available() || device == nullptr) {
         return std::nullopt;
     }
-    const auto state = query_device_uint(backend_->fn_display_active, device);
+    const auto state = query_device_uint(backend_->syms.fn_display_active, device);
     if (!state.has_value()) {
         return std::nullopt;
     }
@@ -447,25 +477,25 @@ std::optional<bool> NvmlSession::query_display_active(NvmlDevice* device) const 
 
 std::optional<uint32_t>
 NvmlSession::query_graphics_process_count(NvmlDevice* device) const noexcept {
-    if (!available() || device == nullptr || backend_->fn_graphics_processes == nullptr) {
+    if (!available() || device == nullptr || backend_->syms.fn_graphics_processes == nullptr) {
         return std::nullopt;
     }
     unsigned int count = 1;
     NvmlProcessInfoV2 dummy{};
-    const int status = backend_->fn_graphics_processes(device, &count, &dummy);
-    if (status == kNvmlSuccess || status == kNvmlErrorInsufficientSize) {
+    if (const int status = backend_->syms.fn_graphics_processes(device, &count, &dummy);
+        status == kNvmlSuccess || status == kNvmlErrorInsufficientSize) {
         return static_cast<uint32_t>(count);
     }
     return std::nullopt;
 }
 
 std::optional<uint32_t> NvmlSession::query_max_sm_clock_mhz(NvmlDevice* device) const noexcept {
-    if (!available() || device == nullptr || backend_->fn_max_clock_info == nullptr) {
+    if (!available() || device == nullptr || backend_->syms.fn_max_clock_info == nullptr) {
         return std::nullopt;
     }
     return backend_->query_cached_static_u32(
         device, &CachedDeviceStaticInfo::max_sm_clock_mhz, [this, device]() noexcept {
-            return query_indexed_uint(backend_->fn_max_clock_info, device, kNvmlClockSm);
+            return query_indexed_uint(backend_->syms.fn_max_clock_info, device, kNvmlClockSm);
         });
 }
 
@@ -473,7 +503,7 @@ std::optional<uint32_t> NvmlSession::query_active_sm_clock_mhz(NvmlDevice* devic
     if (!available() || device == nullptr) {
         return std::nullopt;
     }
-    return query_indexed_uint(backend_->fn_clock_info, device, kNvmlClockSm);
+    return query_indexed_uint(backend_->syms.fn_clock_info, device, kNvmlClockSm);
 }
 
 NvmlPcieLinkInfo NvmlSession::query_pcie_link(NvmlDevice* device) const noexcept {
@@ -481,18 +511,22 @@ NvmlPcieLinkInfo NvmlSession::query_pcie_link(NvmlDevice* device) const noexcept
     if (!available() || device == nullptr) {
         return info;
     }
-    if (const auto curr_gen = query_device_uint(backend_->fn_curr_pcie_gen, device)) {
+    if (const auto curr_gen = query_device_uint(backend_->syms.fn_curr_pcie_gen, device);
+        curr_gen.has_value()) {
         info.curr_gen = *curr_gen;
     }
-    if (const auto curr_width = query_device_uint(backend_->fn_curr_pcie_width, device)) {
+    if (const auto curr_width = query_device_uint(backend_->syms.fn_curr_pcie_width, device);
+        curr_width.has_value()) {
         info.curr_width = *curr_width;
     }
     if (const auto max_gen = backend_->query_cached_device_uint(
-            device, &CachedDeviceStaticInfo::max_pcie_gen, backend_->fn_max_pcie_gen)) {
+            device, &CachedDeviceStaticInfo::max_pcie_gen, backend_->syms.fn_max_pcie_gen);
+        max_gen.has_value()) {
         info.max_gen = *max_gen;
     }
     if (const auto max_width = backend_->query_cached_device_uint(
-            device, &CachedDeviceStaticInfo::max_pcie_width, backend_->fn_max_pcie_width)) {
+            device, &CachedDeviceStaticInfo::max_pcie_width, backend_->syms.fn_max_pcie_width);
+        max_width.has_value()) {
         info.max_width = *max_width;
     }
     return info;

@@ -816,22 +816,6 @@ void dispatch_vram_stream_workers(VramStreamSharedState& shared, size_t active_w
 
 // ---- PinnedWarpArena ----
 
-PinnedWarpArena::~PinnedWarpArena() = default;
-
-PinnedWarpArena::PinnedWarpArena(PinnedWarpArena&& other) noexcept
-    : pinned_(std::move(other.pinned_)), read_stats_(other.read_stats_) {
-    other.read_stats_ = WarpReadStats{};
-}
-
-PinnedWarpArena& PinnedWarpArena::operator=(PinnedWarpArena&& other) noexcept {
-    if (this != &other) {
-        pinned_ = std::move(other.pinned_);
-        read_stats_ = other.read_stats_;
-        other.read_stats_ = WarpReadStats{};
-    }
-    return *this;
-}
-
 Result<PinnedWarpArena> PinnedWarpArena::allocate_unregistered(size_t logical_size) {
     return allocate_unregistered(logical_size, PinnedHostMemory::global());
 }

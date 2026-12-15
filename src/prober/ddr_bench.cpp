@@ -34,10 +34,10 @@ class ScopedMmap {
         if (size_bytes == 0U) {
             return;
         }
-        void* mapped =
+        void* const mapped =
             ::mmap(nullptr, size_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapped != MAP_FAILED) {
-            ptr_ = mapped;
+            ptr_ = static_cast<std::byte*>(mapped);
         }
     }
 
@@ -53,10 +53,10 @@ class ScopedMmap {
     ScopedMmap& operator=(ScopedMmap&&) = delete;
 
     [[nodiscard]] bool valid() const noexcept { return ptr_ != nullptr; }
-    [[nodiscard]] void* data() const noexcept { return ptr_; }
+    [[nodiscard]] std::byte* data() const noexcept { return ptr_; }
 
   private:
-    void* ptr_ = nullptr;
+    std::byte* ptr_ = nullptr;
     size_t size_ = 0U;
 };
 
@@ -100,9 +100,13 @@ uint64_t stream_read_sse2(const __m128i* ptr, size_t num_bytes) noexcept {
     }
 
     const __m128i combined = _mm_xor_si128(_mm_xor_si128(acc0, acc1), _mm_xor_si128(acc2, acc3));
-    const __m128i hi = _mm_srli_si128(combined, 8);
+    const auto hi = _mm_srli_si128(combined, 8);
     const __m128i folded = _mm_xor_si128(combined, hi);
     return static_cast<uint64_t>(_mm_cvtsi128_si64(folded));
+}
+
+inline void do_not_optimize(uint64_t value) noexcept {
+    __asm__ __volatile__("" : : "r"(value) : "memory");
 }
 
 struct WorkerSlice {
@@ -159,7 +163,7 @@ struct PhaseTimer {
             pass_start = now;
         }
         if (next_chunk != nullptr && barrier_phase < 1U + kTimedPasses) {
-            next_chunk->store(0U, std::memory_order_relaxed);
+            next_chunk->store(0U);
         }
         ++barrier_phase;
     }
@@ -172,17 +176,15 @@ void run_static_ddr_worker(size_t idx, uint32_t cpu_id, WorkerSlice slice, std::
     first_touch_range(base_bytes, slice.offset, slice.size, idx);
 
     const __m128i* const slice_vecs = base_vecs + (slice.offset / sizeof(__m128i));
-    volatile uint64_t sink = 0ULL;
 
     sync_point.arrive_and_wait();
-    sink = stream_read_sse2(slice_vecs, slice.size);
+    do_not_optimize(stream_read_sse2(slice_vecs, slice.size));
     sync_point.arrive_and_wait();
 
     for (size_t pass = 0; pass < kTimedPasses; ++pass) {
-        sink = stream_read_sse2(slice_vecs, slice.size);
+        do_not_optimize(stream_read_sse2(slice_vecs, slice.size));
         sync_point.arrive_and_wait();
     }
-    (void)sink;
 }
 
 uint64_t scan_dynamic_pass(const __m128i* base_vecs, size_t chunk_count,
@@ -190,7 +192,7 @@ uint64_t scan_dynamic_pass(const __m128i* base_vecs, size_t chunk_count,
     constexpr size_t kChunkVecs = kDynamicChunkBytes / sizeof(__m128i);
     uint64_t acc = 0ULL;
     for (;;) {
-        const size_t chunk = next_chunk.fetch_add(1U, std::memory_order_relaxed);
+        const size_t chunk = next_chunk.fetch_add(1U);
         if (chunk >= chunk_count) {
             break;
         }
@@ -199,49 +201,76 @@ uint64_t scan_dynamic_pass(const __m128i* base_vecs, size_t chunk_count,
     return acc;
 }
 
+struct DynamicDdrContext {
+    size_t chunk_count = 0U;
+    std::atomic<size_t> touch_cursor{0U};
+    std::atomic<size_t> pass_cursor{0U};
+    std::byte* base_bytes = nullptr;
+    const __m128i* base_vecs = nullptr;
+};
+
 template <typename CompletionFn>
-void run_dynamic_ddr_worker(size_t idx, uint32_t cpu_id, size_t chunk_count,
-                            std::atomic<size_t>& touch_cursor, std::atomic<size_t>& pass_cursor,
-                            std::byte* base_bytes, const __m128i* base_vecs,
+void run_dynamic_ddr_worker(size_t idx, uint32_t cpu_id, DynamicDdrContext& ctx,
                             std::barrier<CompletionFn>& sync_point) {
     pin_current_thread(cpu_id);
 
     for (;;) {
-        const size_t chunk = touch_cursor.fetch_add(1U, std::memory_order_relaxed);
-        if (chunk >= chunk_count) {
+        const size_t chunk = ctx.touch_cursor.fetch_add(1U);
+        if (chunk >= ctx.chunk_count) {
             break;
         }
-        first_touch_range(base_bytes, chunk * kDynamicChunkBytes, kDynamicChunkBytes, idx);
+        first_touch_range(ctx.base_bytes, chunk * kDynamicChunkBytes, kDynamicChunkBytes, idx);
     }
 
-    volatile uint64_t sink = 0ULL;
-
     sync_point.arrive_and_wait();
-    sink = scan_dynamic_pass(base_vecs, chunk_count, pass_cursor);
+    do_not_optimize(scan_dynamic_pass(ctx.base_vecs, ctx.chunk_count, ctx.pass_cursor));
     sync_point.arrive_and_wait();
 
     for (size_t pass = 0; pass < kTimedPasses; ++pass) {
-        sink = scan_dynamic_pass(base_vecs, chunk_count, pass_cursor);
+        do_not_optimize(scan_dynamic_pass(ctx.base_vecs, ctx.chunk_count, ctx.pass_cursor));
         sync_point.arrive_and_wait();
     }
-    (void)sink;
 }
+
+template <typename CompletionFn> class BarrierDropGuard {
+  public:
+    BarrierDropGuard(std::barrier<CompletionFn>& sync_point, size_t total) noexcept
+        : sync_point_(&sync_point), total_(total) {}
+
+    ~BarrierDropGuard() noexcept {
+        if (sync_point_ == nullptr) {
+            return;
+        }
+        for (size_t remaining = spawned_; remaining < total_; ++remaining) {
+            sync_point_->arrive_and_drop();
+        }
+    }
+
+    BarrierDropGuard(const BarrierDropGuard&) = delete;
+    BarrierDropGuard& operator=(const BarrierDropGuard&) = delete;
+    BarrierDropGuard(BarrierDropGuard&&) = delete;
+    BarrierDropGuard& operator=(BarrierDropGuard&&) = delete;
+
+    void mark_spawned() noexcept { ++spawned_; }
+    void dismiss() noexcept { sync_point_ = nullptr; }
+
+  private:
+    std::barrier<CompletionFn>* sync_point_ = nullptr;
+    size_t spawned_ = 0U;
+    size_t total_ = 0U;
+};
 
 template <typename SpawnFn, typename CompletionFn>
 void run_worker_pool(size_t num_workers, std::barrier<CompletionFn>& sync_point,
                      SpawnFn&& spawn_worker) {
     std::vector<std::jthread> workers;
     workers.reserve(num_workers);
-    try {
-        for (size_t idx = 0; idx < num_workers; ++idx) {
-            workers.emplace_back(spawn_worker(idx));
-        }
-    } catch (...) {
-        for (size_t remaining = workers.size(); remaining < num_workers; ++remaining) {
-            sync_point.arrive_and_drop();
-        }
-        throw;
+    BarrierDropGuard drop_guard(sync_point, num_workers);
+    for (size_t idx = 0; idx < num_workers; ++idx) {
+        workers.emplace_back(spawn_worker(idx));
+        drop_guard.mark_spawned();
     }
+    drop_guard.dismiss();
 }
 
 } // namespace
@@ -285,23 +314,25 @@ double measure_cpu_ddr_bw_gbs(std::span<const uint32_t> worker_cpu_ids, uint64_t
         return 0.0;
     }
 
-    auto* const base_bytes = static_cast<std::byte*>(mapping.data());
-    const auto* const base_vecs = static_cast<const __m128i*>(mapping.data());
+    std::byte* const base_bytes = mapping.data();
+    const auto* const base_vecs = reinterpret_cast<const __m128i*>(base_bytes);
     std::array<double, kTimedPasses> pass_durations_s{};
     size_t measured_bytes = 0U;
 
     if (use_dynamic_chunks) {
         const size_t chunk_count = alloc_bytes / kDynamicChunkBytes;
         measured_bytes = chunk_count * kDynamicChunkBytes;
-        std::atomic<size_t> touch_cursor{0U};
-        std::atomic<size_t> pass_cursor{0U};
+        DynamicDdrContext ctx{
+            .chunk_count = chunk_count,
+            .base_bytes = base_bytes,
+            .base_vecs = base_vecs,
+        };
         std::barrier<PhaseTimer> sync_point(static_cast<std::ptrdiff_t>(num_workers),
-                                            PhaseTimer(pass_durations_s, &pass_cursor));
-        run_worker_pool(num_workers, sync_point, [&](size_t idx) {
+                                            PhaseTimer(pass_durations_s, &ctx.pass_cursor));
+        run_worker_pool(num_workers, sync_point, [worker_cpu_ids, &ctx, &sync_point](size_t idx) {
             const uint32_t cpu_id = worker_cpu_ids[idx];
-            return [&, idx, cpu_id] {
-                run_dynamic_ddr_worker(idx, cpu_id, chunk_count, touch_cursor, pass_cursor,
-                                       base_bytes, base_vecs, sync_point);
+            return [&ctx, &sync_point, idx, cpu_id] {
+                run_dynamic_ddr_worker(idx, cpu_id, ctx, sync_point);
             };
         });
     } else {
@@ -317,13 +348,15 @@ double measure_cpu_ddr_bw_gbs(std::span<const uint32_t> worker_cpu_ids, uint64_t
         measured_bytes = partition.total_bytes;
         std::barrier<PhaseTimer> sync_point(static_cast<std::ptrdiff_t>(num_workers),
                                             PhaseTimer(pass_durations_s, nullptr));
-        run_worker_pool(num_workers, sync_point, [&](size_t idx) {
-            const uint32_t cpu_id = worker_cpu_ids[idx];
-            const WorkerSlice slice = partition.slices[idx];
-            return [&, idx, cpu_id, slice] {
-                run_static_ddr_worker(idx, cpu_id, slice, base_bytes, base_vecs, sync_point);
-            };
-        });
+        run_worker_pool(
+            num_workers, sync_point,
+            [worker_cpu_ids, &partition, base_bytes, base_vecs, &sync_point](size_t idx) {
+                const uint32_t cpu_id = worker_cpu_ids[idx];
+                const WorkerSlice slice = partition.slices[idx];
+                return [base_bytes, base_vecs, &sync_point, idx, cpu_id, slice] {
+                    run_static_ddr_worker(idx, cpu_id, slice, base_bytes, base_vecs, sync_point);
+                };
+            });
     }
 
     std::ranges::sort(pass_durations_s);

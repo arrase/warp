@@ -29,14 +29,6 @@ struct PinnedLoadOptions {
 // Move-only RAII 2 MiB-aligned anonymous mmap arena registered with CUDA.
 class PinnedWarpArena {
   public:
-    PinnedWarpArena() = default;
-    ~PinnedWarpArena();
-
-    PinnedWarpArena(const PinnedWarpArena&) = delete;
-    PinnedWarpArena& operator=(const PinnedWarpArena&) = delete;
-    PinnedWarpArena(PinnedWarpArena&& other) noexcept;
-    PinnedWarpArena& operator=(PinnedWarpArena&& other) noexcept;
-
     [[nodiscard]] static Result<PinnedWarpArena> allocate_unregistered(size_t logical_size);
     [[nodiscard]] static Result<PinnedWarpArena> allocate_unregistered(size_t logical_size,
                                                                        PinnedHostMemory& manager);

@@ -222,12 +222,8 @@ void apply_meminfo_field(std::string_view key, std::string_view value_part,
 }
 
 [[nodiscard]] bool has_invalid_relpath_component(const std::filesystem::path& rel_path) {
-    for (const auto& part : rel_path) {
-        if (part.empty() || part == "..") {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(
+        rel_path, [](const std::filesystem::path& part) { return part.empty() || part == ".."; });
 }
 
 [[nodiscard]] std::optional<std::filesystem::path>
@@ -426,35 +422,27 @@ struct AccountingState {
             sat_sub_u64(pending_driver_ram_overhead_bytes, driver_ram);
         pending_mmu_vram_overhead_bytes = sat_sub_u64(pending_mmu_vram_overhead_bytes, mmu_vram);
 
-        const uint64_t next_active =
-            active_pinned_bytes.load(std::memory_order_relaxed) + mapped_size;
-        const uint64_t next_driver =
-            active_driver_ram_overhead_bytes.load(std::memory_order_relaxed) + driver_ram;
-        const uint64_t next_mmu =
-            active_mmu_vram_overhead_bytes.load(std::memory_order_relaxed) + mmu_vram;
+        const uint64_t next_active = active_pinned_bytes.load() + mapped_size;
+        const uint64_t next_driver = active_driver_ram_overhead_bytes.load() + driver_ram;
+        const uint64_t next_mmu = active_mmu_vram_overhead_bytes.load() + mmu_vram;
 
-        active_pinned_bytes.store(next_active, std::memory_order_release);
-        active_driver_ram_overhead_bytes.store(next_driver, std::memory_order_release);
-        active_mmu_vram_overhead_bytes.store(next_mmu, std::memory_order_release);
+        active_pinned_bytes.store(next_active);
+        active_driver_ram_overhead_bytes.store(next_driver);
+        active_mmu_vram_overhead_bytes.store(next_mmu);
 
-        const uint64_t cur_peak = peak_pinned_bytes.load(std::memory_order_relaxed);
+        const uint64_t cur_peak = peak_pinned_bytes.load();
         if (next_active > cur_peak) {
-            peak_pinned_bytes.store(next_active, std::memory_order_release);
+            peak_pinned_bytes.store(next_active);
         }
     }
 
     void release_active(uint64_t mapped_size, uint64_t driver_ram, uint64_t mmu_vram) noexcept {
         const NoexceptMutexLock lock(mu);
-        active_pinned_bytes.store(
-            sat_sub_u64(active_pinned_bytes.load(std::memory_order_relaxed), mapped_size),
-            std::memory_order_release);
+        active_pinned_bytes.store(sat_sub_u64(active_pinned_bytes.load(), mapped_size));
         active_driver_ram_overhead_bytes.store(
-            sat_sub_u64(active_driver_ram_overhead_bytes.load(std::memory_order_relaxed),
-                        driver_ram),
-            std::memory_order_release);
+            sat_sub_u64(active_driver_ram_overhead_bytes.load(), driver_ram));
         active_mmu_vram_overhead_bytes.store(
-            sat_sub_u64(active_mmu_vram_overhead_bytes.load(std::memory_order_relaxed), mmu_vram),
-            std::memory_order_release);
+            sat_sub_u64(active_mmu_vram_overhead_bytes.load(), mmu_vram));
     }
 };
 
@@ -467,12 +455,11 @@ namespace {
                                                                    uint64_t driver_ram,
                                                                    uint64_t mmu_vram) {
     const std::scoped_lock lock(state.mu);
-    const uint64_t cur_pinned = state.active_pinned_bytes.load(std::memory_order_relaxed);
-    const uint64_t cur_driver =
-        state.active_driver_ram_overhead_bytes.load(std::memory_order_relaxed);
-    const uint64_t cur_mmu = state.active_mmu_vram_overhead_bytes.load(std::memory_order_relaxed);
-    const uint64_t host_budget = state.host_pinned_budget_bytes.load(std::memory_order_relaxed);
-    const uint64_t mmu_budget = state.vram_mmu_budget_bytes.load(std::memory_order_relaxed);
+    const uint64_t cur_pinned = state.active_pinned_bytes.load();
+    const uint64_t cur_driver = state.active_driver_ram_overhead_bytes.load();
+    const uint64_t cur_mmu = state.active_mmu_vram_overhead_bytes.load();
+    const uint64_t host_budget = state.host_pinned_budget_bytes.load();
+    const uint64_t mmu_budget = state.vram_mmu_budget_bytes.load();
 
     const auto total_pinned = checked_add3_u64(cur_pinned, state.pending_pinned_bytes, mapped_size);
     const auto total_driver =
@@ -480,8 +467,8 @@ namespace {
     if (!total_pinned.has_value() || !total_driver.has_value()) {
         return std::string("host pinned RAM accounting overflow");
     }
-    const auto total_host = checked_add_u64(*total_pinned, *total_driver);
-    if (!total_host.has_value() || *total_host > host_budget) {
+    if (const auto total_host = checked_add_u64(*total_pinned, *total_driver);
+        !total_host.has_value() || *total_host > host_budget) {
         return std::string("host pinned RAM budget exceeded");
     }
 
@@ -536,8 +523,7 @@ std::optional<std::string> read_small_regular_file(const std::filesystem::path& 
         return std::nullopt;
     }
 
-    struct stat st{};
-    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (struct stat st{}; ::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
         return std::nullopt;
     }
 
@@ -688,11 +674,8 @@ CgroupMemoryInfo probe_cgroup_v2_memory(const std::filesystem::path& proc_cgroup
     std::filesystem::path dir = *start_dir;
     while (true) {
         accumulate_cgroup_ancestor(dir, info);
-        if (dir == canon_root) {
-            break;
-        }
         std::filesystem::path parent = dir.parent_path();
-        if (parent == dir || parent.empty()) {
+        if (dir == canon_root || parent == dir || parent.empty()) {
             break;
         }
         dir = std::move(parent);
@@ -822,9 +805,9 @@ HostReserveOutcome HostPinnedBudgetTracker::reserve(size_t logical_size) {
                                     "HostPinnedBudgetTracker logical_size must be > 0");
     }
 
-    constexpr uint64_t kMaxLogicalSize =
-        std::numeric_limits<uint64_t>::max() - kHugePageAlign2M - (kPageAlign4K - 1ULL);
-    if (static_cast<uint64_t>(logical_size) > kMaxLogicalSize) {
+    if (constexpr uint64_t kMaxLogicalSize =
+            std::numeric_limits<uint64_t>::max() - kHugePageAlign2M - (kPageAlign4K - 1ULL);
+        static_cast<uint64_t>(logical_size) > kMaxLogicalSize) {
         return make_reserve_failure(WI_ERR_INVALID_ARG,
                                     "HostPinnedBudgetTracker logical_size overflow");
     }
@@ -873,40 +856,39 @@ HostReserveOutcome HostPinnedBudgetTracker::reserve(size_t logical_size) {
 }
 
 uint64_t HostPinnedBudgetTracker::active_pinned_bytes() const noexcept {
-    return state_->active_pinned_bytes.load(std::memory_order_acquire);
+    return state_->active_pinned_bytes.load();
 }
 
 uint64_t HostPinnedBudgetTracker::peak_pinned_bytes() const noexcept {
-    return state_->peak_pinned_bytes.load(std::memory_order_acquire);
+    return state_->peak_pinned_bytes.load();
 }
 
 uint64_t HostPinnedBudgetTracker::active_driver_ram_overhead_bytes() const noexcept {
-    return state_->active_driver_ram_overhead_bytes.load(std::memory_order_acquire);
+    return state_->active_driver_ram_overhead_bytes.load();
 }
 
 uint64_t HostPinnedBudgetTracker::active_mmu_vram_overhead_bytes() const noexcept {
-    return state_->active_mmu_vram_overhead_bytes.load(std::memory_order_acquire);
+    return state_->active_mmu_vram_overhead_bytes.load();
 }
 
 uint64_t HostPinnedBudgetTracker::host_pinned_budget_bytes() const noexcept {
-    return state_->host_pinned_budget_bytes.load(std::memory_order_acquire);
+    return state_->host_pinned_budget_bytes.load();
 }
 
 uint64_t HostPinnedBudgetTracker::vram_mmu_budget_bytes() const noexcept {
-    return state_->vram_mmu_budget_bytes.load(std::memory_order_acquire);
+    return state_->vram_mmu_budget_bytes.load();
 }
 
 void HostPinnedBudgetTracker::reset_peak() noexcept {
     const NoexceptMutexLock lock(state_->mu);
-    state_->peak_pinned_bytes.store(state_->active_pinned_bytes.load(std::memory_order_relaxed),
-                                    std::memory_order_release);
+    state_->peak_pinned_bytes.store(state_->active_pinned_bytes.load());
 }
 
 void HostPinnedBudgetTracker::set_budgets(uint64_t host_pinned_budget_bytes,
                                           uint64_t vram_mmu_budget_bytes) noexcept {
     const NoexceptMutexLock lock(state_->mu);
-    state_->host_pinned_budget_bytes.store(host_pinned_budget_bytes, std::memory_order_release);
-    state_->vram_mmu_budget_bytes.store(vram_mmu_budget_bytes, std::memory_order_release);
+    state_->host_pinned_budget_bytes.store(host_pinned_budget_bytes);
+    state_->vram_mmu_budget_bytes.store(vram_mmu_budget_bytes);
 }
 
 } // namespace warpinfer
