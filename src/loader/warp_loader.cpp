@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <format>
 #include <functional>
 #include <limits>
@@ -824,6 +826,252 @@ void dispatch_vram_stream_workers(VramStreamSharedState& shared, size_t active_w
     run_vram_stream_worker(shared, 0U);
 }
 
+constexpr size_t kPostReadChunkBytes = 8ULL * 1024ULL * 1024ULL;
+static_assert((PinnedWarpLoader::kRegisterSliceBytes % kPostReadChunkBytes) == 0U);
+static_assert((PinnedWarpLoader::kRegisterSliceBytes % kHugePageAlign2M) == 0U);
+
+struct RegisterSlice {
+    size_t offset = 0;
+    size_t bytes = 0;
+};
+
+struct PostReadPipelineState {
+    const WarpFile* file = nullptr;
+    PinnedWarpArena* arena = nullptr;
+    uint64_t file_offset = 0;
+    uint64_t read_len = 0;
+    uint64_t num_chunks = 0;
+    HostRegisterMode register_mode = HostRegisterMode::Portable;
+    WarpReadMode read_mode = WarpReadMode::DirectWithFallback;
+    int device_id = 0;
+
+    std::atomic<uint64_t> next_chunk{0};
+    std::deque<std::atomic<size_t>> slice_remaining;
+    std::atomic<bool> any_direct{false};
+    std::atomic<bool> any_fallback{false};
+    std::atomic<bool> failed{false};
+    std::atomic<const char*> fatal_err{nullptr};
+
+    std::mutex queue_mu;
+    std::condition_variable queue_cv;
+    std::vector<RegisterSlice> pending;
+    size_t next_pending = 0;
+    bool readers_done = false;
+
+    std::mutex err_mu;
+    std::string err_msg;
+
+    void record_error(std::string msg) {
+        {
+            std::scoped_lock lock(err_mu);
+            if (err_msg.empty()) {
+                err_msg = std::move(msg);
+            }
+        }
+        {
+            std::scoped_lock lock(queue_mu);
+            failed.store(true);
+        }
+        queue_cv.notify_one();
+    }
+
+    void signal_readers_done() {
+        {
+            std::scoped_lock lock(queue_mu);
+            readers_done = true;
+        }
+        queue_cv.notify_one();
+    }
+};
+
+struct StopPipelineOnUnwind {
+    PostReadPipelineState* state = nullptr;
+
+    explicit StopPipelineOnUnwind(PostReadPipelineState* s) noexcept : state(s) {}
+    ~StopPipelineOnUnwind() {
+        if (state != nullptr) {
+            state->failed.store(true);
+            state->signal_readers_done();
+        }
+    }
+
+    StopPipelineOnUnwind(const StopPipelineOnUnwind&) = delete;
+    StopPipelineOnUnwind& operator=(const StopPipelineOnUnwind&) = delete;
+    StopPipelineOnUnwind(StopPipelineOnUnwind&&) = delete;
+    StopPipelineOnUnwind& operator=(StopPipelineOnUnwind&&) = delete;
+};
+
+void run_post_read_reader(PostReadPipelineState& state) noexcept {
+    try {
+        constexpr uint64_t kSliceBytes = PinnedWarpLoader::kRegisterSliceBytes;
+        bool local_direct = false;
+        bool local_fallback = false;
+
+        while (!state.failed.load()) {
+            const uint64_t chunk_idx = state.next_chunk.fetch_add(1ULL);
+            if (chunk_idx >= state.num_chunks) {
+                break;
+            }
+            const uint64_t rel = chunk_idx * kPostReadChunkBytes;
+            const uint64_t len = std::min<uint64_t>(kPostReadChunkBytes, state.read_len - rel);
+            auto read_res = state.file->read_chunk_into(state.file_offset + rel, len,
+                                                        state.arena->data() + rel, state.read_mode);
+            if (!read_res.ok()) {
+                state.record_error(std::move(read_res.error));
+                return;
+            }
+            local_direct = local_direct || read_res.value->used_direct_io;
+            local_fallback = local_fallback || read_res.value->fell_back_to_buffered;
+
+            const auto slice_idx = static_cast<size_t>(rel / kSliceBytes);
+            if (state.slice_remaining[slice_idx].fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
+                const uint64_t slice_off = static_cast<uint64_t>(slice_idx) * kSliceBytes;
+                const uint64_t slice_len =
+                    std::min<uint64_t>(kSliceBytes, state.read_len - slice_off);
+                {
+                    std::scoped_lock lock(state.queue_mu);
+                    state.pending.push_back(RegisterSlice{
+                        .offset = static_cast<size_t>(slice_off),
+                        .bytes = static_cast<size_t>(slice_len),
+                    });
+                }
+                state.queue_cv.notify_one();
+            }
+        }
+
+        if (local_direct) {
+            state.any_direct.store(true);
+        }
+        if (local_fallback) {
+            state.any_fallback.store(true);
+        }
+    } catch (const std::bad_alloc&) {
+        state.fatal_err.store("post-read worker out of memory");
+        state.failed.store(true);
+        state.queue_cv.notify_one();
+    } catch (const std::exception&) {
+        state.fatal_err.store("post-read worker threw unexpected exception");
+        state.failed.store(true);
+        state.queue_cv.notify_one();
+    }
+}
+
+void run_post_read_registrar(PostReadPipelineState& state) noexcept {
+    try {
+        if (const cudaError_t set_err = cudaSetDevice(state.device_id); set_err != cudaSuccess) {
+            state.record_error(cuda_error_msg("cudaSetDevice failed in registrar", set_err));
+            return;
+        }
+
+        for (;;) {
+            RegisterSlice slice{};
+            {
+                std::unique_lock lock(state.queue_mu);
+                state.queue_cv.wait(lock, [&state]() {
+                    return state.failed.load() || state.next_pending < state.pending.size() ||
+                           state.readers_done;
+                });
+                if (state.failed.load() ||
+                    (state.next_pending >= state.pending.size() && state.readers_done)) {
+                    return;
+                }
+                slice = state.pending[state.next_pending];
+                ++state.next_pending;
+            }
+
+            if (auto reg_res =
+                    state.arena->pin_range(slice.offset, slice.bytes, state.register_mode);
+                !reg_res.ok()) {
+                state.record_error(std::move(reg_res.error));
+                return;
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        state.fatal_err.store("registrar worker out of memory");
+        state.failed.store(true);
+    } catch (const std::exception&) {
+        state.fatal_err.store("registrar worker threw unexpected exception");
+        state.failed.store(true);
+    }
+}
+
+void dispatch_post_read_readers(PostReadPipelineState& state, size_t active_readers) {
+    if (active_readers <= 1U) {
+        run_post_read_reader(state);
+        return;
+    }
+    std::vector<std::jthread> readers;
+    readers.reserve(active_readers - 1U);
+    FailWorkersOnUnwind fail_guard(&state.failed);
+    for (size_t i = 1; i < active_readers; ++i) {
+        readers.emplace_back(run_post_read_reader, std::ref(state));
+    }
+    fail_guard.failed = nullptr;
+    run_post_read_reader(state);
+}
+
+Result<WarpReadStats> load_range_post_read_overlapped(const WarpFile& file, uint64_t file_offset,
+                                                      uint64_t read_len, PinnedWarpArena& arena,
+                                                      const PinnedLoadOptions& opts) {
+    int device_id = 0;
+    if (const cudaError_t dev_err = cudaGetDevice(&device_id); dev_err != cudaSuccess) {
+        return Result<WarpReadStats>::failure(cuda_error_msg("cudaGetDevice failed", dev_err));
+    }
+
+    if (opts.read_mode == WarpReadMode::DirectWithFallback) {
+        file.prepare_direct_io();
+    }
+
+    constexpr uint64_t kSliceBytes = PinnedWarpLoader::kRegisterSliceBytes;
+    const auto num_slices = static_cast<size_t>(((read_len - 1ULL) / kSliceBytes) + 1ULL);
+    const uint64_t num_chunks = ((read_len - 1ULL) / kPostReadChunkBytes) + 1ULL;
+    const size_t requested_threads =
+        (opts.num_threads == 0U) ? default_stream_threads() : opts.num_threads;
+    const auto active_readers = static_cast<size_t>(
+        std::min<uint64_t>(std::min<size_t>(requested_threads, kMaxVramStreamThreads), num_chunks));
+
+    PostReadPipelineState state;
+    state.file = &file;
+    state.arena = &arena;
+    state.file_offset = file_offset;
+    state.read_len = read_len;
+    state.num_chunks = num_chunks;
+    state.register_mode = opts.register_mode;
+    state.read_mode = opts.read_mode;
+    state.device_id = device_id;
+    state.pending.reserve(num_slices);
+    for (size_t s = 0; s < num_slices; ++s) {
+        const uint64_t slice_off = static_cast<uint64_t>(s) * kSliceBytes;
+        const uint64_t slice_len = std::min<uint64_t>(kSliceBytes, read_len - slice_off);
+        const auto chunks_in_slice =
+            static_cast<size_t>(((slice_len - 1ULL) / kPostReadChunkBytes) + 1ULL);
+        state.slice_remaining.emplace_back(chunks_in_slice);
+    }
+
+    {
+        std::jthread registrar(run_post_read_registrar, std::ref(state));
+        StopPipelineOnUnwind stop_guard(&state);
+        dispatch_post_read_readers(state, active_readers);
+        stop_guard.state = nullptr;
+        state.signal_readers_done();
+    }
+
+    if (state.failed.load()) {
+        if (!state.err_msg.empty()) {
+            return Result<WarpReadStats>::failure(std::move(state.err_msg));
+        }
+        const char* fatal = state.fatal_err.load();
+        return Result<WarpReadStats>::failure((fatal != nullptr) ? fatal
+                                                                 : "post-read pipeline failed");
+    }
+
+    WarpReadStats stats;
+    stats.bytes_read = read_len;
+    stats.fell_back_to_buffered = state.any_fallback.load();
+    stats.used_direct_io = state.any_direct.load() && !stats.fell_back_to_buffered;
+    return Result<WarpReadStats>::success(stats);
+}
+
 } // namespace
 
 // ---- PinnedWarpArena ----
@@ -841,6 +1089,10 @@ Result<PinnedWarpArena> PinnedWarpArena::allocate_unregistered(size_t logical_si
     PinnedWarpArena arena;
     arena.pinned_ = std::move(*reserved.block);
     return Result<PinnedWarpArena>::success(std::move(arena));
+}
+
+Result<bool> PinnedWarpArena::pin_range(size_t offset, size_t bytes, HostRegisterMode mode) {
+    return pinned_.pin_range(offset, bytes, mode);
 }
 
 Result<bool> PinnedWarpArena::register_with_cuda(HostRegisterMode mode) {
@@ -886,15 +1138,24 @@ Result<PinnedWarpArena> PinnedWarpLoader::load_range(const WarpFile& file, uint6
         return Result<PinnedWarpArena>::success(std::move(arena));
     }
 
-    auto read_res =
-        file.read_range_into(file_offset, read_len, arena.data(), opts.num_threads, opts.read_mode);
-    if (!read_res.ok()) {
-        return Result<PinnedWarpArena>::failure(std::move(read_res.error));
+    if (read_len <= PinnedWarpLoader::kRegisterSliceBytes) {
+        auto read_res = file.read_range_into(file_offset, read_len, arena.data(), opts.num_threads,
+                                             opts.read_mode);
+        if (!read_res.ok()) {
+            return Result<PinnedWarpArena>::failure(std::move(read_res.error));
+        }
+        if (auto reg_res = arena.register_with_cuda(opts.register_mode); !reg_res.ok()) {
+            return Result<PinnedWarpArena>::failure(std::move(reg_res.error));
+        }
+        arena.set_read_stats(*read_res.value);
+        return Result<PinnedWarpArena>::success(std::move(arena));
     }
-    if (auto reg_res = arena.register_with_cuda(opts.register_mode); !reg_res.ok()) {
-        return Result<PinnedWarpArena>::failure(std::move(reg_res.error));
+
+    auto stats_res = load_range_post_read_overlapped(file, file_offset, read_len, arena, opts);
+    if (!stats_res.ok()) {
+        return Result<PinnedWarpArena>::failure(std::move(stats_res.error));
     }
-    arena.set_read_stats(*read_res.value);
+    arena.set_read_stats(*stats_res.value);
     return Result<PinnedWarpArena>::success(std::move(arena));
 }
 

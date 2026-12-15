@@ -194,7 +194,7 @@ void assert_valid_io_result(const BenchResult& result, std::string_view expected
     EXPECT_TRUE(is_valid_sha256_hex(*result.model_sha256));
     EXPECT_EQ(result.throttled, is_throttled(result.clocks_event_reasons));
 
-    const std::array<ExpectedIoCase, 5> expected{{
+    const std::array<ExpectedIoCase, 6> expected{{
         {"io_warp_open_latency", "warp_open_latency", "ms", "lower_is_better", 0.1, 0.0},
         {"io_odirect_post_register_bw", "odirect_post_register_bw", "GB/s", "higher_is_better",
          std::nullopt, expected_pinned_mib},
@@ -204,6 +204,7 @@ void assert_valid_io_result(const BenchResult& result, std::string_view expected
          std::nullopt, expected_pinned_mib},
         {"io_post_vs_pre_register_speedup", "post_vs_pre_register_speedup", "x", "higher_is_better",
          std::nullopt, expected_pinned_mib},
+        {"io_vram_stream_bw", "vram_stream_bw", "GB/s", "higher_is_better", std::nullopt, 0.0},
     }};
 
     ASSERT_EQ(result.cases.size(), expected.size());
@@ -397,7 +398,7 @@ TEST(BenchGpuTest, ProberBenchRejectsInvalidOptions) {
         std::invalid_argument);
 }
 
-TEST(BenchGpuTest, IoBenchRunsFiveCasesAndSerializesV1Json) {
+TEST(BenchGpuTest, IoBenchRunsSixCasesAndSerializesV1Json) {
     const ScopedTempFile tmp(std::filesystem::current_path() /
                              (".test_bench_io_slice_" + std::to_string(::getpid()) + ".warp"));
     constexpr uint64_t kFourMib = 4ULL * 1024ULL * 1024ULL;
@@ -423,17 +424,20 @@ TEST(BenchGpuTest, IoBenchRunsFiveCasesAndSerializesV1Json) {
     EXPECT_EQ(j.at("model_id").get<std::string>(), "synthetic:io-slice");
     EXPECT_EQ(j.at("model_sha256").get<std::string>(), expected_sha256);
     ASSERT_TRUE(j.at("cases").is_array());
-    ASSERT_EQ(j.at("cases").size(), 5U);
+    ASSERT_EQ(j.at("cases").size(), 6U);
     EXPECT_DOUBLE_EQ(j.at("cases").at(0).at("sla_limit").get<double>(), 0.1);
     EXPECT_DOUBLE_EQ(j.at("cases").at(0).at("pinned_ram_peak_mib").get<double>(), 0.0);
-    for (size_t i = 1; i < 5U; ++i) {
+    for (size_t i = 1; i < 6U; ++i) {
         const auto& jc = j.at("cases").at(i);
         EXPECT_TRUE(jc.at("sla_limit").is_null());
-        EXPECT_DOUBLE_EQ(jc.at("pinned_ram_peak_mib").get<double>(), 2.0);
+        const double expected_case_pinned_mib = (i == 5U) ? 0.0 : 2.0;
+        EXPECT_DOUBLE_EQ(jc.at("pinned_ram_peak_mib").get<double>(), expected_case_pinned_mib);
         EXPECT_LE(jc.at("min").get<double>(), jc.at("p50").get<double>());
         EXPECT_LE(jc.at("p50").get<double>(), jc.at("p95").get<double>());
         EXPECT_LE(jc.at("p95").get<double>(), jc.at("p99").get<double>());
     }
+    EXPECT_EQ(j.at("cases").at(5).at("id").get<std::string>(), "io_vram_stream_bw");
+    EXPECT_GT(j.at("cases").at(5).at("vram_peak_mib").get<double>(), 0.0);
 }
 
 TEST(BenchGpuTest, IoBenchSupportsFullArenaModeZeroMib) {

@@ -261,6 +261,75 @@ BenchCase make_io_case(std::string id, std::string metric, std::string unit, std
     return bench_case;
 }
 
+void stream_ranges_once(const WarpFile& file, const std::vector<ByteRange>& ranges,
+                        WarpVramStreamer& streamer, CudaDeviceArena& vram_arena) {
+    for (const ByteRange& range : ranges) {
+        auto stats = streamer.stream_range_into(file, range.offset, range.bytes, range.bytes,
+                                                vram_arena.data(), vram_arena.size());
+        if (!stats.ok()) {
+            throw std::runtime_error("WarpVramStreamer::stream_range_into failed: " + stats.error);
+        }
+        if (!stats.value->used_direct_io) {
+            throw std::runtime_error(
+                "O_DIRECT VRAM stream fell back to buffered I/O; --suite io requires a filesystem "
+                "supporting O_DIRECT");
+        }
+    }
+}
+
+BenchCase run_io_vram_stream_case(const GpuBenchContext& ctx, const WarpFile& file,
+                                  const std::vector<ByteRange>& ranges, uint64_t total_bytes,
+                                  uint64_t max_range_bytes, const IoBenchOptions& options) {
+    auto vram_res = CudaDeviceArena::allocate(static_cast<size_t>(max_range_bytes));
+    if (!vram_res.ok()) {
+        throw std::runtime_error("CudaDeviceArena::allocate failed: " + vram_res.error);
+    }
+    CudaDeviceArena vram_arena = std::move(*vram_res.value);
+
+    auto streamer_res = WarpVramStreamer::create(VramStreamOptions{
+        .num_threads = static_cast<size_t>(options.threads),
+        .read_mode = WarpReadMode::DirectWithFallback,
+    });
+    if (!streamer_res.ok()) {
+        throw std::runtime_error("WarpVramStreamer::create failed: " + streamer_res.error);
+    }
+    WarpVramStreamer streamer = std::move(*streamer_res.value);
+
+    auto advise_dontneed = [&]() noexcept {
+        for (const ByteRange& range : ranges) {
+            file.advise_dontneed(range.offset, range.bytes);
+        }
+    };
+
+    BenchSampleWindow window(ctx);
+    for (int i = 0; i < options.warmup; ++i) {
+        advise_dontneed();
+        stream_ranges_once(file, ranges, streamer, vram_arena);
+    }
+
+    PinnedHostMemory::global().reset_peak();
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(options.iters));
+    for (int i = 0; i < options.iters; ++i) {
+        advise_dontneed();
+        const auto t0 = std::chrono::steady_clock::now();
+        stream_ranges_once(file, ranges, streamer, vram_arena);
+        const auto t1 = std::chrono::steady_clock::now();
+        window.sample_peak();
+        const double elapsed_sec = std::chrono::duration<double>(t1 - t0).count();
+        samples.push_back((static_cast<double>(total_bytes) / kBytesPerGb) /
+                          std::max(elapsed_sec, 1e-12));
+    }
+
+    const double pinned_mib =
+        static_cast<double>(PinnedHostMemory::global().peak_pinned_bytes()) / kBytesPerMib;
+    const CaseTelemetry telemetry = window.finish();
+    advise_dontneed();
+
+    return make_io_case("io_vram_stream_bw", "vram_stream_bw", "GB/s", "higher_is_better",
+                        std::nullopt, pinned_mib, samples, telemetry);
+}
+
 __global__ void self_test_fma_kernel(float* data, size_t count, float scale, float bias) {
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx < count) {
@@ -406,8 +475,10 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
 
     const std::vector<ByteRange> ranges = select_io_ranges(file, options.io_mib);
     uint64_t total_bytes = 0;
+    uint64_t max_range_bytes = 0;
     for (const ByteRange& range : ranges) {
         total_bytes += range.bytes;
+        max_range_bytes = std::max(max_range_bytes, range.bytes);
     }
     if (total_bytes == 0ULL) {
         throw std::runtime_error("selected .warp benchmark range is empty");
@@ -417,7 +488,7 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
     BenchResult result = ctx.make_result();
     result.model_id = std::move(model_id);
     result.model_sha256 = file.header_sha256_hex();
-    result.cases.reserve(5U);
+    result.cases.reserve(6U);
 
     // Flush dirty pages so POSIX_FADV_DONTNEED actually evicts freshly written files.
     (void)::fdatasync(file.buffered_fd());
@@ -570,6 +641,8 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
     result.cases.push_back(make_io_case("io_post_vs_pre_register_speedup",
                                         "post_vs_pre_register_speedup", "x", "higher_is_better",
                                         std::nullopt, io_pinned_mib, speedups, io_telemetry));
+    result.cases.push_back(
+        run_io_vram_stream_case(ctx, file, ranges, total_bytes, max_range_bytes, options));
 
     finalize_result_telemetry(result);
     return result;

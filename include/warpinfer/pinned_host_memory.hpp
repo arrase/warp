@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace warpinfer {
 
@@ -29,6 +31,7 @@ class PinnedHostMemory {
         CudaPinned(CudaPinned&& other) noexcept;
         CudaPinned& operator=(CudaPinned&& other) noexcept;
 
+        [[nodiscard]] Result<bool> pin_range(size_t offset, size_t bytes, HostRegisterMode mode);
         [[nodiscard]] Result<bool> pin_with_cuda(HostRegisterMode mode);
         void reset() noexcept;
 
@@ -43,7 +46,12 @@ class PinnedHostMemory {
             return block_.mmu_vram_overhead_bytes();
         }
         [[nodiscard]] void* device_ptr() const noexcept { return device_ptr_; }
-        [[nodiscard]] bool is_registered() const noexcept { return registered_; }
+        [[nodiscard]] std::span<const std::span<std::byte>> registered_ranges() const noexcept {
+            return registered_ranges_;
+        }
+        [[nodiscard]] bool is_registered() const noexcept {
+            return block_.mapped_size() > 0U && registered_bytes_ == block_.mapped_size();
+        }
         [[nodiscard]] bool nohugepage_applied() const noexcept {
             return block_.nohugepage_applied();
         }
@@ -56,7 +64,8 @@ class PinnedHostMemory {
 
         HostPinnedBlock block_;
         void* device_ptr_ = nullptr;
-        bool registered_ = false;
+        std::vector<std::span<std::byte>> registered_ranges_;
+        size_t registered_bytes_ = 0U;
     };
 
     struct ReserveOutcome {

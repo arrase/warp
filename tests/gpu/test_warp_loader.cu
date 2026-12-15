@@ -926,5 +926,165 @@ TEST(WarpLoaderGpuTest, SafetensorsCudaStagingCoalesces500SmallVramTensors) {
     }
 }
 
+TEST(WarpLoaderGpuTest, PinnedWarpArenaPinRangeForwardsToCudaPinned) {
+    constexpr size_t kSlice2M = kWarpAlign2M;
+    constexpr size_t kTail = kWarpAlign4K;
+    auto arena_res = PinnedWarpArena::allocate_unregistered(kSlice2M + kTail);
+    ASSERT_TRUE(arena_res.ok()) << arena_res.error;
+    PinnedWarpArena& arena = *arena_res.value;
+
+    arena.data()[0] = std::byte{0x12U};
+    arena.data()[kSlice2M] = std::byte{0x34U};
+
+    EXPECT_FALSE(arena.is_registered());
+    ASSERT_TRUE(arena.pin_range(0U, kSlice2M, HostRegisterMode::Portable).ok());
+    EXPECT_FALSE(arena.is_registered());
+    ASSERT_TRUE(arena.pin_range(kSlice2M, kTail, HostRegisterMode::Portable).ok());
+    EXPECT_TRUE(arena.is_registered());
+}
+
+TEST(WarpLoaderGpuTest, PinnedLoaderMultiSlicePostReadPortableAndMappedOnNvme) {
+    ScopedTempDir nvme_tmp(std::filesystem::current_path());
+    const auto warp_path = nvme_tmp.path / "pinned_multislice_nvme.warp";
+
+    // 2 full registration slices + 2 MiB + 137 B exercises 3-slice pipelined overlap and a
+    // non-2MiB-multiple tail ending at mapped_size.
+    constexpr size_t kSliceBytes = PinnedWarpLoader::kRegisterSliceBytes;
+    const size_t payload_bytes = (2ULL * kSliceBytes) + (2ULL * kWarpAlign2M) + 137ULL;
+    const std::vector<std::byte> payload = make_pattern_bytes(payload_bytes, 67U);
+    write_test_warp(warp_path, payload);
+    const bool direct_supported = probe_direct_io_supported(warp_path);
+
+    auto wf_res = WarpFile::open(warp_path);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+
+    // Portable (DMA-only) multi-slice PostRead load.
+    {
+        PinnedLoadOptions opts;
+        opts.num_threads = 4U;
+        opts.register_mode = HostRegisterMode::Portable;
+        opts.register_order = RegisterOrder::PostRead;
+        opts.read_mode = WarpReadMode::DirectWithFallback;
+
+        auto arena_res = PinnedWarpLoader::load_section(*wf_res.value, "dense", opts);
+        ASSERT_TRUE(arena_res.ok()) << arena_res.error;
+        const PinnedWarpArena& arena = *arena_res.value;
+
+        EXPECT_TRUE(arena.is_registered());
+        EXPECT_EQ(arena.registered_ranges().size(), 3U);
+        EXPECT_EQ(arena.device_ptr(), nullptr);
+        EXPECT_EQ(arena.size(), payload.size());
+        EXPECT_EQ(arena.mapped_size(), round_up_u64(payload.size(), kWarpAlign4K));
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(arena.data()) % kWarpAlign2M, 0U);
+        expect_direct_io_stats(arena.read_stats(), direct_supported);
+        EXPECT_EQ(arena.read_stats().bytes_read, arena.mapped_size());
+        EXPECT_EQ(std::memcmp(arena.data(), payload.data(), payload.size()), 0);
+
+        auto vram_res = CudaDeviceArena::allocate(payload.size());
+        ASSERT_TRUE(vram_res.ok()) << vram_res.error;
+
+        // CUDA forbids a single cudaMemcpyAsync from spanning separate cudaHostRegister ranges,
+        // so enqueue one async H2D DMA per registered slice on the same stream.
+        ScopedCudaStream scoped_stream;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&scoped_stream.stream, cudaStreamNonBlocking),
+                  cudaSuccess);
+        auto* const vram_bytes = static_cast<std::byte*>(vram_res.value->data());
+        for (const std::span<std::byte> range : arena.registered_ranges()) {
+            const auto off = static_cast<size_t>(range.data() - arena.data());
+            const size_t copy_len = std::min<size_t>(range.size(), payload.size() - off);
+            ASSERT_EQ(cudaMemcpyAsync(vram_bytes + off, range.data(), copy_len,
+                                      cudaMemcpyHostToDevice, scoped_stream.stream),
+                      cudaSuccess);
+        }
+        ASSERT_EQ(cudaStreamSynchronize(scoped_stream.stream), cudaSuccess);
+
+        std::vector<std::byte> roundtrip(payload.size());
+        ASSERT_EQ(cudaMemcpy(roundtrip.data(), vram_res.value->data(), payload.size(),
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        EXPECT_EQ(std::memcmp(roundtrip.data(), payload.data(), payload.size()), 0);
+    }
+
+    // PortableMapped multi-slice PostRead load: verify contiguous device_ptr and GPU reads
+    // across slice boundaries and the final tail.
+    {
+        PinnedLoadOptions opts;
+        opts.num_threads = 4U;
+        opts.register_mode = HostRegisterMode::PortableMapped;
+        opts.register_order = RegisterOrder::PostRead;
+        opts.read_mode = WarpReadMode::DirectWithFallback;
+
+        auto arena_res = PinnedWarpLoader::load_section(*wf_res.value, "dense", opts);
+        ASSERT_TRUE(arena_res.ok()) << arena_res.error;
+        const PinnedWarpArena& arena = *arena_res.value;
+
+        EXPECT_TRUE(arena.is_registered());
+        ASSERT_EQ(arena.device_ptr(), arena.data());
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(arena.data()) % kWarpAlign2M, 0U);
+        expect_direct_io_stats(arena.read_stats(), direct_supported);
+        EXPECT_EQ(arena.read_stats().bytes_read, arena.mapped_size());
+        EXPECT_EQ(std::memcmp(arena.data(), payload.data(), payload.size()), 0);
+
+        constexpr size_t kWindowBytes = 64ULL * 1024ULL;
+        const std::array<size_t, 4> window_offsets{{
+            0U,
+            kSliceBytes - (kWindowBytes / 2U),
+            (2U * kSliceBytes) - (kWindowBytes / 2U),
+            payload.size() - kWindowBytes,
+        }};
+
+        auto vram_win = CudaDeviceArena::allocate(kWindowBytes);
+        ASSERT_TRUE(vram_win.ok()) << vram_win.error;
+        std::vector<std::byte> host_win(kWindowBytes);
+
+        const auto* const dev_base = static_cast<const std::byte*>(arena.device_ptr());
+        for (const size_t off : window_offsets) {
+            launch_copy_bytes(dev_base + off, vram_win.value->data(), kWindowBytes);
+            ASSERT_EQ(cudaMemcpy(host_win.data(), vram_win.value->data(), kWindowBytes,
+                                 cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+            EXPECT_EQ(std::memcmp(host_win.data(), payload.data() + off, kWindowBytes), 0)
+                << "zero-copy GPU mismatch at offset " << off;
+        }
+    }
+}
+
+TEST(WarpLoaderGpuTest, PinnedLoaderMultiSliceTmpfsFallbackOnDevShm) {
+    ASSERT_TRUE(std::filesystem::is_directory("/dev/shm"));
+    ScopedTempDir shm_tmp("/dev/shm");
+    const auto shm_path = shm_tmp.path / "pinned_multislice_tmpfs.warp";
+
+    constexpr size_t kSliceBytes = PinnedWarpLoader::kRegisterSliceBytes;
+    const size_t payload_bytes = kSliceBytes + (2ULL * kWarpAlign2M) + 513ULL;
+    const std::vector<std::byte> payload = make_pattern_bytes(payload_bytes, 109U);
+    write_test_warp(shm_path, payload);
+
+    const bool direct_supported_on_tmpfs = probe_direct_io_supported(shm_path);
+
+    auto wf_res = WarpFile::open(shm_path);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+
+    PinnedLoadOptions opts;
+    opts.num_threads = 4U;
+    opts.register_mode = HostRegisterMode::Portable;
+    opts.register_order = RegisterOrder::PostRead;
+    opts.read_mode = WarpReadMode::DirectWithFallback;
+
+    auto arena_res = PinnedWarpLoader::load_section(*wf_res.value, "dense", opts);
+    ASSERT_TRUE(arena_res.ok()) << arena_res.error;
+    const PinnedWarpArena& arena = *arena_res.value;
+
+    EXPECT_TRUE(arena.is_registered());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(arena.data()) % kWarpAlign2M, 0U);
+    EXPECT_EQ(arena.read_stats().bytes_read, arena.mapped_size());
+    if (!direct_supported_on_tmpfs) {
+        EXPECT_TRUE(arena.read_stats().fell_back_to_buffered);
+        EXPECT_FALSE(arena.read_stats().used_direct_io);
+    } else {
+        EXPECT_TRUE(arena.read_stats().used_direct_io || arena.read_stats().fell_back_to_buffered);
+    }
+    EXPECT_EQ(std::memcmp(arena.data(), payload.data(), payload.size()), 0);
+}
+
 } // namespace
 } // namespace warpinfer
