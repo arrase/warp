@@ -1437,8 +1437,8 @@ TEST(CpuTopologyLiveAndDdrBenchTest, LiveProbeWorkingSetAndFastSse2DdrBench) {
 // 5. Roofline math, Desktop/Headless, Full 8-GPU 16-96 GB Tier Matrix, CLI/Formatters
 // ============================================================================
 
-TEST(RooflineAndClassificationTest, GeForceVsProCeilingsAndDesktopVsHeadless) {
-    // Brand + name fallback classification.
+TEST(RooflineAndClassificationTest, TensorBurstCeilingsAndDesktopVsHeadless) {
+    // Brand + name fallback classification (telemetry only).
     EXPECT_TRUE(classify_is_geforce(kNvmlBrandGeForce, "Unknown GPU"));
     EXPECT_FALSE(classify_is_geforce(17U, "NVIDIA GeForce RTX 5090"));
     EXPECT_TRUE(classify_is_geforce(kNvmlBrandUnknown, "NVIDIA GeForce RTX 5060 Ti"));
@@ -1448,21 +1448,61 @@ TEST(RooflineAndClassificationTest, GeForceVsProCeilingsAndDesktopVsHeadless) {
     EXPECT_FALSE(classify_is_geforce(std::nullopt, "NVIDIA GeForce RTX PRO"));
     EXPECT_FALSE(classify_is_geforce(std::nullopt, "NVIDIA Blackwell"));
 
-    // Tensor Core ceilings: GeForce (512 BF16) vs RTX PRO (1024 BF16).
-    const auto gf = compute_sm120_tensor_ceilings(36U, 2572000U, true);
-    EXPECT_NEAR(gf.bf16_tflops, 36.0 * 512.0 * 2.572 * 1e-3, 1e-9);
-    EXPECT_NEAR(gf.fp8_tflops, 36.0 * 2048.0 * 2.572 * 1e-3, 1e-9);
-    EXPECT_NEAR(gf.int8_tops, gf.fp8_tflops, 1e-9);
-    EXPECT_NEAR(gf.nvfp4_tflops, 36.0 * 4096.0 * 2.572 * 1e-3, 1e-9);
-    EXPECT_NEAR(gf.fp8_tflops / gf.bf16_tflops, 4.0, 1e-12);
-    EXPECT_NEAR(gf.nvfp4_tflops / gf.fp8_tflops, 2.0, 1e-12);
+    // Measured Tensor Core ceilings derived from synthetic MMA bursts (brand-agnostic).
+    // Half-rate BF16 sample: 206.4 TOPS INT8, 51.6 TFLOPS BF16 over 1.5 ms.
+    const auto half_rate = tensor_ceilings_from_bursts(TensorBurstSample{
+        .int8_ops = 206.4e12 * 1.5e-3,
+        .bf16_ops = 51.6e12 * 1.5e-3,
+        .int8_ns = 1.5e6,
+        .bf16_ns = 1.5e6,
+    });
+    EXPECT_NEAR(half_rate.bf16_tflops, 51.6, 1e-9);
+    EXPECT_NEAR(half_rate.int8_tops, 206.4, 1e-9);
+    EXPECT_DOUBLE_EQ(half_rate.fp8_tflops, half_rate.int8_tops);
+    EXPECT_DOUBLE_EQ(half_rate.nvfp4_tflops, 2.0 * half_rate.int8_tops);
+    EXPECT_NEAR(half_rate.fp8_tflops / half_rate.bf16_tflops, 4.0, 1e-12);
 
-    const auto pro = compute_sm120_tensor_ceilings(188U, 2617000U, false);
-    EXPECT_NEAR(pro.bf16_tflops, 188.0 * 1024.0 * 2.617 * 1e-3, 1e-9);
-    EXPECT_NEAR(pro.fp8_tflops, 188.0 * 2048.0 * 2.617 * 1e-3, 1e-9);
-    EXPECT_NEAR(pro.int8_tops, pro.fp8_tflops, 1e-9);
-    EXPECT_NEAR(pro.nvfp4_tflops, 188.0 * 4096.0 * 2.617 * 1e-3, 1e-9);
-    EXPECT_NEAR(pro.fp8_tflops / pro.bf16_tflops, 2.0, 1e-12);
+    // Full-rate BF16 sample: 1000.0 TOPS INT8, 500.0 TFLOPS BF16 over 2.0 ms.
+    const auto full_rate = tensor_ceilings_from_bursts(TensorBurstSample{
+        .int8_ops = 1000.0e12 * 2.0e-3,
+        .bf16_ops = 500.0e12 * 2.0e-3,
+        .int8_ns = 2.0e6,
+        .bf16_ns = 2.0e6,
+    });
+    EXPECT_NEAR(full_rate.bf16_tflops, 500.0, 1e-9);
+    EXPECT_NEAR(full_rate.int8_tops, 1000.0, 1e-9);
+    EXPECT_DOUBLE_EQ(full_rate.fp8_tflops, 1000.0);
+    EXPECT_DOUBLE_EQ(full_rate.nvfp4_tflops, 2000.0);
+    EXPECT_NEAR(full_rate.fp8_tflops / full_rate.bf16_tflops, 2.0, 1e-12);
+
+    // Degenerate / zero / negative samples return zero without NaN or Inf.
+    const auto empty_burst = tensor_ceilings_from_bursts(TensorBurstSample{});
+    EXPECT_DOUBLE_EQ(empty_burst.bf16_tflops, 0.0);
+    EXPECT_DOUBLE_EQ(empty_burst.fp8_tflops, 0.0);
+    EXPECT_DOUBLE_EQ(empty_burst.int8_tops, 0.0);
+    EXPECT_DOUBLE_EQ(empty_burst.nvfp4_tflops, 0.0);
+
+    const auto partial_burst = tensor_ceilings_from_bursts(TensorBurstSample{
+        .int8_ops = -1.0,
+        .bf16_ops = 100.0e9,
+        .int8_ns = 1.0e6,
+        .bf16_ns = 1.0e6,
+    });
+    EXPECT_DOUBLE_EQ(partial_burst.bf16_tflops, 100.0);
+    EXPECT_DOUBLE_EQ(partial_burst.int8_tops, 0.0);
+    EXPECT_DOUBLE_EQ(partial_burst.fp8_tflops, 0.0);
+    EXPECT_DOUBLE_EQ(partial_burst.nvfp4_tflops, 0.0);
+
+    const auto zero_ns_burst = tensor_ceilings_from_bursts(TensorBurstSample{
+        .int8_ops = 100.0e9,
+        .bf16_ops = 100.0e9,
+        .int8_ns = 0.0,
+        .bf16_ns = -1.0,
+    });
+    EXPECT_DOUBLE_EQ(zero_ns_burst.bf16_tflops, 0.0);
+    EXPECT_DOUBLE_EQ(zero_ns_burst.int8_tops, 0.0);
+    EXPECT_DOUBLE_EQ(zero_ns_burst.fp8_tflops, 0.0);
+    EXPECT_DOUBLE_EQ(zero_ns_burst.nvfp4_tflops, 0.0);
 
     // Desktop vs Headless classification.
     const uint64_t total_16g = 16ULL * kGiB;
@@ -1751,12 +1791,16 @@ TEST(TierBudgetEdgeCasesTest, RejectsUnsupportedVramZeroSmsAndChecksBoundaries) 
 }
 
 TEST(Gddr7BenchBufferTest, ClampsByL2AndAvailableVram) {
-    EXPECT_EQ(compute_gddr7_bench_buffer_bytes(32ULL * kMiB, 15ULL * kGiB), 64ULL * kMiB);
-    EXPECT_EQ(compute_gddr7_bench_buffer_bytes(96ULL * kMiB, 31ULL * kGiB), 192ULL * kMiB);
-    EXPECT_EQ(compute_gddr7_bench_buffer_bytes(200ULL * kMiB, 90ULL * kGiB), 256ULL * kMiB);
-    EXPECT_EQ(compute_gddr7_bench_buffer_bytes(16ULL * kMiB, 15ULL * kGiB), 64ULL * kMiB);
+    EXPECT_EQ(compute_gddr7_bench_buffer_bytes(32ULL * kMiB, 15ULL * kGiB), 128ULL * kMiB);
+    EXPECT_EQ(compute_gddr7_bench_buffer_bytes(96ULL * kMiB, 31ULL * kGiB), 384ULL * kMiB);
+    EXPECT_EQ(compute_gddr7_bench_buffer_bytes(128ULL * kMiB, 90ULL * kGiB), 512ULL * kMiB);
+    EXPECT_EQ(compute_gddr7_bench_buffer_bytes(200ULL * kMiB, 90ULL * kGiB), 512ULL * kMiB);
+    EXPECT_EQ(compute_gddr7_bench_buffer_bytes(16ULL * kMiB, 15ULL * kGiB), 128ULL * kMiB);
+    EXPECT_EQ(compute_gddr7_bench_buffer_bytes(32ULL * kMiB + kKiB, 15ULL * kGiB), 130ULL * kMiB);
     EXPECT_EQ(compute_gddr7_bench_buffer_bytes(32ULL * kMiB, 256ULL * kMiB), 32ULL * kMiB);
     EXPECT_EQ(compute_gddr7_bench_buffer_bytes(32ULL * kMiB, 8ULL * kMiB), 0ULL);
+    EXPECT_EQ(compute_gddr7_bench_buffer_bytes(std::numeric_limits<uint64_t>::max(), 90ULL * kGiB),
+              512ULL * kMiB);
 }
 
 TEST(ProbeCliAndFormattersTest, ParsesCliNamesAndFormatsTextAndJson) {
@@ -1848,10 +1892,10 @@ TEST(ProbeCliAndFormattersTest, ParsesCliNamesAndFormatsTextAndJson) {
     res.nvml_available = 1U;
     res.gpu_numa_node = 0;
     res.numa_node_count = 1U;
-    res.sm_clock_khz = 2572000U;
-    res.sm_clock_mhz = 2572U;
+    res.sm_clock_rated_mhz = 2572U;
+    res.sm_clock_mhz = 2800U;
     res.nvml_max_sm_clock_mhz = 3090U;
-    res.nvml_active_sm_clock_mhz = 2572U;
+    res.nvml_active_sm_clock_mhz = 2800U;
     res.pcie_curr_gen = 5U;
     res.pcie_curr_width = 8U;
     res.pcie_max_gen = 5U;
@@ -1900,25 +1944,31 @@ TEST(ProbeCliAndFormattersTest, ParsesCliNamesAndFormatsTextAndJson) {
     res.vm_lck_bytes = 0ULL;
     res.rlimit_memlock_remaining_bytes = std::numeric_limits<uint64_t>::max();
     res.max_mlock_budget_bytes = res.max_pinned_ram_budget_bytes;
-    res.gddr7_bw_gbs = 412.5;
+    res.gddr7_bw_gbs = 424.0;
     res.ddr_bw_gbs = 78.4;
     res.pcie_h2d_gbs = 26.2;
     res.pcie_d2h_gbs = 25.9;
-    res.bf16_tflops = 47.4;
-    res.fp8_tflops = 189.6;
-    res.int8_tops = 189.6;
-    res.nvfp4_tflops = 379.2;
+    res.bf16_tflops = 51.6096;
+    res.fp8_tflops = 206.4384;
+    res.int8_tops = 206.4384;
+    res.nvfp4_tflops = 412.8768;
     res.probe_duration_ms = 34.5;
 
     const std::string text = format_probe_result_text(res);
     EXPECT_NE(text.find("NVIDIA GeForce RTX 5060 Ti"), std::string::npos);
+    EXPECT_NE(text.find("SM sustained=2800 MHz, rated=2572 MHz"), std::string::npos);
     EXPECT_NE(text.find("cgroup v2: limited=yes"), std::string::npos);
     EXPECT_NE(text.find("RLIMIT_MEMLOCK=unlimited"), std::string::npos);
     EXPECT_NE(text.find("Workers: 3 [2, 4, 12]"), std::string::npos);
     EXPECT_NE(text.find("Empirical Roofline (measured):"), std::string::npos);
+    EXPECT_NE(text.find("Measured Tensor Rate: BF16=512 ops/SM/clk, INT8=2048 ops/SM/clk"),
+              std::string::npos);
 
     const auto parsed = nlohmann::json::parse(probe_result_to_json(res));
     EXPECT_EQ(parsed.at("gpu_slug").get<std::string>(), "rtx5060ti_16g");
+    EXPECT_EQ(parsed.at("sm_clock_rated_mhz").get<uint32_t>(), 2572U);
+    EXPECT_EQ(parsed.at("sm_clock_mhz").get<uint32_t>(), 2800U);
+    EXPECT_FALSE(parsed.contains("sm_clock_khz"));
     EXPECT_EQ(parsed.at("tier").get<std::string>(), "16G");
     EXPECT_EQ(parsed.at("tier_default_profile").get<std::string>(), "HYBRID_ELASTIC");
     EXPECT_EQ(parsed.at("cpu_isa").get<std::string>(), "AVX2+VNNI");
@@ -1963,13 +2013,18 @@ TEST(ProbeCliAndFormattersTest, ParsesCliNamesAndFormatsTextAndJson) {
     alt.cpu_worker_count = 0U;
     alt.cma_nohugepage_required = 0U;
     alt.cgroup_limited = 0U;
+    alt.sm_count = 36U;
+    alt.sm_clock_rated_mhz = 2617U;
+    alt.sm_clock_mhz = 0U;
     alt.rlimit_memlock_bytes = 64ULL * kMiB;
     alt.rlimit_memlock_remaining_bytes = 64ULL * kMiB;
     const std::string alt_text = format_probe_result_text(alt);
     EXPECT_NE(alt_text.find("RTX PRO, Headless, NVML=no"), std::string::npos);
+    EXPECT_NE(alt_text.find("SM sustained=0 MHz, rated=2617 MHz"), std::string::npos);
     EXPECT_NE(alt_text.find("Workers: 0 [none]"), std::string::npos);
     EXPECT_NE(alt_text.find("cgroup v2: limited=no"), std::string::npos);
     EXPECT_NE(alt_text.find("Empirical Roofline (benchmarks skipped):"), std::string::npos);
+    EXPECT_EQ(alt_text.find("Measured Tensor Rate:"), std::string::npos);
 }
 
 TEST(ProbeCliRunnerTest, HandlesHelpInvalidArgsErrorsFormattingAndSla) {
