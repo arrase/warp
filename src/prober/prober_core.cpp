@@ -243,6 +243,51 @@ void append_host_memory_json(nlohmann::json& root, const warp_prober_result_t& r
     root["max_mlock_budget_bytes"] = res.max_mlock_budget_bytes;
 }
 
+void append_host_and_roofline_text(std::string& out, const warp_prober_result_t& res) {
+    if (res.cgroup_limited != 0U) {
+        out += std::format(
+            "  cgroup v2: limited=yes (limit={:.2f} GiB, current={:.2f} GiB, "
+            "inactive_file={:.2f} GiB, available={:.2f} GiB)\n",
+            bytes_to_gib(res.cgroup_limit_bytes), bytes_to_gib(res.cgroup_current_bytes),
+            bytes_to_gib(res.cgroup_inactive_file_bytes), bytes_to_gib(res.cgroup_available_bytes));
+    } else {
+        out += "  cgroup v2: limited=no\n";
+    }
+
+    out += std::format(
+        "  Effective RAM: total={:.2f} GiB, available={:.2f} GiB, OS reserve={:.2f} GiB\n"
+        "  Pinned RAM Budget: {:.2f} GiB\n"
+        "  Memlock: RLIMIT_MEMLOCK={}, VmLck={:.2f} MiB, remaining={}, max mlock budget={:.2f} "
+        "GiB\n"
+        "\n"
+        "Empirical Roofline ({}):\n"
+        "  Bandwidth: GDDR7={:.1f} GB/s, DDR={:.1f} GB/s, PCIe H2D={:.1f} GB/s, PCIe D2H={:.1f} "
+        "GB/s\n"
+        "  sm_120 Tensor Cores: BF16={:.1f} TFLOPS, FP8={:.1f} TFLOPS, INT8={:.1f} TOPS, "
+        "NVFP4={:.1f} TFLOPS\n",
+        bytes_to_gib(res.effective_host_total_bytes), bytes_to_gib(res.effective_host_avail_bytes),
+        bytes_to_gib(res.os_ram_reserve_bytes), bytes_to_gib(res.max_pinned_ram_budget_bytes),
+        format_bytes_or_unlimited(res.rlimit_memlock_bytes), bytes_to_mib(res.vm_lck_bytes),
+        format_bytes_or_unlimited(res.rlimit_memlock_remaining_bytes),
+        bytes_to_gib(res.max_mlock_budget_bytes),
+        (res.benchmarks_skipped != 0U) ? "benchmarks skipped" : "measured", res.gddr7_bw_gbs,
+        res.ddr_bw_gbs, res.pcie_h2d_gbs, res.pcie_d2h_gbs, res.bf16_tflops, res.fp8_tflops,
+        res.int8_tops, res.nvfp4_tflops);
+
+    if (res.sm_count > 0U && res.sm_clock_mhz > 0U) {
+        const double sm_clk_mhz_total =
+            static_cast<double>(res.sm_count) * static_cast<double>(res.sm_clock_mhz);
+        const double bf16_ops_per_sm_clk = (res.bf16_tflops * 1e6) / sm_clk_mhz_total;
+        const double int8_ops_per_sm_clk = (res.int8_tops * 1e6) / sm_clk_mhz_total;
+        out +=
+            std::format("  Measured Tensor Rate: BF16={:.0f} ops/SM/clk, INT8={:.0f} ops/SM/clk\n",
+                        bf16_ops_per_sm_clk, int8_ops_per_sm_clk);
+    }
+
+    out += std::format("  Probe Duration: {:.2f} ms (SLA < {:.1f} ms)\n", res.probe_duration_ms,
+                       kProberSlaLimitMs);
+}
+
 } // namespace
 
 bool classify_is_geforce(std::optional<uint32_t> nvml_brand, std::string_view gpu_name) noexcept {
@@ -577,49 +622,7 @@ std::string format_probe_result_text(const warp_prober_result_t& res) {
         bytes_to_gib(res.cma_total_bytes), bytes_to_gib(res.cma_free_bytes),
         (res.cma_nohugepage_required != 0U) ? "required" : "not required");
 
-    if (res.cgroup_limited != 0U) {
-        out += std::format(
-            "  cgroup v2: limited=yes (limit={:.2f} GiB, current={:.2f} GiB, "
-            "inactive_file={:.2f} GiB, available={:.2f} GiB)\n",
-            bytes_to_gib(res.cgroup_limit_bytes), bytes_to_gib(res.cgroup_current_bytes),
-            bytes_to_gib(res.cgroup_inactive_file_bytes), bytes_to_gib(res.cgroup_available_bytes));
-    } else {
-        out += "  cgroup v2: limited=no\n";
-    }
-
-    out += std::format(
-        "  Effective RAM: total={:.2f} GiB, available={:.2f} GiB, OS reserve={:.2f} GiB\n"
-        "  Pinned RAM Budget: {:.2f} GiB\n"
-        "  Memlock: RLIMIT_MEMLOCK={}, VmLck={:.2f} MiB, remaining={}, max mlock budget={:.2f} "
-        "GiB\n"
-        "\n"
-        "Empirical Roofline ({}):\n"
-        "  Bandwidth: GDDR7={:.1f} GB/s, DDR={:.1f} GB/s, PCIe H2D={:.1f} GB/s, PCIe D2H={:.1f} "
-        "GB/s\n"
-        "  sm_120 Tensor Cores: BF16={:.1f} TFLOPS, FP8={:.1f} TFLOPS, INT8={:.1f} TOPS, "
-        "NVFP4={:.1f} TFLOPS\n",
-        bytes_to_gib(res.effective_host_total_bytes), bytes_to_gib(res.effective_host_avail_bytes),
-        bytes_to_gib(res.os_ram_reserve_bytes), bytes_to_gib(res.max_pinned_ram_budget_bytes),
-        format_bytes_or_unlimited(res.rlimit_memlock_bytes), bytes_to_mib(res.vm_lck_bytes),
-        format_bytes_or_unlimited(res.rlimit_memlock_remaining_bytes),
-        bytes_to_gib(res.max_mlock_budget_bytes),
-        (res.benchmarks_skipped != 0U) ? "benchmarks skipped" : "measured", res.gddr7_bw_gbs,
-        res.ddr_bw_gbs, res.pcie_h2d_gbs, res.pcie_d2h_gbs, res.bf16_tflops, res.fp8_tflops,
-        res.int8_tops, res.nvfp4_tflops);
-
-    if (res.sm_count > 0U && res.sm_clock_mhz > 0U) {
-        const double sm_clk_mhz_total =
-            static_cast<double>(res.sm_count) * static_cast<double>(res.sm_clock_mhz);
-        const double bf16_ops_per_sm_clk = (res.bf16_tflops * 1e6) / sm_clk_mhz_total;
-        const double int8_ops_per_sm_clk = (res.int8_tops * 1e6) / sm_clk_mhz_total;
-        out +=
-            std::format("  Measured Tensor Rate: BF16={:.0f} ops/SM/clk, INT8={:.0f} ops/SM/clk\n",
-                        bf16_ops_per_sm_clk, int8_ops_per_sm_clk);
-    }
-
-    out += std::format("  Probe Duration: {:.2f} ms (SLA < {:.1f} ms)\n", res.probe_duration_ms,
-                       kProberSlaLimitMs);
-
+    append_host_and_roofline_text(out, res);
     return out;
 }
 
