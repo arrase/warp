@@ -42,21 +42,13 @@ jobs:
           find include src tests -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' -o -name '*.cu' -o -name '*.cuh' \) -print0 \
             | xargs -0 uvx clang-format==23.1.5 --dry-run --Werror
 
-      - name: Python checks (tools/bench)
-        working-directory: tools/bench
+      - name: Python checks (tools workspace)
+        working-directory: tools
         run: |
-          uv sync --frozen
+          uv sync --frozen --all-packages
           uv run ruff check .
           uv run ruff format --check .
-          uv run mypy bench_diff.py bench_suite.py tests
-
-      - name: Python checks (tools/golden)
-        working-directory: tools/golden
-        run: |
-          uv sync --frozen
-          uv run ruff check .
-          uv run ruff format --check .
-          uv run mypy src/warp_golden tests
+          uv run mypy bench/src/warp_bench bench/tests golden/src/warp_golden golden/tests
 
   python-tests:
     name: Python Tests (${{ matrix.python-version }})
@@ -80,21 +72,19 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Test tools/bench
-        working-directory: tools/bench
+      - name: Sync tools workspace
+        working-directory: tools
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
-        run: |
-          uv sync --frozen --python "$PYTHON_VERSION"
-          uv run pytest --cov --cov-report=xml:../../coverage-bench.xml --cov-report=term
+        run: uv sync --frozen --all-packages --python "$PYTHON_VERSION"
+
+      - name: Test tools/bench
+        working-directory: tools
+        run: uv run pytest bench/tests --cov=bench/src/warp_bench --cov-report=xml:../coverage-bench.xml --cov-report=term
 
       - name: Test tools/golden
-        working-directory: tools/golden
-        env:
-          PYTHON_VERSION: ${{ matrix.python-version }}
-        run: |
-          uv sync --frozen --python "$PYTHON_VERSION"
-          uv run pytest --cov --cov-report=xml:../../coverage-golden.xml --cov-report=term
+        working-directory: tools
+        run: uv run pytest golden/tests --cov=golden/src/warp_golden --cov-report=xml:../coverage-golden.xml --cov-report=term
 
       - name: Upload Python coverage
         if: matrix.python-version == '3.12'
@@ -129,40 +119,18 @@ jobs:
 
       - name: Verify CUDA linkage invariants
         run: |
-          for bin in \
-            build/warp-bench \
-            build/warp-probe \
-            build/red_control \
-            build/test_gpu_smoke \
-            build/test_warp_loader \
-            build/test_bench_gpu \
-            build/test_prober_gpu \
-            build/test_pinned_stress_gpu \
-            build/test_vmm_gpu \
-            build/test_vmm_tma_straddle \
-            build/vmm_prot_read_fault; do
+          bins=()
+          while IFS= read -r -d '' bin; do
+            bins+=("${bin}")
+          done < <(find build -maxdepth 1 -type f -executable ! -name '*.so*' -print0 | sort -z)
+          if [[ ${#bins[@]} -lt 20 ]]; then
+            echo "error: expected at least 20 built executables in build/, found ${#bins[@]}" >&2
+            exit 1
+          fi
+          for bin in "${bins[@]}"; do
             ldd_out="$(ldd "${bin}")"
             if grep -qE 'libcuda|libcublasLt' <<<"${ldd_out}"; then
               echo "error: ${bin} must not dynamically link libcuda.so.1, libcudart.so, or libcublasLt" >&2
-              echo "${ldd_out}" >&2
-              exit 1
-            fi
-          done
-          for bin in \
-            build/warp-convert \
-            build/warp-verify \
-            build/test_cpu_isa \
-            build/test_check_cu_includes \
-            build/test_warp_format \
-            build/test_warp_convert_verify \
-            build/test_golden \
-            build/test_bench \
-            build/test_prober_core \
-            build/test_vmm_core \
-            build/test_c99_abi; do
-            ldd_out="$(ldd "${bin}")"
-            if grep -qE 'libcuda|libcublasLt' <<<"${ldd_out}"; then
-              echo "error: ${bin} must not link libcuda, libcudart, or libcublasLt" >&2
               echo "${ldd_out}" >&2
               exit 1
             fi
@@ -210,11 +178,7 @@ jobs:
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-          cmake --build build-asan --target \
-            warp-convert warp-verify fake_nvml fake_cublaslt \
-            test_cpu_isa test_check_cu_includes test_warp_format \
-            test_warp_convert_verify test_golden test_bench \
-            test_prober_core test_vmm_core test_c99_abi
+          cmake --build build-asan --target warp_cpu_tests
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             ctest --test-dir build-asan -L cpu --output-on-failure
 

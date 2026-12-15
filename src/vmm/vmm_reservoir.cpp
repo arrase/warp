@@ -1,4 +1,4 @@
-#include "warpinfer/vmm_core.hpp"
+#include "warpinfer/vmm_reservoir.hpp"
 
 #include <algorithm>
 #include <bit>

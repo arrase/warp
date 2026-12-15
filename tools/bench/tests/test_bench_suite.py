@@ -1,4 +1,4 @@
-"""Tests for tools/bench/bench_suite.py."""
+"""Tests for warp_bench.bench_suite."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
-import bench_suite
-from bench_suite import (
+from warp_bench import bench_suite
+from warp_bench.bench_suite import (
     WARP_FILE_HEADER_STRUCT,
     WARP_MAGIC,
     WARP_SECTION_ENTRY_STRUCT,
@@ -359,7 +359,7 @@ def test_check_reruns_gemm_ref_when_driver_changes_and_warns_if_throttled(
     captured = capsys.readouterr()
     assert rc == 0
     assert "RUN l1_gemm_ref" in captured.out
-    assert "uv run --project tools/bench tools/bench/bench_suite.py update --warp-file" in captured.out
+    assert "uv run --project tools bench-suite update --warp-file" in captured.out
     assert "WARNING: l1_gemm_ref reported throttled=True" in captured.err
     bench_suites_run = [cmd[cmd.index("--suite") + 1] for cmd in recorded if Path(cmd[0]).name == "warp-bench"]
     assert bench_suites_run == ["prober", "vmm", "io", "gemm_ref"]
@@ -575,5 +575,5 @@ def test_check_resolves_dot_build_dir_and_warns_on_debug_reference_and_missing_i
     captured = capsys.readouterr()
     assert rc == 1
     assert Path(recorded[0][0]) == tmp_path / "warp-probe"
-    assert "uv run --project tools/bench tools/bench/bench_suite.py update --warp-file" in captured.err
+    assert "uv run --project tools bench-suite update --warp-file" in captured.err
     assert "WARNING: l1_gemm_ref reported build_type='Debug'" in captured.err

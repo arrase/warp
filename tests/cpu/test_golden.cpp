@@ -1,4 +1,4 @@
-#include "warpinfer/golden.hpp"
+#include "golden.hpp"
 #include "warpinfer/hash.hpp"
 #include "warpinfer/safetensors.hpp"
 

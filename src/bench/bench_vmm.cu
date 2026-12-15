@@ -1,8 +1,9 @@
+#include "bench.hpp"
 #include "bench_gpu_common.cuh"
 #include "warpinfer.h"
-#include "warpinfer/bench.hpp"
 #include "warpinfer/pinned_host_memory.hpp"
 #include "warpinfer/vmm.hpp"
+#include "warpinfer/vmm_arenas.hpp"
 
 #include <cuda_runtime.h>
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "warpinfer/vmm_core.hpp"
+#include "warpinfer/vmm_reservoir.hpp"
 
 namespace warpinfer {
 

@@ -1,6 +1,6 @@
+#include "bench.hpp"
 #include "bench_gpu_common.cuh"
 #include "warpinfer.h"
-#include "warpinfer/bench.hpp"
 #include "warpinfer/pinned_host_memory.hpp"
 #include "warpinfer/warp_format.hpp"
 #include "warpinfer/warp_loader.hpp"

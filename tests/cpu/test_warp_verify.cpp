@@ -1,0 +1,684 @@
+#include "warp_convert_test_helpers.hpp"
+#include "warpinfer/hash.hpp"
+#include "warpinfer/warp_convert.hpp"
+#include "warpinfer/warp_format.hpp"
+#include "warpinfer/warp_verify.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace warpinfer {
+namespace {
+
+void patch_header_and_resign(const std::filesystem::path& path,
+                             const std::function<void(WarpHeaderBlock&)>& mutator) {
+    WarpHeaderBlock block{};
+    {
+        std::ifstream in(path, std::ios::binary);
+        ASSERT_TRUE(in.is_open());
+        in.read(reinterpret_cast<char*>(&block), sizeof(block));
+        ASSERT_EQ(in.gcount(), static_cast<std::streamsize>(sizeof(block)));
+    }
+    mutator(block);
+    const auto sha = compute_header_sha256(block);
+    ASSERT_TRUE(sha.ok()) << sha.error;
+    block.file_header.header_sha256 = *sha.value;
+    block.file_header.header_crc32c = compute_header_crc32c(block);
+
+    std::fstream out(path, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(out.is_open());
+    out.seekp(0);
+    out.write(reinterpret_cast<const char*>(&block), sizeof(block));
+    ASSERT_TRUE(out.good());
+}
+
+void patch_header_crc_only(const std::filesystem::path& path,
+                           const std::function<void(WarpHeaderBlock&)>& mutator) {
+    WarpHeaderBlock block{};
+    {
+        std::ifstream in(path, std::ios::binary);
+        ASSERT_TRUE(in.is_open());
+        in.read(reinterpret_cast<char*>(&block), sizeof(block));
+        ASSERT_EQ(in.gcount(), static_cast<std::streamsize>(sizeof(block)));
+    }
+    mutator(block);
+    block.file_header.header_crc32c = compute_header_crc32c(block);
+
+    std::fstream out(path, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(out.is_open());
+    out.seekp(0);
+    out.write(reinterpret_cast<const char*>(&block), sizeof(block));
+    ASSERT_TRUE(out.good());
+}
+
+void rewrite_warp_replacing_section(const std::filesystem::path& src_path,
+                                    const std::filesystem::path& dst_path,
+                                    std::string_view target_section,
+                                    std::span<const std::byte> replacement) {
+    auto wf_res = WarpFile::open(src_path);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    const WarpFile& wf = *wf_res.value;
+
+    std::optional<std::string> synced_meta_text;
+    if (target_section != "meta" && wf.find_section("meta") != nullptr) {
+        auto meta_text = wf.read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        nlohmann::json meta_json = nlohmann::json::parse(*meta_text.value);
+        if (meta_json.is_object() && meta_json.contains("footprint") &&
+            meta_json["footprint"].is_object()) {
+            meta_json["footprint"][std::string(target_section)] =
+                static_cast<uint64_t>(replacement.size());
+            uint64_t meta_size = 0;
+            std::string candidate;
+            for (int iter = 0; iter < 8; ++iter) {
+                meta_json["footprint"]["meta"] = meta_size;
+                candidate = meta_json.dump(2) + "\n";
+                if (candidate.size() == meta_size) {
+                    break;
+                }
+                meta_size = candidate.size();
+            }
+            ASSERT_EQ(candidate.size(), meta_size);
+            synced_meta_text = std::move(candidate);
+        }
+    }
+
+    auto writer_res = WarpWriter::create(dst_path, static_cast<WarpArchId>(wf.header().arch_id));
+    ASSERT_TRUE(writer_res.ok()) << writer_res.error;
+    WarpWriter& writer = *writer_res.value;
+
+    for (const SectionEntry& sec : wf.sections()) {
+        const std::string_view name = section_entry_name(sec);
+        if (name == target_section) {
+            auto w = writer.write_section(name, sec.alignment, replacement);
+            ASSERT_TRUE(w.ok()) << w.error;
+        } else if (name == "meta" && synced_meta_text.has_value()) {
+            auto w = writer.write_section(name, sec.alignment,
+                                          std::as_bytes(std::span<const char>(*synced_meta_text)));
+            ASSERT_TRUE(w.ok()) << w.error;
+        } else {
+            auto bytes = wf.read_section_bytes(name);
+            ASSERT_TRUE(bytes.ok()) << bytes.error;
+            auto w = writer.write_section(name, sec.alignment, *bytes.value);
+            ASSERT_TRUE(w.ok()) << w.error;
+        }
+    }
+    auto fin = writer.finalize();
+    ASSERT_TRUE(fin.ok()) << fin.error;
+}
+
+TEST(WarpVerifyNegativeTest, RejectsHeaderPayloadPaddingOrderGgufTruncationAndBadIndex) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
+    const auto ckpt_dir = tmp.path / "ckpt";
+    write_synthetic_gemma4_checkpoint(ckpt_dir, tensors, false);
+
+    const auto base_warp = tmp.path / "base.warp";
+    ConvertOptions base_opts;
+    base_opts.input_dir = ckpt_dir;
+    base_opts.output_path = base_warp;
+    base_opts.num_threads = 1U;
+    const auto conv = convert_hf_to_warp(base_opts);
+    ASSERT_TRUE(conv.ok()) << conv.error;
+    ASSERT_TRUE(verify_warp_file(base_warp).valid);
+
+    auto wf_base = WarpFile::open(base_warp);
+    ASSERT_TRUE(wf_base.ok()) << wf_base.error;
+    const SectionEntry* meta_sec = wf_base.value->find_section("meta");
+    const SectionEntry* idx_sec = wf_base.value->find_section("tensors.index");
+    const SectionEntry* emb_sec = wf_base.value->find_section("embeddings");
+    const SectionEntry* dense_sec = wf_base.value->find_section("dense");
+    ASSERT_NE(meta_sec, nullptr);
+    ASSERT_NE(idx_sec, nullptr);
+    ASSERT_NE(emb_sec, nullptr);
+    ASSERT_NE(dense_sec, nullptr);
+
+    // 1. 1-bit flip in header -> rejected by both WarpFile::open and verify_warp_file.
+    {
+        const auto p = tmp.path / "flip_header.warp";
+        std::filesystem::copy_file(base_warp, p);
+        std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekg(16);
+        char b = 0;
+        f.read(&b, 1);
+        b ^= 0x01;
+        f.seekp(16);
+        f.write(&b, 1);
+        f.close();
+        EXPECT_FALSE(WarpFile::open(p).ok());
+        EXPECT_FALSE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        EXPECT_FALSE(verify_warp_file(p, VerifyOptions{.quick = false}).valid);
+    }
+
+    // 2. 1-bit flip in dense payload -> passes WarpFile::open, rejected by full warp-verify.
+    {
+        const auto p = tmp.path / "flip_payload.warp";
+        std::filesystem::copy_file(base_warp, p);
+        std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekg(static_cast<std::streamoff>(dense_sec->offset));
+        char b = 0;
+        f.read(&b, 1);
+        b ^= 0x01;
+        f.seekp(static_cast<std::streamoff>(dense_sec->offset));
+        f.write(&b, 1);
+        f.close();
+        EXPECT_TRUE(WarpFile::open(p).ok());
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        EXPECT_FALSE(full.errors.empty());
+    }
+
+    // 3. Non-zero FileHeader::reserved byte (with recomputed CRC32C/SHA256) -> rejected.
+    {
+        const auto p = tmp.path / "nonzero_reserved.warp";
+        std::filesystem::copy_file(base_warp, p);
+        patch_header_and_resign(p, [](WarpHeaderBlock& blk) { blk.file_header.reserved[0] = 1U; });
+        EXPECT_FALSE(WarpFile::open(p).ok());
+        EXPECT_FALSE(verify_warp_file(p).valid);
+    }
+
+    // 4. Non-zero unused SectionEntry slot byte (with recomputed CRC32C/SHA256) -> rejected.
+    {
+        const auto p = tmp.path / "nonzero_unused_slot.warp";
+        std::filesystem::copy_file(base_warp, p);
+        patch_header_and_resign(p, [](WarpHeaderBlock& blk) {
+            blk.sections[blk.file_header.section_count].reserved[0] = 0xAAU;
+        });
+        EXPECT_FALSE(WarpFile::open(p).ok());
+        EXPECT_FALSE(verify_warp_file(p).valid);
+    }
+
+    // 5. Non-zero section tail padding byte -> rejected by full verify_warp_file.
+    {
+        ASSERT_GT(meta_sec->stored_size, meta_sec->size);
+        const auto p = tmp.path / "nonzero_tail_pad.warp";
+        std::filesystem::copy_file(base_warp, p);
+        std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(static_cast<std::streamoff>(meta_sec->offset + meta_sec->size));
+        const char nonzero = 0x5A;
+        f.write(&nonzero, 1);
+        f.close();
+        EXPECT_FALSE(verify_warp_file(p, VerifyOptions{.quick = false}).valid);
+    }
+
+    // 6. Non-zero inter-section gap byte (between tensors.index and embeddings) -> rejected.
+    {
+        const uint64_t gap_start = idx_sec->offset + idx_sec->stored_size;
+        ASSERT_GT(emb_sec->offset, gap_start);
+        const auto p = tmp.path / "nonzero_gap.warp";
+        std::filesystem::copy_file(base_warp, p);
+        std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(static_cast<std::streamoff>(gap_start + 16U));
+        const char nonzero = 0x01;
+        f.write(&nonzero, 1);
+        f.close();
+        EXPECT_FALSE(verify_warp_file(p, VerifyOptions{.quick = false}).valid);
+    }
+
+    // 7. Out-of-order ALIGN_2M before ALIGN_4K -> rejected.
+    {
+        const auto p = tmp.path / "out_of_order_align.warp";
+        std::filesystem::copy_file(base_warp, p);
+        patch_header_and_resign(
+            p, [](WarpHeaderBlock& blk) { std::swap(blk.sections[2], blk.sections[3]); });
+        EXPECT_FALSE(verify_warp_file(p).valid);
+    }
+
+    // 8. Forbidden 'gguf' and 'my_GGUF_sec' section names -> rejected.
+    for (const std::string_view bad_name : {"gguf", "my_GGUF_sec"}) {
+        const auto p = tmp.path / ("forbidden_" + std::string(bad_name) + ".warp");
+        std::filesystem::copy_file(base_warp, p);
+        patch_header_and_resign(p, [&](WarpHeaderBlock& blk) {
+            blk.sections[0].name.fill('\0');
+            std::memcpy(blk.sections[0].name.data(), bad_name.data(), bad_name.size());
+        });
+        EXPECT_FALSE(verify_warp_file(p).valid) << bad_name;
+    }
+
+    // 9. Truncated file (file_size mismatch) -> rejected.
+    {
+        const auto p = tmp.path / "truncated.warp";
+        std::filesystem::copy_file(base_warp, p);
+        std::filesystem::resize_file(p, wf_base.value->file_size() - kWarpAlign4K);
+        EXPECT_FALSE(WarpFile::open(p).ok());
+        EXPECT_FALSE(verify_warp_file(p).valid);
+    }
+
+    // 10. Corrupted tensors.index cases (with valid header & SHA-256 so index checks are isolated).
+    auto base_idx_text = wf_base.value->read_section_text("tensors.index");
+    ASSERT_TRUE(base_idx_text.ok()) << base_idx_text.error;
+    const nlohmann::json base_idx_json = nlohmann::json::parse(*base_idx_text.value);
+
+    auto run_bad_index_case = [&](std::string_view tag, std::string_view expected_substr,
+                                  const std::function<void(nlohmann::json&)>& mutate) {
+        nlohmann::json mutated = base_idx_json;
+        mutate(mutated);
+        const std::string text = mutated.dump(2) + "\n";
+        const auto p = tmp.path / ("bad_idx_" + std::string(tag) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, "tensors.index",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(rep.valid) << "expected failure for bad tensors.index case: " << tag;
+        ASSERT_FALSE(rep.errors.empty()) << tag;
+        EXPECT_NE(rep.errors[0].find(expected_substr), std::string::npos)
+            << "tag=" << tag << " actual=" << rep.errors[0];
+    };
+
+    // 10a. Misaligned data_offset (not multiple of 256 B).
+    run_bad_index_case("misaligned_offset", "not 256-byte aligned", [](nlohmann::json& doc) {
+        doc["tensors"][2]["data_offset"] = doc["tensors"][2]["data_offset"].get<uint64_t>() + 64U;
+    });
+
+    // 10b. Overlapping bounds.
+    run_bad_index_case("overlap", "overlaps or is out of monotonic order",
+                       [](nlohmann::json& doc) { doc["tensors"][2]["data_offset"] = 0U; });
+
+    // 10c. Bad fused_slices row sum.
+    run_bad_index_case("bad_fused_sum", "fused_slices row sum",
+                       [](nlohmann::json& doc) { doc["tensors"][2]["fused_slices"][0][1] = 64U; });
+
+    // 10d. Bad scale_layout.
+    run_bad_index_case(
+        "bad_scale_layout", "scale_layout must be 'tile_n64_k32'",
+        [](nlohmann::json& doc) { doc["tensors"][2]["scale_layout"] = "row_major"; });
+
+    // 10e. Bad N % 64 != 0.
+    run_bad_index_case("bad_n_mod64", "requires N % 64 == 0 and K % 32 == 0",
+                       [](nlohmann::json& doc) { doc["tensors"][5]["shape"][0] = 96U; });
+
+    // 10f. Bad K % 32 != 0.
+    run_bad_index_case("bad_k_mod32", "requires N % 64 == 0 and K % 32 == 0",
+                       [](nlohmann::json& doc) { doc["tensors"][5]["shape"][1] = 48U; });
+
+    // 10g. Misaligned scales_offset (not multiple of 256 B).
+    run_bad_index_case("misaligned_scales_offset", "scales offset", [](nlohmann::json& doc) {
+        doc["tensors"][2]["scales_offset"] =
+            doc["tensors"][2]["scales_offset"].get<uint64_t>() + 64U;
+    });
+
+    // 10h. scales_size mismatch.
+    run_bad_index_case("scales_size_mismatch", "scales_size mismatch", [](nlohmann::json& doc) {
+        doc["tensors"][2]["scales_size"] = doc["tensors"][2]["scales_size"].get<uint64_t>() + 256U;
+    });
+
+    // 10i. scales_dtype != "F16" (legacy "BF16" must be rejected).
+    run_bad_index_case("bad_scales_dtype", "scales_dtype must be 'F16'",
+                       [](nlohmann::json& doc) { doc["tensors"][2]["scales_dtype"] = "BF16"; });
+
+    // 10j. group_size != 32.
+    run_bad_index_case("bad_group_size", "group_size must be 32",
+                       [](nlohmann::json& doc) { doc["tensors"][2]["group_size"] = 64U; });
+
+    // 10k. schema_version != 1.
+    run_bad_index_case("bad_schema_version", "schema_version must be 1",
+                       [](nlohmann::json& doc) { doc["schema_version"] = 2U; });
+
+    // 10l. data_offset + data_size > section.size.
+    run_bad_index_case("data_exceeds_section", "exceeds section bounds",
+                       [](nlohmann::json& doc) { doc["tensors"][0]["data_offset"] = 256U; });
+
+    // 10m. Missing codes_layout on INT4_SYM_G32 tensor -> rejected.
+    run_bad_index_case("missing_codes_layout", "codes_layout",
+                       [](nlohmann::json& doc) { doc["tensors"][2].erase("codes_layout"); });
+
+    // 10n. Unknown codes_layout on INT4_SYM_G32 tensor -> rejected.
+    run_bad_index_case("unknown_codes_layout", "codes_layout must be 'row_k_lo_hi'",
+                       [](nlohmann::json& doc) { doc["tensors"][2]["codes_layout"] = "marlin"; });
+
+    // 10o. Removed arch_id == 5 in header -> rejected by both WarpFile::open and verify_warp_file.
+    {
+        const auto p = tmp.path / "bad_arch_id_5.warp";
+        std::filesystem::copy_file(base_warp, p);
+        patch_header_and_resign(p, [](WarpHeaderBlock& blk) { blk.file_header.arch_id = 5U; });
+        EXPECT_FALSE(WarpFile::open(p).ok());
+        EXPECT_FALSE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        EXPECT_FALSE(verify_warp_file(p, VerifyOptions{.quick = false}).valid);
+    }
+
+    // 11. Corrupted meta section cases (arch, model_id, footprint consistency).
+    auto base_meta_text = wf_base.value->read_section_text("meta");
+    ASSERT_TRUE(base_meta_text.ok()) << base_meta_text.error;
+    const nlohmann::json base_meta_json = nlohmann::json::parse(*base_meta_text.value);
+
+    auto run_bad_meta_case = [&](std::string_view tag, std::string_view expected_substr,
+                                 const std::function<void(nlohmann::json&)>& mutate,
+                                 bool converge_meta_footprint) {
+        nlohmann::json mutated = base_meta_json;
+        mutate(mutated);
+        std::string text;
+        if (converge_meta_footprint && mutated.contains("footprint") &&
+            mutated["footprint"].is_object() && mutated["footprint"].contains("meta")) {
+            uint64_t meta_size = 0;
+            for (int iter = 0; iter < 8; ++iter) {
+                mutated["footprint"]["meta"] = meta_size;
+                text = mutated.dump(2) + "\n";
+                if (text.size() == meta_size) {
+                    break;
+                }
+                meta_size = text.size();
+            }
+            ASSERT_EQ(text.size(), meta_size) << tag;
+        } else {
+            text = mutated.dump(2) + "\n";
+        }
+        const auto p = tmp.path / ("bad_meta_" + std::string(tag) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, "meta",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport quick_rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick_rep.valid) << tag;
+        ASSERT_FALSE(quick_rep.errors.empty()) << tag;
+        EXPECT_NE(quick_rep.errors[0].find(expected_substr), std::string::npos)
+            << "tag=" << tag << " actual=" << quick_rep.errors[0];
+    };
+
+    run_bad_meta_case(
+        "arch_mismatch", "meta section arch does not match",
+        [](nlohmann::json& doc) { doc["arch"] = "gemma4"; }, true);
+    run_bad_meta_case(
+        "empty_model_id", "meta section model_id",
+        [](nlohmann::json& doc) { doc["model_id"] = ""; }, true);
+    run_bad_meta_case(
+        "tampered_footprint", "footprint size mismatch",
+        [](nlohmann::json& doc) {
+            doc["footprint"]["dense"] = doc["footprint"]["dense"].get<uint64_t>() + 1ULL;
+        },
+        true);
+    run_bad_meta_case(
+        "missing_footprint_section", "footprint",
+        [](nlohmann::json& doc) { doc["footprint"].erase("dense"); }, false);
+    run_bad_meta_case(
+        "extra_footprint_section", "footprint entry count",
+        [](nlohmann::json& doc) { doc["footprint"]["bogus"] = 123ULL; }, true);
+}
+
+TEST(WarpVerifyNegativeTest, RejectsMerkleRootMismatchAndHeaderReservedFlags) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
+    const auto ckpt_dir = tmp.path / "ckpt";
+    write_synthetic_gemma4_checkpoint(ckpt_dir, tensors, false);
+
+    const auto base_warp = tmp.path / "base.warp";
+    ConvertOptions opts;
+    opts.input_dir = ckpt_dir;
+    opts.output_path = base_warp;
+    opts.num_threads = 1U;
+    ASSERT_TRUE(convert_hf_to_warp(opts).ok());
+
+    // 1. Corrupted header_sha256 Merkle root with valid recomputed header_crc32c:
+    //    WarpFile::open() accepts (CRC32C-only fast path), while quick and full verify reject.
+    {
+        const auto p = tmp.path / "bad_merkle_valid_crc.warp";
+        std::filesystem::copy_file(base_warp, p);
+        patch_header_crc_only(
+            p, [](WarpHeaderBlock& blk) { blk.file_header.header_sha256[0] ^= 0xFFU; });
+
+        EXPECT_TRUE(WarpFile::open(p).ok());
+
+        const VerifyReport quick = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(quick.valid);
+        ASSERT_FALSE(quick.errors.empty());
+        EXPECT_NE(quick.errors[0].find("Merkle"), std::string::npos) << quick.errors[0];
+
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("Merkle"), std::string::npos) << full.errors[0];
+    }
+
+    // 2. Non-zero SectionEntry::reserved (with recomputed SHA-256 + CRC32C) -> rejected.
+    {
+        const auto p = tmp.path / "nonzero_sec_reserved.warp";
+        std::filesystem::copy_file(base_warp, p);
+        patch_header_and_resign(p, [](WarpHeaderBlock& blk) { blk.sections[0].reserved[0] = 1U; });
+        EXPECT_FALSE(WarpFile::open(p).ok());
+        EXPECT_FALSE(verify_warp_file(p).valid);
+    }
+
+    // 3. Non-zero SectionEntry::flags (with recomputed SHA-256 + CRC32C) -> rejected.
+    {
+        const auto p = tmp.path / "nonzero_sec_flags.warp";
+        std::filesystem::copy_file(base_warp, p);
+        patch_header_and_resign(p, [](WarpHeaderBlock& blk) { blk.sections[0].flags = 1U; });
+        EXPECT_FALSE(WarpFile::open(p).ok());
+        EXPECT_FALSE(verify_warp_file(p).valid);
+    }
+
+    // 4. Non-zero FileHeader::format_flags (with recomputed SHA-256 + CRC32C) -> rejected.
+    {
+        const auto p = tmp.path / "nonzero_format_flags.warp";
+        std::filesystem::copy_file(base_warp, p);
+        patch_header_and_resign(p,
+                                [](WarpHeaderBlock& blk) { blk.file_header.format_flags = 1ULL; });
+        EXPECT_FALSE(WarpFile::open(p).ok());
+        EXPECT_FALSE(verify_warp_file(p).valid);
+    }
+
+    // 5. Non-zero byte after NUL in SectionEntry::name (with recomputed SHA-256 + CRC32C).
+    {
+        const auto p = tmp.path / "nonzero_name_after_nul.warp";
+        std::filesystem::copy_file(base_warp, p);
+        patch_header_and_resign(p, [](WarpHeaderBlock& blk) { blk.sections[0].name[47] = 'X'; });
+        EXPECT_FALSE(WarpFile::open(p).ok());
+        EXPECT_FALSE(verify_warp_file(p).valid);
+    }
+}
+
+TEST(WarpVerifyNegativeTest, RejectsNonZeroTrailingPaddingAndAlign2MGap) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
+    const auto ckpt_dir = tmp.path / "ckpt";
+    write_synthetic_gemma4_checkpoint(ckpt_dir, tensors, false);
+
+    const auto base_warp = tmp.path / "base.warp";
+    ConvertOptions opts;
+    opts.input_dir = ckpt_dir;
+    opts.output_path = base_warp;
+    opts.num_threads = 1U;
+    ASSERT_TRUE(convert_hf_to_warp(opts).ok());
+
+    auto wf_base = WarpFile::open(base_warp);
+    ASSERT_TRUE(wf_base.ok()) << wf_base.error;
+
+    // 1. Non-zero trailing file padding after the last section -> rejected by full verify.
+    {
+        const auto p = tmp.path / "nonzero_trailing_pad.warp";
+        std::filesystem::copy_file(base_warp, p);
+        {
+            std::ofstream app(p, std::ios::binary | std::ios::app);
+            ASSERT_TRUE(app.is_open());
+            std::vector<char> trail(kWarpAlign4K, '\0');
+            trail[128] = 0x42;
+            app.write(trail.data(), static_cast<std::streamsize>(trail.size()));
+            ASSERT_TRUE(app.good());
+        }
+        const uint64_t new_size = wf_base.value->file_size() + kWarpAlign4K;
+        patch_header_and_resign(
+            p, [&](WarpHeaderBlock& blk) { blk.file_header.file_size = new_size; });
+
+        EXPECT_TRUE(WarpFile::open(p).ok());
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("trailing file padding"), std::string::npos)
+            << full.errors[0];
+    }
+
+    // 2. Non-zero header-to-first-section gap when first section is ALIGN_2M -> rejected.
+    {
+        const auto p = tmp.path / "nonzero_align2m_gap.warp";
+        {
+            auto writer_res = WarpWriter::create(p, WarpArchId::GEMMA4_UNIFIED);
+            ASSERT_TRUE(writer_res.ok()) << writer_res.error;
+            std::vector<std::byte> payload(kWarpAlign4K, std::byte{0x3C});
+            auto sec_res = writer_res.value->write_section("dense", kWarpAlign2M, payload);
+            ASSERT_TRUE(sec_res.ok()) << sec_res.error;
+            ASSERT_EQ(sec_res.value->offset, kWarpAlign2M);
+            ASSERT_TRUE(writer_res.value->finalize().ok());
+        }
+        ASSERT_TRUE(verify_warp_file(p, VerifyOptions{.quick = false}).valid);
+
+        {
+            std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+            ASSERT_TRUE(f.is_open());
+            f.seekp(static_cast<std::streamoff>(kWarpHeaderSize + 32U));
+            const char nonzero = 0x7F;
+            f.write(&nonzero, 1);
+            ASSERT_TRUE(f.good());
+        }
+
+        EXPECT_TRUE(WarpFile::open(p).ok());
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("header-to-first-section gap"), std::string::npos)
+            << full.errors[0];
+    }
+}
+
+TEST(WarpVerifyOverlappedTest, Verifies64MiBSparseSectionAndDetectsBitFlip) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto p = tmp.path / "overlapped_64m.warp";
+
+    constexpr uint64_t kSectionSize = 64ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kSectionOffset = kWarpAlign2M;
+    constexpr uint64_t kTotalSize = kSectionOffset + kSectionSize;
+
+    // Compute SHA-256 of 64 MiB of zeros in 1 MiB chunks without allocating 64 MiB.
+    auto hasher_res = Sha256Hasher::create();
+    ASSERT_TRUE(hasher_res.ok()) << hasher_res.error;
+    const std::vector<std::byte> zero_1m(1ULL * 1024ULL * 1024ULL, std::byte{0});
+    for (size_t i = 0; i < 64U; ++i) {
+        ASSERT_TRUE(hasher_res.value->update(zero_1m).ok());
+    }
+    const auto zero_digest = hasher_res.value->finalize();
+    ASSERT_TRUE(zero_digest.ok()) << zero_digest.error;
+
+    WarpHeaderBlock blk{};
+    blk.file_header.magic = kWarpMagic;
+    blk.file_header.version = kWarpVersion;
+    blk.file_header.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
+    blk.file_header.section_count = 1U;
+    blk.file_header.file_size = kTotalSize;
+    std::memcpy(blk.sections[0].name.data(), "dense", 5U);
+    blk.sections[0].offset = kSectionOffset;
+    blk.sections[0].size = kSectionSize;
+    blk.sections[0].stored_size = kSectionSize;
+    blk.sections[0].alignment = kWarpAlign2M;
+    blk.sections[0].sha256 = *zero_digest.value;
+
+    const auto hdr_sha = compute_header_sha256(blk);
+    ASSERT_TRUE(hdr_sha.ok()) << hdr_sha.error;
+    blk.file_header.header_sha256 = *hdr_sha.value;
+    blk.file_header.header_crc32c = compute_header_crc32c(blk);
+
+    {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out.write(reinterpret_cast<const char*>(&blk), sizeof(blk));
+        ASSERT_TRUE(out.good());
+    }
+    std::filesystem::resize_file(p, kTotalSize);
+
+    const VerifyReport ok_rep =
+        verify_warp_file(p, VerifyOptions{.quick = false, .num_threads = 2U});
+    EXPECT_TRUE(ok_rep.valid) << (ok_rep.errors.empty() ? "" : ok_rep.errors[0]);
+    ASSERT_EQ(ok_rep.sections.size(), 1U);
+    EXPECT_TRUE(ok_rep.sections[0].sha256_verified);
+
+    // Flip 1 bit in the middle of the 64 MiB section -> overlapped verifier catches SHA-256 mismatch.
+    {
+        std::fstream f(p, std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(f.is_open());
+        f.seekp(static_cast<std::streamoff>(kSectionOffset + (32ULL * 1024ULL * 1024ULL)));
+        const char flipped = 0x01;
+        f.write(&flipped, 1);
+        ASSERT_TRUE(f.good());
+    }
+    const VerifyReport bad_rep =
+        verify_warp_file(p, VerifyOptions{.quick = false, .num_threads = 2U});
+    EXPECT_FALSE(bad_rep.valid);
+    ASSERT_FALSE(bad_rep.errors.empty());
+    EXPECT_NE(bad_rep.errors[0].find("SHA-256 mismatch"), std::string::npos) << bad_rep.errors[0];
+    ASSERT_EQ(bad_rep.sections.size(), 1U);
+    EXPECT_FALSE(bad_rep.sections[0].sha256_verified);
+}
+
+TEST(WarpVerifyNegativeTest, MetaNonObjectFootprintAndSingleThreadVerifyPaths) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto ckpt_dir = tmp.path / "ckpt_verify_paths";
+    write_synthetic_gemma4_checkpoint(ckpt_dir, build_synthetic_gemma4_tensors(), false);
+
+    const auto ok_warp = tmp.path / "ok.warp";
+    ConvertOptions opts;
+    opts.input_dir = ckpt_dir;
+    opts.output_path = ok_warp;
+    opts.num_threads = 2U;
+    ASSERT_TRUE(convert_hf_to_warp(opts).ok());
+
+    // Single-threaded full verify on valid .warp file.
+    const VerifyReport single_ok =
+        verify_warp_file(ok_warp, VerifyOptions{.quick = false, .num_threads = 1U});
+    ASSERT_TRUE(single_ok.valid) << verify_report_to_text(single_ok);
+    for (const auto& sec : single_ok.sections) {
+        EXPECT_TRUE(sec.sha256_verified);
+    }
+
+    // Corrupt a byte inside the dense payload -> single-thread verify catches SHA-256 mismatch.
+    const auto bad_payload_warp = tmp.path / "bad_payload.warp";
+    std::filesystem::copy_file(ok_warp, bad_payload_warp);
+    {
+        auto wf = WarpFile::open(bad_payload_warp);
+        ASSERT_TRUE(wf.ok());
+        const SectionEntry* dense = wf.value->find_section("dense");
+        ASSERT_NE(dense, nullptr);
+        std::fstream f(bad_payload_warp, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        f.seekg(static_cast<std::streamoff>(dense->offset));
+        char b = 0;
+        f.read(&b, 1);
+        b ^= 0x55;
+        f.seekp(static_cast<std::streamoff>(dense->offset));
+        f.write(&b, 1);
+    }
+    const VerifyReport single_bad =
+        verify_warp_file(bad_payload_warp, VerifyOptions{.quick = false, .num_threads = 1U});
+    EXPECT_FALSE(single_bad.valid);
+
+    // Meta section with non-object footprint JSON.
+    const auto bad_fp_warp = tmp.path / "bad_footprint.warp";
+    {
+        auto w = WarpWriter::create(bad_fp_warp, WarpArchId::GEMMA4_UNIFIED);
+        ASSERT_TRUE(w.ok()) << w.error;
+        const std::string bad_meta =
+            R"({"schema_version":1,"model_id":"test","arch":"gemma4_unified","footprint":42})";
+        ASSERT_TRUE(w.value
+                        ->write_section("meta", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(bad_meta)))
+                        .ok());
+        ASSERT_TRUE(w.value->finalize().ok());
+    }
+    const VerifyReport bad_fp_rep = verify_warp_file(bad_fp_warp, VerifyOptions{.quick = true});
+    EXPECT_FALSE(bad_fp_rep.valid);
+    bool saw_fp_err = false;
+    for (const std::string& e : bad_fp_rep.errors) {
+        if (e.find("footprint must be a JSON object") != std::string::npos) {
+            saw_fp_err = true;
+        }
+    }
+    EXPECT_TRUE(saw_fp_err) << verify_report_to_text(bad_fp_rep);
+}
+
+} // namespace
+} // namespace warpinfer

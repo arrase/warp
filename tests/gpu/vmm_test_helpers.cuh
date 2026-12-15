@@ -1,7 +1,7 @@
 #pragma once
 
 #include "warpinfer.h"
-#include "warpinfer/vmm_core.hpp"
+#include "warpinfer/vmm_arenas.hpp"
 
 #include <cuda_runtime.h>
 

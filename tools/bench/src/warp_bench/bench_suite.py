@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Smart WarpInfer benchmark suite runner (check / update)."""
 
 from __future__ import annotations
@@ -16,9 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from bench_diff import is_schema_v1, load_json
+from warp_bench.bench_diff import is_schema_v1, load_json
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[4]
 BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
 GEMM_REF_FILENAME = "l1_gemm_ref.json"
 MODEL_INDEPENDENT_SUITES = ("prober", "vmm")
@@ -185,7 +184,7 @@ def run_bench_diff(baseline_path: Path, current_path: Path) -> bool:
 
 
 def _format_update_hint(warp_file: Path | None) -> str:
-    base = "uv run --project tools/bench tools/bench/bench_suite.py update"
+    base = "uv run --project tools bench-suite update"
     if warp_file is None:
         return base
     return f"{base} --warp-file {shlex.quote(str(warp_file))}"

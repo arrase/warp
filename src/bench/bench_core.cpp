@@ -1,5 +1,5 @@
+#include "bench.hpp"
 #include "git_sha.hpp"
-#include "warpinfer/bench.hpp"
 #include "warpinfer/cpu_isa.hpp"
 #include "warpinfer/host_memory.hpp"
 
@@ -34,6 +34,53 @@ template <typename T> nlohmann::json nullable_json(const std::optional<T>& opt) 
     return nullptr;
 }
 
+void append_indented_json(std::string& out, const nlohmann::json& value) {
+    const std::string dumped = value.dump(2);
+    for (const char ch : dumped) {
+        out.push_back(ch);
+        if (ch == '\n') {
+            out.append("  ");
+        }
+    }
+}
+
+void append_compact_cases_json(std::string& out, const std::vector<nlohmann::json>& cases_json) {
+    if (cases_json.empty()) {
+        out.append("[]");
+        return;
+    }
+    out.append("[\n");
+    for (size_t i = 0; i < cases_json.size(); ++i) {
+        out.append("    ");
+        out.append(cases_json[i].dump());
+        if (i + 1U < cases_json.size()) {
+            out.push_back(',');
+        }
+        out.push_back('\n');
+    }
+    out.append("  ]");
+}
+
+std::string format_bench_result_json(const nlohmann::json& root,
+                                     const std::vector<nlohmann::json>& cases_json) {
+    std::string out = "{\n";
+    for (auto it = root.begin(); it != root.end(); ++it) {
+        if (it != root.begin()) {
+            out.append(",\n");
+        }
+        out.append("  ");
+        out.append(nlohmann::json(it.key()).dump());
+        out.append(": ");
+        if (it.key() == "cases") {
+            append_compact_cases_json(out, cases_json);
+        } else {
+            append_indented_json(out, it.value());
+        }
+    }
+    out.append("\n}");
+    return out;
+}
+
 } // namespace
 
 BenchStats compute_stats(const std::vector<double>& samples) {
@@ -61,7 +108,8 @@ BenchStats compute_stats(const std::vector<double>& samples) {
 
 std::string to_json(const BenchResult& result) {
     uint64_t combined_reasons = result.clocks_event_reasons;
-    nlohmann::json cases_json = nlohmann::json::array();
+    std::vector<nlohmann::json> cases_json;
+    cases_json.reserve(result.cases.size());
 
     for (const auto& c : result.cases) {
         nlohmann::json telemetry_json = nullptr;
@@ -134,10 +182,10 @@ std::string to_json(const BenchResult& result) {
         {"clocks_event_reasons", combined_reasons},
         {"model_id", nullable_json(result.model_id)},
         {"model_sha256", nullable_json(result.model_sha256)},
-        {"cases", std::move(cases_json)},
+        {"cases", nullptr},
     };
 
-    return root.dump(2);
+    return format_bench_result_json(root, cases_json);
 }
 
 std::string_view build_git_sha() noexcept {

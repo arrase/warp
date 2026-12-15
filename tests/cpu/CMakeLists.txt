@@ -1,0 +1,157 @@
+add_custom_target(warp_cpu_tests)
+
+add_library(fake_nvml SHARED
+  fake_nvml.c
+)
+set_target_properties(fake_nvml PROPERTIES
+  C_STANDARD 99
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+)
+target_compile_options(fake_nvml PRIVATE
+  -march=x86-64
+  -Wall
+  -Wextra
+  -Werror
+  -Wpedantic
+)
+
+add_library(fake_cublaslt SHARED
+  fake_cublaslt.c
+)
+set_target_properties(fake_cublaslt PROPERTIES
+  C_STANDARD 99
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+)
+target_include_directories(fake_cublaslt SYSTEM PRIVATE
+  ${CUDAToolkit_INCLUDE_DIRS}
+)
+target_compile_options(fake_cublaslt PRIVATE
+  -march=x86-64
+  -Wall
+  -Wextra
+  -Werror
+  -Wpedantic
+)
+
+warpinfer_add_cpu_test(
+  NAME test_cpu_isa
+  SOURCES test_cpu_isa.cpp
+  LIBS warp_platform
+)
+
+warpinfer_add_cpu_test(
+  NAME test_check_cu_includes
+  SOURCES test_check_cu_includes.cpp
+  DEFS WARPINFER_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warpinfer_add_cpu_test(
+  NAME test_warp_format
+  SOURCES test_warp_format.cpp
+  LIBS warp_format nlohmann_json::nlohmann_json
+)
+
+warpinfer_add_cpu_test(
+  NAME test_warp_convert
+  SOURCES test_warp_convert.cpp
+  LIBS warp_format warp_golden nlohmann_json::nlohmann_json
+  DEFS
+    WARPINFER_CONVERT_BIN="$<TARGET_FILE:warp-convert>"
+    WARPINFER_VERIFY_BIN="$<TARGET_FILE:warp-verify>"
+)
+add_dependencies(test_warp_convert warp-convert warp-verify)
+
+warpinfer_add_cpu_test(
+  NAME test_warp_verify
+  SOURCES test_warp_verify.cpp
+  LIBS warp_format nlohmann_json::nlohmann_json
+)
+
+warpinfer_add_cpu_test(
+  NAME test_golden
+  SOURCES test_golden.cpp
+  LIBS warp_golden nlohmann_json::nlohmann_json
+  DEFS WARPINFER_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warpinfer_add_cpu_test(
+  NAME test_bench
+  SOURCES test_bench.cpp
+  LIBS warp_bench_core warp_cublaslt nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS}
+  DEFS
+    WARPINFER_FAKE_CUBLASLT_PATH="$<TARGET_FILE:fake_cublaslt>"
+    WARPINFER_FAKE_NVML_PATH="$<TARGET_FILE:fake_nvml>"
+)
+add_dependencies(test_bench fake_cublaslt fake_nvml)
+
+warpinfer_add_cpu_test(
+  NAME test_prober_host_memory
+  SOURCES test_prober_host_memory.cpp
+  LIBS warp_prober_core ${CMAKE_DL_LIBS}
+  DEFS WARPINFER_FAKE_NVML_PATH="$<TARGET_FILE:fake_nvml>"
+)
+add_dependencies(test_prober_host_memory fake_nvml)
+
+warpinfer_add_cpu_test(
+  NAME test_prober_topology
+  SOURCES test_prober_topology.cpp
+  LIBS warp_prober_core
+)
+
+warpinfer_add_cpu_test(
+  NAME test_prober_tiers_cli
+  SOURCES test_prober_tiers_cli.cpp
+  LIBS warp_prober_core nlohmann_json::nlohmann_json
+)
+
+warpinfer_add_cpu_test(
+  NAME test_vmm_reservoir
+  SOURCES test_vmm_reservoir.cpp
+  LIBS warp_vmm_core
+)
+
+warpinfer_add_cpu_test(
+  NAME test_vmm_virtual_arena
+  SOURCES test_vmm_virtual_arena.cpp
+  LIBS warp_vmm_core
+)
+
+warpinfer_add_cpu_test(
+  NAME test_vmm_kv_arena
+  SOURCES test_vmm_kv_arena.cpp
+  LIBS warp_vmm_core
+)
+
+warpinfer_add_cpu_test(
+  NAME test_vmm_scratch_arena
+  SOURCES test_vmm_scratch_arena.cpp
+  LIBS warp_vmm_core
+)
+
+add_executable(test_c99_abi
+  test_c99_abi.c
+)
+set_target_properties(test_c99_abi PROPERTIES
+  C_STANDARD 99
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+  LINKER_LANGUAGE CXX
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+target_compile_options(test_c99_abi PRIVATE
+  -march=x86-64
+  -Wall
+  -Wextra
+  -Werror
+  -Wpedantic
+)
+target_link_libraries(test_c99_abi PRIVATE
+  warp_prober
+  CUDA::cudart_static
+)
+add_dependencies(warp_cpu_tests test_c99_abi)
+add_test(NAME test_c99_abi COMMAND test_c99_abi)
+set_tests_properties(test_c99_abi PROPERTIES LABELS "cpu")

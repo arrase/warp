@@ -1,6 +1,6 @@
 #include "vmm_test_helpers.cuh"
 #include "warpinfer/vmm.hpp"
-#include "warpinfer/vmm_core.hpp"
+#include "warpinfer/vmm_arenas.hpp"
 
 #include <cuda_runtime.h>
 

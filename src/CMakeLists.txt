@@ -1,0 +1,8 @@
+add_subdirectory(platform)
+add_subdirectory(prober)
+add_subdirectory(vmm)
+add_subdirectory(format)
+add_subdirectory(loader)
+add_subdirectory(golden)
+add_subdirectory(bench)
+add_subdirectory(tools)
