@@ -31,6 +31,7 @@
   <a href="#roadmap">Roadmap</a> •
   <a href="docs/design/warpinfer_mvp_v1_spec.md">Design Spec</a> •
   <a href="docs/phases/00_roadmap_index.md">Detailed Sprint Index</a> •
+  <a href="benchmarks/README.md">Benchmarks</a> •
   <a href="https://sonarcloud.io/summary/overall?id=arrase_warpinfer">SonarQube Cloud ↗</a>
 </p>
 
