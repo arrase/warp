@@ -137,7 +137,10 @@ jobs:
             build/test_warp_loader \
             build/test_bench_gpu \
             build/test_prober_gpu \
-            build/test_pinned_stress_gpu; do
+            build/test_pinned_stress_gpu \
+            build/test_vmm_gpu \
+            build/test_vmm_tma_straddle \
+            build/vmm_prot_read_fault; do
             ldd_out="$(ldd "${bin}")"
             if grep -qE 'libcuda|libcublasLt' <<<"${ldd_out}"; then
               echo "error: ${bin} must not dynamically link libcuda.so.1, libcudart.so, or libcublasLt" >&2
@@ -155,6 +158,7 @@ jobs:
             build/test_golden \
             build/test_bench \
             build/test_prober_core \
+            build/test_vmm_core \
             build/test_c99_abi; do
             ldd_out="$(ldd "${bin}")"
             if grep -qE 'libcuda|libcublasLt' <<<"${ldd_out}"; then
@@ -210,7 +214,7 @@ jobs:
             warp-convert warp-verify fake_nvml fake_cublaslt \
             test_cpu_isa test_check_cu_includes test_warp_format \
             test_warp_convert_verify test_golden test_bench \
-            test_prober_core test_c99_abi
+            test_prober_core test_vmm_core test_c99_abi
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             ctest --test-dir build-asan -L cpu --output-on-failure
 

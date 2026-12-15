@@ -5,6 +5,8 @@
 #include "warpinfer/nvml.hpp"
 
 #include <cuda_runtime.h>
+#include <pthread.h>
+#include <sched.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -36,6 +38,50 @@ struct ScopedCudaEvent {
 
     ScopedCudaEvent(const ScopedCudaEvent&) = delete;
     ScopedCudaEvent& operator=(const ScopedCudaEvent&) = delete;
+};
+
+// Pins the current thread to a single P-core for microsecond CPU/ioctl benchmarks so hybrid P/E
+// migration and idle frequency scaling do not skew latency measurements.
+class ScopedCpuPin {
+  public:
+    explicit ScopedCpuPin(const wi_prober_result_t& probe) noexcept {
+        // worker_cpu_ids[0] is only a P-core when >=2 P-cores exist (1 reserved + >=1 worker)
+        // or in a homogeneous 1-P-core-only cpuset; 1 P-core + >=1 E-core puts an E-core first.
+        const bool first_worker_is_p_core =
+            (probe.cpu_p_cores >= 2U) || (probe.cpu_p_cores == 1U && probe.cpu_e_cores == 0U);
+        if (!first_worker_is_p_core || probe.cpu_worker_count == 0U) {
+            return;
+        }
+        const uint32_t cpu_id = probe.worker_cpu_ids[0];
+        if (cpu_id >= static_cast<uint32_t>(CPU_SETSIZE)) {
+            return;
+        }
+        CPU_ZERO(&saved_);
+        if (::pthread_getaffinity_np(::pthread_self(), sizeof(saved_), &saved_) != 0) {
+            return;
+        }
+        cpu_set_t target;
+        CPU_ZERO(&target);
+        CPU_SET(cpu_id, &target);
+        if (::pthread_setaffinity_np(::pthread_self(), sizeof(target), &target) == 0) {
+            restored_ = true;
+        }
+    }
+
+    ~ScopedCpuPin() noexcept {
+        if (restored_) {
+            (void)::pthread_setaffinity_np(::pthread_self(), sizeof(saved_), &saved_);
+        }
+    }
+
+    ScopedCpuPin(const ScopedCpuPin&) = delete;
+    ScopedCpuPin& operator=(const ScopedCpuPin&) = delete;
+    ScopedCpuPin(ScopedCpuPin&&) = delete;
+    ScopedCpuPin& operator=(ScopedCpuPin&&) = delete;
+
+  private:
+    cpu_set_t saved_{};
+    bool restored_ = false;
 };
 
 struct GpuBenchContext {

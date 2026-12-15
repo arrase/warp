@@ -400,6 +400,93 @@ TEST(BenchGpuTest, ProberBenchRejectsInvalidOptions) {
         std::invalid_argument);
 }
 
+TEST(BenchGpuTest, VmmBenchEmitsThreeMicrosecondCases) {
+    const BenchResult result =
+        run_vmm_bench(VmmBenchOptions{.device_index = 0, .warmup = 1, .iters = 30});
+
+    EXPECT_EQ(result.schema_version, 1U);
+    EXPECT_FALSE(result.git_sha.empty());
+    EXPECT_FALSE(result.cuda_version.empty());
+    EXPECT_FALSE(result.driver_version.empty());
+    EXPECT_FALSE(result.gpu_name.empty());
+    EXPECT_FALSE(result.gpu_slug.empty());
+    EXPECT_GT(result.sm_count, 0);
+    EXPECT_GT(result.vram_usable_mib, 0.0);
+    EXPECT_FALSE(result.cpu_model.empty());
+    EXPECT_FALSE(result.cpu_isa.empty());
+    EXPECT_FALSE(result.model_id.has_value());
+    EXPECT_FALSE(result.model_sha256.has_value());
+    assert_valid_prober_roofline(result.prober_roofline);
+    EXPECT_EQ(result.throttled, is_throttled(result.clocks_event_reasons));
+
+    const std::array<std::string_view, 3> expected_ids{
+        "vmm_unmap_2m",
+        "vmm_map_set_access_2m",
+        "vmm_remap_2m",
+    };
+    ASSERT_EQ(result.cases.size(), expected_ids.size());
+    for (size_t i = 0; i < expected_ids.size(); ++i) {
+        const BenchCase& c = result.cases[i];
+        EXPECT_EQ(c.id, expected_ids[i]);
+        EXPECT_EQ(c.level, "L1");
+        EXPECT_EQ(c.suite, "vmm");
+        EXPECT_EQ(c.metric, expected_ids[i]);
+        EXPECT_EQ(c.unit, "us");
+        EXPECT_EQ(c.direction, "lower_is_better");
+        EXPECT_FALSE(c.sla_limit.has_value());
+        EXPECT_FALSE(c.mbu_pct.has_value());
+        EXPECT_FALSE(c.mfu_pct.has_value());
+        EXPECT_FALSE(c.ddr_bw_pct.has_value());
+        EXPECT_GT(c.stats.min, 0.0);
+        EXPECT_LE(c.stats.min, c.stats.p50);
+        EXPECT_LE(c.stats.p50, c.stats.p95);
+        EXPECT_LE(c.stats.p95, c.stats.p99);
+        EXPECT_GE(c.stats.iqr, 0.0);
+        EXPECT_GT(c.vram_peak_mib, 0.0);
+        EXPECT_DOUBLE_EQ(c.pinned_ram_peak_mib, 0.0);
+        EXPECT_GT(c.rss_peak_mib, 0.0);
+        ASSERT_TRUE(c.telemetry.has_value());
+        EXPECT_GT(c.telemetry->sm_clock_mhz_after, 0U);
+        EXPECT_GT(c.telemetry->mem_clock_mhz_after, 0U);
+        EXPECT_GT(c.telemetry->temp_c_after, 0U);
+    }
+
+    const auto j = nlohmann::json::parse(to_json(result));
+    EXPECT_EQ(j.at("schema_version").get<uint32_t>(), 1U);
+    assert_valid_prober_roofline_json(j.at("prober_roofline"));
+    EXPECT_TRUE(j.at("model_id").is_null());
+    EXPECT_TRUE(j.at("model_sha256").is_null());
+    ASSERT_TRUE(j.at("cases").is_array());
+    ASSERT_EQ(j.at("cases").size(), expected_ids.size());
+    for (size_t i = 0; i < expected_ids.size(); ++i) {
+        const auto& jc = j.at("cases").at(i);
+        EXPECT_EQ(jc.at("id").get<std::string>(), expected_ids[i]);
+        EXPECT_EQ(jc.at("level").get<std::string>(), "L1");
+        EXPECT_EQ(jc.at("suite").get<std::string>(), "vmm");
+        EXPECT_EQ(jc.at("metric").get<std::string>(), expected_ids[i]);
+        EXPECT_EQ(jc.at("unit").get<std::string>(), "us");
+        EXPECT_EQ(jc.at("direction").get<std::string>(), "lower_is_better");
+        EXPECT_TRUE(jc.at("sla_limit").is_null());
+        EXPECT_GT(jc.at("min").get<double>(), 0.0);
+        EXPECT_LE(jc.at("min").get<double>(), jc.at("p50").get<double>());
+        EXPECT_LE(jc.at("p50").get<double>(), jc.at("p95").get<double>());
+        EXPECT_LE(jc.at("p95").get<double>(), jc.at("p99").get<double>());
+        EXPECT_GE(jc.at("iqr").get<double>(), 0.0);
+        EXPECT_GT(jc.at("vram_peak_mib").get<double>(), 0.0);
+        EXPECT_DOUBLE_EQ(jc.at("pinned_ram_peak_mib").get<double>(), 0.0);
+        ASSERT_TRUE(jc.at("telemetry").is_object());
+    }
+}
+
+TEST(BenchGpuTest, VmmBenchRejectsInvalidOptions) {
+    EXPECT_THROW((void)run_vmm_bench(VmmBenchOptions{.device_index = -1, .warmup = 1, .iters = 30}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)run_vmm_bench(VmmBenchOptions{.device_index = 0, .warmup = 0, .iters = 30}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)run_vmm_bench(VmmBenchOptions{.device_index = 0, .warmup = 1, .iters = 29}),
+                 std::invalid_argument);
+}
+
 TEST(BenchGpuTest, IoBenchRunsSixCasesAndSerializesV1Json) {
     const ScopedTempFile tmp(std::filesystem::current_path() /
                              (".test_bench_io_slice_" + std::to_string(::getpid()) + ".warp"));

@@ -38,6 +38,13 @@ warpinfer::BenchResult run_selected_bench(const warpinfer::BenchCliOptions& opts
             .iters = opts.iters,
         });
     }
+    if (opts.suite == "vmm") {
+        return warpinfer::run_vmm_bench(warpinfer::VmmBenchOptions{
+            .device_index = opts.device_index,
+            .warmup = opts.warmup,
+            .iters = opts.iters,
+        });
+    }
     if (opts.suite == "gemm_ref") {
         return warpinfer::run_gemm_ref_bench(warpinfer::GemmRefBenchOptions{
             .file_path = opts.file_path,

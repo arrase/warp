@@ -569,6 +569,57 @@ TEST(BenchCliTest, RejectsInvalidProberSuiteAndDeviceFlags) {
     }
 }
 
+TEST(BenchCliTest, ParsesL1VmmSuiteAndDeviceFlags) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("vmm"), std::string_view::npos);
+
+    const std::vector<std::string_view> default_vmm_args{"--level", "l1", "--suite", "vmm"};
+    const auto default_res = parse_bench_cli_args(default_vmm_args);
+    ASSERT_TRUE(default_res.ok());
+    EXPECT_FALSE(default_res.options.show_help);
+    EXPECT_FALSE(default_res.options.self_test);
+    EXPECT_EQ(default_res.options.level, "l1");
+    EXPECT_EQ(default_res.options.suite, "vmm");
+    EXPECT_TRUE(default_res.options.file_path.empty());
+    EXPECT_EQ(default_res.options.device_index, 0);
+    EXPECT_EQ(default_res.options.warmup, 10);
+    EXPECT_EQ(default_res.options.iters, 50);
+
+    const std::vector<std::string_view> full_vmm_args{
+        "--level",       "L1",       "--suite", "vmm",     "--device", "1", "--output",
+        "/tmp/vmm.json", "--warmup", "2",       "--iters", "35",
+    };
+    const auto full_res = parse_bench_cli_args(full_vmm_args);
+    ASSERT_TRUE(full_res.ok());
+    EXPECT_EQ(full_res.options.level, "l1");
+    EXPECT_EQ(full_res.options.suite, "vmm");
+    EXPECT_EQ(full_res.options.device_index, 1);
+    EXPECT_EQ(full_res.options.output_path, "/tmp/vmm.json");
+    EXPECT_EQ(full_res.options.warmup, 2);
+    EXPECT_EQ(full_res.options.iters, 35);
+}
+
+TEST(BenchCliTest, RejectsInvalidVmmSuiteFlags) {
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"--level", "l1", "--suite", "vmm", "--file", "/tmp/a.warp"},
+        {"--level", "l1", "--suite", "vmm", "--device", "-1"},
+        {"--level", "l1", "--suite", "vmm", "--device", "abc"},
+        {"--level", "l1", "--suite", "vmm", "--device", ""},
+        {"--level", "l1", "--suite", "vmm", "--device"},
+        {"--level", "l1", "--suite", "vmm", "--warmup", "0"},
+        {"--level", "l1", "--suite", "vmm", "--iters", "29"},
+        {"--level", "l1", "--suite", "vmm", "--io-mib", "64"},
+        {"--level", "l1", "--suite", "vmm", "--threads", "2"},
+        {"--self-test", "--suite", "vmm"},
+    };
+
+    for (const auto& args : invalid_cases) {
+        const auto res = parse_bench_cli_args(args);
+        EXPECT_FALSE(res.ok());
+        EXPECT_FALSE(res.error.empty());
+    }
+}
+
 TEST(MetaModelIdTest, ExtractsStringModelIdOrReturnsNullopt) {
     EXPECT_EQ(extract_meta_model_id(R"({"schema_version":1,"model_id":"gemma4:12b-it-qat"})"),
               std::optional<std::string>("gemma4:12b-it-qat"));

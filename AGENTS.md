@@ -41,3 +41,23 @@ Every pull request and `main` merge must finish with **zero open SonarQube issue
 - **Resolve every finding explicitly:** Never leave findings open just because the Quality Gate is green. Fix every actionable issue in code (keeping edits minimal and KISS); close a finding as `falsepositive` (with a concise technical justification) only when strictly required by an external ABI/API or architectural contract (e.g., ISO C99 FFI headers, CUDA `void*` device pointers, intentional immortal driver singletons, or logical mutators behind smart pointers).
 - **Expect multiple iterations:** Refactoring for SonarQube frequently surfaces secondary findings on the next scan (e.g., Rule of Zero/Five, encapsulation, casts, `if` init-statements, nesting, cognitive complexity). After every push, wait for CI, SonarQube Cloud, and CodeQL to complete, re-query every open issue/hotspot/alert, and iterate until the count reaches **0**.
 - **Re-verify `main` after merge:** After merging a PR, wait for the `main` workflows to finish and re-check both SonarQube (`branch="main"`) and CodeQL (`refs/heads/main`) so no issue or alert remains open on the default branch.
+
+---
+
+## 5. Mandatory Phase Verification Contract
+
+Every pending sprint phase (`docs/phases/04_*.md`–`27_*.md`; Phases 01–03 were closed before this contract existed) must satisfy both its phase-specific verification section and the baseline contract below before being marked complete:
+
+- **Strict `tests/cpu/` vs `tests/gpu/` separation:** Control logic, offset/alignment arithmetic, state machines, and deterministic fault/OOM injection belong in `tests/cpu/` using deterministic doubles (following `tests/cpu/fake_cublaslt.c` / `tests/cpu/fake_nvml.c` or injectable ops tables). Real `sm_120` / CUDA 13.1 silicon execution, VRAM pressure, hardware faults, and numerical accuracy belong in `tests/gpu/`.
+- **Independent clean-room oracles:** Never generate expected values by running the newly written implementation and freezing its output. Validate numerical outputs and packed layouts against independent FP64/FP32 references packaged via `tools/golden/` and verified with `src/golden/` (and its Rust mirror `warp-golden` from Phase 17 onward).
+- **Sentinel pre-fill (anti-zeroing):** Initialize every kernel or copy output buffer with a known non-zero sentinel garbage pattern before executing the operation under test so partial writes, skipped tails, or no-op launches cannot silently pass as zeros.
+- **Mandatory red control / negative tests:** Every phase must include at least one negative test (following the `tests/gpu/red_control.cu` positive-control pattern) that injects a real invariant violation and verifies that the implementation or sanitizer catches it deterministically.
+- **Zero relaxation and zero silent fallbacks:** Never loosen numerical tolerances, swallow CUDA/FFI error codes, or add unspecified CPU/alternative fallback paths (e.g., silent `cudaMalloc` fallback) to force a green test.
+- **Targeted mutation check:** Before closing a phase, verify (and briefly report) that at least one intentional mutation in the critical path causes the new tests to fail, then revert the mutation before final verification.
+- **Mandatory exit gates:**
+  - Full `ctest` suite (CPU + GPU on `sm_120`; `ctest -L cpu` + ASan/UBSan on headless CI).
+  - `tools/check_cu_includes.sh` and `tools/run_sanitizer.sh` (`compute-sanitizer --tool memcheck --padding 65536` with positive `red_control` checks).
+  - Direct `compute-sanitizer` passes (`--tool memcheck` and `--tool initcheck`, plus `--tool racecheck` and `--tool synccheck` whenever the phase introduces or modifies kernels using synchronization, shared memory, or PDL) on clean GPU test binaries.
+  - Clean `.clang-format` and `.clang-tidy` checks.
+  - For every Rust crate touched by the phase (Phase 09 onward): `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo fmt --check`.
+  - `tools/bench/bench_diff.py` non-regression verification whenever the phase touches memory, I/O, or hot compute kernels, alongside the Static Analysis Gate in `§4`.

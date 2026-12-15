@@ -96,6 +96,30 @@ target_link_libraries(warp_prober
   PRIVATE CUDA::cudart_static Threads::Threads ${CMAKE_DL_LIBS}
 )
 
+add_library(warp_vmm_core STATIC
+  src/vmm/vmm_reservoir.cpp
+  src/vmm/vmm_arenas.cpp
+)
+target_include_directories(warp_vmm_core PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(warp_vmm_core
+  PUBLIC warp_prober_core
+  PRIVATE Threads::Threads
+)
+
+add_library(warp_vmm STATIC
+  src/vmm/vmm_cuda.cu
+)
+set_target_properties(warp_vmm PROPERTIES
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+target_link_libraries(warp_vmm
+  PUBLIC warp_vmm_core warp_prober
+  PRIVATE CUDA::cudart_static
+)
+
 add_library(warp_format STATIC
   src/format/hash.cpp
   src/format/safetensors.cpp
@@ -157,6 +181,7 @@ target_compile_definitions(warp_bench_core PRIVATE
 add_library(warp_bench STATIC
   src/bench/bench_gpu.cu
   src/bench/bench_gemm_ref.cu
+  src/bench/bench_vmm.cu
   src/bench/l2_flush.cu
 )
 set_target_properties(warp_bench PROPERTIES
@@ -165,7 +190,7 @@ set_target_properties(warp_bench PROPERTIES
 )
 target_link_libraries(warp_bench
   PUBLIC warp_bench_core
-  PRIVATE warp_loader warp_cublaslt CUDA::cudart_static
+  PRIVATE warp_loader warp_cublaslt warp_vmm CUDA::cudart_static
 )
 
 # Executables
@@ -314,6 +339,12 @@ warpinfer_add_cpu_test(
 )
 add_dependencies(test_prober_core fake_nvml)
 
+warpinfer_add_cpu_test(
+  NAME test_vmm_core
+  SOURCES tests/cpu/test_vmm_core.cpp
+  LIBS warp_vmm_core
+)
+
 add_executable(test_c99_abi
   tests/cpu/test_c99_abi.c
 )
@@ -367,3 +398,32 @@ warpinfer_add_gpu_test(
   SOURCES tests/gpu/test_bench_gpu.cu
   LIBS warp_bench warp_format nlohmann_json::nlohmann_json
 )
+
+warpinfer_add_gpu_test(
+  NAME test_vmm_gpu
+  SOURCES tests/gpu/test_vmm_gpu.cu
+  LIBS warp_vmm
+)
+
+# Isolated sm_120 silicon test for single unaligned 128 B cp.async.bulk straddling two 2 MiB
+# cuMemMap ranges (passes native sm_120 + initcheck/racecheck/synccheck; CUDA 13.1 memcheck
+# --check-bulk-copy=yes bounds-checks each cp.async.bulk against a single cuMemMap range).
+warpinfer_add_gpu_test(
+  NAME test_vmm_tma_straddle
+  SOURCES tests/gpu/test_vmm_tma_straddle.cu
+  LIBS warp_vmm
+)
+
+add_executable(vmm_prot_read_fault
+  tests/gpu/vmm_prot_read_fault.cu
+)
+set_target_properties(vmm_prot_read_fault PROPERTIES
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+target_link_libraries(vmm_prot_read_fault PRIVATE
+  warp_vmm
+  CUDA::cudart_static
+)
+add_test(NAME vmm_prot_read_fault COMMAND vmm_prot_read_fault)
+set_tests_properties(vmm_prot_read_fault PROPERTIES LABELS "gpu")
