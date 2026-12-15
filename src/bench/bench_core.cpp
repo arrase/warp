@@ -2,18 +2,12 @@
 #include "warpinfer/bench.hpp"
 #include "warpinfer/cpu_isa.hpp"
 
-#include <dlfcn.h>
 #include <sys/resource.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <array>
-#include <cctype>
 #include <charconv>
 #include <cmath>
-#include <cstring>
 #include <format>
-#include <fstream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -21,44 +15,7 @@
 #include <vector>
 
 namespace warpinfer {
-
-// Exact ABI layout of nvmlMemory_t from CUDA 13.1 nvml.h.
-struct NvmlMemory {
-    unsigned long long total;
-    unsigned long long free;
-    unsigned long long used;
-};
-
-// Exact ABI layout of nvmlProcessInfo_v2_t from CUDA 13.1 nvml.h.
-struct NvmlProcessInfoV2 {
-    unsigned int pid;
-    unsigned long long usedGpuMemory;
-    unsigned int gpuInstanceId;
-    unsigned int computeInstanceId;
-};
-
 namespace {
-
-constexpr int kNvmlSuccess = 0;
-constexpr int kNvmlErrorInsufficientSize = 7;
-constexpr int kNvmlClockSm = 1;
-constexpr int kNvmlClockMem = 2;
-constexpr int kNvmlTemperatureGpu = 0;
-constexpr unsigned int kNvmlDriverVersionBufSize = 80;
-constexpr double kBytesPerMib = 1024.0 * 1024.0;
-
-template <typename Fn> bool load_symbol(DlHandle* handle, const char* name, Fn& out) noexcept {
-    const auto* sym = ::dlsym(handle, name);
-    if (sym == nullptr) {
-        out = nullptr;
-        return false;
-    }
-    static_assert(sizeof(out) == sizeof(sym));
-    // ISO C++20/POSIX dlsym object-to-function pointer transfer without -Wpedantic UB.
-    // NOLINTNEXTLINE(bugprone-bitwise-pointer-cast)
-    std::memcpy(static_cast<void*>(&out), static_cast<const void*>(&sym), sizeof(out));
-    return true;
-}
 
 double percentile(const std::vector<double>& sorted, double p) noexcept {
     const double pos = p * static_cast<double>(sorted.size() - 1);
@@ -66,22 +23,6 @@ double percentile(const std::vector<double>& sorted, double p) noexcept {
     const size_t hi = std::min(lo + 1, sorted.size() - 1);
     const double frac = pos - static_cast<double>(lo);
     return sorted[lo] + frac * (sorted[hi] - sorted[lo]);
-}
-
-bool is_vendor_prefix(std::string_view token) noexcept {
-    return token == "nvidia" || token == "geforce" || token == "quadro" || token == "tesla";
-}
-
-std::string trim_ascii(std::string_view sv) {
-    size_t start = 0;
-    while (start < sv.size() && std::isspace(static_cast<unsigned char>(sv[start])) != 0) {
-        ++start;
-    }
-    size_t end = sv.size();
-    while (end > start && std::isspace(static_cast<unsigned char>(sv[end - 1])) != 0) {
-        --end;
-    }
-    return std::string(sv.substr(start, end - start));
 }
 
 template <typename T> nlohmann::json nullable_json(const std::optional<T>& opt) {
@@ -92,160 +33,6 @@ template <typename T> nlohmann::json nullable_json(const std::optional<T>& opt) 
 }
 
 } // namespace
-
-NvmlSession::NvmlSession(const char* library_path) noexcept {
-    if (library_path == nullptr) {
-        return;
-    }
-
-    handle_ = static_cast<DlHandle*>(::dlopen(library_path, RTLD_LAZY | RTLD_LOCAL));
-    if (handle_ == nullptr) {
-        return;
-    }
-
-    load_symbol(handle_, "nvmlInit_v2", fn_init_);
-    load_symbol(handle_, "nvmlShutdown", fn_shutdown_);
-    load_symbol(handle_, "nvmlSystemGetDriverVersion", fn_driver_version_);
-    load_symbol(handle_, "nvmlDeviceGetHandleByPciBusId_v2", fn_device_by_pci_);
-    load_symbol(handle_, "nvmlDeviceGetClockInfo", fn_clock_info_);
-    load_symbol(handle_, "nvmlDeviceGetPowerUsage", fn_power_usage_);
-    load_symbol(handle_, "nvmlDeviceGetTemperature", fn_temperature_);
-    load_symbol(handle_, "nvmlDeviceGetCurrentClocksEventReasons", fn_clocks_event_reasons_);
-    load_symbol(handle_, "nvmlDeviceGetMemoryInfo", fn_memory_info_);
-    load_symbol(handle_, "nvmlDeviceGetComputeRunningProcesses_v3", fn_compute_processes_);
-
-    if (fn_init_ == nullptr || fn_shutdown_ == nullptr || fn_init_() != kNvmlSuccess) {
-        ::dlclose(handle_);
-        handle_ = nullptr;
-        return;
-    }
-
-    initialized_ = true;
-}
-
-NvmlSession::~NvmlSession() noexcept {
-    if (initialized_ && fn_shutdown_ != nullptr) {
-        fn_shutdown_();
-    }
-    if (handle_ != nullptr) {
-        ::dlclose(handle_);
-    }
-}
-
-bool NvmlSession::available() const noexcept {
-    return initialized_;
-}
-
-std::string NvmlSession::driver_version() const {
-    if (!initialized_ || fn_driver_version_ == nullptr) {
-        return {};
-    }
-    std::array<char, kNvmlDriverVersionBufSize> buf{};
-    if (fn_driver_version_(buf.data(), kNvmlDriverVersionBufSize) != kNvmlSuccess) {
-        return {};
-    }
-    return {buf.data()};
-}
-
-NvmlDevice* NvmlSession::device_by_pci_bus_id(const char* pci_bus_id) const noexcept {
-    if (!initialized_ || pci_bus_id == nullptr || fn_device_by_pci_ == nullptr) {
-        return nullptr;
-    }
-    NvmlDevice* device = nullptr;
-    if (fn_device_by_pci_(pci_bus_id, &device) != kNvmlSuccess) {
-        return nullptr;
-    }
-    return device;
-}
-
-std::optional<NvmlSample> NvmlSession::sample_device(NvmlDevice* device) const noexcept {
-    if (!initialized_ || device == nullptr) {
-        return std::nullopt;
-    }
-
-    NvmlSample sample;
-
-    if (fn_clock_info_ != nullptr) {
-        unsigned int clock_mhz = 0;
-        if (fn_clock_info_(device, kNvmlClockSm, &clock_mhz) == kNvmlSuccess) {
-            sample.sm_clock_mhz = clock_mhz;
-        }
-        if (fn_clock_info_(device, kNvmlClockMem, &clock_mhz) == kNvmlSuccess) {
-            sample.mem_clock_mhz = clock_mhz;
-        }
-    }
-
-    if (fn_power_usage_ != nullptr) {
-        unsigned int power_mw = 0;
-        if (fn_power_usage_(device, &power_mw) == kNvmlSuccess) {
-            sample.power_w = static_cast<double>(power_mw) / 1000.0;
-        }
-    }
-
-    if (fn_temperature_ != nullptr) {
-        unsigned int temp_c = 0;
-        if (fn_temperature_(device, kNvmlTemperatureGpu, &temp_c) == kNvmlSuccess) {
-            sample.temp_c = temp_c;
-        }
-    }
-
-    bool reasons_ok = false;
-    if (fn_clocks_event_reasons_ != nullptr) {
-        unsigned long long reasons = 0;
-        if (fn_clocks_event_reasons_(device, &reasons) == kNvmlSuccess) {
-            sample.clocks_event_reasons = static_cast<uint64_t>(reasons);
-            reasons_ok = true;
-        }
-    }
-
-    if (!reasons_ok) {
-        return std::nullopt;
-    }
-    return sample;
-}
-
-std::optional<double> NvmlSession::query_total_vram_mib(NvmlDevice* device) const noexcept {
-    if (!initialized_ || device == nullptr || fn_memory_info_ == nullptr) {
-        return std::nullopt;
-    }
-    NvmlMemory mem{};
-    if (fn_memory_info_(device, &mem) != kNvmlSuccess) {
-        return std::nullopt;
-    }
-    return static_cast<double>(mem.total) / kBytesPerMib;
-}
-
-std::optional<double> NvmlSession::current_process_vram_mib(NvmlDevice* device) const {
-    if (!initialized_ || device == nullptr || fn_compute_processes_ == nullptr) {
-        return std::nullopt;
-    }
-
-    unsigned int count = 16;
-    std::vector<NvmlProcessInfoV2> infos(count);
-    int status = kNvmlSuccess;
-
-    // NVML updates count to the required length when returning NVML_ERROR_INSUFFICIENT_SIZE (7).
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        status = fn_compute_processes_(device, &count, infos.data());
-        if (status != kNvmlErrorInsufficientSize) {
-            break;
-        }
-        infos.resize(static_cast<size_t>(count) + 8);
-        count = static_cast<unsigned int>(infos.size());
-    }
-
-    if (status != kNvmlSuccess) {
-        return std::nullopt;
-    }
-
-    const auto self_pid = static_cast<unsigned int>(::getpid());
-    for (unsigned int i = 0; i < count; ++i) {
-        if (infos[i].pid == self_pid && infos[i].usedGpuMemory != ~0ULL) {
-            return static_cast<double>(infos[i].usedGpuMemory) / kBytesPerMib;
-        }
-    }
-    return std::nullopt;
-}
 
 BenchStats compute_stats(const std::vector<double>& samples) {
     if (samples.empty()) {
@@ -268,47 +55,6 @@ BenchStats compute_stats(const std::vector<double>& samples) {
     stats.p99 = percentile(sorted, 0.99);
     stats.iqr = p75 - p25;
     return stats;
-}
-
-std::string normalize_gpu_slug(std::string_view gpu_name, double total_vram_mib) {
-    if (!std::isfinite(total_vram_mib) || total_vram_mib > 1e15) {
-        throw std::invalid_argument("normalize_gpu_slug requires finite total_vram_mib");
-    }
-    std::vector<std::string> tokens;
-    std::string current;
-
-    for (char ch : gpu_name) {
-        const auto uch = static_cast<unsigned char>(ch);
-        if (std::isalnum(uch) != 0) {
-            current.push_back(static_cast<char>(std::tolower(uch)));
-        } else if (!current.empty()) {
-            tokens.push_back(std::move(current));
-            current.clear();
-        }
-    }
-    if (!current.empty()) {
-        tokens.push_back(std::move(current));
-    }
-
-    size_t first = 0;
-    while (first < tokens.size() && is_vendor_prefix(tokens[first])) {
-        ++first;
-    }
-
-    std::string slug;
-    for (size_t i = first; i < tokens.size(); ++i) {
-        slug += tokens[i];
-    }
-    if (slug.empty()) {
-        slug = "gpu";
-    }
-
-    // Physical GPU VRAM reported by CUDA/NVML is <= nominal GiB due to firmware/display carveouts.
-    const auto vram_gib = static_cast<long long>(std::ceil(std::max(0.0, total_vram_mib) / 1024.0));
-    slug.push_back('_');
-    slug += std::to_string(vram_gib);
-    slug.push_back('g');
-    return slug;
 }
 
 std::string to_json(const BenchResult& result) {
@@ -356,6 +102,19 @@ std::string to_json(const BenchResult& result) {
         });
     }
 
+    nlohmann::json roofline_json = nullptr;
+    if (result.prober_roofline.has_value()) {
+        const ProberRoofline& r = *result.prober_roofline;
+        roofline_json = nlohmann::json{
+            {"gddr7_bw_gbs", r.gddr7_bw_gbs},   {"ddr_bw_gbs", r.ddr_bw_gbs},
+            {"pcie_h2d_gbs", r.pcie_h2d_gbs},   {"pcie_d2h_gbs", r.pcie_d2h_gbs},
+            {"bf16_tflops", r.bf16_tflops},     {"fp8_tflops", r.fp8_tflops},
+            {"int8_tops", r.int8_tops},         {"nvfp4_tflops", r.nvfp4_tflops},
+            {"sm_clock_mhz", r.sm_clock_mhz},   {"l2_cache_bytes", r.l2_cache_bytes},
+            {"cpu_llc_bytes", r.cpu_llc_bytes}, {"probe_duration_ms", r.probe_duration_ms},
+        };
+    }
+
     const nlohmann::json root{
         {"schema_version", result.schema_version},
         {"git_sha", result.git_sha},
@@ -368,7 +127,7 @@ std::string to_json(const BenchResult& result) {
         {"vram_usable_mib", result.vram_usable_mib},
         {"cpu_model", result.cpu_model},
         {"cpu_isa", result.cpu_isa},
-        {"prober_roofline", nullptr},
+        {"prober_roofline", std::move(roofline_json)},
         {"throttled", result.throttled || is_throttled(combined_reasons)},
         {"clocks_event_reasons", combined_reasons},
         {"model_id", nullable_json(result.model_id)},
@@ -385,20 +144,6 @@ std::string_view build_git_sha() noexcept {
 
 std::string_view build_type_name() noexcept {
     return WARPINFER_BUILD_TYPE;
-}
-
-std::string detect_cpu_model() {
-    std::ifstream cpuinfo("/proc/cpuinfo");
-    std::string line;
-    while (std::getline(cpuinfo, line)) {
-        if (line.starts_with("model name")) {
-            const size_t colon = line.find(':');
-            if (colon != std::string::npos) {
-                return trim_ascii(std::string_view(line).substr(colon + 1));
-            }
-        }
-    }
-    return "unknown";
 }
 
 std::string_view detect_host_cpu_isa() noexcept {
@@ -457,6 +202,14 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
             return false;
         }
         result.options.file_path = std::string(args[index]);
+        ++index;
+        return true;
+    }
+    if (arg == "--device") {
+        if (index >= args.size() || !parse_cli_int(args[index], result.options.device_index)) {
+            result.error = "--device requires an integer value";
+            return false;
+        }
         ++index;
         return true;
     }
@@ -526,16 +279,21 @@ std::optional<std::string> extract_meta_model_id(std::string_view meta_json) {
 
 std::string_view bench_cli_usage() noexcept {
     return "Usage:\n"
-           "  warp-bench --self-test [--output <path>] [--warmup <N>] [--iters <N>]\n"
-           "  warp-bench --level l1 --suite io --file <path.warp> [--io-mib <N>] [--threads <T>]\n"
-           "             [--output <path>] [--warmup <N>] [--iters <N>]\n"
+           "  warp-bench --self-test [--device <id>] [--output <path>] [--warmup <N>] [--iters "
+           "<N>]\n"
+           "  warp-bench --level l1 --suite io --file <path.warp> [--device <id>] [--io-mib <N>]\n"
+           "             [--threads <T>] [--output <path>] [--warmup <N>] [--iters <N>]\n"
+           "  warp-bench --level l1 --suite prober [--device <id>] [--output <path>] [--warmup "
+           "<N>]\n"
+           "             [--iters <N>]\n"
            "\n"
            "Options:\n"
            "  --self-test        Run trivial CUDA self-test benchmark and emit "
            "bench_result.v1.json\n"
            "  --level <level>    Benchmark level (supported: l1)\n"
-           "  --suite <suite>    Benchmark suite (supported for l1: io)\n"
+           "  --suite <suite>    Benchmark suite (supported for l1: io, prober)\n"
            "  --file <path>      Input .warp file path (required for --level l1 --suite io)\n"
+           "  --device <id>      CUDA device index (default: 0)\n"
            "  --io-mib <N>       Slice size in MiB for L1 io suite (default: 512; 0 = full "
            "dense + embeddings)\n"
            "  --threads <T>      I/O worker threads for L1 io suite (default: 0 = auto)\n"
@@ -572,8 +330,7 @@ BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args)
     }
     if (!result.options.self_test && !has_suite_flags) {
         result.error =
-            "missing mode flag; pass --self-test or --level l1 --suite io --file <path.warp> (see "
-            "--help)";
+            "missing mode flag; pass --self-test or --level l1 --suite <io|prober> (see --help)";
         return result;
     }
     if (!result.options.self_test) {
@@ -586,15 +343,26 @@ BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args)
                 std::format("unsupported --level '{}' (expected 'l1')", result.options.level);
             return result;
         }
-        if (result.options.suite != "io") {
-            result.error = std::format("unsupported --suite '{}' for level 'l1' (expected 'io')",
-                                       result.options.suite);
+        if (result.options.suite == "io") {
+            if (result.options.file_path.empty()) {
+                result.error = "--file <path.warp> is required for --level l1 --suite io";
+                return result;
+            }
+        } else if (result.options.suite == "prober") {
+            if (!result.options.file_path.empty()) {
+                result.error = "--file is not accepted for --level l1 --suite prober";
+                return result;
+            }
+        } else {
+            result.error =
+                std::format("unsupported --suite '{}' for level 'l1' (expected 'io' or 'prober')",
+                            result.options.suite);
             return result;
         }
-        if (result.options.file_path.empty()) {
-            result.error = "--file <path.warp> is required for --level l1 --suite io";
-            return result;
-        }
+    }
+    if (result.options.device_index < 0) {
+        result.error = "--device must be >= 0";
+        return result;
     }
     if (result.options.io_mib < 0) {
         result.error = "--io-mib must be >= 0";

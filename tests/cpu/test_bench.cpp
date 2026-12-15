@@ -110,16 +110,6 @@ TEST(ThrottleMaskTest, MatchesExactHardwareAndThermalSlowdownBitsOnly) {
     EXPECT_FALSE(is_throttled(0x117ULL));
 }
 
-TEST(NvmlSessionTest, DegradesCleanlyWhenLibraryIsMissing) {
-    NvmlSession session("/nonexistent/libnvidia-ml.so.1");
-    EXPECT_FALSE(session.available());
-    EXPECT_TRUE(session.driver_version().empty());
-    EXPECT_EQ(session.device_by_pci_bus_id("0000:01:00.0"), nullptr);
-    EXPECT_FALSE(session.sample_device(nullptr).has_value());
-    EXPECT_FALSE(session.query_total_vram_mib(nullptr).has_value());
-    EXPECT_FALSE(session.current_process_vram_mib(nullptr).has_value());
-}
-
 TEST(MeasureCpuTest, ExecutesWarmupAndMeasuredIterations) {
     int calls = 0;
     volatile uint64_t sink = 0;
@@ -313,6 +303,50 @@ TEST(JsonSchemaTest, SerializesExactV1CasesNullablesAndThrottleDerivation) {
     EXPECT_EQ(j_explicit.at("clocks_event_reasons").get<uint64_t>(), 0ULL);
 }
 
+TEST(JsonSchemaTest, SerializesPopulatedProberRooflineWithFrozenKeys) {
+    BenchResult result = make_sample_bench_result();
+    const auto j_unset = nlohmann::json::parse(to_json(result));
+    EXPECT_TRUE(j_unset.at("prober_roofline").is_null());
+
+    result.prober_roofline = ProberRoofline{
+        .gddr7_bw_gbs = 448.5,
+        .ddr_bw_gbs = 68.2,
+        .pcie_h2d_gbs = 24.1,
+        .pcie_d2h_gbs = 23.8,
+        .bf16_tflops = 47.4,
+        .fp8_tflops = 189.6,
+        .int8_tops = 189.6,
+        .nvfp4_tflops = 379.2,
+        .sm_clock_mhz = 2572U,
+        .l2_cache_bytes = 33554432ULL,
+        .cpu_llc_bytes = 31457280ULL,
+        .probe_duration_ms = 28.4,
+    };
+
+    const auto j = nlohmann::json::parse(to_json(result));
+    ASSERT_TRUE(j.at("prober_roofline").is_object());
+
+    const std::set<std::string> expected_roofline_keys{
+        "gddr7_bw_gbs", "ddr_bw_gbs",     "pcie_h2d_gbs",  "pcie_d2h_gbs",
+        "bf16_tflops",  "fp8_tflops",     "int8_tops",     "nvfp4_tflops",
+        "sm_clock_mhz", "l2_cache_bytes", "cpu_llc_bytes", "probe_duration_ms",
+    };
+    const auto& jr = j.at("prober_roofline");
+    EXPECT_EQ(object_keys(jr), expected_roofline_keys);
+    EXPECT_DOUBLE_EQ(jr.at("gddr7_bw_gbs").get<double>(), 448.5);
+    EXPECT_DOUBLE_EQ(jr.at("ddr_bw_gbs").get<double>(), 68.2);
+    EXPECT_DOUBLE_EQ(jr.at("pcie_h2d_gbs").get<double>(), 24.1);
+    EXPECT_DOUBLE_EQ(jr.at("pcie_d2h_gbs").get<double>(), 23.8);
+    EXPECT_DOUBLE_EQ(jr.at("bf16_tflops").get<double>(), 47.4);
+    EXPECT_DOUBLE_EQ(jr.at("fp8_tflops").get<double>(), 189.6);
+    EXPECT_DOUBLE_EQ(jr.at("int8_tops").get<double>(), 189.6);
+    EXPECT_DOUBLE_EQ(jr.at("nvfp4_tflops").get<double>(), 379.2);
+    EXPECT_EQ(jr.at("sm_clock_mhz").get<uint32_t>(), 2572U);
+    EXPECT_EQ(jr.at("l2_cache_bytes").get<uint64_t>(), 33554432ULL);
+    EXPECT_EQ(jr.at("cpu_llc_bytes").get<uint64_t>(), 31457280ULL);
+    EXPECT_DOUBLE_EQ(jr.at("probe_duration_ms").get<double>(), 28.4);
+}
+
 TEST(HostMetadataTest, ReportsCpuModelIsaBuildInfoAndRssWithoutGpu) {
     EXPECT_FALSE(detect_cpu_model().empty());
     EXPECT_FALSE(detect_host_cpu_isa().empty());
@@ -452,6 +486,71 @@ TEST(BenchCliTest, RejectsInvalidL1IoSuiteCombinations) {
         {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--threads"},
         {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--warmup", "0"},
         {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--iters", "29"},
+    };
+
+    for (const auto& args : invalid_cases) {
+        const auto res = parse_bench_cli_args(args);
+        EXPECT_FALSE(res.ok());
+        EXPECT_FALSE(res.error.empty());
+    }
+}
+
+TEST(BenchCliTest, ParsesL1ProberSuiteAndDeviceFlags) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("prober"), std::string_view::npos);
+    EXPECT_NE(usage.find("--device"), std::string_view::npos);
+
+    const std::vector<std::string_view> default_prober_args{"--level", "l1", "--suite", "prober"};
+    const auto default_res = parse_bench_cli_args(default_prober_args);
+    ASSERT_TRUE(default_res.ok());
+    EXPECT_FALSE(default_res.options.show_help);
+    EXPECT_FALSE(default_res.options.self_test);
+    EXPECT_EQ(default_res.options.level, "l1");
+    EXPECT_EQ(default_res.options.suite, "prober");
+    EXPECT_TRUE(default_res.options.file_path.empty());
+    EXPECT_EQ(default_res.options.device_index, 0);
+    EXPECT_EQ(default_res.options.warmup, 10);
+    EXPECT_EQ(default_res.options.iters, 50);
+
+    const std::vector<std::string_view> full_prober_args{
+        "--level",          "L1",       "--suite", "prober",  "--device", "0", "--output",
+        "/tmp/prober.json", "--warmup", "2",       "--iters", "35",
+    };
+    const auto full_res = parse_bench_cli_args(full_prober_args);
+    ASSERT_TRUE(full_res.ok());
+    EXPECT_EQ(full_res.options.level, "l1");
+    EXPECT_EQ(full_res.options.suite, "prober");
+    EXPECT_EQ(full_res.options.device_index, 0);
+    EXPECT_EQ(full_res.options.output_path, "/tmp/prober.json");
+    EXPECT_EQ(full_res.options.warmup, 2);
+    EXPECT_EQ(full_res.options.iters, 35);
+
+    const std::vector<std::string_view> self_test_device{"--self-test", "--device", "1"};
+    const auto st_res = parse_bench_cli_args(self_test_device);
+    ASSERT_TRUE(st_res.ok());
+    EXPECT_TRUE(st_res.options.self_test);
+    EXPECT_EQ(st_res.options.device_index, 1);
+
+    const std::vector<std::string_view> io_device{
+        "--level", "l1", "--suite", "io", "--file", "/tmp/model.warp", "--device", "2",
+    };
+    const auto io_res = parse_bench_cli_args(io_device);
+    ASSERT_TRUE(io_res.ok());
+    EXPECT_EQ(io_res.options.device_index, 2);
+}
+
+TEST(BenchCliTest, RejectsInvalidProberSuiteAndDeviceFlags) {
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"--level", "l1", "--suite", "prober", "--file", "/tmp/a.warp"},
+        {"--level", "l1", "--suite", "prober", "--device", "-1"},
+        {"--level", "l1", "--suite", "prober", "--device", "abc"},
+        {"--level", "l1", "--suite", "prober", "--device", ""},
+        {"--level", "l1", "--suite", "prober", "--device"},
+        {"--self-test", "--device", "-1"},
+        {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--device", "-1"},
+        {"--device", "0"},
+        {"--level", "l1", "--suite", "prober", "--warmup", "0"},
+        {"--level", "l1", "--suite", "prober", "--iters", "29"},
     };
 
     for (const auto& args : invalid_cases) {

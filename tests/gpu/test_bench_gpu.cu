@@ -11,8 +11,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -102,6 +104,76 @@ bool probe_direct_io_supported(const std::filesystem::path& path) {
     return got == static_cast<ssize_t>(probe_buf.size());
 }
 
+std::set<std::string> object_keys(const nlohmann::json& obj) {
+    std::set<std::string> keys;
+    for (auto it = obj.begin(); it != obj.end(); ++it) {
+        keys.insert(it.key());
+    }
+    return keys;
+}
+
+#ifdef NDEBUG
+[[nodiscard]] bool is_under_compute_sanitizer() {
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        if (line.find("compute-sanitizer") != std::string::npos ||
+            line.find("libsanitizer") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+void assert_valid_prober_roofline(const std::optional<ProberRoofline>& roofline) {
+    ASSERT_TRUE(roofline.has_value());
+    EXPECT_GT(roofline->gddr7_bw_gbs, 0.0);
+    EXPECT_GT(roofline->ddr_bw_gbs, 0.0);
+    EXPECT_GT(roofline->pcie_h2d_gbs, 0.0);
+    EXPECT_GT(roofline->pcie_d2h_gbs, 0.0);
+    EXPECT_GT(roofline->bf16_tflops, 0.0);
+    EXPECT_GT(roofline->fp8_tflops, 0.0);
+    EXPECT_GT(roofline->int8_tops, 0.0);
+    EXPECT_GT(roofline->nvfp4_tflops, 0.0);
+    EXPECT_GT(roofline->sm_clock_mhz, 0U);
+    EXPECT_GT(roofline->l2_cache_bytes, 0ULL);
+    EXPECT_GT(roofline->cpu_llc_bytes, 0ULL);
+    EXPECT_GT(roofline->probe_duration_ms, 0.0);
+#ifdef NDEBUG
+    if (!is_under_compute_sanitizer()) {
+        EXPECT_LT(roofline->probe_duration_ms, kProberSlaLimitMs);
+    }
+#endif
+}
+
+void assert_valid_prober_roofline_json(const nlohmann::json& jr) {
+    ASSERT_TRUE(jr.is_object());
+    const std::set<std::string> expected_keys{
+        "gddr7_bw_gbs", "ddr_bw_gbs",     "pcie_h2d_gbs",  "pcie_d2h_gbs",
+        "bf16_tflops",  "fp8_tflops",     "int8_tops",     "nvfp4_tflops",
+        "sm_clock_mhz", "l2_cache_bytes", "cpu_llc_bytes", "probe_duration_ms",
+    };
+    EXPECT_EQ(object_keys(jr), expected_keys);
+    EXPECT_GT(jr.at("gddr7_bw_gbs").get<double>(), 0.0);
+    EXPECT_GT(jr.at("ddr_bw_gbs").get<double>(), 0.0);
+    EXPECT_GT(jr.at("pcie_h2d_gbs").get<double>(), 0.0);
+    EXPECT_GT(jr.at("pcie_d2h_gbs").get<double>(), 0.0);
+    EXPECT_GT(jr.at("bf16_tflops").get<double>(), 0.0);
+    EXPECT_GT(jr.at("fp8_tflops").get<double>(), 0.0);
+    EXPECT_GT(jr.at("int8_tops").get<double>(), 0.0);
+    EXPECT_GT(jr.at("nvfp4_tflops").get<double>(), 0.0);
+    EXPECT_GT(jr.at("sm_clock_mhz").get<uint32_t>(), 0U);
+    EXPECT_GT(jr.at("l2_cache_bytes").get<uint64_t>(), 0ULL);
+    EXPECT_GT(jr.at("cpu_llc_bytes").get<uint64_t>(), 0ULL);
+    EXPECT_GT(jr.at("probe_duration_ms").get<double>(), 0.0);
+#ifdef NDEBUG
+    if (!is_under_compute_sanitizer()) {
+        EXPECT_LT(jr.at("probe_duration_ms").get<double>(), kProberSlaLimitMs);
+    }
+#endif
+}
+
 void assert_valid_io_result(const BenchResult& result, std::string_view expected_model_id,
                             std::string_view expected_sha256, double expected_pinned_mib) {
     EXPECT_EQ(result.schema_version, 1U);
@@ -114,6 +186,7 @@ void assert_valid_io_result(const BenchResult& result, std::string_view expected
     EXPECT_GT(result.vram_usable_mib, 0.0);
     EXPECT_FALSE(result.cpu_model.empty());
     EXPECT_FALSE(result.cpu_isa.empty());
+    assert_valid_prober_roofline(result.prober_roofline);
     ASSERT_TRUE(result.model_id.has_value());
     EXPECT_EQ(*result.model_id, expected_model_id);
     ASSERT_TRUE(result.model_sha256.has_value());
@@ -159,7 +232,9 @@ void assert_valid_io_result(const BenchResult& result, std::string_view expected
     }
 
 #ifdef NDEBUG
-    EXPECT_LT(result.cases[0].stats.p95, 0.1);
+    if (!is_under_compute_sanitizer()) {
+        EXPECT_LT(result.cases[0].stats.p95, 0.1);
+    }
 #endif
 }
 
@@ -185,6 +260,7 @@ TEST(BenchGpuTest, SelfTestProducesValidResultAndTelemetryOnHardware) {
     EXPECT_GT(result.vram_usable_mib, 0.0);
     EXPECT_FALSE(result.cpu_model.empty());
     EXPECT_FALSE(result.cpu_isa.empty());
+    assert_valid_prober_roofline(result.prober_roofline);
 
     ASSERT_EQ(result.cases.size(), 1U);
     const BenchCase& c = result.cases[0];
@@ -221,7 +297,7 @@ TEST(BenchGpuTest, SelfTestProducesValidResultAndTelemetryOnHardware) {
     EXPECT_FALSE(j.at("cuda_version").get<std::string>().empty());
     EXPECT_GT(j.at("sm_count").get<int>(), 0);
     EXPECT_GT(j.at("vram_usable_mib").get<double>(), 0.0);
-    EXPECT_TRUE(j.at("prober_roofline").is_null());
+    assert_valid_prober_roofline_json(j.at("prober_roofline"));
     EXPECT_TRUE(j.at("model_id").is_null());
     EXPECT_TRUE(j.at("model_sha256").is_null());
 
@@ -242,6 +318,83 @@ TEST(BenchGpuTest, SelfTestProducesValidResultAndTelemetryOnHardware) {
 TEST(BenchGpuTest, RejectsInvalidWarmupOrL1IterationCount) {
     EXPECT_THROW((void)run_self_test(0, 30), std::invalid_argument);
     EXPECT_THROW((void)run_self_test(1, 29), std::invalid_argument);
+    EXPECT_THROW((void)run_self_test(1, 30, -1), std::invalid_argument);
+}
+
+TEST(BenchGpuTest, ProberBenchEmitsSlaCaseAndPopulatedRoofline) {
+    const BenchResult result =
+        run_prober_bench(ProberBenchOptions{.device_index = 0, .warmup = 1, .iters = 30});
+
+    EXPECT_EQ(result.schema_version, 1U);
+    EXPECT_FALSE(result.git_sha.empty());
+    EXPECT_FALSE(result.cuda_version.empty());
+    EXPECT_FALSE(result.driver_version.empty());
+    EXPECT_FALSE(result.gpu_name.empty());
+    EXPECT_FALSE(result.gpu_slug.empty());
+    EXPECT_GT(result.sm_count, 0);
+    EXPECT_GT(result.vram_usable_mib, 0.0);
+    EXPECT_FALSE(result.cpu_model.empty());
+    EXPECT_FALSE(result.cpu_isa.empty());
+    EXPECT_FALSE(result.model_id.has_value());
+    EXPECT_FALSE(result.model_sha256.has_value());
+    assert_valid_prober_roofline(result.prober_roofline);
+
+    ASSERT_EQ(result.cases.size(), 1U);
+    const BenchCase& c = result.cases[0];
+    EXPECT_EQ(c.id, "prober_run_latency");
+    EXPECT_EQ(c.level, "L1");
+    EXPECT_EQ(c.suite, "prober");
+    EXPECT_EQ(c.metric, "prober_run_latency");
+    EXPECT_EQ(c.unit, "ms");
+    EXPECT_EQ(c.direction, "lower_is_better");
+    ASSERT_TRUE(c.sla_limit.has_value());
+    EXPECT_DOUBLE_EQ(*c.sla_limit, kProberSlaLimitMs);
+    EXPECT_GT(c.stats.min, 0.0);
+    EXPECT_LE(c.stats.min, c.stats.p50);
+    EXPECT_LE(c.stats.p50, c.stats.p95);
+    EXPECT_LE(c.stats.p95, c.stats.p99);
+    EXPECT_GE(c.stats.iqr, 0.0);
+#ifdef NDEBUG
+    if (!is_under_compute_sanitizer()) {
+        EXPECT_LT(c.stats.p95, kProberSlaLimitMs);
+    }
+#endif
+    EXPECT_GE(c.vram_peak_mib, 0.0);
+    EXPECT_GE(c.pinned_ram_peak_mib, 16.0);
+    EXPECT_GT(c.rss_peak_mib, 0.0);
+    ASSERT_TRUE(c.telemetry.has_value());
+    EXPECT_GT(c.telemetry->sm_clock_mhz_after, 0U);
+    EXPECT_GT(c.telemetry->mem_clock_mhz_after, 0U);
+    EXPECT_GT(c.telemetry->temp_c_after, 0U);
+    EXPECT_EQ(result.throttled, is_throttled(result.clocks_event_reasons));
+
+    const auto j = nlohmann::json::parse(to_json(result));
+    EXPECT_EQ(j.at("schema_version").get<uint32_t>(), 1U);
+    assert_valid_prober_roofline_json(j.at("prober_roofline"));
+    EXPECT_TRUE(j.at("model_id").is_null());
+    EXPECT_TRUE(j.at("model_sha256").is_null());
+    ASSERT_TRUE(j.at("cases").is_array());
+    ASSERT_EQ(j.at("cases").size(), 1U);
+    const auto& jc = j.at("cases").at(0);
+    EXPECT_EQ(jc.at("id").get<std::string>(), "prober_run_latency");
+    EXPECT_EQ(jc.at("level").get<std::string>(), "L1");
+    EXPECT_EQ(jc.at("suite").get<std::string>(), "prober");
+    EXPECT_EQ(jc.at("unit").get<std::string>(), "ms");
+    EXPECT_EQ(jc.at("direction").get<std::string>(), "lower_is_better");
+    EXPECT_DOUBLE_EQ(jc.at("sla_limit").get<double>(), kProberSlaLimitMs);
+    EXPECT_GE(jc.at("pinned_ram_peak_mib").get<double>(), 16.0);
+}
+
+TEST(BenchGpuTest, ProberBenchRejectsInvalidOptions) {
+    EXPECT_THROW(
+        (void)run_prober_bench(ProberBenchOptions{.device_index = -1, .warmup = 1, .iters = 30}),
+        std::invalid_argument);
+    EXPECT_THROW(
+        (void)run_prober_bench(ProberBenchOptions{.device_index = 0, .warmup = 0, .iters = 30}),
+        std::invalid_argument);
+    EXPECT_THROW(
+        (void)run_prober_bench(ProberBenchOptions{.device_index = 0, .warmup = 1, .iters = 29}),
+        std::invalid_argument);
 }
 
 TEST(BenchGpuTest, IoBenchRunsFiveCasesAndSerializesV1Json) {
@@ -266,6 +419,7 @@ TEST(BenchGpuTest, IoBenchRunsFiveCasesAndSerializesV1Json) {
 
     const auto j = nlohmann::json::parse(to_json(result));
     EXPECT_EQ(j.at("schema_version").get<uint32_t>(), 1U);
+    assert_valid_prober_roofline_json(j.at("prober_roofline"));
     EXPECT_EQ(j.at("model_id").get<std::string>(), "synthetic:io-slice");
     EXPECT_EQ(j.at("model_sha256").get<std::string>(), expected_sha256);
     ASSERT_TRUE(j.at("cases").is_array());
@@ -336,6 +490,10 @@ TEST(BenchGpuTest, IoBenchRejectsInvalidOptions) {
     EXPECT_THROW((void)run_io_bench(
                      IoBenchOptions{.file_path = "/tmp/missing.warp", .warmup = 1, .iters = 29}),
                  std::invalid_argument);
+    EXPECT_THROW(
+        (void)run_io_bench(IoBenchOptions{
+            .file_path = "/tmp/missing.warp", .device_index = -1, .warmup = 1, .iters = 30}),
+        std::invalid_argument);
     EXPECT_THROW((void)run_io_bench(IoBenchOptions{
                      .file_path = "/tmp/missing.warp", .io_mib = -1, .warmup = 1, .iters = 30}),
                  std::invalid_argument);

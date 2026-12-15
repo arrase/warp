@@ -1,5 +1,6 @@
 #pragma once
 
+#include "warpinfer/pinned_host_memory.hpp"
 #include "warpinfer/safetensors.hpp"
 #include "warpinfer/warp_format.hpp"
 
@@ -12,11 +13,6 @@
 #include <vector>
 
 namespace warpinfer {
-
-enum class HostRegisterMode : uint8_t {
-    Portable,       // cudaHostRegisterPortable (DMA-only host arena)
-    PortableMapped, // cudaHostRegisterPortable | cudaHostRegisterMapped + cudaHostGetDevicePointer
-};
 
 enum class RegisterOrder : uint8_t {
     PostRead, // Optimal default: O_DIRECT/pread first, then cudaHostRegister
@@ -42,26 +38,23 @@ class PinnedWarpArena {
     PinnedWarpArena& operator=(PinnedWarpArena&& other) noexcept;
 
     [[nodiscard]] static Result<PinnedWarpArena> allocate_unregistered(size_t logical_size);
+    [[nodiscard]] static Result<PinnedWarpArena> allocate_unregistered(size_t logical_size,
+                                                                       PinnedHostMemory& manager);
     [[nodiscard]] Result<bool> register_with_cuda(HostRegisterMode mode);
 
-    [[nodiscard]] std::byte* data() noexcept { return ptr_; }
-    [[nodiscard]] const std::byte* data() const noexcept { return ptr_; }
-    [[nodiscard]] size_t size() const noexcept { return logical_size_; }
-    [[nodiscard]] size_t mapped_size() const noexcept { return mapped_size_; }
-    [[nodiscard]] void* device_ptr() const noexcept { return device_ptr_; }
-    [[nodiscard]] bool is_registered() const noexcept { return registered_; }
+    [[nodiscard]] std::byte* data() noexcept { return pinned_.data(); }
+    [[nodiscard]] const std::byte* data() const noexcept { return pinned_.data(); }
+    [[nodiscard]] size_t size() const noexcept { return pinned_.logical_size(); }
+    [[nodiscard]] size_t mapped_size() const noexcept { return pinned_.mapped_size(); }
+    [[nodiscard]] void* device_ptr() const noexcept { return pinned_.device_ptr(); }
+    [[nodiscard]] bool is_registered() const noexcept { return pinned_.is_registered(); }
+    [[nodiscard]] bool nohugepage_applied() const noexcept { return pinned_.nohugepage_applied(); }
     [[nodiscard]] const WarpReadStats& read_stats() const noexcept { return read_stats_; }
 
     void set_read_stats(const WarpReadStats& stats) noexcept { read_stats_ = stats; }
 
   private:
-    void reset() noexcept;
-
-    std::byte* ptr_ = nullptr;
-    size_t logical_size_ = 0;
-    size_t mapped_size_ = 0;
-    void* device_ptr_ = nullptr;
-    bool registered_ = false;
+    PinnedHostMemory::CudaPinned pinned_;
     WarpReadStats read_stats_{};
 };
 
