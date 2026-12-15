@@ -57,7 +57,7 @@ resolve_kv_sub_block_geometry(uint32_t sub_block_bytes) noexcept {
     if (internal_guards.size() == 1U) {
         return internal_guards[0] < usable_pages;
     }
-    std::vector<size_t> sorted(internal_guards.begin(), internal_guards.end());
+    std::vector sorted(internal_guards.begin(), internal_guards.end());
     std::ranges::sort(sorted);
     return sorted.back() < usable_pages && std::ranges::adjacent_find(sorted) == sorted.end();
 }
@@ -80,16 +80,35 @@ void unmap_and_free_va(const VmmDriverOps& ops, VmmDevicePtr base_va, size_t tot
     return (target_phys != 0ULL) ? VmmAccessProt::ReadWrite : VmmAccessProt::Read;
 }
 
+[[nodiscard]] wi_status_t select_poison_status(wi_status_t preferred,
+                                               wi_status_t fallback) noexcept {
+    return (preferred != WI_OK) ? preferred : fallback;
+}
+
+[[nodiscard]] wi_status_t check_arena_ready(const VirtualArena& arena) noexcept {
+    if (!arena.valid()) {
+        return WI_ERR_INVALID_ARG;
+    }
+    if (arena.is_poisoned()) {
+        return arena.poison_status();
+    }
+    return WI_OK;
+}
+
+[[nodiscard]] bool can_mutate_page(const VirtualArena& arena, size_t page_idx,
+                                   bool expect_mapped) noexcept {
+    return page_idx < arena.usable_pages() && !arena.is_guard_page(page_idx) &&
+           arena.is_page_mapped(page_idx) == expect_mapped;
+}
+
 [[nodiscard]] wi_status_t validate_arena_page_batch(const VirtualArena& arena,
                                                     std::span<const size_t> page_indices,
                                                     bool expect_mapped) {
-    const size_t usable = arena.usable_pages();
     bool strictly_asc = true;
     bool strictly_desc = true;
     for (size_t i = 0U; i < page_indices.size(); ++i) {
         const size_t idx = page_indices[i];
-        if (idx >= usable || arena.is_guard_page(idx) ||
-            arena.is_page_mapped(idx) != expect_mapped) {
+        if (!can_mutate_page(arena, idx, expect_mapped)) {
             return WI_ERR_INVALID_ARG;
         }
         if (i > 0U) {
@@ -105,7 +124,7 @@ void unmap_and_free_va(const VmmDriverOps& ops, VmmDevicePtr base_va, size_t tot
         return WI_OK;
     }
 
-    std::vector<size_t> sorted(page_indices.begin(), page_indices.end());
+    std::vector sorted(page_indices.begin(), page_indices.end());
     std::ranges::sort(sorted);
     return (std::ranges::adjacent_find(sorted) == sorted.end()) ? WI_OK : WI_ERR_INVALID_ARG;
 }
@@ -119,8 +138,7 @@ void unmap_and_free_va(const VmmDriverOps& ops, VmmDevicePtr base_va, size_t tot
         return WI_ERR_INVALID_ARG;
     }
     for (size_t i = 0U; i < page_count; ++i) {
-        const size_t idx = start_page + i;
-        if (arena.is_guard_page(idx) || arena.is_page_mapped(idx) != expect_mapped) {
+        if (!can_mutate_page(arena, start_page + i, expect_mapped)) {
             return WI_ERR_INVALID_ARG;
         }
     }
@@ -165,6 +183,236 @@ void release_page_batch(PhysicalPageReservoir& reservoir,
 
 } // namespace
 
+// ---- detail::VmmSlotTable ----
+
+namespace detail {
+
+void VmmSlotTable::prepare(size_t usable_pages, size_t total_pages,
+                           std::span<const size_t> internal_guards) {
+    std::vector slots(total_pages, Slot{
+                                       .handle = 0ULL,
+                                       .state = SlotState::ZeroPageRead,
+                                       .is_guard = false,
+                                   });
+    for (const size_t guard_idx : internal_guards) {
+        slots[guard_idx].is_guard = true;
+    }
+    for (size_t i = usable_pages; i < total_pages; ++i) {
+        slots[i].is_guard = true;
+    }
+    base_va_ = 0ULL;
+    usable_pages_ = usable_pages;
+    mapped_pages_ = 0U;
+    poisoned_ = false;
+    poison_status_ = WI_OK;
+    slots_ = std::move(slots);
+}
+
+void VmmSlotTable::mark_poisoned(wi_status_t err) noexcept {
+    if (!poisoned_) {
+        poisoned_ = true;
+        poison_status_ = (err != WI_OK) ? err : WI_ERR_INTERNAL;
+    }
+}
+
+wi_status_t VmmSlotTable::rollback_slot_to_zero_locked(const PhysicalPageReservoir& reservoir,
+                                                       size_t page_idx,
+                                                       wi_status_t original_err) noexcept {
+    const VmmDriverOps& ops = reservoir.ops();
+    const VmmDevicePtr va = page_va(page_idx);
+    Slot& slot = slots_[page_idx];
+
+    if (ops.mem_map(ops.ctx, va, kVmmPageBytes, 0U, reservoir.zero_page_handle()) != WI_OK) {
+        mark_poisoned(original_err);
+        return original_err;
+    }
+    slot.state = SlotState::MappedNoAccess;
+
+    if (ops.mem_set_access(ops.ctx, ops.device_index, va, kVmmPageBytes, VmmAccessProt::Read) !=
+        WI_OK) {
+        mark_poisoned(original_err);
+        return original_err;
+    }
+
+    slot.handle = 0ULL;
+    slot.state = SlotState::ZeroPageRead;
+    return original_err;
+}
+
+wi_status_t VmmSlotTable::transition_slot_locked(const PhysicalPageReservoir& reservoir,
+                                                 size_t page_idx, VmmPhysHandle target_phys,
+                                                 VmmPhysHandle& out_prev_phys,
+                                                 wi_status_t poison_err) noexcept {
+    using enum SlotState;
+    out_prev_phys = 0ULL;
+    const VmmDriverOps& ops = reservoir.ops();
+    const VmmDevicePtr va = page_va(page_idx);
+    Slot& slot = slots_[page_idx];
+
+    // Step 1: Unmap current mapping. Failure leaves slot untouched and does not poison.
+    if (const wi_status_t st = ops.mem_unmap(ops.ctx, va, kVmmPageBytes); st != WI_OK) {
+        return st;
+    }
+
+    out_prev_phys = slot.handle;
+    if (slot.handle != 0ULL) {
+        --mapped_pages_;
+        slot.handle = 0ULL;
+    }
+    slot.state = Unmapped;
+
+    // Step 2: Map target handle (physical page or shared Zero-Page).
+    if (const wi_status_t st =
+            ops.mem_map(ops.ctx, va, kVmmPageBytes, 0U,
+                        select_target_handle(target_phys, reservoir.zero_page_handle()));
+        st != WI_OK) {
+        if (target_phys != 0ULL) {
+            return rollback_slot_to_zero_locked(reservoir, page_idx, st);
+        }
+        mark_poisoned(select_poison_status(poison_err, st));
+        return st;
+    }
+    slot.state = MappedNoAccess;
+
+    // Step 3: Set access flags (RW for physical page, RO for Zero-Page).
+    if (const wi_status_t st = ops.mem_set_access(ops.ctx, ops.device_index, va, kVmmPageBytes,
+                                                  select_target_prot(target_phys));
+        st != WI_OK) {
+        if (target_phys == 0ULL) {
+            mark_poisoned(select_poison_status(poison_err, st));
+            return st;
+        }
+        if (ops.mem_unmap(ops.ctx, va, kVmmPageBytes) != WI_OK) {
+            // target_phys remains mapped at va; retain it in slot.handle for teardown.
+            slot.handle = target_phys;
+            mark_poisoned(st);
+            return st;
+        }
+        slot.state = Unmapped;
+        return rollback_slot_to_zero_locked(reservoir, page_idx, st);
+    }
+
+    if (target_phys != 0ULL) {
+        slot.handle = target_phys;
+        slot.state = PhysicalRw;
+        ++mapped_pages_;
+    } else {
+        slot.handle = 0ULL;
+        slot.state = ZeroPageRead;
+    }
+    return WI_OK;
+}
+
+void VmmSlotTable::rollback_mapped_prefix_locked(PhysicalPageReservoir& reservoir,
+                                                 const VmmPageSet& pages, size_t mapped_count,
+                                                 wi_status_t original_err) noexcept {
+    for (size_t rb = mapped_count; rb-- > 0U;) {
+        VmmPhysHandle rb_prev = 0ULL;
+        const wi_status_t rb_st =
+            transition_slot_locked(reservoir, pages[rb], 0ULL, rb_prev, original_err);
+        if (rb_prev != 0ULL) {
+            (void)reservoir.release_page(rb_prev);
+        }
+        if (rb_st != WI_OK) {
+            mark_poisoned(original_err);
+        }
+    }
+}
+
+wi_status_t VmmSlotTable::apply_map_locked(PhysicalPageReservoir& reservoir,
+                                           const VmmPageSet& pages,
+                                           std::span<const VmmPhysHandle> acquired) noexcept {
+    size_t mapped_so_far = 0U;
+    wi_status_t fail_status = WI_OK;
+    for (; mapped_so_far < pages.size(); ++mapped_so_far) {
+        VmmPhysHandle prev_phys = 0ULL;
+        fail_status = transition_slot_locked(reservoir, pages[mapped_so_far],
+                                             acquired[mapped_so_far], prev_phys);
+        if (fail_status != WI_OK) {
+            break;
+        }
+    }
+    if (fail_status == WI_OK) {
+        return WI_OK;
+    }
+
+    if (slots_[pages[mapped_so_far]].handle != acquired[mapped_so_far]) {
+        (void)reservoir.release_page(acquired[mapped_so_far]);
+    }
+    release_page_batch(reservoir, acquired.subspan(mapped_so_far + 1U));
+    rollback_mapped_prefix_locked(reservoir, pages, mapped_so_far, fail_status);
+    return fail_status;
+}
+
+wi_status_t VmmSlotTable::unmap_locked(PhysicalPageReservoir& reservoir,
+                                       const VmmPageSet& pages) noexcept {
+    for (size_t i = 0U; i < pages.size(); ++i) {
+        VmmPhysHandle prev_phys = 0ULL;
+        const wi_status_t tr = transition_slot_locked(reservoir, pages[i], 0ULL, prev_phys);
+        if (prev_phys != 0ULL) {
+            (void)reservoir.release_page(prev_phys);
+        }
+        if (tr != WI_OK) {
+            return tr;
+        }
+    }
+    return WI_OK;
+}
+
+wi_status_t VmmSlotTable::replace_locked(PhysicalPageReservoir& reservoir, size_t page_idx,
+                                         VmmPhysHandle handle_b) noexcept {
+    VmmPhysHandle prev_a = 0ULL;
+    const wi_status_t tr = transition_slot_locked(reservoir, page_idx, handle_b, prev_a);
+    if (prev_a != 0ULL) {
+        (void)reservoir.release_page(prev_a);
+    }
+    if (tr != WI_OK && slots_[page_idx].handle != handle_b) {
+        (void)reservoir.release_page(handle_b);
+    }
+    return tr;
+}
+
+void VmmSlotTable::unmap_all_locked(const VmmDriverOps& ops) noexcept {
+    for (size_t i = 0U; i < slots_.size(); ++i) {
+        if (slots_[i].state != SlotState::Unmapped) {
+            (void)ops.mem_unmap(ops.ctx, page_va(i), kVmmPageBytes);
+            slots_[i].state = SlotState::Unmapped;
+        }
+    }
+}
+
+void VmmSlotTable::release_all_handles(PhysicalPageReservoir& reservoir) noexcept {
+    for (Slot& slot : slots_) {
+        if (slot.handle != 0ULL) {
+            (void)reservoir.release_page(slot.handle);
+            slot.handle = 0ULL;
+        }
+    }
+    mapped_pages_ = 0U;
+}
+
+bool VmmSlotTable::is_guard_page(size_t page_idx) const noexcept {
+    return page_idx < slots_.size() && slots_[page_idx].is_guard;
+}
+
+bool VmmSlotTable::is_page_mapped(size_t page_idx) const noexcept {
+    return page_idx < slots_.size() && slots_[page_idx].state == SlotState::PhysicalRw;
+}
+
+VmmPhysHandle VmmSlotTable::page_handle(size_t page_idx) const noexcept {
+    return (page_idx < slots_.size() && slots_[page_idx].state == SlotState::PhysicalRw)
+               ? slots_[page_idx].handle
+               : 0ULL;
+}
+
+VmmDevicePtr VmmSlotTable::page_va(size_t page_idx) const noexcept {
+    return (valid() && page_idx < slots_.size())
+               ? (base_va_ + (static_cast<uint64_t>(page_idx) * kVmmPageBytes))
+               : 0ULL;
+}
+
+} // namespace detail
+
 // ---- VirtualArena ----
 
 VirtualArena::~VirtualArena() noexcept {
@@ -174,27 +422,18 @@ VirtualArena::~VirtualArena() noexcept {
 VirtualArena::VirtualArena(VirtualArena&& other) noexcept
     : reservoir_(std::exchange(other.reservoir_, nullptr)),
       quiescer_(std::exchange(other.quiescer_, nullptr)),
-      base_va_(std::exchange(other.base_va_, 0ULL)),
       reserved_bytes_(std::exchange(other.reserved_bytes_, 0U)),
-      usable_pages_(std::exchange(other.usable_pages_, 0U)),
       trailing_guard_pages_(std::exchange(other.trailing_guard_pages_, 0U)),
-      mapped_pages_(std::exchange(other.mapped_pages_, 0U)),
-      poisoned_(std::exchange(other.poisoned_, false)),
-      poison_status_(std::exchange(other.poison_status_, WI_OK)), slots_(std::move(other.slots_)) {}
+      slots_(std::exchange(other.slots_, {})) {}
 
 VirtualArena& VirtualArena::operator=(VirtualArena&& other) noexcept {
     if (this != &other) {
         reset();
         reservoir_ = std::exchange(other.reservoir_, nullptr);
         quiescer_ = std::exchange(other.quiescer_, nullptr);
-        base_va_ = std::exchange(other.base_va_, 0ULL);
         reserved_bytes_ = std::exchange(other.reserved_bytes_, 0U);
-        usable_pages_ = std::exchange(other.usable_pages_, 0U);
         trailing_guard_pages_ = std::exchange(other.trailing_guard_pages_, 0U);
-        mapped_pages_ = std::exchange(other.mapped_pages_, 0U);
-        poisoned_ = std::exchange(other.poisoned_, false);
-        poison_status_ = std::exchange(other.poison_status_, WI_OK);
-        slots_ = std::move(other.slots_);
+        slots_ = std::exchange(other.slots_, {});
     }
     return *this;
 }
@@ -227,17 +466,8 @@ VmmOutcome<VirtualArena> VirtualArena::create(PhysicalPageReservoir& reservoir,
     }
 
     // Allocate slot metadata before reserving VA so bad_alloc cannot leak driver mappings.
-    std::vector<Slot> slots(total_pages, Slot{
-                                             .handle = 0ULL,
-                                             .state = SlotState::ZeroPageRead,
-                                             .is_guard = false,
-                                         });
-    for (const size_t guard_idx : config.internal_guard_pages) {
-        slots[guard_idx].is_guard = true;
-    }
-    for (size_t i = usable_pages; i < total_pages; ++i) {
-        slots[i].is_guard = true;
-    }
+    detail::VmmSlotTable slot_table;
+    slot_table.prepare(usable_pages, total_pages, config.internal_guard_pages);
 
     const VmmDriverOps& ops = reservoir.ops();
     VmmDevicePtr base_va = 0ULL;
@@ -274,212 +504,21 @@ VmmOutcome<VirtualArena> VirtualArena::create(PhysicalPageReservoir& reservoir,
             st, "failed to set PROT_READ on initial Zero-Page mappings");
     }
 
+    slot_table.activate(base_va);
     VirtualArena arena;
     arena.reservoir_ = &reservoir;
     arena.quiescer_ = &quiescer;
-    arena.base_va_ = base_va;
     arena.reserved_bytes_ = total_bytes;
-    arena.usable_pages_ = usable_pages;
     arena.trailing_guard_pages_ = config.trailing_guard_pages;
-    arena.mapped_pages_ = 0U;
-    arena.slots_ = std::move(slots);
+    arena.slots_ = std::move(slot_table);
     return VmmOutcome<VirtualArena>::success(std::move(arena));
 }
 
-wi_status_t VirtualArena::check_ready() const noexcept {
-    if (!valid()) {
-        return WI_ERR_INVALID_ARG;
-    }
-    if (poisoned_) {
-        return poison_status_;
-    }
-    return WI_OK;
-}
-
-wi_status_t VirtualArena::validate_mutable_page(size_t page_idx) const noexcept {
-    if (page_idx >= usable_pages_ || slots_[page_idx].is_guard) {
-        return WI_ERR_INVALID_ARG;
-    }
-    return WI_OK;
-}
-
-void VirtualArena::mark_poisoned(wi_status_t err) noexcept {
-    if (!poisoned_) {
-        poisoned_ = true;
-        poison_status_ = (err != WI_OK) ? err : WI_ERR_INTERNAL;
-    }
-}
-
-wi_status_t VirtualArena::rollback_slot_to_zero_locked(size_t page_idx,
-                                                       wi_status_t original_err) noexcept {
-    const VmmDriverOps& ops = reservoir_->ops();
-    const VmmDevicePtr va = page_va(page_idx);
-    Slot& slot = slots_[page_idx];
-
-    if (ops.mem_map(ops.ctx, va, kVmmPageBytes, 0U, reservoir_->zero_page_handle()) != WI_OK) {
-        mark_poisoned(original_err);
-        return original_err;
-    }
-    slot.state = SlotState::MappedNoAccess;
-
-    if (ops.mem_set_access(ops.ctx, ops.device_index, va, kVmmPageBytes, VmmAccessProt::Read) !=
-        WI_OK) {
-        mark_poisoned(original_err);
-        return original_err;
-    }
-
-    slot.handle = 0ULL;
-    slot.state = SlotState::ZeroPageRead;
-    return original_err;
-}
-
-wi_status_t VirtualArena::transition_slot_locked(size_t page_idx, VmmPhysHandle target_phys,
-                                                 VmmPhysHandle& out_prev_phys,
-                                                 wi_status_t poison_err) noexcept {
-    using enum SlotState;
-    out_prev_phys = 0ULL;
-    const VmmDriverOps& ops = reservoir_->ops();
-    const VmmDevicePtr va = page_va(page_idx);
-    Slot& slot = slots_[page_idx];
-
-    // Step 1: Unmap current mapping. Failure leaves slot untouched and does not poison.
-    if (const wi_status_t st = ops.mem_unmap(ops.ctx, va, kVmmPageBytes); st != WI_OK) {
-        return st;
-    }
-
-    out_prev_phys = slot.handle;
-    if (slot.handle != 0ULL) {
-        --mapped_pages_;
-        slot.handle = 0ULL;
-    }
-    slot.state = Unmapped;
-
-    // Step 2: Map target handle (physical page or shared Zero-Page).
-    if (const wi_status_t st =
-            ops.mem_map(ops.ctx, va, kVmmPageBytes, 0U,
-                        select_target_handle(target_phys, reservoir_->zero_page_handle()));
-        st != WI_OK) {
-        if (target_phys != 0ULL) {
-            return rollback_slot_to_zero_locked(page_idx, st);
-        }
-        mark_poisoned((poison_err != WI_OK) ? poison_err : st);
-        return st;
-    }
-    slot.state = MappedNoAccess;
-
-    // Step 3: Set access flags (RW for physical page, RO for Zero-Page).
-    if (const wi_status_t st = ops.mem_set_access(ops.ctx, ops.device_index, va, kVmmPageBytes,
-                                                  select_target_prot(target_phys));
-        st != WI_OK) {
-        if (target_phys == 0ULL) {
-            mark_poisoned((poison_err != WI_OK) ? poison_err : st);
-            return st;
-        }
-        if (ops.mem_unmap(ops.ctx, va, kVmmPageBytes) != WI_OK) {
-            // target_phys remains mapped at va; retain it in slot.handle for teardown.
-            slot.handle = target_phys;
-            mark_poisoned(st);
-            return st;
-        }
-        slot.state = Unmapped;
-        return rollback_slot_to_zero_locked(page_idx, st);
-    }
-
-    if (target_phys != 0ULL) {
-        slot.handle = target_phys;
-        slot.state = PhysicalRw;
-        ++mapped_pages_;
-    } else {
-        slot.handle = 0ULL;
-        slot.state = ZeroPageRead;
-    }
-    return WI_OK;
-}
-
-void VirtualArena::rollback_mapped_prefix_locked(std::span<const size_t> mapped_indices,
-                                                 wi_status_t original_err) noexcept {
-    for (size_t rb = mapped_indices.size(); rb-- > 0U;) {
-        VmmPhysHandle rb_prev = 0ULL;
-        const wi_status_t rb_st =
-            transition_slot_locked(mapped_indices[rb], 0ULL, rb_prev, original_err);
-        if (rb_prev != 0ULL) {
-            (void)reservoir_->release_page(rb_prev);
-        }
-        if (rb_st != WI_OK) {
-            mark_poisoned(original_err);
-        }
-    }
-}
-
-void VirtualArena::rollback_mapped_range_prefix_locked(size_t start_page, size_t mapped_count,
-                                                       wi_status_t original_err) noexcept {
-    for (size_t rb = mapped_count; rb-- > 0U;) {
-        VmmPhysHandle rb_prev = 0ULL;
-        const wi_status_t rb_st =
-            transition_slot_locked(start_page + rb, 0ULL, rb_prev, original_err);
-        if (rb_prev != 0ULL) {
-            (void)reservoir_->release_page(rb_prev);
-        }
-        if (rb_st != WI_OK) {
-            mark_poisoned(original_err);
-        }
-    }
-}
-
-wi_status_t VirtualArena::apply_map_batch_locked(std::span<const size_t> page_indices,
-                                                 std::span<const VmmPhysHandle> acquired) noexcept {
-    size_t mapped_so_far = 0U;
-    wi_status_t fail_status = WI_OK;
-    for (; mapped_so_far < page_indices.size(); ++mapped_so_far) {
-        VmmPhysHandle prev_phys = 0ULL;
-        fail_status =
-            transition_slot_locked(page_indices[mapped_so_far], acquired[mapped_so_far], prev_phys);
-        if (fail_status != WI_OK) {
-            break;
-        }
-    }
-    if (fail_status == WI_OK) {
-        return WI_OK;
-    }
-
-    if (slots_[page_indices[mapped_so_far]].handle != acquired[mapped_so_far]) {
-        (void)reservoir_->release_page(acquired[mapped_so_far]);
-    }
-    release_page_batch(*reservoir_, acquired.subspan(mapped_so_far + 1U));
-    rollback_mapped_prefix_locked(page_indices.subspan(0U, mapped_so_far), fail_status);
-    return fail_status;
-}
-
-wi_status_t VirtualArena::apply_map_range_locked(size_t start_page,
-                                                 std::span<const VmmPhysHandle> acquired) noexcept {
-    size_t mapped_so_far = 0U;
-    wi_status_t fail_status = WI_OK;
-    for (; mapped_so_far < acquired.size(); ++mapped_so_far) {
-        VmmPhysHandle prev_phys = 0ULL;
-        fail_status =
-            transition_slot_locked(start_page + mapped_so_far, acquired[mapped_so_far], prev_phys);
-        if (fail_status != WI_OK) {
-            break;
-        }
-    }
-    if (fail_status == WI_OK) {
-        return WI_OK;
-    }
-
-    if (slots_[start_page + mapped_so_far].handle != acquired[mapped_so_far]) {
-        (void)reservoir_->release_page(acquired[mapped_so_far]);
-    }
-    release_page_batch(*reservoir_, acquired.subspan(mapped_so_far + 1U));
-    rollback_mapped_range_prefix_locked(start_page, mapped_so_far, fail_status);
-    return fail_status;
-}
-
 wi_status_t VirtualArena::map_page(size_t page_idx) {
-    if (const wi_status_t ready = check_ready(); ready != WI_OK) {
+    if (const wi_status_t ready = check_arena_ready(*this); ready != WI_OK) {
         return ready;
     }
-    if (validate_mutable_page(page_idx) != WI_OK ||
-        slots_[page_idx].state == SlotState::PhysicalRw) {
+    if (!can_mutate_page(*this, page_idx, false)) {
         return WI_ERR_INVALID_ARG;
     }
 
@@ -492,12 +531,10 @@ wi_status_t VirtualArena::map_page(size_t page_idx) {
     bool ran = false;
     const wi_status_t st = quiescer_->quiesce_and_run([this, &ran, page_idx, handle]() noexcept {
         ran = true;
-        VmmPhysHandle prev_phys = 0ULL;
-        const wi_status_t tr = transition_slot_locked(page_idx, handle, prev_phys);
-        if (tr != WI_OK && slots_[page_idx].handle != handle) {
-            (void)reservoir_->release_page(handle);
-        }
-        return tr;
+        const std::array handles{handle};
+        return slots_.apply_map_locked(
+            *reservoir_, detail::VmmPageSet{.indices = {}, .start_page = page_idx, .count = 1U},
+            handles);
     });
 
     if (!ran) {
@@ -507,7 +544,7 @@ wi_status_t VirtualArena::map_page(size_t page_idx) {
 }
 
 wi_status_t VirtualArena::map_pages(std::span<const size_t> page_indices) {
-    if (const wi_status_t ready = check_ready(); ready != WI_OK) {
+    if (const wi_status_t ready = check_arena_ready(*this); ready != WI_OK) {
         return ready;
     }
     if (page_indices.empty()) {
@@ -530,7 +567,8 @@ wi_status_t VirtualArena::map_pages(std::span<const size_t> page_indices) {
     const wi_status_t st =
         quiescer_->quiesce_and_run([this, &ran, page_indices, &acquired]() noexcept {
             ran = true;
-            return apply_map_batch_locked(page_indices, acquired);
+            return slots_.apply_map_locked(*reservoir_, detail::VmmPageSet{.indices = page_indices},
+                                           acquired);
         });
 
     if (!ran) {
@@ -543,7 +581,7 @@ wi_status_t VirtualArena::map_range(size_t start_page, size_t page_count) {
     if (page_count == 1U) {
         return map_page(start_page);
     }
-    if (const wi_status_t ready = check_ready(); ready != WI_OK) {
+    if (const wi_status_t ready = check_arena_ready(*this); ready != WI_OK) {
         return ready;
     }
     if (const wi_status_t st = validate_arena_page_range(*this, start_page, page_count, false);
@@ -561,9 +599,12 @@ wi_status_t VirtualArena::map_range(size_t start_page, size_t page_count) {
 
     bool ran = false;
     const wi_status_t st =
-        quiescer_->quiesce_and_run([this, &ran, start_page, &acquired]() noexcept {
+        quiescer_->quiesce_and_run([this, &ran, start_page, page_count, &acquired]() noexcept {
             ran = true;
-            return apply_map_range_locked(start_page, acquired);
+            return slots_.apply_map_locked(
+                *reservoir_,
+                detail::VmmPageSet{.indices = {}, .start_page = start_page, .count = page_count},
+                acquired);
         });
 
     if (!ran) {
@@ -573,12 +614,12 @@ wi_status_t VirtualArena::map_range(size_t start_page, size_t page_count) {
 }
 
 wi_status_t VirtualArena::unmap_page(size_t page_idx) {
-    const std::array<size_t, 1> indices{page_idx};
+    const std::array indices{page_idx};
     return unmap_pages(indices);
 }
 
 wi_status_t VirtualArena::unmap_pages(std::span<const size_t> page_indices) {
-    if (const wi_status_t ready = check_ready(); ready != WI_OK) {
+    if (const wi_status_t ready = check_arena_ready(*this); ready != WI_OK) {
         return ready;
     }
     if (page_indices.empty()) {
@@ -589,22 +630,12 @@ wi_status_t VirtualArena::unmap_pages(std::span<const size_t> page_indices) {
     }
 
     return quiescer_->quiesce_and_run([this, page_indices]() noexcept {
-        for (const size_t idx : page_indices) {
-            VmmPhysHandle prev_phys = 0ULL;
-            const wi_status_t tr = transition_slot_locked(idx, 0ULL, prev_phys);
-            if (prev_phys != 0ULL) {
-                (void)reservoir_->release_page(prev_phys);
-            }
-            if (tr != WI_OK) {
-                return tr;
-            }
-        }
-        return WI_OK;
+        return slots_.unmap_locked(*reservoir_, detail::VmmPageSet{.indices = page_indices});
     });
 }
 
 wi_status_t VirtualArena::unmap_range(size_t start_page, size_t page_count) {
-    if (const wi_status_t ready = check_ready(); ready != WI_OK) {
+    if (const wi_status_t ready = check_arena_ready(*this); ready != WI_OK) {
         return ready;
     }
     if (const wi_status_t st = validate_arena_page_range(*this, start_page, page_count, true);
@@ -616,26 +647,17 @@ wi_status_t VirtualArena::unmap_range(size_t start_page, size_t page_count) {
     }
 
     return quiescer_->quiesce_and_run([this, start_page, page_count]() noexcept {
-        for (size_t i = 0U; i < page_count; ++i) {
-            VmmPhysHandle prev_phys = 0ULL;
-            const wi_status_t tr = transition_slot_locked(start_page + i, 0ULL, prev_phys);
-            if (prev_phys != 0ULL) {
-                (void)reservoir_->release_page(prev_phys);
-            }
-            if (tr != WI_OK) {
-                return tr;
-            }
-        }
-        return WI_OK;
+        return slots_.unmap_locked(
+            *reservoir_,
+            detail::VmmPageSet{.indices = {}, .start_page = start_page, .count = page_count});
     });
 }
 
 wi_status_t VirtualArena::replace_page(size_t page_idx) {
-    if (const wi_status_t ready = check_ready(); ready != WI_OK) {
+    if (const wi_status_t ready = check_arena_ready(*this); ready != WI_OK) {
         return ready;
     }
-    if (validate_mutable_page(page_idx) != WI_OK ||
-        slots_[page_idx].state != SlotState::PhysicalRw) {
+    if (!can_mutate_page(*this, page_idx, true)) {
         return WI_ERR_INVALID_ARG;
     }
 
@@ -649,15 +671,7 @@ wi_status_t VirtualArena::replace_page(size_t page_idx) {
     bool ran = false;
     const wi_status_t st = quiescer_->quiesce_and_run([this, &ran, page_idx, handle_b]() noexcept {
         ran = true;
-        VmmPhysHandle prev_a = 0ULL;
-        const wi_status_t tr = transition_slot_locked(page_idx, handle_b, prev_a);
-        if (prev_a != 0ULL) {
-            (void)reservoir_->release_page(prev_a);
-        }
-        if (tr != WI_OK && slots_[page_idx].handle != handle_b) {
-            (void)reservoir_->release_page(handle_b);
-        }
-        return tr;
+        return slots_.replace_locked(*reservoir_, page_idx, handle_b);
     });
 
     if (!ran) {
@@ -669,67 +683,45 @@ wi_status_t VirtualArena::replace_page(size_t page_idx) {
 void VirtualArena::reset() noexcept {
     if (valid()) {
         const VmmDriverOps& ops = reservoir_->ops();
-        auto unmap_all = [this, &ops]() noexcept {
-            for (size_t i = 0U; i < slots_.size(); ++i) {
-                if (slots_[i].state != SlotState::Unmapped) {
-                    (void)ops.mem_unmap(ops.ctx, page_va(i), kVmmPageBytes);
-                    slots_[i].state = SlotState::Unmapped;
-                }
-            }
-        };
-
         bool unmapped = false;
-        (void)quiescer_->quiesce_and_run([&unmap_all, &unmapped]() noexcept {
-            unmap_all();
+        (void)quiescer_->quiesce_and_run([this, &ops, &unmapped]() noexcept {
+            slots_.unmap_all_locked(ops);
             unmapped = true;
             return WI_OK;
         });
         if (!unmapped) {
-            unmap_all();
+            slots_.unmap_all_locked(ops);
         }
 
-        (void)ops.mem_address_free(ops.ctx, base_va_, reserved_bytes_);
-        for (const Slot& slot : slots_) {
-            if (slot.handle != 0ULL) {
-                (void)reservoir_->release_page(slot.handle);
-            }
-        }
+        (void)ops.mem_address_free(ops.ctx, slots_.base_va(), reserved_bytes_);
+        slots_.release_all_handles(*reservoir_);
     }
 
     reservoir_ = nullptr;
     quiescer_ = nullptr;
-    base_va_ = 0ULL;
     reserved_bytes_ = 0U;
-    usable_pages_ = 0U;
     trailing_guard_pages_ = 0U;
-    mapped_pages_ = 0U;
-    poisoned_ = false;
-    poison_status_ = WI_OK;
-    slots_.clear();
+    slots_ = {};
 }
 
 bool VirtualArena::is_guard_page(size_t page_idx) const noexcept {
-    return page_idx < slots_.size() && slots_[page_idx].is_guard;
+    return slots_.is_guard_page(page_idx);
 }
 
 bool VirtualArena::is_page_mapped(size_t page_idx) const noexcept {
-    return page_idx < slots_.size() && slots_[page_idx].state == SlotState::PhysicalRw;
+    return slots_.is_page_mapped(page_idx);
 }
 
 VmmPhysHandle VirtualArena::page_handle(size_t page_idx) const noexcept {
-    return (page_idx < slots_.size() && slots_[page_idx].state == SlotState::PhysicalRw)
-               ? slots_[page_idx].handle
-               : 0ULL;
+    return slots_.page_handle(page_idx);
 }
 
 VmmDevicePtr VirtualArena::page_va(size_t page_idx) const noexcept {
-    return (valid() && page_idx < slots_.size())
-               ? (base_va_ + (static_cast<uint64_t>(page_idx) * kVmmPageBytes))
-               : 0ULL;
+    return slots_.page_va(page_idx);
 }
 
 VmmOutcome<VmmDevicePtr> VirtualArena::checked_page_va(size_t page_idx) const noexcept {
-    if (!valid() || page_idx >= slots_.size()) {
+    if (!valid() || page_idx >= total_pages()) {
         return VmmOutcome<VmmDevicePtr>{
             .value = std::nullopt,
             .status = WI_ERR_INVALID_ARG,
@@ -737,7 +729,7 @@ VmmOutcome<VmmDevicePtr> VirtualArena::checked_page_va(size_t page_idx) const no
         };
     }
     return VmmOutcome<VmmDevicePtr>{
-        .value = base_va_ + (static_cast<uint64_t>(page_idx) * kVmmPageBytes),
+        .value = slots_.page_va(page_idx),
         .status = WI_OK,
         .error = {},
     };

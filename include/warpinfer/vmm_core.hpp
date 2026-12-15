@@ -161,7 +161,7 @@ class StreamQuiescer {
     [[nodiscard]] ExecutionGuard acquire_execution_guard() const;
 
     template <typename Fn> [[nodiscard]] wi_status_t quiesce_and_run(Fn&& fn) {
-        const std::unique_lock<std::shared_mutex> gate_lock(gate_mu_);
+        const std::unique_lock gate_lock(gate_mu_);
         const std::scoped_lock stream_lock(streams_mu_);
         if (const wi_status_t st = sync_registered_streams_locked(); st != WI_OK) {
             return st;
@@ -270,6 +270,83 @@ struct VirtualArenaConfig {
     std::vector<size_t> internal_guard_pages;
 };
 
+namespace detail {
+
+struct VmmPageSet {
+    std::span<const size_t> indices;
+    size_t start_page = 0U;
+    size_t count = 0U;
+
+    [[nodiscard]] size_t size() const noexcept { return indices.empty() ? count : indices.size(); }
+    [[nodiscard]] size_t operator[](size_t pos) const noexcept {
+        return indices.empty() ? (start_page + pos) : indices[pos];
+    }
+};
+
+// Per-slot VMM state machine backing VirtualArena (Rule-of-Zero value member).
+class VmmSlotTable {
+  public:
+    void prepare(size_t usable_pages, size_t total_pages, std::span<const size_t> internal_guards);
+    void activate(VmmDevicePtr base_va) noexcept { base_va_ = base_va; }
+
+    [[nodiscard]] wi_status_t apply_map_locked(PhysicalPageReservoir& reservoir,
+                                               const VmmPageSet& pages,
+                                               std::span<const VmmPhysHandle> acquired) noexcept;
+    [[nodiscard]] wi_status_t unmap_locked(PhysicalPageReservoir& reservoir,
+                                           const VmmPageSet& pages) noexcept;
+    [[nodiscard]] wi_status_t replace_locked(PhysicalPageReservoir& reservoir, size_t page_idx,
+                                             VmmPhysHandle handle_b) noexcept;
+    void unmap_all_locked(const VmmDriverOps& ops) noexcept;
+    void release_all_handles(PhysicalPageReservoir& reservoir) noexcept;
+
+    [[nodiscard]] bool valid() const noexcept { return base_va_ != 0ULL; }
+    [[nodiscard]] VmmDevicePtr base_va() const noexcept { return base_va_; }
+    [[nodiscard]] size_t total_pages() const noexcept { return slots_.size(); }
+    [[nodiscard]] size_t usable_pages() const noexcept { return usable_pages_; }
+    [[nodiscard]] size_t mapped_pages() const noexcept { return mapped_pages_; }
+    [[nodiscard]] bool is_poisoned() const noexcept { return poisoned_; }
+    [[nodiscard]] wi_status_t poison_status() const noexcept { return poison_status_; }
+
+    [[nodiscard]] bool is_guard_page(size_t page_idx) const noexcept;
+    [[nodiscard]] bool is_page_mapped(size_t page_idx) const noexcept;
+    [[nodiscard]] VmmPhysHandle page_handle(size_t page_idx) const noexcept;
+    [[nodiscard]] VmmDevicePtr page_va(size_t page_idx) const noexcept;
+
+  private:
+    enum class SlotState : uint8_t {
+        Unmapped = 0U,
+        MappedNoAccess = 1U,
+        ZeroPageRead = 2U,
+        PhysicalRw = 3U,
+    };
+
+    struct Slot {
+        VmmPhysHandle handle = 0ULL;
+        SlotState state = SlotState::Unmapped;
+        bool is_guard = false;
+    };
+
+    void mark_poisoned(wi_status_t err) noexcept;
+    [[nodiscard]] wi_status_t rollback_slot_to_zero_locked(const PhysicalPageReservoir& reservoir,
+                                                           size_t page_idx,
+                                                           wi_status_t original_err) noexcept;
+    [[nodiscard]] wi_status_t transition_slot_locked(const PhysicalPageReservoir& reservoir,
+                                                     size_t page_idx, VmmPhysHandle target_phys,
+                                                     VmmPhysHandle& out_prev_phys,
+                                                     wi_status_t poison_err = WI_OK) noexcept;
+    void rollback_mapped_prefix_locked(PhysicalPageReservoir& reservoir, const VmmPageSet& pages,
+                                       size_t mapped_count, wi_status_t original_err) noexcept;
+
+    VmmDevicePtr base_va_ = 0ULL;
+    size_t usable_pages_ = 0U;
+    size_t mapped_pages_ = 0U;
+    bool poisoned_ = false;
+    wi_status_t poison_status_ = WI_OK;
+    std::vector<Slot> slots_;
+};
+
+} // namespace detail
+
 // Level 2 substrate: 2 MiB-aligned VA reservation with PROT_READ Zero-Page guards and safe
 // Quiesce -> Unmap -> Map -> SetAccess page transitions with rollback and terminal poisoned state.
 class VirtualArena {
@@ -299,17 +376,19 @@ class VirtualArena {
 
     void reset() noexcept;
 
-    [[nodiscard]] bool valid() const noexcept { return base_va_ != 0ULL; }
+    [[nodiscard]] bool valid() const noexcept { return slots_.valid(); }
     [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
-    [[nodiscard]] VmmDevicePtr base_va() const noexcept { return base_va_; }
+    [[nodiscard]] VmmDevicePtr base_va() const noexcept { return slots_.base_va(); }
     [[nodiscard]] size_t reserved_bytes() const noexcept { return reserved_bytes_; }
-    [[nodiscard]] size_t usable_bytes() const noexcept { return usable_pages_ * kVmmPageBytes; }
-    [[nodiscard]] size_t total_pages() const noexcept { return slots_.size(); }
-    [[nodiscard]] size_t usable_pages() const noexcept { return usable_pages_; }
+    [[nodiscard]] size_t usable_bytes() const noexcept {
+        return slots_.usable_pages() * kVmmPageBytes;
+    }
+    [[nodiscard]] size_t total_pages() const noexcept { return slots_.total_pages(); }
+    [[nodiscard]] size_t usable_pages() const noexcept { return slots_.usable_pages(); }
     [[nodiscard]] size_t trailing_guard_pages() const noexcept { return trailing_guard_pages_; }
-    [[nodiscard]] size_t mapped_pages() const noexcept { return mapped_pages_; }
-    [[nodiscard]] bool is_poisoned() const noexcept { return poisoned_; }
-    [[nodiscard]] wi_status_t poison_status() const noexcept { return poison_status_; }
+    [[nodiscard]] size_t mapped_pages() const noexcept { return slots_.mapped_pages(); }
+    [[nodiscard]] bool is_poisoned() const noexcept { return slots_.is_poisoned(); }
+    [[nodiscard]] wi_status_t poison_status() const noexcept { return slots_.poison_status(); }
 
     [[nodiscard]] bool is_guard_page(size_t page_idx) const noexcept;
     [[nodiscard]] bool is_page_mapped(size_t page_idx) const noexcept;
@@ -318,47 +397,11 @@ class VirtualArena {
     [[nodiscard]] VmmOutcome<VmmDevicePtr> checked_page_va(size_t page_idx) const noexcept;
 
   private:
-    enum class SlotState : uint8_t {
-        Unmapped = 0U,
-        MappedNoAccess = 1U,
-        ZeroPageRead = 2U,
-        PhysicalRw = 3U,
-    };
-
-    struct Slot {
-        VmmPhysHandle handle = 0ULL;
-        SlotState state = SlotState::Unmapped;
-        bool is_guard = false;
-    };
-
-    [[nodiscard]] wi_status_t check_ready() const noexcept;
-    [[nodiscard]] wi_status_t validate_mutable_page(size_t page_idx) const noexcept;
-    [[nodiscard]] wi_status_t rollback_slot_to_zero_locked(size_t page_idx,
-                                                           wi_status_t original_err) noexcept;
-    [[nodiscard]] wi_status_t transition_slot_locked(size_t page_idx, VmmPhysHandle target_phys,
-                                                     VmmPhysHandle& out_prev_phys,
-                                                     wi_status_t poison_err = WI_OK) noexcept;
-    void rollback_mapped_prefix_locked(std::span<const size_t> mapped_indices,
-                                       wi_status_t original_err) noexcept;
-    void rollback_mapped_range_prefix_locked(size_t start_page, size_t mapped_count,
-                                             wi_status_t original_err) noexcept;
-    [[nodiscard]] wi_status_t
-    apply_map_batch_locked(std::span<const size_t> page_indices,
-                           std::span<const VmmPhysHandle> acquired) noexcept;
-    [[nodiscard]] wi_status_t
-    apply_map_range_locked(size_t start_page, std::span<const VmmPhysHandle> acquired) noexcept;
-    void mark_poisoned(wi_status_t err) noexcept;
-
     PhysicalPageReservoir* reservoir_ = nullptr;
     StreamQuiescer* quiescer_ = nullptr;
-    VmmDevicePtr base_va_ = 0ULL;
     size_t reserved_bytes_ = 0U;
-    size_t usable_pages_ = 0U;
     size_t trailing_guard_pages_ = 0U;
-    size_t mapped_pages_ = 0U;
-    bool poisoned_ = false;
-    wi_status_t poison_status_ = WI_OK;
-    std::vector<Slot> slots_;
+    detail::VmmSlotTable slots_;
 };
 
 struct KvArenaConfig {
