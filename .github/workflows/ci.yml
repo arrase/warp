@@ -39,7 +39,7 @@ jobs:
 
       - name: C++/CUDA format (clang-format)
         run: |
-          find include src tests -type f \( -name '*.hpp' -o -name '*.cpp' -o -name '*.cu' -o -name '*.cuh' \) -print0 \
+          find include src tests -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' -o -name '*.cu' -o -name '*.cuh' \) -print0 \
             | xargs -0 uvx clang-format==23.1.5 --dry-run --Werror
 
       - name: Python checks (tools/bench)
@@ -129,15 +129,33 @@ jobs:
 
       - name: Verify CUDA linkage invariants
         run: |
-          for bin in build/warp-bench build/red_control build/test_gpu_smoke build/test_warp_loader build/test_bench_gpu; do
+          for bin in \
+            build/warp-bench \
+            build/warp-probe \
+            build/red_control \
+            build/test_gpu_smoke \
+            build/test_warp_loader \
+            build/test_bench_gpu \
+            build/test_prober_gpu \
+            build/test_pinned_stress_gpu; do
             ldd_out="$(ldd "${bin}")"
-            if grep -q 'libcudart' <<<"${ldd_out}"; then
-              echo "error: ${bin} must link libcudart_static.a, not libcudart.so" >&2
+            if grep -q 'libcuda' <<<"${ldd_out}"; then
+              echo "error: ${bin} must not dynamically link libcuda.so.1 or libcudart.so" >&2
               echo "${ldd_out}" >&2
               exit 1
             fi
           done
-          for bin in build/warp-convert build/warp-verify build/test_cpu_isa build/test_check_cu_includes build/test_warp_format build/test_warp_convert_verify build/test_golden build/test_bench; do
+          for bin in \
+            build/warp-convert \
+            build/warp-verify \
+            build/test_cpu_isa \
+            build/test_check_cu_includes \
+            build/test_warp_format \
+            build/test_warp_convert_verify \
+            build/test_golden \
+            build/test_bench \
+            build/test_prober_core \
+            build/test_c99_abi; do
             ldd_out="$(ldd "${bin}")"
             if grep -q 'libcuda' <<<"${ldd_out}"; then
               echo "error: ${bin} must not link libcuda or libcudart" >&2
@@ -145,6 +163,11 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Verify driverless CLI help launch
+        run: |
+          ./build/warp-probe --help >/dev/null
+          ./build/warp-bench --help >/dev/null
 
       - name: Verify forbidden compiler flags are rejected
         run: |
@@ -180,12 +203,14 @@ jobs:
       - name: CPU sanitizer tests (ASan + UBSan)
         run: |
           cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-asan --target \
-            warp-convert warp-verify \
+            warp-convert warp-verify fake_nvml \
             test_cpu_isa test_check_cu_includes test_warp_format \
-            test_warp_convert_verify test_golden test_bench
+            test_warp_convert_verify test_golden test_bench \
+            test_prober_core test_c99_abi
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             ctest --test-dir build-asan -L cpu --output-on-failure
 

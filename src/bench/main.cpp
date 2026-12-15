@@ -27,6 +27,27 @@ bool write_json_output(const std::string& output_path, const std::string& json) 
     return true;
 }
 
+warpinfer::BenchResult run_selected_bench(const warpinfer::BenchCliOptions& opts) {
+    if (opts.self_test) {
+        return warpinfer::run_self_test(opts.warmup, opts.iters, opts.device_index);
+    }
+    if (opts.suite == "prober") {
+        return warpinfer::run_prober_bench(warpinfer::ProberBenchOptions{
+            .device_index = opts.device_index,
+            .warmup = opts.warmup,
+            .iters = opts.iters,
+        });
+    }
+    return warpinfer::run_io_bench(warpinfer::IoBenchOptions{
+        .file_path = opts.file_path,
+        .device_index = opts.device_index,
+        .io_mib = opts.io_mib,
+        .threads = opts.threads,
+        .warmup = opts.warmup,
+        .iters = opts.iters,
+    });
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -50,16 +71,7 @@ int main(int argc, char** argv) {
     }
 
     try {
-        const warpinfer::BenchResult result =
-            parsed.options.self_test
-                ? warpinfer::run_self_test(parsed.options.warmup, parsed.options.iters)
-                : warpinfer::run_io_bench(warpinfer::IoBenchOptions{
-                      .file_path = parsed.options.file_path,
-                      .io_mib = parsed.options.io_mib,
-                      .threads = parsed.options.threads,
-                      .warmup = parsed.options.warmup,
-                      .iters = parsed.options.iters,
-                  });
+        const warpinfer::BenchResult result = run_selected_bench(parsed.options);
         if (!write_json_output(parsed.options.output_path, warpinfer::to_json(result))) {
             return 1;
         }

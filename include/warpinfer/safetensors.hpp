@@ -1,5 +1,7 @@
 #pragma once
 
+#include "warpinfer/result.hpp"
+
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -10,7 +12,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 namespace warpinfer {
@@ -25,18 +26,6 @@ struct StringHash {
 
 template <typename V>
 using StringMap = std::unordered_map<std::string, V, StringHash, std::equal_to<>>;
-
-template <typename T> struct Result {
-    std::optional<T> value;
-    std::string error;
-
-    [[nodiscard]] bool ok() const noexcept { return value.has_value(); }
-    [[nodiscard]] explicit operator bool() const noexcept { return ok(); }
-
-    static Result<T> success(T val) { return Result<T>{std::move(val), {}}; }
-
-    static Result<T> failure(std::string msg) { return Result<T>{std::nullopt, std::move(msg)}; }
-};
 
 enum class DType : uint8_t {
     F32,

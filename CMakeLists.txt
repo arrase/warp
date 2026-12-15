@@ -9,7 +9,7 @@ set(CMAKE_CUDA_RUNTIME_LIBRARY Static CACHE STRING "CUDA runtime library" FORCE)
 set(CMAKE_CUDA_SEPARABLE_COMPILATION OFF CACHE BOOL "Disable CUDA separable compilation" FORCE)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-project(warpinfer VERSION 0.0.1 LANGUAGES CXX CUDA)
+project(warpinfer VERSION 0.0.1 LANGUAGES C CXX CUDA)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -44,9 +44,42 @@ add_custom_target(warp_git_sha ALL
 # Libraries
 add_library(warp_platform STATIC
   src/platform/cpu_isa.cpp
+  src/platform/cpu_model.cpp
+  src/platform/nvml.cpp
 )
 target_include_directories(warp_platform PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(warp_platform PRIVATE
+  ${CMAKE_DL_LIBS}
+)
+
+add_library(warp_prober_core STATIC
+  src/prober/host_memory.cpp
+  src/prober/cpu_topology.cpp
+  src/prober/ddr_bench.cpp
+  src/prober/prober_core.cpp
+)
+target_include_directories(warp_prober_core PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_link_libraries(warp_prober_core
+  PUBLIC warp_platform
+  PRIVATE nlohmann_json::nlohmann_json Threads::Threads
+)
+
+add_library(warp_prober STATIC
+  src/prober/driver_api.cu
+  src/prober/pinned_host_memory.cu
+  src/prober/prober_gpu.cu
+)
+set_target_properties(warp_prober PROPERTIES
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+target_link_libraries(warp_prober
+  PUBLIC warp_prober_core
+  PRIVATE CUDA::cudart_static Threads::Threads ${CMAKE_DL_LIBS}
 )
 
 add_library(warp_format STATIC
@@ -74,7 +107,7 @@ target_include_directories(warp_loader PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 target_link_libraries(warp_loader
-  PUBLIC warp_format
+  PUBLIC warp_format warp_prober
   PRIVATE CUDA::cudart_static Threads::Threads
 )
 
@@ -99,8 +132,8 @@ target_include_directories(warp_bench_core
   PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 target_link_libraries(warp_bench_core
-  PUBLIC warp_platform
-  PRIVATE nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS}
+  PUBLIC warp_platform warp_prober_core
+  PRIVATE nlohmann_json::nlohmann_json
 )
 target_compile_definitions(warp_bench_core PRIVATE
   WARPINFER_BUILD_TYPE="$<CONFIG>"
@@ -137,6 +170,19 @@ set_target_properties(warp-verify PROPERTIES
 )
 target_link_libraries(warp-verify PRIVATE
   warp_format
+)
+
+add_executable(warp-probe
+  src/tools/warp_probe_main.cpp
+)
+set_target_properties(warp-probe PROPERTIES
+  OUTPUT_NAME warp-probe
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+target_link_libraries(warp-probe PRIVATE
+  warp_prober
+  CUDA::cudart_static
 )
 
 add_executable(warp-bench
@@ -204,9 +250,70 @@ warpinfer_add_cpu_test(
   LIBS warp_bench_core nlohmann_json::nlohmann_json
 )
 
+add_library(fake_nvml SHARED
+  tests/cpu/fake_nvml.c
+)
+set_target_properties(fake_nvml PROPERTIES
+  C_STANDARD 99
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+)
+target_compile_options(fake_nvml PRIVATE
+  -march=x86-64
+  -Wall
+  -Wextra
+  -Werror
+  -Wpedantic
+)
+
+warpinfer_add_cpu_test(
+  NAME test_prober_core
+  SOURCES tests/cpu/test_prober_core.cpp
+  LIBS warp_prober_core nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS}
+  DEFS WARPINFER_FAKE_NVML_PATH="$<TARGET_FILE:fake_nvml>"
+)
+add_dependencies(test_prober_core fake_nvml)
+
+add_executable(test_c99_abi
+  tests/cpu/test_c99_abi.c
+)
+set_target_properties(test_c99_abi PROPERTIES
+  C_STANDARD 99
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+  LINKER_LANGUAGE CXX
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+target_compile_options(test_c99_abi PRIVATE
+  -march=x86-64
+  -Wall
+  -Wextra
+  -Werror
+  -Wpedantic
+)
+target_link_libraries(test_c99_abi PRIVATE
+  warp_prober
+  CUDA::cudart_static
+)
+add_test(NAME test_c99_abi COMMAND test_c99_abi)
+set_tests_properties(test_c99_abi PROPERTIES LABELS "cpu")
+
 warpinfer_add_gpu_test(
   NAME test_gpu_smoke
   SOURCES tests/gpu/test_gpu_smoke.cu
+)
+
+warpinfer_add_gpu_test(
+  NAME test_prober_gpu
+  SOURCES tests/gpu/test_prober_gpu.cu
+  LIBS warp_prober warp_loader
+)
+
+warpinfer_add_gpu_test(
+  NAME test_pinned_stress_gpu
+  SOURCES tests/gpu/test_pinned_stress_gpu.cu
+  LIBS warp_prober
 )
 
 warpinfer_add_gpu_test(

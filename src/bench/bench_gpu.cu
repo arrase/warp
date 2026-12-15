@@ -1,4 +1,6 @@
+#include "warpinfer.h"
 #include "warpinfer/bench.hpp"
+#include "warpinfer/pinned_host_memory.hpp"
 #include "warpinfer/warp_format.hpp"
 #include "warpinfer/warp_loader.hpp"
 
@@ -33,12 +35,6 @@ void cuda_check(cudaError_t err, const char* context) {
     }
 }
 
-std::string format_cuda_version(int encoded_version) {
-    const int major = encoded_version / 1000;
-    const int minor = (encoded_version % 1000) / 10;
-    return std::to_string(major) + "." + std::to_string(minor);
-}
-
 struct ScopedCudaEvent {
     cudaEvent_t event = nullptr;
 
@@ -70,40 +66,31 @@ struct ScopedCudaBuffer {
 };
 
 struct GpuBenchContext {
-    cudaDeviceProp prop{};
-    int runtime_version = 0;
+    wi_prober_result_t probe_res{};
     size_t free_before = 0;
     size_t total_bytes = 0;
-    NvmlSession nvml;
+    const NvmlSession& nvml = NvmlSession::shared();
     NvmlDevice* nvml_device = nullptr;
-    std::string driver_version;
-    double total_vram_mib = 0.0;
 
-    GpuBenchContext() {
-        int device_id = 0;
-        cuda_check(cudaGetDevice(&device_id), "cudaGetDevice");
-        cuda_check(cudaGetDeviceProperties(&prop, device_id), "cudaGetDeviceProperties");
-
-        char pci_bus_id[64]{};
-        cuda_check(
-            cudaDeviceGetPCIBusId(pci_bus_id, static_cast<int>(sizeof(pci_bus_id)), device_id),
-            "cudaDeviceGetPCIBusId");
-        cuda_check(cudaRuntimeGetVersion(&runtime_version), "cudaRuntimeGetVersion");
-
-        // Establish primary CUDA context before measuring usable free VRAM and buffer deltas.
-        cuda_check(cudaMemGetInfo(&free_before, &total_bytes), "cudaMemGetInfo");
-
-        nvml_device = nvml.device_by_pci_bus_id(pci_bus_id);
-        driver_version = nvml.driver_version();
-        if (driver_version.empty()) {
-            int driver_ver = 0;
-            cuda_check(cudaDriverGetVersion(&driver_ver), "cudaDriverGetVersion");
-            driver_version = format_cuda_version(driver_ver);
+    explicit GpuBenchContext(int device_index = 0) {
+        // Run hardware prober before snapshotting baseline free VRAM so its temporary staging
+        // buffers are freed before free_before is captured.
+        const wi_prober_options_t probe_opts{
+            static_cast<uint32_t>(sizeof(wi_prober_options_t)),
+            static_cast<int32_t>(device_index),
+            0ULL,
+            WI_PROBER_FLAG_NONE,
+            0U,
+        };
+        probe_res.struct_size = static_cast<uint32_t>(sizeof(wi_prober_result_t));
+        const wi_status_t probe_status = wi_prober_run(&probe_opts, &probe_res);
+        if (probe_status != WI_OK) {
+            throw std::runtime_error(std::string("wi_prober_run failed: ") +
+                                     std::string(wi_status_name(probe_status)));
         }
 
-        const auto nvml_total_vram_mib = nvml.query_total_vram_mib(nvml_device);
-        total_vram_mib =
-            nvml_total_vram_mib.value_or(static_cast<double>(prop.totalGlobalMem) / kBytesPerMib);
+        cuda_check(cudaMemGetInfo(&free_before, &total_bytes), "cudaMemGetInfo");
+        nvml_device = nvml.device_by_pci_bus_id(probe_res.pci_bus_id);
     }
 
     [[nodiscard]] BenchResult make_result() const {
@@ -111,14 +98,15 @@ struct GpuBenchContext {
         result.schema_version = kBenchSchemaVersion;
         result.git_sha = std::string(build_git_sha());
         result.build_type = std::string(build_type_name());
-        result.cuda_version = format_cuda_version(runtime_version);
-        result.driver_version = driver_version;
-        result.gpu_name = prop.name;
-        result.gpu_slug = normalize_gpu_slug(prop.name, total_vram_mib);
-        result.sm_count = prop.multiProcessorCount;
+        result.cuda_version = probe_res.cuda_version;
+        result.driver_version = probe_res.driver_version;
+        result.gpu_name = probe_res.gpu_name;
+        result.gpu_slug = probe_res.gpu_slug;
+        result.sm_count = static_cast<int>(probe_res.sm_count);
         result.vram_usable_mib = static_cast<double>(free_before) / kBytesPerMib;
-        result.cpu_model = detect_cpu_model();
-        result.cpu_isa = std::string(detect_host_cpu_isa());
+        result.cpu_model = probe_res.cpu_model;
+        result.cpu_isa = std::string(wi_cpu_isa_name(static_cast<wi_cpu_isa_t>(probe_res.cpu_isa)));
+        result.prober_roofline = prober_roofline_from_result(probe_res);
         return result;
     }
 };
@@ -200,27 +188,27 @@ std::vector<ByteRange> select_io_ranges(const WarpFile& file, int io_mib) {
     return ranges;
 }
 
-struct IoCaseTelemetry {
+struct CaseTelemetry {
     double vram_peak_mib = 0.0;
     double rss_peak_mib = 0.0;
     std::optional<NvmlTelemetry> telemetry;
 };
 
-struct IoSampleWindow {
+struct BenchSampleWindow {
     const GpuBenchContext& ctx;
     std::optional<NvmlSample> nvml_before;
     std::optional<double> max_vram_nvml_;
     size_t min_free_observed_ = 0;
 
-    explicit IoSampleWindow(const GpuBenchContext& bench_ctx)
+    explicit BenchSampleWindow(const GpuBenchContext& bench_ctx)
         : ctx(bench_ctx), nvml_before(ctx.nvml.sample_device(ctx.nvml_device)),
           max_vram_nvml_(ctx.nvml.current_process_vram_mib(ctx.nvml_device)) {
         size_t total_dummy = 0;
         cuda_check(cudaMemGetInfo(&min_free_observed_, &total_dummy), "cudaMemGetInfo");
     }
 
-    IoSampleWindow(const IoSampleWindow&) = delete;
-    IoSampleWindow& operator=(const IoSampleWindow&) = delete;
+    BenchSampleWindow(const BenchSampleWindow&) = delete;
+    BenchSampleWindow& operator=(const BenchSampleWindow&) = delete;
 
     void sample_peak() {
         size_t free_now = 0;
@@ -235,14 +223,14 @@ struct IoSampleWindow {
         }
     }
 
-    [[nodiscard]] IoCaseTelemetry finish() const {
+    [[nodiscard]] CaseTelemetry finish() const {
         const auto nvml_after = ctx.nvml.sample_device(ctx.nvml_device);
         const auto vram_nvml_after = ctx.nvml.current_process_vram_mib(ctx.nvml_device);
         size_t free_after_case = 0;
         size_t total_dummy = 0;
         cuda_check(cudaMemGetInfo(&free_after_case, &total_dummy), "cudaMemGetInfo");
 
-        IoCaseTelemetry out;
+        CaseTelemetry out;
         out.vram_peak_mib =
             compute_vram_peak_mib(ctx.free_before, std::min(min_free_observed_, free_after_case),
                                   max_vram_nvml_, vram_nvml_after);
@@ -256,7 +244,7 @@ struct IoSampleWindow {
 
 BenchCase make_io_case(std::string id, std::string metric, std::string unit, std::string direction,
                        std::optional<double> sla_limit, double pinned_ram_peak_mib,
-                       const std::vector<double>& samples, const IoCaseTelemetry& telemetry) {
+                       const std::vector<double>& samples, const CaseTelemetry& telemetry) {
     BenchCase bench_case;
     bench_case.id = std::move(id);
     bench_case.level = "L1";
@@ -316,7 +304,10 @@ std::vector<double> measure_gpu_ms(int warmup, int iters, const std::function<vo
     return samples;
 }
 
-BenchResult run_self_test(int warmup, int iters) {
+BenchResult run_self_test(int warmup, int iters, int device_index) {
+    if (device_index < 0) {
+        throw std::invalid_argument("device_index must be >= 0");
+    }
     if (warmup < kMinWarmupIters) {
         throw std::invalid_argument("warmup must be >= 1");
     }
@@ -324,7 +315,8 @@ BenchResult run_self_test(int warmup, int iters) {
         throw std::invalid_argument("L1 GPU benchmarks require iters >= 30");
     }
 
-    GpuBenchContext ctx;
+    GpuBenchContext ctx(device_index);
+    PinnedHostMemory::global().reset_peak();
     size_t min_free_observed = ctx.free_before;
     size_t total_bytes = ctx.total_bytes;
 
@@ -363,7 +355,8 @@ BenchResult run_self_test(int warmup, int iters) {
     bench_case.stats = compute_stats(samples);
     bench_case.vram_peak_mib = compute_vram_peak_mib(ctx.free_before, min_free_observed,
                                                      vram_nvml_before, vram_nvml_after);
-    bench_case.pinned_ram_peak_mib = 0.0;
+    bench_case.pinned_ram_peak_mib =
+        static_cast<double>(PinnedHostMemory::global().peak_pinned_bytes()) / kBytesPerMib;
     bench_case.rss_peak_mib = rss_peak_mib();
     if (nvml_before.has_value() && nvml_after.has_value()) {
         bench_case.telemetry = make_telemetry(*nvml_before, *nvml_after);
@@ -376,6 +369,9 @@ BenchResult run_self_test(int warmup, int iters) {
 }
 
 BenchResult run_io_bench(const IoBenchOptions& options) {
+    if (options.device_index < 0) {
+        throw std::invalid_argument("device_index must be >= 0");
+    }
     if (options.warmup < kMinWarmupIters) {
         throw std::invalid_argument("warmup must be >= 1");
     }
@@ -416,9 +412,8 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
     if (total_bytes == 0ULL) {
         throw std::runtime_error("selected .warp benchmark range is empty");
     }
-    const double pinned_mib = static_cast<double>(total_bytes) / kBytesPerMib;
 
-    GpuBenchContext ctx;
+    GpuBenchContext ctx(options.device_index);
     BenchResult result = ctx.make_result();
     result.model_id = std::move(model_id);
     result.model_sha256 = file.header_sha256_hex();
@@ -434,7 +429,7 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
     };
 
     auto run_load_iter = [&](const PinnedLoadOptions& load_opts,
-                             IoSampleWindow* window = nullptr) -> double {
+                             BenchSampleWindow* window = nullptr) -> double {
         advise_ranges_dontneed();
         std::vector<PinnedWarpArena> arenas;
         arenas.reserve(ranges.size());
@@ -465,7 +460,8 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
     const auto num_threads = static_cast<size_t>(options.threads);
 
     {
-        const IoSampleWindow window(ctx);
+        PinnedHostMemory::global().reset_peak();
+        const BenchSampleWindow window(ctx);
         for (int i = 0; i < options.warmup; ++i) {
             auto reopened = WarpFile::open(warp_path);
             if (!reopened.ok()) {
@@ -483,9 +479,11 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
             }
             open_samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
         }
+        const double open_pinned_mib =
+            static_cast<double>(PinnedHostMemory::global().peak_pinned_bytes()) / kBytesPerMib;
         result.cases.push_back(make_io_case("io_warp_open_latency", "warp_open_latency", "ms",
-                                            "lower_is_better", kWarpOpenSlaMs, 0.0, open_samples,
-                                            window.finish()));
+                                            "lower_is_better", kWarpOpenSlaMs, open_pinned_mib,
+                                            open_samples, window.finish()));
     }
 
     const PinnedLoadOptions odirect_post_opts{
@@ -511,14 +509,17 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
     std::vector<double> pre_bw;
     std::vector<double> pread_bw;
     std::vector<double> speedups;
-    IoCaseTelemetry io_telemetry;
+    double io_pinned_mib = 0.0;
+    CaseTelemetry io_telemetry;
     {
-        IoSampleWindow window(ctx);
+        BenchSampleWindow window(ctx);
         for (int i = 0; i < options.warmup; ++i) {
             (void)run_load_iter(odirect_post_opts);
             (void)run_load_iter(odirect_pre_opts);
             (void)run_load_iter(pread_post_opts);
         }
+
+        PinnedHostMemory::global().reset_peak();
 
         const auto iters = static_cast<size_t>(options.iters);
         post_bw.reserve(iters);
@@ -551,23 +552,100 @@ BenchResult run_io_bench(const IoBenchOptions& options) {
             pread_bw.push_back(pread_sample);
             speedups.push_back(post_sample / pre_sample);
         }
+        io_pinned_mib =
+            static_cast<double>(PinnedHostMemory::global().peak_pinned_bytes()) / kBytesPerMib;
         io_telemetry = window.finish();
         advise_ranges_dontneed();
     }
 
     result.cases.push_back(make_io_case("io_odirect_post_register_bw", "odirect_post_register_bw",
-                                        "GB/s", "higher_is_better", std::nullopt, pinned_mib,
+                                        "GB/s", "higher_is_better", std::nullopt, io_pinned_mib,
                                         post_bw, io_telemetry));
     result.cases.push_back(make_io_case("io_odirect_pre_register_bw", "odirect_pre_register_bw",
-                                        "GB/s", "higher_is_better", std::nullopt, pinned_mib,
+                                        "GB/s", "higher_is_better", std::nullopt, io_pinned_mib,
                                         pre_bw, io_telemetry));
     result.cases.push_back(make_io_case("io_pread_post_register_bw", "pread_post_register_bw",
-                                        "GB/s", "higher_is_better", std::nullopt, pinned_mib,
+                                        "GB/s", "higher_is_better", std::nullopt, io_pinned_mib,
                                         pread_bw, io_telemetry));
     result.cases.push_back(make_io_case("io_post_vs_pre_register_speedup",
                                         "post_vs_pre_register_speedup", "x", "higher_is_better",
-                                        std::nullopt, pinned_mib, speedups, io_telemetry));
+                                        std::nullopt, io_pinned_mib, speedups, io_telemetry));
 
+    finalize_result_telemetry(result);
+    return result;
+}
+
+BenchResult run_prober_bench(const ProberBenchOptions& options) {
+    if (options.device_index < 0) {
+        throw std::invalid_argument("device_index must be >= 0");
+    }
+    if (options.warmup < kMinWarmupIters) {
+        throw std::invalid_argument("warmup must be >= 1");
+    }
+    if (options.iters < kMinL1Iters) {
+        throw std::invalid_argument("L1 benchmarks require iters >= 30");
+    }
+
+    GpuBenchContext ctx(options.device_index);
+    PinnedHostMemory::global().reset_peak();
+    BenchSampleWindow window(ctx);
+
+    const wi_prober_options_t probe_opts{
+        static_cast<uint32_t>(sizeof(wi_prober_options_t)),
+        static_cast<int32_t>(options.device_index),
+        0ULL,
+        WI_PROBER_FLAG_NONE,
+        0U,
+    };
+    wi_prober_result_t probe_res{};
+
+    for (int i = 0; i < options.warmup; ++i) {
+        probe_res.struct_size = static_cast<uint32_t>(sizeof(wi_prober_result_t));
+        const wi_status_t status = wi_prober_run(&probe_opts, &probe_res);
+        if (status != WI_OK) {
+            throw std::runtime_error(std::string("wi_prober_run warmup failed: ") +
+                                     std::string(wi_status_name(status)));
+        }
+    }
+
+    PinnedHostMemory::global().reset_peak();
+
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(options.iters));
+    for (int i = 0; i < options.iters; ++i) {
+        probe_res.struct_size = static_cast<uint32_t>(sizeof(wi_prober_result_t));
+        const auto t0 = std::chrono::steady_clock::now();
+        const wi_status_t status = wi_prober_run(&probe_opts, &probe_res);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (status != WI_OK) {
+            throw std::runtime_error(std::string("wi_prober_run failed: ") +
+                                     std::string(wi_status_name(status)));
+        }
+        samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        if (i == 0 || (i + 1) == options.iters) {
+            window.sample_peak();
+        }
+    }
+
+    const CaseTelemetry telemetry = window.finish();
+
+    BenchCase bench_case;
+    bench_case.id = "prober_run_latency";
+    bench_case.level = "L1";
+    bench_case.suite = "prober";
+    bench_case.metric = "prober_run_latency";
+    bench_case.unit = "ms";
+    bench_case.direction = "lower_is_better";
+    bench_case.stats = compute_stats(samples);
+    bench_case.vram_peak_mib = telemetry.vram_peak_mib;
+    bench_case.pinned_ram_peak_mib =
+        static_cast<double>(PinnedHostMemory::global().peak_pinned_bytes()) / kBytesPerMib;
+    bench_case.rss_peak_mib = telemetry.rss_peak_mib;
+    bench_case.sla_limit = kProberSlaLimitMs;
+    bench_case.telemetry = telemetry.telemetry;
+
+    BenchResult result = ctx.make_result();
+    result.cases.push_back(std::move(bench_case));
     finalize_result_telemetry(result);
     return result;
 }

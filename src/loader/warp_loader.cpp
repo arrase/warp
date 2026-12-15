@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -18,7 +17,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <sys/mman.h>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -818,127 +816,23 @@ void dispatch_vram_stream_workers(VramStreamSharedState& shared, size_t active_w
 
 // ---- PinnedWarpArena ----
 
-PinnedWarpArena::~PinnedWarpArena() {
-    reset();
-}
-
-PinnedWarpArena::PinnedWarpArena(PinnedWarpArena&& other) noexcept
-    : ptr_(other.ptr_), logical_size_(other.logical_size_), mapped_size_(other.mapped_size_),
-      device_ptr_(other.device_ptr_), registered_(other.registered_),
-      read_stats_(other.read_stats_) {
-    other.ptr_ = nullptr;
-    other.logical_size_ = 0;
-    other.mapped_size_ = 0;
-    other.device_ptr_ = nullptr;
-    other.registered_ = false;
-    other.read_stats_ = WarpReadStats{};
-}
-
-PinnedWarpArena& PinnedWarpArena::operator=(PinnedWarpArena&& other) noexcept {
-    if (this != &other) {
-        reset();
-        ptr_ = other.ptr_;
-        logical_size_ = other.logical_size_;
-        mapped_size_ = other.mapped_size_;
-        device_ptr_ = other.device_ptr_;
-        registered_ = other.registered_;
-        read_stats_ = other.read_stats_;
-        other.ptr_ = nullptr;
-        other.logical_size_ = 0;
-        other.mapped_size_ = 0;
-        other.device_ptr_ = nullptr;
-        other.registered_ = false;
-        other.read_stats_ = WarpReadStats{};
-    }
-    return *this;
-}
-
-void PinnedWarpArena::reset() noexcept {
-    if (registered_ && ptr_ != nullptr) {
-        (void)cudaHostUnregister(ptr_);
-    }
-    if (ptr_ != nullptr) {
-        (void)::munmap(ptr_, mapped_size_);
-    }
-    ptr_ = nullptr;
-    logical_size_ = 0;
-    mapped_size_ = 0;
-    device_ptr_ = nullptr;
-    registered_ = false;
-    read_stats_ = WarpReadStats{};
-}
-
 Result<PinnedWarpArena> PinnedWarpArena::allocate_unregistered(size_t logical_size) {
-    if (logical_size == 0U) {
-        return Result<PinnedWarpArena>::failure("PinnedWarpArena logical_size must be > 0");
+    return allocate_unregistered(logical_size, PinnedHostMemory::global());
+}
+
+Result<PinnedWarpArena> PinnedWarpArena::allocate_unregistered(size_t logical_size,
+                                                               PinnedHostMemory& manager) {
+    auto reserved = manager.reserve_unregistered(logical_size);
+    if (!reserved.ok()) {
+        return Result<PinnedWarpArena>::failure(std::move(reserved.error));
     }
-    if (logical_size > std::numeric_limits<size_t>::max() - kWarpAlign2M - kWarpAlign4K) {
-        return Result<PinnedWarpArena>::failure("PinnedWarpArena logical_size overflow");
-    }
-
-    const auto mapped_size = static_cast<size_t>(round_up_u64(logical_size, kWarpAlign4K));
-    const size_t reserve_size = mapped_size + kWarpAlign2M;
-
-    void* const raw =
-        ::mmap(nullptr, reserve_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED) {
-        return Result<PinnedWarpArena>::failure(std::string("mmap failed for PinnedWarpArena: ") +
-                                                std::strerror(errno));
-    }
-
-    const auto base_addr = reinterpret_cast<uintptr_t>(raw);
-    const auto aligned_addr = static_cast<uintptr_t>(round_up_u64(base_addr, kWarpAlign2M));
-    const auto prefix = static_cast<size_t>(aligned_addr - base_addr);
-    const size_t suffix = reserve_size - prefix - mapped_size;
-
-    auto* const base_bytes = static_cast<std::byte*>(raw);
-    std::byte* const aligned_ptr = base_bytes + prefix;
-
-    if (prefix > 0U) {
-        (void)::munmap(base_bytes, prefix);
-    }
-    if (suffix > 0U) {
-        (void)::munmap(aligned_ptr + mapped_size, suffix);
-    }
-
     PinnedWarpArena arena;
-    arena.ptr_ = aligned_ptr;
-    arena.logical_size_ = logical_size;
-    arena.mapped_size_ = mapped_size;
+    arena.pinned_ = std::move(*reserved.block);
     return Result<PinnedWarpArena>::success(std::move(arena));
 }
 
 Result<bool> PinnedWarpArena::register_with_cuda(HostRegisterMode mode) {
-    if (ptr_ == nullptr || mapped_size_ == 0U) {
-        return Result<bool>::failure("cannot register empty PinnedWarpArena with CUDA");
-    }
-    if (registered_) {
-        return Result<bool>::failure("PinnedWarpArena is already registered with CUDA");
-    }
-
-    unsigned int flags = cudaHostRegisterPortable;
-    if (mode == HostRegisterMode::PortableMapped) {
-        flags |= cudaHostRegisterMapped;
-    }
-
-    const cudaError_t reg_err = cudaHostRegister(ptr_, mapped_size_, flags);
-    if (reg_err != cudaSuccess) {
-        return Result<bool>::failure(cuda_error_msg("cudaHostRegister failed", reg_err));
-    }
-
-    if (mode == HostRegisterMode::PortableMapped) {
-        void* dev_ptr = nullptr;
-        const cudaError_t dev_err = cudaHostGetDevicePointer(&dev_ptr, ptr_, 0U);
-        if (dev_err != cudaSuccess) {
-            (void)cudaHostUnregister(ptr_);
-            return Result<bool>::failure(
-                cuda_error_msg("cudaHostGetDevicePointer failed", dev_err));
-        }
-        device_ptr_ = dev_ptr;
-    }
-
-    registered_ = true;
-    return Result<bool>::success(true);
+    return pinned_.pin_with_cuda(mode);
 }
 
 // ---- PinnedWarpLoader ----
