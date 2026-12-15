@@ -9,6 +9,7 @@ benchmarks/
 ├── README.md
 ├── baselines/<gpu_slug>/      # Code-dependent non-regression gates
 │   ├── l1_prober.json         # warp-bench --level l1 --suite prober
+│   ├── l1_vmm.json            # warp-bench --level l1 --suite vmm
 │   └── l1_io.json             # warp-bench --level l1 --suite io --file <model.warp>
 └── reference/<gpu_slug>/      # Code-independent hardware/driver references
     └── l1_gemm_ref.json       # warp-bench --level l1 --suite gemm_ref --file <model.warp>
@@ -16,7 +17,7 @@ benchmarks/
 
 ### `baselines/<gpu_slug>/` (Code-Dependent Gates)
 
-Stores results for suites whose performance depends directly on WarpInfer code (`l1_prober`, `l1_io`, and future L1/L2/L3 kernel and engine suites).
+Stores results for suites whose performance depends directly on WarpInfer code (`l1_prober`, `l1_vmm`, `l1_io`, and future L1/L2/L3 kernel and engine suites).
 
 - Always re-run during verification and compared with `tools/bench/bench_diff.py --strict`.
 - Regression gating is noise-aware: a case fails only when its regression exceeds both the base threshold (3% for L1, 5% for L2/L3) and the combined relative IQR noise floor `(base.iqr + cur.iqr) / (2 * base_stat)`.
@@ -44,7 +45,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build
 uv run --project tools/bench tools/bench/bench_suite.py check --warp-file .warpinfer_golden/gemma4:12b-it-qat.warp
 ```
 
-Omit `--warp-file` to run only `l1_prober`.
+Omit `--warp-file` to run only the model-independent suites (`l1_prober` and `l1_vmm`).
 
 ### Regenerate Baselines and Stale References
 
@@ -56,6 +57,7 @@ uv run --project tools/bench tools/bench/bench_suite.py update --warp-file .warp
 
 ```bash
 ./build/warp-bench --level l1 --suite prober --output /tmp/l1_prober.json
+./build/warp-bench --level l1 --suite vmm --output /tmp/l1_vmm.json
 ./build/warp-bench --level l1 --suite io --file .warpinfer_golden/gemma4:12b-it-qat.warp --output /tmp/l1_io.json
 ./build/warp-bench --level l1 --suite gemm_ref --file .warpinfer_golden/gemma4:12b-it-qat.warp --output /tmp/l1_gemm_ref.json
 
@@ -73,6 +75,7 @@ uv run --project tools/bench tools/bench/bench_suite.py update --warp-file .warp
 Recorded on NVIDIA GeForce RTX 5060 Ti 16 GB (36 SMs, 448 GB/s GDDR7 theoretical, PCIe Gen4 x8), Intel Core i5-13400F (6P+4E, 20 MiB L3, 9 workers, DDR4-3200), NVMe MSI M460 (3.55 GB/s raw `O_DIRECT`), CUDA 13.1, Driver `595.112.07`, Linux 7.0 (`throttled == false`, `Release`):
 
 - **`l1_prober.json`:** `prober_run_latency` `p50 = 30.81 ms` (`p95 = 31.58 ms`, SLA `< 150 ms`); read-only `gddr7_bw_gbs = 418.8 GB/s` (`93.5%` of theoretical; `422.8 GB/s` / `94.4%` in `l1_io.json` and `l1_gemm_ref.json`); sustained `sm_clock_mhz = 2820 MHz` (with `warp-probe --json` also reporting `sm_clock_rated_mhz = 2602 MHz` and `nvml_max_sm_clock_mhz = 3090 MHz`); measured Tensor Core ceilings `bf16 = 51.8 TFLOPS`, `int8 = 207.1 TOPS`, `fp8 = 207.1 TFLOPS`, `nvfp4 = 414.2 TFLOPS`; `ddr_bw_gbs = 46.98 GB/s`; `pcie_h2d_gbs = 12.90 GB/s`; `pcie_d2h_gbs = 14.18 GB/s`.
+- **`l1_vmm.json` (`2 MiB` VMM ioctl latency on pinned P-core, `unit = "us"`, `sla_limit = null`):** `vmm_unmap_2m` `p50 = 9.84 µs` (`p95 = 10.10 µs`); `vmm_map_set_access_2m` `p50 = 14.52 µs` (`p95 = 14.97 µs`); `vmm_remap_2m` (full quiesced `Unmap -> Map -> SetAccess` transition over TLB-warm LIFO) `p50 = 23.17 µs` (`p95 = 32.35 µs`).
 - **`l1_io.json` (`512 MiB` slice of `gemma4:12b-it-qat.warp`, overlapped `32 MiB` `pin_range`):** `io_warp_open_latency` `p50 = 0.026 ms` (`p95 = 0.026 ms`, SLA `< 0.1 ms`); `io_odirect_post_register_bw` `p50 = 3.44 GB/s` (`97%` of NVMe ceiling); `io_odirect_pre_register_bw` `p50 = 2.30 GB/s`; `io_pread_post_register_bw` `p50 = 3.21 GB/s` (`p95 = 3.46 GB/s`); `io_post_vs_pre_register_speedup` `p50 = 1.49×`; `io_vram_stream_bw` `p50 = 3.34 GB/s`.
 - **`l1_gemm_ref.json` (`gemma4:12b-it-qat`, 7 unique shapes × 9 `M` values × 4 precisions = 252 cases, 16-candidate autotune, `L2Flush` active):**
   - `BF16`: `[30720, 3840]` `M=1` `0.582 ms` (`96.0% MBU`), `M=4096` `19.21 ms` (`97.0% MFU`, `50.31 TFLOPS`; peak `50.72 TFLOPS` / `97.7% MFU` at `[3840, 15360]`); `lm_head [262144, 3840]` `M=1` `4.771 ms` (`99.8% MBU`).

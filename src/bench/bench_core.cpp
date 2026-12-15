@@ -311,14 +311,14 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
         }
         return {};
     }
-    if (options.suite == "prober") {
+    if (options.suite == "prober" || options.suite == "vmm") {
         if (!options.file_path.empty()) {
-            return "--file is not accepted for --level l1 --suite prober";
+            return std::format("--file is not accepted for --level l1 --suite {}", options.suite);
         }
         return {};
     }
     return std::format(
-        "unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', or 'gemm_ref')",
+        "unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', 'gemm_ref', or 'vmm')",
         options.suite);
 }
 
@@ -333,8 +333,8 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
         return {};
     }
     if (!has_suite_flags) {
-        return "missing mode flag; pass --self-test or --level l1 --suite <io|prober|gemm_ref> "
-               "(see --help)";
+        return "missing mode flag; pass --self-test or --level l1 --suite "
+               "<io|prober|gemm_ref|vmm> (see --help)";
     }
     if (options.level.empty() || options.suite.empty()) {
         return "--level and --suite must both be specified";
@@ -471,12 +471,14 @@ std::string_view bench_cli_usage() noexcept {
            "             [--iters <N>]\n"
            "  warp-bench --level l1 --suite gemm_ref --file <path.warp> [--device <id>]\n"
            "             [--output <path>] [--warmup <N>] [--iters <N>]\n"
+           "  warp-bench --level l1 --suite vmm [--device <id>] [--output <path>] [--warmup <N>]\n"
+           "             [--iters <N>]\n"
            "\n"
            "Options:\n"
            "  --self-test        Run trivial CUDA self-test benchmark and emit "
            "bench_result.v1.json\n"
            "  --level <level>    Benchmark level (supported: l1)\n"
-           "  --suite <suite>    Benchmark suite (supported for l1: io, prober, gemm_ref)\n"
+           "  --suite <suite>    Benchmark suite (supported for l1: io, prober, gemm_ref, vmm)\n"
            "  --file <path>      Input .warp file path (required for l1 suites: io, gemm_ref)\n"
            "  --device <id>      CUDA device index (default: 0)\n"
            "  --io-mib <N>       Slice size in MiB for L1 io suite (default: 512; 0 = full "

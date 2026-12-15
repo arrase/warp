@@ -21,6 +21,7 @@ from bench_diff import is_schema_v1, load_json
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
 GEMM_REF_FILENAME = "l1_gemm_ref.json"
+MODEL_INDEPENDENT_SUITES = ("prober", "vmm")
 
 WARP_MAGIC = b"WARPINFR"
 WARP_VERSION = 1
@@ -255,7 +256,10 @@ def run_check(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) -> 
 
     with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
         tmp_dir = Path(tmp_name)
-        all_passed = _check_baseline_suite(build_dir, baselines_dir, tmp_dir, "prober", None)
+        all_passed = True
+        for suite in MODEL_INDEPENDENT_SUITES:
+            suite_ok = _check_baseline_suite(build_dir, baselines_dir, tmp_dir, suite, None)
+            all_passed = all_passed and suite_ok
 
         if warp_file is not None:
             io_ok = _check_baseline_suite(build_dir, baselines_dir, tmp_dir, "io", warp_file)
@@ -316,11 +320,12 @@ def run_update(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) ->
         tmp_dir = Path(tmp_name)
         staged: list[tuple[Path, Path]] = []
 
-        prober_dst = baselines_dir / "l1_prober.json"
-        prober_tmp = _run_for_update(build_dir, tmp_dir, "prober", prober_dst, None)
-        if prober_tmp is None:
-            return 1
-        staged.append((prober_tmp, prober_dst))
+        for suite in MODEL_INDEPENDENT_SUITES:
+            dst = baselines_dir / f"l1_{suite}.json"
+            tmp_out = _run_for_update(build_dir, tmp_dir, suite, dst, None)
+            if tmp_out is None:
+                return 1
+            staged.append((tmp_out, dst))
 
         if warp_file is not None:
             io_dst = baselines_dir / "l1_io.json"
