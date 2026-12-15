@@ -879,6 +879,19 @@ struct PostReadPipelineState {
         queue_cv.notify_one();
     }
 
+    void record_fatal(const char* msg, bool notify_queue) noexcept {
+        fatal_err.store(msg);
+        try {
+            std::scoped_lock lock(queue_mu);
+            failed.store(true);
+        } catch (...) {
+            failed.store(true);
+        }
+        if (notify_queue) {
+            queue_cv.notify_one();
+        }
+    }
+
     void signal_readers_done() {
         {
             std::scoped_lock lock(queue_mu);
@@ -951,13 +964,9 @@ void run_post_read_reader(PostReadPipelineState& state) noexcept {
             state.any_fallback.store(true);
         }
     } catch (const std::bad_alloc&) {
-        state.fatal_err.store("post-read worker out of memory");
-        state.failed.store(true);
-        state.queue_cv.notify_one();
+        state.record_fatal("post-read worker out of memory", true);
     } catch (const std::exception&) {
-        state.fatal_err.store("post-read worker threw unexpected exception");
-        state.failed.store(true);
-        state.queue_cv.notify_one();
+        state.record_fatal("post-read worker threw unexpected exception", true);
     }
 }
 
@@ -993,11 +1002,9 @@ void run_post_read_registrar(PostReadPipelineState& state) noexcept {
             }
         }
     } catch (const std::bad_alloc&) {
-        state.fatal_err.store("registrar worker out of memory");
-        state.failed.store(true);
+        state.record_fatal("registrar worker out of memory", false);
     } catch (const std::exception&) {
-        state.fatal_err.store("registrar worker threw unexpected exception");
-        state.failed.store(true);
+        state.record_fatal("registrar worker threw unexpected exception", false);
     }
 }
 

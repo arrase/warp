@@ -750,3 +750,37 @@ def test_noise_aware_gate_leaves_sla_and_vram_unchanged() -> None:
     assert len(violations) == 2
     assert any("SLA violated" in v for v in violations)
     assert any("vram_peak_mib regression" in v for v in violations)
+
+
+@pytest.mark.parametrize(("field", "bad_val"), [("iqr", -0.1), ("vram_peak_mib", -1.0)])
+def test_negative_iqr_or_vram_fails_structurally(field: str, bad_val: float) -> None:
+    base = make_result([make_case()])
+    cur_case = make_case()
+    cur_case[field] = bad_val
+    cur = make_result([cur_case])
+
+    _, violations = compare_runs(base, cur)
+
+    assert any(f"'{field}' must be >= 0" in v for v in violations)
+
+
+def test_overflowing_noise_and_infinite_regression_cannot_waive_failure() -> None:
+    base = make_result([make_case(level="L1", unit="ms", direction="lower_is_better", p50=1e-309, iqr=1e308)])
+    cur = make_result([make_case(level="L1", unit="ms", direction="lower_is_better", p50=1.0, iqr=1e308)])
+
+    report, violations = compare_runs(base, cur)
+
+    assert len(violations) == 1
+    assert "performance regression" in violations[0]
+    assert "-inf% (p50)" in report
+
+
+@pytest.mark.parametrize("cur_p50", [0.0, -5.0])
+def test_total_throughput_collapse_cannot_be_waived_by_noise(cur_p50: float) -> None:
+    base = make_result([make_case(level="L1", direction="higher_is_better", p50=100.0, iqr=1.0)])
+    cur = make_result([make_case(level="L1", direction="higher_is_better", p50=cur_p50, iqr=250.0)])
+
+    _, violations = compare_runs(base, cur)
+
+    assert len(violations) == 1
+    assert "performance regression" in violations[0]

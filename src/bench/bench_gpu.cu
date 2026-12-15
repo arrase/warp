@@ -42,7 +42,11 @@ constexpr auto kOpenWarmupMinDuration = std::chrono::milliseconds(100);
 class ScopedCpuPin {
   public:
     explicit ScopedCpuPin(const wi_prober_result_t& probe) noexcept {
-        if (probe.cpu_p_cores == 0U || probe.cpu_worker_count == 0U) {
+        // worker_cpu_ids[0] is only a P-core when >=2 P-cores exist (1 reserved + >=1 worker)
+        // or in a homogeneous 1-P-core-only cpuset; 1 P-core + >=1 E-core puts an E-core first.
+        const bool first_worker_is_p_core =
+            (probe.cpu_p_cores >= 2U) || (probe.cpu_p_cores == 1U && probe.cpu_e_cores == 0U);
+        if (!first_worker_is_p_core || probe.cpu_worker_count == 0U) {
             return;
         }
         const uint32_t cpu_id = probe.worker_cpu_ids[0];

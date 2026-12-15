@@ -482,6 +482,8 @@ TEST(BenchCliTest, RejectsInvalidL1IoSuiteCombinations) {
         {"--self-test", "--level", "l1"},
         {"--self-test", "--suite", "io"},
         {"--self-test", "--file", "/tmp/a.warp"},
+        {"--self-test", "--io-mib", "64"},
+        {"--self-test", "--threads", "2"},
         {"--self-test", "--level", "l1", "--suite", "io", "--file", "/tmp/a.warp"},
         {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--io-mib", "-1"},
         {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--io-mib", "abc"},
@@ -556,6 +558,8 @@ TEST(BenchCliTest, RejectsInvalidProberSuiteAndDeviceFlags) {
         {"--device", "0"},
         {"--level", "l1", "--suite", "prober", "--warmup", "0"},
         {"--level", "l1", "--suite", "prober", "--iters", "29"},
+        {"--level", "l1", "--suite", "prober", "--io-mib", "64"},
+        {"--level", "l1", "--suite", "prober", "--threads", "2"},
     };
 
     for (const auto& args : invalid_cases) {
@@ -597,6 +601,16 @@ TEST(BenchCliTest, ParsesL1GemmRefSuiteAndRejectsMissingFile) {
 
     const std::vector<std::string_view> missing_file{"--level", "l1", "--suite", "gemm_ref"};
     EXPECT_FALSE(parse_bench_cli_args(missing_file).ok());
+
+    const std::vector<std::string_view> gemm_ref_io_mib{
+        "--level", "l1", "--suite", "gemm_ref", "--file", "/tmp/model.warp", "--io-mib", "64",
+    };
+    EXPECT_FALSE(parse_bench_cli_args(gemm_ref_io_mib).ok());
+
+    const std::vector<std::string_view> gemm_ref_threads{
+        "--level", "l1", "--suite", "gemm_ref", "--file", "/tmp/model.warp", "--threads", "2",
+    };
+    EXPECT_FALSE(parse_bench_cli_args(gemm_ref_threads).ok());
 }
 
 TEST(GemmRefCoreTest, ExtractsUniqueSorted2DShapesFromDenseAndEmbeddings) {
@@ -697,6 +711,20 @@ TEST(GemmRefCoreTest, ComputesExactBytesMbuAndMfuAcrossAllPrecisions) {
                                                               128ULL, 1ULL, 1.0, ProberRoofline{});
     EXPECT_FALSE(zero_roof.mbu_pct.has_value());
     EXPECT_FALSE(zero_roof.mfu_pct.has_value());
+
+    // Unaligned dimensions use ceiling division so block scales and packed nibbles are never
+    // undercounted.
+    const GemmRefMetrics unaligned_mxfp8 =
+        compute_gemm_ref_metrics(GemmRefPrecision::MXFP8, 3ULL, 17ULL, 1ULL, 1.0, roofline);
+    EXPECT_EQ(unaligned_mxfp8.weight_bytes, 51ULL);
+    EXPECT_EQ(unaligned_mxfp8.scale_bytes, 4ULL);
+    EXPECT_EQ(unaligned_mxfp8.activation_bytes, 17ULL);
+
+    const GemmRefMetrics unaligned_nvfp4 =
+        compute_gemm_ref_metrics(GemmRefPrecision::NVFP4, 3ULL, 17ULL, 1ULL, 1.0, roofline);
+    EXPECT_EQ(unaligned_nvfp4.weight_bytes, 26ULL);
+    EXPECT_EQ(unaligned_nvfp4.scale_bytes, 8ULL);
+    EXPECT_EQ(unaligned_nvfp4.activation_bytes, 9ULL);
 }
 
 class FakeCublasLtControl {
@@ -771,7 +799,7 @@ TEST(CublasLtSessionTest, HandlesMissingLibraryMissingSymbolsAndUnavailableCalls
         cublasLtMatrixLayout_t layout = nullptr;
         cublasLtMatmulPreference_t pref = nullptr;
         std::array<cublasLtMatmulHeuristicResult_t, 1> heuristics{};
-        int found = 0;
+        int found = 99;
         const float alpha = 1.0F;
         const float beta = 0.0F;
         const cublasOperation_t trans = CUBLAS_OP_N;
@@ -822,6 +850,7 @@ TEST(CublasLtSessionTest, HandlesMissingLibraryMissingSymbolsAndUnavailableCalls
                   CUBLAS_STATUS_NOT_INITIALIZED);
         EXPECT_EQ(session.matmul_algo_get_heuristic(heur_req, heuristics, found),
                   CUBLAS_STATUS_NOT_INITIALIZED);
+        EXPECT_EQ(found, 0);
         EXPECT_EQ(session.matmul(matmul_args), CUBLAS_STATUS_NOT_INITIALIZED);
     }
 
@@ -879,6 +908,12 @@ TEST(CublasLtSessionTest, ExercisesAllEntryPointsWithFakeLibrary) {
               CUBLAS_STATUS_SUCCESS);
     EXPECT_EQ(found, 1);
     EXPECT_EQ(heuristics[0].algo.data[0], 42ULL);
+
+    int empty_found = 7;
+    EXPECT_EQ(session.matmul_algo_get_heuristic(
+                  heur_req, std::span<cublasLtMatmulHeuristicResult_t>{}, empty_found),
+              CUBLAS_STATUS_INVALID_VALUE);
+    EXPECT_EQ(empty_found, 0);
 
     const float alpha = 1.0F;
     const float beta = 0.0F;

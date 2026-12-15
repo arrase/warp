@@ -347,5 +347,40 @@ TEST(PinnedStressGpuTest, PinRangeRejectsInvalidArgsAndCleansUpPartialRegistrati
     EXPECT_EQ(cudaGetLastError(), cudaSuccess);
 }
 
+TEST(PinnedStressGpuTest, PinRangeKeepsRegisteredRangesSortedWhenPinnedOutOfOrder) {
+    ASSERT_EQ(cudaFree(nullptr), cudaSuccess);
+
+    constexpr size_t kSlice2M = static_cast<size_t>(kHugePageAlign2M);
+    constexpr size_t kTail12K = 3U * static_cast<size_t>(kPageAlign4K);
+    constexpr size_t kMapped = (2U * kSlice2M) + kTail12K;
+
+    PinnedHostMemory manager((32ULL * kMiB) + pinned_driver_ram_overhead_bytes(32ULL * kMiB));
+    {
+        auto reserved = manager.reserve_unregistered(kMapped);
+        ASSERT_TRUE(reserved.ok()) << reserved.error;
+        PinnedHostMemory::CudaPinned pinned = std::move(*reserved.block);
+        for (size_t off = 0; off < pinned.mapped_size(); off += static_cast<size_t>(kPageAlign4K)) {
+            pinned.data()[off] = std::byte{0x55U};
+        }
+
+        // Pin tail, slice 0, then slice 1 out of address order.
+        ASSERT_TRUE(pinned.pin_range(2U * kSlice2M, kTail12K, HostRegisterMode::Portable).ok());
+        ASSERT_TRUE(pinned.pin_range(0U, kSlice2M, HostRegisterMode::Portable).ok());
+        ASSERT_TRUE(pinned.pin_range(kSlice2M, kSlice2M, HostRegisterMode::Portable).ok());
+        EXPECT_TRUE(pinned.is_registered());
+
+        const auto ranges = pinned.registered_ranges();
+        ASSERT_EQ(ranges.size(), 3U);
+        EXPECT_EQ(ranges[0].data(), pinned.data());
+        EXPECT_EQ(ranges[0].size(), kSlice2M);
+        EXPECT_EQ(ranges[1].data(), pinned.data() + kSlice2M);
+        EXPECT_EQ(ranges[1].size(), kSlice2M);
+        EXPECT_EQ(ranges[2].data(), pinned.data() + (2U * kSlice2M));
+        EXPECT_EQ(ranges[2].size(), kTail12K);
+    }
+    EXPECT_EQ(manager.active_pinned_bytes(), 0ULL);
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+}
+
 } // namespace
 } // namespace warpinfer

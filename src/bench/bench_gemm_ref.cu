@@ -182,7 +182,8 @@ cudaDataType_t ab_data_type(GemmRefPrecision precision) noexcept {
 }
 
 bool shape_supported_for_precision(GemmRefPrecision precision, GemmShape shape) noexcept {
-    if (shape.n == 0ULL || shape.k == 0ULL) {
+    const auto max_dim = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+    if (shape.n == 0ULL || shape.k == 0ULL || shape.n > max_dim || shape.k > max_dim) {
         return false;
     }
     if (precision == GemmRefPrecision::MXFP8 || precision == GemmRefPrecision::NVFP4) {
@@ -218,23 +219,24 @@ size_t scale_buffer_bytes(GemmRefPrecision precision, uint64_t rows, uint64_t k)
     return 0U;
 }
 
-void init_data_buffer(const ScopedDeviceMem& buf, GemmRefPrecision precision) {
+void init_data_buffer(const ScopedDeviceMem& buf, GemmRefPrecision precision, cudaStream_t stream) {
     const int fill = (precision == GemmRefPrecision::BF16) ? 0x3C : 0x22;
-    cuda_check(cudaMemset(buf.ptr, fill, buf.bytes), "cudaMemset(data)");
+    cuda_check(cudaMemsetAsync(buf.ptr, fill, buf.bytes, stream), "cudaMemsetAsync(data)");
 }
 
-void init_scale_buffer(const ScopedDeviceMem& buf, GemmRefPrecision precision) {
+void init_scale_buffer(const ScopedDeviceMem& buf, GemmRefPrecision precision,
+                       cudaStream_t stream) {
     if (buf.bytes == 0U) {
         return;
     }
     if (precision == GemmRefPrecision::FP8) {
-        const float one = 1.0f;
-        cuda_check(cudaMemcpy(buf.ptr, &one, sizeof(one), cudaMemcpyHostToDevice),
-                   "cudaMemcpy(fp8 scale)");
+        static constexpr float kOne = 1.0F;
+        cuda_check(cudaMemcpyAsync(buf.ptr, &kOne, sizeof(kOne), cudaMemcpyHostToDevice, stream),
+                   "cudaMemcpyAsync(fp8 scale)");
         return;
     }
     const int fill = (precision == GemmRefPrecision::NVFP4) ? 0x38 : 0x7F;
-    cuda_check(cudaMemset(buf.ptr, fill, buf.bytes), "cudaMemset(scale)");
+    cuda_check(cudaMemsetAsync(buf.ptr, fill, buf.bytes, stream), "cudaMemsetAsync(scale)");
 }
 
 void configure_matmul_desc(const CublasLtSession& lt, cublasLtMatmulDesc_t desc,
@@ -402,9 +404,10 @@ benchmark_gemm_case(const GemmExecEnv& env, GemmRefPrecision precision, GemmShap
     const ScopedDeviceMem act_buf(matrix_buffer_bytes(precision, m, shape.k));
     const ScopedDeviceMem out_buf(static_cast<size_t>(shape.n * m * 2ULL));
     const ScopedDeviceMem scale_b_buf(scale_buffer_bytes(precision, m, shape.k));
-    init_data_buffer(act_buf, precision);
-    cuda_check(cudaMemset(out_buf.ptr, 0, out_buf.bytes), "cudaMemset(output)");
-    init_scale_buffer(scale_b_buf, precision);
+    init_data_buffer(act_buf, precision, env.stream);
+    cuda_check(cudaMemsetAsync(out_buf.ptr, 0, out_buf.bytes, env.stream),
+               "cudaMemsetAsync(output)");
+    init_scale_buffer(scale_b_buf, precision, env.stream);
 
     const ScopedMatmulDesc op_desc(env.lt, CUBLAS_COMPUTE_32F, CUDA_R_32F);
     configure_matmul_desc(env.lt, op_desc.desc, precision, scale_a_buf.ptr, scale_b_buf.ptr);
@@ -503,9 +506,10 @@ BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options) {
     const std::span<const uint64_t> m_values = options.m_values.empty()
                                                    ? std::span<const uint64_t>(kDefaultMValues)
                                                    : std::span<const uint64_t>(options.m_values);
+    const auto max_m = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
     for (uint64_t m : m_values) {
-        if (m == 0ULL) {
-            throw std::invalid_argument("m_values entries must be > 0");
+        if (m == 0ULL || m > max_m) {
+            throw std::invalid_argument("m_values entries must be in [1, INT32_MAX]");
         }
     }
 
@@ -550,13 +554,15 @@ BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options) {
                      pref.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, kWorkspaceBytes),
                  "cublasLtMatmulPreferenceSetAttribute(MAX_WORKSPACE_BYTES)");
 
-    const ScopedDeviceMem workspace(kWorkspaceBytes);
-    cuda_check(cudaMemset(workspace.ptr, 0, workspace.bytes), "cudaMemset(workspace)");
-
-    L2Flush l2_flush(ctx.probe_res.l2_cache_bytes);
     const ScopedCudaStream stream;
     const ScopedCudaEvent start_event;
     const ScopedCudaEvent stop_event;
+
+    const ScopedDeviceMem workspace(kWorkspaceBytes);
+    cuda_check(cudaMemsetAsync(workspace.ptr, 0, workspace.bytes, stream.stream),
+               "cudaMemsetAsync(workspace)");
+
+    L2Flush l2_flush(ctx.probe_res.l2_cache_bytes);
 
     const GemmExecEnv env{
         .ctx = ctx,
@@ -581,8 +587,8 @@ BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options) {
             }
             const ScopedDeviceMem weight_buf(matrix_buffer_bytes(precision, shape.n, shape.k));
             const ScopedDeviceMem scale_a_buf(scale_buffer_bytes(precision, shape.n, shape.k));
-            init_data_buffer(weight_buf, precision);
-            init_scale_buffer(scale_a_buf, precision);
+            init_data_buffer(weight_buf, precision, stream.stream);
+            init_scale_buffer(scale_a_buf, precision, stream.stream);
 
             const ScopedMatrixLayout weight_layout(lt, ab_type, shape.k, shape.n,
                                                    static_cast<int64_t>(shape.k));

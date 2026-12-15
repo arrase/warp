@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
 #include <span>
@@ -266,8 +267,12 @@ cublasStatus_t
 CublasLtSession::matmul_algo_get_heuristic(const CublasLtHeuristicRequest& req,
                                            std::span<cublasLtMatmulHeuristicResult_t> results,
                                            int& return_algo_count) const noexcept {
+    return_algo_count = 0;
     if (!available()) {
         return CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    if (results.empty() || results.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return CUBLAS_STATUS_INVALID_VALUE;
     }
     return backend_->syms().matmul_algo_get_heuristic(
         req.handle, req.op_desc, req.a_desc, req.b_desc, req.c_desc, req.d_desc, req.pref,

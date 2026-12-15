@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -14,6 +15,9 @@ namespace warpinfer {
 L2Flush::L2Flush() noexcept = default;
 
 L2Flush::L2Flush(uint64_t l2_cache_bytes) {
+    if (l2_cache_bytes > std::numeric_limits<size_t>::max() / 2U) {
+        throw std::overflow_error("L2Flush size overflow");
+    }
     const uint64_t requested =
         (l2_cache_bytes == 0ULL) ? static_cast<uint64_t>(kMinFlushBytes) : (l2_cache_bytes * 2ULL);
     const size_t alloc_bytes = std::max(kMinFlushBytes, static_cast<size_t>(requested));
@@ -29,6 +33,13 @@ L2Flush::L2Flush(uint64_t l2_cache_bytes) {
         (void)cudaFree(ptr);
         throw std::runtime_error(std::string("L2Flush cudaMemset failed: ") +
                                  cudaGetErrorString(init_err));
+    }
+    // Complete default-stream initialization before callers flush on non-blocking streams.
+    const cudaError_t sync_err = cudaStreamSynchronize(nullptr);
+    if (sync_err != cudaSuccess) {
+        (void)cudaFree(ptr);
+        throw std::runtime_error(std::string("L2Flush cudaStreamSynchronize failed: ") +
+                                 cudaGetErrorString(sync_err));
     }
     buffer_ = ptr;
     bytes_ = alloc_bytes;

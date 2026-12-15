@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
 import shutil
 import struct
 import subprocess
@@ -14,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from bench_diff import load_json
+from bench_diff import is_schema_v1, load_json
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
@@ -22,7 +24,9 @@ GEMM_REF_FILENAME = "l1_gemm_ref.json"
 
 WARP_MAGIC = b"WARPINFR"
 WARP_VERSION = 1
+WARP_HEADER_SIZE = 65536
 WARP_MAX_SECTIONS = 511
+WARP_MAX_META_BYTES = 64 * 1024 * 1024
 WARP_FILE_HEADER_STRUCT = struct.Struct("<8sIIQIIQ32s56s")
 WARP_SECTION_ENTRY_STRUCT = struct.Struct("<48sQQQII32s16s")
 
@@ -42,7 +46,15 @@ def _find_meta_section_range(table_bytes: bytes) -> tuple[int, int] | None:
     return None
 
 
-def _read_meta_model_id(handle: BinaryIO, offset: int, size: int, warp_path: Path) -> str | None:
+def _read_meta_model_id(
+    handle: BinaryIO,
+    offset: int,
+    size: int,
+    actual_file_size: int,
+    warp_path: Path,
+) -> str | None:
+    if offset < WARP_HEADER_SIZE or size == 0 or size > WARP_MAX_META_BYTES or offset + size > actual_file_size:
+        raise ValueError(f"{warp_path}: meta section range [{offset}, {offset + size}) out of bounds")
     handle.seek(offset)
     meta_bytes = handle.read(size)
     if len(meta_bytes) != size:
@@ -56,13 +68,16 @@ def _read_meta_model_id(handle: BinaryIO, offset: int, size: int, warp_path: Pat
 
 def read_warp_model_id(warp_path: Path) -> str | None:
     with warp_path.open("rb") as handle:
+        actual_file_size = os.fstat(handle.fileno()).st_size
         header_bytes = handle.read(WARP_FILE_HEADER_STRUCT.size)
         if len(header_bytes) != WARP_FILE_HEADER_STRUCT.size:
             raise ValueError(f"{warp_path}: truncated .warp header")
 
-        magic, version, _, _, section_count, _, _, _, _ = WARP_FILE_HEADER_STRUCT.unpack(header_bytes)
-        if magic != WARP_MAGIC or version != WARP_VERSION or section_count > WARP_MAX_SECTIONS:
+        magic, version, _, _, section_count, _, file_size, _, _ = WARP_FILE_HEADER_STRUCT.unpack(header_bytes)
+        if magic != WARP_MAGIC or version != WARP_VERSION or not (1 <= section_count <= WARP_MAX_SECTIONS):
             raise ValueError(f"{warp_path}: invalid .warp v1 header")
+        if actual_file_size < WARP_HEADER_SIZE or file_size != actual_file_size:
+            raise ValueError(f"{warp_path}: invalid .warp file size ({actual_file_size} vs header {file_size})")
 
         table_size = section_count * WARP_SECTION_ENTRY_STRUCT.size
         table_bytes = handle.read(table_size)
@@ -72,11 +87,11 @@ def read_warp_model_id(warp_path: Path) -> str | None:
         meta_range = _find_meta_section_range(table_bytes)
         if meta_range is None:
             return None
-        return _read_meta_model_id(handle, meta_range[0], meta_range[1], warp_path)
+        return _read_meta_model_id(handle, meta_range[0], meta_range[1], actual_file_size, warp_path)
 
 
 def probe_environment(build_dir: Path) -> ProbeEnvironment:
-    probe_bin = build_dir / "warp-probe"
+    probe_bin = build_dir.resolve() / "warp-probe"
     # Invoking the local warp-probe binary with fixed non-shell arguments.
     proc = subprocess.run(  # noqa: S603
         [str(probe_bin), "--skip-benchmarks", "--json"],
@@ -113,8 +128,14 @@ def reference_matches(reference_path: Path, env: ProbeEnvironment, model_id: str
         doc = load_json(reference_path)
     except (OSError, ValueError):
         return False
+    cases = doc.get("cases")
     return (
-        doc.get("gpu_slug") == env.gpu_slug
+        is_schema_v1(doc)
+        and doc.get("build_type") == "Release"
+        and doc.get("throttled") is False
+        and isinstance(cases, list)
+        and bool(cases)
+        and doc.get("gpu_slug") == env.gpu_slug
         and doc.get("cuda_version") == env.cuda_version
         and doc.get("driver_version") == env.driver_version
         and doc.get("model_id") == model_id
@@ -128,7 +149,7 @@ def run_warp_bench(
     warp_file: Path | None = None,
 ) -> dict[str, Any]:
     cmd = [
-        str(build_dir / "warp-bench"),
+        str(build_dir.resolve() / "warp-bench"),
         "--level",
         "l1",
         "--suite",
@@ -162,6 +183,13 @@ def run_bench_diff(baseline_path: Path, current_path: Path) -> bool:
     return proc.returncode == 0
 
 
+def _format_update_hint(warp_file: Path | None) -> str:
+    base = "uv run --project tools/bench tools/bench/bench_suite.py update"
+    if warp_file is None:
+        return base
+    return f"{base} --warp-file {shlex.quote(str(warp_file))}"
+
+
 def _check_baseline_suite(
     build_dir: Path,
     baselines_dir: Path,
@@ -173,7 +201,7 @@ def _check_baseline_suite(
     baseline_path = baselines_dir / filename
     if not baseline_path.is_file():
         print(
-            f"error: missing baseline {baseline_path}; run 'uv run bench_suite.py update' first",
+            f"error: missing baseline {baseline_path}; run '{_format_update_hint(warp_file)}' first",
             file=sys.stderr,
         )
         return False
@@ -182,6 +210,42 @@ def _check_baseline_suite(
     print(f"[bench_suite] RUN l1_{suite}")
     run_warp_bench(build_dir, suite, current_path, warp_file)
     return run_bench_diff(baseline_path, current_path)
+
+
+def _check_reference_suite(
+    build_dir: Path,
+    reference_path: Path,
+    tmp_dir: Path,
+    env: ProbeEnvironment,
+    warp_file: Path,
+) -> None:
+    model_id = read_warp_model_id(warp_file)
+    if reference_matches(reference_path, env, model_id):
+        print(
+            f"[bench_suite] SKIP l1_gemm_ref: {reference_path} matches "
+            f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={model_id})"
+        )
+        return
+
+    print(
+        f"[bench_suite] RUN l1_gemm_ref: reference missing or environment/model changed "
+        f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={model_id})"
+    )
+    tmp_ref = tmp_dir / GEMM_REF_FILENAME
+    ref_doc = run_warp_bench(build_dir, "gemm_ref", tmp_ref, warp_file)
+    if ref_doc.get("throttled") is not False:
+        print(
+            f"[bench_suite] WARNING: l1_gemm_ref reported throttled={ref_doc.get('throttled')!r}; "
+            "cool GPU before updating reference",
+            file=sys.stderr,
+        )
+    if ref_doc.get("build_type") != "Release":
+        print(
+            f"[bench_suite] WARNING: l1_gemm_ref reported build_type={ref_doc.get('build_type')!r}; "
+            "use a Release build before updating reference",
+            file=sys.stderr,
+        )
+    print(f"[bench_suite] NOTE: run '{_format_update_hint(warp_file)}' and commit the updated {reference_path}")
 
 
 def run_check(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) -> int:
@@ -196,31 +260,22 @@ def run_check(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) -> 
         if warp_file is not None:
             io_ok = _check_baseline_suite(build_dir, baselines_dir, tmp_dir, "io", warp_file)
             all_passed = all_passed and io_ok
-
-            model_id = read_warp_model_id(warp_file)
-            if reference_matches(reference_path, env, model_id):
-                print(
-                    f"[bench_suite] SKIP l1_gemm_ref: {reference_path} matches "
-                    f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={model_id})"
-                )
-            else:
-                print(
-                    f"[bench_suite] RUN l1_gemm_ref: reference missing or environment/model changed "
-                    f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={model_id})"
-                )
-                tmp_ref = tmp_dir / GEMM_REF_FILENAME
-                ref_doc = run_warp_bench(build_dir, "gemm_ref", tmp_ref, warp_file)
-                if ref_doc.get("throttled"):
-                    print(
-                        "[bench_suite] WARNING: l1_gemm_ref run was throttled; cool GPU before updating reference",
-                        file=sys.stderr,
-                    )
-                print(
-                    f"[bench_suite] NOTE: run 'uv run bench_suite.py update --warp-file {warp_file}' "
-                    f"and commit the updated {reference_path}"
-                )
+            _check_reference_suite(build_dir, reference_path, tmp_dir, env, warp_file)
 
     return 0 if all_passed else 1
+
+
+def _validate_update_doc(suite: str, doc: dict[str, Any]) -> str | None:
+    if not is_schema_v1(doc):
+        return f"l1_{suite} did not emit a valid bench_result.v1.json document"
+    if doc.get("build_type") != "Release":
+        return f"l1_{suite} reported build_type={doc.get('build_type')!r} (Spec §8.3 requires build_type='Release')"
+    if doc.get("throttled") is not False:
+        return f"l1_{suite} reported throttled={doc.get('throttled')!r} (Spec §8.3 requires throttled=false)"
+    cases = doc.get("cases")
+    if not isinstance(cases, list) or not cases:
+        return f"l1_{suite} emitted no benchmark cases"
+    return None
 
 
 def _run_for_update(
@@ -233,14 +288,23 @@ def _run_for_update(
     tmp_out = tmp_dir / target_path.name
     print(f"[bench_suite] RUN l1_{suite}")
     doc = run_warp_bench(build_dir, suite, tmp_out, warp_file)
-    if doc.get("throttled") is not False:
-        print(
-            f"error: refusing to update benchmarks because l1_{suite} reported throttled={doc.get('throttled')!r} "
-            "(Spec §8.3 requires throttled=false)",
-            file=sys.stderr,
-        )
+    if (reason := _validate_update_doc(suite, doc)) is not None:
+        print(f"error: refusing to update benchmarks because {reason}", file=sys.stderr)
         return None
     return tmp_out
+
+
+def _atomic_write_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=dst.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as dst_handle, src.open("rb") as src_handle:
+            shutil.copyfileobj(src_handle, dst_handle)
+        tmp_path.replace(dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def run_update(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) -> int:
@@ -278,8 +342,7 @@ def run_update(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) ->
                 staged.append((ref_tmp, reference_path))
 
         for src, dst in staged:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, dst)
+            _atomic_write_file(src, dst)
             print(f"[bench_suite] WROTE {dst}")
 
     return 0
@@ -289,7 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run WarpInfer L1 benchmark suites with automatic reference caching.")
     subparsers = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (
-        ("check", "Run code-dependent suites against baselines and verify reference freshness."),
+        ("check", "Run code-dependent suites against baselines and check/smoke-run stale reference."),
         ("update", "Regenerate baselines and (when environment/model changed) reference JSONs."),
     ):
         sub = subparsers.add_parser(name, help=help_text)

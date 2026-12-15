@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <span>
 #include <string>
 #include <utility>
@@ -142,7 +143,9 @@ Result<bool> PinnedHostMemory::CudaPinned::pin_range(size_t offset, size_t bytes
         flags |= cudaHostRegisterMapped;
     }
 
-    registered_ranges_.reserve(registered_ranges_.size() + 1U);
+    if (registered_ranges_.size() == registered_ranges_.capacity()) {
+        registered_ranges_.reserve(std::max<size_t>(4U, registered_ranges_.capacity() * 2U));
+    }
 
     std::byte* const slice_ptr = block_.data() + offset;
     if (const cudaError_t reg_err = cudaHostRegister(slice_ptr, bytes, flags);
@@ -159,7 +162,10 @@ Result<bool> PinnedHostMemory::CudaPinned::pin_range(size_t offset, size_t bytes
         device_ptr_ = block_.data();
     }
 
-    registered_ranges_.emplace_back(slice_ptr, bytes);
+    const auto insert_pos = std::ranges::upper_bound(
+        registered_ranges_, slice_ptr, std::less<>{},
+        [](const std::span<std::byte> range) noexcept { return range.data(); });
+    registered_ranges_.insert(insert_pos, std::span<std::byte>(slice_ptr, bytes));
     registered_bytes_ += bytes;
     return Result<bool>::success(true);
 }

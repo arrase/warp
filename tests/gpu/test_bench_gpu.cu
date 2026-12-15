@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
@@ -593,6 +594,8 @@ TEST(BenchGpuTest, L2FlushAllocatesMovesAndFlushesCleanly) {
     EXPECT_FALSE(min_flush.valid());
     EXPECT_EQ(moved.flush(), cudaSuccess);
     EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    EXPECT_THROW((void)L2Flush(std::numeric_limits<uint64_t>::max()), std::overflow_error);
 }
 
 TEST(BenchGpuTest, GemmRefBenchRunsAllFourPrecisionsOnSyntheticWarp) {
@@ -668,6 +671,11 @@ TEST(BenchGpuTest, GemmRefBenchRejectsInvalidOptions) {
     EXPECT_THROW(
         (void)run_gemm_ref_bench(GemmRefBenchOptions{
             .file_path = "/tmp/missing.warp", .warmup = 1, .iters = 30, .m_values = {0ULL}}),
+        std::invalid_argument);
+    const uint64_t too_large_m = static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) + 1ULL;
+    EXPECT_THROW(
+        (void)run_gemm_ref_bench(GemmRefBenchOptions{
+            .file_path = "/tmp/missing.warp", .warmup = 1, .iters = 30, .m_values = {too_large_m}}),
         std::invalid_argument);
 }
 
