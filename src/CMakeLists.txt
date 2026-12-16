@@ -1,6 +1,8 @@
 add_subdirectory(platform)
 add_subdirectory(prober)
 add_subdirectory(vmm)
+add_subdirectory(cublaslt)
+add_subdirectory(kernels)
 add_subdirectory(format)
 add_subdirectory(loader)
 add_subdirectory(golden)

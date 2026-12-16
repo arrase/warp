@@ -1,0 +1,51 @@
+add_library(warp_kernels_host STATIC
+  rope_table.cpp
+  int4_calibration.cpp
+)
+target_include_directories(warp_kernels_host PUBLIC
+  "${CMAKE_SOURCE_DIR}/include"
+  "${CMAKE_SOURCE_DIR}/src/internal"
+)
+target_link_libraries(warp_kernels_host
+  PUBLIC warp_platform
+)
+
+add_library(warp_kernels_dense_int4 STATIC
+  rmsnorm.cu
+  residual_norm_scale.cu
+  geglu.cu
+  rope.cu
+  embed_softcap.cu
+  act_q8_g32.cu
+  act_mxfp8_g32.cu
+  w4a8_tma_gemm.cu
+  w4a8_fused_epilogues.cu
+  w4a16_decode_gemm.cu
+  int4_dispatch.cu
+)
+set_target_properties(warp_kernels_dense_int4 PROPERTIES
+  CUDA_ARCHITECTURES 120
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+target_compile_definitions(warp_kernels_dense_int4 PUBLIC
+  WARP_KERNELS_CUDA_API=1
+)
+target_include_directories(warp_kernels_dense_int4 SYSTEM PUBLIC
+  ${CUDAToolkit_INCLUDE_DIRS}
+)
+target_compile_options(warp_kernels_dense_int4 PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=--warn-on-spills>
+)
+target_link_libraries(warp_kernels_dense_int4
+  PUBLIC warp_kernels_host
+  PRIVATE warp_prober CUDA::cudart_static
+)
+
+add_custom_command(TARGET warp_kernels_dense_int4 POST_BUILD
+  COMMAND "${CMAKE_COMMAND}"
+    "-DTARGET_FILE=$<TARGET_FILE:warp_kernels_dense_int4>"
+    -P "${CMAKE_SOURCE_DIR}/cmake/check_kernel_stack.cmake"
+  COMMENT "Auditing warp_kernels_dense_int4 resource usage and sm_120 ABI"
+  VERBATIM
+)

@@ -3,10 +3,13 @@
 
 #include <dlfcn.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -119,7 +122,7 @@ TEST(ThrottleMaskTest, MatchesExactHardwareAndThermalSlowdownBitsOnly) {
 TEST(MeasureCpuTest, ExecutesWarmupAndMeasuredIterations) {
     int calls = 0;
     volatile uint64_t sink = 0;
-    const auto samples = measure_cpu_ms(3, 10, [&]() {
+    const auto samples = measure_cpu_ms(3, 10, [&] {
         ++calls;
         uint64_t acc = 0;
         for (int i = 0; i < 1000; ++i) {
@@ -381,7 +384,7 @@ TEST(JsonSchemaTest, FormatsEachCaseOnSingleCompactLineAndEmptyCasesInline) {
     EXPECT_TRUE(case_lines[0].starts_with("    {"));
     EXPECT_TRUE(case_lines[0].ends_with("},"));
     EXPECT_TRUE(case_lines[1].starts_with("    {"));
-    EXPECT_TRUE(case_lines[1].ends_with("}"));
+    EXPECT_TRUE(case_lines[1].ends_with('}'));
     EXPECT_EQ(nlohmann::json::parse(case_lines[0].substr(4U, case_lines[0].size() - 5U)),
               parsed.at("cases").at(0));
     EXPECT_EQ(nlohmann::json::parse(case_lines[1].substr(4U)), parsed.at("cases").at(1));
@@ -738,6 +741,7 @@ TEST(GemmRefCoreTest, ComputesExactBytesMbuAndMfuAcrossAllPrecisions) {
     EXPECT_EQ(gemm_ref_precision_name(GemmRefPrecision::FP8), "fp8");
     EXPECT_EQ(gemm_ref_precision_name(GemmRefPrecision::MXFP8), "mxfp8");
     EXPECT_EQ(gemm_ref_precision_name(GemmRefPrecision::NVFP4), "nvfp4");
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
     EXPECT_TRUE(gemm_ref_precision_name(static_cast<GemmRefPrecision>(99)).empty());
 
     const ProberRoofline roofline{
@@ -816,6 +820,260 @@ TEST(GemmRefCoreTest, ComputesExactBytesMbuAndMfuAcrossAllPrecisions) {
     EXPECT_EQ(unaligned_nvfp4.weight_bytes, 26ULL);
     EXPECT_EQ(unaligned_nvfp4.scale_bytes, 8ULL);
     EXPECT_EQ(unaligned_nvfp4.activation_bytes, 9ULL);
+}
+
+TEST(BenchCliTest, ParsesL1GemmInt4SuiteAndReferenceFlag) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("gemm_int4"), std::string_view::npos);
+    EXPECT_NE(usage.find("--reference"), std::string_view::npos);
+
+    const std::vector<std::string_view> minimal_args{
+        "--level", "L1", "--suite", "gemm_int4", "--file", "/tmp/model.warp",
+    };
+    const auto minimal = parse_bench_cli_args(minimal_args);
+    ASSERT_TRUE(minimal.ok());
+    EXPECT_EQ(minimal.options.level, "l1");
+    EXPECT_EQ(minimal.options.suite, "gemm_int4");
+    EXPECT_EQ(minimal.options.file_path, "/tmp/model.warp");
+    EXPECT_TRUE(minimal.options.reference_path.empty());
+
+    const std::vector<std::string_view> full_args{
+        "--level",     "l1",
+        "--suite",     "gemm_int4",
+        "--file",      "/tmp/model.warp",
+        "--reference", "/tmp/l1_gemm_ref.json",
+        "--device",    "1",
+        "--output",    "/tmp/int4.json",
+        "--warmup",    "2",
+        "--iters",     "35",
+    };
+    const auto full = parse_bench_cli_args(full_args);
+    ASSERT_TRUE(full.ok());
+    EXPECT_EQ(full.options.level, "l1");
+    EXPECT_EQ(full.options.suite, "gemm_int4");
+    EXPECT_EQ(full.options.file_path, "/tmp/model.warp");
+    EXPECT_EQ(full.options.reference_path, "/tmp/l1_gemm_ref.json");
+    EXPECT_EQ(full.options.device_index, 1);
+    EXPECT_EQ(full.options.output_path, "/tmp/int4.json");
+    EXPECT_EQ(full.options.warmup, 2);
+    EXPECT_EQ(full.options.iters, 35);
+}
+
+TEST(BenchCliTest, RejectsInvalidGemmInt4AndReferenceCombinations) {
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"--level", "l1", "--suite", "gemm_int4"},
+        {"--level", "l1", "--suite", "gemm_int4", "--file", ""},
+        {"--level", "l1", "--suite", "gemm_int4", "--file", "/tmp/a.warp", "--reference"},
+        {"--level", "l1", "--suite", "gemm_int4", "--file", "/tmp/a.warp", "--reference", ""},
+        {"--level", "l1", "--suite", "gemm_int4", "--file", "/tmp/a.warp", "--io-mib", "64"},
+        {"--level", "l1", "--suite", "gemm_int4", "--file", "/tmp/a.warp", "--threads", "2"},
+        {"--level", "l1", "--suite", "gemm_int4", "--file", "/tmp/a.warp", "--warmup", "0"},
+        {"--level", "l1", "--suite", "gemm_int4", "--file", "/tmp/a.warp", "--iters", "29"},
+        {
+            "--level",
+            "l1",
+            "--suite",
+            "gemm_ref",
+            "--file",
+            "/tmp/a.warp",
+            "--reference",
+            "/tmp/r",
+        },
+        {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--reference", "/tmp/r.json"},
+        {"--level", "l1", "--suite", "prober", "--reference", "/tmp/r.json"},
+        {"--level", "l1", "--suite", "vmm", "--reference", "/tmp/r.json"},
+        {"--self-test", "--reference", "/tmp/r.json"},
+    };
+
+    for (const auto& args : invalid_cases) {
+        const auto res = parse_bench_cli_args(args);
+        EXPECT_FALSE(res.ok());
+        EXPECT_FALSE(res.error.empty());
+    }
+}
+
+TEST(GemmInt4CoreTest, ExtractsUniqueSortedDenseInt4ShapesOnly) {
+    auto make_desc = [](std::string name, std::string section, WarpCodec codec,
+                        std::vector<uint64_t> shape) {
+        WarpTensorDesc d;
+        d.name = std::move(name);
+        d.section = std::move(section);
+        d.codec = codec;
+        d.shape = std::move(shape);
+        return d;
+    };
+
+    WarpTensorIndex index;
+    index.tensors = {
+        make_desc("norm.weight", "dense", WarpCodec::BF16, {3840ULL}),
+        make_desc("bf16.proj", "dense", WarpCodec::BF16, {4096ULL, 3840ULL}),
+        make_desc("gate_up.0", "dense", WarpCodec::INT4_SYM_G32, {30720ULL, 3840ULL}),
+        make_desc("qkv.0", "dense", WarpCodec::INT4_SYM_G32, {8192ULL, 3840ULL}),
+        make_desc("qkv.1", "dense", WarpCodec::INT4_SYM_G32, {8192ULL, 3840ULL}),
+        make_desc("o_proj.0", "dense", WarpCodec::INT4_SYM_G32, {3840ULL, 4096ULL}),
+        make_desc("embed", "embeddings", WarpCodec::INT4_SYM_G32, {262144ULL, 3840ULL}),
+        make_desc("expert.0", "experts", WarpCodec::INT4_SYM_G32, {4096ULL, 4096ULL}),
+        make_desc("zero.dim", "dense", WarpCodec::INT4_SYM_G32, {0ULL, 3840ULL}),
+        make_desc("cube.3d", "dense", WarpCodec::INT4_SYM_G32, {8ULL, 64ULL, 64ULL}),
+    };
+
+    const std::vector<GemmShape> expected{
+        GemmShape{.n = 3840ULL, .k = 4096ULL},
+        GemmShape{.n = 8192ULL, .k = 3840ULL},
+        GemmShape{.n = 30720ULL, .k = 3840ULL},
+    };
+    EXPECT_EQ(extract_int4_gemm_shapes(index), expected);
+}
+
+TEST(GemmInt4CoreTest, ExtractsLmHeadShapeWithPrecedence) {
+    auto make_desc = [](std::string name, std::string section, std::vector<uint64_t> shape) {
+        WarpTensorDesc d;
+        d.name = std::move(name);
+        d.section = std::move(section);
+        d.shape = std::move(shape);
+        return d;
+    };
+
+    // Empty / non-embedding dense tensors return nullopt.
+    WarpTensorIndex empty_index;
+    empty_index.tensors = {
+        make_desc("layers.0.qkv.weight", "dense", {8192ULL, 3840ULL}),
+        make_desc("experts.lm_head.weight", "experts", {128ULL, 64ULL}),
+        make_desc("bad.1d", "embeddings", {3840ULL}),
+        make_desc("bad.zero", "embeddings", {0ULL, 3840ULL}),
+    };
+    EXPECT_EQ(extract_lm_head_shape(empty_index), std::nullopt);
+
+    // Falls back to first 2D embeddings tensor when neither lm_head nor embed_tokens exists.
+    WarpTensorIndex fallback_index;
+    fallback_index.tensors = {
+        make_desc("vocab.table", "embeddings", {65536ULL, 2048ULL}),
+        make_desc("vocab.aux", "embeddings", {1024ULL, 2048ULL}),
+    };
+    EXPECT_EQ(extract_lm_head_shape(fallback_index), (GemmShape{.n = 65536ULL, .k = 2048ULL}));
+
+    // Prefers embed_tokens over earlier generic embeddings tensor.
+    WarpTensorIndex tied_index;
+    tied_index.tensors = {
+        make_desc("vocab.aux", "embeddings", {1024ULL, 3840ULL}),
+        make_desc("model.language_model.embed_tokens.weight", "embeddings", {262144ULL, 3840ULL}),
+    };
+    EXPECT_EQ(extract_lm_head_shape(tied_index), (GemmShape{.n = 262144ULL, .k = 3840ULL}));
+
+    // Explicit lm_head in dense or embeddings overrides embed_tokens.
+    WarpTensorIndex untied_index = tied_index;
+    untied_index.tensors.push_back(
+        make_desc("model.lm_head.weight", "dense", {262144ULL, 4096ULL}));
+    EXPECT_EQ(extract_lm_head_shape(untied_index), (GemmShape{.n = 262144ULL, .k = 4096ULL}));
+}
+
+TEST(GemmInt4CoreTest, ComputesExactInt4MetricsForW4A16AndW4A8Regimes) {
+    const ProberRoofline roofline{
+        .gddr7_bw_gbs = 422.8,
+        .bf16_tflops = 51.8,
+        .int8_tops = 207.1,
+    };
+
+    // Decode W4A16 (M=1): MFU compares against bf16_tflops.
+    const GemmRefMetrics decode =
+        compute_int4_gemm_metrics(30720ULL, 3840ULL, 1ULL, false, 0.16, roofline);
+    EXPECT_EQ(decode.weight_bytes, 30720ULL * (3840ULL / 2ULL));
+    EXPECT_EQ(decode.scale_bytes, 30720ULL * (3840ULL / 32ULL) * 2ULL);
+    EXPECT_EQ(decode.activation_bytes, 1ULL * 3840ULL * 2ULL);
+    EXPECT_EQ(decode.output_bytes, 1ULL * 30720ULL * 2ULL);
+    EXPECT_EQ(decode.total_bytes, decode.weight_bytes + decode.scale_bytes +
+                                      decode.activation_bytes + decode.output_bytes);
+    EXPECT_DOUBLE_EQ(decode.flops, 2.0 * 1.0 * 30720.0 * 3840.0);
+    ASSERT_TRUE(decode.mbu_pct.has_value());
+    ASSERT_TRUE(decode.mfu_pct.has_value());
+    EXPECT_NEAR(*decode.mbu_pct,
+                (static_cast<double>(decode.total_bytes) / (0.16 * 1e6)) / 422.8 * 100.0, 1e-9);
+    EXPECT_NEAR(*decode.mfu_pct, (decode.flops / (0.16 * 1e9)) / 51.8 * 100.0, 1e-9);
+
+    // Prefill W4A8 (M=512): MFU compares against int8_tops.
+    const GemmRefMetrics prefill =
+        compute_int4_gemm_metrics(30720ULL, 3840ULL, 512ULL, true, 1.15, roofline);
+    EXPECT_EQ(prefill.weight_bytes, 30720ULL * (3840ULL / 2ULL));
+    EXPECT_EQ(prefill.scale_bytes, 30720ULL * (3840ULL / 32ULL) * 2ULL);
+    EXPECT_EQ(prefill.activation_bytes, 512ULL * 3840ULL * 2ULL);
+    EXPECT_EQ(prefill.output_bytes, 512ULL * 30720ULL * 2ULL);
+    ASSERT_TRUE(prefill.mbu_pct.has_value());
+    ASSERT_TRUE(prefill.mfu_pct.has_value());
+    EXPECT_NEAR(*prefill.mfu_pct, (prefill.flops / (1.15 * 1e9)) / 207.1 * 100.0, 1e-9);
+
+    // Non-positive/non-finite latency or zero roofline produces nullopt ratios.
+    const GemmRefMetrics zero_ms =
+        compute_int4_gemm_metrics(3840ULL, 4096ULL, 1ULL, false, 0.0, roofline);
+    EXPECT_FALSE(zero_ms.mbu_pct.has_value());
+    EXPECT_FALSE(zero_ms.mfu_pct.has_value());
+
+    const GemmRefMetrics nan_ms = compute_int4_gemm_metrics(
+        3840ULL, 4096ULL, 1ULL, true, std::numeric_limits<double>::quiet_NaN(), roofline);
+    EXPECT_FALSE(nan_ms.mbu_pct.has_value());
+    EXPECT_FALSE(nan_ms.mfu_pct.has_value());
+
+    const GemmRefMetrics zero_roof =
+        compute_int4_gemm_metrics(3840ULL, 4096ULL, 1ULL, true, 1.0, ProberRoofline{});
+    EXPECT_FALSE(zero_roof.mbu_pct.has_value());
+    EXPECT_FALSE(zero_roof.mfu_pct.has_value());
+}
+
+class ScopedTempFile {
+  public:
+    ScopedTempFile(std::string_view tag, std::string_view content)
+        : path_(std::filesystem::temp_directory_path() /
+                ("warp_test_bench_" + std::string(tag) + "_" + std::to_string(::getpid()) +
+                 ".json")) {
+        std::ofstream out(path_, std::ios::binary | std::ios::trunc);
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+
+    ~ScopedTempFile() noexcept {
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);
+    }
+
+    ScopedTempFile(const ScopedTempFile&) = delete;
+    ScopedTempFile& operator=(const ScopedTempFile&) = delete;
+    ScopedTempFile(ScopedTempFile&&) = delete;
+    ScopedTempFile& operator=(ScopedTempFile&&) = delete;
+
+    [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
+
+  private:
+    std::filesystem::path path_;
+};
+
+TEST(GemmInt4CoreTest, LoadsGemmRefP50MapAndRejectsMalformedInputs) {
+    const ScopedTempFile valid(
+        "ref_valid",
+        R"({"schema_version":1,"cases":[{"id":"gemm_ref_bf16_n3840_k4096_m1","p50":0.085},{"id":"gemm_ref_fp8_n30720_k3840_m512","p50":0.62}]})");
+    const auto loaded = load_gemm_ref_p50_map(valid.path().string());
+    ASSERT_EQ(loaded.size(), 2U);
+    EXPECT_DOUBLE_EQ(loaded.at("gemm_ref_bf16_n3840_k4096_m1"), 0.085);
+    EXPECT_DOUBLE_EQ(loaded.at("gemm_ref_fp8_n30720_k3840_m512"), 0.62);
+
+    EXPECT_THROW((void)load_gemm_ref_p50_map("/nonexistent/warp_l1_gemm_ref.json"),
+                 std::runtime_error);
+
+    const std::vector<std::pair<const char*, const char*>> invalid_payloads{
+        {"malformed", "{not json"},
+        {"non_object", "[]"},
+        {"bad_ver", R"({"schema_version":2,"cases":[]})"},
+        {"float_ver", R"({"schema_version":1.0,"cases":[]})"},
+        {"missing_cases", R"({"schema_version":1})"},
+        {"non_array_cases", R"({"schema_version":1,"cases":{}})"},
+        {"non_obj_case", R"({"schema_version":1,"cases":[123]})"},
+        {"empty_id", R"({"schema_version":1,"cases":[{"id":"","p50":1.0}]})"},
+        {"missing_p50", R"({"schema_version":1,"cases":[{"id":"a"}]})"},
+        {"zero_p50", R"({"schema_version":1,"cases":[{"id":"a","p50":0.0}]})"},
+        {"dup_id", R"({"schema_version":1,"cases":[{"id":"a","p50":1},{"id":"a","p50":2}]})"},
+    };
+    for (const auto& [tag, payload] : invalid_payloads) {
+        const ScopedTempFile bad(tag, payload);
+        EXPECT_THROW((void)load_gemm_ref_p50_map(bad.path().string()), std::runtime_error)
+            << "payload tag: " << tag;
+    }
 }
 
 class FakeCublasLtControl {

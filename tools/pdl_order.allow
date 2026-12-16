@@ -1,0 +1,29 @@
+# Warp PDL SASS order allowlist for tools/check_pdl_order.py.
+#
+# Format (one rule per non-empty line; '#' begins a comment):
+#   <kernel_family_regex> <comma-separated tokens>
+#
+# Kernel family is the demangled qualified kernel name without template arguments,
+# parameter types, return type, or "(anonymous namespace)::".
+#
+# Allowed tokens:
+#   no-acqbulk  Kernel intentionally omits ACQBULK (griddepcontrol.wait), e.g., a
+#               pure chain-entry producer with no predecessor.
+#   p+<N>       Audited pre-ACQBULK global load rooted at kernel parameter byte
+#               offset N relative to Blackwell c[0x0][0x380] (static weights or
+#               host-written metadata only; NEVER a producer-written activation).
+#   sym         Audited pre-ACQBULK load from a __device__ constant table.
+#   ?           Audited pre-ACQBULK load whose address cannot be statically traced.
+#
+# Example:
+#   warp::kernels::embed_gather_kernel no-acqbulk
+#   warp::kernels::window_gemm_kernel p+0,p+16
+
+# Static read-only weight/scale prefetch before pdl_wait() (ACQBULK) in the
+# W4A16 decode GEMM prologue:
+#   p+0  = const uint8_t* codes  (static read-only packed INT4 weights)
+#   p+8  = const uint16_t* scales (static read-only FP16 group scales)
+#   p+48 = int k                  (scalar matrix inner dimension)
+# Producer-written activation pointer `act` (p+16) is strictly excluded and
+# must only be loaded after ACQBULK.
+warp::kernels::w4a16_decode_kernel p+0,p+8,p+48

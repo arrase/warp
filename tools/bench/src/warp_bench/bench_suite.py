@@ -38,6 +38,13 @@ class ProbeEnvironment:
     driver_version: str
 
 
+@dataclass(frozen=True)
+class _SuiteContext:
+    build_dir: Path
+    baselines_dir: Path
+    tmp_dir: Path
+
+
 def _find_meta_section_range(table_bytes: bytes) -> tuple[int, int] | None:
     for raw_name, offset, size, _, _, _, _, _ in WARP_SECTION_ENTRY_STRUCT.iter_unpack(table_bytes):
         name = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
@@ -147,6 +154,7 @@ def run_warp_bench(
     suite: str,
     output_path: Path,
     warp_file: Path | None = None,
+    reference_path: Path | None = None,
 ) -> dict[str, Any]:
     cmd = [
         str(build_dir.resolve() / "warp-bench"),
@@ -159,6 +167,8 @@ def run_warp_bench(
     ]
     if warp_file is not None:
         cmd.extend(["--file", str(warp_file)])
+    if reference_path is not None:
+        cmd.extend(["--reference", str(reference_path)])
 
     # Invoking the local warp-bench binary with explicit argument list (no shell).
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
@@ -191,14 +201,13 @@ def _format_update_hint(warp_file: Path | None) -> str:
 
 
 def _check_baseline_suite(
-    build_dir: Path,
-    baselines_dir: Path,
-    tmp_dir: Path,
+    ctx: _SuiteContext,
     suite: str,
     warp_file: Path | None,
+    reference_path: Path | None = None,
 ) -> bool:
     filename = f"l1_{suite}.json"
-    baseline_path = baselines_dir / filename
+    baseline_path = ctx.baselines_dir / filename
     if not baseline_path.is_file():
         print(
             f"error: missing baseline {baseline_path}; run '{_format_update_hint(warp_file)}' first",
@@ -206,9 +215,9 @@ def _check_baseline_suite(
         )
         return False
 
-    current_path = tmp_dir / filename
+    current_path = ctx.tmp_dir / filename
     print(f"[bench_suite] RUN l1_{suite}")
-    run_warp_bench(build_dir, suite, current_path, warp_file)
+    run_warp_bench(ctx.build_dir, suite, current_path, warp_file, reference_path)
     return run_bench_diff(baseline_path, current_path)
 
 
@@ -218,14 +227,14 @@ def _check_reference_suite(
     tmp_dir: Path,
     env: ProbeEnvironment,
     warp_file: Path,
-) -> None:
+) -> Path:
     model_id = read_warp_model_id(warp_file)
     if reference_matches(reference_path, env, model_id):
         print(
             f"[bench_suite] SKIP l1_gemm_ref: {reference_path} matches "
             f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={model_id})"
         )
-        return
+        return reference_path
 
     print(
         f"[bench_suite] RUN l1_gemm_ref: reference missing or environment/model changed "
@@ -246,6 +255,7 @@ def _check_reference_suite(
             file=sys.stderr,
         )
     print(f"[bench_suite] NOTE: run '{_format_update_hint(warp_file)}' and commit the updated {reference_path}")
+    return tmp_ref
 
 
 def run_check(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) -> int:
@@ -254,16 +264,18 @@ def run_check(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) -> 
     reference_path = benchmarks_dir / "reference" / env.gpu_slug / GEMM_REF_FILENAME
 
     with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
-        tmp_dir = Path(tmp_name)
+        ctx = _SuiteContext(build_dir=build_dir, baselines_dir=baselines_dir, tmp_dir=Path(tmp_name))
         all_passed = True
         for suite in MODEL_INDEPENDENT_SUITES:
-            suite_ok = _check_baseline_suite(build_dir, baselines_dir, tmp_dir, suite, None)
+            suite_ok = _check_baseline_suite(ctx, suite, None)
             all_passed = all_passed and suite_ok
 
         if warp_file is not None:
-            io_ok = _check_baseline_suite(build_dir, baselines_dir, tmp_dir, "io", warp_file)
+            io_ok = _check_baseline_suite(ctx, "io", warp_file)
             all_passed = all_passed and io_ok
-            _check_reference_suite(build_dir, reference_path, tmp_dir, env, warp_file)
+            active_ref = _check_reference_suite(build_dir, reference_path, ctx.tmp_dir, env, warp_file)
+            int4_ok = _check_baseline_suite(ctx, "gemm_int4", warp_file, active_ref)
+            all_passed = all_passed and int4_ok
 
     return 0 if all_passed else 1
 
@@ -282,15 +294,15 @@ def _validate_update_doc(suite: str, doc: dict[str, Any]) -> str | None:
 
 
 def _run_for_update(
-    build_dir: Path,
-    tmp_dir: Path,
+    ctx: _SuiteContext,
     suite: str,
     target_path: Path,
     warp_file: Path | None,
+    reference_path: Path | None = None,
 ) -> Path | None:
-    tmp_out = tmp_dir / target_path.name
+    tmp_out = ctx.tmp_dir / target_path.name
     print(f"[bench_suite] RUN l1_{suite}")
-    doc = run_warp_bench(build_dir, suite, tmp_out, warp_file)
+    doc = run_warp_bench(ctx.build_dir, suite, tmp_out, warp_file, reference_path)
     if (reason := _validate_update_doc(suite, doc)) is not None:
         print(f"error: refusing to update benchmarks because {reason}", file=sys.stderr)
         return None
@@ -304,6 +316,7 @@ def _atomic_write_file(src: Path, dst: Path) -> None:
     try:
         with os.fdopen(fd, "wb") as dst_handle, src.open("rb") as src_handle:
             shutil.copyfileobj(src_handle, dst_handle)
+        tmp_path.chmod(0o644)
         tmp_path.replace(dst)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -316,19 +329,19 @@ def run_update(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) ->
     reference_path = benchmarks_dir / "reference" / env.gpu_slug / GEMM_REF_FILENAME
 
     with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
-        tmp_dir = Path(tmp_name)
+        ctx = _SuiteContext(build_dir=build_dir, baselines_dir=baselines_dir, tmp_dir=Path(tmp_name))
         staged: list[tuple[Path, Path]] = []
 
         for suite in MODEL_INDEPENDENT_SUITES:
             dst = baselines_dir / f"l1_{suite}.json"
-            tmp_out = _run_for_update(build_dir, tmp_dir, suite, dst, None)
+            tmp_out = _run_for_update(ctx, suite, dst, None)
             if tmp_out is None:
                 return 1
             staged.append((tmp_out, dst))
 
         if warp_file is not None:
             io_dst = baselines_dir / "l1_io.json"
-            io_tmp = _run_for_update(build_dir, tmp_dir, "io", io_dst, warp_file)
+            io_tmp = _run_for_update(ctx, "io", io_dst, warp_file)
             if io_tmp is None:
                 return 1
             staged.append((io_tmp, io_dst))
@@ -339,11 +352,19 @@ def run_update(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) ->
                     f"[bench_suite] SKIP l1_gemm_ref: {reference_path} already matches "
                     f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={model_id})"
                 )
+                active_ref_path = reference_path
             else:
-                ref_tmp = _run_for_update(build_dir, tmp_dir, "gemm_ref", reference_path, warp_file)
+                ref_tmp = _run_for_update(ctx, "gemm_ref", reference_path, warp_file)
                 if ref_tmp is None:
                     return 1
                 staged.append((ref_tmp, reference_path))
+                active_ref_path = ref_tmp
+
+            int4_dst = baselines_dir / "l1_gemm_int4.json"
+            int4_tmp = _run_for_update(ctx, "gemm_int4", int4_dst, warp_file, active_ref_path)
+            if int4_tmp is None:
+                return 1
+            staged.append((int4_tmp, int4_dst))
 
         for src, dst in staged:
             _atomic_write_file(src, dst)
@@ -364,7 +385,7 @@ def build_parser() -> argparse.ArgumentParser:
             "--warp-file",
             type=Path,
             default=None,
-            help="Path to .warp model file (enables l1_io and l1_gemm_ref suites).",
+            help="Path to .warp model file (enables l1_io, l1_gemm_ref, and l1_gemm_int4 suites).",
         )
         sub.add_argument(
             "--build",

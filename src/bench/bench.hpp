@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace warp {
@@ -102,6 +103,7 @@ struct BenchCliOptions {
     std::string level;
     std::string suite;
     std::string file_path;
+    std::string reference_path;
     int device_index = 0;
     int io_mib = 512;
     int threads = 0;
@@ -164,6 +166,15 @@ struct GemmRefBenchOptions {
     std::vector<uint64_t> m_values;
 };
 
+struct GemmInt4BenchOptions {
+    std::string file_path;
+    std::string reference_path;
+    int device_index = 0;
+    int warmup = 10;
+    int iters = 50;
+    std::vector<uint64_t> m_values;
+};
+
 struct BenchCliParseResult {
     BenchCliOptions options;
     std::string error;
@@ -180,13 +191,21 @@ struct BenchCliParseResult {
 [[nodiscard]] GemmRefMetrics compute_gemm_ref_metrics(GemmRefPrecision precision, uint64_t n,
                                                       uint64_t k, uint64_t m, double p50_ms,
                                                       const ProberRoofline& roofline) noexcept;
+[[nodiscard]] std::vector<GemmShape> extract_int4_gemm_shapes(const WarpTensorIndex& index);
+[[nodiscard]] std::optional<GemmShape> extract_lm_head_shape(const WarpTensorIndex& index);
+[[nodiscard]] GemmRefMetrics compute_int4_gemm_metrics(uint64_t n, uint64_t k, uint64_t m,
+                                                       bool w4a8_regime, double p50_ms,
+                                                       const ProberRoofline& roofline) noexcept;
+[[nodiscard]] std::unordered_map<std::string, double>
+load_gemm_ref_p50_map(const std::string& reference_path);
 
 [[nodiscard]] std::string_view build_git_sha() noexcept;
 [[nodiscard]] std::string_view build_type_name() noexcept;
 [[nodiscard]] std::string_view detect_host_cpu_isa() noexcept;
 [[nodiscard]] double rss_peak_mib() noexcept;
 
-// Implemented in bench_gpu.cu, bench_gemm_ref.cu, and bench_vmm.cu (libwarp_bench.a).
+// Implemented in bench_gpu.cu, bench_gemm_ref.cu, bench_gemm_int4.cu, and bench_vmm.cu
+// (libwarp_bench.a).
 [[nodiscard]] std::vector<double> measure_gpu_ms(int warmup, int iters,
                                                  const std::function<void()>& launch_fn);
 [[nodiscard]] BenchResult run_self_test(int warmup, int iters, int device_index = 0);
@@ -194,5 +213,6 @@ struct BenchCliParseResult {
 [[nodiscard]] BenchResult run_prober_bench(const ProberBenchOptions& options);
 [[nodiscard]] BenchResult run_vmm_bench(const VmmBenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options);
+[[nodiscard]] BenchResult run_gemm_int4_bench(const GemmInt4BenchOptions& options);
 
 } // namespace warp

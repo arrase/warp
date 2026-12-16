@@ -48,6 +48,13 @@ macro(warp_apply_compiler_flags)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
   set(CMAKE_CUDA_EXTENSIONS OFF)
 
+  if(NOT "$ORIGIN/lib" IN_LIST CMAKE_BUILD_RPATH)
+    list(APPEND CMAKE_BUILD_RPATH "$ORIGIN/lib")
+  endif()
+  if(NOT "$ORIGIN/lib" IN_LIST CMAKE_INSTALL_RPATH)
+    list(APPEND CMAKE_INSTALL_RPATH "$ORIGIN/lib")
+  endif()
+
   add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:-march=x86-64>
     $<$<COMPILE_LANGUAGE:CXX>:-Wall>

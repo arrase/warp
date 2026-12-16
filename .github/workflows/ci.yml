@@ -48,7 +48,7 @@ jobs:
           uv sync --frozen --all-packages
           uv run ruff check .
           uv run ruff format --check .
-          uv run mypy bench/src/warp_bench bench/tests golden/src/warp_golden golden/tests
+          uv run mypy bench/src/warp_bench bench/tests golden/src/warp_golden golden/tests check_pdl_order.py tests/test_check_pdl_order.py
 
   python-tests:
     name: Python Tests (${{ matrix.python-version }})
@@ -86,6 +86,10 @@ jobs:
         working-directory: tools
         run: uv run pytest golden/tests --cov=golden/src/warp_golden --cov-report=xml:../coverage-golden.xml --cov-report=term
 
+      - name: Test tools/tests (PDL SASS guardrail)
+        working-directory: tools
+        run: uv run pytest tests
+
       - name: Upload Python coverage
         if: matrix.python-version == '3.12'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -116,6 +120,11 @@ jobs:
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build
+
+      - name: Verify kernel stack/SMEM/arch and PDL SASS guardrails
+        run: |
+          cmake -DTARGET_FILE=build/libwarp_kernels_dense_int4.a -P cmake/check_kernel_stack.cmake
+          python3 tools/check_pdl_order.py build/libwarp_kernels_dense_int4.a --allow tools/pdl_order.allow
 
       - name: Verify CUDA linkage invariants
         run: |

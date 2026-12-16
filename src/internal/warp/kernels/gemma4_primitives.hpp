@@ -1,0 +1,109 @@
+#pragma once
+
+#include "warp.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+#if defined(__CUDACC__) || defined(WARP_KERNELS_CUDA_API)
+#include <cuda_bf16.h>
+#include <cuda_runtime_api.h>
+#endif
+
+namespace warp::kernels {
+
+enum class WarpElemDType : uint8_t {
+    BF16 = 0U,
+    F32 = 1U,
+    F16 = 2U,
+};
+
+inline constexpr int64_t kRopeLoEntries = 256LL;
+
+// Precondition when rotary_pairs > 0: lo and hi must be non-null and 8-byte aligned for float2
+// loads.
+struct RopeTab {
+    const float* lo = nullptr;
+    const float* hi = nullptr;
+    int head_dim = 0;
+    int rotary_pairs = 0;
+    int64_t max_positions = 0;
+};
+
+[[nodiscard]] size_t rope_lo_floats(int rotary_pairs) noexcept;
+
+[[nodiscard]] size_t rope_hi_floats(int rotary_pairs, int64_t max_positions) noexcept;
+
+[[nodiscard]] warp_status_t build_rope_table(int head_dim, int rotary_pairs, double theta,
+                                             int64_t max_positions, std::span<float> lo_out,
+                                             std::span<float> hi_out) noexcept;
+
+#if defined(__CUDACC__) || defined(WARP_KERNELS_CUDA_API)
+
+[[nodiscard]] warp_status_t rmsnorm_f32_to_bf16(const float* x, const void* weight,
+                                                WarpElemDType weight_dtype, __nv_bfloat16* out,
+                                                int64_t rows, int hidden_dim, float eps,
+                                                cudaStream_t stream) noexcept;
+
+[[nodiscard]] warp_status_t rmsnorm_bf16_to_bf16(const __nv_bfloat16* x, const void* weight,
+                                                 WarpElemDType weight_dtype, bool with_scale,
+                                                 __nv_bfloat16* out, int64_t rows, int hidden_dim,
+                                                 float eps, cudaStream_t stream) noexcept;
+
+// Per-head BF16 RMSNorm over a row-strided [rows, n_heads, head_dim] slice (e.g., Q/K/V slices of
+// fused [M, 8192] SWA or [M, 8704] Global projections). Row r, head h starts at
+// x + (r * in_row_stride) + (h * head_dim) and writes to out + (r * out_row_stride) +
+// (h * head_dim). Requires in_row_stride >= n_heads * head_dim and
+// out_row_stride >= n_heads * head_dim.
+[[nodiscard]] warp_status_t
+rmsnorm_heads_bf16_to_bf16(const __nv_bfloat16* x, const void* weight, WarpElemDType weight_dtype,
+                           bool with_scale, __nv_bfloat16* out, int64_t rows, int n_heads,
+                           int head_dim, int64_t in_row_stride, int64_t out_row_stride, float eps,
+                           cudaStream_t stream) noexcept;
+
+[[nodiscard]] warp_status_t residual_add_rmsnorm(float* x_residual, const __nv_bfloat16* branch_out,
+                                                 const void* post_norm_w, WarpElemDType w_dtype,
+                                                 int64_t rows, int hidden_dim, float eps,
+                                                 cudaStream_t stream) noexcept;
+
+[[nodiscard]] warp_status_t
+residual_add_rmsnorm_scale(float* x_residual, const __nv_bfloat16* mlp_out, const void* post_norm_w,
+                           WarpElemDType w_dtype, const void* layer_scalar,
+                           WarpElemDType scalar_dtype, int64_t rows, int hidden_dim, float eps,
+                           cudaStream_t stream) noexcept;
+
+[[nodiscard]] warp_status_t residual_add_rmsnorm_scale_next_norm(
+    float* x_residual, const __nv_bfloat16* mlp_out, const void* post_norm_w, WarpElemDType w_dtype,
+    const void* layer_scalar, WarpElemDType scalar_dtype, const void* next_input_w,
+    WarpElemDType next_w_dtype, __nv_bfloat16* next_out, int64_t rows, int hidden_dim, float eps,
+    cudaStream_t stream) noexcept;
+
+[[nodiscard]] warp_status_t geglu_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out,
+                                       int64_t rows, int ffn_dim, cudaStream_t stream) noexcept;
+
+// Row r, head h starts at x + (r * row_stride) + (h * head_stride); head_stride >= tab.head_dim.
+// row_stride == 0 selects contiguous layout (n_heads * head_stride); nonzero row_stride must be
+// >= n_heads * head_stride.
+[[nodiscard]] warp_status_t rope_apply_bf16(__nv_bfloat16* x, const int32_t* positions,
+                                            const RopeTab& tab, int64_t rows, int n_heads,
+                                            int head_stride, int64_t row_stride,
+                                            cudaStream_t stream) noexcept;
+
+// Contiguous-row convenience overload (row_stride = n_heads * head_stride).
+[[nodiscard]] warp_status_t rope_apply_bf16(__nv_bfloat16* x, const int32_t* positions,
+                                            const RopeTab& tab, int64_t rows, int n_heads,
+                                            int head_stride, cudaStream_t stream) noexcept;
+
+[[nodiscard]] warp_status_t embed_gather_bf16_to_f32(const __nv_bfloat16* table,
+                                                     const int32_t* token_ids, float* out_residual,
+                                                     int64_t rows, int hidden_dim,
+                                                     int64_t vocab_size, float scale,
+                                                     cudaStream_t stream) noexcept;
+
+[[nodiscard]] warp_status_t logit_softcap_f32(float* logits, int64_t count, float cap,
+                                              cudaStream_t stream) noexcept;
+
+#endif
+
+} // namespace warp::kernels
