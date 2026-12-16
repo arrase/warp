@@ -38,6 +38,7 @@ No custom GEMM kernel is merged unless it beats, in `warp-bench`, the `cuBLASLt`
 
 Every pull request and `main` merge must finish with **zero open SonarQube issues, zero unreviewed Security Hotspots, and zero open CodeQL alerts**.
 
+- **Let deterministic scanners do the analysis:** Do **not** spend agent or review-subagent effort manually simulating or pre-auditing SonarQube/CodeQL style or complexity rules ahead of time. Push, let the deterministic CI, SonarQube Cloud, and CodeQL scanners report actual findings, and then fix what they flag.
 - **Resolve every finding explicitly:** Never leave findings open just because the Quality Gate is green. Fix every actionable issue in code (keeping edits minimal and KISS); close a finding as `falsepositive` (with a concise technical justification) only when strictly required by an external ABI/API or architectural contract (e.g., ISO C99 FFI headers, CUDA `void*` device pointers, intentional immortal driver singletons, or logical mutators behind smart pointers).
 - **Expect multiple iterations:** Refactoring for SonarQube frequently surfaces secondary findings on the next scan (e.g., Rule of Zero/Five, encapsulation, casts, `if` init-statements, nesting, cognitive complexity). After every push, wait for CI, SonarQube Cloud, and CodeQL to complete, re-query every open issue/hotspot/alert, and iterate until the count reaches **0**.
 - **Re-verify `main` after merge:** After merging a PR, wait for the `main` workflows to finish and re-check both SonarQube (`branch="main"`) and CodeQL (`refs/heads/main`) so no issue or alert remains open on the default branch.
@@ -66,8 +67,7 @@ Every pending sprint phase (`docs/phases/04_*.md`–`27_*.md`; Phases 01–03 we
 
 ## 6. Modularity, Visibility & Anti-Bloat Discipline
 
-- **Bounded translation units & test files:** Aim for **≤ 600–800 LOC** per `.cpp`/`.cu` source or test file; split along cohesive responsibility seams instead of appending monolithically.
+- **Bounded translation units & test files:** Split along cohesive responsibility seams instead of appending monolithically.
 - **Strict header visibility:** Keep `include/warp.h` as the sole public C99 ABI header under `include/`. Place internal engine C++/CUDA headers in `src/internal/warp/` (keeping module-private details inside `src/<module>/`), and keep benchmark and golden harness headers isolated in `src/bench/` and `src/golden/`.
 - **Zero anticipatory scaffolding:** Never add regions, abstractions, or hooks for later milestones (e.g., Phases 10–27) inside earlier sprints before the sprint that actually exercises them on real hardware.
-- **Signal-dense tests within the LOC budget:** Favor parameterized/table-driven tests and shared fixtures over repetitive copy-pasted blocks so total codebase volume stays within the specification's `106k–146k LOC` budget.
 - **No `.warp` format duplication in Rust:** When the Rust host enters (Phases 09/24/25), delegate `.warp` header/`meta` inspection (`< 1 ms`, CPU-only, zero GPU wake-up) and per-section `SHA-256` verification (OpenSSL hardware-accelerated + `O_DIRECT`/`FADV_DONTNEED`, zero page-cache pollution during concurrent inference) to the existing CPU-only `libwarp_format.a` layer rather than re-implementing `.warp` parsing in Rust.

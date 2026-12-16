@@ -17,6 +17,7 @@ target_compile_definitions(warp_bench_core PRIVATE
 add_library(warp_bench STATIC
   bench_gpu.cu
   bench_gemm_ref.cu
+  bench_gemm_int4.cu
   bench_vmm.cu
   l2_flush.cu
 )
@@ -26,7 +27,13 @@ set_target_properties(warp_bench PROPERTIES
 )
 target_link_libraries(warp_bench
   PUBLIC warp_bench_core
-  PRIVATE warp_loader warp_cublaslt warp_vmm CUDA::cudart_static
+  PRIVATE
+    warp_loader
+    warp_cublaslt
+    warp_cublaslt_executor
+    warp_kernels_dense_int4
+    warp_vmm
+    CUDA::cudart_static
 )
 
 add_executable(warp-bench

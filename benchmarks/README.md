@@ -10,16 +10,18 @@ benchmarks/
 ├── baselines/<gpu_slug>/      # Code-dependent non-regression gates
 │   ├── l1_prober.json         # warp-bench --level l1 --suite prober
 │   ├── l1_vmm.json            # warp-bench --level l1 --suite vmm
-│   └── l1_io.json             # warp-bench --level l1 --suite io --file <model.warp>
+│   ├── l1_io.json             # warp-bench --level l1 --suite io --file <model.warp>
+│   └── l1_gemm_int4.json      # warp-bench --level l1 --suite gemm_int4 --file <model.warp> --reference <l1_gemm_ref.json>
 └── reference/<gpu_slug>/      # Code-independent hardware/driver references
     └── l1_gemm_ref.json       # warp-bench --level l1 --suite gemm_ref --file <model.warp>
 ```
 
 ### `baselines/<gpu_slug>/` (Code-Dependent Gates)
 
-Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, and future L1/L2/L3 kernel and engine suites).
+Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, and future L1/L2/L3 kernel and engine suites).
 
 - Always re-run during verification and compared with `uv run --project tools bench-diff --strict`.
+- `l1_gemm_int4` runs custom `INT4_SYM_G32` kernels (`W4A16` decode + `W4A8` TMA prefill over real `.warp` weights with `L2Flush`), a 14-kernel Gemma 4 SWA CUDA Graph `PdlScope` chain, Gate D fused prefill epilogues (`geglu_q8_g32_bf16`, `rmsnorm_q8_g32_f32`), and `lm_head` `MXFP8` (`act_mxfp8_g32_bf16` + `CublasLtExecutor` `FP32` logits). When `--reference <l1_gemm_ref.json>` is passed (automatic in `bench-suite`), it also emits direct `unit: "x"` speedup ratios against `cuBLASLt` `BF16` and `FP8` (`AGENTS.md` §3).
 - Regression gating is noise-aware: a case fails only when its regression exceeds both the base threshold (3% for L1, 5% for L2/L3) and the combined relative IQR noise floor `(base.iqr + cur.iqr) / (2 * base_stat)`.
 - SLA limits and VRAM growth thresholds remain unconditional.
 
@@ -60,8 +62,10 @@ uv run --project tools bench-suite update --warp-file .warp_golden/gemma4:12b-it
 ./build/warp-bench --level l1 --suite vmm --output /tmp/l1_vmm.json
 ./build/warp-bench --level l1 --suite io --file .warp_golden/gemma4:12b-it-qat.warp --output /tmp/l1_io.json
 ./build/warp-bench --level l1 --suite gemm_ref --file .warp_golden/gemma4:12b-it-qat.warp --output /tmp/l1_gemm_ref.json
+./build/warp-bench --level l1 --suite gemm_int4 --file .warp_golden/gemma4:12b-it-qat.warp --reference benchmarks/reference/<gpu_slug>/l1_gemm_ref.json --output /tmp/l1_gemm_int4.json
 
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_prober.json /tmp/l1_prober.json
+uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_gemm_int4.json /tmp/l1_gemm_int4.json
 ```
 
 ## Recording Requirements (Spec §8.3)
@@ -82,3 +86,29 @@ Recorded on NVIDIA GeForce RTX 5060 Ti 16 GB (36 SMs, 448 GB/s GDDR7 theoretical
   - `FP8` (per-tensor): `[30720, 3840]` `M=1` `0.301 ms` (`92.7% MBU`), `M=32` `0.315 ms` (`90.0% MBU`), `M=4096` `5.140 ms` (`90.8% MFU`, `188.03 TFLOPS`; peak `192.38 TFLOPS` / `92.9% MFU` at `[262144, 3840]`); `lm_head M=1` `2.460 ms` (`96.9% MBU`).
   - `MXFP8` (`VEC32_UE8M0`): `[30720, 3840]` `M=1` `0.312 ms` (`92.2% MBU`), `M=4096` `5.657 ms` (`82.5% MFU`, `170.82 TFLOPS`; peak `179.89 TFLOPS` / `86.9% MFU` at `[3840, 15360]`); `lm_head M=1` `2.540 ms` (`96.7% MBU`, saving `~2.23 ms/token` vs BF16).
   - `NVFP4` (`VEC16_UE4M3`): `[30720, 3840]` `M=1` `0.172 ms` (`91.3% MBU`), `M=4096` `2.861 ms` (`81.5% MFU`, `337.77 TFLOPS`; peak `359.65 TFLOPS` / `86.8% MFU` at `[3840, 15360]`); `lm_head M=1` `1.402 ms` (`95.6% MBU`).
+- **`l1_gemm_int4.json` (`gemma4:12b-it-qat`, 133 cases: 6 unique `dense` `INT4_SYM_G32` shapes × 9 `M` values with `L2Flush` + `vs_bf16`/`vs_fp8` ratios + PDL CUDA Graph decode chain + Gate D fused prefill epilogues + `lm_head` `MXFP8`, `M_switch = 17`):**
+  - `W4A16` decode (`M = 1..8`, cold L2, `Swap-AB m16n8k16 BF16 MMA` with `F16` G32 scales in FP32, bit-exact `M`-invariant): `80.5%–94.5% MBU` and **`3.21×–3.49×` vs `cuBLASLt BF16`** across all 6 shapes (`[3840, 4096]` `0.0266 ms` / `80.5%–81.5% MBU` / `3.23×`; `[3840, 8192]` `0.0488–0.0491 ms` / `87.4%–88.1% MBU` / `3.29×–3.36×`; `[3840, 15360]` `0.0880–0.0901 ms` / `89.9%–91.6% MBU` / `3.39×–3.44×`; `[8192, 3840]` `0.0512 ms` / `83.7%–84.5% MBU` / `3.21×–3.32×`; `[8704, 3840]` `0.0532–0.0549 ms` / `83.7%–85.9% MBU` / `3.27×–3.35×`; `[30720, 3840]` `0.1700–0.1761 ms` / `91.9%–94.5% MBU` / `3.41×–3.49×`). At `M = 16`: `67.2%–85.8% MBU`, `2.69×–3.17× vs BF16`.
+  - `W4A8` transition & prefill (`M ≥ 17`, `act_q8_g32_bf16` + 3-schedule warp-specialized 2D TMA `m16n8k32.s8`; **cold-L2 end-to-end** including activation quantization and `L2Flush`, vs the standalone kernel-only Gate C sweep below):
+    - `M = 32 / 64`: `61.3%–83.6% MBU`, `2.26×–3.05× vs BF16`. Single-wave `ST4_NP` (`64×128`, 4-stage, `> 51.2 KiB` SMEM enforcing 1 CTA/SM) cuts `N = 3840` latency by **`-9.5%` to `-18.1%`** (`[3840, 4096]` `0.0369 / 0.0389 ms` / `2.39× / 2.26×`; `[3840, 8192]` `0.0676 / 0.0696 ms` / `2.43× / 2.41×`; `[3840, 15360]` `0.1208 / 0.1249 ms` / `2.53× / 2.49×`); `[30720, 3840]` `0.1997 ms` / `3.05×` at `M = 32`, `0.2048 ms` / `2.99×` at `M = 64`.
+    - `M = 512`: `82.8–103.3 TOPS` (`40.0%–49.9% MFU` vs `207.0 TOPS` INT8 ceiling), **`1.71×–2.06×` vs `cuBLASLt BF16`**, `0.54×–0.58× vs cuBLASLt FP8` (`[30720, 3840]` `1.169 ms` / `103.3 TOPS` / `49.9% MFU` / `2.06× vs BF16`).
+    - `M = 4096`: `89.7–99.0 TOPS` (`43.3%–47.8% MFU`), **`1.77×–1.97×` vs `cuBLASLt BF16`**, `0.49×–0.54× vs cuBLASLt FP8` (`[8704, 3840]` `2.765 ms` / `99.0 TOPS` / `1.97× vs BF16`; `[3840, 4096]` `1.344 ms` / `95.9 TOPS` / `1.91× vs BF16`; `[30720, 3840]` `10.14 ms` / `95.3 TOPS` / `1.89× vs BF16`).
+  - `PdlScope` decode chain (`M = 1`, cold-L2 14-kernel Gemma 4 SWA CUDA Graph over real weights, with `W4A16` static weight+scale prefetch before `pdl_wait()` and pre-epilogue `pdl_launch_dependents()`): plain `0.3420 ms` → PDL `0.3396 ms` (**`1.008×`**, `~2.4 µs/layer` saved, up from `1.006×` / `~2.0 µs/layer`, over the `~300 µs` GDDR7 weight-stream + `~40 µs` elementwise CUDA Graph).
+  - Gate D fused prefill epilogues (interleaved A/B, cold L2):
+    - `geglu_q8_g32_bf16` (`N = 15360`): `M = 512` `0.1065 ms` (`91.6% MBU`, **`1.48×`** speedup); `M = 4096` `0.8028 ms` (`97.2% MBU`, **`1.81×`** speedup).
+    - `rmsnorm_q8_g32_f32` (`E = 3840`): `M = 512` `0.0307 ms` (`79.4% MBU`, **`1.27×`** speedup); `M = 4096` `0.2048 ms` (`95.2% MBU`, **`1.66×`** speedup).
+  - `lm_head` `MXFP8` (`[262144, 3840]`, `M = 1`, cold L2, `act_mxfp8_g32_bf16` + `32 MiB` `TierBudget` `CublasLtExecutor` emitting `FP32` logits): `2.770 ms` (`90.7% MBU`, **`1.72×` vs `cuBLASLt BF16`**, saving `~2.00 ms/token` end-to-end).
+
+## Phase 05 Empirical Silicon Gates (A–H, `rtx5060ti_16g`, Baseline `sm_120`)
+
+Every architectural choice in `libwarp_kernels_dense_int4.a` and `CublasLtExecutor` was gated empirically on RTX 5060 Ti (`sm_120`, 36 SMs, 32 MiB L2, CUDA 13.1):
+
+| Gate | Component | Winning Decision | Measured Evidence & Rationale |
+| :---: | :--- | :--- | :--- |
+| **A** | `CublasLtExecutor` decode reduction & workspace | Dual-`M` (`1` & `8`) invariance check; `NONE` or FP32 `COMPUTE_TYPE` split-K; `32 MiB` `TierBudget` | Rejects non-invariant decode algo `id=13` and pins invariant `id=21`; `OUTPUT_TYPE` split-K rejected (7-bit BF16 truncation). Decode FP32 split-K gains `1.78×–2.58×` on small-`N` routers while large Gemma 4 shapes pick `NONE` (`0 B`). `32 MiB` vs `64 MiB` workspace parity is `0.0%–0.5%` vs `l1_gemm_ref.json`. |
+| **B** | `W4A8` unpack × rescale | `B-U2_SWAR` + `B-R1_I2F` | Beats Magic I2F by `+4.0%–8.5%` and `Q8_1` sum-folding by `+12%–19%` across `M = 512, 4096`. |
+| **C** | `W4A8` TMA pipeline & tiling | Runtime `sm_count`-driven 3-schedule warp-specialized 2D TMA (all non-persistent): `128×128×128` 8+1 warps 3-stage (`~80 KiB` SMEM) when `K % 128 == 0`, `M > 64`, `tiles_128 ≥ 6 × sm_count`; `64×128×128` 4+1 warps 4-stage `ST4_NP` (`73.9 / 69.8 KiB > 51.2 KiB` enforcing 1 CTA/SM) when `tiles_64 ≤ sm_count`; `64×128×128` 4+1 warps 2-stage `ST2_NP` (2 CTAs/SM) otherwise | Bit-exact across all 3 tile schedules. Single-wave `ST4_NP` eliminates PDL double-packing and gains **`-9.5%` to `-18.1%`** on `N = 3840, M = 32/64`. Standalone kernel-only Gate C sweep reaches `97.0–110.4 TOPS` (**`89.2%`** of the **`123.7 TOPS`** isolated zero-load baseline `sm_120` software-scaled G32 `m16n8k32.s8` ceiling), while cold-L2 end-to-end `l1_gemm_int4.json` (including `act_q8_g32_bf16` + `L2Flush`) measures `82.8–103.3 TOPS` (`1.71×–2.06×` vs `cuBLASLt BF16`; `0.49×–0.58×` vs per-tensor unscaled `cuBLASLt FP8`; hardware block-scaled G32 MMA requires `sm_120a`, deferred to Phase 10). |
+| **D** | Prefill epilogue fusions (`>2%` net bar) | **KEPT** `geglu_q8_g32_bf16` & `rmsnorm_q8_g32_f32`; **DROPPED** fused `gate_up + GeGLU → Q8` | Standalone fusions deliver `+45.6%–83.2%` (`+7.0%` net MLP) for `geglu_q8_g32_bf16` and `+57.5%–75.8%` for `rmsnorm_q8_g32_f32`. Fusing `GeGLU → Q8` into the `gate_up` `W4A8` epilogue regressed `-4.4%` to `-7.3%` across 5 architectures due to `ptxas` `IMMA` span collapse. |
+| **E** | `W4A16` decode microarchitecture | Candidate **E2** (`Swap-AB m16n8k16 BF16 MMA` `window_gemm`, `PRMT` on activations, `cp.async` SMEM staging with static weight+scale prefetch before `pdl_wait()` & pre-epilogue `pdl_launch_dependents()`) | Single decode design (`0` spills, bit-exact `M`-invariant): `80.5%–94.5% MBU` / `3.21×–3.49×` vs `cuBLASLt BF16` at `M = 1..8`, beating vectorized `uint4` SIMT by `1.22×–2.99×` at `M = 8..64`, and improving 14-kernel Gemma 4 SWA PDL decode savings (`1.006× → 1.008×`, `~2.4 µs/layer`). |
+| **F** | Per-SKU `M_switch` calibration | `kDefaultInt4MSwitch = 17` on RTX 5060 Ti | `M ≤ 16` stays in `TC=1` `W4A16` (beating `W4A8` by `15.7%–16.9%` at `M = 16`); `M ≥ 17` steps to `TC=2` where `W4A8` leads by `12.5%–13.5%` at `M = 17`, `22.4%` at `M = 32`, and `2.7×` at `M = 64`. |
+| **G** | `.warp` v1 `codes_layout` (3-consumer gate) | Permanently locked **`row_k_lo_hi`** | Candidate `row_k_lop3` gained only `+0.25%` in decode `M = 1..16` (`+0.66%` overall, failing the `>3%` bar) and regressed `+4.51%–5.69%` on CPU AVX2/VNNI. Zero `.warp` format churn. |
+| **H** | Post-FFN fused residual + next pre-norm | **KEPT** `residual_add_rmsnorm_scale_next_norm` | Bit-exact and faster across all decode regimes (`1.07×–1.21×` cold L2, `1.31×–1.36×` warm L2 eager, `1.25×–1.35×` CUDA Graph across `M = 1..8`). |

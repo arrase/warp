@@ -659,6 +659,93 @@ TEST(Int4SymG32Test, TinyNormalAndSubnormalWeightsAndOverflowRejection) {
     EXPECT_FALSE(dequantize_int4_sym_g32({}, {}, 1ULL << 37U, 1ULL << 32U).ok());
 }
 
+TEST(Int4SymG32Test, RejectsInvalidShapesDtypesBufferSizesAndRowSlices) {
+    constexpr uint64_t kValidN = 64U;
+    constexpr uint64_t kValidK = 32U;
+    const std::vector<uint16_t> valid_src(kValidN * kValidK, 0U);
+    const auto valid_src_bytes = std::as_bytes(std::span<const uint16_t>(valid_src));
+    std::vector<uint8_t> valid_codes(int4_sym_g32_codes_bytes(kValidN, kValidK), 0x88U);
+    std::vector<uint16_t> valid_scales(kValidN * (kValidK / kWarpInt4GroupSize), 0U);
+
+    // Invalid dimensions: zero dims, N % 64 != 0, K % 32 != 0.
+    const std::array<std::pair<uint64_t, uint64_t>, 7> bad_shapes{
+        {
+            {0ULL, 32ULL},
+            {64ULL, 0ULL},
+            {0ULL, 0ULL},
+            {32ULL, 32ULL},
+            {63ULL, 32ULL},
+            {64ULL, 16ULL},
+            {64ULL, 33ULL},
+        },
+    };
+    for (const auto& [bad_n, bad_k] : bad_shapes) {
+        EXPECT_FALSE(quantize_qat_int4_sym_g32(valid_src_bytes, DType::BF16, bad_n, bad_k,
+                                               valid_codes, valid_scales, 1U)
+                         .ok())
+            << "N=" << bad_n << " K=" << bad_k;
+        EXPECT_FALSE(dequantize_int4_sym_g32(valid_codes, valid_scales, bad_n, bad_k).ok())
+            << "N=" << bad_n << " K=" << bad_k;
+    }
+
+    // Empty and undersized spans for valid (64, 32) shape.
+    EXPECT_FALSE(
+        quantize_qat_int4_sym_g32({}, DType::BF16, kValidN, kValidK, valid_codes, valid_scales, 1U)
+            .ok());
+    EXPECT_FALSE(quantize_qat_int4_sym_g32(valid_src_bytes.subspan(0U, valid_src_bytes.size() - 2U),
+                                           DType::BF16, kValidN, kValidK, valid_codes, valid_scales,
+                                           1U)
+                     .ok());
+    EXPECT_FALSE(quantize_qat_int4_sym_g32(valid_src_bytes, DType::BF16, kValidN, kValidK, {},
+                                           valid_scales, 1U)
+                     .ok());
+    EXPECT_FALSE(quantize_qat_int4_sym_g32(valid_src_bytes, DType::BF16, kValidN, kValidK,
+                                           std::span<uint8_t>(valid_codes).subspan(0U, 16U),
+                                           valid_scales, 1U)
+                     .ok());
+    EXPECT_FALSE(quantize_qat_int4_sym_g32(valid_src_bytes, DType::BF16, kValidN, kValidK,
+                                           valid_codes, {}, 1U)
+                     .ok());
+    EXPECT_FALSE(quantize_qat_int4_sym_g32(valid_src_bytes, DType::BF16, kValidN, kValidK,
+                                           valid_codes,
+                                           std::span<uint16_t>(valid_scales).subspan(0U, 32U), 1U)
+                     .ok());
+    EXPECT_FALSE(dequantize_int4_sym_g32({}, valid_scales, kValidN, kValidK).ok());
+    EXPECT_FALSE(dequantize_int4_sym_g32(valid_codes, {}, kValidN, kValidK).ok());
+    EXPECT_FALSE(dequantize_int4_sym_g32(std::span<const uint8_t>(valid_codes).subspan(0U, 16U),
+                                         valid_scales, kValidN, kValidK)
+                     .ok());
+    EXPECT_FALSE(dequantize_int4_sym_g32(valid_codes,
+                                         std::span<const uint16_t>(valid_scales).subspan(0U, 32U),
+                                         kValidN, kValidK)
+                     .ok());
+
+    // Unsupported source dtypes and out-of-bounds row slices.
+    EXPECT_FALSE(quantize_qat_int4_sym_g32(valid_src_bytes, DType::I8, kValidN, kValidK,
+                                           valid_codes, valid_scales, 1U)
+                     .ok());
+    EXPECT_FALSE(quantize_qat_int4_sym_g32(valid_src_bytes, DType::F64, kValidN, kValidK,
+                                           valid_codes, valid_scales, 1U)
+                     .ok());
+    EXPECT_FALSE(
+        dequantize_int4_sym_g32_rows(valid_codes, valid_scales, kValidN, kValidK, 65U, 1U).ok());
+    EXPECT_FALSE(
+        dequantize_int4_sym_g32_rows(valid_codes, valid_scales, kValidN, kValidK, 32U, 33U).ok());
+
+    // All-zero group must encode exact codes = 0x88 (q = 0 => nib = 8) and scale = 0.
+    std::ranges::fill(valid_codes, uint8_t{0xFFU});
+    std::ranges::fill(valid_scales, uint16_t{0x3C00U});
+    ASSERT_TRUE(quantize_qat_int4_sym_g32(valid_src_bytes, DType::BF16, kValidN, kValidK,
+                                          valid_codes, valid_scales, 1U)
+                    .ok());
+    for (uint8_t byte : valid_codes) {
+        EXPECT_EQ(byte, 0x88U);
+    }
+    for (uint16_t scale : valid_scales) {
+        EXPECT_EQ(scale, 0U);
+    }
+}
+
 TEST(WarpFormatSecurityTest, RejectsOffsetPastEofWraparoundAndCorruptIndexLazyOpen) {
     // Regression: sec.offset > file_size unsigned underflow & prev_end wraparound.
     {

@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cmath>
 #include <format>
+#include <fstream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -255,6 +256,11 @@ constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
         .error_msg = "--file requires a non-empty file path",
     },
     {
+        .name = "--reference",
+        .target = &BenchCliOptions::reference_path,
+        .error_msg = "--reference requires a non-empty file path",
+    },
+    {
         .name = "--output",
         .target = &BenchCliOptions::output_path,
         .error_msg = "--output requires a non-empty file path",
@@ -347,15 +353,10 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
 }
 
 std::string validate_l1_suite(const BenchCliOptions& options) {
-    if (options.suite == "io") {
+    if (options.suite == "io" || options.suite == "gemm_ref" || options.suite == "gemm_int4") {
         if (options.file_path.empty()) {
-            return "--file <path.warp> is required for --level l1 --suite io";
-        }
-        return {};
-    }
-    if (options.suite == "gemm_ref") {
-        if (options.file_path.empty()) {
-            return "--file <path.warp> is required for --level l1 --suite gemm_ref";
+            return std::format("--file <path.warp> is required for --level l1 --suite {}",
+                               options.suite);
         }
         return {};
     }
@@ -365,24 +366,24 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
         }
         return {};
     }
-    return std::format(
-        "unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', 'gemm_ref', or 'vmm')",
-        options.suite);
+    return std::format("unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', "
+                       "'gemm_ref', 'gemm_int4', or 'vmm')",
+                       options.suite);
 }
 
 std::string validate_mode_options(const BenchCliOptions& options, const ParsedFlagUsage& usage) {
-    const bool has_suite_flags =
-        !options.level.empty() || !options.suite.empty() || !options.file_path.empty();
+    const bool has_suite_flags = !options.level.empty() || !options.suite.empty() ||
+                                 !options.file_path.empty() || !options.reference_path.empty();
     if (options.self_test) {
         if (has_suite_flags || usage.saw_io_mib || usage.saw_threads) {
-            return "--self-test cannot be combined with --level, --suite, --file, --io-mib, or "
-                   "--threads";
+            return "--self-test cannot be combined with --level, --suite, --file, --reference, "
+                   "--io-mib, or --threads";
         }
         return {};
     }
     if (!has_suite_flags) {
         return "missing mode flag; pass --self-test or --level l1 --suite "
-               "<io|prober|gemm_ref|vmm> (see --help)";
+               "<io|prober|gemm_ref|gemm_int4|vmm> (see --help)";
     }
     if (options.level.empty() || options.suite.empty()) {
         return "--level and --suite must both be specified";
@@ -395,6 +396,9 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     }
     if (options.suite != "io" && (usage.saw_io_mib || usage.saw_threads)) {
         return "--io-mib and --threads are only accepted for --level l1 --suite io";
+    }
+    if (options.suite != "gemm_int4" && !options.reference_path.empty()) {
+        return "--reference is only accepted for --level l1 --suite gemm_int4";
     }
     return {};
 }
@@ -508,6 +512,123 @@ GemmRefMetrics compute_gemm_ref_metrics(GemmRefPrecision precision, uint64_t n, 
     return metrics;
 }
 
+std::vector<GemmShape> extract_int4_gemm_shapes(const WarpTensorIndex& index) {
+    std::vector<GemmShape> shapes;
+    for (const WarpTensorDesc& tensor : index.tensors) {
+        if (tensor.section != "dense" || tensor.codec != WarpCodec::INT4_SYM_G32 ||
+            tensor.shape.size() != 2U || tensor.shape[0] == 0ULL || tensor.shape[1] == 0ULL) {
+            continue;
+        }
+        shapes.push_back(GemmShape{.n = tensor.shape[0], .k = tensor.shape[1]});
+    }
+    std::ranges::sort(shapes);
+    const auto dupes = std::ranges::unique(shapes);
+    shapes.erase(dupes.begin(), dupes.end());
+    return shapes;
+}
+
+std::optional<GemmShape> extract_lm_head_shape(const WarpTensorIndex& index) {
+    std::optional<GemmShape> embed_tokens;
+    std::optional<GemmShape> first_embedding;
+    for (const WarpTensorDesc& tensor : index.tensors) {
+        if (tensor.shape.size() != 2U || tensor.shape[0] == 0ULL || tensor.shape[1] == 0ULL) {
+            continue;
+        }
+        const bool in_embeddings = (tensor.section == "embeddings");
+        if (tensor.section != "dense" && !in_embeddings) {
+            continue;
+        }
+        if (tensor.name.find("lm_head") != std::string::npos) {
+            return GemmShape{.n = tensor.shape[0], .k = tensor.shape[1]};
+        }
+        if (!in_embeddings) {
+            continue;
+        }
+        if (!embed_tokens.has_value() && tensor.name.find("embed_tokens") != std::string::npos) {
+            embed_tokens = GemmShape{.n = tensor.shape[0], .k = tensor.shape[1]};
+        }
+        if (!first_embedding.has_value()) {
+            first_embedding = GemmShape{.n = tensor.shape[0], .k = tensor.shape[1]};
+        }
+    }
+    return embed_tokens.has_value() ? embed_tokens : first_embedding;
+}
+
+GemmRefMetrics compute_int4_gemm_metrics(uint64_t n, uint64_t k, uint64_t m, bool w4a8_regime,
+                                         double p50_ms, const ProberRoofline& roofline) noexcept {
+    GemmRefMetrics metrics{};
+    metrics.weight_bytes = int4_sym_g32_codes_bytes(n, k);
+    metrics.scale_bytes = int4_sym_g32_scales_bytes(n, k);
+    metrics.activation_bytes = m * k * 2ULL;
+    metrics.output_bytes = m * n * 2ULL;
+    metrics.total_bytes = metrics.weight_bytes + metrics.scale_bytes + metrics.activation_bytes +
+                          metrics.output_bytes;
+    metrics.flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
+
+    if (std::isfinite(p50_ms) && p50_ms > 0.0) {
+        if (roofline.gddr7_bw_gbs > 0.0) {
+            const double achieved_gbs = static_cast<double>(metrics.total_bytes) / (p50_ms * 1e6);
+            metrics.mbu_pct = (achieved_gbs / roofline.gddr7_bw_gbs) * 100.0;
+        }
+        const double ceiling_tflops = w4a8_regime ? roofline.int8_tops : roofline.bf16_tflops;
+        if (ceiling_tflops > 0.0) {
+            const double achieved_tflops = metrics.flops / (p50_ms * 1e9);
+            metrics.mfu_pct = (achieved_tflops / ceiling_tflops) * 100.0;
+        }
+    }
+    return metrics;
+}
+
+StringMap<double> load_gemm_ref_p50_map(const std::string& reference_path) {
+    std::ifstream input(reference_path, std::ios::binary);
+    if (!input) {
+        throw BenchError(std::format("failed to open reference file '{}'", reference_path));
+    }
+    const nlohmann::json parsed = nlohmann::json::parse(input, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) {
+        throw BenchError(
+            std::format("failed to parse JSON object from reference file '{}'", reference_path));
+    }
+    if (const auto ver_it = parsed.find("schema_version");
+        ver_it == parsed.end() || !ver_it->is_number_integer() ||
+        ver_it->get<int64_t>() != static_cast<int64_t>(kBenchSchemaVersion)) {
+        throw BenchError("reference JSON requires integer schema_version == 1");
+    }
+    const auto cases_it = parsed.find("cases");
+    if (cases_it == parsed.end() || !cases_it->is_array()) {
+        throw BenchError("reference JSON requires a 'cases' array");
+    }
+
+    StringMap<double> result;
+    result.reserve(cases_it->size());
+    for (const auto& entry : *cases_it) {
+        if (!entry.is_object()) {
+            throw BenchError("reference JSON 'cases' entries must be objects");
+        }
+        const auto id_it = entry.find("id");
+        const auto p50_it = entry.find("p50");
+        if (id_it == entry.end() || !id_it->is_string()) {
+            throw BenchError("reference JSON case missing string 'id'");
+        }
+        const std::string id = id_it->get<std::string>();
+        if (id.empty()) {
+            throw BenchError("reference JSON case 'id' must not be empty");
+        }
+        if (p50_it == entry.end() || !p50_it->is_number()) {
+            throw BenchError(std::format("reference JSON case '{}' missing numeric 'p50'", id));
+        }
+        const double p50 = p50_it->get<double>();
+        if (!std::isfinite(p50) || p50 <= 0.0) {
+            throw BenchError(
+                std::format("reference JSON case '{}' requires finite positive 'p50'", id));
+        }
+        if (!result.try_emplace(id, p50).second) {
+            throw BenchError(std::format("reference JSON contains duplicate case id '{}'", id));
+        }
+    }
+    return result;
+}
+
 std::string_view bench_cli_usage() noexcept {
     return "Usage:\n"
            "  warp-bench --self-test [--device <id>] [--output <path>] [--warmup <N>] [--iters "
@@ -519,23 +640,29 @@ std::string_view bench_cli_usage() noexcept {
            "             [--iters <N>]\n"
            "  warp-bench --level l1 --suite gemm_ref --file <path.warp> [--device <id>]\n"
            "             [--output <path>] [--warmup <N>] [--iters <N>]\n"
+           "  warp-bench --level l1 --suite gemm_int4 --file <path.warp> [--reference "
+           "<path.json>]\n"
+           "             [--device <id>] [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "  warp-bench --level l1 --suite vmm [--device <id>] [--output <path>] [--warmup <N>]\n"
            "             [--iters <N>]\n"
            "\n"
            "Options:\n"
-           "  --self-test        Run trivial CUDA self-test benchmark and emit "
+           "  --self-test         Run trivial CUDA self-test benchmark and emit "
            "bench_result.v1.json\n"
-           "  --level <level>    Benchmark level (supported: l1)\n"
-           "  --suite <suite>    Benchmark suite (supported for l1: io, prober, gemm_ref, vmm)\n"
-           "  --file <path>      Input .warp file path (required for l1 suites: io, gemm_ref)\n"
-           "  --device <id>      CUDA device index (default: 0)\n"
-           "  --io-mib <N>       Slice size in MiB for L1 io suite (default: 512; 0 = full "
+           "  --level <level>     Benchmark level (supported: l1)\n"
+           "  --suite <suite>     Benchmark suite (supported for l1: io, prober, gemm_ref, "
+           "gemm_int4, vmm)\n"
+           "  --file <path>       Input .warp file path (required for l1 suites: io, gemm_ref, "
+           "gemm_int4)\n"
+           "  --reference <path>  Optional l1_gemm_ref.json path for gemm_int4 speedup ratios\n"
+           "  --device <id>       CUDA device index (default: 0)\n"
+           "  --io-mib <N>        Slice size in MiB for L1 io suite (default: 512; 0 = full "
            "dense + embeddings)\n"
-           "  --threads <T>      I/O worker threads for L1 io suite (default: 0 = auto)\n"
-           "  --output <path>    Write JSON output to file instead of stdout\n"
-           "  --warmup <N>       Warmup iterations (default: 10, minimum: 1)\n"
-           "  --iters <N>        Measured iterations (default: 50, minimum: 30)\n"
-           "  --help             Show this help message\n";
+           "  --threads <T>       I/O worker threads for L1 io suite (default: 0 = auto)\n"
+           "  --output <path>     Write JSON output to file instead of stdout\n"
+           "  --warmup <N>        Warmup iterations (default: 10, minimum: 1)\n"
+           "  --iters <N>         Measured iterations (default: 50, minimum: 30)\n"
+           "  --help              Show this help message\n";
 }
 
 BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args) {

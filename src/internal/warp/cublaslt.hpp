@@ -1,13 +1,23 @@
 #pragma once
 
+#include "warp.h"
+
 #include <cublasLt.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
 
 namespace warp {
+
+[[nodiscard]] warp_status_t cublas_status_to_warp_status(cublasStatus_t status) noexcept;
+
+[[nodiscard]] std::string resolve_cublaslt_origin_lib_path(std::string_view library_name,
+                                                           std::string_view exe_path);
 
 struct CublasLtHeuristicRequest {
     cublasLtHandle_t handle = nullptr;
@@ -17,6 +27,15 @@ struct CublasLtHeuristicRequest {
     cublasLtMatrixLayout_t c_desc = nullptr;
     cublasLtMatrixLayout_t d_desc = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
+};
+
+struct CublasLtAlgoCheckRequest {
+    cublasLtHandle_t handle = nullptr;
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr;
+    cublasLtMatrixLayout_t b_desc = nullptr;
+    cublasLtMatrixLayout_t c_desc = nullptr;
+    cublasLtMatrixLayout_t d_desc = nullptr;
 };
 
 struct CublasLtMatmulArgs {
@@ -75,6 +94,19 @@ class CublasLtSession {
     matrix_layout_destroy(cublasLtMatrixLayout_t layout) const noexcept;
 
     [[nodiscard]] cublasStatus_t
+    set_matrix_layout_attr_bytes(cublasLtMatrixLayout_t layout,
+                                 cublasLtMatrixLayoutAttribute_t attr,
+                                 std::span<const std::byte> data) const noexcept;
+
+    template <typename T>
+    [[nodiscard]] cublasStatus_t set_matrix_layout_attr(cublasLtMatrixLayout_t layout,
+                                                        cublasLtMatrixLayoutAttribute_t attr,
+                                                        const T& value) const noexcept {
+        return set_matrix_layout_attr_bytes(layout, attr,
+                                            std::as_bytes(std::span<const T, 1>(&value, 1U)));
+    }
+
+    [[nodiscard]] cublasStatus_t
     matmul_preference_create(cublasLtMatmulPreference_t* pref) const noexcept;
     [[nodiscard]] cublasStatus_t
     matmul_preference_destroy(cublasLtMatmulPreference_t pref) const noexcept;
@@ -92,6 +124,29 @@ class CublasLtSession {
     matmul_algo_get_heuristic(const CublasLtHeuristicRequest& req,
                               std::span<cublasLtMatmulHeuristicResult_t> results,
                               int& return_algo_count) const noexcept;
+
+    [[nodiscard]] cublasStatus_t
+    matmul_algo_check(const CublasLtAlgoCheckRequest& req, const cublasLtMatmulAlgo_t* algo,
+                      cublasLtMatmulHeuristicResult_t* result) const noexcept;
+
+    [[nodiscard]] cublasStatus_t get_matmul_algo_config_attr_bytes(
+        const cublasLtMatmulAlgo_t* algo, cublasLtMatmulAlgoConfigAttributes_t attr,
+        std::span<std::byte> data, size_t* size_written) const noexcept;
+
+    template <typename T>
+    [[nodiscard]] cublasStatus_t
+    get_matmul_algo_config_attr(const cublasLtMatmulAlgo_t* algo,
+                                cublasLtMatmulAlgoConfigAttributes_t attr,
+                                T& value) const noexcept {
+        static_assert(std::is_trivially_copyable_v<T>);
+        size_t written = 0U;
+        if (const cublasStatus_t status = get_matmul_algo_config_attr_bytes(
+                algo, attr, std::as_writable_bytes(std::span<T, 1>(&value, 1U)), &written);
+            status != CUBLAS_STATUS_SUCCESS) {
+            return status;
+        }
+        return (written == sizeof(T)) ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_INVALID_VALUE;
+    }
 
     [[nodiscard]] cublasStatus_t matmul(const CublasLtMatmulArgs& args) const noexcept;
 

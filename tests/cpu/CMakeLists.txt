@@ -77,6 +77,30 @@ warp_add_cpu_test(
 )
 
 warp_add_cpu_test(
+  NAME test_cublaslt
+  SOURCES test_cublaslt.cpp
+  LIBS warp_cublaslt ${CMAKE_DL_LIBS}
+  DEFS
+    WARP_FAKE_CUBLASLT_PATH="$<TARGET_FILE:fake_cublaslt>"
+    WARP_FAKE_NVML_PATH="$<TARGET_FILE:fake_nvml>"
+)
+add_dependencies(test_cublaslt fake_cublaslt fake_nvml)
+
+warp_add_cpu_test(
+  NAME test_cublaslt_plan
+  SOURCES test_cublaslt_plan.cpp
+  LIBS warp_cublaslt_plan ${CMAKE_DL_LIBS}
+  DEFS WARP_FAKE_CUBLASLT_PATH="$<TARGET_FILE:fake_cublaslt>"
+)
+add_dependencies(test_cublaslt_plan fake_cublaslt)
+
+warp_add_cpu_test(
+  NAME test_kernels_host
+  SOURCES test_kernels_host.cpp
+  LIBS warp_kernels_host
+)
+
+warp_add_cpu_test(
   NAME test_bench
   SOURCES test_bench.cpp
   LIBS warp_bench_core warp_cublaslt nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS}

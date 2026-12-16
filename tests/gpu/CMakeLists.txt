@@ -58,6 +58,58 @@ warp_add_gpu_test(
   LIBS warp_vmm
 )
 
+# Phase 05 Wave 0A prerequisite silicon gate: 2D TMA (UINT8, 128 B-aligned rows) straddling
+# 2 MiB cuMemMap boundaries inside VMM arenas under compute-sanitizer memcheck --padding 65536.
+warp_add_gpu_test(
+  NAME test_tma_2d_vmm
+  SOURCES test_tma_2d_vmm.cu
+  LIBS warp_vmm
+)
+
+warp_add_gpu_test(
+  NAME test_cublaslt_executor_gpu
+  SOURCES test_cublaslt_executor_gpu.cu
+  LIBS warp_cublaslt_executor
+)
+
+warp_add_gpu_test(
+  NAME test_gemma4_primitives_gpu
+  SOURCES test_gemma4_primitives_gpu.cu
+  LIBS warp_kernels_dense_int4
+)
+
+warp_add_gpu_test(
+  NAME test_quantize_gpu
+  SOURCES test_quantize_gpu.cu
+  LIBS warp_kernels_dense_int4 warp_cublaslt_executor
+)
+
+warp_add_gpu_test(
+  NAME test_int4_w4a8_gpu
+  SOURCES test_int4_w4a8_gpu.cu
+  LIBS warp_kernels_dense_int4 warp_format warp_golden
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warp_add_gpu_test(
+  NAME test_int4_w4a16_gpu
+  SOURCES test_int4_w4a16_gpu.cu
+  LIBS warp_kernels_dense_int4 warp_format warp_golden warp_vmm
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warp_add_gpu_test(
+  NAME test_pdl_graph_integration_gpu
+  SOURCES test_pdl_graph_integration_gpu.cu
+  LIBS warp_kernels_dense_int4 warp_cublaslt_executor warp_vmm warp_bench warp_format
+)
+
+warp_add_gpu_test(
+  NAME test_int4_negative_gpu
+  SOURCES test_int4_negative_gpu.cu
+  LIBS warp_kernels_dense_int4 warp_cublaslt_executor warp_format
+)
+
 add_executable(vmm_prot_read_fault
   vmm_prot_read_fault.cu
 )
