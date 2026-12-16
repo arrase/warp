@@ -3,6 +3,7 @@
 #include "warp/nvml.hpp"
 #include "warp/platform.hpp"
 #include "warp/prober_core.hpp"
+#include "warp/safetensors.hpp"
 #include "warp/warp_format.hpp"
 
 #include <chrono>
@@ -14,7 +15,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace warp {
@@ -22,6 +22,11 @@ namespace warp {
 inline constexpr uint32_t kBenchSchemaVersion = 1;
 inline constexpr int kMinWarmupIters = 1;
 inline constexpr int kMinL1Iters = 30;
+
+class BenchError : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
 
 struct BenchStats {
     double p50 = 0.0;
@@ -196,8 +201,7 @@ struct BenchCliParseResult {
 [[nodiscard]] GemmRefMetrics compute_int4_gemm_metrics(uint64_t n, uint64_t k, uint64_t m,
                                                        bool w4a8_regime, double p50_ms,
                                                        const ProberRoofline& roofline) noexcept;
-[[nodiscard]] std::unordered_map<std::string, double>
-load_gemm_ref_p50_map(const std::string& reference_path);
+[[nodiscard]] StringMap<double> load_gemm_ref_p50_map(const std::string& reference_path);
 
 [[nodiscard]] std::string_view build_git_sha() noexcept;
 [[nodiscard]] std::string_view build_type_name() noexcept;

@@ -96,8 +96,8 @@ int choose_w4a16_split_k(int64_t n, int64_t k, int sm_count) noexcept {
 
     for (int64_t ks = 1LL; ks <= ks_max; ++ks) {
         const int64_t steps_per_slice = (total_steps + ks - 1LL) / ks;
-        const int64_t effective_ks = (total_steps + steps_per_slice - 1LL) / steps_per_slice;
-        if (effective_ks != ks) {
+        if (const int64_t effective_ks = (total_steps + steps_per_slice - 1LL) / steps_per_slice;
+            effective_ks != ks) {
             continue;
         }
         const int64_t items = tiles * ks;

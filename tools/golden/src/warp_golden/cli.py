@@ -17,6 +17,9 @@ from warp_golden.package import (
     verify_package,
 )
 
+_HELP_OUTPUT_DIR = "Output package directory (falls back to WARP_GOLDEN_DIR)."
+_HELP_REPO_ID = "Repository identifier recorded in manifest.json."
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -29,13 +32,13 @@ def _build_parser() -> argparse.ArgumentParser:
     gen.add_argument(
         "--output",
         default="",
-        help="Output package directory (falls back to WARP_GOLDEN_DIR).",
+        help=_HELP_OUTPUT_DIR,
     )
     gen.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
     gen.add_argument(
         "--repo-id",
         default="warp/synthetic-layer",
-        help="Repository identifier recorded in manifest.json.",
+        help=_HELP_REPO_ID,
     )
     gen.add_argument(
         "--revision",
@@ -56,12 +59,12 @@ def _build_parser() -> argparse.ArgumentParser:
     ext.add_argument(
         "--output",
         default="",
-        help="Output package directory (falls back to WARP_GOLDEN_DIR).",
+        help=_HELP_OUTPUT_DIR,
     )
     ext.add_argument(
         "--repo-id",
         default=DEFAULT_QAT_REPO_ID,
-        help="Repository identifier recorded in manifest.json.",
+        help=_HELP_REPO_ID,
     )
     ext.add_argument(
         "--revision",
@@ -93,12 +96,12 @@ def _build_parser() -> argparse.ArgumentParser:
     cap.add_argument(
         "--output",
         default="",
-        help="Output package directory (falls back to WARP_GOLDEN_DIR).",
+        help=_HELP_OUTPUT_DIR,
     )
     cap.add_argument(
         "--repo-id",
         default=DEFAULT_QAT_REPO_ID,
-        help="Repository identifier recorded in manifest.json.",
+        help=_HELP_REPO_ID,
     )
     cap.add_argument(
         "--revision",

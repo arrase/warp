@@ -140,9 +140,9 @@ class CublasLtSession {
                                 T& value) const noexcept {
         static_assert(std::is_trivially_copyable_v<T>);
         size_t written = 0U;
-        const cublasStatus_t status = get_matmul_algo_config_attr_bytes(
-            algo, attr, std::as_writable_bytes(std::span<T, 1>(&value, 1U)), &written);
-        if (status != CUBLAS_STATUS_SUCCESS) {
+        if (const cublasStatus_t status = get_matmul_algo_config_attr_bytes(
+                algo, attr, std::as_writable_bytes(std::span<T, 1>(&value, 1U)), &written);
+            status != CUBLAS_STATUS_SUCCESS) {
             return status;
         }
         return (written == sizeof(T)) ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_INVALID_VALUE;

@@ -23,7 +23,6 @@
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -207,7 +206,7 @@ struct Int4BenchEnv {
     const GpuBenchContext& ctx;
     const ProberRoofline& roofline;
     const kernels::Int4GemmCalibration& cal;
-    const std::unordered_map<std::string, double>& ref_p50;
+    const StringMap<double>& ref_p50;
     L2Flush& l2_flush;
     cudaStream_t stream = nullptr;
     cudaEvent_t start_event = nullptr;
@@ -1146,7 +1145,7 @@ BenchResult run_gemm_int4_bench(const GemmInt4BenchOptions& options) {
         }
     }
 
-    std::unordered_map<std::string, double> ref_p50;
+    StringMap<double> ref_p50;
     if (!options.reference_path.empty()) {
         ref_p50 = load_gemm_ref_p50_map(options.reference_path);
     }

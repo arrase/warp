@@ -15,7 +15,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace warp {
@@ -580,53 +579,51 @@ GemmRefMetrics compute_int4_gemm_metrics(uint64_t n, uint64_t k, uint64_t m, boo
     return metrics;
 }
 
-std::unordered_map<std::string, double> load_gemm_ref_p50_map(const std::string& reference_path) {
+StringMap<double> load_gemm_ref_p50_map(const std::string& reference_path) {
     std::ifstream input(reference_path, std::ios::binary);
     if (!input) {
-        throw std::runtime_error(std::format("failed to open reference file '{}'", reference_path));
+        throw BenchError(std::format("failed to open reference file '{}'", reference_path));
     }
     const nlohmann::json parsed = nlohmann::json::parse(input, nullptr, false);
     if (parsed.is_discarded() || !parsed.is_object()) {
-        throw std::runtime_error(
+        throw BenchError(
             std::format("failed to parse JSON object from reference file '{}'", reference_path));
     }
-    const auto ver_it = parsed.find("schema_version");
-    if (ver_it == parsed.end() || !ver_it->is_number_integer() ||
+    if (const auto ver_it = parsed.find("schema_version");
+        ver_it == parsed.end() || !ver_it->is_number_integer() ||
         ver_it->get<int64_t>() != static_cast<int64_t>(kBenchSchemaVersion)) {
-        throw std::runtime_error("reference JSON requires integer schema_version == 1");
+        throw BenchError("reference JSON requires integer schema_version == 1");
     }
     const auto cases_it = parsed.find("cases");
     if (cases_it == parsed.end() || !cases_it->is_array()) {
-        throw std::runtime_error("reference JSON requires a 'cases' array");
+        throw BenchError("reference JSON requires a 'cases' array");
     }
 
-    std::unordered_map<std::string, double> result;
+    StringMap<double> result;
     result.reserve(cases_it->size());
     for (const auto& entry : *cases_it) {
         if (!entry.is_object()) {
-            throw std::runtime_error("reference JSON 'cases' entries must be objects");
+            throw BenchError("reference JSON 'cases' entries must be objects");
         }
         const auto id_it = entry.find("id");
         const auto p50_it = entry.find("p50");
         if (id_it == entry.end() || !id_it->is_string()) {
-            throw std::runtime_error("reference JSON case missing string 'id'");
+            throw BenchError("reference JSON case missing string 'id'");
         }
         const std::string id = id_it->get<std::string>();
         if (id.empty()) {
-            throw std::runtime_error("reference JSON case 'id' must not be empty");
+            throw BenchError("reference JSON case 'id' must not be empty");
         }
         if (p50_it == entry.end() || !p50_it->is_number()) {
-            throw std::runtime_error(
-                std::format("reference JSON case '{}' missing numeric 'p50'", id));
+            throw BenchError(std::format("reference JSON case '{}' missing numeric 'p50'", id));
         }
         const double p50 = p50_it->get<double>();
         if (!std::isfinite(p50) || p50 <= 0.0) {
-            throw std::runtime_error(
+            throw BenchError(
                 std::format("reference JSON case '{}' requires finite positive 'p50'", id));
         }
-        if (!result.emplace(id, p50).second) {
-            throw std::runtime_error(
-                std::format("reference JSON contains duplicate case id '{}'", id));
+        if (!result.try_emplace(id, p50).second) {
+            throw BenchError(std::format("reference JSON contains duplicate case id '{}'", id));
         }
     }
     return result;

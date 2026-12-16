@@ -30,9 +30,7 @@ inline void pdl_mark_plain_boundary() noexcept {
 
 class PdlScope {
   public:
-    PdlScope() noexcept : previous_(pdl_thread_state()) {
-        pdl_thread_state() = {.active = true, .first_plain = true};
-    }
+    PdlScope() noexcept { pdl_thread_state() = {.active = true, .first_plain = true}; }
 
     ~PdlScope() noexcept {
         const bool ended_plain = pdl_thread_state().first_plain;
@@ -48,7 +46,7 @@ class PdlScope {
     PdlScope& operator=(PdlScope&&) = delete;
 
   private:
-    PdlThreadState previous_;
+    PdlThreadState previous_ = pdl_thread_state();
 };
 
 } // namespace warp

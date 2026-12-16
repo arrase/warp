@@ -105,7 +105,7 @@ struct CublasLtOperands {
     float beta = 0.0F;
 };
 
-[[nodiscard]] bool is_cublaslt_aligned(const void* ptr) noexcept;
+[[nodiscard]] bool is_cublaslt_aligned(const std::byte* ptr) noexcept;
 
 [[nodiscard]] warp_status_t validate_cublaslt_key(const CublasLtAlgoKey& key) noexcept;
 

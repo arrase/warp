@@ -43,8 +43,7 @@ bool load_symbol(CublasLtDlHandle* handle, const char* name, Fn& out) noexcept {
         if (len < 0) {
             return {};
         }
-        const auto ulen = static_cast<size_t>(len);
-        if (ulen < buf.size()) {
+        if (const auto ulen = static_cast<size_t>(len); ulen < buf.size()) {
             buf.resize(ulen);
             return buf;
         }

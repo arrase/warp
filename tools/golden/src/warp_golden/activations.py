@@ -149,14 +149,22 @@ class _LayerGeometry:
 
 
 class _TensorSlice(Protocol):
-    def get_dtype(self) -> str: ...
-    def get_shape(self) -> list[int]: ...
-    def __getitem__(self, key: tuple[int | slice, slice]) -> np.ndarray: ...
+    def get_dtype(self) -> str:
+        """Return safetensors dtype name."""
+
+    def get_shape(self) -> list[int]:
+        """Return tensor shape."""
+
+    def __getitem__(self, key: tuple[int | slice, slice]) -> np.ndarray:
+        """Read a sliced tensor view."""
 
 
 class _ShardReader(Protocol):
-    def get_slice(self, name: str) -> _TensorSlice: ...
-    def get_tensor(self, name: str) -> np.ndarray: ...
+    def get_slice(self, name: str) -> _TensorSlice:
+        """Return lazy tensor slice handle."""
+
+    def get_tensor(self, name: str) -> np.ndarray:
+        """Load full tensor into a NumPy array."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,24 +327,28 @@ def _resolve_shard_file(input_root: Path, rel_name: str) -> Path:
     raise GoldenError(f"file path {rel_name!r} escapes weight_map directory")
 
 
+def _load_sharded_weight_map(input_root: Path, index_path: Path) -> dict[str, Path]:
+    index_doc = _load_json_object(index_path, "safetensors index")
+    raw_map = index_doc.get("weight_map")
+    if not isinstance(raw_map, dict) or not raw_map:
+        raise GoldenError(f"{index_path.name} 'weight_map' must be a non-empty object")
+    resolved_shards: dict[str, Path] = {}
+    weight_map: dict[str, Path] = {}
+    for tensor_name, rel_shard in raw_map.items():
+        if not isinstance(tensor_name, str) or not tensor_name or not isinstance(rel_shard, str):
+            raise GoldenError(f"{index_path.name} 'weight_map' entries must map strings to shard paths")
+        shard_path = resolved_shards.get(rel_shard)
+        if shard_path is None:
+            shard_path = _resolve_shard_file(input_root, rel_shard)
+            resolved_shards[rel_shard] = shard_path
+        weight_map[tensor_name] = shard_path
+    return weight_map
+
+
 def _load_weight_map(input_root: Path) -> dict[str, Path]:
     index_path = input_root / INDEX_SAFETENSORS_FILENAME
     if index_path.is_file():
-        index_doc = _load_json_object(index_path, "safetensors index")
-        raw_map = index_doc.get("weight_map")
-        if not isinstance(raw_map, dict) or not raw_map:
-            raise GoldenError(f"{index_path.name} 'weight_map' must be a non-empty object")
-        resolved_shards: dict[str, Path] = {}
-        weight_map: dict[str, Path] = {}
-        for tensor_name, rel_shard in raw_map.items():
-            if not isinstance(tensor_name, str) or not tensor_name or not isinstance(rel_shard, str):
-                raise GoldenError(f"{index_path.name} 'weight_map' entries must map strings to shard paths")
-            shard_path = resolved_shards.get(rel_shard)
-            if shard_path is None:
-                shard_path = _resolve_shard_file(input_root, rel_shard)
-                resolved_shards[rel_shard] = shard_path
-            weight_map[tensor_name] = shard_path
-        return weight_map
+        return _load_sharded_weight_map(input_root, index_path)
 
     single_path = input_root / SINGLE_SAFETENSORS_FILENAME
     if single_path.is_file():

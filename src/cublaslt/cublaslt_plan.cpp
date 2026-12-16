@@ -45,8 +45,8 @@ inline constexpr uint64_t kMxfp8ScaleRowStride = 16ULL;
 }
 
 [[nodiscard]] constexpr bool is_valid_precision(CublasLtPrecision precision) noexcept {
-    return precision == CublasLtPrecision::BF16 || precision == CublasLtPrecision::FP8 ||
-           precision == CublasLtPrecision::MXFP8;
+    using enum CublasLtPrecision;
+    return precision == BF16 || precision == FP8 || precision == MXFP8;
 }
 
 [[nodiscard]] constexpr bool is_valid_regime(CublasLtRegime regime) noexcept {
@@ -99,6 +99,13 @@ inline constexpr uint64_t kMxfp8ScaleRowStride = 16ULL;
     return seed ^ (value + kGoldenRatio + (seed << 6U) + (seed >> 2U));
 }
 
+[[nodiscard]] constexpr uint64_t mxfp8_in_tile_offset(uint64_t row, uint64_t k_group) noexcept {
+    const uint64_t in_tile_row = row % kMxfp8ScaleTileRows;
+    return (in_tile_row % kMxfp8ScaleSubRows) * kMxfp8ScaleRowStride +
+           (in_tile_row / kMxfp8ScaleSubRows) * kMxfp8ScaleTileCols +
+           (k_group % kMxfp8ScaleTileCols);
+}
+
 } // namespace
 
 CublasLtWorkspaceLayout derive_cublaslt_workspace_layout(const TierBudget& budget) noexcept {
@@ -122,12 +129,12 @@ size_t CublasLtAlgoKeyHash::operator()(const CublasLtAlgoKey& key) const noexcep
 }
 
 void CublasLtAlgoCache::insert(const CublasLtAlgoKey& key, const CublasLtAlgoEntry& entry) {
-    const std::unique_lock<std::shared_mutex> lock(mutex_);
+    const std::unique_lock lock(mutex_);
     entries_.insert_or_assign(key, entry);
 }
 
 std::optional<CublasLtAlgoEntry> CublasLtAlgoCache::find(const CublasLtAlgoKey& key) const {
-    const std::shared_lock<std::shared_mutex> lock(mutex_);
+    const std::shared_lock lock(mutex_);
     const auto it = entries_.find(key);
     if (it == entries_.end()) {
         return std::nullopt;
@@ -136,21 +143,21 @@ std::optional<CublasLtAlgoEntry> CublasLtAlgoCache::find(const CublasLtAlgoKey& 
 }
 
 bool CublasLtAlgoCache::contains(const CublasLtAlgoKey& key) const {
-    const std::shared_lock<std::shared_mutex> lock(mutex_);
+    const std::shared_lock lock(mutex_);
     return entries_.contains(key);
 }
 
 size_t CublasLtAlgoCache::size() const {
-    const std::shared_lock<std::shared_mutex> lock(mutex_);
+    const std::shared_lock lock(mutex_);
     return entries_.size();
 }
 
 void CublasLtAlgoCache::clear() {
-    const std::unique_lock<std::shared_mutex> lock(mutex_);
+    const std::unique_lock lock(mutex_);
     entries_.clear();
 }
 
-bool is_cublaslt_aligned(const void* ptr) noexcept {
+bool is_cublaslt_aligned(const std::byte* ptr) noexcept {
     if (ptr == nullptr) {
         return false;
     }
@@ -272,14 +279,10 @@ size_t cublaslt_mxfp8_scale_index(uint64_t row, uint64_t k_group, uint64_t k) no
     uint64_t tile_idx = 0ULL;
     uint64_t tile_byte_base = 0ULL;
     uint64_t total = 0ULL;
-    const uint64_t in_tile_row = row % kMxfp8ScaleTileRows;
-    const uint64_t in_tile_offset = (in_tile_row % kMxfp8ScaleSubRows) * kMxfp8ScaleRowStride +
-                                    (in_tile_row / kMxfp8ScaleSubRows) * kMxfp8ScaleTileCols +
-                                    (k_group % kMxfp8ScaleTileCols);
     if (!checked_mul_u64(row / kMxfp8ScaleTileRows, k_tiles, row_tile_base) ||
         !checked_add_u64(row_tile_base, k_group / kMxfp8ScaleTileCols, tile_idx) ||
         !checked_mul_u64(tile_idx, kMxfp8ScaleTileBytes, tile_byte_base) ||
-        !checked_add_u64(tile_byte_base, in_tile_offset, total)) {
+        !checked_add_u64(tile_byte_base, mxfp8_in_tile_offset(row, k_group), total)) {
         return 0U;
     }
     return static_cast<size_t>(total);
