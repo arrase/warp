@@ -62,7 +62,7 @@
 | **04** | [Two-Level VMM, Zero-Page & Base Arenas](docs/phases/04_v0.1_two_level_vmm_zero_page_and_base_arenas.md) | ✅ Completed |
 | **05** | [cuBLASLt, PDL & `INT4_SYM_G32` Dense Kernels](docs/phases/05_v0.1_cublaslt_pdl_and_int4_sym_g32_kernels.md) | ✅ Completed |
 | **06** | [Paged FA2 Attention & Split-D `HD=512`](docs/phases/06_v0.1_paged_fa2_attention_and_split_d_hd512.md) | ✅ Completed |
-| **07** | [`gemma4:12b-it-qat` Text Runner & `warp-eval`](docs/phases/07_v0.1_gemma4_12b_text_runner_and_warp_eval.md) | ⬜ Pending |
+| **07** | [`gemma4:12b-it-qat` Text Runner & `warp-eval`](docs/phases/07_v0.1_gemma4_12b_text_runner_and_warp_eval.md) | ✅ Completed |
 | **08** | [17-Function C-ABI Boundary & `llguidance` Grammars](docs/phases/08_v0.1_c_abi_17_function_boundary_and_llguidance.md) | ⬜ Pending |
 | **09** | [Rust Host Server & OpenAI `/v1/chat/completions`](docs/phases/09_v0.1_rust_host_base_and_chat_completions.md) | ⬜ Pending |
 
