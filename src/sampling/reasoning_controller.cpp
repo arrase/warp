@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace warp::sampling {
 namespace {
@@ -14,6 +15,7 @@ namespace {
 [[nodiscard]] int32_t compute_effective_budget(const ReasoningDialect& dialect,
                                                const ReasoningConfig& config,
                                                int32_t max_new_tokens) noexcept {
+    using enum ReasoningEffort;
     if (!config.enable_thinking) {
         return 0;
     }
@@ -23,16 +25,16 @@ namespace {
         budget = config.reasoning_budget_tokens;
     } else {
         switch (config.reasoning_effort) {
-        case ReasoningEffort::Low:
+        case Low:
             budget = dialect.effort_low_budget;
             break;
-        case ReasoningEffort::Medium:
+        case Medium:
             budget = dialect.effort_medium_budget;
             break;
-        case ReasoningEffort::High:
+        case High:
             budget = dialect.effort_high_budget;
             break;
-        case ReasoningEffort::Default:
+        case Default:
             budget = std::numeric_limits<int32_t>::max();
             break;
         }
@@ -43,6 +45,83 @@ namespace {
         budget = std::min(budget, room_cap);
     }
     return std::max<int32_t>(0, budget);
+}
+
+enum class IdleStepResult : uint8_t { Matching, EnteredThought, EnteredAnswer };
+
+enum class PostStepAction : uint8_t { None, BeginForcing, InitiateClose };
+
+[[nodiscard]] bool advance_forced_queue(std::vector<int32_t>& forced_queue, size_t& forced_index,
+                                        int32_t token_id, bool was_forced,
+                                        bool matched_thought_end) noexcept {
+    bool done = !was_forced && matched_thought_end;
+    if (was_forced && forced_index < forced_queue.size() &&
+        forced_queue[forced_index] == token_id) {
+        ++forced_index;
+        done = (forced_index >= forced_queue.size());
+    }
+    if (done) {
+        forced_queue.clear();
+        forced_index = 0U;
+    }
+    return done;
+}
+
+[[nodiscard]] IdleStepResult advance_idle_match(std::span<const int32_t> thought_start_seq,
+                                                size_t& start_match_len,
+                                                int32_t token_id) noexcept {
+    using enum IdleStepResult;
+    if (start_match_len < thought_start_seq.size() &&
+        token_id == thought_start_seq[start_match_len]) {
+        ++start_match_len;
+        return (start_match_len == thought_start_seq.size()) ? EnteredThought : Matching;
+    }
+    return EnteredAnswer;
+}
+
+[[nodiscard]] PostStepAction enter_thought_phase(int32_t effective_budget, int32_t soft_stop_tokens,
+                                                 ReasoningPhase& phase) noexcept {
+    using enum ReasoningPhase;
+    if (effective_budget == 0) {
+        return PostStepAction::BeginForcing;
+    }
+    phase = (soft_stop_tokens > 0 && effective_budget <= soft_stop_tokens) ? SoftStop : Thought;
+    return PostStepAction::None;
+}
+
+[[nodiscard]] PostStepAction evaluate_thought_step(int32_t thought_tokens, int32_t effective_budget,
+                                                   int32_t soft_stop_tokens, bool loop_detected,
+                                                   bool can_soft_stop_now,
+                                                   ReasoningPhase& phase) noexcept {
+    using enum PostStepAction;
+    using enum ReasoningPhase;
+    if (thought_tokens >= effective_budget || loop_detected) {
+        return InitiateClose;
+    }
+    if (phase == Thought && soft_stop_tokens > 0 &&
+        (effective_budget - thought_tokens) <= soft_stop_tokens) {
+        phase = SoftStop;
+    }
+    if (phase == SoftStop && can_soft_stop_now) {
+        return BeginForcing;
+    }
+    return None;
+}
+
+[[nodiscard]] PostStepAction step_waiting_utf8(bool matched_thought_end, bool utf8_incomplete,
+                                               int32_t& utf8_grace_remaining,
+                                               std::vector<int32_t>& recent_tokens,
+                                               ReasoningPhase& phase,
+                                               bool& thought_closed) noexcept {
+    using enum PostStepAction;
+    if (matched_thought_end) {
+        recent_tokens.clear();
+        phase = ReasoningPhase::Answer;
+        thought_closed = true;
+        return None;
+    }
+    --utf8_grace_remaining;
+    return (!utf8_incomplete || utf8_grace_remaining <= 0) ? BeginForcing : None;
 }
 
 } // namespace
@@ -79,12 +158,9 @@ ReasoningController::ReasoningController(ReasoningDialect dialect, const Reasoni
     }
 
     if (config_.prompt_opens_thought) {
-        if (effective_budget_ == 0) {
+        if (enter_thought_phase(effective_budget_, config_.soft_stop_tokens, phase_) ==
+            PostStepAction::BeginForcing) {
             begin_forcing();
-        } else if (config_.soft_stop_tokens > 0 && effective_budget_ <= config_.soft_stop_tokens) {
-            phase_ = ReasoningPhase::SoftStop;
-        } else {
-            phase_ = ReasoningPhase::Thought;
         }
         return;
     }
@@ -121,10 +197,11 @@ void ReasoningController::initiate_thought_close() noexcept {
 }
 
 void ReasoningController::request_answer_now() noexcept {
-    if (phase_ == ReasoningPhase::Thought || phase_ == ReasoningPhase::SoftStop) {
+    using enum ReasoningPhase;
+    if (phase_ == Thought || phase_ == SoftStop) {
         initiate_thought_close();
-    } else if (phase_ == ReasoningPhase::Idle) {
-        phase_ = ReasoningPhase::Answer;
+    } else if (phase_ == Idle) {
+        phase_ = Answer;
     }
 }
 
@@ -183,7 +260,7 @@ bool ReasoningController::detect_thinking_loop() const noexcept {
     }
 
     const size_t cap = loop_ring_.size();
-    auto at_back = [this, cap](size_t back_offset) noexcept -> int32_t {
+    auto at_back = [this, cap](size_t back_offset) noexcept {
         const size_t idx = (loop_head_ + cap - 1U - back_offset) % cap;
         return loop_ring_[idx];
     };
@@ -216,104 +293,71 @@ bool ReasoningController::ends_sentence_or_newline(int32_t token_id) const noexc
 }
 
 void ReasoningController::observe_emitted_token(int32_t token_id, bool was_forced) {
+    using enum ReasoningPhase;
     code_tracker_.observe_token(token_id);
     push_recent(token_id);
 
+    PostStepAction action = PostStepAction::None;
     switch (phase_) {
-    case ReasoningPhase::Forcing:
-        if (was_forced && forced_index_ < forced_queue_.size() &&
-            forced_queue_[forced_index_] == token_id) {
-            ++forced_index_;
-            if (forced_index_ >= forced_queue_.size()) {
-                forced_queue_.clear();
-                forced_index_ = 0U;
-                recent_tokens_.clear();
-                phase_ = ReasoningPhase::Answer;
-                thought_closed_ = true;
-            }
-        } else if (!was_forced && matches_recent_suffix(dialect_.thought_end_seq)) {
-            forced_queue_.clear();
-            forced_index_ = 0U;
+    case Forcing:
+        if (advance_forced_queue(forced_queue_, forced_index_, token_id, was_forced,
+                                 matches_recent_suffix(dialect_.thought_end_seq))) {
             recent_tokens_.clear();
-            phase_ = ReasoningPhase::Answer;
+            phase_ = Answer;
             thought_closed_ = true;
         }
-        return;
+        break;
 
-    case ReasoningPhase::Idle:
-        if (start_match_len_ < dialect_.thought_start_seq.size() &&
-            token_id == dialect_.thought_start_seq[start_match_len_]) {
-            ++start_match_len_;
-            if (start_match_len_ == dialect_.thought_start_seq.size()) {
-                recent_tokens_.clear();
-                thought_tokens_ = 0;
-                loop_head_ = 0U;
-                loop_count_ = 0U;
-                if (effective_budget_ == 0) {
-                    begin_forcing();
-                } else if (config_.soft_stop_tokens > 0 &&
-                           effective_budget_ <= config_.soft_stop_tokens) {
-                    phase_ = ReasoningPhase::SoftStop;
-                } else {
-                    phase_ = ReasoningPhase::Thought;
-                }
-            }
-        } else {
-            phase_ = ReasoningPhase::Answer;
-            if (matches_recent_suffix(dialect_.tool_call_start_seq)) {
-                in_tool_call_ = true;
-            }
+    case Idle:
+        if (const IdleStepResult step =
+                advance_idle_match(dialect_.thought_start_seq, start_match_len_, token_id);
+            step == IdleStepResult::EnteredThought) {
+            recent_tokens_.clear();
+            thought_tokens_ = 0;
+            loop_head_ = 0U;
+            loop_count_ = 0U;
+            action = enter_thought_phase(effective_budget_, config_.soft_stop_tokens, phase_);
+        } else if (step == IdleStepResult::EnteredAnswer) {
+            phase_ = Answer;
+            in_tool_call_ = in_tool_call_ || matches_recent_suffix(dialect_.tool_call_start_seq);
         }
-        return;
+        break;
 
-    case ReasoningPhase::Thought:
-    case ReasoningPhase::SoftStop:
+    case Thought:
+    case SoftStop: {
         if (matches_recent_suffix(dialect_.thought_end_seq)) {
             recent_tokens_.clear();
-            phase_ = ReasoningPhase::Answer;
+            phase_ = Answer;
             thought_closed_ = true;
-            return;
+            break;
         }
         ++thought_tokens_;
         push_loop_token(token_id);
+        const bool loop_hit = (thought_tokens_ < effective_budget_) && detect_thinking_loop();
+        loop_detected_ = loop_detected_ || loop_hit;
+        const bool can_soft_stop = !code_tracker_.in_code_block() &&
+                                   !code_tracker_.utf8_incomplete() &&
+                                   ends_sentence_or_newline(token_id);
+        action = evaluate_thought_step(thought_tokens_, effective_budget_, config_.soft_stop_tokens,
+                                       loop_hit, can_soft_stop, phase_);
+        break;
+    }
 
-        if (thought_tokens_ >= effective_budget_) {
-            initiate_thought_close();
-            return;
-        }
-        if (detect_thinking_loop()) {
-            loop_detected_ = true;
-            initiate_thought_close();
-            return;
-        }
-        if (phase_ == ReasoningPhase::Thought && config_.soft_stop_tokens > 0 &&
-            (effective_budget_ - thought_tokens_) <= config_.soft_stop_tokens) {
-            phase_ = ReasoningPhase::SoftStop;
-        }
-        if (phase_ == ReasoningPhase::SoftStop && !code_tracker_.in_code_block() &&
-            !code_tracker_.utf8_incomplete() && ends_sentence_or_newline(token_id)) {
-            begin_forcing();
-        }
-        return;
+    case WaitingUtf8:
+        action = step_waiting_utf8(matches_recent_suffix(dialect_.thought_end_seq),
+                                   code_tracker_.utf8_incomplete(), utf8_grace_remaining_,
+                                   recent_tokens_, phase_, thought_closed_);
+        break;
 
-    case ReasoningPhase::WaitingUtf8:
-        if (matches_recent_suffix(dialect_.thought_end_seq)) {
-            recent_tokens_.clear();
-            phase_ = ReasoningPhase::Answer;
-            thought_closed_ = true;
-            return;
-        }
-        --utf8_grace_remaining_;
-        if (!code_tracker_.utf8_incomplete() || utf8_grace_remaining_ <= 0) {
-            begin_forcing();
-        }
-        return;
+    case Answer:
+        in_tool_call_ = in_tool_call_ || matches_recent_suffix(dialect_.tool_call_start_seq);
+        break;
+    }
 
-    case ReasoningPhase::Answer:
-        if (matches_recent_suffix(dialect_.tool_call_start_seq)) {
-            in_tool_call_ = true;
-        }
-        return;
+    if (action == PostStepAction::BeginForcing) {
+        begin_forcing();
+    } else if (action == PostStepAction::InitiateClose) {
+        initiate_thought_close();
     }
 }
 

@@ -73,17 +73,14 @@ SchedulerCore::~SchedulerCore() noexcept {
 }
 
 bool SchedulerCore::has_request_id(uint64_t request_id) const noexcept {
-    for (const RequestSlot& slot : slots_) {
-        if (slot.phase != SlotPhase::Free && slot.request_id == request_id) {
-            return true;
-        }
-    }
-    for (const GenerationRequest& req : waiting_) {
-        if (req.request_id == request_id) {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(slots_,
+                               [request_id](const RequestSlot& slot) noexcept {
+                                   return slot.phase != SlotPhase::Free &&
+                                          slot.request_id == request_id;
+                               }) ||
+           std::ranges::any_of(waiting_, [request_id](const GenerationRequest& req) noexcept {
+               return req.request_id == request_id;
+           });
 }
 
 warp_status_t SchedulerCore::submit(const GenerationRequest& req) {
@@ -158,7 +155,7 @@ warp_status_t SchedulerCore::plan_next_step(StepPlan& out_plan) {
         if (slot.phase != SlotPhase::Prefilling) {
             continue;
         }
-        const int prompt_len = static_cast<int>(slot.prompt_tokens.size());
+        const auto prompt_len = static_cast<int>(slot.prompt_tokens.size());
         const int remaining = prompt_len - slot.prefilled_tokens;
         const int chunk_len = std::min(remaining, std::max(1, config_.max_chunk_tokens));
         const int q_offset = slot.prefilled_tokens;
@@ -205,7 +202,7 @@ warp_status_t SchedulerCore::plan_next_step(StepPlan& out_plan) {
         }
     }
 
-    const int live_rows = static_cast<int>(decode_slots.size());
+    const auto live_rows = static_cast<int>(decode_slots.size());
     const int bucket_rows = select_decode_bucket(live_rows, config_.max_batch);
     const auto bucket_u = static_cast<size_t>(bucket_rows);
 
@@ -367,15 +364,9 @@ void SchedulerCore::release_captured_graph(int bucket_rows) noexcept {
 }
 
 bool SchedulerCore::has_active_or_waiting() const noexcept {
-    if (!waiting_.empty()) {
-        return true;
-    }
-    for (const RequestSlot& slot : slots_) {
-        if (slot.phase != SlotPhase::Free) {
-            return true;
-        }
-    }
-    return false;
+    return !waiting_.empty() || std::ranges::any_of(slots_, [](const RequestSlot& slot) noexcept {
+        return slot.phase != SlotPhase::Free;
+    });
 }
 
 size_t SchedulerCore::active_slot_count() const noexcept {

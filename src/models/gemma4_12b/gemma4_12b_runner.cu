@@ -109,16 +109,16 @@ warp_status_t Gemma4_12bBackend::alloc_scratch_buffers(const scheduler::Schedule
     max_context_tokens_ = cfg.max_context_tokens;
 
     const int64_t max_rows = std::max(max_chunk_tokens_, max_decode_rows_);
-    const auto h = static_cast<size_t>(mc.hidden_size);
-    const auto ffn = static_cast<size_t>(mc.intermediate_size);
+    const auto h = static_cast<size_t>(mc.dims.hidden_size);
+    const auto ffn = static_cast<size_t>(mc.dims.intermediate_size);
     const auto swa_qkv =
-        static_cast<size_t>(mc.num_attention_heads + (2 * mc.num_key_value_heads)) *
+        static_cast<size_t>(mc.dims.num_attention_heads + (2 * mc.num_key_value_heads)) *
         static_cast<size_t>(mc.head_dim);
     const auto global_qk =
-        static_cast<size_t>(mc.num_attention_heads + mc.num_global_key_value_heads) *
+        static_cast<size_t>(mc.dims.num_attention_heads + mc.num_global_key_value_heads) *
         static_cast<size_t>(mc.global_head_dim);
     const size_t max_qkv_cols = std::max(swa_qkv, global_qk);
-    const size_t max_q_cols = static_cast<size_t>(mc.num_attention_heads) *
+    const size_t max_q_cols = static_cast<size_t>(mc.dims.num_attention_heads) *
                               static_cast<size_t>(std::max(mc.head_dim, mc.global_head_dim));
     const auto rows_u = static_cast<size_t>(max_rows);
 
@@ -172,15 +172,15 @@ warp_status_t Gemma4_12bBackend::alloc_scratch_buffers(const scheduler::Schedule
     const int sm_count = static_cast<int>(weights_->prober_result().sm_count);
     d_w4a16_scratch_bytes_ = std::max({
         kernels::w4a16_decode_scratch_bytes(max_w4a16_m_, static_cast<int64_t>(swa_qkv),
-                                            mc.hidden_size, sm_count),
+                                            mc.dims.hidden_size, sm_count),
         kernels::w4a16_decode_scratch_bytes(max_w4a16_m_, static_cast<int64_t>(global_qk),
-                                            mc.hidden_size, sm_count),
-        kernels::w4a16_decode_scratch_bytes(max_w4a16_m_, mc.hidden_size,
+                                            mc.dims.hidden_size, sm_count),
+        kernels::w4a16_decode_scratch_bytes(max_w4a16_m_, mc.dims.hidden_size,
                                             static_cast<int64_t>(max_q_cols), sm_count),
         kernels::w4a16_decode_scratch_bytes(max_w4a16_m_, static_cast<int64_t>(ffn * 2U),
-                                            mc.hidden_size, sm_count),
-        kernels::w4a16_decode_scratch_bytes(max_w4a16_m_, mc.hidden_size, static_cast<int64_t>(ffn),
-                                            sm_count),
+                                            mc.dims.hidden_size, sm_count),
+        kernels::w4a16_decode_scratch_bytes(max_w4a16_m_, mc.dims.hidden_size,
+                                            static_cast<int64_t>(ffn), sm_count),
     });
     if (d_w4a16_scratch_bytes_ > 0U) {
         auto sl = scratch.alloc(d_w4a16_scratch_bytes_, kScratchAlign);
@@ -195,10 +195,10 @@ warp_status_t Gemma4_12bBackend::alloc_scratch_buffers(const scheduler::Schedule
     const int global_max_active =
         attn::compute_active_kv_len(max_context_tokens_, weights_->global_attn_cfg().window_size);
     const size_t swa_split_bytes =
-        attn::attn_decode_scratch_bytes(max_decode_rows_, mc.num_attention_heads, mc.head_dim,
+        attn::attn_decode_scratch_bytes(max_decode_rows_, mc.dims.num_attention_heads, mc.head_dim,
                                         swa_max_active, mc.num_key_value_heads, sm_count);
     const size_t global_split_bytes = attn::attn_decode_scratch_bytes(
-        max_decode_rows_, mc.num_attention_heads, mc.global_head_dim, global_max_active,
+        max_decode_rows_, mc.dims.num_attention_heads, mc.global_head_dim, global_max_active,
         mc.num_global_key_value_heads, sm_count);
     d_attn_split_scratch_bytes_ = std::max(swa_split_bytes, global_split_bytes);
     if (d_attn_split_scratch_bytes_ > 0U) {
@@ -216,7 +216,7 @@ warp_status_t Gemma4_12bBackend::alloc_scratch_buffers(const scheduler::Schedule
             return st;
         }
         const size_t scale_bytes =
-            kernels::mxfp8_scale_buffer_bytes(max_logits_rows_, mc.hidden_size);
+            kernels::mxfp8_scale_buffer_bytes(max_logits_rows_, mc.dims.hidden_size);
         if (const warp_status_t st = alloc_scratch_typed(scratch, scale_bytes, d_lm_mxfp8_scales_);
             st != WARP_OK) {
             return st;
@@ -224,7 +224,7 @@ warp_status_t Gemma4_12bBackend::alloc_scratch_buffers(const scheduler::Schedule
     }
 
     return alloc_scratch_typed(
-        scratch, static_cast<size_t>(max_logits_rows_) * static_cast<size_t>(mc.vocab_size),
+        scratch, static_cast<size_t>(max_logits_rows_) * static_cast<size_t>(mc.dims.vocab_size),
         d_decode_logits_);
 }
 
@@ -255,7 +255,7 @@ warp_status_t Gemma4_12bBackend::prepare_for_capture(int max_decode_rows, int ma
 }
 
 warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillRunArgs& args,
-                                                       void* d_final_norm_bf16_out,
+                                                       uint16_t* d_final_norm_bf16_out,
                                                        bool compute_all_norm_rows,
                                                        cudaStream_t stream) {
     if (args.chunk_len <= 0 || args.chunk_len > max_chunk_tokens_ || args.q_offset < 0 ||
@@ -267,13 +267,13 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
     const Gemma4_12bConfig& mc = weights_->config();
     const int64_t m = static_cast<int64_t>(args.chunk_len);
     const int sm_count = static_cast<int>(weights_->prober_result().sm_count);
-    const bool use_w4a8 =
-        (kernels::select_int4_gemm_regime(weights_->int4_cal(), m, mc.hidden_size,
-                                          mc.hidden_size) == kernels::Int4GemmRegime::PrefillW4A8);
+    const bool use_w4a8 = (kernels::select_int4_gemm_regime(
+                               weights_->int4_cal(), m, mc.dims.hidden_size, mc.dims.hidden_size) ==
+                           kernels::Int4GemmRegime::PrefillW4A8);
 
     if (const warp_status_t st = kernels::embed_gather_bf16_to_f32(
-            weights_->embed_table(), args.d_token_ids, d_residual_, m, mc.hidden_size,
-            mc.vocab_size, mc.embed_scale, stream);
+            weights_->embed_table(), args.d_token_ids, d_residual_, m, mc.dims.hidden_size,
+            mc.dims.vocab_size, mc.norm.embed_scale, stream);
         st != WARP_OK) {
         return st;
     }
@@ -285,7 +285,7 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
     }
 
     const auto& layers = weights_->layers();
-    for (int l = 0; l < mc.num_hidden_layers; ++l) {
+    for (int l = 0; l < mc.dims.num_hidden_layers; ++l) {
         const Gemma4LayerWeights& lw = layers[static_cast<size_t>(l)];
         const attn::AttnLayerConfig& attn_cfg =
             lw.is_global ? weights_->global_attn_cfg() : weights_->swa_attn_cfg();
@@ -299,7 +299,7 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
         if (use_w4a8) {
             if (const warp_status_t st = kernels::rmsnorm_q8_g32_f32(
                     d_residual_, lw.input_layernorm_w, lw.input_layernorm_dtype, d_q8_codes_,
-                    d_q8_scales_, m, mc.hidden_size, mc.rms_norm_eps, stream);
+                    d_q8_scales_, m, mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
                 st != WARP_OK) {
                 return st;
             }
@@ -312,7 +312,7 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
         } else {
             if (const warp_status_t st = kernels::rmsnorm_f32_to_bf16(
                     d_residual_, lw.input_layernorm_w, lw.input_layernorm_dtype, d_norm_bf16_, m,
-                    mc.hidden_size, mc.rms_norm_eps, stream);
+                    mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
                 st != WARP_OK) {
                 return st;
             }
@@ -331,7 +331,7 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
             .q_out = d_q_rot_,
             .q_norm_w = lw.q_norm_w,
             .k_norm_w = lw.k_norm_w,
-            .eps = mc.rms_norm_eps,
+            .eps = mc.norm.rms_norm_eps,
             .rope_tab = rope_tab,
             .total_rows = args.chunk_len,
             .d_row_to_seq = args.d_row_to_seq,
@@ -384,7 +384,7 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
 
         if (const warp_status_t st = kernels::residual_add_rmsnorm(
                 d_residual_, d_o_out_, lw.post_attn_norm_w, lw.post_attn_norm_dtype, m,
-                mc.hidden_size, mc.rms_norm_eps, stream);
+                mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
             st != WARP_OK) {
             return st;
         }
@@ -392,7 +392,7 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
         if (use_w4a8) {
             if (const warp_status_t st = kernels::rmsnorm_q8_g32_f32(
                     d_residual_, lw.pre_ffw_norm_w, lw.pre_ffw_norm_dtype, d_q8_codes_,
-                    d_q8_scales_, m, mc.hidden_size, mc.rms_norm_eps, stream);
+                    d_q8_scales_, m, mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
                 st != WARP_OK) {
                 return st;
             }
@@ -403,7 +403,7 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
                 return st;
             }
             if (const warp_status_t st = kernels::geglu_q8_g32_bf16(
-                    d_gate_up_, d_q8_codes_, d_q8_scales_, m, mc.intermediate_size, stream);
+                    d_gate_up_, d_q8_codes_, d_q8_scales_, m, mc.dims.intermediate_size, stream);
                 st != WARP_OK) {
                 return st;
             }
@@ -416,7 +416,7 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
         } else {
             if (const warp_status_t st = kernels::rmsnorm_f32_to_bf16(
                     d_residual_, lw.pre_ffw_norm_w, lw.pre_ffw_norm_dtype, d_norm_bf16_, m,
-                    mc.hidden_size, mc.rms_norm_eps, stream);
+                    mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
                 st != WARP_OK) {
                 return st;
             }
@@ -427,8 +427,8 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
                 st != WARP_OK) {
                 return st;
             }
-            if (const warp_status_t st =
-                    kernels::geglu_bf16(d_gate_up_, d_geglu_bf16_, m, mc.intermediate_size, stream);
+            if (const warp_status_t st = kernels::geglu_bf16(d_gate_up_, d_geglu_bf16_, m,
+                                                             mc.dims.intermediate_size, stream);
                 st != WARP_OK) {
                 return st;
             }
@@ -443,7 +443,7 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
 
         if (const warp_status_t st = kernels::residual_add_rmsnorm_scale(
                 d_residual_, d_o_out_, lw.post_ffw_norm_w, lw.post_ffw_norm_dtype, lw.layer_scalar,
-                lw.layer_scalar_dtype, m, mc.hidden_size, mc.rms_norm_eps, stream);
+                lw.layer_scalar_dtype, m, mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
             st != WARP_OK) {
             return st;
         }
@@ -458,7 +458,7 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
 
     if (args.d_residual_out_optional != nullptr) {
         const size_t bytes =
-            static_cast<size_t>(m) * static_cast<size_t>(mc.hidden_size) * sizeof(float);
+            static_cast<size_t>(m) * static_cast<size_t>(mc.dims.hidden_size) * sizeof(float);
         if (const cudaError_t err = cudaMemcpyAsync(args.d_residual_out_optional, d_residual_,
                                                     bytes, cudaMemcpyDeviceToDevice, stream);
             err != cudaSuccess) {
@@ -467,17 +467,17 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
     }
 
     if (d_final_norm_bf16_out != nullptr) {
-        auto* norm_dst = static_cast<__nv_bfloat16*>(d_final_norm_bf16_out);
+        auto* norm_dst = reinterpret_cast<__nv_bfloat16*>(d_final_norm_bf16_out);
         if (compute_all_norm_rows) {
             return kernels::rmsnorm_f32_to_bf16(d_residual_, weights_->final_norm_w(),
                                                 weights_->final_norm_dtype(), norm_dst, m,
-                                                mc.hidden_size, mc.rms_norm_eps, stream);
+                                                mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
         }
         const float* last_row =
-            d_residual_ + (static_cast<size_t>(m - 1LL) * static_cast<size_t>(mc.hidden_size));
+            d_residual_ + (static_cast<size_t>(m - 1LL) * static_cast<size_t>(mc.dims.hidden_size));
         return kernels::rmsnorm_f32_to_bf16(last_row, weights_->final_norm_w(),
                                             weights_->final_norm_dtype(), norm_dst, 1LL,
-                                            mc.hidden_size, mc.rms_norm_eps, stream);
+                                            mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
     }
 
     return WARP_OK;
@@ -497,8 +497,8 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
     const auto& layers = weights_->layers();
 
     if (const warp_status_t st = kernels::embed_gather_bf16_to_f32(
-            weights_->embed_table(), args.d_token_ids, d_residual_, m, mc.hidden_size,
-            mc.vocab_size, mc.embed_scale, stream);
+            weights_->embed_table(), args.d_token_ids, d_residual_, m, mc.dims.hidden_size,
+            mc.dims.vocab_size, mc.norm.embed_scale, stream);
         st != WARP_OK) {
         return st;
     }
@@ -511,12 +511,12 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
 
     if (const warp_status_t st = kernels::rmsnorm_f32_to_bf16(
             d_residual_, layers[0].input_layernorm_w, layers[0].input_layernorm_dtype, d_norm_bf16_,
-            m, mc.hidden_size, mc.rms_norm_eps, stream);
+            m, mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
         st != WARP_OK) {
         return st;
     }
 
-    for (int l = 0; l < mc.num_hidden_layers; ++l) {
+    for (int l = 0; l < mc.dims.num_hidden_layers; ++l) {
         const Gemma4LayerWeights& lw = layers[static_cast<size_t>(l)];
         const attn::AttnLayerConfig& attn_cfg =
             lw.is_global ? weights_->global_attn_cfg() : weights_->swa_attn_cfg();
@@ -541,7 +541,7 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
             .q_out = d_q_rot_,
             .q_norm_w = lw.q_norm_w,
             .k_norm_w = lw.k_norm_w,
-            .eps = mc.rms_norm_eps,
+            .eps = mc.norm.rms_norm_eps,
             .rope_tab = rope_tab,
             .total_rows = args.total_rows,
             .d_row_to_seq = args.d_row_to_seq,
@@ -585,14 +585,14 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
 
         if (const warp_status_t st = kernels::residual_add_rmsnorm(
                 d_residual_, d_o_out_, lw.post_attn_norm_w, lw.post_attn_norm_dtype, m,
-                mc.hidden_size, mc.rms_norm_eps, stream);
+                mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
             st != WARP_OK) {
             return st;
         }
 
         if (const warp_status_t st = kernels::rmsnorm_f32_to_bf16(
                 d_residual_, lw.pre_ffw_norm_w, lw.pre_ffw_norm_dtype, d_norm_bf16_, m,
-                mc.hidden_size, mc.rms_norm_eps, stream);
+                mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
             st != WARP_OK) {
             return st;
         }
@@ -605,8 +605,8 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
             return st;
         }
 
-        if (const warp_status_t st =
-                kernels::geglu_bf16(d_gate_up_, d_geglu_bf16_, m, mc.intermediate_size, stream);
+        if (const warp_status_t st = kernels::geglu_bf16(d_gate_up_, d_geglu_bf16_, m,
+                                                         mc.dims.intermediate_size, stream);
             st != WARP_OK) {
             return st;
         }
@@ -618,7 +618,7 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
             return st;
         }
 
-        const bool has_next_layer = (l + 1) < mc.num_hidden_layers;
+        const bool has_next_layer = (l + 1) < mc.dims.num_hidden_layers;
         const void* next_norm_w = has_next_layer
                                       ? layers[static_cast<size_t>(l + 1)].input_layernorm_w
                                       : weights_->final_norm_w();
@@ -629,7 +629,7 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
         if (const warp_status_t st = kernels::residual_add_rmsnorm_scale_next_norm(
                 d_residual_, d_o_out_, lw.post_ffw_norm_w, lw.post_ffw_norm_dtype, lw.layer_scalar,
                 lw.layer_scalar_dtype, next_norm_w, next_norm_dtype, d_norm_bf16_, m,
-                mc.hidden_size, mc.rms_norm_eps, stream);
+                mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
             st != WARP_OK) {
             return st;
         }
@@ -642,10 +642,11 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
         }
     }
 
-    return forward_lm_head_rows(d_norm_bf16_, m, d_logits_out, stream);
+    return forward_lm_head_rows(reinterpret_cast<const uint16_t*>(d_norm_bf16_), m, d_logits_out,
+                                stream);
 }
 
-warp_status_t Gemma4_12bBackend::forward_lm_head_rows(const void* d_norm_bf16, int64_t rows,
+warp_status_t Gemma4_12bBackend::forward_lm_head_rows(const uint16_t* d_norm_bf16, int64_t rows,
                                                       float* d_logits_f32_out,
                                                       cudaStream_t stream) {
     if (d_norm_bf16 == nullptr || d_logits_f32_out == nullptr || rows <= 0LL ||
@@ -656,8 +657,8 @@ warp_status_t Gemma4_12bBackend::forward_lm_head_rows(const void* d_norm_bf16, i
     const Gemma4_12bConfig& mc = weights_->config();
     if (weights_->uses_mxfp8_lm_head()) {
         if (const warp_status_t st = kernels::act_mxfp8_g32_bf16(
-                static_cast<const __nv_bfloat16*>(d_norm_bf16), d_lm_mxfp8_codes_,
-                d_lm_mxfp8_scales_, rows, mc.hidden_size, stream);
+                reinterpret_cast<const __nv_bfloat16*>(d_norm_bf16), d_lm_mxfp8_codes_,
+                d_lm_mxfp8_scales_, rows, mc.dims.hidden_size, stream);
             st != WARP_OK) {
             return st;
         }
@@ -680,7 +681,7 @@ warp_status_t Gemma4_12bBackend::forward_lm_head_rows(const void* d_norm_bf16, i
     const CublasLtOperands ops{
         .m = static_cast<uint64_t>(rows),
         .weight = weights_->lm_head_bf16(),
-        .activation = static_cast<const std::byte*>(d_norm_bf16),
+        .activation = reinterpret_cast<const std::byte*>(d_norm_bf16),
         .output = reinterpret_cast<std::byte*>(d_logits_f32_out),
         .residual = nullptr,
         .weight_scales = nullptr,

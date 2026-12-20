@@ -736,6 +736,22 @@ def test_run_warp_bench_l2_cli_and_validation(monkeypatch: pytest.MonkeyPatch, t
     with pytest.raises(ValueError, match="unsupported L2 --model-id"):
         l2_baseline_filename("unknown:model")
 
+    called_on_invalid = len(recorded)
+    for bad_suite in ("--self-test", "-x", "prober --help", ""):
+        with pytest.raises(ValueError, match="invalid suite"):
+            run_warp_bench(tmp_path / "build", bad_suite, out_path)
+    for bad_model in ("--file", "-m", "gemma4 12b", "gemma4;id", ""):
+        with pytest.raises(ValueError, match="invalid model_id"):
+            run_warp_bench(tmp_path / "build", "engine", out_path, warp_file, level="l2", model_id=bad_model)
+    assert len(recorded) == called_on_invalid
+
+    monkeypatch.chdir(tmp_path)
+    dash_warp = write_fake_warp(tmp_path / "-evil.warp", b'{"model_id":"gemma4:12b-it-qat"}')
+    run_warp_bench(tmp_path / "build", "io", out_path, Path("-evil.warp"))
+    passed_file = recorded[-1][recorded[-1].index("--file") + 1]
+    assert passed_file == str(dash_warp.resolve())
+    assert not passed_file.startswith("-")
+
 
 def test_check_runs_l2_when_baseline_present_and_respects_skip_l2(
     monkeypatch: pytest.MonkeyPatch,

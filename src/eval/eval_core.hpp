@@ -31,6 +31,23 @@ reasoning_effort_name(warp::sampling::ReasoningEffort effort) noexcept;
 [[nodiscard]] std::optional<warp::sampling::ReasoningEffort>
 parse_reasoning_effort(std::string_view text) noexcept;
 
+struct EvalRuntimeConfig {
+    std::vector<int> chunk_sizes = {512};
+    int lm_head_micro_batch = 64;
+    int max_context = 32768;
+    int device_index = 0;
+    bool tied_bf16_lm_head = false;
+    std::optional<bool> prefix_cache_override = std::nullopt;
+    bool no_cuda_graphs = false;
+};
+
+struct EvalGateThresholds {
+    double max_nats = 0.05;
+    std::optional<double> max_ppl = std::nullopt;
+    std::optional<double> max_ppl_ratio = std::nullopt;
+    double near_tie_tol = 1e-3;
+};
+
 struct EvalCliOptions {
     bool show_help = false;
     std::filesystem::path warp_path;
@@ -39,26 +56,17 @@ struct EvalCliOptions {
     std::string tokens_csv;
     std::filesystem::path tokens_json_path;
     int repeat = 1;
-    std::vector<int> chunk_sizes = {512};
-    int lm_head_micro_batch = 64;
     int32_t max_tokens = 128;
-    int max_context = 32768;
-    int device_index = 0;
-    bool tied_bf16_lm_head = false;
-    std::optional<bool> prefix_cache_override = std::nullopt;
-    bool no_cuda_graphs = false;
-    double max_nats = 0.05;
-    std::optional<double> max_ppl = std::nullopt;
-    std::optional<double> max_ppl_ratio = std::nullopt;
-    double near_tie_tol = 1e-3;
+    EvalRuntimeConfig runtime{};
+    EvalGateThresholds gates{};
     warp::sampling::SamplingParams sampling{};
     warp::sampling::ReasoningConfig reasoning{};
     int answer_now_at = -1;
     bool json_output = false;
 
     [[nodiscard]] bool effective_prefix_cache() const noexcept {
-        if (prefix_cache_override.has_value()) {
-            return *prefix_cache_override;
+        if (runtime.prefix_cache_override.has_value()) {
+            return *runtime.prefix_cache_override;
         }
         return mode == EvalMode::Generate;
     }

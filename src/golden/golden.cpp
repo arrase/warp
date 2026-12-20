@@ -877,8 +877,8 @@ DistributionAgreementReport distribution_agreement(std::span<const float> ref_lo
         report.error = "distribution_agreement rows * vocab overflow";
         return report;
     }
-    const uint64_t total_elems = urows * uvocab;
-    if (ref_logits.size() != total_elems || got_logits.size() != total_elems) {
+    if (const uint64_t total_elems = urows * uvocab;
+        ref_logits.size() != total_elems || got_logits.size() != total_elems) {
         report.error = "distribution_agreement logit span size does not match rows * vocab";
         return report;
     }

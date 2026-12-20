@@ -103,47 +103,133 @@ inline constexpr int32_t kExpectedSlidingWindow = 1024;
     return Result<int32_t>::success(*id);
 }
 
-[[nodiscard]] Result<bool> parse_rope_section(const nlohmann::json& text_cfg,
-                                              Gemma4_12bConfig& out) {
+[[nodiscard]] Result<bool> parse_rope_entry(const nlohmann::json& rope_obj, std::string_view key,
+                                            double& theta, double& factor) {
+    const auto it = rope_obj.find(key);
+    if (it == rope_obj.end() || !it->is_object()) {
+        return Result<bool>::failure(std::format("rope_parameters missing {}", key));
+    }
+    if (!read_f64_field(*it, "rope_theta", theta) || theta <= 0.0) {
+        return Result<bool>::failure(std::format("invalid {}.rope_theta", key));
+    }
+    double parsed_factor = 1.0;
+    if (it->contains("partial_rotary_factor") &&
+        (!read_f64_field(*it, "partial_rotary_factor", parsed_factor) || parsed_factor <= 0.0 ||
+         parsed_factor > 1.0)) {
+        return Result<bool>::failure(std::format("invalid {}.partial_rotary_factor", key));
+    }
+    factor = parsed_factor;
+    return Result<bool>::success(true);
+}
+
+[[nodiscard]] Result<bool> parse_rope_section(const nlohmann::json& text_cfg, RotaryConfig& out) {
     const auto rope_it = text_cfg.find("rope_parameters");
     if (rope_it == text_cfg.end() || !rope_it->is_object()) {
         return Result<bool>::failure("Gemma 4 hf_config.text_config missing rope_parameters");
     }
+    if (auto swa_res = parse_rope_entry(*rope_it, "sliding_attention", out.sliding_theta,
+                                        out.sliding_partial_factor);
+        !swa_res.ok()) {
+        return swa_res;
+    }
+    return parse_rope_entry(*rope_it, "full_attention", out.full_theta, out.full_partial_factor);
+}
 
-    if (const auto swa_it = rope_it->find("sliding_attention");
-        swa_it != rope_it->end() && swa_it->is_object()) {
-        if (!read_f64_field(*swa_it, "rope_theta", out.sliding_rope_theta) ||
-            out.sliding_rope_theta <= 0.0) {
-            return Result<bool>::failure("invalid sliding_attention.rope_theta");
-        }
-        double factor = 1.0;
-        if (swa_it->contains("partial_rotary_factor") &&
-            (!read_f64_field(*swa_it, "partial_rotary_factor", factor) || factor <= 0.0 ||
-             factor > 1.0)) {
-            return Result<bool>::failure("invalid sliding_attention.partial_rotary_factor");
-        }
-        out.sliding_partial_rotary_factor = factor;
-    } else {
-        return Result<bool>::failure("rope_parameters missing sliding_attention");
+[[nodiscard]] Result<bool> parse_geometry_and_norms(const nlohmann::json& hf_cfg,
+                                                    const nlohmann::json& text_cfg,
+                                                    Gemma4_12bConfig& out) {
+    if (!read_i32_field(text_cfg, "vocab_size", out.dims.vocab_size) ||
+        !read_i32_field(text_cfg, "hidden_size", out.dims.hidden_size) ||
+        !read_i32_field(text_cfg, "intermediate_size", out.dims.intermediate_size) ||
+        !read_i32_field(text_cfg, "num_hidden_layers", out.dims.num_hidden_layers) ||
+        !read_i32_field(text_cfg, "num_attention_heads", out.dims.num_attention_heads) ||
+        !read_i32_field(text_cfg, "num_key_value_heads", out.num_key_value_heads) ||
+        !read_i32_field(text_cfg, "num_global_key_value_heads", out.num_global_key_value_heads) ||
+        !read_i32_field(text_cfg, "head_dim", out.head_dim) ||
+        !read_i32_field(text_cfg, "global_head_dim", out.global_head_dim) ||
+        !read_i32_field(text_cfg, "sliding_window", out.sliding_window) ||
+        !read_i32_field(text_cfg, "max_position_embeddings", out.dims.max_position_embeddings)) {
+        return Result<bool>::failure(
+            "Gemma 4 12B text_config missing required integer geometry fields");
     }
 
-    if (const auto full_it = rope_it->find("full_attention");
-        full_it != rope_it->end() && full_it->is_object()) {
-        if (!read_f64_field(*full_it, "rope_theta", out.full_rope_theta) ||
-            out.full_rope_theta <= 0.0) {
-            return Result<bool>::failure("invalid full_attention.rope_theta");
-        }
-        double factor = 1.0;
-        if (full_it->contains("partial_rotary_factor") &&
-            (!read_f64_field(*full_it, "partial_rotary_factor", factor) || factor <= 0.0 ||
-             factor > 1.0)) {
-            return Result<bool>::failure("invalid full_attention.partial_rotary_factor");
-        }
-        out.full_partial_rotary_factor = factor;
+    double eps = 0.0;
+    double softcap = 0.0;
+    if (!read_f64_field(text_cfg, "rms_norm_eps", eps) || eps <= 0.0 ||
+        !read_f64_field(text_cfg, "final_logit_softcapping", softcap) || softcap < 0.0) {
+        return Result<bool>::failure(
+            "Gemma 4 12B text_config missing valid rms_norm_eps or final_logit_softcapping");
+    }
+    out.norm.rms_norm_eps = static_cast<float>(eps);
+    out.final_logit_softcapping = static_cast<float>(softcap);
+    out.norm.embed_scale = round_f32_to_bf16_as_f32(
+        static_cast<float>(std::sqrt(static_cast<double>(out.dims.hidden_size))));
+
+    if (const auto keqv_it = text_cfg.find("attention_k_eq_v");
+        keqv_it != text_cfg.end() && keqv_it->is_boolean()) {
+        out.attention_k_eq_v = keqv_it->get<bool>();
     } else {
-        return Result<bool>::failure("rope_parameters missing full_attention");
+        return Result<bool>::failure("Gemma 4 12B text_config missing attention_k_eq_v");
     }
 
+    if (const auto tie_it = text_cfg.find("tie_word_embeddings");
+        tie_it != text_cfg.end() && tie_it->is_boolean()) {
+        out.norm.tie_word_embeddings = tie_it->get<bool>();
+    } else if (const auto root_tie = hf_cfg.find("tie_word_embeddings");
+               root_tie != hf_cfg.end() && root_tie->is_boolean()) {
+        out.norm.tie_word_embeddings = root_tie->get<bool>();
+    }
+
+    return Result<bool>::success(true);
+}
+
+[[nodiscard]] Result<bool> validate_expected_geometry(const Gemma4_12bConfig& cfg) {
+    if (cfg.dims.num_hidden_layers != kExpectedLayers || cfg.dims.hidden_size != kExpectedHidden ||
+        cfg.dims.intermediate_size != kExpectedIntermediate ||
+        cfg.dims.num_attention_heads != kExpectedHeads ||
+        cfg.num_key_value_heads != kExpectedSwaKvHeads ||
+        cfg.num_global_key_value_heads != kExpectedGlobalKvHeads ||
+        cfg.head_dim != kExpectedSwaHeadDim || cfg.global_head_dim != kExpectedGlobalHeadDim ||
+        cfg.dims.vocab_size != kExpectedVocab || cfg.sliding_window != kExpectedSlidingWindow ||
+        !cfg.attention_k_eq_v) {
+        return Result<bool>::failure(
+            "Gemma 4 12B geometry mismatch against expected 48L/3840H/15360FFN/262144V topology");
+    }
+    return Result<bool>::success(true);
+}
+
+[[nodiscard]] Result<bool> parse_layer_types(const nlohmann::json& text_cfg,
+                                             Gemma4_12bConfig& out) {
+    const auto lt_it = text_cfg.find("layer_types");
+    if (lt_it == text_cfg.end() || !lt_it->is_array() ||
+        lt_it->size() != static_cast<size_t>(out.dims.num_hidden_layers)) {
+        return Result<bool>::failure("Gemma 4 12B text_config missing 48-entry layer_types array");
+    }
+
+    out.layers.is_global.reserve(lt_it->size());
+    out.layers.group_index.reserve(lt_it->size());
+    int swa_count = 0;
+    int global_count = 0;
+    for (const nlohmann::json& item : *lt_it) {
+        if (!item.is_string()) {
+            return Result<bool>::failure("layer_types entries must be strings");
+        }
+        if (const auto kind = item.get<std::string_view>(); kind == "sliding_attention") {
+            out.layers.is_global.push_back(false);
+            out.layers.group_index.push_back(swa_count++);
+        } else if (kind == "full_attention") {
+            out.layers.is_global.push_back(true);
+            out.layers.group_index.push_back(global_count++);
+        } else {
+            return Result<bool>::failure(std::format("unsupported Gemma 4 layer_type '{}'", kind));
+        }
+    }
+    if (swa_count != kExpectedSwaLayers || global_count != kExpectedGlobalLayers) {
+        return Result<bool>::failure(std::format(
+            "expected 40 SWA + 8 Global layers, got {} SWA + {} Global", swa_count, global_count));
+    }
+    out.num_swa_layers = swa_count;
+    out.num_global_layers = global_count;
     return Result<bool>::success(true);
 }
 
@@ -222,8 +308,8 @@ Result<Gemma4_12bConfig> parse_gemma4_12b_config(std::string_view meta_json_text
         return Result<Gemma4_12bConfig>::failure("failed to parse .warp meta JSON object");
     }
 
-    const auto arch_it = meta.find("arch");
-    if (arch_it == meta.end() || !arch_it->is_string() ||
+    if (const auto arch_it = meta.find("arch");
+        arch_it == meta.end() || !arch_it->is_string() ||
         arch_it->get<std::string_view>() != "gemma4_unified") {
         return Result<Gemma4_12bConfig>::failure(
             "expected .warp arch 'gemma4_unified' for Gemma 4 12B runner");
@@ -246,96 +332,16 @@ Result<Gemma4_12bConfig> parse_gemma4_12b_config(std::string_view meta_json_text
         out.model_id = "gemma4:12b";
     }
 
-    if (!read_i32_field(text_cfg, "vocab_size", out.vocab_size) ||
-        !read_i32_field(text_cfg, "hidden_size", out.hidden_size) ||
-        !read_i32_field(text_cfg, "intermediate_size", out.intermediate_size) ||
-        !read_i32_field(text_cfg, "num_hidden_layers", out.num_hidden_layers) ||
-        !read_i32_field(text_cfg, "num_attention_heads", out.num_attention_heads) ||
-        !read_i32_field(text_cfg, "num_key_value_heads", out.num_key_value_heads) ||
-        !read_i32_field(text_cfg, "num_global_key_value_heads", out.num_global_key_value_heads) ||
-        !read_i32_field(text_cfg, "head_dim", out.head_dim) ||
-        !read_i32_field(text_cfg, "global_head_dim", out.global_head_dim) ||
-        !read_i32_field(text_cfg, "sliding_window", out.sliding_window) ||
-        !read_i32_field(text_cfg, "max_position_embeddings", out.max_position_embeddings)) {
-        return Result<Gemma4_12bConfig>::failure(
-            "Gemma 4 12B text_config missing required integer geometry fields");
+    if (auto geom_res = parse_geometry_and_norms(hf_cfg, text_cfg, out); !geom_res.ok()) {
+        return Result<Gemma4_12bConfig>::failure(std::move(geom_res.error));
     }
-
-    double eps = 0.0;
-    double softcap = 0.0;
-    if (!read_f64_field(text_cfg, "rms_norm_eps", eps) || eps <= 0.0 ||
-        !read_f64_field(text_cfg, "final_logit_softcapping", softcap) || softcap < 0.0) {
-        return Result<Gemma4_12bConfig>::failure(
-            "Gemma 4 12B text_config missing valid rms_norm_eps or final_logit_softcapping");
+    if (auto val_res = validate_expected_geometry(out); !val_res.ok()) {
+        return Result<Gemma4_12bConfig>::failure(std::move(val_res.error));
     }
-    out.rms_norm_eps = static_cast<float>(eps);
-    out.final_logit_softcapping = static_cast<float>(softcap);
-    out.embed_scale = round_f32_to_bf16_as_f32(
-        static_cast<float>(std::sqrt(static_cast<double>(out.hidden_size))));
-
-    if (const auto keqv_it = text_cfg.find("attention_k_eq_v");
-        keqv_it != text_cfg.end() && keqv_it->is_boolean()) {
-        out.attention_k_eq_v = keqv_it->get<bool>();
-    } else {
-        return Result<Gemma4_12bConfig>::failure(
-            "Gemma 4 12B text_config missing attention_k_eq_v");
+    if (auto lt_res = parse_layer_types(text_cfg, out); !lt_res.ok()) {
+        return Result<Gemma4_12bConfig>::failure(std::move(lt_res.error));
     }
-
-    if (const auto tie_it = text_cfg.find("tie_word_embeddings");
-        tie_it != text_cfg.end() && tie_it->is_boolean()) {
-        out.tie_word_embeddings = tie_it->get<bool>();
-    } else if (const auto root_tie = hf_cfg.find("tie_word_embeddings");
-               root_tie != hf_cfg.end() && root_tie->is_boolean()) {
-        out.tie_word_embeddings = root_tie->get<bool>();
-    }
-
-    if (out.num_hidden_layers != kExpectedLayers || out.hidden_size != kExpectedHidden ||
-        out.intermediate_size != kExpectedIntermediate ||
-        out.num_attention_heads != kExpectedHeads ||
-        out.num_key_value_heads != kExpectedSwaKvHeads ||
-        out.num_global_key_value_heads != kExpectedGlobalKvHeads ||
-        out.head_dim != kExpectedSwaHeadDim || out.global_head_dim != kExpectedGlobalHeadDim ||
-        out.vocab_size != kExpectedVocab || out.sliding_window != kExpectedSlidingWindow ||
-        !out.attention_k_eq_v) {
-        return Result<Gemma4_12bConfig>::failure(
-            "Gemma 4 12B geometry mismatch against expected 48L/3840H/15360FFN/262144V topology");
-    }
-
-    const auto lt_it = text_cfg.find("layer_types");
-    if (lt_it == text_cfg.end() || !lt_it->is_array() ||
-        lt_it->size() != static_cast<size_t>(out.num_hidden_layers)) {
-        return Result<Gemma4_12bConfig>::failure(
-            "Gemma 4 12B text_config missing 48-entry layer_types array");
-    }
-
-    out.layer_is_global.reserve(lt_it->size());
-    out.layer_group_index.reserve(lt_it->size());
-    int swa_count = 0;
-    int global_count = 0;
-    for (const nlohmann::json& item : *lt_it) {
-        if (!item.is_string()) {
-            return Result<Gemma4_12bConfig>::failure("layer_types entries must be strings");
-        }
-        const std::string_view kind = item.get<std::string_view>();
-        if (kind == "sliding_attention") {
-            out.layer_is_global.push_back(false);
-            out.layer_group_index.push_back(swa_count++);
-        } else if (kind == "full_attention") {
-            out.layer_is_global.push_back(true);
-            out.layer_group_index.push_back(global_count++);
-        } else {
-            return Result<Gemma4_12bConfig>::failure(
-                std::format("unsupported Gemma 4 layer_type '{}'", kind));
-        }
-    }
-    if (swa_count != kExpectedSwaLayers || global_count != kExpectedGlobalLayers) {
-        return Result<Gemma4_12bConfig>::failure(std::format(
-            "expected 40 SWA + 8 Global layers, got {} SWA + {} Global", swa_count, global_count));
-    }
-    out.num_swa_layers = swa_count;
-    out.num_global_layers = global_count;
-
-    if (auto rope_res = parse_rope_section(text_cfg, out); !rope_res.ok()) {
+    if (auto rope_res = parse_rope_section(text_cfg, out.rope); !rope_res.ok()) {
         return Result<Gemma4_12bConfig>::failure(std::move(rope_res.error));
     }
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import struct
@@ -33,6 +34,7 @@ WARP_MAX_SECTIONS = 511
 WARP_MAX_META_BYTES = 64 * 1024 * 1024
 WARP_FILE_HEADER_STRUCT = struct.Struct("<8sIIQIIQ32s56s")
 WARP_SECTION_ENTRY_STRUCT = struct.Struct("<48sQQQII32s16s")
+_CLI_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
 
 
 @dataclass(frozen=True)
@@ -160,6 +162,19 @@ def l2_baseline_filename(model_id: str) -> str:
     raise ValueError(f"unsupported L2 --model-id {model_id!r} (expected one of: {supported})")
 
 
+def _validate_cli_token(value: str, name: str) -> str:
+    if not _CLI_TOKEN_RE.fullmatch(value):
+        raise ValueError(f"invalid {name} {value!r}: expected [A-Za-z0-9][A-Za-z0-9_.:-]*")
+    return value
+
+
+def _resolve_cli_path(path: Path, name: str) -> str:
+    resolved = str(path.resolve())
+    if not resolved or resolved.startswith("-"):
+        raise ValueError(f"invalid {name} path {path!r}")
+    return resolved
+
+
 def run_warp_bench(  # noqa: PLR0913
     build_dir: Path,
     suite: str,
@@ -170,36 +185,39 @@ def run_warp_bench(  # noqa: PLR0913
     level: str = "l1",
     model_id: str | None = None,
 ) -> dict[str, Any]:
+    resolved_output = _resolve_cli_path(output_path, "output_path")
     if level == "l2":
         if model_id is None or warp_file is None:
             raise ValueError("level='l2' requires both model_id and warp_file")
+        safe_model_id = _validate_cli_token(model_id, "model_id")
         cmd = [
             str(build_dir.resolve() / "warp-bench"),
             "--level",
             "l2",
             "--model",
-            model_id,
+            safe_model_id,
             "--file",
-            str(warp_file),
+            _resolve_cli_path(warp_file, "warp_file"),
             "--output",
-            str(output_path),
+            resolved_output,
         ]
-        label = f"l2:{model_id}"
+        label = f"l2:{safe_model_id}"
     elif level == "l1":
+        safe_suite = _validate_cli_token(suite, "suite")
         cmd = [
             str(build_dir.resolve() / "warp-bench"),
             "--level",
             "l1",
             "--suite",
-            suite,
+            safe_suite,
             "--output",
-            str(output_path),
+            resolved_output,
         ]
         if warp_file is not None:
-            cmd.extend(["--file", str(warp_file)])
+            cmd.extend(["--file", _resolve_cli_path(warp_file, "warp_file")])
         if reference_path is not None:
-            cmd.extend(["--reference", str(reference_path)])
-        label = suite
+            cmd.extend(["--reference", _resolve_cli_path(reference_path, "reference_path")])
+        label = safe_suite
     else:
         raise ValueError(f"unsupported benchmark level {level!r} (expected 'l1' or 'l2')")
 
@@ -208,7 +226,7 @@ def run_warp_bench(  # noqa: PLR0913
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
         raise RuntimeError(f"warp-bench ({label}) failed: {detail}")
-    return load_json(output_path)
+    return load_json(Path(resolved_output))
 
 
 def run_bench_diff(baseline_path: Path, current_path: Path) -> bool:

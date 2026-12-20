@@ -78,13 +78,15 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] bool supports_full_resident_graphs() const noexcept override { return true; }
     [[nodiscard]] float* d_decode_logits_buffer() noexcept override { return d_decode_logits_; }
     [[nodiscard]] int max_logits_rows() const noexcept override { return max_logits_rows_; }
-    [[nodiscard]] void* d_prefill_norm_buffer() noexcept override { return d_norm_bf16_; }
+    [[nodiscard]] uint16_t* d_prefill_norm_buffer() noexcept override {
+        return reinterpret_cast<uint16_t*>(d_norm_bf16_);
+    }
 
     [[nodiscard]] warp_status_t prepare_for_capture(int max_decode_rows, int max_kv_len,
                                                     cudaStream_t stream) override;
 
     [[nodiscard]] warp_status_t forward_prefill_chunk(const scheduler::PrefillRunArgs& args,
-                                                      void* d_final_norm_bf16_out,
+                                                      uint16_t* d_final_norm_bf16_out,
                                                       bool compute_all_norm_rows,
                                                       cudaStream_t stream) override;
 
@@ -92,7 +94,7 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
                                                      float* d_logits_out,
                                                      cudaStream_t stream) override;
 
-    [[nodiscard]] warp_status_t forward_lm_head_rows(const void* d_norm_bf16, int64_t rows,
+    [[nodiscard]] warp_status_t forward_lm_head_rows(const uint16_t* d_norm_bf16, int64_t rows,
                                                      float* d_logits_f32_out,
                                                      cudaStream_t stream) override;
 

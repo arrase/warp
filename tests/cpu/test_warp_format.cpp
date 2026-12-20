@@ -1409,12 +1409,12 @@ uint8_t encode_e4m3_oracle_f64(double value) noexcept {
     const size_t lo = (hi > 0U) ? (hi - 1U) : 0U;
     const double d_lo = a - kMag[lo];
     const double d_hi = kMag[hi] - a;
-    const size_t best = (d_hi < d_lo) ? hi : ((d_hi == d_lo && (lo & 1U) != 0U) ? hi : lo);
+    const size_t best = (d_hi < d_lo) ? hi : ((!(d_hi > d_lo) && (lo & 1U) != 0U) ? hi : lo);
     return static_cast<uint8_t>(sign | static_cast<uint8_t>(best));
 }
 
 uint8_t compute_ue8m0_oracle_f64(double amax) noexcept {
-    if (amax == 0.0) {
+    if (amax <= 0.0) {
         return kWarpMxfp8ScaleUnit;
     }
     int e = static_cast<int>(std::floor(std::log2(amax / 448.0))) - 1;

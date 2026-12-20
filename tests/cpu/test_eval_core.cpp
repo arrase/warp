@@ -311,16 +311,16 @@ TEST(EvalCoreCliTest, ParsesAllFlagsDefaultsAndPrefixCacheOverrides) {
         ASSERT_TRUE(res.ok()) << res.error;
         EXPECT_EQ(res.options.mode, EvalMode::Generate);
         EXPECT_EQ(res.options.repeat, 1);
-        EXPECT_EQ(res.options.chunk_sizes, (std::vector<int>{512}));
-        EXPECT_EQ(res.options.lm_head_micro_batch, 64);
+        EXPECT_EQ(res.options.runtime.chunk_sizes, (std::vector<int>{512}));
+        EXPECT_EQ(res.options.runtime.lm_head_micro_batch, 64);
         EXPECT_EQ(res.options.max_tokens, 128);
-        EXPECT_EQ(res.options.max_context, 32768);
-        EXPECT_EQ(res.options.device_index, 0);
-        EXPECT_FALSE(res.options.tied_bf16_lm_head);
+        EXPECT_EQ(res.options.runtime.max_context, 32768);
+        EXPECT_EQ(res.options.runtime.device_index, 0);
+        EXPECT_FALSE(res.options.runtime.tied_bf16_lm_head);
         EXPECT_TRUE(res.options.effective_prefix_cache());
-        EXPECT_FALSE(res.options.no_cuda_graphs);
-        EXPECT_DOUBLE_EQ(res.options.max_nats, 0.05);
-        EXPECT_DOUBLE_EQ(res.options.near_tie_tol, 1e-3);
+        EXPECT_FALSE(res.options.runtime.no_cuda_graphs);
+        EXPECT_DOUBLE_EQ(res.options.gates.max_nats, 0.05);
+        EXPECT_DOUBLE_EQ(res.options.gates.near_tie_tol, 1e-3);
         EXPECT_EQ(res.options.answer_now_at, -1);
         EXPECT_TRUE(res.options.reasoning.enable_thinking);
     }
@@ -406,20 +406,20 @@ TEST(EvalCoreCliTest, ParsesAllFlagsDefaultsAndPrefixCacheOverrides) {
         EXPECT_EQ(o.mode, EvalMode::ForcedScore);
         EXPECT_EQ(o.golden_dir, "/tmp/golden_dir");
         EXPECT_EQ(o.repeat, 3);
-        EXPECT_EQ(o.chunk_sizes, (std::vector<int>{512, 256}));
-        EXPECT_EQ(o.lm_head_micro_batch, 32);
+        EXPECT_EQ(o.runtime.chunk_sizes, (std::vector<int>{512, 256}));
+        EXPECT_EQ(o.runtime.lm_head_micro_batch, 32);
         EXPECT_EQ(o.max_tokens, 64);
-        EXPECT_EQ(o.max_context, 8192);
-        EXPECT_EQ(o.device_index, 1);
-        EXPECT_TRUE(o.tied_bf16_lm_head);
+        EXPECT_EQ(o.runtime.max_context, 8192);
+        EXPECT_EQ(o.runtime.device_index, 1);
+        EXPECT_TRUE(o.runtime.tied_bf16_lm_head);
         EXPECT_TRUE(o.effective_prefix_cache());
-        EXPECT_TRUE(o.no_cuda_graphs);
-        EXPECT_DOUBLE_EQ(o.max_nats, 0.04);
-        ASSERT_TRUE(o.max_ppl.has_value());
-        EXPECT_DOUBLE_EQ(*o.max_ppl, 12.5);
-        ASSERT_TRUE(o.max_ppl_ratio.has_value());
-        EXPECT_DOUBLE_EQ(*o.max_ppl_ratio, 1.02);
-        EXPECT_DOUBLE_EQ(o.near_tie_tol, 0.005);
+        EXPECT_TRUE(o.runtime.no_cuda_graphs);
+        EXPECT_DOUBLE_EQ(o.gates.max_nats, 0.04);
+        ASSERT_TRUE(o.gates.max_ppl.has_value());
+        EXPECT_DOUBLE_EQ(*o.gates.max_ppl, 12.5);
+        ASSERT_TRUE(o.gates.max_ppl_ratio.has_value());
+        EXPECT_DOUBLE_EQ(*o.gates.max_ppl_ratio, 1.02);
+        EXPECT_DOUBLE_EQ(o.gates.near_tie_tol, 0.005);
         EXPECT_FLOAT_EQ(o.sampling.temperature, 0.7F);
         EXPECT_EQ(o.sampling.top_k, 40);
         EXPECT_FLOAT_EQ(o.sampling.top_p, 0.95F);
@@ -610,7 +610,7 @@ TEST(EvalCoreGenerateTest, GeneratesDecodesRepeatsAndHandlesAnswerNow) {
         opts.mode = EvalMode::Generate;
         opts.tokens_csv = "2,3";
         opts.repeat = 2;
-        opts.prefix_cache_override = false;
+        opts.runtime.prefix_cache_override = false;
 
         const EvalRunSummary sum = run_eval(opts, eng, &vocab);
         EXPECT_TRUE(sum.passed) << sum.error;
@@ -767,8 +767,8 @@ TEST(EvalCorePplGateTest, PassesRepeatChunkSizesAndCatchesRedControls) {
         opts.mode = EvalMode::PplGate;
         opts.tokens_csv = "2,3,4,5";
         opts.repeat = 2;
-        opts.chunk_sizes = {512, 256};
-        opts.max_ppl = 3.0;
+        opts.runtime.chunk_sizes = {512, 256};
+        opts.gates.max_ppl = 3.0;
 
         const EvalRunSummary sum = run_eval(opts, eng);
         EXPECT_TRUE(sum.passed) << sum.error;
@@ -859,7 +859,7 @@ TEST(EvalCorePplGateTest, PassesRepeatChunkSizesAndCatchesRedControls) {
         EXPECT_FALSE(fail_sum.passed);
         EXPECT_NE(fail_sum.error.find("max_ppl_ratio"), std::string::npos) << fail_sum.error;
 
-        opts.max_ppl_ratio = 1.20;
+        opts.gates.max_ppl_ratio = 1.20;
         const EvalRunSummary ok_sum = run_eval(opts, eng);
         EXPECT_TRUE(ok_sum.passed) << ok_sum.error;
         ASSERT_TRUE(ok_sum.ref_ppl.has_value());
@@ -887,8 +887,8 @@ TEST(EvalCoreForcedScoreTest, PassesUnderGateAndCatchesDivergenceAndCorruption) 
         opts.mode = EvalMode::ForcedScore;
         opts.golden_dir = tmp.path;
         opts.repeat = 2;
-        opts.chunk_sizes = {512, 256};
-        opts.max_nats = 0.05;
+        opts.runtime.chunk_sizes = {512, 256};
+        opts.gates.max_nats = 0.05;
 
         const EvalRunSummary sum = run_eval(opts, eng);
         EXPECT_TRUE(sum.passed) << sum.error;
@@ -912,7 +912,7 @@ TEST(EvalCoreForcedScoreTest, PassesUnderGateAndCatchesDivergenceAndCorruption) 
         EvalCliOptions opts{};
         opts.mode = EvalMode::ForcedScore;
         opts.golden_dir = tmp.path;
-        opts.max_nats = 0.05;
+        opts.gates.max_nats = 0.05;
 
         const EvalRunSummary sum = run_eval(opts, eng);
         EXPECT_FALSE(sum.passed);
@@ -996,7 +996,7 @@ TEST(EvalCoreDistributionAgreementTest, SlicesTrailingRowsPassesAndCatchesKldFai
         opts.mode = EvalMode::DistributionAgreement;
         opts.golden_dir = tmp.path;
         opts.repeat = 2;
-        opts.max_nats = 0.05;
+        opts.gates.max_nats = 0.05;
 
         const EvalRunSummary sum = run_eval(opts, eng);
         EXPECT_TRUE(sum.passed) << sum.error;
@@ -1028,7 +1028,7 @@ TEST(EvalCoreDistributionAgreementTest, SlicesTrailingRowsPassesAndCatchesKldFai
         EvalCliOptions opts{};
         opts.mode = EvalMode::DistributionAgreement;
         opts.golden_dir = tmp.path;
-        opts.max_nats = 0.05;
+        opts.gates.max_nats = 0.05;
 
         const EvalRunSummary sum = run_eval(opts, eng);
         EXPECT_FALSE(sum.passed);
@@ -1079,7 +1079,7 @@ TEST(EvalCoreRepeatAndJsonSafetyTest,
         opts.mode = EvalMode::Generate;
         opts.tokens_csv = "2,3";
         opts.repeat = 3;
-        opts.prefix_cache_override = true;
+        opts.runtime.prefix_cache_override = true;
 
         const EvalRunSummary sum = run_eval(opts, eng);
         EXPECT_TRUE(sum.passed) << sum.error;
@@ -1103,7 +1103,7 @@ TEST(EvalCoreRepeatAndJsonSafetyTest,
         opts.mode = EvalMode::ForcedScore;
         opts.golden_dir = tmp.path;
         opts.repeat = 3;
-        opts.prefix_cache_override = true;
+        opts.runtime.prefix_cache_override = true;
 
         const EvalRunSummary sum = run_eval(opts, eng);
         EXPECT_TRUE(sum.passed) << sum.error;
@@ -1142,7 +1142,7 @@ TEST(EvalCoreRepeatAndJsonSafetyTest,
             out.argmax_ids = {5};
             return WARP_OK;
         };
-        opts.prefix_cache_override = true;
+        opts.runtime.prefix_cache_override = true;
         const EvalRunSummary warm_sum = run_eval(opts, warm_eng);
         EXPECT_FALSE(warm_sum.passed);
         EXPECT_NE(warm_sum.error.find("prefix cache"), std::string::npos) << warm_sum.error;

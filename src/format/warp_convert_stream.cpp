@@ -154,70 +154,83 @@ Result<bool> quantize_planned_int4(const SafetensorsCheckpoint& ckpt, const Plan
                                      num_threads);
 }
 
-Result<bool> quantize_mxfp8_chunk_tiles(std::span<const std::byte> src_data, uint64_t total_rows,
-                                        uint64_t cols, uint64_t chunk_row0, uint64_t chunk_row1,
-                                        std::span<uint8_t> codes_chunk,
-                                        std::span<uint8_t> scales_buf, size_t active_threads,
-                                        std::string_view tensor_name) {
-    const uint64_t chunk_rows = chunk_row1 - chunk_row0;
-    const uint64_t chunk_tiles =
-        (chunk_rows + kWarpMxfp8ScaleTileRows - 1ULL) / kWarpMxfp8ScaleTileRows;
+struct Mxfp8ChunkJob {
+    std::span<const std::byte> src_data;
+    uint64_t total_rows = 0;
+    uint64_t cols = 0;
+    uint64_t chunk_row0 = 0;
+    uint64_t chunk_row1 = 0;
+    std::span<uint8_t> codes_chunk;
+    std::span<uint8_t> scales_buf;
+    std::string_view tensor_name;
+};
 
+struct Mxfp8ChunkPoolState {
+    const Mxfp8ChunkJob* job = nullptr;
+    uint64_t chunk_tiles = 0;
     std::atomic<uint64_t> next_tile{0};
     std::atomic<bool> failed{false};
     std::atomic<const char*> fatal_err{nullptr};
+};
 
-    auto worker = [&]() noexcept {
-        try {
-            std::vector<uint16_t> tile_bf16;
-            while (!failed.load()) {
-                const uint64_t local_tile = next_tile.fetch_add(1ULL);
-                if (local_tile >= chunk_tiles) {
-                    return;
-                }
-                const uint64_t r0 = chunk_row0 + (local_tile * kWarpMxfp8ScaleTileRows);
-                const uint64_t r1 = std::min<uint64_t>(chunk_row1, r0 + kWarpMxfp8ScaleTileRows);
-                const uint64_t tile_rows = r1 - r0;
-                const auto tile_elems = static_cast<size_t>(tile_rows * cols);
-                tile_bf16.resize(tile_elems);
-                const auto src_byte_offset = static_cast<size_t>(r0 * cols * sizeof(uint16_t));
-                std::memcpy(tile_bf16.data(), src_data.data() + src_byte_offset,
-                            tile_elems * sizeof(uint16_t));
-
-                const auto codes_offset = static_cast<size_t>((r0 - chunk_row0) * cols);
-                if (!quantize_mxfp8_g32_bf16_row_range(
-                        tile_bf16, total_rows, cols, r0, r1,
-                        codes_chunk.subspan(codes_offset, tile_elems), scales_buf)) {
-                    failed.store(true);
-                    return;
-                }
+void run_mxfp8_chunk_worker(Mxfp8ChunkPoolState& state) noexcept {
+    const Mxfp8ChunkJob& job = *state.job;
+    try {
+        std::vector<uint16_t> tile_bf16;
+        while (!state.failed.load()) {
+            const uint64_t local_tile = state.next_tile.fetch_add(1ULL);
+            if (local_tile >= state.chunk_tiles) {
+                return;
             }
-        } catch (const std::bad_alloc&) {
-            fatal_err.store("MXFP8 quantization out of memory");
-            failed.store(true);
-        } catch (const std::exception&) {
-            fatal_err.store("MXFP8 quantization threw unexpected exception");
-            failed.store(true);
+            const uint64_t r0 = job.chunk_row0 + (local_tile * kWarpMxfp8ScaleTileRows);
+            const uint64_t r1 = std::min<uint64_t>(job.chunk_row1, r0 + kWarpMxfp8ScaleTileRows);
+            const uint64_t tile_rows = r1 - r0;
+            const auto tile_elems = static_cast<size_t>(tile_rows * job.cols);
+            tile_bf16.resize(tile_elems);
+            const auto src_byte_offset = static_cast<size_t>(r0 * job.cols * sizeof(uint16_t));
+            std::memcpy(tile_bf16.data(), job.src_data.data() + src_byte_offset,
+                        tile_elems * sizeof(uint16_t));
+
+            const auto codes_offset = static_cast<size_t>((r0 - job.chunk_row0) * job.cols);
+            if (!quantize_mxfp8_g32_bf16_row_range(
+                    tile_bf16, job.total_rows, job.cols, r0, r1,
+                    job.codes_chunk.subspan(codes_offset, tile_elems), job.scales_buf)) {
+                state.failed.store(true);
+                return;
+            }
         }
-    };
+    } catch (const std::bad_alloc&) {
+        state.fatal_err.store("MXFP8 quantization out of memory");
+        state.failed.store(true);
+    } catch (const std::exception&) {
+        state.fatal_err.store("MXFP8 quantization threw unexpected exception");
+        state.failed.store(true);
+    }
+}
+
+Result<bool> quantize_mxfp8_chunk_tiles(const Mxfp8ChunkJob& job, size_t active_threads) {
+    const uint64_t chunk_rows = job.chunk_row1 - job.chunk_row0;
+    Mxfp8ChunkPoolState state;
+    state.job = &job;
+    state.chunk_tiles = (chunk_rows + kWarpMxfp8ScaleTileRows - 1ULL) / kWarpMxfp8ScaleTileRows;
 
     if (active_threads <= 1U) {
-        worker();
+        run_mxfp8_chunk_worker(state);
     } else {
         std::vector<std::jthread> pool;
         pool.reserve(active_threads - 1U);
         for (size_t i = 1; i < active_threads; ++i) {
-            pool.emplace_back(worker);
+            pool.emplace_back(run_mxfp8_chunk_worker, std::ref(state));
         }
-        worker();
+        run_mxfp8_chunk_worker(state);
     }
 
-    if (const char* fatal = fatal_err.load(); fatal != nullptr) {
+    if (const char* fatal = state.fatal_err.load(); fatal != nullptr) {
         return Result<bool>::failure(fatal);
     }
-    if (failed.load()) {
+    if (state.failed.load()) {
         return Result<bool>::failure("failed to quantize MXFP8 tensor '" +
-                                     std::string(tensor_name) +
+                                     std::string(job.tensor_name) +
                                      "' (non-finite weight or invalid dimensions)");
     }
     return Result<bool>::success(true);
@@ -235,8 +248,8 @@ Result<bool> stream_mxfp8_tensor(WarpWriter& writer, const SafetensorsCheckpoint
         return Result<bool>::failure(std::move(bytes_res.error));
     }
     const std::span<const std::byte> src_data = *bytes_res.value;
-    uint64_t expected_src_bytes = 0;
-    if (!checked_mul_u64(pt.desc.data_size, sizeof(uint16_t), expected_src_bytes) ||
+    if (uint64_t expected_src_bytes = 0;
+        !checked_mul_u64(pt.desc.data_size, sizeof(uint16_t), expected_src_bytes) ||
         src_data.size() != expected_src_bytes) {
         return Result<bool>::failure("source byte size mismatch for MXFP8 tensor '" + pt.desc.name +
                                      "'");
@@ -265,10 +278,17 @@ Result<bool> stream_mxfp8_tensor(WarpWriter& writer, const SafetensorsCheckpoint
         const auto active_threads = static_cast<size_t>(std::min<uint64_t>(requested, chunk_tiles));
 
         codes_chunk.resize(static_cast<size_t>(chunk_rows * cols));
-        if (auto q_res =
-                quantize_mxfp8_chunk_tiles(src_data, total_rows, cols, chunk_row0, chunk_row1,
-                                           codes_chunk, scales_buf, active_threads, pt.desc.name);
-            !q_res.ok()) {
+        const Mxfp8ChunkJob job{
+            .src_data = src_data,
+            .total_rows = total_rows,
+            .cols = cols,
+            .chunk_row0 = chunk_row0,
+            .chunk_row1 = chunk_row1,
+            .codes_chunk = codes_chunk,
+            .scales_buf = scales_buf,
+            .tensor_name = pt.desc.name,
+        };
+        if (auto q_res = quantize_mxfp8_chunk_tiles(job, active_threads); !q_res.ok()) {
             ckpt.advise_dontneed(src_name);
             return q_res;
         }

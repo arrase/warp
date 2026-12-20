@@ -548,7 +548,7 @@ def apply_logit_softcap_f32(logits: np.ndarray, cap: float) -> np.ndarray:
     logits_f32 = np.asarray(logits, dtype=np.float32)
     if not bool(np.isfinite(logits_f32).all()):
         raise GoldenError("apply_logit_softcap_f32 input contains non-finite values (NaN or Inf)")
-    if cap == 0.0:
+    if cap <= 0.0:
         return np.array(logits_f32, dtype=np.float32, copy=True)
     scaled = logits_f32.astype(np.float64) / float(cap)
     return np.asarray(float(cap) * np.tanh(scaled), dtype=np.float32)
@@ -889,6 +889,39 @@ def _accumulate_lm_head_tile(
         acc.target_logits[tok_start + local_rows] = tile_f64[local_rows, targets_chunk[local_rows] - v_start]
 
 
+def _validate_embed_slice(tensor_slice: _TensorSlice, hidden_size: int) -> int:
+    dtype_name = tensor_slice.get_dtype()
+    if dtype_name not in ALLOWED_FLOAT_DTYPES:
+        raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{EMBED_TOKENS_TENSOR}'")
+    shape = list(tensor_slice.get_shape())
+    if len(shape) != MATRIX_NDIM or shape[1] != hidden_size or shape[0] <= 0:
+        raise GoldenError(
+            f"tensor '{EMBED_TOKENS_TENSOR}' shape {shape} incompatible with activation width {hidden_size}"
+        )
+    return int(shape[0])
+
+
+def _finalize_lm_head_result(
+    acc: _LmHeadAccumulator,
+    lm_head_logits: np.ndarray | None,
+) -> _LmHeadEvalResult:
+    target_logprobs_f64 = (acc.target_logits - acc.lse_max) - np.log(acc.lse_sum)
+    ref_mean_nll = float(-np.mean(target_logprobs_f64))
+    try:
+        ref_ppl = float(math.exp(ref_mean_nll))
+    except OverflowError as exc:
+        raise GoldenError("computed reference perplexity overflowed") from exc
+    if not math.isfinite(ref_mean_nll) or not math.isfinite(ref_ppl):
+        raise GoldenError("computed reference metrics are non-finite")
+    return _LmHeadEvalResult(
+        lm_head_logits=lm_head_logits,
+        ref_target_logprobs=target_logprobs_f64.astype(np.float32),
+        ref_top1_ids=acc.best_id,
+        ref_mean_nll=ref_mean_nll,
+        ref_ppl=ref_ppl,
+    )
+
+
 def _eval_lm_head_streaming(  # noqa: PLR0913
     weight_map: dict[str, Path],
     lm_head_in_bf16: np.ndarray,
@@ -906,15 +939,7 @@ def _eval_lm_head_streaming(  # noqa: PLR0913
     with contextlib.ExitStack() as stack:
         reader = _open_shard(stack, shard_path)
         tensor_slice = reader.get_slice(EMBED_TOKENS_TENSOR)
-        dtype_name = tensor_slice.get_dtype()
-        if dtype_name not in ALLOWED_FLOAT_DTYPES:
-            raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{EMBED_TOKENS_TENSOR}'")
-        shape = list(tensor_slice.get_shape())
-        if len(shape) != MATRIX_NDIM or shape[1] != hidden_size or shape[0] <= 0:
-            raise GoldenError(
-                f"tensor '{EMBED_TOKENS_TENSOR}' shape {shape} incompatible with activation width {hidden_size}"
-            )
-        vocab_size = int(shape[0])
+        vocab_size = _validate_embed_slice(tensor_slice, hidden_size)
 
         lm_head_logits = (
             np.empty((seq_len - logit_start, vocab_size), dtype=np.float32) if logit_start is not None else None
@@ -944,21 +969,7 @@ def _eval_lm_head_streaming(  # noqa: PLR0913
                 if tok_start < eval_end:
                     _accumulate_lm_head_tile(acc, tile[: eval_end - tok_start], tok_start, v_start)
 
-    target_logprobs_f64 = (acc.target_logits - acc.lse_max) - np.log(acc.lse_sum)
-    ref_mean_nll = float(-np.mean(target_logprobs_f64))
-    try:
-        ref_ppl = float(math.exp(ref_mean_nll))
-    except OverflowError as exc:
-        raise GoldenError("computed reference perplexity overflowed") from exc
-    if not math.isfinite(ref_mean_nll) or not math.isfinite(ref_ppl):
-        raise GoldenError("computed reference metrics are non-finite")
-    return _LmHeadEvalResult(
-        lm_head_logits=lm_head_logits,
-        ref_target_logprobs=target_logprobs_f64.astype(np.float32),
-        ref_top1_ids=acc.best_id,
-        ref_mean_nll=ref_mean_nll,
-        ref_ppl=ref_ppl,
-    )
+    return _finalize_lm_head_result(acc, lm_head_logits)
 
 
 def capture_runner_eval_package(  # noqa: PLR0913

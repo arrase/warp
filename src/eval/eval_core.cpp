@@ -3,6 +3,7 @@
 #include "warp/warp_format.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <charconv>
 #include <cmath>
@@ -122,19 +123,19 @@ template <typename IntT>
 
 [[nodiscard]] bool apply_bool_flag(std::string_view arg, EvalCliOptions& opts) noexcept {
     if (arg == "--tied-bf16-lm-head") {
-        opts.tied_bf16_lm_head = true;
+        opts.runtime.tied_bf16_lm_head = true;
         return true;
     }
     if (arg == "--prefix-cache") {
-        opts.prefix_cache_override = true;
+        opts.runtime.prefix_cache_override = true;
         return true;
     }
     if (arg == "--no-prefix-cache") {
-        opts.prefix_cache_override = false;
+        opts.runtime.prefix_cache_override = false;
         return true;
     }
     if (arg == "--no-cuda-graphs") {
-        opts.no_cuda_graphs = true;
+        opts.runtime.no_cuda_graphs = true;
         return true;
     }
     if (arg == "--enable-thinking") {
@@ -211,7 +212,7 @@ template <typename IntT>
             res.error = std::move(chunks.error);
             return false;
         }
-        res.options.chunk_sizes = std::move(*chunks.value);
+        res.options.runtime.chunk_sizes = std::move(*chunks.value);
         return true;
     }
     matched = false;
@@ -238,7 +239,7 @@ template <typename IntT>
             res.error = "--lm-head-micro-batch must be an integer > 0";
             return false;
         }
-        res.options.lm_head_micro_batch = m;
+        res.options.runtime.lm_head_micro_batch = m;
         return true;
     }
     if (arg == "--max-tokens") {
@@ -256,7 +257,7 @@ template <typename IntT>
             res.error = "--max-context must be an integer > 0";
             return false;
         }
-        res.options.max_context = n;
+        res.options.runtime.max_context = n;
         return true;
     }
     if (arg == "--device") {
@@ -265,7 +266,7 @@ template <typename IntT>
             res.error = "--device must be an integer >= 0";
             return false;
         }
-        res.options.device_index = d;
+        res.options.runtime.device_index = d;
         return true;
     }
     matched = false;
@@ -282,7 +283,7 @@ template <typename IntT>
             res.error = "--max-nats must be a finite number > 0";
             return false;
         }
-        res.options.max_nats = v;
+        res.options.gates.max_nats = v;
         return true;
     }
     if (arg == "--max-ppl") {
@@ -291,7 +292,7 @@ template <typename IntT>
             res.error = "--max-ppl must be a finite number > 0";
             return false;
         }
-        res.options.max_ppl = v;
+        res.options.gates.max_ppl = v;
         return true;
     }
     if (arg == "--max-ppl-ratio") {
@@ -300,7 +301,7 @@ template <typename IntT>
             res.error = "--max-ppl-ratio must be a finite number > 0";
             return false;
         }
-        res.options.max_ppl_ratio = v;
+        res.options.gates.max_ppl_ratio = v;
         return true;
     }
     if (arg == "--near-tie-tol") {
@@ -309,7 +310,7 @@ template <typename IntT>
             res.error = "--near-tie-tol must be a finite number >= 0";
             return false;
         }
-        res.options.near_tie_tol = v;
+        res.options.gates.near_tie_tol = v;
         return true;
     }
     matched = false;
@@ -446,6 +447,53 @@ template <typename IntT>
     }
     matched = false;
     return true;
+}
+
+[[nodiscard]] bool parse_value_flag(std::string_view arg, std::span<const std::string_view> args,
+                                    size_t& index, EvalCliParseResult& res) {
+    using ValueFlagParser = bool (*)(std::string_view, std::span<const std::string_view>, size_t&,
+                                     EvalCliParseResult&, bool&);
+    constexpr std::array kParsers{
+        &parse_core_value_flag, &parse_runtime_int_flag, &parse_gate_flag,
+        &parse_sampling_flag,   &parse_reasoning_flag,
+    };
+    for (const ValueFlagParser parser : kParsers) {
+        bool matched = false;
+        if (!parser(arg, args, index, res, matched)) {
+            return false;
+        }
+        if (matched) {
+            return true;
+        }
+    }
+    res.error = std::format("unknown argument '{}'", arg);
+    res.show_usage = true;
+    return false;
+}
+
+void validate_eval_cli_options(EvalCliParseResult& res) {
+    if (res.options.warp_path.empty()) {
+        res.error = "--file <path.warp> is required";
+        res.show_usage = true;
+        return;
+    }
+    if ((res.options.mode == EvalMode::ForcedScore ||
+         res.options.mode == EvalMode::DistributionAgreement) &&
+        res.options.golden_dir.empty()) {
+        res.error = std::format("--golden <dir> is required for --mode {}",
+                                eval_mode_name(res.options.mode));
+        res.show_usage = true;
+        return;
+    }
+    if (res.options.tokens_csv.empty() && res.options.tokens_json_path.empty() &&
+        res.options.golden_dir.empty()) {
+        res.error = "one of --tokens, --tokens-json, or --golden is required";
+        res.show_usage = true;
+        return;
+    }
+    if (res.options.gates.max_ppl_ratio.has_value() && res.options.golden_dir.empty()) {
+        res.error = "--max-ppl-ratio requires --golden <dir>";
+    }
 }
 
 [[nodiscard]] Result<std::vector<int32_t>> parse_json_token_array(const nlohmann::json& arr) {
@@ -588,6 +636,78 @@ struct GeneratePassOutput {
     bool answer_now_triggered = false;
 };
 
+void record_generate_event(const warp::scheduler::StepEvent& ev, GeneratePassOutput& out,
+                           std::string& event_err) {
+    if (!event_err.empty()) {
+        return;
+    }
+    if (ev.status != WARP_OK) {
+        event_err =
+            std::format("generation step event failed with status {}", static_cast<int>(ev.status));
+        return;
+    }
+    if (!std::isfinite(ev.logprob)) {
+        event_err = std::format("non-finite logprob emitted at token index {}", out.tokens.size());
+        return;
+    }
+    out.tokens.push_back(ev.token_id);
+    out.logprobs.push_back(ev.logprob);
+    out.phases.push_back(ev.phase);
+    if (ev.is_forced) {
+        ++out.forced_count;
+    }
+}
+
+[[nodiscard]] std::string maybe_trigger_answer_now(uint64_t req_id, int answer_now_at,
+                                                   bool finished,
+                                                   warp::scheduler::PipeAEngineFacade& engine,
+                                                   GeneratePassOutput& out) {
+    if (out.answer_now_triggered || finished || !std::cmp_equal(out.tokens.size(), answer_now_at)) {
+        return {};
+    }
+    if (const warp_status_t st = engine.answer_now(req_id); st != WARP_OK) {
+        return std::format("engine.answer_now failed with status {}", static_cast<int>(st));
+    }
+    out.answer_now_triggered = true;
+    return {};
+}
+
+[[nodiscard]] std::string step_generate_until_answer_now(uint64_t req_id, int answer_now_at,
+                                                         size_t prompt_len,
+                                                         warp::scheduler::PipeAEngineFacade& engine,
+                                                         GeneratePassOutput& out) {
+    std::string event_err;
+    bool finished = false;
+    size_t silent_steps = 0U;
+    while (!finished) {
+        bool got_any = false;
+        auto on_step = [&got_any, &finished, &out,
+                        &event_err](const warp::scheduler::StepEvent& ev) {
+            got_any = true;
+            finished = finished || ev.is_finished;
+            record_generate_event(ev, out, event_err);
+        };
+        if (const warp_status_t st = engine.step(on_step); st != WARP_OK) {
+            return std::format("engine.step failed with status {}", static_cast<int>(st));
+        }
+        if (!event_err.empty()) {
+            return event_err;
+        }
+        if (std::string err =
+                maybe_trigger_answer_now(req_id, answer_now_at, finished, engine, out);
+            !err.empty()) {
+            return err;
+        }
+        if (got_any) {
+            silent_steps = 0U;
+        } else {
+            ++silent_steps;
+            finished = !out.tokens.empty() || silent_steps > prompt_len;
+        }
+    }
+    return {};
+}
+
 [[nodiscard]] Result<GeneratePassOutput>
 execute_generate_pass(const EvalCliOptions& opts, const std::vector<int32_t>& prompt,
                       uint64_t req_id, warp::scheduler::PipeAEngineFacade& engine) {
@@ -604,96 +724,83 @@ execute_generate_pass(const EvalCliOptions& opts, const std::vector<int32_t>& pr
     }
 
     GeneratePassOutput out;
-    std::string event_err;
-    auto handle_event = [&](const warp::scheduler::StepEvent& ev) {
-        if (!event_err.empty()) {
-            return;
+    if (opts.max_tokens != 0 && opts.answer_now_at > 0) {
+        if (std::string err = step_generate_until_answer_now(req_id, opts.answer_now_at,
+                                                             prompt.size(), engine, out);
+            !err.empty()) {
+            return Result<GeneratePassOutput>::failure(std::move(err));
         }
-        if (ev.status != WARP_OK) {
-            event_err = std::format("generation step event failed with status {}",
-                                    static_cast<int>(ev.status));
-            return;
-        }
-        if (!std::isfinite(ev.logprob)) {
-            event_err =
-                std::format("non-finite logprob emitted at token index {}", out.tokens.size());
-            return;
-        }
-        out.tokens.push_back(ev.token_id);
-        out.logprobs.push_back(ev.logprob);
-        out.phases.push_back(ev.phase);
-        if (ev.is_forced) {
-            ++out.forced_count;
-        }
-    };
+        return Result<GeneratePassOutput>::success(std::move(out));
+    }
 
-    if (opts.max_tokens == 0 || opts.answer_now_at < 0) {
-        if (const warp_status_t st = engine.run_until_idle(handle_event); st != WARP_OK) {
-            return Result<GeneratePassOutput>::failure(
-                std::format("engine.run_until_idle failed with status {}", static_cast<int>(st)));
-        }
-    } else if (opts.answer_now_at == 0) {
+    if (opts.max_tokens != 0 && opts.answer_now_at == 0) {
         if (const warp_status_t st = engine.answer_now(req_id); st != WARP_OK) {
             return Result<GeneratePassOutput>::failure(
                 std::format("engine.answer_now failed with status {}", static_cast<int>(st)));
         }
         out.answer_now_triggered = true;
-        if (const warp_status_t st = engine.run_until_idle(handle_event); st != WARP_OK) {
-            return Result<GeneratePassOutput>::failure(
-                std::format("engine.run_until_idle failed with status {}", static_cast<int>(st)));
-        }
-    } else {
-        bool finished = false;
-        size_t silent_steps = 0U;
-        while (!finished) {
-            bool got_any = false;
-            const warp_status_t st = engine.step([&](const warp::scheduler::StepEvent& ev) {
-                got_any = true;
-                if (ev.is_finished) {
-                    finished = true;
-                }
-                handle_event(ev);
-            });
-            if (st != WARP_OK) {
-                return Result<GeneratePassOutput>::failure(
-                    std::format("engine.step failed with status {}", static_cast<int>(st)));
-            }
-            if (!event_err.empty()) {
-                return Result<GeneratePassOutput>::failure(std::move(event_err));
-            }
-            if (!out.answer_now_triggered && !finished &&
-                std::cmp_equal(out.tokens.size(), opts.answer_now_at)) {
-                if (const warp_status_t an_st = engine.answer_now(req_id); an_st != WARP_OK) {
-                    return Result<GeneratePassOutput>::failure(std::format(
-                        "engine.answer_now failed with status {}", static_cast<int>(an_st)));
-                }
-                out.answer_now_triggered = true;
-            }
-            if (!got_any) {
-                if (!out.tokens.empty()) {
-                    break;
-                }
-                ++silent_steps;
-                if (silent_steps > prompt.size()) {
-                    break;
-                }
-            } else {
-                silent_steps = 0U;
-            }
-        }
     }
 
+    std::string event_err;
+    auto handle_event = [&out, &event_err](const warp::scheduler::StepEvent& ev) {
+        record_generate_event(ev, out, event_err);
+    };
+    if (const warp_status_t st = engine.run_until_idle(handle_event); st != WARP_OK) {
+        return Result<GeneratePassOutput>::failure(
+            std::format("engine.run_until_idle failed with status {}", static_cast<int>(st)));
+    }
     if (!event_err.empty()) {
         return Result<GeneratePassOutput>::failure(std::move(event_err));
     }
     return Result<GeneratePassOutput>::success(std::move(out));
 }
 
+[[nodiscard]] std::string
+validate_scoring_pass_result(const warp::scheduler::ForcedScoreResult& res, size_t token_count,
+                             bool use_prefix_cache, int pass) {
+    if (res.target_logprobs.empty() || res.argmax_ids.size() != res.target_logprobs.size()) {
+        return std::format(
+            "score_forced pass {} returned invalid target_logprobs/argmax_ids sizes ({}/{})", pass,
+            res.target_logprobs.size(), res.argmax_ids.size());
+    }
+    if ((!use_prefix_cache || res.prefix_hit_tokens == 0ULL) &&
+        res.target_logprobs.size() != (token_count - 1U)) {
+        return std::format("score_forced pass {} target_logprobs count {} != expected {}", pass,
+                           res.target_logprobs.size(), token_count - 1U);
+    }
+    return {};
+}
+
+[[nodiscard]] std::string
+verify_scoring_repeat_match(const warp::scheduler::ForcedScoreResult& first_res,
+                            const warp::scheduler::ForcedScoreResult& res, bool capture_full_logits,
+                            int pass) {
+    if (auto lp_eq = check_f64_bit_equal(first_res.target_logprobs, res.target_logprobs,
+                                         "target_logprobs", pass);
+        !lp_eq.ok()) {
+        return std::move(lp_eq.error);
+    }
+    if (auto am_eq = check_i32_equal(first_res.argmax_ids, res.argmax_ids, "argmax_ids", pass);
+        !am_eq.ok()) {
+        return std::move(am_eq.error);
+    }
+    if (!capture_full_logits) {
+        return {};
+    }
+    if (auto fl_eq =
+            check_f32_bit_equal(first_res.full_logits, res.full_logits, "full_logits", pass);
+        !fl_eq.ok()) {
+        return std::move(fl_eq.error);
+    }
+    return {};
+}
+
 [[nodiscard]] bool
 execute_scoring_passes(const EvalCliOptions& opts, const std::vector<int32_t>& tokens,
                        bool capture_full_logits, warp::scheduler::PipeAEngineFacade& engine,
                        EvalRunSummary& summary, warp::scheduler::ForcedScoreResult& first_res) {
-    if (opts.repeat < 1 || opts.chunk_sizes.empty() || opts.lm_head_micro_batch <= 0) {
+    if (opts.repeat < 1 || opts.runtime.chunk_sizes.empty() ||
+        opts.runtime.lm_head_micro_batch <= 0) {
         summary.error = "invalid repeat, chunk_sizes, or lm_head_micro_batch configuration";
         return false;
     }
@@ -709,7 +816,7 @@ execute_scoring_passes(const EvalCliOptions& opts, const std::vector<int32_t>& t
         }
 
         const int chunk_size =
-            opts.chunk_sizes[static_cast<size_t>(pass) % opts.chunk_sizes.size()];
+            opts.runtime.chunk_sizes[static_cast<size_t>(pass) % opts.runtime.chunk_sizes.size()];
         if (chunk_size <= 0) {
             summary.error = std::format("invalid chunk_size {} for pass {}", chunk_size, pass);
             return false;
@@ -718,7 +825,7 @@ execute_scoring_passes(const EvalCliOptions& opts, const std::vector<int32_t>& t
         warp::scheduler::ForcedScoreRequest req{};
         req.token_ids = tokens;
         req.chunk_size = chunk_size;
-        req.lm_head_micro_batch = opts.lm_head_micro_batch;
+        req.lm_head_micro_batch = opts.runtime.lm_head_micro_batch;
         req.capture_full_logits = capture_full_logits;
         req.use_prefix_cache = use_prefix_cache;
 
@@ -729,47 +836,22 @@ execute_scoring_passes(const EvalCliOptions& opts, const std::vector<int32_t>& t
             return false;
         }
 
-        if (res.target_logprobs.empty() || res.argmax_ids.size() != res.target_logprobs.size()) {
-            summary.error = std::format(
-                "score_forced pass {} returned invalid target_logprobs/argmax_ids sizes ({}/{})",
-                pass, res.target_logprobs.size(), res.argmax_ids.size());
-            return false;
-        }
-        if ((!use_prefix_cache || res.prefix_hit_tokens == 0ULL) &&
-            res.target_logprobs.size() != (tokens.size() - 1U)) {
-            summary.error =
-                std::format("score_forced pass {} target_logprobs count {} != expected {}", pass,
-                            res.target_logprobs.size(), tokens.size() - 1U);
+        if (std::string err =
+                validate_scoring_pass_result(res, tokens.size(), use_prefix_cache, pass);
+            !err.empty()) {
+            summary.error = std::move(err);
             return false;
         }
 
         summary.passes_executed = pass + 1;
         if (pass == 0) {
             first_res = std::move(res);
-            continue;
-        }
-
-        if (auto lp_eq = check_f64_bit_equal(first_res.target_logprobs, res.target_logprobs,
-                                             "target_logprobs", pass);
-            !lp_eq.ok()) {
+        } else if (std::string err =
+                       verify_scoring_repeat_match(first_res, res, capture_full_logits, pass);
+                   !err.empty()) {
             summary.repeat_matched = false;
-            summary.error = std::move(lp_eq.error);
+            summary.error = std::move(err);
             return false;
-        }
-        if (auto am_eq = check_i32_equal(first_res.argmax_ids, res.argmax_ids, "argmax_ids", pass);
-            !am_eq.ok()) {
-            summary.repeat_matched = false;
-            summary.error = std::move(am_eq.error);
-            return false;
-        }
-        if (capture_full_logits) {
-            if (auto fl_eq = check_f32_bit_equal(first_res.full_logits, res.full_logits,
-                                                 "full_logits", pass);
-                !fl_eq.ok()) {
-                summary.repeat_matched = false;
-                summary.error = std::move(fl_eq.error);
-                return false;
-            }
         }
     }
     return true;
@@ -900,7 +982,7 @@ execute_scoring_passes(const EvalCliOptions& opts, const std::vector<int32_t>& t
         ref_ppl = *rp.value;
     }
 
-    if (opts.max_ppl_ratio.has_value() && !ref_ppl.has_value()) {
+    if (opts.gates.max_ppl_ratio.has_value() && !ref_ppl.has_value()) {
         summary.error = "--max-ppl-ratio requires --golden with ref_metrics or ref_target_logprobs";
         populate_telemetry(summary, engine);
         return summary;
@@ -915,7 +997,7 @@ execute_scoring_passes(const EvalCliOptions& opts, const std::vector<int32_t>& t
     summary.prompt_token_count = tok_res.value->size();
     summary.ref_ppl = ref_ppl;
 
-    if (ref_ppl.has_value() && !opts.prefix_cache_override.value_or(false)) {
+    if (ref_ppl.has_value() && !opts.runtime.prefix_cache_override.value_or(false)) {
         if (const warp_status_t st = engine.clear_cache(); st != WARP_OK) {
             summary.error =
                 std::format("engine.clear_cache failed with status {}", static_cast<int>(st));
@@ -946,15 +1028,15 @@ execute_scoring_passes(const EvalCliOptions& opts, const std::vector<int32_t>& t
     }
     summary.got_ppl = got_ppl.value;
 
-    if (opts.max_ppl.has_value() && *summary.got_ppl > *opts.max_ppl) {
+    if (opts.gates.max_ppl.has_value() && *summary.got_ppl > *opts.gates.max_ppl) {
         summary.error = std::format("ppl-gate failed: got_ppl {:.6f} > max_ppl {:.6f}",
-                                    *summary.got_ppl, *opts.max_ppl);
+                                    *summary.got_ppl, *opts.gates.max_ppl);
         populate_telemetry(summary, engine);
         return summary;
     }
 
     if (ref_ppl.has_value()) {
-        const double ratio_limit = opts.max_ppl_ratio.value_or(kDefaultMaxPplRatio);
+        const double ratio_limit = opts.gates.max_ppl_ratio.value_or(kDefaultMaxPplRatio);
         const double ratio = *summary.got_ppl / *ref_ppl;
         if (!std::isfinite(ratio) || ratio > ratio_limit) {
             summary.error = std::format(
@@ -1028,7 +1110,7 @@ execute_scoring_passes(const EvalCliOptions& opts, const std::vector<int32_t>& t
     }
 
     const ForcedScoreReport report =
-        forced_score_agreement(ref_span, first_res.target_logprobs, opts.max_nats);
+        forced_score_agreement(ref_span, first_res.target_logprobs, opts.gates.max_nats);
     summary.forced_score = report;
     summary.ref_ppl = report.ref_ppl;
     summary.got_ppl = report.got_ppl;
@@ -1040,88 +1122,99 @@ execute_scoring_passes(const EvalCliOptions& opts, const std::vector<int32_t>& t
     return summary;
 }
 
+struct DistributionGoldenInputs {
+    std::vector<int32_t> tokens;
+    std::vector<float> ref_logits;
+    uint64_t rows = 0ULL;
+    uint64_t vocab = 0ULL;
+};
+
+[[nodiscard]] Result<DistributionGoldenInputs>
+load_distribution_golden_inputs(const EvalCliOptions& opts, int32_t model_vocab) {
+    if (opts.golden_dir.empty()) {
+        return Result<DistributionGoldenInputs>::failure(
+            "distribution-agreement mode requires --golden <dir>");
+    }
+
+    auto pkg_res = GoldenPackage::open(opts.golden_dir);
+    if (!pkg_res.ok()) {
+        return Result<DistributionGoldenInputs>::failure(std::move(pkg_res.error));
+    }
+    const GoldenPackage& pkg = *pkg_res.value;
+
+    const GoldenTensorEntry* entry = pkg.find_tensor("lm_head_logits");
+    if (entry == nullptr) {
+        return Result<DistributionGoldenInputs>::failure(
+            "golden package missing required tensor 'lm_head_logits'");
+    }
+    if (entry->shape.size() != 2U || entry->shape[0] == 0ULL || entry->shape[1] == 0ULL) {
+        return Result<DistributionGoldenInputs>::failure(
+            "golden 'lm_head_logits' must have 2D shape [R, V] with R > 0 and V > 0");
+    }
+
+    DistributionGoldenInputs out;
+    out.rows = entry->shape[0];
+    out.vocab = entry->shape[1];
+    if (model_vocab > 0 && std::cmp_not_equal(model_vocab, out.vocab)) {
+        return Result<DistributionGoldenInputs>::failure(
+            std::format("vocab size mismatch: golden lm_head_logits V={} vs model V={}", out.vocab,
+                        model_vocab));
+    }
+
+    auto ref_logits_res = pkg.read_f32("lm_head_logits");
+    if (!ref_logits_res.ok()) {
+        return Result<DistributionGoldenInputs>::failure(std::move(ref_logits_res.error));
+    }
+    out.ref_logits = std::move(*ref_logits_res.value);
+
+    auto tok_res = load_tokens_with_pkg(opts, &pkg);
+    if (!tok_res.ok()) {
+        return Result<DistributionGoldenInputs>::failure(std::move(tok_res.error));
+    }
+    out.tokens = std::move(*tok_res.value);
+    return Result<DistributionGoldenInputs>::success(std::move(out));
+}
+
 [[nodiscard]] EvalRunSummary
 run_distribution_agreement_eval(const EvalCliOptions& opts,
                                 warp::scheduler::PipeAEngineFacade& engine) {
     EvalRunSummary summary{};
     summary.mode = EvalMode::DistributionAgreement;
 
-    if (opts.golden_dir.empty()) {
-        summary.error = "distribution-agreement mode requires --golden <dir>";
+    auto inputs_res = load_distribution_golden_inputs(opts, engine.model_info().vocab_size);
+    if (!inputs_res.ok()) {
+        summary.error = std::move(inputs_res.error);
         populate_telemetry(summary, engine);
         return summary;
     }
+    const DistributionGoldenInputs& inputs = *inputs_res.value;
+    summary.prompt_token_count = inputs.tokens.size();
 
-    auto pkg_res = GoldenPackage::open(opts.golden_dir);
-    if (!pkg_res.ok()) {
-        summary.error = std::move(pkg_res.error);
-        populate_telemetry(summary, engine);
-        return summary;
-    }
-    const GoldenPackage& pkg = *pkg_res.value;
-
-    const GoldenTensorEntry* entry = pkg.find_tensor("lm_head_logits");
-    if (entry == nullptr) {
-        summary.error = "golden package missing required tensor 'lm_head_logits'";
-        populate_telemetry(summary, engine);
-        return summary;
-    }
-    if (entry->shape.size() != 2U || entry->shape[0] == 0ULL || entry->shape[1] == 0ULL) {
-        summary.error = "golden 'lm_head_logits' must have 2D shape [R, V] with R > 0 and V > 0";
-        populate_telemetry(summary, engine);
-        return summary;
-    }
-    const uint64_t rows = entry->shape[0];
-    const uint64_t vocab = entry->shape[1];
-
-    const int32_t model_vocab = engine.model_info().vocab_size;
-    if (model_vocab > 0 && std::cmp_not_equal(model_vocab, vocab)) {
-        summary.error = std::format("vocab size mismatch: golden lm_head_logits V={} vs model V={}",
-                                    vocab, model_vocab);
-        populate_telemetry(summary, engine);
-        return summary;
-    }
-
-    auto ref_logits_res = pkg.read_f32("lm_head_logits");
-    if (!ref_logits_res.ok()) {
-        summary.error = std::move(ref_logits_res.error);
-        populate_telemetry(summary, engine);
-        return summary;
-    }
-
-    auto tok_res = load_tokens_with_pkg(opts, &pkg);
-    if (!tok_res.ok()) {
-        summary.error = std::move(tok_res.error);
-        populate_telemetry(summary, engine);
-        return summary;
-    }
-    const std::vector<int32_t>& tokens = *tok_res.value;
-    summary.prompt_token_count = tokens.size();
-
-    if (tokens.size() < rows) {
+    if (inputs.tokens.size() < inputs.rows) {
         summary.error = std::format("prompt token count {} < golden lm_head_logits rows {}",
-                                    tokens.size(), rows);
+                                    inputs.tokens.size(), inputs.rows);
         populate_telemetry(summary, engine);
         return summary;
     }
 
     warp::scheduler::ForcedScoreResult first_res{};
-    if (!execute_scoring_passes(opts, tokens, /*capture_full_logits=*/true, engine, summary,
+    if (!execute_scoring_passes(opts, inputs.tokens, /*capture_full_logits=*/true, engine, summary,
                                 first_res)) {
         populate_telemetry(summary, engine);
         return summary;
     }
 
-    if ((first_res.full_logits.size() % static_cast<size_t>(vocab)) != 0U) {
+    const auto vocab = static_cast<size_t>(inputs.vocab);
+    if ((first_res.full_logits.size() % vocab) != 0U) {
         summary.error = std::format("full_logits size {} is not a multiple of vocab {}",
-                                    first_res.full_logits.size(), vocab);
+                                    first_res.full_logits.size(), inputs.vocab);
         populate_telemetry(summary, engine);
         return summary;
     }
-    const size_t got_rows = first_res.full_logits.size() / static_cast<size_t>(vocab);
-    if (got_rows < rows) {
+    const size_t got_rows = first_res.full_logits.size() / vocab;
+    if (got_rows < inputs.rows) {
         summary.error = std::format("captured full_logits rows {} < golden lm_head_logits rows {}",
-                                    got_rows, rows);
+                                    got_rows, inputs.rows);
         populate_telemetry(summary, engine);
         return summary;
     }
@@ -1134,13 +1227,14 @@ run_distribution_agreement_eval(const EvalCliOptions& opts,
         return summary;
     }
 
-    const size_t tail_off = (got_rows - static_cast<size_t>(rows)) * static_cast<size_t>(vocab);
+    // Golden packages may record only the trailing R rows of a longer prompt; align to the tail.
+    const size_t tail_off = (got_rows - static_cast<size_t>(inputs.rows)) * vocab;
     const std::span<const float> got_tail(first_res.full_logits.data() + tail_off,
-                                          static_cast<size_t>(rows) * static_cast<size_t>(vocab));
+                                          static_cast<size_t>(inputs.rows) * vocab);
 
-    const DistributionAgreementReport dist =
-        distribution_agreement(*ref_logits_res.value, got_tail, static_cast<int64_t>(rows),
-                               static_cast<int64_t>(vocab), opts.max_nats, opts.near_tie_tol);
+    const DistributionAgreementReport dist = distribution_agreement(
+        inputs.ref_logits, got_tail, static_cast<int64_t>(inputs.rows),
+        static_cast<int64_t>(inputs.vocab), opts.gates.max_nats, opts.gates.near_tie_tol);
     summary.distribution = dist;
     summary.passed = dist.passed && summary.repeat_matched;
     if (!summary.passed && summary.error.empty()) {
@@ -1168,17 +1262,18 @@ std::string_view eval_mode_name(EvalMode mode) noexcept {
 }
 
 std::optional<EvalMode> parse_eval_mode(std::string_view text) noexcept {
+    using enum EvalMode;
     if (text == "generate") {
-        return EvalMode::Generate;
+        return Generate;
     }
     if (text == "ppl-gate") {
-        return EvalMode::PplGate;
+        return PplGate;
     }
     if (text == "forced-score") {
-        return EvalMode::ForcedScore;
+        return ForcedScore;
     }
     if (text == "distribution-agreement") {
-        return EvalMode::DistributionAgreement;
+        return DistributionAgreement;
     }
     return std::nullopt;
 }
@@ -1200,17 +1295,18 @@ std::string_view reasoning_effort_name(warp::sampling::ReasoningEffort effort) n
 
 std::optional<warp::sampling::ReasoningEffort>
 parse_reasoning_effort(std::string_view text) noexcept {
+    using enum warp::sampling::ReasoningEffort;
     if (text == "default") {
-        return warp::sampling::ReasoningEffort::Default;
+        return Default;
     }
     if (text == "low") {
-        return warp::sampling::ReasoningEffort::Low;
+        return Low;
     }
     if (text == "medium") {
-        return warp::sampling::ReasoningEffort::Medium;
+        return Medium;
     }
     if (text == "high") {
-        return warp::sampling::ReasoningEffort::High;
+        return High;
     }
     return std::nullopt;
 }
@@ -1275,83 +1371,26 @@ EvalCliParseResult parse_eval_cli_args(std::span<const std::string_view> args) {
             res.error.clear();
             return res;
         }
-        if (apply_bool_flag(arg, res.options)) {
-            continue;
-        }
-
-        bool matched = false;
-        if (!parse_core_value_flag(arg, args, index, res, matched)) {
+        if (!apply_bool_flag(arg, res.options) && !parse_value_flag(arg, args, index, res)) {
             return res;
         }
-        if (matched) {
-            continue;
-        }
-        if (!parse_runtime_int_flag(arg, args, index, res, matched)) {
-            return res;
-        }
-        if (matched) {
-            continue;
-        }
-        if (!parse_gate_flag(arg, args, index, res, matched)) {
-            return res;
-        }
-        if (matched) {
-            continue;
-        }
-        if (!parse_sampling_flag(arg, args, index, res, matched)) {
-            return res;
-        }
-        if (matched) {
-            continue;
-        }
-        if (!parse_reasoning_flag(arg, args, index, res, matched)) {
-            return res;
-        }
-        if (matched) {
-            continue;
-        }
-
-        res.error = std::format("unknown argument '{}'", arg);
-        res.show_usage = true;
-        return res;
     }
 
-    if (res.options.warp_path.empty()) {
-        res.error = "--file <path.warp> is required";
-        res.show_usage = true;
-        return res;
-    }
-    if ((res.options.mode == EvalMode::ForcedScore ||
-         res.options.mode == EvalMode::DistributionAgreement) &&
-        res.options.golden_dir.empty()) {
-        res.error = std::format("--golden <dir> is required for --mode {}",
-                                eval_mode_name(res.options.mode));
-        res.show_usage = true;
-        return res;
-    }
-    if (res.options.tokens_csv.empty() && res.options.tokens_json_path.empty() &&
-        res.options.golden_dir.empty()) {
-        res.error = "one of --tokens, --tokens-json, or --golden is required";
-        res.show_usage = true;
-        return res;
-    }
-    if (res.options.max_ppl_ratio.has_value() && res.options.golden_dir.empty()) {
-        res.error = "--max-ppl-ratio requires --golden <dir>";
-        return res;
-    }
+    validate_eval_cli_options(res);
     return res;
 }
 
 warp::scheduler::SchedulerConfig make_scheduler_config(const EvalCliOptions& opts) noexcept {
     warp::scheduler::SchedulerConfig cfg{};
     cfg.max_batch = 1;
-    cfg.max_context_tokens = opts.max_context;
-    const int max_chunk =
-        opts.chunk_sizes.empty() ? 512 : *std::ranges::max_element(opts.chunk_sizes);
+    cfg.max_context_tokens = opts.runtime.max_context;
+    const int max_chunk = opts.runtime.chunk_sizes.empty()
+                              ? 512
+                              : *std::ranges::max_element(opts.runtime.chunk_sizes);
     cfg.max_chunk_tokens = std::max(1, max_chunk);
-    cfg.eval_lm_head_micro_batch = std::max(1, opts.lm_head_micro_batch);
+    cfg.eval_lm_head_micro_batch = std::max(1, opts.runtime.lm_head_micro_batch);
     cfg.enable_prefix_cache = opts.effective_prefix_cache();
-    cfg.enable_cuda_graphs = !opts.no_cuda_graphs;
+    cfg.enable_cuda_graphs = !opts.runtime.no_cuda_graphs;
     return cfg;
 }
 

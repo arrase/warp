@@ -89,21 +89,21 @@ class PipeAModelBackend {
     [[nodiscard]] virtual bool supports_full_resident_graphs() const noexcept = 0;
     [[nodiscard]] virtual float* d_decode_logits_buffer() noexcept = 0;
     [[nodiscard]] virtual int max_logits_rows() const noexcept = 0;
-    [[nodiscard]] virtual void* d_prefill_norm_buffer() noexcept = 0;
+    [[nodiscard]] virtual uint16_t* d_prefill_norm_buffer() noexcept = 0;
 
     [[nodiscard]] virtual warp_status_t prepare_for_capture(int max_decode_rows, int max_kv_len,
                                                             cudaStream_t stream) = 0;
 
     [[nodiscard]] virtual warp_status_t forward_prefill_chunk(const PrefillRunArgs& args,
-                                                              void* d_final_norm_bf16_out,
+                                                              uint16_t* d_final_norm_bf16_out,
                                                               bool compute_all_norm_rows,
                                                               cudaStream_t stream) = 0;
 
     [[nodiscard]] virtual warp_status_t
     forward_decode_batch(const DecodeRunArgs& args, float* d_logits_out, cudaStream_t stream) = 0;
 
-    [[nodiscard]] virtual warp_status_t forward_lm_head_rows(const void* d_norm_bf16, int64_t rows,
-                                                             float* d_logits_f32_out,
+    [[nodiscard]] virtual warp_status_t forward_lm_head_rows(const uint16_t* d_norm_bf16,
+                                                             int64_t rows, float* d_logits_f32_out,
                                                              cudaStream_t stream) = 0;
 
   protected:

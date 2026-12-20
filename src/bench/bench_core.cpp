@@ -492,8 +492,8 @@ std::string validate_numeric_options(const BenchCliOptions& options) {
     if (options.warmup < kMinWarmupIters) {
         return std::format("--warmup must be >= {}", kMinWarmupIters);
     }
-    const int min_iters = (options.level == "l2") ? kMinL2Iters : kMinL1Iters;
-    if (options.iters < min_iters) {
+    if (const int min_iters = (options.level == "l2") ? kMinL2Iters : kMinL1Iters;
+        options.iters < min_iters) {
         return std::format("--iters must be >= {}", min_iters);
     }
     return {};

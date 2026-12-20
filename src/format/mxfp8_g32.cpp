@@ -49,17 +49,17 @@ inline constexpr uint64_t kMxfp8ScaleRowStride = 16ULL;
 }
 
 // Matches PTX cvt.rn.satfinite.e4m3x2.f32 bit-for-bit across all finite FP32 inputs.
-[[nodiscard]] uint8_t f32_to_e4m3_rn_satfinite(float value) noexcept {
+[[nodiscard]] std::byte f32_to_e4m3_rn_satfinite(float value) noexcept {
     const auto bits = std::bit_cast<uint32_t>(value);
-    const auto sign = static_cast<uint8_t>((bits >> 24U) & 0x80U);
+    const auto sign = static_cast<std::byte>((bits >> 24U) & 0x80U);
     const uint32_t abs_bits = bits & 0x7FFFFFFFU;
     if (abs_bits >= 0x43E00000U) {
-        return static_cast<uint8_t>(sign | 0x7EU);
+        return sign | std::byte{0x7EU};
     }
     if (abs_bits >= 0x3C800000U) {
         const uint32_t base = abs_bits - (120U << 23U);
         const uint32_t rounded = (base + 0x7FFFFU + ((base >> 20U) & 1U)) >> 20U;
-        return static_cast<uint8_t>(sign | static_cast<uint8_t>(rounded));
+        return sign | static_cast<std::byte>(rounded);
     }
     if (abs_bits <= 0x3A800000U) {
         return sign;
@@ -72,7 +72,7 @@ inline constexpr uint64_t kMxfp8ScaleRowStride = 16ULL;
     const uint32_t rem = sig & ((1U << shift) - 1U);
     const uint32_t rounded =
         q + static_cast<uint32_t>(rem > half || (rem == half && (q & 1U) != 0U));
-    return static_cast<uint8_t>(sign | static_cast<uint8_t>(rounded));
+    return sign | static_cast<std::byte>(rounded);
 }
 
 [[nodiscard]] bool quantize_mxfp8_group(const uint16_t* src_grp, uint8_t* codes_grp,
@@ -98,7 +98,7 @@ inline constexpr uint64_t kMxfp8ScaleRowStride = 16ULL;
 
     const auto inv_scale = std::bit_cast<float>((254U - static_cast<uint32_t>(scale)) << 23U);
     for (size_t j = 0; j < kWarpMxfp8GroupSize; ++j) {
-        codes_grp[j] = f32_to_e4m3_rn_satfinite(vals[j] * inv_scale);
+        codes_grp[j] = std::to_integer<uint8_t>(f32_to_e4m3_rn_satfinite(vals[j] * inv_scale));
     }
     return true;
 }
@@ -157,9 +157,9 @@ bool quantize_mxfp8_g32_bf16_row_range(std::span<const uint16_t> bf16_rows, uint
     }
 
     const uint64_t chunk_rows = row_end - row_begin;
-    uint64_t expected_elems = 0ULL;
-    if (!checked_mul_u64(chunk_rows, cols, expected_elems) || bf16_rows.size() != expected_elems ||
-        codes_e4m3_out.size() != expected_elems) {
+    if (uint64_t expected_elems = 0ULL; !checked_mul_u64(chunk_rows, cols, expected_elems) ||
+                                        bf16_rows.size() != expected_elems ||
+                                        codes_e4m3_out.size() != expected_elems) {
         return false;
     }
 

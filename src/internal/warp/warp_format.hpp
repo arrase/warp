@@ -3,6 +3,7 @@
 #include "warp/hash.hpp"
 #include "warp/safetensors.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -134,12 +135,15 @@ static_assert(offsetof(WarpHeaderBlock, sections) == 128U);
 // Replaces CR/LF and ASCII control characters so CLI/text output cannot forge log lines.
 [[nodiscard]] inline std::string sanitize_log_text(std::string_view input) {
     std::string out(input);
-    for (char& ch : out) {
-        const auto uc = static_cast<unsigned char>(ch);
-        if (ch == '\n' || ch == '\r' || uc < 0x20U || uc == 0x7FU) {
-            ch = '_';
-        }
-    }
+    std::ranges::replace(out, '\r', '_');
+    std::ranges::replace(out, '\n', '_');
+    std::ranges::replace_if(
+        out,
+        [](char ch) noexcept {
+            const auto uc = static_cast<unsigned char>(ch);
+            return uc < 0x20U || uc == 0x7FU;
+        },
+        '_');
     return out;
 }
 

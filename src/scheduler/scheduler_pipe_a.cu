@@ -623,7 +623,7 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
             .trace_hooks = trace_hooks_,
         };
 
-        void* const norm_out = run_sampling ? backend_->d_prefill_norm_buffer() : nullptr;
+        uint16_t* const norm_out = run_sampling ? backend_->d_prefill_norm_buffer() : nullptr;
         if (const warp_status_t st = backend_->forward_prefill_chunk(
                 args, norm_out, /*compute_all_norm_rows=*/false, stream_);
             st != WARP_OK) {
@@ -1202,14 +1202,13 @@ warp_status_t SchedulerPipeA::score_forced(const ForcedScoreRequest& req, Forced
                     .trace_hooks = trace_hooks_,
                 };
 
-                void* const norm_buf = backend_->d_prefill_norm_buffer();
+                uint16_t* const norm_buf = backend_->d_prefill_norm_buffer();
                 if (const warp_status_t st = backend_->forward_prefill_chunk(
                         args, norm_buf, /*compute_all_norm_rows=*/true, stream_);
                     st != WARP_OK) {
                     return st;
                 }
 
-                const auto* norm_u16 = static_cast<const uint16_t*>(norm_buf);
                 for (const MicroBatchRange& mb : chunk.lm_head_micro_batches) {
                     const int global_start = hit_tokens + mb.global_offset;
                     const int scored_in_mb =
@@ -1219,7 +1218,7 @@ warp_status_t SchedulerPipeA::score_forced(const ForcedScoreRequest& req, Forced
                         continue;
                     }
 
-                    const uint16_t* row_ptr = norm_u16 + (static_cast<size_t>(mb.local_offset) *
+                    const uint16_t* row_ptr = norm_buf + (static_cast<size_t>(mb.local_offset) *
                                                           static_cast<size_t>(hidden_size));
                     if (const warp_status_t st =
                             backend_->forward_lm_head_rows(row_ptr, lm_rows, d_logits, stream_);

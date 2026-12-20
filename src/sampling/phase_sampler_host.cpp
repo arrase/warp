@@ -132,9 +132,8 @@ scheduler::StepEvent PhaseSamplerHost::consume_gpu_result(uint64_t request_id,
     }
 
     ++generated_tokens_;
-    const bool hit_stop = !was_forced && controller_.is_stop_token(gpu_result.sampled_id);
-    const bool hit_limit = generated_tokens_ >= max_new_tokens_;
-    if (hit_stop || hit_limit) {
+    if (const bool hit_stop = !was_forced && controller_.is_stop_token(gpu_result.sampled_id);
+        hit_stop || generated_tokens_ >= max_new_tokens_) {
         finished_ = true;
     }
 

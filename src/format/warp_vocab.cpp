@@ -73,8 +73,8 @@ inline constexpr std::string_view kMetaspace = "\xE2\x96\x81";
     return static_cast<uint8_t>(std::min<size_t>(value, 255U));
 }
 
-[[nodiscard]] bool is_utf8_cont(uint8_t byte) noexcept {
-    return (byte & 0xC0U) == 0x80U;
+[[nodiscard]] bool is_utf8_cont(std::byte byte) noexcept {
+    return (byte & std::byte{0xC0U}) == std::byte{0x80U};
 }
 
 [[nodiscard]] uint8_t utf8_expected_len(uint8_t lead) noexcept {
@@ -94,18 +94,18 @@ inline constexpr std::string_view kMetaspace = "\xE2\x96\x81";
 }
 
 [[nodiscard]] uint8_t missing_utf8_tail_bytes(std::string_view bytes) noexcept {
+    const std::span<const std::byte> raw = std::as_bytes(std::span<const char>(bytes));
     size_t tail_cont = 0U;
-    while (tail_cont < bytes.size() && tail_cont < 3U &&
-           is_utf8_cont(static_cast<uint8_t>(bytes[bytes.size() - 1U - tail_cont]))) {
+    while (tail_cont < raw.size() && tail_cont < 3U &&
+           is_utf8_cont(raw[raw.size() - 1U - tail_cont])) {
         ++tail_cont;
     }
-    if (tail_cont >= bytes.size()) {
+    if (tail_cont >= raw.size()) {
         return 0U;
     }
-    const auto lead_byte = static_cast<uint8_t>(bytes[bytes.size() - 1U - tail_cont]);
+    const auto lead_byte = std::to_integer<uint8_t>(raw[raw.size() - 1U - tail_cont]);
     const uint8_t expected = utf8_expected_len(lead_byte);
-    const size_t present = tail_cont + 1U;
-    if (expected > present) {
+    if (const size_t present = tail_cont + 1U; expected > present) {
         return static_cast<uint8_t>(expected - present);
     }
     return 0U;
@@ -123,55 +123,64 @@ inline constexpr std::string_view kMetaspace = "\xE2\x96\x81";
     return ch == '\n' || ch == '\r' || ch == '.' || ch == '!' || ch == '?';
 }
 
+[[nodiscard]] size_t count_internal_fences(std::string_view mid) noexcept {
+    size_t fences = 0U;
+    size_t run = 0U;
+    for (const char ch : mid) {
+        if (ch == '`') {
+            ++run;
+            continue;
+        }
+        if (run >= 3U) {
+            ++fences;
+        }
+        run = 0U;
+    }
+    if (run >= 3U) {
+        ++fences;
+    }
+    return fences;
+}
+
+void populate_backtick_flags(std::string_view decoded,
+                             warp::sampling::VocabTokenFlags& flags) noexcept {
+    size_t lead = 0U;
+    while (lead < decoded.size() && decoded[lead] == '`') {
+        ++lead;
+    }
+    flags.leading_backticks = clamp_u8(lead);
+    if (lead == decoded.size()) {
+        flags.is_all_backticks = 1U;
+        flags.trailing_backticks = clamp_u8(lead);
+        flags.fence_count = (lead >= 3U) ? 1U : 0U;
+        return;
+    }
+
+    size_t trail = 0U;
+    while (trail < decoded.size() && decoded[decoded.size() - 1U - trail] == '`') {
+        ++trail;
+    }
+    flags.trailing_backticks = clamp_u8(trail);
+    flags.fence_count =
+        clamp_u8(count_internal_fences(decoded.substr(lead, decoded.size() - lead - trail)));
+}
+
 [[nodiscard]] warp::sampling::VocabTokenFlags compute_token_flags(std::string_view decoded) {
     warp::sampling::VocabTokenFlags flags{};
     if (decoded.empty()) {
         return flags;
     }
 
-    size_t lead = 0U;
-    while (lead < decoded.size() && decoded[lead] == '`') {
-        ++lead;
-    }
-    if (lead == decoded.size()) {
-        flags.is_all_backticks = 1U;
-        flags.leading_backticks = clamp_u8(lead);
-        flags.trailing_backticks = clamp_u8(lead);
-        flags.fence_count = (lead >= 3U) ? 1U : 0U;
-    } else {
-        size_t trail = 0U;
-        while (trail < decoded.size() && decoded[decoded.size() - 1U - trail] == '`') {
-            ++trail;
-        }
-        size_t mid_fences = 0U;
-        size_t run = 0U;
-        const size_t mid_end = decoded.size() - trail;
-        for (size_t i = lead; i < mid_end; ++i) {
-            if (decoded[i] == '`') {
-                ++run;
-            } else {
-                if (run >= 3U) {
-                    ++mid_fences;
-                }
-                run = 0U;
-            }
-        }
-        if (run >= 3U) {
-            ++mid_fences;
-        }
-        flags.leading_backticks = clamp_u8(lead);
-        flags.trailing_backticks = clamp_u8(trail);
-        flags.fence_count = clamp_u8(mid_fences);
-    }
-
+    populate_backtick_flags(decoded, flags);
     flags.ends_sentence_or_newline = ends_with_sentence_or_newline(decoded) ? 1U : 0U;
 
+    const std::span<const std::byte> raw = std::as_bytes(std::span<const char>(decoded));
     size_t lead_cont = 0U;
-    while (lead_cont < decoded.size() && is_utf8_cont(static_cast<uint8_t>(decoded[lead_cont]))) {
+    while (lead_cont < raw.size() && is_utf8_cont(raw[lead_cont])) {
         ++lead_cont;
     }
     flags.is_utf8_continuation_start = clamp_u8(lead_cont);
-    flags.is_all_utf8_continuation = (lead_cont == decoded.size()) ? 1U : 0U;
+    flags.is_all_utf8_continuation = (lead_cont == raw.size()) ? 1U : 0U;
     flags.utf8_incomplete_tail = missing_utf8_tail_bytes(decoded);
     return flags;
 }

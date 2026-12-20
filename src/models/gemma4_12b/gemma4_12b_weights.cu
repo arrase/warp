@@ -195,10 +195,10 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
     }
 
     const Gemma4_12bConfig& cfg = *cfg_res.value;
-    if (options.scheduler.max_context_tokens > cfg.max_position_embeddings) {
+    if (options.scheduler.max_context_tokens > cfg.dims.max_position_embeddings) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
             std::format("max_context_tokens ({}) exceeds model max_position_embeddings ({})",
-                        options.scheduler.max_context_tokens, cfg.max_position_embeddings));
+                        options.scheduler.max_context_tokens, cfg.dims.max_position_embeddings));
     }
 
     auto out = std::make_unique<Gemma4_12bWeights>(PrivateTag{});
@@ -262,7 +262,7 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
 
     // Configure SWA and Global attention layouts (Phase 06 Gate A winners).
     out->swa_attn_cfg_ = attn::AttnLayerConfig{
-        .n_head = out->config_.num_attention_heads,
+        .n_head = out->config_.dims.num_attention_heads,
         .n_kv = out->config_.num_key_value_heads,
         .head_dim = out->config_.head_dim,
         .window_size = out->config_.sliding_window,
@@ -274,7 +274,7 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         .max_chunk_tokens = options.scheduler.max_chunk_tokens,
     };
     out->global_attn_cfg_ = attn::AttnLayerConfig{
-        .n_head = out->config_.num_attention_heads,
+        .n_head = out->config_.dims.num_attention_heads,
         .n_kv = out->config_.num_global_key_value_heads,
         .head_dim = out->config_.global_head_dim,
         .window_size = 0,
@@ -432,9 +432,9 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
     const auto* dense_base = reinterpret_cast<const std::byte*>(out->dense_arena_.base_va());
     const uint64_t dense_bytes = dense_load_bytes;
     const uint64_t emb_bytes = emb_sec->size;
-    const auto vocab_u64 = static_cast<uint64_t>(out->config_.vocab_size);
-    const auto hidden_u64 = static_cast<uint64_t>(out->config_.hidden_size);
-    const auto ffn_u64 = static_cast<uint64_t>(out->config_.intermediate_size);
+    const auto vocab_u64 = static_cast<uint64_t>(out->config_.dims.vocab_size);
+    const auto hidden_u64 = static_cast<uint64_t>(out->config_.dims.hidden_size);
+    const auto ffn_u64 = static_cast<uint64_t>(out->config_.dims.intermediate_size);
 
     const std::array<uint64_t, 2U> emb_shape{vocab_u64, hidden_u64};
     auto emb_res = resolve_bf16_tensor(tensor_idx, "model.language_model.embed_tokens.weight",
@@ -482,21 +482,21 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
     }
 
     const std::array<uint64_t, 1U> scalar_shape{1ULL};
-    out->layers_.resize(static_cast<size_t>(out->config_.num_hidden_layers));
-    for (int l = 0; l < out->config_.num_hidden_layers; ++l) {
-        const bool is_global = out->config_.layer_is_global[static_cast<size_t>(l)];
+    out->layers_.resize(static_cast<size_t>(out->config_.dims.num_hidden_layers));
+    for (int l = 0; l < out->config_.dims.num_hidden_layers; ++l) {
+        const bool is_global = out->config_.layers.is_global[static_cast<size_t>(l)];
         const int hd = is_global ? out->config_.global_head_dim : out->config_.head_dim;
         const int n_kv =
             is_global ? out->config_.num_global_key_value_heads : out->config_.num_key_value_heads;
         const int64_t q_dim =
-            static_cast<int64_t>(out->config_.num_attention_heads) * static_cast<int64_t>(hd);
+            static_cast<int64_t>(out->config_.dims.num_attention_heads) * static_cast<int64_t>(hd);
         const int64_t qkv_n = q_dim + (static_cast<int64_t>(is_global ? 1 : 2) *
                                        static_cast<int64_t>(n_kv) * static_cast<int64_t>(hd));
         const std::string pfx = std::format("model.language_model.layers.{}.", l);
 
         Gemma4LayerWeights& lw = out->layers_[static_cast<size_t>(l)];
         lw.is_global = is_global;
-        lw.group_idx = out->config_.layer_group_index[static_cast<size_t>(l)];
+        lw.group_idx = out->config_.layers.group_index[static_cast<size_t>(l)];
 
         auto in_norm = resolve_bf16_tensor(tensor_idx, pfx + "input_layernorm.weight", "dense",
                                            dense_base, dense_bytes, hidden_shape);
@@ -509,7 +509,7 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         const std::string qkv_name =
             pfx + (is_global ? "self_attn.qk_proj.weight" : "self_attn.qkv_proj.weight");
         auto qkv = resolve_int4_tensor(tensor_idx, qkv_name, dense_base, dense_bytes, qkv_n,
-                                       out->config_.hidden_size, active_weight_bytes);
+                                       out->config_.dims.hidden_size, active_weight_bytes);
         if (!qkv.ok()) {
             return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(std::move(qkv.error));
         }
@@ -527,9 +527,9 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         lw.q_norm_w = static_cast<const __nv_bfloat16*>(*qn.value);
         lw.k_norm_w = static_cast<const __nv_bfloat16*>(*kn.value);
 
-        auto o_proj =
-            resolve_int4_tensor(tensor_idx, pfx + "self_attn.o_proj.weight", dense_base,
-                                dense_bytes, out->config_.hidden_size, q_dim, active_weight_bytes);
+        auto o_proj = resolve_int4_tensor(tensor_idx, pfx + "self_attn.o_proj.weight", dense_base,
+                                          dense_bytes, out->config_.dims.hidden_size, q_dim,
+                                          active_weight_bytes);
         if (!o_proj.ok()) {
             return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(std::move(o_proj.error));
         }
@@ -558,9 +558,9 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
 
         auto gate_up = resolve_int4_tensor(tensor_idx, pfx + "mlp.gate_up_proj.weight", dense_base,
                                            dense_bytes, static_cast<int64_t>(ffn_u64 * 2ULL),
-                                           out->config_.hidden_size, active_weight_bytes);
+                                           out->config_.dims.hidden_size, active_weight_bytes);
         auto down = resolve_int4_tensor(tensor_idx, pfx + "mlp.down_proj.weight", dense_base,
-                                        dense_bytes, out->config_.hidden_size,
+                                        dense_bytes, out->config_.dims.hidden_size,
                                         static_cast<int64_t>(ffn_u64), active_weight_bytes);
         if (!gate_up.ok() || !down.ok()) {
             return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
@@ -571,15 +571,14 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
     }
 
     // Build and upload SWA & Global RoPE tables into VA_Scratch.
-    const int swa_rot_pairs =
-        static_cast<int>(std::llround(static_cast<double>(out->config_.head_dim / 2) *
-                                      out->config_.sliding_partial_rotary_factor));
+    const int swa_rot_pairs = static_cast<int>(std::llround(
+        static_cast<double>(out->config_.head_dim / 2) * out->config_.rope.sliding_partial_factor));
     const int global_rot_pairs =
         static_cast<int>(std::llround(static_cast<double>(out->config_.global_head_dim / 2) *
-                                      out->config_.full_partial_rotary_factor));
+                                      out->config_.rope.full_partial_factor));
 
     auto swa_rope = build_and_upload_rope_table(
-        out->scratch_arena_, out->config_.head_dim, swa_rot_pairs, out->config_.sliding_rope_theta,
+        out->scratch_arena_, out->config_.head_dim, swa_rot_pairs, out->config_.rope.sliding_theta,
         options.scheduler.max_context_tokens, init_stream.get());
     if (!swa_rope.ok()) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(std::move(swa_rope.error));
@@ -588,7 +587,7 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
 
     auto global_rope = build_and_upload_rope_table(
         out->scratch_arena_, out->config_.global_head_dim, global_rot_pairs,
-        out->config_.full_rope_theta, options.scheduler.max_context_tokens, init_stream.get());
+        out->config_.rope.full_theta, options.scheduler.max_context_tokens, init_stream.get());
     if (!global_rope.ok()) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(std::move(global_rope.error));
     }
@@ -656,9 +655,9 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
 
     out->model_info_ = scheduler::EngineModelInfo{
         .model_id = out->config_.model_id,
-        .vocab_size = out->config_.vocab_size,
-        .hidden_size = out->config_.hidden_size,
-        .num_layers = out->config_.num_hidden_layers,
+        .vocab_size = out->config_.dims.vocab_size,
+        .hidden_size = out->config_.dims.hidden_size,
+        .num_layers = out->config_.dims.num_hidden_layers,
         .max_context_tokens = options.scheduler.max_context_tokens,
         .uses_mxfp8_lm_head = out->uses_mxfp8_lm_head_,
         .vram_weights_bytes = vram_weights_bytes,

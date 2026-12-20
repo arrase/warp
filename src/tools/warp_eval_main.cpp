@@ -3,10 +3,28 @@
 #include "warp/warp_format.hpp"
 #include "warp/warp_vocab.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <iostream>
+#include <string>
 #include <string_view>
 #include <vector>
+
+namespace {
+
+void log_cli_error(std::string_view message) {
+    std::string clean;
+    clean.reserve(message.size());
+    for (const char ch : message) {
+        const auto uc = static_cast<unsigned char>(ch);
+        clean.push_back((uc < 0x20U || uc == 0x7FU) ? '_' : ch);
+    }
+    std::ranges::replace(clean, '\r', '_');
+    std::ranges::replace(clean, '\n', '_');
+    std::cerr << "error: " << clean << '\n';
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
     std::vector<std::string_view> args;
@@ -17,7 +35,7 @@ int main(int argc, char** argv) {
 
     const warp::eval::EvalCliParseResult parsed = warp::eval::parse_eval_cli_args(args);
     if (!parsed.ok()) {
-        std::cerr << "error: " << warp::sanitize_log_text(parsed.error) << '\n';
+        log_cli_error(parsed.error);
         if (parsed.show_usage) {
             std::cerr << warp::eval::eval_cli_usage();
         }
@@ -31,13 +49,13 @@ int main(int argc, char** argv) {
     const warp::eval::EvalCliOptions& opts = parsed.options;
     auto warp_file_res = warp::WarpFile::open(opts.warp_path);
     if (!warp_file_res.ok()) {
-        std::cerr << "error: " << warp::sanitize_log_text(warp_file_res.error) << '\n';
+        log_cli_error(warp_file_res.error);
         return 1;
     }
     const warp::WarpFile& warp_file = *warp_file_res.value;
 
-    const auto arch_id = static_cast<warp::WarpArchId>(warp_file.header().arch_id);
-    if (arch_id != warp::WarpArchId::GEMMA4_UNIFIED) {
+    if (const auto arch_id = static_cast<warp::WarpArchId>(warp_file.header().arch_id);
+        arch_id != warp::WarpArchId::GEMMA4_UNIFIED) {
         const std::string_view arch_name = warp::warp_arch_name(arch_id);
         std::cerr << "error: unsupported .warp architecture '"
                   << (arch_name.empty() ? "unknown" : arch_name)
@@ -47,19 +65,19 @@ int main(int argc, char** argv) {
 
     auto vocab_res = warp::WarpVocabTable::load_from_warp(warp_file);
     if (!vocab_res.ok()) {
-        std::cerr << "error: " << warp::sanitize_log_text(vocab_res.error) << '\n';
+        log_cli_error(vocab_res.error);
         return 1;
     }
 
     warp::models::gemma4_12b::Gemma4_12bOptions model_opts{};
     model_opts.warp_path = opts.warp_path;
-    model_opts.device_index = opts.device_index;
-    model_opts.force_tied_bf16_lm_head = opts.tied_bf16_lm_head;
+    model_opts.device_index = opts.runtime.device_index;
+    model_opts.force_tied_bf16_lm_head = opts.runtime.tied_bf16_lm_head;
     model_opts.scheduler = warp::eval::make_scheduler_config(opts);
 
     auto engine_res = warp::models::gemma4_12b::create_gemma4_12b_engine(model_opts);
     if (!engine_res.ok()) {
-        std::cerr << "error: " << warp::sanitize_log_text(engine_res.error) << '\n';
+        log_cli_error(engine_res.error);
         return 1;
     }
 

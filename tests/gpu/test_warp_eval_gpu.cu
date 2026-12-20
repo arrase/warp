@@ -239,9 +239,9 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         ppl_opts.mode = EvalMode::PplGate;
         ppl_opts.tokens_csv = tokens_to_csv(prompt1024);
         ppl_opts.repeat = 2;
-        ppl_opts.chunk_sizes = {512, 256};
-        ppl_opts.lm_head_micro_batch = 16;
-        ppl_opts.prefix_cache_override = false;
+        ppl_opts.runtime.chunk_sizes = {512, 256};
+        ppl_opts.runtime.lm_head_micro_batch = 16;
+        ppl_opts.runtime.prefix_cache_override = false;
 
         const EvalRunSummary ppl_sum = run_eval(ppl_opts, *engine, &vocab);
         std::cout << "[MXFP8 ppl-gate 1024]\n" << eval_summary_to_text(ppl_sum);
@@ -258,10 +258,10 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         dist_opts.mode = EvalMode::DistributionAgreement;
         dist_opts.golden_dir = trace64_dir();
         dist_opts.repeat = 1;
-        dist_opts.chunk_sizes = {512};
-        dist_opts.lm_head_micro_batch = 16;
-        dist_opts.max_nats = kStrictNatsGate;
-        dist_opts.prefix_cache_override = false;
+        dist_opts.runtime.chunk_sizes = {512};
+        dist_opts.runtime.lm_head_micro_batch = 16;
+        dist_opts.gates.max_nats = kStrictNatsGate;
+        dist_opts.runtime.prefix_cache_override = false;
 
         const EvalRunSummary dist_sum = run_eval(dist_opts, *engine, &vocab);
         std::cout << "[MXFP8 distribution-agreement]\n" << eval_summary_to_text(dist_sum);
@@ -280,7 +280,7 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         budget_opts.reasoning.enable_thinking = true;
         budget_opts.reasoning.prompt_opens_thought = true;
         budget_opts.reasoning.reasoning_budget_tokens = 6;
-        budget_opts.prefix_cache_override = false;
+        budget_opts.runtime.prefix_cache_override = false;
 
         const EvalRunSummary budget_sum = run_eval(budget_opts, *engine, &vocab);
         std::cout << "[MXFP8 generate budget=6]\n" << eval_summary_to_text(budget_sum);
@@ -313,7 +313,7 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         an_opts.reasoning.prompt_opens_thought = true;
         an_opts.reasoning.reasoning_budget_tokens = 64;
         an_opts.answer_now_at = 4;
-        an_opts.prefix_cache_override = false;
+        an_opts.runtime.prefix_cache_override = false;
 
         const EvalRunSummary an_sum = run_eval(an_opts, *engine, &vocab);
         std::cout << "[MXFP8 generate answer-now@4]\n" << eval_summary_to_text(an_sum);
@@ -362,11 +362,11 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         dist_opts.warp_path = mxfp8_warp_path();
         dist_opts.mode = EvalMode::DistributionAgreement;
         dist_opts.golden_dir = trace64_dir();
-        dist_opts.chunk_sizes = {512};
-        dist_opts.lm_head_micro_batch = 16;
-        dist_opts.max_nats = kStrictNatsGate;
-        dist_opts.tied_bf16_lm_head = true;
-        dist_opts.prefix_cache_override = false;
+        dist_opts.runtime.chunk_sizes = {512};
+        dist_opts.runtime.lm_head_micro_batch = 16;
+        dist_opts.gates.max_nats = kStrictNatsGate;
+        dist_opts.runtime.tied_bf16_lm_head = true;
+        dist_opts.runtime.prefix_cache_override = false;
 
         const EvalRunSummary dist_sum = run_eval(dist_opts, *engine, &vocab);
         std::cout << "[TiedBF16 distribution-agreement]\n" << eval_summary_to_text(dist_sum);
@@ -380,11 +380,11 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         fs_opts.warp_path = mxfp8_warp_path();
         fs_opts.mode = EvalMode::ForcedScore;
         fs_opts.golden_dir = trace64_dir();
-        fs_opts.chunk_sizes = {16};
-        fs_opts.lm_head_micro_batch = 16;
-        fs_opts.max_nats = kStrictNatsGate;
-        fs_opts.tied_bf16_lm_head = true;
-        fs_opts.prefix_cache_override = false;
+        fs_opts.runtime.chunk_sizes = {16};
+        fs_opts.runtime.lm_head_micro_batch = 16;
+        fs_opts.gates.max_nats = kStrictNatsGate;
+        fs_opts.runtime.tied_bf16_lm_head = true;
+        fs_opts.runtime.prefix_cache_override = false;
 
         const EvalRunSummary fs_ok = run_eval(fs_opts, *engine, &vocab);
         std::cout << "[TiedBF16 forced-score untampered]\n" << eval_summary_to_text(fs_ok);

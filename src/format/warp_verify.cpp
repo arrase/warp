@@ -405,6 +405,36 @@ const SectionEntry* find_active_section(std::span<const SectionEntry> active_sec
     return nullptr;
 }
 
+Result<bool> verify_mxfp8_tensor_scales(int fd, const WarpTensorDesc& desc,
+                                        uint64_t scales_file_offset, std::vector<std::byte>& buf) {
+    const auto need = static_cast<size_t>(std::min<uint64_t>(kVerifyChunkBytes, desc.scales_size));
+    if (buf.size() < need) {
+        buf.resize(need);
+    }
+
+    uint64_t done = 0;
+    while (done < desc.scales_size) {
+        const auto chunk = static_cast<size_t>(std::min<uint64_t>(desc.scales_size - done, need));
+        if (int err = 0; !read_exact_pread(fd, buf.data(), chunk, scales_file_offset + done, err)) {
+            const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
+            return Result<bool>::failure(
+                std::format("failed reading MXFP8 scales for tensor '{}': {}", desc.name, detail));
+        }
+        if (const void* hit = std::memchr(buf.data(), static_cast<int>(kWarpMxfp8ScaleNaN), chunk);
+            hit != nullptr) {
+            const auto hit_off =
+                static_cast<uint64_t>(static_cast<const std::byte*>(hit) - buf.data());
+            const uint64_t rel_off = done + hit_off;
+            return Result<bool>::failure(std::format(
+                "MXFP8 tensor '{}' contains forbidden UE8M0 NaN scale byte 0xFF at scales "
+                "offset {} (file offset {})",
+                desc.name, rel_off, scales_file_offset + rel_off));
+        }
+        done += chunk;
+    }
+    return Result<bool>::success(true);
+}
+
 void verify_mxfp8_scales(int fd, std::span<const SectionEntry> active_sections,
                          const WarpTensorIndex& index, std::vector<std::byte>& buf,
                          std::vector<std::string>& errors) {
@@ -419,36 +449,8 @@ void verify_mxfp8_scales(int fd, std::span<const SectionEntry> active_sections,
         }
 
         const uint64_t scales_file_offset = sec->offset + desc.scales_offset;
-        const auto need =
-            static_cast<size_t>(std::min<uint64_t>(kVerifyChunkBytes, desc.scales_size));
-        if (buf.size() < need) {
-            buf.resize(need);
-        }
-
-        uint64_t done = 0;
-        while (done < desc.scales_size) {
-            const auto chunk =
-                static_cast<size_t>(std::min<uint64_t>(desc.scales_size - done, need));
-            if (int err = 0;
-                !read_exact_pread(fd, buf.data(), chunk, scales_file_offset + done, err)) {
-                const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
-                errors.push_back(std::format("failed reading MXFP8 scales for tensor '{}': {}",
-                                             desc.name, detail));
-                break;
-            }
-            if (const void* hit =
-                    std::memchr(buf.data(), static_cast<int>(kWarpMxfp8ScaleNaN), chunk);
-                hit != nullptr) {
-                const auto hit_off =
-                    static_cast<uint64_t>(static_cast<const std::byte*>(hit) - buf.data());
-                const uint64_t rel_off = done + hit_off;
-                errors.push_back(std::format(
-                    "MXFP8 tensor '{}' contains forbidden UE8M0 NaN scale byte 0xFF at scales "
-                    "offset {} (file offset {})",
-                    desc.name, rel_off, scales_file_offset + rel_off));
-                break;
-            }
-            done += chunk;
+        if (auto res = verify_mxfp8_tensor_scales(fd, desc, scales_file_offset, buf); !res.ok()) {
+            errors.push_back(std::move(res.error));
         }
         (void)::posix_fadvise(fd, static_cast<off_t>(scales_file_offset),
                               static_cast<off_t>(desc.scales_size), POSIX_FADV_DONTNEED);

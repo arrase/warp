@@ -28,6 +28,7 @@ from warp_golden.package import (
     verify_package,
 )
 
+_HELP_INPUT_DIR = "Local Hugging Face safetensors checkpoint directory."
 _HELP_OUTPUT_DIR = "Output package directory (falls back to WARP_GOLDEN_DIR)."
 _HELP_REPO_ID = "Repository identifier recorded in manifest.json."
 _HELP_REVISION_LOCAL = "Revision identifier recorded in manifest.json (defaults to snapshots/<sha> or 'local')."
@@ -44,7 +45,7 @@ def _add_capture_runner_eval_parser(
         "--input",
         type=Path,
         required=True,
-        help="Local Hugging Face safetensors checkpoint directory.",
+        help=_HELP_INPUT_DIR,
     )
     eval_cap.add_argument(
         "--output",
@@ -129,7 +130,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--input",
         type=Path,
         required=True,
-        help="Local Hugging Face safetensors checkpoint directory.",
+        help=_HELP_INPUT_DIR,
     )
     ext.add_argument(
         "--output",
@@ -144,7 +145,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ext.add_argument(
         "--revision",
         default="",
-        help="Revision identifier recorded in manifest.json (defaults to snapshots/<sha> or 'local').",
+        help=_HELP_REVISION_LOCAL,
     )
     ext.add_argument(
         "--layers",
@@ -166,7 +167,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--input",
         type=Path,
         required=True,
-        help="Local Hugging Face safetensors checkpoint directory.",
+        help=_HELP_INPUT_DIR,
     )
     cap.add_argument(
         "--output",
@@ -181,7 +182,7 @@ def _build_parser() -> argparse.ArgumentParser:
     cap.add_argument(
         "--revision",
         default="",
-        help="Revision identifier recorded in manifest.json (defaults to snapshots/<sha> or 'local').",
+        help=_HELP_REVISION_LOCAL,
     )
     cap.add_argument(
         "--layers",
