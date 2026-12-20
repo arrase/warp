@@ -1,0 +1,505 @@
+#include "warp.h"
+#include "warp_engine.hpp"
+
+#include "warp/core/spsc_ring.hpp"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <type_traits>
+#include <utility>
+
+namespace warp::core {
+namespace {
+
+constexpr size_t kLastErrBytes = 512U;
+thread_local char g_last_err[kLastErrBytes] = {};
+
+constexpr uint32_t kValidModelFlags =
+    WARP_MODEL_FLAG_DRY_RUN | WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE |
+    WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS | WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD;
+
+constexpr uint32_t kValidReqFlags =
+    WARP_REQ_FLAG_ENABLE_THINKING | WARP_REQ_FLAG_PROMPT_OPENS_THOUGHT |
+    WARP_REQ_FLAG_GRAMMAR_AFTER_THOUGHT | WARP_REQ_FLAG_USE_PREFIX_CACHE |
+    WARP_REQ_FLAG_GRAMMAR_LAZY_TOOL_TRIGGER;
+
+static_assert(sizeof(warp_event_t) == WARP_EVENT_SIZE_BYTES);
+static_assert(alignof(warp_event_t) == WARP_EVENT_SIZE_BYTES);
+static_assert(std::is_standard_layout_v<warp_engine_options_t>);
+static_assert(std::is_standard_layout_v<warp_model_config_t>);
+static_assert(std::is_standard_layout_v<warp_model_load_result_t>);
+static_assert(std::is_standard_layout_v<warp_model_info_t>);
+static_assert(std::is_standard_layout_v<warp_staging_lease_t>);
+static_assert(std::is_standard_layout_v<warp_request_t>);
+static_assert(std::is_standard_layout_v<warp_event_t>);
+static_assert(std::is_standard_layout_v<warp_engine_metrics_t>);
+
+template <typename EnumT> [[nodiscard]] int raw_enum_value(const EnumT& val) noexcept {
+    static_assert(sizeof(EnumT) == sizeof(int));
+    int raw = 0;
+    std::memcpy(&raw, &val, sizeof(raw));
+    return raw;
+}
+
+[[nodiscard]] size_t bounded_strlen(const char* s, size_t max_len) noexcept {
+    size_t len = 0U;
+    while (len < max_len && s[len] != '\0') {
+        ++len;
+    }
+    return len;
+}
+
+[[nodiscard]] warp_status_t validate_engine_options(const warp_engine_options_t* opts) noexcept {
+    if (opts == nullptr) {
+        return WARP_OK;
+    }
+    if (opts->struct_size != sizeof(warp_engine_options_t)) {
+        return WARP_ERR_STRUCT_SIZE;
+    }
+    if (opts->reserved0 != 0U || opts->reserved1 != 0U) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (opts->flags != WARP_ENGINE_FLAG_NONE) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (opts->device_index < 0) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (opts->spsc_ring_capacity != 0U && !SpscRing::is_valid_capacity(opts->spsc_ring_capacity)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (opts->preprobed_result != nullptr &&
+        opts->preprobed_result->struct_size != sizeof(warp_prober_result_t)) {
+        return WARP_ERR_STRUCT_SIZE;
+    }
+    return WARP_OK;
+}
+
+[[nodiscard]] warp_status_t
+validate_model_config(const warp_model_config_t* cfg,
+                      const warp_model_load_result_t* out_result) noexcept {
+    if (cfg == nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (cfg->struct_size != sizeof(warp_model_config_t)) {
+        return WARP_ERR_STRUCT_SIZE;
+    }
+    if (out_result != nullptr && out_result->struct_size != sizeof(warp_model_load_result_t)) {
+        return WARP_ERR_STRUCT_SIZE;
+    }
+    if (cfg->reserved != 0U) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if ((cfg->flags & ~kValidModelFlags) != 0U) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if ((cfg->flags & WARP_MODEL_FLAG_DRY_RUN) != 0U) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    if (cfg->target_residency == static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED)) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    if (cfg->target_residency != static_cast<uint32_t>(WARP_RESIDENCY_UNLOADED) &&
+        cfg->target_residency != static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (cfg->model_id == nullptr || cfg->model_id[0] == '\0' ||
+        bounded_strlen(cfg->model_id, WARP_MODEL_ID_MAX_LEN) >= WARP_MODEL_ID_MAX_LEN) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (cfg->model_path == nullptr || cfg->model_path[0] == '\0') {
+        return WARP_ERR_INVALID_ARG;
+    }
+    constexpr auto kMaxI32 = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+    if (cfg->max_batch > kMaxI32 || cfg->max_context_tokens > kMaxI32 ||
+        cfg->max_chunk_tokens > kMaxI32 || cfg->eval_lm_head_micro_batch > kMaxI32) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    return WARP_OK;
+}
+
+[[nodiscard]] warp_status_t validate_pipeline(int pipeline_raw) noexcept {
+    if (pipeline_raw == static_cast<int>(WARP_PIPELINE_B)) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    if (pipeline_raw != static_cast<int>(WARP_PIPELINE_A)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    return WARP_OK;
+}
+
+[[nodiscard]] warp_status_t validate_request(const warp_request_t* req) noexcept {
+    if (req == nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (req->struct_size != sizeof(warp_request_t)) {
+        return WARP_ERR_STRUCT_SIZE;
+    }
+    if (req->reserved != 0U) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (req->task_kind != static_cast<uint32_t>(WARP_TASK_GENERATE) &&
+        req->task_kind != static_cast<uint32_t>(WARP_TASK_SCORE_FORCED)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (req->priority > static_cast<uint32_t>(WARP_PRIORITY_P2)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if ((req->flags & ~kValidReqFlags) != 0U) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (req->reasoning_effort > static_cast<uint32_t>(WARP_REASONING_EFFORT_HIGH)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (req->model_id == nullptr || req->model_id[0] == '\0') {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (req->prompt_tokens == nullptr || req->prompt_token_count == 0U) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (req->logit_bias_count > 0U && req->logit_biases == nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (req->top_logprobs > WARP_MAX_TOP_LOGPROBS) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    if (req->task_kind == static_cast<uint32_t>(WARP_TASK_GENERATE)) {
+        if (req->max_new_tokens > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (!std::isfinite(req->temperature) || req->temperature < 0.0F) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (req->top_k < 0) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (!std::isfinite(req->top_p) || req->top_p < 0.0F || req->top_p > 1.0F) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (!std::isfinite(req->min_p) || req->min_p < 0.0F || req->min_p > 1.0F) {
+            return WARP_ERR_INVALID_ARG;
+        }
+    } else {
+        if (req->prompt_token_count < 2U || req->grammar_matcher != nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        constexpr auto kMaxI32 = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+        if (req->score_chunk_size > kMaxI32 || req->score_lm_head_micro_batch > kMaxI32) {
+            return WARP_ERR_INVALID_ARG;
+        }
+    }
+    return WARP_OK;
+}
+
+} // namespace
+
+void record_last_error(const char* msg) noexcept {
+    if (msg == nullptr) {
+        g_last_err[0] = '\0';
+        return;
+    }
+    const size_t n = bounded_strlen(msg, kLastErrBytes - 1U);
+    if (n > 0U) {
+        std::memcpy(g_last_err, msg, n);
+    }
+    g_last_err[n] = '\0';
+}
+
+const char* last_error_message() noexcept {
+    return g_last_err;
+}
+
+warp_status_t create_test_engine(const warp_engine_options_t* opts, EngineTestHooks hooks,
+                                 warp_engine_t** out_engine) noexcept {
+    return ffi_guard([&]() -> warp_status_t {
+        if (out_engine == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        *out_engine = nullptr;
+        if (const warp_status_t st = validate_engine_options(opts); st != WARP_OK) {
+            return st;
+        }
+        std::unique_ptr<WarpEngine> impl;
+        if (const warp_status_t st = WarpEngine::create_for_test(opts, std::move(hooks), impl);
+            st != WARP_OK) {
+            return st;
+        }
+        auto handle = std::make_unique<warp_engine_t>(warp_engine_t{.impl = std::move(impl)});
+        *out_engine = handle.release();
+        return WARP_OK;
+    });
+}
+
+} // namespace warp::core
+
+extern "C" {
+
+warp_status_t warp_engine_create(const warp_engine_options_t* opts,
+                                 warp_engine_t** out_engine) noexcept {
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (out_engine == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        *out_engine = nullptr;
+        if (const warp_status_t st = warp::core::validate_engine_options(opts); st != WARP_OK) {
+            return st;
+        }
+        std::unique_ptr<warp::core::WarpEngine> impl;
+        if (const warp_status_t st = warp::core::WarpEngine::create(opts, impl); st != WARP_OK) {
+            return st;
+        }
+        auto handle = std::make_unique<warp_engine_t>(warp_engine_t{.impl = std::move(impl)});
+        *out_engine = handle.release();
+        return WARP_OK;
+    });
+}
+
+warp_status_t warp_engine_destroy(warp_engine_t* engine) noexcept {
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (engine == nullptr) {
+            return WARP_OK;
+        }
+        delete engine;
+        return WARP_OK;
+    });
+}
+
+warp_status_t warp_engine_event_fd(warp_engine_t* engine, warp_pipeline_t pipeline,
+                                   int* out_fd) noexcept {
+    const int pipeline_raw = warp::core::raw_enum_value(pipeline);
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (out_fd == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        *out_fd = -1;
+        if (const warp_status_t st = warp::core::validate_pipeline(pipeline_raw); st != WARP_OK) {
+            return st;
+        }
+        if (engine == nullptr || engine->impl == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        *out_fd = engine->impl->event_fd();
+        return (*out_fd >= 0) ? WARP_OK : WARP_ERR_IO;
+    });
+}
+
+warp_status_t warp_model_load(warp_engine_t* engine, const warp_model_config_t* cfg,
+                              warp_model_load_result_t* out_result) noexcept {
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (const warp_status_t st = warp::core::validate_model_config(cfg, out_result);
+            st != WARP_OK) {
+            return st;
+        }
+        if (engine == nullptr || engine->impl == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return engine->impl->model_load(*cfg, out_result);
+    });
+}
+
+warp_status_t warp_model_set_residency(warp_engine_t* engine, const char* model_id,
+                                       warp_residency_t target_residency) noexcept {
+    const int residency_raw = warp::core::raw_enum_value(target_residency);
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (model_id == nullptr || model_id[0] == '\0') {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (residency_raw == static_cast<int>(WARP_RESIDENCY_RAM_PARKED)) {
+            return WARP_ERR_UNSUPPORTED;
+        }
+        if (residency_raw != static_cast<int>(WARP_RESIDENCY_UNLOADED) &&
+            residency_raw != static_cast<int>(WARP_RESIDENCY_VRAM_ACTIVE)) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (engine == nullptr || engine->impl == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return engine->impl->model_set_residency(model_id,
+                                                 static_cast<warp_residency_t>(residency_raw));
+    });
+}
+
+warp_status_t warp_models_query(warp_engine_t* engine, warp_model_info_t* out_models,
+                                uint32_t capacity, uint32_t* out_count) noexcept {
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (out_count == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        *out_count = 0U;
+        if (capacity > 0U && out_models == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        for (uint32_t i = 0U; i < capacity; ++i) {
+            if (out_models[i].struct_size != sizeof(warp_model_info_t)) {
+                return WARP_ERR_STRUCT_SIZE;
+            }
+        }
+        if (engine == nullptr || engine->impl == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return engine->impl->models_query(out_models, capacity, *out_count);
+    });
+}
+
+warp_status_t warp_staging_acquire(warp_engine_t* engine, uint64_t size_bytes,
+                                   warp_staging_lease_t* out_lease) noexcept {
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (out_lease == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (out_lease->struct_size != sizeof(warp_staging_lease_t)) {
+            return WARP_ERR_STRUCT_SIZE;
+        }
+        if (size_bytes == 0ULL) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (engine == nullptr || engine->impl == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return engine->impl->staging_acquire(size_bytes, *out_lease);
+    });
+}
+
+warp_status_t warp_staging_release(warp_engine_t* engine, uint64_t lease_handle) noexcept {
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (engine == nullptr || engine->impl == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return engine->impl->staging_release(lease_handle);
+    });
+}
+
+warp_status_t warp_submit(warp_engine_t* engine, const warp_request_t* req) noexcept {
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (const warp_status_t st = warp::core::validate_request(req); st != WARP_OK) {
+            return st;
+        }
+        if (engine == nullptr || engine->impl == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return engine->impl->submit(*req);
+    });
+}
+
+warp_status_t warp_drain_events(warp_engine_t* engine, warp_pipeline_t pipeline,
+                                warp_event_t* out_events, uint32_t capacity,
+                                uint32_t* out_count) noexcept {
+    const int pipeline_raw = warp::core::raw_enum_value(pipeline);
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (out_count == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        *out_count = 0U;
+        if (capacity > 0U && out_events == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (const warp_status_t st = warp::core::validate_pipeline(pipeline_raw); st != WARP_OK) {
+            return st;
+        }
+        if (engine == nullptr || engine->impl == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return engine->impl->drain_events(out_events, capacity, *out_count);
+    });
+}
+
+warp_status_t warp_output_release(warp_engine_t* engine, uint64_t slab_handle) noexcept {
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (engine == nullptr || engine->impl == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return engine->impl->output_release(slab_handle);
+    });
+}
+
+warp_status_t warp_cancel(warp_engine_t* engine, uint64_t request_id) noexcept {
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (engine == nullptr || engine->impl == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return engine->impl->cancel(request_id);
+    });
+}
+
+warp_status_t warp_answer_now(warp_engine_t* engine, uint64_t request_id) noexcept {
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (engine == nullptr || engine->impl == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return engine->impl->answer_now(request_id);
+    });
+}
+
+const char* warp_status_message(warp_status_t status) noexcept {
+    switch (warp::core::raw_enum_value(status)) {
+    case WARP_OK:
+        return "WARP_OK";
+    case WARP_ERR_INVALID_ARG:
+        return "WARP_ERR_INVALID_ARG";
+    case WARP_ERR_STRUCT_SIZE:
+        return "WARP_ERR_STRUCT_SIZE";
+    case WARP_ERR_CUDA:
+        return "WARP_ERR_CUDA";
+    case WARP_ERR_UNSUPPORTED_GPU:
+        return "WARP_ERR_UNSUPPORTED_GPU";
+    case WARP_ERR_OUT_OF_MEMORY:
+        return "WARP_ERR_OUT_OF_MEMORY";
+    case WARP_REFUSED_CAPACITY:
+        return "WARP_REFUSED_CAPACITY";
+    case WARP_ERR_INTERNAL:
+        return "WARP_ERR_INTERNAL";
+    case WARP_ERR_NOT_FOUND:
+        return "WARP_ERR_NOT_FOUND";
+    case WARP_ERR_UNSUPPORTED:
+        return "WARP_ERR_UNSUPPORTED";
+    case WARP_ERR_CANCELLED:
+        return "WARP_ERR_CANCELLED";
+    case WARP_ERR_GRAMMAR:
+        return "WARP_ERR_GRAMMAR";
+    case WARP_ERR_BUSY:
+        return "WARP_ERR_BUSY";
+    case WARP_ERR_IO:
+        return "WARP_ERR_IO";
+    case WARP_ERR_FORMAT:
+        return "WARP_ERR_FORMAT";
+    case WARP_ERR_INVALID_HANDLE:
+        return "WARP_ERR_INVALID_HANDLE";
+    default:
+        return "WARP_ERR_UNKNOWN";
+    }
+}
+
+warp_status_t warp_engine_metrics(warp_engine_t* engine,
+                                  warp_engine_metrics_t* out_metrics) noexcept {
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (out_metrics == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (out_metrics->struct_size != sizeof(warp_engine_metrics_t)) {
+            return WARP_ERR_STRUCT_SIZE;
+        }
+        if (engine == nullptr || engine->impl == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return engine->impl->metrics(*out_metrics);
+    });
+}
+
+warp_status_t warp_cache_clear(warp_engine_t* engine, const char* model_id) noexcept {
+    return warp::core::ffi_guard([&]() -> warp_status_t {
+        if (model_id != nullptr && model_id[0] == '\0') {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (engine == nullptr || engine->impl == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return engine->impl->cache_clear(model_id);
+    });
+}
+
+} // extern "C"

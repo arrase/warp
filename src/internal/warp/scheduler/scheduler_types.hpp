@@ -11,7 +11,22 @@
 #include <string>
 #include <vector>
 
+struct LlgMatcher;
+
 namespace warp::scheduler {
+
+inline constexpr int kMaxFfDecodeRows = 16;
+
+enum class LlgExecMode : uint8_t {
+    GraphOverlappedMask = 0U,
+    OptimisticResample = 1U,
+};
+
+enum class FfTokensMode : uint8_t {
+    MultiRowDecodeGraph = 0U,
+    PrefillChunkBurst = 1U,
+    StepByStepForced = 2U,
+};
 
 struct SchedulerConfig {
     int max_batch = 4;
@@ -20,6 +35,8 @@ struct SchedulerConfig {
     int eval_lm_head_micro_batch = 64;
     bool enable_prefix_cache = true;
     bool enable_cuda_graphs = true;
+    LlgExecMode llg_exec_mode = LlgExecMode::GraphOverlappedMask;
+    FfTokensMode ff_tokens_mode = FfTokensMode::MultiRowDecodeGraph;
 };
 
 struct GenerationRequest {
@@ -28,6 +45,9 @@ struct GenerationRequest {
     int32_t max_new_tokens = 128;
     sampling::SamplingParams sampling{};
     sampling::ReasoningConfig reasoning{};
+    LlgMatcher* grammar_matcher = nullptr;
+    bool grammar_after_thought = false;
+    bool grammar_lazy_tool_trigger = false;
 };
 
 struct StepEvent {
@@ -40,6 +60,8 @@ struct StepEvent {
     bool is_finished = false;
     bool is_forced = false;
     warp_status_t status = WARP_OK;
+    bool grammar_mutated = false;
+    warp_finish_reason_t finish_reason = WARP_FINISH_NONE;
 };
 
 struct ForcedScoreRequest {
@@ -83,9 +105,17 @@ struct EngineMetrics {
     uint64_t kv_global_live_blocks = 0ULL;
     uint64_t vram_weights_bytes = 0ULL;
     uint64_t vram_kv_bytes = 0ULL;
+    uint64_t llg_validate_count = 0ULL;
+    uint64_t llg_validate_p50_ns = 0ULL;
+    uint64_t llg_mask_count = 0ULL;
+    uint64_t llg_reject_count = 0ULL;
+    uint64_t llg_ff_tokens_total = 0ULL;
 };
 
 using StepCallback = std::function<void(const StepEvent&)>;
+using ScoreChunkCallback =
+    std::function<warp_status_t(uint32_t chunk_offset, std::span<const warp_score_entry_t> entries,
+                                uint32_t prefix_hit_tokens, bool is_final)>;
 
 class PipeAEngineFacade {
   public:
@@ -104,9 +134,16 @@ class PipeAEngineFacade {
     [[nodiscard]] virtual warp_status_t clear_cache() = 0;
     [[nodiscard]] virtual warp_status_t score_forced(const ForcedScoreRequest& req,
                                                      ForcedScoreResult& out) = 0;
+    [[nodiscard]] virtual warp_status_t score_forced_chunks(const ForcedScoreRequest& req,
+                                                            const ScoreChunkCallback& on_chunk) {
+        (void)req;
+        (void)on_chunk;
+        return WARP_ERR_UNSUPPORTED;
+    }
     [[nodiscard]] virtual EngineMetrics metrics() const = 0;
     [[nodiscard]] virtual const EngineModelInfo& model_info() const = 0;
     [[nodiscard]] virtual const sampling::ReasoningDialect& dialect() const = 0;
+    [[nodiscard]] virtual int max_logits_rows() const noexcept { return 0; }
 
   protected:
     PipeAEngineFacade() = default;

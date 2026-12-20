@@ -1020,6 +1020,152 @@ TEST(SamplingGpuTest, CudaGraphCaptureAndReplayBitExact) {
     }
 }
 
+TEST(SamplingGpuTest, MixedBatchLogitSafeResampleMatchesFreshMasked) {
+    StreamGuard stream;
+    uint32_t rng = 0x51A09C23U;
+    constexpr int kRows = 2;
+
+    std::vector<float> h_logits =
+        make_rand_logits(static_cast<size_t>(kRows) * static_cast<size_t>(kDefaultVocab), rng);
+
+    // Inject high logits + post-softcap bias on both rows so double-softcap or double-bias would
+    // dramatically shift argmax / stochastic distribution / logprobs if not skipped cleanly.
+    h_logits[1234] = 80.0F;
+    h_logits[5678] = 60.0F;
+    h_logits[static_cast<size_t>(kDefaultVocab) + 4321U] = 75.0F;
+    h_logits[static_cast<size_t>(kDefaultVocab) + 8765U] = 65.0F;
+    h_logits[static_cast<size_t>(kDefaultVocab) + 9999U] = 64.5F;
+
+    const std::vector<LogitBiasEntry> h_bias_row0 = {
+        {.token_id = 1234, .bias = 12.5F},
+        {.token_id = 5678, .bias = 8.0F},
+        {.token_id = 77, .bias = -std::numeric_limits<float>::infinity()},
+    };
+    const std::vector<LogitBiasEntry> h_bias_row1 = {
+        {.token_id = 4321, .bias = 14.0F},
+        {.token_id = 8765, .bias = 11.0F},
+        {.token_id = 9999, .bias = 10.5F},
+        {.token_id = 88, .bias = -std::numeric_limits<float>::infinity()},
+    };
+
+    std::vector<LogitBiasEntry> h_bias_flat = h_bias_row0;
+    const auto row1_bias_offset = static_cast<int32_t>(h_bias_flat.size());
+    h_bias_flat.insert(h_bias_flat.end(), h_bias_row1.begin(), h_bias_row1.end());
+
+    // Pass 1: unmasked mixed batch (row 0 greedy T == 0, row 1 stochastic T > 0).
+    std::vector<DeviceSamplingRowParams> h_params(kRows);
+    h_params[0].temperature = 0.0F;
+    h_params[0].top_logprobs = kMaxTopLogprobs;
+    h_params[0].bias_slice = {.offset = 0, .count = static_cast<int32_t>(h_bias_row0.size())};
+
+    h_params[1].temperature = 0.85F;
+    h_params[1].top_k = 40;
+    h_params[1].top_p = 0.90F;
+    h_params[1].min_p = 0.02F;
+    h_params[1].seed = 0x900DF00DULL;
+    h_params[1].step_idx = 11ULL;
+    h_params[1].top_logprobs = kMaxTopLogprobs;
+    h_params[1].bias_slice = {
+        .offset = row1_bias_offset,
+        .count = static_cast<int32_t>(h_bias_row1.size()),
+    };
+
+    DevBuf<float> d_logits_resample(h_logits);
+    DevBuf<DeviceSamplingRowParams> d_params(h_params);
+    DevBuf<LogitBiasEntry> d_bias(h_bias_flat);
+    DevBuf<SamplingTokenResult> d_results(kRows);
+    DevBuf<uint8_t> d_scratch(sampling_scratch_bytes(kRows));
+
+    d_results.fill_sentinel(kSentinelByte, stream.handle);
+    ASSERT_EQ(sample_post_lm_head_fused_f32(d_logits_resample.ptr, d_params.ptr, d_bias.ptr,
+                                            d_results.ptr, d_scratch.ptr, d_scratch.bytes(), kRows,
+                                            kDefaultVocab, kMaxTopLogprobs, kDefaultSoftcap,
+                                            stream.handle),
+              WARP_OK);
+    ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+    const std::vector<SamplingTokenResult> pass1 = d_results.download(stream.handle);
+    ASSERT_GE(pass1[0].sampled_id, 0);
+    ASSERT_GE(pass1[1].sampled_id, 0);
+
+    // Build bitmasks rejecting each row's pass-1 winner.
+    const size_t mask_words = static_cast<size_t>((kDefaultVocab + 31) / 32);
+    std::vector<uint32_t> h_mask0(mask_words, 0xFFFFFFFFU);
+    std::vector<uint32_t> h_mask1(mask_words, 0xFFFFFFFFU);
+    h_mask0[static_cast<size_t>(pass1[0].sampled_id >> 5)] &=
+        ~(1U << static_cast<uint32_t>(pass1[0].sampled_id & 31));
+    h_mask1[static_cast<size_t>(pass1[1].sampled_id >> 5)] &=
+        ~(1U << static_cast<uint32_t>(pass1[1].sampled_id & 31));
+    DevBuf<uint32_t> d_mask0(h_mask0);
+    DevBuf<uint32_t> d_mask1(h_mask1);
+
+    // Pass 2: single mixed-batch resample on the SAME d_logits_resample buffer.
+    // Row 0 (T == 0) logits were untouched -> flags = 0U.
+    // Row 1 (T > 0) logits were mutated in-place in pass 1 -> flags = kSampleFlagPretransformed.
+    std::vector<DeviceSamplingRowParams> h_params_pass2 = h_params;
+    h_params_pass2[0].d_bitmask = d_mask0.ptr;
+    h_params_pass2[0].flags = 0U;
+    h_params_pass2[1].d_bitmask = d_mask1.ptr;
+    h_params_pass2[1].flags = kSampleFlagPretransformed;
+    d_params.upload(h_params_pass2, stream.handle);
+
+    d_results.fill_sentinel(kSentinelByte, stream.handle);
+    {
+        warp::PdlScope pdl;
+        ASSERT_EQ(sample_post_lm_head_fused_f32(d_logits_resample.ptr, d_params.ptr, d_bias.ptr,
+                                                d_results.ptr, d_scratch.ptr, d_scratch.bytes(),
+                                                kRows, kDefaultVocab, kMaxTopLogprobs,
+                                                kDefaultSoftcap, stream.handle),
+                  WARP_OK);
+    }
+    ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+    const std::vector<SamplingTokenResult> pass2 = d_results.download(stream.handle);
+
+    // Fresh 1-pass masked reference on untouched original logits (flags = 0U on both rows).
+    std::vector<DeviceSamplingRowParams> h_params_fresh = h_params;
+    h_params_fresh[0].d_bitmask = d_mask0.ptr;
+    h_params_fresh[0].flags = 0U;
+    h_params_fresh[1].d_bitmask = d_mask1.ptr;
+    h_params_fresh[1].flags = 0U;
+
+    DevBuf<float> d_logits_fresh(h_logits);
+    DevBuf<DeviceSamplingRowParams> d_params_fresh(h_params_fresh);
+    DevBuf<SamplingTokenResult> d_results_fresh(kRows);
+    d_results_fresh.fill_sentinel(kSentinelByte, stream.handle);
+
+    ASSERT_EQ(sample_post_lm_head_fused_f32(d_logits_fresh.ptr, d_params_fresh.ptr, d_bias.ptr,
+                                            d_results_fresh.ptr, d_scratch.ptr, d_scratch.bytes(),
+                                            kRows, kDefaultVocab, kMaxTopLogprobs, kDefaultSoftcap,
+                                            stream.handle),
+              WARP_OK);
+    ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+    const std::vector<SamplingTokenResult> fresh = d_results_fresh.download(stream.handle);
+
+    EXPECT_NE(pass2[0].sampled_id, pass1[0].sampled_id);
+    EXPECT_NE(pass2[1].sampled_id, pass1[1].sampled_id);
+
+    // Must match fresh 1-pass masked run BIT-EXACTLY for both T == 0 and T > 0 rows.
+    for (int r = 0; r < kRows; ++r) {
+        expect_results_bit_equal(pass2[static_cast<size_t>(r)], fresh[static_cast<size_t>(r)]);
+
+        const auto& biases = (r == 0) ? h_bias_row0 : h_bias_row1;
+        const auto& mask = (r == 0) ? h_mask0 : h_mask1;
+        const OracleRow ref = compute_fp64_oracle(
+            h_logits.data() + (static_cast<size_t>(r) * static_cast<size_t>(kDefaultVocab)),
+            kDefaultVocab, kDefaultSoftcap, biases, &mask, kMaxTopLogprobs);
+        const SamplingTokenResult& got = pass2[static_cast<size_t>(r)];
+        ASSERT_EQ(got.top_count, static_cast<uint32_t>(ref.top_entries.size()));
+        for (uint32_t k = 0U; k < got.top_count; ++k) {
+            EXPECT_EQ(got.top_entries[k].token_id, ref.top_entries[k].first);
+            EXPECT_NEAR(got.top_entries[k].logprob, static_cast<float>(ref.top_entries[k].second),
+                        kLogprobTol);
+        }
+        EXPECT_NEAR(
+            got.sampled_logprob,
+            static_cast<float>(ref.transformed[static_cast<size_t>(got.sampled_id)] - ref.lse),
+            kLogprobTol);
+    }
+}
+
 TEST(SamplingGpuTest, NegativeLauncherValidation) {
     StreamGuard stream;
 

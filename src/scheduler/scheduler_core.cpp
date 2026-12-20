@@ -53,6 +53,37 @@ std::vector<ForcedScoreChunkPlan> plan_forced_score_chunks(int total_tokens, int
     return chunks;
 }
 
+bool consume_ff_burst_tokens(uint64_t request_id, std::span<const int32_t> ff_tokens,
+                             sampling::PhaseSamplerHost& sampler, uint64_t& sampling_step_idx,
+                             std::vector<StepEvent>& out_events) {
+    for (const int32_t ff_tok : ff_tokens) {
+        sampling::SamplingTokenResult syn{};
+        syn.sampled_id = ff_tok;
+        syn.sampled_logprob = 0.0F;
+        StepEvent fev = sampler.consume_gpu_result(request_id, syn, false);
+        ++sampling_step_idx;
+        fev.is_forced = true;
+        fev.grammar_mutated = true;
+        fev.logprob = 0.0F;
+        if (fev.status != WARP_OK) {
+            fev.is_finished = true;
+            fev.finish_reason = WARP_FINISH_ERROR;
+        } else if (sampler.controller().is_stop_token(ff_tok)) {
+            fev.is_finished = true;
+            fev.finish_reason = WARP_FINISH_STOP;
+        } else if (fev.is_finished) {
+            fev.finish_reason = WARP_FINISH_LENGTH;
+        } else {
+            fev.finish_reason = WARP_FINISH_NONE;
+        }
+        out_events.push_back(fev);
+        if (fev.is_finished) {
+            return true;
+        }
+    }
+    return false;
+}
+
 SchedulerCore::SchedulerCore(const SchedulerConfig& config, PrefixCache& prefix_cache,
                              CudaGraphsPoolBudget& graphs_budget)
     : config_(config), prefix_cache_(prefix_cache), graphs_budget_(graphs_budget),
@@ -118,6 +149,9 @@ void SchedulerCore::admit_waiting() {
         slot.max_new_tokens = req.max_new_tokens;
         slot.sampling = std::move(req.sampling);
         slot.reasoning = req.reasoning;
+        slot.grammar_matcher = req.grammar_matcher;
+        slot.grammar_after_thought = req.grammar_after_thought;
+        slot.grammar_lazy_tool_trigger = req.grammar_lazy_tool_trigger;
 
         const int hit_tokens = config_.enable_prefix_cache
                                    ? prefix_cache_.lookup_and_pin(slot.prompt_tokens, slot.kv_state)
@@ -177,7 +211,58 @@ warp_status_t SchedulerCore::plan_next_step(StepPlan& out_plan) {
             slot.prompt_tokens.begin() + static_cast<std::ptrdiff_t>(q_offset) +
                 static_cast<std::ptrdiff_t>(chunk_len));
         out_plan.prefill.is_final_prompt_chunk = (out_plan.prefill.kv_len_after == prompt_len);
+        out_plan.prefill.is_ff_burst = false;
+        out_plan.prefill.ff_token_count = 0;
+        out_plan.prefill.sample_last_row = out_plan.prefill.is_final_prompt_chunk;
         return WARP_OK;
+    }
+
+    // Gate B (PrefillChunkBurst): feed pending fast-forward tokens via one prefill chunk.
+    if (config_.ff_tokens_mode == FfTokensMode::PrefillChunkBurst) {
+        for (size_t i = 0U; i < slots_.size(); ++i) {
+            RequestSlot& slot = slots_[i];
+            if (slot.phase != SlotPhase::Decoding || slot.pending_ff_tokens.empty()) {
+                continue;
+            }
+            const int rem_ctx = std::max(0, config_.max_context_tokens - slot.kv_len);
+            const int rem_gen = std::max(0, slot.max_new_tokens - slot.generated_tokens);
+            const int max_ff = std::min({
+                static_cast<int>(slot.pending_ff_tokens.size()),
+                std::max(0, config_.max_chunk_tokens - 1),
+                std::max(0, rem_ctx - 1),
+                rem_gen,
+            });
+            const int chunk_len = 1 + max_ff;
+            const int q_offset = slot.kv_len;
+
+            if (const warp_status_t st =
+                    prefix_cache_.allocate_blocks_for_range(slot.kv_state, q_offset, chunk_len);
+                st != WARP_OK) {
+                return st;
+            }
+
+            out_plan.kind = StepKind::PrefillChunk;
+            out_plan.prefill.slot_idx = i;
+            out_plan.prefill.request_id = slot.request_id;
+            out_plan.prefill.q_offset = q_offset;
+            out_plan.prefill.chunk_len = chunk_len;
+            out_plan.prefill.kv_len_after = q_offset + chunk_len;
+            out_plan.prefill.chunk_tokens.clear();
+            out_plan.prefill.chunk_tokens.reserve(static_cast<size_t>(chunk_len));
+            out_plan.prefill.chunk_tokens.push_back(slot.last_token_id);
+            for (int j = 0; j < max_ff; ++j) {
+                out_plan.prefill.chunk_tokens.push_back(
+                    slot.pending_ff_tokens[static_cast<size_t>(j)]);
+            }
+            out_plan.prefill.is_final_prompt_chunk = false;
+            out_plan.prefill.is_ff_burst = true;
+            out_plan.prefill.ff_token_count = max_ff;
+            out_plan.prefill.sample_last_row =
+                std::cmp_equal(max_ff, slot.pending_ff_tokens.size()) && !slot.grammar_stopped &&
+                (slot.generated_tokens + max_ff < slot.max_new_tokens) &&
+                (out_plan.prefill.kv_len_after <= config_.max_context_tokens);
+            return WARP_OK;
+        }
     }
 
     // Collect all active P2 decode slots.
@@ -193,39 +278,82 @@ warp_status_t SchedulerCore::plan_next_step(StepPlan& out_plan) {
         return WARP_OK;
     }
 
+    const bool pack_ff_rows = (config_.ff_tokens_mode == FfTokensMode::MultiRowDecodeGraph);
+    const int max_decode_rows = std::max(config_.max_batch, kMaxFfDecodeRows);
+    int extra_budget =
+        pack_ff_rows ? std::max(0, max_decode_rows - static_cast<int>(decode_slots.size())) : 0;
+
+    std::vector<DecodeSlotSlice> slices;
+    slices.reserve(decode_slots.size());
+    int total_live_rows = 0;
+    bool any_ff_packed = false;
+
     for (const size_t idx : decode_slots) {
         RequestSlot& slot = slots_[idx];
+        int ff_count = 0;
+        if (pack_ff_rows && !slot.pending_ff_tokens.empty() && extra_budget > 0) {
+            const int rem_ctx = std::max(0, config_.max_context_tokens - slot.kv_len);
+            const int rem_gen = std::max(0, slot.max_new_tokens - slot.generated_tokens);
+            ff_count = std::min({
+                static_cast<int>(slot.pending_ff_tokens.size()),
+                extra_budget,
+                std::max(0, config_.max_chunk_tokens - 1),
+                std::max(0, rem_ctx - 1),
+                rem_gen,
+            });
+            extra_budget -= ff_count;
+            any_ff_packed = any_ff_packed || (ff_count > 0);
+        }
+        const int row_count = 1 + ff_count;
         if (const warp_status_t st =
-                prefix_cache_.allocate_blocks_for_range(slot.kv_state, slot.kv_len, 1);
+                prefix_cache_.allocate_blocks_for_range(slot.kv_state, slot.kv_len, row_count);
             st != WARP_OK) {
             return st;
         }
+
+        const bool sample_last =
+            !pack_ff_rows ||
+            (std::cmp_equal(ff_count, slot.pending_ff_tokens.size()) && !slot.grammar_stopped &&
+             (slot.generated_tokens + ff_count < slot.max_new_tokens) &&
+             (slot.kv_len + row_count <= config_.max_context_tokens));
+
+        slices.push_back(DecodeSlotSlice{
+            .slot_idx = idx,
+            .start_row = total_live_rows,
+            .row_count = row_count,
+            .ff_token_count = ff_count,
+            .sample_last_row = sample_last,
+        });
+        total_live_rows += row_count;
     }
 
-    const auto live_rows = static_cast<int>(decode_slots.size());
-    const int bucket_rows = select_decode_bucket(live_rows, config_.max_batch);
+    const int bucket_cap = any_ff_packed ? max_decode_rows : config_.max_batch;
+    const int bucket_rows = select_decode_bucket(total_live_rows, bucket_cap);
     const auto bucket_u = static_cast<size_t>(bucket_rows);
 
     DecodePlan& dec = out_plan.decode;
-    dec.live_rows = live_rows;
+    dec.live_rows = total_live_rows;
     dec.graph_bucket_rows = bucket_rows;
     dec.use_cuda_graph = can_use_graph_for_bucket(bucket_rows);
     dec.slot_indices = std::move(decode_slots);
+    dec.slot_slices = std::move(slices);
     dec.token_ids.assign(bucket_u, -1);
     dec.positions.assign(bucket_u, -1);
     dec.kv_lens.assign(bucket_u, 0);
     dec.row_to_seq.assign(bucket_u, -1);
     dec.max_kv_len = 0;
 
-    for (int r = 0; r < live_rows; ++r) {
-        const auto ru = static_cast<size_t>(r);
-        const size_t slot_idx = dec.slot_indices[ru];
-        const RequestSlot& slot = slots_[slot_idx];
-        dec.token_ids[ru] = slot.last_token_id;
-        dec.positions[ru] = slot.kv_len;
-        dec.kv_lens[ru] = slot.kv_len + 1;
-        dec.row_to_seq[ru] = static_cast<int32_t>(slot_idx);
-        dec.max_kv_len = std::max(dec.max_kv_len, dec.kv_lens[ru]);
+    for (const DecodeSlotSlice& sl : dec.slot_slices) {
+        const RequestSlot& slot = slots_[sl.slot_idx];
+        for (int j = 0; j < sl.row_count; ++j) {
+            const size_t ru = static_cast<size_t>(sl.start_row) + static_cast<size_t>(j);
+            dec.token_ids[ru] =
+                (j == 0) ? slot.last_token_id : slot.pending_ff_tokens[static_cast<size_t>(j - 1)];
+            dec.positions[ru] = slot.kv_len + j;
+            dec.kv_lens[ru] = slot.kv_len + j + 1;
+            dec.row_to_seq[ru] = static_cast<int32_t>(sl.slot_idx);
+            dec.max_kv_len = std::max(dec.max_kv_len, dec.kv_lens[ru]);
+        }
     }
 
     out_plan.kind = StepKind::DecodeBatch;
@@ -239,8 +367,40 @@ warp_status_t SchedulerCore::complete_prefill_chunk(const PrefillPlan& plan,
         return WARP_ERR_INVALID_ARG;
     }
     RequestSlot& slot = slots_[plan.slot_idx];
-    if (slot.phase != SlotPhase::Prefilling || slot.request_id != plan.request_id) {
+    const SlotPhase expected_phase = plan.is_ff_burst ? SlotPhase::Decoding : SlotPhase::Prefilling;
+    if (slot.phase != expected_phase || slot.request_id != plan.request_id) {
         return WARP_ERR_INVALID_ARG;
+    }
+
+    if (plan.is_ff_burst) {
+        if (plan.ff_token_count < 0 ||
+            std::cmp_greater(plan.ff_token_count, slot.pending_ff_tokens.size())) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        slot.kv_len = plan.kv_len_after;
+        for (int j = 0; j < plan.ff_token_count; ++j) {
+            slot.pending_ff_tokens.pop_front();
+        }
+        slot.generated_tokens += plan.ff_token_count;
+
+        if (plan.sample_last_row) {
+            if (sampled_token.has_value()) {
+                slot.last_token_id = *sampled_token;
+                ++slot.generated_tokens;
+            }
+        } else if (!is_finished && sampled_token.has_value() && !slot.pending_ff_tokens.empty()) {
+            slot.pending_ff_tokens.pop_front();
+            slot.last_token_id = *sampled_token;
+            ++slot.generated_tokens;
+        }
+
+        if (is_finished || slot.generated_tokens >= slot.max_new_tokens ||
+            slot.kv_len >= config_.max_context_tokens) {
+            slot.finished = true;
+            release_slot(plan.slot_idx);
+            admit_waiting();
+        }
+        return WARP_OK;
     }
 
     slot.prefilled_tokens = plan.kv_len_after;
@@ -276,9 +436,10 @@ warp_status_t SchedulerCore::complete_prefill_chunk(const PrefillPlan& plan,
 warp_status_t SchedulerCore::complete_decode_step(const DecodePlan& plan,
                                                   std::span<const int32_t> sampled_tokens,
                                                   std::span<const bool> finished_flags) {
-    const auto live_u = static_cast<size_t>(plan.live_rows);
-    if (plan.live_rows <= 0 || plan.slot_indices.size() != live_u ||
-        sampled_tokens.size() != live_u || finished_flags.size() != live_u) {
+    const size_t slot_count = plan.slot_indices.size();
+    if (plan.live_rows <= 0 || slot_count == 0U || sampled_tokens.size() != slot_count ||
+        finished_flags.size() != slot_count ||
+        (!plan.slot_slices.empty() && plan.slot_slices.size() != slot_count)) {
         return WARP_ERR_INVALID_ARG;
     }
 
@@ -290,17 +451,44 @@ warp_status_t SchedulerCore::complete_decode_step(const DecodePlan& plan,
     }
 
     bool any_released = false;
-    for (size_t r = 0U; r < live_u; ++r) {
-        const size_t slot_idx = plan.slot_indices[r];
+    for (size_t s = 0U; s < slot_count; ++s) {
+        const size_t slot_idx = plan.slot_indices[s];
         if (slot_idx >= slots_.size() || slots_[slot_idx].phase != SlotPhase::Decoding) {
             return WARP_ERR_INVALID_ARG;
         }
         RequestSlot& slot = slots_[slot_idx];
-        slot.kv_len += 1;
-        slot.last_token_id = sampled_tokens[r];
-        ++slot.generated_tokens;
+        const DecodeSlotSlice sl =
+            plan.slot_slices.empty()
+                ? DecodeSlotSlice{
+                      .slot_idx = slot_idx,
+                      .start_row = static_cast<int>(s),
+                      .row_count = 1,
+                      .ff_token_count = 0,
+                      .sample_last_row = true,
+                  }
+                : plan.slot_slices[s];
 
-        if (finished_flags[r] || slot.generated_tokens >= slot.max_new_tokens ||
+        if (sl.ff_token_count < 0 ||
+            std::cmp_greater(sl.ff_token_count, slot.pending_ff_tokens.size())) {
+            return WARP_ERR_INVALID_ARG;
+        }
+
+        slot.kv_len += sl.row_count;
+        for (int j = 0; j < sl.ff_token_count; ++j) {
+            slot.pending_ff_tokens.pop_front();
+        }
+        slot.generated_tokens += sl.ff_token_count;
+
+        if (sl.sample_last_row) {
+            slot.last_token_id = sampled_tokens[s];
+            ++slot.generated_tokens;
+        } else if (!finished_flags[s] && !slot.pending_ff_tokens.empty()) {
+            slot.pending_ff_tokens.pop_front();
+            slot.last_token_id = sampled_tokens[s];
+            ++slot.generated_tokens;
+        }
+
+        if (finished_flags[s] || slot.generated_tokens >= slot.max_new_tokens ||
             slot.kv_len >= config_.max_context_tokens) {
             slot.finished = true;
             release_slot(slot_idx);
@@ -339,6 +527,24 @@ warp_status_t SchedulerCore::cancel(uint64_t request_id) {
 
 void SchedulerCore::clear_cache() {
     prefix_cache_.clear();
+}
+
+void SchedulerCore::enqueue_ff_tokens(size_t slot_idx, std::span<const int32_t> tokens,
+                                      bool grammar_stopped) {
+    if (slot_idx >= slots_.size() || slots_[slot_idx].phase == SlotPhase::Free) {
+        return;
+    }
+    RequestSlot& slot = slots_[slot_idx];
+    for (const int32_t tok : tokens) {
+        slot.pending_ff_tokens.push_back(tok);
+    }
+    slot.grammar_stopped = slot.grammar_stopped || grammar_stopped;
+}
+
+void SchedulerCore::pop_front_ff_token(size_t slot_idx) noexcept {
+    if (slot_idx < slots_.size() && !slots_[slot_idx].pending_ff_tokens.empty()) {
+        slots_[slot_idx].pending_ff_tokens.pop_front();
+    }
 }
 
 bool SchedulerCore::should_capture_graph(int bucket_rows) {

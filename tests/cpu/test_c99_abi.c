@@ -1,19 +1,75 @@
 #include "warp.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static int check_status(const char* test_name, warp_status_t actual, warp_status_t expected) {
     if (actual != expected) {
-        (void)fprintf(stderr, "FAIL [%s]: expected status %d, got %d\n", test_name, (int)expected,
-                      (int)actual);
+        (void)fprintf(stderr, "FAIL [%s]: expected status %d (%s), got %d (%s)\n", test_name,
+                      (int)expected, warp_status_message(expected), (int)actual,
+                      warp_status_message(actual));
         return 1;
     }
     return 0;
 }
 
-int main(void) {
+static int check_cond(const char* test_name, int cond) {
+    if (!cond) {
+        (void)fprintf(stderr, "FAIL [%s]: condition failed\n", test_name);
+        return 1;
+    }
+    return 0;
+}
+
+static warp_engine_options_t make_valid_engine_opts(void) {
+    warp_engine_options_t opts;
+    (void)memset(&opts, 0, sizeof(opts));
+    opts.struct_size = (uint32_t)sizeof(warp_engine_options_t);
+    opts.device_index = 0;
+    opts.flags = WARP_ENGINE_FLAG_NONE;
+    opts.spsc_ring_capacity = 64U;
+    return opts;
+}
+
+static warp_model_config_t make_valid_model_cfg(void) {
+    warp_model_config_t cfg;
+    (void)memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(warp_model_config_t);
+    cfg.flags = WARP_MODEL_FLAG_NONE;
+    cfg.model_id = "test-model";
+    cfg.model_path = "/nonexistent/model.warp";
+    cfg.max_batch = 4U;
+    cfg.max_context_tokens = 4096U;
+    cfg.max_chunk_tokens = 512U;
+    cfg.eval_lm_head_micro_batch = 64U;
+    cfg.target_residency = WARP_RESIDENCY_VRAM_ACTIVE;
+    return cfg;
+}
+
+static warp_request_t make_valid_request(const int32_t* prompt_tokens, uint32_t prompt_count) {
+    warp_request_t req;
+    (void)memset(&req, 0, sizeof(req));
+    req.struct_size = (uint32_t)sizeof(warp_request_t);
+    req.task_kind = WARP_TASK_GENERATE;
+    req.request_id = 1ULL;
+    req.model_id = "test-model";
+    req.prompt_tokens = prompt_tokens;
+    req.prompt_token_count = prompt_count;
+    req.max_new_tokens = 16U;
+    req.priority = WARP_PRIORITY_P1;
+    req.flags = WARP_REQ_FLAG_NONE;
+    req.top_logprobs = 0U;
+    req.temperature = 0.0F;
+    req.top_k = 0;
+    req.top_p = 1.0F;
+    req.min_p = 0.0F;
+    req.reasoning_effort = WARP_REASONING_EFFORT_NONE;
+    return req;
+}
+
+static int test_prober_contracts(void) {
     int failures = 0;
 
     warp_prober_options_t valid_opts;
@@ -27,91 +83,513 @@ int main(void) {
     (void)memset(&valid_out, 0, sizeof(valid_out));
     valid_out.struct_size = (uint32_t)sizeof(warp_prober_result_t);
 
-    /* 1. NULL out pointer (with NULL opts and with valid opts). */
-    failures +=
-        check_status("null_opts_null_out", warp_prober_run(NULL, NULL), WARP_ERR_INVALID_ARG);
-    failures += check_status("valid_opts_null_out", warp_prober_run(&valid_opts, NULL),
+    failures += check_status("prober_null_opts_null_out", warp_prober_run(NULL, NULL),
+                             WARP_ERR_INVALID_ARG);
+    failures += check_status("prober_valid_opts_null_out", warp_prober_run(&valid_opts, NULL),
                              WARP_ERR_INVALID_ARG);
 
-    /* 2. Invalid out.struct_size (0, size - 1, size + 1) with NULL and valid opts. */
     {
         const uint32_t bad_out_sizes[3] = {
             0U,
             (uint32_t)(sizeof(warp_prober_result_t) - 1U),
             (uint32_t)(sizeof(warp_prober_result_t) + 1U),
         };
-        const char* labels_null[3] = {
-            "null_opts_out_size_zero",
-            "null_opts_out_size_minus_one",
-            "null_opts_out_size_plus_one",
-        };
-        const char* labels_valid[3] = {
-            "valid_opts_out_size_zero",
-            "valid_opts_out_size_minus_one",
-            "valid_opts_out_size_plus_one",
-        };
-        size_t i = 0;
-        for (i = 0; i < 3U; ++i) {
+        size_t i = 0U;
+        for (i = 0U; i < 3U; ++i) {
             warp_prober_result_t bad_out;
             (void)memset(&bad_out, 0, sizeof(bad_out));
             bad_out.struct_size = bad_out_sizes[i];
-
-            failures +=
-                check_status(labels_null[i], warp_prober_run(NULL, &bad_out), WARP_ERR_STRUCT_SIZE);
-            failures += check_status(labels_valid[i], warp_prober_run(&valid_opts, &bad_out),
-                                     WARP_ERR_STRUCT_SIZE);
+            failures += check_status("prober_bad_out_size_null_opts",
+                                     warp_prober_run(NULL, &bad_out), WARP_ERR_STRUCT_SIZE);
+            failures += check_status("prober_bad_out_size_valid_opts",
+                                     warp_prober_run(&valid_opts, &bad_out), WARP_ERR_STRUCT_SIZE);
         }
     }
 
-    /* 3. Invalid opts.struct_size (0, size - 1, size + 1) with valid out. */
     {
         const uint32_t bad_opts_sizes[3] = {
             0U,
             (uint32_t)(sizeof(warp_prober_options_t) - 1U),
             (uint32_t)(sizeof(warp_prober_options_t) + 1U),
         };
-        const char* labels[3] = {
-            "opts_size_zero",
-            "opts_size_minus_one",
-            "opts_size_plus_one",
-        };
-        size_t i = 0;
-        for (i = 0; i < 3U; ++i) {
+        size_t i = 0U;
+        for (i = 0U; i < 3U; ++i) {
             warp_prober_options_t bad_opts = valid_opts;
             bad_opts.struct_size = bad_opts_sizes[i];
-
-            failures += check_status(labels[i], warp_prober_run(&bad_opts, &valid_out),
+            failures += check_status("prober_bad_opts_size", warp_prober_run(&bad_opts, &valid_out),
                                      WARP_ERR_STRUCT_SIZE);
         }
     }
 
-    /* 4. Unknown flag bits in opts.flags. */
     {
-        warp_prober_options_t bad_flags = valid_opts;
-        bad_flags.flags = (1U << 31U);
-        failures += check_status("unknown_flag_bit_31", warp_prober_run(&bad_flags, &valid_out),
+        warp_prober_options_t bad = valid_opts;
+        bad.flags = (1U << 31U);
+        failures += check_status("prober_unknown_flag", warp_prober_run(&bad, &valid_out),
                                  WARP_ERR_INVALID_ARG);
 
-        bad_flags.flags = WARP_PROBER_FLAG_SKIP_BENCHMARKS | (1U << 31U);
-        failures += check_status("skip_plus_unknown_flag", warp_prober_run(&bad_flags, &valid_out),
+        bad = valid_opts;
+        bad.flags = WARP_PROBER_FLAG_SKIP_BENCHMARKS | (1U << 31U);
+        failures += check_status("prober_skip_plus_unknown", warp_prober_run(&bad, &valid_out),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid_opts;
+        bad.device_index = -1;
+        failures += check_status("prober_neg_device", warp_prober_run(&bad, &valid_out),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid_opts;
+        bad.reserved = 1U;
+        failures += check_status("prober_nonzero_reserved", warp_prober_run(&bad, &valid_out),
                                  WARP_ERR_INVALID_ARG);
     }
 
-    /* 5. Negative opts.device_index. */
+    return failures;
+}
+
+static int test_engine_and_model_contracts(void) {
+    int failures = 0;
+
+    /* 2. warp_engine_create */
     {
-        warp_prober_options_t neg_dev = valid_opts;
-        neg_dev.device_index = -1;
-        failures += check_status("negative_device_index", warp_prober_run(&neg_dev, &valid_out),
+        warp_engine_t* eng = NULL;
+        const warp_engine_options_t valid = make_valid_engine_opts();
+        failures += check_status("engine_create_null_out", warp_engine_create(NULL, NULL),
+                                 WARP_ERR_INVALID_ARG);
+        failures += check_status("engine_create_valid_opts_null_out",
+                                 warp_engine_create(&valid, NULL), WARP_ERR_INVALID_ARG);
+
+        const uint32_t bad_sizes[3] = {
+            0U,
+            (uint32_t)(sizeof(warp_engine_options_t) - 1U),
+            (uint32_t)(sizeof(warp_engine_options_t) + 1U),
+        };
+        size_t i = 0U;
+        for (i = 0U; i < 3U; ++i) {
+            warp_engine_options_t bad = valid;
+            bad.struct_size = bad_sizes[i];
+            failures += check_status("engine_create_bad_size", warp_engine_create(&bad, &eng),
+                                     WARP_ERR_STRUCT_SIZE);
+        }
+
+        const uint32_t bad_probe_sizes[3] = {
+            0U,
+            (uint32_t)(sizeof(warp_prober_result_t) - 1U),
+            (uint32_t)(sizeof(warp_prober_result_t) + 1U),
+        };
+        for (i = 0U; i < 3U; ++i) {
+            warp_prober_result_t bad_probe;
+            (void)memset(&bad_probe, 0, sizeof(bad_probe));
+            bad_probe.struct_size = bad_probe_sizes[i];
+            warp_engine_options_t opts = valid;
+            opts.preprobed_result = &bad_probe;
+            failures += check_status("engine_create_bad_preprobe_size",
+                                     warp_engine_create(&opts, &eng), WARP_ERR_STRUCT_SIZE);
+        }
+
+        warp_engine_options_t bad = valid;
+        bad.reserved0 = 1U;
+        failures += check_status("engine_create_reserved0", warp_engine_create(&bad, &eng),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.reserved1 = 2U;
+        failures += check_status("engine_create_reserved1", warp_engine_create(&bad, &eng),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.flags = 1U;
+        failures += check_status("engine_create_bad_flags", warp_engine_create(&bad, &eng),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.device_index = -1;
+        failures += check_status("engine_create_neg_device", warp_engine_create(&bad, &eng),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.spsc_ring_capacity = 3U;
+        failures += check_status("engine_create_non_pow2_ring", warp_engine_create(&bad, &eng),
                                  WARP_ERR_INVALID_ARG);
     }
 
-    /* 6. Non-zero opts.reserved. */
+    /* 3. warp_engine_destroy(NULL) == WARP_OK */
+    failures += check_status("engine_destroy_null", warp_engine_destroy(NULL), WARP_OK);
+
+    /* 4. warp_engine_event_fd */
     {
-        warp_prober_options_t bad_reserved = valid_opts;
-        bad_reserved.reserved = 1U;
-        failures += check_status("nonzero_reserved", warp_prober_run(&bad_reserved, &valid_out),
+        int fd = -1;
+        failures +=
+            check_status("event_fd_null_out", warp_engine_event_fd(NULL, WARP_PIPELINE_A, NULL),
+                         WARP_ERR_INVALID_ARG);
+        failures +=
+            check_status("event_fd_pipe_b_unsupported",
+                         warp_engine_event_fd(NULL, WARP_PIPELINE_B, &fd), WARP_ERR_UNSUPPORTED);
+        failures += check_status("event_fd_invalid_pipe",
+                                 warp_engine_event_fd(NULL, (warp_pipeline_t)99, &fd),
+                                 WARP_ERR_INVALID_ARG);
+        failures +=
+            check_status("event_fd_null_engine", warp_engine_event_fd(NULL, WARP_PIPELINE_A, &fd),
+                         WARP_ERR_INVALID_ARG);
+    }
+
+    /* 5. warp_model_load */
+    {
+        const warp_model_config_t valid = make_valid_model_cfg();
+        warp_model_load_result_t valid_res;
+        (void)memset(&valid_res, 0, sizeof(valid_res));
+        valid_res.struct_size = (uint32_t)sizeof(warp_model_load_result_t);
+
+        failures += check_status("model_load_null_cfg", warp_model_load(NULL, NULL, &valid_res),
+                                 WARP_ERR_INVALID_ARG);
+
+        const uint32_t bad_cfg_sizes[3] = {
+            0U,
+            (uint32_t)(sizeof(warp_model_config_t) - 1U),
+            (uint32_t)(sizeof(warp_model_config_t) + 1U),
+        };
+        size_t i = 0U;
+        for (i = 0U; i < 3U; ++i) {
+            warp_model_config_t bad = valid;
+            bad.struct_size = bad_cfg_sizes[i];
+            failures += check_status("model_load_bad_cfg_size",
+                                     warp_model_load(NULL, &bad, &valid_res), WARP_ERR_STRUCT_SIZE);
+        }
+
+        const uint32_t bad_res_sizes[3] = {
+            0U,
+            (uint32_t)(sizeof(warp_model_load_result_t) - 1U),
+            (uint32_t)(sizeof(warp_model_load_result_t) + 1U),
+        };
+        for (i = 0U; i < 3U; ++i) {
+            warp_model_load_result_t bad_res;
+            (void)memset(&bad_res, 0, sizeof(bad_res));
+            bad_res.struct_size = bad_res_sizes[i];
+            failures += check_status("model_load_bad_res_size",
+                                     warp_model_load(NULL, &valid, &bad_res), WARP_ERR_STRUCT_SIZE);
+        }
+
+        warp_model_config_t bad = valid;
+        bad.reserved = 1U;
+        failures += check_status("model_load_reserved", warp_model_load(NULL, &bad, &valid_res),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.flags = (1U << 30U);
+        failures += check_status("model_load_bad_flags", warp_model_load(NULL, &bad, &valid_res),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.flags = WARP_MODEL_FLAG_DRY_RUN;
+        failures += check_status("model_load_dry_run_unsupported",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_UNSUPPORTED);
+
+        bad = valid;
+        bad.target_residency = WARP_RESIDENCY_RAM_PARKED;
+        failures += check_status("model_load_ram_parked_unsupported",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_UNSUPPORTED);
+
+        bad = valid;
+        bad.target_residency = 99U;
+        failures += check_status("model_load_bad_residency",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.model_id = "";
+        failures += check_status("model_load_empty_id", warp_model_load(NULL, &bad, &valid_res),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.model_path = NULL;
+        failures += check_status("model_load_null_path", warp_model_load(NULL, &bad, &valid_res),
+                                 WARP_ERR_INVALID_ARG);
+
+        failures += check_status("model_load_null_engine",
+                                 warp_model_load(NULL, &valid, &valid_res), WARP_ERR_INVALID_ARG);
+    }
+
+    /* 6. warp_model_set_residency */
+    {
+        failures += check_status("set_residency_null_id",
+                                 warp_model_set_residency(NULL, NULL, WARP_RESIDENCY_UNLOADED),
+                                 WARP_ERR_INVALID_ARG);
+        failures += check_status("set_residency_empty_id",
+                                 warp_model_set_residency(NULL, "", WARP_RESIDENCY_UNLOADED),
+                                 WARP_ERR_INVALID_ARG);
+        failures += check_status("set_residency_ram_parked",
+                                 warp_model_set_residency(NULL, "m", WARP_RESIDENCY_RAM_PARKED),
+                                 WARP_ERR_UNSUPPORTED);
+        failures += check_status("set_residency_invalid_enum",
+                                 warp_model_set_residency(NULL, "m", (warp_residency_t)99),
+                                 WARP_ERR_INVALID_ARG);
+        failures += check_status("set_residency_null_engine",
+                                 warp_model_set_residency(NULL, "m", WARP_RESIDENCY_VRAM_ACTIVE),
                                  WARP_ERR_INVALID_ARG);
     }
+
+    /* 7. warp_models_query */
+    {
+        uint32_t count = 0U;
+        warp_model_info_t info;
+        (void)memset(&info, 0, sizeof(info));
+        info.struct_size = (uint32_t)sizeof(warp_model_info_t);
+
+        failures += check_status("models_query_null_count",
+                                 warp_models_query(NULL, &info, 1U, NULL), WARP_ERR_INVALID_ARG);
+        failures += check_status("models_query_null_buf_cap1",
+                                 warp_models_query(NULL, NULL, 1U, &count), WARP_ERR_INVALID_ARG);
+
+        const uint32_t bad_sizes[3] = {
+            0U,
+            (uint32_t)(sizeof(warp_model_info_t) - 1U),
+            (uint32_t)(sizeof(warp_model_info_t) + 1U),
+        };
+        size_t i = 0U;
+        for (i = 0U; i < 3U; ++i) {
+            warp_model_info_t bad_info;
+            (void)memset(&bad_info, 0, sizeof(bad_info));
+            bad_info.struct_size = bad_sizes[i];
+            failures +=
+                check_status("models_query_bad_size",
+                             warp_models_query(NULL, &bad_info, 1U, &count), WARP_ERR_STRUCT_SIZE);
+        }
+
+        failures += check_status("models_query_null_engine",
+                                 warp_models_query(NULL, &info, 1U, &count), WARP_ERR_INVALID_ARG);
+    }
+
+    return failures;
+}
+
+static int test_runtime_and_control_contracts(void) {
+    int failures = 0;
+
+    /* 8 & 9. warp_staging_acquire & warp_staging_release */
+    {
+        warp_staging_lease_t valid_lease;
+        (void)memset(&valid_lease, 0, sizeof(valid_lease));
+        valid_lease.struct_size = (uint32_t)sizeof(warp_staging_lease_t);
+
+        failures += check_status("staging_acquire_null_out",
+                                 warp_staging_acquire(NULL, 64ULL, NULL), WARP_ERR_INVALID_ARG);
+
+        const uint32_t bad_sizes[3] = {
+            0U,
+            (uint32_t)(sizeof(warp_staging_lease_t) - 1U),
+            (uint32_t)(sizeof(warp_staging_lease_t) + 1U),
+        };
+        size_t i = 0U;
+        for (i = 0U; i < 3U; ++i) {
+            warp_staging_lease_t bad_lease;
+            (void)memset(&bad_lease, 0, sizeof(bad_lease));
+            bad_lease.struct_size = bad_sizes[i];
+            failures +=
+                check_status("staging_acquire_bad_size",
+                             warp_staging_acquire(NULL, 64ULL, &bad_lease), WARP_ERR_STRUCT_SIZE);
+        }
+
+        failures +=
+            check_status("staging_acquire_zero_size",
+                         warp_staging_acquire(NULL, 0ULL, &valid_lease), WARP_ERR_INVALID_ARG);
+        failures +=
+            check_status("staging_acquire_null_engine",
+                         warp_staging_acquire(NULL, 64ULL, &valid_lease), WARP_ERR_INVALID_ARG);
+        failures += check_status("staging_release_null_engine", warp_staging_release(NULL, 1ULL),
+                                 WARP_ERR_INVALID_ARG);
+    }
+
+    /* 10. warp_submit */
+    {
+        const int32_t prompt[2] = {1, 2};
+        const warp_request_t valid = make_valid_request(prompt, 2U);
+
+        failures += check_status("submit_null_req", warp_submit(NULL, NULL), WARP_ERR_INVALID_ARG);
+
+        const uint32_t bad_sizes[3] = {
+            0U,
+            (uint32_t)(sizeof(warp_request_t) - 1U),
+            (uint32_t)(sizeof(warp_request_t) + 1U),
+        };
+        size_t i = 0U;
+        for (i = 0U; i < 3U; ++i) {
+            warp_request_t bad = valid;
+            bad.struct_size = bad_sizes[i];
+            failures +=
+                check_status("submit_bad_size", warp_submit(NULL, &bad), WARP_ERR_STRUCT_SIZE);
+        }
+
+        warp_request_t bad = valid;
+        bad.reserved = 1U;
+        failures += check_status("submit_reserved", warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.task_kind = 99U;
+        failures +=
+            check_status("submit_bad_task_kind", warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.priority = 99U;
+        failures +=
+            check_status("submit_bad_priority", warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.flags = (1U << 31U);
+        failures += check_status("submit_bad_flags", warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.reasoning_effort = 99U;
+        failures +=
+            check_status("submit_bad_effort", warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.prompt_tokens = NULL;
+        failures +=
+            check_status("submit_null_prompt", warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.prompt_token_count = 0U;
+        failures +=
+            check_status("submit_empty_prompt", warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.logit_bias_count = 1U;
+        bad.logit_biases = NULL;
+        failures +=
+            check_status("submit_null_biases", warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.top_logprobs = WARP_MAX_TOP_LOGPROBS + 1U;
+        failures += check_status("submit_excess_top_logprobs", warp_submit(NULL, &bad),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.temperature = -0.5F;
+        failures +=
+            check_status("submit_neg_temperature", warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.top_k = -1;
+        failures += check_status("submit_neg_top_k", warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.top_p = 1.5F;
+        failures += check_status("submit_bad_top_p", warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.min_p = -0.1F;
+        failures += check_status("submit_bad_min_p", warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.task_kind = WARP_TASK_SCORE_FORCED;
+        bad.prompt_token_count = 1U;
+        failures += check_status("submit_score_short_prompt", warp_submit(NULL, &bad),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.task_kind = WARP_TASK_SCORE_FORCED;
+        bad.grammar_matcher = (void*)&failures;
+        failures += check_status("submit_score_with_grammar", warp_submit(NULL, &bad),
+                                 WARP_ERR_INVALID_ARG);
+
+        failures +=
+            check_status("submit_null_engine", warp_submit(NULL, &valid), WARP_ERR_INVALID_ARG);
+    }
+
+    /* 11. warp_drain_events */
+    {
+        warp_event_t ev;
+        uint32_t count = 0U;
+        (void)memset(&ev, 0, sizeof(ev));
+
+        failures += check_status("drain_null_count",
+                                 warp_drain_events(NULL, WARP_PIPELINE_A, &ev, 1U, NULL),
+                                 WARP_ERR_INVALID_ARG);
+        failures += check_status("drain_null_buf_cap1",
+                                 warp_drain_events(NULL, WARP_PIPELINE_A, NULL, 1U, &count),
+                                 WARP_ERR_INVALID_ARG);
+        failures += check_status("drain_pipe_b_unsupported",
+                                 warp_drain_events(NULL, WARP_PIPELINE_B, &ev, 1U, &count),
+                                 WARP_ERR_UNSUPPORTED);
+        failures += check_status("drain_invalid_pipe",
+                                 warp_drain_events(NULL, (warp_pipeline_t)99, &ev, 1U, &count),
+                                 WARP_ERR_INVALID_ARG);
+        failures += check_status("drain_null_engine",
+                                 warp_drain_events(NULL, WARP_PIPELINE_A, &ev, 1U, &count),
+                                 WARP_ERR_INVALID_ARG);
+    }
+
+    /* 12, 13, 14. warp_output_release, warp_cancel, warp_answer_now */
+    failures += check_status("output_release_null_engine", warp_output_release(NULL, 1ULL),
+                             WARP_ERR_INVALID_ARG);
+    failures += check_status("cancel_null_engine", warp_cancel(NULL, 1ULL), WARP_ERR_INVALID_ARG);
+    failures +=
+        check_status("answer_now_null_engine", warp_answer_now(NULL, 1ULL), WARP_ERR_INVALID_ARG);
+
+    /* 15. warp_status_message */
+    {
+        int code = 0;
+        for (code = 0; code <= 15; ++code) {
+            const char* msg = warp_status_message((warp_status_t)code);
+            failures += check_cond("status_message_non_null", msg != NULL && msg[0] != '\0');
+            failures += check_cond("status_message_not_unknown",
+                                   msg != NULL && strcmp(msg, "WARP_ERR_UNKNOWN") != 0);
+        }
+        {
+            const char* unknown_neg = warp_status_message((warp_status_t)-1);
+            const char* unknown_hi = warp_status_message((warp_status_t)999);
+            failures +=
+                check_cond("status_message_unknown_neg",
+                           unknown_neg != NULL && strcmp(unknown_neg, "WARP_ERR_UNKNOWN") == 0);
+            failures +=
+                check_cond("status_message_unknown_hi",
+                           unknown_hi != NULL && strcmp(unknown_hi, "WARP_ERR_UNKNOWN") == 0);
+        }
+    }
+
+    /* 16. warp_engine_metrics */
+    {
+        warp_engine_metrics_t valid_metrics;
+        (void)memset(&valid_metrics, 0, sizeof(valid_metrics));
+        valid_metrics.struct_size = (uint32_t)sizeof(warp_engine_metrics_t);
+
+        failures +=
+            check_status("metrics_null_out", warp_engine_metrics(NULL, NULL), WARP_ERR_INVALID_ARG);
+
+        const uint32_t bad_sizes[3] = {
+            0U,
+            (uint32_t)(sizeof(warp_engine_metrics_t) - 1U),
+            (uint32_t)(sizeof(warp_engine_metrics_t) + 1U),
+        };
+        size_t i = 0U;
+        for (i = 0U; i < 3U; ++i) {
+            warp_engine_metrics_t bad_m;
+            (void)memset(&bad_m, 0, sizeof(bad_m));
+            bad_m.struct_size = bad_sizes[i];
+            failures += check_status("metrics_bad_size", warp_engine_metrics(NULL, &bad_m),
+                                     WARP_ERR_STRUCT_SIZE);
+        }
+
+        failures += check_status("metrics_null_engine", warp_engine_metrics(NULL, &valid_metrics),
+                                 WARP_ERR_INVALID_ARG);
+    }
+
+    /* 17. warp_cache_clear */
+    failures +=
+        check_status("cache_clear_empty_id", warp_cache_clear(NULL, ""), WARP_ERR_INVALID_ARG);
+    failures += check_status("cache_clear_null_engine_all", warp_cache_clear(NULL, NULL),
+                             WARP_ERR_INVALID_ARG);
+    failures += check_status("cache_clear_null_engine_id", warp_cache_clear(NULL, "m"),
+                             WARP_ERR_INVALID_ARG);
+
+    return failures;
+}
+
+int main(void) {
+    int failures = 0;
+
+    failures += check_cond("event_size_64", sizeof(warp_event_t) == WARP_EVENT_SIZE_BYTES);
+    failures += test_prober_contracts();
+    failures += test_engine_and_model_contracts();
+    failures += test_runtime_and_control_contracts();
 
     if (failures != 0) {
         (void)fprintf(stderr, "C99 ABI test failed with %d error(s)\n", failures);

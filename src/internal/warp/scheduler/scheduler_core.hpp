@@ -1,6 +1,7 @@
 #pragma once
 
 #include "warp.h"
+#include "warp/sampling/phase_sampler.hpp"
 #include "warp/scheduler/prefix_cache.hpp"
 #include "warp/scheduler/scheduler_types.hpp"
 #include "warp/vmm_types.hpp"
@@ -34,6 +35,17 @@ struct PrefillPlan {
     int kv_len_after = 0;
     std::vector<int32_t> chunk_tokens;
     bool is_final_prompt_chunk = false;
+    bool is_ff_burst = false;
+    int ff_token_count = 0;
+    bool sample_last_row = true;
+};
+
+struct DecodeSlotSlice {
+    size_t slot_idx = 0U;
+    int start_row = 0;
+    int row_count = 1;
+    int ff_token_count = 0;
+    bool sample_last_row = true;
 };
 
 struct DecodePlan {
@@ -41,6 +53,7 @@ struct DecodePlan {
     int graph_bucket_rows = 0;
     bool use_cuda_graph = false;
     std::vector<size_t> slot_indices;
+    std::vector<DecodeSlotSlice> slot_slices;
     std::vector<int32_t> token_ids;
     std::vector<int32_t> positions;
     std::vector<int32_t> kv_lens;
@@ -67,6 +80,11 @@ struct RequestSlot {
     int32_t max_new_tokens = 0;
     sampling::SamplingParams sampling{};
     sampling::ReasoningConfig reasoning{};
+    LlgMatcher* grammar_matcher = nullptr;
+    bool grammar_after_thought = false;
+    bool grammar_lazy_tool_trigger = false;
+    std::deque<int32_t> pending_ff_tokens;
+    bool grammar_stopped = false;
     int prefilled_tokens = 0;
     int generated_tokens = 0;
     int kv_len = 0;
@@ -94,6 +112,13 @@ struct ForcedScoreChunkPlan {
 [[nodiscard]] std::vector<ForcedScoreChunkPlan>
 plan_forced_score_chunks(int total_tokens, int chunk_size, int lm_head_micro_batch);
 
+// Consumes fast-forward tokens through `sampler`, appending forced StepEvents to `out_events`.
+// Stops immediately on error, EOS stop token, or max_new_tokens limit, returning true if finished.
+[[nodiscard]] bool consume_ff_burst_tokens(uint64_t request_id, std::span<const int32_t> ff_tokens,
+                                           sampling::PhaseSamplerHost& sampler,
+                                           uint64_t& sampling_step_idx,
+                                           std::vector<StepEvent>& out_events);
+
 // Pure-CPU continuous batching planner enforcing strict P1/P2 separation and graph budgets.
 class SchedulerCore {
   public:
@@ -120,6 +145,9 @@ class SchedulerCore {
 
     [[nodiscard]] warp_status_t cancel(uint64_t request_id);
     void clear_cache();
+
+    void enqueue_ff_tokens(size_t slot_idx, std::span<const int32_t> tokens, bool grammar_stopped);
+    void pop_front_ff_token(size_t slot_idx) noexcept;
 
     // Reserves kEstimatedBytesPerGraph upfront before lazily capturing a decode graph width.
     [[nodiscard]] bool should_capture_graph(int bucket_rows);

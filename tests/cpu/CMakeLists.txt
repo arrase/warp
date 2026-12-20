@@ -184,6 +184,32 @@ warp_add_cpu_test(
   LIBS warp_eval_core
 )
 
+warp_add_cpu_test(
+  NAME test_spsc_and_pools
+  SOURCES test_spsc_and_pools.cpp
+  LIBS warp_core_host
+)
+
+warp_add_cpu_test(
+  NAME test_llg_controller
+  SOURCES test_llg_controller.cpp
+  LIBS warp_llg_controller warp_llguidance_c warp_format
+)
+
+warp_add_cpu_test(
+  NAME test_c99_engine_host
+  SOURCES test_c99_engine_host.cpp
+  LIBS warp_core warp_llg_controller warp_llguidance_c CUDA::cudart_static
+)
+target_include_directories(test_c99_engine_host PRIVATE
+  "${CMAKE_SOURCE_DIR}/src/core"
+  "${CMAKE_SOURCE_DIR}/src/internal"
+)
+set_target_properties(test_c99_engine_host PROPERTIES
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+
 add_executable(test_c99_abi
   test_c99_abi.c
 )
@@ -203,7 +229,7 @@ target_compile_options(test_c99_abi PRIVATE
   -Wpedantic
 )
 target_link_libraries(test_c99_abi PRIVATE
-  warp_prober
+  warp_core
   CUDA::cudart_static
 )
 add_dependencies(warp_cpu_tests test_c99_abi)

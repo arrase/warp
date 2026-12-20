@@ -358,5 +358,293 @@ TEST(SchedulerCoreTest, PlanForcedScoreChunksExactTilingAndInvalidInputs) {
     EXPECT_EQ(chunks[1].lm_head_micro_batches[2].count, 4);
 }
 
+TEST(SchedulerCoreTest, MultiRowDecodeGraphPacksFfTokensAndHandlesOverflow) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x23U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 16U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.enabled = false;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 2048;
+        sc_cfg.max_chunk_tokens = 128;
+        sc_cfg.enable_prefix_cache = false;
+        sc_cfg.enable_cuda_graphs = true;
+        sc_cfg.ff_tokens_mode = FfTokensMode::MultiRowDecodeGraph;
+
+        CudaGraphsPoolBudget graphs_budget(8ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        ASSERT_EQ(sched.submit(make_request(1ULL, 16, 40)), WARP_OK);
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 100, false), WARP_OK);
+
+        // Enqueue 18 ff_tokens -> exceeds kMaxFfDecodeRows (16), so step 1 packs 15 ff_tokens
+        // (16 total rows, sample_last_row == false), and step 2 packs the remaining 2 ff_tokens!
+        std::vector<int32_t> ff(18U);
+        for (size_t i = 0U; i < ff.size(); ++i) {
+            ff[i] = 200 + static_cast<int32_t>(i);
+        }
+        sched.enqueue_ff_tokens(0U, ff, false);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        EXPECT_EQ(plan.decode.live_rows, 16);
+        EXPECT_EQ(plan.decode.graph_bucket_rows, 16);
+        ASSERT_EQ(plan.decode.slot_slices.size(), 1U);
+        EXPECT_EQ(plan.decode.slot_slices[0].row_count, 16);
+        EXPECT_EQ(plan.decode.slot_slices[0].ff_token_count, 15);
+        EXPECT_FALSE(plan.decode.slot_slices[0].sample_last_row);
+        EXPECT_EQ(plan.decode.token_ids[0], 100);
+        EXPECT_EQ(plan.decode.token_ids[1], 200);
+        EXPECT_EQ(plan.decode.token_ids[15], 214);
+        EXPECT_EQ(plan.decode.positions[0], 16);
+        EXPECT_EQ(plan.decode.positions[15], 31);
+        EXPECT_EQ(plan.decode.kv_lens[0], 17);
+        EXPECT_EQ(plan.decode.kv_lens[15], 32);
+
+        // Complete step 1 by advancing last_token_id to ff[15] (215), leaving ff[16..17] pending.
+        const std::array<int32_t, 1U> step1_next = {215};
+        const std::array<bool, 1U> step1_fin = {false};
+        ASSERT_EQ(sched.complete_decode_step(plan.decode, step1_next, step1_fin), WARP_OK);
+        EXPECT_EQ(sched.slot(0U).kv_len, 32);
+        EXPECT_EQ(sched.slot(0U).last_token_id, 215);
+        EXPECT_EQ(sched.slot(0U).pending_ff_tokens.size(), 2U);
+
+        // Step 2 packs [215, 216, 217] -> 3 live rows, bucket 3, sample_last_row == true!
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        EXPECT_EQ(plan.decode.live_rows, 3);
+        EXPECT_EQ(plan.decode.graph_bucket_rows, 3);
+        ASSERT_EQ(plan.decode.slot_slices.size(), 1U);
+        EXPECT_EQ(plan.decode.slot_slices[0].ff_token_count, 2);
+        EXPECT_TRUE(plan.decode.slot_slices[0].sample_last_row);
+        EXPECT_EQ(plan.decode.token_ids[0], 215);
+        EXPECT_EQ(plan.decode.token_ids[1], 216);
+        EXPECT_EQ(plan.decode.token_ids[2], 217);
+        EXPECT_EQ(plan.decode.positions[0], 32);
+        EXPECT_EQ(plan.decode.positions[2], 34);
+
+        const std::array<int32_t, 1U> step2_next = {300};
+        const std::array<bool, 1U> step2_fin = {true};
+        ASSERT_EQ(sched.complete_decode_step(plan.decode, step2_next, step2_fin), WARP_OK);
+        EXPECT_FALSE(sched.has_active_or_waiting());
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, PrefillChunkBurstPlansFfTokensWithoutPollutingPrefixCache) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x24U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 16U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.enabled = true;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 2048;
+        sc_cfg.max_chunk_tokens = 128;
+        sc_cfg.enable_prefix_cache = true;
+        sc_cfg.ff_tokens_mode = FfTokensMode::PrefillChunkBurst;
+
+        CudaGraphsPoolBudget graphs_budget(4ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        ASSERT_EQ(sched.submit(make_request(1ULL, 64, 20)), WARP_OK);
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_FALSE(plan.prefill.is_ff_burst);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 500, false), WARP_OK);
+
+        const std::array<int32_t, 4U> ff = {501, 502, 503, 504};
+        sched.enqueue_ff_tokens(0U, ff, false);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_TRUE(plan.prefill.is_ff_burst);
+        EXPECT_EQ(plan.prefill.q_offset, 64);
+        EXPECT_EQ(plan.prefill.chunk_len, 5);
+        EXPECT_EQ(plan.prefill.kv_len_after, 69);
+        EXPECT_EQ(plan.prefill.ff_token_count, 4);
+        EXPECT_TRUE(plan.prefill.sample_last_row);
+        EXPECT_EQ(plan.prefill.chunk_tokens, (std::vector<int32_t>{500, 501, 502, 503, 504}));
+
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 505, true), WARP_OK);
+        EXPECT_FALSE(sched.has_active_or_waiting());
+        sched.clear_cache();
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, MultiRowDecodeGraphAndPrefillBurstHitMaxContextWithoutHang) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x25U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 16U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.enabled = false;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        // 1. Unconstrained MultiRowDecodeGraph reaching kv_len_after == max_context_tokens.
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 10;
+        sc_cfg.max_chunk_tokens = 16;
+        sc_cfg.enable_prefix_cache = false;
+        sc_cfg.ff_tokens_mode = FfTokensMode::MultiRowDecodeGraph;
+
+        CudaGraphsPoolBudget graphs_budget(4ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        ASSERT_EQ(sched.submit(make_request(1ULL, 8, 10)), WARP_OK);
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 50, false), WARP_OK);
+
+        // Decode step 1: pos 8 -> kv_len 9, sample_last_row == true.
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        ASSERT_EQ(plan.decode.slot_slices.size(), 1U);
+        EXPECT_TRUE(plan.decode.slot_slices[0].sample_last_row);
+        EXPECT_EQ(plan.decode.kv_lens[0], 9);
+        const std::array<int32_t, 1U> tok1 = {51};
+        const std::array<bool, 1U> fin1 = {false};
+        ASSERT_EQ(sched.complete_decode_step(plan.decode, tok1, fin1), WARP_OK);
+
+        // Decode step 2: pos 9 -> kv_len_after == 10 == max_context_tokens -> MUST still sample!
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        ASSERT_EQ(plan.decode.slot_slices.size(), 1U);
+        EXPECT_EQ(plan.decode.positions[0], 9);
+        EXPECT_EQ(plan.decode.kv_lens[0], 10);
+        EXPECT_TRUE(plan.decode.slot_slices[0].sample_last_row);
+        const std::array<int32_t, 1U> tok2 = {52};
+        const std::array<bool, 1U> fin2 = {true};
+        ASSERT_EQ(sched.complete_decode_step(plan.decode, tok2, fin2), WARP_OK);
+        EXPECT_FALSE(sched.has_active_or_waiting());
+
+        // 2. MultiRowDecodeGraph with ff_tokens reaching kv_len_after == max_context_tokens.
+        ASSERT_EQ(sched.submit(make_request(2ULL, 8, 10)), WARP_OK);
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 60, false), WARP_OK);
+        const std::array<int32_t, 1U> ff1 = {61};
+        sched.enqueue_ff_tokens(0U, ff1, false);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        ASSERT_EQ(plan.decode.slot_slices.size(), 1U);
+        EXPECT_EQ(plan.decode.slot_slices[0].row_count, 2);
+        EXPECT_EQ(plan.decode.slot_slices[0].ff_token_count, 1);
+        EXPECT_EQ(plan.decode.kv_lens[1], 10);
+        EXPECT_TRUE(plan.decode.slot_slices[0].sample_last_row);
+        ASSERT_EQ(sched.complete_decode_step(plan.decode, tok2, fin2), WARP_OK);
+        EXPECT_FALSE(sched.has_active_or_waiting());
+
+        // 3. PrefillChunkBurst with ff_tokens reaching kv_len_after == max_context_tokens.
+        sc_cfg.ff_tokens_mode = FfTokensMode::PrefillChunkBurst;
+        SchedulerCore burst_sched(sc_cfg, cache, graphs_budget);
+        ASSERT_EQ(burst_sched.submit(make_request(3ULL, 8, 10)), WARP_OK);
+        ASSERT_EQ(burst_sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(burst_sched.complete_prefill_chunk(plan.prefill, 70, false), WARP_OK);
+        burst_sched.enqueue_ff_tokens(0U, ff1, false);
+
+        ASSERT_EQ(burst_sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_TRUE(plan.prefill.is_ff_burst);
+        EXPECT_EQ(plan.prefill.kv_len_after, 10);
+        EXPECT_EQ(plan.prefill.ff_token_count, 1);
+        EXPECT_TRUE(plan.prefill.sample_last_row);
+        ASSERT_EQ(burst_sched.complete_prefill_chunk(plan.prefill, 72, true), WARP_OK);
+        EXPECT_FALSE(burst_sched.has_active_or_waiting());
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, MultiRowDecodeGraphRespectsMaxChunkTokensCap) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x26U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 16U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.enabled = false;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 2048;
+        sc_cfg.max_chunk_tokens = 4; // Strictly < kMaxFfDecodeRows (16)
+        sc_cfg.enable_prefix_cache = false;
+        sc_cfg.ff_tokens_mode = FfTokensMode::MultiRowDecodeGraph;
+
+        CudaGraphsPoolBudget graphs_budget(4ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        ASSERT_EQ(sched.submit(make_request(1ULL, 4, 32)), WARP_OK);
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 100, false), WARP_OK);
+
+        const std::array<int32_t, 10U> ff = {200, 201, 202, 203, 204, 205, 206, 207, 208, 209};
+        sched.enqueue_ff_tokens(0U, ff, false);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        ASSERT_EQ(plan.decode.slot_slices.size(), 1U);
+        // row_count = 1 + ff_count must be capped at max_chunk_tokens (4) -> ff_count == 3.
+        EXPECT_EQ(plan.decode.slot_slices[0].row_count, 4);
+        EXPECT_EQ(plan.decode.slot_slices[0].ff_token_count, 3);
+        EXPECT_EQ(plan.decode.live_rows, 4);
+        EXPECT_FALSE(plan.decode.slot_slices[0].sample_last_row);
+
+        ASSERT_EQ(sched.cancel(1ULL), WARP_OK);
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
 } // namespace
 } // namespace warp::scheduler
