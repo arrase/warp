@@ -554,6 +554,53 @@ def test_apply_logit_softcap_and_compute_ref_logprobs_and_top1() -> None:
     with pytest.raises(GoldenError, match="non-finite"):
         compute_ref_logprobs_and_top1(np.array([[1.0, float("inf")]], dtype=np.float32), np.array([0], dtype=np.int32))
 
+    # Extreme shift [1e17, 1e17]: (x - max) - log(sum_exp) avoids catastrophic cancellation.
+    extreme_logits = np.array([[1e17, 1e17]], dtype=np.float32)
+    ext_lp, ext_top1, ext_ppl = compute_ref_logprobs_and_top1(extreme_logits, np.array([0], dtype=np.int32))
+    np.testing.assert_allclose(ext_lp, np.array([-math.log(2.0)], dtype=np.float32), rtol=1e-6)
+    assert np.array_equal(ext_top1, np.array([0], dtype=np.int32))
+    assert ext_ppl == pytest.approx(2.0, rel=1e-6)
+
+    # OverflowError from math.exp(mean_nll) wraps cleanly as GoldenError.
+    with pytest.raises(GoldenError, match="overflowed"):
+        compute_ref_logprobs_and_top1(
+            np.array([[0.0, 1000.0]], dtype=np.float32),
+            np.array([0], dtype=np.int32),
+        )
+
+
+def test_eval_lm_head_streaming_extreme_shift_and_ppl_overflow(tmp_path: Path) -> None:
+    # Build tiny 2-vocab checkpoint so _eval_lm_head_streaming produces [1e17, 1e17] and [0, 1000].
+    def _run_tiny(w_rows: np.ndarray, lm_in: np.ndarray, name: str) -> tuple[np.ndarray, float]:
+        ckpt_dir = tmp_path / name
+        ckpt_dir.mkdir()
+        save_file({EMBED_TOKENS_TENSOR: w_rows.astype(np.float32)}, str(ckpt_dir / SINGLE_SAFETENSORS_FILENAME))
+        wmap = {EMBED_TOKENS_TENSOR: ckpt_dir / SINGLE_SAFETENSORS_FILENAME}
+        res = _eval_lm_head_streaming(
+            wmap,
+            lm_in.astype(np.float32),
+            np.array([0], dtype=np.int32),
+            softcap=0.0,
+            logit_start=None,
+            vocab_chunk_size=1,
+        )
+        return res.ref_target_logprobs, res.ref_ppl
+
+    lp, ppl = _run_tiny(
+        np.array([[1e17, 0.0], [1e17, 0.0]], dtype=np.float32),
+        np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float32),
+        "extreme",
+    )
+    np.testing.assert_allclose(lp, np.array([-math.log(2.0)], dtype=np.float32), rtol=1e-6)
+    assert ppl == pytest.approx(2.0, rel=1e-6)
+
+    with pytest.raises(GoldenError, match="overflowed"):
+        _run_tiny(
+            np.array([[0.0, 0.0], [1000.0, 0.0]], dtype=np.float32),
+            np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float32),
+            "overflow",
+        )
+
 
 def test_build_eval_token_sequence_preserves_single_bos() -> None:
     base = (2, 10, 20, 30)

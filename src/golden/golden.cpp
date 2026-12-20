@@ -492,26 +492,31 @@ Result<double> rel_l2_err(std::span<const double> ref, std::span<const double> g
 
 namespace {
 
-double log_sum_exp(std::span<const double> logits) noexcept {
+struct RowLogSoftmax {
+    double max_val = 0.0;
+    double log_z = 0.0;
+};
+
+RowLogSoftmax compute_row_log_softmax(std::span<const double> logits) noexcept {
     const double max_val = *std::ranges::max_element(logits);
     double sum_exp = 0.0;
-    for (double v : logits) {
+    for (const double v : logits) {
         sum_exp += std::exp(v - max_val);
     }
-    return max_val + std::log(sum_exp);
+    return RowLogSoftmax{.max_val = max_val, .log_z = std::log(sum_exp)};
 }
 
 Result<double> kld_row(std::span<const double> ref_row, std::span<const double> got_row) {
-    const double lse_r = log_sum_exp(ref_row);
-    const double lse_g = log_sum_exp(got_row);
-    if (!std::isfinite(lse_r) || !std::isfinite(lse_g)) {
+    const RowLogSoftmax rs = compute_row_log_softmax(ref_row);
+    const RowLogSoftmax gs = compute_row_log_softmax(got_row);
+    if (!std::isfinite(rs.log_z) || !std::isfinite(gs.log_z)) {
         return Result<double>::failure("kld log_softmax produced non-finite value");
     }
 
     double row_kl = 0.0;
     for (size_t j = 0; j < ref_row.size(); ++j) {
-        const double log_p = ref_row[j] - lse_r;
-        const double log_q = got_row[j] - lse_g;
+        const double log_p = (ref_row[j] - rs.max_val) - rs.log_z;
+        const double log_q = (got_row[j] - gs.max_val) - gs.log_z;
         if (!std::isfinite(log_p) || !std::isfinite(log_q)) {
             return Result<double>::failure("kld log probability overflowed to non-finite value");
         }
@@ -726,17 +731,17 @@ Result<DistributionRowResult> eval_distribution_row(std::span<const float> ref_r
         sum_exp_r += std::exp(static_cast<double>(ref_row[j]) - ref_max);
         sum_exp_g += std::exp(static_cast<double>(got_row[j]) - got_max);
     }
-    const double lse_r = ref_max + std::log(sum_exp_r);
-    const double lse_g = got_max + std::log(sum_exp_g);
-    if (!std::isfinite(lse_r) || !std::isfinite(lse_g)) {
+    const double log_z_r = std::log(sum_exp_r);
+    const double log_z_g = std::log(sum_exp_g);
+    if (!std::isfinite(log_z_r) || !std::isfinite(log_z_g)) {
         return Result<DistributionRowResult>::failure(
             "distribution_agreement log_softmax produced non-finite value");
     }
 
     double row_kl = 0.0;
     for (size_t j = 0; j < ref_row.size(); ++j) {
-        const double log_p = static_cast<double>(ref_row[j]) - lse_r;
-        const double log_q = static_cast<double>(got_row[j]) - lse_g;
+        const double log_p = (static_cast<double>(ref_row[j]) - ref_max) - log_z_r;
+        const double log_q = (static_cast<double>(got_row[j]) - got_max) - log_z_g;
         if (!std::isfinite(log_p) || !std::isfinite(log_q)) {
             return Result<DistributionRowResult>::failure(
                 "distribution_agreement log probability overflowed to non-finite value");

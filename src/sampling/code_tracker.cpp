@@ -13,16 +13,16 @@ namespace {
 }
 
 [[nodiscard]] uint8_t utf8_expected_len(uint8_t lead) noexcept {
-    if ((lead & 0x80U) == 0U) {
+    if (lead < 0x80U) {
         return 1U;
     }
-    if ((lead & 0xE0U) == 0xC0U) {
+    if (lead >= 0xC2U && lead <= 0xDFU) {
         return 2U;
     }
-    if ((lead & 0xF0U) == 0xE0U) {
+    if (lead >= 0xE0U && lead <= 0xEFU) {
         return 3U;
     }
-    if ((lead & 0xF8U) == 0xF0U) {
+    if (lead >= 0xF0U && lead <= 0xF4U) {
         return 4U;
     }
     return 0U;
@@ -49,7 +49,7 @@ VocabTokenFlags classify_vocab_token(std::string_view piece) noexcept {
         flags.is_all_backticks = 1U;
         flags.leading_backticks = clamp_u8(lead);
         flags.trailing_backticks = clamp_u8(lead);
-        flags.fence_count = clamp_u8(lead / 3U);
+        flags.fence_count = (lead >= 3U) ? 1U : 0U;
     } else {
         size_t trail = 0U;
         while (trail < piece.size() && piece[piece.size() - 1U - trail] == '`') {
@@ -62,11 +62,15 @@ VocabTokenFlags classify_vocab_token(std::string_view piece) noexcept {
             if (piece[i] == '`') {
                 ++run;
             } else {
-                mid_fences += run / 3U;
+                if (run >= 3U) {
+                    ++mid_fences;
+                }
                 run = 0U;
             }
         }
-        mid_fences += run / 3U;
+        if (run >= 3U) {
+            ++mid_fences;
+        }
         flags.leading_backticks = clamp_u8(lead);
         flags.trailing_backticks = clamp_u8(trail);
         flags.fence_count = clamp_u8(mid_fences);
@@ -91,6 +95,7 @@ VocabTokenFlags classify_vocab_token(std::string_view piece) noexcept {
         ++lead_cont;
     }
     flags.is_utf8_continuation_start = clamp_u8(lead_cont);
+    flags.is_all_utf8_continuation = (lead_cont == piece.size()) ? 1U : 0U;
 
     // Trailing incomplete UTF-8 multi-byte sequence detection.
     size_t tail_cont = 0U;
@@ -123,36 +128,41 @@ void CodeTracker::observe_token(int32_t token_id) noexcept {
     const VocabTokenFlags flags = vocab_flags_[static_cast<size_t>(token_id)];
 
     if (flags.is_all_backticks != 0U) {
-        const uint32_t bt = (flags.leading_backticks > 0U)
-                                ? static_cast<uint32_t>(flags.leading_backticks)
-                                : (static_cast<uint32_t>(flags.fence_count) * 3U);
-        const uint32_t total = consecutive_backticks_ + bt;
-        if (((total / 3U) & 1U) != 0U) {
+        auto bt = static_cast<uint32_t>(flags.leading_backticks);
+        if (bt == 0U && flags.fence_count > 0U) {
+            bt = 3U;
+        }
+        const uint32_t prev = consecutive_backticks_;
+        consecutive_backticks_ = std::min<uint32_t>(3U, prev + bt);
+        if (prev < 3U && consecutive_backticks_ >= 3U) {
             in_code_block_ = !in_code_block_;
         }
-        consecutive_backticks_ = total % 3U;
     } else {
-        const uint32_t lead_fences =
-            (consecutive_backticks_ + static_cast<uint32_t>(flags.leading_backticks)) / 3U;
-        const auto mid_fences = static_cast<uint32_t>(flags.fence_count);
-        const uint32_t trail_fences = static_cast<uint32_t>(flags.trailing_backticks) / 3U;
-        if (((lead_fences + mid_fences + trail_fences) & 1U) != 0U) {
+        const uint32_t prev = consecutive_backticks_;
+        const uint32_t lead_total =
+            std::min<uint32_t>(3U, prev + static_cast<uint32_t>(flags.leading_backticks));
+        uint32_t toggles = (prev < 3U && lead_total >= 3U) ? 1U : 0U;
+        toggles += static_cast<uint32_t>(flags.fence_count);
+        const uint32_t trail_sat =
+            std::min<uint32_t>(3U, static_cast<uint32_t>(flags.trailing_backticks));
+        if (trail_sat >= 3U) {
+            ++toggles;
+        }
+        if ((toggles & 1U) != 0U) {
             in_code_block_ = !in_code_block_;
         }
-        consecutive_backticks_ = static_cast<uint32_t>(flags.trailing_backticks) % 3U;
+        consecutive_backticks_ = trail_sat;
     }
 
-    if (flags.utf8_incomplete_tail != 0U) {
-        utf8_pending_bytes_ = flags.utf8_incomplete_tail;
-    } else if (utf8_pending_bytes_ > 0U) {
-        if (flags.is_utf8_continuation_start > 0U) {
+    if (flags.is_all_utf8_continuation != 0U) {
+        if (utf8_pending_bytes_ > 0U) {
             utf8_pending_bytes_ =
                 (flags.is_utf8_continuation_start >= utf8_pending_bytes_)
                     ? 0U
                     : static_cast<uint8_t>(utf8_pending_bytes_ - flags.is_utf8_continuation_start);
-        } else {
-            utf8_pending_bytes_ = 0U;
         }
+    } else {
+        utf8_pending_bytes_ = flags.utf8_incomplete_tail;
     }
 }
 

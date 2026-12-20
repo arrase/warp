@@ -214,10 +214,10 @@ warp_status_t SchedulerCore::plan_next_step(StepPlan& out_plan) {
     dec.graph_bucket_rows = bucket_rows;
     dec.use_cuda_graph = can_use_graph_for_bucket(bucket_rows);
     dec.slot_indices = std::move(decode_slots);
-    dec.token_ids.assign(bucket_u, 0);
-    dec.positions.assign(bucket_u, 0);
+    dec.token_ids.assign(bucket_u, -1);
+    dec.positions.assign(bucket_u, -1);
     dec.kv_lens.assign(bucket_u, 0);
-    dec.row_to_seq.assign(bucket_u, 0);
+    dec.row_to_seq.assign(bucket_u, -1);
     dec.max_kv_len = 0;
 
     for (int r = 0; r < live_rows; ++r) {

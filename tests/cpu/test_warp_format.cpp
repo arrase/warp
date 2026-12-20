@@ -1722,7 +1722,10 @@ TEST(WarpVocabTableTest, ParsesDecodesAndPrecomputesTokenFlags) {
                 "````": 18,
                 "done.\t": 19,
                 "   ": 20,
-                "caf\u00e9": 21
+                "caf\u00e9": 21,
+                "``````": 23,
+                "<0xC0>": 24,
+                "<0xF5>": 25
             }
         },
         "added_tokens": [
@@ -1750,11 +1753,11 @@ TEST(WarpVocabTableTest, ParsesDecodesAndPrecomputesTokenFlags) {
     ASSERT_TRUE(vocab_res.ok()) << vocab_res.error;
     const WarpVocabTable& vocab = *vocab_res.value;
 
-    EXPECT_EQ(vocab.vocab_size(), 23U);
+    EXPECT_EQ(vocab.vocab_size(), 26U);
     EXPECT_EQ(vocab.raw_piece(0), "<pad>");
     EXPECT_EQ(vocab.raw_piece(22), "<eos>");
     EXPECT_TRUE(vocab.raw_piece(-1).empty());
-    EXPECT_TRUE(vocab.raw_piece(23).empty());
+    EXPECT_TRUE(vocab.raw_piece(26).empty());
 
     // Reverse lookup (raw pieces & added_tokens).
     EXPECT_EQ(vocab.find_token_id("<pad>"), 0);
@@ -1774,7 +1777,7 @@ TEST(WarpVocabTableTest, ParsesDecodesAndPrecomputesTokenFlags) {
     EXPECT_TRUE(vocab.decode_piece(99).empty());
 
     const auto flags = vocab.token_flags();
-    ASSERT_EQ(flags.size(), 23U);
+    ASSERT_EQ(flags.size(), 26U);
 
     // Sentence / newline endings.
     EXPECT_EQ(flags[1].ends_sentence_or_newline, 0U);
@@ -1787,14 +1790,21 @@ TEST(WarpVocabTableTest, ParsesDecodesAndPrecomputesTokenFlags) {
     // UTF-8 incomplete tail (missing continuation byte count) & leading continuation count flags.
     EXPECT_EQ(flags[4].utf8_incomplete_tail, 1U); // 0xC3 (2-byte lead, 1 missing)
     EXPECT_EQ(flags[4].is_utf8_continuation_start, 0U);
+    EXPECT_EQ(flags[4].is_all_utf8_continuation, 0U);
     EXPECT_EQ(flags[5].utf8_incomplete_tail, 0U); // 0xA9 (1 continuation byte)
     EXPECT_EQ(flags[5].is_utf8_continuation_start, 1U);
+    EXPECT_EQ(flags[5].is_all_utf8_continuation, 1U);
     EXPECT_EQ(flags[6].utf8_incomplete_tail, 3U); // 0xF0 (4-byte lead, 3 missing)
     EXPECT_EQ(flags[6].is_utf8_continuation_start, 0U);
+    EXPECT_EQ(flags[6].is_all_utf8_continuation, 0U);
     EXPECT_EQ(flags[7].utf8_incomplete_tail, 0U); // 0x9F (1 continuation byte)
     EXPECT_EQ(flags[7].is_utf8_continuation_start, 1U);
+    EXPECT_EQ(flags[7].is_all_utf8_continuation, 1U);
     EXPECT_EQ(flags[21].utf8_incomplete_tail, 0U); // "café" (complete UTF-8)
     EXPECT_EQ(flags[21].is_utf8_continuation_start, 0U);
+    EXPECT_EQ(flags[21].is_all_utf8_continuation, 0U);
+    EXPECT_EQ(flags[24].utf8_incomplete_tail, 0U); // 0xC0 (illegal RFC 3629 lead)
+    EXPECT_EQ(flags[25].utf8_incomplete_tail, 0U); // 0xF5 (illegal RFC 3629 lead)
 
     // Triple-backtick and split-backtick flags (matching warp::sampling::CodeTracker).
     EXPECT_EQ(flags[10].fence_count, 1U);
@@ -1831,26 +1841,40 @@ TEST(WarpVocabTableTest, ParsesDecodesAndPrecomputesTokenFlags) {
     EXPECT_EQ(flags[17].fence_count, 0U); // "```a```": 3 leading + 3 trailing
     EXPECT_EQ(flags[17].leading_backticks, 3U);
     EXPECT_EQ(flags[17].trailing_backticks, 3U);
-    EXPECT_EQ(flags[18].fence_count, 1U); // "````": 4 backticks all-backticks
+    EXPECT_EQ(flags[18].fence_count, 1U); // "````": 4 backticks all-backticks -> 1 fence
     EXPECT_EQ(flags[18].leading_backticks, 4U);
     EXPECT_EQ(flags[18].trailing_backticks, 4U);
     EXPECT_EQ(flags[18].is_all_backticks, 1U);
+    EXPECT_EQ(flags[23].fence_count, 1U); // "``````": 6 backticks contiguous run -> 1 fence
+    EXPECT_EQ(flags[23].leading_backticks, 6U);
+    EXPECT_EQ(flags[23].is_all_backticks, 1U);
 
-    // Verify streaming fence tracking matches CodeTracker::observe_token across split tokens.
+    // Verify contiguous-run fence tracking matches CodeTracker::observe_token across split tokens.
     auto track_fences = [&](std::span<const int32_t> ids) -> uint32_t {
         uint32_t fences = 0U;
         uint32_t pending = 0U;
         for (const int32_t id : ids) {
             const warp::sampling::VocabTokenFlags f = flags[static_cast<size_t>(id)];
             if (f.is_all_backticks != 0U) {
-                const uint32_t total = pending + static_cast<uint32_t>(f.leading_backticks);
-                fences += total / 3U;
-                pending = total % 3U;
+                const uint32_t prev = pending;
+                pending = std::min<uint32_t>(3U, prev + static_cast<uint32_t>(f.leading_backticks));
+                if (prev < 3U && pending >= 3U) {
+                    ++fences;
+                }
             } else {
-                fences += (pending + static_cast<uint32_t>(f.leading_backticks)) / 3U;
+                const uint32_t prev = pending;
+                const uint32_t lead_total =
+                    std::min<uint32_t>(3U, prev + static_cast<uint32_t>(f.leading_backticks));
+                if (prev < 3U && lead_total >= 3U) {
+                    ++fences;
+                }
                 fences += static_cast<uint32_t>(f.fence_count);
-                fences += static_cast<uint32_t>(f.trailing_backticks) / 3U;
-                pending = static_cast<uint32_t>(f.trailing_backticks) % 3U;
+                const uint32_t trail_sat =
+                    std::min<uint32_t>(3U, static_cast<uint32_t>(f.trailing_backticks));
+                if (trail_sat >= 3U) {
+                    ++fences;
+                }
+                pending = trail_sat;
             }
         }
         return fences;
@@ -1858,9 +1882,11 @@ TEST(WarpVocabTableTest, ParsesDecodesAndPrecomputesTokenFlags) {
     EXPECT_EQ(track_fences(std::array<int32_t, 3>{12, 12, 12}), 1U); // "`" + "`" + "`"
     EXPECT_EQ(track_fences(std::array<int32_t, 2>{12, 14}), 1U);     // "`" + "``code"
     EXPECT_EQ(track_fences(std::array<int32_t, 2>{15, 12}), 1U);     // "end``" + "`"
-    EXPECT_EQ(track_fences(std::array<int32_t, 2>{13, 18}), 2U);     // "``" + "````" -> 6 ticks
+    EXPECT_EQ(track_fences(std::array<int32_t, 2>{13, 18}), 1U);     // "``" + "````" -> 1 fence
+    EXPECT_EQ(track_fences(std::array<int32_t, 3>{10, 1, 10}), 2U);  // "```" + " hello" + "```"
     EXPECT_EQ(track_fences(std::array<int32_t, 1>{11}), 1U);         // "```python\n" -> 1 fence
     EXPECT_EQ(track_fences(std::array<int32_t, 1>{17}), 2U);         // "```a```" -> 2 fences
+    EXPECT_EQ(track_fences(std::array<int32_t, 1>{23}), 1U);         // "``````" -> 1 fence
 
     // Array-format Unigram vocab support.
     const auto arr_vocab = WarpVocabTable::parse_tokenizer_json(
@@ -1869,12 +1895,21 @@ TEST(WarpVocabTableTest, ParsesDecodesAndPrecomputesTokenFlags) {
     EXPECT_EQ(arr_vocab.value->vocab_size(), 2U);
     EXPECT_EQ(arr_vocab.value->decode_piece(1), " hi");
 
-    // Negative controls.
+    // Negative controls (including duplicate/conflicting token IDs).
     EXPECT_FALSE(WarpVocabTable::parse_tokenizer_json("{bad").ok());
     EXPECT_FALSE(WarpVocabTable::parse_tokenizer_json(R"({})").ok());
     EXPECT_FALSE(WarpVocabTable::parse_tokenizer_json(R"({"model":{"vocab":{}}})").ok());
     EXPECT_FALSE(WarpVocabTable::parse_tokenizer_json(R"({"model":{"vocab":{"a":-1}}})").ok());
     EXPECT_FALSE(WarpVocabTable::parse_tokenizer_json(R"({"model":{"vocab":{"a":5000000}}})").ok());
+    EXPECT_FALSE(WarpVocabTable::parse_tokenizer_json(R"({"model":{"vocab":{"a":1,"b":1}}})").ok());
+    EXPECT_FALSE(
+        WarpVocabTable::parse_tokenizer_json(
+            R"({"model":{"vocab":{"<pad>":0}},"added_tokens":[{"id":0,"content":"<other>"}]})")
+            .ok());
+    EXPECT_FALSE(
+        WarpVocabTable::parse_tokenizer_json(
+            R"({"model":{"vocab":{"a":0}},"added_tokens":[{"id":1,"content":"x"},{"id":1,"content":"y"}]})")
+            .ok());
 }
 
 } // namespace

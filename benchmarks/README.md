@@ -48,7 +48,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build
 ### Check Against Baselines (Skips Matching `gemm_ref`)
 
 ```bash
-uv run --project tools bench-suite check --warp-file .warp_golden/gemma4:12b-it-qat.warp
+uv run --project tools bench-suite check --warp-file .warp_golden/gemma4:12b-it-qat-mxfp8.warp
 ```
 
 Omit `--warp-file` to run only the model-independent suites (`l1_prober`, `l1_vmm`, and `l1_attn`).
@@ -56,7 +56,7 @@ Omit `--warp-file` to run only the model-independent suites (`l1_prober`, `l1_vm
 ### Regenerate Baselines and Stale References
 
 ```bash
-uv run --project tools bench-suite update --warp-file .warp_golden/gemma4:12b-it-qat.warp
+uv run --project tools bench-suite update --warp-file .warp_golden/gemma4:12b-it-qat-mxfp8.warp
 ```
 
 ### Direct Tool Invocations
@@ -111,8 +111,8 @@ Recorded on NVIDIA GeForce RTX 5060 Ti 16 GB (36 SMs, 448 GB/s GDDR7 theoretical
   - Global `26b` `16Q/2KV HD=512` Split-D `k_eq_v` (`VOnly 64 KiB`): cold-L2 decode `32K/128K/256K` `0.1925 / 0.6820 / 1.3250 ms` (**`82.8% / 93.4% / 96.1% MBU`**, `726 MiB` VRAM).
   - Gate B fused `attn_prep_and_kv_append_bf16` (cold L2): SWA `M=1` `0.0061 ms`, `M=512` `0.0512 ms` (`77.8% MBU`); Global `12b` `M=1` `0.0061 ms`, `M=512` `0.0487 ms` (`86.8% MBU`).
 - **`l2_gemma4_12b.json` (`gemma4:12b-it-qat-mxfp8.warp`, Option A `MXFP8 lm_head` + UVA `embed_tokens`, 21 cases, `throttled == false`, `clocks_event_reasons == 0`, `Release`):**
-  - Prefill (`C = 512`, `StaticRingCow` SWA): `pp512` **`3770.56 tok/s`** (`TTFT p50 = 135.79 ms`, `p95 = 136.16 ms`, `7396 MiB` VRAM); `pp4096` **`3257.49 tok/s`** (`TTFT p50 = 1257.41 ms`, `p95 = 1281.53 ms`, `8544 MiB`); `pp32768` **`2129.11 tok/s`** (`TTFT p50 = 15390.44 ms`, `p95 = 15538.92 ms`, `11584 MiB`); `pp4096_cached` **`TTFT p50 = 50.23 ms`** (`p95 = 50.57 ms`, **`25.0×` speedup** over cold `pp4096`).
-  - Decode (`FusedPostGraph` + `Sync` + CUDA Graphs): `tg128` `B=1/2/4` **`50.23 / 101.04 / 200.81 tok/s`** (`86.5% / 87.8% / 88.8% MBU`, `ITL p50 = 19.91 / 20.00 / 19.90 ms`, `p95 = 20.74 / 20.69 / 20.77 ms`); `tg512` `B=1/2/4` **`49.81 / 98.87 / 192.93 tok/s`** (`86.5% / 87.4% / 88.2% MBU`, `ITL p50 = 20.09 / 20.22 / 20.74 ms`, `p95 = 21.02 / 21.09 / 21.95 ms`; `decode_ceiling_tok_s = 57.56 tok/s`; **`graph_hits_pct = 100.0%`**, SLA `>= 99.0%`; peak VRAM `11588 MiB` across the full `32K`-ctx suite session).
+  - Prefill (`C = 512`, `StaticRingCow` SWA `1600`-token straddle-safe ring): `pp512` **`3688.79 tok/s`** (`TTFT p50 = 138.80 ms`, `p95 = 139.78 ms`, `7396 MiB` VRAM); `pp4096` **`3286.21 tok/s`** (`TTFT p50 = 1246.42 ms`, `p95 = 1266.27 ms`, `8544 MiB`); `pp32768` **`2114.30 tok/s`** (`TTFT p50 = 15498.25 ms`, `p95 = 15503.21 ms`, `11584 MiB`); `pp4096_cached` **`TTFT p50 = 48.74 ms`** (`p95 = 48.93 ms`, `8832 MiB`, **`25.6×` speedup** over cold `pp4096`).
+  - Decode (`FusedPostGraph` + `Sync` + CUDA Graphs): `tg128` `B=1/2/4` **`49.86 / 99.01 / 196.27 tok/s`** (`86.4% / 86.6% / 87.3% MBU`, `ITL p50 = 20.12 / 20.30 / 20.26 ms`, `p95 = 20.97 / 21.11 / 21.83 ms`, `7314 / 7398 / 7564 MiB` VRAM); `tg512` `B=1/2/4` **`49.44 / 98.23 / 188.89 tok/s`** (`86.5% / 87.4% / 86.9% MBU`, `ITL p50 = 20.27 / 20.34 / 21.07 ms`, `p95 = 21.31 / 21.37 / 22.84 ms`, `7442 / 7646 / 8056 MiB` VRAM; `decode_ceiling_tok_s = 57.19 tok/s`; **`graph_hits_pct = 100.0%`**, SLA `>= 99.0%`).
 
 ## Phase 05 Empirical Silicon Gates (A–H, `rtx5060ti_16g`, Baseline `sm_120`)
 
@@ -148,7 +148,7 @@ Every architectural choice in the Gemma 4 12B text runner (`libwarp_model_gemma4
 
 | Gate | Component | Winning Decision | Measured Evidence & Rationale |
 | :---: | :--- | :--- | :--- |
-| **A** | SWA paging & prefix-cache (`reply_at`) coexistence | Locked **`StaticRingCow`** (`ring_capacity_tokens = 1536`) | Swept all 6 workloads vs `DynamicLinear` (`ring = 0`): `pp4096` `+3.58%` (`3217 → 3332 tok/s`), `pp32768` `+0.73%`, `tg512_b1` **`+2.18%`** (`48.59 → 49.64 tok/s`, **`-0.423 ms/tok`**), `tg512_b2` `+0.59%`, `tg512_b4` `+1.23%`, `0 MiB` extra VRAM, `100%` `graph_hits`, and `50.30 ms` `pp4096_cached` TTFT. Bounds SWA block-table DMA to `O(W)` (`120 KiB` vs `2.95 MiB` at 36K ctx / `20.5 MiB` at 256K ctx: `24×–166×` smaller). |
+| **A** | SWA paging & prefix-cache (`reply_at`) coexistence | Locked **`StaticRingCow`** (`ring_capacity_tokens = 1600`, `+1` block straddle margin) | Swept all 6 workloads vs `DynamicLinear` (`ring = 0`): `pp4096` `+3.58%` (`3217 → 3332 tok/s`), `pp32768` `+0.73%`, `tg512_b1` **`+2.18%`** (`48.59 → 49.64 tok/s`, **`-0.423 ms/tok`**), `tg512_b2` `+0.59%`, `tg512_b4` `+1.23%`, `0 MiB` extra VRAM, `100%` `graph_hits`, and `48.74 ms` `pp4096_cached` TTFT. Sizing with `+(swa_block_tokens - 1)` rounds `1542 → 1600` (`200` ring blocks) so every unaligned chunk `≤ 512` is straddle-safe while bounding SWA block-table DMA to `O(W)`. |
 | **B** | Prefill chunk size `C ∈ {128, 256, 512}` | Locked **`C = 512`** (`max_chunk_tokens = 512`) | Swept all prefill lengths at `0 MiB` extra VRAM inside the `224 MiB` `VA_Scratch` slab: `pp512` `3319 → 3467 → 3704 tok/s` (`+11.6% / +6.8%`), `pp4096` `2970 → 3095 → 3334 tok/s` (`+12.2% / +7.7%`), `pp32768` `1968 → 2006 → 2133 tok/s` (`+8.4% / +6.3%`). |
 | **C** | GPU sampling tail fusion & CUDA Graph boundary | Locked **`FusedPostGraph`** (`sample_post_lm_head_fused_f32` chained after decode graph) | Post-graph beats both in-graph variants (`+0.6%–0.8%` on `B=2,4` and peak `B=1`) by operating only on `live_rows` with actual `max_top_logprobs` while keeping CUDA Graphs decoupled from sampling/bitmask state (`100%` `graph_hits`, `0 B` spills, clean `check_pdl_order.py`). Ties `SplitPostGraph` within `< 0.25%` noise while eliminating a kernel launch and greedy logit writeback. |
 | **D** | `MXFP8 lm_head` + UVA `embed`, `warp-eval` `M_eval`, & `> 1024` SWA fidelity | Locked **Option A (`MXFP8 lm_head` + UVA `embed`)** default (retaining `--tied-bf16-lm-head`), **`M_eval = 64`**, & existing QAT `F16` / `MXFP8` scale lattices | **Speed & VRAM:** `MXFP8 lm_head` gains `+11.9%–13.1%` (`tg128_b1` `45.16 → 50.74 tok/s`, `tg512_b1` `44.13 → 49.76`, `tg512_b2` `88.28 → 99.36`, `tg512_b4` `173.12 → 193.77`), saving **`2.38–2.59 ms/tok`** and **`-928 MiB` VRAM** vs tied `BF16`. **`M_eval = 64`:** `1.72×` faster scoring than `M = 8` (`759.4 → 441.2 ms`), bit-exact PPL, zero `VA_Scratch` overflow up to `256K` ctx. **Fidelity (`1280`-token SWA-crossing natural prose, `ref_ppl = 8.8675`):** all 4 modes pass strictly `< 0.05 nats` (`MXFP8 W4A8` `0.04458`, `BF16 W4A8` `0.03011`, `MXFP8 W4A16` `0.03186`, `BF16 W4A16` `0.01440`; `got_ppl` within `0.02%–0.29%` of HF). Scale-lattice audit confirmed `0 / 15.7M` changed INT4 codes and `0.0%` suboptimal `UE8M0` groups. |
@@ -160,13 +160,13 @@ Recorded on `gemma4:12b-it-qat-mxfp8.warp` (`Release`, `throttled == false`, `cl
 
 | Case | Throughput p50 (tok/s) | Latency p50 / p95 (ms) | MBU% | Peak VRAM (MiB) | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `l2_pp512` | `3770.56` | `135.79 / 136.16` (TTFT) | — | `7396` | Cold prefill, `C = 512` |
-| `l2_pp4096` | `3257.49` | `1257.41 / 1281.53` (TTFT) | — | `8544` | Cold prefill, crosses `W = 1024` SWA |
-| `l2_pp32768` | `2129.11` | `15390.44 / 15538.92` (TTFT) | — | `11584` | `32K` long-context prefill |
-| `l2_pp4096_cached` | — | **`50.23 / 50.57`** (TTFT) | — | `11584` | Hybrid prefix cache hit (**`25.0×`** vs cold `pp4096`) |
-| `l2_tg128_b1` | `50.23` | `19.91 / 20.74` (ITL) | `86.5%` | `11584` | `B = 1` decode |
-| `l2_tg128_b2` | `101.04` | `20.00 / 20.69` (ITL) | `87.8%` | `11586` | `B = 2` decode |
-| `l2_tg128_b4` | `200.81` | `19.90 / 20.77` (ITL) | `88.8%` | `11588` | `B = 4` decode |
-| `l2_tg512_b1` | `49.81` | `20.09 / 21.02` (ITL) | `86.5%` | `11588` | Ceiling `57.56 tok/s`, **`graph_hits = 100.0%`** (SLA `>= 99.0%`) |
-| `l2_tg512_b2` | `98.87` | `20.22 / 21.09` (ITL) | `87.4%` | `11588` | `B = 2` steady-state decode |
-| `l2_tg512_b4` | `192.93` | `20.74 / 21.95` (ITL) | `88.2%` | `11588` | `B = 4` steady-state decode |
+| `l2_pp512` | `3688.79` | `138.80 / 139.78` (TTFT) | — | `7396` | Cold prefill, `C = 512` |
+| `l2_pp4096` | `3286.21` | `1246.42 / 1266.27` (TTFT) | — | `8544` | Cold prefill, crosses `W = 1024` SWA |
+| `l2_pp32768` | `2114.30` | `15498.25 / 15503.21` (TTFT) | — | `11584` | `32K` long-context prefill |
+| `l2_pp4096_cached` | — | **`48.74 / 48.93`** (TTFT) | — | `8832` | Hybrid prefix cache hit (**`25.6×`** vs cold `pp4096`) |
+| `l2_tg128_b1` | `49.86` | `20.12 / 20.97` (ITL) | `86.4%` | `7314` | `B = 1` decode |
+| `l2_tg128_b2` | `99.01` | `20.30 / 21.11` (ITL) | `86.6%` | `7398` | `B = 2` decode |
+| `l2_tg128_b4` | `196.27` | `20.26 / 21.83` (ITL) | `87.3%` | `7564` | `B = 4` decode |
+| `l2_tg512_b1` | `49.44` | `20.27 / 21.31` (ITL) | `86.5%` | `7442` | Ceiling `57.19 tok/s`, **`graph_hits = 100.0%`** (SLA `>= 99.0%`) |
+| `l2_tg512_b2` | `98.23` | `20.34 / 21.37` (ITL) | `87.4%` | `7646` | `B = 2` steady-state decode |
+| `l2_tg512_b4` | `188.89` | `21.07 / 22.84` (ITL) | `86.9%` | `8056` | `B = 4` steady-state decode |

@@ -230,9 +230,9 @@ TEST(SchedulerCoreTest, DecodeBucketPaddingDummyRowsAndGraphBudgetExhaustion) {
         }
         for (size_t r = 5U; r < 8U; ++r) {
             EXPECT_EQ(plan.decode.kv_lens[r], 0);
-            EXPECT_EQ(plan.decode.positions[r], 0);
-            EXPECT_EQ(plan.decode.row_to_seq[r], 0);
-            EXPECT_EQ(plan.decode.token_ids[r], 0);
+            EXPECT_EQ(plan.decode.positions[r], -1);
+            EXPECT_EQ(plan.decode.row_to_seq[r], -1);
+            EXPECT_EQ(plan.decode.token_ids[r], -1);
         }
 
         // Cancel 4 requests -> 1 active slot remaining -> bucket 1 WAS captured, so graph resumes!

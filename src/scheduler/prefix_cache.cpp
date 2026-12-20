@@ -186,6 +186,13 @@ bool PrefixCache::evict_one_global() {
 
 VmmOutcome<uint32_t> PrefixCache::acquire_swa_block_with_eviction() {
     auto out = swa_arena_.acquire_block();
+    if (!out.ok() &&
+        (out.status == WARP_REFUSED_CAPACITY || out.status == WARP_ERR_OUT_OF_MEMORY)) {
+        if (global_arena_.valid()) {
+            (void)global_arena_.reclaim_empty_pages();
+        }
+        out = swa_arena_.acquire_block();
+    }
     while (!out.ok() &&
            (out.status == WARP_REFUSED_CAPACITY || out.status == WARP_ERR_OUT_OF_MEMORY)) {
         if (evict_one_swa()) {
@@ -209,6 +216,13 @@ VmmOutcome<uint32_t> PrefixCache::acquire_swa_block_with_eviction() {
 
 VmmOutcome<uint32_t> PrefixCache::acquire_global_block_with_eviction() {
     auto out = global_arena_.acquire_block();
+    if (!out.ok() &&
+        (out.status == WARP_REFUSED_CAPACITY || out.status == WARP_ERR_OUT_OF_MEMORY)) {
+        if (swa_arena_.valid()) {
+            (void)swa_arena_.reclaim_empty_pages();
+        }
+        out = global_arena_.acquire_block();
+    }
     while (!out.ok() &&
            (out.status == WARP_REFUSED_CAPACITY || out.status == WARP_ERR_OUT_OF_MEMORY)) {
         if (evict_one_swa()) {
@@ -413,7 +427,10 @@ warp_status_t PrefixCache::allocate_blocks_for_range(SequenceKvState& seq, int s
     if (config_.swa_layers > 0 && config_.swa_block_tokens > 0) {
         first_sb = start_pos / config_.swa_block_tokens;
         last_sb = (start_pos + count - 1) / config_.swa_block_tokens;
-        if (swa_ring_blocks_ <= 0 || (last_sb - first_sb + 1) > swa_ring_blocks_) {
+        const int live_start_pos =
+            std::max(0, start_pos - std::max(0, config_.swa_window_size - 1));
+        const int first_live_sb = live_start_pos / config_.swa_block_tokens;
+        if (swa_ring_blocks_ <= 0 || (last_sb - first_live_sb + 1) > swa_ring_blocks_) {
             return WARP_ERR_INVALID_ARG;
         }
         for (int b = first_sb; b <= last_sb; ++b) {

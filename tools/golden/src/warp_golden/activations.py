@@ -579,12 +579,15 @@ def compute_ref_logprobs_and_top1(
 
     logits_f64 = logits.astype(np.float64)
     row_max = np.max(logits_f64, axis=-1, keepdims=True)
-    lse = row_max[:, 0] + np.log(np.sum(np.exp(logits_f64 - row_max), axis=-1))
+    log_z = np.log(np.sum(np.exp(logits_f64 - row_max), axis=-1))
     row_idx = np.arange(logits_f64.shape[0])
-    target_logprobs_f64 = logits_f64[row_idx, targets] - lse
+    target_logprobs_f64 = (logits_f64[row_idx, targets] - row_max[:, 0]) - log_z
 
     mean_nll = float(-np.mean(target_logprobs_f64))
-    ref_ppl = float(math.exp(mean_nll))
+    try:
+        ref_ppl = float(math.exp(mean_nll))
+    except OverflowError as exc:
+        raise GoldenError("computed reference perplexity overflowed") from exc
     if not math.isfinite(ref_ppl):
         raise GoldenError("computed reference perplexity is non-finite")
 
@@ -941,10 +944,12 @@ def _eval_lm_head_streaming(  # noqa: PLR0913
                 if tok_start < eval_end:
                     _accumulate_lm_head_tile(acc, tile[: eval_end - tok_start], tok_start, v_start)
 
-    lse = acc.lse_max + np.log(acc.lse_sum)
-    target_logprobs_f64 = acc.target_logits - lse
+    target_logprobs_f64 = (acc.target_logits - acc.lse_max) - np.log(acc.lse_sum)
     ref_mean_nll = float(-np.mean(target_logprobs_f64))
-    ref_ppl = float(math.exp(ref_mean_nll))
+    try:
+        ref_ppl = float(math.exp(ref_mean_nll))
+    except OverflowError as exc:
+        raise GoldenError("computed reference perplexity overflowed") from exc
     if not math.isfinite(ref_mean_nll) or not math.isfinite(ref_ppl):
         raise GoldenError("computed reference metrics are non-finite")
     return _LmHeadEvalResult(

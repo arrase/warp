@@ -417,5 +417,124 @@ TEST(PrefixCacheTest, EvictionPrefersSwaBeforeGlobalAndRollsBackOnCapacityExhaus
     driver.expect_zero_leaks();
 }
 
+TEST(PrefixCacheTest, StaticRingRejectsStraddlingChunkWhenTooTightAndAcceptsWithStraddleMargin) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x16U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 48ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa_arena = make_arena_or_fail(*res, quiescer, 24U);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 8U);
+
+        // Tight 1536-token ring (192 blocks) aliases live window block 0 on unaligned chunk
+        // [1030, 1542) (live_start_pos = 7 -> block 0, last_pos = 1541 -> block 192 -> 193 blocks).
+        PrefixCacheConfig tight_cfg{};
+        tight_cfg.swa_layers = 1;
+        tight_cfg.global_layers = 1;
+        tight_cfg.swa_window_size = 1024;
+        tight_cfg.swa_block_tokens = 8;
+        tight_cfg.global_block_tokens = 64;
+        tight_cfg.swa_ring_capacity_tokens = 1536;
+        tight_cfg.enabled = true;
+
+        PrefixCache tight_cache(tight_cfg, swa_arena, global_arena);
+        SequenceKvState seq_tight{};
+        EXPECT_EQ(tight_cache.allocate_blocks_for_range(seq_tight, 1030, 512),
+                  WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(tight_cache.allocate_blocks_for_range(seq_tight, 1030, 511),
+                  WARP_ERR_INVALID_ARG);
+        tight_cache.release_sequence(seq_tight);
+
+        // Sizing with +(swa_block_tokens - 1) rounded up to align_tokens (64) gives 1600 (200 blk).
+        PrefixCacheConfig safe_cfg = tight_cfg;
+        const int min_ring = (safe_cfg.swa_window_size - 1) + 512 + (safe_cfg.swa_block_tokens - 1);
+        safe_cfg.swa_ring_capacity_tokens = ((min_ring + 63) / 64) * 64;
+        EXPECT_EQ(safe_cfg.swa_ring_capacity_tokens, 1600);
+
+        PrefixCache safe_cache(safe_cfg, swa_arena, global_arena);
+        SequenceKvState seq_safe{};
+        EXPECT_EQ(safe_cache.allocate_blocks_for_range(seq_safe, 1030, 512), WARP_OK);
+        EXPECT_EQ(safe_cache.allocate_blocks_for_range(seq_safe, 1030, 511), WARP_OK);
+        safe_cache.release_sequence(seq_safe);
+        safe_cache.clear();
+        EXPECT_EQ(swa_arena.live_blocks(), 0U);
+        EXPECT_EQ(global_arena.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(PrefixCacheTest, CrossArenaReclaimsEmptyPeerPagesBeforeEvictionWithEmptyLrus) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x17U)), WARP_OK);
+    {
+        // Tight reservoir: 1 Zero-Page + 2 data pages shared between SWA and Global (32 blk/page).
+        auto res = create_reservoir_or_fail(driver, 3ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa_arena = make_arena_or_fail(*res, quiescer, 2U);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 2U);
+
+        // Direction 1: Global arena holds 1 empty mapped page (both LRUs empty).
+        // SWA allocation requiring both data pages (64 blocks = 512 tokens) must reclaim Global.
+        {
+            auto gblk = global_arena.acquire_block();
+            ASSERT_TRUE(gblk.ok());
+            ASSERT_EQ(global_arena.release_block(*gblk.value), WARP_OK);
+            ASSERT_EQ(global_arena.live_blocks(), 0U);
+            ASSERT_EQ(global_arena.mapped_pages(), 1U);
+
+            PrefixCacheConfig swa_only{};
+            swa_only.swa_layers = 1;
+            swa_only.global_layers = 0;
+            swa_only.swa_window_size = 1024;
+            swa_only.swa_block_tokens = 8;
+            swa_only.global_block_tokens = 64;
+            swa_only.swa_ring_capacity_tokens = 1600;
+            swa_only.enabled = false;
+
+            PrefixCache cache(swa_only, swa_arena, global_arena);
+            EXPECT_EQ(cache.stats().swa_lru_groups, 0U);
+            EXPECT_EQ(cache.stats().global_lru_groups, 0U);
+
+            SequenceKvState seq{};
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq, 0, 512), WARP_OK);
+            EXPECT_EQ(global_arena.mapped_pages(), 0U);
+            EXPECT_EQ(swa_arena.mapped_pages(), 2U);
+            cache.release_sequence(seq);
+        }
+
+        // Direction 2: SWA arena holds 2 empty mapped pages (both LRUs empty).
+        // Global allocation requiring both data pages (64 blocks = 4096 tokens) must reclaim SWA.
+        {
+            ASSERT_EQ(swa_arena.live_blocks(), 0U);
+            ASSERT_EQ(swa_arena.mapped_pages(), 2U);
+
+            PrefixCacheConfig global_only{};
+            global_only.swa_layers = 0;
+            global_only.global_layers = 1;
+            global_only.swa_window_size = 1024;
+            global_only.swa_block_tokens = 8;
+            global_only.global_block_tokens = 64;
+            global_only.enabled = false;
+
+            PrefixCache cache(global_only, swa_arena, global_arena);
+            EXPECT_EQ(cache.stats().swa_lru_groups, 0U);
+            EXPECT_EQ(cache.stats().global_lru_groups, 0U);
+
+            SequenceKvState seq{};
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq, 0, 4096), WARP_OK);
+            EXPECT_EQ(swa_arena.mapped_pages(), 0U);
+            EXPECT_EQ(global_arena.mapped_pages(), 2U);
+            cache.release_sequence(seq);
+            cache.clear();
+        }
+
+        EXPECT_EQ(swa_arena.live_blocks(), 0U);
+        EXPECT_EQ(global_arena.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
 } // namespace
 } // namespace warp::scheduler

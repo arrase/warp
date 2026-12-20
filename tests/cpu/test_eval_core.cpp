@@ -1066,5 +1066,100 @@ TEST(EvalCoreDistributionAgreementTest, SlicesTrailingRowsPassesAndCatchesKldFai
     }
 }
 
+TEST(EvalCoreRepeatAndJsonSafetyTest,
+     RepeatClearsCacheEvenWithPrefixCacheAndJsonHandlesInvalidUtf8) {
+    // 1) --repeat 3 clears cache before every pass > 0 even when prefix_cache_override == true
+    //    (both Generate and ForcedScore modes).
+    {
+        FakePipeAEngine eng;
+        eng.scripted_events = {
+            StepEvent{.token_id = 3, .logprob = -0.25F, .is_finished = true},
+        };
+        EvalCliOptions opts{};
+        opts.mode = EvalMode::Generate;
+        opts.tokens_csv = "2,3";
+        opts.repeat = 3;
+        opts.prefix_cache_override = true;
+
+        const EvalRunSummary sum = run_eval(opts, eng);
+        EXPECT_TRUE(sum.passed) << sum.error;
+        EXPECT_EQ(eng.clear_cache_count, 2);
+    }
+    {
+        ScopedTempDir tmp;
+        const std::array<int32_t, 4> toks{2, 3, 4, 5};
+        const std::array<float, 3> ref_lp{-0.5F, -1.0F, -0.75F};
+        write_synthetic_golden_package(
+            tmp.path, {make_tensor<int32_t>("prompt_token_ids", "I32", {4ULL}, toks),
+                       make_tensor<float>("ref_target_logprobs", "F32", {3ULL}, ref_lp)});
+
+        FakePipeAEngine eng;
+        eng.score_fn = [](int, const ForcedScoreRequest&, ForcedScoreResult& out) {
+            out.target_logprobs = {-0.5, -1.0, -0.75};
+            out.argmax_ids = {3, 4, 5};
+            return WARP_OK;
+        };
+        EvalCliOptions opts{};
+        opts.mode = EvalMode::ForcedScore;
+        opts.golden_dir = tmp.path;
+        opts.repeat = 3;
+        opts.prefix_cache_override = true;
+
+        const EvalRunSummary sum = run_eval(opts, eng);
+        EXPECT_TRUE(sum.passed) << sum.error;
+        EXPECT_EQ(eng.clear_cache_count, 2);
+    }
+
+    // 2) ppl-gate against golden ref_ppl clears cache before pass 0 when prefix cache is not
+    //    explicitly enabled, and rejects a warm-cache hit when comparing against full ref_ppl.
+    {
+        ScopedTempDir tmp;
+        const std::array<int32_t, 4> toks{2, 3, 4, 5};
+        const std::array<float, 2> ref_metrics{1.0F, static_cast<float>(std::exp(1.0))};
+        write_synthetic_golden_package(
+            tmp.path, {make_tensor<int32_t>("prompt_token_ids", "I32", {4ULL}, toks),
+                       make_tensor<float>("ref_metrics", "F32", {2ULL}, ref_metrics)});
+
+        FakePipeAEngine eng;
+        eng.score_fn = [](int, const ForcedScoreRequest&, ForcedScoreResult& out) {
+            out.target_logprobs = {-1.0, -1.0, -1.0};
+            out.argmax_ids = {3, 4, 5};
+            return WARP_OK;
+        };
+        EvalCliOptions opts{};
+        opts.mode = EvalMode::PplGate;
+        opts.golden_dir = tmp.path;
+
+        const EvalRunSummary ok_sum = run_eval(opts, eng);
+        EXPECT_TRUE(ok_sum.passed) << ok_sum.error;
+        EXPECT_EQ(eng.clear_cache_count, 1);
+
+        // Warm prefix cache hit on ppl-gate with ref_ppl must fail cleanly.
+        FakePipeAEngine warm_eng;
+        warm_eng.score_fn = [](int, const ForcedScoreRequest&, ForcedScoreResult& out) {
+            out.prefix_hit_tokens = 2ULL;
+            out.target_logprobs = {-1.0};
+            out.argmax_ids = {5};
+            return WARP_OK;
+        };
+        opts.prefix_cache_override = true;
+        const EvalRunSummary warm_sum = run_eval(opts, warm_eng);
+        EXPECT_FALSE(warm_sum.passed);
+        EXPECT_NE(warm_sum.error.find("prefix cache"), std::string::npos) << warm_sum.error;
+    }
+
+    // 3) Invalid UTF-8 bytes in decoded_text must serialize to valid JSON without throwing.
+    {
+        EvalRunSummary sum{};
+        sum.mode = EvalMode::Generate;
+        sum.passed = true;
+        sum.decoded_text = std::string("ok\xFF\xFE\xC3!");
+
+        const std::string json_out = eval_summary_to_json(sum);
+        EXPECT_NE(json_out.find("\"decoded_text\""), std::string::npos);
+        EXPECT_NE(json_out.find("\xEF\xBF\xBD"), std::string::npos);
+    }
+}
+
 } // namespace
 } // namespace warp::eval

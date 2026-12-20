@@ -68,9 +68,15 @@ std::optional<int32_t> PhaseSamplerHost::next_forced_token() const noexcept {
 }
 
 std::vector<LogitBiasEntry> PhaseSamplerHost::effective_logit_bias() const {
-    std::map<int32_t, float> merged;
+    std::map<int32_t, double> merged_user;
     for (const LogitBiasEntry& entry : params_.logit_bias) {
-        merged[entry.token_id] += entry.bias;
+        merged_user[entry.token_id] += static_cast<double>(entry.bias);
+    }
+
+    const auto fmax = static_cast<double>(std::numeric_limits<float>::max());
+    std::map<int32_t, float> merged;
+    for (const auto& [token_id, sum] : merged_user) {
+        merged[token_id] = static_cast<float>(std::clamp(sum, -fmax, fmax));
     }
 
     const float neg_inf = -std::numeric_limits<float>::infinity();
@@ -101,6 +107,19 @@ std::vector<LogitBiasEntry> PhaseSamplerHost::effective_logit_bias() const {
 scheduler::StepEvent PhaseSamplerHost::consume_gpu_result(uint64_t request_id,
                                                           const SamplingTokenResult& gpu_result,
                                                           bool was_forced) {
+    if (gpu_result.sampled_id < 0 || gpu_result.sampled_id >= vocab_size_) {
+        finished_ = true;
+        return scheduler::StepEvent{
+            .request_id = request_id,
+            .token_id = -1,
+            .logprob = -std::numeric_limits<float>::infinity(),
+            .phase = controller_.phase(),
+            .is_finished = true,
+            .is_forced = was_forced,
+            .status = WARP_ERR_INTERNAL,
+        };
+    }
+
     const ReasoningPhase prev_phase = controller_.phase();
     controller_.observe_emitted_token(gpu_result.sampled_id, was_forced);
     const ReasoningPhase new_phase = controller_.phase();

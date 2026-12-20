@@ -29,7 +29,9 @@ AUDITED_DIRS: tuple[str, ...] = (
     "src/platform",
     "src/kernels",
     "src/attn",
-    "src/internal/warp",
+    "src/eval",
+    "src/golden",
+    "src/internal",
 )
 
 SOURCE_SUFFIXES: frozenset[str] = frozenset({".h", ".hh", ".hpp", ".hxx", ".c", ".cc", ".cpp", ".cxx", ".cu", ".cuh"})
@@ -42,7 +44,10 @@ MODEL_TOKEN_ALLOWLIST: frozenset[str] = frozenset(
 )
 
 MODEL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"](?:[^>"]*/)?models/[^>"]*[>"]')
-CMAKE_MODEL_DEP_RE = re.compile(r"\bwarp_model_[A-Za-z0-9_-]*", re.IGNORECASE)
+CMAKE_MODEL_DEP_RE = re.compile(
+    r"\bwarp_model_[A-Za-z0-9_-]*|(?<![A-Za-z0-9_])(?:src/)?models/",
+    re.IGNORECASE,
+)
 MODEL_TOKEN_RE = re.compile(
     r"gemma(?:[_ -]?4)"
     r"|qwen[_ -]?4"
@@ -51,9 +56,13 @@ MODEL_TOKEN_RE = re.compile(
     r"|embedding[_ -]?gemma"
     r"|<\|channel>"
     r"|<channel\|>"
+    r"|<\|tool_call>"
+    r"|<tool_call\|>"
     r"|<\|tool_response>"
+    r"|<tool_response\|>"
     r"|<\|turn>"
     r"|<turn\|>"
+    r"|<\|think\|>"
     r"|<think>"
     r"|</think>",
     re.IGNORECASE,

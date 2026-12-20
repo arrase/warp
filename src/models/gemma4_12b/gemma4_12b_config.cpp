@@ -69,7 +69,11 @@ inline constexpr int32_t kExpectedSlidingWindow = 1024;
         return true;
     }
     if (it->is_number_integer()) {
-        out.push_back(it->get<int32_t>());
+        const int64_t val = it->get<int64_t>();
+        if (val < static_cast<int64_t>(INT32_MIN) || val > static_cast<int64_t>(INT32_MAX)) {
+            return false;
+        }
+        out.push_back(static_cast<int32_t>(val));
         return true;
     }
     if (!it->is_array()) {
@@ -80,7 +84,11 @@ inline constexpr int32_t kExpectedSlidingWindow = 1024;
         if (!item.is_number_integer()) {
             return false;
         }
-        out.push_back(item.get<int32_t>());
+        const int64_t val = item.get<int64_t>();
+        if (val < static_cast<int64_t>(INT32_MIN) || val > static_cast<int64_t>(INT32_MAX)) {
+            return false;
+        }
+        out.push_back(static_cast<int32_t>(val));
     }
     return true;
 }
@@ -153,8 +161,11 @@ build_gemma4_dialect(const nlohmann::json& text_cfg, const nlohmann::json& gen_c
         return Result<sampling::ReasoningDialect>::failure("Gemma 4 config missing pad_token_id");
     }
 
-    if ((!read_i32_list(gen_cfg, "eos_token_id", dialect.eos_token_ids) ||
-         dialect.eos_token_ids.empty()) &&
+    if (!read_i32_list(gen_cfg, "eos_token_id", dialect.eos_token_ids)) {
+        return Result<sampling::ReasoningDialect>::failure(
+            "Gemma 4 generation_config has invalid eos_token_id");
+    }
+    if (dialect.eos_token_ids.empty() &&
         (!read_i32_list(text_cfg, "eos_token_id", dialect.eos_token_ids) ||
          dialect.eos_token_ids.empty())) {
         return Result<sampling::ReasoningDialect>::failure("Gemma 4 config missing eos_token_id");

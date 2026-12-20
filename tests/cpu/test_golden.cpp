@@ -429,12 +429,18 @@ TEST(GoldenMetricsTest, Kld1D2D3DAndShiftInvariance) {
     ASSERT_TRUE(kl1.ok()) << kl1.error;
     EXPECT_NEAR(*kl1.value, expected_row_kl, 1e-14);
 
-    // Shift invariance with large logits (verifies stable log_softmax).
+    // Shift invariance with large logits (verifies stable log_softmax without cancellation).
     const std::vector<double> r1_shifted{1000.0, 1000.0};
     const std::vector<double> g1_shifted{-500.0, -500.0 + std::log(3.0)};
     const auto kl1_shifted = kld(r1_shifted, g1_shifted, s1);
     ASSERT_TRUE(kl1_shifted.ok()) << kl1_shifted.error;
     EXPECT_NEAR(*kl1_shifted.value, expected_row_kl, 1e-13);
+
+    // Extreme shift [1e17, 1e17] where (max + log(2)) loses log(2) in FP64.
+    const std::vector<double> r1_extreme{1e17, 1e17};
+    const auto kl1_extreme = kld(r1_extreme, g1, s1);
+    ASSERT_TRUE(kl1_extreme.ok()) << kl1_extreme.error;
+    EXPECT_NEAR(*kl1_extreme.value, expected_row_kl, 1e-14);
 
     // 2D [T=2, V=2]: row 0 exact (KL=0), row 1 KL=expected_row_kl -> mean = 0.5 * expected_row_kl.
     const std::vector<double> r2{1.0, 2.0, 0.0, 0.0};
@@ -1026,6 +1032,14 @@ TEST(GoldenMetricsTest, DistributionAgreementExactNearTieAndKldFailure) {
     EXPECT_FALSE(kl_fail.error.empty());
     EXPECT_NEAR(kl_fail.kld_nats.max, expected_row1_kl, 1e-6);
     EXPECT_NEAR(kl_fail.kld_nats.mean, 0.5 * expected_row1_kl, 1e-6);
+
+    // Extreme shift [1e17F, 1e17F] avoids catastrophic cancellation in (x - max) - log(sum_exp).
+    const std::vector<float> ref_extreme{1e17F, 1e17F};
+    const std::vector<float> got_extreme{0.0F, ln3};
+    const DistributionAgreementReport extreme_rep =
+        distribution_agreement(ref_extreme, got_extreme, 1, 2, 1.0, 1e-3);
+    EXPECT_TRUE(extreme_rep.passed) << extreme_rep.error;
+    EXPECT_NEAR(extreme_rep.kld_nats.mean, expected_row1_kl, 1e-6);
 
     // Negative controls: invalid dims, span mismatch, NaN/Inf, invalid tolerances.
     EXPECT_FALSE(distribution_agreement(ref_kl, got_kl, 0, 2).passed);

@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -39,6 +40,11 @@ enum SyntheticToken : int32_t {
     kTokWordC = 23,
     kTokWordD = 24,
     kTokCloseFenceNl = 25,
+    kTokFence4 = 26,
+    kTokFence6 = 27,
+    kTokUtf8ContNl = 28,    // 0x9F '\n' (mixed continuation + ASCII)
+    kTokUtf8IllegalC0 = 29, // 0xC0 (overlong invalid lead)
+    kTokUtf8IllegalF5 = 30, // 0xF5 (> U+10FFFF invalid lead)
     kVocabSize = 32,
 };
 
@@ -62,6 +68,11 @@ std::vector<VocabTokenFlags> make_test_vocab_flags() {
     flags[kTokWordC] = classify_vocab_token("gamma");
     flags[kTokWordD] = classify_vocab_token("delta");
     flags[kTokCloseFenceNl] = classify_vocab_token("\n```\n");
+    flags[kTokFence4] = classify_vocab_token("````");
+    flags[kTokFence6] = classify_vocab_token("``````");
+    flags[kTokUtf8ContNl] = classify_vocab_token("\x9F\n");
+    flags[kTokUtf8IllegalC0] = classify_vocab_token("\xC0");
+    flags[kTokUtf8IllegalF5] = classify_vocab_token("\xF5");
     return flags;
 }
 
@@ -95,16 +106,39 @@ TEST(CodeTrackerTest, SingleTokenSplitFencesParityAndIncompleteUtf8) {
     EXPECT_TRUE(tracker.in_code_block());
     tracker.observe_token(kTokFence3);
     EXPECT_FALSE(tracker.in_code_block());
+    tracker.observe_token(kTokNewline);
 
-    // Split ` + `` opens, then ` + ` + ` closes.
+    // Split ` + `` opens, intervening text resets backtick run, then ` + ` + ` closes.
     tracker.observe_token(kTokBt1);
     EXPECT_FALSE(tracker.in_code_block());
     tracker.observe_token(kTokBt2);
     EXPECT_TRUE(tracker.in_code_block());
+    tracker.observe_token(kTokPlain);
+    EXPECT_TRUE(tracker.in_code_block());
     tracker.observe_token(kTokBt1);
     tracker.observe_token(kTokBt1);
     EXPECT_TRUE(tracker.in_code_block());
     tracker.observe_token(kTokBt1);
+    EXPECT_FALSE(tracker.in_code_block());
+
+    // Contiguous-run fence semantics: 4-backtick and 6-backtick runs each toggle once.
+    tracker.observe_token(kTokPlain);
+    tracker.observe_token(kTokFence4);
+    EXPECT_TRUE(tracker.in_code_block());
+    tracker.observe_token(kTokPlain);
+    tracker.observe_token(kTokFence6);
+    EXPECT_FALSE(tracker.in_code_block());
+    // Split 6-backtick run ("``" + "````") with no intervening text toggles once.
+    tracker.observe_token(kTokPlain);
+    tracker.observe_token(kTokBt2);
+    EXPECT_FALSE(tracker.in_code_block());
+    tracker.observe_token(kTokFence4);
+    EXPECT_TRUE(tracker.in_code_block());
+    // Trailing extra backtick on an already-toggled run does not double-toggle.
+    tracker.observe_token(kTokBt1);
+    EXPECT_TRUE(tracker.in_code_block());
+    tracker.observe_token(kTokPlain);
+    tracker.observe_token(kTokFence3);
     EXPECT_FALSE(tracker.in_code_block());
 
     // Split across mixed non-backtick tokens: "code`" + "``cpp\n" opens.
@@ -127,6 +161,22 @@ TEST(CodeTrackerTest, SingleTokenSplitFencesParityAndIncompleteUtf8) {
     tracker.observe_token(kTokUtf8Cont1);
     EXPECT_TRUE(tracker.utf8_incomplete());
     tracker.observe_token(kTokUtf8Cont2);
+    EXPECT_FALSE(tracker.utf8_incomplete());
+
+    // Mixed continuation + ASCII ("\x9F\n") clears pending UTF-8 instead of under-decrementing.
+    EXPECT_EQ(vocab[kTokUtf8Cont1].is_all_utf8_continuation, 1U);
+    EXPECT_EQ(vocab[kTokUtf8ContNl].is_all_utf8_continuation, 0U);
+    tracker.observe_token(kTokUtf8Lead4);
+    EXPECT_TRUE(tracker.utf8_incomplete());
+    tracker.observe_token(kTokUtf8ContNl);
+    EXPECT_FALSE(tracker.utf8_incomplete());
+
+    // Illegal RFC 3629 UTF-8 lead bytes (0xC0, 0xF5) never set utf8_incomplete.
+    EXPECT_EQ(vocab[kTokUtf8IllegalC0].utf8_incomplete_tail, 0U);
+    EXPECT_EQ(vocab[kTokUtf8IllegalF5].utf8_incomplete_tail, 0U);
+    tracker.observe_token(kTokUtf8IllegalC0);
+    EXPECT_FALSE(tracker.utf8_incomplete());
+    tracker.observe_token(kTokUtf8IllegalF5);
     EXPECT_FALSE(tracker.utf8_incomplete());
 
     // 2-byte UTF-8 incomplete then reset.
@@ -453,6 +503,63 @@ TEST(PhaseSamplerHostTest, ValidationRejectsInvalidParamsAndMergesSuppressBiases
     EXPECT_TRUE(ev2.is_finished);
     EXPECT_TRUE(host.is_finished());
     EXPECT_EQ(ev2.phase, ReasoningPhase::Answer);
+}
+
+TEST(PhaseSamplerHostTest, RejectsInvalidSampledIdAndClampsDuplicateBiasOverflow) {
+    const auto vocab = make_test_vocab_flags();
+    const auto dialect = make_test_dialect();
+    ReasoningConfig rcfg{};
+    rcfg.enable_thinking = false;
+
+    const float fmax = std::numeric_limits<float>::max();
+    SamplingParams params{};
+    params.logit_bias = {
+        LogitBiasEntry{.token_id = kTokWordA, .bias = fmax},
+        LogitBiasEntry{.token_id = kTokWordA, .bias = fmax},
+        LogitBiasEntry{.token_id = kTokWordB, .bias = -fmax},
+        LogitBiasEntry{.token_id = kTokWordB, .bias = -fmax},
+        LogitBiasEntry{.token_id = kTokSuppressA, .bias = fmax},
+        LogitBiasEntry{.token_id = kTokSuppressA, .bias = fmax},
+    };
+
+    PhaseSamplerHost host;
+    ASSERT_EQ(host.init(kVocabSize, params, dialect, rcfg, 8, vocab), WARP_OK);
+
+    const auto biases = host.effective_logit_bias();
+    auto find_bias = [](const std::vector<LogitBiasEntry>& vec, int32_t id) -> const float* {
+        for (const auto& entry : vec) {
+            if (entry.token_id == id) {
+                return &entry.bias;
+            }
+        }
+        return nullptr;
+    };
+    ASSERT_NE(find_bias(biases, kTokWordA), nullptr);
+    EXPECT_TRUE(std::isfinite(*find_bias(biases, kTokWordA)));
+    EXPECT_FLOAT_EQ(*find_bias(biases, kTokWordA), fmax);
+    ASSERT_NE(find_bias(biases, kTokWordB), nullptr);
+    EXPECT_TRUE(std::isfinite(*find_bias(biases, kTokWordB)));
+    EXPECT_FLOAT_EQ(*find_bias(biases, kTokWordB), -fmax);
+    ASSERT_NE(find_bias(biases, kTokSuppressA), nullptr);
+    EXPECT_TRUE(std::isinf(*find_bias(biases, kTokSuppressA)) &&
+                *find_bias(biases, kTokSuppressA) < 0.0F);
+
+    // Invalid sampled_id (< 0 and >= vocab_size) must return WARP_ERR_INTERNAL and finish request.
+    for (const int32_t bad_id : std::array<int32_t, 2>{-1, static_cast<int32_t>(kVocabSize)}) {
+        PhaseSamplerHost bad_host;
+        ASSERT_EQ(bad_host.init(kVocabSize, params, dialect, rcfg, 8, vocab), WARP_OK);
+        SamplingTokenResult bad_res{};
+        bad_res.sampled_id = bad_id;
+        bad_res.sampled_logprob = -1.0F;
+        const auto ev = bad_host.consume_gpu_result(99ULL, bad_res, false);
+        EXPECT_EQ(ev.request_id, 99ULL);
+        EXPECT_EQ(ev.status, WARP_ERR_INTERNAL);
+        EXPECT_EQ(ev.token_id, -1);
+        EXPECT_TRUE(std::isinf(ev.logprob) && ev.logprob < 0.0F);
+        EXPECT_TRUE(ev.is_finished);
+        EXPECT_TRUE(bad_host.is_finished());
+        EXPECT_EQ(bad_host.generated_tokens(), 0);
+    }
 }
 
 } // namespace

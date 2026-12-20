@@ -31,6 +31,7 @@ class ScopedCudaStream {
     ScopedCudaStream() = default;
     ~ScopedCudaStream() noexcept {
         if (handle_ != nullptr) {
+            (void)cudaStreamSynchronize(handle_);
             (void)cudaStreamDestroy(handle_);
         }
     }
@@ -47,49 +48,33 @@ class ScopedCudaStream {
     cudaStream_t handle_ = nullptr;
 };
 
-[[nodiscard]] std::optional<kernels::WarpElemDType> codec_to_elem_dtype(WarpCodec codec) noexcept {
-    switch (codec) {
-    case WarpCodec::BF16:
-        return kernels::WarpElemDType::BF16;
-    case WarpCodec::F16:
-        return kernels::WarpElemDType::F16;
-    case WarpCodec::F32:
-        return kernels::WarpElemDType::F32;
-    default:
-        return std::nullopt;
-    }
-}
-
-[[nodiscard]] Result<std::pair<const void*, kernels::WarpElemDType>>
-resolve_float_tensor(const WarpTensorIndex& index, std::string_view name,
-                     std::string_view expected_section, const std::byte* section_base,
-                     uint64_t section_bytes, std::span<const uint64_t> expected_shape) {
+[[nodiscard]] Result<const void*>
+resolve_bf16_tensor(const WarpTensorIndex& index, std::string_view name,
+                    std::string_view expected_section, const std::byte* section_base,
+                    uint64_t section_bytes, std::span<const uint64_t> expected_shape) {
     const WarpTensorDesc* desc = index.find(name);
     if (desc == nullptr) {
-        return Result<std::pair<const void*, kernels::WarpElemDType>>::failure(
+        return Result<const void*>::failure(
             std::format("missing tensor '{}' in tensors.index", name));
     }
     if (desc->section != expected_section) {
-        return Result<std::pair<const void*, kernels::WarpElemDType>>::failure(std::format(
+        return Result<const void*>::failure(std::format(
             "tensor '{}' in section '{}' (expected '{}')", name, desc->section, expected_section));
     }
-    const auto dtype = codec_to_elem_dtype(desc->codec);
-    if (!dtype.has_value()) {
-        return Result<std::pair<const void*, kernels::WarpElemDType>>::failure(std::format(
-            "tensor '{}' has non-float codec '{}'", name, warp_codec_name(desc->codec)));
+    if (desc->codec != WarpCodec::BF16) {
+        return Result<const void*>::failure(std::format(
+            "tensor '{}' has codec '{}' (expected BF16)", name, warp_codec_name(desc->codec)));
     }
     if (desc->shape.size() != expected_shape.size() ||
         !std::equal(desc->shape.begin(), desc->shape.end(), expected_shape.begin())) {
-        return Result<std::pair<const void*, kernels::WarpElemDType>>::failure(
-            std::format("tensor '{}' shape mismatch", name));
+        return Result<const void*>::failure(std::format("tensor '{}' shape mismatch", name));
     }
     uint64_t end_off = 0ULL;
     if (!checked_add_u64(desc->data_offset, desc->data_size, end_off) || end_off > section_bytes) {
-        return Result<std::pair<const void*, kernels::WarpElemDType>>::failure(
+        return Result<const void*>::failure(
             std::format("tensor '{}' payload exceeds section '{}'", name, expected_section));
     }
-    return Result<std::pair<const void*, kernels::WarpElemDType>>::success(
-        {static_cast<const void*>(section_base + desc->data_offset), *dtype});
+    return Result<const void*>::success(static_cast<const void*>(section_base + desc->data_offset));
 }
 
 [[nodiscard]] Result<Int4WeightView>
@@ -308,9 +293,11 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
             "failed to compute Gemma 4 KV block geometry");
     }
-    // Gate A winner: Static Ring + CoW SWA paging with O(W) fixed block table.
+    // Gate A winner: Static Ring + CoW SWA paging with O(W) fixed block table (+1 block straddle
+    // margin so unaligned chunks up to max_chunk_tokens never alias a live SWA window block).
     const int align_tok = std::lcm(swa_geom.block_tokens, global_geom.block_tokens);
-    const int min_ring = (out->config_.sliding_window - 1) + options.scheduler.max_chunk_tokens;
+    const int min_ring = (out->config_.sliding_window - 1) + options.scheduler.max_chunk_tokens +
+                         (swa_geom.block_tokens - 1);
     out->swa_attn_cfg_.ring_capacity_tokens = ((min_ring + align_tok - 1) / align_tok) * align_tok;
 
     const WarpTensorIndex& tensor_idx = *idx_res.value;
@@ -334,9 +321,11 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
             if (t.section != "dense" || t.name == lm_head_desc->name) {
                 continue;
             }
-            const uint64_t end_data = t.data_offset + t.data_size;
-            const uint64_t end_scales = t.scales_offset + t.scales_size;
-            if (end_data > lm_head_desc->data_offset || end_scales > lm_head_desc->data_offset) {
+            uint64_t end_data = 0ULL;
+            uint64_t end_scales = 0ULL;
+            if (!checked_add_u64(t.data_offset, t.data_size, end_data) ||
+                !checked_add_u64(t.scales_offset, t.scales_size, end_scales) ||
+                end_data > lm_head_desc->data_offset || end_scales > lm_head_desc->data_offset) {
                 all_other_before_lm_head = false;
                 break;
             }
@@ -441,29 +430,28 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
 
     // Resolve all tensor pointers strictly from tensors.index.
     const auto* dense_base = reinterpret_cast<const std::byte*>(out->dense_arena_.base_va());
-    const uint64_t dense_bytes = dense_sec->size;
+    const uint64_t dense_bytes = dense_load_bytes;
     const uint64_t emb_bytes = emb_sec->size;
     const auto vocab_u64 = static_cast<uint64_t>(out->config_.vocab_size);
     const auto hidden_u64 = static_cast<uint64_t>(out->config_.hidden_size);
     const auto ffn_u64 = static_cast<uint64_t>(out->config_.intermediate_size);
 
     const std::array<uint64_t, 2U> emb_shape{vocab_u64, hidden_u64};
-    auto emb_res = resolve_float_tensor(tensor_idx, "model.language_model.embed_tokens.weight",
-                                        "embeddings", emb_base, emb_bytes, emb_shape);
-    if (!emb_res.ok() || emb_res.value->second != kernels::WarpElemDType::BF16) {
-        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-            "embed_tokens.weight missing or not BF16 [262144, 3840]");
+    auto emb_res = resolve_bf16_tensor(tensor_idx, "model.language_model.embed_tokens.weight",
+                                       "embeddings", emb_base, emb_bytes, emb_shape);
+    if (!emb_res.ok()) {
+        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(std::move(emb_res.error));
     }
-    out->embed_table_ = static_cast<const __nv_bfloat16*>(emb_res.value->first);
+    out->embed_table_ = static_cast<const __nv_bfloat16*>(*emb_res.value);
 
     const std::array<uint64_t, 1U> hidden_shape{hidden_u64};
-    auto fnorm_res = resolve_float_tensor(tensor_idx, "model.language_model.norm.weight", "dense",
-                                          dense_base, dense_bytes, hidden_shape);
+    auto fnorm_res = resolve_bf16_tensor(tensor_idx, "model.language_model.norm.weight", "dense",
+                                         dense_base, dense_bytes, hidden_shape);
     if (!fnorm_res.ok()) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(std::move(fnorm_res.error));
     }
-    out->final_norm_w_ = fnorm_res.value->first;
-    out->final_norm_dtype_ = fnorm_res.value->second;
+    out->final_norm_w_ = *fnorm_res.value;
+    out->final_norm_dtype_ = kernels::WarpElemDType::BF16;
 
     uint64_t active_weight_bytes = 0ULL;
     if (out->uses_mxfp8_lm_head_) {
@@ -510,13 +498,13 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         lw.is_global = is_global;
         lw.group_idx = out->config_.layer_group_index[static_cast<size_t>(l)];
 
-        auto in_norm = resolve_float_tensor(tensor_idx, pfx + "input_layernorm.weight", "dense",
-                                            dense_base, dense_bytes, hidden_shape);
+        auto in_norm = resolve_bf16_tensor(tensor_idx, pfx + "input_layernorm.weight", "dense",
+                                           dense_base, dense_bytes, hidden_shape);
         if (!in_norm.ok()) {
             return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(std::move(in_norm.error));
         }
-        lw.input_layernorm_w = in_norm.value->first;
-        lw.input_layernorm_dtype = in_norm.value->second;
+        lw.input_layernorm_w = *in_norm.value;
+        lw.input_layernorm_dtype = kernels::WarpElemDType::BF16;
 
         const std::string qkv_name =
             pfx + (is_global ? "self_attn.qk_proj.weight" : "self_attn.qkv_proj.weight");
@@ -528,17 +516,16 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         lw.qkv_or_qk_proj = *qkv.value;
 
         const std::array<uint64_t, 1U> hd_shape{static_cast<uint64_t>(hd)};
-        auto qn = resolve_float_tensor(tensor_idx, pfx + "self_attn.q_norm.weight", "dense",
-                                       dense_base, dense_bytes, hd_shape);
-        auto kn = resolve_float_tensor(tensor_idx, pfx + "self_attn.k_norm.weight", "dense",
-                                       dense_base, dense_bytes, hd_shape);
-        if (!qn.ok() || qn.value->second != kernels::WarpElemDType::BF16 || !kn.ok() ||
-            kn.value->second != kernels::WarpElemDType::BF16) {
+        auto qn = resolve_bf16_tensor(tensor_idx, pfx + "self_attn.q_norm.weight", "dense",
+                                      dense_base, dense_bytes, hd_shape);
+        auto kn = resolve_bf16_tensor(tensor_idx, pfx + "self_attn.k_norm.weight", "dense",
+                                      dense_base, dense_bytes, hd_shape);
+        if (!qn.ok() || !kn.ok()) {
             return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-                std::format("layer {} q_norm/k_norm missing or not BF16", l));
+                !qn.ok() ? std::move(qn.error) : std::move(kn.error));
         }
-        lw.q_norm_w = static_cast<const __nv_bfloat16*>(qn.value->first);
-        lw.k_norm_w = static_cast<const __nv_bfloat16*>(kn.value->first);
+        lw.q_norm_w = static_cast<const __nv_bfloat16*>(*qn.value);
+        lw.k_norm_w = static_cast<const __nv_bfloat16*>(*kn.value);
 
         auto o_proj =
             resolve_int4_tensor(tensor_idx, pfx + "self_attn.o_proj.weight", dense_base,
@@ -548,26 +535,26 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         }
         lw.o_proj = *o_proj.value;
 
-        auto post_attn = resolve_float_tensor(tensor_idx, pfx + "post_attention_layernorm.weight",
-                                              "dense", dense_base, dense_bytes, hidden_shape);
-        auto pre_ffw = resolve_float_tensor(tensor_idx, pfx + "pre_feedforward_layernorm.weight",
-                                            "dense", dense_base, dense_bytes, hidden_shape);
-        auto post_ffw = resolve_float_tensor(tensor_idx, pfx + "post_feedforward_layernorm.weight",
+        auto post_attn = resolve_bf16_tensor(tensor_idx, pfx + "post_attention_layernorm.weight",
                                              "dense", dense_base, dense_bytes, hidden_shape);
-        auto lscalar = resolve_float_tensor(tensor_idx, pfx + "layer_scalar", "dense", dense_base,
-                                            dense_bytes, scalar_shape);
+        auto pre_ffw = resolve_bf16_tensor(tensor_idx, pfx + "pre_feedforward_layernorm.weight",
+                                           "dense", dense_base, dense_bytes, hidden_shape);
+        auto post_ffw = resolve_bf16_tensor(tensor_idx, pfx + "post_feedforward_layernorm.weight",
+                                            "dense", dense_base, dense_bytes, hidden_shape);
+        auto lscalar = resolve_bf16_tensor(tensor_idx, pfx + "layer_scalar", "dense", dense_base,
+                                           dense_bytes, scalar_shape);
         if (!post_attn.ok() || !pre_ffw.ok() || !post_ffw.ok() || !lscalar.ok()) {
             return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-                std::format("layer {} missing norm or layer_scalar weight", l));
+                std::format("layer {} missing or non-BF16 norm/layer_scalar weight", l));
         }
-        lw.post_attn_norm_w = post_attn.value->first;
-        lw.post_attn_norm_dtype = post_attn.value->second;
-        lw.pre_ffw_norm_w = pre_ffw.value->first;
-        lw.pre_ffw_norm_dtype = pre_ffw.value->second;
-        lw.post_ffw_norm_w = post_ffw.value->first;
-        lw.post_ffw_norm_dtype = post_ffw.value->second;
-        lw.layer_scalar = lscalar.value->first;
-        lw.layer_scalar_dtype = lscalar.value->second;
+        lw.post_attn_norm_w = *post_attn.value;
+        lw.post_attn_norm_dtype = kernels::WarpElemDType::BF16;
+        lw.pre_ffw_norm_w = *pre_ffw.value;
+        lw.pre_ffw_norm_dtype = kernels::WarpElemDType::BF16;
+        lw.post_ffw_norm_w = *post_ffw.value;
+        lw.post_ffw_norm_dtype = kernels::WarpElemDType::BF16;
+        lw.layer_scalar = *lscalar.value;
+        lw.layer_scalar_dtype = kernels::WarpElemDType::BF16;
 
         auto gate_up = resolve_int4_tensor(tensor_idx, pfx + "mlp.gate_up_proj.weight", dense_base,
                                            dense_bytes, static_cast<int64_t>(ffn_u64 * 2ULL),
@@ -646,6 +633,20 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
             "failed to synchronize init stream after weight/RoPE/cuBLASLt setup");
     }
+
+    size_t free_now = 0U;
+    size_t total_now = 0U;
+    if (cudaMemGetInfo(&free_now, &total_now) != cudaSuccess) {
+        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
+            "cudaMemGetInfo failed after Gemma 4 weight load");
+    }
+    const uint64_t pinned_mmu = PinnedHostMemory::global().active_mmu_vram_overhead_bytes();
+    const uint64_t reserved = out->prober_result_.desktop_reserve_bytes + pinned_mmu +
+                              out->tier_budget_.cuda_graphs_pool_bytes;
+    const uint64_t avail_vram = sat_sub_u64(static_cast<uint64_t>(free_now), reserved);
+    const uint64_t live_cap = 1ULL + static_cast<uint64_t>(out->reservoir_->created_pages()) +
+                              (avail_vram / kVmmPageBytes);
+    out->reservoir_->set_max_pages(std::min(out->reservoir_->max_pages(), live_cap));
 
     const uint64_t vram_weights_bytes =
         (out->dense_arena_.mapped_pages() + out->embed_vram_arena_.mapped_pages()) * kVmmPageBytes;

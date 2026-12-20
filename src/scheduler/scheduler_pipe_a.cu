@@ -79,6 +79,27 @@ class SequenceKvReleaseGuard {
     SequenceKvState& state_;
 };
 
+class StreamSyncOnExit {
+  public:
+    explicit StreamSyncOnExit(cudaStream_t stream) noexcept : stream_(stream) {}
+    ~StreamSyncOnExit() noexcept {
+        if (armed_ && stream_ != nullptr) {
+            (void)cudaStreamSynchronize(stream_);
+        }
+    }
+
+    StreamSyncOnExit(const StreamSyncOnExit&) = delete;
+    StreamSyncOnExit& operator=(const StreamSyncOnExit&) = delete;
+
+    void arm() noexcept { armed_ = true; }
+    void disarm() noexcept { armed_ = false; }
+    [[nodiscard]] bool is_armed() const noexcept { return armed_; }
+
+  private:
+    cudaStream_t stream_ = nullptr;
+    bool armed_ = false;
+};
+
 } // namespace
 
 Result<std::unique_ptr<PipeAEngineFacade>>
@@ -235,7 +256,8 @@ warp_status_t SchedulerPipeA::init_gpu_resources() {
     }
     d_sampling_results_ = reinterpret_cast<sampling::SamplingTokenResult*>(res_slice.value->va);
 
-    const int max_samp_rows = std::max(max_bucket_rows_, config_.eval_lm_head_micro_batch);
+    const int max_samp_rows =
+        std::max({max_bucket_rows_, config_.eval_lm_head_micro_batch, backend_->max_logits_rows()});
     d_sampling_scratch_bytes_ = sampling::sampling_scratch_bytes(max_samp_rows);
     auto samp_slice = scratch.alloc(d_sampling_scratch_bytes_, kStageFieldAlign);
     if (!samp_slice.ok()) {
@@ -415,12 +437,6 @@ warp_status_t SchedulerPipeA::capture_decode_graph(int bucket_rows) {
     }
     fill_all_block_tables_guard();
 
-    if (const cudaError_t err = cudaMemcpyAsync(d_stage_base_, base, stage_layout_.total_bytes,
-                                                cudaMemcpyHostToDevice, stream_);
-        err != cudaSuccess) {
-        return cuda_to_warp(err);
-    }
-
     const DecodeRunArgs graph_args{
         .d_token_ids =
             reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.token_ids_off),
@@ -448,12 +464,24 @@ warp_status_t SchedulerPipeA::capture_decode_graph(int bucket_rows) {
                                               stream_);
     };
 
-    // 1 eager warmup on zero-KV dummy rows so zero KV state is mutated.
-    if (const warp_status_t st = run_body(); st != WARP_OK) {
-        return st;
-    }
-    if (const cudaError_t err = cudaStreamSynchronize(stream_); err != cudaSuccess) {
-        return cuda_to_warp(err);
+    {
+        StreamSyncOnExit warmup_sync(stream_);
+        if (const cudaError_t err = cudaMemcpyAsync(d_stage_base_, base, stage_layout_.total_bytes,
+                                                    cudaMemcpyHostToDevice, stream_);
+            err != cudaSuccess) {
+            return cuda_to_warp(err);
+        }
+        warmup_sync.arm();
+
+        // 1 eager warmup on zero-KV dummy rows so zero KV state is mutated.
+        if (const warp_status_t st = run_body(); st != WARP_OK) {
+            return st;
+        }
+        const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+        warmup_sync.disarm();
+        if (sync_err != cudaSuccess) {
+            return cuda_to_warp(sync_err);
+        }
     }
 
     if (const cudaError_t err = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
@@ -490,6 +518,13 @@ warp_status_t SchedulerPipeA::submit(const GenerationRequest& req) {
         st != WARP_OK) {
         return st;
     }
+    const sampling::ReasoningDialect& dialect = backend_->dialect();
+    const size_t thought_start_bias = (dialect.thought_start_seq.size() == 1U) ? 1U : 0U;
+    const size_t fixed_biases = dialect.suppress_token_ids.size() + thought_start_bias;
+    if (fixed_biases > kBiasEntriesPerRowCap ||
+        req.sampling.logit_bias.size() > (kBiasEntriesPerRowCap - fixed_biases)) {
+        return WARP_ERR_INVALID_ARG;
+    }
     for (const int32_t tok : req.prompt_tokens) {
         if (tok < 0 || tok >= vocab_size) {
             return WARP_ERR_INVALID_ARG;
@@ -504,132 +539,139 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
         return st;
     }
 
-    const auto exec_guard = backend_->quiescer().acquire_execution_guard();
-
     const RequestSlot& slot = core_.slot(plan.slot_idx);
     SlotRuntime& rt = slot_rt_[plan.slot_idx];
-
-    std::byte* base = host_stage_ptr();
-    auto* tok_ids = reinterpret_cast<int32_t*>(base + stage_layout_.token_ids_off);
-    auto* positions = reinterpret_cast<int32_t*>(base + stage_layout_.positions_off);
-    auto* row_to_seq = reinterpret_cast<int32_t*>(base + stage_layout_.row_to_seq_off);
-
-    for (int i = 0; i < plan.chunk_len; ++i) {
-        tok_ids[i] = plan.chunk_tokens[static_cast<size_t>(i)];
-        positions[i] = plan.q_offset + i;
-        row_to_seq[i] = static_cast<int32_t>(plan.slot_idx);
-    }
-
     const bool run_sampling = plan.is_final_prompt_chunk && slot.max_new_tokens > 0;
     bool was_forced = false;
-    uint32_t top_lp = 0U;
-    if (run_sampling) {
-        auto* row_params = reinterpret_cast<sampling::DeviceSamplingRowParams*>(
-            base + stage_layout_.row_params_off);
-        auto* bias_dst =
-            reinterpret_cast<sampling::LogitBiasEntry*>(base + stage_layout_.bias_entries_off);
+    sampling::SamplingTokenResult sampled_res{};
 
-        const std::optional<int32_t> forced = rt.sampler.next_forced_token();
-        was_forced = forced.has_value();
-        const std::vector<sampling::LogitBiasEntry> biases = rt.sampler.effective_logit_bias();
-        if (biases.size() > max_bias_entries_) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (!biases.empty()) {
-            std::memcpy(bias_dst, biases.data(), biases.size() * sizeof(sampling::LogitBiasEntry));
+    {
+        const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+        StreamSyncOnExit sync_on_exit(stream_);
+
+        std::byte* base = host_stage_ptr();
+        auto* tok_ids = reinterpret_cast<int32_t*>(base + stage_layout_.token_ids_off);
+        auto* positions = reinterpret_cast<int32_t*>(base + stage_layout_.positions_off);
+        auto* row_to_seq = reinterpret_cast<int32_t*>(base + stage_layout_.row_to_seq_off);
+
+        for (int i = 0; i < plan.chunk_len; ++i) {
+            tok_ids[i] = plan.chunk_tokens[static_cast<size_t>(i)];
+            positions[i] = plan.q_offset + i;
+            row_to_seq[i] = static_cast<int32_t>(plan.slot_idx);
         }
 
-        const sampling::SamplingParams& sp = rt.sampler.sampling_params();
-        top_lp = sp.top_logprobs;
-        row_params[0] = sampling::DeviceSamplingRowParams{
-            .temperature = sp.temperature,
-            .top_k = sp.top_k,
-            .top_p = sp.top_p,
-            .min_p = sp.min_p,
-            .seed = sp.seed,
-            .step_idx = rt.sampling_step_idx,
-            .top_logprobs = sp.top_logprobs,
-            .forced_token_id = forced.value_or(-1),
-            .bias_slice = {.offset = 0, .count = static_cast<int32_t>(biases.size())},
-            .d_bitmask = nullptr,
+        uint32_t top_lp = 0U;
+        if (run_sampling) {
+            auto* row_params = reinterpret_cast<sampling::DeviceSamplingRowParams*>(
+                base + stage_layout_.row_params_off);
+            auto* bias_dst =
+                reinterpret_cast<sampling::LogitBiasEntry*>(base + stage_layout_.bias_entries_off);
+
+            const std::optional<int32_t> forced = rt.sampler.next_forced_token();
+            was_forced = forced.has_value();
+            const std::vector<sampling::LogitBiasEntry> biases = rt.sampler.effective_logit_bias();
+            if (biases.size() > max_bias_entries_) {
+                return WARP_ERR_INVALID_ARG;
+            }
+            if (!biases.empty()) {
+                std::memcpy(bias_dst, biases.data(),
+                            biases.size() * sizeof(sampling::LogitBiasEntry));
+            }
+
+            const sampling::SamplingParams& sp = rt.sampler.sampling_params();
+            top_lp = sp.top_logprobs;
+            row_params[0] = sampling::DeviceSamplingRowParams{
+                .temperature = sp.temperature,
+                .top_k = sp.top_k,
+                .top_p = sp.top_p,
+                .min_p = sp.min_p,
+                .seed = sp.seed,
+                .step_idx = rt.sampling_step_idx,
+                .top_logprobs = sp.top_logprobs,
+                .forced_token_id = forced.value_or(-1),
+                .bias_slice = {.offset = 0, .count = static_cast<int32_t>(biases.size())},
+                .d_bitmask = nullptr,
+            };
+        }
+
+        pack_slot_block_tables(plan.slot_idx, slot.kv_state);
+        if (const warp_status_t st = upload_stage_async(stage_layout_.total_bytes); st != WARP_OK) {
+            return st;
+        }
+        sync_on_exit.arm();
+
+        const PrefillRunArgs args{
+            .d_token_ids =
+                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.token_ids_off),
+            .d_positions =
+                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.positions_off),
+            .d_row_to_seq =
+                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.row_to_seq_off),
+            .d_swa_block_tables =
+                reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.swa_tables_off),
+            .d_global_block_tables =
+                reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.global_tables_off),
+            .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
+            .max_global_blocks_per_seq = max_global_blocks_per_seq_,
+            .swa_layer_stride_entries = swa_layer_stride_entries_,
+            .global_layer_stride_entries = global_layer_stride_entries_,
+            .seq_id = static_cast<int>(plan.slot_idx),
+            .q_offset = plan.q_offset,
+            .chunk_len = plan.chunk_len,
+            .kv_len_after = plan.kv_len_after,
+            .d_residual_out_optional = nullptr,
+            .trace_hooks = trace_hooks_,
         };
-    }
 
-    pack_slot_block_tables(plan.slot_idx, slot.kv_state);
-    if (const warp_status_t st = upload_stage_async(stage_layout_.total_bytes); st != WARP_OK) {
-        return st;
-    }
+        void* const norm_out = run_sampling ? backend_->d_prefill_norm_buffer() : nullptr;
+        if (const warp_status_t st = backend_->forward_prefill_chunk(
+                args, norm_out, /*compute_all_norm_rows=*/false, stream_);
+            st != WARP_OK) {
+            return st;
+        }
 
-    const PrefillRunArgs args{
-        .d_token_ids =
-            reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.token_ids_off),
-        .d_positions =
-            reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.positions_off),
-        .d_row_to_seq =
-            reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.row_to_seq_off),
-        .d_swa_block_tables =
-            reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.swa_tables_off),
-        .d_global_block_tables =
-            reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.global_tables_off),
-        .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
-        .max_global_blocks_per_seq = max_global_blocks_per_seq_,
-        .swa_layer_stride_entries = swa_layer_stride_entries_,
-        .global_layer_stride_entries = global_layer_stride_entries_,
-        .seq_id = static_cast<int>(plan.slot_idx),
-        .q_offset = plan.q_offset,
-        .chunk_len = plan.chunk_len,
-        .kv_len_after = plan.kv_len_after,
-        .d_residual_out_optional = nullptr,
-        .trace_hooks = trace_hooks_,
-    };
+        if (run_sampling) {
+            if (const warp_status_t st = backend_->forward_lm_head_rows(
+                    norm_out, 1LL, backend_->d_decode_logits_buffer(), stream_);
+                st != WARP_OK) {
+                return st;
+            }
+            {
+                const PdlScope pdl_scope;
+                if (const warp_status_t st = launch_sampling_tail(1, top_lp, stream_);
+                    st != WARP_OK) {
+                    return st;
+                }
+            }
+            if (const cudaError_t err = cudaMemcpyAsync(host_results_ptr(), d_sampling_results_,
+                                                        sizeof(sampling::SamplingTokenResult),
+                                                        cudaMemcpyDeviceToHost, stream_);
+                err != cudaSuccess) {
+                return cuda_to_warp(err);
+            }
+        }
 
-    void* const norm_out = run_sampling ? backend_->d_prefill_norm_buffer() : nullptr;
-    if (const warp_status_t st = backend_->forward_prefill_chunk(
-            args, norm_out, /*compute_all_norm_rows=*/false, stream_);
-        st != WARP_OK) {
-        return st;
+        const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+        sync_on_exit.disarm();
+        if (sync_err != cudaSuccess) {
+            return cuda_to_warp(sync_err);
+        }
+        if (run_sampling) {
+            sampled_res = host_results_ptr()[0];
+        }
     }
 
     if (!plan.is_final_prompt_chunk) {
-        if (const cudaError_t err = cudaStreamSynchronize(stream_); err != cudaSuccess) {
-            return cuda_to_warp(err);
-        }
         return core_.complete_prefill_chunk(plan, std::nullopt, false);
     }
 
     if (!run_sampling) {
-        if (const cudaError_t err = cudaStreamSynchronize(stream_); err != cudaSuccess) {
-            return cuda_to_warp(err);
-        }
         const warp_status_t st = core_.complete_prefill_chunk(plan, std::nullopt, true);
         clear_slot_runtime(plan.slot_idx);
         return st;
     }
 
-    if (const warp_status_t st = backend_->forward_lm_head_rows(
-            norm_out, 1LL, backend_->d_decode_logits_buffer(), stream_);
-        st != WARP_OK) {
-        return st;
-    }
-    {
-        const PdlScope pdl_scope;
-        if (const warp_status_t st = launch_sampling_tail(1, top_lp, stream_); st != WARP_OK) {
-            return st;
-        }
-    }
-
-    sampling::SamplingTokenResult* const host_res = host_results_ptr();
-    if (const cudaError_t err =
-            cudaMemcpyAsync(host_res, d_sampling_results_, sizeof(sampling::SamplingTokenResult),
-                            cudaMemcpyDeviceToHost, stream_);
-        err != cudaSuccess) {
-        return cuda_to_warp(err);
-    }
-    if (const cudaError_t err = cudaStreamSynchronize(stream_); err != cudaSuccess) {
-        return cuda_to_warp(err);
-    }
-
-    StepEvent ev = rt.sampler.consume_gpu_result(plan.request_id, host_res[0], was_forced);
+    StepEvent ev = rt.sampler.consume_gpu_result(plan.request_id, sampled_res, was_forced);
     ++rt.sampling_step_idx;
 
     if (const warp_status_t st = core_.complete_prefill_chunk(plan, ev.token_id, ev.is_finished);
@@ -657,152 +699,162 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
         }
     }
 
-    const auto exec_guard = backend_->quiescer().acquire_execution_guard();
-
-    // Lazily capture graph before packing the live step into the staging buffer.
     bool launch_graph = plan.use_cuda_graph;
-    const int bucket_rows = launch_graph ? plan.graph_bucket_rows : live_rows;
-    if (launch_graph && !captured_graphs_.contains(bucket_rows)) {
-        if (core_.should_capture_graph(bucket_rows)) {
-            if (const warp_status_t st = capture_decode_graph(bucket_rows); st != WARP_OK) {
-                core_.release_captured_graph(bucket_rows);
+    std::vector<bool> was_forced(static_cast<size_t>(live_rows), false);
+    std::vector<sampling::SamplingTokenResult> sampled_results(static_cast<size_t>(live_rows));
+
+    {
+        const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+        StreamSyncOnExit sync_on_exit(stream_);
+
+        // Lazily capture graph before packing the live step into the staging buffer.
+        const int bucket_rows = launch_graph ? plan.graph_bucket_rows : live_rows;
+        if (launch_graph && !captured_graphs_.contains(bucket_rows)) {
+            if (core_.should_capture_graph(bucket_rows)) {
+                if (const warp_status_t st = capture_decode_graph(bucket_rows); st != WARP_OK) {
+                    core_.release_captured_graph(bucket_rows);
+                    return st;
+                }
+            } else {
+                launch_graph = false;
+            }
+        }
+
+        std::byte* base = host_stage_ptr();
+        auto* tok_ids = reinterpret_cast<int32_t*>(base + stage_layout_.token_ids_off);
+        auto* positions = reinterpret_cast<int32_t*>(base + stage_layout_.positions_off);
+        auto* kv_lens = reinterpret_cast<int32_t*>(base + stage_layout_.kv_lens_off);
+        auto* row_to_seq = reinterpret_cast<int32_t*>(base + stage_layout_.row_to_seq_off);
+        auto* row_params = reinterpret_cast<sampling::DeviceSamplingRowParams*>(
+            base + stage_layout_.row_params_off);
+        auto* bias_dst =
+            reinterpret_cast<sampling::LogitBiasEntry*>(base + stage_layout_.bias_entries_off);
+
+        size_t bias_cursor = 0U;
+        uint32_t max_top_lp = 0U;
+
+        for (int r = 0; r < live_rows; ++r) {
+            const auto ru = static_cast<size_t>(r);
+            const size_t slot_idx = plan.slot_indices[ru];
+            const RequestSlot& slot = core_.slot(slot_idx);
+            SlotRuntime& rt = slot_rt_[slot_idx];
+
+            tok_ids[r] = plan.token_ids[ru];
+            positions[r] = plan.positions[ru];
+            kv_lens[r] = plan.kv_lens[ru];
+            row_to_seq[r] = plan.row_to_seq[ru];
+
+            const std::optional<int32_t> forced = rt.sampler.next_forced_token();
+            was_forced[ru] = forced.has_value();
+
+            const std::vector<sampling::LogitBiasEntry> biases = rt.sampler.effective_logit_bias();
+            if (bias_cursor + biases.size() > max_bias_entries_) {
+                return WARP_ERR_INVALID_ARG;
+            }
+            if (!biases.empty()) {
+                std::memcpy(bias_dst + bias_cursor, biases.data(),
+                            biases.size() * sizeof(sampling::LogitBiasEntry));
+            }
+
+            const sampling::SamplingParams& sp = rt.sampler.sampling_params();
+            max_top_lp = std::max(max_top_lp, sp.top_logprobs);
+            row_params[r] = sampling::DeviceSamplingRowParams{
+                .temperature = sp.temperature,
+                .top_k = sp.top_k,
+                .top_p = sp.top_p,
+                .min_p = sp.min_p,
+                .seed = sp.seed,
+                .step_idx = rt.sampling_step_idx,
+                .top_logprobs = sp.top_logprobs,
+                .forced_token_id = forced.value_or(-1),
+                .bias_slice = {.offset = static_cast<int32_t>(bias_cursor),
+                               .count = static_cast<int32_t>(biases.size())},
+                .d_bitmask = nullptr,
+            };
+            bias_cursor += biases.size();
+
+            pack_slot_block_tables(slot_idx, slot.kv_state);
+        }
+
+        // Zero-write dummy row invariant: pos = -1, seq = -1, kv_len = 0, tok = -1.
+        for (int r = live_rows; r < bucket_rows; ++r) {
+            tok_ids[r] = -1;
+            positions[r] = -1;
+            kv_lens[r] = 0;
+            row_to_seq[r] = -1;
+            row_params[r] = sampling::DeviceSamplingRowParams{};
+        }
+
+        if (const warp_status_t st = upload_stage_async(stage_layout_.total_bytes); st != WARP_OK) {
+            return st;
+        }
+        sync_on_exit.arm();
+
+        if (launch_graph) {
+            const cudaGraphExec_t exec = captured_graphs_.at(bucket_rows);
+            if (const cudaError_t err = cudaGraphLaunch(exec, stream_); err != cudaSuccess) {
+                return cuda_to_warp(err);
+            }
+            const PdlScope pdl_scope;
+            if (const warp_status_t st = launch_sampling_tail(live_rows, max_top_lp, stream_);
+                st != WARP_OK) {
                 return st;
             }
         } else {
-            launch_graph = false;
-        }
-    }
-
-    std::byte* base = host_stage_ptr();
-    auto* tok_ids = reinterpret_cast<int32_t*>(base + stage_layout_.token_ids_off);
-    auto* positions = reinterpret_cast<int32_t*>(base + stage_layout_.positions_off);
-    auto* kv_lens = reinterpret_cast<int32_t*>(base + stage_layout_.kv_lens_off);
-    auto* row_to_seq = reinterpret_cast<int32_t*>(base + stage_layout_.row_to_seq_off);
-    auto* row_params =
-        reinterpret_cast<sampling::DeviceSamplingRowParams*>(base + stage_layout_.row_params_off);
-    auto* bias_dst =
-        reinterpret_cast<sampling::LogitBiasEntry*>(base + stage_layout_.bias_entries_off);
-
-    std::vector<bool> was_forced(static_cast<size_t>(live_rows), false);
-    size_t bias_cursor = 0U;
-    uint32_t max_top_lp = 0U;
-
-    for (int r = 0; r < live_rows; ++r) {
-        const auto ru = static_cast<size_t>(r);
-        const size_t slot_idx = plan.slot_indices[ru];
-        const RequestSlot& slot = core_.slot(slot_idx);
-        SlotRuntime& rt = slot_rt_[slot_idx];
-
-        tok_ids[r] = plan.token_ids[ru];
-        positions[r] = plan.positions[ru];
-        kv_lens[r] = plan.kv_lens[ru];
-        row_to_seq[r] = plan.row_to_seq[ru];
-
-        const std::optional<int32_t> forced = rt.sampler.next_forced_token();
-        was_forced[ru] = forced.has_value();
-
-        const std::vector<sampling::LogitBiasEntry> biases = rt.sampler.effective_logit_bias();
-        if (bias_cursor + biases.size() > max_bias_entries_) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (!biases.empty()) {
-            std::memcpy(bias_dst + bias_cursor, biases.data(),
-                        biases.size() * sizeof(sampling::LogitBiasEntry));
+            if (const warp_status_t st =
+                    backend_->prepare_for_capture(live_rows, plan.max_kv_len, stream_);
+                st != WARP_OK) {
+                return st;
+            }
+            const DecodeRunArgs eager_args{
+                .d_token_ids =
+                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.token_ids_off),
+                .d_positions =
+                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.positions_off),
+                .d_kv_lens =
+                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.kv_lens_off),
+                .d_row_to_seq =
+                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.row_to_seq_off),
+                .d_swa_block_tables =
+                    reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.swa_tables_off),
+                .d_global_block_tables = reinterpret_cast<const uint32_t*>(
+                    d_stage_base_ + stage_layout_.global_tables_off),
+                .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
+                .max_global_blocks_per_seq = max_global_blocks_per_seq_,
+                .swa_layer_stride_entries = swa_layer_stride_entries_,
+                .global_layer_stride_entries = global_layer_stride_entries_,
+                .total_rows = live_rows,
+                .max_kv_len = plan.max_kv_len,
+                .trace_hooks = trace_hooks_,
+            };
+            const PdlScope pdl_scope;
+            if (const warp_status_t st = backend_->forward_decode_batch(
+                    eager_args, backend_->d_decode_logits_buffer(), stream_);
+                st != WARP_OK) {
+                return st;
+            }
+            if (const warp_status_t st = launch_sampling_tail(live_rows, max_top_lp, stream_);
+                st != WARP_OK) {
+                return st;
+            }
         }
 
-        const sampling::SamplingParams& sp = rt.sampler.sampling_params();
-        max_top_lp = std::max(max_top_lp, sp.top_logprobs);
-        row_params[r] = sampling::DeviceSamplingRowParams{
-            .temperature = sp.temperature,
-            .top_k = sp.top_k,
-            .top_p = sp.top_p,
-            .min_p = sp.min_p,
-            .seed = sp.seed,
-            .step_idx = rt.sampling_step_idx,
-            .top_logprobs = sp.top_logprobs,
-            .forced_token_id = forced.value_or(-1),
-            .bias_slice = {.offset = static_cast<int32_t>(bias_cursor),
-                           .count = static_cast<int32_t>(biases.size())},
-            .d_bitmask = nullptr,
-        };
-        bias_cursor += biases.size();
-
-        pack_slot_block_tables(slot_idx, slot.kv_state);
-    }
-
-    // Zero-write dummy row invariant: pos = -1, seq = -1, kv_len = 0, tok = -1.
-    for (int r = live_rows; r < bucket_rows; ++r) {
-        tok_ids[r] = -1;
-        positions[r] = -1;
-        kv_lens[r] = 0;
-        row_to_seq[r] = -1;
-        row_params[r] = sampling::DeviceSamplingRowParams{};
-    }
-
-    if (const warp_status_t st = upload_stage_async(stage_layout_.total_bytes); st != WARP_OK) {
-        return st;
-    }
-
-    if (launch_graph) {
-        const cudaGraphExec_t exec = captured_graphs_.at(bucket_rows);
-        if (const cudaError_t err = cudaGraphLaunch(exec, stream_); err != cudaSuccess) {
+        sampling::SamplingTokenResult* const host_res = host_results_ptr();
+        if (const cudaError_t err = cudaMemcpyAsync(host_res, d_sampling_results_,
+                                                    static_cast<size_t>(live_rows) *
+                                                        sizeof(sampling::SamplingTokenResult),
+                                                    cudaMemcpyDeviceToHost, stream_);
+            err != cudaSuccess) {
             return cuda_to_warp(err);
         }
-        const PdlScope pdl_scope;
-        if (const warp_status_t st = launch_sampling_tail(live_rows, max_top_lp, stream_);
-            st != WARP_OK) {
-            return st;
-        }
-    } else {
-        if (const warp_status_t st =
-                backend_->prepare_for_capture(live_rows, plan.max_kv_len, stream_);
-            st != WARP_OK) {
-            return st;
-        }
-        const DecodeRunArgs eager_args{
-            .d_token_ids =
-                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.token_ids_off),
-            .d_positions =
-                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.positions_off),
-            .d_kv_lens =
-                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.kv_lens_off),
-            .d_row_to_seq =
-                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.row_to_seq_off),
-            .d_swa_block_tables =
-                reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.swa_tables_off),
-            .d_global_block_tables =
-                reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.global_tables_off),
-            .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
-            .max_global_blocks_per_seq = max_global_blocks_per_seq_,
-            .swa_layer_stride_entries = swa_layer_stride_entries_,
-            .global_layer_stride_entries = global_layer_stride_entries_,
-            .total_rows = live_rows,
-            .max_kv_len = plan.max_kv_len,
-            .trace_hooks = trace_hooks_,
-        };
-        const PdlScope pdl_scope;
-        if (const warp_status_t st = backend_->forward_decode_batch(
-                eager_args, backend_->d_decode_logits_buffer(), stream_);
-            st != WARP_OK) {
-            return st;
-        }
-        if (const warp_status_t st = launch_sampling_tail(live_rows, max_top_lp, stream_);
-            st != WARP_OK) {
-            return st;
-        }
-    }
 
-    sampling::SamplingTokenResult* const host_res = host_results_ptr();
-    if (const cudaError_t err =
-            cudaMemcpyAsync(host_res, d_sampling_results_,
-                            static_cast<size_t>(live_rows) * sizeof(sampling::SamplingTokenResult),
-                            cudaMemcpyDeviceToHost, stream_);
-        err != cudaSuccess) {
-        return cuda_to_warp(err);
-    }
-
-    if (const cudaError_t err = cudaStreamSynchronize(stream_); err != cudaSuccess) {
-        return cuda_to_warp(err);
+        const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+        sync_on_exit.disarm();
+        if (sync_err != cudaSuccess) {
+            return cuda_to_warp(sync_err);
+        }
+        std::memcpy(sampled_results.data(), host_res,
+                    static_cast<size_t>(live_rows) * sizeof(sampling::SamplingTokenResult));
     }
 
     std::vector<int32_t> sampled_tokens(static_cast<size_t>(live_rows));
@@ -815,7 +867,8 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
         const RequestSlot& slot = core_.slot(slot_idx);
         SlotRuntime& rt = slot_rt_[slot_idx];
 
-        StepEvent ev = rt.sampler.consume_gpu_result(slot.request_id, host_res[r], was_forced[ru]);
+        StepEvent ev =
+            rt.sampler.consume_gpu_result(slot.request_id, sampled_results[ru], was_forced[ru]);
         ++rt.sampling_step_idx;
         if ((slot.kv_len + 1) >= config_.max_context_tokens) {
             ev.is_finished = true;
@@ -836,11 +889,16 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
 
     for (int r = 0; r < live_rows; ++r) {
         const auto ru = static_cast<size_t>(r);
-        if (finished_flags[ru]) {
-            clear_slot_runtime(plan.slot_indices[ru]);
+        const size_t slot_idx = plan.slot_indices[ru];
+        if (finished_flags[ru] || core_.slot(slot_idx).phase == SlotPhase::Free ||
+            core_.slot(slot_idx).request_id != events[ru].request_id) {
+            events[ru].is_finished = true;
+            clear_slot_runtime(slot_idx);
         }
-        if (on_event) {
-            on_event(events[ru]);
+    }
+    if (on_event) {
+        for (int r = 0; r < live_rows; ++r) {
+            on_event(events[static_cast<size_t>(r)]);
         }
     }
     return WARP_OK;
@@ -894,6 +952,7 @@ warp_status_t SchedulerPipeA::answer_now(uint64_t request_id) {
 
 warp_status_t SchedulerPipeA::clear_cache() {
     core_.clear_cache();
+    (void)backend_->reservoir().trim_free_pool(0U);
     return WARP_OK;
 }
 
@@ -919,7 +978,10 @@ warp_status_t SchedulerPipeA::score_forced(const ForcedScoreRequest& req, Forced
 
     const int total_tokens = static_cast<int>(req.token_ids.size());
     const bool use_cache = req.use_prefix_cache && config_.enable_prefix_cache;
-    const int hit_tokens = use_cache ? prefix_cache_.lookup_and_pin(req.token_ids, seq_kv) : 0;
+    // Lookup on first N-1 tokens so hit_tokens <= N-2 (aligned down), guaranteeing >= 1 target.
+    const std::span<const int32_t> lookup_tokens =
+        std::span<const int32_t>(req.token_ids).first(req.token_ids.size() - 1U);
+    const int hit_tokens = use_cache ? prefix_cache_.lookup_and_pin(lookup_tokens, seq_kv) : 0;
     out.prefix_hit_tokens = static_cast<uint64_t>(hit_tokens);
 
     const int rem_tokens = total_tokens - hit_tokens;
@@ -956,104 +1018,114 @@ warp_status_t SchedulerPipeA::score_forced(const ForcedScoreRequest& req, Forced
                 st != WARP_OK) {
                 return st;
             }
-            const auto exec_guard = backend_->quiescer().acquire_execution_guard();
-            tok_ids[0] = req.token_ids[static_cast<size_t>(pos)];
-            positions[0] = pos;
-            kv_lens[0] = pos + 1;
-            row_to_seq[0] = 0;
-            pack_slot_block_tables(0U, seq_kv);
-
-            if (const cudaError_t err =
-                    cudaMemcpyAsync(d_stage_base_, base, stage_layout_.total_bytes,
-                                    cudaMemcpyHostToDevice, stream_);
-                err != cudaSuccess) {
-                return cuda_to_warp(err);
-            }
-
-            const DecodeRunArgs args{
-                .d_token_ids =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.token_ids_off),
-                .d_positions =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.positions_off),
-                .d_kv_lens =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.kv_lens_off),
-                .d_row_to_seq =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.row_to_seq_off),
-                .d_swa_block_tables =
-                    reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.swa_tables_off),
-                .d_global_block_tables = reinterpret_cast<const uint32_t*>(
-                    d_stage_base_ + stage_layout_.global_tables_off),
-                .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
-                .max_global_blocks_per_seq = max_global_blocks_per_seq_,
-                .swa_layer_stride_entries = swa_layer_stride_entries_,
-                .global_layer_stride_entries = global_layer_stride_entries_,
-                .total_rows = 1,
-                .max_kv_len = pos + 1,
-                .trace_hooks = trace_hooks_,
-            };
-
-            {
-                const PdlScope pdl_scope;
-                if (const warp_status_t st =
-                        backend_->forward_decode_batch(args, d_logits, stream_);
-                    st != WARP_OK) {
-                    return st;
-                }
-            }
-
             const bool has_target = (pos < (total_tokens - 1));
-            if (has_target) {
-                const int32_t target = req.token_ids[static_cast<size_t>(pos + 1)];
+            {
+                const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+                StreamSyncOnExit sync_on_exit(stream_);
+
+                tok_ids[0] = req.token_ids[static_cast<size_t>(pos)];
+                positions[0] = pos;
+                kv_lens[0] = pos + 1;
+                row_to_seq[0] = 0;
+                pack_slot_block_tables(0U, seq_kv);
+
                 if (const cudaError_t err =
-                        cudaMemcpyAsync(d_forced_targets_, &target, sizeof(int32_t),
+                        cudaMemcpyAsync(d_stage_base_, base, stage_layout_.total_bytes,
                                         cudaMemcpyHostToDevice, stream_);
                     err != cudaSuccess) {
                     return cuda_to_warp(err);
                 }
-                if (const warp_status_t st = sampling::forced_target_logprobs_f32(
-                        d_logits, d_forced_targets_, d_forced_outputs_, d_sampling_scratch_,
-                        d_sampling_scratch_bytes_, 1, vocab_size, softcap, stream_);
-                    st != WARP_OK) {
-                    return st;
-                }
-                if (const cudaError_t err = cudaMemcpyAsync(
-                        host_forced_out.data(), d_forced_outputs_,
-                        sizeof(sampling::ForcedScoreRowOutput), cudaMemcpyDeviceToHost, stream_);
-                    err != cudaSuccess) {
-                    return cuda_to_warp(err);
-                }
-            }
+                sync_on_exit.arm();
 
-            if (need_post_softcap_logits) {
-                if (softcap > 0.0F) {
+                const DecodeRunArgs args{
+                    .d_token_ids = reinterpret_cast<const int32_t*>(d_stage_base_ +
+                                                                    stage_layout_.token_ids_off),
+                    .d_positions = reinterpret_cast<const int32_t*>(d_stage_base_ +
+                                                                    stage_layout_.positions_off),
+                    .d_kv_lens =
+                        reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.kv_lens_off),
+                    .d_row_to_seq = reinterpret_cast<const int32_t*>(d_stage_base_ +
+                                                                     stage_layout_.row_to_seq_off),
+                    .d_swa_block_tables = reinterpret_cast<const uint32_t*>(
+                        d_stage_base_ + stage_layout_.swa_tables_off),
+                    .d_global_block_tables = reinterpret_cast<const uint32_t*>(
+                        d_stage_base_ + stage_layout_.global_tables_off),
+                    .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
+                    .max_global_blocks_per_seq = max_global_blocks_per_seq_,
+                    .swa_layer_stride_entries = swa_layer_stride_entries_,
+                    .global_layer_stride_entries = global_layer_stride_entries_,
+                    .total_rows = 1,
+                    .max_kv_len = pos + 1,
+                    .trace_hooks = trace_hooks_,
+                };
+
+                {
+                    const PdlScope pdl_scope;
                     if (const warp_status_t st =
-                            kernels::logit_softcap_f32(d_logits, vocab_size, softcap, stream_);
+                            backend_->forward_decode_batch(args, d_logits, stream_);
                         st != WARP_OK) {
                         return st;
                     }
                 }
-                if (has_logit_hook) {
-                    if (const cudaError_t err = cudaStreamSynchronize(stream_);
+
+                if (has_target) {
+                    const int32_t target = req.token_ids[static_cast<size_t>(pos + 1)];
+                    if (const cudaError_t err =
+                            cudaMemcpyAsync(d_forced_targets_, &target, sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, stream_);
                         err != cudaSuccess) {
                         return cuda_to_warp(err);
                     }
-                    trace_hooks_->on_lm_head_logits(d_logits, 1LL);
-                }
-                if (req.capture_full_logits) {
-                    const size_t dst_off =
-                        static_cast<size_t>(pos - hit_tokens) * static_cast<size_t>(vocab_size);
+                    if (const warp_status_t st = sampling::forced_target_logprobs_f32(
+                            d_logits, d_forced_targets_, d_forced_outputs_, d_sampling_scratch_,
+                            d_sampling_scratch_bytes_, 1, vocab_size, softcap, stream_);
+                        st != WARP_OK) {
+                        return st;
+                    }
                     if (const cudaError_t err =
-                            cudaMemcpyAsync(out.full_logits.data() + dst_off, d_logits,
-                                            static_cast<size_t>(vocab_size) * sizeof(float),
+                            cudaMemcpyAsync(host_forced_out.data(), d_forced_outputs_,
+                                            sizeof(sampling::ForcedScoreRowOutput),
                                             cudaMemcpyDeviceToHost, stream_);
                         err != cudaSuccess) {
                         return cuda_to_warp(err);
                     }
                 }
-            }
 
-            if (const cudaError_t err = cudaStreamSynchronize(stream_); err != cudaSuccess) {
-                return cuda_to_warp(err);
+                if (need_post_softcap_logits) {
+                    if (softcap > 0.0F) {
+                        if (const warp_status_t st =
+                                kernels::logit_softcap_f32(d_logits, vocab_size, softcap, stream_);
+                            st != WARP_OK) {
+                            return st;
+                        }
+                    }
+                    if (has_logit_hook) {
+                        const cudaError_t hook_err = cudaStreamSynchronize(stream_);
+                        sync_on_exit.disarm();
+                        if (hook_err != cudaSuccess) {
+                            return cuda_to_warp(hook_err);
+                        }
+                        trace_hooks_->on_lm_head_logits(d_logits, 1LL);
+                    }
+                    if (req.capture_full_logits) {
+                        const size_t dst_off =
+                            static_cast<size_t>(pos - hit_tokens) * static_cast<size_t>(vocab_size);
+                        if (const cudaError_t err =
+                                cudaMemcpyAsync(out.full_logits.data() + dst_off, d_logits,
+                                                static_cast<size_t>(vocab_size) * sizeof(float),
+                                                cudaMemcpyDeviceToHost, stream_);
+                            err != cudaSuccess) {
+                            return cuda_to_warp(err);
+                        }
+                        sync_on_exit.arm();
+                    }
+                }
+
+                const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+                sync_on_exit.disarm();
+                if (sync_err != cudaSuccess) {
+                    return cuda_to_warp(sync_err);
+                }
             }
             if (has_target) {
                 const double lp = static_cast<double>(host_forced_out[0].target_logprob);
@@ -1088,134 +1160,153 @@ warp_status_t SchedulerPipeA::score_forced(const ForcedScoreRequest& req, Forced
                 st != WARP_OK) {
                 return st;
             }
-            const auto exec_guard = backend_->quiescer().acquire_execution_guard();
-            for (int i = 0; i < chunk_len; ++i) {
-                tok_ids[i] = req.token_ids[static_cast<size_t>(q_offset + i)];
-                positions[i] = q_offset + i;
-                row_to_seq[i] = 0;
-            }
-            pack_slot_block_tables(0U, seq_kv);
+            {
+                const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+                StreamSyncOnExit sync_on_exit(stream_);
 
-            if (const cudaError_t err =
-                    cudaMemcpyAsync(d_stage_base_, base, stage_layout_.total_bytes,
-                                    cudaMemcpyHostToDevice, stream_);
-                err != cudaSuccess) {
-                return cuda_to_warp(err);
-            }
-
-            const PrefillRunArgs args{
-                .d_token_ids =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.token_ids_off),
-                .d_positions =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.positions_off),
-                .d_row_to_seq =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.row_to_seq_off),
-                .d_swa_block_tables =
-                    reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.swa_tables_off),
-                .d_global_block_tables = reinterpret_cast<const uint32_t*>(
-                    d_stage_base_ + stage_layout_.global_tables_off),
-                .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
-                .max_global_blocks_per_seq = max_global_blocks_per_seq_,
-                .swa_layer_stride_entries = swa_layer_stride_entries_,
-                .global_layer_stride_entries = global_layer_stride_entries_,
-                .seq_id = 0,
-                .q_offset = q_offset,
-                .chunk_len = chunk_len,
-                .kv_len_after = kv_len_after,
-                .d_residual_out_optional = nullptr,
-                .trace_hooks = trace_hooks_,
-            };
-
-            void* const norm_buf = backend_->d_prefill_norm_buffer();
-            if (const warp_status_t st = backend_->forward_prefill_chunk(
-                    args, norm_buf, /*compute_all_norm_rows=*/true, stream_);
-                st != WARP_OK) {
-                return st;
-            }
-
-            const auto* norm_u16 = static_cast<const uint16_t*>(norm_buf);
-            for (const MicroBatchRange& mb : chunk.lm_head_micro_batches) {
-                const int global_start = hit_tokens + mb.global_offset;
-                const int scored_in_mb =
-                    std::max(0, std::min(mb.count, (total_tokens - 1) - global_start));
-                const int lm_rows = need_post_softcap_logits ? mb.count : scored_in_mb;
-                if (lm_rows <= 0) {
-                    continue;
+                for (int i = 0; i < chunk_len; ++i) {
+                    tok_ids[i] = req.token_ids[static_cast<size_t>(q_offset + i)];
+                    positions[i] = q_offset + i;
+                    row_to_seq[i] = 0;
                 }
+                pack_slot_block_tables(0U, seq_kv);
 
-                const uint16_t* row_ptr = norm_u16 + (static_cast<size_t>(mb.local_offset) *
-                                                      static_cast<size_t>(hidden_size));
-                if (const warp_status_t st =
-                        backend_->forward_lm_head_rows(row_ptr, lm_rows, d_logits, stream_);
+                if (const cudaError_t err =
+                        cudaMemcpyAsync(d_stage_base_, base, stage_layout_.total_bytes,
+                                        cudaMemcpyHostToDevice, stream_);
+                    err != cudaSuccess) {
+                    return cuda_to_warp(err);
+                }
+                sync_on_exit.arm();
+
+                const PrefillRunArgs args{
+                    .d_token_ids = reinterpret_cast<const int32_t*>(d_stage_base_ +
+                                                                    stage_layout_.token_ids_off),
+                    .d_positions = reinterpret_cast<const int32_t*>(d_stage_base_ +
+                                                                    stage_layout_.positions_off),
+                    .d_row_to_seq = reinterpret_cast<const int32_t*>(d_stage_base_ +
+                                                                     stage_layout_.row_to_seq_off),
+                    .d_swa_block_tables = reinterpret_cast<const uint32_t*>(
+                        d_stage_base_ + stage_layout_.swa_tables_off),
+                    .d_global_block_tables = reinterpret_cast<const uint32_t*>(
+                        d_stage_base_ + stage_layout_.global_tables_off),
+                    .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
+                    .max_global_blocks_per_seq = max_global_blocks_per_seq_,
+                    .swa_layer_stride_entries = swa_layer_stride_entries_,
+                    .global_layer_stride_entries = global_layer_stride_entries_,
+                    .seq_id = 0,
+                    .q_offset = q_offset,
+                    .chunk_len = chunk_len,
+                    .kv_len_after = kv_len_after,
+                    .d_residual_out_optional = nullptr,
+                    .trace_hooks = trace_hooks_,
+                };
+
+                void* const norm_buf = backend_->d_prefill_norm_buffer();
+                if (const warp_status_t st = backend_->forward_prefill_chunk(
+                        args, norm_buf, /*compute_all_norm_rows=*/true, stream_);
                     st != WARP_OK) {
                     return st;
                 }
 
-                if (scored_in_mb > 0) {
-                    const int32_t* targets_src =
-                        req.token_ids.data() + static_cast<size_t>(global_start + 1);
-                    if (const cudaError_t err =
-                            cudaMemcpyAsync(d_forced_targets_, targets_src,
-                                            static_cast<size_t>(scored_in_mb) * sizeof(int32_t),
-                                            cudaMemcpyHostToDevice, stream_);
-                        err != cudaSuccess) {
-                        return cuda_to_warp(err);
+                const auto* norm_u16 = static_cast<const uint16_t*>(norm_buf);
+                for (const MicroBatchRange& mb : chunk.lm_head_micro_batches) {
+                    const int global_start = hit_tokens + mb.global_offset;
+                    const int scored_in_mb =
+                        std::max(0, std::min(mb.count, (total_tokens - 1) - global_start));
+                    const int lm_rows = need_post_softcap_logits ? mb.count : scored_in_mb;
+                    if (lm_rows <= 0) {
+                        continue;
                     }
-                    if (const warp_status_t st = sampling::forced_target_logprobs_f32(
-                            d_logits, d_forced_targets_, d_forced_outputs_, d_sampling_scratch_,
-                            d_sampling_scratch_bytes_, scored_in_mb, vocab_size, softcap, stream_);
+
+                    const uint16_t* row_ptr = norm_u16 + (static_cast<size_t>(mb.local_offset) *
+                                                          static_cast<size_t>(hidden_size));
+                    if (const warp_status_t st =
+                            backend_->forward_lm_head_rows(row_ptr, lm_rows, d_logits, stream_);
                         st != WARP_OK) {
                         return st;
                     }
-                    if (const cudaError_t err =
-                            cudaMemcpyAsync(host_forced_out.data(), d_forced_outputs_,
-                                            static_cast<size_t>(scored_in_mb) *
-                                                sizeof(sampling::ForcedScoreRowOutput),
-                                            cudaMemcpyDeviceToHost, stream_);
-                        err != cudaSuccess) {
-                        return cuda_to_warp(err);
-                    }
-                }
+                    sync_on_exit.arm();
 
-                if (need_post_softcap_logits) {
-                    const int64_t total_elems =
-                        static_cast<int64_t>(lm_rows) * static_cast<int64_t>(vocab_size);
-                    if (softcap > 0.0F) {
-                        if (const warp_status_t st =
-                                kernels::logit_softcap_f32(d_logits, total_elems, softcap, stream_);
-                            st != WARP_OK) {
-                            return st;
-                        }
-                    }
-                    if (has_logit_hook) {
-                        if (const cudaError_t err = cudaStreamSynchronize(stream_);
+                    if (scored_in_mb > 0) {
+                        const int32_t* targets_src =
+                            req.token_ids.data() + static_cast<size_t>(global_start + 1);
+                        if (const cudaError_t err =
+                                cudaMemcpyAsync(d_forced_targets_, targets_src,
+                                                static_cast<size_t>(scored_in_mb) * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, stream_);
                             err != cudaSuccess) {
                             return cuda_to_warp(err);
                         }
-                        trace_hooks_->on_lm_head_logits(d_logits, lm_rows);
-                    }
-                    if (req.capture_full_logits) {
-                        const size_t dst_off = static_cast<size_t>(global_start - hit_tokens) *
-                                               static_cast<size_t>(vocab_size);
+                        if (const warp_status_t st = sampling::forced_target_logprobs_f32(
+                                d_logits, d_forced_targets_, d_forced_outputs_, d_sampling_scratch_,
+                                d_sampling_scratch_bytes_, scored_in_mb, vocab_size, softcap,
+                                stream_);
+                            st != WARP_OK) {
+                            return st;
+                        }
                         if (const cudaError_t err =
-                                cudaMemcpyAsync(out.full_logits.data() + dst_off, d_logits,
-                                                static_cast<size_t>(total_elems) * sizeof(float),
+                                cudaMemcpyAsync(host_forced_out.data(), d_forced_outputs_,
+                                                static_cast<size_t>(scored_in_mb) *
+                                                    sizeof(sampling::ForcedScoreRowOutput),
                                                 cudaMemcpyDeviceToHost, stream_);
                             err != cudaSuccess) {
                             return cuda_to_warp(err);
                         }
                     }
+
+                    if (need_post_softcap_logits) {
+                        const int64_t total_elems =
+                            static_cast<int64_t>(lm_rows) * static_cast<int64_t>(vocab_size);
+                        if (softcap > 0.0F) {
+                            if (const warp_status_t st = kernels::logit_softcap_f32(
+                                    d_logits, total_elems, softcap, stream_);
+                                st != WARP_OK) {
+                                return st;
+                            }
+                        }
+                        if (has_logit_hook) {
+                            const cudaError_t hook_err = cudaStreamSynchronize(stream_);
+                            sync_on_exit.disarm();
+                            if (hook_err != cudaSuccess) {
+                                return cuda_to_warp(hook_err);
+                            }
+                            trace_hooks_->on_lm_head_logits(d_logits, lm_rows);
+                        }
+                        if (req.capture_full_logits) {
+                            const size_t dst_off = static_cast<size_t>(global_start - hit_tokens) *
+                                                   static_cast<size_t>(vocab_size);
+                            if (const cudaError_t err = cudaMemcpyAsync(
+                                    out.full_logits.data() + dst_off, d_logits,
+                                    static_cast<size_t>(total_elems) * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream_);
+                                err != cudaSuccess) {
+                                return cuda_to_warp(err);
+                            }
+                            sync_on_exit.arm();
+                        }
+                    }
+
+                    const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+                    sync_on_exit.disarm();
+                    if (sync_err != cudaSuccess) {
+                        return cuda_to_warp(sync_err);
+                    }
+                    for (int r = 0; r < scored_in_mb; ++r) {
+                        const double lp = static_cast<double>(
+                            host_forced_out[static_cast<size_t>(r)].target_logprob);
+                        out.target_logprobs.push_back(lp);
+                        out.argmax_ids.push_back(host_forced_out[static_cast<size_t>(r)].argmax_id);
+                        sum_logprob += lp;
+                    }
                 }
 
-                if (const cudaError_t err = cudaStreamSynchronize(stream_); err != cudaSuccess) {
-                    return cuda_to_warp(err);
-                }
-                for (int r = 0; r < scored_in_mb; ++r) {
-                    const double lp =
-                        static_cast<double>(host_forced_out[static_cast<size_t>(r)].target_logprob);
-                    out.target_logprobs.push_back(lp);
-                    out.argmax_ids.push_back(host_forced_out[static_cast<size_t>(r)].argmax_id);
-                    sum_logprob += lp;
+                if (sync_on_exit.is_armed()) {
+                    const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+                    sync_on_exit.disarm();
+                    if (sync_err != cudaSuccess) {
+                        return cuda_to_warp(sync_err);
+                    }
                 }
             }
 

@@ -90,7 +90,7 @@ struct VocabTokenFlags {
     uint8_t ends_sentence_or_newline = 0U;
     uint8_t utf8_incomplete_tail = 0U;
     uint8_t is_utf8_continuation_start = 0U;
-    uint8_t reserved = 0U;
+    uint8_t is_all_utf8_continuation = 0U;
 };
 static_assert(sizeof(VocabTokenFlags) == 8U);
 

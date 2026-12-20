@@ -700,7 +700,7 @@ execute_scoring_passes(const EvalCliOptions& opts, const std::vector<int32_t>& t
 
     const bool use_prefix_cache = opts.effective_prefix_cache();
     for (int pass = 0; pass < opts.repeat; ++pass) {
-        if (pass > 0 && !use_prefix_cache) {
+        if (pass > 0) {
             if (const warp_status_t st = engine.clear_cache(); st != WARP_OK) {
                 summary.error =
                     std::format("engine.clear_cache failed with status {}", static_cast<int>(st));
@@ -796,9 +796,8 @@ execute_scoring_passes(const EvalCliOptions& opts, const std::vector<int32_t>& t
     const std::vector<int32_t>& prompt = *tok_res.value;
     summary.prompt_token_count = prompt.size();
 
-    const bool use_prefix_cache = opts.effective_prefix_cache();
     for (int pass = 0; pass < opts.repeat; ++pass) {
-        if (pass > 0 && !use_prefix_cache) {
+        if (pass > 0) {
             if (const warp_status_t st = engine.clear_cache(); st != WARP_OK) {
                 summary.error =
                     std::format("engine.clear_cache failed with status {}", static_cast<int>(st));
@@ -916,9 +915,25 @@ execute_scoring_passes(const EvalCliOptions& opts, const std::vector<int32_t>& t
     summary.prompt_token_count = tok_res.value->size();
     summary.ref_ppl = ref_ppl;
 
+    if (ref_ppl.has_value() && !opts.prefix_cache_override.value_or(false)) {
+        if (const warp_status_t st = engine.clear_cache(); st != WARP_OK) {
+            summary.error =
+                std::format("engine.clear_cache failed with status {}", static_cast<int>(st));
+            populate_telemetry(summary, engine);
+            return summary;
+        }
+    }
+
     warp::scheduler::ForcedScoreResult first_res{};
     if (!execute_scoring_passes(opts, *tok_res.value, /*capture_full_logits=*/false, engine,
                                 summary, first_res)) {
+        populate_telemetry(summary, engine);
+        return summary;
+    }
+
+    if (ref_ppl.has_value() && first_res.prefix_hit_tokens > 0ULL) {
+        summary.error = "ppl-gate against golden ref_ppl requires full-sequence cold scoring "
+                        "(prefix cache hit)";
         populate_telemetry(summary, engine);
         return summary;
     }
@@ -1487,7 +1502,7 @@ std::string eval_summary_to_json(const EvalRunSummary& summary) {
         {"vram_weights_bytes", summary.metrics.vram_weights_bytes},
         {"vram_kv_bytes", summary.metrics.vram_kv_bytes},
     };
-    return root.dump(2);
+    return root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 std::string eval_summary_to_text(const EvalRunSummary& summary) {

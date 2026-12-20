@@ -78,16 +78,16 @@ inline constexpr std::string_view kMetaspace = "\xE2\x96\x81";
 }
 
 [[nodiscard]] uint8_t utf8_expected_len(uint8_t lead) noexcept {
-    if ((lead & 0x80U) == 0U) {
+    if (lead < 0x80U) {
         return 1U;
     }
-    if ((lead & 0xE0U) == 0xC0U) {
+    if (lead >= 0xC2U && lead <= 0xDFU) {
         return 2U;
     }
-    if ((lead & 0xF0U) == 0xE0U) {
+    if (lead >= 0xE0U && lead <= 0xEFU) {
         return 3U;
     }
-    if ((lead & 0xF8U) == 0xF0U) {
+    if (lead >= 0xF0U && lead <= 0xF4U) {
         return 4U;
     }
     return 0U;
@@ -137,7 +137,7 @@ inline constexpr std::string_view kMetaspace = "\xE2\x96\x81";
         flags.is_all_backticks = 1U;
         flags.leading_backticks = clamp_u8(lead);
         flags.trailing_backticks = clamp_u8(lead);
-        flags.fence_count = clamp_u8(lead / 3U);
+        flags.fence_count = (lead >= 3U) ? 1U : 0U;
     } else {
         size_t trail = 0U;
         while (trail < decoded.size() && decoded[decoded.size() - 1U - trail] == '`') {
@@ -150,11 +150,15 @@ inline constexpr std::string_view kMetaspace = "\xE2\x96\x81";
             if (decoded[i] == '`') {
                 ++run;
             } else {
-                mid_fences += run / 3U;
+                if (run >= 3U) {
+                    ++mid_fences;
+                }
                 run = 0U;
             }
         }
-        mid_fences += run / 3U;
+        if (run >= 3U) {
+            ++mid_fences;
+        }
         flags.leading_backticks = clamp_u8(lead);
         flags.trailing_backticks = clamp_u8(trail);
         flags.fence_count = clamp_u8(mid_fences);
@@ -167,6 +171,7 @@ inline constexpr std::string_view kMetaspace = "\xE2\x96\x81";
         ++lead_cont;
     }
     flags.is_utf8_continuation_start = clamp_u8(lead_cont);
+    flags.is_all_utf8_continuation = (lead_cont == decoded.size()) ? 1U : 0U;
     flags.utf8_incomplete_tail = missing_utf8_tail_bytes(decoded);
     return flags;
 }
@@ -293,12 +298,27 @@ Result<WarpVocabTable> WarpVocabTable::parse_tokenizer_json(std::string_view jso
     WarpVocabTable table;
     table.pieces_.resize(count);
     table.flags_.resize(count);
+    std::vector<uint8_t> seen(count, 0U);
 
     for (ParsedVocabEntry& entry : vocab_entries) {
-        table.pieces_[static_cast<size_t>(entry.id)] = std::move(entry.piece);
+        const auto idx = static_cast<size_t>(entry.id);
+        if (seen[idx] != 0U) {
+            return Result<WarpVocabTable>::failure("duplicate token id in tokenizer 'model.vocab'");
+        }
+        seen[idx] = 1U;
+        table.pieces_[idx] = std::move(entry.piece);
     }
     for (ParsedVocabEntry& entry : added_entries) {
-        table.pieces_[static_cast<size_t>(entry.id)] = std::move(entry.piece);
+        const auto idx = static_cast<size_t>(entry.id);
+        if (seen[idx] != 0U) {
+            if (table.pieces_[idx] != entry.piece) {
+                return Result<WarpVocabTable>::failure(
+                    "conflicting token piece for id in tokenizer 'added_tokens'");
+            }
+            continue;
+        }
+        seen[idx] = 1U;
+        table.pieces_[idx] = std::move(entry.piece);
     }
 
     table.piece_to_id_.reserve(count);

@@ -58,6 +58,10 @@ def test_shared_file_with_models_include_fails(tmp_path: Path) -> None:
         ("src/sampling/dialect.hpp", 'constexpr const char* kTag = "<|channel>";\n', "<|channel>"),
         ("src/kernels/elem.cu", "// Qwen3_5 tuning note\n", "Qwen3_5"),
         ("include/warp.h", "/* <think> marker */\n", "<think>"),
+        ("src/eval/eval_core.cpp", 'constexpr const char* kTag = "<|tool_call>";\n', "<|tool_call>"),
+        ("src/eval/eval_core.cpp", 'constexpr const char* kTag = "<tool_call|>";\n', "<tool_call|>"),
+        ("src/golden/golden.cpp", 'constexpr const char* kTag = "<tool_response|>";\n', "<tool_response|>"),
+        ("src/internal/helper.hpp", 'constexpr const char* kTag = "<|think|>";\n', "<|think|>"),
     ],
 )
 def test_shared_file_with_model_name_or_dialect_tag_fails(
@@ -80,6 +84,18 @@ def test_shared_cmake_referencing_warp_model_target_fails(tmp_path: Path) -> Non
     assert res.returncode == 1
     assert "src/scheduler/CMakeLists.txt:1: no-cmake-model-dep:" in res.stderr
     assert "warp_model_gemma4_12b" in res.stderr
+
+
+def test_shared_cmake_referencing_models_path_fails(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/eval/CMakeLists.txt",
+        'target_include_directories(warp_eval_core PRIVATE "${CMAKE_SOURCE_DIR}/src/models/foo")\n',
+    )
+    res = _run_cli(tmp_path)
+    assert res.returncode == 1
+    assert "src/eval/CMakeLists.txt:1: no-cmake-model-dep:" in res.stderr
+    assert "src/models/" in res.stderr
 
 
 def test_model_directory_is_allowed_to_reference_model_names_and_tags(tmp_path: Path) -> None:

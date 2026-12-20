@@ -258,8 +258,9 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
                                                        void* d_final_norm_bf16_out,
                                                        bool compute_all_norm_rows,
                                                        cudaStream_t stream) {
-    if (args.chunk_len <= 0 || args.chunk_len > max_chunk_tokens_ || args.d_token_ids == nullptr ||
-        args.d_positions == nullptr) {
+    if (args.chunk_len <= 0 || args.chunk_len > max_chunk_tokens_ || args.q_offset < 0 ||
+        args.kv_len_after <= 0 || args.kv_len_after > max_context_tokens_ ||
+        args.d_token_ids == nullptr || args.d_positions == nullptr) {
         return WARP_ERR_INVALID_ARG;
     }
 
