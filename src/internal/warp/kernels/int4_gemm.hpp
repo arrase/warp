@@ -1,7 +1,7 @@
 #pragma once
 
 #include "warp.h"
-#include "warp/kernels/gemma4_primitives.hpp"
+#include "warp/kernels/elementwise.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -18,8 +18,9 @@ inline constexpr int64_t kInt4GemmKAlign = 32LL;
 inline constexpr size_t kTmaBaseAlignBytes = 128U;
 inline constexpr size_t kW4A16BaseAlignBytes = 16U;
 inline constexpr size_t kInt4ScratchAlignBytes = 256U;
-// Gate F calibrated crossover on RTX 5060 Ti (sm_120): W4A16 TC=1 wins all 6 Gemma 4 shapes at
-// M <= 16 (-15.7% to -16.9% full-layer latency); W4A8 TMA wins starting at M = 17 (-12.5% to -63%).
+// Gate F calibrated crossover on RTX 5060 Ti (sm_120): W4A16 TC=1 wins across calibrated dense
+// projection shapes at M <= 16 (-15.7% to -16.9% full-layer latency); W4A8 TMA wins starting at
+// M = 17 (-12.5% to -63%).
 inline constexpr int64_t kDefaultInt4MSwitch = 17LL;
 // Full-rate BF16 Blackwell workstation SKUs (e.g. RTX PRO, INT8/BF16 ratio ~2.0x) keep W4A16
 // ahead up to M <= 32; W4A8 TMA wins starting at M = 33.
@@ -84,6 +85,10 @@ calibrate_int4_gemm_from_roofline(int sm_count, double bf16_tflops, double int8_
                                                const uint8_t* w_codes, const uint16_t* w_scales,
                                                __nv_bfloat16* out_bf16, int64_t m, int64_t n,
                                                int64_t k, cudaStream_t stream) noexcept;
+
+// Pre-configures dynamic shared memory attributes (> 48 KiB) for every W4A16 decode kernel
+// instantiation reachable for 1 <= m <= max_m, ensuring CUDA Graph capture safety for M >= 15.
+[[nodiscard]] warp_status_t w4a16_decode_prepare(int64_t max_m) noexcept;
 
 // Decode W4A16 Swap-AB m16n8k16 BF16 MMA window_gemm: Y[m, n] = x[m, k] * dequant(w_int4[n, k])^T.
 // Layout contracts:

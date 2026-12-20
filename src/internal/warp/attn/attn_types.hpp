@@ -25,12 +25,11 @@ enum class KvStorageLayout : uint8_t {
 
 // Empirical A/B Gate A defaults (RTX 5060 Ti sm_120):
 // - SWA (16Q/8KV HD=256 W=1024): UnifiedKV @ 64 KiB (8 tok/blk = 32 KiB K + 32 KiB V).
-// - Global k_eq_v VOnly (HD=512): 64 KiB (64 tok/blk on 12b 1KV; 32 tok/blk on 26b 2KV).
+// - Global k_eq_v VOnly (HD=512): 64 KiB (64 tok/blk with 1 KV head; 32 tok/blk with 2 KV heads).
 inline constexpr KvStorageLayout kDefaultSwaKvLayout = KvStorageLayout::UnifiedKV;
 inline constexpr uint32_t kDefaultSwaSubBlockBytes = kKvSubBlock64KiB;
 inline constexpr KvStorageLayout kDefaultGlobalKvLayout = KvStorageLayout::VOnly;
-inline constexpr uint32_t kDefaultGlobal12bSubBlockBytes = kKvSubBlock64KiB;
-inline constexpr uint32_t kDefaultGlobal26bSubBlockBytes = kKvSubBlock64KiB;
+inline constexpr uint32_t kDefaultGlobalSubBlockBytes = kKvSubBlock64KiB;
 
 struct AttnLayerConfig {
     int n_head = 0;

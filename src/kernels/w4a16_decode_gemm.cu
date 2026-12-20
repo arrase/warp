@@ -355,6 +355,26 @@ __global__ void __launch_bounds__(kReduceThreads)
     pdl_launch_dependents();
 }
 
+[[nodiscard]] constexpr size_t w4a16_smem_bytes(int stages, int live_m) noexcept {
+    return static_cast<size_t>(stages) *
+           (static_cast<size_t>(kWeightStageBytes + kScaleStageBytes) +
+            (static_cast<size_t>(live_m) * static_cast<size_t>(kActRowStageBytes)));
+}
+
+template <int kStages, int kTC, int kCS>
+[[nodiscard]] warp_status_t prepare_w4a16_config(int max_live_m) noexcept {
+    const size_t smem_bytes = w4a16_smem_bytes(kStages, max_live_m);
+    if (smem_bytes <= kDefaultMaxDynamicSmemBytes) {
+        return WARP_OK;
+    }
+    if (const warp_status_t st =
+            prepare_dynamic_smem(w4a16_decode_kernel<kStages, kTC, kCS, true>, smem_bytes);
+        st != WARP_OK) {
+        return st;
+    }
+    return prepare_dynamic_smem(w4a16_decode_kernel<kStages, kTC, kCS, false>, smem_bytes);
+}
+
 template <int kStages, int kTC, int kCS, bool kKAligned256>
 [[nodiscard]] warp_status_t launch_w4a16_config(const uint8_t* w_codes, const uint16_t* w_scales,
                                                 const __nv_bfloat16* x, __nv_bfloat16* out_bf16,
@@ -367,10 +387,7 @@ template <int kStages, int kTC, int kCS, bool kKAligned256>
     }
 
     const int max_live_m = std::min(static_cast<int>(kMCols), m);
-    const size_t smem_bytes =
-        static_cast<size_t>(kStages) *
-        (static_cast<size_t>(kWeightStageBytes + kScaleStageBytes) +
-         (static_cast<size_t>(max_live_m) * static_cast<size_t>(kActRowStageBytes)));
+    const size_t smem_bytes = w4a16_smem_bytes(kStages, max_live_m);
     const auto grid_x = static_cast<uint32_t>((n / kRowTile) * ks);
     const dim3 grid(grid_x, static_cast<uint32_t>(m_tiles));
     const dim3 block(static_cast<uint32_t>(kBaseThreads * kCS));
@@ -410,6 +427,31 @@ template <bool kKAligned256>
 }
 
 } // namespace
+
+warp_status_t w4a16_decode_prepare(int64_t max_m) noexcept {
+    if (max_m <= 0LL) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (max_m >= 9LL) {
+        const int live_m = static_cast<int>(std::min<int64_t>(max_m, 16LL));
+        if (const warp_status_t st = prepare_w4a16_config<3, 1, 2>(live_m); st != WARP_OK) {
+            return st;
+        }
+    }
+    if (max_m >= 17LL) {
+        const int live_m = static_cast<int>(std::min<int64_t>(max_m, 32LL));
+        if (const warp_status_t st = prepare_w4a16_config<3, 2, 2>(live_m); st != WARP_OK) {
+            return st;
+        }
+    }
+    if (max_m >= 33LL) {
+        const int live_m = static_cast<int>(std::min<int64_t>(max_m, 64LL));
+        if (const warp_status_t st = prepare_w4a16_config<2, 2, 4>(live_m); st != WARP_OK) {
+            return st;
+        }
+    }
+    return WARP_OK;
+}
 
 warp_status_t w4a16_decode_gemm_bf16(const __nv_bfloat16* x, const uint8_t* w_codes,
                                      const uint16_t* w_scales, __nv_bfloat16* out_bf16, int64_t m,

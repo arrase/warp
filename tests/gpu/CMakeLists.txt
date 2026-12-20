@@ -73,8 +73,8 @@ warp_add_gpu_test(
 )
 
 warp_add_gpu_test(
-  NAME test_gemma4_primitives_gpu
-  SOURCES test_gemma4_primitives_gpu.cu
+  NAME test_elementwise_gpu
+  SOURCES test_elementwise_gpu.cu
   LIBS warp_kernels_dense_int4
 )
 

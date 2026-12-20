@@ -1,7 +1,7 @@
 #include "vmm_test_helpers.cuh"
 #include "warp/attn/attn.hpp"
 #include "warp/attn/attn_types.hpp"
-#include "warp/kernels/gemma4_primitives.hpp"
+#include "warp/kernels/elementwise.hpp"
 #include "warp/pdl_state.hpp"
 #include "warp/vmm.hpp"
 #include "warp/vmm_arenas.hpp"
