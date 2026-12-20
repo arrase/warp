@@ -34,6 +34,9 @@ jobs:
       - name: Check CUDA include guardrail
         run: ./tools/check_cu_includes.sh
 
+      - name: Check model layering guardrail
+        run: python3 tools/check_model_layering.py
+
       - name: ShellCheck
         run: shellcheck tools/*.sh
 
@@ -48,7 +51,7 @@ jobs:
           uv sync --frozen --all-packages
           uv run ruff check .
           uv run ruff format --check .
-          uv run mypy bench/src/warp_bench bench/tests golden/src/warp_golden golden/tests check_pdl_order.py tests/test_check_pdl_order.py
+          uv run mypy bench/src/warp_bench bench/tests golden/src/warp_golden golden/tests check_pdl_order.py check_model_layering.py tests/test_check_pdl_order.py tests/test_check_model_layering.py
 
   python-tests:
     name: Python Tests (${{ matrix.python-version }})
@@ -86,7 +89,7 @@ jobs:
         working-directory: tools
         run: uv run pytest golden/tests --cov=golden/src/warp_golden --cov-report=xml:../coverage-golden.xml --cov-report=term
 
-      - name: Test tools/tests (PDL SASS guardrail)
+      - name: Test tools/tests (guardrails)
         working-directory: tools
         run: uv run pytest tests
 
@@ -125,7 +128,8 @@ jobs:
         run: |
           cmake -DTARGET_FILE=build/libwarp_kernels_dense_int4.a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_attn.a -P cmake/check_kernel_stack.cmake
-          python3 tools/check_pdl_order.py build/libwarp_kernels_dense_int4.a build/libwarp_attn.a --allow tools/pdl_order.allow
+          cmake -DTARGET_FILE=build/libwarp_sampling_gpu.a -P cmake/check_kernel_stack.cmake
+          python3 tools/check_pdl_order.py build/libwarp_kernels_dense_int4.a build/libwarp_attn.a build/libwarp_sampling_gpu.a --allow tools/pdl_order.allow
 
       - name: Verify CUDA linkage invariants
         run: |
@@ -150,6 +154,7 @@ jobs:
         run: |
           ./build/warp-probe --help >/dev/null
           ./build/warp-bench --help >/dev/null
+          ./build/warp-eval --help >/dev/null
 
       - name: Verify forbidden compiler flags are rejected
         run: |

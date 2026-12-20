@@ -1,0 +1,405 @@
+#include "warp/scheduler/scheduler_core.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace warp::scheduler {
+
+int select_decode_bucket(int live_rows, int max_batch) noexcept {
+    if (live_rows <= 0 || max_batch <= 0) {
+        return 0;
+    }
+    for (const int bucket : kDecodeGraphBuckets) {
+        if (bucket >= live_rows) {
+            return std::min(bucket, max_batch);
+        }
+    }
+    return std::min(live_rows, max_batch);
+}
+
+std::vector<ForcedScoreChunkPlan> plan_forced_score_chunks(int total_tokens, int chunk_size,
+                                                           int lm_head_micro_batch) {
+    std::vector<ForcedScoreChunkPlan> chunks;
+    if (total_tokens <= 0 || chunk_size <= 0 || lm_head_micro_batch <= 0) {
+        return chunks;
+    }
+
+    int q_offset = 0;
+    while (q_offset < total_tokens) {
+        const int chunk_len = std::min(chunk_size, total_tokens - q_offset);
+        ForcedScoreChunkPlan chunk{};
+        chunk.q_offset = q_offset;
+        chunk.chunk_len = chunk_len;
+        chunk.kv_len_after = q_offset + chunk_len;
+
+        int local = 0;
+        while (local < chunk_len) {
+            const int count = std::min(lm_head_micro_batch, chunk_len - local);
+            chunk.lm_head_micro_batches.push_back(MicroBatchRange{
+                .local_offset = local,
+                .global_offset = q_offset + local,
+                .count = count,
+            });
+            local += count;
+        }
+        chunks.push_back(std::move(chunk));
+        q_offset += chunk_len;
+    }
+    return chunks;
+}
+
+SchedulerCore::SchedulerCore(const SchedulerConfig& config, PrefixCache& prefix_cache,
+                             CudaGraphsPoolBudget& graphs_budget)
+    : config_(config), prefix_cache_(prefix_cache), graphs_budget_(graphs_budget),
+      slots_(static_cast<size_t>(std::max(1, config.max_batch))) {}
+
+SchedulerCore::~SchedulerCore() noexcept {
+    for (RequestSlot& slot : slots_) {
+        if (slot.phase != SlotPhase::Free) {
+            prefix_cache_.release_sequence(slot.kv_state);
+            slot.phase = SlotPhase::Free;
+        }
+    }
+    for (const int bucket : captured_buckets_) {
+        (void)bucket;
+        (void)graphs_budget_.release(kEstimatedBytesPerGraph);
+    }
+    captured_buckets_.clear();
+}
+
+bool SchedulerCore::has_request_id(uint64_t request_id) const noexcept {
+    return std::ranges::any_of(slots_,
+                               [request_id](const RequestSlot& slot) noexcept {
+                                   return slot.phase != SlotPhase::Free &&
+                                          slot.request_id == request_id;
+                               }) ||
+           std::ranges::any_of(waiting_, [request_id](const GenerationRequest& req) noexcept {
+               return req.request_id == request_id;
+           });
+}
+
+warp_status_t SchedulerCore::submit(const GenerationRequest& req) {
+    if (req.prompt_tokens.empty() || req.max_new_tokens < 0 ||
+        std::cmp_greater(req.prompt_tokens.size(), config_.max_context_tokens) ||
+        has_request_id(req.request_id)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    waiting_.push_back(req);
+    admit_waiting();
+    return WARP_OK;
+}
+
+void SchedulerCore::admit_waiting() {
+    while (!waiting_.empty()) {
+        size_t free_idx = slots_.size();
+        for (size_t i = 0U; i < slots_.size(); ++i) {
+            if (slots_[i].phase == SlotPhase::Free) {
+                free_idx = i;
+                break;
+            }
+        }
+        if (free_idx == slots_.size()) {
+            return;
+        }
+
+        GenerationRequest req = std::move(waiting_.front());
+        waiting_.pop_front();
+
+        RequestSlot& slot = slots_[free_idx];
+        slot = RequestSlot{};
+        slot.phase = SlotPhase::Prefilling;
+        slot.request_id = req.request_id;
+        slot.prompt_tokens = std::move(req.prompt_tokens);
+        slot.max_new_tokens = req.max_new_tokens;
+        slot.sampling = std::move(req.sampling);
+        slot.reasoning = req.reasoning;
+
+        const int hit_tokens = config_.enable_prefix_cache
+                                   ? prefix_cache_.lookup_and_pin(slot.prompt_tokens, slot.kv_state)
+                                   : 0;
+        if (hit_tokens > 0) {
+            ++prefix_cache_hits_;
+            prefix_cache_hit_tokens_ += static_cast<uint64_t>(hit_tokens);
+        } else {
+            ++prefix_cache_misses_;
+        }
+
+        slot.prefix_hit_tokens = hit_tokens;
+        slot.prefilled_tokens = hit_tokens;
+        slot.kv_len = hit_tokens;
+    }
+}
+
+bool SchedulerCore::can_use_graph_for_bucket(int bucket_rows) const noexcept {
+    if (!config_.enable_cuda_graphs || bucket_rows <= 0) {
+        return false;
+    }
+    if (captured_buckets_.contains(bucket_rows)) {
+        return true;
+    }
+    return graphs_budget_.available_bytes() >= kEstimatedBytesPerGraph;
+}
+
+warp_status_t SchedulerCore::plan_next_step(StepPlan& out_plan) {
+    out_plan = StepPlan{};
+    admit_waiting();
+
+    // Strict P1/P2 separation: prioritize P1 chunked prefill before P2 decode batches.
+    for (size_t i = 0U; i < slots_.size(); ++i) {
+        RequestSlot& slot = slots_[i];
+        if (slot.phase != SlotPhase::Prefilling) {
+            continue;
+        }
+        const auto prompt_len = static_cast<int>(slot.prompt_tokens.size());
+        const int remaining = prompt_len - slot.prefilled_tokens;
+        const int chunk_len = std::min(remaining, std::max(1, config_.max_chunk_tokens));
+        const int q_offset = slot.prefilled_tokens;
+
+        if (const warp_status_t st =
+                prefix_cache_.allocate_blocks_for_range(slot.kv_state, q_offset, chunk_len);
+            st != WARP_OK) {
+            return st;
+        }
+
+        out_plan.kind = StepKind::PrefillChunk;
+        out_plan.prefill.slot_idx = i;
+        out_plan.prefill.request_id = slot.request_id;
+        out_plan.prefill.q_offset = q_offset;
+        out_plan.prefill.chunk_len = chunk_len;
+        out_plan.prefill.kv_len_after = q_offset + chunk_len;
+        out_plan.prefill.chunk_tokens.assign(
+            slot.prompt_tokens.begin() + static_cast<std::ptrdiff_t>(q_offset),
+            slot.prompt_tokens.begin() + static_cast<std::ptrdiff_t>(q_offset) +
+                static_cast<std::ptrdiff_t>(chunk_len));
+        out_plan.prefill.is_final_prompt_chunk = (out_plan.prefill.kv_len_after == prompt_len);
+        return WARP_OK;
+    }
+
+    // Collect all active P2 decode slots.
+    std::vector<size_t> decode_slots;
+    decode_slots.reserve(slots_.size());
+    for (size_t i = 0U; i < slots_.size(); ++i) {
+        if (slots_[i].phase == SlotPhase::Decoding) {
+            decode_slots.push_back(i);
+        }
+    }
+    if (decode_slots.empty()) {
+        out_plan.kind = StepKind::Idle;
+        return WARP_OK;
+    }
+
+    for (const size_t idx : decode_slots) {
+        RequestSlot& slot = slots_[idx];
+        if (const warp_status_t st =
+                prefix_cache_.allocate_blocks_for_range(slot.kv_state, slot.kv_len, 1);
+            st != WARP_OK) {
+            return st;
+        }
+    }
+
+    const auto live_rows = static_cast<int>(decode_slots.size());
+    const int bucket_rows = select_decode_bucket(live_rows, config_.max_batch);
+    const auto bucket_u = static_cast<size_t>(bucket_rows);
+
+    DecodePlan& dec = out_plan.decode;
+    dec.live_rows = live_rows;
+    dec.graph_bucket_rows = bucket_rows;
+    dec.use_cuda_graph = can_use_graph_for_bucket(bucket_rows);
+    dec.slot_indices = std::move(decode_slots);
+    dec.token_ids.assign(bucket_u, -1);
+    dec.positions.assign(bucket_u, -1);
+    dec.kv_lens.assign(bucket_u, 0);
+    dec.row_to_seq.assign(bucket_u, -1);
+    dec.max_kv_len = 0;
+
+    for (int r = 0; r < live_rows; ++r) {
+        const auto ru = static_cast<size_t>(r);
+        const size_t slot_idx = dec.slot_indices[ru];
+        const RequestSlot& slot = slots_[slot_idx];
+        dec.token_ids[ru] = slot.last_token_id;
+        dec.positions[ru] = slot.kv_len;
+        dec.kv_lens[ru] = slot.kv_len + 1;
+        dec.row_to_seq[ru] = static_cast<int32_t>(slot_idx);
+        dec.max_kv_len = std::max(dec.max_kv_len, dec.kv_lens[ru]);
+    }
+
+    out_plan.kind = StepKind::DecodeBatch;
+    return WARP_OK;
+}
+
+warp_status_t SchedulerCore::complete_prefill_chunk(const PrefillPlan& plan,
+                                                    std::optional<int32_t> sampled_token,
+                                                    bool is_finished) {
+    if (plan.slot_idx >= slots_.size()) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    RequestSlot& slot = slots_[plan.slot_idx];
+    if (slot.phase != SlotPhase::Prefilling || slot.request_id != plan.request_id) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    slot.prefilled_tokens = plan.kv_len_after;
+    slot.kv_len = plan.kv_len_after;
+
+    if (config_.enable_prefix_cache) {
+        if (const warp_status_t st =
+                prefix_cache_.publish_prefix_blocks(slot.kv_state, slot.prompt_tokens, slot.kv_len);
+            st != WARP_OK) {
+            return st;
+        }
+    }
+
+    if (plan.is_final_prompt_chunk) {
+        if (sampled_token.has_value()) {
+            slot.last_token_id = *sampled_token;
+            ++slot.generated_tokens;
+        }
+        const bool reached_limit = is_finished || slot.max_new_tokens == 0 ||
+                                   slot.generated_tokens >= slot.max_new_tokens ||
+                                   slot.kv_len >= config_.max_context_tokens;
+        if (reached_limit) {
+            slot.finished = true;
+            release_slot(plan.slot_idx);
+            admit_waiting();
+        } else {
+            slot.phase = SlotPhase::Decoding;
+        }
+    }
+    return WARP_OK;
+}
+
+warp_status_t SchedulerCore::complete_decode_step(const DecodePlan& plan,
+                                                  std::span<const int32_t> sampled_tokens,
+                                                  std::span<const bool> finished_flags) {
+    const auto live_u = static_cast<size_t>(plan.live_rows);
+    if (plan.live_rows <= 0 || plan.slot_indices.size() != live_u ||
+        sampled_tokens.size() != live_u || finished_flags.size() != live_u) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    ++decode_steps_;
+    if (plan.use_cuda_graph) {
+        ++graph_launches_;
+    } else {
+        ++eager_decode_launches_;
+    }
+
+    bool any_released = false;
+    for (size_t r = 0U; r < live_u; ++r) {
+        const size_t slot_idx = plan.slot_indices[r];
+        if (slot_idx >= slots_.size() || slots_[slot_idx].phase != SlotPhase::Decoding) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        RequestSlot& slot = slots_[slot_idx];
+        slot.kv_len += 1;
+        slot.last_token_id = sampled_tokens[r];
+        ++slot.generated_tokens;
+
+        if (finished_flags[r] || slot.generated_tokens >= slot.max_new_tokens ||
+            slot.kv_len >= config_.max_context_tokens) {
+            slot.finished = true;
+            release_slot(slot_idx);
+            any_released = true;
+        }
+    }
+    if (any_released) {
+        admit_waiting();
+    }
+    return WARP_OK;
+}
+
+void SchedulerCore::release_slot(size_t slot_idx) {
+    RequestSlot& slot = slots_[slot_idx];
+    prefix_cache_.release_sequence(slot.kv_state);
+    slot = RequestSlot{};
+}
+
+warp_status_t SchedulerCore::cancel(uint64_t request_id) {
+    for (auto it = waiting_.begin(); it != waiting_.end(); ++it) {
+        if (it->request_id == request_id) {
+            waiting_.erase(it);
+            return WARP_OK;
+        }
+    }
+    for (size_t i = 0U; i < slots_.size(); ++i) {
+        if (slots_[i].phase != SlotPhase::Free && slots_[i].request_id == request_id) {
+            slots_[i].cancelled = true;
+            release_slot(i);
+            admit_waiting();
+            return WARP_OK;
+        }
+    }
+    return WARP_ERR_INVALID_ARG;
+}
+
+void SchedulerCore::clear_cache() {
+    prefix_cache_.clear();
+}
+
+bool SchedulerCore::should_capture_graph(int bucket_rows) {
+    if (!config_.enable_cuda_graphs || bucket_rows <= 0 ||
+        captured_buckets_.contains(bucket_rows)) {
+        return false;
+    }
+    if (graphs_budget_.try_reserve(kEstimatedBytesPerGraph) != WARP_OK) {
+        return false;
+    }
+    captured_buckets_.insert(bucket_rows);
+    return true;
+}
+
+bool SchedulerCore::is_graph_captured(int bucket_rows) const noexcept {
+    return captured_buckets_.contains(bucket_rows);
+}
+
+void SchedulerCore::release_captured_graph(int bucket_rows) noexcept {
+    if (captured_buckets_.erase(bucket_rows) > 0U) {
+        (void)graphs_budget_.release(kEstimatedBytesPerGraph);
+    }
+}
+
+bool SchedulerCore::has_active_or_waiting() const noexcept {
+    return !waiting_.empty() || std::ranges::any_of(slots_, [](const RequestSlot& slot) noexcept {
+        return slot.phase != SlotPhase::Free;
+    });
+}
+
+size_t SchedulerCore::active_slot_count() const noexcept {
+    size_t count = 0U;
+    for (const RequestSlot& slot : slots_) {
+        if (slot.phase != SlotPhase::Free) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::optional<size_t> SchedulerCore::find_slot(uint64_t request_id) const noexcept {
+    for (size_t i = 0U; i < slots_.size(); ++i) {
+        if (slots_[i].phase != SlotPhase::Free && slots_[i].request_id == request_id) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+EngineMetrics SchedulerCore::metrics() const noexcept {
+    EngineMetrics m{};
+    m.decode_steps = decode_steps_;
+    m.graph_launches = graph_launches_;
+    m.eager_decode_launches = eager_decode_launches_;
+    m.prefix_cache_hits = prefix_cache_hits_;
+    m.prefix_cache_hit_tokens = prefix_cache_hit_tokens_;
+    m.prefix_cache_misses = prefix_cache_misses_;
+    m.captured_graph_count = captured_buckets_.size();
+    m.kv_swa_live_blocks = prefix_cache_.swa_arena().live_blocks();
+    m.kv_global_live_blocks = prefix_cache_.global_arena().live_blocks();
+    return m;
+}
+
+} // namespace warp::scheduler

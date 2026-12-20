@@ -52,7 +52,7 @@ struct RopeTab {
                                                  float eps, cudaStream_t stream) noexcept;
 
 // Per-head BF16 RMSNorm over a row-strided [rows, n_heads, head_dim] slice (e.g., Q/K/V slices of
-// fused [M, 8192] SWA or [M, 8704] Global projections). Row r, head h starts at
+// fused SWA or Global QKV projections). Row r, head h starts at
 // x + (r * in_row_stride) + (h * head_dim) and writes to out + (r * out_row_stride) +
 // (h * head_dim). Requires in_row_stride >= n_heads * head_dim and
 // out_row_stride >= n_heads * head_dim.

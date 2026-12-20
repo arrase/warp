@@ -14,11 +14,18 @@ from safetensors import safe_open
 from safetensors.numpy import save_file
 
 from warp_golden.activations import (
+    DEFAULT_FINAL_LOGIT_SOFTCAPPING,
     STUDENT_T_SEED,
     _apply_rope,
+    _eval_lm_head_streaming,
     _gelu_pytorch_tanh,
     _rms_norm,
+    apply_logit_softcap_f32,
+    build_eval_token_sequence,
     capture_activations_package,
+    capture_runner_eval_package,
+    compute_ref_logprobs_and_top1,
+    parse_gemma4_text_config,
 )
 from warp_golden.cli import run_cli
 from warp_golden.package import (
@@ -30,6 +37,7 @@ from warp_golden.package import (
     SINGLE_SAFETENSORS_FILENAME,
     TENSORS_FILENAME,
     GoldenError,
+    load_checkpoint_weight_map,
     verify_package,
 )
 
@@ -467,6 +475,333 @@ def test_capture_activations_rejects_mismatched_projection_shape(tmp_path: Path,
                 str(tmp_path / f"cli_out_{proj_name}"),
                 "--token-ids",
                 "0,1",
+            ]
+        )
+        == 1
+    )
+
+
+def test_parse_final_logit_softcapping_variants(tmp_path: Path) -> None:
+    # Default 30.0 when omitted.
+    default_dir = tmp_path / "cfg_default"
+    default_dir.mkdir()
+    (default_dir / CONFIG_FILENAME).write_text(json.dumps(_synthetic_config()), encoding="utf-8")
+    assert parse_gemma4_text_config(default_dir).final_logit_softcapping == DEFAULT_FINAL_LOGIT_SOFTCAPPING
+
+    # Explicit null disables softcapping (0.0).
+    null_cfg = _synthetic_config()
+    null_cfg["text_config"]["final_logit_softcapping"] = None
+    null_dir = tmp_path / "cfg_null"
+    null_dir.mkdir()
+    (null_dir / CONFIG_FILENAME).write_text(json.dumps(null_cfg), encoding="utf-8")
+    assert parse_gemma4_text_config(null_dir).final_logit_softcapping == 0.0
+
+    # Explicit positive value is preserved.
+    custom_cfg = _synthetic_config()
+    custom_cfg["text_config"]["final_logit_softcapping"] = 12.5
+    custom_dir = tmp_path / "cfg_custom"
+    custom_dir.mkdir()
+    (custom_dir / CONFIG_FILENAME).write_text(json.dumps(custom_cfg), encoding="utf-8")
+    assert parse_gemma4_text_config(custom_dir).final_logit_softcapping == 12.5
+
+    # Negative or boolean softcap is rejected.
+    for bad_val in (-1.0, True, "30.0"):
+        bad_cfg = _synthetic_config()
+        bad_cfg["text_config"]["final_logit_softcapping"] = bad_val
+        bad_dir = tmp_path / f"cfg_bad_{type(bad_val).__name__}"
+        bad_dir.mkdir()
+        (bad_dir / CONFIG_FILENAME).write_text(json.dumps(bad_cfg), encoding="utf-8")
+        with pytest.raises(GoldenError, match="final_logit_softcapping"):
+            parse_gemma4_text_config(bad_dir)
+
+
+def test_apply_logit_softcap_and_compute_ref_logprobs_and_top1() -> None:
+    raw = np.array([[0.0, 15.0, -600.0, 600.0], [3.0, 3.0, -1.0, 2.0]], dtype=np.float32)
+    capped = apply_logit_softcap_f32(raw, 30.0)
+    assert capped.dtype == np.float32
+    expected_row0 = np.array([0.0, 30.0 * math.tanh(0.5), -30.0, 30.0], dtype=np.float32)
+    np.testing.assert_allclose(capped[0], expected_row0, rtol=1e-6, atol=1e-6)
+    assert np.array_equal(apply_logit_softcap_f32(raw, 0.0), raw)
+
+    with pytest.raises(GoldenError, match="softcap"):
+        apply_logit_softcap_f32(raw, -5.0)
+    with pytest.raises(GoldenError, match="non-finite"):
+        apply_logit_softcap_f32(np.array([[float("nan")]], dtype=np.float32), 30.0)
+
+    # Analytic log_softmax with exact-FP32 large shift + lowest-ID tie breaking on row 1.
+    logits = np.array(
+        [
+            [1000.0, 1000.0, 999.0, 999.0],
+            [-500.0, -499.0, -499.0, -500.0],
+        ],
+        dtype=np.float32,
+    )
+    targets = np.array([0, 1], dtype=np.int32)
+    logprobs, top1, ppl = compute_ref_logprobs_and_top1(logits, targets)
+
+    assert logprobs.dtype == np.float32
+    assert top1.dtype == np.int32
+    expected_lp0 = -math.log(2.0 + 2.0 * math.exp(-1.0))
+    expected_lp1 = -math.log(2.0 + 2.0 * math.exp(-1.0))
+    np.testing.assert_allclose(logprobs, np.array([expected_lp0, expected_lp1], dtype=np.float32), rtol=1e-6)
+    assert np.array_equal(top1, np.array([0, 1], dtype=np.int32))
+    assert ppl == pytest.approx(math.exp(-0.5 * (expected_lp0 + expected_lp1)), rel=1e-6)
+
+    with pytest.raises(GoldenError, match="target_ids length"):
+        compute_ref_logprobs_and_top1(logits, np.array([0], dtype=np.int32))
+    with pytest.raises(GoldenError, match="outside"):
+        compute_ref_logprobs_and_top1(logits, np.array([0, 4], dtype=np.int32))
+    with pytest.raises(GoldenError, match="non-finite"):
+        compute_ref_logprobs_and_top1(np.array([[1.0, float("inf")]], dtype=np.float32), np.array([0], dtype=np.int32))
+
+    # Extreme shift [1e17, 1e17]: (x - max) - log(sum_exp) avoids catastrophic cancellation.
+    extreme_logits = np.array([[1e17, 1e17]], dtype=np.float32)
+    ext_lp, ext_top1, ext_ppl = compute_ref_logprobs_and_top1(extreme_logits, np.array([0], dtype=np.int32))
+    np.testing.assert_allclose(ext_lp, np.array([-math.log(2.0)], dtype=np.float32), rtol=1e-6)
+    assert np.array_equal(ext_top1, np.array([0], dtype=np.int32))
+    assert ext_ppl == pytest.approx(2.0, rel=1e-6)
+
+    # OverflowError from math.exp(mean_nll) wraps cleanly as GoldenError.
+    with pytest.raises(GoldenError, match="overflowed"):
+        compute_ref_logprobs_and_top1(
+            np.array([[0.0, 1000.0]], dtype=np.float32),
+            np.array([0], dtype=np.int32),
+        )
+
+
+def test_eval_lm_head_streaming_extreme_shift_and_ppl_overflow(tmp_path: Path) -> None:
+    # Build tiny 2-vocab checkpoint so _eval_lm_head_streaming produces [1e17, 1e17] and [0, 1000].
+    def _run_tiny(w_rows: np.ndarray, lm_in: np.ndarray, name: str) -> tuple[np.ndarray, float]:
+        ckpt_dir = tmp_path / name
+        ckpt_dir.mkdir()
+        save_file({EMBED_TOKENS_TENSOR: w_rows.astype(np.float32)}, str(ckpt_dir / SINGLE_SAFETENSORS_FILENAME))
+        wmap = {EMBED_TOKENS_TENSOR: ckpt_dir / SINGLE_SAFETENSORS_FILENAME}
+        res = _eval_lm_head_streaming(
+            wmap,
+            lm_in.astype(np.float32),
+            np.array([0], dtype=np.int32),
+            softcap=0.0,
+            logit_start=None,
+            vocab_chunk_size=1,
+        )
+        return res.ref_target_logprobs, res.ref_ppl
+
+    lp, ppl = _run_tiny(
+        np.array([[1e17, 0.0], [1e17, 0.0]], dtype=np.float32),
+        np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float32),
+        "extreme",
+    )
+    np.testing.assert_allclose(lp, np.array([-math.log(2.0)], dtype=np.float32), rtol=1e-6)
+    assert ppl == pytest.approx(2.0, rel=1e-6)
+
+    with pytest.raises(GoldenError, match="overflowed"):
+        _run_tiny(
+            np.array([[0.0, 0.0], [1000.0, 0.0]], dtype=np.float32),
+            np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float32),
+            "overflow",
+        )
+
+
+def test_build_eval_token_sequence_preserves_single_bos() -> None:
+    base = (2, 10, 20, 30)
+    assert build_eval_token_sequence(base, min_tokens=None) == base
+    assert build_eval_token_sequence(base, min_tokens=4) == base
+    extended = build_eval_token_sequence(base, min_tokens=11)
+    assert extended == (2, 10, 20, 30, 10, 20, 30, 10, 20, 30, 10)
+    assert extended.count(2) == 1
+
+    with pytest.raises(GoldenError, match="min_tokens"):
+        build_eval_token_sequence(base, min_tokens=1)
+
+
+def test_capture_runner_eval_package_traces_softcap_and_streaming_parity(tmp_path: Path) -> None:
+    ckpt_dir = tmp_path / "ckpt"
+    out_dir = tmp_path / "runner_eval"
+    weights = _build_synthetic_weights(seed=41)
+    # Amplify embedding scale slightly so logits exercise softcap cleanly.
+    weights[EMBED_TOKENS_TENSOR] = _bf16(weights[EMBED_TOKENS_TENSOR].astype(np.float32) * 8.0)
+    cfg = _synthetic_config()
+    cfg["text_config"]["final_logit_softcapping"] = 5.0
+    _write_checkpoint(ckpt_dir, weights, config=cfg)
+
+    manifest = capture_runner_eval_package(
+        ckpt_dir,
+        out_dir,
+        repo_id="warp/synthetic-runner-eval",
+        revision="rev-eval",
+        token_ids=TEST_TOKENS,
+        max_logit_rows=3,
+    )
+    assert verify_package(out_dir) == manifest
+
+    seq_len = len(TEST_TOKENS)
+    expected_specs: dict[str, tuple[str, list[int]]] = {
+        "embed_out": ("F32", [seq_len, HIDDEN_SIZE]),
+        "layers.0.out": ("F32", [seq_len, HIDDEN_SIZE]),
+        "layers.1.out": ("F32", [seq_len, HIDDEN_SIZE]),
+        "lm_head_logits": ("F32", [3, VOCAB_SIZE]),
+        "prompt_token_ids": ("I32", [seq_len]),
+        "ref_metrics": ("F32", [2]),
+        "ref_target_logprobs": ("F32", [seq_len - 1]),
+        "ref_top1_ids": ("I32", [seq_len - 1]),
+    }
+    actual_specs = {entry["name"]: (entry["dtype"], entry["shape"]) for entry in manifest["tensors"]}
+    assert actual_specs == expected_specs
+
+    tensors = _load_package_tensors(out_dir)
+    assert np.array_equal(tensors["prompt_token_ids"], np.array(TEST_TOKENS, dtype=np.int32))
+    assert float(np.max(np.abs(tensors["lm_head_logits"]))) <= 5.0
+
+    # Verify embed_out directly against scaled embed_tokens lookup.
+    embed_scale = float(ml_dtypes.bfloat16(math.sqrt(HIDDEN_SIZE)))
+    expected_embed = weights[EMBED_TOKENS_TENSOR][list(TEST_TOKENS)].astype(np.float32) * np.float32(embed_scale)
+    assert np.array_equal(tensors["embed_out"], expected_embed)
+
+    # Recompute full logits from layers.1.out independently and verify trailing rows + streaming parity.
+    lm_in = _rms_norm(tensors["layers.1.out"], weights[FINAL_NORM_TENSOR], RMS_NORM_EPS).astype(ml_dtypes.bfloat16)
+    full_raw_logits = np.matmul(
+        lm_in.astype(np.float32),
+        weights[EMBED_TOKENS_TENSOR].astype(np.float32).T,
+    )
+    full_capped_logits = apply_logit_softcap_f32(full_raw_logits, 5.0)
+    np.testing.assert_allclose(tensors["lm_head_logits"], full_capped_logits[-3:], rtol=1e-6, atol=1e-6)
+
+    expected_lp, expected_top1, expected_ppl = compute_ref_logprobs_and_top1(
+        full_capped_logits[:-1], np.array(TEST_TOKENS[1:], dtype=np.int32)
+    )
+    np.testing.assert_allclose(tensors["ref_target_logprobs"], expected_lp, rtol=1e-6, atol=1e-6)
+    assert np.array_equal(tensors["ref_top1_ids"], expected_top1)
+    assert float(tensors["ref_metrics"][1]) == pytest.approx(expected_ppl, rel=1e-5)
+    assert float(tensors["ref_metrics"][0]) == pytest.approx(math.log(expected_ppl), rel=1e-5)
+
+    # Explicitly exercise multi-chunk vocab streaming (vocab_chunk_size=37 < VOCAB_SIZE=128).
+    weight_map = load_checkpoint_weight_map(ckpt_dir)
+    multi = _eval_lm_head_streaming(
+        weight_map,
+        lm_in,
+        np.array(TEST_TOKENS[1:], dtype=np.int32),
+        softcap=5.0,
+        logit_start=seq_len - 3,
+        vocab_chunk_size=37,
+    )
+    assert multi.lm_head_logits is not None
+    np.testing.assert_allclose(multi.lm_head_logits, full_capped_logits[-3:], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(multi.ref_target_logprobs, expected_lp, rtol=1e-6, atol=1e-6)
+    assert np.array_equal(multi.ref_top1_ids, expected_top1)
+    assert multi.ref_ppl == pytest.approx(expected_ppl, rel=1e-6)
+
+    # Also verify full-row capture when max_logit_rows >= T and softcap=None (disabled).
+    uncapped_ckpt = tmp_path / "uncapped_ckpt"
+    uncapped_cfg = _synthetic_config()
+    uncapped_cfg["text_config"]["final_logit_softcapping"] = None
+    _write_checkpoint(uncapped_ckpt, weights, config=uncapped_cfg)
+    uncapped_out = tmp_path / "uncapped_out"
+    capture_runner_eval_package(
+        uncapped_ckpt,
+        uncapped_out,
+        token_ids=TEST_TOKENS,
+        max_logit_rows=16,
+    )
+    uncapped_tensors = _load_package_tensors(uncapped_out)
+    assert uncapped_tensors["lm_head_logits"].shape == (seq_len, VOCAB_SIZE)
+    np.testing.assert_allclose(uncapped_tensors["lm_head_logits"], full_raw_logits, rtol=1e-6, atol=1e-6)
+
+
+def test_capture_runner_eval_swa_crossing_and_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ckpt_dir = tmp_path / "ckpt_swa"
+    weights = _build_synthetic_weights(seed=53)
+    _write_checkpoint(ckpt_dir, weights, sharded=True)
+
+    # Cross SLIDING_WINDOW=4 with min_tokens=16 (> 4) and verify SWA eviction vs Global propagation.
+    base_dir = tmp_path / "swa_base"
+    mut_dir = tmp_path / "swa_mut"
+    capture_runner_eval_package(ckpt_dir, base_dir, token_ids=TEST_TOKENS, min_tokens=16, max_logit_rows=4)
+    mutated_tokens = (5, *TEST_TOKENS[1:])
+    capture_runner_eval_package(ckpt_dir, mut_dir, token_ids=mutated_tokens, min_tokens=16, max_logit_rows=4)
+
+    base = _load_package_tensors(base_dir)
+    mut = _load_package_tensors(mut_dir)
+    assert base["prompt_token_ids"].shape == (16,)
+    assert base["ref_target_logprobs"].shape == (15,)
+    assert base["ref_top1_ids"].shape == (15,)
+    # Layer 0 (SWA W=4) at pos >= 4 cannot attend to pos 0, so mutating token 0 leaves layers.0.out[4:] identical.
+    assert np.array_equal(base["layers.0.out"][SLIDING_WINDOW:], mut["layers.0.out"][SLIDING_WINDOW:])
+    assert not np.array_equal(base["layers.0.out"][:SLIDING_WINDOW], mut["layers.0.out"][:SLIDING_WINDOW])
+    # Layer 1 (Global full attention) attends to pos 0 even beyond W=4, so layers.1.out[4:] diverges.
+    assert not np.array_equal(base["layers.1.out"][SLIDING_WINDOW:], mut["layers.1.out"][SLIDING_WINDOW:])
+
+    # CLI capture-runner-eval with --tokens-file (JSON array), --min-tokens, and --no-stage-traces.
+    tokens_json = tmp_path / "tokens.json"
+    tokens_json.write_text(json.dumps(list(TEST_TOKENS)), encoding="utf-8")
+    compact_dir = tmp_path / "cli_compact"
+    rc = run_cli(
+        [
+            "capture-runner-eval",
+            "--input",
+            str(ckpt_dir),
+            "--output",
+            str(compact_dir),
+            "--tokens-file",
+            str(tokens_json),
+            "--min-tokens",
+            "16",
+            "--no-stage-traces",
+        ]
+    )
+    assert rc == 0
+    assert run_cli(["verify", str(compact_dir)]) == 0
+
+    compact = _load_package_tensors(compact_dir)
+    assert set(compact.keys()) == {"prompt_token_ids", "ref_target_logprobs", "ref_top1_ids", "ref_metrics"}
+    assert np.array_equal(compact["prompt_token_ids"], base["prompt_token_ids"])
+    assert np.array_equal(compact["ref_target_logprobs"], base["ref_target_logprobs"])
+    assert np.array_equal(compact["ref_top1_ids"], base["ref_top1_ids"])
+
+    # CLI negative checks.
+    monkeypatch.delenv("WARP_GOLDEN_DIR", raising=False)
+    assert run_cli(["capture-runner-eval", "--input", str(ckpt_dir), "--token-ids", "0,1"]) == 1
+    assert (
+        run_cli(
+            [
+                "capture-runner-eval",
+                "--input",
+                str(ckpt_dir),
+                "--output",
+                str(tmp_path / "bad_both"),
+                "--token-ids",
+                "0,1",
+                "--tokens-file",
+                str(tokens_json),
+            ]
+        )
+        == 1
+    )
+    assert (
+        run_cli(
+            [
+                "capture-runner-eval",
+                "--input",
+                str(ckpt_dir),
+                "--output",
+                str(tmp_path / "bad_one_tok"),
+                "--token-ids",
+                "0",
+            ]
+        )
+        == 1
+    )
+    assert (
+        run_cli(
+            [
+                "capture-runner-eval",
+                "--input",
+                str(ckpt_dir),
+                "--output",
+                str(tmp_path / "bad_rows"),
+                "--token-ids",
+                "0,1",
+                "--max-logit-rows",
+                "0",
             ]
         )
         == 1

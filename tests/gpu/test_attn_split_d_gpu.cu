@@ -1,7 +1,7 @@
 #include "golden.hpp"
 #include "warp/attn/attn.hpp"
 #include "warp/attn/attn_types.hpp"
-#include "warp/kernels/gemma4_primitives.hpp"
+#include "warp/kernels/elementwise.hpp"
 #include "warp/vmm.hpp"
 #include "warp/vmm_arenas.hpp"
 

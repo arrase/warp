@@ -1,5 +1,5 @@
 #include "warp/cublaslt_executor.hpp"
-#include "warp/kernels/gemma4_primitives.hpp"
+#include "warp/kernels/elementwise.hpp"
 #include "warp/kernels/int4_gemm.hpp"
 #include "warp/kernels/quantize.hpp"
 #include "warp/pdl_state.hpp"
@@ -540,7 +540,7 @@ TEST(Int4NegativeGpuTest, QuantizeAndGateDFusedNegativeMatrix) {
     expect_all_sentinel(d_mx_scales);
 }
 
-TEST(Int4NegativeGpuTest, Gemma4PrimitivesNegativeMatrix) {
+TEST(Int4NegativeGpuTest, ElementwiseNegativeMatrix) {
     StreamGuard stream;
     const cudaStream_t s = stream.handle;
     const float kNan = std::numeric_limits<float>::quiet_NaN();

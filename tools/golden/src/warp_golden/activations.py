@@ -14,7 +14,7 @@ import numpy as np
 from safetensors import SafetensorError, safe_open
 
 from warp_golden.package import (
-    ALLOWED_DTYPES,
+    ALLOWED_FLOAT_DTYPES,
     CONFIG_FILENAME,
     DEFAULT_QAT_REPO_ID,
     EMBED_TOKENS_TENSOR,
@@ -107,7 +107,13 @@ STUDENT_T_SEED = 20260405
 STUDENT_T_CLAMP = 65000.0
 DEFAULT_SLIDING_ROPE_THETA = 10000.0
 DEFAULT_FULL_ROPE_THETA = 1000000.0
+DEFAULT_FINAL_LOGIT_SOFTCAPPING = 30.0
+DEFAULT_MAX_LOGIT_ROWS = 8
 MATMUL_ROW_CHUNK = 2048
+LM_HEAD_TOKEN_CHUNK = 32
+ATTN_QUERY_CHUNK = 256
+MIN_EVAL_TOKENS = 2
+VECTOR_NDIM = 1
 MATRIX_NDIM = 2
 SQRT_2_OVER_PI = math.sqrt(2.0 / math.pi)
 GELU_CUBIC_COEFF = 0.044715
@@ -134,6 +140,7 @@ class Gemma4TextConfig:
     sliding_partial_rotary_factor: float
     full_rope_theta: float
     full_partial_rotary_factor: float
+    final_logit_softcapping: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +235,17 @@ def _parse_layer_types(text_config: dict[str, Any], num_hidden_layers: int) -> t
     return tuple(raw_layer_types)
 
 
+def _parse_final_logit_softcapping(text_config: dict[str, Any]) -> float:
+    if "final_logit_softcapping" not in text_config:
+        return DEFAULT_FINAL_LOGIT_SOFTCAPPING
+    raw = text_config["final_logit_softcapping"]
+    if raw is None:
+        return 0.0
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw < 0.0:
+        raise GoldenError(f"{CONFIG_FILENAME} 'final_logit_softcapping' must be a non-negative finite number or null")
+    return float(raw)
+
+
 def _validate_head_geometry(
     num_attention_heads: int,
     num_kv_heads: int,
@@ -274,6 +292,7 @@ def parse_gemma4_text_config(input_root: Path) -> Gemma4TextConfig:
     rope_params = text_config.get("rope_parameters")
     sliding_theta, sliding_partial = _parse_rope_entry(rope_params, "sliding_attention", DEFAULT_SLIDING_ROPE_THETA)
     full_theta, full_partial = _parse_rope_entry(rope_params, "full_attention", DEFAULT_FULL_ROPE_THETA)
+    final_logit_softcapping = _parse_final_logit_softcapping(text_config)
 
     return Gemma4TextConfig(
         num_hidden_layers=num_hidden_layers,
@@ -293,6 +312,7 @@ def parse_gemma4_text_config(input_root: Path) -> Gemma4TextConfig:
         sliding_partial_rotary_factor=sliding_partial,
         full_rope_theta=full_theta,
         full_partial_rotary_factor=full_partial,
+        final_logit_softcapping=final_logit_softcapping,
     )
 
 
@@ -392,7 +412,7 @@ def _read_embed_rows(weight_map: dict[str, Path], token_ids: tuple[int, ...], hi
         reader = _open_shard(stack, shard_path)
         tensor_slice = reader.get_slice(EMBED_TOKENS_TENSOR)
         dtype_name = tensor_slice.get_dtype()
-        if dtype_name not in ALLOWED_DTYPES:
+        if dtype_name not in ALLOWED_FLOAT_DTYPES:
             raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{EMBED_TOKENS_TENSOR}'")
         shape = list(tensor_slice.get_shape())
         if len(shape) != MATRIX_NDIM or shape[1] != hidden_size or max(token_ids) >= shape[0]:
@@ -400,15 +420,15 @@ def _read_embed_rows(weight_map: dict[str, Path], token_ids: tuple[int, ...], hi
                 f"tensor '{EMBED_TOKENS_TENSOR}' shape {shape} incompatible with hidden_size={hidden_size} "
                 f"and max token id {max(token_ids)}"
             )
-        rows = [tensor_slice[tid, :] for tid in token_ids]
-        return np.stack(rows, axis=0)
+        unique_rows = {tid: tensor_slice[tid, :] for tid in dict.fromkeys(token_ids)}
+        return np.stack([unique_rows[tid] for tid in token_ids], axis=0)
 
 
 def _read_small_tensor(readers: dict[Path, _ShardReader], weight_map: dict[str, Path], name: str) -> np.ndarray:
     reader = readers[weight_map[name]]
     tensor_slice = reader.get_slice(name)
     dtype_name = tensor_slice.get_dtype()
-    if dtype_name not in ALLOWED_DTYPES:
+    if dtype_name not in ALLOWED_FLOAT_DTYPES:
         raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{name}'")
     return reader.get_tensor(name)
 
@@ -424,7 +444,7 @@ def _linear_chunked(
     reader = readers[weight_map[name]]
     tensor_slice = reader.get_slice(name)
     dtype_name = tensor_slice.get_dtype()
-    if dtype_name not in ALLOWED_DTYPES:
+    if dtype_name not in ALLOWED_FLOAT_DTYPES:
         raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{name}'")
     shape = list(tensor_slice.get_shape())
     if len(shape) != MATRIX_NDIM or shape[1] != x_bf16.shape[1]:
@@ -490,24 +510,111 @@ def _attention(
     num_kv_heads = k.shape[1]
     group_size = num_heads // num_kv_heads
 
-    q_h = np.transpose(q, (1, 0, 2))
-    k_h = np.repeat(np.transpose(k, (1, 0, 2)), group_size, axis=0)
-    v_h = np.repeat(np.transpose(v, (1, 0, 2)), group_size, axis=0)
+    q_g = np.transpose(q, (1, 0, 2)).reshape(num_kv_heads, group_size, seq_len, head_dim)
+    k_g = np.transpose(k, (1, 0, 2))[:, None, :, :]
+    v_g = np.transpose(v, (1, 0, 2))[:, None, :, :]
 
-    # Gemma 4 uses QK-norm with attn_scale = 1.0 and no attention logit softcapping.
-    scores = np.matmul(q_h, np.swapaxes(k_h, -1, -2))
-    row_idx = np.arange(seq_len)[:, None]
-    col_idx = np.arange(seq_len)[None, :]
-    mask = col_idx <= row_idx
-    if sliding_window is not None:
-        mask &= (row_idx - col_idx) < sliding_window
-    masked = np.where(mask[None, :, :], scores, np.float32(-np.inf))
+    ctx_g = np.empty_like(q_g, dtype=np.float32)
+    for q_start in range(0, seq_len, ATTN_QUERY_CHUNK):
+        q_end = min(q_start + ATTN_QUERY_CHUNK, seq_len)
+        k_start = 0 if sliding_window is None else max(0, q_start - sliding_window + 1)
 
-    max_scores = np.max(masked, axis=-1, keepdims=True)
-    exp_scores = np.exp(masked - max_scores)
-    probs = exp_scores / np.sum(exp_scores, axis=-1, keepdims=True)
-    ctx = np.matmul(probs, v_h)
+        # Gemma 4 uses QK-norm with attn_scale = 1.0 and no attention logit softcapping.
+        scores = np.matmul(
+            q_g[:, :, q_start:q_end, :],
+            np.swapaxes(k_g[:, :, k_start:q_end, :], -1, -2),
+        )
+        row_idx = np.arange(q_start, q_end)[:, None]
+        col_idx = np.arange(k_start, q_end)[None, :]
+        mask = col_idx <= row_idx
+        if sliding_window is not None:
+            mask &= (row_idx - col_idx) < sliding_window
+        scores = np.where(mask[None, None, :, :], scores, np.float32(-np.inf))
+
+        max_scores = np.max(scores, axis=-1, keepdims=True)
+        scores -= max_scores
+        np.exp(scores, out=scores)
+        scores /= np.sum(scores, axis=-1, keepdims=True)
+        ctx_g[:, :, q_start:q_end, :] = np.matmul(scores, v_g[:, :, k_start:q_end, :])
+
+    ctx = ctx_g.reshape(num_heads, seq_len, head_dim)
     return np.asarray(np.transpose(ctx, (1, 0, 2)).reshape(seq_len, num_heads * head_dim), dtype=np.float32)
+
+
+def apply_logit_softcap_f32(logits: np.ndarray, cap: float) -> np.ndarray:
+    """Apply Gemma 4 final logit softcapping cap * tanh(logits / cap) returning FP32."""
+    if isinstance(cap, bool) or not math.isfinite(cap) or cap < 0.0:
+        raise GoldenError(f"logit softcap must be a non-negative finite number, got {cap!r}")
+    logits_f32 = np.asarray(logits, dtype=np.float32)
+    if not bool(np.isfinite(logits_f32).all()):
+        raise GoldenError("apply_logit_softcap_f32 input contains non-finite values (NaN or Inf)")
+    if cap <= 0.0:
+        return np.array(logits_f32, dtype=np.float32, copy=True)
+    scaled = logits_f32.astype(np.float64) / float(cap)
+    return np.asarray(float(cap) * np.tanh(scaled), dtype=np.float32)
+
+
+def compute_ref_logprobs_and_top1(
+    logits_f32: np.ndarray,
+    target_ids: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Compute exact stable FP64 target log-probs, greedy top-1 IDs, and PPL."""
+    logits = np.asarray(logits_f32, dtype=np.float32)
+    if logits.ndim != MATRIX_NDIM or logits.shape[0] == 0 or logits.shape[1] == 0:
+        raise GoldenError(f"logits_f32 must be a non-empty 2D array [N, V], got shape {list(logits.shape)}")
+    if not bool(np.isfinite(logits).all()):
+        raise GoldenError("logits_f32 contains non-finite values (NaN or Inf)")
+
+    targets = np.asarray(target_ids)
+    if targets.ndim != VECTOR_NDIM or not np.issubdtype(targets.dtype, np.integer):
+        raise GoldenError(
+            f"target_ids must be a 1D integer array, got shape {list(targets.shape)} dtype {targets.dtype}"
+        )
+    if targets.shape[0] != logits.shape[0]:
+        raise GoldenError(f"target_ids length {targets.shape[0]} does not match logits row count {logits.shape[0]}")
+
+    vocab_size = int(logits.shape[1])
+    if int(np.min(targets)) < 0 or int(np.max(targets)) >= vocab_size:
+        raise GoldenError(f"target_ids contains values outside [0, {vocab_size})")
+
+    logits_f64 = logits.astype(np.float64)
+    row_max = np.max(logits_f64, axis=-1, keepdims=True)
+    log_z = np.log(np.sum(np.exp(logits_f64 - row_max), axis=-1))
+    row_idx = np.arange(logits_f64.shape[0])
+    target_logprobs_f64 = (logits_f64[row_idx, targets] - row_max[:, 0]) - log_z
+
+    mean_nll = float(-np.mean(target_logprobs_f64))
+    try:
+        ref_ppl = float(math.exp(mean_nll))
+    except OverflowError as exc:
+        raise GoldenError("computed reference perplexity overflowed") from exc
+    if not math.isfinite(ref_ppl):
+        raise GoldenError("computed reference perplexity is non-finite")
+
+    top1_ids = np.argmax(logits, axis=-1).astype(np.int32)
+    return target_logprobs_f64.astype(np.float32), top1_ids, ref_ppl
+
+
+def build_eval_token_sequence(
+    base_tokens: Sequence[int],
+    *,
+    min_tokens: int | None = None,
+) -> tuple[int, ...]:
+    """Deterministically extend a prompt to at least min_tokens without duplicating leading <bos>."""
+    tokens = tuple(base_tokens)
+    if not tokens:
+        raise GoldenError("token_ids must not be empty")
+    if min_tokens is None:
+        return tokens
+    if type(min_tokens) is not int or min_tokens < MIN_EVAL_TOKENS:
+        raise GoldenError(f"min_tokens must be an integer >= {MIN_EVAL_TOKENS}")
+    if len(tokens) >= min_tokens:
+        return tokens
+    body = tokens[1:] if len(tokens) > 1 else tokens
+    out = list(tokens)
+    while len(out) < min_tokens:
+        out.extend(body[: min_tokens - len(out)])
+    return tuple(out)
 
 
 def build_student_t_activation(
@@ -724,3 +831,223 @@ def capture_activations_package(  # noqa: PLR0913
 
     resolved_revision = revision or _default_revision(input_root)
     return write_package(output_dir, captured, repo_id=repo_id, revision=resolved_revision)
+
+
+@dataclass(slots=True)
+class _LmHeadAccumulator:
+    target_ids: np.ndarray
+    lse_max: np.ndarray
+    lse_sum: np.ndarray
+    target_logits: np.ndarray
+    best_val: np.ndarray
+    best_id: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class _LmHeadEvalResult:
+    lm_head_logits: np.ndarray | None
+    ref_target_logprobs: np.ndarray
+    ref_top1_ids: np.ndarray
+    ref_mean_nll: float
+    ref_ppl: float
+
+
+def _accumulate_lm_head_tile(
+    acc: _LmHeadAccumulator,
+    eval_tile: np.ndarray,
+    tok_start: int,
+    v_start: int,
+) -> None:
+    n_rows = int(eval_tile.shape[0])
+    v_end = v_start + int(eval_tile.shape[1])
+    r_slice = slice(tok_start, tok_start + n_rows)
+
+    local_idx = np.argmax(eval_tile, axis=-1)
+    local_max = eval_tile[np.arange(n_rows), local_idx]
+    tile_f64 = eval_tile.astype(np.float64)
+    tile_max = np.max(tile_f64, axis=-1)
+
+    if v_start == 0:
+        acc.lse_max[r_slice] = tile_max
+        acc.lse_sum[r_slice] = np.sum(np.exp(tile_f64 - tile_max[:, None]), axis=-1)
+        acc.best_val[r_slice] = local_max
+        acc.best_id[r_slice] = local_idx.astype(np.int32)
+    else:
+        new_max = np.maximum(acc.lse_max[r_slice], tile_max)
+        acc.lse_sum[r_slice] = acc.lse_sum[r_slice] * np.exp(acc.lse_max[r_slice] - new_max) + np.sum(
+            np.exp(tile_f64 - new_max[:, None]), axis=-1
+        )
+        acc.lse_max[r_slice] = new_max
+        better = local_max > acc.best_val[r_slice]
+        acc.best_val[r_slice] = np.where(better, local_max, acc.best_val[r_slice])
+        acc.best_id[r_slice] = np.where(better, v_start + local_idx.astype(np.int32), acc.best_id[r_slice])
+
+    targets_chunk = acc.target_ids[r_slice]
+    in_chunk = (targets_chunk >= v_start) & (targets_chunk < v_end)
+    if np.any(in_chunk):
+        local_rows = np.nonzero(in_chunk)[0]
+        acc.target_logits[tok_start + local_rows] = tile_f64[local_rows, targets_chunk[local_rows] - v_start]
+
+
+def _validate_embed_slice(tensor_slice: _TensorSlice, hidden_size: int) -> int:
+    dtype_name = tensor_slice.get_dtype()
+    if dtype_name not in ALLOWED_FLOAT_DTYPES:
+        raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{EMBED_TOKENS_TENSOR}'")
+    shape = list(tensor_slice.get_shape())
+    if len(shape) != MATRIX_NDIM or shape[1] != hidden_size or shape[0] <= 0:
+        raise GoldenError(
+            f"tensor '{EMBED_TOKENS_TENSOR}' shape {shape} incompatible with activation width {hidden_size}"
+        )
+    return int(shape[0])
+
+
+def _finalize_lm_head_result(
+    acc: _LmHeadAccumulator,
+    lm_head_logits: np.ndarray | None,
+) -> _LmHeadEvalResult:
+    target_logprobs_f64 = (acc.target_logits - acc.lse_max) - np.log(acc.lse_sum)
+    ref_mean_nll = float(-np.mean(target_logprobs_f64))
+    try:
+        ref_ppl = float(math.exp(ref_mean_nll))
+    except OverflowError as exc:
+        raise GoldenError("computed reference perplexity overflowed") from exc
+    if not math.isfinite(ref_mean_nll) or not math.isfinite(ref_ppl):
+        raise GoldenError("computed reference metrics are non-finite")
+    return _LmHeadEvalResult(
+        lm_head_logits=lm_head_logits,
+        ref_target_logprobs=target_logprobs_f64.astype(np.float32),
+        ref_top1_ids=acc.best_id,
+        ref_mean_nll=ref_mean_nll,
+        ref_ppl=ref_ppl,
+    )
+
+
+def _eval_lm_head_streaming(  # noqa: PLR0913
+    weight_map: dict[str, Path],
+    lm_head_in_bf16: np.ndarray,
+    target_ids: np.ndarray,
+    *,
+    softcap: float,
+    logit_start: int | None,
+    vocab_chunk_size: int = MATMUL_ROW_CHUNK,
+) -> _LmHeadEvalResult:
+    seq_len, hidden_size = lm_head_in_bf16.shape
+    num_targets = int(target_ids.shape[0])
+    lm_head_in_f32 = lm_head_in_bf16.astype(np.float32)
+
+    shard_path = weight_map[EMBED_TOKENS_TENSOR]
+    with contextlib.ExitStack() as stack:
+        reader = _open_shard(stack, shard_path)
+        tensor_slice = reader.get_slice(EMBED_TOKENS_TENSOR)
+        vocab_size = _validate_embed_slice(tensor_slice, hidden_size)
+
+        lm_head_logits = (
+            np.empty((seq_len - logit_start, vocab_size), dtype=np.float32) if logit_start is not None else None
+        )
+        acc = _LmHeadAccumulator(
+            target_ids=target_ids,
+            lse_max=np.full(num_targets, -np.inf, dtype=np.float64),
+            lse_sum=np.zeros(num_targets, dtype=np.float64),
+            target_logits=np.empty(num_targets, dtype=np.float64),
+            best_val=np.full(num_targets, -np.inf, dtype=np.float32),
+            best_id=np.zeros(num_targets, dtype=np.int32),
+        )
+
+        for v_start in range(0, vocab_size, vocab_chunk_size):
+            v_end = min(v_start + vocab_chunk_size, vocab_size)
+            w_chunk = tensor_slice[v_start:v_end, :].astype(np.float32)
+            for tok_start in range(0, seq_len, LM_HEAD_TOKEN_CHUNK):
+                tok_end = min(tok_start + LM_HEAD_TOKEN_CHUNK, seq_len)
+                raw_tile = np.matmul(lm_head_in_f32[tok_start:tok_end], w_chunk.T)
+                tile = apply_logit_softcap_f32(raw_tile, softcap)
+                if lm_head_logits is not None and logit_start is not None and tok_end > logit_start:
+                    src_lo = max(0, logit_start - tok_start)
+                    dst_lo = max(0, tok_start - logit_start)
+                    dst_hi = tok_end - logit_start
+                    lm_head_logits[dst_lo:dst_hi, v_start:v_end] = tile[src_lo:]
+                eval_end = min(tok_end, num_targets)
+                if tok_start < eval_end:
+                    _accumulate_lm_head_tile(acc, tile[: eval_end - tok_start], tok_start, v_start)
+
+    return _finalize_lm_head_result(acc, lm_head_logits)
+
+
+def capture_runner_eval_package(  # noqa: PLR0913
+    input_dir: Path,
+    output_dir: Path,
+    *,
+    repo_id: str = DEFAULT_QAT_REPO_ID,
+    revision: str = "",
+    layers: Sequence[int] | None = None,
+    token_ids: Sequence[int] | None = None,
+    min_tokens: int | None = None,
+    max_logit_rows: int = DEFAULT_MAX_LOGIT_ROWS,
+    capture_stage_traces: bool = True,
+) -> dict[str, Any]:
+    """Run a streaming CPU Gemma 4 forward pass and package runner eval oracles + stage traces."""
+    if type(max_logit_rows) is not int or max_logit_rows <= 0:
+        raise GoldenError("max_logit_rows must be a positive integer")
+
+    input_root = input_dir.resolve()
+    if not input_root.is_dir():
+        raise GoldenError(f"input directory does not exist: {input_root}")
+
+    cfg = parse_gemma4_text_config(input_root)
+    selected_layers = _select_capture_layers(cfg, layers)
+    selected_set = set(selected_layers)
+    base_tokens = _resolve_token_ids(cfg.vocab_size, token_ids)
+    resolved_tokens = build_eval_token_sequence(base_tokens, min_tokens=min_tokens)
+    if len(resolved_tokens) < MIN_EVAL_TOKENS:
+        raise GoldenError(f"capture_runner_eval_package requires at least {MIN_EVAL_TOKENS} tokens")
+
+    weight_map = load_checkpoint_weight_map(input_root)
+    geometries = _validate_checkpoint_tensors(cfg, weight_map)
+
+    embed_scale = float(ml_dtypes.bfloat16(math.sqrt(cfg.hidden_size)))
+    embed_rows = _read_embed_rows(weight_map, resolved_tokens, cfg.hidden_size)
+    x = np.asarray(embed_rows.astype(np.float32) * np.float32(embed_scale), dtype=np.float32)
+
+    tensors: dict[str, np.ndarray] = {
+        "prompt_token_ids": np.asarray(resolved_tokens, dtype=np.int32),
+    }
+    if capture_stage_traces:
+        tensors["embed_out"] = x.copy()
+
+    unused_captures: dict[str, np.ndarray] = {}
+    for layer_idx in range(cfg.num_hidden_layers):
+        x = _run_layer(
+            x,
+            cfg,
+            layer_idx,
+            geometries[layer_idx],
+            weight_map,
+            capture=False,
+            captured=unused_captures,
+            student_t_inputs=None,
+        )
+        if capture_stage_traces and layer_idx in selected_set:
+            tensors[f"layers.{layer_idx}.out"] = x.copy()
+
+    final_norm_shard = weight_map[FINAL_NORM_TENSOR]
+    with contextlib.ExitStack() as stack:
+        final_readers = {final_norm_shard: _open_shard(stack, final_norm_shard)}
+        final_norm_w = _read_small_tensor(final_readers, weight_map, FINAL_NORM_TENSOR)
+    lm_head_in_bf16 = _rms_norm(x, final_norm_w, cfg.rms_norm_eps).astype(ml_dtypes.bfloat16)
+
+    target_ids = np.asarray(resolved_tokens[1:], dtype=np.int32)
+    logit_start = max(0, len(resolved_tokens) - max_logit_rows) if capture_stage_traces else None
+    lm_eval = _eval_lm_head_streaming(
+        weight_map,
+        lm_head_in_bf16,
+        target_ids,
+        softcap=cfg.final_logit_softcapping,
+        logit_start=logit_start,
+    )
+    if lm_eval.lm_head_logits is not None:
+        tensors["lm_head_logits"] = lm_eval.lm_head_logits
+    tensors["ref_target_logprobs"] = lm_eval.ref_target_logprobs
+    tensors["ref_top1_ids"] = lm_eval.ref_top1_ids
+    tensors["ref_metrics"] = np.array([lm_eval.ref_mean_nll, lm_eval.ref_ppl], dtype=np.float32)
+
+    resolved_revision = revision or _default_revision(input_root)
+    return write_package(output_dir, tensors, repo_id=repo_id, revision=resolved_revision)

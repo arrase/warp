@@ -4,7 +4,7 @@
 #include "warp.h"
 #include "warp/attn/attn.hpp"
 #include "warp/attn/attn_types.hpp"
-#include "warp/kernels/gemma4_primitives.hpp"
+#include "warp/kernels/elementwise.hpp"
 #include "warp/pdl_state.hpp"
 #include "warp/vmm.hpp"
 #include "warp/vmm_arenas.hpp"
@@ -685,7 +685,7 @@ void benchmark_swa_hd256(const AttnBenchEnv& env, std::vector<BenchCase>& cases_
 void benchmark_global_12b_hd512(const AttnBenchEnv& env, const DeviceRopeTable& global_rope,
                                 const ScopedDeviceMem& k_norm_w,
                                 std::vector<BenchCase>& cases_out) {
-    const attn::AttnLayerConfig cfg = make_global_cfg(1, attn::kDefaultGlobal12bSubBlockBytes);
+    const attn::AttnLayerConfig cfg = make_global_cfg(1, attn::kDefaultGlobalSubBlockBytes);
     warp_check(attn::attn_prepare(cfg), "attn_prepare(global 12b)");
 
     const size_t qo_elems = static_cast<size_t>(kCtx4K) * static_cast<size_t>(cfg.n_head) *
@@ -800,7 +800,7 @@ void benchmark_global_12b_hd512(const AttnBenchEnv& env, const DeviceRopeTable& 
 void benchmark_global_26b_hd512(const AttnBenchEnv& env, const DeviceRopeTable& global_rope,
                                 const ScopedDeviceMem& k_norm_w,
                                 std::vector<BenchCase>& cases_out) {
-    const attn::AttnLayerConfig cfg = make_global_cfg(2, attn::kDefaultGlobal26bSubBlockBytes);
+    const attn::AttnLayerConfig cfg = make_global_cfg(2, attn::kDefaultGlobalSubBlockBytes);
     warp_check(attn::attn_prepare(cfg), "attn_prepare(global 26b)");
 
     const size_t qo_elems = static_cast<size_t>(cfg.n_head) * static_cast<size_t>(cfg.head_dim);
@@ -921,7 +921,7 @@ void benchmark_gate_b_prep_append(const AttnBenchEnv& env, const DeviceRopeTable
 
     // Global 12b fused prep + V-only KV append (16Q/1KV HD=512, k_eq_v, VOnly 64 KiB).
     {
-        const attn::AttnLayerConfig cfg = make_global_cfg(1, attn::kDefaultGlobal12bSubBlockBytes);
+        const attn::AttnLayerConfig cfg = make_global_cfg(1, attn::kDefaultGlobalSubBlockBytes);
 
         const size_t qkv_elems = static_cast<size_t>(kChunkTokens) *
                                  static_cast<size_t>(cfg.n_head + cfg.n_kv) *

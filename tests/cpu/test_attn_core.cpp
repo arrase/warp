@@ -237,8 +237,7 @@ TEST(AttnCoreTest, KvBlockGeometryGemma4Layouts) {
     EXPECT_EQ(kDefaultSwaKvLayout, KvStorageLayout::UnifiedKV);
     EXPECT_EQ(kDefaultSwaSubBlockBytes, kKvSubBlock64KiB);
     EXPECT_EQ(kDefaultGlobalKvLayout, KvStorageLayout::VOnly);
-    EXPECT_EQ(kDefaultGlobal12bSubBlockBytes, kKvSubBlock64KiB);
-    EXPECT_EQ(kDefaultGlobal26bSubBlockBytes, kKvSubBlock64KiB);
+    EXPECT_EQ(kDefaultGlobalSubBlockBytes, kKvSubBlock64KiB);
     {
         const AttnLayerConfig default_cfg{};
         EXPECT_EQ(default_cfg.kv_layout, kDefaultSwaKvLayout);

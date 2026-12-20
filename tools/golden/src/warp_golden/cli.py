@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
 
-from warp_golden.activations import STUDENT_T_SEED, capture_activations_package
+from warp_golden.activations import (
+    DEFAULT_MAX_LOGIT_ROWS,
+    STUDENT_T_SEED,
+    capture_activations_package,
+    capture_runner_eval_package,
+)
 from warp_golden.attention import (
     DEFAULT_ATTN_REPO_ID,
     DEFAULT_ATTN_REVISION,
@@ -22,8 +28,73 @@ from warp_golden.package import (
     verify_package,
 )
 
+_HELP_INPUT_DIR = "Local Hugging Face safetensors checkpoint directory."
 _HELP_OUTPUT_DIR = "Output package directory (falls back to WARP_GOLDEN_DIR)."
 _HELP_REPO_ID = "Repository identifier recorded in manifest.json."
+_HELP_REVISION_LOCAL = "Revision identifier recorded in manifest.json (defaults to snapshots/<sha> or 'local')."
+
+
+def _add_capture_runner_eval_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    eval_cap = subparsers.add_parser(
+        "capture-runner-eval",
+        help="Capture Gemma 4 runner stage traces, post-softcap logits, and ref logprobs/top-1.",
+    )
+    eval_cap.add_argument(
+        "--input",
+        type=Path,
+        required=True,
+        help=_HELP_INPUT_DIR,
+    )
+    eval_cap.add_argument(
+        "--output",
+        default="",
+        help=_HELP_OUTPUT_DIR,
+    )
+    eval_cap.add_argument(
+        "--repo-id",
+        default=DEFAULT_QAT_REPO_ID,
+        help=_HELP_REPO_ID,
+    )
+    eval_cap.add_argument(
+        "--revision",
+        default="",
+        help=_HELP_REVISION_LOCAL,
+    )
+    eval_cap.add_argument(
+        "--layers",
+        default=None,
+        help="Comma-separated layer indices to capture when stage traces are enabled (e.g. '0,5,47').",
+    )
+    eval_cap.add_argument(
+        "--token-ids",
+        default=None,
+        help="Comma-separated prompt token IDs (defaults to the pinned 64-token Gemma 4 prompt).",
+    )
+    eval_cap.add_argument(
+        "--tokens-file",
+        type=Path,
+        default=None,
+        help="Path to a JSON integer array or comma/whitespace-separated token IDs file.",
+    )
+    eval_cap.add_argument(
+        "--min-tokens",
+        type=int,
+        default=None,
+        help="Deterministically extend the prompt to at least N tokens without duplicating <bos>.",
+    )
+    eval_cap.add_argument(
+        "--max-logit-rows",
+        type=int,
+        default=DEFAULT_MAX_LOGIT_ROWS,
+        help="Number of trailing rows saved in lm_head_logits when stage traces are enabled.",
+    )
+    eval_cap.add_argument(
+        "--no-stage-traces",
+        action="store_true",
+        help="Omit embed_out, layers.{i}.out, and lm_head_logits for compact long-sequence eval oracles.",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -59,7 +130,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--input",
         type=Path,
         required=True,
-        help="Local Hugging Face safetensors checkpoint directory.",
+        help=_HELP_INPUT_DIR,
     )
     ext.add_argument(
         "--output",
@@ -74,7 +145,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ext.add_argument(
         "--revision",
         default="",
-        help="Revision identifier recorded in manifest.json (defaults to snapshots/<sha> or 'local').",
+        help=_HELP_REVISION_LOCAL,
     )
     ext.add_argument(
         "--layers",
@@ -96,7 +167,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--input",
         type=Path,
         required=True,
-        help="Local Hugging Face safetensors checkpoint directory.",
+        help=_HELP_INPUT_DIR,
     )
     cap.add_argument(
         "--output",
@@ -111,7 +182,7 @@ def _build_parser() -> argparse.ArgumentParser:
     cap.add_argument(
         "--revision",
         default="",
-        help="Revision identifier recorded in manifest.json (defaults to snapshots/<sha> or 'local').",
+        help=_HELP_REVISION_LOCAL,
     )
     cap.add_argument(
         "--layers",
@@ -129,6 +200,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=STUDENT_T_SEED,
         help="Deterministic RNG seed for the heavy-tailed Student-t (nu=3) activation fixture.",
     )
+
+    _add_capture_runner_eval_parser(subparsers)
 
     gen_attn = subparsers.add_parser(
         "generate-attn",
@@ -226,6 +299,53 @@ def _run_capture_activations(args: argparse.Namespace) -> None:
     print(f"captured activation golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
 
 
+def _load_tokens_file(path: Path) -> list[int]:
+    if not path.is_file():
+        raise GoldenError(f"missing --tokens-file: {path}")
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise GoldenError(f"failed to read --tokens-file '{path}': {exc}") from exc
+    if not raw:
+        raise GoldenError(f"--tokens-file '{path}' is empty")
+    if raw.startswith("["):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise GoldenError(f"invalid JSON in --tokens-file '{path}': {exc}") from exc
+        if not isinstance(parsed, list) or not parsed or any(type(v) is not int for v in parsed):
+            raise GoldenError(f"--tokens-file '{path}' must be a non-empty JSON list of integers")
+        return list(parsed)
+    parts = raw.replace(",", " ").split()
+    try:
+        return [int(part) for part in parts]
+    except ValueError as exc:
+        raise GoldenError(f"invalid integer token ID in --tokens-file '{path}'") from exc
+
+
+def _run_capture_runner_eval(args: argparse.Namespace) -> None:
+    if args.token_ids is not None and args.tokens_file is not None:
+        raise GoldenError("--token-ids and --tokens-file are mutually exclusive")
+    tokens = (
+        _load_tokens_file(args.tokens_file)
+        if args.tokens_file is not None
+        else _parse_int_csv(args.token_ids, "--token-ids")
+    )
+    output_dir = _resolve_output_dir(args.output)
+    manifest = capture_runner_eval_package(
+        input_dir=args.input,
+        output_dir=output_dir,
+        repo_id=args.repo_id,
+        revision=args.revision,
+        layers=_parse_int_csv(args.layers, "--layers"),
+        token_ids=tokens,
+        min_tokens=args.min_tokens,
+        max_logit_rows=args.max_logit_rows,
+        capture_stage_traces=not args.no_stage_traces,
+    )
+    print(f"captured runner eval golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
 def _run_generate_attn(args: argparse.Namespace) -> None:
     output_dir = _resolve_output_dir(args.output)
     manifest = generate_attention_package(
@@ -252,6 +372,7 @@ def run_cli(argv: list[str]) -> int:
         "generate-attn": _run_generate_attn,
         "extract-qat": _run_extract_qat,
         "capture-activations": _run_capture_activations,
+        "capture-runner-eval": _run_capture_runner_eval,
         "verify": _run_verify,
     }
     try:

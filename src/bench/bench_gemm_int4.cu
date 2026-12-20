@@ -3,7 +3,7 @@
 #include "l2_flush.hpp"
 #include "warp/cublaslt.hpp"
 #include "warp/cublaslt_executor.hpp"
-#include "warp/kernels/gemma4_primitives.hpp"
+#include "warp/kernels/elementwise.hpp"
 #include "warp/kernels/int4_gemm.hpp"
 #include "warp/kernels/quantize.hpp"
 #include "warp/pdl_state.hpp"

@@ -2,6 +2,7 @@
 #include "warp/safetensors.hpp"
 #include "warp/warp_format.hpp"
 #include "warp/warp_verify.hpp"
+#include "warp/warp_vocab.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1377,6 +1378,538 @@ TEST(WarpFormatTest, WarpWriterEdgeCasesMovePreallocateAndPathContainment) {
 
     EXPECT_EQ(round_up_u64(123ULL, 0ULL), 123ULL);
     EXPECT_EQ(round_up_u64(123ULL, 1ULL), 123ULL);
+}
+
+// Independent clean-room FP64 OCP FP8 E4M3 & UE8M0 oracle for CPU MXFP8 parity testing.
+double decode_e4m3_oracle_f64(uint8_t code) noexcept {
+    const double sign = ((code & 0x80U) != 0U) ? -1.0 : 1.0;
+    const int exp = static_cast<int>((code >> 3U) & 0x0FU);
+    const int mant = static_cast<int>(code & 0x07U);
+    if (exp == 0) {
+        return sign * std::ldexp(static_cast<double>(mant), -9);
+    }
+    return sign * std::ldexp(1.0 + (static_cast<double>(mant) / 8.0), exp - 7);
+}
+
+uint8_t encode_e4m3_oracle_f64(double value) noexcept {
+    static const std::array<double, 127U> kMag = []() {
+        std::array<double, 127U> t{};
+        for (uint8_t c = 0U; c < 127U; ++c) {
+            t[c] = decode_e4m3_oracle_f64(c);
+        }
+        return t;
+    }();
+    const uint8_t sign = std::signbit(value) ? 0x80U : 0x00U;
+    const double a = std::fabs(value);
+    if (a >= 448.0) {
+        return static_cast<uint8_t>(sign | 0x7EU);
+    }
+    const auto hi =
+        static_cast<size_t>(std::upper_bound(kMag.begin(), kMag.end(), a) - kMag.begin());
+    const size_t lo = (hi > 0U) ? (hi - 1U) : 0U;
+    const double d_lo = a - kMag[lo];
+    const double d_hi = kMag[hi] - a;
+    const size_t best = (d_hi < d_lo) ? hi : ((!(d_hi > d_lo) && (lo & 1U) != 0U) ? hi : lo);
+    return static_cast<uint8_t>(sign | static_cast<uint8_t>(best));
+}
+
+uint8_t compute_ue8m0_oracle_f64(double amax) noexcept {
+    if (amax <= 0.0) {
+        return kWarpMxfp8ScaleUnit;
+    }
+    int e = static_cast<int>(std::floor(std::log2(amax / 448.0))) - 1;
+    while (amax > std::ldexp(448.0, e)) {
+        ++e;
+    }
+    return static_cast<uint8_t>(std::clamp(e + 127, 0, 254));
+}
+
+TEST(Mxfp8G32Test, IndexSerializationValidationAndScaleGeometry) {
+    EXPECT_EQ(warp_codec_name(WarpCodec::MXFP8), "MXFP8");
+    EXPECT_EQ(parse_warp_codec("MXFP8"), WarpCodec::MXFP8);
+
+    EXPECT_EQ(warp_mxfp8_scale_bytes(0ULL, 32ULL), 0ULL);
+    EXPECT_EQ(warp_mxfp8_scale_bytes(1ULL, 0ULL), 0ULL);
+    EXPECT_EQ(warp_mxfp8_scale_bytes(1ULL, 16ULL), 0ULL);
+    EXPECT_EQ(warp_mxfp8_scale_bytes(1ULL, 33ULL), 0ULL);
+    EXPECT_EQ(warp_mxfp8_scale_bytes(std::numeric_limits<uint64_t>::max(), 32ULL), 0ULL);
+    EXPECT_EQ(warp_mxfp8_scale_bytes(1ULL, 32ULL), 512ULL);
+    EXPECT_EQ(warp_mxfp8_scale_bytes(64ULL, 128ULL), 512ULL);
+    EXPECT_EQ(warp_mxfp8_scale_bytes(129ULL, 160ULL), 2048ULL);
+    EXPECT_EQ(warp_mxfp8_scale_bytes(262144ULL, 3840ULL), 31457280ULL);
+
+    // Bijection and exact 128x4 swizzle check over non-multiple rows and cols.
+    constexpr uint64_t kRows = 260ULL;
+    constexpr uint64_t kCols = 160ULL;
+    constexpr uint64_t kGroups = kCols / kWarpMxfp8GroupSize;
+    const uint64_t total_scales = warp_mxfp8_scale_bytes(kRows, kCols);
+    ASSERT_EQ(total_scales, 3072ULL);
+    std::vector<uint8_t> seen(static_cast<size_t>(total_scales), 0U);
+    for (uint64_t r = 0; r < kRows; ++r) {
+        for (uint64_t kg = 0; kg < kGroups; ++kg) {
+            const size_t idx = warp_mxfp8_scale_index(r, kg, kCols);
+            ASSERT_LT(idx, seen.size());
+            EXPECT_EQ(seen[idx], 0U) << "collision at row=" << r << " kg=" << kg;
+            seen[idx] = 1U;
+        }
+    }
+    EXPECT_EQ(warp_mxfp8_scale_index(0ULL, 0ULL, 0ULL), 0U);
+    EXPECT_EQ(warp_mxfp8_scale_index(0ULL, 0ULL, 31ULL), 0U);
+
+    // Serialize -> parse -> validate round-trip for a valid MXFP8 tensor descriptor.
+    WarpTensorDesc desc;
+    desc.name = "lm_head.weight";
+    desc.section = "dense";
+    desc.codec = WarpCodec::MXFP8;
+    desc.shape = {130ULL, 160ULL};
+    desc.data_offset = 0ULL;
+    desc.data_size = 130ULL * 160ULL;
+    desc.scales_offset = round_up_u64(desc.data_size, kWarpPlaneAlign);
+    desc.scales_size = warp_mxfp8_scale_bytes(130ULL, 160ULL);
+    desc.scales_dtype = std::string(kWarpMxfp8ScalesDtype);
+    desc.scale_layout = std::string(kWarpMxfp8ScaleLayout);
+    desc.group_size = kWarpMxfp8GroupSize;
+
+    WarpTensorIndex idx;
+    idx.schema_version = 1U;
+    idx.tensors.push_back(desc);
+
+    const std::string json_text = serialize_tensor_index(idx);
+    const nlohmann::json parsed_json = nlohmann::json::parse(json_text);
+    EXPECT_FALSE(parsed_json.at("tensors").at(0).contains("codes_layout"));
+
+    auto parsed_idx = parse_tensor_index(json_text);
+    ASSERT_TRUE(parsed_idx.ok()) << parsed_idx.error;
+    ASSERT_EQ(parsed_idx.value->tensors.size(), 1U);
+    EXPECT_EQ(parsed_idx.value->tensors[0].codec, WarpCodec::MXFP8);
+    EXPECT_TRUE(parsed_idx.value->tensors[0].codes_layout.empty());
+
+    SectionEntry sec{};
+    std::memcpy(sec.name.data(), "dense", 5U);
+    sec.size = desc.scales_offset + desc.scales_size;
+    EXPECT_TRUE(
+        validate_tensor_index(*parsed_idx.value, std::span<const SectionEntry, 1>(&sec, 1)).ok());
+
+    // Negative index validation checks.
+    auto expect_invalid = [&](const auto& mutator) {
+        WarpTensorIndex bad = *parsed_idx.value;
+        mutator(bad.tensors[0]);
+        EXPECT_FALSE(validate_tensor_index(bad, std::span<const SectionEntry, 1>(&sec, 1)).ok());
+    };
+    expect_invalid([](WarpTensorDesc& d) { d.shape = {130ULL}; });
+    expect_invalid([](WarpTensorDesc& d) { d.shape = {130ULL, 48ULL}; });
+    expect_invalid([](WarpTensorDesc& d) { d.scales_dtype = "F16"; });
+    expect_invalid([](WarpTensorDesc& d) { d.scale_layout = "tile_n64_k32"; });
+    expect_invalid([](WarpTensorDesc& d) { d.codes_layout = "row_k_lo_hi"; });
+    expect_invalid([](WarpTensorDesc& d) { d.group_size = 64U; });
+    expect_invalid([](WarpTensorDesc& d) { d.data_size -= 1ULL; });
+    expect_invalid([](WarpTensorDesc& d) { d.scales_size -= 1ULL; });
+    expect_invalid([](WarpTensorDesc& d) { d.scales_offset += 64ULL; });
+}
+
+TEST(Mxfp8G32Test, QuantizerCleanRoomFp64OracleParityEdgeCasesAndRowRanges) {
+    // Edge-case matrix: 1 row x 8 groups (256 cols) mirroring GPU Phase 05 edge cases.
+    constexpr uint64_t kEdgeCols = 8ULL * kWarpMxfp8GroupSize;
+    std::vector<uint16_t> edge_bf16(static_cast<size_t>(kEdgeCols), 0U);
+    for (size_t j = 0U; j < 32U; ++j) {
+        edge_bf16[j] = ((j & 1U) != 0U) ? 0x8000U : 0x0000U;        // Group 0: +/-0.0
+        edge_bf16[192U + j] = static_cast<uint16_t>(1U + (j * 4U)); // Group 6: BF16 subnormals
+    }
+    edge_bf16[32U + 0U] = 0x43E0U;             // Group 1: +448.0 -> scale 0x7F
+    edge_bf16[32U + 1U] = 0xC3E0U;             // -448.0
+    edge_bf16[32U + 2U] = f32_to_bf16(432.0F); // Exact E4M3 tie -> 0x7E
+    edge_bf16[32U + 3U] = 0x8000U;             // -0.0 in non-zero group -> 0x80
+    edge_bf16[32U + 4U] = f32_to_bf16(1.0F);
+    edge_bf16[32U + 5U] = f32_to_bf16(-1.0F);
+    edge_bf16[64U + 0U] = 0x43E1U; // Group 2: 450.0 -> scale 0x80
+    edge_bf16[64U + 1U] = f32_to_bf16(-224.0F);
+    edge_bf16[96U + 0U] = 0x4360U; // Group 3: 224.0 -> scale 0x7E
+    edge_bf16[96U + 1U] = f32_to_bf16(-1.0F);
+    edge_bf16[128U + 0U] = 0x477EU; // Group 4: 65024.0 -> scale 0x87
+    edge_bf16[128U + 1U] = f32_to_bf16(-1024.0F);
+    edge_bf16[160U + 0U] = 0x7F7FU; // Group 5: max finite BF16 -> scale 0xF7 (!= 0xFF)
+    edge_bf16[160U + 1U] = 0xFF7FU;
+    edge_bf16[224U + 0U] = f32_to_bf16(1.0F); // Group 7: E4M3 subnormal/underflow ties (scale 0x77)
+    edge_bf16[224U + 1U] = f32_to_bf16(std::ldexp(1.0F, -10) * std::ldexp(1.0F, -8));
+    edge_bf16[224U + 2U] = f32_to_bf16(std::ldexp(1.5F, -9) * std::ldexp(1.0F, -8));
+    edge_bf16[224U + 3U] = f32_to_bf16(std::ldexp(2.5F, -9) * std::ldexp(1.0F, -8));
+    edge_bf16[224U + 4U] = f32_to_bf16(std::ldexp(7.5F, -9) * std::ldexp(1.0F, -8));
+    edge_bf16[224U + 5U] = f32_to_bf16(std::ldexp(1.0F, -6) * std::ldexp(1.0F, -8));
+    edge_bf16[224U + 6U] = 0x0080U; // smallest normal BF16
+
+    // Sentinel pre-fill to prove every output byte and padded scale cell is explicitly written.
+    std::vector<uint8_t> codes(static_cast<size_t>(kEdgeCols), 0xA5U);
+    std::vector<uint8_t> scales(static_cast<size_t>(warp_mxfp8_scale_bytes(1ULL, kEdgeCols)),
+                                0xA5U);
+    ASSERT_TRUE(quantize_mxfp8_g32_bf16_rows(edge_bf16, 1ULL, kEdgeCols, codes, scales));
+
+    // Compare bit-for-bit against independent FP64 oracle.
+    for (uint64_t kg = 0; kg < 8ULL; ++kg) {
+        const size_t base = static_cast<size_t>(kg * 32ULL);
+        double amax = 0.0;
+        for (size_t j = 0; j < 32U; ++j) {
+            amax = std::max(amax, std::fabs(bf16_to_f64(edge_bf16[base + j])));
+        }
+        const uint8_t exp_scale = compute_ue8m0_oracle_f64(amax);
+        const uint8_t got_scale = scales[warp_mxfp8_scale_index(0ULL, kg, kEdgeCols)];
+        EXPECT_EQ(got_scale, exp_scale) << "kg=" << kg;
+        EXPECT_NE(got_scale, kWarpMxfp8ScaleNaN) << "kg=" << kg;
+        const int e = static_cast<int>(exp_scale) - 127;
+        for (size_t j = 0; j < 32U; ++j) {
+            const uint8_t exp_code =
+                (amax == 0.0)
+                    ? 0U
+                    : encode_e4m3_oracle_f64(std::ldexp(bf16_to_f64(edge_bf16[base + j]), -e));
+            EXPECT_EQ(codes[base + j], exp_code) << "kg=" << kg << " j=" << j;
+        }
+    }
+    EXPECT_EQ(scales[warp_mxfp8_scale_index(0ULL, 0ULL, kEdgeCols)], 0x7FU);
+    EXPECT_EQ(scales[warp_mxfp8_scale_index(0ULL, 1ULL, kEdgeCols)], 0x7FU);
+    EXPECT_EQ(scales[warp_mxfp8_scale_index(0ULL, 2ULL, kEdgeCols)], 0x80U);
+    EXPECT_EQ(scales[warp_mxfp8_scale_index(0ULL, 3ULL, kEdgeCols)], 0x7EU);
+    EXPECT_EQ(scales[warp_mxfp8_scale_index(0ULL, 4ULL, kEdgeCols)], 0x87U);
+    EXPECT_EQ(scales[warp_mxfp8_scale_index(0ULL, 5ULL, kEdgeCols)], 0xF7U);
+    EXPECT_EQ(scales[warp_mxfp8_scale_index(0ULL, 6ULL, kEdgeCols)], 0x00U);
+    EXPECT_EQ(codes[32U + 0U], 0x7EU);
+    EXPECT_EQ(codes[32U + 1U], 0xFEU);
+    EXPECT_EQ(codes[32U + 2U], 0x7EU);
+    EXPECT_EQ(codes[32U + 3U], 0x80U);
+    for (size_t j = 0; j < 32U; ++j) {
+        EXPECT_EQ(codes[j], 0x00U);
+    }
+
+    // Exhaustive bit-exact check over ALL 65,280 finite BF16 bit patterns (2040 groups of 32).
+    {
+        constexpr uint64_t kAllFiniteCols = 65280ULL;
+        std::vector<uint16_t> all_bf16;
+        all_bf16.reserve(static_cast<size_t>(kAllFiniteCols));
+        for (uint32_t raw = 0U; raw <= 0xFFFFU; ++raw) {
+            if ((raw & 0x7F80U) != 0x7F80U) {
+                all_bf16.push_back(static_cast<uint16_t>(raw));
+            }
+        }
+        ASSERT_EQ(all_bf16.size(), kAllFiniteCols);
+        std::vector<uint8_t> all_codes(static_cast<size_t>(kAllFiniteCols), 0xA5U);
+        std::vector<uint8_t> all_scales(
+            static_cast<size_t>(warp_mxfp8_scale_bytes(1ULL, kAllFiniteCols)), 0xA5U);
+        ASSERT_TRUE(
+            quantize_mxfp8_g32_bf16_rows(all_bf16, 1ULL, kAllFiniteCols, all_codes, all_scales));
+        for (uint64_t kg = 0; kg < kAllFiniteCols / kWarpMxfp8GroupSize; ++kg) {
+            const size_t base = static_cast<size_t>(kg * kWarpMxfp8GroupSize);
+            double amax = 0.0;
+            for (size_t j = 0; j < 32U; ++j) {
+                amax = std::max(amax, std::fabs(bf16_to_f64(all_bf16[base + j])));
+            }
+            const uint8_t exp_scale = compute_ue8m0_oracle_f64(amax);
+            ASSERT_EQ(all_scales[warp_mxfp8_scale_index(0ULL, kg, kAllFiniteCols)], exp_scale)
+                << "kg=" << kg;
+            const int e = static_cast<int>(exp_scale) - 127;
+            for (size_t j = 0; j < 32U; ++j) {
+                const uint8_t exp_code =
+                    (amax == 0.0)
+                        ? 0U
+                        : encode_e4m3_oracle_f64(std::ldexp(bf16_to_f64(all_bf16[base + j]), -e));
+                ASSERT_EQ(all_codes[base + j], exp_code) << "kg=" << kg << " j=" << j;
+            }
+        }
+    }
+
+    // Multi-tile matrix + row-range chunk parity + 0x7F pad audit.
+    // 135 rows x 160 cols = 21,600 elements (covers > 128 rows and non-multiple-of-4 k_groups=5).
+    constexpr uint64_t kRows = 135ULL;
+    constexpr uint64_t kCols = 160ULL;
+    std::vector<uint16_t> full_bf16(static_cast<size_t>(kRows * kCols), 0U);
+    uint32_t bit_cursor = 0U;
+    for (uint16_t& elem : full_bf16) {
+        while ((bit_cursor & 0x7F80U) == 0x7F80U) {
+            bit_cursor = (bit_cursor + 1U) & 0xFFFFU;
+        }
+        elem = static_cast<uint16_t>(bit_cursor);
+        bit_cursor = (bit_cursor + 3U) & 0xFFFFU;
+    }
+
+    std::vector<uint8_t> full_codes(static_cast<size_t>(kRows * kCols), 0xA5U);
+    std::vector<uint8_t> full_scales(static_cast<size_t>(warp_mxfp8_scale_bytes(kRows, kCols)),
+                                     0xA5U);
+    ASSERT_TRUE(quantize_mxfp8_g32_bf16_rows(full_bf16, kRows, kCols, full_codes, full_scales));
+
+    // Verify all active groups against FP64 oracle and all padded scale cells == 0x7F.
+    std::vector<uint8_t> is_active_scale(full_scales.size(), 0U);
+    for (uint64_t r = 0; r < kRows; ++r) {
+        for (uint64_t kg = 0; kg < kCols / kWarpMxfp8GroupSize; ++kg) {
+            const size_t base = static_cast<size_t>((r * kCols) + (kg * kWarpMxfp8GroupSize));
+            double amax = 0.0;
+            for (size_t j = 0; j < 32U; ++j) {
+                amax = std::max(amax, std::fabs(bf16_to_f64(full_bf16[base + j])));
+            }
+            const uint8_t exp_scale = compute_ue8m0_oracle_f64(amax);
+            const size_t s_idx = warp_mxfp8_scale_index(r, kg, kCols);
+            is_active_scale[s_idx] = 1U;
+            ASSERT_EQ(full_scales[s_idx], exp_scale) << "r=" << r << " kg=" << kg;
+            const int e = static_cast<int>(exp_scale) - 127;
+            for (size_t j = 0; j < 32U; ++j) {
+                const uint8_t exp_code =
+                    (amax == 0.0)
+                        ? 0U
+                        : encode_e4m3_oracle_f64(std::ldexp(bf16_to_f64(full_bf16[base + j]), -e));
+                ASSERT_EQ(full_codes[base + j], exp_code)
+                    << "r=" << r << " kg=" << kg << " j=" << j;
+            }
+        }
+    }
+    for (size_t i = 0; i < full_scales.size(); ++i) {
+        EXPECT_NE(full_scales[i], kWarpMxfp8ScaleNaN) << "scale byte " << i;
+        if (is_active_scale[i] == 0U) {
+            EXPECT_EQ(full_scales[i], kWarpMxfp8ScaleUnit) << "padded scale byte " << i;
+        }
+    }
+
+    // Verify chunked row-range [0, 128) + [128, 135) matches single-shot bit-for-bit.
+    std::vector<uint8_t> chunk_codes(static_cast<size_t>(kRows * kCols), 0xA5U);
+    std::vector<uint8_t> chunk_scales(full_scales.size(), 0xA5U);
+    const std::span<const uint16_t> src_span(full_bf16);
+    const std::span<uint8_t> dst_span(chunk_codes);
+    ASSERT_TRUE(quantize_mxfp8_g32_bf16_row_range(src_span.subspan(0U, 128U * kCols), kRows, kCols,
+                                                  0ULL, 128ULL, dst_span.subspan(0U, 128U * kCols),
+                                                  chunk_scales));
+    ASSERT_TRUE(quantize_mxfp8_g32_bf16_row_range(
+        src_span.subspan(128U * kCols, 7U * kCols), kRows, kCols, 128ULL, kRows,
+        dst_span.subspan(128U * kCols, 7U * kCols), chunk_scales));
+    EXPECT_EQ(chunk_codes, full_codes);
+    EXPECT_EQ(chunk_scales, full_scales);
+
+    // Negative controls: NaN, +/-Inf, bad dims, unaligned row range, buffer mismatches.
+    std::vector<uint16_t> bad_bf16 = edge_bf16;
+    bad_bf16[5] = 0x7FC0U;
+    EXPECT_FALSE(quantize_mxfp8_g32_bf16_rows(bad_bf16, 1ULL, kEdgeCols, codes, scales));
+    bad_bf16[5] = 0x7F80U;
+    EXPECT_FALSE(quantize_mxfp8_g32_bf16_rows(bad_bf16, 1ULL, kEdgeCols, codes, scales));
+    bad_bf16[5] = 0xFF80U;
+    EXPECT_FALSE(quantize_mxfp8_g32_bf16_rows(bad_bf16, 1ULL, kEdgeCols, codes, scales));
+    EXPECT_FALSE(quantize_mxfp8_g32_bf16_rows(edge_bf16, 0ULL, kEdgeCols, codes, scales));
+    EXPECT_FALSE(quantize_mxfp8_g32_bf16_rows(edge_bf16, 1ULL, 30ULL, codes, scales));
+    EXPECT_FALSE(quantize_mxfp8_g32_bf16_rows(edge_bf16, 1ULL, kEdgeCols, {}, scales));
+    EXPECT_FALSE(quantize_mxfp8_g32_bf16_rows(edge_bf16, 1ULL, kEdgeCols, codes, {}));
+    EXPECT_FALSE(quantize_mxfp8_g32_bf16_row_range(
+        src_span.subspan(1U * kCols, 127U * kCols), kRows, kCols, 1ULL, 128ULL,
+        dst_span.subspan(1U * kCols, 127U * kCols), chunk_scales));
+}
+
+TEST(WarpVocabTableTest, ParsesDecodesAndPrecomputesTokenFlags) {
+    const std::string tok_json = R"({
+        "version": "1.0",
+        "model": {
+            "type": "BPE",
+            "vocab": {
+                "<pad>": 0,
+                "\u2581hello": 1,
+                "\u2581world! ": 2,
+                "<0x0A>": 3,
+                "<0xC3>": 4,
+                "<0xA9>": 5,
+                "<0xF0>": 6,
+                "<0x9F>": 7,
+                "<0x98>": 8,
+                "<0x80>": 9,
+                "```": 10,
+                "```python\n": 11,
+                "`": 12,
+                "``": 13,
+                "``code": 14,
+                "end``": 15,
+                "\n```\n": 16,
+                "```a```": 17,
+                "````": 18,
+                "done.\t": 19,
+                "   ": 20,
+                "caf\u00e9": 21,
+                "``````": 23,
+                "<0xC0>": 24,
+                "<0xF5>": 25
+            }
+        },
+        "added_tokens": [
+            {"id": 0, "content": "<pad>", "special": true},
+            {"id": 22, "content": "<eos>", "special": true}
+        ]
+    })";
+
+    // Also test loading via WarpVocabTable::load_from_warp from a real .warp file.
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto warp_path = tmp.path / "vocab_test.warp";
+    {
+        auto w = WarpWriter::create(warp_path, WarpArchId::GEMMA4_UNIFIED);
+        ASSERT_TRUE(w.ok()) << w.error;
+        ASSERT_TRUE(w.value
+                        ->write_section("tokenizer", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(tok_json)))
+                        .ok());
+        ASSERT_TRUE(w.value->finalize().ok());
+    }
+    auto wf = WarpFile::open(warp_path);
+    ASSERT_TRUE(wf.ok()) << wf.error;
+
+    auto vocab_res = WarpVocabTable::load_from_warp(*wf.value);
+    ASSERT_TRUE(vocab_res.ok()) << vocab_res.error;
+    const WarpVocabTable& vocab = *vocab_res.value;
+
+    EXPECT_EQ(vocab.vocab_size(), 26U);
+    EXPECT_EQ(vocab.raw_piece(0), "<pad>");
+    EXPECT_EQ(vocab.raw_piece(22), "<eos>");
+    EXPECT_TRUE(vocab.raw_piece(-1).empty());
+    EXPECT_TRUE(vocab.raw_piece(26).empty());
+
+    // Reverse lookup (raw pieces & added_tokens).
+    EXPECT_EQ(vocab.find_token_id("<pad>"), 0);
+    EXPECT_EQ(vocab.find_token_id("\xE2\x96\x81hello"), 1);
+    EXPECT_EQ(vocab.find_token_id("```"), 10);
+    EXPECT_EQ(vocab.find_token_id("<eos>"), 22);
+    EXPECT_EQ(vocab.find_token_id("nonexistent"), std::nullopt);
+
+    // Metaspace and <0xHH> byte-fallback decoding.
+    EXPECT_EQ(vocab.decode_piece(1), " hello");
+    EXPECT_EQ(vocab.decode_piece(2), " world! ");
+    EXPECT_EQ(vocab.decode_piece(3), "\n");
+    EXPECT_EQ(vocab.decode_tokens(std::array<int32_t, 2>{4, 5}), "\xC3\xA9");
+    EXPECT_EQ(vocab.decode_tokens(std::array<int32_t, 4>{6, 7, 8, 9}), "\xF0\x9F\x98\x80");
+    EXPECT_EQ(vocab.decode_tokens(std::array<int32_t, 3>{1, 2, 3}), " hello world! \n");
+    EXPECT_TRUE(vocab.decode_piece(-1).empty());
+    EXPECT_TRUE(vocab.decode_piece(99).empty());
+
+    const auto flags = vocab.token_flags();
+    ASSERT_EQ(flags.size(), 26U);
+
+    // Sentence / newline endings.
+    EXPECT_EQ(flags[1].ends_sentence_or_newline, 0U);
+    EXPECT_EQ(flags[2].ends_sentence_or_newline, 1U);  // " world! " -> trimmed '!'
+    EXPECT_EQ(flags[3].ends_sentence_or_newline, 1U);  // <0x0A> -> '\n'
+    EXPECT_EQ(flags[11].ends_sentence_or_newline, 1U); // "```python\n"
+    EXPECT_EQ(flags[19].ends_sentence_or_newline, 1U); // "done.\t" -> trimmed '.'
+    EXPECT_EQ(flags[20].ends_sentence_or_newline, 0U); // "   "
+
+    // UTF-8 incomplete tail (missing continuation byte count) & leading continuation count flags.
+    EXPECT_EQ(flags[4].utf8_incomplete_tail, 1U); // 0xC3 (2-byte lead, 1 missing)
+    EXPECT_EQ(flags[4].is_utf8_continuation_start, 0U);
+    EXPECT_EQ(flags[4].is_all_utf8_continuation, 0U);
+    EXPECT_EQ(flags[5].utf8_incomplete_tail, 0U); // 0xA9 (1 continuation byte)
+    EXPECT_EQ(flags[5].is_utf8_continuation_start, 1U);
+    EXPECT_EQ(flags[5].is_all_utf8_continuation, 1U);
+    EXPECT_EQ(flags[6].utf8_incomplete_tail, 3U); // 0xF0 (4-byte lead, 3 missing)
+    EXPECT_EQ(flags[6].is_utf8_continuation_start, 0U);
+    EXPECT_EQ(flags[6].is_all_utf8_continuation, 0U);
+    EXPECT_EQ(flags[7].utf8_incomplete_tail, 0U); // 0x9F (1 continuation byte)
+    EXPECT_EQ(flags[7].is_utf8_continuation_start, 1U);
+    EXPECT_EQ(flags[7].is_all_utf8_continuation, 1U);
+    EXPECT_EQ(flags[21].utf8_incomplete_tail, 0U); // "café" (complete UTF-8)
+    EXPECT_EQ(flags[21].is_utf8_continuation_start, 0U);
+    EXPECT_EQ(flags[21].is_all_utf8_continuation, 0U);
+    EXPECT_EQ(flags[24].utf8_incomplete_tail, 0U); // 0xC0 (illegal RFC 3629 lead)
+    EXPECT_EQ(flags[25].utf8_incomplete_tail, 0U); // 0xF5 (illegal RFC 3629 lead)
+
+    // Triple-backtick and split-backtick flags (matching warp::sampling::CodeTracker).
+    EXPECT_EQ(flags[10].fence_count, 1U);
+    EXPECT_EQ(flags[10].leading_backticks, 3U);
+    EXPECT_EQ(flags[10].trailing_backticks, 3U);
+    EXPECT_EQ(flags[10].is_all_backticks, 1U);
+
+    EXPECT_EQ(flags[11].fence_count, 0U); // "```python\n": 3 leading backticks, 0 interior
+    EXPECT_EQ(flags[11].leading_backticks, 3U);
+    EXPECT_EQ(flags[11].trailing_backticks, 0U);
+    EXPECT_EQ(flags[11].is_all_backticks, 0U);
+
+    EXPECT_EQ(flags[12].fence_count, 0U);
+    EXPECT_EQ(flags[12].leading_backticks, 1U);
+    EXPECT_EQ(flags[12].trailing_backticks, 1U);
+    EXPECT_EQ(flags[12].is_all_backticks, 1U);
+
+    EXPECT_EQ(flags[13].fence_count, 0U);
+    EXPECT_EQ(flags[13].leading_backticks, 2U);
+    EXPECT_EQ(flags[13].trailing_backticks, 2U);
+    EXPECT_EQ(flags[13].is_all_backticks, 1U);
+
+    EXPECT_EQ(flags[14].fence_count, 0U);
+    EXPECT_EQ(flags[14].leading_backticks, 2U);
+    EXPECT_EQ(flags[14].trailing_backticks, 0U);
+    EXPECT_EQ(flags[14].is_all_backticks, 0U);
+
+    EXPECT_EQ(flags[15].fence_count, 0U);
+    EXPECT_EQ(flags[15].leading_backticks, 0U);
+    EXPECT_EQ(flags[15].trailing_backticks, 2U);
+    EXPECT_EQ(flags[15].is_all_backticks, 0U);
+
+    EXPECT_EQ(flags[16].fence_count, 1U); // "\n```\n": 1 interior fence
+    EXPECT_EQ(flags[17].fence_count, 0U); // "```a```": 3 leading + 3 trailing
+    EXPECT_EQ(flags[17].leading_backticks, 3U);
+    EXPECT_EQ(flags[17].trailing_backticks, 3U);
+    EXPECT_EQ(flags[18].fence_count, 1U); // "````": 4 backticks all-backticks -> 1 fence
+    EXPECT_EQ(flags[18].leading_backticks, 4U);
+    EXPECT_EQ(flags[18].trailing_backticks, 4U);
+    EXPECT_EQ(flags[18].is_all_backticks, 1U);
+    EXPECT_EQ(flags[23].fence_count, 1U); // "``````": 6 backticks contiguous run -> 1 fence
+    EXPECT_EQ(flags[23].leading_backticks, 6U);
+    EXPECT_EQ(flags[23].is_all_backticks, 1U);
+
+    // Verify contiguous-run fence tracking matches CodeTracker::observe_token across split tokens.
+    auto track_fences = [&](std::span<const int32_t> ids) -> uint32_t {
+        uint32_t fences = 0U;
+        uint32_t pending = 0U;
+        for (const int32_t id : ids) {
+            const warp::sampling::VocabTokenFlags f = flags[static_cast<size_t>(id)];
+            if (f.is_all_backticks != 0U) {
+                const uint32_t prev = pending;
+                pending = std::min<uint32_t>(3U, prev + static_cast<uint32_t>(f.leading_backticks));
+                if (prev < 3U && pending >= 3U) {
+                    ++fences;
+                }
+            } else {
+                const uint32_t prev = pending;
+                const uint32_t lead_total =
+                    std::min<uint32_t>(3U, prev + static_cast<uint32_t>(f.leading_backticks));
+                if (prev < 3U && lead_total >= 3U) {
+                    ++fences;
+                }
+                fences += static_cast<uint32_t>(f.fence_count);
+                const uint32_t trail_sat =
+                    std::min<uint32_t>(3U, static_cast<uint32_t>(f.trailing_backticks));
+                if (trail_sat >= 3U) {
+                    ++fences;
+                }
+                pending = trail_sat;
+            }
+        }
+        return fences;
+    };
+    EXPECT_EQ(track_fences(std::array<int32_t, 3>{12, 12, 12}), 1U); // "`" + "`" + "`"
+    EXPECT_EQ(track_fences(std::array<int32_t, 2>{12, 14}), 1U);     // "`" + "``code"
+    EXPECT_EQ(track_fences(std::array<int32_t, 2>{15, 12}), 1U);     // "end``" + "`"
+    EXPECT_EQ(track_fences(std::array<int32_t, 2>{13, 18}), 1U);     // "``" + "````" -> 1 fence
+    EXPECT_EQ(track_fences(std::array<int32_t, 3>{10, 1, 10}), 2U);  // "```" + " hello" + "```"
+    EXPECT_EQ(track_fences(std::array<int32_t, 1>{11}), 1U);         // "```python\n" -> 1 fence
+    EXPECT_EQ(track_fences(std::array<int32_t, 1>{17}), 2U);         // "```a```" -> 2 fences
+    EXPECT_EQ(track_fences(std::array<int32_t, 1>{23}), 1U);         // "``````" -> 1 fence
+
+    // Array-format Unigram vocab support.
+    const auto arr_vocab = WarpVocabTable::parse_tokenizer_json(
+        R"({"model":{"type":"Unigram","vocab":[["<unk>",0.0],["\u2581hi", -1.5]]}})");
+    ASSERT_TRUE(arr_vocab.ok()) << arr_vocab.error;
+    EXPECT_EQ(arr_vocab.value->vocab_size(), 2U);
+    EXPECT_EQ(arr_vocab.value->decode_piece(1), " hi");
+
+    // Negative controls (including duplicate/conflicting token IDs).
+    EXPECT_FALSE(WarpVocabTable::parse_tokenizer_json("{bad").ok());
+    EXPECT_FALSE(WarpVocabTable::parse_tokenizer_json(R"({})").ok());
+    EXPECT_FALSE(WarpVocabTable::parse_tokenizer_json(R"({"model":{"vocab":{}}})").ok());
+    EXPECT_FALSE(WarpVocabTable::parse_tokenizer_json(R"({"model":{"vocab":{"a":-1}}})").ok());
+    EXPECT_FALSE(WarpVocabTable::parse_tokenizer_json(R"({"model":{"vocab":{"a":5000000}}})").ok());
+    EXPECT_FALSE(WarpVocabTable::parse_tokenizer_json(R"({"model":{"vocab":{"a":1,"b":1}}})").ok());
+    EXPECT_FALSE(
+        WarpVocabTable::parse_tokenizer_json(
+            R"({"model":{"vocab":{"<pad>":0}},"added_tokens":[{"id":0,"content":"<other>"}]})")
+            .ok());
+    EXPECT_FALSE(
+        WarpVocabTable::parse_tokenizer_json(
+            R"({"model":{"vocab":{"a":0}},"added_tokens":[{"id":1,"content":"x"},{"id":1,"content":"y"}]})")
+            .ok());
 }
 
 } // namespace

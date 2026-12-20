@@ -24,6 +24,7 @@ namespace warp::detail {
 namespace {
 
 constexpr uint64_t kStreamChunkBytes = 1ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kTargetMxfp8ChunkBytes = 16ULL * 1024ULL * 1024ULL;
 
 Result<bool> write_bytes_chunked(WarpWriter& writer, std::span<const std::byte> data) {
     size_t offset = 0;
@@ -153,6 +154,170 @@ Result<bool> quantize_planned_int4(const SafetensorsCheckpoint& ckpt, const Plan
                                      num_threads);
 }
 
+struct Mxfp8ChunkJob {
+    std::span<const std::byte> src_data;
+    uint64_t total_rows = 0;
+    uint64_t cols = 0;
+    uint64_t chunk_row0 = 0;
+    uint64_t chunk_row1 = 0;
+    std::span<uint8_t> codes_chunk;
+    std::span<uint8_t> scales_buf;
+    std::string_view tensor_name;
+};
+
+struct Mxfp8ChunkPoolState {
+    const Mxfp8ChunkJob* job = nullptr;
+    uint64_t chunk_tiles = 0;
+    std::atomic<uint64_t> next_tile{0};
+    std::atomic<bool> failed{false};
+    std::atomic<const char*> fatal_err{nullptr};
+};
+
+void run_mxfp8_chunk_worker(Mxfp8ChunkPoolState& state) noexcept {
+    const Mxfp8ChunkJob& job = *state.job;
+    try {
+        std::vector<uint16_t> tile_bf16;
+        while (!state.failed.load()) {
+            const uint64_t local_tile = state.next_tile.fetch_add(1ULL);
+            if (local_tile >= state.chunk_tiles) {
+                return;
+            }
+            const uint64_t r0 = job.chunk_row0 + (local_tile * kWarpMxfp8ScaleTileRows);
+            const uint64_t r1 = std::min<uint64_t>(job.chunk_row1, r0 + kWarpMxfp8ScaleTileRows);
+            const uint64_t tile_rows = r1 - r0;
+            const auto tile_elems = static_cast<size_t>(tile_rows * job.cols);
+            tile_bf16.resize(tile_elems);
+            const auto src_byte_offset = static_cast<size_t>(r0 * job.cols * sizeof(uint16_t));
+            std::memcpy(tile_bf16.data(), job.src_data.data() + src_byte_offset,
+                        tile_elems * sizeof(uint16_t));
+
+            const auto codes_offset = static_cast<size_t>((r0 - job.chunk_row0) * job.cols);
+            if (!quantize_mxfp8_g32_bf16_row_range(
+                    tile_bf16, job.total_rows, job.cols, r0, r1,
+                    job.codes_chunk.subspan(codes_offset, tile_elems), job.scales_buf)) {
+                state.failed.store(true);
+                return;
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        state.fatal_err.store("MXFP8 quantization out of memory");
+        state.failed.store(true);
+    } catch (const std::exception&) {
+        state.fatal_err.store("MXFP8 quantization threw unexpected exception");
+        state.failed.store(true);
+    }
+}
+
+Result<bool> quantize_mxfp8_chunk_tiles(const Mxfp8ChunkJob& job, size_t active_threads) {
+    const uint64_t chunk_rows = job.chunk_row1 - job.chunk_row0;
+    Mxfp8ChunkPoolState state;
+    state.job = &job;
+    state.chunk_tiles = (chunk_rows + kWarpMxfp8ScaleTileRows - 1ULL) / kWarpMxfp8ScaleTileRows;
+
+    if (active_threads <= 1U) {
+        run_mxfp8_chunk_worker(state);
+    } else {
+        std::vector<std::jthread> pool;
+        pool.reserve(active_threads - 1U);
+        for (size_t i = 1; i < active_threads; ++i) {
+            pool.emplace_back(run_mxfp8_chunk_worker, std::ref(state));
+        }
+        run_mxfp8_chunk_worker(state);
+    }
+
+    if (const char* fatal = state.fatal_err.load(); fatal != nullptr) {
+        return Result<bool>::failure(fatal);
+    }
+    if (state.failed.load()) {
+        return Result<bool>::failure("failed to quantize MXFP8 tensor '" +
+                                     std::string(job.tensor_name) +
+                                     "' (non-finite weight or invalid dimensions)");
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> stream_mxfp8_tensor(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
+                                 const PlannedTensor& pt, size_t num_threads,
+                                 uint64_t& dense_written) {
+    const uint64_t total_rows = pt.desc.shape[0];
+    const uint64_t cols = pt.desc.shape[1];
+    const std::string& src_name = pt.src_names[0];
+
+    auto bytes_res = ckpt.tensor_bytes(src_name);
+    if (!bytes_res.ok()) {
+        return Result<bool>::failure(std::move(bytes_res.error));
+    }
+    const std::span<const std::byte> src_data = *bytes_res.value;
+    if (uint64_t expected_src_bytes = 0;
+        !checked_mul_u64(pt.desc.data_size, sizeof(uint16_t), expected_src_bytes) ||
+        src_data.size() != expected_src_bytes) {
+        return Result<bool>::failure("source byte size mismatch for MXFP8 tensor '" + pt.desc.name +
+                                     "'");
+    }
+
+    std::vector<uint8_t> scales_buf(static_cast<size_t>(pt.desc.scales_size));
+
+    uint64_t bytes_per_tile = 0;
+    if (!checked_mul_u64(kWarpMxfp8ScaleTileRows, cols, bytes_per_tile) || bytes_per_tile == 0ULL) {
+        return Result<bool>::failure("tile size overflow for MXFP8 tensor '" + pt.desc.name + "'");
+    }
+    const uint64_t tiles_per_chunk =
+        std::max<uint64_t>(1ULL, kTargetMxfp8ChunkBytes / bytes_per_tile);
+    const uint64_t chunk_rows_cap = tiles_per_chunk * kWarpMxfp8ScaleTileRows;
+
+    const size_t hw = std::max<size_t>(1U, std::thread::hardware_concurrency());
+    const size_t max_threads = std::max<size_t>(hw, 64U);
+    const size_t requested = (num_threads == 0U) ? hw : std::min<size_t>(num_threads, max_threads);
+
+    std::vector<uint8_t> codes_chunk;
+    for (uint64_t chunk_row0 = 0; chunk_row0 < total_rows; chunk_row0 += chunk_rows_cap) {
+        const uint64_t chunk_row1 = std::min<uint64_t>(total_rows, chunk_row0 + chunk_rows_cap);
+        const uint64_t chunk_rows = chunk_row1 - chunk_row0;
+        const uint64_t chunk_tiles =
+            (chunk_rows + kWarpMxfp8ScaleTileRows - 1ULL) / kWarpMxfp8ScaleTileRows;
+        const auto active_threads = static_cast<size_t>(std::min<uint64_t>(requested, chunk_tiles));
+
+        codes_chunk.resize(static_cast<size_t>(chunk_rows * cols));
+        const Mxfp8ChunkJob job{
+            .src_data = src_data,
+            .total_rows = total_rows,
+            .cols = cols,
+            .chunk_row0 = chunk_row0,
+            .chunk_row1 = chunk_row1,
+            .codes_chunk = codes_chunk,
+            .scales_buf = scales_buf,
+            .tensor_name = pt.desc.name,
+        };
+        if (auto q_res = quantize_mxfp8_chunk_tiles(job, active_threads); !q_res.ok()) {
+            ckpt.advise_dontneed(src_name);
+            return q_res;
+        }
+
+        auto w = write_bytes_chunked(writer, std::as_bytes(std::span<const uint8_t>(codes_chunk)));
+        ckpt.advise_dontneed_subrange(src_name, chunk_row0 * cols * sizeof(uint16_t),
+                                      chunk_rows * cols * sizeof(uint16_t));
+        if (!w.ok()) {
+            ckpt.advise_dontneed(src_name);
+            return w;
+        }
+        dense_written += codes_chunk.size();
+    }
+    ckpt.advise_dontneed(src_name);
+
+    if (pt.desc.scales_offset > dense_written) {
+        if (auto z = writer.write_zeros(pt.desc.scales_offset - dense_written); !z.ok()) {
+            return z;
+        }
+        dense_written = pt.desc.scales_offset;
+    }
+    if (auto w = write_bytes_chunked(writer, std::as_bytes(std::span<const uint8_t>(scales_buf)));
+        !w.ok()) {
+        return w;
+    }
+    dense_written += pt.desc.scales_size;
+    return Result<bool>::success(true);
+}
+
 struct DenseWriteSlot {
     const PlannedTensor* pt = nullptr;
     std::vector<uint8_t> codes;
@@ -162,13 +327,18 @@ struct DenseWriteSlot {
 };
 
 Result<bool> write_dense_slot(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
-                              const DenseWriteSlot& slot, uint64_t& dense_written) {
+                              const DenseWriteSlot& slot, size_t num_threads,
+                              uint64_t& dense_written) {
     const PlannedTensor& pt = *slot.pt;
     if (pt.desc.data_offset > dense_written) {
         if (auto z = writer.write_zeros(pt.desc.data_offset - dense_written); !z.ok()) {
             return z;
         }
         dense_written = pt.desc.data_offset;
+    }
+
+    if (pt.desc.codec == WarpCodec::MXFP8) {
+        return stream_mxfp8_tensor(writer, ckpt, pt, num_threads, dense_written);
     }
 
     if (pt.desc.codec != WarpCodec::INT4_SYM_G32) {
@@ -202,6 +372,7 @@ Result<bool> write_dense_slot(WarpWriter& writer, const SafetensorsCheckpoint& c
 struct DenseStreamState {
     WarpWriter* writer = nullptr;
     const SafetensorsCheckpoint* ckpt = nullptr;
+    size_t num_threads = 0;
     std::array<DenseWriteSlot, 2> slots;
     uint64_t dense_written = 0;
     std::atomic<bool> failed{false};
@@ -228,7 +399,8 @@ void run_dense_writer(DenseStreamState& state) noexcept {
                 release_dense_slot(held);
                 return;
             }
-            if (auto res = write_dense_slot(*state.writer, *state.ckpt, slot, state.dense_written);
+            if (auto res = write_dense_slot(*state.writer, *state.ckpt, slot, state.num_threads,
+                                            state.dense_written);
                 !res.ok()) {
                 state.writer_err = std::move(res.error);
                 state.failed.store(true);
@@ -303,6 +475,7 @@ Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoin
     DenseStreamState state;
     state.writer = &writer;
     state.ckpt = &ckpt;
+    state.num_threads = num_threads;
     std::string producer_err;
 
     {

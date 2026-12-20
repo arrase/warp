@@ -1,6 +1,6 @@
 #pragma once
 
-#include "warp/kernels/gemma4_primitives.hpp"
+#include "warp/kernels/elementwise.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

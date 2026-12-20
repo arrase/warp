@@ -73,8 +73,8 @@ warp_add_gpu_test(
 )
 
 warp_add_gpu_test(
-  NAME test_gemma4_primitives_gpu
-  SOURCES test_gemma4_primitives_gpu.cu
+  NAME test_elementwise_gpu
+  SOURCES test_elementwise_gpu.cu
   LIBS warp_kernels_dense_int4
 )
 
@@ -135,6 +135,34 @@ warp_add_gpu_test(
   SOURCES test_attn_negative_gpu.cu
   LIBS warp_attn warp_vmm
 )
+
+warp_add_gpu_test(
+  NAME test_sampling_gpu
+  SOURCES test_sampling_gpu.cu
+  LIBS warp_sampling_gpu warp_kernels_dense_int4
+)
+
+warp_add_gpu_test(
+  NAME test_gemma4_12b_runner_gpu
+  SOURCES test_gemma4_12b_runner_gpu.cu
+  LIBS warp_model_gemma4_12b warp_golden
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warp_add_gpu_test(
+  NAME test_warp_eval_gpu
+  SOURCES test_warp_eval_gpu.cu
+  LIBS warp_eval_core warp_model_gemma4_12b warp_golden
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warp_add_gpu_test(
+  NAME test_bench_l2_gpu
+  SOURCES test_bench_l2_gpu.cu
+  LIBS warp_bench nlohmann_json::nlohmann_json
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_bench_l2_gpu PROPERTIES RUN_SERIAL TRUE)
 
 add_executable(vmm_prot_read_fault
   vmm_prot_read_fault.cu

@@ -1,4 +1,4 @@
-#include "warp/kernels/gemma4_primitives.hpp"
+#include "warp/kernels/elementwise.hpp"
 #include "warp/kernels/pdl.cuh"
 #include "warp/kernels/rope.cuh"
 #include "warp/pdl_state.hpp"
@@ -179,7 +179,7 @@ __global__ void dummy_pdl_kernel(int* out) {
     }
 }
 
-TEST(Gemma4PrimitivesGpuTest, RmsNormF32ToBf16WeightedUnweightedAndRedControl) {
+TEST(ElementwiseGpuTest, RmsNormF32ToBf16WeightedUnweightedAndRedControl) {
     StreamGuard st;
     uint32_t rng = 0x12345678U;
     struct Case {
@@ -234,7 +234,7 @@ TEST(Gemma4PrimitivesGpuTest, RmsNormF32ToBf16WeightedUnweightedAndRedControl) {
     }
 }
 
-TEST(Gemma4PrimitivesGpuTest, RmsNormBf16ToBf16PerHeadAndHidden) {
+TEST(ElementwiseGpuTest, RmsNormBf16ToBf16PerHeadAndHidden) {
     StreamGuard st;
     uint32_t rng = 0x9E3779B9U;
     struct Case {
@@ -277,7 +277,7 @@ TEST(Gemma4PrimitivesGpuTest, RmsNormBf16ToBf16PerHeadAndHidden) {
     }
 }
 
-TEST(Gemma4PrimitivesGpuTest, ResidualAddRmsNormScaleAndFusedNextNorm) {
+TEST(ElementwiseGpuTest, ResidualAddRmsNormScaleAndFusedNextNorm) {
     StreamGuard st;
     uint32_t rng = 0xCAFEBABEU;
     for (const int hidden : std::array<int, 3>{3840, 4608, 99}) {
@@ -341,7 +341,7 @@ TEST(Gemma4PrimitivesGpuTest, ResidualAddRmsNormScaleAndFusedNextNorm) {
     }
 }
 
-TEST(Gemma4PrimitivesGpuTest, GeGluBf16ExactTanh) {
+TEST(ElementwiseGpuTest, GeGluBf16ExactTanh) {
     StreamGuard st;
     uint32_t rng = 0x55AA1234U;
     constexpr double kSqrt2OverPi = 0.7978845608028654;
@@ -383,7 +383,7 @@ TEST(Gemma4PrimitivesGpuTest, GeGluBf16ExactTanh) {
     }
 }
 
-TEST(Gemma4PrimitivesGpuTest, RopeSwaAndProportionalPRopeQuarterBitExactTail) {
+TEST(ElementwiseGpuTest, RopeSwaAndProportionalPRopeQuarterBitExactTail) {
     StreamGuard st;
     uint32_t rng = 0x13572468U;
     const std::vector<int32_t> h_pos = {0, 1, 255, 256, 1023, 1024, 4095, 65535, 262143};
@@ -485,7 +485,7 @@ TEST(Gemma4PrimitivesGpuTest, RopeSwaAndProportionalPRopeQuarterBitExactTail) {
     }
 }
 
-TEST(Gemma4PrimitivesGpuTest, RmsNormHeadsAndStridedRopeFusedQkvBuffers) {
+TEST(ElementwiseGpuTest, RmsNormHeadsAndStridedRopeFusedQkvBuffers) {
     StreamGuard st;
     uint32_t rng = 0x778899AAU;
     constexpr int64_t kRows = 8LL;
@@ -787,7 +787,7 @@ TEST(Gemma4PrimitivesGpuTest, RmsNormHeadsAndStridedRopeFusedQkvBuffers) {
     }
 }
 
-TEST(Gemma4PrimitivesGpuTest, EmbedGatherVramAndMappedPinnedHost) {
+TEST(ElementwiseGpuTest, EmbedGatherVramAndMappedPinnedHost) {
     StreamGuard st;
     uint32_t rng = 0x0BADF00DU;
     constexpr int64_t kVocab = 64LL;
@@ -841,7 +841,7 @@ TEST(Gemma4PrimitivesGpuTest, EmbedGatherVramAndMappedPinnedHost) {
     }
 }
 
-TEST(Gemma4PrimitivesGpuTest, LogitSoftcapF32AccuracyAndTail) {
+TEST(ElementwiseGpuTest, LogitSoftcapF32AccuracyAndTail) {
     StreamGuard st;
     uint32_t rng = 0xDEADBEEFU;
     constexpr float kCap = 30.0F;
@@ -880,7 +880,7 @@ TEST(Gemma4PrimitivesGpuTest, LogitSoftcapF32AccuracyAndTail) {
     }
 }
 
-TEST(Gemma4PrimitivesGpuTest, PdlScopeChainAndCudaGraphBitExact) {
+TEST(ElementwiseGpuTest, PdlScopeChainAndCudaGraphBitExact) {
     StreamGuard st;
     uint32_t rng = 0x2468ACE0U;
     constexpr int64_t kRows = 2LL;
@@ -968,7 +968,7 @@ TEST(Gemma4PrimitivesGpuTest, PdlScopeChainAndCudaGraphBitExact) {
     ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
 }
 
-TEST(Gemma4PrimitivesGpuTest, NegativeLauncherGuardsLeaveSentinelUntouched) {
+TEST(ElementwiseGpuTest, NegativeLauncherGuardsLeaveSentinelUntouched) {
     StreamGuard st;
     DevBuf<float> d_f32(64U);
     DevBuf<__nv_bfloat16> d_bf16(64U);

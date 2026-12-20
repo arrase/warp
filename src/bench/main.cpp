@@ -31,6 +31,9 @@ warp::BenchResult run_selected_bench(const warp::BenchCliOptions& opts) {
     if (opts.self_test) {
         return warp::run_self_test(opts.warmup, opts.iters, opts.device_index);
     }
+    if (opts.level == "l2") {
+        return warp::run_l2_bench(opts);
+    }
     if (opts.suite == "prober") {
         return warp::run_prober_bench(warp::ProberBenchOptions{
             .device_index = opts.device_index,

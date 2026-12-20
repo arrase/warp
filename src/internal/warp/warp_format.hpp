@@ -3,6 +3,7 @@
 #include "warp/hash.hpp"
 #include "warp/safetensors.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -30,6 +31,13 @@ inline constexpr uint32_t kWarpInt4ScaleTileN = 64U;
 inline constexpr std::string_view kWarpInt4ScalesDtype = "F16";
 inline constexpr std::string_view kWarpInt4ScaleLayout = "tile_n64_k32";
 inline constexpr std::string_view kWarpInt4CodesLayout = "row_k_lo_hi";
+inline constexpr uint32_t kWarpMxfp8GroupSize = 32U;
+inline constexpr uint64_t kWarpMxfp8ScaleTileRows = 128ULL;
+inline constexpr uint64_t kWarpMxfp8ScaleTileCols = 4ULL;
+inline constexpr uint8_t kWarpMxfp8ScaleUnit = 0x7FU;
+inline constexpr uint8_t kWarpMxfp8ScaleNaN = 0xFFU;
+inline constexpr std::string_view kWarpMxfp8ScalesDtype = "UE8M0";
+inline constexpr std::string_view kWarpMxfp8ScaleLayout = "tiled_128x4";
 
 enum class WarpArchId : uint8_t {
     GEMMA4_UNIFIED = 1U, // HF model_type "gemma4_unified"
@@ -127,12 +135,15 @@ static_assert(offsetof(WarpHeaderBlock, sections) == 128U);
 // Replaces CR/LF and ASCII control characters so CLI/text output cannot forge log lines.
 [[nodiscard]] inline std::string sanitize_log_text(std::string_view input) {
     std::string out(input);
-    for (char& ch : out) {
-        const auto uc = static_cast<unsigned char>(ch);
-        if (ch == '\n' || ch == '\r' || uc < 0x20U || uc == 0x7FU) {
-            ch = '_';
-        }
-    }
+    std::ranges::replace(out, '\r', '_');
+    std::ranges::replace(out, '\n', '_');
+    std::ranges::replace_if(
+        out,
+        [](char ch) noexcept {
+            const auto uc = static_cast<unsigned char>(ch);
+            return uc < 0x20U || uc == 0x7FU;
+        },
+        '_');
     return out;
 }
 
@@ -150,10 +161,11 @@ static_assert(offsetof(WarpHeaderBlock, sections) == 128U);
 // ---- tensors.index schema (lazy-loaded; never parsed during file open) ----
 
 enum class WarpCodec : uint8_t {
-    INT4_SYM_G32,
-    BF16,
-    F16,
-    F32,
+    INT4_SYM_G32 = 0U,
+    BF16 = 1U,
+    F16 = 2U,
+    F32 = 3U,
+    MXFP8 = 4U,
 };
 
 [[nodiscard]] constexpr std::string_view warp_codec_name(WarpCodec codec) noexcept {
@@ -167,6 +179,8 @@ enum class WarpCodec : uint8_t {
         return "F16";
     case F32:
         return "F32";
+    case MXFP8:
+        return "MXFP8";
     }
     return "";
 }
@@ -188,12 +202,12 @@ struct WarpTensorDesc {
 
     std::vector<WarpFusedSlice> fused_slices;
 
-    // Populated for INT4_SYM_G32 tensors.
+    // Populated for quantized tensors (INT4_SYM_G32 and MXFP8).
     uint64_t scales_offset = 0;
     uint64_t scales_size = 0;
-    std::string scales_dtype; // "F16"
-    std::string scale_layout; // "tile_n64_k32"
-    std::string codes_layout; // "row_k_lo_hi": codes [N, K/2], byte[b] = nib(2b) | nib(2b+1) << 4
+    std::string scales_dtype; // "F16" (INT4_SYM_G32) or "UE8M0" (MXFP8)
+    std::string scale_layout; // "tile_n64_k32" (INT4_SYM_G32) or "tiled_128x4" (MXFP8)
+    std::string codes_layout; // INT4_SYM_G32 only ("row_k_lo_hi"); empty for MXFP8
     uint32_t group_size = 0;
 };
 
@@ -242,6 +256,33 @@ dequantize_int4_sym_g32_rows(std::span<const uint8_t> codes, std::span<const uin
 [[nodiscard]] Result<std::vector<float>> dequantize_int4_sym_g32(std::span<const uint8_t> codes,
                                                                  std::span<const uint16_t> scales,
                                                                  uint64_t n, uint64_t k);
+
+// ---- MXFP8 (VEC32_UE8M0) codec helpers (tiled_128x4 UE8M0 scales) ----
+
+// Returns exact byte size of tiled_128x4 UE8M0 scale tensor (ceil(rows/128)*128 *
+// ceil(cols/128)*4), or 0 on invalid dimensions or overflow.
+[[nodiscard]] uint64_t warp_mxfp8_scale_bytes(uint64_t rows, uint64_t cols) noexcept;
+
+// Returns byte offset of (row, k_group) inside tiled_128x4 UE8M0 scale tensor (matches
+// cublaslt_mxfp8_scale_index), or 0 on invalid cols or overflow.
+[[nodiscard]] size_t warp_mxfp8_scale_index(uint64_t row, uint64_t k_group, uint64_t cols) noexcept;
+
+// Quantizes a [rows, cols] BF16 matrix into row-major E4M3 codes [rows, cols] and tiled_128x4
+// UE8M0 scales (padding initialized to 0x7F, guaranteed != 0xFF). Returns false on invalid
+// dimensions, buffer size mismatch, or non-finite input.
+[[nodiscard]] bool quantize_mxfp8_g32_bf16_rows(std::span<const uint16_t> bf16_rows, uint64_t rows,
+                                                uint64_t cols, std::span<uint8_t> codes_e4m3_out,
+                                                std::span<uint8_t> scales_ue8m0_out) noexcept;
+
+// Quantizes row range [row_begin, row_end) of a [total_rows, cols] BF16 matrix into chunked E4M3
+// codes [(row_end - row_begin), cols] and its disjoint 128-row scale tile slice inside the full
+// padded tiled_128x4 scales_ue8m0_out buffer. row_begin must be a multiple of 128, and row_end
+// must be a multiple of 128 or equal to total_rows.
+[[nodiscard]] bool quantize_mxfp8_g32_bf16_row_range(std::span<const uint16_t> bf16_rows,
+                                                     uint64_t total_rows, uint64_t cols,
+                                                     uint64_t row_begin, uint64_t row_end,
+                                                     std::span<uint8_t> codes_e4m3_out,
+                                                     std::span<uint8_t> scales_ue8m0_out) noexcept;
 
 // ---- High-performance Linux O_DIRECT + buffered fallback reader ----
 

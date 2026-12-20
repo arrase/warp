@@ -14,6 +14,7 @@
 #include <new>
 #include <nlohmann/json.hpp>
 #include <numeric>
+#include <optional>
 #include <semaphore>
 #include <span>
 #include <sstream>
@@ -363,7 +364,7 @@ void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
 
 void verify_tensor_index_section(int fd, const SectionEntry& index_sec,
                                  std::span<const SectionEntry> active_sections,
-                                 VerifyReport& report) {
+                                 VerifyReport& report, std::optional<WarpTensorIndex>& out_index) {
     auto idx_text = read_section_text_fd(fd, index_sec);
     if (!idx_text.ok()) {
         report.errors.push_back(std::move(idx_text.error));
@@ -377,18 +378,82 @@ void verify_tensor_index_section(int fd, const SectionEntry& index_sec,
     report.tensor_count = parsed.value->tensors.size();
     if (auto valid_idx = validate_tensor_index(*parsed.value, active_sections); !valid_idx.ok()) {
         report.errors.push_back(std::move(valid_idx.error));
+        return;
     }
+    out_index = std::move(*parsed.value);
 }
 
 void verify_meta_and_index(int fd, uint32_t arch_id, std::span<const SectionEntry> active_sections,
-                           VerifyReport& report) {
+                           VerifyReport& report, std::optional<WarpTensorIndex>& out_index) {
     for (const SectionEntry& sec : active_sections) {
         const std::string_view name = section_entry_name(sec);
         if (name == "meta") {
             verify_meta_section(fd, sec, arch_id, active_sections, report.errors);
         } else if (name == "tensors.index") {
-            verify_tensor_index_section(fd, sec, active_sections, report);
+            verify_tensor_index_section(fd, sec, active_sections, report, out_index);
         }
+    }
+}
+
+const SectionEntry* find_active_section(std::span<const SectionEntry> active_sections,
+                                        std::string_view name) noexcept {
+    for (const SectionEntry& sec : active_sections) {
+        if (section_entry_name(sec) == name) {
+            return &sec;
+        }
+    }
+    return nullptr;
+}
+
+Result<bool> verify_mxfp8_tensor_scales(int fd, const WarpTensorDesc& desc,
+                                        uint64_t scales_file_offset, std::vector<std::byte>& buf) {
+    const auto need = static_cast<size_t>(std::min<uint64_t>(kVerifyChunkBytes, desc.scales_size));
+    if (buf.size() < need) {
+        buf.resize(need);
+    }
+
+    uint64_t done = 0;
+    while (done < desc.scales_size) {
+        const auto chunk = static_cast<size_t>(std::min<uint64_t>(desc.scales_size - done, need));
+        if (int err = 0; !read_exact_pread(fd, buf.data(), chunk, scales_file_offset + done, err)) {
+            const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
+            return Result<bool>::failure(
+                std::format("failed reading MXFP8 scales for tensor '{}': {}", desc.name, detail));
+        }
+        if (const void* hit = std::memchr(buf.data(), static_cast<int>(kWarpMxfp8ScaleNaN), chunk);
+            hit != nullptr) {
+            const auto hit_off =
+                static_cast<uint64_t>(static_cast<const std::byte*>(hit) - buf.data());
+            const uint64_t rel_off = done + hit_off;
+            return Result<bool>::failure(std::format(
+                "MXFP8 tensor '{}' contains forbidden UE8M0 NaN scale byte 0xFF at scales "
+                "offset {} (file offset {})",
+                desc.name, rel_off, scales_file_offset + rel_off));
+        }
+        done += chunk;
+    }
+    return Result<bool>::success(true);
+}
+
+void verify_mxfp8_scales(int fd, std::span<const SectionEntry> active_sections,
+                         const WarpTensorIndex& index, std::vector<std::byte>& buf,
+                         std::vector<std::string>& errors) {
+    for (const WarpTensorDesc& desc : index.tensors) {
+        if (desc.codec != WarpCodec::MXFP8) {
+            continue;
+        }
+        const SectionEntry* sec = find_active_section(active_sections, desc.section);
+        if (sec == nullptr || desc.scales_offset > sec->size ||
+            desc.scales_size > sec->size - desc.scales_offset) {
+            continue;
+        }
+
+        const uint64_t scales_file_offset = sec->offset + desc.scales_offset;
+        if (auto res = verify_mxfp8_tensor_scales(fd, desc, scales_file_offset, buf); !res.ok()) {
+            errors.push_back(std::move(res.error));
+        }
+        (void)::posix_fadvise(fd, static_cast<off_t>(scales_file_offset),
+                              static_cast<off_t>(desc.scales_size), POSIX_FADV_DONTNEED);
     }
 }
 
@@ -662,13 +727,18 @@ VerifyReport verify_warp_file(const std::filesystem::path& path, const VerifyOpt
         });
     }
 
-    verify_meta_and_index(fd.get(), block.file_header.arch_id, active_sections, report);
+    std::optional<WarpTensorIndex> parsed_index;
+    verify_meta_and_index(fd.get(), block.file_header.arch_id, active_sections, report,
+                          parsed_index);
 
     if (!options.quick) {
         (void)::posix_fadvise(fd.get(), 0, 0, POSIX_FADV_SEQUENTIAL);
         std::vector<std::byte> io_buf;
         verify_padding_and_gaps(fd.get(), active_sections, actual_file_size, io_buf, report.errors);
         verify_sections_sha256(fd.get(), active_sections, options.num_threads, io_buf, report);
+        if (parsed_index.has_value()) {
+            verify_mxfp8_scales(fd.get(), active_sections, *parsed_index, io_buf, report.errors);
+        }
     }
 
     report.valid = report.errors.empty();

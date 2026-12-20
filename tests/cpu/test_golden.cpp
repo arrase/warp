@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -428,12 +429,18 @@ TEST(GoldenMetricsTest, Kld1D2D3DAndShiftInvariance) {
     ASSERT_TRUE(kl1.ok()) << kl1.error;
     EXPECT_NEAR(*kl1.value, expected_row_kl, 1e-14);
 
-    // Shift invariance with large logits (verifies stable log_softmax).
+    // Shift invariance with large logits (verifies stable log_softmax without cancellation).
     const std::vector<double> r1_shifted{1000.0, 1000.0};
     const std::vector<double> g1_shifted{-500.0, -500.0 + std::log(3.0)};
     const auto kl1_shifted = kld(r1_shifted, g1_shifted, s1);
     ASSERT_TRUE(kl1_shifted.ok()) << kl1_shifted.error;
     EXPECT_NEAR(*kl1_shifted.value, expected_row_kl, 1e-13);
+
+    // Extreme shift [1e17, 1e17] where (max + log(2)) loses log(2) in FP64.
+    const std::vector<double> r1_extreme{1e17, 1e17};
+    const auto kl1_extreme = kld(r1_extreme, g1, s1);
+    ASSERT_TRUE(kl1_extreme.ok()) << kl1_extreme.error;
+    EXPECT_NEAR(*kl1_extreme.value, expected_row_kl, 1e-14);
 
     // 2D [T=2, V=2]: row 0 exact (KL=0), row 1 KL=expected_row_kl -> mean = 0.5 * expected_row_kl.
     const std::vector<double> r2{1.0, 2.0, 0.0, 0.0};
@@ -826,6 +833,225 @@ TEST(HashTest, Sha256FileRejectsFifoWithoutBlockingDirectoryAndUnreadableFile) {
         (void)::chmod(locked.c_str(), 0600);
         EXPECT_FALSE(locked_res.ok());
     }
+}
+
+TEST(GoldenPackageTest, ReadI32AndTypeMismatchGuards) {
+    ScopedTempDir tmp;
+    const auto sf_path = tmp.path / "eval.safetensors";
+
+    const std::array<int32_t, 6> ids{
+        2, 105, -7, 0, std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::min()};
+    const std::array<float, 2> lps{-0.5F, -1.25F};
+
+    const size_t ids_bytes = ids.size() * sizeof(int32_t);
+    const size_t lps_bytes = lps.size() * sizeof(float);
+    std::vector<std::byte> payload(ids_bytes + lps_bytes);
+    std::memcpy(payload.data(), ids.data(), ids_bytes);
+    std::memcpy(payload.data() + ids_bytes, lps.data(), lps_bytes);
+
+    const std::string sf_hdr =
+        nlohmann::json(
+            {
+                {"prompt_token_ids",
+                 {{"dtype", "I32"}, {"shape", {6}}, {"data_offsets", {0, ids_bytes}}}},
+                {"empty_i32",
+                 {{"dtype", "I32"}, {"shape", {0}}, {"data_offsets", {ids_bytes, ids_bytes}}}},
+                {"ref_target_logprobs",
+                 {{"dtype", "F32"},
+                  {"shape", {2}},
+                  {"data_offsets", {ids_bytes, ids_bytes + lps_bytes}}}},
+            })
+            .dump();
+    write_safetensors_raw(sf_path, sf_hdr.size(), sf_hdr, payload);
+    const auto hash = sha256_file(sf_path);
+    ASSERT_TRUE(hash.ok()) << hash.error;
+
+    write_json(tmp.path / "manifest.json",
+               nlohmann::json({{"schema_version", 1},
+                               {"repo_id", "warp/i32-test"},
+                               {"revision", "v0"},
+                               {"files_sha256", {{"eval.safetensors", *hash.value}}},
+                               {"tensors",
+                                {{{"name", "prompt_token_ids"},
+                                  {"file", "eval.safetensors"},
+                                  {"dtype", "I32"},
+                                  {"shape", {6}}},
+                                 {{"name", "empty_i32"},
+                                  {"file", "eval.safetensors"},
+                                  {"dtype", "I32"},
+                                  {"shape", {0}}},
+                                 {{"name", "ref_target_logprobs"},
+                                  {"file", "eval.safetensors"},
+                                  {"dtype", "F32"},
+                                  {"shape", {2}}}}}}));
+
+    const auto pkg_res = GoldenPackage::open(tmp.path);
+    ASSERT_TRUE(pkg_res.ok()) << pkg_res.error;
+    const GoldenPackage& pkg = *pkg_res.value;
+
+    const GoldenTensorEntry* ids_entry = pkg.find_tensor("prompt_token_ids");
+    ASSERT_NE(ids_entry, nullptr);
+    EXPECT_EQ(ids_entry->dtype, DType::I32);
+
+    const auto got_ids = pkg.read_i32("prompt_token_ids");
+    ASSERT_TRUE(got_ids.ok()) << got_ids.error;
+    EXPECT_EQ(*got_ids.value, (std::vector<int32_t>(ids.begin(), ids.end())));
+
+    const auto got_empty = pkg.read_i32("empty_i32");
+    ASSERT_TRUE(got_empty.ok()) << got_empty.error;
+    EXPECT_TRUE(got_empty.value->empty());
+
+    // Float reads on I32 and I32 reads on F32/absent tensors must fail cleanly.
+    EXPECT_FALSE(pkg.read_f32("prompt_token_ids").ok());
+    EXPECT_FALSE(pkg.read_f64("prompt_token_ids").ok());
+    EXPECT_FALSE(pkg.read_i32("ref_target_logprobs").ok());
+    EXPECT_FALSE(pkg.read_i32("absent").ok());
+}
+
+TEST(GoldenMetricsTest, PplFromLogprobsAndValidation) {
+    const std::vector<double> lps{-std::log(2.0), -std::log(4.0)};
+    const auto ppl = ppl_from_logprobs(lps);
+    ASSERT_TRUE(ppl.ok()) << ppl.error;
+    EXPECT_NEAR(*ppl.value, std::sqrt(8.0), 1e-14);
+
+    // Tiny positive rounding jitter within 1e-6 clamps cleanly to PPL = 1.0.
+    const std::vector<double> jitter{0.0, 5e-7};
+    const auto jitter_ppl = ppl_from_logprobs(jitter);
+    ASSERT_TRUE(jitter_ppl.ok()) << jitter_ppl.error;
+    EXPECT_DOUBLE_EQ(*jitter_ppl.value, 1.0);
+
+    // Negative controls: empty, positive logprob > 1e-6, NaN, Inf, and exp overflow.
+    EXPECT_FALSE(ppl_from_logprobs(std::vector<double>{}).ok());
+    EXPECT_FALSE(ppl_from_logprobs(std::vector<double>{-0.1, 1e-3}).ok());
+    EXPECT_FALSE(
+        ppl_from_logprobs(std::vector<double>{-0.1, std::numeric_limits<double>::quiet_NaN()})
+            .ok());
+    EXPECT_FALSE(
+        ppl_from_logprobs(std::vector<double>{-0.1, -std::numeric_limits<double>::infinity()})
+            .ok());
+    EXPECT_FALSE(ppl_from_logprobs(std::vector<double>{-1000.0}).ok());
+}
+
+TEST(GoldenMetricsTest, ForcedScoreAgreementPassFailQuantilesAndRedControls) {
+    const std::vector<double> ref{-1.0, -2.0, -0.5, -1.5};
+
+    // Exact match.
+    const ForcedScoreReport exact = forced_score_agreement(ref, ref);
+    EXPECT_TRUE(exact.passed) << exact.error;
+    EXPECT_DOUBLE_EQ(exact.abs_delta_nats.mean, 0.0);
+    EXPECT_DOUBLE_EQ(exact.abs_delta_nats.p95, 0.0);
+    EXPECT_DOUBLE_EQ(exact.abs_delta_nats.p99, 0.0);
+    EXPECT_DOUBLE_EQ(exact.abs_delta_nats.max, 0.0);
+    EXPECT_DOUBLE_EQ(exact.mean_signed_delta_nats, 0.0);
+    EXPECT_NEAR(exact.ref_ppl, std::exp(1.25), 1e-14);
+    EXPECT_DOUBLE_EQ(exact.got_ppl, exact.ref_ppl);
+
+    // Pass strictly below 0.05.
+    const std::vector<double> near_got{-1.02, -2.02, -0.52, -1.52};
+    const ForcedScoreReport pass_rep = forced_score_agreement(ref, near_got, 0.05);
+    EXPECT_TRUE(pass_rep.passed) << pass_rep.error;
+    EXPECT_NEAR(pass_rep.abs_delta_nats.mean, 0.02, 1e-15);
+    EXPECT_NEAR(pass_rep.mean_signed_delta_nats, -0.02, 1e-15);
+
+    // Red-control: exact boundary == 0.05 (using zero-baseline ref so -0.05 - 0.0 == -0.05
+    // bit-exact in IEEE-754) and above 0.05 must both fail (strict <).
+    const std::vector<double> boundary_ref{0.0, 0.0};
+    const std::vector<double> boundary_got{-0.05, -0.05};
+    const ForcedScoreReport boundary_rep = forced_score_agreement(boundary_ref, boundary_got, 0.05);
+    EXPECT_FALSE(boundary_rep.passed);
+    EXPECT_DOUBLE_EQ(boundary_rep.abs_delta_nats.mean, 0.05);
+    EXPECT_FALSE(boundary_rep.error.empty());
+
+    const std::vector<double> bad_got{-1.06, -2.06, -0.56, -1.56};
+    const ForcedScoreReport bad_rep = forced_score_agreement(ref, bad_got, 0.05);
+    EXPECT_FALSE(bad_rep.passed);
+    EXPECT_NEAR(bad_rep.abs_delta_nats.mean, 0.06, 1e-15);
+
+    // Tail percentiles p95 / p99 / max on 101 samples (deltas 0.0000 .. 0.0500 step 0.0005).
+    std::vector<double> q_ref(101U, -2.0);
+    std::vector<double> q_got(101U, -2.0);
+    for (size_t i = 0; i < 101U; ++i) {
+        q_got[i] = q_ref[i] - (static_cast<double>(i) * 0.0005);
+    }
+    const ForcedScoreReport q_rep = forced_score_agreement(q_ref, q_got, 0.05);
+    EXPECT_TRUE(q_rep.passed) << q_rep.error;
+    EXPECT_NEAR(q_rep.abs_delta_nats.mean, 0.025, 1e-14);
+    EXPECT_NEAR(q_rep.abs_delta_nats.p95, 0.0475, 1e-14);
+    EXPECT_NEAR(q_rep.abs_delta_nats.p99, 0.0495, 1e-14);
+    EXPECT_NEAR(q_rep.abs_delta_nats.max, 0.05, 1e-14);
+
+    // Negative controls: empty, size mismatch, NaN, positive logprob, invalid threshold.
+    EXPECT_FALSE(forced_score_agreement(std::vector<double>{}, std::vector<double>{}).passed);
+    EXPECT_FALSE(forced_score_agreement(ref, std::vector<double>{-1.0, -2.0}).passed);
+    EXPECT_FALSE(
+        forced_score_agreement(
+            ref, std::vector<double>{-1.0, std::numeric_limits<double>::quiet_NaN(), -0.5, -1.5})
+            .passed);
+    EXPECT_FALSE(forced_score_agreement(ref, std::vector<double>{0.2, -2.0, -0.5, -1.5}).passed);
+    EXPECT_FALSE(forced_score_agreement(ref, ref, 0.0).passed);
+    EXPECT_FALSE(forced_score_agreement(ref, ref, -0.05).passed);
+}
+
+TEST(GoldenMetricsTest, DistributionAgreementExactNearTieAndKldFailure) {
+    // Exact match with large shift verifies stable FP64 log_softmax.
+    const std::vector<float> ref_exact{1000.0F, 998.0F,  997.0F,  996.0F,
+                                       -500.0F, -497.0F, -499.0F, -501.0F};
+    const DistributionAgreementReport exact =
+        distribution_agreement(ref_exact, ref_exact, 2, 4, 0.05, 1e-3);
+    EXPECT_TRUE(exact.passed) << exact.error;
+    EXPECT_DOUBLE_EQ(exact.kld_nats.mean, 0.0);
+    EXPECT_DOUBLE_EQ(exact.kld_nats.max, 0.0);
+    EXPECT_EQ(exact.top1_matches, 2ULL);
+    EXPECT_EQ(exact.total_rows, 2ULL);
+    EXPECT_DOUBLE_EQ(exact.top1_match_rate, 1.0);
+
+    // Near-tie tolerance: row 0 matches argmax; row 1 flips between tokens within 0.0005.
+    const std::vector<float> ref_tie{5.0F, 1.0F, 0.0F, 0.0F, 5.0F, 4.9995F, 0.0F, 0.0F};
+    const std::vector<float> got_tie{5.0F, 1.0F, 0.0F, 0.0F, 4.9994F, 5.0F, 0.0F, 0.0F};
+    const DistributionAgreementReport tie_ok =
+        distribution_agreement(ref_tie, got_tie, 2, 4, 0.05, 1e-3);
+    EXPECT_TRUE(tie_ok.passed) << tie_ok.error;
+    EXPECT_EQ(tie_ok.top1_matches, 2ULL);
+    EXPECT_DOUBLE_EQ(tie_ok.top1_match_rate, 1.0);
+
+    const DistributionAgreementReport tie_strict =
+        distribution_agreement(ref_tie, got_tie, 2, 4, 0.05, 1e-4);
+    EXPECT_TRUE(tie_strict.passed) << tie_strict.error;
+    EXPECT_EQ(tie_strict.top1_matches, 1ULL);
+    EXPECT_DOUBLE_EQ(tie_strict.top1_match_rate, 0.5);
+
+    // Red-control KLD failure: row 0 exact (KL=0), row 1 p=[0.5,0.5], q=[0.25,0.75]
+    // KL_row1 = 0.5 * ln(4/3) ~= 0.143841 -> mean ~= 0.0719205 >= 0.05.
+    const float ln3 = static_cast<float>(std::log(3.0));
+    const std::vector<float> ref_kl{2.0F, 0.0F, 0.0F, 0.0F};
+    const std::vector<float> got_kl{2.0F, 0.0F, 0.0F, ln3};
+    const DistributionAgreementReport kl_fail =
+        distribution_agreement(ref_kl, got_kl, 2, 2, 0.05, 1e-3);
+    const double expected_row1_kl = 0.5 * std::log(4.0 / 3.0);
+    EXPECT_FALSE(kl_fail.passed);
+    EXPECT_FALSE(kl_fail.error.empty());
+    EXPECT_NEAR(kl_fail.kld_nats.max, expected_row1_kl, 1e-6);
+    EXPECT_NEAR(kl_fail.kld_nats.mean, 0.5 * expected_row1_kl, 1e-6);
+
+    // Extreme shift [1e17F, 1e17F] avoids catastrophic cancellation in (x - max) - log(sum_exp).
+    const std::vector<float> ref_extreme{1e17F, 1e17F};
+    const std::vector<float> got_extreme{0.0F, ln3};
+    const DistributionAgreementReport extreme_rep =
+        distribution_agreement(ref_extreme, got_extreme, 1, 2, 1.0, 1e-3);
+    EXPECT_TRUE(extreme_rep.passed) << extreme_rep.error;
+    EXPECT_NEAR(extreme_rep.kld_nats.mean, expected_row1_kl, 1e-6);
+
+    // Negative controls: invalid dims, span mismatch, NaN/Inf, invalid tolerances.
+    EXPECT_FALSE(distribution_agreement(ref_kl, got_kl, 0, 2).passed);
+    EXPECT_FALSE(distribution_agreement(ref_kl, got_kl, 2, 0).passed);
+    EXPECT_FALSE(distribution_agreement(ref_kl, got_kl, 3, 2).passed);
+    EXPECT_FALSE(distribution_agreement(
+                     ref_kl,
+                     std::vector<float>{2.0F, 0.0F, std::numeric_limits<float>::quiet_NaN(), 0.0F},
+                     2, 2)
+                     .passed);
+    EXPECT_FALSE(distribution_agreement(ref_kl, ref_kl, 2, 2, 0.0, 1e-3).passed);
+    EXPECT_FALSE(distribution_agreement(ref_kl, ref_kl, 2, 2, 0.05, -1e-3).passed);
 }
 
 } // namespace

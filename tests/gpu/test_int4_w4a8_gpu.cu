@@ -1,5 +1,5 @@
 #include "golden.hpp"
-#include "warp/kernels/gemma4_primitives.hpp"
+#include "warp/kernels/elementwise.hpp"
 #include "warp/kernels/int4_gemm.hpp"
 #include "warp/kernels/quantize.hpp"
 #include "warp/pdl_state.hpp"

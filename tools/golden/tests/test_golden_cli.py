@@ -13,7 +13,7 @@ import pytest
 from safetensors import safe_open
 from safetensors.numpy import save_file
 
-from warp_golden import extract_qat_package
+from warp_golden import extract_qat_package, verify_package, write_package
 from warp_golden.cli import run_cli
 from warp_golden.package import (
     CONFIG_FILENAME,
@@ -901,3 +901,46 @@ def test_extract_qat_missing_v_proj_with_empty_layer_types_fails(tmp_path: Path)
         encoding="utf-8",
     )
     assert run_cli(["extract-qat", "--input", str(ckpt_dir), "--output", str(tmp_path / "out_other_lt")]) == 1
+
+
+def test_i32_tensor_package_write_and_verify_roundtrip(tmp_path: Path) -> None:
+    pkg_dir = tmp_path / "i32_pkg"
+    non_contig = np.array([2, 105, -7, 0, 262143, 2147483647, -2147483648], dtype=np.int32)[::2]
+    assert not non_contig.flags["C_CONTIGUOUS"]
+    tensors = {
+        "prompt_token_ids": non_contig,
+        "ref_target_logprobs": np.array([-0.5, -1.25, -2.0], dtype=np.float32),
+    }
+
+    manifest = write_package(pkg_dir, tensors, repo_id="warp/i32-test", revision="v0")
+    assert verify_package(pkg_dir) == manifest
+    assert run_cli(["verify", str(pkg_dir)]) == 0
+
+    dtypes = {entry["name"]: entry["dtype"] for entry in manifest["tensors"]}
+    assert dtypes == {"prompt_token_ids": "I32", "ref_target_logprobs": "F32"}
+
+    header = _read_safetensors_header(pkg_dir / TENSORS_FILENAME)
+    assert header["prompt_token_ids"]["dtype"] == "I32"
+
+    with safe_open(str(pkg_dir / TENSORS_FILENAME), framework="numpy") as reader:
+        loaded = reader.get_tensor("prompt_token_ids")
+        assert loaded.dtype == np.dtype(np.int32)
+        assert loaded.flags["C_CONTIGUOUS"]
+        assert np.array_equal(loaded, np.ascontiguousarray(non_contig))
+
+    # Unsupported integer dtype (int64) is still rejected.
+    with pytest.raises(GoldenError, match="unsupported dtype"):
+        write_package(
+            tmp_path / "i64_pkg",
+            {"bad_ids": np.array([1, 2, 3], dtype=np.int64)},
+            repo_id="warp/i64-bad",
+            revision="v0",
+        )
+
+    # Tampering I32 dtype declaration in manifest must fail verification.
+    tampered = _load_manifest(pkg_dir)
+    for entry in tampered["tensors"]:
+        if entry["name"] == "prompt_token_ids":
+            entry["dtype"] = "F32"
+    _save_manifest(pkg_dir, tampered)
+    assert run_cli(["verify", str(pkg_dir)]) == 1

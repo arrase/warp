@@ -307,6 +307,65 @@ Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt, const 
     return Result<PlannedTensor>::success(std::move(planned));
 }
 
+Result<PlannedTensor> plan_mxfp8_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
+                                        std::string_view src_name, uint64_t& cursor) {
+    const TensorInfo* info = ckpt.find(src_name);
+    if (info == nullptr) {
+        return Result<PlannedTensor>::failure(
+            std::format("missing required tensor '{}' for MXFP8 '{}'", src_name, name));
+    }
+    if (info->dtype != DType::BF16) {
+        return Result<PlannedTensor>::failure(
+            std::format("MXFP8 tensor '{}' requires BF16 source '{}' (got '{}')", name, src_name,
+                        dtype_name(info->dtype)));
+    }
+    if (info->shape.size() != 2U || info->shape[0] == 0ULL || info->shape[1] == 0ULL) {
+        return Result<PlannedTensor>::failure(
+            std::format("MXFP8 source tensor '{}' must be a non-empty 2D matrix", src_name));
+    }
+    const uint64_t rows = info->shape[0];
+    const uint64_t cols = info->shape[1];
+    if ((cols % kWarpMxfp8GroupSize) != 0ULL) {
+        return Result<PlannedTensor>::failure(std::format(
+            "MXFP8 tensor '{}' requires cols % 32 == 0 (got [{}, {}])", name, rows, cols));
+    }
+
+    uint64_t codes_size = 0;
+    const uint64_t scales_size = warp_mxfp8_scale_bytes(rows, cols);
+    if (!checked_mul_u64(rows, cols, codes_size) || scales_size == 0ULL) {
+        return Result<PlannedTensor>::failure("MXFP8 size overflow for '" + name + "'");
+    }
+
+    uint64_t codes_offset = 0;
+    uint64_t codes_end = 0;
+    if (!checked_round_up_u64(cursor, kWarpPlaneAlign, codes_offset) ||
+        !checked_add_u64(codes_offset, codes_size, codes_end)) {
+        return Result<PlannedTensor>::failure("section overflow on codes for '" + name + "'");
+    }
+    uint64_t scales_offset = 0;
+    uint64_t scales_end = 0;
+    if (!checked_round_up_u64(codes_end, kWarpPlaneAlign, scales_offset) ||
+        !checked_add_u64(scales_offset, scales_size, scales_end)) {
+        return Result<PlannedTensor>::failure("section overflow on scales for '" + name + "'");
+    }
+    cursor = scales_end;
+
+    PlannedTensor planned;
+    planned.desc.name = name;
+    planned.desc.section = "dense";
+    planned.desc.codec = WarpCodec::MXFP8;
+    planned.desc.shape = {rows, cols};
+    planned.desc.data_offset = codes_offset;
+    planned.desc.data_size = codes_size;
+    planned.desc.scales_offset = scales_offset;
+    planned.desc.scales_size = scales_size;
+    planned.desc.scales_dtype = std::string(kWarpMxfp8ScalesDtype);
+    planned.desc.scale_layout = std::string(kWarpMxfp8ScaleLayout);
+    planned.desc.group_size = kWarpMxfp8GroupSize;
+    planned.src_names.emplace_back(src_name);
+    return Result<PlannedTensor>::success(std::move(planned));
+}
+
 Result<bool> append_dense_passthrough(const SafetensorsCheckpoint& ckpt, std::string_view name,
                                       LayoutPlan& plan) {
     auto pt = plan_passthrough_tensor(ckpt, name, "dense", plan.dense_size);
@@ -465,7 +524,8 @@ Result<Gemma4MetaInputs> load_gemma4_inputs(const std::filesystem::path& input_d
     return Result<Gemma4MetaInputs>::success(std::move(out));
 }
 
-Result<LayoutPlan> plan_gemma4_layout(const SafetensorsCheckpoint& ckpt, const Gemma4Config& cfg) {
+Result<LayoutPlan> plan_gemma4_layout(const SafetensorsCheckpoint& ckpt, const Gemma4Config& cfg,
+                                      bool mxfp8_lm_head) {
     LayoutPlan plan;
     auto embed_res = plan_passthrough_tensor(ckpt, "model.language_model.embed_tokens.weight",
                                              "embeddings", plan.embeddings_size);
@@ -473,7 +533,8 @@ Result<LayoutPlan> plan_gemma4_layout(const SafetensorsCheckpoint& ckpt, const G
         return Result<LayoutPlan>::failure(std::move(embed_res.error));
     }
     plan.embed_plan = std::move(*embed_res.value);
-    plan.dense_plan.reserve(static_cast<size_t>((cfg.num_hidden_layers * 11ULL) + 1ULL));
+    plan.dense_plan.reserve(
+        static_cast<size_t>((cfg.num_hidden_layers * 11ULL) + (mxfp8_lm_head ? 2ULL : 1ULL)));
 
     for (uint64_t i = 0; i < cfg.num_hidden_layers; ++i) {
         if (auto r = plan_gemma4_layer(ckpt, cfg, i, plan); !r.ok()) {
@@ -483,6 +544,16 @@ Result<LayoutPlan> plan_gemma4_layout(const SafetensorsCheckpoint& ckpt, const G
     if (auto r = append_dense_passthrough(ckpt, "model.language_model.norm.weight", plan);
         !r.ok()) {
         return Result<LayoutPlan>::failure(std::move(r.error));
+    }
+    if (mxfp8_lm_head) {
+        auto lm_res =
+            plan_mxfp8_tensor(ckpt, "model.language_model.lm_head.weight",
+                              "model.language_model.embed_tokens.weight", plan.dense_size);
+        if (!lm_res.ok()) {
+            return Result<LayoutPlan>::failure(std::move(lm_res.error));
+        }
+        plan.dense_plan.push_back(std::move(*lm_res.value));
+        ++plan.quantized_tensors;
     }
     return Result<LayoutPlan>::success(std::move(plan));
 }

@@ -1,0 +1,362 @@
+#include "fake_vmm_driver.hpp"
+#include "warp.h"
+#include "warp/scheduler/scheduler_core.hpp"
+#include "warp/vmm_arenas.hpp"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+namespace warp::scheduler {
+namespace {
+
+using vmm_test::create_reservoir_or_fail;
+using vmm_test::FakeVmmDriver;
+using vmm_test::make_stream;
+
+GenerationRequest make_request(uint64_t id, int prompt_len, int32_t max_new_tokens,
+                               int32_t seed = 100) {
+    GenerationRequest req{};
+    req.request_id = id;
+    req.max_new_tokens = max_new_tokens;
+    req.prompt_tokens.resize(static_cast<size_t>(prompt_len));
+    for (int i = 0; i < prompt_len; ++i) {
+        req.prompt_tokens[static_cast<size_t>(i)] = seed + i;
+    }
+    return req;
+}
+
+KvArena make_arena_or_fail(PhysicalPageReservoir& res, StreamQuiescer& quiescer, size_t pages) {
+    auto out = KvArena::create(res, quiescer,
+                               KvArenaConfig{.va_capacity_bytes = pages * kVmmPageBytes,
+                                             .sub_block_bytes = kKvSubBlock64KiB,
+                                             .max_pages = pages});
+    EXPECT_TRUE(out.ok());
+    return std::move(*out.value);
+}
+
+TEST(SchedulerCoreTest, StrictP1P2SeparationAndChunkedPrefillQOffset) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x20U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 16U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 4;
+        sc_cfg.max_context_tokens = 4096;
+        sc_cfg.max_chunk_tokens = 128;
+        sc_cfg.enable_prefix_cache = true;
+        sc_cfg.enable_cuda_graphs = true;
+
+        CudaGraphsPoolBudget graphs_budget(4ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        // Idle when empty.
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        EXPECT_EQ(plan.kind, StepKind::Idle);
+
+        // Submit Request 1 (prompt = 300 tokens -> 3 chunks: 128, 128, 44).
+        ASSERT_EQ(sched.submit(make_request(1ULL, 300, 3, 1000)), WARP_OK);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.request_id, 1ULL);
+        EXPECT_EQ(plan.prefill.q_offset, 0);
+        EXPECT_EQ(plan.prefill.chunk_len, 128);
+        EXPECT_EQ(plan.prefill.kv_len_after, 128);
+        EXPECT_FALSE(plan.prefill.is_final_prompt_chunk);
+        EXPECT_EQ(plan.prefill.chunk_tokens.front(), 1000);
+        EXPECT_EQ(plan.prefill.chunk_tokens.back(), 1127);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill), WARP_OK);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.q_offset, 128);
+        EXPECT_EQ(plan.prefill.chunk_len, 128);
+        EXPECT_EQ(plan.prefill.kv_len_after, 256);
+        EXPECT_FALSE(plan.prefill.is_final_prompt_chunk);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill), WARP_OK);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.q_offset, 256);
+        EXPECT_EQ(plan.prefill.chunk_len, 44);
+        EXPECT_EQ(plan.prefill.kv_len_after, 300);
+        EXPECT_TRUE(plan.prefill.is_final_prompt_chunk);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 42, false), WARP_OK);
+
+        // Request 1 is now in Decoding. Submit Request 2 (prompt = 100) while Req 1 is decoding!
+        // Strict P1/P2 separation: next plan MUST be pure PrefillChunk for Req 2 (never mixed).
+        ASSERT_EQ(sched.submit(make_request(2ULL, 100, 2, 5000)), WARP_OK);
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.request_id, 2ULL);
+        EXPECT_EQ(plan.prefill.q_offset, 0);
+        EXPECT_EQ(plan.prefill.chunk_len, 100);
+        EXPECT_TRUE(plan.prefill.is_final_prompt_chunk);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 99, false), WARP_OK);
+
+        // Now BOTH Request 1 and Request 2 are in Decoding -> pure DecodeBatch with live_rows == 2.
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        EXPECT_EQ(plan.decode.live_rows, 2);
+        EXPECT_EQ(plan.decode.graph_bucket_rows, 2);
+        EXPECT_TRUE(plan.decode.use_cuda_graph);
+        EXPECT_EQ(plan.decode.token_ids[0], 42);
+        EXPECT_EQ(plan.decode.token_ids[1], 99);
+        EXPECT_EQ(plan.decode.positions[0], 300);
+        EXPECT_EQ(plan.decode.positions[1], 100);
+        EXPECT_EQ(plan.decode.kv_lens[0], 301);
+        EXPECT_EQ(plan.decode.kv_lens[1], 101);
+        EXPECT_EQ(plan.decode.max_kv_len, 301);
+
+        const std::array<int32_t, 2U> next_toks = {43, 100};
+        const std::array<bool, 2U> fin_flags = {false, true};
+        ASSERT_EQ(sched.complete_decode_step(plan.decode, next_toks, fin_flags), WARP_OK);
+        EXPECT_EQ(sched.active_slot_count(), 1U); // Req 2 finished
+
+        // Req 1 finishes on next decode step (generated_tokens reaches max_new_tokens == 3).
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        EXPECT_EQ(plan.decode.live_rows, 1);
+        const std::array<int32_t, 1U> last_tok = {44};
+        const std::array<bool, 1U> last_fin = {false};
+        ASSERT_EQ(sched.complete_decode_step(plan.decode, last_tok, last_fin), WARP_OK);
+        EXPECT_FALSE(sched.has_active_or_waiting());
+
+        // Req 3 shares Req 1's 300-token prefix -> prefix cache hit skips q_offset to 256!
+        ASSERT_EQ(sched.submit(make_request(3ULL, 300, 1, 1000)), WARP_OK);
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.q_offset, 256);
+        EXPECT_EQ(plan.prefill.chunk_len, 44);
+        EXPECT_TRUE(plan.prefill.is_final_prompt_chunk);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 77, true), WARP_OK);
+        EXPECT_EQ(sched.metrics().prefix_cache_hits, 1ULL);
+        EXPECT_EQ(sched.metrics().prefix_cache_hit_tokens, 256ULL);
+
+        sched.clear_cache();
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, DecodeBucketPaddingDummyRowsAndGraphBudgetExhaustion) {
+    // Unit-check bucket selection across {1, 2, 3, 4, 8, 16} + max_batch clamping.
+    EXPECT_EQ(select_decode_bucket(1, 16), 1);
+    EXPECT_EQ(select_decode_bucket(2, 16), 2);
+    EXPECT_EQ(select_decode_bucket(3, 16), 3);
+    EXPECT_EQ(select_decode_bucket(4, 16), 4);
+    EXPECT_EQ(select_decode_bucket(5, 16), 8);
+    EXPECT_EQ(select_decode_bucket(8, 16), 8);
+    EXPECT_EQ(select_decode_bucket(9, 16), 16);
+    EXPECT_EQ(select_decode_bucket(5, 6), 6); // clamped to max_batch
+
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x21U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 16U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 8;
+        sc_cfg.max_context_tokens = 2048;
+        sc_cfg.max_chunk_tokens = 512;
+        sc_cfg.enable_cuda_graphs = true;
+
+        // Budget allows ONLY 1 captured graph (22 MiB)!
+        CudaGraphsPoolBudget graphs_budget(kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        // Capture bucket 1 -> succeeds, consuming the full 22 MiB budget.
+        EXPECT_TRUE(sched.should_capture_graph(1));
+        EXPECT_TRUE(sched.is_graph_captured(1));
+        EXPECT_FALSE(sched.should_capture_graph(1)); // already captured
+        EXPECT_EQ(graphs_budget.available_bytes(), 0ULL);
+
+        // Trying to capture bucket 8 -> fails cleanly (budget exhausted -> eager fallback).
+        EXPECT_FALSE(sched.should_capture_graph(8));
+        EXPECT_FALSE(sched.is_graph_captured(8));
+
+        // Submit 5 requests and finish their prefills -> live_rows == 5, bucket == 8.
+        for (uint64_t id = 1ULL; id <= 5ULL; ++id) {
+            ASSERT_EQ(sched.submit(make_request(id, 16, 4, static_cast<int32_t>(id * 100ULL))),
+                      WARP_OK);
+        }
+        StepPlan plan{};
+        for (int i = 0; i < 5; ++i) {
+            ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+            ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+            ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 10 + i, false), WARP_OK);
+        }
+
+        // Decode plan pads 5 live rows to bucket 8 with dummy rows [5..8) zeroed,
+        // and falls back to eager (use_cuda_graph == false) because bucket 8 wasn't captured
+        // and budget is exhausted!
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        EXPECT_EQ(plan.decode.live_rows, 5);
+        EXPECT_EQ(plan.decode.graph_bucket_rows, 8);
+        EXPECT_FALSE(plan.decode.use_cuda_graph);
+        ASSERT_EQ(plan.decode.kv_lens.size(), 8U);
+        for (size_t r = 0U; r < 5U; ++r) {
+            EXPECT_EQ(plan.decode.kv_lens[r], 17);
+            EXPECT_EQ(plan.decode.positions[r], 16);
+        }
+        for (size_t r = 5U; r < 8U; ++r) {
+            EXPECT_EQ(plan.decode.kv_lens[r], 0);
+            EXPECT_EQ(plan.decode.positions[r], -1);
+            EXPECT_EQ(plan.decode.row_to_seq[r], -1);
+            EXPECT_EQ(plan.decode.token_ids[r], -1);
+        }
+
+        // Cancel 4 requests -> 1 active slot remaining -> bucket 1 WAS captured, so graph resumes!
+        for (uint64_t id = 2ULL; id <= 5ULL; ++id) {
+            ASSERT_EQ(sched.cancel(id), WARP_OK);
+        }
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        EXPECT_EQ(plan.decode.live_rows, 1);
+        EXPECT_EQ(plan.decode.graph_bucket_rows, 1);
+        EXPECT_TRUE(plan.decode.use_cuda_graph);
+
+        // Releasing captured bucket 1 restores budget.
+        sched.release_captured_graph(1);
+        EXPECT_FALSE(sched.is_graph_captured(1));
+        EXPECT_EQ(graphs_budget.available_bytes(), kEstimatedBytesPerGraph);
+
+        ASSERT_EQ(sched.cancel(1ULL), WARP_OK);
+        sched.clear_cache();
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, QueueAdmissionCancellationAndValidation) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x22U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 16ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 8U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 4U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.enabled = false;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 256;
+        sc_cfg.max_chunk_tokens = 64;
+        sc_cfg.enable_prefix_cache = false;
+
+        CudaGraphsPoolBudget graphs_budget(2ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        // Negative validation checks.
+        GenerationRequest empty_req{};
+        empty_req.request_id = 10ULL;
+        EXPECT_EQ(sched.submit(empty_req), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(sched.submit(make_request(11ULL, 300, 4)), WARP_ERR_INVALID_ARG); // > max_ctx
+        EXPECT_EQ(sched.submit(make_request(12ULL, 16, -1)), WARP_ERR_INVALID_ARG); // neg tokens
+
+        // Submit 3 requests with max_batch == 2 -> 2 active, 1 waiting.
+        ASSERT_EQ(sched.submit(make_request(1ULL, 32, 4)), WARP_OK);
+        ASSERT_EQ(sched.submit(make_request(2ULL, 32, 4)), WARP_OK);
+        EXPECT_EQ(sched.submit(make_request(2ULL, 32, 4)), WARP_ERR_INVALID_ARG); // duplicate ID
+        ASSERT_EQ(sched.submit(make_request(3ULL, 32, 4)), WARP_OK);
+        EXPECT_EQ(sched.active_slot_count(), 2U);
+        EXPECT_EQ(sched.waiting_count(), 1U);
+
+        // Cancel waiting request 3 cleanly.
+        EXPECT_EQ(sched.cancel(3ULL), WARP_OK);
+        EXPECT_EQ(sched.waiting_count(), 0U);
+        EXPECT_EQ(sched.cancel(999ULL), WARP_ERR_INVALID_ARG);
+
+        // Submit request 4 (queued), allocate blocks for request 1, then cancel request 1 ->
+        // request 1's KV blocks are released and request 4 is immediately admitted!
+        ASSERT_EQ(sched.submit(make_request(4ULL, 32, 4)), WARP_OK);
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_GT(swa.live_blocks(), 0U);
+
+        EXPECT_EQ(sched.cancel(1ULL), WARP_OK);
+        EXPECT_FALSE(sched.find_slot(1ULL).has_value());
+        EXPECT_TRUE(sched.find_slot(4ULL).has_value());
+        EXPECT_EQ(sched.waiting_count(), 0U);
+
+        EXPECT_EQ(sched.cancel(2ULL), WARP_OK);
+        EXPECT_EQ(sched.cancel(4ULL), WARP_OK);
+        EXPECT_FALSE(sched.has_active_or_waiting());
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, PlanForcedScoreChunksExactTilingAndInvalidInputs) {
+    EXPECT_TRUE(plan_forced_score_chunks(0, 512, 16).empty());
+    EXPECT_TRUE(plan_forced_score_chunks(100, 0, 16).empty());
+    EXPECT_TRUE(plan_forced_score_chunks(100, 64, 0).empty());
+
+    const auto chunks = plan_forced_score_chunks(100, 64, 16);
+    ASSERT_EQ(chunks.size(), 2U);
+
+    EXPECT_EQ(chunks[0].q_offset, 0);
+    EXPECT_EQ(chunks[0].chunk_len, 64);
+    EXPECT_EQ(chunks[0].kv_len_after, 64);
+    ASSERT_EQ(chunks[0].lm_head_micro_batches.size(), 4U);
+    for (int i = 0; i < 4; ++i) {
+        const MicroBatchRange& mb = chunks[0].lm_head_micro_batches[static_cast<size_t>(i)];
+        EXPECT_EQ(mb.local_offset, i * 16);
+        EXPECT_EQ(mb.global_offset, i * 16);
+        EXPECT_EQ(mb.count, 16);
+    }
+
+    EXPECT_EQ(chunks[1].q_offset, 64);
+    EXPECT_EQ(chunks[1].chunk_len, 36);
+    EXPECT_EQ(chunks[1].kv_len_after, 100);
+    ASSERT_EQ(chunks[1].lm_head_micro_batches.size(), 3U);
+    EXPECT_EQ(chunks[1].lm_head_micro_batches[0].local_offset, 0);
+    EXPECT_EQ(chunks[1].lm_head_micro_batches[0].global_offset, 64);
+    EXPECT_EQ(chunks[1].lm_head_micro_batches[0].count, 16);
+    EXPECT_EQ(chunks[1].lm_head_micro_batches[1].local_offset, 16);
+    EXPECT_EQ(chunks[1].lm_head_micro_batches[1].global_offset, 80);
+    EXPECT_EQ(chunks[1].lm_head_micro_batches[1].count, 16);
+    EXPECT_EQ(chunks[1].lm_head_micro_batches[2].local_offset, 32);
+    EXPECT_EQ(chunks[1].lm_head_micro_batches[2].global_offset, 96);
+    EXPECT_EQ(chunks[1].lm_head_micro_batches[2].count, 4);
+}
+
+} // namespace
+} // namespace warp::scheduler

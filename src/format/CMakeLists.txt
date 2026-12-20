@@ -6,6 +6,8 @@ add_library(warp_format STATIC
   warp_writer.cpp
   warp_index.cpp
   int4_sym_g32.cpp
+  mxfp8_g32.cpp
+  warp_vocab.cpp
   warp_convert_gemma4.cpp
   warp_convert_stream.cpp
   warp_convert.cpp

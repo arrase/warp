@@ -1,0 +1,162 @@
+#pragma once
+
+#include "warp.h"
+#include "warp/scheduler/scheduler_types.hpp"
+#include "warp/vmm_arenas.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <list>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+namespace warp::scheduler {
+
+struct PrefixHash {
+    uint64_t lo = 0ULL;
+    uint64_t hi = 0ULL;
+
+    [[nodiscard]] bool operator==(const PrefixHash&) const noexcept = default;
+};
+
+struct PrefixHashHasher {
+    [[nodiscard]] size_t operator()(const PrefixHash& hash) const noexcept {
+        return static_cast<size_t>(hash.lo ^ (hash.hi * 0x9E3779B97F4A7C15ULL));
+    }
+};
+
+[[nodiscard]] PrefixHash hash_prefix_super_block(PrefixHash parent,
+                                                 std::span<const int32_t> tokens) noexcept;
+
+struct PrefixCacheConfig {
+    int swa_layers = 0;
+    int global_layers = 0;
+    int swa_window_size = 1024;
+    int swa_block_tokens = 8;
+    int global_block_tokens = 64;
+    int swa_ring_capacity_tokens = 1536;
+    bool enabled = true;
+};
+
+struct SequenceKvState {
+    // Indexed as [layer_idx][ring_or_logical_block_idx].
+    std::vector<std::vector<uint32_t>> swa_block_tables;
+    std::vector<std::vector<uint32_t>> global_block_tables;
+
+    // Logical SWA block currently occupying each static ring slot (-1 = empty).
+    std::vector<int32_t> swa_ring_logical_blocks;
+
+    // Super-block index -> pinned PrefixHash held by this sequence.
+    std::vector<std::optional<PrefixHash>> pinned_global_super;
+    std::vector<std::optional<PrefixHash>> pinned_swa_super;
+
+    uint64_t cow_reallocations = 0ULL;
+};
+
+struct PrefixCacheStats {
+    size_t global_cached_groups = 0U;
+    size_t global_pinned_groups = 0U;
+    size_t global_lru_groups = 0U;
+    size_t swa_cached_groups = 0U;
+    size_t swa_pinned_groups = 0U;
+    size_t swa_lru_groups = 0U;
+    uint64_t swa_evictions = 0ULL;
+    uint64_t global_evictions = 0ULL;
+};
+
+// Pure-CPU Dual-Group Hash-Block Intersection Prefix Cache for hybrid SWA + Global KV arenas.
+class PrefixCache {
+  public:
+    PrefixCache(const PrefixCacheConfig& config, KvArena& swa_arena, KvArena& global_arena);
+    ~PrefixCache() noexcept;
+
+    PrefixCache(const PrefixCache&) = delete;
+    PrefixCache& operator=(const PrefixCache&) = delete;
+    PrefixCache(PrefixCache&&) = delete;
+    PrefixCache& operator=(PrefixCache&&) = delete;
+
+    // Looks up largest aligned hit <= prompt_tokens.size() - 1 with intact trailing SWA window.
+    // Pins matched Global and live-window SWA super-blocks into out_state.
+    [[nodiscard]] int lookup_and_pin(std::span<const int32_t> prompt_tokens,
+                                     SequenceKvState& out_state);
+
+    // Allocates physical KV blocks covering token positions [start_pos, start_pos + count).
+    // Guarantees shared blocks (ref_count > 1) are never mutated in-place (Static Ring + CoW).
+    [[nodiscard]] warp_status_t allocate_blocks_for_range(SequenceKvState& seq, int start_pos,
+                                                          int count);
+
+    // Publishes completed align_tokens-aligned Global & live-window SWA super-blocks.
+    [[nodiscard]] warp_status_t publish_prefix_blocks(SequenceKvState& seq,
+                                                      std::span<const int32_t> tokens,
+                                                      int published_upto);
+
+    // Releases all blocks owned by seq and unpins its cache references (moving unpinned to LRU).
+    void release_sequence(SequenceKvState& seq);
+
+    // Evicts one LRU entry (SWA evicts before Global under allocation pressure).
+    bool evict_one_swa();
+    bool evict_one_global();
+
+    // Evicts all unpinned LRU entries and calls reclaim_empty_pages() on both arenas.
+    void clear();
+
+    [[nodiscard]] const PrefixCacheConfig& config() const noexcept { return config_; }
+    [[nodiscard]] int align_tokens() const noexcept { return align_tokens_; }
+    [[nodiscard]] int swa_blocks_per_super() const noexcept { return swa_blocks_per_super_; }
+    [[nodiscard]] int global_blocks_per_super() const noexcept { return global_blocks_per_super_; }
+    [[nodiscard]] int swa_ring_blocks() const noexcept { return swa_ring_blocks_; }
+    [[nodiscard]] PrefixCacheStats stats() const noexcept;
+    [[nodiscard]] KvArena& swa_arena() noexcept { return swa_arena_; }
+    [[nodiscard]] KvArena& global_arena() noexcept { return global_arena_; }
+    [[nodiscard]] const KvArena& swa_arena() const noexcept { return swa_arena_; }
+    [[nodiscard]] const KvArena& global_arena() const noexcept { return global_arena_; }
+
+  private:
+    using LruList = std::list<PrefixHash>;
+
+    struct BlockGroupEntry {
+        std::vector<uint32_t> block_ids;
+        uint32_t pin_count = 0U;
+        LruList::iterator lru_it;
+        bool in_lru = false;
+    };
+
+    using GroupMap = std::unordered_map<PrefixHash, BlockGroupEntry, PrefixHashHasher>;
+
+    void init_sequence_tables(SequenceKvState& seq) const;
+    [[nodiscard]] size_t find_hit_super_count(std::span<const PrefixHash> hashes) const;
+    [[nodiscard]] size_t find_swa_hit_super(std::span<const PrefixHash> hashes,
+                                            size_t full_super) const;
+    [[nodiscard]] bool pin_global_super_blocks(std::span<const PrefixHash> hashes, size_t hit_super,
+                                               SequenceKvState& out_state);
+    [[nodiscard]] bool pin_swa_super_blocks(std::span<const PrefixHash> hashes, size_t hit_super,
+                                            SequenceKvState& out_state);
+    void unpin_global_super(SequenceKvState& seq, size_t super_idx) noexcept;
+    void unpin_swa_super(SequenceKvState& seq, size_t super_idx) noexcept;
+    [[nodiscard]] VmmOutcome<uint32_t> acquire_swa_block_with_eviction();
+    [[nodiscard]] VmmOutcome<uint32_t> acquire_global_block_with_eviction();
+    [[nodiscard]] warp_status_t publish_global_super(SequenceKvState& seq, int super_idx,
+                                                     PrefixHash hash);
+    [[nodiscard]] warp_status_t publish_swa_super(SequenceKvState& seq, int super_idx,
+                                                  PrefixHash hash);
+
+    PrefixCacheConfig config_{};
+    KvArena& swa_arena_;
+    KvArena& global_arena_;
+    int align_tokens_ = 64;
+    int swa_blocks_per_super_ = 0;
+    int global_blocks_per_super_ = 0;
+    int swa_ring_blocks_ = 0;
+
+    GroupMap global_map_;
+    LruList global_lru_;
+    GroupMap swa_map_;
+    LruList swa_lru_;
+
+    uint64_t swa_evictions_ = 0ULL;
+    uint64_t global_evictions_ = 0ULL;
+};
+
+} // namespace warp::scheduler

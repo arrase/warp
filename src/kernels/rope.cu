@@ -1,4 +1,4 @@
-#include "warp/kernels/gemma4_primitives.hpp"
+#include "warp/kernels/elementwise.hpp"
 
 #include "warp/kernels/pdl.cuh"
 #include "warp/kernels/rope.cuh"

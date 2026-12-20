@@ -297,6 +297,60 @@ void verify_w4a16_synthetic_shape(int m, int n, int k, int sm_count, uint32_t se
 }
 
 // =========================================================================
+// 0. w4a16_decode_prepare (Dynamic SMEM Pre-Configuration for Graph Capture)
+// =========================================================================
+TEST(W4A16DecodeGemmGpu, DecodePrepareAllowsDirectGraphCaptureAtM16) {
+    EXPECT_EQ(w4a16_decode_prepare(0LL), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(w4a16_decode_prepare(-1LL), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(w4a16_decode_prepare(14LL), WARP_OK);
+    ASSERT_EQ(w4a16_decode_prepare(16LL), WARP_OK);
+
+    warp::vmm_test::ScopedCudaStream stream;
+    ASSERT_EQ(stream.create_non_blocking(), cudaSuccess);
+
+    const int sm = device_sm_count();
+    constexpr int kM = 16;
+    constexpr int kN = 128;
+    for (const int k : {256, 288}) {
+        const auto c = make_synthetic_case(kM, kN, k, 0x16160000U + static_cast<uint32_t>(k));
+        const DevBuf<__nv_bfloat16> d_x(c.act);
+        const DevBuf<uint8_t> d_w(c.w_codes);
+        const DevBuf<uint16_t> d_s(c.w_scales);
+        const DevBuf<__nv_bfloat16> d_out(static_cast<size_t>(kM) * static_cast<size_t>(kN));
+        const size_t scratch_bytes = w4a16_decode_scratch_bytes(kM, kN, k, sm);
+        const DevBuf<uint8_t> d_scratch(scratch_bytes);
+        if (scratch_bytes > 0U) {
+            d_scratch.fill_sentinel(stream.get());
+        }
+        d_out.fill_sentinel(stream.get());
+
+        ScopedCudaGraph graph;
+        ScopedCudaGraphExec exec;
+        ASSERT_EQ(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal),
+                  cudaSuccess);
+        ASSERT_EQ(w4a16_decode_gemm_bf16(d_x.ptr, d_w.ptr, d_s.ptr, d_out.ptr, kM, kN, k, sm,
+                                         d_scratch.ptr, scratch_bytes, stream.get()),
+                  WARP_OK)
+            << "Direct graph capture after w4a16_decode_prepare(16) failed for k=" << k;
+        ASSERT_EQ(cudaStreamEndCapture(stream.get(), &graph.handle), cudaSuccess);
+        ASSERT_EQ(cudaGraphInstantiate(&exec.handle, graph.handle, nullptr, nullptr, 0U),
+                  cudaSuccess);
+        ASSERT_EQ(cudaGraphLaunch(exec.handle, stream.get()), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+
+        std::vector<double> y_ref;
+        std::vector<double> abs_sum;
+        compute_fp64_w4a16_oracle(c.act.data(), c.w_codes.data(), c.w_scales.data(), kM, kN, k, 1,
+                                  y_ref, abs_sum);
+        verify_against_fp64(d_out.download(), y_ref, abs_sum, kM, kN, 1,
+                            "W4A16DecodePrepareGraphM16");
+    }
+
+    EXPECT_EQ(w4a16_decode_prepare(32LL), WARP_OK);
+    EXPECT_EQ(w4a16_decode_prepare(64LL), WARP_OK);
+}
+
+// =========================================================================
 // 1. Synthetic FP64 Clean-Room Oracle Across Arbitrary Shapes & K-Tails
 // =========================================================================
 TEST(W4A16DecodeGemmGpu, SyntheticArbitraryShapesAndKTails) {

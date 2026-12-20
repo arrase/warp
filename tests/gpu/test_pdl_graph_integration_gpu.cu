@@ -1,7 +1,7 @@
 #include "l2_flush.hpp"
 #include "vmm_test_helpers.cuh"
 #include "warp/cublaslt_executor.hpp"
-#include "warp/kernels/gemma4_primitives.hpp"
+#include "warp/kernels/elementwise.hpp"
 #include "warp/kernels/int4_gemm.hpp"
 #include "warp/kernels/pdl.cuh"
 #include "warp/kernels/quantize.hpp"

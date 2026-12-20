@@ -1347,5 +1347,154 @@ TEST(CublasLtSessionTest, ExercisesAllEntryPointsWithFakeLibrary) {
     EXPECT_EQ(ctrl.get_total_calls(), 13U);
 }
 
+TEST(BenchCliTest, ParsesL2EngineFlagsAndDefaults) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("--model"), std::string_view::npos);
+    EXPECT_NE(usage.find("--tied-bf16-lm-head"), std::string_view::npos);
+    EXPECT_NE(usage.find("--cases"), std::string_view::npos);
+
+    const std::vector<std::string_view> minimal_args{
+        "--level", "L2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/gemma4.warp",
+    };
+    const auto minimal = parse_bench_cli_args(minimal_args);
+    ASSERT_TRUE(minimal.ok()) << minimal.error;
+    EXPECT_EQ(minimal.options.level, "l2");
+    EXPECT_EQ(minimal.options.suite, "engine");
+    EXPECT_EQ(minimal.options.model_id, "gemma4:12b-it-qat");
+    EXPECT_EQ(minimal.options.file_path, "/tmp/gemma4.warp");
+    EXPECT_EQ(minimal.options.warmup, kDefaultL2Warmup);
+    EXPECT_EQ(minimal.options.iters, kDefaultL2Iters);
+    EXPECT_FALSE(minimal.options.tied_bf16_lm_head);
+    EXPECT_TRUE(minimal.options.case_filter.empty());
+
+    const std::vector<std::string_view> full_args{
+        "--level",
+        "l2",
+        "--suite",
+        "engine",
+        "--model",
+        "gemma4:12b-it-qat",
+        "--file",
+        "/tmp/gemma4.warp",
+        "--device",
+        "1",
+        "--tied-bf16-lm-head",
+        "--cases",
+        "tg512_b1,pp4096,pp4096_cached",
+        "--output",
+        "/tmp/l2.json",
+        "--warmup",
+        "1",
+        "--iters",
+        "5",
+    };
+    const auto full = parse_bench_cli_args(full_args);
+    ASSERT_TRUE(full.ok()) << full.error;
+    EXPECT_EQ(full.options.level, "l2");
+    EXPECT_EQ(full.options.suite, "engine");
+    EXPECT_EQ(full.options.model_id, "gemma4:12b-it-qat");
+    EXPECT_EQ(full.options.file_path, "/tmp/gemma4.warp");
+    EXPECT_EQ(full.options.device_index, 1);
+    EXPECT_TRUE(full.options.tied_bf16_lm_head);
+    EXPECT_EQ(full.options.case_filter, "tg512_b1,pp4096,pp4096_cached");
+    EXPECT_EQ(full.options.output_path, "/tmp/l2.json");
+    EXPECT_EQ(full.options.warmup, 1);
+    EXPECT_EQ(full.options.iters, 5);
+}
+
+TEST(BenchCliTest, RejectsInvalidL2AndCrossLevelFlagCombinations) {
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"--level", "l2"},
+        {"--level", "l2", "--file", "/tmp/a.warp"},
+        {"--level", "l2", "--model", "gemma4:12b-it-qat"},
+        {"--level", "l2", "--model", "unknown:model", "--file", "/tmp/a.warp"},
+        {"--level", "l2", "--model", "", "--file", "/tmp/a.warp"},
+        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", ""},
+        {"--level", "l2", "--suite", "io", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp"},
+        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--iters", "4"},
+        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--warmup", "0"},
+        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--io-mib",
+         "256"},
+        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--threads",
+         "4"},
+        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--reference",
+         "/tmp/r.json"},
+        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--cases", ""},
+        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--cases",
+         "pp512,bogus"},
+        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--cases",
+         "pp512,,tg128_b1"},
+        {"--level", "l1", "--suite", "prober", "--model", "gemma4:12b-it-qat"},
+        {"--level", "l1", "--suite", "prober", "--tied-bf16-lm-head"},
+        {"--level", "l1", "--suite", "prober", "--cases", "pp512"},
+        {"--self-test", "--model", "gemma4:12b-it-qat"},
+        {"--self-test", "--tied-bf16-lm-head"},
+        {"--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp"},
+    };
+
+    for (const auto& args : invalid_cases) {
+        const auto res = parse_bench_cli_args(args);
+        EXPECT_FALSE(res.ok());
+        EXPECT_FALSE(res.error.empty());
+    }
+}
+
+TEST(L2BenchCoreTest, ParsesAndCanonicalizesCaseFilterCsv) {
+    const auto all = parse_l2_case_filter("");
+    ASSERT_TRUE(all.ok());
+    EXPECT_TRUE(all.value->empty());
+
+    const auto subset = parse_l2_case_filter("tg512_b1,pp4096,tg512_b1,pp4096_cached");
+    ASSERT_TRUE(subset.ok()) << subset.error;
+    const std::vector<std::string> expected{"pp4096", "pp4096_cached", "tg512_b1"};
+    EXPECT_EQ(*subset.value, expected);
+
+    EXPECT_FALSE(parse_l2_case_filter("pp512,").ok());
+    EXPECT_FALSE(parse_l2_case_filter(",pp512").ok());
+    EXPECT_FALSE(parse_l2_case_filter("pp131072").ok());
+}
+
+TEST(L2BenchCoreTest, ComputesExactDecodeCeilingAndBatchedMbuPct) {
+    constexpr double kBwGbs = 422.8;
+    constexpr uint64_t kWeightBytes = 7'170'000'000ULL;
+    constexpr uint64_t kKvBytesPerSeq = 130'000'000ULL;
+    constexpr uint64_t kB1Bytes = kWeightBytes + kKvBytesPerSeq;
+
+    const double b1_ceiling = compute_decode_ceiling_tok_s(kBwGbs, kB1Bytes);
+    EXPECT_NEAR(b1_ceiling, (kBwGbs * 1e9) / static_cast<double>(kB1Bytes), 1e-9);
+
+    // At B=1, running at the roofline ceiling yields exactly 100% MBU.
+    EXPECT_NEAR(compute_l2_decode_mbu_pct(b1_ceiling, kBwGbs, kWeightBytes, kKvBytesPerSeq, 1),
+                100.0, 1e-9);
+    // Half of ceiling yields 50% MBU.
+    EXPECT_NEAR(
+        compute_l2_decode_mbu_pct(b1_ceiling * 0.5, kBwGbs, kWeightBytes, kKvBytesPerSeq, 1), 50.0,
+        1e-9);
+
+    // At B=4, weights are read once per step while KV is read once per sequence:
+    // step_bytes = W + 4*KV, max total tok/s = 4 * (BW / step_bytes).
+    const double b4_step_bytes =
+        static_cast<double>(kWeightBytes) + (4.0 * static_cast<double>(kKvBytesPerSeq));
+    const double b4_max_tok_s = 4.0 * ((kBwGbs * 1e9) / b4_step_bytes);
+    EXPECT_NEAR(compute_l2_decode_mbu_pct(b4_max_tok_s, kBwGbs, kWeightBytes, kKvBytesPerSeq, 4),
+                100.0, 1e-9);
+    EXPECT_NEAR(
+        compute_l2_decode_mbu_pct(b4_max_tok_s * 0.8, kBwGbs, kWeightBytes, kKvBytesPerSeq, 4),
+        80.0, 1e-9);
+
+    // Non-positive or non-finite inputs return 0.0 cleanly.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_DOUBLE_EQ(compute_decode_ceiling_tok_s(0.0, kB1Bytes), 0.0);
+    EXPECT_DOUBLE_EQ(compute_decode_ceiling_tok_s(-1.0, kB1Bytes), 0.0);
+    EXPECT_DOUBLE_EQ(compute_decode_ceiling_tok_s(nan, kB1Bytes), 0.0);
+    EXPECT_DOUBLE_EQ(compute_decode_ceiling_tok_s(kBwGbs, 0ULL), 0.0);
+
+    EXPECT_DOUBLE_EQ(compute_l2_decode_mbu_pct(0.0, kBwGbs, kWeightBytes, kKvBytesPerSeq, 1), 0.0);
+    EXPECT_DOUBLE_EQ(compute_l2_decode_mbu_pct(nan, kBwGbs, kWeightBytes, kKvBytesPerSeq, 1), 0.0);
+    EXPECT_DOUBLE_EQ(compute_l2_decode_mbu_pct(50.0, 0.0, kWeightBytes, kKvBytesPerSeq, 1), 0.0);
+    EXPECT_DOUBLE_EQ(compute_l2_decode_mbu_pct(50.0, kBwGbs, kWeightBytes, kKvBytesPerSeq, 0), 0.0);
+    EXPECT_DOUBLE_EQ(compute_l2_decode_mbu_pct(50.0, kBwGbs, 0ULL, 0ULL, 1), 0.0);
+}
+
 } // namespace
 } // namespace warp

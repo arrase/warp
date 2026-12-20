@@ -201,6 +201,10 @@ bool parse_convert_flag(std::string_view arg, std::span<const std::string_view> 
         ++index;
         return true;
     }
+    if (arg == "--mxfp8-lm-head") {
+        result.options.convert.mxfp8_lm_head = true;
+        return true;
+    }
 
     result.error = std::format("unknown argument '{}'", arg);
     result.show_usage = true;
@@ -219,6 +223,7 @@ std::string_view convert_cli_usage() noexcept {
            "  --threads <T>              Worker thread count (default: 0 = auto)\n"
            "  --upstream-repo <repo>     Upstream Hugging Face repo id override\n"
            "  --upstream-revision <rev>  Upstream Hugging Face revision override\n"
+           "  --mxfp8-lm-head            Emit untied MXFP8 (VEC32_UE8M0) lm_head in dense\n"
            "  --help, -h                 Show this help message\n";
 }
 
@@ -274,7 +279,8 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options) {
     const SafetensorsCheckpoint& ckpt = *ckpt_res.value;
     ckpt.advise_sequential();
 
-    auto layout_res = detail::plan_gemma4_layout(ckpt, meta_inputs.parsed_config);
+    auto layout_res =
+        detail::plan_gemma4_layout(ckpt, meta_inputs.parsed_config, options.mxfp8_lm_head);
     if (!layout_res.ok()) {
         return Result<ConvertSummary>::failure(std::move(layout_res.error));
     }

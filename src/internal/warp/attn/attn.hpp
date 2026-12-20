@@ -1,7 +1,7 @@
 #pragma once
 
 #include "warp/attn/attn_types.hpp"
-#include "warp/kernels/gemma4_primitives.hpp"
+#include "warp/kernels/elementwise.hpp"
 
 #include <cstddef>
 #include <cstdint>
