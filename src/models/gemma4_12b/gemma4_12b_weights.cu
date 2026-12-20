@@ -328,7 +328,27 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
             ".warp file missing required 'dense' or 'embeddings' section");
     }
 
-    const uint64_t dense_va_bytes = round_up_u64(dense_sec->size, kVmmPageBytes);
+    uint64_t dense_load_bytes = dense_sec->size;
+    if (!out->uses_mxfp8_lm_head_ && lm_head_desc != nullptr && lm_head_desc->section == "dense" &&
+        lm_head_desc->data_offset > 0ULL && lm_head_desc->data_offset <= dense_sec->size) {
+        bool all_other_before_lm_head = true;
+        for (const auto& t : tensor_idx.tensors) {
+            if (t.section != "dense" || t.name == lm_head_desc->name) {
+                continue;
+            }
+            const uint64_t end_data = t.data_offset + t.data_size;
+            const uint64_t end_scales = t.scales_offset + t.scales_size;
+            if (end_data > lm_head_desc->data_offset || end_scales > lm_head_desc->data_offset) {
+                all_other_before_lm_head = false;
+                break;
+            }
+        }
+        if (all_other_before_lm_head) {
+            dense_load_bytes = lm_head_desc->data_offset;
+        }
+    }
+
+    const uint64_t dense_va_bytes = round_up_u64(dense_load_bytes, kVmmPageBytes);
     auto dense_arena_res = VirtualArena::create(*out->reservoir_, *out->quiescer_,
                                                 VirtualArenaConfig{.virtual_bytes = dense_va_bytes,
                                                                    .trailing_guard_pages = 1U,
@@ -343,9 +363,11 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(std::format(
             "failed to map dense VirtualArena pages (status={})", static_cast<int>(st)));
     }
-    if (auto sr = WarpVramStreamer::stream_section(
-            warp_file, "dense", reinterpret_cast<void*>(out->dense_arena_.base_va()),
-            out->dense_arena_.usable_bytes());
+    const uint64_t dense_aligned_read =
+        std::min(dense_sec->stored_size, round_up_u64(dense_load_bytes, kWarpAlign4K));
+    if (auto sr = WarpVramStreamer::stream_range(
+            warp_file, dense_sec->offset, dense_load_bytes, dense_aligned_read,
+            reinterpret_cast<void*>(out->dense_arena_.base_va()), out->dense_arena_.usable_bytes());
         !sr.ok()) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
             std::format("failed to stream dense section to VRAM: {}", sr.error));

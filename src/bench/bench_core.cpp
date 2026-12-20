@@ -239,6 +239,19 @@ struct IntFlagSpec {
     std::string_view error_msg;
 };
 
+constexpr auto kL2ValidCases = std::to_array<std::string_view>({
+    "pp512",
+    "pp4096",
+    "pp32768",
+    "pp4096_cached",
+    "tg128_b1",
+    "tg128_b2",
+    "tg128_b4",
+    "tg512_b1",
+    "tg512_b2",
+    "tg512_b4",
+});
+
 constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
     {
         .name = "--level",
@@ -249,6 +262,11 @@ constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
         .name = "--suite",
         .target = &BenchCliOptions::suite,
         .error_msg = "--suite requires a non-empty value",
+    },
+    {
+        .name = "--model",
+        .target = &BenchCliOptions::model_id,
+        .error_msg = "--model requires a non-empty model id",
     },
     {
         .name = "--file",
@@ -264,6 +282,26 @@ constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
         .name = "--output",
         .target = &BenchCliOptions::output_path,
         .error_msg = "--output requires a non-empty file path",
+    },
+    {
+        .name = "--swa-paging",
+        .target = &BenchCliOptions::swa_paging,
+        .error_msg = "--swa-paging requires 'dynamic' or 'ring'",
+    },
+    {
+        .name = "--sampling-tail",
+        .target = &BenchCliOptions::sampling_tail,
+        .error_msg = "--sampling-tail requires a non-empty value",
+    },
+    {
+        .name = "--staging",
+        .target = &BenchCliOptions::staging_mode,
+        .error_msg = "--staging requires 'sync' or 'overlap'",
+    },
+    {
+        .name = "--cases",
+        .target = &BenchCliOptions::case_filter,
+        .error_msg = "--cases requires a non-empty comma-separated list",
     },
 });
 
@@ -293,6 +331,11 @@ constexpr auto kIntFlags = std::to_array<IntFlagSpec>({
         .target = &BenchCliOptions::iters,
         .error_msg = "--iters requires an integer value",
     },
+    {
+        .name = "--chunk-size",
+        .target = &BenchCliOptions::chunk_size,
+        .error_msg = "--chunk-size requires an integer value",
+    },
 });
 
 bool consume_non_empty_string(std::span<const std::string_view> args, size_t& index,
@@ -319,7 +362,15 @@ bool consume_int_value(std::span<const std::string_view> args, size_t& index,
 struct ParsedFlagUsage {
     bool saw_io_mib = false;
     bool saw_threads = false;
+    bool saw_warmup = false;
+    bool saw_iters = false;
+    bool saw_l2_knob = false;
 };
+
+bool is_l2_string_knob(std::string_view arg) noexcept {
+    return arg == "--swa-paging" || arg == "--sampling-tail" || arg == "--staging" ||
+           arg == "--cases";
+}
 
 bool parse_value_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
                       BenchCliParseResult& result, ParsedFlagUsage& usage) {
@@ -329,8 +380,14 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
                                       result.error)) {
             return false;
         }
-        if (arg == "--level" && result.options.level == "L1") {
-            result.options.level = "l1";
+        if (arg == "--level") {
+            if (result.options.level == "L1") {
+                result.options.level = "l1";
+            } else if (result.options.level == "L2") {
+                result.options.level = "l2";
+            }
+        } else if (is_l2_string_knob(arg)) {
+            usage.saw_l2_knob = true;
         }
         return true;
     }
@@ -344,6 +401,12 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
             usage.saw_io_mib = true;
         } else if (arg == "--threads") {
             usage.saw_threads = true;
+        } else if (arg == "--warmup") {
+            usage.saw_warmup = true;
+        } else if (arg == "--iters") {
+            usage.saw_iters = true;
+        } else if (arg == "--chunk-size") {
+            usage.saw_l2_knob = true;
         }
         return true;
     }
@@ -371,25 +434,75 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
                        options.suite);
 }
 
+std::string validate_l2_options(const BenchCliOptions& options, const ParsedFlagUsage& usage) {
+    if (options.suite != "engine") {
+        return std::format("unsupported --suite '{}' for level 'l2' (expected 'engine')",
+                           options.suite);
+    }
+    if (options.model_id.empty()) {
+        return "--model <id> is required for --level l2";
+    }
+    if (options.model_id != "gemma4:12b-it-qat") {
+        return std::format("unsupported --model '{}' for --level l2 (expected 'gemma4:12b-it-qat')",
+                           options.model_id);
+    }
+    if (options.file_path.empty()) {
+        return "--file <path.warp> is required for --level l2";
+    }
+    if (usage.saw_io_mib || usage.saw_threads || !options.reference_path.empty()) {
+        return "--io-mib, --threads, and --reference are not accepted for --level l2";
+    }
+    if (options.swa_paging != "dynamic" && options.swa_paging != "ring") {
+        return std::format("unsupported --swa-paging '{}' (expected 'dynamic' or 'ring')",
+                           options.swa_paging);
+    }
+    if (options.sampling_tail != "fused-in" && options.sampling_tail != "split-in" &&
+        options.sampling_tail != "fused-post" && options.sampling_tail != "split-post") {
+        return std::format("unsupported --sampling-tail '{}' (expected 'fused-in', 'split-in', "
+                           "'fused-post', or 'split-post')",
+                           options.sampling_tail);
+    }
+    if (options.staging_mode != "sync" && options.staging_mode != "overlap") {
+        return std::format("unsupported --staging '{}' (expected 'sync' or 'overlap')",
+                           options.staging_mode);
+    }
+    if (const auto parsed_cases = parse_l2_case_filter(options.case_filter); !parsed_cases.ok()) {
+        return parsed_cases.error;
+    }
+    return {};
+}
+
 std::string validate_mode_options(const BenchCliOptions& options, const ParsedFlagUsage& usage) {
+    const bool has_l2_flags = !options.model_id.empty() || usage.saw_l2_knob;
     const bool has_suite_flags = !options.level.empty() || !options.suite.empty() ||
-                                 !options.file_path.empty() || !options.reference_path.empty();
+                                 !options.file_path.empty() || !options.reference_path.empty() ||
+                                 has_l2_flags;
     if (options.self_test) {
         if (has_suite_flags || usage.saw_io_mib || usage.saw_threads) {
-            return "--self-test cannot be combined with --level, --suite, --file, --reference, "
-                   "--io-mib, or --threads";
+            return "--self-test cannot be combined with --level, --suite, --model, --file, "
+                   "--reference, --io-mib, --threads, or L2 options";
         }
         return {};
     }
     if (!has_suite_flags) {
-        return "missing mode flag; pass --self-test or --level l1 --suite "
-               "<io|prober|gemm_ref|gemm_int4|vmm|attn> (see --help)";
+        return "missing mode flag; pass --self-test, --level l1 --suite "
+               "<io|prober|gemm_ref|gemm_int4|vmm|attn>, or --level l2 --model <id> --file "
+               "<path.warp> (see --help)";
     }
-    if (options.level.empty() || options.suite.empty()) {
-        return "--level and --suite must both be specified";
+    if (options.level.empty()) {
+        return "--level must be specified";
+    }
+    if (options.level == "l2") {
+        return validate_l2_options(options, usage);
     }
     if (options.level != "l1") {
-        return std::format("unsupported --level '{}' (expected 'l1')", options.level);
+        return std::format("unsupported --level '{}' (expected 'l1' or 'l2')", options.level);
+    }
+    if (options.suite.empty()) {
+        return "--level and --suite must both be specified";
+    }
+    if (has_l2_flags) {
+        return "--model and L2 benchmark flags are only accepted for --level l2";
     }
     if (std::string err = validate_l1_suite(options); !err.empty()) {
         return err;
@@ -413,11 +526,15 @@ std::string validate_numeric_options(const BenchCliOptions& options) {
     if (options.threads < 0) {
         return "--threads must be >= 0";
     }
+    if (options.chunk_size <= 0) {
+        return "--chunk-size must be > 0";
+    }
     if (options.warmup < kMinWarmupIters) {
         return std::format("--warmup must be >= {}", kMinWarmupIters);
     }
-    if (options.iters < kMinL1Iters) {
-        return std::format("--iters must be >= {}", kMinL1Iters);
+    const int min_iters = (options.level == "l2") ? kMinL2Iters : kMinL1Iters;
+    if (options.iters < min_iters) {
+        return std::format("--iters must be >= {}", min_iters);
     }
     return {};
 }
@@ -627,6 +744,67 @@ StringMap<double> load_gemm_ref_p50_map(const std::string& reference_path) {
     return result;
 }
 
+double compute_decode_ceiling_tok_s(double gddr7_bw_gbs, uint64_t bytes_per_token) noexcept {
+    if (!std::isfinite(gddr7_bw_gbs) || gddr7_bw_gbs <= 0.0 || bytes_per_token == 0ULL) {
+        return 0.0;
+    }
+    return (gddr7_bw_gbs * 1e9) / static_cast<double>(bytes_per_token);
+}
+
+double compute_l2_decode_mbu_pct(double tok_s_total, double gddr7_bw_gbs,
+                                 uint64_t active_weight_bytes, uint64_t active_kv_bytes_per_seq,
+                                 int batch_size) noexcept {
+    if (!std::isfinite(tok_s_total) || tok_s_total <= 0.0 || !std::isfinite(gddr7_bw_gbs) ||
+        gddr7_bw_gbs <= 0.0 || batch_size <= 0 ||
+        (active_weight_bytes == 0ULL && active_kv_bytes_per_seq == 0ULL)) {
+        return 0.0;
+    }
+    const auto b = static_cast<double>(batch_size);
+    const double step_bytes = static_cast<double>(active_weight_bytes) +
+                              (b * static_cast<double>(active_kv_bytes_per_seq));
+    const double steps_per_sec = tok_s_total / b;
+    const double achieved_bw_gbs = (steps_per_sec * step_bytes) / 1e9;
+    return (achieved_bw_gbs / gddr7_bw_gbs) * 100.0;
+}
+
+Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv) {
+    std::vector<std::string> selected;
+    if (csv.empty()) {
+        return Result<std::vector<std::string>>::success(std::move(selected));
+    }
+
+    std::array<bool, kL2ValidCases.size()> seen{};
+    size_t pos = 0U;
+    while (pos <= csv.size()) {
+        const size_t comma = csv.find(',', pos);
+        const std::string_view token =
+            (comma == std::string_view::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+        if (token.empty()) {
+            return Result<std::vector<std::string>>::failure(
+                "--cases must not contain empty entries");
+        }
+        const auto* const it = std::ranges::find(kL2ValidCases, token);
+        if (it == kL2ValidCases.end()) {
+            return Result<std::vector<std::string>>::failure(std::format(
+                "unsupported --cases entry '{}' (expected subset of: pp512, pp4096, pp32768, "
+                "pp4096_cached, tg128_b1, tg128_b2, tg128_b4, tg512_b1, tg512_b2, tg512_b4)",
+                token));
+        }
+        seen[static_cast<size_t>(it - kL2ValidCases.begin())] = true;
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1U;
+    }
+
+    for (size_t i = 0U; i < kL2ValidCases.size(); ++i) {
+        if (seen[i]) {
+            selected.emplace_back(kL2ValidCases[i]);
+        }
+    }
+    return Result<std::vector<std::string>>::success(std::move(selected));
+}
+
 std::string_view bench_cli_usage() noexcept {
     return "Usage:\n"
            "  warp-bench --self-test [--device <id>] [--output <path>] [--warmup <N>] [--iters "
@@ -646,24 +824,40 @@ std::string_view bench_cli_usage() noexcept {
            "  warp-bench --level l1 --suite attn [--device <id>] [--output <path>] [--warmup "
            "<N>]\n"
            "             [--iters <N>]\n"
+           "  warp-bench --level l2 --model <id> --file <path.warp> [--device <id>]\n"
+           "             [--tied-bf16-lm-head] [--swa-paging <dynamic|ring>] [--chunk-size <N>]\n"
+           "             [--sampling-tail <fused-in|split-in|fused-post|split-post>]\n"
+           "             [--staging <sync|overlap>] [--cases <csv>] [--output <path>]\n"
+           "             [--warmup <N>] [--iters <N>]\n"
            "\n"
            "Options:\n"
-           "  --self-test         Run trivial CUDA self-test benchmark and emit "
+           "  --self-test             Run trivial CUDA self-test benchmark and emit "
            "bench_result.v1.json\n"
-           "  --level <level>     Benchmark level (supported: l1)\n"
-           "  --suite <suite>     Benchmark suite (supported for l1: io, prober, gemm_ref, "
-           "gemm_int4, vmm, attn)\n"
-           "  --file <path>       Input .warp file path (required for l1 suites: io, gemm_ref, "
-           "gemm_int4)\n"
-           "  --reference <path>  Optional l1_gemm_ref.json path for gemm_int4 speedup ratios\n"
-           "  --device <id>       CUDA device index (default: 0)\n"
-           "  --io-mib <N>        Slice size in MiB for L1 io suite (default: 512; 0 = full "
+           "  --level <level>         Benchmark level (supported: l1, l2)\n"
+           "  --suite <suite>         Benchmark suite (l1: io, prober, gemm_ref, gemm_int4, vmm, "
+           "attn; l2: engine)\n"
+           "  --model <id>            Model identifier for L2 (supported: gemma4:12b-it-qat)\n"
+           "  --file <path>           Input .warp file path (required for l1 io/gemm_ref/gemm_int4 "
+           "and l2)\n"
+           "  --reference <path>      Optional l1_gemm_ref.json path for gemm_int4 speedup ratios\n"
+           "  --device <id>           CUDA device index (default: 0)\n"
+           "  --io-mib <N>            Slice size in MiB for L1 io suite (default: 512; 0 = full "
            "dense + embeddings)\n"
-           "  --threads <T>       I/O worker threads for L1 io suite (default: 0 = auto)\n"
-           "  --output <path>     Write JSON output to file instead of stdout\n"
-           "  --warmup <N>        Warmup iterations (default: 10, minimum: 1)\n"
-           "  --iters <N>         Measured iterations (default: 50, minimum: 30)\n"
-           "  --help              Show this help message\n";
+           "  --threads <T>           I/O worker threads for L1 io suite (default: 0 = auto)\n"
+           "  --tied-bf16-lm-head     Force tied BF16 lm_head in L2 (disables MXFP8 lm_head)\n"
+           "  --swa-paging <mode>     L2 SWA paging mode: dynamic or ring (default: dynamic)\n"
+           "  --chunk-size <N>        L2 prefill chunk size in tokens (default: 512)\n"
+           "  --sampling-tail <mode>  L2 sampling tail: fused-in, split-in, fused-post, split-post "
+           "(default: fused-post)\n"
+           "  --staging <mode>        L2 decode staging mode: sync or overlap (default: sync)\n"
+           "  --cases <csv>           L2 workload subset filter (pp512,pp4096,pp32768,"
+           "pp4096_cached,tg128_b{1,2,4},tg512_b{1,2,4})\n"
+           "  --output <path>         Write JSON output to file instead of stdout\n"
+           "  --warmup <N>            Warmup iterations (default: 10 for l1, 2 for l2; minimum: "
+           "1)\n"
+           "  --iters <N>             Measured iterations (default: 50 for l1 / min 30; default: 5 "
+           "for l2 / min 5)\n"
+           "  --help                  Show this help message\n";
 }
 
 BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args) {
@@ -681,8 +875,25 @@ BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args)
             result.options.self_test = true;
             continue;
         }
+        if (arg == "--tied-bf16-lm-head") {
+            result.options.tied_bf16_lm_head = true;
+            usage.saw_l2_knob = true;
+            continue;
+        }
         if (!parse_value_flag(arg, args, index, result, usage)) {
             return result;
+        }
+    }
+
+    if (result.options.level == "l2") {
+        if (result.options.suite.empty()) {
+            result.options.suite = "engine";
+        }
+        if (!usage.saw_warmup) {
+            result.options.warmup = kDefaultL2Warmup;
+        }
+        if (!usage.saw_iters) {
+            result.options.iters = kDefaultL2Iters;
         }
     }
 

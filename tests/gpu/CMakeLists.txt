@@ -149,6 +149,21 @@ warp_add_gpu_test(
   DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 
+warp_add_gpu_test(
+  NAME test_warp_eval_gpu
+  SOURCES test_warp_eval_gpu.cu
+  LIBS warp_eval_core warp_model_gemma4_12b warp_golden
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warp_add_gpu_test(
+  NAME test_bench_l2_gpu
+  SOURCES test_bench_l2_gpu.cu
+  LIBS warp_bench nlohmann_json::nlohmann_json
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_bench_l2_gpu PROPERTIES RUN_SERIAL TRUE)
+
 add_executable(vmm_prot_read_fault
   vmm_prot_read_fault.cu
 )

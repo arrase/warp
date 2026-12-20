@@ -22,6 +22,9 @@ namespace warp {
 inline constexpr uint32_t kBenchSchemaVersion = 1;
 inline constexpr int kMinWarmupIters = 1;
 inline constexpr int kMinL1Iters = 30;
+inline constexpr int kMinL2Iters = 5;
+inline constexpr int kDefaultL2Warmup = 2;
+inline constexpr int kDefaultL2Iters = 5;
 
 class BenchError : public std::runtime_error {
   public:
@@ -107,6 +110,7 @@ struct BenchCliOptions {
     bool self_test = false;
     std::string level;
     std::string suite;
+    std::string model_id;
     std::string file_path;
     std::string reference_path;
     int device_index = 0;
@@ -115,6 +119,12 @@ struct BenchCliOptions {
     std::string output_path;
     int warmup = 10;
     int iters = 50;
+    bool tied_bf16_lm_head = false;
+    std::string swa_paging = "dynamic";
+    int chunk_size = 512;
+    std::string sampling_tail = "fused-post";
+    std::string staging_mode = "sync";
+    std::string case_filter;
 };
 
 struct IoBenchOptions {
@@ -208,14 +218,21 @@ struct BenchCliParseResult {
                                                        bool w4a8_regime, double p50_ms,
                                                        const ProberRoofline& roofline) noexcept;
 [[nodiscard]] StringMap<double> load_gemm_ref_p50_map(const std::string& reference_path);
+[[nodiscard]] double compute_decode_ceiling_tok_s(double gddr7_bw_gbs,
+                                                  uint64_t bytes_per_token) noexcept;
+[[nodiscard]] double compute_l2_decode_mbu_pct(double tok_s_total, double gddr7_bw_gbs,
+                                               uint64_t active_weight_bytes,
+                                               uint64_t active_kv_bytes_per_seq,
+                                               int batch_size) noexcept;
+[[nodiscard]] Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv);
 
 [[nodiscard]] std::string_view build_git_sha() noexcept;
 [[nodiscard]] std::string_view build_type_name() noexcept;
 [[nodiscard]] std::string_view detect_host_cpu_isa() noexcept;
 [[nodiscard]] double rss_peak_mib() noexcept;
 
-// Implemented in bench_gpu.cu, bench_gemm_ref.cu, bench_gemm_int4.cu, bench_vmm.cu, and
-// bench_attn.cu (libwarp_bench.a).
+// Implemented in bench_gpu.cu, bench_gemm_ref.cu, bench_gemm_int4.cu, bench_vmm.cu,
+// bench_attn.cu, and bench_l2.cu (libwarp_bench.a).
 [[nodiscard]] std::vector<double> measure_gpu_ms(int warmup, int iters,
                                                  const std::function<void()>& launch_fn);
 [[nodiscard]] BenchResult run_self_test(int warmup, int iters, int device_index = 0);
@@ -225,5 +242,6 @@ struct BenchCliParseResult {
 [[nodiscard]] BenchResult run_attn_bench(const AttnBenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_int4_bench(const GemmInt4BenchOptions& options);
+[[nodiscard]] BenchResult run_l2_bench(const BenchCliOptions& options);
 
 } // namespace warp

@@ -21,6 +21,10 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
 GEMM_REF_FILENAME = "l1_gemm_ref.json"
 MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn")
+DEFAULT_L2_MODEL_ID = "gemma4:12b-it-qat"
+L2_MODEL_BASELINES: dict[str, str] = {
+    "gemma4:12b-it-qat": "l2_gemma4_12b.json",
+}
 
 WARP_MAGIC = b"WARPFILE"
 WARP_VERSION = 1
@@ -149,32 +153,61 @@ def reference_matches(reference_path: Path, env: ProbeEnvironment, model_id: str
     )
 
 
-def run_warp_bench(
+def l2_baseline_filename(model_id: str) -> str:
+    if model_id in L2_MODEL_BASELINES:
+        return L2_MODEL_BASELINES[model_id]
+    supported = ", ".join(sorted(L2_MODEL_BASELINES))
+    raise ValueError(f"unsupported L2 --model-id {model_id!r} (expected one of: {supported})")
+
+
+def run_warp_bench(  # noqa: PLR0913
     build_dir: Path,
     suite: str,
     output_path: Path,
     warp_file: Path | None = None,
     reference_path: Path | None = None,
+    *,
+    level: str = "l1",
+    model_id: str | None = None,
 ) -> dict[str, Any]:
-    cmd = [
-        str(build_dir.resolve() / "warp-bench"),
-        "--level",
-        "l1",
-        "--suite",
-        suite,
-        "--output",
-        str(output_path),
-    ]
-    if warp_file is not None:
-        cmd.extend(["--file", str(warp_file)])
-    if reference_path is not None:
-        cmd.extend(["--reference", str(reference_path)])
+    if level == "l2":
+        if model_id is None or warp_file is None:
+            raise ValueError("level='l2' requires both model_id and warp_file")
+        cmd = [
+            str(build_dir.resolve() / "warp-bench"),
+            "--level",
+            "l2",
+            "--model",
+            model_id,
+            "--file",
+            str(warp_file),
+            "--output",
+            str(output_path),
+        ]
+        label = f"l2:{model_id}"
+    elif level == "l1":
+        cmd = [
+            str(build_dir.resolve() / "warp-bench"),
+            "--level",
+            "l1",
+            "--suite",
+            suite,
+            "--output",
+            str(output_path),
+        ]
+        if warp_file is not None:
+            cmd.extend(["--file", str(warp_file)])
+        if reference_path is not None:
+            cmd.extend(["--reference", str(reference_path)])
+        label = suite
+    else:
+        raise ValueError(f"unsupported benchmark level {level!r} (expected 'l1' or 'l2')")
 
     # Invoking the local warp-bench binary with explicit argument list (no shell).
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-        raise RuntimeError(f"warp-bench ({suite}) failed: {detail}")
+        raise RuntimeError(f"warp-bench ({label}) failed: {detail}")
     return load_json(output_path)
 
 
@@ -258,7 +291,30 @@ def _check_reference_suite(
     return tmp_ref
 
 
-def run_check(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) -> int:
+def _check_l2_baseline(ctx: _SuiteContext, warp_file: Path, model_id: str) -> bool:
+    filename = l2_baseline_filename(model_id)
+    baseline_path = ctx.baselines_dir / filename
+    if not baseline_path.is_file():
+        print(
+            f"[bench_suite] SKIP {baseline_path.stem}: missing baseline {baseline_path}; "
+            f"run '{_format_update_hint(warp_file)}' to create it"
+        )
+        return True
+
+    current_path = ctx.tmp_dir / filename
+    print(f"[bench_suite] RUN {baseline_path.stem}")
+    run_warp_bench(ctx.build_dir, "engine", current_path, warp_file, level="l2", model_id=model_id)
+    return run_bench_diff(baseline_path, current_path)
+
+
+def run_check(
+    build_dir: Path,
+    benchmarks_dir: Path,
+    warp_file: Path | None,
+    model_id: str | None = None,
+    *,
+    skip_l2: bool = False,
+) -> int:
     env = probe_environment(build_dir)
     baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
     reference_path = benchmarks_dir / "reference" / env.gpu_slug / GEMM_REF_FILENAME
@@ -276,20 +332,24 @@ def run_check(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) -> 
             active_ref = _check_reference_suite(build_dir, reference_path, ctx.tmp_dir, env, warp_file)
             int4_ok = _check_baseline_suite(ctx, "gemm_int4", warp_file, active_ref)
             all_passed = all_passed and int4_ok
+            if not skip_l2:
+                resolved_model_id = model_id or DEFAULT_L2_MODEL_ID
+                l2_ok = _check_l2_baseline(ctx, warp_file, resolved_model_id)
+                all_passed = all_passed and l2_ok
 
     return 0 if all_passed else 1
 
 
-def _validate_update_doc(suite: str, doc: dict[str, Any]) -> str | None:
+def _validate_update_doc(label: str, doc: dict[str, Any]) -> str | None:
     if not is_schema_v1(doc):
-        return f"l1_{suite} did not emit a valid bench_result.v1.json document"
+        return f"{label} did not emit a valid bench_result.v1.json document"
     if doc.get("build_type") != "Release":
-        return f"l1_{suite} reported build_type={doc.get('build_type')!r} (Spec §8.3 requires build_type='Release')"
+        return f"{label} reported build_type={doc.get('build_type')!r} (Spec §8.3 requires build_type='Release')"
     if doc.get("throttled") is not False:
-        return f"l1_{suite} reported throttled={doc.get('throttled')!r} (Spec §8.3 requires throttled=false)"
+        return f"{label} reported throttled={doc.get('throttled')!r} (Spec §8.3 requires throttled=false)"
     cases = doc.get("cases")
     if not isinstance(cases, list) or not cases:
-        return f"l1_{suite} emitted no benchmark cases"
+        return f"{label} emitted no benchmark cases"
     return None
 
 
@@ -301,9 +361,26 @@ def _run_for_update(
     reference_path: Path | None = None,
 ) -> Path | None:
     tmp_out = ctx.tmp_dir / target_path.name
-    print(f"[bench_suite] RUN l1_{suite}")
+    label = f"l1_{suite}"
+    print(f"[bench_suite] RUN {label}")
     doc = run_warp_bench(ctx.build_dir, suite, tmp_out, warp_file, reference_path)
-    if (reason := _validate_update_doc(suite, doc)) is not None:
+    if (reason := _validate_update_doc(label, doc)) is not None:
+        print(f"error: refusing to update benchmarks because {reason}", file=sys.stderr)
+        return None
+    return tmp_out
+
+
+def _run_l2_for_update(
+    ctx: _SuiteContext,
+    warp_file: Path,
+    model_id: str,
+    target_path: Path,
+) -> Path | None:
+    tmp_out = ctx.tmp_dir / target_path.name
+    label = target_path.stem
+    print(f"[bench_suite] RUN {label}")
+    doc = run_warp_bench(ctx.build_dir, "engine", tmp_out, warp_file, level="l2", model_id=model_id)
+    if (reason := _validate_update_doc(label, doc)) is not None:
         print(f"error: refusing to update benchmarks because {reason}", file=sys.stderr)
         return None
     return tmp_out
@@ -323,7 +400,62 @@ def _atomic_write_file(src: Path, dst: Path) -> None:
         raise
 
 
-def run_update(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) -> int:
+def _stage_model_dependent_updates(  # noqa: PLR0913
+    ctx: _SuiteContext,
+    env: ProbeEnvironment,
+    reference_path: Path,
+    warp_file: Path,
+    model_id: str | None,
+    *,
+    skip_l2: bool,
+) -> list[tuple[Path, Path]] | None:
+    staged: list[tuple[Path, Path]] = []
+
+    io_dst = ctx.baselines_dir / "l1_io.json"
+    io_tmp = _run_for_update(ctx, "io", io_dst, warp_file)
+    if io_tmp is None:
+        return None
+    staged.append((io_tmp, io_dst))
+
+    warp_model_id = read_warp_model_id(warp_file)
+    if reference_matches(reference_path, env, warp_model_id):
+        print(
+            f"[bench_suite] SKIP l1_gemm_ref: {reference_path} already matches "
+            f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={warp_model_id})"
+        )
+        active_ref_path = reference_path
+    else:
+        ref_tmp = _run_for_update(ctx, "gemm_ref", reference_path, warp_file)
+        if ref_tmp is None:
+            return None
+        staged.append((ref_tmp, reference_path))
+        active_ref_path = ref_tmp
+
+    int4_dst = ctx.baselines_dir / "l1_gemm_int4.json"
+    int4_tmp = _run_for_update(ctx, "gemm_int4", int4_dst, warp_file, active_ref_path)
+    if int4_tmp is None:
+        return None
+    staged.append((int4_tmp, int4_dst))
+
+    if not skip_l2:
+        resolved_model_id = model_id or DEFAULT_L2_MODEL_ID
+        l2_dst = ctx.baselines_dir / l2_baseline_filename(resolved_model_id)
+        l2_tmp = _run_l2_for_update(ctx, warp_file, resolved_model_id, l2_dst)
+        if l2_tmp is None:
+            return None
+        staged.append((l2_tmp, l2_dst))
+
+    return staged
+
+
+def run_update(
+    build_dir: Path,
+    benchmarks_dir: Path,
+    warp_file: Path | None,
+    model_id: str | None = None,
+    *,
+    skip_l2: bool = False,
+) -> int:
     env = probe_environment(build_dir)
     baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
     reference_path = benchmarks_dir / "reference" / env.gpu_slug / GEMM_REF_FILENAME
@@ -340,31 +472,17 @@ def run_update(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) ->
             staged.append((tmp_out, dst))
 
         if warp_file is not None:
-            io_dst = baselines_dir / "l1_io.json"
-            io_tmp = _run_for_update(ctx, "io", io_dst, warp_file)
-            if io_tmp is None:
+            model_staged = _stage_model_dependent_updates(
+                ctx,
+                env,
+                reference_path,
+                warp_file,
+                model_id,
+                skip_l2=skip_l2,
+            )
+            if model_staged is None:
                 return 1
-            staged.append((io_tmp, io_dst))
-
-            model_id = read_warp_model_id(warp_file)
-            if reference_matches(reference_path, env, model_id):
-                print(
-                    f"[bench_suite] SKIP l1_gemm_ref: {reference_path} already matches "
-                    f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={model_id})"
-                )
-                active_ref_path = reference_path
-            else:
-                ref_tmp = _run_for_update(ctx, "gemm_ref", reference_path, warp_file)
-                if ref_tmp is None:
-                    return 1
-                staged.append((ref_tmp, reference_path))
-                active_ref_path = ref_tmp
-
-            int4_dst = baselines_dir / "l1_gemm_int4.json"
-            int4_tmp = _run_for_update(ctx, "gemm_int4", int4_dst, warp_file, active_ref_path)
-            if int4_tmp is None:
-                return 1
-            staged.append((int4_tmp, int4_dst))
+            staged.extend(model_staged)
 
         for src, dst in staged:
             _atomic_write_file(src, dst)
@@ -374,7 +492,7 @@ def run_update(build_dir: Path, benchmarks_dir: Path, warp_file: Path | None) ->
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run Warp L1 benchmark suites with automatic reference caching.")
+    parser = argparse.ArgumentParser(description="Run Warp L1/L2 benchmark suites with automatic reference caching.")
     subparsers = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (
         ("check", "Run code-dependent suites against baselines and check/smoke-run stale reference."),
@@ -385,7 +503,18 @@ def build_parser() -> argparse.ArgumentParser:
             "--warp-file",
             type=Path,
             default=None,
-            help="Path to .warp model file (enables l1_io, l1_gemm_ref, and l1_gemm_int4 suites).",
+            help="Path to .warp model file (enables l1_io, l1_gemm_ref, l1_gemm_int4, and L2 suites).",
+        )
+        sub.add_argument(
+            "--model-id",
+            type=str,
+            default=None,
+            help=f"Model ID for L2 engine benchmark (default: {DEFAULT_L2_MODEL_ID} when --warp-file is provided).",
+        )
+        sub.add_argument(
+            "--skip-l2",
+            action="store_true",
+            help="Skip L2 engine benchmark even when --warp-file is provided.",
         )
         sub.add_argument(
             "--build",
@@ -406,8 +535,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "check":
-            return run_check(args.build, args.benchmarks_dir, args.warp_file)
-        return run_update(args.build, args.benchmarks_dir, args.warp_file)
+            return run_check(args.build, args.benchmarks_dir, args.warp_file, args.model_id, skip_l2=args.skip_l2)
+        return run_update(args.build, args.benchmarks_dir, args.warp_file, args.model_id, skip_l2=args.skip_l2)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

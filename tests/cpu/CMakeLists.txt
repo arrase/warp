@@ -178,6 +178,12 @@ warp_add_cpu_test(
   LIBS warp_scheduler_core
 )
 
+warp_add_cpu_test(
+  NAME test_eval_core
+  SOURCES test_eval_core.cpp
+  LIBS warp_eval_core
+)
+
 add_executable(test_c99_abi
   test_c99_abi.c
 )

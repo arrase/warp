@@ -30,3 +30,17 @@ target_link_libraries(warp-probe PRIVATE
   warp_prober
   CUDA::cudart_static
 )
+
+add_executable(warp-eval
+  warp_eval_main.cpp
+)
+set_target_properties(warp-eval PROPERTIES
+  OUTPUT_NAME warp-eval
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+target_link_libraries(warp-eval PRIVATE
+  warp_eval_core
+  warp_model_gemma4_12b
+  CUDA::cudart_static
+)
