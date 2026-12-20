@@ -1,9 +1,9 @@
 #include "warp/attn/attn_types.hpp"
+#include "warp/checked_math.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <limits>
 
 namespace warp::attn {
 namespace {
@@ -11,32 +11,6 @@ namespace {
 [[nodiscard]] bool is_valid_sub_block_bytes(uint32_t sub_block_bytes) noexcept {
     return sub_block_bytes == kKvSubBlock16KiB || sub_block_bytes == kKvSubBlock32KiB ||
            sub_block_bytes == kKvSubBlock64KiB;
-}
-
-[[nodiscard]] bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
-    if (a != 0ULL && b > (std::numeric_limits<uint64_t>::max() / a)) {
-        return false;
-    }
-    out = a * b;
-    return true;
-}
-
-[[nodiscard]] bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
-    if (b > (std::numeric_limits<uint64_t>::max() - a)) {
-        return false;
-    }
-    out = a + b;
-    return true;
-}
-
-[[nodiscard]] bool checked_align_up_2m(uint64_t raw_bytes, uint64_t& aligned_bytes) noexcept {
-    constexpr uint64_t kMask = kVmmPageBytes - 1ULL;
-    uint64_t padded = 0ULL;
-    if (!checked_add_u64(raw_bytes, kMask, padded)) {
-        return false;
-    }
-    aligned_bytes = padded & ~kMask;
-    return true;
 }
 
 [[nodiscard]] bool compute_geometry_and_validate(const AttnLayerConfig& cfg,
@@ -164,23 +138,15 @@ namespace {
                                               static_cast<uint64_t>(geom.block_tokens));
     }
 
-    uint64_t sub_blocks_per_seq_layer = 0ULL;
-    uint64_t total_layers_batch = 0ULL;
-    uint64_t total_sub_blocks = 0ULL;
-    uint64_t payload_bytes = 0ULL;
-    if (!checked_mul_u64(logical_blocks_per_seq,
-                         static_cast<uint64_t>(geom.block_ids_per_logical_block),
-                         sub_blocks_per_seq_layer) ||
-        !checked_mul_u64(static_cast<uint64_t>(num_layers), static_cast<uint64_t>(batch_size),
-                         total_layers_batch) ||
-        !checked_mul_u64(sub_blocks_per_seq_layer, total_layers_batch, total_sub_blocks) ||
-        !checked_mul_u64(total_sub_blocks, static_cast<uint64_t>(cfg.sub_block_bytes),
-                         payload_bytes) ||
-        !checked_align_up_2m(payload_bytes, out_bytes)) {
-        out_bytes = 0ULL;
-        return false;
-    }
-    return true;
+    uint64_t total = logical_blocks_per_seq;
+    const bool ok =
+        checked_mul(total, static_cast<uint64_t>(geom.block_ids_per_logical_block), total) &&
+        checked_mul(total, static_cast<uint64_t>(num_layers), total) &&
+        checked_mul(total, static_cast<uint64_t>(batch_size), total) &&
+        checked_mul(total, static_cast<uint64_t>(cfg.sub_block_bytes), total) &&
+        checked_align_up_pow2(total, kVmmPageBytes, total);
+    out_bytes = ok ? total : 0ULL;
+    return ok;
 }
 
 } // namespace
@@ -245,7 +211,7 @@ uint64_t estimate_model_kv_bytes(int swa_layers, const AttnLayerConfig& swa_cfg,
     if (!estimate_group_kv_bytes(swa_layers, swa_cfg, context_tokens, batch_size, swa_bytes) ||
         !estimate_group_kv_bytes(global_layers, global_cfg, context_tokens, batch_size,
                                  global_bytes) ||
-        !checked_add_u64(swa_bytes, global_bytes, total_bytes)) {
+        !checked_add(swa_bytes, global_bytes, total_bytes)) {
         return 0ULL;
     }
     return total_bytes;

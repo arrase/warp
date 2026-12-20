@@ -1,54 +1,12 @@
 #include "warp/attn/attn_types.hpp"
+#include "warp/checked_math.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 
 namespace warp::attn {
 namespace {
-
-[[nodiscard]] bool checked_mul_size(size_t a, size_t b, size_t& out) noexcept {
-    if (a != 0U && b > (std::numeric_limits<size_t>::max() / a)) {
-        return false;
-    }
-    out = a * b;
-    return true;
-}
-
-[[nodiscard]] bool checked_add_size(size_t a, size_t b, size_t& out) noexcept {
-    if (b > (std::numeric_limits<size_t>::max() - a)) {
-        return false;
-    }
-    out = a + b;
-    return true;
-}
-
-[[nodiscard]] bool align_up_256(size_t bytes, size_t& out) noexcept {
-    constexpr size_t kMask = kAttnScratchAlignBytes - 1U;
-    size_t padded = 0U;
-    if (!checked_add_size(bytes, kMask, padded)) {
-        return false;
-    }
-    out = padded & ~kMask;
-    return true;
-}
-
-[[nodiscard]] bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
-    if (a != 0ULL && b > (std::numeric_limits<uint64_t>::max() / a)) {
-        return false;
-    }
-    out = a * b;
-    return true;
-}
-
-[[nodiscard]] bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
-    if (b > (std::numeric_limits<uint64_t>::max() - a)) {
-        return false;
-    }
-    out = a + b;
-    return true;
-}
 
 [[nodiscard]] double sum_arith(int64_t first, int64_t last) noexcept {
     if (last < first) {
@@ -113,15 +71,14 @@ AttnSplitKvPlan plan_attn_decode_scratch(int total_rows, int n_head, int head_di
     size_t raw_lse_bytes = 0U;
     size_t lse_aligned = 0U;
     size_t total_bytes = 0U;
-    if (!checked_mul_size(static_cast<size_t>(total_rows), static_cast<size_t>(n_head),
-                          rows_heads) ||
-        !checked_mul_size(rows_heads, static_cast<size_t>(num_splits), lse_elems) ||
-        !checked_mul_size(lse_elems, static_cast<size_t>(head_dim), o_elems) ||
-        !checked_mul_size(o_elems, sizeof(float), raw_o_bytes) ||
-        !align_up_256(raw_o_bytes, o_aligned) ||
-        !checked_mul_size(lse_elems, sizeof(float), raw_lse_bytes) ||
-        !align_up_256(raw_lse_bytes, lse_aligned) ||
-        !checked_add_size(o_aligned, lse_aligned, total_bytes)) {
+    if (!checked_mul(static_cast<size_t>(total_rows), static_cast<size_t>(n_head), rows_heads) ||
+        !checked_mul(rows_heads, static_cast<size_t>(num_splits), lse_elems) ||
+        !checked_mul(lse_elems, static_cast<size_t>(head_dim), o_elems) ||
+        !checked_mul(o_elems, sizeof(float), raw_o_bytes) ||
+        !checked_align_up_pow2(raw_o_bytes, kAttnScratchAlignBytes, o_aligned) ||
+        !checked_mul(lse_elems, sizeof(float), raw_lse_bytes) ||
+        !checked_align_up_pow2(raw_lse_bytes, kAttnScratchAlignBytes, lse_aligned) ||
+        !checked_add(o_aligned, lse_aligned, total_bytes)) {
         return AttnSplitKvPlan{.num_splits = 0, .min_kv_per_split = 0};
     }
 
@@ -176,11 +133,10 @@ double attn_active_flops(int n_head, int head_dim, int q_len, int q_offset, int 
         unmasked_pairs += sum_arith(p_start + int64_t{1}, r1_end + int64_t{1});
 
         // Piece 2: min(W - 1, L - 1) < p <= max(W - 1, L - 1) -> count(p) = min(W, L).
-        const int64_t r2_start = std::max(p_start, b1 + int64_t{1});
-        const int64_t r2_end = std::min(hi, b2);
-        if (r2_start <= r2_end) {
-            unmasked_pairs += static_cast<double>(r2_end - r2_start + int64_t{1}) *
-                              static_cast<double>(std::min(w, l));
+        if (const int64_t r2_count =
+                std::min(hi, b2) - std::max(p_start, b1 + int64_t{1}) + int64_t{1};
+            r2_count > 0) {
+            unmasked_pairs += static_cast<double>(r2_count) * static_cast<double>(std::min(w, l));
         }
 
         // Piece 3: max(W - 1, L - 1) < p <= min(p_end, L + W - 2) -> count(p) = L + W - 1 - p.
@@ -209,12 +165,12 @@ uint64_t attn_decode_active_bytes(int n_head, int n_kv, int head_dim, int kv_len
     uint64_t total_head_vectors = 0ULL;
     uint64_t bytes_per_head = 0ULL;
     uint64_t total_bytes = 0ULL;
-    if (!checked_mul_u64(2ULL, static_cast<uint64_t>(n_head), qo_heads) ||
-        !checked_mul_u64(active_kv, static_cast<uint64_t>(n_kv), kv_heads_tokens) ||
-        !checked_mul_u64(kv_planes, kv_heads_tokens, kv_plane_heads_tokens) ||
-        !checked_add_u64(qo_heads, kv_plane_heads_tokens, total_head_vectors) ||
-        !checked_mul_u64(static_cast<uint64_t>(head_dim), sizeof(uint16_t), bytes_per_head) ||
-        !checked_mul_u64(total_head_vectors, bytes_per_head, total_bytes)) {
+    if (!checked_mul(uint64_t{2}, static_cast<uint64_t>(n_head), qo_heads) ||
+        !checked_mul(active_kv, static_cast<uint64_t>(n_kv), kv_heads_tokens) ||
+        !checked_mul(kv_planes, kv_heads_tokens, kv_plane_heads_tokens) ||
+        !checked_add(qo_heads, kv_plane_heads_tokens, total_head_vectors) ||
+        !checked_mul(static_cast<uint64_t>(head_dim), sizeof(uint16_t), bytes_per_head) ||
+        !checked_mul(total_head_vectors, bytes_per_head, total_bytes)) {
         return 0ULL;
     }
     return total_bytes;

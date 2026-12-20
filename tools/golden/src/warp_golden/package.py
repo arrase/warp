@@ -173,7 +173,7 @@ def _is_valid_sha256_hex(value: object) -> bool:
     return isinstance(value, str) and len(value) == SHA256_HEX_LENGTH and all(c in HEX_DIGITS for c in value)
 
 
-def _load_json_object(path: Path, label: str) -> dict[str, Any]:
+def load_json_object(path: Path, label: str) -> dict[str, Any]:
     if not path.is_file():
         raise GoldenError(f"missing {label} file: {path}")
     try:
@@ -281,7 +281,7 @@ def _verify_safetensors_file(rel_file: str, file_path: Path, entries: list[dict[
 
 def verify_package(package_dir: Path) -> dict[str, Any]:
     package_root = package_dir.resolve()
-    manifest = _load_json_object(package_root / MANIFEST_FILENAME, "manifest")
+    manifest = load_json_object(package_root / MANIFEST_FILENAME, "manifest")
     _validate_manifest_header(manifest)
     resolved_files = _verify_manifest_files(package_root, manifest.get("files_sha256"))
     by_file = _group_manifest_tensors(manifest.get("tensors"), resolved_files)
@@ -311,7 +311,7 @@ def _parse_layer_types(text_config: dict[str, Any], num_hidden_layers: int) -> l
 
 
 def _parse_qat_text_config(input_root: Path) -> tuple[int, list[str], bool]:
-    raw_config = _load_json_object(input_root / CONFIG_FILENAME, "config")
+    raw_config = load_json_object(input_root / CONFIG_FILENAME, "config")
     nested = raw_config.get("text_config")
     text_config: dict[str, Any] = nested if isinstance(nested, dict) else raw_config
 
@@ -353,7 +353,7 @@ def _select_qat_layers(
 
 
 def _load_sharded_weight_map(input_root: Path, index_path: Path) -> dict[str, Path]:
-    index_doc = _load_json_object(index_path, "safetensors index")
+    index_doc = load_json_object(index_path, "safetensors index")
     raw_map = index_doc.get("weight_map")
     if not isinstance(raw_map, dict) or not raw_map:
         raise GoldenError(f"{index_path.name} 'weight_map' must be a non-empty object")
@@ -373,7 +373,7 @@ def _load_sharded_weight_map(input_root: Path, index_path: Path) -> dict[str, Pa
     return weight_map
 
 
-def _load_checkpoint_weight_map(input_root: Path) -> dict[str, Path]:
+def load_checkpoint_weight_map(input_root: Path) -> dict[str, Path]:
     index_path = input_root / INDEX_SAFETENSORS_FILENAME
     if index_path.is_file():
         return _load_sharded_weight_map(input_root, index_path)
@@ -467,7 +467,7 @@ def extract_qat_package(  # noqa: PLR0913
 
     num_hidden_layers, layer_types, attention_k_eq_v = _parse_qat_text_config(input_root)
     selected_layers = _select_qat_layers(num_hidden_layers, layer_types, layers)
-    weight_map = _load_checkpoint_weight_map(input_root)
+    weight_map = load_checkpoint_weight_map(input_root)
     tensor_names = _collect_qat_tensor_names(
         selected_layers,
         layer_types,

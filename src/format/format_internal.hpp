@@ -1,5 +1,7 @@
 #pragma once
 
+#include "warp/checked_math.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -60,19 +62,11 @@ class ScopedFd {
 };
 
 [[nodiscard]] inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
-    if (a != 0U && b > std::numeric_limits<uint64_t>::max() / a) {
-        return false;
-    }
-    out = a * b;
-    return true;
+    return warp::checked_mul(a, b, out);
 }
 
 [[nodiscard]] inline bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
-    if (b > std::numeric_limits<uint64_t>::max() - a) {
-        return false;
-    }
-    out = a + b;
-    return true;
+    return warp::checked_add(a, b, out);
 }
 
 [[nodiscard]] inline bool checked_round_up_u64(uint64_t value, uint64_t alignment,

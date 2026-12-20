@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -22,12 +21,12 @@ from warp_golden.package import (
     FINAL_NORM_TENSOR,
     GEMMA4_12B_NUM_LAYERS,
     GEMMA4_12B_REPRESENTATIVE_LAYERS,
-    INDEX_SAFETENSORS_FILENAME,
     MODEL_PREFIX,
     REQUIRED_LAYER_SUFFIXES,
-    SINGLE_SAFETENSORS_FILENAME,
     V_PROJ_SUFFIX,
     GoldenError,
+    load_checkpoint_weight_map,
+    load_json_object,
     write_package,
 )
 
@@ -178,18 +177,6 @@ class _LayerContext:
     captured: dict[str, np.ndarray]
 
 
-def _load_json_object(path: Path, label: str) -> dict[str, Any]:
-    if not path.is_file():
-        raise GoldenError(f"missing {label} file: {path}")
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise GoldenError(f"failed to parse {path.name}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise GoldenError(f"{label} root must be a JSON object")
-    return data
-
-
 def _require_positive_int(obj: dict[str, Any], key: str) -> int:
     value = obj.get(key)
     if type(value) is not int or value <= 0:
@@ -258,7 +245,7 @@ def _validate_head_geometry(
 
 def parse_gemma4_text_config(input_root: Path) -> Gemma4TextConfig:
     """Parse and validate Gemma 4 text_config fields required for forward execution."""
-    raw_config = _load_json_object(input_root / CONFIG_FILENAME, "config")
+    raw_config = load_json_object(input_root / CONFIG_FILENAME, "config")
     nested = raw_config.get("text_config")
     text_config: dict[str, Any] = nested if isinstance(nested, dict) else raw_config
 
@@ -307,57 +294,6 @@ def parse_gemma4_text_config(input_root: Path) -> Gemma4TextConfig:
         full_rope_theta=full_theta,
         full_partial_rotary_factor=full_partial,
     )
-
-
-def _resolve_shard_file(input_root: Path, rel_name: str) -> Path:
-    if not rel_name or "\x00" in rel_name:
-        raise GoldenError(f"invalid relative file path {rel_name!r} in weight_map")
-    rel_path = Path(rel_name)
-    if rel_path.is_absolute() or ".." in rel_path.parts:
-        raise GoldenError(f"invalid relative file path {rel_name!r} in weight_map")
-    try:
-        resolved = (input_root / rel_path).resolve()
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise GoldenError(f"failed to resolve file path {rel_name!r} in weight_map: {exc}") from exc
-    if resolved.is_relative_to(input_root):
-        return resolved
-    blobs_dir = input_root.parent.parent / "blobs"
-    if input_root.parent.name == "snapshots" and blobs_dir.is_dir() and resolved.is_relative_to(blobs_dir.resolve()):
-        return resolved
-    raise GoldenError(f"file path {rel_name!r} escapes weight_map directory")
-
-
-def _load_sharded_weight_map(input_root: Path, index_path: Path) -> dict[str, Path]:
-    index_doc = _load_json_object(index_path, "safetensors index")
-    raw_map = index_doc.get("weight_map")
-    if not isinstance(raw_map, dict) or not raw_map:
-        raise GoldenError(f"{index_path.name} 'weight_map' must be a non-empty object")
-    resolved_shards: dict[str, Path] = {}
-    weight_map: dict[str, Path] = {}
-    for tensor_name, rel_shard in raw_map.items():
-        if not isinstance(tensor_name, str) or not tensor_name or not isinstance(rel_shard, str):
-            raise GoldenError(f"{index_path.name} 'weight_map' entries must map strings to shard paths")
-        shard_path = resolved_shards.get(rel_shard)
-        if shard_path is None:
-            shard_path = _resolve_shard_file(input_root, rel_shard)
-            resolved_shards[rel_shard] = shard_path
-        weight_map[tensor_name] = shard_path
-    return weight_map
-
-
-def _load_weight_map(input_root: Path) -> dict[str, Path]:
-    index_path = input_root / INDEX_SAFETENSORS_FILENAME
-    if index_path.is_file():
-        return _load_sharded_weight_map(input_root, index_path)
-
-    single_path = input_root / SINGLE_SAFETENSORS_FILENAME
-    if single_path.is_file():
-        try:
-            with safe_open(str(single_path), framework="numpy") as reader:
-                return dict.fromkeys(reader.keys(), single_path)
-        except SafetensorError as exc:
-            raise GoldenError(f"invalid safetensors file '{single_path.name}': {exc}") from exc
-    raise GoldenError(f"missing {SINGLE_SAFETENSORS_FILENAME} or {INDEX_SAFETENSORS_FILENAME} in {input_root}")
 
 
 def _default_revision(input_root: Path) -> str:
@@ -754,7 +690,7 @@ def capture_activations_package(  # noqa: PLR0913
     selected_set = set(selected_layers)
     student_t_layer = max(selected_layers)
     resolved_tokens = _resolve_token_ids(cfg.vocab_size, token_ids)
-    weight_map = _load_weight_map(input_root)
+    weight_map = load_checkpoint_weight_map(input_root)
     geometries = _validate_checkpoint_tensors(cfg, weight_map)
 
     embed_scale = float(ml_dtypes.bfloat16(math.sqrt(cfg.hidden_size)))

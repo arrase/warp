@@ -422,6 +422,22 @@ std::string validate_numeric_options(const BenchCliOptions& options) {
     return {};
 }
 
+template <typename Predicate>
+std::vector<GemmShape> extract_unique_2d_shapes(const WarpTensorIndex& index, Predicate keep) {
+    std::vector<GemmShape> shapes;
+    for (const WarpTensorDesc& tensor : index.tensors) {
+        if (tensor.shape.size() != 2U || tensor.shape[0] == 0ULL || tensor.shape[1] == 0ULL ||
+            !keep(tensor)) {
+            continue;
+        }
+        shapes.push_back(GemmShape{.n = tensor.shape[0], .k = tensor.shape[1]});
+    }
+    std::ranges::sort(shapes);
+    const auto dupes = std::ranges::unique(shapes);
+    shapes.erase(dupes.begin(), dupes.end());
+    return shapes;
+}
+
 } // namespace
 
 std::optional<std::string> extract_meta_model_id(std::string_view meta_json) {
@@ -447,18 +463,9 @@ std::string_view gemm_ref_precision_name(GemmRefPrecision precision) noexcept {
 }
 
 std::vector<GemmShape> extract_gemm_ref_shapes(const WarpTensorIndex& index) {
-    std::vector<GemmShape> shapes;
-    for (const WarpTensorDesc& tensor : index.tensors) {
-        if ((tensor.section != "dense" && tensor.section != "embeddings") ||
-            tensor.shape.size() != 2U || tensor.shape[0] == 0ULL || tensor.shape[1] == 0ULL) {
-            continue;
-        }
-        shapes.push_back(GemmShape{.n = tensor.shape[0], .k = tensor.shape[1]});
-    }
-    std::ranges::sort(shapes);
-    const auto dupes = std::ranges::unique(shapes);
-    shapes.erase(dupes.begin(), dupes.end());
-    return shapes;
+    return extract_unique_2d_shapes(index, [](const WarpTensorDesc& tensor) {
+        return tensor.section == "dense" || tensor.section == "embeddings";
+    });
 }
 
 GemmRefMetrics compute_gemm_ref_metrics(GemmRefPrecision precision, uint64_t n, uint64_t k,
@@ -513,18 +520,9 @@ GemmRefMetrics compute_gemm_ref_metrics(GemmRefPrecision precision, uint64_t n, 
 }
 
 std::vector<GemmShape> extract_int4_gemm_shapes(const WarpTensorIndex& index) {
-    std::vector<GemmShape> shapes;
-    for (const WarpTensorDesc& tensor : index.tensors) {
-        if (tensor.section != "dense" || tensor.codec != WarpCodec::INT4_SYM_G32 ||
-            tensor.shape.size() != 2U || tensor.shape[0] == 0ULL || tensor.shape[1] == 0ULL) {
-            continue;
-        }
-        shapes.push_back(GemmShape{.n = tensor.shape[0], .k = tensor.shape[1]});
-    }
-    std::ranges::sort(shapes);
-    const auto dupes = std::ranges::unique(shapes);
-    shapes.erase(dupes.begin(), dupes.end());
-    return shapes;
+    return extract_unique_2d_shapes(index, [](const WarpTensorDesc& tensor) {
+        return tensor.section == "dense" && tensor.codec == WarpCodec::INT4_SYM_G32;
+    });
 }
 
 std::optional<GemmShape> extract_lm_head_shape(const WarpTensorIndex& index) {
