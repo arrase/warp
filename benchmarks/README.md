@@ -11,17 +11,19 @@ benchmarks/
 │   ├── l1_prober.json         # warp-bench --level l1 --suite prober
 │   ├── l1_vmm.json            # warp-bench --level l1 --suite vmm
 │   ├── l1_io.json             # warp-bench --level l1 --suite io --file <model.warp>
-│   └── l1_gemm_int4.json      # warp-bench --level l1 --suite gemm_int4 --file <model.warp> --reference <l1_gemm_ref.json>
+│   ├── l1_gemm_int4.json      # warp-bench --level l1 --suite gemm_int4 --file <model.warp> --reference <l1_gemm_ref.json>
+│   └── l1_attn.json           # warp-bench --level l1 --suite attn
 └── reference/<gpu_slug>/      # Code-independent hardware/driver references
     └── l1_gemm_ref.json       # warp-bench --level l1 --suite gemm_ref --file <model.warp>
 ```
 
 ### `baselines/<gpu_slug>/` (Code-Dependent Gates)
 
-Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, and future L1/L2/L3 kernel and engine suites).
+Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, `l1_attn`, and future L1/L2/L3 kernel and engine suites).
 
 - Always re-run during verification and compared with `uv run --project tools bench-diff --strict`.
 - `l1_gemm_int4` runs custom `INT4_SYM_G32` kernels (`W4A16` decode + `W4A8` TMA prefill over real `.warp` weights with `L2Flush`), a 14-kernel Gemma 4 SWA CUDA Graph `PdlScope` chain, Gate D fused prefill epilogues (`geglu_q8_g32_bf16`, `rmsnorm_q8_g32_f32`), and `lm_head` `MXFP8` (`act_mxfp8_g32_bf16` + `CublasLtExecutor` `FP32` logits). When `--reference <l1_gemm_ref.json>` is passed (automatic in `bench-suite`), it also emits direct `unit: "x"` speedup ratios against `cuBLASLt` `BF16` and `FP8` (`AGENTS.md` §3).
+- `l1_attn` runs 27 model-independent paged BF16 attention cases over shuffled `VA_KV` blocks with `L2Flush` (SWA `16Q/8KV HD=256 W=1024` full/chunked prefill + eager `PdlScope` `split-KV` decode, Global Split-D `HD=512` `k_eq_v` `16Q/1KV` and `16Q/2KV` full/chunked prefill + `split-KV` decode with on-the-fly `K = RoPE(V * k_norm)`, and Gate B fused `attn_prep_and_kv_append_bf16`).
 - Regression gating is noise-aware: a case fails only when its regression exceeds both the base threshold (3% for L1, 5% for L2/L3) and the combined relative IQR noise floor `(base.iqr + cur.iqr) / (2 * base_stat)`.
 - SLA limits and VRAM growth thresholds remain unconditional.
 
@@ -47,7 +49,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build
 uv run --project tools bench-suite check --warp-file .warp_golden/gemma4:12b-it-qat.warp
 ```
 
-Omit `--warp-file` to run only the model-independent suites (`l1_prober` and `l1_vmm`).
+Omit `--warp-file` to run only the model-independent suites (`l1_prober`, `l1_vmm`, and `l1_attn`).
 
 ### Regenerate Baselines and Stale References
 
@@ -60,12 +62,14 @@ uv run --project tools bench-suite update --warp-file .warp_golden/gemma4:12b-it
 ```bash
 ./build/warp-bench --level l1 --suite prober --output /tmp/l1_prober.json
 ./build/warp-bench --level l1 --suite vmm --output /tmp/l1_vmm.json
+./build/warp-bench --level l1 --suite attn --output /tmp/l1_attn.json
 ./build/warp-bench --level l1 --suite io --file .warp_golden/gemma4:12b-it-qat.warp --output /tmp/l1_io.json
 ./build/warp-bench --level l1 --suite gemm_ref --file .warp_golden/gemma4:12b-it-qat.warp --output /tmp/l1_gemm_ref.json
 ./build/warp-bench --level l1 --suite gemm_int4 --file .warp_golden/gemma4:12b-it-qat.warp --reference benchmarks/reference/<gpu_slug>/l1_gemm_ref.json --output /tmp/l1_gemm_int4.json
 
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_prober.json /tmp/l1_prober.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_gemm_int4.json /tmp/l1_gemm_int4.json
+uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_attn.json /tmp/l1_attn.json
 ```
 
 ## Recording Requirements (Spec §8.3)
@@ -97,6 +101,11 @@ Recorded on NVIDIA GeForce RTX 5060 Ti 16 GB (36 SMs, 448 GB/s GDDR7 theoretical
     - `geglu_q8_g32_bf16` (`N = 15360`): `M = 512` `0.1065 ms` (`91.6% MBU`, **`1.48×`** speedup); `M = 4096` `0.8028 ms` (`97.2% MBU`, **`1.81×`** speedup).
     - `rmsnorm_q8_g32_f32` (`E = 3840`): `M = 512` `0.0307 ms` (`79.4% MBU`, **`1.27×`** speedup); `M = 4096` `0.2048 ms` (`95.2% MBU`, **`1.66×`** speedup).
   - `lm_head` `MXFP8` (`[262144, 3840]`, `M = 1`, cold L2, `act_mxfp8_g32_bf16` + `32 MiB` `TierBudget` `CublasLtExecutor` emitting `FP32` logits): `2.770 ms` (`90.7% MBU`, **`1.72×` vs `cuBLASLt BF16`**, saving `~2.00 ms/token` end-to-end).
+- **`l1_attn.json` (27 model-independent cases over shuffled `64 KiB` `VA_KV` blocks, `L2Flush` on decode & prep+append, `throttled == false`, `421.45 GB/s` GDDR7 / `51.70 TFLOPS` BF16):**
+  - SWA `16Q/8KV HD=256 W=1024` (`UnifiedKV 64 KiB`): full prefill `512` `0.1071 ms` (`38.9% MFU`), `4K` `2.0950 ms` (**`55.5% MFU`**); chunked `q=512` across `32K/128K/256K` `0.3378–0.3386 ms` (`49.1%–49.2% MFU`, constant `290 MiB` VRAM); cold-L2 decode `4K..256K` `0.0286–0.0287 ms` (`69.6% MBU`, `293 GB/s`, `28 × 1.024 µs` event tick).
+  - Global `12b` `16Q/1KV HD=512` Split-D `k_eq_v` (`VOnly 64 KiB`): full prefill `512` `0.2496 ms` (`33.3% MFU`), `4K` `11.294 ms` (**`47.1% MFU`**); chunked `q=512` across `32K/128K/256K` `25.14 / 101.22 / 203.30 ms` (`41.8%–42.0% MFU`, `598 MiB` VRAM); cold-L2 decode `512/4K/32K/128K/256K` `0.0594 / 0.0696 / 0.1044 / 0.3645 / 0.6891 ms` (**`76.3% / 87.4% / 92.4% MBU`** at `32K/128K/256K`).
+  - Global `26b` `16Q/2KV HD=512` Split-D `k_eq_v` (`VOnly 64 KiB`): cold-L2 decode `32K/128K/256K` `0.1925 / 0.6820 / 1.3250 ms` (**`82.8% / 93.4% / 96.1% MBU`**, `726 MiB` VRAM).
+  - Gate B fused `attn_prep_and_kv_append_bf16` (cold L2): SWA `M=1` `0.0061 ms`, `M=512` `0.0512 ms` (`77.8% MBU`); Global `12b` `M=1` `0.0061 ms`, `M=512` `0.0487 ms` (`86.8% MBU`).
 
 ## Phase 05 Empirical Silicon Gates (A–H, `rtx5060ti_16g`, Baseline `sm_120`)
 
@@ -112,3 +121,16 @@ Every architectural choice in `libwarp_kernels_dense_int4.a` and `CublasLtExecut
 | **F** | Per-SKU `M_switch` calibration | `kDefaultInt4MSwitch = 17` on RTX 5060 Ti | `M ≤ 16` stays in `TC=1` `W4A16` (beating `W4A8` by `15.7%–16.9%` at `M = 16`); `M ≥ 17` steps to `TC=2` where `W4A8` leads by `12.5%–13.5%` at `M = 17`, `22.4%` at `M = 32`, and `2.7×` at `M = 64`. |
 | **G** | `.warp` v1 `codes_layout` (3-consumer gate) | Permanently locked **`row_k_lo_hi`** | Candidate `row_k_lop3` gained only `+0.25%` in decode `M = 1..16` (`+0.66%` overall, failing the `>3%` bar) and regressed `+4.51%–5.69%` on CPU AVX2/VNNI. Zero `.warp` format churn. |
 | **H** | Post-FFN fused residual + next pre-norm | **KEPT** `residual_add_rmsnorm_scale_next_norm` | Bit-exact and faster across all decode regimes (`1.07×–1.21×` cold L2, `1.31×–1.36×` warm L2 eager, `1.25×–1.35×` CUDA Graph across `M = 1..8`). |
+
+## Phase 06 Empirical Silicon Gates (A–F, `rtx5060ti_16g`, Baseline `sm_120`)
+
+Every architectural choice in `libwarp_attn.a` and `libwarp_attn_host.a` was gated empirically on RTX 5060 Ti (`sm_120`, 36 SMs, 32 MiB L2, CUDA 13.1):
+
+| Gate | Component | Winning Decision | Measured Evidence & Rationale |
+| :---: | :--- | :--- | :--- |
+| **A** | `VA_KV` sub-block geometry (`{16, 32, 64} KiB`) | Locked **`UnifiedKV 64 KiB`** (`8` tok/blk) for SWA and **`VOnly 64 KiB`** for Global `k_eq_v` (`64` tok/blk `12b`, `32` tok/blk `26b`) | `UnifiedKV 64 KiB` beats `SplitKV 64 KiB` by `+1.8%–+2.1%` in prefill/chunked, ties at `1.000×` in decode, and halves tail waste. `VOnly 64 KiB` beats `16/32 KiB` by `+0.3%–+0.9%` with `2×–4×` smaller block tables. |
+| **B** | Fused `attn_prep_and_kv_append_bf16` vs standalone Phase 05 + `kv_cache_append` | **KEPT** vectorized `uint4` warp-per-head `attn_prep_and_kv_append_bf16` (`REG=56`, `0 B` SMEM, `0` `__syncthreads()`) alongside standalone `kv_cache_append_bf16` | Delivers **`1.63×–1.90×`** SWA decode (`M = 1..8`), **`2.23×–2.27×`** SWA `M = 4096` (`89.1%–91.4% MBU`), **`1.32×–1.50×`** Global decode (`M = 1..8`), and **`1.24×–1.36×`** Global `M = 512..4096` (`89.5%–91.5% MBU`). |
+| **C** | Split-D `HD=512` `k_eq_v` unrotated-channel `k_norm` Q-folding vs full SMEM `Kt` | **ADOPTED `C1`** (unrotated `[64..255] ∪ [320..511]` `k_norm` folded into `Q` at CTA entry + `4.25 KiB` `K_rot` SMEM for `rotary_pairs ≤ 64`; automatic fallback to full `Kt` for `> 64`) | Passes real Layer 5 (`rel_l2 = 0.00419 < 0.01`, `+9.3% ≤ 10%`) and improves Layer 47 (`rel_l2 = 0.00553`, **`-16.7%` better**), speeding up Split-D prefill `1.51×` and decode `2.83×–2.97×`. |
+| **D** | Split-D & FA2 tiling, SMEM pipeline & coalesced epilogue | Split-D prefill: `RG=4 (Br=64), Bc=16, 3-stage Vt, 70.25 KiB` total SMEM (`≤ 85.75 KiB`), `REG=128` + coalesced `uint4` SMEM epilogue; FA2 prefill (`2K+2V`, `Q`-in-regs, `Bc=32`): `HD=64`, `HD=128` (`Br=128`), `HD=256` (`Br=64, DS=2, 83 KiB` SMEM); base-2 `exp2f` + shift/mask KV indexing across all kernels | Split-D prefill reaches `24.38 TFLOPS` / `47.1% MFU` (**`1.54×`**). FA2 prefill reaches `76.3% MFU` (`HD=64`), `70.8% MFU` (`HD=128`), and **`25.87 TFLOPS` / `49.9% MFU`** (**`1.99×`**) on `HD=256`. |
+| **E** | `split-KV` scheduling, coherent `LDG.E.256` & 1-warp combine | Locked `kAttnMinKvPerSplit = 256` (`2 × sm_count` scaling: `72` splits `12b`, `36` splits `26b`, `4` splits SWA `W=1024`), 1-stage `Vt` Q-folded decode (`24.75 KiB` dynamic SMEM, `3 CTAs/SM`, coherent `ld.global.L1::no_allocate.L2::evict_first.v4.b64`), `ROW-FAST` grid & 1-warp (`32` th) zero-`__syncthreads()` ascending FP32 combine | `12b` `32K/128K/256K` = **`74.9% / 87.6% / 92.0% MBU`** (`75.6% / 87.1% / 92.4%` Graph); `26b` `32K/128K/256K` = **`82.5% / 93.0% / 95.0% MBU`** (all `≥ 70%` cold L2). |
+| **F** | SWA `16Q/8KV HD=256 W=1024` `G=2` decode: MMA vs `uint4` SIMT across `NT=1..8` | **ADOPTED `F2`** (single deterministic vectorized `uint4` SIMT warp-cooperative paged decode across all `HD ∈ {64, 128, 256}` & `NT = 1..8`, `0 B` dynamic SMEM, coherent `ld.global.L1::no_allocate.v4.u32`, `REG=64`, `4 CTAs/SM`) | **`0.0283 ms`** (`296.8 GB/s`, `70.2% MBU`) at `NT=1`, **`2.84×`** at `NT=4`, **`3.35×`** at `NT=8` (bit-exact `B`/`NT`-invariant), and **`78.3% MBU`** on `HD=128 G=2`. |

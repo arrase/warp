@@ -285,6 +285,14 @@ def test_proportional_rope_leaves_unrotated_dims_untouched() -> None:
     assert np.array_equal(rotated[:, :, 40:64], x[:, :, 40:64])
     assert not np.array_equal(rotated[1:, :, :8], x[1:, :, :8])
     assert not np.array_equal(rotated[1:, :, 32:40], x[1:, :, 32:40])
+    # Orthogonal rotation must preserve per-head Euclidean norms.
+    np.testing.assert_allclose(np.linalg.norm(rotated, axis=-1), np.linalg.norm(x, axis=-1), rtol=1e-5, atol=1e-5)
+
+    # Basis-vector orthogonality at pos=1 (theta=1.0 rad on pair 0): catches in-place x1 view aliasing.
+    basis = np.array([[[1.0, 0.0, 0.0, 0.0]], [[1.0, 0.0, 0.0, 0.0]]], dtype=np.float32)
+    rot_basis = _apply_rope(basis, rope_theta=10_000.0, partial_rotary_factor=1.0)
+    expected_pos1 = np.array([math.cos(1.0), 0.0, math.sin(1.0), 0.0], dtype=np.float32)
+    np.testing.assert_allclose(rot_basis[1, 0], expected_pos1, rtol=1e-6, atol=1e-6)
 
 
 def test_causal_and_sliding_window_isolation(tmp_path: Path) -> None:

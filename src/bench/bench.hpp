@@ -138,6 +138,12 @@ struct VmmBenchOptions {
     int iters = 50;
 };
 
+struct AttnBenchOptions {
+    int device_index = 0;
+    int warmup = 10;
+    int iters = 50;
+};
+
 struct GemmShape {
     uint64_t n = 0;
     uint64_t k = 0;
@@ -208,14 +214,15 @@ struct BenchCliParseResult {
 [[nodiscard]] std::string_view detect_host_cpu_isa() noexcept;
 [[nodiscard]] double rss_peak_mib() noexcept;
 
-// Implemented in bench_gpu.cu, bench_gemm_ref.cu, bench_gemm_int4.cu, and bench_vmm.cu
-// (libwarp_bench.a).
+// Implemented in bench_gpu.cu, bench_gemm_ref.cu, bench_gemm_int4.cu, bench_vmm.cu, and
+// bench_attn.cu (libwarp_bench.a).
 [[nodiscard]] std::vector<double> measure_gpu_ms(int warmup, int iters,
                                                  const std::function<void()>& launch_fn);
 [[nodiscard]] BenchResult run_self_test(int warmup, int iters, int device_index = 0);
 [[nodiscard]] BenchResult run_io_bench(const IoBenchOptions& options);
 [[nodiscard]] BenchResult run_prober_bench(const ProberBenchOptions& options);
 [[nodiscard]] BenchResult run_vmm_bench(const VmmBenchOptions& options);
+[[nodiscard]] BenchResult run_attn_bench(const AttnBenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_int4_bench(const GemmInt4BenchOptions& options);
 

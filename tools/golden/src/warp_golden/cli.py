@@ -8,6 +8,11 @@ import sys
 from pathlib import Path
 
 from warp_golden.activations import STUDENT_T_SEED, capture_activations_package
+from warp_golden.attention import (
+    DEFAULT_ATTN_REPO_ID,
+    DEFAULT_ATTN_REVISION,
+    generate_attention_package,
+)
 from warp_golden.package import (
     DEFAULT_EMBED_ROWS,
     DEFAULT_QAT_REPO_ID,
@@ -125,6 +130,39 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Deterministic RNG seed for the heavy-tailed Student-t (nu=3) activation fixture.",
     )
 
+    gen_attn = subparsers.add_parser(
+        "generate-attn",
+        help="Generate synthetic and optional real Gemma 4 FP64/FP32 attention golden oracles.",
+    )
+    gen_attn.add_argument(
+        "--output",
+        default="",
+        help=_HELP_OUTPUT_DIR,
+    )
+    gen_attn.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
+    gen_attn.add_argument(
+        "--acts-dir",
+        type=Path,
+        default=None,
+        help="Optional captured Gemma 4 activations package directory.",
+    )
+    gen_attn.add_argument(
+        "--warp-file",
+        type=Path,
+        default=None,
+        help="Optional .warp model file providing real Layer 0/5/47 q_norm and k_norm weights.",
+    )
+    gen_attn.add_argument(
+        "--repo-id",
+        default=DEFAULT_ATTN_REPO_ID,
+        help=_HELP_REPO_ID,
+    )
+    gen_attn.add_argument(
+        "--revision",
+        default=DEFAULT_ATTN_REVISION,
+        help="Revision identifier recorded in manifest.json.",
+    )
+
     ver = subparsers.add_parser("verify", help="Verify an existing golden package.")
     ver.add_argument("package_dir", type=Path, help="Path to the golden package directory.")
 
@@ -188,6 +226,19 @@ def _run_capture_activations(args: argparse.Namespace) -> None:
     print(f"captured activation golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
 
 
+def _run_generate_attn(args: argparse.Namespace) -> None:
+    output_dir = _resolve_output_dir(args.output)
+    manifest = generate_attention_package(
+        output_dir=output_dir,
+        acts_dir=args.acts_dir,
+        warp_file=args.warp_file,
+        seed=args.seed,
+        repo_id=args.repo_id,
+        revision=args.revision,
+    )
+    print(f"generated attention golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
 def _run_verify(args: argparse.Namespace) -> None:
     manifest = verify_package(args.package_dir)
     print(f"verified golden package at {args.package_dir} ({len(manifest['tensors'])} tensors)")
@@ -198,6 +249,7 @@ def run_cli(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     handlers = {
         "generate": _run_generate,
+        "generate-attn": _run_generate_attn,
         "extract-qat": _run_extract_qat,
         "capture-activations": _run_capture_activations,
         "verify": _run_verify,

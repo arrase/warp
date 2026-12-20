@@ -3,6 +3,7 @@
 #include "warp/cublaslt_executor.hpp"
 #include "warp/kernels/gemma4_primitives.hpp"
 #include "warp/kernels/int4_gemm.hpp"
+#include "warp/kernels/pdl.cuh"
 #include "warp/kernels/quantize.hpp"
 #include "warp/pdl_state.hpp"
 #include "warp/vmm.hpp"
@@ -972,6 +973,159 @@ TEST(PdlGraphIntegrationGpuTest, W4A16ColdL2DeterminismUnderSanitizers) {
                 EXPECT_EQ(std::memcmp(got_plain.data(), baseline.data(), d_out_plain.bytes()), 0);
             }
         }
+    }
+}
+
+__global__ void dynamic_smem_echo_kernel(const uint32_t* __restrict__ in,
+                                         uint32_t* __restrict__ out, uint32_t count,
+                                         uint32_t smem_words) {
+    extern __shared__ uint32_t smem[];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t stride = blockDim.x;
+
+    for (uint32_t i = tid; i < smem_words; i += stride) {
+        smem[i] = in[i % count] ^ (i * 0x9E3779B1U);
+    }
+    __syncthreads();
+
+    if (tid < count) {
+        const uint32_t far_idx = smem_words - 1U - tid;
+        out[tid] = smem[tid] ^ smem[far_idx];
+    }
+}
+
+__global__ void static_plus_dynamic_smem_kernel(const uint32_t* __restrict__ in,
+                                                uint32_t* __restrict__ out, uint32_t count,
+                                                uint32_t dyn_words) {
+    constexpr uint32_t kStaticWords = (24U * 1024U) / sizeof(uint32_t);
+    __shared__ uint32_t static_smem[kStaticWords];
+    extern __shared__ uint32_t dyn_smem[];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t stride = blockDim.x;
+    for (uint32_t i = tid; i < kStaticWords; i += stride) {
+        static_smem[i] = in[i % count] ^ (i * 0x85EBCA6BU);
+    }
+    for (uint32_t i = tid; i < dyn_words; i += stride) {
+        dyn_smem[i] = in[i % count] ^ (i * 0xC2B2AE35U);
+    }
+    __syncthreads();
+
+    if (tid < count) {
+        const uint32_t static_far = kStaticWords - 1U - tid;
+        const uint32_t dyn_far = dyn_words - 1U - tid;
+        out[tid] = static_smem[static_far] ^ dyn_smem[dyn_far];
+    }
+}
+
+TEST(PdlGraphIntegrationGpuTest, DynamicSmemPreCaptureGuardrailAndGraphReplay) {
+    ScopedCudaStream stream;
+    ASSERT_EQ(stream.create_non_blocking(), cudaSuccess);
+
+    constexpr size_t kDynSmemBytes = 64U * 1024U;
+    constexpr uint32_t kCount = 128U;
+    constexpr uint32_t kSmemWords = static_cast<uint32_t>(kDynSmemBytes / sizeof(uint32_t));
+
+    uint32_t rng = 0xD7A51E42U;
+    std::vector<uint32_t> h_in(kCount);
+    for (uint32_t& v : h_in) {
+        v = xorshift32(rng);
+    }
+
+    const DevBuf<uint32_t> d_in(h_in);
+    DevBuf<uint32_t> d_out(kCount);
+    d_out.fill_sentinel(kSentinelByte);
+
+    EXPECT_EQ(prepare_dynamic_smem(dynamic_smem_echo_kernel, kMaxDynamicSmemBytes + 16U),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(prepare_dynamic_smem(static_cast<const void*>(nullptr), kDynSmemBytes),
+              WARP_ERR_INVALID_ARG);
+
+    // Unprepared > 48 KiB dynamic SMEM launch inside capture must fail cleanly.
+    ASSERT_EQ(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    ASSERT_EQ(cudaStreamIsCapturing(stream.get(), &cap_status), cudaSuccess);
+    ASSERT_EQ(cap_status, cudaStreamCaptureStatusActive);
+
+    EXPECT_EQ(launch_pdl(dynamic_smem_echo_kernel, dim3(1U), dim3(kCount), kDynSmemBytes,
+                         stream.get(), d_in.ptr, d_out.ptr, kCount, kSmemWords),
+              WARP_ERR_INVALID_ARG);
+
+    ScopedCudaGraph rejected_graph;
+    ASSERT_EQ(cudaStreamEndCapture(stream.get(), &rejected_graph.handle), cudaSuccess);
+    ASSERT_NE(rejected_graph.handle, nullptr);
+
+    const std::vector<uint32_t> untouched = d_out.download();
+    const std::vector<std::byte> expected_sentinel(d_out.bytes(),
+                                                   static_cast<std::byte>(kSentinelByte));
+    EXPECT_EQ(std::memcmp(untouched.data(), expected_sentinel.data(), expected_sentinel.size()), 0);
+
+    // Prepare outside capture, then capture and replay without any prior eager launch.
+    ASSERT_EQ(prepare_dynamic_smem(dynamic_smem_echo_kernel, kDynSmemBytes), WARP_OK);
+    ASSERT_EQ(prepare_dynamic_smem(dynamic_smem_echo_kernel, kDynSmemBytes), WARP_OK);
+
+    ScopedCudaGraph graph;
+    ASSERT_EQ(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal), cudaSuccess);
+    ASSERT_EQ(launch_pdl(dynamic_smem_echo_kernel, dim3(1U), dim3(kCount), kDynSmemBytes,
+                         stream.get(), d_in.ptr, d_out.ptr, kCount, kSmemWords),
+              WARP_OK);
+    ASSERT_EQ(cudaStreamEndCapture(stream.get(), &graph.handle), cudaSuccess);
+    ASSERT_NE(graph.handle, nullptr);
+
+    ScopedCudaGraphExec graph_exec;
+    ASSERT_EQ(cudaGraphInstantiate(&graph_exec.handle, graph.handle, 0ULL), cudaSuccess);
+    ASSERT_NE(graph_exec.handle, nullptr);
+
+    d_out.fill_sentinel(0x5A, stream.get());
+    ASSERT_EQ(cudaGraphLaunch(graph_exec.handle, stream.get()), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+    const std::vector<uint32_t> graph_out = d_out.download();
+
+    d_out.fill_sentinel(kSentinelByte, stream.get());
+    ASSERT_EQ(launch_pdl(dynamic_smem_echo_kernel, dim3(1U), dim3(kCount), kDynSmemBytes,
+                         stream.get(), d_in.ptr, d_out.ptr, kCount, kSmemWords),
+              WARP_OK);
+    ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+    const std::vector<uint32_t> eager_out = d_out.download();
+
+    EXPECT_EQ(std::memcmp(graph_out.data(), eager_out.data(), d_out.bytes()), 0);
+    for (uint32_t i = 0U; i < kCount; ++i) {
+        const uint32_t far_idx = kSmemWords - 1U - i;
+        const uint32_t expected_val =
+            (h_in[i] ^ (i * 0x9E3779B1U)) ^ (h_in[far_idx % kCount] ^ (far_idx * 0x9E3779B1U));
+        EXPECT_EQ(eager_out[i], expected_val);
+    }
+
+    // Kernel with 24 KiB static + 32 KiB dynamic SMEM = 56 KiB (> 48 KiB total, dynamic <= 48 KiB).
+    constexpr size_t kStaticBytes = 24U * 1024U;
+    constexpr uint32_t kStaticWords = static_cast<uint32_t>(kStaticBytes / sizeof(uint32_t));
+    constexpr size_t kSub48DynBytes = 32U * 1024U;
+    constexpr uint32_t kSub48DynWords = static_cast<uint32_t>(kSub48DynBytes / sizeof(uint32_t));
+    constexpr size_t kOverflowStaticPlusDyn = kMaxDynamicSmemBytes - (16U * 1024U);
+
+    cudaFuncAttributes combined_attr{};
+    ASSERT_EQ(cudaFuncGetAttributes(&combined_attr, static_plus_dynamic_smem_kernel), cudaSuccess);
+    ASSERT_GE(combined_attr.sharedSizeBytes, kStaticBytes);
+    ASSERT_LT(static_cast<size_t>(combined_attr.maxDynamicSharedSizeBytes), kSub48DynBytes);
+
+    // static (24 KiB) + dynamic (83 KiB) > kMaxDynamicSmemBytes (99 KiB) must fail cleanly.
+    EXPECT_EQ(prepare_dynamic_smem(static_plus_dynamic_smem_kernel, kOverflowStaticPlusDyn),
+              WARP_ERR_INVALID_ARG);
+
+    ASSERT_EQ(prepare_dynamic_smem(static_plus_dynamic_smem_kernel, kSub48DynBytes), WARP_OK);
+    d_out.fill_sentinel(kSentinelByte, stream.get());
+    ASSERT_EQ(launch_pdl(static_plus_dynamic_smem_kernel, dim3(1U), dim3(kCount), kSub48DynBytes,
+                         stream.get(), d_in.ptr, d_out.ptr, kCount, kSub48DynWords),
+              WARP_OK);
+    ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+
+    const std::vector<uint32_t> combined_out = d_out.download();
+    for (uint32_t i = 0U; i < kCount; ++i) {
+        const uint32_t static_far = kStaticWords - 1U - i;
+        const uint32_t dyn_far = kSub48DynWords - 1U - i;
+        const uint32_t expected_val = (h_in[static_far % kCount] ^ (static_far * 0x85EBCA6BU)) ^
+                                      (h_in[dyn_far % kCount] ^ (dyn_far * 0xC2B2AE35U));
+        EXPECT_EQ(combined_out[i], expected_val);
     }
 }
 

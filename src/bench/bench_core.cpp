@@ -360,14 +360,14 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
         }
         return {};
     }
-    if (options.suite == "prober" || options.suite == "vmm") {
+    if (options.suite == "prober" || options.suite == "vmm" || options.suite == "attn") {
         if (!options.file_path.empty()) {
             return std::format("--file is not accepted for --level l1 --suite {}", options.suite);
         }
         return {};
     }
     return std::format("unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', "
-                       "'gemm_ref', 'gemm_int4', or 'vmm')",
+                       "'gemm_ref', 'gemm_int4', 'vmm', or 'attn')",
                        options.suite);
 }
 
@@ -383,7 +383,7 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     }
     if (!has_suite_flags) {
         return "missing mode flag; pass --self-test or --level l1 --suite "
-               "<io|prober|gemm_ref|gemm_int4|vmm> (see --help)";
+               "<io|prober|gemm_ref|gemm_int4|vmm|attn> (see --help)";
     }
     if (options.level.empty() || options.suite.empty()) {
         return "--level and --suite must both be specified";
@@ -422,6 +422,22 @@ std::string validate_numeric_options(const BenchCliOptions& options) {
     return {};
 }
 
+template <typename Predicate>
+std::vector<GemmShape> extract_unique_2d_shapes(const WarpTensorIndex& index, Predicate keep) {
+    std::vector<GemmShape> shapes;
+    for (const WarpTensorDesc& tensor : index.tensors) {
+        if (tensor.shape.size() != 2U || tensor.shape[0] == 0ULL || tensor.shape[1] == 0ULL ||
+            !keep(tensor)) {
+            continue;
+        }
+        shapes.push_back(GemmShape{.n = tensor.shape[0], .k = tensor.shape[1]});
+    }
+    std::ranges::sort(shapes);
+    const auto dupes = std::ranges::unique(shapes);
+    shapes.erase(dupes.begin(), dupes.end());
+    return shapes;
+}
+
 } // namespace
 
 std::optional<std::string> extract_meta_model_id(std::string_view meta_json) {
@@ -447,18 +463,9 @@ std::string_view gemm_ref_precision_name(GemmRefPrecision precision) noexcept {
 }
 
 std::vector<GemmShape> extract_gemm_ref_shapes(const WarpTensorIndex& index) {
-    std::vector<GemmShape> shapes;
-    for (const WarpTensorDesc& tensor : index.tensors) {
-        if ((tensor.section != "dense" && tensor.section != "embeddings") ||
-            tensor.shape.size() != 2U || tensor.shape[0] == 0ULL || tensor.shape[1] == 0ULL) {
-            continue;
-        }
-        shapes.push_back(GemmShape{.n = tensor.shape[0], .k = tensor.shape[1]});
-    }
-    std::ranges::sort(shapes);
-    const auto dupes = std::ranges::unique(shapes);
-    shapes.erase(dupes.begin(), dupes.end());
-    return shapes;
+    return extract_unique_2d_shapes(index, [](const WarpTensorDesc& tensor) {
+        return tensor.section == "dense" || tensor.section == "embeddings";
+    });
 }
 
 GemmRefMetrics compute_gemm_ref_metrics(GemmRefPrecision precision, uint64_t n, uint64_t k,
@@ -513,18 +520,9 @@ GemmRefMetrics compute_gemm_ref_metrics(GemmRefPrecision precision, uint64_t n, 
 }
 
 std::vector<GemmShape> extract_int4_gemm_shapes(const WarpTensorIndex& index) {
-    std::vector<GemmShape> shapes;
-    for (const WarpTensorDesc& tensor : index.tensors) {
-        if (tensor.section != "dense" || tensor.codec != WarpCodec::INT4_SYM_G32 ||
-            tensor.shape.size() != 2U || tensor.shape[0] == 0ULL || tensor.shape[1] == 0ULL) {
-            continue;
-        }
-        shapes.push_back(GemmShape{.n = tensor.shape[0], .k = tensor.shape[1]});
-    }
-    std::ranges::sort(shapes);
-    const auto dupes = std::ranges::unique(shapes);
-    shapes.erase(dupes.begin(), dupes.end());
-    return shapes;
+    return extract_unique_2d_shapes(index, [](const WarpTensorDesc& tensor) {
+        return tensor.section == "dense" && tensor.codec == WarpCodec::INT4_SYM_G32;
+    });
 }
 
 std::optional<GemmShape> extract_lm_head_shape(const WarpTensorIndex& index) {
@@ -645,13 +643,16 @@ std::string_view bench_cli_usage() noexcept {
            "             [--device <id>] [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "  warp-bench --level l1 --suite vmm [--device <id>] [--output <path>] [--warmup <N>]\n"
            "             [--iters <N>]\n"
+           "  warp-bench --level l1 --suite attn [--device <id>] [--output <path>] [--warmup "
+           "<N>]\n"
+           "             [--iters <N>]\n"
            "\n"
            "Options:\n"
            "  --self-test         Run trivial CUDA self-test benchmark and emit "
            "bench_result.v1.json\n"
            "  --level <level>     Benchmark level (supported: l1)\n"
            "  --suite <suite>     Benchmark suite (supported for l1: io, prober, gemm_ref, "
-           "gemm_int4, vmm)\n"
+           "gemm_int4, vmm, attn)\n"
            "  --file <path>       Input .warp file path (required for l1 suites: io, gemm_ref, "
            "gemm_int4)\n"
            "  --reference <path>  Optional l1_gemm_ref.json path for gemm_int4 speedup ratios\n"

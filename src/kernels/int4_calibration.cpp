@@ -1,3 +1,4 @@
+#include "warp/checked_math.hpp"
 #include "warp/kernels/int4_gemm.hpp"
 
 #include <algorithm>
@@ -12,32 +13,6 @@ namespace {
 inline constexpr int64_t kGroupsPerStep = 8LL; // CH = 256 = 8 * G32
 inline constexpr int64_t kMinSplitKSteps = 8LL;
 inline constexpr int64_t kMaxSplitK = 6LL;
-
-[[nodiscard]] bool checked_mul_size(size_t a, size_t b, size_t& out) noexcept {
-    if (a != 0U && b > (std::numeric_limits<size_t>::max() / a)) {
-        return false;
-    }
-    out = a * b;
-    return true;
-}
-
-[[nodiscard]] bool checked_add_size(size_t a, size_t b, size_t& out) noexcept {
-    if (b > (std::numeric_limits<size_t>::max() - a)) {
-        return false;
-    }
-    out = a + b;
-    return true;
-}
-
-[[nodiscard]] bool align_up_256(size_t bytes, size_t& out) noexcept {
-    constexpr size_t kMask = kInt4ScratchAlignBytes - 1U;
-    size_t padded = 0U;
-    if (!checked_add_size(bytes, kMask, padded)) {
-        return false;
-    }
-    out = padded & ~kMask;
-    return true;
-}
 
 [[nodiscard]] bool valid_int4_dims(int64_t m, int64_t n, int64_t k) noexcept {
     return m > 0LL && n > 0LL && k > 0LL && (n % kInt4GemmRowAlign) == 0LL &&
@@ -129,11 +104,12 @@ W4A8ScratchLayout w4a8_scratch_layout(int64_t m, int64_t k) noexcept {
     size_t raw_scales = 0U;
     size_t scales_aligned = 0U;
     size_t total = 0U;
-    if (!checked_mul_size(um, uk, raw_codes) || !align_up_256(raw_codes, codes_aligned) ||
-        !checked_mul_size(um, ukg, scale_elems) ||
-        !checked_mul_size(scale_elems, sizeof(float), raw_scales) ||
-        !align_up_256(raw_scales, scales_aligned) ||
-        !checked_add_size(codes_aligned, scales_aligned, total)) {
+    if (!warp::checked_mul(um, uk, raw_codes) ||
+        !warp::checked_align_up_pow2(raw_codes, kInt4ScratchAlignBytes, codes_aligned) ||
+        !warp::checked_mul(um, ukg, scale_elems) ||
+        !warp::checked_mul(scale_elems, sizeof(float), raw_scales) ||
+        !warp::checked_align_up_pow2(raw_scales, kInt4ScratchAlignBytes, scales_aligned) ||
+        !warp::checked_add(codes_aligned, scales_aligned, total)) {
         return {};
     }
     return W4A8ScratchLayout{
@@ -156,10 +132,10 @@ size_t w4a16_decode_scratch_bytes(int64_t m, int64_t n, int64_t k, int sm_count)
     size_t ksmn = 0U;
     size_t raw_bytes = 0U;
     size_t aligned_bytes = 0U;
-    if (!checked_mul_size(static_cast<size_t>(m), static_cast<size_t>(n), mn) ||
-        !checked_mul_size(static_cast<size_t>(ks), mn, ksmn) ||
-        !checked_mul_size(ksmn, sizeof(float), raw_bytes) ||
-        !align_up_256(raw_bytes, aligned_bytes)) {
+    if (!warp::checked_mul(static_cast<size_t>(m), static_cast<size_t>(n), mn) ||
+        !warp::checked_mul(static_cast<size_t>(ks), mn, ksmn) ||
+        !warp::checked_mul(ksmn, sizeof(float), raw_bytes) ||
+        !warp::checked_align_up_pow2(raw_bytes, kInt4ScratchAlignBytes, aligned_bytes)) {
         return 0U;
     }
     return aligned_bytes;
