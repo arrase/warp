@@ -265,7 +265,7 @@ def _make_fake_subprocess(
                 gpu_slug=probe_fields["gpu_slug"],
                 cuda_version=probe_fields["cuda_version"],
                 driver_version=probe_fields["driver_version"],
-                model_id=None if suite in ("prober", "vmm") else "gemma4:12b-it-qat",
+                model_id=None if suite in ("prober", "vmm", "attn") else "gemma4:12b-it-qat",
                 throttled=suite in throttled,
                 **overrides,
             )
@@ -294,6 +294,7 @@ def test_check_skips_matching_gemm_ref_and_checks_baselines(
     reference_dir.mkdir(parents=True)
     (baselines_dir / "l1_prober.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_vmm.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_attn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (reference_dir / "l1_gemm_ref.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
@@ -318,7 +319,7 @@ def test_check_skips_matching_gemm_ref_and_checks_baselines(
     assert rc == 0
     assert "SKIP l1_gemm_ref" in out
     bench_cmds = [cmd for cmd in recorded if Path(cmd[0]).name == "warp-bench"]
-    assert [cmd[cmd.index("--suite") + 1] for cmd in bench_cmds] == ["prober", "vmm", "io", "gemm_int4"]
+    assert [cmd[cmd.index("--suite") + 1] for cmd in bench_cmds] == ["prober", "vmm", "attn", "io", "gemm_int4"]
     int4_cmd = bench_cmds[-1]
     assert int4_cmd[int4_cmd.index("--reference") + 1] == str(reference_dir / "l1_gemm_ref.json")
 
@@ -335,6 +336,7 @@ def test_check_reruns_gemm_ref_when_driver_changes_and_warns_if_throttled(
     reference_dir.mkdir(parents=True)
     (baselines_dir / "l1_prober.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_vmm.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_attn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (reference_dir / "l1_gemm_ref.json").write_text(
@@ -367,8 +369,15 @@ def test_check_reruns_gemm_ref_when_driver_changes_and_warns_if_throttled(
     assert "uv run --project tools bench-suite update --warp-file" in captured.out
     assert "WARNING: l1_gemm_ref reported throttled=True" in captured.err
     bench_cmds = [cmd for cmd in recorded if Path(cmd[0]).name == "warp-bench"]
-    assert [cmd[cmd.index("--suite") + 1] for cmd in bench_cmds] == ["prober", "vmm", "io", "gemm_ref", "gemm_int4"]
-    fresh_ref = bench_cmds[3][bench_cmds[3].index("--output") + 1]
+    assert [cmd[cmd.index("--suite") + 1] for cmd in bench_cmds] == [
+        "prober",
+        "vmm",
+        "attn",
+        "io",
+        "gemm_ref",
+        "gemm_int4",
+    ]
+    fresh_ref = bench_cmds[4][bench_cmds[4].index("--output") + 1]
     int4_cmd = bench_cmds[-1]
     assert int4_cmd[int4_cmd.index("--reference") + 1] == fresh_ref
     assert fresh_ref != str(reference_dir / "l1_gemm_ref.json")
@@ -386,6 +395,7 @@ def test_check_passes_fresh_tmp_reference_when_reference_missing_or_corrupt(
     baselines_dir.mkdir(parents=True)
     (baselines_dir / "l1_prober.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_vmm.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_attn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     if ref_state == "corrupt":
@@ -409,8 +419,15 @@ def test_check_passes_fresh_tmp_reference_when_reference_missing_or_corrupt(
     )
     assert rc == 0
     bench_cmds = [cmd for cmd in recorded if Path(cmd[0]).name == "warp-bench"]
-    assert [cmd[cmd.index("--suite") + 1] for cmd in bench_cmds] == ["prober", "vmm", "io", "gemm_ref", "gemm_int4"]
-    fresh_ref = bench_cmds[3][bench_cmds[3].index("--output") + 1]
+    assert [cmd[cmd.index("--suite") + 1] for cmd in bench_cmds] == [
+        "prober",
+        "vmm",
+        "attn",
+        "io",
+        "gemm_ref",
+        "gemm_int4",
+    ]
+    fresh_ref = bench_cmds[4][bench_cmds[4].index("--output") + 1]
     assert bench_cmds[-1][bench_cmds[-1].index("--reference") + 1] == fresh_ref
     assert fresh_ref != str(reference_dir / "l1_gemm_ref.json")
 
@@ -438,7 +455,13 @@ def test_check_fails_on_missing_baseline_or_diff_failure(
 
     (baselines_dir / "l1_vmm.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
 
-    for failing_suite in ("prober", "vmm"):
+    rc_missing_attn = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
+    assert rc_missing_attn == 1
+    assert "l1_attn.json" in capsys.readouterr().err
+
+    (baselines_dir / "l1_attn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+
+    for failing_suite in ("prober", "vmm", "attn"):
         monkeypatch.setattr(
             subprocess,
             "run",
@@ -476,6 +499,7 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
     written_files = [
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_prober.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_vmm.json",
+        benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_attn.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_io.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_gemm_int4.json",
         benchmarks_dir / "reference" / "rtx5060ti_16g" / "l1_gemm_ref.json",
@@ -488,13 +512,14 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
     assert [cmd[cmd.index("--suite") + 1] for cmd in first_cmds] == [
         "prober",
         "vmm",
+        "attn",
         "io",
         "gemm_ref",
         "gemm_int4",
     ]
     # First run passes the freshly staged tmp l1_gemm_ref.json output directly into gemm_int4.
-    staged_ref_out = first_cmds[3][first_cmds[3].index("--output") + 1]
-    assert first_cmds[4][first_cmds[4].index("--reference") + 1] == staged_ref_out
+    staged_ref_out = first_cmds[4][first_cmds[4].index("--output") + 1]
+    assert first_cmds[5][first_cmds[5].index("--reference") + 1] == staged_ref_out
 
     recorded_second: list[list[str]] = []
     monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_second))
@@ -515,13 +540,14 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
     assert [cmd[cmd.index("--suite") + 1] for cmd in second_cmds] == [
         "prober",
         "vmm",
+        "attn",
         "io",
         "gemm_int4",
     ]
-    assert second_cmds[3][second_cmds[3].index("--reference") + 1] == str(ref_file)
+    assert second_cmds[4][second_cmds[4].index("--reference") + 1] == str(ref_file)
 
 
-@pytest.mark.parametrize("throttled_suite", ["prober", "vmm", "io", "gemm_ref", "gemm_int4"])
+@pytest.mark.parametrize("throttled_suite", ["prober", "vmm", "attn", "io", "gemm_ref", "gemm_int4"])
 def test_update_refuses_to_write_any_json_when_throttled(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -554,6 +580,7 @@ def test_update_refuses_to_write_any_json_when_throttled(
     assert "refusing to update benchmarks" in capsys.readouterr().err
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_prober.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_vmm.json").exists()
+    assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_attn.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_io.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_gemm_int4.json").exists()
     assert not (benchmarks_dir / "reference" / "rtx5060ti_16g" / "l1_gemm_ref.json").exists()
@@ -605,6 +632,7 @@ def test_update_refuses_invalid_or_debug_docs(
     assert expected_err in capsys.readouterr().err
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_prober.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_vmm.json").exists()
+    assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_attn.json").exists()
 
 
 def test_check_resolves_dot_build_dir_and_warns_on_debug_reference_and_missing_io_hint(
@@ -618,6 +646,7 @@ def test_check_resolves_dot_build_dir_and_warns_on_debug_reference_and_missing_i
     baselines_dir.mkdir(parents=True)
     (baselines_dir / "l1_prober.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_vmm.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_attn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     warp_file = write_fake_warp(tmp_path / "model.warp", b'{"model_id":"gemma4:12b-it-qat"}')
 
     recorded: list[list[str]] = []

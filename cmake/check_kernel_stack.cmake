@@ -2,12 +2,13 @@
 #
 # Usage:
 #   cmake -DTARGET_FILE=<path> [-DCUOBJDUMP=<path>] [-DMAX_SMEM_BYTES=101376] \
-#         -P cmake/check_kernel_stack.cmake
+#         [-DMAX_REGS_PER_THREAD=255] -P cmake/check_kernel_stack.cmake
 #
 # Enforces on every kernel in TARGET_FILE:
 #   - Strictly baseline sm_120 only (zero sm_120a cubins or fatbins).
 #   - STACK == 0 B and LOCAL == 0 B (zero local-memory spills).
 #   - Static SHARED <= MAX_SMEM_BYTES (default 99.00 KiB = 101376 B).
+#   - REG <= MAX_REGS_PER_THREAD (default 255).
 #   - At least one ELF cubin and at least one kernel parsed (no silent empty pass).
 
 if(NOT DEFINED TARGET_FILE OR TARGET_FILE STREQUAL "")
@@ -28,6 +29,9 @@ endif()
 
 if(NOT DEFINED MAX_SMEM_BYTES OR MAX_SMEM_BYTES STREQUAL "")
   set(MAX_SMEM_BYTES 101376)
+endif()
+if(NOT DEFINED MAX_REGS_PER_THREAD OR MAX_REGS_PER_THREAD STREQUAL "")
+  set(MAX_REGS_PER_THREAD 255)
 endif()
 
 set(_violations "")
@@ -62,7 +66,7 @@ if(_elf_count EQUAL 0)
   message(FATAL_ERROR "check_kernel_stack: no CUDA ELF cubins found in ${TARGET_FILE}")
 endif()
 
-# 2. Verify resource usage (STACK == 0, LOCAL == 0, SHARED <= MAX_SMEM_BYTES) and fatbin arch.
+# 2. Verify resource usage (STACK == 0, LOCAL == 0, SHARED <= MAX_SMEM_BYTES, REG <= MAX_REGS_PER_THREAD) and fatbin arch.
 execute_process(
   COMMAND "${CUOBJDUMP}" --dump-resource-usage "${TARGET_FILE}"
   RESULT_VARIABLE _usage_rc
@@ -81,6 +85,7 @@ set(_kernel_count 0)
 set(_max_stack 0)
 set(_max_local 0)
 set(_max_shared 0)
+set(_max_regs 0)
 set(_pending_fn "")
 
 foreach(_line IN LISTS _usage_lines)
@@ -97,6 +102,11 @@ foreach(_line IN LISTS _usage_lines)
   elseif(NOT _pending_fn STREQUAL "")
     set(_fn "${_pending_fn}")
     set(_pending_fn "")
+    if(NOT _line MATCHES "REG:[ \t]*([0-9]+)")
+      list(APPEND _violations "${_fn}: failed to parse REG in '${_line}'")
+      continue()
+    endif()
+    set(_regs "${CMAKE_MATCH_1}")
     if(NOT _line MATCHES "STACK:[ \t]*([0-9]+)")
       list(APPEND _violations "${_fn}: failed to parse STACK in '${_line}'")
       continue()
@@ -114,6 +124,9 @@ foreach(_line IN LISTS _usage_lines)
     set(_local "${CMAKE_MATCH_1}")
 
     math(EXPR _kernel_count "${_kernel_count} + 1")
+    if(_regs GREATER _max_regs)
+      set(_max_regs "${_regs}")
+    endif()
     if(_stack GREATER _max_stack)
       set(_max_stack "${_stack}")
     endif()
@@ -133,6 +146,9 @@ foreach(_line IN LISTS _usage_lines)
     if(_shared GREATER MAX_SMEM_BYTES)
       list(APPEND _violations "${_fn}: SHARED=${_shared} B (limit ${MAX_SMEM_BYTES} B)")
     endif()
+    if(_regs GREATER MAX_REGS_PER_THREAD)
+      list(APPEND _violations "${_fn}: REG=${_regs} (limit ${MAX_REGS_PER_THREAD})")
+    endif()
   endif()
 endforeach()
 
@@ -151,5 +167,6 @@ endif()
 
 message(STATUS
   "check_kernel_stack: ${TARGET_FILE} OK (${_kernel_count} kernel(s), ${_elf_count} sm_120 cubin(s), "
-  "max STACK=${_max_stack} B, max LOCAL=${_max_local} B, max SHARED=${_max_shared}/${MAX_SMEM_BYTES} B)"
+  "max STACK=${_max_stack} B, max LOCAL=${_max_local} B, max SHARED=${_max_shared}/${MAX_SMEM_BYTES} B, "
+  "max REG=${_max_regs}/${MAX_REGS_PER_THREAD})"
 )

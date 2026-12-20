@@ -530,8 +530,8 @@ def _apply_rope(x: np.ndarray, *, rope_theta: float, partial_rotary_factor: floa
     sin = np.sin(angles).astype(np.float32)[:, None, :]
 
     out = x.astype(np.float32, copy=True)
-    x1 = out[:, :, :rot_pairs]
-    x2 = out[:, :, half_dim : half_dim + rot_pairs]
+    x1 = out[:, :, :rot_pairs].copy()
+    x2 = out[:, :, half_dim : half_dim + rot_pairs].copy()
     out[:, :, :rot_pairs] = x1 * cos - x2 * sin
     out[:, :, half_dim : half_dim + rot_pairs] = x2 * cos + x1 * sin
     return out

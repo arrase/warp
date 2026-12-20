@@ -663,6 +663,58 @@ TEST(BenchCliTest, RejectsInvalidVmmSuiteFlags) {
     }
 }
 
+TEST(BenchCliTest, ParsesL1AttnSuiteAndDeviceFlags) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("attn"), std::string_view::npos);
+
+    const std::vector<std::string_view> default_attn_args{"--level", "l1", "--suite", "attn"};
+    const auto default_res = parse_bench_cli_args(default_attn_args);
+    ASSERT_TRUE(default_res.ok());
+    EXPECT_FALSE(default_res.options.show_help);
+    EXPECT_FALSE(default_res.options.self_test);
+    EXPECT_EQ(default_res.options.level, "l1");
+    EXPECT_EQ(default_res.options.suite, "attn");
+    EXPECT_TRUE(default_res.options.file_path.empty());
+    EXPECT_EQ(default_res.options.device_index, 0);
+    EXPECT_EQ(default_res.options.warmup, 10);
+    EXPECT_EQ(default_res.options.iters, 50);
+
+    const std::vector<std::string_view> full_attn_args{
+        "--level",        "L1",       "--suite", "attn",    "--device", "1", "--output",
+        "/tmp/attn.json", "--warmup", "2",       "--iters", "35",
+    };
+    const auto full_res = parse_bench_cli_args(full_attn_args);
+    ASSERT_TRUE(full_res.ok());
+    EXPECT_EQ(full_res.options.level, "l1");
+    EXPECT_EQ(full_res.options.suite, "attn");
+    EXPECT_EQ(full_res.options.device_index, 1);
+    EXPECT_EQ(full_res.options.output_path, "/tmp/attn.json");
+    EXPECT_EQ(full_res.options.warmup, 2);
+    EXPECT_EQ(full_res.options.iters, 35);
+}
+
+TEST(BenchCliTest, RejectsInvalidAttnSuiteFlags) {
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"--level", "l1", "--suite", "attn", "--file", "/tmp/a.warp"},
+        {"--level", "l1", "--suite", "attn", "--reference", "/tmp/r.json"},
+        {"--level", "l1", "--suite", "attn", "--device", "-1"},
+        {"--level", "l1", "--suite", "attn", "--device", "abc"},
+        {"--level", "l1", "--suite", "attn", "--device", ""},
+        {"--level", "l1", "--suite", "attn", "--device"},
+        {"--level", "l1", "--suite", "attn", "--warmup", "0"},
+        {"--level", "l1", "--suite", "attn", "--iters", "29"},
+        {"--level", "l1", "--suite", "attn", "--io-mib", "64"},
+        {"--level", "l1", "--suite", "attn", "--threads", "2"},
+        {"--self-test", "--suite", "attn"},
+    };
+
+    for (const auto& args : invalid_cases) {
+        const auto res = parse_bench_cli_args(args);
+        EXPECT_FALSE(res.ok());
+        EXPECT_FALSE(res.error.empty());
+    }
+}
+
 TEST(MetaModelIdTest, ExtractsStringModelIdOrReturnsNullopt) {
     EXPECT_EQ(extract_meta_model_id(R"({"schema_version":1,"model_id":"gemma4:12b-it-qat"})"),
               std::optional<std::string>("gemma4:12b-it-qat"));
@@ -882,6 +934,7 @@ TEST(BenchCliTest, RejectsInvalidGemmInt4AndReferenceCombinations) {
         {"--level", "l1", "--suite", "io", "--file", "/tmp/a.warp", "--reference", "/tmp/r.json"},
         {"--level", "l1", "--suite", "prober", "--reference", "/tmp/r.json"},
         {"--level", "l1", "--suite", "vmm", "--reference", "/tmp/r.json"},
+        {"--level", "l1", "--suite", "attn", "--reference", "/tmp/r.json"},
         {"--self-test", "--reference", "/tmp/r.json"},
     };
 

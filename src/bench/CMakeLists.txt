@@ -19,6 +19,7 @@ add_library(warp_bench STATIC
   bench_gemm_ref.cu
   bench_gemm_int4.cu
   bench_vmm.cu
+  bench_attn.cu
   l2_flush.cu
 )
 set_target_properties(warp_bench PROPERTIES
@@ -32,6 +33,7 @@ target_link_libraries(warp_bench
     warp_cublaslt
     warp_cublaslt_executor
     warp_kernels_dense_int4
+    warp_attn
     warp_vmm
     CUDA::cudart_static
 )

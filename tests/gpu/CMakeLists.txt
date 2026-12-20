@@ -110,6 +110,32 @@ warp_add_gpu_test(
   LIBS warp_kernels_dense_int4 warp_cublaslt_executor warp_format
 )
 
+warp_add_gpu_test(
+  NAME test_attn_fa2_gpu
+  SOURCES test_attn_fa2_gpu.cu
+  LIBS warp_attn warp_vmm warp_golden
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warp_add_gpu_test(
+  NAME test_attn_split_d_gpu
+  SOURCES test_attn_split_d_gpu.cu
+  LIBS warp_attn warp_vmm warp_golden
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warp_add_gpu_test(
+  NAME test_attn_graph_and_vram_gpu
+  SOURCES test_attn_graph_and_vram_gpu.cu
+  LIBS warp_attn warp_vmm
+)
+
+warp_add_gpu_test(
+  NAME test_attn_negative_gpu
+  SOURCES test_attn_negative_gpu.cu
+  LIBS warp_attn warp_vmm
+)
+
 add_executable(vmm_prot_read_fault
   vmm_prot_read_fault.cu
 )

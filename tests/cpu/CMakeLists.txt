@@ -101,6 +101,12 @@ warp_add_cpu_test(
 )
 
 warp_add_cpu_test(
+  NAME test_attn_core
+  SOURCES test_attn_core.cpp
+  LIBS warp_attn_host
+)
+
+warp_add_cpu_test(
   NAME test_bench
   SOURCES test_bench.cpp
   LIBS warp_bench_core warp_cublaslt nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS}

@@ -360,14 +360,14 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
         }
         return {};
     }
-    if (options.suite == "prober" || options.suite == "vmm") {
+    if (options.suite == "prober" || options.suite == "vmm" || options.suite == "attn") {
         if (!options.file_path.empty()) {
             return std::format("--file is not accepted for --level l1 --suite {}", options.suite);
         }
         return {};
     }
     return std::format("unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', "
-                       "'gemm_ref', 'gemm_int4', or 'vmm')",
+                       "'gemm_ref', 'gemm_int4', 'vmm', or 'attn')",
                        options.suite);
 }
 
@@ -383,7 +383,7 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     }
     if (!has_suite_flags) {
         return "missing mode flag; pass --self-test or --level l1 --suite "
-               "<io|prober|gemm_ref|gemm_int4|vmm> (see --help)";
+               "<io|prober|gemm_ref|gemm_int4|vmm|attn> (see --help)";
     }
     if (options.level.empty() || options.suite.empty()) {
         return "--level and --suite must both be specified";
@@ -645,13 +645,16 @@ std::string_view bench_cli_usage() noexcept {
            "             [--device <id>] [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "  warp-bench --level l1 --suite vmm [--device <id>] [--output <path>] [--warmup <N>]\n"
            "             [--iters <N>]\n"
+           "  warp-bench --level l1 --suite attn [--device <id>] [--output <path>] [--warmup "
+           "<N>]\n"
+           "             [--iters <N>]\n"
            "\n"
            "Options:\n"
            "  --self-test         Run trivial CUDA self-test benchmark and emit "
            "bench_result.v1.json\n"
            "  --level <level>     Benchmark level (supported: l1)\n"
            "  --suite <suite>     Benchmark suite (supported for l1: io, prober, gemm_ref, "
-           "gemm_int4, vmm)\n"
+           "gemm_int4, vmm, attn)\n"
            "  --file <path>       Input .warp file path (required for l1 suites: io, gemm_ref, "
            "gemm_int4)\n"
            "  --reference <path>  Optional l1_gemm_ref.json path for gemm_int4 speedup ratios\n"

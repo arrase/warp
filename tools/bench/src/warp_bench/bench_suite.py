@@ -20,7 +20,7 @@ from warp_bench.bench_diff import is_schema_v1, load_json
 REPO_ROOT = Path(__file__).resolve().parents[4]
 BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
 GEMM_REF_FILENAME = "l1_gemm_ref.json"
-MODEL_INDEPENDENT_SUITES = ("prober", "vmm")
+MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn")
 
 WARP_MAGIC = b"WARPFILE"
 WARP_VERSION = 1

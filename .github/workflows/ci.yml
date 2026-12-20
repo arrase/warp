@@ -124,7 +124,8 @@ jobs:
       - name: Verify kernel stack/SMEM/arch and PDL SASS guardrails
         run: |
           cmake -DTARGET_FILE=build/libwarp_kernels_dense_int4.a -P cmake/check_kernel_stack.cmake
-          python3 tools/check_pdl_order.py build/libwarp_kernels_dense_int4.a --allow tools/pdl_order.allow
+          cmake -DTARGET_FILE=build/libwarp_attn.a -P cmake/check_kernel_stack.cmake
+          python3 tools/check_pdl_order.py build/libwarp_kernels_dense_int4.a build/libwarp_attn.a --allow tools/pdl_order.allow
 
       - name: Verify CUDA linkage invariants
         run: |
