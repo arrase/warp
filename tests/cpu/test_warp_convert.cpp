@@ -3,6 +3,7 @@
 #include "warp/warp_convert.hpp"
 #include "warp/warp_format.hpp"
 #include "warp/warp_verify.hpp"
+#include "warp/warp_vocab.hpp"
 #include "warp_convert_test_helpers.hpp"
 
 #include <algorithm>
@@ -536,6 +537,18 @@ TEST(CliParserTest, ParsesConvertAndVerifyArguments) {
         EXPECT_EQ(res.options.convert.num_threads, 4U);
         EXPECT_EQ(res.options.convert.upstream_repo, "org/mod");
         EXPECT_EQ(res.options.convert.upstream_revision, "rev42");
+        EXPECT_FALSE(res.options.convert.mxfp8_lm_head);
+    }
+
+    // warp-convert --mxfp8-lm-head flag & usage text.
+    {
+        const std::array<std::string_view, 5> args{
+            "--input", "/tmp/hf", "--output", "/tmp/out.warp", "--mxfp8-lm-head",
+        };
+        const ConvertCliParseResult res = parse_convert_cli_args(args);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_TRUE(res.options.convert.mxfp8_lm_head);
+        EXPECT_NE(convert_cli_usage().find("--mxfp8-lm-head"), std::string_view::npos);
     }
 
     // warp-convert --help & errors.
@@ -825,6 +838,140 @@ TEST(RealModelOracleParityTest, VerifiesRealWarpAgainstWarpGoldenOracleWhenConfi
               << " lattice_mismatches=" << summary.total_lattice_mismatches
               << " min_cosine=" << summary.min_cosine << " max_rel_l2=" << summary.max_rel_l2
               << '\n';
+}
+
+TEST(WarpConvertVerifyTest, Mxfp8LmHeadRoundtripMultiTileAndNanRejection) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    // Use vocab = 300 (> 2 * 128) so MXFP8 streaming exercises multiple 128-row tiles,
+    // multi-threaded quantization, and tail-row 0x7F scale padding.
+    constexpr uint64_t kVocab = 300U;
+    constexpr uint64_t kHidden = 128U;
+    std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
+    for (SyntheticTensor& t : tensors) {
+        if (t.name == "model.language_model.embed_tokens.weight") {
+            t = make_bf16_tensor(t.name, {kVocab, kHidden}, 7U);
+            break;
+        }
+    }
+
+    const auto ckpt_dir = tmp.path / "ckpt_mxfp8";
+    write_synthetic_gemma4_checkpoint(ckpt_dir, tensors, false);
+    {
+        std::ifstream cfg_in(ckpt_dir / "config.json");
+        nlohmann::json cfg = nlohmann::json::parse(cfg_in);
+        cfg["text_config"]["vocab_size"] = kVocab;
+        write_text_file(ckpt_dir / "config.json", cfg.dump(2));
+    }
+
+    const auto out_1t = tmp.path / "mxfp8_1t.warp";
+    const auto out_2t = tmp.path / "mxfp8_2t.warp";
+
+    ConvertOptions opts1;
+    opts1.input_dir = ckpt_dir;
+    opts1.output_path = out_1t;
+    opts1.num_threads = 1U;
+    opts1.mxfp8_lm_head = true;
+    const auto res1 = convert_hf_to_warp(opts1);
+    ASSERT_TRUE(res1.ok()) << res1.error;
+    EXPECT_EQ(res1.value->section_count, 5U);
+    EXPECT_EQ(res1.value->tensor_count, 25U);
+    EXPECT_EQ(res1.value->quantized_tensors, 9U);
+
+    ConvertOptions opts2 = opts1;
+    opts2.output_path = out_2t;
+    opts2.num_threads = 2U;
+    const auto res2 = convert_hf_to_warp(opts2);
+    ASSERT_TRUE(res2.ok()) << res2.error;
+    EXPECT_EQ(res1.value->header_sha256_hex, res2.value->header_sha256_hex);
+    EXPECT_EQ(res1.value->file_size, res2.value->file_size);
+
+    const VerifyReport quick = verify_warp_file(out_2t, VerifyOptions{.quick = true});
+    ASSERT_TRUE(quick.valid) << verify_report_to_text(quick);
+    EXPECT_EQ(quick.tensor_count, 25U);
+
+    const VerifyReport full =
+        verify_warp_file(out_2t, VerifyOptions{.quick = false, .num_threads = 2U});
+    ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+    auto wf_res = WarpFile::open(out_2t);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    const WarpFile& wf = *wf_res.value;
+
+    auto meta_text = wf.read_section_text("meta");
+    ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+    const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+    const SectionEntry* dense_sec = wf.find_section("dense");
+    ASSERT_NE(dense_sec, nullptr);
+    EXPECT_EQ(meta.at("footprint").at("dense").get<uint64_t>(), dense_sec->size);
+
+    auto vocab_res = WarpVocabTable::load_from_warp(wf);
+    ASSERT_TRUE(vocab_res.ok()) << vocab_res.error;
+    EXPECT_EQ(vocab_res.value->find_token_id("<bos>"), 2);
+
+    auto idx_res = wf.load_tensor_index();
+    ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+    const WarpTensorIndex& idx = *idx_res.value;
+    ASSERT_EQ(idx.tensors.size(), 25U);
+
+    const WarpTensorDesc* emb = idx.find("model.language_model.embed_tokens.weight");
+    ASSERT_NE(emb, nullptr);
+    EXPECT_EQ(emb->section, "embeddings");
+    EXPECT_EQ(emb->codec, WarpCodec::BF16);
+    EXPECT_EQ(emb->shape, (std::vector<uint64_t>{kVocab, kHidden}));
+
+    const WarpTensorDesc& lm_head = idx.tensors.back();
+    EXPECT_EQ(lm_head.name, "model.language_model.lm_head.weight");
+    EXPECT_EQ(lm_head.section, "dense");
+    EXPECT_EQ(lm_head.codec, WarpCodec::MXFP8);
+    EXPECT_EQ(lm_head.shape, (std::vector<uint64_t>{kVocab, kHidden}));
+    EXPECT_EQ(lm_head.data_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(lm_head.scales_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(lm_head.data_size, kVocab * kHidden);
+    EXPECT_EQ(lm_head.scales_size, warp_mxfp8_scale_bytes(kVocab, kHidden));
+    EXPECT_EQ(lm_head.scales_dtype, kWarpMxfp8ScalesDtype);
+    EXPECT_EQ(lm_head.scale_layout, kWarpMxfp8ScaleLayout);
+    EXPECT_TRUE(lm_head.codes_layout.empty());
+    EXPECT_EQ(lm_head.group_size, kWarpMxfp8GroupSize);
+    EXPECT_EQ(lm_head.scales_offset + lm_head.scales_size, dense_sec->size);
+
+    // Bit-exact match between streamed lm_head planes and direct quantize_mxfp8_g32_bf16_rows.
+    auto emb_bytes_res = wf.read_section_bytes("embeddings");
+    ASSERT_TRUE(emb_bytes_res.ok()) << emb_bytes_res.error;
+    std::vector<uint16_t> emb_bf16(static_cast<size_t>(kVocab * kHidden));
+    ASSERT_EQ(emb_bytes_res.value->size(), emb_bf16.size() * sizeof(uint16_t));
+    std::memcpy(emb_bf16.data(), emb_bytes_res.value->data(), emb_bytes_res.value->size());
+
+    std::vector<uint8_t> exp_codes(static_cast<size_t>(lm_head.data_size), 0xA5U);
+    std::vector<uint8_t> exp_scales(static_cast<size_t>(lm_head.scales_size), 0xA5U);
+    ASSERT_TRUE(quantize_mxfp8_g32_bf16_rows(emb_bf16, kVocab, kHidden, exp_codes, exp_scales));
+
+    auto dense_bytes_res = wf.read_section_bytes("dense");
+    ASSERT_TRUE(dense_bytes_res.ok()) << dense_bytes_res.error;
+    EXPECT_EQ(std::memcmp(dense_bytes_res.value->data() + lm_head.data_offset, exp_codes.data(),
+                          exp_codes.size()),
+              0);
+    EXPECT_EQ(std::memcmp(dense_bytes_res.value->data() + lm_head.scales_offset, exp_scales.data(),
+                          exp_scales.size()),
+              0);
+
+    // Negative control: non-finite BF16 in embed_tokens fails MXFP8 conversion cleanly.
+    {
+        std::vector<SyntheticTensor> nan_tensors = tensors;
+        const uint16_t bf16_nan = 0x7FC0U;
+        std::memcpy(nan_tensors[0].raw_bytes.data(), &bf16_nan, sizeof(bf16_nan));
+        const auto bad_dir = tmp.path / "ckpt_mxfp8_nan";
+        write_synthetic_gemma4_checkpoint(bad_dir, nan_tensors, false);
+        const auto bad_out = tmp.path / "mxfp8_nan.warp";
+        ConvertOptions bad_opts;
+        bad_opts.input_dir = bad_dir;
+        bad_opts.output_path = bad_out;
+        bad_opts.num_threads = 2U;
+        bad_opts.mxfp8_lm_head = true;
+        const auto bad_res = convert_hf_to_warp(bad_opts);
+        EXPECT_FALSE(bad_res.ok());
+        EXPECT_FALSE(std::filesystem::exists(bad_out));
+    }
 }
 
 #if defined(WARP_CONVERT_BIN) && defined(WARP_VERIFY_BIN)

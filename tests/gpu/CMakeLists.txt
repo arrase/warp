@@ -136,6 +136,12 @@ warp_add_gpu_test(
   LIBS warp_attn warp_vmm
 )
 
+warp_add_gpu_test(
+  NAME test_sampling_gpu
+  SOURCES test_sampling_gpu.cu
+  LIBS warp_sampling_gpu warp_kernels_dense_int4
+)
+
 add_executable(vmm_prot_read_fault
   vmm_prot_read_fault.cu
 )

@@ -4,6 +4,7 @@
 #include "warp/warp_verify.hpp"
 #include "warp_convert_test_helpers.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -678,6 +679,114 @@ TEST(WarpVerifyNegativeTest, MetaNonObjectFootprintAndSingleThreadVerifyPaths) {
         }
     }
     EXPECT_TRUE(saw_fp_err) << verify_report_to_text(bad_fp_rep);
+}
+
+TEST(WarpVerifyNegativeTest, RejectsMxfp8ScaleNaN0xFFAndAllows0x7F) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto ckpt_dir = tmp.path / "ckpt_mxfp8_verify";
+    write_synthetic_gemma4_checkpoint(ckpt_dir, build_synthetic_gemma4_tensors(), false);
+
+    const auto base_warp = tmp.path / "mxfp8_base.warp";
+    ConvertOptions opts;
+    opts.input_dir = ckpt_dir;
+    opts.output_path = base_warp;
+    opts.num_threads = 2U;
+    opts.mxfp8_lm_head = true;
+    const auto conv = convert_hf_to_warp(opts);
+    ASSERT_TRUE(conv.ok()) << conv.error;
+
+    const VerifyReport base_full =
+        verify_warp_file(base_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+    ASSERT_TRUE(base_full.valid) << verify_report_to_text(base_full);
+
+    auto wf_res = WarpFile::open(base_warp);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    const WarpFile& wf = *wf_res.value;
+    auto idx_res = wf.load_tensor_index();
+    ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+    const WarpTensorDesc* lm_head = idx_res.value->find("model.language_model.lm_head.weight");
+    ASSERT_NE(lm_head, nullptr);
+    ASSERT_EQ(lm_head->codec, WarpCodec::MXFP8);
+    ASSERT_GT(lm_head->scales_size, 0ULL);
+
+    auto dense_bytes_res = wf.read_section_bytes("dense");
+    ASSERT_TRUE(dense_bytes_res.ok()) << dense_bytes_res.error;
+    const std::vector<std::byte>& orig_dense = *dense_bytes_res.value;
+
+    // Confirm padded scale cells already contain 0x7F and pass verification.
+    const size_t pad_scale_idx =
+        static_cast<size_t>(lm_head->scales_offset + lm_head->scales_size - 1ULL);
+    EXPECT_EQ(orig_dense[pad_scale_idx], static_cast<std::byte>(kWarpMxfp8ScaleUnit));
+
+    // Explicitly patching an active scale byte to 0x7F (1.0) with recomputed SHA-256 must PASS.
+    {
+        std::vector<std::byte> unit_dense = orig_dense;
+        unit_dense[static_cast<size_t>(lm_head->scales_offset)] =
+            static_cast<std::byte>(kWarpMxfp8ScaleUnit);
+        const auto unit_warp = tmp.path / "mxfp8_scale_0x7f.warp";
+        rewrite_warp_replacing_section(base_warp, unit_warp, "dense", unit_dense);
+        const VerifyReport rep = verify_warp_file(unit_warp, VerifyOptions{.quick = false});
+        EXPECT_TRUE(rep.valid) << verify_report_to_text(rep);
+    }
+
+    // Red control: injecting 0xFF into either an active scale byte or a padded tail scale byte
+    // (with valid recomputed section SHA-256 & header Merkle root) MUST fail full verification.
+    const std::array<std::pair<std::string_view, uint64_t>, 2> nan_offsets{{
+        {"active_byte", 0ULL},
+        {"padded_tail_byte", lm_head->scales_size - 1ULL},
+    }};
+    for (const auto& [tag, rel_off] : nan_offsets) {
+        std::vector<std::byte> bad_dense = orig_dense;
+        bad_dense[static_cast<size_t>(lm_head->scales_offset + rel_off)] =
+            static_cast<std::byte>(kWarpMxfp8ScaleNaN);
+        const auto bad_warp = tmp.path / ("mxfp8_scale_0xff_" + std::string(tag) + ".warp");
+        rewrite_warp_replacing_section(base_warp, bad_warp, "dense", bad_dense);
+
+        const VerifyReport quick_rep = verify_warp_file(bad_warp, VerifyOptions{.quick = true});
+        EXPECT_TRUE(quick_rep.valid) << tag << ": " << verify_report_to_text(quick_rep);
+
+        const VerifyReport full_rep = verify_warp_file(bad_warp, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full_rep.valid) << tag;
+        ASSERT_FALSE(full_rep.errors.empty()) << tag;
+        EXPECT_NE(full_rep.errors[0].find("0xFF"), std::string::npos)
+            << tag << ": " << full_rep.errors[0];
+        EXPECT_NE(full_rep.errors[0].find("lm_head.weight"), std::string::npos)
+            << tag << ": " << full_rep.errors[0];
+    }
+
+    // Corrupted MXFP8 tensors.index metadata must fail validation.
+    auto idx_text = wf.read_section_text("tensors.index");
+    ASSERT_TRUE(idx_text.ok()) << idx_text.error;
+    const nlohmann::json base_idx_json = nlohmann::json::parse(*idx_text.value);
+    const size_t lm_idx = base_idx_json.at("tensors").size() - 1U;
+    ASSERT_EQ(base_idx_json.at("tensors").at(lm_idx).at("codec").get<std::string>(), "MXFP8");
+
+    auto run_bad_mxfp8_idx = [&](std::string_view tag, std::string_view expected_substr,
+                                 const std::function<void(nlohmann::json&)>& mutate) {
+        nlohmann::json mutated = base_idx_json;
+        mutate(mutated["tensors"][lm_idx]);
+        const std::string text = mutated.dump(2) + "\n";
+        const auto p = tmp.path / ("bad_mxfp8_idx_" + std::string(tag) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, "tensors.index",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid) << tag;
+        ASSERT_FALSE(rep.errors.empty()) << tag;
+        EXPECT_NE(rep.errors[0].find(expected_substr), std::string::npos)
+            << tag << ": " << rep.errors[0];
+    };
+
+    run_bad_mxfp8_idx("bad_scales_dtype", "scales_dtype must be 'UE8M0'",
+                      [](nlohmann::json& t) { t["scales_dtype"] = "F16"; });
+    run_bad_mxfp8_idx("bad_scale_layout", "scale_layout must be 'tiled_128x4'",
+                      [](nlohmann::json& t) { t["scale_layout"] = "row_major"; });
+    run_bad_mxfp8_idx("unexpected_codes_layout", "must not specify codes_layout",
+                      [](nlohmann::json& t) { t["codes_layout"] = "row_k_lo_hi"; });
+    run_bad_mxfp8_idx("bad_group_size", "group_size must be 32",
+                      [](nlohmann::json& t) { t["group_size"] = 64U; });
+    run_bad_mxfp8_idx("bad_scales_size", "scales_size mismatch", [](nlohmann::json& t) {
+        t["scales_size"] = t["scales_size"].get<uint64_t>() + 256U;
+    });
 }
 
 } // namespace

@@ -18,6 +18,7 @@ struct ConvertOptions {
     std::string upstream_repo;
     std::string upstream_revision;
     size_t num_threads = 0;
+    bool mxfp8_lm_head = false;
 };
 
 struct ConvertSummary {

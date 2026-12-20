@@ -44,6 +44,7 @@ class GoldenPackage {
     [[nodiscard]] const GoldenTensorEntry* find_tensor(std::string_view name) const;
     [[nodiscard]] Result<std::vector<float>> read_f32(std::string_view name) const;
     [[nodiscard]] Result<std::vector<double>> read_f64(std::string_view name) const;
+    [[nodiscard]] Result<std::vector<int32_t>> read_i32(std::string_view name) const;
 
   private:
     std::string repo_id_;
@@ -89,5 +90,42 @@ struct CompareReport {
                                             std::span<const double> got,
                                             std::span<const uint64_t> shape,
                                             const Tolerances& tolerances = Tolerances{});
+
+struct QuantileSummary {
+    double mean = 0.0;
+    double p95 = 0.0;
+    double p99 = 0.0;
+    double max = 0.0;
+};
+
+struct ForcedScoreReport {
+    QuantileSummary abs_delta_nats{};
+    double mean_signed_delta_nats = 0.0;
+    double ref_ppl = 0.0;
+    double got_ppl = 0.0;
+    double max_allowed_nats = 0.05;
+    bool passed = false;
+    std::string error;
+};
+
+struct DistributionAgreementReport {
+    QuantileSummary kld_nats{};
+    double top1_match_rate = 0.0;
+    uint64_t top1_matches = 0ULL;
+    uint64_t total_rows = 0ULL;
+    double max_allowed_kld = 0.05;
+    bool passed = false;
+    std::string error;
+};
+
+[[nodiscard]] Result<double> ppl_from_logprobs(std::span<const double> target_logprobs);
+[[nodiscard]] ForcedScoreReport forced_score_agreement(std::span<const double> ref_logprobs,
+                                                       std::span<const double> got_logprobs,
+                                                       double max_mean_abs_nats = 0.05);
+[[nodiscard]] DistributionAgreementReport distribution_agreement(std::span<const float> ref_logits,
+                                                                 std::span<const float> got_logits,
+                                                                 int64_t rows, int64_t vocab,
+                                                                 double max_mean_kld = 0.05,
+                                                                 double near_tie_tol = 1e-3);
 
 } // namespace warp

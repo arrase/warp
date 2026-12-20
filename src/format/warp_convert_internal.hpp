@@ -62,7 +62,8 @@ void detect_hf_cache_provenance(const std::filesystem::path& input_dir, std::str
 
 [[nodiscard]] Result<Gemma4MetaInputs> load_gemma4_inputs(const std::filesystem::path& input_dir);
 [[nodiscard]] Result<LayoutPlan> plan_gemma4_layout(const SafetensorsCheckpoint& ckpt,
-                                                    const Gemma4Config& cfg);
+                                                    const Gemma4Config& cfg,
+                                                    bool mxfp8_lm_head = false);
 [[nodiscard]] Result<std::string> build_gemma4_meta_json(const ConvertOptions& options,
                                                          WarpArchId arch_id,
                                                          const std::string& model_id,

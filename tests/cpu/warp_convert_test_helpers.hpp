@@ -270,7 +270,9 @@ inline void write_synthetic_gemma4_metadata(const std::filesystem::path& dir) {
          }},
     };
     write_text_file(dir / "config.json", config.dump(2));
-    write_text_file(dir / "tokenizer.json", R"({"version":"1.0","model":{"type":"BPE"}})");
+    write_text_file(
+        dir / "tokenizer.json",
+        R"({"version":"1.0","model":{"type":"BPE","vocab":{"<pad>":0,"<eos>":1,"<bos>":2,"▁hello":3}},"added_tokens":[{"id":0,"content":"<pad>","special":true},{"id":1,"content":"<eos>","special":true},{"id":2,"content":"<bos>","special":true}]})");
     write_text_file(dir / "tokenizer_config.json", R"({"bos_token":"<bos>","eos_token":"<eos>"})");
     write_text_file(dir / "generation_config.json", R"({"bos_token_id":2,"eos_token_id":[1,106]})");
     write_text_file(dir / "chat_template.jinja",

@@ -160,6 +160,24 @@ warp_add_cpu_test(
   LIBS warp_vmm_core
 )
 
+warp_add_cpu_test(
+  NAME test_phase_sampler
+  SOURCES test_phase_sampler.cpp
+  LIBS warp_sampling_core
+)
+
+warp_add_cpu_test(
+  NAME test_prefix_cache
+  SOURCES test_prefix_cache.cpp
+  LIBS warp_scheduler_core
+)
+
+warp_add_cpu_test(
+  NAME test_scheduler_core
+  SOURCES test_scheduler_core.cpp
+  LIBS warp_scheduler_core
+)
+
 add_executable(test_c99_abi
   test_c99_abi.c
 )

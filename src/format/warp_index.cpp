@@ -71,6 +71,37 @@ Result<bool> parse_int4_metadata(const nlohmann::json& item, WarpTensorDesc& des
     return Result<bool>::success(true);
 }
 
+Result<bool> parse_mxfp8_metadata(const nlohmann::json& item, WarpTensorDesc& desc) {
+    const auto soff_it = item.find("scales_offset");
+    const auto ssz_it = item.find("scales_size");
+    const auto sd_it = item.find("scales_dtype");
+    const auto sl_it = item.find("scale_layout");
+    const auto gs_it = item.find("group_size");
+    if (soff_it == item.end() || ssz_it == item.end() || sd_it == item.end() ||
+        !sd_it->is_string() || sl_it == item.end() || !sl_it->is_string() || gs_it == item.end()) {
+        return Result<bool>::failure("MXFP8 tensor '" + desc.name +
+                                     "' is missing scales_offset/scales_size/scales_dtype/"
+                                     "scale_layout/group_size");
+    }
+    uint64_t gs = 0;
+    if (!parse_u64(*soff_it, desc.scales_offset) || !parse_u64(*ssz_it, desc.scales_size) ||
+        !parse_u64(*gs_it, gs) || gs > std::numeric_limits<uint32_t>::max()) {
+        return Result<bool>::failure("invalid scales metadata integers for MXFP8 tensor '" +
+                                     desc.name + "'");
+    }
+    if (const auto cl_it = item.find("codes_layout"); cl_it != item.end() && !cl_it->is_null()) {
+        if (!cl_it->is_string()) {
+            return Result<bool>::failure("invalid codes_layout for MXFP8 tensor '" + desc.name +
+                                         "'");
+        }
+        desc.codes_layout = cl_it->get<std::string>();
+    }
+    desc.scales_dtype = sd_it->get<std::string>();
+    desc.scale_layout = sl_it->get<std::string>();
+    desc.group_size = static_cast<uint32_t>(gs);
+    return Result<bool>::success(true);
+}
+
 Result<WarpTensorDesc> parse_tensor_desc(const nlohmann::json& item) {
     if (!item.is_object()) {
         return Result<WarpTensorDesc>::failure("tensor index entry must be a JSON object");
@@ -132,6 +163,10 @@ Result<WarpTensorDesc> parse_tensor_desc(const nlohmann::json& item) {
 
     if (desc.codec == WarpCodec::INT4_SYM_G32) {
         if (auto meta_ok = parse_int4_metadata(item, desc); !meta_ok.ok()) {
+            return Result<WarpTensorDesc>::failure(std::move(meta_ok.error));
+        }
+    } else if (desc.codec == WarpCodec::MXFP8) {
+        if (auto meta_ok = parse_mxfp8_metadata(item, desc); !meta_ok.ok()) {
             return Result<WarpTensorDesc>::failure(std::move(meta_ok.error));
         }
     }
@@ -233,6 +268,42 @@ Result<bool> validate_int4_codec_and_sizes(const WarpTensorDesc& desc) {
     return Result<bool>::success(true);
 }
 
+Result<bool> validate_mxfp8_codec_and_sizes(const WarpTensorDesc& desc) {
+    if (desc.shape.size() != 2U) {
+        return Result<bool>::failure("MXFP8 tensor '" + desc.name + "' must be 2D");
+    }
+    const uint64_t rows = desc.shape[0];
+    const uint64_t cols = desc.shape[1];
+    if ((cols % kWarpMxfp8GroupSize) != 0ULL) {
+        return Result<bool>::failure("MXFP8 tensor '" + desc.name + "' requires cols % 32 == 0");
+    }
+    if (desc.scales_dtype != kWarpMxfp8ScalesDtype) {
+        return Result<bool>::failure(std::format("MXFP8 tensor '{}' scales_dtype must be '{}'",
+                                                 desc.name, kWarpMxfp8ScalesDtype));
+    }
+    if (desc.scale_layout != kWarpMxfp8ScaleLayout) {
+        return Result<bool>::failure(std::format("MXFP8 tensor '{}' scale_layout must be '{}'",
+                                                 desc.name, kWarpMxfp8ScaleLayout));
+    }
+    if (!desc.codes_layout.empty()) {
+        return Result<bool>::failure("MXFP8 tensor '" + desc.name +
+                                     "' must not specify codes_layout");
+    }
+    if (desc.group_size != kWarpMxfp8GroupSize) {
+        return Result<bool>::failure("MXFP8 tensor '" + desc.name + "' group_size must be 32");
+    }
+    if (uint64_t expected_codes = 0;
+        !checked_mul_u64(rows, cols, expected_codes) || desc.data_size != expected_codes) {
+        return Result<bool>::failure("MXFP8 codes data_size mismatch for tensor '" + desc.name +
+                                     "'");
+    }
+    if (const uint64_t expected_scales = warp_mxfp8_scale_bytes(rows, cols);
+        expected_scales == 0ULL || desc.scales_size != expected_scales) {
+        return Result<bool>::failure("MXFP8 scales_size mismatch for tensor '" + desc.name + "'");
+    }
+    return Result<bool>::success(true);
+}
+
 Result<bool> validate_codec_and_sizes(const WarpTensorDesc& desc) {
     if (desc.shape.empty()) {
         return Result<bool>::failure("empty shape for tensor '" + desc.name + "'");
@@ -245,6 +316,9 @@ Result<bool> validate_codec_and_sizes(const WarpTensorDesc& desc) {
 
     if (desc.codec == WarpCodec::INT4_SYM_G32) {
         return validate_int4_codec_and_sizes(desc);
+    }
+    if (desc.codec == WarpCodec::MXFP8) {
+        return validate_mxfp8_codec_and_sizes(desc);
     }
 
     uint64_t numel = 1U;
@@ -276,6 +350,9 @@ std::optional<WarpCodec> parse_warp_codec(std::string_view name) noexcept {
     }
     if (name == "F32") {
         return F32;
+    }
+    if (name == "MXFP8") {
+        return MXFP8;
     }
     return std::nullopt;
 }
@@ -313,6 +390,12 @@ std::string serialize_tensor_index(const WarpTensorIndex& index) {
             obj["scales_dtype"] = desc.scales_dtype;
             obj["scale_layout"] = desc.scale_layout;
             obj["codes_layout"] = desc.codes_layout;
+            obj["group_size"] = desc.group_size;
+        } else if (desc.codec == WarpCodec::MXFP8) {
+            obj["scales_offset"] = desc.scales_offset;
+            obj["scales_size"] = desc.scales_size;
+            obj["scales_dtype"] = desc.scales_dtype;
+            obj["scale_layout"] = desc.scale_layout;
             obj["group_size"] = desc.group_size;
         }
         arr.push_back(std::move(obj));
@@ -403,7 +486,7 @@ Result<bool> validate_tensor_index(const WarpTensorIndex& index,
             !data_ok.ok()) {
             return data_ok;
         }
-        if (desc.codec == WarpCodec::INT4_SYM_G32) {
+        if (desc.codec == WarpCodec::INT4_SYM_G32 || desc.codec == WarpCodec::MXFP8) {
             if (auto scales_ok = validate_plane_range(desc.name, "scales", desc.scales_offset,
                                                       desc.scales_size, sec_it->second, cursor);
                 !scales_ok.ok()) {

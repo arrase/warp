@@ -15,11 +15,13 @@ from safetensors import SafetensorError, safe_open
 from safetensors.numpy import save_file
 
 SCHEMA_VERSION = 1
-ALLOWED_DTYPES = frozenset({"F32", "BF16", "F16"})
+ALLOWED_FLOAT_DTYPES = frozenset({"F32", "BF16", "F16"})
+ALLOWED_DTYPES = frozenset({"F32", "BF16", "F16", "I32"})
 DTYPE_TO_NAME: dict[np.dtype[Any], str] = {
     np.dtype(np.float32): "F32",
     np.dtype(ml_dtypes.bfloat16): "BF16",
     np.dtype(np.float16): "F16",
+    np.dtype(np.int32): "I32",
 }
 TENSORS_FILENAME = "tensors.safetensors"
 MANIFEST_FILENAME = "manifest.json"
@@ -81,6 +83,18 @@ def build_synthetic_tensors(seed: int) -> dict[str, np.ndarray]:
     }
 
 
+def _validate_tensor_array(name: str, dtype_name: str, arr: np.ndarray) -> None:
+    if dtype_name in ALLOWED_FLOAT_DTYPES:
+        if not bool(np.isfinite(arr).all()):
+            raise GoldenError(f"tensor '{name}' contains non-finite values (NaN or Inf)")
+        return
+    if dtype_name == "I32":
+        if arr.dtype != np.dtype(np.int32) or not arr.flags["C_CONTIGUOUS"]:
+            raise GoldenError(f"tensor '{name}' must be a contiguous int32 array")
+        return
+    raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{name}'")
+
+
 def write_package(
     output_dir: Path,
     tensors: dict[str, np.ndarray],
@@ -98,16 +112,16 @@ def write_package(
     tensor_entries: list[dict[str, Any]] = []
     for name in sorted(tensors):
         arr = np.ascontiguousarray(tensors[name])
-        if arr.dtype not in DTYPE_TO_NAME:
+        dtype_name = DTYPE_TO_NAME.get(arr.dtype)
+        if dtype_name is None:
             raise GoldenError(f"unsupported dtype '{arr.dtype}' for tensor '{name}'")
-        if not bool(np.isfinite(arr).all()):
-            raise GoldenError(f"tensor '{name}' contains non-finite values (NaN or Inf)")
+        _validate_tensor_array(name, dtype_name, arr)
         contiguous[name] = arr
         tensor_entries.append(
             {
                 "name": name,
                 "file": TENSORS_FILENAME,
-                "dtype": DTYPE_TO_NAME[arr.dtype],
+                "dtype": dtype_name,
                 "shape": [int(dim) for dim in arr.shape],
             }
         )
@@ -273,8 +287,7 @@ def _verify_safetensors_file(rel_file: str, file_path: Path, entries: list[dict[
                         f"shape mismatch for tensor '{name}': manifest={entry['shape']}, file={actual_shape}"
                     )
                 values = reader.get_tensor(name)
-                if not bool(np.isfinite(values).all()):
-                    raise GoldenError(f"tensor '{name}' contains non-finite values (NaN or Inf)")
+                _validate_tensor_array(name, actual_dtype, values)
     except SafetensorError as exc:
         raise GoldenError(f"invalid safetensors file '{rel_file}': {exc}") from exc
 
@@ -437,7 +450,7 @@ def _read_shard_tensors(shard_path: Path, names: list[str], embed_rows: int) -> 
                     raise GoldenError(f"tensor '{name}' missing from '{shard_path.name}'")
                 tensor_slice = reader.get_slice(name)
                 dtype_name = tensor_slice.get_dtype()
-                if dtype_name not in ALLOWED_DTYPES:
+                if dtype_name not in ALLOWED_FLOAT_DTYPES:
                     raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{name}'")
                 if name == EMBED_TOKENS_TENSOR:
                     rows = _validated_embed_rows(tensor_slice.get_shape(), embed_rows)

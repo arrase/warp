@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -19,10 +20,11 @@ using detail::parse_u64;
 using StringSet = std::unordered_set<std::string, StringHash, std::equal_to<>>;
 
 constexpr int kGoldenSchemaVersion = 1;
+constexpr double kMaxPositiveLogprobTol = 1e-6;
 
-bool is_golden_float_dtype(DType dtype) noexcept {
+bool is_golden_dtype(DType dtype) noexcept {
     using enum DType;
-    return dtype == F32 || dtype == BF16 || dtype == F16;
+    return dtype == F32 || dtype == BF16 || dtype == F16 || dtype == I32;
 }
 
 Result<uint64_t> checked_shape_numel(std::span<const uint64_t> shape) {
@@ -264,7 +266,7 @@ Result<GoldenTensorEntry> parse_manifest_tensor_entry(const nlohmann::json& entr
     }
 
     const std::optional<DType> dtype = parse_dtype(dtype_it->get_ref<const std::string&>());
-    if (!dtype.has_value() || !is_golden_float_dtype(*dtype)) {
+    if (!dtype.has_value() || !is_golden_dtype(*dtype)) {
         return Result<GoldenTensorEntry>::failure("unsupported dtype '" +
                                                   dtype_it->get_ref<const std::string&>() +
                                                   "' for tensor '" + name + "'");
@@ -379,6 +381,33 @@ Result<std::vector<double>> GoldenPackage::read_f64(std::string_view name) const
                                                     std::string(name) + "'");
     }
     return files_.at(entry->file).read_f64(name);
+}
+
+Result<std::vector<int32_t>> GoldenPackage::read_i32(std::string_view name) const {
+    const GoldenTensorEntry* entry = find_tensor(name);
+    if (entry == nullptr) {
+        return Result<std::vector<int32_t>>::failure("tensor not found in golden package: '" +
+                                                     std::string(name) + "'");
+    }
+    if (entry->dtype != DType::I32) {
+        return Result<std::vector<int32_t>>::failure(
+            "cannot decode non-I32 tensor '" + std::string(name) + "' (dtype " +
+            std::string(dtype_name(entry->dtype)) + ") as I32");
+    }
+    const auto bytes = files_.at(entry->file).tensor_bytes(name);
+    if (!bytes.ok()) {
+        return Result<std::vector<int32_t>>::failure(bytes.error);
+    }
+    if ((bytes.value->size() % sizeof(int32_t)) != 0U) {
+        return Result<std::vector<int32_t>>::failure("tensor '" + std::string(name) +
+                                                     "' byte length is not a multiple of 4");
+    }
+    const size_t count = bytes.value->size() / sizeof(int32_t);
+    std::vector<int32_t> out(count);
+    if (count > 0U) {
+        std::memcpy(out.data(), bytes.value->data(), bytes.value->size());
+    }
+    return Result<std::vector<int32_t>>::success(std::move(out));
 }
 
 Result<double> l2_norm(std::span<const double> x) {
@@ -639,6 +668,251 @@ CompareReport compare_tensors(std::span<const double> ref, std::span<const doubl
 
     report.error = failures.str();
     report.passed = report.error.empty();
+    return report;
+}
+
+namespace {
+
+double percentile_sorted(std::span<const double> sorted, double p) noexcept {
+    const double pos = p * static_cast<double>(sorted.size() - 1U);
+    const auto lo = static_cast<size_t>(pos);
+    const size_t hi = std::min(lo + 1U, sorted.size() - 1U);
+    const double frac = pos - static_cast<double>(lo);
+    return sorted[lo] + (frac * (sorted[hi] - sorted[lo]));
+}
+
+QuantileSummary summarize_quantiles(std::vector<double>& values, double sum) noexcept {
+    std::ranges::sort(values);
+    return QuantileSummary{
+        .mean = sum / static_cast<double>(values.size()),
+        .p95 = percentile_sorted(values, 0.95),
+        .p99 = percentile_sorted(values, 0.99),
+        .max = values.back(),
+    };
+}
+
+struct DistributionRowResult {
+    double kl = 0.0;
+    bool top1_match = false;
+};
+
+Result<DistributionRowResult> eval_distribution_row(std::span<const float> ref_row,
+                                                    std::span<const float> got_row,
+                                                    double near_tie_tol) {
+    double ref_max = 0.0;
+    double got_max = 0.0;
+    size_t ref_argmax = 0U;
+    size_t got_argmax = 0U;
+    for (size_t j = 0; j < ref_row.size(); ++j) {
+        const auto rv = static_cast<double>(ref_row[j]);
+        const auto gv = static_cast<double>(got_row[j]);
+        if (!std::isfinite(rv) || !std::isfinite(gv)) {
+            return Result<DistributionRowResult>::failure(
+                "distribution_agreement input contains non-finite value (NaN or Inf)");
+        }
+        if (j == 0U || rv > ref_max) {
+            ref_max = rv;
+            ref_argmax = j;
+        }
+        if (j == 0U || gv > got_max) {
+            got_max = gv;
+            got_argmax = j;
+        }
+    }
+
+    double sum_exp_r = 0.0;
+    double sum_exp_g = 0.0;
+    for (size_t j = 0; j < ref_row.size(); ++j) {
+        sum_exp_r += std::exp(static_cast<double>(ref_row[j]) - ref_max);
+        sum_exp_g += std::exp(static_cast<double>(got_row[j]) - got_max);
+    }
+    const double lse_r = ref_max + std::log(sum_exp_r);
+    const double lse_g = got_max + std::log(sum_exp_g);
+    if (!std::isfinite(lse_r) || !std::isfinite(lse_g)) {
+        return Result<DistributionRowResult>::failure(
+            "distribution_agreement log_softmax produced non-finite value");
+    }
+
+    double row_kl = 0.0;
+    for (size_t j = 0; j < ref_row.size(); ++j) {
+        const double log_p = static_cast<double>(ref_row[j]) - lse_r;
+        const double log_q = static_cast<double>(got_row[j]) - lse_g;
+        if (!std::isfinite(log_p) || !std::isfinite(log_q)) {
+            return Result<DistributionRowResult>::failure(
+                "distribution_agreement log probability overflowed to non-finite value");
+        }
+        if (const double p = std::exp(log_p); p > 0.0) {
+            row_kl += p * (log_p - log_q);
+        }
+    }
+    if (!std::isfinite(row_kl)) {
+        return Result<DistributionRowResult>::failure(
+            "distribution_agreement row KLD produced non-finite value");
+    }
+
+    const auto ref_at_got = static_cast<double>(ref_row[got_argmax]);
+    const bool top1_match = (got_argmax == ref_argmax) || ((ref_max - ref_at_got) <= near_tie_tol);
+    return Result<DistributionRowResult>::success(DistributionRowResult{
+        .kl = std::max(0.0, row_kl),
+        .top1_match = top1_match,
+    });
+}
+
+} // namespace
+
+Result<double> ppl_from_logprobs(std::span<const double> target_logprobs) {
+    if (target_logprobs.empty()) {
+        return Result<double>::failure("ppl_from_logprobs requires non-empty target_logprobs");
+    }
+    double sum_nll = 0.0;
+    for (const double lp : target_logprobs) {
+        if (!std::isfinite(lp)) {
+            return Result<double>::failure(
+                "ppl_from_logprobs input contains non-finite value (NaN or Inf)");
+        }
+        if (lp > kMaxPositiveLogprobTol) {
+            return Result<double>::failure("ppl_from_logprobs input contains positive logprob");
+        }
+        sum_nll += -std::min(lp, 0.0);
+    }
+    const double mean_nll = sum_nll / static_cast<double>(target_logprobs.size());
+    const double ppl = std::exp(mean_nll);
+    if (!std::isfinite(ppl)) {
+        return Result<double>::failure("ppl_from_logprobs overflowed to non-finite value");
+    }
+    return Result<double>::success(ppl);
+}
+
+ForcedScoreReport forced_score_agreement(std::span<const double> ref_logprobs,
+                                         std::span<const double> got_logprobs,
+                                         double max_mean_abs_nats) {
+    ForcedScoreReport report;
+    report.max_allowed_nats = max_mean_abs_nats;
+
+    if (!std::isfinite(max_mean_abs_nats) || max_mean_abs_nats <= 0.0) {
+        report.error = "forced_score_agreement max_mean_abs_nats must be finite and > 0";
+        return report;
+    }
+    if (ref_logprobs.empty() || got_logprobs.empty()) {
+        report.error = "forced_score_agreement requires non-empty logprob spans";
+        return report;
+    }
+    if (ref_logprobs.size() != got_logprobs.size()) {
+        report.error = "forced_score_agreement size mismatch between ref and got";
+        return report;
+    }
+
+    const Result<double> ref_ppl = ppl_from_logprobs(ref_logprobs);
+    if (!ref_ppl.ok()) {
+        report.error = "forced_score_agreement ref: " + ref_ppl.error;
+        return report;
+    }
+    const Result<double> got_ppl = ppl_from_logprobs(got_logprobs);
+    if (!got_ppl.ok()) {
+        report.error = "forced_score_agreement got: " + got_ppl.error;
+        return report;
+    }
+
+    std::vector<double> abs_deltas;
+    abs_deltas.reserve(ref_logprobs.size());
+    double sum_abs = 0.0;
+    double sum_signed = 0.0;
+    for (size_t i = 0; i < ref_logprobs.size(); ++i) {
+        const double signed_delta = got_logprobs[i] - ref_logprobs[i];
+        const double abs_delta = std::abs(signed_delta);
+        if (!std::isfinite(signed_delta) || !std::isfinite(abs_delta)) {
+            report.error = "forced_score_agreement delta overflowed to non-finite value";
+            return report;
+        }
+        abs_deltas.push_back(abs_delta);
+        sum_abs += abs_delta;
+        sum_signed += signed_delta;
+    }
+
+    report.abs_delta_nats = summarize_quantiles(abs_deltas, sum_abs);
+    report.mean_signed_delta_nats = sum_signed / static_cast<double>(ref_logprobs.size());
+    report.ref_ppl = *ref_ppl.value;
+    report.got_ppl = *got_ppl.value;
+
+    if (report.abs_delta_nats.mean >= max_mean_abs_nats) {
+        std::ostringstream oss;
+        oss << std::setprecision(17) << "forced_score_agreement mean abs delta "
+            << report.abs_delta_nats.mean << " >= " << max_mean_abs_nats;
+        report.error = oss.str();
+        return report;
+    }
+
+    report.passed = true;
+    return report;
+}
+
+DistributionAgreementReport distribution_agreement(std::span<const float> ref_logits,
+                                                   std::span<const float> got_logits, int64_t rows,
+                                                   int64_t vocab, double max_mean_kld,
+                                                   double near_tie_tol) {
+    DistributionAgreementReport report;
+    report.max_allowed_kld = max_mean_kld;
+
+    if (!std::isfinite(max_mean_kld) || max_mean_kld <= 0.0) {
+        report.error = "distribution_agreement max_mean_kld must be finite and > 0";
+        return report;
+    }
+    if (!std::isfinite(near_tie_tol) || near_tie_tol < 0.0) {
+        report.error = "distribution_agreement near_tie_tol must be finite and >= 0";
+        return report;
+    }
+    if (rows <= 0 || vocab <= 0) {
+        report.error = "distribution_agreement requires rows > 0 and vocab > 0";
+        return report;
+    }
+
+    const auto urows = static_cast<uint64_t>(rows);
+    const auto uvocab = static_cast<uint64_t>(vocab);
+    if (urows > std::numeric_limits<uint64_t>::max() / uvocab) {
+        report.error = "distribution_agreement rows * vocab overflow";
+        return report;
+    }
+    const uint64_t total_elems = urows * uvocab;
+    if (ref_logits.size() != total_elems || got_logits.size() != total_elems) {
+        report.error = "distribution_agreement logit span size does not match rows * vocab";
+        return report;
+    }
+
+    const auto vocab_sz = static_cast<size_t>(uvocab);
+    std::vector<double> row_klds;
+    row_klds.reserve(static_cast<size_t>(urows));
+    double sum_kl = 0.0;
+    uint64_t top1_matches = 0ULL;
+
+    for (uint64_t r = 0; r < urows; ++r) {
+        const auto base = static_cast<size_t>(r * uvocab);
+        const auto row_res = eval_distribution_row(
+            ref_logits.subspan(base, vocab_sz), got_logits.subspan(base, vocab_sz), near_tie_tol);
+        if (!row_res.ok()) {
+            report.error = row_res.error;
+            return report;
+        }
+        row_klds.push_back(row_res.value->kl);
+        sum_kl += row_res.value->kl;
+        if (row_res.value->top1_match) {
+            ++top1_matches;
+        }
+    }
+
+    report.kld_nats = summarize_quantiles(row_klds, sum_kl);
+    report.top1_matches = top1_matches;
+    report.total_rows = urows;
+    report.top1_match_rate = static_cast<double>(top1_matches) / static_cast<double>(urows);
+
+    if (report.kld_nats.mean >= max_mean_kld) {
+        std::ostringstream oss;
+        oss << std::setprecision(17) << "distribution_agreement mean KLD " << report.kld_nats.mean
+            << " >= " << max_mean_kld;
+        report.error = oss.str();
+        return report;
+    }
+
+    report.passed = true;
     return report;
 }
 

@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
               << "  arch: " << warp::warp_arch_name(summary.arch_id) << '\n'
               << "  file_size: " << summary.file_size << " B\n"
               << "  sections: " << summary.section_count << ", tensors: " << summary.tensor_count
-              << " (INT4_SYM_G32: " << summary.quantized_tensors << ")\n"
+              << " (quantized: " << summary.quantized_tensors << ")\n"
               << "  header_crc32c: " << format_u32_hex(summary.header_crc32c) << '\n'
               << "  header_sha256: " << warp::sanitize_log_text(summary.header_sha256_hex) << '\n';
     return 0;
