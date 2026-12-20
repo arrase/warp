@@ -142,6 +142,13 @@ warp_add_gpu_test(
   LIBS warp_sampling_gpu warp_kernels_dense_int4
 )
 
+warp_add_gpu_test(
+  NAME test_gemma4_12b_runner_gpu
+  SOURCES test_gemma4_12b_runner_gpu.cu
+  LIBS warp_model_gemma4_12b warp_golden
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
 add_executable(vmm_prot_read_fault
   vmm_prot_read_fault.cu
 )

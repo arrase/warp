@@ -1,0 +1,163 @@
+#pragma once
+
+#include "gemma4_12b_config.hpp"
+#include "gemma4_12b_engine.hpp"
+
+#include "warp/attn/attn_types.hpp"
+#include "warp/cublaslt_executor.hpp"
+#include "warp/kernels/elementwise.hpp"
+#include "warp/kernels/int4_gemm.hpp"
+#include "warp/prober_core.hpp"
+#include "warp/result.hpp"
+#include "warp/vmm_arenas.hpp"
+#include "warp/warp_loader.hpp"
+#include "warp/warp_vocab.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace warp::models::gemma4_12b {
+
+struct Int4WeightView {
+    const uint8_t* codes = nullptr;
+    const uint16_t* scales = nullptr;
+    int64_t n = 0;
+    int64_t k = 0;
+};
+
+struct Mxfp8WeightView {
+    const std::byte* codes = nullptr;
+    const std::byte* scales = nullptr;
+    uint64_t n = 0;
+    uint64_t k = 0;
+};
+
+struct Gemma4LayerWeights {
+    bool is_global = false;
+    int group_idx = 0;
+    const void* input_layernorm_w = nullptr;
+    kernels::WarpElemDType input_layernorm_dtype = kernels::WarpElemDType::BF16;
+    Int4WeightView qkv_or_qk_proj{};
+    const __nv_bfloat16* q_norm_w = nullptr;
+    const __nv_bfloat16* k_norm_w = nullptr;
+    Int4WeightView o_proj{};
+    const void* post_attn_norm_w = nullptr;
+    kernels::WarpElemDType post_attn_norm_dtype = kernels::WarpElemDType::BF16;
+    const void* pre_ffw_norm_w = nullptr;
+    kernels::WarpElemDType pre_ffw_norm_dtype = kernels::WarpElemDType::BF16;
+    Int4WeightView gate_up_proj{};
+    Int4WeightView down_proj{};
+    const void* post_ffw_norm_w = nullptr;
+    kernels::WarpElemDType post_ffw_norm_dtype = kernels::WarpElemDType::BF16;
+    const void* layer_scalar = nullptr;
+    kernels::WarpElemDType layer_scalar_dtype = kernels::WarpElemDType::BF16;
+};
+
+class Gemma4_12bWeights {
+  public:
+    [[nodiscard]] static Result<std::unique_ptr<Gemma4_12bWeights>>
+    load(const Gemma4_12bOptions& options);
+
+    ~Gemma4_12bWeights() noexcept = default;
+
+    Gemma4_12bWeights(const Gemma4_12bWeights&) = delete;
+    Gemma4_12bWeights& operator=(const Gemma4_12bWeights&) = delete;
+    Gemma4_12bWeights(Gemma4_12bWeights&&) = delete;
+    Gemma4_12bWeights& operator=(Gemma4_12bWeights&&) = delete;
+
+    [[nodiscard]] const Gemma4_12bConfig& config() const noexcept { return config_; }
+    [[nodiscard]] const scheduler::EngineModelInfo& model_info() const noexcept {
+        return model_info_;
+    }
+    [[nodiscard]] const WarpVocabTable& vocab() const noexcept { return vocab_; }
+    [[nodiscard]] const warp_prober_result_t& prober_result() const noexcept {
+        return prober_result_;
+    }
+    [[nodiscard]] const kernels::Int4GemmCalibration& int4_cal() const noexcept {
+        return int4_cal_;
+    }
+    [[nodiscard]] const attn::AttnLayerConfig& swa_attn_cfg() const noexcept {
+        return swa_attn_cfg_;
+    }
+    [[nodiscard]] const attn::AttnLayerConfig& global_attn_cfg() const noexcept {
+        return global_attn_cfg_;
+    }
+    [[nodiscard]] const kernels::RopeTab& swa_rope_tab() const noexcept { return swa_rope_tab_; }
+    [[nodiscard]] const kernels::RopeTab& global_rope_tab() const noexcept {
+        return global_rope_tab_;
+    }
+
+    [[nodiscard]] PhysicalPageReservoir& reservoir() noexcept { return *reservoir_; }
+    [[nodiscard]] StreamQuiescer& quiescer() noexcept { return *quiescer_; }
+    [[nodiscard]] CudaGraphsPoolBudget& graphs_budget() noexcept { return *graphs_budget_; }
+    [[nodiscard]] KvArena& swa_kv_arena() noexcept { return swa_kv_arena_; }
+    [[nodiscard]] const KvArena& swa_kv_arena() const noexcept { return swa_kv_arena_; }
+    [[nodiscard]] KvArena& global_kv_arena() noexcept { return global_kv_arena_; }
+    [[nodiscard]] const KvArena& global_kv_arena() const noexcept { return global_kv_arena_; }
+    [[nodiscard]] ScratchArena& scratch_arena() noexcept { return scratch_arena_; }
+
+    [[nodiscard]] CublasLtPipelineState& cublaslt_pipeline() noexcept { return cublaslt_pipeline_; }
+    [[nodiscard]] CublasLtExecutor& cublaslt_executor() noexcept { return cublaslt_executor_; }
+    [[nodiscard]] const CublasLtAlgoKey& lm_head_key() const noexcept { return lm_head_key_; }
+
+    [[nodiscard]] const __nv_bfloat16* embed_table() const noexcept { return embed_table_; }
+    [[nodiscard]] const void* final_norm_w() const noexcept { return final_norm_w_; }
+    [[nodiscard]] kernels::WarpElemDType final_norm_dtype() const noexcept {
+        return final_norm_dtype_;
+    }
+    [[nodiscard]] bool uses_mxfp8_lm_head() const noexcept { return uses_mxfp8_lm_head_; }
+    [[nodiscard]] const Mxfp8WeightView& lm_head_mxfp8() const noexcept { return lm_head_mxfp8_; }
+    [[nodiscard]] const std::byte* lm_head_bf16() const noexcept { return lm_head_bf16_; }
+    [[nodiscard]] const std::vector<Gemma4LayerWeights>& layers() const noexcept { return layers_; }
+
+  private:
+    struct PrivateTag {};
+
+  public:
+    explicit Gemma4_12bWeights(PrivateTag) noexcept {}
+
+  private:
+    // Destruction order: arenas/pipelines release pages BEFORE quiescer_ and reservoir_ destroy.
+    warp_prober_result_t prober_result_{};
+    TierBudget tier_budget_{};
+    VmmDriverOps vmm_ops_{};
+    std::unique_ptr<PhysicalPageReservoir> reservoir_;
+    std::unique_ptr<StreamQuiescer> quiescer_;
+    std::unique_ptr<CudaGraphsPoolBudget> graphs_budget_;
+
+    VirtualArena dense_arena_;
+    VirtualArena embed_vram_arena_;
+    PinnedWarpArena embed_pinned_arena_;
+    KvArena swa_kv_arena_;
+    KvArena global_kv_arena_;
+    ScratchArena scratch_arena_;
+
+    CudaDeviceArena cublaslt_workspace_;
+    CublasLtPipelineState cublaslt_pipeline_;
+    CublasLtExecutor cublaslt_executor_;
+    CublasLtAlgoKey lm_head_key_{};
+
+    WarpVocabTable vocab_;
+    Gemma4_12bConfig config_{};
+    scheduler::EngineModelInfo model_info_{};
+    kernels::Int4GemmCalibration int4_cal_{};
+    attn::AttnLayerConfig swa_attn_cfg_{};
+    attn::AttnLayerConfig global_attn_cfg_{};
+    kernels::RopeTab swa_rope_tab_{};
+    kernels::RopeTab global_rope_tab_{};
+
+    const __nv_bfloat16* embed_table_ = nullptr;
+    const void* final_norm_w_ = nullptr;
+    kernels::WarpElemDType final_norm_dtype_ = kernels::WarpElemDType::BF16;
+    bool uses_mxfp8_lm_head_ = false;
+    Mxfp8WeightView lm_head_mxfp8_{};
+    const std::byte* lm_head_bf16_ = nullptr;
+    std::vector<Gemma4LayerWeights> layers_;
+};
+
+} // namespace warp::models::gemma4_12b
