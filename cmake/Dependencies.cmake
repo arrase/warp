@@ -16,3 +16,5 @@ if(NOT nlohmann_json_FOUND)
   )
   FetchContent_MakeAvailable(nlohmann_json)
 endif()
+
+include(Llguidance)
