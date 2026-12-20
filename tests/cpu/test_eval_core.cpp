@@ -312,7 +312,7 @@ TEST(EvalCoreCliTest, ParsesAllFlagsDefaultsAndPrefixCacheOverrides) {
         EXPECT_EQ(res.options.mode, EvalMode::Generate);
         EXPECT_EQ(res.options.repeat, 1);
         EXPECT_EQ(res.options.chunk_sizes, (std::vector<int>{512}));
-        EXPECT_EQ(res.options.lm_head_micro_batch, 16);
+        EXPECT_EQ(res.options.lm_head_micro_batch, 64);
         EXPECT_EQ(res.options.max_tokens, 128);
         EXPECT_EQ(res.options.max_context, 32768);
         EXPECT_EQ(res.options.device_index, 0);

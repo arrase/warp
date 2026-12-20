@@ -60,25 +60,18 @@ static_assert(sizeof(ForcedScoreRowOutput) == 16U);
                                                             int rows, int vocab_size,
                                                             cudaStream_t stream) noexcept;
 
-// Gate C Fused variant: applies optional softcap (when softcap > 0), post-softcap sparse
-// logit_bias, optional per-row bitmask, FP32 logsumexp, top_logprobs (<= max_top_logprobs <= 20),
-// and deterministic greedy/forced/Philox stochastic sampling. For greedy (T == 0) or forced rows,
-// logits is read-only (zero writeback traffic); for stochastic rows (T > 0), logits is updated in
-// place with the post-softcap, post-bias, post-bitmask values.
+// Fused post-lm_head GPU sampling kernel (Gate C winner): applies optional softcap (when
+// softcap > 0), post-softcap sparse logit_bias, optional per-row bitmask, FP32 logsumexp,
+// top_logprobs (<= max_top_logprobs <= 20), and deterministic greedy/forced/Philox stochastic
+// sampling. For greedy (T == 0) or forced rows, logits is read-only (zero writeback traffic); for
+// stochastic rows (T > 0), logits is updated in place with the post-softcap, post-bias,
+// post-bitmask values.
 [[nodiscard]] warp_status_t
 sample_post_lm_head_fused_f32(float* logits, const DeviceSamplingRowParams* d_row_params,
                               const LogitBiasEntry* d_bias_entries, SamplingTokenResult* d_results,
                               void* scratch, size_t scratch_bytes, int rows, int vocab_size,
                               uint32_t max_top_logprobs, float softcap,
                               cudaStream_t stream) noexcept;
-
-// Gate C Split variant: identical post-softcap sampling pipeline assuming logit_softcap_f32 has
-// already executed upstream under PdlScope.
-[[nodiscard]] warp_status_t
-sample_logits_pdl_f32(float* logits, const DeviceSamplingRowParams* d_row_params,
-                      const LogitBiasEntry* d_bias_entries, SamplingTokenResult* d_results,
-                      void* scratch, size_t scratch_bytes, int rows, int vocab_size,
-                      uint32_t max_top_logprobs, cudaStream_t stream) noexcept;
 
 // Pure read-only teacher-forced logprob scorer: applies optional softcap (when softcap > 0) on
 // the fly without mutating logits, writing exact FP32 target_logprob, max_logit, and argmax_id.

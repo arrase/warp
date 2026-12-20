@@ -70,8 +70,7 @@ PrefixCache::PrefixCache(const PrefixCacheConfig& config, KvArena& swa_arena, Kv
       align_tokens_(compute_align_tokens(config)) {
     if (config_.swa_layers > 0 && config_.swa_block_tokens > 0) {
         swa_blocks_per_super_ = align_tokens_ / config_.swa_block_tokens;
-        if (config_.swa_paging_mode == SwaPagingMode::StaticRingCow &&
-            config_.swa_ring_capacity_tokens > 0) {
+        if (config_.swa_ring_capacity_tokens > 0) {
             swa_ring_blocks_ = config_.swa_ring_capacity_tokens / config_.swa_block_tokens;
         }
     }
@@ -104,8 +103,7 @@ void PrefixCache::init_sequence_tables(SequenceKvState& seq) const {
     const auto global_layers = static_cast<size_t>(std::max(0, config_.global_layers));
     seq.global_block_tables.resize(global_layers);
     seq.swa_block_tables.resize(swa_layers);
-    if (config_.swa_paging_mode == SwaPagingMode::StaticRingCow && swa_ring_blocks_ > 0 &&
-        swa_layers > 0U) {
+    if (swa_ring_blocks_ > 0 && swa_layers > 0U) {
         const auto ring_len = static_cast<size_t>(swa_ring_blocks_);
         const uint32_t swa_guard = swa_arena_.guard_block_id();
         for (auto& layer_tbl : seq.swa_block_tables) {
@@ -331,21 +329,13 @@ int PrefixCache::lookup_and_pin(std::span<const int32_t> prompt_tokens,
     }
 
     // Step 6 & 7: Pin matched SWA super-blocks covering [max(0, L_hit - (W - 1)), L_hit).
-    if (config_.swa_layers > 0) {
+    if (config_.swa_layers > 0 && swa_ring_blocks_ > 0) {
         const auto swa_layers = static_cast<size_t>(config_.swa_layers);
         const auto s_bps = static_cast<size_t>(swa_blocks_per_super_);
         const int live_start_pos = std::max(0, hit_tokens - (config_.swa_window_size - 1));
         const auto first_live_super = static_cast<size_t>(live_start_pos / align_tokens_);
-        const uint32_t swa_guard = swa_arena_.guard_block_id();
 
         out_state.pinned_swa_super.assign(hit_super, std::nullopt);
-        if (config_.swa_paging_mode == SwaPagingMode::DynamicLinear) {
-            for (size_t l = 0U; l < swa_layers; ++l) {
-                out_state.swa_block_tables[l].assign(hit_super * s_bps, swa_guard);
-            }
-            out_state.swa_retired_blocks = static_cast<int>(first_live_super * s_bps);
-        }
-
         for (size_t s = first_live_super; s < hit_super; ++s) {
             auto& entry = swa_map_.at(hashes[s]);
             if (entry.pin_count == 0U && entry.in_lru) {
@@ -363,13 +353,9 @@ int PrefixCache::lookup_and_pin(std::span<const int32_t> prompt_tokens,
                         return 0;
                     }
                     const int logical_b = static_cast<int>((s * s_bps) + j);
-                    if (config_.swa_paging_mode == SwaPagingMode::DynamicLinear) {
-                        out_state.swa_block_tables[l][static_cast<size_t>(logical_b)] = block_id;
-                    } else {
-                        const auto ring_idx = static_cast<size_t>(logical_b % swa_ring_blocks_);
-                        out_state.swa_block_tables[l][ring_idx] = block_id;
-                        out_state.swa_ring_logical_blocks[ring_idx] = logical_b;
-                    }
+                    const auto ring_idx = static_cast<size_t>(logical_b % swa_ring_blocks_);
+                    out_state.swa_block_tables[l][ring_idx] = block_id;
+                    out_state.swa_ring_logical_blocks[ring_idx] = logical_b;
                 }
             }
         }
@@ -427,18 +413,13 @@ warp_status_t PrefixCache::allocate_blocks_for_range(SequenceKvState& seq, int s
     if (config_.swa_layers > 0 && config_.swa_block_tokens > 0) {
         first_sb = start_pos / config_.swa_block_tokens;
         last_sb = (start_pos + count - 1) / config_.swa_block_tokens;
-        if (config_.swa_paging_mode == SwaPagingMode::StaticRingCow &&
-            (swa_ring_blocks_ <= 0 || (last_sb - first_sb + 1) > swa_ring_blocks_)) {
+        if (swa_ring_blocks_ <= 0 || (last_sb - first_sb + 1) > swa_ring_blocks_) {
             return WARP_ERR_INVALID_ARG;
         }
         for (int b = first_sb; b <= last_sb; ++b) {
-            const int table_idx = (config_.swa_paging_mode == SwaPagingMode::StaticRingCow)
-                                      ? (b % swa_ring_blocks_)
-                                      : b;
+            const int table_idx = b % swa_ring_blocks_;
             const auto tu = static_cast<size_t>(table_idx);
-            const int prev_logical = (config_.swa_paging_mode == SwaPagingMode::StaticRingCow)
-                                         ? seq.swa_ring_logical_blocks[tu]
-                                         : b;
+            const int prev_logical = seq.swa_ring_logical_blocks[tu];
             for (int l = 0; l < config_.swa_layers; ++l) {
                 const auto& tbl = seq.swa_block_tables[static_cast<size_t>(l)];
                 const uint32_t cur = (tu < tbl.size()) ? tbl[tu] : swa_guard;
@@ -511,22 +492,13 @@ warp_status_t PrefixCache::allocate_blocks_for_range(SequenceKvState& seq, int s
         }
     }
 
-    // Commit SWA allocations.
+    // Commit SWA allocations (Static Ring + CoW).
     if (last_sb >= first_sb) {
-        if (config_.swa_paging_mode == SwaPagingMode::DynamicLinear) {
-            const auto required_len = static_cast<size_t>(last_sb) + 1U;
-            for (auto& tbl : seq.swa_block_tables) {
-                if (tbl.size() < required_len) {
-                    tbl.resize(required_len, swa_guard);
-                }
-            }
-        } else {
-            for (int b = first_sb; b <= last_sb; ++b) {
-                const auto tu = static_cast<size_t>(b % swa_ring_blocks_);
-                const int prev_logical = seq.swa_ring_logical_blocks[tu];
-                if (prev_logical >= 0 && prev_logical != b && swa_blocks_per_super_ > 0) {
-                    unpin_swa_super(seq, static_cast<size_t>(prev_logical / swa_blocks_per_super_));
-                }
+        for (int b = first_sb; b <= last_sb; ++b) {
+            const auto tu = static_cast<size_t>(b % swa_ring_blocks_);
+            const int prev_logical = seq.swa_ring_logical_blocks[tu];
+            if (prev_logical >= 0 && prev_logical != b && swa_blocks_per_super_ > 0) {
+                unpin_swa_super(seq, static_cast<size_t>(prev_logical / swa_blocks_per_super_));
             }
         }
 
@@ -547,53 +519,12 @@ warp_status_t PrefixCache::allocate_blocks_for_range(SequenceKvState& seq, int s
             slot = fresh_swa[i];
         }
 
-        if (config_.swa_paging_mode == SwaPagingMode::StaticRingCow) {
-            for (int b = first_sb; b <= last_sb; ++b) {
-                seq.swa_ring_logical_blocks[static_cast<size_t>(b % swa_ring_blocks_)] = b;
-            }
+        for (int b = first_sb; b <= last_sb; ++b) {
+            seq.swa_ring_logical_blocks[static_cast<size_t>(b % swa_ring_blocks_)] = b;
         }
     }
 
     return WARP_OK;
-}
-
-void PrefixCache::retire_expired_swa_blocks(SequenceKvState& seq, int current_kv_len,
-                                            int active_chunk_len) {
-    if (config_.swa_paging_mode != SwaPagingMode::DynamicLinear || config_.swa_layers <= 0 ||
-        config_.swa_block_tokens <= 0 || seq.swa_block_tables.empty()) {
-        return;
-    }
-
-    const int cutoff_pos = current_kv_len - active_chunk_len - (config_.swa_window_size - 1);
-    if (cutoff_pos <= 0) {
-        return;
-    }
-    const int retire_end_block = cutoff_pos / config_.swa_block_tokens;
-    const int num_blocks = static_cast<int>(seq.swa_block_tables[0].size());
-    const int clamped_end = std::min(retire_end_block, num_blocks);
-    if (clamped_end <= seq.swa_retired_blocks) {
-        return;
-    }
-
-    const uint32_t swa_guard = swa_arena_.guard_block_id();
-    for (int b = seq.swa_retired_blocks; b < clamped_end; ++b) {
-        const auto bu = static_cast<size_t>(b);
-        for (auto& layer_tbl : seq.swa_block_tables) {
-            if (bu < layer_tbl.size() && layer_tbl[bu] != swa_guard) {
-                (void)swa_arena_.release_block(layer_tbl[bu]);
-                layer_tbl[bu] = swa_guard;
-            }
-        }
-    }
-    seq.swa_retired_blocks = clamped_end;
-
-    if (swa_blocks_per_super_ > 0) {
-        const auto retired_supers = static_cast<size_t>(clamped_end / swa_blocks_per_super_);
-        const size_t limit = std::min(retired_supers, seq.pinned_swa_super.size());
-        for (size_t s = 0U; s < limit; ++s) {
-            unpin_swa_super(seq, s);
-        }
-    }
 }
 
 warp_status_t PrefixCache::publish_global_super(SequenceKvState& seq, int super_idx,
@@ -665,24 +596,20 @@ warp_status_t PrefixCache::publish_swa_super(SequenceKvState& seq, int super_idx
         return WARP_OK;
     }
 
+    if (swa_ring_blocks_ <= 0) {
+        return WARP_OK;
+    }
+
     std::vector<uint32_t> block_ids;
     block_ids.reserve(swa_layers * s_bps);
     for (size_t l = 0U; l < swa_layers; ++l) {
         const auto& tbl = seq.swa_block_tables[l];
         for (size_t j = 0U; j < s_bps; ++j) {
             const int logical_b = static_cast<int>((su * s_bps) + j);
-            auto table_idx = static_cast<size_t>(logical_b);
-            if (config_.swa_paging_mode == SwaPagingMode::StaticRingCow) {
-                if (swa_ring_blocks_ <= 0) {
-                    return WARP_OK;
-                }
-                table_idx = static_cast<size_t>(logical_b % swa_ring_blocks_);
-                if (table_idx >= seq.swa_ring_logical_blocks.size() ||
-                    seq.swa_ring_logical_blocks[table_idx] != logical_b) {
-                    return WARP_OK;
-                }
-            }
-            if (table_idx >= tbl.size() || tbl[table_idx] == swa_guard) {
+            const auto table_idx = static_cast<size_t>(logical_b % swa_ring_blocks_);
+            if (table_idx >= seq.swa_ring_logical_blocks.size() ||
+                seq.swa_ring_logical_blocks[table_idx] != logical_b || table_idx >= tbl.size() ||
+                tbl[table_idx] == swa_guard) {
                 return WARP_OK;
             }
             block_ids.push_back(tbl[table_idx]);
@@ -768,7 +695,6 @@ void PrefixCache::release_sequence(SequenceKvState& seq) {
     }
     seq.swa_block_tables.clear();
     seq.swa_ring_logical_blocks.clear();
-    seq.swa_retired_blocks = 0;
 
     for (size_t s = 0U; s < seq.pinned_global_super.size(); ++s) {
         unpin_global_super(seq, s);

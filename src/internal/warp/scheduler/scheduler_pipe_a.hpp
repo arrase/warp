@@ -9,7 +9,6 @@
 #include "warp/scheduler/scheduler_core.hpp"
 #include "warp/scheduler/scheduler_types.hpp"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -85,19 +84,16 @@ class SchedulerPipeA final : public PipeAEngineFacade {
                                                     const StepCallback& on_event);
 
     [[nodiscard]] warp_status_t launch_sampling_tail(int rows, uint32_t max_top_logprobs,
-                                                     bool in_graph, cudaStream_t stream) noexcept;
+                                                     cudaStream_t stream) noexcept;
     [[nodiscard]] warp_status_t capture_decode_graph(int bucket_rows);
-    [[nodiscard]] warp_status_t upload_stage_async(int buf_idx, size_t bytes);
+    [[nodiscard]] warp_status_t upload_stage_async(size_t bytes);
 
-    void pack_slot_block_tables(int buf_idx, size_t slot_idx, const SequenceKvState& kv_state);
-    void fill_all_block_tables_guard(int buf_idx);
+    void pack_slot_block_tables(size_t slot_idx, const SequenceKvState& kv_state);
+    void fill_all_block_tables_guard();
 
-    [[nodiscard]] std::byte* host_stage_ptr(int buf_idx) noexcept {
-        return host_stage_[static_cast<size_t>(buf_idx)].data();
-    }
-    [[nodiscard]] sampling::SamplingTokenResult* host_results_ptr(int buf_idx) noexcept {
-        return reinterpret_cast<sampling::SamplingTokenResult*>(
-            host_results_[static_cast<size_t>(buf_idx)].data());
+    [[nodiscard]] std::byte* host_stage_ptr() noexcept { return host_stage_.data(); }
+    [[nodiscard]] sampling::SamplingTokenResult* host_results_ptr() noexcept {
+        return reinterpret_cast<sampling::SamplingTokenResult*>(host_results_.data());
     }
 
     std::unique_ptr<PipeAModelBackend> backend_;
@@ -126,12 +122,8 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     int32_t* d_forced_targets_ = nullptr;
     sampling::ForcedScoreRowOutput* d_forced_outputs_ = nullptr;
 
-    std::array<PinnedHostMemory::CudaPinned, 2U> host_stage_{};
-    std::array<PinnedHostMemory::CudaPinned, 2U> host_results_{};
-    std::array<cudaEvent_t, 2U> stage_done_evt_{nullptr, nullptr};
-    std::array<cudaEvent_t, 2U> d2h_done_evt_{nullptr, nullptr};
-    std::array<bool, 2U> stage_evt_pending_{false, false};
-    int next_buf_idx_ = 0;
+    PinnedHostMemory::CudaPinned host_stage_{};
+    PinnedHostMemory::CudaPinned host_results_{};
 
     std::vector<SlotRuntime> slot_rt_;
     std::unordered_map<int, cudaGraphExec_t> captured_graphs_;

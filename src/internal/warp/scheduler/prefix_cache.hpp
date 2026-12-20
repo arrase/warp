@@ -37,20 +37,16 @@ struct PrefixCacheConfig {
     int swa_block_tokens = 8;
     int global_block_tokens = 64;
     int swa_ring_capacity_tokens = 1536;
-    SwaPagingMode swa_paging_mode = SwaPagingMode::DynamicLinear;
     bool enabled = true;
 };
 
 struct SequenceKvState {
-    // Indexed as [layer_idx][logical_or_ring_block_idx].
+    // Indexed as [layer_idx][ring_or_logical_block_idx].
     std::vector<std::vector<uint32_t>> swa_block_tables;
     std::vector<std::vector<uint32_t>> global_block_tables;
 
-    // StaticRingCow: logical SWA block currently occupying each ring slot (-1 = empty).
+    // Logical SWA block currently occupying each static ring slot (-1 = empty).
     std::vector<int32_t> swa_ring_logical_blocks;
-
-    // DynamicLinear: number of leading SWA logical blocks retired to guard_block_id().
-    int swa_retired_blocks = 0;
 
     // Super-block index -> pinned PrefixHash held by this sequence.
     std::vector<std::optional<PrefixHash>> pinned_global_super;
@@ -87,13 +83,9 @@ class PrefixCache {
                                      SequenceKvState& out_state);
 
     // Allocates physical KV blocks covering token positions [start_pos, start_pos + count).
-    // Guarantees shared blocks (ref_count > 1) are never mutated in-place.
+    // Guarantees shared blocks (ref_count > 1) are never mutated in-place (Static Ring + CoW).
     [[nodiscard]] warp_status_t allocate_blocks_for_range(SequenceKvState& seq, int start_pos,
                                                           int count);
-
-    // In DynamicLinear mode, releases SWA blocks strictly before
-    // current_kv_len - active_chunk_len - (swa_window_size - 1) and fills guard_block_id().
-    void retire_expired_swa_blocks(SequenceKvState& seq, int current_kv_len, int active_chunk_len);
 
     // Publishes completed align_tokens-aligned Global & live-window SWA super-blocks.
     [[nodiscard]] warp_status_t publish_prefix_blocks(SequenceKvState& seq,

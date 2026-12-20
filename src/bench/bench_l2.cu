@@ -37,6 +37,7 @@ using bench_detail::kBytesPerMib;
 
 inline constexpr int kL2MaxBatch = 4;
 inline constexpr int kL2MaxContextTokens = 36864;
+inline constexpr int kL2ChunkSize = 512;
 inline constexpr int kL2EvalMicroBatch = 16;
 inline constexpr int kL2DecodePromptLen = 128;
 inline constexpr int kL2CachedPrefixLen = 3968; // 62 * 64 aligned prefix super-blocks
@@ -77,42 +78,6 @@ void check_status(warp_status_t st, std::string_view context) {
         throw BenchError(
             std::format("{} failed: {} ({})", context, warp_status_name(st), static_cast<int>(st)));
     }
-}
-
-scheduler::SwaPagingMode parse_swa_paging(std::string_view mode) {
-    if (mode.empty() || mode == "dynamic") {
-        return scheduler::SwaPagingMode::DynamicLinear;
-    }
-    if (mode == "ring") {
-        return scheduler::SwaPagingMode::StaticRingCow;
-    }
-    throw std::invalid_argument(std::format("unsupported swa_paging '{}'", mode));
-}
-
-scheduler::SamplingTailMode parse_sampling_tail(std::string_view mode) {
-    if (mode.empty() || mode == "fused-post") {
-        return scheduler::SamplingTailMode::FusedPostGraph;
-    }
-    if (mode == "fused-in") {
-        return scheduler::SamplingTailMode::FusedInGraph;
-    }
-    if (mode == "split-in") {
-        return scheduler::SamplingTailMode::SplitInGraph;
-    }
-    if (mode == "split-post") {
-        return scheduler::SamplingTailMode::SplitPostGraph;
-    }
-    throw std::invalid_argument(std::format("unsupported sampling_tail '{}'", mode));
-}
-
-scheduler::DecodeStagingMode parse_staging_mode(std::string_view mode) {
-    if (mode.empty() || mode == "sync") {
-        return scheduler::DecodeStagingMode::Sync;
-    }
-    if (mode == "overlap") {
-        return scheduler::DecodeStagingMode::DoubleBufferedOverlap;
-    }
-    throw std::invalid_argument(std::format("unsupported staging_mode '{}'", mode));
 }
 
 std::vector<int32_t> build_safe_token_pool(int32_t vocab_size,
@@ -583,13 +548,6 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     if (options.file_path.empty()) {
         throw std::invalid_argument("file_path must not be empty");
     }
-    if (options.chunk_size <= 0) {
-        throw std::invalid_argument("chunk_size must be > 0");
-    }
-
-    const scheduler::SwaPagingMode swa_paging = parse_swa_paging(options.swa_paging);
-    const scheduler::SamplingTailMode sampling_tail = parse_sampling_tail(options.sampling_tail);
-    const scheduler::DecodeStagingMode staging_mode = parse_staging_mode(options.staging_mode);
 
     const auto filter_res = parse_l2_case_filter(options.case_filter);
     if (!filter_res.ok()) {
@@ -635,13 +593,10 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     engine_opts.scheduler = scheduler::SchedulerConfig{
         .max_batch = kL2MaxBatch,
         .max_context_tokens = kL2MaxContextTokens,
-        .max_chunk_tokens = options.chunk_size,
+        .max_chunk_tokens = kL2ChunkSize,
         .eval_lm_head_micro_batch = kL2EvalMicroBatch,
         .enable_prefix_cache = true,
         .enable_cuda_graphs = true,
-        .swa_paging_mode = swa_paging,
-        .staging_mode = staging_mode,
-        .sampling_tail_mode = sampling_tail,
     };
 
     auto engine_res = models::gemma4_12b::create_gemma4_12b_engine(engine_opts);

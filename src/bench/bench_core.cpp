@@ -284,21 +284,6 @@ constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
         .error_msg = "--output requires a non-empty file path",
     },
     {
-        .name = "--swa-paging",
-        .target = &BenchCliOptions::swa_paging,
-        .error_msg = "--swa-paging requires 'dynamic' or 'ring'",
-    },
-    {
-        .name = "--sampling-tail",
-        .target = &BenchCliOptions::sampling_tail,
-        .error_msg = "--sampling-tail requires a non-empty value",
-    },
-    {
-        .name = "--staging",
-        .target = &BenchCliOptions::staging_mode,
-        .error_msg = "--staging requires 'sync' or 'overlap'",
-    },
-    {
         .name = "--cases",
         .target = &BenchCliOptions::case_filter,
         .error_msg = "--cases requires a non-empty comma-separated list",
@@ -330,11 +315,6 @@ constexpr auto kIntFlags = std::to_array<IntFlagSpec>({
         .name = "--iters",
         .target = &BenchCliOptions::iters,
         .error_msg = "--iters requires an integer value",
-    },
-    {
-        .name = "--chunk-size",
-        .target = &BenchCliOptions::chunk_size,
-        .error_msg = "--chunk-size requires an integer value",
     },
 });
 
@@ -368,8 +348,7 @@ struct ParsedFlagUsage {
 };
 
 bool is_l2_string_knob(std::string_view arg) noexcept {
-    return arg == "--swa-paging" || arg == "--sampling-tail" || arg == "--staging" ||
-           arg == "--cases";
+    return arg == "--cases";
 }
 
 bool parse_value_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
@@ -405,8 +384,6 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
             usage.saw_warmup = true;
         } else if (arg == "--iters") {
             usage.saw_iters = true;
-        } else if (arg == "--chunk-size") {
-            usage.saw_l2_knob = true;
         }
         return true;
     }
@@ -451,20 +428,6 @@ std::string validate_l2_options(const BenchCliOptions& options, const ParsedFlag
     }
     if (usage.saw_io_mib || usage.saw_threads || !options.reference_path.empty()) {
         return "--io-mib, --threads, and --reference are not accepted for --level l2";
-    }
-    if (options.swa_paging != "dynamic" && options.swa_paging != "ring") {
-        return std::format("unsupported --swa-paging '{}' (expected 'dynamic' or 'ring')",
-                           options.swa_paging);
-    }
-    if (options.sampling_tail != "fused-in" && options.sampling_tail != "split-in" &&
-        options.sampling_tail != "fused-post" && options.sampling_tail != "split-post") {
-        return std::format("unsupported --sampling-tail '{}' (expected 'fused-in', 'split-in', "
-                           "'fused-post', or 'split-post')",
-                           options.sampling_tail);
-    }
-    if (options.staging_mode != "sync" && options.staging_mode != "overlap") {
-        return std::format("unsupported --staging '{}' (expected 'sync' or 'overlap')",
-                           options.staging_mode);
     }
     if (const auto parsed_cases = parse_l2_case_filter(options.case_filter); !parsed_cases.ok()) {
         return parsed_cases.error;
@@ -525,9 +488,6 @@ std::string validate_numeric_options(const BenchCliOptions& options) {
     }
     if (options.threads < 0) {
         return "--threads must be >= 0";
-    }
-    if (options.chunk_size <= 0) {
-        return "--chunk-size must be > 0";
     }
     if (options.warmup < kMinWarmupIters) {
         return std::format("--warmup must be >= {}", kMinWarmupIters);
@@ -825,9 +785,7 @@ std::string_view bench_cli_usage() noexcept {
            "<N>]\n"
            "             [--iters <N>]\n"
            "  warp-bench --level l2 --model <id> --file <path.warp> [--device <id>]\n"
-           "             [--tied-bf16-lm-head] [--swa-paging <dynamic|ring>] [--chunk-size <N>]\n"
-           "             [--sampling-tail <fused-in|split-in|fused-post|split-post>]\n"
-           "             [--staging <sync|overlap>] [--cases <csv>] [--output <path>]\n"
+           "             [--tied-bf16-lm-head] [--cases <csv>] [--output <path>]\n"
            "             [--warmup <N>] [--iters <N>]\n"
            "\n"
            "Options:\n"
@@ -845,11 +803,6 @@ std::string_view bench_cli_usage() noexcept {
            "dense + embeddings)\n"
            "  --threads <T>           I/O worker threads for L1 io suite (default: 0 = auto)\n"
            "  --tied-bf16-lm-head     Force tied BF16 lm_head in L2 (disables MXFP8 lm_head)\n"
-           "  --swa-paging <mode>     L2 SWA paging mode: dynamic or ring (default: dynamic)\n"
-           "  --chunk-size <N>        L2 prefill chunk size in tokens (default: 512)\n"
-           "  --sampling-tail <mode>  L2 sampling tail: fused-in, split-in, fused-post, split-post "
-           "(default: fused-post)\n"
-           "  --staging <mode>        L2 decode staging mode: sync or overlap (default: sync)\n"
            "  --cases <csv>           L2 workload subset filter (pp512,pp4096,pp32768,"
            "pp4096_cached,tg128_b{1,2,4},tg512_b{1,2,4})\n"
            "  --output <path>         Write JSON output to file instead of stdout\n"

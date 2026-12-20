@@ -1214,7 +1214,7 @@ std::string_view eval_cli_usage() noexcept {
            "  --tokens-json <path.json>      JSON array or {\"token_ids\": [...]} file\n"
            "  --repeat <N>                   Passes to run with bit-exact check (default: 1)\n"
            "  --chunk-sizes <csv>            Per-pass prefill chunk sizes (default: 512)\n"
-           "  --lm-head-micro-batch <M>      Scoring lm_head micro-batch rows (default: 16)\n"
+           "  --lm-head-micro-batch <M>      Scoring lm_head micro-batch rows (default: 64)\n"
            "  --max-tokens <N>               Max new tokens for generate (default: 128)\n"
            "  --max-context <N>              Max sequence context length (default: 32768)\n"
            "  --device <idx>                 CUDA device index (default: 0)\n"

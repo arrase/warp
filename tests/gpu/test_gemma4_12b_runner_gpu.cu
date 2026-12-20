@@ -23,17 +23,14 @@
 namespace warp::models::gemma4_12b {
 namespace {
 
-using scheduler::DecodeStagingMode;
 using scheduler::EngineMetrics;
 using scheduler::ForcedScoreRequest;
 using scheduler::ForcedScoreResult;
 using scheduler::GenerationRequest;
 using scheduler::PipeAEngineFacade;
 using scheduler::RunnerTraceHooks;
-using scheduler::SamplingTailMode;
 using scheduler::SchedulerConfig;
 using scheduler::StepEvent;
-using scheduler::SwaPagingMode;
 
 constexpr int kHiddenSize = 3840;
 constexpr int kVocabSize = 262144;
@@ -492,9 +489,6 @@ TEST(Gemma4_12bRunnerGpuTest, GenerationCudaGraphsReasoningAndPaddedBucket) {
     opts.scheduler.max_chunk_tokens = 512;
     opts.scheduler.enable_prefix_cache = true;
     opts.scheduler.enable_cuda_graphs = true;
-    opts.scheduler.swa_paging_mode = SwaPagingMode::DynamicLinear;
-    opts.scheduler.staging_mode = DecodeStagingMode::Sync;
-    opts.scheduler.sampling_tail_mode = SamplingTailMode::FusedPostGraph;
 
     auto eng_res = create_gemma4_12b_engine(opts);
     ASSERT_TRUE(eng_res.ok()) << eng_res.error;
@@ -645,28 +639,25 @@ TEST(Gemma4_12bRunnerGpuTest, GenerationCudaGraphsReasoningAndPaddedBucket) {
                   << "\"\n";
     }
 
-    // Release first engine before spinning up the alternate Gate B/C/E config.
+    // Release first engine before spinning up the eager parity engine.
     engine.reset();
 
-    // 2) Gate B (StaticRingCow) + Gate C (FusedInGraph) + Gate E (DoubleBufferedOverlap)
-    //    must match solo_tokens & solo_logprobs bit-for-bit!
+    // 2) Eager decode (enable_cuda_graphs = false) with locked Gate A-E production defaults
+    //    must match CUDA Graph solo_tokens & solo_logprobs bit-for-bit!
     Gemma4_12bOptions opts2{};
     opts2.warp_path = mxfp8_warp_path();
     opts2.scheduler.max_batch = 4;
     opts2.scheduler.max_context_tokens = 2048;
     opts2.scheduler.max_chunk_tokens = 512;
     opts2.scheduler.enable_prefix_cache = true;
-    opts2.scheduler.enable_cuda_graphs = true;
-    opts2.scheduler.swa_paging_mode = SwaPagingMode::StaticRingCow;
-    opts2.scheduler.staging_mode = DecodeStagingMode::DoubleBufferedOverlap;
-    opts2.scheduler.sampling_tail_mode = SamplingTailMode::FusedInGraph;
+    opts2.scheduler.enable_cuda_graphs = false;
 
     auto eng2_res = create_gemma4_12b_engine(opts2);
     ASSERT_TRUE(eng2_res.ok()) << eng2_res.error;
     std::unique_ptr<PipeAEngineFacade> eng2 = std::move(*eng2_res.value);
 
-    std::vector<int32_t> ring_tokens;
-    std::vector<float> ring_logprobs;
+    std::vector<int32_t> eager_tokens;
+    std::vector<float> eager_logprobs;
     {
         GenerationRequest req{};
         req.request_id = 401ULL;
@@ -676,18 +667,19 @@ TEST(Gemma4_12bRunnerGpuTest, GenerationCudaGraphsReasoningAndPaddedBucket) {
         req.reasoning.enable_thinking = true;
         ASSERT_EQ(eng2->submit(req), WARP_OK);
         ASSERT_EQ(eng2->run_until_idle([&](const StepEvent& ev) {
-            ring_tokens.push_back(ev.token_id);
-            ring_logprobs.push_back(ev.logprob);
+            eager_tokens.push_back(ev.token_id);
+            eager_logprobs.push_back(ev.logprob);
         }),
                   WARP_OK);
     }
-    EXPECT_EQ(ring_tokens, solo_tokens);
-    ASSERT_EQ(ring_logprobs.size(), solo_logprobs.size());
+    EXPECT_EQ(eager_tokens, solo_tokens);
+    ASSERT_EQ(eager_logprobs.size(), solo_logprobs.size());
     for (size_t i = 0U; i < solo_logprobs.size(); ++i) {
-        EXPECT_EQ(std::memcmp(&ring_logprobs[i], &solo_logprobs[i], sizeof(float)), 0)
-            << "StaticRingCow/FusedInGraph/DoubleBuffered drift at token " << i;
+        EXPECT_EQ(std::memcmp(&eager_logprobs[i], &solo_logprobs[i], sizeof(float)), 0)
+            << "Eager vs CUDA Graph decode drift at token " << i;
     }
-    EXPECT_GT(eng2->metrics().graph_launches, 0ULL);
+    EXPECT_EQ(eng2->metrics().graph_launches, 0ULL);
+    EXPECT_GT(eng2->metrics().eager_decode_launches, 0ULL);
 }
 
 TEST(Gemma4_12bRunnerGpuTest, DeterminismCrossChunkIsolationHybridPrefixCacheAndNegatives) {
@@ -705,7 +697,7 @@ TEST(Gemma4_12bRunnerGpuTest, DeterminismCrossChunkIsolationHybridPrefixCacheAnd
     opts.scheduler.max_batch = 4;
     opts.scheduler.max_context_tokens = 4096;
     opts.scheduler.max_chunk_tokens = 512;
-    opts.scheduler.eval_lm_head_micro_batch = 16;
+    opts.scheduler.eval_lm_head_micro_batch = 64;
     opts.scheduler.enable_prefix_cache = true;
     opts.scheduler.enable_cuda_graphs = true;
 
@@ -719,7 +711,7 @@ TEST(Gemma4_12bRunnerGpuTest, DeterminismCrossChunkIsolationHybridPrefixCacheAnd
     const ForcedScoreRequest req64{
         .token_ids = prompt64,
         .chunk_size = 512,
-        .lm_head_micro_batch = 16,
+        .lm_head_micro_batch = 64,
         .capture_full_logits = false,
         .use_prefix_cache = false,
     };

@@ -120,10 +120,6 @@ struct BenchCliOptions {
     int warmup = 10;
     int iters = 50;
     bool tied_bf16_lm_head = false;
-    std::string swa_paging = "dynamic";
-    int chunk_size = 512;
-    std::string sampling_tail = "fused-post";
-    std::string staging_mode = "sync";
     std::string case_filter;
 };
 

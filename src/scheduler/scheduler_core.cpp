@@ -249,7 +249,6 @@ warp_status_t SchedulerCore::complete_prefill_chunk(const PrefillPlan& plan,
     slot.prefilled_tokens = plan.kv_len_after;
     slot.kv_len = plan.kv_len_after;
 
-    prefix_cache_.retire_expired_swa_blocks(slot.kv_state, slot.kv_len, 0);
     if (config_.enable_prefix_cache) {
         if (const warp_status_t st =
                 prefix_cache_.publish_prefix_blocks(slot.kv_state, slot.prompt_tokens, slot.kv_len);
@@ -303,7 +302,6 @@ warp_status_t SchedulerCore::complete_decode_step(const DecodePlan& plan,
         slot.kv_len += 1;
         slot.last_token_id = sampled_tokens[r];
         ++slot.generated_tokens;
-        prefix_cache_.retire_expired_swa_blocks(slot.kv_state, slot.kv_len, 0);
 
         if (finished_flags[r] || slot.generated_tokens >= slot.max_new_tokens ||
             slot.kv_len >= config_.max_context_tokens) {

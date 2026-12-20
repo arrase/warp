@@ -308,12 +308,10 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
             "failed to compute Gemma 4 KV block geometry");
     }
-    if (options.scheduler.swa_paging_mode == scheduler::SwaPagingMode::StaticRingCow) {
-        const int align_tok = std::lcm(swa_geom.block_tokens, global_geom.block_tokens);
-        const int min_ring = (out->config_.sliding_window - 1) + options.scheduler.max_chunk_tokens;
-        out->swa_attn_cfg_.ring_capacity_tokens =
-            ((min_ring + align_tok - 1) / align_tok) * align_tok;
-    }
+    // Gate A winner: Static Ring + CoW SWA paging with O(W) fixed block table.
+    const int align_tok = std::lcm(swa_geom.block_tokens, global_geom.block_tokens);
+    const int min_ring = (out->config_.sliding_window - 1) + options.scheduler.max_chunk_tokens;
+    out->swa_attn_cfg_.ring_capacity_tokens = ((min_ring + align_tok - 1) / align_tok) * align_tok;
 
     const WarpTensorIndex& tensor_idx = *idx_res.value;
     const WarpTensorDesc* lm_head_desc = tensor_idx.find("model.language_model.lm_head.weight");

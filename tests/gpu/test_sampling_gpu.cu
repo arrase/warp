@@ -1,4 +1,3 @@
-#include "warp/kernels/elementwise.hpp"
 #include "warp/pdl_state.hpp"
 #include "warp/sampling/sampling_gpu.hpp"
 
@@ -23,7 +22,6 @@ constexpr int kSentinelByte = 0xA5;
 constexpr int kDefaultVocab = 262144;
 constexpr float kDefaultSoftcap = 30.0F;
 constexpr float kLogprobTol = 1.0e-5F;
-constexpr float kSplitFusedTol = 1.0e-6F;
 
 template <typename T> struct DevBuf {
     T* ptr = nullptr;
@@ -452,15 +450,12 @@ TEST(SamplingGpuTest, FusedVsSplitAndPostSoftcapBiasSemantics) {
     };
 
     DevBuf<float> d_logits_fused(h_logits);
-    DevBuf<float> d_logits_split(h_logits);
     DevBuf<DeviceSamplingRowParams> d_params(h_params);
     DevBuf<LogitBiasEntry> d_bias(h_bias_flat);
     DevBuf<SamplingTokenResult> d_res_fused(kRows);
-    DevBuf<SamplingTokenResult> d_res_split(kRows);
     DevBuf<uint8_t> d_scratch(sampling_scratch_bytes(kRows));
 
     d_res_fused.fill_sentinel(kSentinelByte, stream.handle);
-    d_res_split.fill_sentinel(kSentinelByte, stream.handle);
 
     {
         warp::PdlScope pdl;
@@ -470,21 +465,9 @@ TEST(SamplingGpuTest, FusedVsSplitAndPostSoftcapBiasSemantics) {
                                                 kDefaultSoftcap, stream.handle),
                   WARP_OK);
     }
-    {
-        warp::PdlScope pdl;
-        ASSERT_EQ(warp::kernels::logit_softcap_f32(d_logits_split.ptr,
-                                                   static_cast<int64_t>(kRows) * kDefaultVocab,
-                                                   kDefaultSoftcap, stream.handle),
-                  WARP_OK);
-        ASSERT_EQ(sample_logits_pdl_f32(d_logits_split.ptr, d_params.ptr, d_bias.ptr,
-                                        d_res_split.ptr, d_scratch.ptr, d_scratch.bytes(), kRows,
-                                        kDefaultVocab, kMaxTopLogprobs, stream.handle),
-                  WARP_OK);
-    }
     ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
 
     const std::vector<SamplingTokenResult> fused = d_res_fused.download(stream.handle);
-    const std::vector<SamplingTokenResult> split = d_res_split.download(stream.handle);
 
     // Row 0 must pick kTokC (post-softcap +50 beats softcapped ~29.924) and exclude kTokA.
     EXPECT_EQ(fused[0].sampled_id, kTokC);
@@ -501,21 +484,13 @@ TEST(SamplingGpuTest, FusedVsSplitAndPostSoftcapBiasSemantics) {
             kDefaultVocab, kDefaultSoftcap, biases, (r == 0) ? &h_mask_row0 : nullptr,
             kMaxTopLogprobs);
 
-        EXPECT_EQ(fused[static_cast<size_t>(r)].sampled_id,
-                  split[static_cast<size_t>(r)].sampled_id);
         EXPECT_EQ(fused[static_cast<size_t>(r)].sampled_id, ref.argmax_id);
         EXPECT_NEAR(fused[static_cast<size_t>(r)].sampled_logprob,
-                    split[static_cast<size_t>(r)].sampled_logprob, kSplitFusedTol);
-        EXPECT_NEAR(fused[static_cast<size_t>(r)].sampled_logprob,
                     static_cast<float>(ref.max_logit - ref.lse), kLogprobTol);
-        EXPECT_EQ(fused[static_cast<size_t>(r)].top_count, split[static_cast<size_t>(r)].top_count);
+        EXPECT_EQ(fused[static_cast<size_t>(r)].top_count, ref.top_entries.size());
         for (uint32_t k = 0U; k < fused[static_cast<size_t>(r)].top_count; ++k) {
             EXPECT_EQ(fused[static_cast<size_t>(r)].top_entries[k].token_id,
-                      split[static_cast<size_t>(r)].top_entries[k].token_id);
-            EXPECT_EQ(fused[static_cast<size_t>(r)].top_entries[k].token_id,
                       ref.top_entries[k].first);
-            EXPECT_NEAR(fused[static_cast<size_t>(r)].top_entries[k].logprob,
-                        split[static_cast<size_t>(r)].top_entries[k].logprob, kSplitFusedTol);
             EXPECT_NEAR(fused[static_cast<size_t>(r)].top_entries[k].logprob,
                         static_cast<float>(ref.top_entries[k].second), kLogprobTol);
         }
@@ -824,9 +799,9 @@ TEST(SamplingGpuTest, StochasticBatchInvarianceAndDistributionSupport) {
             p.d_bitmask = d_mask.ptr;
             DevBuf<DeviceSamplingRowParams> d_p(std::vector<DeviceSamplingRowParams>{p});
 
-            ASSERT_EQ(sample_logits_pdl_f32(d_logits.ptr, d_p.ptr, nullptr, d_res.ptr,
-                                            d_scratch.ptr, d_scratch.bytes(), 1, kVocab, 0U,
-                                            stream.handle),
+            ASSERT_EQ(sample_post_lm_head_fused_f32(d_logits.ptr, d_p.ptr, nullptr, d_res.ptr,
+                                                    d_scratch.ptr, d_scratch.bytes(), 1, kVocab, 0U,
+                                                    0.0F, stream.handle),
                       WARP_OK);
             ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
             const int32_t tok = d_res.download(stream.handle)[0].sampled_id;
@@ -848,9 +823,9 @@ TEST(SamplingGpuTest, StochasticBatchInvarianceAndDistributionSupport) {
             p.d_bitmask = d_mask.ptr;
             DevBuf<DeviceSamplingRowParams> d_p(std::vector<DeviceSamplingRowParams>{p});
 
-            ASSERT_EQ(sample_logits_pdl_f32(d_logits.ptr, d_p.ptr, nullptr, d_res.ptr,
-                                            d_scratch.ptr, d_scratch.bytes(), 1, kVocab, 0U,
-                                            stream.handle),
+            ASSERT_EQ(sample_post_lm_head_fused_f32(d_logits.ptr, d_p.ptr, nullptr, d_res.ptr,
+                                                    d_scratch.ptr, d_scratch.bytes(), 1, kVocab, 0U,
+                                                    0.0F, stream.handle),
                       WARP_OK);
             ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
             const int32_t tok = d_res.download(stream.handle)[0].sampled_id;
@@ -870,9 +845,9 @@ TEST(SamplingGpuTest, StochasticBatchInvarianceAndDistributionSupport) {
             p.d_bitmask = d_mask.ptr;
             DevBuf<DeviceSamplingRowParams> d_p(std::vector<DeviceSamplingRowParams>{p});
 
-            ASSERT_EQ(sample_logits_pdl_f32(d_logits.ptr, d_p.ptr, nullptr, d_res.ptr,
-                                            d_scratch.ptr, d_scratch.bytes(), 1, kVocab, 0U,
-                                            stream.handle),
+            ASSERT_EQ(sample_post_lm_head_fused_f32(d_logits.ptr, d_p.ptr, nullptr, d_res.ptr,
+                                                    d_scratch.ptr, d_scratch.bytes(), 1, kVocab, 0U,
+                                                    0.0F, stream.handle),
                       WARP_OK);
             ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
             const int32_t tok = d_res.download(stream.handle)[0].sampled_id;
@@ -894,9 +869,9 @@ TEST(SamplingGpuTest, StochasticBatchInvarianceAndDistributionSupport) {
             p.step_idx = step;
             DevBuf<DeviceSamplingRowParams> d_p(std::vector<DeviceSamplingRowParams>{p});
 
-            ASSERT_EQ(sample_logits_pdl_f32(d_logits.ptr, d_p.ptr, nullptr, d_res.ptr,
-                                            d_scratch.ptr, d_scratch.bytes(), 1, 128, 0U,
-                                            stream.handle),
+            ASSERT_EQ(sample_post_lm_head_fused_f32(d_logits.ptr, d_p.ptr, nullptr, d_res.ptr,
+                                                    d_scratch.ptr, d_scratch.bytes(), 1, 128, 0U,
+                                                    0.0F, stream.handle),
                       WARP_OK);
             ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
             const int32_t tok = d_res.download(stream.handle)[0].sampled_id;
@@ -1043,59 +1018,6 @@ TEST(SamplingGpuTest, CudaGraphCaptureAndReplayBitExact) {
                                      res_eager[static_cast<size_t>(r)]);
         }
     }
-
-    // 2. Capture & replay Gate C Split path (PdlScope + logit_softcap_f32 + sample_logits_pdl_f32).
-    {
-        DevBuf<float> d_logits_graph(h_logits_init);
-        DevBuf<DeviceSamplingRowParams> d_params_graph(h_params_replay);
-        DevBuf<SamplingTokenResult> d_res_graph(kRows);
-
-        ScopedCudaGraph graph;
-        ScopedCudaGraphExec exec;
-        ASSERT_EQ(cudaStreamBeginCapture(stream.handle, cudaStreamCaptureModeThreadLocal),
-                  cudaSuccess);
-        {
-            warp::PdlScope pdl;
-            ASSERT_EQ(warp::kernels::logit_softcap_f32(d_logits_graph.ptr,
-                                                       static_cast<int64_t>(kRows) * kDefaultVocab,
-                                                       kDefaultSoftcap, stream.handle),
-                      WARP_OK);
-            ASSERT_EQ(sample_logits_pdl_f32(d_logits_graph.ptr, d_params_graph.ptr, nullptr,
-                                            d_res_graph.ptr, d_scratch.ptr, d_scratch.bytes(),
-                                            kRows, kDefaultVocab, kMaxTopLogprobs, stream.handle),
-                      WARP_OK);
-        }
-        ASSERT_EQ(cudaStreamEndCapture(stream.handle, &graph.handle), cudaSuccess);
-        ASSERT_EQ(cudaGraphInstantiate(&exec.handle, graph.handle, 0ULL), cudaSuccess);
-
-        d_logits_graph.upload(h_logits_replay, stream.handle);
-        d_res_graph.fill_sentinel(kSentinelByte, stream.handle);
-        ASSERT_EQ(cudaGraphLaunch(exec.handle, stream.handle), cudaSuccess);
-        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
-        const std::vector<SamplingTokenResult> res_graph = d_res_graph.download(stream.handle);
-
-        DevBuf<float> d_logits_eager(h_logits_replay);
-        DevBuf<SamplingTokenResult> d_res_eager(kRows);
-        d_res_eager.fill_sentinel(kSentinelByte, stream.handle);
-        {
-            warp::PdlScope pdl;
-            ASSERT_EQ(warp::kernels::logit_softcap_f32(d_logits_eager.ptr,
-                                                       static_cast<int64_t>(kRows) * kDefaultVocab,
-                                                       kDefaultSoftcap, stream.handle),
-                      WARP_OK);
-            ASSERT_EQ(sample_logits_pdl_f32(d_logits_eager.ptr, d_params_graph.ptr, nullptr,
-                                            d_res_eager.ptr, d_scratch.ptr, d_scratch.bytes(),
-                                            kRows, kDefaultVocab, kMaxTopLogprobs, stream.handle),
-                      WARP_OK);
-        }
-        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
-        const std::vector<SamplingTokenResult> res_eager = d_res_eager.download(stream.handle);
-
-        for (int r = 0; r < kRows; ++r) {
-            expect_results_bit_equal(res_graph[static_cast<size_t>(r)],
-                                     res_eager[static_cast<size_t>(r)]);
-        }
-    }
 }
 
 TEST(SamplingGpuTest, NegativeLauncherValidation) {
@@ -1163,15 +1085,6 @@ TEST(SamplingGpuTest, NegativeLauncherValidation) {
     EXPECT_EQ(sample_post_lm_head_fused_f32(d_logits.ptr, d_params.ptr, nullptr, d_results.ptr,
                                             d_scratch.ptr, req1, 1, 64, 0U,
                                             std::numeric_limits<float>::infinity(), stream.handle),
-              WARP_ERR_INVALID_ARG);
-
-    // sample_logits_pdl_f32 invalid args.
-    EXPECT_EQ(sample_logits_pdl_f32(d_logits.ptr, d_params.ptr, nullptr, d_results.ptr,
-                                    d_scratch.ptr, req1, 1, 64, kMaxTopLogprobs + 1U,
-                                    stream.handle),
-              WARP_ERR_INVALID_ARG);
-    EXPECT_EQ(sample_logits_pdl_f32(d_logits.ptr, d_params.ptr, nullptr, d_results.ptr,
-                                    d_scratch.ptr, req1 - 1U, 1, 64, 0U, stream.handle),
               WARP_ERR_INVALID_ARG);
 
     // forced_target_logprobs_f32 invalid args.

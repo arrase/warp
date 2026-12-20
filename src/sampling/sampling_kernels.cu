@@ -1474,37 +1474,6 @@ __global__ void __launch_bounds__(kWarpSize)
     warp::kernels::pdl_launch_dependents();
 }
 
-[[nodiscard]] warp_status_t
-launch_sample_pipeline(float* logits, const DeviceSamplingRowParams* d_row_params,
-                       const LogitBiasEntry* d_bias_entries, SamplingTokenResult* d_results,
-                       void* scratch, size_t scratch_bytes, int rows, int vocab_size,
-                       uint32_t max_top_logprobs, float softcap, cudaStream_t stream) noexcept {
-    if (logits == nullptr || d_row_params == nullptr || d_results == nullptr ||
-        scratch == nullptr || !is_aligned_16(scratch) || rows <= 0 || vocab_size <= 0 ||
-        max_top_logprobs > kMaxTopLogprobs || !std::isfinite(softcap) || softcap < 0.0F) {
-        return WARP_ERR_INVALID_ARG;
-    }
-    const size_t required_scratch = sampling_scratch_bytes(rows);
-    if (required_scratch == 0U || scratch_bytes < required_scratch) {
-        return WARP_ERR_INVALID_ARG;
-    }
-
-    const int num_chunks = choose_num_chunks(vocab_size);
-    auto* partials = static_cast<ChunkPartial*>(scratch);
-
-    const warp_status_t st1 = warp::kernels::launch_pdl(
-        sample_stage1_kernel, dim3(static_cast<uint32_t>(num_chunks), static_cast<uint32_t>(rows)),
-        dim3(kBlockThreads), 0U, stream, logits, d_row_params, d_bias_entries, partials, vocab_size,
-        max_top_logprobs, softcap, num_chunks);
-    if (st1 != WARP_OK) {
-        return st1;
-    }
-
-    return warp::kernels::launch_pdl(sample_stage2_kernel, dim3(1U, static_cast<uint32_t>(rows)),
-                                     dim3(kBlockThreads), 0U, stream, logits, d_row_params,
-                                     partials, d_results, vocab_size, max_top_logprobs, num_chunks);
-}
-
 } // namespace
 
 size_t sampling_scratch_bytes(int max_rows) noexcept {
@@ -1543,18 +1512,30 @@ warp_status_t sample_post_lm_head_fused_f32(float* logits,
                                             size_t scratch_bytes, int rows, int vocab_size,
                                             uint32_t max_top_logprobs, float softcap,
                                             cudaStream_t stream) noexcept {
-    return launch_sample_pipeline(logits, d_row_params, d_bias_entries, d_results, scratch,
-                                  scratch_bytes, rows, vocab_size, max_top_logprobs, softcap,
-                                  stream);
-}
+    if (logits == nullptr || d_row_params == nullptr || d_results == nullptr ||
+        scratch == nullptr || !is_aligned_16(scratch) || rows <= 0 || vocab_size <= 0 ||
+        max_top_logprobs > kMaxTopLogprobs || !std::isfinite(softcap) || softcap < 0.0F) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    const size_t required_scratch = sampling_scratch_bytes(rows);
+    if (required_scratch == 0U || scratch_bytes < required_scratch) {
+        return WARP_ERR_INVALID_ARG;
+    }
 
-warp_status_t sample_logits_pdl_f32(float* logits, const DeviceSamplingRowParams* d_row_params,
-                                    const LogitBiasEntry* d_bias_entries,
-                                    SamplingTokenResult* d_results, void* scratch,
-                                    size_t scratch_bytes, int rows, int vocab_size,
-                                    uint32_t max_top_logprobs, cudaStream_t stream) noexcept {
-    return launch_sample_pipeline(logits, d_row_params, d_bias_entries, d_results, scratch,
-                                  scratch_bytes, rows, vocab_size, max_top_logprobs, 0.0F, stream);
+    const int num_chunks = choose_num_chunks(vocab_size);
+    auto* partials = static_cast<ChunkPartial*>(scratch);
+
+    const warp_status_t st1 = warp::kernels::launch_pdl(
+        sample_stage1_kernel, dim3(static_cast<uint32_t>(num_chunks), static_cast<uint32_t>(rows)),
+        dim3(kBlockThreads), 0U, stream, logits, d_row_params, d_bias_entries, partials, vocab_size,
+        max_top_logprobs, softcap, num_chunks);
+    if (st1 != WARP_OK) {
+        return st1;
+    }
+
+    return warp::kernels::launch_pdl(sample_stage2_kernel, dim3(1U, static_cast<uint32_t>(rows)),
+                                     dim3(kBlockThreads), 0U, stream, logits, d_row_params,
+                                     partials, d_results, vocab_size, max_top_logprobs, num_chunks);
 }
 
 warp_status_t forced_target_logprobs_f32(const float* logits, const int32_t* d_target_ids,

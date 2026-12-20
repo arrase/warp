@@ -1351,10 +1351,6 @@ TEST(BenchCliTest, ParsesL2EngineFlagsAndDefaults) {
     const std::string_view usage = bench_cli_usage();
     EXPECT_NE(usage.find("--model"), std::string_view::npos);
     EXPECT_NE(usage.find("--tied-bf16-lm-head"), std::string_view::npos);
-    EXPECT_NE(usage.find("--swa-paging"), std::string_view::npos);
-    EXPECT_NE(usage.find("--chunk-size"), std::string_view::npos);
-    EXPECT_NE(usage.find("--sampling-tail"), std::string_view::npos);
-    EXPECT_NE(usage.find("--staging"), std::string_view::npos);
     EXPECT_NE(usage.find("--cases"), std::string_view::npos);
 
     const std::vector<std::string_view> minimal_args{
@@ -1369,10 +1365,6 @@ TEST(BenchCliTest, ParsesL2EngineFlagsAndDefaults) {
     EXPECT_EQ(minimal.options.warmup, kDefaultL2Warmup);
     EXPECT_EQ(minimal.options.iters, kDefaultL2Iters);
     EXPECT_FALSE(minimal.options.tied_bf16_lm_head);
-    EXPECT_EQ(minimal.options.swa_paging, "dynamic");
-    EXPECT_EQ(minimal.options.chunk_size, 512);
-    EXPECT_EQ(minimal.options.sampling_tail, "fused-post");
-    EXPECT_EQ(minimal.options.staging_mode, "sync");
     EXPECT_TRUE(minimal.options.case_filter.empty());
 
     const std::vector<std::string_view> full_args{
@@ -1387,14 +1379,6 @@ TEST(BenchCliTest, ParsesL2EngineFlagsAndDefaults) {
         "--device",
         "1",
         "--tied-bf16-lm-head",
-        "--swa-paging",
-        "ring",
-        "--chunk-size",
-        "256",
-        "--sampling-tail",
-        "split-in",
-        "--staging",
-        "overlap",
         "--cases",
         "tg512_b1,pp4096,pp4096_cached",
         "--output",
@@ -1412,10 +1396,6 @@ TEST(BenchCliTest, ParsesL2EngineFlagsAndDefaults) {
     EXPECT_EQ(full.options.file_path, "/tmp/gemma4.warp");
     EXPECT_EQ(full.options.device_index, 1);
     EXPECT_TRUE(full.options.tied_bf16_lm_head);
-    EXPECT_EQ(full.options.swa_paging, "ring");
-    EXPECT_EQ(full.options.chunk_size, 256);
-    EXPECT_EQ(full.options.sampling_tail, "split-in");
-    EXPECT_EQ(full.options.staging_mode, "overlap");
     EXPECT_EQ(full.options.case_filter, "tg512_b1,pp4096,pp4096_cached");
     EXPECT_EQ(full.options.output_path, "/tmp/l2.json");
     EXPECT_EQ(full.options.warmup, 1);
@@ -1439,16 +1419,6 @@ TEST(BenchCliTest, RejectsInvalidL2AndCrossLevelFlagCombinations) {
          "4"},
         {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--reference",
          "/tmp/r.json"},
-        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--swa-paging",
-         "invalid"},
-        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--chunk-size",
-         "0"},
-        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--chunk-size",
-         "-64"},
-        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp",
-         "--sampling-tail", "bad"},
-        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--staging",
-         "async"},
         {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--cases", ""},
         {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/a.warp", "--cases",
          "pp512,bogus"},
@@ -1456,10 +1426,6 @@ TEST(BenchCliTest, RejectsInvalidL2AndCrossLevelFlagCombinations) {
          "pp512,,tg128_b1"},
         {"--level", "l1", "--suite", "prober", "--model", "gemma4:12b-it-qat"},
         {"--level", "l1", "--suite", "prober", "--tied-bf16-lm-head"},
-        {"--level", "l1", "--suite", "prober", "--swa-paging", "ring"},
-        {"--level", "l1", "--suite", "prober", "--chunk-size", "256"},
-        {"--level", "l1", "--suite", "prober", "--sampling-tail", "fused-in"},
-        {"--level", "l1", "--suite", "prober", "--staging", "overlap"},
         {"--level", "l1", "--suite", "prober", "--cases", "pp512"},
         {"--self-test", "--model", "gemma4:12b-it-qat"},
         {"--self-test", "--tied-bf16-lm-head"},

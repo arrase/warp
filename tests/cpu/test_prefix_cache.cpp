@@ -51,13 +51,14 @@ TEST(PrefixCacheTest, ExactHitsReuseRefCountsAndZeroLeaks) {
         cfg.swa_window_size = 1024;
         cfg.swa_block_tokens = 8;
         cfg.global_block_tokens = 64;
-        cfg.swa_paging_mode = SwaPagingMode::DynamicLinear;
+        cfg.swa_ring_capacity_tokens = 1536;
         cfg.enabled = true;
 
         PrefixCache cache(cfg, swa_arena, global_arena);
         EXPECT_EQ(cache.align_tokens(), 64);
         EXPECT_EQ(cache.swa_blocks_per_super(), 8);
         EXPECT_EQ(cache.global_blocks_per_super(), 1);
+        EXPECT_EQ(cache.swa_ring_blocks(), 192);
 
         // Request A: 512 tokens, fresh miss -> allocate -> publish -> release.
         const std::vector<int32_t> prompt_a = make_token_seq(512, 1000);
@@ -70,8 +71,12 @@ TEST(PrefixCacheTest, ExactHitsReuseRefCountsAndZeroLeaks) {
         for (uint32_t id : seq_a.global_block_tables[0]) {
             EXPECT_EQ(global_arena.ref_count(id), 2U);
         }
-        for (uint32_t id : seq_a.swa_block_tables[0]) {
-            EXPECT_EQ(swa_arena.ref_count(id), 2U);
+        ASSERT_EQ(seq_a.swa_block_tables[0].size(), 192U);
+        for (size_t b = 0U; b < 64U; ++b) {
+            EXPECT_EQ(swa_arena.ref_count(seq_a.swa_block_tables[0][b]), 2U);
+        }
+        for (size_t b = 64U; b < 192U; ++b) {
+            EXPECT_EQ(seq_a.swa_block_tables[0][b], swa_arena.guard_block_id());
         }
 
         const std::vector<uint32_t> expected_global_prefix(
@@ -99,8 +104,13 @@ TEST(PrefixCacheTest, ExactHitsReuseRefCountsAndZeroLeaks) {
         // Physical block IDs for [0, 256) match A's cached blocks and have ref_count == 2.
         ASSERT_EQ(seq_b.global_block_tables[0].size(), 4U);
         EXPECT_EQ(seq_b.global_block_tables[0], expected_global_prefix);
-        ASSERT_EQ(seq_b.swa_block_tables[0].size(), 32U);
-        EXPECT_EQ(seq_b.swa_block_tables[0], expected_swa_prefix);
+        ASSERT_EQ(seq_b.swa_block_tables[0].size(), 192U);
+        for (size_t b = 0U; b < 32U; ++b) {
+            EXPECT_EQ(seq_b.swa_block_tables[0][b], expected_swa_prefix[b]);
+        }
+        for (size_t b = 32U; b < 192U; ++b) {
+            EXPECT_EQ(seq_b.swa_block_tables[0][b], swa_arena.guard_block_id());
+        }
         for (uint32_t id : seq_b.global_block_tables[0]) {
             EXPECT_EQ(global_arena.ref_count(id), 2U);
         }
@@ -136,19 +146,18 @@ TEST(PrefixCacheTest, RedControl1MidPrefixSwaHoleNeverAccepted) {
         cfg.swa_window_size = 1024;
         cfg.swa_block_tokens = 8;
         cfg.global_block_tokens = 64;
-        cfg.swa_paging_mode = SwaPagingMode::DynamicLinear;
+        cfg.swa_ring_capacity_tokens = 1536;
         cfg.enabled = true;
 
         PrefixCache cache(cfg, swa_arena, global_arena);
 
-        // Request A (len = 4096) executes chunk-by-chunk (C = 512), retiring expired SWA blocks
-        // strictly before current_kv_len - (W - 1), leaving SWA [0..3072) evicted/unresident.
+        // Request A (len = 4096) executes chunk-by-chunk (C = 512) through the 1536-token SWA
+        // ring, leaving only the trailing window resident when published at 4096.
         const std::vector<int32_t> prompt_a = make_token_seq(4096, 5000);
         SequenceKvState seq_a{};
         ASSERT_EQ(cache.lookup_and_pin(prompt_a, seq_a), 0);
         for (int pos = 0; pos < 4096; pos += 512) {
             ASSERT_EQ(cache.allocate_blocks_for_range(seq_a, pos, 512), WARP_OK);
-            cache.retire_expired_swa_blocks(seq_a, pos + 512, 0);
         }
         // Publish at 4096: Global caches [0..4096), SWA caches only live window [3072..4096).
         ASSERT_EQ(cache.publish_prefix_blocks(seq_a, prompt_a, 4096), WARP_OK);
@@ -176,13 +185,15 @@ TEST(PrefixCacheTest, RedControl1MidPrefixSwaHoleNeverAccepted) {
         SequenceKvState seq_c{};
         const int hit_c = cache.lookup_and_pin(prompt_c, seq_c);
         EXPECT_EQ(hit_c, 4096);
-        // Expired SWA blocks [0..384) (< 3072) MUST be filled with guard_block_id().
-        ASSERT_EQ(seq_c.swa_block_tables[0].size(), 512U);
-        for (size_t b = 0U; b < 384U; ++b) {
-            EXPECT_EQ(seq_c.swa_block_tables[0][b], swa_arena.guard_block_id());
-        }
-        for (size_t b = 384U; b < 512U; ++b) {
+        // Live SWA logical blocks [384..512) map to ring slots [0..128); unused ring slots
+        // [128..192) MUST be filled with guard_block_id().
+        ASSERT_EQ(seq_c.swa_block_tables[0].size(), 192U);
+        for (size_t b = 0U; b < 128U; ++b) {
             EXPECT_NE(seq_c.swa_block_tables[0][b], swa_arena.guard_block_id());
+            EXPECT_EQ(seq_c.swa_ring_logical_blocks[b], static_cast<int32_t>(384U + b));
+        }
+        for (size_t b = 128U; b < 192U; ++b) {
+            EXPECT_EQ(seq_c.swa_block_tables[0][b], swa_arena.guard_block_id());
         }
         cache.release_sequence(seq_c);
 
@@ -220,12 +231,13 @@ TEST(PrefixCacheTest, RedControl1MidPrefixSwaHoleNeverAccepted) {
         const int hit_e = cache.lookup_and_pin(prompt_e, seq_e);
         EXPECT_LT(hit_e, 2048);
         EXPECT_GE(hit_e, 1024);
-        // Every live SWA block in [max(0, hit_e - 1023), hit_e) must be valid (non-guard).
+        // Every live SWA block in [max(0, hit_e - 1023), hit_e) must map to a valid ring slot.
         const int live_start_block = std::max(0, hit_e - 1023) / 8;
         const int hit_end_block = hit_e / 8;
         for (int b = live_start_block; b < hit_end_block; ++b) {
-            EXPECT_NE(seq_e.swa_block_tables[0][static_cast<size_t>(b)],
-                      swa_arena.guard_block_id());
+            const auto ring_slot = static_cast<size_t>(b % cache.swa_ring_blocks());
+            EXPECT_NE(seq_e.swa_block_tables[0][ring_slot], swa_arena.guard_block_id());
+            EXPECT_EQ(seq_e.swa_ring_logical_blocks[ring_slot], b);
         }
         cache.release_sequence(seq_e);
         cache.clear();
@@ -281,55 +293,6 @@ TEST(PrefixCacheTest, RedControl2ExactHitStarvationClampedToNMinus1) {
     driver.expect_zero_leaks();
 }
 
-TEST(PrefixCacheTest, DynamicLinearRetireWindowAndActiveChunkPreservation) {
-    FakeVmmDriver driver;
-    StreamQuiescer quiescer(driver.make_ops());
-    ASSERT_EQ(quiescer.register_stream(make_stream(0x13U)), WARP_OK);
-    {
-        auto res = create_reservoir_or_fail(driver, 32ULL);
-        ASSERT_NE(res, nullptr);
-        KvArena swa_arena = make_arena_or_fail(*res, quiescer, 16U);
-        KvArena global_arena = make_arena_or_fail(*res, quiescer, 4U);
-
-        PrefixCacheConfig cfg{};
-        cfg.swa_layers = 2;
-        cfg.global_layers = 1;
-        cfg.swa_window_size = 1024;
-        cfg.swa_block_tokens = 8;
-        cfg.global_block_tokens = 64;
-        cfg.swa_paging_mode = SwaPagingMode::DynamicLinear;
-        cfg.enabled = false;
-
-        PrefixCache cache(cfg, swa_arena, global_arena);
-
-        SequenceKvState seq{};
-        ASSERT_EQ(cache.allocate_blocks_for_range(seq, 0, 2048), WARP_OK);
-        EXPECT_EQ(seq.swa_block_tables[0].size(), 256U);
-
-        // current_kv_len = 2048, active_chunk_len = 512, W = 1024:
-        // cutoff = 2048 - 512 - 1023 = 513 -> blocks [0..63] (< 512) retired; block 64 ([512..519])
-        // preserved because it contains position 513.
-        cache.retire_expired_swa_blocks(seq, 2048, 512);
-        EXPECT_EQ(seq.swa_retired_blocks, 64);
-        for (int l = 0; l < 2; ++l) {
-            for (size_t b = 0U; b < 64U; ++b) {
-                EXPECT_EQ(seq.swa_block_tables[static_cast<size_t>(l)][b],
-                          swa_arena.guard_block_id());
-            }
-            for (size_t b = 64U; b < 256U; ++b) {
-                EXPECT_NE(seq.swa_block_tables[static_cast<size_t>(l)][b],
-                          swa_arena.guard_block_id());
-            }
-        }
-        EXPECT_EQ(swa_arena.live_blocks(), static_cast<size_t>(2 * (256 - 64)));
-
-        cache.release_sequence(seq);
-        EXPECT_EQ(swa_arena.live_blocks(), 0U);
-        EXPECT_EQ(global_arena.live_blocks(), 0U);
-    }
-    driver.expect_zero_leaks();
-}
-
 TEST(PrefixCacheTest, StaticRingCowProtectsSharedPrefixAndReusesPrivateBlocks) {
     FakeVmmDriver driver;
     StreamQuiescer quiescer(driver.make_ops());
@@ -347,7 +310,6 @@ TEST(PrefixCacheTest, StaticRingCowProtectsSharedPrefixAndReusesPrivateBlocks) {
         cfg.swa_block_tokens = 8;
         cfg.global_block_tokens = 64;
         cfg.swa_ring_capacity_tokens = 1536; // 192 ring blocks
-        cfg.swa_paging_mode = SwaPagingMode::StaticRingCow;
         cfg.enabled = true;
 
         PrefixCache cache(cfg, swa_arena, global_arena);
@@ -434,12 +396,14 @@ TEST(PrefixCacheTest, EvictionPrefersSwaBeforeGlobalAndRollsBackOnCapacityExhaus
         EXPECT_GT(st.swa_evictions, 0U);
         EXPECT_EQ(st.global_evictions, 0U);
 
-        // Attempt an impossible allocation (3000 tokens > 2 physical pages): must fail cleanly
-        // with WARP_REFUSED_CAPACITY and leak 0 blocks!
+        // Attempt an impossible allocation (1024 tokens = 128 SWA blocks > 2 physical pages,
+        // while staying within the 1536-token ring capacity): must fail cleanly with
+        // WARP_REFUSED_CAPACITY and leak 0 blocks!
         const size_t swa_live_before = swa_arena.live_blocks();
         const size_t global_live_before = global_arena.live_blocks();
         SequenceKvState seq_oom{};
-        EXPECT_EQ(cache.allocate_blocks_for_range(seq_oom, 0, 3000), WARP_REFUSED_CAPACITY);
+        EXPECT_EQ(cache.allocate_blocks_for_range(seq_oom, 0, 1024), WARP_REFUSED_CAPACITY);
+        EXPECT_EQ(cache.allocate_blocks_for_range(seq_oom, 0, 3000), WARP_ERR_INVALID_ARG);
         EXPECT_TRUE(seq_oom.global_block_tables.empty() || seq_oom.global_block_tables[0].empty());
         // Live blocks <= before (some LRU may have been evicted while trying to satisfy request).
         EXPECT_LE(swa_arena.live_blocks(), swa_live_before);

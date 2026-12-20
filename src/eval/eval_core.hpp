@@ -40,7 +40,7 @@ struct EvalCliOptions {
     std::filesystem::path tokens_json_path;
     int repeat = 1;
     std::vector<int> chunk_sizes = {512};
-    int lm_head_micro_batch = 16;
+    int lm_head_micro_batch = 64;
     int32_t max_tokens = 128;
     int max_context = 32768;
     int device_index = 0;
