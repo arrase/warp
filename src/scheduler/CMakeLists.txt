@@ -1,3 +1,15 @@
+add_library(warp_llg_controller STATIC
+  llg_slot_controller.cpp
+)
+target_include_directories(warp_llg_controller PUBLIC
+  "${CMAKE_SOURCE_DIR}/include"
+  "${CMAKE_SOURCE_DIR}/src/internal"
+)
+target_link_libraries(warp_llg_controller
+  PUBLIC warp_llguidance_headers warp_sampling_core
+  INTERFACE $<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:warp_llguidance_c>
+)
+
 add_library(warp_scheduler_core STATIC
   prefix_cache.cpp
   scheduler_core.cpp
@@ -25,6 +37,6 @@ target_include_directories(warp_scheduler SYSTEM PUBLIC
   ${CUDAToolkit_INCLUDE_DIRS}
 )
 target_link_libraries(warp_scheduler
-  PUBLIC warp_scheduler_core warp_format warp_sampling_gpu warp_kernels_dense_int4 warp_vmm
+  PUBLIC warp_scheduler_core warp_llg_controller warp_format warp_sampling_gpu warp_kernels_dense_int4 warp_vmm
   PRIVATE CUDA::cudart_static
 )

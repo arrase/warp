@@ -1,6 +1,7 @@
 #include "eval_core.hpp"
 #include "gemma4_12b/gemma4_12b_engine.hpp"
 #include "golden.hpp"
+#include "warp.h"
 #include "warp/hash.hpp"
 #include "warp/warp_format.hpp"
 #include "warp/warp_vocab.hpp"
@@ -31,6 +32,12 @@ using models::gemma4_12b::Gemma4_12bOptions;
 using scheduler::PipeAEngineFacade;
 
 constexpr double kStrictNatsGate = 0.05;
+constexpr const char* kEvalModelId = "eval_gpu_model";
+
+struct WarpEngineDeleter {
+    void operator()(warp_engine_t* engine) const noexcept { (void)warp_engine_destroy(engine); }
+};
+using UniqueWarpEngine = std::unique_ptr<warp_engine_t, WarpEngineDeleter>;
 
 struct ScopedTempDir {
     std::filesystem::path path;
@@ -152,7 +159,6 @@ void write_tampered_forced_score_package(const std::filesystem::path& dst_dir,
                                          float nll_shift_nats) {
     std::vector<float> tampered(ref_logprobs.begin(), ref_logprobs.end());
     for (float& lp : tampered) {
-        // Shift NLL up by +nll_shift_nats (logprob -= nll_shift_nats) so all logprobs stay <= 0.
         lp -= nll_shift_nats;
     }
 
@@ -186,9 +192,55 @@ void write_tampered_forced_score_package(const std::filesystem::path& dst_dir,
     m_out << manifest;
 }
 
-TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
+[[nodiscard]] UniqueWarpEngine create_c_abi_eval_engine(const warp_prober_result_t& prober,
+                                                        const std::filesystem::path& model_path,
+                                                        bool tied_bf16_lm_head,
+                                                        bool enable_cuda_graphs) {
+    warp_engine_options_t e_opts{};
+    e_opts.struct_size = sizeof(warp_engine_options_t);
+    e_opts.device_index = prober.device_index;
+    e_opts.flags = WARP_ENGINE_FLAG_NONE;
+    e_opts.preprobed_result = &prober;
+
+    warp_engine_t* raw = nullptr;
+    EXPECT_EQ(warp_engine_create(&e_opts, &raw), WARP_OK);
+    UniqueWarpEngine engine(raw);
+    if (engine == nullptr) {
+        return engine;
+    }
+
+    const std::string path_str = model_path.string();
+    warp_model_config_t cfg{};
+    cfg.struct_size = sizeof(warp_model_config_t);
+    cfg.flags = WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE;
+    if (!enable_cuda_graphs) {
+        cfg.flags |= WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS;
+    }
+    if (tied_bf16_lm_head) {
+        cfg.flags |= WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD;
+    }
+    cfg.model_id = kEvalModelId;
+    cfg.model_path = path_str.c_str();
+    cfg.max_batch = 1U;
+    cfg.max_context_tokens = 2048U;
+    cfg.max_chunk_tokens = 512U;
+    cfg.eval_lm_head_micro_batch = 16U;
+    cfg.target_residency = static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE);
+    EXPECT_EQ(warp_model_load(engine.get(), &cfg, nullptr), WARP_OK);
+    return engine;
+}
+
+TEST(WarpEvalGpuTest, EndToEndCApiPplGateGenerateForcedScoreAndDistributionAgreement) {
     ASSERT_TRUE(std::filesystem::exists(mxfp8_warp_path())) << "missing " << mxfp8_warp_path();
     ASSERT_TRUE(std::filesystem::exists(trace64_dir())) << "missing " << trace64_dir();
+
+    warp_prober_options_t p_opts{};
+    p_opts.struct_size = sizeof(warp_prober_options_t);
+    p_opts.device_index = 0;
+    p_opts.flags = WARP_PROBER_FLAG_NONE;
+    warp_prober_result_t prober{};
+    prober.struct_size = sizeof(warp_prober_result_t);
+    ASSERT_EQ(warp_prober_run(&p_opts, &prober), WARP_OK);
 
     auto wf_res = WarpFile::open(mxfp8_warp_path());
     ASSERT_TRUE(wf_res.ok()) << wf_res.error;
@@ -213,24 +265,22 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
     const std::string reasoning_csv = tokens_to_csv(reasoning_prompt);
 
     // ------------------------------------------------------------------------
-    // Part 1: MXFP8 lm_head engine (ppl-gate repeat-2, distribution-agreement,
-    //         generate with --reasoning-budget 6 and --answer-now-at 4)
+    // Part 1: MXFP8 lm_head over Public 17-Function C-ABI:
+    //         ppl-gate (--repeat 2, --chunk-sizes 512,256), generate (--repeat 2,
+    //         --reasoning-budget 6, and --answer-now-at 4)
     // ------------------------------------------------------------------------
     {
-        Gemma4_12bOptions m_opts{};
-        m_opts.warp_path = mxfp8_warp_path();
-        m_opts.force_tied_bf16_lm_head = false;
-        m_opts.scheduler.max_batch = 1;
-        m_opts.scheduler.max_context_tokens = 2048;
-        m_opts.scheduler.max_chunk_tokens = 512;
-        m_opts.scheduler.eval_lm_head_micro_batch = 16;
-        m_opts.scheduler.enable_prefix_cache = false;
-        m_opts.scheduler.enable_cuda_graphs = true;
+        UniqueWarpEngine engine = create_c_abi_eval_engine(prober, mxfp8_warp_path(),
+                                                           /*tied_bf16_lm_head=*/false,
+                                                           /*enable_cuda_graphs=*/true);
+        ASSERT_NE(engine, nullptr);
 
-        auto eng_res = create_gemma4_12b_engine(m_opts);
-        ASSERT_TRUE(eng_res.ok()) << eng_res.error;
-        std::unique_ptr<PipeAEngineFacade> engine = std::move(*eng_res.value);
-        EXPECT_TRUE(engine->model_info().uses_mxfp8_lm_head);
+        warp_model_info_t info{};
+        info.struct_size = sizeof(warp_model_info_t);
+        uint32_t model_count = 0U;
+        ASSERT_EQ(warp_models_query(engine.get(), &info, 1U, &model_count), WARP_OK);
+        ASSERT_EQ(model_count, 1U);
+        EXPECT_EQ(info.uses_mxfp8_lm_head, 1U);
 
         // 1a) ppl-gate --repeat 2 with --chunk-sizes 512,256 on 1024-token prompt -> bit-exact!
         const std::vector<int32_t> prompt1024 = extend_tokens(prompt64, 1024U);
@@ -243,8 +293,8 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         ppl_opts.runtime.lm_head_micro_batch = 16;
         ppl_opts.runtime.prefix_cache_override = false;
 
-        const EvalRunSummary ppl_sum = run_eval(ppl_opts, *engine, &vocab);
-        std::cout << "[MXFP8 ppl-gate 1024]\n" << eval_summary_to_text(ppl_sum);
+        const EvalRunSummary ppl_sum = run_eval_c_abi(ppl_opts, engine.get(), kEvalModelId, &vocab);
+        std::cout << "[C-ABI MXFP8 ppl-gate 1024]\n" << eval_summary_to_text(ppl_sum);
         EXPECT_TRUE(ppl_sum.passed) << ppl_sum.error;
         EXPECT_TRUE(ppl_sum.repeat_matched);
         EXPECT_EQ(ppl_sum.passes_executed, 2);
@@ -252,29 +302,13 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         EXPECT_TRUE(std::isfinite(*ppl_sum.got_ppl));
         EXPECT_GT(*ppl_sum.got_ppl, 1.0);
 
-        // 1b) distribution-agreement on trace64_dir() -> KLD < 0.05 nats (MXFP8)!
-        EvalCliOptions dist_opts{};
-        dist_opts.warp_path = mxfp8_warp_path();
-        dist_opts.mode = EvalMode::DistributionAgreement;
-        dist_opts.golden_dir = trace64_dir();
-        dist_opts.repeat = 1;
-        dist_opts.runtime.chunk_sizes = {512};
-        dist_opts.runtime.lm_head_micro_batch = 16;
-        dist_opts.gates.max_nats = kStrictNatsGate;
-        dist_opts.runtime.prefix_cache_override = false;
-
-        const EvalRunSummary dist_sum = run_eval(dist_opts, *engine, &vocab);
-        std::cout << "[MXFP8 distribution-agreement]\n" << eval_summary_to_text(dist_sum);
-        EXPECT_TRUE(dist_sum.passed) << dist_sum.error;
-        ASSERT_TRUE(dist_sum.distribution.has_value());
-        EXPECT_LT(dist_sum.distribution->kld_nats.mean, kStrictNatsGate);
-        EXPECT_GE(dist_sum.distribution->top1_match_rate, 0.85);
-
-        // 1c) generate with --reasoning-budget 6 confirming clean <channel|> closure + answer.
+        // 1b) generate --repeat 2 with --reasoning-budget 6 confirming bit-exact determinism +
+        //     clean <channel|> closure + answer.
         EvalCliOptions budget_opts{};
         budget_opts.warp_path = mxfp8_warp_path();
         budget_opts.mode = EvalMode::Generate;
         budget_opts.tokens_csv = reasoning_csv;
+        budget_opts.repeat = 2;
         budget_opts.max_tokens = 32;
         budget_opts.sampling.temperature = 0.0F;
         budget_opts.reasoning.enable_thinking = true;
@@ -282,9 +316,13 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         budget_opts.reasoning.reasoning_budget_tokens = 6;
         budget_opts.runtime.prefix_cache_override = false;
 
-        const EvalRunSummary budget_sum = run_eval(budget_opts, *engine, &vocab);
-        std::cout << "[MXFP8 generate budget=6]\n" << eval_summary_to_text(budget_sum);
+        const EvalRunSummary budget_sum =
+            run_eval_c_abi(budget_opts, engine.get(), kEvalModelId, &vocab);
+        std::cout << "[C-ABI MXFP8 generate repeat=2 budget=6]\n"
+                  << eval_summary_to_text(budget_sum);
         EXPECT_TRUE(budget_sum.passed) << budget_sum.error;
+        EXPECT_TRUE(budget_sum.repeat_matched);
+        EXPECT_EQ(budget_sum.passes_executed, 2);
         EXPECT_GE(budget_sum.forced_token_count, 1U);
         const auto budget_close_it =
             std::ranges::find(budget_sum.generated_tokens, channel_close_tok);
@@ -302,7 +340,7 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         EXPECT_TRUE(saw_answer_after_budget_close);
         EXPECT_FALSE(budget_sum.decoded_text.empty());
 
-        // 1d) generate with --answer-now-at 4 confirming clean <channel|> closure + answer.
+        // 1c) generate with --answer-now-at 4 confirming async warp_answer_now closure + answer.
         EvalCliOptions an_opts{};
         an_opts.warp_path = mxfp8_warp_path();
         an_opts.mode = EvalMode::Generate;
@@ -315,8 +353,8 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         an_opts.answer_now_at = 4;
         an_opts.runtime.prefix_cache_override = false;
 
-        const EvalRunSummary an_sum = run_eval(an_opts, *engine, &vocab);
-        std::cout << "[MXFP8 generate answer-now@4]\n" << eval_summary_to_text(an_sum);
+        const EvalRunSummary an_sum = run_eval_c_abi(an_opts, engine.get(), kEvalModelId, &vocab);
+        std::cout << "[C-ABI MXFP8 generate answer-now@4]\n" << eval_summary_to_text(an_sum);
         EXPECT_TRUE(an_sum.passed) << an_sum.error;
         EXPECT_TRUE(an_sum.answer_now_triggered);
         EXPECT_GE(an_sum.forced_token_count, 1U);
@@ -334,17 +372,122 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         }
         EXPECT_TRUE(saw_answer_after_an_close);
         EXPECT_FALSE(an_sum.decoded_text.empty());
+
+        warp_engine_metrics_t m{};
+        m.struct_size = sizeof(warp_engine_metrics_t);
+        ASSERT_EQ(warp_engine_metrics(engine.get(), &m), WARP_OK);
+        EXPECT_EQ(m.staging_leases_live, 0ULL);
+        EXPECT_EQ(m.output_slabs_live, 0ULL);
     }
 
     // ------------------------------------------------------------------------
-    // Part 2: Tied BF16 lm_head (--tied-bf16-lm-head on MXFP8 .warp):
-    //         distribution-agreement (< 0.05 nats), forced-score (< 0.05 nats),
-    //         and +0.10 nats negative tamper red control (passed == false)!
+    // Part 1d: MXFP8 distribution-agreement on scoped internal diagnostic seam
+    // ------------------------------------------------------------------------
+    {
+        Gemma4_12bOptions m_opts{};
+        m_opts.warp_path = mxfp8_warp_path();
+        m_opts.force_tied_bf16_lm_head = false;
+        m_opts.preprobed_result = &prober;
+        m_opts.scheduler.max_batch = 1;
+        m_opts.scheduler.max_context_tokens = 2048;
+        m_opts.scheduler.max_chunk_tokens = 512;
+        m_opts.scheduler.eval_lm_head_micro_batch = 16;
+        m_opts.scheduler.enable_prefix_cache = false;
+        m_opts.scheduler.enable_cuda_graphs = false;
+
+        auto eng_res = create_gemma4_12b_engine(m_opts);
+        ASSERT_TRUE(eng_res.ok()) << eng_res.error;
+        std::unique_ptr<PipeAEngineFacade> engine = std::move(*eng_res.value);
+        EXPECT_TRUE(engine->model_info().uses_mxfp8_lm_head);
+
+        EvalCliOptions dist_opts{};
+        dist_opts.warp_path = mxfp8_warp_path();
+        dist_opts.mode = EvalMode::DistributionAgreement;
+        dist_opts.golden_dir = trace64_dir();
+        dist_opts.repeat = 1;
+        dist_opts.runtime.chunk_sizes = {512};
+        dist_opts.runtime.lm_head_micro_batch = 16;
+        dist_opts.gates.max_nats = kStrictNatsGate;
+        dist_opts.runtime.prefix_cache_override = false;
+
+        const EvalRunSummary dist_sum = run_distribution_agreement(dist_opts, *engine);
+        std::cout << "[MXFP8 distribution-agreement]\n" << eval_summary_to_text(dist_sum);
+        EXPECT_TRUE(dist_sum.passed) << dist_sum.error;
+        ASSERT_TRUE(dist_sum.distribution.has_value());
+        EXPECT_LT(dist_sum.distribution->kld_nats.mean, kStrictNatsGate);
+        EXPECT_GE(dist_sum.distribution->top1_match_rate, 0.85);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 2a: Tied BF16 lm_head forced-score (< 0.05 nats, --repeat 2) +
+    //          +0.10 nats negative tamper red control over Public C-ABI!
+    // ------------------------------------------------------------------------
+    {
+        UniqueWarpEngine engine = create_c_abi_eval_engine(prober, mxfp8_warp_path(),
+                                                           /*tied_bf16_lm_head=*/true,
+                                                           /*enable_cuda_graphs=*/false);
+        ASSERT_NE(engine, nullptr);
+
+        warp_model_info_t info{};
+        info.struct_size = sizeof(warp_model_info_t);
+        uint32_t model_count = 0U;
+        ASSERT_EQ(warp_models_query(engine.get(), &info, 1U, &model_count), WARP_OK);
+        ASSERT_EQ(model_count, 1U);
+        EXPECT_EQ(info.uses_mxfp8_lm_head, 0U);
+
+        EvalCliOptions fs_opts{};
+        fs_opts.warp_path = mxfp8_warp_path();
+        fs_opts.mode = EvalMode::ForcedScore;
+        fs_opts.golden_dir = trace64_dir();
+        fs_opts.repeat = 2;
+        fs_opts.runtime.chunk_sizes = {16};
+        fs_opts.runtime.lm_head_micro_batch = 16;
+        fs_opts.gates.max_nats = kStrictNatsGate;
+        fs_opts.runtime.tied_bf16_lm_head = true;
+        fs_opts.runtime.prefix_cache_override = false;
+
+        const EvalRunSummary fs_ok = run_eval_c_abi(fs_opts, engine.get(), kEvalModelId, &vocab);
+        std::cout << "[C-ABI TiedBF16 forced-score untampered repeat=2]\n"
+                  << eval_summary_to_text(fs_ok);
+        EXPECT_TRUE(fs_ok.passed) << fs_ok.error;
+        EXPECT_TRUE(fs_ok.repeat_matched);
+        EXPECT_EQ(fs_ok.passes_executed, 2);
+        ASSERT_TRUE(fs_ok.forced_score.has_value());
+        EXPECT_LT(fs_ok.forced_score->abs_delta_nats.mean, kStrictNatsGate);
+
+        ScopedTempDir tamper_dir;
+        ASSERT_NO_FATAL_FAILURE(write_tampered_forced_score_package(tamper_dir.path, prompt64,
+                                                                    *ref_lp_res.value, 0.10F));
+
+        EvalCliOptions tamper_opts = fs_opts;
+        tamper_opts.repeat = 1;
+        tamper_opts.golden_dir = tamper_dir.path;
+
+        const EvalRunSummary fs_tampered =
+            run_eval_c_abi(tamper_opts, engine.get(), kEvalModelId, &vocab);
+        std::cout << "[C-ABI TiedBF16 forced-score tampered +0.10 nats]\n"
+                  << eval_summary_to_text(fs_tampered);
+        EXPECT_FALSE(fs_tampered.passed);
+        ASSERT_TRUE(fs_tampered.forced_score.has_value());
+        EXPECT_FALSE(fs_tampered.forced_score->passed);
+        EXPECT_GE(fs_tampered.forced_score->abs_delta_nats.mean, kStrictNatsGate);
+        EXPECT_FALSE(fs_tampered.error.empty());
+
+        warp_engine_metrics_t m{};
+        m.struct_size = sizeof(warp_engine_metrics_t);
+        ASSERT_EQ(warp_engine_metrics(engine.get(), &m), WARP_OK);
+        EXPECT_EQ(m.staging_leases_live, 0ULL);
+        EXPECT_EQ(m.output_slabs_live, 0ULL);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part 2b: Tied BF16 distribution-agreement on scoped internal seam
     // ------------------------------------------------------------------------
     {
         Gemma4_12bOptions bf_opts{};
         bf_opts.warp_path = mxfp8_warp_path();
         bf_opts.force_tied_bf16_lm_head = true;
+        bf_opts.preprobed_result = &prober;
         bf_opts.scheduler.max_batch = 1;
         bf_opts.scheduler.max_context_tokens = 2048;
         bf_opts.scheduler.max_chunk_tokens = 512;
@@ -357,7 +500,6 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         std::unique_ptr<PipeAEngineFacade> engine = std::move(*eng_res.value);
         EXPECT_FALSE(engine->model_info().uses_mxfp8_lm_head);
 
-        // 2a) Tied BF16 distribution-agreement on trace64_dir() -> KLD < 0.05 nats!
         EvalCliOptions dist_opts{};
         dist_opts.warp_path = mxfp8_warp_path();
         dist_opts.mode = EvalMode::DistributionAgreement;
@@ -368,47 +510,12 @@ TEST(WarpEvalGpuTest, EndToEndPplGateDistributionGenerateAndTamperRedControl) {
         dist_opts.runtime.tied_bf16_lm_head = true;
         dist_opts.runtime.prefix_cache_override = false;
 
-        const EvalRunSummary dist_sum = run_eval(dist_opts, *engine, &vocab);
+        const EvalRunSummary dist_sum = run_distribution_agreement(dist_opts, *engine);
         std::cout << "[TiedBF16 distribution-agreement]\n" << eval_summary_to_text(dist_sum);
         EXPECT_TRUE(dist_sum.passed) << dist_sum.error;
         ASSERT_TRUE(dist_sum.distribution.has_value());
         EXPECT_LT(dist_sum.distribution->kld_nats.mean, kStrictNatsGate);
         EXPECT_GE(dist_sum.distribution->top1_match_rate, 0.85);
-
-        // 2b) Untampered forced-score baseline (W4A16 C=16) -> passes < 0.05 nats!
-        EvalCliOptions fs_opts{};
-        fs_opts.warp_path = mxfp8_warp_path();
-        fs_opts.mode = EvalMode::ForcedScore;
-        fs_opts.golden_dir = trace64_dir();
-        fs_opts.runtime.chunk_sizes = {16};
-        fs_opts.runtime.lm_head_micro_batch = 16;
-        fs_opts.gates.max_nats = kStrictNatsGate;
-        fs_opts.runtime.tied_bf16_lm_head = true;
-        fs_opts.runtime.prefix_cache_override = false;
-
-        const EvalRunSummary fs_ok = run_eval(fs_opts, *engine, &vocab);
-        std::cout << "[TiedBF16 forced-score untampered]\n" << eval_summary_to_text(fs_ok);
-        EXPECT_TRUE(fs_ok.passed) << fs_ok.error;
-        ASSERT_TRUE(fs_ok.forced_score.has_value());
-        EXPECT_LT(fs_ok.forced_score->abs_delta_nats.mean, kStrictNatsGate);
-
-        // 2c) Negative tamper red control: shift ref_target_logprobs NLL by +0.10 nats ->
-        //     must force passed == false (exit 1 path) on the strict 0.05 nats gate!
-        ScopedTempDir tamper_dir;
-        ASSERT_NO_FATAL_FAILURE(write_tampered_forced_score_package(tamper_dir.path, prompt64,
-                                                                    *ref_lp_res.value, 0.10F));
-
-        EvalCliOptions tamper_opts = fs_opts;
-        tamper_opts.golden_dir = tamper_dir.path;
-
-        const EvalRunSummary fs_tampered = run_eval(tamper_opts, *engine, &vocab);
-        std::cout << "[TiedBF16 forced-score tampered +0.10 nats]\n"
-                  << eval_summary_to_text(fs_tampered);
-        EXPECT_FALSE(fs_tampered.passed);
-        ASSERT_TRUE(fs_tampered.forced_score.has_value());
-        EXPECT_FALSE(fs_tampered.forced_score->passed);
-        EXPECT_GE(fs_tampered.forced_score->abs_delta_nats.mean, kStrictNatsGate);
-        EXPECT_FALSE(fs_tampered.error.empty());
     }
 }
 

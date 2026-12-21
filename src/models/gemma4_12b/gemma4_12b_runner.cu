@@ -98,8 +98,9 @@ Gemma4_12bBackend::create(const Gemma4_12bOptions& options) {
 
 warp_status_t Gemma4_12bBackend::alloc_scratch_buffers(const scheduler::SchedulerConfig& cfg) {
     const Gemma4_12bConfig& mc = weights_->config();
-    const int max_bucket =
-        std::max(cfg.max_batch, scheduler::select_decode_bucket(cfg.max_batch, cfg.max_batch));
+    const int max_bucket = std::max(
+        std::max(cfg.max_batch, scheduler::select_decode_bucket(cfg.max_batch, cfg.max_batch)),
+        scheduler::kMaxFfDecodeRows);
 
     max_chunk_tokens_ = cfg.max_chunk_tokens;
     max_decode_rows_ = max_bucket;

@@ -402,7 +402,10 @@ __global__ void __launch_bounds__(kBlockThreads)
     const uint32_t capped_top =
         (row_params.top_logprobs < max_top_logprobs) ? row_params.top_logprobs : max_top_logprobs;
     const int top_k_out = static_cast<int>(capped_top);
-    const bool write_back = (row_params.temperature > 0.0F) && (row_params.forced_token_id < 0);
+    const bool pretransformed = (row_params.flags & kSampleFlagPretransformed) != 0U;
+    const float effective_softcap = pretransformed ? 0.0F : softcap;
+    const bool write_back = (row_params.temperature > 0.0F) && (row_params.forced_token_id < 0) &&
+                            (!pretransformed || row_params.d_bitmask != nullptr);
 
     if (threadIdx.x < kMaxTopLogprobs) {
         smem_top_val[threadIdx.x] = -INFINITY;
@@ -415,7 +418,7 @@ __global__ void __launch_bounds__(kBlockThreads)
         smem_bias_overflow = 0;
         smem_local_min_id = vocab_size;
         smem_local_max_id = -1;
-        if (d_bias_entries != nullptr && row_params.bias_slice.count > 0 &&
+        if (!pretransformed && d_bias_entries != nullptr && row_params.bias_slice.count > 0 &&
             row_params.bias_slice.offset >= 0) {
             const int32_t off = row_params.bias_slice.offset;
             const int32_t cnt = row_params.bias_slice.count;
@@ -479,16 +482,16 @@ __global__ void __launch_bounds__(kBlockThreads)
             if (active) {
                 id0 = chunk_start + (vec_idx * 4);
                 const float4 raw = chunk_f4[vec_idx];
-                v0 = transform_logit(raw.x, id0, softcap, d_bias_entries, bias_offset, bias_count,
-                                     smem_bias_id, smem_bias_val, local_bias_count, local_min_id,
-                                     local_max_id, bias_overflow, d_bitmask);
-                v1 = transform_logit(raw.y, id0 + 1, softcap, d_bias_entries, bias_offset,
+                v0 = transform_logit(raw.x, id0, effective_softcap, d_bias_entries, bias_offset,
                                      bias_count, smem_bias_id, smem_bias_val, local_bias_count,
                                      local_min_id, local_max_id, bias_overflow, d_bitmask);
-                v2 = transform_logit(raw.z, id0 + 2, softcap, d_bias_entries, bias_offset,
+                v1 = transform_logit(raw.y, id0 + 1, effective_softcap, d_bias_entries, bias_offset,
                                      bias_count, smem_bias_id, smem_bias_val, local_bias_count,
                                      local_min_id, local_max_id, bias_overflow, d_bitmask);
-                v3 = transform_logit(raw.w, id0 + 3, softcap, d_bias_entries, bias_offset,
+                v2 = transform_logit(raw.z, id0 + 2, effective_softcap, d_bias_entries, bias_offset,
+                                     bias_count, smem_bias_id, smem_bias_val, local_bias_count,
+                                     local_min_id, local_max_id, bias_overflow, d_bitmask);
+                v3 = transform_logit(raw.w, id0 + 3, effective_softcap, d_bias_entries, bias_offset,
                                      bias_count, smem_bias_id, smem_bias_val, local_bias_count,
                                      local_min_id, local_max_id, bias_overflow, d_bitmask);
                 if (write_back) {
@@ -561,9 +564,10 @@ __global__ void __launch_bounds__(kBlockThreads)
             const bool active = (id < chunk_end);
             float v = -INFINITY;
             if (active) {
-                v = transform_logit(row_logits[id], id, softcap, d_bias_entries, bias_offset,
-                                    bias_count, smem_bias_id, smem_bias_val, local_bias_count,
-                                    local_min_id, local_max_id, bias_overflow, d_bitmask);
+                v = transform_logit(row_logits[id], id, effective_softcap, d_bias_entries,
+                                    bias_offset, bias_count, smem_bias_id, smem_bias_val,
+                                    local_bias_count, local_min_id, local_max_id, bias_overflow,
+                                    d_bitmask);
                 if (write_back) {
                     row_logits[id] = v;
                 }

@@ -15,6 +15,7 @@
 namespace warp::sampling {
 
 inline constexpr size_t kSamplingScratchAlignBytes = 256U;
+inline constexpr uint32_t kSampleFlagPretransformed = 1U << 0U;
 
 struct DeviceLogitBiasSlice {
     int32_t offset = 0; // start index in flat d_bias_entries
@@ -33,6 +34,7 @@ struct DeviceSamplingRowParams {
     int32_t forced_token_id = -1; // >= 0: force token while still computing logprob & top_logprobs
     DeviceLogitBiasSlice bias_slice{};
     const uint32_t* d_bitmask = nullptr; // optional ceil(vocab/32) uint32 words; nullptr if unused
+    uint32_t flags = 0U;                 // bitmask of kSampleFlag*
 };
 static_assert(std::is_trivially_copyable_v<DeviceSamplingRowParams>);
 

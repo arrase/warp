@@ -41,6 +41,7 @@ set_target_properties(warp-eval PROPERTIES
 )
 target_link_libraries(warp-eval PRIVATE
   warp_eval_core
+  warp_core
   warp_model_gemma4_12b
   CUDA::cudart_static
 )

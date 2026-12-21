@@ -1,0 +1,1260 @@
+#include "warp.h"
+#include "warp_engine.hpp"
+
+#include "warp/core/generational_handle.hpp"
+#include "warp/sampling/phase_sampler.hpp"
+#include "warp/scheduler/llg_slot_controller.hpp"
+#include "warp/scheduler/scheduler_core.hpp"
+#include "warp/scheduler/scheduler_types.hpp"
+
+#include <gtest/gtest.h>
+#include <llguidance.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <poll.h>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace warp::core {
+namespace {
+
+constexpr int32_t kFakeVocabSize = 256;
+
+struct LlgTokenizerDeleter {
+    void operator()(LlgTokenizer* tok) const noexcept { llg_free_tokenizer(tok); }
+};
+using UniqueLlgTokenizer = std::unique_ptr<LlgTokenizer, LlgTokenizerDeleter>;
+
+[[nodiscard]] UniqueLlgTokenizer make_minimal_llg_tokenizer() {
+    std::vector<uint32_t> lens;
+    std::vector<uint8_t> bytes;
+    lens.reserve(kFakeVocabSize);
+    for (int32_t i = 0; i < kFakeVocabSize; ++i) {
+        std::string piece;
+        if (i == 1) {
+            piece.push_back(static_cast<char>(0xFFU));
+            piece.append("<eos>");
+        } else if (i >= 32 && i <= 126) {
+            piece.push_back(static_cast<char>(i));
+        } else {
+            piece.push_back(static_cast<char>(0xFFU));
+            piece.append("<tok_" + std::to_string(i) + ">");
+        }
+        lens.push_back(static_cast<uint32_t>(piece.size()));
+        bytes.insert(bytes.end(), piece.begin(), piece.end());
+    }
+
+    LlgTokenizerInitV2 init{};
+    init.struct_size = sizeof(LlgTokenizerInitV2);
+    init.vocab_size = static_cast<uint32_t>(kFakeVocabSize);
+    init.tok_eos = 1U;
+    init.token_lens = lens.data();
+    init.token_bytes = bytes.data();
+    init.use_approximate_greedy_tokenize_fn = true;
+
+    std::array<char, 256> err{};
+    return UniqueLlgTokenizer(llg_new_tokenizer_v2(&init, err.data(), err.size()));
+}
+
+[[nodiscard]] LlgMatcher* make_json_matcher(const LlgTokenizer* tok) {
+    LlgConstraintInit init{};
+    llg_constraint_init_set_defaults(&init, tok);
+    init.log_stderr_level = 0U;
+    init.log_buffer_level = 0U;
+    return llg_new_matcher(&init, "json_object", "");
+}
+
+struct FakeFacadeCounters {
+    std::atomic<uint64_t> submits{0ULL};
+    std::atomic<uint64_t> steps{0ULL};
+    std::atomic<uint64_t> cancels{0ULL};
+    std::atomic<uint64_t> answer_nows{0ULL};
+    std::atomic<uint64_t> cache_clears{0ULL};
+    std::atomic<uint64_t> score_calls{0ULL};
+    std::atomic<uint64_t> last_cancelled_id{0ULL};
+    std::atomic<uint64_t> last_answer_now_id{0ULL};
+    std::atomic<bool> block_steps{false};
+    std::atomic<bool> in_score_forced{false};
+    std::atomic<bool> cache_clear_called_during_score{false};
+};
+
+class FakePipeAFacade final : public scheduler::PipeAEngineFacade {
+  public:
+    FakePipeAFacade(std::string model_id, std::shared_ptr<FakeFacadeCounters> counters)
+        : counters_(std::move(counters)) {
+        info_.model_id = std::move(model_id);
+        info_.vocab_size = kFakeVocabSize;
+        info_.hidden_size = 3840;
+        info_.num_layers = 48;
+        info_.max_context_tokens = 4096;
+        info_.uses_mxfp8_lm_head = true;
+        info_.vram_weights_bytes = 6ULL * 1024ULL * 1024ULL * 1024ULL;
+        info_.active_weight_bytes_per_token = 5ULL * 1024ULL * 1024ULL * 1024ULL;
+        info_.kv_bytes_per_token_per_seq = 8192ULL;
+        info_.swa_active_kv_bytes_per_seq = 1024ULL * 1024ULL;
+        dialect_.eos_token_ids = {1};
+    }
+
+    ~FakePipeAFacade() noexcept override = default;
+
+    warp_status_t submit(const scheduler::GenerationRequest& req) override {
+        counters_->submits.fetch_add(1ULL, std::memory_order_relaxed);
+        Slot s{};
+        s.request_id = req.request_id;
+        s.max_new_tokens = req.max_new_tokens;
+        s.top_logprobs = req.sampling.top_logprobs;
+        s.llg.reset(req.grammar_matcher);
+        slots_.push_back(std::move(s));
+        return WARP_OK;
+    }
+
+    warp_status_t step(const scheduler::StepCallback& on_event) override {
+        if (counters_->block_steps.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return WARP_OK;
+        }
+        if (slots_.empty()) {
+            return WARP_OK;
+        }
+        counters_->steps.fetch_add(1ULL, std::memory_order_relaxed);
+        ++decode_steps_;
+
+        for (auto it = slots_.begin(); it != slots_.end();) {
+            ++it->generated;
+            const bool done = (it->generated >= it->max_new_tokens);
+
+            scheduler::StepEvent ev{};
+            ev.request_id = it->request_id;
+            ev.token_id = static_cast<int32_t>(65 + (it->generated % 26));
+            ev.logprob = -0.1F * static_cast<float>(it->generated % 10);
+            ev.top_count = std::min<uint32_t>(it->top_logprobs, WARP_MAX_TOP_LOGPROBS);
+            for (uint32_t k = 0U; k < ev.top_count; ++k) {
+                ev.top_logprobs[k] = sampling::TopLogprobEntry{
+                    .token_id = static_cast<int32_t>((ev.token_id + static_cast<int32_t>(k)) %
+                                                     kFakeVocabSize),
+                    .logprob = ev.logprob - (0.05F * static_cast<float>(k)),
+                };
+            }
+            ev.phase =
+                it->answered ? sampling::ReasoningPhase::Answer : sampling::ReasoningPhase::Thought;
+            ev.is_finished = done;
+            ev.is_forced = false;
+            ev.status = WARP_OK;
+            ev.grammar_mutated = it->llg.has_matcher();
+            ev.finish_reason = done ? WARP_FINISH_LENGTH : WARP_FINISH_NONE;
+
+            if (on_event) {
+                on_event(ev);
+            }
+            if (done) {
+                it = slots_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return WARP_OK;
+    }
+
+    warp_status_t run_until_idle(const scheduler::StepCallback& on_event) override {
+        while (!slots_.empty()) {
+            if (const warp_status_t st = step(on_event); st != WARP_OK) {
+                return st;
+            }
+        }
+        return WARP_OK;
+    }
+
+    warp_status_t cancel(uint64_t request_id) override {
+        counters_->cancels.fetch_add(1ULL, std::memory_order_relaxed);
+        counters_->last_cancelled_id.store(request_id, std::memory_order_release);
+        for (auto it = slots_.begin(); it != slots_.end(); ++it) {
+            if (it->request_id == request_id) {
+                slots_.erase(it);
+                return WARP_OK;
+            }
+        }
+        return WARP_ERR_NOT_FOUND;
+    }
+
+    warp_status_t answer_now(uint64_t request_id) override {
+        counters_->answer_nows.fetch_add(1ULL, std::memory_order_relaxed);
+        counters_->last_answer_now_id.store(request_id, std::memory_order_release);
+        for (Slot& s : slots_) {
+            if (s.request_id == request_id) {
+                s.answered = true;
+                return WARP_OK;
+            }
+        }
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    warp_status_t clear_cache() override {
+        if (counters_->in_score_forced.load(std::memory_order_acquire)) {
+            counters_->cache_clear_called_during_score.store(true, std::memory_order_release);
+        }
+        counters_->cache_clears.fetch_add(1ULL, std::memory_order_relaxed);
+        return WARP_OK;
+    }
+
+    warp_status_t score_forced(const scheduler::ForcedScoreRequest&,
+                               scheduler::ForcedScoreResult&) override {
+        return WARP_ERR_UNSUPPORTED;
+    }
+
+    warp_status_t score_forced_chunks(const scheduler::ForcedScoreRequest& req,
+                                      const scheduler::ScoreChunkCallback& on_chunk) override {
+        counters_->score_calls.fetch_add(1ULL, std::memory_order_relaxed);
+        if (req.token_ids.size() < 2U) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        struct ScoreScope {
+            std::atomic<bool>& flag;
+            ~ScoreScope() noexcept { flag.store(false, std::memory_order_release); }
+        };
+        counters_->in_score_forced.store(true, std::memory_order_release);
+        const ScoreScope scope{counters_->in_score_forced};
+        const uint32_t prefix_hit = req.use_prefix_cache ? 16U : 0U;
+        const uint32_t total_targets =
+            static_cast<uint32_t>(req.token_ids.size() - 1U) > prefix_hit
+                ? static_cast<uint32_t>(req.token_ids.size() - 1U - prefix_hit)
+                : 1U;
+        constexpr uint32_t kChunkMax = 512U;
+        uint32_t offset = 0U;
+        while (offset < total_targets) {
+            const uint32_t count = std::min(kChunkMax, total_targets - offset);
+            std::vector<warp_score_entry_t> entries(count);
+            for (uint32_t i = 0U; i < count; ++i) {
+                entries[i] = warp_score_entry_t{
+                    .target_logprob = -0.25F - (0.001F * static_cast<float>(offset + i)),
+                    .argmax_id = static_cast<int32_t>((offset + i) % kFakeVocabSize),
+                };
+            }
+            const bool is_final = (offset + count >= total_targets);
+            if (const warp_status_t st = on_chunk(offset, entries, prefix_hit, is_final);
+                st != WARP_OK) {
+                return st;
+            }
+            offset += count;
+        }
+        return WARP_OK;
+    }
+
+    scheduler::EngineMetrics metrics() const override {
+        scheduler::EngineMetrics m{};
+        m.decode_steps = decode_steps_;
+        m.vram_weights_bytes = info_.vram_weights_bytes;
+        m.vram_kv_bytes = 2ULL * 1024ULL * 1024ULL;
+        return m;
+    }
+
+    const scheduler::EngineModelInfo& model_info() const override { return info_; }
+    const sampling::ReasoningDialect& dialect() const override { return dialect_; }
+
+  private:
+    struct Slot {
+        uint64_t request_id = 0ULL;
+        int32_t max_new_tokens = 0;
+        int32_t generated = 0;
+        uint32_t top_logprobs = 0U;
+        bool answered = false;
+        scheduler::LlgSlotController llg;
+    };
+
+    std::shared_ptr<FakeFacadeCounters> counters_;
+    scheduler::EngineModelInfo info_{};
+    sampling::ReasoningDialect dialect_{};
+    std::deque<Slot> slots_;
+    uint64_t decode_steps_ = 0ULL;
+};
+
+struct EngineDeleter {
+    void operator()(warp_engine_t* eng) const noexcept { (void)warp_engine_destroy(eng); }
+};
+using UniqueEngine = std::unique_ptr<warp_engine_t, EngineDeleter>;
+
+[[nodiscard]] UniqueEngine make_fake_engine(std::shared_ptr<FakeFacadeCounters>& out_counters,
+                                            uint32_t spsc_capacity = 64U,
+                                            uint32_t max_queue_depth = 32U,
+                                            OutputSlabPoolConfig* slab_override = nullptr) {
+    out_counters = std::make_shared<FakeFacadeCounters>();
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = spsc_capacity;
+    opts.staging_pool_bytes = 4ULL * 1024ULL * 1024ULL;
+
+    EngineTestHooks hooks{};
+    hooks.max_queue_depth = max_queue_depth;
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+    if (slab_override != nullptr) {
+        hooks.slab_config = *slab_override;
+        hooks.override_slab_config = true;
+    }
+    hooks.model_loader = [counters = out_counters](const warp_model_config_t& cfg,
+                                                   const scheduler::SchedulerConfig&,
+                                                   const warp_prober_result_t&) {
+        return ModelLoadOutcome{
+            .facade = std::make_unique<FakePipeAFacade>(cfg.model_id, counters),
+            .vram_kv_budget_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL,
+            .pinned_ram_bytes = 128ULL * 1024ULL * 1024ULL,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    EXPECT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    return UniqueEngine(raw);
+}
+
+[[nodiscard]] warp_model_config_t make_model_cfg(const char* id = "fake-gemma") {
+    warp_model_config_t cfg{};
+    cfg.struct_size = sizeof(cfg);
+    cfg.model_id = id;
+    cfg.model_path = "/tmp/fake.warp";
+    cfg.max_batch = 4U;
+    cfg.max_context_tokens = 4096U;
+    cfg.max_chunk_tokens = 512U;
+    cfg.eval_lm_head_micro_batch = 64U;
+    cfg.target_residency = WARP_RESIDENCY_VRAM_ACTIVE;
+    return cfg;
+}
+
+[[nodiscard]] std::vector<warp_event_t>
+drain_until_finished(warp_engine_t* eng, int efd, uint64_t expected_req_id, int timeout_ms = 2000) {
+    std::vector<warp_event_t> collected;
+    std::array<warp_event_t, 32> buf{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::memset(buf.data(), 0xA5, sizeof(buf));
+        uint32_t got = 0U;
+        EXPECT_EQ(warp_drain_events(eng, WARP_PIPELINE_A, buf.data(),
+                                    static_cast<uint32_t>(buf.size()), &got),
+                  WARP_OK);
+        if (got > 0U) {
+            for (uint32_t i = 0U; i < got; ++i) {
+                collected.push_back(buf[i]);
+                if (buf[i].request_id == expected_req_id &&
+                    (buf[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    return collected;
+                }
+            }
+            continue;
+        }
+        pollfd pfd{};
+        pfd.fd = efd;
+        pfd.events = POLLIN;
+        const int rc = ::poll(&pfd, 1U, 100);
+        if (rc > 0) {
+            uint64_t cnt = 0ULL;
+            while (::read(efd, &cnt, sizeof(cnt)) > 0) {
+            }
+        }
+    }
+    return collected;
+}
+
+TEST(C99EngineHostTest, FullLifecycleModelQueryResidencyCacheAndMetrics) {
+    std::shared_ptr<FakeFacadeCounters> counters;
+    UniqueEngine eng = make_fake_engine(counters);
+    ASSERT_NE(eng, nullptr);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+    ASSERT_GE(efd, 0);
+    EXPECT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_B, &efd), WARP_ERR_UNSUPPORTED);
+
+    // Initially 0 models loaded.
+    uint32_t count = 99U;
+    ASSERT_EQ(warp_models_query(eng.get(), nullptr, 0U, &count), WARP_OK);
+    EXPECT_EQ(count, 0U);
+
+    // Load model.
+    const warp_model_config_t cfg = make_model_cfg("model-a");
+    warp_model_load_result_t load_res{};
+    load_res.struct_size = sizeof(load_res);
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, &load_res), WARP_OK);
+    EXPECT_EQ(load_res.residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(load_res.feasible, 1U);
+    EXPECT_GT(load_res.vram_weights_bytes, 0ULL);
+
+    // Reloading while loaded -> WARP_ERR_UNSUPPORTED (Phase 13).
+    EXPECT_EQ(warp_model_load(eng.get(), &cfg, &load_res), WARP_ERR_UNSUPPORTED);
+
+    // Query loaded model metadata.
+    warp_model_info_t info{};
+    info.struct_size = sizeof(info);
+    ASSERT_EQ(warp_models_query(eng.get(), &info, 1U, &count), WARP_OK);
+    ASSERT_EQ(count, 1U);
+    EXPECT_STREQ(info.model_id, "model-a");
+    EXPECT_EQ(info.vocab_size, static_cast<uint32_t>(kFakeVocabSize));
+    EXPECT_EQ(info.uses_mxfp8_lm_head, 1U);
+    EXPECT_EQ(info.in_flight_requests, 0U);
+
+    // Cache clear: unknown model -> NOT_FOUND, matching & NULL -> OK.
+    EXPECT_EQ(warp_cache_clear(eng.get(), "missing"), WARP_ERR_NOT_FOUND);
+    EXPECT_EQ(warp_cache_clear(eng.get(), "model-a"), WARP_OK);
+    EXPECT_EQ(warp_cache_clear(eng.get(), nullptr), WARP_OK);
+    EXPECT_EQ(counters->cache_clears.load(), 2ULL);
+
+    // Submit generation with top_logprobs = 4, answer_now, drain all events, release slabs.
+    const std::array<int32_t, 4> prompt = {10, 20, 30, 40};
+    warp_request_t req{};
+    req.struct_size = sizeof(req);
+    req.task_kind = WARP_TASK_GENERATE;
+    req.request_id = 42ULL;
+    req.model_id = "model-a";
+    req.prompt_tokens = prompt.data();
+    req.prompt_token_count = static_cast<uint32_t>(prompt.size());
+    req.max_new_tokens = 12U;
+    req.top_logprobs = 4U;
+    req.top_p = 1.0F;
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+    ASSERT_EQ(warp_answer_now(eng.get(), 42ULL), WARP_OK);
+
+    const std::vector<warp_event_t> events = drain_until_finished(eng.get(), efd, 42ULL);
+    ASSERT_EQ(events.size(), 12U);
+    for (size_t i = 0U; i < events.size(); ++i) {
+        EXPECT_EQ(events[i].request_id, 42ULL);
+        EXPECT_EQ(events[i].step_index, static_cast<uint32_t>(i));
+        EXPECT_EQ(events[i].event_kind, static_cast<uint8_t>(WARP_EVENT_TOKEN));
+        EXPECT_EQ(events[i].output_slab_kind, static_cast<uint8_t>(WARP_SLAB_TOP_LOGPROBS));
+        EXPECT_EQ(events[i].top_logprobs_count, 4U);
+        ASSERT_NE(events[i].output_slab_data, nullptr);
+        ASSERT_EQ(warp_output_release(eng.get(), events[i].output_slab_handle), WARP_OK);
+        // Double release must deterministically return WARP_ERR_INVALID_HANDLE.
+        EXPECT_EQ(warp_output_release(eng.get(), events[i].output_slab_handle),
+                  WARP_ERR_INVALID_HANDLE);
+    }
+    EXPECT_NE(events.back().flags & WARP_EVENT_FLAG_FINISHED, 0U);
+
+    // Metrics reflect 0 live slabs/leases and non-zero decode steps.
+    warp_engine_metrics_t metrics{};
+    metrics.struct_size = sizeof(metrics);
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+    EXPECT_EQ(metrics.decode_steps, 12ULL);
+    EXPECT_EQ(metrics.output_slabs_live, 0ULL);
+    EXPECT_EQ(metrics.staging_leases_live, 0ULL);
+
+    // Residency transitions: RAM_PARKED unsupported, VRAM_ACTIVE idempotent, UNLOADED succeeds.
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "missing", WARP_RESIDENCY_UNLOADED),
+              WARP_ERR_NOT_FOUND);
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "model-a", WARP_RESIDENCY_RAM_PARKED),
+              WARP_ERR_UNSUPPORTED);
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "model-a", WARP_RESIDENCY_VRAM_ACTIVE), WARP_OK);
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "model-a", WARP_RESIDENCY_UNLOADED), WARP_OK);
+
+    ASSERT_EQ(warp_models_query(eng.get(), nullptr, 0U, &count), WARP_OK);
+    EXPECT_EQ(count, 0U);
+}
+
+TEST(C99EngineHostTest, SubmitOwnershipRetentionOnErrorAndGenerationalHandles) {
+    std::shared_ptr<FakeFacadeCounters> counters;
+    UniqueEngine eng = make_fake_engine(counters, /*spsc_capacity=*/64U, /*max_queue_depth=*/2U);
+    ASSERT_NE(eng, nullptr);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    const warp_model_config_t cfg = make_model_cfg("model-own");
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
+
+    const UniqueLlgTokenizer tok = make_minimal_llg_tokenizer();
+    ASSERT_NE(tok, nullptr);
+
+    // 1. Generational double-release and stale ABA checks on staging pool via C-ABI.
+    warp_staging_lease_t lease1{};
+    lease1.struct_size = sizeof(lease1);
+    ASSERT_EQ(warp_staging_acquire(eng.get(), 256ULL, &lease1), WARP_OK);
+    EXPECT_NE(lease1.handle, 0ULL);
+    EXPECT_NE(lease1.data, nullptr);
+    ASSERT_EQ(warp_staging_release(eng.get(), lease1.handle), WARP_OK);
+    EXPECT_EQ(warp_staging_release(eng.get(), lease1.handle), WARP_ERR_INVALID_HANDLE);
+
+    warp_staging_lease_t lease2{};
+    lease2.struct_size = sizeof(lease2);
+    ASSERT_EQ(warp_staging_acquire(eng.get(), 256ULL, &lease2), WARP_OK);
+    EXPECT_NE(lease2.handle, lease1.handle);
+    // Stale ABA handle from lease1 must fail without disturbing lease2.
+    EXPECT_EQ(warp_staging_release(eng.get(), lease1.handle), WARP_ERR_INVALID_HANDLE);
+    EXPECT_EQ(warp_staging_release(eng.get(), 0ULL), WARP_ERR_INVALID_HANDLE);
+    EXPECT_EQ(warp_output_release(eng.get(), 0ULL), WARP_ERR_INVALID_HANDLE);
+    EXPECT_EQ(warp_output_release(eng.get(), encode_handle(1U, 7U, 0U)), WARP_ERR_INVALID_HANDLE);
+
+    // 2. Failed warp_submit MUST NOT consume staging lease or free grammar_matcher.
+    LlgMatcher* retained_matcher = make_json_matcher(tok.get());
+    ASSERT_NE(retained_matcher, nullptr);
+
+    const std::array<int32_t, 2> bad_prompt = {10, kFakeVocabSize + 5};
+    warp_request_t bad_req{};
+    bad_req.struct_size = sizeof(bad_req);
+    bad_req.task_kind = WARP_TASK_GENERATE;
+    bad_req.request_id = 100ULL;
+    bad_req.model_id = "model-own";
+    bad_req.prompt_tokens = bad_prompt.data();
+    bad_req.prompt_token_count = static_cast<uint32_t>(bad_prompt.size());
+    bad_req.max_new_tokens = 4U;
+    bad_req.top_p = 1.0F;
+    bad_req.staging_lease_handle = lease2.handle;
+    bad_req.grammar_matcher = retained_matcher;
+
+    EXPECT_EQ(warp_submit(eng.get(), &bad_req), WARP_ERR_INVALID_ARG);
+    // Unknown model_id also retains ownership.
+    const std::array<int32_t, 2> good_prompt = {10, 20};
+    bad_req.prompt_tokens = good_prompt.data();
+    bad_req.model_id = "wrong-model";
+    EXPECT_EQ(warp_submit(eng.get(), &bad_req), WARP_ERR_NOT_FOUND);
+
+    // Caller still owns both lease2 and retained_matcher -> can release both cleanly!
+    EXPECT_EQ(warp_staging_release(eng.get(), lease2.handle), WARP_OK);
+    llg_free_matcher(retained_matcher);
+
+    // 3. Successful warp_submit transfers ownership of both lease and grammar_matcher to engine.
+    warp_staging_lease_t lease3{};
+    lease3.struct_size = sizeof(lease3);
+    ASSERT_EQ(warp_staging_acquire(eng.get(), 512ULL, &lease3), WARP_OK);
+    LlgMatcher* transferred_matcher = make_json_matcher(tok.get());
+    ASSERT_NE(transferred_matcher, nullptr);
+
+    counters->block_steps.store(true, std::memory_order_release);
+
+    warp_request_t ok_req{};
+    ok_req.struct_size = sizeof(ok_req);
+    ok_req.task_kind = WARP_TASK_GENERATE;
+    ok_req.request_id = 101ULL;
+    ok_req.model_id = "model-own";
+    ok_req.prompt_tokens = good_prompt.data();
+    ok_req.prompt_token_count = static_cast<uint32_t>(good_prompt.size());
+    ok_req.max_new_tokens = 3U;
+    ok_req.top_p = 1.0F;
+    ok_req.staging_lease_handle = lease3.handle;
+    ok_req.grammar_matcher = transferred_matcher;
+    ASSERT_EQ(warp_submit(eng.get(), &ok_req), WARP_OK);
+
+    // Host MUST NOT release an in-flight lease now owned by the engine!
+    EXPECT_EQ(warp_staging_release(eng.get(), lease3.handle), WARP_ERR_INVALID_HANDLE);
+
+    // Unload while request in flight -> WARP_ERR_BUSY.
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "model-own", WARP_RESIDENCY_UNLOADED),
+              WARP_ERR_BUSY);
+
+    // Fill queue cap (max_queue_depth = 2): 2nd succeeds, 3rd returns WARP_REFUSED_CAPACITY
+    // without consuming its lease/matcher!
+    warp_request_t req2 = ok_req;
+    req2.request_id = 102ULL;
+    req2.staging_lease_handle = 0ULL;
+    req2.grammar_matcher = nullptr;
+    ASSERT_EQ(warp_submit(eng.get(), &req2), WARP_OK);
+
+    warp_staging_lease_t lease4{};
+    lease4.struct_size = sizeof(lease4);
+    ASSERT_EQ(warp_staging_acquire(eng.get(), 128ULL, &lease4), WARP_OK);
+    LlgMatcher* cap_matcher = make_json_matcher(tok.get());
+    warp_request_t req3 = ok_req;
+    req3.request_id = 103ULL;
+    req3.staging_lease_handle = lease4.handle;
+    req3.grammar_matcher = cap_matcher;
+    EXPECT_EQ(warp_submit(eng.get(), &req3), WARP_REFUSED_CAPACITY);
+    // Caller retained lease4 and cap_matcher!
+    EXPECT_EQ(warp_staging_release(eng.get(), lease4.handle), WARP_OK);
+    llg_free_matcher(cap_matcher);
+
+    // Unblock worker and drain completions -> lease3 and transferred_matcher freed cleanly.
+    counters->block_steps.store(false, std::memory_order_release);
+    (void)drain_until_finished(eng.get(), efd, 102ULL);
+
+    // Wait briefly for both requests to complete if 101 finished before/after 102.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    warp_engine_metrics_t m{};
+    m.struct_size = sizeof(m);
+    while (std::chrono::steady_clock::now() < deadline) {
+        ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+        if (m.staging_leases_live == 0ULL) {
+            break;
+        }
+        std::array<warp_event_t, 16> tmp{};
+        uint32_t got = 0U;
+        (void)warp_drain_events(eng.get(), WARP_PIPELINE_A, tmp.data(), 16U, &got);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_EQ(m.staging_leases_live, 0ULL);
+}
+
+TEST(C99EngineHostTest, BackpressureCancelAndDestroyNeverDeadlockAndDropZeroEvents) {
+    std::shared_ptr<FakeFacadeCounters> counters;
+    OutputSlabPoolConfig small_slabs{
+        .class0_slots = 32U,
+        .class1_slots = 4U,
+        .class2_slots = 4U,
+    };
+    UniqueEngine eng =
+        make_fake_engine(counters, /*spsc_capacity=*/16U, /*max_queue_depth=*/16U, &small_slabs);
+    ASSERT_NE(eng, nullptr);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    const warp_model_config_t cfg = make_model_cfg("bp-model");
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
+
+    // 1. Submit long request with staging lease + top_logprobs, deliberately DO NOT drain events
+    //    so SPSC ring saturates and worker enters backpressure!
+    warp_staging_lease_t lease{};
+    lease.struct_size = sizeof(lease);
+    ASSERT_EQ(warp_staging_acquire(eng.get(), 256ULL, &lease), WARP_OK);
+
+    const std::array<int32_t, 2> prompt = {5, 6};
+    warp_request_t req{};
+    req.struct_size = sizeof(req);
+    req.task_kind = WARP_TASK_GENERATE;
+    req.request_id = 777ULL;
+    req.model_id = "bp-model";
+    req.prompt_tokens = prompt.data();
+    req.prompt_token_count = static_cast<uint32_t>(prompt.size());
+    req.max_new_tokens = 200U;
+    req.top_logprobs = 2U;
+    req.top_p = 1.0F;
+    req.staging_lease_handle = lease.handle;
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+
+    // Wait until backpressure stall counter increments (ring saturated!).
+    warp_engine_metrics_t metrics{};
+    metrics.struct_size = sizeof(metrics);
+    const auto stall_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < stall_deadline) {
+        ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+        if (metrics.spsc_backpressure_stalls > 0ULL) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_GT(metrics.spsc_backpressure_stalls, 0ULL);
+
+    // Call warp_cancel while SPSC ring is backpressured -> must execute on worker immediately!
+    ASSERT_EQ(warp_cancel(eng.get(), 777ULL), WARP_OK);
+    const auto cancel_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < cancel_deadline) {
+        if (counters->last_cancelled_id.load(std::memory_order_acquire) == 777ULL) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(counters->last_cancelled_id.load(std::memory_order_acquire), 777ULL);
+
+    // Now drain all buffered events and verify monotonic step_index (0 drops) + terminal cancel!
+    const std::vector<warp_event_t> drained = drain_until_finished(eng.get(), efd, 777ULL);
+    ASSERT_FALSE(drained.empty());
+    bool saw_cancel = false;
+    uint32_t expected_step = 0U;
+    for (const warp_event_t& ev : drained) {
+        if (ev.output_slab_handle != 0ULL) {
+            EXPECT_EQ(warp_output_release(eng.get(), ev.output_slab_handle), WARP_OK);
+        }
+        if (ev.event_kind == static_cast<uint8_t>(WARP_EVENT_TOKEN)) {
+            EXPECT_EQ(ev.step_index, expected_step);
+            ++expected_step;
+        } else if (ev.event_kind == static_cast<uint8_t>(WARP_EVENT_COMPLETE)) {
+            EXPECT_EQ(ev.status, static_cast<uint32_t>(WARP_ERR_CANCELLED));
+            EXPECT_EQ(ev.finish_reason, static_cast<uint8_t>(WARP_FINISH_CANCELLED));
+            EXPECT_NE(ev.flags & WARP_EVENT_FLAG_FINISHED, 0U);
+            saw_cancel = true;
+        }
+    }
+    EXPECT_TRUE(saw_cancel);
+
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+    EXPECT_EQ(metrics.output_slabs_live, 0ULL);
+    EXPECT_EQ(metrics.staging_leases_live, 0ULL);
+
+    // 2. Saturate ring again and call warp_engine_destroy WITHOUT draining -> must not deadlock!
+    warp_staging_lease_t lease2{};
+    lease2.struct_size = sizeof(lease2);
+    ASSERT_EQ(warp_staging_acquire(eng.get(), 256ULL, &lease2), WARP_OK);
+    req.request_id = 778ULL;
+    req.staging_lease_handle = lease2.handle;
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+
+    const uint64_t stalls_before = metrics.spsc_backpressure_stalls;
+    const auto stall2_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < stall2_deadline) {
+        ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+        if (metrics.spsc_backpressure_stalls > stalls_before) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_GT(metrics.spsc_backpressure_stalls, stalls_before);
+
+    // Destroy immediately while ring is full and consumer never drains again.
+    eng.reset();
+}
+
+TEST(C99EngineHostTest, ScoreForcedChunkStreamingOver4KiBSlabs) {
+    std::shared_ptr<FakeFacadeCounters> counters;
+    OutputSlabPoolConfig small_slabs{
+        .class0_slots = 8U,
+        .class1_slots = 4U,
+        .class2_slots = 2U, // Only 2x 4KiB slabs -> forces slab backpressure & recycling!
+    };
+    UniqueEngine eng =
+        make_fake_engine(counters, /*spsc_capacity=*/16U, /*max_queue_depth=*/16U, &small_slabs);
+    ASSERT_NE(eng, nullptr);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    const warp_model_config_t cfg = make_model_cfg("score-model");
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
+
+    // 1200 tokens with prefix_hit = 16 -> 1183 targets -> 3 chunks (512, 512, 159) across 2 slabs.
+    std::vector<int32_t> tokens(1200U);
+    for (size_t i = 0U; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<int32_t>(i % kFakeVocabSize);
+    }
+
+    warp_request_t req{};
+    req.struct_size = sizeof(req);
+    req.task_kind = WARP_TASK_SCORE_FORCED;
+    req.request_id = 900ULL;
+    req.model_id = "score-model";
+    req.prompt_tokens = tokens.data();
+    req.prompt_token_count = static_cast<uint32_t>(tokens.size());
+    req.flags = WARP_REQ_FLAG_USE_PREFIX_CACHE;
+    req.score_chunk_size = 512U;
+    req.score_lm_head_micro_batch = 64U;
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+
+    std::vector<warp_score_entry_t> all_entries;
+    uint32_t chunks_seen = 0U;
+    bool finished = false;
+    std::array<warp_event_t, 8> buf{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+
+    while (!finished && std::chrono::steady_clock::now() < deadline) {
+        uint32_t got = 0U;
+        ASSERT_EQ(warp_drain_events(eng.get(), WARP_PIPELINE_A, buf.data(),
+                                    static_cast<uint32_t>(buf.size()), &got),
+                  WARP_OK);
+        if (got == 0U) {
+            pollfd pfd{};
+            pfd.fd = efd;
+            pfd.events = POLLIN;
+            if (::poll(&pfd, 1U, 100) > 0) {
+                uint64_t cnt = 0ULL;
+                while (::read(efd, &cnt, sizeof(cnt)) > 0) {
+                }
+            }
+            continue;
+        }
+        for (uint32_t i = 0U; i < got; ++i) {
+            const warp_event_t& ev = buf[i];
+            EXPECT_EQ(ev.request_id, 900ULL);
+            EXPECT_EQ(ev.event_kind, static_cast<uint8_t>(WARP_EVENT_SCORE_CHUNK));
+            EXPECT_EQ(ev.output_slab_kind, static_cast<uint8_t>(WARP_SLAB_SCORE_CHUNK));
+            EXPECT_EQ(ev.aux_u32, 16U);
+            EXPECT_EQ(ev.step_index, static_cast<uint32_t>(all_entries.size()));
+            EXPECT_EQ(ev.output_slab_bytes,
+                      static_cast<uint32_t>(ev.top_logprobs_count) * sizeof(warp_score_entry_t));
+            ASSERT_NE(ev.output_slab_data, nullptr);
+
+            const auto* entries = static_cast<const warp_score_entry_t*>(ev.output_slab_data);
+            for (uint16_t k = 0U; k < ev.top_logprobs_count; ++k) {
+                all_entries.push_back(entries[k]);
+            }
+            ASSERT_EQ(warp_output_release(eng.get(), ev.output_slab_handle), WARP_OK);
+            ++chunks_seen;
+            if ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                EXPECT_EQ(ev.finish_reason, static_cast<uint8_t>(WARP_FINISH_STOP));
+                finished = true;
+            }
+        }
+    }
+
+    EXPECT_TRUE(finished);
+    EXPECT_EQ(chunks_seen, 3U);
+    ASSERT_EQ(all_entries.size(), 1183U);
+    EXPECT_FLOAT_EQ(all_entries.front().target_logprob, -0.25F);
+    EXPECT_EQ(all_entries.front().argmax_id, 0);
+    EXPECT_EQ(all_entries.back().argmax_id, static_cast<int32_t>(1182 % kFakeVocabSize));
+
+    warp_engine_metrics_t metrics{};
+    metrics.struct_size = sizeof(metrics);
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+    EXPECT_EQ(metrics.output_slabs_live, 0ULL);
+}
+
+TEST(C99EngineHostTest, FfiGuardCatchesSyntheticBadAllocAndExceptionsWithoutTerminate) {
+    // Direct ffi_guard checks.
+    EXPECT_EQ(ffi_guard([]() -> warp_status_t { throw std::bad_alloc(); }), WARP_ERR_OUT_OF_MEMORY);
+    EXPECT_STREQ(last_error_message(), "out of memory");
+
+    EXPECT_EQ(ffi_guard([]() -> warp_status_t { throw std::runtime_error("synthetic boom"); }),
+              WARP_ERR_INTERNAL);
+    EXPECT_STREQ(last_error_message(), "synthetic boom");
+
+    EXPECT_EQ(ffi_guard([]() -> warp_status_t { throw 42; }), WARP_ERR_INTERNAL);
+
+    // End-to-end through real extern "C" warp_model_load throwing std::bad_alloc.
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 32U;
+    opts.staging_pool_bytes = 1024ULL * 1024ULL;
+
+    EngineTestHooks hooks{};
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 16ULL * 1024ULL * 1024ULL;
+    hooks.model_loader = [](const warp_model_config_t&, const scheduler::SchedulerConfig&,
+                            const warp_prober_result_t&) -> ModelLoadOutcome {
+        throw std::bad_alloc();
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    const warp_model_config_t cfg = make_model_cfg("oom-model");
+    EXPECT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_ERR_OUT_OF_MEMORY);
+}
+
+TEST(C99EngineHostTest, DekkerEventFdCoalescesWritesAcrossStreamingBurst) {
+    std::shared_ptr<FakeFacadeCounters> counters;
+    UniqueEngine eng = make_fake_engine(counters, /*spsc_capacity=*/256U, /*max_queue_depth=*/16U);
+    ASSERT_NE(eng, nullptr);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    const warp_model_config_t cfg = make_model_cfg("dekker-model");
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
+
+    // Phase 1: submit a 128-token burst while consumer is disarmed (never armed yet) -> Dekker
+    // issues 0 write(efd) syscalls while pushing all 128 tokens into the 256-slot ring!
+    constexpr uint32_t kBurstTokens = 128U;
+    const std::array<int32_t, 2> prompt = {11, 12};
+    warp_request_t req{};
+    req.struct_size = sizeof(req);
+    req.task_kind = WARP_TASK_GENERATE;
+    req.request_id = 554ULL;
+    req.model_id = "dekker-model";
+    req.prompt_tokens = prompt.data();
+    req.prompt_token_count = static_cast<uint32_t>(prompt.size());
+    req.max_new_tokens = kBurstTokens;
+    req.top_p = 1.0F;
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+
+    const auto burst_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    warp_engine_metrics_t metrics{};
+    metrics.struct_size = sizeof(metrics);
+    while (std::chrono::steady_clock::now() < burst_deadline) {
+        ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+        if (metrics.decode_steps >= kBurstTokens) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(metrics.decode_steps, kBurstTokens);
+    EXPECT_EQ(metrics.eventfd_writes_total, 0ULL);
+
+    const std::vector<warp_event_t> burst_events = drain_until_finished(eng.get(), efd, 554ULL);
+    ASSERT_EQ(burst_events.size(), kBurstTokens);
+    for (uint32_t i = 0U; i < kBurstTokens; ++i) {
+        EXPECT_EQ(burst_events[i].step_index, i);
+    }
+
+    // Phase 2: 2000-token streaming loop with poll(efd) + warp_drain_events -> 0 lost wakeups.
+    constexpr uint32_t kTokens = 2000U;
+    req.request_id = 555ULL;
+    req.max_new_tokens = kTokens;
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+
+    const std::vector<warp_event_t> events = drain_until_finished(eng.get(), efd, 555ULL, 5000);
+    ASSERT_EQ(events.size(), kTokens);
+    for (uint32_t i = 0U; i < kTokens; ++i) {
+        EXPECT_EQ(events[i].request_id, 555ULL);
+        EXPECT_EQ(events[i].step_index, i);
+    }
+    EXPECT_NE(events.back().flags & WARP_EVENT_FLAG_FINISHED, 0U);
+
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+    // Even across interactive polling, total writes must remain strictly below total events.
+    EXPECT_LT(metrics.eventfd_writes_total, kBurstTokens + kTokens);
+}
+
+TEST(C99EngineHostTest, ScoreForcedCacheClearCancelZeroAndQueuedAnswerNow) {
+    std::shared_ptr<FakeFacadeCounters> counters;
+    OutputSlabPoolConfig tiny_score_slabs{
+        .class0_slots = 8U,
+        .class1_slots = 4U,
+        .class2_slots = 1U, // Single 4 KiB slab forces backpressure after chunk 0!
+    };
+    UniqueEngine eng = make_fake_engine(counters, /*spsc_capacity=*/16U, /*max_queue_depth=*/16U,
+                                        &tiny_score_slabs);
+    ASSERT_NE(eng, nullptr);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    const warp_model_config_t cfg = make_model_cfg("score-ctrl-model");
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
+
+    std::vector<int32_t> tokens(1200U);
+    for (size_t i = 0U; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<int32_t>(i % kFakeVocabSize);
+    }
+
+    // Reject score_chunk_size / score_lm_head_micro_batch > INT32_MAX or > max_logits_rows
+    // before touching staging lease ownership.
+    warp_staging_lease_t lease{};
+    lease.struct_size = sizeof(lease);
+    ASSERT_EQ(warp_staging_acquire(eng.get(), 256ULL, &lease), WARP_OK);
+
+    warp_request_t invalid_score{};
+    invalid_score.struct_size = sizeof(invalid_score);
+    invalid_score.task_kind = WARP_TASK_SCORE_FORCED;
+    invalid_score.request_id = 10ULL;
+    invalid_score.model_id = "score-ctrl-model";
+    invalid_score.prompt_tokens = tokens.data();
+    invalid_score.prompt_token_count = static_cast<uint32_t>(tokens.size());
+    invalid_score.staging_lease_handle = lease.handle;
+    invalid_score.score_chunk_size = 0x80000000U;
+    EXPECT_EQ(warp_submit(eng.get(), &invalid_score), WARP_ERR_INVALID_ARG);
+    invalid_score.score_chunk_size = 512U;
+    invalid_score.score_lm_head_micro_batch = 0x80000000U;
+    EXPECT_EQ(warp_submit(eng.get(), &invalid_score), WARP_ERR_INVALID_ARG);
+    invalid_score.score_lm_head_micro_batch = 65U; // > max_logits_rows (64)
+    EXPECT_EQ(warp_submit(eng.get(), &invalid_score), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
+
+    // 1. Mid-backpressure warp_cache_clear + queued generation + warp_answer_now behind score.
+    warp_request_t score_req{};
+    score_req.struct_size = sizeof(score_req);
+    score_req.task_kind = WARP_TASK_SCORE_FORCED;
+    score_req.request_id = 50ULL;
+    score_req.model_id = "score-ctrl-model";
+    score_req.prompt_tokens = tokens.data();
+    score_req.prompt_token_count = static_cast<uint32_t>(tokens.size());
+    score_req.score_chunk_size = 512U;
+    score_req.score_lm_head_micro_batch = 64U;
+    ASSERT_EQ(warp_submit(eng.get(), &score_req), WARP_OK);
+
+    // Wait until worker stalls on chunk 1 due to single 4 KiB slab exhaustion.
+    warp_engine_metrics_t metrics{};
+    metrics.struct_size = sizeof(metrics);
+    const auto stall_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < stall_deadline) {
+        ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+        if (metrics.spsc_backpressure_stalls > 0ULL) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_GT(metrics.spsc_backpressure_stalls, 0ULL);
+
+    // Queue a generation request behind SCORE_FORCED and immediately send answer_now for it!
+    const std::array<int32_t, 2> gen_prompt = {10, 20};
+    warp_request_t gen_req{};
+    gen_req.struct_size = sizeof(gen_req);
+    gen_req.task_kind = WARP_TASK_GENERATE;
+    gen_req.request_id = 51ULL;
+    gen_req.model_id = "score-ctrl-model";
+    gen_req.prompt_tokens = gen_prompt.data();
+    gen_req.prompt_token_count = static_cast<uint32_t>(gen_prompt.size());
+    gen_req.max_new_tokens = 4U;
+    gen_req.top_p = 1.0F;
+    ASSERT_EQ(warp_submit(eng.get(), &gen_req), WARP_OK);
+    ASSERT_EQ(warp_answer_now(eng.get(), 51ULL), WARP_OK);
+    ASSERT_EQ(warp_answer_now(eng.get(), 999999ULL), WARP_OK);
+
+    // Issue warp_cache_clear concurrently while worker is backpressured inside SCORE_FORCED.
+    std::atomic<warp_status_t> clear_status{WARP_ERR_INTERNAL};
+    std::atomic<bool> clear_done{false};
+    std::thread clear_thread([&] {
+        clear_status.store(warp_cache_clear(eng.get(), "score-ctrl-model"),
+                           std::memory_order_release);
+        clear_done.store(true, std::memory_order_release);
+    });
+
+    // Drain all events for score request 50 and generation request 51 while releasing slabs.
+    bool score_done = false;
+    bool gen_done = false;
+    std::vector<warp_event_t> gen_events;
+    std::array<warp_event_t, 8> buf{};
+    const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while ((!score_done || !gen_done) && std::chrono::steady_clock::now() < drain_deadline) {
+        uint32_t got = 0U;
+        ASSERT_EQ(warp_drain_events(eng.get(), WARP_PIPELINE_A, buf.data(),
+                                    static_cast<uint32_t>(buf.size()), &got),
+                  WARP_OK);
+        if (got == 0U) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        for (uint32_t i = 0U; i < got; ++i) {
+            if (buf[i].output_slab_handle != 0ULL) {
+                ASSERT_EQ(warp_output_release(eng.get(), buf[i].output_slab_handle), WARP_OK);
+            }
+            if (buf[i].request_id == 50ULL && (buf[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                score_done = true;
+            } else if (buf[i].request_id == 51ULL) {
+                gen_events.push_back(buf[i]);
+                if ((buf[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    gen_done = true;
+                }
+            }
+        }
+    }
+    clear_thread.join();
+
+    EXPECT_TRUE(score_done);
+    EXPECT_TRUE(gen_done);
+    EXPECT_TRUE(clear_done.load(std::memory_order_acquire));
+    EXPECT_EQ(clear_status.load(std::memory_order_acquire), WARP_OK);
+    EXPECT_FALSE(counters->cache_clear_called_during_score.load(std::memory_order_acquire));
+    EXPECT_EQ(counters->cache_clears.load(std::memory_order_acquire), 1ULL);
+
+    ASSERT_EQ(gen_events.size(), 4U);
+    for (const warp_event_t& ev : gen_events) {
+        EXPECT_EQ(ev.reasoning_phase, static_cast<uint8_t>(WARP_PHASE_ANSWER));
+    }
+
+    // 2. warp_cancel(eng, 0ULL) must cancel an active SCORE_FORCED with request_id == 0ULL.
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+    const uint64_t stalls_before = metrics.spsc_backpressure_stalls;
+    score_req.request_id = 0ULL;
+    ASSERT_EQ(warp_submit(eng.get(), &score_req), WARP_OK);
+
+    // Wait until chunk 0 has acquired the sole 4 KiB slab AND chunk 1 has stalled inside on_chunk.
+    const auto stall0_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < stall0_deadline) {
+        ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+        if (metrics.output_slabs_live == 1ULL && metrics.spsc_backpressure_stalls > stalls_before) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(metrics.output_slabs_live, 1ULL);
+    ASSERT_GT(metrics.spsc_backpressure_stalls, stalls_before);
+
+    ASSERT_EQ(warp_cancel(eng.get(), 0ULL), WARP_OK);
+
+    const std::vector<warp_event_t> cancel0_events = drain_until_finished(eng.get(), efd, 0ULL);
+    ASSERT_FALSE(cancel0_events.empty());
+    uint32_t score_chunks = 0U;
+    for (const warp_event_t& ev : cancel0_events) {
+        EXPECT_EQ(ev.request_id, 0ULL);
+        if (ev.output_slab_handle != 0ULL) {
+            EXPECT_EQ(warp_output_release(eng.get(), ev.output_slab_handle), WARP_OK);
+        }
+        if (ev.event_kind == static_cast<uint8_t>(WARP_EVENT_SCORE_CHUNK)) {
+            ++score_chunks;
+        }
+    }
+    EXPECT_EQ(score_chunks, 1U);
+    EXPECT_EQ(cancel0_events.back().event_kind, static_cast<uint8_t>(WARP_EVENT_COMPLETE));
+    EXPECT_EQ(cancel0_events.back().status, static_cast<uint32_t>(WARP_ERR_CANCELLED));
+    EXPECT_EQ(cancel0_events.back().finish_reason, static_cast<uint8_t>(WARP_FINISH_CANCELLED));
+    EXPECT_NE(cancel0_events.back().flags & WARP_EVENT_FLAG_FINISHED, 0U);
+
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+    EXPECT_EQ(metrics.output_slabs_live, 0ULL);
+}
+
+TEST(C99EngineHostTest, MidBurstFfEosMaxNewTokensAndTerminalCompleteMapping) {
+    class FfBurstFacade final : public scheduler::PipeAEngineFacade {
+      public:
+        FfBurstFacade() {
+            info_.model_id = "ff-burst-model";
+            info_.vocab_size = kFakeVocabSize;
+            info_.hidden_size = 256;
+            info_.num_layers = 4;
+            info_.max_context_tokens = 128;
+            dialect_.eos_token_ids = {1};
+        }
+
+        warp_status_t submit(const scheduler::GenerationRequest& req) override {
+            Pending p{};
+            p.request_id = req.request_id;
+            p.max_new_tokens = req.max_new_tokens;
+            p.burst = req.prompt_tokens;
+            if (req.request_id == 300ULL) {
+                p.emit_empty_terminal = true;
+            } else {
+                const warp_status_t st = p.sampler.init(info_.vocab_size, req.sampling, dialect_,
+                                                        req.reasoning, req.max_new_tokens, {});
+                if (st != WARP_OK) {
+                    return st;
+                }
+            }
+            queue_.push_back(std::move(p));
+            return WARP_OK;
+        }
+
+        warp_status_t step(const scheduler::StepCallback& on_event) override {
+            if (queue_.empty()) {
+                return WARP_OK;
+            }
+            Pending cur = std::move(queue_.front());
+            queue_.pop_front();
+
+            std::vector<scheduler::StepEvent> events;
+            if (cur.emit_empty_terminal) {
+                scheduler::StepEvent fin{};
+                fin.request_id = cur.request_id;
+                fin.token_id = -1;
+                fin.is_finished = true;
+                fin.status = WARP_OK;
+                fin.finish_reason = WARP_FINISH_LENGTH;
+                events.push_back(fin);
+            } else {
+                uint64_t step_idx = 0ULL;
+                const bool ff_finished = scheduler::consume_ff_burst_tokens(
+                    cur.request_id, cur.burst, cur.sampler, step_idx, events);
+                if (!ff_finished) {
+                    // Would only run if ff_tokens did NOT terminate early.
+                    sampling::SamplingTokenResult tail{};
+                    tail.sampled_id = 90;
+                    tail.sampled_logprob = -0.1F;
+                    scheduler::StepEvent tev =
+                        cur.sampler.consume_gpu_result(cur.request_id, tail, false);
+                    tev.is_finished = true;
+                    tev.finish_reason = WARP_FINISH_LENGTH;
+                    events.push_back(tev);
+                }
+            }
+            for (const scheduler::StepEvent& ev : events) {
+                on_event(ev);
+            }
+            return WARP_OK;
+        }
+
+        warp_status_t run_until_idle(const scheduler::StepCallback& on_event) override {
+            while (!queue_.empty()) {
+                if (const warp_status_t st = step(on_event); st != WARP_OK) {
+                    return st;
+                }
+            }
+            return WARP_OK;
+        }
+        warp_status_t cancel(uint64_t) override { return WARP_OK; }
+        warp_status_t answer_now(uint64_t) override { return WARP_OK; }
+        warp_status_t clear_cache() override { return WARP_OK; }
+        warp_status_t score_forced(const scheduler::ForcedScoreRequest&,
+                                   scheduler::ForcedScoreResult&) override {
+            return WARP_ERR_UNSUPPORTED;
+        }
+        scheduler::EngineMetrics metrics() const override { return {}; }
+        const scheduler::EngineModelInfo& model_info() const override { return info_; }
+        const sampling::ReasoningDialect& dialect() const override { return dialect_; }
+
+      private:
+        struct Pending {
+            uint64_t request_id = 0ULL;
+            int32_t max_new_tokens = 0;
+            std::vector<int32_t> burst;
+            sampling::PhaseSamplerHost sampler;
+            bool emit_empty_terminal = false;
+        };
+
+        scheduler::EngineModelInfo info_{};
+        sampling::ReasoningDialect dialect_{};
+        std::deque<Pending> queue_;
+    };
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 1024ULL * 1024ULL;
+
+    EngineTestHooks hooks{};
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 16ULL * 1024ULL * 1024ULL;
+    hooks.model_loader = [](const warp_model_config_t&, const scheduler::SchedulerConfig&,
+                            const warp_prober_result_t&) {
+        ModelLoadOutcome outcome{};
+        outcome.facade = std::make_unique<FfBurstFacade>();
+        outcome.status = WARP_OK;
+        return outcome;
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    const warp_model_config_t cfg = make_model_cfg("ff-burst-model");
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
+
+    // 1. Mid-burst EOS (token 1 at index 2 of 5): stops immediately, strictly 1 FINISHED event.
+    const std::array<int32_t, 5> eos_burst = {65, 66, 1, 67, 68};
+    warp_request_t req{};
+    req.struct_size = sizeof(req);
+    req.task_kind = WARP_TASK_GENERATE;
+    req.request_id = 100ULL;
+    req.model_id = "ff-burst-model";
+    req.prompt_tokens = eos_burst.data();
+    req.prompt_token_count = static_cast<uint32_t>(eos_burst.size());
+    req.max_new_tokens = 10U;
+    req.top_p = 1.0F;
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+
+    const std::vector<warp_event_t> eos_evs = drain_until_finished(eng.get(), efd, 100ULL);
+    ASSERT_EQ(eos_evs.size(), 3U);
+    EXPECT_EQ(eos_evs[0].token_id, 65);
+    EXPECT_EQ(eos_evs[0].flags & WARP_EVENT_FLAG_FINISHED, 0U);
+    EXPECT_EQ(eos_evs[1].token_id, 66);
+    EXPECT_EQ(eos_evs[1].flags & WARP_EVENT_FLAG_FINISHED, 0U);
+    EXPECT_EQ(eos_evs[2].token_id, 1);
+    EXPECT_NE(eos_evs[2].flags & WARP_EVENT_FLAG_FINISHED, 0U);
+    EXPECT_EQ(eos_evs[2].finish_reason, static_cast<uint8_t>(WARP_FINISH_STOP));
+
+    // 2. Mid-burst max_new_tokens (3 of 5): stops immediately, strictly 1 FINISHED event.
+    const std::array<int32_t, 5> len_burst = {70, 71, 72, 73, 74};
+    req.request_id = 200ULL;
+    req.prompt_tokens = len_burst.data();
+    req.prompt_token_count = static_cast<uint32_t>(len_burst.size());
+    req.max_new_tokens = 3U;
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+
+    const std::vector<warp_event_t> len_evs = drain_until_finished(eng.get(), efd, 200ULL);
+    ASSERT_EQ(len_evs.size(), 3U);
+    EXPECT_EQ(len_evs[0].token_id, 70);
+    EXPECT_EQ(len_evs[0].flags & WARP_EVENT_FLAG_FINISHED, 0U);
+    EXPECT_EQ(len_evs[1].token_id, 71);
+    EXPECT_EQ(len_evs[1].flags & WARP_EVENT_FLAG_FINISHED, 0U);
+    EXPECT_EQ(len_evs[2].token_id, 72);
+    EXPECT_NE(len_evs[2].flags & WARP_EVENT_FLAG_FINISHED, 0U);
+    EXPECT_EQ(len_evs[2].finish_reason, static_cast<uint8_t>(WARP_FINISH_LENGTH));
+
+    // 3. Terminal StepEvent with status == WARP_OK && token_id < 0 maps to WARP_EVENT_COMPLETE.
+    req.request_id = 300ULL;
+    req.max_new_tokens = 1U;
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+
+    const std::vector<warp_event_t> term_evs = drain_until_finished(eng.get(), efd, 300ULL);
+    ASSERT_EQ(term_evs.size(), 1U);
+    EXPECT_EQ(term_evs[0].event_kind, static_cast<uint8_t>(WARP_EVENT_COMPLETE));
+    EXPECT_EQ(term_evs[0].token_id, -1);
+    EXPECT_EQ(term_evs[0].status, static_cast<uint32_t>(WARP_OK));
+    EXPECT_EQ(term_evs[0].finish_reason, static_cast<uint8_t>(WARP_FINISH_LENGTH));
+    EXPECT_NE(term_evs[0].flags & WARP_EVENT_FLAG_FINISHED, 0U);
+}
+
+} // namespace
+} // namespace warp::core

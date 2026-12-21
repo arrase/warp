@@ -41,9 +41,23 @@ jobs:
         if: matrix.language == 'c-cpp'
         uses: $/.github/actions/setup-cuda-deps
 
-      - name: Configure CMake before CodeQL tracing
+      - name: Cache Cargo registry and git dependencies
         if: matrix.language == 'c-cpp'
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-llg-${{ hashFiles('cmake/Llguidance.cmake') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-llg-
+
+      - name: Configure CMake and build llguidance before CodeQL tracing
+        if: matrix.language == 'c-cpp'
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target warp_llguidance_c_build
 
       - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:

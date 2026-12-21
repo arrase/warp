@@ -119,6 +119,17 @@ jobs:
       - name: Setup C++ and CUDA 13.1 dependencies
         uses: $/.github/actions/setup-cuda-deps
 
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-llg-${{ hashFiles('cmake/Llguidance.cmake') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-llg-
+
       - name: Configure and build (Release)
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -218,6 +229,17 @@ jobs:
 
       - name: Setup C++ and CUDA 13.1 dependencies
         uses: $/.github/actions/setup-cuda-deps
+
+      - name: Cache Cargo registry and git dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-llg-${{ hashFiles('cmake/Llguidance.cmake') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-llg-
 
       - name: Build with coverage and run CPU tests
         run: |

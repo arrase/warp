@@ -205,16 +205,27 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
     out->vocab_ = std::move(*vocab_res.value);
     out->config_ = std::move(*cfg_res.value);
 
-    // Probe real hardware & derive TierBudget + roofline INT4 crossover.
-    warp_prober_options_t probe_opts{};
-    probe_opts.struct_size = sizeof(warp_prober_options_t);
-    probe_opts.device_index = options.device_index;
-    probe_opts.flags = WARP_PROBER_FLAG_NONE;
-    out->prober_result_.struct_size = sizeof(warp_prober_result_t);
-    if (const warp_status_t st = warp_prober_run(&probe_opts, &out->prober_result_);
-        st != WARP_OK) {
-        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-            std::format("warp_prober_run failed (status={})", static_cast<int>(st)));
+    if (options.preprobed_result != nullptr) {
+        if (options.preprobed_result->struct_size != sizeof(warp_prober_result_t) ||
+            options.preprobed_result->device_index != options.device_index ||
+            options.preprobed_result->sm_count == 0U ||
+            options.preprobed_result->vram_total_bytes == 0ULL) {
+            return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
+                "Gemma4_12bOptions::preprobed_result is invalid or mismatches device_index");
+        }
+        out->prober_result_ = *options.preprobed_result;
+    } else {
+        // Probe real hardware & derive TierBudget + roofline INT4 crossover.
+        warp_prober_options_t probe_opts{};
+        probe_opts.struct_size = sizeof(warp_prober_options_t);
+        probe_opts.device_index = options.device_index;
+        probe_opts.flags = WARP_PROBER_FLAG_NONE;
+        out->prober_result_.struct_size = sizeof(warp_prober_result_t);
+        if (const warp_status_t st = warp_prober_run(&probe_opts, &out->prober_result_);
+            st != WARP_OK) {
+            return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
+                std::format("warp_prober_run failed (status={})", static_cast<int>(st)));
+        }
     }
 
     const TierBudgetOutcome tb_out = compute_tier_budget(TierBudgetInput{

@@ -18,6 +18,30 @@ extern "C" {
 #define WARP_PROBER_PCI_BUS_ID_SIZE 32U
 #define WARP_PROBER_VERSION_BUF_SIZE 64U
 
+#define WARP_MODEL_ID_MAX_LEN 128U
+#define WARP_MAX_TOP_LOGPROBS 20U
+#define WARP_EVENT_SIZE_BYTES 64U
+
+#define WARP_ENGINE_FLAG_NONE 0U
+
+#define WARP_MODEL_FLAG_NONE 0U
+#define WARP_MODEL_FLAG_DRY_RUN (1U << 0U)
+#define WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE (1U << 1U)
+#define WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS (1U << 2U)
+#define WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD (1U << 3U)
+
+#define WARP_REQ_FLAG_NONE 0U
+#define WARP_REQ_FLAG_ENABLE_THINKING (1U << 0U)
+#define WARP_REQ_FLAG_PROMPT_OPENS_THOUGHT (1U << 1U)
+#define WARP_REQ_FLAG_GRAMMAR_AFTER_THOUGHT (1U << 2U)
+#define WARP_REQ_FLAG_USE_PREFIX_CACHE (1U << 3U)
+#define WARP_REQ_FLAG_GRAMMAR_LAZY_TOOL_TRIGGER (1U << 4U)
+
+#define WARP_EVENT_FLAG_NONE 0U
+#define WARP_EVENT_FLAG_FINISHED (1U << 0U)
+#define WARP_EVENT_FLAG_FORCED (1U << 1U)
+#define WARP_EVENT_FLAG_GRAMMAR_MUTATED (1U << 2U)
+
 typedef enum warp_status_t {
     WARP_OK = 0,
     WARP_ERR_INVALID_ARG = 1,
@@ -26,7 +50,15 @@ typedef enum warp_status_t {
     WARP_ERR_UNSUPPORTED_GPU = 4,
     WARP_ERR_OUT_OF_MEMORY = 5,
     WARP_REFUSED_CAPACITY = 6,
-    WARP_ERR_INTERNAL = 7
+    WARP_ERR_INTERNAL = 7,
+    WARP_ERR_NOT_FOUND = 8,
+    WARP_ERR_UNSUPPORTED = 9,
+    WARP_ERR_CANCELLED = 10,
+    WARP_ERR_GRAMMAR = 11,
+    WARP_ERR_BUSY = 12,
+    WARP_ERR_IO = 13,
+    WARP_ERR_FORMAT = 14,
+    WARP_ERR_INVALID_HANDLE = 15
 } warp_status_t;
 
 typedef enum warp_gpu_tier_t {
@@ -48,6 +80,68 @@ typedef enum warp_cpu_isa_t {
     WARP_CPU_ISA_AVX2 = 1,
     WARP_CPU_ISA_AVX2_VNNI = 2
 } warp_cpu_isa_t;
+
+typedef enum warp_pipeline_t { WARP_PIPELINE_A = 0, WARP_PIPELINE_B = 1 } warp_pipeline_t;
+
+typedef enum warp_residency_t {
+    WARP_RESIDENCY_UNLOADED = 0,
+    WARP_RESIDENCY_VRAM_ACTIVE = 1,
+    WARP_RESIDENCY_RAM_PARKED = 2
+} warp_residency_t;
+
+typedef enum warp_task_kind_t {
+    WARP_TASK_GENERATE = 0,
+    WARP_TASK_SCORE_FORCED = 1
+} warp_task_kind_t;
+
+typedef enum warp_priority_t {
+    WARP_PRIORITY_P0_ULTRA = 0,
+    WARP_PRIORITY_P0_SYSTEM1 = 1,
+    WARP_PRIORITY_P1 = 2,
+    WARP_PRIORITY_P2 = 3
+} warp_priority_t;
+
+typedef enum warp_reasoning_effort_t {
+    WARP_REASONING_EFFORT_NONE = 0,
+    WARP_REASONING_EFFORT_LOW = 1,
+    WARP_REASONING_EFFORT_MEDIUM = 2,
+    WARP_REASONING_EFFORT_HIGH = 3
+} warp_reasoning_effort_t;
+
+typedef enum warp_reasoning_phase_t {
+    WARP_PHASE_IDLE = 0,
+    WARP_PHASE_THOUGHT = 1,
+    WARP_PHASE_WAITING_UTF8 = 2,
+    WARP_PHASE_SOFT_STOP = 3,
+    WARP_PHASE_FORCING = 4,
+    WARP_PHASE_ANSWER = 5
+} warp_reasoning_phase_t;
+
+typedef enum warp_event_kind_t {
+    WARP_EVENT_TOKEN = 0,
+    WARP_EVENT_SCORE_CHUNK = 1,
+    WARP_EVENT_COMPLETE = 2,
+    WARP_EVENT_ERROR = 3
+} warp_event_kind_t;
+
+typedef enum warp_finish_reason_t {
+    WARP_FINISH_NONE = 0,
+    WARP_FINISH_STOP = 1,
+    WARP_FINISH_LENGTH = 2,
+    WARP_FINISH_CANCELLED = 3,
+    WARP_FINISH_GRAMMAR_STOP = 4,
+    WARP_FINISH_ERROR = 5
+} warp_finish_reason_t;
+
+typedef enum warp_slab_kind_t {
+    WARP_SLAB_NONE = 0,
+    WARP_SLAB_TOP_LOGPROBS = 1,
+    WARP_SLAB_SCORE_CHUNK = 2,
+    WARP_SLAB_CLASSIFY = 3,
+    WARP_SLAB_EMBED = 4
+} warp_slab_kind_t;
+
+typedef struct warp_engine_t warp_engine_t;
 
 typedef struct warp_prober_options_t {
     uint32_t struct_size;
@@ -137,8 +231,208 @@ typedef struct warp_prober_result_t {
     uint32_t worker_cpu_ids[WARP_PROBER_MAX_WORKERS];
 } warp_prober_result_t;
 
+typedef struct warp_engine_options_t {
+    uint32_t struct_size;
+    int32_t device_index;
+    uint32_t flags;
+    uint32_t spsc_ring_capacity;
+    uint64_t staging_pool_bytes;
+    uint64_t desktop_reserve_bytes;
+    const warp_prober_result_t* preprobed_result;
+    uint32_t reserved0;
+    uint32_t reserved1;
+} warp_engine_options_t;
+
+typedef struct warp_model_config_t {
+    uint32_t struct_size;
+    uint32_t flags;
+    const char* model_id;
+    const char* model_path;
+    uint32_t max_batch;
+    uint32_t max_context_tokens;
+    uint32_t max_chunk_tokens;
+    uint32_t eval_lm_head_micro_batch;
+    uint32_t target_residency; /* warp_residency_t; 0 defaults to WARP_RESIDENCY_VRAM_ACTIVE */
+    uint32_t reserved;
+} warp_model_config_t;
+
+typedef struct warp_model_load_result_t {
+    uint32_t struct_size;
+    uint32_t residency;
+    uint64_t vram_weights_bytes;
+    uint64_t vram_kv_budget_bytes;
+    uint64_t pinned_ram_bytes;
+    uint32_t max_context_tokens;
+    uint32_t max_batch;
+    uint32_t feasible;
+    uint32_t reserved;
+} warp_model_load_result_t;
+
+typedef struct warp_model_info_t {
+    uint32_t struct_size;
+    uint32_t residency;
+    char model_id[WARP_MODEL_ID_MAX_LEN];
+    uint32_t vocab_size;
+    uint32_t hidden_size;
+    uint32_t num_layers;
+    uint32_t max_context_tokens;
+    uint32_t max_batch;
+    uint32_t max_chunk_tokens;
+    uint32_t uses_mxfp8_lm_head;
+    uint32_t in_flight_requests;
+    uint64_t vram_weights_bytes;
+    uint64_t vram_kv_bytes;
+    uint64_t pinned_ram_bytes;
+    uint64_t active_weight_bytes_per_token;
+    uint64_t kv_bytes_per_token_per_seq;
+    uint64_t swa_active_kv_bytes_per_seq;
+} warp_model_info_t;
+
+typedef struct warp_staging_lease_t {
+    uint32_t struct_size;
+    uint32_t reserved;
+    uint64_t handle;
+    void* data;
+    uint64_t capacity_bytes;
+} warp_staging_lease_t;
+
+typedef struct warp_logit_bias_t {
+    int32_t token_id;
+    float bias;
+} warp_logit_bias_t;
+
+typedef struct warp_top_logprob_t {
+    int32_t token_id;
+    float logprob;
+} warp_top_logprob_t;
+
+typedef struct warp_score_entry_t {
+    float target_logprob;
+    int32_t argmax_id;
+} warp_score_entry_t;
+
+typedef struct warp_request_t {
+    uint32_t struct_size;
+    uint32_t task_kind;
+    uint64_t request_id;
+    const char* model_id;
+    const int32_t* prompt_tokens;
+    const warp_logit_bias_t* logit_biases;
+    void* grammar_matcher;
+    uint64_t staging_lease_handle;
+    uint64_t seed;
+    uint32_t prompt_token_count;
+    uint32_t logit_bias_count;
+    uint32_t max_new_tokens;
+    uint32_t priority;
+    uint32_t flags;
+    uint32_t top_logprobs;
+    float temperature;
+    int32_t top_k;
+    float top_p;
+    float min_p;
+    uint32_t reasoning_effort;
+    int32_t reasoning_budget_tokens;
+    int32_t answer_room;
+    int32_t soft_stop_tokens;
+    int32_t thinking_loop_tokens;
+    uint32_t score_chunk_size;
+    uint32_t score_lm_head_micro_batch;
+    uint32_t reserved;
+} warp_request_t;
+
+typedef struct __attribute__((aligned(64))) warp_event_t {
+    uint64_t request_id;
+    uint64_t output_slab_handle;
+    const void* output_slab_data;
+    uint64_t timestamp_ns;
+    int32_t token_id;
+    float logprob;
+    uint32_t step_index;
+    uint32_t output_slab_bytes;
+    uint32_t status;
+    uint32_t aux_u32;
+    uint16_t flags;
+    uint16_t top_logprobs_count;
+    uint8_t event_kind;
+    uint8_t output_slab_kind;
+    uint8_t reasoning_phase;
+    uint8_t finish_reason;
+} warp_event_t;
+
+typedef struct warp_engine_metrics_t {
+    uint32_t struct_size;
+    uint32_t reserved;
+    uint64_t decode_steps;
+    uint64_t graph_launches;
+    uint64_t eager_decode_launches;
+    uint64_t captured_graph_count;
+    uint64_t prefix_cache_hits;
+    uint64_t prefix_cache_hit_tokens;
+    uint64_t prefix_cache_misses;
+    uint64_t kv_swa_live_blocks;
+    uint64_t kv_global_live_blocks;
+    uint64_t vram_weights_bytes;
+    uint64_t vram_kv_bytes;
+    uint64_t pinned_ram_current_bytes;
+    uint64_t pinned_ram_peak_bytes;
+    uint64_t staging_leases_live;
+    uint64_t output_slabs_live;
+    uint64_t spsc_occupancy;
+    uint64_t spsc_backpressure_stalls;
+    uint64_t eventfd_writes_total;
+    uint64_t llg_validate_count;
+    uint64_t llg_validate_p50_ns;
+    uint64_t llg_mask_count;
+    uint64_t llg_reject_count;
+    uint64_t llg_ff_tokens_total;
+} warp_engine_metrics_t;
+
 warp_status_t warp_prober_run(const warp_prober_options_t* opts,
                               warp_prober_result_t* out) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_engine_create(const warp_engine_options_t* opts,
+                                 warp_engine_t** out_engine) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_engine_destroy(warp_engine_t* engine) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_engine_event_fd(warp_engine_t* engine, warp_pipeline_t pipeline,
+                                   int* out_fd) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_model_load(warp_engine_t* engine, const warp_model_config_t* cfg,
+                              warp_model_load_result_t* out_result) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_model_set_residency(warp_engine_t* engine, const char* model_id,
+                                       warp_residency_t target_residency) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_models_query(warp_engine_t* engine, warp_model_info_t* out_models,
+                                uint32_t capacity, uint32_t* out_count) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_staging_acquire(warp_engine_t* engine, uint64_t size_bytes,
+                                   warp_staging_lease_t* out_lease) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_staging_release(warp_engine_t* engine,
+                                   uint64_t lease_handle) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_submit(warp_engine_t* engine, const warp_request_t* req) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_drain_events(warp_engine_t* engine, warp_pipeline_t pipeline,
+                                warp_event_t* out_events, uint32_t capacity,
+                                uint32_t* out_count) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_output_release(warp_engine_t* engine,
+                                  uint64_t slab_handle) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_cancel(warp_engine_t* engine, uint64_t request_id) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_answer_now(warp_engine_t* engine, uint64_t request_id) WARP_INTERNAL_NOEXCEPT;
+
+const char* warp_status_message(warp_status_t status) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_engine_metrics(warp_engine_t* engine,
+                                  warp_engine_metrics_t* out_metrics) WARP_INTERNAL_NOEXCEPT;
+
+warp_status_t warp_cache_clear(warp_engine_t* engine, const char* model_id) WARP_INTERNAL_NOEXCEPT;
 
 #undef WARP_INTERNAL_NOEXCEPT
 

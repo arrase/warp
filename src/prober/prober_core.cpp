@@ -484,6 +484,22 @@ std::string_view warp_status_name(warp_status_t status) noexcept {
         return "WARP_REFUSED_CAPACITY";
     case WARP_ERR_INTERNAL:
         return "WARP_ERR_INTERNAL";
+    case WARP_ERR_NOT_FOUND:
+        return "WARP_ERR_NOT_FOUND";
+    case WARP_ERR_UNSUPPORTED:
+        return "WARP_ERR_UNSUPPORTED";
+    case WARP_ERR_CANCELLED:
+        return "WARP_ERR_CANCELLED";
+    case WARP_ERR_GRAMMAR:
+        return "WARP_ERR_GRAMMAR";
+    case WARP_ERR_BUSY:
+        return "WARP_ERR_BUSY";
+    case WARP_ERR_IO:
+        return "WARP_ERR_IO";
+    case WARP_ERR_FORMAT:
+        return "WARP_ERR_FORMAT";
+    case WARP_ERR_INVALID_HANDLE:
+        return "WARP_ERR_INVALID_HANDLE";
     }
     return "WARP_ERR_UNKNOWN";
 }

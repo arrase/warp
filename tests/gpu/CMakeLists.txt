@@ -152,7 +152,7 @@ warp_add_gpu_test(
 warp_add_gpu_test(
   NAME test_warp_eval_gpu
   SOURCES test_warp_eval_gpu.cu
-  LIBS warp_eval_core warp_model_gemma4_12b warp_golden
+  LIBS warp_eval_core warp_core warp_model_gemma4_12b warp_golden
   DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 
@@ -163,6 +163,46 @@ warp_add_gpu_test(
   DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 set_tests_properties(test_bench_l2_gpu PROPERTIES RUN_SERIAL TRUE)
+
+add_executable(test_c99_abi_gpu
+  test_c99_abi_gpu.c
+)
+set_target_properties(test_c99_abi_gpu PROPERTIES
+  C_STANDARD 99
+  C_STANDARD_REQUIRED ON
+  C_EXTENSIONS OFF
+  LINKER_LANGUAGE CXX
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+target_compile_options(test_c99_abi_gpu PRIVATE
+  -march=x86-64
+  -Wall
+  -Wextra
+  -Werror
+  -Wpedantic
+)
+target_compile_definitions(test_c99_abi_gpu PRIVATE
+  WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+target_link_libraries(test_c99_abi_gpu PRIVATE
+  warp_core
+  CUDA::cudart_static
+)
+add_test(NAME test_c99_abi_gpu COMMAND test_c99_abi_gpu)
+set_tests_properties(test_c99_abi_gpu PROPERTIES
+  LABELS "gpu"
+  RESOURCE_LOCK "gpu"
+  RUN_SERIAL TRUE
+)
+
+warp_add_gpu_test(
+  NAME test_llguidance_gpu
+  SOURCES test_llguidance_gpu.cu
+  LIBS warp_core warp_format warp_golden warp_llguidance_headers nlohmann_json::nlohmann_json
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_llguidance_gpu PROPERTIES RUN_SERIAL TRUE)
 
 add_executable(vmm_prot_read_fault
   vmm_prot_read_fault.cu

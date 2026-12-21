@@ -43,7 +43,7 @@ TEST(BenchL2GpuTest, RejectsInvalidOptionsAndMissingWarpFile) {
     EXPECT_THROW((void)run_l2_bench(missing_file), BenchError);
 }
 
-TEST(BenchL2GpuTest, SmokeRunsGemma4_12bPp512AndTg128B1AndEmitsValidV1Json) {
+TEST(BenchL2GpuTest, SmokeRunsCAbiPp512Tg128B1AndConstrainedLlgCases) {
     const std::filesystem::path warp_path = mxfp8_warp_path();
     ASSERT_TRUE(std::filesystem::exists(warp_path)) << "missing " << warp_path;
 
@@ -55,7 +55,7 @@ TEST(BenchL2GpuTest, SmokeRunsGemma4_12bPp512AndTg128B1AndEmitsValidV1Json) {
     opts.device_index = 0;
     opts.warmup = 1;
     opts.iters = kMinL2Iters;
-    opts.case_filter = "pp512,tg128_b1";
+    opts.case_filter = "pp512,tg128_b1,tg128_b1_llg_json,tg128_b1_llg_tools";
 
     const BenchResult result = run_l2_bench(opts);
 
@@ -70,19 +70,19 @@ TEST(BenchL2GpuTest, SmokeRunsGemma4_12bPp512AndTg128B1AndEmitsValidV1Json) {
     ASSERT_TRUE(result.model_sha256.has_value());
     EXPECT_EQ(result.model_sha256->size(), 64U);
 
-    ASSERT_EQ(result.cases.size(), 4U);
+    ASSERT_EQ(result.cases.size(), 10U);
     std::unordered_map<std::string_view, const BenchCase*> by_id;
     for (const BenchCase& bench_case : result.cases) {
         EXPECT_EQ(bench_case.level, "L2");
         EXPECT_EQ(bench_case.suite, "engine");
         EXPECT_TRUE(std::isfinite(bench_case.stats.p50));
-        EXPECT_GT(bench_case.stats.p50, 0.0);
-        EXPECT_GT(bench_case.stats.p95, 0.0);
-        EXPECT_GT(bench_case.stats.p99, 0.0);
-        EXPECT_GT(bench_case.stats.min, 0.0);
-        EXPECT_GE(bench_case.stats.iqr, 0.0);
-        EXPECT_GT(bench_case.vram_peak_mib, 0.0);
-        EXPECT_GT(bench_case.rss_peak_mib, 0.0);
+        EXPECT_GT(bench_case.stats.p50, 0.0) << bench_case.id;
+        EXPECT_GT(bench_case.stats.p95, 0.0) << bench_case.id;
+        EXPECT_GT(bench_case.stats.p99, 0.0) << bench_case.id;
+        EXPECT_GT(bench_case.stats.min, 0.0) << bench_case.id;
+        EXPECT_GE(bench_case.stats.iqr, 0.0) << bench_case.id;
+        EXPECT_GT(bench_case.vram_peak_mib, 0.0) << bench_case.id;
+        EXPECT_GT(bench_case.rss_peak_mib, 0.0) << bench_case.id;
         by_id.emplace(bench_case.id, &bench_case);
     }
 
@@ -90,6 +90,12 @@ TEST(BenchL2GpuTest, SmokeRunsGemma4_12bPp512AndTg128B1AndEmitsValidV1Json) {
     ASSERT_TRUE(by_id.contains("l2_pp512_ttft_ms"));
     ASSERT_TRUE(by_id.contains("l2_tg128_b1_tok_s"));
     ASSERT_TRUE(by_id.contains("l2_tg128_b1_itl_ms"));
+    ASSERT_TRUE(by_id.contains("l2_tg128_b1_llg_json_tok_s"));
+    ASSERT_TRUE(by_id.contains("l2_tg128_b1_llg_json_itl_ms"));
+    ASSERT_TRUE(by_id.contains("l2_tg128_b1_llg_json_cpu_us"));
+    ASSERT_TRUE(by_id.contains("l2_tg128_b1_llg_tools_tok_s"));
+    ASSERT_TRUE(by_id.contains("l2_tg128_b1_llg_tools_itl_ms"));
+    ASSERT_TRUE(by_id.contains("l2_tg128_b1_llg_tools_cpu_us"));
 
     EXPECT_EQ(by_id.at("l2_pp512_tok_s")->metric, "prefill_throughput");
     EXPECT_EQ(by_id.at("l2_pp512_tok_s")->unit, "tok/s");
@@ -111,6 +117,28 @@ TEST(BenchL2GpuTest, SmokeRunsGemma4_12bPp512AndTg128B1AndEmitsValidV1Json) {
     EXPECT_EQ(by_id.at("l2_tg128_b1_itl_ms")->unit, "ms");
     EXPECT_EQ(by_id.at("l2_tg128_b1_itl_ms")->direction, "lower_is_better");
 
+    for (const std::string_view prefix :
+         {std::string_view("l2_tg128_b1_llg_json"), std::string_view("l2_tg128_b1_llg_tools")}) {
+        const std::string tok_id = std::string(prefix) + "_tok_s";
+        const std::string itl_id = std::string(prefix) + "_itl_ms";
+        const std::string cpu_id = std::string(prefix) + "_cpu_us";
+
+        EXPECT_EQ(by_id.at(tok_id)->metric, "decode_throughput");
+        EXPECT_EQ(by_id.at(tok_id)->unit, "tok/s");
+        EXPECT_EQ(by_id.at(tok_id)->direction, "higher_is_better");
+        ASSERT_TRUE(by_id.at(tok_id)->mbu_pct.has_value());
+        EXPECT_GT(*by_id.at(tok_id)->mbu_pct, 0.0);
+        EXPECT_LE(*by_id.at(tok_id)->mbu_pct, 100.0);
+
+        EXPECT_EQ(by_id.at(itl_id)->metric, "itl");
+        EXPECT_EQ(by_id.at(itl_id)->unit, "ms");
+        EXPECT_EQ(by_id.at(itl_id)->direction, "lower_is_better");
+
+        EXPECT_EQ(by_id.at(cpu_id)->metric, "llg_cpu_overhead");
+        EXPECT_EQ(by_id.at(cpu_id)->unit, "us/tok");
+        EXPECT_EQ(by_id.at(cpu_id)->direction, "lower_is_better");
+    }
+
     const std::string json_text = to_json(result);
     const nlohmann::json parsed = nlohmann::json::parse(json_text);
     EXPECT_TRUE(parsed.is_object());
@@ -118,7 +146,7 @@ TEST(BenchL2GpuTest, SmokeRunsGemma4_12bPp512AndTg128B1AndEmitsValidV1Json) {
     EXPECT_EQ(parsed.at("model_id").get<std::string>(), "gemma4:12b-it-qat");
     EXPECT_TRUE(parsed.at("prober_roofline").is_object());
     ASSERT_TRUE(parsed.at("cases").is_array());
-    EXPECT_EQ(parsed.at("cases").size(), 4U);
+    EXPECT_EQ(parsed.at("cases").size(), 10U);
 }
 
 } // namespace
