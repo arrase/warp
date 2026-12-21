@@ -250,6 +250,8 @@ constexpr auto kL2ValidCases = std::to_array<std::string_view>({
     "tg512_b1",
     "tg512_b2",
     "tg512_b4",
+    "tg128_b1_llg_json",
+    "tg128_b1_llg_tools",
 });
 
 constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
@@ -747,7 +749,8 @@ Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv) {
         if (it == kL2ValidCases.end()) {
             return Result<std::vector<std::string>>::failure(std::format(
                 "unsupported --cases entry '{}' (expected subset of: pp512, pp4096, pp32768, "
-                "pp4096_cached, tg128_b1, tg128_b2, tg128_b4, tg512_b1, tg512_b2, tg512_b4)",
+                "pp4096_cached, tg128_b1, tg128_b2, tg128_b4, tg512_b1, tg512_b2, tg512_b4, "
+                "tg128_b1_llg_json, tg128_b1_llg_tools)",
                 token));
         }
         seen[static_cast<size_t>(it - kL2ValidCases.begin())] = true;
@@ -804,7 +807,7 @@ std::string_view bench_cli_usage() noexcept {
            "  --threads <T>           I/O worker threads for L1 io suite (default: 0 = auto)\n"
            "  --tied-bf16-lm-head     Force tied BF16 lm_head in L2 (disables MXFP8 lm_head)\n"
            "  --cases <csv>           L2 workload subset filter (pp512,pp4096,pp32768,"
-           "pp4096_cached,tg128_b{1,2,4},tg512_b{1,2,4})\n"
+           "pp4096_cached,tg128_b{1,2,4},tg512_b{1,2,4},tg128_b1_llg_json,tg128_b1_llg_tools)\n"
            "  --output <path>         Write JSON output to file instead of stdout\n"
            "  --warmup <N>            Warmup iterations (default: 10 for l1, 2 for l2; minimum: "
            "1)\n"

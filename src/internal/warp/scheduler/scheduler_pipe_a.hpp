@@ -98,6 +98,7 @@ class SchedulerPipeA final : public PipeAEngineFacade {
         bool mask_error = false;
         bool resampled = false;
         bool bypassed_idle_thought = false;
+        uint64_t llg_cpu_ns = 0ULL;
         sampling::ReasoningPhase pre_phase = sampling::ReasoningPhase::Answer;
     };
 
@@ -133,6 +134,7 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     void commit_sampled_slot(SampledSlotMeta& meta, const sampling::SamplingTokenResult& gpu_res,
                              int kv_len_after, std::vector<StepEvent>& out_events,
                              bool& out_finished, std::vector<PendingFfEnqueue>& out_ff_enqueues);
+    void record_llg_cpu_latency(uint64_t latency_ns) noexcept;
     void record_validate_latency(uint64_t latency_ns) noexcept;
 
     [[nodiscard]] warp_status_t capture_decode_graph(int bucket_rows);

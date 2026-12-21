@@ -3,22 +3,27 @@
 #include "warp/warp_vocab.hpp"
 
 #include <gtest/gtest.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -139,7 +144,422 @@ void write_synthetic_golden_package(const std::filesystem::path& dir,
     m_out << manifest;
 }
 
-class FakePipeAEngine final : public PipeAEngineFacade {
+struct FakeScoreOutput {
+    std::vector<float> target_logprobs;
+    std::vector<int32_t> argmax_ids;
+    uint32_t prefix_hit_tokens = 0U;
+    size_t chunk_split = 512U;
+};
+
+class FakeCApiEngine {
+  public:
+    FakeCApiEngine() {
+        efd_ = ::eventfd(0U, EFD_NONBLOCK | EFD_CLOEXEC);
+        EXPECT_GE(efd_, 0);
+        model_info.struct_size = sizeof(warp_model_info_t);
+        model_info.residency = WARP_RESIDENCY_VRAM_ACTIVE;
+        std::strncpy(model_info.model_id, "synthetic-test-model", WARP_MODEL_ID_MAX_LEN - 1U);
+        model_info.vocab_size = 16U;
+        model_info.hidden_size = 32U;
+        model_info.num_layers = 2U;
+        model_info.max_context_tokens = 4096U;
+        model_info.max_batch = 1U;
+        model_info.max_chunk_tokens = 512U;
+        model_info.uses_mxfp8_lm_head = 1U;
+        model_info.vram_weights_bytes = 512ULL * 1024ULL * 1024ULL;
+
+        current_metrics.struct_size = sizeof(warp_engine_metrics_t);
+        current_metrics.decode_steps = 10ULL;
+        current_metrics.graph_launches = 10ULL;
+        current_metrics.vram_weights_bytes = 512ULL * 1024ULL * 1024ULL;
+        current_metrics.vram_kv_bytes = 16ULL * 1024ULL * 1024ULL;
+    }
+
+    ~FakeCApiEngine() {
+        if (efd_ >= 0) {
+            ::close(efd_);
+        }
+    }
+
+    FakeCApiEngine(const FakeCApiEngine&) = delete;
+    FakeCApiEngine& operator=(const FakeCApiEngine&) = delete;
+
+    [[nodiscard]] warp_engine_t* handle() noexcept {
+        return reinterpret_cast<warp_engine_t*>(this);
+    }
+
+    [[nodiscard]] static WarpCApiOps ops() noexcept {
+        return WarpCApiOps{
+            .event_fd = &c_event_fd,
+            .models_query = &c_models_query,
+            .staging_acquire = &c_staging_acquire,
+            .staging_release = &c_staging_release,
+            .submit = &c_submit,
+            .drain_events = &c_drain_events,
+            .output_release = &c_output_release,
+            .answer_now = &c_answer_now,
+            .metrics = &c_metrics,
+            .cache_clear = &c_cache_clear,
+            .status_message = &c_status_message,
+        };
+    }
+
+    warp_model_info_t model_info{};
+    warp_engine_metrics_t current_metrics{};
+
+    warp_status_t force_submit_error = WARP_OK;
+    int empty_drains_before_events = 0;
+
+    // Generation scripting
+    std::vector<StepEvent> scripted_events;
+    std::function<std::vector<StepEvent>(int pass_idx, const warp_request_t&)> gen_script_fn;
+    std::vector<StepEvent> answer_now_override_events;
+
+    // Score scripting
+    std::function<warp_status_t(int pass_idx, const warp_request_t&, FakeScoreOutput&)> score_fn;
+
+    // Recorded calls
+    int submit_count = 0;
+    int clear_cache_count = 0;
+    int answer_now_count = 0;
+    uint64_t last_answer_now_req_id = 0ULL;
+    size_t answer_now_emitted_so_far = 0U;
+    std::vector<uint32_t> seen_chunk_sizes;
+    std::vector<uint32_t> seen_micro_batches;
+    std::vector<bool> seen_prefix_cache;
+    uint64_t total_staging_acquires = 0ULL;
+    uint64_t total_output_slabs_issued = 0ULL;
+
+    [[nodiscard]] size_t live_staging_leases() const noexcept { return staging_leases_.size(); }
+    [[nodiscard]] size_t live_output_slabs() const noexcept { return output_slabs_.size(); }
+
+  private:
+    static FakeCApiEngine* from(warp_engine_t* eng) noexcept {
+        return reinterpret_cast<FakeCApiEngine*>(eng);
+    }
+
+    void signal_efd() const noexcept {
+        const uint64_t one = 1ULL;
+        const ssize_t written = ::write(efd_, &one, sizeof(one));
+        (void)written;
+    }
+
+    uint64_t alloc_slab(std::vector<std::byte> bytes, void*& out_data) {
+        const uint64_t h = next_slab_handle_++;
+        auto buf = std::make_unique<std::vector<std::byte>>(std::move(bytes));
+        out_data = buf->data();
+        output_slabs_.emplace(h, std::move(buf));
+        ++total_output_slabs_issued;
+        return h;
+    }
+
+    warp_event_t build_token_event(uint64_t req_id, uint32_t step_idx, const StepEvent& se,
+                                   uint32_t req_top_logprobs) {
+        warp_event_t ev{};
+        ev.request_id = req_id;
+        ev.token_id = se.token_id;
+        ev.logprob = se.logprob;
+        ev.step_index = step_idx;
+        ev.status = static_cast<uint32_t>(se.status);
+        ev.flags = WARP_EVENT_FLAG_NONE;
+        if (se.is_finished) {
+            ev.flags |= WARP_EVENT_FLAG_FINISHED;
+        }
+        if (se.is_forced) {
+            ev.flags |= WARP_EVENT_FLAG_FORCED;
+        }
+        ev.event_kind =
+            static_cast<uint8_t>(se.status != WARP_OK ? WARP_EVENT_ERROR : WARP_EVENT_TOKEN);
+        ev.reasoning_phase = static_cast<uint8_t>(se.phase);
+        ev.finish_reason =
+            static_cast<uint8_t>(se.is_finished ? WARP_FINISH_STOP : WARP_FINISH_NONE);
+
+        if (req_top_logprobs > 0U && se.status == WARP_OK) {
+            const uint32_t n = std::min<uint32_t>(req_top_logprobs, WARP_MAX_TOP_LOGPROBS);
+            std::vector<std::byte> raw(static_cast<size_t>(n) * sizeof(warp_top_logprob_t));
+            auto* dst = reinterpret_cast<warp_top_logprob_t*>(raw.data());
+            for (uint32_t k = 0U; k < n; ++k) {
+                dst[k] = warp_top_logprob_t{
+                    .token_id = se.token_id + static_cast<int32_t>(k),
+                    .logprob = se.logprob - (0.05F * static_cast<float>(k)),
+                };
+            }
+            void* ptr = nullptr;
+            ev.output_slab_handle = alloc_slab(std::move(raw), ptr);
+            ev.output_slab_data = ptr;
+            ev.output_slab_bytes = n * static_cast<uint32_t>(sizeof(warp_top_logprob_t));
+            ev.output_slab_kind = static_cast<uint8_t>(WARP_SLAB_TOP_LOGPROBS);
+            ev.top_logprobs_count = static_cast<uint16_t>(n);
+        }
+        return ev;
+    }
+
+    warp_status_t on_submit(const warp_request_t& req) {
+        EXPECT_EQ(req.struct_size, sizeof(warp_request_t));
+        if (force_submit_error != WARP_OK) {
+            return force_submit_error;
+        }
+        if (req.staging_lease_handle != 0ULL) {
+            const auto it = staging_leases_.find(req.staging_lease_handle);
+            if (it == staging_leases_.end()) {
+                return WARP_ERR_INVALID_HANDLE;
+            }
+            // Engine takes ownership and frees lease upon completion.
+            staging_leases_.erase(it);
+        }
+
+        const int pass_idx = submit_count++;
+        pending_empty_drains_ = empty_drains_before_events;
+
+        if (req.task_kind == static_cast<uint32_t>(WARP_TASK_GENERATE)) {
+            active_req_id_ = req.request_id;
+            active_top_logprobs_ = req.top_logprobs;
+            emitted_in_pass_ = 0U;
+            pending_events_.clear();
+
+            if (req.max_new_tokens == 0U) {
+                warp_event_t ev{};
+                ev.request_id = req.request_id;
+                ev.token_id = -1;
+                ev.status = static_cast<uint32_t>(WARP_OK);
+                ev.flags = WARP_EVENT_FLAG_FINISHED;
+                ev.event_kind = static_cast<uint8_t>(WARP_EVENT_COMPLETE);
+                ev.finish_reason = static_cast<uint8_t>(WARP_FINISH_LENGTH);
+                pending_events_.push_back(ev);
+                signal_efd();
+                return WARP_OK;
+            }
+
+            std::vector<StepEvent> steps =
+                gen_script_fn ? gen_script_fn(pass_idx, req) : scripted_events;
+            for (size_t i = 0U; i < steps.size(); ++i) {
+                pending_events_.push_back(build_token_event(
+                    req.request_id, static_cast<uint32_t>(i), steps[i], req.top_logprobs));
+            }
+            signal_efd();
+            return WARP_OK;
+        }
+
+        // WARP_TASK_SCORE_FORCED
+        seen_chunk_sizes.push_back(req.score_chunk_size);
+        seen_micro_batches.push_back(req.score_lm_head_micro_batch);
+        seen_prefix_cache.push_back((req.flags & WARP_REQ_FLAG_USE_PREFIX_CACHE) != 0U);
+        if (!score_fn) {
+            return WARP_ERR_INTERNAL;
+        }
+        FakeScoreOutput score_out{};
+        if (const warp_status_t st = score_fn(pass_idx, req, score_out); st != WARP_OK) {
+            warp_event_t ev{};
+            ev.request_id = req.request_id;
+            ev.token_id = -1;
+            ev.status = static_cast<uint32_t>(st);
+            ev.flags = WARP_EVENT_FLAG_FINISHED;
+            ev.event_kind = static_cast<uint8_t>(WARP_EVENT_ERROR);
+            ev.finish_reason = static_cast<uint8_t>(WARP_FINISH_ERROR);
+            pending_events_.push_back(ev);
+            signal_efd();
+            return WARP_OK;
+        }
+
+        const size_t total = score_out.target_logprobs.size();
+        const size_t split = std::max<size_t>(1U, score_out.chunk_split);
+        size_t offset = 0U;
+        while (offset < total) {
+            const size_t n = std::min(split, total - offset);
+            std::vector<std::byte> raw(n * sizeof(warp_score_entry_t));
+            auto* entries = reinterpret_cast<warp_score_entry_t*>(raw.data());
+            for (size_t k = 0U; k < n; ++k) {
+                entries[k] = warp_score_entry_t{
+                    .target_logprob = score_out.target_logprobs[offset + k],
+                    .argmax_id = (offset + k < score_out.argmax_ids.size())
+                                     ? score_out.argmax_ids[offset + k]
+                                     : 0,
+                };
+            }
+            void* ptr = nullptr;
+            const uint64_t slab_h = alloc_slab(std::move(raw), ptr);
+            const bool is_final = (offset + n >= total);
+
+            warp_event_t ev{};
+            ev.request_id = req.request_id;
+            ev.output_slab_handle = slab_h;
+            ev.output_slab_data = ptr;
+            ev.token_id = -1;
+            ev.step_index = static_cast<uint32_t>(offset);
+            ev.output_slab_bytes = static_cast<uint32_t>(n * sizeof(warp_score_entry_t));
+            ev.status = static_cast<uint32_t>(WARP_OK);
+            ev.aux_u32 = score_out.prefix_hit_tokens;
+            ev.flags = is_final ? WARP_EVENT_FLAG_FINISHED : WARP_EVENT_FLAG_NONE;
+            ev.top_logprobs_count = static_cast<uint16_t>(n);
+            ev.event_kind = static_cast<uint8_t>(WARP_EVENT_SCORE_CHUNK);
+            ev.output_slab_kind = static_cast<uint8_t>(WARP_SLAB_SCORE_CHUNK);
+            ev.reasoning_phase = static_cast<uint8_t>(WARP_PHASE_ANSWER);
+            ev.finish_reason = static_cast<uint8_t>(is_final ? WARP_FINISH_STOP : WARP_FINISH_NONE);
+            pending_events_.push_back(ev);
+            offset += n;
+        }
+        if (total == 0U) {
+            warp_event_t ev{};
+            ev.request_id = req.request_id;
+            ev.token_id = -1;
+            ev.status = static_cast<uint32_t>(WARP_OK);
+            ev.flags = WARP_EVENT_FLAG_FINISHED;
+            ev.event_kind = static_cast<uint8_t>(WARP_EVENT_COMPLETE);
+            ev.finish_reason = static_cast<uint8_t>(WARP_FINISH_STOP);
+            pending_events_.push_back(ev);
+        }
+        signal_efd();
+        return WARP_OK;
+    }
+
+    static warp_status_t c_event_fd(warp_engine_t* eng, warp_pipeline_t pipe,
+                                    int* out_fd) noexcept {
+        if (pipe != WARP_PIPELINE_A || out_fd == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        *out_fd = from(eng)->efd_;
+        return WARP_OK;
+    }
+
+    static warp_status_t c_models_query(warp_engine_t* eng, warp_model_info_t* out_models,
+                                        uint32_t capacity, uint32_t* out_count) noexcept {
+        auto* self = from(eng);
+        *out_count = 1U;
+        if (capacity > 0U && out_models != nullptr) {
+            EXPECT_EQ(out_models[0].struct_size, sizeof(warp_model_info_t));
+            out_models[0] = self->model_info;
+        }
+        return WARP_OK;
+    }
+
+    static warp_status_t c_staging_acquire(warp_engine_t* eng, uint64_t size_bytes,
+                                           warp_staging_lease_t* out_lease) noexcept {
+        auto* self = from(eng);
+        EXPECT_EQ(out_lease->struct_size, sizeof(warp_staging_lease_t));
+        const uint64_t h = self->next_staging_handle_++;
+        auto buf = std::make_unique<std::vector<std::byte>>(static_cast<size_t>(size_bytes));
+        out_lease->handle = h;
+        out_lease->data = buf->data();
+        out_lease->capacity_bytes = size_bytes;
+        self->staging_leases_.emplace(h, std::move(buf));
+        ++self->total_staging_acquires;
+        return WARP_OK;
+    }
+
+    static warp_status_t c_staging_release(warp_engine_t* eng, uint64_t handle) noexcept {
+        auto* self = from(eng);
+        const auto it = self->staging_leases_.find(handle);
+        if (it == self->staging_leases_.end()) {
+            return WARP_ERR_INVALID_HANDLE;
+        }
+        self->staging_leases_.erase(it);
+        return WARP_OK;
+    }
+
+    static warp_status_t c_submit(warp_engine_t* eng, const warp_request_t* req) noexcept {
+        return from(eng)->on_submit(*req);
+    }
+
+    static warp_status_t c_drain_events(warp_engine_t* eng, warp_pipeline_t pipe,
+                                        warp_event_t* out_events, uint32_t capacity,
+                                        uint32_t* out_count) noexcept {
+        auto* self = from(eng);
+        if (pipe != WARP_PIPELINE_A) {
+            return WARP_ERR_UNSUPPORTED;
+        }
+        *out_count = 0U;
+        if (self->pending_empty_drains_ > 0) {
+            --self->pending_empty_drains_;
+            self->signal_efd();
+            return WARP_OK;
+        }
+        uint32_t n = 0U;
+        while (n < capacity && !self->pending_events_.empty()) {
+            out_events[n++] = self->pending_events_.front();
+            self->pending_events_.pop_front();
+            ++self->emitted_in_pass_;
+        }
+        *out_count = n;
+        return WARP_OK;
+    }
+
+    static warp_status_t c_output_release(warp_engine_t* eng, uint64_t slab_handle) noexcept {
+        auto* self = from(eng);
+        const auto it = self->output_slabs_.find(slab_handle);
+        if (it == self->output_slabs_.end()) {
+            return WARP_ERR_INVALID_HANDLE;
+        }
+        self->output_slabs_.erase(it);
+        return WARP_OK;
+    }
+
+    static warp_status_t c_answer_now(warp_engine_t* eng, uint64_t request_id) noexcept {
+        auto* self = from(eng);
+        if (request_id != self->active_req_id_) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        ++self->answer_now_count;
+        self->last_answer_now_req_id = request_id;
+        self->answer_now_emitted_so_far = self->emitted_in_pass_;
+        if (!self->answer_now_override_events.empty()) {
+            // Release any slab handles attached to replaced unconsumed events.
+            for (const warp_event_t& ev : self->pending_events_) {
+                if (ev.output_slab_handle != 0ULL) {
+                    self->output_slabs_.erase(ev.output_slab_handle);
+                }
+            }
+            self->pending_events_.clear();
+            uint32_t step = static_cast<uint32_t>(self->emitted_in_pass_);
+            for (const StepEvent& se : self->answer_now_override_events) {
+                self->pending_events_.push_back(
+                    self->build_token_event(request_id, step++, se, self->active_top_logprobs_));
+            }
+            self->signal_efd();
+        }
+        return WARP_OK;
+    }
+
+    static warp_status_t c_metrics(warp_engine_t* eng,
+                                   warp_engine_metrics_t* out_metrics) noexcept {
+        auto* self = from(eng);
+        EXPECT_EQ(out_metrics->struct_size, sizeof(warp_engine_metrics_t));
+        *out_metrics = self->current_metrics;
+        out_metrics->staging_leases_live = self->staging_leases_.size();
+        out_metrics->output_slabs_live = self->output_slabs_.size();
+        return WARP_OK;
+    }
+
+    static warp_status_t c_cache_clear(warp_engine_t* eng, const char*) noexcept {
+        ++from(eng)->clear_cache_count;
+        return WARP_OK;
+    }
+
+    static const char* c_status_message(warp_status_t st) noexcept {
+        switch (st) {
+        case WARP_OK:
+            return "WARP_OK";
+        case WARP_REFUSED_CAPACITY:
+            return "WARP_REFUSED_CAPACITY";
+        case WARP_ERR_INVALID_HANDLE:
+            return "WARP_ERR_INVALID_HANDLE";
+        default:
+            return "WARP_ERR_TEST";
+        }
+    }
+
+    int efd_ = -1;
+    uint64_t next_staging_handle_ = 1ULL;
+    uint64_t next_slab_handle_ = 1001ULL;
+    uint64_t active_req_id_ = 0ULL;
+    uint32_t active_top_logprobs_ = 0U;
+    size_t emitted_in_pass_ = 0U;
+    int pending_empty_drains_ = 0;
+    std::unordered_map<uint64_t, std::unique_ptr<std::vector<std::byte>>> staging_leases_;
+    std::unordered_map<uint64_t, std::unique_ptr<std::vector<std::byte>>> output_slabs_;
+    std::deque<warp_event_t> pending_events_;
+};
+
+class FakeDistributionFacade final : public PipeAEngineFacade {
   public:
     EngineModelInfo info{
         .model_id = "synthetic-test-model",
@@ -158,133 +578,38 @@ class FakePipeAEngine final : public PipeAEngineFacade {
     };
     sampling::ReasoningDialect model_dialect{};
 
-    // Generation scripting
-    int silent_prefill_steps = 0;
-    std::vector<StepEvent> scripted_events;
-    std::function<std::vector<StepEvent>(int pass_idx, const GenerationRequest&)> gen_script_fn;
-    std::vector<StepEvent> answer_now_override_events;
-
-    // Score scripting
     std::function<warp_status_t(int pass_idx, const ForcedScoreRequest&, ForcedScoreResult&)>
         score_fn;
-
-    // Recorded calls
-    int submit_count = 0;
     int clear_cache_count = 0;
-    int answer_now_count = 0;
-    uint64_t last_answer_now_req_id = 0ULL;
-    size_t answer_now_emitted_so_far = 0U;
     std::vector<int> seen_chunk_sizes;
-    std::vector<int> seen_micro_batches;
-    std::vector<bool> seen_capture_logits;
-    std::vector<bool> seen_prefix_cache;
 
-    [[nodiscard]] warp_status_t submit(const GenerationRequest& req) override {
-        active_req_ = req;
-        active_ = true;
-        silent_remaining_ = silent_prefill_steps;
-        event_cursor_ = 0U;
-        emitted_in_pass_ = 0U;
-        if (gen_script_fn) {
-            active_events_ = gen_script_fn(submit_count, req);
-        } else {
-            active_events_ = scripted_events;
-        }
-        for (StepEvent& ev : active_events_) {
-            ev.request_id = req.request_id;
-        }
-        ++submit_count;
-        return WARP_OK;
+    [[nodiscard]] warp_status_t submit(const GenerationRequest&) override {
+        return WARP_ERR_UNSUPPORTED;
     }
-
-    [[nodiscard]] warp_status_t step(const StepCallback& on_event) override {
-        if (!active_) {
-            return WARP_OK;
-        }
-        if (silent_remaining_ > 0) {
-            --silent_remaining_;
-            return WARP_OK;
-        }
-        if (event_cursor_ >= active_events_.size()) {
-            active_ = false;
-            return WARP_OK;
-        }
-        const StepEvent ev = active_events_[event_cursor_++];
-        ++emitted_in_pass_;
-        if (ev.is_finished || event_cursor_ >= active_events_.size()) {
-            active_ = false;
-        }
-        if (on_event) {
-            on_event(ev);
-        }
-        return WARP_OK;
+    [[nodiscard]] warp_status_t step(const StepCallback&) override { return WARP_ERR_UNSUPPORTED; }
+    [[nodiscard]] warp_status_t run_until_idle(const StepCallback&) override {
+        return WARP_ERR_UNSUPPORTED;
     }
-
-    [[nodiscard]] warp_status_t run_until_idle(const StepCallback& on_event) override {
-        while (active_) {
-            if (const warp_status_t st = step(on_event); st != WARP_OK) {
-                return st;
-            }
-        }
-        return WARP_OK;
-    }
-
-    [[nodiscard]] warp_status_t cancel(uint64_t request_id) override {
-        if (!active_ || active_req_.request_id != request_id) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        active_ = false;
-        return WARP_OK;
-    }
-
-    [[nodiscard]] warp_status_t answer_now(uint64_t request_id) override {
-        if (!active_ || active_req_.request_id != request_id) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        ++answer_now_count;
-        last_answer_now_req_id = request_id;
-        answer_now_emitted_so_far = emitted_in_pass_;
-        if (!answer_now_override_events.empty()) {
-            active_events_.resize(event_cursor_);
-            for (StepEvent ev : answer_now_override_events) {
-                ev.request_id = request_id;
-                active_events_.push_back(ev);
-            }
-        }
-        return WARP_OK;
-    }
-
+    [[nodiscard]] warp_status_t cancel(uint64_t) override { return WARP_ERR_UNSUPPORTED; }
+    [[nodiscard]] warp_status_t answer_now(uint64_t) override { return WARP_ERR_UNSUPPORTED; }
     [[nodiscard]] warp_status_t clear_cache() override {
         ++clear_cache_count;
         return WARP_OK;
     }
-
     [[nodiscard]] warp_status_t score_forced(const ForcedScoreRequest& req,
                                              ForcedScoreResult& out) override {
         const int pass_idx = static_cast<int>(seen_chunk_sizes.size());
         seen_chunk_sizes.push_back(req.chunk_size);
-        seen_micro_batches.push_back(req.lm_head_micro_batch);
-        seen_capture_logits.push_back(req.capture_full_logits);
-        seen_prefix_cache.push_back(req.use_prefix_cache);
         if (!score_fn) {
             return WARP_ERR_INTERNAL;
         }
         return score_fn(pass_idx, req, out);
     }
-
     [[nodiscard]] EngineMetrics metrics() const override { return current_metrics; }
     [[nodiscard]] const EngineModelInfo& model_info() const override { return info; }
     [[nodiscard]] const sampling::ReasoningDialect& dialect() const override {
         return model_dialect;
     }
-
-  private:
-    GenerationRequest active_req_{};
-    bool active_ = false;
-    int silent_remaining_ = 0;
-    size_t event_cursor_ = 0U;
-    size_t emitted_in_pass_ = 0U;
-    std::vector<StepEvent> active_events_;
 };
 
 TEST(EvalCoreCliTest, ParsesAllFlagsDefaultsAndPrefixCacheOverrides) {
@@ -333,6 +658,12 @@ TEST(EvalCoreCliTest, ParsesAllFlagsDefaultsAndPrefixCacheOverrides) {
         ASSERT_TRUE(res.ok()) << res.error;
         EXPECT_EQ(res.options.mode, EvalMode::PplGate);
         EXPECT_FALSE(res.options.effective_prefix_cache());
+
+        const warp_model_config_t mcfg = make_model_config(res.options, "eval_model", "m.warp");
+        EXPECT_EQ(mcfg.struct_size, sizeof(warp_model_config_t));
+        EXPECT_NE(mcfg.flags & WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE, 0U);
+        EXPECT_EQ(mcfg.flags & WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS, 0U);
+        EXPECT_EQ(mcfg.flags & WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD, 0U);
     }
 
     // Full flag exercise.
@@ -443,6 +774,18 @@ TEST(EvalCoreCliTest, ParsesAllFlagsDefaultsAndPrefixCacheOverrides) {
         EXPECT_EQ(scfg.eval_lm_head_micro_batch, 32);
         EXPECT_TRUE(scfg.enable_prefix_cache);
         EXPECT_FALSE(scfg.enable_cuda_graphs);
+
+        const warp_model_config_t mcfg = make_model_config(o, "eval_model", "model.warp");
+        EXPECT_EQ(mcfg.struct_size, sizeof(warp_model_config_t));
+        EXPECT_EQ(mcfg.max_batch, 1U);
+        EXPECT_EQ(mcfg.max_context_tokens, 8192U);
+        EXPECT_EQ(mcfg.max_chunk_tokens, 512U);
+        EXPECT_EQ(mcfg.eval_lm_head_micro_batch, 32U);
+        EXPECT_EQ(mcfg.flags & WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE, 0U);
+        EXPECT_NE(mcfg.flags & WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS, 0U);
+        EXPECT_NE(mcfg.flags & WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD, 0U);
+        EXPECT_EQ(mcfg.target_residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+        EXPECT_EQ(mcfg.reserved, 0U);
     }
 
     EXPECT_EQ(eval_mode_name(EvalMode::DistributionAgreement), "distribution-agreement");
@@ -450,17 +793,14 @@ TEST(EvalCoreCliTest, ParsesAllFlagsDefaultsAndPrefixCacheOverrides) {
 }
 
 TEST(EvalCoreCliTest, RejectsInvalidFlagsMissingRequiredAndBadValues) {
-    // Missing --file
     {
         const std::array<std::string_view, 2> args{"--tokens", "1,2"};
         EXPECT_FALSE(parse_eval_cli_args(args).ok());
     }
-    // Missing token source
     {
         const std::array<std::string_view, 2> args{"--file", "m.warp"};
         EXPECT_FALSE(parse_eval_cli_args(args).ok());
     }
-    // Unknown flag
     {
         const std::array<std::string_view, 5> args{"--file", "m.warp", "--tokens", "1,2",
                                                    "--bogus"};
@@ -468,13 +808,11 @@ TEST(EvalCoreCliTest, RejectsInvalidFlagsMissingRequiredAndBadValues) {
         EXPECT_FALSE(res.ok());
         EXPECT_TRUE(res.show_usage);
     }
-    // Invalid mode
     {
         const std::array<std::string_view, 6> args{"--file", "m.warp", "--tokens",
                                                    "1,2",    "--mode", "bad-mode"};
         EXPECT_FALSE(parse_eval_cli_args(args).ok());
     }
-    // Missing --golden for forced-score and distribution-agreement
     {
         const std::array<std::string_view, 6> args{"--file", "m.warp", "--tokens",
                                                    "1,2",    "--mode", "forced-score"};
@@ -485,13 +823,11 @@ TEST(EvalCoreCliTest, RejectsInvalidFlagsMissingRequiredAndBadValues) {
                                                    "1,2",    "--mode", "distribution-agreement"};
         EXPECT_FALSE(parse_eval_cli_args(args).ok());
     }
-    // --max-ppl-ratio without --golden
     {
         const std::array<std::string_view, 8> args{"--file", "m.warp",   "--tokens",        "1,2",
                                                    "--mode", "ppl-gate", "--max-ppl-ratio", "1.05"};
         EXPECT_FALSE(parse_eval_cli_args(args).ok());
     }
-    // Invalid numeric values
     {
         const std::array<std::string_view, 6> args{"--file", "m.warp",   "--tokens",
                                                    "1,2",    "--repeat", "0"};
@@ -525,7 +861,6 @@ TEST(EvalCoreCliTest, RejectsInvalidFlagsMissingRequiredAndBadValues) {
 }
 
 TEST(EvalCoreTokenLoadTest, ParsesCsvJsonArrayObjectAndRespectsPriority) {
-    // CSV parsing
     const auto csv_ok = parse_tokens_csv(" 2, 105 ,2364 ");
     ASSERT_TRUE(csv_ok.ok()) << csv_ok.error;
     EXPECT_EQ(*csv_ok.value, (std::vector<int32_t>{2, 105, 2364}));
@@ -567,7 +902,6 @@ TEST(EvalCoreTokenLoadTest, ParsesCsvJsonArrayObjectAndRespectsPriority) {
     write_synthetic_golden_package(
         golden_dir, {make_tensor<int32_t>("prompt_token_ids", "I32", {3ULL}, golden_toks)});
 
-    // Priority: --tokens > --tokens-json > --golden
     EvalCliOptions opts{};
     opts.mode = EvalMode::PplGate;
     opts.golden_dir = golden_dir;
@@ -579,7 +913,6 @@ TEST(EvalCoreTokenLoadTest, ParsesCsvJsonArrayObjectAndRespectsPriority) {
     opts.tokens_csv = "5,6";
     EXPECT_EQ(*load_eval_tokens(opts).value, (std::vector<int32_t>{5, 6}));
 
-    // Single token allowed in generate, rejected in scoring modes.
     EvalCliOptions single{};
     single.tokens_csv = "2";
     single.mode = EvalMode::Generate;
@@ -588,15 +921,16 @@ TEST(EvalCoreTokenLoadTest, ParsesCsvJsonArrayObjectAndRespectsPriority) {
     EXPECT_FALSE(load_eval_tokens(single).ok());
 }
 
-TEST(EvalCoreGenerateTest, GeneratesDecodesRepeatsAndHandlesAnswerNow) {
+TEST(EvalCoreGenerateTest, GeneratesDecodesRepeatsTopLogprobsAndHandlesAnswerNow) {
     const auto vocab_res = WarpVocabTable::parse_tokenizer_json(
         R"({"model":{"vocab":{"<bos>":2,"Hello":3,"\u2581world":4,"!":5,"<close>":6,"Done":7}}})");
     ASSERT_TRUE(vocab_res.ok()) << vocab_res.error;
     const WarpVocabTable& vocab = *vocab_res.value;
 
-    // 1) --repeat 2 with --no-prefix-cache clears cache between passes and decodes vocab.
+    // 1) --repeat 2 with --no-prefix-cache + --top-logprobs 5 releases all slabs & staging leases.
     {
-        FakePipeAEngine eng;
+        FakeCApiEngine eng;
+        eng.empty_drains_before_events = 1;
         eng.scripted_events = {
             StepEvent{.token_id = 3, .logprob = -0.25F, .phase = sampling::ReasoningPhase::Answer},
             StepEvent{.token_id = 4, .logprob = -0.50F, .phase = sampling::ReasoningPhase::Answer},
@@ -610,17 +944,23 @@ TEST(EvalCoreGenerateTest, GeneratesDecodesRepeatsAndHandlesAnswerNow) {
         opts.mode = EvalMode::Generate;
         opts.tokens_csv = "2,3";
         opts.repeat = 2;
+        opts.sampling.top_logprobs = 5U;
         opts.runtime.prefix_cache_override = false;
 
-        const EvalRunSummary sum = run_eval(opts, eng, &vocab);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops(), &vocab);
         EXPECT_TRUE(sum.passed) << sum.error;
         EXPECT_TRUE(sum.repeat_matched);
         EXPECT_EQ(sum.passes_executed, 2);
         EXPECT_EQ(eng.clear_cache_count, 1);
+        EXPECT_EQ(eng.total_staging_acquires, 2ULL);
+        EXPECT_EQ(eng.total_output_slabs_issued, 6ULL);
+        EXPECT_EQ(eng.live_staging_leases(), 0U);
+        EXPECT_EQ(eng.live_output_slabs(), 0U);
         EXPECT_EQ(sum.generated_tokens, (std::vector<int32_t>{3, 4, 5}));
         EXPECT_EQ(sum.decoded_text, "Hello world!");
         EXPECT_DOUBLE_EQ(sum.graph_hits_pct, 100.0);
-        EXPECT_EQ(sum.vram_weights_bytes, eng.info.vram_weights_bytes);
+        EXPECT_EQ(sum.vram_weights_bytes, eng.model_info.vram_weights_bytes);
 
         const std::string json = eval_summary_to_json(sum);
         EXPECT_NE(json.find("\"mode\": \"generate\""), std::string::npos);
@@ -632,11 +972,10 @@ TEST(EvalCoreGenerateTest, GeneratesDecodesRepeatsAndHandlesAnswerNow) {
         EXPECT_NE(text.find("Hello world!"), std::string::npos);
     }
 
-    // 2) --answer-now-at 2 triggers deterministically after 2 emitted tokens even with silent
-    //    prefill chunks beforehand.
+    // 2) --answer-now-at 2 triggers deterministically after 2 emitted tokens even with poll waits.
     {
-        FakePipeAEngine eng;
-        eng.silent_prefill_steps = 2;
+        FakeCApiEngine eng;
+        eng.empty_drains_before_events = 2;
         eng.scripted_events = {
             StepEvent{.token_id = 3, .logprob = -0.2F, .phase = sampling::ReasoningPhase::Thought},
             StepEvent{.token_id = 4, .logprob = -0.3F, .phase = sampling::ReasoningPhase::Thought},
@@ -662,7 +1001,8 @@ TEST(EvalCoreGenerateTest, GeneratesDecodesRepeatsAndHandlesAnswerNow) {
         opts.repeat = 1;
         opts.answer_now_at = 2;
 
-        const EvalRunSummary sum = run_eval(opts, eng, &vocab);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops(), &vocab);
         EXPECT_TRUE(sum.passed) << sum.error;
         EXPECT_TRUE(sum.answer_now_triggered);
         EXPECT_EQ(eng.answer_now_count, 1);
@@ -670,11 +1010,13 @@ TEST(EvalCoreGenerateTest, GeneratesDecodesRepeatsAndHandlesAnswerNow) {
         EXPECT_EQ(eng.answer_now_emitted_so_far, 2U);
         EXPECT_EQ(sum.forced_token_count, 1U);
         EXPECT_EQ(sum.generated_tokens, (std::vector<int32_t>{3, 4, 6, 7}));
+        EXPECT_EQ(eng.live_staging_leases(), 0U);
+        EXPECT_EQ(eng.live_output_slabs(), 0U);
     }
 
-    // 3) --answer-now-at 0 triggers before first token is emitted.
+    // 3) --answer-now-at 0 triggers immediately after submit before first token.
     {
-        FakePipeAEngine eng;
+        FakeCApiEngine eng;
         eng.scripted_events = {
             StepEvent{.token_id = 3, .logprob = -0.2F, .is_finished = true},
         };
@@ -686,19 +1028,36 @@ TEST(EvalCoreGenerateTest, GeneratesDecodesRepeatsAndHandlesAnswerNow) {
         opts.tokens_csv = "2,3";
         opts.answer_now_at = 0;
 
-        const EvalRunSummary sum = run_eval(opts, eng, &vocab);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops(), &vocab);
         EXPECT_TRUE(sum.passed) << sum.error;
         EXPECT_TRUE(sum.answer_now_triggered);
         EXPECT_EQ(eng.answer_now_count, 1);
         EXPECT_EQ(sum.generated_tokens, (std::vector<int32_t>{6}));
+        EXPECT_EQ(eng.live_staging_leases(), 0U);
+    }
+
+    // 4) --max-tokens 0 handles WARP_EVENT_COMPLETE with 0 emitted tokens.
+    {
+        FakeCApiEngine eng;
+        EvalCliOptions opts{};
+        opts.mode = EvalMode::Generate;
+        opts.tokens_csv = "2,3";
+        opts.max_tokens = 0;
+
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops(), &vocab);
+        EXPECT_TRUE(sum.passed) << sum.error;
+        EXPECT_TRUE(sum.generated_tokens.empty());
+        EXPECT_EQ(eng.live_staging_leases(), 0U);
     }
 }
 
-TEST(EvalCoreGenerateTest, RedControlsRepeatMismatchAndNaNLogprob) {
+TEST(EvalCoreGenerateTest, RedControlsRepeatMismatchNaNLogprobAndFailedSubmitLeaseRelease) {
     // 1-ULP logprob drift on pass 2 fails bit-exact check with exact index.
     {
-        FakePipeAEngine eng;
-        eng.gen_script_fn = [](int pass, const GenerationRequest&) {
+        FakeCApiEngine eng;
+        eng.gen_script_fn = [](int pass, const warp_request_t&) {
             const float lp1 = (pass == 0) ? -0.5F : std::nextafter(-0.5F, 0.0F);
             return std::vector<StepEvent>{
                 StepEvent{.token_id = 3, .logprob = -0.25F},
@@ -710,16 +1069,18 @@ TEST(EvalCoreGenerateTest, RedControlsRepeatMismatchAndNaNLogprob) {
         opts.tokens_csv = "2,3";
         opts.repeat = 2;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_FALSE(sum.passed);
         EXPECT_FALSE(sum.repeat_matched);
         EXPECT_NE(sum.error.find("index 1"), std::string::npos) << sum.error;
+        EXPECT_EQ(eng.live_staging_leases(), 0U);
     }
 
     // Token mismatch on pass 2 fails bit-exact check.
     {
-        FakePipeAEngine eng;
-        eng.gen_script_fn = [](int pass, const GenerationRequest&) {
+        FakeCApiEngine eng;
+        eng.gen_script_fn = [](int pass, const warp_request_t&) {
             return std::vector<StepEvent>{
                 StepEvent{.token_id = (pass == 0) ? 3 : 9, .logprob = -0.25F, .is_finished = true},
             };
@@ -729,15 +1090,16 @@ TEST(EvalCoreGenerateTest, RedControlsRepeatMismatchAndNaNLogprob) {
         opts.tokens_csv = "2,3";
         opts.repeat = 2;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_FALSE(sum.passed);
         EXPECT_FALSE(sum.repeat_matched);
         EXPECT_NE(sum.error.find("index 0"), std::string::npos) << sum.error;
     }
 
-    // NaN logprob fails strictly.
+    // NaN logprob fails strictly and still releases top_logprobs slabs cleanly.
     {
-        FakePipeAEngine eng;
+        FakeCApiEngine eng;
         eng.scripted_events = {
             StepEvent{.token_id = 3,
                       .logprob = std::numeric_limits<float>::quiet_NaN(),
@@ -746,20 +1108,41 @@ TEST(EvalCoreGenerateTest, RedControlsRepeatMismatchAndNaNLogprob) {
         EvalCliOptions opts{};
         opts.mode = EvalMode::Generate;
         opts.tokens_csv = "2,3";
+        opts.sampling.top_logprobs = 4U;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_FALSE(sum.passed);
         EXPECT_NE(sum.error.find("non-finite"), std::string::npos) << sum.error;
+        EXPECT_EQ(eng.live_output_slabs(), 0U);
+        EXPECT_EQ(eng.live_staging_leases(), 0U);
+    }
+
+    // Failed warp_submit returns error AND releases pre-acquired staging lease (0 leaks!).
+    {
+        FakeCApiEngine eng;
+        eng.force_submit_error = WARP_REFUSED_CAPACITY;
+        EvalCliOptions opts{};
+        opts.mode = EvalMode::Generate;
+        opts.tokens_csv = "2,3";
+
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
+        EXPECT_FALSE(sum.passed);
+        EXPECT_NE(sum.error.find("WARP_REFUSED_CAPACITY"), std::string::npos) << sum.error;
+        EXPECT_EQ(eng.total_staging_acquires, 1ULL);
+        EXPECT_EQ(eng.live_staging_leases(), 0U);
     }
 }
 
-TEST(EvalCorePplGateTest, PassesRepeatChunkSizesAndCatchesRedControls) {
-    // 1) --repeat 2 with --chunk-sizes 512,256 bit-exact pass + FP64 PPL verification.
+TEST(EvalCorePplGateTest, PassesRepeatChunkSizesMultiSlabAndCatchesRedControls) {
+    // 1) --repeat 2 with --chunk-sizes 512,256 bit-exact pass + multi-chunk SCORE_CHUNK slabs.
     {
-        FakePipeAEngine eng;
-        eng.score_fn = [](int, const ForcedScoreRequest&, ForcedScoreResult& out) {
-            out.target_logprobs = {-0.5, -1.5, -1.0};
+        FakeCApiEngine eng;
+        eng.score_fn = [](int, const warp_request_t&, FakeScoreOutput& out) {
+            out.target_logprobs = {-0.5F, -1.5F, -1.0F};
             out.argmax_ids = {3, 4, 5};
+            out.chunk_split = 2U; // Streams across 2 separate WARP_EVENT_SCORE_CHUNK slabs.
             return WARP_OK;
         };
 
@@ -770,20 +1153,24 @@ TEST(EvalCorePplGateTest, PassesRepeatChunkSizesAndCatchesRedControls) {
         opts.runtime.chunk_sizes = {512, 256};
         opts.gates.max_ppl = 3.0;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_TRUE(sum.passed) << sum.error;
         EXPECT_TRUE(sum.repeat_matched);
         EXPECT_EQ(sum.passes_executed, 2);
-        EXPECT_EQ(eng.seen_chunk_sizes, (std::vector<int>{512, 256}));
+        EXPECT_EQ(eng.seen_chunk_sizes, (std::vector<uint32_t>{512U, 256U}));
+        EXPECT_EQ(eng.total_output_slabs_issued, 4ULL);
+        EXPECT_EQ(eng.live_output_slabs(), 0U);
+        EXPECT_EQ(eng.live_staging_leases(), 0U);
         ASSERT_TRUE(sum.got_ppl.has_value());
-        EXPECT_NEAR(*sum.got_ppl, std::exp(1.0), 1e-12);
+        EXPECT_NEAR(*sum.got_ppl, std::exp(1.0), 1e-6);
     }
 
-    // 2) 1-bit double mismatch on pass 2 fails strictly with exact index.
+    // 2) 1-ULP logprob mismatch on pass 2 fails strictly with exact index.
     {
-        FakePipeAEngine eng;
-        eng.score_fn = [](int pass, const ForcedScoreRequest&, ForcedScoreResult& out) {
-            out.target_logprobs = {-0.5, (pass == 0) ? -1.5 : std::nextafter(-1.5, 0.0), -1.0};
+        FakeCApiEngine eng;
+        eng.score_fn = [](int pass, const warp_request_t&, FakeScoreOutput& out) {
+            out.target_logprobs = {-0.5F, (pass == 0) ? -1.5F : std::nextafter(-1.5F, 0.0F), -1.0F};
             out.argmax_ids = {3, 4, 5};
             return WARP_OK;
         };
@@ -792,17 +1179,19 @@ TEST(EvalCorePplGateTest, PassesRepeatChunkSizesAndCatchesRedControls) {
         opts.tokens_csv = "2,3,4,5";
         opts.repeat = 2;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_FALSE(sum.passed);
         EXPECT_FALSE(sum.repeat_matched);
         EXPECT_NE(sum.error.find("index 1"), std::string::npos) << sum.error;
+        EXPECT_EQ(eng.live_output_slabs(), 0U);
     }
 
     // 3) argmax_ids mismatch on pass 2 fails strictly with exact index.
     {
-        FakePipeAEngine eng;
-        eng.score_fn = [](int pass, const ForcedScoreRequest&, ForcedScoreResult& out) {
-            out.target_logprobs = {-0.5, -1.5, -1.0};
+        FakeCApiEngine eng;
+        eng.score_fn = [](int pass, const warp_request_t&, FakeScoreOutput& out) {
+            out.target_logprobs = {-0.5F, -1.5F, -1.0F};
             out.argmax_ids = {3, 4, (pass == 0) ? 5 : 9};
             return WARP_OK;
         };
@@ -811,18 +1200,20 @@ TEST(EvalCorePplGateTest, PassesRepeatChunkSizesAndCatchesRedControls) {
         opts.tokens_csv = "2,3,4,5";
         opts.repeat = 2;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_FALSE(sum.passed);
         EXPECT_FALSE(sum.repeat_matched);
         EXPECT_NE(sum.error.find("index 2"), std::string::npos) << sum.error;
+        EXPECT_EQ(eng.live_output_slabs(), 0U);
     }
 
     // 4) NaN and Inf red controls.
-    for (const double bad : std::array<double, 2>{std::numeric_limits<double>::quiet_NaN(),
-                                                  -std::numeric_limits<double>::infinity()}) {
-        FakePipeAEngine eng;
-        eng.score_fn = [bad](int, const ForcedScoreRequest&, ForcedScoreResult& out) {
-            out.target_logprobs = {-0.5, bad, -1.0};
+    for (const float bad : std::array<float, 2>{std::numeric_limits<float>::quiet_NaN(),
+                                                -std::numeric_limits<float>::infinity()}) {
+        FakeCApiEngine eng;
+        eng.score_fn = [bad](int, const warp_request_t&, FakeScoreOutput& out) {
+            out.target_logprobs = {-0.5F, bad, -1.0F};
             out.argmax_ids = {3, 4, 5};
             return WARP_OK;
         };
@@ -830,8 +1221,10 @@ TEST(EvalCorePplGateTest, PassesRepeatChunkSizesAndCatchesRedControls) {
         opts.mode = EvalMode::PplGate;
         opts.tokens_csv = "2,3,4,5";
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_FALSE(sum.passed);
+        EXPECT_EQ(eng.live_output_slabs(), 0U);
     }
 
     // 5) --max-ppl-ratio against golden ref_metrics: pass and failure red control.
@@ -843,10 +1236,9 @@ TEST(EvalCorePplGateTest, PassesRepeatChunkSizesAndCatchesRedControls) {
             tmp.path, {make_tensor<int32_t>("prompt_token_ids", "I32", {4ULL}, toks),
                        make_tensor<float>("ref_metrics", "F32", {2ULL}, ref_metrics)});
 
-        FakePipeAEngine eng;
-        eng.score_fn = [](int, const ForcedScoreRequest&, ForcedScoreResult& out) {
-            // mean NLL = 1.15 -> ppl = exp(1.15), ratio = exp(0.15) ~= 1.1618 > 1.05
-            out.target_logprobs = {-1.15, -1.15, -1.15};
+        FakeCApiEngine eng;
+        eng.score_fn = [](int, const warp_request_t&, FakeScoreOutput& out) {
+            out.target_logprobs = {-1.15F, -1.15F, -1.15F};
             out.argmax_ids = {3, 4, 5};
             return WARP_OK;
         };
@@ -855,15 +1247,18 @@ TEST(EvalCorePplGateTest, PassesRepeatChunkSizesAndCatchesRedControls) {
         opts.mode = EvalMode::PplGate;
         opts.golden_dir = tmp.path;
 
-        const EvalRunSummary fail_sum = run_eval(opts, eng);
+        const EvalRunSummary fail_sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_FALSE(fail_sum.passed);
         EXPECT_NE(fail_sum.error.find("max_ppl_ratio"), std::string::npos) << fail_sum.error;
 
         opts.gates.max_ppl_ratio = 1.20;
-        const EvalRunSummary ok_sum = run_eval(opts, eng);
+        const EvalRunSummary ok_sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_TRUE(ok_sum.passed) << ok_sum.error;
         ASSERT_TRUE(ok_sum.ref_ppl.has_value());
         EXPECT_NEAR(*ok_sum.ref_ppl, std::exp(1.0), 1e-5);
+        EXPECT_EQ(eng.live_output_slabs(), 0U);
     }
 }
 
@@ -877,10 +1272,11 @@ TEST(EvalCoreForcedScoreTest, PassesUnderGateAndCatchesDivergenceAndCorruption) 
 
     // 1) Pass < 0.05 nats + --repeat 2 with --chunk-sizes 512,256 dispatch check.
     {
-        FakePipeAEngine eng;
-        eng.score_fn = [&](int, const ForcedScoreRequest&, ForcedScoreResult& out) {
-            out.target_logprobs = {-0.51, -1.01, -0.76, -1.26, -0.61};
+        FakeCApiEngine eng;
+        eng.score_fn = [&](int, const warp_request_t&, FakeScoreOutput& out) {
+            out.target_logprobs = {-0.51F, -1.01F, -0.76F, -1.26F, -0.61F};
             out.argmax_ids = {3, 4, 5, 6, 7};
+            out.chunk_split = 3U;
             return WARP_OK;
         };
         EvalCliOptions opts{};
@@ -890,10 +1286,12 @@ TEST(EvalCoreForcedScoreTest, PassesUnderGateAndCatchesDivergenceAndCorruption) 
         opts.runtime.chunk_sizes = {512, 256};
         opts.gates.max_nats = 0.05;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_TRUE(sum.passed) << sum.error;
         EXPECT_TRUE(sum.repeat_matched);
-        EXPECT_EQ(eng.seen_chunk_sizes, (std::vector<int>{512, 256}));
+        EXPECT_EQ(eng.seen_chunk_sizes, (std::vector<uint32_t>{512U, 256U}));
+        EXPECT_EQ(eng.live_output_slabs(), 0U);
         ASSERT_TRUE(sum.forced_score.has_value());
         EXPECT_TRUE(sum.forced_score->passed);
         EXPECT_NEAR(sum.forced_score->abs_delta_nats.mean, 0.01, 1e-5);
@@ -903,9 +1301,9 @@ TEST(EvalCoreForcedScoreTest, PassesUnderGateAndCatchesDivergenceAndCorruption) 
 
     // 2) Red control: mean delta >= 0.05 nats fails strictly.
     {
-        FakePipeAEngine eng;
-        eng.score_fn = [&](int, const ForcedScoreRequest&, ForcedScoreResult& out) {
-            out.target_logprobs = {-0.56, -1.06, -0.81, -1.31, -0.66};
+        FakeCApiEngine eng;
+        eng.score_fn = [&](int, const warp_request_t&, FakeScoreOutput& out) {
+            out.target_logprobs = {-0.56F, -1.06F, -0.81F, -1.31F, -0.66F};
             out.argmax_ids = {3, 4, 5, 6, 7};
             return WARP_OK;
         };
@@ -914,22 +1312,25 @@ TEST(EvalCoreForcedScoreTest, PassesUnderGateAndCatchesDivergenceAndCorruption) 
         opts.golden_dir = tmp.path;
         opts.gates.max_nats = 0.05;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_FALSE(sum.passed);
         ASSERT_TRUE(sum.forced_score.has_value());
         EXPECT_FALSE(sum.forced_score->passed);
         EXPECT_GE(sum.forced_score->abs_delta_nats.mean, 0.05);
+        EXPECT_EQ(eng.live_output_slabs(), 0U);
     }
 
     // 3) Red control: target length / shift corruption (5 tokens vs 5 ref_target_logprobs).
     {
-        FakePipeAEngine eng;
+        FakeCApiEngine eng;
         EvalCliOptions opts{};
         opts.mode = EvalMode::ForcedScore;
         opts.golden_dir = tmp.path;
-        opts.tokens_csv = "2,3,4,5,6"; // 5 tokens -> expects 4 targets, golden has 5!
+        opts.tokens_csv = "2,3,4,5,6";
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_FALSE(sum.passed);
         EXPECT_NE(sum.error.find("does not match"), std::string::npos) << sum.error;
     }
@@ -951,12 +1352,13 @@ TEST(EvalCoreForcedScoreTest, PassesUnderGateAndCatchesDivergenceAndCorruption) 
         f.write(&byte, 1);
         f.close();
 
-        FakePipeAEngine eng;
+        FakeCApiEngine eng;
         EvalCliOptions opts{};
         opts.mode = EvalMode::ForcedScore;
         opts.golden_dir = bad_dir.path;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_FALSE(sum.passed);
         EXPECT_NE(sum.error.find("SHA-256"), std::string::npos) << sum.error;
     }
@@ -966,7 +1368,6 @@ TEST(EvalCoreDistributionAgreementTest, SlicesTrailingRowsPassesAndCatchesKldFai
     ScopedTempDir tmp;
     constexpr int32_t kVocab = 4;
     const std::array<int32_t, 6> toks{0, 1, 2, 3, 1, 2};
-    // Golden stores trailing R = 3 rows of shape [3, 4].
     const std::array<float, 12> ref_logits{
         2.0F,  0.5F, -1.0F, 0.0F,  // row 3
         0.1F,  3.0F, 0.2F,  -0.5F, // row 4
@@ -976,16 +1377,27 @@ TEST(EvalCoreDistributionAgreementTest, SlicesTrailingRowsPassesAndCatchesKldFai
         tmp.path, {make_tensor<int32_t>("prompt_token_ids", "I32", {6ULL}, toks),
                    make_tensor<float>("lm_head_logits", "F32", {3ULL, 4ULL}, ref_logits)});
 
-    // 1) Pass: leading rows [0..2] differ wildly, trailing rows [3..5] match closely!
+    // 0) Rejects calling run_eval_c_abi for DistributionAgreement.
     {
-        FakePipeAEngine eng;
+        FakeCApiEngine c_eng;
+        EvalCliOptions opts{};
+        opts.mode = EvalMode::DistributionAgreement;
+        opts.golden_dir = tmp.path;
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, c_eng.handle(), "synthetic-test-model", c_eng.ops());
+        EXPECT_FALSE(sum.passed);
+        EXPECT_NE(sum.error.find("distribution-agreement"), std::string::npos) << sum.error;
+    }
+
+    // 1) Pass: leading rows [0..2] differ wildly, trailing rows [3..5] match closely.
+    {
+        FakeDistributionFacade eng;
         eng.info.vocab_size = kVocab;
         eng.score_fn = [&](int, const ForcedScoreRequest& req, ForcedScoreResult& out) {
             EXPECT_TRUE(req.capture_full_logits);
             out.target_logprobs = {-0.4, -0.5, -0.6, -0.3, -0.2};
             out.argmax_ids = {1, 2, 3, 1, 2};
             out.full_logits.assign(6U * static_cast<size_t>(kVocab), -25.0F);
-            // Copy ref_logits into trailing 3 rows with tiny 0.01 perturbation.
             for (size_t i = 0U; i < ref_logits.size(); ++i) {
                 out.full_logits[(3U * static_cast<size_t>(kVocab)) + i] = ref_logits[i] + 0.01F;
             }
@@ -998,7 +1410,7 @@ TEST(EvalCoreDistributionAgreementTest, SlicesTrailingRowsPassesAndCatchesKldFai
         opts.repeat = 2;
         opts.gates.max_nats = 0.05;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum = run_distribution_agreement(opts, eng);
         EXPECT_TRUE(sum.passed) << sum.error;
         EXPECT_TRUE(sum.repeat_matched);
         ASSERT_TRUE(sum.distribution.has_value());
@@ -1012,13 +1424,12 @@ TEST(EvalCoreDistributionAgreementTest, SlicesTrailingRowsPassesAndCatchesKldFai
 
     // 2) Red control: corrupted trailing logits force KLD >= 0.05 -> passed == false.
     {
-        FakePipeAEngine eng;
+        FakeDistributionFacade eng;
         eng.info.vocab_size = kVocab;
         eng.score_fn = [&](int, const ForcedScoreRequest&, ForcedScoreResult& out) {
             out.target_logprobs = {-0.4, -0.5, -0.6, -0.3, -0.2};
             out.argmax_ids = {1, 2, 3, 1, 2};
             out.full_logits.assign(6U * static_cast<size_t>(kVocab), 0.0F);
-            // Invert row logits so KLD is large.
             for (size_t i = 0U; i < ref_logits.size(); ++i) {
                 out.full_logits[(3U * static_cast<size_t>(kVocab)) + i] = -ref_logits[i];
             }
@@ -1030,7 +1441,7 @@ TEST(EvalCoreDistributionAgreementTest, SlicesTrailingRowsPassesAndCatchesKldFai
         opts.golden_dir = tmp.path;
         opts.gates.max_nats = 0.05;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum = run_distribution_agreement(opts, eng);
         EXPECT_FALSE(sum.passed);
         ASSERT_TRUE(sum.distribution.has_value());
         EXPECT_FALSE(sum.distribution->passed);
@@ -1039,7 +1450,7 @@ TEST(EvalCoreDistributionAgreementTest, SlicesTrailingRowsPassesAndCatchesKldFai
 
     // 3) Red control: --repeat 2 full_logits 1-bit drift on pass 2 fails repeat check.
     {
-        FakePipeAEngine eng;
+        FakeDistributionFacade eng;
         eng.info.vocab_size = kVocab;
         eng.score_fn = [&](int pass, const ForcedScoreRequest&, ForcedScoreResult& out) {
             out.target_logprobs = {-0.4, -0.5, -0.6, -0.3, -0.2};
@@ -1059,7 +1470,7 @@ TEST(EvalCoreDistributionAgreementTest, SlicesTrailingRowsPassesAndCatchesKldFai
         opts.golden_dir = tmp.path;
         opts.repeat = 2;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum = run_distribution_agreement(opts, eng);
         EXPECT_FALSE(sum.passed);
         EXPECT_FALSE(sum.repeat_matched);
         EXPECT_NE(sum.error.find("full_logits"), std::string::npos) << sum.error;
@@ -1071,7 +1482,7 @@ TEST(EvalCoreRepeatAndJsonSafetyTest,
     // 1) --repeat 3 clears cache before every pass > 0 even when prefix_cache_override == true
     //    (both Generate and ForcedScore modes).
     {
-        FakePipeAEngine eng;
+        FakeCApiEngine eng;
         eng.scripted_events = {
             StepEvent{.token_id = 3, .logprob = -0.25F, .is_finished = true},
         };
@@ -1081,7 +1492,8 @@ TEST(EvalCoreRepeatAndJsonSafetyTest,
         opts.repeat = 3;
         opts.runtime.prefix_cache_override = true;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_TRUE(sum.passed) << sum.error;
         EXPECT_EQ(eng.clear_cache_count, 2);
     }
@@ -1093,9 +1505,9 @@ TEST(EvalCoreRepeatAndJsonSafetyTest,
             tmp.path, {make_tensor<int32_t>("prompt_token_ids", "I32", {4ULL}, toks),
                        make_tensor<float>("ref_target_logprobs", "F32", {3ULL}, ref_lp)});
 
-        FakePipeAEngine eng;
-        eng.score_fn = [](int, const ForcedScoreRequest&, ForcedScoreResult& out) {
-            out.target_logprobs = {-0.5, -1.0, -0.75};
+        FakeCApiEngine eng;
+        eng.score_fn = [](int, const warp_request_t&, FakeScoreOutput& out) {
+            out.target_logprobs = {-0.5F, -1.0F, -0.75F};
             out.argmax_ids = {3, 4, 5};
             return WARP_OK;
         };
@@ -1105,9 +1517,11 @@ TEST(EvalCoreRepeatAndJsonSafetyTest,
         opts.repeat = 3;
         opts.runtime.prefix_cache_override = true;
 
-        const EvalRunSummary sum = run_eval(opts, eng);
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_TRUE(sum.passed) << sum.error;
         EXPECT_EQ(eng.clear_cache_count, 2);
+        EXPECT_EQ(eng.live_output_slabs(), 0U);
     }
 
     // 2) ppl-gate against golden ref_ppl clears cache before pass 0 when prefix cache is not
@@ -1120,9 +1534,9 @@ TEST(EvalCoreRepeatAndJsonSafetyTest,
             tmp.path, {make_tensor<int32_t>("prompt_token_ids", "I32", {4ULL}, toks),
                        make_tensor<float>("ref_metrics", "F32", {2ULL}, ref_metrics)});
 
-        FakePipeAEngine eng;
-        eng.score_fn = [](int, const ForcedScoreRequest&, ForcedScoreResult& out) {
-            out.target_logprobs = {-1.0, -1.0, -1.0};
+        FakeCApiEngine eng;
+        eng.score_fn = [](int, const warp_request_t&, FakeScoreOutput& out) {
+            out.target_logprobs = {-1.0F, -1.0F, -1.0F};
             out.argmax_ids = {3, 4, 5};
             return WARP_OK;
         };
@@ -1130,22 +1544,25 @@ TEST(EvalCoreRepeatAndJsonSafetyTest,
         opts.mode = EvalMode::PplGate;
         opts.golden_dir = tmp.path;
 
-        const EvalRunSummary ok_sum = run_eval(opts, eng);
+        const EvalRunSummary ok_sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
         EXPECT_TRUE(ok_sum.passed) << ok_sum.error;
         EXPECT_EQ(eng.clear_cache_count, 1);
 
         // Warm prefix cache hit on ppl-gate with ref_ppl must fail cleanly.
-        FakePipeAEngine warm_eng;
-        warm_eng.score_fn = [](int, const ForcedScoreRequest&, ForcedScoreResult& out) {
-            out.prefix_hit_tokens = 2ULL;
-            out.target_logprobs = {-1.0};
+        FakeCApiEngine warm_eng;
+        warm_eng.score_fn = [](int, const warp_request_t&, FakeScoreOutput& out) {
+            out.prefix_hit_tokens = 2U;
+            out.target_logprobs = {-1.0F};
             out.argmax_ids = {5};
             return WARP_OK;
         };
         opts.runtime.prefix_cache_override = true;
-        const EvalRunSummary warm_sum = run_eval(opts, warm_eng);
+        const EvalRunSummary warm_sum =
+            run_eval_c_abi(opts, warm_eng.handle(), "synthetic-test-model", warm_eng.ops());
         EXPECT_FALSE(warm_sum.passed);
         EXPECT_NE(warm_sum.error.find("prefix cache"), std::string::npos) << warm_sum.error;
+        EXPECT_EQ(warm_eng.live_output_slabs(), 0U);
     }
 
     // 3) Invalid UTF-8 bytes in decoded_text must serialize to valid JSON without throwing.

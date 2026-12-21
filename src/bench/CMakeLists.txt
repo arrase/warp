@@ -30,13 +30,15 @@ set_target_properties(warp_bench PROPERTIES
 target_link_libraries(warp_bench
   PUBLIC warp_bench_core
   PRIVATE
+    warp_core
+    warp_llguidance_headers
+    nlohmann_json::nlohmann_json
     warp_loader
     warp_cublaslt
     warp_cublaslt_executor
     warp_kernels_dense_int4
     warp_attn
     warp_vmm
-    warp_model_gemma4_12b
     CUDA::cudart_static
 )
 

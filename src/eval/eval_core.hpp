@@ -1,6 +1,7 @@
 #pragma once
 
 #include "golden.hpp"
+#include "warp.h"
 #include "warp/result.hpp"
 #include "warp/sampling/sampling_types.hpp"
 #include "warp/scheduler/scheduler_types.hpp"
@@ -84,6 +85,9 @@ struct EvalCliParseResult {
 [[nodiscard]] EvalCliParseResult parse_eval_cli_args(std::span<const std::string_view> args);
 [[nodiscard]] warp::scheduler::SchedulerConfig
 make_scheduler_config(const EvalCliOptions& opts) noexcept;
+[[nodiscard]] warp_model_config_t make_model_config(const EvalCliOptions& opts,
+                                                    const char* model_id,
+                                                    const char* model_path) noexcept;
 
 [[nodiscard]] Result<std::vector<int32_t>> parse_tokens_csv(std::string_view csv);
 [[nodiscard]] Result<std::vector<int32_t>> load_tokens_json(const std::filesystem::path& path);
@@ -111,9 +115,51 @@ struct EvalRunSummary {
     warp::scheduler::EngineMetrics metrics{};
 };
 
-[[nodiscard]] EvalRunSummary run_eval(const EvalCliOptions& opts,
-                                      warp::scheduler::PipeAEngineFacade& engine,
-                                      const WarpVocabTable* vocab = nullptr);
+struct WarpCApiOps {
+    warp_status_t (*event_fd)(warp_engine_t*, warp_pipeline_t, int*) noexcept = nullptr;
+    warp_status_t (*models_query)(warp_engine_t*, warp_model_info_t*, uint32_t,
+                                  uint32_t*) noexcept = nullptr;
+    warp_status_t (*staging_acquire)(warp_engine_t*, uint64_t,
+                                     warp_staging_lease_t*) noexcept = nullptr;
+    warp_status_t (*staging_release)(warp_engine_t*, uint64_t) noexcept = nullptr;
+    warp_status_t (*submit)(warp_engine_t*, const warp_request_t*) noexcept = nullptr;
+    warp_status_t (*drain_events)(warp_engine_t*, warp_pipeline_t, warp_event_t*, uint32_t,
+                                  uint32_t*) noexcept = nullptr;
+    warp_status_t (*output_release)(warp_engine_t*, uint64_t) noexcept = nullptr;
+    warp_status_t (*answer_now)(warp_engine_t*, uint64_t) noexcept = nullptr;
+    warp_status_t (*metrics)(warp_engine_t*, warp_engine_metrics_t*) noexcept = nullptr;
+    warp_status_t (*cache_clear)(warp_engine_t*, const char*) noexcept = nullptr;
+    const char* (*status_message)(warp_status_t) noexcept = nullptr;
+};
+
+[[nodiscard]] inline WarpCApiOps live_warp_c_api_ops() noexcept {
+    return WarpCApiOps{
+        .event_fd = &warp_engine_event_fd,
+        .models_query = &warp_models_query,
+        .staging_acquire = &warp_staging_acquire,
+        .staging_release = &warp_staging_release,
+        .submit = &warp_submit,
+        .drain_events = &warp_drain_events,
+        .output_release = &warp_output_release,
+        .answer_now = &warp_answer_now,
+        .metrics = &warp_engine_metrics,
+        .cache_clear = &warp_cache_clear,
+        .status_message = &warp_status_message,
+    };
+}
+
+[[nodiscard]] EvalRunSummary run_eval_c_abi(const EvalCliOptions& opts, warp_engine_t* engine,
+                                            std::string_view model_id, const WarpCApiOps& ops,
+                                            const WarpVocabTable* vocab = nullptr);
+
+[[nodiscard]] inline EvalRunSummary run_eval_c_abi(const EvalCliOptions& opts,
+                                                   warp_engine_t* engine, std::string_view model_id,
+                                                   const WarpVocabTable* vocab = nullptr) {
+    return run_eval_c_abi(opts, engine, model_id, live_warp_c_api_ops(), vocab);
+}
+
+[[nodiscard]] EvalRunSummary run_distribution_agreement(const EvalCliOptions& opts,
+                                                        warp::scheduler::PipeAEngineFacade& engine);
 
 [[nodiscard]] std::string eval_summary_to_json(const EvalRunSummary& summary);
 [[nodiscard]] std::string eval_summary_to_text(const EvalRunSummary& summary);

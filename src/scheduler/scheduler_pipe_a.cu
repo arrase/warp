@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -440,13 +441,17 @@ void SchedulerPipeA::clear_slot_runtime(size_t slot_idx) noexcept {
     }
 }
 
-void SchedulerPipeA::record_validate_latency(uint64_t latency_ns) noexcept {
-    ++llg_validate_count_;
+void SchedulerPipeA::record_llg_cpu_latency(uint64_t latency_ns) noexcept {
     validate_ns_ring_[validate_ns_head_] = latency_ns;
     validate_ns_head_ = (validate_ns_head_ + 1U) % kValidateLatencyCap;
     if (validate_ns_count_ < kValidateLatencyCap) {
         ++validate_ns_count_;
     }
+}
+
+void SchedulerPipeA::record_validate_latency(uint64_t latency_ns) noexcept {
+    ++llg_validate_count_;
+    record_llg_cpu_latency(latency_ns);
 }
 
 void SchedulerPipeA::fill_all_block_tables_guard() {
@@ -567,8 +572,13 @@ SchedulerPipeA::compute_and_upload_masks_overlapped(std::span<SampledSlotMeta> m
         SlotRuntime& rt = slot_rt_[m.slot_idx];
         uint32_t* const h_mask = host_bitmask_ptr(static_cast<size_t>(m.param_idx));
         ++llg_mask_count_;
-        if (rt.llg.compute_step_mask_checked(h_mask, mask_bytes_per_slot_, vocab_size,
-                                             m.is_idle_fork, dialect) != WARP_OK) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const warp_status_t mask_st = rt.llg.compute_step_mask_checked(
+            h_mask, mask_bytes_per_slot_, vocab_size, m.is_idle_fork, dialect);
+        const auto t1 = std::chrono::steady_clock::now();
+        m.llg_cpu_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        if (mask_st != WARP_OK) {
             m.mask_error = true;
             continue;
         }
@@ -780,11 +790,16 @@ void SchedulerPipeA::commit_sampled_slot(SampledSlotMeta& meta,
             (rt.sampler.phase() == sampling::ReasoningPhase::Answer) &&
             rt.llg.is_active_for_phase(sampling::ReasoningPhase::Answer);
 
+        const bool record_overlapped_cpu =
+            (config_.llg_exec_mode == LlgExecMode::GraphOverlappedMask) &&
+            (meta.needs_mask || tool_just_triggered || thought_just_closed);
+
         if (meta.is_llg_forced) {
             if (slot.pending_ff_tokens.empty() && rt.llg.is_stopped_cleanly()) {
                 llg_stopped_now = true;
             }
         } else if (tool_just_triggered) {
+            const auto t0 = std::chrono::steady_clock::now();
             if (rt.llg.on_tool_trigger(dialect.tool_call_start_seq) != WARP_OK) {
                 ev.status = WARP_ERR_GRAMMAR;
                 ev.is_finished = true;
@@ -796,7 +811,11 @@ void SchedulerPipeA::commit_sampled_slot(SampledSlotMeta& meta,
                     ev.is_finished = true;
                 }
             }
+            const auto t1 = std::chrono::steady_clock::now();
+            meta.llg_cpu_ns += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
         } else if ((meta.needs_mask || meta.needs_llg_check) && !meta.bypassed_idle_thought) {
+            const auto t0 = std::chrono::steady_clock::now();
             if (rt.llg.consume_token(static_cast<uint32_t>(ev.token_id)) != WARP_OK) {
                 ev.status = WARP_ERR_GRAMMAR;
                 ev.is_finished = true;
@@ -808,11 +827,22 @@ void SchedulerPipeA::commit_sampled_slot(SampledSlotMeta& meta,
                     ev.is_finished = true;
                 }
             }
+            const auto t1 = std::chrono::steady_clock::now();
+            meta.llg_cpu_ns += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
         } else if (thought_just_closed && !ev.is_finished && !hit_ctx) {
+            const auto t0 = std::chrono::steady_clock::now();
             if (rt.llg.compute_and_consume_ff_tokens(new_ff, kMaxFfTokensQuery) != WARP_OK) {
                 ev.status = WARP_ERR_GRAMMAR;
                 ev.is_finished = true;
             }
+            const auto t1 = std::chrono::steady_clock::now();
+            meta.llg_cpu_ns += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        }
+
+        if (record_overlapped_cpu && ev.status == WARP_OK) {
+            record_llg_cpu_latency(meta.llg_cpu_ns);
         }
     }
 
@@ -1744,6 +1774,8 @@ warp_status_t SchedulerPipeA::answer_now(uint64_t request_id) {
 
 warp_status_t SchedulerPipeA::clear_cache() {
     core_.clear_cache();
+    validate_ns_count_ = 0U;
+    validate_ns_head_ = 0U;
     (void)backend_->reservoir().trim_free_pool(0U);
     return WARP_OK;
 }
