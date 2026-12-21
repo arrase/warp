@@ -598,7 +598,6 @@ TEST(C99EngineHostTest, SubmitOwnershipRetentionOnErrorAndGenerationalHandles) {
 TEST(C99EngineHostTest, BackpressureCancelAndDestroyNeverDeadlockAndDropZeroEvents) {
     std::shared_ptr<FakeFacadeCounters> counters;
     OutputSlabPoolConfig small_slabs{
-        .mode = OutputSlabMode::MultiClass,
         .class0_slots = 32U,
         .class1_slots = 4U,
         .class2_slots = 4U,
@@ -708,7 +707,6 @@ TEST(C99EngineHostTest, BackpressureCancelAndDestroyNeverDeadlockAndDropZeroEven
 TEST(C99EngineHostTest, ScoreForcedChunkStreamingOver4KiBSlabs) {
     std::shared_ptr<FakeFacadeCounters> counters;
     OutputSlabPoolConfig small_slabs{
-        .mode = OutputSlabMode::MultiClass,
         .class0_slots = 8U,
         .class1_slots = 4U,
         .class2_slots = 2U, // Only 2x 4KiB slabs -> forces slab backpressure & recycling!
@@ -900,7 +898,6 @@ TEST(C99EngineHostTest, DekkerEventFdCoalescesWritesAcrossStreamingBurst) {
 TEST(C99EngineHostTest, ScoreForcedCacheClearCancelZeroAndQueuedAnswerNow) {
     std::shared_ptr<FakeFacadeCounters> counters;
     OutputSlabPoolConfig tiny_score_slabs{
-        .mode = OutputSlabMode::MultiClass,
         .class0_slots = 8U,
         .class1_slots = 4U,
         .class2_slots = 1U, // Single 4 KiB slab forces backpressure after chunk 0!

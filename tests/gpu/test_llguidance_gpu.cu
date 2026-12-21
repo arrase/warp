@@ -64,37 +64,6 @@ struct LlgMatcherDeleter {
 };
 using UniqueLlgMatcher = std::unique_ptr<LlgMatcher, LlgMatcherDeleter>;
 
-class ScopedEnvVar {
-  public:
-    ScopedEnvVar(const char* name, const char* value) : name_(name) {
-        if (const char* old = std::getenv(name); old != nullptr) {
-            had_old_ = true;
-            old_val_ = old;
-        }
-        if (value != nullptr) {
-            (void)::setenv(name, value, 1);
-        } else {
-            (void)::unsetenv(name);
-        }
-    }
-
-    ~ScopedEnvVar() noexcept {
-        if (had_old_) {
-            (void)::setenv(name_.c_str(), old_val_.c_str(), 1);
-        } else {
-            (void)::unsetenv(name_.c_str());
-        }
-    }
-
-    ScopedEnvVar(const ScopedEnvVar&) = delete;
-    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
-
-  private:
-    std::string name_;
-    std::string old_val_;
-    bool had_old_ = false;
-};
-
 // ---- Strict RFC 8259 JSON parser (self-contained, zero external header deps) ----
 
 struct JsonValue {
@@ -989,13 +958,13 @@ TEST(LlguidanceGpuMatrixTest, FullPhase08Sm120VerificationMatrix) {
         EXPECT_GT(n_ff, 0) << "tokenize_is_canonical() must be true for ff_tokens";
     }
 
-    // Create default engine (GraphOverlappedMask + MultiRowDecodeGraph) for Scenarios 2a, 3, 4, 5, 7.
+    // Create locked engine (GraphOverlappedMask + MultiRowDecodeGraph) for Scenarios 2–7.
     UniqueWarpEngine engine;
     int event_fd = -1;
     ASSERT_NO_FATAL_FAILURE(ctx.create_loaded_engine(engine, event_fd, 4U));
 
     // =========================================================================
-    // 2a. Nested JSON Schema (objects/arrays/enums/ints) + ff_tokens + SCORE_FORCED
+    // 2. Nested JSON Schema (objects/arrays/enums/ints) + ff_tokens + SCORE_FORCED KV parity
     // =========================================================================
     constexpr const char* kNestedSchema =
         R"({"type":"object","properties":{)"
@@ -1532,60 +1501,85 @@ TEST(LlguidanceGpuMatrixTest, FullPhase08Sm120VerificationMatrix) {
         EXPECT_FALSE(ok_run.tokens.empty());
     }
 
-    // Capture single-transform GraphOverlappedMask oracle for Scenario 6 before tearing down the
-    // default engine (applies softcap=30.0 + logit_bias strictly once upfront with bitmask).
-    constexpr const char* kStrictCodeSchema =
-        R"({"type":"object","properties":{"code":{"type":"integer","minimum":100,"maximum":999},"tag":{"type":"string","enum":["ALPHA","BETA"]}},"required":["code","tag"],"additionalProperties":false})";
-    const std::vector<int32_t> prose_prompt =
-        ctx.encode("\xFF<bos>\xFF<|turn>user\nWrite a cheerful poem about sunshine and "
-                   "oceans.\xFF<turn|>\n"
-                   "\xFF<|turn>model\n\xFF<|channel>thought\n\xFF<channel|>");
+    // =========================================================================
+    // 6. Mixed-batch T == 0 + T > 0 GraphOverlappedMask fidelity & B=1 oracle parity
+    //    (B = 2 greedy T=0 + stochastic T=0.8, top_logprobs = 20, +3.0F allowed-token logit_bias,
+    //     verified against independent single-request B=1 oracles and fresh LlgMatcher*)
+    // =========================================================================
+    {
+        constexpr const char* kStrictCodeSchema =
+            R"({"type":"object","properties":{"code":{"type":"integer","minimum":100,"maximum":999},"tag":{"type":"string","enum":["ALPHA","BETA"]}},"required":["code","tag"],"additionalProperties":false})";
+        const std::vector<int32_t> prose_prompt =
+            ctx.encode("\xFF<bos>\xFF<|turn>user\nWrite a cheerful poem about sunshine and "
+                       "oceans.\xFF<turn|>\n"
+                       "\xFF<|turn>model\n\xFF<|channel>thought\n\xFF<channel|>");
 
-    const auto tok_lbrace = ctx.vocab.find_token_id("{");
-    const auto tok_digit1 = ctx.vocab.find_token_id("1");
-    const std::vector<int32_t> alpha_toks = ctx.encode("ALPHA");
-    ASSERT_TRUE(tok_lbrace.has_value());
-    ASSERT_TRUE(tok_digit1.has_value());
-    ASSERT_FALSE(alpha_toks.empty());
-    const std::array<warp_logit_bias_t, 3> allowed_biases = {{
-        {.token_id = *tok_lbrace, .bias = 3.0F},
-        {.token_id = *tok_digit1, .bias = 3.0F},
-        {.token_id = alpha_toks.front(), .bias = 3.0F},
-    }};
-    const std::unordered_set<int32_t> biased_allowed_ids = {
-        *tok_lbrace,
-        *tok_digit1,
-        alpha_toks.front(),
-    };
+        const auto tok_lbrace = ctx.vocab.find_token_id("{");
+        const auto tok_digit1 = ctx.vocab.find_token_id("1");
+        const std::vector<int32_t> alpha_toks = ctx.encode("ALPHA");
+        ASSERT_TRUE(tok_lbrace.has_value());
+        ASSERT_TRUE(tok_digit1.has_value());
+        ASSERT_FALSE(alpha_toks.empty());
+        const std::array<warp_logit_bias_t, 3> allowed_biases = {{
+            {.token_id = *tok_lbrace, .bias = 3.0F},
+            {.token_id = *tok_digit1, .bias = 3.0F},
+            {.token_id = alpha_toks.front(), .bias = 3.0F},
+        }};
+        const std::unordered_set<int32_t> biased_allowed_ids = {
+            *tok_lbrace,
+            *tok_digit1,
+            alpha_toks.front(),
+        };
 
-    auto run_mixed_batch_s6 = [&](warp_engine_t* eng, int efd, GeneratedRun& out_greedy,
-                                  GeneratedRun& out_stoch) {
-        ASSERT_EQ(warp_cache_clear(eng, nullptr), WARP_OK);
+        auto make_greedy_req = [&](LlgMatcher* matcher) {
+            warp_request_t req =
+                ctx.make_gen_req(prose_prompt, 64U, matcher, WARP_REQ_FLAG_NONE, 0.0F);
+            req.top_logprobs = 10U;
+            return req;
+        };
+        auto make_stoch_req = [&](LlgMatcher* matcher) {
+            warp_request_t req =
+                ctx.make_gen_req(prose_prompt, 64U, matcher, WARP_REQ_FLAG_NONE, 0.8F);
+            req.top_k = 64;
+            req.top_p = 0.95F;
+            req.seed = 424242ULL;
+            req.top_logprobs = WARP_MAX_TOP_LOGPROBS;
+            req.logit_biases = allowed_biases.data();
+            req.logit_bias_count = static_cast<uint32_t>(allowed_biases.size());
+            return req;
+        };
+
+        // Independent B = 1 single-request oracles for greedy and stochastic rows.
+        ASSERT_EQ(warp_cache_clear(engine.get(), nullptr), WARP_OK);
+        UniqueLlgMatcher ora_m_greedy = ctx.make_matcher("json_schema", kStrictCodeSchema);
+        warp_request_t ora_req_greedy = make_greedy_req(ora_m_greedy.get());
+        const GeneratedRun oracle_greedy =
+            ctx.run_single(engine.get(), event_fd, ora_req_greedy, ora_m_greedy);
+
+        ASSERT_EQ(warp_cache_clear(engine.get(), nullptr), WARP_OK);
+        UniqueLlgMatcher ora_m_stoch = ctx.make_matcher("json_schema", kStrictCodeSchema);
+        warp_request_t ora_req_stoch = make_stoch_req(ora_m_stoch.get());
+        const GeneratedRun oracle_stoch =
+            ctx.run_single(engine.get(), event_fd, ora_req_stoch, ora_m_stoch);
+
+        // Mixed B = 2 batch (greedy T = 0 + stochastic T = 0.8 with top_logprobs = 20).
+        ASSERT_EQ(warp_cache_clear(engine.get(), nullptr), WARP_OK);
+        const warp_engine_metrics_t before = ctx.query_metrics(engine.get());
+
         UniqueLlgMatcher m_greedy = ctx.make_matcher("json_schema", kStrictCodeSchema);
         UniqueLlgMatcher m_stoch = ctx.make_matcher("json_schema", kStrictCodeSchema);
+        warp_request_t req_greedy = make_greedy_req(m_greedy.get());
+        warp_request_t req_stoch = make_stoch_req(m_stoch.get());
 
-        warp_request_t req_greedy =
-            ctx.make_gen_req(prose_prompt, 64U, m_greedy.get(), WARP_REQ_FLAG_NONE, 0.0F);
-        req_greedy.top_logprobs = 10U;
-
-        warp_request_t req_stoch =
-            ctx.make_gen_req(prose_prompt, 64U, m_stoch.get(), WARP_REQ_FLAG_NONE, 0.8F);
-        req_stoch.top_k = 64;
-        req_stoch.top_p = 0.95F;
-        req_stoch.seed = 424242ULL;
-        req_stoch.top_logprobs = WARP_MAX_TOP_LOGPROBS;
-        req_stoch.logit_biases = allowed_biases.data();
-        req_stoch.logit_bias_count = static_cast<uint32_t>(allowed_biases.size());
-
-        ASSERT_EQ(warp_submit(eng, &req_greedy), WARP_OK);
+        ASSERT_EQ(warp_submit(engine.get(), &req_greedy), WARP_OK);
         (void)m_greedy.release();
-        ASSERT_EQ(warp_submit(eng, &req_stoch), WARP_OK);
+        ASSERT_EQ(warp_submit(engine.get(), &req_stoch), WARP_OK);
         (void)m_stoch.release();
 
         std::unordered_map<uint64_t, GeneratedRun> runs;
         int finished_reqs = 0;
         ctx.drain_until(
-            eng, efd, [&]() { return finished_reqs >= 2; },
+            engine.get(), event_fd, [&]() { return finished_reqs >= 2; },
             [&](const warp_event_t& ev) {
                 GeneratedRun& dst = runs[ev.request_id];
                 CapturedEvent ce{.ev = ev, .top_logprobs = {}};
@@ -1606,145 +1600,72 @@ TEST(LlguidanceGpuMatrixTest, FullPhase08Sm120VerificationMatrix) {
             });
         ASSERT_TRUE(runs.contains(req_greedy.request_id));
         ASSERT_TRUE(runs.contains(req_stoch.request_id));
-        out_greedy = std::move(runs.at(req_greedy.request_id));
-        out_stoch = std::move(runs.at(req_stoch.request_id));
-    };
-
-    GeneratedRun oracle_s6_greedy{};
-    GeneratedRun oracle_s6_stoch{};
-    ASSERT_NO_FATAL_FAILURE(
-        run_mixed_batch_s6(engine.get(), event_fd, oracle_s6_greedy, oracle_s6_stoch));
-    EXPECT_EQ(oracle_s6_greedy.terminal_status, WARP_OK);
-    EXPECT_EQ(oracle_s6_stoch.terminal_status, WARP_OK);
-
-    // Release default engine before instantiating Gate B (step) and Gate A (optimistic) engines
-    // so peak VRAM stays bounded to a single loaded 12B model.
-    engine.reset();
-    event_fd = -1;
-
-    // =========================================================================
-    // 2b. Gate B KV-Consistency: MultiRowDecodeGraph vs StepByStepForced (WARP_GATE_B_MODE=step)
-    // =========================================================================
-    {
-        const ScopedEnvVar gate_b_step("WARP_GATE_B_MODE", "step");
-        ASSERT_NO_FATAL_FAILURE(ctx.create_loaded_engine(engine, event_fd, 2U));
-
-        UniqueLlgMatcher matcher = ctx.make_matcher("json_schema", kNestedSchema);
-        warp_request_t req = ctx.make_gen_req(json_prompt, 192U);
-        const GeneratedRun json_step_run = ctx.run_single(engine.get(), event_fd, req, matcher);
-
-        EXPECT_EQ(json_step_run.terminal_status, WARP_OK);
-        const std::string step_text = ctx.decode_answer_stripping_eos(json_step_run.tokens);
-        ASSERT_NO_FATAL_FAILURE(verify_nested_json_schema(step_text));
-        EXPECT_EQ(json_multi_run.tokens, json_step_run.tokens)
-            << "MultiRowDecodeGraph diverged from StepByStepForced under greedy T=0";
-
-        ASSERT_EQ(json_multi_run.events.size(), json_step_run.events.size());
-        for (size_t i = 0U; i < json_multi_run.events.size(); ++i) {
-            const warp_event_t& a = json_multi_run.events[i].ev;
-            const warp_event_t& b = json_step_run.events[i].ev;
-            if ((a.flags & WARP_EVENT_FLAG_FORCED) == 0U &&
-                (b.flags & WARP_EVENT_FLAG_FORCED) == 0U) {
-                EXPECT_NEAR(a.logprob, b.logprob, 0.05F)
-                    << "non-forced logprob drift at step " << i;
-            }
-        }
-
-        engine.reset();
-        event_fd = -1;
-    }
-
-    // =========================================================================
-    // 6. Mixed-batch T == 0 + T > 0 optimistic rejection resampling
-    //    (WARP_GATE_A_MODE=optimistic, top_logprobs=20, logit_bias on allowed tokens,
-    //     compared directly against single-transform GraphOverlappedMask oracle)
-    // =========================================================================
-    {
-        const ScopedEnvVar gate_a_opt("WARP_GATE_A_MODE", "optimistic");
-        ASSERT_NO_FATAL_FAILURE(ctx.create_loaded_engine(engine, event_fd, 2U));
-
-        const warp_engine_metrics_t before = ctx.query_metrics(engine.get());
-        GeneratedRun opt_greedy{};
-        GeneratedRun opt_stoch{};
-        ASSERT_NO_FATAL_FAILURE(run_mixed_batch_s6(engine.get(), event_fd, opt_greedy, opt_stoch));
+        const GeneratedRun& batch_greedy = runs.at(req_greedy.request_id);
+        const GeneratedRun& batch_stoch = runs.at(req_stoch.request_id);
 
         const warp_engine_metrics_t after = ctx.query_metrics(engine.get());
-        EXPECT_GT(after.llg_validate_count, before.llg_validate_count);
+        EXPECT_GT(after.llg_mask_count, before.llg_mask_count);
         EXPECT_GT(after.llg_validate_p50_ns, 0ULL);
-        EXPECT_GT(after.llg_reject_count, before.llg_reject_count)
-            << "expected optimistic rejections on prose prompt with strict JSON schema";
         EXPECT_EQ(after.output_slabs_live, 0ULL);
 
-        auto count_non_forced_rejects = [](const GeneratedRun& run) noexcept {
-            size_t cnt = 0U;
-            for (const CapturedEvent& ce : run.events) {
-                if ((ce.ev.flags & WARP_EVENT_FLAG_GRAMMAR_MUTATED) != 0U &&
-                    (ce.ev.flags & WARP_EVENT_FLAG_FORCED) == 0U) {
-                    ++cnt;
+        // Verify exact B = 2 vs B = 1 oracle parity (no T == 0 / T > 0 cross-row corruption).
+        auto verify_matches_oracle = [](const GeneratedRun& got, const GeneratedRun& ora,
+                                        const char* label) {
+            EXPECT_EQ(got.terminal_status, WARP_OK) << label;
+            EXPECT_EQ(ora.terminal_status, WARP_OK) << label;
+            EXPECT_EQ(got.tokens, ora.tokens) << label << " token divergence vs B=1 oracle";
+            ASSERT_EQ(got.events.size(), ora.events.size()) << label;
+            for (size_t i = 0U; i < got.events.size(); ++i) {
+                const CapturedEvent& g = got.events[i];
+                const CapturedEvent& o = ora.events[i];
+                EXPECT_EQ(g.ev.token_id, o.ev.token_id) << label << " step " << i;
+                EXPECT_NEAR(g.ev.logprob, o.ev.logprob, 1e-4F) << label << " step " << i;
+                ASSERT_EQ(g.top_logprobs.size(), o.top_logprobs.size()) << label << " step " << i;
+                for (size_t k = 0U; k < g.top_logprobs.size(); ++k) {
+                    EXPECT_EQ(g.top_logprobs[k].token_id, o.top_logprobs[k].token_id)
+                        << label << " top_logprobs[" << k << "] step " << i;
+                    EXPECT_NEAR(g.top_logprobs[k].logprob, o.top_logprobs[k].logprob, 1e-4F)
+                        << label << " top_logprobs[" << k << "] step " << i;
                 }
             }
-            return cnt;
         };
-        EXPECT_GT(count_non_forced_rejects(opt_greedy), 0U)
-            << "expected at least one optimistic rejection on greedy row";
-        EXPECT_GT(count_non_forced_rejects(opt_stoch), 0U)
-            << "expected at least one optimistic rejection on stochastic row";
+        verify_matches_oracle(batch_greedy, oracle_greedy, "mixed-B2-greedy");
+        verify_matches_oracle(batch_stoch, oracle_stoch, "mixed-B2-stoch");
 
-        // Verify logit-safe resampling (no double softcap or double logit_bias) against the
-        // single-transform GraphOverlappedMask oracle on rejected stochastic steps while prefixes
-        // match identically.
-        size_t verified_rejected_steps = 0U;
-        bool saw_biased_allowed_in_rejected_top_lp = false;
-        const size_t min_events = std::min(opt_stoch.events.size(), oracle_s6_stoch.events.size());
-        for (size_t i = 0U; i < min_events; ++i) {
-            const CapturedEvent& opt_ce = opt_stoch.events[i];
-            const CapturedEvent& ora_ce = oracle_s6_stoch.events[i];
-            const bool is_rejected = (opt_ce.ev.flags & WARP_EVENT_FLAG_GRAMMAR_MUTATED) != 0U &&
-                                     (opt_ce.ev.flags & WARP_EVENT_FLAG_FORCED) == 0U;
-            if (is_rejected) {
-                ++verified_rejected_steps;
-                EXPECT_EQ(opt_ce.ev.token_id, ora_ce.ev.token_id)
-                    << "rejected stochastic token diverged from single-transform oracle at step "
-                    << i;
-                EXPECT_NEAR(opt_ce.ev.logprob, ora_ce.ev.logprob, 1e-4F)
-                    << "rejected stochastic logprob diverged (double softcap/bias?) at step " << i;
-                ASSERT_EQ(opt_ce.top_logprobs.size(), ora_ce.top_logprobs.size()) << "step " << i;
-                for (size_t k = 0U; k < opt_ce.top_logprobs.size(); ++k) {
-                    EXPECT_EQ(opt_ce.top_logprobs[k].token_id, ora_ce.top_logprobs[k].token_id)
-                        << "top_logprobs[" << k << "] token_id mismatch at step " << i;
-                    EXPECT_NEAR(opt_ce.top_logprobs[k].logprob, ora_ce.top_logprobs[k].logprob,
-                                1e-4F)
-                        << "top_logprobs[" << k << "] logprob mismatch at step " << i;
-                    if (biased_allowed_ids.contains(opt_ce.top_logprobs[k].token_id)) {
-                        saw_biased_allowed_in_rejected_top_lp = true;
-                    }
-                }
-            }
-            if (opt_ce.ev.token_id != ora_ce.ev.token_id) {
-                break; // Unmasked-accepted stochastic step legitimately drew from unmasked CDF.
-            }
-        }
-        EXPECT_GT(verified_rejected_steps, 0U)
-            << "expected >= 1 rejected stochastic step matched against single-transform oracle";
-        EXPECT_TRUE(saw_biased_allowed_in_rejected_top_lp)
-            << "expected a +3.0F biased schema-allowed token inside rejected step top_logprobs";
-
-        for (const GeneratedRun* run_ptr : {&opt_greedy, &opt_stoch}) {
+        // Verify 0 grammar-forbidden tokens leak into top_logprobs and valid schema output.
+        bool saw_biased_allowed_in_stoch_top_lp = false;
+        for (const auto& [run_ptr, is_stoch] :
+             {std::pair{&batch_greedy, false}, std::pair{&batch_stoch, true}}) {
             const GeneratedRun& run = *run_ptr;
             EXPECT_EQ(run.terminal_status, WARP_OK);
             EXPECT_FALSE(run.tokens.empty());
 
+            UniqueLlgMatcher ref = ctx.make_matcher("json_schema", kStrictCodeSchema);
             bool saw_top_lp = false;
             for (const CapturedEvent& ce : run.events) {
                 EXPECT_TRUE(std::isfinite(ce.ev.logprob));
                 EXPECT_LE(ce.ev.logprob, 1e-3F);
-                if (!ce.top_logprobs.empty()) {
+                const bool is_forced = (ce.ev.flags & WARP_EVENT_FLAG_FORCED) != 0U;
+                if (!is_forced && !ce.top_logprobs.empty()) {
                     saw_top_lp = true;
                     for (const warp_top_logprob_t& entry : ce.top_logprobs) {
                         EXPECT_GE(entry.token_id, 0);
                         EXPECT_TRUE(std::isfinite(entry.logprob));
                         EXPECT_LE(entry.logprob, 1e-3F);
+                        const auto tok_u32 = static_cast<LlgToken>(entry.token_id);
+                        EXPECT_EQ(llg_matcher_validate_tokens(ref.get(), &tok_u32, 1U), 1)
+                            << "grammar-forbidden token " << entry.token_id
+                            << " leaked into top_logprobs";
+                        if (is_stoch && biased_allowed_ids.contains(entry.token_id)) {
+                            saw_biased_allowed_in_stoch_top_lp = true;
+                        }
                     }
+                }
+                if (ce.ev.token_id >= 0) {
+                    const int32_t rc =
+                        llg_matcher_consume_token(ref.get(), static_cast<LlgToken>(ce.ev.token_id));
+                    EXPECT_GE(rc, 0) << "emitted token " << ce.ev.token_id
+                                     << " rejected by independent LlgMatcher";
                 }
             }
             EXPECT_TRUE(saw_top_lp);
@@ -1763,6 +1684,8 @@ TEST(LlguidanceGpuMatrixTest, FullPhase08Sm120VerificationMatrix) {
             const std::string& tag = obj.at("tag").as_string();
             EXPECT_TRUE(tag == "ALPHA" || tag == "BETA") << tag;
         }
+        EXPECT_TRUE(saw_biased_allowed_in_stoch_top_lp)
+            << "expected a +3.0F biased schema-allowed token inside stochastic top_logprobs";
 
         ASSERT_EQ(warp_cache_clear(engine.get(), nullptr), WARP_OK);
         const warp_engine_metrics_t final_m = ctx.query_metrics(engine.get());

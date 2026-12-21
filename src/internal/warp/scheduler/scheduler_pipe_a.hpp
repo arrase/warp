@@ -91,12 +91,9 @@ class SchedulerPipeA final : public PipeAEngineFacade {
         int param_idx = 0;
         bool will_sample = true;
         bool is_reasoning_forced = false;
-        bool is_llg_forced = false;
         bool needs_mask = false;
-        bool needs_llg_check = false;
         bool is_idle_fork = false;
         bool mask_error = false;
-        bool resampled = false;
         bool bypassed_idle_thought = false;
         uint64_t llg_cpu_ns = 0ULL;
         sampling::ReasoningPhase pre_phase = sampling::ReasoningPhase::Answer;
@@ -128,14 +125,10 @@ class SchedulerPipeA final : public PipeAEngineFacade {
                                                            cudaStream_t stream) noexcept;
     [[nodiscard]] warp_status_t
     compute_and_upload_masks_overlapped(std::span<SampledSlotMeta> metas);
-    [[nodiscard]] warp_status_t
-    validate_and_resample_optimistic(std::span<SampledSlotMeta> metas,
-                                     std::span<sampling::SamplingTokenResult> sampled_results);
     void commit_sampled_slot(SampledSlotMeta& meta, const sampling::SamplingTokenResult& gpu_res,
                              int kv_len_after, std::vector<StepEvent>& out_events,
                              bool& out_finished, std::vector<PendingFfEnqueue>& out_ff_enqueues);
     void record_llg_cpu_latency(uint64_t latency_ns) noexcept;
-    void record_validate_latency(uint64_t latency_ns) noexcept;
 
     [[nodiscard]] warp_status_t capture_decode_graph(int bucket_rows);
     [[nodiscard]] warp_status_t upload_stage_async(size_t bytes);
@@ -199,9 +192,7 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     std::array<uint64_t, kValidateLatencyCap> validate_ns_ring_{};
     size_t validate_ns_count_ = 0U;
     size_t validate_ns_head_ = 0U;
-    uint64_t llg_validate_count_ = 0ULL;
     uint64_t llg_mask_count_ = 0ULL;
-    uint64_t llg_reject_count_ = 0ULL;
     uint64_t llg_ff_tokens_total_ = 0ULL;
 };
 

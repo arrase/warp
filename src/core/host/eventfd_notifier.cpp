@@ -9,7 +9,7 @@
 
 namespace warp::core {
 
-EventFdNotifier::EventFdNotifier(EventFdPolicy policy) noexcept : policy_(policy) {
+EventFdNotifier::EventFdNotifier() noexcept {
     fd_ = ::eventfd(0U, EFD_NONBLOCK | EFD_CLOEXEC);
     if (fd_ < 0) {
         init_errno_ = errno;
@@ -43,11 +43,6 @@ void EventFdNotifier::write_one() noexcept {
 }
 
 void EventFdNotifier::notify_after_push() noexcept {
-    if (policy_ == EventFdPolicy::UnconditionalBatch) {
-        write_one();
-        return;
-    }
-
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (consumer_armed_.load(std::memory_order_relaxed) != 0U &&
         consumer_armed_.exchange(0U, std::memory_order_relaxed) != 0U) {

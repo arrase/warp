@@ -35,9 +35,6 @@ struct PrefillPlan {
     int kv_len_after = 0;
     std::vector<int32_t> chunk_tokens;
     bool is_final_prompt_chunk = false;
-    bool is_ff_burst = false;
-    int ff_token_count = 0;
-    bool sample_last_row = true;
 };
 
 struct DecodeSlotSlice {
@@ -147,7 +144,6 @@ class SchedulerCore {
     void clear_cache();
 
     void enqueue_ff_tokens(size_t slot_idx, std::span<const int32_t> tokens, bool grammar_stopped);
-    void pop_front_ff_token(size_t slot_idx) noexcept;
 
     // Reserves kEstimatedBytesPerGraph upfront before lazily capturing a decode graph width.
     [[nodiscard]] bool should_capture_graph(int bucket_rows);

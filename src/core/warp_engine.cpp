@@ -13,7 +13,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <exception>
@@ -46,34 +45,6 @@ constexpr std::chrono::milliseconds kIdleWaitTimeout{250};
         return 0ULL;
     }
     return (static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL) + static_cast<uint64_t>(ts.tv_nsec);
-}
-
-[[nodiscard]] std::string_view env_str(const char* name) noexcept {
-    const char* val = std::getenv(name);
-    return (val != nullptr) ? std::string_view(val) : std::string_view{};
-}
-
-[[nodiscard]] GateKnobs read_gate_knobs() noexcept {
-    GateKnobs knobs{};
-    if (env_str("WARP_GATE_A_MODE") == "optimistic") {
-        knobs.llg_exec_mode = scheduler::LlgExecMode::OptimisticResample;
-    }
-    const std::string_view gate_b = env_str("WARP_GATE_B_MODE");
-    if (gate_b == "prefill") {
-        knobs.ff_tokens_mode = scheduler::FfTokensMode::PrefillChunkBurst;
-    } else if (gate_b == "step") {
-        knobs.ff_tokens_mode = scheduler::FfTokensMode::StepByStepForced;
-    }
-    if (env_str("WARP_GATE_C_EVENTFD") == "unconditional") {
-        knobs.eventfd_policy = EventFdPolicy::UnconditionalBatch;
-    }
-    if (env_str("WARP_GATE_C_WAIT") == "spin") {
-        knobs.wait_policy = SchedulerWaitPolicy::ShortPauseSpin;
-    }
-    if (env_str("WARP_GATE_D_SLAB") == "unified") {
-        knobs.output_slab_mode = OutputSlabMode::Unified4KiB;
-    }
-    return knobs;
 }
 
 template <size_t N> void copy_cstr(char (&dst)[N], std::string_view src) noexcept {
@@ -252,15 +223,14 @@ void cancel_command_completion(ControlCommand& cmd) noexcept {
 
 } // namespace
 
-WarpEngine::WarpEngine(PrivateTag, const warp_prober_result_t& prober, const GateKnobs& knobs,
-                       uint64_t spsc_capacity, std::unique_ptr<StagingLeasePool> staging_pool,
+WarpEngine::WarpEngine(PrivateTag, const warp_prober_result_t& prober, uint64_t spsc_capacity,
+                       std::unique_ptr<StagingLeasePool> staging_pool,
                        OutputSlabPoolConfig slab_cfg, ModelLoaderFn model_loader,
                        uint32_t max_queue_depth, bool using_cuda_pinned)
-    : spsc_ring_(spsc_capacity), eventfd_(knobs.eventfd_policy), output_slabs_(slab_cfg),
-      control_channel_(knobs.wait_policy), staging_pool_(std::move(staging_pool)),
+    : spsc_ring_(spsc_capacity), output_slabs_(slab_cfg), staging_pool_(std::move(staging_pool)),
       model_loader_(std::move(model_loader)), prober_result_(prober),
       max_queue_depth_(max_queue_depth > 0U ? max_queue_depth : kDefaultMaxQueueDepth),
-      using_cuda_pinned_(using_cuda_pinned), knobs_(knobs) {}
+      using_cuda_pinned_(using_cuda_pinned) {}
 
 WarpEngine::~WarpEngine() noexcept {
     shutdown();
@@ -273,7 +243,6 @@ warp_status_t WarpEngine::create_impl(const warp_engine_options_t* opts,
                                       const OutputSlabPoolConfig* slab_override,
                                       bool using_cuda_pinned, std::unique_ptr<WarpEngine>& out) {
     out.reset();
-    const GateKnobs knobs = read_gate_knobs();
     const uint64_t spsc_cap = (opts != nullptr && opts->spsc_ring_capacity > 0U)
                                   ? static_cast<uint64_t>(opts->spsc_ring_capacity)
                                   : SpscRing::kDefaultCapacity;
@@ -290,14 +259,10 @@ warp_status_t WarpEngine::create_impl(const warp_engine_options_t* opts,
         return staging_pool->init_status();
     }
 
-    OutputSlabPoolConfig slab_cfg{};
-    if (slab_override != nullptr) {
-        slab_cfg = *slab_override;
-    } else {
-        slab_cfg.mode = knobs.output_slab_mode;
-    }
+    const OutputSlabPoolConfig slab_cfg =
+        (slab_override != nullptr) ? *slab_override : OutputSlabPoolConfig{};
 
-    auto engine = std::make_unique<WarpEngine>(PrivateTag{}, prober, knobs, spsc_cap,
+    auto engine = std::make_unique<WarpEngine>(PrivateTag{}, prober, spsc_cap,
                                                std::move(staging_pool), slab_cfg, std::move(loader),
                                                max_queue_depth, using_cuda_pinned);
     if (!engine->eventfd_.valid()) {
@@ -975,8 +940,6 @@ void WarpEngine::handle_model_load(ControlCommand& cmd) {
     sched_cfg.eval_lm_head_micro_batch = static_cast<int>(payload->eval_lm_head_micro_batch);
     sched_cfg.enable_prefix_cache = (payload->flags & WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE) == 0U;
     sched_cfg.enable_cuda_graphs = (payload->flags & WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS) == 0U;
-    sched_cfg.llg_exec_mode = knobs_.llg_exec_mode;
-    sched_cfg.ff_tokens_mode = knobs_.ff_tokens_mode;
 
     try {
         ModelLoadOutcome outcome = model_loader_(cfg, sched_cfg, prober_result_);

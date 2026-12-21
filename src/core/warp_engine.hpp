@@ -47,14 +47,6 @@ template <typename Fn> [[nodiscard]] warp_status_t ffi_guard(Fn&& fn) noexcept {
     }
 }
 
-struct GateKnobs {
-    scheduler::LlgExecMode llg_exec_mode = scheduler::LlgExecMode::GraphOverlappedMask;
-    scheduler::FfTokensMode ff_tokens_mode = scheduler::FfTokensMode::MultiRowDecodeGraph;
-    EventFdPolicy eventfd_policy = EventFdPolicy::DekkerCoalesced;
-    SchedulerWaitPolicy wait_policy = SchedulerWaitPolicy::Blocking;
-    OutputSlabMode output_slab_mode = OutputSlabMode::MultiClass;
-};
-
 struct ModelLoadOutcome {
     std::unique_ptr<scheduler::PipeAEngineFacade> facade;
     uint64_t vram_kv_budget_bytes = 0ULL;
@@ -180,10 +172,9 @@ class WarpEngine {
     };
 
   public:
-    WarpEngine(PrivateTag, const warp_prober_result_t& prober, const GateKnobs& knobs,
-               uint64_t spsc_capacity, std::unique_ptr<StagingLeasePool> staging_pool,
-               OutputSlabPoolConfig slab_cfg, ModelLoaderFn model_loader, uint32_t max_queue_depth,
-               bool using_cuda_pinned);
+    WarpEngine(PrivateTag, const warp_prober_result_t& prober, uint64_t spsc_capacity,
+               std::unique_ptr<StagingLeasePool> staging_pool, OutputSlabPoolConfig slab_cfg,
+               ModelLoaderFn model_loader, uint32_t max_queue_depth, bool using_cuda_pinned);
 
   private:
     static constexpr uint32_t kDefaultMaxQueueDepth = 256U;
@@ -255,7 +246,6 @@ class WarpEngine {
     bool shutting_down_ = false;
     bool active_score_cancelled_ = false;
     bool worker_started_ = false;
-    GateKnobs knobs_{};
 };
 
 [[nodiscard]] warp_status_t create_test_engine(const warp_engine_options_t* opts,

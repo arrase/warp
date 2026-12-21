@@ -14,25 +14,17 @@
 
 namespace warp::core {
 
-OutputSlabPool::OutputSlabPool(OutputSlabPoolConfig cfg) : mode_(cfg.mode) {
-    std::array<uint32_t, kOutputSlabMaxClasses> slot_bytes{};
-    std::array<uint32_t, kOutputSlabMaxClasses> slot_counts{};
-
-    if (mode_ == OutputSlabMode::MultiClass) {
-        class_count_ = kOutputSlabMaxClasses;
-        slot_bytes = {kOutputSlabClass0Bytes, kOutputSlabClass1Bytes, kOutputSlabClass2Bytes};
-        slot_counts = {cfg.class0_slots, cfg.class1_slots, cfg.class2_slots};
-    } else {
-        class_count_ = 1U;
-        const uint64_t unified_slots = static_cast<uint64_t>(cfg.class0_slots) +
-                                       static_cast<uint64_t>(cfg.class1_slots) +
-                                       static_cast<uint64_t>(cfg.class2_slots);
-        if (unified_slots > static_cast<uint64_t>(kHandleMaxSlotIndex)) {
-            throw std::invalid_argument("OutputSlabPool unified slot count exceeds 24-bit limit");
-        }
-        slot_bytes = {kOutputSlabClass2Bytes, 0U, 0U};
-        slot_counts = {static_cast<uint32_t>(unified_slots), 0U, 0U};
-    }
+OutputSlabPool::OutputSlabPool(OutputSlabPoolConfig cfg) : class_count_(kOutputSlabMaxClasses) {
+    constexpr std::array<uint32_t, kOutputSlabMaxClasses> slot_bytes = {
+        kOutputSlabClass0Bytes,
+        kOutputSlabClass1Bytes,
+        kOutputSlabClass2Bytes,
+    };
+    const std::array<uint32_t, kOutputSlabMaxClasses> slot_counts = {
+        cfg.class0_slots,
+        cfg.class1_slots,
+        cfg.class2_slots,
+    };
 
     uint64_t sum_slots = 0ULL;
     for (uint32_t c = 0U; c < class_count_; ++c) {
@@ -79,12 +71,9 @@ OutputSlabPool::OutputSlabPool(OutputSlabPoolConfig cfg) : mode_(cfg.mode) {
     }
 }
 
-int OutputSlabPool::select_class(uint32_t bytes) const noexcept {
+int OutputSlabPool::select_class(uint32_t bytes) noexcept {
     if (bytes == 0U || bytes > kOutputSlabMaxBytes) {
         return -1;
-    }
-    if (mode_ == OutputSlabMode::Unified4KiB) {
-        return 0;
     }
     if (bytes <= kOutputSlabClass0Bytes) {
         return 0;

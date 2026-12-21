@@ -281,9 +281,9 @@ struct EventFdStressResult {
     uint64_t poll_timeouts = 0ULL;
 };
 
-EventFdStressResult run_eventfd_stress(EventFdPolicy policy, uint64_t total_events) {
+EventFdStressResult run_eventfd_stress(uint64_t total_events) {
     SpscRing ring(256ULL);
-    EventFdNotifier notifier(policy);
+    EventFdNotifier notifier;
     EXPECT_TRUE(notifier.valid());
 
     std::atomic<bool> producer_done{false};
@@ -370,23 +370,18 @@ EventFdStressResult run_eventfd_stress(EventFdPolicy policy, uint64_t total_even
 TEST(EventFdNotifierTest, ZeroLostWakeups100KAndDekkerReducesSyscalls) {
     constexpr uint64_t kTotal = 100000ULL;
 
-    const EventFdStressResult dekker = run_eventfd_stress(EventFdPolicy::DekkerCoalesced, kTotal);
-    const EventFdStressResult uncond =
-        run_eventfd_stress(EventFdPolicy::UnconditionalBatch, kTotal);
+    const EventFdStressResult dekker = run_eventfd_stress(kTotal);
 
     EXPECT_EQ(dekker.received, kTotal);
     EXPECT_EQ(dekker.poll_timeouts, 0ULL);
 
-    EXPECT_EQ(uncond.received, kTotal);
-    EXPECT_EQ(uncond.poll_timeouts, 0ULL);
-
-    // UnconditionalBatch issues >= 1 write per push, while Dekker coalesces bursts dramatically.
-    EXPECT_GE(uncond.writes_total, kTotal);
-    EXPECT_LT(dekker.writes_total * 10ULL, uncond.writes_total);
+    // Dekker coalescing eliminates redundant write(efd) syscalls during active consumer bursts.
+    EXPECT_GT(dekker.writes_total, 0ULL);
+    EXPECT_LT(dekker.writes_total * 10ULL, kTotal);
 }
 
 TEST(EventFdNotifierTest, ForceWakeUnblocksPollEvenWhenDisarmed) {
-    EventFdNotifier notifier(EventFdPolicy::DekkerCoalesced);
+    EventFdNotifier notifier;
     ASSERT_TRUE(notifier.valid());
     notifier.disarm();
 
@@ -410,13 +405,15 @@ TEST(EventFdNotifierTest, ForceWakeUnblocksPollEvenWhenDisarmed) {
 // ---- OutputSlabPool ----
 
 TEST(OutputSlabPoolTest, MultiClassSizingAlignmentAndClassIsolation) {
+    OutputSlabPool default_pool;
+    EXPECT_EQ(default_pool.total_slots(), 1024U);
+    EXPECT_EQ(default_pool.total_arena_bytes(), 1572864ULL);
+
     OutputSlabPool pool(OutputSlabPoolConfig{
-        .mode = OutputSlabMode::MultiClass,
         .class0_slots = 4U,
         .class1_slots = 2U,
         .class2_slots = 2U,
     });
-    EXPECT_EQ(pool.mode(), OutputSlabMode::MultiClass);
     EXPECT_EQ(pool.class_count(), 3U);
     EXPECT_EQ(pool.total_slots(), 8U);
     EXPECT_EQ(pool.class_slot_bytes(0U), 512U);
@@ -458,45 +455,11 @@ TEST(OutputSlabPoolTest, MultiClassSizingAlignmentAndClassIsolation) {
     }
     EXPECT_EQ(pool.live_count(), 0ULL);
     EXPECT_TRUE(pool.has_available(160U));
-}
 
-TEST(OutputSlabPoolTest, Unified4KiBMode) {
-    OutputSlabPool pool(OutputSlabPoolConfig{
-        .mode = OutputSlabMode::Unified4KiB,
-        .class0_slots = 2U,
-        .class1_slots = 2U,
-        .class2_slots = 2U,
-    });
-    EXPECT_EQ(pool.mode(), OutputSlabMode::Unified4KiB);
-    EXPECT_EQ(pool.class_count(), 1U);
-    EXPECT_EQ(pool.total_slots(), 6U);
-    EXPECT_EQ(pool.class_slot_bytes(0U), 4096U);
-
-    std::array<OutputSlabLease, 6> leases{};
-    for (auto& lease : leases) {
-        lease = pool.acquire(160U, WARP_SLAB_TOP_LOGPROBS);
-        ASSERT_TRUE(lease.valid());
-        EXPECT_EQ(lease.capacity_bytes, 4096U);
-    }
-    EXPECT_FALSE(pool.acquire(160U, WARP_SLAB_TOP_LOGPROBS).valid());
-
-    ASSERT_EQ(pool.release(leases[0].handle), WARP_OK);
-    const OutputSlabLease recycled = pool.acquire(160U, WARP_SLAB_TOP_LOGPROBS);
-    ASSERT_TRUE(recycled.valid());
-    EXPECT_NE(recycled.handle, leases[0].handle);
-    EXPECT_EQ(decode_handle(recycled.handle).generation, 3U);
-
-    EXPECT_EQ(pool.release(recycled.handle), WARP_OK);
-    for (size_t i = 1U; i < leases.size(); ++i) {
-        EXPECT_EQ(pool.release(leases[i].handle), WARP_OK);
-    }
-    EXPECT_EQ(pool.live_count(), 0ULL);
-
-    // Unified4KiB boundary consistency: kHandleMaxSlotIndex + 1 exceeds 24-bit slot limit.
+    // Boundary check: slot count exceeding 24-bit handle limit is rejected cleanly.
     EXPECT_THROW((void)OutputSlabPool(OutputSlabPoolConfig{
-                     .mode = OutputSlabMode::Unified4KiB,
-                     .class0_slots = kHandleMaxSlotIndex,
-                     .class1_slots = 1U,
+                     .class0_slots = kHandleMaxSlotIndex + 1U,
+                     .class1_slots = 0U,
                      .class2_slots = 0U,
                  }),
                  std::invalid_argument);
@@ -504,7 +467,6 @@ TEST(OutputSlabPoolTest, Unified4KiBMode) {
 
 TEST(OutputSlabPoolTest, DoubleReleaseAbaAndForgedHandlesRejected) {
     OutputSlabPool pool(OutputSlabPoolConfig{
-        .mode = OutputSlabMode::MultiClass,
         .class0_slots = 1U,
         .class1_slots = 1U,
         .class2_slots = 1U,
@@ -539,7 +501,6 @@ TEST(OutputSlabPoolTest, DoubleReleaseAbaAndForgedHandlesRejected) {
 
 TEST(OutputSlabPoolTest, ConcurrentTwoThreadLockFreeRecycling) {
     OutputSlabPool pool(OutputSlabPoolConfig{
-        .mode = OutputSlabMode::MultiClass,
         .class0_slots = 16U,
         .class1_slots = 8U,
         .class2_slots = 8U,
@@ -603,7 +564,6 @@ TEST(OutputSlabPoolTest, ConcurrentMultiThreadReleaseSameHandleAndMpscStress) {
     //     strictly 1 succeeds (WARP_OK), 3 receive WARP_ERR_INVALID_HANDLE.
     {
         OutputSlabPool pool(OutputSlabPoolConfig{
-            .mode = OutputSlabMode::MultiClass,
             .class0_slots = 4U,
             .class1_slots = 2U,
             .class2_slots = 2U,
@@ -672,7 +632,6 @@ TEST(OutputSlabPoolTest, ConcurrentMultiThreadReleaseSameHandleAndMpscStress) {
     //     reclaims across 100,000 cycles (MPSC ring integrity & zero leaks).
     {
         OutputSlabPool pool(OutputSlabPoolConfig{
-            .mode = OutputSlabMode::MultiClass,
             .class0_slots = 32U,
             .class1_slots = 16U,
             .class2_slots = 16U,
@@ -937,7 +896,7 @@ TEST(ControlChannelTest, PriorityControlsDeliveredWhileOutboundRingIsFull) {
     }
     ASSERT_EQ(ring.free_space_producer(), 0ULL);
 
-    ControlChannel<uint64_t> channel(SchedulerWaitPolicy::Blocking);
+    ControlChannel<uint64_t> channel;
     std::atomic<bool> scheduler_waiting{false};
     std::atomic<uint64_t> cancelled_id{0ULL};
     std::atomic<uint64_t> answer_now_id{0ULL};
@@ -1008,9 +967,9 @@ TEST(ControlChannelTest, PriorityControlsDeliveredWhileOutboundRingIsFull) {
     EXPECT_FALSE(channel.push_submit(103ULL));
 }
 
-void verify_space_wakeup_policy(SchedulerWaitPolicy policy) {
+TEST(ControlChannelTest, SpaceAvailableWakesBackpressuredScheduler) {
     SpscRing ring(16ULL);
-    ControlChannel<uint64_t> channel(policy, 35U);
+    ControlChannel<uint64_t> channel;
     constexpr uint64_t kTotal = 64ULL;
 
     std::atomic<bool> stalled_once{false};
@@ -1053,11 +1012,6 @@ void verify_space_wakeup_policy(SchedulerWaitPolicy policy) {
 
     scheduler.join();
     EXPECT_EQ(drained, kTotal);
-}
-
-TEST(ControlChannelTest, SpaceAvailableWakesBackpressuredSchedulerBothWaitPolicies) {
-    verify_space_wakeup_policy(SchedulerWaitPolicy::Blocking);
-    verify_space_wakeup_policy(SchedulerWaitPolicy::ShortPauseSpin);
 }
 
 } // namespace

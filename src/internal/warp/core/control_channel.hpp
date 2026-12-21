@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <deque>
 #include <future>
-#include <immintrin.h>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -19,11 +18,6 @@
 #include <vector>
 
 namespace warp::core {
-
-enum class SchedulerWaitPolicy : uint8_t {
-    Blocking = 0,
-    ShortPauseSpin = 1,
-};
 
 enum class ControlCommandKind : uint8_t {
     Cancel = 0,
@@ -87,21 +81,13 @@ struct ControlWaitResult {
 
 template <typename SubmitItem> class ControlChannel {
   public:
-    static constexpr uint32_t kDefaultSpinBudgetUs = 35U;
-
-    explicit ControlChannel(SchedulerWaitPolicy wait_policy = SchedulerWaitPolicy::Blocking,
-                            uint32_t spin_budget_us = kDefaultSpinBudgetUs) noexcept
-        : spin_budget_us_(spin_budget_us), wait_policy_(wait_policy) {}
-
+    ControlChannel() = default;
     ~ControlChannel() = default;
 
     ControlChannel(const ControlChannel&) = delete;
     ControlChannel& operator=(const ControlChannel&) = delete;
     ControlChannel(ControlChannel&&) = delete;
     ControlChannel& operator=(ControlChannel&&) = delete;
-
-    [[nodiscard]] SchedulerWaitPolicy wait_policy() const noexcept { return wait_policy_; }
-    [[nodiscard]] uint32_t spin_budget_us() const noexcept { return spin_budget_us_; }
 
     // High-priority decoupled control path: always wakes the scheduler immediately even during
     // outbound SPSC backpressure.
@@ -208,9 +194,8 @@ template <typename SubmitItem> class ControlChannel {
         return n;
     }
 
-    // Scheduler-side wait supporting both pure blocking and bounded short pause-spin before
-    // blocking. Set wake_on_submit=false while backpressured so only control commands, shutdown,
-    // or outbound space availability wake the scheduler.
+    // Scheduler-side blocking wait. Set wake_on_submit=false while backpressured so only control
+    // commands, shutdown, or outbound space availability wake the scheduler.
     [[nodiscard]] ControlWaitResult wait_for_work_or_space(std::chrono::microseconds timeout,
                                                            bool wake_on_submit = true) {
         if (const ControlWaitResult immediate = poll_ready(wake_on_submit); immediate.any()) {
@@ -221,29 +206,6 @@ template <typename SubmitItem> class ControlChannel {
         }
 
         const auto deadline = std::chrono::steady_clock::now() + timeout;
-
-        if (wait_policy_ == SchedulerWaitPolicy::ShortPauseSpin && spin_budget_us_ > 0U) {
-            const auto spin_limit =
-                std::min(timeout, std::chrono::microseconds{static_cast<int64_t>(spin_budget_us_)});
-            const auto spin_until = std::chrono::steady_clock::now() + spin_limit;
-            uint32_t iter = 0U;
-            while (true) {
-                if (const ControlWaitResult ready = poll_ready(wake_on_submit); ready.any()) {
-                    return ready;
-                }
-                _mm_pause();
-                ++iter;
-                if ((iter & 63U) == 0U && std::chrono::steady_clock::now() >= spin_until) {
-                    break;
-                }
-            }
-            if (const ControlWaitResult ready = poll_ready(wake_on_submit); ready.any()) {
-                return ready;
-            }
-            if (std::chrono::steady_clock::now() >= deadline) {
-                return {};
-            }
-        }
 
         std::unique_lock lock(mu_);
         space_wake_.sleeping.store(1U, std::memory_order_relaxed);
@@ -313,8 +275,6 @@ template <typename SubmitItem> class ControlChannel {
     std::condition_variable cv_;
     std::deque<ControlCommand> control_queue_;
     std::deque<SubmitItem> submit_queue_;
-    uint32_t spin_budget_us_ = kDefaultSpinBudgetUs;
-    SchedulerWaitPolicy wait_policy_ = SchedulerWaitPolicy::Blocking;
     std::atomic<bool> control_pending_{false};
     std::atomic<bool> submit_pending_{false};
     std::atomic<bool> shutdown_requested_{false};

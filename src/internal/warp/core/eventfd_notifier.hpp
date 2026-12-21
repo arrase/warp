@@ -6,14 +6,9 @@
 
 namespace warp::core {
 
-enum class EventFdPolicy : uint8_t {
-    DekkerCoalesced = 0,
-    UnconditionalBatch = 1,
-};
-
 class EventFdNotifier {
   public:
-    explicit EventFdNotifier(EventFdPolicy policy = EventFdPolicy::DekkerCoalesced) noexcept;
+    EventFdNotifier() noexcept;
     ~EventFdNotifier() noexcept;
 
     EventFdNotifier(const EventFdNotifier&) = delete;
@@ -24,7 +19,6 @@ class EventFdNotifier {
     [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
     [[nodiscard]] int fd() const noexcept { return fd_; }
     [[nodiscard]] int init_errno() const noexcept { return init_errno_; }
-    [[nodiscard]] EventFdPolicy policy() const noexcept { return policy_; }
     [[nodiscard]] uint64_t writes_total() const noexcept {
         return writes_total_.load(std::memory_order_relaxed);
     }
@@ -50,10 +44,9 @@ class EventFdNotifier {
 
     static constexpr size_t kCacheLineBytes = 64U;
 
-    // CL 0: immutable descriptor and policy.
+    // CL 0: immutable descriptor.
     alignas(kCacheLineBytes) int fd_ = -1;
     int init_errno_ = 0;
-    EventFdPolicy policy_ = EventFdPolicy::DekkerCoalesced;
 
     // CL 1: shared Dekker consumer-armed flag.
     alignas(kCacheLineBytes) std::atomic<uint32_t> consumer_armed_{0U};

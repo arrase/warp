@@ -449,11 +449,6 @@ void SchedulerPipeA::record_llg_cpu_latency(uint64_t latency_ns) noexcept {
     }
 }
 
-void SchedulerPipeA::record_validate_latency(uint64_t latency_ns) noexcept {
-    ++llg_validate_count_;
-    record_llg_cpu_latency(latency_ns);
-}
-
 void SchedulerPipeA::fill_all_block_tables_guard() {
     std::byte* base = host_stage_ptr();
     if (backend_->num_swa_layers() > 0 && swa_layer_stride_entries_ > 0) {
@@ -606,139 +601,6 @@ SchedulerPipeA::compute_and_upload_masks_overlapped(std::span<SampledSlotMeta> m
     return WARP_OK;
 }
 
-warp_status_t SchedulerPipeA::validate_and_resample_optimistic(
-    std::span<SampledSlotMeta> metas, std::span<sampling::SamplingTokenResult> sampled_results) {
-    const int32_t vocab_size = backend_->model_info().vocab_size;
-    const sampling::ReasoningDialect& dialect = backend_->dialect();
-
-    std::vector<SampledSlotMeta*> rejected;
-    rejected.reserve(metas.size());
-
-    for (SampledSlotMeta& m : metas) {
-        if (!m.will_sample || !m.needs_llg_check) {
-            continue;
-        }
-        SlotRuntime& rt = slot_rt_[m.slot_idx];
-        const int32_t tok = sampled_results[static_cast<size_t>(m.param_idx)].sampled_id;
-        if (m.is_idle_fork) {
-            if (const std::optional<int32_t> thought_tok =
-                    rt.llg.expected_idle_thought_token(dialect);
-                thought_tok.has_value() && tok == *thought_tok) {
-                m.bypassed_idle_thought = true;
-                continue;
-            }
-            if (rt.llg.in_partial_idle_thought()) {
-                ++llg_reject_count_;
-                rejected.push_back(&m);
-                continue;
-            }
-        }
-        if (tok < 0 || tok >= vocab_size) {
-            m.mask_error = true;
-            continue;
-        }
-        const auto tok_u32 = static_cast<uint32_t>(tok);
-        uint64_t val_ns = 0ULL;
-        const int32_t n_valid = rt.llg.validate_tokens(&tok_u32, 1U, &val_ns);
-        record_validate_latency(val_ns);
-        if (n_valid < 0) {
-            m.mask_error = true;
-            continue;
-        }
-        if (n_valid == 0) {
-            ++llg_reject_count_;
-            rejected.push_back(&m);
-        }
-    }
-
-    if (rejected.empty()) {
-        return WARP_OK;
-    }
-
-    const auto exec_guard = backend_->quiescer().acquire_execution_guard();
-    StreamSyncOnExit sync_on_exit(stream_);
-
-    auto* const host_row_params = reinterpret_cast<sampling::DeviceSamplingRowParams*>(
-        host_stage_ptr() + stage_layout_.row_params_off);
-    auto* const dev_row_params = reinterpret_cast<sampling::DeviceSamplingRowParams*>(
-        d_stage_base_ + stage_layout_.row_params_off);
-    sampling::SamplingTokenResult* const host_res = host_results_ptr();
-
-    bool any_launched = false;
-    for (SampledSlotMeta* const mp : rejected) {
-        SlotRuntime& rt = slot_rt_[mp->slot_idx];
-        const auto pidx = static_cast<size_t>(mp->param_idx);
-        uint32_t* const h_mask = host_bitmask_ptr(pidx);
-        ++llg_mask_count_;
-        if (rt.llg.compute_step_mask_checked(h_mask, mask_bytes_per_slot_, vocab_size,
-                                             mp->is_idle_fork, dialect) != WARP_OK) {
-            mp->mask_error = true;
-            continue;
-        }
-
-        uint32_t* const d_mask = dev_bitmask_ptr(pidx);
-        if (const cudaError_t err = cudaMemcpyAsync(d_mask, h_mask, mask_bytes_per_slot_,
-                                                    cudaMemcpyHostToDevice, stream_);
-            err != cudaSuccess) {
-            return cuda_to_warp(err);
-        }
-        sync_on_exit.arm();
-
-        sampling::DeviceSamplingRowParams& rp = host_row_params[pidx];
-        rp.d_bitmask = d_mask;
-        rp.flags = (rp.temperature > 0.0F && rp.forced_token_id < 0)
-                       ? sampling::kSampleFlagPretransformed
-                       : 0U;
-
-        if (const cudaError_t err = cudaMemcpyAsync(dev_row_params + pidx, &rp, sizeof(rp),
-                                                    cudaMemcpyHostToDevice, stream_);
-            err != cudaSuccess) {
-            return cuda_to_warp(err);
-        }
-
-        {
-            const PdlScope pdl_scope;
-            if (const warp_status_t st = launch_sampling_single_row(mp->logits_row, mp->param_idx,
-                                                                    rp.top_logprobs, stream_);
-                st != WARP_OK) {
-                return st;
-            }
-        }
-        if (const cudaError_t err = cudaMemcpyAsync(host_res + pidx, d_sampling_results_ + pidx,
-                                                    sizeof(sampling::SamplingTokenResult),
-                                                    cudaMemcpyDeviceToHost, stream_);
-            err != cudaSuccess) {
-            return cuda_to_warp(err);
-        }
-        mp->resampled = true;
-        any_launched = true;
-    }
-
-    if (any_launched) {
-        const cudaError_t sync_err = cudaStreamSynchronize(stream_);
-        sync_on_exit.disarm();
-        if (sync_err != cudaSuccess) {
-            return cuda_to_warp(sync_err);
-        }
-        for (SampledSlotMeta* const mp : rejected) {
-            if (mp->mask_error || !mp->resampled) {
-                continue;
-            }
-            const auto pidx = static_cast<size_t>(mp->param_idx);
-            sampled_results[pidx] = host_res[pidx];
-            if (mp->is_idle_fork) {
-                SlotRuntime& rt = slot_rt_[mp->slot_idx];
-                if (const std::optional<int32_t> thought_tok =
-                        rt.llg.expected_idle_thought_token(dialect);
-                    thought_tok.has_value() && sampled_results[pidx].sampled_id == *thought_tok) {
-                    mp->bypassed_idle_thought = true;
-                }
-            }
-        }
-    }
-    return WARP_OK;
-}
-
 void SchedulerPipeA::commit_sampled_slot(SampledSlotMeta& meta,
                                          const sampling::SamplingTokenResult& gpu_res,
                                          int kv_len_after, std::vector<StepEvent>& out_events,
@@ -769,11 +631,7 @@ void SchedulerPipeA::commit_sampled_slot(SampledSlotMeta& meta,
         rt.sampler.consume_gpu_result(slot.request_id, gpu_res, meta.is_reasoning_forced);
     ++rt.sampling_step_idx;
 
-    if (meta.is_llg_forced) {
-        ev.is_forced = true;
-        ev.grammar_mutated = true;
-        core_.pop_front_ff_token(meta.slot_idx);
-    } else if (meta.resampled || (meta.needs_mask && !meta.bypassed_idle_thought)) {
+    if (meta.needs_mask && !meta.bypassed_idle_thought) {
         ev.grammar_mutated = true;
     }
 
@@ -791,14 +649,9 @@ void SchedulerPipeA::commit_sampled_slot(SampledSlotMeta& meta,
             rt.llg.is_active_for_phase(sampling::ReasoningPhase::Answer);
 
         const bool record_overlapped_cpu =
-            (config_.llg_exec_mode == LlgExecMode::GraphOverlappedMask) &&
-            (meta.needs_mask || tool_just_triggered || thought_just_closed);
+            meta.needs_mask || tool_just_triggered || thought_just_closed;
 
-        if (meta.is_llg_forced) {
-            if (slot.pending_ff_tokens.empty() && rt.llg.is_stopped_cleanly()) {
-                llg_stopped_now = true;
-            }
-        } else if (tool_just_triggered) {
+        if (tool_just_triggered) {
             const auto t0 = std::chrono::steady_clock::now();
             if (rt.llg.on_tool_trigger(dialect.tool_call_start_seq) != WARP_OK) {
                 ev.status = WARP_ERR_GRAMMAR;
@@ -814,7 +667,7 @@ void SchedulerPipeA::commit_sampled_slot(SampledSlotMeta& meta,
             const auto t1 = std::chrono::steady_clock::now();
             meta.llg_cpu_ns += static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
-        } else if ((meta.needs_mask || meta.needs_llg_check) && !meta.bypassed_idle_thought) {
+        } else if (meta.needs_mask && !meta.bypassed_idle_thought) {
             const auto t0 = std::chrono::steady_clock::now();
             if (rt.llg.consume_token(static_cast<uint32_t>(ev.token_id)) != WARP_OK) {
                 ev.status = WARP_ERR_GRAMMAR;
@@ -875,8 +728,7 @@ void SchedulerPipeA::commit_sampled_slot(SampledSlotMeta& meta,
     const int rem_ctx = std::max(0, config_.max_context_tokens - kv_len_after);
     const int max_emit = std::min(rem_gen, rem_ctx);
 
-    if (config_.ff_tokens_mode != FfTokensMode::StepByStepForced &&
-        (stopped_after_ff || std::cmp_greater_equal(new_ff.size(), max_emit))) {
+    if (stopped_after_ff || std::cmp_greater_equal(new_ff.size(), max_emit)) {
         const size_t emit_n = std::min<size_t>(new_ff.size(), static_cast<size_t>(max_emit));
         for (size_t i = 0U; i < emit_n; ++i) {
             sampling::SamplingTokenResult syn{};
@@ -1063,9 +915,7 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
 
     const RequestSlot& slot = core_.slot(plan.slot_idx);
     SlotRuntime& rt = slot_rt_[plan.slot_idx];
-    const bool run_sampling = plan.is_ff_burst
-                                  ? plan.sample_last_row
-                                  : (plan.is_final_prompt_chunk && slot.max_new_tokens > 0);
+    const bool run_sampling = plan.is_final_prompt_chunk && slot.max_new_tokens > 0;
 
     SampledSlotMeta meta{};
     meta.slot_idx = plan.slot_idx;
@@ -1106,11 +956,7 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
                 const bool idle_fork = rt.llg.needs_idle_fork_handling(meta.pre_phase);
                 meta.is_idle_fork = idle_fork;
                 if (active || idle_fork) {
-                    if (config_.llg_exec_mode == LlgExecMode::GraphOverlappedMask) {
-                        meta.needs_mask = true;
-                    } else {
-                        meta.needs_llg_check = true;
-                    }
+                    meta.needs_mask = true;
                 }
             }
 
@@ -1131,7 +977,7 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
                 .top_p = sp.top_p,
                 .min_p = sp.min_p,
                 .seed = sp.seed,
-                .step_idx = rt.sampling_step_idx + static_cast<uint64_t>(plan.ff_token_count),
+                .step_idx = rt.sampling_step_idx,
                 .top_logprobs = sp.top_logprobs,
                 .forced_token_id = forced.value_or(-1),
                 .bias_slice = {.offset = 0, .count = static_cast<int32_t>(biases.size())},
@@ -1214,20 +1060,11 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
         }
     }
 
-    if (run_sampling && meta.needs_llg_check) {
-        if (const warp_status_t st = validate_and_resample_optimistic(
-                std::span<SampledSlotMeta>(&meta, 1U),
-                std::span<sampling::SamplingTokenResult>(&sampled_res, 1U));
-            st != WARP_OK) {
-            return st;
-        }
-    }
-
-    if (!plan.is_ff_burst && !plan.is_final_prompt_chunk) {
+    if (!plan.is_final_prompt_chunk) {
         return core_.complete_prefill_chunk(plan, std::nullopt, false);
     }
 
-    if (!plan.is_ff_burst && !run_sampling) {
+    if (!run_sampling) {
         const warp_status_t st = core_.complete_prefill_chunk(plan, std::nullopt, true);
         clear_slot_runtime(plan.slot_idx);
         return st;
@@ -1238,67 +1075,9 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
     bool slot_finished = false;
     std::optional<int32_t> next_token_opt;
 
-    if (plan.is_ff_burst && plan.ff_token_count > 0) {
-        slot_finished =
-            consume_ff_burst_tokens(plan.request_id,
-                                    std::span<const int32_t>(plan.chunk_tokens)
-                                        .subspan(1U, static_cast<size_t>(plan.ff_token_count)),
-                                    rt.sampler, rt.sampling_step_idx, events);
-    }
-
-    if (!slot_finished) {
-        if (run_sampling) {
-            const size_t sampled_ev_idx = events.size();
-            commit_sampled_slot(meta, sampled_res, plan.kv_len_after, events, slot_finished,
-                                ff_enqueues);
-            if (sampled_ev_idx < events.size()) {
-                next_token_opt = events[sampled_ev_idx].token_id;
-            }
-        } else if (plan.is_ff_burst) {
-            const auto next_idx = static_cast<size_t>(plan.ff_token_count);
-            if (next_idx < slot.pending_ff_tokens.size() && !rt.sampler.is_finished() &&
-                plan.kv_len_after <= config_.max_context_tokens) {
-                const int32_t next_ff = slot.pending_ff_tokens[next_idx];
-                sampling::SamplingTokenResult syn{};
-                syn.sampled_id = next_ff;
-                syn.sampled_logprob = 0.0F;
-                StepEvent fev = rt.sampler.consume_gpu_result(plan.request_id, syn, false);
-                ++rt.sampling_step_idx;
-                fev.is_forced = true;
-                fev.grammar_mutated = true;
-                fev.logprob = 0.0F;
-                const bool last_pending = (next_idx + 1U == slot.pending_ff_tokens.size());
-                if (fev.status != WARP_OK) {
-                    fev.is_finished = true;
-                    fev.finish_reason = WARP_FINISH_ERROR;
-                } else if (last_pending && slot.grammar_stopped) {
-                    fev.is_finished = true;
-                    fev.finish_reason = WARP_FINISH_GRAMMAR_STOP;
-                } else if (rt.sampler.controller().is_stop_token(next_ff)) {
-                    fev.is_finished = true;
-                    fev.finish_reason = WARP_FINISH_STOP;
-                } else if (fev.is_finished || plan.kv_len_after >= config_.max_context_tokens) {
-                    fev.is_finished = true;
-                    fev.finish_reason = WARP_FINISH_LENGTH;
-                } else {
-                    fev.finish_reason = WARP_FINISH_NONE;
-                }
-                slot_finished = fev.is_finished;
-                next_token_opt = next_ff;
-                events.push_back(fev);
-            } else {
-                slot_finished = true;
-                const warp_finish_reason_t reason =
-                    slot.grammar_stopped ? WARP_FINISH_GRAMMAR_STOP : WARP_FINISH_LENGTH;
-                if (!events.empty()) {
-                    events.back().is_finished = true;
-                    events.back().finish_reason = reason;
-                } else {
-                    events.push_back(
-                        make_terminal_step_event(plan.request_id, rt.sampler.phase(), reason));
-                }
-            }
-        }
+    commit_sampled_slot(meta, sampled_res, plan.kv_len_after, events, slot_finished, ff_enqueues);
+    if (!events.empty()) {
+        next_token_opt = events[0].token_id;
     }
 
     const bool final_grammar_stopped = slot.grammar_stopped;
@@ -1422,26 +1201,16 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
             }
             any_sampled = true;
 
-            std::optional<int32_t> forced = rt.sampler.next_forced_token();
-            if (forced.has_value()) {
-                m.is_reasoning_forced = true;
-            } else if (config_.ff_tokens_mode == FfTokensMode::StepByStepForced &&
-                       !slot.pending_ff_tokens.empty()) {
-                forced = slot.pending_ff_tokens.front();
-                m.is_llg_forced = true;
-            }
+            const std::optional<int32_t> forced = rt.sampler.next_forced_token();
+            m.is_reasoning_forced = forced.has_value();
 
-            if (!m.is_reasoning_forced && !m.is_llg_forced && rt.llg.has_matcher()) {
+            if (!m.is_reasoning_forced && rt.llg.has_matcher()) {
                 const bool active = rt.llg.is_active_for_phase(m.pre_phase);
                 const bool idle_fork = rt.llg.needs_idle_fork_handling(m.pre_phase);
                 m.is_idle_fork = idle_fork;
                 if (active || idle_fork) {
-                    if (config_.llg_exec_mode == LlgExecMode::GraphOverlappedMask) {
-                        m.needs_mask = true;
-                        any_needs_mask = true;
-                    } else {
-                        m.needs_llg_check = true;
-                    }
+                    m.needs_mask = true;
+                    any_needs_mask = true;
                 }
             }
 
@@ -1578,13 +1347,6 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
         if (any_sampled) {
             std::memcpy(sampled_results.data(), host_results_ptr(),
                         slot_count * sizeof(sampling::SamplingTokenResult));
-        }
-    }
-
-    if (any_sampled && config_.llg_exec_mode == LlgExecMode::OptimisticResample) {
-        if (const warp_status_t st = validate_and_resample_optimistic(metas, sampled_results);
-            st != WARP_OK) {
-            return st;
         }
     }
 
@@ -2225,9 +1987,7 @@ EngineMetrics SchedulerPipeA::metrics() const {
     m.vram_kv_bytes =
         (backend_->swa_kv_arena().mapped_pages() + backend_->global_kv_arena().mapped_pages()) *
         kVmmPageBytes;
-    m.llg_validate_count = llg_validate_count_;
     m.llg_mask_count = llg_mask_count_;
-    m.llg_reject_count = llg_reject_count_;
     m.llg_ff_tokens_total = llg_ff_tokens_total_;
     if (validate_ns_count_ > 0U) {
         std::vector<uint64_t> samples(validate_ns_ring_.begin(),

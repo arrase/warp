@@ -17,17 +17,6 @@ namespace warp::scheduler {
 
 inline constexpr int kMaxFfDecodeRows = 16;
 
-enum class LlgExecMode : uint8_t {
-    GraphOverlappedMask = 0U,
-    OptimisticResample = 1U,
-};
-
-enum class FfTokensMode : uint8_t {
-    MultiRowDecodeGraph = 0U,
-    PrefillChunkBurst = 1U,
-    StepByStepForced = 2U,
-};
-
 struct SchedulerConfig {
     int max_batch = 4;
     int max_context_tokens = 32768;
@@ -35,8 +24,6 @@ struct SchedulerConfig {
     int eval_lm_head_micro_batch = 64;
     bool enable_prefix_cache = true;
     bool enable_cuda_graphs = true;
-    LlgExecMode llg_exec_mode = LlgExecMode::GraphOverlappedMask;
-    FfTokensMode ff_tokens_mode = FfTokensMode::MultiRowDecodeGraph;
 };
 
 struct GenerationRequest {

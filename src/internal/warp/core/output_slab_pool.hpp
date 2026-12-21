@@ -12,11 +12,6 @@
 
 namespace warp::core {
 
-enum class OutputSlabMode : uint8_t {
-    MultiClass = 0,
-    Unified4KiB = 1,
-};
-
 inline constexpr uint32_t kOutputSlabClass0Bytes = 512U;
 inline constexpr uint32_t kOutputSlabClass1Bytes = 1024U;
 inline constexpr uint32_t kOutputSlabClass2Bytes = 4096U;
@@ -24,7 +19,6 @@ inline constexpr uint32_t kOutputSlabMaxBytes = kOutputSlabClass2Bytes;
 inline constexpr uint32_t kOutputSlabMaxClasses = 3U;
 
 struct OutputSlabPoolConfig {
-    OutputSlabMode mode = OutputSlabMode::MultiClass;
     uint32_t class0_slots = 512U;
     uint32_t class1_slots = 256U;
     uint32_t class2_slots = 256U;
@@ -65,7 +59,6 @@ class OutputSlabPool {
     [[nodiscard]] warp_status_t release(uint64_t handle) noexcept;
 
     [[nodiscard]] uint64_t live_count() const noexcept;
-    [[nodiscard]] OutputSlabMode mode() const noexcept { return mode_; }
     [[nodiscard]] uint32_t class_count() const noexcept { return class_count_; }
     [[nodiscard]] uint32_t total_slots() const noexcept { return total_slots_; }
     [[nodiscard]] uint32_t class_slot_bytes(uint8_t class_id) const noexcept;
@@ -106,9 +99,8 @@ class OutputSlabPool {
         std::atomic<uint64_t> acquired_total{0ULL};
     };
 
-    [[nodiscard]] int select_class(uint32_t bytes) const noexcept;
+    [[nodiscard]] static int select_class(uint32_t bytes) noexcept;
 
-    OutputSlabMode mode_ = OutputSlabMode::MultiClass;
     uint32_t class_count_ = 0U;
     uint32_t total_slots_ = 0U;
     uint64_t total_arena_bytes_ = 0ULL;
