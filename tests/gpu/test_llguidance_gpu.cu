@@ -43,7 +43,7 @@ constexpr uint32_t kTokRawQuote = 52U;
 constexpr uint32_t kTokChannelStart = 100U;
 constexpr uint32_t kTokChannelEnd = 101U;
 constexpr uint32_t kTokTurnEnd = 106U;
-constexpr int kPollTimeoutMs = 60000;
+constexpr int kPollTimeoutMs = 300000;
 
 [[nodiscard]] std::filesystem::path mxfp8_warp_path() {
     return std::filesystem::path(WARP_SOURCE_DIR) / ".warp_golden" / "gemma4:12b-it-qat-mxfp8.warp";

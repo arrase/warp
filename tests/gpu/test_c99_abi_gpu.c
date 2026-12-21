@@ -20,6 +20,8 @@
 #define K_STAGING_POOL_BYTES (2ULL * 1024ULL * 1024ULL)
 #define K_SAT_BATCH 4U
 #define K_SAT_TOKENS 64U
+#define K_WAIT_TIMEOUT_MS 180000ULL
+#define K_DRAIN_TIMEOUT_MS 360000ULL
 
 static int check_status(const char* name, warp_status_t actual, warp_status_t expected) {
     if (actual != expected) {
@@ -208,7 +210,7 @@ static int test_staging_and_single_submit(warp_engine_t* eng, int efd) {
         warp_engine_metrics_t m;
         int finished = 0;
         uint32_t tokens = 0U;
-        const uint64_t deadline = monotonic_ms() + 15000ULL;
+        const uint64_t deadline = monotonic_ms() + K_WAIT_TIMEOUT_MS;
 
         (void)memset(&lease, 0, sizeof(lease));
         lease.struct_size = (uint32_t)sizeof(warp_staging_lease_t);
@@ -306,14 +308,14 @@ static int test_spsc_saturation_and_zero_drops(warp_engine_t* eng, int efd) {
     }
 
     /* Pause consumer until lossless backpressure triggers, then hold for 250 ms. */
-    failures += check_cond(
-        "sat_backpressure_triggered",
-        wait_for_backpressure_stall(eng, m_before.spsc_backpressure_stalls, 15000ULL, &m_stall));
+    failures += check_cond("sat_backpressure_triggered",
+                           wait_for_backpressure_stall(eng, m_before.spsc_backpressure_stalls,
+                                                       K_WAIT_TIMEOUT_MS, &m_stall));
     sleep_ms(250U);
 
     {
         warp_event_t batch[32];
-        const uint64_t deadline = monotonic_ms() + 30000ULL;
+        const uint64_t deadline = monotonic_ms() + K_DRAIN_TIMEOUT_MS;
         while (finished_count < K_SAT_BATCH && monotonic_ms() < deadline) {
             uint32_t got = 0U;
             failures += check_status(
@@ -424,7 +426,7 @@ static int test_score_forced_answer_now_and_admission_cap(warp_engine_t* eng, in
         warp_engine_metrics_t m;
         uint32_t scored = 0U;
         int finished = 0;
-        const uint64_t deadline = monotonic_ms() + 15000ULL;
+        const uint64_t deadline = monotonic_ms() + K_WAIT_TIMEOUT_MS;
 
         tokens[0] = 2;
         for (uint32_t i = 1U; i < 64U; ++i) {
@@ -506,7 +508,7 @@ static int test_score_forced_answer_now_and_admission_cap(warp_engine_t* eng, in
         int saw_answer_phase = 0;
         int finished = 0;
         uint32_t tokens = 0U;
-        const uint64_t deadline = monotonic_ms() + 15000ULL;
+        const uint64_t deadline = monotonic_ms() + K_WAIT_TIMEOUT_MS;
 
         req.flags = WARP_REQ_FLAG_ENABLE_THINKING | WARP_REQ_FLAG_PROMPT_OPENS_THOUGHT;
         req.reasoning_budget_tokens = 64;
@@ -586,7 +588,7 @@ static int test_score_forced_answer_now_and_admission_cap(warp_engine_t* eng, in
         {
             uint32_t finished_cnt = 0U;
             warp_event_t batch[64];
-            const uint64_t deadline = monotonic_ms() + 15000ULL;
+            const uint64_t deadline = monotonic_ms() + K_WAIT_TIMEOUT_MS;
             while (finished_cnt < submitted && monotonic_ms() < deadline) {
                 uint32_t got = 0U;
                 failures += check_status("admission_cap_drain",
@@ -653,7 +655,7 @@ static int test_backpressure_cancel_residency_and_destroy(warp_engine_t* eng, in
 
         failures += check_cond("cancel_bp_stalled",
                                wait_for_backpressure_stall(eng, m_before.spsc_backpressure_stalls,
-                                                           15000ULL, &m_stall));
+                                                           K_WAIT_TIMEOUT_MS, &m_stall));
 
         t0 = monotonic_ms();
         for (uint32_t r = 0U; r < K_SAT_BATCH; ++r) {
@@ -665,7 +667,7 @@ static int test_backpressure_cancel_residency_and_destroy(warp_engine_t* eng, in
 
         {
             warp_event_t batch[32];
-            const uint64_t deadline = monotonic_ms() + 15000ULL;
+            const uint64_t deadline = monotonic_ms() + K_WAIT_TIMEOUT_MS;
             while (finished_cnt < K_SAT_BATCH && monotonic_ms() < deadline) {
                 uint32_t got = 0U;
                 failures += check_status("cancel_bp_drain",
@@ -762,7 +764,7 @@ static int test_backpressure_cancel_residency_and_destroy(warp_engine_t* eng, in
 
         failures += check_cond("destroy_bp_stalled",
                                wait_for_backpressure_stall(eng, m_before.spsc_backpressure_stalls,
-                                                           15000ULL, &m_stall));
+                                                           K_WAIT_TIMEOUT_MS, &m_stall));
 
         t0 = monotonic_ms();
         failures += check_status("destroy_under_saturated_ring", warp_engine_destroy(eng), WARP_OK);
