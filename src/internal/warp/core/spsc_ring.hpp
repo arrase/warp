@@ -8,10 +8,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
+#include <vector>
 
 namespace warp::core {
 
@@ -35,7 +35,7 @@ class SpscRing {
         if (!is_valid_capacity(capacity)) {
             throw std::invalid_argument("SpscRing capacity must be a non-zero power of two");
         }
-        slots_ = std::make_unique<warp_event_t[]>(static_cast<size_t>(capacity));
+        slots_.resize(static_cast<size_t>(capacity));
     }
 
     ~SpscRing() = default;
@@ -106,10 +106,10 @@ class SpscRing {
 
         const uint64_t start = head & mask_;
         const uint64_t first = std::min(n, capacity_ - start);
-        std::memcpy(slots_.get() + start, events.data(),
+        std::memcpy(slots_.data() + start, events.data(),
                     static_cast<size_t>(first) * sizeof(warp_event_t));
         if (const uint64_t second = n - first; second > 0ULL) {
-            std::memcpy(slots_.get(), events.data() + first,
+            std::memcpy(slots_.data(), events.data() + first,
                         static_cast<size_t>(second) * sizeof(warp_event_t));
         }
 
@@ -136,10 +136,10 @@ class SpscRing {
         const uint64_t n = std::min(avail, static_cast<uint64_t>(out.size()));
         const uint64_t start = tail & mask_;
         const uint64_t first = std::min(n, capacity_ - start);
-        std::memcpy(out.data(), slots_.get() + start,
+        std::memcpy(out.data(), slots_.data() + start,
                     static_cast<size_t>(first) * sizeof(warp_event_t));
         if (const uint64_t second = n - first; second > 0ULL) {
-            std::memcpy(out.data() + first, slots_.get(),
+            std::memcpy(out.data() + first, slots_.data(),
                         static_cast<size_t>(second) * sizeof(warp_event_t));
         }
 
@@ -172,7 +172,7 @@ class SpscRing {
                   "ConsumerState must occupy its own 64-byte cache line");
 
     // CL 0: immutable ring metadata after construction.
-    alignas(kCacheLineBytes) std::unique_ptr<warp_event_t[]> slots_;
+    alignas(kCacheLineBytes) std::vector<warp_event_t> slots_;
     uint64_t capacity_ = 0ULL;
     uint64_t mask_ = 0ULL;
 

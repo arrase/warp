@@ -2,6 +2,7 @@
 
 #include <llguidance.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -188,12 +189,12 @@ warp_status_t LlgSlotController::compute_mask_into_checked(uint32_t* dest,
         return WARP_ERR_GRAMMAR;
     }
 
-    if (byte_len > expected_bytes) {
-        std::memset(reinterpret_cast<std::byte*>(dest) + expected_bytes, 0,
-                    byte_len - expected_bytes);
+    const size_t n_words = expected_bytes / sizeof(uint32_t);
+    const size_t total_words = byte_len / sizeof(uint32_t);
+    if (total_words > n_words) {
+        std::fill_n(dest + n_words, total_words - n_words, 0U);
     }
 
-    const size_t n_words = expected_bytes / sizeof(uint32_t);
     uint32_t any_bit = 0U;
     for (size_t i = 0U; i < n_words; ++i) {
         any_bit |= dest[i];

@@ -7,8 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
-#include <new>
+#include <vector>
 
 namespace warp::core {
 
@@ -68,18 +67,20 @@ class OutputSlabPool {
   private:
     static constexpr size_t kCacheLineBytes = 64U;
 
-    struct AlignedByteDeleter {
-        void operator()(std::byte* ptr) const noexcept {
-            ::operator delete[](ptr, std::align_val_t{kCacheLineBytes});
-        }
+    struct alignas(kCacheLineBytes) CacheLineBlock {
+        std::array<std::byte, kCacheLineBytes> bytes{};
     };
+    static_assert(sizeof(CacheLineBlock) == kCacheLineBytes);
+    static_assert((kOutputSlabClass0Bytes % kCacheLineBytes) == 0U &&
+                  (kOutputSlabClass1Bytes % kCacheLineBytes) == 0U &&
+                  (kOutputSlabClass2Bytes % kCacheLineBytes) == 0U);
 
     struct SlabClass {
         uint32_t slot_bytes = 0U;
         uint32_t slot_count = 0U;
-        std::unique_ptr<std::byte[], AlignedByteDeleter> arena;
-        std::unique_ptr<std::atomic<uint32_t>[]> generations;
-        std::unique_ptr<uint32_t[]> free_stack;
+        std::vector<CacheLineBlock> arena;
+        std::vector<std::atomic<uint32_t>> generations;
+        std::vector<uint32_t> free_stack;
         uint32_t free_top = 0U;
     };
 
@@ -107,7 +108,7 @@ class OutputSlabPool {
     std::array<SlabClass, kOutputSlabMaxClasses> classes_;
 
     // Power-of-2 Vyukov bounded MPSC return ring sized >= total_slots_ (cannot overflow).
-    std::unique_ptr<ReturnCell[]> return_ring_;
+    std::vector<ReturnCell> return_ring_;
     uint64_t return_capacity_ = 0ULL;
     uint64_t return_mask_ = 0ULL;
 

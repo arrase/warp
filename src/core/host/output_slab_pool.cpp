@@ -6,11 +6,9 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <immintrin.h>
-#include <memory>
-#include <new>
 #include <stdexcept>
+#include <vector>
 
 namespace warp::core {
 
@@ -48,14 +46,11 @@ OutputSlabPool::OutputSlabPool(OutputSlabPoolConfig cfg) : class_count_(kOutputS
 
         const size_t arena_bytes =
             static_cast<size_t>(cls.slot_count) * static_cast<size_t>(cls.slot_bytes);
-        auto* const raw = static_cast<std::byte*>(
-            ::operator new[](arena_bytes, std::align_val_t{kCacheLineBytes}));
-        std::memset(raw, 0, arena_bytes);
-        cls.arena.reset(raw);
+        cls.arena.resize(arena_bytes / kCacheLineBytes);
         total_arena_bytes_ += static_cast<uint64_t>(arena_bytes);
 
-        cls.generations = std::make_unique<std::atomic<uint32_t>[]>(cls.slot_count);
-        cls.free_stack = std::make_unique<uint32_t[]>(cls.slot_count);
+        cls.generations = std::vector<std::atomic<uint32_t>>(cls.slot_count);
+        cls.free_stack.resize(cls.slot_count);
         for (uint32_t i = 0U; i < cls.slot_count; ++i) {
             cls.generations[i].store(0U, std::memory_order_relaxed);
             cls.free_stack[i] = (cls.slot_count - 1U) - i;
@@ -65,7 +60,7 @@ OutputSlabPool::OutputSlabPool(OutputSlabPoolConfig cfg) : class_count_(kOutputS
 
     return_capacity_ = std::bit_ceil(std::max<uint64_t>(sum_slots, 2ULL));
     return_mask_ = return_capacity_ - 1ULL;
-    return_ring_ = std::make_unique<ReturnCell[]>(static_cast<size_t>(return_capacity_));
+    return_ring_ = std::vector<ReturnCell>(static_cast<size_t>(return_capacity_));
     for (uint64_t i = 0ULL; i < return_capacity_; ++i) {
         return_ring_[static_cast<size_t>(i)].seq.store(i, std::memory_order_relaxed);
     }
@@ -143,8 +138,9 @@ OutputSlabLease OutputSlabPool::acquire(uint32_t bytes, warp_slab_kind_t kind) n
     return_cons_.acquired_total.store(return_cons_.acquired_local, std::memory_order_release);
 
     const uint64_t handle = encode_handle(next_gen, static_cast<uint8_t>(cid), slot_index);
-    std::byte* const ptr =
-        cls.arena.get() + (static_cast<size_t>(slot_index) * static_cast<size_t>(cls.slot_bytes));
+    const size_t block_offset =
+        (static_cast<size_t>(slot_index) * static_cast<size_t>(cls.slot_bytes)) / kCacheLineBytes;
+    void* const ptr = cls.arena[block_offset].bytes.data();
     return OutputSlabLease{
         .handle = handle,
         .data = ptr,

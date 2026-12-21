@@ -3,12 +3,14 @@
 
 #include "warp/core/spsc_ring.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <span>
 #include <type_traits>
 #include <utility>
 
@@ -16,7 +18,12 @@ namespace warp::core {
 namespace {
 
 constexpr size_t kLastErrBytes = 512U;
-thread_local char g_last_err[kLastErrBytes] = {};
+constexpr auto kMaxI32 = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+
+[[nodiscard]] std::array<char, kLastErrBytes>& last_error_buffer() noexcept {
+    thread_local std::array<char, kLastErrBytes> buf{};
+    return buf;
+}
 
 constexpr uint32_t kValidModelFlags =
     WARP_MODEL_FLAG_DRY_RUN | WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE |
@@ -45,9 +52,9 @@ template <typename EnumT> [[nodiscard]] int raw_enum_value(const EnumT& val) noe
     return raw;
 }
 
-[[nodiscard]] size_t bounded_strlen(const char* s, size_t max_len) noexcept {
+[[nodiscard]] size_t bounded_strlen(std::span<const char> buf) noexcept {
     size_t len = 0U;
-    while (len < max_len && s[len] != '\0') {
+    while (len < buf.size() && buf[len] != '\0') {
         ++len;
     }
     return len;
@@ -108,13 +115,13 @@ validate_model_config(const warp_model_config_t* cfg,
         return WARP_ERR_INVALID_ARG;
     }
     if (cfg->model_id == nullptr || cfg->model_id[0] == '\0' ||
-        bounded_strlen(cfg->model_id, WARP_MODEL_ID_MAX_LEN) >= WARP_MODEL_ID_MAX_LEN) {
+        bounded_strlen(std::span<const char>(cfg->model_id, WARP_MODEL_ID_MAX_LEN)) >=
+            WARP_MODEL_ID_MAX_LEN) {
         return WARP_ERR_INVALID_ARG;
     }
     if (cfg->model_path == nullptr || cfg->model_path[0] == '\0') {
         return WARP_ERR_INVALID_ARG;
     }
-    constexpr auto kMaxI32 = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
     if (cfg->max_batch > kMaxI32 || cfg->max_context_tokens > kMaxI32 ||
         cfg->max_chunk_tokens > kMaxI32 || cfg->eval_lm_head_micro_batch > kMaxI32) {
         return WARP_ERR_INVALID_ARG;
@@ -127,6 +134,35 @@ validate_model_config(const warp_model_config_t* cfg,
         return WARP_ERR_UNSUPPORTED;
     }
     if (pipeline_raw != static_cast<int>(WARP_PIPELINE_A)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    return WARP_OK;
+}
+
+[[nodiscard]] warp_status_t validate_generate_request(const warp_request_t& req) noexcept {
+    if (req.max_new_tokens > kMaxI32) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (!std::isfinite(req.temperature) || req.temperature < 0.0F) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (req.top_k < 0) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (!std::isfinite(req.top_p) || req.top_p < 0.0F || req.top_p > 1.0F) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (!std::isfinite(req.min_p) || req.min_p < 0.0F || req.min_p > 1.0F) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    return WARP_OK;
+}
+
+[[nodiscard]] warp_status_t validate_score_request(const warp_request_t& req) noexcept {
+    if (req.prompt_token_count < 2U || req.grammar_matcher != nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (req.score_chunk_size > kMaxI32 || req.score_lm_head_micro_batch > kMaxI32) {
         return WARP_ERR_INVALID_ARG;
     }
     return WARP_OK;
@@ -167,56 +203,33 @@ validate_model_config(const warp_model_config_t* cfg,
     if (req->top_logprobs > WARP_MAX_TOP_LOGPROBS) {
         return WARP_ERR_INVALID_ARG;
     }
-
-    if (req->task_kind == static_cast<uint32_t>(WARP_TASK_GENERATE)) {
-        if (req->max_new_tokens > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (!std::isfinite(req->temperature) || req->temperature < 0.0F) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (req->top_k < 0) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (!std::isfinite(req->top_p) || req->top_p < 0.0F || req->top_p > 1.0F) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (!std::isfinite(req->min_p) || req->min_p < 0.0F || req->min_p > 1.0F) {
-            return WARP_ERR_INVALID_ARG;
-        }
-    } else {
-        if (req->prompt_token_count < 2U || req->grammar_matcher != nullptr) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        constexpr auto kMaxI32 = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
-        if (req->score_chunk_size > kMaxI32 || req->score_lm_head_micro_batch > kMaxI32) {
-            return WARP_ERR_INVALID_ARG;
-        }
-    }
-    return WARP_OK;
+    return (req->task_kind == static_cast<uint32_t>(WARP_TASK_GENERATE))
+               ? validate_generate_request(*req)
+               : validate_score_request(*req);
 }
 
 } // namespace
 
 void record_last_error(const char* msg) noexcept {
+    auto& buf = last_error_buffer();
     if (msg == nullptr) {
-        g_last_err[0] = '\0';
+        buf[0] = '\0';
         return;
     }
-    const size_t n = bounded_strlen(msg, kLastErrBytes - 1U);
+    const size_t n = bounded_strlen(std::span<const char>(msg, kLastErrBytes - 1U));
     if (n > 0U) {
-        std::memcpy(g_last_err, msg, n);
+        std::memcpy(buf.data(), msg, n);
     }
-    g_last_err[n] = '\0';
+    buf[n] = '\0';
 }
 
 const char* last_error_message() noexcept {
-    return g_last_err;
+    return last_error_buffer().data();
 }
 
 warp_status_t create_test_engine(const warp_engine_options_t* opts, EngineTestHooks hooks,
                                  warp_engine_t** out_engine) noexcept {
-    return ffi_guard([&]() -> warp_status_t {
+    return ffi_guard([opts, &hooks, out_engine] {
         if (out_engine == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -241,7 +254,7 @@ extern "C" {
 
 warp_status_t warp_engine_create(const warp_engine_options_t* opts,
                                  warp_engine_t** out_engine) noexcept {
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([opts, out_engine] {
         if (out_engine == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -260,11 +273,9 @@ warp_status_t warp_engine_create(const warp_engine_options_t* opts,
 }
 
 warp_status_t warp_engine_destroy(warp_engine_t* engine) noexcept {
-    return warp::core::ffi_guard([&]() -> warp_status_t {
-        if (engine == nullptr) {
-            return WARP_OK;
-        }
-        delete engine;
+    return warp::core::ffi_guard([engine] {
+        std::unique_ptr<warp_engine_t> owned(engine);
+        owned.reset();
         return WARP_OK;
     });
 }
@@ -272,7 +283,7 @@ warp_status_t warp_engine_destroy(warp_engine_t* engine) noexcept {
 warp_status_t warp_engine_event_fd(warp_engine_t* engine, warp_pipeline_t pipeline,
                                    int* out_fd) noexcept {
     const int pipeline_raw = warp::core::raw_enum_value(pipeline);
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([engine, pipeline_raw, out_fd] {
         if (out_fd == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -290,7 +301,7 @@ warp_status_t warp_engine_event_fd(warp_engine_t* engine, warp_pipeline_t pipeli
 
 warp_status_t warp_model_load(warp_engine_t* engine, const warp_model_config_t* cfg,
                               warp_model_load_result_t* out_result) noexcept {
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([engine, cfg, out_result] {
         if (const warp_status_t st = warp::core::validate_model_config(cfg, out_result);
             st != WARP_OK) {
             return st;
@@ -305,7 +316,7 @@ warp_status_t warp_model_load(warp_engine_t* engine, const warp_model_config_t* 
 warp_status_t warp_model_set_residency(warp_engine_t* engine, const char* model_id,
                                        warp_residency_t target_residency) noexcept {
     const int residency_raw = warp::core::raw_enum_value(target_residency);
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([engine, model_id, residency_raw] {
         if (model_id == nullptr || model_id[0] == '\0') {
             return WARP_ERR_INVALID_ARG;
         }
@@ -326,7 +337,7 @@ warp_status_t warp_model_set_residency(warp_engine_t* engine, const char* model_
 
 warp_status_t warp_models_query(warp_engine_t* engine, warp_model_info_t* out_models,
                                 uint32_t capacity, uint32_t* out_count) noexcept {
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([engine, out_models, capacity, out_count] {
         if (out_count == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -348,7 +359,7 @@ warp_status_t warp_models_query(warp_engine_t* engine, warp_model_info_t* out_mo
 
 warp_status_t warp_staging_acquire(warp_engine_t* engine, uint64_t size_bytes,
                                    warp_staging_lease_t* out_lease) noexcept {
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([engine, size_bytes, out_lease] {
         if (out_lease == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -366,7 +377,7 @@ warp_status_t warp_staging_acquire(warp_engine_t* engine, uint64_t size_bytes,
 }
 
 warp_status_t warp_staging_release(warp_engine_t* engine, uint64_t lease_handle) noexcept {
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([engine, lease_handle] {
         if (engine == nullptr || engine->impl == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -375,7 +386,7 @@ warp_status_t warp_staging_release(warp_engine_t* engine, uint64_t lease_handle)
 }
 
 warp_status_t warp_submit(warp_engine_t* engine, const warp_request_t* req) noexcept {
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([engine, req] {
         if (const warp_status_t st = warp::core::validate_request(req); st != WARP_OK) {
             return st;
         }
@@ -390,7 +401,7 @@ warp_status_t warp_drain_events(warp_engine_t* engine, warp_pipeline_t pipeline,
                                 warp_event_t* out_events, uint32_t capacity,
                                 uint32_t* out_count) noexcept {
     const int pipeline_raw = warp::core::raw_enum_value(pipeline);
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([engine, pipeline_raw, out_events, capacity, out_count] {
         if (out_count == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -409,7 +420,7 @@ warp_status_t warp_drain_events(warp_engine_t* engine, warp_pipeline_t pipeline,
 }
 
 warp_status_t warp_output_release(warp_engine_t* engine, uint64_t slab_handle) noexcept {
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([engine, slab_handle] {
         if (engine == nullptr || engine->impl == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -418,7 +429,7 @@ warp_status_t warp_output_release(warp_engine_t* engine, uint64_t slab_handle) n
 }
 
 warp_status_t warp_cancel(warp_engine_t* engine, uint64_t request_id) noexcept {
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([engine, request_id] {
         if (engine == nullptr || engine->impl == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -427,7 +438,7 @@ warp_status_t warp_cancel(warp_engine_t* engine, uint64_t request_id) noexcept {
 }
 
 warp_status_t warp_answer_now(warp_engine_t* engine, uint64_t request_id) noexcept {
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([engine, request_id] {
         if (engine == nullptr || engine->impl == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -476,7 +487,7 @@ const char* warp_status_message(warp_status_t status) noexcept {
 
 warp_status_t warp_engine_metrics(warp_engine_t* engine,
                                   warp_engine_metrics_t* out_metrics) noexcept {
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([engine, out_metrics] {
         if (out_metrics == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -491,7 +502,7 @@ warp_status_t warp_engine_metrics(warp_engine_t* engine,
 }
 
 warp_status_t warp_cache_clear(warp_engine_t* engine, const char* model_id) noexcept {
-    return warp::core::ffi_guard([&]() -> warp_status_t {
+    return warp::core::ffi_guard([engine, model_id] {
         if (model_id != nullptr && model_id[0] == '\0') {
             return WARP_ERR_INVALID_ARG;
         }

@@ -171,12 +171,12 @@ warp_status_t StagingLeasePool::acquire(uint64_t size_bytes, warp_staging_lease_
     slot.aligned_bytes = aligned_bytes;
     slot.requested_bytes = size_bytes;
 
-    const uint64_t next_live = live_leases_.load(std::memory_order_relaxed) + 1ULL;
-    const uint64_t next_used = used_bytes_.load(std::memory_order_relaxed) + aligned_bytes;
-    live_leases_.store(next_live, std::memory_order_relaxed);
-    used_bytes_.store(next_used, std::memory_order_relaxed);
-    if (next_used > peak_used_bytes_.load(std::memory_order_relaxed)) {
-        peak_used_bytes_.store(next_used, std::memory_order_relaxed);
+    const uint64_t next_live = live_leases_.load() + 1ULL;
+    const uint64_t next_used = used_bytes_.load() + aligned_bytes;
+    live_leases_.store(next_live);
+    used_bytes_.store(next_used);
+    if (next_used > peak_used_bytes_.load()) {
+        peak_used_bytes_.store(next_used);
     }
 
     out_lease.handle = encode_handle(slot.generation, cfg_.pool_id, slot_index);
@@ -296,10 +296,8 @@ warp_status_t StagingLeasePool::release_impl(uint64_t handle, SlotState required
     return_extent_locked(offset, aligned_bytes);
     free_slots_.push_back(decoded.slot_index);
 
-    live_leases_.store(sat_sub_u64(live_leases_.load(std::memory_order_relaxed), 1ULL),
-                       std::memory_order_relaxed);
-    used_bytes_.store(sat_sub_u64(used_bytes_.load(std::memory_order_relaxed), aligned_bytes),
-                      std::memory_order_relaxed);
+    live_leases_.store(sat_sub_u64(live_leases_.load(), 1ULL));
+    used_bytes_.store(sat_sub_u64(used_bytes_.load(), aligned_bytes));
     return WARP_OK;
 }
 

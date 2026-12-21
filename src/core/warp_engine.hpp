@@ -120,6 +120,8 @@ class WarpEngine {
     void shutdown() noexcept;
 
   private:
+    friend struct EngineWorker;
+
     struct PrivateTag {};
 
     struct SubmitItem {
@@ -171,41 +173,62 @@ class WarpEngine {
         warp_model_load_result_t result{};
     };
 
+    struct EngineCreateParams {
+        warp_prober_result_t prober{};
+        uint64_t spsc_capacity = SpscRing::kDefaultCapacity;
+        std::unique_ptr<StagingLeasePool> staging_pool;
+        OutputSlabPoolConfig slab_cfg{};
+        ModelLoaderFn model_loader;
+        uint32_t max_queue_depth = 0U;
+        bool using_cuda_pinned = false;
+    };
+
+    struct EngineConfig {
+        ModelLoaderFn model_loader;
+        warp_prober_result_t prober_result{};
+        uint32_t max_queue_depth = kDefaultMaxQueueDepth;
+        bool using_cuda_pinned = false;
+    };
+
+    struct LoadedModelState {
+        std::unique_ptr<scheduler::PipeAEngineFacade> facade;
+        std::string model_id;
+        uint64_t vram_kv_budget_bytes = 0ULL;
+        uint64_t pinned_ram_bytes = 0ULL;
+        uint32_t max_batch = 4U;
+        uint32_t max_context_tokens = 32768U;
+        uint32_t max_chunk_tokens = 512U;
+        uint32_t eval_lm_head_micro_batch = 64U;
+    };
+
+    struct WorkerState {
+        std::optional<uint64_t> active_score_request_id;
+        std::unordered_map<uint64_t, ActiveRequestState> active_requests;
+        std::unordered_set<uint64_t> pending_answer_now;
+        std::deque<SubmitItem> pending_submits;
+        std::deque<PendingEvent> pending_events;
+        std::deque<ControlCommand> deferred_controls;
+        bool active_score_cancelled = false;
+    };
+
+    struct SharedState {
+        mutable std::mutex mu;
+        std::unordered_set<uint64_t> known_request_ids;
+        scheduler::EngineMetrics cached_metrics{};
+        std::optional<ModelSnapshot> model_snapshot;
+        bool shutting_down = false;
+    };
+
   public:
-    WarpEngine(PrivateTag, const warp_prober_result_t& prober, uint64_t spsc_capacity,
-               std::unique_ptr<StagingLeasePool> staging_pool, OutputSlabPoolConfig slab_cfg,
-               ModelLoaderFn model_loader, uint32_t max_queue_depth, bool using_cuda_pinned);
+    WarpEngine(PrivateTag, EngineCreateParams params);
 
   private:
     static constexpr uint32_t kDefaultMaxQueueDepth = 256U;
 
-    [[nodiscard]] static warp_status_t
-    create_impl(const warp_engine_options_t* opts, const warp_prober_result_t& prober,
-                std::unique_ptr<StagingBacking> backing, ModelLoaderFn loader,
-                uint32_t max_queue_depth, const OutputSlabPoolConfig* slab_override,
-                bool using_cuda_pinned, std::unique_ptr<WarpEngine>& out);
-
-    void worker_loop() noexcept;
-    void cleanup_on_worker_exit() noexcept;
-
-    void drain_and_handle_controls(bool& stop_requested, bool defer_structural = false);
-    void handle_control_command(ControlCommand& cmd, bool& stop_requested);
-    void handle_model_load(ControlCommand& cmd);
-    void handle_set_residency(ControlCommand& cmd);
-    void handle_cache_clear(ControlCommand& cmd);
-    void handle_cancel(uint64_t request_id);
-    void handle_answer_now(uint64_t request_id);
-
-    void ingest_pending_submits();
-    void execute_score_forced(const SubmitItem& item, bool& stop_requested);
-    void emit_step_event(const scheduler::StepEvent& step_ev);
-    void fail_all_active_generation(warp_status_t err_status);
-
-    [[nodiscard]] bool flush_pending_events();
-    [[nodiscard]] bool can_step_generation() noexcept;
-    void release_request_resources(uint64_t request_id) noexcept;
-    void remove_known_request_id(uint64_t request_id);
-    void refresh_cached_metrics();
+    [[nodiscard]] static SubmitItem build_submit_item(const warp_request_t& req);
+    [[nodiscard]] static warp_status_t validate_submit_against_snapshot(const warp_request_t& req,
+                                                                        const ModelSnapshot& snap,
+                                                                        SubmitItem& item) noexcept;
 
     // Cache-line aligned (64 B) lock-free/sync primitives first to minimize class padding.
     SpscRing spsc_ring_;
@@ -216,36 +239,11 @@ class WarpEngine {
     std::unique_ptr<StagingLeasePool> staging_pool_;
     std::atomic<uint64_t> spsc_backpressure_stalls_{0ULL};
 
-    // Worker-thread-exclusive 8-byte aligned state.
-    std::unique_ptr<scheduler::PipeAEngineFacade> facade_;
-    uint64_t loaded_vram_kv_budget_bytes_ = 0ULL;
-    uint64_t loaded_pinned_ram_bytes_ = 0ULL;
-    std::optional<uint64_t> active_score_request_id_;
-    std::thread worker_;
-
-    ModelLoaderFn model_loader_;
-    std::string loaded_model_id_;
-    mutable std::mutex state_mu_;
-    std::unordered_set<uint64_t> known_request_ids_;
-    std::unordered_map<uint64_t, ActiveRequestState> active_requests_;
-    std::unordered_set<uint64_t> pending_answer_now_;
-    std::deque<SubmitItem> pending_submits_;
-    std::deque<PendingEvent> pending_events_;
-    std::deque<ControlCommand> deferred_controls_;
-    scheduler::EngineMetrics cached_metrics_{};
-    std::optional<ModelSnapshot> model_snapshot_;
-    warp_prober_result_t prober_result_{};
-
-    uint32_t max_queue_depth_ = kDefaultMaxQueueDepth;
-    uint32_t loaded_max_batch_ = 4U;
-    uint32_t loaded_max_context_tokens_ = 32768U;
-    uint32_t loaded_max_chunk_tokens_ = 512U;
-    uint32_t loaded_eval_lm_head_micro_batch_ = 64U;
-
-    bool using_cuda_pinned_ = false;
-    bool shutting_down_ = false;
-    bool active_score_cancelled_ = false;
-    bool worker_started_ = false;
+    EngineConfig config_;
+    LoadedModelState model_;
+    WorkerState worker_state_;
+    SharedState shared_;
+    std::jthread worker_;
 };
 
 [[nodiscard]] warp_status_t create_test_engine(const warp_engine_options_t* opts,

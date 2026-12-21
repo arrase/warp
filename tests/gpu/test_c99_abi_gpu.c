@@ -263,30 +263,26 @@ static int test_staging_and_single_submit(warp_engine_t* eng, int efd) {
     return failures;
 }
 
-static int test_spsc_saturation_and_zero_drops(warp_engine_t* eng, int efd) {
+typedef struct sat_drain_state_s {
+    uint64_t base_req_id;
+    uint32_t expected_step[K_SAT_BATCH];
+    uint32_t token_count[K_SAT_BATCH];
+    int finished[K_SAT_BATCH];
+    int tested_double_slab_release;
+    uint32_t finished_count;
+    uint32_t total_tokens;
+} sat_drain_state_t;
+
+/* Submits K_SAT_BATCH requests with EOS suppressed so total tokens exceed the 64-slot ring. */
+static int submit_saturation_batch(warp_engine_t* eng, uint64_t base_req_id) {
     int failures = 0;
     const int32_t base_prompt[8] = {2, 105, 2364, 107, 818, 563, 106, 107};
-    /* Suppress Gemma 4 EOS tokens (<eos>=1, <|tool_response>=50, <turn|>=106) so all 4 requests
-     * emit the exact 64-token target count (256 total > 64-slot ring). */
+    /* Suppress Gemma 4 EOS tokens (<eos>=1, <|tool_response>=50, <turn|>=106). */
     const warp_logit_bias_t eos_suppress[3] = {
         {1, -100.0F},
         {50, -100.0F},
         {106, -100.0F},
     };
-    warp_engine_metrics_t m_before;
-    warp_engine_metrics_t m_stall;
-    warp_engine_metrics_t m_after;
-    uint32_t expected_step[K_SAT_BATCH] = {0U, 0U, 0U, 0U};
-    uint32_t token_count[K_SAT_BATCH] = {0U, 0U, 0U, 0U};
-    int finished[K_SAT_BATCH] = {0, 0, 0, 0};
-    int tested_double_slab_release = 0;
-    uint32_t finished_count = 0U;
-    uint32_t total_tokens = 0U;
-    const uint64_t base_req_id = 200ULL;
-
-    (void)memset(&m_before, 0, sizeof(m_before));
-    m_before.struct_size = (uint32_t)sizeof(m_before);
-    failures += check_status("sat_metrics_before", warp_engine_metrics(eng, &m_before), WARP_OK);
 
     for (uint32_t r = 0U; r < K_SAT_BATCH; ++r) {
         int32_t prompt[8];
@@ -306,6 +302,102 @@ static int test_spsc_saturation_and_zero_drops(warp_engine_t* eng, int efd) {
                                lease.handle, K_SAT_TOKENS, WARP_MAX_TOP_LOGPROBS, eos_suppress, 3U);
         failures += check_status("sat_submit", warp_submit(eng, &req), WARP_OK);
     }
+    return failures;
+}
+
+/* Validates one drained saturation event, its top-logprobs slab, and slab release semantics. */
+static int verify_saturation_event(warp_engine_t* eng, const warp_event_t* ev,
+                                   sat_drain_state_t* state) {
+    int failures = 0;
+    const uint64_t slab_h = ev->output_slab_handle;
+    int idx = -1;
+
+    if (ev->request_id >= state->base_req_id &&
+        ev->request_id < state->base_req_id + (uint64_t)K_SAT_BATCH) {
+        idx = (int)(ev->request_id - state->base_req_id);
+    }
+    failures += check_cond("sat_valid_req_id", idx >= 0);
+    failures += check_cond("sat_ev_status_ok", ev->status == (uint32_t)WARP_OK);
+    failures += check_cond("sat_ev_kind_token", ev->event_kind == (uint8_t)WARP_EVENT_TOKEN);
+    failures += check_cond("sat_token_in_vocab",
+                           ev->token_id >= 0 && (uint32_t)ev->token_id < K_VOCAB_SIZE);
+    failures += check_cond("sat_logprob_finite", isfinite(ev->logprob));
+
+    if (idx >= 0) {
+        failures += check_cond("sat_step_monotonic", ev->step_index == state->expected_step[idx]);
+        ++state->expected_step[idx];
+        ++state->token_count[idx];
+        ++state->total_tokens;
+        if ((ev->flags & WARP_EVENT_FLAG_FINISHED) != 0U && !state->finished[idx]) {
+            state->finished[idx] = 1;
+            ++state->finished_count;
+        }
+    }
+
+    failures += check_cond("sat_slab_present",
+                           slab_h != 0ULL && ev->output_slab_data != NULL &&
+                               ev->output_slab_kind == (uint8_t)WARP_SLAB_TOP_LOGPROBS &&
+                               ev->top_logprobs_count == WARP_MAX_TOP_LOGPROBS &&
+                               ev->output_slab_bytes ==
+                                   WARP_MAX_TOP_LOGPROBS * (uint32_t)sizeof(warp_top_logprob_t));
+    if (ev->output_slab_data != NULL && ev->top_logprobs_count == WARP_MAX_TOP_LOGPROBS) {
+        const warp_top_logprob_t* top = (const warp_top_logprob_t*)ev->output_slab_data;
+        for (uint32_t k = 0U; k < WARP_MAX_TOP_LOGPROBS; ++k) {
+            if (top[k].token_id < 0 || (uint32_t)top[k].token_id >= K_VOCAB_SIZE ||
+                !isfinite(top[k].logprob)) {
+                failures += check_cond("sat_top_logprob_valid", 0);
+                break;
+            }
+        }
+    }
+    if (slab_h != 0ULL) {
+        failures += check_status("sat_output_release", warp_output_release(eng, slab_h), WARP_OK);
+        if (!state->tested_double_slab_release) {
+            state->tested_double_slab_release = 1;
+            failures += check_status("sat_double_output_release", warp_output_release(eng, slab_h),
+                                     WARP_ERR_INVALID_HANDLE);
+        }
+    }
+    return failures;
+}
+
+/* Drains all K_SAT_BATCH requests to completion and validates every emitted token and slab. */
+static int drain_saturation_batch(warp_engine_t* eng, int efd, sat_drain_state_t* state) {
+    int failures = 0;
+    warp_event_t batch[32];
+    const uint64_t deadline = monotonic_ms() + K_DRAIN_TIMEOUT_MS;
+
+    while (state->finished_count < K_SAT_BATCH && monotonic_ms() < deadline) {
+        uint32_t got = 0U;
+        failures += check_status(
+            "sat_drain", warp_drain_events(eng, WARP_PIPELINE_A, batch, 32U, &got), WARP_OK);
+        if (got == 0U) {
+            (void)poll_event_fd(efd, 200);
+            continue;
+        }
+        for (uint32_t i = 0U; i < got; ++i) {
+            failures += verify_saturation_event(eng, &batch[i], state);
+        }
+    }
+    return failures;
+}
+
+/* Verifies lossless SPSC backpressure saturation, zero dropped tokens, and zero resource leaks. */
+static int test_spsc_saturation_and_zero_drops(warp_engine_t* eng, int efd) {
+    int failures = 0;
+    warp_engine_metrics_t m_before;
+    warp_engine_metrics_t m_stall;
+    warp_engine_metrics_t m_after;
+    sat_drain_state_t state;
+
+    (void)memset(&state, 0, sizeof(state));
+    state.base_req_id = 200ULL;
+
+    (void)memset(&m_before, 0, sizeof(m_before));
+    m_before.struct_size = (uint32_t)sizeof(m_before);
+    failures += check_status("sat_metrics_before", warp_engine_metrics(eng, &m_before), WARP_OK);
+
+    failures += submit_saturation_batch(eng, state.base_req_id);
 
     /* Pause consumer until lossless backpressure triggers, then hold for 250 ms. */
     failures += check_cond("sat_backpressure_triggered",
@@ -313,84 +405,13 @@ static int test_spsc_saturation_and_zero_drops(warp_engine_t* eng, int efd) {
                                                        K_WAIT_TIMEOUT_MS, &m_stall));
     sleep_ms(250U);
 
-    {
-        warp_event_t batch[32];
-        const uint64_t deadline = monotonic_ms() + K_DRAIN_TIMEOUT_MS;
-        while (finished_count < K_SAT_BATCH && monotonic_ms() < deadline) {
-            uint32_t got = 0U;
-            failures += check_status(
-                "sat_drain", warp_drain_events(eng, WARP_PIPELINE_A, batch, 32U, &got), WARP_OK);
-            if (got == 0U) {
-                (void)poll_event_fd(efd, 200);
-                continue;
-            }
-            for (uint32_t i = 0U; i < got; ++i) {
-                const warp_event_t* ev = &batch[i];
-                const uint64_t slab_h = ev->output_slab_handle;
-                int idx = -1;
+    failures += drain_saturation_batch(eng, efd, &state);
 
-                if (ev->request_id >= base_req_id &&
-                    ev->request_id < base_req_id + (uint64_t)K_SAT_BATCH) {
-                    idx = (int)(ev->request_id - base_req_id);
-                }
-                failures += check_cond("sat_valid_req_id", idx >= 0);
-                failures += check_cond("sat_ev_status_ok", ev->status == (uint32_t)WARP_OK);
-                failures +=
-                    check_cond("sat_ev_kind_token", ev->event_kind == (uint8_t)WARP_EVENT_TOKEN);
-                failures += check_cond("sat_token_in_vocab",
-                                       ev->token_id >= 0 && (uint32_t)ev->token_id < K_VOCAB_SIZE);
-                failures += check_cond("sat_logprob_finite", isfinite(ev->logprob));
-
-                if (idx >= 0) {
-                    failures +=
-                        check_cond("sat_step_monotonic", ev->step_index == expected_step[idx]);
-                    ++expected_step[idx];
-                    ++token_count[idx];
-                    ++total_tokens;
-                    if ((ev->flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
-                        if (!finished[idx]) {
-                            finished[idx] = 1;
-                            ++finished_count;
-                        }
-                    }
-                }
-
-                failures += check_cond(
-                    "sat_slab_present",
-                    slab_h != 0ULL && ev->output_slab_data != NULL &&
-                        ev->output_slab_kind == (uint8_t)WARP_SLAB_TOP_LOGPROBS &&
-                        ev->top_logprobs_count == WARP_MAX_TOP_LOGPROBS &&
-                        ev->output_slab_bytes ==
-                            WARP_MAX_TOP_LOGPROBS * (uint32_t)sizeof(warp_top_logprob_t));
-                if (ev->output_slab_data != NULL &&
-                    ev->top_logprobs_count == WARP_MAX_TOP_LOGPROBS) {
-                    const warp_top_logprob_t* top = (const warp_top_logprob_t*)ev->output_slab_data;
-                    for (uint32_t k = 0U; k < WARP_MAX_TOP_LOGPROBS; ++k) {
-                        if (top[k].token_id < 0 || (uint32_t)top[k].token_id >= K_VOCAB_SIZE ||
-                            !isfinite(top[k].logprob)) {
-                            failures += check_cond("sat_top_logprob_valid", 0);
-                            break;
-                        }
-                    }
-                }
-                if (slab_h != 0ULL) {
-                    failures += check_status("sat_output_release", warp_output_release(eng, slab_h),
-                                             WARP_OK);
-                    if (!tested_double_slab_release) {
-                        tested_double_slab_release = 1;
-                        failures +=
-                            check_status("sat_double_output_release",
-                                         warp_output_release(eng, slab_h), WARP_ERR_INVALID_HANDLE);
-                    }
-                }
-            }
-        }
-    }
-
-    failures += check_cond("sat_all_finished", finished_count == K_SAT_BATCH);
-    failures += check_cond("sat_exact_token_total", total_tokens == (K_SAT_BATCH * K_SAT_TOKENS));
+    failures += check_cond("sat_all_finished", state.finished_count == K_SAT_BATCH);
+    failures +=
+        check_cond("sat_exact_token_total", state.total_tokens == (K_SAT_BATCH * K_SAT_TOKENS));
     for (uint32_t r = 0U; r < K_SAT_BATCH; ++r) {
-        failures += check_cond("sat_per_req_64_tokens", token_count[r] == K_SAT_TOKENS);
+        failures += check_cond("sat_per_req_64_tokens", state.token_count[r] == K_SAT_TOKENS);
     }
 
     failures += check_status("sat_cache_clear_all", warp_cache_clear(eng, NULL), WARP_OK);
@@ -409,7 +430,7 @@ static int test_spsc_saturation_and_zero_drops(warp_engine_t* eng, int efd) {
 
     (void)printf("[C99 GPU saturation] tokens=%" PRIu32 " stalls=%" PRIu64 " live_leases=%" PRIu64
                  " live_slabs=%" PRIu64 " kv_swa=%" PRIu64 " kv_global=%" PRIu64 "\n",
-                 total_tokens, m_after.spsc_backpressure_stalls, m_after.staging_leases_live,
+                 state.total_tokens, m_after.spsc_backpressure_stalls, m_after.staging_leases_live,
                  m_after.output_slabs_live, m_after.kv_swa_live_blocks,
                  m_after.kv_global_live_blocks);
     return failures;

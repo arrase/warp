@@ -294,53 +294,71 @@ class FakeCApiEngine {
         return ev;
     }
 
-    warp_status_t on_submit(const warp_request_t& req) {
-        EXPECT_EQ(req.struct_size, sizeof(warp_request_t));
-        if (force_submit_error != WARP_OK) {
-            return force_submit_error;
-        }
-        if (req.staging_lease_handle != 0ULL) {
-            const auto it = staging_leases_.find(req.staging_lease_handle);
-            if (it == staging_leases_.end()) {
-                return WARP_ERR_INVALID_HANDLE;
-            }
-            // Engine takes ownership and frees lease upon completion.
-            staging_leases_.erase(it);
-        }
+    // Enqueues scripted token events (or immediate completion for max_new_tokens == 0).
+    void enqueue_generate_events(int pass_idx, const warp_request_t& req) {
+        active_req_id_ = req.request_id;
+        active_top_logprobs_ = req.top_logprobs;
+        emitted_in_pass_ = 0U;
+        pending_events_.clear();
 
-        const int pass_idx = submit_count++;
-        pending_empty_drains_ = empty_drains_before_events;
-
-        if (req.task_kind == static_cast<uint32_t>(WARP_TASK_GENERATE)) {
-            active_req_id_ = req.request_id;
-            active_top_logprobs_ = req.top_logprobs;
-            emitted_in_pass_ = 0U;
-            pending_events_.clear();
-
-            if (req.max_new_tokens == 0U) {
-                warp_event_t ev{};
-                ev.request_id = req.request_id;
-                ev.token_id = -1;
-                ev.status = static_cast<uint32_t>(WARP_OK);
-                ev.flags = WARP_EVENT_FLAG_FINISHED;
-                ev.event_kind = static_cast<uint8_t>(WARP_EVENT_COMPLETE);
-                ev.finish_reason = static_cast<uint8_t>(WARP_FINISH_LENGTH);
-                pending_events_.push_back(ev);
-                signal_efd();
-                return WARP_OK;
-            }
-
-            std::vector<StepEvent> steps =
-                gen_script_fn ? gen_script_fn(pass_idx, req) : scripted_events;
-            for (size_t i = 0U; i < steps.size(); ++i) {
-                pending_events_.push_back(build_token_event(
-                    req.request_id, static_cast<uint32_t>(i), steps[i], req.top_logprobs));
-            }
+        if (req.max_new_tokens == 0U) {
+            warp_event_t ev{};
+            ev.request_id = req.request_id;
+            ev.token_id = -1;
+            ev.status = static_cast<uint32_t>(WARP_OK);
+            ev.flags = WARP_EVENT_FLAG_FINISHED;
+            ev.event_kind = static_cast<uint8_t>(WARP_EVENT_COMPLETE);
+            ev.finish_reason = static_cast<uint8_t>(WARP_FINISH_LENGTH);
+            pending_events_.push_back(ev);
             signal_efd();
-            return WARP_OK;
+            return;
         }
 
-        // WARP_TASK_SCORE_FORCED
+        const std::vector<StepEvent> steps =
+            gen_script_fn ? gen_script_fn(pass_idx, req) : scripted_events;
+        for (size_t i = 0U; i < steps.size(); ++i) {
+            pending_events_.push_back(build_token_event(req.request_id, static_cast<uint32_t>(i),
+                                                        steps[i], req.top_logprobs));
+        }
+        signal_efd();
+    }
+
+    // Builds one WARP_EVENT_SCORE_CHUNK event backed by a synthetic output slab.
+    warp_event_t build_score_chunk_event(uint64_t req_id, const FakeScoreOutput& score_out,
+                                         size_t offset, size_t count, bool is_final) {
+        std::vector<std::byte> raw(count * sizeof(warp_score_entry_t));
+        auto* entries = reinterpret_cast<warp_score_entry_t*>(raw.data());
+        for (size_t k = 0U; k < count; ++k) {
+            entries[k] = warp_score_entry_t{
+                .target_logprob = score_out.target_logprobs[offset + k],
+                .argmax_id = (offset + k < score_out.argmax_ids.size())
+                                 ? score_out.argmax_ids[offset + k]
+                                 : 0,
+            };
+        }
+        void* ptr = nullptr;
+        const uint64_t slab_h = alloc_slab(std::move(raw), ptr);
+
+        warp_event_t ev{};
+        ev.request_id = req_id;
+        ev.output_slab_handle = slab_h;
+        ev.output_slab_data = ptr;
+        ev.token_id = -1;
+        ev.step_index = static_cast<uint32_t>(offset);
+        ev.output_slab_bytes = static_cast<uint32_t>(count * sizeof(warp_score_entry_t));
+        ev.status = static_cast<uint32_t>(WARP_OK);
+        ev.aux_u32 = score_out.prefix_hit_tokens;
+        ev.flags = is_final ? WARP_EVENT_FLAG_FINISHED : WARP_EVENT_FLAG_NONE;
+        ev.top_logprobs_count = static_cast<uint16_t>(count);
+        ev.event_kind = static_cast<uint8_t>(WARP_EVENT_SCORE_CHUNK);
+        ev.output_slab_kind = static_cast<uint8_t>(WARP_SLAB_SCORE_CHUNK);
+        ev.reasoning_phase = static_cast<uint8_t>(WARP_PHASE_ANSWER);
+        ev.finish_reason = static_cast<uint8_t>(is_final ? WARP_FINISH_STOP : WARP_FINISH_NONE);
+        return ev;
+    }
+
+    // Executes scripted forced-score callback and enqueues chunked slab events (or error/empty).
+    warp_status_t enqueue_score_events(int pass_idx, const warp_request_t& req) {
         seen_chunk_sizes.push_back(req.score_chunk_size);
         seen_micro_batches.push_back(req.score_lm_head_micro_batch);
         seen_prefix_cache.push_back((req.flags & WARP_REQ_FLAG_USE_PREFIX_CACHE) != 0U);
@@ -363,40 +381,10 @@ class FakeCApiEngine {
 
         const size_t total = score_out.target_logprobs.size();
         const size_t split = std::max<size_t>(1U, score_out.chunk_split);
-        size_t offset = 0U;
-        while (offset < total) {
+        for (size_t offset = 0U; offset < total; offset += split) {
             const size_t n = std::min(split, total - offset);
-            std::vector<std::byte> raw(n * sizeof(warp_score_entry_t));
-            auto* entries = reinterpret_cast<warp_score_entry_t*>(raw.data());
-            for (size_t k = 0U; k < n; ++k) {
-                entries[k] = warp_score_entry_t{
-                    .target_logprob = score_out.target_logprobs[offset + k],
-                    .argmax_id = (offset + k < score_out.argmax_ids.size())
-                                     ? score_out.argmax_ids[offset + k]
-                                     : 0,
-                };
-            }
-            void* ptr = nullptr;
-            const uint64_t slab_h = alloc_slab(std::move(raw), ptr);
-            const bool is_final = (offset + n >= total);
-
-            warp_event_t ev{};
-            ev.request_id = req.request_id;
-            ev.output_slab_handle = slab_h;
-            ev.output_slab_data = ptr;
-            ev.token_id = -1;
-            ev.step_index = static_cast<uint32_t>(offset);
-            ev.output_slab_bytes = static_cast<uint32_t>(n * sizeof(warp_score_entry_t));
-            ev.status = static_cast<uint32_t>(WARP_OK);
-            ev.aux_u32 = score_out.prefix_hit_tokens;
-            ev.flags = is_final ? WARP_EVENT_FLAG_FINISHED : WARP_EVENT_FLAG_NONE;
-            ev.top_logprobs_count = static_cast<uint16_t>(n);
-            ev.event_kind = static_cast<uint8_t>(WARP_EVENT_SCORE_CHUNK);
-            ev.output_slab_kind = static_cast<uint8_t>(WARP_SLAB_SCORE_CHUNK);
-            ev.reasoning_phase = static_cast<uint8_t>(WARP_PHASE_ANSWER);
-            ev.finish_reason = static_cast<uint8_t>(is_final ? WARP_FINISH_STOP : WARP_FINISH_NONE);
-            pending_events_.push_back(ev);
-            offset += n;
+            pending_events_.push_back(build_score_chunk_event(req.request_id, score_out, offset, n,
+                                                              /*is_final=*/offset + n >= total));
         }
         if (total == 0U) {
             warp_event_t ev{};
@@ -410,6 +398,31 @@ class FakeCApiEngine {
         }
         signal_efd();
         return WARP_OK;
+    }
+
+    // Validates staging lease ownership handoff and dispatches scripted generation/score events.
+    warp_status_t on_submit(const warp_request_t& req) {
+        EXPECT_EQ(req.struct_size, sizeof(warp_request_t));
+        if (force_submit_error != WARP_OK) {
+            return force_submit_error;
+        }
+        if (req.staging_lease_handle != 0ULL) {
+            const auto it = staging_leases_.find(req.staging_lease_handle);
+            if (it == staging_leases_.end()) {
+                return WARP_ERR_INVALID_HANDLE;
+            }
+            // Engine takes ownership and frees lease upon completion.
+            staging_leases_.erase(it);
+        }
+
+        const int pass_idx = submit_count++;
+        pending_empty_drains_ = empty_drains_before_events;
+
+        if (req.task_kind == static_cast<uint32_t>(WARP_TASK_GENERATE)) {
+            enqueue_generate_events(pass_idx, req);
+            return WARP_OK;
+        }
+        return enqueue_score_events(pass_idx, req);
     }
 
     static warp_status_t c_event_fd(warp_engine_t* eng, warp_pipeline_t pipe,

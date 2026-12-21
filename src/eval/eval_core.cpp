@@ -575,47 +575,29 @@ void validate_eval_cli_options(EvalCliParseResult& res) {
     return Result<bool>::success(true);
 }
 
-[[nodiscard]] Result<bool> check_f32_bit_equal(std::span<const float> a, std::span<const float> b,
-                                               std::string_view label, int pass_idx) {
+template <typename FloatT, typename BitsT>
+[[nodiscard]] Result<bool> check_float_bit_equal(std::span<const FloatT> a,
+                                                 std::span<const FloatT> b, std::string_view label,
+                                                 int pass_idx) {
     if (a.size() != b.size()) {
         return Result<bool>::failure(std::format("repeat pass {} {} size mismatch: {} vs {}",
                                                  pass_idx, label, a.size(), b.size()));
     }
+    constexpr int kPrec = (sizeof(BitsT) == 4U) ? 9 : 17;
+    constexpr int kHexWidth = static_cast<int>(sizeof(BitsT) * 2U);
     for (size_t i = 0U; i < a.size(); ++i) {
         if (std::isnan(a[i]) || std::isnan(b[i])) {
             return Result<bool>::failure(
                 std::format("repeat pass {} {} contains NaN at index {}", pass_idx, label, i));
         }
-        const auto a_bits = std::bit_cast<uint32_t>(a[i]);
-        const auto b_bits = std::bit_cast<uint32_t>(b[i]);
+        const auto a_bits = std::bit_cast<BitsT>(a[i]);
+        const auto b_bits = std::bit_cast<BitsT>(b[i]);
         if (a_bits != b_bits) {
             return Result<bool>::failure(std::format(
-                "repeat pass {} {} bit mismatch at index {}: pass0={:.9g} (0x{:08x}) vs "
-                "pass{}={:.9g} (0x{:08x})",
-                pass_idx, label, i, a[i], a_bits, pass_idx, b[i], b_bits));
-        }
-    }
-    return Result<bool>::success(true);
-}
-
-[[nodiscard]] Result<bool> check_f64_bit_equal(std::span<const double> a, std::span<const double> b,
-                                               std::string_view label, int pass_idx) {
-    if (a.size() != b.size()) {
-        return Result<bool>::failure(std::format("repeat pass {} {} size mismatch: {} vs {}",
-                                                 pass_idx, label, a.size(), b.size()));
-    }
-    for (size_t i = 0U; i < a.size(); ++i) {
-        if (std::isnan(a[i]) || std::isnan(b[i])) {
-            return Result<bool>::failure(
-                std::format("repeat pass {} {} contains NaN at index {}", pass_idx, label, i));
-        }
-        const auto a_bits = std::bit_cast<uint64_t>(a[i]);
-        const auto b_bits = std::bit_cast<uint64_t>(b[i]);
-        if (a_bits != b_bits) {
-            return Result<bool>::failure(std::format(
-                "repeat pass {} {} bit mismatch at index {}: pass0={:.17g} (0x{:016x}) vs "
-                "pass{}={:.17g} (0x{:016x})",
-                pass_idx, label, i, a[i], a_bits, pass_idx, b[i], b_bits));
+                "repeat pass {} {} bit mismatch at index {}: pass0={:.{}g} (0x{:0{}x}) vs "
+                "pass{}={:.{}g} (0x{:0{}x})",
+                pass_idx, label, i, a[i], kPrec, a_bits, kHexWidth, pass_idx, b[i], kPrec, b_bits,
+                kHexWidth));
         }
     }
     return Result<bool>::success(true);
@@ -723,6 +705,17 @@ class OutputSlabGuard {
     uint64_t handle_;
 };
 
+void drain_event_fd(int efd) noexcept {
+    uint64_t counter = 0ULL;
+    while (true) {
+        const ssize_t n = ::read(efd, &counter, sizeof(counter));
+        if (n > 0 || (n < 0 && errno == EINTR)) {
+            continue;
+        }
+        break;
+    }
+}
+
 [[nodiscard]] std::string wait_for_event_fd(int efd) {
     constexpr int kPollTimeoutMs = 1000;
     pollfd pfd{};
@@ -737,23 +730,14 @@ class OutputSlabGuard {
             return std::format("poll(event_fd) failed with errno {}", errno);
         }
         const auto revents = static_cast<unsigned>(pfd.revents);
-        const auto err_mask = static_cast<unsigned>(POLLERR) | static_cast<unsigned>(POLLHUP) |
-                              static_cast<unsigned>(POLLNVAL);
-        if ((revents & err_mask) != 0U) {
+        if (constexpr auto kErrMask = static_cast<unsigned>(POLLERR) |
+                                      static_cast<unsigned>(POLLHUP) |
+                                      static_cast<unsigned>(POLLNVAL);
+            (revents & kErrMask) != 0U) {
             return std::format("poll(event_fd) reported error revents=0x{:x}", revents);
         }
         if (rc > 0) {
-            uint64_t counter = 0ULL;
-            while (true) {
-                const ssize_t n = ::read(efd, &counter, sizeof(counter));
-                if (n > 0) {
-                    continue;
-                }
-                if (n < 0 && errno == EINTR) {
-                    continue;
-                }
-                break;
-            }
+            drain_event_fd(efd);
         }
         return {};
     }
@@ -836,6 +820,26 @@ void populate_telemetry_c_abi(EvalRunSummary& summary, warp_engine_t* engine,
     return Result<warp_staging_lease_t>::success(lease);
 }
 
+struct CApiEvalContext {
+    warp_engine_t* engine = nullptr;
+    int efd = -1;
+    const char* model_id = nullptr;
+    const WarpCApiOps* ops = nullptr;
+};
+
+struct ScorePassConfig {
+    int chunk_size = 0;
+    int lm_head_micro_batch = 0;
+    bool use_prefix_cache = false;
+    uint64_t req_id = 0ULL;
+};
+
+void release_unrelated_event_slab(const CApiEvalContext& ctx, const warp_event_t& ev) noexcept {
+    if (ev.output_slab_handle != 0ULL) {
+        (void)ctx.ops->output_release(ctx.engine, ev.output_slab_handle);
+    }
+}
+
 struct GeneratePassOutput {
     std::vector<int32_t> tokens;
     std::vector<float> logprobs;
@@ -874,23 +878,10 @@ void handle_generate_event_c_abi(const warp_event_t& ev, warp_engine_t* engine,
     }
 }
 
-[[nodiscard]] Result<GeneratePassOutput>
-execute_generate_pass_c_abi(const EvalCliOptions& opts, const std::vector<int32_t>& prompt,
-                            uint64_t req_id, warp_engine_t* engine, int efd,
-                            const std::string& model_id, const WarpCApiOps& ops) {
-    auto lease_res = stage_prompt_tokens(engine, ops, prompt);
-    if (!lease_res.ok()) {
-        return Result<GeneratePassOutput>::failure(std::move(lease_res.error));
-    }
-    const warp_staging_lease_t lease = *lease_res.value;
-    StagingLeaseGuard lease_guard(engine, ops, lease.handle);
-
-    std::vector<warp_logit_bias_t> c_biases;
-    c_biases.reserve(opts.sampling.logit_bias.size());
-    for (const auto& entry : opts.sampling.logit_bias) {
-        c_biases.push_back(warp_logit_bias_t{.token_id = entry.token_id, .bias = entry.bias});
-    }
-
+[[nodiscard]] warp_request_t
+build_generate_request(const EvalCliOptions& opts, const CApiEvalContext& ctx, uint64_t req_id,
+                       const warp_staging_lease_t& lease, size_t prompt_len,
+                       std::span<const warp_logit_bias_t> c_biases) noexcept {
     uint32_t flags = WARP_REQ_FLAG_NONE;
     if (opts.reasoning.enable_thinking) {
         flags |= WARP_REQ_FLAG_ENABLE_THINKING;
@@ -906,9 +897,9 @@ execute_generate_pass_c_abi(const EvalCliOptions& opts, const std::vector<int32_
     req.struct_size = sizeof(warp_request_t);
     req.task_kind = static_cast<uint32_t>(WARP_TASK_GENERATE);
     req.request_id = req_id;
-    req.model_id = model_id.c_str();
+    req.model_id = ctx.model_id;
     req.prompt_tokens = static_cast<const int32_t*>(lease.data);
-    req.prompt_token_count = static_cast<uint32_t>(prompt.size());
+    req.prompt_token_count = static_cast<uint32_t>(prompt_len);
     req.logit_biases = c_biases.empty() ? nullptr : c_biases.data();
     req.logit_bias_count = static_cast<uint32_t>(c_biases.size());
     req.staging_lease_handle = lease.handle;
@@ -926,66 +917,97 @@ execute_generate_pass_c_abi(const EvalCliOptions& opts, const std::vector<int32_
     req.answer_room = opts.reasoning.answer_room;
     req.soft_stop_tokens = opts.reasoning.soft_stop_tokens;
     req.thinking_loop_tokens = opts.reasoning.thinking_loop_tokens;
+    return req;
+}
 
-    if (const warp_status_t st = ops.submit(engine, &req); st != WARP_OK) {
-        return Result<GeneratePassOutput>::failure(
-            std::format("warp_submit failed: {}", status_text(ops, st)));
+void trigger_answer_now(const CApiEvalContext& ctx, uint64_t req_id, GeneratePassOutput& out,
+                        std::string& event_err) {
+    if (const warp_status_t st = ctx.ops->answer_now(ctx.engine, req_id); st != WARP_OK) {
+        if (event_err.empty()) {
+            event_err = std::format("warp_answer_now failed: {}", status_text(*ctx.ops, st));
+        }
+        return;
     }
+    out.answer_now_triggered = true;
+}
+
+// Processes a drained event batch for `req_id`, returning true once the terminal event arrives.
+[[nodiscard]] bool process_generate_batch(const EvalCliOptions& opts, const CApiEvalContext& ctx,
+                                          uint64_t req_id, std::span<const warp_event_t> events,
+                                          GeneratePassOutput& out, std::string& event_err) {
+    bool finished = false;
+    for (const warp_event_t& ev : events) {
+        if (ev.request_id != req_id) {
+            release_unrelated_event_slab(ctx, ev);
+            continue;
+        }
+        handle_generate_event_c_abi(ev, ctx.engine, *ctx.ops, out, event_err);
+        if ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+            finished = true;
+        }
+        if (opts.max_tokens != 0 && opts.answer_now_at > 0 && !out.answer_now_triggered &&
+            !finished && std::cmp_greater_equal(out.tokens.size(), opts.answer_now_at)) {
+            trigger_answer_now(ctx, req_id, out, event_err);
+        }
+    }
+    return finished;
+}
+
+// Stages prompt tokens, submits one C-ABI generation pass, and drains events to completion.
+[[nodiscard]] Result<GeneratePassOutput>
+execute_generate_pass_c_abi(const EvalCliOptions& opts, const CApiEvalContext& ctx,
+                            const std::vector<int32_t>& prompt, uint64_t req_id) {
+    auto lease_res = stage_prompt_tokens(ctx.engine, *ctx.ops, prompt);
+    if (!lease_res.ok()) {
+        return Result<GeneratePassOutput>::failure(std::move(lease_res.error));
+    }
+    const warp_staging_lease_t lease = *lease_res.value;
+    StagingLeaseGuard lease_guard(ctx.engine, *ctx.ops, lease.handle);
+
+    std::vector<warp_logit_bias_t> c_biases;
+    c_biases.reserve(opts.sampling.logit_bias.size());
+    for (const auto& entry : opts.sampling.logit_bias) {
+        c_biases.push_back(warp_logit_bias_t{.token_id = entry.token_id, .bias = entry.bias});
+    }
+
+    const warp_request_t req =
+        build_generate_request(opts, ctx, req_id, lease, prompt.size(), c_biases);
+    if (const warp_status_t st = ctx.ops->submit(ctx.engine, &req); st != WARP_OK) {
+        return Result<GeneratePassOutput>::failure(
+            std::format("warp_submit failed: {}", status_text(*ctx.ops, st)));
+    }
+    // Engine now owns the staging lease and will release it on request completion.
     lease_guard.disarm();
 
     GeneratePassOutput out{};
     std::string event_err;
     if (opts.max_tokens != 0 && opts.answer_now_at == 0) {
-        if (const warp_status_t st = ops.answer_now(engine, req_id); st != WARP_OK) {
-            event_err = std::format("warp_answer_now failed: {}", status_text(ops, st));
-        } else {
-            out.answer_now_triggered = true;
-        }
+        trigger_answer_now(ctx, req_id, out, event_err);
     }
 
     constexpr uint32_t kBatchCap = 64U;
     std::array<warp_event_t, kBatchCap> batch{};
     bool finished = false;
     while (!finished) {
+        // Drain one event at a time until --answer-now-at fires so trigger step is exact.
         const bool waiting_answer_now =
             (opts.max_tokens != 0 && opts.answer_now_at > 0 && !out.answer_now_triggered);
         const uint32_t drain_cap = waiting_answer_now ? 1U : kBatchCap;
         uint32_t got = 0U;
         if (const warp_status_t st =
-                ops.drain_events(engine, WARP_PIPELINE_A, batch.data(), drain_cap, &got);
+                ctx.ops->drain_events(ctx.engine, WARP_PIPELINE_A, batch.data(), drain_cap, &got);
             st != WARP_OK) {
             return Result<GeneratePassOutput>::failure(
-                std::format("warp_drain_events failed: {}", status_text(ops, st)));
+                std::format("warp_drain_events failed: {}", status_text(*ctx.ops, st)));
         }
         if (got == 0U) {
-            if (std::string poll_err = wait_for_event_fd(efd); !poll_err.empty()) {
+            if (std::string poll_err = wait_for_event_fd(ctx.efd); !poll_err.empty()) {
                 return Result<GeneratePassOutput>::failure(std::move(poll_err));
             }
             continue;
         }
-        for (uint32_t i = 0U; i < got; ++i) {
-            const warp_event_t& ev = batch[i];
-            if (ev.request_id != req_id) {
-                if (ev.output_slab_handle != 0ULL) {
-                    (void)ops.output_release(engine, ev.output_slab_handle);
-                }
-                continue;
-            }
-            handle_generate_event_c_abi(ev, engine, ops, out, event_err);
-            if ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
-                finished = true;
-            }
-            if (opts.max_tokens != 0 && opts.answer_now_at > 0 && !out.answer_now_triggered &&
-                !finished && std::cmp_greater_equal(out.tokens.size(), opts.answer_now_at)) {
-                if (const warp_status_t st = ops.answer_now(engine, req_id); st != WARP_OK) {
-                    if (event_err.empty()) {
-                        event_err = std::format("warp_answer_now failed: {}", status_text(ops, st));
-                    }
-                } else {
-                    out.answer_now_triggered = true;
-                }
-            }
-        }
+        finished =
+            process_generate_batch(opts, ctx, req_id, std::span(batch).first(got), out, event_err);
     }
 
     if (!event_err.empty()) {
@@ -1014,8 +1036,8 @@ validate_scoring_pass_result(const warp::scheduler::ForcedScoreResult& res, size
 verify_scoring_repeat_match(const warp::scheduler::ForcedScoreResult& first_res,
                             const warp::scheduler::ForcedScoreResult& res, bool capture_full_logits,
                             int pass) {
-    if (auto lp_eq = check_f64_bit_equal(first_res.target_logprobs, res.target_logprobs,
-                                         "target_logprobs", pass);
+    if (auto lp_eq = check_float_bit_equal<double, uint64_t>(
+            first_res.target_logprobs, res.target_logprobs, "target_logprobs", pass);
         !lp_eq.ok()) {
         return std::move(lp_eq.error);
     }
@@ -1026,8 +1048,8 @@ verify_scoring_repeat_match(const warp::scheduler::ForcedScoreResult& first_res,
     if (!capture_full_logits) {
         return {};
     }
-    if (auto fl_eq =
-            check_f32_bit_equal(first_res.full_logits, res.full_logits, "full_logits", pass);
+    if (auto fl_eq = check_float_bit_equal<float, uint32_t>(first_res.full_logits, res.full_logits,
+                                                            "full_logits", pass);
         !fl_eq.ok()) {
         return std::move(fl_eq.error);
     }
@@ -1072,34 +1094,50 @@ void handle_score_chunk_event_c_abi(const warp_event_t& ev, warp_engine_t* engin
     }
 }
 
+[[nodiscard]] bool process_score_batch(const CApiEvalContext& ctx, uint64_t req_id,
+                                       std::span<const warp_event_t> events,
+                                       warp::scheduler::ForcedScoreResult& res,
+                                       std::string& event_err) {
+    bool finished = false;
+    for (const warp_event_t& ev : events) {
+        if (ev.request_id != req_id) {
+            release_unrelated_event_slab(ctx, ev);
+            continue;
+        }
+        handle_score_chunk_event_c_abi(ev, ctx.engine, *ctx.ops, res, event_err);
+        if ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+            finished = true;
+        }
+    }
+    return finished;
+}
+
 [[nodiscard]] Result<warp::scheduler::ForcedScoreResult>
-execute_score_pass_c_abi(const std::vector<int32_t>& tokens, int chunk_size,
-                         int lm_head_micro_batch, bool use_prefix_cache, uint64_t req_id,
-                         warp_engine_t* engine, int efd, const std::string& model_id,
-                         const WarpCApiOps& ops) {
-    auto lease_res = stage_prompt_tokens(engine, ops, tokens);
+execute_score_pass_c_abi(const CApiEvalContext& ctx, std::span<const int32_t> tokens,
+                         const ScorePassConfig& cfg) {
+    auto lease_res = stage_prompt_tokens(ctx.engine, *ctx.ops, tokens);
     if (!lease_res.ok()) {
         return Result<warp::scheduler::ForcedScoreResult>::failure(std::move(lease_res.error));
     }
     const warp_staging_lease_t lease = *lease_res.value;
-    StagingLeaseGuard lease_guard(engine, ops, lease.handle);
+    StagingLeaseGuard lease_guard(ctx.engine, *ctx.ops, lease.handle);
 
     warp_request_t req{};
     req.struct_size = sizeof(warp_request_t);
     req.task_kind = static_cast<uint32_t>(WARP_TASK_SCORE_FORCED);
-    req.request_id = req_id;
-    req.model_id = model_id.c_str();
+    req.request_id = cfg.req_id;
+    req.model_id = ctx.model_id;
     req.prompt_tokens = static_cast<const int32_t*>(lease.data);
     req.prompt_token_count = static_cast<uint32_t>(tokens.size());
     req.staging_lease_handle = lease.handle;
     req.priority = static_cast<uint32_t>(WARP_PRIORITY_P1);
-    req.flags = use_prefix_cache ? WARP_REQ_FLAG_USE_PREFIX_CACHE : WARP_REQ_FLAG_NONE;
-    req.score_chunk_size = static_cast<uint32_t>(chunk_size);
-    req.score_lm_head_micro_batch = static_cast<uint32_t>(lm_head_micro_batch);
+    req.flags = cfg.use_prefix_cache ? WARP_REQ_FLAG_USE_PREFIX_CACHE : WARP_REQ_FLAG_NONE;
+    req.score_chunk_size = static_cast<uint32_t>(cfg.chunk_size);
+    req.score_lm_head_micro_batch = static_cast<uint32_t>(cfg.lm_head_micro_batch);
 
-    if (const warp_status_t st = ops.submit(engine, &req); st != WARP_OK) {
+    if (const warp_status_t st = ctx.ops->submit(ctx.engine, &req); st != WARP_OK) {
         return Result<warp::scheduler::ForcedScoreResult>::failure(
-            std::format("warp_submit(SCORE_FORCED) failed: {}", status_text(ops, st)));
+            std::format("warp_submit(SCORE_FORCED) failed: {}", status_text(*ctx.ops, st)));
     }
     lease_guard.disarm();
 
@@ -1114,30 +1152,19 @@ execute_score_pass_c_abi(const std::vector<int32_t>& tokens, int chunk_size,
     while (!finished) {
         uint32_t got = 0U;
         if (const warp_status_t st =
-                ops.drain_events(engine, WARP_PIPELINE_A, batch.data(), kBatchCap, &got);
+                ctx.ops->drain_events(ctx.engine, WARP_PIPELINE_A, batch.data(), kBatchCap, &got);
             st != WARP_OK) {
             return Result<warp::scheduler::ForcedScoreResult>::failure(
-                std::format("warp_drain_events failed: {}", status_text(ops, st)));
+                std::format("warp_drain_events failed: {}", status_text(*ctx.ops, st)));
         }
         if (got == 0U) {
-            if (std::string poll_err = wait_for_event_fd(efd); !poll_err.empty()) {
+            if (std::string poll_err = wait_for_event_fd(ctx.efd); !poll_err.empty()) {
                 return Result<warp::scheduler::ForcedScoreResult>::failure(std::move(poll_err));
             }
             continue;
         }
-        for (uint32_t i = 0U; i < got; ++i) {
-            const warp_event_t& ev = batch[i];
-            if (ev.request_id != req_id) {
-                if (ev.output_slab_handle != 0ULL) {
-                    (void)ops.output_release(engine, ev.output_slab_handle);
-                }
-                continue;
-            }
-            handle_score_chunk_event_c_abi(ev, engine, ops, res, event_err);
-            if ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
-                finished = true;
-            }
-        }
+        finished =
+            process_score_batch(ctx, cfg.req_id, std::span(batch).first(got), res, event_err);
     }
 
     if (!event_err.empty()) {
@@ -1147,9 +1174,8 @@ execute_score_pass_c_abi(const std::vector<int32_t>& tokens, int chunk_size,
 }
 
 [[nodiscard]] bool execute_scoring_passes_c_abi(const EvalCliOptions& opts,
+                                                const CApiEvalContext& ctx,
                                                 const std::vector<int32_t>& tokens,
-                                                warp_engine_t* engine, int efd,
-                                                const std::string& model_id, const WarpCApiOps& ops,
                                                 EvalRunSummary& summary,
                                                 warp::scheduler::ForcedScoreResult& first_res) {
     if (opts.repeat < 1 || opts.runtime.chunk_sizes.empty() ||
@@ -1161,8 +1187,9 @@ execute_score_pass_c_abi(const std::vector<int32_t>& tokens, int chunk_size,
     const bool use_prefix_cache = opts.effective_prefix_cache();
     for (int pass = 0; pass < opts.repeat; ++pass) {
         if (pass > 0) {
-            if (const warp_status_t st = ops.cache_clear(engine, nullptr); st != WARP_OK) {
-                summary.error = std::format("warp_cache_clear failed: {}", status_text(ops, st));
+            if (const warp_status_t st = ctx.ops->cache_clear(ctx.engine, nullptr); st != WARP_OK) {
+                summary.error =
+                    std::format("warp_cache_clear failed: {}", status_text(*ctx.ops, st));
                 return false;
             }
         }
@@ -1174,9 +1201,13 @@ execute_score_pass_c_abi(const std::vector<int32_t>& tokens, int chunk_size,
             return false;
         }
 
-        auto pass_res = execute_score_pass_c_abi(
-            tokens, chunk_size, opts.runtime.lm_head_micro_batch, use_prefix_cache,
-            static_cast<uint64_t>(pass) + 1ULL, engine, efd, model_id, ops);
+        const ScorePassConfig cfg{
+            .chunk_size = chunk_size,
+            .lm_head_micro_batch = opts.runtime.lm_head_micro_batch,
+            .use_prefix_cache = use_prefix_cache,
+            .req_id = static_cast<uint64_t>(pass) + 1ULL,
+        };
+        auto pass_res = execute_score_pass_c_abi(ctx, tokens, cfg);
         if (!pass_res.ok()) {
             summary.error = std::move(pass_res.error);
             return false;
@@ -1268,23 +1299,21 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
 }
 
 [[nodiscard]] EvalRunSummary run_generate_eval_c_abi(const EvalCliOptions& opts,
-                                                     warp_engine_t* engine, int efd,
-                                                     const std::string& model_id,
-                                                     const WarpCApiOps& ops,
+                                                     const CApiEvalContext& ctx,
                                                      const WarpVocabTable* vocab) {
     EvalRunSummary summary{};
     summary.mode = EvalMode::Generate;
 
     if (opts.repeat < 1 || opts.max_tokens < 0) {
         summary.error = "invalid repeat or max_tokens configuration";
-        populate_telemetry_c_abi(summary, engine, ops);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
 
     auto tok_res = load_tokens_with_pkg(opts, nullptr);
     if (!tok_res.ok()) {
         summary.error = std::move(tok_res.error);
-        populate_telemetry_c_abi(summary, engine, ops);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
     const std::vector<int32_t>& prompt = *tok_res.value;
@@ -1292,18 +1321,19 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
 
     for (int pass = 0; pass < opts.repeat; ++pass) {
         if (pass > 0) {
-            if (const warp_status_t st = ops.cache_clear(engine, nullptr); st != WARP_OK) {
-                summary.error = std::format("warp_cache_clear failed: {}", status_text(ops, st));
-                populate_telemetry_c_abi(summary, engine, ops);
+            if (const warp_status_t st = ctx.ops->cache_clear(ctx.engine, nullptr); st != WARP_OK) {
+                summary.error =
+                    std::format("warp_cache_clear failed: {}", status_text(*ctx.ops, st));
+                populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
                 return summary;
             }
         }
 
-        auto pass_res = execute_generate_pass_c_abi(
-            opts, prompt, static_cast<uint64_t>(pass) + 1ULL, engine, efd, model_id, ops);
+        auto pass_res =
+            execute_generate_pass_c_abi(opts, ctx, prompt, static_cast<uint64_t>(pass) + 1ULL);
         if (!pass_res.ok()) {
             summary.error = std::move(pass_res.error);
-            populate_telemetry_c_abi(summary, engine, ops);
+            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
             return summary;
         }
         summary.passes_executed = pass + 1;
@@ -1322,15 +1352,15 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
             !tok_eq.ok()) {
             summary.repeat_matched = false;
             summary.error = std::move(tok_eq.error);
-            populate_telemetry_c_abi(summary, engine, ops);
+            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
             return summary;
         }
-        if (auto lp_eq = check_f32_bit_equal(summary.generated_logprobs, pass_res.value->logprobs,
-                                             "generated_logprobs", pass);
+        if (auto lp_eq = check_float_bit_equal<float, uint32_t>(
+                summary.generated_logprobs, pass_res.value->logprobs, "generated_logprobs", pass);
             !lp_eq.ok()) {
             summary.repeat_matched = false;
             summary.error = std::move(lp_eq.error);
-            populate_telemetry_c_abi(summary, engine, ops);
+            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
             return summary;
         }
     }
@@ -1339,7 +1369,7 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
         summary.decoded_text = vocab->decode_tokens(summary.generated_tokens);
     }
     summary.passed = true;
-    populate_telemetry_c_abi(summary, engine, ops);
+    populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
     return summary;
 }
 
@@ -1370,9 +1400,7 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
 }
 
 [[nodiscard]] EvalRunSummary run_ppl_gate_eval_c_abi(const EvalCliOptions& opts,
-                                                     warp_engine_t* engine, int efd,
-                                                     const std::string& model_id,
-                                                     const WarpCApiOps& ops) {
+                                                     const CApiEvalContext& ctx) {
     EvalRunSummary summary{};
     summary.mode = EvalMode::PplGate;
 
@@ -1382,14 +1410,14 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
         auto pkg_res = GoldenPackage::open(opts.golden_dir);
         if (!pkg_res.ok()) {
             summary.error = std::move(pkg_res.error);
-            populate_telemetry_c_abi(summary, engine, ops);
+            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
             return summary;
         }
         pkg = std::move(*pkg_res.value);
         auto rp = load_optional_ref_ppl(*pkg);
         if (!rp.ok()) {
             summary.error = std::move(rp.error);
-            populate_telemetry_c_abi(summary, engine, ops);
+            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
             return summary;
         }
         ref_ppl = *rp.value;
@@ -1397,45 +1425,44 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
 
     if (opts.gates.max_ppl_ratio.has_value() && !ref_ppl.has_value()) {
         summary.error = "--max-ppl-ratio requires --golden with ref_metrics or ref_target_logprobs";
-        populate_telemetry_c_abi(summary, engine, ops);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
 
     auto tok_res = load_tokens_with_pkg(opts, pkg.has_value() ? &(*pkg) : nullptr);
     if (!tok_res.ok()) {
         summary.error = std::move(tok_res.error);
-        populate_telemetry_c_abi(summary, engine, ops);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
     summary.prompt_token_count = tok_res.value->size();
     summary.ref_ppl = ref_ppl;
 
     if (ref_ppl.has_value() && !opts.runtime.prefix_cache_override.value_or(false)) {
-        if (const warp_status_t st = ops.cache_clear(engine, nullptr); st != WARP_OK) {
-            summary.error = std::format("warp_cache_clear failed: {}", status_text(ops, st));
-            populate_telemetry_c_abi(summary, engine, ops);
+        if (const warp_status_t st = ctx.ops->cache_clear(ctx.engine, nullptr); st != WARP_OK) {
+            summary.error = std::format("warp_cache_clear failed: {}", status_text(*ctx.ops, st));
+            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
             return summary;
         }
     }
 
     warp::scheduler::ForcedScoreResult first_res{};
-    if (!execute_scoring_passes_c_abi(opts, *tok_res.value, engine, efd, model_id, ops, summary,
-                                      first_res)) {
-        populate_telemetry_c_abi(summary, engine, ops);
+    if (!execute_scoring_passes_c_abi(opts, ctx, *tok_res.value, summary, first_res)) {
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
 
     if (ref_ppl.has_value() && first_res.prefix_hit_tokens > 0ULL) {
         summary.error = "ppl-gate against golden ref_ppl requires full-sequence cold scoring "
                         "(prefix cache hit)";
-        populate_telemetry_c_abi(summary, engine, ops);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
 
     const Result<double> got_ppl = ppl_from_logprobs(first_res.target_logprobs);
     if (!got_ppl.ok()) {
         summary.error = got_ppl.error;
-        populate_telemetry_c_abi(summary, engine, ops);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
     summary.got_ppl = got_ppl.value;
@@ -1443,7 +1470,7 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
     if (opts.gates.max_ppl.has_value() && *summary.got_ppl > *opts.gates.max_ppl) {
         summary.error = std::format("ppl-gate failed: got_ppl {:.6f} > max_ppl {:.6f}",
                                     *summary.got_ppl, *opts.gates.max_ppl);
-        populate_telemetry_c_abi(summary, engine, ops);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
 
@@ -1454,33 +1481,31 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
             summary.error = std::format(
                 "ppl-gate failed: got_ppl/ref_ppl {:.6f} ({:.6f}/{:.6f}) > max_ppl_ratio {:.6f}",
                 ratio, *summary.got_ppl, *ref_ppl, ratio_limit);
-            populate_telemetry_c_abi(summary, engine, ops);
+            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
             return summary;
         }
     }
 
     summary.passed = summary.repeat_matched;
-    populate_telemetry_c_abi(summary, engine, ops);
+    populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
     return summary;
 }
 
 [[nodiscard]] EvalRunSummary run_forced_score_eval_c_abi(const EvalCliOptions& opts,
-                                                         warp_engine_t* engine, int efd,
-                                                         const std::string& model_id,
-                                                         const WarpCApiOps& ops) {
+                                                         const CApiEvalContext& ctx) {
     EvalRunSummary summary{};
     summary.mode = EvalMode::ForcedScore;
 
     if (opts.golden_dir.empty()) {
         summary.error = "forced-score mode requires --golden <dir>";
-        populate_telemetry_c_abi(summary, engine, ops);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
 
     auto pkg_res = GoldenPackage::open(opts.golden_dir);
     if (!pkg_res.ok()) {
         summary.error = std::move(pkg_res.error);
-        populate_telemetry_c_abi(summary, engine, ops);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
     const GoldenPackage& pkg = *pkg_res.value;
@@ -1488,7 +1513,7 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
     auto ref_lp_res = pkg.read_f64("ref_target_logprobs");
     if (!ref_lp_res.ok()) {
         summary.error = std::move(ref_lp_res.error);
-        populate_telemetry_c_abi(summary, engine, ops);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
     const std::vector<double>& ref_lp = *ref_lp_res.value;
@@ -1496,7 +1521,7 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
     auto tok_res = load_tokens_with_pkg(opts, &pkg);
     if (!tok_res.ok()) {
         summary.error = std::move(tok_res.error);
-        populate_telemetry_c_abi(summary, engine, ops);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
     const std::vector<int32_t>& tokens = *tok_res.value;
@@ -1506,14 +1531,13 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
         summary.error =
             std::format("ref_target_logprobs length {} does not match token_count - 1 ({})",
                         ref_lp.size(), tokens.size() - 1U);
-        populate_telemetry_c_abi(summary, engine, ops);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
 
     warp::scheduler::ForcedScoreResult first_res{};
-    if (!execute_scoring_passes_c_abi(opts, tokens, engine, efd, model_id, ops, summary,
-                                      first_res)) {
-        populate_telemetry_c_abi(summary, engine, ops);
+    if (!execute_scoring_passes_c_abi(opts, ctx, tokens, summary, first_res)) {
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
 
@@ -1532,7 +1556,7 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
     if (!summary.passed && summary.error.empty()) {
         summary.error = report.error;
     }
-    populate_telemetry_c_abi(summary, engine, ops);
+    populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
     return summary;
 }
 
@@ -1912,14 +1936,20 @@ EvalRunSummary run_eval_c_abi(const EvalCliOptions& opts, warp_engine_t* engine,
     }
 
     const std::string model_id_str(model_id);
+    const CApiEvalContext ctx{
+        .engine = engine,
+        .efd = efd,
+        .model_id = model_id_str.c_str(),
+        .ops = &ops,
+    };
     using enum EvalMode;
     switch (opts.mode) {
     case Generate:
-        return run_generate_eval_c_abi(opts, engine, efd, model_id_str, ops, vocab);
+        return run_generate_eval_c_abi(opts, ctx, vocab);
     case PplGate:
-        return run_ppl_gate_eval_c_abi(opts, engine, efd, model_id_str, ops);
+        return run_ppl_gate_eval_c_abi(opts, ctx);
     case ForcedScore:
-        return run_forced_score_eval_c_abi(opts, engine, efd, model_id_str, ops);
+        return run_forced_score_eval_c_abi(opts, ctx);
     case DistributionAgreement:
         summary.error = "distribution-agreement requires the internal diagnostic facade";
         populate_telemetry_c_abi(summary, engine, ops);

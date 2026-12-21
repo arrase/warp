@@ -98,9 +98,8 @@ release_atomic_slot_generation(std::atomic<uint32_t>& slot_generation,
         return WARP_ERR_INVALID_HANDLE;
     }
     uint32_t expected = handle_generation;
-    const uint32_t next_gen = next_even_generation(handle_generation);
-    if (!slot_generation.compare_exchange_strong(expected, next_gen, std::memory_order_acq_rel,
-                                                 std::memory_order_acquire)) {
+    if (const uint32_t next_gen = next_even_generation(handle_generation);
+        !slot_generation.compare_exchange_strong(expected, next_gen)) {
         return WARP_ERR_INVALID_HANDLE;
     }
     return WARP_OK;

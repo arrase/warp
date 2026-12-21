@@ -96,10 +96,10 @@ template <typename SubmitItem> class ControlChannel {
         {
             const std::scoped_lock lock(mu_);
             if (is_shutdown) {
-                shutdown_requested_.store(true, std::memory_order_release);
+                shutdown_requested_.store(true);
             }
             control_queue_.push_back(std::move(cmd));
-            control_pending_.store(true, std::memory_order_release);
+            control_pending_.store(true);
         }
         if (is_shutdown) {
             cv_.notify_all();
@@ -119,11 +119,11 @@ template <typename SubmitItem> class ControlChannel {
     [[nodiscard]] bool push_submit(SubmitItem&& item) {
         {
             const std::scoped_lock lock(mu_);
-            if (shutdown_requested_.load(std::memory_order_relaxed)) {
+            if (shutdown_requested_.load()) {
                 return false;
             }
             submit_queue_.push_back(std::move(item));
-            submit_pending_.store(true, std::memory_order_release);
+            submit_pending_.store(true);
         }
         cv_.notify_one();
         return true;
@@ -132,11 +132,11 @@ template <typename SubmitItem> class ControlChannel {
     [[nodiscard]] bool push_submit(const SubmitItem& item) {
         {
             const std::scoped_lock lock(mu_);
-            if (shutdown_requested_.load(std::memory_order_relaxed)) {
+            if (shutdown_requested_.load()) {
                 return false;
             }
             submit_queue_.push_back(item);
-            submit_pending_.store(true, std::memory_order_release);
+            submit_pending_.store(true);
         }
         cv_.notify_one();
         return true;
@@ -145,9 +145,9 @@ template <typename SubmitItem> class ControlChannel {
     // Consumer-side hint invoked when outbound SPSC events are drained or output slabs are
     // released so a backpressured scheduler wakes immediately with zero mutex cost when active.
     void notify_space_available() {
-        space_wake_.space_pending.store(true, std::memory_order_release);
+        space_wake_.space_pending.store(true);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (space_wake_.sleeping.load(std::memory_order_relaxed) != 0U) {
+        if (space_wake_.sleeping.load() != 0U) {
             const std::scoped_lock lock(mu_);
             cv_.notify_one();
         }
@@ -156,7 +156,7 @@ template <typename SubmitItem> class ControlChannel {
     // Scheduler-side: clear space signal before probing outbound ring/slab free space so any
     // concurrent consumer drain sets space_pending before wait_for_work_or_space sleeps.
     void clear_space_pending() noexcept {
-        space_wake_.space_pending.store(false, std::memory_order_relaxed);
+        space_wake_.space_pending.store(false);
         std::atomic_thread_fence(std::memory_order_seq_cst);
     }
 
@@ -171,7 +171,7 @@ template <typename SubmitItem> class ControlChannel {
             out.push_back(std::move(control_queue_.front()));
             control_queue_.pop_front();
         }
-        control_pending_.store(false, std::memory_order_release);
+        control_pending_.store(false);
         return n;
     }
 
@@ -190,7 +190,7 @@ template <typename SubmitItem> class ControlChannel {
             out.push_back(std::move(submit_queue_.front()));
             submit_queue_.pop_front();
         }
-        submit_pending_.store(!submit_queue_.empty(), std::memory_order_release);
+        submit_pending_.store(!submit_queue_.empty());
         return n;
     }
 
@@ -208,34 +208,27 @@ template <typename SubmitItem> class ControlChannel {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
 
         std::unique_lock lock(mu_);
-        space_wake_.sleeping.store(1U, std::memory_order_relaxed);
+        space_wake_.sleeping.store(1U);
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
-        const auto predicate = [&]() noexcept {
-            return !control_queue_.empty() || shutdown_requested_.load(std::memory_order_acquire) ||
-                   space_wake_.space_pending.load(std::memory_order_acquire) ||
-                   (wake_on_submit && !submit_queue_.empty());
+        const auto predicate = [this, wake_on_submit]() noexcept {
+            return !control_queue_.empty() || shutdown_requested_.load() ||
+                   space_wake_.space_pending.load() || (wake_on_submit && !submit_queue_.empty());
         };
         (void)cv_.wait_until(lock, deadline, predicate);
-        space_wake_.sleeping.store(0U, std::memory_order_relaxed);
+        space_wake_.sleeping.store(0U);
 
         return ControlWaitResult{
             .has_control = !control_queue_.empty(),
             .has_submit = wake_on_submit && !submit_queue_.empty(),
-            .space_available = space_wake_.space_pending.exchange(false, std::memory_order_acq_rel),
-            .shutdown_requested = shutdown_requested_.load(std::memory_order_acquire),
+            .space_available = space_wake_.space_pending.exchange(false),
+            .shutdown_requested = shutdown_requested_.load(),
         };
     }
 
-    [[nodiscard]] bool is_shutdown_requested() const noexcept {
-        return shutdown_requested_.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] bool has_pending_control() const noexcept {
-        return control_pending_.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] bool has_pending_submit() const noexcept {
-        return submit_pending_.load(std::memory_order_acquire);
-    }
+    [[nodiscard]] bool is_shutdown_requested() const noexcept { return shutdown_requested_.load(); }
+    [[nodiscard]] bool has_pending_control() const noexcept { return control_pending_.load(); }
+    [[nodiscard]] bool has_pending_submit() const noexcept { return submit_pending_.load(); }
     [[nodiscard]] size_t pending_control_count() const {
         const std::scoped_lock lock(mu_);
         return control_queue_.size();
@@ -254,18 +247,17 @@ template <typename SubmitItem> class ControlChannel {
     };
 
     [[nodiscard]] ControlWaitResult poll_ready(bool wake_on_submit) noexcept {
-        const bool has_control = control_pending_.load(std::memory_order_acquire);
-        const bool has_submit = wake_on_submit && submit_pending_.load(std::memory_order_acquire);
-        const bool shutdown = shutdown_requested_.load(std::memory_order_acquire);
-        const bool space = space_wake_.space_pending.load(std::memory_order_acquire);
+        const bool has_control = control_pending_.load();
+        const bool has_submit = wake_on_submit && submit_pending_.load();
+        const bool shutdown = shutdown_requested_.load();
+        const bool space = space_wake_.space_pending.load();
         if (!has_control && !has_submit && !shutdown && !space) {
             return {};
         }
         return ControlWaitResult{
             .has_control = has_control,
             .has_submit = has_submit,
-            .space_available =
-                space && space_wake_.space_pending.exchange(false, std::memory_order_acq_rel),
+            .space_available = space && space_wake_.space_pending.exchange(false),
             .shutdown_requested = shutdown,
         };
     }
