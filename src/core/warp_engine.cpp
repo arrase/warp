@@ -14,7 +14,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <filesystem>
 #include <future>
 #include <memory>
@@ -501,7 +500,7 @@ struct EngineWorker {
 
         eng.model_.facade.reset();
         {
-            const std::scoped_lock lock(eng.shared_.mu);
+            const std::scoped_lock lock(eng.state_mu_);
             eng.shared_.model_snapshot.reset();
             eng.shared_.known_request_ids.clear();
             eng.shared_.cached_metrics = scheduler::EngineMetrics{};
@@ -628,7 +627,7 @@ struct EngineWorker {
             complete_command(cmd, WARP_OK);
         } catch (const std::bad_alloc&) {
             complete_command(cmd, WARP_ERR_OUT_OF_MEMORY);
-        } catch (const std::exception&) {
+        } catch (const std::system_error&) {
             complete_command(cmd, WARP_ERR_INTERNAL);
         }
     }
@@ -656,7 +655,7 @@ struct EngineWorker {
                                       });
 
         {
-            const std::scoped_lock lock(eng.shared_.mu);
+            const std::scoped_lock lock(eng.state_mu_);
             eng.shared_.model_snapshot = WarpEngine::ModelSnapshot{
                 .model_id = m.model_id,
                 .residency = WARP_RESIDENCY_VRAM_ACTIVE,
@@ -704,7 +703,7 @@ struct EngineWorker {
     [[nodiscard]] warp_status_t unload_active_model() {
         bool has_in_flight = false;
         {
-            const std::scoped_lock lock(eng.shared_.mu);
+            const std::scoped_lock lock(eng.state_mu_);
             has_in_flight = !eng.shared_.known_request_ids.empty();
         }
         if (has_in_flight || !eng.worker_state_.active_requests.empty() ||
@@ -712,7 +711,7 @@ struct EngineWorker {
             return WARP_ERR_BUSY;
         }
         {
-            const std::scoped_lock lock(eng.shared_.mu);
+            const std::scoped_lock lock(eng.state_mu_);
             eng.shared_.model_snapshot.reset();
             eng.shared_.cached_metrics = scheduler::EngineMetrics{};
         }
@@ -1116,7 +1115,7 @@ struct EngineWorker {
 
     [[nodiscard]] bool flush_pending_events() noexcept {
         bool pushed_any = false;
-        auto& queue = eng.worker_state_.pending_events;
+        const auto& queue = eng.worker_state_.pending_events;
         while (!queue.empty() && try_flush_front_event()) {
             pushed_any = true;
         }
@@ -1165,7 +1164,7 @@ struct EngineWorker {
     }
 
     void remove_known_request_id(uint64_t request_id) {
-        const std::scoped_lock lock(eng.shared_.mu);
+        const std::scoped_lock lock(eng.state_mu_);
         eng.shared_.known_request_ids.erase(request_id);
     }
 
@@ -1174,7 +1173,7 @@ struct EngineWorker {
             return;
         }
         const scheduler::EngineMetrics fresh = eng.model_.facade->metrics();
-        const std::scoped_lock lock(eng.shared_.mu);
+        const std::scoped_lock lock(eng.state_mu_);
         eng.shared_.cached_metrics = fresh;
     }
 };
@@ -1273,7 +1272,7 @@ warp_status_t WarpEngine::create_for_test(const warp_engine_options_t* opts, Eng
 void WarpEngine::shutdown() noexcept {
     bool already_shutting_down = false;
     {
-        const std::scoped_lock lock(shared_.mu);
+        const std::scoped_lock lock(state_mu_);
         already_shutting_down = std::exchange(shared_.shutting_down, true);
     }
     if (!already_shutting_down) {
@@ -1315,7 +1314,7 @@ warp_status_t WarpEngine::model_load(const warp_model_config_t& cfg,
     cmd.completion = std::move(promise);
 
     {
-        const std::scoped_lock lock(shared_.mu);
+        const std::scoped_lock lock(state_mu_);
         if (shared_.shutting_down) {
             return WARP_ERR_CANCELLED;
         }
@@ -1341,7 +1340,7 @@ warp_status_t WarpEngine::model_set_residency(std::string_view model_id,
     cmd.completion = std::move(promise);
 
     {
-        const std::scoped_lock lock(shared_.mu);
+        const std::scoped_lock lock(state_mu_);
         if (shared_.shutting_down) {
             return WARP_ERR_CANCELLED;
         }
@@ -1353,7 +1352,7 @@ warp_status_t WarpEngine::model_set_residency(std::string_view model_id,
 
 warp_status_t WarpEngine::models_query(warp_model_info_t* out_models, uint32_t capacity,
                                        uint32_t& out_count) const {
-    const std::scoped_lock lock(shared_.mu);
+    const std::scoped_lock lock(state_mu_);
     if (!shared_.model_snapshot.has_value()) {
         out_count = 0U;
         return WARP_OK;
@@ -1451,7 +1450,7 @@ warp_status_t WarpEngine::submit(const warp_request_t& req) {
     // Build SubmitItem before touching ownership state so std::bad_alloc leaves caller intact.
     SubmitItem item = build_submit_item(req);
 
-    const std::scoped_lock lock(shared_.mu);
+    const std::scoped_lock lock(state_mu_);
     if (shared_.shutting_down) {
         return WARP_ERR_CANCELLED;
     }
@@ -1559,7 +1558,7 @@ warp_status_t WarpEngine::answer_now(uint64_t request_id) {
 warp_status_t WarpEngine::metrics(warp_engine_metrics_t& out_metrics) const {
     scheduler::EngineMetrics snap{};
     {
-        const std::scoped_lock lock(shared_.mu);
+        const std::scoped_lock lock(state_mu_);
         snap = shared_.cached_metrics;
     }
 
@@ -1607,7 +1606,7 @@ warp_status_t WarpEngine::cache_clear(const char* model_id) {
         (model_id != nullptr) ? std::string(model_id) : std::string{}, std::move(promise));
 
     {
-        const std::scoped_lock lock(shared_.mu);
+        const std::scoped_lock lock(state_mu_);
         if (shared_.shutting_down) {
             return WARP_ERR_CANCELLED;
         }

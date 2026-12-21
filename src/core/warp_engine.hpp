@@ -212,7 +212,6 @@ class WarpEngine {
     };
 
     struct SharedState {
-        mutable std::mutex mu;
         std::unordered_set<uint64_t> known_request_ids;
         scheduler::EngineMetrics cached_metrics{};
         std::optional<ModelSnapshot> model_snapshot;
@@ -242,6 +241,7 @@ class WarpEngine {
     EngineConfig config_;
     LoadedModelState model_;
     WorkerState worker_state_;
+    mutable std::mutex state_mu_;
     SharedState shared_;
     std::jthread worker_;
 };

@@ -190,8 +190,7 @@ warp_status_t LlgSlotController::compute_mask_into_checked(uint32_t* dest,
     }
 
     const size_t n_words = expected_bytes / sizeof(uint32_t);
-    const size_t total_words = byte_len / sizeof(uint32_t);
-    if (total_words > n_words) {
+    if (const size_t total_words = byte_len / sizeof(uint32_t); total_words > n_words) {
         std::fill_n(dest + n_words, total_words - n_words, 0U);
     }
 

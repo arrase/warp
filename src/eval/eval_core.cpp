@@ -584,7 +584,7 @@ template <typename FloatT, typename BitsT>
                                                  pass_idx, label, a.size(), b.size()));
     }
     constexpr int kPrec = (sizeof(BitsT) == 4U) ? 9 : 17;
-    constexpr int kHexWidth = static_cast<int>(sizeof(BitsT) * 2U);
+    constexpr auto kHexWidth = static_cast<int>(sizeof(BitsT) * 2U);
     for (size_t i = 0U; i < a.size(); ++i) {
         if (std::isnan(a[i]) || std::isnan(b[i])) {
             return Result<bool>::failure(
@@ -708,8 +708,8 @@ class OutputSlabGuard {
 void drain_event_fd(int efd) noexcept {
     uint64_t counter = 0ULL;
     while (true) {
-        const ssize_t n = ::read(efd, &counter, sizeof(counter));
-        if (n > 0 || (n < 0 && errno == EINTR)) {
+        if (const ssize_t n = ::read(efd, &counter, sizeof(counter));
+            n > 0 || (n < 0 && errno == EINTR)) {
             continue;
         }
         break;
