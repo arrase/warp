@@ -14,18 +14,18 @@ namespace warp {
 
 enum class Nvfp4QuantMethod : uint8_t {
     Auto = 0U,
-    Rtn = 1U,
-    FourOverSix = 2U,
-    Gptq = 3U,
-    GptqStatic = 4U,
-    AwqLite46 = 5U,
+    Rtn,
+    FourOverSix,
+    Gptq,
+    GptqStatic,
+    AwqLite46,
 };
 
 enum class Fp8QuantMethod : uint8_t {
     Auto = 0U,
-    Absmax = 1U,
-    Mse = 2U,
-    Gptq = 3U,
+    Absmax,
+    Mse,
+    Gptq,
 };
 
 [[nodiscard]] constexpr std::string_view nvfp4_quant_method_name(Nvfp4QuantMethod method) noexcept {

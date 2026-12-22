@@ -1,5 +1,6 @@
 #include "warp/warp_format.hpp"
 
+#include "dequant_validate.hpp"
 #include "format_internal.hpp"
 
 #include <algorithm>
@@ -378,29 +379,32 @@ Result<std::vector<float>> dequantize_int4_sym_g32_rows(std::span<const uint8_t>
         return Result<std::vector<float>>::failure(
             "INT4_SYM_G32 dequantize requires positive N % 64 == 0 and K % 32 == 0");
     }
-    if (row_start > n || row_count > n - row_start) {
-        return Result<std::vector<float>>::failure("dequantize row slice out of bounds");
-    }
-
-    uint64_t expected_codes = 0;
-    uint64_t expected_scales = 0;
-    uint64_t out_elems = 0;
+    uint64_t expected_codes = 0ULL;
+    uint64_t expected_scales = 0ULL;
     const uint64_t k_groups = k / kWarpInt4GroupSize;
-    if (!checked_mul_u64(n, k / 2ULL, expected_codes) ||
-        !checked_mul_u64(n, k_groups, expected_scales) ||
-        !checked_mul_u64(row_count, k, out_elems) ||
-        out_elems > std::numeric_limits<size_t>::max()) {
-        return Result<std::vector<float>>::failure("dimension overflow in INT4_SYM_G32 dequantize");
+    if (!checked_mul_u64(n, k / 2ULL, expected_codes)) {
+        expected_codes = 0ULL;
     }
-    if (codes.size() != expected_codes) {
-        return Result<std::vector<float>>::failure("codes size mismatch for INT4_SYM_G32");
+    if (!checked_mul_u64(n, k_groups, expected_scales)) {
+        expected_scales = 0ULL;
     }
-    if (scales.size() != expected_scales) {
-        return Result<std::vector<float>>::failure("scales size mismatch for INT4_SYM_G32");
+    auto out_elems_res = detail::validate_quant_dequant_slice({
+        .codec_name = "INT4_SYM_G32",
+        .n = n,
+        .k = k,
+        .row_start = row_start,
+        .row_count = row_count,
+        .codes_size = codes.size(),
+        .scales_size = scales.size(),
+        .expected_codes = expected_codes,
+        .expected_scales = expected_scales,
+    });
+    if (!out_elems_res.ok()) {
+        return Result<std::vector<float>>::failure(std::move(out_elems_res.error));
     }
 
     const uint64_t half_k = k / 2ULL;
-    std::vector<float> out(static_cast<size_t>(out_elems));
+    std::vector<float> out(*out_elems_res.value);
 
     for (uint64_t r = 0; r < row_count; ++r) {
         const uint64_t row = row_start + r;

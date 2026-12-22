@@ -73,6 +73,35 @@ inline constexpr uint64_t kScaleRowStride = 16ULL;
     return (addr & (alignof(float) - 1U)) == 0U;
 }
 
+[[nodiscard]] bool validate_pointer_mode_scalars(CublasLtPointerMode pointer_mode,
+                                                 const CublasLtOperands& operands) noexcept {
+    if (pointer_mode == CublasLtPointerMode::Device) {
+        return is_f32_aligned(operands.alpha_dev) && is_f32_aligned(operands.beta_dev);
+    }
+    if (operands.alpha_dev != nullptr || operands.beta_dev != nullptr) {
+        return false;
+    }
+    return operands.residual != nullptr || operands.beta == 0.0F;
+}
+
+[[nodiscard]] bool validate_scale_pointers(CublasLtPrecision precision,
+                                           const CublasLtOperands& operands) noexcept {
+    using enum CublasLtPrecision;
+    switch (precision) {
+    case BF16:
+        return operands.weight_scales == nullptr && operands.activation_scales == nullptr;
+    case FP8:
+        return (operands.weight_scales == nullptr || is_cublaslt_aligned(operands.weight_scales)) &&
+               (operands.activation_scales == nullptr ||
+                is_cublaslt_aligned(operands.activation_scales));
+    case MXFP8:
+    case NVFP4:
+        return is_cublaslt_aligned(operands.weight_scales) &&
+               is_cublaslt_aligned(operands.activation_scales);
+    }
+    return false;
+}
+
 [[nodiscard]] cublasStatus_t create_configured_desc(const CublasLtSession& session,
                                                     CublasLtPrecision precision,
                                                     CublasLtPointerMode pointer_mode,
@@ -264,31 +293,8 @@ warp_status_t validate_cublaslt_operands(const CublasLtAlgoKey& key,
     if (operands.residual != nullptr && !is_cublaslt_aligned(operands.residual)) {
         return WARP_ERR_INVALID_ARG;
     }
-    if (key.pointer_mode == CublasLtPointerMode::Host) {
-        if (operands.alpha_dev != nullptr || operands.beta_dev != nullptr) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (operands.residual == nullptr && operands.beta != 0.0F) {
-            return WARP_ERR_INVALID_ARG;
-        }
-    } else if (!is_f32_aligned(operands.alpha_dev) || !is_f32_aligned(operands.beta_dev)) {
-        return WARP_ERR_INVALID_ARG;
-    }
-
-    if (key.precision == CublasLtPrecision::BF16) {
-        if (operands.weight_scales != nullptr || operands.activation_scales != nullptr) {
-            return WARP_ERR_INVALID_ARG;
-        }
-    } else if (key.precision == CublasLtPrecision::FP8) {
-        if (operands.weight_scales != nullptr && !is_cublaslt_aligned(operands.weight_scales)) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (operands.activation_scales != nullptr &&
-            !is_cublaslt_aligned(operands.activation_scales)) {
-            return WARP_ERR_INVALID_ARG;
-        }
-    } else if (!is_cublaslt_aligned(operands.weight_scales) ||
-               !is_cublaslt_aligned(operands.activation_scales)) {
+    if (!validate_pointer_mode_scalars(key.pointer_mode, operands) ||
+        !validate_scale_pointers(key.precision, operands)) {
         return WARP_ERR_INVALID_ARG;
     }
     return WARP_OK;
@@ -342,18 +348,18 @@ size_t cublaslt_ab_matrix_bytes(CublasLtPrecision precision, uint64_t rows, uint
         return 0U;
     }
     uint64_t bytes = 0ULL;
+    using enum CublasLtPrecision;
     switch (precision) {
-    case CublasLtPrecision::BF16: {
-        uint64_t elems = 0ULL;
-        if (!checked_mul_u64(rows, k, elems) || !checked_mul_u64(elems, 2ULL, bytes)) {
+    case BF16:
+        if (uint64_t elems = 0ULL;
+            !checked_mul_u64(rows, k, elems) || !checked_mul_u64(elems, 2ULL, bytes)) {
             return 0U;
         }
         return static_cast<size_t>(bytes);
-    }
-    case CublasLtPrecision::FP8:
-    case CublasLtPrecision::MXFP8:
+    case FP8:
+    case MXFP8:
         return checked_mul_u64(rows, k, bytes) ? static_cast<size_t>(bytes) : 0U;
-    case CublasLtPrecision::NVFP4:
+    case NVFP4:
         if ((k % 2ULL) != 0ULL) {
             return 0U;
         }

@@ -480,16 +480,16 @@ struct MockCpuQuantBackend {
                                                size_t idx) noexcept {
         if (dtype == DType::BF16) {
             uint16_t raw = 0U;
-            std::memcpy(&raw, src.data() + (idx * sizeof(uint16_t)), sizeof(raw));
+            std::memcpy(&raw, src.subspan(idx * 2U, 2U).data(), sizeof(raw));
             return bf16_to_f32(raw);
         }
         if (dtype == DType::F16) {
             uint16_t raw = 0U;
-            std::memcpy(&raw, src.data() + (idx * sizeof(uint16_t)), sizeof(raw));
+            std::memcpy(&raw, src.subspan(idx * 2U, 2U).data(), sizeof(raw));
             return f16_to_f32(raw);
         }
         float v = 0.0F;
-        std::memcpy(&v, src.data() + (idx * sizeof(float)), sizeof(v));
+        std::memcpy(&v, src.subspan(idx * 4U, 4U).data(), sizeof(v));
         return v;
     }
 
@@ -501,7 +501,9 @@ struct MockCpuQuantBackend {
         float best_err = std::fabs(a - kMag[0]);
         for (uint8_t i = 1U; i < 8U; ++i) {
             const float err = std::fabs(a - kMag[i]);
-            if (err < best_err || (err == best_err && (i & 1U) == 0U)) {
+            if (err < best_err ||
+                (std::bit_cast<uint32_t>(err) == std::bit_cast<uint32_t>(best_err) &&
+                 (i & 1U) == 0U)) {
                 best_err = err;
                 best = i;
             }

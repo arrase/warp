@@ -111,20 +111,28 @@ Result<TensorInfo> parse_tensor_entry(const std::string& name, const nlohmann::j
     return Result<TensorInfo>::success(std::move(info));
 }
 
+bool is_within_blobs_dir(const std::filesystem::path& parent_dir,
+                         const std::filesystem::path& candidate) {
+    std::error_code ec;
+    const std::filesystem::path blobs_canon = std::filesystem::canonical(parent_dir / "blobs", ec);
+    return !ec && std::filesystem::is_directory(blobs_canon, ec) &&
+           is_path_within(blobs_canon, candidate);
+}
+
 Result<std::filesystem::path> resolve_shard_path(const std::filesystem::path& root_canon,
-                                                 const std::string& rel_name) {
-    if (rel_name.empty() || rel_name.find('\0') != std::string::npos) {
+                                                 std::string_view rel_name) {
+    if (rel_name.empty() || rel_name.find('\0') != std::string_view::npos) {
         return Result<std::filesystem::path>::failure("invalid shard filename in index");
     }
     const std::filesystem::path rel_path(rel_name);
     if (rel_path.is_absolute()) {
         return Result<std::filesystem::path>::failure("absolute shard path not allowed: '" +
-                                                      rel_name + "'");
+                                                      std::string(rel_name) + "'");
     }
     for (const auto& part : rel_path) {
         if (part == "..") {
             return Result<std::filesystem::path>::failure("shard path escapes checkpoint dir: '" +
-                                                          rel_name + "'");
+                                                          std::string(rel_name) + "'");
         }
     }
 
@@ -132,8 +140,8 @@ Result<std::filesystem::path> resolve_shard_path(const std::filesystem::path& ro
     const std::filesystem::path candidate =
         std::filesystem::weakly_canonical(root_canon / rel_path, ec);
     if (ec) {
-        return Result<std::filesystem::path>::failure("failed to resolve shard path '" + rel_name +
-                                                      "': " + ec.message());
+        return Result<std::filesystem::path>::failure("failed to resolve shard path '" +
+                                                      std::string(rel_name) + "': " + ec.message());
     }
     if (is_path_within(root_canon, candidate)) {
         return Result<std::filesystem::path>::success(candidate);
@@ -143,28 +151,33 @@ Result<std::filesystem::path> resolve_shard_path(const std::filesystem::path& ro
     // which in huggingface_hub v2+ may further symlink into the shared hub/blobs/<xx>/<digest>.
     if (root_canon.parent_path().filename() == "snapshots") {
         const std::filesystem::path repo_dir = root_canon.parent_path().parent_path();
-        const std::filesystem::path repo_blobs_canon =
-            std::filesystem::canonical(repo_dir / "blobs", ec);
-        if (!ec && std::filesystem::is_directory(repo_blobs_canon, ec) &&
-            is_path_within(repo_blobs_canon, candidate)) {
+        if (is_within_blobs_dir(repo_dir, candidate) ||
+            (repo_dir.filename().string().starts_with("models--") &&
+             is_within_blobs_dir(repo_dir.parent_path(), candidate))) {
             return Result<std::filesystem::path>::success(candidate);
-        }
-        ec.clear();
-        if (repo_dir.filename().string().starts_with("models--")) {
-            const std::filesystem::path hub_blobs_canon =
-                std::filesystem::canonical(repo_dir.parent_path() / "blobs", ec);
-            if (!ec && std::filesystem::is_directory(hub_blobs_canon, ec) &&
-                is_path_within(hub_blobs_canon, candidate)) {
-                return Result<std::filesystem::path>::success(candidate);
-            }
         }
     }
 
     return Result<std::filesystem::path>::failure("shard path escapes checkpoint dir: '" +
-                                                  rel_name + "'");
+                                                  std::string(rel_name) + "'");
 }
 
 } // namespace
+
+namespace detail {
+
+Result<std::filesystem::path> resolve_checkpoint_file(const std::filesystem::path& checkpoint_dir,
+                                                      std::string_view rel_name) {
+    std::error_code ec;
+    const std::filesystem::path root_canon = std::filesystem::canonical(checkpoint_dir, ec);
+    if (ec || !std::filesystem::is_directory(root_canon, ec)) {
+        return Result<std::filesystem::path>::failure("checkpoint directory does not exist: '" +
+                                                      checkpoint_dir.string() + "'");
+    }
+    return resolve_shard_path(root_canon, rel_name);
+}
+
+} // namespace detail
 
 std::optional<DType> parse_dtype(std::string_view name) noexcept {
     using enum DType;

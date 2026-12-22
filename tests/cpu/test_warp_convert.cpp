@@ -1321,6 +1321,132 @@ TEST(WarpConvertQwen35Test, NegativeControlsNullBackendMismatchIllegalScaleAndLa
     }
 }
 
+TEST(WarpConvertQwen35Test, IntervalLayerTypesFallbackReadoutTextOnlyAndPathContainment) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    // 1. Omitted layer_types derives schedule from full_attention_interval, and fallback
+    //    decision_config.json + joint_config.json supplies temperature + flat template key.
+    {
+        const auto ckpt_dir = tmp.path / "qwen35_interval_fallback";
+        write_synthetic_qwen3_5_checkpoint(ckpt_dir, build_synthetic_qwen3_5_tensors(), true, true);
+        {
+            std::ifstream cfg_in(ckpt_dir / "config.json");
+            nlohmann::json cfg = nlohmann::json::parse(cfg_in);
+            cfg["text_config"].erase("layer_types");
+            cfg["text_config"]["full_attention_interval"] = 2;
+            write_text_file(ckpt_dir / "config.json", cfg.dump(2));
+        }
+        write_text_file(ckpt_dir / "decision_config.json",
+                        nlohmann::json({{"version", 1}}).dump(2));
+        write_text_file(
+            ckpt_dir / "joint_config.json",
+            nlohmann::json({{"temperature", 1.25}, {"template", "flat-protocol-v1"}}).dump(2));
+
+        const auto out_warp = tmp.path / "qwen35_interval_fallback.warp";
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_warp;
+        opts.num_threads = 2U;
+
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend backend = mock.make_ops();
+        const auto res = convert_hf_to_warp(opts, &backend);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_EQ(res.value->section_count, 6U);
+        EXPECT_EQ(res.value->tensor_count, 26U);
+
+        const VerifyReport full =
+            verify_warp_file(out_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+        auto wf_res = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        auto meta_text = wf_res.value->read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_DOUBLE_EQ(meta.at("readout_temperature").get<double>(), 1.25);
+        EXPECT_EQ(meta.at("readout_protocol").get<std::string>(), "flat-protocol-v1");
+        EXPECT_TRUE(meta.at("release_manifest").contains("decision_config"));
+        EXPECT_TRUE(meta.at("release_manifest").contains("joint_config"));
+    }
+
+    // 2. Text-only Qwen3.5 checkpoint without readout.safetensors sets chat capabilities and
+    //    inherits root-level tie_word_embeddings.
+    {
+        const auto ckpt_dir = tmp.path / "qwen35_text_only";
+        write_synthetic_qwen3_5_checkpoint(ckpt_dir, build_synthetic_qwen3_5_tensors(), false);
+        {
+            std::ifstream cfg_in(ckpt_dir / "config.json");
+            nlohmann::json cfg = nlohmann::json::parse(cfg_in);
+            cfg["tie_word_embeddings"] = true;
+            write_text_file(ckpt_dir / "config.json", cfg.dump(2));
+        }
+
+        const auto out_warp = tmp.path / "qwen35_text_only.warp";
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_warp;
+
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend backend = mock.make_ops();
+        const auto res = convert_hf_to_warp(opts, &backend);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_EQ(res.value->model_id, "qwen3_5");
+        EXPECT_EQ(res.value->section_count, 5U);
+
+        auto wf_res = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        auto meta_text = wf_res.value->read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_TRUE(meta.at("capabilities").at("chat").get<bool>());
+        EXPECT_FALSE(meta.at("capabilities").at("classify").get<bool>());
+        EXPECT_TRUE(meta.at("capabilities").at("tie_word_embeddings").get<bool>());
+    }
+
+    // 3. Negative controls: readout.safetensors symlink escaping input_dir and missing interval.
+    {
+        const auto outside_readout = tmp.path / "outside_readout.safetensors";
+        const std::array<SyntheticTensor, 1> outside_vec{
+            make_bf16_tensor("weight", {16U, 128U}, 88U),
+        };
+        write_safetensors_file(outside_readout, outside_vec);
+
+        const auto escape_dir = tmp.path / "qwen35_readout_escape";
+        write_synthetic_qwen3_5_checkpoint(escape_dir, build_synthetic_qwen3_5_tensors(), false);
+        std::filesystem::create_symlink(outside_readout, escape_dir / "readout.safetensors");
+
+        ConvertOptions opts;
+        opts.input_dir = escape_dir;
+        opts.output_path = tmp.path / "escape.warp";
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend backend = mock.make_ops();
+        const auto res = convert_hf_to_warp(opts, &backend);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("escapes"), std::string::npos) << res.error;
+    }
+    {
+        const auto bad_cfg_dir = tmp.path / "qwen35_missing_interval";
+        write_synthetic_qwen3_5_checkpoint(bad_cfg_dir, build_synthetic_qwen3_5_tensors(), false);
+        {
+            std::ifstream cfg_in(bad_cfg_dir / "config.json");
+            nlohmann::json cfg = nlohmann::json::parse(cfg_in);
+            cfg["text_config"].erase("layer_types");
+            cfg["text_config"].erase("full_attention_interval");
+            write_text_file(bad_cfg_dir / "config.json", cfg.dump(2));
+        }
+
+        ConvertOptions opts;
+        opts.input_dir = bad_cfg_dir;
+        opts.output_path = tmp.path / "missing_interval.warp";
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend backend = mock.make_ops();
+        const auto res = convert_hf_to_warp(opts, &backend);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("full_attention_interval"), std::string::npos) << res.error;
+    }
+}
+
 #if defined(WARP_CONVERT_BIN) && defined(WARP_VERIFY_BIN)
 int run_process(const std::vector<std::string>& argv_vec) {
     const pid_t pid = ::fork();

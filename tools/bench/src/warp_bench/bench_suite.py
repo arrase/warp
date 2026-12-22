@@ -647,6 +647,42 @@ def _check_l3_baseline(
     return run_bench_diff(baseline_path, current_path)
 
 
+def _resolve_suite_targets(
+    run: _SuiteRunSetup,
+    model_id: str | None,
+    *,
+    skip_l2: bool,
+    suites: set[str] | None,
+) -> tuple[list[tuple[Path, str]], list[tuple[Path | None, str]]]:
+    _validate_selected_l1_suites(run.warp_inputs, suites)
+    l2_targets = _resolve_l2_targets(run.warp_inputs, model_id, skip_l2=skip_l2, suites=suites)
+    l3_targets = _resolve_l3_targets(run.warp_inputs, model_id, run.l3_options, suites=suites)
+    return l2_targets, l3_targets
+
+
+def _run_check_targets(
+    run: _SuiteRunSetup,
+    model_id: str | None,
+    *,
+    skip_l2: bool,
+    suites: set[str] | None,
+) -> bool:
+    l2_targets, l3_targets = _resolve_suite_targets(run, model_id, skip_l2=skip_l2, suites=suites)
+    results: list[bool] = [
+        _check_baseline_suite(run.ctx, suite, None)
+        for suite in MODEL_INDEPENDENT_SUITES
+        if suites is None or suite in suites
+    ]
+    if run.warp_inputs and (suites is None or "io" in suites):
+        results.append(_check_baseline_suite(run.ctx, "io", run.warp_inputs[0].warp_file))
+    results.extend(_check_model_l1(run, inp, suites) for inp in run.warp_inputs)
+    results.extend(_check_l2_baseline(run.ctx, l2_warp, l2_model_id) for l2_warp, l2_model_id in l2_targets)
+    results.extend(
+        _check_l3_baseline(run.ctx, l3_warp, l3_model_id, run.l3_options) for l3_warp, l3_model_id in l3_targets
+    )
+    return all(results)
+
+
 def run_check(  # noqa: PLR0913
     build_dir: Path,
     benchmarks_dir: Path,
@@ -658,33 +694,7 @@ def run_check(  # noqa: PLR0913
     l3_options: L3SuiteOptions | None = None,
 ) -> int:
     with _open_suite_run(build_dir, benchmarks_dir, warp_files, l3_options) as run:
-        _validate_selected_l1_suites(run.warp_inputs, suites)
-        l2_targets = _resolve_l2_targets(run.warp_inputs, model_id, skip_l2=skip_l2, suites=suites)
-        l3_targets = _resolve_l3_targets(run.warp_inputs, model_id, run.l3_options, suites=suites)
-
-        all_passed = True
-        for suite in MODEL_INDEPENDENT_SUITES:
-            if suites is None or suite in suites:
-                suite_ok = _check_baseline_suite(run.ctx, suite, None)
-                all_passed = all_passed and suite_ok
-
-        if run.warp_inputs and (suites is None or "io" in suites):
-            io_ok = _check_baseline_suite(run.ctx, "io", run.warp_inputs[0].warp_file)
-            all_passed = all_passed and io_ok
-
-        for inp in run.warp_inputs:
-            model_ok = _check_model_l1(run, inp, suites)
-            all_passed = all_passed and model_ok
-
-        for l2_warp, l2_model_id in l2_targets:
-            l2_ok = _check_l2_baseline(run.ctx, l2_warp, l2_model_id)
-            all_passed = all_passed and l2_ok
-
-        for l3_warp, l3_model_id in l3_targets:
-            l3_ok = _check_l3_baseline(run.ctx, l3_warp, l3_model_id, run.l3_options)
-            all_passed = all_passed and l3_ok
-
-    return 0 if all_passed else 1
+        return 0 if _run_check_targets(run, model_id, skip_l2=skip_l2, suites=suites) else 1
 
 
 def _validate_update_doc(label: str, doc: dict[str, Any]) -> str | None:
@@ -902,9 +912,7 @@ def run_update(  # noqa: PLR0913
     l3_options: L3SuiteOptions | None = None,
 ) -> int:
     with _open_suite_run(build_dir, benchmarks_dir, warp_files, l3_options) as run:
-        _validate_selected_l1_suites(run.warp_inputs, suites)
-        l2_targets = _resolve_l2_targets(run.warp_inputs, model_id, skip_l2=skip_l2, suites=suites)
-        l3_targets = _resolve_l3_targets(run.warp_inputs, model_id, run.l3_options, suites=suites)
+        l2_targets, l3_targets = _resolve_suite_targets(run, model_id, skip_l2=skip_l2, suites=suites)
 
         staged = _stage_independent_updates(run.ctx, suites)
         if staged is None:

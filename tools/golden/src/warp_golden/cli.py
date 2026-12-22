@@ -38,6 +38,8 @@ _HELP_INPUT_DIR = "Local Hugging Face safetensors checkpoint directory."
 _HELP_OUTPUT_DIR = "Output package directory (falls back to WARP_GOLDEN_DIR)."
 _HELP_REPO_ID = "Repository identifier recorded in manifest.json."
 _HELP_REVISION_LOCAL = "Revision identifier recorded in manifest.json (defaults to snapshots/<sha> or 'local')."
+_HELP_REVISION_MANIFEST = "Revision identifier recorded in manifest.json."
+_HELP_RNG_SEED = "Deterministic RNG seed."
 
 
 def _add_capture_runner_eval_parser(
@@ -116,7 +118,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         help=_HELP_OUTPUT_DIR,
     )
-    gen.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
+    gen.add_argument("--seed", type=int, default=42, help=_HELP_RNG_SEED)
     gen.add_argument(
         "--repo-id",
         default="warp/synthetic-layer",
@@ -125,7 +127,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gen.add_argument(
         "--revision",
         default="v0.0-s1",
-        help="Revision identifier recorded in manifest.json.",
+        help=_HELP_REVISION_MANIFEST,
     )
 
     ext = subparsers.add_parser(
@@ -218,7 +220,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         help=_HELP_OUTPUT_DIR,
     )
-    gen_attn.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
+    gen_attn.add_argument("--seed", type=int, default=42, help=_HELP_RNG_SEED)
     gen_attn.add_argument(
         "--acts-dir",
         type=Path,
@@ -239,7 +241,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gen_attn.add_argument(
         "--revision",
         default=DEFAULT_ATTN_REVISION,
-        help="Revision identifier recorded in manifest.json.",
+        help=_HELP_REVISION_MANIFEST,
     )
 
     gen_quant = subparsers.add_parser(
@@ -251,7 +253,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         help=_HELP_OUTPUT_DIR,
     )
-    gen_quant.add_argument("--seed", type=int, default=DEFAULT_QUANT_SEED, help="Deterministic RNG seed.")
+    gen_quant.add_argument("--seed", type=int, default=DEFAULT_QUANT_SEED, help=_HELP_RNG_SEED)
     gen_quant.add_argument(
         "--repo-id",
         default=DEFAULT_QUANT_REPO_ID,
@@ -260,7 +262,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gen_quant.add_argument(
         "--revision",
         default=DEFAULT_QUANT_REVISION,
-        help="Revision identifier recorded in manifest.json.",
+        help=_HELP_REVISION_MANIFEST,
     )
 
     ver = subparsers.add_parser("verify", help="Verify an existing golden package.")

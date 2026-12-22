@@ -321,6 +321,67 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
         "failed to converge meta footprint byte size to fixed point");
 }
 
+struct QuantizedDensePlanSpec {
+    std::string name;
+    WarpCodec codec = WarpCodec::INT4_SYM_G32;
+    uint64_t rows = 0;
+    uint64_t cols = 0;
+    uint64_t codes_size = 0;
+    uint64_t scales_size = 0;
+    std::string_view scales_dtype;
+    std::string_view scale_layout;
+    std::string_view codes_layout;
+    uint32_t group_size = 0;
+    std::vector<WarpFusedSlice> fused_slices;
+    std::vector<std::string> src_names;
+    int32_t layer_index = -1;
+};
+
+Result<PlannedTensor> build_quantized_dense_plan(QuantizedDensePlanSpec spec, uint64_t& cursor) {
+    uint64_t codes_offset = 0;
+    uint64_t codes_end = 0;
+    if (!checked_round_up_u64(cursor, kWarpPlaneAlign, codes_offset) ||
+        !checked_add_u64(codes_offset, spec.codes_size, codes_end)) {
+        return Result<PlannedTensor>::failure("section overflow on codes for '" + spec.name + "'");
+    }
+
+    uint64_t scales_offset = 0;
+    uint64_t next_cursor = codes_end;
+    if (spec.scales_size > 0ULL &&
+        (!checked_round_up_u64(codes_end, kWarpPlaneAlign, scales_offset) ||
+         !checked_add_u64(scales_offset, spec.scales_size, next_cursor))) {
+        return Result<PlannedTensor>::failure("section overflow on scales for '" + spec.name + "'");
+    }
+    cursor = next_cursor;
+
+    PlannedTensor planned;
+    planned.desc.name = std::move(spec.name);
+    planned.desc.section = "dense";
+    planned.desc.codec = spec.codec;
+    planned.desc.shape = {spec.rows, spec.cols};
+    planned.desc.data_offset = codes_offset;
+    planned.desc.data_size = spec.codes_size;
+    planned.desc.fused_slices = std::move(spec.fused_slices);
+    planned.desc.scales_offset = scales_offset;
+    planned.desc.scales_size = spec.scales_size;
+    planned.desc.scales_dtype = std::string(spec.scales_dtype);
+    planned.desc.scale_layout = std::string(spec.scale_layout);
+    planned.desc.codes_layout = std::string(spec.codes_layout);
+    planned.desc.group_size = spec.group_size;
+    planned.src_names = std::move(spec.src_names);
+    planned.layer_index = spec.layer_index;
+    return Result<PlannedTensor>::success(std::move(planned));
+}
+
+Result<bool> append_quantized_dense_plan(Result<PlannedTensor> pt, LayoutPlan& plan) {
+    if (!pt.ok()) {
+        return Result<bool>::failure(std::move(pt.error));
+    }
+    plan.dense_plan.push_back(std::move(*pt.value));
+    ++plan.quantized_tensors;
+    return Result<bool>::success(true);
+}
+
 } // namespace
 
 Result<std::vector<std::byte>> read_file_bytes(const std::filesystem::path& path) {
@@ -571,37 +632,23 @@ Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt, const 
         return Result<PlannedTensor>::failure("INT4_SYM_G32 size overflow for '" + name + "'");
     }
 
-    uint64_t codes_offset = 0;
-    uint64_t codes_end = 0;
-    if (!checked_round_up_u64(cursor, kWarpPlaneAlign, codes_offset) ||
-        !checked_add_u64(codes_offset, codes_size, codes_end)) {
-        return Result<PlannedTensor>::failure("section overflow on codes for '" + name + "'");
-    }
-    uint64_t scales_offset = 0;
-    uint64_t scales_end = 0;
-    if (!checked_round_up_u64(codes_end, kWarpPlaneAlign, scales_offset) ||
-        !checked_add_u64(scales_offset, scales_size, scales_end)) {
-        return Result<PlannedTensor>::failure("section overflow on scales for '" + name + "'");
-    }
-    cursor = scales_end;
-
-    PlannedTensor planned;
-    planned.desc.name = name;
-    planned.desc.section = "dense";
-    planned.desc.codec = WarpCodec::INT4_SYM_G32;
-    planned.desc.shape = {col.total_n, col.shared_k};
-    planned.desc.data_offset = codes_offset;
-    planned.desc.data_size = codes_size;
-    planned.desc.fused_slices = std::move(col.fused_slices);
-    planned.desc.scales_offset = scales_offset;
-    planned.desc.scales_size = scales_size;
-    planned.desc.scales_dtype = std::string(kWarpInt4ScalesDtype);
-    planned.desc.scale_layout = std::string(kWarpInt4ScaleLayout);
-    planned.desc.codes_layout = std::string(kWarpInt4CodesLayout);
-    planned.desc.group_size = kWarpInt4GroupSize;
-    planned.src_names = std::move(col.src_names);
-    planned.layer_index = layer_index;
-    return Result<PlannedTensor>::success(std::move(planned));
+    return build_quantized_dense_plan(
+        QuantizedDensePlanSpec{
+            .name = name,
+            .codec = WarpCodec::INT4_SYM_G32,
+            .rows = col.total_n,
+            .cols = col.shared_k,
+            .codes_size = codes_size,
+            .scales_size = scales_size,
+            .scales_dtype = kWarpInt4ScalesDtype,
+            .scale_layout = kWarpInt4ScaleLayout,
+            .codes_layout = kWarpInt4CodesLayout,
+            .group_size = kWarpInt4GroupSize,
+            .fused_slices = std::move(col.fused_slices),
+            .src_names = std::move(col.src_names),
+            .layer_index = layer_index,
+        },
+        cursor);
 }
 
 Result<PlannedTensor> plan_mxfp8_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
@@ -634,35 +681,23 @@ Result<PlannedTensor> plan_mxfp8_tensor(const SafetensorsCheckpoint& ckpt, const
         return Result<PlannedTensor>::failure("MXFP8 size overflow for '" + name + "'");
     }
 
-    uint64_t codes_offset = 0;
-    uint64_t codes_end = 0;
-    if (!checked_round_up_u64(cursor, kWarpPlaneAlign, codes_offset) ||
-        !checked_add_u64(codes_offset, codes_size, codes_end)) {
-        return Result<PlannedTensor>::failure("section overflow on codes for '" + name + "'");
-    }
-    uint64_t scales_offset = 0;
-    uint64_t scales_end = 0;
-    if (!checked_round_up_u64(codes_end, kWarpPlaneAlign, scales_offset) ||
-        !checked_add_u64(scales_offset, scales_size, scales_end)) {
-        return Result<PlannedTensor>::failure("section overflow on scales for '" + name + "'");
-    }
-    cursor = scales_end;
-
-    PlannedTensor planned;
-    planned.desc.name = name;
-    planned.desc.section = "dense";
-    planned.desc.codec = WarpCodec::MXFP8;
-    planned.desc.shape = {rows, cols};
-    planned.desc.data_offset = codes_offset;
-    planned.desc.data_size = codes_size;
-    planned.desc.scales_offset = scales_offset;
-    planned.desc.scales_size = scales_size;
-    planned.desc.scales_dtype = std::string(kWarpMxfp8ScalesDtype);
-    planned.desc.scale_layout = std::string(kWarpMxfp8ScaleLayout);
-    planned.desc.group_size = kWarpMxfp8GroupSize;
-    planned.src_names.emplace_back(src_name);
-    planned.layer_index = layer_index;
-    return Result<PlannedTensor>::success(std::move(planned));
+    return build_quantized_dense_plan(
+        QuantizedDensePlanSpec{
+            .name = name,
+            .codec = WarpCodec::MXFP8,
+            .rows = rows,
+            .cols = cols,
+            .codes_size = codes_size,
+            .scales_size = scales_size,
+            .scales_dtype = kWarpMxfp8ScalesDtype,
+            .scale_layout = kWarpMxfp8ScaleLayout,
+            .codes_layout = {},
+            .group_size = kWarpMxfp8GroupSize,
+            .fused_slices = {},
+            .src_names = {std::string(src_name)},
+            .layer_index = layer_index,
+        },
+        cursor);
 }
 
 Result<PlannedTensor> plan_fp8_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
@@ -685,26 +720,21 @@ Result<PlannedTensor> plan_fp8_tensor(const SafetensorsCheckpoint& ckpt, const s
         return Result<PlannedTensor>::failure("FP8 size overflow for '" + name + "'");
     }
 
-    uint64_t codes_offset = 0;
-    uint64_t codes_end = 0;
-    if (!checked_round_up_u64(cursor, kWarpPlaneAlign, codes_offset) ||
-        !checked_add_u64(codes_offset, codes_size, codes_end)) {
-        return Result<PlannedTensor>::failure("section overflow on codes for '" + name + "'");
-    }
-    cursor = codes_end;
-
-    PlannedTensor planned;
-    planned.desc.name = name;
-    planned.desc.section = "dense";
-    planned.desc.codec = WarpCodec::FP8;
-    planned.desc.shape = {col.total_n, col.shared_k};
-    planned.desc.data_offset = codes_offset;
-    planned.desc.data_size = codes_size;
-    planned.desc.fused_slices = std::move(col.fused_slices);
-    planned.desc.scales_dtype = std::string(kWarpFp8ScalesDtype);
-    planned.src_names = std::move(col.src_names);
-    planned.layer_index = layer_index;
-    return Result<PlannedTensor>::success(std::move(planned));
+    return build_quantized_dense_plan(
+        QuantizedDensePlanSpec{
+            .name = name,
+            .codec = WarpCodec::FP8,
+            .rows = col.total_n,
+            .cols = col.shared_k,
+            .codes_size = codes_size,
+            .scales_dtype = kWarpFp8ScalesDtype,
+            .scale_layout = {},
+            .codes_layout = {},
+            .fused_slices = std::move(col.fused_slices),
+            .src_names = std::move(col.src_names),
+            .layer_index = layer_index,
+        },
+        cursor);
 }
 
 Result<PlannedTensor> plan_nvfp4_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
@@ -728,73 +758,44 @@ Result<PlannedTensor> plan_nvfp4_tensor(const SafetensorsCheckpoint& ckpt, const
         return Result<PlannedTensor>::failure("NVFP4_PLANES size overflow for '" + name + "'");
     }
 
-    uint64_t codes_offset = 0;
-    uint64_t codes_end = 0;
-    if (!checked_round_up_u64(cursor, kWarpPlaneAlign, codes_offset) ||
-        !checked_add_u64(codes_offset, codes_size, codes_end)) {
-        return Result<PlannedTensor>::failure("section overflow on codes for '" + name + "'");
-    }
-    uint64_t scales_offset = 0;
-    uint64_t scales_end = 0;
-    if (!checked_round_up_u64(codes_end, kWarpPlaneAlign, scales_offset) ||
-        !checked_add_u64(scales_offset, scales_size, scales_end)) {
-        return Result<PlannedTensor>::failure("section overflow on scales for '" + name + "'");
-    }
-    cursor = scales_end;
-
-    PlannedTensor planned;
-    planned.desc.name = name;
-    planned.desc.section = "dense";
-    planned.desc.codec = WarpCodec::NVFP4_PLANES;
-    planned.desc.shape = {col.total_n, col.shared_k};
-    planned.desc.data_offset = codes_offset;
-    planned.desc.data_size = codes_size;
-    planned.desc.fused_slices = std::move(col.fused_slices);
-    planned.desc.scales_offset = scales_offset;
-    planned.desc.scales_size = scales_size;
-    planned.desc.scales_dtype = std::string(kWarpNvfp4ScalesDtype);
-    planned.desc.scale_layout = std::string(kWarpNvfp4ScaleLayout);
-    planned.desc.codes_layout = std::string(kWarpNvfp4CodesLayout);
-    planned.desc.group_size = kWarpNvfp4GroupSize;
-    planned.src_names = std::move(col.src_names);
-    planned.layer_index = layer_index;
-    return Result<PlannedTensor>::success(std::move(planned));
+    return build_quantized_dense_plan(
+        QuantizedDensePlanSpec{
+            .name = name,
+            .codec = WarpCodec::NVFP4_PLANES,
+            .rows = col.total_n,
+            .cols = col.shared_k,
+            .codes_size = codes_size,
+            .scales_size = scales_size,
+            .scales_dtype = kWarpNvfp4ScalesDtype,
+            .scale_layout = kWarpNvfp4ScaleLayout,
+            .codes_layout = kWarpNvfp4CodesLayout,
+            .group_size = kWarpNvfp4GroupSize,
+            .fused_slices = std::move(col.fused_slices),
+            .src_names = std::move(col.src_names),
+            .layer_index = layer_index,
+        },
+        cursor);
 }
 
 Result<bool> append_dense_int4(const SafetensorsCheckpoint& ckpt, const std::string& name,
                                const std::vector<SliceSpec>& slices, LayoutPlan& plan,
                                int32_t layer_index) {
-    auto pt = plan_int4_tensor(ckpt, name, slices, plan.dense_size, layer_index);
-    if (!pt.ok()) {
-        return Result<bool>::failure(std::move(pt.error));
-    }
-    plan.dense_plan.push_back(std::move(*pt.value));
-    ++plan.quantized_tensors;
-    return Result<bool>::success(true);
+    return append_quantized_dense_plan(
+        plan_int4_tensor(ckpt, name, slices, plan.dense_size, layer_index), plan);
 }
 
 Result<bool> append_dense_fp8(const SafetensorsCheckpoint& ckpt, const std::string& name,
                               const std::vector<SliceSpec>& slices, LayoutPlan& plan,
                               int32_t layer_index) {
-    auto pt = plan_fp8_tensor(ckpt, name, slices, plan.dense_size, layer_index);
-    if (!pt.ok()) {
-        return Result<bool>::failure(std::move(pt.error));
-    }
-    plan.dense_plan.push_back(std::move(*pt.value));
-    ++plan.quantized_tensors;
-    return Result<bool>::success(true);
+    return append_quantized_dense_plan(
+        plan_fp8_tensor(ckpt, name, slices, plan.dense_size, layer_index), plan);
 }
 
 Result<bool> append_dense_nvfp4(const SafetensorsCheckpoint& ckpt, const std::string& name,
                                 const std::vector<SliceSpec>& slices, LayoutPlan& plan,
                                 int32_t layer_index) {
-    auto pt = plan_nvfp4_tensor(ckpt, name, slices, plan.dense_size, layer_index);
-    if (!pt.ok()) {
-        return Result<bool>::failure(std::move(pt.error));
-    }
-    plan.dense_plan.push_back(std::move(*pt.value));
-    ++plan.quantized_tensors;
-    return Result<bool>::success(true);
+    return append_quantized_dense_plan(
+        plan_nvfp4_tensor(ckpt, name, slices, plan.dense_size, layer_index), plan);
 }
 
 Result<std::span<const std::byte>> load_planned_tensor_source(const SafetensorsCheckpoint& ckpt,
@@ -867,79 +868,82 @@ namespace warp {
 
 namespace {
 
-bool parse_convert_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
-                        ConvertCliParseResult& result) {
-    auto require_non_empty = [args, &index, &result](std::string_view flag, std::string& target) {
-        if (index >= args.size() || args[index].empty()) {
-            result.error = std::format("{} requires a non-empty value", flag);
-            result.show_usage = true;
-            return false;
-        }
-        target = std::string(args[index]);
-        ++index;
-        return true;
-    };
+bool require_non_empty_arg(std::string_view flag, std::span<const std::string_view> args,
+                           size_t& index, ConvertCliParseResult& result, std::string& target) {
+    if (index >= args.size() || args[index].empty()) {
+        result.error = std::format("{} requires a non-empty value", flag);
+        result.show_usage = true;
+        return false;
+    }
+    target = std::string(args[index]);
+    ++index;
+    return true;
+}
 
+bool require_path_arg(std::string_view flag, std::span<const std::string_view> args, size_t& index,
+                      ConvertCliParseResult& result, std::filesystem::path& target) {
+    std::string val;
+    if (!require_non_empty_arg(flag, args, index, result, val)) {
+        return false;
+    }
+    target = std::move(val);
+    return true;
+}
+
+template <typename Enum, typename ParseFn>
+bool parse_quant_method_flag(std::string_view flag, std::span<const std::string_view> args,
+                             size_t& index, ConvertCliParseResult& result, ParseFn parse_fn,
+                             Enum& target) {
+    std::string val;
+    if (!require_non_empty_arg(flag, args, index, result, val)) {
+        return false;
+    }
+    const auto parsed = parse_fn(val);
+    if (!parsed.has_value()) {
+        result.error = std::format("invalid {} '{}'", flag, val);
+        result.show_usage = true;
+        return false;
+    }
+    target = *parsed;
+    return true;
+}
+
+std::optional<bool> parse_string_option_flag(std::string_view arg,
+                                             std::span<const std::string_view> args, size_t& index,
+                                             ConvertCliParseResult& result) {
+    ConvertOptions& cfg = result.options.convert;
     if (arg == "--input") {
-        std::string val;
-        if (!require_non_empty(arg, val)) {
-            return false;
-        }
-        result.options.convert.input_dir = std::move(val);
-        return true;
+        return require_path_arg(arg, args, index, result, cfg.input_dir);
     }
     if (arg == "--output") {
-        std::string val;
-        if (!require_non_empty(arg, val)) {
-            return false;
-        }
-        result.options.convert.output_path = std::move(val);
-        return true;
-    }
-    if (arg == "--model-id") {
-        return require_non_empty(arg, result.options.convert.model_id);
-    }
-    if (arg == "--upstream-repo") {
-        return require_non_empty(arg, result.options.convert.upstream_repo);
-    }
-    if (arg == "--upstream-revision") {
-        return require_non_empty(arg, result.options.convert.upstream_revision);
+        return require_path_arg(arg, args, index, result, cfg.output_path);
     }
     if (arg == "--calibration-dir") {
-        std::string val;
-        if (!require_non_empty(arg, val)) {
-            return false;
-        }
-        result.options.convert.calibration_dir = std::move(val);
-        return true;
+        return require_path_arg(arg, args, index, result, cfg.calibration_dir);
     }
+    if (arg == "--model-id") {
+        return require_non_empty_arg(arg, args, index, result, cfg.model_id);
+    }
+    if (arg == "--upstream-repo") {
+        return require_non_empty_arg(arg, args, index, result, cfg.upstream_repo);
+    }
+    if (arg == "--upstream-revision") {
+        return require_non_empty_arg(arg, args, index, result, cfg.upstream_revision);
+    }
+    return std::nullopt;
+}
+
+std::optional<bool> parse_quant_option_flag(std::string_view arg,
+                                            std::span<const std::string_view> args, size_t& index,
+                                            ConvertCliParseResult& result) {
+    ConvertOptions& cfg = result.options.convert;
     if (arg == "--nvfp4-method") {
-        std::string val;
-        if (!require_non_empty(arg, val)) {
-            return false;
-        }
-        const auto parsed = parse_nvfp4_quant_method(val);
-        if (!parsed.has_value()) {
-            result.error = std::format("invalid --nvfp4-method '{}'", val);
-            result.show_usage = true;
-            return false;
-        }
-        result.options.convert.nvfp4_method = *parsed;
-        return true;
+        return parse_quant_method_flag(arg, args, index, result, parse_nvfp4_quant_method,
+                                       cfg.nvfp4_method);
     }
     if (arg == "--fp8-method") {
-        std::string val;
-        if (!require_non_empty(arg, val)) {
-            return false;
-        }
-        const auto parsed = parse_fp8_quant_method(val);
-        if (!parsed.has_value()) {
-            result.error = std::format("invalid --fp8-method '{}'", val);
-            result.show_usage = true;
-            return false;
-        }
-        result.options.convert.fp8_method = *parsed;
-        return true;
+        return parse_quant_method_flag(arg, args, index, result, parse_fp8_quant_method,
+                                       cfg.fp8_method);
     }
     if (arg == "--device") {
         size_t dev = 0;
@@ -949,19 +953,31 @@ bool parse_convert_flag(std::string_view arg, std::span<const std::string_view> 
             result.show_usage = true;
             return false;
         }
-        result.options.convert.device_index = static_cast<int32_t>(dev);
+        cfg.device_index = static_cast<int32_t>(dev);
         ++index;
         return true;
     }
     if (arg == "--threads") {
-        if (index >= args.size() ||
-            !detail::parse_cli_size(args[index], result.options.convert.num_threads)) {
+        if (index >= args.size() || !detail::parse_cli_size(args[index], cfg.num_threads)) {
             result.error = "--threads requires a non-negative integer value";
             result.show_usage = true;
             return false;
         }
         ++index;
         return true;
+    }
+    return std::nullopt;
+}
+
+bool parse_convert_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
+                        ConvertCliParseResult& result) {
+    if (const auto handled = parse_string_option_flag(arg, args, index, result);
+        handled.has_value()) {
+        return *handled;
+    }
+    if (const auto handled = parse_quant_option_flag(arg, args, index, result);
+        handled.has_value()) {
+        return *handled;
     }
     if (arg == "--mxfp8-lm-head") {
         result.options.convert.mxfp8_lm_head = true;
@@ -1144,9 +1160,13 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
         return Result<ConvertSummary>::failure(std::move(meta_text_res.error));
     }
 
-    auto summary_res = detail::stream_warp_sections(options, arch_id, ckpt, *meta_text_res.value,
-                                                    meta_inputs.tokenizer_bytes, tensor_index_text,
-                                                    layout, quant_backend);
+    const detail::StreamMetaSections meta_sections{
+        .meta_text = *meta_text_res.value,
+        .tokenizer_bytes = meta_inputs.tokenizer_bytes,
+        .tensor_index_text = tensor_index_text,
+    };
+    auto summary_res =
+        detail::stream_warp_sections(options, arch_id, ckpt, meta_sections, layout, quant_backend);
     if (!summary_res.ok()) {
         return Result<ConvertSummary>::failure(std::move(summary_res.error));
     }

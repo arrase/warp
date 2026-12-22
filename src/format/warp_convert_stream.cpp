@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -79,7 +80,8 @@ Result<bool> write_readout_section(WarpWriter& writer, const ReadoutPlan& readou
     const size_t elem_count = data.size() / sizeof(uint16_t);
     for (size_t i = 0; i < elem_count; ++i) {
         uint16_t raw = 0U;
-        std::memcpy(&raw, data.data() + (i * sizeof(uint16_t)), sizeof(raw));
+        const size_t byte_off = i * 2U;
+        std::memcpy(&raw, data.subspan(byte_off, 2U).data(), sizeof(raw));
         if ((raw & 0x7F80U) == 0x7F80U) {
             st.advise_dontneed_tensor(readout.source_tensor_name);
             return Result<bool>::failure(
@@ -95,13 +97,84 @@ Result<bool> write_readout_section(WarpWriter& writer, const ReadoutPlan& readou
     return Result<bool>::success(true);
 }
 
+Result<bool> quantize_aligned_int4_slices(const SafetensorsCheckpoint& ckpt,
+                                          const PlannedTensor& pt,
+                                          std::span<const TensorInfo* const> slice_infos,
+                                          size_t num_threads, std::span<uint8_t> codes_buf,
+                                          std::span<uint16_t> scales_u16) {
+    const uint64_t k = pt.desc.shape[1];
+    const uint64_t half_k = k / 2ULL;
+    const uint64_t k_groups = k / kWarpInt4GroupSize;
+
+    uint64_t row_offset = 0;
+    for (size_t i = 0; i < pt.src_names.size(); ++i) {
+        const std::string& src_name = pt.src_names[i];
+        const TensorInfo* info = slice_infos[i];
+        const uint64_t slice_n = info->shape[0];
+        auto bytes = ckpt.tensor_bytes(src_name);
+        if (!bytes.ok()) {
+            return Result<bool>::failure(std::move(bytes.error));
+        }
+        const auto codes_span = codes_buf.subspan(static_cast<size_t>(row_offset * half_k),
+                                                  static_cast<size_t>(slice_n * half_k));
+        const auto scales_span = scales_u16.subspan(static_cast<size_t>(row_offset * k_groups),
+                                                    static_cast<size_t>(slice_n * k_groups));
+        auto q_res = quantize_qat_int4_sym_g32(*bytes.value, info->dtype, slice_n, k, codes_span,
+                                               scales_span, num_threads);
+        ckpt.advise_dontneed(src_name);
+        if (!q_res.ok()) {
+            return Result<bool>::failure("failed to quantize '" + src_name + "': " + q_res.error);
+        }
+        row_offset += slice_n;
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> quantize_unaligned_int4_slices(const SafetensorsCheckpoint& ckpt,
+                                            const PlannedTensor& pt, DType first_dtype,
+                                            size_t num_threads, std::span<uint8_t> codes_buf,
+                                            std::span<uint16_t> scales_u16) {
+    const uint64_t total_n = pt.desc.shape[0];
+    const uint64_t k = pt.desc.shape[1];
+
+    uint64_t total_elems = 0;
+    uint64_t total_src_bytes = 0;
+    if (!checked_mul_u64(total_n, k, total_elems) ||
+        !checked_mul_u64(total_elems, static_cast<uint64_t>(dtype_size(first_dtype)),
+                         total_src_bytes)) {
+        return Result<bool>::failure("byte size overflow concatenating fused tensor '" +
+                                     pt.desc.name + "'");
+    }
+
+    std::vector<std::byte> concat(static_cast<size_t>(total_src_bytes));
+    size_t dst_off = 0;
+    for (const std::string& src_name : pt.src_names) {
+        auto bytes = ckpt.tensor_bytes(src_name);
+        if (!bytes.ok()) {
+            return Result<bool>::failure(std::move(bytes.error));
+        }
+        if (bytes.value->size() > concat.size() - dst_off) {
+            return Result<bool>::failure("slice byte size mismatch for fused tensor '" +
+                                         pt.desc.name + "'");
+        }
+        std::memcpy(concat.data() + dst_off, bytes.value->data(), bytes.value->size());
+        dst_off += bytes.value->size();
+        ckpt.advise_dontneed(src_name);
+    }
+    if (auto q_res = quantize_qat_int4_sym_g32(concat, first_dtype, total_n, k, codes_buf,
+                                               scales_u16, num_threads);
+        !q_res.ok()) {
+        return q_res;
+    }
+    return Result<bool>::success(true);
+}
+
 Result<bool> quantize_planned_int4(const SafetensorsCheckpoint& ckpt, const PlannedTensor& pt,
                                    size_t num_threads, std::vector<uint8_t>& codes_buf,
                                    std::vector<std::byte>& scales_bytes,
                                    std::vector<uint16_t>& scales_u16) {
     const uint64_t total_n = pt.desc.shape[0];
     const uint64_t k = pt.desc.shape[1];
-    const uint64_t half_k = k / 2ULL;
     const uint64_t k_groups = k / kWarpInt4GroupSize;
 
     codes_buf.resize(static_cast<size_t>(pt.desc.data_size));
@@ -131,68 +204,23 @@ Result<bool> quantize_planned_int4(const SafetensorsCheckpoint& ckpt, const Plan
     }
 
     if (all_slices_tile_aligned) {
-        uint64_t row_offset = 0;
-        for (size_t i = 0; i < pt.src_names.size(); ++i) {
-            const std::string& src_name = pt.src_names[i];
-            const TensorInfo* info = slice_infos[i];
-            const uint64_t slice_n = info->shape[0];
-            auto bytes = ckpt.tensor_bytes(src_name);
-            if (!bytes.ok()) {
-                return Result<bool>::failure(std::move(bytes.error));
-            }
-            const auto codes_span =
-                std::span<uint8_t>(codes_buf.data() + static_cast<size_t>(row_offset * half_k),
-                                   static_cast<size_t>(slice_n * half_k));
-            const auto scales_span =
-                std::span<uint16_t>(scales_u16.data() + static_cast<size_t>(row_offset * k_groups),
-                                    static_cast<size_t>(slice_n * k_groups));
-            auto q_res = quantize_qat_int4_sym_g32(*bytes.value, info->dtype, slice_n, k,
-                                                   codes_span, scales_span, num_threads);
-            ckpt.advise_dontneed(src_name);
-            if (!q_res.ok()) {
-                return Result<bool>::failure("failed to quantize '" + src_name +
-                                             "': " + q_res.error);
-            }
-            row_offset += slice_n;
+        if (auto res = quantize_aligned_int4_slices(ckpt, pt, slice_infos, num_threads, codes_buf,
+                                                    scales_u16);
+            !res.ok()) {
+            return res;
         }
-        std::memcpy(scales_bytes.data(), scales_u16.data(), scales_bytes.size());
-        return Result<bool>::success(true);
+    } else {
+        if (!all_same_dtype) {
+            return Result<bool>::failure("fused tensor '" + pt.desc.name +
+                                         "' has mixed source dtypes with unaligned row counts");
+        }
+        if (auto res = quantize_unaligned_int4_slices(ckpt, pt, first_dtype, num_threads, codes_buf,
+                                                      scales_u16);
+            !res.ok()) {
+            return res;
+        }
     }
 
-    if (!all_same_dtype) {
-        return Result<bool>::failure("fused tensor '" + pt.desc.name +
-                                     "' has mixed source dtypes with unaligned row counts");
-    }
-
-    uint64_t total_elems = 0;
-    uint64_t total_src_bytes = 0;
-    if (!checked_mul_u64(total_n, k, total_elems) ||
-        !checked_mul_u64(total_elems, static_cast<uint64_t>(dtype_size(first_dtype)),
-                         total_src_bytes)) {
-        return Result<bool>::failure("byte size overflow concatenating fused tensor '" +
-                                     pt.desc.name + "'");
-    }
-
-    std::vector<std::byte> concat(static_cast<size_t>(total_src_bytes));
-    size_t dst_off = 0;
-    for (const std::string& src_name : pt.src_names) {
-        auto bytes = ckpt.tensor_bytes(src_name);
-        if (!bytes.ok()) {
-            return Result<bool>::failure(std::move(bytes.error));
-        }
-        if (bytes.value->size() > concat.size() - dst_off) {
-            return Result<bool>::failure("slice byte size mismatch for fused tensor '" +
-                                         pt.desc.name + "'");
-        }
-        std::memcpy(concat.data() + dst_off, bytes.value->data(), bytes.value->size());
-        dst_off += bytes.value->size();
-        ckpt.advise_dontneed(src_name);
-    }
-    auto q_res = quantize_qat_int4_sym_g32(concat, first_dtype, total_n, k, codes_buf, scales_u16,
-                                           num_threads);
-    if (!q_res.ok()) {
-        return q_res;
-    }
     std::memcpy(scales_bytes.data(), scales_u16.data(), scales_bytes.size());
     return Result<bool>::success(true);
 }
@@ -246,7 +274,8 @@ Result<bool> quantize_planned_backend(const SafetensorsCheckpoint& ckpt,
         return Result<bool>::failure(
             std::format("failed to quantize '{}': {}", pt.desc.name, q_res.error));
     }
-    if (out.global_scale_out != pt.desc.global_scale) {
+    if (std::bit_cast<uint32_t>(out.global_scale_out) !=
+        std::bit_cast<uint32_t>(pt.desc.global_scale)) {
         return Result<bool>::failure(
             std::format("quantization backend global_scale mismatch for '{}' (expected {}, got {})",
                         pt.desc.name, pt.desc.global_scale, out.global_scale_out));
@@ -447,12 +476,12 @@ Result<bool> write_dense_slot(WarpWriter& writer, const SafetensorsCheckpoint& c
         dense_written = pt.desc.data_offset;
     }
 
-    if (pt.desc.codec == WarpCodec::MXFP8) {
+    using enum WarpCodec;
+    if (pt.desc.codec == MXFP8) {
         return stream_mxfp8_tensor(writer, ckpt, pt, num_threads, dense_written);
     }
 
-    if (pt.desc.codec == WarpCodec::BF16 || pt.desc.codec == WarpCodec::F16 ||
-        pt.desc.codec == WarpCodec::F32) {
+    if (pt.desc.codec == BF16 || pt.desc.codec == F16 || pt.desc.codec == F32) {
         if (auto w = stream_passthrough_tensor(writer, ckpt, pt.src_names[0]); !w.ok()) {
             return w;
         }
@@ -466,7 +495,7 @@ Result<bool> write_dense_slot(WarpWriter& writer, const SafetensorsCheckpoint& c
     }
     dense_written += pt.desc.data_size;
 
-    if (pt.desc.codec == WarpCodec::FP8) {
+    if (pt.desc.codec == FP8) {
         return Result<bool>::success(true);
     }
 
@@ -578,11 +607,12 @@ Result<bool> prepare_dense_slot(const SafetensorsCheckpoint& ckpt, const Convert
                                 std::vector<uint16_t>& int4_scales_scratch,
                                 DenseWriteSlot& slot) noexcept {
     try {
-        if (pt.desc.codec == WarpCodec::INT4_SYM_G32) {
+        using enum WarpCodec;
+        if (pt.desc.codec == INT4_SYM_G32) {
             return quantize_planned_int4(ckpt, pt, options.num_threads, slot.codes,
                                          slot.scales_bytes, int4_scales_scratch);
         }
-        if (pt.desc.codec == WarpCodec::FP8 || pt.desc.codec == WarpCodec::NVFP4_PLANES) {
+        if (pt.desc.codec == FP8 || pt.desc.codec == NVFP4_PLANES) {
             return quantize_planned_backend(ckpt, options, quant_backend, pt, src_scratch,
                                             slot.codes, slot.scales_bytes);
         }
@@ -702,11 +732,11 @@ uint64_t compute_planned_warp_file_size(uint64_t meta_size, uint64_t tok_size, u
 
 } // namespace
 
-Result<WarpWriteSummary>
-stream_warp_sections(const ConvertOptions& options, WarpArchId arch_id,
-                     const SafetensorsCheckpoint& ckpt, std::string_view meta_text,
-                     std::span<const std::byte> tokenizer_bytes, std::string_view tensor_index_text,
-                     const LayoutPlan& layout, const ConvertQuantBackend* quant_backend) {
+Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, WarpArchId arch_id,
+                                              const SafetensorsCheckpoint& ckpt,
+                                              const StreamMetaSections& meta_sections,
+                                              const LayoutPlan& layout,
+                                              const ConvertQuantBackend* quant_backend) {
     auto writer_res = WarpWriter::create(options.output_path, arch_id);
     if (!writer_res.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(writer_res.error));
@@ -714,22 +744,25 @@ stream_warp_sections(const ConvertOptions& options, WarpArchId arch_id,
     WarpWriter& writer = *writer_res.value;
 
     if (const uint64_t planned_total = compute_planned_warp_file_size(
-            meta_text.size(), tokenizer_bytes.size(), tensor_index_text.size(), layout.readout_size,
-            layout.embeddings_size, layout.dense_size);
+            meta_sections.meta_text.size(), meta_sections.tokenizer_bytes.size(),
+            meta_sections.tensor_index_text.size(), layout.readout_size, layout.embeddings_size,
+            layout.dense_size);
         planned_total > 0ULL) {
         writer.preallocate(planned_total);
     }
 
-    if (auto s = writer.write_section("meta", kWarpAlign4K,
-                                      std::as_bytes(std::span<const char>(meta_text)));
+    if (auto s = writer.write_section(
+            "meta", kWarpAlign4K, std::as_bytes(std::span<const char>(meta_sections.meta_text)));
         !s.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(s.error));
     }
-    if (auto s = writer.write_section("tokenizer", kWarpAlign4K, tokenizer_bytes); !s.ok()) {
+    if (auto s = writer.write_section("tokenizer", kWarpAlign4K, meta_sections.tokenizer_bytes);
+        !s.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(s.error));
     }
-    if (auto s = writer.write_section("tensors.index", kWarpAlign4K,
-                                      std::as_bytes(std::span<const char>(tensor_index_text)));
+    if (auto s = writer.write_section(
+            "tensors.index", kWarpAlign4K,
+            std::as_bytes(std::span<const char>(meta_sections.tensor_index_text)));
         !s.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(s.error));
     }

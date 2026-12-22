@@ -1,5 +1,6 @@
 #include "warp_convert_internal.hpp"
 
+#include "format_internal.hpp"
 #include "json_parse.hpp"
 
 #include <array>
@@ -9,6 +10,7 @@
 #include <format>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -79,8 +81,8 @@ Result<Qwen35Config> parse_qwen3_5_config(const nlohmann::json& config) {
 
     if (out.layer_types.empty()) {
         uint64_t interval = 0;
-        const auto iv_it = text_cfg.find("full_attention_interval");
-        if (iv_it == text_cfg.end() || !parse_u64(*iv_it, interval) || interval == 0ULL) {
+        if (const auto iv_it = text_cfg.find("full_attention_interval");
+            iv_it == text_cfg.end() || !parse_u64(*iv_it, interval) || interval == 0ULL) {
             return Result<Qwen35Config>::failure(
                 "qwen3_5 config.json missing layer_types and valid full_attention_interval");
         }
@@ -126,9 +128,112 @@ Result<std::string_view> detect_qwen3_5_src_prefix(const SafetensorsCheckpoint& 
         "'model.language_model.embed_tokens.weight')");
 }
 
+struct ReadoutManifest {
+    double temperature = 0.0;
+    std::string protocol;
+    nlohmann::json release_manifest{nullptr};
+};
+
+void extract_readout_fields(const nlohmann::json& obj, ReadoutManifest& out) {
+    if (const auto t_it = obj.find("temperature"); out.temperature <= 0.0 && t_it != obj.end()) {
+        (void)parse_positive_finite_double(*t_it, out.temperature);
+    }
+    if (out.protocol.empty()) {
+        out.protocol = extract_protocol_template(obj);
+    }
+}
+
+Result<ReadoutManifest> parse_fallback_readout_configs(const std::filesystem::path& input_dir) {
+    auto dec_res = read_optional_json_file(input_dir / "decision_config.json");
+    if (!dec_res.ok()) {
+        return Result<ReadoutManifest>::failure(std::move(dec_res.error));
+    }
+    auto jnt_res = read_optional_json_file(input_dir / "joint_config.json");
+    if (!jnt_res.ok()) {
+        return Result<ReadoutManifest>::failure(std::move(jnt_res.error));
+    }
+
+    ReadoutManifest out;
+    nlohmann::json combined = nlohmann::json::object();
+    if (dec_res.value->is_object()) {
+        extract_readout_fields(*dec_res.value, out);
+        combined["decision_config"] = std::move(*dec_res.value);
+    }
+    if (jnt_res.value->is_object()) {
+        extract_readout_fields(*jnt_res.value, out);
+        combined["joint_config"] = std::move(*jnt_res.value);
+    }
+    if (!combined.empty()) {
+        out.release_manifest = std::move(combined);
+    }
+    return Result<ReadoutManifest>::success(std::move(out));
+}
+
+Result<ReadoutManifest> parse_readout_manifest(const std::filesystem::path& input_dir) {
+    const std::filesystem::path manifest_path = input_dir / "release-manifest.json";
+    std::error_code ec;
+    const bool has_manifest = std::filesystem::exists(manifest_path, ec);
+    if (ec) {
+        return Result<ReadoutManifest>::failure(
+            std::format("failed to inspect '{}': {}", manifest_path.string(), ec.message()));
+    }
+    if (!has_manifest) {
+        return parse_fallback_readout_configs(input_dir);
+    }
+
+    auto man_res = read_json_file(manifest_path);
+    if (!man_res.ok()) {
+        return Result<ReadoutManifest>::failure(std::move(man_res.error));
+    }
+    if (!man_res.value->is_object()) {
+        return Result<ReadoutManifest>::failure("release-manifest.json must be a JSON object");
+    }
+
+    ReadoutManifest out;
+    extract_readout_fields(*man_res.value, out);
+    out.release_manifest = std::move(*man_res.value);
+    return Result<ReadoutManifest>::success(std::move(out));
+}
+
+Result<TensorInfo> load_and_validate_readout_tensor(const std::filesystem::path& readout_path,
+                                                    uint64_t expected_hidden_size) {
+    auto st_res = SafetensorsFile::open(readout_path);
+    if (!st_res.ok()) {
+        return Result<TensorInfo>::failure(std::move(st_res.error));
+    }
+    const SafetensorsFile& st = *st_res.value;
+    const TensorInfo* info = st.find("weight");
+    if (info == nullptr) {
+        info = st.find("readout.weight");
+    }
+    if (info == nullptr) {
+        return Result<TensorInfo>::failure(
+            "readout.safetensors missing required 'weight' (or 'readout.weight') tensor");
+    }
+    if (info->dtype != DType::BF16) {
+        return Result<TensorInfo>::failure(std::format(
+            "readout tensor '{}' must be BF16 (got '{}')", info->name, dtype_name(info->dtype)));
+    }
+    if (info->shape.size() != 2U || info->shape[0] == 0ULL || info->shape[1] == 0ULL) {
+        return Result<TensorInfo>::failure(
+            std::format("readout tensor '{}' must be a non-empty 2D matrix", info->name));
+    }
+    if (info->shape[1] != expected_hidden_size) {
+        return Result<TensorInfo>::failure(std::format(
+            "readout tensor '{}' hidden dim ({}) does not match embed_tokens hidden dim ({})",
+            info->name, info->shape[1], expected_hidden_size));
+    }
+    return Result<TensorInfo>::success(*info);
+}
+
+// Plans the optional BF16 readout head section when readout.safetensors exists inside input_dir.
 Result<std::optional<ReadoutPlan>> plan_qwen3_5_readout(const std::filesystem::path& input_dir,
                                                         uint64_t expected_hidden_size) {
-    const std::filesystem::path readout_path = input_dir / "readout.safetensors";
+    auto resolved_res = resolve_checkpoint_file(input_dir, "readout.safetensors");
+    if (!resolved_res.ok()) {
+        return Result<std::optional<ReadoutPlan>>::failure(std::move(resolved_res.error));
+    }
+    const std::filesystem::path& readout_path = *resolved_res.value;
     std::error_code ec;
     const bool has_readout = std::filesystem::exists(readout_path, ec);
     if (ec) {
@@ -139,100 +244,23 @@ Result<std::optional<ReadoutPlan>> plan_qwen3_5_readout(const std::filesystem::p
         return Result<std::optional<ReadoutPlan>>::success(std::nullopt);
     }
 
-    auto st_res = SafetensorsFile::open(readout_path);
-    if (!st_res.ok()) {
-        return Result<std::optional<ReadoutPlan>>::failure(std::move(st_res.error));
+    auto info_res = load_and_validate_readout_tensor(readout_path, expected_hidden_size);
+    if (!info_res.ok()) {
+        return Result<std::optional<ReadoutPlan>>::failure(std::move(info_res.error));
     }
-    const SafetensorsFile& st = *st_res.value;
-    const TensorInfo* info = st.find("weight");
-    if (info == nullptr) {
-        info = st.find("readout.weight");
-    }
-    if (info == nullptr) {
-        return Result<std::optional<ReadoutPlan>>::failure(
-            "readout.safetensors missing required 'weight' (or 'readout.weight') tensor");
-    }
-    if (info->dtype != DType::BF16) {
-        return Result<std::optional<ReadoutPlan>>::failure(std::format(
-            "readout tensor '{}' must be BF16 (got '{}')", info->name, dtype_name(info->dtype)));
-    }
-    if (info->shape.size() != 2U || info->shape[0] == 0ULL || info->shape[1] == 0ULL) {
-        return Result<std::optional<ReadoutPlan>>::failure(
-            std::format("readout tensor '{}' must be a non-empty 2D matrix", info->name));
-    }
-    if (info->shape[1] != expected_hidden_size) {
-        return Result<std::optional<ReadoutPlan>>::failure(std::format(
-            "readout tensor '{}' hidden dim ({}) does not match embed_tokens hidden dim ({})",
-            info->name, info->shape[1], expected_hidden_size));
-    }
+    const TensorInfo& info = *info_res.value;
 
-    double temperature = 0.0;
-    std::string protocol;
-    nlohmann::json manifest_json(nullptr);
-
-    const std::filesystem::path manifest_path = input_dir / "release-manifest.json";
-    const bool has_manifest = std::filesystem::exists(manifest_path, ec);
-    if (ec) {
-        return Result<std::optional<ReadoutPlan>>::failure(
-            std::format("failed to inspect '{}': {}", manifest_path.string(), ec.message()));
+    auto manifest_res = parse_readout_manifest(input_dir);
+    if (!manifest_res.ok()) {
+        return Result<std::optional<ReadoutPlan>>::failure(std::move(manifest_res.error));
     }
-
-    if (has_manifest) {
-        auto man_res = read_json_file(manifest_path);
-        if (!man_res.ok()) {
-            return Result<std::optional<ReadoutPlan>>::failure(std::move(man_res.error));
-        }
-        if (!man_res.value->is_object()) {
-            return Result<std::optional<ReadoutPlan>>::failure(
-                "release-manifest.json must be a JSON object");
-        }
-        if (const auto temp_it = man_res.value->find("temperature");
-            temp_it != man_res.value->end()) {
-            (void)parse_positive_finite_double(*temp_it, temperature);
-        }
-        protocol = extract_protocol_template(*man_res.value);
-        manifest_json = std::move(*man_res.value);
-    } else {
-        auto dec_res = read_optional_json_file(input_dir / "decision_config.json");
-        if (!dec_res.ok()) {
-            return Result<std::optional<ReadoutPlan>>::failure(std::move(dec_res.error));
-        }
-        auto jnt_res = read_optional_json_file(input_dir / "joint_config.json");
-        if (!jnt_res.ok()) {
-            return Result<std::optional<ReadoutPlan>>::failure(std::move(jnt_res.error));
-        }
-        nlohmann::json combined = nlohmann::json::object();
-        if (dec_res.value->is_object()) {
-            if (const auto t_it = dec_res.value->find("temperature");
-                t_it != dec_res.value->end()) {
-                (void)parse_positive_finite_double(*t_it, temperature);
-            }
-            protocol = extract_protocol_template(*dec_res.value);
-            combined["decision_config"] = std::move(*dec_res.value);
-        }
-        if (jnt_res.value->is_object()) {
-            if (temperature <= 0.0) {
-                if (const auto t_it = jnt_res.value->find("temperature");
-                    t_it != jnt_res.value->end()) {
-                    (void)parse_positive_finite_double(*t_it, temperature);
-                }
-            }
-            if (protocol.empty()) {
-                protocol = extract_protocol_template(*jnt_res.value);
-            }
-            combined["joint_config"] = std::move(*jnt_res.value);
-        }
-        if (!combined.empty()) {
-            manifest_json = std::move(combined);
-        }
-    }
-
-    if (!std::isfinite(temperature) || temperature <= 0.0) {
+    ReadoutManifest& manifest = *manifest_res.value;
+    if (!std::isfinite(manifest.temperature) || manifest.temperature <= 0.0) {
         return Result<std::optional<ReadoutPlan>>::failure(
             "readout.safetensors requires finite positive temperature in release-manifest.json "
             "(or fallback decision_config.json)");
     }
-    if (protocol.empty()) {
+    if (manifest.protocol.empty()) {
         return Result<std::optional<ReadoutPlan>>::failure(
             "readout.safetensors requires joint_protocol.template in release-manifest.json "
             "(or fallback joint_config.json)");
@@ -242,16 +270,16 @@ Result<std::optional<ReadoutPlan>> plan_qwen3_5_readout(const std::filesystem::p
     readout.tensor.desc.name = "readout.weight";
     readout.tensor.desc.section = "readout";
     readout.tensor.desc.codec = WarpCodec::BF16;
-    readout.tensor.desc.shape = info->shape;
+    readout.tensor.desc.shape = info.shape;
     readout.tensor.desc.data_offset = 0ULL;
-    readout.tensor.desc.data_size = info->nbytes;
-    readout.tensor.src_names.push_back(info->name);
+    readout.tensor.desc.data_size = info.nbytes;
+    readout.tensor.src_names.push_back(info.name);
     readout.tensor.layer_index = -1;
     readout.source_path = readout_path;
-    readout.source_tensor_name = info->name;
-    readout.temperature = temperature;
-    readout.protocol = std::move(protocol);
-    readout.release_manifest = std::move(manifest_json);
+    readout.source_tensor_name = info.name;
+    readout.temperature = manifest.temperature;
+    readout.protocol = std::move(manifest.protocol);
+    readout.release_manifest = std::move(manifest.release_manifest);
     return Result<std::optional<ReadoutPlan>>::success(std::move(readout));
 }
 
@@ -290,44 +318,49 @@ Result<bool> plan_qwen3_5_mlp(const SafetensorsCheckpoint& ckpt, const ConvertOp
         {{.label = "down_proj", .src_name = src_prefix + "mlp.down_proj.weight"}}, plan, layer_i32);
 }
 
-Result<bool> plan_qwen3_5_linear_layer(const SafetensorsCheckpoint& ckpt,
-                                       const ConvertOptions& options, const std::string& dst_prefix,
-                                       const std::string& src_prefix, int32_t layer_i32,
-                                       LayoutPlan& plan) {
-    constexpr std::array<std::string_view, 6> kGdnPassthroughs = {
-        "linear_attn.in_proj_a.weight", "linear_attn.in_proj_b.weight",
-        "linear_attn.conv1d.weight",    "linear_attn.A_log",
-        "linear_attn.dt_bias",          "linear_attn.norm.weight",
-    };
+struct Fp8ProjSpec {
+    std::string_view rel_name;
+    std::string_view label;
+};
 
+struct Qwen35AttnLayout {
+    std::span<const Fp8ProjSpec> pre_projs;
+    std::span<const std::string_view> mid_passthroughs;
+    Fp8ProjSpec out_proj;
+};
+
+Result<bool> append_single_fp8(const SafetensorsCheckpoint& ckpt, std::string_view dst_prefix,
+                               std::string_view src_prefix, const Fp8ProjSpec& spec,
+                               int32_t layer_i32, LayoutPlan& plan) {
+    const SliceSpec slice{
+        .label = std::string(spec.label),
+        .src_name = std::format("{}{}", src_prefix, spec.rel_name),
+    };
+    return append_dense_fp8(ckpt, std::format("{}{}", dst_prefix, spec.rel_name), {slice}, plan,
+                            layer_i32);
+}
+
+Result<bool> plan_qwen3_5_layer(const SafetensorsCheckpoint& ckpt, const ConvertOptions& options,
+                                const Qwen35AttnLayout& attn, const std::string& dst_prefix,
+                                const std::string& src_prefix, int32_t layer_i32,
+                                LayoutPlan& plan) {
     if (auto r = append_dense_passthrough(ckpt, dst_prefix + "input_layernorm.weight",
                                           src_prefix + "input_layernorm.weight", plan, layer_i32);
         !r.ok()) {
         return r;
     }
-    if (auto r = append_dense_fp8(
-            ckpt, dst_prefix + "linear_attn.in_proj_qkv.weight",
-            {{.label = "in_proj_qkv", .src_name = src_prefix + "linear_attn.in_proj_qkv.weight"}},
-            plan, layer_i32);
+    for (const Fp8ProjSpec& spec : attn.pre_projs) {
+        if (auto r = append_single_fp8(ckpt, dst_prefix, src_prefix, spec, layer_i32, plan);
+            !r.ok()) {
+            return r;
+        }
+    }
+    if (auto r = append_dense_passthroughs(ckpt, dst_prefix, src_prefix, attn.mid_passthroughs,
+                                           plan, layer_i32);
         !r.ok()) {
         return r;
     }
-    if (auto r = append_dense_fp8(
-            ckpt, dst_prefix + "linear_attn.in_proj_z.weight",
-            {{.label = "in_proj_z", .src_name = src_prefix + "linear_attn.in_proj_z.weight"}}, plan,
-            layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_dense_passthroughs(ckpt, dst_prefix, src_prefix, kGdnPassthroughs, plan,
-                                           layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_dense_fp8(
-            ckpt, dst_prefix + "linear_attn.out_proj.weight",
-            {{.label = "out_proj", .src_name = src_prefix + "linear_attn.out_proj.weight"}}, plan,
-            layer_i32);
+    if (auto r = append_single_fp8(ckpt, dst_prefix, src_prefix, attn.out_proj, layer_i32, plan);
         !r.ok()) {
         return r;
     }
@@ -340,61 +373,39 @@ Result<bool> plan_qwen3_5_linear_layer(const SafetensorsCheckpoint& ckpt,
     return plan_qwen3_5_mlp(ckpt, options, dst_prefix, src_prefix, layer_i32, plan);
 }
 
-Result<bool> plan_qwen3_5_full_attn_layer(const SafetensorsCheckpoint& ckpt,
-                                          const ConvertOptions& options,
-                                          const std::string& dst_prefix,
-                                          const std::string& src_prefix, int32_t layer_i32,
-                                          LayoutPlan& plan) {
-    constexpr std::array<std::string_view, 2> kQkNorms = {
-        "self_attn.q_norm.weight",
-        "self_attn.k_norm.weight",
-    };
+constexpr auto kGdnPreProjs = std::to_array<Fp8ProjSpec>({
+    {.rel_name = "linear_attn.in_proj_qkv.weight", .label = "in_proj_qkv"},
+    {.rel_name = "linear_attn.in_proj_z.weight", .label = "in_proj_z"},
+});
 
-    if (auto r = append_dense_passthrough(ckpt, dst_prefix + "input_layernorm.weight",
-                                          src_prefix + "input_layernorm.weight", plan, layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_dense_fp8(
-            ckpt, dst_prefix + "self_attn.q_proj.weight",
-            {{.label = "q_proj", .src_name = src_prefix + "self_attn.q_proj.weight"}}, plan,
-            layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_dense_fp8(
-            ckpt, dst_prefix + "self_attn.k_proj.weight",
-            {{.label = "k_proj", .src_name = src_prefix + "self_attn.k_proj.weight"}}, plan,
-            layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_dense_fp8(
-            ckpt, dst_prefix + "self_attn.v_proj.weight",
-            {{.label = "v_proj", .src_name = src_prefix + "self_attn.v_proj.weight"}}, plan,
-            layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_dense_passthroughs(ckpt, dst_prefix, src_prefix, kQkNorms, plan, layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_dense_fp8(
-            ckpt, dst_prefix + "self_attn.o_proj.weight",
-            {{.label = "o_proj", .src_name = src_prefix + "self_attn.o_proj.weight"}}, plan,
-            layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_dense_passthrough(ckpt, dst_prefix + "post_attention_layernorm.weight",
-                                          src_prefix + "post_attention_layernorm.weight", plan,
-                                          layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    return plan_qwen3_5_mlp(ckpt, options, dst_prefix, src_prefix, layer_i32, plan);
-}
+constexpr std::array<std::string_view, 6> kGdnPassthroughs{
+    "linear_attn.in_proj_a.weight", "linear_attn.in_proj_b.weight",
+    "linear_attn.conv1d.weight",    "linear_attn.A_log",
+    "linear_attn.dt_bias",          "linear_attn.norm.weight",
+};
+
+constexpr Qwen35AttnLayout kLinearAttnLayout{
+    .pre_projs = kGdnPreProjs,
+    .mid_passthroughs = kGdnPassthroughs,
+    .out_proj = {.rel_name = "linear_attn.out_proj.weight", .label = "out_proj"},
+};
+
+constexpr auto kFullAttnPreProjs = std::to_array<Fp8ProjSpec>({
+    {.rel_name = "self_attn.q_proj.weight", .label = "q_proj"},
+    {.rel_name = "self_attn.k_proj.weight", .label = "k_proj"},
+    {.rel_name = "self_attn.v_proj.weight", .label = "v_proj"},
+});
+
+constexpr std::array<std::string_view, 2> kFullAttnQkNorms{
+    "self_attn.q_norm.weight",
+    "self_attn.k_norm.weight",
+};
+
+constexpr Qwen35AttnLayout kFullAttnLayout{
+    .pre_projs = kFullAttnPreProjs,
+    .mid_passthroughs = kFullAttnQkNorms,
+    .out_proj = {.rel_name = "self_attn.o_proj.weight", .label = "o_proj"},
+};
 
 } // namespace
 
@@ -457,12 +468,11 @@ Result<LayoutPlan> plan_qwen3_5(const ConvertOptions& options, const Safetensors
         const auto layer_i32 = static_cast<int32_t>(i);
         const std::string dst_prefix = std::format("model.language_model.layers.{}.", i);
         const std::string src_prefix = std::format("{}layers.{}.", src_root, i);
-        Result<bool> r =
-            (cfg.layer_types[i] == "linear_attention")
-                ? plan_qwen3_5_linear_layer(ckpt, options, dst_prefix, src_prefix, layer_i32, plan)
-                : plan_qwen3_5_full_attn_layer(ckpt, options, dst_prefix, src_prefix, layer_i32,
-                                               plan);
-        if (!r.ok()) {
+        const Qwen35AttnLayout& attn =
+            (cfg.layer_types[i] == "linear_attention") ? kLinearAttnLayout : kFullAttnLayout;
+        if (auto r =
+                plan_qwen3_5_layer(ckpt, options, attn, dst_prefix, src_prefix, layer_i32, plan);
+            !r.ok()) {
             return Result<LayoutPlan>::failure(std::move(r.error));
         }
     }

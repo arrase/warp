@@ -1,18 +1,15 @@
 #include "warp/checked_math.hpp"
 #include "warp/kernels/int4_gemm.hpp"
+#include "window_split_k.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 
 namespace warp::kernels {
 namespace {
 
 inline constexpr int64_t kGroupsPerStep = 8LL; // CH = 256 = 8 * G32
-inline constexpr int64_t kMinSplitKSteps = 8LL;
-inline constexpr int64_t kMaxSplitK = 6LL;
 
 [[nodiscard]] bool valid_int4_dims(int64_t m, int64_t n, int64_t k) noexcept {
     return m > 0LL && n > 0LL && k > 0LL && (n % kInt4GemmRowAlign) == 0LL &&
@@ -59,35 +56,7 @@ int choose_w4a16_split_k(int64_t n, int64_t k, int sm_count) noexcept {
     const int64_t tiles = n / kInt4GemmRowAlign;
     const int64_t k_groups = k / kInt4GemmKAlign;
     const int64_t total_steps = (k_groups + kGroupsPerStep - 1LL) / kGroupsPerStep;
-    const auto sm = static_cast<int64_t>(sm_count);
-    if (tiles >= sm || total_steps < kMinSplitKSteps) {
-        return 1;
-    }
-
-    const int64_t target_ctas = sm * 2LL;
-    const int64_t ks_max = std::min<int64_t>(kMaxSplitK, std::max<int64_t>(1LL, total_steps / 4LL));
-    double best_cost = std::numeric_limits<double>::infinity();
-    int best_ks = 1;
-
-    for (int64_t ks = 1LL; ks <= ks_max; ++ks) {
-        const int64_t steps_per_slice = (total_steps + ks - 1LL) / ks;
-        if (const int64_t effective_ks = (total_steps + steps_per_slice - 1LL) / steps_per_slice;
-            effective_ks != ks) {
-            continue;
-        }
-        const int64_t items = tiles * ks;
-        const int64_t waves = (items + target_ctas - 1LL) / target_ctas;
-        const int64_t max_per_sm = (items + sm - 1LL) / sm;
-        const double overhead = (ks > 1LL) ? (2.5 + (0.5 * static_cast<double>(ks))) : 0.0;
-        const double wave_factor =
-            std::max(static_cast<double>(waves) * 2.0, static_cast<double>(max_per_sm));
-        const double cost = wave_factor * (static_cast<double>(steps_per_slice) + overhead);
-        if (cost < (best_cost - 1.0e-9)) {
-            best_cost = cost;
-            best_ks = static_cast<int>(ks);
-        }
-    }
-    return best_ks;
+    return detail::choose_window_split_k(tiles, total_steps, sm_count);
 }
 
 W4A8ScratchLayout w4a8_scratch_layout(int64_t m, int64_t k) noexcept {
@@ -124,21 +93,7 @@ size_t w4a16_decode_scratch_bytes(int64_t m, int64_t n, int64_t k, int sm_count)
         return 0U;
     }
     const int ks = choose_w4a16_split_k(n, k, sm_count);
-    if (ks <= 1) {
-        return 0U;
-    }
-
-    size_t mn = 0U;
-    size_t ksmn = 0U;
-    size_t raw_bytes = 0U;
-    size_t aligned_bytes = 0U;
-    if (!warp::checked_mul(static_cast<size_t>(m), static_cast<size_t>(n), mn) ||
-        !warp::checked_mul(static_cast<size_t>(ks), mn, ksmn) ||
-        !warp::checked_mul(ksmn, sizeof(float), raw_bytes) ||
-        !warp::checked_align_up_pow2(raw_bytes, kInt4ScratchAlignBytes, aligned_bytes)) {
-        return 0U;
-    }
-    return aligned_bytes;
+    return detail::split_k_partial_scratch_bytes(ks, m, n, kInt4ScratchAlignBytes);
 }
 
 size_t int4_gemm_scratch_bytes(const Int4GemmCalibration& cal, int64_t m, int64_t n,

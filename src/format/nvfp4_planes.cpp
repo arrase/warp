@@ -1,5 +1,6 @@
 #include "warp/warp_format.hpp"
 
+#include "dequant_validate.hpp"
 #include "format_internal.hpp"
 
 #include <algorithm>
@@ -149,24 +150,19 @@ Result<std::vector<float>> dequantize_nvfp4_planes_rows(std::span<const uint8_t>
         return Result<std::vector<float>>::failure(
             "NVFP4_PLANES dequantize requires positive N and K % 16 == 0");
     }
-    if (row_start > n || row_count > n - row_start) {
-        return Result<std::vector<float>>::failure("NVFP4_PLANES dequantize row slice out of "
-                                                   "bounds");
-    }
-
-    const uint64_t expected_codes = warp_nvfp4_codes_bytes(n, k);
-    const uint64_t expected_scales = warp_nvfp4_scale_bytes(n, k);
-    uint64_t out_elems = 0ULL;
-    if (expected_codes == 0ULL || expected_scales == 0ULL ||
-        !checked_mul_u64(row_count, k, out_elems) ||
-        out_elems > std::numeric_limits<size_t>::max()) {
-        return Result<std::vector<float>>::failure("dimension overflow in NVFP4_PLANES dequantize");
-    }
-    if (codes.size() != expected_codes) {
-        return Result<std::vector<float>>::failure("codes size mismatch for NVFP4_PLANES");
-    }
-    if (scales.size() != expected_scales) {
-        return Result<std::vector<float>>::failure("scales size mismatch for NVFP4_PLANES");
+    auto out_elems_res = detail::validate_quant_dequant_slice({
+        .codec_name = "NVFP4_PLANES",
+        .n = n,
+        .k = k,
+        .row_start = row_start,
+        .row_count = row_count,
+        .codes_size = codes.size(),
+        .scales_size = scales.size(),
+        .expected_codes = warp_nvfp4_codes_bytes(n, k),
+        .expected_scales = warp_nvfp4_scale_bytes(n, k),
+    });
+    if (!out_elems_res.ok()) {
+        return Result<std::vector<float>>::failure(std::move(out_elems_res.error));
     }
 
     const uint64_t half_k = k / 2ULL;
@@ -174,7 +170,7 @@ Result<std::vector<float>> dequantize_nvfp4_planes_rows(std::span<const uint8_t>
     constexpr uint64_t kBytesPerGroup = kWarpNvfp4GroupSize / 2ULL;
     const auto g_scale = static_cast<double>(global_scale);
 
-    std::vector<float> out(static_cast<size_t>(out_elems));
+    std::vector<float> out(*out_elems_res.value);
     for (uint64_t r = 0; r < row_count; ++r) {
         const uint64_t row = row_start + r;
         const uint8_t* const codes_row = codes.data() + static_cast<size_t>(row * half_k);
@@ -192,9 +188,9 @@ Result<std::vector<float>> dequantize_nvfp4_planes_rows(std::span<const uint8_t>
             float* const dst_grp = dst_row + static_cast<size_t>(kg * kWarpNvfp4GroupSize);
 
             for (uint64_t b = 0; b < kBytesPerGroup; ++b) {
-                const uint8_t packed = codes_grp[b];
-                const uint8_t lo = packed & 0x0FU;
-                const uint8_t hi = packed >> 4U;
+                const std::byte packed{codes_grp[b]};
+                const auto lo = std::to_integer<size_t>(packed & std::byte{0x0F});
+                const auto hi = std::to_integer<size_t>(packed >> 4U);
                 dst_grp[2U * b] =
                     static_cast<float>(static_cast<double>(kE2m1DecodeTable[lo]) * eff_scale);
                 dst_grp[(2U * b) + 1U] =

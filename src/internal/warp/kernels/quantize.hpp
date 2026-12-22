@@ -74,8 +74,7 @@ inline constexpr size_t kActAmaxScratchBytes = 1024U; // 256 float CTA partial a
     }
     const auto u_rows = static_cast<uint64_t>(rows);
     const uint64_t row_bytes = static_cast<uint64_t>(k_dim) / 2ULL;
-    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
-    if (u_rows > (kMaxU64 / row_bytes)) {
+    if (u_rows > (std::numeric_limits<uint64_t>::max() / row_bytes)) {
         return 0U;
     }
     return static_cast<size_t>(u_rows * row_bytes);

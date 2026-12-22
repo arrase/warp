@@ -144,10 +144,15 @@ void advise_dontneed_planned_sources(const SafetensorsCheckpoint& ckpt,
                                               const SafetensorsCheckpoint& ckpt,
                                               CommonMetaInputs& meta_inputs);
 
+struct StreamMetaSections {
+    std::string_view meta_text;
+    std::span<const std::byte> tokenizer_bytes;
+    std::string_view tensor_index_text;
+};
+
 [[nodiscard]] Result<WarpWriteSummary>
 stream_warp_sections(const ConvertOptions& options, WarpArchId arch_id,
-                     const SafetensorsCheckpoint& ckpt, std::string_view meta_text,
-                     std::span<const std::byte> tokenizer_bytes, std::string_view tensor_index_text,
+                     const SafetensorsCheckpoint& ckpt, const StreamMetaSections& meta_sections,
                      const LayoutPlan& layout, const ConvertQuantBackend* quant_backend);
 
 } // namespace warp::detail

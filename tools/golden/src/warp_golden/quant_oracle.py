@@ -263,7 +263,7 @@ def quantize_act_fp8(x_bf16: np.ndarray) -> tuple[np.ndarray, float]:
     amax_f32 = np.float32(np.max(np.abs(x32)))
     scale_f32 = (
         np.float32(1.0)
-        if float(amax_f32) == 0.0
+        if amax_f32 <= np.float32(0.0)
         else np.float32(np.divide(amax_f32, np.float32(E4M3_MAX_FINITE), dtype=np.float32))
     )
     scaled_f32 = np.divide(x32, scale_f32, dtype=np.float32)
@@ -289,7 +289,7 @@ def quantize_act_nvfp4_g16(
     amax_f32 = np.float32(np.max(np.abs(x32)))
     if fixed_global_scale > 0.0:
         global_scale_f32 = np.float32(fixed_global_scale)
-    elif float(amax_f32) == 0.0:
+    elif amax_f32 <= np.float32(0.0):
         global_scale_f32 = np.float32(1.0)
     else:
         global_scale_f32 = np.float32(
