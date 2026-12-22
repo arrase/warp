@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -20,11 +22,15 @@ from warp_bench.bench_diff import is_schema_v1, load_json
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
+BENCH_SERVE_SCRIPT = Path(__file__).resolve().with_name("bench_serve.py")
 GEMM_REF_FILENAME = "l1_gemm_ref.json"
 MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn")
 DEFAULT_L2_MODEL_ID = "gemma4:12b-it-qat"
 L2_MODEL_BASELINES: dict[str, str] = {
-    "gemma4:12b-it-qat": "l2_gemma4_12b.json",
+    DEFAULT_L2_MODEL_ID: "l2_gemma4_12b.json",
+}
+L3_MODEL_BASELINES: dict[str, str] = {
+    DEFAULT_L2_MODEL_ID: "l3_gemma4_12b.json",
 }
 
 WARP_MAGIC = b"WARPFILE"
@@ -45,10 +51,45 @@ class ProbeEnvironment:
 
 
 @dataclass(frozen=True)
+class L3SuiteOptions:
+    warp_bin: Path | None = None
+    url: str | None = None
+    port: int = 18080
+    skip_l3: bool = False
+
+    @property
+    def enabled(self) -> bool:
+        return not self.skip_l3 and (self.warp_bin is not None or self.url is not None)
+
+
+@dataclass(frozen=True)
 class _SuiteContext:
     build_dir: Path
     baselines_dir: Path
     tmp_dir: Path
+
+
+@dataclass(frozen=True)
+class _SuiteRunSetup:
+    env: ProbeEnvironment
+    ctx: _SuiteContext
+    reference_path: Path
+    l3_options: L3SuiteOptions
+
+
+@contextlib.contextmanager
+def _open_suite_run(
+    build_dir: Path,
+    benchmarks_dir: Path,
+    l3_options: L3SuiteOptions | None,
+) -> Iterator[_SuiteRunSetup]:
+    env = probe_environment(build_dir)
+    baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
+    reference_path = benchmarks_dir / "reference" / env.gpu_slug / GEMM_REF_FILENAME
+    resolved_l3 = l3_options or L3SuiteOptions()
+    with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
+        ctx = _SuiteContext(build_dir=build_dir, baselines_dir=baselines_dir, tmp_dir=Path(tmp_name))
+        yield _SuiteRunSetup(env=env, ctx=ctx, reference_path=reference_path, l3_options=resolved_l3)
 
 
 def _find_meta_section_range(table_bytes: bytes) -> tuple[int, int] | None:
@@ -162,6 +203,13 @@ def l2_baseline_filename(model_id: str) -> str:
     raise ValueError(f"unsupported L2 --model-id {model_id!r} (expected one of: {supported})")
 
 
+def l3_baseline_filename(model_id: str) -> str:
+    if model_id in L3_MODEL_BASELINES:
+        return L3_MODEL_BASELINES[model_id]
+    supported = ", ".join(sorted(L3_MODEL_BASELINES))
+    raise ValueError(f"unsupported L3 --model-id {model_id!r} (expected one of: {supported})")
+
+
 def _validate_cli_token(value: str, name: str) -> str:
     if not _CLI_TOKEN_RE.fullmatch(value):
         raise ValueError(f"invalid {name} {value!r}: expected [A-Za-z0-9][A-Za-z0-9_.:-]*")
@@ -226,6 +274,55 @@ def run_warp_bench(  # noqa: PLR0913
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
         raise RuntimeError(f"warp-bench ({label}) failed: {detail}")
+    return load_json(Path(resolved_output))
+
+
+def run_bench_serve(  # noqa: PLR0913
+    build_dir: Path,
+    output_path: Path,
+    *,
+    warp_file: Path | None,
+    model_id: str,
+    l3_options: L3SuiteOptions,
+    l2_baseline_path: Path | None = None,
+) -> dict[str, Any]:
+    safe_model_id = _validate_cli_token(model_id, "model_id")
+    resolved_output = _resolve_cli_path(output_path, "output_path")
+    cmd = [
+        sys.executable,
+        str(BENCH_SERVE_SCRIPT),
+        "--build",
+        str(build_dir.resolve()),
+        "--model",
+        safe_model_id,
+        "--output",
+        resolved_output,
+    ]
+    if l3_options.url is not None:
+        cmd.extend(["--url", l3_options.url])
+        if warp_file is not None:
+            cmd.extend(["--model-path", _resolve_cli_path(warp_file, "warp_file")])
+    else:
+        if l3_options.warp_bin is None or warp_file is None:
+            raise ValueError("L3 benchmark requires either --l3-url or both --warp-bin and --warp-file")
+        cmd.extend(
+            [
+                "--warp-bin",
+                _resolve_cli_path(l3_options.warp_bin, "warp_bin"),
+                "--model-path",
+                _resolve_cli_path(warp_file, "warp_file"),
+                "--port",
+                str(l3_options.port),
+            ]
+        )
+    if l2_baseline_path is not None and l2_baseline_path.is_file():
+        cmd.extend(["--l2-baseline", _resolve_cli_path(l2_baseline_path, "l2_baseline_path")])
+
+    # Invoking bench_serve.py with the active Python interpreter and explicit argument list.
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"bench-serve (l3:{safe_model_id}) failed: {detail}")
     return load_json(Path(resolved_output))
 
 
@@ -325,35 +422,65 @@ def _check_l2_baseline(ctx: _SuiteContext, warp_file: Path, model_id: str) -> bo
     return run_bench_diff(baseline_path, current_path)
 
 
-def run_check(
+def _check_l3_baseline(
+    ctx: _SuiteContext,
+    warp_file: Path | None,
+    model_id: str,
+    l3_options: L3SuiteOptions,
+) -> bool:
+    filename = l3_baseline_filename(model_id)
+    baseline_path = ctx.baselines_dir / filename
+    if not baseline_path.is_file():
+        print(
+            f"[bench_suite] SKIP {baseline_path.stem}: missing baseline {baseline_path}; "
+            f"run '{_format_update_hint(warp_file)}' with --warp-bin or --l3-url to create it"
+        )
+        return True
+
+    l2_path = ctx.baselines_dir / l2_baseline_filename(model_id) if model_id in L2_MODEL_BASELINES else None
+    current_path = ctx.tmp_dir / filename
+    print(f"[bench_suite] RUN {baseline_path.stem}")
+    run_bench_serve(
+        ctx.build_dir,
+        current_path,
+        warp_file=warp_file,
+        model_id=model_id,
+        l3_options=l3_options,
+        l2_baseline_path=l2_path,
+    )
+    return run_bench_diff(baseline_path, current_path)
+
+
+def run_check(  # noqa: PLR0913
     build_dir: Path,
     benchmarks_dir: Path,
     warp_file: Path | None,
     model_id: str | None = None,
     *,
     skip_l2: bool = False,
+    l3_options: L3SuiteOptions | None = None,
 ) -> int:
-    env = probe_environment(build_dir)
-    baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
-    reference_path = benchmarks_dir / "reference" / env.gpu_slug / GEMM_REF_FILENAME
-
-    with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
-        ctx = _SuiteContext(build_dir=build_dir, baselines_dir=baselines_dir, tmp_dir=Path(tmp_name))
+    with _open_suite_run(build_dir, benchmarks_dir, l3_options) as run:
         all_passed = True
         for suite in MODEL_INDEPENDENT_SUITES:
-            suite_ok = _check_baseline_suite(ctx, suite, None)
+            suite_ok = _check_baseline_suite(run.ctx, suite, None)
             all_passed = all_passed and suite_ok
 
         if warp_file is not None:
-            io_ok = _check_baseline_suite(ctx, "io", warp_file)
+            io_ok = _check_baseline_suite(run.ctx, "io", warp_file)
             all_passed = all_passed and io_ok
-            active_ref = _check_reference_suite(build_dir, reference_path, ctx.tmp_dir, env, warp_file)
-            int4_ok = _check_baseline_suite(ctx, "gemm_int4", warp_file, active_ref)
+            active_ref = _check_reference_suite(build_dir, run.reference_path, run.ctx.tmp_dir, run.env, warp_file)
+            int4_ok = _check_baseline_suite(run.ctx, "gemm_int4", warp_file, active_ref)
             all_passed = all_passed and int4_ok
             if not skip_l2:
                 resolved_model_id = model_id or DEFAULT_L2_MODEL_ID
-                l2_ok = _check_l2_baseline(ctx, warp_file, resolved_model_id)
+                l2_ok = _check_l2_baseline(run.ctx, warp_file, resolved_model_id)
                 all_passed = all_passed and l2_ok
+
+        if run.l3_options.enabled:
+            resolved_model_id = model_id or DEFAULT_L2_MODEL_ID
+            l3_ok = _check_l3_baseline(run.ctx, warp_file, resolved_model_id, run.l3_options)
+            all_passed = all_passed and l3_ok
 
     return 0 if all_passed else 1
 
@@ -398,6 +525,32 @@ def _run_l2_for_update(
     label = target_path.stem
     print(f"[bench_suite] RUN {label}")
     doc = run_warp_bench(ctx.build_dir, "engine", tmp_out, warp_file, level="l2", model_id=model_id)
+    if (reason := _validate_update_doc(label, doc)) is not None:
+        print(f"error: refusing to update benchmarks because {reason}", file=sys.stderr)
+        return None
+    return tmp_out
+
+
+def _run_l3_for_update(  # noqa: PLR0913
+    ctx: _SuiteContext,
+    *,
+    warp_file: Path | None,
+    model_id: str,
+    l3_options: L3SuiteOptions,
+    target_path: Path,
+    l2_baseline_path: Path | None,
+) -> Path | None:
+    tmp_out = ctx.tmp_dir / target_path.name
+    label = target_path.stem
+    print(f"[bench_suite] RUN {label}")
+    doc = run_bench_serve(
+        ctx.build_dir,
+        tmp_out,
+        warp_file=warp_file,
+        model_id=model_id,
+        l3_options=l3_options,
+        l2_baseline_path=l2_baseline_path,
+    )
     if (reason := _validate_update_doc(label, doc)) is not None:
         print(f"error: refusing to update benchmarks because {reason}", file=sys.stderr)
         return None
@@ -466,34 +619,63 @@ def _stage_model_dependent_updates(  # noqa: PLR0913
     return staged
 
 
-def run_update(
+def _stage_independent_updates(ctx: _SuiteContext) -> list[tuple[Path, Path]] | None:
+    staged: list[tuple[Path, Path]] = []
+    for suite in MODEL_INDEPENDENT_SUITES:
+        dst = ctx.baselines_dir / f"l1_{suite}.json"
+        tmp_out = _run_for_update(ctx, suite, dst, None)
+        if tmp_out is None:
+            return None
+        staged.append((tmp_out, dst))
+    return staged
+
+
+def _find_staged_l2_path(staged: list[tuple[Path, Path]]) -> Path | None:
+    return next((src for src, dst in staged if dst.name.startswith("l2_")), None)
+
+
+def _stage_l3_update(
+    run: _SuiteRunSetup,
+    warp_file: Path | None,
+    model_id: str | None,
+    staged_l2_path: Path | None,
+) -> tuple[Path, Path] | None:
+    resolved_model_id = model_id or DEFAULT_L2_MODEL_ID
+    l3_dst = run.ctx.baselines_dir / l3_baseline_filename(resolved_model_id)
+    active_l2 = staged_l2_path or (run.ctx.baselines_dir / l2_baseline_filename(resolved_model_id))
+    l3_tmp = _run_l3_for_update(
+        run.ctx,
+        warp_file=warp_file,
+        model_id=resolved_model_id,
+        l3_options=run.l3_options,
+        target_path=l3_dst,
+        l2_baseline_path=active_l2,
+    )
+    if l3_tmp is None:
+        return None
+    return l3_tmp, l3_dst
+
+
+def run_update(  # noqa: PLR0913
     build_dir: Path,
     benchmarks_dir: Path,
     warp_file: Path | None,
     model_id: str | None = None,
     *,
     skip_l2: bool = False,
+    l3_options: L3SuiteOptions | None = None,
 ) -> int:
-    env = probe_environment(build_dir)
-    baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
-    reference_path = benchmarks_dir / "reference" / env.gpu_slug / GEMM_REF_FILENAME
+    with _open_suite_run(build_dir, benchmarks_dir, l3_options) as run:
+        staged = _stage_independent_updates(run.ctx)
+        if staged is None:
+            return 1
 
-    with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
-        ctx = _SuiteContext(build_dir=build_dir, baselines_dir=baselines_dir, tmp_dir=Path(tmp_name))
-        staged: list[tuple[Path, Path]] = []
-
-        for suite in MODEL_INDEPENDENT_SUITES:
-            dst = baselines_dir / f"l1_{suite}.json"
-            tmp_out = _run_for_update(ctx, suite, dst, None)
-            if tmp_out is None:
-                return 1
-            staged.append((tmp_out, dst))
-
+        staged_l2_path: Path | None = None
         if warp_file is not None:
             model_staged = _stage_model_dependent_updates(
-                ctx,
-                env,
-                reference_path,
+                run.ctx,
+                run.env,
+                run.reference_path,
                 warp_file,
                 model_id,
                 skip_l2=skip_l2,
@@ -501,6 +683,13 @@ def run_update(
             if model_staged is None:
                 return 1
             staged.extend(model_staged)
+            staged_l2_path = _find_staged_l2_path(model_staged)
+
+        if run.l3_options.enabled:
+            l3_staged = _stage_l3_update(run, warp_file, model_id, staged_l2_path)
+            if l3_staged is None:
+                return 1
+            staged.append(l3_staged)
 
         for src, dst in staged:
             _atomic_write_file(src, dst)
@@ -510,7 +699,7 @@ def run_update(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run Warp L1/L2 benchmark suites with automatic reference caching.")
+    parser = argparse.ArgumentParser(description="Run Warp L1/L2/L3 benchmark suites with automatic reference caching.")
     subparsers = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (
         ("check", "Run code-dependent suites against baselines and check/smoke-run stale reference."),
@@ -521,18 +710,41 @@ def build_parser() -> argparse.ArgumentParser:
             "--warp-file",
             type=Path,
             default=None,
-            help="Path to .warp model file (enables l1_io, l1_gemm_ref, l1_gemm_int4, and L2 suites).",
+            help="Path to .warp model file (enables l1_io, l1_gemm_ref, l1_gemm_int4, L2, and L3 suites).",
         )
         sub.add_argument(
             "--model-id",
             type=str,
             default=None,
-            help=f"Model ID for L2 engine benchmark (default: {DEFAULT_L2_MODEL_ID} when --warp-file is provided).",
+            help=f"Model ID for L2/L3 engine benchmarks (default: {DEFAULT_L2_MODEL_ID}).",
         )
         sub.add_argument(
             "--skip-l2",
             action="store_true",
             help="Skip L2 engine benchmark even when --warp-file is provided.",
+        )
+        sub.add_argument(
+            "--warp-bin",
+            type=Path,
+            default=None,
+            help="Path to warp server binary (enables auto-launched L3 serving benchmark).",
+        )
+        sub.add_argument(
+            "--l3-url",
+            type=str,
+            default=None,
+            help="Base URL of an already-running warp server for L3 benchmark.",
+        )
+        sub.add_argument(
+            "--l3-port",
+            type=int,
+            default=18080,
+            help="Port to bind when auto-launching --warp-bin for L3 (default: 18080).",
+        )
+        sub.add_argument(
+            "--skip-l3",
+            action="store_true",
+            help="Skip L3 serving benchmark even when --warp-bin or --l3-url is provided.",
         )
         sub.add_argument(
             "--build",
@@ -551,10 +763,30 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    l3_options = L3SuiteOptions(
+        warp_bin=args.warp_bin,
+        url=args.l3_url,
+        port=args.l3_port,
+        skip_l3=args.skip_l3,
+    )
     try:
         if args.command == "check":
-            return run_check(args.build, args.benchmarks_dir, args.warp_file, args.model_id, skip_l2=args.skip_l2)
-        return run_update(args.build, args.benchmarks_dir, args.warp_file, args.model_id, skip_l2=args.skip_l2)
+            return run_check(
+                args.build,
+                args.benchmarks_dir,
+                args.warp_file,
+                args.model_id,
+                skip_l2=args.skip_l2,
+                l3_options=l3_options,
+            )
+        return run_update(
+            args.build,
+            args.benchmarks_dir,
+            args.warp_file,
+            args.model_id,
+            skip_l2=args.skip_l2,
+            l3_options=l3_options,
+        )
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

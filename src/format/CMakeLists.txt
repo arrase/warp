@@ -3,6 +3,7 @@ add_library(warp_format STATIC
   safetensors.cpp
   warp_header.cpp
   warp_file.cpp
+  warp_format_c.cpp
   warp_writer.cpp
   warp_index.cpp
   int4_sym_g32.cpp

@@ -224,7 +224,8 @@ class WarpEngine {
   private:
     static constexpr uint32_t kDefaultMaxQueueDepth = 256U;
 
-    [[nodiscard]] static SubmitItem build_submit_item(const warp_request_t& req);
+    [[nodiscard]] static SubmitItem build_submit_item(const warp_request_t& req,
+                                                      bool staged_zero_copy);
     [[nodiscard]] static warp_status_t validate_submit_against_snapshot(const warp_request_t& req,
                                                                         const ModelSnapshot& snap,
                                                                         SubmitItem& item) noexcept;

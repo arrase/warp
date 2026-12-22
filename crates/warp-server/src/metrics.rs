@@ -1,0 +1,322 @@
+use std::fmt::Write;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
+use warp_ffi::sys;
+
+use crate::state::ModelQueryEntry;
+
+pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+pub struct ServerMetrics {
+    recorder: PrometheusRecorder,
+    handle: PrometheusHandle,
+    active_requests: AtomicI64,
+}
+
+impl Default for ServerMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ServerMetrics {
+    #[must_use]
+    pub fn new() -> Self {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        Self {
+            recorder,
+            handle,
+            active_requests: AtomicI64::new(0),
+        }
+    }
+
+    pub fn record_request(&self, route: &'static str, status: u16) {
+        let status_label = status.to_string();
+        metrics::with_local_recorder(&self.recorder, || {
+            metrics::counter!(
+                "warp_http_requests_total",
+                "route" => route,
+                "status" => status_label,
+            )
+            .increment(1);
+        });
+    }
+
+    pub fn inc_active_requests(&self) {
+        self.active_requests.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn dec_active_requests(&self) {
+        self.active_requests.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    pub fn record_ttft(&self, seconds: f64) {
+        if seconds.is_finite() && seconds >= 0.0 {
+            metrics::with_local_recorder(&self.recorder, || {
+                metrics::histogram!("warp_ttft_seconds").record(seconds);
+            });
+        }
+    }
+
+    pub fn record_e2e(&self, seconds: f64) {
+        if seconds.is_finite() && seconds >= 0.0 {
+            metrics::with_local_recorder(&self.recorder, || {
+                metrics::histogram!("warp_e2e_seconds").record(seconds);
+            });
+        }
+    }
+
+    pub fn record_tpot(&self, seconds: f64) {
+        if seconds.is_finite() && seconds >= 0.0 {
+            metrics::with_local_recorder(&self.recorder, || {
+                metrics::histogram!("warp_tpot_seconds").record(seconds);
+            });
+        }
+    }
+
+    #[must_use]
+    pub fn render(
+        &self,
+        engine: &sys::warp_engine_metrics_t,
+        models: &[ModelQueryEntry],
+    ) -> String {
+        let mut out = self.handle.render();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+
+        let active = self.active_requests.load(Ordering::Acquire).max(0);
+        let _ = writeln!(
+            out,
+            "# HELP warp_http_active_requests Number of active in-flight HTTP inference requests"
+        );
+        let _ = writeln!(out, "# TYPE warp_http_active_requests gauge");
+        let _ = writeln!(out, "warp_http_active_requests {active}");
+
+        append_engine_metrics(&mut out, engine);
+        append_model_metrics(&mut out, models);
+        out
+    }
+}
+
+fn write_metric_u64(out: &mut String, name: &str, metric_type: &str, value: u64) {
+    let _ = writeln!(out, "# TYPE {name} {metric_type}");
+    let _ = writeln!(out, "{name} {value}");
+}
+
+fn append_engine_metrics(out: &mut String, m: &sys::warp_engine_metrics_t) {
+    write_metric_u64(out, "warp_engine_decode_steps", "counter", m.decode_steps);
+    write_metric_u64(
+        out,
+        "warp_engine_graph_launches",
+        "counter",
+        m.graph_launches,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_eager_decode_launches",
+        "counter",
+        m.eager_decode_launches,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_captured_graph_count",
+        "gauge",
+        m.captured_graph_count,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_prefix_cache_hits",
+        "counter",
+        m.prefix_cache_hits,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_prefix_cache_hit_tokens",
+        "counter",
+        m.prefix_cache_hit_tokens,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_prefix_cache_misses",
+        "counter",
+        m.prefix_cache_misses,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_kv_swa_live_blocks",
+        "gauge",
+        m.kv_swa_live_blocks,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_kv_global_live_blocks",
+        "gauge",
+        m.kv_global_live_blocks,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_vram_weights_bytes",
+        "gauge",
+        m.vram_weights_bytes,
+    );
+    write_metric_u64(out, "warp_engine_vram_kv_bytes", "gauge", m.vram_kv_bytes);
+    write_metric_u64(
+        out,
+        "warp_engine_pinned_ram_current_bytes",
+        "gauge",
+        m.pinned_ram_current_bytes,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_pinned_ram_peak_bytes",
+        "gauge",
+        m.pinned_ram_peak_bytes,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_staging_leases_live",
+        "gauge",
+        m.staging_leases_live,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_output_slabs_live",
+        "gauge",
+        m.output_slabs_live,
+    );
+    write_metric_u64(out, "warp_engine_spsc_occupancy", "gauge", m.spsc_occupancy);
+    write_metric_u64(
+        out,
+        "warp_engine_spsc_backpressure_stalls",
+        "counter",
+        m.spsc_backpressure_stalls,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_eventfd_writes_total",
+        "counter",
+        m.eventfd_writes_total,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_llg_validate_count",
+        "counter",
+        m.llg_validate_count,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_llg_validate_p50_ns",
+        "gauge",
+        m.llg_validate_p50_ns,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_llg_mask_count",
+        "counter",
+        m.llg_mask_count,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_llg_reject_count",
+        "counter",
+        m.llg_reject_count,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_llg_ff_tokens_total",
+        "counter",
+        m.llg_ff_tokens_total,
+    );
+}
+
+fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
+    if models.is_empty() {
+        return;
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_residency gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_residency{{model=\"{label}\"}} {}",
+            model.residency
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_in_flight_requests gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_in_flight_requests{{model=\"{label}\"}} {}",
+            model.in_flight_requests
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_vram_weights_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_vram_weights_bytes{{model=\"{label}\"}} {}",
+            model.vram_weights_bytes
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_vram_kv_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_vram_kv_bytes{{model=\"{label}\"}} {}",
+            model.vram_kv_bytes
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_pinned_ram_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_pinned_ram_bytes{{model=\"{label}\"}} {}",
+            model.pinned_ram_bytes
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_max_batch gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_max_batch{{model=\"{label}\"}} {}",
+            model.max_batch
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_max_context_tokens gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_max_context_tokens{{model=\"{label}\"}} {}",
+            model.max_context_tokens
+        );
+    }
+}
+
+fn escape_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out
+}

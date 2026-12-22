@@ -145,9 +145,8 @@ template <typename SubmitItem> class ControlChannel {
     // Consumer-side hint invoked when outbound SPSC events are drained or output slabs are
     // released so a backpressured scheduler wakes immediately with zero mutex cost when active.
     void notify_space_available() {
-        space_wake_.space_pending.store(true);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (space_wake_.sleeping.load() != 0U) {
+        space_wake_.space_pending.store(true, std::memory_order_seq_cst);
+        if (space_wake_.sleeping.load(std::memory_order_seq_cst) != 0U) {
             const std::scoped_lock lock(mu_);
             cv_.notify_one();
         }
@@ -156,8 +155,7 @@ template <typename SubmitItem> class ControlChannel {
     // Scheduler-side: clear space signal before probing outbound ring/slab free space so any
     // concurrent consumer drain sets space_pending before wait_for_work_or_space sleeps.
     void clear_space_pending() noexcept {
-        space_wake_.space_pending.store(false);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        space_wake_.space_pending.store(false, std::memory_order_seq_cst);
     }
 
     size_t drain_controls(std::vector<ControlCommand>& out) {
@@ -208,8 +206,7 @@ template <typename SubmitItem> class ControlChannel {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
 
         std::unique_lock lock(mu_);
-        space_wake_.sleeping.store(1U);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        space_wake_.sleeping.store(1U, std::memory_order_seq_cst);
 
         const auto predicate = [this, wake_on_submit]() noexcept {
             return !control_queue_.empty() || shutdown_requested_.load() ||

@@ -29,12 +29,18 @@ struct SchedulerConfig {
 struct GenerationRequest {
     uint64_t request_id = 0ULL;
     std::vector<int32_t> prompt_tokens;
+    std::span<const int32_t> prompt_tokens_view;
     int32_t max_new_tokens = 128;
     sampling::SamplingParams sampling{};
     sampling::ReasoningConfig reasoning{};
     LlgMatcher* grammar_matcher = nullptr;
     bool grammar_after_thought = false;
     bool grammar_lazy_tool_trigger = false;
+
+    [[nodiscard]] std::span<const int32_t> prompt_span() const noexcept {
+        return !prompt_tokens_view.empty() ? prompt_tokens_view
+                                           : std::span<const int32_t>(prompt_tokens);
+    }
 };
 
 struct StepEvent {

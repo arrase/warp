@@ -13,7 +13,8 @@ benchmarks/
 │   ├── l1_io.json             # warp-bench --level l1 --suite io --file <model.warp>
 │   ├── l1_gemm_int4.json      # warp-bench --level l1 --suite gemm_int4 --file <model.warp> --reference <l1_gemm_ref.json>
 │   ├── l1_attn.json           # warp-bench --level l1 --suite attn
-│   └── l2_gemma4_12b.json     # warp-bench --level l2 --model gemma4:12b-it-qat --file <model-mxfp8.warp>
+│   ├── l2_gemma4_12b.json     # warp-bench --level l2 --model gemma4:12b-it-qat --file <model-mxfp8.warp>
+│   └── l3_gemma4_12b.json     # uv run --project tools bench-serve --model-path <model-mxfp8.warp>
 └── reference/<gpu_slug>/      # Code-independent hardware/driver references
     └── l1_gemm_ref.json       # warp-bench --level l1 --suite gemm_ref --file <model.warp>
 ```
@@ -184,3 +185,44 @@ Recorded on `gemma4:12b-it-qat-mxfp8.warp` through the 17-function C99 C-ABI (`R
 | `l2_tg512_b4` | `188.78` | `21.18 / 22.38` (ITL) | `86.3%` | `8056` | `B = 4` steady-state decode |
 | `l2_tg128_b1_llg_json` | **`63.43`** | `19.15 / 19.80` (ITL) | `89.2%` | `7292` | Nested JSON Schema (`llg_cpu p50/p95 = 39.81 / 45.05 µs/tok`, overlapped; **`1.27×`** vs unconstrained `B = 1` via `ff_tokens`) |
 | `l2_tg128_b1_llg_tools` | **`111.97`** | `20.20 / 21.60` (ITL) | `83.6%` | `7384` | Gemma 4 native tools Lark (`llg_cpu p50/p95 = 36.32 / 38.23 µs/tok`, overlapped; **`2.25×`** vs unconstrained `B = 1` via `ff_tokens`) |
+
+## Phase 09 Empirical Silicon Gates (A–C, `rtx5060ti_16g`, `v0.1` Rust Host Complete)
+
+Every non-obvious Rust Host / FFI / serving trade-off (`warp-ffi`, `warp-tokenizer`, `warp-server`, `warp`) was gated empirically on RTX 5060 Ti (`sm_120`, 36 SMs, 32 MiB L2, CUDA 13.1, `throttled == false`, `Release`), and all losing A/B branches and temporary CLI knobs were pruned before locking the official `L3` baseline:
+
+| Gate | Component | Winning Decision | Measured Evidence & Rationale |
+| :---: | :--- | :--- | :--- |
+| **A** | Event delivery & async reactor (`AsyncFd` `guard.try_io` vs dedicated OS `PollerThread`) | Locked **`AsyncFd`** (`F_DUPFD_CLOEXEC` `OwnedFd` + Dekker initial drain + `guard.try_io`, `tokio 1.55`) | **`0.000%`** idle CPU vs `0.999%` (`PollerThread`), **`-0.49 ms`** ultra-short TTFT (`22.86` vs `23.35 ms` p50; `23.73` vs `24.33 ms` p95), **`-2.56 ms`** `pp512` TTFT (`136.90` vs `139.46 ms`, IQR `0.63` vs `0.99`), faster `B = 1` (`51.91` vs `51.46 tok/s`) and `B = 2` (`103.35` vs `103.01 tok/s`), with `0` extra OS threads. |
+| **B** | Anti-injection tokenization (`DirectModelBypass` vs `DualTokenizer`) × prompt handoff (`Staged` zero-copy `StagingLease` vs `Direct` slice) × Rayon sizing | Locked **`DirectModelBypass` + `Staged` zero-copy `StagingLease` + `inline_threshold = 512 B` + lean private Rayon pool (`clamp(cores / 4, 2, 4)` = `2` on i5-13400F)** | `DirectModelBypass` saves **`361.8 MiB`** host RSS (`2752.6` vs `3114.4 MiB`, `-11.6%`, avoiding duplicating the 262K BPE vocab) and cuts `pp4096` TTFT by **`-30.3 ms`** (`1247.4` vs `1277.7 ms`) with bit-exact anti-injection parity across all 24 Gemma 4 special tokens. Zero-copy `StagingLease` beats direct slice handoff (`-0.22 ms` short TTFT, `-6.4 ms` `pp4096`, `+0.0 MiB` RSS) while exercising pinned lease RAII end-to-end. Combining `inline_threshold = 512 B` + `2` private Rayon threads delivered the fastest latency of all 5 swept configs (`22.83 ms` short TTFT p50 / `23.29 ms` p95, `1225.06 ms` `pp4096` p50). |
+| **C** | `llguidance` upfront grammar compilation (`LruClone` capacity `64` via `llg_clone_matcher` vs `Fresh` `llg_new_matcher`) | Locked **`LruClone`** (bounded SHA-256 LRU capacity `64`, lock-free clone) | Beats `Fresh` across every workload for only `+0.2 MiB` RSS (`2752.6` vs `2752.4 MiB`): `1` tool **`-1.76 ms`** (`62.41` vs `64.17 ms`), `5` tools **`-2.69 ms` p50 / `-6.84 ms` p95** (`175.12 / 177.66` vs `177.81 / 184.50 ms`), `20` tools **`-8.86 ms`** (`714.71` vs `723.57 ms`), and JSON Schema **`-0.20 ms`** (`23.16` vs `23.36 ms`). Wiring `LlgTokenizerInitV2::tokenize_fn` enabled live `ff_tokens` fast-forwarding (`2.06×` on Gemma 4 tools over HTTP/SSE). |
+
+### Official `L3` Baseline (`benchmarks/baselines/rtx5060ti_16g/l3_gemma4_12b.json`)
+
+Recorded on the unified single portable **`warp`** binary (`warp serve` over HTTP/1.1 SSE with `TCP_NODELAY = 1`, `gemma4:12b-it-qat-mxfp8.warp`, `Release`, `throttled == false`, `clocks_event_reasons == 0`, `--strict-overhead` **PASS** against `l2_gemma4_12b.json`):
+
+| Case | L2 p50 | L3 p50 | L3 p95 | L3 vs L2 Delta | MBU% | Peak VRAM (MiB) | Overhead Gate |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `l3_pp512_ttft_ms` | `140.40 ms` | **`141.69 ms`** | `145.49 ms` | **`+1.30 ms`** | — | `7396` | `< +1.5 ms` **PASS** |
+| `l3_tg128_b1_tok_s` | `49.75 tok/s` | **`51.01 tok/s`** | `51.06 tok/s` | **`+2.52%`** | `87.8%` | `7396` | `> -2.0%` **PASS** |
+| `l3_tg128_b2_tok_s` | `102.96 tok/s` | **`101.32 tok/s`** | `101.89 tok/s` | **`-1.60%`** | `88.0%` | `7410` | `> -2.0%` **PASS** |
+| `l3_tg128_b4_tok_s` | `202.16 tok/s` | **`200.48 tok/s`** | `201.14 tok/s` | **`-0.83%`** | `88.6%` | `7586` | `> -2.0%` **PASS** |
+| `l3_tg128_b1_llg_json_tok_s` | `63.43 tok/s` | **`62.83 tok/s`** | `62.84 tok/s` | `-0.94%` | `89.1%` | `7586` | INFO (`ff_tokens`) |
+| `l3_tg128_b1_llg_tools_tok_s` | `111.97 tok/s` | **`105.06 tok/s`** | `107.78 tok/s` | `-6.17%` | `86.3%` | `7590` | INFO (`ff_tokens`) |
+
+*`v0.1` Tier Footprint (`rtx5060ti_16g`):* `warp-probe` measured `base_runtime_overhead_bytes = 732 MiB` (`0.715 GiB`); solo `gemma4:12b-it-qat-mxfp8.warp` (Option A `MXFP8 lm_head` + UVA `embed`) uses `6.68 GiB` VRAM weights + `1.875 GiB` pinned RAM (`7,396–7,990 MiB` peak VRAM across `pp512`–`pp32768`/`tg256 B=4`; tied-BF16 mode uses `7.59 GiB` weights), leaving ample KV headroom on 16/24/32/48–96 GB `sm_120` tiers (`§5.1`'s `8.02 GiB` adds Phase 16 MTP QAT + Phase 19 `UnifiedEmbedder`).
+
+### Scenario 1 Competitive Comparison (`bench-compete`, `gemma4:12b-it-qat`, Non-MTP, `rtx5060ti_16g`)
+
+Apples-to-apples sequential comparison on the same `RTX 5060 Ti 16 GB` (`sm_120`, CUDA 13.1/driver `595.112.07`, `throttled == false` on both engines, `temperature = 0`, `enable_thinking = false`, cold prefix cache disabled, `--max-context 40960`, `256/256` exact completion tokens, `5` timed passes after warmup):
+- **`warp 0.1.0`:** `INT4_SYM_G32 + MXFP8 lm_head` (`BF16` KV, baseline `sm_120` INT8 Tensor Cores at `207 TOPS` for prefill)
+- **`basalt v0.8.0`:** `NVFP4 MLP + FP8 Attn/Head` (`FP16` KV, `sm_120a` NVFP4 Tensor Cores at `414 TFLOPS` for MLP prefill; `--prompt-cache 0 --spec 0 --suffix-draft 0 --reproducible`)
+
+| Case | `warp 0.1.0` | `basalt v0.8.0` | Ratio (`warp` vs `basalt`) | Process-Tree VRAM (`warp` / `basalt`) |
+| :--- | ---: | ---: | ---: | ---: |
+| `pp512` (`tok/s` / TTFT p50) | `3769.09` / `135.84 ms` | `4925.43` / `103.95 ms` | `0.77×` | `7396` / `9244 MiB` (`0.80×`) |
+| `pp4096` (`tok/s` / TTFT p50) | `3382.13` / `1211.07 ms` | `4996.74` / `819.74 ms` | `0.68×` | `7764` / `10070 MiB` (`0.77×`) |
+| `pp32768` (`tok/s` / TTFT p50) | `2219.73` / `14762.14 ms` | `2823.42` / `11605.80 ms` | `0.79×` | `7988` / `10294 MiB` (`0.78×`) |
+| **`tg256_b1`** (`tok/s` / ITL p50 / p95) | **`52.13`** / **`19.19 / 19.54 ms`** (`90.1% MBU`) | `45.72` / `21.86 / 22.11 ms` (`79.0% MBU`) | **`1.14×` tok/s** / **`1.14×` ITL** | **`7988` / `9208 MiB` (`0.87×`)** |
+| **`tg256_b4`** (`tok/s` / TTFT / ITL p50) | **`204.66`** / **`149.77 ms`** / **`19.55 ms`** (`91.7% MBU`) | `169.46` / `177.57 ms` / `23.54 ms` (`76.0% MBU`) | **`1.21×` tok/s** / **`1.19×` TTFT** / **`1.20×` ITL** | **`7990` / `9656 MiB` (`0.83×`)** |
+
+*Takeaway:* On `v0.1`, `warp` beats `basalt v0.8.0` decisively in memory-bound decode (**`1.14×`** at `B = 1`, **`1.21×`** at `B = 4` with **`1.19×` lower `B = 4` TTFT** and **`1.20×` lower ITL**) while consuming **`1.19–2.25 GiB` (`13–23%`) less per-process-tree peak VRAM** (`7.80` vs `10.05 GiB`, measured strictly across each server's NVML process tree without unrelated desktop GPU usage). `basalt` leads in compute-bound prefill (`0.68×–0.79×`) because it uses `sm_120a` `414 TFLOPS` NVFP4 MLP Tensor Cores vs `v0.1`'s baseline `sm_120` `207 TOPS` INT8 `W4A8` prefill (`sm_120a-real` `NVFP4_PLANES` enters in Phase 10 / `v0.2`).

@@ -18,7 +18,7 @@ jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
       security-events: write # Required to upload SARIF results to GitHub Code Scanning.
@@ -28,6 +28,8 @@ jobs:
         include:
           - language: c-cpp
             build-mode: manual
+          - language: rust
+            build-mode: none
           - language: python
             build-mode: none
           - language: actions
@@ -38,26 +40,35 @@ jobs:
           persist-credentials: false
 
       - name: Setup C++ and CUDA 13.1 dependencies
-        if: matrix.language == 'c-cpp'
+        if: matrix.language == 'c-cpp' || matrix.language == 'rust'
         uses: $/.github/actions/setup-cuda-deps
 
       - name: Cache Cargo registry and git dependencies
-        if: matrix.language == 'c-cpp'
+        if: matrix.language == 'c-cpp' || matrix.language == 'rust'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: ${{ runner.os }}-cargo-llg-${{ hashFiles('cmake/Llguidance.cmake') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'cmake/Llguidance.cmake') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-llg-
+            ${{ runner.os }}-cargo-
 
       - name: Configure CMake and build llguidance before CodeQL tracing
         if: matrix.language == 'c-cpp'
         run: |
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target warp_llguidance_c_build
+
+      - name: Build warp_core archives out-of-tree for Rust build.rs
+        if: matrix.language == 'rust'
+        env:
+          WARP_CODEQL_BUILD_DIR: ${{ runner.temp }}/warp-build
+        run: |
+          cmake -B "${WARP_CODEQL_BUILD_DIR}" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build "${WARP_CODEQL_BUILD_DIR}" --target warp_core
+          echo "WARP_BUILD_DIR=${WARP_CODEQL_BUILD_DIR}" >> "$GITHUB_ENV"
 
       - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:

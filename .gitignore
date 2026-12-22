@@ -1,5 +1,7 @@
 build/
 build-coverage/
+build-tsan/
+/target/
 .venv/
 __pycache__/
 *.pyc

@@ -16,7 +16,7 @@ while IFS= read -r -d '' file; do
   files+=("${file}")
 done < <(
   find "${ROOT_DIR}" -mindepth 1 \
-    \( -type d \( -name build -o -name 'build-*' -o -name 'build_*' -o -name .venv -o -name .git \) -prune \) -o \
+    \( -type d \( -name build -o -name 'build-*' -o -name 'build_*' -o -name target -o -name .venv -o -name .git \) -prune \) -o \
     \( -type f \( -name '*.cu' -o -name '*.cuh' \) -print0 \)
 )
 

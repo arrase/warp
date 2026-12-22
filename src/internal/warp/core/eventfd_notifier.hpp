@@ -30,12 +30,13 @@ class EventFdNotifier {
     void force_wake() noexcept;
 
     // Consumer-side Dekker arming/disarming and non-blocking eventfd drain.
-    void disarm() noexcept { consumer_armed_.store(0U, std::memory_order_relaxed); }
-
-    void arm_and_fence() noexcept {
-        consumer_armed_.store(1U, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+    void disarm() noexcept {
+        if (consumer_armed_.load(std::memory_order_seq_cst) != 0U) {
+            consumer_armed_.store(0U, std::memory_order_seq_cst);
+        }
     }
+
+    void arm_and_fence() noexcept { consumer_armed_.store(1U, std::memory_order_seq_cst); }
 
     [[nodiscard]] uint64_t drain_fd() const noexcept;
 

@@ -851,3 +851,99 @@ def test_check_runs_l2_when_baseline_present_and_respects_skip_l2(
     assert (skip_update_dir / "baselines" / "rtx5060ti_16g" / "l1_gemm_int4.json").is_file()
     assert not (skip_update_dir / "baselines" / "rtx5060ti_16g" / "l2_gemma4_12b.json").exists()
     assert not [cmd for cmd in recorded_upd if Path(cmd[0]).name == "warp-bench" and "--model" in cmd]
+
+
+def test_bench_suite_optional_l3_check_update_and_skip(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert bench_suite.l3_baseline_filename("gemma4:12b-it-qat") == "l3_gemma4_12b.json"
+    with pytest.raises(ValueError, match="unsupported L3 --model-id"):
+        bench_suite.l3_baseline_filename("unknown:model")
+
+    warp_file = write_fake_warp(tmp_path / "model.warp", b'{"model_id":"gemma4:12b-it-qat"}')
+    warp_bin = tmp_path / "warp"
+    warp_bin.write_bytes(b"")
+    benchmarks_dir = tmp_path / "benchmarks"
+    recorded: list[list[str]] = []
+    base_fake = _make_fake_subprocess(recorded_cmds=recorded)
+
+    def fake_with_l3(cmd: list[str], **kwargs: Any) -> Any:
+        if len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py":
+            recorded.append(cmd)
+            out_path = Path(cmd[cmd.index("--output") + 1])
+            out_path.write_text(json.dumps(make_bench_doc(model_id="gemma4:12b-it-qat")), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return base_fake(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_with_l3)
+    rc_upd = main(
+        [
+            "update",
+            "--warp-file",
+            str(warp_file),
+            "--warp-bin",
+            str(warp_bin),
+            "--l3-port",
+            "19090",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    l3_file = benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l3_gemma4_12b.json"
+    assert l3_file.is_file()
+    serve_cmds = [cmd for cmd in recorded if len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py"]
+    assert len(serve_cmds) == 1
+    assert serve_cmds[0][serve_cmds[0].index("--port") + 1] == "19090"
+
+    recorded_chk: list[list[str]] = []
+    base_chk = _make_fake_subprocess(recorded_cmds=recorded_chk)
+
+    def fake_chk(cmd: list[str], **kwargs: Any) -> Any:
+        if len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py":
+            recorded_chk.append(cmd)
+            out_path = Path(cmd[cmd.index("--output") + 1])
+            out_path.write_text(json.dumps(make_bench_doc(model_id="gemma4:12b-it-qat")), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return base_chk(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_chk)
+    rc_chk = main(
+        [
+            "check",
+            "--warp-file",
+            str(warp_file),
+            "--l3-url",
+            "http://127.0.0.1:19090",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    assert "RUN l3_gemma4_12b" in capsys.readouterr().out
+    assert any(len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py" for cmd in recorded_chk)
+
+    recorded_skip: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_skip))
+    rc_skip = main(
+        [
+            "check",
+            "--warp-file",
+            str(warp_file),
+            "--l3-url",
+            "http://127.0.0.1:19090",
+            "--skip-l3",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_skip == 0
+    assert not any(len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py" for cmd in recorded_skip)

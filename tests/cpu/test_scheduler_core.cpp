@@ -31,9 +31,11 @@ GenerationRequest make_request(uint64_t id, int prompt_len, int32_t max_new_toke
 
 KvArena make_arena_or_fail(PhysicalPageReservoir& res, StreamQuiescer& quiescer, size_t pages) {
     auto out = KvArena::create(res, quiescer,
-                               KvArenaConfig{.va_capacity_bytes = pages * kVmmPageBytes,
-                                             .sub_block_bytes = kKvSubBlock64KiB,
-                                             .max_pages = pages});
+                               KvArenaConfig{
+                                   .va_capacity_bytes = pages * kVmmPageBytes,
+                                   .sub_block_bytes = kKvSubBlock64KiB,
+                                   .max_pages = pages,
+                               });
     EXPECT_TRUE(out.ok());
     return std::move(*out.value);
 }
@@ -420,7 +422,7 @@ TEST(SchedulerCoreTest, MultiRowDecodeGraphPacksFfTokensAndHandlesOverflow) {
         ASSERT_EQ(sched.complete_decode_step(plan.decode, step1_next, step1_fin), WARP_OK);
         EXPECT_EQ(sched.slot(0U).kv_len, 32);
         EXPECT_EQ(sched.slot(0U).last_token_id, 215);
-        EXPECT_EQ(sched.slot(0U).pending_ff_tokens.size(), 2U);
+        EXPECT_EQ(sched.slot(0U).grammar.pending_ff_tokens.size(), 2U);
 
         // Step 2 packs [215, 216, 217] -> 3 live rows, bucket 3, sample_last_row == true!
         ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
@@ -565,6 +567,362 @@ TEST(SchedulerCoreTest, MultiRowDecodeGraphRespectsMaxChunkTokensCap) {
         EXPECT_FALSE(plan.decode.slot_slices[0].sample_last_row);
 
         ASSERT_EQ(sched.cancel(1ULL), WARP_OK);
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, KvExhaustionDefersNewArrivalWithoutKillingActive) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x27U)), WARP_OK);
+    {
+        // Reservoir of 4 pages: 1 trailing guard page + 1 data page (32 blocks) per arena.
+        auto res = create_reservoir_or_fail(driver, 4ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 1U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 1U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.enabled = false;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 512;
+        sc_cfg.max_chunk_tokens = 256;
+        sc_cfg.enable_prefix_cache = false;
+
+        CudaGraphsPoolBudget graphs_budget(2ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        // Req 1 uses 25 SWA blocks (200 tokens -> ceil(200/8)=25 out of 32 data blocks).
+        // That leaves 7 SWA blocks free (enough for Req 1 to decode 1 step, NOT enough for Req 2's
+        // 160-token / 20-block prefill).
+        ASSERT_EQ(sched.submit(make_request(1ULL, 200, 2, 100)), WARP_OK);
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        ASSERT_EQ(plan.prefill.request_id, 1ULL);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 50, false), WARP_OK);
+
+        // Req 2 arrives while Req 1 is Decoding. It gets admitted to slot 1, but its 160-token
+        // prefill needs 20 SWA blocks while only 7 remain -> must be deferred back to waiting_
+        // while Req 1 continues decoding undisturbed!
+        ASSERT_EQ(sched.submit(make_request(2ULL, 160, 1, 500)), WARP_OK);
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        ASSERT_EQ(plan.decode.slot_indices.size(), 1U);
+        EXPECT_EQ(sched.slot(plan.decode.slot_indices[0]).request_id, 1ULL);
+        EXPECT_EQ(sched.waiting_count(), 1U);
+
+        // Complete Req 1 -> frees Req 1's blocks and unblocks admission of Req 2!
+        const std::array<int32_t, 1U> tok1 = {51};
+        const std::array<bool, 1U> fin1 = {true};
+        ASSERT_EQ(sched.complete_decode_step(plan.decode, tok1, fin1), WARP_OK);
+        EXPECT_EQ(sched.waiting_count(), 0U);
+        EXPECT_EQ(sched.active_slot_count(), 1U);
+
+        // Now Req 2 prefills and completes cleanly!
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.request_id, 2ULL);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 60, true), WARP_OK);
+        EXPECT_FALSE(sched.has_active_or_waiting());
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, KvExhaustionRejectsOnlyUnadmittableSlotAndPreservesHealthy) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x28U)), WARP_OK);
+    {
+        // Reservoir of 4 pages: 1 trailing guard page + 1 data page (32 blocks) per arena.
+        auto res = create_reservoir_or_fail(driver, 4ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 1U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 1U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.enabled = false;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 512;
+        sc_cfg.max_chunk_tokens = 300;
+        sc_cfg.enable_prefix_cache = false;
+
+        CudaGraphsPoolBudget graphs_budget(2ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        // 1. Sole request needing 300 tokens (38 SWA blocks > 32 available) emits CapacityReject.
+        ASSERT_EQ(sched.submit(make_request(10ULL, 300, 2, 100)), WARP_OK);
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::CapacityReject);
+        EXPECT_EQ(plan.reject.request_id, 10ULL);
+        EXPECT_EQ(plan.reject.status, WARP_REFUSED_CAPACITY);
+        EXPECT_FALSE(sched.has_active_or_waiting());
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+
+        // 2. Two decoding requests fill all 32 usable SWA blocks:
+        // Req 20 = 124 tokens (16 blocks, has 4 token slots left in block 15)
+        // Req 21 = 128 tokens (16 blocks, exact boundary -> needs block 16 on first decode token).
+        ASSERT_EQ(sched.submit(make_request(20ULL, 124, 3, 200)), WARP_OK);
+        ASSERT_EQ(sched.submit(make_request(21ULL, 128, 3, 400)), WARP_OK);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        ASSERT_EQ(plan.prefill.request_id, 20ULL);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 70, false), WARP_OK);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        ASSERT_EQ(plan.prefill.request_id, 21ULL);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 80, false), WARP_OK);
+        EXPECT_EQ(swa.live_blocks(), 32U);
+
+        // Next step: Req 20 fits in existing block 15 (pos 124), Req 21 needs block 16 (pos 128) ->
+        // ONLY Req 21 gets CapacityReject; Req 20 stays healthy and finishes cleanly!
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::CapacityReject);
+        EXPECT_EQ(plan.reject.request_id, 21ULL);
+        EXPECT_EQ(plan.reject.status, WARP_REFUSED_CAPACITY);
+        EXPECT_EQ(sched.active_slot_count(), 1U);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        ASSERT_EQ(plan.decode.slot_indices.size(), 1U);
+        EXPECT_EQ(sched.slot(plan.decode.slot_indices[0]).request_id, 20ULL);
+        const std::array<int32_t, 1U> tok = {71};
+        const std::array<bool, 1U> fin = {true};
+        ASSERT_EQ(sched.complete_decode_step(plan.decode, tok, fin), WARP_OK);
+        EXPECT_FALSE(sched.has_active_or_waiting());
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, UnstartedPrefixPinningNewcomerDeferredToProtectStartedPrefillAndFifo) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x29U)), WARP_OK);
+    {
+        // Reservoir of 4 pages: 1 trailing guard page + 1 data page (32 blocks) per arena.
+        auto res = create_reservoir_or_fail(driver, 4ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 1U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 1U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.enabled = true;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 3;
+        sc_cfg.max_context_tokens = 512;
+        sc_cfg.max_chunk_tokens = 64;
+        sc_cfg.enable_prefix_cache = true;
+
+        CudaGraphsPoolBudget graphs_budget(2ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        // 1. Warm the prefix cache with Req 1 (129 tokens -> publishes 2 super-blocks = 128 tokens
+        //    = 16 unpinned SWA blocks in LRU once Req 1 finishes).
+        ASSERT_EQ(sched.submit(make_request(1ULL, 129, 1, 1000)), WARP_OK);
+        StepPlan plan{};
+        for (int chunk = 0; chunk < 3; ++chunk) {
+            ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+            ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+            ASSERT_EQ(plan.prefill.request_id, 1ULL);
+            const bool is_final = (chunk == 2);
+            ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, is_final ? 10 : -1, is_final),
+                      WARP_OK);
+        }
+        EXPECT_EQ(swa.live_blocks(), 16U);
+        EXPECT_EQ(sched.metrics().prefix_cache_hits, 0ULL);
+        EXPECT_EQ(sched.metrics().prefix_cache_misses, 1ULL);
+
+        // 2. Start Req 2 (192 tokens = 3 chunks of 64, distinct prompt). Complete chunks 1 and 2
+        //    so Req 2 is mid-prefill holding 16 SWA blocks while 16 cached blocks sit in LRU.
+        ASSERT_EQ(sched.submit(make_request(2ULL, 192, 1, 2000)), WARP_OK);
+        for (int chunk = 0; chunk < 2; ++chunk) {
+            ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+            ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+            ASSERT_EQ(plan.prefill.request_id, 2ULL);
+            ASSERT_FALSE(plan.prefill.is_final_prompt_chunk);
+            ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill), WARP_OK);
+        }
+        EXPECT_EQ(swa.live_blocks(), 32U);
+        EXPECT_EQ(sched.metrics().prefix_cache_hits, 0ULL);
+        EXPECT_EQ(sched.metrics().prefix_cache_misses, 2ULL);
+
+        // 3. While Req 2 is mid-prefill, admit newcomer Req 3 (shares Req 1's 128-token prefix and
+        //    pins all 16 cached SWA blocks), newcomer Req 4 (miss), and queued Req 5 (waiting_).
+        ASSERT_EQ(sched.submit(make_request(3ULL, 140, 1, 1000)), WARP_OK);
+        ASSERT_EQ(sched.submit(make_request(4ULL, 140, 1, 3000)), WARP_OK);
+        ASSERT_EQ(sched.submit(make_request(5ULL, 140, 1, 4000)), WARP_OK);
+        EXPECT_EQ(sched.active_slot_count(), 3U);
+        EXPECT_EQ(sched.waiting_count(), 1U);
+
+        // 4. Req 2's final chunk needs 8 SWA blocks: scheduler MUST defer unstarted Req 3 and Req 4
+        //    (unpinning Req 3's 16 cached blocks and rolling back their hit/miss counters) so
+        //    already-started Req 2 finishes instead of suffering CapacityReject.
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.request_id, 2ULL);
+        EXPECT_EQ(plan.prefill.q_offset, 128);
+        EXPECT_EQ(plan.prefill.chunk_len, 64);
+        EXPECT_TRUE(plan.prefill.is_final_prompt_chunk);
+        EXPECT_EQ(sched.active_slot_count(), 1U);
+        EXPECT_EQ(sched.waiting_count(), 3U);
+        EXPECT_EQ(sched.metrics().prefix_cache_hits, 0ULL);
+        EXPECT_EQ(sched.metrics().prefix_cache_hit_tokens, 0ULL);
+        EXPECT_EQ(sched.metrics().prefix_cache_misses, 2ULL);
+
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 20, true), WARP_OK);
+
+        // 5. Remaining deferred + queued requests MUST execute in exact FIFO order: 3, 4, 5.
+        std::vector<uint64_t> first_scheduled_order;
+        while (sched.has_active_or_waiting()) {
+            ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+            ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+            if (first_scheduled_order.empty() ||
+                first_scheduled_order.back() != plan.prefill.request_id) {
+                first_scheduled_order.push_back(plan.prefill.request_id);
+            }
+            ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill,
+                                                   plan.prefill.is_final_prompt_chunk ? 30 : -1,
+                                                   plan.prefill.is_final_prompt_chunk),
+                      WARP_OK);
+        }
+        EXPECT_EQ(first_scheduled_order, (std::vector<uint64_t>{3ULL, 4ULL, 5ULL}));
+
+        // Total admissions counted once per completed request (no double-counting).
+        const EngineMetrics final_metrics = sched.metrics();
+        EXPECT_EQ(final_metrics.prefix_cache_hits + final_metrics.prefix_cache_misses, 5ULL);
+        EXPECT_EQ(final_metrics.prefix_cache_hits, 0ULL);
+        EXPECT_EQ(final_metrics.prefix_cache_hit_tokens, 0ULL);
+        EXPECT_EQ(final_metrics.prefix_cache_misses, 5ULL);
+
+        sched.clear_cache();
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, MultipleDeferredUnstartedSlotsPreserveFifoAndExactPrefixStats) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x2AU)), WARP_OK);
+    {
+        // Reservoir of 4 pages: 1 trailing guard page + 1 data page (32 blocks) per arena.
+        auto res = create_reservoir_or_fail(driver, 4ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 1U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 1U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.enabled = true;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 3;
+        sc_cfg.max_context_tokens = 512;
+        sc_cfg.max_chunk_tokens = 256;
+        sc_cfg.enable_prefix_cache = true;
+
+        CudaGraphsPoolBudget graphs_budget(2ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        // Req 1 occupies 25 SWA blocks (200 tokens, publishing 3 super-blocks = 192 tokens = 24
+        // SWA blocks pinned by Req 1), leaving 7 free SWA blocks while Decoding.
+        ASSERT_EQ(sched.submit(make_request(1ULL, 200, 2, 1000)), WARP_OK);
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 50, false), WARP_OK);
+        EXPECT_EQ(sched.metrics().prefix_cache_hits, 0ULL);
+        EXPECT_EQ(sched.metrics().prefix_cache_misses, 1ULL);
+
+        // Submit Req 2 (hits Req 1's 192-token prefix, needs 8 more SWA blocks for 64 tail tokens
+        // > 7 free), Req 3 (miss, needs 20 SWA blocks > 7 free), and Req 4 (queued in waiting_).
+        ASSERT_EQ(sched.submit(make_request(2ULL, 256, 1, 1000)), WARP_OK);
+        ASSERT_EQ(sched.submit(make_request(3ULL, 160, 1, 5000)), WARP_OK);
+        ASSERT_EQ(sched.submit(make_request(4ULL, 160, 1, 6000)), WARP_OK);
+
+        // Both unstarted slots (Req 2 hit + Req 3 miss) fail in the same pass, roll back their
+        // prefix-cache counters, and return to waiting_ in FIFO order [2, 3, 4] while Req 1
+        // continues decoding undisturbed.
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        ASSERT_EQ(plan.decode.slot_indices.size(), 1U);
+        EXPECT_EQ(sched.slot(plan.decode.slot_indices[0]).request_id, 1ULL);
+        EXPECT_EQ(sched.waiting_count(), 3U);
+        EXPECT_EQ(sched.metrics().prefix_cache_hits, 0ULL);
+        EXPECT_EQ(sched.metrics().prefix_cache_hit_tokens, 0ULL);
+        EXPECT_EQ(sched.metrics().prefix_cache_misses, 1ULL);
+
+        // Complete Req 1 -> frees Req 1's blocks and unblocks admission in FIFO order.
+        const std::array<int32_t, 1U> tok1 = {51};
+        const std::array<bool, 1U> fin1 = {true};
+        ASSERT_EQ(sched.complete_decode_step(plan.decode, tok1, fin1), WARP_OK);
+
+        // Req 2 runs first with its 192-token prefix hit, then Req 3, then Req 4.
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.request_id, 2ULL);
+        EXPECT_EQ(plan.prefill.q_offset, 192);
+        EXPECT_EQ(plan.prefill.chunk_len, 64);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 60, true), WARP_OK);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.request_id, 3ULL);
+        EXPECT_EQ(plan.prefill.q_offset, 0);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 70, true), WARP_OK);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.request_id, 4ULL);
+        EXPECT_EQ(plan.prefill.q_offset, 0);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 80, true), WARP_OK);
+
+        EXPECT_FALSE(sched.has_active_or_waiting());
+        const EngineMetrics final_metrics = sched.metrics();
+        EXPECT_EQ(final_metrics.prefix_cache_hits, 1ULL);
+        EXPECT_EQ(final_metrics.prefix_cache_hit_tokens, 192ULL);
+        EXPECT_EQ(final_metrics.prefix_cache_misses, 3ULL);
+
+        sched.clear_cache();
         EXPECT_EQ(swa.live_blocks(), 0U);
         EXPECT_EQ(glob.live_blocks(), 0U);
     }

@@ -1,0 +1,813 @@
+use std::any::Any;
+use std::collections::HashMap;
+use std::ffi::{CString, c_int, c_void};
+use std::mem::{align_of, size_of};
+use std::num::NonZeroU64;
+use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::error::{WarpError, check_status};
+use crate::llg::LlgMatcherGuard;
+use crate::sys;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WarpPipeline {
+    A,
+    B,
+}
+
+impl WarpPipeline {
+    pub const fn to_raw(self) -> sys::warp_pipeline_t {
+        match self {
+            Self::A => sys::WARP_PIPELINE_A,
+            Self::B => sys::WARP_PIPELINE_B,
+        }
+    }
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::A => 0,
+            Self::B => 1,
+        }
+    }
+}
+
+pub fn prober_run(
+    device_index: i32,
+    desktop_reserve_bytes: u64,
+    skip_benchmarks: bool,
+) -> Result<sys::warp_prober_result_t, WarpError> {
+    let opts = sys::warp_prober_options_t {
+        device_index,
+        desktop_reserve_bytes,
+        flags: if skip_benchmarks {
+            sys::WARP_PROBER_FLAG_SKIP_BENCHMARKS
+        } else {
+            sys::WARP_PROBER_FLAG_NONE
+        },
+        ..Default::default()
+    };
+    let mut out = sys::warp_prober_result_t::default();
+    // SAFETY: `opts` and `out` are valid initialized C-ABI structs with matching `struct_size`.
+    let status = unsafe { sys::warp_prober_run(&opts, &mut out) };
+    check_status(status)?;
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WarpEngineOptions {
+    pub device_index: i32,
+    pub flags: u32,
+    pub spsc_ring_capacity: u32,
+    pub staging_pool_bytes: u64,
+    pub desktop_reserve_bytes: u64,
+    pub preprobed_result: Option<sys::warp_prober_result_t>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WarpModelConfig {
+    pub model_id: String,
+    pub model_path: PathBuf,
+    pub flags: u32,
+    pub max_batch: u32,
+    pub max_context_tokens: u32,
+    pub max_chunk_tokens: u32,
+    pub eval_lm_head_micro_batch: u32,
+    pub target_residency: sys::warp_residency_t,
+}
+
+impl WarpModelConfig {
+    pub fn new(model_id: impl Into<String>, model_path: impl Into<PathBuf>) -> Self {
+        Self {
+            model_id: model_id.into(),
+            model_path: model_path.into(),
+            flags: sys::WARP_MODEL_FLAG_NONE,
+            max_batch: 0,
+            max_context_tokens: 0,
+            max_chunk_tokens: 0,
+            eval_lm_head_micro_batch: 0,
+            target_residency: sys::WARP_RESIDENCY_VRAM_ACTIVE,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WarpRequest<'a> {
+    pub task_kind: sys::warp_task_kind_t,
+    pub request_id: u64,
+    pub model_id: &'a str,
+    pub prompt_tokens: &'a [i32],
+    pub logit_biases: &'a [sys::warp_logit_bias_t],
+    pub seed: u64,
+    pub max_new_tokens: u32,
+    pub priority: sys::warp_priority_t,
+    pub flags: u32,
+    pub top_logprobs: u32,
+    pub temperature: f32,
+    pub top_k: i32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub reasoning_effort: sys::warp_reasoning_effort_t,
+    pub reasoning_budget_tokens: i32,
+    pub answer_room: i32,
+    pub soft_stop_tokens: i32,
+    pub thinking_loop_tokens: i32,
+    pub score_chunk_size: u32,
+    pub score_lm_head_micro_batch: u32,
+}
+
+impl<'a> WarpRequest<'a> {
+    pub fn generate(request_id: u64, model_id: &'a str, prompt_tokens: &'a [i32]) -> Self {
+        Self {
+            task_kind: sys::WARP_TASK_GENERATE,
+            request_id,
+            model_id,
+            prompt_tokens,
+            logit_biases: &[],
+            seed: 0,
+            max_new_tokens: 0,
+            priority: sys::WARP_PRIORITY_P2,
+            flags: sys::WARP_REQ_FLAG_NONE,
+            top_logprobs: 0,
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            reasoning_effort: sys::WARP_REASONING_EFFORT_NONE,
+            reasoning_budget_tokens: 0,
+            answer_room: 0,
+            soft_stop_tokens: 0,
+            thinking_loop_tokens: 0,
+            score_chunk_size: 0,
+            score_lm_head_micro_batch: 0,
+        }
+    }
+}
+
+#[derive(thiserror::Error)]
+#[error("{error}")]
+pub struct SubmitError {
+    #[source]
+    pub error: WarpError,
+    pub staging_lease: Option<StagingLease>,
+    pub grammar_matcher: Option<LlgMatcherGuard>,
+}
+
+impl std::fmt::Debug for SubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubmitError")
+            .field("error", &self.error)
+            .field("has_staging_lease", &self.staging_lease.is_some())
+            .field("has_grammar_matcher", &self.grammar_matcher.is_some())
+            .finish()
+    }
+}
+
+impl From<SubmitError> for WarpError {
+    fn from(value: SubmitError) -> Self {
+        value.error
+    }
+}
+
+pub struct WarpEngine {
+    raw: NonNull<sys::warp_engine_t>,
+    consumer_claimed: [AtomicBool; 2],
+    // Dropped strictly AFTER `WarpEngine::drop` finishes `warp_engine_destroy`,
+    // guaranteeing tokenizer callback owners outlive every C++ `LlgMatcher*`.
+    callback_owners: Mutex<HashMap<usize, Arc<dyn Any + Send + Sync>>>,
+}
+
+// SAFETY: `warp_engine_t` synchronizes control, submission, pool, and metrics operations internally;
+// `drain_events` is `unsafe` and single-consumer per pipeline (enforced by `consumer_claimed` in
+// `EventReactor`); `warp_engine_destroy` runs only when the final `Arc<WarpEngine>` drops.
+unsafe impl Send for WarpEngine {}
+unsafe impl Sync for WarpEngine {}
+
+impl WarpEngine {
+    pub fn create(opts: &WarpEngineOptions) -> Result<Arc<Self>, WarpError> {
+        let _ = crate::llg::llg_anchor_count();
+        let preprobed_ptr = opts
+            .preprobed_result
+            .as_ref()
+            .map_or(ptr::null(), ptr::from_ref);
+        let raw_opts = sys::warp_engine_options_t {
+            device_index: opts.device_index,
+            flags: opts.flags,
+            spsc_ring_capacity: opts.spsc_ring_capacity,
+            staging_pool_bytes: opts.staging_pool_bytes,
+            desktop_reserve_bytes: opts.desktop_reserve_bytes,
+            preprobed_result: preprobed_ptr,
+            ..Default::default()
+        };
+        let mut raw = ptr::null_mut();
+        // SAFETY: `raw_opts` and optional `preprobed_result` stay alive through `warp_engine_create`.
+        let status = unsafe { sys::warp_engine_create(&raw_opts, &mut raw) };
+        check_status(status)?;
+        let raw =
+            NonNull::new(raw).ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INTERNAL))?;
+        Ok(Arc::new(Self {
+            raw,
+            consumer_claimed: [AtomicBool::new(false), AtomicBool::new(false)],
+            callback_owners: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    pub(crate) fn pin_callback_owner(&self, owner: Arc<dyn Any + Send + Sync>) {
+        let key = Arc::as_ptr(&owner).cast::<()>() as usize;
+        self.callback_owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_insert(owner);
+    }
+
+    pub(crate) fn try_claim_consumer(&self, pipeline: WarpPipeline) -> bool {
+        self.consumer_claimed[pipeline.index()]
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn release_consumer(&self, pipeline: WarpPipeline) {
+        self.consumer_claimed[pipeline.index()].store(false, Ordering::Release);
+    }
+
+    pub fn as_ptr(&self) -> *mut sys::warp_engine_t {
+        self.raw.as_ptr()
+    }
+
+    pub fn event_fd(&self, pipeline: WarpPipeline) -> Result<RawFd, WarpError> {
+        let mut fd: c_int = -1;
+        // SAFETY: `self.raw` is a live engine handle and `fd` is a valid out-pointer.
+        let status =
+            unsafe { sys::warp_engine_event_fd(self.raw.as_ptr(), pipeline.to_raw(), &mut fd) };
+        check_status(status)?;
+        Ok(fd)
+    }
+
+    pub fn model_load(
+        &self,
+        cfg: &WarpModelConfig,
+    ) -> Result<sys::warp_model_load_result_t, WarpError> {
+        let c_id = CString::new(cfg.model_id.as_str()).map_err(|_| {
+            WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "model_id contains NUL")
+        })?;
+        let c_path = CString::new(cfg.model_path.as_os_str().as_bytes()).map_err(|_| {
+            WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "model_path contains NUL")
+        })?;
+        let raw_cfg = sys::warp_model_config_t {
+            flags: cfg.flags,
+            model_id: c_id.as_ptr(),
+            model_path: c_path.as_ptr(),
+            max_batch: cfg.max_batch,
+            max_context_tokens: cfg.max_context_tokens,
+            max_chunk_tokens: cfg.max_chunk_tokens,
+            eval_lm_head_micro_batch: cfg.eval_lm_head_micro_batch,
+            target_residency: cfg.target_residency as u32,
+            ..Default::default()
+        };
+        let mut result = sys::warp_model_load_result_t::default();
+        // SAFETY: `c_id`, `c_path`, `raw_cfg`, and `result` outlive the FFI call.
+        let status = unsafe { sys::warp_model_load(self.raw.as_ptr(), &raw_cfg, &mut result) };
+        check_status(status)?;
+        Ok(result)
+    }
+
+    pub fn model_set_residency(
+        &self,
+        model_id: &str,
+        residency: sys::warp_residency_t,
+    ) -> Result<(), WarpError> {
+        let c_id = CString::new(model_id).map_err(|_| {
+            WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "model_id contains NUL")
+        })?;
+        // SAFETY: `self.raw` is live and `c_id` is NUL-terminated.
+        let status =
+            unsafe { sys::warp_model_set_residency(self.raw.as_ptr(), c_id.as_ptr(), residency) };
+        check_status(status)
+    }
+
+    pub fn models_query(&self, capacity: u32) -> Result<Vec<sys::warp_model_info_t>, WarpError> {
+        let mut out = vec![sys::warp_model_info_t::default(); capacity as usize];
+        let mut count = 0u32;
+        let ptr = if capacity == 0 {
+            ptr::null_mut()
+        } else {
+            out.as_mut_ptr()
+        };
+        // SAFETY: `out` has `capacity` initialized `warp_model_info_t` entries with `struct_size` set.
+        let status =
+            unsafe { sys::warp_models_query(self.raw.as_ptr(), ptr, capacity, &mut count) };
+        check_status(status)?;
+        out.truncate((count as usize).min(out.len()));
+        Ok(out)
+    }
+
+    pub fn staging_acquire(self: &Arc<Self>, size_bytes: u64) -> Result<StagingLease, WarpError> {
+        let mut raw_lease = sys::warp_staging_lease_t::default();
+        // SAFETY: `self.raw` is live and `raw_lease` has valid `struct_size`.
+        let status =
+            unsafe { sys::warp_staging_acquire(self.raw.as_ptr(), size_bytes, &mut raw_lease) };
+        check_status(status)?;
+        let handle = NonZeroU64::new(raw_lease.handle)
+            .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INTERNAL))?;
+        let data = NonNull::new(raw_lease.data.cast::<u8>())
+            .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INTERNAL))?;
+        Ok(StagingLease {
+            engine: Arc::clone(self),
+            handle: Some(handle),
+            data,
+            capacity_bytes: raw_lease.capacity_bytes,
+            staged_token_count: 0,
+        })
+    }
+
+    pub fn submit(
+        &self,
+        req: &WarpRequest<'_>,
+        staging_lease: Option<StagingLease>,
+        grammar_matcher: Option<LlgMatcherGuard>,
+    ) -> Result<(), SubmitError> {
+        if let Some(ref lease) = staging_lease
+            && lease.engine.raw.as_ptr() != self.raw.as_ptr()
+        {
+            return Err(SubmitError {
+                error: WarpError::from_status(sys::WARP_ERR_INVALID_HANDLE),
+                staging_lease,
+                grammar_matcher,
+            });
+        }
+
+        let c_model_id = match CString::new(req.model_id) {
+            Ok(cstr) => cstr,
+            Err(_) => {
+                return Err(SubmitError {
+                    error: WarpError::with_detail(
+                        sys::WARP_ERR_INVALID_ARG,
+                        "model_id contains NUL",
+                    ),
+                    staging_lease,
+                    grammar_matcher,
+                });
+            }
+        };
+
+        let (prompt_ptr, prompt_count) = match &staging_lease {
+            Some(lease) if req.prompt_tokens.is_empty() && lease.staged_token_count > 0 => (
+                lease.data.as_ptr().cast::<i32>() as *const i32,
+                lease.staged_token_count,
+            ),
+            _ => {
+                let Ok(count) = u32::try_from(req.prompt_tokens.len()) else {
+                    return Err(SubmitError {
+                        error: WarpError::with_detail(
+                            sys::WARP_ERR_INVALID_ARG,
+                            "prompt_tokens length exceeds u32::MAX",
+                        ),
+                        staging_lease,
+                        grammar_matcher,
+                    });
+                };
+                (
+                    if req.prompt_tokens.is_empty() {
+                        ptr::null()
+                    } else {
+                        req.prompt_tokens.as_ptr()
+                    },
+                    count,
+                )
+            }
+        };
+
+        let Ok(logit_bias_count) = u32::try_from(req.logit_biases.len()) else {
+            return Err(SubmitError {
+                error: WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    "logit_biases length exceeds u32::MAX",
+                ),
+                staging_lease,
+                grammar_matcher,
+            });
+        };
+
+        let raw_req = sys::warp_request_t {
+            task_kind: req.task_kind as u32,
+            request_id: req.request_id,
+            model_id: c_model_id.as_ptr(),
+            prompt_tokens: prompt_ptr,
+            logit_biases: if req.logit_biases.is_empty() {
+                ptr::null()
+            } else {
+                req.logit_biases.as_ptr()
+            },
+            grammar_matcher: grammar_matcher
+                .as_ref()
+                .map_or(ptr::null_mut(), LlgMatcherGuard::as_mut_ptr),
+            staging_lease_handle: staging_lease
+                .as_ref()
+                .map_or(0, |lease| lease.handle().get()),
+            seed: req.seed,
+            prompt_token_count: prompt_count,
+            logit_bias_count,
+            max_new_tokens: req.max_new_tokens,
+            priority: req.priority as u32,
+            flags: req.flags,
+            top_logprobs: req.top_logprobs,
+            temperature: req.temperature,
+            top_k: req.top_k,
+            top_p: req.top_p,
+            min_p: req.min_p,
+            reasoning_effort: req.reasoning_effort as u32,
+            reasoning_budget_tokens: req.reasoning_budget_tokens,
+            answer_room: req.answer_room,
+            soft_stop_tokens: req.soft_stop_tokens,
+            thinking_loop_tokens: req.thinking_loop_tokens,
+            score_chunk_size: req.score_chunk_size,
+            score_lm_head_micro_batch: req.score_lm_head_micro_batch,
+            ..Default::default()
+        };
+
+        // SAFETY: All pointers in `raw_req` stay live during `warp_submit`. Ownership of
+        // `staging_lease` and `grammar_matcher` transfers to C++ strictly when `WARP_OK`.
+        unsafe { self.submit_raw(&raw_req, staging_lease, grammar_matcher) }
+    }
+
+    /// Low-level submission helper that enforces atomic RAII ownership transfer:
+    /// `staging_lease` and `grammar_matcher` are disarmed ONLY when `warp_submit == WARP_OK`.
+    ///
+    /// # Safety
+    /// All pointer fields in `req` must be valid for the duration of `warp_submit`, and
+    /// `req.staging_lease_handle` / `req.grammar_matcher` must match `staging_lease` and
+    /// `grammar_matcher` when provided.
+    pub unsafe fn submit_raw(
+        &self,
+        req: &sys::warp_request_t,
+        mut staging_lease: Option<StagingLease>,
+        grammar_matcher: Option<LlgMatcherGuard>,
+    ) -> Result<(), SubmitError> {
+        let status = unsafe { sys::warp_submit(self.raw.as_ptr(), req) };
+        if status == sys::WARP_OK {
+            if let Some(ref mut lease) = staging_lease {
+                lease.disarm();
+            }
+            if let Some(matcher) = grammar_matcher {
+                let (_, owner) = matcher.into_raw_parts();
+                if let Some(owner) = owner {
+                    self.pin_callback_owner(owner);
+                }
+            }
+            Ok(())
+        } else {
+            Err(SubmitError {
+                error: WarpError::from_status(status),
+                staging_lease,
+                grammar_matcher,
+            })
+        }
+    }
+
+    /// Drains up to `out.len()` events from `pipeline`'s SPSC ring.
+    ///
+    /// # Safety
+    /// The underlying C++ ring is single-consumer per pipeline. Callers must guarantee that no
+    /// other consumer drains the same `pipeline` concurrently (e.g. by holding the exclusive
+    /// consumer claim via `EventReactor`).
+    pub unsafe fn drain_events(
+        &self,
+        pipeline: WarpPipeline,
+        out: &mut [sys::warp_event_t],
+    ) -> Result<usize, WarpError> {
+        let capacity = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        let mut count = 0u32;
+        let ptr = if capacity == 0 {
+            ptr::null_mut()
+        } else {
+            out.as_mut_ptr()
+        };
+        // SAFETY: `out` holds `capacity` writable `warp_event_t` slots.
+        let status = unsafe {
+            sys::warp_drain_events(
+                self.raw.as_ptr(),
+                pipeline.to_raw(),
+                ptr,
+                capacity,
+                &mut count,
+            )
+        };
+        check_status(status)?;
+        Ok(count as usize)
+    }
+
+    pub fn cancel(&self, request_id: u64) -> Result<(), WarpError> {
+        // SAFETY: `self.raw` is a live engine handle.
+        let status = unsafe { sys::warp_cancel(self.raw.as_ptr(), request_id) };
+        check_status(status)
+    }
+
+    pub fn answer_now(&self, request_id: u64) -> Result<(), WarpError> {
+        // SAFETY: `self.raw` is a live engine handle.
+        let status = unsafe { sys::warp_answer_now(self.raw.as_ptr(), request_id) };
+        check_status(status)
+    }
+
+    pub fn metrics(&self) -> Result<sys::warp_engine_metrics_t, WarpError> {
+        let mut out = sys::warp_engine_metrics_t::default();
+        // SAFETY: `self.raw` is live and `out` has valid `struct_size`.
+        let status = unsafe { sys::warp_engine_metrics(self.raw.as_ptr(), &mut out) };
+        check_status(status)?;
+        Ok(out)
+    }
+
+    pub fn cache_clear(&self, model_id: Option<&str>) -> Result<(), WarpError> {
+        let c_id = match model_id {
+            Some(id) => Some(CString::new(id).map_err(|_| {
+                WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "model_id contains NUL")
+            })?),
+            None => None,
+        };
+        let ptr = c_id.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        // SAFETY: `self.raw` is live and `ptr` is either NULL or a valid NUL-terminated string.
+        let status = unsafe { sys::warp_cache_clear(self.raw.as_ptr(), ptr) };
+        check_status(status)
+    }
+}
+
+impl Drop for WarpEngine {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was created by `warp_engine_create` and all dependent RAII guards
+        // hold `Arc<WarpEngine>`, guaranteeing destruction runs after all leases/slabs/reactors.
+        unsafe {
+            let _ = sys::warp_engine_destroy(self.raw.as_ptr());
+        }
+    }
+}
+
+pub struct StagingLease {
+    engine: Arc<WarpEngine>,
+    handle: Option<NonZeroU64>,
+    data: NonNull<u8>,
+    capacity_bytes: u64,
+    staged_token_count: u32,
+}
+
+// SAFETY: A `StagingLease` uniquely owns a disjoint extent in pinned host staging memory.
+unsafe impl Send for StagingLease {}
+
+impl StagingLease {
+    pub fn handle(&self) -> NonZeroU64 {
+        self.handle.expect("StagingLease already transferred")
+    }
+
+    pub fn capacity_bytes(&self) -> u64 {
+        self.capacity_bytes
+    }
+
+    pub fn staged_token_count(&self) -> u32 {
+        self.staged_token_count
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        let len = usize::try_from(self.capacity_bytes).expect("lease capacity fits in usize");
+        // SAFETY: `self.data` points to `capacity_bytes` exclusively owned writable bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.data.as_ptr(), len) }
+    }
+
+    /// Copies `tokens` into the beginning of this pinned lease and returns the pinned pointer
+    /// inside the lease for zero-copy `warp_request_t::prompt_tokens` handoff.
+    pub fn write_i32_slice(&mut self, tokens: &[i32]) -> Result<*const i32, WarpError> {
+        let token_count = u32::try_from(tokens.len()).map_err(|_| {
+            WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "token slice exceeds u32::MAX")
+        })?;
+        let byte_len = tokens
+            .len()
+            .checked_mul(size_of::<i32>())
+            .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+        if (byte_len as u64) > self.capacity_bytes {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "token slice exceeds staging lease capacity",
+            ));
+        }
+        let base_ptr = self.data.as_ptr();
+        if !(base_ptr as usize).is_multiple_of(align_of::<i32>()) {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INTERNAL,
+                "staging lease base pointer is not 4-byte aligned",
+            ));
+        }
+        if !tokens.is_empty() {
+            // SAFETY: Destination has `byte_len <= capacity_bytes`, is 4-byte aligned, and does
+            // not alias `tokens`.
+            unsafe {
+                ptr::copy_nonoverlapping(tokens.as_ptr().cast::<u8>(), base_ptr, byte_len);
+            }
+        }
+        self.staged_token_count = token_count;
+        Ok(base_ptr.cast::<i32>() as *const i32)
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.handle = None;
+    }
+}
+
+impl Drop for StagingLease {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: `self.engine` is alive and `handle` was not transferred to C++.
+            unsafe {
+                let _ = sys::warp_staging_release(self.engine.as_ptr(), handle.get());
+            }
+        }
+    }
+}
+
+pub struct OutputSlabGuard {
+    engine: Arc<WarpEngine>,
+    handle: Option<NonZeroU64>,
+    data: *const c_void,
+    bytes: u32,
+    kind: u8,
+}
+
+// SAFETY: `OutputSlabGuard` owns a read-only output slab slot until `Drop` returns it via
+// `OutputSlabPool::release` (lock-free MPSC return ring).
+unsafe impl Send for OutputSlabGuard {}
+unsafe impl Sync for OutputSlabGuard {}
+
+impl OutputSlabGuard {
+    /// Wraps an output slab handle from `event` in an RAII guard.
+    ///
+    /// # Safety
+    /// `event` must come directly from `warp_drain_events` on `engine`, and ownership of
+    /// `event.output_slab_handle` must be transferred into an `OutputSlabGuard` at most once.
+    pub(crate) unsafe fn from_event(
+        engine: Arc<WarpEngine>,
+        event: &sys::warp_event_t,
+    ) -> Option<Self> {
+        let handle = NonZeroU64::new(event.output_slab_handle)?;
+        Some(Self {
+            engine,
+            handle: Some(handle),
+            data: event.output_slab_data,
+            bytes: event.output_slab_bytes,
+            kind: event.output_slab_kind,
+        })
+    }
+
+    pub fn handle(&self) -> NonZeroU64 {
+        self.handle.expect("OutputSlabGuard already released")
+    }
+
+    pub fn bytes(&self) -> u32 {
+        self.bytes
+    }
+
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        if self.data.is_null() || self.bytes == 0 {
+            return &[];
+        }
+        // SAFETY: `self.data` points to `self.bytes` initialized read-only slab bytes.
+        unsafe { std::slice::from_raw_parts(self.data.cast::<u8>(), self.bytes as usize) }
+    }
+
+    pub fn as_top_logprobs(&self, count: usize) -> &[sys::warp_top_logprob_t] {
+        if count == 0
+            || self.data.is_null()
+            || self.kind != sys::WARP_SLAB_TOP_LOGPROBS as u8
+            || !(self.data as usize).is_multiple_of(align_of::<sys::warp_top_logprob_t>())
+        {
+            return &[];
+        }
+        let max_count = (self.bytes as usize) / size_of::<sys::warp_top_logprob_t>();
+        let len = count.min(max_count);
+        // SAFETY: `self.data` is aligned and holds at least `len` `warp_top_logprob_t` entries.
+        unsafe { std::slice::from_raw_parts(self.data.cast::<sys::warp_top_logprob_t>(), len) }
+    }
+}
+
+impl Drop for OutputSlabGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: `self.engine` is alive and `handle` is released exactly once.
+            unsafe {
+                let _ = sys::warp_output_release(self.engine.as_ptr(), handle.get());
+            }
+        }
+    }
+}
+
+pub struct RequestCancelGuard {
+    engine: Arc<WarpEngine>,
+    request_id: u64,
+    active: bool,
+}
+
+impl RequestCancelGuard {
+    pub fn new(engine: Arc<WarpEngine>, request_id: u64) -> Self {
+        Self {
+            engine,
+            request_id,
+            active: true,
+        }
+    }
+
+    pub fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for RequestCancelGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.engine.cancel(self.request_id);
+        }
+    }
+}
+
+#[cfg(test)]
+impl WarpEngine {
+    pub(crate) fn new_dangling_for_test(addr: usize) -> std::mem::ManuallyDrop<Arc<Self>> {
+        let raw = NonNull::new(ptr::without_provenance_mut(addr)).expect("non-zero test address");
+        std::mem::ManuallyDrop::new(Arc::new(Self {
+            raw,
+            consumer_claimed: [AtomicBool::new(false), AtomicBool::new(false)],
+            callback_owners: Mutex::new(HashMap::new()),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consumer_claim_is_exclusive_per_pipeline() {
+        let engine = WarpEngine::new_dangling_for_test(0x1000);
+        assert!(engine.try_claim_consumer(WarpPipeline::A));
+        assert!(!engine.try_claim_consumer(WarpPipeline::A));
+        assert!(engine.try_claim_consumer(WarpPipeline::B));
+        assert!(!engine.try_claim_consumer(WarpPipeline::B));
+
+        engine.release_consumer(WarpPipeline::A);
+        assert!(engine.try_claim_consumer(WarpPipeline::A));
+        assert!(!engine.try_claim_consumer(WarpPipeline::B));
+
+        engine.release_consumer(WarpPipeline::A);
+        engine.release_consumer(WarpPipeline::B);
+    }
+
+    #[test]
+    fn submit_rejects_staging_lease_from_different_engine() {
+        let engine_a = WarpEngine::new_dangling_for_test(0x2000);
+        let engine_b = WarpEngine::new_dangling_for_test(0x3000);
+
+        let lease = StagingLease {
+            engine: Arc::clone(&engine_a),
+            handle: NonZeroU64::new(42),
+            data: NonNull::dangling(),
+            capacity_bytes: 64,
+            staged_token_count: 0,
+        };
+        let req = WarpRequest::generate(1, "model", &[1, 2, 3]);
+
+        let mut err = engine_b
+            .submit(&req, Some(lease), None)
+            .expect_err("cross-engine staging lease must be rejected");
+        assert_eq!(err.error.status(), sys::WARP_ERR_INVALID_HANDLE);
+        let mut returned_lease = err
+            .staging_lease
+            .take()
+            .expect("failed submit must return staging_lease intact");
+        assert_eq!(returned_lease.handle().get(), 42);
+        // Disarm before drop so StagingLease::drop does not call C++ on the test handle.
+        returned_lease.disarm();
+    }
+
+    #[test]
+    fn pin_callback_owner_deduplicates_and_retains_arc() {
+        let engine = WarpEngine::new_dangling_for_test(0x4000);
+        let owner: Arc<dyn Any + Send + Sync> = Arc::new(42u32);
+        assert_eq!(Arc::strong_count(&owner), 1);
+
+        engine.pin_callback_owner(Arc::clone(&owner));
+        engine.pin_callback_owner(Arc::clone(&owner));
+        assert_eq!(Arc::strong_count(&owner), 2);
+        assert_eq!(engine.callback_owners.lock().unwrap().len(), 1);
+    }
+}

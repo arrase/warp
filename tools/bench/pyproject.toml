@@ -12,6 +12,8 @@ dependencies = []
 [project.scripts]
 bench-diff = "warp_bench.bench_diff:main"
 bench-suite = "warp_bench.bench_suite:main"
+bench-serve = "warp_bench.bench_serve:main"
+bench-compete = "warp_bench.bench_compete:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/warp_bench"]
