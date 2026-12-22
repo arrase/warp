@@ -188,11 +188,9 @@ class SchedulerCore {
 
     void admit_waiting();
     void release_slot(size_t slot_idx);
-    void rollback_prefix_cache_stats(const RequestSlot& slot) noexcept;
     void defer_slot(size_t slot_idx, std::vector<DeferredSlot>& deferred);
     [[nodiscard]] bool defer_unstarted_prefills(size_t exclude_idx, uint64_t min_admission_seq,
                                                 std::vector<DeferredSlot>& deferred);
-    void restore_deferred_to_waiting(std::vector<DeferredSlot>& deferred);
     [[nodiscard]] warp_status_t reject_slot_capacity(size_t slot_idx, StepPlan& out_plan);
     [[nodiscard]] std::optional<warp_status_t>
     try_plan_prefill_slot(size_t slot_idx, std::vector<DeferredSlot>& deferred, StepPlan& out_plan);
@@ -204,7 +202,6 @@ class SchedulerCore {
     [[nodiscard]] warp_status_t plan_next_step_impl(StepPlan& out_plan,
                                                     std::vector<DeferredSlot>& deferred);
     [[nodiscard]] bool has_request_id(uint64_t request_id) const noexcept;
-    [[nodiscard]] bool can_use_graph_for_bucket(int bucket_rows) const noexcept;
 
     SchedulerConfig config_{};
     PrefixCache& prefix_cache_;

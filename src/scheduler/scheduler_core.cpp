@@ -232,28 +232,31 @@ void SchedulerCore::admit_waiting() {
     }
 }
 
-bool SchedulerCore::can_use_graph_for_bucket(int bucket_rows) const noexcept {
-    if (!config_.enable_cuda_graphs || bucket_rows <= 0) {
+namespace {
+
+[[nodiscard]] bool can_use_graph_for_bucket(const SchedulerConfig& config,
+                                            const std::unordered_set<int>& captured_buckets,
+                                            const CudaGraphsPoolBudget& graphs_budget,
+                                            int bucket_rows) noexcept {
+    if (!config.enable_cuda_graphs || bucket_rows <= 0) {
         return false;
     }
-    if (captured_buckets_.contains(bucket_rows)) {
+    if (captured_buckets.contains(bucket_rows)) {
         return true;
     }
-    return graphs_budget_.available_bytes() >= kEstimatedBytesPerGraph;
+    return graphs_budget.available_bytes() >= kEstimatedBytesPerGraph;
 }
 
-void SchedulerCore::rollback_prefix_cache_stats(const RequestSlot& slot) noexcept {
+} // namespace
+
+void SchedulerCore::defer_slot(size_t slot_idx, std::vector<DeferredSlot>& deferred) {
+    RequestSlot& slot = slots_[slot_idx];
     if (slot.prefix_hit_tokens > 0) {
         --prefix_cache_hits_;
         prefix_cache_hit_tokens_ -= static_cast<uint64_t>(slot.prefix_hit_tokens);
     } else {
         --prefix_cache_misses_;
     }
-}
-
-void SchedulerCore::defer_slot(size_t slot_idx, std::vector<DeferredSlot>& deferred) {
-    RequestSlot& slot = slots_[slot_idx];
-    rollback_prefix_cache_stats(slot);
     deferred.push_back(DeferredSlot{
         .admission_seq = slot.admission_seq,
         .req = request_from_slot(slot),
@@ -273,18 +276,6 @@ bool SchedulerCore::defer_unstarted_prefills(size_t exclude_idx, uint64_t min_ad
         }
     }
     return deferred_any;
-}
-
-void SchedulerCore::restore_deferred_to_waiting(std::vector<DeferredSlot>& deferred) {
-    if (deferred.empty()) {
-        return;
-    }
-    std::ranges::sort(deferred, [](const DeferredSlot& a, const DeferredSlot& b) noexcept {
-        return a.admission_seq > b.admission_seq;
-    });
-    for (DeferredSlot& entry : deferred) {
-        waiting_.push_front(std::move(entry.req));
-    }
 }
 
 warp_status_t SchedulerCore::reject_slot_capacity(size_t slot_idx, StepPlan& out_plan) {
@@ -337,7 +328,14 @@ warp_status_t SchedulerCore::plan_next_step(StepPlan& out_plan) {
 
     std::vector<DeferredSlot> deferred;
     const warp_status_t st = plan_next_step_impl(out_plan, deferred);
-    restore_deferred_to_waiting(deferred);
+    if (!deferred.empty()) {
+        std::ranges::sort(deferred, [](const DeferredSlot& a, const DeferredSlot& b) noexcept {
+            return a.admission_seq > b.admission_seq;
+        });
+        for (DeferredSlot& entry : deferred) {
+            waiting_.push_front(std::move(entry.req));
+        }
+    }
     return st;
 }
 
@@ -439,7 +437,8 @@ warp_status_t SchedulerCore::plan_decode_step(std::vector<size_t> decode_slots,
     DecodePlan& dec = out_plan.decode;
     dec.live_rows = total_live_rows;
     dec.graph_bucket_rows = bucket_rows;
-    dec.use_cuda_graph = can_use_graph_for_bucket(bucket_rows);
+    dec.use_cuda_graph =
+        can_use_graph_for_bucket(config_, captured_buckets_, graphs_budget_, bucket_rows);
     dec.slot_indices = std::move(decode_slots);
     dec.slot_slices = std::move(slices);
     dec.token_ids.assign(bucket_u, -1);

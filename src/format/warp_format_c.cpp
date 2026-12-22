@@ -48,7 +48,7 @@ template <typename Fn> [[nodiscard]] warp_status_t format_ffi_guard(Fn&& fn) noe
 }
 
 [[nodiscard]] warp_status_t read_section_impl(const warp_format_file_t* file, const char* name,
-                                              void* out_buf, uint64_t buf_capacity,
+                                              std::byte* out_buf, uint64_t buf_capacity,
                                               uint64_t* out_bytes) {
     if (out_bytes != nullptr) {
         *out_bytes = 0ULL;
@@ -70,7 +70,7 @@ template <typename Fn> [[nodiscard]] warp_status_t format_ffi_guard(Fn&& fn) noe
     }
 
     const warp::Result<warp::WarpReadStats> read_res = file->file.read_chunk_into(
-        sec->offset, sec->size, static_cast<std::byte*>(out_buf), warp::WarpReadMode::BufferedOnly);
+        sec->offset, sec->size, out_buf, warp::WarpReadMode::BufferedOnly);
     if (!read_res.ok()) {
         return WARP_ERR_IO;
     }
@@ -155,7 +155,8 @@ warp_status_t warp_format_read_section(const warp_format_file_t* file, const cha
                                        void* out_buf, uint64_t buf_capacity,
                                        uint64_t* out_bytes) noexcept {
     return format_ffi_guard([file, name, out_buf, buf_capacity, out_bytes] {
-        return read_section_impl(file, name, out_buf, buf_capacity, out_bytes);
+        return read_section_impl(file, name, static_cast<std::byte*>(out_buf), buf_capacity,
+                                 out_bytes);
     });
 }
 

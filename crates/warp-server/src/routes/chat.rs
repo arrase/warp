@@ -477,6 +477,51 @@ impl StopMatcher {
     }
 }
 
+#[derive(Default)]
+struct TokenUsageCounters {
+    completion_tokens: u32,
+    reasoning_tokens: u32,
+    cached_tokens: u32,
+}
+
+struct DecodedTokenStep {
+    deltas: Vec<ParsedDelta>,
+    token_logprob: Option<TokenLogprob>,
+}
+
+fn decode_token_event(
+    item: &ReceivedEvent,
+    is_finished: bool,
+    include_logprobs: bool,
+    model: &dyn ModelHandle,
+    parser: &mut Gemma4StreamParser,
+    usage: &mut TokenUsageCounters,
+) -> DecodedTokenStep {
+    let ev = item.event;
+    record_token_usage(
+        &ev,
+        &mut usage.completion_tokens,
+        &mut usage.reasoning_tokens,
+        &mut usage.cached_tokens,
+    );
+    let raw_bytes = model.token_bytes(ev.token_id);
+    let mut deltas = Vec::new();
+    parser.push_token(ev.token_id, raw_bytes, &mut deltas);
+    let token_logprob = maybe_build_token_logprob(
+        include_logprobs,
+        &ev,
+        is_finished,
+        raw_bytes,
+        &item.top_logprobs,
+        model,
+        parser,
+    );
+    DecodedTokenStep {
+        deltas,
+        token_logprob,
+    }
+}
+
 pin_project! {
     struct CancelOnDropStream {
         rx: EventStreamRx,
@@ -492,9 +537,7 @@ pin_project! {
         parser: Gemma4StreamParser,
         pending_frames: VecDeque<Event>,
         pending_logprobs: Vec<TokenLogprob>,
-        completion_tokens: u32,
-        reasoning_tokens: u32,
-        cached_tokens: u32,
+        usage: TokenUsageCounters,
         stream_done: bool,
     }
 }
@@ -549,9 +592,7 @@ impl CancelOnDropStream {
             parser,
             pending_frames,
             pending_logprobs: Vec::new(),
-            completion_tokens: 0,
-            reasoning_tokens: 0,
-            cached_tokens: 0,
+            usage: TokenUsageCounters::default(),
             stream_done: false,
         }
     }
@@ -574,38 +615,25 @@ impl CancelOnDropStream {
     }
 
     fn process_token_event(&mut self, item: ReceivedEvent, is_finished: bool) {
-        let ev = item.event;
         self.lifecycle.observe_first_token();
-        record_token_usage(
-            &ev,
-            &mut self.completion_tokens,
-            &mut self.reasoning_tokens,
-            &mut self.cached_tokens,
-        );
-
-        let raw_bytes = self.model.token_bytes(ev.token_id);
-        let mut deltas = Vec::new();
-        self.parser.push_token(ev.token_id, raw_bytes, &mut deltas);
-
-        let token_logprob = maybe_build_token_logprob(
-            self.include_logprobs,
-            &ev,
+        let step = decode_token_event(
+            &item,
             is_finished,
-            raw_bytes,
-            &item.top_logprobs,
+            self.include_logprobs,
             self.model.as_ref(),
-            &self.parser,
+            &mut self.parser,
+            &mut self.usage,
         );
 
-        let chunk_delta = build_chunk_delta(deltas, &mut self.stop_matcher);
+        let chunk_delta = build_chunk_delta(step.deltas, &mut self.stop_matcher);
         let emitted_any = !chunk_delta.is_empty();
 
         if self.stop_matcher.matched {
-            self.finish_on_stop_sequence(chunk_delta, emitted_any, token_logprob);
+            self.finish_on_stop_sequence(chunk_delta, emitted_any, step.token_logprob);
             return;
         }
 
-        if let Some(lp) = token_logprob {
+        if let Some(lp) = step.token_logprob {
             self.pending_logprobs.push(lp);
         }
         if emitted_any {
@@ -613,7 +641,7 @@ impl CancelOnDropStream {
             self.push_delta_chunk(chunk_delta, logprobs, None);
         }
         if is_finished {
-            self.finalize_stream(ev.finish_reason, false);
+            self.finalize_stream(item.event.finish_reason, false);
         }
     }
 
@@ -649,7 +677,7 @@ impl CancelOnDropStream {
             error_message = %err.body.message,
             "streaming generation terminated with error"
         );
-        self.lifecycle.mark_finished(self.completion_tokens);
+        self.lifecycle.mark_finished(self.usage.completion_tokens);
         self.pending_logprobs.clear();
         let json = serde_json::to_string(&ErrorEnvelope { error: err.body })
             .expect("ErrorEnvelope serialization is infallible");
@@ -688,7 +716,7 @@ impl CancelOnDropStream {
 
         // Remove from active_requests BEFORE emitting terminal frames so a client sending
         // `answer-now` right after `[DONE]` deterministically observes 404.
-        self.lifecycle.mark_finished(self.completion_tokens);
+        self.lifecycle.mark_finished(self.usage.completion_tokens);
 
         self.push_delta_chunk(ChunkDelta::default(), None, Some(finish_str.to_owned()));
 
@@ -701,9 +729,9 @@ impl CancelOnDropStream {
                 choices: Vec::new(),
                 usage: Some(Usage::new(
                     self.prompt_tokens,
-                    self.completion_tokens,
-                    self.cached_tokens,
-                    self.reasoning_tokens,
+                    self.usage.completion_tokens,
+                    self.usage.cached_tokens,
+                    self.usage.reasoning_tokens,
                 )),
             };
             self.pending_frames
@@ -772,9 +800,7 @@ struct NonStreamingCollector {
     raw_tool_calls: Vec<ToolCall>,
     collected_logprobs: Vec<TokenLogprob>,
     pending_logprobs: Vec<TokenLogprob>,
-    completion_tokens: u32,
-    reasoning_tokens: u32,
-    cached_tokens: u32,
+    usage: TokenUsageCounters,
     raw_finish: u8,
     stopped_by_sequence: bool,
     saw_terminal: bool,
@@ -797,9 +823,7 @@ impl NonStreamingCollector {
             raw_tool_calls: Vec::new(),
             collected_logprobs: Vec::new(),
             pending_logprobs: Vec::new(),
-            completion_tokens: 0,
-            reasoning_tokens: 0,
-            cached_tokens: 0,
+            usage: TokenUsageCounters::default(),
             raw_finish: sys::WARP_FINISH_STOP as u8,
             stopped_by_sequence: false,
             saw_terminal: false,
@@ -815,7 +839,7 @@ impl NonStreamingCollector {
         let is_finished = (ev.flags & sys::WARP_EVENT_FLAG_FINISHED) != 0;
 
         if is_terminal_error_event(&ev, is_finished) {
-            lifecycle.mark_finished(self.completion_tokens);
+            lifecycle.mark_finished(self.usage.completion_tokens);
             return Err(event_to_api_error(&ev));
         }
 
@@ -836,31 +860,18 @@ impl NonStreamingCollector {
         is_finished: bool,
         lifecycle: &mut RequestLifecycleGuard,
     ) -> bool {
-        let ev = item.event;
         lifecycle.observe_first_token();
-        record_token_usage(
-            &ev,
-            &mut self.completion_tokens,
-            &mut self.reasoning_tokens,
-            &mut self.cached_tokens,
-        );
-
-        let raw_bytes = self.model.token_bytes(ev.token_id);
-        let mut deltas = Vec::new();
-        self.parser.push_token(ev.token_id, raw_bytes, &mut deltas);
-
-        let token_logprob = maybe_build_token_logprob(
-            self.include_logprobs,
-            &ev,
+        let step = decode_token_event(
+            &item,
             is_finished,
-            raw_bytes,
-            &item.top_logprobs,
+            self.include_logprobs,
             self.model.as_ref(),
-            &self.parser,
+            &mut self.parser,
+            &mut self.usage,
         );
 
         let emitted_any = accumulate_non_streaming_deltas(
-            deltas,
+            step.deltas,
             &mut self.stop_matcher,
             &mut self.content,
             &mut self.reasoning,
@@ -868,11 +879,11 @@ impl NonStreamingCollector {
         );
 
         if self.stop_matcher.matched {
-            self.commit_stop_sequence(emitted_any, token_logprob, lifecycle);
+            self.commit_stop_sequence(emitted_any, step.token_logprob, lifecycle);
             return true;
         }
 
-        if let Some(lp) = token_logprob {
+        if let Some(lp) = step.token_logprob {
             self.pending_logprobs.push(lp);
         }
         if emitted_any {
@@ -881,7 +892,7 @@ impl NonStreamingCollector {
 
         if is_finished {
             self.saw_terminal = true;
-            self.raw_finish = ev.finish_reason;
+            self.raw_finish = item.event.finish_reason;
             return true;
         }
         false
@@ -967,9 +978,9 @@ impl NonStreamingCollector {
             }],
             usage: Usage::new(
                 prompt_tokens,
-                self.completion_tokens,
-                self.cached_tokens,
-                self.reasoning_tokens,
+                self.usage.completion_tokens,
+                self.usage.cached_tokens,
+                self.usage.reasoning_tokens,
             ),
         }
     }
@@ -1055,7 +1066,7 @@ async fn collect_non_streaming(
     }
 
     if !collector.saw_terminal {
-        lifecycle.mark_finished(collector.completion_tokens);
+        lifecycle.mark_finished(collector.usage.completion_tokens);
         return Err(ApiError::internal("generation terminated unexpectedly"));
     }
 
@@ -1067,7 +1078,7 @@ async fn collect_non_streaming(
         collector.stopped_by_sequence || collector.stop_matcher.matched,
         completed_count,
     );
-    lifecycle.mark_finished(collector.completion_tokens);
+    lifecycle.mark_finished(collector.usage.completion_tokens);
 
     Ok(collector.into_response(
         external_id,
