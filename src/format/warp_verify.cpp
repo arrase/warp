@@ -620,8 +620,9 @@ Result<bool> verify_nvfp4_tensor_scales(int fd, const WarpTensorDesc& desc,
 void verify_quantized_scales(int fd, std::span<const SectionEntry> active_sections,
                              const WarpTensorIndex& index, std::vector<std::byte>& buf,
                              std::vector<std::string>& errors) {
+    using enum WarpCodec;
     for (const WarpTensorDesc& desc : index.tensors) {
-        if (desc.codec != WarpCodec::MXFP8 && desc.codec != WarpCodec::NVFP4_PLANES) {
+        if (desc.codec != MXFP8 && desc.codec != NVFP4_PLANES) {
             continue;
         }
         const SectionEntry* sec = find_active_section(active_sections, desc.section);
@@ -631,7 +632,7 @@ void verify_quantized_scales(int fd, std::span<const SectionEntry> active_sectio
         }
 
         const uint64_t scales_file_offset = sec->offset + desc.scales_offset;
-        if (auto res = (desc.codec == WarpCodec::MXFP8)
+        if (auto res = (desc.codec == MXFP8)
                            ? verify_mxfp8_tensor_scales(fd, desc, scales_file_offset, buf)
                            : verify_nvfp4_tensor_scales(fd, desc, scales_file_offset, buf);
             !res.ok()) {
