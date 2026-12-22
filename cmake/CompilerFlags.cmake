@@ -71,3 +71,35 @@ macro(warp_apply_compiler_flags)
     add_link_options(--coverage)
   endif()
 endmacro()
+
+function(warp_enable_sm120a_real target)
+  cmake_parse_arguments(ARG "SKIP_STACK_CHECK" "MAX_SMEM_BYTES;MAX_REGS_PER_THREAD" "" ${ARGN})
+  set_target_properties(${target} PROPERTIES
+    CUDA_ARCHITECTURES 120a-real
+    CUDA_RUNTIME_LIBRARY Static
+    CUDA_SEPARABLE_COMPILATION OFF
+  )
+  target_compile_options(${target} PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=--warn-on-spills>
+  )
+  get_target_property(_target_type ${target} TYPE)
+  if(NOT ARG_SKIP_STACK_CHECK AND _target_type STREQUAL "STATIC_LIBRARY")
+    set(_check_args
+      "-DTARGET_FILE=$<TARGET_FILE:${target}>"
+      "-DEXPECTED_ARCH=sm_120a"
+    )
+    if(DEFINED ARG_MAX_SMEM_BYTES AND NOT ARG_MAX_SMEM_BYTES STREQUAL "")
+      list(APPEND _check_args "-DMAX_SMEM_BYTES=${ARG_MAX_SMEM_BYTES}")
+    endif()
+    if(DEFINED ARG_MAX_REGS_PER_THREAD AND NOT ARG_MAX_REGS_PER_THREAD STREQUAL "")
+      list(APPEND _check_args "-DMAX_REGS_PER_THREAD=${ARG_MAX_REGS_PER_THREAD}")
+    endif()
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND "${CMAKE_COMMAND}"
+        ${_check_args}
+        -P "${CMAKE_SOURCE_DIR}/cmake/check_kernel_stack.cmake"
+      COMMENT "Auditing ${target} resource usage and sm_120a ABI"
+      VERBATIM
+    )
+  endif()
+endfunction()

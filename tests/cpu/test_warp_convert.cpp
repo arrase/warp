@@ -18,6 +18,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
@@ -149,6 +150,7 @@ TEST(WarpConvertVerifyTest, SingleFileAndShardedRoundtripBitExactParity) {
         EXPECT_EQ(meta.at("upstream_repo").get<std::string>(),
                   "google/gemma-4-12B-it-qat-q4_0-unquantized");
         EXPECT_EQ(meta.at("upstream_revision").get<std::string>(), "deadbeef1234");
+        EXPECT_EQ(meta.at("embed_placement").get<std::string>(), "vram");
         EXPECT_EQ(meta.at("tokenizer_format").get<std::string>(), "hf_tokenizer_json");
         EXPECT_TRUE(meta.at("capabilities").at("tie_word_embeddings").get<bool>());
         EXPECT_FALSE(meta.at("capabilities").at("vision").get<bool>());
@@ -540,15 +542,52 @@ TEST(CliParserTest, ParsesConvertAndVerifyArguments) {
         EXPECT_FALSE(res.options.convert.mxfp8_lm_head);
     }
 
-    // warp-convert --mxfp8-lm-head flag & usage text.
+    // warp-convert --mxfp8-lm-head, Phase 10 flags & usage text.
     {
-        const std::array<std::string_view, 5> args{
-            "--input", "/tmp/hf", "--output", "/tmp/out.warp", "--mxfp8-lm-head",
+        const std::array<std::string_view, 14> args{
+            "--input",           "/tmp/hf",
+            "--output",          "/tmp/out.warp",
+            "--mxfp8-lm-head",   "--fuse-gate-up",
+            "--calibration-dir", "/tmp/cal",
+            "--nvfp4-method",    "4over6",
+            "--fp8-method",      "mse",
+            "--device",          "2",
         };
         const ConvertCliParseResult res = parse_convert_cli_args(args);
         ASSERT_TRUE(res.ok()) << res.error;
         EXPECT_TRUE(res.options.convert.mxfp8_lm_head);
+        EXPECT_TRUE(res.options.convert.fuse_gate_up);
+        EXPECT_EQ(res.options.convert.calibration_dir, "/tmp/cal");
+        EXPECT_EQ(res.options.convert.nvfp4_method, Nvfp4QuantMethod::FourOverSix);
+        EXPECT_EQ(res.options.convert.fp8_method, Fp8QuantMethod::Mse);
+        EXPECT_EQ(res.options.convert.device_index, 2);
         EXPECT_NE(convert_cli_usage().find("--mxfp8-lm-head"), std::string_view::npos);
+        EXPECT_NE(convert_cli_usage().find("--calibration-dir"), std::string_view::npos);
+        EXPECT_NE(convert_cli_usage().find("--nvfp4-method"), std::string_view::npos);
+        EXPECT_NE(convert_cli_usage().find("--fp8-method"), std::string_view::npos);
+        EXPECT_NE(convert_cli_usage().find("--device"), std::string_view::npos);
+        EXPECT_NE(convert_cli_usage().find("--fuse-gate-up"), std::string_view::npos);
+        EXPECT_NE(convert_cli_usage().find("--no-fuse-gate-up"), std::string_view::npos);
+
+        const std::array<std::string_view, 5> no_fuse_args{
+            "--input", "/tmp/hf", "--output", "/tmp/out.warp", "--no-fuse-gate-up",
+        };
+        const ConvertCliParseResult no_fuse_res = parse_convert_cli_args(no_fuse_args);
+        ASSERT_TRUE(no_fuse_res.ok()) << no_fuse_res.error;
+        EXPECT_FALSE(no_fuse_res.options.convert.fuse_gate_up);
+
+        EXPECT_EQ(parse_nvfp4_quant_method("auto"), Nvfp4QuantMethod::Auto);
+        EXPECT_EQ(parse_nvfp4_quant_method("rtn"), Nvfp4QuantMethod::Rtn);
+        EXPECT_EQ(parse_nvfp4_quant_method("4over6"), Nvfp4QuantMethod::FourOverSix);
+        EXPECT_EQ(parse_nvfp4_quant_method("gptq"), Nvfp4QuantMethod::Gptq);
+        EXPECT_EQ(parse_nvfp4_quant_method("gptq-static"), Nvfp4QuantMethod::GptqStatic);
+        EXPECT_EQ(parse_nvfp4_quant_method("awq-lite-46"), Nvfp4QuantMethod::AwqLite46);
+        EXPECT_EQ(parse_nvfp4_quant_method("bogus"), std::nullopt);
+        EXPECT_EQ(parse_fp8_quant_method("auto"), Fp8QuantMethod::Auto);
+        EXPECT_EQ(parse_fp8_quant_method("absmax"), Fp8QuantMethod::Absmax);
+        EXPECT_EQ(parse_fp8_quant_method("mse"), Fp8QuantMethod::Mse);
+        EXPECT_EQ(parse_fp8_quant_method("gptq"), Fp8QuantMethod::Gptq);
+        EXPECT_EQ(parse_fp8_quant_method("bogus"), std::nullopt);
     }
 
     // warp-convert --help & errors.
@@ -566,6 +605,21 @@ TEST(CliParserTest, ParsesConvertAndVerifyArguments) {
             "--input", "/tmp/hf", "--output", "/tmp/out.warp", "--threads", "abc",
         };
         EXPECT_FALSE(parse_convert_cli_args(bad_threads).ok());
+
+        const std::array<std::string_view, 6> bad_nvfp4{
+            "--input", "/tmp/hf", "--output", "/tmp/out.warp", "--nvfp4-method", "nope",
+        };
+        EXPECT_FALSE(parse_convert_cli_args(bad_nvfp4).ok());
+
+        const std::array<std::string_view, 6> bad_fp8{
+            "--input", "/tmp/hf", "--output", "/tmp/out.warp", "--fp8-method", "nope",
+        };
+        EXPECT_FALSE(parse_convert_cli_args(bad_fp8).ok());
+
+        const std::array<std::string_view, 6> bad_dev{
+            "--input", "/tmp/hf", "--output", "/tmp/out.warp", "--device", "-1",
+        };
+        EXPECT_FALSE(parse_convert_cli_args(bad_dev).ok());
 
         const std::array<std::string_view, 1> unknown{"--bogus"};
         EXPECT_FALSE(parse_convert_cli_args(unknown).ok());
@@ -901,6 +955,7 @@ TEST(WarpConvertVerifyTest, Mxfp8LmHeadRoundtripMultiTileAndNanRejection) {
     auto meta_text = wf.read_section_text("meta");
     ASSERT_TRUE(meta_text.ok()) << meta_text.error;
     const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+    EXPECT_EQ(meta.at("embed_placement").get<std::string>(), "pinned_ram");
     const SectionEntry* dense_sec = wf.find_section("dense");
     ASSERT_NE(dense_sec, nullptr);
     EXPECT_EQ(meta.at("footprint").at("dense").get<uint64_t>(), dense_sec->size);
@@ -971,6 +1026,298 @@ TEST(WarpConvertVerifyTest, Mxfp8LmHeadRoundtripMultiTileAndNanRejection) {
         const auto bad_res = convert_hf_to_warp(bad_opts);
         EXPECT_FALSE(bad_res.ok());
         EXPECT_FALSE(std::filesystem::exists(bad_out));
+    }
+}
+
+TEST(WarpConvertQwen35Test, ConvertsRealLayoutReadoutVisualStrippingLayerHooksAndFusedGateUp) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    // 1. Default real pplx-decider layout: language_model.* prefix, visual.* + model.visual.* +
+    //    lm_head stripped, readout.safetensors ("weight") + release-manifest.json, unfused MLP.
+    {
+        const auto ckpt_dir = tmp.path / "qwen35_unfused";
+        const std::vector<SyntheticTensor> tensors =
+            build_synthetic_qwen3_5_tensors("language_model.");
+        write_synthetic_qwen3_5_checkpoint(ckpt_dir, tensors, true, false, "weight", true);
+
+        const auto out_warp = tmp.path / "qwen35_unfused.warp";
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_warp;
+        opts.num_threads = 2U;
+        opts.nvfp4_method = Nvfp4QuantMethod::FourOverSix;
+        opts.fp8_method = Fp8QuantMethod::Absmax;
+        opts.fuse_gate_up = false;
+
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend backend = mock.make_ops();
+        const auto res = convert_hf_to_warp(opts, &backend);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_EQ(res.value->arch_id, WarpArchId::QWEN3_5);
+        EXPECT_EQ(res.value->model_id, "pplx-decider:4b");
+        EXPECT_EQ(res.value->section_count, 6U);
+        // 1 readout + 1 embed + 14 linear layer + 11 full layer + 1 final norm = 28.
+        EXPECT_EQ(res.value->tensor_count, 28U);
+        // 3 FP8 + 3 NVFP4 (layer 0) + 4 FP8 + 3 NVFP4 (layer 1) = 13 quantized tensors.
+        EXPECT_EQ(res.value->quantized_tensors, 13U);
+
+        // Verify 1-layer streaming lifecycle hooks and method propagation.
+        EXPECT_EQ(mock.max_concurrent_layers, 1);
+        EXPECT_EQ(mock.current_active_layers, 0);
+        EXPECT_EQ(mock.layer_event_strings(),
+                  (std::vector<std::string>{"begin:0", "end:0", "begin:1", "end:1"}));
+        EXPECT_EQ(mock.calibrated_names.size(), 13U);
+        EXPECT_EQ(mock.quantized_names.size(), 13U);
+        EXPECT_EQ(mock.observed_nvfp4_method, Nvfp4QuantMethod::FourOverSix);
+        EXPECT_EQ(mock.observed_fp8_method, Fp8QuantMethod::Absmax);
+
+        const VerifyReport quick = verify_warp_file(out_warp, VerifyOptions{.quick = true});
+        EXPECT_TRUE(quick.valid) << verify_report_to_text(quick);
+        const VerifyReport full =
+            verify_warp_file(out_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+        auto wf_res = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        const WarpFile& wf = *wf_res.value;
+
+        // Verify section ordering: meta, tokenizer, tensors.index, readout (4K), embeddings (2M), dense (2M).
+        ASSERT_EQ(wf.sections().size(), 6U);
+        EXPECT_EQ(section_entry_name(wf.sections()[0]), "meta");
+        EXPECT_EQ(section_entry_name(wf.sections()[1]), "tokenizer");
+        EXPECT_EQ(section_entry_name(wf.sections()[2]), "tensors.index");
+        EXPECT_EQ(section_entry_name(wf.sections()[3]), "readout");
+        EXPECT_EQ(wf.sections()[3].alignment, kWarpAlign4K);
+        EXPECT_EQ(section_entry_name(wf.sections()[4]), "embeddings");
+        EXPECT_EQ(wf.sections()[4].alignment, kWarpAlign2M);
+        EXPECT_EQ(section_entry_name(wf.sections()[5]), "dense");
+        EXPECT_EQ(wf.sections()[5].alignment, kWarpAlign2M);
+
+        auto meta_text = wf.read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_EQ(meta.at("arch").get<std::string>(), "qwen3_5");
+        EXPECT_EQ(meta.at("embed_placement").get<std::string>(), "pinned_ram");
+        EXPECT_DOUBLE_EQ(meta.at("readout_temperature").get<double>(), 1.3302962111834522);
+        EXPECT_EQ(meta.at("readout_protocol").get<std::string>(), "joint-chunked-readout-v1");
+        EXPECT_TRUE(meta.at("release_manifest").is_object());
+        EXPECT_TRUE(meta.at("capabilities").at("classify").get<bool>());
+        EXPECT_TRUE(meta.at("capabilities").at("readout_fast_path").get<bool>());
+        EXPECT_FALSE(meta.at("capabilities").at("vision").get<bool>());
+        EXPECT_EQ(meta.at("footprint").at("readout").get<uint64_t>(), wf.sections()[3].size);
+
+        auto idx_res = wf.load_tensor_index();
+        ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+        const WarpTensorIndex& idx = *idx_res.value;
+        ASSERT_EQ(idx.tensors.size(), 28U);
+
+        // Zero visual.* / model.visual.* / lm_head.* tensors survive conversion.
+        for (const WarpTensorDesc& desc : idx.tensors) {
+            EXPECT_EQ(desc.name.find("visual"), std::string::npos) << desc.name;
+            EXPECT_EQ(desc.name.find("lm_head"), std::string::npos) << desc.name;
+        }
+
+        // Verify readout descriptor and payload bytes match readout.safetensors.
+        const WarpTensorDesc* readout_desc = idx.find("readout.weight");
+        ASSERT_NE(readout_desc, nullptr);
+        EXPECT_EQ(readout_desc->section, "readout");
+        EXPECT_EQ(readout_desc->codec, WarpCodec::BF16);
+        EXPECT_EQ(readout_desc->shape, (std::vector<uint64_t>{16U, 128U}));
+        EXPECT_EQ(readout_desc->data_offset, 0ULL);
+
+        // Verify key codec assignments: in_proj_a/b BF16, in_proj_qkv/z/out_proj & q/k/v/o FP8,
+        // MLP projections NVFP4_PLANES.
+        const WarpTensorDesc* in_a =
+            idx.find("model.language_model.layers.0.linear_attn.in_proj_a.weight");
+        const WarpTensorDesc* in_b =
+            idx.find("model.language_model.layers.0.linear_attn.in_proj_b.weight");
+        const WarpTensorDesc* qkv0 =
+            idx.find("model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
+        const WarpTensorDesc* q1 =
+            idx.find("model.language_model.layers.1.self_attn.q_proj.weight");
+        const WarpTensorDesc* gate0 =
+            idx.find("model.language_model.layers.0.mlp.gate_proj.weight");
+        const WarpTensorDesc* down1 =
+            idx.find("model.language_model.layers.1.mlp.down_proj.weight");
+        ASSERT_NE(in_a, nullptr);
+        ASSERT_NE(in_b, nullptr);
+        ASSERT_NE(qkv0, nullptr);
+        ASSERT_NE(q1, nullptr);
+        ASSERT_NE(gate0, nullptr);
+        ASSERT_NE(down1, nullptr);
+        EXPECT_EQ(in_a->codec, WarpCodec::BF16);
+        EXPECT_EQ(in_b->codec, WarpCodec::BF16);
+        EXPECT_EQ(qkv0->codec, WarpCodec::FP8);
+        EXPECT_GT(qkv0->global_scale, 0.0F);
+        EXPECT_EQ(q1->codec, WarpCodec::FP8);
+        EXPECT_GT(q1->global_scale, 0.0F);
+        EXPECT_EQ(gate0->codec, WarpCodec::NVFP4_PLANES);
+        EXPECT_EQ(gate0->scales_dtype, kWarpNvfp4ScalesDtype);
+        EXPECT_EQ(gate0->scale_layout, kWarpNvfp4ScaleLayout);
+        EXPECT_EQ(gate0->codes_layout, kWarpNvfp4CodesLayout);
+        EXPECT_EQ(gate0->group_size, kWarpNvfp4GroupSize);
+        EXPECT_GT(gate0->global_scale, 0.0F);
+        EXPECT_EQ(down1->codec, WarpCodec::NVFP4_PLANES);
+
+        // Dequantize an NVFP4_PLANES tensor straight from the written .warp file.
+        auto dense_bytes = wf.read_section_bytes("dense");
+        ASSERT_TRUE(dense_bytes.ok()) << dense_bytes.error;
+        const auto codes_span = std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(dense_bytes.value->data() + gate0->data_offset),
+            static_cast<size_t>(gate0->data_size));
+        const auto scales_span = std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(dense_bytes.value->data() + gate0->scales_offset),
+            static_cast<size_t>(gate0->scales_size));
+        const auto dq = dequantize_nvfp4_planes(codes_span, scales_span, gate0->global_scale,
+                                                gate0->shape[0], gate0->shape[1]);
+        ASSERT_TRUE(dq.ok()) << dq.error;
+        EXPECT_EQ(dq.value->size(), gate0->shape[0] * gate0->shape[1]);
+    }
+
+    // 2. Alternate model.language_model.* prefix, --fuse-gate-up, fallback decision_config.json +
+    //    joint_config.json, and readout.safetensors tensor named "readout.weight".
+    {
+        const auto ckpt_dir = tmp.path / "qwen35_fused";
+        const std::vector<SyntheticTensor> tensors =
+            build_synthetic_qwen3_5_tensors("model.language_model.");
+        write_synthetic_qwen3_5_checkpoint(ckpt_dir, tensors, true, true, "readout.weight", false);
+
+        const auto out_warp = tmp.path / "qwen35_fused.warp";
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_warp;
+        opts.num_threads = 2U;
+        opts.fuse_gate_up = true;
+
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend backend = mock.make_ops();
+        const auto res = convert_hf_to_warp(opts, &backend);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_EQ(res.value->tensor_count, 26U);
+        EXPECT_EQ(res.value->quantized_tensors, 11U);
+
+        const VerifyReport full =
+            verify_warp_file(out_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+        auto wf_res = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        auto idx_res = wf_res.value->load_tensor_index();
+        ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+        const WarpTensorDesc* gu0 =
+            idx_res.value->find("model.language_model.layers.0.mlp.gate_up_proj.weight");
+        ASSERT_NE(gu0, nullptr);
+        EXPECT_EQ(gu0->codec, WarpCodec::NVFP4_PLANES);
+        EXPECT_EQ(gu0->shape, (std::vector<uint64_t>{256U, 128U}));
+        ASSERT_EQ(gu0->fused_slices.size(), 2U);
+        EXPECT_EQ(gu0->fused_slices[0].name, "gate_proj");
+        EXPECT_EQ(gu0->fused_slices[0].rows, 128U);
+        EXPECT_EQ(gu0->fused_slices[1].name, "up_proj");
+        EXPECT_EQ(gu0->fused_slices[1].rows, 128U);
+    }
+}
+
+TEST(WarpConvertQwen35Test, NegativeControlsNullBackendMismatchIllegalScaleAndLayerCleanup) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto ckpt_dir = tmp.path / "qwen35_neg";
+    write_synthetic_qwen3_5_checkpoint(ckpt_dir, build_synthetic_qwen3_5_tensors(), true, false);
+
+    // 1. Null backend must fail explicitly (zero silent fallback).
+    {
+        const auto out = tmp.path / "null_backend.warp";
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("ConvertQuantBackend"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(out));
+    }
+
+    // 2. Non-positive or NaN calibrated global_scale must fail before streaming.
+    for (const float bad_scale : {0.0F, -1.0F, std::numeric_limits<float>::quiet_NaN()}) {
+        const auto out = tmp.path / "bad_cal_scale.warp";
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out;
+        MockCpuQuantBackend mock;
+        mock.override_calibrated_scale = bad_scale;
+        const ConvertQuantBackend backend = mock.make_ops();
+        const auto res = convert_hf_to_warp(opts, &backend);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("global_scale"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(out));
+    }
+
+    // 3. Mismatched global_scale_out during quantize_tensor must fail and clean up.
+    {
+        const auto out = tmp.path / "mismatch_scale.warp";
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out;
+        MockCpuQuantBackend mock;
+        mock.inject_global_scale_mismatch = true;
+        const ConvertQuantBackend backend = mock.make_ops();
+        const auto res = convert_hf_to_warp(opts, &backend);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("global_scale mismatch"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(out));
+        EXPECT_EQ(mock.current_active_layers, 0);
+    }
+
+    // 4. Backend emitting illegal UE4M3 scale byte (0x7F or 0x80) must fail before writing.
+    for (const uint8_t bad_byte : {uint8_t{0x7FU}, uint8_t{0x80U}}) {
+        const auto out = tmp.path / "illegal_ue4m3.warp";
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out;
+        MockCpuQuantBackend mock;
+        mock.inject_bad_ue4m3_byte = bad_byte;
+        const ConvertQuantBackend backend = mock.make_ops();
+        const auto res = convert_hf_to_warp(opts, &backend);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("UE4M3"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(out));
+        EXPECT_EQ(mock.current_active_layers, 0);
+    }
+
+    // 5. Mid-layer failure invokes RAII end_layer cleanup deterministically.
+    {
+        const auto out = tmp.path / "mid_layer_fail.warp";
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out;
+        MockCpuQuantBackend mock;
+        mock.fail_quantize_on_layer = 1;
+        const ConvertQuantBackend backend = mock.make_ops();
+        const auto res = convert_hf_to_warp(opts, &backend);
+        EXPECT_FALSE(res.ok());
+        EXPECT_EQ(mock.current_active_layers, 0);
+        EXPECT_EQ(mock.layer_event_strings(),
+                  (std::vector<std::string>{"begin:0", "end:0", "begin:1", "end:1"}));
+        EXPECT_FALSE(std::filesystem::exists(out));
+    }
+
+    // 6. Non-finite BF16 inside readout.safetensors fails cleanly.
+    {
+        const auto bad_dir = tmp.path / "qwen35_bad_readout";
+        write_synthetic_qwen3_5_checkpoint(bad_dir, build_synthetic_qwen3_5_tensors(), true, false);
+        SyntheticTensor nan_readout = make_bf16_tensor("weight", {16U, 128U}, 77U);
+        const uint16_t bf16_nan = 0x7FC0U;
+        std::memcpy(nan_readout.raw_bytes.data(), &bf16_nan, sizeof(bf16_nan));
+        const std::array<SyntheticTensor, 1> rvec{std::move(nan_readout)};
+        write_safetensors_file(bad_dir / "readout.safetensors", rvec);
+
+        const auto out = tmp.path / "bad_readout.warp";
+        ConvertOptions opts;
+        opts.input_dir = bad_dir;
+        opts.output_path = out;
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend backend = mock.make_ops();
+        const auto res = convert_hf_to_warp(opts, &backend);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("non-finite"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(out));
     }
 }
 

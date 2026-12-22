@@ -22,6 +22,7 @@ hf = [
 
 [project.scripts]
 warp-golden = "warp_golden.cli:main"
+warp-golden-capture-pplx = "warp_golden.pplx_capture:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/warp_golden"]

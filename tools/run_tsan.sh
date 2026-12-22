@@ -60,6 +60,8 @@ TSAN_TARGETS=(
   test_c99_engine_host
   test_c99_abi
   test_warp_format
+  test_warp_convert
+  test_warp_verify
 )
 
 for bin_name in "${TSAN_TARGETS[@]}"; do

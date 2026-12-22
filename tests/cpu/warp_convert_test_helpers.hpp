@@ -1,16 +1,23 @@
 #pragma once
 
 #include "warp/safetensors.hpp"
+#include "warp/warp_convert.hpp"
 #include "warp/warp_format.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -301,5 +308,316 @@ inline void write_synthetic_gemma4_checkpoint(const std::filesystem::path& dir,
     write_text_file(dir / "model.safetensors.index.json",
                     nlohmann::json({{"weight_map", std::move(weight_map)}}).dump(2));
 }
+
+inline std::vector<SyntheticTensor>
+build_synthetic_qwen3_5_tensors(std::string_view prefix = "language_model.") {
+    constexpr uint64_t kVocab = 64U;
+    constexpr uint64_t kHidden = 128U;
+    constexpr uint64_t kInter = 128U;
+    constexpr uint64_t kHeadDim = 64U;
+    constexpr uint64_t kLinValHeads = 32U;
+
+    const std::string pfx(prefix);
+    std::vector<SyntheticTensor> tensors;
+    tensors.push_back(make_bf16_tensor(pfx + "embed_tokens.weight", {kVocab, kHidden}, 1U));
+
+    // Layer 0: linear_attention (GDN).
+    const std::string l0 = pfx + "layers.0.";
+    tensors.push_back(make_f32_tensor(l0 + "input_layernorm.weight", {kHidden}, 10U));
+    tensors.push_back(
+        make_bf16_tensor(l0 + "linear_attn.in_proj_qkv.weight", {256U, kHidden}, 11U));
+    tensors.push_back(make_bf16_tensor(l0 + "linear_attn.in_proj_z.weight", {128U, kHidden}, 12U));
+    tensors.push_back(
+        make_bf16_tensor(l0 + "linear_attn.in_proj_a.weight", {kLinValHeads, kHidden}, 13U));
+    tensors.push_back(
+        make_bf16_tensor(l0 + "linear_attn.in_proj_b.weight", {kLinValHeads, kHidden}, 14U));
+    tensors.push_back(make_bf16_tensor(l0 + "linear_attn.conv1d.weight", {256U, 1U, 4U}, 15U));
+    tensors.push_back(make_f32_tensor(l0 + "linear_attn.A_log", {kLinValHeads}, 16U));
+    tensors.push_back(make_f32_tensor(l0 + "linear_attn.dt_bias", {kLinValHeads}, 17U));
+    tensors.push_back(make_f32_tensor(l0 + "linear_attn.norm.weight", {kHidden}, 18U));
+    tensors.push_back(make_bf16_tensor(l0 + "linear_attn.out_proj.weight", {kHidden, 128U}, 19U));
+    tensors.push_back(make_bf16_tensor(l0 + "post_attention_layernorm.weight", {kHidden}, 20U));
+    tensors.push_back(make_bf16_tensor(l0 + "mlp.gate_proj.weight", {kInter, kHidden}, 21U));
+    tensors.push_back(make_bf16_tensor(l0 + "mlp.up_proj.weight", {kInter, kHidden}, 22U));
+    tensors.push_back(make_bf16_tensor(l0 + "mlp.down_proj.weight", {kHidden, kInter}, 23U));
+
+    // Layer 1: full_attention.
+    const std::string l1 = pfx + "layers.1.";
+    tensors.push_back(make_bf16_tensor(l1 + "input_layernorm.weight", {kHidden}, 30U));
+    tensors.push_back(make_bf16_tensor(l1 + "self_attn.q_proj.weight", {256U, kHidden}, 31U));
+    tensors.push_back(make_bf16_tensor(l1 + "self_attn.k_proj.weight", {64U, kHidden}, 32U));
+    tensors.push_back(make_bf16_tensor(l1 + "self_attn.v_proj.weight", {64U, kHidden}, 33U));
+    tensors.push_back(make_bf16_tensor(l1 + "self_attn.q_norm.weight", {kHeadDim}, 34U));
+    tensors.push_back(make_bf16_tensor(l1 + "self_attn.k_norm.weight", {kHeadDim}, 35U));
+    tensors.push_back(make_bf16_tensor(l1 + "self_attn.o_proj.weight", {kHidden, 128U}, 36U));
+    tensors.push_back(make_bf16_tensor(l1 + "post_attention_layernorm.weight", {kHidden}, 37U));
+    tensors.push_back(make_bf16_tensor(l1 + "mlp.gate_proj.weight", {kInter, kHidden}, 38U));
+    tensors.push_back(make_bf16_tensor(l1 + "mlp.up_proj.weight", {kInter, kHidden}, 39U));
+    tensors.push_back(make_bf16_tensor(l1 + "mlp.down_proj.weight", {kHidden, kInter}, 40U));
+
+    tensors.push_back(make_bf16_tensor(pfx + "norm.weight", {kHidden}, 50U));
+
+    // Vision & lm_head tensors that MUST be stripped/omitted by plan_qwen3_5.
+    tensors.push_back(make_bf16_tensor("visual.patch_embed.proj.weight", {64U, 64U}, 90U));
+    tensors.push_back(make_bf16_tensor("model.visual.blocks.0.attn.qkv.weight", {64U, 64U}, 91U));
+    tensors.push_back(make_bf16_tensor("lm_head.weight", {kVocab, kHidden}, 92U));
+    return tensors;
+}
+
+inline void write_synthetic_qwen3_5_checkpoint(const std::filesystem::path& dir,
+                                               std::span<const SyntheticTensor> tensors,
+                                               bool with_readout = true,
+                                               bool use_fallback_manifest = false,
+                                               std::string_view readout_key = "weight",
+                                               bool sharded = false) {
+    std::filesystem::create_directories(dir);
+
+    const nlohmann::json config{
+        {"model_type", "qwen3_5"},
+        {"architectures", nlohmann::json::array({"Qwen3_5Model"})},
+        {"text_config",
+         {
+             {"model_type", "qwen3_5_text"},
+             {"hidden_size", 128},
+             {"intermediate_size", 128},
+             {"num_hidden_layers", 2},
+             {"layer_types", nlohmann::json::array({"linear_attention", "full_attention"})},
+             {"full_attention_interval", 2},
+             {"head_dim", 64},
+             {"num_attention_heads", 2},
+             {"num_key_value_heads", 1},
+             {"linear_num_key_heads", 16},
+             {"linear_num_value_heads", 32},
+             {"linear_key_head_dim", 128},
+             {"linear_value_head_dim", 128},
+             {"linear_conv_kernel_dim", 4},
+             {"vocab_size", 64},
+         }},
+    };
+    write_text_file(dir / "config.json", config.dump(2));
+    write_text_file(
+        dir / "tokenizer.json",
+        R"({"version":"1.0","model":{"type":"BPE","vocab":{"<pad>":0,"<eos>":1,"<|fim_suffix|>":2,"hello":3}},"added_tokens":[{"id":0,"content":"<pad>","special":true},{"id":1,"content":"<eos>","special":true},{"id":2,"content":"<|fim_suffix|>","special":true}]})");
+    write_text_file(dir / "tokenizer_config.json", R"({"eos_token":"<eos>"})");
+    write_text_file(dir / "generation_config.json", R"({"eos_token_id":1})");
+
+    if (!sharded) {
+        write_safetensors_file(dir / "model.safetensors", tensors);
+    } else {
+        const size_t split = tensors.size() / 2U;
+        write_safetensors_file(dir / "model-00001-of-00002.safetensors", tensors.subspan(0, split));
+        write_safetensors_file(dir / "model-00002-of-00002.safetensors", tensors.subspan(split));
+        nlohmann::json weight_map = nlohmann::json::object();
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            weight_map[tensors[i].name] = (i < split) ? "model-00001-of-00002.safetensors"
+                                                      : "model-00002-of-00002.safetensors";
+        }
+        write_text_file(dir / "model.safetensors.index.json",
+                        nlohmann::json({{"weight_map", std::move(weight_map)}}).dump(2));
+    }
+
+    if (with_readout) {
+        const std::array<SyntheticTensor, 1> readout_tensors{
+            make_bf16_tensor(std::string(readout_key), {16U, 128U}, 77U),
+        };
+        write_safetensors_file(dir / "readout.safetensors", readout_tensors);
+        if (!use_fallback_manifest) {
+            const nlohmann::json manifest{
+                {"temperature", 1.3302962111834522},
+                {"joint_protocol", {{"template", "joint-chunked-readout-v1"}, {"version", 1}}},
+            };
+            write_text_file(dir / "release-manifest.json", manifest.dump(2));
+        } else {
+            write_text_file(dir / "decision_config.json",
+                            nlohmann::json({{"temperature", 1.3302962111834522}}).dump(2));
+            write_text_file(
+                dir / "joint_config.json",
+                nlohmann::json({{"joint_protocol", {{"template", "joint-chunked-readout-v1"}}}})
+                    .dump(2));
+        }
+    }
+}
+
+struct MockCpuQuantBackend {
+    struct LayerEvent {
+        bool is_begin = false;
+        int32_t layer_idx = -1;
+    };
+
+    std::vector<std::string> calibrated_names;
+    std::vector<std::string> quantized_names;
+    std::array<LayerEvent, 64> raw_layer_events{};
+    size_t raw_layer_event_count = 0U;
+    int32_t current_active_layers = 0;
+    int32_t max_concurrent_layers = 0;
+    Nvfp4QuantMethod observed_nvfp4_method = Nvfp4QuantMethod::Auto;
+    Fp8QuantMethod observed_fp8_method = Fp8QuantMethod::Auto;
+
+    std::optional<float> override_calibrated_scale;
+    bool inject_global_scale_mismatch = false;
+    std::optional<uint8_t> inject_bad_ue4m3_byte;
+    std::optional<int32_t> fail_quantize_on_layer;
+
+    void record_layer_event(bool is_begin, int32_t layer_idx) noexcept {
+        if (raw_layer_event_count < raw_layer_events.size()) {
+            raw_layer_events[raw_layer_event_count] =
+                LayerEvent{.is_begin = is_begin, .layer_idx = layer_idx};
+            ++raw_layer_event_count;
+        }
+    }
+
+    [[nodiscard]] std::vector<std::string> layer_event_strings() const {
+        std::vector<std::string> out;
+        out.reserve(raw_layer_event_count);
+        for (size_t i = 0; i < raw_layer_event_count; ++i) {
+            out.push_back(std::format("{}:{}", raw_layer_events[i].is_begin ? "begin" : "end",
+                                      raw_layer_events[i].layer_idx));
+        }
+        return out;
+    }
+
+    [[nodiscard]] static float decode_src_elem(std::span<const std::byte> src, DType dtype,
+                                               size_t idx) noexcept {
+        if (dtype == DType::BF16) {
+            uint16_t raw = 0U;
+            std::memcpy(&raw, src.data() + (idx * sizeof(uint16_t)), sizeof(raw));
+            return bf16_to_f32(raw);
+        }
+        if (dtype == DType::F16) {
+            uint16_t raw = 0U;
+            std::memcpy(&raw, src.data() + (idx * sizeof(uint16_t)), sizeof(raw));
+            return f16_to_f32(raw);
+        }
+        float v = 0.0F;
+        std::memcpy(&v, src.data() + (idx * sizeof(float)), sizeof(v));
+        return v;
+    }
+
+    [[nodiscard]] static uint8_t encode_e2m1_rn(float x) noexcept {
+        static constexpr std::array<float, 8> kMag{0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F};
+        const uint8_t sign = std::signbit(x) ? 0x08U : 0x00U;
+        const float a = std::fabs(x);
+        uint8_t best = 0U;
+        float best_err = std::fabs(a - kMag[0]);
+        for (uint8_t i = 1U; i < 8U; ++i) {
+            const float err = std::fabs(a - kMag[i]);
+            if (err < best_err || (err == best_err && (i & 1U) == 0U)) {
+                best_err = err;
+                best = i;
+            }
+        }
+        return static_cast<uint8_t>(sign | best);
+    }
+
+    [[nodiscard]] static Result<float> calibrate_cb(void* raw_ctx, const ConvertQuantRequest& req) {
+        auto* self = static_cast<MockCpuQuantBackend*>(raw_ctx);
+        self->calibrated_names.emplace_back(req.tensor_name);
+        self->observed_nvfp4_method = req.nvfp4_method;
+        self->observed_fp8_method = req.fp8_method;
+        if (self->override_calibrated_scale.has_value()) {
+            return Result<float>::success(*self->override_calibrated_scale);
+        }
+        const size_t total = static_cast<size_t>(req.rows * req.cols);
+        float amax = 0.0F;
+        for (size_t i = 0; i < total; ++i) {
+            const float v = decode_src_elem(req.src_bytes, req.src_dtype, i);
+            if (!std::isfinite(v)) {
+                return Result<float>::failure("non-finite weight during mock calibration");
+            }
+            amax = std::max(amax, std::fabs(v));
+        }
+        if (amax == 0.0F) {
+            return Result<float>::success(1.0F);
+        }
+        const float denom = (req.codec == WarpCodec::FP8)
+                                ? kWarpFp8MaxVal
+                                : (kWarpNvfp4ScaleMaxFloat * kWarpNvfp4MaxVal);
+        return Result<float>::success(amax / denom);
+    }
+
+    [[nodiscard]] static Result<bool> begin_layer_cb(void* raw_ctx, int32_t layer_idx) {
+        auto* self = static_cast<MockCpuQuantBackend*>(raw_ctx);
+        ++self->current_active_layers;
+        self->max_concurrent_layers =
+            std::max(self->max_concurrent_layers, self->current_active_layers);
+        self->record_layer_event(true, layer_idx);
+        return Result<bool>::success(true);
+    }
+
+    static void end_layer_cb(void* raw_ctx, int32_t layer_idx) noexcept {
+        auto* self = static_cast<MockCpuQuantBackend*>(raw_ctx);
+        --self->current_active_layers;
+        self->record_layer_event(false, layer_idx);
+    }
+
+    [[nodiscard]] static Result<bool> quantize_cb(void* raw_ctx, const ConvertQuantRequest& req,
+                                                  ConvertQuantOutput& out) {
+        auto* self = static_cast<MockCpuQuantBackend*>(raw_ctx);
+        self->quantized_names.emplace_back(req.tensor_name);
+        if (self->fail_quantize_on_layer.has_value() &&
+            req.layer_index == *self->fail_quantize_on_layer) {
+            return Result<bool>::failure("injected layer quantization failure");
+        }
+
+        if (req.codec == WarpCodec::FP8) {
+            const float inv_s = 1.0F / req.global_scale;
+            const size_t total = static_cast<size_t>(req.rows * req.cols);
+            for (size_t i = 0; i < total; ++i) {
+                const float v = decode_src_elem(req.src_bytes, req.src_dtype, i) * inv_s;
+                const uint8_t sign = std::signbit(v) ? 0x80U : 0x00U;
+                const uint8_t mag = (v == 0.0F) ? 0x00U : f32_to_ue4m3_sat(std::fabs(v));
+                out.codes_out[i] = static_cast<uint8_t>(sign | mag);
+            }
+        } else {
+            std::ranges::fill(out.scales_out, std::byte{kWarpNvfp4ScaleZero});
+            const uint64_t k_groups = req.cols / kWarpNvfp4GroupSize;
+            const uint64_t half_k = req.cols / 2ULL;
+            for (uint64_t r = 0; r < req.rows; ++r) {
+                for (uint64_t kg = 0; kg < k_groups; ++kg) {
+                    std::array<float, kWarpNvfp4GroupSize> grp{};
+                    float amax = 0.0F;
+                    for (uint64_t j = 0; j < kWarpNvfp4GroupSize; ++j) {
+                        const float v = decode_src_elem(
+                            req.src_bytes, req.src_dtype,
+                            static_cast<size_t>((r * req.cols) + (kg * kWarpNvfp4GroupSize) + j));
+                        grp[static_cast<size_t>(j)] = v;
+                        amax = std::max(amax, std::fabs(v));
+                    }
+                    const float raw_block_s =
+                        (amax > 0.0F) ? (amax / (kWarpNvfp4MaxVal * req.global_scale)) : 0.0F;
+                    const uint8_t s_byte = f32_to_ue4m3_sat(raw_block_s);
+                    out.scales_out[warp_nvfp4_scale_index(r, kg, req.cols)] =
+                        static_cast<std::byte>(s_byte);
+                    const float eff_s = ue4m3_to_f32(s_byte) * req.global_scale;
+                    const float inv_s = (eff_s > 0.0F) ? (1.0F / eff_s) : 0.0F;
+                    for (uint64_t b = 0; b < 8ULL; ++b) {
+                        const uint8_t lo = encode_e2m1_rn(grp[static_cast<size_t>(2U * b)] * inv_s);
+                        const uint8_t hi =
+                            encode_e2m1_rn(grp[static_cast<size_t>((2U * b) + 1U)] * inv_s);
+                        out.codes_out[static_cast<size_t>((r * half_k) + (kg * 8ULL) + b)] =
+                            static_cast<uint8_t>(lo | (hi << 4U));
+                    }
+                }
+            }
+            if (self->inject_bad_ue4m3_byte.has_value() && !out.scales_out.empty()) {
+                out.scales_out[0] = static_cast<std::byte>(*self->inject_bad_ue4m3_byte);
+            }
+        }
+
+        out.global_scale_out =
+            self->inject_global_scale_mismatch ? (req.global_scale * 2.0F) : req.global_scale;
+        return Result<bool>::success(true);
+    }
+
+    [[nodiscard]] ConvertQuantBackend make_ops() noexcept {
+        return ConvertQuantBackend{
+            .ctx = this,
+            .calibrate_global_scale = &calibrate_cb,
+            .begin_layer = &begin_layer_cb,
+            .end_layer = &end_layer_cb,
+            .quantize_tensor = &quantize_cb,
+        };
+    }
+};
 
 } // namespace warp

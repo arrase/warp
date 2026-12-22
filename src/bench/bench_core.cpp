@@ -395,7 +395,8 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
 }
 
 std::string validate_l1_suite(const BenchCliOptions& options) {
-    if (options.suite == "io" || options.suite == "gemm_ref" || options.suite == "gemm_int4") {
+    if (options.suite == "io" || options.suite == "gemm_ref" || options.suite == "gemm_int4" ||
+        options.suite == "gemm_sm120a") {
         if (options.file_path.empty()) {
             return std::format("--file <path.warp> is required for --level l1 --suite {}",
                                options.suite);
@@ -409,7 +410,7 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
         return {};
     }
     return std::format("unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', "
-                       "'gemm_ref', 'gemm_int4', 'vmm', or 'attn')",
+                       "'gemm_ref', 'gemm_int4', 'gemm_sm120a', 'vmm', or 'attn')",
                        options.suite);
 }
 
@@ -451,8 +452,8 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     }
     if (!has_suite_flags) {
         return "missing mode flag; pass --self-test, --level l1 --suite "
-               "<io|prober|gemm_ref|gemm_int4|vmm|attn>, or --level l2 --model <id> --file "
-               "<path.warp> (see --help)";
+               "<io|prober|gemm_ref|gemm_int4|gemm_sm120a|vmm|attn>, or --level l2 --model <id> "
+               "--file <path.warp> (see --help)";
     }
     if (options.level.empty()) {
         return "--level must be specified";
@@ -475,8 +476,9 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     if (options.suite != "io" && (usage.saw_io_mib || usage.saw_threads)) {
         return "--io-mib and --threads are only accepted for --level l1 --suite io";
     }
-    if (options.suite != "gemm_int4" && !options.reference_path.empty()) {
-        return "--reference is only accepted for --level l1 --suite gemm_int4";
+    if (options.suite != "gemm_int4" && options.suite != "gemm_sm120a" &&
+        !options.reference_path.empty()) {
+        return "--reference is only accepted for --level l1 --suite gemm_int4 or gemm_sm120a";
     }
     return {};
 }
@@ -517,6 +519,26 @@ std::vector<GemmShape> extract_unique_2d_shapes(const WarpTensorIndex& index, Pr
     return shapes;
 }
 
+void finalize_gemm_metrics(GemmRefMetrics& metrics, uint64_t n, uint64_t k, uint64_t m,
+                           double p50_ms, double ceiling_tflops,
+                           const ProberRoofline& roofline) noexcept {
+    metrics.output_bytes = m * n * 2ULL;
+    metrics.total_bytes = metrics.weight_bytes + metrics.scale_bytes + metrics.activation_bytes +
+                          metrics.output_bytes;
+    metrics.flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
+
+    if (std::isfinite(p50_ms) && p50_ms > 0.0) {
+        if (roofline.gddr7_bw_gbs > 0.0) {
+            const double achieved_gbs = static_cast<double>(metrics.total_bytes) / (p50_ms * 1e6);
+            metrics.mbu_pct = (achieved_gbs / roofline.gddr7_bw_gbs) * 100.0;
+        }
+        if (ceiling_tflops > 0.0) {
+            const double achieved_tflops = metrics.flops / (p50_ms * 1e9);
+            metrics.mfu_pct = (achieved_tflops / ceiling_tflops) * 100.0;
+        }
+    }
+}
+
 } // namespace
 
 std::optional<std::string> extract_meta_model_id(std::string_view meta_json) {
@@ -543,7 +565,8 @@ std::string_view gemm_ref_precision_name(GemmRefPrecision precision) noexcept {
 
 std::vector<GemmShape> extract_gemm_ref_shapes(const WarpTensorIndex& index) {
     return extract_unique_2d_shapes(index, [](const WarpTensorDesc& tensor) {
-        return tensor.section == "dense" || tensor.section == "embeddings";
+        return tensor.section == "dense" || tensor.section == "embeddings" ||
+               tensor.section == "readout";
     });
 }
 
@@ -580,21 +603,7 @@ GemmRefMetrics compute_gemm_ref_metrics(GemmRefPrecision precision, uint64_t n, 
         break;
     }
 
-    metrics.output_bytes = m * n * 2ULL;
-    metrics.total_bytes = metrics.weight_bytes + metrics.scale_bytes + metrics.activation_bytes +
-                          metrics.output_bytes;
-    metrics.flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
-
-    if (std::isfinite(p50_ms) && p50_ms > 0.0) {
-        if (roofline.gddr7_bw_gbs > 0.0) {
-            const double achieved_gbs = static_cast<double>(metrics.total_bytes) / (p50_ms * 1e6);
-            metrics.mbu_pct = (achieved_gbs / roofline.gddr7_bw_gbs) * 100.0;
-        }
-        if (ceiling_tflops > 0.0) {
-            const double achieved_tflops = metrics.flops / (p50_ms * 1e9);
-            metrics.mfu_pct = (achieved_tflops / ceiling_tflops) * 100.0;
-        }
-    }
+    finalize_gemm_metrics(metrics, n, k, m, p50_ms, ceiling_tflops, roofline);
     return metrics;
 }
 
@@ -637,22 +646,53 @@ GemmRefMetrics compute_int4_gemm_metrics(uint64_t n, uint64_t k, uint64_t m, boo
     metrics.weight_bytes = int4_sym_g32_codes_bytes(n, k);
     metrics.scale_bytes = int4_sym_g32_scales_bytes(n, k);
     metrics.activation_bytes = m * k * 2ULL;
-    metrics.output_bytes = m * n * 2ULL;
-    metrics.total_bytes = metrics.weight_bytes + metrics.scale_bytes + metrics.activation_bytes +
-                          metrics.output_bytes;
-    metrics.flops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
+    const double ceiling_tflops = w4a8_regime ? roofline.int8_tops : roofline.bf16_tflops;
+    finalize_gemm_metrics(metrics, n, k, m, p50_ms, ceiling_tflops, roofline);
+    return metrics;
+}
 
-    if (std::isfinite(p50_ms) && p50_ms > 0.0) {
-        if (roofline.gddr7_bw_gbs > 0.0) {
-            const double achieved_gbs = static_cast<double>(metrics.total_bytes) / (p50_ms * 1e6);
-            metrics.mbu_pct = (achieved_gbs / roofline.gddr7_bw_gbs) * 100.0;
-        }
-        const double ceiling_tflops = w4a8_regime ? roofline.int8_tops : roofline.bf16_tflops;
-        if (ceiling_tflops > 0.0) {
-            const double achieved_tflops = metrics.flops / (p50_ms * 1e9);
-            metrics.mfu_pct = (achieved_tflops / ceiling_tflops) * 100.0;
+std::vector<GemmShape> extract_nvfp4_gemm_shapes(const WarpTensorIndex& index) {
+    return extract_unique_2d_shapes(index, [](const WarpTensorDesc& tensor) {
+        return tensor.section == "dense" && tensor.codec == WarpCodec::NVFP4_PLANES;
+    });
+}
+
+std::vector<GemmShape> extract_fp8_gemm_shapes(const WarpTensorIndex& index) {
+    return extract_unique_2d_shapes(index, [](const WarpTensorDesc& tensor) {
+        return tensor.section == "dense" && tensor.codec == WarpCodec::FP8;
+    });
+}
+
+std::optional<GemmShape> extract_readout_shape(const WarpTensorIndex& index) {
+    for (const WarpTensorDesc& tensor : index.tensors) {
+        if (tensor.section == "readout" && tensor.shape.size() == 2U && tensor.shape[0] != 0ULL &&
+            tensor.shape[1] != 0ULL) {
+            return GemmShape{.n = tensor.shape[0], .k = tensor.shape[1]};
         }
     }
+    return std::nullopt;
+}
+
+GemmRefMetrics compute_sm120a_nvfp4_metrics(uint64_t n, uint64_t k, uint64_t m, bool w4a16_regime,
+                                            double p50_ms,
+                                            const ProberRoofline& roofline) noexcept {
+    GemmRefMetrics metrics{};
+    metrics.weight_bytes = ceil_div_u64(n * k, 2ULL);
+    metrics.scale_bytes = n * ceil_div_u64(k, kWarpNvfp4GroupSize);
+    metrics.activation_bytes = m * k * 2ULL;
+    const double ceiling_tflops = w4a16_regime ? roofline.bf16_tflops : roofline.nvfp4_tflops;
+    finalize_gemm_metrics(metrics, n, k, m, p50_ms, ceiling_tflops, roofline);
+    return metrics;
+}
+
+GemmRefMetrics compute_sm120a_fp8_metrics(uint64_t n, uint64_t k, uint64_t m, bool w8a16_regime,
+                                          double p50_ms, const ProberRoofline& roofline) noexcept {
+    GemmRefMetrics metrics{};
+    metrics.weight_bytes = n * k;
+    metrics.scale_bytes = sizeof(float);
+    metrics.activation_bytes = m * k * 2ULL;
+    const double ceiling_tflops = w8a16_regime ? roofline.bf16_tflops : roofline.fp8_tflops;
+    finalize_gemm_metrics(metrics, n, k, m, p50_ms, ceiling_tflops, roofline);
     return metrics;
 }
 
@@ -782,6 +822,9 @@ std::string_view bench_cli_usage() noexcept {
            "  warp-bench --level l1 --suite gemm_int4 --file <path.warp> [--reference "
            "<path.json>]\n"
            "             [--device <id>] [--output <path>] [--warmup <N>] [--iters <N>]\n"
+           "  warp-bench --level l1 --suite gemm_sm120a --file <path.warp> [--reference "
+           "<path.json>]\n"
+           "             [--device <id>] [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "  warp-bench --level l1 --suite vmm [--device <id>] [--output <path>] [--warmup <N>]\n"
            "             [--iters <N>]\n"
            "  warp-bench --level l1 --suite attn [--device <id>] [--output <path>] [--warmup "
@@ -795,12 +838,13 @@ std::string_view bench_cli_usage() noexcept {
            "  --self-test             Run trivial CUDA self-test benchmark and emit "
            "bench_result.v1.json\n"
            "  --level <level>         Benchmark level (supported: l1, l2)\n"
-           "  --suite <suite>         Benchmark suite (l1: io, prober, gemm_ref, gemm_int4, vmm, "
-           "attn; l2: engine)\n"
+           "  --suite <suite>         Benchmark suite (l1: io, prober, gemm_ref, gemm_int4, "
+           "gemm_sm120a, vmm, attn; l2: engine)\n"
            "  --model <id>            Model identifier for L2 (supported: gemma4:12b-it-qat)\n"
-           "  --file <path>           Input .warp file path (required for l1 io/gemm_ref/gemm_int4 "
-           "and l2)\n"
-           "  --reference <path>      Optional l1_gemm_ref.json path for gemm_int4 speedup ratios\n"
+           "  --file <path>           Input .warp file path (required for l1 "
+           "io/gemm_ref/gemm_int4/gemm_sm120a and l2)\n"
+           "  --reference <path>      Optional l1_gemm_ref_<model>.json path for "
+           "gemm_int4/gemm_sm120a speedup ratios\n"
            "  --device <id>           CUDA device index (default: 0)\n"
            "  --io-mib <N>            Slice size in MiB for L1 io suite (default: 512; 0 = full "
            "dense + embeddings)\n"

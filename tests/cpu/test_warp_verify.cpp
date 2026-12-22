@@ -789,5 +789,217 @@ TEST(WarpVerifyNegativeTest, RejectsMxfp8ScaleNaN0xFFAndAllows0x7F) {
     });
 }
 
+TEST(WarpVerifyNegativeTest, Qwen35Nvfp4ScaleAuditGlobalScaleReadoutAndEmbedPlacement) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto ckpt_dir = tmp.path / "ckpt_qwen35_verify";
+    write_synthetic_qwen3_5_checkpoint(ckpt_dir, build_synthetic_qwen3_5_tensors(), true, false);
+
+    const auto base_warp = tmp.path / "qwen35_base.warp";
+    ConvertOptions opts;
+    opts.input_dir = ckpt_dir;
+    opts.output_path = base_warp;
+    opts.num_threads = 2U;
+    MockCpuQuantBackend mock;
+    const ConvertQuantBackend backend = mock.make_ops();
+    const auto conv = convert_hf_to_warp(opts, &backend);
+    ASSERT_TRUE(conv.ok()) << conv.error;
+
+    ASSERT_TRUE(verify_warp_file(base_warp, VerifyOptions{.quick = true}).valid);
+    const VerifyReport base_full =
+        verify_warp_file(base_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+    ASSERT_TRUE(base_full.valid) << verify_report_to_text(base_full);
+
+    auto wf_res = WarpFile::open(base_warp);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    const WarpFile& wf = *wf_res.value;
+    auto idx_res = wf.load_tensor_index();
+    ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+    const WarpTensorDesc* nvfp4_t =
+        idx_res.value->find("model.language_model.layers.0.mlp.gate_up_proj.weight");
+    ASSERT_NE(nvfp4_t, nullptr);
+    ASSERT_EQ(nvfp4_t->codec, WarpCodec::NVFP4_PLANES);
+    ASSERT_GT(nvfp4_t->scales_size, 0ULL);
+
+    auto dense_res = wf.read_section_bytes("dense");
+    ASSERT_TRUE(dense_res.ok()) << dense_res.error;
+    const std::vector<std::byte>& orig_dense = *dense_res.value;
+
+    // Boundary valid UE4M3 scale bytes (0x00 and 0x7E) must PASS full verification.
+    {
+        std::vector<std::byte> edge_dense = orig_dense;
+        edge_dense[static_cast<size_t>(nvfp4_t->scales_offset)] =
+            static_cast<std::byte>(kWarpNvfp4ScaleZero);
+        edge_dense[static_cast<size_t>(nvfp4_t->scales_offset + nvfp4_t->scales_size - 1ULL)] =
+            static_cast<std::byte>(kWarpNvfp4ScaleMax);
+        const auto edge_warp = tmp.path / "nvfp4_valid_edges.warp";
+        rewrite_warp_replacing_section(base_warp, edge_warp, "dense", edge_dense);
+        const VerifyReport rep = verify_warp_file(edge_warp, VerifyOptions{.quick = false});
+        EXPECT_TRUE(rep.valid) << verify_report_to_text(rep);
+    }
+
+    // Red controls: injecting 0x7F (active & tail), 0x80, or 0xFF into NVFP4_PLANES UE4M3 scales
+    // (with valid recomputed SHA-256 & Merkle root) MUST fail full verification.
+    struct BadScaleCase {
+        std::string_view tag;
+        uint64_t rel_off;
+        uint8_t byte_val;
+        std::string_view hex_str;
+    };
+    const std::array<BadScaleCase, 4> bad_scales{{
+        {"0x7f_active", 0ULL, 0x7FU, "0x7F"},
+        {"0x7f_tail", nvfp4_t->scales_size - 1ULL, 0x7FU, "0x7F"},
+        {"0x80_active", 16ULL, 0x80U, "0x80"},
+        {"0xff_tail", nvfp4_t->scales_size - 1ULL, 0xFFU, "0xFF"},
+    }};
+    for (const auto& c : bad_scales) {
+        std::vector<std::byte> bad_dense = orig_dense;
+        bad_dense[static_cast<size_t>(nvfp4_t->scales_offset + c.rel_off)] =
+            static_cast<std::byte>(c.byte_val);
+        const auto p = tmp.path / ("nvfp4_bad_scale_" + std::string(c.tag) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, "dense", bad_dense);
+
+        const VerifyReport quick_rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_TRUE(quick_rep.valid) << c.tag << ": " << verify_report_to_text(quick_rep);
+
+        const VerifyReport full_rep = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full_rep.valid) << c.tag;
+        ASSERT_FALSE(full_rep.errors.empty()) << c.tag;
+        EXPECT_NE(full_rep.errors[0].find(c.hex_str), std::string::npos)
+            << c.tag << ": " << full_rep.errors[0];
+        EXPECT_NE(full_rep.errors[0].find("gate_up_proj.weight"), std::string::npos)
+            << c.tag << ": " << full_rep.errors[0];
+    }
+
+    // Red controls on tensors.index: invalid global_scale on FP8/NVFP4_PLANES and non-zero
+    // global_scale on BF16, plus invalid readout tensor metadata.
+    auto idx_text = wf.read_section_text("tensors.index");
+    ASSERT_TRUE(idx_text.ok()) << idx_text.error;
+    const nlohmann::json base_idx_json = nlohmann::json::parse(*idx_text.value);
+    size_t readout_idx = 0U;
+    size_t fp8_idx = 0U;
+    size_t nvfp4_idx = 0U;
+    size_t bf16_idx = 0U;
+    for (size_t i = 0; i < base_idx_json.at("tensors").size(); ++i) {
+        const auto& t = base_idx_json.at("tensors").at(i);
+        const std::string codec = t.at("codec").get<std::string>();
+        const std::string sec = t.at("section").get<std::string>();
+        if (sec == "readout") {
+            readout_idx = i;
+        } else if (codec == "FP8" && fp8_idx == 0U) {
+            fp8_idx = i;
+        } else if (codec == "NVFP4_PLANES" && nvfp4_idx == 0U) {
+            nvfp4_idx = i;
+        } else if (codec == "BF16" && sec == "dense" && bf16_idx == 0U) {
+            bf16_idx = i;
+        }
+    }
+    ASSERT_GT(fp8_idx, 0U);
+    ASSERT_GT(nvfp4_idx, 0U);
+    ASSERT_GT(bf16_idx, 0U);
+
+    auto run_bad_idx = [&](std::string_view tag, std::string_view expected_substr,
+                           const std::function<void(nlohmann::json&)>& mutate) {
+        nlohmann::json mutated = base_idx_json;
+        mutate(mutated);
+        const std::string text = mutated.dump(2) + "\n";
+        const auto p = tmp.path / ("qwen35_bad_idx_" + std::string(tag) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, "tensors.index",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid) << tag;
+        ASSERT_FALSE(rep.errors.empty()) << tag;
+        EXPECT_NE(rep.errors[0].find(expected_substr), std::string::npos)
+            << tag << ": " << rep.errors[0];
+    };
+
+    run_bad_idx("fp8_zero_gscale", "global_scale",
+                [&](nlohmann::json& doc) { doc["tensors"][fp8_idx]["global_scale"] = 0.0; });
+    run_bad_idx("fp8_neg_gscale", "global_scale",
+                [&](nlohmann::json& doc) { doc["tensors"][fp8_idx]["global_scale"] = -0.5; });
+    run_bad_idx("nvfp4_zero_gscale", "global_scale",
+                [&](nlohmann::json& doc) { doc["tensors"][nvfp4_idx]["global_scale"] = 0.0; });
+    run_bad_idx("bf16_nonzero_gscale", "global_scale",
+                [&](nlohmann::json& doc) { doc["tensors"][bf16_idx]["global_scale"] = 1.0; });
+    run_bad_idx("readout_1d", "must be 2D", [&](nlohmann::json& doc) {
+        doc["tensors"][readout_idx]["shape"] = nlohmann::json::array({2048U});
+    });
+    run_bad_idx("readout_wrong_codec", "must have codec BF16", [&](nlohmann::json& doc) {
+        doc["tensors"][readout_idx]["codec"] = "F32";
+        doc["tensors"][readout_idx]["shape"] = nlohmann::json::array({8U, 128U});
+    });
+
+    // Red control: readout section with ALIGN_2M alignment must fail verification.
+    {
+        const auto p = tmp.path / "qwen35_readout_align2m.warp";
+        auto w = WarpWriter::create(p, WarpArchId::QWEN3_5);
+        ASSERT_TRUE(w.ok()) << w.error;
+        const std::vector<std::byte> ro_bytes(16U * 128U * 2U, std::byte{0});
+        ASSERT_TRUE(w.value->write_section("readout", kWarpAlign2M, ro_bytes).ok());
+        ASSERT_TRUE(w.value->finalize().ok());
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("ALIGN_4K"), std::string::npos) << rep.errors[0];
+    }
+
+    // Red controls on readout payload: non-finite BF16 (NaN and +Inf) caught in full mode.
+    auto orig_readout_res = wf.read_section_bytes("readout");
+    ASSERT_TRUE(orig_readout_res.ok()) << orig_readout_res.error;
+    for (const uint16_t bad_bf16 : {uint16_t{0x7FC0U}, uint16_t{0x7F80U}}) {
+        std::vector<std::byte> bad_readout = *orig_readout_res.value;
+        std::memcpy(bad_readout.data() + 4U, &bad_bf16, sizeof(bad_bf16));
+        const auto p = tmp.path / ("qwen35_bad_readout_" + std::to_string(bad_bf16) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, "readout", bad_readout);
+
+        EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full_rep = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full_rep.valid);
+        ASSERT_FALSE(full_rep.errors.empty());
+        EXPECT_NE(full_rep.errors[0].find("non-finite BF16"), std::string::npos)
+            << full_rep.errors[0];
+    }
+
+    // Red controls on meta: bad/missing embed_placement and bad/missing readout_temperature.
+    auto meta_text = wf.read_section_text("meta");
+    ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+    const nlohmann::json base_meta = nlohmann::json::parse(*meta_text.value);
+
+    auto run_bad_meta = [&](std::string_view tag, std::string_view expected_substr,
+                            const std::function<void(nlohmann::json&)>& mutate) {
+        nlohmann::json mutated = base_meta;
+        mutate(mutated);
+        uint64_t meta_size = 0;
+        std::string text;
+        for (int iter = 0; iter < 8; ++iter) {
+            mutated["footprint"]["meta"] = meta_size;
+            text = mutated.dump(2) + "\n";
+            if (text.size() == meta_size) {
+                break;
+            }
+            meta_size = text.size();
+        }
+        ASSERT_EQ(text.size(), meta_size) << tag;
+        const auto p = tmp.path / ("qwen35_bad_meta_" + std::string(tag) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, "meta",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid) << tag;
+        ASSERT_FALSE(rep.errors.empty()) << tag;
+        EXPECT_NE(rep.errors[0].find(expected_substr), std::string::npos)
+            << tag << ": " << rep.errors[0];
+    };
+
+    run_bad_meta("missing_embed_placement", "embed_placement",
+                 [](nlohmann::json& m) { m.erase("embed_placement"); });
+    run_bad_meta("bad_embed_placement", "embed_placement",
+                 [](nlohmann::json& m) { m["embed_placement"] = "disk"; });
+    run_bad_meta("missing_readout_temp", "readout_temperature",
+                 [](nlohmann::json& m) { m.erase("readout_temperature"); });
+    run_bad_meta("zero_readout_temp", "readout_temperature",
+                 [](nlohmann::json& m) { m["readout_temperature"] = 0.0; });
+    run_bad_meta("neg_readout_temp", "readout_temperature",
+                 [](nlohmann::json& m) { m["readout_temperature"] = -1.25; });
+}
+
 } // namespace
 } // namespace warp

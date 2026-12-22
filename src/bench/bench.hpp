@@ -192,6 +192,15 @@ struct GemmInt4BenchOptions {
     std::vector<uint64_t> m_values;
 };
 
+struct GemmSm120aBenchOptions {
+    std::string file_path;
+    std::string reference_path;
+    int device_index = 0;
+    int warmup = 10;
+    int iters = 50;
+    std::vector<uint64_t> m_values;
+};
+
 struct BenchCliParseResult {
     BenchCliOptions options;
     std::string error;
@@ -213,6 +222,15 @@ struct BenchCliParseResult {
 [[nodiscard]] GemmRefMetrics compute_int4_gemm_metrics(uint64_t n, uint64_t k, uint64_t m,
                                                        bool w4a8_regime, double p50_ms,
                                                        const ProberRoofline& roofline) noexcept;
+[[nodiscard]] std::vector<GemmShape> extract_nvfp4_gemm_shapes(const WarpTensorIndex& index);
+[[nodiscard]] std::vector<GemmShape> extract_fp8_gemm_shapes(const WarpTensorIndex& index);
+[[nodiscard]] std::optional<GemmShape> extract_readout_shape(const WarpTensorIndex& index);
+[[nodiscard]] GemmRefMetrics compute_sm120a_nvfp4_metrics(uint64_t n, uint64_t k, uint64_t m,
+                                                          bool w4a16_regime, double p50_ms,
+                                                          const ProberRoofline& roofline) noexcept;
+[[nodiscard]] GemmRefMetrics compute_sm120a_fp8_metrics(uint64_t n, uint64_t k, uint64_t m,
+                                                        bool w8a16_regime, double p50_ms,
+                                                        const ProberRoofline& roofline) noexcept;
 [[nodiscard]] StringMap<double> load_gemm_ref_p50_map(const std::string& reference_path);
 [[nodiscard]] double compute_decode_ceiling_tok_s(double gddr7_bw_gbs,
                                                   uint64_t bytes_per_token) noexcept;
@@ -236,6 +254,7 @@ struct BenchCliParseResult {
 [[nodiscard]] BenchResult run_attn_bench(const AttnBenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_int4_bench(const GemmInt4BenchOptions& options);
+[[nodiscard]] BenchResult run_gemm_sm120a_bench(const GemmSm120aBenchOptions& options);
 [[nodiscard]] BenchResult run_l2_bench(const BenchCliOptions& options);
 
 } // namespace warp

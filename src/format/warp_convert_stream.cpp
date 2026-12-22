@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <format>
 #include <functional>
 #include <new>
 #include <semaphore>
@@ -60,16 +61,52 @@ Result<bool> stream_passthrough_tensor(WarpWriter& writer, const SafetensorsChec
     return Result<bool>::success(true);
 }
 
+Result<bool> write_readout_section(WarpWriter& writer, const ReadoutPlan& readout) {
+    auto st_res = SafetensorsFile::open(readout.source_path);
+    if (!st_res.ok()) {
+        return Result<bool>::failure(std::move(st_res.error));
+    }
+    const SafetensorsFile& st = *st_res.value;
+    auto bytes_res = st.tensor_bytes(readout.source_tensor_name);
+    if (!bytes_res.ok()) {
+        return Result<bool>::failure(std::move(bytes_res.error));
+    }
+    const std::span<const std::byte> data = *bytes_res.value;
+    if (data.size() != readout.tensor.desc.data_size || (data.size() % sizeof(uint16_t)) != 0U) {
+        return Result<bool>::failure("readout tensor byte size mismatch during streaming");
+    }
+
+    const size_t elem_count = data.size() / sizeof(uint16_t);
+    for (size_t i = 0; i < elem_count; ++i) {
+        uint16_t raw = 0U;
+        std::memcpy(&raw, data.data() + (i * sizeof(uint16_t)), sizeof(raw));
+        if ((raw & 0x7F80U) == 0x7F80U) {
+            st.advise_dontneed_tensor(readout.source_tensor_name);
+            return Result<bool>::failure(
+                std::format("non-finite BF16 value in readout tensor at element {}", i));
+        }
+    }
+
+    auto sec_res = writer.write_section("readout", kWarpAlign4K, data);
+    st.advise_dontneed_tensor(readout.source_tensor_name);
+    if (!sec_res.ok()) {
+        return Result<bool>::failure(std::move(sec_res.error));
+    }
+    return Result<bool>::success(true);
+}
+
 Result<bool> quantize_planned_int4(const SafetensorsCheckpoint& ckpt, const PlannedTensor& pt,
                                    size_t num_threads, std::vector<uint8_t>& codes_buf,
-                                   std::vector<uint16_t>& scales_buf) {
+                                   std::vector<std::byte>& scales_bytes,
+                                   std::vector<uint16_t>& scales_u16) {
     const uint64_t total_n = pt.desc.shape[0];
     const uint64_t k = pt.desc.shape[1];
     const uint64_t half_k = k / 2ULL;
     const uint64_t k_groups = k / kWarpInt4GroupSize;
 
     codes_buf.resize(static_cast<size_t>(pt.desc.data_size));
-    scales_buf.resize(static_cast<size_t>(total_n * k_groups));
+    scales_u16.resize(static_cast<size_t>(total_n * k_groups));
+    scales_bytes.resize(static_cast<size_t>(pt.desc.scales_size));
 
     bool all_slices_tile_aligned = true;
     bool all_same_dtype = true;
@@ -107,7 +144,7 @@ Result<bool> quantize_planned_int4(const SafetensorsCheckpoint& ckpt, const Plan
                 std::span<uint8_t>(codes_buf.data() + static_cast<size_t>(row_offset * half_k),
                                    static_cast<size_t>(slice_n * half_k));
             const auto scales_span =
-                std::span<uint16_t>(scales_buf.data() + static_cast<size_t>(row_offset * k_groups),
+                std::span<uint16_t>(scales_u16.data() + static_cast<size_t>(row_offset * k_groups),
                                     static_cast<size_t>(slice_n * k_groups));
             auto q_res = quantize_qat_int4_sym_g32(*bytes.value, info->dtype, slice_n, k,
                                                    codes_span, scales_span, num_threads);
@@ -118,6 +155,7 @@ Result<bool> quantize_planned_int4(const SafetensorsCheckpoint& ckpt, const Plan
             }
             row_offset += slice_n;
         }
+        std::memcpy(scales_bytes.data(), scales_u16.data(), scales_bytes.size());
         return Result<bool>::success(true);
     }
 
@@ -150,8 +188,80 @@ Result<bool> quantize_planned_int4(const SafetensorsCheckpoint& ckpt, const Plan
         dst_off += bytes.value->size();
         ckpt.advise_dontneed(src_name);
     }
-    return quantize_qat_int4_sym_g32(concat, first_dtype, total_n, k, codes_buf, scales_buf,
-                                     num_threads);
+    auto q_res = quantize_qat_int4_sym_g32(concat, first_dtype, total_n, k, codes_buf, scales_u16,
+                                           num_threads);
+    if (!q_res.ok()) {
+        return q_res;
+    }
+    std::memcpy(scales_bytes.data(), scales_u16.data(), scales_bytes.size());
+    return Result<bool>::success(true);
+}
+
+Result<bool> quantize_planned_backend(const SafetensorsCheckpoint& ckpt,
+                                      const ConvertOptions& options,
+                                      const ConvertQuantBackend* quant_backend,
+                                      const PlannedTensor& pt, std::vector<std::byte>& src_scratch,
+                                      std::vector<uint8_t>& codes_buf,
+                                      std::vector<std::byte>& scales_bytes) {
+    if (quant_backend == nullptr || quant_backend->quantize_tensor == nullptr) {
+        return Result<bool>::failure("missing ConvertQuantBackend for '" + pt.desc.name + "'");
+    }
+
+    DType src_dtype = DType::BF16;
+    auto src_res = load_planned_tensor_source(ckpt, pt, src_scratch, src_dtype);
+    if (!src_res.ok()) {
+        advise_dontneed_planned_sources(ckpt, pt);
+        return Result<bool>::failure(std::move(src_res.error));
+    }
+
+    codes_buf.resize(static_cast<size_t>(pt.desc.data_size));
+    scales_bytes.resize(static_cast<size_t>(pt.desc.scales_size));
+    if (pt.desc.codec == WarpCodec::NVFP4_PLANES) {
+        // Sentinel pre-fill so any unwritten UE4M3 scale cell is caught immediately.
+        std::ranges::fill(scales_bytes, std::byte{0xFFU});
+    }
+
+    const ConvertQuantRequest req{
+        .tensor_name = pt.desc.name,
+        .src_names = pt.src_names,
+        .src_bytes = *src_res.value,
+        .src_dtype = src_dtype,
+        .codec = pt.desc.codec,
+        .rows = pt.desc.shape[0],
+        .cols = pt.desc.shape[1],
+        .layer_index = pt.layer_index,
+        .global_scale = pt.desc.global_scale,
+        .nvfp4_method = options.nvfp4_method,
+        .fp8_method = options.fp8_method,
+    };
+    ConvertQuantOutput out{
+        .codes_out = codes_buf,
+        .scales_out = scales_bytes,
+        .global_scale_out = 0.0F,
+    };
+
+    auto q_res = quant_backend->quantize_tensor(quant_backend->ctx, req, out);
+    advise_dontneed_planned_sources(ckpt, pt);
+    if (!q_res.ok()) {
+        return Result<bool>::failure(
+            std::format("failed to quantize '{}': {}", pt.desc.name, q_res.error));
+    }
+    if (out.global_scale_out != pt.desc.global_scale) {
+        return Result<bool>::failure(
+            std::format("quantization backend global_scale mismatch for '{}' (expected {}, got {})",
+                        pt.desc.name, pt.desc.global_scale, out.global_scale_out));
+    }
+    if (pt.desc.codec == WarpCodec::NVFP4_PLANES) {
+        for (size_t i = 0; i < scales_bytes.size(); ++i) {
+            if (const auto b = std::to_integer<uint8_t>(scales_bytes[i]); b > kWarpNvfp4ScaleMax) {
+                return Result<bool>::failure(std::format(
+                    "NVFP4_PLANES backend emitted illegal UE4M3 scale byte 0x{:02X} (> 0x7E) for "
+                    "'{}' at scales offset {}",
+                    b, pt.desc.name, i));
+            }
+        }
+    }
+    return Result<bool>::success(true);
 }
 
 struct Mxfp8ChunkJob {
@@ -321,7 +431,7 @@ Result<bool> stream_mxfp8_tensor(WarpWriter& writer, const SafetensorsCheckpoint
 struct DenseWriteSlot {
     const PlannedTensor* pt = nullptr;
     std::vector<uint8_t> codes;
-    std::vector<uint16_t> scales;
+    std::vector<std::byte> scales_bytes;
     std::binary_semaphore empty{1};
     std::binary_semaphore full{0};
 };
@@ -341,7 +451,8 @@ Result<bool> write_dense_slot(WarpWriter& writer, const SafetensorsCheckpoint& c
         return stream_mxfp8_tensor(writer, ckpt, pt, num_threads, dense_written);
     }
 
-    if (pt.desc.codec != WarpCodec::INT4_SYM_G32) {
+    if (pt.desc.codec == WarpCodec::BF16 || pt.desc.codec == WarpCodec::F16 ||
+        pt.desc.codec == WarpCodec::F32) {
         if (auto w = stream_passthrough_tensor(writer, ckpt, pt.src_names[0]); !w.ok()) {
             return w;
         }
@@ -355,14 +466,17 @@ Result<bool> write_dense_slot(WarpWriter& writer, const SafetensorsCheckpoint& c
     }
     dense_written += pt.desc.data_size;
 
+    if (pt.desc.codec == WarpCodec::FP8) {
+        return Result<bool>::success(true);
+    }
+
     if (pt.desc.scales_offset > dense_written) {
         if (auto z = writer.write_zeros(pt.desc.scales_offset - dense_written); !z.ok()) {
             return z;
         }
         dense_written = pt.desc.scales_offset;
     }
-    if (auto w = write_bytes_chunked(writer, std::as_bytes(std::span<const uint16_t>(slot.scales)));
-        !w.ok()) {
+    if (auto w = write_bytes_chunked(writer, slot.scales_bytes); !w.ok()) {
         return w;
     }
     dense_written += pt.desc.scales_size;
@@ -421,13 +535,58 @@ void run_dense_writer(DenseStreamState& state) noexcept {
     }
 }
 
-Result<bool> prepare_dense_slot(const SafetensorsCheckpoint& ckpt, const PlannedTensor& pt,
-                                size_t num_threads, DenseWriteSlot& slot) noexcept {
-    if (pt.desc.codec != WarpCodec::INT4_SYM_G32) {
+struct LayerScopeGuard {
+    const ConvertQuantBackend* backend = nullptr;
+    int32_t active_layer = -1;
+
+    explicit LayerScopeGuard(const ConvertQuantBackend* quant_backend) noexcept
+        : backend(quant_backend) {}
+    ~LayerScopeGuard() noexcept { close(); }
+
+    LayerScopeGuard(const LayerScopeGuard&) = delete;
+    LayerScopeGuard& operator=(const LayerScopeGuard&) = delete;
+    LayerScopeGuard(LayerScopeGuard&&) = delete;
+    LayerScopeGuard& operator=(LayerScopeGuard&&) = delete;
+
+    void close() noexcept {
+        if (active_layer >= 0 && backend != nullptr && backend->end_layer != nullptr) {
+            backend->end_layer(backend->ctx, active_layer);
+        }
+        active_layer = -1;
+    }
+
+    Result<bool> transition(int32_t target_layer) {
+        if (backend == nullptr || target_layer == active_layer) {
+            return Result<bool>::success(true);
+        }
+        close();
+        if (target_layer >= 0) {
+            if (backend->begin_layer != nullptr) {
+                if (auto res = backend->begin_layer(backend->ctx, target_layer); !res.ok()) {
+                    return res;
+                }
+            }
+            active_layer = target_layer;
+        }
         return Result<bool>::success(true);
     }
+};
+
+Result<bool> prepare_dense_slot(const SafetensorsCheckpoint& ckpt, const ConvertOptions& options,
+                                const ConvertQuantBackend* quant_backend, const PlannedTensor& pt,
+                                std::vector<std::byte>& src_scratch,
+                                std::vector<uint16_t>& int4_scales_scratch,
+                                DenseWriteSlot& slot) noexcept {
     try {
-        return quantize_planned_int4(ckpt, pt, num_threads, slot.codes, slot.scales);
+        if (pt.desc.codec == WarpCodec::INT4_SYM_G32) {
+            return quantize_planned_int4(ckpt, pt, options.num_threads, slot.codes,
+                                         slot.scales_bytes, int4_scales_scratch);
+        }
+        if (pt.desc.codec == WarpCodec::FP8 || pt.desc.codec == WarpCodec::NVFP4_PLANES) {
+            return quantize_planned_backend(ckpt, options, quant_backend, pt, src_scratch,
+                                            slot.codes, slot.scales_bytes);
+        }
+        return Result<bool>::success(true);
     } catch (const std::bad_alloc&) {
         return Result<bool>::failure("quantization out of memory");
     } catch (const std::exception&) {
@@ -435,9 +594,14 @@ Result<bool> prepare_dense_slot(const SafetensorsCheckpoint& ckpt, const Planned
     }
 }
 
-std::string produce_dense_slots(const SafetensorsCheckpoint& ckpt,
-                                std::span<const PlannedTensor> dense_plan, size_t num_threads,
+std::string produce_dense_slots(const SafetensorsCheckpoint& ckpt, const ConvertOptions& options,
+                                const ConvertQuantBackend* quant_backend,
+                                std::span<const PlannedTensor> dense_plan,
                                 DenseStreamState& state) {
+    LayerScopeGuard layer_guard{quant_backend};
+    std::vector<std::byte> src_scratch;
+    std::vector<uint16_t> int4_scales_scratch;
+
     size_t p_idx = 0;
     for (const PlannedTensor& pt : dense_plan) {
         DenseWriteSlot& slot = state.slots[p_idx & 1U];
@@ -446,7 +610,14 @@ std::string produce_dense_slots(const SafetensorsCheckpoint& ckpt,
             slot.empty.release();
             return {};
         }
-        if (auto q = prepare_dense_slot(ckpt, pt, num_threads, slot); !q.ok()) {
+        if (auto tr = layer_guard.transition(pt.layer_index); !tr.ok()) {
+            slot.pt = nullptr;
+            slot.full.release();
+            return std::move(tr.error);
+        }
+        if (auto q = prepare_dense_slot(ckpt, options, quant_backend, pt, src_scratch,
+                                        int4_scales_scratch, slot);
+            !q.ok()) {
             slot.pt = nullptr;
             slot.full.release();
             return std::move(q.error);
@@ -455,6 +626,8 @@ std::string produce_dense_slots(const SafetensorsCheckpoint& ckpt,
         slot.full.release();
         ++p_idx;
     }
+    layer_guard.close();
+
     DenseWriteSlot& eof_slot = state.slots[p_idx & 1U];
     eof_slot.empty.acquire();
     if (!state.failed.load()) {
@@ -467,7 +640,8 @@ std::string produce_dense_slots(const SafetensorsCheckpoint& ckpt,
 }
 
 Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
-                                  const LayoutPlan& layout, size_t num_threads) {
+                                  const ConvertOptions& options, const LayoutPlan& layout,
+                                  const ConvertQuantBackend* quant_backend) {
     if (auto b = writer.begin_section("dense", kWarpAlign2M); !b.ok()) {
         return b;
     }
@@ -475,12 +649,12 @@ Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoin
     DenseStreamState state;
     state.writer = &writer;
     state.ckpt = &ckpt;
-    state.num_threads = num_threads;
+    state.num_threads = options.num_threads;
     std::string producer_err;
 
     {
         std::jthread writer_thread(run_dense_writer, std::ref(state));
-        producer_err = produce_dense_slots(ckpt, layout.dense_plan, num_threads, state);
+        producer_err = produce_dense_slots(ckpt, options, quant_backend, layout.dense_plan, state);
     }
 
     if (const char* fatal = state.fatal_err.load(); fatal != nullptr) {
@@ -502,17 +676,22 @@ Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoin
 }
 
 uint64_t compute_planned_warp_file_size(uint64_t meta_size, uint64_t tok_size, uint64_t index_size,
-                                        uint64_t emb_size, uint64_t dense_size) noexcept {
+                                        uint64_t readout_size, uint64_t emb_size,
+                                        uint64_t dense_size) noexcept {
     uint64_t cur = kWarpHeaderSize;
     uint64_t stored = 0;
     const auto sections = std::to_array<std::pair<uint64_t, uint32_t>>({
         {meta_size, kWarpAlign4K},
         {tok_size, kWarpAlign4K},
         {index_size, kWarpAlign4K},
+        {readout_size, kWarpAlign4K},
         {emb_size, kWarpAlign2M},
         {dense_size, kWarpAlign2M},
     });
     for (const auto& [sz, align] : sections) {
+        if (sz == 0ULL) {
+            continue;
+        }
         if (!checked_round_up_u64(cur, align, cur) ||
             !checked_round_up_u64(sz, kWarpAlign4K, stored) || !checked_add_u64(cur, stored, cur)) {
             return 0ULL;
@@ -523,12 +702,11 @@ uint64_t compute_planned_warp_file_size(uint64_t meta_size, uint64_t tok_size, u
 
 } // namespace
 
-Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, WarpArchId arch_id,
-                                              const SafetensorsCheckpoint& ckpt,
-                                              std::string_view meta_text,
-                                              std::span<const std::byte> tokenizer_bytes,
-                                              std::string_view tensor_index_text,
-                                              const LayoutPlan& layout) {
+Result<WarpWriteSummary>
+stream_warp_sections(const ConvertOptions& options, WarpArchId arch_id,
+                     const SafetensorsCheckpoint& ckpt, std::string_view meta_text,
+                     std::span<const std::byte> tokenizer_bytes, std::string_view tensor_index_text,
+                     const LayoutPlan& layout, const ConvertQuantBackend* quant_backend) {
     auto writer_res = WarpWriter::create(options.output_path, arch_id);
     if (!writer_res.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(writer_res.error));
@@ -536,7 +714,7 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
     WarpWriter& writer = *writer_res.value;
 
     if (const uint64_t planned_total = compute_planned_warp_file_size(
-            meta_text.size(), tokenizer_bytes.size(), tensor_index_text.size(),
+            meta_text.size(), tokenizer_bytes.size(), tensor_index_text.size(), layout.readout_size,
             layout.embeddings_size, layout.dense_size);
         planned_total > 0ULL) {
         writer.preallocate(planned_total);
@@ -555,6 +733,11 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
         !s.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(s.error));
     }
+    if (layout.readout_plan.has_value()) {
+        if (auto r = write_readout_section(writer, *layout.readout_plan); !r.ok()) {
+            return Result<WarpWriteSummary>::failure(std::move(r.error));
+        }
+    }
 
     if (auto b = writer.begin_section("embeddings", kWarpAlign2M); !b.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(b.error));
@@ -566,7 +749,7 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
         return Result<WarpWriteSummary>::failure(std::move(e.error));
     }
 
-    if (auto d = stream_dense_section(writer, ckpt, layout, options.num_threads); !d.ok()) {
+    if (auto d = stream_dense_section(writer, ckpt, options, layout, quant_backend); !d.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(d.error));
     }
     return writer.finalize();

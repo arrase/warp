@@ -29,6 +29,8 @@ class FakeCublasLtControl {
         }
         try {
             reset = load_fn<void (*)()>("fake_cublaslt_reset");
+            set_desc_set_attr_status =
+                load_fn<void (*)(cublasStatus_t)>("fake_cublaslt_set_desc_set_attr_status");
             set_layout_set_attr_status =
                 load_fn<void (*)(cublasStatus_t)>("fake_cublaslt_set_layout_set_attr_status");
             set_algo_check_status =
@@ -49,6 +51,15 @@ class FakeCublasLtControl {
             get_last_layout_attr = load_fn<int (*)()>("fake_cublaslt_get_last_layout_attr");
             get_last_layout_attr_value =
                 load_fn<uint64_t (*)()>("fake_cublaslt_get_last_layout_attr_value");
+            get_pointer_mode_device_calls =
+                load_fn<unsigned int (*)()>("fake_cublaslt_get_pointer_mode_device_calls");
+            get_seen_scale_modes_mask =
+                load_fn<uint32_t (*)()>("fake_cublaslt_get_seen_scale_modes_mask");
+            get_seen_layout_types_mask =
+                load_fn<uint64_t (*)()>("fake_cublaslt_get_seen_layout_types_mask");
+            get_last_matmul_alpha =
+                load_fn<const void* (*)()>("fake_cublaslt_get_last_matmul_alpha");
+            get_last_matmul_beta = load_fn<const void* (*)()>("fake_cublaslt_get_last_matmul_beta");
         } catch (...) {
             (void)::dlclose(handle_);
             handle_ = nullptr;
@@ -72,6 +83,7 @@ class FakeCublasLtControl {
     FakeCublasLtControl& operator=(FakeCublasLtControl&&) = delete;
 
     void (*reset)() = nullptr;
+    void (*set_desc_set_attr_status)(cublasStatus_t) = nullptr;
     void (*set_layout_set_attr_status)(cublasStatus_t) = nullptr;
     void (*set_algo_check_status)(cublasStatus_t) = nullptr;
     void (*set_algo_check_workspace)(size_t) = nullptr;
@@ -83,6 +95,11 @@ class FakeCublasLtControl {
     unsigned int (*get_algo_config_get_attr_calls)() = nullptr;
     int (*get_last_layout_attr)() = nullptr;
     uint64_t (*get_last_layout_attr_value)() = nullptr;
+    unsigned int (*get_pointer_mode_device_calls)() = nullptr;
+    uint32_t (*get_seen_scale_modes_mask)() = nullptr;
+    uint64_t (*get_seen_layout_types_mask)() = nullptr;
+    const void* (*get_last_matmul_alpha)() = nullptr;
+    const void* (*get_last_matmul_beta)() = nullptr;
 
   private:
     template <typename Fn> [[nodiscard]] Fn load_fn(const char* name) const {
@@ -316,6 +333,89 @@ TEST(CublasLtSessionExtendedTest, ExercisesNewEntryPointsAndFailureInjection) {
     EXPECT_EQ(ctrl.get_layout_set_attr_calls(), 4U);
     EXPECT_EQ(ctrl.get_algo_check_calls(), 5U);
     EXPECT_EQ(ctrl.get_algo_config_get_attr_calls(), 6U);
+
+    EXPECT_EQ(session.matrix_layout_destroy(layout), CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(session.matmul_desc_destroy(desc), CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(session.destroy(handle), CUBLAS_STATUS_SUCCESS);
+}
+
+TEST(CublasLtSessionExtendedTest, DevicePointerModeNvfp4DescriptorsAndMatmulPointers) {
+    FakeCublasLtControl ctrl;
+    const CublasLtSession session(WARP_FAKE_CUBLASLT_PATH);
+    ASSERT_TRUE(session.available());
+
+    cublasLtHandle_t handle = nullptr;
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t layout = nullptr;
+    ASSERT_EQ(session.create(&handle), CUBLAS_STATUS_SUCCESS);
+    ASSERT_EQ(session.matmul_desc_create(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
+              CUBLAS_STATUS_SUCCESS);
+    ASSERT_EQ(session.matrix_layout_create(&layout, CUDA_R_4F_E2M1, 32U, 16U, 32),
+              CUBLAS_STATUS_SUCCESS);
+    EXPECT_NE(ctrl.get_seen_layout_types_mask() & (1ULL << static_cast<uint32_t>(CUDA_R_4F_E2M1)),
+              0ULL);
+
+    const auto dev_mode = static_cast<int32_t>(CUBLASLT_POINTER_MODE_DEVICE);
+    const auto host_mode = static_cast<int32_t>(CUBLASLT_POINTER_MODE_HOST);
+    ASSERT_EQ(session.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, host_mode),
+              CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(ctrl.get_pointer_mode_device_calls(), 0U);
+    ASSERT_EQ(session.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, dev_mode),
+              CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(ctrl.get_pointer_mode_device_calls(), 1U);
+
+    const auto scalar_mode = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F);
+    const auto nvfp4_mode = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
+    const auto mxfp8_mode = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
+    ASSERT_EQ(
+        session.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, scalar_mode),
+        CUBLAS_STATUS_SUCCESS);
+    ASSERT_EQ(
+        session.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, nvfp4_mode),
+        CUBLAS_STATUS_SUCCESS);
+    ASSERT_EQ(
+        session.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, mxfp8_mode),
+        CUBLAS_STATUS_SUCCESS);
+    const uint32_t expected_mask =
+        (1U << static_cast<uint32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F)) |
+        (1U << static_cast<uint32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3)) |
+        (1U << static_cast<uint32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0));
+    EXPECT_EQ(ctrl.get_seen_scale_modes_mask(), expected_mask);
+
+    ctrl.set_desc_set_attr_status(CUBLAS_STATUS_NOT_SUPPORTED);
+    const cublasStatus_t desc_err =
+        session.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, dev_mode);
+    EXPECT_EQ(desc_err, CUBLAS_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(cublas_status_to_warp_status(desc_err), WARP_ERR_UNSUPPORTED_GPU);
+    ctrl.set_desc_set_attr_status(CUBLAS_STATUS_SUCCESS);
+
+    const float alpha_slot = 0.5625F;
+    const float beta_slot = 0.0F;
+    const cublasLtMatmulAlgo_t algo{};
+    const auto* const alpha_bytes =
+        std::as_bytes(std::span<const float, 1>(&alpha_slot, 1U)).data();
+    const auto* const beta_bytes = std::as_bytes(std::span<const float, 1>(&beta_slot, 1U)).data();
+    const CublasLtMatmulArgs args{
+        .handle = handle,
+        .compute_desc = desc,
+        .alpha = alpha_bytes,
+        .a = nullptr,
+        .a_desc = layout,
+        .b = nullptr,
+        .b_desc = layout,
+        .beta = beta_bytes,
+        .c = nullptr,
+        .c_desc = layout,
+        .d = nullptr,
+        .d_desc = layout,
+        .algo = &algo,
+        .workspace = nullptr,
+        .workspace_size_in_bytes = 0U,
+        .stream = nullptr,
+    };
+    ASSERT_EQ(session.matmul(args), CUBLAS_STATUS_SUCCESS);
+    EXPECT_EQ(ctrl.get_last_matmul_alpha(), static_cast<const void*>(alpha_bytes));
+    EXPECT_EQ(ctrl.get_last_matmul_beta(), static_cast<const void*>(beta_bytes));
 
     EXPECT_EQ(session.matrix_layout_destroy(layout), CUBLAS_STATUS_SUCCESS);
     EXPECT_EQ(session.matmul_desc_destroy(desc), CUBLAS_STATUS_SUCCESS);

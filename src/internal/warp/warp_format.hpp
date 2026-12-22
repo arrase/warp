@@ -38,6 +38,24 @@ inline constexpr uint8_t kWarpMxfp8ScaleUnit = 0x7FU;
 inline constexpr uint8_t kWarpMxfp8ScaleNaN = 0xFFU;
 inline constexpr std::string_view kWarpMxfp8ScalesDtype = "UE8M0";
 inline constexpr std::string_view kWarpMxfp8ScaleLayout = "tiled_128x4";
+inline constexpr uint64_t kWarpFp8MinK = 16ULL;
+inline constexpr float kWarpFp8MaxVal = 448.0F;
+inline constexpr std::string_view kWarpFp8ScalesDtype = "F32";
+inline constexpr uint32_t kWarpNvfp4GroupSize = 16U;
+inline constexpr uint64_t kWarpNvfp4MinN = 128ULL;
+inline constexpr uint64_t kWarpNvfp4MinK = 64ULL;
+inline constexpr uint64_t kWarpNvfp4ScaleTileRows = 128ULL;
+inline constexpr uint64_t kWarpNvfp4ScaleTileCols = 4ULL;
+inline constexpr uint8_t kWarpNvfp4ScaleZero = 0x00U;
+inline constexpr uint8_t kWarpNvfp4ScaleMinNonZero = 0x01U;
+inline constexpr uint8_t kWarpNvfp4ScaleUnit = 0x38U;
+inline constexpr uint8_t kWarpNvfp4ScaleMax = 0x7EU;
+inline constexpr float kWarpNvfp4MaxVal = 6.0F;
+inline constexpr float kWarpNvfp4ScaleMinFloat = 1.0F / 512.0F; // 2^-9
+inline constexpr float kWarpNvfp4ScaleMaxFloat = 448.0F;
+inline constexpr std::string_view kWarpNvfp4ScalesDtype = "UE4M3";
+inline constexpr std::string_view kWarpNvfp4ScaleLayout = "tiled_128x4";
+inline constexpr std::string_view kWarpNvfp4CodesLayout = "row_k_lo_hi";
 
 enum class WarpArchId : uint8_t {
     GEMMA4_UNIFIED = 1U, // HF model_type "gemma4_unified"
@@ -166,6 +184,8 @@ enum class WarpCodec : uint8_t {
     F16 = 2U,
     F32 = 3U,
     MXFP8 = 4U,
+    FP8 = 5U,
+    NVFP4_PLANES = 6U,
 };
 
 [[nodiscard]] constexpr std::string_view warp_codec_name(WarpCodec codec) noexcept {
@@ -181,6 +201,10 @@ enum class WarpCodec : uint8_t {
         return "F32";
     case MXFP8:
         return "MXFP8";
+    case FP8:
+        return "FP8";
+    case NVFP4_PLANES:
+        return "NVFP4_PLANES";
     }
     return "";
 }
@@ -202,13 +226,14 @@ struct WarpTensorDesc {
 
     std::vector<WarpFusedSlice> fused_slices;
 
-    // Populated for quantized tensors (INT4_SYM_G32 and MXFP8).
+    // Populated for quantized tensors (INT4_SYM_G32, MXFP8, FP8, NVFP4_PLANES).
     uint64_t scales_offset = 0;
     uint64_t scales_size = 0;
-    std::string scales_dtype; // "F16" (INT4_SYM_G32) or "UE8M0" (MXFP8)
-    std::string scale_layout; // "tile_n64_k32" (INT4_SYM_G32) or "tiled_128x4" (MXFP8)
-    std::string codes_layout; // INT4_SYM_G32 only ("row_k_lo_hi"); empty for MXFP8
+    std::string scales_dtype; // "F16" (INT4), "UE8M0" (MXFP8), "F32" (FP8), "UE4M3" (NVFP4)
+    std::string scale_layout; // "tile_n64_k32" (INT4) or "tiled_128x4" (MXFP8/NVFP4)
+    std::string codes_layout; // "row_k_lo_hi" (INT4/NVFP4); empty for MXFP8/FP8
     uint32_t group_size = 0;
+    float global_scale = 0.0F; // Finite positive for FP8 and NVFP4_PLANES; 0.0F otherwise
 };
 
 struct WarpTensorIndex {
@@ -283,6 +308,37 @@ dequantize_int4_sym_g32_rows(std::span<const uint8_t> codes, std::span<const uin
                                                      uint64_t row_begin, uint64_t row_end,
                                                      std::span<uint8_t> codes_e4m3_out,
                                                      std::span<uint8_t> scales_ue8m0_out) noexcept;
+
+// ---- NVFP4_PLANES (VEC16_UE4M3) codec helpers (tiled_128x4 UE4M3 scales) ----
+
+// Returns packed E2M1 codes byte size (rows * cols / 2), or 0 on invalid dimensions or overflow.
+[[nodiscard]] uint64_t warp_nvfp4_codes_bytes(uint64_t rows, uint64_t cols) noexcept;
+
+// Returns exact byte size of tiled_128x4 UE4M3 scale tensor
+// (ceil(rows/128)*128 * ceil((cols/16)/4)*4), or 0 on invalid dimensions or overflow.
+[[nodiscard]] uint64_t warp_nvfp4_scale_bytes(uint64_t rows, uint64_t cols) noexcept;
+
+// Returns byte offset of (row, k_group) inside tiled_128x4 UE4M3 scale tensor,
+// or 0 on invalid cols or overflow.
+[[nodiscard]] size_t warp_nvfp4_scale_index(uint64_t row, uint64_t k_group, uint64_t cols) noexcept;
+
+// Encodes non-negative FP32 block scale to UE4M3: 0 -> 0x00, finite positive saturated to
+// [2^-9, 448.0] -> [0x01, 0x7E] using RNE (never produces 0x7F or bit 7 = 1).
+[[nodiscard]] uint8_t f32_to_ue4m3_sat(float value) noexcept;
+
+// Decodes UE4M3 byte in [0x00, 0x7E] to exact FP32; returns quiet NaN for illegal bytes (> 0x7E).
+[[nodiscard]] float ue4m3_to_f32(uint8_t code) noexcept;
+
+// Dequantizes rows [row_start, row_start + row_count) of an NVFP4_PLANES matrix to FP32.
+[[nodiscard]] Result<std::vector<float>>
+dequantize_nvfp4_planes_rows(std::span<const uint8_t> codes, std::span<const uint8_t> scales,
+                             float global_scale, uint64_t n, uint64_t k, uint64_t row_start,
+                             uint64_t row_count);
+
+[[nodiscard]] Result<std::vector<float>> dequantize_nvfp4_planes(std::span<const uint8_t> codes,
+                                                                 std::span<const uint8_t> scales,
+                                                                 float global_scale, uint64_t n,
+                                                                 uint64_t k);
 
 // ---- High-performance Linux O_DIRECT + buffered fallback reader ----
 

@@ -139,13 +139,24 @@ Result<std::filesystem::path> resolve_shard_path(const std::filesystem::path& ro
         return Result<std::filesystem::path>::success(candidate);
     }
 
-    // Standard Hugging Face Hub cache snapshots store shard symlinks to ../../blobs/<digest>.
+    // Standard Hugging Face Hub cache snapshots store shard symlinks to ../../blobs/<digest>,
+    // which in huggingface_hub v2+ may further symlink into the shared hub/blobs/<xx>/<digest>.
     if (root_canon.parent_path().filename() == "snapshots") {
-        const std::filesystem::path blobs_dir = root_canon.parent_path().parent_path() / "blobs";
-        const std::filesystem::path blobs_canon = std::filesystem::canonical(blobs_dir, ec);
-        if (!ec && std::filesystem::is_directory(blobs_canon, ec) &&
-            is_path_within(blobs_canon, candidate)) {
+        const std::filesystem::path repo_dir = root_canon.parent_path().parent_path();
+        const std::filesystem::path repo_blobs_canon =
+            std::filesystem::canonical(repo_dir / "blobs", ec);
+        if (!ec && std::filesystem::is_directory(repo_blobs_canon, ec) &&
+            is_path_within(repo_blobs_canon, candidate)) {
             return Result<std::filesystem::path>::success(candidate);
+        }
+        ec.clear();
+        if (repo_dir.filename().string().starts_with("models--")) {
+            const std::filesystem::path hub_blobs_canon =
+                std::filesystem::canonical(repo_dir.parent_path() / "blobs", ec);
+            if (!ec && std::filesystem::is_directory(hub_blobs_canon, ec) &&
+                is_path_within(hub_blobs_canon, candidate)) {
+                return Result<std::filesystem::path>::success(candidate);
+            }
         }
     }
 

@@ -3,6 +3,7 @@
 #include "format_internal.hpp"
 #include "json_parse.hpp"
 
+#include <cmath>
 #include <format>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -16,6 +17,22 @@ using detail::checked_mul_u64;
 using detail::parse_u64;
 
 constexpr uint32_t kTensorIndexSchemaVersion = 1U;
+
+bool parse_json_f32(const nlohmann::json& j, float& out) {
+    if (j.is_boolean() || !j.is_number()) {
+        return false;
+    }
+    const double d = j.get<double>();
+    if (!std::isfinite(d)) {
+        return false;
+    }
+    const auto f = static_cast<float>(d);
+    if (!std::isfinite(f)) {
+        return false;
+    }
+    out = f;
+    return true;
+}
 
 Result<std::vector<WarpFusedSlice>> parse_fused_slices(const nlohmann::json& slices_json,
                                                        const std::string& tensor_name) {
@@ -102,6 +119,80 @@ Result<bool> parse_mxfp8_metadata(const nlohmann::json& item, WarpTensorDesc& de
     return Result<bool>::success(true);
 }
 
+Result<bool> parse_fp8_metadata(const nlohmann::json& item, WarpTensorDesc& desc) {
+    const auto sd_it = item.find("scales_dtype");
+    const auto gs_it = item.find("global_scale");
+    if (sd_it == item.end() || !sd_it->is_string() || gs_it == item.end()) {
+        return Result<bool>::failure("FP8 tensor '" + desc.name +
+                                     "' is missing scales_dtype/global_scale");
+    }
+    if (!parse_json_f32(*gs_it, desc.global_scale)) {
+        return Result<bool>::failure("invalid global_scale for FP8 tensor '" + desc.name + "'");
+    }
+    desc.scales_dtype = sd_it->get<std::string>();
+    if (const auto soff_it = item.find("scales_offset");
+        soff_it != item.end() && !soff_it->is_null() && !parse_u64(*soff_it, desc.scales_offset)) {
+        return Result<bool>::failure("invalid scales_offset for FP8 tensor '" + desc.name + "'");
+    }
+    if (const auto ssz_it = item.find("scales_size");
+        ssz_it != item.end() && !ssz_it->is_null() && !parse_u64(*ssz_it, desc.scales_size)) {
+        return Result<bool>::failure("invalid scales_size for FP8 tensor '" + desc.name + "'");
+    }
+    if (const auto sl_it = item.find("scale_layout"); sl_it != item.end() && !sl_it->is_null()) {
+        if (!sl_it->is_string()) {
+            return Result<bool>::failure("invalid scale_layout for FP8 tensor '" + desc.name + "'");
+        }
+        desc.scale_layout = sl_it->get<std::string>();
+    }
+    if (const auto cl_it = item.find("codes_layout"); cl_it != item.end() && !cl_it->is_null()) {
+        if (!cl_it->is_string()) {
+            return Result<bool>::failure("invalid codes_layout for FP8 tensor '" + desc.name + "'");
+        }
+        desc.codes_layout = cl_it->get<std::string>();
+    }
+    if (const auto grp_it = item.find("group_size"); grp_it != item.end() && !grp_it->is_null()) {
+        uint64_t grp = 0;
+        if (!parse_u64(*grp_it, grp) || grp > std::numeric_limits<uint32_t>::max()) {
+            return Result<bool>::failure("invalid group_size for FP8 tensor '" + desc.name + "'");
+        }
+        desc.group_size = static_cast<uint32_t>(grp);
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> parse_nvfp4_metadata(const nlohmann::json& item, WarpTensorDesc& desc) {
+    const auto soff_it = item.find("scales_offset");
+    const auto ssz_it = item.find("scales_size");
+    const auto sd_it = item.find("scales_dtype");
+    const auto sl_it = item.find("scale_layout");
+    const auto cl_it = item.find("codes_layout");
+    const auto grp_it = item.find("group_size");
+    const auto gs_it = item.find("global_scale");
+    if (soff_it == item.end() || ssz_it == item.end() || sd_it == item.end() ||
+        !sd_it->is_string() || sl_it == item.end() || !sl_it->is_string() || cl_it == item.end() ||
+        !cl_it->is_string() || grp_it == item.end() || gs_it == item.end()) {
+        return Result<bool>::failure(
+            "NVFP4_PLANES tensor '" + desc.name +
+            "' is missing scales_offset/scales_size/scales_dtype/scale_layout/"
+            "codes_layout/group_size/global_scale");
+    }
+    uint64_t grp = 0;
+    if (!parse_u64(*soff_it, desc.scales_offset) || !parse_u64(*ssz_it, desc.scales_size) ||
+        !parse_u64(*grp_it, grp) || grp > std::numeric_limits<uint32_t>::max()) {
+        return Result<bool>::failure("invalid scales metadata integers for NVFP4_PLANES tensor '" +
+                                     desc.name + "'");
+    }
+    if (!parse_json_f32(*gs_it, desc.global_scale)) {
+        return Result<bool>::failure("invalid global_scale for NVFP4_PLANES tensor '" + desc.name +
+                                     "'");
+    }
+    desc.scales_dtype = sd_it->get<std::string>();
+    desc.scale_layout = sl_it->get<std::string>();
+    desc.codes_layout = cl_it->get<std::string>();
+    desc.group_size = static_cast<uint32_t>(grp);
+    return Result<bool>::success(true);
+}
+
 Result<WarpTensorDesc> parse_tensor_desc(const nlohmann::json& item) {
     if (!item.is_object()) {
         return Result<WarpTensorDesc>::failure("tensor index entry must be a JSON object");
@@ -168,6 +259,23 @@ Result<WarpTensorDesc> parse_tensor_desc(const nlohmann::json& item) {
     } else if (desc.codec == WarpCodec::MXFP8) {
         if (auto meta_ok = parse_mxfp8_metadata(item, desc); !meta_ok.ok()) {
             return Result<WarpTensorDesc>::failure(std::move(meta_ok.error));
+        }
+    } else if (desc.codec == WarpCodec::FP8) {
+        if (auto meta_ok = parse_fp8_metadata(item, desc); !meta_ok.ok()) {
+            return Result<WarpTensorDesc>::failure(std::move(meta_ok.error));
+        }
+    } else if (desc.codec == WarpCodec::NVFP4_PLANES) {
+        if (auto meta_ok = parse_nvfp4_metadata(item, desc); !meta_ok.ok()) {
+            return Result<WarpTensorDesc>::failure(std::move(meta_ok.error));
+        }
+    }
+
+    if (desc.codec != WarpCodec::FP8 && desc.codec != WarpCodec::NVFP4_PLANES) {
+        if (const auto gs_it = item.find("global_scale");
+            gs_it != item.end() && !gs_it->is_null() &&
+            !parse_json_f32(*gs_it, desc.global_scale)) {
+            return Result<WarpTensorDesc>::failure("invalid global_scale for tensor '" + desc.name +
+                                                   "'");
         }
     }
 
@@ -304,6 +412,85 @@ Result<bool> validate_mxfp8_codec_and_sizes(const WarpTensorDesc& desc) {
     return Result<bool>::success(true);
 }
 
+Result<bool> validate_fp8_codec_and_sizes(const WarpTensorDesc& desc) {
+    if (desc.shape.size() != 2U) {
+        return Result<bool>::failure("FP8 tensor '" + desc.name + "' must be 2D");
+    }
+    const uint64_t n = desc.shape[0];
+    const uint64_t k = desc.shape[1];
+    if ((k % kWarpFp8MinK) != 0ULL) {
+        return Result<bool>::failure("FP8 tensor '" + desc.name + "' requires K % 16 == 0");
+    }
+    if (desc.scales_dtype != kWarpFp8ScalesDtype) {
+        return Result<bool>::failure(std::format("FP8 tensor '{}' scales_dtype must be '{}'",
+                                                 desc.name, kWarpFp8ScalesDtype));
+    }
+    if (!std::isfinite(desc.global_scale) || desc.global_scale <= 0.0F) {
+        return Result<bool>::failure("FP8 tensor '" + desc.name +
+                                     "' global_scale must be a finite positive float");
+    }
+    if (desc.scales_offset != 0ULL || desc.scales_size != 0ULL) {
+        return Result<bool>::failure("FP8 tensor '" + desc.name +
+                                     "' must have scales_offset == 0 and scales_size == 0");
+    }
+    if (!desc.scale_layout.empty() || !desc.codes_layout.empty() || desc.group_size != 0U) {
+        return Result<bool>::failure(
+            "FP8 tensor '" + desc.name +
+            "' must not specify scale_layout, codes_layout, or group_size");
+    }
+    if (uint64_t expected_codes = 0;
+        !checked_mul_u64(n, k, expected_codes) || desc.data_size != expected_codes) {
+        return Result<bool>::failure("FP8 codes data_size mismatch for tensor '" + desc.name + "'");
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> validate_nvfp4_codec_and_sizes(const WarpTensorDesc& desc) {
+    if (desc.shape.size() != 2U) {
+        return Result<bool>::failure("NVFP4_PLANES tensor '" + desc.name + "' must be 2D");
+    }
+    const uint64_t n = desc.shape[0];
+    const uint64_t k = desc.shape[1];
+    if ((n % kWarpNvfp4MinN) != 0ULL || (k % kWarpNvfp4MinK) != 0ULL) {
+        return Result<bool>::failure("NVFP4_PLANES tensor '" + desc.name +
+                                     "' requires N % 128 == 0 and K % 64 == 0");
+    }
+    if (desc.scales_dtype != kWarpNvfp4ScalesDtype) {
+        return Result<bool>::failure(std::format("NVFP4_PLANES tensor '{}' scales_dtype must be "
+                                                 "'{}'",
+                                                 desc.name, kWarpNvfp4ScalesDtype));
+    }
+    if (desc.scale_layout != kWarpNvfp4ScaleLayout) {
+        return Result<bool>::failure(std::format("NVFP4_PLANES tensor '{}' scale_layout must be "
+                                                 "'{}'",
+                                                 desc.name, kWarpNvfp4ScaleLayout));
+    }
+    if (desc.codes_layout != kWarpNvfp4CodesLayout) {
+        return Result<bool>::failure(std::format("NVFP4_PLANES tensor '{}' codes_layout must be "
+                                                 "'{}'",
+                                                 desc.name, kWarpNvfp4CodesLayout));
+    }
+    if (desc.group_size != kWarpNvfp4GroupSize) {
+        return Result<bool>::failure("NVFP4_PLANES tensor '" + desc.name +
+                                     "' group_size must be 16");
+    }
+    if (!std::isfinite(desc.global_scale) || desc.global_scale <= 0.0F) {
+        return Result<bool>::failure("NVFP4_PLANES tensor '" + desc.name +
+                                     "' global_scale must be a finite positive float");
+    }
+    if (const uint64_t expected_codes = warp_nvfp4_codes_bytes(n, k);
+        expected_codes == 0ULL || desc.data_size != expected_codes) {
+        return Result<bool>::failure("NVFP4_PLANES codes data_size mismatch for tensor '" +
+                                     desc.name + "'");
+    }
+    if (const uint64_t expected_scales = warp_nvfp4_scale_bytes(n, k);
+        expected_scales == 0ULL || desc.scales_size != expected_scales) {
+        return Result<bool>::failure("NVFP4_PLANES scales_size mismatch for tensor '" + desc.name +
+                                     "'");
+    }
+    return Result<bool>::success(true);
+}
+
 Result<bool> validate_codec_and_sizes(const WarpTensorDesc& desc) {
     if (desc.shape.empty()) {
         return Result<bool>::failure("empty shape for tensor '" + desc.name + "'");
@@ -312,6 +499,18 @@ Result<bool> validate_codec_and_sizes(const WarpTensorDesc& desc) {
         if (dim == 0ULL) {
             return Result<bool>::failure("zero shape dimension for tensor '" + desc.name + "'");
         }
+    }
+
+    if (desc.codec == WarpCodec::FP8) {
+        return validate_fp8_codec_and_sizes(desc);
+    }
+    if (desc.codec == WarpCodec::NVFP4_PLANES) {
+        return validate_nvfp4_codec_and_sizes(desc);
+    }
+    if (!std::isfinite(desc.global_scale) || desc.global_scale != 0.0F) {
+        return Result<bool>::failure(
+            std::format("codec '{}' tensor '{}' must not specify non-zero global_scale",
+                        warp_codec_name(desc.codec), desc.name));
     }
 
     if (desc.codec == WarpCodec::INT4_SYM_G32) {
@@ -353,6 +552,12 @@ std::optional<WarpCodec> parse_warp_codec(std::string_view name) noexcept {
     }
     if (name == "MXFP8") {
         return MXFP8;
+    }
+    if (name == "FP8") {
+        return FP8;
+    }
+    if (name == "NVFP4_PLANES") {
+        return NVFP4_PLANES;
     }
     return std::nullopt;
 }
@@ -397,6 +602,17 @@ std::string serialize_tensor_index(const WarpTensorIndex& index) {
             obj["scales_dtype"] = desc.scales_dtype;
             obj["scale_layout"] = desc.scale_layout;
             obj["group_size"] = desc.group_size;
+        } else if (desc.codec == WarpCodec::FP8) {
+            obj["scales_dtype"] = desc.scales_dtype;
+            obj["global_scale"] = desc.global_scale;
+        } else if (desc.codec == WarpCodec::NVFP4_PLANES) {
+            obj["scales_offset"] = desc.scales_offset;
+            obj["scales_size"] = desc.scales_size;
+            obj["scales_dtype"] = desc.scales_dtype;
+            obj["scale_layout"] = desc.scale_layout;
+            obj["codes_layout"] = desc.codes_layout;
+            obj["group_size"] = desc.group_size;
+            obj["global_scale"] = desc.global_scale;
         }
         arr.push_back(std::move(obj));
     }
@@ -486,7 +702,8 @@ Result<bool> validate_tensor_index(const WarpTensorIndex& index,
             !data_ok.ok()) {
             return data_ok;
         }
-        if (desc.codec == WarpCodec::INT4_SYM_G32 || desc.codec == WarpCodec::MXFP8) {
+        if (desc.codec == WarpCodec::INT4_SYM_G32 || desc.codec == WarpCodec::MXFP8 ||
+            desc.codec == WarpCodec::NVFP4_PLANES) {
             if (auto scales_ok = validate_plane_range(desc.name, "scales", desc.scales_offset,
                                                       desc.scales_size, sec_it->second, cursor);
                 !scales_ok.ok()) {

@@ -15,13 +15,15 @@ from safetensors import SafetensorError, safe_open
 from safetensors.numpy import save_file
 
 SCHEMA_VERSION = 1
-ALLOWED_FLOAT_DTYPES = frozenset({"F32", "BF16", "F16"})
-ALLOWED_DTYPES = frozenset({"F32", "BF16", "F16", "I32"})
+ALLOWED_FLOAT_DTYPES = frozenset({"F32", "F64", "BF16", "F16"})
+ALLOWED_DTYPES = frozenset({"F32", "F64", "BF16", "F16", "I32", "U8"})
 DTYPE_TO_NAME: dict[np.dtype[Any], str] = {
     np.dtype(np.float32): "F32",
+    np.dtype(np.float64): "F64",
     np.dtype(ml_dtypes.bfloat16): "BF16",
     np.dtype(np.float16): "F16",
     np.dtype(np.int32): "I32",
+    np.dtype(np.uint8): "U8",
 }
 TENSORS_FILENAME = "tensors.safetensors"
 MANIFEST_FILENAME = "manifest.json"
@@ -92,7 +94,90 @@ def _validate_tensor_array(name: str, dtype_name: str, arr: np.ndarray) -> None:
         if arr.dtype != np.dtype(np.int32) or not arr.flags["C_CONTIGUOUS"]:
             raise GoldenError(f"tensor '{name}' must be a contiguous int32 array")
         return
+    if dtype_name == "U8":
+        if arr.dtype != np.dtype(np.uint8) or not arr.flags["C_CONTIGUOUS"]:
+            raise GoldenError(f"tensor '{name}' must be a contiguous uint8 array")
+        return
     raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{name}'")
+
+
+def _prepare_shard_tensors(
+    rel_file: str,
+    tensors: dict[str, np.ndarray],
+    seen_names: set[str],
+) -> tuple[dict[str, np.ndarray], list[dict[str, Any]]]:
+    if not tensors:
+        raise GoldenError(f"shard '{rel_file}' tensors must be non-empty")
+    contiguous: dict[str, np.ndarray] = {}
+    entries: list[dict[str, Any]] = []
+    for name in sorted(tensors):
+        if not name:
+            raise GoldenError(f"empty tensor name in shard '{rel_file}'")
+        if name in seen_names:
+            raise GoldenError(f"duplicate tensor '{name}' across shards")
+        seen_names.add(name)
+        arr = np.ascontiguousarray(tensors[name])
+        dtype_name = DTYPE_TO_NAME.get(arr.dtype)
+        if dtype_name is None:
+            raise GoldenError(f"unsupported dtype '{arr.dtype}' for tensor '{name}'")
+        _validate_tensor_array(name, dtype_name, arr)
+        contiguous[name] = arr
+        entries.append(
+            {
+                "name": name,
+                "file": rel_file,
+                "dtype": dtype_name,
+                "shape": [int(dim) for dim in arr.shape],
+            }
+        )
+    return contiguous, entries
+
+
+def write_sharded_package(
+    output_dir: Path,
+    shards: dict[str, dict[str, np.ndarray]],
+    repo_id: str,
+    revision: str,
+    metadata: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    if not repo_id:
+        raise GoldenError("repo_id must be non-empty")
+    if not revision:
+        raise GoldenError("revision must be non-empty")
+    if not shards:
+        raise GoldenError("shards must be non-empty")
+    if metadata is not None and any(not isinstance(k, str) or not isinstance(v, str) for k, v in metadata.items()):
+        raise GoldenError("metadata keys and values must be strings")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_root = output_dir.resolve()
+    seen_names: set[str] = set()
+    files_sha256: dict[str, str] = {}
+    tensor_entries: list[dict[str, Any]] = []
+
+    for rel_file in sorted(shards):
+        if rel_file == MANIFEST_FILENAME:
+            raise GoldenError(f"shard filename cannot be '{MANIFEST_FILENAME}'")
+        shard_path = _resolve_relative_file(output_root, rel_file, "shards")
+        contiguous, entries = _prepare_shard_tensors(rel_file, shards[rel_file], seen_names)
+        shard_path.parent.mkdir(parents=True, exist_ok=True)
+        save_file(contiguous, str(shard_path))
+        files_sha256[rel_file] = sha256_file(shard_path)
+        tensor_entries.extend(entries)
+
+    tensor_entries.sort(key=lambda item: item["name"])
+    manifest: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "repo_id": repo_id,
+        "revision": revision,
+        "files_sha256": files_sha256,
+        "tensors": tensor_entries,
+    }
+    if metadata is not None:
+        manifest["metadata"] = dict(metadata)
+    manifest_path = output_root / MANIFEST_FILENAME
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest
 
 
 def write_package(
@@ -101,47 +186,14 @@ def write_package(
     repo_id: str,
     revision: str,
 ) -> dict[str, Any]:
-    if not repo_id:
-        raise GoldenError("repo_id must be non-empty")
-    if not revision:
-        raise GoldenError("revision must be non-empty")
     if not tensors:
         raise GoldenError("tensors must be non-empty")
-
-    contiguous: dict[str, np.ndarray] = {}
-    tensor_entries: list[dict[str, Any]] = []
-    for name in sorted(tensors):
-        arr = np.ascontiguousarray(tensors[name])
-        dtype_name = DTYPE_TO_NAME.get(arr.dtype)
-        if dtype_name is None:
-            raise GoldenError(f"unsupported dtype '{arr.dtype}' for tensor '{name}'")
-        _validate_tensor_array(name, dtype_name, arr)
-        contiguous[name] = arr
-        tensor_entries.append(
-            {
-                "name": name,
-                "file": TENSORS_FILENAME,
-                "dtype": dtype_name,
-                "shape": [int(dim) for dim in arr.shape],
-            }
-        )
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    tensors_path = output_dir / TENSORS_FILENAME
-    save_file(contiguous, str(tensors_path))
-
-    manifest: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "repo_id": repo_id,
-        "revision": revision,
-        "files_sha256": {
-            TENSORS_FILENAME: sha256_file(tensors_path),
-        },
-        "tensors": tensor_entries,
-    }
-    manifest_path = output_dir / MANIFEST_FILENAME
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    return manifest
+    return write_sharded_package(
+        output_dir,
+        {TENSORS_FILENAME: tensors},
+        repo_id=repo_id,
+        revision=revision,
+    )
 
 
 def generate_synthetic_package(

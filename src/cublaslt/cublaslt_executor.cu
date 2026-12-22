@@ -152,11 +152,33 @@ struct DispatchCtx {
     size_t workspace_bytes = 0U;
 };
 
-[[nodiscard]] constexpr size_t ab_elem_bytes(CublasLtPrecision p) noexcept {
-    return (p == CublasLtPrecision::BF16) ? 2U : 1U;
-}
 [[nodiscard]] constexpr size_t out_elem_bytes(CublasLtOutputDtype d) noexcept {
     return (d == CublasLtOutputDtype::BF16) ? 2U : 4U;
+}
+
+[[nodiscard]] constexpr bool is_block_scaled(CublasLtPrecision precision) noexcept {
+    return precision == CublasLtPrecision::MXFP8 || precision == CublasLtPrecision::NVFP4;
+}
+
+[[nodiscard]] size_t block_scale_bytes(CublasLtPrecision precision, uint64_t rows,
+                                       uint64_t k) noexcept {
+    return (precision == CublasLtPrecision::NVFP4) ? cublaslt_nvfp4_scale_bytes(rows, k)
+                                                   : cublaslt_mxfp8_scale_bytes(rows, k);
+}
+
+[[nodiscard]] size_t block_scale_index(CublasLtPrecision precision, uint64_t row, uint64_t k_group,
+                                       uint64_t k) noexcept {
+    return (precision == CublasLtPrecision::NVFP4) ? cublaslt_nvfp4_scale_index(row, k_group, k)
+                                                   : cublaslt_mxfp8_scale_index(row, k_group, k);
+}
+
+[[nodiscard]] constexpr uint64_t block_scale_group_size(CublasLtPrecision precision) noexcept {
+    return (precision == CublasLtPrecision::NVFP4) ? kCublasLtNvfp4GroupSize
+                                                   : kCublasLtMxfp8GroupSize;
+}
+
+[[nodiscard]] constexpr std::byte block_scale_pad_byte(CublasLtPrecision precision) noexcept {
+    return (precision == CublasLtPrecision::NVFP4) ? std::byte{0x00U} : std::byte{0x7FU};
 }
 
 [[nodiscard]] uint32_t next_xorshift32(uint32_t& state) noexcept {
@@ -167,6 +189,15 @@ struct DispatchCtx {
 }
 
 void fill_random_elements(CublasLtPrecision precision, std::vector<std::byte>& dst, uint32_t& rng) {
+    if (precision == CublasLtPrecision::NVFP4) {
+        for (std::byte& b : dst) {
+            const uint32_t r = next_xorshift32(rng);
+            const auto lo = static_cast<uint8_t>(r & 0x0FU);
+            const auto hi = static_cast<uint8_t>((r >> 4U) & 0x0FU);
+            b = static_cast<std::byte>(lo | static_cast<uint8_t>(hi << 4U));
+        }
+        return;
+    }
     const auto unit = [&]() noexcept {
         return (static_cast<float>(next_xorshift32(rng) & 0xFFFFU) / 32768.0F) - 1.0F;
     };
@@ -182,16 +213,20 @@ void fill_random_elements(CublasLtPrecision precision, std::vector<std::byte>& d
     }
 }
 
-void fill_mxfp8_scales(uint64_t rows, uint64_t k, std::vector<uint8_t>& raw_scales,
-                       std::vector<std::byte>& swizzled, uint32_t& rng) {
-    const uint64_t k_groups = k / kCublasLtMxfp8GroupSize;
+void fill_block_scales(CublasLtPrecision precision, uint64_t rows, uint64_t k,
+                       std::vector<uint8_t>& raw_scales, std::vector<std::byte>& swizzled,
+                       uint32_t& rng) {
+    const uint64_t group_size = block_scale_group_size(precision);
+    const uint64_t k_groups = k / group_size;
     raw_scales.resize(static_cast<size_t>(rows * k_groups));
-    swizzled.assign(cublaslt_mxfp8_scale_bytes(rows, k), static_cast<std::byte>(0x7FU));
+    swizzled.assign(block_scale_bytes(precision, rows, k), block_scale_pad_byte(precision));
     for (uint64_t r = 0ULL; r < rows; ++r) {
         for (uint64_t kg = 0ULL; kg < k_groups; ++kg) {
-            const auto code = static_cast<uint8_t>(0x7DU + (next_xorshift32(rng) % 5U));
+            const uint8_t code = (precision == CublasLtPrecision::NVFP4)
+                                     ? static_cast<uint8_t>(0x30U + (next_xorshift32(rng) % 15U))
+                                     : static_cast<uint8_t>(0x7DU + (next_xorshift32(rng) % 5U));
             raw_scales[static_cast<size_t>(r * k_groups + kg)] = code;
-            swizzled[cublaslt_mxfp8_scale_index(r, kg, k)] = static_cast<std::byte>(code);
+            swizzled[block_scale_index(precision, r, kg, k)] = static_cast<std::byte>(code);
         }
     }
 }
@@ -236,29 +271,52 @@ struct PrepareScratch {
     DeviceBuffer activation_scales;
     DeviceBuffer activation_scales_single;
     DeviceBuffer output;
+    DeviceBuffer alpha_dev;
+    DeviceBuffer beta_dev;
     const std::byte* weight_ptr = nullptr;
     const std::byte* weight_scales_ptr = nullptr;
+    CublasLtPointerMode pointer_mode = CublasLtPointerMode::Host;
     std::vector<uint8_t> raw_act_scales;
 
     [[nodiscard]] CublasLtOperands make_ops(uint64_t m, const std::byte* act = nullptr,
                                             std::byte* out = nullptr,
                                             const std::byte* act_scales = nullptr) const noexcept {
-        return {m,
-                weight_ptr,
-                (act != nullptr) ? act : activation.ptr,
-                (out != nullptr) ? out : output.ptr,
-                nullptr,
-                weight_scales_ptr,
-                (act_scales != nullptr) ? act_scales : activation_scales.ptr};
+        const bool dev_mode = (pointer_mode == CublasLtPointerMode::Device);
+        return {
+            .m = m,
+            .weight = weight_ptr,
+            .activation = (act != nullptr) ? act : activation.ptr,
+            .output = (out != nullptr) ? out : output.ptr,
+            .residual = nullptr,
+            .weight_scales = weight_scales_ptr,
+            .activation_scales = (act_scales != nullptr) ? act_scales : activation_scales.ptr,
+            .alpha = 1.0F,
+            .beta = 0.0F,
+            .alpha_dev = dev_mode ? reinterpret_cast<const float*>(alpha_dev.ptr) : nullptr,
+            .beta_dev = dev_mode ? reinterpret_cast<const float*>(beta_dev.ptr) : nullptr,
+        };
     }
 
     [[nodiscard]] warp_status_t init(const CublasLtPrepareSpec& spec, cudaStream_t stream) {
         const CublasLtAlgoKey& key = spec.key;
-        const size_t ab_sz = ab_elem_bytes(key.precision);
         const size_t out_sz = out_elem_bytes(key.output_dtype);
         const uint64_t max_m =
             (key.regime == CublasLtRegime::Decode) ? kDecodeInvarianceM : kPrefillFullM;
         uint32_t rng = 0x51A7BEEFU;
+        pointer_mode = key.pointer_mode;
+
+        if (pointer_mode == CublasLtPointerMode::Device) {
+            const float one = 1.0F;
+            const float zero = 0.0F;
+            if (const warp_status_t a_st = alpha_dev.alloc_copy(&one, sizeof(one), stream);
+                a_st != WARP_OK) {
+                return a_st;
+            }
+            if (const warp_status_t b_st = beta_dev.alloc_copy(&zero, sizeof(zero), stream);
+                b_st != WARP_OK) {
+                return b_st;
+            }
+        }
 
         if (spec.weight_sample != nullptr) {
             if (!is_cublaslt_aligned(spec.weight_sample)) {
@@ -266,7 +324,7 @@ struct PrepareScratch {
             }
             weight_ptr = spec.weight_sample;
         } else {
-            const size_t w_bytes = static_cast<size_t>(key.n * key.k) * ab_sz;
+            const size_t w_bytes = cublaslt_ab_matrix_bytes(key.precision, key.n, key.k);
             if (const warp_status_t st =
                     upload_tiled_weight(owned_weight, key.precision, w_bytes, rng, stream);
                 st != WARP_OK) {
@@ -275,14 +333,15 @@ struct PrepareScratch {
             weight_ptr = owned_weight.ptr;
         }
 
-        std::vector<std::byte> host_act(static_cast<size_t>(max_m * key.k) * ab_sz);
+        std::vector<std::byte> host_act(cublaslt_ab_matrix_bytes(key.precision, max_m, key.k));
         fill_random_elements(key.precision, host_act, rng);
         warp_status_t st = activation.alloc_copy(host_act.data(), host_act.size(), stream);
         if (st == WARP_OK && key.regime == CublasLtRegime::Decode) {
-            st = activation_single.allocate(static_cast<size_t>(key.k) * ab_sz);
+            st = activation_single.allocate(cublaslt_ab_matrix_bytes(key.precision, 1ULL, key.k));
         }
         if (st == WARP_OK && key.regime == CublasLtRegime::Prefill) {
-            st = activation_half.allocate(static_cast<size_t>(kPrefillChunkM * key.k) * ab_sz);
+            st = activation_half.allocate(
+                cublaslt_ab_matrix_bytes(key.precision, kPrefillChunkM, key.k));
         }
         if (st == WARP_OK) {
             st = output.allocate(static_cast<size_t>(max_m * key.n) * out_sz);
@@ -292,7 +351,7 @@ struct PrepareScratch {
         }
 
         if (key.precision != CublasLtPrecision::BF16) {
-            const bool is_mxfp8 = (key.precision == CublasLtPrecision::MXFP8);
+            const bool block_scaled = is_block_scaled(key.precision);
             const float one = 1.0F;
             if (spec.weight_scale_sample != nullptr) {
                 if (!is_cublaslt_aligned(spec.weight_scale_sample)) {
@@ -300,21 +359,24 @@ struct PrepareScratch {
                 }
                 weight_scales_ptr = spec.weight_scale_sample;
             } else {
-                st = is_mxfp8 ? owned_weight_scales.alloc_memset(
-                                    0x7F, cublaslt_mxfp8_scale_bytes(key.n, key.k), stream)
-                              : owned_weight_scales.alloc_copy(&one, sizeof(one), stream);
+                const int unit_scale = (key.precision == CublasLtPrecision::NVFP4) ? 0x38 : 0x7F;
+                st = block_scaled
+                         ? owned_weight_scales.alloc_memset(
+                               unit_scale, block_scale_bytes(key.precision, key.n, key.k), stream)
+                         : owned_weight_scales.alloc_copy(&one, sizeof(one), stream);
                 if (st != WARP_OK) {
                     return st;
                 }
                 weight_scales_ptr = owned_weight_scales.ptr;
             }
 
-            if (is_mxfp8) {
+            if (block_scaled) {
                 std::vector<std::byte> host_sx;
-                fill_mxfp8_scales(max_m, key.k, raw_act_scales, host_sx, rng);
+                fill_block_scales(key.precision, max_m, key.k, raw_act_scales, host_sx, rng);
                 st = activation_scales.alloc_copy(host_sx.data(), host_sx.size(), stream);
                 if (st == WARP_OK && key.regime == CublasLtRegime::Decode) {
-                    st = activation_scales_single.allocate(cublaslt_mxfp8_scale_bytes(1ULL, key.k));
+                    st = activation_scales_single.allocate(
+                        block_scale_bytes(key.precision, 1ULL, key.k));
                 }
             } else {
                 st = activation_scales.alloc_copy(&one, sizeof(one), stream);
@@ -381,14 +443,17 @@ struct PrepareScratch {
         return cublas_status_to_warp_status(bind_st);
     }
     const bool row_major = (key.output_layout == CublasLtOutputLayout::RowMajor);
+    const bool dev_ptr_mode = (key.pointer_mode == CublasLtPointerMode::Device);
+    const float* const alpha_ptr = dev_ptr_mode ? operands.alpha_dev : &operands.alpha;
+    const float* const beta_ptr = dev_ptr_mode ? operands.beta_dev : &operands.beta;
     const CublasLtMatmulArgs args{ctx.handle,
                                   ctx.op_desc,
-                                  reinterpret_cast<const std::byte*>(&operands.alpha),
+                                  reinterpret_cast<const std::byte*>(alpha_ptr),
                                   row_major ? operands.weight : operands.activation,
                                   ctx.a_desc,
                                   row_major ? operands.activation : operands.weight,
                                   ctx.b_desc,
-                                  reinterpret_cast<const std::byte*>(&operands.beta),
+                                  reinterpret_cast<const std::byte*>(beta_ptr),
                                   (operands.residual != nullptr) ? operands.residual
                                                                  : operands.output,
                                   ctx.d_desc,
@@ -511,7 +576,6 @@ void collect_candidates(const DispatchCtx& ctx, cublasLtMatmulPreference_t pref,
 [[nodiscard]] bool verify_decode_invariance(const DispatchCtx& ctx, const CublasLtAlgoKey& key,
                                             const cublasLtMatmulAlgo_t& algo,
                                             const PrepareScratch& scratch, cudaStream_t stream) {
-    const size_t ab_sz = ab_elem_bytes(key.precision);
     const size_t out_sz = out_elem_bytes(key.output_dtype);
     const size_t row_out_bytes = static_cast<size_t>(key.n) * out_sz;
     const size_t full_out_bytes = static_cast<size_t>(kDecodeInvarianceM) * row_out_bytes;
@@ -525,8 +589,9 @@ void collect_candidates(const DispatchCtx& ctx, cublasLtMatmulPreference_t pref,
         return false;
     }
 
-    const size_t row_act_bytes = static_cast<size_t>(key.k) * ab_sz;
-    const uint64_t k_groups = key.k / kCublasLtMxfp8GroupSize;
+    const size_t row_act_bytes = cublaslt_ab_matrix_bytes(key.precision, 1ULL, key.k);
+    const bool block_scaled = is_block_scaled(key.precision);
+    const uint64_t k_groups = block_scaled ? (key.k / block_scale_group_size(key.precision)) : 0ULL;
     std::vector<std::byte> out1;
     std::vector<std::byte> single_sx_host;
 
@@ -537,12 +602,12 @@ void collect_candidates(const DispatchCtx& ctx, cublasLtMatmulPreference_t pref,
             return false;
         }
         const std::byte* act_scale_ptr = scratch.activation_scales.ptr;
-        if (key.precision == CublasLtPrecision::MXFP8) {
+        if (block_scaled) {
             single_sx_host.assign(scratch.activation_scales_single.bytes,
-                                  static_cast<std::byte>(0x7FU));
+                                  block_scale_pad_byte(key.precision));
             for (uint64_t kg = 0ULL; kg < k_groups; ++kg) {
                 const uint8_t code = scratch.raw_act_scales[static_cast<size_t>(r * k_groups + kg)];
-                single_sx_host[cublaslt_mxfp8_scale_index(0ULL, kg, key.k)] =
+                single_sx_host[block_scale_index(key.precision, 0ULL, kg, key.k)] =
                     static_cast<std::byte>(code);
             }
             if (cudaMemcpyAsync(scratch.activation_scales_single.ptr, single_sx_host.data(),
@@ -579,11 +644,10 @@ void collect_candidates(const DispatchCtx& ctx, cublasLtMatmulPreference_t pref,
                                         const cublasLtMatmulAlgo_t& algo,
                                         const PrepareScratch& scratch, uint64_t full_m,
                                         uint64_t half_m, cudaStream_t stream) {
-    const size_t ab_sz = ab_elem_bytes(key.precision);
     const size_t out_sz = out_elem_bytes(key.output_dtype);
     const size_t full_out_bytes = static_cast<size_t>(full_m * key.n) * out_sz;
     const size_t half_out_bytes = static_cast<size_t>(half_m * key.n) * out_sz;
-    const size_t half_act_bytes = static_cast<size_t>(half_m * key.k) * ab_sz;
+    const size_t half_act_bytes = cublaslt_ab_matrix_bytes(key.precision, half_m, key.k);
 
     std::vector<std::byte> full_out;
     std::vector<std::byte> full_repeat;
@@ -595,8 +659,8 @@ void collect_candidates(const DispatchCtx& ctx, cublasLtMatmulPreference_t pref,
     }
 
     const std::byte* c1_sx =
-        (key.precision == CublasLtPrecision::MXFP8)
-            ? (scratch.activation_scales.ptr + cublaslt_mxfp8_scale_bytes(half_m, key.k))
+        is_block_scaled(key.precision)
+            ? (scratch.activation_scales.ptr + block_scale_bytes(key.precision, half_m, key.k))
             : scratch.activation_scales.ptr;
     const CublasLtOperands c0_ops = scratch.make_ops(half_m);
     std::vector<std::byte> out_c0;
@@ -709,11 +773,12 @@ warp_status_t CublasLtExecutor::prepare_one(CublasLtPipelineState& pipeline,
         return pref_st;
     }
 
-    const size_t ab_idx = (spec.key.precision == CublasLtPrecision::BF16) ? 0U : 1U;
+    const size_t ab_idx = CublasLtPipelineState::ab_layout_index(spec.key.precision);
     const size_t out_idx = (spec.key.output_dtype == CublasLtOutputDtype::BF16) ? 0U : 1U;
     const DispatchCtx ctx{session_,
                           pipeline.handle_,
-                          pipeline.op_descs_[static_cast<size_t>(spec.key.precision)],
+                          pipeline.op_descs_[CublasLtPipelineState::op_desc_index(
+                              spec.key.precision, spec.key.pointer_mode)],
                           pipeline.a_layouts_[ab_idx],
                           pipeline.b_layouts_[ab_idx],
                           pipeline.d_layouts_[out_idx],
@@ -738,7 +803,7 @@ warp_status_t CublasLtExecutor::prepare_one(CublasLtPipelineState& pipeline,
                 ? verify_decode_invariance(ctx, spec.key, entry.algo, scratch, stream)
                 : (verify_prefill_split(ctx, spec.key, entry.algo, scratch, kPrefillFullM,
                                         kPrefillChunkM, stream) &&
-                   (spec.key.precision == CublasLtPrecision::MXFP8 ||
+                   (is_block_scaled(spec.key.precision) ||
                     verify_prefill_split(ctx, spec.key, entry.algo, scratch, 128ULL, 64ULL,
                                          stream)));
         if (invariant) {
@@ -792,16 +857,17 @@ warp_status_t CublasLtExecutor::execute(CublasLtPipelineState& pipeline, const C
         val_st != WARP_OK) {
         return val_st;
     }
-    const size_t ab_idx = (key.precision == CublasLtPrecision::BF16) ? 0U : 1U;
+    const size_t ab_idx = CublasLtPipelineState::ab_layout_index(key.precision);
     const size_t out_idx = (key.output_dtype == CublasLtOutputDtype::BF16) ? 0U : 1U;
-    const DispatchCtx ctx{session_,
-                          pipeline.handle_,
-                          pipeline.op_descs_[static_cast<size_t>(key.precision)],
-                          pipeline.a_layouts_[ab_idx],
-                          pipeline.b_layouts_[ab_idx],
-                          pipeline.d_layouts_[out_idx],
-                          pipeline.workspace_,
-                          pipeline.workspace_bytes_};
+    const DispatchCtx ctx{
+        session_,
+        pipeline.handle_,
+        pipeline.op_descs_[CublasLtPipelineState::op_desc_index(key.precision, key.pointer_mode)],
+        pipeline.a_layouts_[ab_idx],
+        pipeline.b_layouts_[ab_idx],
+        pipeline.d_layouts_[out_idx],
+        pipeline.workspace_,
+        pipeline.workspace_bytes_};
     return dispatch_matmul(ctx, key, entry->algo, operands, stream);
 }
 

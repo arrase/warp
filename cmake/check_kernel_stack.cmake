@@ -1,11 +1,12 @@
 # Build-time CUDA kernel resource and architecture guardrail.
 #
 # Usage:
-#   cmake -DTARGET_FILE=<path> [-DCUOBJDUMP=<path>] [-DMAX_SMEM_BYTES=101376] \
-#         [-DMAX_REGS_PER_THREAD=255] -P cmake/check_kernel_stack.cmake
+#   cmake -DTARGET_FILE=<path> [-DEXPECTED_ARCH=sm_120|sm_120a] [-DCUOBJDUMP=<path>] \
+#         [-DMAX_SMEM_BYTES=101376] [-DMAX_REGS_PER_THREAD=255] -P cmake/check_kernel_stack.cmake
 #
 # Enforces on every kernel in TARGET_FILE:
-#   - Strictly baseline sm_120 only (zero sm_120a cubins or fatbins).
+#   - EXPECTED_ARCH=sm_120 (default): strictly baseline sm_120 cubins/fatbins (zero sm_120a).
+#   - EXPECTED_ARCH=sm_120a: strictly real sm_120a cubins/fatbins only (zero fallback PTX, zero sm_120).
 #   - STACK == 0 B and LOCAL == 0 B (zero local-memory spills).
 #   - Static SHARED <= MAX_SMEM_BYTES (default 99.00 KiB = 101376 B).
 #   - REG <= MAX_REGS_PER_THREAD (default 255).
@@ -27,6 +28,13 @@ if(NOT DEFINED CUOBJDUMP OR CUOBJDUMP STREQUAL "")
   )
 endif()
 
+if(NOT DEFINED EXPECTED_ARCH OR EXPECTED_ARCH STREQUAL "")
+  set(EXPECTED_ARCH "sm_120")
+endif()
+if(NOT EXPECTED_ARCH STREQUAL "sm_120" AND NOT EXPECTED_ARCH STREQUAL "sm_120a")
+  message(FATAL_ERROR "check_kernel_stack: unsupported EXPECTED_ARCH='${EXPECTED_ARCH}' (expected sm_120 or sm_120a)")
+endif()
+
 if(NOT DEFINED MAX_SMEM_BYTES OR MAX_SMEM_BYTES STREQUAL "")
   set(MAX_SMEM_BYTES 101376)
 endif()
@@ -36,7 +44,7 @@ endif()
 
 set(_violations "")
 
-# 1. Verify embedded ELF cubins are strictly baseline sm_120 (zero sm_120a).
+# 1. Verify embedded ELF cubins strictly match EXPECTED_ARCH.
 execute_process(
   COMMAND "${CUOBJDUMP}" --list-elf "${TARGET_FILE}"
   RESULT_VARIABLE _elf_rc
@@ -56,8 +64,14 @@ foreach(_line IN LISTS _elf_lines)
   if(_line MATCHES "^[ \t]*ELF file[ \t]+[0-9]+:[ \t]*(.+)$")
     math(EXPR _elf_count "${_elf_count} + 1")
     string(STRIP "${CMAKE_MATCH_1}" _cubin)
-    if(_cubin MATCHES "sm_120a" OR NOT _cubin MATCHES "\\.sm_120\\.cubin$")
-      list(APPEND _violations "forbidden cubin architecture '${_cubin}' (expected strictly sm_120, zero sm_120a)")
+    if(EXPECTED_ARCH STREQUAL "sm_120")
+      if(_cubin MATCHES "sm_120a" OR NOT _cubin MATCHES "\\.sm_120\\.cubin$")
+        list(APPEND _violations "forbidden cubin architecture '${_cubin}' (expected strictly sm_120, zero sm_120a)")
+      endif()
+    else()
+      if(NOT _cubin MATCHES "\\.sm_120a\\.cubin$")
+        list(APPEND _violations "forbidden cubin architecture '${_cubin}' (expected strictly sm_120a)")
+      endif()
     endif()
   endif()
 endforeach()
@@ -89,10 +103,18 @@ set(_max_regs 0)
 set(_pending_fn "")
 
 foreach(_line IN LISTS _usage_lines)
-  if(_line MATCHES "^[ \t]*arch[ \t]*=[ \t]*([^ \t]+)")
+  if(EXPECTED_ARCH STREQUAL "sm_120a" AND _line MATCHES "^[ \t]*Fatbin ptx code:")
+    list(APPEND _violations "forbidden fallback PTX fatbin detected (expected 120a-real sm_120a ELF only, zero PTX)")
+  elseif(_line MATCHES "^[ \t]*arch[ \t]*=[ \t]*([^ \t]+)")
     set(_arch "${CMAKE_MATCH_1}")
-    if(NOT _arch STREQUAL "sm_120" AND NOT _arch STREQUAL "compute_120")
-      list(APPEND _violations "forbidden fatbin architecture 'arch = ${_arch}' (expected strictly sm_120)")
+    if(EXPECTED_ARCH STREQUAL "sm_120")
+      if(NOT _arch STREQUAL "sm_120" AND NOT _arch STREQUAL "compute_120")
+        list(APPEND _violations "forbidden fatbin architecture 'arch = ${_arch}' (expected strictly sm_120)")
+      endif()
+    else()
+      if(NOT _arch STREQUAL "sm_120a")
+        list(APPEND _violations "forbidden fatbin architecture 'arch = ${_arch}' (expected strictly sm_120a)")
+      endif()
     endif()
   elseif(_line MATCHES "^[ \t]*Function[ \t]+(.+):[ \t]*$")
     if(NOT _pending_fn STREQUAL "")
@@ -166,7 +188,7 @@ if(_violations)
 endif()
 
 message(STATUS
-  "check_kernel_stack: ${TARGET_FILE} OK (${_kernel_count} kernel(s), ${_elf_count} sm_120 cubin(s), "
+  "check_kernel_stack: ${TARGET_FILE} OK (${_kernel_count} kernel(s), ${_elf_count} ${EXPECTED_ARCH} cubin(s), "
   "max STACK=${_max_stack} B, max LOCAL=${_max_local} B, max SHARED=${_max_shared}/${MAX_SMEM_BYTES} B, "
   "max REG=${_max_regs}/${MAX_REGS_PER_THREAD})"
 )

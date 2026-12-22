@@ -16,11 +16,19 @@ namespace warp {
 
 inline constexpr size_t kCublasLtMinAlignmentBytes = 256U;
 inline constexpr uint64_t kCublasLtMxfp8GroupSize = 32ULL;
+inline constexpr uint64_t kCublasLtNvfp4GroupSize = 16ULL;
+inline constexpr uint64_t kCublasLtNvfp4KAlign = 32ULL;
 
 enum class CublasLtPrecision : uint8_t {
     BF16 = 0U,
     FP8 = 1U,
     MXFP8 = 2U,
+    NVFP4 = 3U,
+};
+
+enum class CublasLtPointerMode : uint8_t {
+    Host = 0U,
+    Device = 1U,
 };
 
 enum class CublasLtRegime : uint8_t {
@@ -54,6 +62,7 @@ struct CublasLtAlgoKey {
     CublasLtRegime regime = CublasLtRegime::Decode;
     CublasLtOutputDtype output_dtype = CublasLtOutputDtype::BF16;
     CublasLtOutputLayout output_layout = CublasLtOutputLayout::RowMajor;
+    CublasLtPointerMode pointer_mode = CublasLtPointerMode::Host;
 
     [[nodiscard]] bool operator==(const CublasLtAlgoKey& other) const noexcept = default;
 };
@@ -103,6 +112,8 @@ struct CublasLtOperands {
     const std::byte* activation_scales = nullptr;
     float alpha = 1.0F;
     float beta = 0.0F;
+    const float* alpha_dev = nullptr;
+    const float* beta_dev = nullptr;
 };
 
 [[nodiscard]] bool is_cublaslt_aligned(const std::byte* ptr) noexcept;
@@ -124,6 +135,14 @@ validate_cublaslt_operands(const CublasLtAlgoKey& key, const CublasLtOperands& o
 
 [[nodiscard]] size_t cublaslt_mxfp8_scale_index(uint64_t row, uint64_t k_group,
                                                 uint64_t k) noexcept;
+
+[[nodiscard]] size_t cublaslt_nvfp4_scale_bytes(uint64_t rows, uint64_t k) noexcept;
+
+[[nodiscard]] size_t cublaslt_nvfp4_scale_index(uint64_t row, uint64_t k_group,
+                                                uint64_t k) noexcept;
+
+[[nodiscard]] size_t cublaslt_ab_matrix_bytes(CublasLtPrecision precision, uint64_t rows,
+                                              uint64_t k) noexcept;
 
 struct CublasLtPrepareSpec {
     CublasLtAlgoKey key;
@@ -155,15 +174,29 @@ class CublasLtPipelineState {
   private:
     friend class CublasLtExecutor;
 
-    static constexpr size_t kPrecisionCount = 3U;
-    static constexpr size_t kAbTypeCount = 2U;
+    static constexpr size_t kPrecisionCount = 4U;
+    static constexpr size_t kPointerModeCount = 2U;
+    static constexpr size_t kAbTypeCount = 3U;
     static constexpr size_t kOutTypeCount = 2U;
+
+    [[nodiscard]] static constexpr size_t op_desc_index(CublasLtPrecision precision,
+                                                        CublasLtPointerMode pointer_mode) noexcept {
+        return (static_cast<size_t>(precision) * kPointerModeCount) +
+               static_cast<size_t>(pointer_mode);
+    }
+
+    [[nodiscard]] static constexpr size_t ab_layout_index(CublasLtPrecision precision) noexcept {
+        if (precision == CublasLtPrecision::BF16) {
+            return 0U;
+        }
+        return (precision == CublasLtPrecision::NVFP4) ? 2U : 1U;
+    }
 
     const CublasLtSession* session_ = nullptr;
     cublasLtHandle_t handle_ = nullptr;
     std::byte* workspace_ = nullptr;
     size_t workspace_bytes_ = 0U;
-    std::array<cublasLtMatmulDesc_t, kPrecisionCount> op_descs_{};
+    std::array<cublasLtMatmulDesc_t, kPrecisionCount * kPointerModeCount> op_descs_{};
     std::array<cublasLtMatrixLayout_t, kAbTypeCount> a_layouts_{};
     std::array<cublasLtMatrixLayout_t, kAbTypeCount> b_layouts_{};
     std::array<cublasLtMatrixLayout_t, kOutTypeCount> d_layouts_{};

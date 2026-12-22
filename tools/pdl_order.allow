@@ -27,3 +27,27 @@
 # Producer-written activation pointer `act` (p+16) is strictly excluded and
 # must only be loaded after ACQBULK.
 warp::kernels::w4a16_decode_kernel p+0,p+8,p+48
+
+# Static read-only weight/scale prefetch before pdl_wait() (ACQBULK) in the
+# NVFP4 W4A16 and FP8 W8A16 window GEMM prologues (activation pointers excluded):
+warp::kernels::nvfp4_w4a16_window_kernel p+0,p+8,p+48,p+52
+warp::kernels::fp8_w8a16_window_kernel p+0,p+40,p+44
+
+# Offline weight quantization kernels in libwarp_convert_gpu.a (run outside inference PDL chains):
+warp::convert_gpu::convert_to_f32_and_amax_kernel no-acqbulk
+warp::convert_gpu::quantize_fp8_codes_kernel no-acqbulk
+warp::convert_gpu::fp8_mse_grid_kernel no-acqbulk
+warp::convert_gpu::quantize_nvfp4_blockwise_kernel no-acqbulk
+warp::convert_gpu::prepare_reversed_h_f64_kernel no-acqbulk
+warp::convert_gpu::chol_panel_f64_kernel no-acqbulk
+warp::convert_gpu::chol_trsm_f64_kernel no-acqbulk
+warp::convert_gpu::chol_syrk_f64_kernel no-acqbulk
+warp::convert_gpu::trtri_panel_f64_kernel no-acqbulk
+warp::convert_gpu::trtri_left_trmm_f64_kernel no-acqbulk
+warp::convert_gpu::trtri_right_trmm_f64_kernel no-acqbulk
+warp::convert_gpu::extract_upper_u_f32_kernel no-acqbulk
+warp::convert_gpu::compute_static_nvfp4_scales_kernel no-acqbulk
+warp::convert_gpu::permute_cols_f32_kernel no-acqbulk
+warp::convert_gpu::gptq_block_kernel no-acqbulk
+warp::convert_gpu::gptq_trailing_update_kernel no-acqbulk
+warp::convert_gpu::pack_nvfp4_static_kernel no-acqbulk

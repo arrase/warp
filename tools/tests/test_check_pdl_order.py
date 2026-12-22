@@ -262,11 +262,24 @@ def test_ldgsts_and_sym_bank_and_dual_reg_addressing() -> None:
 
 def test_default_repo_allowlist_is_valid_and_scoped() -> None:
     rules = check_pdl_order.load_allow(DEFAULT_ALLOW_PATH)
-    assert len(rules) == 1
-    assert rules[0].pattern_text == "warp::kernels::w4a16_decode_kernel"
-    assert rules[0].tokens == frozenset({"p+0", "p+8", "p+48"})
-    assert "p+16" not in rules[0].tokens
-    assert "?" not in rules[0].tokens
+    by_name = {rule.pattern_text: rule.tokens for rule in rules}
+    assert len(by_name) == len(rules)
+    assert by_name["warp::kernels::w4a16_decode_kernel"] == frozenset({"p+0", "p+8", "p+48"})
+    assert by_name["warp::kernels::nvfp4_w4a16_window_kernel"] == frozenset({"p+0", "p+8", "p+48", "p+52"})
+    assert by_name["warp::kernels::fp8_w8a16_window_kernel"] == frozenset({"p+0", "p+40", "p+44"})
+
+    # Producer-written activation pointers must never appear in pre-ACQBULK prefetch rules.
+    assert "p+16" not in by_name["warp::kernels::w4a16_decode_kernel"]
+    assert "p+16" not in by_name["warp::kernels::nvfp4_w4a16_window_kernel"]
+    assert "p+8" not in by_name["warp::kernels::fp8_w8a16_window_kernel"]
+
+    offline_rules = {k: v for k, v in by_name.items() if k.startswith("warp::convert_gpu::")}
+    assert len(offline_rules) == 17
+    assert len(by_name) == 3 + len(offline_rules)
+    for tokens in offline_rules.values():
+        assert tokens == frozenset({"no-acqbulk"})
+    for rule in rules:
+        assert "?" not in rule.tokens
 
 
 def test_stale_unused_allowlist_rule_reported_cleanly() -> None:

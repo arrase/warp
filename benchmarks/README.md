@@ -11,20 +11,23 @@ benchmarks/
 │   ├── l1_prober.json         # warp-bench --level l1 --suite prober
 │   ├── l1_vmm.json            # warp-bench --level l1 --suite vmm
 │   ├── l1_io.json             # warp-bench --level l1 --suite io --file <model.warp>
-│   ├── l1_gemm_int4.json      # warp-bench --level l1 --suite gemm_int4 --file <model.warp> --reference <l1_gemm_ref.json>
+│   ├── l1_gemm_int4.json      # warp-bench --level l1 --suite gemm_int4 --file <gemma4.warp> --reference <l1_gemm_ref_gemma4_12b.json>
+│   ├── l1_gemm_sm120a.json    # warp-bench --level l1 --suite gemm_sm120a --file <pplx-decider.warp> --reference <l1_gemm_ref_pplx_decider_4b.json>
 │   ├── l1_attn.json           # warp-bench --level l1 --suite attn
 │   ├── l2_gemma4_12b.json     # warp-bench --level l2 --model gemma4:12b-it-qat --file <model-mxfp8.warp>
 │   └── l3_gemma4_12b.json     # uv run --project tools bench-serve --model-path <model-mxfp8.warp>
-└── reference/<gpu_slug>/      # Code-independent hardware/driver references
-    └── l1_gemm_ref.json       # warp-bench --level l1 --suite gemm_ref --file <model.warp>
+└── reference/<gpu_slug>/      # Code-independent hardware/driver references (per-model shape catalogs)
+    ├── l1_gemm_ref_gemma4_12b.json      # warp-bench --level l1 --suite gemm_ref --file <gemma4.warp>
+    └── l1_gemm_ref_pplx_decider_4b.json # warp-bench --level l1 --suite gemm_ref --file <pplx-decider.warp>
 ```
 
 ### `baselines/<gpu_slug>/` (Code-Dependent Gates)
 
-Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, `l1_attn`, `l2_gemma4_12b`, and future L2/L3 kernel and engine suites).
+Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, `l1_gemm_sm120a`, `l1_attn`, `l2_gemma4_12b`, `l3_gemma4_12b`, and future L2/L3 kernel and engine suites).
 
 - Always re-run during verification and compared with `uv run --project tools bench-diff --strict`.
-- `l1_gemm_int4` runs custom `INT4_SYM_G32` kernels (`W4A16` decode + `W4A8` TMA prefill over real `.warp` weights with `L2Flush`), a 14-kernel Gemma 4 SWA CUDA Graph `PdlScope` chain, Gate D fused prefill epilogues (`geglu_q8_g32_bf16`, `rmsnorm_q8_g32_f32`), and `lm_head` `MXFP8` (`act_mxfp8_g32_bf16` + `CublasLtExecutor` `FP32` logits). When `--reference <l1_gemm_ref.json>` is passed (automatic in `bench-suite`), it also emits direct `unit: "x"` speedup ratios against `cuBLASLt` `BF16` and `FP8` (`AGENTS.md` §3).
+- `l1_gemm_int4` runs custom `INT4_SYM_G32` kernels (`W4A16` decode + `W4A8` TMA prefill over real `.warp` weights with `L2Flush`), a 14-kernel Gemma 4 SWA CUDA Graph `PdlScope` chain, Gate D fused prefill epilogues (`geglu_q8_g32_bf16`, `rmsnorm_q8_g32_f32`), and `lm_head` `MXFP8` (`act_mxfp8_g32_bf16` + `CublasLtExecutor` `FP32` logits). When `--reference <l1_gemm_ref_gemma4_12b.json>` is passed (automatic in `bench-suite`), it also emits direct `unit: "x"` speedup ratios against `cuBLASLt` `BF16` and `FP8` (`AGENTS.md` §3).
+- `l1_gemm_sm120a` runs the `sm_120` / `sm_120a-real` `NVFP4_PLANES` + `FP8` compute path over real `.warp` weights with mandatory `L2Flush` (`M ≤ 64` or weight bytes `≤ 2 × L2`): `NVFP4_PLANES` dispatch sweep (`W4A16` `M ≤ 16`, `act_nvfp4_g16` + `CublasLtExecutor NVFP4 Device` `M ≥ 17`), `FP8` dispatch sweep (`W8A16` `M ≤ 32`, `act_fp8` + `CublasLtExecutor FP8` `M ≥ 33`), Gate B fused MLP (`nvfp4_gate_up_swiglu_{bf16,nvfp4}` vs unfused `cuBLASLt + swiglu_bf16 + act_nvfp4_g16`), Gate D fused `rmsnorm_act_{fp8,nvfp4_g16}_bf16` (dynamic & static, `weight_offset = 1.0`), `PdlScope` CUDA Graph full MLP stage replay (`POINTER_MODE_DEVICE`), and `readout` `BF16` GEMM. When `--reference <l1_gemm_ref_pplx_decider_4b.json>` is passed (automatic in `bench-suite`), it emits direct `unit: "x"` ratios against `cuBLASLt` `NVFP4`, `FP8`, and `BF16` (`AGENTS.md` §3).
 - `l1_attn` runs 27 model-independent paged BF16 attention cases over shuffled `VA_KV` blocks with `L2Flush` (SWA `16Q/8KV HD=256 W=1024` full/chunked prefill + eager `PdlScope` `split-KV` decode, Global Split-D `HD=512` `k_eq_v` `16Q/1KV` and `16Q/2KV` full/chunked prefill + `split-KV` decode with on-the-fly `K = RoPE(V * k_norm)`, and Gate B fused `attn_prep_and_kv_append_bf16`).
 - `l2_gemma4_12b` runs the end-to-end 48-layer Gemma 4 12B QAT text runner exclusively through the flat 17-function C99 C-ABI (`MXFP8 lm_head` + UVA `embed_tokens`, `StaticRingCow` SWA paging, `C = 512`, `FusedPostGraph` GPU sampling, `Sync` decode loop, CUDA Graphs with `PdlScope`, `GraphOverlappedMask` + `MultiRowDecodeGraph` `llguidance`, Dekker `eventfd` + blocking wait, and `MultiClass` output slabs) across `pp512`, `pp4096`, `pp32768`, `pp4096_cached`, `tg128`/`tg512` (`B = 1, 2, 4`), and constrained `tg128_b1_llg_json` / `tg128_b1_llg_tools`, enforcing `graph_hits_pct >= 99.0%` SLA.
 - Regression gating is noise-aware: a case fails only when its regression exceeds both the base threshold (3% for L1, 5% for L2/L3) and the combined relative IQR noise floor `(base.iqr + cur.iqr) / (2 * base_stat)`.
@@ -32,9 +35,9 @@ Stores results for suites whose performance depends directly on Warp code (`l1_p
 
 ### `reference/<gpu_slug>/` (Hardware / Driver Reference)
 
-Stores `l1_gemm_ref.json`: autotuned cuBLASLt latency, MBU%, and MFU% across `BF16`, `FP8` (per-tensor), `MXFP8` (`VEC32_UE8M0`), and `NVFP4` (`VEC16_UE4M3`) for every unique 2D `(N, K)` weight shape extracted from a `.warp` file's `dense` and `embeddings` sections across `M ∈ {1, 2, 4, 8, 16, 32, 64, 512, 4096}`.
+Stores per-model `l1_gemm_ref_<model_slug>.json` catalogs (`l1_gemm_ref_gemma4_12b.json`, `l1_gemm_ref_pplx_decider_4b.json`): autotuned cuBLASLt latency, MBU%, and MFU% across `BF16`, `FP8` (per-tensor), `MXFP8` (`VEC32_UE8M0`), and `NVFP4` (`VEC16_UE4M3`) for every unique 2D `(N, K)` weight shape extracted from a `.warp` file's `dense`, `embeddings`, and `readout` sections across `M ∈ {1, 2, 4, 8, 16, 32, 64, 512, 4096}`.
 
-- Independent of Warp kernel code — custom GEMM kernels are compared against this reference (`AGENTS.md` §3: no custom GEMM kernel merges unless it beats `l1_gemm_ref.json` for the same shape and precision or provides a fusion `cuBLASLt` cannot express).
+- Independent of Warp kernel code — custom GEMM kernels are compared against the matching model reference (`AGENTS.md` §3: no custom GEMM kernel merges unless it beats `l1_gemm_ref_<model_slug>.json` for the same shape and precision or provides a fusion `cuBLASLt` cannot express).
 - Automatically **skipped** by `bench-suite` whenever the existing file matches the active `gpu_slug`, `cuda_version`, `driver_version`, and `.warp` `model_id`.
 - Regenerate only when the GPU SKU, CUDA toolkit, NVIDIA driver, or target model changes.
 
@@ -48,16 +51,22 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build
 
 ### Check Against Baselines (Skips Matching `gemm_ref`)
 
+`--warp-file` is repeatable to run all model-specific L1/L2/L3 suites in a single pass:
+
 ```bash
-uv run --project tools bench-suite check --warp-file .warp_golden/gemma4:12b-it-qat-mxfp8.warp
+uv run --project tools bench-suite check \
+  --warp-file .warp_golden/gemma4:12b-it-qat-mxfp8.warp \
+  --warp-file .warp_golden/pplx-decider:4b.warp
 ```
 
-Omit `--warp-file` to run only the model-independent suites (`l1_prober`, `l1_vmm`, and `l1_attn`).
+Omit `--warp-file` to run only the model-independent suites (`l1_prober`, `l1_vmm`, and `l1_attn`), or pass `--suites gemm_sm120a` to target a single suite.
 
 ### Regenerate Baselines and Stale References
 
 ```bash
-uv run --project tools bench-suite update --warp-file .warp_golden/gemma4:12b-it-qat-mxfp8.warp
+uv run --project tools bench-suite update \
+  --warp-file .warp_golden/gemma4:12b-it-qat-mxfp8.warp \
+  --warp-file .warp_golden/pplx-decider:4b.warp
 ```
 
 ### Direct Tool Invocations
@@ -67,12 +76,15 @@ uv run --project tools bench-suite update --warp-file .warp_golden/gemma4:12b-it
 ./build/warp-bench --level l1 --suite vmm --output /tmp/l1_vmm.json
 ./build/warp-bench --level l1 --suite attn --output /tmp/l1_attn.json
 ./build/warp-bench --level l1 --suite io --file .warp_golden/gemma4:12b-it-qat.warp --output /tmp/l1_io.json
-./build/warp-bench --level l1 --suite gemm_ref --file .warp_golden/gemma4:12b-it-qat.warp --output /tmp/l1_gemm_ref.json
-./build/warp-bench --level l1 --suite gemm_int4 --file .warp_golden/gemma4:12b-it-qat.warp --reference benchmarks/reference/<gpu_slug>/l1_gemm_ref.json --output /tmp/l1_gemm_int4.json
+./build/warp-bench --level l1 --suite gemm_ref --file .warp_golden/gemma4:12b-it-qat.warp --output /tmp/l1_gemm_ref_gemma4_12b.json
+./build/warp-bench --level l1 --suite gemm_ref --file .warp_golden/pplx-decider:4b.warp --output /tmp/l1_gemm_ref_pplx_decider_4b.json
+./build/warp-bench --level l1 --suite gemm_int4 --file .warp_golden/gemma4:12b-it-qat.warp --reference benchmarks/reference/<gpu_slug>/l1_gemm_ref_gemma4_12b.json --output /tmp/l1_gemm_int4.json
+./build/warp-bench --level l1 --suite gemm_sm120a --file .warp_golden/pplx-decider:4b.warp --reference benchmarks/reference/<gpu_slug>/l1_gemm_ref_pplx_decider_4b.json --output /tmp/l1_gemm_sm120a.json
 ./build/warp-bench --level l2 --model gemma4:12b-it-qat --file .warp_golden/gemma4:12b-it-qat-mxfp8.warp --output /tmp/l2_gemma4_12b.json
 
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_prober.json /tmp/l1_prober.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_gemm_int4.json /tmp/l1_gemm_int4.json
+uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_gemm_sm120a.json /tmp/l1_gemm_sm120a.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_attn.json /tmp/l1_attn.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_gemma4_12b.json /tmp/l2_gemma4_12b.json
 ```
@@ -81,7 +93,7 @@ uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_ge
 
 - **Release builds only:** `build_type` must be `"Release"`.
 - **Unthrottled runs only:** `throttled` must be `false` (`clocks_event_reasons & 0xE8 == 0`). `bench-suite update` refuses to write any JSON file if any suite reports `throttled == true` — let the GPU cool down or stop competing GPU workloads before retrying.
-- **Version control:** commit updated files under `benchmarks/baselines/<gpu_slug>/` when intentional performance changes land, and commit `benchmarks/reference/<gpu_slug>/l1_gemm_ref.json` whenever the GPU, CUDA version, driver version, or reference model changes.
+- **Version control:** commit updated files under `benchmarks/baselines/<gpu_slug>/` when intentional performance changes land, and commit `benchmarks/reference/<gpu_slug>/l1_gemm_ref_<model_slug>.json` whenever the GPU, CUDA version, driver version, or reference model changes.
 
 ## Recorded `rtx5060ti_16g` Snapshot
 
@@ -90,7 +102,7 @@ Recorded on NVIDIA GeForce RTX 5060 Ti 16 GB (36 SMs, 448 GB/s GDDR7 theoretical
 - **`l1_prober.json`:** `prober_run_latency` `p50 = 30.81 ms` (`p95 = 31.58 ms`, SLA `< 150 ms`); read-only `gddr7_bw_gbs = 418.8 GB/s` (`93.5%` of theoretical; `422.8 GB/s` / `94.4%` in `l1_io.json` and `l1_gemm_ref.json`); sustained `sm_clock_mhz = 2820 MHz` (with `warp-probe --json` also reporting `sm_clock_rated_mhz = 2602 MHz` and `nvml_max_sm_clock_mhz = 3090 MHz`); measured Tensor Core ceilings `bf16 = 51.8 TFLOPS`, `int8 = 207.1 TOPS`, `fp8 = 207.1 TFLOPS`, `nvfp4 = 414.2 TFLOPS`; `ddr_bw_gbs = 46.98 GB/s`; `pcie_h2d_gbs = 12.90 GB/s`; `pcie_d2h_gbs = 14.18 GB/s`.
 - **`l1_vmm.json` (`2 MiB` VMM ioctl latency on pinned P-core, `unit = "us"`, `sla_limit = null`):** `vmm_unmap_2m` `p50 = 9.84 µs` (`p95 = 10.10 µs`); `vmm_map_set_access_2m` `p50 = 14.52 µs` (`p95 = 14.97 µs`); `vmm_remap_2m` (full quiesced `Unmap -> Map -> SetAccess` transition over TLB-warm LIFO) `p50 = 23.17 µs` (`p95 = 32.35 µs`).
 - **`l1_io.json` (`512 MiB` slice of `gemma4:12b-it-qat.warp`, overlapped `32 MiB` `pin_range`):** `io_warp_open_latency` `p50 = 0.026 ms` (`p95 = 0.026 ms`, SLA `< 0.1 ms`); `io_odirect_post_register_bw` `p50 = 3.44 GB/s` (`97%` of NVMe ceiling); `io_odirect_pre_register_bw` `p50 = 2.30 GB/s`; `io_pread_post_register_bw` `p50 = 3.21 GB/s` (`p95 = 3.46 GB/s`); `io_post_vs_pre_register_speedup` `p50 = 1.49×`; `io_vram_stream_bw` `p50 = 3.34 GB/s`.
-- **`l1_gemm_ref.json` (`gemma4:12b-it-qat`, 7 unique shapes × 9 `M` values × 4 precisions = 252 cases, 16-candidate autotune, `L2Flush` active):**
+- **`l1_gemm_ref_gemma4_12b.json` (`gemma4:12b-it-qat`, 7 unique shapes × 9 `M` values × 4 precisions = 252 cases, 16-candidate autotune, `L2Flush` active):**
   - `BF16`: `[30720, 3840]` `M=1` `0.582 ms` (`96.0% MBU`), `M=4096` `19.21 ms` (`97.0% MFU`, `50.31 TFLOPS`; peak `50.72 TFLOPS` / `97.7% MFU` at `[3840, 15360]`); `lm_head [262144, 3840]` `M=1` `4.771 ms` (`99.8% MBU`).
   - `FP8` (per-tensor): `[30720, 3840]` `M=1` `0.301 ms` (`92.7% MBU`), `M=32` `0.315 ms` (`90.0% MBU`), `M=4096` `5.140 ms` (`90.8% MFU`, `188.03 TFLOPS`; peak `192.38 TFLOPS` / `92.9% MFU` at `[262144, 3840]`); `lm_head M=1` `2.460 ms` (`96.9% MBU`).
   - `MXFP8` (`VEC32_UE8M0`): `[30720, 3840]` `M=1` `0.312 ms` (`92.2% MBU`), `M=4096` `5.657 ms` (`82.5% MFU`, `170.82 TFLOPS`; peak `179.89 TFLOPS` / `86.9% MFU` at `[3840, 15360]`); `lm_head M=1` `2.540 ms` (`96.7% MBU`, saving `~2.23 ms/token` vs BF16).
@@ -226,3 +238,40 @@ Apples-to-apples sequential comparison on the same `RTX 5060 Ti 16 GB` (`sm_120`
 | **`tg256_b4`** (`tok/s` / TTFT / ITL p50) | **`204.66`** / **`149.77 ms`** / **`19.55 ms`** (`91.7% MBU`) | `169.46` / `177.57 ms` / `23.54 ms` (`76.0% MBU`) | **`1.21×` tok/s** / **`1.19×` TTFT** / **`1.20×` ITL** | **`7990` / `9656 MiB` (`0.83×`)** |
 
 *Takeaway:* On `v0.1`, `warp` beats `basalt v0.8.0` decisively in memory-bound decode (**`1.14×`** at `B = 1`, **`1.21×`** at `B = 4` with **`1.19×` lower `B = 4` TTFT** and **`1.20×` lower ITL**) while consuming **`1.19–2.25 GiB` (`13–23%`) less per-process-tree peak VRAM** (`7.80` vs `10.05 GiB`, measured strictly across each server's NVML process tree without unrelated desktop GPU usage). `basalt` leads in compute-bound prefill (`0.68×–0.79×`) because it uses `sm_120a` `414 TFLOPS` NVFP4 MLP Tensor Cores vs `v0.1`'s baseline `sm_120` `207 TOPS` INT8 `W4A8` prefill (`sm_120a-real` `NVFP4_PLANES` enters in Phase 10 / `v0.2`).
+
+## Phase 10 Empirical Silicon Gates (A–E, `rtx5060ti_16g`, `sm_120` / `sm_120a-real`)
+
+Every architectural choice in `CublasLtExecutor` (`NVFP4` & `FP8` two-level scaling + `POINTER_MODE_DEVICE`), `libwarp_kernels_sm120a.a` (`CUDA_ARCHITECTURES 120a-real`), `fp8_w8a16_window_gemm.cu`, and `libwarp_convert_gpu.a` was gated empirically on RTX 5060 Ti (`sm_120`, 36 SMs, 32 MiB L2, CUDA 13.1, `throttled == false`, `Release`), and losing A/B candidates were pruned before locking the `l1_gemm_sm120a.json` baseline:
+
+| Gate | Component | Winning Decision | Measured Evidence & Rationale |
+| :---: | :--- | :--- | :--- |
+| **A** | `CublasLtExecutor` workspace (`32 MiB` vs `64 MiB`) & `POINTER_MODE_DEVICE` vs `Host` | Retained **`32 MiB`** (`TierBudget`) + **`POINTER_MODE_DEVICE`** for dynamic two-level NVFP4 `alpha` | Workspace parity `64/32 = 0.997×–1.002×` across all `pplx-decider:4b` shapes. `dev/host = 1.000×–1.009×` at prefill (`M = 512, 4096`), eliminating D2H sync with `100%` CUDA Graph capture safety. |
+| **B** | `NVFP4_PLANES` MLP fusion (`nvfp4_gate_up_epilogue.cu` vs `cuBLASLt + swiglu_act_nvfp4` vs unfused vs split `gate`/`up`) | Retained **`nvfp4_gate_up_epilogue.cu`** (`nvfp4_gate_up_swiglu_{bf16,nvfp4}`) + **`fuse_gate_up = true`** default; **pruned `swiglu_act_nvfp4.cu`** | Dynamic (`B2` `nvfp4_gate_up_swiglu_bf16 + act_nvfp4_g16` vs `B1` `cuBLASLt + swiglu_act_nvfp4`) wins at `100%` of `M = 16..4096`: `1.03×` (`M = 16`), `1.06×` (`M = 64`), `1.11×` (`M = 512`), **`1.17×`** (`M = 2048..4096`: `2.331 ms` vs `2.734 ms`, **`1.26×`** vs unfused `2.936 ms`). Static (`B3` `nvfp4_gate_up_swiglu_nvfp4` vs `B4` `cuBLASLt + swiglu_act_nvfp4(fixed)`) wins at `100%` of `M = 16..4096`: `1.03×` (`M = 16`), `1.08×` (`M = 64`), `1.11×` (`M = 512`), **`1.34×`** (`M = 4096`: `1.802 ms` vs `2.422 ms`, **`1.63×`** vs unfused). Fused `gate_up_proj [18432, 2560]` beats split `[9216, 2560] × 2` by **`1.07×–1.49×`** with `0.00001` `rel_l2` delta and lower readout KL (`0.001006` vs `0.001207`). |
+| **C** | Narrow-`M` `W4A16` & `W8A16` `window_gemm` vs `act_* + cuBLASLt` (`L2Flush`) | Locked **`kDefaultNvfp4MSwitch = 17`** (`M ≤ 16` `W4A16`) & **`kDefaultFp8MSwitch = 33`** (`M ≤ 32` `W8A16`) | `NVFP4 W4A16` beats `act_nvfp4_g16 + cuBLASLt` across `M = 1..16` by **`1.02×–1.09×`** on `[18432, 2560]` (`83–88% MBU`) and **`1.11×–1.25×`** on `[2560, 9216]` (`69–78% MBU`), crossing over at `M = 20` (`0.89×–0.95×`). `FP8 W8A16` beats `act_fp8 + cuBLASLt` across `M = 1..32` on **all 4 shapes**: **`1.50×–1.67×`** on `[1024, 2560]`, **`1.06×–1.41×`** on `[2560, 4096]`, **`1.07×–1.27×`** on `[4096, 2560]`, and **`1.06×–1.14×`** on `[8192, 2560]` (`81–85% MBU` on large shapes), crossing over at `M = 48` (`0.69×–0.84×`). |
+| **D** | `RMSNorm(offset = 1.0) → act_{fp8,nvfp4_g16}` stage fusion | Retained **`rmsnorm_act_quant.cu`** (`rmsnorm_act_{fp8,nvfp4_g16}_{bf16,f32}`) | Static fusion delivers **`1.00×–3.48×`** for FP8 (`M = 4096`: `0.1216 → 0.0350 ms`) and **`1.01×–1.97×`** for NVFP4 (`M = 4096`: `0.1166 → 0.0593 ms`) across all `M = 1..4096`. Dynamic fusion delivers **`1.34×`** at `M = 1` (both) and **`1.88×`** (FP8) / **`1.53×`** (NVFP4) at `M = 4096`. |
+
+### Gate E: Offline Quantization Quality & Wall-Time on `perplexity-ai/pplx-decider-flash-v1.3` (32L, 16 GB VRAM)
+
+Evaluated end-to-end across all 32 transformer layers (`1`-layer streaming in `libwarp_convert_gpu.a`) against HF BF16 golden activations and BF16-emulated `readout` logits:
+
+| Method (`NVFP4_PLANES` + `FP8`) | Wall-Time | `nvfp4_rel_l2` | `fp8_rel_l2` | Readout KL (nats) | Readout Cosine | Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `rtn + fp8_absmax` | `20.7 s` | `0.06831` | `0.01620` | `0.008094` | `0.999720` | Baseline RTN |
+| `4over6 + fp8_absmax` | `28.3 s` | `0.06306` | `0.01620` | `0.008393` | `0.999810` | Adaptive max-4/max-6 block MSE |
+| `awq-lite-46 + fp8_absmax` | `28.7 s` | `0.05575` | `0.01620` | `0.004714` | `0.999847` | Activation-scaled 4/6 |
+| `gptq + fp8_absmax` | `129.9 s` | `0.01760` | `0.01620` | `0.001580` | `0.999967` | GPU GPTQ (`actorder = None`) |
+| `gptq-static + fp8_absmax` | `124.8 s` | `0.01761` | `0.01620` | `0.001207` | `0.999970` | GPU GPTQ (`actorder = static`) |
+| `gptq-static + fp8_mse` | `131.2 s` | `0.01761` | `0.01589` | `0.000854` | `0.999970` | Grid-MSE FP8 scale |
+| `gptq-static + fp8_absmax (fused)` | `124.8 s` | `0.01762` | `0.01620` | `0.001006` | `0.999975` | Fused `gate_up_proj [18432, 2560]` |
+| **`gptq-static + fp8_gptq` (Auto winner)** | **`146.8 s`** | **`0.01761`** (`3.9×` vs RTN) | **`0.00382`** (`4.2×` vs absmax) | **`0.000588`** (`13.8×` vs RTN) | **`0.999983`** | **`mean_prob_diff = 0.00010`**, **`max_prob_diff = 0.0265`** (0 runtime overhead) |
+
+### Official `l1_gemm_sm120a` Baseline (`benchmarks/baselines/rtx5060ti_16g/l1_gemm_sm120a.json`)
+
+- **Reference catalog (`benchmarks/reference/rtx5060ti_16g/l1_gemm_ref_pplx_decider_4b.json`):** `297` autotuned `cuBLASLt` cases across all `9` unique `pplx-decider:4b` shapes (`dense`, `embeddings`, and `readout`) × `9` `M` values × `4` precisions (`throttled == false`, `Release`).
+- **Recorded `l1_gemm_sm120a.json` (`135` cases on `pplx-decider:4b.warp`, `throttled == false`, `clocks_event_reasons == 0`, `Release`, `439.89 GB/s` GDDR7 / `413.00 TFLOPS` NVFP4 / `206.50 TFLOPS` FP8):**
+  - **`NVFP4_PLANES` dispatch (`M_switch = 17`, cold L2 on `M ≤ 64`):** `W4A16` decode (`M = 1..16`) hits `0.0737–0.0798 ms` (`77.5%–82.0% MBU`) on `gate_up [18432, 2560]` and `0.0430–0.0471 ms` (`65.9%–70.6% MBU`, **`1.04×–1.14×`** vs pre-quantized `cuBLASLt NVFP4`) on `down [2560, 9216]`; prefill (`act_nvfp4_g16` + `CublasLtExecutor NVFP4 Device`) reaches `63.8%–67.1% MFU` (`0.183 / 1.394 ms`) on `[18432, 2560]` at `M = 512 / 4096`.
+  - **`FP8` dispatch (`M_switch = 33`, cold L2 on `M ≤ 64`):** `W8A16` decode (`M = 1..32`) reaches `0.0123–0.0143 ms` (**`1.14×–1.34×`** vs pre-quantized `cuBLASLt FP8`) on `[1024, 2560]`, `0.0307–0.0410 ms` (`60.6%–78.4% MBU`, `0.85×–1.13×`) on `[2560, 4096]`, `0.0327–0.0369 ms` (`67.3%–74.2% MBU`, **`1.00×–1.13×`**) on `[4096, 2560]`, and `0.0614–0.0676 ms` (`72.9%–78.9% MBU`, `0.97×–1.07×`) on `[8192, 2560]`; prefill (`act_fp8` + `CublasLtExecutor FP8`) hits **`73.2% MFU`** (`1.137 ms`) on `[8192, 2560]` at `M = 4096`.
+  - **Gate B MLP Fusion (`nvfp4_gate_up_epilogue.cu` + `cuBLASLt down_proj`):** dynamic mode delivers `0.130 ms` (**`1.07×`**) at `M = 64`, `0.312 ms` (**`1.06×`**) at `M = 512`, and `2.465 ms` (`56.9% MFU`, **`1.22×`** vs unfused) at `M = 4096`; static mode delivers `0.125 ms` (**`1.12×`**) at `M = 64`, `0.299 ms` (**`1.11×`**) at `M = 512`, and **`2.070 ms` (`67.8% MFU`, `1.42×` vs unfused)** at `M = 4096`.
+  - **Gate D `RMSNorm(offset = 1.0) → act_{fp8,nvfp4_g16}` Fusion:** `0.0061 ms` (`1.16×–1.35×` across dynamic/static FP8 and NVFP4) at `M = 1`; at `M = 4096`, `1.12×` dynamic (`53.4% MBU`) / **`1.64×`** static (`83.2% MBU`) FP8 and `1.21×` dynamic (`42.6% MBU`) / **`1.83×`** static (`74.6% MBU`) NVFP4.
+  - **`PdlScope` CUDA Graph full MLP chain (with `POINTER_MODE_DEVICE`):** `0.133 ms` (`69.3% MBU`) at `M = 64` and `0.328 ms` (`53.6% MFU`) at `M = 512`.
+  - **Readout BF16 (`readout [255, 2560]`):** `0.0143 ms` at `M = 1` and `0.0158 ms` at `M = 8` (`< 0.2%` of the `< 9 ms` `P0-System1` SLA).

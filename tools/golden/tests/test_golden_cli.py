@@ -29,6 +29,7 @@ from warp_golden.package import (
     V_PROJ_SUFFIX,
     GoldenError,
     sha256_file,
+    write_sharded_package,
 )
 
 
@@ -944,3 +945,99 @@ def test_i32_tensor_package_write_and_verify_roundtrip(tmp_path: Path) -> None:
             entry["dtype"] = "F32"
     _save_manifest(pkg_dir, tampered)
     assert run_cli(["verify", str(pkg_dir)]) == 1
+
+
+def test_u8_f64_and_sharded_package_roundtrip(tmp_path: Path) -> None:
+    pkg_dir = tmp_path / "sharded_pkg"
+    non_contig_u8 = np.array([0x00, 0x01, 0x38, 0x7E, 0x7F, 0xFF], dtype=np.uint8)[::2]
+    assert not non_contig_u8.flags["C_CONTIGUOUS"]
+    f64_vals = np.array([1.0 + 1e-12, -3.141592653589793, 2.0**-9], dtype=np.float64)
+
+    manifest = write_sharded_package(
+        pkg_dir,
+        {
+            "shard_00.safetensors": {
+                "codes_u8": non_contig_u8,
+                "oracle_f64": f64_vals,
+            },
+            "shard_01.safetensors": {
+                "scale_f32": np.array([448.0], dtype=np.float32),
+            },
+        },
+        repo_id="warp/sharded-u8-f64",
+        revision="v0.2-s1",
+        metadata={"kind": "unit-test", "shards": "2"},
+    )
+    assert verify_package(pkg_dir) == manifest
+    assert run_cli(["verify", str(pkg_dir)]) == 0
+    assert manifest["metadata"] == {"kind": "unit-test", "shards": "2"}
+    assert set(manifest["files_sha256"]) == {"shard_00.safetensors", "shard_01.safetensors"}
+
+    dtypes = {entry["name"]: entry["dtype"] for entry in manifest["tensors"]}
+    assert dtypes == {"codes_u8": "U8", "oracle_f64": "F64", "scale_f32": "F32"}
+
+    with safe_open(str(pkg_dir / "shard_00.safetensors"), framework="numpy") as reader:
+        got_u8 = reader.get_tensor("codes_u8")
+        got_f64 = reader.get_tensor("oracle_f64")
+        assert got_u8.dtype == np.dtype(np.uint8)
+        assert np.array_equal(got_u8, np.ascontiguousarray(non_contig_u8))
+        assert got_f64.dtype == np.dtype(np.float64)
+        assert np.array_equal(got_f64, f64_vals)
+
+    # Non-finite F64 is strictly rejected.
+    with pytest.raises(GoldenError, match="non-finite"):
+        write_package(
+            tmp_path / "bad_f64",
+            {"bad": np.array([1.0, float("nan")], dtype=np.float64)},
+            repo_id="warp/bad-f64",
+            revision="v0",
+        )
+
+    # Duplicate tensor across shards and path traversal shard filenames are rejected.
+    with pytest.raises(GoldenError, match="duplicate tensor"):
+        write_sharded_package(
+            tmp_path / "dup_shards",
+            {
+                "a.safetensors": {"t": np.array([1], dtype=np.uint8)},
+                "b.safetensors": {"t": np.array([2], dtype=np.uint8)},
+            },
+            repo_id="warp/dup",
+            revision="v0",
+        )
+    with pytest.raises(GoldenError, match="invalid relative file path"):
+        write_sharded_package(
+            tmp_path / "escape_shard",
+            {"../escape.safetensors": {"t": np.array([1], dtype=np.uint8)}},
+            repo_id="warp/escape",
+            revision="v0",
+        )
+
+
+def test_cli_generate_quant_ref_roundtrip(tmp_path: Path) -> None:
+    pkg_dir = tmp_path / "quant_ref_pkg"
+    rc = run_cli(
+        [
+            "generate-quant-ref",
+            "--output",
+            str(pkg_dir),
+            "--seed",
+            "20260410",
+            "--repo-id",
+            "warp/test-quant-oracle",
+            "--revision",
+            "v0.2-test",
+        ]
+    )
+    assert rc == 0
+    assert run_cli(["verify", str(pkg_dir)]) == 0
+
+    manifest = _load_manifest(pkg_dir)
+    assert manifest["repo_id"] == "warp/test-quant-oracle"
+    assert manifest["revision"] == "v0.2-test"
+    names = {entry["name"] for entry in manifest["tensors"]}
+    assert "narrow_bf16.e2m1_all16_bf16_u16" in names
+    assert "narrow_bf16.e4m3_all256_bf16_u16" in names
+    assert "act_nvfp4.boundary_scales_u8" in names
+    assert "gemm_nvfp4.out_dequant_f64" in names
+    assert "student_t_nu3.hidden_2560_bf16" in names
+    assert "student_t_nu3.intermediate_9216_bf16" in names

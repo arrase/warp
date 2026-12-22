@@ -28,6 +28,8 @@ using bench_detail::cuda_check;
 using bench_detail::finalize_result_telemetry;
 using bench_detail::GpuBenchContext;
 using bench_detail::ScopedCudaEvent;
+using bench_detail::ScopedCudaStream;
+using bench_detail::ScopedDeviceMem;
 
 constexpr size_t kWorkspaceBytes = 64ULL * 1024ULL * 1024ULL;
 constexpr int kMaxHeuristicAlgos = 16;
@@ -49,46 +51,6 @@ void cublas_check(cublasStatus_t status, const char* context) {
                                  std::to_string(static_cast<int>(status)));
     }
 }
-
-struct ScopedCudaStream {
-    cudaStream_t stream = nullptr;
-
-    ScopedCudaStream() {
-        cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
-                   "cudaStreamCreateWithFlags");
-    }
-
-    ~ScopedCudaStream() {
-        if (stream != nullptr) {
-            (void)cudaStreamDestroy(stream);
-        }
-    }
-
-    ScopedCudaStream(const ScopedCudaStream&) = delete;
-    ScopedCudaStream& operator=(const ScopedCudaStream&) = delete;
-};
-
-struct ScopedDeviceMem {
-    void* ptr = nullptr;
-    size_t bytes = 0;
-
-    ScopedDeviceMem() = default;
-
-    explicit ScopedDeviceMem(size_t alloc_bytes) : bytes(alloc_bytes) {
-        if (bytes > 0U) {
-            cuda_check(cudaMalloc(&ptr, bytes), "cudaMalloc");
-        }
-    }
-
-    ~ScopedDeviceMem() {
-        if (ptr != nullptr) {
-            (void)cudaFree(ptr);
-        }
-    }
-
-    ScopedDeviceMem(const ScopedDeviceMem&) = delete;
-    ScopedDeviceMem& operator=(const ScopedDeviceMem&) = delete;
-};
 
 struct ScopedCublasLtHandle {
     const CublasLtSession& lt;
@@ -251,17 +213,16 @@ void configure_matmul_desc(const CublasLtSession& lt, cublasLtMatmulDesc_t desc,
     if (precision == GemmRefPrecision::BF16) {
         return;
     }
-    if (precision == GemmRefPrecision::MXFP8 || precision == GemmRefPrecision::NVFP4) {
-        const cublasLtMatmulMatrixScale_t scale_mode =
-            (precision == GemmRefPrecision::NVFP4) ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3
-                                                   : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-        cublas_check(
-            lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, scale_mode),
-            "cublasLtMatmulDescSetAttribute(A_SCALE_MODE)");
-        cublas_check(
-            lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, scale_mode),
-            "cublasLtMatmulDescSetAttribute(B_SCALE_MODE)");
+    cublasLtMatmulMatrixScale_t scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
+    if (precision == GemmRefPrecision::MXFP8) {
+        scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+    } else if (precision == GemmRefPrecision::NVFP4) {
+        scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
     }
+    cublas_check(lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, scale_mode),
+                 "cublasLtMatmulDescSetAttribute(A_SCALE_MODE)");
+    cublas_check(lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, scale_mode),
+                 "cublasLtMatmulDescSetAttribute(B_SCALE_MODE)");
     cublas_check(lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, scale_a),
                  "cublasLtMatmulDescSetAttribute(A_SCALE_POINTER)");
     cublas_check(lt.matmul_desc_set_attribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, scale_b),
@@ -534,7 +495,8 @@ BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options) {
     }
     const std::vector<GemmShape> shapes = extract_gemm_ref_shapes(*index_res.value);
     if (shapes.empty()) {
-        throw std::runtime_error("no 2D dense or embeddings tensors found in .warp index");
+        throw std::runtime_error(
+            "no 2D dense, embeddings, or readout tensors found in .warp index");
     }
 
     const CublasLtSession& lt = CublasLtSession::shared();

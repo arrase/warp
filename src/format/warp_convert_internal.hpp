@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -15,17 +16,12 @@
 
 namespace warp::detail {
 
-struct Gemma4Config {
-    WarpArchId arch_id = WarpArchId::GEMMA4_UNIFIED;
-    uint64_t num_hidden_layers = 0;
-    bool attention_k_eq_v = false;
-    bool tie_word_embeddings = true;
-    std::vector<std::string> layer_types;
-};
+inline constexpr uint64_t kMaxHiddenLayers = 4096ULL;
 
 struct PlannedTensor {
     WarpTensorDesc desc;
     std::vector<std::string> src_names;
+    int32_t layer_index = -1;
 };
 
 struct SliceSpec {
@@ -33,22 +29,38 @@ struct SliceSpec {
     std::string src_name;
 };
 
+struct ReadoutPlan {
+    PlannedTensor tensor;
+    std::filesystem::path source_path;
+    std::string source_tensor_name;
+    double temperature = 0.0;
+    std::string protocol;
+    nlohmann::json release_manifest;
+};
+
 struct LayoutPlan {
     PlannedTensor embed_plan;
+    std::optional<ReadoutPlan> readout_plan;
     std::vector<PlannedTensor> dense_plan;
+    uint64_t readout_size = 0;
     uint64_t embeddings_size = 0;
     uint64_t dense_size = 0;
     size_t quantized_tensors = 0;
 };
 
-struct Gemma4MetaInputs {
-    Gemma4Config parsed_config;
+struct CommonMetaInputs {
+    WarpArchId arch_id = WarpArchId::GEMMA4_UNIFIED;
+    std::string default_model_id;
+    std::string default_upstream_repo;
+    std::string embed_placement = "vram";
+    nlohmann::json capabilities;
     nlohmann::json hf_config;
     nlohmann::json generation_config;
     nlohmann::json tokenizer_config;
     nlohmann::json chat_template;
     std::vector<std::byte> tokenizer_bytes;
     uint64_t tensor_index_size = 0;
+    uint64_t readout_size = 0;
     uint64_t embeddings_size = 0;
     uint64_t dense_size = 0;
 };
@@ -60,19 +72,82 @@ struct Gemma4MetaInputs {
 void detect_hf_cache_provenance(const std::filesystem::path& input_dir, std::string& out_repo,
                                 std::string& out_revision);
 
-[[nodiscard]] Result<Gemma4MetaInputs> load_gemma4_inputs(const std::filesystem::path& input_dir);
-[[nodiscard]] Result<LayoutPlan> plan_gemma4_layout(const SafetensorsCheckpoint& ckpt,
-                                                    const Gemma4Config& cfg,
-                                                    bool mxfp8_lm_head = false);
-[[nodiscard]] Result<std::string> build_gemma4_meta_json(const ConvertOptions& options,
-                                                         WarpArchId arch_id,
-                                                         const std::string& model_id,
-                                                         Gemma4MetaInputs& inputs);
+[[nodiscard]] std::optional<WarpCodec> float_dtype_to_codec(DType dtype) noexcept;
+[[nodiscard]] Result<const nlohmann::json*> resolve_text_config(const nlohmann::json& config);
+[[nodiscard]] std::string_view find_json_string(const nlohmann::json& obj, std::string_view key);
+[[nodiscard]] Result<std::optional<bool>> parse_optional_json_bool(const nlohmann::json& obj,
+                                                                   std::string_view key);
+[[nodiscard]] Result<std::vector<std::string>> parse_layer_types(const nlohmann::json& text_cfg,
+                                                                 uint64_t num_hidden_layers);
+
+[[nodiscard]] Result<PlannedTensor>
+plan_passthrough_tensor(const SafetensorsCheckpoint& ckpt, std::string_view name,
+                        std::string_view src_name, std::string_view section, uint64_t& cursor,
+                        int32_t layer_index = -1);
+
+[[nodiscard]] Result<bool> append_dense_passthrough(const SafetensorsCheckpoint& ckpt,
+                                                    std::string_view name,
+                                                    std::string_view src_name, LayoutPlan& plan,
+                                                    int32_t layer_index = -1);
+
+[[nodiscard]] Result<bool> append_dense_passthroughs(const SafetensorsCheckpoint& ckpt,
+                                                     std::string_view dst_prefix,
+                                                     std::string_view src_prefix,
+                                                     std::span<const std::string_view> suffixes,
+                                                     LayoutPlan& plan, int32_t layer_index = -1);
+
+[[nodiscard]] Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt,
+                                                     const std::string& name,
+                                                     const std::vector<SliceSpec>& slices,
+                                                     uint64_t& cursor, int32_t layer_index = -1);
+
+[[nodiscard]] Result<PlannedTensor> plan_mxfp8_tensor(const SafetensorsCheckpoint& ckpt,
+                                                      const std::string& name,
+                                                      std::string_view src_name, uint64_t& cursor,
+                                                      int32_t layer_index = -1);
+
+[[nodiscard]] Result<PlannedTensor> plan_fp8_tensor(const SafetensorsCheckpoint& ckpt,
+                                                    const std::string& name,
+                                                    const std::vector<SliceSpec>& slices,
+                                                    uint64_t& cursor, int32_t layer_index = -1);
+
+[[nodiscard]] Result<PlannedTensor> plan_nvfp4_tensor(const SafetensorsCheckpoint& ckpt,
+                                                      const std::string& name,
+                                                      const std::vector<SliceSpec>& slices,
+                                                      uint64_t& cursor, int32_t layer_index = -1);
+
+[[nodiscard]] Result<bool> append_dense_int4(const SafetensorsCheckpoint& ckpt,
+                                             const std::string& name,
+                                             const std::vector<SliceSpec>& slices, LayoutPlan& plan,
+                                             int32_t layer_index = -1);
+
+[[nodiscard]] Result<bool> append_dense_fp8(const SafetensorsCheckpoint& ckpt,
+                                            const std::string& name,
+                                            const std::vector<SliceSpec>& slices, LayoutPlan& plan,
+                                            int32_t layer_index = -1);
+
+[[nodiscard]] Result<bool> append_dense_nvfp4(const SafetensorsCheckpoint& ckpt,
+                                              const std::string& name,
+                                              const std::vector<SliceSpec>& slices,
+                                              LayoutPlan& plan, int32_t layer_index = -1);
+
+[[nodiscard]] Result<std::span<const std::byte>>
+load_planned_tensor_source(const SafetensorsCheckpoint& ckpt, const PlannedTensor& pt,
+                           std::vector<std::byte>& scratch, DType& out_dtype);
+void advise_dontneed_planned_sources(const SafetensorsCheckpoint& ckpt,
+                                     const PlannedTensor& pt) noexcept;
+
+[[nodiscard]] Result<LayoutPlan> plan_gemma4(const ConvertOptions& options,
+                                             const SafetensorsCheckpoint& ckpt,
+                                             CommonMetaInputs& meta_inputs);
+[[nodiscard]] Result<LayoutPlan> plan_qwen3_5(const ConvertOptions& options,
+                                              const SafetensorsCheckpoint& ckpt,
+                                              CommonMetaInputs& meta_inputs);
 
 [[nodiscard]] Result<WarpWriteSummary>
 stream_warp_sections(const ConvertOptions& options, WarpArchId arch_id,
                      const SafetensorsCheckpoint& ckpt, std::string_view meta_text,
                      std::span<const std::byte> tokenizer_bytes, std::string_view tensor_index_text,
-                     const LayoutPlan& layout);
+                     const LayoutPlan& layout, const ConvertQuantBackend* quant_backend);
 
 } // namespace warp::detail

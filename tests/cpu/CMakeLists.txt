@@ -248,4 +248,6 @@ add_custom_target(warp_tsan_tests
     test_c99_engine_host
     test_c99_abi
     test_warp_format
+    test_warp_convert
+    test_warp_verify
 )

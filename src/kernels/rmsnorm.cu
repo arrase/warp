@@ -88,8 +88,13 @@ __device__ __forceinline__ float sum_sq_bf16_u4(uint4 v) noexcept {
                        fmaf(p2.x, p2.x, fmaf(p2.y, p2.y, fmaf(p3.x, p3.x, p3.y * p3.y)))))));
 }
 
+__device__ __forceinline__ float apply_weight_offset(float w, float weight_offset) noexcept {
+    return (weight_offset == 0.0F) ? w : (w + weight_offset);
+}
+
 __device__ __forceinline__ uint4 norm_scale_pack_f4x2(float4 lo, float4 hi, float inv_rms,
-                                                      const uint4* w_vec, int idx) noexcept {
+                                                      const uint4* w_vec, int idx,
+                                                      float weight_offset) noexcept {
     float a0 = lo.x * inv_rms;
     float a1 = lo.y * inv_rms;
     float a2 = lo.z * inv_rms;
@@ -105,14 +110,14 @@ __device__ __forceinline__ uint4 norm_scale_pack_f4x2(float4 lo, float4 hi, floa
         const float2 w1 = bf16x2_bits_to_f32x2(w.y);
         const float2 w2 = bf16x2_bits_to_f32x2(w.z);
         const float2 w3 = bf16x2_bits_to_f32x2(w.w);
-        a0 *= w0.x;
-        a1 *= w0.y;
-        a2 *= w1.x;
-        a3 *= w1.y;
-        a4 *= w2.x;
-        a5 *= w2.y;
-        a6 *= w3.x;
-        a7 *= w3.y;
+        a0 *= apply_weight_offset(w0.x, weight_offset);
+        a1 *= apply_weight_offset(w0.y, weight_offset);
+        a2 *= apply_weight_offset(w1.x, weight_offset);
+        a3 *= apply_weight_offset(w1.y, weight_offset);
+        a4 *= apply_weight_offset(w2.x, weight_offset);
+        a5 *= apply_weight_offset(w2.y, weight_offset);
+        a6 *= apply_weight_offset(w3.x, weight_offset);
+        a7 *= apply_weight_offset(w3.y, weight_offset);
     }
 
     return make_uint4(f32x2_to_bf16x2_bits(a0, a1), f32x2_to_bf16x2_bits(a2, a3),
@@ -120,18 +125,21 @@ __device__ __forceinline__ uint4 norm_scale_pack_f4x2(float4 lo, float4 hi, floa
 }
 
 __device__ __forceinline__ uint4 norm_scale_pack_bf16_u4(uint4 xv, float inv_rms,
-                                                         const uint4* w_vec, int idx) noexcept {
+                                                         const uint4* w_vec, int idx,
+                                                         float weight_offset) noexcept {
     const float2 x0 = bf16x2_bits_to_f32x2(xv.x);
     const float2 x1 = bf16x2_bits_to_f32x2(xv.y);
     const float2 x2 = bf16x2_bits_to_f32x2(xv.z);
     const float2 x3 = bf16x2_bits_to_f32x2(xv.w);
     return norm_scale_pack_f4x2(make_float4(x0.x, x0.y, x1.x, x1.y),
-                                make_float4(x2.x, x2.y, x3.x, x3.y), inv_rms, w_vec, idx);
+                                make_float4(x2.x, x2.y, x3.x, x3.y), inv_rms, w_vec, idx,
+                                weight_offset);
 }
 
 __global__ void __launch_bounds__(kBlockThreads)
     rmsnorm_f32_to_bf16_cached_kernel(const float* x, const __nv_bfloat16* weight,
-                                      __nv_bfloat16* out, int hidden_dim, float eps) {
+                                      __nv_bfloat16* out, int hidden_dim, float eps,
+                                      float weight_offset) {
     pdl_wait();
     pdl_launch_dependents();
 
@@ -162,14 +170,14 @@ __global__ void __launch_bounds__(kBlockThreads)
     for (int c = 0; c < kMaxCachedChunks; ++c) {
         const int idx = (c * kBlockThreads) + static_cast<int>(threadIdx.x);
         if (idx < n_vecs) {
-            out_u4[idx] = norm_scale_pack_f4x2(lo[c], hi[c], inv_rms, w_u4, idx);
+            out_u4[idx] = norm_scale_pack_f4x2(lo[c], hi[c], inv_rms, w_u4, idx, weight_offset);
         }
     }
 }
 
 __global__ void __launch_bounds__(kBlockThreads)
     rmsnorm_f32_to_bf16_vec_kernel(const float* x, const __nv_bfloat16* weight, __nv_bfloat16* out,
-                                   int hidden_dim, float eps) {
+                                   int hidden_dim, float eps, float weight_offset) {
     pdl_wait();
     pdl_launch_dependents();
 
@@ -189,13 +197,14 @@ __global__ void __launch_bounds__(kBlockThreads)
 
     for (int64_t idx = static_cast<int64_t>(threadIdx.x); idx < n_vecs; idx += kBlockThreads) {
         out_u4[idx] = norm_scale_pack_f4x2(x_f4[idx * 2LL], x_f4[(idx * 2LL) + 1LL], inv_rms, w_u4,
-                                           static_cast<int>(idx));
+                                           static_cast<int>(idx), weight_offset);
     }
 }
 
 __global__ void __launch_bounds__(kBlockThreads)
     rmsnorm_f32_to_bf16_scalar_kernel(const float* x, const __nv_bfloat16* weight,
-                                      __nv_bfloat16* out, int hidden_dim, float eps) {
+                                      __nv_bfloat16* out, int hidden_dim, float eps,
+                                      float weight_offset) {
     pdl_wait();
     pdl_launch_dependents();
 
@@ -216,7 +225,7 @@ __global__ void __launch_bounds__(kBlockThreads)
     for (int64_t i = static_cast<int64_t>(threadIdx.x); i < hd_i64; i += kBlockThreads) {
         float v = x_row[i] * inv_rms;
         if (weight != nullptr) {
-            v *= __bfloat162float(weight[i]);
+            v *= apply_weight_offset(__bfloat162float(weight[i]), weight_offset);
         }
         out_row[i] = __float2bfloat16_rn(v);
     }
@@ -244,7 +253,7 @@ __global__ void __launch_bounds__(kSmallBlockThreads)
     rmsnorm_bf16_to_bf16_warp_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
                                      __nv_bfloat16* out, int64_t total_rows, int n_heads,
                                      int hidden_dim, int64_t in_row_stride, int64_t out_row_stride,
-                                     float eps) {
+                                     float eps, float weight_offset) {
     pdl_wait();
     pdl_launch_dependents();
 
@@ -283,7 +292,7 @@ __global__ void __launch_bounds__(kSmallBlockThreads)
     for (int c = 0; c < kMaxCachedChunks; ++c) {
         const int idx = (c * kWarpSize) + lane;
         if (idx < n_vecs) {
-            out_u4[idx] = norm_scale_pack_bf16_u4(cache[c], inv_rms, w_u4, idx);
+            out_u4[idx] = norm_scale_pack_bf16_u4(cache[c], inv_rms, w_u4, idx, weight_offset);
         }
     }
 }
@@ -292,7 +301,8 @@ template <bool kStrided>
 __global__ void __launch_bounds__(kBlockThreads)
     rmsnorm_bf16_to_bf16_cached_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
                                        __nv_bfloat16* out, int n_heads, int hidden_dim,
-                                       int64_t in_row_stride, int64_t out_row_stride, float eps) {
+                                       int64_t in_row_stride, int64_t out_row_stride, float eps,
+                                       float weight_offset) {
     pdl_wait();
     pdl_launch_dependents();
 
@@ -324,7 +334,7 @@ __global__ void __launch_bounds__(kBlockThreads)
     for (int c = 0; c < kMaxCachedChunks; ++c) {
         const int idx = (c * kBlockThreads) + static_cast<int>(threadIdx.x);
         if (idx < n_vecs) {
-            out_u4[idx] = norm_scale_pack_bf16_u4(cache[c], inv_rms, w_u4, idx);
+            out_u4[idx] = norm_scale_pack_bf16_u4(cache[c], inv_rms, w_u4, idx, weight_offset);
         }
     }
 }
@@ -333,7 +343,8 @@ template <bool kStrided>
 __global__ void __launch_bounds__(kBlockThreads)
     rmsnorm_bf16_to_bf16_vec_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
                                     __nv_bfloat16* out, int n_heads, int hidden_dim,
-                                    int64_t in_row_stride, int64_t out_row_stride, float eps) {
+                                    int64_t in_row_stride, int64_t out_row_stride, float eps,
+                                    float weight_offset) {
     pdl_wait();
     pdl_launch_dependents();
 
@@ -356,7 +367,8 @@ __global__ void __launch_bounds__(kBlockThreads)
     const float inv_rms = 1.0F / sqrtf((total_ss / static_cast<float>(hidden_dim)) + eps);
 
     for (int64_t idx = static_cast<int64_t>(threadIdx.x); idx < n_vecs; idx += kBlockThreads) {
-        out_u4[idx] = norm_scale_pack_bf16_u4(x_u4[idx], inv_rms, w_u4, static_cast<int>(idx));
+        out_u4[idx] =
+            norm_scale_pack_bf16_u4(x_u4[idx], inv_rms, w_u4, static_cast<int>(idx), weight_offset);
     }
 }
 
@@ -364,7 +376,8 @@ template <bool kStrided>
 __global__ void __launch_bounds__(kBlockThreads)
     rmsnorm_bf16_to_bf16_scalar_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
                                        __nv_bfloat16* out, int n_heads, int hidden_dim,
-                                       int64_t in_row_stride, int64_t out_row_stride, float eps) {
+                                       int64_t in_row_stride, int64_t out_row_stride, float eps,
+                                       float weight_offset) {
     pdl_wait();
     pdl_launch_dependents();
 
@@ -389,7 +402,7 @@ __global__ void __launch_bounds__(kBlockThreads)
     for (int64_t i = static_cast<int64_t>(threadIdx.x); i < hd_i64; i += kBlockThreads) {
         float v = __bfloat162float(x_row[i]) * inv_rms;
         if (weight != nullptr) {
-            v *= __bfloat162float(weight[i]);
+            v *= apply_weight_offset(__bfloat162float(weight[i]), weight_offset);
         }
         out_row[i] = __float2bfloat16_rn(v);
     }
@@ -399,38 +412,41 @@ template <bool kStrided>
 [[nodiscard]] warp_status_t
 dispatch_rmsnorm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* w_bf16, __nv_bfloat16* out,
                       int64_t total_rows, int n_heads, int hidden_dim, int64_t in_row_stride,
-                      int64_t out_row_stride, float eps, bool vec_ok,
+                      int64_t out_row_stride, float eps, float weight_offset, bool vec_ok,
                       cudaStream_t stream) noexcept {
     if (vec_ok && hidden_dim <= 512) {
         const int64_t num_blocks = ((total_rows - 1LL) / kWarpsPerSmallBlock) + 1LL;
         return launch_pdl(rmsnorm_bf16_to_bf16_warp_kernel<kStrided>,
                           dim3(static_cast<uint32_t>(num_blocks)), dim3(kSmallBlockThreads), 0U,
                           stream, x, w_bf16, out, total_rows, n_heads, hidden_dim, in_row_stride,
-                          out_row_stride, eps);
+                          out_row_stride, eps, weight_offset);
     }
 
     const dim3 grid(static_cast<uint32_t>(total_rows));
     const dim3 block(kBlockThreads);
     if (vec_ok && hidden_dim <= kCachedMaxHidden) {
         return launch_pdl(rmsnorm_bf16_to_bf16_cached_kernel<kStrided>, grid, block, 0U, stream, x,
-                          w_bf16, out, n_heads, hidden_dim, in_row_stride, out_row_stride, eps);
+                          w_bf16, out, n_heads, hidden_dim, in_row_stride, out_row_stride, eps,
+                          weight_offset);
     }
     if (vec_ok) {
         return launch_pdl(rmsnorm_bf16_to_bf16_vec_kernel<kStrided>, grid, block, 0U, stream, x,
-                          w_bf16, out, n_heads, hidden_dim, in_row_stride, out_row_stride, eps);
+                          w_bf16, out, n_heads, hidden_dim, in_row_stride, out_row_stride, eps,
+                          weight_offset);
     }
     return launch_pdl(rmsnorm_bf16_to_bf16_scalar_kernel<kStrided>, grid, block, 0U, stream, x,
-                      w_bf16, out, n_heads, hidden_dim, in_row_stride, out_row_stride, eps);
+                      w_bf16, out, n_heads, hidden_dim, in_row_stride, out_row_stride, eps,
+                      weight_offset);
 }
 
 } // namespace
 
 warp_status_t rmsnorm_f32_to_bf16(const float* x, const void* weight, WarpElemDType weight_dtype,
                                   __nv_bfloat16* out, int64_t rows, int hidden_dim, float eps,
-                                  cudaStream_t stream) noexcept {
+                                  cudaStream_t stream, float weight_offset) noexcept {
     if (x == nullptr || out == nullptr || rows <= 0LL ||
         rows > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) || hidden_dim <= 0 ||
-        !std::isfinite(eps) || eps < 0.0F) {
+        !std::isfinite(eps) || eps < 0.0F || !std::isfinite(weight_offset)) {
         return WARP_ERR_INVALID_ARG;
     }
     if (weight != nullptr && weight_dtype != WarpElemDType::BF16) {
@@ -445,23 +461,23 @@ warp_status_t rmsnorm_f32_to_bf16(const float* x, const void* weight, WarpElemDT
 
     if (vec_ok && hidden_dim <= kCachedMaxHidden) {
         return launch_pdl(rmsnorm_f32_to_bf16_cached_kernel, grid, block, 0U, stream, x, w_bf16,
-                          out, hidden_dim, eps);
+                          out, hidden_dim, eps, weight_offset);
     }
     if (vec_ok) {
         return launch_pdl(rmsnorm_f32_to_bf16_vec_kernel, grid, block, 0U, stream, x, w_bf16, out,
-                          hidden_dim, eps);
+                          hidden_dim, eps, weight_offset);
     }
     return launch_pdl(rmsnorm_f32_to_bf16_scalar_kernel, grid, block, 0U, stream, x, w_bf16, out,
-                      hidden_dim, eps);
+                      hidden_dim, eps, weight_offset);
 }
 
 warp_status_t rmsnorm_bf16_to_bf16(const __nv_bfloat16* x, const void* weight,
                                    WarpElemDType weight_dtype, bool with_scale, __nv_bfloat16* out,
-                                   int64_t rows, int hidden_dim, float eps,
-                                   cudaStream_t stream) noexcept {
+                                   int64_t rows, int hidden_dim, float eps, cudaStream_t stream,
+                                   float weight_offset) noexcept {
     if (x == nullptr || out == nullptr || rows <= 0LL ||
         rows > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) || hidden_dim <= 0 ||
-        !std::isfinite(eps) || eps < 0.0F) {
+        !std::isfinite(eps) || eps < 0.0F || !std::isfinite(weight_offset)) {
         return WARP_ERR_INVALID_ARG;
     }
     if (with_scale && (weight == nullptr || weight_dtype != WarpElemDType::BF16)) {
@@ -473,19 +489,19 @@ warp_status_t rmsnorm_bf16_to_bf16(const __nv_bfloat16* x, const void* weight,
                         (w_bf16 == nullptr || is_aligned_16(w_bf16));
 
     return dispatch_rmsnorm_bf16<false>(x, w_bf16, out, rows, 1, hidden_dim, hidden_dim, hidden_dim,
-                                        eps, vec_ok, stream);
+                                        eps, weight_offset, vec_ok, stream);
 }
 
 warp_status_t rmsnorm_heads_bf16_to_bf16(const __nv_bfloat16* x, const void* weight,
                                          WarpElemDType weight_dtype, bool with_scale,
                                          __nv_bfloat16* out, int64_t rows, int n_heads,
                                          int head_dim, int64_t in_row_stride,
-                                         int64_t out_row_stride, float eps,
-                                         cudaStream_t stream) noexcept {
+                                         int64_t out_row_stride, float eps, cudaStream_t stream,
+                                         float weight_offset) noexcept {
     constexpr int64_t kMaxGridRows = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
     if (x == nullptr || out == nullptr || rows <= 0LL || n_heads <= 0 || head_dim <= 0 ||
         rows > (kMaxGridRows / static_cast<int64_t>(n_heads)) || !std::isfinite(eps) ||
-        eps < 0.0F) {
+        eps < 0.0F || !std::isfinite(weight_offset)) {
         return WARP_ERR_INVALID_ARG;
     }
     if (with_scale && (weight == nullptr || weight_dtype != WarpElemDType::BF16)) {
@@ -500,7 +516,7 @@ warp_status_t rmsnorm_heads_bf16_to_bf16(const __nv_bfloat16* x, const void* wei
     const int64_t total_heads = rows * static_cast<int64_t>(n_heads);
     if (in_row_stride == min_row_stride && out_row_stride == min_row_stride) {
         return rmsnorm_bf16_to_bf16(x, weight, weight_dtype, with_scale, out, total_heads, head_dim,
-                                    eps, stream);
+                                    eps, stream, weight_offset);
     }
 
     const auto* w_bf16 = with_scale ? static_cast<const __nv_bfloat16*>(weight) : nullptr;
@@ -509,7 +525,8 @@ warp_status_t rmsnorm_heads_bf16_to_bf16(const __nv_bfloat16* x, const void* wei
                         (w_bf16 == nullptr || is_aligned_16(w_bf16));
 
     return dispatch_rmsnorm_bf16<true>(x, w_bf16, out, total_heads, n_heads, head_dim,
-                                       in_row_stride, out_row_stride, eps, vec_ok, stream);
+                                       in_row_stride, out_row_stride, eps, weight_offset, vec_ok,
+                                       stream);
 }
 
 } // namespace warp::kernels
