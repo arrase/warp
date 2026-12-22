@@ -429,6 +429,9 @@ warp_status_t SchedulerPipeA::ensure_slot_sampler(size_t slot_idx) {
         rt.llg = std::move(it->second);
         pending_llg_.erase(it);
     }
+    if (pending_answer_now_.erase(slot.request_id) > 0U) {
+        rt.sampler.request_answer_now();
+    }
     rt.request_id = slot.request_id;
     rt.sampling_step_idx = 0ULL;
     rt.initialized = true;
@@ -888,7 +891,7 @@ warp_status_t SchedulerPipeA::submit(const GenerationRequest& req) {
         req.sampling.logit_bias.size() > (kBiasEntriesPerRowCap - fixed_biases)) {
         return WARP_ERR_INVALID_ARG;
     }
-    for (const int32_t tok : req.prompt_tokens) {
+    for (const int32_t tok : req.prompt_span()) {
         if (tok < 0 || tok >= vocab_size) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -1497,6 +1500,23 @@ warp_status_t SchedulerPipeA::step(const StepCallback& on_event) {
         return execute_prefill_step(plan.prefill, on_event);
     case StepKind::DecodeBatch:
         return execute_decode_step(plan.decode, on_event);
+    case StepKind::CapacityReject:
+        pending_llg_.erase(plan.reject.request_id);
+        pending_answer_now_.erase(plan.reject.request_id);
+        if (plan.reject.slot_idx < slot_rt_.size() &&
+            slot_rt_[plan.reject.slot_idx].request_id == plan.reject.request_id) {
+            clear_slot_runtime(plan.reject.slot_idx);
+        }
+        if (on_event) {
+            StepEvent ev{};
+            ev.request_id = plan.reject.request_id;
+            ev.token_id = -1;
+            ev.status = plan.reject.status;
+            ev.is_finished = true;
+            ev.finish_reason = WARP_FINISH_ERROR;
+            on_event(ev);
+        }
+        return WARP_OK;
     }
     return WARP_ERR_INTERNAL;
 }
@@ -1515,6 +1535,7 @@ warp_status_t SchedulerPipeA::cancel(uint64_t request_id) {
     const warp_status_t st = core_.cancel(request_id);
     if (st == WARP_OK) {
         pending_llg_.erase(request_id);
+        pending_answer_now_.erase(request_id);
         if (slot_idx.has_value()) {
             clear_slot_runtime(*slot_idx);
         }
@@ -1527,10 +1548,12 @@ warp_status_t SchedulerPipeA::answer_now(uint64_t request_id) {
     if (!slot_idx.has_value()) {
         return WARP_ERR_INVALID_ARG;
     }
-    if (const warp_status_t st = ensure_slot_sampler(*slot_idx); st != WARP_OK) {
-        return st;
+    SlotRuntime& rt = slot_rt_[*slot_idx];
+    if (rt.initialized && rt.request_id == request_id) {
+        rt.sampler.request_answer_now();
+    } else {
+        pending_answer_now_.insert(request_id);
     }
-    slot_rt_[*slot_idx].sampler.request_answer_now();
     return WARP_OK;
 }
 

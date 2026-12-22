@@ -1256,5 +1256,224 @@ TEST(C99EngineHostTest, MidBurstFfEosMaxNewTokensAndTerminalCompleteMapping) {
     EXPECT_NE(term_evs[0].flags & WARP_EVENT_FLAG_FINISHED, 0U);
 }
 
+TEST(C99EngineHostTest, StagedZeroCopyPromptAndIsolatedCapacityReject) {
+    struct ZeroCopyInspectState {
+        std::atomic<const int32_t*> last_view_ptr{nullptr};
+        std::atomic<size_t> last_view_len{0U};
+        std::atomic<size_t> last_vec_len{999U};
+        std::atomic<uint64_t> reject_req_id{0ULL};
+    };
+
+    class ZeroCopyCapacityFacade final : public scheduler::PipeAEngineFacade {
+      public:
+        explicit ZeroCopyCapacityFacade(std::shared_ptr<ZeroCopyInspectState> state)
+            : state_(std::move(state)) {
+            info_.model_id = "zc-model";
+            info_.vocab_size = kFakeVocabSize;
+            info_.hidden_size = 256;
+            info_.num_layers = 4;
+            info_.max_context_tokens = 256;
+            dialect_.eos_token_ids = {1};
+        }
+
+        warp_status_t submit(const scheduler::GenerationRequest& req) override {
+            state_->last_view_ptr.store(req.prompt_tokens_view.data(), std::memory_order_release);
+            state_->last_view_len.store(req.prompt_tokens_view.size(), std::memory_order_release);
+            state_->last_vec_len.store(req.prompt_tokens.size(), std::memory_order_release);
+            const std::span<const int32_t> span = req.prompt_span();
+            slots_.push_back(Slot{
+                .request_id = req.request_id,
+                .first_token = span.empty() ? -1 : span.front(),
+                .max_new_tokens = req.max_new_tokens,
+            });
+            return WARP_OK;
+        }
+
+        warp_status_t step(const scheduler::StepCallback& on_event) override {
+            const uint64_t reject_id = state_->reject_req_id.load(std::memory_order_acquire);
+            for (auto it = slots_.begin(); it != slots_.end();) {
+                if (it->request_id == reject_id) {
+                    scheduler::StepEvent ev{};
+                    ev.request_id = it->request_id;
+                    ev.token_id = -1;
+                    ev.status = WARP_REFUSED_CAPACITY;
+                    ev.is_finished = true;
+                    ev.finish_reason = WARP_FINISH_ERROR;
+                    on_event(ev);
+                    it = slots_.erase(it);
+                    continue;
+                }
+                ++it->generated;
+                const bool done = (it->generated >= it->max_new_tokens);
+                scheduler::StepEvent ev{};
+                ev.request_id = it->request_id;
+                ev.token_id = it->first_token + it->generated;
+                ev.status = WARP_OK;
+                ev.is_finished = done;
+                ev.finish_reason = done ? WARP_FINISH_LENGTH : WARP_FINISH_NONE;
+                on_event(ev);
+                if (done) {
+                    it = slots_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            return WARP_OK;
+        }
+
+        warp_status_t run_until_idle(const scheduler::StepCallback& on_event) override {
+            while (!slots_.empty()) {
+                if (const warp_status_t st = step(on_event); st != WARP_OK) {
+                    return st;
+                }
+            }
+            return WARP_OK;
+        }
+        warp_status_t cancel(uint64_t) override { return WARP_OK; }
+        warp_status_t answer_now(uint64_t) override { return WARP_OK; }
+        warp_status_t clear_cache() override { return WARP_OK; }
+        warp_status_t score_forced(const scheduler::ForcedScoreRequest&,
+                                   scheduler::ForcedScoreResult&) override {
+            return WARP_ERR_UNSUPPORTED;
+        }
+        scheduler::EngineMetrics metrics() const override { return {}; }
+        const scheduler::EngineModelInfo& model_info() const override { return info_; }
+        const sampling::ReasoningDialect& dialect() const override { return dialect_; }
+
+      private:
+        struct Slot {
+            uint64_t request_id = 0ULL;
+            int32_t first_token = 0;
+            int32_t max_new_tokens = 0;
+            int32_t generated = 0;
+        };
+
+        std::shared_ptr<ZeroCopyInspectState> state_;
+        scheduler::EngineModelInfo info_{};
+        sampling::ReasoningDialect dialect_{};
+        std::deque<Slot> slots_;
+    };
+
+    auto state = std::make_shared<ZeroCopyInspectState>();
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 1024ULL * 1024ULL;
+
+    EngineTestHooks hooks{};
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 16ULL * 1024ULL * 1024ULL;
+    hooks.model_loader = [state](const warp_model_config_t&, const scheduler::SchedulerConfig&,
+                                 const warp_prober_result_t&) {
+        ModelLoadOutcome outcome{};
+        outcome.facade = std::make_unique<ZeroCopyCapacityFacade>(state);
+        outcome.status = WARP_OK;
+        return outcome;
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    const warp_model_config_t cfg = make_model_cfg("zc-model");
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
+
+    // 1. Staged zero-copy prompt inside leased buffer avoids copying into GenerationRequest::prompt_tokens.
+    warp_staging_lease_t lease{};
+    lease.struct_size = sizeof(lease);
+    ASSERT_EQ(warp_staging_acquire(eng.get(), 16ULL * sizeof(int32_t), &lease), WARP_OK);
+    auto* staged_tokens = static_cast<int32_t*>(lease.data);
+    staged_tokens[0] = 40;
+    staged_tokens[1] = 41;
+    staged_tokens[2] = 42;
+
+    warp_request_t req{};
+    req.struct_size = sizeof(req);
+    req.task_kind = WARP_TASK_GENERATE;
+    req.request_id = 801ULL;
+    req.model_id = "zc-model";
+    req.prompt_tokens = staged_tokens;
+    req.prompt_token_count = 3U;
+    req.max_new_tokens = 2U;
+    req.top_p = 1.0F;
+    req.staging_lease_handle = lease.handle;
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+
+    const std::vector<warp_event_t> zc_evs = drain_until_finished(eng.get(), efd, 801ULL);
+    ASSERT_EQ(zc_evs.size(), 2U);
+    EXPECT_EQ(zc_evs[0].token_id, 41);
+    EXPECT_EQ(zc_evs[1].token_id, 42);
+    EXPECT_EQ(state->last_view_ptr.load(std::memory_order_acquire), staged_tokens);
+    EXPECT_EQ(state->last_view_len.load(std::memory_order_acquire), 3U);
+    EXPECT_EQ(state->last_vec_len.load(std::memory_order_acquire), 0U);
+
+    // 2. Per-request WARP_REFUSED_CAPACITY error isolates rejected request without failing healthy one.
+    state->reject_req_id.store(803ULL, std::memory_order_release);
+
+    warp_staging_lease_t lease_reject{};
+    lease_reject.struct_size = sizeof(lease_reject);
+    ASSERT_EQ(warp_staging_acquire(eng.get(), 16ULL * sizeof(int32_t), &lease_reject), WARP_OK);
+    auto* reject_tokens = static_cast<int32_t*>(lease_reject.data);
+    reject_tokens[0] = 10;
+
+    const std::array<int32_t, 2> healthy_prompt = {50, 51};
+    warp_request_t healthy_req = req;
+    healthy_req.request_id = 802ULL;
+    healthy_req.prompt_tokens = healthy_prompt.data();
+    healthy_req.prompt_token_count = 2U;
+    healthy_req.max_new_tokens = 3U;
+    healthy_req.staging_lease_handle = 0ULL;
+
+    warp_request_t reject_req = req;
+    reject_req.request_id = 803ULL;
+    reject_req.prompt_tokens = reject_tokens;
+    reject_req.prompt_token_count = 1U;
+    reject_req.max_new_tokens = 3U;
+    reject_req.staging_lease_handle = lease_reject.handle;
+
+    ASSERT_EQ(warp_submit(eng.get(), &healthy_req), WARP_OK);
+    ASSERT_EQ(warp_submit(eng.get(), &reject_req), WARP_OK);
+
+    bool healthy_done = false;
+    bool reject_done = false;
+    uint32_t healthy_tokens = 0U;
+    std::array<warp_event_t, 16> buf{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((!healthy_done || !reject_done) && std::chrono::steady_clock::now() < deadline) {
+        uint32_t got = 0U;
+        ASSERT_EQ(warp_drain_events(eng.get(), WARP_PIPELINE_A, buf.data(), 16U, &got), WARP_OK);
+        if (got == 0U) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        for (uint32_t i = 0U; i < got; ++i) {
+            if (buf[i].request_id == 802ULL) {
+                EXPECT_EQ(buf[i].status, static_cast<uint32_t>(WARP_OK));
+                EXPECT_EQ(buf[i].event_kind, static_cast<uint8_t>(WARP_EVENT_TOKEN));
+                ++healthy_tokens;
+                if ((buf[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    healthy_done = true;
+                }
+            } else if (buf[i].request_id == 803ULL) {
+                EXPECT_EQ(buf[i].event_kind, static_cast<uint8_t>(WARP_EVENT_ERROR));
+                EXPECT_EQ(buf[i].status, static_cast<uint32_t>(WARP_REFUSED_CAPACITY));
+                EXPECT_NE(buf[i].flags & WARP_EVENT_FLAG_FINISHED, 0U);
+                reject_done = true;
+            }
+        }
+    }
+    EXPECT_TRUE(healthy_done);
+    EXPECT_TRUE(reject_done);
+    EXPECT_EQ(healthy_tokens, 3U);
+
+    warp_engine_metrics_t metrics{};
+    metrics.struct_size = sizeof(metrics);
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
+    EXPECT_EQ(metrics.staging_leases_live, 0ULL);
+}
+
 } // namespace
 } // namespace warp::core

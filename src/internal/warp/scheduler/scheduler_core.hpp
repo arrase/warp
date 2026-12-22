@@ -25,6 +25,7 @@ enum class StepKind : uint8_t {
     Idle = 0U,
     PrefillChunk = 1U,
     DecodeBatch = 2U,
+    CapacityReject = 3U,
 };
 
 struct PrefillPlan {
@@ -58,10 +59,17 @@ struct DecodePlan {
     int max_kv_len = 0;
 };
 
+struct CapacityRejectPlan {
+    size_t slot_idx = 0U;
+    uint64_t request_id = 0ULL;
+    warp_status_t status = WARP_REFUSED_CAPACITY;
+};
+
 struct StepPlan {
     StepKind kind = StepKind::Idle;
     PrefillPlan prefill{};
     DecodePlan decode{};
+    CapacityRejectPlan reject{};
 };
 
 enum class SlotPhase : uint8_t {
@@ -73,7 +81,9 @@ enum class SlotPhase : uint8_t {
 struct RequestSlot {
     SlotPhase phase = SlotPhase::Free;
     uint64_t request_id = 0ULL;
+    uint64_t admission_seq = 0ULL;
     std::vector<int32_t> prompt_tokens;
+    std::span<const int32_t> prompt_tokens_view;
     int32_t max_new_tokens = 0;
     sampling::SamplingParams sampling{};
     sampling::ReasoningConfig reasoning{};
@@ -90,6 +100,11 @@ struct RequestSlot {
     bool finished = false;
     bool cancelled = false;
     SequenceKvState kv_state{};
+
+    [[nodiscard]] std::span<const int32_t> prompt_span() const noexcept {
+        return !prompt_tokens_view.empty() ? prompt_tokens_view
+                                           : std::span<const int32_t>(prompt_tokens);
+    }
 };
 
 struct MicroBatchRange {
@@ -162,8 +177,23 @@ class SchedulerCore {
     [[nodiscard]] EngineMetrics metrics() const noexcept;
 
   private:
+    struct DeferredSlot {
+        uint64_t admission_seq = 0ULL;
+        GenerationRequest req{};
+    };
+
     void admit_waiting();
     void release_slot(size_t slot_idx);
+    void rollback_prefix_cache_stats(const RequestSlot& slot) noexcept;
+    void defer_slot(size_t slot_idx, std::vector<DeferredSlot>& deferred);
+    [[nodiscard]] bool defer_unstarted_prefills(size_t exclude_idx, uint64_t min_admission_seq,
+                                                std::vector<DeferredSlot>& deferred);
+    void restore_deferred_to_waiting(std::vector<DeferredSlot>& deferred);
+    [[nodiscard]] warp_status_t reject_slot_capacity(size_t slot_idx, StepPlan& out_plan);
+    [[nodiscard]] std::optional<warp_status_t>
+    try_plan_prefill_slot(size_t slot_idx, std::vector<DeferredSlot>& deferred, StepPlan& out_plan);
+    [[nodiscard]] warp_status_t plan_next_step_impl(StepPlan& out_plan,
+                                                    std::vector<DeferredSlot>& deferred);
     [[nodiscard]] bool has_request_id(uint64_t request_id) const noexcept;
     [[nodiscard]] bool can_use_graph_for_bucket(int bucket_rows) const noexcept;
 
@@ -174,6 +204,8 @@ class SchedulerCore {
     std::vector<RequestSlot> slots_;
     std::deque<GenerationRequest> waiting_;
     std::unordered_set<int> captured_buckets_;
+    uint64_t next_admission_seq_ = 0ULL;
+    bool kv_admission_blocked_ = false;
 
     uint64_t decode_steps_ = 0ULL;
     uint64_t graph_launches_ = 0ULL;

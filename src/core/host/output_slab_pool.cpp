@@ -84,7 +84,7 @@ size_t OutputSlabPool::reclaim_returned() noexcept {
     size_t reclaimed = 0U;
     while (true) {
         ReturnCell& cell = return_ring_[static_cast<size_t>(tail & return_mask_)];
-        if (cell.seq.load(std::memory_order_acquire) != tail + 1ULL) {
+        if (cell.seq.load(std::memory_order_seq_cst) != tail + 1ULL) {
             break;
         }
         const uint32_t packed = cell.packed;
@@ -174,7 +174,7 @@ warp_status_t OutputSlabPool::release(uint64_t handle) noexcept {
         _mm_pause();
     }
     cell.packed = (static_cast<uint32_t>(decoded.class_id) << kHandleSlotBits) | decoded.slot_index;
-    cell.seq.store(pos + 1ULL, std::memory_order_release);
+    cell.seq.store(pos + 1ULL, std::memory_order_seq_cst);
 
     return_prod_.released_total.fetch_add(1ULL, std::memory_order_release);
     return WARP_OK;

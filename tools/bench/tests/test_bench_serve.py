@@ -1,0 +1,1303 @@
+"""Tests for nvml_helper, sse_client, and bench_serve."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import ctypes
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from warp_bench import bench_serve, sse_client
+from warp_bench.bench_diff import compare_runs, is_schema_v1
+from warp_bench.bench_serve import (
+    ServeBenchConfig,
+    calibrate_cold_word_budget,
+    collect_batch_decode_itl_ms,
+    compute_batch_decode_tok_s,
+    compute_stats,
+    default_cold_word_budget,
+    format_bench_result_json,
+    make_cold_prompt,
+    parse_l3_case_filter,
+    parse_prometheus_metrics,
+    read_proc_vm_hwm_mib,
+    render_l3_vs_l2_overhead,
+    run_l3_bench_async,
+    terminate_process,
+    wait_for_health,
+)
+from warp_bench.nvml_helper import (
+    _NVML_VALUE_NOT_AVAILABLE_U64,
+    THROTTLE_MASK,
+    NvmlMonitor,
+    NvmlSnapshot,
+    VramPeakPoller,
+    _NvmlMemoryV2,
+    collect_process_tree_pids,
+    is_throttled,
+    sum_process_tree_vram_mib,
+    wait_for_clean_vram,
+)
+from warp_bench.sse_client import HttpStatusError, KeepAliveHttpClient, StreamMetrics, parse_sse_frames
+
+BENCH_DIFF_SCRIPT = Path(__file__).resolve().parents[1] / "src" / "warp_bench" / "bench_diff.py"
+
+
+class _FakeNvmlBackend:
+    def __init__(self, snapshots: list[NvmlSnapshot]) -> None:
+        self._snapshots = list(snapshots)
+        self._idx = 0
+        self.closed = False
+        self.pids_seen: list[int | None] = []
+
+    def read_snapshot(self, pid: int | None = None) -> NvmlSnapshot:
+        self.pids_seen.append(pid)
+        snap = self._snapshots[min(self._idx, len(self._snapshots) - 1)]
+        self._idx += 1
+        return snap
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@dataclass
+class _MockSseServer:
+    chunked: bool = True
+    required_api_key: str | None = None
+    delay_per_token_s: float = 0.002
+    initial_empty_role: bool = True
+    emit_reasoning: bool = False
+    emit_tool_calls: bool = False
+    split_chunk_mid_line: bool = False
+    pinned_ram_bytes: int = 1984 * 1024 * 1024
+    vram_weights_bytes: int = 7_169_384_293
+    expose_decode_steps: bool = False
+    decode_steps_per_request: int = 0
+    decode_steps_total: int = 0
+    template_overhead_tokens: int | None = None
+    requests_received: list[dict[str, Any]] = field(default_factory=list)
+    auth_headers_seen: list[str | None] = field(default_factory=list)
+    _server: asyncio.AbstractServer | None = None
+    port: int = 0
+
+    async def start(self) -> str:
+        self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
+        sock = self._server.sockets[0]
+        self.port = int(sock.getsockname()[1])
+        return f"http://127.0.0.1:{self.port}"
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
+    async def _write_response(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        content_type: str,
+        body: bytes,
+    ) -> None:
+        reason = "OK" if status == 200 else "Unauthorized"
+        head = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: {content_type}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+        writer.write(head + body)
+        await writer.drain()
+
+    async def _write_chunk(self, writer: asyncio.StreamWriter, data: bytes) -> None:
+        writer.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+        await writer.drain()
+
+    def _build_sse_events(self, payload: dict[str, Any]) -> list[bytes]:
+        max_tokens = int(payload.get("max_tokens", 4))
+        has_tools = bool(payload.get("tools")) or self.emit_tool_calls
+        events: list[bytes] = []
+        if self.initial_empty_role:
+            events.append(b'data: {"id":"req-1","choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n')
+
+        emitted = 0
+        if self.emit_reasoning:
+            events.append(b'data: {"id":"req-1","choices":[{"index":0,"delta":{"reasoning":"think "}}]}\n\n')
+            events.append(b'data: {"id":"req-1","choices":[{"index":0,"delta":{"reasoning_content":"step"}}]}\n\n')
+            emitted += 2
+
+        if has_tools:
+            events.append(
+                b'data: {"id":"req-1","choices":[{"index":0,"delta":{"tool_calls":'
+                b'[{"index":0,"id":"call_0","type":"function","function":{"name":"search_flights","arguments":""}}]}}]}\n\n'
+            )
+            emitted += 1
+            for idx in range(max(1, max_tokens - emitted)):
+                frag = json.dumps({"idx": idx}) if idx == 0 else f"_{idx}"
+                frame = {
+                    "id": "req-1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{"index": 0, "function": {"arguments": frag}}],
+                            },
+                        }
+                    ],
+                }
+                events.append(f"data: {json.dumps(frame, separators=(',', ':'))}\n\n".encode())
+                emitted += 1
+            finish_reason = "tool_calls"
+        else:
+            count = max(1, max_tokens - emitted)
+            for idx in range(count):
+                frame = {
+                    "id": "req-1",
+                    "choices": [{"index": 0, "delta": {"content": f"t{idx} "}}],
+                }
+                events.append(f"data: {json.dumps(frame, separators=(',', ':'))}\n\n".encode())
+                emitted += 1
+            finish_reason = "stop" if max_tokens == 1 else "length"
+
+        finish_frame = {"id": "req-1", "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}
+        events.append(f"data: {json.dumps(finish_frame, separators=(',', ':'))}\n\n".encode())
+        if self.template_overhead_tokens is not None:
+            messages = payload.get("messages", [])
+            content = str(messages[0].get("content", "")) if messages else ""
+            prompt_tokens = len(content.split()) + self.template_overhead_tokens
+        else:
+            prompt_tokens = 512 if max_tokens == 1 else 128
+        usage_frame = {
+            "id": "req-1",
+            "choices": [],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": emitted,
+                "total_tokens": prompt_tokens + emitted,
+                "prompt_tokens_details": {"cached_tokens": 16},
+                "completion_tokens_details": {"reasoning_tokens": 2 if self.emit_reasoning else 0},
+            },
+        }
+        events.append(f"data: {json.dumps(usage_frame, separators=(',', ':'))}\n\n".encode())
+        events.append(b"data: [DONE]\n\n")
+        return events
+
+    async def _send_sse_response(self, writer: asyncio.StreamWriter, payload: dict[str, Any]) -> None:
+        events = self._build_sse_events(payload)
+        if not self.chunked:
+            await self._write_response(writer, 200, "text/event-stream", b"".join(events))
+            return
+        head = (
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+        writer.write(head)
+        await writer.drain()
+        for event in events:
+            if self.delay_per_token_s > 0:
+                await asyncio.sleep(self.delay_per_token_s)
+            if self.split_chunk_mid_line and len(event) > 12:
+                await self._write_chunk(writer, event[:12])
+                await self._write_chunk(writer, event[12:])
+            else:
+                await self._write_chunk(writer, event)
+        writer.write(b"0\r\n\r\n")
+        await writer.drain()
+
+    async def _dispatch_request(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes,
+    ) -> None:
+        self.auth_headers_seen.append(headers.get("authorization"))
+        if self.required_api_key and path.startswith("/v1/"):
+            expected = f"Bearer {self.required_api_key}"
+            if headers.get("authorization") != expected:
+                await self._write_response(writer, 401, "application/json", b'{"error":{"message":"unauth"}}')
+                return
+
+        if method == "GET" and path == "/health":
+            await self._write_response(writer, 200, "application/json", b'{"status":"ok","loaded":true}')
+        elif method == "GET" and path == "/v1/models":
+            body_bytes = b'{"object":"list","data":[{"id":"gemma4:12b-it-qat"}]}'
+            await self._write_response(writer, 200, "application/json", body_bytes)
+        elif method == "GET" and path == "/metrics":
+            prom_lines = [
+                "# TYPE warp_pinned_ram_peak_bytes gauge",
+                f"warp_pinned_ram_peak_bytes {self.pinned_ram_bytes}",
+                f'warp_vram_weights_bytes{{model="gemma4:12b-it-qat"}} {self.vram_weights_bytes}',
+            ]
+            if self.expose_decode_steps:
+                prom_lines.append(f'warp_engine_decode_steps{{model="gemma4:12b-it-qat"}} {self.decode_steps_total}')
+            prom = ("\n".join(prom_lines) + "\n").encode()
+            await self._write_response(writer, 200, "text/plain; version=0.0.4", prom)
+        elif method == "POST" and path == "/v1/chat/completions":
+            payload = json.loads(body.decode("utf-8"))
+            self.requests_received.append(payload)
+            if self.expose_decode_steps and self.decode_steps_per_request > 0:
+                self.decode_steps_total += self.decode_steps_per_request
+            await self._send_sse_response(writer, payload)
+        else:
+            await self._write_response(writer, 404, "application/json", b'{"error":"not found"}')
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            while True:
+                req_line = await reader.readline()
+                if not req_line:
+                    break
+                method, path, _ = req_line.decode("latin-1").strip().split(" ", 2)
+                headers: dict[str, str] = {}
+                while True:
+                    h_line = await reader.readline()
+                    if not h_line or h_line in (b"\r\n", b"\n"):
+                        break
+                    k, v = h_line.decode("latin-1").split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+                content_len = int(headers.get("content-length", "0"))
+                body = await reader.readexactly(content_len) if content_len > 0 else b""
+                await self._dispatch_request(writer, method, path, headers, body)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+def test_nvml_process_tree_vram_and_rss_ignore_unrelated_desktop_procs(tmp_path: Path) -> None:
+    proc_root = tmp_path / "proc"
+    # Synthetic /proc:
+    # - 100: Python launcher (pgrp leader 100, ppid 1, no CUDA)
+    # - 101: C++ engine child (comm with spaces & parens, ppid 100, pgrp 100, 8192 MiB VRAM)
+    # - 102: Grandchild CUDA worker (ppid 101, pgrp 100, 512 MiB VRAM)
+    # - 103: Detached pgrp member reparented to init (ppid 1, pgrp 100, 256 MiB VRAM)
+    # - 999: Unrelated Wayland/Chrome desktop GPU client (ppid 1, pgrp 999, 1024 MiB VRAM)
+    entries = {
+        100: ("python3", 1, 100, 102400),
+        101: ("basalt (engine worker)", 100, 100, 204800),
+        102: ("cuda-worker", 101, 100, 51200),
+        103: ("pgrp-helper", 1, 100, 10240),
+        999: ("kwin_wayland", 1, 999, 999999),
+    }
+    for pid, (comm, ppid, pgid, vm_hwm_kib) in entries.items():
+        pdir = proc_root / str(pid)
+        pdir.mkdir(parents=True)
+        (pdir / "stat").write_text(f"{pid} ({comm}) S {ppid} {pgid} {pgid} 0 -1\n", encoding="utf-8")
+        (pdir / "status").write_text(f"Name:\t{comm}\nVmHWM:\t{vm_hwm_kib} kB\n", encoding="utf-8")
+    (proc_root / "self").mkdir()
+
+    tree = collect_process_tree_pids(100, proc_root=proc_root)
+    assert tree == {100, 101, 102, 103}
+
+    mib = 1024 * 1024
+    compute_procs = [
+        (101, 8192 * mib),
+        (102, 512 * mib),
+        (103, 256 * mib),
+        (999, 1024 * mib),
+    ]
+    assert sum_process_tree_vram_mib(100, compute_procs, proc_root=proc_root) == pytest.approx(8960.0)
+    # Single-process launcher/engine (no CUDA children, only desktop GPU proc) returns None -> fallback path.
+    assert sum_process_tree_vram_mib(100, [(999, 1024 * mib)], proc_root=proc_root) is None
+    # NVML_VALUE_NOT_AVAILABLE entries are ignored without corrupting the sum.
+    assert sum_process_tree_vram_mib(
+        100,
+        [(101, _NVML_VALUE_NOT_AVAILABLE_U64), (102, 512 * mib)],
+        proc_root=proc_root,
+    ) == pytest.approx(512.0)
+    assert sum_process_tree_vram_mib(0, compute_procs, proc_root=proc_root) is None
+    # Process-tree peak RSS sums launcher + children + pgrp without desktop process.
+    assert read_proc_vm_hwm_mib(100, proc_root=proc_root) == pytest.approx((102400 + 204800 + 51200 + 10240) / 1024.0)
+
+
+def test_nvml_throttle_mask_and_vram_peak_poller() -> None:
+    assert THROTTLE_MASK == 0xE8
+    assert ctypes.sizeof(_NvmlMemoryV2) == 40
+
+    # Explicitly non-throttling reasons must return False.
+    for non_throttle in (0x00, 0x01, 0x02, 0x04, 0x10, 0x100, 0x01 | 0x04 | 0x100):
+        assert is_throttled(non_throttle) is False
+        assert NvmlMonitor.is_throttled(non_throttle) is False
+
+    # Any bit in 0xE8 must return True.
+    for throttle_bit in (0x08, 0x20, 0x40, 0x80, 0x04 | 0x40):
+        assert is_throttled(throttle_bit) is True
+        assert NvmlMonitor.is_throttled(throttle_bit) is True
+
+    backend = _FakeNvmlBackend(
+        [
+            NvmlSnapshot(2700, 13801, 60.0, 52, 0x04, 7100.0, 8000.0, 16000.0),
+            NvmlSnapshot(2760, 13801, 135.0, 61, 0x40, 7450.0, 7650.0, 16000.0),
+            NvmlSnapshot(2745, 13801, 128.0, 62, 0x00, 7320.0, 7780.0, 16000.0),
+        ]
+    )
+    with NvmlMonitor(backend) as monitor:
+        with VramPeakPoller(monitor, interval_s=0.01, pid=4242) as poller:
+            time.sleep(0.035)
+            summary = poller.stop()
+        assert summary.vram_peak_mib == 7450.0
+        assert summary.clocks_event_reasons == (0x04 | 0x40)
+        assert is_throttled(summary.clocks_event_reasons) is True
+        telem = summary.telemetry.to_dict()
+        assert telem["sm_clock_mhz_before"] == 2700
+        assert telem["sm_clock_mhz_after"] == 2745
+        assert telem["temp_c_before"] == 52
+        assert telem["temp_c_after"] == 62
+        assert telem["clocks_event_reasons"] == (0x04 | 0x40)
+        assert all(p == 4242 for p in backend.pids_seen)
+    assert backend.closed is True
+
+    settle_backend = _FakeNvmlBackend(
+        [
+            NvmlSnapshot(0, 0, 0.0, 40, 0, 1200.0),
+            NvmlSnapshot(0, 0, 0.0, 40, 0, 350.0),
+        ]
+    )
+    settle_mon = NvmlMonitor(settle_backend)
+    snap = wait_for_clean_vram(settle_mon, max_used_mib=400.0, timeout_s=1.0, poll_interval_s=0.01)
+    assert snap.vram_used_mib == 350.0
+
+    stuck_mon = NvmlMonitor(_FakeNvmlBackend([NvmlSnapshot(0, 0, 0.0, 40, 0, 900.0)]))
+    with pytest.raises(RuntimeError, match="did not settle"):
+        wait_for_clean_vram(stuck_mon, max_used_mib=400.0, timeout_s=0.03, poll_interval_s=0.01)
+
+
+def test_parse_sse_frames_skips_non_tokens_and_counts_all_delta_types() -> None:
+    t0 = 1_000_000_000
+    raw_frames = [
+        (t0 + 1_000_000, b'{"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}'),
+        (t0 + 10_000_000, b'{"choices":[{"index":0,"delta":{"reasoning":"plan"}}]}'),
+        (t0 + 20_000_000, b'{"choices":[{"index":0,"delta":{"reasoning_content":"!"}}]}'),
+        (t0 + 30_000_000, b'{"choices":[{"index":0,"delta":{"content":"Hi"}}]}'),
+        (
+            t0 + 40_000_000,
+            b'{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":""}}]}}]}',
+        ),
+        (
+            t0 + 50_000_000,
+            b'{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}',
+        ),
+        (t0 + 55_000_000, b'{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}'),
+        (
+            t0 + 56_000_000,
+            (
+                b'{"choices":[],"usage":{"prompt_tokens":32,"completion_tokens":5,'
+                b'"prompt_tokens_details":{"cached_tokens":8},"completion_tokens_details":{"reasoning_tokens":2}}}'
+            ),
+        ),
+        (t0 + 57_000_000, b"[DONE]"),
+    ]
+    metrics = parse_sse_frames(raw_frames, t_start_ns=t0, t_end_ns=t0 + 58_000_000, status_code=200)
+    assert metrics.ttft_ms == pytest.approx(10.0)
+    assert metrics.e2e_ms == pytest.approx(58.0)
+    assert metrics.emitted_deltas == 5
+    assert metrics.itl_ms_list == pytest.approx([10.0, 10.0, 10.0, 10.0])
+    assert metrics.prompt_tokens == 32
+    assert metrics.completion_tokens == 5
+    assert metrics.cached_tokens == 8
+    assert metrics.reasoning_tokens == 2
+    assert metrics.finish_reason == "tool_calls"
+    assert metrics.content_text == "Hi"
+    assert metrics.tool_calls_count == 1
+    assert metrics.status_code == 200
+
+
+def _install_deferred_json_spy(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Track json.loads calls that happen while SSE stream readers are active."""
+    state = {"active": False}
+    counts = [0]
+    orig_loads = json.loads
+    orig_read_chunked = sse_client._read_sse_chunked
+    orig_read_cl = sse_client._read_sse_content_length
+
+    def spy_loads(data: Any, *args: Any, **kwargs: Any) -> Any:
+        if state["active"]:
+            counts[0] += 1
+        return orig_loads(data, *args, **kwargs)
+
+    async def wrapped_chunked(reader: asyncio.StreamReader) -> list[tuple[int, bytes]]:
+        state["active"] = True
+        try:
+            return await orig_read_chunked(reader)
+        finally:
+            state["active"] = False
+
+    async def wrapped_cl(reader: asyncio.StreamReader, length: int) -> list[tuple[int, bytes]]:
+        state["active"] = True
+        try:
+            return await orig_read_cl(reader, length)
+        finally:
+            state["active"] = False
+
+    monkeypatch.setattr(sse_client, "_read_sse_chunked", wrapped_chunked)
+    monkeypatch.setattr(sse_client, "_read_sse_content_length", wrapped_cl)
+    monkeypatch.setattr(json, "loads", spy_loads)
+    return counts
+
+
+@pytest.mark.parametrize(("chunked", "split_mid"), [(True, False), (True, True), (False, False)])
+def test_sse_client_tcp_nodelay_keepalive_auth_and_deferred_json_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+    chunked: bool,
+    split_mid: bool,
+) -> None:
+    loads_during_stream = _install_deferred_json_spy(monkeypatch)
+
+    async def scenario() -> None:
+        server = _MockSseServer(
+            chunked=chunked,
+            split_chunk_mid_line=split_mid,
+            required_api_key="secret-token",
+            delay_per_token_s=0.002 if chunked else 0.0,
+            emit_reasoning=True,
+        )
+        url = await server.start()
+        try:
+            async with KeepAliveHttpClient(url, api_key="secret-token") as client:
+                await client.prewarm(1)
+                sock = client._idle[0].writer.get_extra_info("socket")
+                assert int(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)) == 1
+
+                m1 = await client.stream_chat_completion(
+                    {"model": "gemma4:12b-it-qat", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5}
+                )
+                m2 = await client.stream_chat_completion(
+                    {"model": "gemma4:12b-it-qat", "messages": [{"role": "user", "content": "hi2"}], "max_tokens": 5}
+                )
+                assert client.opened_connections == 1
+                assert m1.emitted_deltas == 5
+                assert m2.emitted_deltas == 5
+                assert m1.reasoning_tokens == 2
+                assert m1.cached_tokens == 16
+                assert len(m1.itl_ms_list) == 4
+                assert m1.content_text == "t0 t1 t2 "
+
+            async with KeepAliveHttpClient(url, api_key="wrong") as bad_client:
+                with pytest.raises(HttpStatusError) as exc_info:
+                    await bad_client.stream_chat_completion({"model": "gemma4:12b-it-qat", "messages": []})
+                assert exc_info.value.status_code == 401
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
+    assert loads_during_stream == [0]
+
+
+def _make_sample_l2_baseline() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "git_sha": "deadbeef",
+        "build_type": "Release",
+        "cuda_version": "13.1",
+        "driver_version": "595.112.07",
+        "gpu_name": "NVIDIA GeForce RTX 5060 Ti",
+        "gpu_slug": "rtx5060ti_16g",
+        "sm_count": 36,
+        "vram_usable_mib": 14546.25,
+        "cpu_model": "Test CPU",
+        "cpu_isa": "AVX2+VNNI",
+        "prober_roofline": {
+            "gddr7_bw_gbs": 420.10,
+            "ddr_bw_gbs": 44.4,
+            "pcie_h2d_gbs": 12.9,
+            "pcie_d2h_gbs": 14.2,
+            "bf16_tflops": 51.8,
+            "fp8_tflops": 206.8,
+            "int8_tops": 206.8,
+            "nvfp4_tflops": 413.6,
+            "sm_clock_mhz": 2820,
+            "l2_cache_bytes": 33554432,
+            "cpu_llc_bytes": 20971520,
+            "probe_duration_ms": 38.2,
+        },
+        "throttled": False,
+        "clocks_event_reasons": 0,
+        "model_id": "gemma4:12b-it-qat",
+        "model_sha256": "0" * 64,
+        "cases": [
+            {
+                "id": "l2_pp512_ttft_ms",
+                "level": "L2",
+                "suite": "engine",
+                "metric": "ttft",
+                "unit": "ms",
+                "direction": "lower_is_better",
+                "p50": 50.0,
+                "p95": 52.0,
+                "p99": 53.0,
+                "min": 49.0,
+                "iqr": 0.5,
+                "vram_peak_mib": 7396.0,
+                "pinned_ram_peak_mib": 1984.0,
+                "rss_peak_mib": 2921.0,
+                "sla_limit": None,
+                "mbu_pct": None,
+                "mfu_pct": None,
+                "ddr_bw_pct": None,
+                "telemetry": None,
+            },
+            {
+                "id": "l2_tg128_b1_tok_s",
+                "level": "L2",
+                "suite": "engine",
+                "metric": "decode_throughput",
+                "unit": "tok/s",
+                "direction": "higher_is_better",
+                "p50": 50.0,
+                "p95": 50.5,
+                "p99": 50.6,
+                "min": 49.5,
+                "iqr": 0.3,
+                "vram_peak_mib": 7314.0,
+                "pinned_ram_peak_mib": 1984.0,
+                "rss_peak_mib": 2921.0,
+                "sla_limit": None,
+                "mbu_pct": 85.0,
+                "mfu_pct": None,
+                "ddr_bw_pct": None,
+                "telemetry": None,
+            },
+        ],
+    }
+
+
+def _assert_overhead_gates(l2_doc: dict[str, Any], l3_doc: dict[str, Any]) -> None:
+    good_l3 = copy.deepcopy(l3_doc)
+    for case in good_l3["cases"]:
+        if case["id"] == "l3_pp512_ttft_ms":
+            case["p50"] = 50.8
+        if case["id"] == "l3_tg128_b1_tok_s":
+            case["p50"] = 49.5
+    ok_md, ok_violations = render_l3_vs_l2_overhead(l2_doc, good_l3)
+    assert not ok_violations
+    assert "Overhead Gate: PASS" in ok_md
+
+    bad_l3 = copy.deepcopy(good_l3)
+    for case in bad_l3["cases"]:
+        if case["id"] == "l3_pp512_ttft_ms":
+            case["p50"] = 52.5
+        if case["id"] == "l3_tg128_b1_tok_s":
+            case["p50"] = 48.0
+    bad_md, bad_violations = render_l3_vs_l2_overhead(l2_doc, bad_l3)
+    assert len(bad_violations) == 2
+    assert "Overhead Gate: FAIL" in bad_md
+
+
+def test_bench_serve_emits_valid_v1_json_passing_bench_diff_and_overhead_gate(tmp_path: Path) -> None:
+    l2_doc = _make_sample_l2_baseline()
+    l2_baseline_path = tmp_path / "l2_gemma4_12b.json"
+    l2_baseline_path.write_text(json.dumps(l2_doc), encoding="utf-8")
+
+    async def run_suite() -> dict[str, Any]:
+        server = _MockSseServer(chunked=True, delay_per_token_s=0.001)
+        url = await server.start()
+        fake_nvml = NvmlMonitor(_FakeNvmlBackend([NvmlSnapshot(2775, 13801, 134.5, 59, 0x04, 7350.0, 7200.0, 16000.0)]))
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                server_pid=os.getpid(),
+                warmup=1,
+                passes=2,
+                max_tokens=6,
+                no_probe=True,
+                l2_baseline_path=l2_baseline_path,
+            )
+            doc, _ = await run_l3_bench_async(config, monitor=fake_nvml)
+            return doc
+        finally:
+            await server.stop()
+
+    doc = asyncio.run(run_suite())
+    assert is_schema_v1(doc)
+    assert doc["throttled"] is False
+    assert doc["clocks_event_reasons"] == 0x04
+    assert doc["gpu_slug"] == "rtx5060ti_16g"
+    assert doc["model_id"] == "gemma4:12b-it-qat"
+    assert [c["id"] for c in doc["cases"]] == [
+        "l3_pp512_tok_s",
+        "l3_pp512_ttft_ms",
+        "l3_tg128_b1_tok_s",
+        "l3_tg128_b1_itl_ms",
+        "l3_tg128_b2_tok_s",
+        "l3_tg128_b2_itl_ms",
+        "l3_tg128_b4_tok_s",
+        "l3_tg128_b4_itl_ms",
+        "l3_tg128_b1_llg_json_tok_s",
+        "l3_tg128_b1_llg_json_itl_ms",
+        "l3_tg128_b1_llg_tools_tok_s",
+        "l3_tg128_b1_llg_tools_itl_ms",
+    ]
+    b1_case = next(c for c in doc["cases"] if c["id"] == "l3_tg128_b1_tok_s")
+    assert b1_case["level"] == "L3"
+    assert b1_case["mbu_pct"] is not None
+    assert b1_case["mbu_pct"] > 0.0
+    assert b1_case["pinned_ram_peak_mib"] == pytest.approx(1984.0)
+    assert b1_case["rss_peak_mib"] > 0.0
+    assert b1_case["vram_peak_mib"] == pytest.approx(7350.0)
+    assert b1_case["telemetry"]["sm_clock_mhz_after"] == 2775
+
+    serialized = format_bench_result_json(doc)
+    case_lines = [line for line in serialized.splitlines() if line.startswith('    {"ddr_bw_pct":')]
+    assert len(case_lines) == len(doc["cases"])
+
+    report, violations = compare_runs(doc, copy.deepcopy(doc))
+    assert not violations
+    assert "Result: PASS (12 case(s))" in report
+
+    p1 = tmp_path / "l3_base.json"
+    p2 = tmp_path / "l3_cur.json"
+    p1.write_text(serialized, encoding="utf-8")
+    p2.write_text(serialized, encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(BENCH_DIFF_SCRIPT), "--strict", str(p1), str(p2)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    _assert_overhead_gates(l2_doc, doc)
+
+
+def test_bench_serve_autolaunch_cli_and_sigterm_cleanup(tmp_path: Path) -> None:
+    mock_bin = tmp_path / "mock_warp"
+    mock_bin.write_text(
+        """#!/usr/bin/env python3
+import http.server
+import json
+import signal
+import sys
+
+args = sys.argv[1:]
+port = int(args[args.index("--port") + 1])
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_args):
+        return
+    def do_GET(self):
+        if self.path == "/health":
+            body = b'{"status":"ok","loaded":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/metrics":
+            body = b"warp_pinned_ram_peak_bytes 1048576\\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            body = b'{"object":"list","data":[{"id":"gemma4:12b-it-qat"}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length)
+        events = [
+            b'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\\n\\n',
+            b'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\\n\\n',
+            b'data: {"choices":[],"usage":{"prompt_tokens":512,"completion_tokens":1}}\\n\\n',
+            b'data: [DONE]\\n\\n',
+        ]
+        body = b"".join(events)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
+server.serve_forever()
+""",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        free_port = int(probe_sock.getsockname()[1])
+
+    model_path = tmp_path / "dummy.warp"
+    model_path.write_bytes(b"not-a-real-warp")
+    out_json = tmp_path / "l3_out.json"
+    rc = bench_serve.main(
+        [
+            "--warp-bin",
+            str(mock_bin),
+            "--model-path",
+            str(model_path),
+            "--port",
+            str(free_port),
+            "--model",
+            "gemma4:12b-it-qat",
+            "--cases",
+            "pp512",
+            "--warmup",
+            "0",
+            "--passes",
+            "2",
+            "--no-probe",
+            "--no-nvml",
+            "--output",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    out_doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert [c["id"] for c in out_doc["cases"]] == ["l3_pp512_tok_s", "l3_pp512_ttft_ms"]
+    assert out_doc["cases"][0]["pinned_ram_peak_mib"] == pytest.approx(1.0)
+    assert out_doc["cases"][0]["rss_peak_mib"] > 0.0
+
+
+def test_helper_parsers_and_validation() -> None:
+    assert parse_l3_case_filter(None) == bench_serve.L3_VALID_CASES
+    assert parse_l3_case_filter("tg128_b4,pp512") == ("pp512", "tg128_b4")
+    with pytest.raises(ValueError, match="unsupported --cases"):
+        parse_l3_case_filter("pp999")
+    with pytest.raises(ValueError, match="empty entries"):
+        parse_l3_case_filter("pp512,")
+
+    stats = compute_stats([10.0, 20.0, 30.0, 40.0, 50.0])
+    assert stats.min == 10.0
+    assert stats.p50 == 30.0
+    assert stats.iqr == 20.0
+
+    prom = parse_prometheus_metrics('# HELP x\nwarp_pinned_ram_peak_bytes{m="a"} 2097152\n')
+    assert prom["warp_pinned_ram_peak_bytes"] == 2097152.0
+    assert read_proc_vm_hwm_mib(os.getpid()) > 0.0
+    assert read_proc_vm_hwm_mib(None) == 0.0
+
+
+def test_cold_prompt_budget_and_warmup_self_calibration() -> None:
+    assert default_cold_word_budget(32768) == 32768 - 34
+    assert default_cold_word_budget(512) == 512 - 34
+    assert default_cold_word_budget(16) == 8
+
+    # End-to-end calibration in _run_pp512_case against a server with fixed template overhead.
+    async def run_pp512() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        server = _MockSseServer(chunked=True, delay_per_token_s=0.0, template_overhead_tokens=11)
+        url = await server.start()
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                cases=("pp512",),
+                warmup=1,
+                passes=3,
+                no_probe=True,
+                no_nvml=True,
+            )
+            doc, _ = await run_l3_bench_async(config)
+            return server.requests_received, doc
+        finally:
+            await server.stop()
+
+    reqs, doc = asyncio.run(run_pp512())
+    # Warmup (off-target) + 1 re-check + 3 measured passes = 5 requests.
+    assert len(reqs) == 5
+    # Measured passes (last 3) must hit exact 512 tokens (words + 11 template overhead).
+    for req in reqs[-3:]:
+        prompt_text = str(req["messages"][0]["content"])
+        assert len(prompt_text.split()) + 11 == 512
+    assert len({str(r["messages"][0]["content"]) for r in reqs}) == 5
+    assert [c["id"] for c in doc["cases"]] == ["l3_pp512_tok_s", "l3_pp512_ttft_ms"]
+
+    # Nonlinear shift on re-check adjusts once more cleanly.
+    seen_budgets: list[int] = []
+    call_idx = 0
+
+    async def fake_send(prompt: str) -> StreamMetrics:
+        nonlocal call_idx
+        call_idx += 1
+        words = len(prompt.split())
+        seen_budgets.append(words)
+        # First call off by -14, re-check off by +1 due to subword boundary.
+        extra = 1 if call_idx == 2 else 0
+        prompt_toks = words + 10 + extra
+        return StreamMetrics(
+            ttft_ms=1.0,
+            e2e_ms=1.0,
+            itl_ms_list=[],
+            prompt_tokens=prompt_toks,
+            completion_tokens=1,
+            cached_tokens=0,
+            reasoning_tokens=0,
+            emitted_deltas=1,
+            finish_reason="stop",
+            content_text="x",
+            tool_calls_count=0,
+            status_code=200,
+        )
+
+    nonce = 1
+
+    def next_nonce() -> int:
+        nonlocal nonce
+        val = nonce
+        nonce += 1
+        return val
+
+    calibrated = asyncio.run(calibrate_cold_word_budget(fake_send, target_tokens=512, warmup=1, next_nonce=next_nonce))
+    assert call_idx == 2
+    final_prompt = make_cold_prompt(512, nonce=99, word_budget=calibrated)
+    assert len(final_prompt.split()) + 10 == 511  # Adjusted by -1 after +1 re-check overshoot.
+
+
+def test_batch_decode_tok_s_and_itl_remove_prefill_stagger_bias() -> None:
+    ms = 1_000_000
+
+    # Serialized prefill stagger (Warp-style B=4): first tokens arrive at 10, 20, 30, 40 ms,
+    # then all 4 streams decode in lockstep every 10 ms from 50 ms through 1310 ms (127 steps).
+    serialized_streams: list[StreamMetrics] = []
+    for slot in range(4):
+        first_ns = (slot + 1) * 10 * ms
+        decode_ts = tuple((50 + step * 10) * ms for step in range(127))
+        ts = (first_ns, *decode_ts)
+        itl = [(ts[i] - ts[i - 1]) / 1e6 for i in range(1, len(ts))]
+        serialized_streams.append(
+            StreamMetrics(
+                ttft_ms=first_ns / 1e6,
+                e2e_ms=ts[-1] / 1e6,
+                itl_ms_list=itl,
+                prompt_tokens=128,
+                completion_tokens=128,
+                cached_tokens=0,
+                reasoning_tokens=0,
+                emitted_deltas=128,
+                finish_reason="length",
+                content_text="x",
+                tool_calls_count=0,
+                status_code=200,
+                first_token_ns=ts[0],
+                last_token_ns=ts[-1],
+                token_ts_ns=ts,
+            )
+        )
+
+    # True batched decode: 4 streams * 127 tokens / 1.27 s = 400.0 tok/s (no stagger penalty).
+    assert compute_batch_decode_tok_s(serialized_streams) == pytest.approx(400.0)
+    batch_itl = collect_batch_decode_itl_ms(serialized_streams)
+    assert batch_itl
+    itl_stats = compute_stats(batch_itl)
+    assert itl_stats.p50 == pytest.approx(10.0)
+    assert itl_stats.p95 == pytest.approx(10.0)
+    assert itl_stats.p99 == pytest.approx(10.0)
+
+    # Overlapped decode during prefill stagger (continuous batching): stream 0 already decoded at
+    # 20, 30, 40 ms before stream 3 finishes prefill at 40 ms. Must NOT overcount pre-40ms tokens.
+    overlap_streams: list[StreamMetrics] = []
+    stream_ts_list = [
+        (10 * ms, 20 * ms, 30 * ms, 40 * ms, 50 * ms, 60 * ms, 70 * ms),
+        (20 * ms, 30 * ms, 40 * ms, 50 * ms, 60 * ms, 70 * ms),
+        (30 * ms, 40 * ms, 50 * ms, 60 * ms, 70 * ms),
+        (40 * ms, 50 * ms, 60 * ms, 70 * ms),
+    ]
+    for ts in stream_ts_list:
+        itl = [(ts[i] - ts[i - 1]) / 1e6 for i in range(1, len(ts))]
+        overlap_streams.append(
+            StreamMetrics(
+                ttft_ms=ts[0] / 1e6,
+                e2e_ms=ts[-1] / 1e6,
+                itl_ms_list=itl,
+                prompt_tokens=128,
+                completion_tokens=len(ts),
+                cached_tokens=0,
+                reasoning_tokens=0,
+                emitted_deltas=len(ts),
+                finish_reason="length",
+                content_text="x",
+                tool_calls_count=0,
+                status_code=200,
+                first_token_ns=ts[0],
+                last_token_ns=ts[-1],
+                token_ts_ns=ts,
+            )
+        )
+    # Strictly after t_dec_start=40ms: 3 tokens per stream * 4 = 12 tokens over 30 ms = 400.0 tok/s.
+    assert compute_batch_decode_tok_s(overlap_streams) == pytest.approx(400.0)
+    overlap_itl = collect_batch_decode_itl_ms(overlap_streams)
+    assert all(val == pytest.approx(10.0) for val in overlap_itl)
+
+    # Usage-scaled coalesced SSE deltas: 21 completion tokens across 11 deltas -> scale 20/10 = 2.0.
+    coalesced: list[StreamMetrics] = []
+    for slot in range(2):
+        first_ns = (slot + 1) * 10 * ms
+        ts = (first_ns, *(30 * ms + step * 10 * ms for step in range(10)))
+        coalesced.append(
+            StreamMetrics(
+                ttft_ms=first_ns / 1e6,
+                e2e_ms=ts[-1] / 1e6,
+                itl_ms_list=[10.0] * 10,
+                prompt_tokens=64,
+                completion_tokens=21,
+                cached_tokens=0,
+                reasoning_tokens=0,
+                emitted_deltas=11,
+                finish_reason="length",
+                content_text="x",
+                tool_calls_count=0,
+                status_code=200,
+                first_token_ns=ts[0],
+                last_token_ns=ts[-1],
+                token_ts_ns=ts,
+            )
+        )
+    # t_dec_start=20ms, t_dec_end=120ms (0.1s), 10 post deltas * scale 2.0 * 2 streams = 40 -> 400.0 tok/s.
+    assert compute_batch_decode_tok_s(coalesced) == pytest.approx(400.0)
+
+
+def _read_http_request(reader: asyncio.StreamReader) -> Any:
+    async def _inner() -> bool:
+        req_line = await reader.readline()
+        if not req_line:
+            return False
+        content_len = 0
+        while True:
+            h_line = await reader.readline()
+            if not h_line or h_line in (b"\r\n", b"\n"):
+                break
+            k, v = h_line.decode("latin-1").split(":", 1)
+            if k.strip().lower() == "content-length":
+                content_len = int(v.strip())
+        if content_len > 0:
+            await reader.readexactly(content_len)
+        return True
+
+    return _inner()
+
+
+def test_sse_client_stale_keepalive_single_retry() -> None:
+    async def scenario() -> None:
+        conn_count = 0
+
+        async def handle_stale_keepalive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            nonlocal conn_count
+            conn_count += 1
+            my_conn = conn_count
+            try:
+                if not await _read_http_request(reader):
+                    return
+                body = (
+                    b'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n'
+                    b'data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":1}}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+                head = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    "Connection: keep-alive\r\n\r\n"
+                ).encode("ascii")
+                writer.write(head + body)
+                await writer.drain()
+                if my_conn == 1:
+                    # Drop idle socket as soon as the 2nd request starts arriving without sending headers.
+                    await reader.read(64)
+                    return
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        srv_stale = await asyncio.start_server(handle_stale_keepalive, "127.0.0.1", 0)
+        port_stale = int(srv_stale.sockets[0].getsockname()[1])
+        try:
+            async with KeepAliveHttpClient(f"http://127.0.0.1:{port_stale}", timeout_s=5.0) as client:
+                m1 = await client.stream_chat_completion({"model": "m", "messages": []})
+                assert m1.content_text == "ok"
+                assert client.opened_connections == 1
+                m2 = await client.stream_chat_completion({"model": "m", "messages": []})
+                assert m2.content_text == "ok"
+                assert client.opened_connections == 2
+                assert m2.ttft_ms < 500.0
+                assert len(m2.token_ts_ns) == 1
+        finally:
+            srv_stale.close()
+            await srv_stale.wait_closed()
+
+    asyncio.run(scenario())
+
+
+def test_sse_client_content_length_without_trailing_newline() -> None:
+    async def scenario() -> None:
+        async def handle_no_trailing_nl(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                for idx in range(2):
+                    if not await _read_http_request(reader):
+                        return
+                    body = f'data: {{"choices":[{{"index":0,"delta":{{"content":"msg{idx}"}}}}]}}'.encode()
+                    head = (
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/event-stream\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        "Connection: keep-alive\r\n\r\n"
+                    ).encode("ascii")
+                    writer.write(head + body)
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        srv_cl = await asyncio.start_server(handle_no_trailing_nl, "127.0.0.1", 0)
+        port_cl = int(srv_cl.sockets[0].getsockname()[1])
+        try:
+            async with KeepAliveHttpClient(f"http://127.0.0.1:{port_cl}", timeout_s=2.0) as client:
+                r1 = await client.stream_chat_completion({"model": "m", "messages": []})
+                r2 = await client.stream_chat_completion({"model": "m", "messages": []})
+                assert r1.content_text == "msg0"
+                assert r2.content_text == "msg1"
+                assert client.opened_connections == 1
+        finally:
+            srv_cl.close()
+            await srv_cl.wait_closed()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "raw_response",
+    [
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n",
+    ],
+)
+def test_sse_client_rejects_truncated_and_malformed_chunked_framing(raw_response: bytes) -> None:
+    async def scenario() -> None:
+        async def handle_bad_chunked(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await _read_http_request(reader)
+                writer.write(raw_response)
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        srv_bad = await asyncio.start_server(handle_bad_chunked, "127.0.0.1", 0)
+        port_bad = int(srv_bad.sockets[0].getsockname()[1])
+        try:
+            async with KeepAliveHttpClient(f"http://127.0.0.1:{port_bad}", timeout_s=2.0) as client:
+                with pytest.raises(ConnectionError):
+                    await client.request("GET", "/bad")
+                with pytest.raises(ConnectionError):
+                    await client.stream_chat_completion({"model": "m", "messages": []})
+        finally:
+            srv_bad.close()
+            await srv_bad.wait_closed()
+
+    asyncio.run(scenario())
+
+
+def test_subprocess_large_stderr_no_deadlock_and_process_group_cleanup(tmp_path: Path) -> None:
+    child_pid_file = tmp_path / "child.pid"
+    mock_bin = tmp_path / "noisy_warp"
+    mock_bin.write_text(
+        f"""#!/usr/bin/env python3
+import http.server
+import signal
+import subprocess
+import sys
+
+args = sys.argv[1:]
+port = int(args[args.index("--port") + 1])
+
+# Write > 128 KiB to stderr (far exceeding Linux 64 KiB pipe buffer).
+sys.stderr.write("X" * (200 * 1024) + "\\n")
+sys.stderr.flush()
+
+# Spawn a background child in the same process group to verify process-group cleanup.
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+with open({str(child_pid_file)!r}, "w", encoding="utf-8") as fh:
+    fh.write(str(child.pid))
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_args):
+        return
+    def do_GET(self):
+        body = b'{{"status":"ok","loaded":true}}' if self.path == "/health" else b"warp_pinned_ram_peak_bytes 0\\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length)
+        body = (
+            b'data: {{"choices":[{{"index":0,"delta":{{"content":"ok"}}}}]}}\\n\\n'
+            b'data: {{"choices":[],"usage":{{"prompt_tokens":512,"completion_tokens":1}}}}\\n\\n'
+            b'data: [DONE]\\n\\n'
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
+server.serve_forever()
+""",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        free_port = int(probe_sock.getsockname()[1])
+
+    model_path = tmp_path / "dummy.warp"
+    model_path.write_bytes(b"not-a-real-warp")
+    doc, _ = asyncio.run(
+        run_l3_bench_async(
+            ServeBenchConfig(
+                warp_bin=mock_bin,
+                model_path=model_path,
+                port=free_port,
+                model_id="gemma4:12b-it-qat",
+                cases=("pp512",),
+                warmup=0,
+                passes=1,
+                no_probe=True,
+                no_nvml=True,
+            )
+        )
+    )
+    assert len(doc["cases"]) == 2
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+    # Premature crash surfaces tail of TemporaryFile stderr in RuntimeError.
+    crash_bin = tmp_path / "crash_warp"
+    crash_bin.write_text(
+        """#!/usr/bin/env python3
+import sys
+sys.stderr.write("noise\\n" * 20000)
+sys.stderr.write("FATAL: synthetic crash sentinel\\n")
+sys.stderr.flush()
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    crash_bin.chmod(crash_bin.stat().st_mode | stat.S_IXUSR)
+    with pytest.raises(RuntimeError, match="FATAL: synthetic crash sentinel"):
+        asyncio.run(
+            run_l3_bench_async(
+                ServeBenchConfig(
+                    warp_bin=crash_bin,
+                    model_path=model_path,
+                    port=free_port,
+                    model_id="gemma4:12b-it-qat",
+                    cases=("pp512",),
+                    startup_timeout_s=5.0,
+                    no_probe=True,
+                    no_nvml=True,
+                )
+            )
+        )
+
+    # Stubborn process ignoring SIGTERM is cleaned up via SIGKILL process-group fallback.
+    stubborn = subprocess.Popen(
+        [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    terminate_process(stubborn, timeout_s=0.15)
+    assert stubborn.poll() is not None
+    with pytest.raises(ProcessLookupError):
+        os.killpg(stubborn.pid, 0)
+
+
+def test_llg_mbu_uses_decode_steps_metric_or_none_when_absent(tmp_path: Path) -> None:
+    l2_doc = _make_sample_l2_baseline()
+    l2_baseline_path = tmp_path / "l2.json"
+    l2_baseline_path.write_text(json.dumps(l2_doc), encoding="utf-8")
+
+    # 1. With decode_steps exposed: 20 emitted tokens over ~180 ms (~105 tok/s -> would be >180% MBU
+    # if naively computed from tok/s), but only 6 GPU decode_steps -> true MBU ~55% (<100%).
+    async def run_with_steps() -> dict[str, Any]:
+        server = _MockSseServer(
+            chunked=True,
+            delay_per_token_s=0.008,
+            expose_decode_steps=True,
+            decode_steps_per_request=6,
+        )
+        url = await server.start()
+        try:
+            doc, _ = await run_l3_bench_async(
+                ServeBenchConfig(
+                    url=url,
+                    cases=("tg128_b1_llg_json",),
+                    warmup=0,
+                    passes=2,
+                    max_tokens=20,
+                    no_probe=True,
+                    no_nvml=True,
+                    l2_baseline_path=l2_baseline_path,
+                )
+            )
+            return doc
+        finally:
+            await server.stop()
+
+    doc_with = asyncio.run(run_with_steps())
+    llg_case = next(c for c in doc_with["cases"] if c["id"] == "l3_tg128_b1_llg_json_tok_s")
+    assert llg_case["mbu_pct"] is not None
+    assert 0.0 < llg_case["mbu_pct"] < 100.0
+
+    # 2. Without decode_steps in /metrics: mbu_pct must be None (never inflated from tok/s).
+    async def run_without_steps() -> dict[str, Any]:
+        server = _MockSseServer(chunked=True, delay_per_token_s=0.002, expose_decode_steps=False)
+        url = await server.start()
+        try:
+            doc, _ = await run_l3_bench_async(
+                ServeBenchConfig(
+                    url=url,
+                    cases=("tg128_b1_llg_json", "tg128_b1_llg_tools"),
+                    warmup=0,
+                    passes=1,
+                    max_tokens=8,
+                    no_probe=True,
+                    no_nvml=True,
+                    l2_baseline_path=l2_baseline_path,
+                )
+            )
+            return doc
+        finally:
+            await server.stop()
+
+    doc_without = asyncio.run(run_without_steps())
+    for cid in ("l3_tg128_b1_llg_json_tok_s", "l3_tg128_b1_llg_tools_tok_s"):
+        case = next(c for c in doc_without["cases"] if c["id"] == cid)
+        assert case["mbu_pct"] is None
+
+    # Verify premature exit path without stderr_file.
+    proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(3)"], stdout=subprocess.DEVNULL)
+    proc.wait(timeout=5.0)
+    with pytest.raises(RuntimeError, match="code 3"):
+        asyncio.run(wait_for_health("http://127.0.0.1:9", proc=proc, timeout_s=1.0))

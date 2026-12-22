@@ -103,7 +103,7 @@ jobs:
             coverage-golden.xml
 
   cpp:
-    name: C++20 / CUDA 13.1 Build, CPU Tests, ASan/UBSan & clang-tidy
+    name: C++20 / CUDA 13.1 Build, CPU Tests, ASan/TSan, clang-tidy & Rust Host
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -126,9 +126,9 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: ${{ runner.os }}-cargo-llg-${{ hashFiles('cmake/Llguidance.cmake') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'cmake/Llguidance.cmake') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-llg-
+            ${{ runner.os }}-cargo-
 
       - name: Configure and build (Release)
         run: |
@@ -207,10 +207,88 @@ jobs:
           cmake --build build-asan --target warp_cpu_tests
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
             ctest --test-dir build-asan -L cpu --output-on-failure
+          rm -rf build-asan
+
+      - name: Host CPU ThreadSanitizer (TSan) tests
+        run: |
+          cmake -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -O1" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -O1" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+          cmake --build build-tsan --target warp_tsan_tests
+          ./tools/run_tsan.sh build-tsan
+          rm -rf build-tsan
+
+      - name: Rust host checks, tests, and linkage invariants
+        env:
+          WARP_BUILD_DIR: ${{ github.workspace }}/build
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo build --release --locked -p warp
+          ./target/release/warp --help >/dev/null
+          ./target/release/warp --version
+          ldd_out="$(ldd target/release/warp)"
+          if grep -qE 'libcuda|libcublasLt' <<<"${ldd_out}"; then
+            echo "error: target/release/warp must not dynamically link libcuda.so.1, libcudart.so, or libcublasLt" >&2
+            echo "${ldd_out}" >&2
+            exit 1
+          fi
+          nm_out="$(nm --defined-only target/release/warp)"
+          if ! awk '$3 == "llg_matcher_validate_tokens" { found = 1 } END { exit !found }' <<<"${nm_out}"; then
+            echo "error: target/release/warp is missing defined symbol llg_matcher_validate_tokens" >&2
+            exit 1
+          fi
+          rust_alloc_count="$(awk '$3 ~ /(^|_)__rust_alloc$/ { n++ } END { print n + 0 }' <<<"${nm_out}")"
+          if [[ "${rust_alloc_count}" -ne 1 ]]; then
+            echo "error: target/release/warp defines ${rust_alloc_count} __rust_alloc symbols (expected 1; missing symbol or duplicate Rust std linked)" >&2
+            exit 1
+          fi
+
+      - name: Generate Rust LCOV coverage
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target-cov
+          RUSTFLAGS: -C target-cpu=x86-64 -C instrument-coverage
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/target-cov/prof-%p-%m.profraw
+          WARP_BUILD_DIR: ${{ github.workspace }}/build
+        run: |
+          llvm_bin="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/{print $2}')/bin"
+          cargo test --workspace --locked
+          cargo test --workspace --locked --no-run --message-format=json > target-cov/test-artifacts.json
+          mapfile -t bins < <(
+            jq -r 'select(.profile.test == true and .executable != null) | .executable' target-cov/test-artifacts.json
+          )
+          if [[ ${#bins[@]} -eq 0 ]]; then
+            echo "error: no Rust test binaries discovered for coverage" >&2
+            exit 1
+          fi
+          "${llvm_bin}/llvm-profdata" merge -sparse target-cov/prof-*.profraw -o target-cov/warp-rust.profdata
+          object_args=()
+          for bin in "${bins[@]:1}"; do
+            object_args+=(--object "${bin}")
+          done
+          "${llvm_bin}/llvm-cov" export \
+            --format=lcov \
+            --instr-profile=target-cov/warp-rust.profdata \
+            --ignore-filename-regex='(/\.cargo/|/rustc/|/crates/[^/]+/tests/)' \
+            "${bins[0]}" "${object_args[@]}" \
+            | sed "s|^SF:${PWD}/|SF:|" > coverage-rust.lcov
+          if [[ ! -s coverage-rust.lcov ]]; then
+            echo "error: generated coverage-rust.lcov is empty" >&2
+            exit 1
+          fi
+          rm -rf target-cov
+
+      - name: Upload Rust coverage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-coverage
+          path: coverage-rust.lcov
 
   sonarcloud:
     name: SonarQube Cloud
-    needs: python-tests
+    needs: [python-tests, cpp]
     # Secrets are not exposed to pull requests from forks.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
@@ -237,9 +315,9 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-          key: ${{ runner.os }}-cargo-llg-${{ hashFiles('cmake/Llguidance.cmake') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'cmake/Llguidance.cmake') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-llg-
+            ${{ runner.os }}-cargo-
 
       - name: Build with coverage and run CPU tests
         run: |
@@ -269,7 +347,12 @@ jobs:
         with:
           name: python-coverage
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-coverage
+
       - name: SonarQube Cloud Scan
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          WARP_BUILD_DIR: ${{ github.workspace }}/build-coverage

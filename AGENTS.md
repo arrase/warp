@@ -56,7 +56,8 @@ Every pending sprint phase (`docs/phases/04_*.md`–`27_*.md`; Phases 01–03 we
 - **Zero relaxation and zero silent fallbacks:** Never loosen numerical tolerances, swallow CUDA/FFI error codes, or add unspecified CPU/alternative fallback paths (e.g., silent `cudaMalloc` fallback) to force a green test.
 - **Targeted mutation check:** Before closing a phase, verify (and briefly report) that at least one intentional mutation in the critical path causes the new tests to fail, then revert the mutation before final verification.
 - **Mandatory exit gates:**
-  - Full `ctest` suite (CPU + GPU on `sm_120`; `ctest -L cpu` + ASan/UBSan on headless CI).
+  - Full `ctest` suite (CPU + GPU on `sm_120`; `ctest -L cpu` + ASan/UBSan/LSan on headless CI).
+  - **Host CPU ThreadSanitizer (`TSan`, `-fsanitize=thread`):** dedicated TSan build/pass (separate from ASan/LSan) over all multi-threaded and lock-free C++ host test targets (`SpscEventRing`, `EventFdNotifier`, `ControlChannel`, pools, scheduler/worker threads, CPU MoE `ExpertPool`, `io_uring`/caches) with `0` data races and a positive TSan red-control test verifying instrumentation is active (Phase 09 onward).
   - `tools/check_cu_includes.sh` and `tools/run_sanitizer.sh` (`compute-sanitizer --tool memcheck --padding 65536` with positive `red_control` checks).
   - Direct `compute-sanitizer` passes (`--tool memcheck` and `--tool initcheck`, plus `--tool racecheck` and `--tool synccheck` whenever the phase introduces or modifies kernels using synchronization, shared memory, or PDL) on clean GPU test binaries.
   - Clean `.clang-format` and `.clang-tidy` checks.

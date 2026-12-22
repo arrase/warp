@@ -9,6 +9,7 @@
 #include <llguidance.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -239,9 +240,33 @@ void cancel_command_completion(const ControlCommand& cmd) noexcept {
     return ev;
 }
 
-void populate_generation_request(const warp_request_t& req, scheduler::GenerationRequest& gen) {
+[[nodiscard]] bool prompt_is_inside_staging_lease(const warp_request_t& req,
+                                                  const StagingLeaseView& lease) noexcept {
+    if (lease.data == nullptr || req.prompt_tokens == nullptr || req.prompt_token_count == 0U) {
+        return false;
+    }
+    const uint64_t byte_len = static_cast<uint64_t>(req.prompt_token_count) * sizeof(int32_t);
+    const auto base = std::bit_cast<uintptr_t>(lease.data);
+    const auto ptr = std::bit_cast<uintptr_t>(req.prompt_tokens);
+    if (ptr < base) {
+        return false;
+    }
+    const auto offset = static_cast<uint64_t>(ptr - base);
+    if ((offset % alignof(int32_t)) != 0U) {
+        return false;
+    }
+    return offset <= lease.capacity_bytes && byte_len <= (lease.capacity_bytes - offset);
+}
+
+void populate_generation_request(const warp_request_t& req, scheduler::GenerationRequest& gen,
+                                 bool staged_zero_copy) {
     gen.request_id = req.request_id;
-    gen.prompt_tokens.assign(req.prompt_tokens, req.prompt_tokens + req.prompt_token_count);
+    if (staged_zero_copy) {
+        gen.prompt_tokens_view =
+            std::span<const int32_t>(req.prompt_tokens, req.prompt_token_count);
+    } else {
+        gen.prompt_tokens.assign(req.prompt_tokens, req.prompt_tokens + req.prompt_token_count);
+    }
     gen.max_new_tokens = static_cast<int32_t>(req.max_new_tokens);
     gen.sampling.temperature = req.temperature;
     gen.sampling.top_k = req.top_k;
@@ -486,6 +511,8 @@ struct EngineWorker {
         }
         ws.pending_submits.clear();
 
+        eng.model_.facade.reset();
+
         for (const auto& [req_id, state] : ws.active_requests) {
             (void)req_id;
             if (state.staging_lease_handle != kInvalidHandle) {
@@ -497,8 +524,6 @@ struct EngineWorker {
         ws.pending_events.clear();
         ws.active_score_request_id.reset();
         ws.active_score_cancelled = false;
-
-        eng.model_.facade.reset();
         {
             const std::scoped_lock lock(eng.state_mu_);
             eng.shared_.model_snapshot.reset();
@@ -1395,14 +1420,15 @@ warp_status_t WarpEngine::staging_release(uint64_t lease_handle) {
     return staging_pool_->release_from_host(lease_handle);
 }
 
-WarpEngine::SubmitItem WarpEngine::build_submit_item(const warp_request_t& req) {
+WarpEngine::SubmitItem WarpEngine::build_submit_item(const warp_request_t& req,
+                                                     bool staged_zero_copy) {
     SubmitItem item{};
     item.task_kind = static_cast<warp_task_kind_t>(req.task_kind);
     item.request_id = req.request_id;
     item.staging_lease_handle = req.staging_lease_handle;
     item.needs_top_logprobs = (req.top_logprobs > 0U);
     if (item.task_kind == WARP_TASK_GENERATE) {
-        populate_generation_request(req, item.gen);
+        populate_generation_request(req, item.gen, staged_zero_copy);
     } else {
         item.score.token_ids.assign(req.prompt_tokens, req.prompt_tokens + req.prompt_token_count);
         item.score.use_prefix_cache = (req.flags & WARP_REQ_FLAG_USE_PREFIX_CACHE) != 0U;
@@ -1442,13 +1468,19 @@ warp_status_t WarpEngine::validate_submit_against_snapshot(const warp_request_t&
 
 warp_status_t WarpEngine::submit(const warp_request_t& req) {
     // Validate staging lease handle read-only before allocating or transferring ownership.
-    if (req.staging_lease_handle != kInvalidHandle &&
-        !staging_pool_->lookup_leased(req.staging_lease_handle).has_value()) {
-        return WARP_ERR_INVALID_HANDLE;
+    std::optional<StagingLeaseView> lease_view;
+    if (req.staging_lease_handle != kInvalidHandle) {
+        lease_view = staging_pool_->lookup_leased(req.staging_lease_handle);
+        if (!lease_view.has_value()) {
+            return WARP_ERR_INVALID_HANDLE;
+        }
     }
 
+    const bool staged_zero_copy =
+        lease_view.has_value() && prompt_is_inside_staging_lease(req, *lease_view);
+
     // Build SubmitItem before touching ownership state so std::bad_alloc leaves caller intact.
-    SubmitItem item = build_submit_item(req);
+    SubmitItem item = build_submit_item(req, staged_zero_copy);
 
     const std::scoped_lock lock(state_mu_);
     if (shared_.shutting_down) {

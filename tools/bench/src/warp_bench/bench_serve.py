@@ -1,0 +1,1516 @@
+#!/usr/bin/env python3
+"""Warp L3 HTTP/SSE serving benchmark harness emitting bench_result.v1.json."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import IO, Any
+from urllib.parse import urlsplit
+
+from warp_bench.bench_diff import load_json
+from warp_bench.bench_suite import (
+    DEFAULT_L2_MODEL_ID,
+    REPO_ROOT,
+    WARP_FILE_HEADER_STRUCT,
+    WARP_HEADER_SIZE,
+    WARP_MAGIC,
+    WARP_MAX_SECTIONS,
+    WARP_VERSION,
+    read_warp_model_id,
+)
+from warp_bench.nvml_helper import (
+    NvmlMonitor,
+    PollSummary,
+    VramPeakPoller,
+    collect_process_tree_pids,
+    is_throttled,
+)
+from warp_bench.sse_client import KeepAliveHttpClient, StreamMetrics
+
+L3_VALID_CASES = (
+    "pp512",
+    "tg128_b1",
+    "tg128_b2",
+    "tg128_b4",
+    "tg128_b1_llg_json",
+    "tg128_b1_llg_tools",
+)
+
+L3_DECODE_OVERHEAD_LIMIT_PCT = 2.0
+L3_TTFT_OVERHEAD_LIMIT_MS = 1.5
+
+# Derived from benchmarks/baselines/rtx5060ti_16g/l2_gemma4_12b.json (Option A MXFP8 lm_head + INT4 dense).
+GEMMA4_12B_ACTIVE_WEIGHT_BYTES = 7_169_384_293
+GEMMA4_12B_KV_BYTES_PER_TOKEN = 335_504
+
+_BYTES_PER_MIB = 1024.0 * 1024.0
+_MIN_OVERHEAD_BASE = 1e-12
+_HTTP_OK = 200
+_MIN_DECODE_TOKENS = 2
+_COLD_PROMPT_OVERHEAD_RESERVE = 34
+_STDERR_TAIL_BYTES = 2048
+_PROMPT_WORDS = (
+    "alpha",
+    "amber",
+    "anchor",
+    "apple",
+    "arch",
+    "arrow",
+    "atlas",
+    "autumn",
+    "badge",
+    "basin",
+    "beacon",
+    "birch",
+    "blade",
+    "bloom",
+    "boulder",
+    "bridge",
+    "brook",
+    "cabin",
+    "canyon",
+    "cedar",
+    "chalk",
+    "cider",
+    "cliff",
+    "cloud",
+    "clover",
+    "cobalt",
+    "comet",
+    "copper",
+    "coral",
+    "crane",
+    "creek",
+    "crest",
+    "crown",
+    "crystal",
+    "delta",
+    "drift",
+    "dune",
+    "eagle",
+    "ember",
+    "falcon",
+    "fern",
+    "field",
+    "flint",
+    "forest",
+    "forge",
+    "frost",
+    "garden",
+    "glacier",
+    "granite",
+    "grove",
+    "harbor",
+    "hazel",
+    "hearth",
+    "horizon",
+    "indigo",
+    "island",
+    "ivory",
+    "jasper",
+    "juniper",
+    "kettle",
+    "lagoon",
+    "lantern",
+    "laurel",
+    "ledge",
+)
+
+_LLG_JSON_PROMPT = (
+    "Output a JSON catalog of 5 European cities with country, population_k, and nested weather (temp_c, condition)."
+)
+_LLG_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "region": {"type": "string", "minLength": 3, "maxLength": 32},
+        "cities": {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 6,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "minLength": 2, "maxLength": 24},
+                    "country": {"type": "string", "minLength": 2, "maxLength": 24},
+                    "population_k": {"type": "integer", "minimum": 100, "maximum": 20000},
+                    "weather": {
+                        "type": "object",
+                        "properties": {
+                            "temp_c": {"type": "integer", "minimum": -30, "maximum": 50},
+                            "condition": {"type": "string", "enum": ["sunny", "cloudy", "rainy", "windy"]},
+                        },
+                        "required": ["temp_c", "condition"],
+                        "additionalProperties": False,
+                    },
+                },
+                "required": ["name", "country", "population_k", "weather"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["region", "cities"],
+    "additionalProperties": False,
+}
+
+_LLG_TOOLS_PROMPT = (
+    "Plan a 3-city business trip across Madrid, Paris, and Berlin: "
+    "emit flight searches and hotel bookings for the legs."
+)
+_LLG_TOOLS_DEFS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_flights",
+            "description": "Search flights between two cities",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "cabin": {
+                        "type": "string",
+                        "description": "Cabin class",
+                        "enum": ["economy", "business", "first"],
+                    },
+                    "date": {"type": "string", "description": "Travel date"},
+                    "destination": {"type": "string", "description": "Destination city"},
+                    "origin": {"type": "string", "description": "Origin city"},
+                    "passengers": {"type": "integer", "description": "Passenger count"},
+                },
+                "required": ["cabin", "date", "destination", "origin", "passengers"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "book_hotel",
+            "description": "Book a hotel stay",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "check_in": {"type": "string", "description": "Check-in date"},
+                    "city": {"type": "string", "description": "Hotel city"},
+                    "guests": {"type": "integer", "description": "Guest count"},
+                    "nights": {"type": "integer", "description": "Night count"},
+                    "wifi": {"type": "boolean", "description": "Require wifi"},
+                },
+                "required": ["check_in", "city", "guests", "nights", "wifi"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+_PROM_METRIC_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)")
+_VMHWM_RE = re.compile(r"^VmHWM:\s+(\d+)\s+kB$")
+
+
+@dataclass(frozen=True)
+class BenchStats:
+    p50: float
+    p95: float
+    p99: float
+    min: float
+    iqr: float
+
+
+@dataclass(frozen=True)
+class ServeBenchConfig:
+    url: str | None = None
+    warp_bin: Path | None = None
+    model_path: Path | None = None
+    bind: str = "127.0.0.1"
+    port: int = 8080
+    api_key: str | None = None
+    server_pid: int | None = None
+    server_args: tuple[str, ...] = ()
+    startup_timeout_s: float = 180.0
+    model_id: str | None = None
+    cases: tuple[str, ...] = L3_VALID_CASES
+    warmup: int = 1
+    passes: int = 5
+    max_tokens: int = 128
+    timeout_s: float = 120.0
+    build_dir: Path = REPO_ROOT / "build"
+    probe_bin: Path | None = None
+    no_probe: bool = False
+    no_nvml: bool = False
+    device_index: int = 0
+    build_type: str = "Release"
+    active_weight_bytes: int | None = None
+    l2_baseline_path: Path | None = None
+    strict_overhead: bool = False
+    output_path: Path | None = None
+
+
+@dataclass
+class _RunContext:
+    client: KeepAliveHttpClient
+    monitor: NvmlMonitor
+    model_id: str
+    server_pid: int | None
+    warmup: int
+    passes: int
+    max_tokens: int
+    gddr7_bw_gbs: float
+    active_weight_bytes: int | None
+    l2_baseline: dict[str, Any] | None
+    nonce_counter: int = 1
+    extra_body: dict[str, Any] = field(default_factory=dict)
+
+    def next_nonce(self) -> int:
+        val = self.nonce_counter
+        self.nonce_counter += 1
+        return val
+
+
+def _percentile(sorted_vals: list[float], p: float) -> float:
+    pos = p * float(len(sorted_vals) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = pos - float(lo)
+    return sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo])
+
+
+def compute_stats(samples: list[float]) -> BenchStats:
+    """Compute min/p50/p95/p99/IQR using the same linear interpolation as src/bench/bench_core.cpp."""
+    if not samples:
+        raise ValueError("compute_stats requires at least one sample")
+    if not all(math.isfinite(val) for val in samples):
+        raise ValueError("compute_stats requires finite samples")
+    sorted_vals = sorted(samples)
+    p25 = _percentile(sorted_vals, 0.25)
+    p75 = _percentile(sorted_vals, 0.75)
+    return BenchStats(
+        p50=_percentile(sorted_vals, 0.50),
+        p95=_percentile(sorted_vals, 0.95),
+        p99=_percentile(sorted_vals, 0.99),
+        min=sorted_vals[0],
+        iqr=p75 - p25,
+    )
+
+
+def parse_l3_case_filter(csv: str | None) -> tuple[str, ...]:
+    """Validate and normalize a comma-separated L3 case filter."""
+    if not csv:
+        return L3_VALID_CASES
+    seen: set[str] = set()
+    for raw in csv.split(","):
+        token = raw.strip()
+        if not token:
+            raise ValueError("--cases must not contain empty entries")
+        if token not in L3_VALID_CASES:
+            valid = ", ".join(L3_VALID_CASES)
+            raise ValueError(f"unsupported --cases entry {token!r} (expected subset of: {valid})")
+        seen.add(token)
+    return tuple(case for case in L3_VALID_CASES if case in seen)
+
+
+def default_cold_word_budget(target_tokens: int) -> int:
+    """Initial conservative word budget leaving headroom for chat template and framing tokens."""
+    return max(8, target_tokens - _COLD_PROMPT_OVERHEAD_RESERVE)
+
+
+def make_cold_prompt(
+    target_tokens: int,
+    *,
+    nonce: int,
+    suffix: str = "",
+    word_budget: int | None = None,
+) -> str:
+    """Build a deterministic ~target_tokens prompt with a unique leading nonce to defeat prefix caching."""
+    header = f"Benchmark run {nonce:06d} input sequence:"
+    budget = max(1, word_budget) if word_budget is not None else default_cold_word_budget(target_tokens)
+    n_words = len(_PROMPT_WORDS)
+    stride = 7 + (nonce % 11)
+    offset = (nonce * 13) % n_words
+    words = [_PROMPT_WORDS[(offset + i * stride) % n_words] for i in range(budget)]
+    body = " ".join(words)
+    tail = suffix or "Summarize the first three tokens."
+    return f"{header} {body}. {tail}"
+
+
+async def calibrate_cold_word_budget(
+    send_prompt: Callable[[str], Awaitable[StreamMetrics]],
+    *,
+    target_tokens: int,
+    warmup: int,
+    next_nonce: Callable[[], int],
+) -> int:
+    """Run prefill warmup requests and self-calibrate word_budget to hit exact target_tokens."""
+    word_budget = default_cold_word_budget(target_tokens)
+    needs_recheck = False
+    for _ in range(warmup):
+        prompt = make_cold_prompt(target_tokens, nonce=next_nonce(), word_budget=word_budget)
+        metrics = await send_prompt(prompt)
+        if metrics.prompt_tokens > 0 and metrics.prompt_tokens != target_tokens:
+            word_budget = max(1, word_budget + (target_tokens - metrics.prompt_tokens))
+            needs_recheck = True
+        else:
+            needs_recheck = False
+    if needs_recheck:
+        prompt = make_cold_prompt(target_tokens, nonce=next_nonce(), word_budget=word_budget)
+        metrics = await send_prompt(prompt)
+        if metrics.prompt_tokens > 0 and metrics.prompt_tokens != target_tokens:
+            word_budget = max(1, word_budget + (target_tokens - metrics.prompt_tokens))
+    return word_budget
+
+
+def make_decode_prompt(*, nonce: int, slot: int, prompt_tokens: int = 128) -> str:
+    """Build a deterministic ~128-token prompt eliciting continuous prose without early EOS."""
+    instruction = (
+        f"Session {nonce:06d} stream {slot}. Write a detailed, uninterrupted technical monograph covering "
+        "distributed consensus protocols, log-structured storage engines, GPU memory hierarchies, "
+        "and optimizing compiler passes. Continue writing thorough paragraphs without summarizing or stopping early."
+    )
+    pad_words = max(16, prompt_tokens - 52)
+    n_words = len(_PROMPT_WORDS)
+    offset = (nonce * 17 + slot * 29) % n_words
+    context = " ".join(_PROMPT_WORDS[(offset + i * 5) % n_words] for i in range(pad_words))
+    return f"{instruction}\nReference terms: {context}."
+
+
+def _count_post_start_decode_tokens(item: StreamMetrics, t_dec_start: int) -> float:
+    post_deltas = sum(1 for ts in item.token_ts_ns[1:] if ts > t_dec_start)
+    if post_deltas == 0:
+        return 0.0
+    if item.completion_tokens > 0 and item.emitted_deltas > 1 and item.emitted_deltas != item.completion_tokens:
+        return float(post_deltas) * float(item.completion_tokens - 1) / float(item.emitted_deltas - 1)
+    return float(post_deltas)
+
+
+def compute_batch_decode_tok_s(metrics_list: list[StreamMetrics]) -> float:
+    """Compute aggregate decode tok/s across B concurrent streams excluding prefill TTFT and B>1 stagger."""
+    if not metrics_list:
+        return 0.0
+    valid_items: list[tuple[StreamMetrics, int]] = []
+    first_ns_vals: list[int] = []
+    last_ns_vals: list[int] = []
+    for item in metrics_list:
+        if item.first_token_ns > 0:
+            first_ns_vals.append(item.first_token_ns)
+        toks = item.completion_tokens if item.completion_tokens > 0 else item.emitted_deltas
+        if toks >= _MIN_DECODE_TOKENS and item.first_token_ns > 0 and item.last_token_ns > item.first_token_ns:
+            valid_items.append((item, toks))
+            last_ns_vals.append(item.last_token_ns)
+
+    if valid_items and first_ns_vals and last_ns_vals:
+        if len(metrics_list) > 1 and all(item.token_ts_ns for item, _ in valid_items):
+            t_dec_start = max(first_ns_vals)
+            t_dec_end = max(last_ns_vals)
+            if t_dec_end > t_dec_start:
+                post_tokens = sum(_count_post_start_decode_tokens(item, t_dec_start) for item, _ in valid_items)
+                if post_tokens > 0.0:
+                    decode_sec = max((t_dec_end - t_dec_start) / 1e9, _MIN_OVERHEAD_BASE)
+                    return post_tokens / decode_sec
+
+        total_decode_tokens = sum(toks - 1 for _, toks in valid_items)
+        valid_first_ns = [item.first_token_ns for item, _ in valid_items]
+        decode_sec = max((max(last_ns_vals) - min(valid_first_ns)) / 1e9, _MIN_OVERHEAD_BASE)
+        return float(total_decode_tokens) / decode_sec
+
+    total_tokens = sum(
+        item.completion_tokens if item.completion_tokens > 0 else item.emitted_deltas for item in metrics_list
+    )
+    max_e2e_sec = max(max(item.e2e_ms for item in metrics_list) / 1e3, _MIN_OVERHEAD_BASE)
+    return float(total_tokens) / max_e2e_sec
+
+
+def collect_batch_decode_itl_ms(metrics_list: list[StreamMetrics]) -> list[float]:
+    """Collect per-stream decode ITL samples (ms), skipping B>1 intervals straddling prefill stagger."""
+    if len(metrics_list) <= 1:
+        return [itl for item in metrics_list for itl in item.itl_ms_list]
+
+    first_ns_vals = [item.first_token_ns for item in metrics_list if item.first_token_ns > 0]
+    if not first_ns_vals or not any(item.token_ts_ns for item in metrics_list):
+        return [itl for item in metrics_list for itl in item.itl_ms_list]
+
+    t_dec_start = max(first_ns_vals)
+    samples: list[float] = []
+    for item in metrics_list:
+        ts = item.token_ts_ns
+        if len(ts) < _MIN_DECODE_TOKENS:
+            continue
+        samples.extend(
+            max(0.0, (ts[idx] - ts[idx - 1]) / 1e6) for idx in range(1, len(ts)) if ts[idx - 1] >= t_dec_start
+        )
+    return samples
+
+
+def compute_decode_mbu_pct(
+    tok_s_total: float,
+    gddr7_bw_gbs: float,
+    active_weight_bytes: int,
+    active_kv_bytes_per_seq: int,
+    batch_size: int,
+) -> float | None:
+    """Compute decode MBU% matching warp::compute_l2_decode_mbu_pct in src/bench/bench_core.cpp."""
+    if (
+        not math.isfinite(tok_s_total)
+        or tok_s_total <= 0.0
+        or not math.isfinite(gddr7_bw_gbs)
+        or gddr7_bw_gbs <= 0.0
+        or batch_size <= 0
+        or (active_weight_bytes <= 0 and active_kv_bytes_per_seq <= 0)
+    ):
+        return None
+    step_bytes = float(active_weight_bytes) + float(batch_size) * float(active_kv_bytes_per_seq)
+    steps_per_sec = tok_s_total / float(batch_size)
+    achieved_bw_gbs = (steps_per_sec * step_bytes) / 1e9
+    return (achieved_bw_gbs / gddr7_bw_gbs) * 100.0
+
+
+def _read_single_pid_vm_hwm_kib(pid: int, proc_root: Path) -> int:
+    try:
+        text = (proc_root / str(pid) / "status").read_text(encoding="utf-8")
+    except OSError:
+        return 0
+    for line in text.splitlines():
+        match = _VMHWM_RE.match(line.strip())
+        if match:
+            return int(match.group(1))
+    return 0
+
+
+def read_proc_vm_hwm_mib(pid: int | None, *, proc_root: Path = Path("/proc")) -> float:
+    """Sum Linux /proc/<pid>/status VmHWM (peak RSS) in MiB across ``pid``'s process tree."""
+    if pid is None or pid <= 0:
+        return 0.0
+    members = collect_process_tree_pids(pid, proc_root)
+    total_kib = sum(_read_single_pid_vm_hwm_kib(member, proc_root) for member in members)
+    return float(total_kib) / 1024.0
+
+
+def parse_prometheus_metrics(text: str) -> dict[str, float]:
+    """Extract numeric Prometheus metric values keyed by metric name."""
+    values: dict[str, float] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _PROM_METRIC_RE.match(line)
+        if match:
+            val = float(match.group(2))
+            if math.isfinite(val):
+                name = match.group(1)
+                values[name] = max(values.get(name, 0.0), val)
+    return values
+
+
+async def scrape_prometheus_metrics(client: KeepAliveHttpClient) -> dict[str, float]:
+    """Fetch GET /metrics and return parsed numeric gauges (empty dict if unavailable)."""
+    try:
+        status, text = await client.get_text("/metrics")
+    except (OSError, TimeoutError, ConnectionError, ValueError):
+        return {}
+    if status != _HTTP_OK:
+        return {}
+    return parse_prometheus_metrics(text)
+
+
+def _find_metric_by_suffix(metrics: dict[str, float], *suffixes: str) -> float | None:
+    for suffix in suffixes:
+        for name, val in metrics.items():
+            if name == suffix or name.endswith(f"_{suffix}"):
+                return val
+    return None
+
+
+def _extract_metric_by_suffix(metrics: dict[str, float], suffix: str) -> float:
+    val = _find_metric_by_suffix(metrics, suffix)
+    return val if val is not None else 0.0
+
+
+def read_warp_header_sha256(warp_path: Path) -> str | None:
+    """Read the 32-byte header SHA-256 hex digest from a .warp v1 file."""
+    with warp_path.open("rb") as handle:
+        actual_size = os.fstat(handle.fileno()).st_size
+        header_bytes = handle.read(WARP_FILE_HEADER_STRUCT.size)
+        if len(header_bytes) != WARP_FILE_HEADER_STRUCT.size:
+            return None
+        magic, version, _, _, section_count, _, file_size, sha256_bytes, _ = WARP_FILE_HEADER_STRUCT.unpack(
+            header_bytes
+        )
+        if (
+            magic != WARP_MAGIC
+            or version != WARP_VERSION
+            or not (1 <= section_count <= WARP_MAX_SECTIONS)
+            or actual_size < WARP_HEADER_SIZE
+            or file_size != actual_size
+        ):
+            return None
+        return bytes(sha256_bytes).hex()
+
+
+def _detect_git_sha() -> str:
+    # Fixed git command with explicit arguments (no shell).
+    proc = subprocess.run(  # noqa: S603
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    sha = proc.stdout.strip()
+    return sha if proc.returncode == 0 and sha else "unknown"
+
+
+def run_warp_probe(probe_bin: Path) -> dict[str, Any]:
+    """Run warp-probe --skip-benchmarks --json and return the parsed JSON object."""
+    # Fixed local binary invocation with explicit argument list (no shell).
+    proc = subprocess.run(  # noqa: S603
+        [str(probe_bin.resolve()), "--skip-benchmarks", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"warp-probe failed: {detail}")
+    data = json.loads(proc.stdout)
+    if not isinstance(data, dict):
+        raise ValueError("warp-probe JSON output must be an object")
+    return data
+
+
+def _extract_gddr7_bw(doc: dict[str, Any] | None) -> float:
+    if not isinstance(doc, dict):
+        return 0.0
+    roofline = doc.get("prober_roofline")
+    if isinstance(roofline, dict):
+        bw = roofline.get("gddr7_bw_gbs")
+        if isinstance(bw, (int, float)) and not isinstance(bw, bool) and math.isfinite(bw) and bw > 0.0:
+            return float(bw)
+    return 0.0
+
+
+def _extract_vram_usable_mib(probe_data: dict[str, Any], base: dict[str, Any]) -> float:
+    for key in ("vram_usable_bytes", "vram_free_bytes"):
+        raw = probe_data.get(key)
+        if isinstance(raw, (int, float)) and raw > 0:
+            return float(raw) / _BYTES_PER_MIB
+    return float(base.get("vram_usable_mib", 0.0))
+
+
+def _resolve_model_identity(
+    model_path: Path | None,
+    model_id: str | None,
+    base: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    resolved_model_id = model_id
+    model_sha256: str | None = base.get("model_sha256") if isinstance(base.get("model_sha256"), str) else None
+    if model_path is not None and model_path.is_file():
+        if not resolved_model_id:
+            resolved_model_id = read_warp_model_id(model_path)
+        header_sha = read_warp_header_sha256(model_path)
+        if header_sha is not None:
+            model_sha256 = header_sha
+    if not resolved_model_id and isinstance(base.get("model_id"), str) and base["model_id"]:
+        resolved_model_id = base["model_id"]
+    return resolved_model_id, model_sha256
+
+
+def resolve_run_metadata(
+    config: ServeBenchConfig,
+    l2_baseline: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Assemble full bench_result.v1.json root metadata from warp-probe, L2 baseline, and .warp header."""
+    probe_data: dict[str, Any] = {}
+    if not config.no_probe:
+        candidate = config.probe_bin if config.probe_bin is not None else config.build_dir / "warp-probe"
+        if candidate.is_file():
+            probe_data = run_warp_probe(candidate)
+        elif config.probe_bin is not None:
+            raise FileNotFoundError(f"warp-probe binary not found: {config.probe_bin}")
+
+    base = l2_baseline or {}
+    roofline = probe_data.get("prober_roofline")
+    if _extract_gddr7_bw(probe_data) <= 0.0 and _extract_gddr7_bw(base) > 0.0:
+        roofline = base["prober_roofline"]
+
+    resolved_model_id, model_sha256 = _resolve_model_identity(config.model_path, config.model_id, base)
+    return {
+        "schema_version": 1,
+        "git_sha": _detect_git_sha(),
+        "build_type": config.build_type,
+        "cuda_version": str(probe_data.get("cuda_version") or base.get("cuda_version") or "unknown"),
+        "driver_version": str(probe_data.get("driver_version") or base.get("driver_version") or "unknown"),
+        "gpu_name": str(probe_data.get("gpu_name") or base.get("gpu_name") or "unknown"),
+        "gpu_slug": str(probe_data.get("gpu_slug") or base.get("gpu_slug") or "unknown"),
+        "sm_count": int(probe_data.get("sm_count") or base.get("sm_count") or 0),
+        "vram_usable_mib": _extract_vram_usable_mib(probe_data, base),
+        "cpu_model": str(probe_data.get("cpu_model") or base.get("cpu_model") or "unknown"),
+        "cpu_isa": str(probe_data.get("cpu_isa") or base.get("cpu_isa") or "unknown"),
+        "prober_roofline": roofline if isinstance(roofline, dict) else None,
+        "pci_bus_id": probe_data.get("pci_bus_id") if isinstance(probe_data.get("pci_bus_id"), str) else None,
+        "model_id": resolved_model_id,
+        "model_sha256": model_sha256,
+    }
+
+
+def _split_health_url(base_url: str, health_url: str | None) -> tuple[str, str]:
+    if not health_url:
+        return base_url, "/health"
+    if health_url.startswith("/"):
+        return base_url, health_url
+    parsed = urlsplit(health_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    path = parsed.path or "/health"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    return origin, path
+
+
+def _read_stderr_tail(stderr_file: IO[bytes] | None, *, max_bytes: int = _STDERR_TAIL_BYTES) -> str:
+    if stderr_file is None:
+        return ""
+    try:
+        stderr_file.flush()
+        stderr_file.seek(0, os.SEEK_END)
+        size = stderr_file.tell()
+        stderr_file.seek(max(0, size - max_bytes), os.SEEK_SET)
+        raw = stderr_file.read(max_bytes)
+    except (OSError, ValueError):
+        return ""
+    return raw.decode("utf-8", errors="replace").strip()
+
+
+async def wait_for_health(  # noqa: PLR0913
+    base_url: str,
+    *,
+    health_url: str | None = None,
+    api_key: str | None = None,
+    proc: subprocess.Popen[bytes] | None = None,
+    stderr_file: IO[bytes] | None = None,
+    timeout_s: float = 180.0,
+    poll_interval_s: float = 0.25,
+) -> None:
+    """Poll health endpoint until HTTP 200 and (if JSON exposes 'loaded') loaded is True."""
+    origin, path = _split_health_url(base_url, health_url)
+    deadline = time.monotonic() + timeout_s
+    last_error = "no response yet"
+    async with KeepAliveHttpClient(origin, api_key=api_key, timeout_s=min(5.0, timeout_s)) as client:
+        while time.monotonic() < deadline:
+            if proc is not None and proc.poll() is not None:
+                tail = _read_stderr_tail(stderr_file)
+                detail = f"\nstderr tail:\n{tail}" if tail else ""
+                raise RuntimeError(f"server exited prematurely with code {proc.returncode}{detail}")
+            try:
+                status, body = await client.get_text(path)
+                if status == _HTTP_OK:
+                    if _health_body_is_ready(body):
+                        return
+                    last_error = f"HTTP 200 but server still loading: {body.strip()[:120]}"
+                else:
+                    last_error = f"HTTP {status}: {body.strip()[:120]}"
+            except (OSError, TimeoutError, ConnectionError, ValueError) as exc:
+                last_error = str(exc)
+            await asyncio.sleep(poll_interval_s)
+    raise TimeoutError(f"server at {origin}{path} did not become healthy within {timeout_s:.1f}s ({last_error})")
+
+
+def _health_body_is_ready(body: str) -> bool:
+    stripped = body.strip()
+    if not stripped.startswith("{"):
+        return True
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError:
+        return True
+    if isinstance(obj, dict) and "loaded" in obj:
+        return obj["loaded"] is True
+    return True
+
+
+def _signal_process_group(proc: subprocess.Popen[bytes], sig: signal.Signals) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.send_signal(sig)
+
+
+def _wait_for_process_group_exit(pgid: int, deadline: float) -> bool:
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        time.sleep(min(0.05, remaining))
+
+
+def terminate_process(proc: subprocess.Popen[bytes], *, timeout_s: float = 15.0) -> None:
+    """Send SIGTERM to the process group and wait cleanly, falling back to SIGKILL on timeout."""
+    deadline = time.monotonic() + timeout_s
+    if proc.poll() is None:
+        _signal_process_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _signal_process_group(proc, signal.SIGKILL)
+            proc.wait(timeout=5.0)
+            return
+    else:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+
+    if not _wait_for_process_group_exit(proc.pid, deadline):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+
+
+def _launch_warp_server(
+    config: ServeBenchConfig,
+    *,
+    stderr_file: IO[bytes],
+) -> tuple[subprocess.Popen[bytes], str]:
+    if config.warp_bin is None or config.model_path is None:
+        raise ValueError("--warp-bin requires --model-path")
+    cmd = [
+        str(config.warp_bin.resolve()),
+        "serve",
+        "--bind",
+        config.bind,
+        "--port",
+        str(config.port),
+        "--model",
+        str(config.model_path.resolve()),
+    ]
+    if config.api_key:
+        cmd.extend(["--api-key", config.api_key])
+    cmd.extend(config.server_args)
+    # Explicit local binary invocation with validated arguments (no shell).
+    proc = subprocess.Popen(  # noqa: S603
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=stderr_file,
+        start_new_session=True,
+    )
+    url = f"http://{config.bind}:{config.port}"
+    return proc, url
+
+
+async def _detect_model_id_from_server(client: KeepAliveHttpClient) -> str | None:
+    try:
+        status, data = await client.get_json("/v1/models")
+    except (OSError, TimeoutError, ConnectionError, ValueError):
+        return None
+    if status != _HTTP_OK or not isinstance(data, dict):
+        return None
+    items = data.get("data")
+    if isinstance(items, list) and items and isinstance(items[0], dict):
+        mid = items[0].get("id")
+        if isinstance(mid, str) and mid:
+            return mid
+    return None
+
+
+def _make_l3_case(  # noqa: PLR0913
+    *,
+    case_id: str,
+    metric: str,
+    unit: str,
+    direction: str,
+    stats: BenchStats,
+    poll: PollSummary,
+    nvml_available: bool,
+    pinned_ram_peak_mib: float,
+    rss_peak_mib: float,
+    mbu_pct: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "ddr_bw_pct": None,
+        "direction": direction,
+        "id": case_id,
+        "iqr": stats.iqr,
+        "level": "L3",
+        "mbu_pct": mbu_pct,
+        "metric": metric,
+        "mfu_pct": None,
+        "min": stats.min,
+        "p50": stats.p50,
+        "p95": stats.p95,
+        "p99": stats.p99,
+        "pinned_ram_peak_mib": pinned_ram_peak_mib,
+        "rss_peak_mib": rss_peak_mib,
+        "sla_limit": None,
+        "suite": "serve",
+        "telemetry": poll.telemetry.to_dict() if nvml_available else None,
+        "unit": unit,
+        "vram_peak_mib": poll.vram_peak_mib,
+    }
+
+
+@dataclass(frozen=True)
+class _MbuQuery:
+    l2_case_id: str
+    tok_s_p50: float
+    batch_size: int
+    prompt_tokens: int
+    gen_tokens: int
+
+
+def _compute_model_mbu(
+    ctx: _RunContext,
+    query: _MbuQuery,
+    metrics_snapshot: dict[str, float],
+) -> float | None:
+    if ctx.gddr7_bw_gbs <= 0.0 or query.tok_s_p50 <= 0.0 or query.batch_size <= 0:
+        return None
+    weight_bytes = ctx.active_weight_bytes
+    if weight_bytes is None:
+        metric_weights = int(_extract_metric_by_suffix(metrics_snapshot, "vram_weights_bytes"))
+        if metric_weights > 0:
+            weight_bytes = metric_weights
+        elif ctx.model_id == DEFAULT_L2_MODEL_ID:
+            weight_bytes = GEMMA4_12B_ACTIVE_WEIGHT_BYTES
+    if not weight_bytes or weight_bytes <= 0:
+        return None
+
+    avg_ctx = max(1, query.prompt_tokens + (query.gen_tokens // 2))
+    kv_per_seq = avg_ctx * GEMMA4_12B_KV_BYTES_PER_TOKEN if ctx.model_id == DEFAULT_L2_MODEL_ID else 0
+    return compute_decode_mbu_pct(query.tok_s_p50, ctx.gddr7_bw_gbs, weight_bytes, kv_per_seq, query.batch_size)
+
+
+def _resolve_case_mbu(
+    ctx: _RunContext,
+    query: _MbuQuery,
+    metrics_snapshot: dict[str, float],
+) -> float | None:
+    if ctx.gddr7_bw_gbs <= 0.0 or query.tok_s_p50 <= 0.0:
+        return None
+
+    if ctx.l2_baseline is not None:
+        base_bw = _extract_gddr7_bw(ctx.l2_baseline)
+        for base_case in ctx.l2_baseline.get("cases", ()):
+            if isinstance(base_case, dict) and base_case.get("id") == query.l2_case_id:
+                base_mbu = base_case.get("mbu_pct")
+                base_p50 = base_case.get("p50")
+                if (
+                    isinstance(base_mbu, (int, float))
+                    and isinstance(base_p50, (int, float))
+                    and base_mbu > 0.0
+                    and base_p50 > 0.0
+                    and base_bw > 0.0
+                ):
+                    return float(base_mbu) * (query.tok_s_p50 / float(base_p50)) * (base_bw / ctx.gddr7_bw_gbs)
+
+    return _compute_model_mbu(ctx, query, metrics_snapshot)
+
+
+def _base_chat_payload(ctx: _RunContext, messages: list[dict[str, Any]], *, max_tokens: int) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "temperature": 0.0,
+        "enable_thinking": False,
+        "stream_options": {"include_usage": True},
+    }
+    if ctx.extra_body:
+        payload.update(ctx.extra_body)
+    payload["model"] = ctx.model_id
+    payload["messages"] = messages
+    payload["max_tokens"] = max_tokens
+    payload["stream"] = True
+    return payload
+
+
+async def _run_pp512_case(ctx: _RunContext) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+
+    async def send_pp512(prompt: str) -> StreamMetrics:
+        return await ctx.client.stream_chat_completion(
+            _base_chat_payload(ctx, [{"role": "user", "content": prompt}], max_tokens=1)
+        )
+
+    word_budget = await calibrate_cold_word_budget(
+        send_pp512,
+        target_tokens=512,
+        warmup=ctx.warmup,
+        next_nonce=ctx.next_nonce,
+    )
+
+    tok_s_samples: list[float] = []
+    ttft_samples: list[float] = []
+    with VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller:
+        for _ in range(ctx.passes):
+            prompt = make_cold_prompt(512, nonce=ctx.next_nonce(), word_budget=word_budget)
+            metrics = await send_pp512(prompt)
+            prompt_toks = metrics.prompt_tokens if metrics.prompt_tokens > 0 else 512
+            ttft_sec = max(metrics.ttft_ms / 1e3, _MIN_OVERHEAD_BASE)
+            ttft_samples.append(metrics.ttft_ms)
+            tok_s_samples.append(float(prompt_toks) / ttft_sec)
+        poll = poller.stop()
+
+    prom = await scrape_prometheus_metrics(ctx.client)
+    pinned_mib = _extract_metric_by_suffix(prom, "pinned_ram_peak_bytes") / _BYTES_PER_MIB
+    rss_mib = read_proc_vm_hwm_mib(ctx.server_pid)
+    return [
+        _make_l3_case(
+            case_id="l3_pp512_tok_s",
+            metric="prefill_throughput",
+            unit="tok/s",
+            direction="higher_is_better",
+            stats=compute_stats(tok_s_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=rss_mib,
+        ),
+        _make_l3_case(
+            case_id="l3_pp512_ttft_ms",
+            metric="ttft",
+            unit="ms",
+            direction="lower_is_better",
+            stats=compute_stats(ttft_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=rss_mib,
+        ),
+    ]
+
+
+async def _run_decode_batch_case(ctx: _RunContext, batch_size: int) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(batch_size)
+
+    async def run_once() -> list[StreamMetrics]:
+        nonce = ctx.next_nonce()
+        payloads = [
+            _base_chat_payload(
+                ctx,
+                [{"role": "user", "content": make_decode_prompt(nonce=nonce, slot=slot)}],
+                max_tokens=ctx.max_tokens,
+            )
+            for slot in range(batch_size)
+        ]
+        return list(await asyncio.gather(*(ctx.client.stream_chat_completion(p) for p in payloads)))
+
+    for _ in range(ctx.warmup):
+        await run_once()
+
+    tok_s_samples: list[float] = []
+    itl_samples: list[float] = []
+    prompt_tokens_observed = 128
+    with VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller:
+        for _ in range(ctx.passes):
+            batch_metrics = await run_once()
+            tok_s_samples.append(compute_batch_decode_tok_s(batch_metrics))
+            for item in batch_metrics:
+                if item.prompt_tokens > 0:
+                    prompt_tokens_observed = item.prompt_tokens
+            itl_samples.extend(collect_batch_decode_itl_ms(batch_metrics))
+        poll = poller.stop()
+
+    if not itl_samples:
+        itl_samples = [0.0]
+
+    prom = await scrape_prometheus_metrics(ctx.client)
+    pinned_mib = _extract_metric_by_suffix(prom, "pinned_ram_peak_bytes") / _BYTES_PER_MIB
+    rss_mib = read_proc_vm_hwm_mib(ctx.server_pid)
+    tok_s_stats = compute_stats(tok_s_samples)
+    itl_stats = compute_stats(itl_samples)
+    mbu_pct = _resolve_case_mbu(
+        ctx,
+        _MbuQuery(
+            l2_case_id=f"l2_tg128_b{batch_size}_tok_s",
+            tok_s_p50=tok_s_stats.p50,
+            batch_size=batch_size,
+            prompt_tokens=prompt_tokens_observed,
+            gen_tokens=ctx.max_tokens,
+        ),
+        prom,
+    )
+    return [
+        _make_l3_case(
+            case_id=f"l3_tg128_b{batch_size}_tok_s",
+            metric="decode_throughput",
+            unit="tok/s",
+            direction="higher_is_better",
+            stats=tok_s_stats,
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=rss_mib,
+            mbu_pct=mbu_pct,
+        ),
+        _make_l3_case(
+            case_id=f"l3_tg128_b{batch_size}_itl_ms",
+            metric="itl",
+            unit="ms",
+            direction="lower_is_better",
+            stats=itl_stats,
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=rss_mib,
+        ),
+    ]
+
+
+def _build_llg_payload(ctx: _RunContext, case_key: str, nonce: int) -> dict[str, Any]:
+    if case_key == "tg128_b1_llg_json":
+        payload = _base_chat_payload(
+            ctx,
+            [{"role": "user", "content": f"Request {nonce:06d}. {_LLG_JSON_PROMPT}"}],
+            max_tokens=ctx.max_tokens,
+        )
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "city_catalog", "strict": True, "schema": _LLG_JSON_SCHEMA},
+        }
+        return payload
+    payload = _base_chat_payload(
+        ctx,
+        [{"role": "user", "content": f"Request {nonce:06d}. {_LLG_TOOLS_PROMPT}"}],
+        max_tokens=ctx.max_tokens,
+    )
+    payload["tools"] = _LLG_TOOLS_DEFS
+    payload["tool_choice"] = "required"
+    payload["parallel_tool_calls"] = True
+    return payload
+
+
+def _compute_pass_steps_per_sec(
+    before_steps: float | None,
+    after_steps: float | None,
+    metrics: StreamMetrics,
+) -> float | None:
+    if before_steps is None or after_steps is None:
+        return None
+    delta_steps = after_steps - before_steps
+    if delta_steps <= 0.0:
+        return None
+    if metrics.first_token_ns > 0 and metrics.last_token_ns > metrics.first_token_ns:
+        dec_sec = (metrics.last_token_ns - metrics.first_token_ns) / 1e9
+    else:
+        dec_sec = metrics.e2e_ms / 1e3
+    return delta_steps / max(dec_sec, _MIN_OVERHEAD_BASE)
+
+
+async def _run_llg_case(ctx: _RunContext, case_key: str) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+
+    for _ in range(ctx.warmup):
+        await ctx.client.stream_chat_completion(_build_llg_payload(ctx, case_key, ctx.next_nonce()))
+
+    tok_s_samples: list[float] = []
+    steps_per_sec_samples: list[float] = []
+    itl_samples: list[float] = []
+    prompt_tokens_observed = 128
+    gen_tokens_observed = ctx.max_tokens
+    prom: dict[str, float] = {}
+    with VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller:
+        for _ in range(ctx.passes):
+            prom_before = await scrape_prometheus_metrics(ctx.client)
+            before_steps = _find_metric_by_suffix(prom_before, "decode_steps", "decode_steps_total")
+            metrics = await ctx.client.stream_chat_completion(_build_llg_payload(ctx, case_key, ctx.next_nonce()))
+            prom = await scrape_prometheus_metrics(ctx.client)
+            after_steps = _find_metric_by_suffix(prom, "decode_steps", "decode_steps_total")
+            if metrics.prompt_tokens > 0:
+                prompt_tokens_observed = metrics.prompt_tokens
+            emitted_gen = metrics.completion_tokens if metrics.completion_tokens > 0 else metrics.emitted_deltas
+            if emitted_gen > 0:
+                gen_tokens_observed = emitted_gen
+            tok_s_samples.append(compute_batch_decode_tok_s([metrics]))
+            itl_samples.extend(metrics.itl_ms_list)
+            step_rate = _compute_pass_steps_per_sec(before_steps, after_steps, metrics)
+            if step_rate is not None:
+                steps_per_sec_samples.append(step_rate)
+        poll = poller.stop()
+
+    if not itl_samples:
+        itl_samples = [0.0]
+
+    pinned_mib = _extract_metric_by_suffix(prom, "pinned_ram_peak_bytes") / _BYTES_PER_MIB
+    rss_mib = read_proc_vm_hwm_mib(ctx.server_pid)
+    tok_s_stats = compute_stats(tok_s_samples)
+    itl_stats = compute_stats(itl_samples)
+    mbu_pct: float | None = None
+    if steps_per_sec_samples:
+        steps_stats = compute_stats(steps_per_sec_samples)
+        mbu_pct = _compute_model_mbu(
+            ctx,
+            _MbuQuery(
+                l2_case_id=f"l2_{case_key}_tok_s",
+                tok_s_p50=steps_stats.p50,
+                batch_size=1,
+                prompt_tokens=prompt_tokens_observed,
+                gen_tokens=gen_tokens_observed,
+            ),
+            prom,
+        )
+    return [
+        _make_l3_case(
+            case_id=f"l3_{case_key}_tok_s",
+            metric="decode_throughput",
+            unit="tok/s",
+            direction="higher_is_better",
+            stats=tok_s_stats,
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=rss_mib,
+            mbu_pct=mbu_pct,
+        ),
+        _make_l3_case(
+            case_id=f"l3_{case_key}_itl_ms",
+            metric="itl",
+            unit="ms",
+            direction="lower_is_better",
+            stats=itl_stats,
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=rss_mib,
+        ),
+    ]
+
+
+def format_bench_result_json(doc: dict[str, Any]) -> str:
+    """Serialize bench_result.v1.json with sorted root keys and compact 1-line-per-case array."""
+    lines = ["{"]
+    sorted_keys = sorted(doc.keys())
+    for idx, key in enumerate(sorted_keys):
+        comma = "," if idx + 1 < len(sorted_keys) else ""
+        if key == "cases":
+            cases = doc["cases"]
+            if not cases:
+                lines.append(f'  "cases": []{comma}')
+            else:
+                lines.append('  "cases": [')
+                for c_idx, case in enumerate(cases):
+                    c_comma = "," if c_idx + 1 < len(cases) else ""
+                    compact = json.dumps(case, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                    lines.append(f"    {compact}{c_comma}")
+                lines.append(f"  ]{comma}")
+        else:
+            dumped = json.dumps(doc[key], indent=2, sort_keys=True, allow_nan=False)
+            indented = dumped.replace("\n", "\n  ")
+            lines.append(f"  {json.dumps(key)}: {indented}{comma}")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def _evaluate_overhead_row(
+    l3_id: str,
+    suffix: str,
+    l2_case: dict[str, Any],
+    l3_case: dict[str, Any],
+) -> tuple[str, str | None]:
+    l2_p50 = float(l2_case["p50"])
+    l3_p50 = float(l3_case["p50"])
+    unit = str(l3_case["unit"])
+    direction = str(l3_case["direction"])
+    gate = "-"
+    status = "INFO"
+    violation: str | None = None
+
+    if suffix in ("tg128_b1_tok_s", "tg128_b2_tok_s", "tg128_b4_tok_s"):
+        pct_change = ((l3_p50 - l2_p50) / max(l2_p50, _MIN_OVERHEAD_BASE)) * 100.0
+        delta_str = f"{pct_change:+.2f}%"
+        gate = f"> -{L3_DECODE_OVERHEAD_LIMIT_PCT:.1f}%"
+        if -pct_change >= L3_DECODE_OVERHEAD_LIMIT_PCT:
+            status = "FAIL"
+            violation = (
+                f"{l3_id}: decode overhead {-pct_change:.2f}% >= {L3_DECODE_OVERHEAD_LIMIT_PCT:.1f}% "
+                f"(L2={l2_p50:.2f}, L3={l3_p50:.2f} {unit})"
+            )
+        else:
+            status = "PASS"
+    elif suffix == "pp512_ttft_ms":
+        diff_ms = l3_p50 - l2_p50
+        delta_str = f"{diff_ms:+.3f} ms"
+        gate = f"< +{L3_TTFT_OVERHEAD_LIMIT_MS:.1f} ms"
+        if diff_ms >= L3_TTFT_OVERHEAD_LIMIT_MS:
+            status = "FAIL"
+            violation = (
+                f"{l3_id}: TTFT overhead {diff_ms:+.3f} ms >= +{L3_TTFT_OVERHEAD_LIMIT_MS:.1f} ms "
+                f"(L2={l2_p50:.3f}, L3={l3_p50:.3f} ms)"
+            )
+        else:
+            status = "PASS"
+    elif direction == "higher_is_better":
+        pct_change = ((l3_p50 - l2_p50) / max(l2_p50, _MIN_OVERHEAD_BASE)) * 100.0
+        delta_str = f"{pct_change:+.2f}%"
+    else:
+        delta_str = f"{l3_p50 - l2_p50:+.3f} {unit}"
+
+    row = f"| {l3_id} | {l3_case['metric']} ({unit}) | {l2_p50:.3f} | {l3_p50:.3f} | {delta_str} | {gate} | {status} |"
+    return row, violation
+
+
+def render_l3_vs_l2_overhead(l2_doc: dict[str, Any], l3_doc: dict[str, Any]) -> tuple[str, list[str]]:
+    """Compare L3 serving results against L2 C-ABI baseline and check Rust host overhead gates."""
+    l2_by_id = {c["id"]: c for c in l2_doc.get("cases", ()) if isinstance(c, dict) and isinstance(c.get("id"), str)}
+    rows: list[str] = [
+        "### L3 vs L2 Rust Host Overhead",
+        "",
+        "| Case | Metric | L2 p50 | L3 p50 | Delta | Gate | Status |",
+        "| :--- | :--- | ---: | ---: | ---: | :---: | :---: |",
+    ]
+    violations: list[str] = []
+
+    for l3_case in l3_doc.get("cases", ()):
+        if not isinstance(l3_case, dict):
+            continue
+        l3_id = str(l3_case["id"])
+        suffix = l3_id.removeprefix("l3_")
+        l2_case = l2_by_id.get(f"l2_{suffix}")
+        if l2_case is None:
+            continue
+        row, violation = _evaluate_overhead_row(l3_id, suffix, l2_case, l3_case)
+        rows.append(row)
+        if violation is not None:
+            violations.append(violation)
+
+    rows.append("")
+    if violations:
+        rows.append(f"Overhead Gate: FAIL ({len(violations)} violation(s))")
+        rows.extend(f"- {item}" for item in violations)
+    else:
+        rows.append("Overhead Gate: PASS")
+    return "\n".join(rows), violations
+
+
+def _validate_serve_config(config: ServeBenchConfig) -> None:
+    if config.url is None and config.warp_bin is None:
+        raise ValueError("specify either --url or --warp-bin + --model-path")
+    if config.url is not None and config.warp_bin is not None:
+        raise ValueError("cannot specify both --url and --warp-bin")
+    if config.warmup < 0:
+        raise ValueError("--warmup must be >= 0")
+    if config.passes < 1:
+        raise ValueError("--passes must be >= 1")
+    if config.max_tokens < 1:
+        raise ValueError("--max-tokens must be >= 1")
+
+
+async def _execute_l3_cases(ctx: _RunContext, case_keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    cases_out: list[dict[str, Any]] = []
+    batch_map = {"tg128_b1": 1, "tg128_b2": 2, "tg128_b4": 4}
+    for case_key in case_keys:
+        if case_key == "pp512":
+            cases_out.extend(await _run_pp512_case(ctx))
+        elif case_key in batch_map:
+            cases_out.extend(await _run_decode_batch_case(ctx, batch_map[case_key]))
+        elif case_key in ("tg128_b1_llg_json", "tg128_b1_llg_tools"):
+            cases_out.extend(await _run_llg_case(ctx, case_key))
+    return cases_out
+
+
+def _assemble_l3_document(meta: dict[str, Any], cases_out: list[dict[str, Any]]) -> dict[str, Any]:
+    combined_reasons = 0
+    for case in cases_out:
+        telemetry = case.get("telemetry")
+        if isinstance(telemetry, dict):
+            combined_reasons |= int(telemetry.get("clocks_event_reasons", 0))
+    return {
+        "schema_version": 1,
+        "git_sha": meta["git_sha"],
+        "build_type": meta["build_type"],
+        "cuda_version": meta["cuda_version"],
+        "driver_version": meta["driver_version"],
+        "gpu_name": meta["gpu_name"],
+        "gpu_slug": meta["gpu_slug"],
+        "sm_count": meta["sm_count"],
+        "vram_usable_mib": meta["vram_usable_mib"],
+        "cpu_model": meta["cpu_model"],
+        "cpu_isa": meta["cpu_isa"],
+        "prober_roofline": meta["prober_roofline"],
+        "throttled": is_throttled(combined_reasons),
+        "clocks_event_reasons": combined_reasons,
+        "model_id": meta["model_id"],
+        "model_sha256": meta["model_sha256"],
+        "cases": cases_out,
+    }
+
+
+async def run_l3_bench_async(
+    config: ServeBenchConfig,
+    *,
+    monitor: NvmlMonitor | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Execute the L3 benchmark suite against an already-running or auto-launched server."""
+    _validate_serve_config(config)
+    l2_baseline = load_json(config.l2_baseline_path) if config.l2_baseline_path is not None else None
+    meta = resolve_run_metadata(config, l2_baseline)
+
+    owned_monitor = monitor is None
+    if monitor is None:
+        monitor = (
+            NvmlMonitor.try_open(library_path="__disabled__")
+            if config.no_nvml
+            else NvmlMonitor.try_open(device_index=config.device_index, pci_bus_id=meta.get("pci_bus_id"))
+        )
+
+    with contextlib.ExitStack() as stack:
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            if config.warp_bin is not None:
+                stderr_file = stack.enter_context(tempfile.TemporaryFile())
+                proc, base_url = _launch_warp_server(config, stderr_file=stderr_file)
+                server_pid: int | None = proc.pid
+                await wait_for_health(
+                    base_url,
+                    api_key=config.api_key,
+                    proc=proc,
+                    stderr_file=stderr_file,
+                    timeout_s=config.startup_timeout_s,
+                )
+            elif config.url is not None:
+                base_url = config.url
+                server_pid = config.server_pid
+            else:
+                raise ValueError("specify either --url or --warp-bin + --model-path")
+
+            async with KeepAliveHttpClient(base_url, api_key=config.api_key, timeout_s=config.timeout_s) as client:
+                resolved_model = meta["model_id"] or await _detect_model_id_from_server(client) or DEFAULT_L2_MODEL_ID
+                meta["model_id"] = resolved_model
+                ctx = _RunContext(
+                    client=client,
+                    monitor=monitor,
+                    model_id=resolved_model,
+                    server_pid=server_pid,
+                    warmup=config.warmup,
+                    passes=config.passes,
+                    max_tokens=config.max_tokens,
+                    gddr7_bw_gbs=_extract_gddr7_bw(meta),
+                    active_weight_bytes=config.active_weight_bytes,
+                    l2_baseline=l2_baseline,
+                )
+                cases_out = await _execute_l3_cases(ctx, config.cases)
+
+            return _assemble_l3_document(meta, cases_out), l2_baseline
+        finally:
+            if proc is not None:
+                terminate_process(proc)
+            if owned_monitor:
+                monitor.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Benchmark Warp OpenAI /v1/chat/completions SSE serving (L3).")
+    parser.add_argument("--url", type=str, default=None, help="Base URL of an already-running server.")
+    parser.add_argument("--warp-bin", type=Path, default=None, help="Path to warp binary to auto-launch 'warp serve'.")
+    parser.add_argument("--model-path", type=Path, default=None, help="Path to .warp model file.")
+    parser.add_argument("--bind", type=str, default="127.0.0.1", help="Bind address when launching --warp-bin.")
+    parser.add_argument("--port", type=int, default=8080, help="Port when launching --warp-bin.")
+    parser.add_argument("--api-key", type=str, default=None, help="Optional Bearer API key.")
+    parser.add_argument("--server-pid", type=int, default=None, help="Optional PID of external server for RSS/VRAM.")
+    parser.add_argument(
+        "--server-arg",
+        action="append",
+        default=[],
+        help="Extra flag passed verbatim to 'warp serve' (repeatable).",
+    )
+    parser.add_argument("--startup-timeout", type=float, default=180.0, help="Seconds to wait for /health.")
+    parser.add_argument("--model", type=str, default=None, help="Model ID sent in OpenAI requests.")
+    parser.add_argument(
+        "--cases",
+        type=str,
+        default=None,
+        help=f"Comma-separated subset of cases ({', '.join(L3_VALID_CASES)}).",
+    )
+    parser.add_argument("--warmup", type=int, default=1, help="Warmup passes per case (default: 1).")
+    parser.add_argument("--passes", type=int, default=5, help="Measured passes per case (default: 5).")
+    parser.add_argument("--max-tokens", type=int, default=128, help="Decode max_tokens override (default: 128).")
+    parser.add_argument("--timeout", type=float, default=120.0, help="Per-request timeout in seconds.")
+    parser.add_argument(
+        "--build",
+        type=Path,
+        default=REPO_ROOT / "build",
+        help="CMake build dir containing warp-probe.",
+    )
+    parser.add_argument("--probe-bin", type=Path, default=None, help="Explicit path to warp-probe binary.")
+    parser.add_argument("--no-probe", action="store_true", help="Skip invoking warp-probe.")
+    parser.add_argument("--no-nvml", action="store_true", help="Disable NVML polling.")
+    parser.add_argument("--device", type=int, default=0, help="GPU device index for NVML (default: 0).")
+    parser.add_argument("--build-type", type=str, default="Release", help="build_type metadata value.")
+    parser.add_argument("--active-weight-bytes", type=int, default=None, help="Override active weight bytes for MBU%%.")
+    parser.add_argument(
+        "--l2-baseline",
+        type=Path,
+        default=None,
+        help="L2 baseline JSON for roofline & overhead check.",
+    )
+    parser.add_argument(
+        "--strict-overhead",
+        action="store_true",
+        help="Exit 1 if L3 vs L2 overhead exceeds <2.0%% decode or <1.5 ms TTFT (or throttled).",
+    )
+    parser.add_argument("--output", type=Path, default=None, help="Write bench_result.v1.json to path.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        selected_cases = parse_l3_case_filter(args.cases)
+        config = ServeBenchConfig(
+            url=args.url,
+            warp_bin=args.warp_bin,
+            model_path=args.model_path,
+            bind=args.bind,
+            port=args.port,
+            api_key=args.api_key,
+            server_pid=args.server_pid,
+            server_args=tuple(args.server_arg),
+            startup_timeout_s=args.startup_timeout,
+            model_id=args.model,
+            cases=selected_cases,
+            warmup=args.warmup,
+            passes=args.passes,
+            max_tokens=args.max_tokens,
+            timeout_s=args.timeout,
+            build_dir=args.build,
+            probe_bin=args.probe_bin,
+            no_probe=args.no_probe,
+            no_nvml=args.no_nvml,
+            device_index=args.device,
+            build_type=args.build_type,
+            active_weight_bytes=args.active_weight_bytes,
+            l2_baseline_path=args.l2_baseline,
+            strict_overhead=args.strict_overhead,
+            output_path=args.output,
+        )
+        result_doc, l2_baseline = asyncio.run(run_l3_bench_async(config))
+    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    serialized = format_bench_result_json(result_doc)
+    if config.output_path is not None:
+        config.output_path.parent.mkdir(parents=True, exist_ok=True)
+        config.output_path.write_text(serialized, encoding="utf-8")
+    else:
+        print(serialized, end="")
+
+    if l2_baseline is not None:
+        summary_md, violations = render_l3_vs_l2_overhead(l2_baseline, result_doc)
+        print(summary_md)
+        if config.strict_overhead and (violations or result_doc["throttled"]):
+            return 1
+    elif config.strict_overhead and result_doc["throttled"]:
+        print("error: benchmark run was throttled (throttled=true)", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,6 +1,7 @@
 #include "warp/hash.hpp"
 #include "warp/safetensors.hpp"
 #include "warp/warp_format.hpp"
+#include "warp/warp_format_c.h"
 #include "warp/warp_verify.hpp"
 #include "warp/warp_vocab.hpp"
 
@@ -23,6 +24,7 @@
 #include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -1910,6 +1912,205 @@ TEST(WarpVocabTableTest, ParsesDecodesAndPrecomputesTokenFlags) {
         WarpVocabTable::parse_tokenizer_json(
             R"({"model":{"vocab":{"a":0}},"added_tokens":[{"id":1,"content":"x"},{"id":1,"content":"y"}]})")
             .ok());
+}
+
+TEST(WarpFormatCShimTest, OpenHeaderReadSectionAndErrorPaths) {
+    const ScopedTempDir tmp(std::filesystem::temp_directory_path());
+    const std::filesystem::path warp_path = tmp.path / "shim_test.warp";
+    const std::string meta_json = R"({"model_type":"test_arch","vocab_size":1024})";
+    const std::string tok_json = R"({"version":"1.0","model":{"vocab":{"a":0,"b":1}}})";
+
+    WarpWriteSummary summary{};
+    {
+        auto writer = WarpWriter::create(warp_path, WarpArchId::GEMMA4_UNIFIED);
+        ASSERT_TRUE(writer.ok()) << writer.error;
+        ASSERT_TRUE(writer.value
+                        ->write_section("meta", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(meta_json)))
+                        .ok());
+        ASSERT_TRUE(writer.value
+                        ->write_section("tokenizer", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(tok_json)))
+                        .ok());
+        auto fin = writer.value->finalize();
+        ASSERT_TRUE(fin.ok()) << fin.error;
+        summary = std::move(*fin.value);
+    }
+
+    // NULL-safe close and invalid open arguments.
+    warp_format_close(nullptr);
+    warp_format_file_t* file = nullptr;
+    EXPECT_EQ(warp_format_open(nullptr, &file), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(file, nullptr);
+    EXPECT_EQ(warp_format_open("", &file), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_format_open(warp_path.c_str(), nullptr), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_format_open((tmp.path / "does_not_exist.warp").c_str(), &file), WARP_ERR_IO);
+    EXPECT_EQ(file, nullptr);
+
+    // Corrupt / truncated file returns WARP_ERR_FORMAT.
+    const std::filesystem::path bad_path = tmp.path / "corrupt.warp";
+    {
+        std::ofstream out(bad_path, std::ios::binary | std::ios::trunc);
+        out.write("NOTWARP", 7);
+    }
+    EXPECT_EQ(warp_format_open(bad_path.c_str(), &file), WARP_ERR_FORMAT);
+    EXPECT_EQ(file, nullptr);
+
+    // Valid open and header inspection.
+    ASSERT_EQ(warp_format_open(warp_path.c_str(), &file), WARP_OK);
+    ASSERT_NE(file, nullptr);
+
+    warp_format_header_info_t hdr{};
+    EXPECT_EQ(warp_format_header(nullptr, &hdr), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_format_header(file, nullptr), WARP_ERR_INVALID_ARG);
+    hdr.struct_size = 0U;
+    EXPECT_EQ(warp_format_header(file, &hdr), WARP_ERR_STRUCT_SIZE);
+    hdr.struct_size = sizeof(hdr) - 1U;
+    EXPECT_EQ(warp_format_header(file, &hdr), WARP_ERR_STRUCT_SIZE);
+    hdr.struct_size = sizeof(hdr) + 1U;
+    EXPECT_EQ(warp_format_header(file, &hdr), WARP_ERR_STRUCT_SIZE);
+
+    std::memset(&hdr, 0xA5, sizeof(hdr));
+    hdr.struct_size = sizeof(hdr);
+    ASSERT_EQ(warp_format_header(file, &hdr), WARP_OK);
+    EXPECT_EQ(hdr.version, kWarpVersion);
+    EXPECT_EQ(hdr.arch_id, static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED));
+    EXPECT_EQ(hdr.section_count, 2U);
+    EXPECT_EQ(hdr.file_size, summary.file_size);
+    EXPECT_EQ(hdr.header_crc32c, summary.header_crc32c);
+    EXPECT_EQ(hdr.reserved, 0U);
+    EXPECT_EQ(std::memcmp(hdr.header_sha256, summary.header_sha256.data(), 32U), 0);
+
+    // Section size queries and error paths.
+    uint64_t sec_bytes = 999ULL;
+    EXPECT_EQ(warp_format_section_size(nullptr, "meta", &sec_bytes), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_format_section_size(file, nullptr, &sec_bytes), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_format_section_size(file, "", &sec_bytes), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_format_section_size(file, "meta", nullptr), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_format_section_size(file, "missing", &sec_bytes), WARP_ERR_NOT_FOUND);
+    EXPECT_EQ(sec_bytes, 0ULL);
+
+    ASSERT_EQ(warp_format_section_size(file, "meta", &sec_bytes), WARP_OK);
+    EXPECT_EQ(sec_bytes, meta_json.size());
+
+    // Section read error paths and sentinel-prefilled valid read.
+    uint64_t read_bytes = 999ULL;
+    std::vector<char> small_buf(meta_json.size() - 1U, static_cast<char>(0xA5));
+    EXPECT_EQ(
+        warp_format_read_section(nullptr, "meta", small_buf.data(), small_buf.size(), &read_bytes),
+        WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(
+        warp_format_read_section(file, nullptr, small_buf.data(), small_buf.size(), &read_bytes),
+        WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_format_read_section(file, "", small_buf.data(), small_buf.size(), &read_bytes),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_format_read_section(file, "meta", small_buf.data(), small_buf.size(), nullptr),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(
+        warp_format_read_section(file, "missing", small_buf.data(), small_buf.size(), &read_bytes),
+        WARP_ERR_NOT_FOUND);
+    EXPECT_EQ(warp_format_read_section(file, "meta", nullptr, meta_json.size(), &read_bytes),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(
+        warp_format_read_section(file, "meta", small_buf.data(), small_buf.size(), &read_bytes),
+        WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(read_bytes, 0ULL);
+
+    std::string meta_out(meta_json.size(), static_cast<char>(0xA5));
+    ASSERT_EQ(warp_format_read_section(file, "meta", meta_out.data(), meta_out.size(), &read_bytes),
+              WARP_OK);
+    EXPECT_EQ(read_bytes, meta_json.size());
+    EXPECT_EQ(meta_out, meta_json);
+
+    std::string tok_out(tok_json.size(), static_cast<char>(0xA5));
+    ASSERT_EQ(
+        warp_format_read_section(file, "tokenizer", tok_out.data(), tok_out.size(), &read_bytes),
+        WARP_OK);
+    EXPECT_EQ(read_bytes, tok_json.size());
+    EXPECT_EQ(tok_out, tok_json);
+
+    warp_format_close(file);
+}
+
+TEST(WarpFormatCShimTest, ConcurrentMultiThreadedSectionReads) {
+    const ScopedTempDir tmp(std::filesystem::temp_directory_path());
+    const std::filesystem::path warp_path = tmp.path / "shim_mt.warp";
+
+    std::string meta_json = R"({"model_type":"concurrent_test","payload":")";
+    meta_json.append(8192U, 'M');
+    meta_json.append("\"}");
+
+    std::string tok_json = R"({"vocab":")";
+    tok_json.append(16384U, 'T');
+    tok_json.append("\"}");
+
+    {
+        auto writer = WarpWriter::create(warp_path, WarpArchId::GEMMA4_UNIFIED);
+        ASSERT_TRUE(writer.ok()) << writer.error;
+        ASSERT_TRUE(writer.value
+                        ->write_section("meta", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(meta_json)))
+                        .ok());
+        ASSERT_TRUE(writer.value
+                        ->write_section("tokenizer", kWarpAlign4K,
+                                        std::as_bytes(std::span<const char>(tok_json)))
+                        .ok());
+        ASSERT_TRUE(writer.value->finalize().ok());
+    }
+
+    warp_format_file_t* file = nullptr;
+    ASSERT_EQ(warp_format_open(warp_path.c_str(), &file), WARP_OK);
+    ASSERT_NE(file, nullptr);
+
+    constexpr int kNumThreads = 4;
+    constexpr int kItersPerThread = 64;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kNumThreads);
+
+    for (int t = 0; t < kNumThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            std::string meta_buf(meta_json.size(), '\0');
+            std::string tok_buf(tok_json.size(), '\0');
+            for (int i = 0; i < kItersPerThread; ++i) {
+                warp_format_header_info_t hdr{};
+                hdr.struct_size = sizeof(hdr);
+                if (warp_format_header(file, &hdr) != WARP_OK || hdr.section_count != 2U) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+
+                uint64_t sz = 0ULL;
+                if (((t + i) & 1) == 0) {
+                    std::memset(meta_buf.data(), 0x5A, meta_buf.size());
+                    if (warp_format_section_size(file, "meta", &sz) != WARP_OK ||
+                        sz != meta_json.size() ||
+                        warp_format_read_section(file, "meta", meta_buf.data(), meta_buf.size(),
+                                                 &sz) != WARP_OK ||
+                        sz != meta_json.size() || meta_buf != meta_json) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                } else {
+                    std::memset(tok_buf.data(), 0x5A, tok_buf.size());
+                    if (warp_format_section_size(file, "tokenizer", &sz) != WARP_OK ||
+                        sz != tok_json.size() ||
+                        warp_format_read_section(file, "tokenizer", tok_buf.data(), tok_buf.size(),
+                                                 &sz) != WARP_OK ||
+                        sz != tok_json.size() || tok_buf != tok_json) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    for (std::thread& w : workers) {
+        w.join();
+    }
+    warp_format_close(file);
+    EXPECT_EQ(failures.load(), 0);
 }
 
 } // namespace

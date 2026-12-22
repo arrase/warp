@@ -9,6 +9,45 @@
 #include <vector>
 
 namespace warp::scheduler {
+namespace {
+
+[[nodiscard]] constexpr bool is_kv_capacity_error(warp_status_t st) noexcept {
+    return st == WARP_REFUSED_CAPACITY || st == WARP_ERR_OUT_OF_MEMORY;
+}
+
+[[nodiscard]] constexpr bool is_unstarted_prefill(const RequestSlot& slot) noexcept {
+    return slot.phase == SlotPhase::Prefilling && slot.prefilled_tokens == slot.prefix_hit_tokens;
+}
+
+void fill_prefill_plan(size_t slot_idx, const RequestSlot& slot, int q_offset, int chunk_len,
+                       int prompt_len, StepPlan& out_plan) {
+    out_plan.kind = StepKind::PrefillChunk;
+    out_plan.prefill.slot_idx = slot_idx;
+    out_plan.prefill.request_id = slot.request_id;
+    out_plan.prefill.q_offset = q_offset;
+    out_plan.prefill.chunk_len = chunk_len;
+    out_plan.prefill.kv_len_after = q_offset + chunk_len;
+    const std::span<const int32_t> chunk_span =
+        slot.prompt_span().subspan(static_cast<size_t>(q_offset), static_cast<size_t>(chunk_len));
+    out_plan.prefill.chunk_tokens.assign(chunk_span.begin(), chunk_span.end());
+    out_plan.prefill.is_final_prompt_chunk = (out_plan.prefill.kv_len_after == prompt_len);
+}
+
+[[nodiscard]] GenerationRequest request_from_slot(RequestSlot& slot) {
+    GenerationRequest req{};
+    req.request_id = slot.request_id;
+    req.prompt_tokens = std::move(slot.prompt_tokens);
+    req.prompt_tokens_view = slot.prompt_tokens_view;
+    req.max_new_tokens = slot.max_new_tokens;
+    req.sampling = std::move(slot.sampling);
+    req.reasoning = slot.reasoning;
+    req.grammar_matcher = slot.grammar_matcher;
+    req.grammar_after_thought = slot.grammar_after_thought;
+    req.grammar_lazy_tool_trigger = slot.grammar_lazy_tool_trigger;
+    return req;
+}
+
+} // namespace
 
 int select_decode_bucket(int live_rows, int max_batch) noexcept {
     if (live_rows <= 0 || max_batch <= 0) {
@@ -115,8 +154,9 @@ bool SchedulerCore::has_request_id(uint64_t request_id) const noexcept {
 }
 
 warp_status_t SchedulerCore::submit(const GenerationRequest& req) {
-    if (req.prompt_tokens.empty() || req.max_new_tokens < 0 ||
-        std::cmp_greater(req.prompt_tokens.size(), config_.max_context_tokens) ||
+    const std::span<const int32_t> prompt = req.prompt_span();
+    if (prompt.empty() || req.max_new_tokens < 0 ||
+        std::cmp_greater(prompt.size(), config_.max_context_tokens) ||
         has_request_id(req.request_id)) {
         return WARP_ERR_INVALID_ARG;
     }
@@ -126,6 +166,11 @@ warp_status_t SchedulerCore::submit(const GenerationRequest& req) {
 }
 
 void SchedulerCore::admit_waiting() {
+    if (kv_admission_blocked_ && active_slot_count() > 0U) {
+        return;
+    }
+    kv_admission_blocked_ = false;
+
     while (!waiting_.empty()) {
         size_t free_idx = slots_.size();
         for (size_t i = 0U; i < slots_.size(); ++i) {
@@ -145,7 +190,9 @@ void SchedulerCore::admit_waiting() {
         slot = RequestSlot{};
         slot.phase = SlotPhase::Prefilling;
         slot.request_id = req.request_id;
+        slot.admission_seq = ++next_admission_seq_;
         slot.prompt_tokens = std::move(req.prompt_tokens);
+        slot.prompt_tokens_view = req.prompt_tokens_view;
         slot.max_new_tokens = req.max_new_tokens;
         slot.sampling = std::move(req.sampling);
         slot.reasoning = req.reasoning;
@@ -154,7 +201,7 @@ void SchedulerCore::admit_waiting() {
         slot.grammar_lazy_tool_trigger = req.grammar_lazy_tool_trigger;
 
         const int hit_tokens = config_.enable_prefix_cache
-                                   ? prefix_cache_.lookup_and_pin(slot.prompt_tokens, slot.kv_state)
+                                   ? prefix_cache_.lookup_and_pin(slot.prompt_span(), slot.kv_state)
                                    : 0;
         if (hit_tokens > 0) {
             ++prefix_cache_hits_;
@@ -179,39 +226,136 @@ bool SchedulerCore::can_use_graph_for_bucket(int bucket_rows) const noexcept {
     return graphs_budget_.available_bytes() >= kEstimatedBytesPerGraph;
 }
 
+void SchedulerCore::rollback_prefix_cache_stats(const RequestSlot& slot) noexcept {
+    if (slot.prefix_hit_tokens > 0) {
+        --prefix_cache_hits_;
+        prefix_cache_hit_tokens_ -= static_cast<uint64_t>(slot.prefix_hit_tokens);
+    } else {
+        --prefix_cache_misses_;
+    }
+}
+
+void SchedulerCore::defer_slot(size_t slot_idx, std::vector<DeferredSlot>& deferred) {
+    RequestSlot& slot = slots_[slot_idx];
+    rollback_prefix_cache_stats(slot);
+    deferred.push_back(DeferredSlot{
+        .admission_seq = slot.admission_seq,
+        .req = request_from_slot(slot),
+    });
+    release_slot(slot_idx);
+    kv_admission_blocked_ = true;
+}
+
+bool SchedulerCore::defer_unstarted_prefills(size_t exclude_idx, uint64_t min_admission_seq,
+                                             std::vector<DeferredSlot>& deferred) {
+    bool deferred_any = false;
+    for (size_t j = 0U; j < slots_.size(); ++j) {
+        if (j != exclude_idx && is_unstarted_prefill(slots_[j]) &&
+            slots_[j].admission_seq >= min_admission_seq) {
+            defer_slot(j, deferred);
+            deferred_any = true;
+        }
+    }
+    return deferred_any;
+}
+
+void SchedulerCore::restore_deferred_to_waiting(std::vector<DeferredSlot>& deferred) {
+    if (deferred.empty()) {
+        return;
+    }
+    std::ranges::sort(deferred, [](const DeferredSlot& a, const DeferredSlot& b) noexcept {
+        return a.admission_seq > b.admission_seq;
+    });
+    for (DeferredSlot& entry : deferred) {
+        waiting_.push_front(std::move(entry.req));
+    }
+}
+
+warp_status_t SchedulerCore::reject_slot_capacity(size_t slot_idx, StepPlan& out_plan) {
+    const uint64_t rejected_id = slots_[slot_idx].request_id;
+    release_slot(slot_idx);
+    kv_admission_blocked_ = (active_slot_count() > 0U);
+    out_plan.kind = StepKind::CapacityReject;
+    out_plan.reject = CapacityRejectPlan{
+        .slot_idx = slot_idx,
+        .request_id = rejected_id,
+        .status = WARP_REFUSED_CAPACITY,
+    };
+    return WARP_OK;
+}
+
+std::optional<warp_status_t>
+SchedulerCore::try_plan_prefill_slot(size_t slot_idx, std::vector<DeferredSlot>& deferred,
+                                     StepPlan& out_plan) {
+    RequestSlot& slot = slots_[slot_idx];
+    const auto prompt_len = static_cast<int>(slot.prompt_span().size());
+    const int remaining = prompt_len - slot.prefilled_tokens;
+    const int chunk_len = std::min(remaining, std::max(1, config_.max_chunk_tokens));
+    const int q_offset = slot.prefilled_tokens;
+
+    warp_status_t st = prefix_cache_.allocate_blocks_for_range(slot.kv_state, q_offset, chunk_len);
+    if (st != WARP_OK && is_kv_capacity_error(st)) {
+        const uint64_t min_seq = is_unstarted_prefill(slot) ? (slot.admission_seq + 1ULL) : 0ULL;
+        if (defer_unstarted_prefills(slot_idx, min_seq, deferred)) {
+            st = prefix_cache_.allocate_blocks_for_range(slot.kv_state, q_offset, chunk_len);
+        }
+    }
+    if (st != WARP_OK) {
+        if (is_kv_capacity_error(st)) {
+            if (is_unstarted_prefill(slot) && active_slot_count() > 1U) {
+                defer_slot(slot_idx, deferred);
+                return std::nullopt;
+            }
+            return reject_slot_capacity(slot_idx, out_plan);
+        }
+        return st;
+    }
+
+    fill_prefill_plan(slot_idx, slot, q_offset, chunk_len, prompt_len, out_plan);
+    return WARP_OK;
+}
+
 warp_status_t SchedulerCore::plan_next_step(StepPlan& out_plan) {
     out_plan = StepPlan{};
     admit_waiting();
 
+    std::vector<DeferredSlot> deferred;
+    const warp_status_t st = plan_next_step_impl(out_plan, deferred);
+    restore_deferred_to_waiting(deferred);
+    return st;
+}
+
+warp_status_t SchedulerCore::plan_next_step_impl(StepPlan& out_plan,
+                                                 std::vector<DeferredSlot>& deferred) {
     // Strict P1/P2 separation: prioritize P1 chunked prefill before P2 decode batches.
+    // Run already-started prefills first so an unstarted newcomer cannot starve a mid-prefill
+    // request, then try unstarted prefills in admission FIFO order.
+    std::vector<size_t> unstarted_prefills;
     for (size_t i = 0U; i < slots_.size(); ++i) {
-        RequestSlot& slot = slots_[i];
-        if (slot.phase != SlotPhase::Prefilling) {
+        if (slots_[i].phase != SlotPhase::Prefilling) {
             continue;
         }
-        const auto prompt_len = static_cast<int>(slot.prompt_tokens.size());
-        const int remaining = prompt_len - slot.prefilled_tokens;
-        const int chunk_len = std::min(remaining, std::max(1, config_.max_chunk_tokens));
-        const int q_offset = slot.prefilled_tokens;
-
-        if (const warp_status_t st =
-                prefix_cache_.allocate_blocks_for_range(slot.kv_state, q_offset, chunk_len);
-            st != WARP_OK) {
-            return st;
+        if (is_unstarted_prefill(slots_[i])) {
+            unstarted_prefills.push_back(i);
+            continue;
         }
+        if (const std::optional<warp_status_t> res = try_plan_prefill_slot(i, deferred, out_plan);
+            res.has_value()) {
+            return *res;
+        }
+    }
 
-        out_plan.kind = StepKind::PrefillChunk;
-        out_plan.prefill.slot_idx = i;
-        out_plan.prefill.request_id = slot.request_id;
-        out_plan.prefill.q_offset = q_offset;
-        out_plan.prefill.chunk_len = chunk_len;
-        out_plan.prefill.kv_len_after = q_offset + chunk_len;
-        out_plan.prefill.chunk_tokens.assign(
-            slot.prompt_tokens.begin() + static_cast<std::ptrdiff_t>(q_offset),
-            slot.prompt_tokens.begin() + static_cast<std::ptrdiff_t>(q_offset) +
-                static_cast<std::ptrdiff_t>(chunk_len));
-        out_plan.prefill.is_final_prompt_chunk = (out_plan.prefill.kv_len_after == prompt_len);
-        return WARP_OK;
+    std::ranges::sort(unstarted_prefills, [this](size_t a, size_t b) noexcept {
+        return slots_[a].admission_seq < slots_[b].admission_seq;
+    });
+    for (const size_t i : unstarted_prefills) {
+        if (slots_[i].phase != SlotPhase::Prefilling) {
+            continue;
+        }
+        if (const std::optional<warp_status_t> res = try_plan_prefill_slot(i, deferred, out_plan);
+            res.has_value()) {
+            return *res;
+        }
     }
 
     // Collect all active P2 decode slots.
@@ -252,9 +396,16 @@ warp_status_t SchedulerCore::plan_next_step(StepPlan& out_plan) {
             any_ff_packed = any_ff_packed || (ff_count > 0);
         }
         const int row_count = 1 + ff_count;
-        if (const warp_status_t st =
-                prefix_cache_.allocate_blocks_for_range(slot.kv_state, slot.kv_len, row_count);
-            st != WARP_OK) {
+        warp_status_t st =
+            prefix_cache_.allocate_blocks_for_range(slot.kv_state, slot.kv_len, row_count);
+        if (st != WARP_OK && is_kv_capacity_error(st) &&
+            defer_unstarted_prefills(idx, 0ULL, deferred)) {
+            st = prefix_cache_.allocate_blocks_for_range(slot.kv_state, slot.kv_len, row_count);
+        }
+        if (st != WARP_OK) {
+            if (is_kv_capacity_error(st)) {
+                return reject_slot_capacity(idx, out_plan);
+            }
             return st;
         }
 
@@ -322,7 +473,7 @@ warp_status_t SchedulerCore::complete_prefill_chunk(const PrefillPlan& plan,
 
     if (config_.enable_prefix_cache) {
         if (const warp_status_t st =
-                prefix_cache_.publish_prefix_blocks(slot.kv_state, slot.prompt_tokens, slot.kv_len);
+                prefix_cache_.publish_prefix_blocks(slot.kv_state, slot.prompt_span(), slot.kv_len);
             st != WARP_OK) {
             return st;
         }
@@ -419,6 +570,7 @@ void SchedulerCore::release_slot(size_t slot_idx) {
     RequestSlot& slot = slots_[slot_idx];
     prefix_cache_.release_sequence(slot.kv_state);
     slot = RequestSlot{};
+    kv_admission_blocked_ = false;
 }
 
 warp_status_t SchedulerCore::cancel(uint64_t request_id) {
@@ -441,6 +593,7 @@ warp_status_t SchedulerCore::cancel(uint64_t request_id) {
 
 void SchedulerCore::clear_cache() {
     prefix_cache_.clear();
+    kv_admission_blocked_ = false;
 }
 
 void SchedulerCore::enqueue_ff_tokens(size_t slot_idx, std::span<const int32_t> tokens,

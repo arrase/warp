@@ -53,23 +53,23 @@ class SpscRing {
         const uint64_t head = prod_.head.load(std::memory_order_relaxed);
         uint64_t free = capacity_ - (head - prod_.tail_cache);
         if (free < min_needed) {
-            prod_.tail_cache = cons_.tail.load(std::memory_order_acquire);
+            prod_.tail_cache = cons_.tail.load(std::memory_order_seq_cst);
             free = capacity_ - (head - prod_.tail_cache);
         }
         return free;
     }
 
-    // Consumer-only: returns true when the ring is empty as observed via an acquire load of head.
+    // Consumer-only: returns true when the ring is empty as observed via a seq_cst load of head.
     [[nodiscard]] bool empty_acquire() const noexcept {
         const uint64_t tail = cons_.tail.load(std::memory_order_relaxed);
-        const uint64_t head = prod_.head.load(std::memory_order_acquire);
+        const uint64_t head = prod_.head.load(std::memory_order_seq_cst);
         return head == tail;
     }
 
     // Thread-safe approximate occupancy for telemetry/metrics.
     [[nodiscard]] uint64_t occupancy_approx() const noexcept {
-        const uint64_t tail = cons_.tail.load(std::memory_order_acquire);
-        const uint64_t head = prod_.head.load(std::memory_order_acquire);
+        const uint64_t tail = cons_.tail.load(std::memory_order_seq_cst);
+        const uint64_t head = prod_.head.load(std::memory_order_seq_cst);
         if (head <= tail) {
             return 0ULL;
         }
@@ -80,17 +80,17 @@ class SpscRing {
     [[nodiscard]] bool try_push(const warp_event_t& event) noexcept {
         const uint64_t head = prod_.head.load(std::memory_order_relaxed);
         if (capacity_ - (head - prod_.tail_cache) == 0ULL) {
-            prod_.tail_cache = cons_.tail.load(std::memory_order_acquire);
+            prod_.tail_cache = cons_.tail.load(std::memory_order_seq_cst);
             if (capacity_ - (head - prod_.tail_cache) == 0ULL) {
                 return false;
             }
         }
         slots_[static_cast<size_t>(head & mask_)] = event;
-        prod_.head.store(head + 1ULL, std::memory_order_release);
+        prod_.head.store(head + 1ULL, std::memory_order_seq_cst);
         return true;
     }
 
-    // Producer-only: lossless all-or-nothing batch push with a single release store of head.
+    // Producer-only: lossless all-or-nothing batch push with a single seq_cst store of head.
     [[nodiscard]] bool try_push_batch(std::span<const warp_event_t> events) noexcept {
         if (events.empty()) {
             return true;
@@ -98,7 +98,7 @@ class SpscRing {
         const auto n = static_cast<uint64_t>(events.size());
         const uint64_t head = prod_.head.load(std::memory_order_relaxed);
         if (capacity_ - (head - prod_.tail_cache) < n) {
-            prod_.tail_cache = cons_.tail.load(std::memory_order_acquire);
+            prod_.tail_cache = cons_.tail.load(std::memory_order_seq_cst);
             if (capacity_ - (head - prod_.tail_cache) < n) {
                 return false;
             }
@@ -113,12 +113,12 @@ class SpscRing {
                         static_cast<size_t>(second) * sizeof(warp_event_t));
         }
 
-        prod_.head.store(head + n, std::memory_order_release);
+        prod_.head.store(head + n, std::memory_order_seq_cst);
         return true;
     }
 
     // Consumer-only: batch drain copying up to out.size() events in at most two memcpy calls with
-    // a single release store of tail.
+    // a single seq_cst store of tail.
     [[nodiscard]] size_t drain_batch(std::span<warp_event_t> out) noexcept {
         if (out.empty()) {
             return 0U;
@@ -126,7 +126,7 @@ class SpscRing {
         const uint64_t tail = cons_.tail.load(std::memory_order_relaxed);
         uint64_t avail = cons_.head_cache - tail;
         if (avail < static_cast<uint64_t>(out.size())) {
-            cons_.head_cache = prod_.head.load(std::memory_order_acquire);
+            cons_.head_cache = prod_.head.load(std::memory_order_seq_cst);
             avail = cons_.head_cache - tail;
         }
         if (avail == 0ULL) {
@@ -143,7 +143,7 @@ class SpscRing {
                         static_cast<size_t>(second) * sizeof(warp_event_t));
         }
 
-        cons_.tail.store(tail + n, std::memory_order_release);
+        cons_.tail.store(tail + n, std::memory_order_seq_cst);
         return static_cast<size_t>(n);
     }
 

@@ -16,6 +16,7 @@
 #include <memory>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if defined(__CUDACC__) || defined(WARP_KERNELS_CUDA_API)
@@ -187,6 +188,7 @@ class SchedulerPipeA final : public PipeAEngineFacade {
 
     std::vector<SlotRuntime> slot_rt_;
     std::unordered_map<uint64_t, LlgSlotController> pending_llg_;
+    std::unordered_set<uint64_t> pending_answer_now_;
     std::unordered_map<int, cudaGraphExec_t> captured_graphs_;
 
     std::array<uint64_t, kValidateLatencyCap> validate_ns_ring_{};

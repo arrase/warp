@@ -43,9 +43,8 @@ void EventFdNotifier::write_one() noexcept {
 }
 
 void EventFdNotifier::notify_after_push() noexcept {
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (consumer_armed_.load(std::memory_order_relaxed) != 0U &&
-        consumer_armed_.exchange(0U, std::memory_order_relaxed) != 0U) {
+    if (consumer_armed_.load(std::memory_order_seq_cst) != 0U &&
+        consumer_armed_.exchange(0U, std::memory_order_seq_cst) != 0U) {
         write_one();
     }
 }

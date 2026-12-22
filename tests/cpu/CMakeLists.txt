@@ -235,3 +235,17 @@ target_link_libraries(test_c99_abi PRIVATE
 add_dependencies(warp_cpu_tests test_c99_abi)
 add_test(NAME test_c99_abi COMMAND test_c99_abi)
 set_tests_properties(test_c99_abi PROPERTIES LABELS "cpu")
+
+add_executable(tsan_red_control
+  tsan_red_control.cpp
+)
+target_link_libraries(tsan_red_control PRIVATE Threads::Threads)
+
+add_custom_target(warp_tsan_tests
+  DEPENDS
+    tsan_red_control
+    test_spsc_and_pools
+    test_c99_engine_host
+    test_c99_abi
+    test_warp_format
+)
