@@ -1046,5 +1046,316 @@ TEST(ElementwiseGpuTest, NegativeLauncherGuardsLeaveSentinelUntouched) {
               0);
 }
 
+TEST(ElementwiseGpuTest, SwiGluBf16FusedSeparatePdlGraphAndNegativeGuards) {
+    StreamGuard st;
+    uint32_t rng = 0x61C88647U;
+
+    auto silu_f64 = [](double g) noexcept -> double {
+        if (g >= 0.0) {
+            return g / (1.0 + std::exp(-g));
+        }
+        const double e = std::exp(g);
+        return (g * e) / (1.0 + e);
+    };
+
+    const std::array<float, 12> ext = {0.0F,   -0.0F,  -1.0F,   1.0F,   -10.0F,   10.0F,
+                                       -88.0F, -90.0F, -100.0F, 100.0F, -1000.0F, 1000.0F};
+
+    for (const int ffn : std::array<int, 2>{9216, 131}) {
+        constexpr int64_t kRows = 2LL;
+        const size_t in_n = static_cast<size_t>(kRows) * static_cast<size_t>(ffn) * 2U;
+        const size_t out_n = static_cast<size_t>(kRows) * static_cast<size_t>(ffn);
+        auto h_gu = make_rand_bf16(in_n, rng, -8.0F, 8.0F);
+        for (size_t i = 0U; i < ext.size(); ++i) {
+            h_gu[i] = (i == 1U) ? bits_to_bf16(0x8000U) : __float2bfloat16_rn(ext[i]);
+            h_gu[static_cast<size_t>(ffn) + i] = f64_to_bf16(1.25);
+        }
+
+        std::vector<__nv_bfloat16> h_gate(out_n);
+        std::vector<__nv_bfloat16> h_up(out_n);
+        for (int64_t r = 0; r < kRows; ++r) {
+            const size_t src_g = static_cast<size_t>(r) * static_cast<size_t>(ffn) * 2U;
+            const size_t dst = static_cast<size_t>(r) * static_cast<size_t>(ffn);
+            std::copy_n(h_gu.begin() + static_cast<ptrdiff_t>(src_g), ffn,
+                        h_gate.begin() + static_cast<ptrdiff_t>(dst));
+            std::copy_n(h_gu.begin() + static_cast<ptrdiff_t>(src_g + ffn), ffn,
+                        h_up.begin() + static_cast<ptrdiff_t>(dst));
+        }
+
+        const DevBuf<__nv_bfloat16> d_gu(h_gu);
+        const DevBuf<__nv_bfloat16> d_gate(h_gate);
+        const DevBuf<__nv_bfloat16> d_up(h_up);
+        DevBuf<__nv_bfloat16> d_out_fused(out_n);
+        DevBuf<__nv_bfloat16> d_out_sep(out_n);
+        d_out_fused.fill_sentinel();
+        d_out_sep.fill_sentinel();
+
+        ASSERT_EQ(swiglu_bf16(d_gu.ptr, d_out_fused.ptr, kRows, ffn, st.handle), WARP_OK);
+        ASSERT_EQ(swiglu_bf16(d_gate.ptr, d_up.ptr, d_out_sep.ptr, kRows, ffn, st.handle), WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+
+        const auto h_out_fused = d_out_fused.download();
+        const auto h_out_sep = d_out_sep.download();
+        EXPECT_EQ(std::memcmp(h_out_fused.data(), h_out_sep.data(), out_n * sizeof(__nv_bfloat16)),
+                  0)
+            << "fused vs separate mismatch at ffn=" << ffn;
+
+        uint32_t max_ulp = 0U;
+        for (int64_t r = 0; r < kRows; ++r) {
+            for (int i = 0; i < ffn; ++i) {
+                const size_t oi = (static_cast<size_t>(r) * static_cast<size_t>(ffn)) + i;
+                const double g = static_cast<double>(__bfloat162float(h_gate[oi]));
+                const double u = static_cast<double>(__bfloat162float(h_up[oi]));
+                ASSERT_TRUE(std::isfinite(__bfloat162float(h_out_fused[oi])));
+                max_ulp =
+                    std::max(max_ulp, bf16_ulp_dist(h_out_fused[oi], f64_to_bf16(silu_f64(g) * u)));
+            }
+        }
+        EXPECT_LE(max_ulp, 1U) << "ffn=" << ffn;
+    }
+
+    // PdlScope + CUDA Graph capture bit-exactness vs eager (fused & separate).
+    {
+        constexpr int64_t kRows = 2LL;
+        constexpr int kFfn = 9216;
+        const auto h_gu = make_rand_bf16(static_cast<size_t>(kRows * kFfn * 2LL), rng, -6.0F, 6.0F);
+        const auto h_g = make_rand_bf16(static_cast<size_t>(kRows * kFfn), rng, -6.0F, 6.0F);
+        const auto h_u = make_rand_bf16(static_cast<size_t>(kRows * kFfn), rng, -6.0F, 6.0F);
+        const DevBuf<__nv_bfloat16> d_gu(h_gu);
+        const DevBuf<__nv_bfloat16> d_g(h_g);
+        const DevBuf<__nv_bfloat16> d_u(h_u);
+        DevBuf<__nv_bfloat16> d_of_eager(static_cast<size_t>(kRows * kFfn));
+        DevBuf<__nv_bfloat16> d_os_eager(static_cast<size_t>(kRows * kFfn));
+        DevBuf<__nv_bfloat16> d_of_graph(static_cast<size_t>(kRows * kFfn));
+        DevBuf<__nv_bfloat16> d_os_graph(static_cast<size_t>(kRows * kFfn));
+
+        auto run = [&](DevBuf<__nv_bfloat16>& of, DevBuf<__nv_bfloat16>& os, cudaStream_t s) {
+            const warp::PdlScope scope;
+            ASSERT_EQ(swiglu_bf16(d_gu.ptr, of.ptr, kRows, kFfn, s), WARP_OK);
+            ASSERT_EQ(swiglu_bf16(d_g.ptr, d_u.ptr, os.ptr, kRows, kFfn, s), WARP_OK);
+        };
+
+        d_of_eager.fill_sentinel();
+        d_os_eager.fill_sentinel();
+        run(d_of_eager, d_os_eager, st.handle);
+        ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+
+        d_of_graph.fill_sentinel();
+        d_os_graph.fill_sentinel();
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t graph_exec = nullptr;
+        ASSERT_EQ(cudaStreamBeginCapture(st.handle, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+        run(d_of_graph, d_os_graph, st.handle);
+        ASSERT_EQ(cudaStreamEndCapture(st.handle, &graph), cudaSuccess);
+        ASSERT_EQ(cudaGraphInstantiate(&graph_exec, graph, 0U), cudaSuccess);
+        ASSERT_EQ(cudaGraphLaunch(graph_exec, st.handle), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+
+        const auto ef = d_of_eager.download();
+        const auto gf = d_of_graph.download();
+        const auto es = d_os_eager.download();
+        const auto gs = d_os_graph.download();
+        EXPECT_EQ(std::memcmp(ef.data(), gf.data(), ef.size() * sizeof(__nv_bfloat16)), 0);
+        EXPECT_EQ(std::memcmp(es.data(), gs.data(), es.size() * sizeof(__nv_bfloat16)), 0);
+        ASSERT_EQ(cudaGraphExecDestroy(graph_exec), cudaSuccess);
+        ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    }
+
+    // Negative guards leave sentinel untouched.
+    {
+        DevBuf<__nv_bfloat16> d_buf(64U);
+        d_buf.fill_sentinel();
+        const auto before = d_buf.download();
+        EXPECT_EQ(swiglu_bf16(nullptr, d_buf.ptr, 1LL, 32, st.handle), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(swiglu_bf16(d_buf.ptr, nullptr, 1LL, 32, st.handle), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(swiglu_bf16(d_buf.ptr, d_buf.ptr, 0LL, 32, st.handle), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(swiglu_bf16(d_buf.ptr, d_buf.ptr, 1LL, 0, st.handle), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(swiglu_bf16(nullptr, d_buf.ptr, d_buf.ptr, 1LL, 32, st.handle),
+                  WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(swiglu_bf16(d_buf.ptr, nullptr, d_buf.ptr, 1LL, 32, st.handle),
+                  WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(swiglu_bf16(d_buf.ptr, d_buf.ptr, nullptr, 1LL, 32, st.handle),
+                  WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(swiglu_bf16(d_buf.ptr, d_buf.ptr, d_buf.ptr, 0LL, 32, st.handle),
+                  WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(swiglu_bf16(d_buf.ptr, d_buf.ptr, d_buf.ptr, 1LL, -8, st.handle),
+                  WARP_ERR_INVALID_ARG);
+        ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+        const auto after = d_buf.download();
+        EXPECT_EQ(std::memcmp(before.data(), after.data(), before.size() * sizeof(__nv_bfloat16)),
+                  0);
+    }
+}
+
+TEST(ElementwiseGpuTest, RmsNormWeightOffsetOnePlusWAndRedControl) {
+    StreamGuard st;
+    uint32_t rng = 0x99887766U;
+
+    // 1. rmsnorm_f32_to_bf16 across cached (2560), vec (4608), and scalar (131) paths.
+    for (const int hidden : std::array<int, 3>{2560, 4608, 131}) {
+        constexpr int64_t kRows = 3LL;
+        const size_t total = static_cast<size_t>(kRows) * static_cast<size_t>(hidden);
+        const auto h_x = make_rand_f32(total, rng, -3.5F, 3.5F);
+        const auto h_w = make_rand_bf16(static_cast<size_t>(hidden), rng, -0.5F, 0.5F);
+        const std::vector<double> x_f64(h_x.begin(), h_x.end());
+
+        const DevBuf<float> d_x(h_x);
+        const DevBuf<__nv_bfloat16> d_w(h_w);
+        DevBuf<__nv_bfloat16> d_out_off(total);
+        DevBuf<__nv_bfloat16> d_out_zero_def(total);
+        DevBuf<__nv_bfloat16> d_out_zero_exp(total);
+        d_out_off.fill_sentinel();
+        d_out_zero_def.fill_sentinel();
+        d_out_zero_exp.fill_sentinel();
+
+        ASSERT_EQ(rmsnorm_f32_to_bf16(d_x.ptr, d_w.ptr, WarpElemDType::BF16, d_out_off.ptr, kRows,
+                                      hidden, kEps, st.handle, 1.0F),
+                  WARP_OK);
+        ASSERT_EQ(rmsnorm_f32_to_bf16(d_x.ptr, d_w.ptr, WarpElemDType::BF16, d_out_zero_def.ptr,
+                                      kRows, hidden, kEps, st.handle),
+                  WARP_OK);
+        ASSERT_EQ(rmsnorm_f32_to_bf16(d_x.ptr, d_w.ptr, WarpElemDType::BF16, d_out_zero_exp.ptr,
+                                      kRows, hidden, kEps, st.handle, 0.0F),
+                  WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+
+        const auto h_off = d_out_off.download();
+        const auto h_zdef = d_out_zero_def.download();
+        const auto h_zexp = d_out_zero_exp.download();
+        EXPECT_EQ(std::memcmp(h_zdef.data(), h_zexp.data(), total * sizeof(__nv_bfloat16)), 0);
+
+        uint32_t max_ulp = 0U;
+        uint32_t zero_offset_disagree = 0U;
+        for (int64_t r = 0; r < kRows; ++r) {
+            const size_t off = static_cast<size_t>(r) * static_cast<size_t>(hidden);
+            const double inv = row_inv_rms_f64(x_f64, off, hidden);
+            for (int i = 0; i < hidden; ++i) {
+                const double w = static_cast<double>(__bfloat162float(h_w[i]));
+                max_ulp =
+                    std::max(max_ulp, bf16_ulp_dist(h_off[off + i],
+                                                    f64_to_bf16(x_f64[off + i] * inv * (1.0 + w))));
+                if (bf16_ulp_dist(h_off[off + i], h_zdef[off + i]) > 1U) {
+                    ++zero_offset_disagree;
+                }
+            }
+        }
+        EXPECT_LE(max_ulp, 1U) << "f32_to_bf16 hidden=" << hidden;
+        EXPECT_GT(zero_offset_disagree, total / 2U); // Red control: (1 + w) != w.
+    }
+
+    // 2. rmsnorm_bf16_to_bf16 across warp (256), cached (2560), vec (4608), and scalar (77).
+    for (const int hidden : std::array<int, 4>{256, 2560, 4608, 77}) {
+        constexpr int64_t kRows = 4LL;
+        const size_t total = static_cast<size_t>(kRows) * static_cast<size_t>(hidden);
+        const auto h_x = make_rand_bf16(total, rng, -4.0F, 4.0F);
+        const auto h_w = make_rand_bf16(static_cast<size_t>(hidden), rng, -0.5F, 0.5F);
+        std::vector<double> x_f64(total);
+        for (size_t i = 0U; i < total; ++i) {
+            x_f64[i] = static_cast<double>(__bfloat162float(h_x[i]));
+        }
+
+        const DevBuf<__nv_bfloat16> d_x(h_x);
+        const DevBuf<__nv_bfloat16> d_w(h_w);
+        DevBuf<__nv_bfloat16> d_out_off(total);
+        DevBuf<__nv_bfloat16> d_out_zero(total);
+        d_out_off.fill_sentinel();
+        d_out_zero.fill_sentinel();
+
+        ASSERT_EQ(rmsnorm_bf16_to_bf16(d_x.ptr, d_w.ptr, WarpElemDType::BF16, true, d_out_off.ptr,
+                                       kRows, hidden, kEps, st.handle, 1.0F),
+                  WARP_OK);
+        ASSERT_EQ(rmsnorm_bf16_to_bf16(d_x.ptr, d_w.ptr, WarpElemDType::BF16, true, d_out_zero.ptr,
+                                       kRows, hidden, kEps, st.handle, 0.0F),
+                  WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+
+        const auto h_off = d_out_off.download();
+        const auto h_zero = d_out_zero.download();
+        uint32_t max_ulp = 0U;
+        uint32_t zero_offset_disagree = 0U;
+        for (int64_t r = 0; r < kRows; ++r) {
+            const size_t off = static_cast<size_t>(r) * static_cast<size_t>(hidden);
+            const double inv = row_inv_rms_f64(x_f64, off, hidden);
+            for (int i = 0; i < hidden; ++i) {
+                const double w = static_cast<double>(__bfloat162float(h_w[i]));
+                max_ulp =
+                    std::max(max_ulp, bf16_ulp_dist(h_off[off + i],
+                                                    f64_to_bf16(x_f64[off + i] * inv * (1.0 + w))));
+                if (bf16_ulp_dist(h_off[off + i], h_zero[off + i]) > 1U) {
+                    ++zero_offset_disagree;
+                }
+            }
+        }
+        EXPECT_LE(max_ulp, 1U) << "bf16_to_bf16 hidden=" << hidden;
+        EXPECT_GT(zero_offset_disagree, total / 2U);
+    }
+
+    // 3. rmsnorm_heads_bf16_to_bf16 strided (warp 256 & scalar 77) with weight_offset = 1.0F.
+    for (const int hd : std::array<int, 2>{256, 77}) {
+        constexpr int64_t kRows = 4LL;
+        constexpr int kHeads = 4;
+        const int64_t stride = (hd == 256) ? 2048LL : 320LL;
+        const auto h_x = make_rand_bf16(static_cast<size_t>(kRows * stride), rng, -3.0F, 3.0F);
+        const auto h_w = make_rand_bf16(static_cast<size_t>(hd), rng, -0.5F, 0.5F);
+        const DevBuf<__nv_bfloat16> d_x(h_x);
+        const DevBuf<__nv_bfloat16> d_w(h_w);
+        DevBuf<__nv_bfloat16> d_out(static_cast<size_t>(kRows * stride));
+        d_out.fill_sentinel();
+
+        ASSERT_EQ(rmsnorm_heads_bf16_to_bf16(d_x.ptr, d_w.ptr, WarpElemDType::BF16, true, d_out.ptr,
+                                             kRows, kHeads, hd, stride, stride, kEps, st.handle,
+                                             1.0F),
+                  WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+        const auto h_out = d_out.download();
+
+        uint32_t max_ulp = 0U;
+        for (int64_t r = 0; r < kRows; ++r) {
+            for (int h = 0; h < kHeads; ++h) {
+                const size_t base = static_cast<size_t>((r * stride) + (h * hd));
+                std::vector<double> hx(static_cast<size_t>(hd));
+                for (int i = 0; i < hd; ++i) {
+                    hx[i] = static_cast<double>(__bfloat162float(h_x[base + i]));
+                }
+                const double inv = row_inv_rms_f64(hx, 0U, hd);
+                for (int i = 0; i < hd; ++i) {
+                    const double w = static_cast<double>(__bfloat162float(h_w[i]));
+                    max_ulp =
+                        std::max(max_ulp, bf16_ulp_dist(h_out[base + i],
+                                                        f64_to_bf16(hx[i] * inv * (1.0 + w))));
+                }
+            }
+        }
+        EXPECT_LE(max_ulp, 1U) << "heads hd=" << hd;
+    }
+
+    // 4. Reject non-finite weight_offset (NaN, +Inf, -Inf) on all 3 RMSNorm launchers.
+    {
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+        const DevBuf<float> d_f32(64U);
+        const DevBuf<__nv_bfloat16> d_bf16(64U);
+        DevBuf<__nv_bfloat16> d_out(64U);
+        d_out.fill_sentinel();
+        const auto before = d_out.download();
+        for (const float bad_off : {kNan, kInf, -kInf}) {
+            EXPECT_EQ(rmsnorm_f32_to_bf16(d_f32.ptr, d_bf16.ptr, WarpElemDType::BF16, d_out.ptr,
+                                          1LL, 64, kEps, st.handle, bad_off),
+                      WARP_ERR_INVALID_ARG);
+            EXPECT_EQ(rmsnorm_bf16_to_bf16(d_bf16.ptr, d_bf16.ptr, WarpElemDType::BF16, true,
+                                           d_out.ptr, 1LL, 64, kEps, st.handle, bad_off),
+                      WARP_ERR_INVALID_ARG);
+            EXPECT_EQ(rmsnorm_heads_bf16_to_bf16(d_bf16.ptr, d_bf16.ptr, WarpElemDType::BF16, true,
+                                                 d_out.ptr, 1LL, 2, 32, 64LL, 64LL, kEps, st.handle,
+                                                 bad_off),
+                      WARP_ERR_INVALID_ARG);
+        }
+        ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+        const auto after = d_out.download();
+        EXPECT_EQ(std::memcmp(before.data(), after.data(), before.size() * sizeof(__nv_bfloat16)),
+                  0);
+    }
+}
+
 } // namespace
 } // namespace warp::kernels

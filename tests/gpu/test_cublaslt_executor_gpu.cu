@@ -100,6 +100,30 @@ double decode_ue8m0(uint8_t code) noexcept {
     return std::ldexp(1.0, static_cast<int>(code) - 127);
 }
 
+double decode_e2m1(uint8_t nibble) noexcept {
+    static constexpr std::array<double, 8U> kMag = {
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    };
+    const double mag = kMag[nibble & 0x07U];
+    return ((nibble & 0x08U) != 0U) ? -mag : mag;
+}
+
+double unpack_e2m1(const std::vector<uint8_t>& packed, uint64_t row, uint64_t k,
+                   uint64_t k_dim) noexcept {
+    const uint8_t byte = packed[static_cast<size_t>(row * (k_dim / 2ULL) + (k / 2ULL))];
+    const uint8_t nibble = ((k & 1ULL) == 0ULL) ? (byte & 0x0FU) : ((byte >> 4U) & 0x0FU);
+    return decode_e2m1(nibble);
+}
+
+double decode_ue4m3(uint8_t code) noexcept {
+    const int exp = static_cast<int>((code >> 3U) & 0x0FU);
+    const int mant = static_cast<int>(code & 0x07U);
+    if (exp == 0) {
+        return static_cast<double>(mant) * std::ldexp(1.0, -9);
+    }
+    return (1.0 + (static_cast<double>(mant) / 8.0)) * std::ldexp(1.0, exp - 7);
+}
+
 double round_bf16_double(double v) noexcept {
     return static_cast<double>(__bfloat162float(__float2bfloat16(static_cast<float>(v))));
 }
@@ -107,7 +131,8 @@ double round_bf16_double(double v) noexcept {
 CublasLtAlgoKey make_key(CublasLtPrecision prec, uint64_t n, uint64_t k,
                          CublasLtRegime regime = CublasLtRegime::Decode,
                          CublasLtOutputDtype out_dtype = CublasLtOutputDtype::BF16,
-                         CublasLtOutputLayout layout = CublasLtOutputLayout::RowMajor) noexcept {
+                         CublasLtOutputLayout layout = CublasLtOutputLayout::RowMajor,
+                         CublasLtPointerMode pointer_mode = CublasLtPointerMode::Host) noexcept {
     return {
         .precision = prec,
         .n = n,
@@ -115,6 +140,7 @@ CublasLtAlgoKey make_key(CublasLtPrecision prec, uint64_t n, uint64_t k,
         .regime = regime,
         .output_dtype = out_dtype,
         .output_layout = layout,
+        .pointer_mode = pointer_mode,
     };
 }
 
@@ -864,6 +890,659 @@ TEST_F(CublasLtExecutorGpuTest, PdlScopeFirstPlainResetAndDualPipelines) {
     d_out1.download(h1.data(), h1.size());
     d_out2.download(h2.data(), h2.size());
     EXPECT_EQ(std::memcmp(h1.data(), h2.data(), h1.size()), 0);
+}
+
+TEST_F(CublasLtExecutorGpuTest, Nvfp4OracleAndDevicePointerMode) {
+    constexpr uint64_t kM = 8ULL;
+    constexpr uint64_t kN = 256ULL;
+    constexpr uint64_t kK = 256ULL;
+    constexpr uint64_t kGroups = kK / kCublasLtNvfp4GroupSize;
+    constexpr float kGlobalScaleW = 0.375F;
+    constexpr float kGlobalScaleA = 1.5F;
+    constexpr float kAlphaVal = kGlobalScaleW * kGlobalScaleA;
+    constexpr float kBetaVal = 0.0F;
+
+    uint32_t rng = 0xDEADBEEFU;
+    std::vector<uint8_t> h_w(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, kN, kK));
+    std::vector<uint8_t> h_x(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, kM, kK));
+    for (uint8_t& b : h_w) {
+        b = static_cast<uint8_t>(next_rng(rng) & 0xFFU);
+    }
+    for (uint8_t& b : h_x) {
+        b = static_cast<uint8_t>(next_rng(rng) & 0xFFU);
+    }
+
+    const auto make_scales = [&](uint64_t rows, std::vector<uint8_t>& raw,
+                                 std::vector<uint8_t>& swz) {
+        raw.resize(static_cast<size_t>(rows * kGroups));
+        swz.assign(cublaslt_nvfp4_scale_bytes(rows, kK), 0x00U);
+        for (uint64_t r = 0ULL; r < rows; ++r) {
+            for (uint64_t g = 0ULL; g < kGroups; ++g) {
+                uint8_t code = static_cast<uint8_t>(0x30U + (next_rng(rng) % 15U));
+                if (r == 0ULL && g == 0ULL) {
+                    code = 0x00U;
+                } else if (r == 0ULL && g == 1ULL) {
+                    code = 0x04U;
+                }
+                raw[static_cast<size_t>(r * kGroups + g)] = code;
+                swz[cublaslt_nvfp4_scale_index(r, g, kK)] = code;
+            }
+        }
+    };
+    std::vector<uint8_t> raw_sw;
+    std::vector<uint8_t> raw_sx;
+    std::vector<uint8_t> sw_swz;
+    std::vector<uint8_t> sx_swz;
+    make_scales(kN, raw_sw, sw_swz);
+    make_scales(kM, raw_sx, sx_swz);
+
+    std::vector<double> ref(static_cast<size_t>(kM * kN), 0.0);
+    std::vector<double> abs_sum(static_cast<size_t>(kM * kN), 0.0);
+    const double alpha_d = static_cast<double>(kAlphaVal);
+    for (uint64_t m = 0ULL; m < kM; ++m) {
+        for (uint64_t n = 0ULL; n < kN; ++n) {
+            double acc = 0.0;
+            double asum = 0.0;
+            for (uint64_t g = 0ULL; g < kGroups; ++g) {
+                const double s = decode_ue4m3(raw_sx[static_cast<size_t>(m * kGroups + g)]) *
+                                 decode_ue4m3(raw_sw[static_cast<size_t>(n * kGroups + g)]) *
+                                 alpha_d;
+                for (uint64_t t = 0ULL; t < kCublasLtNvfp4GroupSize; ++t) {
+                    const uint64_t k = g * kCublasLtNvfp4GroupSize + t;
+                    const double prod = unpack_e2m1(h_x, m, k, kK) * unpack_e2m1(h_w, n, k, kK) * s;
+                    acc += prod;
+                    asum += std::fabs(prod);
+                }
+            }
+            ref[static_cast<size_t>(m * kN + n)] = acc;
+            abs_sum[static_cast<size_t>(m * kN + n)] = asum;
+        }
+    }
+
+    const size_t row_x_bytes = cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, 1ULL, kK);
+    GpuBuf d_w(h_w.size());
+    GpuBuf d_x(h_x.size());
+    GpuBuf d_x1(row_x_bytes);
+    GpuBuf d_sw(sw_swz.size());
+    GpuBuf d_sx(sx_swz.size());
+    GpuBuf d_sx1(cublaslt_nvfp4_scale_bytes(1ULL, kK));
+    GpuBuf d_out8(static_cast<size_t>(kM * kN) * sizeof(float));
+    GpuBuf d_out1(static_cast<size_t>(kN) * sizeof(float));
+    GpuBuf d_alpha(sizeof(float));
+    GpuBuf d_beta(sizeof(float));
+    d_w.upload(h_w.data(), d_w.bytes);
+    d_x.upload(h_x.data(), d_x.bytes);
+    d_sw.upload(sw_swz.data(), d_sw.bytes);
+    d_sx.upload(sx_swz.data(), d_sx.bytes);
+    d_alpha.upload(&kAlphaVal, sizeof(kAlphaVal));
+    d_beta.upload(&kBetaVal, sizeof(kBetaVal));
+
+    struct Mode {
+        CublasLtPointerMode ptr_mode;
+        CublasLtOutputDtype out_dtype;
+    };
+    const std::array<Mode, 4U> modes = {{
+        {CublasLtPointerMode::Host, CublasLtOutputDtype::BF16},
+        {CublasLtPointerMode::Device, CublasLtOutputDtype::BF16},
+        {CublasLtPointerMode::Host, CublasLtOutputDtype::FP32},
+        {CublasLtPointerMode::Device, CublasLtOutputDtype::FP32},
+    }};
+    const double gemm_eps = std::ldexp(1.0, -16);
+
+    for (const Mode& mode : modes) {
+        SCOPED_TRACE(::testing::Message() << "ptr_mode=" << static_cast<int>(mode.ptr_mode)
+                                          << " out_dtype=" << static_cast<int>(mode.out_dtype));
+        const CublasLtAlgoKey key =
+            make_key(CublasLtPrecision::NVFP4, kN, kK, CublasLtRegime::Decode, mode.out_dtype,
+                     CublasLtOutputLayout::RowMajor, mode.ptr_mode);
+        ASSERT_EQ(executor_.prepare_one(
+                      pipeline_,
+                      {.key = key, .weight_sample = d_w.ptr, .weight_scale_sample = d_sw.ptr},
+                      stream_.handle),
+                  WARP_OK);
+
+        const auto cached = executor_.cache().find(key);
+        ASSERT_TRUE(cached.has_value());
+        EXPECT_TRUE(is_deterministic_cublaslt_config(key.regime, cached->reduction_scheme,
+                                                     cached->splitk_num));
+
+        const size_t elem_bytes =
+            (mode.out_dtype == CublasLtOutputDtype::BF16) ? sizeof(__nv_bfloat16) : sizeof(float);
+        const size_t full_bytes = static_cast<size_t>(kM * kN) * elem_bytes;
+        const size_t row_bytes = static_cast<size_t>(kN) * elem_bytes;
+        const bool is_dev = (mode.ptr_mode == CublasLtPointerMode::Device);
+
+        d_out8.fill_async(0xA5, full_bytes, stream_.handle);
+        const CublasLtOperands ops8{
+            .m = kM,
+            .weight = d_w.ptr,
+            .activation = d_x.ptr,
+            .output = d_out8.ptr,
+            .weight_scales = d_sw.ptr,
+            .activation_scales = d_sx.ptr,
+            .alpha = is_dev ? 1.0F : kAlphaVal,
+            .beta = 0.0F,
+            .alpha_dev = is_dev ? reinterpret_cast<const float*>(d_alpha.ptr) : nullptr,
+            .beta_dev = is_dev ? reinterpret_cast<const float*>(d_beta.ptr) : nullptr,
+        };
+        ASSERT_EQ(executor_.execute(pipeline_, key, ops8, stream_.handle), WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(stream_.handle), cudaSuccess);
+
+        std::vector<std::byte> raw_out8(full_bytes);
+        d_out8.download(raw_out8.data(), full_bytes);
+        for (size_t idx = 0U; idx < static_cast<size_t>(kM * kN); ++idx) {
+            double got = 0.0;
+            if (mode.out_dtype == CublasLtOutputDtype::BF16) {
+                __nv_bfloat16 val{};
+                std::memcpy(&val, raw_out8.data() + idx * sizeof(__nv_bfloat16), sizeof(val));
+                got = static_cast<double>(__bfloat162float(val));
+            } else {
+                float val = 0.0F;
+                std::memcpy(&val, raw_out8.data() + idx * sizeof(float), sizeof(val));
+                got = static_cast<double>(val);
+            }
+            const double target = (mode.out_dtype == CublasLtOutputDtype::BF16)
+                                      ? round_bf16_double(ref[idx])
+                                      : ref[idx];
+            const double bound =
+                ((mode.out_dtype == CublasLtOutputDtype::BF16) ? bf16_ulp(ref[idx]) : 0.0) +
+                gemm_eps * abs_sum[idx];
+            EXPECT_LE(std::fabs(got - target), bound);
+        }
+
+        // Decode invariance: M = 1 matches row r of M = 8 bit-for-bit.
+        std::vector<std::byte> raw_out1(row_bytes);
+        for (uint64_t r = 0ULL; r < kM; ++r) {
+            d_x1.upload(h_x.data() + static_cast<size_t>(r) * row_x_bytes, row_x_bytes);
+            std::vector<uint8_t> sx1(d_sx1.bytes, 0x00U);
+            for (uint64_t g = 0ULL; g < kGroups; ++g) {
+                sx1[cublaslt_nvfp4_scale_index(0ULL, g, kK)] =
+                    raw_sx[static_cast<size_t>(r * kGroups + g)];
+            }
+            d_sx1.upload(sx1.data(), sx1.size());
+            d_out1.fill_async(0x5A, row_bytes, stream_.handle);
+            const CublasLtOperands ops1{
+                .m = 1ULL,
+                .weight = d_w.ptr,
+                .activation = d_x1.ptr,
+                .output = d_out1.ptr,
+                .weight_scales = d_sw.ptr,
+                .activation_scales = d_sx1.ptr,
+                .alpha = is_dev ? 1.0F : kAlphaVal,
+                .beta = 0.0F,
+                .alpha_dev = is_dev ? reinterpret_cast<const float*>(d_alpha.ptr) : nullptr,
+                .beta_dev = is_dev ? reinterpret_cast<const float*>(d_beta.ptr) : nullptr,
+            };
+            ASSERT_EQ(executor_.execute(pipeline_, key, ops1, stream_.handle), WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(stream_.handle), cudaSuccess);
+            d_out1.download(raw_out1.data(), row_bytes);
+            EXPECT_EQ(std::memcmp(raw_out1.data(),
+                                  raw_out8.data() + static_cast<size_t>(r) * row_bytes, row_bytes),
+                      0)
+                << "NVFP4 decode invariance mismatch at row " << r;
+        }
+
+        // Anti-no-op check: updating device alpha scales output dynamically without re-prepare.
+        if (is_dev && mode.out_dtype == CublasLtOutputDtype::FP32) {
+            const float doubled_alpha = 2.0F * kAlphaVal;
+            d_alpha.upload(&doubled_alpha, sizeof(doubled_alpha));
+            d_out8.fill_async(0x33, full_bytes, stream_.handle);
+            ASSERT_EQ(executor_.execute(pipeline_, key, ops8, stream_.handle), WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(stream_.handle), cudaSuccess);
+            std::vector<float> doubled_out(static_cast<size_t>(kM * kN));
+            d_out8.download(doubled_out.data(), full_bytes);
+            EXPECT_NE(std::memcmp(doubled_out.data(), raw_out8.data(), full_bytes), 0);
+            for (size_t idx = 0U; idx < doubled_out.size(); ++idx) {
+                EXPECT_LE(std::fabs(static_cast<double>(doubled_out[idx]) - (2.0 * ref[idx])),
+                          gemm_eps * (2.0 * abs_sum[idx]));
+            }
+            d_alpha.upload(&kAlphaVal, sizeof(kAlphaVal));
+        }
+    }
+
+    // Prefill chunk invariance: M = 512 vs 256 + 256 in NVFP4 Device pointer mode.
+    constexpr uint64_t kFullM = 512ULL;
+    constexpr uint64_t kHalfM = 256ULL;
+    const CublasLtAlgoKey prefill_key = make_key(
+        CublasLtPrecision::NVFP4, kN, kK, CublasLtRegime::Prefill, CublasLtOutputDtype::BF16,
+        CublasLtOutputLayout::RowMajor, CublasLtPointerMode::Device);
+    ASSERT_EQ(executor_.prepare_one(
+                  pipeline_,
+                  {.key = prefill_key, .weight_sample = d_w.ptr, .weight_scale_sample = d_sw.ptr},
+                  stream_.handle),
+              WARP_OK);
+    const auto prefill_cached = executor_.cache().find(prefill_key);
+    ASSERT_TRUE(prefill_cached.has_value());
+    EXPECT_EQ(prefill_cached->reduction_scheme,
+              static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE));
+    EXPECT_LE(prefill_cached->splitk_num, 1);
+
+    std::vector<uint8_t> h_xp(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, kFullM, kK));
+    for (uint8_t& b : h_xp) {
+        b = static_cast<uint8_t>(next_rng(rng) & 0xFFU);
+    }
+    std::vector<uint8_t> raw_sxp;
+    std::vector<uint8_t> sxp_swz;
+    make_scales(kFullM, raw_sxp, sxp_swz);
+
+    GpuBuf d_xp(h_xp.size());
+    GpuBuf d_sxp(sxp_swz.size());
+    GpuBuf d_full(static_cast<size_t>(kFullM * kN) * sizeof(__nv_bfloat16));
+    GpuBuf d_split(static_cast<size_t>(kFullM * kN) * sizeof(__nv_bfloat16));
+    d_xp.upload(h_xp.data(), d_xp.bytes);
+    d_sxp.upload(sxp_swz.data(), d_sxp.bytes);
+    d_full.fill_async(0xA5, d_full.bytes, stream_.handle);
+    d_split.fill_async(0x5A, d_split.bytes, stream_.handle);
+
+    const size_t half_act_bytes = cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, kHalfM, kK);
+    const size_t half_out_bytes = static_cast<size_t>(kHalfM * kN) * sizeof(__nv_bfloat16);
+    const std::byte* const sxp_c1 = d_sxp.ptr + cublaslt_nvfp4_scale_bytes(kHalfM, kK);
+    const auto* const alpha_dev = reinterpret_cast<const float*>(d_alpha.ptr);
+    const auto* const beta_dev = reinterpret_cast<const float*>(d_beta.ptr);
+
+    ASSERT_EQ(executor_.execute(pipeline_, prefill_key,
+                                {.m = kFullM,
+                                 .weight = d_w.ptr,
+                                 .activation = d_xp.ptr,
+                                 .output = d_full.ptr,
+                                 .weight_scales = d_sw.ptr,
+                                 .activation_scales = d_sxp.ptr,
+                                 .alpha_dev = alpha_dev,
+                                 .beta_dev = beta_dev},
+                                stream_.handle),
+              WARP_OK);
+    ASSERT_EQ(executor_.execute(pipeline_, prefill_key,
+                                {.m = kHalfM,
+                                 .weight = d_w.ptr,
+                                 .activation = d_xp.ptr,
+                                 .output = d_split.ptr,
+                                 .weight_scales = d_sw.ptr,
+                                 .activation_scales = d_sxp.ptr,
+                                 .alpha_dev = alpha_dev,
+                                 .beta_dev = beta_dev},
+                                stream_.handle),
+              WARP_OK);
+    ASSERT_EQ(executor_.execute(pipeline_, prefill_key,
+                                {.m = kHalfM,
+                                 .weight = d_w.ptr,
+                                 .activation = d_xp.ptr + half_act_bytes,
+                                 .output = d_split.ptr + half_out_bytes,
+                                 .weight_scales = d_sw.ptr,
+                                 .activation_scales = sxp_c1,
+                                 .alpha_dev = alpha_dev,
+                                 .beta_dev = beta_dev},
+                                stream_.handle),
+              WARP_OK);
+    ASSERT_EQ(cudaStreamSynchronize(stream_.handle), cudaSuccess);
+
+    std::vector<std::byte> h_full(d_full.bytes);
+    std::vector<std::byte> h_split(d_split.bytes);
+    d_full.download(h_full.data(), h_full.size());
+    d_split.download(h_split.data(), h_split.size());
+    EXPECT_EQ(std::memcmp(h_full.data(), h_split.data(), h_full.size()), 0);
+}
+
+TEST_F(CublasLtExecutorGpuTest, Fp8PerTensorDevicePointerMode) {
+    constexpr uint64_t kM = 8ULL;
+    constexpr uint64_t kN = 128ULL;
+    constexpr uint64_t kK = 256ULL;
+
+    uint32_t rng = 0x13579BDFU;
+    std::vector<__nv_fp8_e4m3> h_w(static_cast<size_t>(kN * kK));
+    std::vector<__nv_fp8_e4m3> h_x(static_cast<size_t>(kM * kK));
+    for (auto& v : h_w) {
+        v = __nv_fp8_e4m3(rand_signed(rng, 1.5F));
+    }
+    for (auto& v : h_x) {
+        v = __nv_fp8_e4m3(rand_signed(rng, 1.5F));
+    }
+
+    GpuBuf d_w(h_w.size());
+    GpuBuf d_x(h_x.size());
+    GpuBuf d_x1(static_cast<size_t>(kK));
+    GpuBuf d_out8(static_cast<size_t>(kM * kN) * sizeof(__nv_bfloat16));
+    GpuBuf d_out1(static_cast<size_t>(kN) * sizeof(__nv_bfloat16));
+    GpuBuf d_sw(sizeof(float));
+    GpuBuf d_sx(sizeof(float));
+    GpuBuf d_alpha(sizeof(float));
+    GpuBuf d_beta(sizeof(float));
+    const float sw_val = 0.75F;
+    const float sx_val = 1.25F;
+    const float alpha_val = 0.5F;
+    const float beta_val = 0.0F;
+    d_w.upload(h_w.data(), d_w.bytes);
+    d_x.upload(h_x.data(), d_x.bytes);
+    d_sw.upload(&sw_val, sizeof(sw_val));
+    d_sx.upload(&sx_val, sizeof(sx_val));
+    d_alpha.upload(&alpha_val, sizeof(alpha_val));
+    d_beta.upload(&beta_val, sizeof(beta_val));
+
+    const CublasLtAlgoKey key =
+        make_key(CublasLtPrecision::FP8, kN, kK, CublasLtRegime::Decode, CublasLtOutputDtype::BF16,
+                 CublasLtOutputLayout::RowMajor, CublasLtPointerMode::Device);
+    ASSERT_EQ(executor_.prepare_one(pipeline_, {.key = key}, stream_.handle), WARP_OK);
+
+    const auto* const alpha_dev = reinterpret_cast<const float*>(d_alpha.ptr);
+    const auto* const beta_dev = reinterpret_cast<const float*>(d_beta.ptr);
+    const double gemm_eps = std::ldexp(1.0, -16);
+
+    for (const bool scaled : {true, false}) {
+        const double total_scale = static_cast<double>(alpha_val) *
+                                   (scaled ? (static_cast<double>(sw_val) * sx_val) : 1.0);
+        d_out8.fill_async(0xA5, d_out8.bytes, stream_.handle);
+        const CublasLtOperands ops8{
+            .m = kM,
+            .weight = d_w.ptr,
+            .activation = d_x.ptr,
+            .output = d_out8.ptr,
+            .weight_scales = scaled ? d_sw.ptr : nullptr,
+            .activation_scales = scaled ? d_sx.ptr : nullptr,
+            .alpha_dev = alpha_dev,
+            .beta_dev = beta_dev,
+        };
+        ASSERT_EQ(executor_.execute(pipeline_, key, ops8, stream_.handle), WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(stream_.handle), cudaSuccess);
+
+        std::vector<__nv_bfloat16> h_out8(static_cast<size_t>(kM * kN));
+        d_out8.download(h_out8.data(), d_out8.bytes);
+        for (uint64_t m = 0ULL; m < kM; ++m) {
+            for (uint64_t n = 0ULL; n < kN; ++n) {
+                double acc = 0.0;
+                double asum = 0.0;
+                for (uint64_t k = 0ULL; k < kK; ++k) {
+                    const double xv = static_cast<double>(static_cast<float>(h_x[m * kK + k]));
+                    const double wv = static_cast<double>(static_cast<float>(h_w[n * kK + k]));
+                    acc += xv * wv;
+                    asum += std::fabs(xv * wv);
+                }
+                const double y_ref = acc * total_scale;
+                const double got = static_cast<double>(__bfloat162float(h_out8[m * kN + n]));
+                EXPECT_LE(std::fabs(got - round_bf16_double(y_ref)),
+                          bf16_ulp(y_ref) + gemm_eps * (asum * total_scale));
+            }
+        }
+
+        if (scaled) {
+            std::vector<__nv_bfloat16> h_out1(static_cast<size_t>(kN));
+            for (uint64_t r = 0ULL; r < kM; ++r) {
+                d_x1.upload(h_x.data() + r * kK, static_cast<size_t>(kK));
+                d_out1.fill_async(0x5A, d_out1.bytes, stream_.handle);
+                const CublasLtOperands ops1{
+                    .m = 1ULL,
+                    .weight = d_w.ptr,
+                    .activation = d_x1.ptr,
+                    .output = d_out1.ptr,
+                    .weight_scales = d_sw.ptr,
+                    .activation_scales = d_sx.ptr,
+                    .alpha_dev = alpha_dev,
+                    .beta_dev = beta_dev,
+                };
+                ASSERT_EQ(executor_.execute(pipeline_, key, ops1, stream_.handle), WARP_OK);
+                ASSERT_EQ(cudaStreamSynchronize(stream_.handle), cudaSuccess);
+                d_out1.download(h_out1.data(), d_out1.bytes);
+                EXPECT_EQ(std::memcmp(h_out1.data(), h_out8.data() + r * kN,
+                                      static_cast<size_t>(kN) * sizeof(__nv_bfloat16)),
+                          0);
+            }
+        }
+    }
+}
+
+TEST_F(CublasLtExecutorGpuTest, NegativeGuardsDevicePointerModeAndNvfp4) {
+    constexpr uint64_t kN = 128ULL;
+    constexpr uint64_t kK = 128ULL;
+    const CublasLtAlgoKey dev_key = make_key(
+        CublasLtPrecision::NVFP4, kN, kK, CublasLtRegime::Decode, CublasLtOutputDtype::BF16,
+        CublasLtOutputLayout::RowMajor, CublasLtPointerMode::Device);
+    const CublasLtAlgoKey host_key = make_key(
+        CublasLtPrecision::NVFP4, kN, kK, CublasLtRegime::Decode, CublasLtOutputDtype::BF16,
+        CublasLtOutputLayout::RowMajor, CublasLtPointerMode::Host);
+    const CublasLtAlgoKey uncached_dev_key = make_key(
+        CublasLtPrecision::NVFP4, 256ULL, kK, CublasLtRegime::Decode, CublasLtOutputDtype::BF16,
+        CublasLtOutputLayout::RowMajor, CublasLtPointerMode::Device);
+    const CublasLtAlgoKey bad_k_key = make_key(
+        CublasLtPrecision::NVFP4, kN, 48ULL, CublasLtRegime::Decode, CublasLtOutputDtype::BF16,
+        CublasLtOutputLayout::RowMajor, CublasLtPointerMode::Device);
+
+    EXPECT_EQ(executor_.prepare_one(pipeline_, {.key = bad_k_key}, stream_.handle),
+              WARP_ERR_INVALID_ARG);
+    ASSERT_EQ(executor_.prepare_one(pipeline_, {.key = dev_key}, stream_.handle), WARP_OK);
+    ASSERT_EQ(executor_.prepare_one(pipeline_, {.key = host_key}, stream_.handle), WARP_OK);
+
+    GpuBuf d_w(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, kN, kK));
+    GpuBuf d_x(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, 1ULL, kK));
+    GpuBuf d_sw(cublaslt_nvfp4_scale_bytes(kN, kK) + 256U);
+    GpuBuf d_sx(cublaslt_nvfp4_scale_bytes(1ULL, kK));
+    GpuBuf d_out(static_cast<size_t>(kN) * sizeof(__nv_bfloat16));
+    GpuBuf d_scalars(16U);
+    d_out.fill(0xA5);
+
+    const auto* const alpha_dev = reinterpret_cast<const float*>(d_scalars.ptr);
+    const auto* const beta_dev = reinterpret_cast<const float*>(d_scalars.ptr + 4U);
+    const CublasLtOperands base_dev{
+        .m = 1ULL,
+        .weight = d_w.ptr,
+        .activation = d_x.ptr,
+        .output = d_out.ptr,
+        .weight_scales = d_sw.ptr,
+        .activation_scales = d_sx.ptr,
+        .alpha_dev = alpha_dev,
+        .beta_dev = beta_dev,
+    };
+
+    const auto expect_rejected_no_write = [&](const CublasLtAlgoKey& key,
+                                              const CublasLtOperands& bad_ops) {
+        EXPECT_EQ(executor_.execute(pipeline_, key, bad_ops, stream_.handle), WARP_ERR_INVALID_ARG);
+        std::vector<uint8_t> check(d_out.bytes, 0U);
+        d_out.download(check.data(), check.size());
+        for (const uint8_t b : check) {
+            EXPECT_EQ(b, 0xA5U);
+        }
+    };
+
+    auto null_alpha = base_dev;
+    null_alpha.alpha_dev = nullptr;
+    expect_rejected_no_write(dev_key, null_alpha);
+
+    auto null_beta = base_dev;
+    null_beta.beta_dev = nullptr;
+    expect_rejected_no_write(dev_key, null_beta);
+
+    auto misaligned_alpha = base_dev;
+    misaligned_alpha.alpha_dev = reinterpret_cast<const float*>(d_scalars.ptr + 1U);
+    expect_rejected_no_write(dev_key, misaligned_alpha);
+
+    auto misaligned_beta = base_dev;
+    misaligned_beta.beta_dev = reinterpret_cast<const float*>(d_scalars.ptr + 2U);
+    expect_rejected_no_write(dev_key, misaligned_beta);
+
+    auto null_sw = base_dev;
+    null_sw.weight_scales = nullptr;
+    expect_rejected_no_write(dev_key, null_sw);
+
+    auto misaligned_sw = base_dev;
+    misaligned_sw.weight_scales = d_sw.ptr + 16U;
+    expect_rejected_no_write(dev_key, misaligned_sw);
+
+    // Host mode rejects device alpha/beta pointers.
+    expect_rejected_no_write(host_key, base_dev);
+
+    // Un-prepared Device-mode NVFP4 key rejected inside CUDA Graph capture.
+    ASSERT_EQ(cudaStreamBeginCapture(stream_.handle, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    EXPECT_EQ(executor_.execute(pipeline_, uncached_dev_key, base_dev, stream_.handle),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(executor_.prepare_one(pipeline_, {.key = uncached_dev_key}, stream_.handle),
+              WARP_ERR_INVALID_ARG);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream_.handle, &graph), cudaSuccess);
+    if (graph != nullptr) {
+        ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    }
+}
+
+TEST_F(CublasLtExecutorGpuTest, PreparedCudaGraphReplayDevicePointerModeMatchesEagerBitExact) {
+    constexpr uint64_t kN = 128ULL;
+    constexpr uint64_t kK = 256ULL;
+    const CublasLtAlgoKey nvfp4_key = make_key(
+        CublasLtPrecision::NVFP4, kN, kK, CublasLtRegime::Decode, CublasLtOutputDtype::BF16,
+        CublasLtOutputLayout::RowMajor, CublasLtPointerMode::Device);
+    const CublasLtAlgoKey fp8_key =
+        make_key(CublasLtPrecision::FP8, kN, kK, CublasLtRegime::Decode, CublasLtOutputDtype::BF16,
+                 CublasLtOutputLayout::RowMajor, CublasLtPointerMode::Device);
+    const std::array<CublasLtPrepareSpec, 2U> specs = {{{.key = nvfp4_key}, {.key = fp8_key}}};
+    ASSERT_EQ(executor_.prepare(pipeline_, specs, stream_.handle), WARP_OK);
+
+    GpuBuf d_w_nv(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, kN, kK));
+    GpuBuf d_x_nv(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, 4ULL, kK));
+    GpuBuf d_sw_nv(cublaslt_nvfp4_scale_bytes(kN, kK));
+    GpuBuf d_sx_nv(cublaslt_nvfp4_scale_bytes(4ULL, kK));
+    GpuBuf d_w_fp8(cublaslt_ab_matrix_bytes(CublasLtPrecision::FP8, kN, kK));
+    GpuBuf d_x_fp8(cublaslt_ab_matrix_bytes(CublasLtPrecision::FP8, 4ULL, kK));
+    GpuBuf d_sw_fp8(sizeof(float));
+    GpuBuf d_sx_fp8(sizeof(float));
+    GpuBuf d_out_nv1(static_cast<size_t>(kN) * sizeof(__nv_bfloat16));
+    GpuBuf d_out_nv4(static_cast<size_t>(4ULL * kN) * sizeof(__nv_bfloat16));
+    GpuBuf d_out_fp8(static_cast<size_t>(4ULL * kN) * sizeof(__nv_bfloat16));
+    GpuBuf d_alpha(sizeof(float));
+    GpuBuf d_beta(sizeof(float));
+
+    d_w_nv.fill(0x23);
+    d_x_nv.fill(0x41);
+    d_sw_nv.fill(0x38);
+    d_sx_nv.fill(0x38);
+    d_w_fp8.fill(0x3A);
+    d_x_fp8.fill(0x3B);
+    const float unit_scale = 1.0F;
+    const float alpha_first = 0.5625F;
+    const float alpha_second = 1.125F;
+    const float beta_zero = 0.0F;
+    d_sw_fp8.upload(&unit_scale, sizeof(unit_scale));
+    d_sx_fp8.upload(&unit_scale, sizeof(unit_scale));
+    d_alpha.upload(&alpha_first, sizeof(alpha_first));
+    d_beta.upload(&beta_zero, sizeof(beta_zero));
+
+    const auto* const alpha_dev = reinterpret_cast<const float*>(d_alpha.ptr);
+    const auto* const beta_dev = reinterpret_cast<const float*>(d_beta.ptr);
+
+    const auto run_seq = [&]() {
+        ASSERT_EQ(executor_.execute(pipeline_, nvfp4_key,
+                                    {.m = 1ULL,
+                                     .weight = d_w_nv.ptr,
+                                     .activation = d_x_nv.ptr,
+                                     .output = d_out_nv1.ptr,
+                                     .weight_scales = d_sw_nv.ptr,
+                                     .activation_scales = d_sx_nv.ptr,
+                                     .alpha_dev = alpha_dev,
+                                     .beta_dev = beta_dev},
+                                    stream_.handle),
+                  WARP_OK);
+        ASSERT_EQ(executor_.execute(pipeline_, nvfp4_key,
+                                    {.m = 4ULL,
+                                     .weight = d_w_nv.ptr,
+                                     .activation = d_x_nv.ptr,
+                                     .output = d_out_nv4.ptr,
+                                     .weight_scales = d_sw_nv.ptr,
+                                     .activation_scales = d_sx_nv.ptr,
+                                     .alpha_dev = alpha_dev,
+                                     .beta_dev = beta_dev},
+                                    stream_.handle),
+                  WARP_OK);
+        ASSERT_EQ(executor_.execute(pipeline_, fp8_key,
+                                    {.m = 4ULL,
+                                     .weight = d_w_fp8.ptr,
+                                     .activation = d_x_fp8.ptr,
+                                     .output = d_out_fp8.ptr,
+                                     .weight_scales = d_sw_fp8.ptr,
+                                     .activation_scales = d_sx_fp8.ptr,
+                                     .alpha_dev = alpha_dev,
+                                     .beta_dev = beta_dev},
+                                    stream_.handle),
+                  WARP_OK);
+    };
+
+    // PdlScope boundary check + eager reference with alpha_first.
+    {
+        const PdlScope scope;
+        EXPECT_FALSE(pdl_consume_launch_flag());
+        EXPECT_TRUE(pdl_consume_launch_flag());
+        d_out_nv1.fill_async(0xA5, d_out_nv1.bytes, stream_.handle);
+        d_out_nv4.fill_async(0xA5, d_out_nv4.bytes, stream_.handle);
+        d_out_fp8.fill_async(0xA5, d_out_fp8.bytes, stream_.handle);
+        run_seq();
+        EXPECT_TRUE(pdl_thread_state().first_plain);
+    }
+    ASSERT_EQ(cudaStreamSynchronize(stream_.handle), cudaSuccess);
+
+    std::vector<std::byte> eager_nv1(d_out_nv1.bytes);
+    std::vector<std::byte> eager_nv4(d_out_nv4.bytes);
+    std::vector<std::byte> eager_fp8(d_out_fp8.bytes);
+    d_out_nv1.download(eager_nv1.data(), eager_nv1.size());
+    d_out_nv4.download(eager_nv4.data(), eager_nv4.size());
+    d_out_fp8.download(eager_fp8.data(), eager_fp8.size());
+
+    ASSERT_EQ(cudaStreamBeginCapture(stream_.handle, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    run_seq();
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream_.handle, &graph), cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+    cudaGraphExec_t graph_exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&graph_exec, graph, 0ULL), cudaSuccess);
+
+    d_out_nv1.fill_async(0x5A, d_out_nv1.bytes, stream_.handle);
+    d_out_nv4.fill_async(0x5A, d_out_nv4.bytes, stream_.handle);
+    d_out_fp8.fill_async(0x5A, d_out_fp8.bytes, stream_.handle);
+    ASSERT_EQ(cudaGraphLaunch(graph_exec, stream_.handle), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream_.handle), cudaSuccess);
+
+    std::vector<std::byte> graph_nv1(d_out_nv1.bytes);
+    std::vector<std::byte> graph_nv4(d_out_nv4.bytes);
+    std::vector<std::byte> graph_fp8(d_out_fp8.bytes);
+    d_out_nv1.download(graph_nv1.data(), graph_nv1.size());
+    d_out_nv4.download(graph_nv4.data(), graph_nv4.size());
+    d_out_fp8.download(graph_fp8.data(), graph_fp8.size());
+
+    EXPECT_EQ(std::memcmp(eager_nv1.data(), graph_nv1.data(), eager_nv1.size()), 0);
+    EXPECT_EQ(std::memcmp(eager_nv4.data(), graph_nv4.data(), eager_nv4.size()), 0);
+    EXPECT_EQ(std::memcmp(eager_fp8.data(), graph_fp8.data(), eager_fp8.size()), 0);
+
+    // Mutate *d_alpha in place on GPU and replay the exact same graph without re-capture.
+    d_alpha.upload(&alpha_second, sizeof(alpha_second));
+    d_out_nv1.fill_async(0x33, d_out_nv1.bytes, stream_.handle);
+    d_out_nv4.fill_async(0x33, d_out_nv4.bytes, stream_.handle);
+    d_out_fp8.fill_async(0x33, d_out_fp8.bytes, stream_.handle);
+    ASSERT_EQ(cudaGraphLaunch(graph_exec, stream_.handle), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream_.handle), cudaSuccess);
+
+    std::vector<std::byte> graph2_nv1(d_out_nv1.bytes);
+    std::vector<std::byte> graph2_nv4(d_out_nv4.bytes);
+    std::vector<std::byte> graph2_fp8(d_out_fp8.bytes);
+    d_out_nv1.download(graph2_nv1.data(), graph2_nv1.size());
+    d_out_nv4.download(graph2_nv4.data(), graph2_nv4.size());
+    d_out_fp8.download(graph2_fp8.data(), graph2_fp8.size());
+
+    d_out_nv1.fill_async(0x77, d_out_nv1.bytes, stream_.handle);
+    d_out_nv4.fill_async(0x77, d_out_nv4.bytes, stream_.handle);
+    d_out_fp8.fill_async(0x77, d_out_fp8.bytes, stream_.handle);
+    run_seq();
+    ASSERT_EQ(cudaStreamSynchronize(stream_.handle), cudaSuccess);
+
+    std::vector<std::byte> eager2_nv1(d_out_nv1.bytes);
+    std::vector<std::byte> eager2_nv4(d_out_nv4.bytes);
+    std::vector<std::byte> eager2_fp8(d_out_fp8.bytes);
+    d_out_nv1.download(eager2_nv1.data(), eager2_nv1.size());
+    d_out_nv4.download(eager2_nv4.data(), eager2_nv4.size());
+    d_out_fp8.download(eager2_fp8.data(), eager2_fp8.size());
+
+    EXPECT_EQ(std::memcmp(eager2_nv1.data(), graph2_nv1.data(), eager2_nv1.size()), 0);
+    EXPECT_EQ(std::memcmp(eager2_nv4.data(), graph2_nv4.data(), eager2_nv4.size()), 0);
+    EXPECT_EQ(std::memcmp(eager2_fp8.data(), graph2_fp8.data(), eager2_fp8.size()), 0);
+    EXPECT_NE(std::memcmp(eager_nv1.data(), graph2_nv1.data(), eager_nv1.size()), 0);
+    EXPECT_NE(std::memcmp(eager_fp8.data(), graph2_fp8.data(), eager_fp8.size()), 0);
+
+    ASSERT_EQ(cudaGraphExecDestroy(graph_exec), cudaSuccess);
+    ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
 }
 
 } // namespace

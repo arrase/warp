@@ -44,12 +44,14 @@ struct RopeTab {
 [[nodiscard]] warp_status_t rmsnorm_f32_to_bf16(const float* x, const void* weight,
                                                 WarpElemDType weight_dtype, __nv_bfloat16* out,
                                                 int64_t rows, int hidden_dim, float eps,
-                                                cudaStream_t stream) noexcept;
+                                                cudaStream_t stream,
+                                                float weight_offset = 0.0F) noexcept;
 
 [[nodiscard]] warp_status_t rmsnorm_bf16_to_bf16(const __nv_bfloat16* x, const void* weight,
                                                  WarpElemDType weight_dtype, bool with_scale,
                                                  __nv_bfloat16* out, int64_t rows, int hidden_dim,
-                                                 float eps, cudaStream_t stream) noexcept;
+                                                 float eps, cudaStream_t stream,
+                                                 float weight_offset = 0.0F) noexcept;
 
 // Per-head BF16 RMSNorm over a row-strided [rows, n_heads, head_dim] slice (e.g., Q/K/V slices of
 // fused SWA or Global QKV projections). Row r, head h starts at
@@ -60,7 +62,7 @@ struct RopeTab {
 rmsnorm_heads_bf16_to_bf16(const __nv_bfloat16* x, const void* weight, WarpElemDType weight_dtype,
                            bool with_scale, __nv_bfloat16* out, int64_t rows, int n_heads,
                            int head_dim, int64_t in_row_stride, int64_t out_row_stride, float eps,
-                           cudaStream_t stream) noexcept;
+                           cudaStream_t stream, float weight_offset = 0.0F) noexcept;
 
 [[nodiscard]] warp_status_t residual_add_rmsnorm(float* x_residual, const __nv_bfloat16* branch_out,
                                                  const void* post_norm_w, WarpElemDType w_dtype,
@@ -81,6 +83,15 @@ residual_add_rmsnorm_scale(float* x_residual, const __nv_bfloat16* mlp_out, cons
 
 [[nodiscard]] warp_status_t geglu_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out,
                                        int64_t rows, int ffn_dim, cudaStream_t stream) noexcept;
+
+// Fused SwiGLU: gate_up is [rows, 2 * ffn_dim] ([gate | up] per row), out is [rows, ffn_dim].
+[[nodiscard]] warp_status_t swiglu_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out,
+                                        int64_t rows, int ffn_dim, cudaStream_t stream) noexcept;
+
+// Separate-buffer SwiGLU: gate, up, and out are each [rows, ffn_dim].
+[[nodiscard]] warp_status_t swiglu_bf16(const __nv_bfloat16* gate, const __nv_bfloat16* up,
+                                        __nv_bfloat16* out, int64_t rows, int ffn_dim,
+                                        cudaStream_t stream) noexcept;
 
 // Row r, head h starts at x + (r * row_stride) + (h * head_stride); head_stride >= tab.head_dim.
 // row_stride == 0 selects contiguous layout (n_heads * head_stride); nonzero row_stride must be

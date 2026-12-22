@@ -24,7 +24,8 @@ constexpr double kMaxPositiveLogprobTol = 1e-6;
 
 bool is_golden_dtype(DType dtype) noexcept {
     using enum DType;
-    return dtype == F32 || dtype == BF16 || dtype == F16 || dtype == I32;
+    return dtype == F32 || dtype == F64 || dtype == BF16 || dtype == F16 || dtype == I32 ||
+           dtype == U8;
 }
 
 Result<uint64_t> checked_shape_numel(std::span<const uint64_t> shape) {
@@ -408,6 +409,28 @@ Result<std::vector<int32_t>> GoldenPackage::read_i32(std::string_view name) cons
         std::memcpy(out.data(), bytes.value->data(), bytes.value->size());
     }
     return Result<std::vector<int32_t>>::success(std::move(out));
+}
+
+Result<std::vector<uint8_t>> GoldenPackage::read_u8(std::string_view name) const {
+    const GoldenTensorEntry* entry = find_tensor(name);
+    if (entry == nullptr) {
+        return Result<std::vector<uint8_t>>::failure("tensor not found in golden package: '" +
+                                                     std::string(name) + "'");
+    }
+    if (entry->dtype != DType::U8) {
+        return Result<std::vector<uint8_t>>::failure(
+            "cannot decode non-U8 tensor '" + std::string(name) + "' (dtype " +
+            std::string(dtype_name(entry->dtype)) + ") as U8");
+    }
+    const auto bytes = files_.at(entry->file).tensor_bytes(name);
+    if (!bytes.ok()) {
+        return Result<std::vector<uint8_t>>::failure(bytes.error);
+    }
+    std::vector<uint8_t> out(bytes.value->size());
+    if (!out.empty()) {
+        std::memcpy(out.data(), bytes.value->data(), bytes.value->size());
+    }
+    return Result<std::vector<uint8_t>>::success(std::move(out));
 }
 
 Result<double> l2_norm(std::span<const double> x) {

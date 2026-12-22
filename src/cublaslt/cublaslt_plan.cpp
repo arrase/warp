@@ -10,11 +10,11 @@ namespace {
 
 inline constexpr uint64_t kMaxCublasDim =
     static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
-inline constexpr uint64_t kMxfp8ScaleTileRows = 128ULL;
-inline constexpr uint64_t kMxfp8ScaleTileCols = 4ULL;
-inline constexpr uint64_t kMxfp8ScaleTileBytes = kMxfp8ScaleTileRows * kMxfp8ScaleTileCols;
-inline constexpr uint64_t kMxfp8ScaleSubRows = 32ULL;
-inline constexpr uint64_t kMxfp8ScaleRowStride = 16ULL;
+inline constexpr uint64_t kScaleTileRows = 128ULL;
+inline constexpr uint64_t kScaleTileCols = 4ULL;
+inline constexpr uint64_t kScaleTileBytes = kScaleTileRows * kScaleTileCols;
+inline constexpr uint64_t kScaleSubRows = 32ULL;
+inline constexpr uint64_t kScaleRowStride = 16ULL;
 
 [[nodiscard]] constexpr bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     if (b > (std::numeric_limits<uint64_t>::max() - a)) {
@@ -46,7 +46,11 @@ inline constexpr uint64_t kMxfp8ScaleRowStride = 16ULL;
 
 [[nodiscard]] constexpr bool is_valid_precision(CublasLtPrecision precision) noexcept {
     using enum CublasLtPrecision;
-    return precision == BF16 || precision == FP8 || precision == MXFP8;
+    return precision == BF16 || precision == FP8 || precision == MXFP8 || precision == NVFP4;
+}
+
+[[nodiscard]] constexpr bool is_valid_pointer_mode(CublasLtPointerMode mode) noexcept {
+    return mode == CublasLtPointerMode::Host || mode == CublasLtPointerMode::Device;
 }
 
 [[nodiscard]] constexpr bool is_valid_regime(CublasLtRegime regime) noexcept {
@@ -61,8 +65,46 @@ inline constexpr uint64_t kMxfp8ScaleRowStride = 16ULL;
     return layout == CublasLtOutputLayout::RowMajor || layout == CublasLtOutputLayout::ColMajor;
 }
 
+[[nodiscard]] bool is_f32_aligned(const float* ptr) noexcept {
+    if (ptr == nullptr) {
+        return false;
+    }
+    const auto addr = reinterpret_cast<uintptr_t>(ptr);
+    return (addr & (alignof(float) - 1U)) == 0U;
+}
+
+[[nodiscard]] bool validate_pointer_mode_scalars(CublasLtPointerMode pointer_mode,
+                                                 const CublasLtOperands& operands) noexcept {
+    if (pointer_mode == CublasLtPointerMode::Device) {
+        return is_f32_aligned(operands.alpha_dev) && is_f32_aligned(operands.beta_dev);
+    }
+    if (operands.alpha_dev != nullptr || operands.beta_dev != nullptr) {
+        return false;
+    }
+    return operands.residual != nullptr || operands.beta == 0.0F;
+}
+
+[[nodiscard]] bool validate_scale_pointers(CublasLtPrecision precision,
+                                           const CublasLtOperands& operands) noexcept {
+    using enum CublasLtPrecision;
+    switch (precision) {
+    case BF16:
+        return operands.weight_scales == nullptr && operands.activation_scales == nullptr;
+    case FP8:
+        return (operands.weight_scales == nullptr || is_cublaslt_aligned(operands.weight_scales)) &&
+               (operands.activation_scales == nullptr ||
+                is_cublaslt_aligned(operands.activation_scales));
+    case MXFP8:
+    case NVFP4:
+        return is_cublaslt_aligned(operands.weight_scales) &&
+               is_cublaslt_aligned(operands.activation_scales);
+    }
+    return false;
+}
+
 [[nodiscard]] cublasStatus_t create_configured_desc(const CublasLtSession& session,
                                                     CublasLtPrecision precision,
+                                                    CublasLtPointerMode pointer_mode,
                                                     cublasLtMatmulDesc_t& out_desc) noexcept {
     cublasStatus_t st = session.matmul_desc_create(&out_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
     if (st != CUBLAS_STATUS_SUCCESS) {
@@ -78,20 +120,29 @@ inline constexpr uint64_t kMxfp8ScaleRowStride = 16ULL;
     if (st != CUBLAS_STATUS_SUCCESS) {
         return st;
     }
-    if (precision == CublasLtPrecision::MXFP8) {
-        const auto scale_mode = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
-        st = session.matmul_desc_set_attribute(out_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
-                                               scale_mode);
-        if (st != CUBLAS_STATUS_SUCCESS) {
-            return st;
-        }
-        st = session.matmul_desc_set_attribute(out_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
-                                               scale_mode);
-        if (st != CUBLAS_STATUS_SUCCESS) {
-            return st;
-        }
+    const auto ptr_mode = static_cast<int32_t>((pointer_mode == CublasLtPointerMode::Device)
+                                                   ? CUBLASLT_POINTER_MODE_DEVICE
+                                                   : CUBLASLT_POINTER_MODE_HOST);
+    st = session.matmul_desc_set_attribute(out_desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, ptr_mode);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        return st;
     }
-    return CUBLAS_STATUS_SUCCESS;
+    if (precision == CublasLtPrecision::BF16) {
+        return CUBLAS_STATUS_SUCCESS;
+    }
+
+    auto scale_mode = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F);
+    if (precision == CublasLtPrecision::MXFP8) {
+        scale_mode = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
+    } else if (precision == CublasLtPrecision::NVFP4) {
+        scale_mode = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
+    }
+    st = session.matmul_desc_set_attribute(out_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, scale_mode);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        return st;
+    }
+    return session.matmul_desc_set_attribute(out_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
+                                             scale_mode);
 }
 
 [[nodiscard]] uint64_t hash_mix(uint64_t seed, uint64_t value) noexcept {
@@ -99,11 +150,49 @@ inline constexpr uint64_t kMxfp8ScaleRowStride = 16ULL;
     return seed ^ (value + kGoldenRatio + (seed << 6U) + (seed >> 2U));
 }
 
-[[nodiscard]] constexpr uint64_t mxfp8_in_tile_offset(uint64_t row, uint64_t k_group) noexcept {
-    const uint64_t in_tile_row = row % kMxfp8ScaleTileRows;
-    return (in_tile_row % kMxfp8ScaleSubRows) * kMxfp8ScaleRowStride +
-           (in_tile_row / kMxfp8ScaleSubRows) * kMxfp8ScaleTileCols +
-           (k_group % kMxfp8ScaleTileCols);
+[[nodiscard]] constexpr uint64_t scale_in_tile_offset(uint64_t row, uint64_t k_group) noexcept {
+    const uint64_t in_tile_row = row % kScaleTileRows;
+    return (in_tile_row % kScaleSubRows) * kScaleRowStride +
+           (in_tile_row / kScaleSubRows) * kScaleTileCols + (k_group % kScaleTileCols);
+}
+
+[[nodiscard]] size_t tiled_128x4_scale_bytes(uint64_t rows, uint64_t k,
+                                             uint64_t group_size) noexcept {
+    if (rows == 0ULL || k == 0ULL || group_size == 0ULL || (k % group_size) != 0ULL) {
+        return 0U;
+    }
+    uint64_t padded_rows = 0ULL;
+    uint64_t padded_k_groups = 0ULL;
+    uint64_t total = 0ULL;
+    if (!round_up_u64(rows, kScaleTileRows, padded_rows) ||
+        !round_up_u64(k / group_size, kScaleTileCols, padded_k_groups) ||
+        !checked_mul_u64(padded_rows, padded_k_groups, total)) {
+        return 0U;
+    }
+    return static_cast<size_t>(total);
+}
+
+[[nodiscard]] size_t tiled_128x4_scale_index(uint64_t row, uint64_t k_group, uint64_t k,
+                                             uint64_t group_size) noexcept {
+    if (group_size == 0ULL || k < group_size || (k % group_size) != 0ULL) {
+        return 0U;
+    }
+    uint64_t padded_k_groups = 0ULL;
+    if (!round_up_u64(k / group_size, kScaleTileCols, padded_k_groups)) {
+        return 0U;
+    }
+    const uint64_t k_tiles = padded_k_groups / kScaleTileCols;
+    uint64_t row_tile_base = 0ULL;
+    uint64_t tile_idx = 0ULL;
+    uint64_t tile_byte_base = 0ULL;
+    uint64_t total = 0ULL;
+    if (!checked_mul_u64(row / kScaleTileRows, k_tiles, row_tile_base) ||
+        !checked_add_u64(row_tile_base, k_group / kScaleTileCols, tile_idx) ||
+        !checked_mul_u64(tile_idx, kScaleTileBytes, tile_byte_base) ||
+        !checked_add_u64(tile_byte_base, scale_in_tile_offset(row, k_group), total)) {
+        return 0U;
+    }
+    return static_cast<size_t>(total);
 }
 
 } // namespace
@@ -125,6 +214,7 @@ size_t CublasLtAlgoKeyHash::operator()(const CublasLtAlgoKey& key) const noexcep
     h = hash_mix(h, static_cast<uint64_t>(key.regime));
     h = hash_mix(h, static_cast<uint64_t>(key.output_dtype));
     h = hash_mix(h, static_cast<uint64_t>(key.output_layout));
+    h = hash_mix(h, static_cast<uint64_t>(key.pointer_mode));
     return static_cast<size_t>(h);
 }
 
@@ -167,13 +257,17 @@ bool is_cublaslt_aligned(const std::byte* ptr) noexcept {
 
 warp_status_t validate_cublaslt_key(const CublasLtAlgoKey& key) noexcept {
     if (!is_valid_precision(key.precision) || !is_valid_regime(key.regime) ||
-        !is_valid_output_dtype(key.output_dtype) || !is_valid_output_layout(key.output_layout)) {
+        !is_valid_output_dtype(key.output_dtype) || !is_valid_output_layout(key.output_layout) ||
+        !is_valid_pointer_mode(key.pointer_mode)) {
         return WARP_ERR_INVALID_ARG;
     }
     if (key.n == 0ULL || key.k == 0ULL || key.n > kMaxCublasDim || key.k > kMaxCublasDim) {
         return WARP_ERR_INVALID_ARG;
     }
     if (key.precision == CublasLtPrecision::MXFP8 && (key.k % kCublasLtMxfp8GroupSize) != 0ULL) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (key.precision == CublasLtPrecision::NVFP4 && (key.k % kCublasLtNvfp4KAlign) != 0ULL) {
         return WARP_ERR_INVALID_ARG;
     }
     return WARP_OK;
@@ -196,29 +290,11 @@ warp_status_t validate_cublaslt_operands(const CublasLtAlgoKey& key,
     if (workspace_bytes < required_workspace_bytes) {
         return WARP_ERR_INVALID_ARG;
     }
-    if (operands.residual != nullptr) {
-        if (!is_cublaslt_aligned(operands.residual)) {
-            return WARP_ERR_INVALID_ARG;
-        }
-    } else if (operands.beta != 0.0F) {
+    if (operands.residual != nullptr && !is_cublaslt_aligned(operands.residual)) {
         return WARP_ERR_INVALID_ARG;
     }
-
-    if (key.precision == CublasLtPrecision::BF16) {
-        if (operands.weight_scales != nullptr || operands.activation_scales != nullptr) {
-            return WARP_ERR_INVALID_ARG;
-        }
-    } else if (key.precision == CublasLtPrecision::FP8) {
-        if (operands.weight_scales != nullptr && !is_cublaslt_aligned(operands.weight_scales)) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (operands.activation_scales != nullptr &&
-            !is_cublaslt_aligned(operands.activation_scales)) {
-            return WARP_ERR_INVALID_ARG;
-        }
-    } else if (key.precision == CublasLtPrecision::MXFP8 &&
-               (!is_cublaslt_aligned(operands.weight_scales) ||
-                !is_cublaslt_aligned(operands.activation_scales))) {
+    if (!validate_pointer_mode_scalars(key.pointer_mode, operands) ||
+        !validate_scale_pointers(key.precision, operands)) {
         return WARP_ERR_INVALID_ARG;
     }
     return WARP_OK;
@@ -252,40 +328,44 @@ uint32_t cublaslt_reduction_scheme_mask_for_regime(CublasLtRegime regime) noexce
 }
 
 size_t cublaslt_mxfp8_scale_bytes(uint64_t rows, uint64_t k) noexcept {
-    if (rows == 0ULL || k == 0ULL || (k % kCublasLtMxfp8GroupSize) != 0ULL) {
-        return 0U;
-    }
-    uint64_t padded_rows = 0ULL;
-    uint64_t padded_k_groups = 0ULL;
-    uint64_t total = 0ULL;
-    if (!round_up_u64(rows, kMxfp8ScaleTileRows, padded_rows) ||
-        !round_up_u64(k / kCublasLtMxfp8GroupSize, kMxfp8ScaleTileCols, padded_k_groups) ||
-        !checked_mul_u64(padded_rows, padded_k_groups, total)) {
-        return 0U;
-    }
-    return static_cast<size_t>(total);
+    return tiled_128x4_scale_bytes(rows, k, kCublasLtMxfp8GroupSize);
 }
 
 size_t cublaslt_mxfp8_scale_index(uint64_t row, uint64_t k_group, uint64_t k) noexcept {
-    if (k < kCublasLtMxfp8GroupSize || (k % kCublasLtMxfp8GroupSize) != 0ULL) {
+    return tiled_128x4_scale_index(row, k_group, k, kCublasLtMxfp8GroupSize);
+}
+
+size_t cublaslt_nvfp4_scale_bytes(uint64_t rows, uint64_t k) noexcept {
+    return tiled_128x4_scale_bytes(rows, k, kCublasLtNvfp4GroupSize);
+}
+
+size_t cublaslt_nvfp4_scale_index(uint64_t row, uint64_t k_group, uint64_t k) noexcept {
+    return tiled_128x4_scale_index(row, k_group, k, kCublasLtNvfp4GroupSize);
+}
+
+size_t cublaslt_ab_matrix_bytes(CublasLtPrecision precision, uint64_t rows, uint64_t k) noexcept {
+    if (rows == 0ULL || k == 0ULL) {
         return 0U;
     }
-    uint64_t padded_k_groups = 0ULL;
-    if (!round_up_u64(k / kCublasLtMxfp8GroupSize, kMxfp8ScaleTileCols, padded_k_groups)) {
-        return 0U;
+    uint64_t bytes = 0ULL;
+    using enum CublasLtPrecision;
+    switch (precision) {
+    case BF16:
+        if (uint64_t elems = 0ULL;
+            !checked_mul_u64(rows, k, elems) || !checked_mul_u64(elems, 2ULL, bytes)) {
+            return 0U;
+        }
+        return static_cast<size_t>(bytes);
+    case FP8:
+    case MXFP8:
+        return checked_mul_u64(rows, k, bytes) ? static_cast<size_t>(bytes) : 0U;
+    case NVFP4:
+        if ((k % 2ULL) != 0ULL) {
+            return 0U;
+        }
+        return checked_mul_u64(rows, k / 2ULL, bytes) ? static_cast<size_t>(bytes) : 0U;
     }
-    const uint64_t k_tiles = padded_k_groups / kMxfp8ScaleTileCols;
-    uint64_t row_tile_base = 0ULL;
-    uint64_t tile_idx = 0ULL;
-    uint64_t tile_byte_base = 0ULL;
-    uint64_t total = 0ULL;
-    if (!checked_mul_u64(row / kMxfp8ScaleTileRows, k_tiles, row_tile_base) ||
-        !checked_add_u64(row_tile_base, k_group / kMxfp8ScaleTileCols, tile_idx) ||
-        !checked_mul_u64(tile_idx, kMxfp8ScaleTileBytes, tile_byte_base) ||
-        !checked_add_u64(tile_byte_base, mxfp8_in_tile_offset(row, k_group), total)) {
-        return 0U;
-    }
-    return static_cast<size_t>(total);
+    return 0U;
 }
 
 CublasLtPipelineState::~CublasLtPipelineState() noexcept {
@@ -354,16 +434,28 @@ warp_status_t CublasLtPipelineState::init(const CublasLtSession& session, std::b
         CublasLtPrecision::BF16,
         CublasLtPrecision::FP8,
         CublasLtPrecision::MXFP8,
+        CublasLtPrecision::NVFP4,
     };
-    for (size_t i = 0U; i < kPrecisionCount; ++i) {
-        st = create_configured_desc(session, kPrecisions[i], op_descs_[i]);
-        if (st != CUBLAS_STATUS_SUCCESS) {
-            reset();
-            return cublas_status_to_warp_status(st);
+    constexpr std::array<CublasLtPointerMode, kPointerModeCount> kPointerModes = {
+        CublasLtPointerMode::Host,
+        CublasLtPointerMode::Device,
+    };
+    for (const CublasLtPrecision precision : kPrecisions) {
+        for (const CublasLtPointerMode pointer_mode : kPointerModes) {
+            const size_t idx = op_desc_index(precision, pointer_mode);
+            st = create_configured_desc(session, precision, pointer_mode, op_descs_[idx]);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                reset();
+                return cublas_status_to_warp_status(st);
+            }
         }
     }
 
-    constexpr std::array<cudaDataType_t, kAbTypeCount> kAbTypes = {CUDA_R_16BF, CUDA_R_8F_E4M3};
+    constexpr std::array<cudaDataType_t, kAbTypeCount> kAbTypes = {
+        CUDA_R_16BF,
+        CUDA_R_8F_E4M3,
+        CUDA_R_4F_E2M1,
+    };
     for (size_t i = 0U; i < kAbTypeCount; ++i) {
         st = session.matrix_layout_create(&a_layouts_[i], kAbTypes[i], 1ULL, 1ULL, 1);
         if (st != CUBLAS_STATUS_SUCCESS) {

@@ -18,6 +18,7 @@ add_library(warp_bench STATIC
   bench_gpu.cu
   bench_gemm_ref.cu
   bench_gemm_int4.cu
+  bench_gemm_sm120a.cu
   bench_vmm.cu
   bench_attn.cu
   bench_l2.cu
@@ -37,6 +38,7 @@ target_link_libraries(warp_bench
     warp_cublaslt
     warp_cublaslt_executor
     warp_kernels_dense_int4
+    warp_kernels_sm120a
     warp_attn
     warp_vmm
     CUDA::cudart_static

@@ -1,6 +1,7 @@
 add_library(warp_kernels_host STATIC
   rope_table.cpp
   int4_calibration.cpp
+  nvfp4_calibration.cpp
 )
 target_include_directories(warp_kernels_host PUBLIC
   "${CMAKE_SOURCE_DIR}/include"
@@ -14,13 +15,16 @@ add_library(warp_kernels_dense_int4 STATIC
   rmsnorm.cu
   residual_norm_scale.cu
   geglu.cu
+  swiglu.cu
   rope.cu
   embed_softcap.cu
   act_q8_g32.cu
   act_mxfp8_g32.cu
+  act_fp8.cu
   w4a8_tma_gemm.cu
   w4a8_fused_epilogues.cu
   w4a16_decode_gemm.cu
+  fp8_w8a16_window_gemm.cu
   int4_dispatch.cu
 )
 set_target_properties(warp_kernels_dense_int4 PROPERTIES
@@ -48,4 +52,22 @@ add_custom_command(TARGET warp_kernels_dense_int4 POST_BUILD
     -P "${CMAKE_SOURCE_DIR}/cmake/check_kernel_stack.cmake"
   COMMENT "Auditing warp_kernels_dense_int4 resource usage and sm_120 ABI"
   VERBATIM
+)
+
+add_library(warp_kernels_sm120a STATIC
+  act_nvfp4_g16.cu
+  nvfp4_gate_up_epilogue.cu
+  nvfp4_w4a16_window_gemm.cu
+  rmsnorm_act_quant.cu
+)
+warp_enable_sm120a_real(warp_kernels_sm120a)
+target_compile_definitions(warp_kernels_sm120a PUBLIC
+  WARP_KERNELS_CUDA_API=1
+)
+target_include_directories(warp_kernels_sm120a SYSTEM PUBLIC
+  ${CUDAToolkit_INCLUDE_DIRS}
+)
+target_link_libraries(warp_kernels_sm120a
+  PUBLIC warp_kernels_host
+  PRIVATE warp_prober CUDA::cudart_static
 )

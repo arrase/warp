@@ -45,6 +45,7 @@ class GoldenPackage {
     [[nodiscard]] Result<std::vector<float>> read_f32(std::string_view name) const;
     [[nodiscard]] Result<std::vector<double>> read_f64(std::string_view name) const;
     [[nodiscard]] Result<std::vector<int32_t>> read_i32(std::string_view name) const;
+    [[nodiscard]] Result<std::vector<uint8_t>> read_u8(std::string_view name) const;
 
   private:
     std::string repo_id_;

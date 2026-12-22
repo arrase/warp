@@ -1,15 +1,21 @@
 #include "warp/warp_convert.hpp"
 
 #include "format_internal.hpp"
+#include "json_parse.hpp"
 #include "warp_convert_internal.hpp"
 
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
+#include <limits>
+#include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -21,6 +27,8 @@
 namespace warp::detail {
 
 namespace {
+
+constexpr std::string_view kDefaultRevision = "local";
 
 template <typename Buffer> Result<Buffer> read_regular_file(const std::filesystem::path& path) {
     int raw_fd = -1;
@@ -64,6 +72,314 @@ template <typename Buffer> Result<Buffer> read_regular_file(const std::filesyste
 
 Result<std::string> read_file_text(const std::filesystem::path& path) {
     return read_regular_file<std::string>(path);
+}
+
+struct CollectedSlices {
+    uint64_t total_n = 0;
+    uint64_t shared_k = 0;
+    std::vector<WarpFusedSlice> fused_slices;
+    std::vector<std::string> src_names;
+};
+
+Result<CollectedSlices> collect_2d_linear_slices(const SafetensorsCheckpoint& ckpt,
+                                                 const std::string& name,
+                                                 const std::vector<SliceSpec>& slices) {
+    if (slices.empty()) {
+        return Result<CollectedSlices>::failure("internal error: empty slice list for '" + name +
+                                                "'");
+    }
+
+    CollectedSlices out;
+    out.src_names.reserve(slices.size());
+    if (slices.size() > 1U) {
+        out.fused_slices.reserve(slices.size());
+    }
+
+    for (size_t i = 0; i < slices.size(); ++i) {
+        const SliceSpec& slice = slices[i];
+        const TensorInfo* info = ckpt.find(slice.src_name);
+        if (info == nullptr) {
+            return Result<CollectedSlices>::failure("missing required tensor '" + slice.src_name +
+                                                    "'");
+        }
+        if (!float_dtype_to_codec(info->dtype).has_value()) {
+            return Result<CollectedSlices>::failure(
+                "linear tensor '" + slice.src_name + "' has unsupported dtype '" +
+                std::string(dtype_name(info->dtype)) + "' (expected BF16/F16/F32)");
+        }
+        if (info->shape.size() != 2U || info->shape[0] == 0ULL || info->shape[1] == 0ULL) {
+            return Result<CollectedSlices>::failure("linear tensor '" + slice.src_name +
+                                                    "' must be a non-empty 2D matrix");
+        }
+        if (i == 0U) {
+            out.shared_k = info->shape[1];
+        } else if (info->shape[1] != out.shared_k) {
+            return Result<CollectedSlices>::failure(
+                std::format("fused tensor '{}' slice '{}' K dimension ({}) does not match ({})",
+                            name, slice.src_name, info->shape[1], out.shared_k));
+        }
+        if (!checked_add_u64(out.total_n, info->shape[0], out.total_n)) {
+            return Result<CollectedSlices>::failure("row count overflow for fused tensor '" + name +
+                                                    "'");
+        }
+        out.src_names.push_back(slice.src_name);
+        if (slices.size() > 1U) {
+            out.fused_slices.push_back(WarpFusedSlice{.name = slice.label, .rows = info->shape[0]});
+        }
+    }
+    return Result<CollectedSlices>::success(std::move(out));
+}
+
+Result<WarpArchId> arch_id_from_hf_config(const nlohmann::json& config,
+                                          const nlohmann::json& text_cfg) {
+    const std::string_view root_type = find_json_string(config, "model_type");
+    const std::string_view text_type = find_json_string(text_cfg, "model_type");
+    const std::string_view model_type = !root_type.empty() ? root_type : text_type;
+    if (model_type == "gemma4_unified" || model_type == "gemma4_unified_text") {
+        return Result<WarpArchId>::success(WarpArchId::GEMMA4_UNIFIED);
+    }
+    if (model_type == "qwen3_5" || model_type == "qwen3_5_text") {
+        return Result<WarpArchId>::success(WarpArchId::QWEN3_5);
+    }
+    if (model_type.empty()) {
+        return Result<WarpArchId>::failure(
+            "config.json missing model_type (expected 'gemma4_unified' or 'qwen3_5')");
+    }
+    return Result<WarpArchId>::failure(std::format(
+        "unsupported model_type '{}' (expected 'gemma4_unified' or 'qwen3_5')", model_type));
+}
+
+Result<CommonMetaInputs> load_common_meta_inputs(const std::filesystem::path& input_dir) {
+    auto config_res = read_json_file(input_dir / "config.json");
+    if (!config_res.ok()) {
+        return Result<CommonMetaInputs>::failure(std::move(config_res.error));
+    }
+    auto text_cfg_res = resolve_text_config(*config_res.value);
+    if (!text_cfg_res.ok()) {
+        return Result<CommonMetaInputs>::failure(std::move(text_cfg_res.error));
+    }
+    auto arch_res = arch_id_from_hf_config(*config_res.value, **text_cfg_res.value);
+    if (!arch_res.ok()) {
+        return Result<CommonMetaInputs>::failure(std::move(arch_res.error));
+    }
+
+    auto tokenizer_bytes = read_file_bytes(input_dir / "tokenizer.json");
+    if (!tokenizer_bytes.ok()) {
+        return Result<CommonMetaInputs>::failure(std::move(tokenizer_bytes.error));
+    }
+    if (tokenizer_bytes.value->empty()) {
+        return Result<CommonMetaInputs>::failure("tokenizer.json must not be empty");
+    }
+
+    auto gen_cfg_res = read_optional_json_file(input_dir / "generation_config.json");
+    if (!gen_cfg_res.ok()) {
+        return Result<CommonMetaInputs>::failure(std::move(gen_cfg_res.error));
+    }
+    auto tok_cfg_res = read_optional_json_file(input_dir / "tokenizer_config.json");
+    if (!tok_cfg_res.ok()) {
+        return Result<CommonMetaInputs>::failure(std::move(tok_cfg_res.error));
+    }
+    auto chat_tpl_res = read_optional_text_file(input_dir / "chat_template.jinja");
+    if (!chat_tpl_res.ok()) {
+        return Result<CommonMetaInputs>::failure(std::move(chat_tpl_res.error));
+    }
+
+    CommonMetaInputs out;
+    out.arch_id = *arch_res.value;
+    out.hf_config = std::move(*config_res.value);
+    out.generation_config = std::move(*gen_cfg_res.value);
+    out.tokenizer_config = std::move(*tok_cfg_res.value);
+    out.chat_template = std::move(*chat_tpl_res.value);
+    out.tokenizer_bytes = std::move(*tokenizer_bytes.value);
+    return Result<CommonMetaInputs>::success(std::move(out));
+}
+
+Result<bool> calibrate_backend_global_scales(const ConvertOptions& options,
+                                             const SafetensorsCheckpoint& ckpt, LayoutPlan& layout,
+                                             const ConvertQuantBackend* quant_backend) {
+    bool needs_backend = false;
+    for (const PlannedTensor& pt : layout.dense_plan) {
+        if (pt.desc.codec == WarpCodec::FP8 || pt.desc.codec == WarpCodec::NVFP4_PLANES) {
+            needs_backend = true;
+            break;
+        }
+    }
+    if (!needs_backend) {
+        return Result<bool>::success(true);
+    }
+
+    if (quant_backend == nullptr || quant_backend->calibrate_global_scale == nullptr ||
+        quant_backend->quantize_tensor == nullptr) {
+        return Result<bool>::failure(
+            "FP8/NVFP4_PLANES conversion requires a ConvertQuantBackend with "
+            "calibrate_global_scale and quantize_tensor (zero silent CPU fallback)");
+    }
+
+    std::vector<std::byte> src_scratch;
+    for (PlannedTensor& pt : layout.dense_plan) {
+        if (pt.desc.codec != WarpCodec::FP8 && pt.desc.codec != WarpCodec::NVFP4_PLANES) {
+            continue;
+        }
+        DType src_dtype = DType::BF16;
+        auto src_res = load_planned_tensor_source(ckpt, pt, src_scratch, src_dtype);
+        if (!src_res.ok()) {
+            advise_dontneed_planned_sources(ckpt, pt);
+            return Result<bool>::failure(std::move(src_res.error));
+        }
+
+        const ConvertQuantRequest req{
+            .tensor_name = pt.desc.name,
+            .src_names = pt.src_names,
+            .src_bytes = *src_res.value,
+            .src_dtype = src_dtype,
+            .codec = pt.desc.codec,
+            .rows = pt.desc.shape[0],
+            .cols = pt.desc.shape[1],
+            .layer_index = pt.layer_index,
+            .global_scale = 0.0F,
+            .nvfp4_method = options.nvfp4_method,
+            .fp8_method = options.fp8_method,
+        };
+        auto gs_res = quant_backend->calibrate_global_scale(quant_backend->ctx, req);
+        advise_dontneed_planned_sources(ckpt, pt);
+        if (!gs_res.ok()) {
+            return Result<bool>::failure(std::format(
+                "failed to calibrate global_scale for '{}': {}", pt.desc.name, gs_res.error));
+        }
+        const float gs = *gs_res.value;
+        if (!std::isfinite(gs) || gs <= 0.0F) {
+            return Result<bool>::failure(
+                std::format("calibrated global_scale for '{}' must be finite positive (got {})",
+                            pt.desc.name, gs));
+        }
+        pt.desc.global_scale = gs;
+    }
+    return Result<bool>::success(true);
+}
+
+Result<std::string> build_meta_json(const ConvertOptions& options, const std::string& model_id,
+                                    CommonMetaInputs& inputs,
+                                    const std::optional<ReadoutPlan>& readout_plan) {
+    std::string detected_repo;
+    std::string detected_rev;
+    detect_hf_cache_provenance(options.input_dir, detected_repo, detected_rev);
+
+    std::string upstream_repo = options.upstream_repo;
+    if (upstream_repo.empty()) {
+        upstream_repo = detected_repo.empty() ? inputs.default_upstream_repo : detected_repo;
+    }
+    std::string upstream_revision = options.upstream_revision;
+    if (upstream_revision.empty()) {
+        upstream_revision = detected_rev.empty() ? std::string(kDefaultRevision) : detected_rev;
+    }
+
+    nlohmann::json footprint{
+        {"meta", 0ULL},
+        {"tokenizer", static_cast<uint64_t>(inputs.tokenizer_bytes.size())},
+        {"tensors.index", inputs.tensor_index_size},
+        {"embeddings", inputs.embeddings_size},
+        {"dense", inputs.dense_size},
+    };
+    if (readout_plan.has_value()) {
+        footprint["readout"] = inputs.readout_size;
+    }
+
+    nlohmann::json meta_json{
+        {"schema_version", 1},
+        {"model_id", model_id},
+        {"arch", warp_arch_name(inputs.arch_id)},
+        {"pipeline", "A"},
+        {"upstream_repo", upstream_repo},
+        {"upstream_revision", upstream_revision},
+        {"modalities", nlohmann::json::array({"text"})},
+        {"embed_placement", inputs.embed_placement},
+        {"capabilities", std::move(inputs.capabilities)},
+        {"tokenizer_format", "hf_tokenizer_json"},
+        {"footprint", std::move(footprint)},
+        {"hf_config", std::move(inputs.hf_config)},
+        {"generation_config", std::move(inputs.generation_config)},
+        {"tokenizer_config", std::move(inputs.tokenizer_config)},
+        {"chat_template", std::move(inputs.chat_template)},
+    };
+    if (readout_plan.has_value()) {
+        meta_json["readout_temperature"] = readout_plan->temperature;
+        meta_json["readout_protocol"] = readout_plan->protocol;
+        meta_json["release_manifest"] = readout_plan->release_manifest;
+    }
+
+    std::string meta_text;
+    uint64_t meta_size = 0;
+    for (int iter = 0; iter < 8; ++iter) {
+        meta_json["footprint"]["meta"] = meta_size;
+        meta_text = meta_json.dump(2) + "\n";
+        if (meta_text.size() == meta_size) {
+            return Result<std::string>::success(std::move(meta_text));
+        }
+        meta_size = meta_text.size();
+    }
+    return Result<std::string>::failure(
+        "failed to converge meta footprint byte size to fixed point");
+}
+
+struct QuantizedDensePlanSpec {
+    std::string name;
+    WarpCodec codec = WarpCodec::INT4_SYM_G32;
+    uint64_t rows = 0;
+    uint64_t cols = 0;
+    uint64_t codes_size = 0;
+    uint64_t scales_size = 0;
+    std::string_view scales_dtype;
+    std::string_view scale_layout;
+    std::string_view codes_layout;
+    uint32_t group_size = 0;
+    std::vector<WarpFusedSlice> fused_slices;
+    std::vector<std::string> src_names;
+    int32_t layer_index = -1;
+};
+
+Result<PlannedTensor> build_quantized_dense_plan(QuantizedDensePlanSpec spec, uint64_t& cursor) {
+    uint64_t codes_offset = 0;
+    uint64_t codes_end = 0;
+    if (!checked_round_up_u64(cursor, kWarpPlaneAlign, codes_offset) ||
+        !checked_add_u64(codes_offset, spec.codes_size, codes_end)) {
+        return Result<PlannedTensor>::failure("section overflow on codes for '" + spec.name + "'");
+    }
+
+    uint64_t scales_offset = 0;
+    uint64_t next_cursor = codes_end;
+    if (spec.scales_size > 0ULL &&
+        (!checked_round_up_u64(codes_end, kWarpPlaneAlign, scales_offset) ||
+         !checked_add_u64(scales_offset, spec.scales_size, next_cursor))) {
+        return Result<PlannedTensor>::failure("section overflow on scales for '" + spec.name + "'");
+    }
+    cursor = next_cursor;
+
+    PlannedTensor planned;
+    planned.desc.name = std::move(spec.name);
+    planned.desc.section = "dense";
+    planned.desc.codec = spec.codec;
+    planned.desc.shape = {spec.rows, spec.cols};
+    planned.desc.data_offset = codes_offset;
+    planned.desc.data_size = spec.codes_size;
+    planned.desc.fused_slices = std::move(spec.fused_slices);
+    planned.desc.scales_offset = scales_offset;
+    planned.desc.scales_size = spec.scales_size;
+    planned.desc.scales_dtype = std::string(spec.scales_dtype);
+    planned.desc.scale_layout = std::string(spec.scale_layout);
+    planned.desc.codes_layout = std::string(spec.codes_layout);
+    planned.desc.group_size = spec.group_size;
+    planned.src_names = std::move(spec.src_names);
+    planned.layer_index = spec.layer_index;
+    return Result<PlannedTensor>::success(std::move(planned));
+}
+
+Result<bool> append_quantized_dense_plan(Result<PlannedTensor> pt, LayoutPlan& plan) {
+    if (!pt.ok()) {
+        return Result<bool>::failure(std::move(pt.error));
+    }
+    plan.dense_plan.push_back(std::move(*pt.value));
+    ++plan.quantized_tensors;
+    return Result<bool>::success(true);
 }
 
 } // namespace
@@ -145,55 +461,504 @@ void detect_hf_cache_provenance(const std::filesystem::path& input_dir, std::str
     out_repo = std::string(rest.substr(0, sep)) + "/" + std::string(rest.substr(sep + 2U));
 }
 
+std::optional<WarpCodec> float_dtype_to_codec(DType dtype) noexcept {
+    using enum DType;
+    switch (dtype) {
+    case BF16:
+        return WarpCodec::BF16;
+    case F16:
+        return WarpCodec::F16;
+    case F32:
+        return WarpCodec::F32;
+    default:
+        return std::nullopt;
+    }
+}
+
+Result<const nlohmann::json*> resolve_text_config(const nlohmann::json& config) {
+    if (!config.is_object()) {
+        return Result<const nlohmann::json*>::failure("config.json root must be a JSON object");
+    }
+    if (const auto tc_it = config.find("text_config"); tc_it != config.end()) {
+        if (tc_it->is_object()) {
+            return Result<const nlohmann::json*>::success(std::to_address(tc_it));
+        }
+        if (!tc_it->is_null()) {
+            return Result<const nlohmann::json*>::failure(
+                "config.json text_config must be a JSON object");
+        }
+    }
+    return Result<const nlohmann::json*>::success(&config);
+}
+
+std::string_view find_json_string(const nlohmann::json& obj, std::string_view key) {
+    if (const auto it = obj.find(key); it != obj.end() && it->is_string()) {
+        return it->get_ref<const std::string&>();
+    }
+    return {};
+}
+
+Result<std::optional<bool>> parse_optional_json_bool(const nlohmann::json& obj,
+                                                     std::string_view key) {
+    if (const auto it = obj.find(key); it != obj.end() && !it->is_null()) {
+        if (!it->is_boolean()) {
+            return Result<std::optional<bool>>::failure(std::format("{} must be a boolean", key));
+        }
+        return Result<std::optional<bool>>::success(it->get<bool>());
+    }
+    return Result<std::optional<bool>>::success(std::nullopt);
+}
+
+Result<std::vector<std::string>> parse_layer_types(const nlohmann::json& text_cfg,
+                                                   uint64_t num_hidden_layers) {
+    const auto lt_it = text_cfg.find("layer_types");
+    if (lt_it == text_cfg.end() || lt_it->is_null()) {
+        return Result<std::vector<std::string>>::success({});
+    }
+    if (!lt_it->is_array() || lt_it->size() != num_hidden_layers) {
+        return Result<std::vector<std::string>>::failure(
+            "layer_types must be an array of length num_hidden_layers");
+    }
+    std::vector<std::string> layer_types;
+    layer_types.reserve(lt_it->size());
+    for (const nlohmann::json& item : *lt_it) {
+        if (!item.is_string()) {
+            return Result<std::vector<std::string>>::failure("layer_types entries must be strings");
+        }
+        layer_types.push_back(item.get<std::string>());
+    }
+    return Result<std::vector<std::string>>::success(std::move(layer_types));
+}
+
+Result<PlannedTensor> plan_passthrough_tensor(const SafetensorsCheckpoint& ckpt,
+                                              std::string_view name, std::string_view src_name,
+                                              std::string_view section, uint64_t& cursor,
+                                              int32_t layer_index) {
+    const TensorInfo* info = ckpt.find(src_name);
+    if (info == nullptr) {
+        return Result<PlannedTensor>::failure(
+            std::format("missing required tensor '{}'", src_name));
+    }
+    const auto codec = float_dtype_to_codec(info->dtype);
+    if (!codec.has_value()) {
+        return Result<PlannedTensor>::failure(
+            std::format("tensor '{}' has unsupported dtype '{}' (expected BF16/F16/F32)", src_name,
+                        dtype_name(info->dtype)));
+    }
+    if (info->nbytes == 0ULL) {
+        return Result<PlannedTensor>::failure(std::format("tensor '{}' is empty", src_name));
+    }
+
+    std::vector<uint64_t> shape = info->shape;
+    if (shape.empty()) {
+        shape.push_back(1ULL);
+    } else {
+        for (uint64_t dim : shape) {
+            if (dim == 0ULL) {
+                return Result<PlannedTensor>::failure(
+                    std::format("tensor '{}' has zero dimension in shape", src_name));
+            }
+        }
+    }
+
+    uint64_t offset = 0;
+    uint64_t next_cursor = 0;
+    if (!checked_round_up_u64(cursor, kWarpPlaneAlign, offset) ||
+        !checked_add_u64(offset, info->nbytes, next_cursor)) {
+        return Result<PlannedTensor>::failure(
+            std::format("section size overflow planning tensor '{}'", name));
+    }
+    cursor = next_cursor;
+
+    PlannedTensor planned;
+    planned.desc.name = std::string(name);
+    planned.desc.section = std::string(section);
+    planned.desc.codec = *codec;
+    planned.desc.shape = std::move(shape);
+    planned.desc.data_offset = offset;
+    planned.desc.data_size = info->nbytes;
+    planned.src_names.emplace_back(src_name);
+    planned.layer_index = layer_index;
+    return Result<PlannedTensor>::success(std::move(planned));
+}
+
+Result<bool> append_dense_passthrough(const SafetensorsCheckpoint& ckpt, std::string_view name,
+                                      std::string_view src_name, LayoutPlan& plan,
+                                      int32_t layer_index) {
+    auto pt = plan_passthrough_tensor(ckpt, name, src_name, "dense", plan.dense_size, layer_index);
+    if (!pt.ok()) {
+        return Result<bool>::failure(std::move(pt.error));
+    }
+    plan.dense_plan.push_back(std::move(*pt.value));
+    return Result<bool>::success(true);
+}
+
+Result<bool> append_dense_passthroughs(const SafetensorsCheckpoint& ckpt,
+                                       std::string_view dst_prefix, std::string_view src_prefix,
+                                       std::span<const std::string_view> suffixes, LayoutPlan& plan,
+                                       int32_t layer_index) {
+    for (const std::string_view suffix : suffixes) {
+        if (auto r = append_dense_passthrough(ckpt, std::format("{}{}", dst_prefix, suffix),
+                                              std::format("{}{}", src_prefix, suffix), plan,
+                                              layer_index);
+            !r.ok()) {
+            return r;
+        }
+    }
+    return Result<bool>::success(true);
+}
+
+Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
+                                       const std::vector<SliceSpec>& slices, uint64_t& cursor,
+                                       int32_t layer_index) {
+    auto col_res = collect_2d_linear_slices(ckpt, name, slices);
+    if (!col_res.ok()) {
+        return Result<PlannedTensor>::failure(std::move(col_res.error));
+    }
+    CollectedSlices& col = *col_res.value;
+
+    if ((col.total_n % kWarpInt4ScaleTileN) != 0ULL ||
+        (col.shared_k % kWarpInt4GroupSize) != 0ULL) {
+        return Result<PlannedTensor>::failure(std::format(
+            "INT4_SYM_G32 tensor '{}' requires N % 64 == 0 and K % 32 == 0 (got [{}, {}])", name,
+            col.total_n, col.shared_k));
+    }
+
+    uint64_t codes_size = 0;
+    uint64_t scales_size = 0;
+    if (!checked_mul_u64(col.total_n, col.shared_k / 2ULL, codes_size) ||
+        !checked_mul_u64(col.total_n, (col.shared_k / kWarpInt4GroupSize) * sizeof(uint16_t),
+                         scales_size)) {
+        return Result<PlannedTensor>::failure("INT4_SYM_G32 size overflow for '" + name + "'");
+    }
+
+    return build_quantized_dense_plan(
+        QuantizedDensePlanSpec{
+            .name = name,
+            .codec = WarpCodec::INT4_SYM_G32,
+            .rows = col.total_n,
+            .cols = col.shared_k,
+            .codes_size = codes_size,
+            .scales_size = scales_size,
+            .scales_dtype = kWarpInt4ScalesDtype,
+            .scale_layout = kWarpInt4ScaleLayout,
+            .codes_layout = kWarpInt4CodesLayout,
+            .group_size = kWarpInt4GroupSize,
+            .fused_slices = std::move(col.fused_slices),
+            .src_names = std::move(col.src_names),
+            .layer_index = layer_index,
+        },
+        cursor);
+}
+
+Result<PlannedTensor> plan_mxfp8_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
+                                        std::string_view src_name, uint64_t& cursor,
+                                        int32_t layer_index) {
+    const TensorInfo* info = ckpt.find(src_name);
+    if (info == nullptr) {
+        return Result<PlannedTensor>::failure(
+            std::format("missing required tensor '{}' for MXFP8 '{}'", src_name, name));
+    }
+    if (info->dtype != DType::BF16) {
+        return Result<PlannedTensor>::failure(
+            std::format("MXFP8 tensor '{}' requires BF16 source '{}' (got '{}')", name, src_name,
+                        dtype_name(info->dtype)));
+    }
+    if (info->shape.size() != 2U || info->shape[0] == 0ULL || info->shape[1] == 0ULL) {
+        return Result<PlannedTensor>::failure(
+            std::format("MXFP8 source tensor '{}' must be a non-empty 2D matrix", src_name));
+    }
+    const uint64_t rows = info->shape[0];
+    const uint64_t cols = info->shape[1];
+    if ((cols % kWarpMxfp8GroupSize) != 0ULL) {
+        return Result<PlannedTensor>::failure(std::format(
+            "MXFP8 tensor '{}' requires cols % 32 == 0 (got [{}, {}])", name, rows, cols));
+    }
+
+    uint64_t codes_size = 0;
+    const uint64_t scales_size = warp_mxfp8_scale_bytes(rows, cols);
+    if (!checked_mul_u64(rows, cols, codes_size) || scales_size == 0ULL) {
+        return Result<PlannedTensor>::failure("MXFP8 size overflow for '" + name + "'");
+    }
+
+    return build_quantized_dense_plan(
+        QuantizedDensePlanSpec{
+            .name = name,
+            .codec = WarpCodec::MXFP8,
+            .rows = rows,
+            .cols = cols,
+            .codes_size = codes_size,
+            .scales_size = scales_size,
+            .scales_dtype = kWarpMxfp8ScalesDtype,
+            .scale_layout = kWarpMxfp8ScaleLayout,
+            .codes_layout = {},
+            .group_size = kWarpMxfp8GroupSize,
+            .fused_slices = {},
+            .src_names = {std::string(src_name)},
+            .layer_index = layer_index,
+        },
+        cursor);
+}
+
+Result<PlannedTensor> plan_fp8_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
+                                      const std::vector<SliceSpec>& slices, uint64_t& cursor,
+                                      int32_t layer_index) {
+    auto col_res = collect_2d_linear_slices(ckpt, name, slices);
+    if (!col_res.ok()) {
+        return Result<PlannedTensor>::failure(std::move(col_res.error));
+    }
+    CollectedSlices& col = *col_res.value;
+
+    if ((col.shared_k % kWarpFp8MinK) != 0ULL) {
+        return Result<PlannedTensor>::failure(
+            std::format("FP8 tensor '{}' requires K % 16 == 0 (got [{}, {}])", name, col.total_n,
+                        col.shared_k));
+    }
+
+    uint64_t codes_size = 0;
+    if (!checked_mul_u64(col.total_n, col.shared_k, codes_size)) {
+        return Result<PlannedTensor>::failure("FP8 size overflow for '" + name + "'");
+    }
+
+    return build_quantized_dense_plan(
+        QuantizedDensePlanSpec{
+            .name = name,
+            .codec = WarpCodec::FP8,
+            .rows = col.total_n,
+            .cols = col.shared_k,
+            .codes_size = codes_size,
+            .scales_dtype = kWarpFp8ScalesDtype,
+            .scale_layout = {},
+            .codes_layout = {},
+            .fused_slices = std::move(col.fused_slices),
+            .src_names = std::move(col.src_names),
+            .layer_index = layer_index,
+        },
+        cursor);
+}
+
+Result<PlannedTensor> plan_nvfp4_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
+                                        const std::vector<SliceSpec>& slices, uint64_t& cursor,
+                                        int32_t layer_index) {
+    auto col_res = collect_2d_linear_slices(ckpt, name, slices);
+    if (!col_res.ok()) {
+        return Result<PlannedTensor>::failure(std::move(col_res.error));
+    }
+    CollectedSlices& col = *col_res.value;
+
+    if ((col.total_n % kWarpNvfp4MinN) != 0ULL || (col.shared_k % kWarpNvfp4MinK) != 0ULL) {
+        return Result<PlannedTensor>::failure(std::format(
+            "NVFP4_PLANES tensor '{}' requires N % 128 == 0 and K % 64 == 0 (got [{}, {}])", name,
+            col.total_n, col.shared_k));
+    }
+
+    const uint64_t codes_size = warp_nvfp4_codes_bytes(col.total_n, col.shared_k);
+    const uint64_t scales_size = warp_nvfp4_scale_bytes(col.total_n, col.shared_k);
+    if (codes_size == 0ULL || scales_size == 0ULL) {
+        return Result<PlannedTensor>::failure("NVFP4_PLANES size overflow for '" + name + "'");
+    }
+
+    return build_quantized_dense_plan(
+        QuantizedDensePlanSpec{
+            .name = name,
+            .codec = WarpCodec::NVFP4_PLANES,
+            .rows = col.total_n,
+            .cols = col.shared_k,
+            .codes_size = codes_size,
+            .scales_size = scales_size,
+            .scales_dtype = kWarpNvfp4ScalesDtype,
+            .scale_layout = kWarpNvfp4ScaleLayout,
+            .codes_layout = kWarpNvfp4CodesLayout,
+            .group_size = kWarpNvfp4GroupSize,
+            .fused_slices = std::move(col.fused_slices),
+            .src_names = std::move(col.src_names),
+            .layer_index = layer_index,
+        },
+        cursor);
+}
+
+Result<bool> append_dense_int4(const SafetensorsCheckpoint& ckpt, const std::string& name,
+                               const std::vector<SliceSpec>& slices, LayoutPlan& plan,
+                               int32_t layer_index) {
+    return append_quantized_dense_plan(
+        plan_int4_tensor(ckpt, name, slices, plan.dense_size, layer_index), plan);
+}
+
+Result<bool> append_dense_fp8(const SafetensorsCheckpoint& ckpt, const std::string& name,
+                              const std::vector<SliceSpec>& slices, LayoutPlan& plan,
+                              int32_t layer_index) {
+    return append_quantized_dense_plan(
+        plan_fp8_tensor(ckpt, name, slices, plan.dense_size, layer_index), plan);
+}
+
+Result<bool> append_dense_nvfp4(const SafetensorsCheckpoint& ckpt, const std::string& name,
+                                const std::vector<SliceSpec>& slices, LayoutPlan& plan,
+                                int32_t layer_index) {
+    return append_quantized_dense_plan(
+        plan_nvfp4_tensor(ckpt, name, slices, plan.dense_size, layer_index), plan);
+}
+
+Result<std::span<const std::byte>> load_planned_tensor_source(const SafetensorsCheckpoint& ckpt,
+                                                              const PlannedTensor& pt,
+                                                              std::vector<std::byte>& scratch,
+                                                              DType& out_dtype) {
+    if (pt.src_names.empty()) {
+        return Result<std::span<const std::byte>>::failure("internal error: empty src_names for '" +
+                                                           pt.desc.name + "'");
+    }
+    if (pt.src_names.size() == 1U) {
+        const TensorInfo* info = ckpt.find(pt.src_names[0]);
+        if (info == nullptr) {
+            return Result<std::span<const std::byte>>::failure("missing tensor '" +
+                                                               pt.src_names[0] + "'");
+        }
+        out_dtype = info->dtype;
+        return ckpt.tensor_bytes(pt.src_names[0]);
+    }
+
+    DType first_dtype = DType::BF16;
+    uint64_t total_bytes = 0;
+    for (size_t i = 0; i < pt.src_names.size(); ++i) {
+        const TensorInfo* info = ckpt.find(pt.src_names[i]);
+        if (info == nullptr) {
+            return Result<std::span<const std::byte>>::failure("missing tensor '" +
+                                                               pt.src_names[i] + "'");
+        }
+        if (i == 0U) {
+            first_dtype = info->dtype;
+        } else if (info->dtype != first_dtype) {
+            return Result<std::span<const std::byte>>::failure("fused tensor '" + pt.desc.name +
+                                                               "' has mixed source dtypes");
+        }
+        if (!checked_add_u64(total_bytes, info->nbytes, total_bytes)) {
+            return Result<std::span<const std::byte>>::failure(
+                "byte size overflow concatenating fused tensor '" + pt.desc.name + "'");
+        }
+    }
+
+    scratch.resize(static_cast<size_t>(total_bytes));
+    size_t dst_off = 0;
+    for (const std::string& src_name : pt.src_names) {
+        auto bytes = ckpt.tensor_bytes(src_name);
+        if (!bytes.ok()) {
+            return Result<std::span<const std::byte>>::failure(std::move(bytes.error));
+        }
+        if (bytes.value->size() > scratch.size() - dst_off) {
+            return Result<std::span<const std::byte>>::failure(
+                "slice byte size mismatch for fused tensor '" + pt.desc.name + "'");
+        }
+        std::memcpy(scratch.data() + dst_off, bytes.value->data(), bytes.value->size());
+        dst_off += bytes.value->size();
+    }
+    out_dtype = first_dtype;
+    return Result<std::span<const std::byte>>::success(
+        std::span<const std::byte>(scratch.data(), scratch.size()));
+}
+
+void advise_dontneed_planned_sources(const SafetensorsCheckpoint& ckpt,
+                                     const PlannedTensor& pt) noexcept {
+    for (const std::string& src_name : pt.src_names) {
+        ckpt.advise_dontneed(src_name);
+    }
+}
+
 } // namespace warp::detail
 
 namespace warp {
 
 namespace {
 
-constexpr std::string_view kDefaultGemma4ModelId = "gemma4:12b-it-qat";
+bool require_non_empty_arg(std::string_view flag, std::span<const std::string_view> args,
+                           size_t& index, ConvertCliParseResult& result, std::string& target) {
+    if (index >= args.size() || args[index].empty()) {
+        result.error = std::format("{} requires a non-empty value", flag);
+        result.show_usage = true;
+        return false;
+    }
+    target = std::string(args[index]);
+    ++index;
+    return true;
+}
 
-bool parse_convert_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
-                        ConvertCliParseResult& result) {
-    auto require_non_empty = [args, &index, &result](std::string_view flag, std::string& target) {
-        if (index >= args.size() || args[index].empty()) {
-            result.error = std::format("{} requires a non-empty value", flag);
+bool require_path_arg(std::string_view flag, std::span<const std::string_view> args, size_t& index,
+                      ConvertCliParseResult& result, std::filesystem::path& target) {
+    std::string val;
+    if (!require_non_empty_arg(flag, args, index, result, val)) {
+        return false;
+    }
+    target = std::move(val);
+    return true;
+}
+
+template <typename Enum, typename ParseFn>
+bool parse_quant_method_flag(std::string_view flag, std::span<const std::string_view> args,
+                             size_t& index, ConvertCliParseResult& result, ParseFn parse_fn,
+                             Enum& target) {
+    std::string val;
+    if (!require_non_empty_arg(flag, args, index, result, val)) {
+        return false;
+    }
+    const auto parsed = parse_fn(val);
+    if (!parsed.has_value()) {
+        result.error = std::format("invalid {} '{}'", flag, val);
+        result.show_usage = true;
+        return false;
+    }
+    target = *parsed;
+    return true;
+}
+
+std::optional<bool> parse_string_option_flag(std::string_view arg,
+                                             std::span<const std::string_view> args, size_t& index,
+                                             ConvertCliParseResult& result) {
+    ConvertOptions& cfg = result.options.convert;
+    if (arg == "--input") {
+        return require_path_arg(arg, args, index, result, cfg.input_dir);
+    }
+    if (arg == "--output") {
+        return require_path_arg(arg, args, index, result, cfg.output_path);
+    }
+    if (arg == "--calibration-dir") {
+        return require_path_arg(arg, args, index, result, cfg.calibration_dir);
+    }
+    if (arg == "--model-id") {
+        return require_non_empty_arg(arg, args, index, result, cfg.model_id);
+    }
+    if (arg == "--upstream-repo") {
+        return require_non_empty_arg(arg, args, index, result, cfg.upstream_repo);
+    }
+    if (arg == "--upstream-revision") {
+        return require_non_empty_arg(arg, args, index, result, cfg.upstream_revision);
+    }
+    return std::nullopt;
+}
+
+std::optional<bool> parse_quant_option_flag(std::string_view arg,
+                                            std::span<const std::string_view> args, size_t& index,
+                                            ConvertCliParseResult& result) {
+    ConvertOptions& cfg = result.options.convert;
+    if (arg == "--nvfp4-method") {
+        return parse_quant_method_flag(arg, args, index, result, parse_nvfp4_quant_method,
+                                       cfg.nvfp4_method);
+    }
+    if (arg == "--fp8-method") {
+        return parse_quant_method_flag(arg, args, index, result, parse_fp8_quant_method,
+                                       cfg.fp8_method);
+    }
+    if (arg == "--device") {
+        size_t dev = 0;
+        if (index >= args.size() || !detail::parse_cli_size(args[index], dev) ||
+            dev > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            result.error = "--device requires a non-negative integer value";
             result.show_usage = true;
             return false;
         }
-        target = std::string(args[index]);
+        cfg.device_index = static_cast<int32_t>(dev);
         ++index;
         return true;
-    };
-
-    if (arg == "--input") {
-        std::string val;
-        if (!require_non_empty(arg, val)) {
-            return false;
-        }
-        result.options.convert.input_dir = std::move(val);
-        return true;
-    }
-    if (arg == "--output") {
-        std::string val;
-        if (!require_non_empty(arg, val)) {
-            return false;
-        }
-        result.options.convert.output_path = std::move(val);
-        return true;
-    }
-    if (arg == "--model-id") {
-        return require_non_empty(arg, result.options.convert.model_id);
-    }
-    if (arg == "--upstream-repo") {
-        return require_non_empty(arg, result.options.convert.upstream_repo);
-    }
-    if (arg == "--upstream-revision") {
-        return require_non_empty(arg, result.options.convert.upstream_revision);
     }
     if (arg == "--threads") {
-        if (index >= args.size() ||
-            !detail::parse_cli_size(args[index], result.options.convert.num_threads)) {
+        if (index >= args.size() || !detail::parse_cli_size(args[index], cfg.num_threads)) {
             result.error = "--threads requires a non-negative integer value";
             result.show_usage = true;
             return false;
@@ -201,8 +966,29 @@ bool parse_convert_flag(std::string_view arg, std::span<const std::string_view> 
         ++index;
         return true;
     }
+    return std::nullopt;
+}
+
+bool parse_convert_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
+                        ConvertCliParseResult& result) {
+    if (const auto handled = parse_string_option_flag(arg, args, index, result);
+        handled.has_value()) {
+        return *handled;
+    }
+    if (const auto handled = parse_quant_option_flag(arg, args, index, result);
+        handled.has_value()) {
+        return *handled;
+    }
     if (arg == "--mxfp8-lm-head") {
         result.options.convert.mxfp8_lm_head = true;
+        return true;
+    }
+    if (arg == "--fuse-gate-up") {
+        result.options.convert.fuse_gate_up = true;
+        return true;
+    }
+    if (arg == "--no-fuse-gate-up") {
+        result.options.convert.fuse_gate_up = false;
         return true;
     }
 
@@ -212,6 +998,46 @@ bool parse_convert_flag(std::string_view arg, std::span<const std::string_view> 
 }
 
 } // namespace
+
+std::optional<Nvfp4QuantMethod> parse_nvfp4_quant_method(std::string_view name) noexcept {
+    using enum Nvfp4QuantMethod;
+    if (name == "auto") {
+        return Auto;
+    }
+    if (name == "rtn") {
+        return Rtn;
+    }
+    if (name == "4over6" || name == "four_over_six") {
+        return FourOverSix;
+    }
+    if (name == "gptq") {
+        return Gptq;
+    }
+    if (name == "gptq-static" || name == "gptq_static") {
+        return GptqStatic;
+    }
+    if (name == "awq-lite-46" || name == "awq_lite_46") {
+        return AwqLite46;
+    }
+    return std::nullopt;
+}
+
+std::optional<Fp8QuantMethod> parse_fp8_quant_method(std::string_view name) noexcept {
+    using enum Fp8QuantMethod;
+    if (name == "auto") {
+        return Auto;
+    }
+    if (name == "absmax") {
+        return Absmax;
+    }
+    if (name == "mse") {
+        return Mse;
+    }
+    if (name == "gptq") {
+        return Gptq;
+    }
+    return std::nullopt;
+}
 
 std::string_view convert_cli_usage() noexcept {
     return "Usage: warp-convert --input <hf_dir> --output <path.warp> [options]\n"
@@ -224,6 +1050,13 @@ std::string_view convert_cli_usage() noexcept {
            "  --upstream-repo <repo>     Upstream Hugging Face repo id override\n"
            "  --upstream-revision <rev>  Upstream Hugging Face revision override\n"
            "  --mxfp8-lm-head            Emit untied MXFP8 (VEC32_UE8M0) lm_head in dense\n"
+           "  --calibration-dir <dir>    Directory containing per-layer calibration Hessians\n"
+           "  --nvfp4-method <method>    NVFP4 method: "
+           "auto|rtn|4over6|gptq|gptq-static|awq-lite-46\n"
+           "  --fp8-method <method>      FP8 method: auto|absmax|mse|gptq\n"
+           "  --device <idx>             CUDA device index for GPU quantization (default: 0)\n"
+           "  --fuse-gate-up             Fuse MLP gate_proj + up_proj into gate_up_proj (default)\n"
+           "  --no-fuse-gate-up          Keep MLP gate_proj and up_proj separate\n"
            "  --help, -h                 Show this help message\n";
 }
 
@@ -256,6 +1089,11 @@ ConvertCliParseResult parse_convert_cli_args(std::span<const std::string_view> a
 }
 
 Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options) {
+    return convert_hf_to_warp(options, nullptr);
+}
+
+Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
+                                          const ConvertQuantBackend* quant_backend) {
     if (std::error_code ec;
         options.input_dir.empty() || !std::filesystem::is_directory(options.input_dir, ec)) {
         return Result<ConvertSummary>::failure("input_dir does not exist or is not a directory: '" +
@@ -265,12 +1103,12 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options) {
         return Result<ConvertSummary>::failure("output_path must not be empty");
     }
 
-    auto inputs_res = detail::load_gemma4_inputs(options.input_dir);
+    auto inputs_res = detail::load_common_meta_inputs(options.input_dir);
     if (!inputs_res.ok()) {
         return Result<ConvertSummary>::failure(std::move(inputs_res.error));
     }
-    detail::Gemma4MetaInputs& meta_inputs = *inputs_res.value;
-    const WarpArchId arch_id = meta_inputs.parsed_config.arch_id;
+    detail::CommonMetaInputs& meta_inputs = *inputs_res.value;
+    const WarpArchId arch_id = meta_inputs.arch_id;
 
     auto ckpt_res = SafetensorsCheckpoint::open(options.input_dir);
     if (!ckpt_res.ok()) {
@@ -279,16 +1117,31 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options) {
     const SafetensorsCheckpoint& ckpt = *ckpt_res.value;
     ckpt.advise_sequential();
 
-    auto layout_res =
-        detail::plan_gemma4_layout(ckpt, meta_inputs.parsed_config, options.mxfp8_lm_head);
+    Result<detail::LayoutPlan> layout_res =
+        Result<detail::LayoutPlan>::failure("unsupported WarpArchId");
+    if (arch_id == WarpArchId::GEMMA4_UNIFIED) {
+        layout_res = detail::plan_gemma4(options, ckpt, meta_inputs);
+    } else if (arch_id == WarpArchId::QWEN3_5) {
+        layout_res = detail::plan_qwen3_5(options, ckpt, meta_inputs);
+    }
     if (!layout_res.ok()) {
         return Result<ConvertSummary>::failure(std::move(layout_res.error));
     }
-    const detail::LayoutPlan& layout = *layout_res.value;
+    detail::LayoutPlan& layout = *layout_res.value;
+
+    if (auto cal_res =
+            detail::calibrate_backend_global_scales(options, ckpt, layout, quant_backend);
+        !cal_res.ok()) {
+        return Result<ConvertSummary>::failure(std::move(cal_res.error));
+    }
 
     WarpTensorIndex tensor_index;
     tensor_index.schema_version = 1U;
-    tensor_index.tensors.reserve(1U + layout.dense_plan.size());
+    tensor_index.tensors.reserve((layout.readout_plan.has_value() ? 2U : 1U) +
+                                 layout.dense_plan.size());
+    if (layout.readout_plan.has_value()) {
+        tensor_index.tensors.push_back(layout.readout_plan->tensor.desc);
+    }
     tensor_index.tensors.push_back(layout.embed_plan.desc);
     for (const detail::PlannedTensor& pt : layout.dense_plan) {
         tensor_index.tensors.push_back(pt.desc);
@@ -296,18 +1149,24 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options) {
     const std::string tensor_index_text = serialize_tensor_index(tensor_index);
 
     const std::string model_id =
-        options.model_id.empty() ? std::string(kDefaultGemma4ModelId) : options.model_id;
+        options.model_id.empty() ? meta_inputs.default_model_id : options.model_id;
     meta_inputs.tensor_index_size = static_cast<uint64_t>(tensor_index_text.size());
+    meta_inputs.readout_size = layout.readout_size;
     meta_inputs.embeddings_size = layout.embeddings_size;
     meta_inputs.dense_size = layout.dense_size;
-    auto meta_text_res = detail::build_gemma4_meta_json(options, arch_id, model_id, meta_inputs);
+    auto meta_text_res =
+        detail::build_meta_json(options, model_id, meta_inputs, layout.readout_plan);
     if (!meta_text_res.ok()) {
         return Result<ConvertSummary>::failure(std::move(meta_text_res.error));
     }
 
+    const detail::StreamMetaSections meta_sections{
+        .meta_text = *meta_text_res.value,
+        .tokenizer_bytes = meta_inputs.tokenizer_bytes,
+        .tensor_index_text = tensor_index_text,
+    };
     auto summary_res =
-        detail::stream_warp_sections(options, arch_id, ckpt, *meta_text_res.value,
-                                     meta_inputs.tokenizer_bytes, tensor_index_text, layout);
+        detail::stream_warp_sections(options, arch_id, ckpt, meta_sections, layout, quant_backend);
     if (!summary_res.ok()) {
         return Result<ConvertSummary>::failure(std::move(summary_res.error));
     }

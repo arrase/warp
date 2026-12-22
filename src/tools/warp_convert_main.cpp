@@ -1,4 +1,5 @@
 #include "warp/warp_convert.hpp"
+#include "warp/warp_convert_gpu.hpp"
 
 #include <iostream>
 #include <string>
@@ -38,7 +39,10 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    const auto result = warp::convert_hf_to_warp(parsed.options.convert);
+    warp::GpuQuantizerSession gpu_session(parsed.options.convert.device_index,
+                                          parsed.options.convert.calibration_dir);
+    const warp::ConvertQuantBackend quant_backend = gpu_session.backend();
+    const auto result = warp::convert_hf_to_warp(parsed.options.convert, &quant_backend);
     if (!result.ok()) {
         std::cerr << "error: " << warp::sanitize_log_text(result.error) << '\n';
         return 1;

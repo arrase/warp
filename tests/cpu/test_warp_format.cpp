@@ -859,6 +859,26 @@ TEST(SafetensorsExtendedTest, SupportsHfHubCacheSymlinksAndRejectsExternalEscape
     // Overflowing advise_dontneed length must be a safe no-op.
     ckpt.value->advise_dontneed_subrange("w", 0U, std::numeric_limits<uint64_t>::max());
 
+    // huggingface_hub v2+ deduplicated cache: snapshots/<sha>/shard -> ../../blobs/<etag>
+    // -> ../../blobs/<xx>/<digest> under the shared hub/blobs/ directory.
+    const auto hub_blobs_dir = tmp.path / "blobs" / "ab";
+    std::filesystem::create_directories(hub_blobs_dir);
+    const auto hub_blob_path = hub_blobs_dir / "ab1234sharedblob";
+    write_safetensors_raw(hub_blob_path, hdr, std::as_bytes(std::span<const float>(vals)));
+    std::filesystem::create_symlink("../../blobs/ab/ab1234sharedblob", blobs_dir / "etag_v2");
+    const auto v2_snap_dir = repo_root / "snapshots" / "v2dedup";
+    std::filesystem::create_directories(v2_snap_dir);
+    std::filesystem::create_symlink("../../blobs/etag_v2",
+                                    v2_snap_dir / "model-00001-of-00001.safetensors");
+    std::ofstream v2_idx(v2_snap_dir / "model.safetensors.index.json", std::ios::trunc);
+    v2_idx << nlohmann::json({{"weight_map", {{"w", "model-00001-of-00001.safetensors"}}}}).dump();
+    v2_idx.close();
+    auto v2_ckpt = SafetensorsCheckpoint::open(v2_snap_dir);
+    ASSERT_TRUE(v2_ckpt.ok()) << v2_ckpt.error;
+    const auto v2_got = v2_ckpt.value->read_f32("w");
+    ASSERT_TRUE(v2_got.ok()) << v2_got.error;
+    EXPECT_FLOAT_EQ((*v2_got.value)[3], 4.0F);
+
     // Symlink pointing outside both snapshots/<sha> and blobs/ must still be rejected.
     const auto outside = tmp.path / "secret.safetensors";
     write_safetensors_raw(outside, hdr, std::as_bytes(std::span<const float>(vals)));
@@ -1695,6 +1715,252 @@ TEST(Mxfp8G32Test, QuantizerCleanRoomFp64OracleParityEdgeCasesAndRowRanges) {
     EXPECT_FALSE(quantize_mxfp8_g32_bf16_row_range(
         src_span.subspan(1U * kCols, 127U * kCols), kRows, kCols, 1ULL, 128ULL,
         dst_span.subspan(1U * kCols, 127U * kCols), chunk_scales));
+}
+
+TEST(Nvfp4PlanesTest, Ue4m3EncodeDecodeBoundariesAndSaturation) {
+    // Zero, negative, and NaN inputs map to 0x00.
+    EXPECT_EQ(f32_to_ue4m3_sat(0.0F), kWarpNvfp4ScaleZero);
+    EXPECT_EQ(f32_to_ue4m3_sat(-0.0F), kWarpNvfp4ScaleZero);
+    EXPECT_EQ(f32_to_ue4m3_sat(-1.0F), kWarpNvfp4ScaleZero);
+    EXPECT_EQ(f32_to_ue4m3_sat(std::numeric_limits<float>::quiet_NaN()), kWarpNvfp4ScaleZero);
+    EXPECT_FLOAT_EQ(ue4m3_to_f32(kWarpNvfp4ScaleZero), 0.0F);
+
+    // Finite positive non-zero values below 2^-9 saturate to subnormal floor 0x01 (never zeroed).
+    EXPECT_EQ(f32_to_ue4m3_sat(1e-30F), kWarpNvfp4ScaleMinNonZero);
+    EXPECT_EQ(f32_to_ue4m3_sat(std::ldexp(1.0F, -20)), kWarpNvfp4ScaleMinNonZero);
+    EXPECT_EQ(f32_to_ue4m3_sat(std::ldexp(1.0F, -10)), kWarpNvfp4ScaleMinNonZero);
+    EXPECT_EQ(f32_to_ue4m3_sat(kWarpNvfp4ScaleMinFloat), kWarpNvfp4ScaleMinNonZero);
+    EXPECT_FLOAT_EQ(ue4m3_to_f32(kWarpNvfp4ScaleMinNonZero), std::ldexp(1.0F, -9));
+
+    // Subnormal RNE ties and subnormal-to-normal boundary.
+    EXPECT_EQ(f32_to_ue4m3_sat(std::ldexp(1.5F, -9)), 0x02U);
+    EXPECT_EQ(f32_to_ue4m3_sat(std::ldexp(2.5F, -9)), 0x02U);
+    EXPECT_EQ(f32_to_ue4m3_sat(std::ldexp(7.5F, -9)), 0x08U);
+    EXPECT_FLOAT_EQ(ue4m3_to_f32(0x07U), std::ldexp(7.0F, -9));
+    EXPECT_FLOAT_EQ(ue4m3_to_f32(0x08U), std::ldexp(1.0F, -6));
+
+    // Unit (1.0 -> 0x38) and max finite saturation (448.0 -> 0x7E, never 0x7F or 0x00).
+    EXPECT_EQ(f32_to_ue4m3_sat(1.0F), kWarpNvfp4ScaleUnit);
+    EXPECT_FLOAT_EQ(ue4m3_to_f32(kWarpNvfp4ScaleUnit), 1.0F);
+    EXPECT_EQ(f32_to_ue4m3_sat(432.0F), kWarpNvfp4ScaleMax);
+    EXPECT_EQ(f32_to_ue4m3_sat(448.0F), kWarpNvfp4ScaleMax);
+    EXPECT_EQ(f32_to_ue4m3_sat(449.0F), kWarpNvfp4ScaleMax);
+    EXPECT_EQ(f32_to_ue4m3_sat(1e20F), kWarpNvfp4ScaleMax);
+    EXPECT_EQ(f32_to_ue4m3_sat(std::numeric_limits<float>::infinity()), kWarpNvfp4ScaleMax);
+    EXPECT_FLOAT_EQ(ue4m3_to_f32(kWarpNvfp4ScaleMax), 448.0F);
+
+    // Exhaustive round-trip parity against independent FP64 E4M3 oracle across [0x00, 0x7E].
+    float prev = -1.0F;
+    for (uint32_t raw = 0U; raw <= kWarpNvfp4ScaleMax; ++raw) {
+        const auto code = static_cast<uint8_t>(raw);
+        const float decoded = ue4m3_to_f32(code);
+        EXPECT_TRUE(std::isfinite(decoded)) << "code=0x" << std::hex << raw;
+        EXPECT_DOUBLE_EQ(static_cast<double>(decoded), decode_e4m3_oracle_f64(code))
+            << "code=0x" << std::hex << raw;
+        EXPECT_GT(decoded, prev) << "non-monotonic at code=0x" << std::hex << raw;
+        EXPECT_EQ(f32_to_ue4m3_sat(decoded), code) << "code=0x" << std::hex << raw;
+        prev = decoded;
+    }
+
+    // Illegal bytes 0x7F (E4M3 NaN) and 0x80..0xFF (negative/sign-bit set) decode to NaN.
+    for (uint32_t raw = 0x7FU; raw <= 0xFFU; ++raw) {
+        EXPECT_TRUE(std::isnan(ue4m3_to_f32(static_cast<uint8_t>(raw))))
+            << "code=0x" << std::hex << raw;
+    }
+}
+
+TEST(Nvfp4PlanesTest, GeometryDequantizeAndIndexValidation) {
+    EXPECT_EQ(warp_codec_name(WarpCodec::FP8), "FP8");
+    EXPECT_EQ(parse_warp_codec("FP8"), WarpCodec::FP8);
+    EXPECT_EQ(warp_codec_name(WarpCodec::NVFP4_PLANES), "NVFP4_PLANES");
+    EXPECT_EQ(parse_warp_codec("NVFP4_PLANES"), WarpCodec::NVFP4_PLANES);
+
+    EXPECT_EQ(warp_nvfp4_codes_bytes(0ULL, 64ULL), 0ULL);
+    EXPECT_EQ(warp_nvfp4_codes_bytes(128ULL, 0ULL), 0ULL);
+    EXPECT_EQ(warp_nvfp4_codes_bytes(128ULL, 8ULL), 0ULL);
+    EXPECT_EQ(warp_nvfp4_codes_bytes(128ULL, 64ULL), 4096ULL);
+    EXPECT_EQ(warp_nvfp4_codes_bytes(9216ULL, 2560ULL), 11796480ULL);
+
+    EXPECT_EQ(warp_nvfp4_scale_bytes(0ULL, 64ULL), 0ULL);
+    EXPECT_EQ(warp_nvfp4_scale_bytes(128ULL, 8ULL), 0ULL);
+    EXPECT_EQ(warp_nvfp4_scale_bytes(std::numeric_limits<uint64_t>::max(), 64ULL), 0ULL);
+    EXPECT_EQ(warp_nvfp4_scale_bytes(1ULL, 16ULL), 512ULL);
+    EXPECT_EQ(warp_nvfp4_scale_bytes(128ULL, 64ULL), 512ULL);
+    EXPECT_EQ(warp_nvfp4_scale_bytes(129ULL, 80ULL), 2048ULL);
+    EXPECT_EQ(warp_nvfp4_scale_bytes(9216ULL, 2560ULL), 1474560ULL);
+
+    // Bijection over non-multiple rows and cols (260 x 80 -> 3 x 2 tiles = 3072 B).
+    constexpr uint64_t kBioRows = 260ULL;
+    constexpr uint64_t kBioCols = 80ULL;
+    constexpr uint64_t kBioGroups = kBioCols / kWarpNvfp4GroupSize;
+    const uint64_t bio_scale_bytes = warp_nvfp4_scale_bytes(kBioRows, kBioCols);
+    ASSERT_EQ(bio_scale_bytes, 3072ULL);
+    std::vector<uint8_t> seen(static_cast<size_t>(bio_scale_bytes), 0U);
+    for (uint64_t r = 0; r < kBioRows; ++r) {
+        for (uint64_t kg = 0; kg < kBioGroups; ++kg) {
+            const size_t idx = warp_nvfp4_scale_index(r, kg, kBioCols);
+            ASSERT_LT(idx, seen.size());
+            EXPECT_EQ(seen[idx], 0U) << "collision at row=" << r << " kg=" << kg;
+            seen[idx] = 1U;
+        }
+    }
+    EXPECT_EQ(warp_nvfp4_scale_index(0ULL, 0ULL, 0ULL), 0U);
+    EXPECT_EQ(warp_nvfp4_scale_index(0ULL, 0ULL, 15ULL), 0U);
+
+    // Clean-room FP64 dequantize round-trip over all 16 E2M1 codes and boundary UE4M3 scales.
+    constexpr uint64_t kN = 128ULL;
+    constexpr uint64_t kK = 64ULL;
+    constexpr uint64_t kGroups = kK / kWarpNvfp4GroupSize;
+    constexpr float kGlobalScale = 0.015625F;
+    constexpr std::array<double, 16> kOracleE2m1{
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    };
+
+    std::vector<uint8_t> codes(static_cast<size_t>(warp_nvfp4_codes_bytes(kN, kK)), 0xA5U);
+    std::vector<uint8_t> scales(static_cast<size_t>(warp_nvfp4_scale_bytes(kN, kK)), 0x00U);
+    const std::array<uint8_t, 4> test_scales{
+        kWarpNvfp4ScaleZero,
+        kWarpNvfp4ScaleMinNonZero,
+        kWarpNvfp4ScaleUnit,
+        kWarpNvfp4ScaleMax,
+    };
+    for (uint64_t r = 0; r < kN; ++r) {
+        for (uint64_t kg = 0; kg < kGroups; ++kg) {
+            const uint8_t s = test_scales[(r + kg) % test_scales.size()];
+            scales[warp_nvfp4_scale_index(r, kg, kK)] = s;
+            for (uint64_t b = 0; b < 8ULL; ++b) {
+                const auto lo = static_cast<uint8_t>((2U * b) & 0x0FU);
+                const auto hi = static_cast<uint8_t>(((2U * b) + 1U) & 0x0FU);
+                codes[static_cast<size_t>((r * (kK / 2ULL)) + (kg * 8ULL) + b)] =
+                    static_cast<uint8_t>(lo | (hi << 4U));
+            }
+        }
+    }
+
+    auto dq = dequantize_nvfp4_planes(codes, scales, kGlobalScale, kN, kK);
+    ASSERT_TRUE(dq.ok()) << dq.error;
+    ASSERT_EQ(dq.value->size(), kN * kK);
+    for (uint64_t r = 0; r < kN; ++r) {
+        for (uint64_t kg = 0; kg < kGroups; ++kg) {
+            const uint8_t s = test_scales[(r + kg) % test_scales.size()];
+            const double scale_f64 = decode_e4m3_oracle_f64(s) * static_cast<double>(kGlobalScale);
+            for (uint64_t j = 0; j < kWarpNvfp4GroupSize; ++j) {
+                const auto exp_val = static_cast<float>(kOracleE2m1[j] * scale_f64);
+                EXPECT_FLOAT_EQ((*dq.value)[static_cast<size_t>((r * kK) + (kg * 16ULL) + j)],
+                                exp_val)
+                    << "r=" << r << " kg=" << kg << " j=" << j;
+            }
+        }
+    }
+
+    // Row slice parity and negative dequantize controls.
+    auto dq_slice = dequantize_nvfp4_planes_rows(codes, scales, kGlobalScale, kN, kK, 64ULL, 32ULL);
+    ASSERT_TRUE(dq_slice.ok()) << dq_slice.error;
+    ASSERT_EQ(dq_slice.value->size(), 32U * kK);
+    for (size_t i = 0; i < dq_slice.value->size(); ++i) {
+        EXPECT_FLOAT_EQ((*dq_slice.value)[i], (*dq.value)[(64U * kK) + i]);
+    }
+
+    EXPECT_FALSE(dequantize_nvfp4_planes(codes, scales, 0.0F, kN, kK).ok());
+    EXPECT_FALSE(dequantize_nvfp4_planes(codes, scales, -1.0F, kN, kK).ok());
+    EXPECT_FALSE(
+        dequantize_nvfp4_planes(codes, scales, std::numeric_limits<float>::quiet_NaN(), kN, kK)
+            .ok());
+    EXPECT_FALSE(
+        dequantize_nvfp4_planes_rows(codes, scales, kGlobalScale, kN, kK, 129ULL, 1ULL).ok());
+    std::vector<uint8_t> bad_scales = scales;
+    bad_scales[warp_nvfp4_scale_index(0ULL, 0ULL, kK)] = 0x7FU;
+    EXPECT_FALSE(dequantize_nvfp4_planes(codes, bad_scales, kGlobalScale, kN, kK).ok());
+    bad_scales[warp_nvfp4_scale_index(0ULL, 0ULL, kK)] = 0x80U;
+    EXPECT_FALSE(dequantize_nvfp4_planes(codes, bad_scales, kGlobalScale, kN, kK).ok());
+
+    // FP8 and NVFP4_PLANES tensor index serialize -> parse -> validate round-trip.
+    WarpTensorDesc fp8_desc;
+    fp8_desc.name = "attn.q_proj.weight";
+    fp8_desc.section = "dense";
+    fp8_desc.codec = WarpCodec::FP8;
+    fp8_desc.shape = {64ULL, 128ULL};
+    fp8_desc.data_offset = 0ULL;
+    fp8_desc.data_size = 64ULL * 128ULL;
+    fp8_desc.scales_dtype = std::string(kWarpFp8ScalesDtype);
+    fp8_desc.global_scale = 0.0025F;
+
+    WarpTensorDesc nvfp4_desc;
+    nvfp4_desc.name = "mlp.down_proj.weight";
+    nvfp4_desc.section = "dense";
+    nvfp4_desc.codec = WarpCodec::NVFP4_PLANES;
+    nvfp4_desc.shape = {128ULL, 64ULL};
+    nvfp4_desc.data_offset = round_up_u64(fp8_desc.data_size, kWarpPlaneAlign);
+    nvfp4_desc.data_size = warp_nvfp4_codes_bytes(128ULL, 64ULL);
+    nvfp4_desc.scales_offset =
+        round_up_u64(nvfp4_desc.data_offset + nvfp4_desc.data_size, kWarpPlaneAlign);
+    nvfp4_desc.scales_size = warp_nvfp4_scale_bytes(128ULL, 64ULL);
+    nvfp4_desc.scales_dtype = std::string(kWarpNvfp4ScalesDtype);
+    nvfp4_desc.scale_layout = std::string(kWarpNvfp4ScaleLayout);
+    nvfp4_desc.codes_layout = std::string(kWarpNvfp4CodesLayout);
+    nvfp4_desc.group_size = kWarpNvfp4GroupSize;
+    nvfp4_desc.global_scale = 0.00125F;
+
+    WarpTensorDesc bf16_desc;
+    bf16_desc.name = "norm.weight";
+    bf16_desc.section = "dense";
+    bf16_desc.codec = WarpCodec::BF16;
+    bf16_desc.shape = {128ULL};
+    bf16_desc.data_offset =
+        round_up_u64(nvfp4_desc.scales_offset + nvfp4_desc.scales_size, kWarpPlaneAlign);
+    bf16_desc.data_size = 128ULL * 2ULL;
+
+    WarpTensorIndex idx;
+    idx.schema_version = 1U;
+    idx.tensors = {fp8_desc, nvfp4_desc, bf16_desc};
+
+    const std::string json_text = serialize_tensor_index(idx);
+    auto parsed = parse_tensor_index(json_text);
+    ASSERT_TRUE(parsed.ok()) << parsed.error;
+    ASSERT_EQ(parsed.value->tensors.size(), 3U);
+    EXPECT_FLOAT_EQ(parsed.value->tensors[0].global_scale, fp8_desc.global_scale);
+    EXPECT_FLOAT_EQ(parsed.value->tensors[1].global_scale, nvfp4_desc.global_scale);
+    EXPECT_FLOAT_EQ(parsed.value->tensors[2].global_scale, 0.0F);
+
+    SectionEntry sec{};
+    std::memcpy(sec.name.data(), "dense", 5U);
+    sec.size = bf16_desc.data_offset + bf16_desc.data_size;
+    EXPECT_TRUE(
+        validate_tensor_index(*parsed.value, std::span<const SectionEntry, 1>(&sec, 1)).ok());
+
+    auto expect_invalid = [&](size_t tensor_idx, const auto& mutator) {
+        WarpTensorIndex bad = *parsed.value;
+        mutator(bad.tensors[tensor_idx]);
+        EXPECT_FALSE(validate_tensor_index(bad, std::span<const SectionEntry, 1>(&sec, 1)).ok());
+    };
+    // FP8 negative controls.
+    expect_invalid(0U, [](WarpTensorDesc& d) { d.shape = {64ULL}; });
+    expect_invalid(0U, [](WarpTensorDesc& d) { d.shape = {64ULL, 24ULL}; });
+    expect_invalid(0U, [](WarpTensorDesc& d) { d.scales_dtype = "UE4M3"; });
+    expect_invalid(0U, [](WarpTensorDesc& d) { d.global_scale = 0.0F; });
+    expect_invalid(0U, [](WarpTensorDesc& d) { d.global_scale = -0.1F; });
+    expect_invalid(
+        0U, [](WarpTensorDesc& d) { d.global_scale = std::numeric_limits<float>::quiet_NaN(); });
+    expect_invalid(0U, [](WarpTensorDesc& d) { d.scales_size = 256ULL; });
+    expect_invalid(0U, [](WarpTensorDesc& d) { d.group_size = 16U; });
+    expect_invalid(0U, [](WarpTensorDesc& d) { d.data_size -= 1ULL; });
+
+    // NVFP4_PLANES negative controls.
+    expect_invalid(1U, [](WarpTensorDesc& d) { d.shape = {64ULL, 64ULL}; });
+    expect_invalid(1U, [](WarpTensorDesc& d) { d.shape = {128ULL, 32ULL}; });
+    expect_invalid(1U, [](WarpTensorDesc& d) { d.scales_dtype = "UE8M0"; });
+    expect_invalid(1U, [](WarpTensorDesc& d) { d.scale_layout = "tile_n64_k32"; });
+    expect_invalid(1U, [](WarpTensorDesc& d) { d.codes_layout = "col_major"; });
+    expect_invalid(1U, [](WarpTensorDesc& d) { d.group_size = 32U; });
+    expect_invalid(1U, [](WarpTensorDesc& d) { d.global_scale = 0.0F; });
+    expect_invalid(1U, [](WarpTensorDesc& d) { d.global_scale = -1.0F; });
+    expect_invalid(1U, [](WarpTensorDesc& d) { d.data_size -= 1ULL; });
+    expect_invalid(1U, [](WarpTensorDesc& d) { d.scales_size -= 1ULL; });
+
+    // Non-FP8/NVFP4 codecs must reject non-zero global_scale.
+    expect_invalid(2U, [](WarpTensorDesc& d) { d.global_scale = 1.0F; });
+    expect_invalid(
+        2U, [](WarpTensorDesc& d) { d.global_scale = std::numeric_limits<float>::quiet_NaN(); });
 }
 
 TEST(WarpVocabTableTest, ParsesDecodesAndPrecomputesTokenFlags) {

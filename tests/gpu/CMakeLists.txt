@@ -79,9 +79,22 @@ warp_add_gpu_test(
 )
 
 warp_add_gpu_test(
+  NAME test_narrow_bf16_gpu
+  CUDA_ARCHITECTURES 120a-real
+  SOURCES test_narrow_bf16_gpu.cu
+  LIBS warp_kernels_host
+)
+
+warp_add_gpu_test(
   NAME test_quantize_gpu
   SOURCES test_quantize_gpu.cu
-  LIBS warp_kernels_dense_int4 warp_cublaslt_executor
+  LIBS warp_kernels_dense_int4 warp_kernels_sm120a warp_cublaslt_executor
+)
+
+warp_add_gpu_test(
+  NAME test_nvfp4_kernels_gpu
+  SOURCES test_nvfp4_kernels_gpu.cu
+  LIBS warp_kernels_sm120a warp_kernels_dense_int4 warp_cublaslt_executor warp_vmm warp_golden warp_format
 )
 
 warp_add_gpu_test(
@@ -203,6 +216,12 @@ warp_add_gpu_test(
   DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 set_tests_properties(test_llguidance_gpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
+  NAME test_convert_gpu
+  SOURCES test_convert_gpu.cu
+  LIBS warp_convert_gpu warp_format warp_golden
+)
 
 add_executable(vmm_prot_read_fault
   vmm_prot_read_fault.cu

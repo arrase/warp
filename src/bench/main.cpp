@@ -74,6 +74,16 @@ warp::BenchResult run_selected_bench(const warp::BenchCliOptions& opts) {
             .m_values = {},
         });
     }
+    if (opts.suite == "gemm_sm120a") {
+        return warp::run_gemm_sm120a_bench(warp::GemmSm120aBenchOptions{
+            .file_path = opts.file_path,
+            .reference_path = opts.reference_path,
+            .device_index = opts.device_index,
+            .warmup = opts.warmup,
+            .iters = opts.iters,
+            .m_values = {},
+        });
+    }
     return warp::run_io_bench(warp::IoBenchOptions{
         .file_path = opts.file_path,
         .device_index = opts.device_index,

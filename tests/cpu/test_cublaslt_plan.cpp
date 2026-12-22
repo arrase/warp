@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <dlfcn.h>
 #include <limits>
 #include <thread>
@@ -23,17 +24,61 @@ struct FakeControl {
     void* handle = nullptr;
     void (*reset)() = nullptr;
     void (*set_fail_create)(int) = nullptr;
+    void (*set_desc_set_attr_status)(cublasStatus_t) = nullptr;
+    void (*set_desc_set_attr_fail_after)(unsigned int, cublasStatus_t) = nullptr;
+    unsigned int (*get_create_calls)() = nullptr;
+    unsigned int (*get_destroy_calls)() = nullptr;
+    unsigned int (*get_desc_create_calls)() = nullptr;
+    unsigned int (*get_desc_destroy_calls)() = nullptr;
+    unsigned int (*get_layout_create_calls)() = nullptr;
+    unsigned int (*get_layout_destroy_calls)() = nullptr;
+    unsigned int (*get_pointer_mode_device_calls)() = nullptr;
+    uint32_t (*get_seen_scale_modes_mask)() = nullptr;
+    uint64_t (*get_seen_layout_types_mask)() = nullptr;
+
+    template <typename Fn> [[nodiscard]] Fn load_fn(const char* name) const noexcept {
+        void* const sym = ::dlsym(handle, name);
+        Fn fn = nullptr;
+        if (sym != nullptr) {
+            static_assert(sizeof(fn) == sizeof(sym));
+            // NOLINTNEXTLINE(bugprone-bitwise-pointer-cast)
+            std::memcpy(static_cast<void*>(&fn), static_cast<const void*>(&sym), sizeof(fn));
+        }
+        return fn;
+    }
 
     FakeControl() {
         handle = ::dlopen(WARP_FAKE_CUBLASLT_PATH, RTLD_NOW | RTLD_LOCAL);
         if (handle != nullptr) {
-            reset = reinterpret_cast<void (*)()>(::dlsym(handle, "fake_cublaslt_reset"));
-            set_fail_create =
-                reinterpret_cast<void (*)(int)>(::dlsym(handle, "fake_cublaslt_set_fail_create"));
+            reset = load_fn<void (*)()>("fake_cublaslt_reset");
+            set_fail_create = load_fn<void (*)(int)>("fake_cublaslt_set_fail_create");
+            set_desc_set_attr_status =
+                load_fn<void (*)(cublasStatus_t)>("fake_cublaslt_set_desc_set_attr_status");
+            set_desc_set_attr_fail_after = load_fn<void (*)(unsigned int, cublasStatus_t)>(
+                "fake_cublaslt_set_desc_set_attr_fail_after");
+            get_create_calls = load_fn<unsigned int (*)()>("fake_cublaslt_get_create_calls");
+            get_destroy_calls = load_fn<unsigned int (*)()>("fake_cublaslt_get_destroy_calls");
+            get_desc_create_calls =
+                load_fn<unsigned int (*)()>("fake_cublaslt_get_desc_create_calls");
+            get_desc_destroy_calls =
+                load_fn<unsigned int (*)()>("fake_cublaslt_get_desc_destroy_calls");
+            get_layout_create_calls =
+                load_fn<unsigned int (*)()>("fake_cublaslt_get_layout_create_calls");
+            get_layout_destroy_calls =
+                load_fn<unsigned int (*)()>("fake_cublaslt_get_layout_destroy_calls");
+            get_pointer_mode_device_calls =
+                load_fn<unsigned int (*)()>("fake_cublaslt_get_pointer_mode_device_calls");
+            get_seen_scale_modes_mask =
+                load_fn<uint32_t (*)()>("fake_cublaslt_get_seen_scale_modes_mask");
+            get_seen_layout_types_mask =
+                load_fn<uint64_t (*)()>("fake_cublaslt_get_seen_layout_types_mask");
         }
     }
 
     ~FakeControl() {
+        if (reset != nullptr) {
+            reset();
+        }
         if (handle != nullptr) {
             ::dlclose(handle);
         }
@@ -158,6 +203,18 @@ TEST(CublasLtPlanTest, AlgoKeyEqualityAndHashing) {
     auto k7 = base;
     k7.output_layout = CublasLtOutputLayout::ColMajor;
     keys.push_back(k7);
+
+    auto k8 = base;
+    k8.precision = CublasLtPrecision::NVFP4;
+    keys.push_back(k8);
+
+    auto k9 = base;
+    k9.pointer_mode = CublasLtPointerMode::Device;
+    keys.push_back(k9);
+
+    auto k10 = k8;
+    k10.pointer_mode = CublasLtPointerMode::Device;
+    keys.push_back(k10);
 
     std::unordered_set<CublasLtAlgoKey, CublasLtAlgoKeyHash> unique_keys;
     std::unordered_set<size_t> unique_hashes;
@@ -371,6 +428,120 @@ TEST(CublasLtPlanTest, ValidateOperandsAndAlignment) {
     EXPECT_EQ(validate_cublaslt_operands(mxfp8_key, mxfp8_ops, bufs.workspace.data(),
                                          bufs.workspace.size()),
               WARP_ERR_INVALID_ARG);
+
+    // NVFP4 requires K % 32 == 0 and aligned non-null scales
+    auto nvfp4_key = bf16_key;
+    nvfp4_key.precision = CublasLtPrecision::NVFP4;
+    auto nvfp4_ops = valid_bf16;
+    nvfp4_ops.weight_scales = bufs.weight_scales.data();
+    nvfp4_ops.activation_scales = bufs.act_scales.data();
+    EXPECT_EQ(validate_cublaslt_operands(nvfp4_key, nvfp4_ops, bufs.workspace.data(),
+                                         bufs.workspace.size()),
+              WARP_OK);
+
+    nvfp4_key.k = 32ULL;
+    EXPECT_EQ(validate_cublaslt_operands(nvfp4_key, nvfp4_ops, bufs.workspace.data(),
+                                         bufs.workspace.size()),
+              WARP_OK);
+
+    for (const uint64_t bad_k : {16ULL, 48ULL}) {
+        nvfp4_key.k = bad_k;
+        EXPECT_EQ(validate_cublaslt_key(nvfp4_key), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(validate_cublaslt_operands(nvfp4_key, nvfp4_ops, bufs.workspace.data(),
+                                             bufs.workspace.size()),
+                  WARP_ERR_INVALID_ARG);
+    }
+    nvfp4_key.k = 128ULL;
+
+    auto nvfp4_null_sw = nvfp4_ops;
+    nvfp4_null_sw.weight_scales = nullptr;
+    EXPECT_EQ(validate_cublaslt_operands(nvfp4_key, nvfp4_null_sw, bufs.workspace.data(),
+                                         bufs.workspace.size()),
+              WARP_ERR_INVALID_ARG);
+
+    auto nvfp4_null_sx = nvfp4_ops;
+    nvfp4_null_sx.activation_scales = nullptr;
+    EXPECT_EQ(validate_cublaslt_operands(nvfp4_key, nvfp4_null_sx, bufs.workspace.data(),
+                                         bufs.workspace.size()),
+              WARP_ERR_INVALID_ARG);
+
+    auto nvfp4_misaligned_sx = nvfp4_ops;
+    nvfp4_misaligned_sx.activation_scales = bufs.act_scales.data() + 16U;
+    EXPECT_EQ(validate_cublaslt_operands(nvfp4_key, nvfp4_misaligned_sx, bufs.workspace.data(),
+                                         bufs.workspace.size()),
+              WARP_ERR_INVALID_ARG);
+
+    // Host pointer mode rejects device alpha/beta pointers
+    alignas(16) std::array<std::byte, 16U> scalar_storage{};
+    const auto* const f32_slot0 = reinterpret_cast<const float*>(scalar_storage.data());
+    const auto* const f32_slot1 = reinterpret_cast<const float*>(scalar_storage.data() + 4U);
+    auto host_with_alpha_dev = valid_bf16;
+    host_with_alpha_dev.alpha_dev = f32_slot0;
+    EXPECT_EQ(validate_cublaslt_operands(bf16_key, host_with_alpha_dev, bufs.workspace.data(),
+                                         bufs.workspace.size()),
+              WARP_ERR_INVALID_ARG);
+    auto host_with_beta_dev = valid_bf16;
+    host_with_beta_dev.beta_dev = f32_slot1;
+    EXPECT_EQ(validate_cublaslt_operands(bf16_key, host_with_beta_dev, bufs.workspace.data(),
+                                         bufs.workspace.size()),
+              WARP_ERR_INVALID_ARG);
+
+    // Device pointer mode requires 4B-aligned alpha_dev and beta_dev
+    auto dev_key = nvfp4_key;
+    dev_key.pointer_mode = CublasLtPointerMode::Device;
+    auto dev_ops = nvfp4_ops;
+    dev_ops.alpha_dev = f32_slot0;
+    dev_ops.beta_dev = f32_slot1;
+    EXPECT_EQ(
+        validate_cublaslt_operands(dev_key, dev_ops, bufs.workspace.data(), bufs.workspace.size()),
+        WARP_OK);
+
+    auto dev_with_res = dev_ops;
+    dev_with_res.residual = bufs.residual.data();
+    EXPECT_EQ(validate_cublaslt_operands(dev_key, dev_with_res, bufs.workspace.data(),
+                                         bufs.workspace.size()),
+              WARP_OK);
+    dev_with_res.residual = bufs.residual.data() + 16U;
+    EXPECT_EQ(validate_cublaslt_operands(dev_key, dev_with_res, bufs.workspace.data(),
+                                         bufs.workspace.size()),
+              WARP_ERR_INVALID_ARG);
+
+    auto dev_null_alpha = dev_ops;
+    dev_null_alpha.alpha_dev = nullptr;
+    EXPECT_EQ(validate_cublaslt_operands(dev_key, dev_null_alpha, bufs.workspace.data(),
+                                         bufs.workspace.size()),
+              WARP_ERR_INVALID_ARG);
+
+    auto dev_null_beta = dev_ops;
+    dev_null_beta.beta_dev = nullptr;
+    EXPECT_EQ(validate_cublaslt_operands(dev_key, dev_null_beta, bufs.workspace.data(),
+                                         bufs.workspace.size()),
+              WARP_ERR_INVALID_ARG);
+
+    for (const size_t offset : {1U, 2U, 3U}) {
+        auto bad_alpha = dev_ops;
+        bad_alpha.alpha_dev = reinterpret_cast<const float*>(scalar_storage.data() + offset);
+        EXPECT_EQ(validate_cublaslt_operands(dev_key, bad_alpha, bufs.workspace.data(),
+                                             bufs.workspace.size()),
+                  WARP_ERR_INVALID_ARG);
+
+        auto bad_beta = dev_ops;
+        bad_beta.beta_dev = reinterpret_cast<const float*>(scalar_storage.data() + offset);
+        EXPECT_EQ(validate_cublaslt_operands(dev_key, bad_beta, bufs.workspace.data(),
+                                             bufs.workspace.size()),
+                  WARP_ERR_INVALID_ARG);
+    }
+
+    // Invalid enum values rejected
+    auto bad_prec_key = bf16_key;
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+    bad_prec_key.precision = static_cast<CublasLtPrecision>(4U);
+    EXPECT_EQ(validate_cublaslt_key(bad_prec_key), WARP_ERR_INVALID_ARG);
+
+    auto bad_pm_key = bf16_key;
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+    bad_pm_key.pointer_mode = static_cast<CublasLtPointerMode>(2U);
+    EXPECT_EQ(validate_cublaslt_key(bad_pm_key), WARP_ERR_INVALID_ARG);
 }
 
 TEST(CublasLtPlanTest, DeterministicReductionPolicy) {
@@ -463,6 +634,72 @@ TEST(CublasLtPlanTest, Mxfp8ScaleLayoutIndexing) {
     EXPECT_EQ(kernels::mxfp8_scale_buffer_bytes(kMaxI64, kMaxAlignedI64K), 0U);
 }
 
+TEST(CublasLtPlanTest, Nvfp4ScaleLayoutIndexingAndAbMatrixBytes) {
+    EXPECT_EQ(cublaslt_nvfp4_scale_bytes(0ULL, 128ULL), 0U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_bytes(16ULL, 0ULL), 0U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_bytes(16ULL, 8ULL), 0U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_bytes(16ULL, 24ULL), 0U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_bytes(1ULL, 16ULL), 512U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_bytes(1ULL, 32ULL), 512U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_bytes(1ULL, 64ULL), 512U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_bytes(1ULL, 80ULL), 1024U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_bytes(129ULL, 256ULL), 256U * 16U);
+
+    constexpr uint64_t kRows = 135ULL;
+    constexpr uint64_t kDim = 256ULL;
+    constexpr uint64_t kGroups = kDim / kCublasLtNvfp4GroupSize;
+    const size_t total = cublaslt_nvfp4_scale_bytes(kRows, kDim);
+    std::vector<uint8_t> seen(total, 0U);
+    for (uint64_t r = 0ULL; r < kRows; ++r) {
+        for (uint64_t g = 0ULL; g < kGroups; ++g) {
+            const size_t idx = cublaslt_nvfp4_scale_index(r, g, kDim);
+            ASSERT_LT(idx, total);
+            EXPECT_EQ(seen[idx], 0U);
+            seen[idx] = 1U;
+        }
+    }
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(0ULL, 0ULL, kDim), 0U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(32ULL, 0ULL, kDim), 4U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(64ULL, 0ULL, kDim), 8U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(96ULL, 0ULL, kDim), 12U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(1ULL, 0ULL, kDim), 16U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(0ULL, 1ULL, kDim), 1U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(0ULL, 4ULL, kDim), 512U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(128ULL, 0ULL, kDim), 2048U);
+
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+    constexpr uint64_t kMaxAlignedK = kMaxU64 - (kMaxU64 % kCublasLtNvfp4GroupSize);
+    EXPECT_EQ(cublaslt_nvfp4_scale_bytes(kMaxU64, 16ULL), 0U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_bytes(1ULL << 40U, 1ULL << 32U), 0U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_bytes(128ULL, kMaxAlignedK), 0U);
+
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(0ULL, 0ULL, 0ULL), 0U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(0ULL, 0ULL, 8ULL), 0U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(0ULL, 0ULL, 24ULL), 0U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(kMaxU64, 0ULL, 256ULL), 0U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(128ULL, 0ULL, kMaxAlignedK), 0U);
+    EXPECT_EQ(cublaslt_nvfp4_scale_index(0ULL, kMaxU64, 256ULL), 0U);
+
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::BF16, 4ULL, 128ULL), 1024U);
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::FP8, 4ULL, 128ULL), 512U);
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::MXFP8, 4ULL, 128ULL), 512U);
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, 4ULL, 128ULL), 256U);
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, 1ULL, 32ULL), 16U);
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, 1ULL, 2ULL), 1U);
+
+    // Zero dims, odd k for NVFP4, overflow guards, and invalid precision return 0.
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::BF16, 0ULL, 128ULL), 0U);
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, 4ULL, 0ULL), 0U);
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, 4ULL, 3ULL), 0U);
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, 2ULL, 1ULL), 0U);
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::BF16, 1ULL << 63U, 1ULL), 0U);
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::BF16, 1ULL << 32U, 1ULL << 32U), 0U);
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::FP8, 1ULL << 32U, 1ULL << 32U), 0U);
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, 1ULL << 40U, 1ULL << 30U), 0U);
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+    EXPECT_EQ(cublaslt_ab_matrix_bytes(static_cast<CublasLtPrecision>(4U), 4ULL, 32ULL), 0U);
+}
+
 TEST(CublasLtPlanTest, PipelineStateLifecycleWithFakeCublasLt) {
     FakeControl fake;
     ASSERT_NE(fake.reset, nullptr);
@@ -487,11 +724,45 @@ TEST(CublasLtPlanTest, PipelineStateLifecycleWithFakeCublasLt) {
     EXPECT_FALSE(pipeline.valid());
     fake.set_fail_create(0);
 
+    // Mid-init descriptor attribute failure rolls back all created handles and descriptors.
+    fake.reset();
+    fake.set_desc_set_attr_fail_after(10U, CUBLAS_STATUS_NOT_SUPPORTED);
+    EXPECT_EQ(pipeline.init(session, bufs.workspace.data(), bufs.workspace.size()),
+              WARP_ERR_UNSUPPORTED_GPU);
+    EXPECT_FALSE(pipeline.valid());
+    EXPECT_EQ(fake.get_create_calls(), 1U);
+    EXPECT_EQ(fake.get_destroy_calls(), 1U);
+    EXPECT_GT(fake.get_desc_create_calls(), 1U);
+    EXPECT_EQ(fake.get_desc_create_calls(), fake.get_desc_destroy_calls());
+    EXPECT_EQ(fake.get_layout_create_calls(), fake.get_layout_destroy_calls());
+
+    fake.reset();
+    fake.set_desc_set_attr_status(CUBLAS_STATUS_INTERNAL_ERROR);
+    EXPECT_EQ(pipeline.init(session, bufs.workspace.data(), bufs.workspace.size()), WARP_ERR_CUDA);
+    EXPECT_FALSE(pipeline.valid());
+    EXPECT_EQ(fake.get_create_calls(), fake.get_destroy_calls());
+    EXPECT_EQ(fake.get_desc_create_calls(), 1U);
+    EXPECT_EQ(fake.get_desc_destroy_calls(), 1U);
+
+    fake.reset();
     ASSERT_EQ(pipeline.init(session, bufs.workspace.data(), bufs.workspace.size()), WARP_OK);
     EXPECT_TRUE(pipeline.valid());
     EXPECT_NE(pipeline.handle(), nullptr);
     EXPECT_EQ(pipeline.workspace(), bufs.workspace.data());
     EXPECT_EQ(pipeline.workspace_bytes(), bufs.workspace.size());
+    EXPECT_EQ(fake.get_desc_create_calls(), 8U);
+    EXPECT_EQ(fake.get_pointer_mode_device_calls(), 4U);
+    const uint32_t expected_scale_mask =
+        (1U << static_cast<uint32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F)) |
+        (1U << static_cast<uint32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3)) |
+        (1U << static_cast<uint32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0));
+    EXPECT_EQ(fake.get_seen_scale_modes_mask(), expected_scale_mask);
+    EXPECT_EQ(fake.get_layout_create_calls(), 8U);
+    const uint64_t expected_layout_mask = (1ULL << static_cast<uint32_t>(CUDA_R_16BF)) |
+                                          (1ULL << static_cast<uint32_t>(CUDA_R_8F_E4M3)) |
+                                          (1ULL << static_cast<uint32_t>(CUDA_R_4F_E2M1)) |
+                                          (1ULL << static_cast<uint32_t>(CUDA_R_32F));
+    EXPECT_EQ(fake.get_seen_layout_types_mask(), expected_layout_mask);
 
     CublasLtPipelineState moved(std::move(pipeline));
     EXPECT_TRUE(moved.valid());
@@ -502,6 +773,9 @@ TEST(CublasLtPlanTest, PipelineStateLifecycleWithFakeCublasLt) {
     EXPECT_TRUE(assigned.valid());
     assigned.reset();
     EXPECT_FALSE(assigned.valid());
+    EXPECT_EQ(fake.get_create_calls(), fake.get_destroy_calls());
+    EXPECT_EQ(fake.get_desc_create_calls(), fake.get_desc_destroy_calls());
+    EXPECT_EQ(fake.get_layout_create_calls(), fake.get_layout_destroy_calls());
 }
 
 } // namespace

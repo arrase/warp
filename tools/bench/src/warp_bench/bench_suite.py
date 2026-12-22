@@ -13,7 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -23,15 +23,34 @@ from warp_bench.bench_diff import is_schema_v1, load_json
 REPO_ROOT = Path(__file__).resolve().parents[4]
 BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
 BENCH_SERVE_SCRIPT = Path(__file__).resolve().with_name("bench_serve.py")
-GEMM_REF_FILENAME = "l1_gemm_ref.json"
 MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn")
 DEFAULT_L2_MODEL_ID = "gemma4:12b-it-qat"
-L2_MODEL_BASELINES: dict[str, str] = {
-    DEFAULT_L2_MODEL_ID: "l2_gemma4_12b.json",
+
+
+@dataclass(frozen=True)
+class ModelBenchSpec:
+    slug: str
+    gemm_suite: str
+    l2_baseline: str | None = None
+    l3_baseline: str | None = None
+
+
+MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
+    "gemma4:12b-it-qat": ModelBenchSpec(
+        slug="gemma4_12b",
+        gemm_suite="gemm_int4",
+        l2_baseline="l2_gemma4_12b.json",
+        l3_baseline="l3_gemma4_12b.json",
+    ),
+    "pplx-decider:4b": ModelBenchSpec(
+        slug="pplx_decider_4b",
+        gemm_suite="gemm_sm120a",
+        l2_baseline=None,
+        l3_baseline=None,
+    ),
 }
-L3_MODEL_BASELINES: dict[str, str] = {
-    DEFAULT_L2_MODEL_ID: "l3_gemma4_12b.json",
-}
+MODEL_GEMM_SUITES = frozenset(spec.gemm_suite for spec in MODEL_BENCH_SPECS.values())
+VALID_SUITES = frozenset((*MODEL_INDEPENDENT_SUITES, "io", "gemm_ref", *MODEL_GEMM_SUITES, "l2", "l3"))
 
 WARP_MAGIC = b"WARPFILE"
 WARP_VERSION = 1
@@ -41,6 +60,7 @@ WARP_MAX_META_BYTES = 64 * 1024 * 1024
 WARP_FILE_HEADER_STRUCT = struct.Struct("<8sIIQIIQ32s56s")
 WARP_SECTION_ENTRY_STRUCT = struct.Struct("<48sQQQII32s16s")
 _CLI_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
+_SLUG_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 
 @dataclass(frozen=True)
@@ -63,33 +83,72 @@ class L3SuiteOptions:
 
 
 @dataclass(frozen=True)
+class _WarpModelInput:
+    warp_file: Path
+    model_id: str
+    spec: ModelBenchSpec | None
+    reference_path: Path
+
+
+@dataclass(frozen=True)
 class _SuiteContext:
     build_dir: Path
     baselines_dir: Path
+    reference_dir: Path
     tmp_dir: Path
+    warp_files: tuple[Path, ...]
 
 
 @dataclass(frozen=True)
 class _SuiteRunSetup:
     env: ProbeEnvironment
     ctx: _SuiteContext
-    reference_path: Path
+    warp_inputs: tuple[_WarpModelInput, ...]
     l3_options: L3SuiteOptions
+
+
+def _resolve_warp_inputs(warp_files: Sequence[Path], reference_dir: Path) -> tuple[_WarpModelInput, ...]:
+    resolved: list[_WarpModelInput] = []
+    seen_models: set[str] = set()
+    for warp_file in warp_files:
+        model_id = read_warp_model_id(warp_file)
+        if model_id is None:
+            raise ValueError(f"{warp_file}: .warp meta section missing model_id")
+        if model_id in seen_models:
+            raise ValueError(f"duplicate --warp-file for model_id {model_id!r}")
+        seen_models.add(model_id)
+        resolved.append(
+            _WarpModelInput(
+                warp_file=warp_file,
+                model_id=model_id,
+                spec=MODEL_BENCH_SPECS.get(model_id),
+                reference_path=reference_dir / gemm_ref_filename(model_id),
+            )
+        )
+    return tuple(resolved)
 
 
 @contextlib.contextmanager
 def _open_suite_run(
     build_dir: Path,
     benchmarks_dir: Path,
+    warp_files: Sequence[Path],
     l3_options: L3SuiteOptions | None,
 ) -> Iterator[_SuiteRunSetup]:
     env = probe_environment(build_dir)
     baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
-    reference_path = benchmarks_dir / "reference" / env.gpu_slug / GEMM_REF_FILENAME
+    reference_dir = benchmarks_dir / "reference" / env.gpu_slug
+    warp_inputs = _resolve_warp_inputs(warp_files, reference_dir)
     resolved_l3 = l3_options or L3SuiteOptions()
     with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
-        ctx = _SuiteContext(build_dir=build_dir, baselines_dir=baselines_dir, tmp_dir=Path(tmp_name))
-        yield _SuiteRunSetup(env=env, ctx=ctx, reference_path=reference_path, l3_options=resolved_l3)
+        ctx = _SuiteContext(
+            build_dir=build_dir,
+            baselines_dir=baselines_dir,
+            reference_dir=reference_dir,
+            tmp_dir=Path(tmp_name),
+            warp_files=tuple(warp_files),
+        )
+        yield _SuiteRunSetup(env=env, ctx=ctx, warp_inputs=warp_inputs, l3_options=resolved_l3)
 
 
 def _find_meta_section_range(table_bytes: bytes) -> tuple[int, int] | None:
@@ -196,18 +255,133 @@ def reference_matches(reference_path: Path, env: ProbeEnvironment, model_id: str
     )
 
 
+def gemm_ref_filename(model_id: str) -> str:
+    spec = MODEL_BENCH_SPECS.get(model_id)
+    if spec is not None:
+        return f"l1_gemm_ref_{spec.slug}.json"
+    slug = _SLUG_NON_ALNUM_RE.sub("_", model_id.lower()).strip("_")
+    if not slug:
+        raise ValueError(f"invalid model_id {model_id!r} for gemm_ref filename")
+    return f"l1_gemm_ref_{slug}.json"
+
+
 def l2_baseline_filename(model_id: str) -> str:
-    if model_id in L2_MODEL_BASELINES:
-        return L2_MODEL_BASELINES[model_id]
-    supported = ", ".join(sorted(L2_MODEL_BASELINES))
+    spec = MODEL_BENCH_SPECS.get(model_id)
+    if spec is not None and spec.l2_baseline is not None:
+        return spec.l2_baseline
+    supported = ", ".join(sorted(mid for mid, s in MODEL_BENCH_SPECS.items() if s.l2_baseline is not None))
     raise ValueError(f"unsupported L2 --model-id {model_id!r} (expected one of: {supported})")
 
 
 def l3_baseline_filename(model_id: str) -> str:
-    if model_id in L3_MODEL_BASELINES:
-        return L3_MODEL_BASELINES[model_id]
-    supported = ", ".join(sorted(L3_MODEL_BASELINES))
+    spec = MODEL_BENCH_SPECS.get(model_id)
+    if spec is not None and spec.l3_baseline is not None:
+        return spec.l3_baseline
+    supported = ", ".join(sorted(mid for mid, s in MODEL_BENCH_SPECS.items() if s.l3_baseline is not None))
     raise ValueError(f"unsupported L3 --model-id {model_id!r} (expected one of: {supported})")
+
+
+def parse_suites_filter(raw: str | None) -> set[str] | None:
+    if raw is None:
+        return None
+    parts = [token.strip() for token in raw.split(",")]
+    if not parts or any(not token for token in parts):
+        raise ValueError("--suites must be a non-empty comma-separated list of suite names")
+    unknown = sorted(set(parts) - VALID_SUITES)
+    if unknown:
+        supported = ", ".join(sorted(VALID_SUITES))
+        raise ValueError(f"unsupported --suites entries: {', '.join(unknown)} (expected subset of: {supported})")
+    return set(parts)
+
+
+def _require_model_spec(inp: _WarpModelInput) -> ModelBenchSpec:
+    if inp.spec is not None:
+        return inp.spec
+    supported = ", ".join(sorted(MODEL_BENCH_SPECS))
+    raise ValueError(f"{inp.warp_file}: unsupported model_id {inp.model_id!r} (expected one of: {supported})")
+
+
+def _validate_selected_l1_suites(
+    warp_inputs: Sequence[_WarpModelInput],
+    suites: set[str] | None,
+) -> None:
+    if suites is None:
+        return
+    if ("io" in suites or "gemm_ref" in suites) and not warp_inputs:
+        needed = sorted(suites & {"io", "gemm_ref"})
+        raise ValueError(f"--suites {','.join(needed)!r} requires at least one --warp-file")
+    available_gemm = {inp.spec.gemm_suite for inp in warp_inputs if inp.spec is not None}
+    for gemm_suite in sorted(suites & MODEL_GEMM_SUITES):
+        if gemm_suite not in available_gemm:
+            raise ValueError(f"--suites {gemm_suite!r} matched no provided --warp-file")
+
+
+def _match_explicit_model_warp(warp_inputs: Sequence[_WarpModelInput], model_id: str) -> Path | None:
+    matched = next((inp.warp_file for inp in warp_inputs if inp.model_id == model_id), None)
+    if matched is not None:
+        return matched
+    if len(warp_inputs) == 1:
+        return warp_inputs[0].warp_file
+    if len(warp_inputs) > 1:
+        raise ValueError(f"--model-id {model_id!r} did not match any provided --warp-file")
+    return None
+
+
+def _resolve_l2_targets(
+    warp_inputs: Sequence[_WarpModelInput],
+    model_id: str | None,
+    *,
+    skip_l2: bool,
+    suites: set[str] | None,
+) -> list[tuple[Path, str]]:
+    if suites is not None and "l2" not in suites:
+        return []
+    if skip_l2 or not warp_inputs:
+        if suites is not None and "l2" in suites:
+            raise ValueError("--suites 'l2' requires an L2-capable --warp-file without --skip-l2")
+        return []
+    if model_id is not None:
+        l2_baseline_filename(model_id)
+        matched = _match_explicit_model_warp(warp_inputs, model_id)
+        if matched is None:
+            raise ValueError("--suites 'l2' requires an L2-capable --warp-file")
+        return [(matched, model_id)]
+    targets = [
+        (inp.warp_file, inp.model_id)
+        for inp in warp_inputs
+        if inp.spec is not None and inp.spec.l2_baseline is not None
+    ]
+    if not targets and suites is not None and "l2" in suites:
+        raise ValueError("--suites 'l2' matched no L2-capable --warp-file")
+    return targets
+
+
+def _resolve_l3_targets(
+    warp_inputs: Sequence[_WarpModelInput],
+    model_id: str | None,
+    l3_options: L3SuiteOptions,
+    *,
+    suites: set[str] | None,
+) -> list[tuple[Path | None, str]]:
+    if suites is not None and "l3" not in suites:
+        return []
+    if not l3_options.enabled:
+        if suites is not None and "l3" in suites:
+            raise ValueError("--suites 'l3' requires --warp-bin or --l3-url without --skip-l3")
+        return []
+    if model_id is not None:
+        l3_baseline_filename(model_id)
+        return [(_match_explicit_model_warp(warp_inputs, model_id), model_id)]
+    if not warp_inputs:
+        return [(None, DEFAULT_L2_MODEL_ID)]
+    targets: list[tuple[Path | None, str]] = [
+        (inp.warp_file, inp.model_id)
+        for inp in warp_inputs
+        if inp.spec is not None and inp.spec.l3_baseline is not None
+    ]
+    if not targets and suites is not None and "l3" in suites:
+        raise ValueError("--suites 'l3' matched no L3-capable --warp-file")
+    return targets
 
 
 def _validate_cli_token(value: str, name: str) -> str:
@@ -341,11 +515,12 @@ def run_bench_diff(baseline_path: Path, current_path: Path) -> bool:
     return proc.returncode == 0
 
 
-def _format_update_hint(warp_file: Path | None) -> str:
+def _format_update_hint(warp_files: Sequence[Path]) -> str:
     base = "uv run --project tools bench-suite update"
-    if warp_file is None:
+    if not warp_files:
         return base
-    return f"{base} --warp-file {shlex.quote(str(warp_file))}"
+    flags = " ".join(f"--warp-file {shlex.quote(str(path))}" for path in warp_files)
+    return f"{base} {flags}"
 
 
 def _check_baseline_suite(
@@ -357,8 +532,9 @@ def _check_baseline_suite(
     filename = f"l1_{suite}.json"
     baseline_path = ctx.baselines_dir / filename
     if not baseline_path.is_file():
+        hint_files = ctx.warp_files if warp_file is not None else ()
         print(
-            f"error: missing baseline {baseline_path}; run '{_format_update_hint(warp_file)}' first",
+            f"error: missing baseline {baseline_path}; run '{_format_update_hint(hint_files)}' first",
             file=sys.stderr,
         )
         return False
@@ -370,40 +546,59 @@ def _check_baseline_suite(
 
 
 def _check_reference_suite(
-    build_dir: Path,
-    reference_path: Path,
-    tmp_dir: Path,
+    ctx: _SuiteContext,
     env: ProbeEnvironment,
-    warp_file: Path,
+    inp: _WarpModelInput,
 ) -> Path:
-    model_id = read_warp_model_id(warp_file)
-    if reference_matches(reference_path, env, model_id):
+    if reference_matches(inp.reference_path, env, inp.model_id):
         print(
-            f"[bench_suite] SKIP l1_gemm_ref: {reference_path} matches "
-            f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={model_id})"
+            f"[bench_suite] SKIP l1_gemm_ref: {inp.reference_path} matches "
+            f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={inp.model_id})"
         )
-        return reference_path
+        return inp.reference_path
 
     print(
         f"[bench_suite] RUN l1_gemm_ref: reference missing or environment/model changed "
-        f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={model_id})"
+        f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={inp.model_id})"
     )
-    tmp_ref = tmp_dir / GEMM_REF_FILENAME
-    ref_doc = run_warp_bench(build_dir, "gemm_ref", tmp_ref, warp_file)
+    tmp_ref = ctx.tmp_dir / inp.reference_path.name
+    ref_doc = run_warp_bench(ctx.build_dir, "gemm_ref", tmp_ref, inp.warp_file)
     if ref_doc.get("throttled") is not False:
         print(
-            f"[bench_suite] WARNING: l1_gemm_ref reported throttled={ref_doc.get('throttled')!r}; "
-            "cool GPU before updating reference",
+            f"[bench_suite] WARNING: l1_gemm_ref reported throttled={ref_doc.get('throttled')!r} "
+            f"({inp.reference_path.name}); cool GPU before updating reference",
             file=sys.stderr,
         )
     if ref_doc.get("build_type") != "Release":
         print(
-            f"[bench_suite] WARNING: l1_gemm_ref reported build_type={ref_doc.get('build_type')!r}; "
-            "use a Release build before updating reference",
+            f"[bench_suite] WARNING: l1_gemm_ref reported build_type={ref_doc.get('build_type')!r} "
+            f"({inp.reference_path.name}); use a Release build before updating reference",
             file=sys.stderr,
         )
-    print(f"[bench_suite] NOTE: run '{_format_update_hint(warp_file)}' and commit the updated {reference_path}")
+    print(
+        f"[bench_suite] NOTE: run '{_format_update_hint(ctx.warp_files)}' and commit the updated {inp.reference_path}"
+    )
     return tmp_ref
+
+
+def _check_model_l1(
+    run: _SuiteRunSetup,
+    inp: _WarpModelInput,
+    suites: set[str] | None,
+) -> bool:
+    want_ref = suites is None or "gemm_ref" in suites
+    if suites is None:
+        gemm_suite: str | None = _require_model_spec(inp).gemm_suite
+    else:
+        gemm_suite = inp.spec.gemm_suite if inp.spec is not None and inp.spec.gemm_suite in suites else None
+
+    if not want_ref and gemm_suite is None:
+        return True
+
+    active_ref = _check_reference_suite(run.ctx, run.env, inp)
+    if gemm_suite is None:
+        return True
+    return _check_baseline_suite(run.ctx, gemm_suite, inp.warp_file, active_ref)
 
 
 def _check_l2_baseline(ctx: _SuiteContext, warp_file: Path, model_id: str) -> bool:
@@ -412,7 +607,7 @@ def _check_l2_baseline(ctx: _SuiteContext, warp_file: Path, model_id: str) -> bo
     if not baseline_path.is_file():
         print(
             f"[bench_suite] SKIP {baseline_path.stem}: missing baseline {baseline_path}; "
-            f"run '{_format_update_hint(warp_file)}' to create it"
+            f"run '{_format_update_hint(ctx.warp_files)}' to create it"
         )
         return True
 
@@ -433,11 +628,12 @@ def _check_l3_baseline(
     if not baseline_path.is_file():
         print(
             f"[bench_suite] SKIP {baseline_path.stem}: missing baseline {baseline_path}; "
-            f"run '{_format_update_hint(warp_file)}' with --warp-bin or --l3-url to create it"
+            f"run '{_format_update_hint(ctx.warp_files)}' with --warp-bin or --l3-url to create it"
         )
         return True
 
-    l2_path = ctx.baselines_dir / l2_baseline_filename(model_id) if model_id in L2_MODEL_BASELINES else None
+    spec = MODEL_BENCH_SPECS.get(model_id)
+    l2_path = ctx.baselines_dir / spec.l2_baseline if spec is not None and spec.l2_baseline is not None else None
     current_path = ctx.tmp_dir / filename
     print(f"[bench_suite] RUN {baseline_path.stem}")
     run_bench_serve(
@@ -451,38 +647,54 @@ def _check_l3_baseline(
     return run_bench_diff(baseline_path, current_path)
 
 
+def _resolve_suite_targets(
+    run: _SuiteRunSetup,
+    model_id: str | None,
+    *,
+    skip_l2: bool,
+    suites: set[str] | None,
+) -> tuple[list[tuple[Path, str]], list[tuple[Path | None, str]]]:
+    _validate_selected_l1_suites(run.warp_inputs, suites)
+    l2_targets = _resolve_l2_targets(run.warp_inputs, model_id, skip_l2=skip_l2, suites=suites)
+    l3_targets = _resolve_l3_targets(run.warp_inputs, model_id, run.l3_options, suites=suites)
+    return l2_targets, l3_targets
+
+
+def _run_check_targets(
+    run: _SuiteRunSetup,
+    model_id: str | None,
+    *,
+    skip_l2: bool,
+    suites: set[str] | None,
+) -> bool:
+    l2_targets, l3_targets = _resolve_suite_targets(run, model_id, skip_l2=skip_l2, suites=suites)
+    results: list[bool] = [
+        _check_baseline_suite(run.ctx, suite, None)
+        for suite in MODEL_INDEPENDENT_SUITES
+        if suites is None or suite in suites
+    ]
+    if run.warp_inputs and (suites is None or "io" in suites):
+        results.append(_check_baseline_suite(run.ctx, "io", run.warp_inputs[0].warp_file))
+    results.extend(_check_model_l1(run, inp, suites) for inp in run.warp_inputs)
+    results.extend(_check_l2_baseline(run.ctx, l2_warp, l2_model_id) for l2_warp, l2_model_id in l2_targets)
+    results.extend(
+        _check_l3_baseline(run.ctx, l3_warp, l3_model_id, run.l3_options) for l3_warp, l3_model_id in l3_targets
+    )
+    return all(results)
+
+
 def run_check(  # noqa: PLR0913
     build_dir: Path,
     benchmarks_dir: Path,
-    warp_file: Path | None,
+    warp_files: Sequence[Path] = (),
     model_id: str | None = None,
     *,
+    suites: set[str] | None = None,
     skip_l2: bool = False,
     l3_options: L3SuiteOptions | None = None,
 ) -> int:
-    with _open_suite_run(build_dir, benchmarks_dir, l3_options) as run:
-        all_passed = True
-        for suite in MODEL_INDEPENDENT_SUITES:
-            suite_ok = _check_baseline_suite(run.ctx, suite, None)
-            all_passed = all_passed and suite_ok
-
-        if warp_file is not None:
-            io_ok = _check_baseline_suite(run.ctx, "io", warp_file)
-            all_passed = all_passed and io_ok
-            active_ref = _check_reference_suite(build_dir, run.reference_path, run.ctx.tmp_dir, run.env, warp_file)
-            int4_ok = _check_baseline_suite(run.ctx, "gemm_int4", warp_file, active_ref)
-            all_passed = all_passed and int4_ok
-            if not skip_l2:
-                resolved_model_id = model_id or DEFAULT_L2_MODEL_ID
-                l2_ok = _check_l2_baseline(run.ctx, warp_file, resolved_model_id)
-                all_passed = all_passed and l2_ok
-
-        if run.l3_options.enabled:
-            resolved_model_id = model_id or DEFAULT_L2_MODEL_ID
-            l3_ok = _check_l3_baseline(run.ctx, warp_file, resolved_model_id, run.l3_options)
-            all_passed = all_passed and l3_ok
-
-    return 0 if all_passed else 1
+    with _open_suite_run(build_dir, benchmarks_dir, warp_files, l3_options) as run:
+        return 0 if _run_check_targets(run, model_id, skip_l2=skip_l2, suites=suites) else 1
 
 
 def _validate_update_doc(label: str, doc: dict[str, Any]) -> str | None:
@@ -506,7 +718,7 @@ def _run_for_update(
     reference_path: Path | None = None,
 ) -> Path | None:
     tmp_out = ctx.tmp_dir / target_path.name
-    label = f"l1_{suite}"
+    label = target_path.stem
     print(f"[bench_suite] RUN {label}")
     doc = run_warp_bench(ctx.build_dir, suite, tmp_out, warp_file, reference_path)
     if (reason := _validate_update_doc(label, doc)) is not None:
@@ -571,57 +783,14 @@ def _atomic_write_file(src: Path, dst: Path) -> None:
         raise
 
 
-def _stage_model_dependent_updates(  # noqa: PLR0913
+def _stage_independent_updates(
     ctx: _SuiteContext,
-    env: ProbeEnvironment,
-    reference_path: Path,
-    warp_file: Path,
-    model_id: str | None,
-    *,
-    skip_l2: bool,
+    suites: set[str] | None,
 ) -> list[tuple[Path, Path]] | None:
     staged: list[tuple[Path, Path]] = []
-
-    io_dst = ctx.baselines_dir / "l1_io.json"
-    io_tmp = _run_for_update(ctx, "io", io_dst, warp_file)
-    if io_tmp is None:
-        return None
-    staged.append((io_tmp, io_dst))
-
-    warp_model_id = read_warp_model_id(warp_file)
-    if reference_matches(reference_path, env, warp_model_id):
-        print(
-            f"[bench_suite] SKIP l1_gemm_ref: {reference_path} already matches "
-            f"(gpu={env.gpu_slug}, cuda={env.cuda_version}, driver={env.driver_version}, model={warp_model_id})"
-        )
-        active_ref_path = reference_path
-    else:
-        ref_tmp = _run_for_update(ctx, "gemm_ref", reference_path, warp_file)
-        if ref_tmp is None:
-            return None
-        staged.append((ref_tmp, reference_path))
-        active_ref_path = ref_tmp
-
-    int4_dst = ctx.baselines_dir / "l1_gemm_int4.json"
-    int4_tmp = _run_for_update(ctx, "gemm_int4", int4_dst, warp_file, active_ref_path)
-    if int4_tmp is None:
-        return None
-    staged.append((int4_tmp, int4_dst))
-
-    if not skip_l2:
-        resolved_model_id = model_id or DEFAULT_L2_MODEL_ID
-        l2_dst = ctx.baselines_dir / l2_baseline_filename(resolved_model_id)
-        l2_tmp = _run_l2_for_update(ctx, warp_file, resolved_model_id, l2_dst)
-        if l2_tmp is None:
-            return None
-        staged.append((l2_tmp, l2_dst))
-
-    return staged
-
-
-def _stage_independent_updates(ctx: _SuiteContext) -> list[tuple[Path, Path]] | None:
-    staged: list[tuple[Path, Path]] = []
     for suite in MODEL_INDEPENDENT_SUITES:
+        if suites is not None and suite not in suites:
+            continue
         dst = ctx.baselines_dir / f"l1_{suite}.json"
         tmp_out = _run_for_update(ctx, suite, dst, None)
         if tmp_out is None:
@@ -630,66 +799,134 @@ def _stage_independent_updates(ctx: _SuiteContext) -> list[tuple[Path, Path]] | 
     return staged
 
 
-def _find_staged_l2_path(staged: list[tuple[Path, Path]]) -> Path | None:
-    return next((src for src, dst in staged if dst.name.startswith("l2_")), None)
-
-
-def _stage_l3_update(
+def _stage_model_l1_update(
     run: _SuiteRunSetup,
-    warp_file: Path | None,
-    model_id: str | None,
-    staged_l2_path: Path | None,
-) -> tuple[Path, Path] | None:
-    resolved_model_id = model_id or DEFAULT_L2_MODEL_ID
-    l3_dst = run.ctx.baselines_dir / l3_baseline_filename(resolved_model_id)
-    active_l2 = staged_l2_path or (run.ctx.baselines_dir / l2_baseline_filename(resolved_model_id))
-    l3_tmp = _run_l3_for_update(
-        run.ctx,
-        warp_file=warp_file,
-        model_id=resolved_model_id,
-        l3_options=run.l3_options,
-        target_path=l3_dst,
-        l2_baseline_path=active_l2,
-    )
-    if l3_tmp is None:
-        return None
-    return l3_tmp, l3_dst
+    inp: _WarpModelInput,
+    suites: set[str] | None,
+) -> list[tuple[Path, Path]] | None:
+    want_ref = suites is None or "gemm_ref" in suites
+    if suites is None:
+        gemm_suite: str | None = _require_model_spec(inp).gemm_suite
+    else:
+        gemm_suite = inp.spec.gemm_suite if inp.spec is not None and inp.spec.gemm_suite in suites else None
+
+    if not want_ref and gemm_suite is None:
+        return []
+
+    staged: list[tuple[Path, Path]] = []
+    if reference_matches(inp.reference_path, run.env, inp.model_id):
+        print(
+            f"[bench_suite] SKIP l1_gemm_ref: {inp.reference_path} already matches "
+            f"(gpu={run.env.gpu_slug}, cuda={run.env.cuda_version}, "
+            f"driver={run.env.driver_version}, model={inp.model_id})"
+        )
+        active_ref_path = inp.reference_path
+    else:
+        ref_tmp = _run_for_update(run.ctx, "gemm_ref", inp.reference_path, inp.warp_file)
+        if ref_tmp is None:
+            return None
+        staged.append((ref_tmp, inp.reference_path))
+        active_ref_path = ref_tmp
+
+    if gemm_suite is not None:
+        gemm_dst = run.ctx.baselines_dir / f"l1_{gemm_suite}.json"
+        gemm_tmp = _run_for_update(run.ctx, gemm_suite, gemm_dst, inp.warp_file, active_ref_path)
+        if gemm_tmp is None:
+            return None
+        staged.append((gemm_tmp, gemm_dst))
+
+    return staged
+
+
+def _stage_io_and_models_update(
+    run: _SuiteRunSetup,
+    suites: set[str] | None,
+    staged: list[tuple[Path, Path]],
+) -> bool:
+    if run.warp_inputs and (suites is None or "io" in suites):
+        io_dst = run.ctx.baselines_dir / "l1_io.json"
+        io_tmp = _run_for_update(run.ctx, "io", io_dst, run.warp_inputs[0].warp_file)
+        if io_tmp is None:
+            return False
+        staged.append((io_tmp, io_dst))
+
+    for inp in run.warp_inputs:
+        model_staged = _stage_model_l1_update(run, inp, suites)
+        if model_staged is None:
+            return False
+        staged.extend(model_staged)
+    return True
+
+
+def _stage_l2_updates(
+    ctx: _SuiteContext,
+    l2_targets: Sequence[tuple[Path, str]],
+    staged: list[tuple[Path, Path]],
+) -> dict[str, Path] | None:
+    staged_l2_by_model: dict[str, Path] = {}
+    for l2_warp, l2_model_id in l2_targets:
+        l2_dst = ctx.baselines_dir / l2_baseline_filename(l2_model_id)
+        l2_tmp = _run_l2_for_update(ctx, l2_warp, l2_model_id, l2_dst)
+        if l2_tmp is None:
+            return None
+        staged.append((l2_tmp, l2_dst))
+        staged_l2_by_model[l2_model_id] = l2_tmp
+    return staged_l2_by_model
+
+
+def _stage_l3_updates(
+    run: _SuiteRunSetup,
+    l3_targets: Sequence[tuple[Path | None, str]],
+    staged_l2_by_model: dict[str, Path],
+    staged: list[tuple[Path, Path]],
+) -> bool:
+    for l3_warp, l3_model_id in l3_targets:
+        l3_dst = run.ctx.baselines_dir / l3_baseline_filename(l3_model_id)
+        spec = MODEL_BENCH_SPECS.get(l3_model_id)
+        fallback_l2 = (
+            run.ctx.baselines_dir / spec.l2_baseline if spec is not None and spec.l2_baseline is not None else None
+        )
+        active_l2 = staged_l2_by_model.get(l3_model_id) or fallback_l2
+        l3_tmp = _run_l3_for_update(
+            run.ctx,
+            warp_file=l3_warp,
+            model_id=l3_model_id,
+            l3_options=run.l3_options,
+            target_path=l3_dst,
+            l2_baseline_path=active_l2,
+        )
+        if l3_tmp is None:
+            return False
+        staged.append((l3_tmp, l3_dst))
+    return True
 
 
 def run_update(  # noqa: PLR0913
     build_dir: Path,
     benchmarks_dir: Path,
-    warp_file: Path | None,
+    warp_files: Sequence[Path] = (),
     model_id: str | None = None,
     *,
+    suites: set[str] | None = None,
     skip_l2: bool = False,
     l3_options: L3SuiteOptions | None = None,
 ) -> int:
-    with _open_suite_run(build_dir, benchmarks_dir, l3_options) as run:
-        staged = _stage_independent_updates(run.ctx)
+    with _open_suite_run(build_dir, benchmarks_dir, warp_files, l3_options) as run:
+        l2_targets, l3_targets = _resolve_suite_targets(run, model_id, skip_l2=skip_l2, suites=suites)
+
+        staged = _stage_independent_updates(run.ctx, suites)
         if staged is None:
             return 1
 
-        staged_l2_path: Path | None = None
-        if warp_file is not None:
-            model_staged = _stage_model_dependent_updates(
-                run.ctx,
-                run.env,
-                run.reference_path,
-                warp_file,
-                model_id,
-                skip_l2=skip_l2,
-            )
-            if model_staged is None:
-                return 1
-            staged.extend(model_staged)
-            staged_l2_path = _find_staged_l2_path(model_staged)
+        if not _stage_io_and_models_update(run, suites, staged):
+            return 1
 
-        if run.l3_options.enabled:
-            l3_staged = _stage_l3_update(run, warp_file, model_id, staged_l2_path)
-            if l3_staged is None:
-                return 1
-            staged.append(l3_staged)
+        staged_l2_by_model = _stage_l2_updates(run.ctx, l2_targets, staged)
+        if staged_l2_by_model is None:
+            return 1
+
+        if not _stage_l3_updates(run, l3_targets, staged_l2_by_model, staged):
+            return 1
 
         for src, dst in staged:
             _atomic_write_file(src, dst)
@@ -708,15 +945,26 @@ def build_parser() -> argparse.ArgumentParser:
         sub = subparsers.add_parser(name, help=help_text)
         sub.add_argument(
             "--warp-file",
+            action="append",
             type=Path,
+            default=[],
+            dest="warp_files",
+            help=(
+                "Path to .warp model file; repeatable for multi-model runs "
+                "(enables l1_io, per-model l1_gemm_ref, model GEMM suite, L2, and L3)."
+            ),
+        )
+        sub.add_argument(
+            "--suites",
+            type=str,
             default=None,
-            help="Path to .warp model file (enables l1_io, l1_gemm_ref, l1_gemm_int4, L2, and L3 suites).",
+            help=(f"Optional comma-separated subset of suites to run (valid: {', '.join(sorted(VALID_SUITES))})."),
         )
         sub.add_argument(
             "--model-id",
             type=str,
             default=None,
-            help=f"Model ID for L2/L3 engine benchmarks (default: {DEFAULT_L2_MODEL_ID}).",
+            help=f"Model ID for L2/L3 engine benchmarks (default: inferred from --warp-file or {DEFAULT_L2_MODEL_ID}).",
         )
         sub.add_argument(
             "--skip-l2",
@@ -770,20 +1018,23 @@ def main(argv: list[str] | None = None) -> int:
         skip_l3=args.skip_l3,
     )
     try:
+        suites = parse_suites_filter(args.suites)
         if args.command == "check":
             return run_check(
                 args.build,
                 args.benchmarks_dir,
-                args.warp_file,
+                args.warp_files,
                 args.model_id,
+                suites=suites,
                 skip_l2=args.skip_l2,
                 l3_options=l3_options,
             )
         return run_update(
             args.build,
             args.benchmarks_dir,
-            args.warp_file,
+            args.warp_files,
             args.model_id,
+            suites=suites,
             skip_l2=args.skip_l2,
             l3_options=l3_options,
         )

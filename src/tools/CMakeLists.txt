@@ -3,9 +3,13 @@ add_executable(warp-convert
 )
 set_target_properties(warp-convert PROPERTIES
   OUTPUT_NAME warp-convert
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
 )
 target_link_libraries(warp-convert PRIVATE
   warp_format
+  warp_convert_gpu
+  CUDA::cudart_static
 )
 
 add_executable(warp-verify

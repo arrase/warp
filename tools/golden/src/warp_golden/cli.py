@@ -27,11 +27,19 @@ from warp_golden.package import (
     generate_synthetic_package,
     verify_package,
 )
+from warp_golden.quant_oracle import (
+    DEFAULT_QUANT_REPO_ID,
+    DEFAULT_QUANT_REVISION,
+    DEFAULT_QUANT_SEED,
+    generate_quant_ref_package,
+)
 
 _HELP_INPUT_DIR = "Local Hugging Face safetensors checkpoint directory."
 _HELP_OUTPUT_DIR = "Output package directory (falls back to WARP_GOLDEN_DIR)."
 _HELP_REPO_ID = "Repository identifier recorded in manifest.json."
 _HELP_REVISION_LOCAL = "Revision identifier recorded in manifest.json (defaults to snapshots/<sha> or 'local')."
+_HELP_REVISION_MANIFEST = "Revision identifier recorded in manifest.json."
+_HELP_RNG_SEED = "Deterministic RNG seed."
 
 
 def _add_capture_runner_eval_parser(
@@ -110,7 +118,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         help=_HELP_OUTPUT_DIR,
     )
-    gen.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
+    gen.add_argument("--seed", type=int, default=42, help=_HELP_RNG_SEED)
     gen.add_argument(
         "--repo-id",
         default="warp/synthetic-layer",
@@ -119,7 +127,7 @@ def _build_parser() -> argparse.ArgumentParser:
     gen.add_argument(
         "--revision",
         default="v0.0-s1",
-        help="Revision identifier recorded in manifest.json.",
+        help=_HELP_REVISION_MANIFEST,
     )
 
     ext = subparsers.add_parser(
@@ -212,7 +220,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         help=_HELP_OUTPUT_DIR,
     )
-    gen_attn.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
+    gen_attn.add_argument("--seed", type=int, default=42, help=_HELP_RNG_SEED)
     gen_attn.add_argument(
         "--acts-dir",
         type=Path,
@@ -233,7 +241,28 @@ def _build_parser() -> argparse.ArgumentParser:
     gen_attn.add_argument(
         "--revision",
         default=DEFAULT_ATTN_REVISION,
-        help="Revision identifier recorded in manifest.json.",
+        help=_HELP_REVISION_MANIFEST,
+    )
+
+    gen_quant = subparsers.add_parser(
+        "generate-quant-ref",
+        help="Generate clean-room FP64/FP32 Phase 10 quantization, narrow_bf16, SwiGLU, and RMSNorm oracles.",
+    )
+    gen_quant.add_argument(
+        "--output",
+        default="",
+        help=_HELP_OUTPUT_DIR,
+    )
+    gen_quant.add_argument("--seed", type=int, default=DEFAULT_QUANT_SEED, help=_HELP_RNG_SEED)
+    gen_quant.add_argument(
+        "--repo-id",
+        default=DEFAULT_QUANT_REPO_ID,
+        help=_HELP_REPO_ID,
+    )
+    gen_quant.add_argument(
+        "--revision",
+        default=DEFAULT_QUANT_REVISION,
+        help=_HELP_REVISION_MANIFEST,
     )
 
     ver = subparsers.add_parser("verify", help="Verify an existing golden package.")
@@ -359,6 +388,17 @@ def _run_generate_attn(args: argparse.Namespace) -> None:
     print(f"generated attention golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
 
 
+def _run_generate_quant_ref(args: argparse.Namespace) -> None:
+    output_dir = _resolve_output_dir(args.output)
+    manifest = generate_quant_ref_package(
+        output_dir=output_dir,
+        seed=args.seed,
+        repo_id=args.repo_id,
+        revision=args.revision,
+    )
+    print(f"generated quantization reference golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
 def _run_verify(args: argparse.Namespace) -> None:
     manifest = verify_package(args.package_dir)
     print(f"verified golden package at {args.package_dir} ({len(manifest['tensors'])} tensors)")
@@ -370,6 +410,7 @@ def run_cli(argv: list[str]) -> int:
     handlers = {
         "generate": _run_generate,
         "generate-attn": _run_generate_attn,
+        "generate-quant-ref": _run_generate_quant_ref,
         "extract-qat": _run_extract_qat,
         "capture-activations": _run_capture_activations,
         "capture-runner-eval": _run_capture_runner_eval,

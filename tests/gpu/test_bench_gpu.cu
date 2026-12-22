@@ -766,5 +766,269 @@ TEST(BenchGpuTest, GemmRefBenchRejectsInvalidOptions) {
         std::invalid_argument);
 }
 
+std::string write_synthetic_sm120a_warp(const std::filesystem::path& path,
+                                        std::string_view model_id) {
+    auto created = WarpWriter::create(path, WarpArchId::QWEN3_5);
+    if (!created.ok()) {
+        throw std::runtime_error("WarpWriter::create failed: " + created.error);
+    }
+    WarpWriter writer = std::move(*created.value);
+
+    const std::string meta_json =
+        std::string(R"({"schema_version":1,"model_id":")") + std::string(model_id) + R"("})";
+    const auto meta_span = std::as_bytes(std::span<const char>(meta_json.data(), meta_json.size()));
+    if (auto res = writer.write_section("meta", kWarpAlign4K, meta_span); !res.ok()) {
+        throw std::runtime_error("write_section(meta) failed: " + res.error);
+    }
+
+    constexpr uint64_t kHidden = 128ULL;
+    constexpr uint64_t kFfn = 128ULL;
+    constexpr uint64_t kGateUpN = 2ULL * kFfn;
+    constexpr uint64_t kFp8N = 128ULL;
+    constexpr uint64_t kReadoutN = 64ULL;
+
+    std::vector<std::byte> readout_buf(static_cast<size_t>(kReadoutN * kHidden * 2ULL),
+                                       std::byte{0x3CU});
+
+    std::vector<std::byte> dense_buf;
+    auto append_aligned = [&](uint64_t bytes, uint8_t fill) -> uint64_t {
+        const uint64_t aligned = round_up_u64(dense_buf.size(), kWarpPlaneAlign);
+        dense_buf.resize(static_cast<size_t>(aligned + bytes), std::byte{0});
+        std::fill(dense_buf.begin() + static_cast<std::ptrdiff_t>(aligned), dense_buf.end(),
+                  static_cast<std::byte>(fill));
+        return aligned;
+    };
+
+    WarpTensorIndex index;
+
+    // 1. BF16 readout [64, 128] in ALIGN_4K readout section.
+    {
+        WarpTensorDesc d;
+        d.name = "readout.weight";
+        d.section = "readout";
+        d.codec = WarpCodec::BF16;
+        d.shape = {kReadoutN, kHidden};
+        d.data_offset = 0ULL;
+        d.data_size = readout_buf.size();
+        index.tensors.push_back(std::move(d));
+    }
+
+    // 2. BF16 1D input_layernorm [128] in dense.
+    {
+        const uint64_t bytes = kHidden * 2ULL;
+        WarpTensorDesc d;
+        d.name = "layers.0.input_layernorm.weight";
+        d.section = "dense";
+        d.codec = WarpCodec::BF16;
+        d.shape = {kHidden};
+        d.data_offset = append_aligned(bytes, 0x3CU);
+        d.data_size = bytes;
+        index.tensors.push_back(std::move(d));
+    }
+
+    // 3. NVFP4_PLANES gate_up_proj [256, 128].
+    {
+        const uint64_t codes_bytes = warp_nvfp4_codes_bytes(kGateUpN, kHidden);
+        const uint64_t scales_bytes = warp_nvfp4_scale_bytes(kGateUpN, kHidden);
+        WarpTensorDesc d;
+        d.name = "layers.0.mlp.gate_up_proj.weight";
+        d.section = "dense";
+        d.codec = WarpCodec::NVFP4_PLANES;
+        d.shape = {kGateUpN, kHidden};
+        d.data_offset = append_aligned(codes_bytes, 0x22U);
+        d.data_size = codes_bytes;
+        d.scales_offset = append_aligned(scales_bytes, kWarpNvfp4ScaleUnit);
+        d.scales_size = scales_bytes;
+        d.scales_dtype = std::string(kWarpNvfp4ScalesDtype);
+        d.scale_layout = std::string(kWarpNvfp4ScaleLayout);
+        d.codes_layout = std::string(kWarpNvfp4CodesLayout);
+        d.group_size = kWarpNvfp4GroupSize;
+        d.global_scale = 0.01F;
+        index.tensors.push_back(std::move(d));
+    }
+
+    // 4. NVFP4_PLANES down_proj [128, 128].
+    {
+        const uint64_t codes_bytes = warp_nvfp4_codes_bytes(kHidden, kFfn);
+        const uint64_t scales_bytes = warp_nvfp4_scale_bytes(kHidden, kFfn);
+        WarpTensorDesc d;
+        d.name = "layers.0.mlp.down_proj.weight";
+        d.section = "dense";
+        d.codec = WarpCodec::NVFP4_PLANES;
+        d.shape = {kHidden, kFfn};
+        d.data_offset = append_aligned(codes_bytes, 0x33U);
+        d.data_size = codes_bytes;
+        d.scales_offset = append_aligned(scales_bytes, kWarpNvfp4ScaleUnit);
+        d.scales_size = scales_bytes;
+        d.scales_dtype = std::string(kWarpNvfp4ScalesDtype);
+        d.scale_layout = std::string(kWarpNvfp4ScaleLayout);
+        d.codes_layout = std::string(kWarpNvfp4CodesLayout);
+        d.group_size = kWarpNvfp4GroupSize;
+        d.global_scale = 0.01F;
+        index.tensors.push_back(std::move(d));
+    }
+
+    // 5. FP8 attention projection [128, 128].
+    {
+        const uint64_t codes_bytes = kFp8N * kHidden;
+        WarpTensorDesc d;
+        d.name = "layers.0.self_attn.q_proj.weight";
+        d.section = "dense";
+        d.codec = WarpCodec::FP8;
+        d.shape = {kFp8N, kHidden};
+        d.data_offset = append_aligned(codes_bytes, 0x22U);
+        d.data_size = codes_bytes;
+        d.scales_dtype = std::string(kWarpFp8ScalesDtype);
+        d.global_scale = 0.01F;
+        index.tensors.push_back(std::move(d));
+    }
+
+    const std::string index_json = serialize_tensor_index(index);
+    const auto index_span =
+        std::as_bytes(std::span<const char>(index_json.data(), index_json.size()));
+    if (auto res = writer.write_section("tensors.index", kWarpAlign4K, index_span); !res.ok()) {
+        throw std::runtime_error("write_section(tensors.index) failed: " + res.error);
+    }
+    if (auto res = writer.write_section("readout", kWarpAlign4K, readout_buf); !res.ok()) {
+        throw std::runtime_error("write_section(readout) failed: " + res.error);
+    }
+    if (auto res = writer.write_section("dense", kWarpAlign2M, dense_buf); !res.ok()) {
+        throw std::runtime_error("write_section(dense) failed: " + res.error);
+    }
+
+    auto summary = writer.finalize();
+    if (!summary.ok()) {
+        throw std::runtime_error("WarpWriter::finalize failed: " + summary.error);
+    }
+    return bytes_to_hex(std::as_bytes(std::span<const uint8_t, 32>(summary.value->header_sha256)));
+}
+
+TEST(BenchGpuTest, GemmSm120aBenchRunsAllSectionsOnSyntheticQwen35Warp) {
+    const ScopedTempFile tmp_warp(
+        std::filesystem::current_path() /
+        (".test_bench_gemm_sm120a_" + std::to_string(::getpid()) + ".warp"));
+    const ScopedTempFile tmp_ref(
+        std::filesystem::current_path() /
+        (".test_bench_gemm_sm120a_ref_" + std::to_string(::getpid()) + ".json"));
+
+    const std::string expected_sha256 =
+        write_synthetic_sm120a_warp(tmp_warp.path, "synthetic:gemm-sm120a");
+
+    {
+        std::ofstream ref_out(tmp_ref.path, std::ios::binary | std::ios::trunc);
+        ref_out << R"({"schema_version":1,"cases":[)"
+                << R"({"id":"gemm_ref_nvfp4_n256_k128_m1","p50":0.05},)"
+                << R"({"id":"gemm_ref_nvfp4_n256_k128_m64","p50":0.06},)"
+                << R"({"id":"gemm_ref_fp8_n128_k128_m1","p50":0.04},)"
+                << R"({"id":"gemm_ref_bf16_n64_k128_m1","p50":0.03}]})";
+    }
+
+    const BenchResult result = run_gemm_sm120a_bench(GemmSm120aBenchOptions{
+        .file_path = tmp_warp.path.string(),
+        .reference_path = tmp_ref.path.string(),
+        .device_index = 0,
+        .warmup = 1,
+        .iters = 30,
+        .m_values = {1ULL, 64ULL},
+    });
+
+    EXPECT_EQ(result.schema_version, 1U);
+    assert_valid_prober_roofline(result.prober_roofline);
+    ASSERT_TRUE(result.model_id.has_value());
+    EXPECT_EQ(*result.model_id, "synthetic:gemm-sm120a");
+    ASSERT_TRUE(result.model_sha256.has_value());
+    EXPECT_EQ(*result.model_sha256, expected_sha256);
+    ASSERT_FALSE(result.cases.empty());
+
+    std::set<std::string> seen_ids;
+    for (const BenchCase& c : result.cases) {
+        EXPECT_TRUE(seen_ids.insert(c.id).second) << "duplicate case id: " << c.id;
+        EXPECT_EQ(c.level, "L1");
+        EXPECT_EQ(c.suite, "gemm_sm120a");
+        if (c.unit == "ms") {
+            EXPECT_EQ(c.direction, "lower_is_better") << "case: " << c.id;
+            ASSERT_TRUE(c.mbu_pct.has_value()) << "case: " << c.id;
+            EXPECT_GT(*c.mbu_pct, 0.0) << "case: " << c.id;
+        } else {
+            EXPECT_EQ(c.unit, "x") << "case: " << c.id;
+            EXPECT_EQ(c.direction, "higher_is_better") << "case: " << c.id;
+        }
+        EXPECT_GT(c.stats.min, 0.0);
+        EXPECT_LE(c.stats.min, c.stats.p50);
+        EXPECT_LE(c.stats.p50, c.stats.p95);
+        EXPECT_LE(c.stats.p95, c.stats.p99);
+        EXPECT_GE(c.stats.iqr, 0.0);
+        EXPECT_GT(c.vram_peak_mib, 0.0);
+        EXPECT_DOUBLE_EQ(c.pinned_ram_peak_mib, 0.0);
+        EXPECT_GT(c.rss_peak_mib, 0.0);
+        ASSERT_TRUE(c.telemetry.has_value());
+    }
+
+    // Verify all 6 benchmark families + reference ratios were emitted.
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_nvfp4_n256_k128_m1"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_nvfp4_n256_k128_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_nvfp4_vs_ref_n256_k128_m1"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_nvfp4_vs_ref_n256_k128_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_fp8_n128_k128_m1"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_fp8_n128_k128_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_fp8_vs_ref_n128_k128_m1"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_mlp_unfused_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_mlp_fused_dyn_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_mlp_fused_dyn_speedup_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_mlp_fused_static_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_mlp_fused_static_speedup_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_rmsnorm_act_fp8_dyn_k128_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_rmsnorm_act_fp8_static_k128_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_rmsnorm_act_nvfp4_dyn_k128_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_rmsnorm_act_nvfp4_static_k128_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_pdl_mlp_graph_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_readout_bf16_n64_k128_m1"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_readout_bf16_n64_k128_m64"));
+    EXPECT_TRUE(seen_ids.contains("gemm_sm120a_readout_bf16_vs_ref_n64_k128_m1"));
+
+    const auto j = nlohmann::json::parse(to_json(result));
+    EXPECT_EQ(j.at("schema_version").get<uint32_t>(), 1U);
+    assert_valid_prober_roofline_json(j.at("prober_roofline"));
+    EXPECT_EQ(j.at("model_id").get<std::string>(), "synthetic:gemm-sm120a");
+    EXPECT_EQ(j.at("model_sha256").get<std::string>(), expected_sha256);
+    EXPECT_EQ(j.at("cases").size(), result.cases.size());
+}
+
+TEST(BenchGpuTest, GemmSm120aBenchRejectsInvalidOptions) {
+    EXPECT_THROW(
+        (void)run_gemm_sm120a_bench(GemmSm120aBenchOptions{
+            .file_path = "", .reference_path = "", .warmup = 1, .iters = 30, .m_values = {}}),
+        std::invalid_argument);
+    EXPECT_THROW(
+        (void)run_gemm_sm120a_bench(GemmSm120aBenchOptions{.file_path = "/tmp/missing.warp",
+                                                           .reference_path = "",
+                                                           .device_index = -1,
+                                                           .warmup = 1,
+                                                           .iters = 30,
+                                                           .m_values = {}}),
+        std::invalid_argument);
+    EXPECT_THROW(
+        (void)run_gemm_sm120a_bench(GemmSm120aBenchOptions{.file_path = "/tmp/missing.warp",
+                                                           .reference_path = "",
+                                                           .warmup = 0,
+                                                           .iters = 30,
+                                                           .m_values = {}}),
+        std::invalid_argument);
+    EXPECT_THROW(
+        (void)run_gemm_sm120a_bench(GemmSm120aBenchOptions{.file_path = "/tmp/missing.warp",
+                                                           .reference_path = "",
+                                                           .warmup = 1,
+                                                           .iters = 29,
+                                                           .m_values = {}}),
+        std::invalid_argument);
+    EXPECT_THROW(
+        (void)run_gemm_sm120a_bench(GemmSm120aBenchOptions{.file_path = "/tmp/missing.warp",
+                                                           .reference_path = "",
+                                                           .warmup = 1,
+                                                           .iters = 30,
+                                                           .m_values = {0ULL}}),
+        std::invalid_argument);
+}
+
 } // namespace
 } // namespace warp

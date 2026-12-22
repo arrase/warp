@@ -1,6 +1,7 @@
 #pragma once
 
 #include "warp/checked_math.hpp"
+#include "warp/result.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <limits>
 #include <span>
 #include <string_view>
@@ -171,5 +173,8 @@ class ScopedFd {
     }
     return true;
 }
+
+[[nodiscard]] Result<std::filesystem::path>
+resolve_checkpoint_file(const std::filesystem::path& checkpoint_dir, std::string_view rel_name);
 
 } // namespace warp::detail

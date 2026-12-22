@@ -759,7 +759,7 @@ TEST(BenchCliTest, ParsesL1GemmRefSuiteAndRejectsMissingFile) {
     EXPECT_FALSE(parse_bench_cli_args(gemm_ref_threads).ok());
 }
 
-TEST(GemmRefCoreTest, ExtractsUniqueSorted2DShapesFromDenseAndEmbeddings) {
+TEST(GemmRefCoreTest, ExtractsUniqueSorted2DShapesFromDenseEmbeddingsAndReadout) {
     auto make_desc = [](std::string name, std::string section, std::vector<uint64_t> shape) {
         WarpTensorDesc d;
         d.name = std::move(name);
@@ -774,6 +774,9 @@ TEST(GemmRefCoreTest, ExtractsUniqueSorted2DShapesFromDenseAndEmbeddings) {
         make_desc("qkv.1", "dense", {6144ULL, 3840ULL}),
         make_desc("mlp.up", "dense", {30720ULL, 3840ULL}),
         make_desc("embed", "embeddings", {262144ULL, 3840ULL}),
+        make_desc("readout.weight", "readout", {255ULL, 2560ULL}),
+        make_desc("readout.dup", "readout", {255ULL, 2560ULL}),
+        make_desc("readout.1d", "readout", {255ULL}),
         make_desc("experts.0", "experts", {4096ULL, 4096ULL}),
         make_desc("zero.dim", "dense", {0ULL, 3840ULL}),
         make_desc("cube.3d", "dense", {8ULL, 64ULL, 64ULL}),
@@ -781,6 +784,7 @@ TEST(GemmRefCoreTest, ExtractsUniqueSorted2DShapesFromDenseAndEmbeddings) {
 
     const std::vector<GemmShape> shapes = extract_gemm_ref_shapes(index);
     const std::vector<GemmShape> expected{
+        GemmShape{.n = 255ULL, .k = 2560ULL},
         GemmShape{.n = 6144ULL, .k = 3840ULL},
         GemmShape{.n = 30720ULL, .k = 3840ULL},
         GemmShape{.n = 262144ULL, .k = 3840ULL},
@@ -1499,6 +1503,198 @@ TEST(L2BenchCoreTest, ComputesExactDecodeCeilingAndBatchedMbuPct) {
     EXPECT_DOUBLE_EQ(compute_l2_decode_mbu_pct(50.0, 0.0, kWeightBytes, kKvBytesPerSeq, 1), 0.0);
     EXPECT_DOUBLE_EQ(compute_l2_decode_mbu_pct(50.0, kBwGbs, kWeightBytes, kKvBytesPerSeq, 0), 0.0);
     EXPECT_DOUBLE_EQ(compute_l2_decode_mbu_pct(50.0, kBwGbs, 0ULL, 0ULL, 1), 0.0);
+}
+
+TEST(GemmSm120aCoreTest, ExtractsUniqueSortedNvfp4Fp8AndReadoutShapes) {
+    auto make_desc = [](std::string name, std::string section, WarpCodec codec,
+                        std::vector<uint64_t> shape) {
+        WarpTensorDesc d;
+        d.name = std::move(name);
+        d.section = std::move(section);
+        d.codec = codec;
+        d.shape = std::move(shape);
+        return d;
+    };
+
+    WarpTensorIndex index;
+    index.tensors = {
+        make_desc("norm.weight", "dense", WarpCodec::BF16, {2560ULL}),
+        make_desc("in_proj_a", "dense", WarpCodec::BF16, {32ULL, 2560ULL}),
+        make_desc("mlp.gate_up.0", "dense", WarpCodec::NVFP4_PLANES, {18432ULL, 2560ULL}),
+        make_desc("mlp.down.0", "dense", WarpCodec::NVFP4_PLANES, {2560ULL, 9216ULL}),
+        make_desc("mlp.gate_up.1", "dense", WarpCodec::NVFP4_PLANES, {18432ULL, 2560ULL}),
+        make_desc("expert.nvfp4", "experts", WarpCodec::NVFP4_PLANES, {4096ULL, 2560ULL}),
+        make_desc("zero.nvfp4", "dense", WarpCodec::NVFP4_PLANES, {0ULL, 2560ULL}),
+        make_desc("gdn.qkv.0", "dense", WarpCodec::FP8, {8192ULL, 2560ULL}),
+        make_desc("attn.q.0", "dense", WarpCodec::FP8, {4096ULL, 2560ULL}),
+        make_desc("attn.q.1", "dense", WarpCodec::FP8, {4096ULL, 2560ULL}),
+        make_desc("attn.o.0", "dense", WarpCodec::FP8, {2560ULL, 4096ULL}),
+        make_desc("embed.fp8", "embeddings", WarpCodec::FP8, {248320ULL, 2560ULL}),
+        make_desc("cube.fp8", "dense", WarpCodec::FP8, {2ULL, 64ULL, 64ULL}),
+        make_desc("readout.1d", "readout", WarpCodec::BF16, {255ULL}),
+        make_desc("readout.zero", "readout", WarpCodec::BF16, {0ULL, 2560ULL}),
+        make_desc("readout.weight", "readout", WarpCodec::BF16, {255ULL, 2560ULL}),
+        make_desc("readout.aux", "readout", WarpCodec::BF16, {128ULL, 2560ULL}),
+    };
+
+    const std::vector<GemmShape> expected_nvfp4{
+        GemmShape{.n = 2560ULL, .k = 9216ULL},
+        GemmShape{.n = 18432ULL, .k = 2560ULL},
+    };
+    EXPECT_EQ(extract_nvfp4_gemm_shapes(index), expected_nvfp4);
+
+    const std::vector<GemmShape> expected_fp8{
+        GemmShape{.n = 2560ULL, .k = 4096ULL},
+        GemmShape{.n = 4096ULL, .k = 2560ULL},
+        GemmShape{.n = 8192ULL, .k = 2560ULL},
+    };
+    EXPECT_EQ(extract_fp8_gemm_shapes(index), expected_fp8);
+
+    EXPECT_EQ(extract_readout_shape(index), (GemmShape{.n = 255ULL, .k = 2560ULL}));
+
+    WarpTensorIndex no_readout;
+    no_readout.tensors = {
+        make_desc("dense.readout", "dense", WarpCodec::BF16, {255ULL, 2560ULL}),
+        make_desc("readout.bad_1d", "readout", WarpCodec::BF16, {2560ULL}),
+        make_desc("readout.bad_zero", "readout", WarpCodec::BF16, {255ULL, 0ULL}),
+    };
+    EXPECT_EQ(extract_readout_shape(no_readout), std::nullopt);
+}
+
+TEST(GemmSm120aCoreTest, ComputesExactNvfp4AndFp8MetricsAcrossRegimes) {
+    const ProberRoofline roofline{
+        .gddr7_bw_gbs = 422.8,
+        .bf16_tflops = 51.8,
+        .fp8_tflops = 207.1,
+        .nvfp4_tflops = 414.2,
+    };
+
+    // NVFP4 W4A16 (decode/narrow-M): MFU compares against bf16_tflops.
+    const GemmRefMetrics nvfp4_w4a16 =
+        compute_sm120a_nvfp4_metrics(18432ULL, 2560ULL, 8ULL, true, 0.08, roofline);
+    EXPECT_EQ(nvfp4_w4a16.weight_bytes, (18432ULL * 2560ULL) / 2ULL);
+    EXPECT_EQ(nvfp4_w4a16.scale_bytes, 18432ULL * (2560ULL / 16ULL));
+    EXPECT_EQ(nvfp4_w4a16.activation_bytes, 8ULL * 2560ULL * 2ULL);
+    EXPECT_EQ(nvfp4_w4a16.output_bytes, 8ULL * 18432ULL * 2ULL);
+    EXPECT_EQ(nvfp4_w4a16.total_bytes, nvfp4_w4a16.weight_bytes + nvfp4_w4a16.scale_bytes +
+                                           nvfp4_w4a16.activation_bytes + nvfp4_w4a16.output_bytes);
+    EXPECT_DOUBLE_EQ(nvfp4_w4a16.flops, 2.0 * 8.0 * 18432.0 * 2560.0);
+    ASSERT_TRUE(nvfp4_w4a16.mbu_pct.has_value());
+    ASSERT_TRUE(nvfp4_w4a16.mfu_pct.has_value());
+    EXPECT_NEAR(*nvfp4_w4a16.mbu_pct,
+                (static_cast<double>(nvfp4_w4a16.total_bytes) / (0.08 * 1e6)) / 422.8 * 100.0,
+                1e-9);
+    EXPECT_NEAR(*nvfp4_w4a16.mfu_pct, (nvfp4_w4a16.flops / (0.08 * 1e9)) / 51.8 * 100.0, 1e-9);
+
+    // NVFP4 W4A4 (prefill): MFU compares against nvfp4_tflops.
+    const GemmRefMetrics nvfp4_w4a4 =
+        compute_sm120a_nvfp4_metrics(18432ULL, 2560ULL, 512ULL, false, 0.25, roofline);
+    EXPECT_EQ(nvfp4_w4a4.weight_bytes, (18432ULL * 2560ULL) / 2ULL);
+    EXPECT_EQ(nvfp4_w4a4.scale_bytes, 18432ULL * (2560ULL / 16ULL));
+    EXPECT_EQ(nvfp4_w4a4.activation_bytes, 512ULL * 2560ULL * 2ULL);
+    EXPECT_EQ(nvfp4_w4a4.output_bytes, 512ULL * 18432ULL * 2ULL);
+    ASSERT_TRUE(nvfp4_w4a4.mfu_pct.has_value());
+    EXPECT_NEAR(*nvfp4_w4a4.mfu_pct, (nvfp4_w4a4.flops / (0.25 * 1e9)) / 414.2 * 100.0, 1e-9);
+
+    // Unaligned NVFP4 dimensions use ceiling division.
+    const GemmRefMetrics unaligned_nvfp4 =
+        compute_sm120a_nvfp4_metrics(3ULL, 17ULL, 1ULL, false, 1.0, roofline);
+    EXPECT_EQ(unaligned_nvfp4.weight_bytes, 26ULL);
+    EXPECT_EQ(unaligned_nvfp4.scale_bytes, 6ULL);
+    EXPECT_EQ(unaligned_nvfp4.activation_bytes, 34ULL);
+    EXPECT_EQ(unaligned_nvfp4.output_bytes, 6ULL);
+
+    // FP8 W8A16 (decode/narrow-M): MFU compares against bf16_tflops.
+    const GemmRefMetrics fp8_w8a16 =
+        compute_sm120a_fp8_metrics(8192ULL, 2560ULL, 4ULL, true, 0.06, roofline);
+    EXPECT_EQ(fp8_w8a16.weight_bytes, 8192ULL * 2560ULL);
+    EXPECT_EQ(fp8_w8a16.scale_bytes, sizeof(float));
+    EXPECT_EQ(fp8_w8a16.activation_bytes, 4ULL * 2560ULL * 2ULL);
+    EXPECT_EQ(fp8_w8a16.output_bytes, 4ULL * 8192ULL * 2ULL);
+    EXPECT_EQ(fp8_w8a16.total_bytes, fp8_w8a16.weight_bytes + fp8_w8a16.scale_bytes +
+                                         fp8_w8a16.activation_bytes + fp8_w8a16.output_bytes);
+    EXPECT_DOUBLE_EQ(fp8_w8a16.flops, 2.0 * 4.0 * 8192.0 * 2560.0);
+    ASSERT_TRUE(fp8_w8a16.mbu_pct.has_value());
+    ASSERT_TRUE(fp8_w8a16.mfu_pct.has_value());
+    EXPECT_NEAR(*fp8_w8a16.mbu_pct,
+                (static_cast<double>(fp8_w8a16.total_bytes) / (0.06 * 1e6)) / 422.8 * 100.0, 1e-9);
+    EXPECT_NEAR(*fp8_w8a16.mfu_pct, (fp8_w8a16.flops / (0.06 * 1e9)) / 51.8 * 100.0, 1e-9);
+
+    // FP8 W8A8 (prefill): MFU compares against fp8_tflops.
+    const GemmRefMetrics fp8_w8a8 =
+        compute_sm120a_fp8_metrics(8192ULL, 2560ULL, 512ULL, false, 0.2, roofline);
+    ASSERT_TRUE(fp8_w8a8.mfu_pct.has_value());
+    EXPECT_NEAR(*fp8_w8a8.mfu_pct, (fp8_w8a8.flops / (0.2 * 1e9)) / 207.1 * 100.0, 1e-9);
+
+    // Non-positive/non-finite latency or zero roofline produces nullopt ratios.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(compute_sm120a_nvfp4_metrics(2560ULL, 9216ULL, 1ULL, true, 0.0, roofline)
+                     .mbu_pct.has_value());
+    EXPECT_FALSE(compute_sm120a_nvfp4_metrics(2560ULL, 9216ULL, 1ULL, false, nan, roofline)
+                     .mfu_pct.has_value());
+    EXPECT_FALSE(compute_sm120a_nvfp4_metrics(2560ULL, 9216ULL, 1ULL, false, 1.0, ProberRoofline{})
+                     .mfu_pct.has_value());
+    EXPECT_FALSE(compute_sm120a_fp8_metrics(4096ULL, 2560ULL, 1ULL, true, 0.0, roofline)
+                     .mbu_pct.has_value());
+    EXPECT_FALSE(compute_sm120a_fp8_metrics(4096ULL, 2560ULL, 1ULL, false, nan, roofline)
+                     .mfu_pct.has_value());
+    EXPECT_FALSE(compute_sm120a_fp8_metrics(4096ULL, 2560ULL, 1ULL, false, 1.0, ProberRoofline{})
+                     .mfu_pct.has_value());
+}
+
+TEST(BenchCliTest, ParsesL1GemmSm120aSuiteAndReferenceFlag) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("gemm_sm120a"), std::string_view::npos);
+
+    const std::vector<std::string_view> minimal_args{
+        "--level", "L1", "--suite", "gemm_sm120a", "--file", "/tmp/pplx.warp",
+    };
+    const auto minimal = parse_bench_cli_args(minimal_args);
+    ASSERT_TRUE(minimal.ok()) << minimal.error;
+    EXPECT_EQ(minimal.options.level, "l1");
+    EXPECT_EQ(minimal.options.suite, "gemm_sm120a");
+    EXPECT_EQ(minimal.options.file_path, "/tmp/pplx.warp");
+    EXPECT_TRUE(minimal.options.reference_path.empty());
+
+    const std::vector<std::string_view> full_args{
+        "--level",     "l1",
+        "--suite",     "gemm_sm120a",
+        "--file",      "/tmp/pplx.warp",
+        "--reference", "/tmp/l1_gemm_ref_pplx_decider_4b.json",
+        "--device",    "1",
+        "--output",    "/tmp/sm120a.json",
+        "--warmup",    "2",
+        "--iters",     "35",
+    };
+    const auto full = parse_bench_cli_args(full_args);
+    ASSERT_TRUE(full.ok()) << full.error;
+    EXPECT_EQ(full.options.level, "l1");
+    EXPECT_EQ(full.options.suite, "gemm_sm120a");
+    EXPECT_EQ(full.options.file_path, "/tmp/pplx.warp");
+    EXPECT_EQ(full.options.reference_path, "/tmp/l1_gemm_ref_pplx_decider_4b.json");
+    EXPECT_EQ(full.options.device_index, 1);
+    EXPECT_EQ(full.options.output_path, "/tmp/sm120a.json");
+    EXPECT_EQ(full.options.warmup, 2);
+    EXPECT_EQ(full.options.iters, 35);
+}
+
+TEST(BenchCliTest, RejectsInvalidGemmSm120aCombinations) {
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"--level", "l1", "--suite", "gemm_sm120a"},
+        {"--level", "l1", "--suite", "gemm_sm120a", "--file", ""},
+        {"--level", "l1", "--suite", "gemm_sm120a", "--file", "/tmp/a.warp", "--reference"},
+        {"--level", "l1", "--suite", "gemm_sm120a", "--file", "/tmp/a.warp", "--reference", ""},
+        {"--level", "l1", "--suite", "gemm_sm120a", "--file", "/tmp/a.warp", "--io-mib", "64"},
+        {"--level", "l1", "--suite", "gemm_sm120a", "--file", "/tmp/a.warp", "--threads", "2"},
+        {"--level", "l1", "--suite", "gemm_sm120a", "--file", "/tmp/a.warp", "--warmup", "0"},
+        {"--level", "l1", "--suite", "gemm_sm120a", "--file", "/tmp/a.warp", "--iters", "29"},
+    };
+
+    for (const auto& args : invalid_cases) {
+        const auto res = parse_bench_cli_args(args);
+        EXPECT_FALSE(res.ok());
+        EXPECT_FALSE(res.error.empty());
+    }
 }
 
 } // namespace

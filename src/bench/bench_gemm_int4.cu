@@ -6,7 +6,6 @@
 #include "warp/kernels/elementwise.hpp"
 #include "warp/kernels/int4_gemm.hpp"
 #include "warp/kernels/quantize.hpp"
-#include "warp/pdl_state.hpp"
 #include "warp/warp_format.hpp"
 
 #include <cuda_bf16.h>
@@ -14,28 +13,43 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
-#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace warp {
 namespace {
 
-using bench_detail::BenchSampleWindow;
+using bench_detail::capture_pdl_graph;
 using bench_detail::CaseTelemetry;
+using bench_detail::compute_bw_mbu_pct;
 using bench_detail::cuda_check;
+using bench_detail::fill_bf16_device;
+using bench_detail::fill_f32_device;
 using bench_detail::finalize_result_telemetry;
 using bench_detail::GpuBenchContext;
+using bench_detail::L1TimingEnv;
+using bench_detail::make_l1_bench_case;
+using bench_detail::make_paired_speedup_case;
+using bench_detail::make_ref_speedup_case;
+using bench_detail::measure_interleaved_ab;
+using bench_detail::measure_timed_case;
+using bench_detail::open_bench_warp;
+using bench_detail::OpenedBenchWarp;
 using bench_detail::ScopedCudaEvent;
+using bench_detail::ScopedCudaGraphExec;
+using bench_detail::ScopedCudaStream;
+using bench_detail::ScopedDeviceMem;
+using bench_detail::validate_l1_gemm_options;
+using bench_detail::warp_check;
 
+constexpr std::string_view kSuiteName = "gemm_int4";
 constexpr uint64_t kL2FlushTokenThreshold = 64ULL;
 constexpr std::array<uint64_t, 9> kDefaultMValues{
     1ULL, 2ULL, 4ULL, 8ULL, 16ULL, 32ULL, 64ULL, 512ULL, 4096ULL,
@@ -45,155 +59,6 @@ constexpr int64_t kGateDGegluN = 15360LL;
 constexpr int64_t kGateDRmsNormE = 3840LL;
 constexpr float kRmsNormEps = 1e-6F;
 constexpr uint64_t kLmHeadQuantChunkRows = 16384ULL;
-
-void warp_check(warp_status_t status, const char* context) {
-    if (status != WARP_OK) {
-        throw std::runtime_error(std::string(context) + ": " +
-                                 std::string(warp_status_name(status)));
-    }
-}
-
-struct ScopedCudaStream {
-    cudaStream_t stream = nullptr;
-
-    ScopedCudaStream() {
-        cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
-                   "cudaStreamCreateWithFlags");
-    }
-
-    ~ScopedCudaStream() {
-        if (stream != nullptr) {
-            (void)cudaStreamDestroy(stream);
-        }
-    }
-
-    ScopedCudaStream(const ScopedCudaStream&) = delete;
-    ScopedCudaStream& operator=(const ScopedCudaStream&) = delete;
-    ScopedCudaStream(ScopedCudaStream&&) = delete;
-    ScopedCudaStream& operator=(ScopedCudaStream&&) = delete;
-};
-
-struct ScopedDeviceMem {
-    void* ptr = nullptr;
-    size_t bytes = 0U;
-
-    ScopedDeviceMem() = default;
-
-    explicit ScopedDeviceMem(size_t alloc_bytes) : bytes(alloc_bytes) {
-        if (bytes > 0U) {
-            cuda_check(cudaMalloc(&ptr, bytes), "cudaMalloc");
-        }
-    }
-
-    ~ScopedDeviceMem() {
-        if (ptr != nullptr) {
-            (void)cudaFree(ptr);
-        }
-    }
-
-    ScopedDeviceMem(const ScopedDeviceMem&) = delete;
-    ScopedDeviceMem& operator=(const ScopedDeviceMem&) = delete;
-    ScopedDeviceMem(ScopedDeviceMem&& other) noexcept : ptr(other.ptr), bytes(other.bytes) {
-        other.ptr = nullptr;
-        other.bytes = 0U;
-    }
-    ScopedDeviceMem& operator=(ScopedDeviceMem&& other) noexcept {
-        if (this != &other) {
-            if (ptr != nullptr) {
-                (void)cudaFree(ptr);
-            }
-            ptr = other.ptr;
-            bytes = other.bytes;
-            other.ptr = nullptr;
-            other.bytes = 0U;
-        }
-        return *this;
-    }
-};
-
-struct ScopedCudaGraph {
-    cudaGraph_t graph = nullptr;
-
-    ScopedCudaGraph() = default;
-    ~ScopedCudaGraph() {
-        if (graph != nullptr) {
-            (void)cudaGraphDestroy(graph);
-        }
-    }
-
-    ScopedCudaGraph(const ScopedCudaGraph&) = delete;
-    ScopedCudaGraph& operator=(const ScopedCudaGraph&) = delete;
-    ScopedCudaGraph(ScopedCudaGraph&&) = delete;
-    ScopedCudaGraph& operator=(ScopedCudaGraph&&) = delete;
-};
-
-struct ScopedCudaGraphExec {
-    cudaGraphExec_t exec = nullptr;
-
-    ScopedCudaGraphExec() = default;
-    ~ScopedCudaGraphExec() {
-        if (exec != nullptr) {
-            (void)cudaGraphExecDestroy(exec);
-        }
-    }
-
-    ScopedCudaGraphExec(const ScopedCudaGraphExec&) = delete;
-    ScopedCudaGraphExec& operator=(const ScopedCudaGraphExec&) = delete;
-    ScopedCudaGraphExec(ScopedCudaGraphExec&&) = delete;
-    ScopedCudaGraphExec& operator=(ScopedCudaGraphExec&&) = delete;
-};
-
-__device__ __forceinline__ float hash_unit_f32(uint64_t idx, uint32_t seed) noexcept {
-    uint32_t x = static_cast<uint32_t>(idx) ^ (seed * 0x9E3779B9U);
-    x ^= x >> 16U;
-    x *= 0x7FEB352DU;
-    x ^= x >> 15U;
-    x *= 0x846CA68BU;
-    x ^= x >> 16U;
-    return static_cast<float>(x & 0x00FFFFFFU) / static_cast<float>(0x01000000U);
-}
-
-__global__ void fill_bf16_pattern_kernel(__nv_bfloat16* dst, size_t count, float low, float span,
-                                         uint32_t seed) {
-    const size_t tid = (static_cast<size_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t i = tid; i < count; i += stride) {
-        dst[i] = __float2bfloat16(low + (hash_unit_f32(i, seed) * span));
-    }
-}
-
-__global__ void fill_f32_pattern_kernel(float* dst, size_t count, float low, float span,
-                                        uint32_t seed) {
-    const size_t tid = (static_cast<size_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
-    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    for (size_t i = tid; i < count; i += stride) {
-        dst[i] = low + (hash_unit_f32(i, seed) * span);
-    }
-}
-
-void fill_bf16_device(__nv_bfloat16* dst, size_t count, float low, float span, uint32_t seed,
-                      cudaStream_t stream) {
-    if (count == 0U) {
-        return;
-    }
-    constexpr int kThreads = 256;
-    const auto blocks =
-        static_cast<unsigned int>(std::min<size_t>(65535U, (count + kThreads - 1U) / kThreads));
-    fill_bf16_pattern_kernel<<<blocks, kThreads, 0, stream>>>(dst, count, low, span, seed);
-    cuda_check(cudaGetLastError(), "fill_bf16_pattern_kernel");
-}
-
-void fill_f32_device(float* dst, size_t count, float low, float span, uint32_t seed,
-                     cudaStream_t stream) {
-    if (count == 0U) {
-        return;
-    }
-    constexpr int kThreads = 256;
-    const auto blocks =
-        static_cast<unsigned int>(std::min<size_t>(65535U, (count + kThreads - 1U) / kThreads));
-    fill_f32_pattern_kernel<<<blocks, kThreads, 0, stream>>>(dst, count, low, span, seed);
-    cuda_check(cudaGetLastError(), "fill_f32_pattern_kernel");
-}
 
 struct Int4DeviceWeight {
     ScopedDeviceMem codes;
@@ -207,12 +72,7 @@ struct Int4BenchEnv {
     const ProberRoofline& roofline;
     const kernels::Int4GemmCalibration& cal;
     const StringMap<double>& ref_p50;
-    L2Flush& l2_flush;
-    cudaStream_t stream = nullptr;
-    cudaEvent_t start_event = nullptr;
-    cudaEvent_t stop_event = nullptr;
-    int warmup = 10;
-    int iters = 50;
+    L1TimingEnv timing;
 };
 
 const WarpTensorDesc* find_representative_int4_tensor(const WarpTensorIndex& index,
@@ -303,99 +163,8 @@ BenchCase make_bench_case(std::string id, std::string metric, std::string unit,
                           const CaseTelemetry& telemetry,
                           std::optional<double> mbu_pct = std::nullopt,
                           std::optional<double> mfu_pct = std::nullopt) {
-    BenchCase bench_case;
-    bench_case.id = std::move(id);
-    bench_case.level = "L1";
-    bench_case.suite = "gemm_int4";
-    bench_case.metric = std::move(metric);
-    bench_case.unit = std::move(unit);
-    bench_case.direction = std::move(direction);
-    bench_case.stats = stats;
-    bench_case.vram_peak_mib = telemetry.vram_peak_mib;
-    bench_case.pinned_ram_peak_mib = 0.0;
-    bench_case.rss_peak_mib = telemetry.rss_peak_mib;
-    bench_case.mbu_pct = mbu_pct;
-    bench_case.mfu_pct = mfu_pct;
-    bench_case.telemetry = telemetry.telemetry;
-    return bench_case;
-}
-
-BenchCase make_ref_speedup_case(std::string id, std::string metric, double ref_p50_ms,
-                                const std::vector<double>& sample_ms,
-                                const CaseTelemetry& telemetry) {
-    std::vector<double> ratios;
-    ratios.reserve(sample_ms.size());
-    for (double ms : sample_ms) {
-        if (ms <= 0.0) {
-            throw std::runtime_error("non-positive sample latency while computing speedup for " +
-                                     id);
-        }
-        ratios.push_back(ref_p50_ms / ms);
-    }
-    return make_bench_case(std::move(id), std::move(metric), "x", "higher_is_better",
-                           compute_stats(ratios), telemetry);
-}
-
-BenchCase make_paired_speedup_case(std::string id, std::string metric,
-                                   const std::vector<double>& baseline_ms,
-                                   const std::vector<double>& candidate_ms,
-                                   const CaseTelemetry& telemetry) {
-    std::vector<double> ratios;
-    ratios.reserve(baseline_ms.size());
-    for (size_t i = 0U; i < baseline_ms.size(); ++i) {
-        if (candidate_ms[i] <= 0.0) {
-            throw std::runtime_error("non-positive candidate latency for " + id);
-        }
-        ratios.push_back(baseline_ms[i] / candidate_ms[i]);
-    }
-    return make_bench_case(std::move(id), std::move(metric), "x", "higher_is_better",
-                           compute_stats(ratios), telemetry);
-}
-
-template <typename Fn>
-double time_single_launch_ms(const Int4BenchEnv& env, bool flush_l2, Fn&& fn) {
-    if (flush_l2) {
-        cuda_check(env.l2_flush.flush(env.stream), "L2Flush::flush");
-    }
-    cuda_check(cudaEventRecord(env.start_event, env.stream), "cudaEventRecord(start)");
-    fn();
-    cuda_check(cudaEventRecord(env.stop_event, env.stream), "cudaEventRecord(stop)");
-    cuda_check(cudaEventSynchronize(env.stop_event), "cudaEventSynchronize");
-    float elapsed_ms = 0.0F;
-    cuda_check(cudaEventElapsedTime(&elapsed_ms, env.start_event, env.stop_event),
-               "cudaEventElapsedTime");
-    return static_cast<double>(elapsed_ms);
-}
-
-template <typename BaselineFn, typename CandidateFn>
-void measure_interleaved_ab(const Int4BenchEnv& env, bool flush_l2, BaselineFn&& baseline_fn,
-                            CandidateFn&& candidate_fn, std::vector<double>& baseline_samples,
-                            std::vector<double>& candidate_samples, CaseTelemetry& telemetry_out) {
-    BenchSampleWindow window(env.ctx);
-    for (int i = 0; i < env.warmup; ++i) {
-        baseline_fn();
-        candidate_fn();
-    }
-    cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(warmup)");
-
-    baseline_samples.clear();
-    candidate_samples.clear();
-    baseline_samples.reserve(static_cast<size_t>(env.iters));
-    candidate_samples.reserve(static_cast<size_t>(env.iters));
-
-    for (int i = 0; i < env.iters; ++i) {
-        if ((i % 2) == 0) {
-            baseline_samples.push_back(time_single_launch_ms(env, flush_l2, baseline_fn));
-            candidate_samples.push_back(time_single_launch_ms(env, flush_l2, candidate_fn));
-        } else {
-            candidate_samples.push_back(time_single_launch_ms(env, flush_l2, candidate_fn));
-            baseline_samples.push_back(time_single_launch_ms(env, flush_l2, baseline_fn));
-        }
-        if (i == 0 || (i + 1) == env.iters) {
-            window.sample_peak();
-        }
-    }
-    telemetry_out = window.finish();
+    return make_l1_bench_case(kSuiteName, std::move(id), std::move(metric), std::move(unit),
+                              std::move(direction), stats, telemetry, mbu_pct, mfu_pct);
 }
 
 void benchmark_int4_shape_sweep(const Int4BenchEnv& env, const WarpFile& file,
@@ -431,10 +200,11 @@ void benchmark_int4_shape_sweep(const Int4BenchEnv& env, const WarpFile& file,
         const ScopedDeviceMem scratch_buf(max_scratch);
 
         fill_bf16_device(static_cast<__nv_bfloat16*>(act_buf.ptr),
-                         static_cast<size_t>(max_m * shape.k), -0.5F, 1.0F, 1337U, env.stream);
-        cuda_check(cudaMemsetAsync(out_buf.ptr, 0, out_buf.bytes, env.stream),
+                         static_cast<size_t>(max_m * shape.k), -0.5F, 1.0F, 1337U,
+                         env.timing.stream);
+        cuda_check(cudaMemsetAsync(out_buf.ptr, 0, out_buf.bytes, env.timing.stream),
                    "cudaMemsetAsync(out_buf)");
-        cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(shape init)");
+        cuda_check(cudaStreamSynchronize(env.timing.stream), "cudaStreamSynchronize(shape init)");
 
         const uint64_t weight_total_bytes = weight.codes.bytes + weight.scales.bytes;
         for (const uint64_t m : m_values) {
@@ -454,26 +224,13 @@ void benchmark_int4_shape_sweep(const Int4BenchEnv& env, const WarpFile& file,
                                static_cast<const uint8_t*>(weight.codes.ptr),
                                static_cast<const uint16_t*>(weight.scales.ptr),
                                static_cast<__nv_bfloat16*>(out_buf.ptr), i_m, i_n, i_k, env.cal,
-                               scratch_buf.ptr, scratch_needed, env.stream),
+                               scratch_buf.ptr, scratch_needed, env.timing.stream),
                            "int4_sym_g32_gemm_bf16");
             };
 
-            BenchSampleWindow window(env.ctx);
-            for (int i = 0; i < env.warmup; ++i) {
-                launch_gemm();
-            }
-            cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(gemm warmup)");
-
-            std::vector<double> samples;
-            samples.reserve(static_cast<size_t>(env.iters));
-            for (int i = 0; i < env.iters; ++i) {
-                samples.push_back(time_single_launch_ms(env, need_l2_flush, launch_gemm));
-                if (i == 0 || (i + 1) == env.iters) {
-                    window.sample_peak();
-                }
-            }
-
-            const CaseTelemetry telemetry = window.finish();
+            CaseTelemetry telemetry;
+            const std::vector<double> samples =
+                measure_timed_case(env.timing, need_l2_flush, launch_gemm, telemetry);
             const BenchStats stats = compute_stats(samples);
             const GemmRefMetrics metrics = compute_int4_gemm_metrics(
                 shape.n, shape.k, m, w4a8_regime, stats.p50, env.roofline);
@@ -486,71 +243,20 @@ void benchmark_int4_shape_sweep(const Int4BenchEnv& env, const WarpFile& file,
 
             if (const auto bf16_it = env.ref_p50.find("gemm_ref_bf16" + shape_suffix);
                 bf16_it != env.ref_p50.end()) {
-                cases_out.push_back(make_ref_speedup_case("gemm_int4_vs_bf16" + shape_suffix,
-                                                          "speedup_vs_cublaslt_bf16",
-                                                          bf16_it->second, samples, telemetry));
+                cases_out.push_back(make_ref_speedup_case(
+                    kSuiteName, "gemm_int4_vs_bf16" + shape_suffix, "speedup_vs_cublaslt_bf16",
+                    bf16_it->second, samples, telemetry));
             }
             if (m == 512ULL || m == 4096ULL) {
                 if (const auto fp8_it = env.ref_p50.find("gemm_ref_fp8" + shape_suffix);
                     fp8_it != env.ref_p50.end()) {
-                    cases_out.push_back(make_ref_speedup_case("gemm_int4_vs_fp8" + shape_suffix,
-                                                              "speedup_vs_cublaslt_fp8",
-                                                              fp8_it->second, samples, telemetry));
+                    cases_out.push_back(make_ref_speedup_case(
+                        kSuiteName, "gemm_int4_vs_fp8" + shape_suffix, "speedup_vs_cublaslt_fp8",
+                        fp8_it->second, samples, telemetry));
                 }
             }
         }
     }
-}
-
-std::optional<double> compute_bw_mbu_pct(uint64_t bytes, double p50_ms,
-                                         const ProberRoofline& roofline) noexcept {
-    if (p50_ms <= 0.0 || roofline.gddr7_bw_gbs <= 0.0) {
-        return std::nullopt;
-    }
-    return ((static_cast<double>(bytes) / (p50_ms * 1e6)) / roofline.gddr7_bw_gbs) * 100.0;
-}
-
-struct ScopedStreamCapture {
-    cudaStream_t stream = nullptr;
-    bool active = false;
-
-    explicit ScopedStreamCapture(cudaStream_t s) : stream(s) {
-        cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
-                   "cudaStreamBeginCapture");
-        active = true;
-    }
-    ~ScopedStreamCapture() {
-        if (active) {
-            cudaGraph_t abandoned = nullptr;
-            if (cudaStreamEndCapture(stream, &abandoned) == cudaSuccess && abandoned != nullptr) {
-                (void)cudaGraphDestroy(abandoned);
-            }
-        }
-    }
-    ScopedStreamCapture(const ScopedStreamCapture&) = delete;
-    ScopedStreamCapture& operator=(const ScopedStreamCapture&) = delete;
-    ScopedStreamCapture(ScopedStreamCapture&&) = delete;
-    ScopedStreamCapture& operator=(ScopedStreamCapture&&) = delete;
-
-    void end(cudaGraph_t* graph_out) {
-        active = false;
-        cuda_check(cudaStreamEndCapture(stream, graph_out), "cudaStreamEndCapture");
-    }
-};
-
-template <typename RecordFn>
-void capture_decode_graph(cudaStream_t stream, bool enable_pdl, RecordFn&& record_fn,
-                          ScopedCudaGraphExec& exec_out) {
-    ScopedCudaGraph graph;
-    ScopedStreamCapture capture(stream);
-    if (enable_pdl) {
-        const PdlScope pdl_scope;
-        record_fn();
-    } else {
-        record_fn();
-    }
-    capture.end(&graph.graph);
-    cuda_check(cudaGraphInstantiate(&exec_out.exec, graph.graph, 0ULL), "cudaGraphInstantiate");
 }
 
 void measure_pdl_gemma4_swa_chain(const Int4BenchEnv& env, const WarpFile& file,
@@ -609,11 +315,11 @@ void measure_pdl_gemma4_swa_chain(const Int4BenchEnv& env, const WarpFile& file,
         "cudaMemcpy(layer_scalar)");
 
     fill_f32_device(static_cast<float*>(residual.ptr), static_cast<size_t>(kE), -1.0F, 2.0F, 101U,
-                    env.stream);
+                    env.timing.stream);
     fill_bf16_device(static_cast<__nv_bfloat16*>(norm_w.ptr), static_cast<size_t>(kE), 0.75F, 0.5F,
-                     102U, env.stream);
+                     102U, env.timing.stream);
     fill_bf16_device(static_cast<__nv_bfloat16*>(qk_norm_w.ptr), static_cast<size_t>(kHeadDim),
-                     0.75F, 0.5F, 103U, env.stream);
+                     0.75F, 0.5F, 103U, env.timing.stream);
 
     const size_t scratch_bytes =
         std::max({kernels::w4a16_decode_scratch_bytes(1LL, kQkvN, kE, sm_count),
@@ -621,7 +327,7 @@ void measure_pdl_gemma4_swa_chain(const Int4BenchEnv& env, const WarpFile& file,
                   kernels::w4a16_decode_scratch_bytes(1LL, kGateUpN, kE, sm_count),
                   kernels::w4a16_decode_scratch_bytes(1LL, kE, kFfnN, sm_count)});
     const ScopedDeviceMem scratch(scratch_bytes);
-    cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(pdl init)");
+    cuda_check(cudaStreamSynchronize(env.timing.stream), "cudaStreamSynchronize(pdl init)");
 
     const kernels::RopeTab rope_tab{
         .lo = static_cast<const float*>(rope_lo.ptr),
@@ -646,75 +352,77 @@ void measure_pdl_gemma4_swa_chain(const Int4BenchEnv& env, const WarpFile& file,
 
         warp_check(kernels::rmsnorm_f32_to_bf16(res_f32, norm_w.ptr, kernels::WarpElemDType::BF16,
                                                 act_bf16, 1LL, static_cast<int>(kE), kRmsNormEps,
-                                                env.stream),
+                                                env.timing.stream),
                    "pdl rmsnorm_f32_to_bf16(pre_attn)");
         warp_check(kernels::w4a16_decode_gemm_bf16(
                        act_bf16, static_cast<const uint8_t*>(w_qkv.codes.ptr),
                        static_cast<const uint16_t*>(w_qkv.scales.ptr), qkv_bf16, 1LL, kQkvN, kE,
-                       sm_count, scratch.ptr, scratch.bytes, env.stream),
+                       sm_count, scratch.ptr, scratch.bytes, env.timing.stream),
                    "pdl w4a16(qkv)");
         warp_check(kernels::rmsnorm_bf16_to_bf16(qkv_bf16, qk_norm_w.ptr,
                                                  kernels::WarpElemDType::BF16, true, q_bf16, 16LL,
-                                                 kHeadDim, kRmsNormEps, env.stream),
+                                                 kHeadDim, kRmsNormEps, env.timing.stream),
                    "pdl rmsnorm(q)");
         warp_check(kernels::rmsnorm_bf16_to_bf16(qkv_bf16 + 4096, qk_norm_w.ptr,
                                                  kernels::WarpElemDType::BF16, true, k_bf16, 8LL,
-                                                 kHeadDim, kRmsNormEps, env.stream),
+                                                 kHeadDim, kRmsNormEps, env.timing.stream),
                    "pdl rmsnorm(k)");
         warp_check(kernels::rmsnorm_bf16_to_bf16(qkv_bf16 + 6144, nullptr,
                                                  kernels::WarpElemDType::BF16, false, v_bf16, 8LL,
-                                                 kHeadDim, kRmsNormEps, env.stream),
+                                                 kHeadDim, kRmsNormEps, env.timing.stream),
                    "pdl rmsnorm(v)");
-        warp_check(
-            kernels::rope_apply_bf16(q_bf16, pos_i32, rope_tab, 1LL, 16, kHeadDim, env.stream),
-            "pdl rope(q)");
-        warp_check(
-            kernels::rope_apply_bf16(k_bf16, pos_i32, rope_tab, 1LL, 8, kHeadDim, env.stream),
-            "pdl rope(k)");
+        warp_check(kernels::rope_apply_bf16(q_bf16, pos_i32, rope_tab, 1LL, 16, kHeadDim,
+                                            env.timing.stream),
+                   "pdl rope(q)");
+        warp_check(kernels::rope_apply_bf16(k_bf16, pos_i32, rope_tab, 1LL, 8, kHeadDim,
+                                            env.timing.stream),
+                   "pdl rope(k)");
         warp_check(kernels::w4a16_decode_gemm_bf16(
                        q_bf16, static_cast<const uint8_t*>(w_o.codes.ptr),
                        static_cast<const uint16_t*>(w_o.scales.ptr), o_bf16, 1LL, kE, kOIn,
-                       sm_count, scratch.ptr, scratch.bytes, env.stream),
+                       sm_count, scratch.ptr, scratch.bytes, env.timing.stream),
                    "pdl w4a16(o)");
-        warp_check(kernels::residual_add_rmsnorm(res_f32, o_bf16, norm_w.ptr,
-                                                 kernels::WarpElemDType::BF16, 1LL,
-                                                 static_cast<int>(kE), kRmsNormEps, env.stream),
+        warp_check(kernels::residual_add_rmsnorm(
+                       res_f32, o_bf16, norm_w.ptr, kernels::WarpElemDType::BF16, 1LL,
+                       static_cast<int>(kE), kRmsNormEps, env.timing.stream),
                    "pdl residual_add_rmsnorm");
         warp_check(kernels::rmsnorm_f32_to_bf16(res_f32, norm_w.ptr, kernels::WarpElemDType::BF16,
                                                 act_bf16, 1LL, static_cast<int>(kE), kRmsNormEps,
-                                                env.stream),
+                                                env.timing.stream),
                    "pdl rmsnorm_f32_to_bf16(pre_ffn)");
         warp_check(kernels::w4a16_decode_gemm_bf16(
                        act_bf16, static_cast<const uint8_t*>(w_gate_up.codes.ptr),
                        static_cast<const uint16_t*>(w_gate_up.scales.ptr), gu_bf16, 1LL, kGateUpN,
-                       kE, sm_count, scratch.ptr, scratch.bytes, env.stream),
+                       kE, sm_count, scratch.ptr, scratch.bytes, env.timing.stream),
                    "pdl w4a16(gate_up)");
-        warp_check(kernels::geglu_bf16(gu_bf16, ffn_bf16, 1LL, kFfnN, env.stream), "pdl geglu");
+        warp_check(kernels::geglu_bf16(gu_bf16, ffn_bf16, 1LL, kFfnN, env.timing.stream),
+                   "pdl geglu");
         warp_check(kernels::w4a16_decode_gemm_bf16(
                        ffn_bf16, static_cast<const uint8_t*>(w_down.codes.ptr),
                        static_cast<const uint16_t*>(w_down.scales.ptr), down_bf16, 1LL, kE, kFfnN,
-                       sm_count, scratch.ptr, scratch.bytes, env.stream),
+                       sm_count, scratch.ptr, scratch.bytes, env.timing.stream),
                    "pdl w4a16(down)");
         warp_check(kernels::residual_add_rmsnorm_scale_next_norm(
                        res_f32, down_bf16, norm_w.ptr, kernels::WarpElemDType::BF16,
                        layer_scalar.ptr, kernels::WarpElemDType::BF16, norm_w.ptr,
                        kernels::WarpElemDType::BF16, act_bf16, 1LL, static_cast<int>(kE),
-                       kRmsNormEps, env.stream),
+                       kRmsNormEps, env.timing.stream),
                    "pdl residual_add_rmsnorm_scale_next_norm");
     };
 
     ScopedCudaGraphExec plain_exec;
     ScopedCudaGraphExec pdl_exec;
-    capture_decode_graph(env.stream, false, record_chain, plain_exec);
-    capture_decode_graph(env.stream, true, record_chain, pdl_exec);
+    capture_pdl_graph(env.timing.stream, false, record_chain, plain_exec);
+    capture_pdl_graph(env.timing.stream, true, record_chain, pdl_exec);
 
     auto run_plain = [&]() {
-        cuda_check(cudaGraphLaunch(plain_exec.exec, env.stream), "cudaGraphLaunch(plain)");
+        cuda_check(cudaGraphLaunch(plain_exec.exec, env.timing.stream), "cudaGraphLaunch(plain)");
     };
     auto run_pdl = [&]() {
-        cuda_check(cudaGraphLaunch(pdl_exec.exec, env.stream), "cudaGraphLaunch(pdl)");
+        cuda_check(cudaGraphLaunch(pdl_exec.exec, env.timing.stream), "cudaGraphLaunch(pdl)");
     };
-    measure_interleaved_ab(env, true, run_plain, run_pdl, plain_samples, pdl_samples, telemetry);
+    measure_interleaved_ab(env.timing, true, run_plain, run_pdl, plain_samples, pdl_samples,
+                           telemetry);
 }
 
 void measure_pdl_generic_chain(const Int4BenchEnv& env, const WarpFile& file,
@@ -731,43 +439,46 @@ void measure_pdl_generic_chain(const Int4BenchEnv& env, const WarpFile& file,
     const ScopedDeviceMem out_normed(static_cast<size_t>(n) * sizeof(__nv_bfloat16));
     const ScopedDeviceMem scratch(kernels::w4a16_decode_scratch_bytes(1LL, n, k, sm_count));
     fill_f32_device(static_cast<float*>(residual.ptr), static_cast<size_t>(k), -1.0F, 2.0F, 201U,
-                    env.stream);
+                    env.timing.stream);
     fill_bf16_device(static_cast<__nv_bfloat16*>(norm_w.ptr), static_cast<size_t>(k), 0.75F, 0.5F,
-                     202U, env.stream);
-    cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(pdl fallback init)");
+                     202U, env.timing.stream);
+    cuda_check(cudaStreamSynchronize(env.timing.stream),
+               "cudaStreamSynchronize(pdl fallback init)");
 
     auto record_chain = [&]() {
-        warp_check(kernels::rmsnorm_f32_to_bf16(static_cast<const float*>(residual.ptr), norm_w.ptr,
-                                                kernels::WarpElemDType::BF16,
-                                                static_cast<__nv_bfloat16*>(act_buf.ptr), 1LL,
-                                                static_cast<int>(k), kRmsNormEps, env.stream),
+        warp_check(kernels::rmsnorm_f32_to_bf16(
+                       static_cast<const float*>(residual.ptr), norm_w.ptr,
+                       kernels::WarpElemDType::BF16, static_cast<__nv_bfloat16*>(act_buf.ptr), 1LL,
+                       static_cast<int>(k), kRmsNormEps, env.timing.stream),
                    "pdl fallback rmsnorm");
         warp_check(kernels::w4a16_decode_gemm_bf16(static_cast<const __nv_bfloat16*>(act_buf.ptr),
                                                    static_cast<const uint8_t*>(weight.codes.ptr),
                                                    static_cast<const uint16_t*>(weight.scales.ptr),
                                                    static_cast<__nv_bfloat16*>(out_buf.ptr), 1LL, n,
                                                    k, sm_count, scratch.ptr, scratch.bytes,
-                                                   env.stream),
+                                                   env.timing.stream),
                    "pdl fallback w4a16");
         warp_check(kernels::rmsnorm_bf16_to_bf16(static_cast<const __nv_bfloat16*>(out_buf.ptr),
                                                  nullptr, kernels::WarpElemDType::BF16, false,
                                                  static_cast<__nv_bfloat16*>(out_normed.ptr), 1LL,
-                                                 static_cast<int>(n), kRmsNormEps, env.stream),
+                                                 static_cast<int>(n), kRmsNormEps,
+                                                 env.timing.stream),
                    "pdl fallback post_norm");
     };
 
     ScopedCudaGraphExec plain_exec;
     ScopedCudaGraphExec pdl_exec;
-    capture_decode_graph(env.stream, false, record_chain, plain_exec);
-    capture_decode_graph(env.stream, true, record_chain, pdl_exec);
+    capture_pdl_graph(env.timing.stream, false, record_chain, plain_exec);
+    capture_pdl_graph(env.timing.stream, true, record_chain, pdl_exec);
 
     auto run_plain = [&]() {
-        cuda_check(cudaGraphLaunch(plain_exec.exec, env.stream), "cudaGraphLaunch(plain)");
+        cuda_check(cudaGraphLaunch(plain_exec.exec, env.timing.stream), "cudaGraphLaunch(plain)");
     };
     auto run_pdl = [&]() {
-        cuda_check(cudaGraphLaunch(pdl_exec.exec, env.stream), "cudaGraphLaunch(pdl)");
+        cuda_check(cudaGraphLaunch(pdl_exec.exec, env.timing.stream), "cudaGraphLaunch(pdl)");
     };
-    measure_interleaved_ab(env, true, run_plain, run_pdl, plain_samples, pdl_samples, telemetry);
+    measure_interleaved_ab(env.timing, true, run_plain, run_pdl, plain_samples, pdl_samples,
+                           telemetry);
 }
 
 void benchmark_pdl_decode_chain(const Int4BenchEnv& env, const WarpFile& file,
@@ -806,7 +517,7 @@ void benchmark_pdl_decode_chain(const Int4BenchEnv& env, const WarpFile& file,
     cases_out.push_back(make_bench_case("gemm_int4_pdl_decode_enabled_m1", "pdl_chain_latency",
                                         "ms", "lower_is_better", compute_stats(pdl_samples),
                                         telemetry));
-    cases_out.push_back(make_paired_speedup_case("gemm_int4_pdl_decode_speedup_m1",
+    cases_out.push_back(make_paired_speedup_case(kSuiteName, "gemm_int4_pdl_decode_speedup_m1",
                                                  "pdl_decode_speedup", plain_samples, pdl_samples,
                                                  telemetry));
 }
@@ -828,35 +539,37 @@ void benchmark_gate_d_epilogues(const Int4BenchEnv& env, std::vector<BenchCase>&
 
         fill_bf16_device(static_cast<__nv_bfloat16*>(gate_up.ptr),
                          static_cast<size_t>(kMaxM) * static_cast<size_t>(2LL * kGateDGegluN),
-                         -1.0F, 2.0F, 301U, env.stream);
-        cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(gate d geglu init)");
+                         -1.0F, 2.0F, 301U, env.timing.stream);
+        cuda_check(cudaStreamSynchronize(env.timing.stream),
+                   "cudaStreamSynchronize(gate d geglu init)");
 
         for (const uint64_t m : kGateDMValues) {
             const auto rows = static_cast<int64_t>(m);
             auto run_unfused = [&]() {
                 warp_check(kernels::geglu_bf16(static_cast<const __nv_bfloat16*>(gate_up.ptr),
                                                static_cast<__nv_bfloat16*>(intermediate.ptr), rows,
-                                               kGateDGegluN, env.stream),
+                                               kGateDGegluN, env.timing.stream),
                            "geglu_bf16");
                 warp_check(
                     kernels::act_q8_g32_bf16(static_cast<const __nv_bfloat16*>(intermediate.ptr),
                                              static_cast<int8_t*>(codes_out.ptr),
                                              static_cast<float*>(scales_out.ptr), nullptr, rows,
-                                             kGateDGegluN, env.stream),
+                                             kGateDGegluN, env.timing.stream),
                     "act_q8_g32_bf16(geglu)");
             };
             auto run_fused = [&]() {
-                warp_check(kernels::geglu_q8_g32_bf16(
-                               static_cast<const __nv_bfloat16*>(gate_up.ptr),
-                               static_cast<int8_t*>(codes_out.ptr),
-                               static_cast<float*>(scales_out.ptr), rows, kGateDGegluN, env.stream),
-                           "geglu_q8_g32_bf16");
+                warp_check(
+                    kernels::geglu_q8_g32_bf16(static_cast<const __nv_bfloat16*>(gate_up.ptr),
+                                               static_cast<int8_t*>(codes_out.ptr),
+                                               static_cast<float*>(scales_out.ptr), rows,
+                                               kGateDGegluN, env.timing.stream),
+                    "geglu_q8_g32_bf16");
             };
 
             std::vector<double> unfused_ms;
             std::vector<double> fused_ms;
             CaseTelemetry telemetry;
-            measure_interleaved_ab(env, true, run_unfused, run_fused, unfused_ms, fused_ms,
+            measure_interleaved_ab(env.timing, true, run_unfused, run_fused, unfused_ms, fused_ms,
                                    telemetry);
 
             const BenchStats fused_stats = compute_stats(fused_ms);
@@ -872,9 +585,9 @@ void benchmark_gate_d_epilogues(const Int4BenchEnv& env, std::vector<BenchCase>&
             cases_out.push_back(make_bench_case("gemm_int4_geglu_q8_fused" + suffix,
                                                 "epilogue_latency", "ms", "lower_is_better",
                                                 fused_stats, telemetry, mbu_pct));
-            cases_out.push_back(make_paired_speedup_case("gemm_int4_geglu_q8_speedup" + suffix,
-                                                         "fusion_speedup", unfused_ms, fused_ms,
-                                                         telemetry));
+            cases_out.push_back(
+                make_paired_speedup_case(kSuiteName, "gemm_int4_geglu_q8_speedup" + suffix,
+                                         "fusion_speedup", unfused_ms, fused_ms, telemetry));
         }
     }
 
@@ -894,10 +607,11 @@ void benchmark_gate_d_epilogues(const Int4BenchEnv& env, std::vector<BenchCase>&
 
         fill_f32_device(static_cast<float*>(x_f32.ptr),
                         static_cast<size_t>(kMaxM) * static_cast<size_t>(kGateDRmsNormE), -1.0F,
-                        2.0F, 401U, env.stream);
+                        2.0F, 401U, env.timing.stream);
         fill_bf16_device(static_cast<__nv_bfloat16*>(norm_w.ptr),
-                         static_cast<size_t>(kGateDRmsNormE), 0.75F, 0.5F, 402U, env.stream);
-        cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(gate d rmsnorm init)");
+                         static_cast<size_t>(kGateDRmsNormE), 0.75F, 0.5F, 402U, env.timing.stream);
+        cuda_check(cudaStreamSynchronize(env.timing.stream),
+                   "cudaStreamSynchronize(gate d rmsnorm init)");
 
         for (const uint64_t m : kGateDMValues) {
             const auto rows = static_cast<int64_t>(m);
@@ -906,28 +620,28 @@ void benchmark_gate_d_epilogues(const Int4BenchEnv& env, std::vector<BenchCase>&
                                static_cast<const float*>(x_f32.ptr), norm_w.ptr,
                                kernels::WarpElemDType::BF16,
                                static_cast<__nv_bfloat16*>(intermediate.ptr), rows,
-                               static_cast<int>(kGateDRmsNormE), kRmsNormEps, env.stream),
+                               static_cast<int>(kGateDRmsNormE), kRmsNormEps, env.timing.stream),
                            "rmsnorm_f32_to_bf16");
                 warp_check(
                     kernels::act_q8_g32_bf16(static_cast<const __nv_bfloat16*>(intermediate.ptr),
                                              static_cast<int8_t*>(codes_out.ptr),
                                              static_cast<float*>(scales_out.ptr), nullptr, rows,
-                                             kGateDRmsNormE, env.stream),
+                                             kGateDRmsNormE, env.timing.stream),
                     "act_q8_g32_bf16(rmsnorm)");
             };
             auto run_fused = [&]() {
-                warp_check(kernels::rmsnorm_q8_g32_f32(static_cast<const float*>(x_f32.ptr),
-                                                       norm_w.ptr, kernels::WarpElemDType::BF16,
-                                                       static_cast<int8_t*>(codes_out.ptr),
-                                                       static_cast<float*>(scales_out.ptr), rows,
-                                                       kGateDRmsNormE, kRmsNormEps, env.stream),
+                warp_check(kernels::rmsnorm_q8_g32_f32(
+                               static_cast<const float*>(x_f32.ptr), norm_w.ptr,
+                               kernels::WarpElemDType::BF16, static_cast<int8_t*>(codes_out.ptr),
+                               static_cast<float*>(scales_out.ptr), rows, kGateDRmsNormE,
+                               kRmsNormEps, env.timing.stream),
                            "rmsnorm_q8_g32_f32");
             };
 
             std::vector<double> unfused_ms;
             std::vector<double> fused_ms;
             CaseTelemetry telemetry;
-            measure_interleaved_ab(env, true, run_unfused, run_fused, unfused_ms, fused_ms,
+            measure_interleaved_ab(env.timing, true, run_unfused, run_fused, unfused_ms, fused_ms,
                                    telemetry);
 
             const BenchStats fused_stats = compute_stats(fused_ms);
@@ -944,9 +658,9 @@ void benchmark_gate_d_epilogues(const Int4BenchEnv& env, std::vector<BenchCase>&
             cases_out.push_back(make_bench_case("gemm_int4_rmsnorm_q8_fused" + suffix,
                                                 "epilogue_latency", "ms", "lower_is_better",
                                                 fused_stats, telemetry, mbu_pct));
-            cases_out.push_back(make_paired_speedup_case("gemm_int4_rmsnorm_q8_speedup" + suffix,
-                                                         "fusion_speedup", unfused_ms, fused_ms,
-                                                         telemetry));
+            cases_out.push_back(
+                make_paired_speedup_case(kSuiteName, "gemm_int4_rmsnorm_q8_speedup" + suffix,
+                                         "fusion_speedup", unfused_ms, fused_ms, telemetry));
         }
     }
 }
@@ -1018,7 +732,7 @@ void benchmark_lm_head_mxfp8(const Int4BenchEnv& env, const WarpFile& file,
     const ScopedDeviceMem w_scales(
         kernels::mxfp8_scale_buffer_bytes(static_cast<int64_t>(n), static_cast<int64_t>(k)));
     populate_lm_head_mxfp8_weights(file, lm_desc, n, k, static_cast<uint8_t*>(w_mxfp8.ptr),
-                                   static_cast<uint8_t*>(w_scales.ptr), env.stream);
+                                   static_cast<uint8_t*>(w_scales.ptr), env.timing.stream);
 
     TierBudget budget{};
     budget.cublaslt_workspaces_bytes = env.ctx.probe_res.cublaslt_workspaces_bytes;
@@ -1045,7 +759,7 @@ void benchmark_lm_head_mxfp8(const Int4BenchEnv& env, const WarpFile& file,
     };
 
     CublasLtExecutor executor(lt);
-    warp_check(executor.prepare_one(pipeline, spec, env.stream),
+    warp_check(executor.prepare_one(pipeline, spec, env.timing.stream),
                "CublasLtExecutor::prepare_one(lm_head MXFP8)");
 
     const ScopedDeviceMem act_bf16(static_cast<size_t>(k * sizeof(__nv_bfloat16)));
@@ -1054,10 +768,10 @@ void benchmark_lm_head_mxfp8(const Int4BenchEnv& env, const WarpFile& file,
         kernels::mxfp8_scale_buffer_bytes(1LL, static_cast<int64_t>(k)));
     const ScopedDeviceMem logits_f32(static_cast<size_t>(n * sizeof(float)));
     fill_bf16_device(static_cast<__nv_bfloat16*>(act_bf16.ptr), static_cast<size_t>(k), -0.5F, 1.0F,
-                     601U, env.stream);
-    cuda_check(cudaMemsetAsync(logits_f32.ptr, 0, logits_f32.bytes, env.stream),
+                     601U, env.timing.stream);
+    cuda_check(cudaMemsetAsync(logits_f32.ptr, 0, logits_f32.bytes, env.timing.stream),
                "cudaMemsetAsync(logits_f32)");
-    cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(lm_head init)");
+    cuda_check(cudaStreamSynchronize(env.timing.stream), "cudaStreamSynchronize(lm_head init)");
 
     const CublasLtOperands operands{
         .m = 1ULL,
@@ -1075,28 +789,15 @@ void benchmark_lm_head_mxfp8(const Int4BenchEnv& env, const WarpFile& file,
         warp_check(kernels::act_mxfp8_g32_bf16(static_cast<const __nv_bfloat16*>(act_bf16.ptr),
                                                static_cast<uint8_t*>(act_mxfp8.ptr),
                                                static_cast<uint8_t*>(act_scales.ptr), 1LL,
-                                               static_cast<int64_t>(k), env.stream),
+                                               static_cast<int64_t>(k), env.timing.stream),
                    "act_mxfp8_g32_bf16(lm_head act)");
-        warp_check(executor.execute(pipeline, key, operands, env.stream),
+        warp_check(executor.execute(pipeline, key, operands, env.timing.stream),
                    "CublasLtExecutor::execute(lm_head MXFP8)");
     };
 
-    BenchSampleWindow window(env.ctx);
-    for (int i = 0; i < env.warmup; ++i) {
-        launch_lm_head();
-    }
-    cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(lm_head warmup)");
-
-    std::vector<double> samples;
-    samples.reserve(static_cast<size_t>(env.iters));
-    for (int i = 0; i < env.iters; ++i) {
-        samples.push_back(time_single_launch_ms(env, true, launch_lm_head));
-        if (i == 0 || (i + 1) == env.iters) {
-            window.sample_peak();
-        }
-    }
-
-    const CaseTelemetry telemetry = window.finish();
+    CaseTelemetry telemetry;
+    const std::vector<double> samples =
+        measure_timed_case(env.timing, true, launch_lm_head, telemetry);
     const BenchStats stats = compute_stats(samples);
     const uint64_t total_bytes = (n * k) + ((n + 1ULL) * (k / kCublasLtMxfp8GroupSize)) +
                                  (k * sizeof(__nv_bfloat16)) + (n * sizeof(float));
@@ -1113,7 +814,7 @@ void benchmark_lm_head_mxfp8(const Int4BenchEnv& env, const WarpFile& file,
     const std::string ref_key =
         "gemm_ref_bf16_n" + std::to_string(n) + "_k" + std::to_string(k) + "_m1";
     if (const auto bf16_it = env.ref_p50.find(ref_key); bf16_it != env.ref_p50.end()) {
-        cases_out.push_back(make_ref_speedup_case("gemm_int4_lm_head_mxfp8_vs_bf16_m1",
+        cases_out.push_back(make_ref_speedup_case(kSuiteName, "gemm_int4_lm_head_mxfp8_vs_bf16_m1",
                                                   "speedup_vs_cublaslt_bf16", bf16_it->second,
                                                   samples, telemetry));
     }
@@ -1122,63 +823,27 @@ void benchmark_lm_head_mxfp8(const Int4BenchEnv& env, const WarpFile& file,
 } // namespace
 
 BenchResult run_gemm_int4_bench(const GemmInt4BenchOptions& options) {
-    if (options.device_index < 0) {
-        throw std::invalid_argument("device_index must be >= 0");
-    }
-    if (options.warmup < kMinWarmupIters) {
-        throw std::invalid_argument("warmup must be >= 1");
-    }
-    if (options.iters < kMinL1Iters) {
-        throw std::invalid_argument("L1 benchmarks require iters >= 30");
-    }
-    if (options.file_path.empty()) {
-        throw std::invalid_argument("file_path must not be empty");
-    }
-
     const std::span<const uint64_t> m_values = options.m_values.empty()
                                                    ? std::span<const uint64_t>(kDefaultMValues)
                                                    : std::span<const uint64_t>(options.m_values);
-    const auto max_m = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
-    for (uint64_t m : m_values) {
-        if (m == 0ULL || m > max_m) {
-            throw std::invalid_argument("m_values entries must be in [1, INT32_MAX]");
-        }
-    }
+    validate_l1_gemm_options(options.device_index, options.warmup, options.iters, options.file_path,
+                             m_values);
 
     StringMap<double> ref_p50;
     if (!options.reference_path.empty()) {
         ref_p50 = load_gemm_ref_p50_map(options.reference_path);
     }
 
-    auto opened = WarpFile::open(std::filesystem::path(options.file_path));
-    if (!opened.ok()) {
-        throw std::runtime_error("failed to open .warp file '" + options.file_path +
-                                 "': " + opened.error);
-    }
-    const WarpFile& file = *opened.value;
-
-    std::optional<std::string> model_id;
-    if (file.find_section("meta") != nullptr) {
-        auto meta_text = file.read_section_text("meta");
-        if (meta_text.ok()) {
-            model_id = extract_meta_model_id(*meta_text.value);
-        }
-    }
-
-    auto index_res = file.load_tensor_index();
-    if (!index_res.ok()) {
-        throw std::runtime_error("failed to load tensors.index: " + index_res.error);
-    }
-    const WarpTensorIndex& index = *index_res.value;
-    const std::vector<GemmShape> shapes = extract_int4_gemm_shapes(index);
+    const OpenedBenchWarp opened = open_bench_warp(options.file_path);
+    const std::vector<GemmShape> shapes = extract_int4_gemm_shapes(opened.index);
     if (shapes.empty()) {
         throw std::runtime_error("no 2D dense INT4_SYM_G32 tensors found in .warp index");
     }
 
     const GpuBenchContext ctx(options.device_index);
     BenchResult result = ctx.make_result();
-    result.model_id = std::move(model_id);
-    result.model_sha256 = file.header_sha256_hex();
+    result.model_id = opened.model_id;
+    result.model_sha256 = opened.file.header_sha256_hex();
 
     const ProberRoofline roofline = result.prober_roofline.value_or(ProberRoofline{});
     const kernels::Int4GemmCalibration cal =
@@ -1193,18 +858,22 @@ BenchResult run_gemm_int4_bench(const GemmInt4BenchOptions& options) {
         .roofline = roofline,
         .cal = cal,
         .ref_p50 = ref_p50,
-        .l2_flush = l2_flush,
-        .stream = stream.stream,
-        .start_event = start_event.event,
-        .stop_event = stop_event.event,
-        .warmup = options.warmup,
-        .iters = options.iters,
+        .timing =
+            L1TimingEnv{
+                .ctx = ctx,
+                .l2_flush = l2_flush,
+                .stream = stream.stream,
+                .start_event = start_event.event,
+                .stop_event = stop_event.event,
+                .warmup = options.warmup,
+                .iters = options.iters,
+            },
     };
 
-    benchmark_int4_shape_sweep(env, file, index, shapes, m_values, result.cases);
-    benchmark_pdl_decode_chain(env, file, index, shapes, result.cases);
+    benchmark_int4_shape_sweep(env, opened.file, opened.index, shapes, m_values, result.cases);
+    benchmark_pdl_decode_chain(env, opened.file, opened.index, shapes, result.cases);
     benchmark_gate_d_epilogues(env, result.cases);
-    benchmark_lm_head_mxfp8(env, file, index, result.cases);
+    benchmark_lm_head_mxfp8(env, opened.file, opened.index, result.cases);
 
     if (result.cases.empty()) {
         throw std::runtime_error("gemm_int4 produced zero valid benchmark cases");

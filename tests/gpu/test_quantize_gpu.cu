@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -239,6 +240,127 @@ void dequant_mxfp8_row_f64(const Mxfp8OracleResult& q, int64_t row, int64_t k_di
             dst[dst_base + j] = decode_e4m3_f64(q.codes[src_base + j]) * scale;
         }
     }
+}
+
+uint8_t encode_e2m1_rn_satfinite_f64(double v) noexcept {
+    constexpr std::array<double, 8U> kMag = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    const uint8_t sign = std::signbit(v) ? 0x08U : 0x00U;
+    const double a = std::fabs(v);
+    if (a >= 6.0) {
+        return static_cast<uint8_t>(sign | 0x07U);
+    }
+    const size_t hi =
+        static_cast<size_t>(std::upper_bound(kMag.begin(), kMag.end(), a) - kMag.begin());
+    const size_t lo = (hi > 0U) ? (hi - 1U) : 0U;
+    const double d_lo = a - kMag[lo];
+    const double d_hi = kMag[hi] - a;
+    const size_t best = (d_hi < d_lo) ? hi : ((d_hi == d_lo && (lo & 1U) != 0U) ? hi : lo);
+    return static_cast<uint8_t>(sign | static_cast<uint8_t>(best));
+}
+
+size_t nvfp4_scale_index_ref(uint64_t row, uint64_t kg, uint64_t k_dim) noexcept {
+    const uint64_t k_groups = k_dim / static_cast<uint64_t>(kNvfp4GroupSize);
+    const uint64_t k_tiles = (k_groups + kNvfp4ScaleTileCols - 1ULL) / kNvfp4ScaleTileCols;
+    const uint64_t tile_idx = ((row / kNvfp4ScaleTileRows) * k_tiles) + (kg / kNvfp4ScaleTileCols);
+    const uint64_t in_tile_row = row % kNvfp4ScaleTileRows;
+    const uint64_t in_tile_off =
+        ((in_tile_row % 32ULL) * 16ULL) + ((in_tile_row / 32ULL) * 4ULL) + (kg % 4ULL);
+    return static_cast<size_t>((tile_idx * 512ULL) + in_tile_off);
+}
+
+struct Fp8OracleResult {
+    std::vector<uint8_t> codes;
+    float scale = 1.0F;
+};
+
+Fp8OracleResult cpu_fp8_oracle(const std::vector<__nv_bfloat16>& x, float fixed_scale) {
+    Fp8OracleResult out;
+    out.codes.resize(x.size(), 0U);
+    if (fixed_scale > 0.0F) {
+        out.scale = fixed_scale;
+    } else {
+        float amax = 0.0F;
+        for (const __nv_bfloat16 v : x) {
+            amax = std::max(amax, std::fabs(__bfloat162float(v)));
+        }
+        out.scale = (amax == 0.0F) ? 1.0F : (amax / 448.0F);
+    }
+    for (size_t i = 0U; i < x.size(); ++i) {
+        const float q = __bfloat162float(x[i]) / out.scale;
+        out.codes[i] = encode_e4m3_rn_satfinite_f64(static_cast<double>(q));
+    }
+    return out;
+}
+
+struct Nvfp4OracleResult {
+    std::vector<uint8_t> codes;
+    std::vector<uint8_t> scales_swizzled;
+    float global_scale = 1.0F;
+    float alpha = 1.0F;
+};
+
+Nvfp4OracleResult cpu_nvfp4_g16_oracle(const std::vector<__nv_bfloat16>& x, int64_t rows,
+                                       int64_t k_dim, float weight_global_scale,
+                                       float fixed_global_scale) {
+    const uint64_t u_rows = static_cast<uint64_t>(rows);
+    const uint64_t u_k = static_cast<uint64_t>(k_dim);
+    const uint64_t k_groups = u_k / static_cast<uint64_t>(kNvfp4GroupSize);
+
+    Nvfp4OracleResult out;
+    out.codes.assign(nvfp4_codes_buffer_bytes(rows, k_dim), 0U);
+    out.scales_swizzled.assign(nvfp4_scale_buffer_bytes(rows, k_dim), kNvfp4ScalePad);
+
+    if (fixed_global_scale > 0.0F) {
+        out.global_scale = fixed_global_scale;
+    } else {
+        float amax = 0.0F;
+        for (const __nv_bfloat16 v : x) {
+            amax = std::max(amax, std::fabs(__bfloat162float(v)));
+        }
+        out.global_scale = (amax == 0.0F) ? 1.0F : (amax / (448.0F * 6.0F));
+    }
+    out.alpha = weight_global_scale * out.global_scale;
+
+    for (uint64_t r = 0ULL; r < u_rows; ++r) {
+        for (uint64_t kg = 0ULL; kg < k_groups; ++kg) {
+            const size_t x_base = static_cast<size_t>((r * u_k) + (kg * 16ULL));
+            float group_amax = 0.0F;
+            for (size_t j = 0U; j < 16U; ++j) {
+                group_amax = std::max(group_amax, std::fabs(__bfloat162float(x[x_base + j])));
+            }
+            const size_t s_idx = nvfp4_scale_index_ref(r, kg, u_k);
+            if (group_amax == 0.0F) {
+                out.scales_swizzled[s_idx] = kNvfp4ScalePad;
+                continue;
+            }
+            const float denom = 6.0F * out.global_scale;
+            const float raw_s = (denom > 0.0F && std::isfinite(denom))
+                                    ? (group_amax / denom)
+                                    : ((group_amax / 6.0F) / out.global_scale);
+            const float s_sat = std::min(std::max(raw_s, 0x1p-9F), 448.0F);
+            const uint8_t scale_byte = encode_e4m3_rn_satfinite_f64(static_cast<double>(s_sat));
+            out.scales_swizzled[s_idx] = scale_byte;
+
+            const float s_blk = static_cast<float>(decode_e4m3_f64(scale_byte));
+            const float total_scale = s_blk * out.global_scale;
+            const size_t code_base = static_cast<size_t>((r * (u_k / 2ULL)) + (kg * 8ULL));
+            for (size_t b = 0U; b < 8U; ++b) {
+                const float x0 = __bfloat162float(x[x_base + (2U * b)]);
+                const float x1 = __bfloat162float(x[x_base + (2U * b) + 1U]);
+                const float q0 = (total_scale > 0.0F && std::isfinite(total_scale))
+                                     ? (x0 / total_scale)
+                                     : ((x0 / s_blk) / out.global_scale);
+                const float q1 = (total_scale > 0.0F && std::isfinite(total_scale))
+                                     ? (x1 / total_scale)
+                                     : ((x1 / s_blk) / out.global_scale);
+                const uint8_t n0 = encode_e2m1_rn_satfinite_f64(static_cast<double>(q0));
+                const uint8_t n1 = encode_e2m1_rn_satfinite_f64(static_cast<double>(q1));
+                out.codes[code_base + b] =
+                    static_cast<uint8_t>(n0 | static_cast<uint8_t>(n1 << 4U));
+            }
+        }
+    }
+    return out;
 }
 
 TEST(QuantizeGpuTest, ActQ8G32ShapeMatrixAndQSumModes) {
@@ -639,6 +761,589 @@ TEST(QuantizeGpuTest, ActMxfp8G32CublasLtEndToEndAndDecodeInvariance) {
                   0)
             << "bit-exact M=1 vs M=8 mismatch at row=" << r;
     }
+}
+
+TEST(QuantizeGpuTest, ActFp8ShapeMatrixDynamicStaticGraphAndInvariance) {
+    StreamGuard stream;
+    uint32_t rng = 0x71A2B3C4U;
+    const DevBuf<std::byte> d_scratch(kActAmaxScratchBytes);
+    const DevBuf<float> d_scale(1U);
+
+    constexpr std::array<int64_t, 3U> kRowsList = {1LL, 7LL, 129LL};
+    constexpr std::array<int64_t, 5U> kDimsList = {16LL, 32LL, 131LL, 2560LL, 9216LL};
+
+    for (const int64_t rows : kRowsList) {
+        for (const int64_t k_dim : kDimsList) {
+            const auto h_x = make_rand_bf16(static_cast<size_t>(rows * k_dim), rng, 15.0F);
+            const DevBuf<__nv_bfloat16> d_x(h_x);
+            const DevBuf<uint8_t> d_codes(h_x.size());
+
+            // Dynamic 2-pass mode with sentinel-filled scratch (zero cudaMemset required).
+            const Fp8OracleResult ref_dyn = cpu_fp8_oracle(h_x, 0.0F);
+            d_codes.fill_sentinel(stream.handle);
+            d_scale.fill_sentinel(stream.handle);
+            d_scratch.fill_sentinel(stream.handle);
+            ASSERT_EQ(act_fp8_bf16(d_x.ptr, d_codes.ptr, d_scale.ptr, rows, k_dim, d_scratch.ptr,
+                                   d_scratch.count, stream.handle),
+                      WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+            EXPECT_EQ(d_codes.download(), ref_dyn.codes) << "dyn rows=" << rows << " k=" << k_dim;
+            const auto got_s_dyn = d_scale.download();
+            EXPECT_EQ(std::memcmp(&got_s_dyn[0], &ref_dyn.scale, sizeof(float)), 0);
+
+            // Static 1-pass mode with fixed_scale > 0 (scratch == nullptr allowed).
+            constexpr float kFixed = 0.0625F;
+            const Fp8OracleResult ref_fix = cpu_fp8_oracle(h_x, kFixed);
+            d_codes.fill_sentinel(stream.handle);
+            d_scale.fill_sentinel(stream.handle);
+            ASSERT_EQ(act_fp8_bf16(d_x.ptr, d_codes.ptr, d_scale.ptr, rows, k_dim, nullptr, 0U,
+                                   stream.handle, kFixed),
+                      WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+            EXPECT_EQ(d_codes.download(), ref_fix.codes) << "fix rows=" << rows << " k=" << k_dim;
+            EXPECT_EQ(d_scale.download()[0], kFixed);
+        }
+    }
+
+    // All-zeros (+/-0.0) produces scale = 1.0f, and subnormal/max finite BF16 stay finite.
+    {
+        std::vector<__nv_bfloat16> h_zero(64U, __float2bfloat16_rn(0.0F));
+        h_zero[1] = bits_to_bf16(0x8000U); // -0.0
+        const Fp8OracleResult ref_z = cpu_fp8_oracle(h_zero, 0.0F);
+        const DevBuf<__nv_bfloat16> d_x(h_zero);
+        const DevBuf<uint8_t> d_codes(h_zero.size());
+        d_codes.fill_sentinel();
+        d_scale.fill_sentinel();
+        d_scratch.fill_sentinel();
+        ASSERT_EQ(act_fp8_bf16(d_x.ptr, d_codes.ptr, d_scale.ptr, 2LL, 32LL, d_scratch.ptr,
+                               d_scratch.count, stream.handle),
+                  WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+        EXPECT_EQ(d_scale.download()[0], 1.0F);
+        EXPECT_EQ(d_codes.download(), ref_z.codes);
+
+        std::vector<__nv_bfloat16> h_sub(32U, bits_to_bf16(0x0001U));
+        h_sub[7] = bits_to_bf16(0x8001U);
+        const Fp8OracleResult ref_sub = cpu_fp8_oracle(h_sub, 0.0F);
+        const DevBuf<__nv_bfloat16> d_sub(h_sub);
+        const DevBuf<uint8_t> d_sub_c(h_sub.size());
+        d_sub_c.fill_sentinel();
+        d_scale.fill_sentinel();
+        d_scratch.fill_sentinel();
+        ASSERT_EQ(act_fp8_bf16(d_sub.ptr, d_sub_c.ptr, d_scale.ptr, 1LL, 32LL, d_scratch.ptr,
+                               d_scratch.count, stream.handle),
+                  WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+        EXPECT_EQ(d_sub_c.download(), ref_sub.codes);
+        const float got_sub_s = d_scale.download()[0];
+        EXPECT_EQ(std::memcmp(&got_sub_s, &ref_sub.scale, sizeof(float)), 0);
+    }
+
+    // Bit-exact M-split invariance in static mode (M=8 vs each individual M=1 row) + PdlScope + Graph.
+    {
+        constexpr int64_t kRows = 8LL;
+        constexpr int64_t kDim = 2560LL;
+        constexpr float kFixed = 0.03125F;
+        const auto h_x8 = make_rand_bf16(static_cast<size_t>(kRows * kDim), rng, 10.0F);
+        const DevBuf<__nv_bfloat16> d_x8(h_x8);
+        const DevBuf<uint8_t> d_c8(h_x8.size());
+        d_c8.fill_sentinel();
+        d_scale.fill_sentinel();
+
+        {
+            const PdlScope pdl;
+            ASSERT_EQ(act_fp8_bf16(d_x8.ptr, d_c8.ptr, d_scale.ptr, kRows, kDim, nullptr, 0U,
+                                   stream.handle, kFixed),
+                      WARP_OK);
+        }
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+        const auto got_c8 = d_c8.download();
+
+        const DevBuf<uint8_t> d_c1(static_cast<size_t>(kDim));
+        for (int64_t r = 0LL; r < kRows; ++r) {
+            d_c1.fill_sentinel();
+            ASSERT_EQ(act_fp8_bf16(d_x8.ptr + (r * kDim), d_c1.ptr, d_scale.ptr, 1LL, kDim, nullptr,
+                                   0U, stream.handle, kFixed),
+                      WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+            const auto got_c1 = d_c1.download();
+            EXPECT_EQ(std::memcmp(got_c1.data(), got_c8.data() + static_cast<size_t>(r * kDim),
+                                  static_cast<size_t>(kDim)),
+                      0)
+                << "M-split invariance failed at row=" << r;
+        }
+
+        // Dynamic 2-pass PdlScope + CUDA Graph capture parity vs eager.
+        const DevBuf<uint8_t> d_dyn_eager(h_x8.size());
+        const DevBuf<uint8_t> d_dyn_graph(h_x8.size());
+        const DevBuf<float> d_s_eager(1U);
+        const DevBuf<float> d_s_graph(1U);
+        d_dyn_eager.fill_sentinel();
+        d_s_eager.fill_sentinel();
+        d_scratch.fill_sentinel();
+        {
+            const PdlScope pdl;
+            ASSERT_EQ(act_fp8_bf16(d_x8.ptr, d_dyn_eager.ptr, d_s_eager.ptr, kRows, kDim,
+                                   d_scratch.ptr, d_scratch.count, stream.handle),
+                      WARP_OK);
+        }
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+
+        d_dyn_graph.fill_sentinel();
+        d_s_graph.fill_sentinel();
+        d_scratch.fill_sentinel();
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t graph_exec = nullptr;
+        ASSERT_EQ(cudaStreamBeginCapture(stream.handle, cudaStreamCaptureModeThreadLocal),
+                  cudaSuccess);
+        {
+            const PdlScope pdl;
+            ASSERT_EQ(act_fp8_bf16(d_x8.ptr, d_dyn_graph.ptr, d_s_graph.ptr, kRows, kDim,
+                                   d_scratch.ptr, d_scratch.count, stream.handle),
+                      WARP_OK);
+        }
+        ASSERT_EQ(cudaStreamEndCapture(stream.handle, &graph), cudaSuccess);
+        ASSERT_EQ(cudaGraphInstantiate(&graph_exec, graph, 0U), cudaSuccess);
+        ASSERT_EQ(cudaGraphLaunch(graph_exec, stream.handle), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+
+        EXPECT_EQ(d_dyn_graph.download(), d_dyn_eager.download());
+        const float se = d_s_eager.download()[0];
+        const float sg = d_s_graph.download()[0];
+        EXPECT_EQ(std::memcmp(&se, &sg, sizeof(float)), 0);
+        ASSERT_EQ(cudaGraphExecDestroy(graph_exec), cudaSuccess);
+        ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    }
+}
+
+TEST(QuantizeGpuTest, ActNvfp4G16ShapeMatrixDynamicStaticAndGraph) {
+    StreamGuard stream;
+    uint32_t rng = 0xBEEF4321U;
+    const DevBuf<std::byte> d_scratch(kActAmaxScratchBytes);
+    const DevBuf<float> d_gscale(1U);
+    const DevBuf<float> d_alpha(1U);
+    constexpr float kWeightGlobalScale = 0.125F;
+
+    constexpr std::array<int64_t, 5U> kRowsList = {1LL, 7LL, 127LL, 128LL, 129LL};
+    constexpr std::array<int64_t, 5U> kDimsList = {32LL, 64LL, 96LL, 160LL, 2560LL};
+
+    for (const int64_t rows : kRowsList) {
+        for (const int64_t k_dim : kDimsList) {
+            const auto h_x = make_rand_bf16(static_cast<size_t>(rows * k_dim), rng, 12.0F);
+            const DevBuf<__nv_bfloat16> d_x(h_x);
+            const DevBuf<uint8_t> d_codes(nvfp4_codes_buffer_bytes(rows, k_dim));
+            const DevBuf<uint8_t> d_scales(nvfp4_scale_buffer_bytes(rows, k_dim));
+
+            // Dynamic 2-pass with sentinel-filled outputs & scratch.
+            const Nvfp4OracleResult ref_dyn =
+                cpu_nvfp4_g16_oracle(h_x, rows, k_dim, kWeightGlobalScale, 0.0F);
+            d_codes.fill_sentinel(stream.handle);
+            d_scales.fill_sentinel(stream.handle);
+            d_gscale.fill_sentinel(stream.handle);
+            d_alpha.fill_sentinel(stream.handle);
+            d_scratch.fill_sentinel(stream.handle);
+
+            ASSERT_EQ(act_nvfp4_g16_bf16(d_x.ptr, d_codes.ptr, d_scales.ptr, d_gscale.ptr,
+                                         d_alpha.ptr, kWeightGlobalScale, rows, k_dim,
+                                         d_scratch.ptr, d_scratch.count, stream.handle),
+                      WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+
+            const auto got_codes = d_codes.download();
+            const auto got_scales = d_scales.download();
+            const float got_gs = d_gscale.download()[0];
+            const float got_a = d_alpha.download()[0];
+            EXPECT_EQ(got_codes, ref_dyn.codes) << "dyn rows=" << rows << " k=" << k_dim;
+            EXPECT_EQ(got_scales, ref_dyn.scales_swizzled) << "dyn rows=" << rows << " k=" << k_dim;
+            EXPECT_EQ(std::memcmp(&got_gs, &ref_dyn.global_scale, sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(&got_a, &ref_dyn.alpha, sizeof(float)), 0);
+            for (const uint8_t s : got_scales) {
+                EXPECT_LE(s, kNvfp4ScaleMax);
+            }
+
+            // Static 1-pass with fixed_global_scale > 0, scratch == nullptr, optional null outs.
+            constexpr float kFixedGs = 0.015625F;
+            const Nvfp4OracleResult ref_fix =
+                cpu_nvfp4_g16_oracle(h_x, rows, k_dim, kWeightGlobalScale, kFixedGs);
+            d_codes.fill_sentinel(stream.handle);
+            d_scales.fill_sentinel(stream.handle);
+            d_gscale.fill_sentinel(stream.handle);
+            d_alpha.fill_sentinel(stream.handle);
+
+            ASSERT_EQ(act_nvfp4_g16_bf16(d_x.ptr, d_codes.ptr, d_scales.ptr, nullptr, d_alpha.ptr,
+                                         kWeightGlobalScale, rows, k_dim, nullptr, 0U,
+                                         stream.handle, kFixedGs),
+                      WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+            EXPECT_EQ(d_codes.download(), ref_fix.codes) << "fix rows=" << rows << " k=" << k_dim;
+            EXPECT_EQ(d_scales.download(), ref_fix.scales_swizzled)
+                << "fix rows=" << rows << " k=" << k_dim;
+            expect_all_sentinel(d_gscale);
+            const float got_fix_a = d_alpha.download()[0];
+            EXPECT_EQ(std::memcmp(&got_fix_a, &ref_fix.alpha, sizeof(float)), 0);
+        }
+    }
+
+    // Large FFN shape + PdlScope + CUDA Graph capture parity vs eager + static M-split invariance.
+    {
+        constexpr int64_t kRows = 8LL;
+        constexpr int64_t kDim = 9216LL;
+        const auto h_x = make_rand_bf16(static_cast<size_t>(kRows * kDim), rng, 8.0F);
+        const DevBuf<__nv_bfloat16> d_x(h_x);
+        const DevBuf<uint8_t> d_c_eager(nvfp4_codes_buffer_bytes(kRows, kDim));
+        const DevBuf<uint8_t> d_s_eager(nvfp4_scale_buffer_bytes(kRows, kDim));
+        const DevBuf<uint8_t> d_c_graph(nvfp4_codes_buffer_bytes(kRows, kDim));
+        const DevBuf<uint8_t> d_s_graph(nvfp4_scale_buffer_bytes(kRows, kDim));
+        const DevBuf<float> d_gs_eager(1U);
+        const DevBuf<float> d_a_eager(1U);
+        const DevBuf<float> d_gs_graph(1U);
+        const DevBuf<float> d_a_graph(1U);
+
+        d_c_eager.fill_sentinel();
+        d_s_eager.fill_sentinel();
+        d_gs_eager.fill_sentinel();
+        d_a_eager.fill_sentinel();
+        d_scratch.fill_sentinel();
+        {
+            const PdlScope pdl;
+            ASSERT_EQ(act_nvfp4_g16_bf16(d_x.ptr, d_c_eager.ptr, d_s_eager.ptr, d_gs_eager.ptr,
+                                         d_a_eager.ptr, kWeightGlobalScale, kRows, kDim,
+                                         d_scratch.ptr, d_scratch.count, stream.handle),
+                      WARP_OK);
+        }
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+
+        d_c_graph.fill_sentinel();
+        d_s_graph.fill_sentinel();
+        d_gs_graph.fill_sentinel();
+        d_a_graph.fill_sentinel();
+        d_scratch.fill_sentinel();
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t graph_exec = nullptr;
+        ASSERT_EQ(cudaStreamBeginCapture(stream.handle, cudaStreamCaptureModeThreadLocal),
+                  cudaSuccess);
+        {
+            const PdlScope pdl;
+            ASSERT_EQ(act_nvfp4_g16_bf16(d_x.ptr, d_c_graph.ptr, d_s_graph.ptr, d_gs_graph.ptr,
+                                         d_a_graph.ptr, kWeightGlobalScale, kRows, kDim,
+                                         d_scratch.ptr, d_scratch.count, stream.handle),
+                      WARP_OK);
+        }
+        ASSERT_EQ(cudaStreamEndCapture(stream.handle, &graph), cudaSuccess);
+        ASSERT_EQ(cudaGraphInstantiate(&graph_exec, graph, 0U), cudaSuccess);
+        ASSERT_EQ(cudaGraphLaunch(graph_exec, stream.handle), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+
+        EXPECT_EQ(d_c_graph.download(), d_c_eager.download());
+        EXPECT_EQ(d_s_graph.download(), d_s_eager.download());
+        EXPECT_EQ(d_gs_graph.download(), d_gs_eager.download());
+        EXPECT_EQ(d_a_graph.download(), d_a_eager.download());
+        ASSERT_EQ(cudaGraphExecDestroy(graph_exec), cudaSuccess);
+        ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+
+        // Static M-split invariance: row r of M=8 matches M=1 codes & scales bit-for-bit.
+        constexpr float kFixedGs = 0.03125F;
+        d_c_eager.fill_sentinel();
+        d_s_eager.fill_sentinel();
+        ASSERT_EQ(act_nvfp4_g16_bf16(d_x.ptr, d_c_eager.ptr, d_s_eager.ptr, nullptr, nullptr, 1.0F,
+                                     kRows, kDim, nullptr, 0U, stream.handle, kFixedGs),
+                  WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+        const auto c8 = d_c_eager.download();
+        const auto s8 = d_s_eager.download();
+
+        const DevBuf<uint8_t> d_c1(nvfp4_codes_buffer_bytes(1LL, kDim));
+        const DevBuf<uint8_t> d_s1(nvfp4_scale_buffer_bytes(1LL, kDim));
+        const uint64_t k_groups = static_cast<uint64_t>(kDim / kNvfp4GroupSize);
+        for (int64_t r = 0LL; r < kRows; ++r) {
+            d_c1.fill_sentinel();
+            d_s1.fill_sentinel();
+            ASSERT_EQ(act_nvfp4_g16_bf16(d_x.ptr + (r * kDim), d_c1.ptr, d_s1.ptr, nullptr, nullptr,
+                                         1.0F, 1LL, kDim, nullptr, 0U, stream.handle, kFixedGs),
+                      WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+            const auto c1 = d_c1.download();
+            const auto s1 = d_s1.download();
+            EXPECT_EQ(std::memcmp(c1.data(), c8.data() + static_cast<size_t>(r * (kDim / 2LL)),
+                                  static_cast<size_t>(kDim / 2LL)),
+                      0);
+            for (uint64_t kg = 0ULL; kg < k_groups; ++kg) {
+                EXPECT_EQ(s1[nvfp4_scale_index_ref(0ULL, kg, static_cast<uint64_t>(kDim))],
+                          s8[nvfp4_scale_index_ref(static_cast<uint64_t>(r), kg,
+                                                   static_cast<uint64_t>(kDim))]);
+            }
+        }
+    }
+}
+
+TEST(QuantizeGpuTest, ActNvfp4G16ScaleBoundaryExhaustive) {
+    StreamGuard stream;
+    // 14 groups (k_dim = 224, k_dim % 32 == 0, k_dim % 64 == 32 -> tests K-tail 0x00 padding too!).
+    constexpr int64_t kGroups = 14LL;
+    constexpr int64_t kDim = kGroups * kNvfp4GroupSize;
+    std::vector<__nv_bfloat16> h_x(static_cast<size_t>(kDim), __float2bfloat16_rn(0.0F));
+
+    // Group 0: all +0.0 -> scale 0x00, codes 0x00.
+    // Group 1: all -0.0 -> scale 0x00, codes 0x00.
+    for (size_t j = 0U; j < 16U; ++j) {
+        h_x[16U + j] = bits_to_bf16(0x8000U);
+    }
+    // Group 2: tiny non-zero (< 6 * 2^-9) -> saturates to subnormal floor 0x01 (NEVER 0x00!).
+    h_x[32U + 0U] = __float2bfloat16_rn(1.0e-20F);
+    h_x[32U + 1U] = __float2bfloat16_rn(-1.0e-20F);
+
+    // Groups 3..9: exact UE4M3 subnormals 0x01..0x07 (6 * m * 2^-9 is exact in BF16 for m=1..7).
+    for (uint8_t m = 1U; m <= 7U; ++m) {
+        const size_t base = static_cast<size_t>(2U + m) * 16U;
+        h_x[base + 0U] = __float2bfloat16_rn(6.0F * static_cast<float>(m) * 0x1p-9F);
+        h_x[base + 1U] = __float2bfloat16_rn(-3.0F * static_cast<float>(m) * 0x1p-9F);
+    }
+
+    // Group 10: unit scale 0x38 (1.0) exercising all 16 E2M1 codes in row_k_lo_hi order.
+    constexpr std::array<float, 16U> kAllE2M1 = {
+        0.0F,  0.5F,  1.0F,  1.5F,  2.0F,  3.0F,  4.0F,  6.0F,
+        -0.0F, -0.5F, -1.0F, -1.5F, -2.0F, -3.0F, -4.0F, -6.0F,
+    };
+    for (size_t j = 0U; j < 16U; ++j) {
+        h_x[(10U * 16U) + j] = (j == 8U) ? bits_to_bf16(0x8000U) : __float2bfloat16_rn(kAllE2M1[j]);
+    }
+
+    // Group 11: exact max legal UE4M3 0x7E (448.0 -> group_amax = 6 * 448 = 2688.0).
+    h_x[(11U * 16U) + 0U] = __float2bfloat16_rn(2688.0F);
+    h_x[(11U * 16U) + 1U] = __float2bfloat16_rn(-1344.0F);
+
+    // Group 12: overflowing finite block (65024.0 >> 2688.0) -> MUST saturate to 0x7E (NEVER 0x00/0x7F!).
+    h_x[(12U * 16U) + 0U] = bits_to_bf16(0x477EU); // 65024.0
+    h_x[(12U * 16U) + 1U] = bits_to_bf16(0xC77EU); // -65024.0
+
+    // Group 13: max finite BF16 (0x7F7F) -> MUST saturate to 0x7E (NEVER 0x00/0x7F/>=0x80!).
+    h_x[(13U * 16U) + 0U] = bits_to_bf16(0x7F7FU);
+    h_x[(13U * 16U) + 1U] = bits_to_bf16(0xFF7FU);
+
+    const Nvfp4OracleResult ref = cpu_nvfp4_g16_oracle(h_x, 1LL, kDim, 0.5F, 1.0F);
+    const DevBuf<__nv_bfloat16> d_x(h_x);
+    const DevBuf<uint8_t> d_codes(nvfp4_codes_buffer_bytes(1LL, kDim));
+    const DevBuf<uint8_t> d_scales(nvfp4_scale_buffer_bytes(1LL, kDim));
+    const DevBuf<float> d_gs(1U);
+    const DevBuf<float> d_alpha(1U);
+    d_codes.fill_sentinel();
+    d_scales.fill_sentinel();
+    d_gs.fill_sentinel();
+    d_alpha.fill_sentinel();
+
+    ASSERT_EQ(act_nvfp4_g16_bf16(d_x.ptr, d_codes.ptr, d_scales.ptr, d_gs.ptr, d_alpha.ptr, 0.5F,
+                                 1LL, kDim, nullptr, 0U, stream.handle, 1.0F),
+              WARP_OK);
+    ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+
+    const auto got_codes = d_codes.download();
+    const auto got_scales = d_scales.download();
+    EXPECT_EQ(got_codes, ref.codes);
+    EXPECT_EQ(got_scales, ref.scales_swizzled);
+    EXPECT_EQ(d_gs.download()[0], 1.0F);
+    EXPECT_EQ(d_alpha.download()[0], 0.5F);
+
+    auto scale_at = [&](uint64_t r, uint64_t kg) {
+        return got_scales[nvfp4_scale_index_ref(r, kg, static_cast<uint64_t>(kDim))];
+    };
+    EXPECT_EQ(scale_at(0ULL, 0ULL), 0x00U); // +0.0 block
+    EXPECT_EQ(scale_at(0ULL, 1ULL), 0x00U); // -0.0 block
+    EXPECT_EQ(scale_at(0ULL, 2ULL), 0x01U); // tiny non-zero -> subnormal floor 0x01
+    for (uint8_t m = 1U; m <= 7U; ++m) {
+        EXPECT_EQ(scale_at(0ULL, static_cast<uint64_t>(2U + m)), m);
+    }
+    EXPECT_EQ(scale_at(0ULL, 10ULL), kNvfp4ScaleUnit); // 0x38 (1.0)
+    EXPECT_EQ(scale_at(0ULL, 11ULL), kNvfp4ScaleMax);  // 0x7E (448.0)
+    // Overflowing finite block -> 0x7E (NEVER 0x00 or 0x7F).
+    EXPECT_EQ(scale_at(0ULL, 12ULL), kNvfp4ScaleMax);
+    EXPECT_EQ(scale_at(0ULL, 13ULL), kNvfp4ScaleMax); // max BF16 -> 0x7E
+
+    // Verify all 16 E2M1 codes packed in group 10 (bytes 80..87 -> 0x10, 0x32, ..., 0xFE).
+    for (size_t b = 0U; b < 8U; ++b) {
+        const uint8_t exp_byte = static_cast<uint8_t>((2U * b) | (((2U * b) + 1U) << 4U));
+        EXPECT_EQ(got_codes[(10U * 8U) + b], exp_byte);
+    }
+    // Zero blocks must emit 0x00 codes (even for -0.0 input).
+    for (size_t b = 0U; b < 16U; ++b) {
+        EXPECT_EQ(got_codes[b], 0x00U);
+    }
+    // Overflowing blocks must saturate codes to +6.0 / -6.0 (byte 0 = 0xF7).
+    EXPECT_EQ(got_codes[12U * 8U], 0xF7U);
+    EXPECT_EQ(got_codes[13U * 8U], 0xF7U);
+
+    // K-tail (cols 14, 15 of row 0) and M-tail (rows 1..127, all 16 cols) must be 0x00.
+    EXPECT_EQ(scale_at(0ULL, 14ULL), 0x00U);
+    EXPECT_EQ(scale_at(0ULL, 15ULL), 0x00U);
+    for (uint64_t r = 1ULL; r < 128ULL; ++r) {
+        for (uint64_t kg = 0ULL; kg < 16ULL; ++kg) {
+            ASSERT_EQ(scale_at(r, kg), 0x00U) << "r=" << r << " kg=" << kg;
+        }
+    }
+    for (const uint8_t s : got_scales) {
+        EXPECT_LE(s, kNvfp4ScaleMax);
+    }
+
+    // Dynamic mode with all-zeros and BF16 subnormal floor.
+    const DevBuf<std::byte> d_scratch(kActAmaxScratchBytes);
+    std::vector<__nv_bfloat16> h_all_zero(64U, __float2bfloat16_rn(0.0F));
+    const DevBuf<__nv_bfloat16> d_az(h_all_zero);
+    const DevBuf<uint8_t> d_az_c(nvfp4_codes_buffer_bytes(2LL, 32LL));
+    const DevBuf<uint8_t> d_az_s(nvfp4_scale_buffer_bytes(2LL, 32LL));
+    d_az_c.fill_sentinel();
+    d_az_s.fill_sentinel();
+    d_gs.fill_sentinel();
+    d_alpha.fill_sentinel();
+    d_scratch.fill_sentinel();
+    ASSERT_EQ(act_nvfp4_g16_bf16(d_az.ptr, d_az_c.ptr, d_az_s.ptr, d_gs.ptr, d_alpha.ptr, 2.5F, 2LL,
+                                 32LL, d_scratch.ptr, d_scratch.count, stream.handle),
+              WARP_OK);
+    ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+    EXPECT_EQ(d_gs.download()[0], 1.0F);
+    EXPECT_EQ(d_alpha.download()[0], 2.5F);
+    for (const uint8_t c : d_az_c.download()) {
+        EXPECT_EQ(c, 0x00U);
+    }
+    for (const uint8_t s : d_az_s.download()) {
+        EXPECT_EQ(s, 0x00U);
+    }
+}
+
+TEST(QuantizeGpuTest, ActFp8AndNvfp4NegativeGuards) {
+    StreamGuard stream;
+    const cudaStream_t s = stream.handle;
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+    constexpr int64_t kOverInt32 = static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1LL;
+
+    const DevBuf<uint8_t> d_x_raw(4096U);
+    const DevBuf<uint8_t> d_c_raw(4096U);
+    const DevBuf<uint8_t> d_s_raw(4096U);
+    const DevBuf<uint8_t> d_sc_raw(kActAmaxScratchBytes + 256U);
+    const DevBuf<uint8_t> d_gs_raw(256U);
+    const DevBuf<uint8_t> d_al_raw(256U);
+
+    d_c_raw.fill_sentinel();
+    d_s_raw.fill_sentinel();
+    d_sc_raw.fill_sentinel();
+    d_gs_raw.fill_sentinel();
+    d_al_raw.fill_sentinel();
+
+    const auto* x = reinterpret_cast<const __nv_bfloat16*>(d_x_raw.ptr);
+    auto* codes = d_c_raw.ptr;
+    auto* scales = d_s_raw.ptr;
+    auto* scratch = static_cast<void*>(d_sc_raw.ptr);
+    auto* gs = reinterpret_cast<float*>(d_gs_raw.ptr);
+    auto* alpha = reinterpret_cast<float*>(d_al_raw.ptr);
+
+    // act_fp8_bf16 negative guards.
+    EXPECT_EQ(act_fp8_bf16(nullptr, codes, gs, 2LL, 64LL, scratch, kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_fp8_bf16(x, nullptr, gs, 2LL, 64LL, scratch, kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_fp8_bf16(x, codes, nullptr, 2LL, 64LL, scratch, kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_fp8_bf16(x, codes, gs, 0LL, 64LL, scratch, kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_fp8_bf16(x, codes, gs, 2LL, 0LL, scratch, kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_fp8_bf16(x, codes, gs, kOverInt32, 64LL, scratch, kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_fp8_bf16(x, codes, gs, 2LL, 64LL, nullptr, kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_fp8_bf16(x, codes, gs, 2LL, 64LL, scratch, kActAmaxScratchBytes - 1U, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_fp8_bf16(x, codes, reinterpret_cast<float*>(d_gs_raw.ptr + 2U), 2LL, 64LL,
+                           scratch, kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_fp8_bf16(x, codes, gs, 2LL, 64LL, static_cast<void*>(d_sc_raw.ptr + 2U),
+                           kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    for (const float bad_fs : {-1.0F, kNan, kInf, -kInf}) {
+        EXPECT_EQ(act_fp8_bf16(x, codes, gs, 2LL, 64LL, scratch, kActAmaxScratchBytes, s, bad_fs),
+                  WARP_ERR_INVALID_ARG);
+    }
+
+    // act_nvfp4_g16_bf16 negative guards: nulls, bad dims, alignments, scratch, invalid scales.
+    EXPECT_EQ(act_nvfp4_g16_bf16(nullptr, codes, scales, gs, alpha, 1.0F, 2LL, 64LL, scratch,
+                                 kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_nvfp4_g16_bf16(x, nullptr, scales, gs, alpha, 1.0F, 2LL, 64LL, scratch,
+                                 kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_nvfp4_g16_bf16(x, codes, nullptr, gs, alpha, 1.0F, 2LL, 64LL, scratch,
+                                 kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+
+    constexpr std::array<std::pair<int64_t, int64_t>, 7U> kBadNvfp4Dims = {{
+        {0LL, 32LL},
+        {-1LL, 32LL},
+        {2LL, 0LL},
+        {2LL, 16LL},
+        {2LL, 48LL},
+        {kOverInt32, 32LL},
+        {2LL, kOverInt32 + 31LL},
+    }};
+    for (const auto& [r, k] : kBadNvfp4Dims) {
+        EXPECT_EQ(act_nvfp4_g16_bf16(x, codes, scales, gs, alpha, 1.0F, r, k, scratch,
+                                     kActAmaxScratchBytes, s),
+                  WARP_ERR_INVALID_ARG);
+    }
+
+    // Alignment violations: x < 16 B, codes < 256 B, scales < 256 B, scratch < 16 B, scalars < 4 B.
+    EXPECT_EQ(act_nvfp4_g16_bf16(reinterpret_cast<const __nv_bfloat16*>(d_x_raw.ptr + 8U), codes,
+                                 scales, gs, alpha, 1.0F, 2LL, 64LL, scratch, kActAmaxScratchBytes,
+                                 s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_nvfp4_g16_bf16(x, d_c_raw.ptr + 16U, scales, gs, alpha, 1.0F, 2LL, 64LL, scratch,
+                                 kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_nvfp4_g16_bf16(x, d_c_raw.ptr + 128U, scales, gs, alpha, 1.0F, 2LL, 64LL, scratch,
+                                 kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_nvfp4_g16_bf16(x, codes, d_s_raw.ptr + 16U, gs, alpha, 1.0F, 2LL, 64LL, scratch,
+                                 kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_nvfp4_g16_bf16(x, codes, d_s_raw.ptr + 128U, gs, alpha, 1.0F, 2LL, 64LL, scratch,
+                                 kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_nvfp4_g16_bf16(x, codes, scales, gs, alpha, 1.0F, 2LL, 64LL,
+                                 static_cast<void*>(d_sc_raw.ptr + 8U), kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_nvfp4_g16_bf16(x, codes, scales, reinterpret_cast<float*>(d_gs_raw.ptr + 2U),
+                                 alpha, 1.0F, 2LL, 64LL, scratch, kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_nvfp4_g16_bf16(x, codes, scales, gs, reinterpret_cast<float*>(d_al_raw.ptr + 2U),
+                                 1.0F, 2LL, 64LL, scratch, kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+
+    // Scratch missing / undersized in dynamic mode.
+    EXPECT_EQ(act_nvfp4_g16_bf16(x, codes, scales, gs, alpha, 1.0F, 2LL, 64LL, nullptr,
+                                 kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(act_nvfp4_g16_bf16(x, codes, scales, gs, alpha, 1.0F, 2LL, 64LL, scratch,
+                                 kActAmaxScratchBytes - 1U, s),
+              WARP_ERR_INVALID_ARG);
+
+    // Invalid fixed_global_scale and weight_global_scale.
+    for (const float bad_val : {-1.0F, kNan, kInf, -kInf}) {
+        EXPECT_EQ(act_nvfp4_g16_bf16(x, codes, scales, gs, alpha, 1.0F, 2LL, 64LL, scratch,
+                                     kActAmaxScratchBytes, s, bad_val),
+                  WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(act_nvfp4_g16_bf16(x, codes, scales, gs, alpha, bad_val, 2LL, 64LL, scratch,
+                                     kActAmaxScratchBytes, s),
+                  WARP_ERR_INVALID_ARG);
+    }
+    EXPECT_EQ(act_nvfp4_g16_bf16(x, codes, scales, gs, alpha, 0.0F, 2LL, 64LL, scratch,
+                                 kActAmaxScratchBytes, s),
+              WARP_ERR_INVALID_ARG);
+
+    ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(s), cudaSuccess);
+    expect_all_sentinel(d_c_raw);
+    expect_all_sentinel(d_s_raw);
+    expect_all_sentinel(d_sc_raw);
+    expect_all_sentinel(d_gs_raw);
+    expect_all_sentinel(d_al_raw);
 }
 
 } // namespace

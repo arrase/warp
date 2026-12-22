@@ -594,4 +594,63 @@ BenchResult run_prober_bench(const ProberBenchOptions& options) {
     return result;
 }
 
+namespace bench_detail {
+namespace {
+
+__device__ __forceinline__ float hash_unit_f32(uint64_t idx, uint32_t seed) noexcept {
+    uint32_t x = static_cast<uint32_t>(idx) ^ (seed * 0x9E3779B9U);
+    x ^= x >> 16U;
+    x *= 0x7FEB352DU;
+    x ^= x >> 15U;
+    x *= 0x846CA68BU;
+    x ^= x >> 16U;
+    return static_cast<float>(x & 0x00FFFFFFU) / static_cast<float>(0x01000000U);
+}
+
+__global__ void fill_bf16_pattern_kernel(__nv_bfloat16* dst, size_t count, float low, float span,
+                                         uint32_t seed) {
+    const size_t tid = (static_cast<size_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = tid; i < count; i += stride) {
+        dst[i] = __float2bfloat16(low + (hash_unit_f32(i, seed) * span));
+    }
+}
+
+__global__ void fill_f32_pattern_kernel(float* dst, size_t count, float low, float span,
+                                        uint32_t seed) {
+    const size_t tid = (static_cast<size_t>(blockIdx.x) * blockDim.x) + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = tid; i < count; i += stride) {
+        dst[i] = low + (hash_unit_f32(i, seed) * span);
+    }
+}
+
+} // namespace
+
+void fill_bf16_device(__nv_bfloat16* dst, size_t count, float low, float span, uint32_t seed,
+                      cudaStream_t stream) {
+    if (count == 0U) {
+        return;
+    }
+    constexpr int kThreads = 256;
+    const auto blocks =
+        static_cast<unsigned int>(std::min<size_t>(65535U, (count + kThreads - 1U) / kThreads));
+    fill_bf16_pattern_kernel<<<blocks, kThreads, 0, stream>>>(dst, count, low, span, seed);
+    cuda_check(cudaGetLastError(), "fill_bf16_pattern_kernel");
+}
+
+void fill_f32_device(float* dst, size_t count, float low, float span, uint32_t seed,
+                     cudaStream_t stream) {
+    if (count == 0U) {
+        return;
+    }
+    constexpr int kThreads = 256;
+    const auto blocks =
+        static_cast<unsigned int>(std::min<size_t>(65535U, (count + kThreads - 1U) / kThreads));
+    fill_f32_pattern_kernel<<<blocks, kThreads, 0, stream>>>(dst, count, low, span, seed);
+    cuda_check(cudaGetLastError(), "fill_f32_pattern_kernel");
+}
+
+} // namespace bench_detail
+
 } // namespace warp

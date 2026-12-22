@@ -13,12 +13,21 @@ function(warp_add_cpu_test)
 endfunction()
 
 function(warp_add_gpu_test)
-  cmake_parse_arguments(ARG "" "NAME" "SOURCES;LIBS;DEFS" ${ARGN})
+  cmake_parse_arguments(ARG "" "NAME;CUDA_ARCHITECTURES" "SOURCES;LIBS;DEFS" ${ARGN})
   add_executable(${ARG_NAME} ${ARG_SOURCES})
   set_target_properties(${ARG_NAME} PROPERTIES
     CUDA_RUNTIME_LIBRARY Static
     CUDA_SEPARABLE_COMPILATION OFF
   )
+  if(DEFINED ARG_CUDA_ARCHITECTURES)
+    if(ARG_CUDA_ARCHITECTURES STREQUAL "120a-real")
+      warp_enable_sm120a_real(${ARG_NAME} SKIP_STACK_CHECK)
+    elseif(ARG_CUDA_ARCHITECTURES STREQUAL "120")
+      set_target_properties(${ARG_NAME} PROPERTIES CUDA_ARCHITECTURES 120)
+    else()
+      message(FATAL_ERROR "warp_add_gpu_test(${ARG_NAME}): unsupported CUDA_ARCHITECTURES '${ARG_CUDA_ARCHITECTURES}' (expected 120 or 120a-real)")
+    endif()
+  endif()
   target_link_libraries(${ARG_NAME} PRIVATE GTest::gtest_main ${ARG_LIBS})
   if(ARG_DEFS)
     target_compile_definitions(${ARG_NAME} PRIVATE ${ARG_DEFS})

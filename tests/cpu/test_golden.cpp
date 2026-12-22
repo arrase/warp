@@ -908,6 +908,142 @@ TEST(GoldenPackageTest, ReadI32AndTypeMismatchGuards) {
     EXPECT_FALSE(pkg.read_i32("absent").ok());
 }
 
+// Writes a two-shard golden fixture carrying U8, empty U8, F64, and F32 tensors plus manifest.json.
+void write_u8_f64_multi_shard_fixture(const std::filesystem::path& root,
+                                      std::span<const uint8_t> raw_codes,
+                                      std::span<const double> ref_f64,
+                                      std::span<const float> shard_b_vals) {
+    const auto shard_a_path = root / "layer_00.safetensors";
+    const auto shard_b_path = root / "layer_01.safetensors";
+
+    // Pack shard A with U8 scales, an empty U8 tensor, and an F64 oracle tensor.
+    const size_t u8_bytes = raw_codes.size();
+    const size_t f64_bytes = ref_f64.size() * sizeof(double);
+    std::vector<std::byte> payload_a(u8_bytes + f64_bytes);
+    std::memcpy(payload_a.data(), raw_codes.data(), u8_bytes);
+    std::memcpy(payload_a.data() + u8_bytes, ref_f64.data(), f64_bytes);
+
+    const std::string hdr_a =
+        nlohmann::json(
+            {
+                {"scales_u8",
+                 {{"dtype", "U8"}, {"shape", {2, 3}}, {"data_offsets", {0, u8_bytes}}}},
+                {"empty_u8",
+                 {{"dtype", "U8"}, {"shape", {0}}, {"data_offsets", {u8_bytes, u8_bytes}}}},
+                {"oracle_f64",
+                 {{"dtype", "F64"},
+                  {"shape", {3}},
+                  {"data_offsets", {u8_bytes, u8_bytes + f64_bytes}}}},
+            })
+            .dump();
+    write_safetensors_raw(shard_a_path, hdr_a.size(), hdr_a, payload_a);
+
+    // Pack shard B with a separate F32 tensor so multi-shard manifest lookup and hashing are tested.
+    const std::string hdr_b =
+        nlohmann::json({{"scale_f32",
+                         {{"dtype", "F32"},
+                          {"shape", {2}},
+                          {"data_offsets", {0, shard_b_vals.size() * sizeof(float)}}}}})
+            .dump();
+    write_safetensors_raw(shard_b_path, hdr_b.size(), hdr_b, std::as_bytes(shard_b_vals));
+
+    const auto hash_a = sha256_file(shard_a_path);
+    const auto hash_b = sha256_file(shard_b_path);
+    ASSERT_TRUE(hash_a.ok()) << hash_a.error;
+    ASSERT_TRUE(hash_b.ok()) << hash_b.error;
+
+    write_json(root / "manifest.json", nlohmann::json({{"schema_version", 1},
+                                                       {"repo_id", "warp/quant-u8-f64-test"},
+                                                       {"revision", "v0.2-s1"},
+                                                       {"files_sha256",
+                                                        {{"layer_00.safetensors", *hash_a.value},
+                                                         {"layer_01.safetensors", *hash_b.value}}},
+                                                       {"tensors",
+                                                        {{{"name", "scales_u8"},
+                                                          {"file", "layer_00.safetensors"},
+                                                          {"dtype", "U8"},
+                                                          {"shape", {2, 3}}},
+                                                         {{"name", "empty_u8"},
+                                                          {"file", "layer_00.safetensors"},
+                                                          {"dtype", "U8"},
+                                                          {"shape", {0}}},
+                                                         {{"name", "oracle_f64"},
+                                                          {"file", "layer_00.safetensors"},
+                                                          {"dtype", "F64"},
+                                                          {"shape", {3}}},
+                                                         {{"name", "scale_f32"},
+                                                          {"file", "layer_01.safetensors"},
+                                                          {"dtype", "F32"},
+                                                          {"shape", {2}}}}}}));
+}
+
+// Verifies U8/F64/F32 reads across two shards, dtype guards, and tamper detection on shard B.
+TEST(GoldenPackageTest, ReadU8F64MultiShardAndTypeMismatchGuards) {
+    ScopedTempDir tmp;
+    const std::array<uint8_t, 6> raw_codes{0x00U, 0x01U, 0x38U, 0x7EU, 0x7FU, 0xFFU};
+    const std::array<double, 3> ref_f64{1.0 + 1e-12, -3.141592653589793, 0.001953125};
+    const std::array<float, 2> shard_b_vals{448.0F, -6.0F};
+    ASSERT_NO_FATAL_FAILURE(
+        write_u8_f64_multi_shard_fixture(tmp.path, raw_codes, ref_f64, shard_b_vals));
+
+    // Open package and verify tensor metadata across both shards.
+    const auto pkg_res = GoldenPackage::open(tmp.path);
+    ASSERT_TRUE(pkg_res.ok()) << pkg_res.error;
+    const GoldenPackage& pkg = *pkg_res.value;
+
+    EXPECT_EQ(pkg.files_sha256().size(), 2U);
+    ASSERT_NE(pkg.find_tensor("scales_u8"), nullptr);
+    EXPECT_EQ(pkg.find_tensor("scales_u8")->dtype, DType::U8);
+    ASSERT_NE(pkg.find_tensor("oracle_f64"), nullptr);
+    EXPECT_EQ(pkg.find_tensor("oracle_f64")->dtype, DType::F64);
+
+    // Verify exact U8, empty U8, F64, narrowed F32, and second-shard F32 reads.
+    const auto got_u8 = pkg.read_u8("scales_u8");
+    ASSERT_TRUE(got_u8.ok()) << got_u8.error;
+    EXPECT_EQ(*got_u8.value, (std::vector<uint8_t>(raw_codes.begin(), raw_codes.end())));
+
+    const auto got_empty_u8 = pkg.read_u8("empty_u8");
+    ASSERT_TRUE(got_empty_u8.ok()) << got_empty_u8.error;
+    EXPECT_TRUE(got_empty_u8.value->empty());
+
+    const auto got_f64 = pkg.read_f64("oracle_f64");
+    ASSERT_TRUE(got_f64.ok()) << got_f64.error;
+    ASSERT_EQ(got_f64.value->size(), ref_f64.size());
+    for (size_t i = 0; i < ref_f64.size(); ++i) {
+        EXPECT_DOUBLE_EQ((*got_f64.value)[i], ref_f64[i]);
+    }
+
+    const auto narrowed_f32 = pkg.read_f32("oracle_f64");
+    ASSERT_TRUE(narrowed_f32.ok()) << narrowed_f32.error;
+    EXPECT_FLOAT_EQ((*narrowed_f32.value)[2], 0.001953125F);
+
+    const auto got_shard_b = pkg.read_f32("scale_f32");
+    ASSERT_TRUE(got_shard_b.ok()) << got_shard_b.error;
+    EXPECT_FLOAT_EQ((*got_shard_b.value)[0], 448.0F);
+    EXPECT_FLOAT_EQ((*got_shard_b.value)[1], -6.0F);
+
+    // Type-mismatch and missing-tensor guards must reject cross-dtype reads.
+    EXPECT_FALSE(pkg.read_f32("scales_u8").ok());
+    EXPECT_FALSE(pkg.read_f64("scales_u8").ok());
+    EXPECT_FALSE(pkg.read_i32("scales_u8").ok());
+    EXPECT_FALSE(pkg.read_u8("oracle_f64").ok());
+    EXPECT_FALSE(pkg.read_u8("scale_f32").ok());
+    EXPECT_FALSE(pkg.read_u8("absent").ok());
+
+    // Negative control: corrupting a byte in the second shard fails SHA-256 verification.
+    const auto shard_b_path = tmp.path / "layer_01.safetensors";
+    std::fstream f(shard_b_path, std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(f.is_open());
+    f.seekg(-1, std::ios::end);
+    char last_byte = 0;
+    f.read(&last_byte, 1);
+    last_byte ^= 0x01;
+    f.seekp(-1, std::ios::end);
+    f.write(&last_byte, 1);
+    f.close();
+    EXPECT_FALSE(GoldenPackage::open(tmp.path).ok());
+}
+
 TEST(GoldenMetricsTest, PplFromLogprobsAndValidation) {
     const std::vector<double> lps{-std::log(2.0), -std::log(4.0)};
     const auto ppl = ppl_from_logprobs(lps);

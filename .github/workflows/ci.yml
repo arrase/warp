@@ -138,9 +138,25 @@ jobs:
       - name: Verify kernel stack/SMEM/arch and PDL SASS guardrails
         run: |
           cmake -DTARGET_FILE=build/libwarp_kernels_dense_int4.a -P cmake/check_kernel_stack.cmake
+          cmake -DTARGET_FILE=build/libwarp_kernels_sm120a.a -DEXPECTED_ARCH=sm_120a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_attn.a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_sampling_gpu.a -P cmake/check_kernel_stack.cmake
-          python3 tools/check_pdl_order.py build/libwarp_kernels_dense_int4.a build/libwarp_attn.a build/libwarp_sampling_gpu.a --allow tools/pdl_order.allow
+          cmake -DTARGET_FILE=build/libwarp_convert_gpu.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
+          if cmake -DTARGET_FILE=build/libwarp_kernels_sm120a.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake 2>/dev/null; then
+            echo "error: check_kernel_stack accepted sm_120a archive under EXPECTED_ARCH=sm_120" >&2
+            exit 1
+          fi
+          if cmake -DTARGET_FILE=build/libwarp_kernels_dense_int4.a -DEXPECTED_ARCH=sm_120a -P cmake/check_kernel_stack.cmake 2>/dev/null; then
+            echo "error: check_kernel_stack accepted sm_120 archive under EXPECTED_ARCH=sm_120a" >&2
+            exit 1
+          fi
+          python3 tools/check_pdl_order.py \
+            build/libwarp_kernels_dense_int4.a \
+            build/libwarp_kernels_sm120a.a \
+            build/libwarp_attn.a \
+            build/libwarp_sampling_gpu.a \
+            build/libwarp_convert_gpu.a \
+            --allow tools/pdl_order.allow
 
       - name: Verify CUDA linkage invariants
         run: |
@@ -154,9 +170,17 @@ jobs:
           fi
           for bin in "${bins[@]}"; do
             ldd_out="$(ldd "${bin}")"
-            if grep -qE 'libcuda|libcublasLt' <<<"${ldd_out}"; then
-              echo "error: ${bin} must not dynamically link libcuda.so.1, libcudart.so, or libcublasLt" >&2
+            if grep -qE 'libcuda|libcublas|libcusolver' <<<"${ldd_out}"; then
+              echo "error: ${bin} must not dynamically link libcuda, libcudart, libcublas, or libcusolver" >&2
               echo "${ldd_out}" >&2
+              exit 1
+            fi
+          done
+          for target in build/libwarp_format.a build/warp-verify; do
+            nm_out="$(nm "${target}")"
+            if grep -qE '__cudaRegisterFatBinary|cudaLaunchKernel|cudaMalloc' <<<"${nm_out}"; then
+              echo "error: ${target} must remain CPU-only (found forbidden CUDA symbols)" >&2
+              grep -E '__cudaRegisterFatBinary|cudaLaunchKernel|cudaMalloc' <<<"${nm_out}" >&2
               exit 1
             fi
           done
@@ -166,6 +190,8 @@ jobs:
           ./build/warp-probe --help >/dev/null
           ./build/warp-bench --help >/dev/null
           ./build/warp-eval --help >/dev/null
+          ./build/warp-convert --help >/dev/null
+          ./build/warp-verify --help >/dev/null
 
       - name: Verify forbidden compiler flags are rejected
         run: |
