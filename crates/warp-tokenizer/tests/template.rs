@@ -657,3 +657,219 @@ fn synthetic_call_id_avoids_collision_with_explicit_call_0() {
         "synthesized call_1 must precede explicit call_0 without collision: {full}"
     );
 }
+
+#[test]
+fn template_comprehensive_edge_cases_tojson_normalization_and_unsegmented() {
+    // 1. Invalid template syntax fails in Gemma4Template::new.
+    assert!(matches!(
+        Gemma4Template::new("{% if %}"),
+        Err(TokenizerError::TemplateRender(_))
+    ));
+
+    // 2. tojson filter variants: positional indent, bool true/false, none, ensure_ascii, arrays,
+    // and invalid indent error.
+    let tojson_tpl = Gemma4Template::new(
+        "{{ {'b':[{'z':1,'a':2}],'a':true} | tojson(true, sort_keys=true, ensure_ascii=false) }}|\
+         {{ {'a':1} | tojson(false) }}|\
+         {{ {'a':1} | tojson(none) }}|\
+         {{ {'a':1} | tojson(2) }}",
+    )
+    .expect("compiles");
+    let rendered = tojson_tpl
+        .render(&[], None, RenderOptions::default())
+        .expect("renders")
+        .concat_text();
+    assert!(rendered.contains(r#""a": true"#));
+    assert!(rendered.contains(r#"|{"a":1}|{"a":1}|"#));
+
+    let bad_indent_tpl = Gemma4Template::new("{{ {'a':1} | tojson(indent='bad') }}").unwrap();
+    assert!(matches!(
+        bad_indent_tpl.render(&[], None, RenderOptions::default()),
+        Err(TokenizerError::TemplateRender(_))
+    ));
+
+    // 3. MessageContent From impls + ChatMessage constructors.
+    assert_eq!(
+        MessageContent::from("hi".to_owned()),
+        MessageContent::Text("hi".to_owned())
+    );
+    assert_eq!(
+        MessageContent::from("hi"),
+        MessageContent::Text("hi".to_owned())
+    );
+
+    // 4. Normalization edge cases:
+    // - single leading system message preserves `name`
+    // - multiple leading system messages with Parts and empty content
+    // - assistant `reasoning` vs `reasoning_content` + `strip_thinking` on content
+    // - tool call with `arguments: Value::Null`
+    // - tool responses with missing `tool_call_id` (positional + overflow synthetic ID)
+    let tpl = Gemma4Template::new(SYNTHETIC_CHAT_TEMPLATE).expect("compiles");
+
+    let single_sys = vec![
+        ChatMessage {
+            role: "system".to_owned(),
+            content: Some("  Sys prompt  ".into()),
+            name: Some("sys_name".to_owned()),
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning: None,
+            reasoning_content: None,
+        },
+        ChatMessage::assistant("<|channel>thought\nsecret<channel|>Visible answer"),
+    ];
+    let out_single = tpl
+        .render(&single_sys, None, RenderOptions::default())
+        .expect("renders")
+        .concat_text();
+    assert!(out_single.contains("Sys prompt"));
+    assert!(out_single.contains("Visible answer"));
+    assert!(!out_single.contains("secret"));
+
+    let multi_sys_and_tools = vec![
+        ChatMessage {
+            role: "developer".to_owned(),
+            content: Some(MessageContent::Parts(vec![
+                ContentPart {
+                    kind: "text".to_owned(),
+                    text: Some("  Part A  ".to_owned()),
+                },
+                ContentPart {
+                    kind: "text".to_owned(),
+                    text: Some("   ".to_owned()),
+                },
+            ])),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning: None,
+            reasoning_content: None,
+        },
+        ChatMessage {
+            role: "system".to_owned(),
+            content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning: None,
+            reasoning_content: None,
+        },
+        ChatMessage::user("Run tool"),
+        ChatMessage {
+            role: "assistant".to_owned(),
+            content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![ChatToolCall {
+                id: Some("call_0".to_owned()),
+                kind: "function".to_owned(),
+                function: ChatToolFunction {
+                    name: "fn_null".to_owned(),
+                    arguments: serde_json::Value::Null,
+                },
+            }]),
+            reasoning: Some("explicit reasoning".to_owned()),
+            reasoning_content: Some("ignored fallback".to_owned()),
+        },
+        // First missing id gets positional "call_0", second overflows and synthesizes "call_1".
+        ChatMessage {
+            role: "tool".to_owned(),
+            content: Some("res0".into()),
+            name: Some("fn_null".to_owned()),
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning: None,
+            reasoning_content: None,
+        },
+        ChatMessage {
+            role: "tool".to_owned(),
+            content: Some("res1".into()),
+            name: None,
+            tool_call_id: Some(String::new()),
+            tool_calls: None,
+            reasoning: None,
+            reasoning_content: None,
+        },
+    ];
+    let simple_dump = Gemma4Template::new(
+        "{% for m in messages %}{{ m.role }}:{{ m.tool_call_id | default('') }}:{{ m.reasoning | default('') }}:{{ m.content | default('') }}|{% endfor %}",
+    )
+    .unwrap();
+    let dumped = simple_dump
+        .render(&multi_sys_and_tools, None, RenderOptions::default())
+        .expect("renders")
+        .concat_text();
+    assert!(dumped.contains("system:::Part A|"));
+    assert!(dumped.contains("assistant::explicit reasoning:"));
+    assert!(dumped.contains("tool:call_0::res0|"));
+    assert!(dumped.contains("tool:call_1::res1|"));
+
+    // 5. render_unsegmented happy path with tools, inline object properties, type arrays,
+    // Parts content, reasoning, tool_calls, and mask_schema_untrusted_strings edge cases.
+    let tools = vec![
+        ToolDefinition {
+            kind: "function".to_owned(),
+            function: ToolFunctionDefinition {
+                name: "inline_tool".to_owned(),
+                description: None,
+                parameters: Some(json!({
+                    "type": "object",
+                    "inline_child": {
+                        "type": ["string", "null"],
+                        "description": 123,
+                        "nullable": true,
+                        "enum": ["a", "b"],
+                        "items": { "type": "integer" }
+                    },
+                    "nullable": "non_bool"
+                })),
+            },
+        },
+        ToolDefinition {
+            kind: "function".to_owned(),
+            function: ToolFunctionDefinition {
+                name: "weird_props".to_owned(),
+                description: Some("desc".to_owned()),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": "not_an_object"
+                })),
+            },
+        },
+        ToolDefinition {
+            kind: "function".to_owned(),
+            function: ToolFunctionDefinition {
+                name: "scalar_schema".to_owned(),
+                description: None,
+                parameters: Some(json!("non_object_schema")),
+            },
+        },
+    ];
+
+    let seg_out = simple_dump
+        .render(&multi_sys_and_tools, Some(&tools), RenderOptions::default())
+        .expect("segmented render with schema edge cases succeeds");
+    assert!(!seg_out.segments.is_empty());
+
+    let unseg_out = simple_dump
+        .render_unsegmented(&multi_sys_and_tools, Some(&tools), RenderOptions::default())
+        .expect("render_unsegmented succeeds");
+    assert!(unseg_out.contains("tool:call_0::res0|"));
+
+    // render_unsegmented validates type array with non-string entry.
+    let bad_type_arr = ToolDefinition {
+        kind: "function".to_owned(),
+        function: ToolFunctionDefinition {
+            name: "bad_arr".to_owned(),
+            description: None,
+            parameters: Some(json!({
+                "type": "object",
+                "properties": { "x": { "type": ["string", 42] } }
+            })),
+        },
+    };
+    assert!(matches!(
+        simple_dump.render_unsegmented(&[], Some(&[bad_type_arr]), RenderOptions::default()),
+        Err(TokenizerError::BadRequest(_))
+    ));
+}

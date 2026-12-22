@@ -47,12 +47,43 @@ template <typename Fn> [[nodiscard]] warp_status_t format_ffi_guard(Fn&& fn) noe
     return WARP_ERR_FORMAT;
 }
 
+[[nodiscard]] warp_status_t read_section_impl(const warp_format_file_t* file, const char* name,
+                                              void* out_buf, uint64_t buf_capacity,
+                                              uint64_t* out_bytes) {
+    if (out_bytes != nullptr) {
+        *out_bytes = 0ULL;
+    }
+    if (file == nullptr || name == nullptr || name[0] == '\0' || out_bytes == nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    const warp::SectionEntry* sec = file->file.find_section(name);
+    if (sec == nullptr) {
+        return WARP_ERR_NOT_FOUND;
+    }
+    if (sec->size == 0ULL) {
+        *out_bytes = 0ULL;
+        return WARP_OK;
+    }
+    if (out_buf == nullptr || buf_capacity < sec->size) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    const warp::Result<warp::WarpReadStats> read_res = file->file.read_chunk_into(
+        sec->offset, sec->size, static_cast<std::byte*>(out_buf), warp::WarpReadMode::BufferedOnly);
+    if (!read_res.ok()) {
+        return WARP_ERR_IO;
+    }
+    *out_bytes = read_res.value->bytes_read;
+    return WARP_OK;
+}
+
 } // namespace
 
 extern "C" {
 
 warp_status_t warp_format_open(const char* path, warp_format_file_t** out_file) noexcept {
-    return format_ffi_guard([path, out_file]() -> warp_status_t {
+    return format_ffi_guard([path, out_file] {
         if (out_file == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -74,12 +105,13 @@ warp_status_t warp_format_open(const char* path, warp_format_file_t** out_file) 
 }
 
 void warp_format_close(warp_format_file_t* file) noexcept {
-    delete file;
+    std::unique_ptr<warp_format_file_t> owned(file);
+    owned.reset();
 }
 
 warp_status_t warp_format_header(const warp_format_file_t* file,
                                  warp_format_header_info_t* out_info) noexcept {
-    return format_ffi_guard([file, out_info]() -> warp_status_t {
+    return format_ffi_guard([file, out_info] {
         if (file == nullptr || out_info == nullptr) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -102,7 +134,7 @@ warp_status_t warp_format_header(const warp_format_file_t* file,
 
 warp_status_t warp_format_section_size(const warp_format_file_t* file, const char* name,
                                        uint64_t* out_bytes) noexcept {
-    return format_ffi_guard([file, name, out_bytes]() -> warp_status_t {
+    return format_ffi_guard([file, name, out_bytes] {
         if (out_bytes != nullptr) {
             *out_bytes = 0ULL;
         }
@@ -122,34 +154,8 @@ warp_status_t warp_format_section_size(const warp_format_file_t* file, const cha
 warp_status_t warp_format_read_section(const warp_format_file_t* file, const char* name,
                                        void* out_buf, uint64_t buf_capacity,
                                        uint64_t* out_bytes) noexcept {
-    return format_ffi_guard([file, name, out_buf, buf_capacity, out_bytes]() -> warp_status_t {
-        if (out_bytes != nullptr) {
-            *out_bytes = 0ULL;
-        }
-        if (file == nullptr || name == nullptr || name[0] == '\0' || out_bytes == nullptr) {
-            return WARP_ERR_INVALID_ARG;
-        }
-
-        const warp::SectionEntry* sec = file->file.find_section(name);
-        if (sec == nullptr) {
-            return WARP_ERR_NOT_FOUND;
-        }
-        if (sec->size == 0ULL) {
-            *out_bytes = 0ULL;
-            return WARP_OK;
-        }
-        if (out_buf == nullptr || buf_capacity < sec->size) {
-            return WARP_ERR_INVALID_ARG;
-        }
-
-        const warp::Result<warp::WarpReadStats> read_res =
-            file->file.read_chunk_into(sec->offset, sec->size, static_cast<std::byte*>(out_buf),
-                                       warp::WarpReadMode::BufferedOnly);
-        if (!read_res.ok()) {
-            return WARP_ERR_IO;
-        }
-        *out_bytes = read_res.value->bytes_read;
-        return WARP_OK;
+    return format_ffi_guard([file, name, out_buf, buf_capacity, out_bytes] {
+        return read_section_impl(file, name, out_buf, buf_capacity, out_bytes);
     });
 }
 

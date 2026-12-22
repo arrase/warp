@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -25,10 +27,10 @@ GEMM_REF_FILENAME = "l1_gemm_ref.json"
 MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn")
 DEFAULT_L2_MODEL_ID = "gemma4:12b-it-qat"
 L2_MODEL_BASELINES: dict[str, str] = {
-    "gemma4:12b-it-qat": "l2_gemma4_12b.json",
+    DEFAULT_L2_MODEL_ID: "l2_gemma4_12b.json",
 }
 L3_MODEL_BASELINES: dict[str, str] = {
-    "gemma4:12b-it-qat": "l3_gemma4_12b.json",
+    DEFAULT_L2_MODEL_ID: "l3_gemma4_12b.json",
 }
 
 WARP_MAGIC = b"WARPFILE"
@@ -65,6 +67,29 @@ class _SuiteContext:
     build_dir: Path
     baselines_dir: Path
     tmp_dir: Path
+
+
+@dataclass(frozen=True)
+class _SuiteRunSetup:
+    env: ProbeEnvironment
+    ctx: _SuiteContext
+    reference_path: Path
+    l3_options: L3SuiteOptions
+
+
+@contextlib.contextmanager
+def _open_suite_run(
+    build_dir: Path,
+    benchmarks_dir: Path,
+    l3_options: L3SuiteOptions | None,
+) -> Iterator[_SuiteRunSetup]:
+    env = probe_environment(build_dir)
+    baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
+    reference_path = benchmarks_dir / "reference" / env.gpu_slug / GEMM_REF_FILENAME
+    resolved_l3 = l3_options or L3SuiteOptions()
+    with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
+        ctx = _SuiteContext(build_dir=build_dir, baselines_dir=baselines_dir, tmp_dir=Path(tmp_name))
+        yield _SuiteRunSetup(env=env, ctx=ctx, reference_path=reference_path, l3_options=resolved_l3)
 
 
 def _find_meta_section_range(table_bytes: bytes) -> tuple[int, int] | None:
@@ -435,32 +460,26 @@ def run_check(  # noqa: PLR0913
     skip_l2: bool = False,
     l3_options: L3SuiteOptions | None = None,
 ) -> int:
-    env = probe_environment(build_dir)
-    baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
-    reference_path = benchmarks_dir / "reference" / env.gpu_slug / GEMM_REF_FILENAME
-    resolved_l3 = l3_options or L3SuiteOptions()
-
-    with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
-        ctx = _SuiteContext(build_dir=build_dir, baselines_dir=baselines_dir, tmp_dir=Path(tmp_name))
+    with _open_suite_run(build_dir, benchmarks_dir, l3_options) as run:
         all_passed = True
         for suite in MODEL_INDEPENDENT_SUITES:
-            suite_ok = _check_baseline_suite(ctx, suite, None)
+            suite_ok = _check_baseline_suite(run.ctx, suite, None)
             all_passed = all_passed and suite_ok
 
         if warp_file is not None:
-            io_ok = _check_baseline_suite(ctx, "io", warp_file)
+            io_ok = _check_baseline_suite(run.ctx, "io", warp_file)
             all_passed = all_passed and io_ok
-            active_ref = _check_reference_suite(build_dir, reference_path, ctx.tmp_dir, env, warp_file)
-            int4_ok = _check_baseline_suite(ctx, "gemm_int4", warp_file, active_ref)
+            active_ref = _check_reference_suite(build_dir, run.reference_path, run.ctx.tmp_dir, run.env, warp_file)
+            int4_ok = _check_baseline_suite(run.ctx, "gemm_int4", warp_file, active_ref)
             all_passed = all_passed and int4_ok
             if not skip_l2:
                 resolved_model_id = model_id or DEFAULT_L2_MODEL_ID
-                l2_ok = _check_l2_baseline(ctx, warp_file, resolved_model_id)
+                l2_ok = _check_l2_baseline(run.ctx, warp_file, resolved_model_id)
                 all_passed = all_passed and l2_ok
 
-        if resolved_l3.enabled:
+        if run.l3_options.enabled:
             resolved_model_id = model_id or DEFAULT_L2_MODEL_ID
-            l3_ok = _check_l3_baseline(ctx, warp_file, resolved_model_id, resolved_l3)
+            l3_ok = _check_l3_baseline(run.ctx, warp_file, resolved_model_id, run.l3_options)
             all_passed = all_passed and l3_ok
 
     return 0 if all_passed else 1
@@ -600,6 +619,43 @@ def _stage_model_dependent_updates(  # noqa: PLR0913
     return staged
 
 
+def _stage_independent_updates(ctx: _SuiteContext) -> list[tuple[Path, Path]] | None:
+    staged: list[tuple[Path, Path]] = []
+    for suite in MODEL_INDEPENDENT_SUITES:
+        dst = ctx.baselines_dir / f"l1_{suite}.json"
+        tmp_out = _run_for_update(ctx, suite, dst, None)
+        if tmp_out is None:
+            return None
+        staged.append((tmp_out, dst))
+    return staged
+
+
+def _find_staged_l2_path(staged: list[tuple[Path, Path]]) -> Path | None:
+    return next((src for src, dst in staged if dst.name.startswith("l2_")), None)
+
+
+def _stage_l3_update(
+    run: _SuiteRunSetup,
+    warp_file: Path | None,
+    model_id: str | None,
+    staged_l2_path: Path | None,
+) -> tuple[Path, Path] | None:
+    resolved_model_id = model_id or DEFAULT_L2_MODEL_ID
+    l3_dst = run.ctx.baselines_dir / l3_baseline_filename(resolved_model_id)
+    active_l2 = staged_l2_path or (run.ctx.baselines_dir / l2_baseline_filename(resolved_model_id))
+    l3_tmp = _run_l3_for_update(
+        run.ctx,
+        warp_file=warp_file,
+        model_id=resolved_model_id,
+        l3_options=run.l3_options,
+        target_path=l3_dst,
+        l2_baseline_path=active_l2,
+    )
+    if l3_tmp is None:
+        return None
+    return l3_tmp, l3_dst
+
+
 def run_update(  # noqa: PLR0913
     build_dir: Path,
     benchmarks_dir: Path,
@@ -609,28 +665,17 @@ def run_update(  # noqa: PLR0913
     skip_l2: bool = False,
     l3_options: L3SuiteOptions | None = None,
 ) -> int:
-    env = probe_environment(build_dir)
-    baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
-    reference_path = benchmarks_dir / "reference" / env.gpu_slug / GEMM_REF_FILENAME
-    resolved_l3 = l3_options or L3SuiteOptions()
+    with _open_suite_run(build_dir, benchmarks_dir, l3_options) as run:
+        staged = _stage_independent_updates(run.ctx)
+        if staged is None:
+            return 1
 
-    with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
-        ctx = _SuiteContext(build_dir=build_dir, baselines_dir=baselines_dir, tmp_dir=Path(tmp_name))
-        staged: list[tuple[Path, Path]] = []
         staged_l2_path: Path | None = None
-
-        for suite in MODEL_INDEPENDENT_SUITES:
-            dst = baselines_dir / f"l1_{suite}.json"
-            tmp_out = _run_for_update(ctx, suite, dst, None)
-            if tmp_out is None:
-                return 1
-            staged.append((tmp_out, dst))
-
         if warp_file is not None:
             model_staged = _stage_model_dependent_updates(
-                ctx,
-                env,
-                reference_path,
+                run.ctx,
+                run.env,
+                run.reference_path,
                 warp_file,
                 model_id,
                 skip_l2=skip_l2,
@@ -638,26 +683,13 @@ def run_update(  # noqa: PLR0913
             if model_staged is None:
                 return 1
             staged.extend(model_staged)
-            for src, dst in model_staged:
-                if dst.name.startswith("l2_"):
-                    staged_l2_path = src
+            staged_l2_path = _find_staged_l2_path(model_staged)
 
-        if resolved_l3.enabled:
-            resolved_model_id = model_id or DEFAULT_L2_MODEL_ID
-            l3_dst = baselines_dir / l3_baseline_filename(resolved_model_id)
-            fallback_l2 = baselines_dir / l2_baseline_filename(resolved_model_id)
-            active_l2 = staged_l2_path if staged_l2_path is not None else fallback_l2
-            l3_tmp = _run_l3_for_update(
-                ctx,
-                warp_file=warp_file,
-                model_id=resolved_model_id,
-                l3_options=resolved_l3,
-                target_path=l3_dst,
-                l2_baseline_path=active_l2,
-            )
-            if l3_tmp is None:
+        if run.l3_options.enabled:
+            l3_staged = _stage_l3_update(run, warp_file, model_id, staged_l2_path)
+            if l3_staged is None:
                 return 1
-            staged.append((l3_tmp, l3_dst))
+            staged.append(l3_staged)
 
         for src, dst in staged:
             _atomic_write_file(src, dst)

@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,10 +39,15 @@ from warp_bench.bench_serve import (
     wait_for_health,
 )
 from warp_bench.nvml_helper import (
+    _NVML_ERROR_INSUFFICIENT_SIZE,
+    _NVML_MEMORY_V2_VERSION,
     _NVML_VALUE_NOT_AVAILABLE_U64,
     THROTTLE_MASK,
+    CtypesNvmlBackend,
+    NullNvmlBackend,
     NvmlMonitor,
     NvmlSnapshot,
+    NvmlUnavailableError,
     VramPeakPoller,
     _NvmlMemoryV2,
     collect_process_tree_pids,
@@ -1301,3 +1307,295 @@ def test_llg_mbu_uses_decode_steps_metric_or_none_when_absent(tmp_path: Path) ->
     proc.wait(timeout=5.0)
     with pytest.raises(RuntimeError, match="code 3"):
         asyncio.run(wait_for_health("http://127.0.0.1:9", proc=proc, timeout_s=1.0))
+
+
+class _FakeNvmlFn:
+    def __init__(self, impl: Callable[..., int]) -> None:
+        self._impl = impl
+        self.argtypes: Any = None
+        self.restype: Any = None
+
+    def __call__(self, *args: Any) -> int:
+        return self._impl(*args)
+
+
+@dataclass
+class _FakeNvmlLib:
+    init_rc: int = 0
+    index_rc: int = 0
+    handle_value: int = 0x1234
+    has_pci: bool = True
+    pci_rc: int = 0
+    clock_rc: int = 0
+    sm_clock: int = 2760
+    mem_clock: int = 13801
+    power_rc: int = 0
+    power_mw: int = 135_500
+    temp_rc: int = 0
+    temp_c: int = 61
+    reasons_rc: int = 0
+    reasons: int = 0x04
+    has_mem_v2: bool = True
+    mem_v2_rc: int = 0
+    mem_v2_mib: tuple[int, int, int] = (7000, 9000, 16000)
+    has_mem_v1: bool = True
+    mem_v1_rc: int = 0
+    mem_v1_mib: tuple[int, int, int] = (6500, 9500, 16000)
+    has_compute_procs: bool = True
+    proc_responses: list[tuple[int, int, list[tuple[int, int]]]] = field(default_factory=lambda: [(0, 0, [])])
+    shutdown_calls: int = 0
+    pci_calls: list[bytes] = field(default_factory=list)
+    index_calls: list[int] = field(default_factory=list)
+    mem_v2_versions_seen: list[int] = field(default_factory=list)
+    proc_caps_seen: list[int] = field(default_factory=list)
+    _proc_idx: int = 0
+
+    def __post_init__(self) -> None:
+        self.nvmlInit_v2 = _FakeNvmlFn(self._init)
+        self.nvmlShutdown = _FakeNvmlFn(self._shutdown)
+        self.nvmlDeviceGetHandleByIndex_v2 = _FakeNvmlFn(self._by_index)
+        self.nvmlDeviceGetClockInfo = _FakeNvmlFn(self._clock)
+        self.nvmlDeviceGetPowerUsage = _FakeNvmlFn(self._power)
+        self.nvmlDeviceGetTemperature = _FakeNvmlFn(self._temp)
+        self.nvmlDeviceGetCurrentClocksEventReasons = _FakeNvmlFn(self._reasons)
+        if self.has_pci:
+            self.nvmlDeviceGetHandleByPciBusId_v2 = _FakeNvmlFn(self._by_pci)
+        if self.has_mem_v2:
+            self.nvmlDeviceGetMemoryInfo_v2 = _FakeNvmlFn(self._mem_v2)
+        if self.has_mem_v1:
+            self.nvmlDeviceGetMemoryInfo = _FakeNvmlFn(self._mem_v1)
+        if self.has_compute_procs:
+            self.nvmlDeviceGetComputeRunningProcesses_v3 = _FakeNvmlFn(self._procs)
+
+    def _init(self) -> int:
+        return self.init_rc
+
+    def _shutdown(self) -> int:
+        self.shutdown_calls += 1
+        return 0
+
+    def _by_index(self, index: int, dev_ref: Any) -> int:
+        self.index_calls.append(index)
+        if self.index_rc == 0:
+            dev_ref._obj.value = self.handle_value
+        return self.index_rc
+
+    def _by_pci(self, pci_bytes: bytes, dev_ref: Any) -> int:
+        self.pci_calls.append(pci_bytes)
+        if self.pci_rc == 0:
+            dev_ref._obj.value = self.handle_value
+        return self.pci_rc
+
+    def _clock(self, _dev: Any, clock_type: int, val_ref: Any) -> int:
+        if self.clock_rc == 0:
+            val_ref._obj.value = self.sm_clock if clock_type == 1 else self.mem_clock
+        return self.clock_rc
+
+    def _power(self, _dev: Any, val_ref: Any) -> int:
+        if self.power_rc == 0:
+            val_ref._obj.value = self.power_mw
+        return self.power_rc
+
+    def _temp(self, _dev: Any, _sensor: int, val_ref: Any) -> int:
+        if self.temp_rc == 0:
+            val_ref._obj.value = self.temp_c
+        return self.temp_rc
+
+    def _reasons(self, _dev: Any, val_ref: Any) -> int:
+        if self.reasons_rc == 0:
+            val_ref._obj.value = self.reasons
+        return self.reasons_rc
+
+    def _mem_v2(self, _dev: Any, mem_ref: Any) -> int:
+        mem = mem_ref._obj
+        self.mem_v2_versions_seen.append(int(mem.version))
+        if self.mem_v2_rc == 0:
+            mib = 1024 * 1024
+            mem.used, mem.free, mem.total = (v * mib for v in self.mem_v2_mib)
+        return self.mem_v2_rc
+
+    def _mem_v1(self, _dev: Any, mem_ref: Any) -> int:
+        mem = mem_ref._obj
+        if self.mem_v1_rc == 0:
+            mib = 1024 * 1024
+            mem.used, mem.free, mem.total = (v * mib for v in self.mem_v1_mib)
+        return self.mem_v1_rc
+
+    def _procs(self, _dev: Any, count_ref: Any, buf: Any) -> int:
+        self.proc_caps_seen.append(int(count_ref._obj.value))
+        rc, out_count, items = self.proc_responses[min(self._proc_idx, len(self.proc_responses) - 1)]
+        self._proc_idx += 1
+        count_ref._obj.value = out_count
+        if rc == 0:
+            for idx, (pid, mem_bytes) in enumerate(items[: len(buf)]):
+                buf[idx].pid = pid
+                buf[idx].usedGpuMemory = mem_bytes
+        return rc
+
+
+def test_ctypes_nvml_backend_init_errors_and_device_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    def raise_oserror(_path: str) -> Any:
+        raise OSError("libnvidia-ml.so.1 missing")
+
+    monkeypatch.setattr(ctypes, "CDLL", raise_oserror)
+    with pytest.raises(NvmlUnavailableError, match="failed to load"):
+        CtypesNvmlBackend()
+
+    fallback_mon = NvmlMonitor.try_open()
+    assert fallback_mon.available is False
+    assert isinstance(fallback_mon._backend, NullNvmlBackend)
+    zero_snap = fallback_mon.read_snapshot(pid=1234)
+    assert zero_snap == NvmlSnapshot(0, 0, 0.0, 0, 0, 0.0, 0.0, 0.0)
+    fallback_mon.close()
+
+    init_fail_lib = _FakeNvmlLib(init_rc=99)
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: init_fail_lib)
+    with pytest.raises(NvmlUnavailableError, match="nvmlInit_v2 failed with status 99"):
+        CtypesNvmlBackend()
+    assert init_fail_lib.shutdown_calls == 0
+
+    idx_fail_lib = _FakeNvmlLib(index_rc=6)
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: idx_fail_lib)
+    with pytest.raises(NvmlUnavailableError, match="rc=6"):
+        CtypesNvmlBackend(device_index=2)
+    assert idx_fail_lib.index_calls == [2]
+    assert idx_fail_lib.shutdown_calls == 1
+
+    null_handle_lib = _FakeNvmlLib(index_rc=0, handle_value=0)
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: null_handle_lib)
+    with pytest.raises(NvmlUnavailableError, match="acquire NVML device handle"):
+        CtypesNvmlBackend()
+    assert null_handle_lib.shutdown_calls == 1
+
+    pci_lib = _FakeNvmlLib(has_pci=True)
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: pci_lib)
+    with NvmlMonitor.open(pci_bus_id="0000:01:00.0") as mon:
+        assert mon.available is True
+        assert pci_lib.pci_calls == [b"0000:01:00.0"]
+        assert pci_lib.index_calls == []
+    assert pci_lib.shutdown_calls == 1
+
+    no_pci_lib = _FakeNvmlLib(has_pci=False)
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: no_pci_lib)
+    backend = CtypesNvmlBackend(device_index=1, pci_bus_id="0000:01:00.0")
+    assert no_pci_lib.index_calls == [1]
+    backend.close()
+    backend.close()
+    assert no_pci_lib.shutdown_calls == 1
+
+
+def test_ctypes_nvml_backend_queries_memory_fallbacks_and_proc_resize(monkeypatch: pytest.MonkeyPatch) -> None:
+    mib = 1024 * 1024
+    my_pid = os.getpid()
+
+    # Happy path: v2 memory, all telemetry queries, and INSUFFICIENT_SIZE resize retry matching current PID.
+    full_lib = _FakeNvmlLib(
+        proc_responses=[
+            (_NVML_ERROR_INSUFFICIENT_SIZE, 24, []),
+            (0, 1, [(my_pid, 4096 * mib)]),
+        ]
+    )
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: full_lib)
+    with NvmlMonitor.try_open() as mon:
+        assert mon.available is True
+        dev_snap = mon.read_snapshot()
+        assert dev_snap == NvmlSnapshot(
+            sm_clock_mhz=2760,
+            mem_clock_mhz=13801,
+            power_w=135.5,
+            temp_c=61,
+            clocks_event_reasons=0x04,
+            vram_used_mib=7000.0,
+            vram_free_mib=9000.0,
+            vram_total_mib=16000.0,
+        )
+        assert full_lib.mem_v2_versions_seen == [_NVML_MEMORY_V2_VERSION]
+
+        pid_snap = mon.read_snapshot(pid=my_pid)
+        assert pid_snap.vram_used_mib == pytest.approx(4096.0)
+        assert full_lib.proc_caps_seen == [16, 32]
+
+    # Telemetry error return codes fall back to zero; v2 memory failure falls back to v1; unmatched PID falls back.
+    fallback_lib = _FakeNvmlLib(
+        clock_rc=3,
+        power_rc=3,
+        temp_rc=3,
+        reasons_rc=3,
+        mem_v2_rc=3,
+        mem_v1_mib=(6500, 9500, 16000),
+        proc_responses=[(0, 1, [(999_999, 1024 * mib)])],
+    )
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: fallback_lib)
+    with NvmlMonitor.open() as mon:
+        snap = mon.read_snapshot(pid=my_pid)
+        assert snap == NvmlSnapshot(0, 0, 0.0, 0, 0, 6500.0, 9500.0, 16000.0)
+
+    # Missing v2/v1 memory symbols -> (0, 0, 0); non-retryable compute_procs error -> fallback.
+    empty_mem_lib = _FakeNvmlLib(
+        has_mem_v2=False,
+        has_mem_v1=False,
+        proc_responses=[(99, 0, [])],
+    )
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: empty_mem_lib)
+    with NvmlMonitor.open() as mon:
+        assert mon.read_snapshot(pid=my_pid).vram_total_mib == 0.0
+
+    # Persistent INSUFFICIENT_SIZE exhausts 4 retries and missing compute_procs symbol returns None cleanly.
+    retry_exhaust_lib = _FakeNvmlLib(proc_responses=[(_NVML_ERROR_INSUFFICIENT_SIZE, 20, [])])
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: retry_exhaust_lib)
+    with NvmlMonitor.open() as mon:
+        snap_retry = mon.read_snapshot(pid=my_pid)
+        assert snap_retry.vram_used_mib == pytest.approx(7000.0)
+        assert len(retry_exhaust_lib.proc_caps_seen) == 4
+
+    no_procs_lib = _FakeNvmlLib(has_compute_procs=False)
+    monkeypatch.setattr(ctypes, "CDLL", lambda _path: no_procs_lib)
+    with NvmlMonitor.open() as mon:
+        assert mon.read_snapshot(pid=my_pid).vram_used_mib == pytest.approx(7000.0)
+
+
+def test_nvml_poller_error_paths_throttled_wait_and_malformed_proc(tmp_path: Path) -> None:
+    monitor = NvmlMonitor(_FakeNvmlBackend([NvmlSnapshot(2700, 13801, 50.0, 45, 0, 500.0)]))
+
+    with pytest.raises(ValueError, match="interval_s must be > 0"):
+        VramPeakPoller(monitor, interval_s=0.0)
+
+    poller = VramPeakPoller(monitor, interval_s=0.01)
+    initial_summary = poller.summary
+    assert initial_summary is None
+    with pytest.raises(RuntimeError, match="was not started"):
+        poller.stop()
+
+    poller.start()
+    try:
+        with pytest.raises(RuntimeError, match="already running"):
+            poller.start()
+    finally:
+        summary = poller.stop()
+    assert poller.summary == summary
+
+    # Context manager __exit__ automatically stops the poller when stop() was not called manually.
+    with VramPeakPoller(monitor, interval_s=0.01) as auto_poller:
+        before_exit = auto_poller.summary
+        assert before_exit is None
+    after_exit = auto_poller.summary
+    assert after_exit is not None
+    assert after_exit.vram_peak_mib == pytest.approx(500.0)
+
+    # wait_for_clean_vram raises when VRAM is clean but GPU stays thermally throttled.
+    hot_monitor = NvmlMonitor(_FakeNvmlBackend([NvmlSnapshot(1800, 13801, 90.0, 86, 0x40, 100.0)]))
+    with pytest.raises(RuntimeError, match="throttled"):
+        wait_for_clean_vram(hot_monitor, max_used_mib=400.0, timeout_s=0.03, poll_interval_s=0.01)
+
+    # Malformed /proc entries and missing proc_root are skipped cleanly without raising.
+    proc_root = tmp_path / "bad_proc"
+    proc_root.mkdir()
+    (proc_root / "101").mkdir()  # missing stat file -> OSError branch
+    (proc_root / "102").mkdir()
+    (proc_root / "102" / "stat").write_text("102 malformed no parens", encoding="utf-8")
+    (proc_root / "103").mkdir()
+    (proc_root / "103" / "stat").write_text("103 (short) S 100\n", encoding="utf-8")
+    (proc_root / "104").mkdir()
+    (proc_root / "104" / "stat").write_text("104 (badint) S nope bad\n", encoding="utf-8")
+    assert collect_process_tree_pids(100, proc_root=proc_root) == {100}
+    assert collect_process_tree_pids(100, proc_root=tmp_path / "nonexistent_proc") == {100}

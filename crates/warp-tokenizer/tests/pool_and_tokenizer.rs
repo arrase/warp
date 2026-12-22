@@ -1,7 +1,7 @@
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use warp_tokenizer::gemma4::{
@@ -57,6 +57,37 @@ async fn pool_inline_fast_path_and_private_rayon_threads() {
         .await
         .expect("forced pool task succeeds");
     assert!(forced_name.starts_with("warp-tok-"));
+}
+
+fn wait_for_midflight_cancel(
+    stage1_tx: tokio::sync::oneshot::Sender<()>,
+    proceed_rx: std::sync::mpsc::Receiver<()>,
+    observed_cancel: &AtomicBool,
+    done_tx: tokio::sync::oneshot::Sender<()>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<(), TokenizerError> {
+    let _ = stage1_tx.send(());
+    let _ = proceed_rx.recv();
+    let res = if is_cancelled() {
+        observed_cancel.store(true, Ordering::SeqCst);
+        Err(TokenizerError::Cancelled)
+    } else {
+        Ok(())
+    };
+    let _ = done_tx.send(());
+    res
+}
+
+fn bounded_rayon_work(
+    active: &AtomicUsize,
+    peak: &AtomicUsize,
+    barrier: &Barrier,
+) -> Result<(), TokenizerError> {
+    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+    peak.fetch_max(cur, Ordering::SeqCst);
+    barrier.wait();
+    active.fetch_sub(1, Ordering::SeqCst);
+    Ok(())
 }
 
 #[tokio::test]
@@ -119,26 +150,27 @@ async fn pool_cancellation_aborts_queued_and_multistage_work() {
     let observed_cancel = Arc::new(AtomicBool::new(false));
     let observed_clone = Arc::clone(&observed_cancel);
     let (stage1_tx, stage1_rx) = tokio::sync::oneshot::channel::<()>();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let stage_pool = Arc::clone(&pool);
     let stage_handle = tokio::spawn(async move {
         stage_pool
             .run(100, true, move |is_cancelled| {
-                let _ = stage1_tx.send(());
-                for _ in 0..200 {
-                    if is_cancelled() {
-                        observed_clone.store(true, Ordering::SeqCst);
-                        return Err(TokenizerError::Cancelled);
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Ok(())
+                wait_for_midflight_cancel(
+                    stage1_tx,
+                    proceed_rx,
+                    &observed_clone,
+                    done_tx,
+                    is_cancelled,
+                )
             })
             .await
     });
     stage1_rx.await.expect("stage 1 entered");
     stage_handle.abort();
     let _ = stage_handle.await;
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = proceed_tx.send(());
+    done_rx.await.expect("stage 2 completed");
     assert!(
         observed_cancel.load(Ordering::SeqCst),
         "in-flight task must observe cancellation via closure"
@@ -194,26 +226,22 @@ async fn pool_semaphore_bounds_inflight_queue() {
 
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Barrier::new(2));
     let mut handles = Vec::new();
     for _ in 0..8 {
         let p = Arc::clone(&pool);
         let a = Arc::clone(&active);
         let pk = Arc::clone(&peak);
+        let b = Arc::clone(&barrier);
         handles.push(tokio::spawn(async move {
-            p.run(100, true, move |_| {
-                let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
-                pk.fetch_max(cur, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(10));
-                a.fetch_sub(1, Ordering::SeqCst);
-                Ok(())
-            })
-            .await
+            p.run(100, true, move |_| bounded_rayon_work(&a, &pk, &b))
+                .await
         }));
     }
     for h in handles {
         h.await.expect("join").expect("task ok");
     }
-    assert!(peak.load(Ordering::SeqCst) <= 2);
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
 }
 
 #[test]

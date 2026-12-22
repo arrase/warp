@@ -560,77 +560,80 @@ impl CancelOnDropStream {
         let ev = item.event;
         let kind = ev.event_kind;
         let is_finished = (ev.flags & sys::WARP_EVENT_FLAG_FINISHED) != 0;
-        let finish_reason = ev.finish_reason;
 
-        if kind == sys::WARP_EVENT_ERROR as u8
-            || (kind == sys::WARP_EVENT_COMPLETE as u8 && is_error_finish_reason(finish_reason))
-            || (is_finished && is_error_finish_reason(finish_reason))
-        {
+        if is_terminal_error_event(&ev, is_finished) {
             self.finalize_error(event_to_api_error(&ev));
             return;
         }
 
         if kind == sys::WARP_EVENT_TOKEN as u8 {
-            self.lifecycle.observe_first_token();
-            if ev.token_id >= 0 {
-                self.completion_tokens = self.completion_tokens.saturating_add(1);
-                if is_reasoning_phase(ev.reasoning_phase) {
-                    self.reasoning_tokens = self.reasoning_tokens.saturating_add(1);
-                }
-            }
-            if ev.aux_u32 > 0 {
-                self.cached_tokens = ev.aux_u32;
-            }
+            self.process_token_event(item, is_finished);
+        } else if kind == sys::WARP_EVENT_COMPLETE as u8 || is_finished {
+            self.finalize_stream(ev.finish_reason, false);
+        }
+    }
 
-            let raw_bytes = self.model.token_bytes(ev.token_id);
-            let mut deltas = Vec::new();
-            self.parser.push_token(ev.token_id, raw_bytes, &mut deltas);
+    fn process_token_event(&mut self, item: ReceivedEvent, is_finished: bool) {
+        let ev = item.event;
+        self.lifecycle.observe_first_token();
+        record_token_usage(
+            &ev,
+            &mut self.completion_tokens,
+            &mut self.reasoning_tokens,
+            &mut self.cached_tokens,
+        );
 
-            let token_logprob = if self.include_logprobs
-                && is_logprob_eligible(&ev, is_finished, self.model.as_ref(), &self.parser)
-            {
-                Some(build_token_logprob(
-                    &ev,
-                    raw_bytes,
-                    &item.top_logprobs,
-                    self.model.as_ref(),
-                ))
-            } else {
-                None
-            };
+        let raw_bytes = self.model.token_bytes(ev.token_id);
+        let mut deltas = Vec::new();
+        self.parser.push_token(ev.token_id, raw_bytes, &mut deltas);
 
-            let chunk_delta = build_chunk_delta(deltas, &mut self.stop_matcher);
-            let emitted_any = !chunk_delta.is_empty();
+        let token_logprob = maybe_build_token_logprob(
+            self.include_logprobs,
+            &ev,
+            is_finished,
+            raw_bytes,
+            &item.top_logprobs,
+            self.model.as_ref(),
+            &self.parser,
+        );
 
-            if self.stop_matcher.matched {
-                if emitted_any {
-                    if let Some(lp) = token_logprob {
-                        self.pending_logprobs.push(lp);
-                    }
-                    let logprobs = take_logprobs_if_any(&mut self.pending_logprobs);
-                    self.push_delta_chunk(chunk_delta, logprobs, None);
-                } else {
-                    self.pending_logprobs.clear();
-                }
-                self.lifecycle.trigger_cancel_early();
-                self.finalize_stream(sys::WARP_FINISH_STOP as u8, true);
-                return;
-            }
+        let chunk_delta = build_chunk_delta(deltas, &mut self.stop_matcher);
+        let emitted_any = !chunk_delta.is_empty();
 
+        if self.stop_matcher.matched {
+            self.finish_on_stop_sequence(chunk_delta, emitted_any, token_logprob);
+            return;
+        }
+
+        if let Some(lp) = token_logprob {
+            self.pending_logprobs.push(lp);
+        }
+        if emitted_any {
+            let logprobs = take_logprobs_if_any(&mut self.pending_logprobs);
+            self.push_delta_chunk(chunk_delta, logprobs, None);
+        }
+        if is_finished {
+            self.finalize_stream(ev.finish_reason, false);
+        }
+    }
+
+    fn finish_on_stop_sequence(
+        &mut self,
+        chunk_delta: ChunkDelta,
+        emitted_any: bool,
+        token_logprob: Option<TokenLogprob>,
+    ) {
+        if emitted_any {
             if let Some(lp) = token_logprob {
                 self.pending_logprobs.push(lp);
             }
-            if emitted_any {
-                let logprobs = take_logprobs_if_any(&mut self.pending_logprobs);
-                self.push_delta_chunk(chunk_delta, logprobs, None);
-            }
-
-            if is_finished {
-                self.finalize_stream(finish_reason, false);
-            }
-        } else if kind == sys::WARP_EVENT_COMPLETE as u8 || is_finished {
-            self.finalize_stream(finish_reason, false);
+            let logprobs = take_logprobs_if_any(&mut self.pending_logprobs);
+            self.push_delta_chunk(chunk_delta, logprobs, None);
+        } else {
+            self.pending_logprobs.clear();
         }
+        self.lifecycle.trigger_cancel_early();
+        self.finalize_stream(sys::WARP_FINISH_STOP as u8, true);
     }
 
     fn finalize_error(&mut self, err: ApiError) {
@@ -643,7 +646,7 @@ impl CancelOnDropStream {
             status = err.status.as_u16(),
             error_type = %err.body.error_type,
             code = ?err.body.code,
-            message = %err.body.message,
+            error_message = %err.body.message,
             "streaming generation terminated with error"
         );
         self.lifecycle.mark_finished(self.completion_tokens);
@@ -759,6 +762,277 @@ impl Stream for CancelOnDropStream {
     }
 }
 
+struct NonStreamingCollector {
+    model: Arc<dyn ModelHandle>,
+    include_logprobs: bool,
+    stop_matcher: StopMatcher,
+    parser: Gemma4StreamParser,
+    content: String,
+    reasoning: String,
+    raw_tool_calls: Vec<ToolCall>,
+    collected_logprobs: Vec<TokenLogprob>,
+    pending_logprobs: Vec<TokenLogprob>,
+    completion_tokens: u32,
+    reasoning_tokens: u32,
+    cached_tokens: u32,
+    raw_finish: u8,
+    stopped_by_sequence: bool,
+    saw_terminal: bool,
+}
+
+impl NonStreamingCollector {
+    fn new(
+        model: Arc<dyn ModelHandle>,
+        include_logprobs: bool,
+        stop_matcher: StopMatcher,
+        parser: Gemma4StreamParser,
+    ) -> Self {
+        Self {
+            model,
+            include_logprobs,
+            stop_matcher,
+            parser,
+            content: String::new(),
+            reasoning: String::new(),
+            raw_tool_calls: Vec::new(),
+            collected_logprobs: Vec::new(),
+            pending_logprobs: Vec::new(),
+            completion_tokens: 0,
+            reasoning_tokens: 0,
+            cached_tokens: 0,
+            raw_finish: sys::WARP_FINISH_STOP as u8,
+            stopped_by_sequence: false,
+            saw_terminal: false,
+        }
+    }
+
+    fn process_event(
+        &mut self,
+        item: ReceivedEvent,
+        lifecycle: &mut RequestLifecycleGuard,
+    ) -> Result<bool, ApiError> {
+        let ev = item.event;
+        let is_finished = (ev.flags & sys::WARP_EVENT_FLAG_FINISHED) != 0;
+
+        if is_terminal_error_event(&ev, is_finished) {
+            lifecycle.mark_finished(self.completion_tokens);
+            return Err(event_to_api_error(&ev));
+        }
+
+        if ev.event_kind == sys::WARP_EVENT_TOKEN as u8 {
+            return Ok(self.process_token_event(item, is_finished, lifecycle));
+        }
+        if ev.event_kind == sys::WARP_EVENT_COMPLETE as u8 || is_finished {
+            self.saw_terminal = true;
+            self.raw_finish = ev.finish_reason;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn process_token_event(
+        &mut self,
+        item: ReceivedEvent,
+        is_finished: bool,
+        lifecycle: &mut RequestLifecycleGuard,
+    ) -> bool {
+        let ev = item.event;
+        lifecycle.observe_first_token();
+        record_token_usage(
+            &ev,
+            &mut self.completion_tokens,
+            &mut self.reasoning_tokens,
+            &mut self.cached_tokens,
+        );
+
+        let raw_bytes = self.model.token_bytes(ev.token_id);
+        let mut deltas = Vec::new();
+        self.parser.push_token(ev.token_id, raw_bytes, &mut deltas);
+
+        let token_logprob = maybe_build_token_logprob(
+            self.include_logprobs,
+            &ev,
+            is_finished,
+            raw_bytes,
+            &item.top_logprobs,
+            self.model.as_ref(),
+            &self.parser,
+        );
+
+        let emitted_any = accumulate_non_streaming_deltas(
+            deltas,
+            &mut self.stop_matcher,
+            &mut self.content,
+            &mut self.reasoning,
+            &mut self.raw_tool_calls,
+        );
+
+        if self.stop_matcher.matched {
+            self.commit_stop_sequence(emitted_any, token_logprob, lifecycle);
+            return true;
+        }
+
+        if let Some(lp) = token_logprob {
+            self.pending_logprobs.push(lp);
+        }
+        if emitted_any {
+            self.collected_logprobs.append(&mut self.pending_logprobs);
+        }
+
+        if is_finished {
+            self.saw_terminal = true;
+            self.raw_finish = ev.finish_reason;
+            return true;
+        }
+        false
+    }
+
+    fn commit_stop_sequence(
+        &mut self,
+        emitted_any: bool,
+        token_logprob: Option<TokenLogprob>,
+        lifecycle: &mut RequestLifecycleGuard,
+    ) {
+        if emitted_any {
+            if let Some(lp) = token_logprob {
+                self.pending_logprobs.push(lp);
+            }
+            self.collected_logprobs.append(&mut self.pending_logprobs);
+        } else {
+            self.pending_logprobs.clear();
+        }
+        self.stopped_by_sequence = true;
+        self.saw_terminal = true;
+        self.raw_finish = sys::WARP_FINISH_STOP as u8;
+        lifecycle.trigger_cancel_early();
+    }
+
+    fn flush_tail(&mut self) {
+        if self.stopped_by_sequence {
+            return;
+        }
+        let mut tail = Vec::new();
+        self.parser.finish(&mut tail);
+        let emitted_tail = accumulate_non_streaming_deltas(
+            tail,
+            &mut self.stop_matcher,
+            &mut self.content,
+            &mut self.reasoning,
+            &mut self.raw_tool_calls,
+        );
+        let flushed = self.stop_matcher.finish();
+        if !flushed.is_empty() {
+            self.content.push_str(&flushed);
+        }
+        if emitted_tail || !flushed.is_empty() {
+            self.collected_logprobs.append(&mut self.pending_logprobs);
+        }
+    }
+
+    fn into_response(
+        self,
+        external_id: String,
+        model_id: String,
+        created: u64,
+        prompt_tokens: u32,
+        finish_reason: &'static str,
+        completed_count: u32,
+    ) -> ChatCompletionResponse {
+        let tool_calls = filter_completed_tool_calls(self.raw_tool_calls, completed_count);
+        let message_content = if self.content.is_empty() && tool_calls.is_some() {
+            None
+        } else {
+            Some(self.content)
+        };
+        let message_reasoning = (!self.reasoning.is_empty()).then_some(self.reasoning);
+        let logprobs = self.include_logprobs.then_some(LogprobsContent {
+            content: self.collected_logprobs,
+        });
+
+        ChatCompletionResponse {
+            id: external_id,
+            object: "chat.completion",
+            created,
+            model: model_id,
+            choices: vec![ChatCompletionChoice {
+                index: 0,
+                message: ResponseMessage {
+                    role: "assistant",
+                    content: message_content,
+                    reasoning: message_reasoning,
+                    tool_calls,
+                },
+                logprobs,
+                finish_reason: finish_reason.to_owned(),
+            }],
+            usage: Usage::new(
+                prompt_tokens,
+                self.completion_tokens,
+                self.cached_tokens,
+                self.reasoning_tokens,
+            ),
+        }
+    }
+}
+
+fn filter_completed_tool_calls(
+    raw_tool_calls: Vec<ToolCall>,
+    completed_count: u32,
+) -> Option<Vec<ToolCall>> {
+    if completed_count == 0 {
+        return None;
+    }
+    let valid: Vec<ToolCall> = raw_tool_calls
+        .into_iter()
+        .filter(|tc| {
+            serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                .is_ok_and(|v| v.is_object())
+        })
+        .take(completed_count as usize)
+        .collect();
+    (!valid.is_empty()).then_some(valid)
+}
+
+fn is_terminal_error_event(ev: &EventFields, is_finished: bool) -> bool {
+    ev.event_kind == sys::WARP_EVENT_ERROR as u8
+        || (ev.event_kind == sys::WARP_EVENT_COMPLETE as u8
+            && is_error_finish_reason(ev.finish_reason))
+        || (is_finished && is_error_finish_reason(ev.finish_reason))
+}
+
+fn record_token_usage(
+    ev: &EventFields,
+    completion_tokens: &mut u32,
+    reasoning_tokens: &mut u32,
+    cached_tokens: &mut u32,
+) {
+    if ev.token_id >= 0 {
+        *completion_tokens = completion_tokens.saturating_add(1);
+        if is_reasoning_phase(ev.reasoning_phase) {
+            *reasoning_tokens = reasoning_tokens.saturating_add(1);
+        }
+    }
+    if ev.aux_u32 > 0 {
+        *cached_tokens = ev.aux_u32;
+    }
+}
+
+fn maybe_build_token_logprob(
+    include_logprobs: bool,
+    ev: &EventFields,
+    is_finished: bool,
+    raw_bytes: &[u8],
+    top_logprobs: &EventTopLogprobs,
+    model: &dyn ModelHandle,
+    parser: &Gemma4StreamParser,
+) -> Option<TokenLogprob> {
+    if include_logprobs && is_logprob_eligible(ev, is_finished, model, parser) {
+        Some(build_token_logprob(ev, raw_bytes, top_logprobs, model))
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn collect_non_streaming(
     mut rx: EventStreamRx,
@@ -769,198 +1043,40 @@ async fn collect_non_streaming(
     created: u64,
     prompt_tokens: u32,
     include_logprobs: bool,
-    mut stop_matcher: StopMatcher,
-    mut parser: Gemma4StreamParser,
+    stop_matcher: StopMatcher,
+    parser: Gemma4StreamParser,
 ) -> Result<ChatCompletionResponse, ApiError> {
-    let mut content = String::new();
-    let mut reasoning = String::new();
-    let mut raw_tool_calls: Vec<ToolCall> = Vec::new();
-    let mut collected_logprobs: Vec<TokenLogprob> = Vec::new();
-    let mut pending_logprobs: Vec<TokenLogprob> = Vec::new();
-    let mut completion_tokens = 0u32;
-    let mut reasoning_tokens = 0u32;
-    let mut cached_tokens = 0u32;
-    let mut raw_finish = sys::WARP_FINISH_STOP as u8;
-    let mut stopped_by_sequence = false;
-    let mut saw_terminal = false;
+    let mut collector = NonStreamingCollector::new(model, include_logprobs, stop_matcher, parser);
 
     while let Some(item) = rx.recv().await {
-        let ev = item.event;
-        let is_finished = (ev.flags & sys::WARP_EVENT_FLAG_FINISHED) != 0;
-
-        if ev.event_kind == sys::WARP_EVENT_ERROR as u8
-            || (ev.event_kind == sys::WARP_EVENT_COMPLETE as u8
-                && is_error_finish_reason(ev.finish_reason))
-            || (is_finished && is_error_finish_reason(ev.finish_reason))
-        {
-            lifecycle.mark_finished(completion_tokens);
-            return Err(event_to_api_error(&ev));
-        }
-
-        if ev.event_kind == sys::WARP_EVENT_TOKEN as u8 {
-            lifecycle.observe_first_token();
-            if ev.token_id >= 0 {
-                completion_tokens = completion_tokens.saturating_add(1);
-                if is_reasoning_phase(ev.reasoning_phase) {
-                    reasoning_tokens = reasoning_tokens.saturating_add(1);
-                }
-            }
-            if ev.aux_u32 > 0 {
-                cached_tokens = ev.aux_u32;
-            }
-
-            let raw_bytes = model.token_bytes(ev.token_id);
-            let mut deltas = Vec::new();
-            parser.push_token(ev.token_id, raw_bytes, &mut deltas);
-
-            let token_logprob = if include_logprobs
-                && is_logprob_eligible(&ev, is_finished, model.as_ref(), &parser)
-            {
-                Some(build_token_logprob(
-                    &ev,
-                    raw_bytes,
-                    &item.top_logprobs,
-                    model.as_ref(),
-                ))
-            } else {
-                None
-            };
-
-            let emitted_any = accumulate_non_streaming_deltas(
-                deltas,
-                &mut stop_matcher,
-                &mut content,
-                &mut reasoning,
-                &mut raw_tool_calls,
-            );
-
-            if stop_matcher.matched {
-                if emitted_any {
-                    if let Some(lp) = token_logprob {
-                        pending_logprobs.push(lp);
-                    }
-                    collected_logprobs.append(&mut pending_logprobs);
-                } else {
-                    pending_logprobs.clear();
-                }
-                stopped_by_sequence = true;
-                saw_terminal = true;
-                raw_finish = sys::WARP_FINISH_STOP as u8;
-                lifecycle.trigger_cancel_early();
-                break;
-            }
-
-            if let Some(lp) = token_logprob {
-                pending_logprobs.push(lp);
-            }
-            if emitted_any {
-                collected_logprobs.append(&mut pending_logprobs);
-            }
-
-            if is_finished {
-                saw_terminal = true;
-                raw_finish = ev.finish_reason;
-                break;
-            }
-        } else if ev.event_kind == sys::WARP_EVENT_COMPLETE as u8 || is_finished {
-            saw_terminal = true;
-            raw_finish = ev.finish_reason;
+        if collector.process_event(item, &mut lifecycle)? {
             break;
         }
     }
 
-    if !saw_terminal {
-        lifecycle.mark_finished(completion_tokens);
+    if !collector.saw_terminal {
+        lifecycle.mark_finished(collector.completion_tokens);
         return Err(ApiError::internal("generation terminated unexpectedly"));
     }
 
-    if !stopped_by_sequence {
-        let mut tail = Vec::new();
-        parser.finish(&mut tail);
-        let emitted_tail = accumulate_non_streaming_deltas(
-            tail,
-            &mut stop_matcher,
-            &mut content,
-            &mut reasoning,
-            &mut raw_tool_calls,
-        );
-        let flushed = stop_matcher.finish();
-        if !flushed.is_empty() {
-            content.push_str(&flushed);
-        }
-        if emitted_tail || !flushed.is_empty() {
-            collected_logprobs.append(&mut pending_logprobs);
-        }
-    }
+    collector.flush_tail();
 
-    let completed_count = parser.completed_tool_calls();
+    let completed_count = collector.parser.completed_tool_calls();
     let finish_reason = resolve_finish_reason(
-        raw_finish,
-        stopped_by_sequence || stop_matcher.matched,
+        collector.raw_finish,
+        collector.stopped_by_sequence || collector.stop_matcher.matched,
         completed_count,
     );
-    lifecycle.mark_finished(completion_tokens);
+    lifecycle.mark_finished(collector.completion_tokens);
 
-    // Exclude any incomplete/truncated tool calls from non-streaming message.tool_calls.
-    let valid_tool_calls: Vec<ToolCall> = if completed_count == 0 {
-        Vec::new()
-    } else {
-        raw_tool_calls
-            .into_iter()
-            .filter(|tc| {
-                serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
-                    .is_ok_and(|v| v.is_object())
-            })
-            .take(completed_count as usize)
-            .collect()
-    };
-
-    let tool_calls = if valid_tool_calls.is_empty() {
-        None
-    } else {
-        Some(valid_tool_calls)
-    };
-    let message_content = if content.is_empty() && tool_calls.is_some() {
-        None
-    } else {
-        Some(content)
-    };
-    let message_reasoning = if reasoning.is_empty() {
-        None
-    } else {
-        Some(reasoning)
-    };
-    let logprobs = if include_logprobs {
-        Some(LogprobsContent {
-            content: collected_logprobs,
-        })
-    } else {
-        None
-    };
-
-    Ok(ChatCompletionResponse {
-        id: external_id,
-        object: "chat.completion",
+    Ok(collector.into_response(
+        external_id,
+        model_id,
         created,
-        model: model_id,
-        choices: vec![ChatCompletionChoice {
-            index: 0,
-            message: ResponseMessage {
-                role: "assistant",
-                content: message_content,
-                reasoning: message_reasoning,
-                tool_calls,
-            },
-            logprobs,
-            finish_reason: finish_reason.to_owned(),
-        }],
-        usage: Usage::new(
-            prompt_tokens,
-            completion_tokens,
-            cached_tokens,
-            reasoning_tokens,
-        ),
-    })
+        prompt_tokens,
+        finish_reason,
+        completed_count,
+    ))
 }
 
 fn accumulate_non_streaming_deltas(

@@ -240,28 +240,37 @@ async def _read_sse_until_eof(reader: asyncio.StreamReader) -> list[tuple[int, b
     return raw_frames
 
 
+def _is_non_empty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
+def _inspect_tool_call_item(item: object, seen_indices: set[int]) -> tuple[bool, int]:
+    if not isinstance(item, dict):
+        return False, 0
+    func = item.get("function")
+    if not isinstance(func, dict):
+        return False, 0
+    has_name = _is_non_empty_str(func.get("name"))
+    has_args = _is_non_empty_str(func.get("arguments"))
+    if not (has_name or has_args):
+        return False, 0
+    idx = item.get("index")
+    if type(idx) is int:
+        seen_indices.add(idx)
+        return True, 0
+    return True, 1 if has_name else 0
+
+
 def _has_tool_call_delta(tool_calls: object, seen_indices: set[int]) -> tuple[bool, int]:
     if not isinstance(tool_calls, list):
         return False, 0
     token_bearing = False
     untagged = 0
     for item in tool_calls:
-        if not isinstance(item, dict):
-            continue
-        func = item.get("function")
-        if not isinstance(func, dict):
-            continue
-        name = func.get("name")
-        arguments = func.get("arguments")
-        has_name = isinstance(name, str) and bool(name)
-        has_args = isinstance(arguments, str) and bool(arguments)
-        if has_name or has_args:
+        item_bearing, item_untagged = _inspect_tool_call_item(item, seen_indices)
+        if item_bearing:
             token_bearing = True
-            idx = item.get("index")
-            if isinstance(idx, int) and not isinstance(idx, bool):
-                seen_indices.add(idx)
-            elif has_name:
-                untagged += 1
+        untagged += item_untagged
     return token_bearing, untagged
 
 
@@ -311,6 +320,35 @@ def _inspect_choice_delta(
     return finish_reason, is_token_bearing, added_untagged
 
 
+def _decode_sse_frame(raw_payload: bytes) -> dict[str, Any] | None:
+    if not raw_payload or raw_payload == _SSE_DONE_BYTES:
+        return None
+    frame = json.loads(raw_payload)
+    return frame if isinstance(frame, dict) else None
+
+
+def _first_choice_dict(frame: dict[str, Any]) -> dict[str, Any] | None:
+    choices = frame.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        return choices[0]
+    return None
+
+
+def _compute_stream_timings(
+    token_ts_ns: list[int],
+    t_start_ns: int,
+    t_end_ns: int,
+) -> tuple[float, float, int, int, list[float]]:
+    e2e_ms = max(0.0, (t_end_ns - t_start_ns) / 1e6)
+    if not token_ts_ns:
+        return e2e_ms, e2e_ms, 0, 0, []
+    first_token_ns = token_ts_ns[0]
+    last_token_ns = token_ts_ns[-1]
+    ttft_ms = max(0.0, (first_token_ns - t_start_ns) / 1e6)
+    itl_ms_list = [max(0.0, (token_ts_ns[i] - token_ts_ns[i - 1]) / 1e6) for i in range(1, len(token_ts_ns))]
+    return ttft_ms, e2e_ms, first_token_ns, last_token_ns, itl_ms_list
+
+
 def parse_sse_frames(
     raw_frames: list[tuple[int, bytes]],
     *,
@@ -330,12 +368,9 @@ def parse_sse_frames(
     untagged_tool_calls = 0
 
     for ts_ns, raw_payload in raw_frames:
-        if not raw_payload or raw_payload == _SSE_DONE_BYTES:
+        frame = _decode_sse_frame(raw_payload)
+        if frame is None:
             continue
-        frame = json.loads(raw_payload)
-        if not isinstance(frame, dict):
-            continue
-
         prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens = _extract_usage_counts(
             frame.get("usage"),
             prompt_tokens,
@@ -343,12 +378,11 @@ def parse_sse_frames(
             cached_tokens,
             reasoning_tokens,
         )
-
-        choices = frame.get("choices")
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        choice = _first_choice_dict(frame)
+        if choice is None:
             continue
         frame_finish, is_token_bearing, added_untagged = _inspect_choice_delta(
-            choices[0],
+            choice,
             content_parts,
             seen_tool_indices,
         )
@@ -358,11 +392,11 @@ def parse_sse_frames(
         if is_token_bearing:
             token_ts_ns.append(ts_ns)
 
-    e2e_ms = max(0.0, (t_end_ns - t_start_ns) / 1e6)
-    first_token_ns = token_ts_ns[0] if token_ts_ns else 0
-    last_token_ns = token_ts_ns[-1] if token_ts_ns else 0
-    ttft_ms = max(0.0, (first_token_ns - t_start_ns) / 1e6) if token_ts_ns else e2e_ms
-    itl_ms_list = [max(0.0, (token_ts_ns[i] - token_ts_ns[i - 1]) / 1e6) for i in range(1, len(token_ts_ns))]
+    ttft_ms, e2e_ms, first_token_ns, last_token_ns, itl_ms_list = _compute_stream_timings(
+        token_ts_ns,
+        t_start_ns,
+        t_end_ns,
+    )
 
     return StreamMetrics(
         ttft_ms=ttft_ms,
@@ -482,7 +516,7 @@ class KeepAliveHttpClient:
             except TimeoutError:
                 await conn.close()
                 raise
-            except (ConnectionError, OSError, asyncio.IncompleteReadError):
+            except (OSError, asyncio.IncompleteReadError):
                 await conn.close()
                 if not reused:
                     raise

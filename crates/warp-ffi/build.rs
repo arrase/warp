@@ -37,7 +37,7 @@ fn emit_archive(path: &Path, search_dirs: &mut HashSet<PathBuf>) {
 
     let file_name = path
         .file_name()
-        .and_then(|s| s.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .expect("static archive filename must be valid UTF-8");
     println!("cargo::rustc-link-lib=static:-bundle,+verbatim={file_name}");
 }

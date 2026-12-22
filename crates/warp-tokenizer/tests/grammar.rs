@@ -972,3 +972,239 @@ fn grammar_all_of_ref_chains_nested_sticky_additional_and_indirect_cycles() {
         "<|tool_call>call:list{head:{next:{next:null,val:2},val:1}}<tool_call|>",
     );
 }
+
+#[test]
+fn grammar_comprehensive_schema_keywords_and_error_paths() {
+    let tok = common::synthetic_tokenizer();
+    let compiler = Gemma4GrammarCompiler::from_tokenizer(&tok).expect("compiler");
+    assert!(!compiler.llg_tokenizer().as_ptr().is_null());
+
+    // 1. ResponseFormat::Text, JsonSchema bool/object/invalid.
+    let text_rf = compiler
+        .compile_response_format(&ResponseFormat::Text, true)
+        .expect("text format");
+    assert!(text_rf.matcher.is_none());
+    assert!(text_rf.grammar_after_thought);
+
+    let schema_rf = compiler
+        .compile_response_format(
+            &ResponseFormat::JsonSchema {
+                schema: json!({
+                    "type": "object",
+                    "properties": { "b": { "type": "array", "items": { "type": "integer" } }, "a": true },
+                    "required": ["a", "b"]
+                }),
+            },
+            false,
+        )
+        .expect("valid json schema compiles");
+    assert!(schema_rf.matcher.is_some());
+
+    assert!(matches!(
+        compiler.compile_response_format(&ResponseFormat::JsonSchema { schema: json!(42) }, false),
+        Err(TokenizerError::BadRequest(_))
+    ));
+
+    // 2. Empty tools with Auto -> None matcher; translate_tools_to_lark error branches.
+    let empty_auto = compiler
+        .compile_tools(&[], &ToolChoice::Auto, false, false)
+        .expect("empty auto ok");
+    assert!(empty_auto.matcher.is_none());
+
+    assert!(translate_tools_to_lark(&[], &ToolChoice::None, false).is_err());
+    assert!(translate_tools_to_lark(&[], &ToolChoice::Named("x".into()), false).is_err());
+
+    let dup_a = make_tool("dup", json!({}));
+    let dup_b = make_tool("dup", json!({}));
+    assert!(translate_tools_to_lark(&[dup_a, dup_b], &ToolChoice::Required, false).is_err());
+
+    for bad_name in ["", "has space", "a:b", "a{b}", "a\nb"] {
+        let t = make_tool(bad_name, json!({}));
+        assert!(
+            translate_tools_to_lark(&[t], &ToolChoice::Required, false).is_err(),
+            "bad name `{bad_name}` must fail"
+        );
+    }
+
+    // Single tool with parallel=true, None/Null/empty parameters, and invalid parameter types.
+    let no_params = ToolDefinition {
+        kind: "function".to_owned(),
+        function: ToolFunctionDefinition {
+            name: "nop".to_owned(),
+            description: None,
+            parameters: None,
+        },
+    };
+    let lark_par = translate_tools_to_lark(&[no_params], &ToolChoice::Required, true).unwrap();
+    assert!(lark_par.contains("start: tool_call_0+"));
+
+    let null_params = make_tool("null_p", serde_json::Value::Null);
+    assert!(translate_tools_to_lark(&[null_params], &ToolChoice::Required, false).is_ok());
+    let non_obj_params = make_tool("bad_p", json!(123));
+    assert!(translate_tools_to_lark(&[non_obj_params], &ToolChoice::Required, false).is_err());
+    let wrong_root_type = make_tool("bad_root", json!({"type": "array"}));
+    assert!(translate_tools_to_lark(&[wrong_root_type], &ToolChoice::Required, false).is_err());
+
+    // 3. Const values (null, bool, number, empty/escaped string, empty/non-empty array/object),
+    // enums (empty string only, empty + dupes, mixed types), refs, inferred types, strings/arrays,
+    // and unsafe object keys.
+    let const_enum_tool = make_tool(
+        "const_enum",
+        json!({
+            "type": "object",
+            "$defs": {
+                "arr": [{ "type": "integer" }],
+                "a/b~c": { "type": "boolean" }
+            },
+            "properties": {
+                "c_null": { "const": null },
+                "c_true": { "const": true },
+                "c_false": { "const": false },
+                "c_num": { "const": -3.5 },
+                "c_empty_str": { "const": "" },
+                "c_esc_str": { "const": "a\"b\\c\nd\re\tf\x01" },
+                "c_empty_arr": { "const": [] },
+                "c_arr": { "const": [1, "x"] },
+                "c_empty_obj": { "const": {} },
+                "c_obj": { "const": { "b": 2, "A": 1 } },
+                "e_empty": { "enum": [""] },
+                "e_mixed_str": { "enum": ["", "x", "x", "y"] },
+                "e_hetero": { "enum": [1, true, null, "ok"] },
+                "arr_ref": { "$ref": "#/$defs/arr/0" },
+                "esc_ref": { "$ref": "#/$defs/a~1b~0c" },
+                "any_true": true,
+                "": { "type": "integer" },
+                "a:b": { "type": "integer" }
+            }
+        }),
+    );
+    assert!(translate_tools_to_lark(&[const_enum_tool], &ToolChoice::Required, false).is_ok());
+
+    let shapes_tool = make_tool(
+        "shapes",
+        json!({
+            "type": "object",
+            "properties": {
+                "inferred_obj": { "properties": { "k": { "type": "integer" } } },
+                "inferred_arr": { "items": { "type": "integer" }, "minItems": 0, "maxItems": 1 },
+                "inferred_str": { "minLength": 1 },
+                "inferred_num": { "minimum": 0 },
+                "inferred_any": {},
+                "plain_num": { "type": "number" },
+                "str_max_only": { "type": "string", "maxLength": 3 },
+                "str_zero_min": { "type": "string", "minLength": 0 },
+                "str_pat_len": { "type": "string", "pattern": "^[a-z]+$", "minLength": 1, "maxLength": 5 },
+                "str_pat_special": { "type": "string", "pattern": "[^]|a]|(x|y)|^end\\$$|z\\\n\\\r\\\0" },
+                "arr_0_none": { "type": "array" },
+                "arr_0_3": { "type": "array", "maxItems": 3 },
+                "arr_1_none": { "type": "array", "minItems": 1 },
+                "arr_1_1": { "type": "array", "minItems": 1, "maxItems": 1 },
+                "arr_2_none": { "type": "array", "minItems": 2 },
+                "arr_2_2": { "type": "array", "minItems": 2, "maxItems": 2 },
+                "arr_2_4": { "type": "array", "minItems": 2, "maxItems": 4 },
+                "arr_zero": { "type": "array", "maxItems": 0 },
+                "arr_false_items": { "type": "array", "items": false },
+                "single_allof": { "allOf": [{ "type": "integer" }] },
+                "obj_extra_only": { "type": "object", "properties": {}, "additionalProperties": true },
+                "obj_closed_empty": { "type": "object", "properties": {}, "additionalProperties": false },
+                "obj_null_props": { "type": "object", "properties": null, "required": ["dyn"] }
+            }
+        }),
+    );
+    let shapes_lark = translate_tools_to_lark(&[shapes_tool], &ToolChoice::Required, false)
+        .expect("shapes schema translates cleanly");
+    assert!(shapes_lark.contains("G4_NUMBER"));
+    assert!(shapes_lark.contains(" & "));
+
+    // 4. allOf merge branches: duplicate identical prop, duplicate required, additionalProperties combinations.
+    let allof_ok = make_tool(
+        "allof_ok",
+        json!({
+            "type": "object",
+            "properties": {
+                "p": {
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "properties": { "x": { "type": "integer" } },
+                            "required": ["x"],
+                            "additionalProperties": { "type": "string" }
+                        },
+                        {
+                            "type": "object",
+                            "properties": { "x": { "type": "integer" } },
+                            "required": ["x"],
+                            "additionalProperties": { "type": "string" }
+                        },
+                        {
+                            "type": "object",
+                            "properties": null,
+                            "additionalProperties": true
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+    assert!(translate_tools_to_lark(&[allof_ok], &ToolChoice::Required, false).is_ok());
+
+    // 5. Deeply nested schema exceeding MAX_SCHEMA_DEPTH (64) -> BadRequest.
+    let mut deep = json!({ "type": "integer" });
+    for _ in 0..70 {
+        deep = json!({ "type": "object", "properties": { "n": deep } });
+    }
+    let deep_tool = make_tool("deep", deep);
+    assert!(translate_tools_to_lark(&[deep_tool], &ToolChoice::Required, false).is_err());
+
+    // 6. All schema validation error branches -> BadRequest.
+    let bad_schemas = [
+        json!({ "type": "object", "properties": { "x": false } }),
+        json!({ "type": "object", "properties": { "x": 123 } }),
+        json!({ "type": "object", "properties": { "x": { "$ref": 123 } } }),
+        json!({ "type": "object", "properties": { "x": { "$ref": "http://example.com/a" } } }),
+        json!({ "type": "object", "properties": { "x": { "$ref": "#/$defs/missing" } } }),
+        json!({ "type": "object", "$defs": { "a": [1] }, "properties": { "x": { "$ref": "#/$defs/a/abc" } } }),
+        json!({ "type": "object", "$defs": { "a": [1] }, "properties": { "x": { "$ref": "#/$defs/a/9" } } }),
+        json!({ "type": "object", "$defs": { "n": 1 }, "properties": { "x": { "$ref": "#/$defs/n/k" } } }),
+        json!({ "type": "object", "properties": { "x": { "type": "string", "nullable": "yes" } } }),
+        json!({ "type": "object", "properties": { "x": { "enum": "bad" } } }),
+        json!({ "type": "object", "properties": { "x": { "enum": [] } } }),
+        json!({ "type": "object", "properties": { "x": { "anyOf": "bad" } } }),
+        json!({ "type": "object", "properties": { "x": { "anyOf": [] } } }),
+        json!({ "type": "object", "properties": { "x": { "allOf": "bad" } } }),
+        json!({ "type": "object", "properties": { "x": { "allOf": [] } } }),
+        json!({ "type": "object", "properties": { "x": { "allOf": [{ "type": "object" }, 123] } } }),
+        json!({ "type": "object", "properties": { "x": { "allOf": [{ "type": "object" }, { "type": "string" }] } } }),
+        json!({ "type": "object", "properties": { "x": { "allOf": [{ "allOf": "bad" }, { "type": "object" }] } } }),
+        json!({ "type": "object", "properties": { "x": { "allOf": [{ "allOf": [] }, { "type": "object" }] } } }),
+        json!({ "type": "object", "properties": { "x": { "allOf": [{ "properties": 1 }, { "type": "object" }] } } }),
+        json!({ "type": "object", "properties": { "x": { "allOf": [{ "required": 1 }, { "type": "object" }] } } }),
+        json!({ "type": "object", "properties": { "x": { "allOf": [{ "required": [1] }, { "type": "object" }] } } }),
+        json!({ "type": "object", "properties": { "x": { "allOf": [{ "additionalProperties": 1 }, { "type": "object" }] } } }),
+        json!({ "type": "object", "properties": { "x": { "allOf": [{ "additionalProperties": { "type": "integer" } }, { "additionalProperties": { "type": "string" } }] } } }),
+        json!({ "type": "object", "properties": { "x": { "type": [] } } }),
+        json!({ "type": "object", "properties": { "x": { "type": [123] } } }),
+        json!({ "type": "object", "properties": { "x": { "type": 123 } } }),
+        json!({ "type": "object", "properties": { "x": { "type": "string", "minLength": 5, "maxLength": 2 } } }),
+        json!({ "type": "object", "properties": { "x": { "type": "string", "minLength": -1 } } }),
+        json!({ "type": "object", "properties": { "x": { "type": "string", "pattern": 123 } } }),
+        json!({ "type": "object", "properties": { "x": { "type": "integer", "minimum": "bad" } } }),
+        json!({ "type": "object", "properties": { "x": { "type": "integer", "multipleOf": 0 } } }),
+        json!({ "type": "object", "properties": { "x": { "type": "integer", "exclusiveMinimum": "bad" } } }),
+        json!({ "type": "object", "properties": { "x": { "type": "array", "minItems": 3, "maxItems": 1 } } }),
+        json!({ "type": "object", "properties": { "x": { "type": "array", "items": false, "minItems": 1 } } }),
+        json!({ "type": "object", "properties": "bad" }),
+        json!({ "type": "object", "required": "bad" }),
+        json!({ "type": "object", "required": [123] }),
+        json!({ "type": "object", "additionalProperties": 123 }),
+        json!({ "type": "object", "properties": {}, "required": ["missing"], "additionalProperties": false }),
+    ];
+    for (idx, schema) in bad_schemas.into_iter().enumerate() {
+        let tool = make_tool(&format!("bad_{idx}"), schema);
+        let res = translate_tools_to_lark(&[tool], &ToolChoice::Required, false);
+        assert!(
+            matches!(res, Err(TokenizerError::BadRequest(_))),
+            "bad schema #{idx} must return BadRequest, got {res:?}"
+        );
+    }
+}

@@ -63,6 +63,7 @@ _HTTP_OK = 200
 _MIN_DECODE_TOKENS = 2
 _COLD_PROMPT_OVERHEAD_RESERVE = 34
 _STDERR_TAIL_BYTES = 2048
+_UNIT_TOK_S = "tok/s"
 _PROMPT_WORDS = (
     "alpha",
     "amber",
@@ -215,7 +216,7 @@ _LLG_TOOLS_DEFS: list[dict[str, Any]] = [
     },
 ]
 
-_PROM_METRIC_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)")
+_PROM_METRIC_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(\S+)")
 _VMHWM_RE = re.compile(r"^VmHWM:\s+(\d+)\s+kB$")
 
 
@@ -393,41 +394,62 @@ def _count_post_start_decode_tokens(item: StreamMetrics, t_dec_start: int) -> fl
     return float(post_deltas)
 
 
+def _effective_completion_tokens(item: StreamMetrics) -> int:
+    return item.completion_tokens if item.completion_tokens > 0 else item.emitted_deltas
+
+
+def _collect_valid_decode_items(
+    metrics_list: list[StreamMetrics],
+) -> tuple[list[tuple[StreamMetrics, int]], list[int]]:
+    valid_items: list[tuple[StreamMetrics, int]] = []
+    first_ns_vals: list[int] = []
+    for item in metrics_list:
+        if item.first_token_ns > 0:
+            first_ns_vals.append(item.first_token_ns)
+        toks = _effective_completion_tokens(item)
+        if toks >= _MIN_DECODE_TOKENS and item.first_token_ns > 0 and item.last_token_ns > item.first_token_ns:
+            valid_items.append((item, toks))
+    return valid_items, first_ns_vals
+
+
+def _compute_post_stagger_tok_s(
+    valid_items: list[tuple[StreamMetrics, int]],
+    first_ns_vals: list[int],
+    last_ns_vals: list[int],
+) -> float | None:
+    if not all(item.token_ts_ns for item, _ in valid_items):
+        return None
+    t_dec_start = max(first_ns_vals)
+    t_dec_end = max(last_ns_vals)
+    if t_dec_end <= t_dec_start:
+        return None
+    post_tokens = sum(_count_post_start_decode_tokens(item, t_dec_start) for item, _ in valid_items)
+    if post_tokens <= 0.0:
+        return None
+    decode_sec = max((t_dec_end - t_dec_start) / 1e9, _MIN_OVERHEAD_BASE)
+    return post_tokens / decode_sec
+
+
 def compute_batch_decode_tok_s(metrics_list: list[StreamMetrics]) -> float:
     """Compute aggregate decode tok/s across B concurrent streams excluding prefill TTFT and B>1 stagger."""
     if not metrics_list:
         return 0.0
-    valid_items: list[tuple[StreamMetrics, int]] = []
-    first_ns_vals: list[int] = []
-    last_ns_vals: list[int] = []
-    for item in metrics_list:
-        if item.first_token_ns > 0:
-            first_ns_vals.append(item.first_token_ns)
-        toks = item.completion_tokens if item.completion_tokens > 0 else item.emitted_deltas
-        if toks >= _MIN_DECODE_TOKENS and item.first_token_ns > 0 and item.last_token_ns > item.first_token_ns:
-            valid_items.append((item, toks))
-            last_ns_vals.append(item.last_token_ns)
+    valid_items, first_ns_vals = _collect_valid_decode_items(metrics_list)
+    if not valid_items:
+        total_tokens = sum(_effective_completion_tokens(item) for item in metrics_list)
+        max_e2e_sec = max(max(item.e2e_ms for item in metrics_list) / 1e3, _MIN_OVERHEAD_BASE)
+        return float(total_tokens) / max_e2e_sec
 
-    if valid_items and first_ns_vals and last_ns_vals:
-        if len(metrics_list) > 1 and all(item.token_ts_ns for item, _ in valid_items):
-            t_dec_start = max(first_ns_vals)
-            t_dec_end = max(last_ns_vals)
-            if t_dec_end > t_dec_start:
-                post_tokens = sum(_count_post_start_decode_tokens(item, t_dec_start) for item, _ in valid_items)
-                if post_tokens > 0.0:
-                    decode_sec = max((t_dec_end - t_dec_start) / 1e9, _MIN_OVERHEAD_BASE)
-                    return post_tokens / decode_sec
+    last_ns_vals = [item.last_token_ns for item, _ in valid_items]
+    if len(metrics_list) > 1:
+        stagger_free = _compute_post_stagger_tok_s(valid_items, first_ns_vals, last_ns_vals)
+        if stagger_free is not None:
+            return stagger_free
 
-        total_decode_tokens = sum(toks - 1 for _, toks in valid_items)
-        valid_first_ns = [item.first_token_ns for item, _ in valid_items]
-        decode_sec = max((max(last_ns_vals) - min(valid_first_ns)) / 1e9, _MIN_OVERHEAD_BASE)
-        return float(total_decode_tokens) / decode_sec
-
-    total_tokens = sum(
-        item.completion_tokens if item.completion_tokens > 0 else item.emitted_deltas for item in metrics_list
-    )
-    max_e2e_sec = max(max(item.e2e_ms for item in metrics_list) / 1e3, _MIN_OVERHEAD_BASE)
-    return float(total_tokens) / max_e2e_sec
+    total_decode_tokens = sum(toks - 1 for _, toks in valid_items)
+    valid_first_ns = [item.first_token_ns for item, _ in valid_items]
+    decode_sec = max((max(last_ns_vals) - min(valid_first_ns)) / 1e9, _MIN_OVERHEAD_BASE)
+    return float(total_decode_tokens) / decode_sec
 
 
 def collect_batch_decode_itl_ms(metrics_list: list[StreamMetrics]) -> list[float]:
@@ -503,11 +525,15 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
         if not line or line.startswith("#"):
             continue
         match = _PROM_METRIC_RE.match(line)
-        if match:
+        if not match:
+            continue
+        try:
             val = float(match.group(2))
-            if math.isfinite(val):
-                name = match.group(1)
-                values[name] = max(values.get(name, 0.0), val)
+        except ValueError:
+            continue
+        if math.isfinite(val):
+            name = match.group(1)
+            values[name] = max(values.get(name, 0.0), val)
     return values
 
 
@@ -515,7 +541,7 @@ async def scrape_prometheus_metrics(client: KeepAliveHttpClient) -> dict[str, fl
     """Fetch GET /metrics and return parsed numeric gauges (empty dict if unavailable)."""
     try:
         status, text = await client.get_text("/metrics")
-    except (OSError, TimeoutError, ConnectionError, ValueError):
+    except (OSError, ValueError):
         return {}
     if status != _HTTP_OK:
         return {}
@@ -623,39 +649,48 @@ def _resolve_model_identity(
     return resolved_model_id, model_sha256
 
 
+def _load_probe_data(config: ServeBenchConfig) -> dict[str, Any]:
+    if config.no_probe:
+        return {}
+    candidate = config.probe_bin if config.probe_bin is not None else config.build_dir / "warp-probe"
+    if candidate.is_file():
+        return run_warp_probe(candidate)
+    if config.probe_bin is not None:
+        raise FileNotFoundError(f"warp-probe binary not found: {config.probe_bin}")
+    return {}
+
+
+def _pick_str_meta(probe_data: dict[str, Any], base: dict[str, Any], key: str) -> str:
+    return str(probe_data.get(key) or base.get(key) or "unknown")
+
+
 def resolve_run_metadata(
     config: ServeBenchConfig,
     l2_baseline: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Assemble full bench_result.v1.json root metadata from warp-probe, L2 baseline, and .warp header."""
-    probe_data: dict[str, Any] = {}
-    if not config.no_probe:
-        candidate = config.probe_bin if config.probe_bin is not None else config.build_dir / "warp-probe"
-        if candidate.is_file():
-            probe_data = run_warp_probe(candidate)
-        elif config.probe_bin is not None:
-            raise FileNotFoundError(f"warp-probe binary not found: {config.probe_bin}")
-
+    probe_data = _load_probe_data(config)
     base = l2_baseline or {}
     roofline = probe_data.get("prober_roofline")
     if _extract_gddr7_bw(probe_data) <= 0.0 and _extract_gddr7_bw(base) > 0.0:
         roofline = base["prober_roofline"]
 
     resolved_model_id, model_sha256 = _resolve_model_identity(config.model_path, config.model_id, base)
+    pci_bus_id = probe_data.get("pci_bus_id")
     return {
         "schema_version": 1,
         "git_sha": _detect_git_sha(),
         "build_type": config.build_type,
-        "cuda_version": str(probe_data.get("cuda_version") or base.get("cuda_version") or "unknown"),
-        "driver_version": str(probe_data.get("driver_version") or base.get("driver_version") or "unknown"),
-        "gpu_name": str(probe_data.get("gpu_name") or base.get("gpu_name") or "unknown"),
-        "gpu_slug": str(probe_data.get("gpu_slug") or base.get("gpu_slug") or "unknown"),
+        "cuda_version": _pick_str_meta(probe_data, base, "cuda_version"),
+        "driver_version": _pick_str_meta(probe_data, base, "driver_version"),
+        "gpu_name": _pick_str_meta(probe_data, base, "gpu_name"),
+        "gpu_slug": _pick_str_meta(probe_data, base, "gpu_slug"),
         "sm_count": int(probe_data.get("sm_count") or base.get("sm_count") or 0),
         "vram_usable_mib": _extract_vram_usable_mib(probe_data, base),
-        "cpu_model": str(probe_data.get("cpu_model") or base.get("cpu_model") or "unknown"),
-        "cpu_isa": str(probe_data.get("cpu_isa") or base.get("cpu_isa") or "unknown"),
+        "cpu_model": _pick_str_meta(probe_data, base, "cpu_model"),
+        "cpu_isa": _pick_str_meta(probe_data, base, "cpu_isa"),
         "prober_roofline": roofline if isinstance(roofline, dict) else None,
-        "pci_bus_id": probe_data.get("pci_bus_id") if isinstance(probe_data.get("pci_bus_id"), str) else None,
+        "pci_bus_id": pci_bus_id if isinstance(pci_bus_id, str) else None,
         "model_id": resolved_model_id,
         "model_sha256": model_sha256,
     }
@@ -716,7 +751,7 @@ async def wait_for_health(  # noqa: PLR0913
                     last_error = f"HTTP 200 but server still loading: {body.strip()[:120]}"
                 else:
                     last_error = f"HTTP {status}: {body.strip()[:120]}"
-            except (OSError, TimeoutError, ConnectionError, ValueError) as exc:
+            except (OSError, ValueError) as exc:
                 last_error = str(exc)
             await asyncio.sleep(poll_interval_s)
     raise TimeoutError(f"server at {origin}{path} did not become healthy within {timeout_s:.1f}s ({last_error})")
@@ -810,7 +845,7 @@ def _launch_warp_server(
 async def _detect_model_id_from_server(client: KeepAliveHttpClient) -> str | None:
     try:
         status, data = await client.get_json("/v1/models")
-    except (OSError, TimeoutError, ConnectionError, ValueError):
+    except (OSError, ValueError):
         return None
     if status != _HTTP_OK or not isinstance(data, dict):
         return None
@@ -964,7 +999,7 @@ async def _run_pp512_case(ctx: _RunContext) -> list[dict[str, Any]]:
         _make_l3_case(
             case_id="l3_pp512_tok_s",
             metric="prefill_throughput",
-            unit="tok/s",
+            unit=_UNIT_TOK_S,
             direction="higher_is_better",
             stats=compute_stats(tok_s_samples),
             poll=poll,
@@ -1040,7 +1075,7 @@ async def _run_decode_batch_case(ctx: _RunContext, batch_size: int) -> list[dict
         _make_l3_case(
             case_id=f"l3_tg128_b{batch_size}_tok_s",
             metric="decode_throughput",
-            unit="tok/s",
+            unit=_UNIT_TOK_S,
             direction="higher_is_better",
             stats=tok_s_stats,
             poll=poll,
@@ -1159,7 +1194,7 @@ async def _run_llg_case(ctx: _RunContext, case_key: str) -> list[dict[str, Any]]
         _make_l3_case(
             case_id=f"l3_{case_key}_tok_s",
             metric="decode_throughput",
-            unit="tok/s",
+            unit=_UNIT_TOK_S,
             direction="higher_is_better",
             stats=tok_s_stats,
             poll=poll,
@@ -1182,27 +1217,31 @@ async def _run_llg_case(ctx: _RunContext, case_key: str) -> list[dict[str, Any]]
     ]
 
 
+def _format_cases_lines(cases: list[Any], comma: str) -> list[str]:
+    if not cases:
+        return [f'  "cases": []{comma}']
+    body = ",\n".join(
+        f"    {json.dumps(case, sort_keys=True, separators=(',', ':'), allow_nan=False)}" for case in cases
+    )
+    return ['  "cases": [', body, f"  ]{comma}"]
+
+
+def _format_root_entry(doc: dict[str, Any], key: str, comma: str) -> list[str]:
+    if key == "cases":
+        return _format_cases_lines(doc["cases"], comma)
+    dumped = json.dumps(doc[key], indent=2, sort_keys=True, allow_nan=False)
+    indented = dumped.replace("\n", "\n  ")
+    return [f"  {json.dumps(key)}: {indented}{comma}"]
+
+
 def format_bench_result_json(doc: dict[str, Any]) -> str:
     """Serialize bench_result.v1.json with sorted root keys and compact 1-line-per-case array."""
-    lines = ["{"]
     sorted_keys = sorted(doc.keys())
+    last_idx = len(sorted_keys) - 1
+    lines = ["{"]
     for idx, key in enumerate(sorted_keys):
-        comma = "," if idx + 1 < len(sorted_keys) else ""
-        if key == "cases":
-            cases = doc["cases"]
-            if not cases:
-                lines.append(f'  "cases": []{comma}')
-            else:
-                lines.append('  "cases": [')
-                for c_idx, case in enumerate(cases):
-                    c_comma = "," if c_idx + 1 < len(cases) else ""
-                    compact = json.dumps(case, sort_keys=True, separators=(",", ":"), allow_nan=False)
-                    lines.append(f"    {compact}{c_comma}")
-                lines.append(f"  ]{comma}")
-        else:
-            dumped = json.dumps(doc[key], indent=2, sort_keys=True, allow_nan=False)
-            indented = dumped.replace("\n", "\n  ")
-            lines.append(f"  {json.dumps(key)}: {indented}{comma}")
+        comma = "," if idx < last_idx else ""
+        lines.extend(_format_root_entry(doc, key, comma))
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -1341,6 +1380,15 @@ def _assemble_l3_document(meta: dict[str, Any], cases_out: list[dict[str, Any]])
     }
 
 
+def _spawn_warp_server(
+    config: ServeBenchConfig,
+    stack: contextlib.ExitStack,
+) -> tuple[subprocess.Popen[bytes], str, IO[bytes]]:
+    stderr_file = stack.enter_context(tempfile.TemporaryFile())  # noqa: SIM115
+    proc, url = _launch_warp_server(config, stderr_file=stderr_file)
+    return proc, url, stderr_file
+
+
 async def run_l3_bench_async(
     config: ServeBenchConfig,
     *,
@@ -1363,9 +1411,9 @@ async def run_l3_bench_async(
         proc: subprocess.Popen[bytes] | None = None
         try:
             if config.warp_bin is not None:
-                stderr_file = stack.enter_context(tempfile.TemporaryFile())
-                proc, base_url = _launch_warp_server(config, stderr_file=stderr_file)
-                server_pid: int | None = proc.pid
+                launched_proc, base_url, stderr_file = await asyncio.to_thread(_spawn_warp_server, config, stack)
+                proc = launched_proc
+                server_pid: int | None = launched_proc.pid
                 await wait_for_health(
                     base_url,
                     api_key=config.api_key,
@@ -1490,7 +1538,7 @@ def main(argv: list[str] | None = None) -> int:
             output_path=args.output,
         )
         result_doc, l2_baseline = asyncio.run(run_l3_bench_async(config))
-    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

@@ -33,6 +33,22 @@ void fill_prefill_plan(size_t slot_idx, const RequestSlot& slot, int q_offset, i
     out_plan.prefill.is_final_prompt_chunk = (out_plan.prefill.kv_len_after == prompt_len);
 }
 
+void fill_decode_plan_rows(std::span<const RequestSlot> slots, DecodePlan& dec) noexcept {
+    for (const DecodeSlotSlice& sl : dec.slot_slices) {
+        const RequestSlot& slot = slots[sl.slot_idx];
+        for (int j = 0; j < sl.row_count; ++j) {
+            const size_t ru = static_cast<size_t>(sl.start_row) + static_cast<size_t>(j);
+            dec.token_ids[ru] = (j == 0)
+                                    ? slot.last_token_id
+                                    : slot.grammar.pending_ff_tokens[static_cast<size_t>(j - 1)];
+            dec.positions[ru] = slot.kv_len + j;
+            dec.kv_lens[ru] = slot.kv_len + j + 1;
+            dec.row_to_seq[ru] = static_cast<int32_t>(sl.slot_idx);
+            dec.max_kv_len = std::max(dec.max_kv_len, dec.kv_lens[ru]);
+        }
+    }
+}
+
 [[nodiscard]] GenerationRequest request_from_slot(RequestSlot& slot) {
     GenerationRequest req{};
     req.request_id = slot.request_id;
@@ -41,9 +57,9 @@ void fill_prefill_plan(size_t slot_idx, const RequestSlot& slot, int q_offset, i
     req.max_new_tokens = slot.max_new_tokens;
     req.sampling = std::move(slot.sampling);
     req.reasoning = slot.reasoning;
-    req.grammar_matcher = slot.grammar_matcher;
-    req.grammar_after_thought = slot.grammar_after_thought;
-    req.grammar_lazy_tool_trigger = slot.grammar_lazy_tool_trigger;
+    req.grammar_matcher = slot.grammar.matcher;
+    req.grammar_after_thought = slot.grammar.after_thought;
+    req.grammar_lazy_tool_trigger = slot.grammar.lazy_tool_trigger;
     return req;
 }
 
@@ -154,8 +170,8 @@ bool SchedulerCore::has_request_id(uint64_t request_id) const noexcept {
 }
 
 warp_status_t SchedulerCore::submit(const GenerationRequest& req) {
-    const std::span<const int32_t> prompt = req.prompt_span();
-    if (prompt.empty() || req.max_new_tokens < 0 ||
+    if (const std::span<const int32_t> prompt = req.prompt_span();
+        prompt.empty() || req.max_new_tokens < 0 ||
         std::cmp_greater(prompt.size(), config_.max_context_tokens) ||
         has_request_id(req.request_id)) {
         return WARP_ERR_INVALID_ARG;
@@ -196,9 +212,9 @@ void SchedulerCore::admit_waiting() {
         slot.max_new_tokens = req.max_new_tokens;
         slot.sampling = std::move(req.sampling);
         slot.reasoning = req.reasoning;
-        slot.grammar_matcher = req.grammar_matcher;
-        slot.grammar_after_thought = req.grammar_after_thought;
-        slot.grammar_lazy_tool_trigger = req.grammar_lazy_tool_trigger;
+        slot.grammar.matcher = req.grammar_matcher;
+        slot.grammar.after_thought = req.grammar_after_thought;
+        slot.grammar.lazy_tool_trigger = req.grammar_lazy_tool_trigger;
 
         const int hit_tokens = config_.enable_prefix_cache
                                    ? prefix_cache_.lookup_and_pin(slot.prompt_span(), slot.kv_state)
@@ -325,8 +341,8 @@ warp_status_t SchedulerCore::plan_next_step(StepPlan& out_plan) {
     return st;
 }
 
-warp_status_t SchedulerCore::plan_next_step_impl(StepPlan& out_plan,
-                                                 std::vector<DeferredSlot>& deferred) {
+std::optional<warp_status_t>
+SchedulerCore::try_plan_prefill_step(std::vector<DeferredSlot>& deferred, StepPlan& out_plan) {
     // Strict P1/P2 separation: prioritize P1 chunked prefill before P2 decode batches.
     // Run already-started prefills first so an unstarted newcomer cannot starve a mid-prefill
     // request, then try unstarted prefills in admission FIFO order.
@@ -341,7 +357,7 @@ warp_status_t SchedulerCore::plan_next_step_impl(StepPlan& out_plan,
         }
         if (const std::optional<warp_status_t> res = try_plan_prefill_slot(i, deferred, out_plan);
             res.has_value()) {
-            return *res;
+            return res;
         }
     }
 
@@ -354,23 +370,15 @@ warp_status_t SchedulerCore::plan_next_step_impl(StepPlan& out_plan,
         }
         if (const std::optional<warp_status_t> res = try_plan_prefill_slot(i, deferred, out_plan);
             res.has_value()) {
-            return *res;
+            return res;
         }
     }
+    return std::nullopt;
+}
 
-    // Collect all active P2 decode slots.
-    std::vector<size_t> decode_slots;
-    decode_slots.reserve(slots_.size());
-    for (size_t i = 0U; i < slots_.size(); ++i) {
-        if (slots_[i].phase == SlotPhase::Decoding) {
-            decode_slots.push_back(i);
-        }
-    }
-    if (decode_slots.empty()) {
-        out_plan.kind = StepKind::Idle;
-        return WARP_OK;
-    }
-
+warp_status_t SchedulerCore::plan_decode_step(std::vector<size_t> decode_slots,
+                                              std::vector<DeferredSlot>& deferred,
+                                              StepPlan& out_plan) {
     const int max_decode_rows = std::max(config_.max_batch, kMaxFfDecodeRows);
     int extra_budget = std::max(0, max_decode_rows - static_cast<int>(decode_slots.size()));
 
@@ -382,11 +390,11 @@ warp_status_t SchedulerCore::plan_next_step_impl(StepPlan& out_plan,
     for (const size_t idx : decode_slots) {
         RequestSlot& slot = slots_[idx];
         int ff_count = 0;
-        if (!slot.pending_ff_tokens.empty() && extra_budget > 0) {
+        if (!slot.grammar.pending_ff_tokens.empty() && extra_budget > 0) {
             const int rem_ctx = std::max(0, config_.max_context_tokens - slot.kv_len);
             const int rem_gen = std::max(0, slot.max_new_tokens - slot.generated_tokens);
             ff_count = std::min({
-                static_cast<int>(slot.pending_ff_tokens.size()),
+                static_cast<int>(slot.grammar.pending_ff_tokens.size()),
                 extra_budget,
                 std::max(0, config_.max_chunk_tokens - 1),
                 std::max(0, rem_ctx - 1),
@@ -409,8 +417,8 @@ warp_status_t SchedulerCore::plan_next_step_impl(StepPlan& out_plan,
             return st;
         }
 
-        const bool sample_last = std::cmp_equal(ff_count, slot.pending_ff_tokens.size()) &&
-                                 !slot.grammar_stopped &&
+        const bool sample_last = std::cmp_equal(ff_count, slot.grammar.pending_ff_tokens.size()) &&
+                                 !slot.grammar.stopped &&
                                  (slot.generated_tokens + ff_count < slot.max_new_tokens) &&
                                  (slot.kv_len + row_count <= config_.max_context_tokens);
 
@@ -440,21 +448,31 @@ warp_status_t SchedulerCore::plan_next_step_impl(StepPlan& out_plan,
     dec.row_to_seq.assign(bucket_u, -1);
     dec.max_kv_len = 0;
 
-    for (const DecodeSlotSlice& sl : dec.slot_slices) {
-        const RequestSlot& slot = slots_[sl.slot_idx];
-        for (int j = 0; j < sl.row_count; ++j) {
-            const size_t ru = static_cast<size_t>(sl.start_row) + static_cast<size_t>(j);
-            dec.token_ids[ru] =
-                (j == 0) ? slot.last_token_id : slot.pending_ff_tokens[static_cast<size_t>(j - 1)];
-            dec.positions[ru] = slot.kv_len + j;
-            dec.kv_lens[ru] = slot.kv_len + j + 1;
-            dec.row_to_seq[ru] = static_cast<int32_t>(sl.slot_idx);
-            dec.max_kv_len = std::max(dec.max_kv_len, dec.kv_lens[ru]);
-        }
-    }
-
+    fill_decode_plan_rows(slots_, dec);
     out_plan.kind = StepKind::DecodeBatch;
     return WARP_OK;
+}
+
+warp_status_t SchedulerCore::plan_next_step_impl(StepPlan& out_plan,
+                                                 std::vector<DeferredSlot>& deferred) {
+    if (const std::optional<warp_status_t> res = try_plan_prefill_step(deferred, out_plan);
+        res.has_value()) {
+        return *res;
+    }
+
+    // Collect all active P2 decode slots.
+    std::vector<size_t> decode_slots;
+    decode_slots.reserve(slots_.size());
+    for (size_t i = 0U; i < slots_.size(); ++i) {
+        if (slots_[i].phase == SlotPhase::Decoding) {
+            decode_slots.push_back(i);
+        }
+    }
+    if (decode_slots.empty()) {
+        out_plan.kind = StepKind::Idle;
+        return WARP_OK;
+    }
+    return plan_decode_step(std::move(decode_slots), deferred, out_plan);
 }
 
 warp_status_t SchedulerCore::complete_prefill_chunk(const PrefillPlan& plan,
@@ -534,21 +552,21 @@ warp_status_t SchedulerCore::complete_decode_step(const DecodePlan& plan,
                 : plan.slot_slices[s];
 
         if (sl.ff_token_count < 0 ||
-            std::cmp_greater(sl.ff_token_count, slot.pending_ff_tokens.size())) {
+            std::cmp_greater(sl.ff_token_count, slot.grammar.pending_ff_tokens.size())) {
             return WARP_ERR_INVALID_ARG;
         }
 
         slot.kv_len += sl.row_count;
         for (int j = 0; j < sl.ff_token_count; ++j) {
-            slot.pending_ff_tokens.pop_front();
+            slot.grammar.pending_ff_tokens.pop_front();
         }
         slot.generated_tokens += sl.ff_token_count;
 
         if (sl.sample_last_row) {
             slot.last_token_id = sampled_tokens[s];
             ++slot.generated_tokens;
-        } else if (!finished_flags[s] && !slot.pending_ff_tokens.empty()) {
-            slot.pending_ff_tokens.pop_front();
+        } else if (!finished_flags[s] && !slot.grammar.pending_ff_tokens.empty()) {
+            slot.grammar.pending_ff_tokens.pop_front();
             slot.last_token_id = sampled_tokens[s];
             ++slot.generated_tokens;
         }
@@ -603,9 +621,9 @@ void SchedulerCore::enqueue_ff_tokens(size_t slot_idx, std::span<const int32_t> 
     }
     RequestSlot& slot = slots_[slot_idx];
     for (const int32_t tok : tokens) {
-        slot.pending_ff_tokens.push_back(tok);
+        slot.grammar.pending_ff_tokens.push_back(tok);
     }
-    slot.grammar_stopped = slot.grammar_stopped || grammar_stopped;
+    slot.grammar.stopped = slot.grammar.stopped || grammar_stopped;
 }
 
 bool SchedulerCore::should_capture_graph(int bucket_rows) {

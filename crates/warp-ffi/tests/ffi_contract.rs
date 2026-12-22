@@ -1,14 +1,16 @@
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
+use std::fs;
 use std::mem::{align_of, size_of};
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use warp_ffi::llg::llg_anchor_count;
 use warp_ffi::{
-    LlgTokenizerHandle, WarpEngine, WarpEngineOptions, WarpError, WarpFormatFile, prober_run,
-    status_message, sys,
+    LlgTokenizerHandle, SubmitError, WarpEngine, WarpEngineOptions, WarpError, WarpFormatFile,
+    WarpModelConfig, WarpPipeline, WarpRequest, prober_run, status_message, sys,
 };
 
 fn make_byte_tokenizer() -> LlgTokenizerHandle {
@@ -418,4 +420,325 @@ fn llg_tokenize_fn_enables_ff_tokens_and_keeps_owner_alive_past_tokenizer_drop()
         dropped.load(Ordering::SeqCst),
         "callback owner must drop once last matcher guard drops"
     );
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn crc32c_castagnoli(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+        }
+    }
+    !crc
+}
+
+fn build_synthetic_warp_file(
+    tag: &str,
+    arch_id: u32,
+    header_sha256: [u8; 32],
+    sections: &[(&str, &[u8])],
+) -> TempFileGuard {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    const HEADER_SIZE: usize = 65_536;
+    const ALIGN_4K: usize = 4_096;
+
+    let mut header = vec![0u8; HEADER_SIZE];
+    let mut payload = Vec::new();
+    let mut next_offset = HEADER_SIZE as u64;
+
+    for (idx, (name, data)) in sections.iter().enumerate() {
+        assert!(!data.is_empty());
+        assert!(name.len() < 48);
+        let stored_size = data.len().div_ceil(ALIGN_4K) * ALIGN_4K;
+        let entry_off = 128 + idx * 128;
+        header[entry_off..entry_off + name.len()].copy_from_slice(name.as_bytes());
+        header[entry_off + 48..entry_off + 56].copy_from_slice(&next_offset.to_le_bytes());
+        header[entry_off + 56..entry_off + 64].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        header[entry_off + 64..entry_off + 72].copy_from_slice(&(stored_size as u64).to_le_bytes());
+        header[entry_off + 72..entry_off + 76].copy_from_slice(&(ALIGN_4K as u32).to_le_bytes());
+
+        payload.extend_from_slice(data);
+        payload.resize(payload.len() + (stored_size - data.len()), 0u8);
+        next_offset += stored_size as u64;
+    }
+
+    let file_size = next_offset;
+    header[0..8].copy_from_slice(b"WARPFILE");
+    header[8..12].copy_from_slice(&1u32.to_le_bytes());
+    header[12..16].copy_from_slice(&arch_id.to_le_bytes());
+    header[24..28].copy_from_slice(&(sections.len() as u32).to_le_bytes());
+    header[32..40].copy_from_slice(&file_size.to_le_bytes());
+    header[40..72].copy_from_slice(&header_sha256);
+
+    let crc = crc32c_castagnoli(&header);
+    header[28..32].copy_from_slice(&crc.to_le_bytes());
+
+    let unique = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "warp_ffi_test_{}_{}_{}.warp",
+        tag,
+        std::process::id(),
+        unique
+    ));
+    let mut full = Vec::with_capacity(file_size as usize);
+    full.extend_from_slice(&header);
+    full.extend_from_slice(&payload);
+    fs::write(&path, &full).expect("write synthetic .warp file");
+    TempFileGuard(path)
+}
+
+#[test]
+fn warp_format_file_synthetic_v1_header_sections_and_errors() {
+    assert_eq!(crc32c_castagnoli(b"123456789"), 0xE306_9283);
+
+    let meta_json = br#"{"model_id":"synth-gemma4","chat_template":"{{ bos_token }}"}"#;
+    let tok_json = br#"{"version":"1.0","model":{"type":"BPE","vocab":{},"merges":[]}}"#;
+    let raw_bin = b"\xFF\xFE\x00\x80invalid_utf8";
+    let expected_sha = [0xA5u8; 32];
+
+    let tmp = build_synthetic_warp_file(
+        "format_ok",
+        1,
+        expected_sha,
+        &[
+            ("meta", meta_json),
+            ("tokenizer", tok_json),
+            ("binary", raw_bin),
+        ],
+    );
+
+    let file = WarpFormatFile::open(&tmp.0).expect("synthetic .warp must open CPU-only");
+    let hdr = file.header().expect("header read succeeds");
+    assert_eq!(hdr.version, 1);
+    assert_eq!(hdr.arch_id, 1);
+    assert_eq!(hdr.section_count, 3);
+    assert_eq!(hdr.file_size, 65_536 + 3 * 4_096);
+    assert_ne!(hdr.header_crc32c, 0);
+    assert_eq!(hdr.header_sha256, expected_sha);
+
+    assert_eq!(file.section_size("meta").unwrap(), meta_json.len() as u64);
+    assert_eq!(
+        file.section_size("tokenizer").unwrap(),
+        tok_json.len() as u64
+    );
+    assert_eq!(file.section_size("binary").unwrap(), raw_bin.len() as u64);
+
+    assert_eq!(file.read_section("meta").unwrap(), meta_json);
+    assert_eq!(
+        file.read_section_text("meta").unwrap(),
+        std::str::from_utf8(meta_json).unwrap()
+    );
+    assert_eq!(
+        file.read_section_text("tokenizer").unwrap(),
+        std::str::from_utf8(tok_json).unwrap()
+    );
+    assert_eq!(file.read_section("binary").unwrap(), raw_bin);
+
+    // Non-UTF-8 section fails read_section_text with WARP_ERR_FORMAT.
+    let utf8_err = file
+        .read_section_text("binary")
+        .expect_err("non-UTF-8 section must fail read_section_text");
+    assert_eq!(utf8_err.status(), sys::WARP_ERR_FORMAT);
+    assert!(utf8_err.message().contains("not UTF-8"));
+
+    // Missing section returns WARP_ERR_NOT_FOUND across size/read/read_text.
+    assert!(file.section_size("missing").unwrap_err().is_not_found());
+    assert!(file.read_section("missing").unwrap_err().is_not_found());
+    assert!(
+        file.read_section_text("missing")
+            .unwrap_err()
+            .is_not_found()
+    );
+
+    // Interior NUL in section name or path fails with WARP_ERR_INVALID_ARG.
+    assert!(file.section_size("a\0b").unwrap_err().is_invalid_arg());
+    assert!(file.read_section("a\0b").unwrap_err().is_invalid_arg());
+    let nul_path = Path::new(OsStr::from_bytes(b"/tmp/bad\0name.warp"));
+    assert!(
+        WarpFormatFile::open(nul_path)
+            .err()
+            .unwrap()
+            .is_invalid_arg()
+    );
+
+    // Corrupted file fails with WARP_ERR_FORMAT or WARP_ERR_IO.
+    let bad_path = TempFileGuard(
+        std::env::temp_dir().join(format!("warp_ffi_corrupt_{}.warp", std::process::id())),
+    );
+    fs::write(&bad_path.0, b"NOT_A_WARP_FILE").expect("write corrupt file");
+    let bad_err = WarpFormatFile::open(&bad_path.0)
+        .err()
+        .expect("corrupt file must fail");
+    assert!(
+        bad_err.status() == sys::WARP_ERR_FORMAT || bad_err.status() == sys::WARP_ERR_IO,
+        "unexpected status: {bad_err}"
+    );
+}
+
+#[test]
+fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
+    let all_statuses = [
+        (0u32, sys::WARP_OK, "WARP_OK"),
+        (1, sys::WARP_ERR_INVALID_ARG, "WARP_ERR_INVALID_ARG"),
+        (2, sys::WARP_ERR_STRUCT_SIZE, "WARP_ERR_STRUCT_SIZE"),
+        (3, sys::WARP_ERR_CUDA, "WARP_ERR_CUDA"),
+        (4, sys::WARP_ERR_UNSUPPORTED_GPU, "WARP_ERR_UNSUPPORTED_GPU"),
+        (5, sys::WARP_ERR_OUT_OF_MEMORY, "WARP_ERR_OUT_OF_MEMORY"),
+        (6, sys::WARP_REFUSED_CAPACITY, "WARP_REFUSED_CAPACITY"),
+        (7, sys::WARP_ERR_INTERNAL, "WARP_ERR_INTERNAL"),
+        (8, sys::WARP_ERR_NOT_FOUND, "WARP_ERR_NOT_FOUND"),
+        (9, sys::WARP_ERR_UNSUPPORTED, "WARP_ERR_UNSUPPORTED"),
+        (10, sys::WARP_ERR_CANCELLED, "WARP_ERR_CANCELLED"),
+        (11, sys::WARP_ERR_GRAMMAR, "WARP_ERR_GRAMMAR"),
+        (12, sys::WARP_ERR_BUSY, "WARP_ERR_BUSY"),
+        (13, sys::WARP_ERR_IO, "WARP_ERR_IO"),
+        (14, sys::WARP_ERR_FORMAT, "WARP_ERR_FORMAT"),
+        (15, sys::WARP_ERR_INVALID_HANDLE, "WARP_ERR_INVALID_HANDLE"),
+    ];
+    for (raw, expected, label) in all_statuses {
+        assert_eq!(sys::warp_status_t::from_u32(raw), Some(expected));
+        assert_eq!(status_message(expected), label);
+        let err = WarpError::from_status(expected);
+        assert_eq!(err.status(), expected);
+        assert_eq!(err.message(), label);
+        assert_eq!(err.to_string(), label);
+    }
+    assert_eq!(sys::warp_status_t::from_u32(16), None);
+    assert_eq!(sys::warp_status_t::from_u32(u32::MAX), None);
+
+    let detailed = WarpError::with_detail(sys::WARP_ERR_FORMAT, "bad header");
+    assert_eq!(detailed.status(), sys::WARP_ERR_FORMAT);
+    assert_eq!(detailed.message(), "WARP_ERR_FORMAT: bad header");
+
+    // Exercise Default for every C-ABI struct in sys.rs.
+    let ev = sys::warp_event_t::default();
+    assert_eq!(ev.request_id, 0);
+    assert!(ev.output_slab_data.is_null());
+    let hdr = sys::warp_format_header_info_t::default();
+    assert_eq!(
+        hdr.struct_size as usize,
+        size_of::<sys::warp_format_header_info_t>()
+    );
+    let prober_opts = sys::warp_prober_options_t::default();
+    assert_eq!(
+        prober_opts.struct_size as usize,
+        size_of::<sys::warp_prober_options_t>()
+    );
+    let prober_res = sys::warp_prober_result_t::default();
+    assert_eq!(
+        prober_res.struct_size as usize,
+        size_of::<sys::warp_prober_result_t>()
+    );
+    let eng_opts = sys::warp_engine_options_t::default();
+    assert_eq!(
+        eng_opts.struct_size as usize,
+        size_of::<sys::warp_engine_options_t>()
+    );
+    let model_cfg = sys::warp_model_config_t::default();
+    assert_eq!(
+        model_cfg.struct_size as usize,
+        size_of::<sys::warp_model_config_t>()
+    );
+    let load_res = sys::warp_model_load_result_t::default();
+    assert_eq!(
+        load_res.struct_size as usize,
+        size_of::<sys::warp_model_load_result_t>()
+    );
+    let info = sys::warp_model_info_t::default();
+    assert_eq!(
+        info.struct_size as usize,
+        size_of::<sys::warp_model_info_t>()
+    );
+    let lease = sys::warp_staging_lease_t::default();
+    assert_eq!(
+        lease.struct_size as usize,
+        size_of::<sys::warp_staging_lease_t>()
+    );
+    let req = sys::warp_request_t::default();
+    assert_eq!(req.struct_size as usize, size_of::<sys::warp_request_t>());
+    let metrics = sys::warp_engine_metrics_t::default();
+    assert_eq!(
+        metrics.struct_size as usize,
+        size_of::<sys::warp_engine_metrics_t>()
+    );
+
+    // Exercise CPU-only Rust wrapper builders and error conversions.
+    assert_eq!(WarpPipeline::A.to_raw(), sys::WARP_PIPELINE_A);
+    assert_eq!(WarpPipeline::B.to_raw(), sys::WARP_PIPELINE_B);
+
+    let cfg = WarpModelConfig::new("demo-model", "/tmp/demo.warp");
+    assert_eq!(cfg.model_id, "demo-model");
+    assert_eq!(cfg.target_residency, sys::WARP_RESIDENCY_VRAM_ACTIVE);
+
+    let gen_req = WarpRequest::generate(99, "demo-model", &[2, 10, 20]);
+    assert_eq!(gen_req.request_id, 99);
+    assert_eq!(gen_req.task_kind, sys::WARP_TASK_GENERATE);
+    assert_eq!(gen_req.prompt_tokens, &[2, 10, 20]);
+
+    let submit_err = SubmitError {
+        error: WarpError::from_status(sys::WARP_REFUSED_CAPACITY),
+        staging_lease: None,
+        grammar_matcher: None,
+    };
+    assert!(format!("{submit_err:?}").contains("WARP_REFUSED_CAPACITY"));
+    assert_eq!(submit_err.to_string(), "WARP_REFUSED_CAPACITY");
+    let converted: WarpError = submit_err.into();
+    assert!(converted.is_capacity_refused());
+
+    // prober_run(skip_benchmarks=false) and WarpEngine::create with preprobed_result=Some fail before CUDA on device_index=-1.
+    assert!(prober_run(-1, 0, false).unwrap_err().is_invalid_arg());
+    let pre_err = WarpEngine::create(&WarpEngineOptions {
+        device_index: -1,
+        preprobed_result: Some(prober_res),
+        ..Default::default()
+    })
+    .err()
+    .expect("device_index=-1 with preprobed_result fails before CUDA");
+    assert!(pre_err.is_invalid_arg());
+}
+
+#[test]
+fn llg_matcher_validate_consume_regex_and_error_guards() {
+    let tok = make_byte_tokenizer();
+
+    let mut matcher = tok
+        .new_regex_matcher("hi[0-9]+")
+        .expect("regex matcher compiles");
+    assert!(!matcher.is_error());
+    assert!(!matcher.is_accepting());
+    assert_eq!(matcher.error_message(), None);
+
+    // Empty output buffer returns Ok(0).
+    assert_eq!(matcher.compute_ff_tokens(&mut []).unwrap(), 0);
+    // Too-small mask buffer returns Err.
+    assert!(matcher.compute_mask_into(&mut []).is_err());
+
+    // validate_tokens + consume_tokens walk to accepting state.
+    let valid_tokens: Vec<u32> = b"hi42".iter().map(|&b| u32::from(b)).collect();
+    assert_eq!(matcher.validate_tokens(&valid_tokens).unwrap(), 4);
+    matcher.consume_tokens(&valid_tokens).unwrap();
+    assert!(matcher.is_accepting());
+
+    // Direct new_matcher and NUL guards.
+    let direct = tok
+        .new_matcher("regex", "ok")
+        .expect("direct new_matcher succeeds");
+    assert!(!direct.is_error());
+    assert!(tok.new_matcher("bad\0type", "ok").is_err());
+    assert!(tok.new_matcher("regex", "bad\0data").is_err());
+    assert!(LlgTokenizerHandle::from_tokenizer_json(b"{\"a\":\"\0\"}", 0, 0, &[]).is_err());
+
+    // Consuming an invalid token triggers error path.
+    let mut strict = tok.new_regex_matcher("a").expect("regex matcher compiles");
+    assert!(strict.consume_tokens(&[u32::from(b'z')]).is_err());
 }

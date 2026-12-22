@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,15 +14,21 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tower::ServiceExt;
-use warp_ffi::sys;
+use warp_ffi::{WarpError, sys};
 use warp_security::{ApiError, DEFAULT_MAX_BODY_BYTES, SecurityConfig};
+use warp_server::state::map_warp_error;
 use warp_server::{
-    AppState, CancelHandle, EventFields, EventStreamRx, InferenceBackend, MockEvent, ModelHandle,
-    ModelQueryEntry, PROMETHEUS_CONTENT_TYPE, PrepareInput, PreparedPrompt, ServerMetrics,
-    ServerRuntimeConfig, SubmitParams, build_router, serve_with_shutdown,
+    AppState, CancelHandle, ChatCompletionRequest, ChatTemplateKwargsDto, ChunkDelta, EventFields,
+    EventStreamRx, EventTopLogprobs, InferenceBackend, JsonSchemaFormatDto, LoadedModel, MockEvent,
+    ModelHandle, ModelQueryEntry, PROMETHEUS_CONTENT_TYPE, PrepareInput, PreparedPrompt,
+    ReasoningEffortDto, ResponseFormatDto, ServerMetrics, ServerRuntimeConfig, StopSequences,
+    StreamOptionsDto, SubmitParams, ToolChoiceDto, Usage, build_router, serve_with_shutdown,
 };
 use warp_tokenizer::TokenizerError;
-use warp_tokenizer::gemma4::{CompiledGrammar, Gemma4Template, RenderOptions};
+use warp_tokenizer::gemma4::{
+    ChatMessage, CompiledGrammar, ContentPart, Gemma4Template, MessageContent, RenderOptions,
+    ResponseFormat, ToolChoice, ToolDefinition, ToolFunctionDefinition,
+};
 
 struct StubModel {
     model_id: String,
@@ -136,6 +144,9 @@ type SubmitHandler =
 struct MockBackend {
     model: Arc<StubModel>,
     refuse_capacity: AtomicBool,
+    fail_models_query: AtomicBool,
+    fail_engine_metrics: AtomicBool,
+    fail_answer_now: AtomicBool,
     cancelled_ids: Mutex<Vec<u64>>,
     cancel_notify: Notify,
     answer_now_ids: Mutex<Vec<u64>>,
@@ -155,6 +166,9 @@ impl MockBackend {
         Arc::new(Self {
             model: Arc::new(model),
             refuse_capacity: AtomicBool::new(false),
+            fail_models_query: AtomicBool::new(false),
+            fail_engine_metrics: AtomicBool::new(false),
+            fail_answer_now: AtomicBool::new(false),
             cancelled_ids: Mutex::new(Vec::new()),
             cancel_notify: Notify::new(),
             answer_now_ids: Mutex::new(Vec::new()),
@@ -177,6 +191,9 @@ impl MockBackend {
     }
 
     fn answer_now(&self, request_id: u64) -> Result<(), ApiError> {
+        if self.fail_answer_now.load(Ordering::Acquire) {
+            return Err(ApiError::internal("simulated answer-now backend failure"));
+        }
         self.answer_now_ids.lock().expect("lock").push(request_id);
         Ok(())
     }
@@ -221,6 +238,9 @@ impl InferenceBackend for SharedMockBackend {
     }
 
     fn models_query(&self) -> Result<Vec<ModelQueryEntry>, ApiError> {
+        if self.0.fail_models_query.load(Ordering::Acquire) {
+            return Err(ApiError::internal("simulated models_query failure"));
+        }
         Ok(vec![ModelQueryEntry {
             model_id: self.0.model.model_id.clone(),
             residency: sys::WARP_RESIDENCY_VRAM_ACTIVE as u32,
@@ -234,6 +254,9 @@ impl InferenceBackend for SharedMockBackend {
     }
 
     fn engine_metrics(&self) -> Result<sys::warp_engine_metrics_t, ApiError> {
+        if self.0.fail_engine_metrics.load(Ordering::Acquire) {
+            return Err(ApiError::internal("simulated engine_metrics failure"));
+        }
         Ok(*self.0.metrics_snapshot.lock().expect("lock"))
     }
 
@@ -885,7 +908,10 @@ async fn cancel_on_drop_and_capacity_exceeded_503_over_real_tcp() {
     let mut reader1 = BufReader::new(conn1);
     let mut status_line = String::new();
     reader1.read_line(&mut status_line).await.unwrap();
-    assert!(status_line.contains("200"), "status: {status_line}");
+    assert!(
+        status_line.starts_with("HTTP/1.1 200"),
+        "expected HTTP/1.1 200 status line"
+    );
     // Drain headers
     loop {
         let mut line = String::new();
@@ -914,7 +940,7 @@ async fn cancel_on_drop_and_capacity_exceeded_503_over_real_tcp() {
     let resp2_text = String::from_utf8_lossy(&resp2_raw);
     assert!(
         resp2_text.starts_with("HTTP/1.1 503"),
-        "expected 503, got:\n{resp2_text}"
+        "expected HTTP/1.1 503 response"
     );
     let json2: Value = serde_json::from_str(resp2_text.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(json2["error"]["code"], "capacity_exceeded");
@@ -1471,7 +1497,8 @@ async fn sse_stop_matcher_zero_holdback_and_multi_token_split_match() {
     assert!(saw_done);
     assert!(
         remaining_content.is_empty(),
-        "split stop sequence must suppress '\\n', 'User:', and trailing tokens, got '{remaining_content}'"
+        "split stop sequence must suppress '\\n', 'User:', and trailing tokens ({} unexpected bytes)",
+        remaining_content.len()
     );
 
     let _ = shutdown_tx.send(());
@@ -1513,4 +1540,826 @@ fn server_metrics_concurrent_active_requests_ends_at_exact_zero() {
             || rendered.starts_with("warp_http_active_requests 0\n"),
         "expected exact 0 active requests in:\n{rendered}"
     );
+}
+
+fn minimal_chat_req() -> ChatCompletionRequest {
+    serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello"}]
+    }))
+    .expect("minimal request deserializes")
+}
+
+fn sample_tool(name: &str) -> ToolDefinition {
+    ToolDefinition {
+        kind: "function".to_owned(),
+        function: ToolFunctionDefinition {
+            name: name.to_owned(),
+            description: Some("sample tool".to_owned()),
+            parameters: Some(json!({"type": "object", "properties": {}})),
+        },
+    }
+}
+
+#[test]
+fn dto_validation_covers_all_fields_bounds_and_helpers() {
+    // ToolChoiceDto deserialization + conversion + invalid cases.
+    let tc_auto: ToolChoiceDto = serde_json::from_value(json!("auto")).unwrap();
+    let tc_req: ToolChoiceDto = serde_json::from_value(json!("required")).unwrap();
+    let tc_none: ToolChoiceDto = serde_json::from_value(json!("none")).unwrap();
+    let tc_named: ToolChoiceDto = serde_json::from_value(json!({
+        "type": "function",
+        "function": {"name": "get_weather"}
+    }))
+    .unwrap();
+    assert_eq!(tc_auto.to_tokenizer_choice(), ToolChoice::Auto);
+    assert_eq!(tc_req.to_tokenizer_choice(), ToolChoice::Required);
+    assert_eq!(tc_none.to_tokenizer_choice(), ToolChoice::None);
+    assert_eq!(
+        tc_named.to_tokenizer_choice(),
+        ToolChoice::Named("get_weather".to_owned())
+    );
+    assert!(serde_json::from_value::<ToolChoiceDto>(json!("bogus")).is_err());
+    assert!(
+        serde_json::from_value::<ToolChoiceDto>(json!({
+            "type": "tool",
+            "function": {"name": "x"}
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ToolChoiceDto>(json!({
+            "type": "function",
+            "function": {"name": "   "}
+        }))
+        .is_err()
+    );
+
+    // ResponseFormatDto helpers.
+    let rf_text = ResponseFormatDto::Text;
+    let rf_obj = ResponseFormatDto::JsonObject;
+    let rf_schema = ResponseFormatDto::JsonSchema {
+        json_schema: JsonSchemaFormatDto {
+            name: Some("s".to_owned()),
+            description: Some("d".to_owned()),
+            schema: json!({"type": "object"}),
+            strict: Some(true),
+        },
+    };
+    assert!(!rf_text.is_structured());
+    assert!(rf_obj.is_structured());
+    assert!(rf_schema.is_structured());
+    assert_eq!(rf_text.to_tokenizer_format(), ResponseFormat::Text);
+    assert_eq!(rf_obj.to_tokenizer_format(), ResponseFormat::JsonObject);
+    assert_eq!(
+        rf_schema.to_tokenizer_format(),
+        ResponseFormat::JsonSchema {
+            schema: json!({"type": "object"})
+        }
+    );
+
+    // ReasoningEffortDto::to_raw.
+    assert_eq!(
+        ReasoningEffortDto::None.to_raw(),
+        sys::WARP_REASONING_EFFORT_NONE
+    );
+    assert_eq!(
+        ReasoningEffortDto::Low.to_raw(),
+        sys::WARP_REASONING_EFFORT_LOW
+    );
+    assert_eq!(
+        ReasoningEffortDto::Medium.to_raw(),
+        sys::WARP_REASONING_EFFORT_MEDIUM
+    );
+    assert_eq!(
+        ReasoningEffortDto::High.to_raw(),
+        sys::WARP_REASONING_EFFORT_HIGH
+    );
+
+    // StopSequences::into_vec.
+    assert_eq!(
+        StopSequences::Single("END".to_owned()).into_vec(),
+        vec!["END"]
+    );
+    assert_eq!(
+        StopSequences::Multiple(vec!["A".to_owned(), "B".to_owned()]).into_vec(),
+        vec!["A", "B"]
+    );
+
+    // Model / messages / content parts / n validation.
+    let mut r = minimal_chat_req();
+    r.model = "   ".to_owned();
+    assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
+
+    let mut r = minimal_chat_req();
+    r.messages.clear();
+    assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
+
+    let mut r = minimal_chat_req();
+    r.messages[0].role = "admin".to_owned();
+    assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
+
+    let mut r = minimal_chat_req();
+    r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
+        kind: "image_url".to_owned(),
+        text: None,
+    }]));
+    assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
+
+    let mut r = minimal_chat_req();
+    r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
+        kind: "text".to_owned(),
+        text: None,
+    }]));
+    assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
+
+    let mut r = minimal_chat_req();
+    r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
+        kind: "text".to_owned(),
+        text: Some("ok part".to_owned()),
+    }]));
+    assert!(r.validate().is_ok());
+
+    let mut r = minimal_chat_req();
+    r.n = Some(2);
+    assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
+    r.n = Some(1);
+    assert!(r.validate().is_ok());
+
+    // max_tokens and max_completion_tokens bounds + precedence.
+    for bad in [0, -5, i64::from(i32::MAX) + 1] {
+        let mut r = minimal_chat_req();
+        r.max_tokens = Some(bad);
+        assert!(r.validate().is_err());
+
+        let mut r2 = minimal_chat_req();
+        r2.max_completion_tokens = Some(bad);
+        assert!(r2.validate().is_err());
+    }
+    let mut r = minimal_chat_req();
+    r.max_tokens = Some(100);
+    r.max_completion_tokens = Some(250);
+    assert_eq!(r.validate().unwrap().max_new_tokens, Some(250));
+
+    // Sampling parameter bounds.
+    for bad_temp in [-0.1f32, f32::NAN, f32::INFINITY] {
+        let mut r = minimal_chat_req();
+        r.temperature = Some(bad_temp);
+        assert!(r.validate().is_err());
+    }
+    for bad_top_p in [0.0f32, -0.5, 1.01, f32::NAN] {
+        let mut r = minimal_chat_req();
+        r.top_p = Some(bad_top_p);
+        assert!(r.validate().is_err());
+    }
+    let mut r = minimal_chat_req();
+    r.top_k = Some(-1);
+    assert!(r.validate().is_err());
+
+    for bad_min_p in [-0.01f32, 1.01, f32::NAN] {
+        let mut r = minimal_chat_req();
+        r.min_p = Some(bad_min_p);
+        assert!(r.validate().is_err());
+    }
+    let mut r = minimal_chat_req();
+    r.temperature = Some(0.0);
+    r.top_p = Some(1.0);
+    r.top_k = Some(0);
+    r.min_p = Some(0.05);
+    r.seed = Some(42);
+    assert!(r.validate().is_ok());
+
+    // Reasoning parameters negative bounds.
+    for field in 0..4 {
+        let mut r = minimal_chat_req();
+        match field {
+            0 => r.reasoning_budget_tokens = Some(-1),
+            1 => r.answer_room = Some(-1),
+            2 => r.soft_stop_tokens = Some(-1),
+            _ => r.thinking_loop_tokens = Some(-1),
+        }
+        assert!(r.validate().is_err());
+    }
+
+    // logprobs / top_logprobs bounds.
+    let mut r = minimal_chat_req();
+    r.top_logprobs = Some(1);
+    assert!(r.validate().is_err());
+    r.logprobs = Some(true);
+    r.top_logprobs = Some(-1);
+    assert!(r.validate().is_err());
+    r.top_logprobs = Some(21);
+    assert!(r.validate().is_err());
+    r.top_logprobs = Some(5);
+    let vp = r.validate().unwrap();
+    assert!(vp.include_logprobs);
+    assert_eq!(vp.top_logprobs, 5);
+
+    // stop sequences validation.
+    let mut r = minimal_chat_req();
+    r.stop = Some(StopSequences::Single(String::new()));
+    assert!(r.validate().is_err());
+    r.stop = Some(StopSequences::Multiple(vec![
+        "a".into(),
+        "b".into(),
+        "c".into(),
+        "d".into(),
+        "e".into(),
+    ]));
+    assert!(r.validate().is_err());
+    r.stop = Some(StopSequences::Multiple(vec!["a".into(), String::new()]));
+    assert!(r.validate().is_err());
+    r.stop = Some(StopSequences::Single("STOP".into()));
+    assert!(r.validate().is_ok());
+
+    // logit_bias validation (non-int, negative, non-finite, valid).
+    for (k, v) in [
+        ("not_an_int", 1.0f32),
+        ("-5", 1.0),
+        ("10", f32::NAN),
+        ("10", f32::INFINITY),
+    ] {
+        let mut r = minimal_chat_req();
+        r.logit_bias = Some(HashMap::from([(k.to_owned(), v)]));
+        assert!(r.validate().is_err());
+    }
+    let mut r = minimal_chat_req();
+    r.logit_bias = Some(HashMap::from([("7".to_owned(), -2.5)]));
+    let vp = r.validate().unwrap();
+    assert_eq!(vp.user_logit_biases.len(), 1);
+    assert_eq!(vp.user_logit_biases[0].token_id, 7);
+
+    // tools + tool_choice + response_format combinations.
+    let mut r = minimal_chat_req();
+    r.tools = Some(vec![ToolDefinition {
+        kind: "retrieval".to_owned(),
+        function: ToolFunctionDefinition {
+            name: "f".to_owned(),
+            description: None,
+            parameters: None,
+        },
+    }]);
+    assert!(r.validate().is_err());
+
+    let mut r = minimal_chat_req();
+    r.tools = Some(vec![sample_tool("weather")]);
+    r.response_format = Some(ResponseFormatDto::JsonObject);
+    assert!(r.validate().is_err());
+    r.response_format = Some(ResponseFormatDto::Text);
+    assert!(r.validate().is_ok());
+
+    let mut r = minimal_chat_req();
+    r.tool_choice = Some(ToolChoiceDto::Required);
+    assert!(r.validate().is_err());
+    r.tool_choice = Some(ToolChoiceDto::Named("weather".to_owned()));
+    assert!(r.validate().is_err());
+    r.tools = Some(vec![sample_tool("other")]);
+    assert!(r.validate().is_err());
+    r.tools = Some(vec![sample_tool("weather")]);
+    assert!(r.validate().is_ok());
+
+    // Thinking / preserve_thinking / stream_options / parallel_tool_calls resolution.
+    let mut r = minimal_chat_req();
+    assert!(!r.resolved_enable_thinking());
+    assert!(!r.resolved_preserve_thinking());
+    r.reasoning_budget_tokens = Some(128);
+    assert!(r.resolved_enable_thinking());
+    r.reasoning_effort = Some(ReasoningEffortDto::None);
+    assert!(!r.resolved_enable_thinking());
+    r.reasoning_effort = Some(ReasoningEffortDto::High);
+    assert!(r.resolved_enable_thinking());
+    r.chat_template_kwargs = Some(ChatTemplateKwargsDto {
+        enable_thinking: Some(false),
+        preserve_thinking: Some(true),
+    });
+    assert!(!r.resolved_enable_thinking());
+    assert!(r.resolved_preserve_thinking());
+    r.enable_thinking = Some(true);
+    r.preserve_thinking = Some(false);
+    assert!(r.resolved_enable_thinking());
+    assert!(!r.resolved_preserve_thinking());
+
+    r.parallel_tool_calls = Some(false);
+    r.stream = Some(true);
+    r.stream_options = Some(StreamOptionsDto {
+        include_usage: true,
+    });
+    let vp = r.validate().unwrap();
+    assert!(!vp.parallel_tool_calls);
+    assert!(vp.stream);
+    assert!(vp.include_usage);
+
+    // needs_grammar_compilation + approx_input_bytes + ChunkDelta + Usage.
+    let mut r = minimal_chat_req();
+    assert!(!r.needs_grammar_compilation());
+    r.response_format = Some(ResponseFormatDto::Text);
+    assert!(!r.needs_grammar_compilation());
+    r.response_format = Some(ResponseFormatDto::JsonObject);
+    assert!(r.needs_grammar_compilation());
+    r.response_format = None;
+    r.tools = Some(vec![sample_tool("weather")]);
+    assert!(r.needs_grammar_compilation());
+    r.tool_choice = Some(ToolChoiceDto::None);
+    assert!(!r.needs_grammar_compilation());
+
+    let mut rich = minimal_chat_req();
+    rich.messages.push(ChatMessage {
+        role: "assistant".to_owned(),
+        content: Some(MessageContent::Parts(vec![
+            ContentPart {
+                kind: "text".to_owned(),
+                text: Some("part".to_owned()),
+            },
+            ContentPart {
+                kind: "text".to_owned(),
+                text: None,
+            },
+        ])),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+        reasoning: Some("r1".to_owned()),
+        reasoning_content: Some("r2".to_owned()),
+    });
+    rich.tools = Some(vec![sample_tool("weather")]);
+    assert!(rich.approx_input_bytes() > 80);
+
+    assert!(ChunkDelta::default().is_empty());
+    let usage = Usage::new(10, 20, 4, 8);
+    assert_eq!(usage.total_tokens, 30);
+    assert_eq!(usage.prompt_tokens_details.unwrap().cached_tokens, 4);
+    assert_eq!(usage.completion_tokens_details.unwrap().reasoning_tokens, 8);
+}
+
+#[tokio::test]
+async fn ops_routes_cover_answer_now_models_metrics_and_not_found_branches() {
+    let backend = MockBackend::new(StubModel::new("test-model"));
+    let sec_cfg = SecurityConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080, None, 64).unwrap();
+    let (app, state) = make_app(
+        Arc::clone(&backend),
+        sec_cfg,
+        ServerRuntimeConfig::default(),
+    );
+
+    // 1. Not found route returns 404 JSON.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/nonexistent")
+                .header(header::HOST, "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(val["error"]["message"], "Endpoint not found");
+
+    // 2. list_models happy path + backend error path.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .header(header::HOST, "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(val["data"][0]["id"], "test-model");
+
+    backend.fail_models_query.store(true, Ordering::Release);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .header(header::HOST, "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (st, _) = read_json(resp).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // 3. metrics error on models_query and error on engine_metrics.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(header::HOST, "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (st, _) = read_json(resp).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    backend.fail_models_query.store(false, Ordering::Release);
+
+    backend.fail_engine_metrics.store(true, Ordering::Release);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(header::HOST, "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (st, _) = read_json(resp).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    backend.fail_engine_metrics.store(false, Ordering::Release);
+
+    // 4. answer_now: empty body, whitespace body, malformed JSON, non-object JSON, oversized body,
+    // unknown request id, and backend error.
+    state
+        .active_requests
+        .write()
+        .expect("lock")
+        .insert("req-1".to_owned(), 101);
+
+    for raw_body in ["", "  \t\r\n "] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/requests/req-1/answer-now")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(raw_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st, val) = read_json(resp).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(val["status"], "accepted");
+    }
+
+    for invalid_body in ["{bad", "123", "[1,2]", "\"str\""] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/requests/req-1/answer-now")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(invalid_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (st, val) = read_json(resp).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "body={invalid_body}");
+        assert_eq!(val["error"]["code"], "invalid_json");
+    }
+
+    // Oversized body (> 64 bytes max_body_bytes) -> 413 Payload Too Large.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/requests/req-1/answer-now")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(" ".repeat(128)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (st, _) = read_json(resp).await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Unknown request ID -> 404.
+    let resp = app
+        .clone()
+        .oneshot(post_json_req(
+            "/v1/requests/does-not-exist/answer-now",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    let (st, _) = read_json(resp).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Backend answer_now failure -> 500.
+    backend.fail_answer_now.store(true, Ordering::Release);
+    let resp = app
+        .oneshot(post_json_req("/v1/requests/req-1/answer-now", json!({})))
+        .await
+        .unwrap();
+    let (st, _) = read_json(resp).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+
+    state.shutdown().await;
+}
+
+struct TempWarpGuard(PathBuf);
+
+impl Drop for TempWarpGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+        }
+    }
+    !crc
+}
+
+fn write_synthetic_warp(tag: &str, meta_bytes: &[u8], tok_bytes: &[u8]) -> TempWarpGuard {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    const HEADER_SIZE: usize = 65_536;
+    const ALIGN_4K: usize = 4_096;
+
+    let mut header = vec![0u8; HEADER_SIZE];
+    let mut payload = Vec::new();
+    let mut offset = HEADER_SIZE as u64;
+
+    for (idx, (name, data)) in [("meta", meta_bytes), ("tokenizer", tok_bytes)]
+        .iter()
+        .enumerate()
+    {
+        let stored = data.len().div_ceil(ALIGN_4K) * ALIGN_4K;
+        let off = 128 + idx * 128;
+        header[off..off + name.len()].copy_from_slice(name.as_bytes());
+        header[off + 48..off + 56].copy_from_slice(&offset.to_le_bytes());
+        header[off + 56..off + 64].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        header[off + 64..off + 72].copy_from_slice(&(stored as u64).to_le_bytes());
+        header[off + 72..off + 76].copy_from_slice(&(ALIGN_4K as u32).to_le_bytes());
+        payload.extend_from_slice(data);
+        payload.resize(payload.len() + (stored - data.len()), 0u8);
+        offset += stored as u64;
+    }
+
+    header[0..8].copy_from_slice(b"WARPFILE");
+    header[8..12].copy_from_slice(&1u32.to_le_bytes());
+    header[12..16].copy_from_slice(&1u32.to_le_bytes());
+    header[24..28].copy_from_slice(&2u32.to_le_bytes());
+    header[32..40].copy_from_slice(&offset.to_le_bytes());
+    let crc = crc32c(&header);
+    header[28..32].copy_from_slice(&crc.to_le_bytes());
+
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "warp_server_test_{}_{}_{}.warp",
+        tag,
+        std::process::id(),
+        id
+    ));
+    let mut full = Vec::with_capacity(offset as usize);
+    full.extend_from_slice(&header);
+    full.extend_from_slice(&payload);
+    fs::write(&path, &full).expect("write synthetic .warp");
+    TempWarpGuard(path)
+}
+
+fn minimal_gemma4_tokenizer_json() -> Vec<u8> {
+    let mut vocab = serde_json::Map::new();
+    let mut added = Vec::new();
+    let specials = [
+        (0u32, "<pad>"),
+        (1, "<eos>"),
+        (2, "<bos>"),
+        (3, "<unk>"),
+        (46, "<|tool>"),
+        (47, "<tool|>"),
+        (48, "<|tool_call>"),
+        (49, "<tool_call|>"),
+        (50, "<|tool_response>"),
+        (51, "<tool_response|>"),
+        (52, "<|\"|>"),
+        (98, "<|think|>"),
+        (100, "<|channel>"),
+        (101, "<channel|>"),
+        (105, "<|turn>"),
+        (106, "<turn|>"),
+    ];
+    for (id, tok) in specials {
+        vocab.insert(tok.to_owned(), json!(id));
+        added.push(json!({
+            "id": id,
+            "content": tok,
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": true
+        }));
+    }
+    vocab.insert("\n".to_owned(), json!(107));
+    for byte in 0u16..=255u16 {
+        vocab.insert(format!("<0x{byte:02X}>"), json!(238 + byte));
+    }
+    vocab.insert("hello".to_owned(), json!(500));
+    vocab.insert("\u{2581}world".to_owned(), json!(501));
+
+    serde_json::to_vec(&json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": { "type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "never", "split": true },
+        "post_processor": null,
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                { "type": "Replace", "pattern": { "String": "\u{2581}" }, "content": " " },
+                { "type": "ByteFallback" },
+                { "type": "Fuse" }
+            ]
+        },
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": "<unk>",
+            "continuing_subword_prefix": null,
+            "end_of_word_suffix": null,
+            "fuse_unk": false,
+            "byte_fallback": true,
+            "ignore_merges": false,
+            "vocab": vocab,
+            "merges": []
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn loaded_model_and_state_cpu_helpers_from_synthetic_warp() {
+    let tok_json = minimal_gemma4_tokenizer_json();
+    let meta_json = serde_json::to_vec(&json!({
+        "model_id": "meta-model",
+        "chat_template": "{{ bos_token }}{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}",
+        "generation_config": { "temperature": 0.6, "top_k": 32, "top_p": 0.9 }
+    }))
+    .unwrap();
+    let warp_file = write_synthetic_warp("loaded", &meta_json, &tok_json);
+
+    let loaded = LoadedModel::load_metadata_and_tokenizer(&warp_file.0, None)
+        .expect("LoadedModel loads from synthetic .warp");
+    assert_eq!(loaded.model_id(), "meta-model");
+    assert_eq!(loaded.max_context_tokens(), 32768);
+    assert!(loaded.vocab_size() > 500);
+    assert!((loaded.default_temperature() - 0.6).abs() < 1e-6);
+    assert_eq!(loaded.default_top_k(), 32);
+    assert!((loaded.default_top_p() - 0.9).abs() < 1e-6);
+    assert_eq!(loaded.token_bytes(105), b"<|turn>");
+    assert!(loaded.is_special_token(105));
+    assert!(!loaded.is_special_token(500));
+
+    // Model ID override + stem fallback when meta omits model_id.
+    let overridden = LoadedModel::load_metadata_and_tokenizer(&warp_file.0, Some("custom-id"))
+        .expect("override loads");
+    assert_eq!(overridden.model_id(), "custom-id");
+
+    let no_id_meta = serde_json::to_vec(&json!({
+        "chat_template": "{{ bos_token }}"
+    }))
+    .unwrap();
+    let stem_warp = write_synthetic_warp("stem_fallback", &no_id_meta, &tok_json);
+    let stem_loaded = LoadedModel::load_metadata_and_tokenizer(&stem_warp.0, None).unwrap();
+    assert!(
+        stem_loaded
+            .model_id()
+            .starts_with("warp_server_test_stem_fallback_")
+    );
+
+    // prepare_request: plain, json_object, tools with Auto / None, and cancellation.
+    let mut input = PrepareInput {
+        messages: vec![ChatMessage::user("hello")],
+        tools: None,
+        tool_choice: None,
+        parallel_tool_calls: true,
+        response_format: None,
+        enable_thinking: false,
+        preserve_thinking: false,
+    };
+    let prepared = loaded.prepare_request(&input, &|| false).unwrap();
+    assert!(!prepared.prompt_tokens.is_empty());
+    assert!(prepared.grammar.matcher.is_none());
+
+    assert!(matches!(
+        loaded.prepare_request(&input, &|| true),
+        Err(TokenizerError::Cancelled)
+    ));
+
+    input.response_format = Some(ResponseFormat::JsonObject);
+    let json_prep = loaded.prepare_request(&input, &|| false).unwrap();
+    assert!(json_prep.grammar.matcher.is_some());
+
+    input.response_format = None;
+    input.tools = Some(vec![sample_tool("ping")]);
+    let tools_auto = loaded.prepare_request(&input, &|| false).unwrap();
+    assert!(tools_auto.grammar.matcher.is_some());
+    assert!(tools_auto.grammar.lazy_tool_trigger);
+
+    input.tool_choice = Some(ToolChoice::None);
+    let tools_none = loaded.prepare_request(&input, &|| false).unwrap();
+    assert!(tools_none.grammar.matcher.is_none());
+    assert!(!tools_none.grammar.extra_logit_biases.is_empty());
+
+    // Error paths in load_metadata_and_tokenizer.
+    let bad_meta = write_synthetic_warp("bad_meta", b"{not json", &tok_json);
+    assert_eq!(
+        LoadedModel::load_metadata_and_tokenizer(&bad_meta.0, None)
+            .err()
+            .unwrap()
+            .status(),
+        sys::WARP_ERR_FORMAT
+    );
+    let missing_tpl = write_synthetic_warp("no_tpl", br#"{"model_id":"x"}"#, &tok_json);
+    assert_eq!(
+        LoadedModel::load_metadata_and_tokenizer(&missing_tpl.0, None)
+            .err()
+            .unwrap()
+            .status(),
+        sys::WARP_ERR_FORMAT
+    );
+    let bad_tpl = write_synthetic_warp(
+        "bad_tpl",
+        br#"{"model_id":"x","chat_template":"{% if %}"}"#,
+        &tok_json,
+    );
+    assert_eq!(
+        LoadedModel::load_metadata_and_tokenizer(&bad_tpl.0, None)
+            .err()
+            .unwrap()
+            .status(),
+        sys::WARP_ERR_FORMAT
+    );
+    let bad_tok = write_synthetic_warp("bad_tok", &meta_json, b"{not tokenizer");
+    assert_eq!(
+        LoadedModel::load_metadata_and_tokenizer(&bad_tok.0, None)
+            .err()
+            .unwrap()
+            .status(),
+        sys::WARP_ERR_FORMAT
+    );
+
+    // State helpers: map_warp_error, EventTopLogprobs, EventFields::from.
+    assert_eq!(
+        map_warp_error(WarpError::from_status(sys::WARP_REFUSED_CAPACITY)).status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        map_warp_error(WarpError::from_status(sys::WARP_ERR_NOT_FOUND)).status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        map_warp_error(WarpError::from_status(sys::WARP_ERR_INVALID_ARG)).status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        map_warp_error(WarpError::from_status(sys::WARP_ERR_GRAMMAR)).status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        map_warp_error(WarpError::from_status(sys::WARP_ERR_INTERNAL)).status,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    assert!(EventTopLogprobs::None.as_slice(4).is_empty());
+    let owned = EventTopLogprobs::Owned(vec![sys::warp_top_logprob_t {
+        token_id: 10,
+        logprob: -0.5,
+    }]);
+    assert_eq!(owned.as_slice(5).len(), 1);
+
+    let raw_ev = sys::warp_event_t {
+        token_id: 10,
+        logprob: -0.25,
+        status: sys::WARP_OK as u32,
+        aux_u32: 7,
+        flags: sys::WARP_EVENT_FLAG_FINISHED,
+        top_logprobs_count: 1,
+        event_kind: sys::WARP_EVENT_TOKEN as u8,
+        reasoning_phase: sys::WARP_PHASE_ANSWER as u8,
+        finish_reason: sys::WARP_FINISH_STOP as u8,
+        ..Default::default()
+    };
+    let fields = EventFields::from(&raw_ev);
+    assert_eq!(fields.token_id, 10);
+    assert_eq!(fields.aux_u32, 7);
 }

@@ -12,6 +12,9 @@ use crate::dto::{AnswerNowResponse, HealthResponse, ModelObject, ModelsListRespo
 use crate::metrics::PROMETHEUS_CONTENT_TYPE;
 use crate::state::AppState;
 
+#[derive(serde::Deserialize)]
+struct AnswerNowRequest {}
+
 pub async fn health(State(state): State<Arc<AppState>>) -> Response {
     state.metrics.record_request("/health", 200);
     (StatusCode::OK, Json(HealthResponse { status: "ok" })).into_response()
@@ -56,7 +59,7 @@ pub async fn answer_now(
     match body {
         Ok(bytes) => {
             if !bytes.iter().all(u8::is_ascii_whitespace)
-                && serde_json::from_slice::<serde_json::Value>(&bytes).is_err()
+                && serde_json::from_slice::<AnswerNowRequest>(&bytes).is_err()
             {
                 let err = ApiError::bad_request_with_code(
                     "Invalid JSON body for answer-now",

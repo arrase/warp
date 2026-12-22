@@ -1083,7 +1083,7 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
         next_token_opt = events[0].token_id;
     }
 
-    const bool final_grammar_stopped = slot.grammar_stopped;
+    const bool final_grammar_stopped = slot.grammar.stopped;
     const sampling::ReasoningPhase final_phase = rt.sampler.phase();
     if (const warp_status_t st = core_.complete_prefill_chunk(plan, next_token_opt, slot_finished);
         st != WARP_OK) {
@@ -1374,7 +1374,7 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
         const int kv_len_after = slot.kv_len + sl.row_count;
         std::vector<StepEvent>& slot_events = per_slot_events[s];
         slot_req_ids[s] = slot.request_id;
-        slot_grammar_stopped[s] = slot.grammar_stopped;
+        slot_grammar_stopped[s] = slot.grammar.stopped;
 
         const bool ff_finished =
             (sl.ff_token_count > 0) &&
@@ -1399,9 +1399,9 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
                 (sampled_ev_idx < slot_events.size()) ? slot_events[sampled_ev_idx].token_id : -1;
         } else {
             const auto next_idx = static_cast<size_t>(sl.ff_token_count);
-            if (next_idx < slot.pending_ff_tokens.size() && !rt.sampler.is_finished() &&
+            if (next_idx < slot.grammar.pending_ff_tokens.size() && !rt.sampler.is_finished() &&
                 kv_len_after <= config_.max_context_tokens) {
-                const int32_t next_ff = slot.pending_ff_tokens[next_idx];
+                const int32_t next_ff = slot.grammar.pending_ff_tokens[next_idx];
                 sampling::SamplingTokenResult syn{};
                 syn.sampled_id = next_ff;
                 syn.sampled_logprob = 0.0F;
@@ -1410,11 +1410,11 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
                 fev.is_forced = true;
                 fev.grammar_mutated = true;
                 fev.logprob = 0.0F;
-                const bool last_pending = (next_idx + 1U == slot.pending_ff_tokens.size());
+                const bool last_pending = (next_idx + 1U == slot.grammar.pending_ff_tokens.size());
                 if (fev.status != WARP_OK) {
                     fev.is_finished = true;
                     fev.finish_reason = WARP_FINISH_ERROR;
-                } else if (last_pending && slot.grammar_stopped) {
+                } else if (last_pending && slot.grammar.stopped) {
                     fev.is_finished = true;
                     fev.finish_reason = WARP_FINISH_GRAMMAR_STOP;
                 } else if (rt.sampler.controller().is_stop_token(next_ff)) {
@@ -1432,7 +1432,7 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
             } else {
                 finished_flags[s] = true;
                 const warp_finish_reason_t reason =
-                    slot.grammar_stopped ? WARP_FINISH_GRAMMAR_STOP : WARP_FINISH_LENGTH;
+                    slot.grammar.stopped ? WARP_FINISH_GRAMMAR_STOP : WARP_FINISH_LENGTH;
                 if (!slot_events.empty()) {
                     slot_events.back().is_finished = true;
                     slot_events.back().finish_reason = reason;

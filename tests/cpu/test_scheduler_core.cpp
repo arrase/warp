@@ -31,9 +31,11 @@ GenerationRequest make_request(uint64_t id, int prompt_len, int32_t max_new_toke
 
 KvArena make_arena_or_fail(PhysicalPageReservoir& res, StreamQuiescer& quiescer, size_t pages) {
     auto out = KvArena::create(res, quiescer,
-                               KvArenaConfig{.va_capacity_bytes = pages * kVmmPageBytes,
-                                             .sub_block_bytes = kKvSubBlock64KiB,
-                                             .max_pages = pages});
+                               KvArenaConfig{
+                                   .va_capacity_bytes = pages * kVmmPageBytes,
+                                   .sub_block_bytes = kKvSubBlock64KiB,
+                                   .max_pages = pages,
+                               });
     EXPECT_TRUE(out.ok());
     return std::move(*out.value);
 }
@@ -420,7 +422,7 @@ TEST(SchedulerCoreTest, MultiRowDecodeGraphPacksFfTokensAndHandlesOverflow) {
         ASSERT_EQ(sched.complete_decode_step(plan.decode, step1_next, step1_fin), WARP_OK);
         EXPECT_EQ(sched.slot(0U).kv_len, 32);
         EXPECT_EQ(sched.slot(0U).last_token_id, 215);
-        EXPECT_EQ(sched.slot(0U).pending_ff_tokens.size(), 2U);
+        EXPECT_EQ(sched.slot(0U).grammar.pending_ff_tokens.size(), 2U);
 
         // Step 2 packs [215, 216, 217] -> 3 live rows, bucket 3, sample_last_row == true!
         ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);

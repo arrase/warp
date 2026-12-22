@@ -1035,86 +1035,69 @@ impl LarkBuilder {
             TokenizerError::BadRequest("object schema must be a JSON object".into())
         })?;
 
-        let has_properties_field = obj.contains_key("properties");
-        let props_map = match obj.get("properties") {
-            Some(serde_json::Value::Object(map)) => Some(map),
-            Some(serde_json::Value::Null) | None => None,
-            Some(_) => {
-                return Err(TokenizerError::BadRequest(
-                    "'properties' must be a JSON object".into(),
-                ));
-            }
-        };
+        let props_map = parse_object_properties(obj)?;
+        let required_set = parse_required_keys(obj)?;
+        let extra_val_expr = self.compile_additional_properties(
+            obj,
+            obj.contains_key("properties"),
+            required_set.is_empty(),
+            ctx,
+            depth,
+        )?;
+        let all_keys = collect_sorted_object_keys(obj, props_map, &required_set)?;
+        let entries =
+            self.compile_property_entries(&all_keys, props_map, &required_set, ctx, depth)?;
+        let extra_kv_rule = extra_val_expr.map(|val| self.push_extra_kv_rule(&val));
 
-        let mut required_set: HashSet<&str> = HashSet::new();
-        if let Some(req_val) = obj.get("required") {
-            let arr = req_val.as_array().ok_or_else(|| {
-                TokenizerError::BadRequest("'required' must be an array of strings".into())
-            })?;
-            for item in arr {
-                let name = item.as_str().ok_or_else(|| {
-                    TokenizerError::BadRequest("'required' entries must be strings".into())
-                })?;
-                required_set.insert(name);
-            }
+        if entries.is_empty() {
+            return Ok(self.emit_empty_object_rule(extra_kv_rule));
         }
 
-        let extra_val_expr: Option<String> = match obj.get("additionalProperties") {
-            Some(serde_json::Value::Bool(false)) => None,
-            Some(serde_json::Value::Bool(true)) => Some(self.ensure_any_val().to_owned()),
-            Some(extra_schema) if extra_schema.is_object() => {
-                Some(ctx.with_guarded_refs(|guarded_ctx| {
+        // Fast path: all properties required and no additionalProperties -> flat single rule
+        // (maximal llguidance ff_tokens fast-forwarding).
+        if extra_kv_rule.is_none() && entries.iter().all(|e| e.required) {
+            return Ok(self.emit_all_required_object_rule(&entries));
+        }
+
+        Ok(self.emit_object_automaton(&entries, extra_kv_rule.as_deref()))
+    }
+
+    fn compile_additional_properties(
+        &mut self,
+        obj: &serde_json::Map<String, serde_json::Value>,
+        has_properties_field: bool,
+        required_empty: bool,
+        ctx: &mut SchemaContext<'_>,
+        depth: usize,
+    ) -> Result<Option<String>, TokenizerError> {
+        match obj.get("additionalProperties") {
+            Some(serde_json::Value::Bool(false)) => Ok(None),
+            Some(serde_json::Value::Bool(true)) => Ok(Some(self.ensure_any_val().to_owned())),
+            Some(extra_schema) if extra_schema.is_object() => ctx
+                .with_guarded_refs(|guarded_ctx| {
                     self.compile_schema(extra_schema, guarded_ctx, depth + 1)
-                })?)
+                })
+                .map(Some),
+            Some(_) => Err(TokenizerError::BadRequest(
+                "'additionalProperties' must be a boolean or schema object".into(),
+            )),
+            None if !has_properties_field && required_empty => {
+                Ok(Some(self.ensure_any_val().to_owned()))
             }
-            Some(_) => {
-                return Err(TokenizerError::BadRequest(
-                    "'additionalProperties' must be a boolean or schema object".into(),
-                ));
-            }
-            None => {
-                if !has_properties_field && required_set.is_empty() {
-                    Some(self.ensure_any_val().to_owned())
-                } else {
-                    None
-                }
-            }
-        };
-
-        // Collect all declared property keys + any required keys missing from `properties`.
-        let mut all_keys: Vec<&str> = Vec::new();
-        if let Some(props) = props_map {
-            all_keys.extend(props.keys().map(String::as_str));
+            None => Ok(None),
         }
-        for &req_key in &required_set {
-            if props_map.is_none_or(|m| !m.contains_key(req_key)) {
-                if matches!(
-                    obj.get("additionalProperties"),
-                    Some(serde_json::Value::Bool(false))
-                ) {
-                    return Err(TokenizerError::BadRequest(format!(
-                        "required property '{req_key}' is missing from properties while additionalProperties=false"
-                    )));
-                }
-                all_keys.push(req_key);
-            }
-        }
+    }
 
-        // Case-insensitive dictsort ordering (matching minijinja `dictsort`).
-        all_keys.sort_by(|a, b| {
-            a.to_ascii_lowercase()
-                .cmp(&b.to_ascii_lowercase())
-                .then_with(|| a.cmp(b))
-        });
-        all_keys.dedup();
-
-        // Build per-property key:val expressions.
-        struct PropEntry {
-            required: bool,
-            kv_expr: String,
-        }
+    fn compile_property_entries(
+        &mut self,
+        all_keys: &[&str],
+        props_map: Option<&serde_json::Map<String, serde_json::Value>>,
+        required_set: &HashSet<&str>,
+        ctx: &mut SchemaContext<'_>,
+        depth: usize,
+    ) -> Result<Vec<PropEntry>, TokenizerError> {
         let mut entries = Vec::with_capacity(all_keys.len());
-        for key in all_keys {
+        for &key in all_keys {
             let val_expr = match props_map.and_then(|m| m.get(key)) {
                 Some(prop_schema) => ctx.with_guarded_refs(|guarded_ctx| {
                     self.compile_schema(prop_schema, guarded_ctx, depth + 1)
@@ -1122,149 +1105,93 @@ impl LarkBuilder {
                 None => self.ensure_any_val().to_owned(),
             };
             let key_expr = format_object_key_lark(key);
-            let kv_expr = format!("{key_expr} {val_expr}");
             entries.push(PropEntry {
                 required: required_set.contains(key),
-                kv_expr,
+                kv_expr: format!("{key_expr} {val_expr}"),
             });
         }
+        Ok(entries)
+    }
 
-        // Optional additionalProperties kv rule.
-        let extra_kv_rule = if let Some(extra_val) = extra_val_expr {
-            let key_t = self.ensure_bare_key_term();
-            let str_body = self.ensure_str_body();
-            let rule = format!("ext_kv_{}", self.alloc_id());
-            self.push_rule(
-                rule.clone(),
-                format!(
-                    r#"({key_t} | <[{TOKEN_ESCAPE_QUOTE}]> {str_body} <[{TOKEN_ESCAPE_QUOTE}]>) ":" {extra_val}"#
-                ),
-            );
-            Some(rule)
-        } else {
-            None
-        };
+    fn push_extra_kv_rule(&mut self, extra_val: &str) -> String {
+        let key_t = self.ensure_bare_key_term();
+        let str_body = self.ensure_str_body();
+        let rule = format!("ext_kv_{}", self.alloc_id());
+        self.push_rule(
+            rule.clone(),
+            format!(
+                r#"({key_t} | <[{TOKEN_ESCAPE_QUOTE}]> {str_body} <[{TOKEN_ESCAPE_QUOTE}]>) ":" {extra_val}"#
+            ),
+        );
+        rule
+    }
 
-        let n = entries.len();
-        if n == 0 {
-            return match extra_kv_rule {
-                None => Ok(r#""{}""#.to_owned()),
-                Some(ext) => {
-                    let rule = format!("obj_{}", self.alloc_id());
-                    self.push_rule(rule.clone(), format!(r#""{{" ({ext} ("," {ext})*)? "}}""#));
-                    Ok(rule)
-                }
-            };
+    fn emit_empty_object_rule(&mut self, extra_kv_rule: Option<String>) -> String {
+        match extra_kv_rule {
+            None => r#""{}""#.to_owned(),
+            Some(ext) => {
+                let rule = format!("obj_{}", self.alloc_id());
+                self.push_rule(rule.clone(), format!(r#""{{" ({ext} ("," {ext})*)? "}}""#));
+                rule
+            }
         }
+    }
 
-        // Fast path: all properties required and no additionalProperties -> flat single rule
-        // (maximal llguidance ff_tokens fast-forwarding).
-        if extra_kv_rule.is_none() && entries.iter().all(|e| e.required) {
-            let joined = entries
-                .iter()
-                .map(|e| e.kv_expr.as_str())
-                .collect::<Vec<_>>()
-                .join(r#" "," "#);
-            let rule = format!("obj_{}", self.alloc_id());
-            self.push_rule(rule.clone(), format!(r#""{{" {joined} "}}""#));
-            return Ok(rule);
-        }
+    fn emit_all_required_object_rule(&mut self, entries: &[PropEntry]) -> String {
+        let joined = entries
+            .iter()
+            .map(|e| e.kv_expr.as_str())
+            .collect::<Vec<_>>()
+            .join(r#" "," "#);
+        let rule = format!("obj_{}", self.alloc_id());
+        self.push_rule(rule.clone(), format!(r#""{{" {joined} "}}""#));
+        rule
+    }
 
+    fn emit_object_automaton(
+        &mut self,
+        entries: &[PropEntry],
+        extra_kv_rule: Option<&str>,
+    ) -> String {
         // Linear 2N automaton:
         // - `none_i`: at index `i`, no prior property emitted yet (no leading comma).
         // - `some_i`: at index `i`, >=1 prior property emitted (comma required before next property).
         // Only emit reachable states so llguidance sees zero dead rules.
+        let n = entries.len();
         let base_id = self.alloc_id();
-        let mut need_none = vec![false; n + 1];
-        let mut need_some = vec![false; n + 1];
-        need_none[0] = true;
+        let (need_none, need_some) = compute_object_reachability(entries);
 
-        for i in 0..n {
-            if need_none[i] {
-                need_some[i + 1] = true;
-                if !entries[i].required {
-                    need_none[i + 1] = true;
-                }
-            }
-            if need_some[i] {
-                need_some[i + 1] = true;
-            }
-        }
-
-        // Tail expressions at i = n.
-        let tail_none_expr: Option<String> = if need_none[n] {
-            match &extra_kv_rule {
-                None => None,
-                Some(ext) => {
-                    let name = format!("o{base_id}_n{n}");
-                    self.push_rule(name.clone(), format!(r#"({ext} ("," {ext})*)?"#));
-                    Some(name)
-                }
-            }
-        } else {
-            None
-        };
-
-        let tail_some_expr: Option<String> = if need_some[n] {
-            match &extra_kv_rule {
-                None => None,
-                Some(ext) => {
-                    let name = format!("o{base_id}_c{n}");
-                    self.push_rule(name.clone(), format!(r#"("," {ext})*"#));
-                    Some(name)
-                }
-            }
-        } else {
-            None
-        };
-
-        let mut next_none = tail_none_expr;
-        let mut next_some = tail_some_expr;
+        let mut next_none = self.emit_automaton_tail(
+            need_none[n],
+            extra_kv_rule,
+            format!("o{base_id}_n{n}"),
+            false,
+        );
+        let mut next_some = self.emit_automaton_tail(
+            need_some[n],
+            extra_kv_rule,
+            format!("o{base_id}_c{n}"),
+            true,
+        );
 
         for i in (0..n).rev() {
-            let kv = &entries[i].kv_expr;
-            let req = entries[i].required;
-
-            let cur_some = if need_some[i] {
-                let name = format!("o{base_id}_c{i}");
-                let with_prop = match &next_some {
-                    Some(tail) => format!(r#""," {kv} {tail}"#),
-                    None => format!(r#""," {kv}"#),
-                };
-                let rhs = if req {
-                    with_prop
-                } else {
-                    match &next_some {
-                        Some(tail) => format!("{with_prop} | {tail}"),
-                        None => format!(r#"{with_prop} | """#),
-                    }
-                };
-                self.push_rule(name.clone(), rhs);
-                Some(name)
-            } else {
-                None
-            };
-
-            let cur_none = if need_none[i] {
-                let name = format!("o{base_id}_n{i}");
-                let with_prop = match &next_some {
-                    Some(tail) => format!("{kv} {tail}"),
-                    None => kv.clone(),
-                };
-                let rhs = if req {
-                    with_prop
-                } else {
-                    match &next_none {
-                        Some(tail) => format!("{with_prop} | {tail}"),
-                        None => format!(r#"{with_prop} | """#),
-                    }
-                };
-                self.push_rule(name.clone(), rhs);
-                Some(name)
-            } else {
-                None
-            };
-
+            let entry = &entries[i];
+            let cur_some = self.emit_automaton_step(
+                need_some[i],
+                format!("o{base_id}_c{i}"),
+                entry,
+                true,
+                next_some.as_deref(),
+                next_some.as_deref(),
+            );
+            let cur_none = self.emit_automaton_step(
+                need_none[i],
+                format!("o{base_id}_n{i}"),
+                entry,
+                false,
+                next_some.as_deref(),
+                next_none.as_deref(),
+            );
             next_none = cur_none;
             next_some = cur_some;
         }
@@ -1272,7 +1199,56 @@ impl LarkBuilder {
         let entry_rule = next_none.expect("o_n0 is always emitted");
         let obj_rule = format!("obj_{base_id}");
         self.push_rule(obj_rule.clone(), format!(r#""{{" {entry_rule} "}}""#));
-        Ok(obj_rule)
+        obj_rule
+    }
+
+    fn emit_automaton_tail(
+        &mut self,
+        needed: bool,
+        extra_kv_rule: Option<&str>,
+        name: String,
+        leading_comma: bool,
+    ) -> Option<String> {
+        if !needed {
+            return None;
+        }
+        let ext = extra_kv_rule?;
+        let rhs = if leading_comma {
+            format!(r#"("," {ext})*"#)
+        } else {
+            format!(r#"({ext} ("," {ext})*)?"#)
+        };
+        self.push_rule(name.clone(), rhs);
+        Some(name)
+    }
+
+    fn emit_automaton_step(
+        &mut self,
+        needed: bool,
+        name: String,
+        entry: &PropEntry,
+        leading_comma: bool,
+        next_some: Option<&str>,
+        skip_target: Option<&str>,
+    ) -> Option<String> {
+        if !needed {
+            return None;
+        }
+        let prefix = if leading_comma { r#""," "# } else { "" };
+        let with_prop = match next_some {
+            Some(tail) => format!("{prefix}{} {tail}", entry.kv_expr),
+            None => format!("{prefix}{}", entry.kv_expr),
+        };
+        let rhs = if entry.required {
+            with_prop
+        } else {
+            match skip_target {
+                Some(tail) => format!("{with_prop} | {tail}"),
+                None => format!(r#"{with_prop} | """#),
+            }
+        };
+        self.push_rule(name.clone(), rhs);
+        Some(name)
     }
 
     fn compile_enum(&mut self, items: &[serde_json::Value]) -> Result<String, TokenizerError> {
@@ -1386,6 +1362,96 @@ impl LarkBuilder {
             }
         }
     }
+}
+
+struct PropEntry {
+    required: bool,
+    kv_expr: String,
+}
+
+fn parse_object_properties(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<&serde_json::Map<String, serde_json::Value>>, TokenizerError> {
+    match obj.get("properties") {
+        Some(serde_json::Value::Object(map)) => Ok(Some(map)),
+        Some(serde_json::Value::Null) | None => Ok(None),
+        Some(_) => Err(TokenizerError::BadRequest(
+            "'properties' must be a JSON object".into(),
+        )),
+    }
+}
+
+fn parse_required_keys(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<HashSet<&str>, TokenizerError> {
+    let mut required_set = HashSet::new();
+    let Some(req_val) = obj.get("required") else {
+        return Ok(required_set);
+    };
+    let arr = req_val.as_array().ok_or_else(|| {
+        TokenizerError::BadRequest("'required' must be an array of strings".into())
+    })?;
+    for item in arr {
+        let name = item.as_str().ok_or_else(|| {
+            TokenizerError::BadRequest("'required' entries must be strings".into())
+        })?;
+        required_set.insert(name);
+    }
+    Ok(required_set)
+}
+
+fn collect_sorted_object_keys<'a>(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    props_map: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    required_set: &HashSet<&'a str>,
+) -> Result<Vec<&'a str>, TokenizerError> {
+    let mut all_keys: Vec<&'a str> = Vec::new();
+    if let Some(props) = props_map {
+        all_keys.extend(props.keys().map(String::as_str));
+    }
+    let forbid_extra = matches!(
+        obj.get("additionalProperties"),
+        Some(serde_json::Value::Bool(false))
+    );
+    for &req_key in required_set {
+        if props_map.is_none_or(|m| !m.contains_key(req_key)) {
+            if forbid_extra {
+                return Err(TokenizerError::BadRequest(format!(
+                    "required property '{req_key}' is missing from properties while additionalProperties=false"
+                )));
+            }
+            all_keys.push(req_key);
+        }
+    }
+
+    // Case-insensitive dictsort ordering (matching minijinja `dictsort`).
+    all_keys.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    all_keys.dedup();
+    Ok(all_keys)
+}
+
+fn compute_object_reachability(entries: &[PropEntry]) -> (Vec<bool>, Vec<bool>) {
+    let n = entries.len();
+    let mut need_none = vec![false; n + 1];
+    let mut need_some = vec![false; n + 1];
+    need_none[0] = true;
+
+    for i in 0..n {
+        if need_none[i] {
+            need_some[i + 1] = true;
+            if !entries[i].required {
+                need_none[i + 1] = true;
+            }
+        }
+        if need_some[i] {
+            need_some[i + 1] = true;
+        }
+    }
+    (need_none, need_some)
 }
 
 fn format_object_key_lark(key: &str) -> String {
@@ -1621,27 +1687,27 @@ fn resolve_json_pointer<'a>(
     Ok(current)
 }
 
+struct AllOfMergeState {
+    properties: serde_json::Map<String, serde_json::Value>,
+    required: Vec<serde_json::Value>,
+    additional: Option<serde_json::Value>,
+}
+
 fn merge_all_of_objects(
     branches: &[serde_json::Value],
     root: &serde_json::Value,
     outer_unguarded_refs: &HashSet<String>,
     depth: usize,
 ) -> Result<serde_json::Value, TokenizerError> {
-    let mut properties = serde_json::Map::new();
-    let mut required = Vec::new();
-    let mut additional: Option<serde_json::Value> = None;
+    let mut state = AllOfMergeState {
+        properties: serde_json::Map::new(),
+        required: Vec::new(),
+        additional: None,
+    };
     let mut active_refs = outer_unguarded_refs.clone();
 
     for branch in branches {
-        merge_all_of_branch(
-            branch,
-            root,
-            &mut properties,
-            &mut required,
-            &mut additional,
-            &mut active_refs,
-            depth + 1,
-        )?;
+        merge_all_of_branch(branch, root, &mut state, &mut active_refs, depth + 1)?;
     }
 
     let mut merged = serde_json::Map::new();
@@ -1651,12 +1717,15 @@ fn merge_all_of_objects(
     );
     merged.insert(
         "properties".to_owned(),
-        serde_json::Value::Object(properties),
+        serde_json::Value::Object(state.properties),
     );
-    if !required.is_empty() {
-        merged.insert("required".to_owned(), serde_json::Value::Array(required));
+    if !state.required.is_empty() {
+        merged.insert(
+            "required".to_owned(),
+            serde_json::Value::Array(state.required),
+        );
     }
-    if let Some(ap) = additional {
+    if let Some(ap) = state.additional {
         merged.insert("additionalProperties".to_owned(), ap);
     }
     Ok(serde_json::Value::Object(merged))
@@ -1665,9 +1734,7 @@ fn merge_all_of_objects(
 fn merge_all_of_branch(
     branch: &serde_json::Value,
     root: &serde_json::Value,
-    properties: &mut serde_json::Map<String, serde_json::Value>,
-    required: &mut Vec<serde_json::Value>,
-    additional: &mut Option<serde_json::Value>,
+    state: &mut AllOfMergeState,
     active_refs: &mut HashSet<String>,
     depth: usize,
 ) -> Result<(), TokenizerError> {
@@ -1692,91 +1759,128 @@ fn merge_all_of_branch(
         resolved = resolve_json_pointer(root, ptr)?;
     }
 
-    let result = (|| {
-        let obj = resolved.as_object().ok_or_else(|| {
-            TokenizerError::BadRequest("allOf branches must be JSON Schema objects".into())
-        })?;
-        if let Some(ty) = obj.get("type")
-            && ty.as_str() != Some("object")
-        {
-            return Err(TokenizerError::BadRequest(
-                "multi-branch allOf is only supported for object schemas".into(),
-            ));
-        }
-
-        if let Some(nested) = obj.get("allOf") {
-            let nested_arr = nested.as_array().ok_or_else(|| {
-                TokenizerError::BadRequest("'allOf' must be a non-empty array".into())
-            })?;
-            if nested_arr.is_empty() {
-                return Err(TokenizerError::BadRequest(
-                    "'allOf' must contain at least one subschema".into(),
-                ));
-            }
-            for sub in nested_arr {
-                merge_all_of_branch(
-                    sub,
-                    root,
-                    properties,
-                    required,
-                    additional,
-                    active_refs,
-                    depth + 1,
-                )?;
-            }
-        }
-
-        if let Some(props_val) = obj.get("properties")
-            && !props_val.is_null()
-        {
-            let props = props_val.as_object().ok_or_else(|| {
-                TokenizerError::BadRequest("'properties' must be a JSON object".into())
-            })?;
-            for (k, v) in props {
-                if let Some(existing) = properties.get(k) {
-                    if existing != v {
-                        return Err(TokenizerError::BadRequest(format!(
-                            "conflicting duplicate property '{k}' in allOf"
-                        )));
-                    }
-                } else {
-                    properties.insert(k.clone(), v.clone());
-                }
-            }
-        }
-
-        if let Some(req_val) = obj.get("required") {
-            let req = req_val.as_array().ok_or_else(|| {
-                TokenizerError::BadRequest("'required' must be an array of strings".into())
-            })?;
-            for r in req {
-                if !r.is_string() {
-                    return Err(TokenizerError::BadRequest(
-                        "'required' entries must be strings".into(),
-                    ));
-                }
-                if !required.contains(r) {
-                    required.push(r.clone());
-                }
-            }
-        }
-
-        if let Some(ap) = obj.get("additionalProperties") {
-            if !ap.is_boolean() && !ap.is_object() {
-                return Err(TokenizerError::BadRequest(
-                    "'additionalProperties' must be a boolean or schema object".into(),
-                ));
-            }
-            *additional = Some(merge_additional_properties(additional.take(), ap)?);
-        }
-
-        Ok(())
-    })();
-
+    let result = merge_resolved_all_of_object(resolved, root, state, active_refs, depth);
     for ptr in pushed_refs {
         active_refs.remove(&ptr);
     }
     result
+}
+
+fn merge_resolved_all_of_object(
+    resolved: &serde_json::Value,
+    root: &serde_json::Value,
+    state: &mut AllOfMergeState,
+    active_refs: &mut HashSet<String>,
+    depth: usize,
+) -> Result<(), TokenizerError> {
+    let obj = resolved.as_object().ok_or_else(|| {
+        TokenizerError::BadRequest("allOf branches must be JSON Schema objects".into())
+    })?;
+    if let Some(ty) = obj.get("type")
+        && ty.as_str() != Some("object")
+    {
+        return Err(TokenizerError::BadRequest(
+            "multi-branch allOf is only supported for object schemas".into(),
+        ));
+    }
+
+    merge_nested_all_of(obj, root, state, active_refs, depth)?;
+    merge_all_of_properties(obj, &mut state.properties)?;
+    merge_all_of_required(obj, &mut state.required)?;
+    merge_all_of_additional(obj, &mut state.additional)?;
+    Ok(())
+}
+
+fn merge_nested_all_of(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    root: &serde_json::Value,
+    state: &mut AllOfMergeState,
+    active_refs: &mut HashSet<String>,
+    depth: usize,
+) -> Result<(), TokenizerError> {
+    let Some(nested) = obj.get("allOf") else {
+        return Ok(());
+    };
+    let nested_arr = nested
+        .as_array()
+        .ok_or_else(|| TokenizerError::BadRequest("'allOf' must be a non-empty array".into()))?;
+    if nested_arr.is_empty() {
+        return Err(TokenizerError::BadRequest(
+            "'allOf' must contain at least one subschema".into(),
+        ));
+    }
+    for sub in nested_arr {
+        merge_all_of_branch(sub, root, state, active_refs, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn merge_all_of_properties(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    properties: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), TokenizerError> {
+    let Some(props_val) = obj.get("properties") else {
+        return Ok(());
+    };
+    if props_val.is_null() {
+        return Ok(());
+    }
+    let props = props_val
+        .as_object()
+        .ok_or_else(|| TokenizerError::BadRequest("'properties' must be a JSON object".into()))?;
+    for (k, v) in props {
+        match properties.get(k) {
+            Some(existing) if existing != v => {
+                return Err(TokenizerError::BadRequest(format!(
+                    "conflicting duplicate property '{k}' in allOf"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                properties.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn merge_all_of_required(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    required: &mut Vec<serde_json::Value>,
+) -> Result<(), TokenizerError> {
+    let Some(req_val) = obj.get("required") else {
+        return Ok(());
+    };
+    let req = req_val.as_array().ok_or_else(|| {
+        TokenizerError::BadRequest("'required' must be an array of strings".into())
+    })?;
+    for r in req {
+        if !r.is_string() {
+            return Err(TokenizerError::BadRequest(
+                "'required' entries must be strings".into(),
+            ));
+        }
+        if !required.contains(r) {
+            required.push(r.clone());
+        }
+    }
+    Ok(())
+}
+
+fn merge_all_of_additional(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    additional: &mut Option<serde_json::Value>,
+) -> Result<(), TokenizerError> {
+    let Some(ap) = obj.get("additionalProperties") else {
+        return Ok(());
+    };
+    if !ap.is_boolean() && !ap.is_object() {
+        return Err(TokenizerError::BadRequest(
+            "'additionalProperties' must be a boolean or schema object".into(),
+        ));
+    }
+    *additional = Some(merge_additional_properties(additional.take(), ap)?);
+    Ok(())
 }
 
 fn merge_additional_properties(

@@ -31,8 +31,8 @@ class EventFdNotifier {
 
     // Consumer-side Dekker arming/disarming and non-blocking eventfd drain.
     void disarm() noexcept {
-        if (consumer_armed_.load(std::memory_order_relaxed) != 0U) {
-            consumer_armed_.store(0U, std::memory_order_relaxed);
+        if (consumer_armed_.load(std::memory_order_seq_cst) != 0U) {
+            consumer_armed_.store(0U, std::memory_order_seq_cst);
         }
     }
 

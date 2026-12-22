@@ -680,15 +680,11 @@ fn process_escape_quote(body: &mut ToolCallState, args_out: &mut String) -> Body
 fn process_body_bytes(body: &mut ToolCallState, bytes: &[u8], args_out: &mut String) -> BodyStep {
     match body.mode {
         BodyMode::RawString => {
-            let mut decoded = String::new();
-            body.utf8.push_bytes(bytes, &mut decoded);
-            push_json_escaped(args_out, &decoded);
+            decode_raw_bytes(&mut body.utf8, bytes, args_out);
             return BodyStep::Continue;
         }
         BodyMode::RawKey => {
-            let mut decoded = String::new();
-            body.utf8.push_bytes(bytes, &mut decoded);
-            push_json_escaped(&mut body.key_buf, &decoded);
+            decode_raw_bytes(&mut body.utf8, bytes, &mut body.key_buf);
             return BodyStep::Continue;
         }
         _ => {}
@@ -696,102 +692,136 @@ fn process_body_bytes(body: &mut ToolCallState, bytes: &[u8], args_out: &mut Str
 
     let mut i = 0;
     while i < bytes.len() {
-        match body.mode {
+        let (advance, step) = match body.mode {
             BodyMode::JsonString { escape } => {
-                let (next_i, closed, new_escape) =
-                    step_json_string(&mut body.utf8, &bytes[i..], escape, args_out);
-                i += next_i;
-                if closed {
-                    args_out.push('"');
-                    body.mode = BodyMode::Structural;
-                    if !body.finish_value() {
-                        return BodyStep::Malformed;
-                    }
-                } else {
-                    body.mode = BodyMode::JsonString { escape: new_escape };
-                }
+                step_json_string_body(body, &bytes[i..], escape, args_out)
             }
-            BodyMode::JsonKey { escape } => {
-                let (next_i, closed, new_escape) =
-                    step_json_string(&mut body.utf8, &bytes[i..], escape, &mut body.key_buf);
-                i += next_i;
-                if closed {
-                    body.mode = BodyMode::Structural;
-                    let Some(top) = body.stack.last_mut() else {
-                        return BodyStep::Malformed;
-                    };
-                    *top = ContainerFrame::ObjectColon;
-                } else {
-                    body.mode = BodyMode::JsonKey { escape: new_escape };
-                }
-            }
-            BodyMode::BareKey => {
-                let b = bytes[i];
-                i += 1;
-                if b == b':' {
-                    while body
-                        .bare_key_buf
-                        .last()
-                        .is_some_and(u8::is_ascii_whitespace)
-                    {
-                        body.bare_key_buf.pop();
-                    }
-                    if body.bare_key_buf.is_empty() {
-                        return BodyStep::Malformed;
-                    }
-                    let key = String::from_utf8_lossy(&body.bare_key_buf);
-                    args_out.push('"');
-                    push_json_escaped(args_out, &key);
-                    args_out.push_str("\":");
-                    body.bare_key_buf.clear();
-                    body.mode = BodyMode::Structural;
-                    let Some(top) = body.stack.last_mut() else {
-                        return BodyStep::Malformed;
-                    };
-                    *top = ContainerFrame::ObjectValue;
-                } else if matches!(b, b'{' | b'}' | b'[' | b']' | b',') {
-                    return BodyStep::Malformed;
-                } else {
-                    body.bare_key_buf.push(b);
-                }
-            }
-            BodyMode::Primitive => {
-                let b = bytes[i];
-                if b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']') {
-                    if !is_valid_json_primitive(&body.prim_buf) {
-                        return BodyStep::Malformed;
-                    }
-                    if let Ok(prim) = std::str::from_utf8(&body.prim_buf) {
-                        args_out.push_str(prim);
-                    }
-                    body.prim_buf.clear();
-                    body.mode = BodyMode::Structural;
-                    if !body.finish_value() {
-                        return BodyStep::Malformed;
-                    }
-                    // Do not advance i: re-process the delimiter in Structural mode.
-                } else if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-') {
-                    body.prim_buf.push(b);
-                    i += 1;
-                } else {
-                    return BodyStep::Malformed;
-                }
-            }
-            BodyMode::Structural => {
-                let b = bytes[i];
-                i += 1;
-                match step_structural(body, b, args_out) {
-                    BodyStep::Continue => {}
-                    done => return done,
-                }
-            }
-            BodyMode::RawString | BodyMode::RawKey => {
-                return BodyStep::Malformed;
-            }
+            BodyMode::JsonKey { escape } => step_json_key_body(body, &bytes[i..], escape),
+            BodyMode::BareKey => (1, step_bare_key_byte(body, bytes[i], args_out)),
+            BodyMode::Primitive => step_primitive_byte(body, bytes[i], args_out),
+            BodyMode::Structural => (1, step_structural(body, bytes[i], args_out)),
+            BodyMode::RawString | BodyMode::RawKey => (0, BodyStep::Malformed),
+        };
+        i += advance;
+        if step != BodyStep::Continue {
+            return step;
         }
     }
 
     BodyStep::Continue
+}
+
+fn decode_raw_bytes(utf8: &mut Utf8StreamDecoder, bytes: &[u8], dst: &mut String) {
+    let mut decoded = String::new();
+    utf8.push_bytes(bytes, &mut decoded);
+    push_json_escaped(dst, &decoded);
+}
+
+fn step_json_string_body(
+    body: &mut ToolCallState,
+    slice: &[u8],
+    escape: JsonEscape,
+    args_out: &mut String,
+) -> (usize, BodyStep) {
+    let (consumed, closed, new_escape) = step_json_string(&mut body.utf8, slice, escape, args_out);
+    if !closed {
+        body.mode = BodyMode::JsonString { escape: new_escape };
+        return (consumed, BodyStep::Continue);
+    }
+    args_out.push('"');
+    body.mode = BodyMode::Structural;
+    let step = if body.finish_value() {
+        BodyStep::Continue
+    } else {
+        BodyStep::Malformed
+    };
+    (consumed, step)
+}
+
+fn step_json_key_body(
+    body: &mut ToolCallState,
+    slice: &[u8],
+    escape: JsonEscape,
+) -> (usize, BodyStep) {
+    let (consumed, closed, new_escape) =
+        step_json_string(&mut body.utf8, slice, escape, &mut body.key_buf);
+    if !closed {
+        body.mode = BodyMode::JsonKey { escape: new_escape };
+        return (consumed, BodyStep::Continue);
+    }
+    body.mode = BodyMode::Structural;
+    let Some(top) = body.stack.last_mut() else {
+        return (consumed, BodyStep::Malformed);
+    };
+    *top = ContainerFrame::ObjectColon;
+    (consumed, BodyStep::Continue)
+}
+
+fn step_bare_key_byte(body: &mut ToolCallState, b: u8, args_out: &mut String) -> BodyStep {
+    if b == b':' {
+        return finish_bare_key(body, args_out);
+    }
+    if matches!(b, b'{' | b'}' | b'[' | b']' | b',') {
+        return BodyStep::Malformed;
+    }
+    body.bare_key_buf.push(b);
+    BodyStep::Continue
+}
+
+fn finish_bare_key(body: &mut ToolCallState, args_out: &mut String) -> BodyStep {
+    while body
+        .bare_key_buf
+        .last()
+        .is_some_and(u8::is_ascii_whitespace)
+    {
+        body.bare_key_buf.pop();
+    }
+    if body.bare_key_buf.is_empty() {
+        return BodyStep::Malformed;
+    }
+    let key = String::from_utf8_lossy(&body.bare_key_buf);
+    args_out.push('"');
+    push_json_escaped(args_out, &key);
+    args_out.push_str("\":");
+    body.bare_key_buf.clear();
+    body.mode = BodyMode::Structural;
+    let Some(top) = body.stack.last_mut() else {
+        return BodyStep::Malformed;
+    };
+    *top = ContainerFrame::ObjectValue;
+    BodyStep::Continue
+}
+
+fn step_primitive_byte(
+    body: &mut ToolCallState,
+    b: u8,
+    args_out: &mut String,
+) -> (usize, BodyStep) {
+    if b.is_ascii_whitespace() || matches!(b, b',' | b'}' | b']') {
+        // Do not advance: re-process the delimiter in Structural mode.
+        return (0, finish_primitive(body, args_out));
+    }
+    if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-') {
+        body.prim_buf.push(b);
+        return (1, BodyStep::Continue);
+    }
+    (0, BodyStep::Malformed)
+}
+
+fn finish_primitive(body: &mut ToolCallState, args_out: &mut String) -> BodyStep {
+    if !is_valid_json_primitive(&body.prim_buf) {
+        return BodyStep::Malformed;
+    }
+    if let Ok(prim) = std::str::from_utf8(&body.prim_buf) {
+        args_out.push_str(prim);
+    }
+    body.prim_buf.clear();
+    body.mode = BodyMode::Structural;
+    if body.finish_value() {
+        BodyStep::Continue
+    } else {
+        BodyStep::Malformed
+    }
 }
 
 fn step_structural(body: &mut ToolCallState, b: u8, args_out: &mut String) -> BodyStep {
@@ -949,11 +979,7 @@ fn step_json_string(
         if bytes[i] >= 0x80 {
             escape.flush_literal(out);
             escape = JsonEscape::None;
-            let start = i;
-            while i < bytes.len() && bytes[i] >= 0x80 {
-                i += 1;
-            }
-            utf8.push_bytes(&bytes[start..i], out);
+            i += consume_non_ascii_run(utf8, &bytes[i..], out);
             continue;
         }
 
@@ -963,62 +989,85 @@ fn step_json_string(
 
         let b = bytes[i];
         i += 1;
-        match escape {
-            JsonEscape::Unicode { mut digits, len } => {
-                if b.is_ascii_hexdigit() {
-                    digits[len as usize] = b;
-                    if len == 3 {
-                        out.push_str("\\u");
-                        for d in digits {
-                            out.push(d as char);
-                        }
-                        escape = JsonEscape::None;
-                    } else {
-                        escape = JsonEscape::Unicode {
-                            digits,
-                            len: len + 1,
-                        };
-                    }
-                    continue;
-                }
-                escape.flush_literal(out);
-                escape = JsonEscape::None;
-                if b == b'\\' {
-                    escape = JsonEscape::Backslash;
-                } else if b == b'"' {
-                    return (i, true, JsonEscape::None);
-                } else {
-                    push_json_escaped_ascii(out, b);
-                }
-            }
-            JsonEscape::Backslash => {
-                if b == b'u' {
-                    escape = JsonEscape::Unicode {
-                        digits: [0; 4],
-                        len: 0,
-                    };
-                } else if matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
-                    out.push('\\');
-                    out.push(b as char);
-                    escape = JsonEscape::None;
-                } else {
-                    out.push_str("\\\\");
-                    push_json_escaped_ascii(out, b);
-                    escape = JsonEscape::None;
-                }
-            }
-            JsonEscape::None => {
-                if b == b'\\' {
-                    escape = JsonEscape::Backslash;
-                } else if b == b'"' {
-                    return (i, true, JsonEscape::None);
-                } else {
-                    push_json_escaped_ascii(out, b);
-                }
-            }
+        let (closed, next_escape) = step_json_ascii_byte(b, escape, out);
+        if closed {
+            return (i, true, JsonEscape::None);
         }
+        escape = next_escape;
     }
     (i, false, escape)
+}
+
+fn consume_non_ascii_run(utf8: &mut Utf8StreamDecoder, bytes: &[u8], out: &mut String) -> usize {
+    let mut len = 0;
+    while len < bytes.len() && bytes[len] >= 0x80 {
+        len += 1;
+    }
+    utf8.push_bytes(&bytes[..len], out);
+    len
+}
+
+fn step_json_ascii_byte(b: u8, escape: JsonEscape, out: &mut String) -> (bool, JsonEscape) {
+    match escape {
+        JsonEscape::Unicode { digits, len } => step_unicode_escape_byte(b, digits, len, out),
+        JsonEscape::Backslash => (false, step_backslash_escape_byte(b, out)),
+        JsonEscape::None => step_plain_json_ascii_byte(b, out),
+    }
+}
+
+fn step_unicode_escape_byte(
+    b: u8,
+    mut digits: [u8; 4],
+    len: u8,
+    out: &mut String,
+) -> (bool, JsonEscape) {
+    if b.is_ascii_hexdigit() {
+        digits[len as usize] = b;
+        if len == 3 {
+            out.push_str("\\u");
+            for d in digits {
+                out.push(d as char);
+            }
+            return (false, JsonEscape::None);
+        }
+        return (
+            false,
+            JsonEscape::Unicode {
+                digits,
+                len: len + 1,
+            },
+        );
+    }
+    JsonEscape::Unicode { digits, len }.flush_literal(out);
+    step_plain_json_ascii_byte(b, out)
+}
+
+fn step_backslash_escape_byte(b: u8, out: &mut String) -> JsonEscape {
+    if b == b'u' {
+        return JsonEscape::Unicode {
+            digits: [0; 4],
+            len: 0,
+        };
+    }
+    if matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+        out.push('\\');
+        out.push(b as char);
+    } else {
+        out.push_str("\\\\");
+        push_json_escaped_ascii(out, b);
+    }
+    JsonEscape::None
+}
+
+fn step_plain_json_ascii_byte(b: u8, out: &mut String) -> (bool, JsonEscape) {
+    if b == b'\\' {
+        (false, JsonEscape::Backslash)
+    } else if b == b'"' {
+        (true, JsonEscape::None)
+    } else {
+        push_json_escaped_ascii(out, b);
+        (false, JsonEscape::None)
+    }
 }
 
 fn is_invalid_tool_name_byte(b: u8) -> bool {

@@ -501,169 +501,207 @@ fn tool_to_plain_json(tool: &ToolDefinition) -> serde_json::Value {
 }
 
 fn normalize_messages(messages: &[ChatMessage]) -> Result<Vec<NormalizedMessage>, TokenizerError> {
-    for msg in messages {
-        validate_role(&msg.role)?;
-        if let Some(MessageContent::Parts(parts)) = &msg.content {
-            for part in parts {
-                if part.kind != "text" {
-                    return Err(TokenizerError::BadRequest(format!(
-                        "unsupported content part type '{}': only 'text' is supported",
-                        part.kind
-                    )));
-                }
-            }
-        }
-    }
+    validate_messages_input(messages)?;
 
     let mut out: Vec<NormalizedMessage> = Vec::with_capacity(messages.len());
     let mut next_call_idx: usize = 0;
 
     // 1. Collect and merge consecutive leading system/developer messages.
-    let mut idx = 0;
-    let mut leading_system_texts: Vec<String> = Vec::new();
-    let mut single_leading_system: Option<&ChatMessage> = None;
-    let mut leading_count = 0usize;
-
-    while idx < messages.len() && is_system_role(&messages[idx].role) {
-        if leading_count == 0 {
-            single_leading_system = Some(&messages[idx]);
-        }
-        let text = extract_message_text(messages[idx].content.as_ref());
-        if !text.trim().is_empty() {
-            leading_system_texts.push(text.trim().to_owned());
-        }
-        leading_count += 1;
-        idx += 1;
-    }
-
-    if leading_count == 1 {
-        let msg = single_leading_system.expect("leading_count == 1");
-        out.push(NormalizedMessage {
-            role: "system".to_owned(),
-            content: msg.content.clone(),
-            name: msg.name.clone(),
-            tool_call_id: None,
-            tool_calls: None,
-            reasoning: None,
-        });
-    } else if leading_count > 1 {
-        out.push(NormalizedMessage {
-            role: "system".to_owned(),
-            content: Some(MessageContent::Text(leading_system_texts.join("\n\n"))),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-            reasoning: None,
-        });
+    let (leading_system, idx) = collect_leading_system_message(messages);
+    if let Some(sys_msg) = leading_system {
+        out.push(sys_msg);
     }
 
     // 2. Normalize remaining messages (demote late system/developer -> user, deserialize tool_calls).
     for msg in &messages[idx..] {
-        let role = if is_system_role(&msg.role) {
-            "user".to_owned()
-        } else {
-            msg.role.clone()
-        };
-
-        let reasoning = msg
-            .reasoning
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| msg.reasoning_content.as_deref().filter(|s| !s.is_empty()))
-            .map(str::to_owned);
-
-        let tool_calls = match &msg.tool_calls {
-            Some(calls) if !calls.is_empty() => {
-                let explicit_ids: HashSet<&str> = calls
-                    .iter()
-                    .filter_map(|tc| tc.id.as_deref().filter(|id| !id.is_empty()))
-                    .collect();
-                let mut normalized_calls = Vec::with_capacity(calls.len());
-                for tc in calls {
-                    let id = match tc.id.as_deref() {
-                        Some(id) if !id.is_empty() => id.to_owned(),
-                        _ => allocate_synthetic_call_id(&mut next_call_idx, &explicit_ids),
-                    };
-                    let arguments = deserialize_tool_arguments(&tc.function.arguments)?;
-                    normalized_calls.push(NormalizedToolCall {
-                        id,
-                        kind: tc.kind.clone(),
-                        name: tc.function.name.clone(),
-                        arguments,
-                    });
-                }
-                Some(normalized_calls)
-            }
-            _ => None,
-        };
-
-        out.push(NormalizedMessage {
-            role,
-            content: msg.content.clone(),
-            name: msg.name.clone(),
-            tool_call_id: msg.tool_call_id.clone(),
-            tool_calls,
-            reasoning,
-        });
+        out.push(normalize_single_message(msg, &mut next_call_idx)?);
     }
 
     // 3. Reorder consecutive `role == "tool"` runs to match the preceding assistant's `tool_calls`.
-    let mut i = 0;
-    while i < out.len() {
-        if out[i].role == "assistant"
-            && let Some(ref calls) = out[i].tool_calls
-        {
-            let order: HashMap<String, usize> = calls
-                .iter()
-                .enumerate()
-                .map(|(pos, tc)| (tc.id.clone(), pos))
-                .collect();
-            let call_ids: Vec<String> = calls.iter().map(|tc| tc.id.clone()).collect();
-
-            let run_start = i + 1;
-            let mut run_end = run_start;
-            while run_end < out.len() && out[run_end].role == "tool" {
-                run_end += 1;
-            }
-
-            if run_end > run_start {
-                let mut used_ids: HashSet<String> = call_ids.iter().cloned().collect();
-                for tool_msg in &out[run_start..run_end] {
-                    if let Some(id) = tool_msg.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
-                        used_ids.insert(id.to_owned());
-                    }
-                }
-                for (offset, tool_msg) in out[run_start..run_end].iter_mut().enumerate() {
-                    let missing = tool_msg.tool_call_id.as_deref().is_none_or(str::is_empty);
-                    if missing {
-                        if let Some(id) = call_ids.get(offset) {
-                            tool_msg.tool_call_id = Some(id.clone());
-                        } else {
-                            let synth = loop {
-                                let candidate = format!("call_{next_call_idx}");
-                                next_call_idx += 1;
-                                if used_ids.insert(candidate.clone()) {
-                                    break candidate;
-                                }
-                            };
-                            tool_msg.tool_call_id = Some(synth);
-                        }
-                    }
-                }
-                out[run_start..run_end].sort_by_key(|m| {
-                    m.tool_call_id
-                        .as_deref()
-                        .and_then(|id| order.get(id).copied())
-                        .unwrap_or(usize::MAX)
-                });
-            }
-            i = run_end;
-        } else {
-            i += 1;
-        }
-    }
+    reorder_tool_response_runs(&mut out, &mut next_call_idx);
 
     Ok(out)
+}
+
+fn validate_messages_input(messages: &[ChatMessage]) -> Result<(), TokenizerError> {
+    for msg in messages {
+        validate_role(&msg.role)?;
+        validate_content_parts(msg.content.as_ref())?;
+    }
+    Ok(())
+}
+
+fn validate_content_parts(content: Option<&MessageContent>) -> Result<(), TokenizerError> {
+    let Some(MessageContent::Parts(parts)) = content else {
+        return Ok(());
+    };
+    for part in parts {
+        if part.kind != "text" {
+            return Err(TokenizerError::BadRequest(format!(
+                "unsupported content part type '{}': only 'text' is supported",
+                part.kind
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn collect_leading_system_message(messages: &[ChatMessage]) -> (Option<NormalizedMessage>, usize) {
+    let mut idx = 0;
+    let mut leading_texts: Vec<String> = Vec::new();
+    while idx < messages.len() && is_system_role(&messages[idx].role) {
+        let text = extract_message_text(messages[idx].content.as_ref());
+        if !text.trim().is_empty() {
+            leading_texts.push(text.trim().to_owned());
+        }
+        idx += 1;
+    }
+
+    let leading = match idx {
+        0 => None,
+        1 => Some(NormalizedMessage {
+            role: "system".to_owned(),
+            content: messages[0].content.clone(),
+            name: messages[0].name.clone(),
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning: None,
+        }),
+        _ => Some(NormalizedMessage {
+            role: "system".to_owned(),
+            content: Some(MessageContent::Text(leading_texts.join("\n\n"))),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning: None,
+        }),
+    };
+    (leading, idx)
+}
+
+fn normalize_single_message(
+    msg: &ChatMessage,
+    next_call_idx: &mut usize,
+) -> Result<NormalizedMessage, TokenizerError> {
+    let role = if is_system_role(&msg.role) {
+        "user".to_owned()
+    } else {
+        msg.role.clone()
+    };
+
+    let reasoning = msg
+        .reasoning
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| msg.reasoning_content.as_deref().filter(|s| !s.is_empty()))
+        .map(str::to_owned);
+
+    let tool_calls = match &msg.tool_calls {
+        Some(calls) if !calls.is_empty() => Some(normalize_tool_calls(calls, next_call_idx)?),
+        _ => None,
+    };
+
+    Ok(NormalizedMessage {
+        role,
+        content: msg.content.clone(),
+        name: msg.name.clone(),
+        tool_call_id: msg.tool_call_id.clone(),
+        tool_calls,
+        reasoning,
+    })
+}
+
+fn normalize_tool_calls(
+    calls: &[ChatToolCall],
+    next_call_idx: &mut usize,
+) -> Result<Vec<NormalizedToolCall>, TokenizerError> {
+    let explicit_ids: HashSet<&str> = calls
+        .iter()
+        .filter_map(|tc| tc.id.as_deref().filter(|id| !id.is_empty()))
+        .collect();
+    let mut normalized_calls = Vec::with_capacity(calls.len());
+    for tc in calls {
+        let id = match tc.id.as_deref() {
+            Some(id) if !id.is_empty() => id.to_owned(),
+            _ => allocate_synthetic_call_id(next_call_idx, &explicit_ids),
+        };
+        let arguments = deserialize_tool_arguments(&tc.function.arguments)?;
+        normalized_calls.push(NormalizedToolCall {
+            id,
+            kind: tc.kind.clone(),
+            name: tc.function.name.clone(),
+            arguments,
+        });
+    }
+    Ok(normalized_calls)
+}
+
+fn reorder_tool_response_runs(out: &mut [NormalizedMessage], next_call_idx: &mut usize) {
+    let mut i = 0;
+    while i < out.len() {
+        let is_assistant_with_calls = out[i].role == "assistant" && out[i].tool_calls.is_some();
+        if !is_assistant_with_calls {
+            i += 1;
+            continue;
+        }
+        let run_start = i + 1;
+        let mut run_end = run_start;
+        while run_end < out.len() && out[run_end].role == "tool" {
+            run_end += 1;
+        }
+        if run_end > run_start {
+            let (head, tail) = out.split_at_mut(run_start);
+            let calls = head[i]
+                .tool_calls
+                .as_deref()
+                .expect("checked assistant tool_calls");
+            assign_and_sort_tool_run(&mut tail[..run_end - run_start], calls, next_call_idx);
+        }
+        i = run_end;
+    }
+}
+
+fn assign_and_sort_tool_run(
+    run: &mut [NormalizedMessage],
+    calls: &[NormalizedToolCall],
+    next_call_idx: &mut usize,
+) {
+    let order: HashMap<&str, usize> = calls
+        .iter()
+        .enumerate()
+        .map(|(pos, tc)| (tc.id.as_str(), pos))
+        .collect();
+    let mut used_ids: HashSet<String> = calls.iter().map(|tc| tc.id.clone()).collect();
+    for tool_msg in run.iter() {
+        if let Some(id) = tool_msg.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
+            used_ids.insert(id.to_owned());
+        }
+    }
+    for (offset, tool_msg) in run.iter_mut().enumerate() {
+        if tool_msg.tool_call_id.as_deref().is_none_or(str::is_empty) {
+            let id = calls.get(offset).map_or_else(
+                || allocate_unique_call_id(next_call_idx, &mut used_ids),
+                |tc| tc.id.clone(),
+            );
+            tool_msg.tool_call_id = Some(id);
+        }
+    }
+    run.sort_by_key(|m| {
+        m.tool_call_id
+            .as_deref()
+            .and_then(|id| order.get(id).copied())
+            .unwrap_or(usize::MAX)
+    });
+}
+
+fn allocate_unique_call_id(next_call_idx: &mut usize, used_ids: &mut HashSet<String>) -> String {
+    loop {
+        let candidate = format!("call_{}", *next_call_idx);
+        *next_call_idx += 1;
+        if used_ids.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
 }
 
 fn validate_role(role: &str) -> Result<(), TokenizerError> {
@@ -779,75 +817,58 @@ fn prefix_appears_anywhere(
     messages: &[NormalizedMessage],
     tools: Option<&[ToolDefinition]>,
 ) -> bool {
-    if template_source.contains(prefix) {
-        return true;
-    }
-    for msg in messages {
-        if msg.role.contains(prefix) {
-            return true;
-        }
-        if msg.name.as_deref().is_some_and(|s| s.contains(prefix)) {
-            return true;
-        }
-        if msg
+    template_source.contains(prefix)
+        || messages.iter().any(|m| message_contains_prefix(m, prefix))
+        || tools.is_some_and(|ts| ts.iter().any(|t| tool_contains_prefix(t, prefix)))
+}
+
+fn message_contains_prefix(msg: &NormalizedMessage, prefix: &str) -> bool {
+    msg.role.contains(prefix)
+        || msg.name.as_deref().is_some_and(|s| s.contains(prefix))
+        || msg
             .tool_call_id
             .as_deref()
             .is_some_and(|s| s.contains(prefix))
-        {
-            return true;
-        }
-        if let Some(content) = &msg.content {
-            match content {
-                MessageContent::Text(s) if s.contains(prefix) => return true,
-                MessageContent::Parts(parts)
-                    if parts.iter().any(|p| {
-                        p.kind.contains(prefix)
-                            || p.text.as_deref().is_some_and(|t| t.contains(prefix))
-                    }) =>
-                {
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        if msg.reasoning.as_deref().is_some_and(|s| s.contains(prefix)) {
-            return true;
-        }
-        if let Some(calls) = &msg.tool_calls
-            && calls.iter().any(|tc| {
-                tc.id.contains(prefix)
-                    || tc.kind.contains(prefix)
-                    || tc.name.contains(prefix)
-                    || json_contains_prefix(&tc.arguments, prefix)
-            })
-        {
-            return true;
-        }
+        || msg
+            .content
+            .as_ref()
+            .is_some_and(|c| content_contains_prefix(c, prefix))
+        || msg.reasoning.as_deref().is_some_and(|s| s.contains(prefix))
+        || msg
+            .tool_calls
+            .as_deref()
+            .is_some_and(|calls| calls.iter().any(|tc| tool_call_contains_prefix(tc, prefix)))
+}
+
+fn content_contains_prefix(content: &MessageContent, prefix: &str) -> bool {
+    match content {
+        MessageContent::Text(s) => s.contains(prefix),
+        MessageContent::Parts(parts) => parts.iter().any(|p| {
+            p.kind.contains(prefix) || p.text.as_deref().is_some_and(|t| t.contains(prefix))
+        }),
     }
-    if let Some(tools) = tools {
-        for tool in tools {
-            if tool.kind.contains(prefix) || tool.function.name.contains(prefix) {
-                return true;
-            }
-            if tool
-                .function
-                .description
-                .as_deref()
-                .is_some_and(|s| s.contains(prefix))
-            {
-                return true;
-            }
-            if tool
-                .function
-                .parameters
-                .as_ref()
-                .is_some_and(|v| json_contains_prefix(v, prefix))
-            {
-                return true;
-            }
-        }
-    }
-    false
+}
+
+fn tool_call_contains_prefix(tc: &NormalizedToolCall, prefix: &str) -> bool {
+    tc.id.contains(prefix)
+        || tc.kind.contains(prefix)
+        || tc.name.contains(prefix)
+        || json_contains_prefix(&tc.arguments, prefix)
+}
+
+fn tool_contains_prefix(tool: &ToolDefinition, prefix: &str) -> bool {
+    tool.kind.contains(prefix)
+        || tool.function.name.contains(prefix)
+        || tool
+            .function
+            .description
+            .as_deref()
+            .is_some_and(|s| s.contains(prefix))
+        || tool
+            .function
+            .parameters
+            .as_ref()
+            .is_some_and(|v| json_contains_prefix(v, prefix))
 }
 
 fn json_contains_prefix(value: &serde_json::Value, prefix: &str) -> bool {

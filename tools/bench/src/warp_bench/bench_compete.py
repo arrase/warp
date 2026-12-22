@@ -390,6 +390,24 @@ async def _run_parity_check(
     }
 
 
+def _spawn_engine_process(
+    target: EngineTarget,
+    stack: contextlib.ExitStack,
+) -> tuple[subprocess.Popen[bytes], IO[bytes]]:
+    child_env = {**os.environ, **target.env} if target.env else None
+    stderr_file = stack.enter_context(tempfile.TemporaryFile())  # noqa: SIM115
+    # Explicit user-configured server argv list (no shell).
+    proc = subprocess.Popen(  # noqa: S603
+        list(target.cmd),
+        cwd=target.cwd,
+        env=child_env,
+        stdout=subprocess.DEVNULL,
+        stderr=stderr_file,
+        start_new_session=True,
+    )
+    return proc, stderr_file
+
+
 async def _run_single_engine(
     target: EngineTarget,
     config: CompeteConfig,
@@ -410,17 +428,7 @@ async def _run_single_engine(
         stderr_file: IO[bytes] | None = None
         try:
             if target.cmd:
-                child_env = {**os.environ, **target.env} if target.env else None
-                stderr_file = stack.enter_context(tempfile.TemporaryFile())
-                # Explicit user-configured server argv list (no shell).
-                proc = subprocess.Popen(  # noqa: S603
-                    list(target.cmd),
-                    cwd=target.cwd,
-                    env=child_env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=stderr_file,
-                    start_new_session=True,
-                )
+                proc, stderr_file = await asyncio.to_thread(_spawn_engine_process, target, stack)
             await wait_for_health(
                 target.url,
                 health_url=target.health_url,
@@ -811,7 +819,7 @@ def main(argv: list[str] | None = None) -> int:
             strict=args.strict,
         )
         reports, markdown = asyncio.run(run_compete_async(config))
-    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

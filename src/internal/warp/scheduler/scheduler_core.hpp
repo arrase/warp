@@ -79,6 +79,14 @@ enum class SlotPhase : uint8_t {
 };
 
 struct RequestSlot {
+    struct GrammarState {
+        LlgMatcher* matcher = nullptr;
+        bool after_thought = false;
+        bool lazy_tool_trigger = false;
+        std::deque<int32_t> pending_ff_tokens;
+        bool stopped = false;
+    };
+
     SlotPhase phase = SlotPhase::Free;
     uint64_t request_id = 0ULL;
     uint64_t admission_seq = 0ULL;
@@ -87,11 +95,7 @@ struct RequestSlot {
     int32_t max_new_tokens = 0;
     sampling::SamplingParams sampling{};
     sampling::ReasoningConfig reasoning{};
-    LlgMatcher* grammar_matcher = nullptr;
-    bool grammar_after_thought = false;
-    bool grammar_lazy_tool_trigger = false;
-    std::deque<int32_t> pending_ff_tokens;
-    bool grammar_stopped = false;
+    GrammarState grammar{};
     int prefilled_tokens = 0;
     int generated_tokens = 0;
     int kv_len = 0;
@@ -192,6 +196,11 @@ class SchedulerCore {
     [[nodiscard]] warp_status_t reject_slot_capacity(size_t slot_idx, StepPlan& out_plan);
     [[nodiscard]] std::optional<warp_status_t>
     try_plan_prefill_slot(size_t slot_idx, std::vector<DeferredSlot>& deferred, StepPlan& out_plan);
+    [[nodiscard]] std::optional<warp_status_t>
+    try_plan_prefill_step(std::vector<DeferredSlot>& deferred, StepPlan& out_plan);
+    [[nodiscard]] warp_status_t plan_decode_step(std::vector<size_t> decode_slots,
+                                                 std::vector<DeferredSlot>& deferred,
+                                                 StepPlan& out_plan);
     [[nodiscard]] warp_status_t plan_next_step_impl(StepPlan& out_plan,
                                                     std::vector<DeferredSlot>& deferred);
     [[nodiscard]] bool has_request_id(uint64_t request_id) const noexcept;

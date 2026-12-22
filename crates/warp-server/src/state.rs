@@ -431,7 +431,11 @@ fn parse_warp_meta(
         .filter(|id| !id.trim().is_empty())
         .map(str::to_owned)
         .or_else(|| meta.get("model_id")?.as_str().map(str::to_owned))
-        .or_else(|| path.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+        .or_else(|| {
+            path.file_stem()
+                .and_then(std::ffi::OsStr::to_str)
+                .map(str::to_owned)
+        })
         .ok_or_else(|| {
             WarpError::with_detail(sys::WARP_ERR_FORMAT, "unable to determine model_id")
         })?;
