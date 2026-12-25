@@ -583,6 +583,67 @@ void validate_eval_cli_options(EvalCliParseResult& res) {
     return parse_json_i32_array(arr, "token JSON", /*require_non_empty=*/true);
 }
 
+[[nodiscard]] bool validate_classify_separate_item(const ClassifyEvalItem& item,
+                                                   int32_t total_tokens, std::string& out_error) {
+    if (!item.seg_lengths.empty()) {
+        out_error = std::format("item '{}': separate mode must not carry seg_lengths", item.id);
+        return false;
+    }
+    for (size_t i = 0U; i + 1U < item.seq_offsets.size(); ++i) {
+        if (item.seq_offsets[i + 1U] <= item.seq_offsets[i]) {
+            out_error = std::format("item '{}': cu_seqlens must be strictly increasing", item.id);
+            return false;
+        }
+    }
+    if (item.seq_offsets.back() != total_tokens) {
+        out_error = std::format("item '{}': cu_seqlens back {} != total_tokens {}", item.id,
+                                item.seq_offsets.back(), total_tokens);
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool validate_classify_isolated_item(const ClassifyEvalItem& item,
+                                                   std::string& out_error) {
+    const size_t num_units = item.seq_offsets.size() - 1U;
+    if (item.seg_lengths.size() <= num_units ||
+        item.seg_lengths.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        out_error = std::format("item '{}': isolated mode requires seg_lengths.size() > num_units",
+                                item.id);
+        return false;
+    }
+    const auto num_segments = static_cast<int32_t>(item.seg_lengths.size());
+    uint64_t total_seg_tokens = 0ULL;
+    for (size_t u = 0U; u < num_units; ++u) {
+        const int32_t seg_begin = item.seq_offsets[u];
+        const int32_t seg_end = item.seq_offsets[u + 1U];
+        if (seg_begin < 0 || seg_end <= seg_begin || (seg_end - seg_begin) < 2 ||
+            seg_end > num_segments) {
+            out_error = std::format("item '{}': invalid isolated unit_seg_offsets range [{}, {})",
+                                    item.id, seg_begin, seg_end);
+            return false;
+        }
+        for (int32_t s = seg_begin; s < seg_end; ++s) {
+            const int32_t slen = item.seg_lengths[static_cast<size_t>(s)];
+            if (slen <= 0) {
+                out_error =
+                    std::format("item '{}': isolated seg_lengths[{}] must be > 0", item.id, s);
+                return false;
+            }
+            total_seg_tokens += static_cast<uint64_t>(slen);
+        }
+    }
+    if (item.seq_offsets.back() != num_segments ||
+        total_seg_tokens != static_cast<uint64_t>(item.tokens.size())) {
+        out_error = std::format(
+            "item '{}': isolated seg_lengths sum ({}) / end ({}) mismatch tokens ({}) / segs ({})",
+            item.id, total_seg_tokens, item.seq_offsets.back(), item.tokens.size(), num_segments);
+        return false;
+    }
+    return true;
+}
+
+// Validates token bounds, marker offset, and mode-specific sequence/segment arrays for an eval item.
 [[nodiscard]] bool validate_classify_item_layout(const ClassifyEvalItem& item,
                                                  std::string& out_error) {
     if (item.tokens.empty() ||
@@ -627,67 +688,14 @@ void validate_eval_cli_options(EvalCliParseResult& res) {
             std::format("item '{}': seq_offsets must start with 0 and have >= 2 entries", item.id);
         return false;
     }
-
     if (item.mode == WARP_CLASSIFY_MODE_SEPARATE) {
-        if (!item.seg_lengths.empty()) {
-            out_error = std::format("item '{}': separate mode must not carry seg_lengths", item.id);
-            return false;
-        }
-        for (size_t i = 0U; i + 1U < item.seq_offsets.size(); ++i) {
-            if (item.seq_offsets[i + 1U] <= item.seq_offsets[i]) {
-                out_error =
-                    std::format("item '{}': cu_seqlens must be strictly increasing", item.id);
-                return false;
-            }
-        }
-        if (item.seq_offsets.back() != total_tokens) {
-            out_error = std::format("item '{}': cu_seqlens back {} != total_tokens {}", item.id,
-                                    item.seq_offsets.back(), total_tokens);
-            return false;
-        }
-        return true;
+        return validate_classify_separate_item(item, total_tokens, out_error);
     }
-
-    if (item.mode != WARP_CLASSIFY_MODE_ISOLATED) {
-        out_error = std::format("item '{}': unsupported classify mode", item.id);
-        return false;
+    if (item.mode == WARP_CLASSIFY_MODE_ISOLATED) {
+        return validate_classify_isolated_item(item, out_error);
     }
-    const size_t num_units = item.seq_offsets.size() - 1U;
-    if (item.seg_lengths.size() <= num_units ||
-        item.seg_lengths.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-        out_error = std::format("item '{}': isolated mode requires seg_lengths.size() > num_units",
-                                item.id);
-        return false;
-    }
-    const auto num_segments = static_cast<int32_t>(item.seg_lengths.size());
-    uint64_t total_seg_tokens = 0ULL;
-    for (size_t u = 0U; u < num_units; ++u) {
-        const int32_t seg_begin = item.seq_offsets[u];
-        const int32_t seg_end = item.seq_offsets[u + 1U];
-        if (seg_begin < 0 || seg_end <= seg_begin || (seg_end - seg_begin) < 2 ||
-            seg_end > num_segments) {
-            out_error = std::format("item '{}': invalid isolated unit_seg_offsets range [{}, {})",
-                                    item.id, seg_begin, seg_end);
-            return false;
-        }
-        for (int32_t s = seg_begin; s < seg_end; ++s) {
-            const int32_t slen = item.seg_lengths[static_cast<size_t>(s)];
-            if (slen <= 0) {
-                out_error =
-                    std::format("item '{}': isolated seg_lengths[{}] must be > 0", item.id, s);
-                return false;
-            }
-            total_seg_tokens += static_cast<uint64_t>(slen);
-        }
-    }
-    if (item.seq_offsets.back() != num_segments ||
-        total_seg_tokens != static_cast<uint64_t>(item.tokens.size())) {
-        out_error = std::format(
-            "item '{}': isolated seg_lengths sum ({}) / end ({}) mismatch tokens ({}) / segs ({})",
-            item.id, total_seg_tokens, item.seq_offsets.back(), item.tokens.size(), num_segments);
-        return false;
-    }
-    return true;
+    out_error = std::format("item '{}': unsupported classify mode", item.id);
+    return false;
 }
 
 [[nodiscard]] Result<ClassifyEvalItem> parse_classify_dataset_item(const nlohmann::json& obj,
@@ -2683,45 +2691,22 @@ Result<std::optional<double>> read_warp_readout_temperature(const WarpFile& warp
     return Result<std::optional<double>>::success(temperature);
 }
 
-EceGateMetrics compute_ece_gate_metrics(const ClassifyDataset& dataset,
-                                        std::span<const std::vector<float>> cand_logits,
-                                        std::span<const std::vector<float>> ref_logits,
-                                        uint32_t num_bins, double threshold) {
-    EceGateMetrics m{};
-    m.num_bins = num_bins;
-    m.temperature = dataset.temperature;
-    m.threshold = threshold;
+namespace {
 
-    if (dataset.items.empty()) {
-        m.error = "classify dataset is empty";
-        return m;
-    }
-    if (cand_logits.size() != dataset.items.size() || ref_logits.size() != dataset.items.size()) {
-        m.error = std::format("logit count mismatch: dataset={}, cand={}, ref={}",
-                              dataset.items.size(), cand_logits.size(), ref_logits.size());
-        return m;
-    }
-    if (num_bins < 1U) {
-        m.error = "ece num_bins must be >= 1";
-        return m;
-    }
-    if (!std::isfinite(dataset.temperature) || dataset.temperature <= 0.0) {
-        m.error = "dataset temperature must be finite and > 0";
-        return m;
-    }
-    if (!std::isfinite(threshold) || threshold <= 0.0) {
-        m.error = "ece threshold must be finite and > 0";
-        return m;
-    }
+struct EceRunningStats {
+    explicit EceRunningStats(uint32_t num_bins)
+        : overall_cand(num_bins), overall_ref(num_bins), choice_cand(num_bins),
+          choice_ref(num_bins), score_cand(num_bins), score_ref(num_bins), noul_cand(num_bins),
+          noul_ref(num_bins) {}
 
-    EceBinAccumulator overall_cand(num_bins);
-    EceBinAccumulator overall_ref(num_bins);
-    EceBinAccumulator choice_cand(num_bins);
-    EceBinAccumulator choice_ref(num_bins);
-    EceBinAccumulator score_cand(num_bins);
-    EceBinAccumulator score_ref(num_bins);
-    EceBinAccumulator noul_cand(num_bins);
-    EceBinAccumulator noul_ref(num_bins);
+    EceBinAccumulator overall_cand;
+    EceBinAccumulator overall_ref;
+    EceBinAccumulator choice_cand;
+    EceBinAccumulator choice_ref;
+    EceBinAccumulator score_cand;
+    EceBinAccumulator score_ref;
+    EceBinAccumulator noul_cand;
+    EceBinAccumulator noul_ref;
 
     double sum_abs_dp = 0.0;
     uint64_t total_probs = 0ULL;
@@ -2736,137 +2721,174 @@ EceGateMetrics compute_ece_gate_metrics(const ClassifyDataset& dataset,
     double sum_score_abs_err = 0.0;
     std::vector<double> noul_margins_cand;
     std::vector<double> noul_margins_ref;
-
     CalibratedSoftmax sm_cand{};
     CalibratedSoftmax sm_ref{};
+};
 
-    for (size_t i = 0U; i < dataset.items.size(); ++i) {
-        const ClassifyEvalItem& item = dataset.items[i];
-        const uint32_t k_count = item.option_count;
-        if (k_count < 2U || item.label >= k_count) {
-            m.error = std::format("item {} ('{}'): invalid option_count={} or label={}", i, item.id,
-                                  k_count, item.label);
-            return m;
-        }
-        if (item.question_type == ClassifyQuestionType::Noul && k_count != 2U) {
-            m.error = std::format("item {} ('{}'): noul requires option_count == 2 (got {})", i,
-                                  item.id, k_count);
-            return m;
-        }
-        if (!compute_calibrated_softmax(cand_logits[i], k_count, dataset.temperature, sm_cand)) {
-            m.error =
-                std::format("item {} ('{}'): invalid or non-finite candidate logits", i, item.id);
-            return m;
-        }
-        if (!compute_calibrated_softmax(ref_logits[i], k_count, dataset.temperature, sm_ref)) {
-            m.error =
-                std::format("item {} ('{}'): invalid or non-finite reference logits", i, item.id);
-            return m;
-        }
+[[nodiscard]] bool validate_ece_gate_inputs(const ClassifyDataset& dataset,
+                                            std::span<const std::vector<float>> cand_logits,
+                                            std::span<const std::vector<float>> ref_logits,
+                                            uint32_t num_bins, double threshold,
+                                            std::string& out_error) {
+    if (dataset.items.empty()) {
+        out_error = "classify dataset is empty";
+        return false;
+    }
+    if (cand_logits.size() != dataset.items.size() || ref_logits.size() != dataset.items.size()) {
+        out_error = std::format("logit count mismatch: dataset={}, cand={}, ref={}",
+                                dataset.items.size(), cand_logits.size(), ref_logits.size());
+        return false;
+    }
+    if (num_bins < 1U) {
+        out_error = "ece num_bins must be >= 1";
+        return false;
+    }
+    if (!std::isfinite(dataset.temperature) || dataset.temperature <= 0.0) {
+        out_error = "dataset temperature must be finite and > 0";
+        return false;
+    }
+    if (!std::isfinite(threshold) || threshold <= 0.0) {
+        out_error = "ece threshold must be finite and > 0";
+        return false;
+    }
+    return true;
+}
 
-        const bool cand_hit = (sm_cand.argmax == item.label);
-        const bool ref_hit = (sm_ref.argmax == item.label);
-        overall_cand.add(sm_cand.max_prob, cand_hit ? 1.0 : 0.0);
-        overall_ref.add(sm_ref.max_prob, ref_hit ? 1.0 : 0.0);
-        if (sm_cand.argmax == sm_ref.argmax) {
-            ++m.top1_matches;
-        }
-
-        for (uint32_t k = 0U; k < k_count; ++k) {
-            const double dp = std::abs(sm_cand.probs[k] - sm_ref.probs[k]);
-            sum_abs_dp += dp;
-            m.max_abs_dp = std::max(m.max_abs_dp, dp);
-            ++total_probs;
-
-            const double y = (k == item.label) ? 1.0 : 0.0;
-            const double dc = sm_cand.probs[k] - y;
-            const double dr = sm_ref.probs[k] - y;
-            sum_brier_cand += dc * dc;
-            sum_brier_ref += dr * dr;
-        }
-
-        using enum ClassifyQuestionType;
-        switch (item.question_type) {
-        case Choice:
-            ++m.choice_items;
-            choice_cand.add(sm_cand.max_prob, cand_hit ? 1.0 : 0.0);
-            choice_ref.add(sm_ref.max_prob, ref_hit ? 1.0 : 0.0);
-            choice_correct_cand += cand_hit ? 1ULL : 0ULL;
-            choice_correct_ref += ref_hit ? 1ULL : 0ULL;
-            break;
-        case Score: {
-            ++m.score_items;
-            score_cand.add(sm_cand.max_prob, cand_hit ? 1.0 : 0.0);
-            score_ref.add(sm_ref.max_prob, ref_hit ? 1.0 : 0.0);
-            score_correct_cand += cand_hit ? 1ULL : 0ULL;
-            score_correct_ref += ref_hit ? 1ULL : 0ULL;
-            double exp_cand = 0.0;
-            double exp_ref = 0.0;
-            for (uint32_t k = 0U; k < k_count; ++k) {
-                const auto fk = static_cast<double>(k);
-                exp_cand += fk * sm_cand.probs[k];
-                exp_ref += fk * sm_ref.probs[k];
-            }
-            sum_score_abs_err += std::abs(exp_cand - exp_ref);
-            break;
-        }
-        case Noul:
-            ++m.noul_items;
-            noul_cand.add(sm_cand.probs[1], (item.label == 1U) ? 1.0 : 0.0);
-            noul_ref.add(sm_ref.probs[1], (item.label == 1U) ? 1.0 : 0.0);
-            noul_correct_cand += cand_hit ? 1ULL : 0ULL;
-            noul_correct_ref += ref_hit ? 1ULL : 0ULL;
-            noul_margins_cand.push_back(static_cast<double>(cand_logits[i][1]) -
-                                        static_cast<double>(cand_logits[i][0]));
-            noul_margins_ref.push_back(static_cast<double>(ref_logits[i][1]) -
-                                       static_cast<double>(ref_logits[i][0]));
-            break;
-        }
+[[nodiscard]] bool accumulate_ece_gate_item(size_t index, const ClassifyEvalItem& item,
+                                            std::span<const float> cand_row,
+                                            std::span<const float> ref_row, double temperature,
+                                            EceRunningStats& st, EceGateMetrics& m) {
+    const uint32_t k_count = item.option_count;
+    if (k_count < 2U || item.label >= k_count) {
+        m.error = std::format("item {} ('{}'): invalid option_count={} or label={}", index, item.id,
+                              k_count, item.label);
+        return false;
+    }
+    if (item.question_type == ClassifyQuestionType::Noul && k_count != 2U) {
+        m.error = std::format("item {} ('{}'): noul requires option_count == 2 (got {})", index,
+                              item.id, k_count);
+        return false;
+    }
+    if (!compute_calibrated_softmax(cand_row, k_count, temperature, st.sm_cand)) {
+        m.error =
+            std::format("item {} ('{}'): invalid or non-finite candidate logits", index, item.id);
+        return false;
+    }
+    if (!compute_calibrated_softmax(ref_row, k_count, temperature, st.sm_ref)) {
+        m.error =
+            std::format("item {} ('{}'): invalid or non-finite reference logits", index, item.id);
+        return false;
     }
 
-    m.total_items = static_cast<uint64_t>(dataset.items.size());
+    const bool cand_hit = (st.sm_cand.argmax == item.label);
+    const bool ref_hit = (st.sm_ref.argmax == item.label);
+    st.overall_cand.add(st.sm_cand.max_prob, cand_hit ? 1.0 : 0.0);
+    st.overall_ref.add(st.sm_ref.max_prob, ref_hit ? 1.0 : 0.0);
+    if (st.sm_cand.argmax == st.sm_ref.argmax) {
+        ++m.top1_matches;
+    }
+
+    for (uint32_t k = 0U; k < k_count; ++k) {
+        const double dp = std::abs(st.sm_cand.probs[k] - st.sm_ref.probs[k]);
+        st.sum_abs_dp += dp;
+        m.max_abs_dp = std::max(m.max_abs_dp, dp);
+        ++st.total_probs;
+
+        const double y = (k == item.label) ? 1.0 : 0.0;
+        const double dc = st.sm_cand.probs[k] - y;
+        const double dr = st.sm_ref.probs[k] - y;
+        st.sum_brier_cand += dc * dc;
+        st.sum_brier_ref += dr * dr;
+    }
+
+    using enum ClassifyQuestionType;
+    switch (item.question_type) {
+    case Choice:
+        ++m.choice_items;
+        st.choice_cand.add(st.sm_cand.max_prob, cand_hit ? 1.0 : 0.0);
+        st.choice_ref.add(st.sm_ref.max_prob, ref_hit ? 1.0 : 0.0);
+        st.choice_correct_cand += cand_hit ? 1ULL : 0ULL;
+        st.choice_correct_ref += ref_hit ? 1ULL : 0ULL;
+        break;
+    case Score: {
+        ++m.score_items;
+        st.score_cand.add(st.sm_cand.max_prob, cand_hit ? 1.0 : 0.0);
+        st.score_ref.add(st.sm_ref.max_prob, ref_hit ? 1.0 : 0.0);
+        st.score_correct_cand += cand_hit ? 1ULL : 0ULL;
+        st.score_correct_ref += ref_hit ? 1ULL : 0ULL;
+        double exp_cand = 0.0;
+        double exp_ref = 0.0;
+        for (uint32_t k = 0U; k < k_count; ++k) {
+            const auto fk = static_cast<double>(k);
+            exp_cand += fk * st.sm_cand.probs[k];
+            exp_ref += fk * st.sm_ref.probs[k];
+        }
+        st.sum_score_abs_err += std::abs(exp_cand - exp_ref);
+        break;
+    }
+    case Noul:
+        ++m.noul_items;
+        st.noul_cand.add(st.sm_cand.probs[1], (item.label == 1U) ? 1.0 : 0.0);
+        st.noul_ref.add(st.sm_ref.probs[1], (item.label == 1U) ? 1.0 : 0.0);
+        st.noul_correct_cand += cand_hit ? 1ULL : 0ULL;
+        st.noul_correct_ref += ref_hit ? 1ULL : 0ULL;
+        st.noul_margins_cand.push_back(static_cast<double>(cand_row[1]) -
+                                       static_cast<double>(cand_row[0]));
+        st.noul_margins_ref.push_back(static_cast<double>(ref_row[1]) -
+                                      static_cast<double>(ref_row[0]));
+        break;
+    }
+    return true;
+}
+
+void finalize_ece_gate_metrics(size_t item_count, double threshold, const EceRunningStats& st,
+                               EceGateMetrics& m) {
+    m.total_items = static_cast<uint64_t>(item_count);
     const auto n_total = static_cast<double>(m.total_items);
 
-    m.ece_cand = overall_cand.compute();
-    m.ece_ref = overall_ref.compute();
+    m.ece_cand = st.overall_cand.compute();
+    m.ece_ref = st.overall_ref.compute();
     m.delta_ece = m.ece_cand - m.ece_ref;
     m.abs_delta_ece = std::abs(m.delta_ece);
 
-    m.choice_ece_cand = choice_cand.compute();
-    m.choice_ece_ref = choice_ref.compute();
+    m.choice_ece_cand = st.choice_cand.compute();
+    m.choice_ece_ref = st.choice_ref.compute();
     m.choice_delta_ece = m.choice_ece_cand - m.choice_ece_ref;
-    m.score_ece_cand = score_cand.compute();
-    m.score_ece_ref = score_ref.compute();
+    m.score_ece_cand = st.score_cand.compute();
+    m.score_ece_ref = st.score_ref.compute();
     m.score_delta_ece = m.score_ece_cand - m.score_ece_ref;
-    m.noul_binary_ece_cand = noul_cand.compute();
-    m.noul_binary_ece_ref = noul_ref.compute();
+    m.noul_binary_ece_cand = st.noul_cand.compute();
+    m.noul_binary_ece_ref = st.noul_ref.compute();
     m.noul_binary_delta_ece = m.noul_binary_ece_cand - m.noul_binary_ece_ref;
 
-    m.mean_abs_dp = (total_probs > 0ULL) ? (sum_abs_dp / static_cast<double>(total_probs)) : 0.0;
+    m.mean_abs_dp =
+        (st.total_probs > 0ULL) ? (st.sum_abs_dp / static_cast<double>(st.total_probs)) : 0.0;
     m.top1_agreement = static_cast<double>(m.top1_matches) / n_total;
 
     if (m.choice_items > 0ULL) {
         m.choice_acc_cand =
-            static_cast<double>(choice_correct_cand) / static_cast<double>(m.choice_items);
+            static_cast<double>(st.choice_correct_cand) / static_cast<double>(m.choice_items);
         m.choice_acc_ref =
-            static_cast<double>(choice_correct_ref) / static_cast<double>(m.choice_items);
+            static_cast<double>(st.choice_correct_ref) / static_cast<double>(m.choice_items);
     }
     if (m.score_items > 0ULL) {
         m.score_acc_cand =
-            static_cast<double>(score_correct_cand) / static_cast<double>(m.score_items);
+            static_cast<double>(st.score_correct_cand) / static_cast<double>(m.score_items);
         m.score_acc_ref =
-            static_cast<double>(score_correct_ref) / static_cast<double>(m.score_items);
-        m.score_mae = sum_score_abs_err / static_cast<double>(m.score_items);
+            static_cast<double>(st.score_correct_ref) / static_cast<double>(m.score_items);
+        m.score_mae = st.sum_score_abs_err / static_cast<double>(m.score_items);
     }
     if (m.noul_items > 0ULL) {
         m.noul_acc_cand =
-            static_cast<double>(noul_correct_cand) / static_cast<double>(m.noul_items);
-        m.noul_acc_ref = static_cast<double>(noul_correct_ref) / static_cast<double>(m.noul_items);
-        m.noul_margin_spearman = compute_spearman_rank_corr(noul_margins_cand, noul_margins_ref);
+            static_cast<double>(st.noul_correct_cand) / static_cast<double>(m.noul_items);
+        m.noul_acc_ref =
+            static_cast<double>(st.noul_correct_ref) / static_cast<double>(m.noul_items);
+        m.noul_margin_spearman =
+            compute_spearman_rank_corr(st.noul_margins_cand, st.noul_margins_ref);
     }
 
-    m.brier_cand = sum_brier_cand / n_total;
-    m.brier_ref = sum_brier_ref / n_total;
+    m.brier_cand = st.sum_brier_cand / n_total;
+    m.brier_ref = st.sum_brier_ref / n_total;
     m.delta_brier = m.brier_cand - m.brier_ref;
 
     m.passed = std::isfinite(m.delta_ece) && std::isfinite(m.abs_delta_ece) &&
@@ -2876,6 +2898,33 @@ EceGateMetrics compute_ece_gate_metrics(const ClassifyDataset& dataset,
             "ece_gate failed: |delta_ece|={:.6f} >= threshold {:.6f} (cand={:.6f}, ref={:.6f})",
             m.abs_delta_ece, threshold, m.ece_cand, m.ece_ref);
     }
+}
+
+} // namespace
+
+// Evaluates candidate vs. reference classification logits on the ECE calibration gate.
+EceGateMetrics compute_ece_gate_metrics(const ClassifyDataset& dataset,
+                                        std::span<const std::vector<float>> cand_logits,
+                                        std::span<const std::vector<float>> ref_logits,
+                                        uint32_t num_bins, double threshold) {
+    EceGateMetrics m{};
+    m.num_bins = num_bins;
+    m.temperature = dataset.temperature;
+    m.threshold = threshold;
+
+    if (!validate_ece_gate_inputs(dataset, cand_logits, ref_logits, num_bins, threshold, m.error)) {
+        return m;
+    }
+
+    EceRunningStats st(num_bins);
+    for (size_t i = 0U; i < dataset.items.size(); ++i) {
+        if (!accumulate_ece_gate_item(i, dataset.items[i], cand_logits[i], ref_logits[i],
+                                      dataset.temperature, st, m)) {
+            return m;
+        }
+    }
+
+    finalize_ece_gate_metrics(dataset.items.size(), threshold, st, m);
     return m;
 }
 

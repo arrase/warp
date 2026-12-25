@@ -9,9 +9,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from transformers import AutoTokenizer
 
-from warp_golden import pplx_capture, pplx_phase12_capture
+from warp_golden import pplx_phase12_capture
 from warp_golden.package import GoldenError
 
 
@@ -113,8 +112,8 @@ class _FakeTokenizer:
 
 def _write_fake_snapshot(snapshot_dir: Path) -> None:
     snapshot_dir.mkdir(parents=True, exist_ok=True)
-    codes = [f"C{i:03d}" for i in range(pplx_capture.MAX_OPTIONS)]
-    token_ids = [100 + i for i in range(pplx_capture.MAX_OPTIONS)]
+    codes = [f"C{i:03d}" for i in range(pplx_phase12_capture.MAX_OPTIONS)]
+    token_ids = [100 + i for i in range(pplx_phase12_capture.MAX_OPTIONS)]
     (snapshot_dir / "config.json").write_text(
         json.dumps({"model_type": "qwen3_5", "text_config": {"layer_types": ["linear_attention", "full_attention"]}}),
         encoding="utf-8",
@@ -135,7 +134,7 @@ def _write_fake_snapshot(snapshot_dir: Path) -> None:
 
 
 def test_ece_raw_items_distribution_and_validity() -> None:
-    items = pplx_capture._build_all_ece_raw_items()
+    items = pplx_phase12_capture.build_all_ece_raw_items()
     assert len(items) == 360
 
     choice_k: dict[int, int] = {}
@@ -166,7 +165,7 @@ def test_ece_raw_items_distribution_and_validity() -> None:
 def test_protocol_encoder_neutralization_whitespace_and_modes() -> None:
     tok = _FakeTokenizer()
     codes = ["A", "B", "C", "D"]
-    enc = pplx_capture._ProtocolEncoder(tok, codes)
+    enc = pplx_phase12_capture.ProtocolEncoder(tok, codes)
 
     assert "<|im_start|>" in enc.escapes
     assert "<|im_end|>" in enc.escapes
@@ -219,25 +218,15 @@ def test_protocol_encoder_neutralization_whitespace_and_modes() -> None:
 
 def test_capture_phase12_ece_and_tokenizer_golden_with_fake_tokenizer(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     snap_dir = tmp_path / "snap"
     _write_fake_snapshot(snap_dir)
-    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda _path: _FakeTokenizer())
+    fake_tok = _FakeTokenizer()
 
     ece_path = tmp_path / "ece.json"
     tok_path = tmp_path / "tok.json"
-    rc = pplx_capture.run_cli(
-        [
-            "--input",
-            str(snap_dir),
-            "--phase12-ece-dataset",
-            str(ece_path),
-            "--phase12-tokenizer-golden",
-            str(tok_path),
-        ]
-    )
-    assert rc == 0
+    pplx_phase12_capture.capture_phase12_ece_dataset(snap_dir, ece_path, fake_tok)
+    pplx_phase12_capture.capture_phase12_tokenizer_golden(snap_dir, tok_path, fake_tok)
 
     ece_doc = json.loads(ece_path.read_text(encoding="utf-8"))
     assert ece_doc["num_items"] == 360
@@ -307,9 +296,3 @@ def test_load_snapshot_protocol_meta_temperature_fallback_and_errors(tmp_path: P
     (snap_dir / "release-manifest.json").write_text(json.dumps({"temperature": -0.5}), encoding="utf-8")
     with pytest.raises(GoldenError, match="invalid readout temperature"):
         pplx_phase12_capture.load_snapshot_protocol_meta(snap_dir)
-
-    # 4. Re-export parity between pplx_capture and pplx_phase12_capture.
-    assert pplx_capture._ProtocolEncoder is pplx_phase12_capture.ProtocolEncoder
-    assert pplx_capture._collect_escape_tokens is pplx_phase12_capture.collect_escape_tokens
-    assert pplx_capture._load_snapshot_protocol_meta is pplx_phase12_capture.load_snapshot_protocol_meta
-    assert pplx_capture._build_all_ece_raw_items is pplx_phase12_capture.build_all_ece_raw_items

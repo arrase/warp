@@ -418,6 +418,64 @@ void populate_generation_request(const warp_request_t& req, scheduler::Generatio
     return true;
 }
 
+[[nodiscard]] bool validate_separate_classify_layout(const warp_classify_payload_header_t& hdr,
+                                                     ClassifyRunInput& parsed,
+                                                     uint32_t max_context_tokens,
+                                                     int32_t total_tokens_i32) noexcept {
+    if (hdr.num_segments != 0U || hdr.seg_lengths_byte_offset != 0U || parsed.seq_offsets[0] != 0) {
+        return false;
+    }
+    for (uint32_t i = 0U; i < hdr.num_seqs_or_units; ++i) {
+        const int32_t start = parsed.seq_offsets[i];
+        const int32_t end = parsed.seq_offsets[i + 1U];
+        if (end <= start || std::cmp_greater(end - start, max_context_tokens)) {
+            return false;
+        }
+    }
+    if (parsed.seq_offsets[hdr.num_seqs_or_units] != total_tokens_i32) {
+        return false;
+    }
+    parsed.seg_lengths = {};
+    return true;
+}
+
+[[nodiscard]] bool validate_isolated_classify_layout(const warp_classify_payload_header_t& hdr,
+                                                     const StagingLeaseView& lease,
+                                                     ClassifyRunInput& parsed,
+                                                     uint32_t max_context_tokens) noexcept {
+    if (hdr.num_segments <= hdr.num_seqs_or_units || hdr.num_segments > kMaxI32 ||
+        !extract_staged_i32_span(lease, hdr.seg_lengths_byte_offset, hdr.num_segments,
+                                 parsed.seg_lengths) ||
+        parsed.seq_offsets[0] != 0) {
+        return false;
+    }
+    const auto num_segments_i32 = static_cast<int32_t>(hdr.num_segments);
+    uint64_t total_seg_tokens = 0ULL;
+    for (uint32_t u = 0U; u < hdr.num_seqs_or_units; ++u) {
+        const int32_t seg_begin = parsed.seq_offsets[u];
+        const int32_t seg_end = parsed.seq_offsets[u + 1U];
+        if (seg_begin < 0 || seg_end <= seg_begin || (seg_end - seg_begin) < 2 ||
+            seg_end > num_segments_i32) {
+            return false;
+        }
+        uint64_t unit_tokens = 0ULL;
+        for (int32_t s = seg_begin; s < seg_end; ++s) {
+            const int32_t slen = parsed.seg_lengths[static_cast<size_t>(s)];
+            if (slen <= 0) {
+                return false;
+            }
+            unit_tokens += static_cast<uint64_t>(slen);
+        }
+        if (unit_tokens > static_cast<uint64_t>(max_context_tokens)) {
+            return false;
+        }
+        total_seg_tokens += unit_tokens;
+    }
+    return parsed.seq_offsets[hdr.num_seqs_or_units] == num_segments_i32 &&
+           total_seg_tokens == static_cast<uint64_t>(hdr.total_tokens);
+}
+
+// Validates the binary classify payload header and its staged int32 arrays before worker dispatch.
 [[nodiscard]] warp_status_t validate_classify_payload(const warp_request_t& req,
                                                       const StagingLeaseView& lease,
                                                       uint32_t max_context_tokens,
@@ -470,61 +528,12 @@ void populate_generation_request(const warp_request_t& req, scheduler::Generatio
         return WARP_ERR_INVALID_ARG;
     }
 
-    if (parsed.mode == WARP_CLASSIFY_MODE_SEPARATE) {
-        if (hdr.num_segments != 0U || hdr.seg_lengths_byte_offset != 0U) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (parsed.seq_offsets[0] != 0) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        for (uint32_t i = 0U; i < hdr.num_seqs_or_units; ++i) {
-            const int32_t start = parsed.seq_offsets[i];
-            const int32_t end = parsed.seq_offsets[i + 1U];
-            if (end <= start || std::cmp_greater(end - start, max_context_tokens)) {
-                return WARP_ERR_INVALID_ARG;
-            }
-        }
-        if (parsed.seq_offsets[hdr.num_seqs_or_units] != total_tokens_i32) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        parsed.seg_lengths = {};
-    } else {
-        if (hdr.num_segments <= hdr.num_seqs_or_units || hdr.num_segments > kMaxI32) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (!extract_staged_i32_span(lease, hdr.seg_lengths_byte_offset, hdr.num_segments,
-                                     parsed.seg_lengths)) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (parsed.seq_offsets[0] != 0) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        const auto num_segments_i32 = static_cast<int32_t>(hdr.num_segments);
-        uint64_t total_seg_tokens = 0ULL;
-        for (uint32_t u = 0U; u < hdr.num_seqs_or_units; ++u) {
-            const int32_t seg_begin = parsed.seq_offsets[u];
-            const int32_t seg_end = parsed.seq_offsets[u + 1U];
-            if (seg_begin < 0 || seg_end <= seg_begin || (seg_end - seg_begin) < 2 ||
-                seg_end > num_segments_i32) {
-                return WARP_ERR_INVALID_ARG;
-            }
-            uint64_t unit_tokens = 0ULL;
-            for (int32_t s = seg_begin; s < seg_end; ++s) {
-                const int32_t slen = parsed.seg_lengths[static_cast<size_t>(s)];
-                if (slen <= 0) {
-                    return WARP_ERR_INVALID_ARG;
-                }
-                unit_tokens += static_cast<uint64_t>(slen);
-            }
-            if (unit_tokens > static_cast<uint64_t>(max_context_tokens)) {
-                return WARP_ERR_INVALID_ARG;
-            }
-            total_seg_tokens += unit_tokens;
-        }
-        if (parsed.seq_offsets[hdr.num_seqs_or_units] != num_segments_i32 ||
-            total_seg_tokens != static_cast<uint64_t>(hdr.total_tokens)) {
-            return WARP_ERR_INVALID_ARG;
-        }
+    const bool layout_ok =
+        (parsed.mode == WARP_CLASSIFY_MODE_SEPARATE)
+            ? validate_separate_classify_layout(hdr, parsed, max_context_tokens, total_tokens_i32)
+            : validate_isolated_classify_layout(hdr, lease, parsed, max_context_tokens);
+    if (!layout_ok) {
+        return WARP_ERR_INVALID_ARG;
     }
 
     out = parsed;
@@ -940,6 +949,73 @@ struct EngineWorker {
         }
     }
 
+    static void populate_classify_model_entry(const WarpEngine::ModelLoadPayload& payload,
+                                              std::unique_ptr<ClassifyModelFacade> classify_facade,
+                                              WarpEngine::LoadedModelEntry& entry,
+                                              WarpEngine::ModelSnapshot& snap,
+                                              VirtualArena*& parkable_arena,
+                                              ResidencyCallbacks& callbacks) {
+        entry.kind = ModelKind::Classify;
+        entry.classify_facade = std::move(classify_facade);
+        const ClassifyModelSpec spec = entry.classify_facade->spec();
+        entry.vram_weights_bytes = spec.vram_weights_bytes;
+        entry.max_batch = 1U;
+        entry.max_context_tokens =
+            (spec.max_context_tokens > 0U) ? spec.max_context_tokens : payload.max_context_tokens;
+        entry.max_chunk_tokens = 0U;
+        entry.eval_lm_head_micro_batch = 0U;
+
+        snap.kind = ModelKind::Classify;
+        snap.info.model_id = entry.model_id;
+        snap.info.vocab_size = static_cast<int32_t>(spec.vocab_size);
+        snap.info.hidden_size = static_cast<int32_t>(spec.hidden_size);
+        snap.info.num_layers = static_cast<int32_t>(spec.num_layers);
+        snap.info.max_context_tokens = static_cast<int32_t>(entry.max_context_tokens);
+        snap.info.uses_mxfp8_lm_head = false;
+        snap.info.vram_weights_bytes = spec.vram_weights_bytes;
+        snap.info.active_weight_bytes_per_token = spec.active_weight_bytes_per_token;
+        snap.num_readout_classes = spec.num_readout_classes;
+        snap.max_batch = entry.max_batch;
+        snap.max_context_tokens = entry.max_context_tokens;
+
+        ClassifyModelFacade* raw_cls = entry.classify_facade.get();
+        parkable_arena = raw_cls->weight_arena();
+        callbacks.on_weights_parked = [raw_cls]() noexcept { raw_cls->on_weights_parked(); };
+        callbacks.on_weights_reactivated = [raw_cls]() noexcept {
+            return raw_cls->on_weights_reactivated();
+        };
+    }
+
+    static void
+    populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade> chat_facade,
+                                  WarpEngine::LoadedModelEntry& entry,
+                                  WarpEngine::ModelSnapshot& snap) {
+        entry.kind = ModelKind::Generate;
+        entry.chat_facade = std::move(chat_facade);
+        const scheduler::EngineModelInfo& info = entry.chat_facade->model_info();
+        const scheduler::EngineMetrics init_metrics = entry.chat_facade->metrics();
+        entry.vram_weights_bytes = info.vram_weights_bytes;
+        const int facade_max_logits = entry.chat_facade->max_logits_rows();
+        const uint32_t max_logits_rows =
+            (facade_max_logits > 0) ? static_cast<uint32_t>(facade_max_logits)
+                                    : std::max({
+                                          entry.max_batch,
+                                          static_cast<uint32_t>(scheduler::kMaxFfDecodeRows),
+                                          entry.eval_lm_head_micro_batch,
+                                      });
+
+        snap.kind = ModelKind::Generate;
+        snap.info = info;
+        snap.max_batch = entry.max_batch;
+        snap.max_context_tokens = entry.max_context_tokens;
+        snap.max_chunk_tokens = entry.max_chunk_tokens;
+        snap.eval_lm_head_micro_batch = entry.eval_lm_head_micro_batch;
+        snap.max_logits_rows = max_logits_rows;
+        snap.vram_kv_bytes = init_metrics.vram_kv_bytes;
+    }
+
+    // Registers a loaded classify or generate model, optionally parks it in RAM, and publishes its
+    // snapshot to the engine state table.
     [[nodiscard]] warp_status_t install_loaded_model(WarpEngine::ModelLoadPayload& payload,
                                                      ModelLoadOutcome outcome) {
         WarpEngine::LoadedModelEntry entry{};
@@ -962,58 +1038,10 @@ struct EngineWorker {
         ResidencyCallbacks callbacks{};
 
         if (outcome.classify_facade != nullptr) {
-            entry.kind = ModelKind::Classify;
-            entry.classify_facade = std::move(outcome.classify_facade);
-            const ClassifyModelSpec spec = entry.classify_facade->spec();
-            entry.vram_weights_bytes = spec.vram_weights_bytes;
-            entry.max_batch = 1U;
-            entry.max_context_tokens = (spec.max_context_tokens > 0U) ? spec.max_context_tokens
-                                                                      : payload.max_context_tokens;
-            entry.max_chunk_tokens = 0U;
-            entry.eval_lm_head_micro_batch = 0U;
-
-            snap.kind = ModelKind::Classify;
-            snap.info.model_id = entry.model_id;
-            snap.info.vocab_size = static_cast<int32_t>(spec.vocab_size);
-            snap.info.hidden_size = static_cast<int32_t>(spec.hidden_size);
-            snap.info.num_layers = static_cast<int32_t>(spec.num_layers);
-            snap.info.max_context_tokens = static_cast<int32_t>(entry.max_context_tokens);
-            snap.info.uses_mxfp8_lm_head = false;
-            snap.info.vram_weights_bytes = spec.vram_weights_bytes;
-            snap.info.active_weight_bytes_per_token = spec.active_weight_bytes_per_token;
-            snap.num_readout_classes = spec.num_readout_classes;
-            snap.max_batch = entry.max_batch;
-            snap.max_context_tokens = entry.max_context_tokens;
-
-            ClassifyModelFacade* raw_cls = entry.classify_facade.get();
-            parkable_arena = raw_cls->weight_arena();
-            callbacks.on_weights_parked = [raw_cls]() noexcept { raw_cls->on_weights_parked(); };
-            callbacks.on_weights_reactivated = [raw_cls]() noexcept {
-                return raw_cls->on_weights_reactivated();
-            };
+            populate_classify_model_entry(payload, std::move(outcome.classify_facade), entry, snap,
+                                          parkable_arena, callbacks);
         } else {
-            entry.kind = ModelKind::Generate;
-            entry.chat_facade = std::move(outcome.facade);
-            const scheduler::EngineModelInfo& info = entry.chat_facade->model_info();
-            const scheduler::EngineMetrics init_metrics = entry.chat_facade->metrics();
-            entry.vram_weights_bytes = info.vram_weights_bytes;
-            const int facade_max_logits = entry.chat_facade->max_logits_rows();
-            const uint32_t max_logits_rows =
-                (facade_max_logits > 0) ? static_cast<uint32_t>(facade_max_logits)
-                                        : std::max({
-                                              entry.max_batch,
-                                              static_cast<uint32_t>(scheduler::kMaxFfDecodeRows),
-                                              entry.eval_lm_head_micro_batch,
-                                          });
-
-            snap.kind = ModelKind::Generate;
-            snap.info = info;
-            snap.max_batch = entry.max_batch;
-            snap.max_context_tokens = entry.max_context_tokens;
-            snap.max_chunk_tokens = entry.max_chunk_tokens;
-            snap.eval_lm_head_micro_batch = entry.eval_lm_head_micro_batch;
-            snap.max_logits_rows = max_logits_rows;
-            snap.vram_kv_bytes = init_metrics.vram_kv_bytes;
+            populate_generate_model_entry(std::move(outcome.facade), entry, snap);
         }
 
         if (const warp_status_t reg_st = eng.residency_manager_->register_model(

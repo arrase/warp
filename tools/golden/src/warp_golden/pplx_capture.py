@@ -70,9 +70,7 @@ from warp_golden.pplx_phase12_capture import (
 from warp_golden.pplx_phase12_capture import EncodedPlan as _EncodedPlan
 from warp_golden.pplx_phase12_capture import ProtocolEncoder as _ProtocolEncoder
 from warp_golden.pplx_phase12_capture import TokenizerLike as _TokenizerLike
-from warp_golden.pplx_phase12_capture import build_all_ece_raw_items as _build_all_ece_raw_items
 from warp_golden.pplx_phase12_capture import build_phase12_runner_requests as _build_phase12_runner_requests
-from warp_golden.pplx_phase12_capture import collect_escape_tokens as _collect_escape_tokens
 from warp_golden.pplx_phase12_capture import default_revision as _default_revision
 from warp_golden.pplx_phase12_capture import load_snapshot_protocol_meta as _load_snapshot_protocol_meta
 from warp_golden.pplx_phase12_capture import single_token_id as _single_token_id
@@ -95,10 +93,6 @@ __all__ = [
     "RELEASE_MANIFEST_FILENAME",
     "SEPARATOR",
     "SYSTEM_PROMPT",
-    "_ProtocolEncoder",
-    "_build_all_ece_raw_items",
-    "_collect_escape_tokens",
-    "_load_snapshot_protocol_meta",
     "capture_phase12_ece_dataset",
     "capture_phase12_runner_golden",
     "capture_phase12_tokenizer_golden",
@@ -1970,25 +1964,32 @@ def _dispatch_cli_actions(args: argparse.Namespace, *, want_cal_golden: bool) ->
             f"captured phase12 runner golden ({len(runner_manifest['tensors'])} tensors) "
             f"at {args.phase12_runner_golden}"
         )
-    if args.phase12_ece_dataset is not None:
-        ece_doc = capture_phase12_ece_dataset(
-            args.input,
-            args.phase12_ece_dataset,
-            repo_id=args.repo_id,
-            revision=args.revision,
-        )
-        print(f"captured phase12 ECE dataset ({ece_doc['num_items']} items) at {args.phase12_ece_dataset}")
-    if args.phase12_tokenizer_golden is not None:
-        tok_doc = capture_phase12_tokenizer_golden(
-            args.input,
-            args.phase12_tokenizer_golden,
-            repo_id=args.repo_id,
-            revision=args.revision,
-        )
-        print(
-            f"captured phase12 tokenizer golden ({len(tok_doc['raw_cases'])} raw, "
-            f"{len(tok_doc['encoder_cases'])} encoder cases) at {args.phase12_tokenizer_golden}"
-        )
+    if args.phase12_ece_dataset is not None or args.phase12_tokenizer_golden is not None:
+        input_root = args.input.resolve()
+        if not input_root.is_dir():
+            raise GoldenError(f"input snapshot directory does not exist: {input_root}")
+        tokenizer = cast(_TokenizerLike, AutoTokenizer.from_pretrained(str(input_root)))
+        if args.phase12_ece_dataset is not None:
+            ece_doc = capture_phase12_ece_dataset(
+                args.input,
+                args.phase12_ece_dataset,
+                tokenizer,
+                repo_id=args.repo_id,
+                revision=args.revision,
+            )
+            print(f"captured phase12 ECE dataset ({ece_doc['num_items']} items) at {args.phase12_ece_dataset}")
+        if args.phase12_tokenizer_golden is not None:
+            tok_doc = capture_phase12_tokenizer_golden(
+                args.input,
+                args.phase12_tokenizer_golden,
+                tokenizer,
+                repo_id=args.repo_id,
+                revision=args.revision,
+            )
+            print(
+                f"captured phase12 tokenizer golden ({len(tok_doc['raw_cases'])} raw, "
+                f"{len(tok_doc['encoder_cases'])} encoder cases) at {args.phase12_tokenizer_golden}"
+            )
 
 
 def run_cli(argv: list[str]) -> int:

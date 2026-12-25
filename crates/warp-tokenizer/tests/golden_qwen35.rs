@@ -11,7 +11,19 @@ use warp_tokenizer::qwen35::{
     Qwen35Tokenizer, calibrated_softmax, decode_choice, decode_noul, decode_score,
 };
 
-const HF_SNAPSHOT_DIR: &str = "/home/arrase/.cache/huggingface/hub/models--perplexity-ai--pplx-decider-flash-v1.3/snapshots/3df8d577c17facbdc995536bfb65785f1582a1e6";
+fn hf_snapshot_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("WARP_PPLX_HF_SNAPSHOT") {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    let p = PathBuf::from(home).join(
+        ".cache/huggingface/hub/models--perplexity-ai--pplx-decider-flash-v1.3/snapshots/3df8d577c17facbdc995536bfb65785f1582a1e6",
+    );
+    p.is_dir().then_some(p)
+}
 
 fn golden_json_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -22,10 +34,17 @@ fn golden_warp_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.warp_golden/pplx-decider:4b.warp")
 }
 
-fn load_golden() -> serde_json::Value {
-    let text = std::fs::read_to_string(golden_json_path())
-        .expect("phase12_tokenizer_golden.json must exist");
-    serde_json::from_str(&text).expect("valid golden JSON")
+fn load_golden() -> Option<serde_json::Value> {
+    let path = golden_json_path();
+    if !path.is_file() {
+        eprintln!(
+            "skipping golden Qwen3.5 test: {} not present",
+            path.display()
+        );
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).expect("read phase12_tokenizer_golden.json");
+    Some(serde_json::from_str(&text).expect("valid golden JSON"))
 }
 
 fn load_qwen35_tokenizer() -> Option<Qwen35Tokenizer> {
@@ -35,10 +54,12 @@ fn load_qwen35_tokenizer() -> Option<Qwen35Tokenizer> {
         let bytes = file.read_section("tokenizer").expect("read tokenizer");
         return Some(Qwen35Tokenizer::from_json_bytes(&bytes).expect("load Qwen35Tokenizer"));
     }
-    let hf_tok = PathBuf::from(HF_SNAPSHOT_DIR).join("tokenizer.json");
-    if hf_tok.is_file() {
-        let bytes = std::fs::read(&hf_tok).expect("read HF tokenizer.json");
-        return Some(Qwen35Tokenizer::from_json_bytes(&bytes).expect("load Qwen35Tokenizer"));
+    if let Some(hf_dir) = hf_snapshot_dir() {
+        let hf_tok = hf_dir.join("tokenizer.json");
+        if hf_tok.is_file() {
+            let bytes = std::fs::read(&hf_tok).expect("read HF tokenizer.json");
+            return Some(Qwen35Tokenizer::from_json_bytes(&bytes).expect("load Qwen35Tokenizer"));
+        }
     }
     None
 }
@@ -232,7 +253,9 @@ fn verify_encoder_against_golden(encoder: &DeciderEncoder, golden: &serde_json::
 
 #[test]
 fn raw_30_cases_pretok_and_token_ids_bit_exact() {
-    let golden = load_golden();
+    let Some(golden) = load_golden() else {
+        return;
+    };
     let Some(tokenizer) = load_qwen35_tokenizer() else {
         eprintln!("skipping raw_30_cases: neither .warp nor HF snapshot present");
         return;
@@ -274,16 +297,19 @@ fn raw_30_cases_pretok_and_token_ids_bit_exact() {
 
 #[test]
 fn decider_encoder_matches_all_11_golden_cases_from_warp_and_safetensors() {
-    let golden = load_golden();
+    let Some(golden) = load_golden() else {
+        return;
+    };
 
     let warp_path = golden_warp_path();
-    let hf_dir = PathBuf::from(HF_SNAPSHOT_DIR);
-    assert!(
-        warp_path.is_file() || hf_dir.is_dir(),
-        "expected either {} or {} to exist",
-        warp_path.display(),
-        hf_dir.display()
-    );
+    let hf_dir = hf_snapshot_dir();
+    if !warp_path.is_file() && hf_dir.is_none() {
+        eprintln!(
+            "skipping decider_encoder golden test: neither {} nor HF snapshot present",
+            warp_path.display()
+        );
+        return;
+    }
 
     let warp_enc = if warp_path.is_file() {
         let enc = DeciderEncoder::from_path(&warp_path).expect("load DeciderEncoder from .warp");
@@ -293,14 +319,12 @@ fn decider_encoder_matches_all_11_golden_cases_from_warp_and_safetensors() {
         None
     };
 
-    let hf_enc = if hf_dir.is_dir() {
-        let enc = DeciderEncoder::from_path(&hf_dir)
-            .expect("load DeciderEncoder from HF Safetensors dir");
+    let hf_enc = hf_dir.as_ref().map(|dir| {
+        let enc =
+            DeciderEncoder::from_path(dir).expect("load DeciderEncoder from HF Safetensors dir");
         verify_encoder_against_golden(&enc, &golden);
-        Some(enc)
-    } else {
-        None
-    };
+        enc
+    });
 
     if let (Some(w), Some(h)) = (&warp_enc, &hf_enc) {
         assert_eq!(w.readout_codes(), h.readout_codes());
@@ -315,10 +339,9 @@ fn decider_encoder_matches_all_11_golden_cases_from_warp_and_safetensors() {
 #[test]
 fn decider_isolated_bisection_length_limits_and_negative_controls() {
     let warp_path = golden_warp_path();
-    let hf_dir = PathBuf::from(HF_SNAPSHOT_DIR);
     let path = if warp_path.is_file() {
         warp_path
-    } else if hf_dir.is_dir() {
+    } else if let Some(hf_dir) = hf_snapshot_dir() {
         hf_dir
     } else {
         return;

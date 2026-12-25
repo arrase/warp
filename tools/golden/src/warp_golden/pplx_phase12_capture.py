@@ -7,9 +7,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, cast
-
-from transformers import AutoTokenizer
+from typing import Any, Protocol
 
 from warp_golden.package import (
     CONFIG_FILENAME,
@@ -563,6 +561,7 @@ def _build_tokenizer_encoder_cases() -> list[tuple[str, str, dict[str, Any]]]:
 def capture_phase12_tokenizer_golden(
     input_dir: Path,
     output_path: Path,
+    tokenizer: TokenizerLike,
     *,
     repo_id: str = DEFAULT_PPLX_REPO_ID,
     revision: str = "",
@@ -573,7 +572,6 @@ def capture_phase12_tokenizer_golden(
         raise GoldenError(f"input snapshot directory does not exist: {input_root}")
 
     codes, token_ids, temperature, _ = load_snapshot_protocol_meta(input_root)
-    tokenizer = cast(TokenizerLike, AutoTokenizer.from_pretrained(str(input_root)))
     tokenizer.padding_side = "left"
     encoder = ProtocolEncoder(tokenizer, codes)
 
@@ -2116,6 +2114,7 @@ def build_all_ece_raw_items() -> list[_EceRawItem]:
 def capture_phase12_ece_dataset(
     input_dir: Path,
     output_path: Path,
+    tokenizer: TokenizerLike,
     *,
     repo_id: str = DEFAULT_PPLX_REPO_ID,
     revision: str = "",
@@ -2126,7 +2125,6 @@ def capture_phase12_ece_dataset(
         raise GoldenError(f"input snapshot directory does not exist: {input_root}")
 
     codes, _, temperature, _ = load_snapshot_protocol_meta(input_root)
-    tokenizer = cast(TokenizerLike, AutoTokenizer.from_pretrained(str(input_root)))
     tokenizer.padding_side = "left"
     encoder = ProtocolEncoder(tokenizer, codes)
 
