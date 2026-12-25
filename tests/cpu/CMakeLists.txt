@@ -107,6 +107,12 @@ warp_add_cpu_test(
 )
 
 warp_add_cpu_test(
+  NAME test_gdn_core
+  SOURCES test_gdn_core.cpp
+  LIBS warp_gdn_host Threads::Threads
+)
+
+warp_add_cpu_test(
   NAME test_bench
   SOURCES test_bench.cpp
   LIBS warp_bench_core warp_cublaslt nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS}
@@ -244,6 +250,7 @@ target_link_libraries(tsan_red_control PRIVATE Threads::Threads)
 add_custom_target(warp_tsan_tests
   DEPENDS
     tsan_red_control
+    test_gdn_core
     test_spsc_and_pools
     test_c99_engine_host
     test_c99_abi

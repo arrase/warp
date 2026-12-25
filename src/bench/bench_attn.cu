@@ -57,7 +57,16 @@ constexpr int kGlobalRotaryPairs = 64;
 constexpr int64_t kGlobalRopeMaxPositions = 262144LL;
 
 constexpr float kRmsNormEps = 1.0e-6F;
-constexpr size_t kExpectedAttnCases = 27U;
+constexpr size_t kExpectedAttnCases = 33U;
+constexpr uint64_t kNonPagedScratchSlabBytes = 224ULL * kMiB;
+constexpr int kNonPagedHeads = 16;
+constexpr int kNonPagedKvHeads = 4;
+constexpr int kNonPagedHd = 256;
+constexpr float kNonPagedScale = 0.0625F;
+constexpr int kNonPagedRotaryDim = 64;
+constexpr int kNonPagedRotaryPairs = 32;
+constexpr double kNonPagedRopeTheta = 1.0e7;
+constexpr int kNonPagedChunkQ = 2048;
 
 template <typename T> [[nodiscard]] T* vmm_ptr(VmmDevicePtr va) noexcept {
     return reinterpret_cast<T*>(static_cast<uintptr_t>(va));
@@ -976,6 +985,370 @@ void benchmark_gate_b_prep_append(const AttnBenchEnv& env, const DeviceRopeTable
     warp_check(env.reservoir.trim_free_pool(0U), "trim_free_pool(prep global12b)");
 }
 
+void benchmark_nonpaged_hd256(const AttnBenchEnv& env, std::vector<BenchCase>& cases_out) {
+    const attn::AttnNonPagedConfig bidir_cfg{
+        .n_head = kNonPagedHeads,
+        .n_kv = kNonPagedKvHeads,
+        .head_dim = kNonPagedHd,
+        .attn_scale = kNonPagedScale,
+        .mask = attn::AttnNonPagedMask::BidirectionalVarlen,
+    };
+    const attn::AttnNonPagedConfig iso_cfg{
+        .n_head = kNonPagedHeads,
+        .n_kv = kNonPagedKvHeads,
+        .head_dim = kNonPagedHd,
+        .attn_scale = kNonPagedScale,
+        .mask = attn::AttnNonPagedMask::IsolatedQuestions,
+    };
+    warp_check(attn::attn_nonpaged_prepare(bidir_cfg), "attn_nonpaged_prepare(bidir)");
+    warp_check(attn::attn_nonpaged_prepare(iso_cfg), "attn_nonpaged_prepare(isolated)");
+
+    auto run_nonpaged_case = [&](const char* id, const attn::AttnNonPagedParams& params,
+                                 std::span<const attn::AttnNonPagedQTileDesc> host_tiles) {
+        CaseTelemetry telemetry;
+        const BenchStats stats = measure_launch(
+            env, false,
+            [&]() {
+                const PdlScope pdl_scope;
+                warp_check(attn::attn_nonpaged_bf16(params, env.stream), "attn_nonpaged_bf16");
+            },
+            telemetry);
+        const double flops = attn::attn_nonpaged_tiles_active_flops(
+            params.cfg.n_head, params.cfg.head_dim, host_tiles);
+        cases_out.push_back(make_attn_case(id, "attn_nonpaged_latency", stats, telemetry,
+                                           std::nullopt,
+                                           compute_mfu_pct(flops, stats.p50, env.roofline)));
+    };
+
+    // 1. Packed bidirectional varlen (T=512 ungated, T=4096 4x1024 gated).
+    {
+        const size_t qproj_elems = static_cast<size_t>(kCtx4K) * kNonPagedHeads * 2U * kNonPagedHd;
+        const size_t qo_elems = static_cast<size_t>(kCtx4K) * kNonPagedHeads * kNonPagedHd;
+        const size_t kv_elems = static_cast<size_t>(kCtx4K) * kNonPagedKvHeads * kNonPagedHd;
+
+        const ScopedDeviceMem q_proj(qproj_elems * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem q_buf(qo_elems * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem k_buf(kv_elems * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem v_buf(kv_elems * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem out_buf(qo_elems * sizeof(__nv_bfloat16));
+        fill_bf16_device(q_proj.as<__nv_bfloat16>(), qproj_elems, -0.5F, 1.0F, 701U, env.stream);
+        fill_bf16_device(q_buf.as<__nv_bfloat16>(), qo_elems, -0.5F, 1.0F, 702U, env.stream);
+        fill_bf16_device(k_buf.as<__nv_bfloat16>(), kv_elems, -0.5F, 1.0F, 703U, env.stream);
+        fill_bf16_device(v_buf.as<__nv_bfloat16>(), kv_elems, -0.5F, 1.0F, 704U, env.stream);
+        cuda_check(cudaMemsetAsync(out_buf.data(), 0, out_buf.bytes(), env.stream),
+                   "cudaMemsetAsync(nonpaged 4k out)");
+
+        std::vector<attn::AttnNonPagedQTileDesc> tiles_512;
+        const std::array<int32_t, 2> cu_512{0, kCtx512};
+        warp_check(attn::build_nonpaged_varlen_q_tiles(cu_512, cu_512, kCtx512, kCtx512, tiles_512),
+                   "build_nonpaged_varlen_q_tiles(512)");
+        const ScopedDeviceMem d_tiles_512(tiles_512.size() * sizeof(attn::AttnNonPagedQTileDesc));
+        cuda_check(cudaMemcpyAsync(d_tiles_512.data(), tiles_512.data(), d_tiles_512.bytes(),
+                                   cudaMemcpyHostToDevice, env.stream),
+                   "cudaMemcpyAsync(tiles_512)");
+
+        std::vector<attn::AttnNonPagedQTileDesc> tiles_4k;
+        const std::array<int32_t, 5> cu_4k{0, 1024, 2048, 3072, kCtx4K};
+        warp_check(attn::build_nonpaged_varlen_q_tiles(cu_4k, cu_4k, kCtx4K, kCtx4K, tiles_4k),
+                   "build_nonpaged_varlen_q_tiles(4k)");
+        const ScopedDeviceMem d_tiles_4k(tiles_4k.size() * sizeof(attn::AttnNonPagedQTileDesc));
+        cuda_check(cudaMemcpyAsync(d_tiles_4k.data(), tiles_4k.data(), d_tiles_4k.bytes(),
+                                   cudaMemcpyHostToDevice, env.stream),
+                   "cudaMemcpyAsync(tiles_4k)");
+        cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(nonpaged 4k init)");
+
+        run_nonpaged_case("attn_nonpaged_bidir_hd256_512",
+                          attn::AttnNonPagedParams{
+                              .q = q_buf.as<const __nv_bfloat16>(),
+                              .k = k_buf.as<const __nv_bfloat16>(),
+                              .v = v_buf.as<const __nv_bfloat16>(),
+                              .out = out_buf.as<__nv_bfloat16>(),
+                              .gate = nullptr,
+                              .total_q = kCtx512,
+                              .total_k = kCtx512,
+                              .d_tiles = d_tiles_512.as<const attn::AttnNonPagedQTileDesc>(),
+                              .num_q_tiles = static_cast<int>(tiles_512.size()),
+                              .cfg = bidir_cfg,
+                          },
+                          tiles_512);
+
+        run_nonpaged_case("attn_nonpaged_bidir_gated_hd256_4k",
+                          attn::AttnNonPagedParams{
+                              .q = q_buf.as<const __nv_bfloat16>(),
+                              .k = k_buf.as<const __nv_bfloat16>(),
+                              .v = v_buf.as<const __nv_bfloat16>(),
+                              .out = out_buf.as<__nv_bfloat16>(),
+                              .gate = q_proj.as<const __nv_bfloat16>() + kNonPagedHd,
+                              .gate_head_stride = 2 * kNonPagedHd,
+                              .total_q = kCtx4K,
+                              .total_k = kCtx4K,
+                              .d_tiles = d_tiles_4k.as<const attn::AttnNonPagedQTileDesc>(),
+                              .num_q_tiles = static_cast<int>(tiles_4k.size()),
+                              .cfg = bidir_cfg,
+                          },
+                          tiles_4k);
+    }
+
+    // 2. 32K Q-chunked (2048 Q rows per chunk) strictly inside 224 MiB VA_Scratch.
+    {
+        ScratchArena scratch_32k = unwrap_vmm(
+            ScratchArena::create(env.reservoir, env.quiescer,
+                                 ScratchArenaConfig{
+                                     .slab_bytes = kNonPagedScratchSlabBytes,
+                                     .encoder_region_bytes = kAttnBenchEncoderRegionBytes,
+                                 }),
+            "ScratchArena::create(nonpaged 32k)");
+
+        const size_t kv_elems = static_cast<size_t>(kCtx32K) * kNonPagedKvHeads * kNonPagedHd;
+        const size_t qproj_chunk_elems =
+            static_cast<size_t>(kNonPagedChunkQ) * kNonPagedHeads * 2U * kNonPagedHd;
+        const size_t qo_chunk_elems =
+            static_cast<size_t>(kNonPagedChunkQ) * kNonPagedHeads * kNonPagedHd;
+
+        std::vector<attn::AttnNonPagedQTileDesc> chunk_tiles;
+        const std::array<int32_t, 2> cu_q{0, kNonPagedChunkQ};
+        const std::array<int32_t, 2> cu_k{0, kCtx32K};
+        warp_check(
+            attn::build_nonpaged_varlen_q_tiles(cu_q, cu_k, kNonPagedChunkQ, kCtx32K, chunk_tiles),
+            "build_nonpaged_varlen_q_tiles(32k chunk)");
+
+        const ScratchSlice k_slice = unwrap_vmm(
+            scratch_32k.alloc(kv_elems * sizeof(__nv_bfloat16), attn::kAttnScratchAlignBytes),
+            "ScratchArena::alloc(32k k)");
+        const ScratchSlice v_slice = unwrap_vmm(
+            scratch_32k.alloc(kv_elems * sizeof(__nv_bfloat16), attn::kAttnScratchAlignBytes),
+            "ScratchArena::alloc(32k v)");
+        const ScratchSlice qproj_slice =
+            unwrap_vmm(scratch_32k.alloc(qproj_chunk_elems * sizeof(__nv_bfloat16),
+                                         attn::kAttnScratchAlignBytes),
+                       "ScratchArena::alloc(32k qproj)");
+        const ScratchSlice q_slice = unwrap_vmm(
+            scratch_32k.alloc(qo_chunk_elems * sizeof(__nv_bfloat16), attn::kAttnScratchAlignBytes),
+            "ScratchArena::alloc(32k q)");
+        const ScratchSlice o_slice = unwrap_vmm(
+            scratch_32k.alloc(qo_chunk_elems * sizeof(__nv_bfloat16), attn::kAttnScratchAlignBytes),
+            "ScratchArena::alloc(32k o)");
+        const ScratchSlice tiles_slice =
+            unwrap_vmm(scratch_32k.alloc(chunk_tiles.size() * sizeof(attn::AttnNonPagedQTileDesc),
+                                         attn::kAttnScratchAlignBytes),
+                       "ScratchArena::alloc(32k tiles)");
+        if (scratch_32k.used_bytes() > kNonPagedScratchSlabBytes) {
+            throw std::runtime_error("32K Q-chunked non-paged FA2 exceeded 224 MiB VA_Scratch");
+        }
+
+        auto* const d_k = vmm_ptr<__nv_bfloat16>(k_slice.va);
+        auto* const d_v = vmm_ptr<__nv_bfloat16>(v_slice.va);
+        auto* const d_qproj = vmm_ptr<__nv_bfloat16>(qproj_slice.va);
+        auto* const d_q = vmm_ptr<__nv_bfloat16>(q_slice.va);
+        auto* const d_o = vmm_ptr<__nv_bfloat16>(o_slice.va);
+        auto* const d_tiles = vmm_ptr<attn::AttnNonPagedQTileDesc>(tiles_slice.va);
+
+        fill_bf16_device(d_k, kv_elems, -0.5F, 1.0F, 711U, env.stream);
+        fill_bf16_device(d_v, kv_elems, -0.5F, 1.0F, 712U, env.stream);
+        fill_bf16_device(d_qproj, qproj_chunk_elems, -0.5F, 1.0F, 713U, env.stream);
+        fill_bf16_device(d_q, qo_chunk_elems, -0.5F, 1.0F, 714U, env.stream);
+        cuda_check(cudaMemsetAsync(d_o, 0, static_cast<size_t>(o_slice.size_bytes), env.stream),
+                   "cudaMemsetAsync(32k o)");
+        cuda_check(cudaMemcpyAsync(d_tiles, chunk_tiles.data(),
+                                   chunk_tiles.size() * sizeof(attn::AttnNonPagedQTileDesc),
+                                   cudaMemcpyHostToDevice, env.stream),
+                   "cudaMemcpyAsync(32k tiles)");
+        cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(32k init)");
+
+        const attn::AttnNonPagedParams chunk_params{
+            .q = d_q,
+            .k = d_k,
+            .v = d_v,
+            .out = d_o,
+            .gate = d_qproj + kNonPagedHd,
+            .gate_head_stride = 2 * kNonPagedHd,
+            .total_q = kNonPagedChunkQ,
+            .total_k = kCtx32K,
+            .d_tiles = d_tiles,
+            .num_q_tiles = static_cast<int>(chunk_tiles.size()),
+            .cfg = bidir_cfg,
+        };
+        constexpr int kNumChunks = kCtx32K / kNonPagedChunkQ;
+        CaseTelemetry telemetry;
+        const BenchStats stats = measure_launch(
+            env, false,
+            [&]() {
+                const PdlScope pdl_scope;
+                for (int c = 0; c < kNumChunks; ++c) {
+                    warp_check(attn::attn_nonpaged_bf16(chunk_params, env.stream),
+                               "attn_nonpaged_bf16(32k chunk)");
+                }
+            },
+            telemetry);
+        const double flops = static_cast<double>(kNumChunks) *
+                             attn::attn_nonpaged_tiles_active_flops(
+                                 bidir_cfg.n_head, bidir_cfg.head_dim, chunk_tiles);
+        cases_out.push_back(make_attn_case("attn_nonpaged_bidir_gated_hd256_32k",
+                                           "attn_nonpaged_latency", stats, telemetry, std::nullopt,
+                                           compute_mfu_pct(flops, stats.p50, env.roofline)));
+    }
+    warp_check(env.reservoir.trim_free_pool(0U), "trim_free_pool(nonpaged 32k)");
+
+    // 3. Analytical 2-span isolated_questions + fused o * sigmoid(gate) (2k+64x32 and 8k+255x32).
+    {
+        constexpr int kIso2kCtx = 2048;
+        constexpr int kIso2kQ = 64;
+        constexpr int kIso8kCtx = 8192;
+        constexpr int kIso8kQ = 255;
+        constexpr int kIsoQLen = 32;
+        constexpr int kIso2kTotal = kIso2kCtx + (kIso2kQ * kIsoQLen);
+        constexpr int kIso8kTotal = kIso8kCtx + (kIso8kQ * kIsoQLen);
+
+        const size_t qproj_elems =
+            static_cast<size_t>(kIso8kTotal) * kNonPagedHeads * 2U * kNonPagedHd;
+        const size_t qo_elems = static_cast<size_t>(kIso8kTotal) * kNonPagedHeads * kNonPagedHd;
+        const size_t kv_elems = static_cast<size_t>(kIso8kTotal) * kNonPagedKvHeads * kNonPagedHd;
+
+        const ScopedDeviceMem q_proj(qproj_elems * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem q_buf(qo_elems * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem k_buf(kv_elems * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem v_buf(kv_elems * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem out_buf(qo_elems * sizeof(__nv_bfloat16));
+        fill_bf16_device(q_proj.as<__nv_bfloat16>(), qproj_elems, -0.5F, 1.0F, 721U, env.stream);
+        fill_bf16_device(q_buf.as<__nv_bfloat16>(), qo_elems, -0.5F, 1.0F, 722U, env.stream);
+        fill_bf16_device(k_buf.as<__nv_bfloat16>(), kv_elems, -0.5F, 1.0F, 723U, env.stream);
+        fill_bf16_device(v_buf.as<__nv_bfloat16>(), kv_elems, -0.5F, 1.0F, 724U, env.stream);
+        cuda_check(cudaMemsetAsync(out_buf.data(), 0, out_buf.bytes(), env.stream),
+                   "cudaMemsetAsync(nonpaged iso out)");
+
+        std::vector<int32_t> segs_2k(static_cast<size_t>(kIso2kQ) + 1U, kIsoQLen);
+        segs_2k[0] = kIso2kCtx;
+        const std::array<int32_t, 2> uoffs_2k{0, static_cast<int32_t>(segs_2k.size())};
+        std::vector<attn::AttnNonPagedQTileDesc> tiles_2k;
+        warp_check(
+            attn::build_isolated_questions_q_tiles(uoffs_2k, segs_2k, kIso2kTotal, {}, tiles_2k),
+            "build_isolated_questions_q_tiles(2k_q64)");
+        const ScopedDeviceMem d_tiles_2k(tiles_2k.size() * sizeof(attn::AttnNonPagedQTileDesc));
+        cuda_check(cudaMemcpyAsync(d_tiles_2k.data(), tiles_2k.data(), d_tiles_2k.bytes(),
+                                   cudaMemcpyHostToDevice, env.stream),
+                   "cudaMemcpyAsync(tiles_2k)");
+
+        std::vector<int32_t> segs_8k(static_cast<size_t>(kIso8kQ) + 1U, kIsoQLen);
+        segs_8k[0] = kIso8kCtx;
+        const std::array<int32_t, 2> uoffs_8k{0, static_cast<int32_t>(segs_8k.size())};
+        std::vector<attn::AttnNonPagedQTileDesc> tiles_8k;
+        warp_check(
+            attn::build_isolated_questions_q_tiles(uoffs_8k, segs_8k, kIso8kTotal, {}, tiles_8k),
+            "build_isolated_questions_q_tiles(8k_q255)");
+        const ScopedDeviceMem d_tiles_8k(tiles_8k.size() * sizeof(attn::AttnNonPagedQTileDesc));
+        cuda_check(cudaMemcpyAsync(d_tiles_8k.data(), tiles_8k.data(), d_tiles_8k.bytes(),
+                                   cudaMemcpyHostToDevice, env.stream),
+                   "cudaMemcpyAsync(tiles_8k)");
+        cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(nonpaged iso init)");
+
+        run_nonpaged_case("attn_nonpaged_isolated_gated_hd256_2k_q64",
+                          attn::AttnNonPagedParams{
+                              .q = q_buf.as<const __nv_bfloat16>(),
+                              .k = k_buf.as<const __nv_bfloat16>(),
+                              .v = v_buf.as<const __nv_bfloat16>(),
+                              .out = out_buf.as<__nv_bfloat16>(),
+                              .gate = q_proj.as<const __nv_bfloat16>() + kNonPagedHd,
+                              .gate_head_stride = 2 * kNonPagedHd,
+                              .total_q = kIso2kTotal,
+                              .total_k = kIso2kTotal,
+                              .d_tiles = d_tiles_2k.as<const attn::AttnNonPagedQTileDesc>(),
+                              .num_q_tiles = static_cast<int>(tiles_2k.size()),
+                              .cfg = iso_cfg,
+                          },
+                          tiles_2k);
+
+        run_nonpaged_case("attn_nonpaged_isolated_gated_hd256_8k_q255",
+                          attn::AttnNonPagedParams{
+                              .q = q_buf.as<const __nv_bfloat16>(),
+                              .k = k_buf.as<const __nv_bfloat16>(),
+                              .v = v_buf.as<const __nv_bfloat16>(),
+                              .out = out_buf.as<__nv_bfloat16>(),
+                              .gate = q_proj.as<const __nv_bfloat16>() + kNonPagedHd,
+                              .gate_head_stride = 2 * kNonPagedHd,
+                              .total_q = kIso8kTotal,
+                              .total_k = kIso8kTotal,
+                              .d_tiles = d_tiles_8k.as<const attn::AttnNonPagedQTileDesc>(),
+                              .num_q_tiles = static_cast<int>(tiles_8k.size()),
+                              .cfg = iso_cfg,
+                          },
+                          tiles_8k);
+    }
+
+    // 4. Gate E fused attn_qkv_prep_gated_bf16 (T=4096, L2Flush).
+    {
+        const DeviceRopeTable partial_rope(kNonPagedRotaryDim, kNonPagedRotaryPairs,
+                                           kNonPagedRopeTheta, kCtx4K);
+        const size_t qproj_elems = static_cast<size_t>(kCtx4K) * kNonPagedHeads * 2U * kNonPagedHd;
+        const size_t q_elems = static_cast<size_t>(kCtx4K) * kNonPagedHeads * kNonPagedHd;
+        const size_t k_elems = static_cast<size_t>(kCtx4K) * kNonPagedKvHeads * kNonPagedHd;
+
+        const ScopedDeviceMem q_proj(qproj_elems * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem q_out(q_elems * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem k_in(k_elems * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem k_out(k_elems * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem q_norm_w(static_cast<size_t>(kNonPagedHd) * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem k_norm_w(static_cast<size_t>(kNonPagedHd) * sizeof(__nv_bfloat16));
+        const ScopedDeviceMem d_pos(static_cast<size_t>(kCtx4K) * sizeof(int32_t));
+
+        fill_bf16_device(q_proj.as<__nv_bfloat16>(), qproj_elems, -0.5F, 1.0F, 731U, env.stream);
+        fill_bf16_device(k_in.as<__nv_bfloat16>(), k_elems, -0.5F, 1.0F, 732U, env.stream);
+        fill_bf16_device(q_norm_w.as<__nv_bfloat16>(), kNonPagedHd, 0.75F, 0.5F, 733U, env.stream);
+        fill_bf16_device(k_norm_w.as<__nv_bfloat16>(), kNonPagedHd, 0.75F, 0.5F, 734U, env.stream);
+        cuda_check(cudaMemsetAsync(q_out.data(), 0, q_out.bytes(), env.stream),
+                   "cudaMemsetAsync(nonpaged prep q_out)");
+        cuda_check(cudaMemsetAsync(k_out.data(), 0, k_out.bytes(), env.stream),
+                   "cudaMemsetAsync(nonpaged prep k_out)");
+
+        std::vector<int32_t> h_pos(static_cast<size_t>(kCtx4K));
+        for (int i = 0; i < kCtx4K; ++i) {
+            h_pos[static_cast<size_t>(i)] = i;
+        }
+        cuda_check(cudaMemcpyAsync(d_pos.data(), h_pos.data(), d_pos.bytes(),
+                                   cudaMemcpyHostToDevice, env.stream),
+                   "cudaMemcpyAsync(nonpaged prep pos)");
+        cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(nonpaged prep init)");
+
+        const attn::AttnNonPagedQkvPrepParams prep_params{
+            .q_proj = q_proj.as<const __nv_bfloat16>(),
+            .q_out = q_out.as<__nv_bfloat16>(),
+            .q_norm_w = q_norm_w.as<const __nv_bfloat16>(),
+            .d_q_positions = d_pos.as<const int32_t>(),
+            .q_rows = kCtx4K,
+            .q_in_head_stride = 0,
+            .k_in = k_in.as<const __nv_bfloat16>(),
+            .k_out = k_out.as<__nv_bfloat16>(),
+            .k_norm_w = k_norm_w.as<const __nv_bfloat16>(),
+            .d_k_positions = d_pos.as<const int32_t>(),
+            .k_rows = kCtx4K,
+            .n_head = kNonPagedHeads,
+            .n_kv = kNonPagedKvHeads,
+            .head_dim = kNonPagedHd,
+            .eps = kRmsNormEps,
+            .weight_offset = 1.0F,
+            .rope_tab = partial_rope.view(),
+        };
+
+        CaseTelemetry telemetry;
+        const BenchStats stats = measure_launch(
+            env, true,
+            [&]() {
+                const PdlScope pdl_scope;
+                warp_check(attn::attn_qkv_prep_gated_bf16(prep_params, env.stream),
+                           "attn_qkv_prep_gated_bf16");
+            },
+            telemetry);
+
+        const uint64_t active_bytes = ((2ULL * static_cast<uint64_t>(kCtx4K) *
+                                        static_cast<uint64_t>(kNonPagedHeads + kNonPagedKvHeads) *
+                                        static_cast<uint64_t>(kNonPagedHd)) +
+                                       (2ULL * static_cast<uint64_t>(kNonPagedHd))) *
+                                      sizeof(__nv_bfloat16);
+        cases_out.push_back(make_attn_case(
+            "attn_nonpaged_qkv_prep_gated_hd256_4k", "attn_nonpaged_prep_latency", stats, telemetry,
+            compute_mbu_pct(active_bytes, stats.p50, env.roofline), std::nullopt));
+    }
+}
+
 } // namespace
 
 BenchResult run_attn_bench(const AttnBenchOptions& options) {
@@ -1014,41 +1387,44 @@ BenchResult run_attn_bench(const AttnBenchOptions& options) {
 
     StreamQuiescer quiescer(ops);
     const ScopedStreamRegistration stream_reg(quiescer, stream.vmm_handle());
-    ScratchArena scratch =
-        unwrap_vmm(ScratchArena::create(*reservoir, quiescer,
-                                        ScratchArenaConfig{
-                                            .slab_bytes = kAttnBenchScratchSlabBytes,
-                                            .encoder_region_bytes = kAttnBenchEncoderRegionBytes,
-                                        }),
-                   "ScratchArena::create");
-
     const ProberRoofline roofline = result.prober_roofline.value_or(ProberRoofline{});
-    const AttnBenchEnv env{
-        .ctx = ctx,
-        .roofline = roofline,
-        .reservoir = *reservoir,
-        .quiescer = quiescer,
-        .scratch = scratch,
-        .l2_flush = l2_flush,
-        .stream = stream.get(),
-        .vmm_stream = stream.vmm_handle(),
-        .start_event = start_event.event,
-        .stop_event = stop_event.event,
-        .sm_count = static_cast<int>(ctx.probe_res.sm_count),
-        .warmup = options.warmup,
-        .iters = options.iters,
-    };
+    {
+        ScratchArena scratch = unwrap_vmm(
+            ScratchArena::create(*reservoir, quiescer,
+                                 ScratchArenaConfig{
+                                     .slab_bytes = kAttnBenchScratchSlabBytes,
+                                     .encoder_region_bytes = kAttnBenchEncoderRegionBytes,
+                                 }),
+            "ScratchArena::create");
 
-    const DeviceRopeTable global_rope(512, kGlobalRotaryPairs, kGlobalRopeTheta,
-                                      kGlobalRopeMaxPositions);
-    const ScopedDeviceMem global_k_norm_w(512U * sizeof(__nv_bfloat16));
-    fill_bf16_device(global_k_norm_w.as<__nv_bfloat16>(), 512U, 0.75F, 0.5F, 601U, env.stream);
-    cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(global_k_norm_w)");
+        const AttnBenchEnv env{
+            .ctx = ctx,
+            .roofline = roofline,
+            .reservoir = *reservoir,
+            .quiescer = quiescer,
+            .scratch = scratch,
+            .l2_flush = l2_flush,
+            .stream = stream.get(),
+            .vmm_stream = stream.vmm_handle(),
+            .start_event = start_event.event,
+            .stop_event = stop_event.event,
+            .sm_count = static_cast<int>(ctx.probe_res.sm_count),
+            .warmup = options.warmup,
+            .iters = options.iters,
+        };
 
-    benchmark_swa_hd256(env, result.cases);
-    benchmark_global_12b_hd512(env, global_rope, global_k_norm_w, result.cases);
-    benchmark_global_26b_hd512(env, global_rope, global_k_norm_w, result.cases);
-    benchmark_gate_b_prep_append(env, global_rope, result.cases);
+        const DeviceRopeTable global_rope(512, kGlobalRotaryPairs, kGlobalRopeTheta,
+                                          kGlobalRopeMaxPositions);
+        const ScopedDeviceMem global_k_norm_w(512U * sizeof(__nv_bfloat16));
+        fill_bf16_device(global_k_norm_w.as<__nv_bfloat16>(), 512U, 0.75F, 0.5F, 601U, env.stream);
+        cuda_check(cudaStreamSynchronize(env.stream), "cudaStreamSynchronize(global_k_norm_w)");
+
+        benchmark_swa_hd256(env, result.cases);
+        benchmark_global_12b_hd512(env, global_rope, global_k_norm_w, result.cases);
+        benchmark_global_26b_hd512(env, global_rope, global_k_norm_w, result.cases);
+        benchmark_gate_b_prep_append(env, global_rope, result.cases);
+        benchmark_nonpaged_hd256(env, result.cases);
+    }
 
     finalize_result_telemetry(result);
     return result;

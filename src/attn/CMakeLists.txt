@@ -14,6 +14,7 @@ add_library(warp_attn STATIC
   kv_cache_append.cu
   attn_dispatch.cu
   fa2_prefill.cu
+  fa2_nonpaged.cu
   fa2_decode.cu
   split_d_hd512_prefill.cu
   split_d_hd512_decode.cu

@@ -5,6 +5,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
+#include <type_traits>
+#include <vector>
 
 namespace warp::attn {
 
@@ -16,11 +19,17 @@ inline constexpr int kAttnSplitDBc = 16;
 inline constexpr size_t kAttnSplitDMaxSmemBytes = 87808U; // 85.75 KiB (< 99.00 KiB = 101,376 B)
 inline constexpr int kAttnMinKvPerSplit = 256;
 inline constexpr int kAttnMaxSplitsCap = 128;
+inline constexpr int kAttnNonPagedHd256Br = 64;
 
 enum class KvStorageLayout : uint8_t {
     UnifiedKV = 0U,
     SplitKV = 1U,
     VOnly = 2U,
+};
+
+enum class AttnNonPagedMask : uint8_t {
+    BidirectionalVarlen = 0U,
+    IsolatedQuestions = 1U,
 };
 
 // Empirical A/B Gate A defaults (RTX 5060 Ti sm_120):
@@ -43,6 +52,34 @@ struct AttnLayerConfig {
     int ring_capacity_tokens = 0;
     int max_chunk_tokens = 1;
 };
+
+struct AttnNonPagedConfig {
+    int n_head = 0;
+    int n_kv = 0;
+    int head_dim = 0;
+    float attn_scale = 1.0F;
+    AttnNonPagedMask mask = AttnNonPagedMask::BidirectionalVarlen;
+};
+
+// Compact 32-byte POD describing one Q-row tile (up to tile_br rows) and up to 2 disjoint
+// contiguous KV spans [span0_k_beg, span0_k_end) U [span1_k_beg, span1_k_end).
+// - BidirectionalVarlen: span0 = [seq_k_beg, seq_k_end), span1 = [0, 0).
+// - IsolatedQuestions:
+//     State rows:    span0 = [unit_k_beg, unit_k_end), span1 = [0, 0).
+//     Question rows: span0 = [unit_k_beg, state_k_end), span1 = [qseg_k_beg, qseg_k_end)
+//                    (merged into span0 when qseg_k_beg == state_k_end).
+struct alignas(16) AttnNonPagedQTileDesc {
+    int32_t q_row_start = 0;
+    int32_t q_row_count = 0;
+    int32_t span0_k_beg = 0;
+    int32_t span0_k_end = 0;
+    int32_t span1_k_beg = 0;
+    int32_t span1_k_end = 0;
+    int32_t pad0 = 0;
+    int32_t pad1 = 0;
+};
+static_assert(sizeof(AttnNonPagedQTileDesc) == 32U);
+static_assert(std::is_trivially_copyable_v<AttnNonPagedQTileDesc>);
 
 struct KvBlockGeometry {
     uint32_t bytes_per_token_kv = 0U;
@@ -72,7 +109,43 @@ struct AttnSplitKvPlan {
 
 [[nodiscard]] bool is_supported_phase06_head_dim(int head_dim) noexcept;
 
+[[nodiscard]] bool is_supported_phase11_nonpaged_head_dim(int head_dim) noexcept;
+
 [[nodiscard]] warp_status_t validate_attn_layer_config(const AttnLayerConfig& cfg) noexcept;
+
+[[nodiscard]] warp_status_t validate_attn_nonpaged_config(const AttnNonPagedConfig& cfg) noexcept;
+
+[[nodiscard]] warp_status_t validate_nonpaged_cu_seqlens(std::span<const int32_t> cu_q,
+                                                         std::span<const int32_t> cu_k, int total_q,
+                                                         int total_k) noexcept;
+
+[[nodiscard]] warp_status_t build_nonpaged_varlen_q_tiles(
+    std::span<const int32_t> cu_q, std::span<const int32_t> cu_k, int total_q, int total_k,
+    std::vector<AttnNonPagedQTileDesc>& tiles_out, int tile_br = kAttnNonPagedHd256Br);
+
+// Builds analytical 2-span Q-tile descriptors for packed isolated-question units.
+// unit_seg_offsets is a CSR offset array of length num_units + 1 indexing seg_lengths; for each
+// unit, the first segment is the shared state and remaining segments are isolated questions.
+// When q_row_offsets is empty, emits full-Q tiles covering [0, total_k); otherwise maps each
+// query row i to global token index q_row_offsets[i] (supporting prune_last and Q-chunking).
+[[nodiscard]] warp_status_t build_isolated_questions_q_tiles(
+    std::span<const int32_t> unit_seg_offsets, std::span<const int32_t> seg_lengths, int total_k,
+    std::span<const int32_t> q_row_offsets, std::vector<AttnNonPagedQTileDesc>& tiles_out,
+    int tile_br = kAttnNonPagedHd256Br);
+
+[[nodiscard]] double
+attn_nonpaged_tiles_active_flops(int n_head, int head_dim,
+                                 std::span<const AttnNonPagedQTileDesc> tiles) noexcept;
+
+[[nodiscard]] double attn_nonpaged_varlen_active_flops(int n_head, int head_dim,
+                                                       std::span<const int32_t> cu_q,
+                                                       std::span<const int32_t> cu_k, int total_q,
+                                                       int total_k) noexcept;
+
+[[nodiscard]] double
+attn_isolated_active_flops(int n_head, int head_dim, std::span<const int32_t> unit_seg_offsets,
+                           std::span<const int32_t> seg_lengths, int total_k,
+                           std::span<const int32_t> q_row_offsets = {}) noexcept;
 
 [[nodiscard]] warp_status_t compute_kv_block_geometry(const AttnLayerConfig& cfg,
                                                       KvBlockGeometry& out) noexcept;

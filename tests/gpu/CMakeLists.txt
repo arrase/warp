@@ -150,6 +150,33 @@ warp_add_gpu_test(
 )
 
 warp_add_gpu_test(
+  NAME test_attn_nonpaged_gpu
+  SOURCES test_attn_nonpaged_gpu.cu
+  LIBS warp_attn warp_vmm warp_golden
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warp_add_gpu_test(
+  NAME test_gdn_prefill_gpu
+  SOURCES test_gdn_prefill_gpu.cu
+  LIBS warp_gdn warp_vmm warp_golden
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warp_add_gpu_test(
+  NAME test_gdn_decode_replay_gpu
+  SOURCES test_gdn_decode_replay_gpu.cu
+  LIBS warp_gdn warp_vmm warp_prober warp_golden
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warp_add_gpu_test(
+  NAME test_gdn_negative_gpu
+  SOURCES test_gdn_negative_gpu.cu
+  LIBS warp_gdn warp_vmm
+)
+
+warp_add_gpu_test(
   NAME test_sampling_gpu
   SOURCES test_sampling_gpu.cu
   LIBS warp_sampling_gpu warp_kernels_dense_int4

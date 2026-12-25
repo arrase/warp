@@ -1,5 +1,7 @@
 #include "warp/host_memory.hpp"
 
+#include "warp/noexcept_mutex_lock.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -15,7 +17,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <pthread.h>
 #include <span>
 #include <string>
 #include <string_view>
@@ -67,26 +68,6 @@ static_assert(sizeof(size_t) == sizeof(uint64_t), "Warp targets Linux x86-64 exc
     pos = nl + 1U;
     return line;
 }
-
-// Non-throwing scoped lock over std::mutex's POSIX handle so noexcept methods satisfy
-// clang-tidy bugprone-exception-escape without invoking std::mutex::lock()'s throw path.
-class NoexceptMutexLock {
-  public:
-    explicit NoexceptMutexLock(std::mutex& mu) noexcept : handle_(mu.native_handle()) {
-        if (::pthread_mutex_lock(handle_) != 0) {
-            std::abort();
-        }
-    }
-    ~NoexceptMutexLock() noexcept { (void)::pthread_mutex_unlock(handle_); }
-
-    NoexceptMutexLock(const NoexceptMutexLock&) = delete;
-    NoexceptMutexLock& operator=(const NoexceptMutexLock&) = delete;
-    NoexceptMutexLock(NoexceptMutexLock&&) = delete;
-    NoexceptMutexLock& operator=(NoexceptMutexLock&&) = delete;
-
-  private:
-    std::mutex::native_handle_type handle_;
-};
 
 class ScopedFd {
   public:

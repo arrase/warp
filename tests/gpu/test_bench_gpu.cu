@@ -1030,5 +1030,82 @@ TEST(BenchGpuTest, GemmSm120aBenchRejectsInvalidOptions) {
         std::invalid_argument);
 }
 
+TEST(BenchGpuTest, GdnBenchEmitsAllCasesAndValidatesRoofline) {
+    const BenchResult result =
+        run_gdn_bench(GdnBenchOptions{.device_index = 0, .warmup = 1, .iters = 30});
+
+    EXPECT_EQ(result.schema_version, 1U);
+    EXPECT_FALSE(result.git_sha.empty());
+    EXPECT_FALSE(result.cuda_version.empty());
+    EXPECT_FALSE(result.driver_version.empty());
+    EXPECT_FALSE(result.gpu_name.empty());
+    EXPECT_FALSE(result.gpu_slug.empty());
+    EXPECT_GT(result.sm_count, 0);
+    EXPECT_GT(result.vram_usable_mib, 0.0);
+    EXPECT_FALSE(result.model_id.has_value());
+    EXPECT_FALSE(result.model_sha256.has_value());
+    assert_valid_prober_roofline(result.prober_roofline);
+    EXPECT_EQ(result.throttled, is_throttled(result.clocks_event_reasons));
+
+    const std::array<std::pair<std::string_view, std::string_view>, 13> expected{{
+        {"gdn_silu_prefill_512", "ms"},
+        {"gdn_silu_prefill_4k", "ms"},
+        {"gdn_silu_prefill_32k", "ms"},
+        {"gdn_silu_prefill_isolated_2k_q32", "ms"},
+        {"gdn_sigmoid_prefill_4k", "ms"},
+        {"gdn_silu_decode_b1", "us"},
+        {"gdn_sigmoid_decode_b1", "us"},
+        {"gdn_silu_decode_b4", "us"},
+        {"gdn_verify_nt8_b1", "us"},
+        {"gdn_commit_replay_k8_b1", "us"},
+        {"gdn_commit_replay_k8_b4", "us"},
+        {"gdn_snapshot_d2h_30l", "us"},
+        {"gdn_snapshot_h2d_30l", "us"},
+    }};
+    ASSERT_EQ(result.cases.size(), expected.size());
+    for (size_t i = 0U; i < expected.size(); ++i) {
+        const BenchCase& c = result.cases[i];
+        EXPECT_EQ(c.id, expected[i].first);
+        EXPECT_EQ(c.level, "L1");
+        EXPECT_EQ(c.suite, "gdn");
+        EXPECT_EQ(c.unit, expected[i].second);
+        EXPECT_EQ(c.direction, "lower_is_better");
+        EXPECT_GT(c.stats.min, 0.0) << "case: " << c.id;
+        EXPECT_LE(c.stats.min, c.stats.p50) << "case: " << c.id;
+        EXPECT_LE(c.stats.p50, c.stats.p95) << "case: " << c.id;
+        EXPECT_LE(c.stats.p95, c.stats.p99) << "case: " << c.id;
+        EXPECT_GE(c.stats.iqr, 0.0) << "case: " << c.id;
+        EXPECT_GT(c.vram_peak_mib, 0.0) << "case: " << c.id;
+        EXPECT_GT(c.rss_peak_mib, 0.0) << "case: " << c.id;
+        ASSERT_TRUE(c.telemetry.has_value()) << "case: " << c.id;
+
+        if (i < 5U) {
+            ASSERT_TRUE(c.mfu_pct.has_value()) << "case: " << c.id;
+            EXPECT_GT(*c.mfu_pct, 0.0) << "case: " << c.id;
+        } else if (i < 11U) {
+            ASSERT_TRUE(c.mbu_pct.has_value()) << "case: " << c.id;
+            EXPECT_GT(*c.mbu_pct, 0.0) << "case: " << c.id;
+        } else {
+            EXPECT_GT(c.pinned_ram_peak_mib, 60.0) << "case: " << c.id;
+        }
+    }
+
+    const auto j = nlohmann::json::parse(to_json(result));
+    EXPECT_EQ(j.at("schema_version").get<uint32_t>(), 1U);
+    assert_valid_prober_roofline_json(j.at("prober_roofline"));
+    EXPECT_TRUE(j.at("model_id").is_null());
+    EXPECT_TRUE(j.at("model_sha256").is_null());
+    EXPECT_EQ(j.at("cases").size(), expected.size());
+}
+
+TEST(BenchGpuTest, GdnBenchRejectsInvalidOptions) {
+    EXPECT_THROW((void)run_gdn_bench(GdnBenchOptions{.device_index = -1, .warmup = 1, .iters = 30}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)run_gdn_bench(GdnBenchOptions{.device_index = 0, .warmup = 0, .iters = 30}),
+                 std::invalid_argument);
+    EXPECT_THROW((void)run_gdn_bench(GdnBenchOptions{.device_index = 0, .warmup = 1, .iters = 29}),
+                 std::invalid_argument);
+}
+
 } // namespace
 } // namespace warp
