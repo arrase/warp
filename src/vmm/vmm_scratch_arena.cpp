@@ -85,40 +85,6 @@ VmmOutcome<ScratchSlice> ScratchSlice::subslice(uint64_t rel_offset,
 
 // ---- ScratchArena ----
 
-ScratchArena::State::State(State&& other) noexcept
-    : slab_pages(std::exchange(other.slab_pages, 0U)),
-      encoder_start_page(std::exchange(other.encoder_start_page, 0U)),
-      encoder_pages(std::exchange(other.encoder_pages, 0U)),
-      encoder_mapped_pages(std::exchange(other.encoder_mapped_pages, 0U)),
-      persistent_bytes(std::exchange(other.persistent_bytes, 0ULL)),
-      persistent_used_bytes(std::exchange(other.persistent_used_bytes, 0ULL)),
-      cursor(std::exchange(other.cursor, 0ULL)),
-      peak_used_bytes(std::exchange(other.peak_used_bytes, 0ULL)),
-      next_mark_token(std::exchange(other.next_mark_token, 1ULL)),
-      slab_fault_status(std::exchange(other.slab_fault_status, WARP_OK)),
-      active_marks(std::move(other.active_marks)),
-      persistent_free(std::move(other.persistent_free)),
-      persistent_allocs(std::move(other.persistent_allocs)) {}
-
-ScratchArena::State& ScratchArena::State::operator=(State&& other) noexcept {
-    if (this != &other) {
-        slab_pages = std::exchange(other.slab_pages, 0U);
-        encoder_start_page = std::exchange(other.encoder_start_page, 0U);
-        encoder_pages = std::exchange(other.encoder_pages, 0U);
-        encoder_mapped_pages = std::exchange(other.encoder_mapped_pages, 0U);
-        persistent_bytes = std::exchange(other.persistent_bytes, 0ULL);
-        persistent_used_bytes = std::exchange(other.persistent_used_bytes, 0ULL);
-        cursor = std::exchange(other.cursor, 0ULL);
-        peak_used_bytes = std::exchange(other.peak_used_bytes, 0ULL);
-        next_mark_token = std::exchange(other.next_mark_token, 1ULL);
-        slab_fault_status = std::exchange(other.slab_fault_status, WARP_OK);
-        active_marks = std::move(other.active_marks);
-        persistent_free = std::move(other.persistent_free);
-        persistent_allocs = std::move(other.persistent_allocs);
-    }
-    return *this;
-}
-
 VmmOutcome<ScratchArena> ScratchArena::create(PhysicalPageReservoir& reservoir,
                                               StreamQuiescer& quiescer,
                                               const ScratchArenaConfig& config) {

@@ -651,17 +651,6 @@ find_snapshot_locked(std::vector<detail::ModelSnapshot>& snapshots,
     return nullptr;
 }
 
-[[nodiscard]] const detail::ModelSnapshot*
-find_snapshot_locked(const std::vector<detail::ModelSnapshot>& snapshots,
-                     std::string_view model_id) noexcept {
-    for (const detail::ModelSnapshot& snap : snapshots) {
-        if (snap.model_id == model_id) {
-            return &snap;
-        }
-    }
-    return nullptr;
-}
-
 [[nodiscard]] uint32_t in_flight_for_model_locked(const detail::StringU32Map& in_flight_by_model,
                                                   std::string_view model_id) {
     const auto it = in_flight_by_model.find(model_id);

@@ -429,7 +429,7 @@ template <typename MunmapFn = DefaultMunmap> class MmapGuard {
   private:
     std::byte* ptr_ = nullptr;
     size_t size_ = 0U;
-    MunmapFn munmap_fn_;
+    [[no_unique_address]] MunmapFn munmap_fn_;
 };
 
 } // namespace

@@ -348,15 +348,8 @@ class ScratchArena {
         uint64_t size = 0ULL;
     };
 
-    // Move-resettable bookkeeping state so ScratchArena follows the Rule of Zero.
+    // Pure bookkeeping data so both State and ScratchArena follow the Rule of Zero.
     struct State {
-        State() noexcept = default;
-        ~State() noexcept = default;
-        State(const State&) = delete;
-        State& operator=(const State&) = delete;
-        State(State&& other) noexcept;
-        State& operator=(State&& other) noexcept;
-
         size_t slab_pages = 0U;
         size_t encoder_start_page = 0U;
         size_t encoder_pages = 0U;
