@@ -44,6 +44,42 @@ GateKind = Literal["silu", "sigmoid"]
 
 
 @dataclass(frozen=True, slots=True)
+class GdnLayerConfig:
+    """Architecture and numerical configuration for a single GDN layer reference."""
+
+    n_k_heads: int = GDN_N_K_HEADS
+    n_v_heads: int = GDN_N_V_HEADS
+    head_k_dim: int = GDN_HEAD_DIM
+    head_v_dim: int = GDN_HEAD_DIM
+    gate_kind: GateKind = "silu"
+    eps: float = DEFAULT_EPS
+
+
+@dataclass(frozen=True, slots=True)
+class GdnLayerWeights:
+    """Layer weights for a single GDN layer reference."""
+
+    conv_w: np.ndarray
+    a_log: np.ndarray
+    dt_bias: np.ndarray
+    norm_w: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class NonPagedFa2Config:
+    """Numerical and RoPE configuration for non-paged gated FA2 reference."""
+
+    attn_scale: float = ATTN_SCALE
+    rope_theta: float = ATTN_ROPE_THETA
+    rotary_dim: int = ATTN_ROTARY_DIM
+    eps: float = DEFAULT_EPS
+
+
+DEFAULT_GDN_LAYER_CONFIG = GdnLayerConfig()
+DEFAULT_NONPAGED_FA2_CONFIG = NonPagedFa2Config()
+
+
+@dataclass(frozen=True, slots=True)
 class GdnLayerRefResult:
     """Intermediate and final reference tensors from a single GDN layer."""
 
@@ -129,6 +165,20 @@ def _validate_unit_segments(unit_segments: Sequence[Sequence[int]]) -> tuple[tup
     return tuple(validated)
 
 
+def _fill_block_internal_prev(prev: np.ndarray, start: int, length: int) -> None:
+    for shift in range(1, GDN_CONV_KERNEL):
+        if length > shift:
+            prev[shift - 1, start + shift : start + length] = np.arange(start, start + length - shift, dtype=np.int32)
+
+
+def _fill_question_tail_prev(prev: np.ndarray, state_start: int, state_len: int, block_start: int, q_len: int) -> None:
+    for shift in range(1, GDN_CONV_KERNEL):
+        for offset in range(min(q_len, shift)):
+            back = state_len + offset - shift
+            if back >= 0:
+                prev[shift - 1, block_start + offset] = state_start + back
+
+
 def build_isolated_prev_idx(unit_segments: Sequence[Sequence[int]]) -> np.ndarray:
     """Build [3, T] int32 conv4 predecessor indices for isolated-question units (-1 = zero)."""
     units = _validate_unit_segments(unit_segments)
@@ -137,22 +187,11 @@ def build_isolated_prev_idx(unit_segments: Sequence[Sequence[int]]) -> np.ndarra
     cursor = 0
     for unit in units:
         state_len = unit[0]
-        for shift in range(1, GDN_CONV_KERNEL):
-            if state_len > shift:
-                prev[shift - 1, cursor + shift : cursor + state_len] = np.arange(
-                    cursor, cursor + state_len - shift, dtype=np.int32
-                )
+        _fill_block_internal_prev(prev, cursor, state_len)
         block_start = cursor + state_len
         for q_len in unit[1:]:
-            for shift in range(1, GDN_CONV_KERNEL):
-                if q_len > shift:
-                    prev[shift - 1, block_start + shift : block_start + q_len] = np.arange(
-                        block_start, block_start + q_len - shift, dtype=np.int32
-                    )
-                for offset in range(min(q_len, shift)):
-                    back = state_len + offset - shift
-                    if back >= 0:
-                        prev[shift - 1, block_start + offset] = cursor + back
+            _fill_block_internal_prev(prev, block_start, q_len)
+            _fill_question_tail_prev(prev, cursor, state_len, block_start, q_len)
             block_start += q_len
         cursor += sum(unit)
     return prev
@@ -283,7 +322,7 @@ def _l2_norm_f64(x: np.ndarray, eps: float) -> np.ndarray:
     return np.asarray(x * inv_norm, dtype=np.float64)
 
 
-def gdn_recurrence_ref(  # noqa: PLR0913
+def _validate_recurrence_inputs(  # noqa: PLR0913
     q: np.ndarray,
     k: np.ndarray,
     v: np.ndarray,
@@ -292,11 +331,8 @@ def gdn_recurrence_ref(  # noqa: PLR0913
     *,
     n_k_heads: int,
     n_v_heads: int,
-    cu_seqlens: np.ndarray | Sequence[int] | None = None,
-    initial_state: np.ndarray | None = None,
-    eps: float = DEFAULT_EPS,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute exact FP64 step-by-step GDN recurrence with canonical HF k_head = v_head // (HV // HK)."""
+    eps: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     if n_k_heads <= 0 or n_v_heads <= 0 or (n_v_heads % n_k_heads) != 0:
         raise GoldenError(f"invalid GDN head counts n_k_heads={n_k_heads}, n_v_heads={n_v_heads}")
     if not math.isfinite(eps) or eps <= 0.0:
@@ -312,14 +348,36 @@ def gdn_recurrence_ref(  # noqa: PLR0913
         raise GoldenError(
             f"q, k, v must be 3D tensors with q.shape == k.shape, got {q_f64.shape}, {k_f64.shape}, {v_f64.shape}"
         )
-    total_tokens, q_heads, head_k_dim = q_f64.shape
-    v_tokens, v_heads, head_v_dim = v_f64.shape
+    total_tokens, q_heads, _ = q_f64.shape
+    v_tokens, v_heads, _ = v_f64.shape
     if total_tokens == 0 or total_tokens != v_tokens or q_heads != n_k_heads or v_heads != n_v_heads:
         raise GoldenError(
             f"shape mismatch: q={q_f64.shape}, v={v_f64.shape} for n_k_heads={n_k_heads}, n_v_heads={n_v_heads}"
         )
     if g_f64.shape != (total_tokens, n_v_heads) or beta_f64.shape != (total_tokens, n_v_heads):
         raise GoldenError(f"g {g_f64.shape} and beta {beta_f64.shape} must match ({total_tokens}, {n_v_heads})")
+    return q_f64, k_f64, v_f64, g_f64, beta_f64
+
+
+def gdn_recurrence_ref(  # noqa: PLR0913
+    q: np.ndarray,
+    k: np.ndarray,
+    v: np.ndarray,
+    g: np.ndarray,
+    beta: np.ndarray,
+    *,
+    n_k_heads: int,
+    n_v_heads: int,
+    cu_seqlens: np.ndarray | Sequence[int] | None = None,
+    initial_state: np.ndarray | None = None,
+    eps: float = DEFAULT_EPS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact FP64 step-by-step GDN recurrence with canonical HF k_head = v_head // (HV // HK)."""
+    q_f64, k_f64, v_f64, g_f64, beta_f64 = _validate_recurrence_inputs(
+        q, k, v, g, beta, n_k_heads=n_k_heads, n_v_heads=n_v_heads, eps=eps
+    )
+    total_tokens, _, head_k_dim = q_f64.shape
+    head_v_dim = int(v_f64.shape[2])
 
     cu = _validate_cu_seqlens(cu_seqlens, total_tokens)
     num_seqs = int(cu.size) - 1
@@ -437,29 +495,25 @@ def _run_isolated_gdn_recurrence(  # noqa: PLR0913
     return core_out, state_final
 
 
-def gdn_layer_ref(  # noqa: PLR0913, PLR0917
+def gdn_layer_ref(  # noqa: PLR0913
     qkv: np.ndarray,
     z: np.ndarray,
     a: np.ndarray,
     b: np.ndarray,
-    conv_w: np.ndarray,
-    a_log: np.ndarray,
-    dt_bias: np.ndarray,
-    norm_w: np.ndarray,
+    weights: GdnLayerWeights,
     *,
-    n_k_heads: int = GDN_N_K_HEADS,
-    n_v_heads: int = GDN_N_V_HEADS,
-    head_k_dim: int = GDN_HEAD_DIM,
-    head_v_dim: int = GDN_HEAD_DIM,
-    gate_kind: GateKind = "silu",
+    config: GdnLayerConfig = DEFAULT_GDN_LAYER_CONFIG,
     cu_seqlens: np.ndarray | Sequence[int] | None = None,
     prev_idx: np.ndarray | None = None,
     initial_state: np.ndarray | None = None,
     initial_conv: np.ndarray | None = None,
     isolated_segments: Sequence[Sequence[int]] | None = None,
-    eps: float = DEFAULT_EPS,
 ) -> GdnLayerRefResult:
     """Run full clean-room FP64 GDN layer (conv4+SiLU, gates, recurrence, RMSNormGated)."""
+    n_k_heads = config.n_k_heads
+    n_v_heads = config.n_v_heads
+    head_k_dim = config.head_k_dim
+    head_v_dim = config.head_v_dim
     key_dim = n_k_heads * head_k_dim
     value_dim = n_v_heads * head_v_dim
     conv_dim = 2 * key_dim + value_dim
@@ -475,7 +529,7 @@ def gdn_layer_ref(  # noqa: PLR0913, PLR0917
     if z_f64.shape != (total_tokens, n_v_heads, head_v_dim):
         raise GoldenError(f"z shape {z_f64.shape} must match ({total_tokens}, {n_v_heads}, {head_v_dim})")
 
-    g_f64, beta_f64 = gdn_gates_ref(a, b, a_log, dt_bias)
+    g_f64, beta_f64 = gdn_gates_ref(a, b, weights.a_log, weights.dt_bias)
 
     if isolated_segments is not None:
         if cu_seqlens is not None or initial_state is not None or initial_conv is not None:
@@ -484,7 +538,7 @@ def gdn_layer_ref(  # noqa: PLR0913, PLR0917
         if sum(sum(u) for u in units) != total_tokens:
             raise GoldenError("isolated_segments total length does not match qkv token count")
         eff_prev = build_isolated_prev_idx(units) if prev_idx is None else prev_idx
-        conv_out_f64, _ = conv4_silu_ref(qkv_f64, conv_w, prev_idx=eff_prev)
+        conv_out_f64, _ = conv4_silu_ref(qkv_f64, weights.conv_w, prev_idx=eff_prev)
         q_part = conv_out_f64[:, :key_dim].reshape(total_tokens, n_k_heads, head_k_dim)
         k_part = conv_out_f64[:, key_dim : 2 * key_dim].reshape(total_tokens, n_k_heads, head_k_dim)
         v_part = conv_out_f64[:, 2 * key_dim :].reshape(total_tokens, n_v_heads, head_v_dim)
@@ -497,7 +551,7 @@ def gdn_layer_ref(  # noqa: PLR0913, PLR0917
             units=units,
             n_k_heads=n_k_heads,
             n_v_heads=n_v_heads,
-            eps=eps,
+            eps=config.eps,
         )
         final_conv_f64 = np.zeros((len(units), conv_dim, GDN_CONV_HISTORY), dtype=np.float64)
         cursor = 0
@@ -508,7 +562,7 @@ def gdn_layer_ref(  # noqa: PLR0913, PLR0917
             cursor += sum(unit)
     else:
         conv_out_f64, final_conv_f64 = conv4_silu_ref(
-            qkv_f64, conv_w, cu_seqlens=cu_seqlens, prev_idx=prev_idx, initial_conv=initial_conv
+            qkv_f64, weights.conv_w, cu_seqlens=cu_seqlens, prev_idx=prev_idx, initial_conv=initial_conv
         )
         q_part = conv_out_f64[:, :key_dim].reshape(total_tokens, n_k_heads, head_k_dim)
         k_part = conv_out_f64[:, key_dim : 2 * key_dim].reshape(total_tokens, n_k_heads, head_k_dim)
@@ -523,10 +577,10 @@ def gdn_layer_ref(  # noqa: PLR0913, PLR0917
             n_v_heads=n_v_heads,
             cu_seqlens=cu_seqlens,
             initial_state=initial_state,
-            eps=eps,
+            eps=config.eps,
         )
 
-    out_f64 = rmsnorm_gated_ref(core_out_f64, z_f64, norm_w, gate_kind=gate_kind, eps=eps)
+    out_f64 = rmsnorm_gated_ref(core_out_f64, z_f64, weights.norm_w, gate_kind=config.gate_kind, eps=config.eps)
     return GdnLayerRefResult(
         conv_out_f64=conv_out_f64,
         g_f64=g_f64,
@@ -647,6 +701,26 @@ def _resolve_q_positions(
     return k_pos, None
 
 
+def _resolve_unit_q_segments(  # noqa: PLR0913
+    k_segs: np.ndarray,
+    *,
+    k_start: int,
+    k_end: int,
+    q_start: int,
+    q_end: int,
+    offsets: np.ndarray | None,
+    unit_id: int,
+) -> np.ndarray:
+    if offsets is None:
+        if (q_end - q_start) != (k_end - k_start):
+            raise GoldenError("q_row_offsets is required when isolated_segments has cu_q != cu_k")
+        return k_segs
+    unit_offsets = offsets[q_start:q_end]
+    if bool((unit_offsets < k_start).any()) or bool((unit_offsets >= k_end).any()):
+        raise GoldenError(f"q_row_offsets for unit {unit_id} outside [{k_start}, {k_end})")
+    return np.asarray(k_segs[unit_offsets - k_start], dtype=np.int32)
+
+
 def _compute_isolated_fa2_f64(  # noqa: PLR0913
     q_prepped: np.ndarray,
     k_prepped: np.ndarray,
@@ -669,19 +743,21 @@ def _compute_isolated_fa2_f64(  # noqa: PLR0913
         k_start, k_end = int(cu_k_arr[unit_id]), int(cu_k_arr[unit_id + 1])
         if q_start == q_end:
             continue
-        k_segs_list: list[np.ndarray] = [np.full(unit[0], STATE_SEGMENT, dtype=np.int32)]
-        for q_idx, q_len in enumerate(unit[1:]):
-            k_segs_list.append(np.full(q_len, q_idx, dtype=np.int32))
-        k_segs = np.concatenate(k_segs_list)
-        if offsets is None:
-            if (q_end - q_start) != (k_end - k_start):
-                raise GoldenError("q_row_offsets is required when isolated_segments has cu_q != cu_k")
-            q_segs = k_segs
-        else:
-            unit_offsets = offsets[q_start:q_end]
-            if bool((unit_offsets < k_start).any()) or bool((unit_offsets >= k_end).any()):
-                raise GoldenError(f"q_row_offsets for unit {unit_id} outside [{k_start}, {k_end})")
-            q_segs = k_segs[unit_offsets - k_start]
+        k_segs = np.concatenate(
+            [
+                np.full(unit[0], STATE_SEGMENT, dtype=np.int32),
+                *(np.full(q_len, q_idx, dtype=np.int32) for q_idx, q_len in enumerate(unit[1:])),
+            ]
+        )
+        q_segs = _resolve_unit_q_segments(
+            k_segs,
+            k_start=k_start,
+            k_end=k_end,
+            q_start=q_start,
+            q_end=q_end,
+            offsets=offsets,
+            unit_id=unit_id,
+        )
         allowed = (
             (k_segs[None, :] == STATE_SEGMENT)
             | (q_segs[:, None] == k_segs[None, :])
@@ -697,25 +773,43 @@ def _compute_isolated_fa2_f64(  # noqa: PLR0913
     return o_pre_gate
 
 
-def nonpaged_gated_fa2_ref(  # noqa: PLR0913, PLR0917
+def _compute_bidir_fa2_f64(  # noqa: PLR0913
+    q_prepped: np.ndarray,
+    k_prepped: np.ndarray,
+    v_f64: np.ndarray,
+    *,
+    cu_q_arr: np.ndarray,
+    cu_k_arr: np.ndarray,
+    attn_scale: float,
+) -> np.ndarray:
+    t_q, n_head, head_dim = q_prepped.shape
+    o_pre_gate = np.empty((t_q, n_head, head_dim), dtype=np.float64)
+    for seq_idx in range(int(cu_k_arr.size) - 1):
+        q_start, q_end = int(cu_q_arr[seq_idx]), int(cu_q_arr[seq_idx + 1])
+        k_start, k_end = int(cu_k_arr[seq_idx]), int(cu_k_arr[seq_idx + 1])
+        if q_start == q_end:
+            continue
+        o_pre_gate[q_start:q_end] = _gqa_attention_block_f64(
+            q_prepped[q_start:q_end],
+            k_prepped[k_start:k_end],
+            v_f64[k_start:k_end],
+            attn_scale=attn_scale,
+            allowed_mask=None,
+        )
+    return o_pre_gate
+
+
+def _validate_nonpaged_fa2_inputs(  # noqa: PLR0913
     q_proj: np.ndarray,
     k: np.ndarray,
     v: np.ndarray,
+    *,
     q_norm_w: np.ndarray,
     k_norm_w: np.ndarray,
-    positions: np.ndarray | Sequence[int],
     cu_q: np.ndarray | Sequence[int],
     cu_k: np.ndarray | Sequence[int],
-    *,
-    isolated_segments: Sequence[Sequence[int]] | None = None,
-    q_positions: np.ndarray | Sequence[int] | None = None,
-    q_row_offsets: np.ndarray | Sequence[int] | None = None,
-    attn_scale: float = ATTN_SCALE,
-    rope_theta: float = ATTN_ROPE_THETA,
-    rotary_dim: int = ATTN_ROTARY_DIM,
-    eps: float = DEFAULT_EPS,
-) -> GatedFa2RefResult:
-    """Compute exact FP64 Qwen3_5Attention prep + non-paged bidirectional/isolated FA2 + o*sigmoid(gate)."""
+    attn_scale: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     if not math.isfinite(attn_scale) or attn_scale <= 0.0:
         raise GoldenError(f"attn_scale must be positive finite, got {attn_scale!r}")
 
@@ -743,6 +837,37 @@ def nonpaged_gated_fa2_ref(  # noqa: PLR0913, PLR0917
     cu_k_arr = _validate_cu_seqlens(cu_k, t_k, name="cu_k")
     if cu_q_arr.size != cu_k_arr.size:
         raise GoldenError(f"cu_q length ({cu_q_arr.size}) must match cu_k length ({cu_k_arr.size})")
+    return q_proj_f64, k_f64, v_f64, q_norm_f64, k_norm_f64, cu_q_arr, cu_k_arr, n_head
+
+
+def nonpaged_gated_fa2_ref(  # noqa: PLR0913, PLR0917
+    q_proj: np.ndarray,
+    k: np.ndarray,
+    v: np.ndarray,
+    q_norm_w: np.ndarray,
+    k_norm_w: np.ndarray,
+    positions: np.ndarray | Sequence[int],
+    cu_q: np.ndarray | Sequence[int],
+    cu_k: np.ndarray | Sequence[int],
+    *,
+    isolated_segments: Sequence[Sequence[int]] | None = None,
+    q_positions: np.ndarray | Sequence[int] | None = None,
+    q_row_offsets: np.ndarray | Sequence[int] | None = None,
+    config: NonPagedFa2Config = DEFAULT_NONPAGED_FA2_CONFIG,
+) -> GatedFa2RefResult:
+    """Compute exact FP64 Qwen3_5Attention prep + non-paged bidirectional/isolated FA2 + o*sigmoid(gate)."""
+    q_proj_f64, k_f64, v_f64, q_norm_f64, k_norm_f64, cu_q_arr, cu_k_arr, n_head = _validate_nonpaged_fa2_inputs(
+        q_proj,
+        k,
+        v,
+        q_norm_w=q_norm_w,
+        k_norm_w=k_norm_w,
+        cu_q=cu_q,
+        cu_k=cu_k,
+        attn_scale=config.attn_scale,
+    )
+    t_q = int(q_proj_f64.shape[0])
+    t_k, _, head_dim = k_f64.shape
 
     q_pos, offsets = _resolve_q_positions(np.asarray(positions), t_q, t_k, q_positions, q_row_offsets)
 
@@ -750,10 +875,10 @@ def nonpaged_gated_fa2_ref(  # noqa: PLR0913, PLR0917
     q_raw = q_and_gate[:, :, 0, :]
     gate = q_and_gate[:, :, 1, :]
 
-    q_normed = rmsnorm(q_raw, q_norm_f64, eps=eps, weight_offset=1.0)
-    k_normed = rmsnorm(k_f64, k_norm_f64, eps=eps, weight_offset=1.0)
-    q_prepped = apply_partial_rope_f64(q_normed, q_pos, rotary_dim=rotary_dim, rope_theta=rope_theta)
-    k_prepped = apply_partial_rope_f64(k_normed, positions, rotary_dim=rotary_dim, rope_theta=rope_theta)
+    q_normed = rmsnorm(q_raw, q_norm_f64, eps=config.eps, weight_offset=1.0)
+    k_normed = rmsnorm(k_f64, k_norm_f64, eps=config.eps, weight_offset=1.0)
+    q_prepped = apply_partial_rope_f64(q_normed, q_pos, rotary_dim=config.rotary_dim, rope_theta=config.rope_theta)
+    k_prepped = apply_partial_rope_f64(k_normed, positions, rotary_dim=config.rotary_dim, rope_theta=config.rope_theta)
 
     if isolated_segments is not None:
         units = _validate_unit_segments(isolated_segments)
@@ -765,22 +890,17 @@ def nonpaged_gated_fa2_ref(  # noqa: PLR0913, PLR0917
             cu_k_arr=cu_k_arr,
             units=units,
             offsets=offsets,
-            attn_scale=attn_scale,
+            attn_scale=config.attn_scale,
         )
     else:
-        o_pre_gate = np.empty((t_q, n_head, head_dim), dtype=np.float64)
-        for seq_idx in range(int(cu_k_arr.size) - 1):
-            q_start, q_end = int(cu_q_arr[seq_idx]), int(cu_q_arr[seq_idx + 1])
-            k_start, k_end = int(cu_k_arr[seq_idx]), int(cu_k_arr[seq_idx + 1])
-            if q_start == q_end:
-                continue
-            o_pre_gate[q_start:q_end] = _gqa_attention_block_f64(
-                q_prepped[q_start:q_end],
-                k_prepped[k_start:k_end],
-                v_f64[k_start:k_end],
-                attn_scale=attn_scale,
-                allowed_mask=None,
-            )
+        o_pre_gate = _compute_bidir_fa2_f64(
+            q_prepped,
+            k_prepped,
+            v_f64,
+            cu_q_arr=cu_q_arr,
+            cu_k_arr=cu_k_arr,
+            attn_scale=config.attn_scale,
+        )
 
     o_gated = np.ascontiguousarray(o_pre_gate * _sigmoid_f64(gate), dtype=np.float64)
     return GatedFa2RefResult(
@@ -841,6 +961,15 @@ def _sample_asymmetric_gdn_inputs(
     }
 
 
+def _weights_from_inputs(inp: dict[str, np.ndarray]) -> GdnLayerWeights:
+    return GdnLayerWeights(
+        conv_w=inp["conv_w"],
+        a_log=inp["a_log"],
+        dt_bias=inp["dt_bias"],
+        norm_w=inp["norm_w"],
+    )
+
+
 def _build_gdn_seq_fixture(
     rng: np.random.Generator,
     prefix: str,
@@ -853,11 +982,8 @@ def _build_gdn_seq_fixture(
         inp["z"],
         inp["a"],
         inp["b"],
-        inp["conv_w"],
-        inp["a_log"],
-        inp["dt_bias"],
-        inp["norm_w"],
-        gate_kind=gate_kind,
+        _weights_from_inputs(inp),
+        config=GdnLayerConfig(gate_kind=gate_kind),
     )
     return {
         f"{prefix}.qkv": inp["qkv"],
@@ -888,11 +1014,7 @@ def _build_gdn_varlen_fixture(rng: np.random.Generator) -> dict[str, np.ndarray]
         inp["z"],
         inp["a"],
         inp["b"],
-        inp["conv_w"],
-        inp["a_log"],
-        inp["dt_bias"],
-        inp["norm_w"],
-        gate_kind="silu",
+        _weights_from_inputs(inp),
         cu_seqlens=cu,
     )
     prefix = "gdn_varlen_sep"
@@ -924,11 +1046,7 @@ def _build_gdn_isolated_fixture(rng: np.random.Generator) -> dict[str, np.ndarra
         inp["z"],
         inp["a"],
         inp["b"],
-        inp["conv_w"],
-        inp["a_log"],
-        inp["dt_bias"],
-        inp["norm_w"],
-        gate_kind="silu",
+        _weights_from_inputs(inp),
         prev_idx=prev_idx,
         isolated_segments=units,
     )
@@ -961,16 +1079,13 @@ def _build_gdn_decode_replay_fixture(rng: np.random.Generator) -> dict[str, np.n
     )
     init_conv = np.ascontiguousarray(rng.normal(0.0, 0.5, size=(1, GDN_CONV_DIM, GDN_CONV_HISTORY)), dtype=np.float32)
 
+    weights = _weights_from_inputs(inp)
     cand_res = gdn_layer_ref(
         inp["qkv"][:k_cand],
         inp["z"][:k_cand],
         inp["a"][:k_cand],
         inp["b"][:k_cand],
-        inp["conv_w"],
-        inp["a_log"],
-        inp["dt_bias"],
-        inp["norm_w"],
-        gate_kind="silu",
+        weights,
         initial_state=init_state,
         initial_conv=init_conv,
     )
@@ -979,11 +1094,7 @@ def _build_gdn_decode_replay_fixture(rng: np.random.Generator) -> dict[str, np.n
         inp["z"][:accept_partial],
         inp["a"][:accept_partial],
         inp["b"][:accept_partial],
-        inp["conv_w"],
-        inp["a_log"],
-        inp["dt_bias"],
-        inp["norm_w"],
-        gate_kind="silu",
+        weights,
         initial_state=init_state,
         initial_conv=init_conv,
     )
@@ -992,11 +1103,7 @@ def _build_gdn_decode_replay_fixture(rng: np.random.Generator) -> dict[str, np.n
         inp["z"][k_cand:],
         inp["a"][k_cand:],
         inp["b"][k_cand:],
-        inp["conv_w"],
-        inp["a_log"],
-        inp["dt_bias"],
-        inp["norm_w"],
-        gate_kind="silu",
+        weights,
         initial_state=accept5_res.final_state_f64,
         initial_conv=accept5_res.final_conv_f64,
     )
@@ -1005,11 +1112,7 @@ def _build_gdn_decode_replay_fixture(rng: np.random.Generator) -> dict[str, np.n
         inp["z"][k_cand:],
         inp["a"][k_cand:],
         inp["b"][k_cand:],
-        inp["conv_w"],
-        inp["a_log"],
-        inp["dt_bias"],
-        inp["norm_w"],
-        gate_kind="silu",
+        weights,
         initial_state=cand_res.final_state_f64,
         initial_conv=cand_res.final_conv_f64,
     )

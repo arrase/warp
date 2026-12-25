@@ -1,38 +1,18 @@
 #include "warp/gdn/gdn_state_pool.hpp"
 
 #include "warp/checked_math.hpp"
+#include "warp/noexcept_mutex_lock.hpp"
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <mutex>
 #include <optional>
-#include <pthread.h>
 #include <utility>
 #include <vector>
 
 namespace warp::gdn {
 namespace {
 
-// Non-throwing scoped lock over std::mutex's POSIX handle so noexcept methods satisfy
-// clang-tidy bugprone-exception-escape without invoking std::mutex::lock()'s throw path.
-class NoexceptMutexLock {
-  public:
-    explicit NoexceptMutexLock(std::mutex& mu) noexcept : handle_(mu.native_handle()) {
-        if (::pthread_mutex_lock(handle_) != 0) {
-            std::abort();
-        }
-    }
-    ~NoexceptMutexLock() noexcept { (void)::pthread_mutex_unlock(handle_); }
-
-    NoexceptMutexLock(const NoexceptMutexLock&) = delete;
-    NoexceptMutexLock& operator=(const NoexceptMutexLock&) = delete;
-    NoexceptMutexLock(NoexceptMutexLock&&) = delete;
-    NoexceptMutexLock& operator=(NoexceptMutexLock&&) = delete;
-
-  private:
-    std::mutex::native_handle_type handle_;
-};
+using detail::GdnPoolState;
 
 [[nodiscard]] VmmOutcome<VmmDevicePtr> va_error(warp_status_t status) noexcept {
     return VmmOutcome<VmmDevicePtr>{
@@ -48,6 +28,37 @@ class NoexceptMutexLock {
         .status = WARP_OK,
         .error = {},
     };
+}
+
+[[nodiscard]] warp_status_t check_ready(const GdnPoolState& s) noexcept {
+    if (s.base_va == 0ULL) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (s.arena_poisoned) {
+        return s.arena_poison_status;
+    }
+    return s.pool_fault_status;
+}
+
+[[nodiscard]] VmmDevicePtr page_va(const GdnPoolState& s, size_t page_idx) noexcept {
+    return (s.base_va != 0ULL) ? (s.base_va + (static_cast<uint64_t>(page_idx) * kVmmPageBytes))
+                               : 0ULL;
+}
+
+[[nodiscard]] VmmDevicePtr slot_base_va_of(const GdnPoolState& s, int slot_id) noexcept {
+    if (s.base_va == 0ULL || slot_id < 0 || slot_id >= s.cfg.max_slots) {
+        return 0ULL;
+    }
+    const size_t start_page = (size_t{1} + static_cast<size_t>(slot_id)) * s.slot_pages;
+    return page_va(s, start_page);
+}
+
+void sync_arena_snapshot(const VirtualArena& arena, GdnPoolState& s) noexcept {
+    s.base_va = arena.base_va();
+    s.usable_pages = arena.usable_pages();
+    s.mapped_pages = arena.mapped_pages();
+    s.arena_poisoned = arena.is_poisoned();
+    s.arena_poison_status = arena.poison_status();
 }
 
 [[nodiscard]] warp_status_t map_initial_pool_pages(VirtualArena& arena, size_t prefix_pages,
@@ -70,6 +81,61 @@ class NoexceptMutexLock {
     return arena.map_pages(pages);
 }
 
+[[nodiscard]] bool has_busy_retiring_slot(const GdnPoolState& s, int new_active_slots,
+                                          int old_active) noexcept {
+    for (int slot = new_active_slots; slot < old_active; ++slot) {
+        if (s.slot_in_use[static_cast<size_t>(slot)] != 0U) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::vector<size_t> build_descending_pages(size_t first_page, size_t last_page) {
+    std::vector<size_t> desc_pages;
+    desc_pages.reserve(last_page - first_page);
+    for (size_t p = last_page; p-- > first_page;) {
+        desc_pages.push_back(p);
+    }
+    return desc_pages;
+}
+
+[[nodiscard]] size_t count_unmapped_slot_pages(const VirtualArena& arena, size_t slot_first,
+                                               size_t slot_pages) noexcept {
+    size_t unmapped_count = 0U;
+    for (size_t off = 0U; off < slot_pages; ++off) {
+        if (!arena.is_page_mapped(slot_first + off)) {
+            ++unmapped_count;
+        }
+    }
+    return unmapped_count;
+}
+
+// Reconcile a failed tail-first unmap: keep fully-unmapped high slots retired, roll back the
+// single partially-unmapped boundary slot so active_slots remains contiguous, or flag a fault.
+[[nodiscard]] int reconcile_partial_unmap(VirtualArena& arena, int old_active, int new_active_slots,
+                                          size_t slot_pages, warp_status_t unmap_st,
+                                          warp_status_t& fault_status) {
+    int final_active = old_active;
+    for (int s = old_active - 1; s >= new_active_slots; --s) {
+        const size_t slot_first = (size_t{1} + static_cast<size_t>(s)) * slot_pages;
+        const size_t unmapped_count = count_unmapped_slot_pages(arena, slot_first, slot_pages);
+        if (unmapped_count == slot_pages) {
+            final_active = s;
+            continue;
+        }
+        if (unmapped_count == 0U || arena.is_poisoned()) {
+            break;
+        }
+        const size_t rollback_start = slot_first + (slot_pages - unmapped_count);
+        if (arena.map_range(rollback_start, unmapped_count) != WARP_OK) {
+            fault_status = unmap_st;
+        }
+        break;
+    }
+    return final_active;
+}
+
 } // namespace
 
 GdnStatePool::~GdnStatePool() noexcept {
@@ -79,7 +145,8 @@ GdnStatePool::~GdnStatePool() noexcept {
 GdnStatePool::GdnStatePool(GdnStatePool&& other) noexcept {
     const NoexceptMutexLock resize_lock(other.resize_mu_);
     const NoexceptMutexLock meta_lock(other.mu_);
-    move_fields_from_locked(other);
+    arena_ = std::move(other.arena_);
+    state_ = std::exchange(other.state_, GdnPoolState{});
 }
 
 GdnStatePool& GdnStatePool::operator=(GdnStatePool&& other) noexcept {
@@ -94,8 +161,8 @@ GdnStatePool& GdnStatePool::operator=(GdnStatePool&& other) noexcept {
             const NoexceptMutexLock meta_first(first.mu_);
             const NoexceptMutexLock meta_second(second.mu_);
             old_arena = std::move(arena_);
-            clear_metadata_locked();
-            move_fields_from_locked(other);
+            arena_ = std::move(other.arena_);
+            state_ = std::exchange(other.state_, GdnPoolState{});
         }
         old_arena.reset();
     }
@@ -171,95 +238,18 @@ VmmOutcome<GdnStatePool> GdnStatePool::create(PhysicalPageReservoir& reservoir,
 
     GdnStatePool pool;
     pool.arena_ = std::move(*arena_out.value);
-    pool.sync_arena_snapshot_locked();
-    pool.layer_cfg_ = cfg.layer_cfg;
-    pool.geom_ = geom;
-    pool.n_layers_ = cfg.n_layers;
-    pool.max_slots_ = cfg.max_slots;
-    pool.active_slots_ = cfg.initial_active_slots;
-    pool.in_use_slots_ = 0;
-    pool.max_spec_steps_ = cfg.max_spec_steps;
-    pool.slot_bytes_ = slot_bytes;
-    pool.slot_pages_ = slot_pages;
-    pool.commit_start_page_ = static_cast<size_t>(commit_start_u64);
-    pool.commit_pages_ = commit_pages;
-    pool.pool_fault_status_ = WARP_OK;
-    pool.slot_in_use_.assign(static_cast<size_t>(cfg.max_slots), 0U);
+    sync_arena_snapshot(pool.arena_, pool.state_);
+    pool.state_.cfg = cfg;
+    pool.state_.geom = geom;
+    pool.state_.active_slots = cfg.initial_active_slots;
+    pool.state_.in_use_slots = 0;
+    pool.state_.slot_bytes = slot_bytes;
+    pool.state_.slot_pages = slot_pages;
+    pool.state_.commit_start_page = static_cast<size_t>(commit_start_u64);
+    pool.state_.commit_pages = commit_pages;
+    pool.state_.pool_fault_status = WARP_OK;
+    pool.state_.slot_in_use.assign(static_cast<size_t>(cfg.max_slots), 0U);
     return VmmOutcome<GdnStatePool>::success(std::move(pool));
-}
-
-warp_status_t GdnStatePool::check_ready_locked() const noexcept {
-    if (base_va_ == 0ULL) {
-        return WARP_ERR_INVALID_ARG;
-    }
-    if (arena_poisoned_) {
-        return arena_poison_status_;
-    }
-    return pool_fault_status_;
-}
-
-VmmDevicePtr GdnStatePool::page_va_locked(size_t page_idx) const noexcept {
-    return (base_va_ != 0ULL) ? (base_va_ + (static_cast<uint64_t>(page_idx) * kVmmPageBytes))
-                              : 0ULL;
-}
-
-VmmDevicePtr GdnStatePool::slot_base_va_locked(int slot_id) const noexcept {
-    if (base_va_ == 0ULL || slot_id < 0 || slot_id >= max_slots_) {
-        return 0ULL;
-    }
-    const size_t start_page = (size_t{1} + static_cast<size_t>(slot_id)) * slot_pages_;
-    return page_va_locked(start_page);
-}
-
-void GdnStatePool::sync_arena_snapshot_locked() noexcept {
-    base_va_ = arena_.base_va();
-    usable_pages_ = arena_.usable_pages();
-    mapped_pages_ = arena_.mapped_pages();
-    arena_poisoned_ = arena_.is_poisoned();
-    arena_poison_status_ = arena_.poison_status();
-}
-
-void GdnStatePool::move_fields_from_locked(GdnStatePool& other) noexcept {
-    arena_ = std::move(other.arena_);
-    base_va_ = std::exchange(other.base_va_, 0ULL);
-    usable_pages_ = std::exchange(other.usable_pages_, 0U);
-    mapped_pages_ = std::exchange(other.mapped_pages_, 0U);
-    arena_poisoned_ = std::exchange(other.arena_poisoned_, false);
-    arena_poison_status_ = std::exchange(other.arena_poison_status_, WARP_OK);
-    layer_cfg_ = std::exchange(other.layer_cfg_, GdnConfig{});
-    geom_ = std::exchange(other.geom_, GdnLayerGeometry{});
-    n_layers_ = std::exchange(other.n_layers_, 0);
-    max_slots_ = std::exchange(other.max_slots_, 0);
-    active_slots_ = std::exchange(other.active_slots_, 0);
-    in_use_slots_ = std::exchange(other.in_use_slots_, 0);
-    max_spec_steps_ = std::exchange(other.max_spec_steps_, 0);
-    slot_bytes_ = std::exchange(other.slot_bytes_, 0ULL);
-    slot_pages_ = std::exchange(other.slot_pages_, 0U);
-    commit_start_page_ = std::exchange(other.commit_start_page_, 0U);
-    commit_pages_ = std::exchange(other.commit_pages_, 0U);
-    pool_fault_status_ = std::exchange(other.pool_fault_status_, WARP_OK);
-    slot_in_use_ = std::move(other.slot_in_use_);
-}
-
-void GdnStatePool::clear_metadata_locked() noexcept {
-    base_va_ = 0ULL;
-    usable_pages_ = 0U;
-    mapped_pages_ = 0U;
-    arena_poisoned_ = false;
-    arena_poison_status_ = WARP_OK;
-    layer_cfg_ = {};
-    geom_ = {};
-    n_layers_ = 0;
-    max_slots_ = 0;
-    active_slots_ = 0;
-    in_use_slots_ = 0;
-    max_spec_steps_ = 0;
-    slot_bytes_ = 0ULL;
-    slot_pages_ = 0U;
-    commit_start_page_ = 0U;
-    commit_pages_ = 0U;
-    pool_fault_status_ = WARP_OK;
-    slot_in_use_.clear();
 }
 
 void GdnStatePool::reset() noexcept {
@@ -268,20 +258,20 @@ void GdnStatePool::reset() noexcept {
     {
         const NoexceptMutexLock meta_lock(mu_);
         old_arena = std::move(arena_);
-        clear_metadata_locked();
+        state_ = {};
     }
     old_arena.reset();
 }
 
 VmmOutcome<int> GdnStatePool::acquire_slot() {
     const NoexceptMutexLock lock(mu_);
-    if (const warp_status_t ready = check_ready_locked(); ready != WARP_OK) {
+    if (const warp_status_t ready = check_ready(state_); ready != WARP_OK) {
         return VmmOutcome<int>::failure(ready, "GdnStatePool is not ready");
     }
-    for (int i = 0; i < active_slots_; ++i) {
-        if (slot_in_use_[static_cast<size_t>(i)] == 0U) {
-            slot_in_use_[static_cast<size_t>(i)] = 1U;
-            ++in_use_slots_;
+    for (int i = 0; i < state_.active_slots; ++i) {
+        if (state_.slot_in_use[static_cast<size_t>(i)] == 0U) {
+            state_.slot_in_use[static_cast<size_t>(i)] = 1U;
+            ++state_.in_use_slots;
             return VmmOutcome<int>::success(i);
         }
     }
@@ -290,15 +280,15 @@ VmmOutcome<int> GdnStatePool::acquire_slot() {
 
 warp_status_t GdnStatePool::release_slot(int slot_id) noexcept {
     const NoexceptMutexLock lock(mu_);
-    if (const warp_status_t ready = check_ready_locked(); ready != WARP_OK) {
+    if (const warp_status_t ready = check_ready(state_); ready != WARP_OK) {
         return ready;
     }
-    if (slot_id < 0 || slot_id >= active_slots_ ||
-        slot_in_use_[static_cast<size_t>(slot_id)] == 0U) {
+    if (slot_id < 0 || slot_id >= state_.active_slots ||
+        state_.slot_in_use[static_cast<size_t>(slot_id)] == 0U) {
         return WARP_ERR_INVALID_ARG;
     }
-    slot_in_use_[static_cast<size_t>(slot_id)] = 0U;
-    --in_use_slots_;
+    state_.slot_in_use[static_cast<size_t>(slot_id)] = 0U;
+    --state_.in_use_slots;
     return WARP_OK;
 }
 
@@ -309,26 +299,24 @@ warp_status_t GdnStatePool::resize_slots(int new_active_slots) {
     size_t slot_pages = 0U;
     {
         const NoexceptMutexLock meta_lock(mu_);
-        if (const warp_status_t ready = check_ready_locked(); ready != WARP_OK) {
+        if (const warp_status_t ready = check_ready(state_); ready != WARP_OK) {
             return ready;
         }
-        if (new_active_slots < 0 || new_active_slots > max_slots_) {
+        if (new_active_slots < 0 || new_active_slots > state_.cfg.max_slots) {
             return WARP_ERR_INVALID_ARG;
         }
-        if (new_active_slots == active_slots_) {
+        if (new_active_slots == state_.active_slots) {
             return WARP_OK;
         }
 
-        old_active = active_slots_;
-        slot_pages = slot_pages_;
+        old_active = state_.active_slots;
+        slot_pages = state_.slot_pages;
         if (new_active_slots < old_active) {
-            for (int s = new_active_slots; s < old_active; ++s) {
-                if (slot_in_use_[static_cast<size_t>(s)] != 0U) {
-                    return WARP_REFUSED_CAPACITY;
-                }
+            if (has_busy_retiring_slot(state_, new_active_slots, old_active)) {
+                return WARP_REFUSED_CAPACITY;
             }
             // Withdraw retiring slots from acquire/VA lookup before releasing mu_ to quiesce.
-            active_slots_ = new_active_slots;
+            state_.active_slots = new_active_slots;
         }
     }
 
@@ -337,9 +325,9 @@ warp_status_t GdnStatePool::resize_slots(int new_active_slots) {
         const size_t page_count = static_cast<size_t>(new_active_slots - old_active) * slot_pages;
         const warp_status_t st = arena_.map_range(start_page, page_count);
         const NoexceptMutexLock meta_lock(mu_);
-        sync_arena_snapshot_locked();
+        sync_arena_snapshot(arena_, state_);
         if (st == WARP_OK) {
-            active_slots_ = new_active_slots;
+            state_.active_slots = new_active_slots;
         }
         return st;
     }
@@ -347,208 +335,165 @@ warp_status_t GdnStatePool::resize_slots(int new_active_slots) {
     // Unmap tail-first (highest slot and page descending) under one quiesce without holding mu_.
     const size_t first_page = (size_t{1} + static_cast<size_t>(new_active_slots)) * slot_pages;
     const size_t last_page = (size_t{1} + static_cast<size_t>(old_active)) * slot_pages;
-    std::vector<size_t> desc_pages;
-    desc_pages.reserve(last_page - first_page);
-    for (size_t p = last_page; p-- > first_page;) {
-        desc_pages.push_back(p);
-    }
-
-    const warp_status_t st = arena_.unmap_pages(desc_pages);
-    int final_active = new_active_slots;
+    const warp_status_t st = arena_.unmap_pages(build_descending_pages(first_page, last_page));
     warp_status_t fault_status = WARP_OK;
-    if (st != WARP_OK) {
-        final_active = old_active;
-        for (int s = old_active - 1; s >= new_active_slots; --s) {
-            const size_t slot_first = (size_t{1} + static_cast<size_t>(s)) * slot_pages;
-            size_t unmapped_count = 0U;
-            for (size_t off = 0U; off < slot_pages; ++off) {
-                if (!arena_.is_page_mapped(slot_first + off)) {
-                    ++unmapped_count;
-                }
-            }
-            if (unmapped_count == slot_pages) {
-                final_active = s;
-                continue;
-            }
-            if (unmapped_count > 0U && !arena_.is_poisoned()) {
-                const size_t rollback_start = slot_first + (slot_pages - unmapped_count);
-                if (arena_.map_range(rollback_start, unmapped_count) != WARP_OK) {
-                    fault_status = st;
-                }
-            }
-            break;
-        }
-    }
+    const int final_active = (st == WARP_OK)
+                                 ? new_active_slots
+                                 : reconcile_partial_unmap(arena_, old_active, new_active_slots,
+                                                           slot_pages, st, fault_status);
 
     const NoexceptMutexLock meta_lock(mu_);
-    sync_arena_snapshot_locked();
-    active_slots_ = final_active;
+    sync_arena_snapshot(arena_, state_);
+    state_.active_slots = final_active;
     if (fault_status != WARP_OK) {
-        pool_fault_status_ = fault_status;
+        state_.pool_fault_status = fault_status;
     }
     return st;
 }
 
 VmmOutcome<VmmDevicePtr> GdnStatePool::slot_state_va(int slot_id, int layer_idx) const noexcept {
     const NoexceptMutexLock lock(mu_);
-    if (const warp_status_t ready = check_ready_locked(); ready != WARP_OK) {
+    if (const warp_status_t ready = check_ready(state_); ready != WARP_OK) {
         return va_error(ready);
     }
-    if (slot_id < 0 || slot_id >= active_slots_ || layer_idx < 0 || layer_idx >= n_layers_) {
+    if (slot_id < 0 || slot_id >= state_.active_slots || layer_idx < 0 ||
+        layer_idx >= state_.cfg.n_layers) {
         return va_error(WARP_ERR_INVALID_ARG);
     }
-    const VmmDevicePtr base = slot_base_va_locked(slot_id);
-    return va_ok(base + (static_cast<uint64_t>(layer_idx) * geom_.slot_bytes_per_layer));
+    const VmmDevicePtr base = slot_base_va_of(state_, slot_id);
+    return va_ok(base + (static_cast<uint64_t>(layer_idx) * state_.geom.slot_bytes_per_layer));
 }
 
 VmmOutcome<VmmDevicePtr> GdnStatePool::slot_conv_va(int slot_id, int layer_idx) const noexcept {
     const NoexceptMutexLock lock(mu_);
-    if (const warp_status_t ready = check_ready_locked(); ready != WARP_OK) {
+    if (const warp_status_t ready = check_ready(state_); ready != WARP_OK) {
         return va_error(ready);
     }
-    if (slot_id < 0 || slot_id >= active_slots_ || layer_idx < 0 || layer_idx >= n_layers_) {
+    if (slot_id < 0 || slot_id >= state_.active_slots || layer_idx < 0 ||
+        layer_idx >= state_.cfg.n_layers) {
         return va_error(WARP_ERR_INVALID_ARG);
     }
-    const VmmDevicePtr base = slot_base_va_locked(slot_id);
-    return va_ok(base + (static_cast<uint64_t>(layer_idx) * geom_.slot_bytes_per_layer) +
-                 geom_.conv_offset_in_layer_bytes);
+    const VmmDevicePtr base = slot_base_va_of(state_, slot_id);
+    return va_ok(base + (static_cast<uint64_t>(layer_idx) * state_.geom.slot_bytes_per_layer) +
+                 state_.geom.conv_offset_in_layer_bytes);
 }
 
 VmmOutcome<VmmDevicePtr> GdnStatePool::deferral_state_va(int layer_idx) const noexcept {
     const NoexceptMutexLock lock(mu_);
-    if (const warp_status_t ready = check_ready_locked(); ready != WARP_OK) {
+    if (const warp_status_t ready = check_ready(state_); ready != WARP_OK) {
         return va_error(ready);
     }
-    if (layer_idx < 0 || layer_idx >= n_layers_) {
+    if (layer_idx < 0 || layer_idx >= state_.cfg.n_layers) {
         return va_error(WARP_ERR_INVALID_ARG);
     }
-    return va_ok(base_va_ + (static_cast<uint64_t>(layer_idx) * geom_.slot_bytes_per_layer));
+    return va_ok(state_.base_va +
+                 (static_cast<uint64_t>(layer_idx) * state_.geom.slot_bytes_per_layer));
 }
 
 VmmOutcome<VmmDevicePtr> GdnStatePool::deferral_conv_va(int layer_idx) const noexcept {
     const NoexceptMutexLock lock(mu_);
-    if (const warp_status_t ready = check_ready_locked(); ready != WARP_OK) {
+    if (const warp_status_t ready = check_ready(state_); ready != WARP_OK) {
         return va_error(ready);
     }
-    if (layer_idx < 0 || layer_idx >= n_layers_) {
+    if (layer_idx < 0 || layer_idx >= state_.cfg.n_layers) {
         return va_error(WARP_ERR_INVALID_ARG);
     }
-    return va_ok(base_va_ + (static_cast<uint64_t>(layer_idx) * geom_.slot_bytes_per_layer) +
-                 geom_.conv_offset_in_layer_bytes);
+    return va_ok(state_.base_va +
+                 (static_cast<uint64_t>(layer_idx) * state_.geom.slot_bytes_per_layer) +
+                 state_.geom.conv_offset_in_layer_bytes);
 }
 
 VmmOutcome<VmmDevicePtr> GdnStatePool::commit_row_va(int slot_id, int step_idx,
                                                      int layer_idx) const noexcept {
     const NoexceptMutexLock lock(mu_);
-    if (const warp_status_t ready = check_ready_locked(); ready != WARP_OK) {
+    if (const warp_status_t ready = check_ready(state_); ready != WARP_OK) {
         return va_error(ready);
     }
-    if (max_spec_steps_ <= 0 || slot_id < 0 || slot_id >= max_slots_ || step_idx < 0 ||
-        step_idx >= max_spec_steps_ || layer_idx < 0 || layer_idx >= n_layers_) {
+    if (state_.cfg.max_spec_steps <= 0 || slot_id < 0 || slot_id >= state_.cfg.max_slots ||
+        step_idx < 0 || step_idx >= state_.cfg.max_spec_steps || layer_idx < 0 ||
+        layer_idx >= state_.cfg.n_layers) {
         return va_error(WARP_ERR_INVALID_ARG);
     }
     const uint64_t slot_layer =
-        (static_cast<uint64_t>(slot_id) * static_cast<uint64_t>(n_layers_)) +
+        (static_cast<uint64_t>(slot_id) * static_cast<uint64_t>(state_.cfg.n_layers)) +
         static_cast<uint64_t>(layer_idx);
-    const uint64_t row_idx =
-        (slot_layer * static_cast<uint64_t>(max_spec_steps_)) + static_cast<uint64_t>(step_idx);
-    const VmmDevicePtr commit_base = page_va_locked(commit_start_page_);
-    return va_ok(commit_base + (row_idx * geom_.commit_row_bytes_per_layer));
+    const uint64_t row_idx = (slot_layer * static_cast<uint64_t>(state_.cfg.max_spec_steps)) +
+                             static_cast<uint64_t>(step_idx);
+    const VmmDevicePtr commit_base = page_va(state_, state_.commit_start_page);
+    return va_ok(commit_base + (row_idx * state_.geom.commit_row_bytes_per_layer));
 }
 
 VmmDevicePtr GdnStatePool::deferral_base_va() const noexcept {
     const NoexceptMutexLock lock(mu_);
-    return base_va_;
+    return state_.base_va;
 }
 
 VmmDevicePtr GdnStatePool::slot_base_va(int slot_id) const noexcept {
     const NoexceptMutexLock lock(mu_);
-    return slot_base_va_locked(slot_id);
+    return slot_base_va_of(state_, slot_id);
 }
 
 VmmDevicePtr GdnStatePool::commit_base_va() const noexcept {
     const NoexceptMutexLock lock(mu_);
-    return (base_va_ != 0ULL && commit_pages_ > 0U) ? page_va_locked(commit_start_page_) : 0ULL;
+    return (state_.base_va != 0ULL && state_.commit_pages > 0U)
+               ? page_va(state_, state_.commit_start_page)
+               : 0ULL;
 }
 
 VmmDevicePtr GdnStatePool::guard_page_va() const noexcept {
     const NoexceptMutexLock lock(mu_);
-    return (base_va_ != 0ULL) ? page_va_locked(usable_pages_) : 0ULL;
+    return (state_.base_va != 0ULL) ? page_va(state_, state_.usable_pages) : 0ULL;
 }
 
 int GdnStatePool::active_slots() const noexcept {
     const NoexceptMutexLock lock(mu_);
-    return active_slots_;
-}
-
-int GdnStatePool::in_use_slots() const noexcept {
-    const NoexceptMutexLock lock(mu_);
-    return in_use_slots_;
-}
-
-int GdnStatePool::max_slots() const noexcept {
-    const NoexceptMutexLock lock(mu_);
-    return max_slots_;
-}
-
-int GdnStatePool::n_layers() const noexcept {
-    const NoexceptMutexLock lock(mu_);
-    return n_layers_;
-}
-
-int GdnStatePool::max_spec_steps() const noexcept {
-    const NoexceptMutexLock lock(mu_);
-    return max_spec_steps_;
+    return state_.active_slots;
 }
 
 uint64_t GdnStatePool::slot_bytes() const noexcept {
     const NoexceptMutexLock lock(mu_);
-    return slot_bytes_;
+    return state_.slot_bytes;
 }
 
-size_t GdnStatePool::slot_pages() const noexcept {
+GdnStatePoolMetrics GdnStatePool::metrics() const noexcept {
     const NoexceptMutexLock lock(mu_);
-    return slot_pages_;
-}
-
-size_t GdnStatePool::commit_pages() const noexcept {
-    const NoexceptMutexLock lock(mu_);
-    return commit_pages_;
-}
-
-size_t GdnStatePool::mapped_pages() const noexcept {
-    const NoexceptMutexLock lock(mu_);
-    return mapped_pages_;
-}
-
-uint64_t GdnStatePool::vram_bytes() const noexcept {
-    const NoexceptMutexLock lock(mu_);
-    return static_cast<uint64_t>(mapped_pages_) * kVmmPageBytes;
+    return GdnStatePoolMetrics{
+        .n_layers = state_.cfg.n_layers,
+        .max_slots = state_.cfg.max_slots,
+        .active_slots = state_.active_slots,
+        .in_use_slots = state_.in_use_slots,
+        .max_spec_steps = state_.cfg.max_spec_steps,
+        .slot_bytes = state_.slot_bytes,
+        .slot_pages = state_.slot_pages,
+        .commit_pages = state_.commit_pages,
+        .mapped_pages = state_.mapped_pages,
+        .vram_bytes = static_cast<uint64_t>(state_.mapped_pages) * kVmmPageBytes,
+    };
 }
 
 bool GdnStatePool::valid() const noexcept {
     const NoexceptMutexLock lock(mu_);
-    return base_va_ != 0ULL;
+    return state_.base_va != 0ULL;
 }
 
 bool GdnStatePool::is_poisoned() const noexcept {
     const NoexceptMutexLock lock(mu_);
-    return arena_poisoned_ || pool_fault_status_ != WARP_OK;
+    return state_.arena_poisoned || state_.pool_fault_status != WARP_OK;
 }
 
 warp_status_t GdnStatePool::poison_status() const noexcept {
     const NoexceptMutexLock lock(mu_);
-    return arena_poisoned_ ? arena_poison_status_ : pool_fault_status_;
+    return state_.arena_poisoned ? state_.arena_poison_status : state_.pool_fault_status;
 }
 
 GdnConfig GdnStatePool::config() const noexcept {
     const NoexceptMutexLock lock(mu_);
-    return layer_cfg_;
+    return state_.cfg.layer_cfg;
 }
 
 GdnLayerGeometry GdnStatePool::geometry() const noexcept {
     const NoexceptMutexLock lock(mu_);
-    return geom_;
+    return state_.geom;
 }
 
 } // namespace warp::gdn

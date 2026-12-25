@@ -73,13 +73,11 @@ constexpr int kSupportedHeadDim = 128;
         return false;
     }
 
-    uint64_t commit_elems = 0ULL;
-    uint64_t two_nv = 0ULL;
-    uint64_t kv_dim = 0ULL;
-    uint64_t raw_and_kv = 0ULL;
-    if (!checked_mul(uint64_t{2}, nv, two_nv) || !checked_add(key_dim, value_dim, kv_dim) ||
-        !checked_add(conv_dim, kv_dim, raw_and_kv) ||
-        !checked_add(raw_and_kv, two_nv, commit_elems)) {
+    uint64_t commit_elems = conv_dim;
+    if (uint64_t two_nv = 0ULL; !checked_mul(uint64_t{2}, nv, two_nv) ||
+                                !checked_add(commit_elems, key_dim, commit_elems) ||
+                                !checked_add(commit_elems, value_dim, commit_elems) ||
+                                !checked_add(commit_elems, two_nv, commit_elems)) {
         return false;
     }
 
@@ -306,8 +304,8 @@ size_t gdn_prefill_scratch_bytes(const GdnConfig& cfg, int total_tokens, int num
     }
 
     if (max_chunks > kMacroCap) {
-        uint64_t carry_bytes = 0ULL;
-        if (!checked_mul(uint64_t{2}, geom.state_bytes_per_layer, carry_bytes) ||
+        if (uint64_t carry_bytes = 0ULL;
+            !checked_mul(uint64_t{2}, geom.state_bytes_per_layer, carry_bytes) ||
             !checked_add(total, carry_bytes, total)) {
             return 0U;
         }
@@ -337,8 +335,8 @@ warp_status_t validate_gdn_isolated_prev_idx(std::span<const int32_t> prev_idx, 
     if (total_tokens <= 0 || conv_taps <= 0) {
         return WARP_ERR_INVALID_ARG;
     }
-    uint64_t expected_size = 0ULL;
-    if (!checked_mul(static_cast<uint64_t>(conv_taps), static_cast<uint64_t>(total_tokens),
+    if (uint64_t expected_size = 0ULL;
+        !checked_mul(static_cast<uint64_t>(conv_taps), static_cast<uint64_t>(total_tokens),
                      expected_size) ||
         static_cast<uint64_t>(prev_idx.size()) != expected_size) {
         return WARP_ERR_INVALID_ARG;

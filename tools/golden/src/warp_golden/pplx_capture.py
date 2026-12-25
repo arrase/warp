@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -36,6 +37,9 @@ from warp_golden.gdn_oracle import (
     GDN_N_K_HEADS,
     GDN_N_V_HEADS,
     STATE_SEGMENT,
+    GdnLayerConfig,
+    GdnLayerWeights,
+    NonPagedFa2Config,
     build_isolated_positions,
     build_isolated_prev_idx,
     gdn_gates_ref,
@@ -788,17 +792,31 @@ _INTERNAL_ATTN_LAYERS: tuple[int, ...] = (3, 31)
 _GDN_PARITY_REL_L2_LIMIT = 5e-3
 _ATTN_PARITY_REL_L2_LIMIT = 1e-2
 _PARITY_COSINE_MIN = 0.9999
+_KEY_SEP_CU_SEQLENS = "sep.cu_seqlens"
+_KEY_ISO_CU_UNITS = "iso.cu_units"
+_KEY_SEP_L31_PRUNE = "sep.l31.prune_last_gated_out"
+_KEY_ISO_L31_PRUNE = "iso.l31.prune_last_gated_out"
+_PPLX_GDN_CFG = GdnLayerConfig(
+    n_k_heads=GDN_N_K_HEADS,
+    n_v_heads=GDN_N_V_HEADS,
+    head_k_dim=GDN_HEAD_DIM,
+    head_v_dim=GDN_HEAD_DIM,
+    gate_kind="silu",
+)
+_PPLX_FA2_CFG = NonPagedFa2Config(rope_theta=ATTN_ROPE_THETA, rotary_dim=ATTN_ROTARY_DIM)
 
 
 def _rel_l2_and_cosine(got: np.ndarray, ref: np.ndarray) -> tuple[float, float]:
     g = np.asarray(got, dtype=np.float64).reshape(-1)
     r = np.asarray(ref, dtype=np.float64).reshape(-1)
     r_norm = float(np.linalg.norm(r))
-    rel_l2 = float(np.linalg.norm(g - r) / r_norm) if r_norm > 0.0 else float(np.linalg.norm(g - r))
     g_norm = float(np.linalg.norm(g))
+    if not (math.isfinite(g_norm) and math.isfinite(r_norm)):
+        return float("nan"), float("nan")
+    rel_l2 = float(np.linalg.norm(g - r) / r_norm) if r_norm > 0.0 else float(np.linalg.norm(g - r))
     if g_norm > 0.0 and r_norm > 0.0:
         cosine = float(np.dot(g, r) / (g_norm * r_norm))
-    elif g_norm == 0.0 and r_norm == 0.0:
+    elif g_norm <= 0.0 and r_norm <= 0.0:
         cosine = 1.0
     else:
         cosine = 0.0
@@ -1034,7 +1052,7 @@ def _run_separate_internal_capture(
     positions = np.concatenate([np.arange(n, dtype=np.int32) for n in lengths])
     markers_arr = (cu[1:] - 1).astype(np.int32)
     packed: dict[str, np.ndarray] = {
-        "sep.cu_seqlens": cu,
+        _KEY_SEP_CU_SEQLENS: cu,
         "sep.positions": positions,
         "sep.marker_offsets": markers_arr,
         "sep.prune_cu_q": np.arange(len(sequences) + 1, dtype=np.int32),
@@ -1175,7 +1193,7 @@ def _pack_isolated_capture(
         "iso.positions": build_isolated_positions([segments]),
         "iso.marker_offsets": np.array(marker_offsets, dtype=np.int32),
         "iso.prune_cu_q": np.array([0, len(marker_offsets)], dtype=np.int32),
-        "iso.cu_units": np.array([0, total_len], dtype=np.int32),
+        _KEY_ISO_CU_UNITS: np.array([0, total_len], dtype=np.int32),
     }
     for key, val in l0_capture.items():
         packed[f"iso.l0.{key}"] = val
@@ -1291,15 +1309,13 @@ def _cross_check_l0_mode_parity(
         tensors[f"{mode}.l0.in_proj_z"],
         tensors[f"{mode}.l0.in_proj_a"],
         tensors[f"{mode}.l0.in_proj_b"],
-        tensors["l0.conv1d_weight"],
-        a_log,
-        dt_bias,
-        tensors["l0.norm_weight"],
-        n_k_heads=GDN_N_K_HEADS,
-        n_v_heads=GDN_N_V_HEADS,
-        head_k_dim=GDN_HEAD_DIM,
-        head_v_dim=GDN_HEAD_DIM,
-        gate_kind="silu",
+        GdnLayerWeights(
+            conv_w=tensors["l0.conv1d_weight"],
+            a_log=a_log,
+            dt_bias=dt_bias,
+            norm_w=tensors["l0.norm_weight"],
+        ),
+        config=_PPLX_GDN_CFG,
         cu_seqlens=cu_seqlens,
         prev_idx=prev_idx,
         isolated_segments=isolated_segments,
@@ -1340,8 +1356,7 @@ def _cross_check_attn_layer_mode_parity(
         cu_seqlens,
         cu_seqlens,
         isolated_segments=isolated_segments,
-        rope_theta=ATTN_ROPE_THETA,
-        rotary_dim=ATTN_ROTARY_DIM,
+        config=_PPLX_FA2_CFG,
     )
     checks: tuple[tuple[str, np.ndarray], ...] = (
         ("q_prepped", fa2_ref.q_prepped_f64),
@@ -1365,7 +1380,7 @@ def _cross_check_internal_parity(tensors: dict[str, np.ndarray]) -> dict[str, tu
     metrics: dict[str, tuple[float, float]] = {}
     iso_segments = (tuple(int(s) for s in tensors["iso.segments"].tolist()),)
 
-    metrics.update(_cross_check_l0_mode_parity(tensors, "sep", cu_seqlens=tensors["sep.cu_seqlens"]))
+    metrics.update(_cross_check_l0_mode_parity(tensors, "sep", cu_seqlens=tensors[_KEY_SEP_CU_SEQLENS]))
     metrics.update(
         _cross_check_l0_mode_parity(
             tensors,
@@ -1377,14 +1392,14 @@ def _cross_check_internal_parity(tensors: dict[str, np.ndarray]) -> dict[str, tu
 
     for layer_idx in _INTERNAL_ATTN_LAYERS:
         metrics.update(
-            _cross_check_attn_layer_mode_parity(tensors, "sep", layer_idx, cu_seqlens=tensors["sep.cu_seqlens"])
+            _cross_check_attn_layer_mode_parity(tensors, "sep", layer_idx, cu_seqlens=tensors[_KEY_SEP_CU_SEQLENS])
         )
         metrics.update(
             _cross_check_attn_layer_mode_parity(
                 tensors,
                 "iso",
                 layer_idx,
-                cu_seqlens=tensors["iso.cu_units"],
+                cu_seqlens=tensors[_KEY_ISO_CU_UNITS],
                 isolated_segments=iso_segments,
             )
         )
@@ -1398,14 +1413,13 @@ def _cross_check_internal_parity(tensors: dict[str, np.ndarray]) -> dict[str, tu
         tensors["l31.k_norm_w"],
         tensors["sep.positions"],
         tensors["sep.prune_cu_q"],
-        tensors["sep.cu_seqlens"],
+        tensors[_KEY_SEP_CU_SEQLENS],
         q_row_offsets=sep_markers,
-        rope_theta=ATTN_ROPE_THETA,
-        rotary_dim=ATTN_ROTARY_DIM,
+        config=_PPLX_FA2_CFG,
     )
-    metrics["sep.l31.prune_last_gated_out"] = _assert_parity(
-        "sep.l31.prune_last_gated_out",
-        tensors["sep.l31.prune_last_gated_out"],
+    metrics[_KEY_SEP_L31_PRUNE] = _assert_parity(
+        _KEY_SEP_L31_PRUNE,
+        tensors[_KEY_SEP_L31_PRUNE],
         sep_l31_prune.o_gated_f64,
         max_rel_l2=_ATTN_PARITY_REL_L2_LIMIT,
     )
@@ -1419,15 +1433,14 @@ def _cross_check_internal_parity(tensors: dict[str, np.ndarray]) -> dict[str, tu
         tensors["l31.k_norm_w"],
         tensors["iso.positions"],
         tensors["iso.prune_cu_q"],
-        tensors["iso.cu_units"],
+        tensors[_KEY_ISO_CU_UNITS],
         isolated_segments=iso_segments,
         q_row_offsets=iso_markers,
-        rope_theta=ATTN_ROPE_THETA,
-        rotary_dim=ATTN_ROTARY_DIM,
+        config=_PPLX_FA2_CFG,
     )
-    metrics["iso.l31.prune_last_gated_out"] = _assert_parity(
-        "iso.l31.prune_last_gated_out",
-        tensors["iso.l31.prune_last_gated_out"],
+    metrics[_KEY_ISO_L31_PRUNE] = _assert_parity(
+        _KEY_ISO_L31_PRUNE,
+        tensors[_KEY_ISO_L31_PRUNE],
         iso_l31_prune.o_gated_f64,
         max_rel_l2=_ATTN_PARITY_REL_L2_LIMIT,
     )

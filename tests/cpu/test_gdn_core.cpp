@@ -332,17 +332,20 @@ TEST(GdnCoreTest, StatePoolLifecycleVaLayoutAndResize) {
         EXPECT_TRUE(static_cast<bool>(pool));
         EXPECT_FALSE(pool.is_poisoned());
         EXPECT_EQ(pool.poison_status(), WARP_OK);
-        EXPECT_EQ(pool.n_layers(), 30);
-        EXPECT_EQ(pool.max_slots(), 4);
+        const GdnStatePoolMetrics initial_metrics = pool.metrics();
+        EXPECT_EQ(initial_metrics.n_layers, 30);
+        EXPECT_EQ(initial_metrics.max_slots, 4);
+        EXPECT_EQ(initial_metrics.active_slots, 2);
         EXPECT_EQ(pool.active_slots(), 2);
-        EXPECT_EQ(pool.in_use_slots(), 0);
-        EXPECT_EQ(pool.max_spec_steps(), 8);
-        EXPECT_EQ(pool.slot_pages(), 32U);
+        EXPECT_EQ(initial_metrics.in_use_slots, 0);
+        EXPECT_EQ(initial_metrics.max_spec_steps, 8);
+        EXPECT_EQ(initial_metrics.slot_pages, 32U);
         EXPECT_EQ(pool.slot_bytes(), 65863680ULL);
-        EXPECT_EQ(pool.commit_pages(), 27U);
+        EXPECT_EQ(initial_metrics.slot_bytes, 65863680ULL);
+        EXPECT_EQ(initial_metrics.commit_pages, 27U);
         // Mapped = deferral (32) + 2 active slots (64) + commit (27) = 123 pages.
-        EXPECT_EQ(pool.mapped_pages(), 123U);
-        EXPECT_EQ(pool.vram_bytes(), 123ULL * kVmmPageBytes);
+        EXPECT_EQ(initial_metrics.mapped_pages, 123U);
+        EXPECT_EQ(initial_metrics.vram_bytes, 123ULL * kVmmPageBytes);
         EXPECT_EQ(res->in_use_pages(), 123U);
 
         // Exact VA & protection verification across deferral, active, inactive, commit, and guard.
@@ -421,7 +424,7 @@ TEST(GdnCoreTest, StatePoolLifecycleVaLayoutAndResize) {
         ASSERT_TRUE(a0.ok() && a1.ok());
         EXPECT_EQ(*a0.value, 0);
         EXPECT_EQ(*a1.value, 1);
-        EXPECT_EQ(pool.in_use_slots(), 2);
+        EXPECT_EQ(pool.metrics().in_use_slots, 2);
         EXPECT_EQ(pool.acquire_slot().status, WARP_REFUSED_CAPACITY);
 
         // No-op resize touches 0 VMM ops.
@@ -434,7 +437,7 @@ TEST(GdnCoreTest, StatePoolLifecycleVaLayoutAndResize) {
         // Grow to max_slots (4): VRAM matches authoritative gdn_vram_bytes formula.
         ASSERT_EQ(pool.resize_slots(4), WARP_OK);
         EXPECT_EQ(pool.active_slots(), 4);
-        EXPECT_EQ(pool.vram_bytes(), gdn_vram_bytes(30, 4, 8, cfg.layer_cfg));
+        EXPECT_EQ(pool.metrics().vram_bytes, gdn_vram_bytes(30, 4, 8, cfg.layer_cfg));
         EXPECT_TRUE(pool.slot_state_va(3, 29).ok());
 
         const auto a2 = pool.acquire_slot();
@@ -444,7 +447,7 @@ TEST(GdnCoreTest, StatePoolLifecycleVaLayoutAndResize) {
         // Release slots 0 and 1, leaving ONLY slot 2 in use -> shrinking to 2 must refuse!
         ASSERT_EQ(pool.release_slot(0), WARP_OK);
         ASSERT_EQ(pool.release_slot(1), WARP_OK);
-        EXPECT_EQ(pool.in_use_slots(), 1);
+        EXPECT_EQ(pool.metrics().in_use_slots, 1);
         EXPECT_EQ(pool.release_slot(0), WARP_ERR_INVALID_ARG);
         EXPECT_EQ(pool.release_slot(-1), WARP_ERR_INVALID_ARG);
         EXPECT_EQ(pool.release_slot(4), WARP_ERR_INVALID_ARG);
@@ -463,7 +466,7 @@ TEST(GdnCoreTest, StatePoolLifecycleVaLayoutAndResize) {
         ASSERT_EQ(pool.release_slot(2), WARP_OK);
         ASSERT_EQ(pool.resize_slots(0), WARP_OK);
         EXPECT_EQ(pool.active_slots(), 0);
-        EXPECT_EQ(pool.mapped_pages(), 32U + 27U);
+        EXPECT_EQ(pool.metrics().mapped_pages, 32U + 27U);
         EXPECT_EQ(pool.acquire_slot().status, WARP_REFUSED_CAPACITY);
 
         // Move ctor, move assign, moved-from rejections, and explicit reset.
@@ -496,11 +499,12 @@ TEST(GdnCoreTest, StatePoolLifecycleVaLayoutAndResize) {
         auto no_spec_out = GdnStatePool::create(*res, quiescer, no_spec_cfg);
         ASSERT_TRUE(no_spec_out.ok());
         const GdnStatePool& no_spec = *no_spec_out.value;
-        EXPECT_EQ(no_spec.slot_pages(), 26U);
-        EXPECT_EQ(no_spec.commit_pages(), 0U);
+        const GdnStatePoolMetrics no_spec_metrics = no_spec.metrics();
+        EXPECT_EQ(no_spec_metrics.slot_pages, 26U);
+        EXPECT_EQ(no_spec_metrics.commit_pages, 0U);
         EXPECT_EQ(no_spec.commit_base_va(), 0ULL);
-        EXPECT_EQ(no_spec.mapped_pages(), 78U);
-        EXPECT_EQ(no_spec.vram_bytes(), gdn_vram_bytes(24, 2, 0, no_spec_cfg.layer_cfg));
+        EXPECT_EQ(no_spec_metrics.mapped_pages, 78U);
+        EXPECT_EQ(no_spec_metrics.vram_bytes, gdn_vram_bytes(24, 2, 0, no_spec_cfg.layer_cfg));
         EXPECT_EQ(no_spec.commit_row_va(0, 0, 0).status, WARP_ERR_INVALID_ARG);
     }
     driver.expect_zero_leaks();
@@ -526,12 +530,13 @@ TEST(GdnCoreTest, StatePoolInitialActiveBoundariesAndNonEmptyMoveAssign) {
         auto full_out = GdnStatePool::create(*res, quiescer, full_init_cfg);
         ASSERT_TRUE(full_out.ok()) << full_out.error;
         GdnStatePool full_pool = std::move(*full_out.value);
+        const GdnStatePoolMetrics full_metrics = full_pool.metrics();
         EXPECT_EQ(full_pool.active_slots(), 2);
-        EXPECT_EQ(full_pool.slot_pages(), 3U);
-        EXPECT_EQ(full_pool.commit_pages(), 1U);
+        EXPECT_EQ(full_metrics.slot_pages, 3U);
+        EXPECT_EQ(full_metrics.commit_pages, 1U);
         // Mapped = deferral (3) + 2 active slots (6) + commit (1) = 10 pages.
-        EXPECT_EQ(full_pool.mapped_pages(), 10U);
-        EXPECT_EQ(full_pool.vram_bytes(), gdn_vram_bytes(2, 2, 4, full_init_cfg.layer_cfg));
+        EXPECT_EQ(full_metrics.mapped_pages, 10U);
+        EXPECT_EQ(full_metrics.vram_bytes, gdn_vram_bytes(2, 2, 4, full_init_cfg.layer_cfg));
         EXPECT_EQ(driver.mapping_prot(full_pool.deferral_base_va()), VmmAccessProt::ReadWrite);
         EXPECT_EQ(driver.mapping_prot(full_pool.slot_base_va(0)), VmmAccessProt::ReadWrite);
         EXPECT_EQ(driver.mapping_prot(full_pool.slot_base_va(1)), VmmAccessProt::ReadWrite);
@@ -551,7 +556,7 @@ TEST(GdnCoreTest, StatePoolInitialActiveBoundariesAndNonEmptyMoveAssign) {
         ASSERT_TRUE(zero_out.ok()) << zero_out.error;
         GdnStatePool zero_pool = std::move(*zero_out.value);
         EXPECT_EQ(zero_pool.active_slots(), 0);
-        EXPECT_EQ(zero_pool.mapped_pages(), 4U);
+        EXPECT_EQ(zero_pool.metrics().mapped_pages, 4U);
         EXPECT_EQ(driver.mapping_prot(zero_pool.deferral_base_va()), VmmAccessProt::ReadWrite);
         EXPECT_EQ(driver.mapping_prot(zero_pool.slot_base_va(0)), VmmAccessProt::Read);
         EXPECT_EQ(driver.mapping_handle(zero_pool.slot_base_va(0)), res->zero_page_handle());
@@ -568,13 +573,13 @@ TEST(GdnCoreTest, StatePoolInitialActiveBoundariesAndNonEmptyMoveAssign) {
         EXPECT_TRUE(full_pool.valid());
         EXPECT_EQ(full_pool.deferral_base_va(), zero_pool_va);
         EXPECT_EQ(full_pool.active_slots(), 0);
-        EXPECT_EQ(full_pool.mapped_pages(), 4U);
+        EXPECT_EQ(full_pool.metrics().mapped_pages, 4U);
         EXPECT_EQ(res->in_use_pages(), 4U);
 
         // Growing the moved-in zero-init pool activates slot 0 cleanly.
         ASSERT_EQ(full_pool.resize_slots(1), WARP_OK);
         EXPECT_EQ(full_pool.active_slots(), 1);
-        EXPECT_EQ(full_pool.mapped_pages(), 7U);
+        EXPECT_EQ(full_pool.metrics().mapped_pages, 7U);
         EXPECT_EQ(driver.mapping_prot(full_pool.slot_base_va(0)), VmmAccessProt::ReadWrite);
         const auto s0 = full_pool.acquire_slot();
         ASSERT_TRUE(s0.ok());
@@ -692,31 +697,31 @@ TEST(GdnCoreTest, StatePoolDeterministicVmmFaultInjection) {
             auto out = GdnStatePool::create(*res, quiescer, small_cfg);
             ASSERT_TRUE(out.ok());
             GdnStatePool pool = std::move(*out.value);
-            ASSERT_EQ(pool.slot_pages(), 3U);
-            ASSERT_EQ(pool.mapped_pages(), 7U);
+            ASSERT_EQ(pool.metrics().slot_pages, 3U);
+            ASSERT_EQ(pool.metrics().mapped_pages, 7U);
 
             EXPECT_EQ(pool.resize_slots(3), WARP_REFUSED_CAPACITY);
             EXPECT_EQ(pool.active_slots(), 1);
-            EXPECT_EQ(pool.mapped_pages(), 7U);
+            EXPECT_EQ(pool.metrics().mapped_pages, 7U);
 
             // Raise reservoir cap and inject mid-grow MemMap fault -> clean rollback.
             res->set_max_pages(32ULL);
             driver.inject_fault(VmmOp::MemMap, 2ULL, WARP_ERR_CUDA);
             EXPECT_EQ(pool.resize_slots(3), WARP_ERR_CUDA);
             EXPECT_EQ(pool.active_slots(), 1);
-            EXPECT_EQ(pool.mapped_pages(), 7U);
+            EXPECT_EQ(pool.metrics().mapped_pages, 7U);
             EXPECT_FALSE(pool.is_poisoned());
 
             // Retry grow succeeds.
             ASSERT_EQ(pool.resize_slots(3), WARP_OK);
             EXPECT_EQ(pool.active_slots(), 3);
-            EXPECT_EQ(pool.mapped_pages(), 13U);
+            EXPECT_EQ(pool.metrics().mapped_pages, 13U);
 
             // Shrink fault on StreamSynchronize -> 0 pages unmapped.
             driver.inject_fault(VmmOp::StreamSynchronize, 1ULL, WARP_ERR_CUDA);
             EXPECT_EQ(pool.resize_slots(1), WARP_ERR_CUDA);
             EXPECT_EQ(pool.active_slots(), 3);
-            EXPECT_EQ(pool.mapped_pages(), 13U);
+            EXPECT_EQ(pool.metrics().mapped_pages, 13U);
 
             // Mid-shrink MemUnmap fault on 5th page (slot 2's 3 pages unmapped cleanly;
             // slot 1's 1st tail page unmapped, 2nd fails -> slot 2 retires, slot 1 rolls back!).
@@ -724,14 +729,14 @@ TEST(GdnCoreTest, StatePoolDeterministicVmmFaultInjection) {
             EXPECT_EQ(pool.resize_slots(1), WARP_ERR_CUDA);
             EXPECT_FALSE(pool.is_poisoned());
             EXPECT_EQ(pool.active_slots(), 2);
-            EXPECT_EQ(pool.mapped_pages(), 10U);
+            EXPECT_EQ(pool.metrics().mapped_pages, 10U);
             EXPECT_TRUE(pool.slot_state_va(1, 0).ok());
             EXPECT_EQ(pool.slot_state_va(2, 0).status, WARP_ERR_INVALID_ARG);
 
             // Retry shrink to 1 succeeds cleanly.
             ASSERT_EQ(pool.resize_slots(1), WARP_OK);
             EXPECT_EQ(pool.active_slots(), 1);
-            EXPECT_EQ(pool.mapped_pages(), 7U);
+            EXPECT_EQ(pool.metrics().mapped_pages, 7U);
 
             // Poisoning fault during shrink (MemMap restoring Zero-Page fails) locks down pool.
             ASSERT_EQ(pool.resize_slots(2), WARP_OK);
@@ -836,9 +841,9 @@ TEST(GdnCoreTest, StatePoolConcurrentAcquireReleaseResizeAndQuiescerStress) {
             if (st != WARP_OK && st != WARP_REFUSED_CAPACITY) {
                 unexpected_errors.fetch_add(1ULL, std::memory_order_relaxed);
             }
-            const int active = pool.active_slots();
-            const int in_use = pool.in_use_slots();
-            if (active < 0 || active > pool.max_slots() || in_use < 0 || in_use > active) {
+            const GdnStatePoolMetrics snap = pool.metrics();
+            if (snap.active_slots < 0 || snap.active_slots > snap.max_slots ||
+                snap.in_use_slots < 0 || snap.in_use_slots > snap.active_slots) {
                 unexpected_errors.fetch_add(1ULL, std::memory_order_relaxed);
             }
         }
@@ -850,7 +855,7 @@ TEST(GdnCoreTest, StatePoolConcurrentAcquireReleaseResizeAndQuiescerStress) {
 
         EXPECT_EQ(unexpected_errors.load(), 0ULL);
         EXPECT_GT(successful_acquires.load(), 0ULL);
-        EXPECT_EQ(pool.in_use_slots(), 0);
+        EXPECT_EQ(pool.metrics().in_use_slots, 0);
         EXPECT_FALSE(pool.is_poisoned());
     }
     driver.expect_zero_leaks();

@@ -19,6 +19,9 @@ from warp_golden.gdn_oracle import (
     GDN_HEAD_DIM,
     GDN_N_K_HEADS,
     GDN_N_V_HEADS,
+    GdnLayerConfig,
+    GdnLayerWeights,
+    NonPagedFa2Config,
     apply_partial_rope_f64,
     build_isolated_positions,
     build_isolated_prev_idx,
@@ -214,18 +217,20 @@ def test_gdn_recurrence_canonical_head_mapping_causality_and_extreme_decay() -> 
     assert np.isfinite(s_ext).all()
 
     # Error validation.
+    q_2d = q.reshape(t_len, -1)
+    bad_init = np.zeros((2, hv, dk, dv))
     with pytest.raises(GoldenError, match="invalid GDN head counts"):
         gdn_recurrence_ref(q, k, v, g, beta, n_k_heads=3, n_v_heads=8)
     with pytest.raises(GoldenError, match="eps must be positive"):
         gdn_recurrence_ref(q, k, v, g, beta, n_k_heads=hk, n_v_heads=hv, eps=0.0)
     with pytest.raises(GoldenError, match="3D tensors"):
-        gdn_recurrence_ref(q.reshape(t_len, -1), k, v, g, beta, n_k_heads=hk, n_v_heads=hv)
+        gdn_recurrence_ref(q_2d, k, v, g, beta, n_k_heads=hk, n_v_heads=hv)
     with pytest.raises(GoldenError, match="shape mismatch"):
         gdn_recurrence_ref(q, k, v[:5], g, beta, n_k_heads=hk, n_v_heads=hv)
     with pytest.raises(GoldenError, match="must match"):
         gdn_recurrence_ref(q, k, v, g[:, :4], beta, n_k_heads=hk, n_v_heads=hv)
     with pytest.raises(GoldenError, match="initial_state shape"):
-        gdn_recurrence_ref(q, k, v, g, beta, n_k_heads=hk, n_v_heads=hv, initial_state=np.zeros((2, hv, dk, dv)))
+        gdn_recurrence_ref(q, k, v, g, beta, n_k_heads=hk, n_v_heads=hv, initial_state=bad_init)
 
 
 def test_gdn_recurrence_varlen_with_initial_state() -> None:
@@ -312,165 +317,41 @@ def test_gdn_layer_ref_varlen_isolated_and_errors() -> None:
     dt_bias = rng.uniform(-1.0, 2.0, size=(hv,))
     norm_w = rng.uniform(0.5, 1.5, size=(hd,))
 
+    weights = GdnLayerWeights(conv_w=conv_w, a_log=a_log, dt_bias=dt_bias, norm_w=norm_w)
+    cfg = GdnLayerConfig(n_k_heads=hk, n_v_heads=hv, head_k_dim=hd, head_v_dim=hd)
+
     # 2D and 3D z produce identical outputs.
-    res_3d = gdn_layer_ref(
-        qkv, z_3d, a, b, conv_w, a_log, dt_bias, norm_w, n_k_heads=hk, n_v_heads=hv, head_k_dim=hd, head_v_dim=hd
-    )
-    res_2d = gdn_layer_ref(
-        qkv, z_2d, a, b, conv_w, a_log, dt_bias, norm_w, n_k_heads=hk, n_v_heads=hv, head_k_dim=hd, head_v_dim=hd
-    )
+    res_3d = gdn_layer_ref(qkv, z_3d, a, b, weights, config=cfg)
+    res_2d = gdn_layer_ref(qkv, z_2d, a, b, weights, config=cfg)
     assert np.array_equal(res_3d.out_f64, res_2d.out_f64)
 
     # Isolated fork: each question block matches standalone [STATE, Q_j], and mutating Q_1 leaves STATE/Q_0 exact.
-    iso = gdn_layer_ref(
-        qkv,
-        z_3d,
-        a,
-        b,
-        conv_w,
-        a_log,
-        dt_bias,
-        norm_w,
-        n_k_heads=hk,
-        n_v_heads=hv,
-        head_k_dim=hd,
-        head_v_dim=hd,
-        isolated_segments=(segments,),
-    )
-    solo_q0 = gdn_layer_ref(
-        qkv[:11],
-        z_3d[:11],
-        a[:11],
-        b[:11],
-        conv_w,
-        a_log,
-        dt_bias,
-        norm_w,
-        n_k_heads=hk,
-        n_v_heads=hv,
-        head_k_dim=hd,
-        head_v_dim=hd,
-    )
+    iso = gdn_layer_ref(qkv, z_3d, a, b, weights, config=cfg, isolated_segments=(segments,))
+    solo_q0 = gdn_layer_ref(qkv[:11], z_3d[:11], a[:11], b[:11], weights, config=cfg)
     q1_idx = np.r_[0:7, 11:16]
-    solo_q1 = gdn_layer_ref(
-        qkv[q1_idx],
-        z_3d[q1_idx],
-        a[q1_idx],
-        b[q1_idx],
-        conv_w,
-        a_log,
-        dt_bias,
-        norm_w,
-        n_k_heads=hk,
-        n_v_heads=hv,
-        head_k_dim=hd,
-        head_v_dim=hd,
-    )
+    solo_q1 = gdn_layer_ref(qkv[q1_idx], z_3d[q1_idx], a[q1_idx], b[q1_idx], weights, config=cfg)
     assert np.allclose(iso.out_f64[:11], solo_q0.out_f64, rtol=0.0, atol=1e-13)
     assert np.allclose(iso.out_f64[11:], solo_q1.out_f64[7:], rtol=0.0, atol=1e-13)
 
     qkv_mut = qkv.copy()
     qkv_mut[11:] += 20.0
-    iso_mut = gdn_layer_ref(
-        qkv_mut,
-        z_3d,
-        a,
-        b,
-        conv_w,
-        a_log,
-        dt_bias,
-        norm_w,
-        n_k_heads=hk,
-        n_v_heads=hv,
-        head_k_dim=hd,
-        head_v_dim=hd,
-        isolated_segments=(segments,),
-    )
+    iso_mut = gdn_layer_ref(qkv_mut, z_3d, a, b, weights, config=cfg, isolated_segments=(segments,))
     assert np.array_equal(iso_mut.out_f64[:11], iso.out_f64[:11])
     assert not np.array_equal(iso_mut.out_f64[11:], iso.out_f64[11:])
 
     # State-only isolated unit (zero question blocks) also works.
-    state_only = gdn_layer_ref(
-        qkv[:7],
-        z_3d[:7],
-        a[:7],
-        b[:7],
-        conv_w,
-        a_log,
-        dt_bias,
-        norm_w,
-        n_k_heads=hk,
-        n_v_heads=hv,
-        head_k_dim=hd,
-        head_v_dim=hd,
-        isolated_segments=((7,),),
-    )
+    state_only = gdn_layer_ref(qkv[:7], z_3d[:7], a[:7], b[:7], weights, config=cfg, isolated_segments=((7,),))
     assert np.allclose(state_only.out_f64, solo_q0.out_f64[:7], rtol=0.0, atol=1e-13)
 
     # Error checks.
     with pytest.raises(GoldenError, match="qkv shape"):
-        gdn_layer_ref(
-            qkv[:, :-1],
-            z_3d,
-            a,
-            b,
-            conv_w,
-            a_log,
-            dt_bias,
-            norm_w,
-            n_k_heads=hk,
-            n_v_heads=hv,
-            head_k_dim=hd,
-            head_v_dim=hd,
-        )
+        gdn_layer_ref(qkv[:, :-1], z_3d, a, b, weights, config=cfg)
     with pytest.raises(GoldenError, match="z shape"):
-        gdn_layer_ref(
-            qkv,
-            z_3d[:, :2, :],
-            a,
-            b,
-            conv_w,
-            a_log,
-            dt_bias,
-            norm_w,
-            n_k_heads=hk,
-            n_v_heads=hv,
-            head_k_dim=hd,
-            head_v_dim=hd,
-        )
+        gdn_layer_ref(qkv, z_3d[:, :2, :], a, b, weights, config=cfg)
     with pytest.raises(GoldenError, match="cannot be combined"):
-        gdn_layer_ref(
-            qkv,
-            z_3d,
-            a,
-            b,
-            conv_w,
-            a_log,
-            dt_bias,
-            norm_w,
-            n_k_heads=hk,
-            n_v_heads=hv,
-            head_k_dim=hd,
-            head_v_dim=hd,
-            cu_seqlens=[0, total],
-            isolated_segments=(segments,),
-        )
+        gdn_layer_ref(qkv, z_3d, a, b, weights, config=cfg, cu_seqlens=[0, total], isolated_segments=(segments,))
     with pytest.raises(GoldenError, match="total length"):
-        gdn_layer_ref(
-            qkv,
-            z_3d,
-            a,
-            b,
-            conv_w,
-            a_log,
-            dt_bias,
-            norm_w,
-            n_k_heads=hk,
-            n_v_heads=hv,
-            head_k_dim=hd,
-            head_v_dim=hd,
-            isolated_segments=((5, 5),),
-        )
+        gdn_layer_ref(qkv, z_3d, a, b, weights, config=cfg, isolated_segments=((5, 5),))
     with pytest.raises(GoldenError, match="at least one unit"):
         build_isolated_prev_idx([])
     with pytest.raises(GoldenError, match="at least a state"):
@@ -528,10 +409,11 @@ def test_partial_rope_and_nonpaged_gated_fa2_invariants() -> None:
     cu_units = np.array([0, 12, 19], dtype=np.int32)
     iso_pos = build_isolated_positions(units)
 
+    fa2_cfg = NonPagedFa2Config(rotary_dim=8)
     # 2D k/v input matches 3D k/v input bit-for-bit.
-    bidir_3d = nonpaged_gated_fa2_ref(q_proj, k, v, q_nw, k_nw, iso_pos, cu_units, cu_units, rotary_dim=8)
+    bidir_3d = nonpaged_gated_fa2_ref(q_proj, k, v, q_nw, k_nw, iso_pos, cu_units, cu_units, config=fa2_cfg)
     bidir_2d = nonpaged_gated_fa2_ref(
-        q_proj, k.reshape(total, -1), v.reshape(total, -1), q_nw, k_nw, iso_pos, cu_units, cu_units, rotary_dim=8
+        q_proj, k.reshape(total, -1), v.reshape(total, -1), q_nw, k_nw, iso_pos, cu_units, cu_units, config=fa2_cfg
     )
     assert np.array_equal(bidir_3d.o_gated_f64, bidir_2d.o_gated_f64)
 
@@ -539,7 +421,7 @@ def test_partial_rope_and_nonpaged_gated_fa2_invariants() -> None:
     v_mut_future = v.copy()
     v_mut_future[11] += 25.0
     bidir_future = nonpaged_gated_fa2_ref(
-        q_proj, k, v_mut_future, q_nw, k_nw, iso_pos, cu_units, cu_units, rotary_dim=8
+        q_proj, k, v_mut_future, q_nw, k_nw, iso_pos, cu_units, cu_units, config=fa2_cfg
     )
     assert not np.array_equal(bidir_future.o_gated_f64[0], bidir_3d.o_gated_f64[0])
     assert np.array_equal(bidir_future.o_gated_f64[12:], bidir_3d.o_gated_f64[12:])
@@ -547,19 +429,28 @@ def test_partial_rope_and_nonpaged_gated_fa2_invariants() -> None:
     # Asymmetric prune_last (including empty query sequence cu_q=[0, 0, 1]).
     sel_bidir = np.array([15], dtype=np.int32)
     prune_bidir = nonpaged_gated_fa2_ref(
-        q_proj[sel_bidir], k, v, q_nw, k_nw, iso_pos, [0, 0, 1], cu_units, q_positions=iso_pos[sel_bidir], rotary_dim=8
+        q_proj[sel_bidir],
+        k,
+        v,
+        q_nw,
+        k_nw,
+        iso_pos,
+        [0, 0, 1],
+        cu_units,
+        q_positions=iso_pos[sel_bidir],
+        config=fa2_cfg,
     )
     assert np.allclose(prune_bidir.o_gated_f64, bidir_3d.o_gated_f64[sel_bidir], rtol=0.0, atol=1e-13)
 
     # Isolated questions mask: allowed = (key == STATE) | (query == key) | (query == STATE).
     iso_res = nonpaged_gated_fa2_ref(
-        q_proj, k, v, q_nw, k_nw, iso_pos, cu_units, cu_units, isolated_segments=units, rotary_dim=8
+        q_proj, k, v, q_nw, k_nw, iso_pos, cu_units, cu_units, isolated_segments=units, config=fa2_cfg
     )
     # Mutating Q_1 ([8:12]) leaves Q_0 ([5:8]) and unit 1 ([12:19]) bit-exact, AND changes STATE ([0:5]).
     v_mut_q1 = v.copy()
     v_mut_q1[9] += 30.0
     iso_mut_q1 = nonpaged_gated_fa2_ref(
-        q_proj, k, v_mut_q1, q_nw, k_nw, iso_pos, cu_units, cu_units, isolated_segments=units, rotary_dim=8
+        q_proj, k, v_mut_q1, q_nw, k_nw, iso_pos, cu_units, cu_units, isolated_segments=units, config=fa2_cfg
     )
     assert np.array_equal(iso_mut_q1.o_gated_f64[5:8], iso_res.o_gated_f64[5:8])
     assert np.array_equal(iso_mut_q1.o_gated_f64[12:], iso_res.o_gated_f64[12:])
@@ -569,7 +460,7 @@ def test_partial_rope_and_nonpaged_gated_fa2_invariants() -> None:
     v_mut_state = v.copy()
     v_mut_state[2] += 30.0
     iso_mut_state = nonpaged_gated_fa2_ref(
-        q_proj, k, v_mut_state, q_nw, k_nw, iso_pos, cu_units, cu_units, isolated_segments=units, rotary_dim=8
+        q_proj, k, v_mut_state, q_nw, k_nw, iso_pos, cu_units, cu_units, isolated_segments=units, config=fa2_cfg
     )
     assert not np.array_equal(iso_mut_state.o_gated_f64[5:8], iso_res.o_gated_f64[5:8])
     assert not np.array_equal(iso_mut_state.o_gated_f64[8:12], iso_res.o_gated_f64[8:12])
@@ -577,7 +468,7 @@ def test_partial_rope_and_nonpaged_gated_fa2_invariants() -> None:
     v_mut_q0_end = v.copy()
     v_mut_q0_end[7] += 30.0
     iso_mut_q0 = nonpaged_gated_fa2_ref(
-        q_proj, k, v_mut_q0_end, q_nw, k_nw, iso_pos, cu_units, cu_units, isolated_segments=units, rotary_dim=8
+        q_proj, k, v_mut_q0_end, q_nw, k_nw, iso_pos, cu_units, cu_units, isolated_segments=units, config=fa2_cfg
     )
     assert not np.array_equal(iso_mut_q0.o_gated_f64[5], iso_res.o_gated_f64[5])
     assert np.array_equal(iso_mut_q0.o_gated_f64[8:12], iso_res.o_gated_f64[8:12])
@@ -595,60 +486,72 @@ def test_partial_rope_and_nonpaged_gated_fa2_invariants() -> None:
         cu_units,
         isolated_segments=units,
         q_row_offsets=sel_iso,
-        rotary_dim=8,
+        config=fa2_cfg,
     )
     assert np.allclose(iso_prune.o_gated_f64, iso_res.o_gated_f64[sel_iso], rtol=0.0, atol=1e-13)
 
 
-def test_partial_rope_and_fa2_validation_errors() -> None:
+def test_partial_rope_validation_errors() -> None:
     x = np.ones((4, 2, 16), dtype=np.float64)
+    x_2d = np.ones((4, 16), dtype=np.float64)
     pos = np.arange(4, dtype=np.int32)
+    short_pos = np.arange(3, dtype=np.int32)
     with pytest.raises(GoldenError, match="3D"):
-        apply_partial_rope_f64(np.ones((4, 16)), pos, rotary_dim=8)
+        apply_partial_rope_f64(x_2d, pos, rotary_dim=8)
     with pytest.raises(GoldenError, match="rotary_dim"):
         apply_partial_rope_f64(x, pos, rotary_dim=7)
     with pytest.raises(GoldenError, match="rope_theta"):
         apply_partial_rope_f64(x, pos, rotary_dim=8, rope_theta=0.0)
     with pytest.raises(GoldenError, match="positions shape"):
-        apply_partial_rope_f64(x, np.arange(3), rotary_dim=8)
+        apply_partial_rope_f64(x, short_pos, rotary_dim=8)
 
+
+def test_fa2_validation_errors() -> None:
+    pos = np.arange(4, dtype=np.int32)
     q_proj = np.ones((4, 4 * 2 * 16), dtype=np.float64)
     k = np.ones((4, 2, 16), dtype=np.float64)
     v = np.ones((4, 2, 16), dtype=np.float64)
     nw = np.zeros((16,), dtype=np.float64)
     cu = np.array([0, 4], dtype=np.int32)
+    fa2_cfg = NonPagedFa2Config(rotary_dim=8)
+    bad_scale_cfg = NonPagedFa2Config(attn_scale=0.0, rotary_dim=8)
+    bad_nw = np.zeros((8,), dtype=np.float64)
+    bad_q_width = np.ones((4, 15), dtype=np.float64)
+    bad_k_1d = np.ones((4,), dtype=np.float64)
+    bad_v_len = np.ones((3, 2, 16), dtype=np.float64)
+    bad_kv_heads = np.ones((4, 3, 16), dtype=np.float64)
 
     with pytest.raises(GoldenError, match="attn_scale"):
-        nonpaged_gated_fa2_ref(q_proj, k, v, nw, nw, pos, cu, cu, attn_scale=0.0, rotary_dim=8)
+        nonpaged_gated_fa2_ref(q_proj, k, v, nw, nw, pos, cu, cu, config=bad_scale_cfg)
     with pytest.raises(GoldenError, match="matching non-empty 1D"):
-        nonpaged_gated_fa2_ref(q_proj, k, v, nw, np.zeros((8,)), pos, cu, cu, rotary_dim=8)
+        nonpaged_gated_fa2_ref(q_proj, k, v, nw, bad_nw, pos, cu, cu, config=fa2_cfg)
     with pytest.raises(GoldenError, match="q_proj shape"):
-        nonpaged_gated_fa2_ref(np.ones((4, 15)), k, v, nw, nw, pos, cu, cu, rotary_dim=8)
+        nonpaged_gated_fa2_ref(bad_q_width, k, v, nw, nw, pos, cu, cu, config=fa2_cfg)
     with pytest.raises(GoldenError, match="not divisible"):
-        nonpaged_gated_fa2_ref(q_proj, np.ones((4, 15)), v, nw, nw, pos, cu, cu, rotary_dim=8)
+        nonpaged_gated_fa2_ref(q_proj, bad_q_width, v, nw, nw, pos, cu, cu, config=fa2_cfg)
     with pytest.raises(GoldenError, match="incompatible"):
-        nonpaged_gated_fa2_ref(q_proj, np.ones((4,)), v, nw, nw, pos, cu, cu, rotary_dim=8)
+        nonpaged_gated_fa2_ref(q_proj, bad_k_1d, v, nw, nw, pos, cu, cu, config=fa2_cfg)
     with pytest.raises(GoldenError, match="must match non-empty v"):
-        nonpaged_gated_fa2_ref(q_proj, k, np.ones((3, 2, 16)), nw, nw, pos, cu, cu, rotary_dim=8)
+        nonpaged_gated_fa2_ref(q_proj, k, bad_v_len, nw, nw, pos, cu, cu, config=fa2_cfg)
     with pytest.raises(GoldenError, match="divisible by n_kv"):
-        nonpaged_gated_fa2_ref(q_proj, np.ones((4, 3, 16)), np.ones((4, 3, 16)), nw, nw, pos, cu, cu, rotary_dim=8)
+        nonpaged_gated_fa2_ref(q_proj, bad_kv_heads, bad_kv_heads, nw, nw, pos, cu, cu, config=fa2_cfg)
     with pytest.raises(GoldenError, match="cu_q length"):
-        nonpaged_gated_fa2_ref(q_proj, k, v, nw, nw, pos, [0, 2, 4], cu, rotary_dim=8)
+        nonpaged_gated_fa2_ref(q_proj, k, v, nw, nw, pos, [0, 2, 4], cu, config=fa2_cfg)
     with pytest.raises(GoldenError, match="positions shape"):
-        nonpaged_gated_fa2_ref(q_proj, k, v, nw, nw, [0, 1], cu, cu, rotary_dim=8)
+        nonpaged_gated_fa2_ref(q_proj, k, v, nw, nw, [0, 1], cu, cu, config=fa2_cfg)
     with pytest.raises(GoldenError, match="q_positions or q_row_offsets"):
-        nonpaged_gated_fa2_ref(q_proj[:2], k, v, nw, nw, pos, [0, 2], cu, rotary_dim=8)
+        nonpaged_gated_fa2_ref(q_proj[:2], k, v, nw, nw, pos, [0, 2], cu, config=fa2_cfg)
     with pytest.raises(GoldenError, match="q_positions shape"):
-        nonpaged_gated_fa2_ref(q_proj[:2], k, v, nw, nw, pos, [0, 2], cu, q_positions=[0], rotary_dim=8)
+        nonpaged_gated_fa2_ref(q_proj[:2], k, v, nw, nw, pos, [0, 2], cu, q_positions=[0], config=fa2_cfg)
     with pytest.raises(GoldenError, match="q_row_offsets shape"):
-        nonpaged_gated_fa2_ref(q_proj[:2], k, v, nw, nw, pos, [0, 2], cu, q_row_offsets=[0], rotary_dim=8)
+        nonpaged_gated_fa2_ref(q_proj[:2], k, v, nw, nw, pos, [0, 2], cu, q_row_offsets=[0], config=fa2_cfg)
     with pytest.raises(GoldenError, match="q_row_offsets entries"):
-        nonpaged_gated_fa2_ref(q_proj[:2], k, v, nw, nw, pos, [0, 2], cu, q_row_offsets=[0, 9], rotary_dim=8)
+        nonpaged_gated_fa2_ref(q_proj[:2], k, v, nw, nw, pos, [0, 2], cu, q_row_offsets=[0, 9], config=fa2_cfg)
     with pytest.raises(GoldenError, match="isolated_segments cumsum"):
-        nonpaged_gated_fa2_ref(q_proj, k, v, nw, nw, pos, cu, cu, isolated_segments=((2, 1),), rotary_dim=8)
+        nonpaged_gated_fa2_ref(q_proj, k, v, nw, nw, pos, cu, cu, isolated_segments=((2, 1),), config=fa2_cfg)
     with pytest.raises(GoldenError, match="q_row_offsets is required"):
         nonpaged_gated_fa2_ref(
-            q_proj[:2], k, v, nw, nw, pos, [0, 2], cu, isolated_segments=((2, 2),), q_positions=[0, 1], rotary_dim=8
+            q_proj[:2], k, v, nw, nw, pos, [0, 2], cu, isolated_segments=((2, 2),), q_positions=[0, 1], config=fa2_cfg
         )
     with pytest.raises(GoldenError, match="outside"):
         nonpaged_gated_fa2_ref(
@@ -662,7 +565,7 @@ def test_partial_rope_and_fa2_validation_errors() -> None:
             [0, 2, 4],
             isolated_segments=((2,), (2,)),
             q_row_offsets=[3, 2],
-            rotary_dim=8,
+            config=fa2_cfg,
         )
 
 
@@ -683,17 +586,14 @@ def _assert_decode_replay_invariants(reader: Any) -> None:
     norm_w = reader.get_tensor("gdn_decode_replay.norm_w")
     cand_out_ref = reader.get_tensor("gdn_decode_replay.cand_out_ref_f32")
 
+    weights = GdnLayerWeights(conv_w=conv_w, a_log=a_log, dt_bias=dt_bias, norm_w=norm_w)
     for accept_k in (5, 8):
         joined = gdn_layer_ref(
             np.concatenate([cand_qkv[:accept_k], next_qkv], axis=0),
             np.concatenate([cand_z[:accept_k], next_z], axis=0),
             np.concatenate([cand_a[:accept_k], next_a], axis=0),
             np.concatenate([cand_b[:accept_k], next_b], axis=0),
-            conv_w,
-            a_log,
-            dt_bias,
-            norm_w,
-            gate_kind="silu",
+            weights,
             initial_state=init_state,
             initial_conv=init_conv,
         )
@@ -702,11 +602,7 @@ def _assert_decode_replay_invariants(reader: Any) -> None:
             next_z,
             next_a,
             next_b,
-            conv_w,
-            a_log,
-            dt_bias,
-            norm_w,
-            gate_kind="silu",
+            weights,
             initial_state=reader.get_tensor(f"gdn_decode_replay.accept{accept_k}_state_ref")[None],
             initial_conv=reader.get_tensor(f"gdn_decode_replay.accept{accept_k}_conv_ref")[None],
         )
