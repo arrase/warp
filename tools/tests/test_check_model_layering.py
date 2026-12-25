@@ -62,6 +62,8 @@ def test_shared_file_with_models_include_fails(tmp_path: Path) -> None:
         ("src/eval/eval_core.cpp", 'constexpr const char* kTag = "<tool_call|>";\n', "<tool_call|>"),
         ("src/golden/golden.cpp", 'constexpr const char* kTag = "<tool_response|>";\n', "<tool_response|>"),
         ("src/internal/helper.hpp", 'constexpr const char* kTag = "<|think|>";\n', "<|think|>"),
+        ("src/gdn/gdn_layout.cpp", "// pplx layout note\n", "pplx"),
+        ("src/gdn/gdn_state_pool.cpp", "// qwen4 state pool\n", "qwen4"),
     ],
 )
 def test_shared_file_with_model_name_or_dialect_tag_fails(

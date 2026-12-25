@@ -150,6 +150,12 @@ struct AttnBenchOptions {
     int iters = 50;
 };
 
+struct GdnBenchOptions {
+    int device_index = 0;
+    int warmup = 10;
+    int iters = 50;
+};
+
 struct GemmShape {
     uint64_t n = 0;
     uint64_t k = 0;
@@ -252,6 +258,7 @@ struct BenchCliParseResult {
 [[nodiscard]] BenchResult run_prober_bench(const ProberBenchOptions& options);
 [[nodiscard]] BenchResult run_vmm_bench(const VmmBenchOptions& options);
 [[nodiscard]] BenchResult run_attn_bench(const AttnBenchOptions& options);
+[[nodiscard]] BenchResult run_gdn_bench(const GdnBenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_int4_bench(const GemmInt4BenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_sm120a_bench(const GemmSm120aBenchOptions& options);

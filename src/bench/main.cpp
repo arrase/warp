@@ -55,6 +55,13 @@ warp::BenchResult run_selected_bench(const warp::BenchCliOptions& opts) {
             .iters = opts.iters,
         });
     }
+    if (opts.suite == "gdn") {
+        return warp::run_gdn_bench(warp::GdnBenchOptions{
+            .device_index = opts.device_index,
+            .warmup = opts.warmup,
+            .iters = opts.iters,
+        });
+    }
     if (opts.suite == "gemm_ref") {
         return warp::run_gemm_ref_bench(warp::GemmRefBenchOptions{
             .file_path = opts.file_path,

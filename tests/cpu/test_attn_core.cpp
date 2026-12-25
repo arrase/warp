@@ -8,8 +8,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <utility>
+#include <vector>
 
 namespace warp::attn {
 namespace {
@@ -679,6 +681,355 @@ TEST(AttnCoreTest, ActiveFlopsAndDecodeActiveBytes) {
                                        std::numeric_limits<int>::max(),
                                        std::numeric_limits<int>::max(), 0, false),
               0ULL);
+}
+
+TEST(AttnCoreTest, NonPagedConfigAndCuSeqlensValidation) {
+    EXPECT_TRUE(is_supported_phase11_nonpaged_head_dim(256));
+    for (const int hd : {-256, 0, 64, 72, 80, 128, 512}) {
+        EXPECT_FALSE(is_supported_phase11_nonpaged_head_dim(hd)) << "hd=" << hd;
+    }
+
+    const AttnNonPagedConfig base{
+        .n_head = 16,
+        .n_kv = 4,
+        .head_dim = 256,
+        .attn_scale = 0.0625F,
+        .mask = AttnNonPagedMask::BidirectionalVarlen,
+    };
+    EXPECT_EQ(validate_attn_nonpaged_config(base), WARP_OK);
+
+    AttnNonPagedConfig iso = base;
+    iso.mask = AttnNonPagedMask::IsolatedQuestions;
+    EXPECT_EQ(validate_attn_nonpaged_config(iso), WARP_OK);
+
+    for (const int bad_hd : {-16, 0, 15, 72, 255}) {
+        AttnNonPagedConfig cfg = base;
+        cfg.head_dim = bad_hd;
+        EXPECT_EQ(validate_attn_nonpaged_config(cfg), WARP_ERR_INVALID_ARG);
+    }
+    for (const std::pair<int, int> bad_heads :
+         std::array<std::pair<int, int>, 5U>{{{0, 4}, {16, 0}, {16, 3}, {17, 1}, {32, 1}}}) {
+        AttnNonPagedConfig cfg = base;
+        cfg.n_head = bad_heads.first;
+        cfg.n_kv = bad_heads.second;
+        EXPECT_EQ(validate_attn_nonpaged_config(cfg), WARP_ERR_INVALID_ARG);
+    }
+    for (const float bad_scale :
+         {0.0F, -0.0625F, std::numeric_limits<float>::quiet_NaN(),
+          std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}) {
+        AttnNonPagedConfig cfg = base;
+        cfg.attn_scale = bad_scale;
+        EXPECT_EQ(validate_attn_nonpaged_config(cfg), WARP_ERR_INVALID_ARG);
+    }
+    {
+        AttnNonPagedConfig cfg = base;
+        cfg.mask = static_cast<AttnNonPagedMask>(99U);
+        EXPECT_EQ(validate_attn_nonpaged_config(cfg), WARP_ERR_INVALID_ARG);
+    }
+
+    // Valid cu_seqlens: symmetric, prune_last, and chunked with empty Q sequences.
+    const std::array<int32_t, 4> cu_k{0, 21, 56, 73};
+    const std::array<int32_t, 4> cu_q_prune{0, 1, 2, 3};
+    const std::array<int32_t, 4> cu_q_chunk{0, 0, 12, 12};
+    EXPECT_EQ(validate_nonpaged_cu_seqlens(cu_k, cu_k, 73, 73), WARP_OK);
+    EXPECT_EQ(validate_nonpaged_cu_seqlens(cu_q_prune, cu_k, 3, 73), WARP_OK);
+    EXPECT_EQ(validate_nonpaged_cu_seqlens(cu_q_chunk, cu_k, 12, 73), WARP_OK);
+
+    // Invalid cu_seqlens cases.
+    EXPECT_EQ(validate_nonpaged_cu_seqlens(cu_k, cu_k, 0, 73), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(validate_nonpaged_cu_seqlens(cu_k, cu_k, 73, 0), WARP_ERR_INVALID_ARG);
+    const std::array<int32_t, 1> too_short{0};
+    EXPECT_EQ(validate_nonpaged_cu_seqlens(too_short, too_short, 0, 0), WARP_ERR_INVALID_ARG);
+    const std::array<int32_t, 3> mismatch{0, 21, 73};
+    EXPECT_EQ(validate_nonpaged_cu_seqlens(mismatch, cu_k, 73, 73), WARP_ERR_INVALID_ARG);
+    const std::array<int32_t, 4> bad_start{1, 21, 56, 73};
+    EXPECT_EQ(validate_nonpaged_cu_seqlens(bad_start, cu_k, 73, 73), WARP_ERR_INVALID_ARG);
+    const std::array<int32_t, 4> bad_end{0, 21, 56, 72};
+    EXPECT_EQ(validate_nonpaged_cu_seqlens(bad_end, cu_k, 73, 73), WARP_ERR_INVALID_ARG);
+    const std::array<int32_t, 4> non_mono_q{0, 30, 20, 73};
+    EXPECT_EQ(validate_nonpaged_cu_seqlens(non_mono_q, cu_k, 73, 73), WARP_ERR_INVALID_ARG);
+    const std::array<int32_t, 4> non_mono_k{0, 40, 30, 73};
+    EXPECT_EQ(validate_nonpaged_cu_seqlens(cu_q_prune, non_mono_k, 3, 73), WARP_ERR_INVALID_ARG);
+    const std::array<int32_t, 4> empty_k_seq{0, 21, 21, 73};
+    EXPECT_EQ(validate_nonpaged_cu_seqlens(cu_q_prune, empty_k_seq, 3, 73), WARP_ERR_INVALID_ARG);
+}
+
+TEST(AttnCoreTest, NonPagedVarlenTilePlannerAndFlops) {
+    // Multi-sequence full-Q with sequences spanning >1 tile (Br=64).
+    const std::array<int32_t, 4> cu_k{0, 130, 150, 220};
+    std::vector<AttnNonPagedQTileDesc> tiles;
+    ASSERT_EQ(build_nonpaged_varlen_q_tiles(cu_k, cu_k, 220, 220, tiles), WARP_OK);
+    // Seq 0 (130): 64 + 64 + 2 = 3 tiles; Seq 1 (20): 1 tile; Seq 2 (70): 64 + 6 = 2 tiles.
+    ASSERT_EQ(tiles.size(), 6U);
+    EXPECT_EQ(tiles[0].q_row_start, 0);
+    EXPECT_EQ(tiles[0].q_row_count, 64);
+    EXPECT_EQ(tiles[0].span0_k_beg, 0);
+    EXPECT_EQ(tiles[0].span0_k_end, 130);
+    EXPECT_EQ(tiles[0].span1_k_beg, 0);
+    EXPECT_EQ(tiles[0].span1_k_end, 0);
+    EXPECT_EQ(tiles[2].q_row_start, 128);
+    EXPECT_EQ(tiles[2].q_row_count, 2);
+    EXPECT_EQ(tiles[3].q_row_start, 130);
+    EXPECT_EQ(tiles[3].q_row_count, 20);
+    EXPECT_EQ(tiles[3].span0_k_beg, 130);
+    EXPECT_EQ(tiles[3].span0_k_end, 150);
+    EXPECT_EQ(tiles[5].q_row_start, 214);
+    EXPECT_EQ(tiles[5].q_row_count, 6);
+    EXPECT_EQ(tiles[5].span0_k_beg, 150);
+    EXPECT_EQ(tiles[5].span0_k_end, 220);
+
+    const double flops_full = attn_nonpaged_varlen_active_flops(16, 256, cu_k, cu_k, 220, 220);
+    const double expected_full =
+        4.0 * 16.0 * 256.0 * ((130.0 * 130.0) + (20.0 * 20.0) + (70.0 * 70.0));
+    EXPECT_DOUBLE_EQ(flops_full, expected_full);
+    EXPECT_DOUBLE_EQ(attn_nonpaged_tiles_active_flops(16, 256, tiles), expected_full);
+
+    // Asymmetric prune_last + Q-chunking with empty Q sequence skipped cleanly.
+    const std::array<int32_t, 4> cu_q_chunk{0, 0, 1, 3};
+    ASSERT_EQ(build_nonpaged_varlen_q_tiles(cu_q_chunk, cu_k, 3, 220, tiles), WARP_OK);
+    ASSERT_EQ(tiles.size(), 2U);
+    EXPECT_EQ(tiles[0].q_row_start, 0);
+    EXPECT_EQ(tiles[0].q_row_count, 1);
+    EXPECT_EQ(tiles[0].span0_k_beg, 130);
+    EXPECT_EQ(tiles[0].span0_k_end, 150);
+    EXPECT_EQ(tiles[1].q_row_start, 1);
+    EXPECT_EQ(tiles[1].q_row_count, 2);
+    EXPECT_EQ(tiles[1].span0_k_beg, 150);
+    EXPECT_EQ(tiles[1].span0_k_end, 220);
+    EXPECT_DOUBLE_EQ(attn_nonpaged_varlen_active_flops(16, 256, cu_q_chunk, cu_k, 3, 220),
+                     attn_nonpaged_tiles_active_flops(16, 256, tiles));
+
+    // Overflow-safe append_span_tiles when tile_br == INT32_MAX (no signed overflow under UBSan).
+    ASSERT_EQ(
+        build_nonpaged_varlen_q_tiles(cu_k, cu_k, 220, 220, tiles, std::numeric_limits<int>::max()),
+        WARP_OK);
+    ASSERT_EQ(tiles.size(), 3U);
+    EXPECT_EQ(tiles[0].q_row_start, 0);
+    EXPECT_EQ(tiles[0].q_row_count, 130);
+    EXPECT_EQ(tiles[1].q_row_start, 130);
+    EXPECT_EQ(tiles[1].q_row_count, 20);
+    EXPECT_EQ(tiles[2].q_row_start, 150);
+    EXPECT_EQ(tiles[2].q_row_count, 70);
+    EXPECT_DOUBLE_EQ(attn_nonpaged_tiles_active_flops(16, 256, tiles), expected_full);
+
+    // Negative cases clear tiles_out cleanly and reject negative span starts in FLOP helper.
+    EXPECT_EQ(build_nonpaged_varlen_q_tiles(cu_k, cu_k, 220, 220, tiles, 0), WARP_ERR_INVALID_ARG);
+    EXPECT_TRUE(tiles.empty());
+    EXPECT_DOUBLE_EQ(attn_nonpaged_varlen_active_flops(0, 256, cu_k, cu_k, 220, 220), 0.0);
+    EXPECT_DOUBLE_EQ(attn_nonpaged_varlen_active_flops(16, 256, cu_k, cu_k, 219, 220), 0.0);
+    const std::array<AttnNonPagedQTileDesc, 1> bad_span0_tile{AttnNonPagedQTileDesc{
+        .q_row_start = 0,
+        .q_row_count = 4,
+        .span0_k_beg = -1,
+        .span0_k_end = 10,
+        .span1_k_beg = 0,
+        .span1_k_end = 0,
+    }};
+    EXPECT_DOUBLE_EQ(attn_nonpaged_tiles_active_flops(16, 256, bad_span0_tile), 0.0);
+    const std::array<AttnNonPagedQTileDesc, 1> bad_span1_tile{AttnNonPagedQTileDesc{
+        .q_row_start = 0,
+        .q_row_count = 4,
+        .span0_k_beg = 0,
+        .span0_k_end = 10,
+        .span1_k_beg = -5,
+        .span1_k_end = 10,
+    }};
+    EXPECT_DOUBLE_EQ(attn_nonpaged_tiles_active_flops(16, 256, bad_span1_tile), 0.0);
+}
+
+TEST(AttnCoreTest, IsolatedQuestionsTilePlannerFullPruneAndChunked) {
+    // 2 units matching phase11_gdn_ref: unit0=(25, 11, 13) [49], unit1=(19, 9, 15, 7) [50].
+    const std::array<int32_t, 3> unit_offs{0, 3, 7};
+    const std::array<int32_t, 7> seg_lens{25, 11, 13, 19, 9, 15, 7};
+    constexpr int kTotalK = 99;
+
+    // 1. Full-Q tiles.
+    std::vector<AttnNonPagedQTileDesc> tiles;
+    ASSERT_EQ(build_isolated_questions_q_tiles(unit_offs, seg_lens, kTotalK, {}, tiles), WARP_OK);
+    ASSERT_EQ(tiles.size(), 7U);
+
+    // unit0 STATE [0, 25) -> [0, 49)
+    EXPECT_EQ(tiles[0].q_row_start, 0);
+    EXPECT_EQ(tiles[0].q_row_count, 25);
+    EXPECT_EQ(tiles[0].span0_k_beg, 0);
+    EXPECT_EQ(tiles[0].span0_k_end, 49);
+    EXPECT_EQ(tiles[0].span1_k_beg, 0);
+    EXPECT_EQ(tiles[0].span1_k_end, 0);
+
+    // unit0 Q0 [25, 36) -> merged [0, 36)
+    EXPECT_EQ(tiles[1].q_row_start, 25);
+    EXPECT_EQ(tiles[1].q_row_count, 11);
+    EXPECT_EQ(tiles[1].span0_k_beg, 0);
+    EXPECT_EQ(tiles[1].span0_k_end, 36);
+    EXPECT_EQ(tiles[1].span1_k_beg, 0);
+    EXPECT_EQ(tiles[1].span1_k_end, 0);
+
+    // unit0 Q1 [36, 49) -> [0, 25) U [36, 49)
+    EXPECT_EQ(tiles[2].q_row_start, 36);
+    EXPECT_EQ(tiles[2].q_row_count, 13);
+    EXPECT_EQ(tiles[2].span0_k_beg, 0);
+    EXPECT_EQ(tiles[2].span0_k_end, 25);
+    EXPECT_EQ(tiles[2].span1_k_beg, 36);
+    EXPECT_EQ(tiles[2].span1_k_end, 49);
+
+    // unit1 STATE [49, 68) -> [49, 99)
+    EXPECT_EQ(tiles[3].q_row_start, 49);
+    EXPECT_EQ(tiles[3].q_row_count, 19);
+    EXPECT_EQ(tiles[3].span0_k_beg, 49);
+    EXPECT_EQ(tiles[3].span0_k_end, 99);
+    EXPECT_EQ(tiles[3].span1_k_beg, 0);
+    EXPECT_EQ(tiles[3].span1_k_end, 0);
+
+    // unit1 Q0 [68, 77) -> merged [49, 77)
+    EXPECT_EQ(tiles[4].span0_k_beg, 49);
+    EXPECT_EQ(tiles[4].span0_k_end, 77);
+    EXPECT_EQ(tiles[4].span1_k_end, 0);
+
+    // unit1 Q1 [77, 92) -> [49, 68) U [77, 92)
+    EXPECT_EQ(tiles[5].span0_k_beg, 49);
+    EXPECT_EQ(tiles[5].span0_k_end, 68);
+    EXPECT_EQ(tiles[5].span1_k_beg, 77);
+    EXPECT_EQ(tiles[5].span1_k_end, 92);
+
+    // unit1 Q2 [92, 99) -> [49, 68) U [92, 99)
+    EXPECT_EQ(tiles[6].span0_k_beg, 49);
+    EXPECT_EQ(tiles[6].span0_k_end, 68);
+    EXPECT_EQ(tiles[6].span1_k_beg, 92);
+    EXPECT_EQ(tiles[6].span1_k_end, 99);
+
+    const double flops_full = attn_isolated_active_flops(16, 256, unit_offs, seg_lens, kTotalK);
+    const double expected_pairs = (25.0 * 49.0) + (11.0 * 36.0) + (13.0 * 38.0) + (19.0 * 50.0) +
+                                  (9.0 * 28.0) + (15.0 * 34.0) + (7.0 * 26.0);
+    EXPECT_DOUBLE_EQ(flops_full, 4.0 * 16.0 * 256.0 * expected_pairs);
+    EXPECT_DOUBLE_EQ(attn_nonpaged_tiles_active_flops(16, 256, tiles), flops_full);
+
+    // 2. Marker-only prune_last.
+    const std::array<int32_t, 5> markers{35, 48, 76, 91, 98};
+    std::vector<AttnNonPagedQTileDesc> prune_tiles;
+    ASSERT_EQ(build_isolated_questions_q_tiles(unit_offs, seg_lens, kTotalK, markers, prune_tiles),
+              WARP_OK);
+    ASSERT_EQ(prune_tiles.size(), 5U);
+    EXPECT_EQ(prune_tiles[0].q_row_start, 0);
+    EXPECT_EQ(prune_tiles[0].q_row_count, 1);
+    EXPECT_EQ(prune_tiles[0].span0_k_beg, 0);
+    EXPECT_EQ(prune_tiles[0].span0_k_end, 36);
+    EXPECT_EQ(prune_tiles[1].span0_k_beg, 0);
+    EXPECT_EQ(prune_tiles[1].span0_k_end, 25);
+    EXPECT_EQ(prune_tiles[1].span1_k_beg, 36);
+    EXPECT_EQ(prune_tiles[1].span1_k_end, 49);
+    EXPECT_EQ(prune_tiles[4].q_row_start, 4);
+    EXPECT_EQ(prune_tiles[4].span0_k_beg, 49);
+    EXPECT_EQ(prune_tiles[4].span0_k_end, 68);
+    EXPECT_EQ(prune_tiles[4].span1_k_beg, 92);
+    EXPECT_EQ(prune_tiles[4].span1_k_end, 99);
+    EXPECT_DOUBLE_EQ(attn_isolated_active_flops(16, 256, unit_offs, seg_lens, kTotalK, markers),
+                     attn_nonpaged_tiles_active_flops(16, 256, prune_tiles));
+
+    // 3. Q-chunking slice straddling segments coalesces adjacent rows up to tile_br.
+    std::vector<int32_t> chunk_offs(30U);
+    std::iota(chunk_offs.begin(), chunk_offs.end(),
+              20); // [20, 50): 5 state + 11 Q0 + 13 Q1 + 1 u1.state
+    std::vector<AttnNonPagedQTileDesc> chunk_tiles;
+    ASSERT_EQ(
+        build_isolated_questions_q_tiles(unit_offs, seg_lens, kTotalK, chunk_offs, chunk_tiles, 8),
+        WARP_OK);
+    // 5 -> [5]; 11 -> [8, 3]; 13 -> [8, 5]; 1 -> [1] => 6 tiles total.
+    ASSERT_EQ(chunk_tiles.size(), 6U);
+    EXPECT_EQ(chunk_tiles[0].q_row_start, 0);
+    EXPECT_EQ(chunk_tiles[0].q_row_count, 5);
+    EXPECT_EQ(chunk_tiles[0].span0_k_end, 49);
+    EXPECT_EQ(chunk_tiles[1].q_row_start, 5);
+    EXPECT_EQ(chunk_tiles[1].q_row_count, 8);
+    EXPECT_EQ(chunk_tiles[1].span0_k_end, 36);
+    EXPECT_EQ(chunk_tiles[5].q_row_start, 29);
+    EXPECT_EQ(chunk_tiles[5].q_row_count, 1);
+    EXPECT_EQ(chunk_tiles[5].span0_k_beg, 49);
+    EXPECT_EQ(chunk_tiles[5].span0_k_end, 99);
+    EXPECT_DOUBLE_EQ(attn_isolated_active_flops(16, 256, unit_offs, seg_lens, kTotalK, chunk_offs),
+                     attn_nonpaged_tiles_active_flops(16, 256, chunk_tiles));
+
+    // 4. Single-segment isolated unit (STATE-only, 0 questions) + INT32_MAX tile_br.
+    {
+        const std::array<int32_t, 2> state_only_units{0, 1};
+        const std::array<int32_t, 1> state_only_segs{17};
+        std::vector<AttnNonPagedQTileDesc> state_tiles;
+        ASSERT_EQ(build_isolated_questions_q_tiles(state_only_units, state_only_segs, 17, {},
+                                                   state_tiles, std::numeric_limits<int>::max()),
+                  WARP_OK);
+        ASSERT_EQ(state_tiles.size(), 1U);
+        EXPECT_EQ(state_tiles[0].q_row_start, 0);
+        EXPECT_EQ(state_tiles[0].q_row_count, 17);
+        EXPECT_EQ(state_tiles[0].span0_k_beg, 0);
+        EXPECT_EQ(state_tiles[0].span0_k_end, 17);
+        EXPECT_EQ(state_tiles[0].span1_k_beg, 0);
+        EXPECT_EQ(state_tiles[0].span1_k_end, 0);
+        EXPECT_DOUBLE_EQ(attn_isolated_active_flops(16, 256, state_only_units, state_only_segs, 17),
+                         attn_nonpaged_tiles_active_flops(16, 256, state_tiles));
+    }
+
+    // 5. Multiple markers within the same segment coalesce cleanly and honor tile_br cap.
+    {
+        const std::array<int32_t, 5> same_seg_markers{37, 41, 48, 93, 98};
+        std::vector<AttnNonPagedQTileDesc> multi_tiles;
+        ASSERT_EQ(build_isolated_questions_q_tiles(unit_offs, seg_lens, kTotalK, same_seg_markers,
+                                                   multi_tiles),
+                  WARP_OK);
+        ASSERT_EQ(multi_tiles.size(), 2U);
+        EXPECT_EQ(multi_tiles[0].q_row_start, 0);
+        EXPECT_EQ(multi_tiles[0].q_row_count, 3);
+        EXPECT_EQ(multi_tiles[0].span0_k_beg, 0);
+        EXPECT_EQ(multi_tiles[0].span0_k_end, 25);
+        EXPECT_EQ(multi_tiles[0].span1_k_beg, 36);
+        EXPECT_EQ(multi_tiles[0].span1_k_end, 49);
+        EXPECT_EQ(multi_tiles[1].q_row_start, 3);
+        EXPECT_EQ(multi_tiles[1].q_row_count, 2);
+        EXPECT_EQ(multi_tiles[1].span0_k_beg, 49);
+        EXPECT_EQ(multi_tiles[1].span0_k_end, 68);
+        EXPECT_EQ(multi_tiles[1].span1_k_beg, 92);
+        EXPECT_EQ(multi_tiles[1].span1_k_end, 99);
+        EXPECT_DOUBLE_EQ(
+            attn_isolated_active_flops(16, 256, unit_offs, seg_lens, kTotalK, same_seg_markers),
+            attn_nonpaged_tiles_active_flops(16, 256, multi_tiles));
+
+        ASSERT_EQ(build_isolated_questions_q_tiles(unit_offs, seg_lens, kTotalK, same_seg_markers,
+                                                   multi_tiles, 2),
+                  WARP_OK);
+        ASSERT_EQ(multi_tiles.size(), 3U);
+        EXPECT_EQ(multi_tiles[0].q_row_start, 0);
+        EXPECT_EQ(multi_tiles[0].q_row_count, 2);
+        EXPECT_EQ(multi_tiles[1].q_row_start, 2);
+        EXPECT_EQ(multi_tiles[1].q_row_count, 1);
+        EXPECT_EQ(multi_tiles[2].q_row_start, 3);
+        EXPECT_EQ(multi_tiles[2].q_row_count, 2);
+    }
+
+    // 6. Negative cases: non-monotonic/empty unit offsets, non-positive segment, sum mismatch,
+    // out-of-range q.
+    const std::array<int32_t, 3> bad_empty_unit{0, 0, 7};
+    EXPECT_EQ(build_isolated_questions_q_tiles(bad_empty_unit, seg_lens, kTotalK, {}, tiles),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_TRUE(tiles.empty());
+
+    const std::array<int32_t, 4> bad_non_mono_units{0, 5, 3, 7};
+    EXPECT_EQ(build_isolated_questions_q_tiles(bad_non_mono_units, seg_lens, kTotalK, {}, tiles),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_TRUE(tiles.empty());
+    EXPECT_DOUBLE_EQ(attn_isolated_active_flops(16, 256, bad_non_mono_units, seg_lens, kTotalK),
+                     0.0);
+
+    const std::array<int32_t, 7> bad_zero_seg{25, 0, 13, 19, 9, 15, 7};
+    EXPECT_EQ(build_isolated_questions_q_tiles(unit_offs, bad_zero_seg, 88, {}, tiles),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(build_isolated_questions_q_tiles(unit_offs, seg_lens, kTotalK + 1, {}, tiles),
+              WARP_ERR_INVALID_ARG);
+    const std::array<int32_t, 2> bad_q_neg{-1, 5};
+    EXPECT_EQ(build_isolated_questions_q_tiles(unit_offs, seg_lens, kTotalK, bad_q_neg, tiles),
+              WARP_ERR_INVALID_ARG);
+    const std::array<int32_t, 2> bad_q_oob{5, kTotalK};
+    EXPECT_EQ(build_isolated_questions_q_tiles(unit_offs, seg_lens, kTotalK, bad_q_oob, tiles),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_DOUBLE_EQ(attn_isolated_active_flops(16, 256, unit_offs, seg_lens, kTotalK, bad_q_oob),
+                     0.0);
 }
 
 } // namespace

@@ -29,6 +29,7 @@ AUDITED_DIRS: tuple[str, ...] = (
     "src/platform",
     "src/kernels",
     "src/attn",
+    "src/gdn",
     "src/eval",
     "src/golden",
     "src/internal",

@@ -15,12 +15,32 @@ import torch
 from safetensors.torch import load_file as load_torch_safetensors
 from transformers import AutoModel, AutoTokenizer
 from transformers.masking_utils import create_recurrent_attention_mask
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    apply_rotary_pos_emb,
+    causal_conv1d_fn,
+)
 
 from warp_golden.calibration import (
     CalibrationShardRecord,
     HessianAccumulator,
     finalize_calibration_package,
     write_layer_calibration_shard,
+)
+from warp_golden.gdn_oracle import (
+    ATTN_HEAD_DIM,
+    ATTN_N_HEAD,
+    ATTN_N_KV,
+    ATTN_ROPE_THETA,
+    ATTN_ROTARY_DIM,
+    GDN_HEAD_DIM,
+    GDN_N_K_HEADS,
+    GDN_N_V_HEADS,
+    STATE_SEGMENT,
+    build_isolated_positions,
+    build_isolated_prev_idx,
+    gdn_gates_ref,
+    gdn_layer_ref,
+    nonpaged_gated_fa2_ref,
 )
 from warp_golden.package import (
     CONFIG_FILENAME,
@@ -215,8 +235,26 @@ class _TokenizerLike(Protocol):
 class _LinearLike(Protocol):
     weight: torch.Tensor
 
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply linear projection."""
+
     def register_forward_pre_hook(self, hook: _PreHookFn) -> _HookHandle:
         """Attach a forward pre-hook receiving input tensors."""
+
+
+class _NormLike(Protocol):
+    weight: torch.Tensor
+
+    def __call__(self, *args: torch.Tensor) -> torch.Tensor:
+        """Apply normalization."""
+
+    def register_forward_hook(self, hook: Callable[..., Any]) -> _HookHandle:
+        """Attach a forward hook receiving inputs and output."""
+
+
+class _Conv1dLike(Protocol):
+    weight: torch.Tensor
+    bias: torch.Tensor | None
 
 
 class _MlpLike(Protocol):
@@ -231,6 +269,15 @@ class _LinearAttnLike(Protocol):
     in_proj_a: _LinearLike
     in_proj_b: _LinearLike
     out_proj: _LinearLike
+    conv1d: _Conv1dLike
+    A_log: torch.Tensor
+    dt_bias: torch.Tensor
+    norm: _NormLike
+    activation: str
+    forward: Callable[..., torch.Tensor]
+
+    def register_forward_pre_hook(self, hook: Callable[..., Any], *, with_kwargs: bool = False) -> _HookHandle:
+        """Attach a forward pre-hook."""
 
 
 class _SelfAttnLike(Protocol):
@@ -238,12 +285,22 @@ class _SelfAttnLike(Protocol):
     k_proj: _LinearLike
     v_proj: _LinearLike
     o_proj: _LinearLike
+    q_norm: _NormLike
+    k_norm: _NormLike
+    head_dim: int
+    scaling: float
+
+    def register_forward_pre_hook(self, hook: Callable[..., Any], *, with_kwargs: bool = False) -> _HookHandle:
+        """Attach a forward pre-hook."""
 
 
 class _DecoderLayerLike(Protocol):
     mlp: _MlpLike
     linear_attn: _LinearAttnLike
     self_attn: _SelfAttnLike
+
+    def register_forward_pre_hook(self, hook: Callable[..., Any], *, with_kwargs: bool = False) -> _HookHandle:
+        """Attach a forward pre-hook."""
 
 
 class _TextModelLike(Protocol):
@@ -332,15 +389,13 @@ def _single_token_id(tokenizer: _TokenizerLike, token: str) -> int:
     return int(ids[0])
 
 
-def _encode_prompt(
+def _encode_context_ids(
     tokenizer: _TokenizerLike,
-    codes: Sequence[str],
-    sample: _PromptSample,
+    state: str,
     *,
     separator_id: int,
-    marker_id: int,
 ) -> list[int]:
-    state_block = f"State:\n{sample.state}"
+    state_block = f"State:\n{state}"
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": state_block + CONTEXT_END},
@@ -355,10 +410,34 @@ def _encode_prompt(
     )
     cut = templated.index(CONTEXT_END)
     context_ids = [int(t) for t in tokenizer.encode(templated[:cut], add_special_tokens=False)]
-    option_lines = "\n".join(f"{code}: {desc}" for code, desc in zip(codes, sample.options, strict=False))
-    question_block = f"Question:\n{sample.instructions}\nOptions:\n{option_lines}"
+    return [*context_ids, separator_id]
+
+
+def _encode_question_ids(
+    tokenizer: _TokenizerLike,
+    codes: Sequence[str],
+    instructions: str,
+    options: Sequence[str],
+    *,
+    marker_id: int,
+) -> list[int]:
+    option_lines = "\n".join(f"{code}: {desc}" for code, desc in zip(codes, options, strict=False))
+    question_block = f"Question:\n{instructions}\nOptions:\n{option_lines}"
     question_ids = [int(t) for t in tokenizer.encode(question_block, add_special_tokens=False)]
-    return [*context_ids, separator_id, *question_ids, marker_id]
+    return [*question_ids, marker_id]
+
+
+def _encode_prompt(
+    tokenizer: _TokenizerLike,
+    codes: Sequence[str],
+    sample: _PromptSample,
+    *,
+    separator_id: int,
+    marker_id: int,
+) -> list[int]:
+    context_ids = _encode_context_ids(tokenizer, sample.state, separator_id=separator_id)
+    question_ids = _encode_question_ids(tokenizer, codes, sample.instructions, sample.options, marker_id=marker_id)
+    return [*context_ids, *question_ids]
 
 
 def _enable_noncausal_full_attention(text_model: _TextModelLike) -> None:
@@ -487,6 +566,10 @@ def _capture_calibration_shards(  # noqa: PLR0913
 def _torch_bf16_to_numpy(tensor: torch.Tensor) -> np.ndarray:
     u16 = tensor.detach().to(dtype=torch.bfloat16, device="cpu").contiguous().view(torch.uint16).numpy()
     return np.ascontiguousarray(u16.view(ml_dtypes.bfloat16))
+
+
+def _torch_f32_to_numpy(tensor: torch.Tensor) -> np.ndarray:
+    return np.ascontiguousarray(tensor.detach().to(dtype=torch.float32, device="cpu").numpy(), dtype=np.float32)
 
 
 def _fp64_linear_ref_f32(x_bf16: np.ndarray, weight: torch.Tensor) -> np.ndarray:
@@ -700,6 +783,731 @@ def capture_pplx_packages(cfg: _CaptureConfig) -> tuple[dict[str, Any], dict[str
     return cal_manifest, golden_manifest
 
 
+_INTERNAL_GDN_LAYER = 0
+_INTERNAL_ATTN_LAYERS: tuple[int, ...] = (3, 31)
+_GDN_PARITY_REL_L2_LIMIT = 5e-3
+_ATTN_PARITY_REL_L2_LIMIT = 1e-2
+_PARITY_COSINE_MIN = 0.9999
+
+
+def _rel_l2_and_cosine(got: np.ndarray, ref: np.ndarray) -> tuple[float, float]:
+    g = np.asarray(got, dtype=np.float64).reshape(-1)
+    r = np.asarray(ref, dtype=np.float64).reshape(-1)
+    r_norm = float(np.linalg.norm(r))
+    rel_l2 = float(np.linalg.norm(g - r) / r_norm) if r_norm > 0.0 else float(np.linalg.norm(g - r))
+    g_norm = float(np.linalg.norm(g))
+    if g_norm > 0.0 and r_norm > 0.0:
+        cosine = float(np.dot(g, r) / (g_norm * r_norm))
+    elif g_norm == 0.0 and r_norm == 0.0:
+        cosine = 1.0
+    else:
+        cosine = 0.0
+    return rel_l2, cosine
+
+
+def _assert_parity(label: str, got: np.ndarray, ref: np.ndarray, *, max_rel_l2: float) -> tuple[float, float]:
+    rel_l2, cosine = _rel_l2_and_cosine(got, ref)
+    if not np.isfinite(rel_l2) or not np.isfinite(cosine) or rel_l2 >= max_rel_l2 or cosine <= _PARITY_COSINE_MIN:
+        raise GoldenError(
+            f"oracle parity check failed for {label}: rel_l2={rel_l2:.6g} (limit {max_rel_l2}), "
+            f"cosine={cosine:.8f} (min {_PARITY_COSINE_MIN})"
+        )
+    return rel_l2, cosine
+
+
+_ApplyRopeFn = Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    tuple[torch.Tensor, torch.Tensor],
+]
+_apply_rotary_pos_emb: _ApplyRopeFn = cast(_ApplyRopeFn, apply_rotary_pos_emb)
+
+
+def _capture_attn_layer_tensors(
+    self_attn: _SelfAttnLike,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    attention_mask: torch.Tensor,
+    *,
+    marker_offsets: Sequence[int] | None,
+) -> dict[str, np.ndarray]:
+    """Run exact Qwen3_5Attention SDPA steps on hooked layer input and capture pre-/post-gate tensors."""
+    bsz, seq_len, _ = hidden_states.shape
+    hd = self_attn.head_dim
+    q_proj_out = self_attn.q_proj(hidden_states)
+    k_proj_out = self_attn.k_proj(hidden_states)
+    v_proj_out = self_attn.v_proj(hidden_states)
+
+    q_raw, gate = torch.chunk(q_proj_out.view(bsz, seq_len, -1, hd * 2), 2, dim=-1)
+    q_normed = self_attn.q_norm(q_raw).transpose(1, 2)
+    k_normed = self_attn.k_norm(k_proj_out.view(bsz, seq_len, -1, hd)).transpose(1, 2)
+    v_states = v_proj_out.view(bsz, seq_len, -1, hd).transpose(1, 2)
+
+    cos, sin = position_embeddings
+    q_rot, k_rot = _apply_rotary_pos_emb(q_normed, k_normed, cos, sin)
+
+    pre_gate = torch.nn.functional.scaled_dot_product_attention(
+        q_rot,
+        k_rot,
+        v_states,
+        attn_mask=attention_mask,
+        dropout_p=0.0,
+        is_causal=False,
+        scale=self_attn.scaling,
+        enable_gqa=True,
+    ).transpose(1, 2)
+    gated = pre_gate * torch.sigmoid(gate)
+
+    result: dict[str, np.ndarray] = {
+        "q_proj_out": _torch_bf16_to_numpy(q_proj_out[0]),
+        "k_proj_out": _torch_bf16_to_numpy(k_proj_out[0]),
+        "v_proj_out": _torch_bf16_to_numpy(v_proj_out[0]),
+        "q_prepped": _torch_bf16_to_numpy(q_rot.transpose(1, 2)[0]),
+        "k_prepped": _torch_bf16_to_numpy(k_rot.transpose(1, 2)[0]),
+        "attn_pre_gate_out": _torch_bf16_to_numpy(pre_gate[0]),
+        "attn_gated_out": _torch_bf16_to_numpy(gated[0]),
+    }
+
+    if marker_offsets is not None:
+        sel = torch.tensor(marker_offsets, dtype=torch.long, device=hidden_states.device)
+        sel_mask = attention_mask[:, :, sel, :] if attention_mask.shape[2] > 1 else attention_mask
+        prune_pre = torch.nn.functional.scaled_dot_product_attention(
+            q_rot[:, :, sel, :],
+            k_rot,
+            v_states,
+            attn_mask=sel_mask,
+            dropout_p=0.0,
+            is_causal=False,
+            scale=self_attn.scaling,
+            enable_gqa=True,
+        ).transpose(1, 2)
+        prune_gated = prune_pre * torch.sigmoid(gate[:, sel, :, :])
+        result["prune_last_pre_gate_out"] = _torch_bf16_to_numpy(prune_pre[0])
+        result["prune_last_gated_out"] = _torch_bf16_to_numpy(prune_gated[0])
+
+    return result
+
+
+_AttnCapturedInput = tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor]
+
+
+def _register_attn_capture_hooks(
+    text_model: _TextModelLike,
+    attn_inputs: dict[int, _AttnCapturedInput],
+    o_proj_ins: dict[int, torch.Tensor],
+) -> list[_HookHandle]:
+    handles: list[_HookHandle] = []
+    for layer_idx in _INTERNAL_ATTN_LAYERS:
+        sa = text_model.layers[layer_idx].self_attn
+
+        def _capture_sa_in(
+            _mod: object,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+            idx: int = layer_idx,
+            dst: dict[int, _AttnCapturedInput] = attn_inputs,
+        ) -> None:
+            hs = args[0] if args else kwargs["hidden_states"]
+            dst[idx] = (hs.detach(), kwargs["position_embeddings"], kwargs["attention_mask"])
+
+        def _capture_o_in(
+            _mod: object,
+            inputs: tuple[torch.Tensor, ...],
+            idx: int = layer_idx,
+            dst: dict[int, torch.Tensor] = o_proj_ins,
+        ) -> None:
+            dst[idx] = inputs[0].detach()
+
+        handles.append(sa.register_forward_pre_hook(_capture_sa_in, with_kwargs=True))
+        handles.append(sa.o_proj.register_forward_pre_hook(_capture_o_in))
+    return handles
+
+
+def _verify_and_extract_attn_captures(
+    text_model: _TextModelLike,
+    attn_inputs: dict[int, _AttnCapturedInput],
+    o_proj_ins: dict[int, torch.Tensor],
+    *,
+    last_layer_markers: Sequence[int],
+    mode_tag: str,
+) -> dict[int, dict[str, np.ndarray]]:
+    captured: dict[int, dict[str, np.ndarray]] = {}
+    for layer_idx in _INTERNAL_ATTN_LAYERS:
+        sa = text_model.layers[layer_idx].self_attn
+        hs, pos_emb, mask = attn_inputs[layer_idx]
+        markers = last_layer_markers if layer_idx == _INTERNAL_ATTN_LAYERS[-1] else None
+        cap = _capture_attn_layer_tensors(sa, hs, pos_emb, mask, marker_offsets=markers)
+        seq_len = int(hs.shape[1])
+        hooked_gated = _torch_bf16_to_numpy(o_proj_ins[layer_idx][0].reshape(seq_len, ATTN_N_HEAD, ATTN_HEAD_DIM))
+        if not np.array_equal(cap["attn_gated_out"], hooked_gated):
+            raise GoldenError(f"{mode_tag} layer {layer_idx} SDPA recompute diverged from hooked o_proj input")
+        captured[layer_idx] = cap
+    return captured
+
+
+def _compute_hf_gdn_gates(
+    la: _LinearAttnLike,
+    a: torch.Tensor,
+    b: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    g = -la.A_log.float().exp() * torch.nn.functional.softplus(a.float() + la.dt_bias)
+    beta = b.sigmoid()
+    return g, beta
+
+
+def _capture_single_separate_seq(
+    backbone: _BackboneLike,
+    seq: list[int],
+    *,
+    device: torch.device,
+) -> tuple[dict[str, np.ndarray], dict[int, dict[str, np.ndarray]]]:
+    text_model = backbone.language_model
+    la0 = text_model.layers[_INTERNAL_GDN_LAYER].linear_attn
+    l0_cur: dict[str, np.ndarray] = {}
+    attn_inputs: dict[int, _AttnCapturedInput] = {}
+    o_proj_ins: dict[int, torch.Tensor] = {}
+
+    def _capture_l0_in(_mod: object, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        hs = args[0] if args else kwargs["hidden_states"]
+        qkv = la0.in_proj_qkv(hs)
+        a_out = la0.in_proj_a(hs)
+        b_out = la0.in_proj_b(hs)
+        l0_cur["in_proj_qkv"] = _torch_bf16_to_numpy(qkv[0])
+        l0_cur["in_proj_z"] = _torch_bf16_to_numpy(la0.in_proj_z(hs)[0])
+        l0_cur["in_proj_a"] = _torch_bf16_to_numpy(a_out[0])
+        l0_cur["in_proj_b"] = _torch_bf16_to_numpy(b_out[0])
+        g_t, beta_t = _compute_hf_gdn_gates(la0, a_out, b_out)
+        l0_cur["g"] = _torch_f32_to_numpy(g_t[0])
+        l0_cur["beta"] = _torch_f32_to_numpy(beta_t[0])
+        conv_out = causal_conv1d_fn(
+            qkv.transpose(1, 2),
+            la0.conv1d.weight.squeeze(1),
+            la0.conv1d.bias,
+            activation=la0.activation,
+        ).transpose(1, 2)
+        l0_cur["conv_out"] = _torch_bf16_to_numpy(conv_out[0])
+
+    def _capture_l0_norm(_mod: object, inputs: tuple[torch.Tensor, ...], output: torch.Tensor) -> None:
+        l0_cur["core_out"] = _torch_bf16_to_numpy(inputs[0].reshape(len(seq), GDN_N_V_HEADS, GDN_HEAD_DIM))
+        l0_cur["gated_norm_out"] = _torch_bf16_to_numpy(output.reshape(len(seq), GDN_N_V_HEADS, GDN_HEAD_DIM))
+
+    handles: list[_HookHandle] = [
+        la0.register_forward_pre_hook(_capture_l0_in, with_kwargs=True),
+        la0.norm.register_forward_hook(_capture_l0_norm),
+        *_register_attn_capture_hooks(text_model, attn_inputs, o_proj_ins),
+    ]
+    try:
+        seq_ids = torch.tensor([seq], dtype=torch.long, device=device)
+        seq_mask = torch.ones_like(seq_ids)
+        with torch.inference_mode():
+            backbone(input_ids=seq_ids, attention_mask=seq_mask, use_cache=False)
+            attn_caps = _verify_and_extract_attn_captures(
+                text_model,
+                attn_inputs,
+                o_proj_ins,
+                last_layer_markers=[len(seq) - 1],
+                mode_tag="sep",
+            )
+    finally:
+        for handle in handles:
+            handle.remove()
+    return l0_cur, attn_caps
+
+
+def _run_separate_internal_capture(
+    backbone: _BackboneLike,
+    sequences: Sequence[list[int]],
+    *,
+    device: torch.device,
+) -> dict[str, np.ndarray]:
+    """Run 2 independent sequences in separate mode and pack captured Layer 0/3/31 tensors."""
+    per_seq_l0: list[dict[str, np.ndarray]] = []
+    per_seq_attn: dict[int, list[dict[str, np.ndarray]]] = {idx: [] for idx in _INTERNAL_ATTN_LAYERS}
+
+    for seq in sequences:
+        l0_cur, attn_caps = _capture_single_separate_seq(backbone, seq, device=device)
+        per_seq_l0.append(l0_cur)
+        for layer_idx in _INTERNAL_ATTN_LAYERS:
+            per_seq_attn[layer_idx].append(attn_caps[layer_idx])
+
+    lengths = [len(seq) for seq in sequences]
+    cu = np.concatenate([np.array([0], dtype=np.int32), np.cumsum(lengths, dtype=np.int32)])
+    positions = np.concatenate([np.arange(n, dtype=np.int32) for n in lengths])
+    markers_arr = (cu[1:] - 1).astype(np.int32)
+    packed: dict[str, np.ndarray] = {
+        "sep.cu_seqlens": cu,
+        "sep.positions": positions,
+        "sep.marker_offsets": markers_arr,
+        "sep.prune_cu_q": np.arange(len(sequences) + 1, dtype=np.int32),
+    }
+    for key in per_seq_l0[0]:
+        packed[f"sep.l0.{key}"] = np.ascontiguousarray(np.concatenate([d[key] for d in per_seq_l0], axis=0))
+    for layer_idx in _INTERNAL_ATTN_LAYERS:
+        for key in per_seq_attn[layer_idx][0]:
+            packed[f"sep.l{layer_idx}.{key}"] = np.ascontiguousarray(
+                np.concatenate([d[key] for d in per_seq_attn[layer_idx]], axis=0)
+            )
+    return packed
+
+
+def _build_isolated_full_attn_mask(segments: Sequence[int], device: torch.device) -> torch.Tensor:
+    segs_list: list[torch.Tensor] = [torch.full((segments[0],), STATE_SEGMENT, dtype=torch.long)]
+    for q_idx, q_len in enumerate(segments[1:]):
+        segs_list.append(torch.full((q_len,), q_idx, dtype=torch.long))
+    seg_ids = torch.cat(segs_list).to(device)
+    allowed = (
+        (seg_ids[None, :] == STATE_SEGMENT)
+        | (seg_ids[:, None] == seg_ids[None, :])
+        | (seg_ids[:, None] == STATE_SEGMENT)
+    )
+    return allowed[None, None, :, :]
+
+
+def _run_isolated_l0_capture(  # noqa: PLR0913
+    orig_fwd: Callable[..., torch.Tensor],
+    la_mod: _LinearAttnLike,
+    hidden_states: torch.Tensor,
+    *,
+    state_len: int,
+    block_ranges: Sequence[tuple[int, int]],
+    l0_capture: dict[str, np.ndarray],
+    call_args: tuple[object, ...],
+    call_kwargs: dict[str, object],
+) -> torch.Tensor:
+    total_len = int(hidden_states.shape[1])
+    qkv_full = la_mod.in_proj_qkv(hidden_states)
+    a_full = la_mod.in_proj_a(hidden_states)
+    b_full = la_mod.in_proj_b(hidden_states)
+    l0_capture["in_proj_qkv"] = _torch_bf16_to_numpy(qkv_full[0])
+    l0_capture["in_proj_z"] = _torch_bf16_to_numpy(la_mod.in_proj_z(hidden_states)[0])
+    l0_capture["in_proj_a"] = _torch_bf16_to_numpy(a_full[0])
+    l0_capture["in_proj_b"] = _torch_bf16_to_numpy(b_full[0])
+    g_full, beta_full = _compute_hf_gdn_gates(la_mod, a_full, b_full)
+    l0_capture["g"] = _torch_f32_to_numpy(g_full[0])
+    l0_capture["beta"] = _torch_f32_to_numpy(beta_full[0])
+
+    core_parts: list[torch.Tensor] = []
+    norm_parts: list[torch.Tensor] = []
+
+    def _norm_rec(_m: object, ins: tuple[torch.Tensor, ...], out: torch.Tensor) -> None:
+        core_parts.append(ins[0].detach())
+        norm_parts.append(out.detach())
+
+    rec_handle = la_mod.norm.register_forward_hook(_norm_rec)
+    try:
+        first_end = block_ranges[0][1]
+        out_full = orig_fwd(hidden_states, *call_args, **call_kwargs)
+        conv_first = causal_conv1d_fn(
+            qkv_full[:, :first_end].transpose(1, 2),
+            la_mod.conv1d.weight.squeeze(1),
+            la_mod.conv1d.bias,
+            activation=la_mod.activation,
+        ).transpose(1, 2)
+        conv_parts: list[torch.Tensor] = [conv_first[0]]
+        core_stitched: list[torch.Tensor] = [core_parts[-1].reshape(total_len, GDN_N_V_HEADS, GDN_HEAD_DIM)[:first_end]]
+        norm_stitched: list[torch.Tensor] = [norm_parts[-1].reshape(total_len, GDN_N_V_HEADS, GDN_HEAD_DIM)[:first_end]]
+
+        result = out_full.clone()
+        for b_start, b_end in block_ranges[1:]:
+            sub_hs = torch.cat([hidden_states[:, :state_len], hidden_states[:, b_start:b_end]], dim=1)
+            sub_out = orig_fwd(sub_hs, *call_args, **call_kwargs)
+            result[:, b_start:b_end] = sub_out[:, state_len:]
+
+            sub_qkv = torch.cat([qkv_full[:, :state_len], qkv_full[:, b_start:b_end]], dim=1)
+            sub_conv = causal_conv1d_fn(
+                sub_qkv.transpose(1, 2),
+                la_mod.conv1d.weight.squeeze(1),
+                la_mod.conv1d.bias,
+                activation=la_mod.activation,
+            ).transpose(1, 2)
+            conv_parts.append(sub_conv[0, state_len:])
+            sub_len = state_len + (b_end - b_start)
+            core_stitched.append(core_parts[-1].reshape(sub_len, GDN_N_V_HEADS, GDN_HEAD_DIM)[state_len:])
+            norm_stitched.append(norm_parts[-1].reshape(sub_len, GDN_N_V_HEADS, GDN_HEAD_DIM)[state_len:])
+
+        l0_capture["conv_out"] = _torch_bf16_to_numpy(torch.cat(conv_parts, dim=0))
+        l0_capture["core_out"] = _torch_bf16_to_numpy(torch.cat(core_stitched, dim=0))
+        l0_capture["gated_norm_out"] = _torch_bf16_to_numpy(torch.cat(norm_stitched, dim=0))
+        return result
+    finally:
+        rec_handle.remove()
+
+
+def _make_restarted_linear_attn(
+    orig_fwd: Callable[..., torch.Tensor],
+    la_mod: _LinearAttnLike,
+    *,
+    state_len: int,
+    block_ranges: Sequence[tuple[int, int]],
+    l0_capture: dict[str, np.ndarray] | None,
+) -> Callable[..., torch.Tensor]:
+    def _wrapper(hidden_states: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+        if l0_capture is not None:
+            return _run_isolated_l0_capture(
+                orig_fwd,
+                la_mod,
+                hidden_states,
+                state_len=state_len,
+                block_ranges=block_ranges,
+                l0_capture=l0_capture,
+                call_args=args,
+                call_kwargs=kwargs,
+            )
+        result = orig_fwd(hidden_states, *args, **kwargs).clone()
+        for b_start, b_end in block_ranges[1:]:
+            sub_hs = torch.cat([hidden_states[:, :state_len], hidden_states[:, b_start:b_end]], dim=1)
+            sub_out = orig_fwd(sub_hs, *args, **kwargs)
+            result[:, b_start:b_end] = sub_out[:, state_len:]
+        return result
+
+    return _wrapper
+
+
+def _pack_isolated_capture(
+    segments: Sequence[int],
+    marker_offsets: Sequence[int],
+    l0_capture: dict[str, np.ndarray],
+    attn_captured: dict[int, dict[str, np.ndarray]],
+) -> dict[str, np.ndarray]:
+    total_len = sum(segments)
+    packed: dict[str, np.ndarray] = {
+        "iso.segments": np.array(segments, dtype=np.int32),
+        "iso.prev_idx": build_isolated_prev_idx([segments]),
+        "iso.positions": build_isolated_positions([segments]),
+        "iso.marker_offsets": np.array(marker_offsets, dtype=np.int32),
+        "iso.prune_cu_q": np.array([0, len(marker_offsets)], dtype=np.int32),
+        "iso.cu_units": np.array([0, total_len], dtype=np.int32),
+    }
+    for key, val in l0_capture.items():
+        packed[f"iso.l0.{key}"] = val
+    for layer_idx, cap in attn_captured.items():
+        for key, val in cap.items():
+            packed[f"iso.l{layer_idx}.{key}"] = val
+    return packed
+
+
+def _run_isolated_internal_capture(
+    backbone: _BackboneLike,
+    layer_types: Sequence[str],
+    token_ids: Sequence[int],
+    segments: Sequence[int],
+    *,
+    device: torch.device,
+) -> dict[str, np.ndarray]:
+    """Run 1 shared state + 3 questions in isolated mode matching pplx_decider/model.py."""
+    text_model = backbone.language_model
+    state_len = int(segments[0])
+    positions_np = build_isolated_positions([segments])
+    iso_mask = _build_isolated_full_attn_mask(segments, device)
+
+    block_ranges: list[tuple[int, int]] = []
+    cursor = state_len
+    for q_len in segments[1:]:
+        block_ranges.append((cursor, cursor + q_len))
+        cursor += q_len
+    marker_offsets = [end - 1 for _, end in block_ranges]
+
+    l0_capture: dict[str, np.ndarray] = {}
+    attn_inputs: dict[int, _AttnCapturedInput] = {}
+    o_proj_ins: dict[int, torch.Tensor] = {}
+
+    def _set_iso_positions(
+        _mod: object,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        pos_t = torch.tensor(positions_np, dtype=torch.long, device=device)
+        kwargs["position_ids"] = pos_t.view(1, 1, -1).expand(4, 1, -1)
+        return args, kwargs
+
+    def _set_iso_mask(
+        _mod: object,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        kwargs["attention_mask"] = iso_mask
+        return args, kwargs
+
+    handles: list[_HookHandle] = [
+        text_model.register_forward_pre_hook(_set_iso_positions, with_kwargs=True),
+        *_register_attn_capture_hooks(text_model, attn_inputs, o_proj_ins),
+    ]
+    orig_forwards: list[tuple[_LinearAttnLike, Callable[..., torch.Tensor]]] = []
+
+    for layer_idx, kind in enumerate(layer_types):
+        layer = text_model.layers[layer_idx]
+        if kind == "full_attention":
+            handles.append(layer.register_forward_pre_hook(_set_iso_mask, with_kwargs=True))
+        else:
+            la = layer.linear_attn
+            orig_fwd = la.forward
+            orig_forwards.append((la, orig_fwd))
+            la.forward = _make_restarted_linear_attn(
+                orig_fwd,
+                la,
+                state_len=state_len,
+                block_ranges=block_ranges,
+                l0_capture=l0_capture if layer_idx == _INTERNAL_GDN_LAYER else None,
+            )
+
+    try:
+        ids_t = torch.tensor([token_ids], dtype=torch.long, device=device)
+        mask_t = torch.ones_like(ids_t)
+        with torch.inference_mode():
+            backbone(input_ids=ids_t, attention_mask=mask_t, use_cache=False)
+            attn_captured = _verify_and_extract_attn_captures(
+                text_model,
+                attn_inputs,
+                o_proj_ins,
+                last_layer_markers=marker_offsets,
+                mode_tag="iso",
+            )
+    finally:
+        for handle in handles:
+            handle.remove()
+        for la_mod, orig_fwd in orig_forwards:
+            la_mod.forward = orig_fwd
+
+    return _pack_isolated_capture(segments, marker_offsets, l0_capture, attn_captured)
+
+
+def _cross_check_l0_mode_parity(
+    tensors: dict[str, np.ndarray],
+    mode: str,
+    *,
+    cu_seqlens: np.ndarray | None = None,
+    prev_idx: np.ndarray | None = None,
+    isolated_segments: tuple[tuple[int, ...], ...] | None = None,
+) -> dict[str, tuple[float, float]]:
+    a_log = tensors["l0.A_log"]
+    dt_bias = tensors["l0.dt_bias"]
+    g_ref, beta_ref = gdn_gates_ref(
+        tensors[f"{mode}.l0.in_proj_a"],
+        tensors[f"{mode}.l0.in_proj_b"],
+        a_log,
+        dt_bias,
+    )
+    gdn_ref = gdn_layer_ref(
+        tensors[f"{mode}.l0.in_proj_qkv"],
+        tensors[f"{mode}.l0.in_proj_z"],
+        tensors[f"{mode}.l0.in_proj_a"],
+        tensors[f"{mode}.l0.in_proj_b"],
+        tensors["l0.conv1d_weight"],
+        a_log,
+        dt_bias,
+        tensors["l0.norm_weight"],
+        n_k_heads=GDN_N_K_HEADS,
+        n_v_heads=GDN_N_V_HEADS,
+        head_k_dim=GDN_HEAD_DIM,
+        head_v_dim=GDN_HEAD_DIM,
+        gate_kind="silu",
+        cu_seqlens=cu_seqlens,
+        prev_idx=prev_idx,
+        isolated_segments=isolated_segments,
+    )
+    checks: tuple[tuple[str, np.ndarray], ...] = (
+        ("conv_out", gdn_ref.conv_out_f64),
+        ("g", g_ref),
+        ("beta", beta_ref),
+        ("core_out", gdn_ref.core_out_f64),
+        ("gated_norm_out", gdn_ref.out_f64),
+    )
+    return {
+        f"{mode}.l0.{field}": _assert_parity(
+            f"{mode}.l0.{field}",
+            tensors[f"{mode}.l0.{field}"],
+            ref,
+            max_rel_l2=_GDN_PARITY_REL_L2_LIMIT,
+        )
+        for field, ref in checks
+    }
+
+
+def _cross_check_attn_layer_mode_parity(
+    tensors: dict[str, np.ndarray],
+    mode: str,
+    layer_idx: int,
+    *,
+    cu_seqlens: np.ndarray,
+    isolated_segments: tuple[tuple[int, ...], ...] | None = None,
+) -> dict[str, tuple[float, float]]:
+    fa2_ref = nonpaged_gated_fa2_ref(
+        tensors[f"{mode}.l{layer_idx}.q_proj_out"],
+        tensors[f"{mode}.l{layer_idx}.k_proj_out"].reshape(-1, ATTN_N_KV, ATTN_HEAD_DIM),
+        tensors[f"{mode}.l{layer_idx}.v_proj_out"].reshape(-1, ATTN_N_KV, ATTN_HEAD_DIM),
+        tensors[f"l{layer_idx}.q_norm_w"],
+        tensors[f"l{layer_idx}.k_norm_w"],
+        tensors[f"{mode}.positions"],
+        cu_seqlens,
+        cu_seqlens,
+        isolated_segments=isolated_segments,
+        rope_theta=ATTN_ROPE_THETA,
+        rotary_dim=ATTN_ROTARY_DIM,
+    )
+    checks: tuple[tuple[str, np.ndarray], ...] = (
+        ("q_prepped", fa2_ref.q_prepped_f64),
+        ("k_prepped", fa2_ref.k_prepped_f64),
+        ("attn_pre_gate_out", fa2_ref.o_pre_gate_f64),
+        ("attn_gated_out", fa2_ref.o_gated_f64),
+    )
+    return {
+        f"{mode}.l{layer_idx}.{field}": _assert_parity(
+            f"{mode}.l{layer_idx}.{field}",
+            tensors[f"{mode}.l{layer_idx}.{field}"],
+            ref,
+            max_rel_l2=_ATTN_PARITY_REL_L2_LIMIT,
+        )
+        for field, ref in checks
+    }
+
+
+def _cross_check_internal_parity(tensors: dict[str, np.ndarray]) -> dict[str, tuple[float, float]]:
+    """Cross-check captured real HF BF16/F32 tensors against clean-room pure-NumPy FP64 gdn_oracle."""
+    metrics: dict[str, tuple[float, float]] = {}
+    iso_segments = (tuple(int(s) for s in tensors["iso.segments"].tolist()),)
+
+    metrics.update(_cross_check_l0_mode_parity(tensors, "sep", cu_seqlens=tensors["sep.cu_seqlens"]))
+    metrics.update(
+        _cross_check_l0_mode_parity(
+            tensors,
+            "iso",
+            prev_idx=tensors["iso.prev_idx"],
+            isolated_segments=iso_segments,
+        )
+    )
+
+    for layer_idx in _INTERNAL_ATTN_LAYERS:
+        metrics.update(
+            _cross_check_attn_layer_mode_parity(tensors, "sep", layer_idx, cu_seqlens=tensors["sep.cu_seqlens"])
+        )
+        metrics.update(
+            _cross_check_attn_layer_mode_parity(
+                tensors,
+                "iso",
+                layer_idx,
+                cu_seqlens=tensors["iso.cu_units"],
+                isolated_segments=iso_segments,
+            )
+        )
+
+    sep_markers = tensors["sep.marker_offsets"]
+    sep_l31_prune = nonpaged_gated_fa2_ref(
+        np.ascontiguousarray(tensors["sep.l31.q_proj_out"][sep_markers]),
+        tensors["sep.l31.k_proj_out"].reshape(-1, ATTN_N_KV, ATTN_HEAD_DIM),
+        tensors["sep.l31.v_proj_out"].reshape(-1, ATTN_N_KV, ATTN_HEAD_DIM),
+        tensors["l31.q_norm_w"],
+        tensors["l31.k_norm_w"],
+        tensors["sep.positions"],
+        tensors["sep.prune_cu_q"],
+        tensors["sep.cu_seqlens"],
+        q_row_offsets=sep_markers,
+        rope_theta=ATTN_ROPE_THETA,
+        rotary_dim=ATTN_ROTARY_DIM,
+    )
+    metrics["sep.l31.prune_last_gated_out"] = _assert_parity(
+        "sep.l31.prune_last_gated_out",
+        tensors["sep.l31.prune_last_gated_out"],
+        sep_l31_prune.o_gated_f64,
+        max_rel_l2=_ATTN_PARITY_REL_L2_LIMIT,
+    )
+
+    iso_markers = tensors["iso.marker_offsets"]
+    iso_l31_prune = nonpaged_gated_fa2_ref(
+        np.ascontiguousarray(tensors["iso.l31.q_proj_out"][iso_markers]),
+        tensors["iso.l31.k_proj_out"].reshape(-1, ATTN_N_KV, ATTN_HEAD_DIM),
+        tensors["iso.l31.v_proj_out"].reshape(-1, ATTN_N_KV, ATTN_HEAD_DIM),
+        tensors["l31.q_norm_w"],
+        tensors["l31.k_norm_w"],
+        tensors["iso.positions"],
+        tensors["iso.prune_cu_q"],
+        tensors["iso.cu_units"],
+        isolated_segments=iso_segments,
+        q_row_offsets=iso_markers,
+        rope_theta=ATTN_ROPE_THETA,
+        rotary_dim=ATTN_ROTARY_DIM,
+    )
+    metrics["iso.l31.prune_last_gated_out"] = _assert_parity(
+        "iso.l31.prune_last_gated_out",
+        tensors["iso.l31.prune_last_gated_out"],
+        iso_l31_prune.o_gated_f64,
+        max_rel_l2=_ATTN_PARITY_REL_L2_LIMIT,
+    )
+    return metrics
+
+
+def capture_pplx_internal_package(
+    input_dir: Path,
+    output_dir: Path,
+    *,
+    device: str = "cuda",
+    repo_id: str = DEFAULT_PPLX_REPO_ID,
+    revision: str = "",
+) -> tuple[dict[str, Any], dict[str, tuple[float, float]]]:
+    """Capture real Layer 0/3/31 internal tensors in separate & isolated modes and cross-check gdn_oracle."""
+    input_root = input_dir.resolve()
+    if not input_root.is_dir():
+        raise GoldenError(f"input snapshot directory does not exist: {input_root}")
+
+    config_doc = load_json_object(input_root / CONFIG_FILENAME, "config")
+    text_cfg = config_doc.get("text_config")
+    if not isinstance(text_cfg, dict) or not isinstance(text_cfg.get("layer_types"), list):
+        raise GoldenError(f"{CONFIG_FILENAME} missing text_config.layer_types")
+    layer_types = [str(kind) for kind in text_cfg["layer_types"]]
+
+    decision_doc = load_json_object(input_root / DECISION_CONFIG_FILENAME, "decision-config")
+    codes = [str(code) for code in decision_doc["codes"]]
+
+    tokenizer = cast(_TokenizerLike, AutoTokenizer.from_pretrained(str(input_root)))
+    tokenizer.padding_side = "left"
+    separator_id = _single_token_id(tokenizer, SEPARATOR)
+    marker_id = _single_token_id(tokenizer, MARKER)
+
+    sep_samples = _build_prompt_samples(2, offset=20000)
+    sep_sequences = [
+        _encode_prompt(tokenizer, codes, sample, separator_id=separator_id, marker_id=marker_id)
+        for sample in sep_samples
+    ]
+
+    iso_context_ids = _encode_context_ids(tokenizer, _SCENARIO_STATES[5], separator_id=separator_id)
+    iso_question_blocks = [
+        _encode_question_ids(tokenizer, codes, instr, opts, marker_id=marker_id)
+        for instr, opts in _QUESTION_TEMPLATES[:3]
+    ]
+    iso_token_ids = [*iso_context_ids, *(tok for block in iso_question_blocks for tok in block)]
+    iso_segments = [len(iso_context_ids), *(len(block) for block in iso_question_blocks)]
+
+    torch_device = torch.device(device)
+    dtype = torch.bfloat16 if torch_device.type == "cuda" else torch.float32
+    if torch_device.type == "cuda":
+        torch.backends.cuda.enable_cudnn_sdp(enabled=False)
+    raw_model = AutoModel.from_pretrained(str(input_root), dtype=dtype, attn_implementation="sdpa")
+    raw_model.requires_grad_(requires_grad=False).eval().to(torch_device)
+    backbone: _BackboneLike = raw_model
+    _enable_noncausal_full_attention(backbone.language_model)
+
+    text_model = backbone.language_model
+    la0 = text_model.layers[_INTERNAL_GDN_LAYER].linear_attn
+    tensors: dict[str, np.ndarray] = {
+        "l0.conv1d_weight": _torch_bf16_to_numpy(la0.conv1d.weight.squeeze(1)),
+        "l0.A_log": _torch_f32_to_numpy(la0.A_log),
+        "l0.dt_bias": _torch_f32_to_numpy(la0.dt_bias),
+        "l0.norm_weight": _torch_bf16_to_numpy(la0.norm.weight),
+    }
+    for layer_idx in _INTERNAL_ATTN_LAYERS:
+        sa = text_model.layers[layer_idx].self_attn
+        tensors[f"l{layer_idx}.q_norm_w"] = _torch_bf16_to_numpy(sa.q_norm.weight)
+        tensors[f"l{layer_idx}.k_norm_w"] = _torch_bf16_to_numpy(sa.k_norm.weight)
+
+    tensors.update(_run_separate_internal_capture(backbone, sep_sequences, device=torch_device))
+    tensors.update(
+        _run_isolated_internal_capture(backbone, layer_types, iso_token_ids, iso_segments, device=torch_device)
+    )
+
+    parity = _cross_check_internal_parity(tensors)
+    eff_revision = revision or _default_revision(input_root)
+    manifest = write_package(output_dir, tensors, repo_id=repo_id, revision=eff_revision)
+    return manifest, parity
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="warp-golden-capture-pplx",
@@ -709,14 +1517,20 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cal-output",
         type=Path,
-        required=True,
+        default=None,
         help="Output directory for per-layer calibration shards.",
     )
     parser.add_argument(
         "--golden-output",
         type=Path,
-        required=True,
+        default=None,
         help="Output directory for validation golden package.",
+    )
+    parser.add_argument(
+        "--internal-output",
+        type=Path,
+        default=None,
+        help="Output directory for Phase 11 Layer 0/3/31 internal tensor capture (separate & isolated modes).",
     )
     parser.add_argument("--samples", type=int, default=DEFAULT_SAMPLES, help="Number of calibration prompts (128-512).")
     parser.add_argument("--device", default="cuda", help="PyTorch execution device (e.g. 'cuda' or 'cpu').")
@@ -740,27 +1554,48 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def run_cli(argv: list[str]) -> int:
     args = _build_parser().parse_args(argv)
-    cfg = _CaptureConfig(
-        input_dir=args.input,
-        cal_output=args.cal_output,
-        golden_output=args.golden_output,
-        samples=args.samples,
-        device=args.device,
-        batch_size=args.batch_size,
-        layers_per_pass=args.layers_per_pass,
-        repo_id=args.repo_id,
-        revision=args.revision,
-        student_t_seed=args.student_t_seed,
-    )
+    want_cal_golden = args.cal_output is not None or args.golden_output is not None
+    if want_cal_golden and (args.cal_output is None or args.golden_output is None):
+        print("error: --cal-output and --golden-output must be provided together", file=sys.stderr)
+        return 1
+    if not want_cal_golden and args.internal_output is None:
+        print("error: specify --internal-output and/or (--cal-output --golden-output)", file=sys.stderr)
+        return 1
+
     try:
-        cal_manifest, golden_manifest = capture_pplx_packages(cfg)
+        if want_cal_golden:
+            cfg = _CaptureConfig(
+                input_dir=args.input,
+                cal_output=args.cal_output,
+                golden_output=args.golden_output,
+                samples=args.samples,
+                device=args.device,
+                batch_size=args.batch_size,
+                layers_per_pass=args.layers_per_pass,
+                repo_id=args.repo_id,
+                revision=args.revision,
+                student_t_seed=args.student_t_seed,
+            )
+            cal_manifest, golden_manifest = capture_pplx_packages(cfg)
+            print(
+                f"captured calibration ({len(cal_manifest['files_sha256'])} shards, "
+                f"{len(cal_manifest['tensors'])} tensors) at {args.cal_output} and validation "
+                f"({len(golden_manifest['tensors'])} tensors) at {args.golden_output}"
+            )
+        if args.internal_output is not None:
+            internal_manifest, parity = capture_pplx_internal_package(
+                args.input,
+                args.internal_output,
+                device=args.device,
+                repo_id=args.repo_id,
+                revision=args.revision,
+            )
+            print(f"captured internal tensors ({len(internal_manifest['tensors'])} tensors) at {args.internal_output}")
+            for name, (rel_l2, cosine) in parity.items():
+                print(f"  oracle parity {name}: rel_l2={rel_l2:.6g}, cosine={cosine:.8f}")
     except GoldenError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(
-        f"captured calibration ({len(cal_manifest['files_sha256'])} shards, {len(cal_manifest['tensors'])} tensors) "
-        f"at {args.cal_output} and validation ({len(golden_manifest['tensors'])} tensors) at {args.golden_output}"
-    )
     return 0
 
 

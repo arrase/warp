@@ -1041,3 +1041,34 @@ def test_cli_generate_quant_ref_roundtrip(tmp_path: Path) -> None:
     assert "gemm_nvfp4.out_dequant_f64" in names
     assert "student_t_nu3.hidden_2560_bf16" in names
     assert "student_t_nu3.intermediate_9216_bf16" in names
+
+
+def test_cli_generate_gdn_ref_roundtrip(tmp_path: Path) -> None:
+    pkg_dir = tmp_path / "gdn_ref_pkg"
+    rc = run_cli(
+        [
+            "generate-gdn-ref",
+            "--output",
+            str(pkg_dir),
+            "--seed",
+            "20260411",
+            "--repo-id",
+            "warp/test-gdn-oracle",
+            "--revision",
+            "v0.2-s2-test",
+        ]
+    )
+    assert rc == 0
+    assert run_cli(["verify", str(pkg_dir)]) == 0
+
+    manifest = _load_manifest(pkg_dir)
+    assert manifest["repo_id"] == "warp/test-gdn-oracle"
+    assert manifest["revision"] == "v0.2-s2-test"
+    names = {entry["name"] for entry in manifest["tensors"]}
+    assert "gdn_silu_seq.out_ref_f32" in names
+    assert "gdn_sigmoid_seq.out_ref_f32" in names
+    assert "gdn_varlen_sep.final_state_ref" in names
+    assert "gdn_isolated_fork.prev_idx" in names
+    assert "gdn_decode_replay.accept5_state_ref" in names
+    assert "attn_bidir_varlen.o_prune_last_ref" in names
+    assert "attn_isolated.o_prune_last_ref" in names

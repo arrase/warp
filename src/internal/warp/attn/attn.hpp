@@ -88,6 +88,57 @@ struct AttnDecodeParams {
     size_t scratch_bytes = 0U;
 };
 
+// Non-paged Q/K preparation: de-interleave Q from [q_h | gate_h], apply (weight_offset + w)
+// per-head RMSNorm, and apply partial NeoX RoPE via RopeTab.
+// - q_rows > 0 prepares Q (requires q_proj, q_out, q_norm_w, d_q_positions).
+// - k_rows > 0 prepares K (requires k_in, k_out, k_norm_w, d_k_positions; k_out may alias k_in).
+// - At least one of q_rows or k_rows must be > 0.
+struct AttnNonPagedQkvPrepParams {
+    const __nv_bfloat16* q_proj = nullptr;
+    __nv_bfloat16* q_out = nullptr;
+    const __nv_bfloat16* q_norm_w = nullptr;
+    const int32_t* d_q_positions = nullptr;
+    int q_rows = 0;
+    int q_in_head_stride = 0; // 0 -> 2 * head_dim (interleaved [q_h | gate_h])
+
+    const __nv_bfloat16* k_in = nullptr;
+    __nv_bfloat16* k_out = nullptr;
+    const __nv_bfloat16* k_norm_w = nullptr;
+    const int32_t* d_k_positions = nullptr;
+    int k_rows = 0;
+
+    int n_head = 0;
+    int n_kv = 0;
+    int head_dim = 0;
+    float eps = 1.0e-6F;
+    float weight_offset = 1.0F;
+    warp::kernels::RopeTab rope_tab{};
+};
+
+// Non-paged bidirectional_varlen / isolated_questions FA2 with optional FP32 o * sigmoid(gate).
+// - d_tiles points to num_q_tiles device-resident AttnNonPagedQTileDesc entries.
+// - *_row_stride == 0 -> tightly packed row width in BF16 elements.
+// - gate == nullptr disables gating; for interleaved q_proj [T_q, n_head, 2 * head_dim], pass
+//   gate = q_proj + head_dim, gate_head_stride = 2 * head_dim, gate_row_stride = 0.
+struct AttnNonPagedParams {
+    const __nv_bfloat16* q = nullptr;
+    const __nv_bfloat16* k = nullptr;
+    const __nv_bfloat16* v = nullptr;
+    __nv_bfloat16* out = nullptr;
+    const __nv_bfloat16* gate = nullptr;
+    int64_t q_row_stride = 0LL;
+    int64_t k_row_stride = 0LL;
+    int64_t v_row_stride = 0LL;
+    int64_t out_row_stride = 0LL;
+    int64_t gate_row_stride = 0LL;
+    int gate_head_stride = 0;
+    int total_q = 0;
+    int total_k = 0;
+    const AttnNonPagedQTileDesc* d_tiles = nullptr;
+    int num_q_tiles = 0;
+    AttnNonPagedConfig cfg{};
+};
+
 [[nodiscard]] warp_status_t attn_prepare(const AttnLayerConfig& cfg) noexcept;
 
 [[nodiscard]] warp_status_t kv_cache_append_bf16(const AttnAppendParams& params,
@@ -101,6 +152,14 @@ struct AttnDecodeParams {
 
 [[nodiscard]] warp_status_t attn_decode_paged_bf16(const AttnDecodeParams& params,
                                                    cudaStream_t stream) noexcept;
+
+[[nodiscard]] warp_status_t attn_nonpaged_prepare(const AttnNonPagedConfig& cfg) noexcept;
+
+[[nodiscard]] warp_status_t attn_qkv_prep_gated_bf16(const AttnNonPagedQkvPrepParams& params,
+                                                     cudaStream_t stream) noexcept;
+
+[[nodiscard]] warp_status_t attn_nonpaged_bf16(const AttnNonPagedParams& params,
+                                               cudaStream_t stream) noexcept;
 
 #endif
 

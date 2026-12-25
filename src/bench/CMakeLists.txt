@@ -21,6 +21,7 @@ add_library(warp_bench STATIC
   bench_gemm_sm120a.cu
   bench_vmm.cu
   bench_attn.cu
+  bench_gdn.cu
   bench_l2.cu
   l2_flush.cu
 )
@@ -40,6 +41,7 @@ target_link_libraries(warp_bench
     warp_kernels_dense_int4
     warp_kernels_sm120a
     warp_attn
+    warp_gdn
     warp_vmm
     CUDA::cudart_static
 )

@@ -140,6 +140,7 @@ jobs:
           cmake -DTARGET_FILE=build/libwarp_kernels_dense_int4.a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_kernels_sm120a.a -DEXPECTED_ARCH=sm_120a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_attn.a -P cmake/check_kernel_stack.cmake
+          cmake -DTARGET_FILE=build/libwarp_gdn.a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_sampling_gpu.a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_convert_gpu.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
           if cmake -DTARGET_FILE=build/libwarp_kernels_sm120a.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake 2>/dev/null; then
@@ -154,6 +155,7 @@ jobs:
             build/libwarp_kernels_dense_int4.a \
             build/libwarp_kernels_sm120a.a \
             build/libwarp_attn.a \
+            build/libwarp_gdn.a \
             build/libwarp_sampling_gpu.a \
             build/libwarp_convert_gpu.a \
             --allow tools/pdl_order.allow
@@ -176,7 +178,7 @@ jobs:
               exit 1
             fi
           done
-          for target in build/libwarp_format.a build/warp-verify; do
+          for target in build/libwarp_format.a build/libwarp_gdn_host.a build/warp-verify; do
             nm_out="$(nm "${target}")"
             if grep -qE '__cudaRegisterFatBinary|cudaLaunchKernel|cudaMalloc' <<<"${nm_out}"; then
               echo "error: ${target} must remain CPU-only (found forbidden CUDA symbols)" >&2

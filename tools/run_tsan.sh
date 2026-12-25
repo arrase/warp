@@ -56,6 +56,7 @@ run_red_control
 run_clean_binary "tsan_red_control --clean" "${RED_CONTROL}" "--clean"
 
 TSAN_TARGETS=(
+  test_gdn_core
   test_spsc_and_pools
   test_c99_engine_host
   test_c99_abi
