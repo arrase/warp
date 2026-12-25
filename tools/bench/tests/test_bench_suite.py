@@ -274,10 +274,10 @@ def _make_fake_subprocess(
         if exe == "warp-bench":
             level = cmd[cmd.index("--level") + 1]
             model = cmd[cmd.index("--model") + 1] if level == "l2" else None
-            suite = "l2_gemma4_12b" if level == "l2" else cmd[cmd.index("--suite") + 1]
+            out_path = Path(cmd[cmd.index("--output") + 1])
+            suite = out_path.stem if level == "l2" else cmd[cmd.index("--suite") + 1]
             if suite == bench_fail_suite:
                 return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"{suite} boom")
-            out_path = Path(cmd[cmd.index("--output") + 1])
             doc = make_bench_doc(
                 gpu_slug=probe_fields["gpu_slug"],
                 cuda_version=probe_fields["cuda_version"],
@@ -992,10 +992,13 @@ def test_gemm_ref_filename_registry_fallback_and_validation() -> None:
             gemm_ref_filename(bad_id)
 
     assert l2_baseline_filename("gemma4:12b-it-qat") == "l2_gemma4_12b.json"
+    assert l2_baseline_filename("pplx-decider:4b") == "l2_pplx_decider_4b.json"
+    assert bench_suite.l3_baseline_filename("gemma4:12b-it-qat") == "l3_gemma4_12b.json"
+    assert bench_suite.l3_baseline_filename("pplx-decider:4b") == "l3_pplx_decider_4b.json"
     with pytest.raises(ValueError, match="unsupported L2 --model-id"):
-        l2_baseline_filename("pplx-decider:4b")
+        l2_baseline_filename("qwen4:35b-a3b")
     with pytest.raises(ValueError, match="unsupported L3 --model-id"):
-        bench_suite.l3_baseline_filename("pplx-decider:4b")
+        bench_suite.l3_baseline_filename("qwen4:35b-a3b")
 
 
 def test_single_pplx_warp_file_update_check_and_missing_baseline_failure(
@@ -1029,12 +1032,15 @@ def test_single_pplx_warp_file_update_check_and_missing_baseline_failure(
     assert (baselines_dir / "l1_gdn.json").is_file()
     assert (baselines_dir / "l1_io.json").is_file()
     assert (baselines_dir / "l1_gemm_sm120a.json").is_file()
+    assert (baselines_dir / "l2_pplx_decider_4b.json").is_file()
     assert (reference_dir / "l1_gemm_ref_pplx_decider_4b.json").is_file()
     assert not (baselines_dir / "l1_gemm_int4.json").exists()
     assert not (baselines_dir / "l2_gemma4_12b.json").exists()
 
     upd_cmds = [cmd for cmd in recorded_upd if Path(cmd[0]).name == "warp-bench"]
-    assert [cmd[cmd.index("--suite") + 1] for cmd in upd_cmds] == [
+    l1_upd_cmds = [cmd for cmd in upd_cmds if cmd[cmd.index("--level") + 1] == "l1"]
+    l2_upd_cmds = [cmd for cmd in upd_cmds if cmd[cmd.index("--level") + 1] == "l2"]
+    assert [cmd[cmd.index("--suite") + 1] for cmd in l1_upd_cmds] == [
         "prober",
         "vmm",
         "attn",
@@ -1043,9 +1049,10 @@ def test_single_pplx_warp_file_update_check_and_missing_baseline_failure(
         "gemm_ref",
         "gemm_sm120a",
     ]
-    assert not [cmd for cmd in upd_cmds if "--model" in cmd]
+    assert len(l2_upd_cmds) == 1
+    assert l2_upd_cmds[0][l2_upd_cmds[0].index("--model") + 1] == "pplx-decider:4b"
 
-    # Check skips matching per-model reference and verifies l1_gemm_sm120a.
+    # Check skips matching per-model reference and verifies l1_gemm_sm120a + l2_pplx_decider_4b.
     recorded_chk: list[list[str]] = []
     monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
     rc_chk = main(
@@ -1060,9 +1067,13 @@ def test_single_pplx_warp_file_update_check_and_missing_baseline_failure(
         ]
     )
     assert rc_chk == 0
-    assert "SKIP l1_gemm_ref" in capsys.readouterr().out
+    chk_out = capsys.readouterr().out
+    assert "SKIP l1_gemm_ref" in chk_out
+    assert "RUN l2_pplx_decider_4b" in chk_out
     chk_cmds = [cmd for cmd in recorded_chk if Path(cmd[0]).name == "warp-bench"]
-    assert [cmd[cmd.index("--suite") + 1] for cmd in chk_cmds] == [
+    l1_chk_cmds = [cmd for cmd in chk_cmds if cmd[cmd.index("--level") + 1] == "l1"]
+    l2_chk_cmds = [cmd for cmd in chk_cmds if cmd[cmd.index("--level") + 1] == "l2"]
+    assert [cmd[cmd.index("--suite") + 1] for cmd in l1_chk_cmds] == [
         "prober",
         "vmm",
         "attn",
@@ -1070,9 +1081,11 @@ def test_single_pplx_warp_file_update_check_and_missing_baseline_failure(
         "io",
         "gemm_sm120a",
     ]
-    assert chk_cmds[-1][chk_cmds[-1].index("--reference") + 1] == str(
+    assert l1_chk_cmds[-1][l1_chk_cmds[-1].index("--reference") + 1] == str(
         reference_dir / "l1_gemm_ref_pplx_decider_4b.json"
     )
+    assert len(l2_chk_cmds) == 1
+    assert l2_chk_cmds[0][l2_chk_cmds[0].index("--model") + 1] == "pplx-decider:4b"
 
     # Removing l1_gemm_sm120a.json must fail loudly in check (never silently skip).
     (baselines_dir / "l1_gemm_sm120a.json").unlink()
@@ -1099,9 +1112,9 @@ def test_multi_model_update_check_and_atomic_throttle_rejection(
     gemma4_warp = write_fake_warp(tmp_path / "gemma4.warp", b'{"model_id":"gemma4:12b-it-qat"}')
     pplx_warp = write_fake_warp(tmp_path / "pplx.warp", b'{"model_id":"pplx-decider:4b"}')
 
-    # 1. Atomic throttle rejection: if the second model's gemm_ref or gemm_sm120a throttles,
+    # 1. Atomic throttle rejection: if the second model's gemm_ref, gemm_sm120a, or l2 throttles,
     #    ZERO files from ANY suite or model may be written.
-    for late_throttled in ("l1_gemm_ref_pplx_decider_4b", "gemm_sm120a"):
+    for late_throttled in ("l1_gemm_ref_pplx_decider_4b", "gemm_sm120a", "l2_pplx_decider_4b"):
         throttled_dir = tmp_path / f"throttled_{late_throttled}"
         recorded_th: list[list[str]] = []
         monkeypatch.setattr(
@@ -1156,6 +1169,7 @@ def test_multi_model_update_check_and_atomic_throttle_rejection(
         baselines_dir / "l1_gemm_int4.json",
         baselines_dir / "l1_gemm_sm120a.json",
         baselines_dir / "l2_gemma4_12b.json",
+        baselines_dir / "l2_pplx_decider_4b.json",
         reference_dir / "l1_gemm_ref_gemma4_12b.json",
         reference_dir / "l1_gemm_ref_pplx_decider_4b.json",
     ]
@@ -1179,10 +1193,9 @@ def test_multi_model_update_check_and_atomic_throttle_rejection(
     assert l1_upd[4][l1_upd[4].index("--file") + 1] == str(gemma4_warp)
     assert l1_upd[5][l1_upd[5].index("--file") + 1] == str(gemma4_warp)
     assert l1_upd[7][l1_upd[7].index("--file") + 1] == str(pplx_warp)
-    assert len(l2_upd) == 1
-    assert l2_upd[0][l2_upd[0].index("--model") + 1] == "gemma4:12b-it-qat"
+    assert [cmd[cmd.index("--model") + 1] for cmd in l2_upd] == ["gemma4:12b-it-qat", "pplx-decider:4b"]
 
-    # 3. Second check skips BOTH matching references, runs io once, checks both GEMM suites + L2.
+    # 3. Second check skips BOTH matching references, runs io once, checks both GEMM suites + both L2s.
     recorded_chk: list[list[str]] = []
     monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
     rc_chk = main(
@@ -1215,7 +1228,7 @@ def test_multi_model_update_check_and_atomic_throttle_rejection(
     ]
     assert l1_chk[5][l1_chk[5].index("--reference") + 1] == str(reference_dir / "l1_gemm_ref_gemma4_12b.json")
     assert l1_chk[6][l1_chk[6].index("--reference") + 1] == str(reference_dir / "l1_gemm_ref_pplx_decider_4b.json")
-    assert len(l2_chk) == 1
+    assert [cmd[cmd.index("--model") + 1] for cmd in l2_chk] == ["gemma4:12b-it-qat", "pplx-decider:4b"]
 
 
 def test_suites_filtering_and_error_validation(
@@ -1323,3 +1336,67 @@ def test_suites_filtering_and_error_validation(
         rc_err = main(argv)
         assert rc_err == 1
         assert expected_err in capsys.readouterr().err
+
+
+def test_pplx_l3_update_and_check_via_bench_suite(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pplx_warp = write_fake_warp(tmp_path / "pplx.warp", b'{"model_id":"pplx-decider:4b"}')
+    warp_bin = tmp_path / "warp"
+    warp_bin.write_bytes(b"")
+    benchmarks_dir = tmp_path / "benchmarks"
+
+    recorded: list[list[str]] = []
+    base_fake = _make_fake_subprocess(recorded_cmds=recorded)
+
+    def fake_with_l3(cmd: list[str], **kwargs: Any) -> Any:
+        if len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py":
+            recorded.append(cmd)
+            out_path = Path(cmd[cmd.index("--output") + 1])
+            out_path.write_text(json.dumps(make_bench_doc(model_id="pplx-decider:4b")), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return base_fake(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_with_l3)
+    rc_upd = main(
+        [
+            "update",
+            "--warp-file",
+            str(pplx_warp),
+            "--warp-bin",
+            str(warp_bin),
+            "--suites",
+            "l2,l3",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
+    assert (baselines_dir / "l2_pplx_decider_4b.json").is_file()
+    assert (baselines_dir / "l3_pplx_decider_4b.json").is_file()
+    serve_cmds = [cmd for cmd in recorded if len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py"]
+    assert len(serve_cmds) == 1
+    assert serve_cmds[0][serve_cmds[0].index("--model") + 1] == "pplx-decider:4b"
+
+    rc_chk = main(
+        [
+            "check",
+            "--warp-file",
+            str(pplx_warp),
+            "--l3-url",
+            "http://127.0.0.1:18080",
+            "--suites",
+            "l3",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    assert "RUN l3_pplx_decider_4b" in capsys.readouterr().out

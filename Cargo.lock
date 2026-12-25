@@ -1762,15 +1762,18 @@ dependencies = [
 name = "warp-tokenizer"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "minijinja",
  "minijinja-contrib",
  "rayon",
+ "regex-syntax",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
  "tokenizers",
  "tokio",
+ "unicode-normalization-alignments",
  "warp-ffi",
 ]
 

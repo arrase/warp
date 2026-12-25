@@ -113,6 +113,26 @@ fn resolve_test_model_path() -> PathBuf {
     default_path
 }
 
+fn resolve_test_pplx_model_path() -> PathBuf {
+    if let Ok(p) = std::env::var("WARP_TEST_PPLX_MODEL") {
+        let path = PathBuf::from(p);
+        assert!(
+            path.is_file() || path.is_dir(),
+            "WARP_TEST_PPLX_MODEL does not exist: {}",
+            path.display()
+        );
+        return path;
+    }
+    let default_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.warp_golden/pplx-decider:4b.warp");
+    assert!(
+        default_path.is_file(),
+        "set WARP_TEST_PPLX_MODEL or provide {}",
+        default_path.display()
+    );
+    default_path
+}
+
 struct RawHttpResponse {
     status: u16,
     headers: HashMap<String, String>,
@@ -1022,4 +1042,227 @@ async fn gpu_e2e_07_continuous_batching_and_overload_503() {
 
     wait_for_zero_leaks(srv.addr).await;
     srv.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires sm_120 GPU and both gemma4 + pplx-decider .warp models"]
+async fn gpu_e2e_08_multimodel_coexistence_chat_and_classify() {
+    let chat_path = resolve_test_model_path();
+    let classify_path = resolve_test_pplx_model_path();
+
+    let prober = prober_run(0, 0, true).expect("warp_prober_run");
+    let engine = WarpEngine::create(&WarpEngineOptions {
+        preprobed_result: Some(prober),
+        ..Default::default()
+    })
+    .expect("warp_engine_create");
+
+    let specs = vec![
+        ModelLoadSpec {
+            path: chat_path,
+            model_id_override: None,
+            max_batch: 4,
+            max_context_tokens: 8192,
+            flags: sys::WARP_MODEL_FLAG_NONE,
+        },
+        ModelLoadSpec {
+            path: classify_path,
+            model_id_override: None,
+            max_batch: 1,
+            max_context_tokens: 32768,
+            flags: sys::WARP_MODEL_FLAG_NONE,
+        },
+    ];
+    let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));
+    let state = Arc::new(
+        AppState::from_runtime(Arc::clone(&runtime), prober, ServerRuntimeConfig::default())
+            .expect("AppState::from_runtime"),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let security_cfg = Arc::new(SecurityConfig::default());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let handle = tokio::spawn(async move {
+        let _ = serve_with_shutdown(listener, state, security_cfg, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+    });
+
+    // 1. /v1/models lists both co-resident models.
+    let (st, models) = http_json(addr, "GET", "/v1/models", None).await;
+    assert_eq!(st, 200);
+    let data = models["data"].as_array().expect("models data array");
+    assert_eq!(data.len(), 2, "expected 2 co-resident models: {models}");
+    let model_ids: Vec<String> = data
+        .iter()
+        .map(|m| m["id"].as_str().expect("model id").to_owned())
+        .collect();
+    let classify_model_id = model_ids
+        .iter()
+        .find(|id| id.contains("pplx-decider"))
+        .expect("pplx-decider model id")
+        .clone();
+    let chat_model_id = model_ids
+        .iter()
+        .find(|id| **id != classify_model_id)
+        .expect("gemma4 chat model id")
+        .clone();
+
+    // 2. /metrics verifies > 1.8 GiB free for VA_KV and host_mlocked gauges.
+    let metrics_map = scrape_metrics(addr).await;
+    let weights_bytes = metrics_map
+        .get("warp_engine_vram_weights_bytes")
+        .copied()
+        .unwrap_or(0.0) as u64;
+    assert!(weights_bytes > 0, "expected positive VRAM weights");
+    let free_for_kv = prober
+        .vram_budget_for_arenas_bytes
+        .saturating_sub(weights_bytes);
+    let min_kv_bytes: u64 = 1_932_735_283; // 1.8 GiB
+    assert!(
+        free_for_kv > min_kv_bytes,
+        "expected > 1.8 GiB free for VA_KV, got {} bytes (budget={}, weights={})",
+        free_for_kv,
+        prober.vram_budget_for_arenas_bytes,
+        weights_bytes
+    );
+    assert_eq!(
+        metrics_map
+            .get("warp_engine_host_mlocked_current_bytes")
+            .copied(),
+        Some(0.0)
+    );
+    assert!(metrics_map.contains_key("warp_engine_host_mlocked_peak_bytes"));
+
+    // 3. Capability mismatches return 400.
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/v1/classify",
+        Some(&json!({
+            "model": chat_model_id,
+            "state": "test",
+            "questions": { "q": { "type": "noul" } }
+        })),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "model": classify_model_id,
+            "messages": [{"role": "user", "content": "hi"}]
+        })),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // 4. /v1/chat/completions succeeds on co-resident Gemma 4.
+    let (st, chat_val) = http_json(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "model": chat_model_id,
+            "messages": [{"role": "user", "content": "Reply with one word: hello."}],
+            "temperature": 0.0,
+            "max_tokens": 16,
+            "enable_thinking": false
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "chat failed: {chat_val}");
+    assert!(
+        !chat_val["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 5. /v1/classify succeeds in both mode="separate" and mode="isolated" across choice, score, noul.
+    let mut mode_choices = Vec::new();
+    for mode in ["separate", "isolated"] {
+        let resp = http_request(
+            addr,
+            "POST",
+            "/v1/classify",
+            Some(&json!({
+                "model": classify_model_id,
+                "mode": mode,
+                "state": "The product arrived broken and customer support never replied.",
+                "questions": {
+                    "sentiment": {
+                        "type": "choice",
+                        "instructions": "Classify customer sentiment.",
+                        "criteria": {
+                            "positive": "Satisfied customer",
+                            "neutral": "Neither satisfied nor dissatisfied",
+                            "negative": "Dissatisfied customer"
+                        }
+                    },
+                    "satisfaction": {
+                        "type": "score",
+                        "instructions": "Rate satisfaction from 0 to 2.",
+                        "criteria": ["very unhappy", "mixed", "very happy"]
+                    },
+                    "needs_escalation": {
+                        "type": "noul",
+                        "instructions": "Does this ticket require urgent support escalation?"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(
+            resp.status,
+            200,
+            "classify mode={mode} failed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let req_id = resp
+            .headers
+            .get("x-request-id")
+            .expect("X-Request-Id")
+            .clone();
+        let val: Value = serde_json::from_slice(&resp.body).expect("classify JSON");
+        assert_eq!(val["id"], req_id);
+        assert!(req_id.starts_with("cls-"));
+        assert_eq!(val["mode"], mode);
+        assert_eq!(val["usage"]["questions"], 3);
+
+        let choice_res = &val["results"]["sentiment"];
+        assert_eq!(choice_res["type"], "choice");
+        let chosen = choice_res["choice"].as_str().unwrap().to_owned();
+        assert_eq!(chosen, "negative", "mode={mode}: {val}");
+        mode_choices.push(chosen);
+
+        let score_res = &val["results"]["satisfaction"];
+        assert_eq!(score_res["type"], "score");
+        let score_val = score_res["score"].as_f64().unwrap();
+        assert!((0.0..=2.0).contains(&score_val));
+        assert_eq!(score_res["probabilities"].as_array().unwrap().len(), 3);
+        assert_eq!(score_res["legend"].as_array().unwrap().len(), 3);
+
+        let noul_res = &val["results"]["needs_escalation"];
+        assert_eq!(noul_res["type"], "noul");
+        let p_true = noul_res["noul"].as_f64().unwrap();
+        let margin = noul_res["margin"].as_f64().unwrap();
+        assert!((0.0..=1.0).contains(&p_true));
+        assert!(margin.is_finite());
+        let p_false = noul_res["probabilities"]["false"].as_f64().unwrap();
+        assert!((p_false + p_true - 1.0).abs() < 1e-6);
+    }
+    assert_eq!(mode_choices[0], mode_choices[1]);
+
+    runtime.engine().cache_clear(None).expect("cache_clear");
+    wait_for_zero_leaks(addr).await;
+
+    drop(runtime);
+    let _ = shutdown_tx.send(());
+    handle.await.expect("server task join");
 }

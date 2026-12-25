@@ -1749,5 +1749,111 @@ TEST(BenchCliTest, RejectsInvalidGemmSm120aCombinations) {
     }
 }
 
+TEST(BenchCliTest, ParsesL2PplxDeciderFlagsCoexistFileAndCaseFilters) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("pplx-decider:4b"), std::string_view::npos);
+    EXPECT_NE(usage.find("--coexist-file"), std::string_view::npos);
+
+    const std::vector<std::string_view> minimal_args{
+        "--level", "L2", "--model", "pplx-decider:4b", "--file", "/tmp/pplx.warp",
+    };
+    const auto minimal = parse_bench_cli_args(minimal_args);
+    ASSERT_TRUE(minimal.ok()) << minimal.error;
+    EXPECT_EQ(minimal.options.level, "l2");
+    EXPECT_EQ(minimal.options.suite, "engine");
+    EXPECT_EQ(minimal.options.model_id, "pplx-decider:4b");
+    EXPECT_EQ(minimal.options.file_path, "/tmp/pplx.warp");
+    EXPECT_TRUE(minimal.options.coexist_file_path.empty());
+    EXPECT_EQ(minimal.options.warmup, kDefaultL2Warmup);
+    EXPECT_EQ(minimal.options.iters, kDefaultL2Iters);
+
+    const std::vector<std::string_view> full_args{
+        "--level",        "l2",
+        "--model",        "pplx-decider:4b",
+        "--file",         "/tmp/pplx.warp",
+        "--coexist-file", "/tmp/gemma4.warp",
+        "--cases",        "ram_parking,classify_short_m32,coexist_12b_pplx",
+        "--output",       "/tmp/l2_pplx.json",
+        "--warmup",       "2",
+        "--iters",        "5",
+    };
+    const auto full = parse_bench_cli_args(full_args);
+    ASSERT_TRUE(full.ok()) << full.error;
+    EXPECT_EQ(full.options.model_id, "pplx-decider:4b");
+    EXPECT_EQ(full.options.coexist_file_path, "/tmp/gemma4.warp");
+    EXPECT_EQ(full.options.case_filter, "ram_parking,classify_short_m32,coexist_12b_pplx");
+
+    const std::vector<std::vector<std::string_view>> invalid_pplx_cases{
+        {"--level", "l2", "--model", "pplx-decider:4b", "--file", "/tmp/pplx.warp", "--cases",
+         "pp512"},
+        {"--level", "l2", "--model", "pplx-decider:4b", "--file", "/tmp/pplx.warp", "--cases",
+         "coexist_12b_pplx"},
+        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/gemma4.warp",
+         "--coexist-file", "/tmp/pplx.warp"},
+        {"--level", "l2", "--model", "gemma4:12b-it-qat", "--file", "/tmp/gemma4.warp", "--cases",
+         "classify_short_m32"},
+        {"--level", "l2", "--model", "pplx-decider:4b", "--file", "/tmp/pplx.warp",
+         "--coexist-file", ""},
+        {"--level", "l1", "--suite", "prober", "--coexist-file", "/tmp/gemma4.warp"},
+        {"--self-test", "--coexist-file", "/tmp/gemma4.warp"},
+    };
+    for (const auto& args : invalid_pplx_cases) {
+        const auto res = parse_bench_cli_args(args);
+        EXPECT_FALSE(res.ok());
+        EXPECT_FALSE(res.error.empty());
+    }
+}
+
+TEST(L2BenchCoreTest, ParsesPplxCaseFilterAndComputesClassifyMbuAndSla) {
+    const auto all = parse_l2_case_filter("", "pplx-decider:4b");
+    ASSERT_TRUE(all.ok());
+    EXPECT_TRUE(all.value->empty());
+
+    const auto subset = parse_l2_case_filter(
+        "ram_parking,classify_multi_iso,classify_short_m32,classify_multi_iso,classify_short_noul",
+        "pplx-decider:4b");
+    ASSERT_TRUE(subset.ok()) << subset.error;
+    const std::vector<std::string> expected{
+        "classify_short_m32",
+        "classify_short_noul",
+        "classify_multi_iso",
+        "ram_parking",
+    };
+    EXPECT_EQ(*subset.value, expected);
+
+    EXPECT_FALSE(parse_l2_case_filter("pp512", "pplx-decider:4b").ok());
+    EXPECT_FALSE(parse_l2_case_filter("classify_short_m32", "gemma4:12b-it-qat").ok());
+    EXPECT_FALSE(parse_l2_case_filter("classify_short_m32", "unknown:model").ok());
+
+    // Classify MBU%: active_weight_bytes / (p50_ms * 1e6) / gddr7_bw_gbs * 100.
+    constexpr uint64_t kPplxWeights = 2'585'356'288ULL;
+    constexpr double kBw5060Ti = 423.0;
+    const double floor_ms = static_cast<double>(kPplxWeights) / (kBw5060Ti * 1e6);
+    EXPECT_NEAR(compute_l2_classify_mbu_pct(floor_ms, kBw5060Ti, kPplxWeights), 100.0, 1e-9);
+    EXPECT_NEAR(compute_l2_classify_mbu_pct(floor_ms * 2.0, kBw5060Ti, kPplxWeights), 50.0, 1e-9);
+    EXPECT_DOUBLE_EQ(compute_l2_classify_mbu_pct(0.0, kBw5060Ti, kPplxWeights), 0.0);
+    EXPECT_DOUBLE_EQ(compute_l2_classify_mbu_pct(10.0, 0.0, kPplxWeights), 0.0);
+    EXPECT_DOUBLE_EQ(compute_l2_classify_mbu_pct(10.0, kBw5060Ti, 0ULL), 0.0);
+
+    // Tier-aware P0-System1 short classify SLA limits.
+    EXPECT_DOUBLE_EQ(
+        compute_pplx_short_classify_sla_ms(static_cast<uint32_t>(WARP_TIER_32G), 1792.0, false),
+        3.0);
+    EXPECT_DOUBLE_EQ(
+        compute_pplx_short_classify_sla_ms(static_cast<uint32_t>(WARP_TIER_96G), 1792.0, true),
+        3.0);
+    EXPECT_DOUBLE_EQ(
+        compute_pplx_short_classify_sla_ms(static_cast<uint32_t>(WARP_TIER_16G), 896.0, false),
+        9.0);
+    EXPECT_DOUBLE_EQ(
+        compute_pplx_short_classify_sla_ms(static_cast<uint32_t>(WARP_TIER_24G), 672.0, true), 9.0);
+    EXPECT_DOUBLE_EQ(
+        compute_pplx_short_classify_sla_ms(static_cast<uint32_t>(WARP_TIER_16G), 423.0, true),
+        10.0);
+    EXPECT_DOUBLE_EQ(
+        compute_pplx_short_classify_sla_ms(static_cast<uint32_t>(WARP_TIER_16G), 423.0, false),
+        12.0);
+}
+
 } // namespace
 } // namespace warp

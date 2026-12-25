@@ -364,6 +364,24 @@ build_synthetic_qwen3_5_tensors(std::string_view prefix = "language_model.") {
     return tensors;
 }
 
+inline nlohmann::json make_synthetic_decision_config(size_t num_codes = 16U,
+                                                     bool include_temperature = true) {
+    nlohmann::json codes = nlohmann::json::array();
+    nlohmann::json token_ids = nlohmann::json::array();
+    for (size_t i = 0; i < num_codes; ++i) {
+        codes.push_back(std::string(1U, static_cast<char>('A' + i)));
+        token_ids.push_back(static_cast<int32_t>(32U + i));
+    }
+    nlohmann::json cfg{
+        {"codes", std::move(codes)},
+        {"token_ids", std::move(token_ids)},
+    };
+    if (include_temperature) {
+        cfg["temperature"] = 1.3302962111834522;
+    }
+    return cfg;
+}
+
 inline void write_synthetic_qwen3_5_checkpoint(const std::filesystem::path& dir,
                                                std::span<const SyntheticTensor> tensors,
                                                bool with_readout = true,
@@ -421,6 +439,8 @@ inline void write_synthetic_qwen3_5_checkpoint(const std::filesystem::path& dir,
             make_bf16_tensor(std::string(readout_key), {16U, 128U}, 77U),
         };
         write_safetensors_file(dir / "readout.safetensors", readout_tensors);
+        write_text_file(dir / "decision_config.json",
+                        make_synthetic_decision_config(16U, true).dump(2));
         if (!use_fallback_manifest) {
             const nlohmann::json manifest{
                 {"temperature", 1.3302962111834522},
@@ -428,8 +448,6 @@ inline void write_synthetic_qwen3_5_checkpoint(const std::filesystem::path& dir,
             };
             write_text_file(dir / "release-manifest.json", manifest.dump(2));
         } else {
-            write_text_file(dir / "decision_config.json",
-                            nlohmann::json({{"temperature", 1.3302962111834522}}).dump(2));
             write_text_file(
                 dir / "joint_config.json",
                 nlohmann::json({{"joint_protocol", {{"template", "joint-chunked-readout-v1"}}}})

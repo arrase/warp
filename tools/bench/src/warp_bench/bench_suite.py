@@ -45,8 +45,8 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
     "pplx-decider:4b": ModelBenchSpec(
         slug="pplx_decider_4b",
         gemm_suite="gemm_sm120a",
-        l2_baseline=None,
-        l3_baseline=None,
+        l2_baseline="l2_pplx_decider_4b.json",
+        l3_baseline="l3_pplx_decider_4b.json",
     ),
 }
 MODEL_GEMM_SUITES = frozenset(spec.gemm_suite for spec in MODEL_BENCH_SPECS.values())

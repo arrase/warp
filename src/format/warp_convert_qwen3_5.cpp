@@ -8,12 +8,14 @@
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -131,45 +133,95 @@ Result<std::string_view> detect_qwen3_5_src_prefix(const SafetensorsCheckpoint& 
 struct ReadoutManifest {
     double temperature = 0.0;
     std::string protocol;
+    std::vector<std::string> readout_codes;
+    std::vector<int32_t> readout_token_ids;
     nlohmann::json release_manifest{nullptr};
 };
 
-void extract_readout_fields(const nlohmann::json& obj, ReadoutManifest& out) {
-    if (const auto t_it = obj.find("temperature"); out.temperature <= 0.0 && t_it != obj.end()) {
-        (void)parse_positive_finite_double(*t_it, out.temperature);
+Result<bool> extract_readout_fields(const nlohmann::json& obj, std::string_view source_name,
+                                    ReadoutManifest& out) {
+    if (const auto t_it = obj.find("temperature"); t_it != obj.end() && !t_it->is_null()) {
+        double parsed_temp = 0.0;
+        if (!parse_positive_finite_double(*t_it, parsed_temp)) {
+            return Result<bool>::failure(
+                std::format("{} 'temperature' must be a finite positive number", source_name));
+        }
+        if (out.temperature <= 0.0) {
+            out.temperature = parsed_temp;
+        }
     }
     if (out.protocol.empty()) {
         out.protocol = extract_protocol_template(obj);
     }
+    return Result<bool>::success(true);
 }
 
-Result<ReadoutManifest> parse_fallback_readout_configs(const std::filesystem::path& input_dir) {
-    auto dec_res = read_optional_json_file(input_dir / "decision_config.json");
-    if (!dec_res.ok()) {
-        return Result<ReadoutManifest>::failure(std::move(dec_res.error));
+Result<bool> parse_decision_codes_and_ids(const nlohmann::json& dec_cfg, ReadoutManifest& out) {
+    const auto codes_it = dec_cfg.find("codes");
+    const auto ids_it = dec_cfg.find("token_ids");
+    if (codes_it == dec_cfg.end() || !codes_it->is_array() || codes_it->empty()) {
+        return Result<bool>::failure("decision_config.json requires a non-empty 'codes' array");
     }
-    auto jnt_res = read_optional_json_file(input_dir / "joint_config.json");
-    if (!jnt_res.ok()) {
-        return Result<ReadoutManifest>::failure(std::move(jnt_res.error));
+    if (ids_it == dec_cfg.end() || !ids_it->is_array() || ids_it->empty()) {
+        return Result<bool>::failure("decision_config.json requires a non-empty 'token_ids' array");
+    }
+    if (codes_it->size() != ids_it->size()) {
+        return Result<bool>::failure(std::format(
+            "decision_config.json 'codes' length ({}) does not match 'token_ids' length ({})",
+            codes_it->size(), ids_it->size()));
     }
 
-    ReadoutManifest out;
-    nlohmann::json combined = nlohmann::json::object();
-    if (dec_res.value->is_object()) {
-        extract_readout_fields(*dec_res.value, out);
-        combined["decision_config"] = std::move(*dec_res.value);
+    out.readout_codes.reserve(codes_it->size());
+    std::unordered_set<std::string_view> seen_codes;
+    seen_codes.reserve(codes_it->size());
+    for (size_t i = 0; i < codes_it->size(); ++i) {
+        const nlohmann::json& item = (*codes_it)[i];
+        if (!item.is_string() || item.get_ref<const std::string&>().empty()) {
+            return Result<bool>::failure(
+                std::format("decision_config.json codes[{}] must be a non-empty string", i));
+        }
+        const auto& code = item.get_ref<const std::string&>();
+        if (!seen_codes.emplace(code).second) {
+            return Result<bool>::failure(
+                std::format("decision_config.json contains duplicate code '{}'", code));
+        }
+        out.readout_codes.push_back(code);
     }
-    if (jnt_res.value->is_object()) {
-        extract_readout_fields(*jnt_res.value, out);
-        combined["joint_config"] = std::move(*jnt_res.value);
+
+    out.readout_token_ids.reserve(ids_it->size());
+    std::unordered_set<int32_t> seen_ids;
+    seen_ids.reserve(ids_it->size());
+    constexpr auto kMaxTokenId = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+    for (size_t i = 0; i < ids_it->size(); ++i) {
+        uint64_t raw_id = 0;
+        if (!parse_u64((*ids_it)[i], raw_id) || raw_id > kMaxTokenId) {
+            return Result<bool>::failure(std::format(
+                "decision_config.json token_ids[{}] must be a non-negative int32 integer", i));
+        }
+        const auto token_id = static_cast<int32_t>(raw_id);
+        if (!seen_ids.emplace(token_id).second) {
+            return Result<bool>::failure(
+                std::format("decision_config.json contains duplicate token_id {}", token_id));
+        }
+        out.readout_token_ids.push_back(token_id);
     }
-    if (!combined.empty()) {
-        out.release_manifest = std::move(combined);
-    }
-    return Result<ReadoutManifest>::success(std::move(out));
+    return Result<bool>::success(true);
 }
 
 Result<ReadoutManifest> parse_readout_manifest(const std::filesystem::path& input_dir) {
+    auto dec_res = read_json_file(input_dir / "decision_config.json");
+    if (!dec_res.ok()) {
+        return Result<ReadoutManifest>::failure(std::move(dec_res.error));
+    }
+    if (!dec_res.value->is_object()) {
+        return Result<ReadoutManifest>::failure("decision_config.json must be a JSON object");
+    }
+
+    ReadoutManifest out;
+    if (auto parsed = parse_decision_codes_and_ids(*dec_res.value, out); !parsed.ok()) {
+        return Result<ReadoutManifest>::failure(std::move(parsed.error));
+    }
+
     const std::filesystem::path manifest_path = input_dir / "release-manifest.json";
     std::error_code ec;
     const bool has_manifest = std::filesystem::exists(manifest_path, ec);
@@ -177,21 +229,43 @@ Result<ReadoutManifest> parse_readout_manifest(const std::filesystem::path& inpu
         return Result<ReadoutManifest>::failure(
             std::format("failed to inspect '{}': {}", manifest_path.string(), ec.message()));
     }
-    if (!has_manifest) {
-        return parse_fallback_readout_configs(input_dir);
+
+    if (has_manifest) {
+        auto man_res = read_json_file(manifest_path);
+        if (!man_res.ok()) {
+            return Result<ReadoutManifest>::failure(std::move(man_res.error));
+        }
+        if (!man_res.value->is_object()) {
+            return Result<ReadoutManifest>::failure("release-manifest.json must be a JSON object");
+        }
+        if (auto r = extract_readout_fields(*man_res.value, "release-manifest.json", out);
+            !r.ok()) {
+            return Result<ReadoutManifest>::failure(std::move(r.error));
+        }
+        if (auto r = extract_readout_fields(*dec_res.value, "decision_config.json", out); !r.ok()) {
+            return Result<ReadoutManifest>::failure(std::move(r.error));
+        }
+        out.release_manifest = std::move(*man_res.value);
+        return Result<ReadoutManifest>::success(std::move(out));
     }
 
-    auto man_res = read_json_file(manifest_path);
-    if (!man_res.ok()) {
-        return Result<ReadoutManifest>::failure(std::move(man_res.error));
+    if (auto r = extract_readout_fields(*dec_res.value, "decision_config.json", out); !r.ok()) {
+        return Result<ReadoutManifest>::failure(std::move(r.error));
     }
-    if (!man_res.value->is_object()) {
-        return Result<ReadoutManifest>::failure("release-manifest.json must be a JSON object");
-    }
+    nlohmann::json combined = nlohmann::json::object();
+    combined["decision_config"] = std::move(*dec_res.value);
 
-    ReadoutManifest out;
-    extract_readout_fields(*man_res.value, out);
-    out.release_manifest = std::move(*man_res.value);
+    auto jnt_res = read_optional_json_file(input_dir / "joint_config.json");
+    if (!jnt_res.ok()) {
+        return Result<ReadoutManifest>::failure(std::move(jnt_res.error));
+    }
+    if (jnt_res.value->is_object()) {
+        if (auto r = extract_readout_fields(*jnt_res.value, "joint_config.json", out); !r.ok()) {
+            return Result<ReadoutManifest>::failure(std::move(r.error));
+        }
+        combined["joint_config"] = std::move(*jnt_res.value);
+    }
+    out.release_manifest = std::move(combined);
     return Result<ReadoutManifest>::success(std::move(out));
 }
 
@@ -265,6 +339,11 @@ Result<std::optional<ReadoutPlan>> plan_qwen3_5_readout(const std::filesystem::p
             "readout.safetensors requires joint_protocol.template in release-manifest.json "
             "(or fallback joint_config.json)");
     }
+    if (manifest.readout_codes.size() != info.shape[0]) {
+        return Result<std::optional<ReadoutPlan>>::failure(std::format(
+            "decision_config.json codes count ({}) does not match readout weight rows ({})",
+            manifest.readout_codes.size(), info.shape[0]));
+    }
 
     ReadoutPlan readout;
     readout.tensor.desc.name = "readout.weight";
@@ -279,6 +358,8 @@ Result<std::optional<ReadoutPlan>> plan_qwen3_5_readout(const std::filesystem::p
     readout.source_tensor_name = info.name;
     readout.temperature = manifest.temperature;
     readout.protocol = std::move(manifest.protocol);
+    readout.readout_codes = std::move(manifest.readout_codes);
+    readout.readout_token_ids = std::move(manifest.readout_token_ids);
     readout.release_manifest = std::move(manifest.release_manifest);
     return Result<std::optional<ReadoutPlan>>::success(std::move(readout));
 }
@@ -449,6 +530,7 @@ Result<LayoutPlan> plan_qwen3_5(const ConvertOptions& options, const Safetensors
     meta_inputs.default_model_id =
         std::string(has_readout ? kDefaultQwen35DeciderModelId : kDefaultQwen35TextModelId);
     meta_inputs.default_upstream_repo = std::string(kDefaultQwen35Repo);
+    meta_inputs.pipeline = has_readout ? "A_system1" : "A";
     meta_inputs.embed_placement = "pinned_ram";
     meta_inputs.capabilities = nlohmann::json{
         {"chat", !has_readout},
@@ -461,6 +543,11 @@ Result<LayoutPlan> plan_qwen3_5(const ConvertOptions& options, const Safetensors
         {"readout_fast_path", has_readout},
         {"tie_word_embeddings", has_readout ? false : cfg.tie_word_embeddings},
     };
+    if (has_readout) {
+        meta_inputs.capabilities["classify_modes"] =
+            nlohmann::json::array({"choice", "score", "noul"});
+        meta_inputs.capabilities["max_options"] = plan.readout_plan->readout_codes.size();
+    }
 
     plan.dense_plan.reserve(static_cast<size_t>((cfg.num_hidden_layers * 14ULL) + 1ULL));
 

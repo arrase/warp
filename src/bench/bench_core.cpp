@@ -239,7 +239,7 @@ struct IntFlagSpec {
     std::string_view error_msg;
 };
 
-constexpr auto kL2ValidCases = std::to_array<std::string_view>({
+constexpr auto kL2GemmaValidCases = std::to_array<std::string_view>({
     "pp512",
     "pp4096",
     "pp32768",
@@ -252,6 +252,18 @@ constexpr auto kL2ValidCases = std::to_array<std::string_view>({
     "tg512_b4",
     "tg128_b1_llg_json",
     "tg128_b1_llg_tools",
+});
+
+constexpr auto kL2PplxValidCases = std::to_array<std::string_view>({
+    "classify_short_m32",
+    "classify_short_noul",
+    "classify_choice_4",
+    "classify_opts_255",
+    "classify_multi_sep",
+    "classify_multi_iso",
+    "classify_ctx_4096",
+    "ram_parking",
+    "coexist_12b_pplx",
 });
 
 constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
@@ -274,6 +286,11 @@ constexpr auto kStringFlags = std::to_array<StringFlagSpec>({
         .name = "--file",
         .target = &BenchCliOptions::file_path,
         .error_msg = "--file requires a non-empty file path",
+    },
+    {
+        .name = "--coexist-file",
+        .target = &BenchCliOptions::coexist_file_path,
+        .error_msg = "--coexist-file requires a non-empty file path",
     },
     {
         .name = "--reference",
@@ -350,7 +367,7 @@ struct ParsedFlagUsage {
 };
 
 bool is_l2_string_knob(std::string_view arg) noexcept {
-    return arg == "--cases";
+    return arg == "--cases" || arg == "--coexist-file";
 }
 
 bool parse_value_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
@@ -423,18 +440,27 @@ std::string validate_l2_options(const BenchCliOptions& options, const ParsedFlag
     if (options.model_id.empty()) {
         return "--model <id> is required for --level l2";
     }
-    if (options.model_id != "gemma4:12b-it-qat") {
-        return std::format("unsupported --model '{}' for --level l2 (expected 'gemma4:12b-it-qat')",
+    if (options.model_id != "gemma4:12b-it-qat" && options.model_id != "pplx-decider:4b") {
+        return std::format("unsupported --model '{}' for --level l2 (expected 'gemma4:12b-it-qat' "
+                           "or 'pplx-decider:4b')",
                            options.model_id);
     }
     if (options.file_path.empty()) {
         return "--file <path.warp> is required for --level l2";
     }
+    if (!options.coexist_file_path.empty() && options.model_id != "pplx-decider:4b") {
+        return "--coexist-file is only accepted for --level l2 --model pplx-decider:4b";
+    }
     if (usage.saw_io_mib || usage.saw_threads || !options.reference_path.empty()) {
         return "--io-mib, --threads, and --reference are not accepted for --level l2";
     }
-    if (const auto parsed_cases = parse_l2_case_filter(options.case_filter); !parsed_cases.ok()) {
+    const auto parsed_cases = parse_l2_case_filter(options.case_filter, options.model_id);
+    if (!parsed_cases.ok()) {
         return parsed_cases.error;
+    }
+    if (options.coexist_file_path.empty() &&
+        std::ranges::find(*parsed_cases.value, "coexist_12b_pplx") != parsed_cases.value->end()) {
+        return "--cases 'coexist_12b_pplx' requires --coexist-file <path.warp>";
     }
     return {};
 }
@@ -770,13 +796,56 @@ double compute_l2_decode_mbu_pct(double tok_s_total, double gddr7_bw_gbs,
     return (achieved_bw_gbs / gddr7_bw_gbs) * 100.0;
 }
 
-Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv) {
+double compute_l2_classify_mbu_pct(double latency_p50_ms, double gddr7_bw_gbs,
+                                   uint64_t active_weight_bytes) noexcept {
+    if (!std::isfinite(latency_p50_ms) || latency_p50_ms <= 0.0 || !std::isfinite(gddr7_bw_gbs) ||
+        gddr7_bw_gbs <= 0.0 || active_weight_bytes == 0ULL) {
+        return 0.0;
+    }
+    const double achieved_bw_gbs =
+        static_cast<double>(active_weight_bytes) / (latency_p50_ms * 1e6);
+    return (achieved_bw_gbs / gddr7_bw_gbs) * 100.0;
+}
+
+double compute_pplx_short_classify_sla_ms(uint32_t tier, double gddr7_bw_gbs,
+                                          bool is_m32) noexcept {
+    if (tier >= static_cast<uint32_t>(WARP_TIER_32G)) {
+        return 3.0;
+    }
+    if (std::isfinite(gddr7_bw_gbs) && gddr7_bw_gbs >= 600.0) {
+        return 9.0;
+    }
+    // 16 GB 36-SM RTX 5060 Ti (~423 GB/s GDDR7): 2.586 GB active weights -> 6.11 ms pure BW floor
+    // plus ~3.5 ms GDN/FA2/norms overhead (M=32 ~9.17 ms p95; real M=82 noul ~10.84 ms p95).
+    return is_m32 ? 10.0 : 12.0;
+}
+
+Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv,
+                                                      std::string_view model_id) {
+    std::span<const std::string_view> valid_cases;
+    std::string_view allowed_desc;
+    if (model_id == "gemma4:12b-it-qat") {
+        valid_cases = kL2GemmaValidCases;
+        allowed_desc = "pp512, pp4096, pp32768, pp4096_cached, tg128_b1, tg128_b2, tg128_b4, "
+                       "tg512_b1, tg512_b2, tg512_b4, tg128_b1_llg_json, tg128_b1_llg_tools";
+    } else if (model_id == "pplx-decider:4b") {
+        valid_cases = kL2PplxValidCases;
+        allowed_desc = "classify_short_m32, classify_short_noul, classify_choice_4, "
+                       "classify_opts_255, classify_multi_sep, classify_multi_iso, "
+                       "classify_ctx_4096, ram_parking, coexist_12b_pplx";
+    } else {
+        return Result<std::vector<std::string>>::failure(
+            std::format("unsupported --model '{}' for --level l2 (expected 'gemma4:12b-it-qat' or "
+                        "'pplx-decider:4b')",
+                        model_id));
+    }
+
     std::vector<std::string> selected;
     if (csv.empty()) {
         return Result<std::vector<std::string>>::success(std::move(selected));
     }
 
-    std::array<bool, kL2ValidCases.size()> seen{};
+    std::vector<uint8_t> seen(valid_cases.size(), 0U);
     size_t pos = 0U;
     while (pos <= csv.size()) {
         const size_t comma = csv.find(',', pos);
@@ -786,24 +855,21 @@ Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv) {
             return Result<std::vector<std::string>>::failure(
                 "--cases must not contain empty entries");
         }
-        const auto* const it = std::ranges::find(kL2ValidCases, token);
-        if (it == kL2ValidCases.end()) {
+        const auto it = std::ranges::find(valid_cases, token);
+        if (it == valid_cases.end()) {
             return Result<std::vector<std::string>>::failure(std::format(
-                "unsupported --cases entry '{}' (expected subset of: pp512, pp4096, pp32768, "
-                "pp4096_cached, tg128_b1, tg128_b2, tg128_b4, tg512_b1, tg512_b2, tg512_b4, "
-                "tg128_b1_llg_json, tg128_b1_llg_tools)",
-                token));
+                "unsupported --cases entry '{}' (expected subset of: {})", token, allowed_desc));
         }
-        seen[static_cast<size_t>(it - kL2ValidCases.begin())] = true;
+        seen[static_cast<size_t>(it - valid_cases.begin())] = 1U;
         if (comma == std::string_view::npos) {
             break;
         }
         pos = comma + 1U;
     }
 
-    for (size_t i = 0U; i < kL2ValidCases.size(); ++i) {
-        if (seen[i]) {
-            selected.emplace_back(kL2ValidCases[i]);
+    for (size_t i = 0U; i < valid_cases.size(); ++i) {
+        if (seen[i] != 0U) {
+            selected.emplace_back(valid_cases[i]);
         }
     }
     return Result<std::vector<std::string>>::success(std::move(selected));
@@ -834,8 +900,8 @@ std::string_view bench_cli_usage() noexcept {
            "  warp-bench --level l1 --suite gdn [--device <id>] [--output <path>] [--warmup "
            "<N>]\n"
            "             [--iters <N>]\n"
-           "  warp-bench --level l2 --model <id> --file <path.warp> [--device <id>]\n"
-           "             [--tied-bf16-lm-head] [--cases <csv>] [--output <path>]\n"
+           "  warp-bench --level l2 --model <id> --file <path.warp> [--coexist-file <path.warp>]\n"
+           "             [--device <id>] [--tied-bf16-lm-head] [--cases <csv>] [--output <path>]\n"
            "             [--warmup <N>] [--iters <N>]\n"
            "\n"
            "Options:\n"
@@ -844,9 +910,12 @@ std::string_view bench_cli_usage() noexcept {
            "  --level <level>         Benchmark level (supported: l1, l2)\n"
            "  --suite <suite>         Benchmark suite (l1: io, prober, gemm_ref, gemm_int4, "
            "gemm_sm120a, vmm, attn, gdn; l2: engine)\n"
-           "  --model <id>            Model identifier for L2 (supported: gemma4:12b-it-qat)\n"
+           "  --model <id>            Model identifier for L2 (supported: gemma4:12b-it-qat, "
+           "pplx-decider:4b)\n"
            "  --file <path>           Input .warp file path (required for l1 "
            "io/gemm_ref/gemm_int4/gemm_sm120a and l2)\n"
+           "  --coexist-file <path>   Optional secondary .warp file (gemma4:12b-it-qat) for L2 "
+           "pplx-decider:4b coexistence\n"
            "  --reference <path>      Optional l1_gemm_ref_<model>.json path for "
            "gemm_int4/gemm_sm120a speedup ratios\n"
            "  --device <id>           CUDA device index (default: 0)\n"
@@ -854,8 +923,11 @@ std::string_view bench_cli_usage() noexcept {
            "dense + embeddings)\n"
            "  --threads <T>           I/O worker threads for L1 io suite (default: 0 = auto)\n"
            "  --tied-bf16-lm-head     Force tied BF16 lm_head in L2 (disables MXFP8 lm_head)\n"
-           "  --cases <csv>           L2 workload subset filter (pp512,pp4096,pp32768,"
-           "pp4096_cached,tg128_b{1,2,4},tg512_b{1,2,4},tg128_b1_llg_json,tg128_b1_llg_tools)\n"
+           "  --cases <csv>           L2 workload subset filter (gemma4: "
+           "pp512..tg128_b1_llg_tools; "
+           "pplx-decider:4b: classify_short_m32,classify_short_noul,classify_choice_4,"
+           "classify_opts_255,classify_multi_sep,classify_multi_iso,classify_ctx_4096,"
+           "ram_parking,coexist_12b_pplx)\n"
            "  --output <path>         Write JSON output to file instead of stdout\n"
            "  --warmup <N>            Warmup iterations (default: 10 for l1, 2 for l2; minimum: "
            "1)\n"

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "warp.h"
+#include "warp/core/pipeline_a_runtime.hpp"
 #include "warp/result.hpp"
 #include "warp/scheduler/model_backend.hpp"
 #include "warp/scheduler/scheduler_types.hpp"
@@ -12,10 +13,9 @@ namespace warp::models::gemma4_12b {
 
 struct Gemma4_12bOptions {
     std::filesystem::path warp_path;
-    int device_index = 0;
     bool force_tied_bf16_lm_head = false;
     warp::scheduler::SchedulerConfig scheduler{};
-    const warp_prober_result_t* preprobed_result = nullptr;
+    warp::core::PipelineARuntime* runtime = nullptr;
 };
 
 [[nodiscard]] Result<std::unique_ptr<warp::scheduler::PipeAEngineFacade>>

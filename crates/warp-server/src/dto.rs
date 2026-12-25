@@ -6,6 +6,7 @@ use warp_security::ApiError;
 use warp_tokenizer::gemma4::{
     ChatMessage, MessageContent, ResponseFormat, ToolChoice, ToolDefinition,
 };
+use warp_tokenizer::qwen35::ClassifyMode;
 
 pub const MAX_STOP_SEQUENCES: usize = 4;
 pub const MAX_TOP_LOGPROBS: i64 = sys::WARP_MAX_TOP_LOGPROBS as i64;
@@ -868,4 +869,48 @@ pub struct AnswerNowResponse {
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthResponse {
     pub status: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NoulProbabilitiesDto {
+    #[serde(rename = "false")]
+    pub false_prob: f64,
+    #[serde(rename = "true")]
+    pub true_prob: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ClassifyResultItemDto {
+    Choice {
+        choice: String,
+        probabilities: serde_json::Map<String, serde_json::Value>,
+        confidence: f64,
+    },
+    Score {
+        score: f64,
+        probabilities: Vec<f64>,
+        legend: Vec<serde_json::Value>,
+        confidence: f64,
+    },
+    Noul {
+        noul: f64,
+        margin: f64,
+        probabilities: NoulProbabilitiesDto,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClassifyUsageDto {
+    pub prompt_tokens: u32,
+    pub questions: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClassifyResponse {
+    pub id: String,
+    pub model: String,
+    pub mode: ClassifyMode,
+    pub results: serde_json::Map<String, serde_json::Value>,
+    pub usage: ClassifyUsageDto,
 }

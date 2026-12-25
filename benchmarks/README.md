@@ -16,7 +16,9 @@ benchmarks/
 │   ├── l1_attn.json           # warp-bench --level l1 --suite attn
 │   ├── l1_gdn.json            # warp-bench --level l1 --suite gdn
 │   ├── l2_gemma4_12b.json     # warp-bench --level l2 --model gemma4:12b-it-qat --file <model-mxfp8.warp>
-│   └── l3_gemma4_12b.json     # uv run --project tools bench-serve --model-path <model-mxfp8.warp>
+│   ├── l2_pplx_decider_4b.json # warp-bench --level l2 --model pplx-decider:4b --file <pplx-decider.warp>
+│   ├── l3_gemma4_12b.json     # uv run --project tools bench-serve --model-path <model-mxfp8.warp>
+│   └── l3_pplx_decider_4b.json # uv run --project tools bench-serve --model pplx-decider:4b --model-path <pplx-decider.warp>
 └── reference/<gpu_slug>/      # Code-independent hardware/driver references (per-model shape catalogs)
     ├── l1_gemm_ref_gemma4_12b.json      # warp-bench --level l1 --suite gemm_ref --file <gemma4.warp>
     └── l1_gemm_ref_pplx_decider_4b.json # warp-bench --level l1 --suite gemm_ref --file <pplx-decider.warp>
@@ -24,7 +26,7 @@ benchmarks/
 
 ### `baselines/<gpu_slug>/` (Code-Dependent Gates)
 
-Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, `l1_gemm_sm120a`, `l1_attn`, `l1_gdn`, `l2_gemma4_12b`, `l3_gemma4_12b`, and future L2/L3 kernel and engine suites).
+Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, `l1_gemm_sm120a`, `l1_attn`, `l1_gdn`, `l2_gemma4_12b`, `l2_pplx_decider_4b`, `l3_gemma4_12b`, `l3_pplx_decider_4b`, and future L2/L3 kernel and engine suites).
 
 - Always re-run during verification and compared with `uv run --project tools bench-diff --strict`.
 - `l1_gemm_int4` runs custom `INT4_SYM_G32` kernels (`W4A16` decode + `W4A8` TMA prefill over real `.warp` weights with `L2Flush`), a 14-kernel Gemma 4 SWA CUDA Graph `PdlScope` chain, Gate D fused prefill epilogues (`geglu_q8_g32_bf16`, `rmsnorm_q8_g32_f32`), and `lm_head` `MXFP8` (`act_mxfp8_g32_bf16` + `CublasLtExecutor` `FP32` logits). When `--reference <l1_gemm_ref_gemma4_12b.json>` is passed (automatic in `bench-suite`), it also emits direct `unit: "x"` speedup ratios against `cuBLASLt` `BF16` and `FP8` (`AGENTS.md` §3).
@@ -32,6 +34,8 @@ Stores results for suites whose performance depends directly on Warp code (`l1_p
 - `l1_attn` runs 33 model-independent BF16 attention cases: 27 paged cases over shuffled `VA_KV` blocks with `L2Flush` (SWA `16Q/8KV HD=256 W=1024` full/chunked prefill + eager `PdlScope` `split-KV` decode, Global Split-D `HD=512` `k_eq_v` `16Q/1KV` and `16Q/2KV` full/chunked prefill + `split-KV` decode with on-the-fly `K = RoPE(V * k_norm)`, and Gate B fused `attn_prep_and_kv_append_bf16`) plus 6 non-paged `16Q/4KV HD=256` cases (`bidirectional_varlen` `512`/`4K`/`32K` Q-chunked inside `224 MiB` `VA_Scratch`, analytical 2-span `isolated_questions` `2K+64×32` and `8K+255×32` with register-epilogue `o * sigmoid(gate)`, and cold-L2 fused `attn_qkv_prep_gated_bf16`).
 - `l1_gdn` runs 13 model-independent Gated DeltaNet (`16K/32V, hd=128, conv=4`, `HeadVK` + `CompactKvRaw`) cases over `VA_Scratch` (`224 MiB`) and direct-`2 MiB` `VirtualArena` `GdnStatePool`: fused `conv4 + SiLU` double-BF16 `CK=16` chunked prefill (`512`, `4×1024` varlen, `32K` transient in `224 MiB`, `2K+32×32` `isolated` fork, and `GdnGate::Sigmoid` `4K`), cold-L2 `gdn_step_decode` (`B=1` `Silu`/`Sigmoid` + `B=4`), non-mutating `NT=8` `gdn_verify_window` + `K=8` `gdn_commit_replay` (`B=1, 4`, cold L2), and async `30L` `CheckpointDeferral` D2H/H2D snapshot round-trip (`62.8125 MiB` into `PinnedHostMemory::CudaPinned`).
 - `l2_gemma4_12b` runs the end-to-end 48-layer Gemma 4 12B QAT text runner exclusively through the flat 17-function C99 C-ABI (`MXFP8 lm_head` + UVA `embed_tokens`, `StaticRingCow` SWA paging, `C = 512`, `FusedPostGraph` GPU sampling, `Sync` decode loop, CUDA Graphs with `PdlScope`, `GraphOverlappedMask` + `MultiRowDecodeGraph` `llguidance`, Dekker `eventfd` + blocking wait, and `MultiClass` output slabs) across `pp512`, `pp4096`, `pp32768`, `pp4096_cached`, `tg128`/`tg512` (`B = 1, 2, 4`), and constrained `tg128_b1_llg_json` / `tg128_b1_llg_tools`, enforcing `graph_hits_pct >= 99.0%` SLA.
+- `l2_pplx_decider_4b` runs the end-to-end 32-layer `pplx-decider:4b` System 1 classifier (`NVFP4_PLANES` + `FP8`, `2.408 GiB` VRAM weights, `0 B` persistent KV/GDN, full Layer-31 `prune_last` + FP32 `readout [255, 2560]`) exclusively through the flat 17-function C99 C-ABI (`WARP_TASK_CLASSIFY` / `WARP_EVENT_CLASSIFY` / `warp_model_set_residency`) across `classify_short_m32` (`M = 32`), `classify_short_noul` (`M = 82`), `classify_choice_4` (`M = 117`), `classify_opts_255` (`K = 255`, `T = 2048`), `classify_multi_sep` / `classify_multi_iso` (`8` questions over `ctx = 512`), `classify_ctx_4096` (`T = 4096`), `ram_parking` (`VRAM_ACTIVE -> RAM_PARKED -> VRAM_ACTIVE` with `ru_majflt == 0` enforcement when `mlock`ed), and optional `coexist_12b_pplx` when `--coexist-file <gemma4.warp>` is passed. Short resident classify enforces tier- and bandwidth-grounded `P0-System1` `sla_limit` (`<= 3.0 ms` on `32–96 GB`, `<= 9.0 ms` on `16–24 GB` with `gddr7_bw_gbs >= 600 GB/s` such as RTX 5070 Ti/5080, and physically grounded `<= 10.0 ms` [`M = 32`] / `<= 12.0 ms` [`M = 82` real `noul`] on `RTX 5060 Ti 16 GB` where `36 SMs` @ `423 GB/s` impose a `6.11 ms` pure GDDR7 weight-read floor).
+- `l3_pplx_decider_4b` benchmarks the unified `warp` binary over HTTP/1.1 keep-alive `POST /v1/classify` (`bench-serve --model pplx-decider:4b`, with repeatable `--extra-model-path` for multi-model coexistence) across `classify_short_noul`, `classify_choice_4`, `classify_opts_255`, `classify_multi_sep`, `classify_multi_iso`, and optional `coexist_12b_pplx` (issuing `/v1/classify` concurrently while `/v1/chat/completions` streams on `gemma4:12b-it-qat`), reporting `latency_ms`, `req/s` / `q/s`, `mbu_pct`, `vram_peak_mib`, and tier-grounded `sla_limit`.
 - Regression gating is noise-aware: a case fails only when its regression exceeds both the base threshold (3% for L1, 5% for L2/L3) and the combined relative IQR noise floor `(base.iqr + cur.iqr) / (2 * base_stat)`.
 - SLA limits and VRAM growth thresholds remain unconditional.
 
@@ -84,6 +88,8 @@ uv run --project tools bench-suite update \
 ./build/warp-bench --level l1 --suite gemm_int4 --file .warp_golden/gemma4:12b-it-qat.warp --reference benchmarks/reference/<gpu_slug>/l1_gemm_ref_gemma4_12b.json --output /tmp/l1_gemm_int4.json
 ./build/warp-bench --level l1 --suite gemm_sm120a --file .warp_golden/pplx-decider:4b.warp --reference benchmarks/reference/<gpu_slug>/l1_gemm_ref_pplx_decider_4b.json --output /tmp/l1_gemm_sm120a.json
 ./build/warp-bench --level l2 --model gemma4:12b-it-qat --file .warp_golden/gemma4:12b-it-qat-mxfp8.warp --output /tmp/l2_gemma4_12b.json
+./build/warp-bench --level l2 --model pplx-decider:4b --file .warp_golden/pplx-decider:4b.warp --output /tmp/l2_pplx_decider_4b.json
+uv run --project tools bench-serve --warp-bin target/release/warp --model pplx-decider:4b --model-path .warp_golden/pplx-decider:4b.warp --l2-baseline benchmarks/baselines/<gpu_slug>/l2_pplx_decider_4b.json --output /tmp/l3_pplx_decider_4b.json
 
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_prober.json /tmp/l1_prober.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_gemm_int4.json /tmp/l1_gemm_int4.json
@@ -91,6 +97,8 @@ uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_ge
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_attn.json /tmp/l1_attn.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_gdn.json /tmp/l1_gdn.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_gemma4_12b.json /tmp/l2_gemma4_12b.json
+uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_pplx_decider_4b.json /tmp/l2_pplx_decider_4b.json
+uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l3_pplx_decider_4b.json /tmp/l3_pplx_decider_4b.json
 ```
 
 ## Recording Requirements (Spec §8.3)

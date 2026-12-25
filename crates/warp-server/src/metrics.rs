@@ -230,6 +230,18 @@ fn append_engine_metrics(out: &mut String, m: &sys::warp_engine_metrics_t) {
         "counter",
         m.llg_ff_tokens_total,
     );
+    write_metric_u64(
+        out,
+        "warp_engine_host_mlocked_current_bytes",
+        "gauge",
+        m.host_mlocked_current_bytes,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_host_mlocked_peak_bytes",
+        "gauge",
+        m.host_mlocked_peak_bytes,
+    );
 }
 
 fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
@@ -284,6 +296,26 @@ fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
             out,
             "warp_model_pinned_ram_bytes{{model=\"{label}\"}} {}",
             model.pinned_ram_bytes
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_host_mlocked_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_host_mlocked_bytes{{model=\"{label}\"}} {}",
+            model.host_mlocked_bytes
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_is_mlocked gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_is_mlocked{{model=\"{label}\"}} {}",
+            u8::from(model.is_mlocked)
         );
     }
 

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <format>
+#include <limits>
 #include <new>
 #include <nlohmann/json.hpp>
 #include <numeric>
@@ -23,6 +24,7 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -318,8 +320,85 @@ const SectionEntry* find_active_section(std::span<const SectionEntry> active_sec
     return nullptr;
 }
 
+[[nodiscard]] std::optional<size_t> verify_meta_readout_codes(const nlohmann::json& doc,
+                                                              std::vector<std::string>& errors) {
+    const auto codes_it = doc.find("readout_codes");
+    if (codes_it == doc.end() || !codes_it->is_array() || codes_it->empty()) {
+        errors.emplace_back(
+            "meta section readout_codes must be a non-empty array of unique non-empty strings "
+            "when readout section is present");
+        return std::nullopt;
+    }
+
+    std::unordered_set<std::string_view> seen;
+    seen.reserve(codes_it->size());
+    for (size_t i = 0; i < codes_it->size(); ++i) {
+        const nlohmann::json& item = (*codes_it)[i];
+        if (!item.is_string() || item.get_ref<const std::string&>().empty()) {
+            errors.push_back(
+                std::format("meta section readout_codes[{}] must be a non-empty string", i));
+            return std::nullopt;
+        }
+        if (!seen.emplace(item.get_ref<const std::string&>()).second) {
+            errors.push_back(std::format("meta section readout_codes contains duplicate '{}'",
+                                         item.get_ref<const std::string&>()));
+            return std::nullopt;
+        }
+    }
+    return codes_it->size();
+}
+
+[[nodiscard]] std::optional<size_t>
+verify_meta_readout_token_ids(const nlohmann::json& doc, std::vector<std::string>& errors) {
+    const auto ids_it = doc.find("readout_token_ids");
+    if (ids_it == doc.end() || !ids_it->is_array() || ids_it->empty()) {
+        errors.emplace_back(
+            "meta section readout_token_ids must be a non-empty array of unique non-negative "
+            "integers when readout section is present");
+        return std::nullopt;
+    }
+
+    std::unordered_set<int32_t> seen_ids;
+    seen_ids.reserve(ids_it->size());
+    constexpr auto kMaxTokenId = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+    for (size_t i = 0; i < ids_it->size(); ++i) {
+        uint64_t raw_id = 0;
+        if (!parse_u64((*ids_it)[i], raw_id) || raw_id > kMaxTokenId) {
+            errors.push_back(std::format(
+                "meta section readout_token_ids[{}] must be a non-negative int32 integer", i));
+            return std::nullopt;
+        }
+        if (const auto token_id = static_cast<int32_t>(raw_id);
+            !seen_ids.emplace(token_id).second) {
+            errors.push_back(
+                std::format("meta section readout_token_ids contains duplicate {}", token_id));
+            return std::nullopt;
+        }
+    }
+    return ids_it->size();
+}
+
+void verify_meta_readout_codes_and_ids(const nlohmann::json& doc,
+                                       std::optional<size_t>& out_code_count,
+                                       std::vector<std::string>& errors) {
+    const std::optional<size_t> code_count = verify_meta_readout_codes(doc, errors);
+    const std::optional<size_t> id_count = verify_meta_readout_token_ids(doc, errors);
+    if (!code_count.has_value() || !id_count.has_value()) {
+        return;
+    }
+    if (*code_count != *id_count) {
+        errors.push_back(std::format(
+            "meta section readout_codes length ({}) does not match readout_token_ids length "
+            "({})",
+            *code_count, *id_count));
+        return;
+    }
+    out_code_count = code_count;
+}
+
 void verify_meta_embed_and_readout(const nlohmann::json& doc,
                                    std::span<const SectionEntry> active_sections,
+                                   std::optional<size_t>& out_readout_code_count,
                                    std::vector<std::string>& errors) {
     if (find_active_section(active_sections, "embeddings") != nullptr) {
         const auto ep_it = doc.find("embed_placement");
@@ -343,11 +422,20 @@ void verify_meta_embed_and_readout(const nlohmann::json& doc,
                 "meta section readout_temperature must be a finite positive number when readout "
                 "section is present");
         }
+        if (const auto proto_it = doc.find("readout_protocol");
+            proto_it == doc.end() || !proto_it->is_string() ||
+            proto_it->get_ref<const std::string&>().empty()) {
+            errors.emplace_back(
+                "meta section readout_protocol must be a non-empty string when readout section is "
+                "present");
+        }
+        verify_meta_readout_codes_and_ids(doc, out_readout_code_count, errors);
     }
 }
 
 void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
                          std::span<const SectionEntry> active_sections,
+                         std::optional<size_t>& out_readout_code_count,
                          std::vector<std::string>& errors) {
     auto meta_text = read_section_text_fd(fd, meta_sec);
     if (!meta_text.ok()) {
@@ -374,7 +462,7 @@ void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
         errors.push_back(
             std::format("meta section arch does not match header arch '{}'", expected_arch));
     }
-    verify_meta_embed_and_readout(doc, active_sections, errors);
+    verify_meta_embed_and_readout(doc, active_sections, out_readout_code_count, errors);
     const auto fp_it = doc.find("footprint");
     if (fp_it == doc.end() || !fp_it->is_object()) {
         errors.emplace_back("meta section footprint must be a JSON object");
@@ -479,7 +567,8 @@ Result<bool> scan_readout_bf16_chunks(int fd, const SectionEntry& readout_sec,
 }
 
 void verify_readout_section(int fd, std::span<const SectionEntry> active_sections,
-                            const std::optional<WarpTensorIndex>& index, bool full_mode,
+                            const std::optional<WarpTensorIndex>& index,
+                            std::optional<size_t> meta_readout_code_count, bool full_mode,
                             std::vector<std::byte>& buf, std::vector<std::string>& errors) {
     const SectionEntry* readout_sec = find_active_section(active_sections, "readout");
     if (readout_sec == nullptr) {
@@ -527,6 +616,13 @@ void verify_readout_section(int fd, std::span<const SectionEntry> active_section
                         readout_desc->data_offset + readout_desc->data_size));
         return;
     }
+    if (meta_readout_code_count.has_value() && *meta_readout_code_count != readout_desc->shape[0]) {
+        errors.push_back(std::format(
+            "meta section readout_codes count ({}) does not match readout tensor '{}' row count "
+            "({})",
+            *meta_readout_code_count, readout_desc->name, readout_desc->shape[0]));
+        return;
+    }
     if (!full_mode) {
         return;
     }
@@ -539,11 +635,13 @@ void verify_readout_section(int fd, std::span<const SectionEntry> active_section
 }
 
 void verify_meta_and_index(int fd, uint32_t arch_id, std::span<const SectionEntry> active_sections,
-                           VerifyReport& report, std::optional<WarpTensorIndex>& out_index) {
+                           VerifyReport& report, std::optional<WarpTensorIndex>& out_index,
+                           std::optional<size_t>& out_readout_code_count) {
     for (const SectionEntry& sec : active_sections) {
         const std::string_view name = section_entry_name(sec);
         if (name == "meta") {
-            verify_meta_section(fd, sec, arch_id, active_sections, report.errors);
+            verify_meta_section(fd, sec, arch_id, active_sections, out_readout_code_count,
+                                report.errors);
         } else if (name == "tensors.index") {
             verify_tensor_index_section(fd, sec, active_sections, report, out_index);
         }
@@ -912,12 +1010,13 @@ VerifyReport verify_warp_file(const std::filesystem::path& path, const VerifyOpt
     }
 
     std::optional<WarpTensorIndex> parsed_index;
+    std::optional<size_t> meta_readout_code_count;
     verify_meta_and_index(fd.get(), block.file_header.arch_id, active_sections, report,
-                          parsed_index);
+                          parsed_index, meta_readout_code_count);
 
     std::vector<std::byte> io_buf;
-    verify_readout_section(fd.get(), active_sections, parsed_index, !options.quick, io_buf,
-                           report.errors);
+    verify_readout_section(fd.get(), active_sections, parsed_index, meta_readout_code_count,
+                           !options.quick, io_buf, report.errors);
 
     if (!options.quick) {
         (void)::posix_fadvise(fd.get(), 0, 0, POSIX_FADV_SEQUENTIAL);

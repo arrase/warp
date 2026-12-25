@@ -174,6 +174,12 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     size_t mask_stride_bytes_ = 0U;
 
     StageLayout stage_layout_{};
+    ScopedPersistentScratch stage_scratch_;
+    ScopedPersistentScratch bitmasks_scratch_;
+    ScopedPersistentScratch sampling_results_scratch_;
+    ScopedPersistentScratch sampling_scratch_;
+    ScopedPersistentScratch forced_targets_scratch_;
+    ScopedPersistentScratch forced_outputs_scratch_;
     std::byte* d_stage_base_ = nullptr;
     std::byte* d_bitmasks_ = nullptr;
     sampling::SamplingTokenResult* d_sampling_results_ = nullptr;

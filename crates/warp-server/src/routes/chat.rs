@@ -29,7 +29,8 @@ use crate::dto::{
 };
 use crate::state::{
     AppState, CancelHandle, EventFields, EventStreamRx, EventTopLogprobs, ModelHandle,
-    PrepareInput, ReceivedEvent, SubmitParams, map_warp_error, unix_timestamp_secs,
+    ModelLookupError, PrepareInput, ReceivedEvent, SubmitParams, map_warp_error,
+    unix_timestamp_secs,
 };
 
 const ROUTE_CHAT_COMPLETIONS: &str = "/v1/chat/completions";
@@ -66,8 +67,20 @@ async fn handle_chat_completions(
     let validated = req.validate()?;
     let model = state
         .backend
-        .get_model(&req.model)
-        .ok_or_else(|| ApiError::not_found(format!("Model '{}' not found", req.model)))?;
+        .get_chat_model(&req.model)
+        .map_err(|err| match err {
+            ModelLookupError::NotFound => {
+                ApiError::not_found(format!("Model '{}' not found", req.model))
+            }
+            ModelLookupError::UnsupportedCapability => ApiError::bad_request_param(
+                format!(
+                    "Model '{}' does not support /v1/chat/completions",
+                    req.model
+                ),
+                "model",
+                "unsupported_model_capability",
+            ),
+        })?;
 
     let vocab_size = model.vocab_size();
     for entry in &validated.user_logit_biases {

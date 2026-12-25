@@ -124,6 +124,7 @@ warp_status_t Gemma4_12bBackend::alloc_scratch_buffers(const scheduler::Schedule
     const auto rows_u = static_cast<size_t>(max_rows);
 
     ScratchArena& scratch = weights_->scratch_arena();
+    scratch.reset_all();
     if (const warp_status_t st = alloc_scratch_typed(scratch, rows_u * h, d_residual_);
         st != WARP_OK) {
         return st;

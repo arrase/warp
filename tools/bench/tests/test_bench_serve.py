@@ -92,7 +92,17 @@ class _MockSseServer:
     decode_steps_per_request: int = 0
     decode_steps_total: int = 0
     template_overhead_tokens: int | None = None
+    model_ids: list[str] = field(default_factory=lambda: ["gemma4:12b-it-qat"])
+    model_vram_weights_bytes: dict[str, int] = field(default_factory=dict)
+    chat_status_code: int = 200
+    classify_status_code: int = 200
+    classify_raw_error_body: bytes | None = None
+    classify_delay_s: float = 0.001
+    chat_chunks_emitted: int = 0
+    chat_streams_completed: int = 0
+    classify_overlap_observations: list[tuple[int, int]] = field(default_factory=list)
     requests_received: list[dict[str, Any]] = field(default_factory=list)
+    classify_requests_received: list[dict[str, Any]] = field(default_factory=list)
     auth_headers_seen: list[str | None] = field(default_factory=list)
     _server: asyncio.AbstractServer | None = None
     port: int = 0
@@ -219,8 +229,59 @@ class _MockSseServer:
                 await self._write_chunk(writer, event[12:])
             else:
                 await self._write_chunk(writer, event)
+            self.chat_chunks_emitted += 1
         writer.write(b"0\r\n\r\n")
         await writer.drain()
+        self.chat_streams_completed += 1
+
+    async def _handle_metrics_get(self, writer: asyncio.StreamWriter) -> None:
+        prom_lines = [
+            "# TYPE warp_pinned_ram_peak_bytes gauge",
+            f"warp_pinned_ram_peak_bytes {self.pinned_ram_bytes}",
+            f'warp_vram_weights_bytes{{model="gemma4:12b-it-qat"}} {self.vram_weights_bytes}',
+        ]
+        for mid, wbytes in self.model_vram_weights_bytes.items():
+            prom_lines.append(f'warp_model_vram_weights_bytes{{model="{mid}"}} {wbytes}')
+        if self.expose_decode_steps:
+            prom_lines.append(f'warp_engine_decode_steps{{model="gemma4:12b-it-qat"}} {self.decode_steps_total}')
+        prom = ("\n".join(prom_lines) + "\n").encode()
+        await self._write_response(writer, 200, "text/plain; version=0.0.4", prom)
+
+    async def _handle_chat_post(self, writer: asyncio.StreamWriter, body: bytes) -> None:
+        payload = json.loads(body.decode("utf-8"))
+        self.requests_received.append(payload)
+        if self.chat_status_code != 200:
+            await self._write_response(writer, self.chat_status_code, "text/plain", b"chat backend failed")
+            return
+        if self.expose_decode_steps and self.decode_steps_per_request > 0:
+            self.decode_steps_total += self.decode_steps_per_request
+        await self._send_sse_response(writer, payload)
+
+    async def _handle_classify_post(self, writer: asyncio.StreamWriter, body: bytes) -> None:
+        self.classify_overlap_observations.append((self.chat_chunks_emitted, self.chat_streams_completed))
+        payload = json.loads(body.decode("utf-8"))
+        self.classify_requests_received.append(payload)
+        if self.classify_delay_s > 0.0:
+            await asyncio.sleep(self.classify_delay_s)
+        if self.classify_status_code != 200:
+            if self.classify_raw_error_body is not None:
+                await self._write_response(
+                    writer,
+                    self.classify_status_code,
+                    "text/plain",
+                    self.classify_raw_error_body,
+                )
+                return
+            err_body = json.dumps({"error": {"message": "classify failed"}}).encode("utf-8")
+            await self._write_response(writer, self.classify_status_code, "application/json", err_body)
+            return
+        resp_obj = {
+            "model": payload.get("model", "pplx-decider:4b"),
+            "mode": payload.get("mode", "separate"),
+            "results": {qkey: {"noul": 0.9, "margin": 2.1} for qkey in payload.get("questions", {})},
+        }
+        resp_bytes = json.dumps(resp_obj, separators=(",", ":")).encode("utf-8")
+        await self._write_response(writer, 200, "application/json", resp_bytes)
 
     async def _dispatch_request(
         self,
@@ -240,24 +301,15 @@ class _MockSseServer:
         if method == "GET" and path == "/health":
             await self._write_response(writer, 200, "application/json", b'{"status":"ok","loaded":true}')
         elif method == "GET" and path == "/v1/models":
-            body_bytes = b'{"object":"list","data":[{"id":"gemma4:12b-it-qat"}]}'
+            models_payload = {"object": "list", "data": [{"id": mid} for mid in self.model_ids]}
+            body_bytes = json.dumps(models_payload, separators=(",", ":")).encode("utf-8")
             await self._write_response(writer, 200, "application/json", body_bytes)
         elif method == "GET" and path == "/metrics":
-            prom_lines = [
-                "# TYPE warp_pinned_ram_peak_bytes gauge",
-                f"warp_pinned_ram_peak_bytes {self.pinned_ram_bytes}",
-                f'warp_vram_weights_bytes{{model="gemma4:12b-it-qat"}} {self.vram_weights_bytes}',
-            ]
-            if self.expose_decode_steps:
-                prom_lines.append(f'warp_engine_decode_steps{{model="gemma4:12b-it-qat"}} {self.decode_steps_total}')
-            prom = ("\n".join(prom_lines) + "\n").encode()
-            await self._write_response(writer, 200, "text/plain; version=0.0.4", prom)
+            await self._handle_metrics_get(writer)
         elif method == "POST" and path == "/v1/chat/completions":
-            payload = json.loads(body.decode("utf-8"))
-            self.requests_received.append(payload)
-            if self.expose_decode_steps and self.decode_steps_per_request > 0:
-                self.decode_steps_total += self.decode_steps_per_request
-            await self._send_sse_response(writer, payload)
+            await self._handle_chat_post(writer, body)
+        elif method == "POST" and path == "/v1/classify":
+            await self._handle_classify_post(writer, body)
         else:
             await self._write_response(writer, 404, "application/json", b'{"error":"not found"}')
 
@@ -439,17 +491,26 @@ def _install_deferred_json_spy(monkeypatch: pytest.MonkeyPatch) -> list[int]:
             counts[0] += 1
         return orig_loads(data, *args, **kwargs)
 
-    async def wrapped_chunked(reader: asyncio.StreamReader) -> list[tuple[int, bytes]]:
+    async def wrapped_chunked(
+        reader: asyncio.StreamReader,
+        *,
+        first_token_event: asyncio.Event | None = None,
+    ) -> list[tuple[int, bytes]]:
         state["active"] = True
         try:
-            return await orig_read_chunked(reader)
+            return await orig_read_chunked(reader, first_token_event=first_token_event)
         finally:
             state["active"] = False
 
-    async def wrapped_cl(reader: asyncio.StreamReader, length: int) -> list[tuple[int, bytes]]:
+    async def wrapped_cl(
+        reader: asyncio.StreamReader,
+        length: int,
+        *,
+        first_token_event: asyncio.Event | None = None,
+    ) -> list[tuple[int, bytes]]:
         state["active"] = True
         try:
-            return await orig_read_cl(reader, length)
+            return await orig_read_cl(reader, length, first_token_event=first_token_event)
         finally:
             state["active"] = False
 
@@ -1599,3 +1660,580 @@ def test_nvml_poller_error_paths_throttled_wait_and_malformed_proc(tmp_path: Pat
     (proc_root / "104" / "stat").write_text("104 (badint) S nope bad\n", encoding="utf-8")
     assert collect_process_tree_pids(100, proc_root=proc_root) == {100}
     assert collect_process_tree_pids(100, proc_root=tmp_path / "nonexistent_proc") == {100}
+
+
+def test_sse_client_post_json_timing_and_keepalive_reuse() -> None:
+    async def scenario() -> None:
+        server = _MockSseServer(classify_delay_s=0.002, model_ids=["pplx-decider:4b"])
+        url = await server.start()
+        try:
+            async with KeepAliveHttpClient(url) as client:
+                await client.prewarm(1)
+                ms1, st1, body1 = await client.post_json(
+                    "/v1/classify",
+                    {
+                        "model": "pplx-decider:4b",
+                        "mode": "separate",
+                        "state": "hi",
+                        "questions": {"q": {"type": "noul"}},
+                    },
+                )
+                ms2, st2, body2 = await client.post_json(
+                    "/v1/classify",
+                    {
+                        "model": "pplx-decider:4b",
+                        "mode": "isolated",
+                        "state": "hi",
+                        "questions": {"q": {"type": "noul"}},
+                    },
+                )
+                assert client.opened_connections == 1
+                assert st1 == 200
+                assert st2 == 200
+                assert ms1 > 0.0
+                assert ms2 > 0.0
+                assert body1["mode"] == "separate"
+                assert body2["mode"] == "isolated"
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+def test_pplx_case_filter_sla_and_mbu_helpers() -> None:
+    assert parse_l3_case_filter(None, model_id=bench_serve.PPLX_DECIDER_MODEL_ID) == bench_serve.L3_PPLX_VALID_CASES
+    assert (
+        parse_l3_case_filter(None, model_id=bench_serve.PPLX_DECIDER_MODEL_ID, has_extra_models=True)
+        == bench_serve.L3_PPLX_ALL_CASES
+    )
+    assert parse_l3_case_filter(
+        "classify_multi_iso,classify_short_noul,coexist_12b_pplx",
+        model_id=bench_serve.PPLX_DECIDER_MODEL_ID,
+    ) == ("classify_short_noul", "classify_multi_iso", "coexist_12b_pplx")
+    with pytest.raises(ValueError, match="unsupported --cases"):
+        parse_l3_case_filter("pp512", model_id=bench_serve.PPLX_DECIDER_MODEL_ID)
+    with pytest.raises(ValueError, match="unsupported --cases"):
+        parse_l3_case_filter("classify_short_noul", model_id="gemma4:12b-it-qat")
+
+    assert (
+        bench_serve.compute_pplx_short_classify_sla_ms(
+            tier="32G", vram_usable_mib=29_000.0, sm_count=170, gddr7_bw_gbs=1792.0
+        )
+        == 3.0
+    )
+    assert (
+        bench_serve.compute_pplx_short_classify_sla_ms(
+            tier=None, vram_usable_mib=28_000.0, sm_count=170, gddr7_bw_gbs=0.0
+        )
+        == 3.0
+    )
+    assert (
+        bench_serve.compute_pplx_short_classify_sla_ms(
+            tier="16G", vram_usable_mib=14_500.0, sm_count=70, gddr7_bw_gbs=896.0
+        )
+        == 9.0
+    )
+    assert (
+        bench_serve.compute_pplx_short_classify_sla_ms(
+            tier="16G", vram_usable_mib=14_500.0, sm_count=70, gddr7_bw_gbs=0.0
+        )
+        == 9.0
+    )
+    assert (
+        bench_serve.compute_pplx_short_classify_sla_ms(
+            tier="16G", vram_usable_mib=14_500.0, sm_count=36, gddr7_bw_gbs=423.0
+        )
+        == 12.0
+    )
+
+    bw = 423.0
+    weights = bench_serve.PPLX_DECIDER_ACTIVE_WEIGHT_BYTES
+    floor_ms = float(weights) / (bw * 1e6)
+    assert bench_serve.compute_classify_mbu_pct(floor_ms, bw, weights) == pytest.approx(100.0)
+    assert bench_serve.compute_classify_mbu_pct(floor_ms * 2.0, bw, weights) == pytest.approx(50.0)
+    assert bench_serve.compute_classify_mbu_pct(0.0, bw, weights) is None
+
+
+def test_bench_serve_pplx_classify_suite(tmp_path: Path) -> None:
+    l2_pplx = _make_sample_l2_baseline()
+    l2_pplx["model_id"] = "pplx-decider:4b"
+    l2_pplx["cases"] = [
+        {
+            **l2_pplx["cases"][0],
+            "id": "l2_classify_short_noul_latency_ms",
+            "metric": "classify_latency",
+            "p50": 10.5,
+            "p95": 10.8,
+            "sla_limit": 12.0,
+        }
+    ]
+    l2_path = tmp_path / "l2_pplx_decider_4b.json"
+    l2_path.write_text(json.dumps(l2_pplx), encoding="utf-8")
+
+    async def run_pplx_solo() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        server = _MockSseServer(
+            classify_delay_s=0.001,
+            model_ids=["pplx-decider:4b"],
+            pinned_ram_bytes=1212 * 1024 * 1024,
+        )
+        url = await server.start()
+        fake_nvml = NvmlMonitor(_FakeNvmlBackend([NvmlSnapshot(2775, 13801, 95.0, 54, 0x04, 3150.0, 12800.0, 16000.0)]))
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                server_pid=os.getpid(),
+                model_id="pplx-decider:4b",
+                warmup=1,
+                passes=2,
+                no_probe=True,
+                l2_baseline_path=l2_path,
+            )
+            doc, _ = await run_l3_bench_async(config, monitor=fake_nvml)
+            return doc, list(server.classify_requests_received)
+        finally:
+            await server.stop()
+
+    doc, reqs = asyncio.run(run_pplx_solo())
+    assert is_schema_v1(doc)
+    assert doc["model_id"] == "pplx-decider:4b"
+    assert doc["throttled"] is False
+    assert [c["id"] for c in doc["cases"]] == [
+        "l3_classify_short_noul_latency_ms",
+        "l3_classify_short_noul_req_s",
+        "l3_classify_choice_4_latency_ms",
+        "l3_classify_choice_4_req_s",
+        "l3_classify_opts_255_latency_ms",
+        "l3_classify_opts_255_req_s",
+        "l3_classify_multi_sep_latency_ms",
+        "l3_classify_multi_sep_q_s",
+        "l3_classify_multi_iso_latency_ms",
+        "l3_classify_multi_iso_q_s",
+    ]
+    short_case = doc["cases"][0]
+    assert short_case["sla_limit"] == 12.0
+    assert short_case["mbu_pct"] is not None
+    assert short_case["mbu_pct"] > 0.0
+    assert short_case["vram_peak_mib"] == pytest.approx(3150.0)
+    assert short_case["pinned_ram_peak_mib"] == pytest.approx(1212.0)
+
+    modes_seen = [r["mode"] for r in reqs]
+    assert "separate" in modes_seen
+    assert "isolated" in modes_seen
+    assert any(len(r["questions"].get("topic_255", {}).get("criteria", {})) == 255 for r in reqs)
+    assert any(r["mode"] == "isolated" and len(r["questions"]) == 8 for r in reqs)
+
+    report, violations = compare_runs(doc, copy.deepcopy(doc))
+    assert not violations
+    assert "Result: PASS (10 case(s))" in report
+
+
+def test_bench_serve_pplx_coexistence_and_chat_error() -> None:
+    async def run_coexist() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[tuple[int, int]]]:
+        server = _MockSseServer(
+            chunked=True,
+            delay_per_token_s=0.015,
+            classify_delay_s=0.001,
+            model_ids=["pplx-decider:4b", "gemma4:12b-it-qat"],
+        )
+        url = await server.start()
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                model_id="pplx-decider:4b",
+                cases=("coexist_12b_pplx",),
+                warmup=0,
+                passes=2,
+                max_tokens=8,
+                no_probe=True,
+                no_nvml=True,
+            )
+            coexist_doc, _ = await run_l3_bench_async(config)
+            return (
+                coexist_doc,
+                list(server.requests_received),
+                list(server.classify_requests_received),
+                list(server.classify_overlap_observations),
+            )
+        finally:
+            await server.stop()
+
+    coexist_doc, chat_reqs, cls_reqs, observations = asyncio.run(run_coexist())
+    assert [c["id"] for c in coexist_doc["cases"]] == [
+        "l3_coexist_12b_pplx_latency_ms",
+        "l3_coexist_12b_pplx_req_s",
+    ]
+    assert len(chat_reqs) == 2
+    assert all(r["model"] == "gemma4:12b-it-qat" for r in chat_reqs)
+    assert len(cls_reqs) == 2
+    assert all(r["model"] == "pplx-decider:4b" for r in cls_reqs)
+    # Classify must fire after the first SSE chunk arrived AND while chat stream is still active.
+    assert observations[0][0] >= 1
+    assert observations[0][1] == 0
+    assert observations[1][0] > observations[0][0]
+    assert observations[1][1] == 1
+
+    # Chat failure surfaces immediately via chat_task without sending /v1/classify.
+    async def run_chat_error() -> list[dict[str, Any]]:
+        server = _MockSseServer(
+            chat_status_code=500,
+            model_ids=["pplx-decider:4b", "gemma4:12b-it-qat"],
+        )
+        url = await server.start()
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                model_id="pplx-decider:4b",
+                cases=("coexist_12b_pplx",),
+                warmup=0,
+                passes=1,
+                no_probe=True,
+                no_nvml=True,
+            )
+            with pytest.raises(HttpStatusError) as exc_info:
+                await run_l3_bench_async(config)
+            assert exc_info.value.status_code == 500
+            return list(server.classify_requests_received)
+        finally:
+            await server.stop()
+
+    assert asyncio.run(run_chat_error()) == []
+
+
+def test_bench_serve_pplx_classify_errors_and_coexist_validation(tmp_path: Path) -> None:
+    # JSON 400 and non-JSON / invalid-UTF8 502 error bodies raise HttpStatusError cleanly.
+    async def run_error() -> None:
+        server = _MockSseServer(classify_status_code=400, model_ids=["pplx-decider:4b"])
+        url = await server.start()
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                model_id="pplx-decider:4b",
+                cases=("classify_short_noul",),
+                warmup=0,
+                passes=1,
+                no_probe=True,
+                no_nvml=True,
+            )
+            with pytest.raises(HttpStatusError) as exc_info:
+                await run_l3_bench_async(config)
+            assert exc_info.value.status_code == 400
+        finally:
+            await server.stop()
+
+        plain_server = _MockSseServer(
+            classify_status_code=502,
+            classify_raw_error_body=b"502 Bad Gateway \xff",
+            model_ids=["pplx-decider:4b"],
+        )
+        plain_url = await plain_server.start()
+        try:
+            async with KeepAliveHttpClient(plain_url) as client:
+                _, st, body = await client.post_json("/v1/classify", {"model": "pplx-decider:4b"})
+                assert st == 502
+                assert body == "502 Bad Gateway \ufffd"
+
+            config = ServeBenchConfig(
+                url=plain_url,
+                model_id="pplx-decider:4b",
+                cases=("classify_short_noul",),
+                warmup=0,
+                passes=1,
+                no_probe=True,
+                no_nvml=True,
+            )
+            with pytest.raises(HttpStatusError) as exc_info:
+                await run_l3_bench_async(config)
+            assert exc_info.value.status_code == 502
+            assert "502 Bad Gateway" in exc_info.value.body
+        finally:
+            await plain_server.stop()
+
+    asyncio.run(run_error())
+
+    # Fail fast when coexist_12b_pplx is requested with --warp-bin and no --extra-model-path.
+    dummy_bin = tmp_path / "nonexistent_warp"
+    dummy_model = tmp_path / "pplx.warp"
+    with pytest.raises(ValueError, match="requires --extra-model-path"):
+        asyncio.run(
+            run_l3_bench_async(
+                ServeBenchConfig(
+                    warp_bin=dummy_bin,
+                    model_path=dummy_model,
+                    cases=("coexist_12b_pplx",),
+                    no_probe=True,
+                    no_nvml=True,
+                )
+            )
+        )
+
+
+def test_bench_serve_deferred_pplx_case_validation_and_mbu_sources(tmp_path: Path) -> None:
+    # 1) --url without --model + pplx --cases succeeds via /v1/models auto-detection.
+    #    Also verify labeled warp_model_vram_weights_bytes{model="pplx-decider:4b"} beats gemma4's gauge.
+    async def run_url_autodetect() -> None:
+        server = _MockSseServer(
+            classify_delay_s=0.002,
+            model_ids=["pplx-decider:4b"],
+            model_vram_weights_bytes={
+                "gemma4:12b-it-qat": 7_169_384_293,
+                "pplx-decider:4b": 4_000_000_000,
+            },
+        )
+        url = await server.start()
+        try:
+            out_json = tmp_path / "url_pplx.json"
+            l2_no_mbu = _make_sample_l2_baseline()
+            l2_no_mbu["model_id"] = ""
+            l2_no_mbu["cases"] = []
+            l2_path = tmp_path / "roofline_only.json"
+            l2_path.write_text(json.dumps(l2_no_mbu), encoding="utf-8")
+
+            rc = await asyncio.to_thread(
+                bench_serve.main,
+                [
+                    "--url",
+                    url,
+                    "--cases",
+                    "classify_short_noul",
+                    "--warmup",
+                    "0",
+                    "--passes",
+                    "2",
+                    "--no-probe",
+                    "--no-nvml",
+                    "--l2-baseline",
+                    str(l2_path),
+                    "--output",
+                    str(out_json),
+                ],
+            )
+            assert rc == 0
+            doc = json.loads(out_json.read_text(encoding="utf-8"))
+            assert doc["model_id"] == "pplx-decider:4b"
+            lat_case = doc["cases"][0]
+            expected_mbu = bench_serve.compute_classify_mbu_pct(lat_case["p50"], 420.10, 4_000_000_000)
+            assert lat_case["mbu_pct"] == pytest.approx(expected_mbu)
+
+            # 2) Scaling MBU directly from l2_baseline when l2_classify_short_noul_latency_ms has mbu_pct.
+            l2_with_mbu = _make_sample_l2_baseline()
+            l2_with_mbu["model_id"] = "pplx-decider:4b"
+            l2_with_mbu["cases"] = [
+                {
+                    **l2_with_mbu["cases"][0],
+                    "id": "l2_classify_short_noul_latency_ms",
+                    "p50": 10.0,
+                    "mbu_pct": 50.0,
+                }
+            ]
+            l2_mbu_path = tmp_path / "l2_mbu.json"
+            l2_mbu_path.write_text(json.dumps(l2_with_mbu), encoding="utf-8")
+            doc_scaled, _ = await run_l3_bench_async(
+                ServeBenchConfig(
+                    url=url,
+                    cases=("classify_short_noul",),
+                    warmup=0,
+                    passes=2,
+                    no_probe=True,
+                    no_nvml=True,
+                    l2_baseline_path=l2_mbu_path,
+                )
+            )
+            scaled_case = doc_scaled["cases"][0]
+            assert scaled_case["mbu_pct"] == pytest.approx(50.0 * (10.0 / scaled_case["p50"]))
+
+            # Invalid case rejected after /v1/models resolution.
+            with pytest.raises(ValueError, match="unsupported --cases"):
+                await run_l3_bench_async(
+                    ServeBenchConfig(
+                        url=url,
+                        cases=("pp512",),
+                        warmup=0,
+                        passes=1,
+                        no_probe=True,
+                        no_nvml=True,
+                    )
+                )
+        finally:
+            await server.stop()
+
+    asyncio.run(run_url_autodetect())
+
+    # 3) --warp-bin + Safetensors directory (without --model) + pplx --cases succeeds.
+    st_dir = tmp_path / "pplx-safetensors"
+    st_dir.mkdir()
+    (st_dir / "config.json").write_text('{"model_type":"qwen3_5"}', encoding="utf-8")
+    mock_bin = tmp_path / "mock_warp_st"
+    mock_bin.write_text(
+        """#!/usr/bin/env python3
+import http.server
+import json
+import signal
+import sys
+
+args = sys.argv[1:]
+port = int(args[args.index("--port") + 1])
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_args):
+        return
+    def _send(self, code, ctype, body):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(200, "application/json", b'{"status":"ok","loaded":true}')
+        elif self.path == "/metrics":
+            self._send(200, "text/plain", b"warp_pinned_ram_peak_bytes 0\\n")
+        else:
+            self._send(200, "application/json", b'{"object":"list","data":[{"id":"pplx-decider:4b"}]}')
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length)
+        self._send(200, "application/json", b'{"model":"pplx-decider:4b","results":{}}')
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
+server.serve_forever()
+""",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        free_port = int(probe_sock.getsockname()[1])
+
+    out_st = tmp_path / "st_pplx.json"
+    rc = bench_serve.main(
+        [
+            "--warp-bin",
+            str(mock_bin),
+            "--model-path",
+            str(st_dir),
+            "--port",
+            str(free_port),
+            "--cases",
+            "classify_short_noul",
+            "--warmup",
+            "0",
+            "--passes",
+            "1",
+            "--no-probe",
+            "--no-nvml",
+            "--output",
+            str(out_st),
+        ]
+    )
+    assert rc == 0
+    st_doc = json.loads(out_st.read_text(encoding="utf-8"))
+    assert st_doc["model_id"] == "pplx-decider:4b"
+    assert [c["id"] for c in st_doc["cases"]] == [
+        "l3_classify_short_noul_latency_ms",
+        "l3_classify_short_noul_req_s",
+    ]
+
+
+def test_bench_serve_extra_model_path_launches_repeatable_model_flags(tmp_path: Path) -> None:
+    argv_log = tmp_path / "argv.json"
+    mock_bin = tmp_path / "mock_warp_multi"
+    mock_bin.write_text(
+        f"""#!/usr/bin/env python3
+import http.server
+import json
+import signal
+import sys
+
+with open({str(argv_log)!r}, "w", encoding="utf-8") as fh:
+    json.dump(sys.argv[1:], fh)
+
+args = sys.argv[1:]
+port = int(args[args.index("--port") + 1])
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_args):
+        return
+    def _send(self, code, ctype, body):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(200, "application/json", b'{{"status":"ok","loaded":true}}')
+        elif self.path == "/metrics":
+            self._send(200, "text/plain", b"warp_pinned_ram_peak_bytes 0\\n")
+        else:
+            payload = {{"object": "list", "data": [{{"id": "pplx-decider:4b"}}, {{"id": "gemma4:12b-it-qat"}}]}}
+            self._send(200, "application/json", json.dumps(payload).encode())
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length)
+        if self.path == "/v1/classify":
+            self._send(200, "application/json", b'{{"model":"pplx-decider:4b","results":{{}}}}')
+        else:
+            body = (
+                b'data: {{"choices":[{{"index":0,"delta":{{"content":"ok"}}}}]}}\\n\\n'
+                b'data: {{"choices":[],"usage":{{"prompt_tokens":32,"completion_tokens":1}}}}\\n\\n'
+                b'data: [DONE]\\n\\n'
+            )
+            self._send(200, "text/event-stream", body)
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
+server.serve_forever()
+""",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        free_port = int(probe_sock.getsockname()[1])
+
+    m1 = tmp_path / "pplx.warp"
+    m2 = tmp_path / "gemma4.warp"
+    m1.write_bytes(b"stub1")
+    m2.write_bytes(b"stub2")
+    out_json = tmp_path / "l3_pplx_multi.json"
+
+    rc = bench_serve.main(
+        [
+            "--warp-bin",
+            str(mock_bin),
+            "--model-path",
+            str(m1),
+            "--extra-model-path",
+            str(m2),
+            "--port",
+            str(free_port),
+            "--model",
+            "pplx-decider:4b",
+            "--cases",
+            "classify_short_noul,coexist_12b_pplx",
+            "--warmup",
+            "0",
+            "--passes",
+            "1",
+            "--no-probe",
+            "--no-nvml",
+            "--output",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    seen_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    model_flags = [seen_argv[i + 1] for i, tok in enumerate(seen_argv) if tok == "--model"]
+    assert model_flags == [str(m1.resolve()), str(m2.resolve())]
+    out_doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert [c["id"] for c in out_doc["cases"]] == [
+        "l3_classify_short_noul_latency_ms",
+        "l3_classify_short_noul_req_s",
+        "l3_coexist_12b_pplx_latency_ms",
+        "l3_coexist_12b_pplx_req_s",
+    ]

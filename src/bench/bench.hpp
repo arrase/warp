@@ -112,6 +112,7 @@ struct BenchCliOptions {
     std::string suite;
     std::string model_id;
     std::string file_path;
+    std::string coexist_file_path;
     std::string reference_path;
     int device_index = 0;
     int io_mib = 512;
@@ -244,7 +245,12 @@ struct BenchCliParseResult {
                                                uint64_t active_weight_bytes,
                                                uint64_t active_kv_bytes_per_seq,
                                                int batch_size) noexcept;
-[[nodiscard]] Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv);
+[[nodiscard]] double compute_l2_classify_mbu_pct(double latency_p50_ms, double gddr7_bw_gbs,
+                                                 uint64_t active_weight_bytes) noexcept;
+[[nodiscard]] double compute_pplx_short_classify_sla_ms(uint32_t tier, double gddr7_bw_gbs,
+                                                        bool is_m32) noexcept;
+[[nodiscard]] Result<std::vector<std::string>>
+parse_l2_case_filter(std::string_view csv, std::string_view model_id = "gemma4:12b-it-qat");
 
 [[nodiscard]] std::string_view build_git_sha() noexcept;
 [[nodiscard]] std::string_view build_type_name() noexcept;

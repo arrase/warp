@@ -1,6 +1,38 @@
+add_library(warp_pipeline_a_runtime STATIC
+  pipeline_a_runtime.cu
+)
+set_target_properties(warp_pipeline_a_runtime PROPERTIES
+  CUDA_ARCHITECTURES 120
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+target_include_directories(warp_pipeline_a_runtime
+  PUBLIC
+    "${CMAKE_SOURCE_DIR}/include"
+    "${CMAKE_SOURCE_DIR}/src/internal"
+)
+target_include_directories(warp_pipeline_a_runtime SYSTEM PUBLIC
+  ${CUDAToolkit_INCLUDE_DIRS}
+)
+target_link_libraries(warp_pipeline_a_runtime
+  PUBLIC
+    warp_vmm
+    warp_cublaslt_executor
+    warp_prober
+    warp_loader
+  PRIVATE
+    CUDA::cudart_static
+)
+
 add_library(warp_core STATIC
+  residency_manager.cu
   warp_engine.cpp
   warp_c_abi.cpp
+)
+set_target_properties(warp_core PROPERTIES
+  CUDA_ARCHITECTURES 120
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
 )
 target_include_directories(warp_core
   PUBLIC
@@ -19,8 +51,11 @@ target_link_libraries(warp_core
     warp_core_host
   PRIVATE
     warp_model_gemma4_12b
+    warp_model_pplx_decider
+    warp_pipeline_a_runtime
     warp_format
     warp_llguidance_headers
+    nlohmann_json::nlohmann_json
     CUDA::cudart_static
   INTERFACE
     $<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:warp_llguidance_c>
@@ -38,6 +73,8 @@ file(GENERATE
 archive=$<TARGET_FILE:warp_core>\n\
 archive=$<TARGET_FILE:warp_core_host>\n\
 archive=$<TARGET_FILE:warp_model_gemma4_12b>\n\
+archive=$<TARGET_FILE:warp_model_pplx_decider>\n\
+archive=$<TARGET_FILE:warp_pipeline_a_runtime>\n\
 archive=$<TARGET_FILE:warp_scheduler>\n\
 archive=$<TARGET_FILE:warp_scheduler_core>\n\
 archive=$<TARGET_FILE:warp_llg_controller>\n\
@@ -50,6 +87,9 @@ archive=$<TARGET_FILE:warp_cublaslt_plan>\n\
 archive=$<TARGET_FILE:warp_cublaslt>\n\
 archive=$<TARGET_FILE:warp_attn>\n\
 archive=$<TARGET_FILE:warp_attn_host>\n\
+archive=$<TARGET_FILE:warp_gdn>\n\
+archive=$<TARGET_FILE:warp_gdn_host>\n\
+archive=$<TARGET_FILE:warp_kernels_sm120a>\n\
 archive=$<TARGET_FILE:warp_kernels_dense_int4>\n\
 archive=$<TARGET_FILE:warp_kernels_host>\n\
 archive=$<TARGET_FILE:warp_vmm>\n\

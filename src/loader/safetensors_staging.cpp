@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -554,9 +555,8 @@ void build_staged_views(std::span<const PlannedTensor> planned, StagedSafetensor
         using enum TensorPlacement;
         switch (item.placement) {
         case Vram:
-            if (result.vram_arena.data() != nullptr) {
-                view.device_ptr =
-                    static_cast<std::byte*>(result.vram_arena.data()) + item.arena_offset;
+            if (result.vram_base != nullptr) {
+                view.device_ptr = static_cast<std::byte*>(result.vram_base) + item.arena_offset;
             }
             break;
         case PinnedHostPortable:
@@ -581,24 +581,84 @@ void build_staged_views(std::span<const PlannedTensor> planned, StagedSafetensor
     }
 }
 
-} // namespace
-
-// ---- StagedSafetensorsResult ----
-
-const StagedTensorView* StagedSafetensorsResult::find(std::string_view name) const noexcept {
-    const auto it = tensors.find(name);
-    if (it == tensors.end()) {
-        return nullptr;
+Result<bool> allocate_vram_arena(uint64_t vram_total, const ExternalVramAllocFn* external_alloc,
+                                 StagedSafetensorsResult& result) {
+    if (vram_total == 0U) {
+        return Result<bool>::success(true);
     }
-    return &it->second;
+    if (external_alloc != nullptr) {
+        auto ext_res = (*external_alloc)(static_cast<size_t>(vram_total));
+        if (!ext_res.ok()) {
+            return Result<bool>::failure(std::move(ext_res.error));
+        }
+        if (*ext_res.value == nullptr) {
+            return Result<bool>::failure(
+                "SafetensorsCudaStaging external VRAM allocator returned null pointer");
+        }
+        if ((std::bit_cast<uintptr_t>(*ext_res.value) % kWarpPlaneAlign) != 0U) {
+            return Result<bool>::failure(
+                "SafetensorsCudaStaging external VRAM pointer must be 256-byte aligned");
+        }
+        result.vram_base = *ext_res.value;
+        return Result<bool>::success(true);
+    }
+    auto vram_res = CudaDeviceArena::allocate(static_cast<size_t>(vram_total));
+    if (!vram_res.ok()) {
+        return Result<bool>::failure(std::move(vram_res.error));
+    }
+    result.vram_arena = std::move(*vram_res.value);
+    result.vram_base = result.vram_arena.data();
+    return Result<bool>::success(true);
 }
 
-// ---- SafetensorsCudaStaging ----
+Result<bool> allocate_staging_arenas(const StagedTensorPlan& plan,
+                                     const ExternalVramAllocFn* external_alloc,
+                                     StagedSafetensorsResult& result) {
+    if (auto vram_res = allocate_vram_arena(plan.vram_total, external_alloc, result);
+        !vram_res.ok()) {
+        return vram_res;
+    }
+    if (plan.portable_total > 0U) {
+        auto port_res =
+            PinnedWarpArena::allocate_unregistered(static_cast<size_t>(plan.portable_total));
+        if (!port_res.ok()) {
+            return Result<bool>::failure(std::move(port_res.error));
+        }
+        result.pinned_portable_arena = std::move(*port_res.value);
+    }
+    if (plan.mapped_total > 0U) {
+        auto map_res =
+            PinnedWarpArena::allocate_unregistered(static_cast<size_t>(plan.mapped_total));
+        if (!map_res.ok()) {
+            return Result<bool>::failure(std::move(map_res.error));
+        }
+        result.pinned_mapped_arena = std::move(*map_res.value);
+    }
+    return Result<bool>::success(true);
+}
 
-Result<StagedSafetensorsResult>
-SafetensorsCudaStaging::load(const SafetensorsCheckpoint& checkpoint,
-                             const TensorPlacementFn& route,
-                             const SafetensorsStagingOptions& opts) {
+Result<bool> register_pinned_arenas(const StagedTensorPlan& plan, StagedSafetensorsResult& result) {
+    if (plan.portable_total > 0U) {
+        if (auto reg_res =
+                result.pinned_portable_arena.register_with_cuda(HostRegisterMode::Portable);
+            !reg_res.ok()) {
+            return Result<bool>::failure(std::move(reg_res.error));
+        }
+    }
+    if (plan.mapped_total > 0U) {
+        if (auto reg_res =
+                result.pinned_mapped_arena.register_with_cuda(HostRegisterMode::PortableMapped);
+            !reg_res.ok()) {
+            return Result<bool>::failure(std::move(reg_res.error));
+        }
+    }
+    return Result<bool>::success(true);
+}
+
+Result<StagedSafetensorsResult> load_staged_impl(const SafetensorsCheckpoint& checkpoint,
+                                                 const TensorPlacementFn& route,
+                                                 const ExternalVramAllocFn* external_alloc,
+                                                 const SafetensorsStagingOptions& opts) {
     if (opts.staging_slot_bytes < kWarpAlign4K) {
         return Result<StagedSafetensorsResult>::failure(
             "SafetensorsCudaStaging staging_slot_bytes must be >= 4096");
@@ -617,28 +677,8 @@ SafetensorsCudaStaging::load(const SafetensorsCheckpoint& checkpoint,
     StagedSafetensorsResult result;
     result.stats = plan.stats;
 
-    if (plan.vram_total > 0U) {
-        auto vram_res = CudaDeviceArena::allocate(static_cast<size_t>(plan.vram_total));
-        if (!vram_res.ok()) {
-            return Result<StagedSafetensorsResult>::failure(std::move(vram_res.error));
-        }
-        result.vram_arena = std::move(*vram_res.value);
-    }
-    if (plan.portable_total > 0U) {
-        auto port_res =
-            PinnedWarpArena::allocate_unregistered(static_cast<size_t>(plan.portable_total));
-        if (!port_res.ok()) {
-            return Result<StagedSafetensorsResult>::failure(std::move(port_res.error));
-        }
-        result.pinned_portable_arena = std::move(*port_res.value);
-    }
-    if (plan.mapped_total > 0U) {
-        auto map_res =
-            PinnedWarpArena::allocate_unregistered(static_cast<size_t>(plan.mapped_total));
-        if (!map_res.ok()) {
-            return Result<StagedSafetensorsResult>::failure(std::move(map_res.error));
-        }
-        result.pinned_mapped_arena = std::move(*map_res.value);
+    if (auto alloc_res = allocate_staging_arenas(plan, external_alloc, result); !alloc_res.ok()) {
+        return Result<StagedSafetensorsResult>::failure(std::move(alloc_res.error));
     }
 
     if (!plan.tensors.empty()) {
@@ -646,10 +686,10 @@ SafetensorsCudaStaging::load(const SafetensorsCheckpoint& checkpoint,
     }
 
     if (plan.stats.vram_tensors > 0U) {
-        auto vram_stream_res = stream_vram_tensors(
-            checkpoint, plan.tensors, plan.vram_total, opts.staging_slot_bytes,
-            opts.advise_dontneed, result.vram_arena.data(), result.stats.madvise_calls);
-        if (!vram_stream_res.ok()) {
+        if (auto vram_stream_res = stream_vram_tensors(
+                checkpoint, plan.tensors, plan.vram_total, opts.staging_slot_bytes,
+                opts.advise_dontneed, result.vram_base, result.stats.madvise_calls);
+            !vram_stream_res.ok()) {
             return Result<StagedSafetensorsResult>::failure(std::move(vram_stream_res.error));
         }
     }
@@ -660,22 +700,43 @@ SafetensorsCudaStaging::load(const SafetensorsCheckpoint& checkpoint,
                                  result.stats.madvise_calls);
     }
 
-    if (plan.portable_total > 0U) {
-        auto reg_res = result.pinned_portable_arena.register_with_cuda(HostRegisterMode::Portable);
-        if (!reg_res.ok()) {
-            return Result<StagedSafetensorsResult>::failure(std::move(reg_res.error));
-        }
-    }
-    if (plan.mapped_total > 0U) {
-        auto reg_res =
-            result.pinned_mapped_arena.register_with_cuda(HostRegisterMode::PortableMapped);
-        if (!reg_res.ok()) {
-            return Result<StagedSafetensorsResult>::failure(std::move(reg_res.error));
-        }
+    if (auto reg_res = register_pinned_arenas(plan, result); !reg_res.ok()) {
+        return Result<StagedSafetensorsResult>::failure(std::move(reg_res.error));
     }
 
     build_staged_views(plan.tensors, result);
     return Result<StagedSafetensorsResult>::success(std::move(result));
+}
+
+} // namespace
+
+// ---- StagedSafetensorsResult ----
+
+const StagedTensorView* StagedSafetensorsResult::find(std::string_view name) const noexcept {
+    const auto it = tensors.find(name);
+    if (it == tensors.end()) {
+        return nullptr;
+    }
+    return &it->second;
+}
+
+// ---- SafetensorsCudaStaging ----
+
+Result<StagedSafetensorsResult>
+SafetensorsCudaStaging::load(const SafetensorsCheckpoint& checkpoint,
+                             const TensorPlacementFn& route,
+                             const SafetensorsStagingOptions& opts) {
+    return load_staged_impl(checkpoint, route, nullptr, opts);
+}
+
+Result<StagedSafetensorsResult> SafetensorsCudaStaging::load_into_external_vram(
+    const SafetensorsCheckpoint& checkpoint, const TensorPlacementFn& route,
+    const ExternalVramAllocFn& alloc_vram, const SafetensorsStagingOptions& opts) {
+    if (!alloc_vram) {
+        return Result<StagedSafetensorsResult>::failure(
+            "SafetensorsCudaStaging alloc_vram callback must be callable");
+    }
+    return load_staged_impl(checkpoint, route, &alloc_vram, opts);
 }
 
 } // namespace warp

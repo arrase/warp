@@ -86,15 +86,31 @@ class PinnedHostMemory {
     PinnedHostMemory(PinnedHostMemory&&) = delete;
     PinnedHostMemory& operator=(PinnedHostMemory&&) = delete;
 
+    using HostMlocked = warp::HostMlockedBlock;
+
     [[nodiscard]] static PinnedHostMemory& global(uint64_t initial_budget_hint = 0ULL);
 
     [[nodiscard]] ReserveOutcome reserve_unregistered(size_t logical_size);
+    [[nodiscard]] HostMlockedOutcome reserve_mlocked(size_t logical_size,
+                                                     const HostMlockOps* ops = nullptr);
 
     [[nodiscard]] uint64_t active_pinned_bytes() const noexcept {
         return tracker_.active_pinned_bytes();
     }
     [[nodiscard]] uint64_t peak_pinned_bytes() const noexcept {
         return tracker_.peak_pinned_bytes();
+    }
+    [[nodiscard]] uint64_t active_mlocked_bytes() const noexcept {
+        return tracker_.active_mlocked_bytes();
+    }
+    [[nodiscard]] uint64_t peak_mlocked_bytes() const noexcept {
+        return tracker_.peak_mlocked_bytes();
+    }
+    [[nodiscard]] uint64_t active_parked_bytes() const noexcept {
+        return tracker_.active_parked_bytes();
+    }
+    [[nodiscard]] uint64_t peak_parked_bytes() const noexcept {
+        return tracker_.peak_parked_bytes();
     }
     [[nodiscard]] uint64_t active_driver_ram_overhead_bytes() const noexcept {
         return tracker_.active_driver_ram_overhead_bytes();

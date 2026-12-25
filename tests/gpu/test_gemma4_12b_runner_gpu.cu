@@ -1,5 +1,6 @@
 #include "gemma4_12b/gemma4_12b_engine.hpp"
 #include "golden.hpp"
+#include "warp/core/pipeline_a_runtime.hpp"
 #include "warp/warp_format.hpp"
 #include "warp/warp_vocab.hpp"
 
@@ -222,7 +223,28 @@ void expect_logprobs_bit_equal(const std::vector<double>& a, const std::vector<d
     }
 }
 
-void check_stage_traces_and_logits(const GoldenPackage& pkg, const std::vector<int32_t>& prompt,
+[[nodiscard]] const warp_prober_result_t& cached_gpu_prober() {
+    static const warp_prober_result_t kProber = [] {
+        warp_prober_options_t p_opts{};
+        p_opts.struct_size = sizeof(warp_prober_options_t);
+        p_opts.device_index = 0;
+        p_opts.flags = WARP_PROBER_FLAG_NONE;
+        warp_prober_result_t res{};
+        res.struct_size = sizeof(warp_prober_result_t);
+        EXPECT_EQ(warp_prober_run(&p_opts, &res), WARP_OK);
+        return res;
+    }();
+    return kProber;
+}
+
+[[nodiscard]] std::unique_ptr<core::PipelineARuntime> create_test_runtime() {
+    auto rt_res = core::PipelineARuntime::create(cached_gpu_prober(), 0);
+    EXPECT_TRUE(rt_res.ok()) << rt_res.error;
+    return rt_res.ok() ? std::move(*rt_res.value) : nullptr;
+}
+
+void check_stage_traces_and_logits(core::PipelineARuntime& runtime, const GoldenPackage& pkg,
+                                   const std::vector<int32_t>& prompt,
                                    const std::filesystem::path& warp_path, bool force_tied_bf16,
                                    int chunk_size, const char* label, double max_l47_rel_l2,
                                    bool enforce_strict_forced_score_on_prompt,
@@ -239,6 +261,7 @@ void check_stage_traces_and_logits(const GoldenPackage& pkg, const std::vector<i
     opts.scheduler.eval_lm_head_micro_batch = 16;
     opts.scheduler.enable_prefix_cache = false;
     opts.scheduler.enable_cuda_graphs = false;
+    opts.runtime = &runtime;
 
     auto eng_res = create_gemma4_12b_engine(opts, &hooks);
     ASSERT_TRUE(eng_res.ok()) << eng_res.error;
@@ -339,17 +362,20 @@ TEST(Gemma4_12bRunnerGpuTest, StageTracesAndGoldenParityBf16AndMxfp8) {
     const std::vector<int32_t>& prompt64 = *tok_res.value;
     ASSERT_EQ(prompt64.size(), 64U);
 
+    auto runtime = create_test_runtime();
+    ASSERT_NE(runtime, nullptr);
+
     // 1) Tied BF16 W4A16 (C=16 & C=1 Decode): strict < 0.05 nats forced_score_agreement AND
     //    strict < 0.05 nats distribution_agreement against Google's BF16 golden oracle!
     ForcedScoreResult bf16_w4a16_c16{};
-    ASSERT_NO_FATAL_FAILURE(check_stage_traces_and_logits(pkg, prompt64, bf16_warp_path(), true, 16,
-                                                          "TiedBF16_W4A16_C16", 0.015, true,
-                                                          bf16_w4a16_c16));
+    ASSERT_NO_FATAL_FAILURE(check_stage_traces_and_logits(*runtime, pkg, prompt64, bf16_warp_path(),
+                                                          true, 16, "TiedBF16_W4A16_C16", 0.015,
+                                                          true, bf16_w4a16_c16));
 
     ForcedScoreResult bf16_w4a16_dec{};
-    ASSERT_NO_FATAL_FAILURE(check_stage_traces_and_logits(pkg, prompt64, bf16_warp_path(), true, 1,
-                                                          "TiedBF16_W4A16_C1_Dec", 0.015, true,
-                                                          bf16_w4a16_dec));
+    ASSERT_NO_FATAL_FAILURE(check_stage_traces_and_logits(*runtime, pkg, prompt64, bf16_warp_path(),
+                                                          true, 1, "TiedBF16_W4A16_C1_Dec", 0.015,
+                                                          true, bf16_w4a16_dec));
 
     const ForcedScoreReport c16_vs_dec = forced_score_agreement(
         bf16_w4a16_c16.target_logprobs, bf16_w4a16_dec.target_logprobs, kStrictNatsGate);
@@ -361,12 +387,14 @@ TEST(Gemma4_12bRunnerGpuTest, StageTracesAndGoldenParityBf16AndMxfp8) {
     // 2) Tied BF16 W4A8 (C=512) and MXFP8 W4A8 (C=512): strict < 0.05 nats KLD on golden tail8
     //    and strict < 0.05 nats KLD between full 64x262144 BF16 vs MXFP8 lm_head distributions.
     ForcedScoreResult bf16_w4a8{};
-    ASSERT_NO_FATAL_FAILURE(check_stage_traces_and_logits(
-        pkg, prompt64, bf16_warp_path(), true, 512, "TiedBF16_W4A8_C512", 0.035, false, bf16_w4a8));
+    ASSERT_NO_FATAL_FAILURE(check_stage_traces_and_logits(*runtime, pkg, prompt64, bf16_warp_path(),
+                                                          true, 512, "TiedBF16_W4A8_C512", 0.035,
+                                                          false, bf16_w4a8));
 
     ForcedScoreResult mxfp8_w4a8{};
-    ASSERT_NO_FATAL_FAILURE(check_stage_traces_and_logits(
-        pkg, prompt64, mxfp8_warp_path(), false, 512, "MXFP8_W4A8_C512", 0.035, false, mxfp8_w4a8));
+    ASSERT_NO_FATAL_FAILURE(
+        check_stage_traces_and_logits(*runtime, pkg, prompt64, mxfp8_warp_path(), false, 512,
+                                      "MXFP8_W4A8_C512", 0.035, false, mxfp8_w4a8));
 
     const DistributionAgreementReport lm_head_dist = distribution_agreement(
         bf16_w4a8.full_logits, mxfp8_w4a8.full_logits, 64LL, kVocabSize, kStrictNatsGate);
@@ -386,6 +414,9 @@ TEST(Gemma4_12bRunnerGpuTest, NaturalProseStrictForcedScoreAgreementMxfp8AndCros
 
     const std::vector<int32_t> prose_prompt = build_prose_prompt(*vocab_res.value);
 
+    auto runtime = create_test_runtime();
+    ASSERT_NE(runtime, nullptr);
+
     Gemma4_12bOptions opts{};
     opts.warp_path = mxfp8_warp_path();
     opts.scheduler.max_batch = 4;
@@ -393,6 +424,7 @@ TEST(Gemma4_12bRunnerGpuTest, NaturalProseStrictForcedScoreAgreementMxfp8AndCros
     opts.scheduler.max_chunk_tokens = 512;
     opts.scheduler.enable_prefix_cache = false;
     opts.scheduler.enable_cuda_graphs = true;
+    opts.runtime = runtime.get();
 
     // Generate 128 in-distribution prose tokens with MXFP8 engine, then score across both
     // MXFP8 vs Tied BF16 lm_head AND Prefill (W4A8 C=512) vs Decode (W4A16 C=1).
@@ -481,6 +513,9 @@ TEST(Gemma4_12bRunnerGpuTest, GenerationCudaGraphsReasoningAndPaddedBucket) {
     ASSERT_TRUE(vocab_res.ok()) << vocab_res.error;
     const WarpVocabTable& vocab = *vocab_res.value;
 
+    auto runtime = create_test_runtime();
+    ASSERT_NE(runtime, nullptr);
+
     // 1) Engine with max_batch=8 so B_live=5 exercises bucket M=8 (3 padded dummy rows!).
     Gemma4_12bOptions opts{};
     opts.warp_path = mxfp8_warp_path();
@@ -489,6 +524,7 @@ TEST(Gemma4_12bRunnerGpuTest, GenerationCudaGraphsReasoningAndPaddedBucket) {
     opts.scheduler.max_chunk_tokens = 512;
     opts.scheduler.enable_prefix_cache = true;
     opts.scheduler.enable_cuda_graphs = true;
+    opts.runtime = runtime.get();
 
     auto eng_res = create_gemma4_12b_engine(opts);
     ASSERT_TRUE(eng_res.ok()) << eng_res.error;
@@ -651,6 +687,7 @@ TEST(Gemma4_12bRunnerGpuTest, GenerationCudaGraphsReasoningAndPaddedBucket) {
     opts2.scheduler.max_chunk_tokens = 512;
     opts2.scheduler.enable_prefix_cache = true;
     opts2.scheduler.enable_cuda_graphs = false;
+    opts2.runtime = runtime.get();
 
     auto eng2_res = create_gemma4_12b_engine(opts2);
     ASSERT_TRUE(eng2_res.ok()) << eng2_res.error;
@@ -692,6 +729,16 @@ TEST(Gemma4_12bRunnerGpuTest, DeterminismCrossChunkIsolationHybridPrefixCacheAnd
     ASSERT_TRUE(tok_res.ok()) << tok_res.error;
     const std::vector<int32_t>& prompt64 = *tok_res.value;
 
+    // Negative check: null PipelineARuntime must be rejected cleanly.
+    {
+        Gemma4_12bOptions null_rt_opts{};
+        null_rt_opts.warp_path = mxfp8_warp_path();
+        EXPECT_FALSE(create_gemma4_12b_engine(null_rt_opts).ok());
+    }
+
+    auto runtime = create_test_runtime();
+    ASSERT_NE(runtime, nullptr);
+
     Gemma4_12bOptions opts{};
     opts.warp_path = mxfp8_warp_path();
     opts.scheduler.max_batch = 4;
@@ -700,6 +747,7 @@ TEST(Gemma4_12bRunnerGpuTest, DeterminismCrossChunkIsolationHybridPrefixCacheAnd
     opts.scheduler.eval_lm_head_micro_batch = 64;
     opts.scheduler.enable_prefix_cache = true;
     opts.scheduler.enable_cuda_graphs = true;
+    opts.runtime = runtime.get();
 
     auto eng_res = create_gemma4_12b_engine(opts);
     ASSERT_TRUE(eng_res.ok()) << eng_res.error;
@@ -839,6 +887,14 @@ TEST(Gemma4_12bRunnerGpuTest, DeterminismCrossChunkIsolationHybridPrefixCacheAnd
     const EngineMetrics m_end = engine->metrics();
     EXPECT_EQ(m_end.kv_swa_live_blocks, 0ULL);
     EXPECT_EQ(m_end.kv_global_live_blocks, 0ULL);
+
+    // Unloading the model must release 100% of persistent scratch, graphs budget, streams,
+    // and weight/KV physical pages back to the shared PipelineARuntime.
+    engine.reset();
+    EXPECT_EQ(runtime->scratch_arena().persistent_used_bytes(), 0ULL);
+    EXPECT_EQ(runtime->reservoir().in_use_pages(), runtime->scratch_arena().slab_pages());
+    EXPECT_EQ(runtime->graphs_budget().reserved_bytes(), 0ULL);
+    EXPECT_EQ(runtime->quiescer().registered_stream_count(), 1U);
 }
 
 } // namespace

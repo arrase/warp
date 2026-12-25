@@ -36,11 +36,13 @@ constexpr uint32_t kValidReqFlags =
 
 static_assert(sizeof(warp_event_t) == WARP_EVENT_SIZE_BYTES);
 static_assert(alignof(warp_event_t) == WARP_EVENT_SIZE_BYTES);
+static_assert(sizeof(warp_classify_payload_header_t) == 48U);
 static_assert(std::is_standard_layout_v<warp_engine_options_t>);
 static_assert(std::is_standard_layout_v<warp_model_config_t>);
 static_assert(std::is_standard_layout_v<warp_model_load_result_t>);
 static_assert(std::is_standard_layout_v<warp_model_info_t>);
 static_assert(std::is_standard_layout_v<warp_staging_lease_t>);
+static_assert(std::is_standard_layout_v<warp_classify_payload_header_t>);
 static_assert(std::is_standard_layout_v<warp_request_t>);
 static_assert(std::is_standard_layout_v<warp_event_t>);
 static_assert(std::is_standard_layout_v<warp_engine_metrics_t>);
@@ -107,11 +109,9 @@ validate_model_config(const warp_model_config_t* cfg,
     if ((cfg->flags & WARP_MODEL_FLAG_DRY_RUN) != 0U) {
         return WARP_ERR_UNSUPPORTED;
     }
-    if (cfg->target_residency == static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED)) {
-        return WARP_ERR_UNSUPPORTED;
-    }
     if (cfg->target_residency != static_cast<uint32_t>(WARP_RESIDENCY_UNLOADED) &&
-        cfg->target_residency != static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE)) {
+        cfg->target_residency != static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE) &&
+        cfg->target_residency != static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED)) {
         return WARP_ERR_INVALID_ARG;
     }
     if (cfg->model_id == nullptr || cfg->model_id[0] == '\0' ||
@@ -168,6 +168,17 @@ validate_model_config(const warp_model_config_t* cfg,
     return WARP_OK;
 }
 
+[[nodiscard]] warp_status_t validate_classify_request(const warp_request_t& req) noexcept {
+    if (req.staging_lease_handle == 0ULL) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (req.grammar_matcher != nullptr || req.logit_bias_count != 0U || req.max_new_tokens != 0U ||
+        req.top_logprobs != 0U) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    return WARP_OK;
+}
+
 [[nodiscard]] warp_status_t validate_request(const warp_request_t* req) noexcept {
     if (req == nullptr) {
         return WARP_ERR_INVALID_ARG;
@@ -179,7 +190,8 @@ validate_model_config(const warp_model_config_t* cfg,
         return WARP_ERR_INVALID_ARG;
     }
     if (req->task_kind != static_cast<uint32_t>(WARP_TASK_GENERATE) &&
-        req->task_kind != static_cast<uint32_t>(WARP_TASK_SCORE_FORCED)) {
+        req->task_kind != static_cast<uint32_t>(WARP_TASK_SCORE_FORCED) &&
+        req->task_kind != static_cast<uint32_t>(WARP_TASK_CLASSIFY)) {
         return WARP_ERR_INVALID_ARG;
     }
     if (req->priority > static_cast<uint32_t>(WARP_PRIORITY_P2)) {
@@ -194,13 +206,16 @@ validate_model_config(const warp_model_config_t* cfg,
     if (req->model_id == nullptr || req->model_id[0] == '\0') {
         return WARP_ERR_INVALID_ARG;
     }
-    if (req->prompt_tokens == nullptr || req->prompt_token_count == 0U) {
-        return WARP_ERR_INVALID_ARG;
-    }
     if (req->logit_bias_count > 0U && req->logit_biases == nullptr) {
         return WARP_ERR_INVALID_ARG;
     }
     if (req->top_logprobs > WARP_MAX_TOP_LOGPROBS) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (req->task_kind == static_cast<uint32_t>(WARP_TASK_CLASSIFY)) {
+        return validate_classify_request(*req);
+    }
+    if (req->prompt_tokens == nullptr || req->prompt_token_count == 0U) {
         return WARP_ERR_INVALID_ARG;
     }
     return (req->task_kind == static_cast<uint32_t>(WARP_TASK_GENERATE))
@@ -320,11 +335,9 @@ warp_status_t warp_model_set_residency(warp_engine_t* engine, const char* model_
         if (model_id == nullptr || model_id[0] == '\0') {
             return WARP_ERR_INVALID_ARG;
         }
-        if (residency_raw == static_cast<int>(WARP_RESIDENCY_RAM_PARKED)) {
-            return WARP_ERR_UNSUPPORTED;
-        }
         if (residency_raw != static_cast<int>(WARP_RESIDENCY_UNLOADED) &&
-            residency_raw != static_cast<int>(WARP_RESIDENCY_VRAM_ACTIVE)) {
+            residency_raw != static_cast<int>(WARP_RESIDENCY_VRAM_ACTIVE) &&
+            residency_raw != static_cast<int>(WARP_RESIDENCY_RAM_PARKED)) {
             return WARP_ERR_INVALID_ARG;
         }
         if (engine == nullptr || engine->impl == nullptr) {

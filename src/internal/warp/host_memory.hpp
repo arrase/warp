@@ -185,6 +185,76 @@ struct HostReserveOutcome {
     [[nodiscard]] bool ok() const noexcept { return status == WARP_OK && block.has_value(); }
 };
 
+struct HostMlockContext;
+
+struct HostMlockOps {
+    HostMlockContext* ctx = nullptr;
+    int (*mlock_fn)(HostMlockContext* ctx, const std::byte* addr, size_t len) noexcept = nullptr;
+    int (*munlock_fn)(HostMlockContext* ctx, const std::byte* addr, size_t len) noexcept = nullptr;
+    int (*munmap_fn)(HostMlockContext* ctx, std::byte* addr, size_t len) noexcept = nullptr;
+    uint64_t (*query_rlimit_memlock)(HostMlockContext* ctx) noexcept = nullptr;
+    uint64_t (*query_vm_lck)(HostMlockContext* ctx) = nullptr;
+};
+
+class HostMlockedBlock {
+  public:
+    HostMlockedBlock() = default;
+    ~HostMlockedBlock();
+
+    HostMlockedBlock(const HostMlockedBlock&) = delete;
+    HostMlockedBlock& operator=(const HostMlockedBlock&) = delete;
+
+    HostMlockedBlock(HostMlockedBlock&& other) noexcept;
+    HostMlockedBlock& operator=(HostMlockedBlock&& other) noexcept;
+
+    [[nodiscard]] std::byte* data() noexcept { return ptr_; }
+    [[nodiscard]] const std::byte* data() const noexcept { return ptr_; }
+    [[nodiscard]] size_t logical_size() const noexcept { return logical_size_; }
+    [[nodiscard]] size_t mapped_size() const noexcept { return mapped_size_; }
+    [[nodiscard]] bool is_mlocked() const noexcept { return is_mlocked_; }
+    [[nodiscard]] bool nohugepage_applied() const noexcept { return nohugepage_applied_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+    void reset() noexcept;
+
+  private:
+    friend class HostPinnedBudgetTracker;
+
+    struct InitParams {
+        std::byte* ptr = nullptr;
+        size_t logical_size = 0;
+        size_t mapped_size = 0;
+        bool is_mlocked = false;
+        bool nohugepage_applied = false;
+        HostMlockOps ops{};
+    };
+
+    using MunlockFn = int (*)(HostMlockContext*, const std::byte*, size_t) noexcept;
+    using MunmapFn = int (*)(HostMlockContext*, std::byte*, size_t) noexcept;
+
+    HostMlockedBlock(const InitParams& params,
+                     std::shared_ptr<detail::AccountingState> state) noexcept;
+
+    std::byte* ptr_ = nullptr;
+    size_t logical_size_ = 0;
+    size_t mapped_size_ = 0;
+    bool is_mlocked_ = false;
+    bool nohugepage_applied_ = false;
+    HostMlockContext* ops_ctx_ = nullptr;
+    MunlockFn munlock_fn_ = nullptr;
+    MunmapFn munmap_fn_ = nullptr;
+    std::shared_ptr<detail::AccountingState> state_;
+};
+
+struct HostMlockedOutcome {
+    std::optional<HostMlockedBlock> block;
+    warp_status_t status = WARP_OK;
+    std::string error;
+    std::string warning;
+
+    [[nodiscard]] bool ok() const noexcept { return status == WARP_OK && block.has_value(); }
+};
+
 class HostPinnedBudgetTracker {
   public:
     explicit HostPinnedBudgetTracker(uint64_t host_pinned_budget_bytes,
@@ -198,9 +268,15 @@ class HostPinnedBudgetTracker {
     HostPinnedBudgetTracker& operator=(HostPinnedBudgetTracker&&) = delete;
 
     [[nodiscard]] HostReserveOutcome reserve(size_t logical_size);
+    [[nodiscard]] HostMlockedOutcome reserve_mlocked(size_t logical_size,
+                                                     const HostMlockOps* ops = nullptr) const;
 
     [[nodiscard]] uint64_t active_pinned_bytes() const noexcept;
     [[nodiscard]] uint64_t peak_pinned_bytes() const noexcept;
+    [[nodiscard]] uint64_t active_mlocked_bytes() const noexcept;
+    [[nodiscard]] uint64_t peak_mlocked_bytes() const noexcept;
+    [[nodiscard]] uint64_t active_parked_bytes() const noexcept;
+    [[nodiscard]] uint64_t peak_parked_bytes() const noexcept;
     [[nodiscard]] uint64_t active_driver_ram_overhead_bytes() const noexcept;
     [[nodiscard]] uint64_t active_mmu_vram_overhead_bytes() const noexcept;
     [[nodiscard]] uint64_t host_pinned_budget_bytes() const noexcept;

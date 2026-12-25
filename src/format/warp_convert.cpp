@@ -288,7 +288,7 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
         {"schema_version", 1},
         {"model_id", model_id},
         {"arch", warp_arch_name(inputs.arch_id)},
-        {"pipeline", "A"},
+        {"pipeline", inputs.pipeline},
         {"upstream_repo", upstream_repo},
         {"upstream_revision", upstream_revision},
         {"modalities", nlohmann::json::array({"text"})},
@@ -304,6 +304,8 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
     if (readout_plan.has_value()) {
         meta_json["readout_temperature"] = readout_plan->temperature;
         meta_json["readout_protocol"] = readout_plan->protocol;
+        meta_json["readout_codes"] = readout_plan->readout_codes;
+        meta_json["readout_token_ids"] = readout_plan->readout_token_ids;
         meta_json["release_manifest"] = readout_plan->release_manifest;
     }
 

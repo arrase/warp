@@ -999,6 +999,35 @@ TEST(WarpVerifyNegativeTest, Qwen35Nvfp4ScaleAuditGlobalScaleReadoutAndEmbedPlac
                  [](nlohmann::json& m) { m["readout_temperature"] = 0.0; });
     run_bad_meta("neg_readout_temp", "readout_temperature",
                  [](nlohmann::json& m) { m["readout_temperature"] = -1.25; });
+    run_bad_meta("missing_readout_protocol", "readout_protocol",
+                 [](nlohmann::json& m) { m.erase("readout_protocol"); });
+    run_bad_meta("empty_readout_protocol", "readout_protocol",
+                 [](nlohmann::json& m) { m["readout_protocol"] = ""; });
+    run_bad_meta("non_string_readout_protocol", "readout_protocol",
+                 [](nlohmann::json& m) { m["readout_protocol"] = 42; });
+    run_bad_meta("missing_readout_codes", "readout_codes",
+                 [](nlohmann::json& m) { m.erase("readout_codes"); });
+    run_bad_meta("empty_readout_codes", "readout_codes",
+                 [](nlohmann::json& m) { m["readout_codes"] = nlohmann::json::array(); });
+    run_bad_meta("empty_string_readout_code", "readout_codes",
+                 [](nlohmann::json& m) { m["readout_codes"][2] = ""; });
+    run_bad_meta("duplicate_readout_code", "duplicate",
+                 [](nlohmann::json& m) { m["readout_codes"][3] = m["readout_codes"][0]; });
+    run_bad_meta("missing_readout_token_ids", "readout_token_ids",
+                 [](nlohmann::json& m) { m.erase("readout_token_ids"); });
+    run_bad_meta("mismatched_readout_token_ids_len", "does not match readout_token_ids length",
+                 [](nlohmann::json& m) { m["readout_token_ids"].erase(0); });
+    run_bad_meta("duplicate_readout_token_id", "duplicate",
+                 [](nlohmann::json& m) { m["readout_token_ids"][3] = m["readout_token_ids"][0]; });
+    run_bad_meta("negative_readout_token_id", "readout_token_ids",
+                 [](nlohmann::json& m) { m["readout_token_ids"][0] = -1; });
+    run_bad_meta("bool_readout_token_id", "readout_token_ids",
+                 [](nlohmann::json& m) { m["readout_token_ids"][0] = true; });
+    run_bad_meta("mismatched_readout_row_count", "does not match readout tensor",
+                 [](nlohmann::json& m) {
+                     m["readout_codes"].erase(0);
+                     m["readout_token_ids"].erase(0);
+                 });
 }
 
 } // namespace

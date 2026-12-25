@@ -1097,12 +1097,19 @@ TEST(WarpConvertQwen35Test, ConvertsRealLayoutReadoutVisualStrippingLayerHooksAn
         ASSERT_TRUE(meta_text.ok()) << meta_text.error;
         const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
         EXPECT_EQ(meta.at("arch").get<std::string>(), "qwen3_5");
+        EXPECT_EQ(meta.at("pipeline").get<std::string>(), "A_system1");
         EXPECT_EQ(meta.at("embed_placement").get<std::string>(), "pinned_ram");
         EXPECT_DOUBLE_EQ(meta.at("readout_temperature").get<double>(), 1.3302962111834522);
         EXPECT_EQ(meta.at("readout_protocol").get<std::string>(), "joint-chunked-readout-v1");
+        const nlohmann::json expected_dec = make_synthetic_decision_config(16U, false);
+        EXPECT_EQ(meta.at("readout_codes"), expected_dec.at("codes"));
+        EXPECT_EQ(meta.at("readout_token_ids"), expected_dec.at("token_ids"));
         EXPECT_TRUE(meta.at("release_manifest").is_object());
         EXPECT_TRUE(meta.at("capabilities").at("classify").get<bool>());
         EXPECT_TRUE(meta.at("capabilities").at("readout_fast_path").get<bool>());
+        EXPECT_EQ(meta.at("capabilities").at("classify_modes"),
+                  nlohmann::json::array({"choice", "score", "noul"}));
+        EXPECT_EQ(meta.at("capabilities").at("max_options").get<size_t>(), 16U);
         EXPECT_FALSE(meta.at("capabilities").at("vision").get<bool>());
         EXPECT_EQ(meta.at("footprint").at("readout").get<uint64_t>(), wf.sections()[3].size);
 
@@ -1202,6 +1209,16 @@ TEST(WarpConvertQwen35Test, ConvertsRealLayoutReadoutVisualStrippingLayerHooksAn
 
         auto wf_res = WarpFile::open(out_warp);
         ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        auto meta_text = wf_res.value->read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_EQ(meta.at("pipeline").get<std::string>(), "A_system1");
+        EXPECT_EQ(meta.at("readout_codes").size(), 16U);
+        EXPECT_EQ(meta.at("readout_token_ids").size(), 16U);
+        EXPECT_EQ(meta.at("capabilities").at("classify_modes"),
+                  nlohmann::json::array({"choice", "score", "noul"}));
+        EXPECT_EQ(meta.at("capabilities").at("max_options").get<size_t>(), 16U);
+
         auto idx_res = wf_res.value->load_tensor_index();
         ASSERT_TRUE(idx_res.ok()) << idx_res.error;
         const WarpTensorDesc* gu0 =
@@ -1319,6 +1336,125 @@ TEST(WarpConvertQwen35Test, NegativeControlsNullBackendMismatchIllegalScaleAndLa
         EXPECT_NE(res.error.find("non-finite"), std::string::npos) << res.error;
         EXPECT_FALSE(std::filesystem::exists(out));
     }
+
+    // 7. Missing or invalid decision_config.json when readout.safetensors exists fails cleanly.
+    {
+        const auto missing_dec = tmp.path / "qwen35_missing_dec";
+        write_synthetic_qwen3_5_checkpoint(missing_dec, build_synthetic_qwen3_5_tensors(), true,
+                                           false);
+        std::filesystem::remove(missing_dec / "decision_config.json");
+        ConvertOptions opts;
+        opts.input_dir = missing_dec;
+        opts.output_path = tmp.path / "missing_dec.warp";
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend backend = mock.make_ops();
+        const auto res = convert_hf_to_warp(opts, &backend);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("decision_config.json"), std::string::npos) << res.error;
+    }
+    {
+        const auto bad_dec_dir = tmp.path / "qwen35_bad_dec_codes";
+        write_synthetic_qwen3_5_checkpoint(bad_dec_dir, build_synthetic_qwen3_5_tensors(), true,
+                                           false);
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend backend = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = bad_dec_dir;
+
+        // Wrong row count (15 vs 16).
+        write_text_file(bad_dec_dir / "decision_config.json",
+                        make_synthetic_decision_config(15U, true).dump(2));
+        opts.output_path = tmp.path / "bad_dec_count.warp";
+        auto res = convert_hf_to_warp(opts, &backend);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("does not match readout weight rows"), std::string::npos)
+            << res.error;
+
+        // Duplicate code string.
+        nlohmann::json dup = make_synthetic_decision_config(16U, true);
+        dup["codes"][1] = dup["codes"][0];
+        write_text_file(bad_dec_dir / "decision_config.json", dup.dump(2));
+        opts.output_path = tmp.path / "bad_dec_dup.warp";
+        res = convert_hf_to_warp(opts, &backend);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("duplicate code"), std::string::npos) << res.error;
+
+        // Duplicate token_id.
+        nlohmann::json dup_id = make_synthetic_decision_config(16U, true);
+        dup_id["token_ids"][1] = dup_id["token_ids"][0];
+        write_text_file(bad_dec_dir / "decision_config.json", dup_id.dump(2));
+        opts.output_path = tmp.path / "bad_dec_dup_id.warp";
+        res = convert_hf_to_warp(opts, &backend);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("duplicate token_id"), std::string::npos) << res.error;
+
+        // Negative token_id.
+        nlohmann::json neg_id = make_synthetic_decision_config(16U, true);
+        neg_id["token_ids"][0] = -1;
+        write_text_file(bad_dec_dir / "decision_config.json", neg_id.dump(2));
+        opts.output_path = tmp.path / "bad_dec_neg_id.warp";
+        res = convert_hf_to_warp(opts, &backend);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("token_ids"), std::string::npos) << res.error;
+    }
+
+    // 8. Corrupt non-null temperature in release-manifest.json or decision_config.json must fail
+    //    fast and never be silently masked by the other file; null temperature cleanly falls back.
+    {
+        const auto bad_temp_dir = tmp.path / "qwen35_bad_temp";
+        write_synthetic_qwen3_5_checkpoint(bad_temp_dir, build_synthetic_qwen3_5_tensors(), true,
+                                           false);
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend backend = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = bad_temp_dir;
+
+        // Corrupt temperature in release-manifest.json while decision_config.json is valid.
+        write_text_file(bad_temp_dir / "decision_config.json",
+                        make_synthetic_decision_config(16U, true).dump(2));
+        for (const nlohmann::json& bad_val :
+             std::array<nlohmann::json, 4>{0.0, -1.0, "not-a-number", true}) {
+            write_text_file(
+                bad_temp_dir / "release-manifest.json",
+                nlohmann::json({{"temperature", bad_val},
+                                {"joint_protocol", {{"template", "joint-chunked-readout-v1"}}}})
+                    .dump(2));
+            opts.output_path = tmp.path / "bad_manifest_temp.warp";
+            const auto res = convert_hf_to_warp(opts, &backend);
+            EXPECT_FALSE(res.ok()) << bad_val.dump();
+            EXPECT_NE(res.error.find("release-manifest.json"), std::string::npos) << res.error;
+            EXPECT_NE(res.error.find("temperature"), std::string::npos) << res.error;
+        }
+
+        // Valid temperature in release-manifest.json while decision_config.json is corrupt.
+        write_text_file(
+            bad_temp_dir / "release-manifest.json",
+            nlohmann::json({{"temperature", 1.33},
+                            {"joint_protocol", {{"template", "joint-chunked-readout-v1"}}}})
+                .dump(2));
+        for (const nlohmann::json& bad_val : std::array<nlohmann::json, 2>{-0.5, "corrupt"}) {
+            nlohmann::json bad_dec = make_synthetic_decision_config(16U, true);
+            bad_dec["temperature"] = bad_val;
+            write_text_file(bad_temp_dir / "decision_config.json", bad_dec.dump(2));
+            opts.output_path = tmp.path / "bad_dec_temp.warp";
+            const auto res = convert_hf_to_warp(opts, &backend);
+            EXPECT_FALSE(res.ok()) << bad_val.dump();
+            EXPECT_NE(res.error.find("decision_config.json"), std::string::npos) << res.error;
+            EXPECT_NE(res.error.find("temperature"), std::string::npos) << res.error;
+        }
+
+        // Null temperature in release-manifest.json cleanly falls back to decision_config.json.
+        write_text_file(bad_temp_dir / "decision_config.json",
+                        make_synthetic_decision_config(16U, true).dump(2));
+        write_text_file(
+            bad_temp_dir / "release-manifest.json",
+            nlohmann::json({{"temperature", nullptr},
+                            {"joint_protocol", {{"template", "joint-chunked-readout-v1"}}}})
+                .dump(2));
+        opts.output_path = tmp.path / "null_manifest_temp_ok.warp";
+        const auto ok_res = convert_hf_to_warp(opts, &backend);
+        EXPECT_TRUE(ok_res.ok()) << ok_res.error;
+    }
 }
 
 TEST(WarpConvertQwen35Test, IntervalLayerTypesFallbackReadoutTextOnlyAndPathContainment) {
@@ -1336,8 +1472,9 @@ TEST(WarpConvertQwen35Test, IntervalLayerTypesFallbackReadoutTextOnlyAndPathCont
             cfg["text_config"]["full_attention_interval"] = 2;
             write_text_file(ckpt_dir / "config.json", cfg.dump(2));
         }
-        write_text_file(ckpt_dir / "decision_config.json",
-                        nlohmann::json({{"version", 1}}).dump(2));
+        nlohmann::json dec_no_temp = make_synthetic_decision_config(16U, false);
+        dec_no_temp["version"] = 1;
+        write_text_file(ckpt_dir / "decision_config.json", dec_no_temp.dump(2));
         write_text_file(
             ckpt_dir / "joint_config.json",
             nlohmann::json({{"temperature", 1.25}, {"template", "flat-protocol-v1"}}).dump(2));
@@ -1399,8 +1536,13 @@ TEST(WarpConvertQwen35Test, IntervalLayerTypesFallbackReadoutTextOnlyAndPathCont
         auto meta_text = wf_res.value->read_section_text("meta");
         ASSERT_TRUE(meta_text.ok()) << meta_text.error;
         const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_EQ(meta.at("pipeline").get<std::string>(), "A");
+        EXPECT_FALSE(meta.contains("readout_codes"));
+        EXPECT_FALSE(meta.contains("readout_token_ids"));
         EXPECT_TRUE(meta.at("capabilities").at("chat").get<bool>());
         EXPECT_FALSE(meta.at("capabilities").at("classify").get<bool>());
+        EXPECT_FALSE(meta.at("capabilities").contains("classify_modes"));
+        EXPECT_FALSE(meta.at("capabilities").contains("max_options"));
         EXPECT_TRUE(meta.at("capabilities").at("tie_word_embeddings").get<bool>());
     }
 

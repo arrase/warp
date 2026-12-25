@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -7,20 +8,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Semaphore, mpsc};
 use warp_ffi::{
-    EventItem, EventReactor, LlgMatcherGuard, OutputSlabGuard, RequestCancelGuard, WarpEngine,
-    WarpError, WarpFormatFile, WarpModelConfig, WarpPipeline, WarpRequest, sys,
+    EventItem, EventReactor, LlgMatcherGuard, OutputSlabGuard, RequestCancelGuard, StagingLease,
+    WarpEngine, WarpError, WarpFormatFile, WarpModelConfig, WarpPipeline, WarpRequest, sys,
 };
 use warp_security::ApiError;
 use warp_tokenizer::gemma4::{
     ChatMessage, CompiledGrammar, Gemma4GrammarCompiler, Gemma4Template, Gemma4Tokenizer,
     RenderOptions, ResponseFormat, ToolChoice, ToolDefinition, prompt_tokens_open_thought,
 };
+use warp_tokenizer::qwen35::{DEFAULT_MAX_LENGTH, DeciderEncoder};
 use warp_tokenizer::{TokenizerError, TokenizerPool};
 
 use crate::config::ServerRuntimeConfig;
 use crate::metrics::ServerMetrics;
 
 const MODELS_QUERY_CAPACITY: u32 = 16;
+const WARP_ARCH_GEMMA4_UNIFIED: u32 = 1;
+const WARP_ARCH_QWEN3_5: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct ModelLoadSpec {
@@ -41,6 +45,8 @@ pub struct ModelQueryEntry {
     pub vram_weights_bytes: u64,
     pub vram_kv_bytes: u64,
     pub pinned_ram_bytes: u64,
+    pub host_mlocked_bytes: u64,
+    pub is_mlocked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -81,19 +87,50 @@ pub struct SubmitParams {
     pub thinking_loop_tokens: i32,
 }
 
-pub enum EventTopLogprobs {
+#[derive(Debug, Clone)]
+pub struct ClassifySubmitParams {
+    pub request_id: u64,
+    pub model_id: String,
+    pub mode: sys::warp_classify_mode_t,
+    pub tokens: Vec<i32>,
+    pub seq_offsets: Vec<i32>,
+    pub seg_lengths: Vec<i32>,
+    pub markers: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelLookupError {
+    NotFound,
+    UnsupportedCapability,
+}
+
+pub enum EventSlab {
     None,
     Slab(OutputSlabGuard),
     Owned(Vec<sys::warp_top_logprob_t>),
+    ClassifyLogits(Vec<f32>),
 }
 
-impl EventTopLogprobs {
+pub type EventTopLogprobs = EventSlab;
+
+impl EventSlab {
     #[must_use]
     pub fn as_slice(&self, count: usize) -> &[sys::warp_top_logprob_t] {
         match self {
-            Self::None => &[],
+            Self::None | Self::ClassifyLogits(_) => &[],
             Self::Slab(slab) => slab.as_top_logprobs(count),
             Self::Owned(entries) => &entries[..count.min(entries.len())],
+        }
+    }
+
+    pub fn as_classify_logits(&self) -> Result<&[f32], WarpError> {
+        match self {
+            Self::Slab(slab) => slab.as_classify_logits(),
+            Self::ClassifyLogits(logits) => Ok(logits.as_slice()),
+            Self::None | Self::Owned(_) => Err(WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "event slab does not contain classify logits",
+            )),
         }
     }
 }
@@ -102,6 +139,7 @@ impl EventTopLogprobs {
 pub struct EventFields {
     pub token_id: i32,
     pub logprob: f32,
+    pub step_index: u32,
     pub status: u32,
     pub aux_u32: u32,
     pub flags: u16,
@@ -116,6 +154,7 @@ impl From<&sys::warp_event_t> for EventFields {
         Self {
             token_id: ev.token_id,
             logprob: ev.logprob,
+            step_index: ev.step_index,
             status: ev.status,
             aux_u32: ev.aux_u32,
             flags: ev.flags,
@@ -129,12 +168,19 @@ impl From<&sys::warp_event_t> for EventFields {
 
 pub struct ReceivedEvent {
     pub event: EventFields,
-    pub top_logprobs: EventTopLogprobs,
+    pub top_logprobs: EventSlab,
+}
+
+impl ReceivedEvent {
+    pub fn as_classify_logits(&self) -> Result<&[f32], WarpError> {
+        self.top_logprobs.as_classify_logits()
+    }
 }
 
 pub struct MockEvent {
     pub event: EventFields,
     pub top_logprobs: Vec<sys::warp_top_logprob_t>,
+    pub classify_logits: Vec<f32>,
 }
 
 pub enum EventStreamRx {
@@ -148,19 +194,22 @@ impl EventStreamRx {
             Self::Engine(rx) => rx.poll_recv(cx).map(|opt| {
                 opt.map(|item| ReceivedEvent {
                     event: EventFields::from(&item.event),
-                    top_logprobs: item
-                        .slab
-                        .map_or(EventTopLogprobs::None, EventTopLogprobs::Slab),
+                    top_logprobs: item.slab.map_or(EventSlab::None, EventSlab::Slab),
                 })
             }),
             Self::Mock(rx) => rx.poll_recv(cx).map(|opt| {
-                opt.map(|item| ReceivedEvent {
-                    event: item.event,
-                    top_logprobs: if item.top_logprobs.is_empty() {
-                        EventTopLogprobs::None
+                opt.map(|item| {
+                    let slab = if !item.classify_logits.is_empty() {
+                        EventSlab::ClassifyLogits(item.classify_logits)
+                    } else if !item.top_logprobs.is_empty() {
+                        EventSlab::Owned(item.top_logprobs)
                     } else {
-                        EventTopLogprobs::Owned(item.top_logprobs)
-                    },
+                        EventSlab::None
+                    };
+                    ReceivedEvent {
+                        event: item.event,
+                        top_logprobs: slab,
+                    }
                 })
             }),
         }
@@ -222,16 +271,193 @@ pub trait ModelHandle: Send + Sync + 'static {
 
 pub trait InferenceBackend: Send + Sync + 'static {
     fn get_model(&self, model_id: &str) -> Option<Arc<dyn ModelHandle>>;
+    fn get_chat_model(&self, model_id: &str) -> Result<Arc<dyn ModelHandle>, ModelLookupError> {
+        self.get_model(model_id).ok_or(ModelLookupError::NotFound)
+    }
+    fn get_classify_model(
+        &self,
+        model_id: &str,
+    ) -> Result<Arc<LoadedClassifyModel>, ModelLookupError> {
+        if self.get_model(model_id).is_some() {
+            Err(ModelLookupError::UnsupportedCapability)
+        } else {
+            Err(ModelLookupError::NotFound)
+        }
+    }
     fn models_query(&self) -> Result<Vec<ModelQueryEntry>, ApiError>;
     fn engine_metrics(&self) -> Result<sys::warp_engine_metrics_t, ApiError>;
     fn register_and_submit(
         &self,
         params: SubmitParams,
     ) -> Result<(EventStreamRx, CancelHandle), ApiError>;
+    fn register_and_submit_classify(
+        &self,
+        _params: ClassifySubmitParams,
+    ) -> Result<(EventStreamRx, CancelHandle), ApiError> {
+        Err(ApiError::bad_request_with_code(
+            "Classify task is not supported by this backend",
+            "unsupported_model_capability",
+        ))
+    }
     fn unregister_stream(&self, request_id: u64);
     fn cancel(&self, request_id: u64);
     fn answer_now(&self, request_id: u64) -> Result<(), ApiError>;
     fn shutdown_blocking(&self) {}
+}
+
+pub type LoadedChatModel = LoadedModel;
+
+pub struct LoadedClassifyModel {
+    pub model_id: String,
+    pub max_context_tokens: u32,
+    pub max_batch: u32,
+    pub encoder: DeciderEncoder,
+}
+
+impl LoadedClassifyModel {
+    #[must_use]
+    pub fn from_encoder(
+        model_id: impl Into<String>,
+        max_context_tokens: u32,
+        encoder: DeciderEncoder,
+    ) -> Self {
+        Self {
+            model_id: model_id.into(),
+            max_context_tokens,
+            max_batch: 1,
+            encoder,
+        }
+    }
+
+    pub fn load_from_warp_file(
+        path: &Path,
+        model_id_override: Option<&str>,
+    ) -> Result<Self, WarpError> {
+        let format_file = WarpFormatFile::open(path)?;
+        Self::load_from_format_file(path, &format_file, model_id_override)
+    }
+
+    fn load_from_format_file(
+        path: &Path,
+        format_file: &WarpFormatFile,
+        model_id_override: Option<&str>,
+    ) -> Result<Self, WarpError> {
+        let meta_text = format_file.read_section_text("meta")?;
+        let model_id = resolve_warp_model_id(path, &meta_text, model_id_override)?;
+        let encoder = DeciderEncoder::from_warp_file(path).map_err(|err| {
+            WarpError::with_detail(
+                sys::WARP_ERR_FORMAT,
+                format!("failed to load decider encoder from .warp: {err}"),
+            )
+        })?;
+        Ok(Self::from_encoder(
+            model_id,
+            DEFAULT_MAX_LENGTH as u32,
+            encoder,
+        ))
+    }
+
+    pub fn load_from_safetensors_dir(
+        dir: &Path,
+        model_id_override: Option<&str>,
+    ) -> Result<Self, WarpError> {
+        let model_id = model_id_override
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| dir_basename_model_id(dir))
+            .ok_or_else(|| {
+                WarpError::with_detail(
+                    sys::WARP_ERR_FORMAT,
+                    "unable to determine model_id from Safetensors directory",
+                )
+            })?;
+        let encoder = DeciderEncoder::from_safetensors_dir(dir).map_err(|err| {
+            WarpError::with_detail(
+                sys::WARP_ERR_FORMAT,
+                format!("failed to load decider encoder from Safetensors directory: {err}"),
+            )
+        })?;
+        Ok(Self::from_encoder(
+            model_id,
+            DEFAULT_MAX_LENGTH as u32,
+            encoder,
+        ))
+    }
+}
+
+#[derive(Clone)]
+pub enum LoadedModelKind {
+    Chat(Arc<LoadedChatModel>),
+    Classify(Arc<LoadedClassifyModel>),
+}
+
+#[must_use]
+pub fn resolve_default_model_id(path: &Path) -> Option<String> {
+    if path.is_dir() {
+        return dir_basename_model_id(path);
+    }
+    if path.is_file() {
+        if let Ok(format_file) = WarpFormatFile::open(path)
+            && let Ok(meta_text) = format_file.read_section_text("meta")
+            && let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_text)
+            && let Some(id) = meta
+                .get("model_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        {
+            return Some(id.to_owned());
+        }
+        return path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+    }
+    None
+}
+
+fn dir_basename_model_id(path: &Path) -> Option<String> {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            path.canonicalize()
+                .ok()?
+                .file_name()?
+                .to_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        })
+}
+
+fn resolve_warp_model_id(
+    path: &Path,
+    meta_text: &str,
+    model_id_override: Option<&str>,
+) -> Result<String, WarpError> {
+    let meta: serde_json::Value = serde_json::from_str(meta_text).map_err(|err| {
+        WarpError::with_detail(
+            sys::WARP_ERR_FORMAT,
+            format!("invalid .warp meta JSON: {err}"),
+        )
+    })?;
+    model_id_override
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            meta.get("model_id")?
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            path.file_stem()
+                .and_then(OsStr::to_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .ok_or_else(|| WarpError::with_detail(sys::WARP_ERR_FORMAT, "unable to determine model_id"))
 }
 
 pub struct LoadedModel {
@@ -261,6 +487,14 @@ impl LoadedModel {
         model_id_override: Option<&str>,
     ) -> Result<Self, WarpError> {
         let format_file = WarpFormatFile::open(path)?;
+        Self::load_from_format_file(path, &format_file, model_id_override)
+    }
+
+    fn load_from_format_file(
+        path: &Path,
+        format_file: &WarpFormatFile,
+        model_id_override: Option<&str>,
+    ) -> Result<Self, WarpError> {
         let meta_text = format_file.read_section_text("meta")?;
         let parsed = parse_warp_meta(path, &meta_text, model_id_override)?;
         let tokenizer_bytes = format_file.read_section("tokenizer")?;
@@ -488,8 +722,89 @@ pub struct WarpRuntime {
     reactor: EventReactor,
     // 2. Destroy WarpEngine (runs warp_engine_destroy, freeing all C++ LlgMatcher*).
     engine: Arc<WarpEngine>,
-    // 3. Drop LoadedModels (keeping LlgTokenizerHandle / _callback_owner alive strictly last).
-    models: HashMap<String, Arc<LoadedModel>>,
+    // 3. Drop loaded models (keeping LlgTokenizerHandle / _callback_owner alive strictly last).
+    models: HashMap<String, LoadedModelKind>,
+}
+
+enum PreparedModel {
+    Chat(Box<LoadedChatModel>),
+    Classify(Box<LoadedClassifyModel>),
+}
+
+impl PreparedModel {
+    fn model_id(&self) -> &str {
+        match self {
+            Self::Chat(m) => &m.model_id,
+            Self::Classify(m) => &m.model_id,
+        }
+    }
+
+    fn apply_load_result_and_wrap(
+        self,
+        load_result: &sys::warp_model_load_result_t,
+    ) -> LoadedModelKind {
+        match self {
+            Self::Chat(mut m) => {
+                if load_result.max_context_tokens > 0 {
+                    m.max_context_tokens = load_result.max_context_tokens;
+                }
+                if load_result.max_batch > 0 {
+                    m.max_batch = load_result.max_batch;
+                }
+                LoadedModelKind::Chat(Arc::from(m))
+            }
+            Self::Classify(mut m) => {
+                if load_result.max_context_tokens > 0 {
+                    m.max_context_tokens = load_result.max_context_tokens;
+                }
+                if load_result.max_batch > 0 {
+                    m.max_batch = load_result.max_batch;
+                }
+                LoadedModelKind::Classify(Arc::from(m))
+            }
+        }
+    }
+}
+
+fn prepare_model_host_state(spec: &ModelLoadSpec) -> Result<PreparedModel, WarpError> {
+    if spec.path.is_dir() {
+        let classify = LoadedClassifyModel::load_from_safetensors_dir(
+            &spec.path,
+            spec.model_id_override.as_deref(),
+        )?;
+        return Ok(PreparedModel::Classify(Box::new(classify)));
+    }
+    if !spec.path.is_file() {
+        return Err(WarpError::with_detail(
+            sys::WARP_ERR_IO,
+            format!("model path not found: {}", spec.path.display()),
+        ));
+    }
+
+    let format_file = WarpFormatFile::open(&spec.path)?;
+    let arch_id = format_file.header()?.arch_id;
+    match arch_id {
+        WARP_ARCH_GEMMA4_UNIFIED => {
+            let chat = LoadedModel::load_from_format_file(
+                &spec.path,
+                &format_file,
+                spec.model_id_override.as_deref(),
+            )?;
+            Ok(PreparedModel::Chat(Box::new(chat)))
+        }
+        WARP_ARCH_QWEN3_5 => {
+            let classify = LoadedClassifyModel::load_from_format_file(
+                &spec.path,
+                &format_file,
+                spec.model_id_override.as_deref(),
+            )?;
+            Ok(PreparedModel::Classify(Box::new(classify)))
+        }
+        other => Err(WarpError::with_detail(
+            sys::WARP_ERR_UNSUPPORTED,
+            format!("unsupported .warp arch_id {other}"),
+        )),
+    }
 }
 
 impl WarpRuntime {
@@ -500,21 +815,22 @@ impl WarpRuntime {
         let mut models = HashMap::with_capacity(model_specs.len());
 
         for spec in model_specs {
-            let mut loaded = LoadedModel::load_metadata_and_tokenizer(
-                &spec.path,
-                spec.model_id_override.as_deref(),
-            )?;
+            let prepared = prepare_model_host_state(spec)?;
+            let model_id = prepared.model_id().to_owned();
+            if models.contains_key(&model_id) {
+                return Err(WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    format!("duplicate model_id '{model_id}'"),
+                ));
+            }
 
-            let mut model_cfg = WarpModelConfig::new(loaded.model_id.clone(), spec.path.clone());
+            let mut model_cfg = WarpModelConfig::new(model_id.clone(), spec.path.clone());
             model_cfg.flags = spec.flags;
             model_cfg.max_batch = spec.max_batch;
             model_cfg.max_context_tokens = spec.max_context_tokens;
 
             let load_result = engine.model_load(&model_cfg)?;
-            loaded.max_context_tokens = load_result.max_context_tokens;
-            loaded.max_batch = load_result.max_batch;
-
-            models.insert(loaded.model_id.clone(), Arc::new(loaded));
+            models.insert(model_id, prepared.apply_load_result_and_wrap(&load_result));
         }
 
         let reactor = EventReactor::start(Arc::clone(&engine), WarpPipeline::A)?;
@@ -538,9 +854,29 @@ impl WarpRuntime {
 
 impl InferenceBackend for WarpRuntime {
     fn get_model(&self, model_id: &str) -> Option<Arc<dyn ModelHandle>> {
-        self.models
-            .get(model_id)
-            .map(|m| Arc::clone(m) as Arc<dyn ModelHandle>)
+        match self.models.get(model_id) {
+            Some(LoadedModelKind::Chat(m)) => Some(Arc::clone(m) as Arc<dyn ModelHandle>),
+            _ => None,
+        }
+    }
+
+    fn get_chat_model(&self, model_id: &str) -> Result<Arc<dyn ModelHandle>, ModelLookupError> {
+        match self.models.get(model_id) {
+            Some(LoadedModelKind::Chat(m)) => Ok(Arc::clone(m) as Arc<dyn ModelHandle>),
+            Some(LoadedModelKind::Classify(_)) => Err(ModelLookupError::UnsupportedCapability),
+            None => Err(ModelLookupError::NotFound),
+        }
+    }
+
+    fn get_classify_model(
+        &self,
+        model_id: &str,
+    ) -> Result<Arc<LoadedClassifyModel>, ModelLookupError> {
+        match self.models.get(model_id) {
+            Some(LoadedModelKind::Classify(m)) => Ok(Arc::clone(m)),
+            Some(LoadedModelKind::Chat(_)) => Err(ModelLookupError::UnsupportedCapability),
+            None => Err(ModelLookupError::NotFound),
+        }
     }
 
     fn models_query(&self) -> Result<Vec<ModelQueryEntry>, ApiError> {
@@ -559,6 +895,8 @@ impl InferenceBackend for WarpRuntime {
                 vram_weights_bytes: info.vram_weights_bytes,
                 vram_kv_bytes: info.vram_kv_bytes,
                 pinned_ram_bytes: info.pinned_ram_bytes,
+                host_mlocked_bytes: info.host_mlocked_bytes,
+                is_mlocked: info.is_mlocked != 0,
             })
             .collect())
     }
@@ -607,6 +945,52 @@ impl InferenceBackend for WarpRuntime {
             self.engine
                 .submit(&raw_req, Some(staging_lease), params.grammar_matcher)
         {
+            self.reactor.unregister(params.request_id);
+            return Err(map_warp_error(submit_err.error));
+        }
+
+        let cancel_guard = RequestCancelGuard::new(Arc::clone(&self.engine), params.request_id);
+        Ok((
+            EventStreamRx::Engine(rx),
+            CancelHandle::Engine(cancel_guard),
+        ))
+    }
+
+    fn register_and_submit_classify(
+        &self,
+        params: ClassifySubmitParams,
+    ) -> Result<(EventStreamRx, CancelHandle), ApiError> {
+        let payload_bytes = StagingLease::classify_payload_size(
+            params.mode,
+            params.tokens.len(),
+            params.seq_offsets.len(),
+            params.seg_lengths.len(),
+            params.markers.len(),
+        )
+        .ok_or_else(|| ApiError::bad_request("classify payload byte size overflow"))?;
+        let total_tokens = u32::try_from(params.tokens.len())
+            .map_err(|_| ApiError::bad_request("classify token count exceeds u32::MAX"))?;
+
+        let mut staging_lease = self
+            .engine
+            .staging_acquire(payload_bytes as u64)
+            .map_err(map_warp_error)?;
+        staging_lease
+            .write_classify_payload(
+                params.mode,
+                &params.tokens,
+                &params.seq_offsets,
+                &params.seg_lengths,
+                &params.markers,
+            )
+            .map_err(map_warp_error)?;
+
+        let raw_req = WarpRequest::classify(params.request_id, &params.model_id, total_tokens);
+
+        // Register reactor subscription BEFORE warp_submit so early events cannot be missed.
+        let rx = self.reactor.register(params.request_id);
+
+        if let Err(submit_err) = self.engine.submit(&raw_req, Some(staging_lease), None) {
             self.reactor.unregister(params.request_id);
             return Err(map_warp_error(submit_err.error));
         }
@@ -694,6 +1078,15 @@ impl AppState {
         (id, format!("chatcmpl-{id:016x}"))
     }
 
+    pub fn allocate_classify_id(&self) -> (u64, String) {
+        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        (id, format!("cls-{id:016x}"))
+    }
+
+    pub fn allocate_internal_request_id(&self) -> u64 {
+        self.next_request_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub async fn shutdown(&self) {
         self.tokenizer_pool.close();
         if let Some(runtime) = &self.runtime {
@@ -706,9 +1099,13 @@ impl AppState {
 
 pub fn map_warp_error(err: WarpError) -> ApiError {
     match err.status() {
-        sys::WARP_REFUSED_CAPACITY => ApiError::capacity_exceeded(err.message()),
+        sys::WARP_REFUSED_CAPACITY | sys::WARP_ERR_BUSY => {
+            ApiError::capacity_exceeded(err.message())
+        }
         sys::WARP_ERR_NOT_FOUND => ApiError::not_found(err.message()),
-        sys::WARP_ERR_INVALID_ARG | sys::WARP_ERR_GRAMMAR => ApiError::bad_request(err.message()),
+        sys::WARP_ERR_INVALID_ARG | sys::WARP_ERR_GRAMMAR | sys::WARP_ERR_UNSUPPORTED => {
+            ApiError::bad_request(err.message())
+        }
         _ => ApiError::internal(err.message()),
     }
 }

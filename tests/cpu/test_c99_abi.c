@@ -285,8 +285,8 @@ static int test_engine_and_model_contracts(void) {
 
         bad = valid;
         bad.target_residency = WARP_RESIDENCY_RAM_PARKED;
-        failures += check_status("model_load_ram_parked_unsupported",
-                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_UNSUPPORTED);
+        failures += check_status("model_load_ram_parked_null_engine",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
 
         bad = valid;
         bad.target_residency = 99U;
@@ -315,9 +315,9 @@ static int test_engine_and_model_contracts(void) {
         failures += check_status("set_residency_empty_id",
                                  warp_model_set_residency(NULL, "", WARP_RESIDENCY_UNLOADED),
                                  WARP_ERR_INVALID_ARG);
-        failures += check_status("set_residency_ram_parked",
+        failures += check_status("set_residency_ram_parked_null_engine",
                                  warp_model_set_residency(NULL, "m", WARP_RESIDENCY_RAM_PARKED),
-                                 WARP_ERR_UNSUPPORTED);
+                                 WARP_ERR_INVALID_ARG);
         failures += check_status("set_residency_invalid_enum",
                                  warp_model_set_residency(NULL, "m", (warp_residency_t)99),
                                  WARP_ERR_INVALID_ARG);
@@ -490,6 +490,53 @@ static int test_runtime_and_control_contracts(void) {
         failures += check_status("submit_score_with_grammar", warp_submit(NULL, &bad),
                                  WARP_ERR_INVALID_ARG);
 
+        /* WARP_TASK_CLASSIFY validation checks */
+        {
+            warp_request_t cls;
+            (void)memset(&cls, 0, sizeof(cls));
+            cls.struct_size = (uint32_t)sizeof(warp_request_t);
+            cls.task_kind = WARP_TASK_CLASSIFY;
+            cls.request_id = 2ULL;
+            cls.model_id = "test-classify";
+            cls.prompt_tokens = NULL;
+            cls.prompt_token_count = 0U;
+            cls.staging_lease_handle = 1ULL;
+            cls.priority = WARP_PRIORITY_P0_SYSTEM1;
+            cls.max_new_tokens = 0U;
+
+            bad = cls;
+            bad.staging_lease_handle = 0ULL;
+            failures += check_status("submit_classify_missing_lease", warp_submit(NULL, &bad),
+                                     WARP_ERR_INVALID_ARG);
+
+            bad = cls;
+            bad.grammar_matcher = (void*)&failures;
+            failures += check_status("submit_classify_with_grammar", warp_submit(NULL, &bad),
+                                     WARP_ERR_INVALID_ARG);
+
+            bad = cls;
+            bad.max_new_tokens = 1U;
+            failures += check_status("submit_classify_nonzero_max_tokens", warp_submit(NULL, &bad),
+                                     WARP_ERR_INVALID_ARG);
+
+            bad = cls;
+            bad.top_logprobs = 1U;
+            failures += check_status("submit_classify_nonzero_top_logprobs",
+                                     warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+            {
+                const warp_logit_bias_t lb = {1, 0.5F};
+                bad = cls;
+                bad.logit_biases = &lb;
+                bad.logit_bias_count = 1U;
+                failures += check_status("submit_classify_with_logit_bias", warp_submit(NULL, &bad),
+                                         WARP_ERR_INVALID_ARG);
+            }
+
+            failures += check_status("submit_classify_valid_null_engine", warp_submit(NULL, &cls),
+                                     WARP_ERR_INVALID_ARG);
+        }
+
         failures +=
             check_status("submit_null_engine", warp_submit(NULL, &valid), WARP_ERR_INVALID_ARG);
     }
@@ -587,6 +634,22 @@ int main(void) {
     int failures = 0;
 
     failures += check_cond("event_size_64", sizeof(warp_event_t) == WARP_EVENT_SIZE_BYTES);
+    {
+        warp_classify_payload_header_t hdr;
+        (void)memset(&hdr, 0, sizeof(hdr));
+        hdr.struct_size = (uint32_t)sizeof(warp_classify_payload_header_t);
+        hdr.magic = WARP_CLASSIFY_PAYLOAD_MAGIC;
+        hdr.tokens_byte_offset = 48U;
+        hdr.seq_offsets_byte_offset = 64U;
+        hdr.seg_lengths_byte_offset = 80U;
+        hdr.markers_byte_offset = 96U;
+        failures += check_cond("classify_payload_header_size_48",
+                               sizeof(warp_classify_payload_header_t) == 48U);
+        failures +=
+            check_cond("classify_payload_header_fields",
+                       hdr.tokens_byte_offset == 48U && hdr.seq_offsets_byte_offset == 64U &&
+                           hdr.seg_lengths_byte_offset == 80U && hdr.markers_byte_offset == 96U);
+    }
     failures += test_prober_contracts();
     failures += test_engine_and_model_contracts();
     failures += test_runtime_and_control_contracts();

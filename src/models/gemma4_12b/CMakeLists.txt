@@ -20,6 +20,7 @@ target_link_libraries(warp_model_gemma4_12b
   PUBLIC
     warp_scheduler
     warp_format
+    warp_pipeline_a_runtime
   PRIVATE
     warp_loader
     warp_vmm

@@ -184,7 +184,11 @@ def _drain_complete_lines(buf: bytearray, ts_ns: int, raw_frames: list[tuple[int
         del buf[:start]
 
 
-async def _read_sse_chunked(reader: asyncio.StreamReader) -> list[tuple[int, bytes]]:
+async def _read_sse_chunked(
+    reader: asyncio.StreamReader,
+    *,
+    first_token_event: asyncio.Event | None = None,
+) -> list[tuple[int, bytes]]:
     raw_frames: list[tuple[int, bytes]] = []
     buf = bytearray()
     while True:
@@ -197,6 +201,8 @@ async def _read_sse_chunked(reader: asyncio.StreamReader) -> list[tuple[int, byt
             break
         chunk = await reader.readexactly(chunk_size)
         ts_ns = time.perf_counter_ns()
+        if first_token_event is not None and not first_token_event.is_set():
+            first_token_event.set()
         await _consume_chunk_crlf(reader)
         buf.extend(chunk)
         _drain_complete_lines(buf, ts_ns, raw_frames)
@@ -207,7 +213,12 @@ async def _read_sse_chunked(reader: asyncio.StreamReader) -> list[tuple[int, byt
     return raw_frames
 
 
-async def _read_sse_content_length(reader: asyncio.StreamReader, length: int) -> list[tuple[int, bytes]]:
+async def _read_sse_content_length(
+    reader: asyncio.StreamReader,
+    length: int,
+    *,
+    first_token_event: asyncio.Event | None = None,
+) -> list[tuple[int, bytes]]:
     raw_frames: list[tuple[int, bytes]] = []
     remaining = length
     buf = bytearray()
@@ -217,6 +228,8 @@ async def _read_sse_content_length(reader: asyncio.StreamReader, length: int) ->
         if not chunk:
             raise ConnectionError("unexpected EOF reading Content-Length SSE stream")
         last_ts_ns = time.perf_counter_ns()
+        if first_token_event is not None and not first_token_event.is_set():
+            first_token_event.set()
         buf.extend(chunk)
         remaining -= len(chunk)
         _drain_complete_lines(buf, last_ts_ns, raw_frames)
@@ -227,13 +240,19 @@ async def _read_sse_content_length(reader: asyncio.StreamReader, length: int) ->
     return raw_frames
 
 
-async def _read_sse_until_eof(reader: asyncio.StreamReader) -> list[tuple[int, bytes]]:
+async def _read_sse_until_eof(
+    reader: asyncio.StreamReader,
+    *,
+    first_token_event: asyncio.Event | None = None,
+) -> list[tuple[int, bytes]]:
     raw_frames: list[tuple[int, bytes]] = []
     while True:
         line = await reader.readline()
         if not line:
             break
         ts_ns = time.perf_counter_ns()
+        if first_token_event is not None and not first_token_event.is_set() and line.strip():
+            first_token_event.set()
         payload = _extract_sse_data_payload(line)
         if payload is not None:
             raw_frames.append((ts_ns, payload))
@@ -564,11 +583,41 @@ class KeepAliveHttpClient:
         status, text = await self.get_text(path)
         return status, json.loads(text)
 
+    async def post_json(
+        self,
+        path: str,
+        payload: dict[str, Any],
+    ) -> tuple[float, int, Any]:
+        body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        req_bytes = self._build_request_bytes("POST", path, accept="application/json", body=body)
+        conn, status_code, headers, t_start_ns = await self._send_and_read_headers(req_bytes)
+        keep_alive = False
+        try:
+            resp_body = await asyncio.wait_for(
+                _read_fixed_or_eof_body(conn.reader, headers),
+                timeout=self._timeout_s,
+            )
+            t_end_ns = time.perf_counter_ns()
+            has_framing = "chunked" in headers.get("transfer-encoding", "").lower() or "content-length" in headers
+            keep_alive = has_framing and headers.get("connection", "").lower() != "close"
+        finally:
+            await self._release(conn, keep_alive=keep_alive)
+
+        elapsed_ms = max(0.0, (t_end_ns - t_start_ns) / 1e6)
+        if not (_HTTP_OK_MIN <= status_code <= _HTTP_OK_MAX):
+            text = resp_body.decode("utf-8", errors="replace")
+            try:
+                return elapsed_ms, status_code, json.loads(text)
+            except json.JSONDecodeError:
+                return elapsed_ms, status_code, text
+        return elapsed_ms, status_code, json.loads(resp_body.decode("utf-8"))
+
     async def stream_chat_completion(
         self,
         payload: dict[str, Any],
         *,
         path: str = "/v1/chat/completions",
+        first_token_event: asyncio.Event | None = None,
     ) -> StreamMetrics:
         body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
         req_bytes = self._build_request_bytes("POST", path, accept="text/event-stream", body=body)
@@ -587,16 +636,26 @@ class KeepAliveHttpClient:
             is_chunked = "chunked" in headers.get("transfer-encoding", "").lower()
             content_length = headers.get("content-length")
             if is_chunked:
-                raw_frames = await asyncio.wait_for(_read_sse_chunked(conn.reader), timeout=self._timeout_s)
+                raw_frames = await asyncio.wait_for(
+                    _read_sse_chunked(conn.reader, first_token_event=first_token_event),
+                    timeout=self._timeout_s,
+                )
                 keep_alive = headers.get("connection", "").lower() != "close"
             elif content_length is not None:
                 raw_frames = await asyncio.wait_for(
-                    _read_sse_content_length(conn.reader, int(content_length)),
+                    _read_sse_content_length(
+                        conn.reader,
+                        int(content_length),
+                        first_token_event=first_token_event,
+                    ),
                     timeout=self._timeout_s,
                 )
                 keep_alive = headers.get("connection", "").lower() != "close"
             else:
-                raw_frames = await asyncio.wait_for(_read_sse_until_eof(conn.reader), timeout=self._timeout_s)
+                raw_frames = await asyncio.wait_for(
+                    _read_sse_until_eof(conn.reader, first_token_event=first_token_event),
+                    timeout=self._timeout_s,
+                )
                 keep_alive = False
             t_end_ns = time.perf_counter_ns()
         finally:
