@@ -282,14 +282,6 @@ struct ScratchMark {
 // [EncoderRegion VA (default 2 GiB, 0 B physical at rest)] | [2 MiB Trailing Guard RO]
 class ScratchArena {
   public:
-    ScratchArena() noexcept = default;
-    ~ScratchArena() noexcept;
-
-    ScratchArena(const ScratchArena&) = delete;
-    ScratchArena& operator=(const ScratchArena&) = delete;
-    ScratchArena(ScratchArena&& other) noexcept;
-    ScratchArena& operator=(ScratchArena&& other) noexcept;
-
     [[nodiscard]] static VmmOutcome<ScratchArena> create(PhysicalPageReservoir& reservoir,
                                                          StreamQuiescer& quiescer,
                                                          const ScratchArenaConfig& config = {});
@@ -310,37 +302,43 @@ class ScratchArena {
     [[nodiscard]] bool valid() const noexcept { return arena_.valid(); }
     [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
     [[nodiscard]] VmmDevicePtr slab_base_va() const noexcept { return arena_.base_va(); }
-    [[nodiscard]] uint64_t slab_bytes() const noexcept { return slab_pages_ * kVmmPageBytes; }
-    [[nodiscard]] size_t slab_pages() const noexcept { return slab_pages_; }
+    [[nodiscard]] uint64_t slab_bytes() const noexcept { return state_.slab_pages * kVmmPageBytes; }
+    [[nodiscard]] size_t slab_pages() const noexcept { return state_.slab_pages; }
     [[nodiscard]] VmmDevicePtr persistent_base_va() const noexcept { return slab_base_va(); }
-    [[nodiscard]] uint64_t persistent_bytes() const noexcept { return persistent_bytes_; }
-    [[nodiscard]] uint64_t persistent_used_bytes() const noexcept { return persistent_used_bytes_; }
+    [[nodiscard]] uint64_t persistent_bytes() const noexcept { return state_.persistent_bytes; }
+    [[nodiscard]] uint64_t persistent_used_bytes() const noexcept {
+        return state_.persistent_used_bytes;
+    }
     [[nodiscard]] uint64_t persistent_free_bytes() const noexcept {
-        return persistent_bytes_ - persistent_used_bytes_;
+        return state_.persistent_bytes - state_.persistent_used_bytes;
     }
     [[nodiscard]] VmmDevicePtr transient_base_va() const noexcept {
-        return slab_base_va() + persistent_bytes_;
+        return slab_base_va() + state_.persistent_bytes;
     }
     [[nodiscard]] uint64_t transient_bytes() const noexcept {
-        return slab_bytes() - persistent_bytes_;
+        return slab_bytes() - state_.persistent_bytes;
     }
-    [[nodiscard]] uint64_t used_bytes() const noexcept { return cursor_; }
-    [[nodiscard]] uint64_t remaining_bytes() const noexcept { return transient_bytes() - cursor_; }
-    [[nodiscard]] uint64_t peak_used_bytes() const noexcept { return peak_used_bytes_; }
+    [[nodiscard]] uint64_t used_bytes() const noexcept { return state_.cursor; }
+    [[nodiscard]] uint64_t remaining_bytes() const noexcept {
+        return transient_bytes() - state_.cursor;
+    }
+    [[nodiscard]] uint64_t peak_used_bytes() const noexcept { return state_.peak_used_bytes; }
 
     [[nodiscard]] VmmDevicePtr internal_guard_va() const noexcept {
-        return arena_.page_va(slab_pages_);
+        return arena_.page_va(state_.slab_pages);
     }
     [[nodiscard]] VmmDevicePtr encoder_base_va() const noexcept {
-        return arena_.page_va(encoder_start_page_);
+        return arena_.page_va(state_.encoder_start_page);
     }
     [[nodiscard]] uint64_t encoder_region_bytes() const noexcept {
-        return encoder_pages_ * kVmmPageBytes;
+        return state_.encoder_pages * kVmmPageBytes;
     }
-    [[nodiscard]] size_t encoder_total_pages() const noexcept { return encoder_pages_; }
-    [[nodiscard]] size_t encoder_mapped_pages() const noexcept { return encoder_mapped_pages_; }
+    [[nodiscard]] size_t encoder_total_pages() const noexcept { return state_.encoder_pages; }
+    [[nodiscard]] size_t encoder_mapped_pages() const noexcept {
+        return state_.encoder_mapped_pages;
+    }
     [[nodiscard]] VmmDevicePtr trailing_guard_va() const noexcept {
-        return arena_.page_va(encoder_start_page_ + encoder_pages_);
+        return arena_.page_va(state_.encoder_start_page + state_.encoder_pages);
     }
     [[nodiscard]] const VirtualArena& virtual_arena() const noexcept { return arena_; }
 
@@ -350,22 +348,32 @@ class ScratchArena {
         uint64_t size = 0ULL;
     };
 
-    [[nodiscard]] warp_status_t check_slab_ready() const noexcept;
+    // Move-resettable bookkeeping state so ScratchArena follows the Rule of Zero.
+    struct State {
+        State() noexcept = default;
+        ~State() noexcept = default;
+        State(const State&) = delete;
+        State& operator=(const State&) = delete;
+        State(State&& other) noexcept;
+        State& operator=(State&& other) noexcept;
 
+        size_t slab_pages = 0U;
+        size_t encoder_start_page = 0U;
+        size_t encoder_pages = 0U;
+        size_t encoder_mapped_pages = 0U;
+        uint64_t persistent_bytes = 0ULL;
+        uint64_t persistent_used_bytes = 0ULL;
+        uint64_t cursor = 0ULL;
+        uint64_t peak_used_bytes = 0ULL;
+        uint64_t next_mark_token = 1ULL;
+        warp_status_t slab_fault_status = WARP_OK;
+        std::vector<ScratchMark> active_marks;
+        std::vector<PersistentBlock> persistent_free;
+        std::vector<PersistentBlock> persistent_allocs;
+    };
+
+    State state_;
     VirtualArena arena_;
-    size_t slab_pages_ = 0U;
-    size_t encoder_start_page_ = 0U;
-    size_t encoder_pages_ = 0U;
-    size_t encoder_mapped_pages_ = 0U;
-    uint64_t persistent_bytes_ = 0ULL;
-    uint64_t persistent_used_bytes_ = 0ULL;
-    uint64_t cursor_ = 0ULL;
-    uint64_t peak_used_bytes_ = 0ULL;
-    uint64_t next_mark_token_ = 1ULL;
-    warp_status_t slab_fault_status_ = WARP_OK;
-    std::vector<ScratchMark> active_marks_;
-    std::vector<PersistentBlock> persistent_free_;
-    std::vector<PersistentBlock> persistent_allocs_;
 };
 
 // Move-only RAII handle for a persistent slice allocation inside ScratchArena.

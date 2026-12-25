@@ -220,12 +220,20 @@ class HostMlockedBlock {
   private:
     friend class HostPinnedBudgetTracker;
 
+    struct InitParams {
+        std::byte* ptr = nullptr;
+        size_t logical_size = 0;
+        size_t mapped_size = 0;
+        bool is_mlocked = false;
+        bool nohugepage_applied = false;
+        HostMlockOps ops{};
+    };
+
     using MunlockFn = int (*)(HostMlockContext*, const std::byte*, size_t) noexcept;
     using MunmapFn = int (*)(HostMlockContext*, std::byte*, size_t) noexcept;
 
-    HostMlockedBlock(std::byte* ptr, size_t logical_size, size_t mapped_size, bool is_mlocked,
-                     bool nohugepage_applied, HostMlockContext* ops_ctx, MunlockFn munlock_fn,
-                     MunmapFn munmap_fn, std::shared_ptr<detail::AccountingState> state) noexcept;
+    HostMlockedBlock(const InitParams& params,
+                     std::shared_ptr<detail::AccountingState> state) noexcept;
 
     std::byte* ptr_ = nullptr;
     size_t logical_size_ = 0;
@@ -261,7 +269,7 @@ class HostPinnedBudgetTracker {
 
     [[nodiscard]] HostReserveOutcome reserve(size_t logical_size);
     [[nodiscard]] HostMlockedOutcome reserve_mlocked(size_t logical_size,
-                                                     const HostMlockOps* ops = nullptr);
+                                                     const HostMlockOps* ops = nullptr) const;
 
     [[nodiscard]] uint64_t active_pinned_bytes() const noexcept;
     [[nodiscard]] uint64_t peak_pinned_bytes() const noexcept;

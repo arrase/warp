@@ -325,16 +325,15 @@ typedef struct warp_score_entry_t {
 typedef struct warp_classify_payload_header_t {
     uint32_t struct_size;
     uint32_t magic;
-    uint32_t mode; /* warp_classify_mode_t */
+    uint32_t mode; /* Classification mode enum value. */
     uint32_t total_tokens;
     uint32_t num_questions;
-    uint32_t num_seqs_or_units;       /* separate: num_seqs; isolated: num_units */
-    uint32_t num_segments;            /* isolated: total segments; separate: 0 */
-    uint32_t tokens_byte_offset;      /* int32_t[total_tokens] */
-    uint32_t seq_offsets_byte_offset; /* separate: cu_seqlens[num_seqs+1];
-                                         isolated: unit_seg_offsets[num_units+1] */
-    uint32_t seg_lengths_byte_offset; /* isolated: int32_t[num_segments]; separate: 0 */
-    uint32_t markers_byte_offset;     /* int32_t[num_questions] */
+    uint32_t num_seqs_or_units;       /* Sequence count (separate) or unit count (isolated). */
+    uint32_t num_segments;            /* Total segments (isolated) or zero (separate). */
+    uint32_t tokens_byte_offset;      /* Byte offset to packed 32-bit token IDs. */
+    uint32_t seq_offsets_byte_offset; /* Byte offset to cumulative sequence or unit offsets. */
+    uint32_t seg_lengths_byte_offset; /* Byte offset to segment lengths (isolated) or zero. */
+    uint32_t markers_byte_offset;     /* Byte offset to 32-bit question marker positions. */
     uint32_t reserved;
 } warp_classify_payload_header_t;
 

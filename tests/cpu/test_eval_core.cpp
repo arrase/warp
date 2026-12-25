@@ -2004,34 +2004,34 @@ TEST(EvalCoreEceGateTest, ComputesExact15BinEceAndAuxiliaryMetricsAgainstFp64Ora
     const EceGateMetrics m = compute_ece_gate_metrics(ds, cand_logits, ref_logits, 15U, 0.05);
     EXPECT_TRUE(m.passed) << m.error;
     EXPECT_EQ(m.total_items, 7ULL);
-    EXPECT_EQ(m.choice_items, 2ULL);
-    EXPECT_EQ(m.score_items, 2ULL);
-    EXPECT_EQ(m.noul_items, 3ULL);
+    EXPECT_EQ(m.choice.items, 2ULL);
+    EXPECT_EQ(m.score.items, 2ULL);
+    EXPECT_EQ(m.noul.items, 3ULL);
     EXPECT_NEAR(m.ece_ref, expected_ece_ref, 1e-5);
     EXPECT_NEAR(m.ece_cand, expected_ece_cand, 1e-5);
     EXPECT_NEAR(m.delta_ece, expected_ece_cand - expected_ece_ref, 1e-5);
     EXPECT_NEAR(m.abs_delta_ece, std::abs(expected_ece_cand - expected_ece_ref), 1e-5);
-    EXPECT_NEAR(m.choice_ece_ref, expected_choice_ece_ref, 1e-5);
-    EXPECT_NEAR(m.choice_ece_cand, expected_choice_ece_cand, 1e-5);
-    EXPECT_NEAR(m.score_ece_ref, expected_score_ece_ref, 1e-5);
-    EXPECT_NEAR(m.score_ece_cand, expected_score_ece_cand, 1e-5);
-    EXPECT_NEAR(m.noul_binary_ece_ref, expected_noul_ece_ref, 1e-5);
-    EXPECT_NEAR(m.noul_binary_ece_cand, expected_noul_ece_cand, 1e-5);
-    EXPECT_NEAR(m.mean_abs_dp, expected_mean_abs_dp, 1e-5);
-    EXPECT_NEAR(m.max_abs_dp, expected_max_abs_dp, 1e-5);
-    EXPECT_EQ(m.top1_matches, 7ULL);
-    EXPECT_DOUBLE_EQ(m.top1_agreement, 1.0);
-    EXPECT_DOUBLE_EQ(m.choice_acc_cand, 0.5);
-    EXPECT_DOUBLE_EQ(m.choice_acc_ref, 0.5);
-    EXPECT_DOUBLE_EQ(m.score_acc_cand, 1.0);
-    EXPECT_DOUBLE_EQ(m.score_acc_ref, 1.0);
-    EXPECT_DOUBLE_EQ(m.noul_acc_cand, 1.0);
-    EXPECT_DOUBLE_EQ(m.noul_acc_ref, 1.0);
+    EXPECT_NEAR(m.choice.ece_ref, expected_choice_ece_ref, 1e-5);
+    EXPECT_NEAR(m.choice.ece_cand, expected_choice_ece_cand, 1e-5);
+    EXPECT_NEAR(m.score.ece_ref, expected_score_ece_ref, 1e-5);
+    EXPECT_NEAR(m.score.ece_cand, expected_score_ece_cand, 1e-5);
+    EXPECT_NEAR(m.noul.ece_ref, expected_noul_ece_ref, 1e-5);
+    EXPECT_NEAR(m.noul.ece_cand, expected_noul_ece_cand, 1e-5);
+    EXPECT_NEAR(m.agreement.mean_abs_dp, expected_mean_abs_dp, 1e-5);
+    EXPECT_NEAR(m.agreement.max_abs_dp, expected_max_abs_dp, 1e-5);
+    EXPECT_EQ(m.agreement.top1_matches, 7ULL);
+    EXPECT_DOUBLE_EQ(m.agreement.top1_agreement, 1.0);
+    EXPECT_DOUBLE_EQ(m.choice.acc_cand, 0.5);
+    EXPECT_DOUBLE_EQ(m.choice.acc_ref, 0.5);
+    EXPECT_DOUBLE_EQ(m.score.acc_cand, 1.0);
+    EXPECT_DOUBLE_EQ(m.score.acc_ref, 1.0);
+    EXPECT_DOUBLE_EQ(m.noul.acc_cand, 1.0);
+    EXPECT_DOUBLE_EQ(m.noul.acc_ref, 1.0);
     EXPECT_NEAR(m.score_mae, 0.05, 1e-5);
     EXPECT_NEAR(m.noul_margin_spearman, 1.0, 1e-12);
-    EXPECT_NEAR(m.brier_ref, expected_brier_ref, 1e-5);
-    EXPECT_NEAR(m.brier_cand, expected_brier_cand, 1e-5);
-    EXPECT_NEAR(m.delta_brier, expected_brier_cand - expected_brier_ref, 1e-5);
+    EXPECT_NEAR(m.brier.ref, expected_brier_ref, 1e-5);
+    EXPECT_NEAR(m.brier.cand, expected_brier_cand, 1e-5);
+    EXPECT_NEAR(m.brier.delta, expected_brier_cand - expected_brier_ref, 1e-5);
 
     // Same metrics under default 0.015 threshold must FAIL because |delta_ece| ~= 0.042857 >= 0.015.
     const EceGateMetrics m_strict =
@@ -2087,8 +2087,8 @@ TEST(EvalCoreEceGateTest, RedControlsCalibrationDriftAndNonFiniteLogits) {
         const EceGateMetrics ok = compute_ece_gate_metrics(ds, ref_logits, ref_logits, 15U, 0.015);
         EXPECT_TRUE(ok.passed) << ok.error;
         EXPECT_DOUBLE_EQ(ok.abs_delta_ece, 0.0);
-        EXPECT_DOUBLE_EQ(ok.mean_abs_dp, 0.0);
-        EXPECT_DOUBLE_EQ(ok.delta_brier, 0.0);
+        EXPECT_DOUBLE_EQ(ok.agreement.mean_abs_dp, 0.0);
+        EXPECT_DOUBLE_EQ(ok.brier.delta, 0.0);
     }
 
     // Red control 1: systematic temperature/logit over-sharpening (x2.5) causes |delta_ece| >= 0.015.
@@ -2102,7 +2102,7 @@ TEST(EvalCoreEceGateTest, RedControlsCalibrationDriftAndNonFiniteLogits) {
         const EceGateMetrics fail = compute_ece_gate_metrics(ds, drifted, ref_logits, 15U, 0.015);
         EXPECT_FALSE(fail.passed);
         EXPECT_GE(fail.abs_delta_ece, 0.015);
-        EXPECT_GT(fail.mean_abs_dp, 0.01);
+        EXPECT_GT(fail.agreement.mean_abs_dp, 0.01);
     }
 
     // Red control 2: non-finite logits (NaN and +Inf) must fail deterministically.

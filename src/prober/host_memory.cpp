@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
+#include <format>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -396,16 +397,18 @@ struct MmapResult {
     return {.ptr = aligned_ptr, .err = 0};
 }
 
-class MmapGuard {
-  public:
-    using MunmapFn = int (*)(HostMlockContext*, std::byte*, size_t) noexcept;
+struct DefaultMunmap {
+    void operator()(std::byte* ptr, size_t size) const noexcept { (void)::munmap(ptr, size); }
+};
 
-    MmapGuard(std::byte* ptr, size_t size, HostMlockContext* ctx = nullptr,
-              MunmapFn munmap_fn = &default_munmap_fn) noexcept
-        : ptr_(ptr), size_(size), ctx_(ctx), munmap_fn_(munmap_fn) {}
+template <typename MunmapFn = DefaultMunmap> class MmapGuard {
+  public:
+    MmapGuard(std::byte* ptr, size_t size) noexcept : ptr_(ptr), size_(size), munmap_fn_{} {}
+    MmapGuard(std::byte* ptr, size_t size, MunmapFn munmap_fn) noexcept
+        : ptr_(ptr), size_(size), munmap_fn_(std::move(munmap_fn)) {}
     ~MmapGuard() noexcept {
         if (ptr_ != nullptr) {
-            (void)munmap_fn_(ctx_, ptr_, size_);
+            munmap_fn_(ptr_, size_);
         }
     }
 
@@ -426,8 +429,7 @@ class MmapGuard {
   private:
     std::byte* ptr_ = nullptr;
     size_t size_ = 0U;
-    HostMlockContext* ctx_ = nullptr;
-    MunmapFn munmap_fn_ = &default_munmap_fn;
+    MunmapFn munmap_fn_;
 };
 
 } // namespace
@@ -948,14 +950,12 @@ void HostPinnedBlock::reset() noexcept {
 
 // ---- HostMlockedBlock ----
 
-HostMlockedBlock::HostMlockedBlock(std::byte* ptr, size_t logical_size, size_t mapped_size,
-                                   bool is_mlocked, bool nohugepage_applied,
-                                   HostMlockContext* ops_ctx, MunlockFn munlock_fn,
-                                   MunmapFn munmap_fn,
+HostMlockedBlock::HostMlockedBlock(const InitParams& params,
                                    std::shared_ptr<detail::AccountingState> state) noexcept
-    : ptr_(ptr), logical_size_(logical_size), mapped_size_(mapped_size), is_mlocked_(is_mlocked),
-      nohugepage_applied_(nohugepage_applied), ops_ctx_(ops_ctx), munlock_fn_(munlock_fn),
-      munmap_fn_(munmap_fn), state_(std::move(state)) {}
+    : ptr_(params.ptr), logical_size_(params.logical_size), mapped_size_(params.mapped_size),
+      is_mlocked_(params.is_mlocked), nohugepage_applied_(params.nohugepage_applied),
+      ops_ctx_(params.ops.ctx), munlock_fn_(params.ops.munlock_fn),
+      munmap_fn_(params.ops.munmap_fn), state_(std::move(state)) {}
 
 HostMlockedBlock::~HostMlockedBlock() {
     reset();
@@ -1051,7 +1051,7 @@ HostReserveOutcome HostPinnedBudgetTracker::reserve(size_t logical_size) {
         return make_reserve_failure(status, "mmap failed for HostPinnedBlock: " +
                                                 errno_message(mapped.err));
     }
-    MmapGuard mmap_guard(mapped.ptr, mapped_size);
+    MmapGuard<> mmap_guard(mapped.ptr, mapped_size);
 
     // Apply MADV_NOHUGEPAGE immediately after mmap and strictly before any page touch whenever
     // CmaFree > 0 (or /proc/meminfo is unreadable), preventing THP fallback into MIGRATE_CMA.
@@ -1077,7 +1077,7 @@ HostReserveOutcome HostPinnedBudgetTracker::reserve(size_t logical_size) {
 }
 
 HostMlockedOutcome HostPinnedBudgetTracker::reserve_mlocked(size_t logical_size,
-                                                            const HostMlockOps* ops) {
+                                                            const HostMlockOps* ops) const {
     if (logical_size == 0U) {
         return make_mlocked_failure(WARP_ERR_INVALID_ARG, "HostMlocked logical_size must be > 0");
     }
@@ -1105,7 +1105,10 @@ HostMlockedOutcome HostPinnedBudgetTracker::reserve_mlocked(size_t logical_size,
         return make_mlocked_failure(status, "mmap failed for HostMlockedBlock: " +
                                                 errno_message(mapped.err));
     }
-    MmapGuard mmap_guard(mapped.ptr, mapped_size, resolved_ops.ctx, resolved_ops.munmap_fn);
+    MmapGuard mmap_guard(mapped.ptr, mapped_size,
+                         [&resolved_ops](std::byte* ptr, size_t size) noexcept {
+                             (void)resolved_ops.munmap_fn(resolved_ops.ctx, ptr, size);
+                         });
 
     // Unconditionally disable THP on parked host blocks to avoid VmLck amplification and
     // compaction stalls.
@@ -1142,22 +1145,29 @@ HostMlockedOutcome HostPinnedBudgetTracker::reserve_mlocked(size_t logical_size,
             is_mlocked = true;
         } else {
             const int err = errno;
-            warning = "mlock failed (" + errno_message(err) +
-                      "); proceeding with unlocked HostMlockedBlock";
+            warning = std::format("mlock failed ({}); proceeding with unlocked HostMlockedBlock",
+                                  errno_message(err));
         }
     } else {
-        warning = "RLIMIT_MEMLOCK remaining (" + std::to_string(effective_rem) +
-                  " B) is below requested " + std::to_string(mapped_size_u64) +
-                  " B; proceeding with unlocked HostMlockedBlock";
+        warning = std::format("RLIMIT_MEMLOCK remaining ({} B) is below requested {} B; "
+                              "proceeding with unlocked HostMlockedBlock",
+                              effective_rem, mapped_size_u64);
     }
 
     state_->commit_pending_parked(mapped_size_u64, reserved_pending_mlock, is_mlocked);
     pending_mlock_guard.dismiss();
     pending_parked_guard.dismiss();
 
-    HostMlockedBlock block(mmap_guard.release(), logical_size, mapped_size, is_mlocked, true,
-                           resolved_ops.ctx, resolved_ops.munlock_fn, resolved_ops.munmap_fn,
-                           state_);
+    HostMlockedBlock block(
+        HostMlockedBlock::InitParams{
+            .ptr = mmap_guard.release(),
+            .logical_size = logical_size,
+            .mapped_size = mapped_size,
+            .is_mlocked = is_mlocked,
+            .nohugepage_applied = true,
+            .ops = resolved_ops,
+        },
+        state_);
     return HostMlockedOutcome{
         .block = std::move(block),
         .status = WARP_OK,

@@ -126,11 +126,30 @@ struct ClassifyDataset {
     std::vector<ClassifyEvalItem> items;
 };
 
+struct EceSliceMetrics {
+    uint64_t items = 0ULL;
+    double ece_cand = 0.0;
+    double ece_ref = 0.0;
+    double delta_ece = 0.0;
+    double acc_cand = 0.0;
+    double acc_ref = 0.0;
+};
+
+struct EceAgreementMetrics {
+    double mean_abs_dp = 0.0;
+    double max_abs_dp = 0.0;
+    uint64_t top1_matches = 0ULL;
+    double top1_agreement = 0.0;
+};
+
+struct EceBrierMetrics {
+    double cand = 0.0;
+    double ref = 0.0;
+    double delta = 0.0;
+};
+
 struct EceGateMetrics {
     uint64_t total_items = 0ULL;
-    uint64_t choice_items = 0ULL;
-    uint64_t score_items = 0ULL;
-    uint64_t noul_items = 0ULL;
     uint32_t num_bins = 15U;
     double temperature = 0.0;
     double threshold = 0.015;
@@ -140,34 +159,14 @@ struct EceGateMetrics {
     double delta_ece = 0.0;
     double abs_delta_ece = 0.0;
 
-    double choice_ece_cand = 0.0;
-    double choice_ece_ref = 0.0;
-    double choice_delta_ece = 0.0;
-    double score_ece_cand = 0.0;
-    double score_ece_ref = 0.0;
-    double score_delta_ece = 0.0;
-    double noul_binary_ece_cand = 0.0;
-    double noul_binary_ece_ref = 0.0;
-    double noul_binary_delta_ece = 0.0;
-
-    double mean_abs_dp = 0.0;
-    double max_abs_dp = 0.0;
-    uint64_t top1_matches = 0ULL;
-    double top1_agreement = 0.0;
-
-    double choice_acc_cand = 0.0;
-    double choice_acc_ref = 0.0;
-    double score_acc_cand = 0.0;
-    double score_acc_ref = 0.0;
-    double noul_acc_cand = 0.0;
-    double noul_acc_ref = 0.0;
+    EceSliceMetrics choice{};
+    EceSliceMetrics score{};
+    EceSliceMetrics noul{};
+    EceAgreementMetrics agreement{};
 
     double score_mae = 0.0;
     double noul_margin_spearman = 0.0;
-
-    double brier_cand = 0.0;
-    double brier_ref = 0.0;
-    double delta_brier = 0.0;
+    EceBrierMetrics brier{};
 
     bool passed = false;
     std::string error;

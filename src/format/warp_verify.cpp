@@ -320,73 +320,80 @@ const SectionEntry* find_active_section(std::span<const SectionEntry> active_sec
     return nullptr;
 }
 
-void verify_meta_readout_codes_and_ids(const nlohmann::json& doc,
-                                       std::optional<size_t>& out_code_count,
-                                       std::vector<std::string>& errors) {
+[[nodiscard]] std::optional<size_t> verify_meta_readout_codes(const nlohmann::json& doc,
+                                                              std::vector<std::string>& errors) {
     const auto codes_it = doc.find("readout_codes");
-    bool codes_ok = (codes_it != doc.end() && codes_it->is_array() && !codes_it->empty());
-    if (!codes_ok) {
+    if (codes_it == doc.end() || !codes_it->is_array() || codes_it->empty()) {
         errors.emplace_back(
             "meta section readout_codes must be a non-empty array of unique non-empty strings "
             "when readout section is present");
-    } else {
-        std::unordered_set<std::string_view> seen;
-        seen.reserve(codes_it->size());
-        for (size_t i = 0; i < codes_it->size(); ++i) {
-            const nlohmann::json& item = (*codes_it)[i];
-            if (!item.is_string() || item.get_ref<const std::string&>().empty()) {
-                errors.push_back(
-                    std::format("meta section readout_codes[{}] must be a non-empty string", i));
-                codes_ok = false;
-                break;
-            }
-            if (!seen.emplace(item.get_ref<const std::string&>()).second) {
-                errors.push_back(std::format("meta section readout_codes contains duplicate '{}'",
-                                             item.get_ref<const std::string&>()));
-                codes_ok = false;
-                break;
-            }
-        }
+        return std::nullopt;
     }
 
+    std::unordered_set<std::string_view> seen;
+    seen.reserve(codes_it->size());
+    for (size_t i = 0; i < codes_it->size(); ++i) {
+        const nlohmann::json& item = (*codes_it)[i];
+        if (!item.is_string() || item.get_ref<const std::string&>().empty()) {
+            errors.push_back(
+                std::format("meta section readout_codes[{}] must be a non-empty string", i));
+            return std::nullopt;
+        }
+        if (!seen.emplace(item.get_ref<const std::string&>()).second) {
+            errors.push_back(std::format("meta section readout_codes contains duplicate '{}'",
+                                         item.get_ref<const std::string&>()));
+            return std::nullopt;
+        }
+    }
+    return codes_it->size();
+}
+
+[[nodiscard]] std::optional<size_t>
+verify_meta_readout_token_ids(const nlohmann::json& doc, std::vector<std::string>& errors) {
     const auto ids_it = doc.find("readout_token_ids");
-    bool ids_ok = (ids_it != doc.end() && ids_it->is_array() && !ids_it->empty());
-    if (!ids_ok) {
+    if (ids_it == doc.end() || !ids_it->is_array() || ids_it->empty()) {
         errors.emplace_back(
             "meta section readout_token_ids must be a non-empty array of unique non-negative "
             "integers when readout section is present");
-    } else {
-        std::unordered_set<int32_t> seen_ids;
-        seen_ids.reserve(ids_it->size());
-        constexpr auto kMaxTokenId = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
-        for (size_t i = 0; i < ids_it->size(); ++i) {
-            uint64_t raw_id = 0;
-            if (!parse_u64((*ids_it)[i], raw_id) || raw_id > kMaxTokenId) {
-                errors.push_back(std::format(
-                    "meta section readout_token_ids[{}] must be a non-negative int32 integer", i));
-                ids_ok = false;
-                break;
-            }
-            if (const auto token_id = static_cast<int32_t>(raw_id);
-                !seen_ids.emplace(token_id).second) {
-                errors.push_back(
-                    std::format("meta section readout_token_ids contains duplicate {}", token_id));
-                ids_ok = false;
-                break;
-            }
-        }
+        return std::nullopt;
     }
 
-    if (codes_ok && ids_ok) {
-        if (codes_it->size() != ids_it->size()) {
+    std::unordered_set<int32_t> seen_ids;
+    seen_ids.reserve(ids_it->size());
+    constexpr auto kMaxTokenId = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+    for (size_t i = 0; i < ids_it->size(); ++i) {
+        uint64_t raw_id = 0;
+        if (!parse_u64((*ids_it)[i], raw_id) || raw_id > kMaxTokenId) {
             errors.push_back(std::format(
-                "meta section readout_codes length ({}) does not match readout_token_ids length "
-                "({})",
-                codes_it->size(), ids_it->size()));
-            return;
+                "meta section readout_token_ids[{}] must be a non-negative int32 integer", i));
+            return std::nullopt;
         }
-        out_code_count = codes_it->size();
+        if (const auto token_id = static_cast<int32_t>(raw_id);
+            !seen_ids.emplace(token_id).second) {
+            errors.push_back(
+                std::format("meta section readout_token_ids contains duplicate {}", token_id));
+            return std::nullopt;
+        }
     }
+    return ids_it->size();
+}
+
+void verify_meta_readout_codes_and_ids(const nlohmann::json& doc,
+                                       std::optional<size_t>& out_code_count,
+                                       std::vector<std::string>& errors) {
+    const std::optional<size_t> code_count = verify_meta_readout_codes(doc, errors);
+    const std::optional<size_t> id_count = verify_meta_readout_token_ids(doc, errors);
+    if (!code_count.has_value() || !id_count.has_value()) {
+        return;
+    }
+    if (*code_count != *id_count) {
+        errors.push_back(std::format(
+            "meta section readout_codes length ({}) does not match readout_token_ids length "
+            "({})",
+            *code_count, *id_count));
+        return;
+    }
+    out_code_count = code_count;
 }
 
 void verify_meta_embed_and_readout(const nlohmann::json& doc,

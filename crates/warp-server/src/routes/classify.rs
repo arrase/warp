@@ -19,7 +19,7 @@ use warp_tokenizer::qwen35::{
 use crate::dto::{ClassifyResponse, ClassifyResultItemDto, ClassifyUsageDto, NoulProbabilitiesDto};
 use crate::state::{
     AppState, CancelHandle, ClassifySubmitParams, EventFields, LoadedClassifyModel,
-    ModelLookupError, map_warp_error,
+    ModelLookupError, ReceivedEvent, map_warp_error,
 };
 
 const ROUTE_CLASSIFY: &str = "/v1/classify";
@@ -434,39 +434,14 @@ async fn execute_classify_batch(
         }
 
         if ev.event_kind == sys::WARP_EVENT_CLASSIFY as u8 {
-            if ev.status != sys::WARP_OK as u32 {
-                return Err(classify_event_to_api_error(&ev));
-            }
-            let local_idx = ev.step_index as usize;
-            if local_idx >= batch.num_questions {
-                return Err(ApiError::internal(format!(
-                    "classify event step_index {local_idx} out of bounds (expected < {})",
-                    batch.num_questions
-                )));
-            }
-            let global_idx = batch.question_offset + local_idx;
-            if decoded[global_idx].is_some() {
-                return Err(ApiError::internal(format!(
-                    "duplicate classify event for step_index {local_idx}"
-                )));
-            }
-
-            let logits = item.as_classify_logits().map_err(map_warp_error)?;
-            let question = &questions[global_idx].1;
-            if ev.aux_u32 != 0 {
-                let aux_classes = ev.aux_u32 as usize;
-                let expected_opts = question.option_count();
-                if aux_classes != logits.len() || aux_classes < expected_opts {
-                    return Err(ApiError::internal(format!(
-                        "classify event class count mismatch (aux_u32={aux_classes}, logits={}, options={expected_opts})",
-                        logits.len()
-                    )));
-                }
-            }
-            let dto = decode_question_dto(question, logits, temperature).map_err(|err| {
-                ApiError::internal(format!("failed to decode classify logits: {err}"))
-            })?;
-            decoded[global_idx] = Some(dto);
+            decode_classify_event(
+                &item,
+                batch.question_offset,
+                batch.num_questions,
+                questions,
+                temperature,
+                decoded,
+            )?;
             received_count += 1;
 
             // Drop `item` at end of loop iteration so `OutputSlabGuard` returns to the pool immediately.
@@ -491,6 +466,49 @@ async fn execute_classify_batch(
         )));
     }
 
+    Ok(())
+}
+
+fn decode_classify_event(
+    item: &ReceivedEvent,
+    question_offset: usize,
+    num_questions: usize,
+    questions: &[(String, ClassifyQuestion)],
+    temperature: f64,
+    decoded: &mut [Option<ClassifyResultItemDto>],
+) -> Result<(), ApiError> {
+    let ev = item.event;
+    if ev.status != sys::WARP_OK as u32 {
+        return Err(classify_event_to_api_error(&ev));
+    }
+    let local_idx = ev.step_index as usize;
+    if local_idx >= num_questions {
+        return Err(ApiError::internal(format!(
+            "classify event step_index {local_idx} out of bounds (expected < {num_questions})"
+        )));
+    }
+    let global_idx = question_offset + local_idx;
+    if decoded[global_idx].is_some() {
+        return Err(ApiError::internal(format!(
+            "duplicate classify event for step_index {local_idx}"
+        )));
+    }
+
+    let logits = item.as_classify_logits().map_err(map_warp_error)?;
+    let question = &questions[global_idx].1;
+    if ev.aux_u32 != 0 {
+        let aux_classes = ev.aux_u32 as usize;
+        let expected_opts = question.option_count();
+        if aux_classes != logits.len() || aux_classes < expected_opts {
+            return Err(ApiError::internal(format!(
+                "classify event class count mismatch (aux_u32={aux_classes}, logits={}, options={expected_opts})",
+                logits.len()
+            )));
+        }
+    }
+    let dto = decode_question_dto(question, logits, temperature)
+        .map_err(|err| ApiError::internal(format!("failed to decode classify logits: {err}")))?;
+    decoded[global_idx] = Some(dto);
     Ok(())
 }
 

@@ -211,6 +211,101 @@ fn validate_preload_id(preload_id: &str) -> Result<(&str, String), String> {
     Ok((base_id, file_name))
 }
 
+fn build_model_flags(args: &ServeArgs) -> u32 {
+    let mut flags = sys::WARP_MODEL_FLAG_NONE;
+    if args.tied_bf16_lm_head {
+        flags |= sys::WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD;
+    }
+    if args.disable_prefix_cache {
+        flags |= sys::WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE;
+    }
+    if args.disable_cuda_graphs {
+        flags |= sys::WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS;
+    }
+    flags
+}
+
+fn build_explicit_model_spec(
+    path: &Path,
+    args: &ServeArgs,
+    flags: u32,
+    seen_ids: &mut HashSet<String>,
+) -> Result<ModelLoadSpec, String> {
+    if path.is_dir() {
+        if !path.join("config.json").is_file() {
+            return Err(format!(
+                "model directory missing config.json: {}",
+                path.display()
+            ));
+        }
+    } else if !path.is_file() {
+        return Err(format!("model path not found: {}", path.display()));
+    }
+
+    let resolved_id = args
+        .model_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| resolve_default_model_id(path))
+        .ok_or_else(|| {
+            format!(
+                "unable to determine model_id for model path: {}",
+                path.display()
+            )
+        })?;
+    if !seen_ids.insert(resolved_id.clone()) {
+        return Err(format!("duplicate resolved model_id '{resolved_id}'"));
+    }
+
+    let model_id_override = args
+        .model_id
+        .clone()
+        .or_else(|| path.is_dir().then_some(resolved_id));
+
+    Ok(ModelLoadSpec {
+        path: path.to_path_buf(),
+        model_id_override,
+        max_batch: args.max_batch,
+        max_context_tokens: args.max_context,
+        flags,
+    })
+}
+
+fn build_preload_model_spec(
+    dir: &Path,
+    preload_id: &str,
+    args: &ServeArgs,
+    flags: u32,
+    seen_ids: &mut HashSet<String>,
+) -> Result<ModelLoadSpec, String> {
+    let (base_id, file_name) = validate_preload_id(preload_id)?;
+    let path = dir.join(&file_name);
+    if !path.is_file() {
+        return Err(format!(
+            "preloaded model '{}' not found at {}",
+            preload_id,
+            path.display()
+        ));
+    }
+    let id_override = args
+        .model_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| base_id.to_owned());
+    if !seen_ids.insert(id_override.clone()) {
+        return Err(format!("duplicate resolved model_id '{id_override}'"));
+    }
+    Ok(ModelLoadSpec {
+        path,
+        model_id_override: Some(id_override),
+        max_batch: args.max_batch,
+        max_context_tokens: args.max_context,
+        flags,
+    })
+}
+
 fn resolve_model_specs(args: &ServeArgs) -> Result<Vec<ModelLoadSpec>, String> {
     let total_models = args.model.len() + args.preload.len();
     if let Some(raw_id) = &args.model_id {
@@ -235,92 +330,23 @@ fn resolve_model_specs(args: &ServeArgs) -> Result<Vec<ModelLoadSpec>, String> {
         ));
     }
 
-    let mut flags = sys::WARP_MODEL_FLAG_NONE;
-    if args.tied_bf16_lm_head {
-        flags |= sys::WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD;
-    }
-    if args.disable_prefix_cache {
-        flags |= sys::WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE;
-    }
-    if args.disable_cuda_graphs {
-        flags |= sys::WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS;
-    }
-
+    let flags = build_model_flags(args);
     let mut specs = Vec::with_capacity(total_models);
     let mut seen_ids = HashSet::with_capacity(total_models);
 
     for path in &args.model {
-        if path.is_dir() {
-            if !path.join("config.json").is_file() {
-                return Err(format!(
-                    "model directory missing config.json: {}",
-                    path.display()
-                ));
-            }
-        } else if !path.is_file() {
-            return Err(format!("model path not found: {}", path.display()));
-        }
-
-        let resolved_id = args
-            .model_id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty())
-            .map(str::to_owned)
-            .or_else(|| resolve_default_model_id(path))
-            .ok_or_else(|| {
-                format!(
-                    "unable to determine model_id for model path: {}",
-                    path.display()
-                )
-            })?;
-        if !seen_ids.insert(resolved_id.clone()) {
-            return Err(format!("duplicate resolved model_id '{resolved_id}'"));
-        }
-
-        let model_id_override = args.model_id.clone().or_else(|| {
-            if path.is_dir() {
-                Some(resolved_id)
-            } else {
-                None
-            }
-        });
-
-        specs.push(ModelLoadSpec {
-            path: path.clone(),
-            model_id_override,
-            max_batch: args.max_batch,
-            max_context_tokens: args.max_context,
-            flags,
-        });
+        specs.push(build_explicit_model_spec(path, args, flags, &mut seen_ids)?);
     }
 
     if let Some(dir) = &args.models_dir {
         for preload_id in &args.preload {
-            let (base_id, file_name) = validate_preload_id(preload_id)?;
-            let path = dir.join(&file_name);
-            if !path.is_file() {
-                return Err(format!(
-                    "preloaded model '{}' not found at {}",
-                    preload_id,
-                    path.display()
-                ));
-            }
-            let id_override = args
-                .model_id
-                .as_deref()
-                .filter(|id| !id.trim().is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| base_id.to_owned());
-            if !seen_ids.insert(id_override.clone()) {
-                return Err(format!("duplicate resolved model_id '{id_override}'"));
-            }
-            specs.push(ModelLoadSpec {
-                path,
-                model_id_override: Some(id_override),
-                max_batch: args.max_batch,
-                max_context_tokens: args.max_context,
+            specs.push(build_preload_model_spec(
+                dir,
+                preload_id,
+                args,
                 flags,
-            });
+                &mut seen_ids,
+            )?);
         }
     }
 

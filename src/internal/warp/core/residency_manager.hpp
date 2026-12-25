@@ -94,7 +94,7 @@ class CudaResidencyTransfer {
 // Thread-safe for concurrent state queries while transitions execute sequentially.
 class ModelResidencyManager {
   public:
-    explicit ModelResidencyManager(ResidencyOps ops = {}) noexcept : ops_(ops) {}
+    explicit ModelResidencyManager(const ResidencyOps& ops = {}) noexcept : ops_(ops) {}
     ~ModelResidencyManager() noexcept { clear(); }
 
     ModelResidencyManager(const ModelResidencyManager&) = delete;
@@ -195,29 +195,8 @@ class ModelResidencyManager {
 
         if (const warp_status_t unmap_st = arena->unmap_range(0U, arena->usable_pages());
             unmap_st != WARP_OK) {
-            // Only discard the HostMlocked backup and remain VRAM_ACTIVE when zero pages were
-            // unmapped. If any page was already unmapped/zeroed, preserve the intact HostMlocked
-            // backup, notify the model, best-effort unmap remaining pages, and transition to
-            // RAM_PARKED so a subsequent unpark() can restore bit-exact weights cleanly.
-            if (arena->mapped_pages() == arena->usable_pages()) {
-                parked.reset();
-                return unmap_st;
-            }
-            if (on_parked) {
-                on_parked();
-            }
-            std::vector<size_t> remaining_pages;
-            remaining_pages.reserve(arena->mapped_pages());
-            for (size_t p = 0U; p < arena->usable_pages(); ++p) {
-                if (arena->is_page_mapped(p)) {
-                    remaining_pages.push_back(p);
-                }
-            }
-            if (!remaining_pages.empty()) {
-                (void)arena->unmap_pages(remaining_pages);
-            }
-            commit_parked_state(model_id, std::move(parked));
-            return unmap_st;
+            return handle_park_unmap_failure(model_id, *arena, on_parked, std::move(parked),
+                                             unmap_st);
         }
 
         if (on_parked) {
@@ -421,6 +400,36 @@ class ModelResidencyManager {
     }
 
   private:
+    [[nodiscard]] warp_status_t handle_park_unmap_failure(std::string_view model_id,
+                                                          VirtualArena& arena,
+                                                          const std::function<void()>& on_parked,
+                                                          HostMlockedBlock parked,
+                                                          warp_status_t unmap_st) {
+        // Only discard the HostMlocked backup and remain VRAM_ACTIVE when zero pages were
+        // unmapped. If any page was already unmapped/zeroed, preserve the intact HostMlocked
+        // backup, notify the model, best-effort unmap remaining pages, and transition to
+        // RAM_PARKED so a subsequent unpark() can restore bit-exact weights cleanly.
+        if (arena.mapped_pages() == arena.usable_pages()) {
+            parked.reset();
+            return unmap_st;
+        }
+        if (on_parked) {
+            on_parked();
+        }
+        std::vector<size_t> remaining_pages;
+        remaining_pages.reserve(arena.mapped_pages());
+        for (size_t p = 0U; p < arena.usable_pages(); ++p) {
+            if (arena.is_page_mapped(p)) {
+                remaining_pages.push_back(p);
+            }
+        }
+        if (!remaining_pages.empty()) {
+            (void)arena.unmap_pages(remaining_pages);
+        }
+        commit_parked_state(model_id, std::move(parked));
+        return unmap_st;
+    }
+
     void commit_parked_state(std::string_view model_id, HostMlockedBlock parked) {
         const auto parked_bytes = static_cast<uint64_t>(parked.mapped_size());
         const bool locked = parked.is_mlocked();

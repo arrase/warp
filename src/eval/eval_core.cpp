@@ -167,16 +167,36 @@ template <typename IntT>
     return false;
 }
 
+[[nodiscard]] std::filesystem::path* path_flag_target(std::string_view arg,
+                                                      EvalCliOptions& opts) noexcept {
+    if (arg == "--file") {
+        return &opts.warp_path;
+    }
+    if (arg == "--golden") {
+        return &opts.golden_dir;
+    }
+    if (arg == "--tokens-json") {
+        return &opts.tokens_json_path;
+    }
+    if (arg == "--ref-safetensors") {
+        return &opts.ref_safetensors_path;
+    }
+    if (arg == "--dataset") {
+        return &opts.dataset_path;
+    }
+    return nullptr;
+}
+
 [[nodiscard]] bool parse_core_value_flag(std::string_view arg,
                                          std::span<const std::string_view> args, size_t& index,
                                          EvalCliParseResult& res, bool& matched) {
     matched = true;
     std::string_view val;
-    if (arg == "--file") {
+    if (auto* target = path_flag_target(arg, res.options); target != nullptr) {
         if (!next_value(args, index, arg, val, res)) {
             return false;
         }
-        res.options.warp_path = std::filesystem::path(val);
+        *target = std::filesystem::path(val);
         return true;
     }
     if (arg == "--mode") {
@@ -192,39 +212,11 @@ template <typename IntT>
         res.options.mode = *parsed;
         return true;
     }
-    if (arg == "--golden") {
-        if (!next_value(args, index, arg, val, res)) {
-            return false;
-        }
-        res.options.golden_dir = std::filesystem::path(val);
-        return true;
-    }
     if (arg == "--tokens") {
         if (!next_value(args, index, arg, val, res)) {
             return false;
         }
         res.options.tokens_csv = std::string(val);
-        return true;
-    }
-    if (arg == "--tokens-json") {
-        if (!next_value(args, index, arg, val, res)) {
-            return false;
-        }
-        res.options.tokens_json_path = std::filesystem::path(val);
-        return true;
-    }
-    if (arg == "--ref-safetensors") {
-        if (!next_value(args, index, arg, val, res)) {
-            return false;
-        }
-        res.options.ref_safetensors_path = std::filesystem::path(val);
-        return true;
-    }
-    if (arg == "--dataset") {
-        if (!next_value(args, index, arg, val, res)) {
-            return false;
-        }
-        res.options.dataset_path = std::filesystem::path(val);
         return true;
     }
     if (arg == "--chunk-sizes") {
@@ -698,6 +690,93 @@ void validate_eval_cli_options(EvalCliParseResult& res) {
     return false;
 }
 
+[[nodiscard]] std::string parse_classify_item_metadata(const nlohmann::json& obj,
+                                                       ClassifyEvalItem& item) {
+    const auto mode_it = obj.find("mode");
+    if (mode_it == obj.end() || !mode_it->is_string()) {
+        return std::format("item '{}': missing string field 'mode'", item.id);
+    }
+    if (const std::string_view mode_sv = mode_it->get_ref<const std::string&>();
+        mode_sv == "separate") {
+        item.mode = WARP_CLASSIFY_MODE_SEPARATE;
+    } else if (mode_sv == "isolated") {
+        item.mode = WARP_CLASSIFY_MODE_ISOLATED;
+    } else {
+        return std::format("item '{}': invalid mode '{}'", item.id, mode_sv);
+    }
+
+    const auto qtype_it = obj.find("question_type");
+    if (qtype_it == obj.end() || !qtype_it->is_string()) {
+        return std::format("item '{}': missing string field 'question_type'", item.id);
+    }
+    const auto parsed_qtype = parse_classify_question_type(qtype_it->get_ref<const std::string&>());
+    if (!parsed_qtype.has_value()) {
+        return std::format("item '{}': invalid question_type '{}'", item.id,
+                           qtype_it->get_ref<const std::string&>());
+    }
+    item.question_type = *parsed_qtype;
+
+    const auto k_it = obj.find("option_count");
+    if (k_it == obj.end() || k_it->is_boolean() || !k_it->is_number_integer()) {
+        return std::format("item '{}': missing integer field 'option_count'", item.id);
+    }
+    const auto raw_k = k_it->get<int64_t>();
+    if (raw_k < 2 || std::cmp_greater(raw_k, kMaxClassifyOptions)) {
+        return std::format("item '{}': option_count {} out of range [2, {}]", item.id, raw_k,
+                           kMaxClassifyOptions);
+    }
+    item.option_count = static_cast<uint32_t>(raw_k);
+
+    const auto label_it = obj.find("label");
+    if (label_it == obj.end() || label_it->is_boolean() || !label_it->is_number_integer()) {
+        return std::format("item '{}': missing integer field 'label'", item.id);
+    }
+    const auto raw_label = label_it->get<int64_t>();
+    if (raw_label < 0 || raw_label >= raw_k) {
+        return std::format("item '{}': label {} out of range [0, {})", item.id, raw_label, raw_k);
+    }
+    item.label = static_cast<uint32_t>(raw_label);
+    return {};
+}
+
+[[nodiscard]] std::string parse_classify_required_i32_field(const nlohmann::json& obj,
+                                                            std::string_view item_id,
+                                                            std::string_view field_name,
+                                                            std::vector<int32_t>& out) {
+    const auto it = obj.find(field_name);
+    if (it == obj.end()) {
+        return std::format("item '{}': missing field '{}'", item_id, field_name);
+    }
+    auto parsed = parse_json_i32_array(*it, field_name, /*require_non_empty=*/true);
+    if (!parsed.ok()) {
+        return std::format("item '{}': {}", item_id, parsed.error);
+    }
+    out = std::move(*parsed.value);
+    return {};
+}
+
+[[nodiscard]] std::string parse_classify_item_arrays(const nlohmann::json& obj,
+                                                     ClassifyEvalItem& item) {
+    if (std::string err = parse_classify_required_i32_field(obj, item.id, "tokens", item.tokens);
+        !err.empty()) {
+        return err;
+    }
+    if (std::string err =
+            parse_classify_required_i32_field(obj, item.id, "marker_offsets", item.markers);
+        !err.empty()) {
+        return err;
+    }
+    if (item.mode == WARP_CLASSIFY_MODE_SEPARATE) {
+        return parse_classify_required_i32_field(obj, item.id, "cu_seqlens", item.seq_offsets);
+    }
+    if (std::string err =
+            parse_classify_required_i32_field(obj, item.id, "unit_seg_offsets", item.seq_offsets);
+        !err.empty()) {
+        return err;
+    }
+    return parse_classify_required_i32_field(obj, item.id, "seg_lengths", item.seg_lengths);
+}
+
 [[nodiscard]] Result<ClassifyEvalItem> parse_classify_dataset_item(const nlohmann::json& obj,
                                                                    size_t index) {
     if (!obj.is_object()) {
@@ -712,122 +791,13 @@ void validate_eval_cli_options(EvalCliParseResult& res) {
         item.id = std::format("item_{}", index);
     }
 
-    const auto mode_it = obj.find("mode");
-    if (mode_it == obj.end() || !mode_it->is_string()) {
-        return Result<ClassifyEvalItem>::failure(
-            std::format("item '{}': missing string field 'mode'", item.id));
+    if (std::string err = parse_classify_item_metadata(obj, item); !err.empty()) {
+        return Result<ClassifyEvalItem>::failure(std::move(err));
     }
-    const std::string_view mode_sv = mode_it->get_ref<const std::string&>();
-    if (mode_sv == "separate") {
-        item.mode = WARP_CLASSIFY_MODE_SEPARATE;
-    } else if (mode_sv == "isolated") {
-        item.mode = WARP_CLASSIFY_MODE_ISOLATED;
-    } else {
-        return Result<ClassifyEvalItem>::failure(
-            std::format("item '{}': invalid mode '{}'", item.id, mode_sv));
+    if (std::string err = parse_classify_item_arrays(obj, item); !err.empty()) {
+        return Result<ClassifyEvalItem>::failure(std::move(err));
     }
-
-    const auto qtype_it = obj.find("question_type");
-    if (qtype_it == obj.end() || !qtype_it->is_string()) {
-        return Result<ClassifyEvalItem>::failure(
-            std::format("item '{}': missing string field 'question_type'", item.id));
-    }
-    const auto parsed_qtype = parse_classify_question_type(qtype_it->get_ref<const std::string&>());
-    if (!parsed_qtype.has_value()) {
-        return Result<ClassifyEvalItem>::failure(
-            std::format("item '{}': invalid question_type '{}'", item.id,
-                        qtype_it->get_ref<const std::string&>()));
-    }
-    item.question_type = *parsed_qtype;
-
-    const auto k_it = obj.find("option_count");
-    if (k_it == obj.end() || k_it->is_boolean() || !k_it->is_number_integer()) {
-        return Result<ClassifyEvalItem>::failure(
-            std::format("item '{}': missing integer field 'option_count'", item.id));
-    }
-    const auto raw_k = k_it->get<int64_t>();
-    if (raw_k < 2 || std::cmp_greater(raw_k, kMaxClassifyOptions)) {
-        return Result<ClassifyEvalItem>::failure(
-            std::format("item '{}': option_count {} out of range [2, {}]", item.id, raw_k,
-                        kMaxClassifyOptions));
-    }
-    item.option_count = static_cast<uint32_t>(raw_k);
-
-    const auto label_it = obj.find("label");
-    if (label_it == obj.end() || label_it->is_boolean() || !label_it->is_number_integer()) {
-        return Result<ClassifyEvalItem>::failure(
-            std::format("item '{}': missing integer field 'label'", item.id));
-    }
-    const auto raw_label = label_it->get<int64_t>();
-    if (raw_label < 0 || raw_label >= raw_k) {
-        return Result<ClassifyEvalItem>::failure(
-            std::format("item '{}': label {} out of range [0, {})", item.id, raw_label, raw_k));
-    }
-    item.label = static_cast<uint32_t>(raw_label);
-
-    const auto tok_it = obj.find("tokens");
-    if (tok_it == obj.end()) {
-        return Result<ClassifyEvalItem>::failure(
-            std::format("item '{}': missing field 'tokens'", item.id));
-    }
-    auto toks = parse_json_i32_array(*tok_it, "tokens", /*require_non_empty=*/true);
-    if (!toks.ok()) {
-        return Result<ClassifyEvalItem>::failure(std::format("item '{}': {}", item.id, toks.error));
-    }
-    item.tokens = std::move(*toks.value);
-
-    const auto markers_it = obj.find("marker_offsets");
-    if (markers_it == obj.end()) {
-        return Result<ClassifyEvalItem>::failure(
-            std::format("item '{}': missing field 'marker_offsets'", item.id));
-    }
-    auto markers = parse_json_i32_array(*markers_it, "marker_offsets", /*require_non_empty=*/true);
-    if (!markers.ok()) {
-        return Result<ClassifyEvalItem>::failure(
-            std::format("item '{}': {}", item.id, markers.error));
-    }
-    item.markers = std::move(*markers.value);
-
-    if (item.mode == WARP_CLASSIFY_MODE_SEPARATE) {
-        const auto cu_it = obj.find("cu_seqlens");
-        if (cu_it == obj.end()) {
-            return Result<ClassifyEvalItem>::failure(
-                std::format("item '{}': missing field 'cu_seqlens'", item.id));
-        }
-        auto cu = parse_json_i32_array(*cu_it, "cu_seqlens", /*require_non_empty=*/true);
-        if (!cu.ok()) {
-            return Result<ClassifyEvalItem>::failure(
-                std::format("item '{}': {}", item.id, cu.error));
-        }
-        item.seq_offsets = std::move(*cu.value);
-    } else {
-        const auto uo_it = obj.find("unit_seg_offsets");
-        if (uo_it == obj.end()) {
-            return Result<ClassifyEvalItem>::failure(
-                std::format("item '{}': missing field 'unit_seg_offsets'", item.id));
-        }
-        auto uo = parse_json_i32_array(*uo_it, "unit_seg_offsets", /*require_non_empty=*/true);
-        if (!uo.ok()) {
-            return Result<ClassifyEvalItem>::failure(
-                std::format("item '{}': {}", item.id, uo.error));
-        }
-        item.seq_offsets = std::move(*uo.value);
-
-        const auto sl_it = obj.find("seg_lengths");
-        if (sl_it == obj.end()) {
-            return Result<ClassifyEvalItem>::failure(
-                std::format("item '{}': missing field 'seg_lengths'", item.id));
-        }
-        auto sl = parse_json_i32_array(*sl_it, "seg_lengths", /*require_non_empty=*/true);
-        if (!sl.ok()) {
-            return Result<ClassifyEvalItem>::failure(
-                std::format("item '{}': {}", item.id, sl.error));
-        }
-        item.seg_lengths = std::move(*sl.value);
-    }
-
-    std::string layout_err;
-    if (!validate_classify_item_layout(item, layout_err)) {
+    if (std::string layout_err; !validate_classify_item_layout(item, layout_err)) {
         return Result<ClassifyEvalItem>::failure(std::move(layout_err));
     }
     return Result<ClassifyEvalItem>::success(std::move(item));
@@ -919,7 +889,7 @@ struct CalibratedSoftmax {
     }
     std::ranges::sort(order, [&](size_t a, size_t b) noexcept { return values[a] < values[b]; });
 
-    std::vector<double> ranks(n, 0.0);
+    std::vector ranks(n, 0.0);
     size_t i = 0U;
     while (i < n) {
         size_t j = i + 1U;
@@ -2058,8 +2028,7 @@ load_distribution_golden_inputs(const EvalCliOptions& opts, int32_t model_vocab)
 [[nodiscard]] Result<warp_staging_lease_t> stage_classify_payload(warp_engine_t* engine,
                                                                   const WarpCApiOps& ops,
                                                                   const ClassifyEvalItem& item) {
-    std::string layout_err;
-    if (!validate_classify_item_layout(item, layout_err)) {
+    if (std::string layout_err; !validate_classify_item_layout(item, layout_err)) {
         return Result<warp_staging_lease_t>::failure(std::move(layout_err));
     }
 
@@ -2240,7 +2209,7 @@ execute_classify_item_c_abi(const CApiEvalContext& ctx, const ClassifyEvalItem& 
             }
             const int64_t remaining_ms =
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-            const int poll_ms =
+            const auto poll_ms =
                 static_cast<int>(std::clamp<int64_t>(remaining_ms, 1, kMaxPollSliceMs));
             if (std::string poll_err = wait_for_event_fd(ctx.efd, poll_ms); !poll_err.empty()) {
                 cancel_if_available();
@@ -2693,31 +2662,28 @@ Result<std::optional<double>> read_warp_readout_temperature(const WarpFile& warp
 
 namespace {
 
+struct EceSliceRunning {
+    explicit EceSliceRunning(uint32_t num_bins) : cand(num_bins), ref(num_bins) {}
+
+    EceBinAccumulator cand;
+    EceBinAccumulator ref;
+    uint64_t correct_cand = 0ULL;
+    uint64_t correct_ref = 0ULL;
+};
+
 struct EceRunningStats {
     explicit EceRunningStats(uint32_t num_bins)
-        : overall_cand(num_bins), overall_ref(num_bins), choice_cand(num_bins),
-          choice_ref(num_bins), score_cand(num_bins), score_ref(num_bins), noul_cand(num_bins),
-          noul_ref(num_bins) {}
+        : overall(num_bins), choice(num_bins), score(num_bins), noul(num_bins) {}
 
-    EceBinAccumulator overall_cand;
-    EceBinAccumulator overall_ref;
-    EceBinAccumulator choice_cand;
-    EceBinAccumulator choice_ref;
-    EceBinAccumulator score_cand;
-    EceBinAccumulator score_ref;
-    EceBinAccumulator noul_cand;
-    EceBinAccumulator noul_ref;
+    EceSliceRunning overall;
+    EceSliceRunning choice;
+    EceSliceRunning score;
+    EceSliceRunning noul;
 
     double sum_abs_dp = 0.0;
     uint64_t total_probs = 0ULL;
     double sum_brier_cand = 0.0;
     double sum_brier_ref = 0.0;
-    uint64_t choice_correct_cand = 0ULL;
-    uint64_t choice_correct_ref = 0ULL;
-    uint64_t score_correct_cand = 0ULL;
-    uint64_t score_correct_ref = 0ULL;
-    uint64_t noul_correct_cand = 0ULL;
-    uint64_t noul_correct_ref = 0ULL;
     double sum_score_abs_err = 0.0;
     std::vector<double> noul_margins_cand;
     std::vector<double> noul_margins_ref;
@@ -2754,10 +2720,10 @@ struct EceRunningStats {
     return true;
 }
 
-[[nodiscard]] bool accumulate_ece_gate_item(size_t index, const ClassifyEvalItem& item,
-                                            std::span<const float> cand_row,
-                                            std::span<const float> ref_row, double temperature,
-                                            EceRunningStats& st, EceGateMetrics& m) {
+[[nodiscard]] bool validate_and_softmax_ece_item(size_t index, const ClassifyEvalItem& item,
+                                                 std::span<const float> cand_row,
+                                                 std::span<const float> ref_row,
+                                                 EceRunningStats& st, EceGateMetrics& m) {
     const uint32_t k_count = item.option_count;
     if (k_count < 2U || item.label >= k_count) {
         m.error = std::format("item {} ('{}'): invalid option_count={} or label={}", index, item.id,
@@ -2769,56 +2735,63 @@ struct EceRunningStats {
                               item.id, k_count);
         return false;
     }
-    if (!compute_calibrated_softmax(cand_row, k_count, temperature, st.sm_cand)) {
+    if (!compute_calibrated_softmax(cand_row, k_count, m.temperature, st.sm_cand)) {
         m.error =
             std::format("item {} ('{}'): invalid or non-finite candidate logits", index, item.id);
         return false;
     }
-    if (!compute_calibrated_softmax(ref_row, k_count, temperature, st.sm_ref)) {
+    if (!compute_calibrated_softmax(ref_row, k_count, m.temperature, st.sm_ref)) {
         m.error =
             std::format("item {} ('{}'): invalid or non-finite reference logits", index, item.id);
         return false;
     }
+    return true;
+}
 
-    const bool cand_hit = (st.sm_cand.argmax == item.label);
-    const bool ref_hit = (st.sm_ref.argmax == item.label);
-    st.overall_cand.add(st.sm_cand.max_prob, cand_hit ? 1.0 : 0.0);
-    st.overall_ref.add(st.sm_ref.max_prob, ref_hit ? 1.0 : 0.0);
-    if (st.sm_cand.argmax == st.sm_ref.argmax) {
-        ++m.top1_matches;
-    }
-
+void accumulate_prob_and_brier(uint32_t k_count, uint32_t label, EceRunningStats& st,
+                               EceGateMetrics& m) noexcept {
     for (uint32_t k = 0U; k < k_count; ++k) {
         const double dp = std::abs(st.sm_cand.probs[k] - st.sm_ref.probs[k]);
         st.sum_abs_dp += dp;
-        m.max_abs_dp = std::max(m.max_abs_dp, dp);
+        m.agreement.max_abs_dp = std::max(m.agreement.max_abs_dp, dp);
         ++st.total_probs;
 
-        const double y = (k == item.label) ? 1.0 : 0.0;
+        const double y = (k == label) ? 1.0 : 0.0;
         const double dc = st.sm_cand.probs[k] - y;
         const double dr = st.sm_ref.probs[k] - y;
         st.sum_brier_cand += dc * dc;
         st.sum_brier_ref += dr * dr;
     }
+}
+
+void accumulate_question_slice(const ClassifyEvalItem& item, std::span<const float> cand_row,
+                               std::span<const float> ref_row, EceRunningStats& st,
+                               EceGateMetrics& m) {
+    const bool cand_hit = (st.sm_cand.argmax == item.label);
+    const bool ref_hit = (st.sm_ref.argmax == item.label);
+    const double cand_hit_d = cand_hit ? 1.0 : 0.0;
+    const double ref_hit_d = ref_hit ? 1.0 : 0.0;
+    const uint64_t cand_hit_u = cand_hit ? 1ULL : 0ULL;
+    const uint64_t ref_hit_u = ref_hit ? 1ULL : 0ULL;
 
     using enum ClassifyQuestionType;
     switch (item.question_type) {
     case Choice:
-        ++m.choice_items;
-        st.choice_cand.add(st.sm_cand.max_prob, cand_hit ? 1.0 : 0.0);
-        st.choice_ref.add(st.sm_ref.max_prob, ref_hit ? 1.0 : 0.0);
-        st.choice_correct_cand += cand_hit ? 1ULL : 0ULL;
-        st.choice_correct_ref += ref_hit ? 1ULL : 0ULL;
+        ++m.choice.items;
+        st.choice.cand.add(st.sm_cand.max_prob, cand_hit_d);
+        st.choice.ref.add(st.sm_ref.max_prob, ref_hit_d);
+        st.choice.correct_cand += cand_hit_u;
+        st.choice.correct_ref += ref_hit_u;
         break;
     case Score: {
-        ++m.score_items;
-        st.score_cand.add(st.sm_cand.max_prob, cand_hit ? 1.0 : 0.0);
-        st.score_ref.add(st.sm_ref.max_prob, ref_hit ? 1.0 : 0.0);
-        st.score_correct_cand += cand_hit ? 1ULL : 0ULL;
-        st.score_correct_ref += ref_hit ? 1ULL : 0ULL;
+        ++m.score.items;
+        st.score.cand.add(st.sm_cand.max_prob, cand_hit_d);
+        st.score.ref.add(st.sm_ref.max_prob, ref_hit_d);
+        st.score.correct_cand += cand_hit_u;
+        st.score.correct_ref += ref_hit_u;
         double exp_cand = 0.0;
         double exp_ref = 0.0;
-        for (uint32_t k = 0U; k < k_count; ++k) {
+        for (uint32_t k = 0U; k < item.option_count; ++k) {
             const auto fk = static_cast<double>(k);
             exp_cand += fk * st.sm_cand.probs[k];
             exp_ref += fk * st.sm_ref.probs[k];
@@ -2826,19 +2799,52 @@ struct EceRunningStats {
         st.sum_score_abs_err += std::abs(exp_cand - exp_ref);
         break;
     }
-    case Noul:
-        ++m.noul_items;
-        st.noul_cand.add(st.sm_cand.probs[1], (item.label == 1U) ? 1.0 : 0.0);
-        st.noul_ref.add(st.sm_ref.probs[1], (item.label == 1U) ? 1.0 : 0.0);
-        st.noul_correct_cand += cand_hit ? 1ULL : 0ULL;
-        st.noul_correct_ref += ref_hit ? 1ULL : 0ULL;
+    case Noul: {
+        ++m.noul.items;
+        const double positive_y = (item.label == 1U) ? 1.0 : 0.0;
+        st.noul.cand.add(st.sm_cand.probs[1], positive_y);
+        st.noul.ref.add(st.sm_ref.probs[1], positive_y);
+        st.noul.correct_cand += cand_hit_u;
+        st.noul.correct_ref += ref_hit_u;
         st.noul_margins_cand.push_back(static_cast<double>(cand_row[1]) -
                                        static_cast<double>(cand_row[0]));
         st.noul_margins_ref.push_back(static_cast<double>(ref_row[1]) -
                                       static_cast<double>(ref_row[0]));
         break;
     }
+    }
+}
+
+[[nodiscard]] bool accumulate_ece_gate_item(size_t index, const ClassifyEvalItem& item,
+                                            std::span<const float> cand_row,
+                                            std::span<const float> ref_row, EceRunningStats& st,
+                                            EceGateMetrics& m) {
+    if (!validate_and_softmax_ece_item(index, item, cand_row, ref_row, st, m)) {
+        return false;
+    }
+
+    const bool cand_hit = (st.sm_cand.argmax == item.label);
+    const bool ref_hit = (st.sm_ref.argmax == item.label);
+    st.overall.cand.add(st.sm_cand.max_prob, cand_hit ? 1.0 : 0.0);
+    st.overall.ref.add(st.sm_ref.max_prob, ref_hit ? 1.0 : 0.0);
+    if (st.sm_cand.argmax == st.sm_ref.argmax) {
+        ++m.agreement.top1_matches;
+    }
+
+    accumulate_prob_and_brier(item.option_count, item.label, st, m);
+    accumulate_question_slice(item, cand_row, ref_row, st, m);
     return true;
+}
+
+void finalize_ece_slice(const EceSliceRunning& run, EceSliceMetrics& slice) noexcept {
+    slice.ece_cand = run.cand.compute();
+    slice.ece_ref = run.ref.compute();
+    slice.delta_ece = slice.ece_cand - slice.ece_ref;
+    if (slice.items > 0ULL) {
+        const auto n = static_cast<double>(slice.items);
+        slice.acc_cand = static_cast<double>(run.correct_cand) / n;
+        slice.acc_ref = static_cast<double>(run.correct_ref) / n;
+    }
 }
 
 void finalize_ece_gate_metrics(size_t item_count, double threshold, const EceRunningStats& st,
@@ -2846,50 +2852,30 @@ void finalize_ece_gate_metrics(size_t item_count, double threshold, const EceRun
     m.total_items = static_cast<uint64_t>(item_count);
     const auto n_total = static_cast<double>(m.total_items);
 
-    m.ece_cand = st.overall_cand.compute();
-    m.ece_ref = st.overall_ref.compute();
+    m.ece_cand = st.overall.cand.compute();
+    m.ece_ref = st.overall.ref.compute();
     m.delta_ece = m.ece_cand - m.ece_ref;
     m.abs_delta_ece = std::abs(m.delta_ece);
 
-    m.choice_ece_cand = st.choice_cand.compute();
-    m.choice_ece_ref = st.choice_ref.compute();
-    m.choice_delta_ece = m.choice_ece_cand - m.choice_ece_ref;
-    m.score_ece_cand = st.score_cand.compute();
-    m.score_ece_ref = st.score_ref.compute();
-    m.score_delta_ece = m.score_ece_cand - m.score_ece_ref;
-    m.noul_binary_ece_cand = st.noul_cand.compute();
-    m.noul_binary_ece_ref = st.noul_ref.compute();
-    m.noul_binary_delta_ece = m.noul_binary_ece_cand - m.noul_binary_ece_ref;
+    finalize_ece_slice(st.choice, m.choice);
+    finalize_ece_slice(st.score, m.score);
+    finalize_ece_slice(st.noul, m.noul);
 
-    m.mean_abs_dp =
+    m.agreement.mean_abs_dp =
         (st.total_probs > 0ULL) ? (st.sum_abs_dp / static_cast<double>(st.total_probs)) : 0.0;
-    m.top1_agreement = static_cast<double>(m.top1_matches) / n_total;
+    m.agreement.top1_agreement = static_cast<double>(m.agreement.top1_matches) / n_total;
 
-    if (m.choice_items > 0ULL) {
-        m.choice_acc_cand =
-            static_cast<double>(st.choice_correct_cand) / static_cast<double>(m.choice_items);
-        m.choice_acc_ref =
-            static_cast<double>(st.choice_correct_ref) / static_cast<double>(m.choice_items);
+    if (m.score.items > 0ULL) {
+        m.score_mae = st.sum_score_abs_err / static_cast<double>(m.score.items);
     }
-    if (m.score_items > 0ULL) {
-        m.score_acc_cand =
-            static_cast<double>(st.score_correct_cand) / static_cast<double>(m.score_items);
-        m.score_acc_ref =
-            static_cast<double>(st.score_correct_ref) / static_cast<double>(m.score_items);
-        m.score_mae = st.sum_score_abs_err / static_cast<double>(m.score_items);
-    }
-    if (m.noul_items > 0ULL) {
-        m.noul_acc_cand =
-            static_cast<double>(st.noul_correct_cand) / static_cast<double>(m.noul_items);
-        m.noul_acc_ref =
-            static_cast<double>(st.noul_correct_ref) / static_cast<double>(m.noul_items);
+    if (m.noul.items > 0ULL) {
         m.noul_margin_spearman =
             compute_spearman_rank_corr(st.noul_margins_cand, st.noul_margins_ref);
     }
 
-    m.brier_cand = st.sum_brier_cand / n_total;
-    m.brier_ref = st.sum_brier_ref / n_total;
-    m.delta_brier = m.brier_cand - m.brier_ref;
+    m.brier.cand = st.sum_brier_cand / n_total;
+    m.brier.ref = st.sum_brier_ref / n_total;
+    m.brier.delta = m.brier.cand - m.brier.ref;
 
     m.passed = std::isfinite(m.delta_ece) && std::isfinite(m.abs_delta_ece) &&
                (m.abs_delta_ece < threshold);
@@ -2918,8 +2904,7 @@ EceGateMetrics compute_ece_gate_metrics(const ClassifyDataset& dataset,
 
     EceRunningStats st(num_bins);
     for (size_t i = 0U; i < dataset.items.size(); ++i) {
-        if (!accumulate_ece_gate_item(i, dataset.items[i], cand_logits[i], ref_logits[i],
-                                      dataset.temperature, st, m)) {
+        if (!accumulate_ece_gate_item(i, dataset.items[i], cand_logits[i], ref_logits[i], st, m)) {
             return m;
         }
     }
@@ -3077,9 +3062,9 @@ std::string eval_summary_to_json(const EvalRunSummary& summary) {
         const EceGateMetrics& eg = *summary.ece_gate;
         root["ece_gate"] = {
             {"total_items", eg.total_items},
-            {"choice_items", eg.choice_items},
-            {"score_items", eg.score_items},
-            {"noul_items", eg.noul_items},
+            {"choice_items", eg.choice.items},
+            {"score_items", eg.score.items},
+            {"noul_items", eg.noul.items},
             {"num_bins", eg.num_bins},
             {"temperature", eg.temperature},
             {"threshold", eg.threshold},
@@ -3087,30 +3072,30 @@ std::string eval_summary_to_json(const EvalRunSummary& summary) {
             {"ece_ref", eg.ece_ref},
             {"delta_ece", eg.delta_ece},
             {"abs_delta_ece", eg.abs_delta_ece},
-            {"choice_ece_cand", eg.choice_ece_cand},
-            {"choice_ece_ref", eg.choice_ece_ref},
-            {"choice_delta_ece", eg.choice_delta_ece},
-            {"score_ece_cand", eg.score_ece_cand},
-            {"score_ece_ref", eg.score_ece_ref},
-            {"score_delta_ece", eg.score_delta_ece},
-            {"noul_binary_ece_cand", eg.noul_binary_ece_cand},
-            {"noul_binary_ece_ref", eg.noul_binary_ece_ref},
-            {"noul_binary_delta_ece", eg.noul_binary_delta_ece},
-            {"mean_abs_dp", eg.mean_abs_dp},
-            {"max_abs_dp", eg.max_abs_dp},
-            {"top1_matches", eg.top1_matches},
-            {"top1_agreement", eg.top1_agreement},
-            {"choice_acc_cand", eg.choice_acc_cand},
-            {"choice_acc_ref", eg.choice_acc_ref},
-            {"score_acc_cand", eg.score_acc_cand},
-            {"score_acc_ref", eg.score_acc_ref},
-            {"noul_acc_cand", eg.noul_acc_cand},
-            {"noul_acc_ref", eg.noul_acc_ref},
+            {"choice_ece_cand", eg.choice.ece_cand},
+            {"choice_ece_ref", eg.choice.ece_ref},
+            {"choice_delta_ece", eg.choice.delta_ece},
+            {"score_ece_cand", eg.score.ece_cand},
+            {"score_ece_ref", eg.score.ece_ref},
+            {"score_delta_ece", eg.score.delta_ece},
+            {"noul_binary_ece_cand", eg.noul.ece_cand},
+            {"noul_binary_ece_ref", eg.noul.ece_ref},
+            {"noul_binary_delta_ece", eg.noul.delta_ece},
+            {"mean_abs_dp", eg.agreement.mean_abs_dp},
+            {"max_abs_dp", eg.agreement.max_abs_dp},
+            {"top1_matches", eg.agreement.top1_matches},
+            {"top1_agreement", eg.agreement.top1_agreement},
+            {"choice_acc_cand", eg.choice.acc_cand},
+            {"choice_acc_ref", eg.choice.acc_ref},
+            {"score_acc_cand", eg.score.acc_cand},
+            {"score_acc_ref", eg.score.acc_ref},
+            {"noul_acc_cand", eg.noul.acc_cand},
+            {"noul_acc_ref", eg.noul.acc_ref},
             {"score_mae", eg.score_mae},
             {"noul_margin_spearman", eg.noul_margin_spearman},
-            {"brier_cand", eg.brier_cand},
-            {"brier_ref", eg.brier_ref},
-            {"delta_brier", eg.delta_brier},
+            {"brier_cand", eg.brier.cand},
+            {"brier_ref", eg.brier.ref},
+            {"delta_brier", eg.brier.delta},
             {"passed", eg.passed},
             {"error", eg.error},
         };
@@ -3190,25 +3175,25 @@ std::string eval_summary_to_text(const EvalRunSummary& summary) {
             "  ece_gate: |delta_ece|={:.6f} (limit < {:.6f}) ece_cand={:.6f} ece_ref={:.6f} "
             "bins={} T={:.6f} items={} [choice={}, score={}, noul={}]\n",
             eg.abs_delta_ece, eg.threshold, eg.ece_cand, eg.ece_ref, eg.num_bins, eg.temperature,
-            eg.total_items, eg.choice_items, eg.score_items, eg.noul_items);
-        out +=
-            std::format("  ece_by_mode: choice(cand={:.6f} ref={:.6f} d={:+.6f}) "
-                        "score(cand={:.6f} ref={:.6f} d={:+.6f}) "
-                        "noul_binary(cand={:.6f} ref={:.6f} d={:+.6f})\n",
-                        eg.choice_ece_cand, eg.choice_ece_ref, eg.choice_delta_ece,
-                        eg.score_ece_cand, eg.score_ece_ref, eg.score_delta_ece,
-                        eg.noul_binary_ece_cand, eg.noul_binary_ece_ref, eg.noul_binary_delta_ece);
+            eg.total_items, eg.choice.items, eg.score.items, eg.noul.items);
+        out += std::format("  ece_by_mode: choice(cand={:.6f} ref={:.6f} d={:+.6f}) "
+                           "score(cand={:.6f} ref={:.6f} d={:+.6f}) "
+                           "noul_binary(cand={:.6f} ref={:.6f} d={:+.6f})\n",
+                           eg.choice.ece_cand, eg.choice.ece_ref, eg.choice.delta_ece,
+                           eg.score.ece_cand, eg.score.ece_ref, eg.score.delta_ece,
+                           eg.noul.ece_cand, eg.noul.ece_ref, eg.noul.delta_ece);
         out += std::format("  diagnostics: mean|dp|={:.6f} max|dp|={:.6f} top1={}/{} ({:.2f}%) "
                            "score_mae={:.6f} noul_margin_spearman={:.6f} "
                            "brier(cand={:.6f} ref={:.6f} d={:+.6f})\n",
-                           eg.mean_abs_dp, eg.max_abs_dp, eg.top1_matches, eg.total_items,
-                           eg.top1_agreement * 100.0, eg.score_mae, eg.noul_margin_spearman,
-                           eg.brier_cand, eg.brier_ref, eg.delta_brier);
+                           eg.agreement.mean_abs_dp, eg.agreement.max_abs_dp,
+                           eg.agreement.top1_matches, eg.total_items,
+                           eg.agreement.top1_agreement * 100.0, eg.score_mae,
+                           eg.noul_margin_spearman, eg.brier.cand, eg.brier.ref, eg.brier.delta);
         out += std::format(
             "  accuracy: choice(cand={:.2f}% ref={:.2f}%) score(cand={:.2f}% ref={:.2f}%) "
             "noul(cand={:.2f}% ref={:.2f}%)\n",
-            eg.choice_acc_cand * 100.0, eg.choice_acc_ref * 100.0, eg.score_acc_cand * 100.0,
-            eg.score_acc_ref * 100.0, eg.noul_acc_cand * 100.0, eg.noul_acc_ref * 100.0);
+            eg.choice.acc_cand * 100.0, eg.choice.acc_ref * 100.0, eg.score.acc_cand * 100.0,
+            eg.score.acc_ref * 100.0, eg.noul.acc_cand * 100.0, eg.noul.acc_ref * 100.0);
     }
 
     out += std::format(

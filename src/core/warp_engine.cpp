@@ -389,19 +389,21 @@ void populate_generation_request(const warp_request_t& req, scheduler::Generatio
                                            uint64_t elem_count,
                                            std::span<const int32_t>& out) noexcept {
     if (lease.data == nullptr || byte_offset < sizeof(warp_classify_payload_header_t) ||
+        (std::bit_cast<uintptr_t>(lease.data) % alignof(int32_t)) != 0U ||
         (byte_offset % alignof(int32_t)) != 0U) {
         return false;
     }
     if (elem_count > (std::numeric_limits<uint64_t>::max() / sizeof(int32_t))) {
         return false;
     }
-    const uint64_t byte_len = elem_count * sizeof(int32_t);
-    if (static_cast<uint64_t>(byte_offset) > lease.capacity_bytes ||
+    if (const uint64_t byte_len = elem_count * sizeof(int32_t);
+        static_cast<uint64_t>(byte_offset) > lease.capacity_bytes ||
         byte_len > (lease.capacity_bytes - static_cast<uint64_t>(byte_offset))) {
         return false;
     }
-    const auto* ptr = static_cast<const std::byte*>(lease.data) + byte_offset;
-    out = std::span<const int32_t>(reinterpret_cast<const int32_t*>(ptr),
+    static_assert(alignof(int32_t) == sizeof(int32_t));
+    const auto* base_i32 = static_cast<const int32_t*>(lease.data);
+    out = std::span<const int32_t>(base_i32 + (byte_offset / sizeof(int32_t)),
                                    static_cast<size_t>(elem_count));
     return true;
 }
@@ -528,11 +530,12 @@ void populate_generation_request(const warp_request_t& req, scheduler::Generatio
         return WARP_ERR_INVALID_ARG;
     }
 
-    const bool layout_ok =
-        (parsed.mode == WARP_CLASSIFY_MODE_SEPARATE)
-            ? validate_separate_classify_layout(hdr, parsed, max_context_tokens, total_tokens_i32)
-            : validate_isolated_classify_layout(hdr, lease, parsed, max_context_tokens);
-    if (!layout_ok) {
+    if (const bool layout_ok =
+            (parsed.mode == WARP_CLASSIFY_MODE_SEPARATE)
+                ? validate_separate_classify_layout(hdr, parsed, max_context_tokens,
+                                                    total_tokens_i32)
+                : validate_isolated_classify_layout(hdr, lease, parsed, max_context_tokens);
+        !layout_ok) {
         return WARP_ERR_INVALID_ARG;
     }
 
@@ -575,6 +578,143 @@ struct ScoreChunkState {
     bool& stop_requested;
     bool& emitted_any;
 };
+
+void populate_classify_model_entry(const detail::ModelLoadPayload& payload,
+                                   std::unique_ptr<ClassifyModelFacade> classify_facade,
+                                   detail::LoadedModelEntry& entry, detail::ModelSnapshot& snap,
+                                   VirtualArena*& parkable_arena, ResidencyCallbacks& callbacks) {
+    entry.kind = ModelKind::Classify;
+    entry.classify_facade = std::move(classify_facade);
+    const ClassifyModelSpec spec = entry.classify_facade->spec();
+    entry.vram_weights_bytes = spec.vram_weights_bytes;
+    entry.max_batch = 1U;
+    entry.max_context_tokens =
+        (spec.max_context_tokens > 0U) ? spec.max_context_tokens : payload.max_context_tokens;
+    entry.max_chunk_tokens = 0U;
+    entry.eval_lm_head_micro_batch = 0U;
+
+    snap.kind = ModelKind::Classify;
+    snap.info.model_id = entry.model_id;
+    snap.info.vocab_size = static_cast<int32_t>(spec.vocab_size);
+    snap.info.hidden_size = static_cast<int32_t>(spec.hidden_size);
+    snap.info.num_layers = static_cast<int32_t>(spec.num_layers);
+    snap.info.max_context_tokens = static_cast<int32_t>(entry.max_context_tokens);
+    snap.info.uses_mxfp8_lm_head = false;
+    snap.info.vram_weights_bytes = spec.vram_weights_bytes;
+    snap.info.active_weight_bytes_per_token = spec.active_weight_bytes_per_token;
+    snap.num_readout_classes = spec.num_readout_classes;
+    snap.max_batch = entry.max_batch;
+    snap.max_context_tokens = entry.max_context_tokens;
+
+    ClassifyModelFacade* raw_cls = entry.classify_facade.get();
+    parkable_arena = raw_cls->weight_arena();
+    callbacks.on_weights_parked = [raw_cls]() noexcept { raw_cls->on_weights_parked(); };
+    callbacks.on_weights_reactivated = [raw_cls]() noexcept {
+        return raw_cls->on_weights_reactivated();
+    };
+}
+
+void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade> chat_facade,
+                                   detail::LoadedModelEntry& entry, detail::ModelSnapshot& snap) {
+    entry.kind = ModelKind::Generate;
+    entry.chat_facade = std::move(chat_facade);
+    const scheduler::EngineModelInfo& info = entry.chat_facade->model_info();
+    const scheduler::EngineMetrics init_metrics = entry.chat_facade->metrics();
+    entry.vram_weights_bytes = info.vram_weights_bytes;
+    const int facade_max_logits = entry.chat_facade->max_logits_rows();
+    const uint32_t max_logits_rows = (facade_max_logits > 0)
+                                         ? static_cast<uint32_t>(facade_max_logits)
+                                         : std::max({
+                                               entry.max_batch,
+                                               static_cast<uint32_t>(scheduler::kMaxFfDecodeRows),
+                                               entry.eval_lm_head_micro_batch,
+                                           });
+
+    snap.kind = ModelKind::Generate;
+    snap.info = info;
+    snap.max_batch = entry.max_batch;
+    snap.max_context_tokens = entry.max_context_tokens;
+    snap.max_chunk_tokens = entry.max_chunk_tokens;
+    snap.eval_lm_head_micro_batch = entry.eval_lm_head_micro_batch;
+    snap.max_logits_rows = max_logits_rows;
+    snap.vram_kv_bytes = init_metrics.vram_kv_bytes;
+}
+
+[[nodiscard]] detail::ModelSnapshot*
+find_snapshot_locked(std::vector<detail::ModelSnapshot>& snapshots,
+                     std::string_view model_id) noexcept {
+    for (detail::ModelSnapshot& snap : snapshots) {
+        if (snap.model_id == model_id) {
+            return &snap;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] const detail::ModelSnapshot*
+find_snapshot_locked(const std::vector<detail::ModelSnapshot>& snapshots,
+                     std::string_view model_id) noexcept {
+    for (const detail::ModelSnapshot& snap : snapshots) {
+        if (snap.model_id == model_id) {
+            return &snap;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] uint32_t in_flight_for_model_locked(const detail::StringU32Map& in_flight_by_model,
+                                                  std::string_view model_id) {
+    const auto it = in_flight_by_model.find(model_id);
+    return (it != in_flight_by_model.end()) ? it->second : 0U;
+}
+
+[[nodiscard]] warp_status_t clear_all_generate_caches(detail::LoadedModelMap& models) {
+    warp_status_t status = WARP_OK;
+    for (auto& [id, entry] : models) {
+        (void)id;
+        if (entry.kind != ModelKind::Generate || entry.chat_facade == nullptr) {
+            continue;
+        }
+        if (const warp_status_t st = entry.chat_facade->clear_cache();
+            st != WARP_OK && status == WARP_OK) {
+            status = st;
+        }
+    }
+    return status;
+}
+
+void track_request_locked(std::unordered_map<uint64_t, std::string>& known_requests,
+                          detail::StringU32Map& in_flight_by_model, uint64_t request_id,
+                          const std::string& model_id) {
+    auto [cnt_it, cnt_inserted] = in_flight_by_model.try_emplace(model_id, 0U);
+    try {
+        known_requests.try_emplace(request_id, model_id);
+    } catch (...) {
+        if (cnt_inserted) {
+            in_flight_by_model.erase(cnt_it);
+        }
+        throw;
+    }
+    ++cnt_it->second;
+}
+
+void untrack_request_locked(std::unordered_map<uint64_t, std::string>& known_requests,
+                            detail::StringU32Map& in_flight_by_model,
+                            uint64_t request_id) noexcept {
+    const auto it = known_requests.find(request_id);
+    if (it == known_requests.end()) {
+        return;
+    }
+    if (const auto cnt_it = in_flight_by_model.find(it->second);
+        cnt_it != in_flight_by_model.end()) {
+        if (cnt_it->second <= 1U) {
+            in_flight_by_model.erase(cnt_it);
+        } else {
+            --cnt_it->second;
+        }
+    }
+    known_requests.erase(it);
+}
 
 } // namespace
 
@@ -649,7 +789,7 @@ struct EngineWorker {
     void report_active_failure_guarded(warp_status_t err_status,
                                        const char* fallback_msg) noexcept {
         try {
-            fail_all_active_generation(err_status);
+            fail_active_generation_for_model({}, err_status);
             (void)flush_pending_events();
         } catch (...) {
             record_last_error(fallback_msg);
@@ -709,7 +849,7 @@ struct EngineWorker {
     }
 
     void step_or_wait_generation() {
-        auto& ws = eng.worker_state_;
+        const auto& ws = eng.worker_state_;
         const bool has_active_gen = !ws.active_requests.empty();
         const bool has_pending_out = !ws.pending_events.empty();
 
@@ -949,71 +1089,6 @@ struct EngineWorker {
         }
     }
 
-    static void populate_classify_model_entry(const WarpEngine::ModelLoadPayload& payload,
-                                              std::unique_ptr<ClassifyModelFacade> classify_facade,
-                                              WarpEngine::LoadedModelEntry& entry,
-                                              WarpEngine::ModelSnapshot& snap,
-                                              VirtualArena*& parkable_arena,
-                                              ResidencyCallbacks& callbacks) {
-        entry.kind = ModelKind::Classify;
-        entry.classify_facade = std::move(classify_facade);
-        const ClassifyModelSpec spec = entry.classify_facade->spec();
-        entry.vram_weights_bytes = spec.vram_weights_bytes;
-        entry.max_batch = 1U;
-        entry.max_context_tokens =
-            (spec.max_context_tokens > 0U) ? spec.max_context_tokens : payload.max_context_tokens;
-        entry.max_chunk_tokens = 0U;
-        entry.eval_lm_head_micro_batch = 0U;
-
-        snap.kind = ModelKind::Classify;
-        snap.info.model_id = entry.model_id;
-        snap.info.vocab_size = static_cast<int32_t>(spec.vocab_size);
-        snap.info.hidden_size = static_cast<int32_t>(spec.hidden_size);
-        snap.info.num_layers = static_cast<int32_t>(spec.num_layers);
-        snap.info.max_context_tokens = static_cast<int32_t>(entry.max_context_tokens);
-        snap.info.uses_mxfp8_lm_head = false;
-        snap.info.vram_weights_bytes = spec.vram_weights_bytes;
-        snap.info.active_weight_bytes_per_token = spec.active_weight_bytes_per_token;
-        snap.num_readout_classes = spec.num_readout_classes;
-        snap.max_batch = entry.max_batch;
-        snap.max_context_tokens = entry.max_context_tokens;
-
-        ClassifyModelFacade* raw_cls = entry.classify_facade.get();
-        parkable_arena = raw_cls->weight_arena();
-        callbacks.on_weights_parked = [raw_cls]() noexcept { raw_cls->on_weights_parked(); };
-        callbacks.on_weights_reactivated = [raw_cls]() noexcept {
-            return raw_cls->on_weights_reactivated();
-        };
-    }
-
-    static void
-    populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade> chat_facade,
-                                  WarpEngine::LoadedModelEntry& entry,
-                                  WarpEngine::ModelSnapshot& snap) {
-        entry.kind = ModelKind::Generate;
-        entry.chat_facade = std::move(chat_facade);
-        const scheduler::EngineModelInfo& info = entry.chat_facade->model_info();
-        const scheduler::EngineMetrics init_metrics = entry.chat_facade->metrics();
-        entry.vram_weights_bytes = info.vram_weights_bytes;
-        const int facade_max_logits = entry.chat_facade->max_logits_rows();
-        const uint32_t max_logits_rows =
-            (facade_max_logits > 0) ? static_cast<uint32_t>(facade_max_logits)
-                                    : std::max({
-                                          entry.max_batch,
-                                          static_cast<uint32_t>(scheduler::kMaxFfDecodeRows),
-                                          entry.eval_lm_head_micro_batch,
-                                      });
-
-        snap.kind = ModelKind::Generate;
-        snap.info = info;
-        snap.max_batch = entry.max_batch;
-        snap.max_context_tokens = entry.max_context_tokens;
-        snap.max_chunk_tokens = entry.max_chunk_tokens;
-        snap.eval_lm_head_micro_batch = entry.eval_lm_head_micro_batch;
-        snap.max_logits_rows = max_logits_rows;
-        snap.vram_kv_bytes = init_metrics.vram_kv_bytes;
-    }
-
     // Registers a loaded classify or generate model, optionally parks it in RAM, and publishes its
     // snapshot to the engine state table.
     [[nodiscard]] warp_status_t install_loaded_model(WarpEngine::ModelLoadPayload& payload,
@@ -1093,20 +1168,6 @@ struct EngineWorker {
         return WARP_OK;
     }
 
-    [[nodiscard]] WarpEngine::ModelSnapshot* find_snapshot_locked(std::string_view model_id) {
-        for (WarpEngine::ModelSnapshot& snap : eng.shared_.model_snapshots) {
-            if (snap.model_id == model_id) {
-                return &snap;
-            }
-        }
-        return nullptr;
-    }
-
-    [[nodiscard]] uint32_t in_flight_for_model_locked(std::string_view model_id) const {
-        const auto it = eng.shared_.in_flight_by_model.find(std::string(model_id));
-        return (it != eng.shared_.in_flight_by_model.end()) ? it->second : 0U;
-    }
-
     void handle_set_residency(const ControlCommand& cmd) {
         const auto model_it = eng.models_.find(cmd.model_id);
         if (model_it == eng.models_.end()) {
@@ -1134,11 +1195,12 @@ struct EngineWorker {
         bool busy = false;
         {
             const std::scoped_lock lock(eng.state_mu_);
-            in_flight = in_flight_for_model_locked(cmd.model_id);
+            in_flight = in_flight_for_model_locked(eng.shared_.in_flight_by_model, cmd.model_id);
             if (blocks_new_submits && in_flight > 0U) {
                 busy = true;
             } else if (blocks_new_submits) {
-                if (WarpEngine::ModelSnapshot* snap = find_snapshot_locked(cmd.model_id);
+                if (WarpEngine::ModelSnapshot* snap =
+                        find_snapshot_locked(eng.shared_.model_snapshots, cmd.model_id);
                     snap != nullptr) {
                     snap->residency_transitioning = true;
                 }
@@ -1149,19 +1211,20 @@ struct EngineWorker {
             return;
         }
 
-        const warp_status_t st =
-            eng.residency_manager_->set_residency(cmd.model_id, cmd.target_residency, in_flight);
-        if (st != WARP_OK) {
-            const std::optional<ResidencyModelInfo> rinfo =
-                eng.residency_manager_->query(cmd.model_id);
-            if (rinfo.has_value()) {
+        if (const warp_status_t st = eng.residency_manager_->set_residency(
+                cmd.model_id, cmd.target_residency, in_flight);
+            st != WARP_OK) {
+            if (const std::optional<ResidencyModelInfo> rinfo =
+                    eng.residency_manager_->query(cmd.model_id);
+                rinfo.has_value()) {
                 entry.residency = rinfo->residency;
                 entry.host_mlocked_bytes = rinfo->host_mlocked_bytes;
                 entry.is_mlocked = rinfo->is_mlocked;
             }
             {
                 const std::scoped_lock lock(eng.state_mu_);
-                if (WarpEngine::ModelSnapshot* snap = find_snapshot_locked(cmd.model_id);
+                if (WarpEngine::ModelSnapshot* snap =
+                        find_snapshot_locked(eng.shared_.model_snapshots, cmd.model_id);
                     snap != nullptr) {
                     snap->residency = entry.residency;
                     snap->host_mlocked_bytes = entry.host_mlocked_bytes;
@@ -1193,7 +1256,8 @@ struct EngineWorker {
 
         {
             const std::scoped_lock lock(eng.state_mu_);
-            if (WarpEngine::ModelSnapshot* snap = find_snapshot_locked(cmd.model_id);
+            if (WarpEngine::ModelSnapshot* snap =
+                    find_snapshot_locked(eng.shared_.model_snapshots, cmd.model_id);
                 snap != nullptr) {
                 snap->residency = entry.residency;
                 snap->host_mlocked_bytes = entry.host_mlocked_bytes;
@@ -1208,15 +1272,7 @@ struct EngineWorker {
     void handle_cache_clear(const ControlCommand& cmd) {
         warp_status_t status = WARP_OK;
         if (cmd.model_id.empty()) {
-            for (auto& [id, entry] : eng.models_) {
-                (void)id;
-                if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr) {
-                    if (const warp_status_t st = entry.chat_facade->clear_cache();
-                        st != WARP_OK && status == WARP_OK) {
-                        status = st;
-                    }
-                }
-            }
+            status = clear_all_generate_caches(eng.models_);
             refresh_cached_metrics();
         } else {
             const auto it = eng.models_.find(cmd.model_id);
@@ -1233,22 +1289,24 @@ struct EngineWorker {
 
     [[nodiscard]] bool cancel_from_queue(std::deque<WarpEngine::SubmitItem>& queue,
                                          uint64_t request_id) {
-        auto& ws = eng.worker_state_;
-        for (auto it = queue.begin(); it != queue.end(); ++it) {
-            if (it->request_id == request_id) {
-                release_unadmitted_resources(*it);
-                queue.erase(it);
-                ws.pending_answer_now.erase(request_id);
-                remove_known_request_id(request_id);
-                ws.pending_events.push_back(WarpEngine::PendingEvent{
-                    .event = make_terminal_event(request_id, WARP_ERR_CANCELLED,
-                                                 WARP_EVENT_COMPLETE, WARP_FINISH_CANCELLED),
-                });
-                (void)flush_pending_events();
-                return true;
-            }
+        const auto it =
+            std::ranges::find_if(queue, [request_id](const WarpEngine::SubmitItem& item) noexcept {
+                return item.request_id == request_id;
+            });
+        if (it == queue.end()) {
+            return false;
         }
-        return false;
+        auto& ws = eng.worker_state_;
+        release_unadmitted_resources(*it);
+        queue.erase(it);
+        ws.pending_answer_now.erase(request_id);
+        remove_known_request_id(request_id);
+        ws.pending_events.push_back(WarpEngine::PendingEvent{
+            .event = make_terminal_event(request_id, WARP_ERR_CANCELLED, WARP_EVENT_COMPLETE,
+                                         WARP_FINISH_CANCELLED),
+        });
+        (void)flush_pending_events();
+        return true;
     }
 
     void handle_cancel(uint64_t request_id) {
@@ -1430,6 +1488,50 @@ struct EngineWorker {
         }
     };
 
+    [[nodiscard]] warp_status_t emit_classify_logits_events(uint64_t req_id, uint32_t num_questions,
+                                                            uint32_t num_classes,
+                                                            uint32_t slab_bytes,
+                                                            bool& stop_requested) {
+        const auto& ws = eng.worker_state_;
+        for (uint32_t q = 0U; q < num_questions; ++q) {
+            if (const warp_status_t wait_st = wait_for_slab_event_space(
+                    slab_bytes, ws.active_classify_cancelled, stop_requested);
+                wait_st != WARP_OK) {
+                return wait_st;
+            }
+            const OutputSlabLease slab = eng.output_slabs_.acquire(slab_bytes, WARP_SLAB_CLASSIFY);
+            if (!slab.valid()) {
+                return WARP_ERR_INTERNAL;
+            }
+            std::memcpy(slab.data,
+                        ws.classify_logits_scratch.data() + (static_cast<size_t>(q) * num_classes),
+                        slab_bytes);
+
+            const bool is_final = (q + 1U == num_questions);
+            warp_event_t ev{};
+            ev.request_id = req_id;
+            ev.output_slab_handle = slab.handle;
+            ev.output_slab_data = slab.data;
+            ev.timestamp_ns = monotonic_ns();
+            ev.token_id = -1;
+            ev.logprob = 0.0F;
+            ev.step_index = q;
+            ev.output_slab_bytes = slab_bytes;
+            ev.status = static_cast<uint32_t>(WARP_OK);
+            ev.aux_u32 = num_classes;
+            ev.flags = is_final ? WARP_EVENT_FLAG_FINISHED : WARP_EVENT_FLAG_NONE;
+            ev.top_logprobs_count = 0U;
+            ev.event_kind = static_cast<uint8_t>(WARP_EVENT_CLASSIFY);
+            ev.output_slab_kind = static_cast<uint8_t>(WARP_SLAB_CLASSIFY);
+            ev.reasoning_phase = static_cast<uint8_t>(WARP_PHASE_ANSWER);
+            ev.finish_reason = static_cast<uint8_t>(is_final ? WARP_FINISH_STOP : WARP_FINISH_NONE);
+
+            (void)eng.spsc_ring_.try_push(ev);
+            eng.eventfd_.notify_after_push();
+        }
+        return WARP_OK;
+    }
+
     void execute_classify(const WarpEngine::SubmitItem& item, bool& stop_requested) {
         const uint64_t req_id = item.request_id;
         auto& ws = eng.worker_state_;
@@ -1494,45 +1596,9 @@ struct EngineWorker {
             return;
         }
 
-        const auto slab_bytes = static_cast<uint32_t>(slab_bytes_u64);
-        warp_status_t emit_st = WARP_OK;
-        for (uint32_t q = 0U; q < num_questions; ++q) {
-            emit_st =
-                wait_for_slab_event_space(slab_bytes, ws.active_classify_cancelled, stop_requested);
-            if (emit_st != WARP_OK) {
-                break;
-            }
-            const OutputSlabLease slab = eng.output_slabs_.acquire(slab_bytes, WARP_SLAB_CLASSIFY);
-            if (!slab.valid()) {
-                emit_st = WARP_ERR_INTERNAL;
-                break;
-            }
-            std::memcpy(slab.data,
-                        ws.classify_logits_scratch.data() + (static_cast<size_t>(q) * num_classes),
-                        slab_bytes);
-
-            const bool is_final = (q + 1U == num_questions);
-            warp_event_t ev{};
-            ev.request_id = req_id;
-            ev.output_slab_handle = slab.handle;
-            ev.output_slab_data = slab.data;
-            ev.timestamp_ns = monotonic_ns();
-            ev.token_id = -1;
-            ev.logprob = 0.0F;
-            ev.step_index = q;
-            ev.output_slab_bytes = slab_bytes;
-            ev.status = static_cast<uint32_t>(WARP_OK);
-            ev.aux_u32 = num_classes;
-            ev.flags = is_final ? WARP_EVENT_FLAG_FINISHED : WARP_EVENT_FLAG_NONE;
-            ev.top_logprobs_count = 0U;
-            ev.event_kind = static_cast<uint8_t>(WARP_EVENT_CLASSIFY);
-            ev.output_slab_kind = static_cast<uint8_t>(WARP_SLAB_CLASSIFY);
-            ev.reasoning_phase = static_cast<uint8_t>(WARP_PHASE_ANSWER);
-            ev.finish_reason = static_cast<uint8_t>(is_final ? WARP_FINISH_STOP : WARP_FINISH_NONE);
-
-            (void)eng.spsc_ring_.try_push(ev);
-            eng.eventfd_.notify_after_push();
-        }
+        const warp_status_t emit_st =
+            emit_classify_logits_events(req_id, num_questions, num_classes,
+                                        static_cast<uint32_t>(slab_bytes_u64), stop_requested);
 
         const bool was_cancelled = ws.active_classify_cancelled;
         ws.active_classify_request_id.reset();
@@ -1754,8 +1820,8 @@ struct EngineWorker {
             }
         }
         for (const uint64_t req_id : ids) {
-            const auto active_it = ws.active_requests.find(req_id);
-            if (active_it != ws.active_requests.end()) {
+            if (const auto active_it = ws.active_requests.find(req_id);
+                active_it != ws.active_requests.end()) {
                 if (const auto model_it = eng.models_.find(active_it->second.model_id);
                     model_it != eng.models_.end() && model_it->second.chat_facade != nullptr) {
                     (void)model_it->second.chat_facade->cancel(req_id);
@@ -1769,10 +1835,6 @@ struct EngineWorker {
                     make_terminal_event(req_id, err_status, WARP_EVENT_ERROR, WARP_FINISH_ERROR),
             });
         }
-    }
-
-    void fail_all_active_generation(warp_status_t err_status) {
-        fail_active_generation_for_model({}, err_status);
     }
 
     [[nodiscard]] bool try_flush_front_event() noexcept {
@@ -1864,19 +1926,8 @@ struct EngineWorker {
 
     void remove_known_request_id(uint64_t request_id) noexcept {
         const NoexceptMutexLock lock(eng.state_mu_);
-        const auto it = eng.shared_.known_requests.find(request_id);
-        if (it == eng.shared_.known_requests.end()) {
-            return;
-        }
-        if (const auto cnt_it = eng.shared_.in_flight_by_model.find(it->second);
-            cnt_it != eng.shared_.in_flight_by_model.end()) {
-            if (cnt_it->second <= 1U) {
-                eng.shared_.in_flight_by_model.erase(cnt_it);
-            } else {
-                --cnt_it->second;
-            }
-        }
-        eng.shared_.known_requests.erase(it);
+        untrack_request_locked(eng.shared_.known_requests, eng.shared_.in_flight_by_model,
+                               request_id);
     }
 
     void refresh_cached_metrics() {
@@ -1915,7 +1966,9 @@ struct EngineWorker {
         const std::scoped_lock lock(eng.state_mu_);
         eng.shared_.cached_metrics = agg;
         for (const auto& [id, kv_bytes] : kv_by_model) {
-            if (WarpEngine::ModelSnapshot* snap = find_snapshot_locked(id); snap != nullptr) {
+            if (WarpEngine::ModelSnapshot* snap =
+                    find_snapshot_locked(eng.shared_.model_snapshots, id);
+                snap != nullptr) {
                 snap->vram_kv_bytes = kv_bytes;
             }
         }
@@ -2238,6 +2291,41 @@ WarpEngine::validate_submit_against_snapshot(const warp_request_t& req, const Mo
     return WARP_OK;
 }
 
+warp_status_t WarpEngine::commit_submitted_item_locked(const warp_request_t& req,
+                                                       SubmitItem& item) {
+    const uint64_t lease = req.staging_lease_handle;
+    if (lease != kInvalidHandle) {
+        if (const warp_status_t st = staging_pool_->mark_submitted(lease); st != WARP_OK) {
+            untrack_request_locked(shared_.known_requests, shared_.in_flight_by_model,
+                                   req.request_id);
+            return st;
+        }
+    }
+    if (item.task_kind == WARP_TASK_GENERATE) {
+        item.gen.grammar_matcher = static_cast<LlgMatcher*>(req.grammar_matcher);
+    }
+
+    auto rollback_commit = [this, lease, req_id = req.request_id] {
+        if (lease != kInvalidHandle) {
+            (void)staging_pool_->revert_submitted(lease);
+        }
+        untrack_request_locked(shared_.known_requests, shared_.in_flight_by_model, req_id);
+    };
+
+    bool pushed = false;
+    try {
+        pushed = control_channel_.push_submit(std::move(item));
+    } catch (...) {
+        rollback_commit();
+        throw;
+    }
+    if (!pushed) {
+        rollback_commit();
+        return WARP_ERR_CANCELLED;
+    }
+    return WARP_OK;
+}
+
 warp_status_t WarpEngine::submit(const warp_request_t& req) {
     // Validate staging lease handle read-only before allocating or transferring ownership.
     std::optional<StagingLeaseView> lease_view;
@@ -2260,13 +2348,7 @@ warp_status_t WarpEngine::submit(const warp_request_t& req) {
         return WARP_ERR_CANCELLED;
     }
 
-    const ModelSnapshot* target_snap = nullptr;
-    for (const ModelSnapshot& snap : shared_.model_snapshots) {
-        if (snap.model_id == req.model_id) {
-            target_snap = &snap;
-            break;
-        }
-    }
+    const ModelSnapshot* target_snap = find_snapshot_locked(shared_.model_snapshots, req.model_id);
     if (target_snap == nullptr || target_snap->residency != WARP_RESIDENCY_VRAM_ACTIVE ||
         target_snap->residency_transitioning) {
         return WARP_ERR_NOT_FOUND;
@@ -2286,60 +2368,11 @@ warp_status_t WarpEngine::submit(const warp_request_t& req) {
     }
 
     // Record before transitioning staging lease so any allocation failure leaves caller intact.
-    auto [cnt_it, cnt_inserted] = shared_.in_flight_by_model.try_emplace(item.model_id, 0U);
-    try {
-        shared_.known_requests.emplace(req.request_id, item.model_id);
-    } catch (...) {
-        if (cnt_inserted) {
-            shared_.in_flight_by_model.erase(cnt_it);
-        }
-        throw;
-    }
-    ++cnt_it->second;
-
-    auto rollback_tracking = [this, req_id = req.request_id, model_id = item.model_id] {
-        shared_.known_requests.erase(req_id);
-        if (const auto it = shared_.in_flight_by_model.find(model_id);
-            it != shared_.in_flight_by_model.end()) {
-            if (it->second <= 1U) {
-                shared_.in_flight_by_model.erase(it);
-            } else {
-                --it->second;
-            }
-        }
-    };
+    track_request_locked(shared_.known_requests, shared_.in_flight_by_model, req.request_id,
+                         item.model_id);
 
     // Commit point: atomically take ownership of staging lease and grammar_matcher.
-    if (req.staging_lease_handle != kInvalidHandle) {
-        if (const warp_status_t st = staging_pool_->mark_submitted(req.staging_lease_handle);
-            st != WARP_OK) {
-            rollback_tracking();
-            return st;
-        }
-    }
-    if (item.task_kind == WARP_TASK_GENERATE) {
-        item.gen.grammar_matcher = static_cast<LlgMatcher*>(req.grammar_matcher);
-    }
-
-    auto rollback_commit = [this, &rollback_tracking, lease = req.staging_lease_handle] {
-        if (lease != kInvalidHandle) {
-            (void)staging_pool_->revert_submitted(lease);
-        }
-        rollback_tracking();
-    };
-
-    bool pushed = false;
-    try {
-        pushed = control_channel_.push_submit(std::move(item));
-    } catch (...) {
-        rollback_commit();
-        throw;
-    }
-    if (!pushed) {
-        rollback_commit();
-        return WARP_ERR_CANCELLED;
-    }
-    return WARP_OK;
+    return commit_submitted_item_locked(req, item);
 }
 
 warp_status_t WarpEngine::drain_events(warp_event_t* out_events, uint32_t capacity,

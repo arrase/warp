@@ -91,6 +91,71 @@ struct EngineTestHooks {
     bool override_slab_config = false;
 };
 
+struct TransparentStringHash {
+    using is_transparent = void;
+
+    [[nodiscard]] size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+};
+
+namespace detail {
+
+struct ModelSnapshot {
+    ModelKind kind = ModelKind::Generate;
+    std::string model_id;
+    warp_residency_t residency = WARP_RESIDENCY_UNLOADED;
+    bool residency_transitioning = false;
+    scheduler::EngineModelInfo info{};
+    uint32_t num_readout_classes = 0U;
+    uint32_t max_batch = 0U;
+    uint32_t max_context_tokens = 0U;
+    uint32_t max_chunk_tokens = 0U;
+    uint32_t eval_lm_head_micro_batch = 0U;
+    uint32_t max_logits_rows = 0U;
+    uint64_t vram_kv_budget_bytes = 0ULL;
+    uint64_t vram_kv_bytes = 0ULL;
+    uint64_t pinned_ram_bytes = 0ULL;
+    uint64_t host_mlocked_bytes = 0ULL;
+    bool is_mlocked = false;
+};
+
+struct ModelLoadPayload {
+    std::string model_id;
+    std::string model_path;
+    uint32_t flags = 0U;
+    uint32_t max_batch = 0U;
+    uint32_t max_context_tokens = 0U;
+    uint32_t max_chunk_tokens = 0U;
+    uint32_t eval_lm_head_micro_batch = 0U;
+    uint32_t target_residency = WARP_RESIDENCY_VRAM_ACTIVE;
+    warp_model_load_result_t result{};
+};
+
+struct LoadedModelEntry {
+    ModelKind kind = ModelKind::Generate;
+    std::string model_id;
+    std::unique_ptr<scheduler::PipeAEngineFacade> chat_facade;
+    std::unique_ptr<ClassifyModelFacade> classify_facade;
+    warp_residency_t residency = WARP_RESIDENCY_VRAM_ACTIVE;
+    uint64_t vram_weights_bytes = 0ULL;
+    uint64_t vram_kv_budget_bytes = 0ULL;
+    uint64_t pinned_ram_bytes = 0ULL;
+    uint64_t host_mlocked_bytes = 0ULL;
+    bool is_mlocked = false;
+    uint32_t max_batch = 4U;
+    uint32_t max_context_tokens = 32768U;
+    uint32_t max_chunk_tokens = 512U;
+    uint32_t eval_lm_head_micro_batch = 64U;
+};
+
+using StringU32Map =
+    std::unordered_map<std::string, uint32_t, TransparentStringHash, std::equal_to<>>;
+using LoadedModelMap =
+    std::unordered_map<std::string, LoadedModelEntry, TransparentStringHash, std::equal_to<>>;
+
+} // namespace detail
+
 class WarpEngine {
   public:
     [[nodiscard]] static warp_status_t create(const warp_engine_options_t* opts,
@@ -166,36 +231,9 @@ class WarpEngine {
         std::array<warp_top_logprob_t, WARP_MAX_TOP_LOGPROBS> top_logprobs{};
     };
 
-    struct ModelSnapshot {
-        ModelKind kind = ModelKind::Generate;
-        std::string model_id;
-        warp_residency_t residency = WARP_RESIDENCY_UNLOADED;
-        bool residency_transitioning = false;
-        scheduler::EngineModelInfo info{};
-        uint32_t num_readout_classes = 0U;
-        uint32_t max_batch = 0U;
-        uint32_t max_context_tokens = 0U;
-        uint32_t max_chunk_tokens = 0U;
-        uint32_t eval_lm_head_micro_batch = 0U;
-        uint32_t max_logits_rows = 0U;
-        uint64_t vram_kv_budget_bytes = 0ULL;
-        uint64_t vram_kv_bytes = 0ULL;
-        uint64_t pinned_ram_bytes = 0ULL;
-        uint64_t host_mlocked_bytes = 0ULL;
-        bool is_mlocked = false;
-    };
-
-    struct ModelLoadPayload {
-        std::string model_id;
-        std::string model_path;
-        uint32_t flags = 0U;
-        uint32_t max_batch = 0U;
-        uint32_t max_context_tokens = 0U;
-        uint32_t max_chunk_tokens = 0U;
-        uint32_t eval_lm_head_micro_batch = 0U;
-        uint32_t target_residency = WARP_RESIDENCY_VRAM_ACTIVE;
-        warp_model_load_result_t result{};
-    };
+    using ModelSnapshot = detail::ModelSnapshot;
+    using ModelLoadPayload = detail::ModelLoadPayload;
+    using LoadedModelEntry = detail::LoadedModelEntry;
 
     struct EngineCreateParams {
         warp_prober_result_t prober{};
@@ -217,23 +255,6 @@ class WarpEngine {
         bool using_cuda_pinned = false;
     };
 
-    struct LoadedModelEntry {
-        ModelKind kind = ModelKind::Generate;
-        std::string model_id;
-        std::unique_ptr<scheduler::PipeAEngineFacade> chat_facade;
-        std::unique_ptr<ClassifyModelFacade> classify_facade;
-        warp_residency_t residency = WARP_RESIDENCY_VRAM_ACTIVE;
-        uint64_t vram_weights_bytes = 0ULL;
-        uint64_t vram_kv_budget_bytes = 0ULL;
-        uint64_t pinned_ram_bytes = 0ULL;
-        uint64_t host_mlocked_bytes = 0ULL;
-        bool is_mlocked = false;
-        uint32_t max_batch = 4U;
-        uint32_t max_context_tokens = 32768U;
-        uint32_t max_chunk_tokens = 512U;
-        uint32_t eval_lm_head_micro_batch = 64U;
-    };
-
     struct WorkerState {
         std::optional<uint64_t> active_score_request_id;
         std::optional<uint64_t> active_classify_request_id;
@@ -250,7 +271,7 @@ class WarpEngine {
 
     struct SharedState {
         std::unordered_map<uint64_t, std::string> known_requests;
-        std::unordered_map<std::string, uint32_t> in_flight_by_model;
+        detail::StringU32Map in_flight_by_model;
         scheduler::EngineMetrics cached_metrics{};
         std::vector<ModelSnapshot> model_snapshots;
         bool shutting_down = false;
@@ -268,6 +289,8 @@ class WarpEngine {
     validate_submit_against_snapshot(const warp_request_t& req, const ModelSnapshot& snap,
                                      const std::optional<StagingLeaseView>& lease_view,
                                      SubmitItem& item) noexcept;
+    [[nodiscard]] warp_status_t commit_submitted_item_locked(const warp_request_t& req,
+                                                             SubmitItem& item);
 
     // Cache-line aligned (64 B) lock-free/sync primitives first to minimize class padding.
     SpscRing spsc_ring_;
@@ -284,7 +307,7 @@ class WarpEngine {
     std::unique_ptr<CudaResidencyTransfer> cuda_residency_transfer_;
     std::unique_ptr<ModelResidencyManager> residency_manager_;
     EngineConfig config_;
-    std::unordered_map<std::string, LoadedModelEntry> models_;
+    detail::LoadedModelMap models_;
     WorkerState worker_state_;
     mutable std::mutex state_mu_;
     SharedState shared_;

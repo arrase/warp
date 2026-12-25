@@ -47,7 +47,9 @@ class ClassifyModelFacade {
     // Returns nullptr for CPU-only test doubles without a GPU arena.
     [[nodiscard]] virtual VirtualArena* weight_arena() noexcept = 0;
 
-    virtual void on_weights_parked() noexcept {}
+    virtual void on_weights_parked() noexcept {
+        // Default no-op for facades that hold no cached device pointers or CUDA graphs.
+    }
     [[nodiscard]] virtual warp_status_t on_weights_reactivated() noexcept { return WARP_OK; }
 
     // Runs a single stateless forward pass writing num_questions * num_readout_classes FP32

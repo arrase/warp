@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import math
+import os
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -1216,16 +1218,15 @@ def _pack_isolated_capture(
     return packed
 
 
-def _run_isolated_internal_capture(
-    backbone: _BackboneLike,
+@contextlib.contextmanager
+def _isolated_backbone_hooks(
+    text_model: _TextModelLike,
     layer_types: Sequence[str],
-    token_ids: Sequence[int],
     segments: Sequence[int],
     *,
     device: torch.device,
-) -> dict[str, np.ndarray]:
-    """Run 1 shared state + 3 questions in isolated mode matching pplx_decider/model.py."""
-    text_model = backbone.language_model
+    l0_capture: dict[str, np.ndarray] | None = None,
+) -> Iterator[tuple[np.ndarray, list[tuple[int, int]]]]:
     state_len = int(segments[0])
     positions_np = build_isolated_positions([segments])
     iso_mask = _build_isolated_full_attn_mask(segments, device)
@@ -1235,11 +1236,6 @@ def _run_isolated_internal_capture(
     for q_len in segments[1:]:
         block_ranges.append((cursor, cursor + q_len))
         cursor += q_len
-    marker_offsets = [end - 1 for _, end in block_ranges]
-
-    l0_capture: dict[str, np.ndarray] = {}
-    attn_inputs: dict[int, _AttnCapturedInput] = {}
-    o_proj_ins: dict[int, torch.Tensor] = {}
 
     def _set_iso_positions(
         _mod: object,
@@ -1258,12 +1254,8 @@ def _run_isolated_internal_capture(
         kwargs["attention_mask"] = iso_mask
         return args, kwargs
 
-    handles: list[_HookHandle] = [
-        text_model.register_forward_pre_hook(_set_iso_positions, with_kwargs=True),
-        *_register_attn_capture_hooks(text_model, attn_inputs, o_proj_ins),
-    ]
+    handles: list[_HookHandle] = [text_model.register_forward_pre_hook(_set_iso_positions, with_kwargs=True)]
     orig_forwards: list[tuple[_LinearAttnLike, Callable[..., torch.Tensor]]] = []
-
     for layer_idx, kind in enumerate(layer_types):
         layer = text_model.layers[layer_idx]
         if kind == "full_attention":
@@ -1281,22 +1273,52 @@ def _run_isolated_internal_capture(
             )
 
     try:
-        ids_t = torch.tensor([token_ids], dtype=torch.long, device=device)
-        mask_t = torch.ones_like(ids_t)
-        with torch.inference_mode():
-            backbone(input_ids=ids_t, attention_mask=mask_t, use_cache=False)
-            attn_captured = _verify_and_extract_attn_captures(
-                text_model,
-                attn_inputs,
-                o_proj_ins,
-                last_layer_markers=marker_offsets,
-                mode_tag="iso",
-            )
+        yield positions_np, block_ranges
     finally:
         for handle in handles:
             handle.remove()
         for la_mod, orig_fwd in orig_forwards:
             la_mod.forward = orig_fwd
+
+
+def _run_isolated_internal_capture(
+    backbone: _BackboneLike,
+    layer_types: Sequence[str],
+    token_ids: Sequence[int],
+    segments: Sequence[int],
+    *,
+    device: torch.device,
+) -> dict[str, np.ndarray]:
+    """Run 1 shared state + 3 questions in isolated mode matching pplx_decider/model.py."""
+    text_model = backbone.language_model
+    l0_capture: dict[str, np.ndarray] = {}
+    attn_inputs: dict[int, _AttnCapturedInput] = {}
+    o_proj_ins: dict[int, torch.Tensor] = {}
+
+    with _isolated_backbone_hooks(
+        text_model,
+        layer_types,
+        segments,
+        device=device,
+        l0_capture=l0_capture,
+    ) as (_, block_ranges):
+        marker_offsets = [end - 1 for _, end in block_ranges]
+        attn_handles = _register_attn_capture_hooks(text_model, attn_inputs, o_proj_ins)
+        try:
+            ids_t = torch.tensor([token_ids], dtype=torch.long, device=device)
+            mask_t = torch.ones_like(ids_t)
+            with torch.inference_mode():
+                backbone(input_ids=ids_t, attention_mask=mask_t, use_cache=False)
+                attn_captured = _verify_and_extract_attn_captures(
+                    text_model,
+                    attn_inputs,
+                    o_proj_ins,
+                    last_layer_markers=marker_offsets,
+                    mode_tag="iso",
+                )
+        finally:
+            for handle in attn_handles:
+                handle.remove()
 
     return _pack_isolated_capture(segments, marker_offsets, l0_capture, attn_captured)
 
@@ -1703,54 +1725,13 @@ def _capture_runner_isolated_case(  # noqa: PLR0913
     *,
     device: torch.device,
 ) -> dict[str, np.ndarray]:
-    text_model = backbone.language_model
     segments = list(plan.segments)
-    state_len = segments[0]
-    positions_np = build_isolated_positions([segments])
-    iso_mask = _build_isolated_full_attn_mask(segments, device)
-
-    block_ranges: list[tuple[int, int]] = []
-    cursor = state_len
-    for q_len in segments[1:]:
-        block_ranges.append((cursor, cursor + q_len))
-        cursor += q_len
-
-    def _set_iso_positions(
-        _mod: object,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-        pos_t = torch.tensor(positions_np, dtype=torch.long, device=device)
-        kwargs["position_ids"] = pos_t.view(1, 1, -1).expand(4, 1, -1)
-        return args, kwargs
-
-    def _set_iso_mask(
-        _mod: object,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-        kwargs["attention_mask"] = iso_mask
-        return args, kwargs
-
-    handles: list[_HookHandle] = [text_model.register_forward_pre_hook(_set_iso_positions, with_kwargs=True)]
-    orig_forwards: list[tuple[_LinearAttnLike, Callable[..., torch.Tensor]]] = []
-    for layer_idx, kind in enumerate(layer_types):
-        layer = text_model.layers[layer_idx]
-        if kind == "full_attention":
-            handles.append(layer.register_forward_pre_hook(_set_iso_mask, with_kwargs=True))
-        else:
-            la = layer.linear_attn
-            orig_fwd = la.forward
-            orig_forwards.append((la, orig_fwd))
-            la.forward = _make_restarted_linear_attn(
-                orig_fwd,
-                la,
-                state_len=state_len,
-                block_ranges=block_ranges,
-                l0_capture=None,
-            )
-
-    try:
+    with _isolated_backbone_hooks(
+        backbone.language_model,
+        layer_types,
+        segments,
+        device=device,
+    ) as (positions_np, _):
         captured = _capture_runner_single_seq(
             backbone,
             readout_weight,
@@ -1758,11 +1739,6 @@ def _capture_runner_isolated_case(  # noqa: PLR0913
             plan.marker_offsets,
             device=device,
         )
-    finally:
-        for handle in handles:
-            handle.remove()
-        for la_mod, orig_fwd in orig_forwards:
-            la_mod.forward = orig_fwd
 
     out: dict[str, np.ndarray] = {
         f"{prefix}.input_ids": np.array(plan.input_ids, dtype=np.int32),
@@ -1921,6 +1897,14 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _safe_cli_output_path(path: Path) -> Path:
+    resolved = os.path.realpath(path)
+    base_dir = os.path.realpath(Path.cwd())
+    if resolved != base_dir and not resolved.startswith(base_dir + os.sep):
+        raise GoldenError(f"output path {path} must reside within {base_dir}")
+    return Path(resolved)
+
+
 def _dispatch_cli_actions(args: argparse.Namespace, *, want_cal_golden: bool) -> None:
     if want_cal_golden:
         cfg = _CaptureConfig(
@@ -1970,25 +1954,27 @@ def _dispatch_cli_actions(args: argparse.Namespace, *, want_cal_golden: bool) ->
             raise GoldenError(f"input snapshot directory does not exist: {input_root}")
         tokenizer = cast(_TokenizerLike, AutoTokenizer.from_pretrained(str(input_root)))
         if args.phase12_ece_dataset is not None:
+            ece_output = _safe_cli_output_path(args.phase12_ece_dataset)
             ece_doc = capture_phase12_ece_dataset(
                 args.input,
-                args.phase12_ece_dataset,
+                ece_output,
                 tokenizer,
                 repo_id=args.repo_id,
                 revision=args.revision,
             )
-            print(f"captured phase12 ECE dataset ({ece_doc['num_items']} items) at {args.phase12_ece_dataset}")
+            print(f"captured phase12 ECE dataset ({ece_doc['num_items']} items) at {ece_output}")
         if args.phase12_tokenizer_golden is not None:
+            tok_output = _safe_cli_output_path(args.phase12_tokenizer_golden)
             tok_doc = capture_phase12_tokenizer_golden(
                 args.input,
-                args.phase12_tokenizer_golden,
+                tok_output,
                 tokenizer,
                 repo_id=args.repo_id,
                 revision=args.revision,
             )
             print(
                 f"captured phase12 tokenizer golden ({len(tok_doc['raw_cases'])} raw, "
-                f"{len(tok_doc['encoder_cases'])} encoder cases) at {args.phase12_tokenizer_golden}"
+                f"{len(tok_doc['encoder_cases'])} encoder cases) at {tok_output}"
             )
 
 

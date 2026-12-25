@@ -124,37 +124,44 @@ int run_c_abi_mode(const warp::eval::EvalCliOptions& opts, const warp::WarpVocab
     return emit_summary(opts, summary);
 }
 
-[[nodiscard]] bool
+struct ClassifyPassResult {
+    std::vector<std::vector<float>> logits;
+    uint64_t vram_weights_bytes = 0ULL;
+    std::string error;
+    bool ok = false;
+};
+
+[[nodiscard]] ClassifyPassResult
 run_classify_pass_and_unload(warp_engine_t* engine, const warp::eval::EvalCliOptions& opts,
                              const char* model_id, const std::filesystem::path& model_path,
-                             const warp::eval::ClassifyDataset& dataset,
-                             std::vector<std::vector<float>>& out_logits,
-                             uint64_t& out_vram_weights_bytes, std::string& out_error) {
+                             const warp::eval::ClassifyDataset& dataset) {
+    ClassifyPassResult result{};
     const std::string path_str = model_path.string();
     const warp_model_config_t model_cfg =
         warp::eval::make_model_config(opts, model_id, path_str.c_str());
     warp_model_load_result_t load_res{};
     load_res.struct_size = sizeof(warp_model_load_result_t);
     if (const warp_status_t st = warp_model_load(engine, &model_cfg, &load_res); st != WARP_OK) {
-        out_error =
+        result.error =
             std::string("warp_model_load('") + model_id + "') failed: " + warp_status_message(st);
-        return false;
+        return result;
     }
-    out_vram_weights_bytes = load_res.vram_weights_bytes;
+    result.vram_weights_bytes = load_res.vram_weights_bytes;
 
-    auto run_res = warp::eval::run_classify_dataset_c_abi(engine, model_id, dataset, out_logits);
+    auto run_res = warp::eval::run_classify_dataset_c_abi(engine, model_id, dataset, result.logits);
     const warp_status_t unload_st =
         warp_model_set_residency(engine, model_id, WARP_RESIDENCY_UNLOADED);
     if (!run_res.ok()) {
-        out_error = std::string(model_id) + " classify pass failed: " + run_res.error;
-        return false;
+        result.error = std::string(model_id) + " classify pass failed: " + run_res.error;
+        return result;
     }
     if (unload_st != WARP_OK) {
-        out_error = std::string("warp_model_set_residency('") + model_id +
-                    "', UNLOADED) failed: " + warp_status_message(unload_st);
-        return false;
+        result.error = std::string("warp_model_set_residency('") + model_id +
+                       "', UNLOADED) failed: " + warp_status_message(unload_st);
+        return result;
     }
-    return true;
+    result.ok = true;
+    return result;
 }
 
 int run_ece_gate_mode(const warp::eval::EvalCliOptions& opts, const warp::WarpFile& warp_file) {
@@ -196,26 +203,25 @@ int run_ece_gate_mode(const warp::eval::EvalCliOptions& opts, const warp::WarpFi
     }
 
     // Run candidate and reference sequentially on a single engine so peak VRAM stays bounded.
-    std::vector<std::vector<float>> cand_logits;
-    uint64_t cand_vram_weights = 0ULL;
-    if (!run_classify_pass_and_unload(engine.get(), opts, kCandidateModelId, opts.warp_path,
-                                      dataset, cand_logits, cand_vram_weights, summary.error)) {
-        summary.vram_weights_bytes = cand_vram_weights;
+    ClassifyPassResult cand_pass = run_classify_pass_and_unload(
+        engine.get(), opts, kCandidateModelId, opts.warp_path, dataset);
+    summary.vram_weights_bytes = cand_pass.vram_weights_bytes;
+    if (!cand_pass.ok) {
+        summary.error = std::move(cand_pass.error);
         return emit_summary(opts, summary);
     }
     summary.passes_executed = 1;
-    summary.vram_weights_bytes = cand_vram_weights;
 
-    std::vector<std::vector<float>> ref_logits;
-    uint64_t ref_vram_weights = 0ULL;
-    if (!run_classify_pass_and_unload(engine.get(), opts, kRefModelId, opts.ref_safetensors_path,
-                                      dataset, ref_logits, ref_vram_weights, summary.error)) {
+    ClassifyPassResult ref_pass = run_classify_pass_and_unload(engine.get(), opts, kRefModelId,
+                                                               opts.ref_safetensors_path, dataset);
+    if (!ref_pass.ok) {
+        summary.error = std::move(ref_pass.error);
         return emit_summary(opts, summary);
     }
     summary.passes_executed = 2;
 
     warp::eval::EceGateMetrics metrics = warp::eval::compute_ece_gate_metrics(
-        dataset, cand_logits, ref_logits, opts.gates.ece_bins, opts.gates.ece_threshold);
+        dataset, cand_pass.logits, ref_pass.logits, opts.gates.ece_bins, opts.gates.ece_threshold);
     summary.passed = metrics.passed;
     summary.error = metrics.error;
     summary.ece_gate = std::move(metrics);

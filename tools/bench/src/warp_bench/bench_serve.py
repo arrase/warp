@@ -622,30 +622,32 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
     return values
 
 
+def _parse_prometheus_model_line(line: str, prefix: str, model_id: str) -> float | None:
+    if not line or line.startswith("#") or not line.startswith(prefix):
+        return None
+    brace_end = line.find("}")
+    label_match = _PROM_MODEL_LABEL_RE.search(line[len(prefix) : brace_end]) if brace_end != -1 else None
+    if not label_match:
+        return None
+    parsed_model = label_match.group(1).replace('\\"', '"').replace("\\\\", "\\")
+    if parsed_model != model_id:
+        return None
+    rest = line[brace_end + 1 :].strip().split(None, 1)
+    if not rest:
+        return None
+    try:
+        val = float(rest[0])
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
 def parse_prometheus_model_metric(text: str, metric_name: str, model_id: str) -> float | None:
     """Extract a numeric Prometheus metric matching metric_name and label model=<model_id>."""
     prefix = f"{metric_name}{{"
     for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or not line.startswith(prefix):
-            continue
-        brace_end = line.find("}")
-        if brace_end == -1:
-            continue
-        label_match = _PROM_MODEL_LABEL_RE.search(line[len(prefix) : brace_end])
-        if not label_match:
-            continue
-        parsed_model = label_match.group(1).replace('\\"', '"').replace("\\\\", "\\")
-        if parsed_model != model_id:
-            continue
-        rest = line[brace_end + 1 :].strip().split(None, 1)
-        if not rest:
-            continue
-        try:
-            val = float(rest[0])
-        except ValueError:
-            continue
-        if math.isfinite(val):
+        val = _parse_prometheus_model_line(raw_line.strip(), prefix, model_id)
+        if val is not None:
             return val
     return None
 
@@ -1647,6 +1649,30 @@ async def _send_classify(client: KeepAliveHttpClient, payload: dict[str, Any]) -
     return elapsed_ms
 
 
+def _scale_mbu_from_l2_baseline(
+    l2_baseline: dict[str, Any],
+    l2_case_id: str,
+    latency_p50_ms: float,
+    gddr7_bw_gbs: float,
+) -> float | None:
+    base_bw = _extract_gddr7_bw(l2_baseline)
+    if base_bw <= 0.0:
+        return None
+    for base_case in l2_baseline.get("cases", ()):
+        if not isinstance(base_case, dict) or base_case.get("id") != l2_case_id:
+            continue
+        base_mbu = base_case.get("mbu_pct")
+        base_p50 = base_case.get("p50")
+        if (
+            isinstance(base_mbu, (int, float))
+            and isinstance(base_p50, (int, float))
+            and base_mbu > 0.0
+            and base_p50 > 0.0
+        ):
+            return float(base_mbu) * (float(base_p50) / latency_p50_ms) * (base_bw / gddr7_bw_gbs)
+    return None
+
+
 def _resolve_classify_mbu(
     ctx: _RunContext,
     l2_case_id: str,
@@ -1658,19 +1684,9 @@ def _resolve_classify_mbu(
     if ctx.active_weight_bytes is not None:
         return compute_classify_mbu_pct(latency_p50_ms, ctx.gddr7_bw_gbs, ctx.active_weight_bytes)
     if ctx.l2_baseline is not None:
-        base_bw = _extract_gddr7_bw(ctx.l2_baseline)
-        for base_case in ctx.l2_baseline.get("cases", ()):
-            if isinstance(base_case, dict) and base_case.get("id") == l2_case_id:
-                base_mbu = base_case.get("mbu_pct")
-                base_p50 = base_case.get("p50")
-                if (
-                    isinstance(base_mbu, (int, float))
-                    and isinstance(base_p50, (int, float))
-                    and base_mbu > 0.0
-                    and base_p50 > 0.0
-                    and base_bw > 0.0
-                ):
-                    return float(base_mbu) * (float(base_p50) / latency_p50_ms) * (base_bw / ctx.gddr7_bw_gbs)
+        scaled = _scale_mbu_from_l2_baseline(ctx.l2_baseline, l2_case_id, latency_p50_ms, ctx.gddr7_bw_gbs)
+        if scaled is not None:
+            return scaled
     labeled_weights = parse_prometheus_model_metric(metrics_text, "warp_model_vram_weights_bytes", ctx.model_id)
     weight_bytes = (
         int(labeled_weights)
