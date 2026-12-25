@@ -1907,10 +1907,12 @@ def _safe_cli_output_path(path: Path) -> Path:
 
 def _dispatch_cli_actions(args: argparse.Namespace, *, want_cal_golden: bool) -> None:
     if want_cal_golden:
+        cal_output = _safe_cli_output_path(args.cal_output)
+        golden_output = _safe_cli_output_path(args.golden_output)
         cfg = _CaptureConfig(
             input_dir=args.input,
-            cal_output=args.cal_output,
-            golden_output=args.golden_output,
+            cal_output=cal_output,
+            golden_output=golden_output,
             samples=args.samples,
             device=args.device,
             batch_size=args.batch_size,
@@ -1922,32 +1924,31 @@ def _dispatch_cli_actions(args: argparse.Namespace, *, want_cal_golden: bool) ->
         cal_manifest, golden_manifest = capture_pplx_packages(cfg)
         print(
             f"captured calibration ({len(cal_manifest['files_sha256'])} shards, "
-            f"{len(cal_manifest['tensors'])} tensors) at {args.cal_output} and validation "
-            f"({len(golden_manifest['tensors'])} tensors) at {args.golden_output}"
+            f"{len(cal_manifest['tensors'])} tensors) at {cal_output} and validation "
+            f"({len(golden_manifest['tensors'])} tensors) at {golden_output}"
         )
     if args.internal_output is not None:
+        internal_output = _safe_cli_output_path(args.internal_output)
         internal_manifest, parity = capture_pplx_internal_package(
             args.input,
-            args.internal_output,
+            internal_output,
             device=args.device,
             repo_id=args.repo_id,
             revision=args.revision,
         )
-        print(f"captured internal tensors ({len(internal_manifest['tensors'])} tensors) at {args.internal_output}")
+        print(f"captured internal tensors ({len(internal_manifest['tensors'])} tensors) at {internal_output}")
         for name, (rel_l2, cosine) in parity.items():
             print(f"  oracle parity {name}: rel_l2={rel_l2:.6g}, cosine={cosine:.8f}")
     if args.phase12_runner_golden is not None:
+        runner_output = _safe_cli_output_path(args.phase12_runner_golden)
         runner_manifest = capture_phase12_runner_golden(
             args.input,
-            args.phase12_runner_golden,
+            runner_output,
             device=args.device,
             repo_id=args.repo_id,
             revision=args.revision,
         )
-        print(
-            f"captured phase12 runner golden ({len(runner_manifest['tensors'])} tensors) "
-            f"at {args.phase12_runner_golden}"
-        )
+        print(f"captured phase12 runner golden ({len(runner_manifest['tensors'])} tensors) at {runner_output}")
     if args.phase12_ece_dataset is not None or args.phase12_tokenizer_golden is not None:
         input_root = args.input.resolve()
         if not input_root.is_dir():

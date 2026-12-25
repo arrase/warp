@@ -3010,6 +3010,53 @@ EvalRunSummary run_distribution_agreement(const EvalCliOptions& opts,
     return run_distribution_agreement_eval(opts, engine);
 }
 
+namespace {
+
+[[nodiscard]] nlohmann::json ece_gate_to_json(const EceGateMetrics& eg) {
+    return {
+        {"total_items", eg.total_items},
+        {"choice_items", eg.choice.items},
+        {"score_items", eg.score.items},
+        {"noul_items", eg.noul.items},
+        {"num_bins", eg.num_bins},
+        {"temperature", eg.temperature},
+        {"threshold", eg.threshold},
+        {"ece_cand", eg.ece_cand},
+        {"ece_ref", eg.ece_ref},
+        {"delta_ece", eg.delta_ece},
+        {"abs_delta_ece", eg.abs_delta_ece},
+        {"choice_ece_cand", eg.choice.ece_cand},
+        {"choice_ece_ref", eg.choice.ece_ref},
+        {"choice_delta_ece", eg.choice.delta_ece},
+        {"score_ece_cand", eg.score.ece_cand},
+        {"score_ece_ref", eg.score.ece_ref},
+        {"score_delta_ece", eg.score.delta_ece},
+        {"noul_binary_ece_cand", eg.noul.ece_cand},
+        {"noul_binary_ece_ref", eg.noul.ece_ref},
+        {"noul_binary_delta_ece", eg.noul.delta_ece},
+        {"mean_abs_dp", eg.agreement.mean_abs_dp},
+        {"max_abs_dp", eg.agreement.max_abs_dp},
+        {"top1_matches", eg.agreement.top1_matches},
+        {"top1_agreement", eg.agreement.top1_agreement},
+        {"choice_acc_cand", eg.choice.acc_cand},
+        {"choice_acc_ref", eg.choice.acc_ref},
+        {"score_acc_cand", eg.score.acc_cand},
+        {"score_acc_ref", eg.score.acc_ref},
+        {"noul_acc_cand", eg.noul.acc_cand},
+        {"noul_acc_ref", eg.noul.acc_ref},
+        {"score_mae", eg.score_mae},
+        {"noul_margin_spearman", eg.noul_margin_spearman},
+        {"brier_cand", eg.brier.cand},
+        {"brier_ref", eg.brier.ref},
+        {"delta_brier", eg.brier.delta},
+        {"passed", eg.passed},
+        {"error", eg.error},
+    };
+}
+
+} // namespace
+
+// Serializes an EvalRunSummary into the JSON report format consumed by warp-eval and benchmarks.
 std::string eval_summary_to_json(const EvalRunSummary& summary) {
     nlohmann::json root = nlohmann::json::object();
     root["mode"] = eval_mode_name(summary.mode);
@@ -3059,46 +3106,7 @@ std::string eval_summary_to_json(const EvalRunSummary& summary) {
     }
 
     if (summary.ece_gate.has_value()) {
-        const EceGateMetrics& eg = *summary.ece_gate;
-        root["ece_gate"] = {
-            {"total_items", eg.total_items},
-            {"choice_items", eg.choice.items},
-            {"score_items", eg.score.items},
-            {"noul_items", eg.noul.items},
-            {"num_bins", eg.num_bins},
-            {"temperature", eg.temperature},
-            {"threshold", eg.threshold},
-            {"ece_cand", eg.ece_cand},
-            {"ece_ref", eg.ece_ref},
-            {"delta_ece", eg.delta_ece},
-            {"abs_delta_ece", eg.abs_delta_ece},
-            {"choice_ece_cand", eg.choice.ece_cand},
-            {"choice_ece_ref", eg.choice.ece_ref},
-            {"choice_delta_ece", eg.choice.delta_ece},
-            {"score_ece_cand", eg.score.ece_cand},
-            {"score_ece_ref", eg.score.ece_ref},
-            {"score_delta_ece", eg.score.delta_ece},
-            {"noul_binary_ece_cand", eg.noul.ece_cand},
-            {"noul_binary_ece_ref", eg.noul.ece_ref},
-            {"noul_binary_delta_ece", eg.noul.delta_ece},
-            {"mean_abs_dp", eg.agreement.mean_abs_dp},
-            {"max_abs_dp", eg.agreement.max_abs_dp},
-            {"top1_matches", eg.agreement.top1_matches},
-            {"top1_agreement", eg.agreement.top1_agreement},
-            {"choice_acc_cand", eg.choice.acc_cand},
-            {"choice_acc_ref", eg.choice.acc_ref},
-            {"score_acc_cand", eg.score.acc_cand},
-            {"score_acc_ref", eg.score.acc_ref},
-            {"noul_acc_cand", eg.noul.acc_cand},
-            {"noul_acc_ref", eg.noul.acc_ref},
-            {"score_mae", eg.score_mae},
-            {"noul_margin_spearman", eg.noul_margin_spearman},
-            {"brier_cand", eg.brier.cand},
-            {"brier_ref", eg.brier.ref},
-            {"delta_brier", eg.brier.delta},
-            {"passed", eg.passed},
-            {"error", eg.error},
-        };
+        root["ece_gate"] = ece_gate_to_json(*summary.ece_gate);
     }
 
     if (summary.mode == EvalMode::Generate) {

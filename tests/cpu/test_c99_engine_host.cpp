@@ -2189,31 +2189,32 @@ TEST(C99EngineHostTest, ClassifyPayloadNegativeRedControlsAndBusyPark) {
     ASSERT_EQ(warp_model_load(eng.get(), &chat_cfg, nullptr), WARP_OK);
     ASSERT_EQ(warp_model_load(eng.get(), &cls_cfg, nullptr), WARP_OK);
 
-    const auto expect_classify_rejected = [&](const warp_classify_payload_header_t& hdr,
-                                              std::span<const int32_t> tail_words,
-                                              warp_status_t expected_status,
-                                              const char* target_model = "cls-neg") {
-        warp_staging_lease_t lease{};
-        lease.struct_size = sizeof(lease);
-        const uint64_t bytes = sizeof(hdr) + (tail_words.size() * sizeof(int32_t)) + 64ULL;
-        ASSERT_EQ(warp_staging_acquire(eng.get(), bytes, &lease), WARP_OK);
-        auto* base = static_cast<std::byte*>(lease.data);
-        std::memcpy(base, &hdr, sizeof(hdr));
-        if (!tail_words.empty()) {
-            std::memcpy(base + sizeof(hdr), tail_words.data(), tail_words.size() * sizeof(int32_t));
-        }
+    const auto expect_classify_rejected =
+        [&](const warp_classify_payload_header_t& hdr, std::span<const int32_t> tail_words,
+            warp_status_t expected_status, const char* target_model = "cls-neg") {
+            warp_staging_lease_t lease{};
+            lease.struct_size = sizeof(lease);
+            const uint64_t bytes = sizeof(hdr) + (tail_words.size() * sizeof(int32_t)) + 64ULL;
+            ASSERT_EQ(warp_staging_acquire(eng.get(), bytes, &lease), WARP_OK);
+            const std::span<std::byte> lease_bytes(static_cast<std::byte*>(lease.data),
+                                                   static_cast<size_t>(bytes));
+            std::memcpy(lease_bytes.data(), &hdr, sizeof(hdr));
+            if (!tail_words.empty()) {
+                std::memcpy(lease_bytes.subspan(sizeof(hdr)).data(), tail_words.data(),
+                            tail_words.size() * sizeof(int32_t));
+            }
 
-        warp_request_t req{};
-        req.struct_size = sizeof(req);
-        req.task_kind = WARP_TASK_CLASSIFY;
-        req.request_id = 7000ULL;
-        req.model_id = target_model;
-        req.staging_lease_handle = lease.handle;
-        req.priority = WARP_PRIORITY_P0_SYSTEM1;
-        EXPECT_EQ(warp_submit(eng.get(), &req), expected_status);
-        // Caller MUST retain staging lease on failure.
-        EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
-    };
+            warp_request_t req{};
+            req.struct_size = sizeof(req);
+            req.task_kind = WARP_TASK_CLASSIFY;
+            req.request_id = 7000ULL;
+            req.model_id = target_model;
+            req.staging_lease_handle = lease.handle;
+            req.priority = WARP_PRIORITY_P0_SYSTEM1;
+            EXPECT_EQ(warp_submit(eng.get(), &req), expected_status);
+            // Caller MUST retain staging lease on failure.
+            EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
+        };
 
     // Valid baseline header layout: [hdr(48)] [tokens:4(16)] [cu:2(8)] [markers:1(4)]
     warp_classify_payload_header_t valid_hdr{};
