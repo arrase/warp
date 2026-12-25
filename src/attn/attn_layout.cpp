@@ -76,8 +76,7 @@ struct IsolatedSegmentSpan {
         for (int32_t s = s_beg; s < s_end; ++s) {
             unit_len += seg_lengths[static_cast<size_t>(s)];
         }
-        const int32_t unit_k_end = unit_k_beg + unit_len;
-        if (k_row >= unit_k_end) {
+        if (const int32_t unit_k_end = unit_k_beg + unit_len; k_row >= unit_k_end) {
             unit_k_beg = unit_k_end;
             continue;
         }

@@ -124,14 +124,12 @@ void sync_arena_snapshot(const VirtualArena& arena, GdnPoolState& s) noexcept {
             final_active = s;
             continue;
         }
-        if (unmapped_count == 0U || arena.is_poisoned()) {
-            break;
-        }
-        const size_t rollback_start = slot_first + (slot_pages - unmapped_count);
-        if (arena.map_range(rollback_start, unmapped_count) != WARP_OK) {
+        if (const size_t rollback_start = slot_first + (slot_pages - unmapped_count);
+            unmapped_count > 0U && !arena.is_poisoned() &&
+            arena.map_range(rollback_start, unmapped_count) != WARP_OK) {
             fault_status = unmap_st;
         }
-        break;
+        return final_active;
     }
     return final_active;
 }
