@@ -33,7 +33,7 @@ warp_add_gpu_test(
 warp_add_gpu_test(
   NAME test_safetensors_staging
   SOURCES test_safetensors_staging.cu
-  LIBS warp_loader
+  LIBS warp_loader warp_vmm
 )
 
 warp_add_gpu_test(
@@ -95,6 +95,12 @@ warp_add_gpu_test(
   NAME test_nvfp4_kernels_gpu
   SOURCES test_nvfp4_kernels_gpu.cu
   LIBS warp_kernels_sm120a warp_kernels_dense_int4 warp_cublaslt_executor warp_vmm warp_golden warp_format
+)
+
+warp_add_gpu_test(
+  NAME test_prenorm_kernels_gpu
+  SOURCES test_prenorm_kernels_gpu.cu
+  LIBS warp_kernels_sm120a warp_kernels_dense_int4
 )
 
 warp_add_gpu_test(
@@ -188,6 +194,14 @@ warp_add_gpu_test(
   LIBS warp_model_gemma4_12b warp_golden
   DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
+
+warp_add_gpu_test(
+  NAME test_pplx_decider_runner_gpu
+  SOURCES test_pplx_decider_runner_gpu.cu
+  LIBS warp_model_pplx_decider warp_golden nlohmann_json::nlohmann_json
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_pplx_decider_runner_gpu PROPERTIES RUN_SERIAL TRUE)
 
 warp_add_gpu_test(
   NAME test_warp_eval_gpu

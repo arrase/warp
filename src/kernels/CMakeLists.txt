@@ -14,6 +14,7 @@ target_link_libraries(warp_kernels_host
 add_library(warp_kernels_dense_int4 STATIC
   rmsnorm.cu
   residual_norm_scale.cu
+  prenorm_residual.cu
   geglu.cu
   swiglu.cu
   rope.cu

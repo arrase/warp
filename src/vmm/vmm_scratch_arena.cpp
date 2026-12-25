@@ -5,7 +5,9 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -84,11 +86,15 @@ ScratchArena::ScratchArena(ScratchArena&& other) noexcept
       encoder_start_page_(std::exchange(other.encoder_start_page_, 0U)),
       encoder_pages_(std::exchange(other.encoder_pages_, 0U)),
       encoder_mapped_pages_(std::exchange(other.encoder_mapped_pages_, 0U)),
+      persistent_bytes_(std::exchange(other.persistent_bytes_, 0ULL)),
+      persistent_used_bytes_(std::exchange(other.persistent_used_bytes_, 0ULL)),
       cursor_(std::exchange(other.cursor_, 0ULL)),
       peak_used_bytes_(std::exchange(other.peak_used_bytes_, 0ULL)),
       next_mark_token_(std::exchange(other.next_mark_token_, 1ULL)),
       slab_fault_status_(std::exchange(other.slab_fault_status_, WARP_OK)),
-      active_marks_(std::move(other.active_marks_)) {}
+      active_marks_(std::move(other.active_marks_)),
+      persistent_free_(std::move(other.persistent_free_)),
+      persistent_allocs_(std::move(other.persistent_allocs_)) {}
 
 ScratchArena& ScratchArena::operator=(ScratchArena&& other) noexcept {
     if (this != &other) {
@@ -98,11 +104,15 @@ ScratchArena& ScratchArena::operator=(ScratchArena&& other) noexcept {
         encoder_start_page_ = std::exchange(other.encoder_start_page_, 0U);
         encoder_pages_ = std::exchange(other.encoder_pages_, 0U);
         encoder_mapped_pages_ = std::exchange(other.encoder_mapped_pages_, 0U);
+        persistent_bytes_ = std::exchange(other.persistent_bytes_, 0ULL);
+        persistent_used_bytes_ = std::exchange(other.persistent_used_bytes_, 0ULL);
         cursor_ = std::exchange(other.cursor_, 0ULL);
         peak_used_bytes_ = std::exchange(other.peak_used_bytes_, 0ULL);
         next_mark_token_ = std::exchange(other.next_mark_token_, 1ULL);
         slab_fault_status_ = std::exchange(other.slab_fault_status_, WARP_OK);
         active_marks_ = std::move(other.active_marks_);
+        persistent_free_ = std::move(other.persistent_free_);
+        persistent_allocs_ = std::move(other.persistent_allocs_);
     }
     return *this;
 }
@@ -121,6 +131,13 @@ VmmOutcome<ScratchArena> ScratchArena::create(PhysicalPageReservoir& reservoir,
         !detail::is_vmm_page_aligned_nonzero(config.encoder_region_bytes)) {
         return VmmOutcome<ScratchArena>::failure(WARP_ERR_INVALID_ARG,
                                                  "invalid ScratchArenaConfig dimensions");
+    }
+
+    const uint64_t persistent_bytes = config.persistent_bytes.value_or(
+        (config.slab_bytes >= kVaScratchBytes) ? kDefaultPersistentScratchBytes : 0ULL);
+    if (persistent_bytes >= config.slab_bytes || (persistent_bytes % 256ULL) != 0ULL) {
+        return VmmOutcome<ScratchArena>::failure(WARP_ERR_INVALID_ARG,
+                                                 "invalid ScratchArenaConfig persistent_bytes");
     }
 
     const uint64_t slab_pages_u64 = config.slab_bytes / kVmmPageBytes;
@@ -158,7 +175,14 @@ VmmOutcome<ScratchArena> ScratchArena::create(PhysicalPageReservoir& reservoir,
     scratch.encoder_start_page_ = static_cast<size_t>(encoder_start_u64);
     scratch.encoder_pages_ = static_cast<size_t>(encoder_pages_u64);
     scratch.encoder_mapped_pages_ = 0U;
+    scratch.persistent_bytes_ = persistent_bytes;
     scratch.active_marks_.reserve(16U);
+    if (persistent_bytes > 0ULL) {
+        scratch.persistent_free_.reserve(16U);
+        scratch.persistent_allocs_.reserve(16U);
+        scratch.persistent_free_.push_back(
+            PersistentBlock{.offset = 0ULL, .size = persistent_bytes});
+    }
     return VmmOutcome<ScratchArena>::success(std::move(scratch));
 }
 
@@ -171,11 +195,14 @@ VmmOutcome<ScratchSlice> ScratchArena::alloc(uint64_t bytes, uint64_t align) {
                                                  "invalid ScratchArena alloc size or alignment");
     }
 
-    const uint64_t rem = cursor_ & (align - 1ULL);
-    const uint64_t aligned = (rem == 0ULL) ? cursor_ : (cursor_ + (align - rem));
+    const uint64_t cur_va = transient_base_va() + cursor_;
+    const uint64_t rem = cur_va & (align - 1ULL);
+    const uint64_t pad = (rem == 0ULL) ? 0ULL : (align - rem);
 
+    uint64_t aligned = 0ULL;
     uint64_t end = 0ULL;
-    if (!checked_add_u64(aligned, bytes, end) || end > slab_bytes()) {
+    if (!checked_add_u64(cursor_, pad, aligned) || !checked_add_u64(aligned, bytes, end) ||
+        end > transient_bytes()) {
         return VmmOutcome<ScratchSlice>::failure(WARP_REFUSED_CAPACITY,
                                                  "ScratchArena slab capacity exceeded");
     }
@@ -183,7 +210,7 @@ VmmOutcome<ScratchSlice> ScratchArena::alloc(uint64_t bytes, uint64_t align) {
     cursor_ = end;
     peak_used_bytes_ = std::max(peak_used_bytes_, cursor_);
     return VmmOutcome<ScratchSlice>::success(ScratchSlice{
-        .va = slab_base_va() + aligned,
+        .va = transient_base_va() + aligned,
         .offset_bytes = aligned,
         .size_bytes = bytes,
     });
@@ -218,6 +245,96 @@ warp_status_t ScratchArena::reset(ScratchMark mark) noexcept {
 void ScratchArena::reset_all() noexcept {
     cursor_ = 0ULL;
     active_marks_.clear();
+}
+
+Result<uint64_t> ScratchArena::alloc_persistent(size_t bytes, size_t align) {
+    if (check_slab_ready() != WARP_OK) {
+        return Result<uint64_t>::failure("ScratchArena is not ready");
+    }
+    const auto bytes_u64 = static_cast<uint64_t>(bytes);
+    const auto align_u64 = static_cast<uint64_t>(align);
+    if (bytes_u64 == 0ULL || align_u64 == 0ULL || align_u64 > kVmmPageBytes ||
+        !std::has_single_bit(align_u64)) {
+        return Result<uint64_t>::failure("invalid ScratchArena alloc_persistent size or alignment");
+    }
+
+    const uint64_t base = slab_base_va();
+    for (size_t i = 0U; i < persistent_free_.size(); ++i) {
+        const PersistentBlock fb = persistent_free_[i];
+        const uint64_t block_va = base + fb.offset;
+        const uint64_t rem = block_va & (align_u64 - 1ULL);
+        const uint64_t pad = (rem == 0ULL) ? 0ULL : (align_u64 - rem);
+
+        uint64_t needed = 0ULL;
+        if (!checked_add_u64(pad, bytes_u64, needed) || needed > fb.size) {
+            continue;
+        }
+
+        // Maintain capacity >= free + allocs + 3 so free_persistent() never reallocates.
+        persistent_free_.reserve(persistent_free_.size() + persistent_allocs_.size() + 3U);
+        persistent_allocs_.reserve(persistent_allocs_.size() + 1U);
+
+        const uint64_t alloc_offset = fb.offset + pad;
+        const uint64_t suffix_size = fb.size - needed;
+        if (pad > 0ULL && suffix_size > 0ULL) {
+            persistent_free_[i] = PersistentBlock{.offset = fb.offset, .size = pad};
+            persistent_free_.insert(
+                persistent_free_.begin() + static_cast<std::ptrdiff_t>(i + 1U),
+                PersistentBlock{.offset = alloc_offset + bytes_u64, .size = suffix_size});
+        } else if (pad > 0ULL) {
+            persistent_free_[i] = PersistentBlock{.offset = fb.offset, .size = pad};
+        } else if (suffix_size > 0ULL) {
+            persistent_free_[i] =
+                PersistentBlock{.offset = alloc_offset + bytes_u64, .size = suffix_size};
+        } else {
+            persistent_free_.erase(persistent_free_.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+
+        persistent_allocs_.push_back(PersistentBlock{.offset = alloc_offset, .size = bytes_u64});
+        persistent_used_bytes_ += bytes_u64;
+        return Result<uint64_t>::success(base + alloc_offset);
+    }
+
+    return Result<uint64_t>::failure("ScratchArena persistent slice capacity exceeded");
+}
+
+void ScratchArena::free_persistent(uint64_t va) noexcept {
+    if (va == 0ULL || !valid() || va < slab_base_va()) {
+        return;
+    }
+    const uint64_t rel_offset = va - slab_base_va();
+    const auto alloc_it =
+        std::ranges::find_if(persistent_allocs_, [rel_offset](const PersistentBlock& blk) noexcept {
+            return blk.offset == rel_offset;
+        });
+    if (alloc_it == persistent_allocs_.end()) {
+        return;
+    }
+
+    const uint64_t size = alloc_it->size;
+    *alloc_it = persistent_allocs_.back();
+    persistent_allocs_.pop_back();
+    persistent_used_bytes_ -= size;
+
+    const auto pos =
+        std::ranges::lower_bound(persistent_free_, rel_offset, {}, &PersistentBlock::offset);
+    const bool merge_left = (pos != persistent_free_.begin()) &&
+                            ((std::prev(pos)->offset + std::prev(pos)->size) == rel_offset);
+    const bool merge_right =
+        (pos != persistent_free_.end()) && ((rel_offset + size) == pos->offset);
+
+    if (merge_left && merge_right) {
+        const auto left = std::prev(pos);
+        left->size += size + pos->size;
+        persistent_free_.erase(pos);
+    } else if (merge_left) {
+        std::prev(pos)->size += size;
+    } else if (merge_right) {
+        pos->offset = rel_offset;
+        pos->size += size;
+    } else {
+        persistent_free_.insert(pos, PersistentBlock{.offset = rel_offset, .size = size});
+    }
 }
 
 warp_status_t ScratchArena::map_encoder_range(size_t rel_start_page, size_t page_count) {
@@ -268,11 +385,111 @@ void ScratchArena::reset_arena() noexcept {
     encoder_start_page_ = 0U;
     encoder_pages_ = 0U;
     encoder_mapped_pages_ = 0U;
+    persistent_bytes_ = 0ULL;
+    persistent_used_bytes_ = 0ULL;
     cursor_ = 0ULL;
     peak_used_bytes_ = 0ULL;
     next_mark_token_ = 1ULL;
     slab_fault_status_ = WARP_OK;
     active_marks_.clear();
+    persistent_free_.clear();
+    persistent_allocs_.clear();
+}
+
+// ---- ScopedPersistentScratch ----
+
+ScopedPersistentScratch::ScopedPersistentScratch(ScratchArena* arena, uint64_t va,
+                                                 size_t size_bytes) noexcept
+    : arena_(arena), va_(va), size_bytes_(size_bytes) {}
+
+ScopedPersistentScratch::~ScopedPersistentScratch() noexcept {
+    reset();
+}
+
+ScopedPersistentScratch::ScopedPersistentScratch(ScopedPersistentScratch&& other) noexcept
+    : arena_(std::exchange(other.arena_, nullptr)), va_(std::exchange(other.va_, 0ULL)),
+      size_bytes_(std::exchange(other.size_bytes_, 0U)) {}
+
+ScopedPersistentScratch&
+ScopedPersistentScratch::operator=(ScopedPersistentScratch&& other) noexcept {
+    if (this != &other) {
+        reset();
+        arena_ = std::exchange(other.arena_, nullptr);
+        va_ = std::exchange(other.va_, 0ULL);
+        size_bytes_ = std::exchange(other.size_bytes_, 0U);
+    }
+    return *this;
+}
+
+Result<ScopedPersistentScratch> ScopedPersistentScratch::allocate(ScratchArena& arena, size_t bytes,
+                                                                  size_t align) {
+    auto va_res = arena.alloc_persistent(bytes, align);
+    if (!va_res.ok()) {
+        return Result<ScopedPersistentScratch>::failure(std::move(va_res.error));
+    }
+    return Result<ScopedPersistentScratch>::success(
+        ScopedPersistentScratch(&arena, *va_res.value, bytes));
+}
+
+void ScopedPersistentScratch::reset() noexcept {
+    if (arena_ != nullptr && va_ != 0ULL) {
+        arena_->free_persistent(va_);
+    }
+    arena_ = nullptr;
+    va_ = 0ULL;
+    size_bytes_ = 0U;
+}
+
+// ---- ScopedEncoderBorrow ----
+
+ScopedEncoderBorrow::ScopedEncoderBorrow(ScratchArena* arena, size_t rel_start_page,
+                                         size_t page_count) noexcept
+    : arena_(arena), rel_start_page_(rel_start_page), page_count_(page_count) {}
+
+ScopedEncoderBorrow::~ScopedEncoderBorrow() noexcept {
+    reset();
+}
+
+ScopedEncoderBorrow::ScopedEncoderBorrow(ScopedEncoderBorrow&& other) noexcept
+    : arena_(std::exchange(other.arena_, nullptr)),
+      rel_start_page_(std::exchange(other.rel_start_page_, 0U)),
+      page_count_(std::exchange(other.page_count_, 0U)) {}
+
+ScopedEncoderBorrow& ScopedEncoderBorrow::operator=(ScopedEncoderBorrow&& other) noexcept {
+    if (this != &other) {
+        reset();
+        arena_ = std::exchange(other.arena_, nullptr);
+        rel_start_page_ = std::exchange(other.rel_start_page_, 0U);
+        page_count_ = std::exchange(other.page_count_, 0U);
+    }
+    return *this;
+}
+
+VmmOutcome<ScopedEncoderBorrow>
+ScopedEncoderBorrow::acquire(ScratchArena& arena, size_t rel_start_page, size_t page_count) {
+    const warp_status_t st = arena.map_encoder_range(rel_start_page, page_count);
+    if (st != WARP_OK) {
+        return VmmOutcome<ScopedEncoderBorrow>::failure(
+            st, "ScopedEncoderBorrow failed to map encoder range");
+    }
+    return VmmOutcome<ScopedEncoderBorrow>::success(
+        ScopedEncoderBorrow(&arena, rel_start_page, page_count));
+}
+
+void ScopedEncoderBorrow::reset() noexcept {
+    if (arena_ != nullptr && page_count_ > 0U) {
+        (void)arena_->unmap_encoder_range(rel_start_page_, page_count_);
+    }
+    arena_ = nullptr;
+    rel_start_page_ = 0U;
+    page_count_ = 0U;
+}
+
+VmmDevicePtr ScopedEncoderBorrow::base_va() const noexcept {
+    if (!valid()) {
+        return 0ULL;
+    }
+    return arena_->encoder_base_va() + (static_cast<uint64_t>(rel_start_page_) * kVmmPageBytes);
 }
 
 } // namespace warp

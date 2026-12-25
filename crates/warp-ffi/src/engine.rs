@@ -101,6 +101,7 @@ pub struct WarpRequest<'a> {
     pub request_id: u64,
     pub model_id: &'a str,
     pub prompt_tokens: &'a [i32],
+    pub prompt_token_count: u32,
     pub logit_biases: &'a [sys::warp_logit_bias_t],
     pub seed: u64,
     pub max_new_tokens: u32,
@@ -127,10 +128,38 @@ impl<'a> WarpRequest<'a> {
             request_id,
             model_id,
             prompt_tokens,
+            prompt_token_count: u32::try_from(prompt_tokens.len()).unwrap_or(0),
             logit_biases: &[],
             seed: 0,
             max_new_tokens: 0,
             priority: sys::WARP_PRIORITY_P2,
+            flags: sys::WARP_REQ_FLAG_NONE,
+            top_logprobs: 0,
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            reasoning_effort: sys::WARP_REASONING_EFFORT_NONE,
+            reasoning_budget_tokens: 0,
+            answer_room: 0,
+            soft_stop_tokens: 0,
+            thinking_loop_tokens: 0,
+            score_chunk_size: 0,
+            score_lm_head_micro_batch: 0,
+        }
+    }
+
+    pub fn classify(request_id: u64, model_id: &'a str, total_tokens: u32) -> Self {
+        Self {
+            task_kind: sys::WARP_TASK_CLASSIFY,
+            request_id,
+            model_id,
+            prompt_tokens: &[],
+            prompt_token_count: total_tokens,
+            logit_biases: &[],
+            seed: 0,
+            max_new_tokens: 0,
+            priority: sys::WARP_PRIORITY_P0_SYSTEM1,
             flags: sys::WARP_REQ_FLAG_NONE,
             top_logprobs: 0,
             temperature: 0.0,
@@ -355,30 +384,39 @@ impl WarpEngine {
             }
         };
 
-        let (prompt_ptr, prompt_count) = match &staging_lease {
-            Some(lease) if req.prompt_tokens.is_empty() && lease.staged_token_count > 0 => (
-                lease.data.as_ptr().cast::<i32>() as *const i32,
-                lease.staged_token_count,
-            ),
-            _ => {
-                let Ok(count) = u32::try_from(req.prompt_tokens.len()) else {
-                    return Err(SubmitError {
-                        error: WarpError::with_detail(
-                            sys::WARP_ERR_INVALID_ARG,
-                            "prompt_tokens length exceeds u32::MAX",
-                        ),
-                        staging_lease,
-                        grammar_matcher,
-                    });
-                };
-                (
-                    if req.prompt_tokens.is_empty() {
-                        ptr::null()
-                    } else {
-                        req.prompt_tokens.as_ptr()
-                    },
-                    count,
-                )
+        let (prompt_ptr, prompt_count) = if req.task_kind == sys::WARP_TASK_CLASSIFY {
+            let count = if req.prompt_token_count > 0 {
+                req.prompt_token_count
+            } else {
+                staging_lease.as_ref().map_or(0, |l| l.staged_token_count)
+            };
+            (ptr::null(), count)
+        } else {
+            match &staging_lease {
+                Some(lease) if req.prompt_tokens.is_empty() && lease.staged_token_count > 0 => (
+                    lease.data.as_ptr().cast::<i32>() as *const i32,
+                    lease.staged_token_count,
+                ),
+                _ => {
+                    let Ok(count) = u32::try_from(req.prompt_tokens.len()) else {
+                        return Err(SubmitError {
+                            error: WarpError::with_detail(
+                                sys::WARP_ERR_INVALID_ARG,
+                                "prompt_tokens length exceeds u32::MAX",
+                            ),
+                            staging_lease,
+                            grammar_matcher,
+                        });
+                    };
+                    (
+                        if req.prompt_tokens.is_empty() {
+                            ptr::null()
+                        } else {
+                            req.prompt_tokens.as_ptr()
+                        },
+                        count,
+                    )
+                }
             }
         };
 
@@ -609,6 +647,212 @@ impl StagingLease {
         Ok(base_ptr.cast::<i32>() as *const i32)
     }
 
+    pub fn classify_payload_size(
+        mode: sys::warp_classify_mode_t,
+        token_count: usize,
+        seq_offsets_len: usize,
+        seg_lengths_len: usize,
+        marker_count: usize,
+    ) -> Option<usize> {
+        let header_bytes = size_of::<sys::warp_classify_payload_header_t>();
+        let tokens_bytes = token_count.checked_mul(size_of::<i32>())?;
+        let seq_offsets_bytes = seq_offsets_len.checked_mul(size_of::<i32>())?;
+        let seg_lengths_bytes = match mode {
+            sys::WARP_CLASSIFY_MODE_SEPARATE => 0,
+            sys::WARP_CLASSIFY_MODE_ISOLATED => seg_lengths_len.checked_mul(size_of::<i32>())?,
+        };
+        let markers_bytes = marker_count.checked_mul(size_of::<i32>())?;
+        header_bytes
+            .checked_add(tokens_bytes)?
+            .checked_add(seq_offsets_bytes)?
+            .checked_add(seg_lengths_bytes)?
+            .checked_add(markers_bytes)
+    }
+
+    /// Writes a 48-byte `warp_classify_payload_header_t` followed by 4-byte-aligned arrays
+    /// (`tokens`, `seq_offsets`, optional `seg_lengths`, `markers`) into this pinned staging lease.
+    pub fn write_classify_payload(
+        &mut self,
+        mode: sys::warp_classify_mode_t,
+        tokens: &[i32],
+        seq_offsets: &[i32],
+        seg_lengths: &[i32],
+        markers: &[i32],
+    ) -> Result<usize, WarpError> {
+        if tokens.is_empty() || markers.is_empty() || seq_offsets.len() < 2 {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "classify payload requires non-empty tokens, markers, and seq_offsets (len >= 2)",
+            ));
+        }
+        let num_segments = match mode {
+            sys::WARP_CLASSIFY_MODE_SEPARATE => {
+                if !seg_lengths.is_empty() {
+                    return Err(WarpError::with_detail(
+                        sys::WARP_ERR_INVALID_ARG,
+                        "SEPARATE classify payload must have empty seg_lengths",
+                    ));
+                }
+                0u32
+            }
+            sys::WARP_CLASSIFY_MODE_ISOLATED => {
+                if seg_lengths.is_empty() {
+                    return Err(WarpError::with_detail(
+                        sys::WARP_ERR_INVALID_ARG,
+                        "ISOLATED classify payload requires non-empty seg_lengths",
+                    ));
+                }
+                u32::try_from(seg_lengths.len()).map_err(|_| {
+                    WarpError::with_detail(
+                        sys::WARP_ERR_INVALID_ARG,
+                        "seg_lengths length exceeds u32::MAX",
+                    )
+                })?
+            }
+        };
+
+        let total_tokens = u32::try_from(tokens.len()).map_err(|_| {
+            WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "tokens length exceeds u32::MAX")
+        })?;
+        let num_questions = u32::try_from(markers.len()).map_err(|_| {
+            WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "markers length exceeds u32::MAX")
+        })?;
+        let num_seqs_or_units = u32::try_from(seq_offsets.len() - 1).map_err(|_| {
+            WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "seq_offsets count exceeds u32::MAX",
+            )
+        })?;
+
+        let header_bytes = size_of::<sys::warp_classify_payload_header_t>();
+        let tokens_bytes = tokens
+            .len()
+            .checked_mul(size_of::<i32>())
+            .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+        let seq_offsets_bytes = seq_offsets
+            .len()
+            .checked_mul(size_of::<i32>())
+            .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+        let seg_lengths_bytes = seg_lengths
+            .len()
+            .checked_mul(size_of::<i32>())
+            .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+        let markers_bytes = markers
+            .len()
+            .checked_mul(size_of::<i32>())
+            .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+
+        let tokens_off = header_bytes;
+        let seq_offsets_off = tokens_off
+            .checked_add(tokens_bytes)
+            .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+        let (seg_lengths_off, markers_off) = match mode {
+            sys::WARP_CLASSIFY_MODE_SEPARATE => (
+                0usize,
+                seq_offsets_off
+                    .checked_add(seq_offsets_bytes)
+                    .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?,
+            ),
+            sys::WARP_CLASSIFY_MODE_ISOLATED => {
+                let seg_off = seq_offsets_off
+                    .checked_add(seq_offsets_bytes)
+                    .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+                let mark_off = seg_off
+                    .checked_add(seg_lengths_bytes)
+                    .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+                (seg_off, mark_off)
+            }
+        };
+        let total_bytes = markers_off
+            .checked_add(markers_bytes)
+            .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+
+        let tokens_byte_offset = u32::try_from(tokens_off).map_err(|_| {
+            WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "tokens_byte_offset exceeds u32::MAX",
+            )
+        })?;
+        let seq_offsets_byte_offset = u32::try_from(seq_offsets_off).map_err(|_| {
+            WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "seq_offsets_byte_offset exceeds u32::MAX",
+            )
+        })?;
+        let seg_lengths_byte_offset = u32::try_from(seg_lengths_off).map_err(|_| {
+            WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "seg_lengths_byte_offset exceeds u32::MAX",
+            )
+        })?;
+        let markers_byte_offset = u32::try_from(markers_off).map_err(|_| {
+            WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "markers_byte_offset exceeds u32::MAX",
+            )
+        })?;
+
+        if (total_bytes as u64) > self.capacity_bytes {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "classify payload exceeds staging lease capacity",
+            ));
+        }
+        let base_ptr = self.data.as_ptr();
+        if !(base_ptr as usize).is_multiple_of(align_of::<sys::warp_classify_payload_header_t>()) {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INTERNAL,
+                "staging lease base pointer is not 4-byte aligned",
+            ));
+        }
+
+        let header = sys::warp_classify_payload_header_t {
+            struct_size: header_bytes as u32,
+            magic: sys::WARP_CLASSIFY_PAYLOAD_MAGIC,
+            mode: mode as u32,
+            total_tokens,
+            num_questions,
+            num_seqs_or_units,
+            num_segments,
+            tokens_byte_offset,
+            seq_offsets_byte_offset,
+            seg_lengths_byte_offset,
+            markers_byte_offset,
+            reserved: 0,
+        };
+
+        // SAFETY: `total_bytes <= capacity_bytes`, `base_ptr` is 4-byte aligned, every offset is a
+        // multiple of 4, and source slices do not alias this exclusively owned staging lease.
+        unsafe {
+            ptr::copy_nonoverlapping(ptr::from_ref(&header).cast::<u8>(), base_ptr, header_bytes);
+            ptr::copy_nonoverlapping(
+                tokens.as_ptr().cast::<u8>(),
+                base_ptr.add(tokens_off),
+                tokens_bytes,
+            );
+            ptr::copy_nonoverlapping(
+                seq_offsets.as_ptr().cast::<u8>(),
+                base_ptr.add(seq_offsets_off),
+                seq_offsets_bytes,
+            );
+            if mode == sys::WARP_CLASSIFY_MODE_ISOLATED {
+                ptr::copy_nonoverlapping(
+                    seg_lengths.as_ptr().cast::<u8>(),
+                    base_ptr.add(seg_lengths_off),
+                    seg_lengths_bytes,
+                );
+            }
+            ptr::copy_nonoverlapping(
+                markers.as_ptr().cast::<u8>(),
+                base_ptr.add(markers_off),
+                markers_bytes,
+            );
+        }
+
+        self.staged_token_count = total_tokens;
+        Ok(total_bytes)
+    }
+
     pub(crate) fn disarm(&mut self) {
         self.handle = None;
     }
@@ -690,6 +934,36 @@ impl OutputSlabGuard {
         let len = count.min(max_count);
         // SAFETY: `self.data` is aligned and holds at least `len` `warp_top_logprob_t` entries.
         unsafe { std::slice::from_raw_parts(self.data.cast::<sys::warp_top_logprob_t>(), len) }
+    }
+
+    pub fn as_classify_logits(&self) -> Result<&[f32], WarpError> {
+        if self.kind != sys::WARP_SLAB_CLASSIFY as u8 {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "output slab kind is not WARP_SLAB_CLASSIFY",
+            ));
+        }
+        if self.data.is_null() {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INTERNAL,
+                "classify output slab pointer is null",
+            ));
+        }
+        if !(self.data as usize).is_multiple_of(align_of::<f32>()) {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INTERNAL,
+                "classify output slab pointer is not 4-byte aligned",
+            ));
+        }
+        if !(self.bytes as usize).is_multiple_of(size_of::<f32>()) {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_FORMAT,
+                "classify output slab byte length is not a multiple of 4",
+            ));
+        }
+        let len = (self.bytes as usize) / size_of::<f32>();
+        // SAFETY: `self.data` is non-null, 4-byte aligned, and holds `len` initialized `f32` values.
+        Ok(unsafe { std::slice::from_raw_parts(self.data.cast::<f32>(), len) })
     }
 }
 
@@ -809,5 +1083,213 @@ mod tests {
         engine.pin_callback_owner(Arc::clone(&owner));
         assert_eq!(Arc::strong_count(&owner), 2);
         assert_eq!(engine.callback_owners.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn write_classify_payload_separate_and_isolated_layout() {
+        let engine = WarpEngine::new_dangling_for_test(0x5000);
+        let mut backing = vec![0xA5u32; 64];
+        let mut lease = StagingLease {
+            engine: Arc::clone(&engine),
+            handle: NonZeroU64::new(7),
+            data: NonNull::new(backing.as_mut_ptr().cast::<u8>()).unwrap(),
+            capacity_bytes: (backing.len() * size_of::<u32>()) as u64,
+            staged_token_count: 0,
+        };
+
+        let tokens = [10, 20, 30, 40, 50];
+        let cu_seqlens = [0, 3, 5];
+        let markers = [2, 4];
+        let written = lease
+            .write_classify_payload(
+                sys::WARP_CLASSIFY_MODE_SEPARATE,
+                &tokens,
+                &cu_seqlens,
+                &[],
+                &markers,
+            )
+            .expect("SEPARATE payload write succeeds");
+        assert_eq!(
+            written,
+            StagingLease::classify_payload_size(
+                sys::WARP_CLASSIFY_MODE_SEPARATE,
+                tokens.len(),
+                cu_seqlens.len(),
+                0,
+                markers.len(),
+            )
+            .unwrap()
+        );
+        assert_eq!(written, 48 + (5 + 3 + 2) * 4);
+        assert_eq!(lease.staged_token_count(), 5);
+
+        let hdr = unsafe {
+            ptr::read(
+                backing
+                    .as_ptr()
+                    .cast::<sys::warp_classify_payload_header_t>(),
+            )
+        };
+        assert_eq!(hdr.struct_size, 48);
+        assert_eq!(hdr.magic, sys::WARP_CLASSIFY_PAYLOAD_MAGIC);
+        assert_eq!(hdr.mode, sys::WARP_CLASSIFY_MODE_SEPARATE as u32);
+        assert_eq!(hdr.total_tokens, 5);
+        assert_eq!(hdr.num_questions, 2);
+        assert_eq!(hdr.num_seqs_or_units, 2);
+        assert_eq!(hdr.num_segments, 0);
+        assert_eq!(hdr.tokens_byte_offset, 48);
+        assert_eq!(hdr.seq_offsets_byte_offset, 68);
+        assert_eq!(hdr.seg_lengths_byte_offset, 0);
+        assert_eq!(hdr.markers_byte_offset, 80);
+        assert_eq!(hdr.reserved, 0);
+
+        let raw_bytes =
+            unsafe { std::slice::from_raw_parts(backing.as_ptr().cast::<u8>(), written) };
+        let read_i32s = |off: u32, len: usize| -> Vec<i32> {
+            (0..len)
+                .map(|i| {
+                    let s = off as usize + i * 4;
+                    i32::from_ne_bytes(raw_bytes[s..s + 4].try_into().unwrap())
+                })
+                .collect()
+        };
+        assert_eq!(read_i32s(hdr.tokens_byte_offset, 5), tokens);
+        assert_eq!(read_i32s(hdr.seq_offsets_byte_offset, 3), cu_seqlens);
+        assert_eq!(read_i32s(hdr.markers_byte_offset, 2), markers);
+
+        // ISOLATED mode with seg_lengths.
+        let unit_seg_offsets = [0, 3];
+        let seg_lengths = [2, 1, 2];
+        let written_iso = lease
+            .write_classify_payload(
+                sys::WARP_CLASSIFY_MODE_ISOLATED,
+                &tokens,
+                &unit_seg_offsets,
+                &seg_lengths,
+                &markers,
+            )
+            .expect("ISOLATED payload write succeeds");
+        assert_eq!(written_iso, 48 + (5 + 2 + 3 + 2) * 4);
+        let hdr_iso = unsafe {
+            ptr::read(
+                backing
+                    .as_ptr()
+                    .cast::<sys::warp_classify_payload_header_t>(),
+            )
+        };
+        assert_eq!(hdr_iso.mode, sys::WARP_CLASSIFY_MODE_ISOLATED as u32);
+        assert_eq!(hdr_iso.num_seqs_or_units, 1);
+        assert_eq!(hdr_iso.num_segments, 3);
+        assert_eq!(hdr_iso.seg_lengths_byte_offset, 76);
+        assert_eq!(hdr_iso.markers_byte_offset, 88);
+
+        // Negative checks: bad seg_lengths & capacity overflow.
+        assert!(
+            lease
+                .write_classify_payload(
+                    sys::WARP_CLASSIFY_MODE_SEPARATE,
+                    &tokens,
+                    &cu_seqlens,
+                    &[1],
+                    &markers,
+                )
+                .unwrap_err()
+                .is_invalid_arg()
+        );
+        assert!(
+            lease
+                .write_classify_payload(
+                    sys::WARP_CLASSIFY_MODE_ISOLATED,
+                    &tokens,
+                    &unit_seg_offsets,
+                    &[],
+                    &markers,
+                )
+                .unwrap_err()
+                .is_invalid_arg()
+        );
+        let huge = vec![1i32; 128];
+        assert!(
+            lease
+                .write_classify_payload(
+                    sys::WARP_CLASSIFY_MODE_SEPARATE,
+                    &huge,
+                    &[0, 128],
+                    &[],
+                    &[127],
+                )
+                .unwrap_err()
+                .is_invalid_arg()
+        );
+
+        lease.disarm();
+    }
+
+    #[test]
+    fn output_slab_as_classify_logits_validates_contract() {
+        let engine = WarpEngine::new_dangling_for_test(0x6000);
+        let logits = [1.25f32, -0.5, 3.0];
+
+        let mut ok_guard = OutputSlabGuard {
+            engine: Arc::clone(&engine),
+            handle: NonZeroU64::new(1),
+            data: logits.as_ptr().cast::<c_void>(),
+            bytes: (logits.len() * size_of::<f32>()) as u32,
+            kind: sys::WARP_SLAB_CLASSIFY as u8,
+        };
+        assert_eq!(ok_guard.as_classify_logits().unwrap(), &logits);
+        ok_guard.handle = None;
+
+        let mut bad_kind = OutputSlabGuard {
+            engine: Arc::clone(&engine),
+            handle: NonZeroU64::new(2),
+            data: logits.as_ptr().cast::<c_void>(),
+            bytes: 12,
+            kind: sys::WARP_SLAB_TOP_LOGPROBS as u8,
+        };
+        assert_eq!(
+            bad_kind.as_classify_logits().unwrap_err().status(),
+            sys::WARP_ERR_INVALID_ARG
+        );
+        bad_kind.handle = None;
+
+        let mut null_ptr = OutputSlabGuard {
+            engine: Arc::clone(&engine),
+            handle: NonZeroU64::new(3),
+            data: ptr::null(),
+            bytes: 12,
+            kind: sys::WARP_SLAB_CLASSIFY as u8,
+        };
+        assert_eq!(
+            null_ptr.as_classify_logits().unwrap_err().status(),
+            sys::WARP_ERR_INTERNAL
+        );
+        null_ptr.handle = None;
+
+        let mut unaligned = OutputSlabGuard {
+            engine: Arc::clone(&engine),
+            handle: NonZeroU64::new(4),
+            data: unsafe { logits.as_ptr().cast::<u8>().add(1).cast::<c_void>() },
+            bytes: 8,
+            kind: sys::WARP_SLAB_CLASSIFY as u8,
+        };
+        assert_eq!(
+            unaligned.as_classify_logits().unwrap_err().status(),
+            sys::WARP_ERR_INTERNAL
+        );
+        unaligned.handle = None;
+
+        let mut bad_len = OutputSlabGuard {
+            engine: Arc::clone(&engine),
+            handle: NonZeroU64::new(5),
+            data: logits.as_ptr().cast::<c_void>(),
+            bytes: 10,
+            kind: sys::WARP_SLAB_CLASSIFY as u8,
+        };
+        assert_eq!(
+            bad_len.as_classify_logits().unwrap_err().status(),
+            sys::WARP_ERR_FORMAT
+        );
+        bad_len.handle = None;
     }
 }

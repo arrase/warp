@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 #include <llguidance.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <memory>
@@ -53,6 +55,18 @@ inline constexpr int32_t kSafeTokenPoolStart = 1000;
 inline constexpr size_t kSafeTokenPoolSize = 4096U;
 inline constexpr int kEventPollTimeoutMs = 120000;
 inline constexpr uint32_t kDrainBatchCap = 64U;
+inline constexpr uint32_t kPplxL2MaxContextTokens = 32768U;
+inline constexpr uint32_t kPplxReadoutClasses = 255U;
+inline constexpr int32_t kPplxSeparatorTokenId = 248061;
+inline constexpr int32_t kPplxMarkerTokenId = 248062;
+inline constexpr int kPplxMinShortWarmup = 3;
+inline constexpr int kPplxMinShortIters = 15;
+inline constexpr int kPplxMultiQuestions = 8;
+inline constexpr int kPplxMultiCtxTokens = 512;
+inline constexpr int kPplxMultiQuestionTokens = 64;
+inline constexpr int kPplxCoexistGenPromptLen = 128;
+inline constexpr int kPplxCoexistGenTokens = 64;
+inline constexpr uint32_t kPplxCoexistMaxContext = 4096U;
 
 struct DecodeWorkload {
     std::string_view key;
@@ -1176,6 +1190,789 @@ void run_llg_decode_case(L2BenchRuntime& rt, const LlgWorkload& workload,
                                      pinned_mib));
 }
 
+struct StagingLeaseGuard {
+    warp_engine_t* engine = nullptr;
+    uint64_t handle = 0ULL;
+
+    StagingLeaseGuard(warp_engine_t* eng, uint64_t lease_handle) noexcept
+        : engine(eng), handle(lease_handle) {}
+    ~StagingLeaseGuard() noexcept {
+        if (engine != nullptr && handle != 0ULL) {
+            (void)warp_staging_release(engine, handle);
+        }
+    }
+
+    void dismiss() noexcept { handle = 0ULL; }
+
+    StagingLeaseGuard(const StagingLeaseGuard&) = delete;
+    StagingLeaseGuard& operator=(const StagingLeaseGuard&) = delete;
+    StagingLeaseGuard(StagingLeaseGuard&&) = delete;
+    StagingLeaseGuard& operator=(StagingLeaseGuard&&) = delete;
+};
+
+struct ScopedModelUnload {
+    warp_engine_t* engine = nullptr;
+    std::string model_id;
+
+    ScopedModelUnload(warp_engine_t* eng, std::string id) noexcept
+        : engine(eng), model_id(std::move(id)) {}
+    ~ScopedModelUnload() noexcept {
+        if (engine != nullptr && !model_id.empty()) {
+            (void)warp_model_set_residency(engine, model_id.c_str(), WARP_RESIDENCY_UNLOADED);
+        }
+    }
+
+    ScopedModelUnload(const ScopedModelUnload&) = delete;
+    ScopedModelUnload& operator=(const ScopedModelUnload&) = delete;
+    ScopedModelUnload(ScopedModelUnload&&) = delete;
+    ScopedModelUnload& operator=(ScopedModelUnload&&) = delete;
+};
+
+struct ClassifyPayloadSpec {
+    warp_classify_mode_t mode = WARP_CLASSIFY_MODE_SEPARATE;
+    std::vector<int32_t> tokens;
+    std::vector<int32_t> seq_offsets;
+    std::vector<int32_t> seg_lengths;
+    std::vector<int32_t> markers;
+};
+
+struct PplxL2Runtime {
+    const GpuBenchContext& ctx;
+    warp_engine_t* engine = nullptr;
+    int event_fd = -1;
+    warp_model_info_t model_info{};
+    std::vector<int32_t> token_pool;
+    double gddr7_bw_gbs = 0.0;
+    int warmup = kDefaultL2Warmup;
+    int iters = kDefaultL2Iters;
+    uint64_t next_request_id = 1ULL;
+};
+
+[[nodiscard]] int64_t current_ru_majflt() noexcept {
+    rusage ru{};
+    if (::getrusage(RUSAGE_SELF, &ru) != 0) {
+        return 0;
+    }
+    return static_cast<int64_t>(ru.ru_majflt);
+}
+
+[[nodiscard]] warp_model_info_t query_model_info_by_id(warp_engine_t* engine,
+                                                       std::string_view target_id) {
+    std::array<warp_model_info_t, 8U> infos{};
+    for (warp_model_info_t& info : infos) {
+        info.struct_size = sizeof(warp_model_info_t);
+    }
+    uint32_t count = 0U;
+    check_status(
+        warp_models_query(engine, infos.data(), static_cast<uint32_t>(infos.size()), &count),
+        "warp_models_query");
+    for (uint32_t i = 0U; i < count; ++i) {
+        if (std::string_view(infos[i].model_id) == target_id) {
+            return infos[i];
+        }
+    }
+    throw BenchError(std::format("warp_models_query did not find model '{}'", target_id));
+}
+
+[[nodiscard]] ClassifyPayloadSpec
+build_single_separate_payload(const std::vector<int32_t>& token_pool, uint32_t vocab_size,
+                              int total_tokens, uint64_t seed) {
+    ClassifyPayloadSpec spec{};
+    spec.mode = WARP_CLASSIFY_MODE_SEPARATE;
+    spec.tokens = make_suffix_tokens(token_pool, total_tokens, seed);
+    const auto vocab_i32 = static_cast<int32_t>(vocab_size);
+    if (total_tokens >= 4 && kPplxSeparatorTokenId < vocab_i32) {
+        spec.tokens[static_cast<size_t>(total_tokens / 2)] = kPplxSeparatorTokenId;
+    }
+    if (kPplxMarkerTokenId < vocab_i32) {
+        spec.tokens.back() = kPplxMarkerTokenId;
+    }
+    spec.seq_offsets = {0, total_tokens};
+    spec.markers = {total_tokens - 1};
+    return spec;
+}
+
+[[nodiscard]] ClassifyPayloadSpec
+build_multi_separate_payload(const std::vector<int32_t>& token_pool, uint32_t vocab_size,
+                             int num_questions, int ctx_tokens, int q_tokens, uint64_t seed) {
+    const auto vocab_i32 = static_cast<int32_t>(vocab_size);
+    std::vector<int32_t> ctx = make_suffix_tokens(token_pool, ctx_tokens, seed);
+    if (kPplxSeparatorTokenId < vocab_i32) {
+        ctx.back() = kPplxSeparatorTokenId;
+    }
+
+    ClassifyPayloadSpec spec{};
+    spec.mode = WARP_CLASSIFY_MODE_SEPARATE;
+    const int seq_len = ctx_tokens + q_tokens;
+    spec.tokens.reserve(static_cast<size_t>(num_questions) * static_cast<size_t>(seq_len));
+    spec.seq_offsets.reserve(static_cast<size_t>(num_questions) + 1U);
+    spec.markers.reserve(static_cast<size_t>(num_questions));
+    spec.seq_offsets.push_back(0);
+
+    for (int q = 0; q < num_questions; ++q) {
+        std::vector<int32_t> q_chunk =
+            make_suffix_tokens(token_pool, q_tokens, seed + 100ULL + static_cast<uint64_t>(q));
+        if (kPplxMarkerTokenId < vocab_i32) {
+            q_chunk.back() = kPplxMarkerTokenId;
+        }
+        spec.tokens.insert(spec.tokens.end(), ctx.begin(), ctx.end());
+        spec.tokens.insert(spec.tokens.end(), q_chunk.begin(), q_chunk.end());
+        const auto end_off = static_cast<int32_t>(spec.tokens.size());
+        spec.seq_offsets.push_back(end_off);
+        spec.markers.push_back(end_off - 1);
+    }
+    return spec;
+}
+
+[[nodiscard]] ClassifyPayloadSpec
+build_multi_isolated_payload(const std::vector<int32_t>& token_pool, uint32_t vocab_size,
+                             int num_questions, int ctx_tokens, int q_tokens, uint64_t seed) {
+    const auto vocab_i32 = static_cast<int32_t>(vocab_size);
+    std::vector<int32_t> ctx = make_suffix_tokens(token_pool, ctx_tokens, seed);
+    if (kPplxSeparatorTokenId < vocab_i32) {
+        ctx.back() = kPplxSeparatorTokenId;
+    }
+
+    ClassifyPayloadSpec spec{};
+    spec.mode = WARP_CLASSIFY_MODE_ISOLATED;
+    spec.tokens.reserve(static_cast<size_t>(ctx_tokens) +
+                        (static_cast<size_t>(num_questions) * static_cast<size_t>(q_tokens)));
+    spec.tokens.insert(spec.tokens.end(), ctx.begin(), ctx.end());
+    spec.seq_offsets = {0, num_questions + 1};
+    spec.seg_lengths.reserve(static_cast<size_t>(num_questions) + 1U);
+    spec.seg_lengths.push_back(ctx_tokens);
+    spec.markers.reserve(static_cast<size_t>(num_questions));
+
+    for (int q = 0; q < num_questions; ++q) {
+        std::vector<int32_t> q_chunk =
+            make_suffix_tokens(token_pool, q_tokens, seed + 100ULL + static_cast<uint64_t>(q));
+        if (kPplxMarkerTokenId < vocab_i32) {
+            q_chunk.back() = kPplxMarkerTokenId;
+        }
+        spec.tokens.insert(spec.tokens.end(), q_chunk.begin(), q_chunk.end());
+        spec.seg_lengths.push_back(q_tokens);
+        spec.markers.push_back(static_cast<int32_t>(spec.tokens.size()) - 1);
+    }
+    return spec;
+}
+
+void submit_classify_payload(warp_engine_t* engine, const char* model_id, uint64_t req_id,
+                             const ClassifyPayloadSpec& spec) {
+    const uint32_t tok_off = static_cast<uint32_t>(sizeof(warp_classify_payload_header_t));
+    const uint32_t tok_bytes = static_cast<uint32_t>(spec.tokens.size() * sizeof(int32_t));
+    const uint32_t seq_off = tok_off + tok_bytes;
+    const uint32_t seq_bytes = static_cast<uint32_t>(spec.seq_offsets.size() * sizeof(int32_t));
+    const uint32_t seg_bytes = static_cast<uint32_t>(spec.seg_lengths.size() * sizeof(int32_t));
+    const uint32_t seg_off = (seg_bytes > 0U) ? (seq_off + seq_bytes) : 0U;
+    const uint32_t mrk_off = seq_off + seq_bytes + seg_bytes;
+    const uint32_t mrk_bytes = static_cast<uint32_t>(spec.markers.size() * sizeof(int32_t));
+    const uint64_t total_bytes = static_cast<uint64_t>(mrk_off) + static_cast<uint64_t>(mrk_bytes);
+
+    warp_staging_lease_t lease{};
+    lease.struct_size = sizeof(warp_staging_lease_t);
+    check_status(warp_staging_acquire(engine, total_bytes, &lease), "warp_staging_acquire");
+    StagingLeaseGuard lease_guard(engine, lease.handle);
+
+    warp_classify_payload_header_t hdr{};
+    hdr.struct_size = sizeof(warp_classify_payload_header_t);
+    hdr.magic = WARP_CLASSIFY_PAYLOAD_MAGIC;
+    hdr.mode = static_cast<uint32_t>(spec.mode);
+    hdr.total_tokens = static_cast<uint32_t>(spec.tokens.size());
+    hdr.num_questions = static_cast<uint32_t>(spec.markers.size());
+    hdr.num_seqs_or_units = static_cast<uint32_t>(spec.seq_offsets.size() - 1U);
+    hdr.num_segments = static_cast<uint32_t>(spec.seg_lengths.size());
+    hdr.tokens_byte_offset = tok_off;
+    hdr.seq_offsets_byte_offset = seq_off;
+    hdr.seg_lengths_byte_offset = seg_off;
+    hdr.markers_byte_offset = mrk_off;
+    hdr.reserved = 0U;
+
+    auto* base = static_cast<std::byte*>(lease.data);
+    std::memcpy(base, &hdr, sizeof(hdr));
+    std::memcpy(base + tok_off, spec.tokens.data(), tok_bytes);
+    std::memcpy(base + seq_off, spec.seq_offsets.data(), seq_bytes);
+    if (seg_bytes > 0U) {
+        std::memcpy(base + seg_off, spec.seg_lengths.data(), seg_bytes);
+    }
+    std::memcpy(base + mrk_off, spec.markers.data(), mrk_bytes);
+
+    warp_request_t req{};
+    req.struct_size = sizeof(warp_request_t);
+    req.task_kind = static_cast<uint32_t>(WARP_TASK_CLASSIFY);
+    req.request_id = req_id;
+    req.model_id = model_id;
+    req.prompt_tokens = nullptr;
+    req.prompt_token_count = hdr.total_tokens;
+    req.staging_lease_handle = lease.handle;
+    req.priority = static_cast<uint32_t>(WARP_PRIORITY_P0_SYSTEM1);
+    check_status(warp_submit(engine, &req), "warp_submit(classify)");
+    lease_guard.dismiss();
+}
+
+void validate_classify_event(const warp_event_t& ev, std::string_view label) {
+    check_status(static_cast<warp_status_t>(ev.status), label);
+    if (ev.event_kind != static_cast<uint8_t>(WARP_EVENT_CLASSIFY) ||
+        ev.output_slab_kind != static_cast<uint8_t>(WARP_SLAB_CLASSIFY) ||
+        ev.aux_u32 != kPplxReadoutClasses ||
+        ev.output_slab_bytes != (kPplxReadoutClasses * sizeof(float)) ||
+        ev.output_slab_data == nullptr) {
+        throw BenchError(std::format("{} received malformed WARP_EVENT_CLASSIFY", label));
+    }
+    const auto* logits = static_cast<const float*>(ev.output_slab_data);
+    for (uint32_t c = 0U; c < kPplxReadoutClasses; ++c) {
+        if (!std::isfinite(logits[c])) {
+            throw BenchError(std::format("{} emitted non-finite readout logit", label));
+        }
+    }
+}
+
+[[nodiscard]] double run_classify_once(PplxL2Runtime& rt, const ClassifyPayloadSpec& spec,
+                                       std::string_view label) {
+    const uint64_t req_id = rt.next_request_id++;
+    uint32_t seen_questions = 0U;
+    bool finished = false;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    submit_classify_payload(rt.engine, rt.model_info.model_id, req_id, spec);
+    drain_events_until(
+        rt.engine, rt.event_fd, [&]() { return finished; },
+        [&](const warp_event_t& ev) {
+            if (ev.request_id != req_id) {
+                throw BenchError(std::format("{} received event for unexpected req_id {}", label,
+                                             ev.request_id));
+            }
+            validate_classify_event(ev, label);
+            ++seen_questions;
+            if ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                finished = true;
+            }
+        });
+    const auto t1 = std::chrono::steady_clock::now();
+
+    if (seen_questions != static_cast<uint32_t>(spec.markers.size())) {
+        throw BenchError(std::format("{} expected {} classify events, got {}", label,
+                                     spec.markers.size(), seen_questions));
+    }
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+struct PplxCaseEmitSpec {
+    std::string_view key;
+    std::string_view throughput_suffix;
+    std::string_view throughput_metric;
+    std::string_view throughput_unit;
+    int min_warmup = kDefaultL2Warmup;
+    int min_iters = kDefaultL2Iters;
+    bool report_mbu = false;
+    bool has_short_sla = false;
+    bool is_m32_sla = false;
+};
+
+void run_pplx_classify_case(PplxL2Runtime& rt, const PplxCaseEmitSpec& emit,
+                            const ClassifyPayloadSpec& spec, std::vector<BenchCase>& out_cases) {
+    const int warmup = std::max(rt.warmup, emit.min_warmup);
+    const int iters = std::max(rt.iters, emit.min_iters);
+    for (int i = 0; i < warmup; ++i) {
+        (void)run_classify_once(rt, spec, emit.key);
+    }
+    cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before L2 classify");
+
+    std::vector<double> lat_ms_samples;
+    std::vector<double> rate_samples;
+    lat_ms_samples.reserve(static_cast<size_t>(iters));
+    rate_samples.reserve(static_cast<size_t>(iters));
+    const double rate_numerator =
+        (emit.throughput_unit == "q/s") ? static_cast<double>(spec.markers.size()) : 1.0;
+
+    BenchSampleWindow window(rt.ctx);
+    for (int i = 0; i < iters; ++i) {
+        const double ms = run_classify_once(rt, spec, emit.key);
+        window.sample_peak();
+        lat_ms_samples.push_back(ms);
+        rate_samples.push_back((rate_numerator * 1000.0) / std::max(ms, 1e-9));
+    }
+    const CaseTelemetry telemetry = window.finish();
+    const double pinned_mib = current_pinned_peak_mib(rt.engine);
+
+    const BenchStats lat_stats = compute_stats(lat_ms_samples);
+    std::optional<double> sla_limit;
+    if (emit.has_short_sla) {
+        sla_limit = compute_pplx_short_classify_sla_ms(rt.ctx.probe_res.tier, rt.gddr7_bw_gbs,
+                                                       emit.is_m32_sla);
+    }
+    std::optional<double> mbu_pct;
+    if (emit.report_mbu) {
+        const double mbu = compute_l2_classify_mbu_pct(lat_stats.p50, rt.gddr7_bw_gbs,
+                                                       rt.model_info.active_weight_bytes_per_token);
+        if (mbu > 0.0) {
+            mbu_pct = mbu;
+        }
+    }
+
+    out_cases.push_back(make_l2_case(std::format("l2_{}_latency_ms", emit.key), "classify_latency",
+                                     "ms", "lower_is_better", lat_stats, telemetry, pinned_mib,
+                                     sla_limit, mbu_pct));
+    if (!emit.throughput_suffix.empty()) {
+        out_cases.push_back(make_l2_case(std::format("l2_{}_{}", emit.key, emit.throughput_suffix),
+                                         std::string(emit.throughput_metric),
+                                         std::string(emit.throughput_unit), "higher_is_better",
+                                         compute_stats(rate_samples), telemetry, pinned_mib));
+    }
+}
+
+void run_pplx_ram_parking_case(PplxL2Runtime& rt, std::vector<BenchCase>& out_cases) {
+    auto run_cycle = [&](double& park_ms, double& unpark_ms) {
+        const auto t_park0 = std::chrono::steady_clock::now();
+        check_status(
+            warp_model_set_residency(rt.engine, rt.model_info.model_id, WARP_RESIDENCY_RAM_PARKED),
+            "warp_model_set_residency(RAM_PARKED)");
+        const auto t_park1 = std::chrono::steady_clock::now();
+        park_ms = std::chrono::duration<double, std::milli>(t_park1 - t_park0).count();
+
+        const warp_model_info_t parked_info =
+            query_model_info_by_id(rt.engine, rt.model_info.model_id);
+        if (parked_info.residency != static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED) ||
+            parked_info.vram_weights_bytes != 0ULL) {
+            throw BenchError("ram_parking expected RAM_PARKED with 0 VRAM weight bytes");
+        }
+        const bool is_mlocked = (parked_info.is_mlocked != 0U);
+        const int64_t majflt_before = current_ru_majflt();
+
+        const auto t_unpark0 = std::chrono::steady_clock::now();
+        check_status(
+            warp_model_set_residency(rt.engine, rt.model_info.model_id, WARP_RESIDENCY_VRAM_ACTIVE),
+            "warp_model_set_residency(VRAM_ACTIVE)");
+        const auto t_unpark1 = std::chrono::steady_clock::now();
+        unpark_ms = std::chrono::duration<double, std::milli>(t_unpark1 - t_unpark0).count();
+
+        const int64_t majflt_delta = current_ru_majflt() - majflt_before;
+        const warp_model_info_t active_info =
+            query_model_info_by_id(rt.engine, rt.model_info.model_id);
+        if (active_info.residency != static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE) ||
+            active_info.host_mlocked_bytes != 0ULL) {
+            throw BenchError("ram_parking expected VRAM_ACTIVE with 0 host_mlocked_bytes");
+        }
+        if (is_mlocked && majflt_delta > 0) {
+            throw BenchError(std::format(
+                "ram_parking unpark incurred {} major page faults while mlocked", majflt_delta));
+        }
+    };
+
+    for (int i = 0; i < rt.warmup; ++i) {
+        double p = 0.0;
+        double u = 0.0;
+        run_cycle(p, u);
+    }
+    cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before L2 ram_parking");
+
+    std::vector<double> park_samples;
+    std::vector<double> unpark_samples;
+    park_samples.reserve(static_cast<size_t>(rt.iters));
+    unpark_samples.reserve(static_cast<size_t>(rt.iters));
+
+    BenchSampleWindow window(rt.ctx);
+    for (int i = 0; i < rt.iters; ++i) {
+        double p = 0.0;
+        double u = 0.0;
+        run_cycle(p, u);
+        window.sample_peak();
+        park_samples.push_back(p);
+        unpark_samples.push_back(u);
+    }
+    const CaseTelemetry telemetry = window.finish();
+    const double pinned_mib = current_pinned_peak_mib(rt.engine);
+
+    // Post-unpark sanity pass verifying reloaded weights produce finite readout logits.
+    const ClassifyPayloadSpec sanity_spec =
+        build_single_separate_payload(rt.token_pool, rt.model_info.vocab_size, 32, 0xFACE0001ULL);
+    (void)run_classify_once(rt, sanity_spec, "ram_parking_verify");
+
+    out_cases.push_back(make_l2_case("l2_ram_parking_park_ms", "ram_parking_park", "ms",
+                                     "lower_is_better", compute_stats(park_samples), telemetry,
+                                     pinned_mib));
+    out_cases.push_back(make_l2_case("l2_ram_parking_unpark_ms", "ram_parking_unpark", "ms",
+                                     "lower_is_better", compute_stats(unpark_samples), telemetry,
+                                     pinned_mib));
+}
+
+void run_pplx_coexist_case(PplxL2Runtime& rt, const std::string& coexist_file_path,
+                           bool tied_bf16_lm_head, std::vector<BenchCase>& out_cases) {
+    auto opened = WarpFile::open(std::filesystem::path(coexist_file_path));
+    if (!opened.ok()) {
+        throw BenchError(std::format("failed to open coexist .warp file '{}': {}",
+                                     coexist_file_path, opened.error));
+    }
+    auto meta_res = opened.value->read_section_text("meta");
+    if (!meta_res.ok()) {
+        throw BenchError(
+            std::format("failed to read coexist .warp meta section: {}", meta_res.error));
+    }
+    auto tok_res = opened.value->read_section_text("tokenizer");
+    if (!tok_res.ok()) {
+        throw BenchError(
+            std::format("failed to read coexist .warp tokenizer section: {}", tok_res.error));
+    }
+    const L2MetaInfo coexist_meta = parse_l2_meta_info(*meta_res.value, *tok_res.value);
+    const std::string coexist_id =
+        extract_meta_model_id(*meta_res.value).value_or("gemma4:12b-it-qat");
+
+    warp_model_config_t coexist_cfg{};
+    coexist_cfg.struct_size = sizeof(warp_model_config_t);
+    coexist_cfg.flags =
+        tied_bf16_lm_head ? WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD : WARP_MODEL_FLAG_NONE;
+    coexist_cfg.model_id = coexist_id.c_str();
+    coexist_cfg.model_path = coexist_file_path.c_str();
+    coexist_cfg.max_batch = 1U;
+    coexist_cfg.max_context_tokens = kPplxCoexistMaxContext;
+    coexist_cfg.max_chunk_tokens = static_cast<uint32_t>(kL2ChunkSize);
+    coexist_cfg.eval_lm_head_micro_batch = static_cast<uint32_t>(kL2EvalMicroBatch);
+    coexist_cfg.target_residency = static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE);
+    check_status(warp_model_load(rt.engine, &coexist_cfg, nullptr), "warp_model_load(coexist)");
+    const ScopedModelUnload unload_guard(rt.engine, coexist_id);
+
+    const warp_model_info_t coexist_info = query_model_info_by_id(rt.engine, coexist_id);
+    const std::vector<int32_t> coexist_pool =
+        build_safe_token_pool(coexist_info.vocab_size, coexist_meta);
+    const std::vector<warp_logit_bias_t> coexist_eos_bias =
+        build_eos_suppress_bias(coexist_meta, coexist_info.vocab_size);
+    const std::vector<int32_t> gen_prompt = make_prompt_tokens(
+        coexist_pool, coexist_meta.bos_token_id, kPplxCoexistGenPromptLen, 0xC0E41570ULL);
+    const ClassifyPayloadSpec cls_spec =
+        build_single_separate_payload(rt.token_pool, rt.model_info.vocab_size, 82, 0xC0E41571ULL);
+
+    auto run_once = [&]() -> double {
+        check_status(warp_cache_clear(rt.engine, coexist_id.c_str()), "warp_cache_clear(coexist)");
+        const uint64_t gen_id = rt.next_request_id++;
+        warp_request_t gen_req{};
+        gen_req.struct_size = sizeof(warp_request_t);
+        gen_req.task_kind = static_cast<uint32_t>(WARP_TASK_GENERATE);
+        gen_req.request_id = gen_id;
+        gen_req.model_id = coexist_id.c_str();
+        gen_req.prompt_tokens = gen_prompt.data();
+        gen_req.prompt_token_count = static_cast<uint32_t>(gen_prompt.size());
+        gen_req.max_new_tokens = static_cast<uint32_t>(kPplxCoexistGenTokens);
+        gen_req.priority = static_cast<uint32_t>(WARP_PRIORITY_P2);
+        gen_req.temperature = 0.0F;
+        gen_req.top_p = 1.0F;
+        if (!coexist_eos_bias.empty()) {
+            gen_req.logit_biases = coexist_eos_bias.data();
+            gen_req.logit_bias_count = static_cast<uint32_t>(coexist_eos_bias.size());
+        }
+        check_status(warp_submit(rt.engine, &gen_req), "warp_submit(coexist gen)");
+
+        bool gen_prefilled = false;
+        bool gen_finished = false;
+        struct ScopedRequestCancel {
+            warp_engine_t* engine = nullptr;
+            uint64_t request_id = 0ULL;
+            bool active = false;
+
+            ScopedRequestCancel(warp_engine_t* eng, uint64_t id) noexcept
+                : engine(eng), request_id(id), active(true) {}
+            ~ScopedRequestCancel() noexcept {
+                if (active && engine != nullptr) {
+                    (void)warp_cancel(engine, request_id);
+                }
+            }
+
+            ScopedRequestCancel(const ScopedRequestCancel&) = delete;
+            ScopedRequestCancel& operator=(const ScopedRequestCancel&) = delete;
+            ScopedRequestCancel(ScopedRequestCancel&&) = delete;
+            ScopedRequestCancel& operator=(ScopedRequestCancel&&) = delete;
+        };
+        ScopedRequestCancel gen_cancel_guard(rt.engine, gen_id);
+
+        drain_events_until(
+            rt.engine, rt.event_fd, [&]() { return gen_prefilled || gen_finished; },
+            [&](const warp_event_t& ev) {
+                if (ev.request_id != gen_id) {
+                    return;
+                }
+                check_status(static_cast<warp_status_t>(ev.status), "coexist gen prefill event");
+                gen_prefilled = true;
+                if ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    gen_finished = true;
+                    gen_cancel_guard.active = false;
+                }
+            });
+
+        const uint64_t cls_id = rt.next_request_id++;
+        bool cls_finished = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        submit_classify_payload(rt.engine, rt.model_info.model_id, cls_id, cls_spec);
+        drain_events_until(
+            rt.engine, rt.event_fd, [&]() { return cls_finished; },
+            [&](const warp_event_t& ev) {
+                if (ev.request_id == cls_id) {
+                    validate_classify_event(ev, "coexist_12b_pplx");
+                    if ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                        cls_finished = true;
+                    }
+                } else if (ev.request_id == gen_id) {
+                    check_status(static_cast<warp_status_t>(ev.status), "coexist gen decode event");
+                    if ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                        gen_finished = true;
+                        gen_cancel_guard.active = false;
+                    }
+                }
+            });
+        const auto t1 = std::chrono::steady_clock::now();
+
+        if (!gen_finished) {
+            gen_cancel_guard.active = false;
+            const warp_status_t cst = warp_cancel(rt.engine, gen_id);
+            if (cst != WARP_OK && cst != WARP_ERR_NOT_FOUND) {
+                check_status(cst, "warp_cancel(coexist gen)");
+            }
+            drain_events_until(
+                rt.engine, rt.event_fd, [&]() { return gen_finished; },
+                [&](const warp_event_t& ev) {
+                    if (ev.request_id != gen_id) {
+                        return;
+                    }
+                    const auto st = static_cast<warp_status_t>(ev.status);
+                    if (st != WARP_OK && st != WARP_ERR_CANCELLED) {
+                        check_status(st, "coexist gen cancel drain");
+                    }
+                    if ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                        gen_finished = true;
+                    }
+                });
+        }
+
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+
+    for (int i = 0; i < rt.warmup; ++i) {
+        (void)run_once();
+    }
+    cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before L2 coexist_12b_pplx");
+
+    std::vector<double> lat_samples;
+    std::vector<double> rate_samples;
+    lat_samples.reserve(static_cast<size_t>(rt.iters));
+    rate_samples.reserve(static_cast<size_t>(rt.iters));
+
+    BenchSampleWindow window(rt.ctx);
+    for (int i = 0; i < rt.iters; ++i) {
+        const double ms = run_once();
+        window.sample_peak();
+        lat_samples.push_back(ms);
+        rate_samples.push_back(1000.0 / std::max(ms, 1e-9));
+    }
+    const CaseTelemetry telemetry = window.finish();
+    const double pinned_mib = current_pinned_peak_mib(rt.engine);
+
+    out_cases.push_back(make_l2_case("l2_coexist_12b_pplx_latency_ms", "classify_coexist_latency",
+                                     "ms", "lower_is_better", compute_stats(lat_samples), telemetry,
+                                     pinned_mib));
+    out_cases.push_back(make_l2_case("l2_coexist_12b_pplx_req_s", "classify_coexist_throughput",
+                                     "req/s", "higher_is_better", compute_stats(rate_samples),
+                                     telemetry, pinned_mib));
+}
+
+BenchResult run_pplx_l2_bench(const BenchCliOptions& options,
+                              const std::vector<std::string>& selected_cases) {
+    auto is_enabled = [&](std::string_view key) noexcept {
+        return selected_cases.empty() ||
+               std::ranges::find(selected_cases, key) != selected_cases.end();
+    };
+
+    auto opened = WarpFile::open(std::filesystem::path(options.file_path));
+    if (!opened.ok()) {
+        throw BenchError(
+            std::format("failed to open .warp file '{}': {}", options.file_path, opened.error));
+    }
+    const WarpFile& warp_file = *opened.value;
+    const std::string model_sha256 = warp_file.header_sha256_hex();
+
+    auto meta_res = warp_file.read_section_text("meta");
+    if (!meta_res.ok()) {
+        throw BenchError(std::format("failed to read .warp meta section: {}", meta_res.error));
+    }
+    auto tok_json_res = warp_file.read_section_text("tokenizer");
+    if (!tok_json_res.ok()) {
+        throw BenchError(
+            std::format("failed to read .warp tokenizer section: {}", tok_json_res.error));
+    }
+    const L2MetaInfo meta_info = parse_l2_meta_info(*meta_res.value, *tok_json_res.value);
+
+    GpuBenchContext ctx(options.device_index);
+
+    warp_engine_options_t engine_opts{};
+    engine_opts.struct_size = sizeof(warp_engine_options_t);
+    engine_opts.device_index = options.device_index;
+    engine_opts.preprobed_result = &ctx.probe_res;
+
+    warp_engine_t* raw_engine = nullptr;
+    check_status(warp_engine_create(&engine_opts, &raw_engine), "warp_engine_create");
+    const UniqueWarpEngine engine(raw_engine);
+
+    int event_fd = -1;
+    check_status(warp_engine_event_fd(engine.get(), WARP_PIPELINE_A, &event_fd),
+                 "warp_engine_event_fd");
+
+    warp_model_config_t model_cfg{};
+    model_cfg.struct_size = sizeof(warp_model_config_t);
+    model_cfg.flags = WARP_MODEL_FLAG_NONE;
+    model_cfg.model_id = options.model_id.c_str();
+    model_cfg.model_path = options.file_path.c_str();
+    model_cfg.max_batch = 1U;
+    model_cfg.max_context_tokens = kPplxL2MaxContextTokens;
+    model_cfg.target_residency = static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE);
+    check_status(warp_model_load(engine.get(), &model_cfg, nullptr), "warp_model_load");
+
+    const warp_model_info_t model_info = query_model_info_by_id(engine.get(), options.model_id);
+
+    BenchResult result = ctx.make_result();
+    result.model_id = std::string(model_info.model_id);
+    result.model_sha256 = model_sha256;
+
+    PplxL2Runtime rt{
+        .ctx = ctx,
+        .engine = engine.get(),
+        .event_fd = event_fd,
+        .model_info = model_info,
+        .token_pool = build_safe_token_pool(model_info.vocab_size, meta_info),
+        .gddr7_bw_gbs = result.prober_roofline->gddr7_bw_gbs,
+        .warmup = options.warmup,
+        .iters = options.iters,
+        .next_request_id = 1ULL,
+    };
+
+    if (is_enabled("classify_short_m32")) {
+        const ClassifyPayloadSpec spec =
+            build_single_separate_payload(rt.token_pool, model_info.vocab_size, 32, 0x1001ULL);
+        run_pplx_classify_case(rt,
+                               PplxCaseEmitSpec{
+                                   .key = "classify_short_m32",
+                                   .throughput_suffix = "req_s",
+                                   .throughput_metric = "classify_throughput",
+                                   .throughput_unit = "req/s",
+                                   .min_warmup = kPplxMinShortWarmup,
+                                   .min_iters = kPplxMinShortIters,
+                                   .report_mbu = true,
+                                   .has_short_sla = true,
+                                   .is_m32_sla = true,
+                               },
+                               spec, result.cases);
+    }
+    if (is_enabled("classify_short_noul")) {
+        const ClassifyPayloadSpec spec =
+            build_single_separate_payload(rt.token_pool, model_info.vocab_size, 82, 0x1002ULL);
+        run_pplx_classify_case(rt,
+                               PplxCaseEmitSpec{
+                                   .key = "classify_short_noul",
+                                   .throughput_suffix = "req_s",
+                                   .throughput_metric = "classify_throughput",
+                                   .throughput_unit = "req/s",
+                                   .min_warmup = kPplxMinShortWarmup,
+                                   .min_iters = kPplxMinShortIters,
+                                   .report_mbu = true,
+                                   .has_short_sla = true,
+                                   .is_m32_sla = false,
+                               },
+                               spec, result.cases);
+    }
+    if (is_enabled("classify_choice_4")) {
+        const ClassifyPayloadSpec spec =
+            build_single_separate_payload(rt.token_pool, model_info.vocab_size, 117, 0x1003ULL);
+        run_pplx_classify_case(rt,
+                               PplxCaseEmitSpec{
+                                   .key = "classify_choice_4",
+                                   .throughput_suffix = "req_s",
+                                   .throughput_metric = "classify_throughput",
+                                   .throughput_unit = "req/s",
+                                   .min_warmup = kPplxMinShortWarmup,
+                                   .min_iters = kPplxMinShortIters,
+                                   .report_mbu = false,
+                                   .has_short_sla = false,
+                                   .is_m32_sla = false,
+                               },
+                               spec, result.cases);
+    }
+    if (is_enabled("classify_opts_255")) {
+        const ClassifyPayloadSpec spec =
+            build_single_separate_payload(rt.token_pool, model_info.vocab_size, 2048, 0x1004ULL);
+        run_pplx_classify_case(rt,
+                               PplxCaseEmitSpec{
+                                   .key = "classify_opts_255",
+                                   .throughput_suffix = "req_s",
+                                   .throughput_metric = "classify_throughput",
+                                   .throughput_unit = "req/s",
+                                   .min_warmup = kDefaultL2Warmup,
+                                   .min_iters = kDefaultL2Iters,
+                                   .report_mbu = false,
+                                   .has_short_sla = false,
+                                   .is_m32_sla = false,
+                               },
+                               spec, result.cases);
+    }
+    if (is_enabled("classify_multi_sep")) {
+        const ClassifyPayloadSpec spec =
+            build_multi_separate_payload(rt.token_pool, model_info.vocab_size, kPplxMultiQuestions,
+                                         kPplxMultiCtxTokens, kPplxMultiQuestionTokens, 0x1005ULL);
+        run_pplx_classify_case(rt,
+                               PplxCaseEmitSpec{
+                                   .key = "classify_multi_sep",
+                                   .throughput_suffix = "q_s",
+                                   .throughput_metric = "classify_question_throughput",
+                                   .throughput_unit = "q/s",
+                                   .min_warmup = kDefaultL2Warmup,
+                                   .min_iters = kDefaultL2Iters,
+                                   .report_mbu = false,
+                                   .has_short_sla = false,
+                                   .is_m32_sla = false,
+                               },
+                               spec, result.cases);
+    }
+    if (is_enabled("classify_multi_iso")) {
+        const ClassifyPayloadSpec spec =
+            build_multi_isolated_payload(rt.token_pool, model_info.vocab_size, kPplxMultiQuestions,
+                                         kPplxMultiCtxTokens, kPplxMultiQuestionTokens, 0x1005ULL);
+        run_pplx_classify_case(rt,
+                               PplxCaseEmitSpec{
+                                   .key = "classify_multi_iso",
+                                   .throughput_suffix = "q_s",
+                                   .throughput_metric = "classify_question_throughput",
+                                   .throughput_unit = "q/s",
+                                   .min_warmup = kDefaultL2Warmup,
+                                   .min_iters = kDefaultL2Iters,
+                                   .report_mbu = false,
+                                   .has_short_sla = false,
+                                   .is_m32_sla = false,
+                               },
+                               spec, result.cases);
+    }
+    if (is_enabled("classify_ctx_4096")) {
+        const ClassifyPayloadSpec spec =
+            build_single_separate_payload(rt.token_pool, model_info.vocab_size, 4096, 0x1006ULL);
+        run_pplx_classify_case(rt,
+                               PplxCaseEmitSpec{
+                                   .key = "classify_ctx_4096",
+                                   .throughput_suffix = "",
+                                   .throughput_metric = "",
+                                   .throughput_unit = "",
+                                   .min_warmup = kDefaultL2Warmup,
+                                   .min_iters = kDefaultL2Iters,
+                                   .report_mbu = false,
+                                   .has_short_sla = false,
+                                   .is_m32_sla = false,
+                               },
+                               spec, result.cases);
+    }
+    if (is_enabled("ram_parking")) {
+        run_pplx_ram_parking_case(rt, result.cases);
+    }
+    if (!options.coexist_file_path.empty() && is_enabled("coexist_12b_pplx")) {
+        run_pplx_coexist_case(rt, options.coexist_file_path, options.tied_bf16_lm_head,
+                              result.cases);
+    }
+
+    finalize_result_telemetry(result);
+    return result;
+}
+
 } // namespace
 
 BenchResult run_l2_bench(const BenchCliOptions& options) {
@@ -1188,18 +1985,29 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     if (options.iters < kMinL2Iters) {
         throw std::invalid_argument("L2 benchmarks require iters >= 5");
     }
-    if (options.model_id != "gemma4:12b-it-qat") {
+    if (options.model_id != "gemma4:12b-it-qat" && options.model_id != "pplx-decider:4b") {
         throw std::invalid_argument(std::format("unsupported L2 model '{}'", options.model_id));
     }
     if (options.file_path.empty()) {
         throw std::invalid_argument("file_path must not be empty");
     }
 
-    const auto filter_res = parse_l2_case_filter(options.case_filter);
+    const auto filter_res = parse_l2_case_filter(options.case_filter, options.model_id);
     if (!filter_res.ok()) {
         throw std::invalid_argument(filter_res.error);
     }
     const std::vector<std::string>& selected_cases = *filter_res.value;
+    if (options.model_id == "pplx-decider:4b") {
+        if (options.coexist_file_path.empty() &&
+            std::ranges::find(selected_cases, "coexist_12b_pplx") != selected_cases.end()) {
+            throw std::invalid_argument(
+                "--cases 'coexist_12b_pplx' requires --coexist-file <path.warp>");
+        }
+        return run_pplx_l2_bench(options, selected_cases);
+    }
+    if (!options.coexist_file_path.empty()) {
+        throw std::invalid_argument("--coexist-file is only accepted for --model pplx-decider:4b");
+    }
     auto is_enabled = [&](std::string_view key) noexcept {
         return selected_cases.empty() ||
                std::ranges::find(selected_cases, key) != selected_cases.end();

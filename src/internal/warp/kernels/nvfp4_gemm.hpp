@@ -165,6 +165,39 @@ rmsnorm_act_fp8_bf16(const __nv_bfloat16* x, const void* weight, WarpElemDType w
     int64_t rows, int64_t k_dim, float eps, void* scratch, size_t scratch_bytes,
     cudaStream_t stream, float weight_offset = 0.0F, float fixed_global_scale = 0.0F) noexcept;
 
+// Fused in-place pre-norm residual add (x_residual += branch_out) + RMSNorm + FP8 E4M3 quant.
+// Updates x_residual in-place during Pass 1 (or single pass when fixed_scale > 0.0f) and emits
+// codes_e4m3_out and scale_out matching residual_add + rmsnorm_act_fp8.
+[[nodiscard]] warp_status_t residual_add_rmsnorm_act_fp8_bf16(
+    __nv_bfloat16* x_residual, const __nv_bfloat16* branch_out, const void* norm_w,
+    WarpElemDType w_dtype, uint8_t* codes_e4m3_out, float* scale_out, int64_t rows, int hidden_dim,
+    float eps, void* scratch, size_t scratch_bytes, cudaStream_t stream, float weight_offset = 0.0F,
+    float fixed_scale = 0.0F) noexcept;
+
+[[nodiscard]] warp_status_t
+residual_add_rmsnorm_act_fp8_f32(float* x_residual, const __nv_bfloat16* branch_out,
+                                 const void* norm_w, WarpElemDType w_dtype, uint8_t* codes_e4m3_out,
+                                 float* scale_out, int64_t rows, int hidden_dim, float eps,
+                                 void* scratch, size_t scratch_bytes, cudaStream_t stream,
+                                 float weight_offset = 0.0F, float fixed_scale = 0.0F) noexcept;
+
+// Fused in-place pre-norm residual add (x_residual += branch_out) + RMSNorm + NVFP4 G16 quant.
+// Updates x_residual in-place and writes [rows, hidden_dim/2] E2M1 codes, 128x4 swizzled UE4M3
+// scales (<= 0x7E, 0x00 padded), and optional device global_scale_out / alpha_out.
+[[nodiscard]] warp_status_t residual_add_rmsnorm_act_nvfp4_g16_bf16(
+    __nv_bfloat16* x_residual, const __nv_bfloat16* branch_out, const void* norm_w,
+    WarpElemDType w_dtype, uint8_t* codes_e2m1_out, uint8_t* scales_ue4m3_out,
+    float* global_scale_out, float* alpha_out, float weight_global_scale, int64_t rows,
+    int hidden_dim, float eps, void* scratch, size_t scratch_bytes, cudaStream_t stream,
+    float weight_offset = 0.0F, float fixed_global_scale = 0.0F) noexcept;
+
+[[nodiscard]] warp_status_t residual_add_rmsnorm_act_nvfp4_g16_f32(
+    float* x_residual, const __nv_bfloat16* branch_out, const void* norm_w, WarpElemDType w_dtype,
+    uint8_t* codes_e2m1_out, uint8_t* scales_ue4m3_out, float* global_scale_out, float* alpha_out,
+    float weight_global_scale, int64_t rows, int hidden_dim, float eps, void* scratch,
+    size_t scratch_bytes, cudaStream_t stream, float weight_offset = 0.0F,
+    float fixed_global_scale = 0.0F) noexcept;
+
 #endif
 
 } // namespace warp::kernels

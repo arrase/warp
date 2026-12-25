@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -12,7 +13,7 @@ use warp_ffi::{WarpEngine, WarpEngineOptions, prober_run, sys};
 use warp_security::{DEFAULT_BIND_IP, DEFAULT_MAX_BODY_BYTES, DEFAULT_PORT, SecurityConfig};
 use warp_server::{
     AppState, DEFAULT_MAX_CONCURRENCY, ModelLoadSpec, ServerRuntimeConfig, WarpRuntime,
-    serve_with_shutdown,
+    resolve_default_model_id, serve_with_shutdown,
 };
 
 #[derive(Debug, Parser)]
@@ -54,7 +55,7 @@ struct ServeArgs {
     #[arg(long)]
     preload: Vec<String>,
 
-    /// Explicit path to a .warp model file (repeatable)
+    /// Explicit path to a .warp model file or Safetensors directory (repeatable)
     #[arg(long)]
     model: Vec<PathBuf>,
 
@@ -212,14 +213,15 @@ fn validate_preload_id(preload_id: &str) -> Result<(&str, String), String> {
 
 fn resolve_model_specs(args: &ServeArgs) -> Result<Vec<ModelLoadSpec>, String> {
     let total_models = args.model.len() + args.preload.len();
-    if total_models > 1 {
-        return Err(
-            "warp v0.1 supports at most one active model; multi-model residency is planned for Phase 13"
-                .to_owned(),
-        );
-    }
-    if args.model_id.is_some() && total_models != 1 {
-        return Err("--model-id can only be specified when loading exactly one model".to_owned());
+    if let Some(raw_id) = &args.model_id {
+        if raw_id.trim().is_empty() {
+            return Err("--model-id must not be empty or whitespace-only".to_owned());
+        }
+        if total_models != 1 {
+            return Err(
+                "--model-id can only be specified when loading exactly one model".to_owned(),
+            );
+        }
     }
     if !args.preload.is_empty() && args.models_dir.is_none() {
         return Err("--preload requires --models-dir".to_owned());
@@ -245,14 +247,47 @@ fn resolve_model_specs(args: &ServeArgs) -> Result<Vec<ModelLoadSpec>, String> {
     }
 
     let mut specs = Vec::with_capacity(total_models);
+    let mut seen_ids = HashSet::with_capacity(total_models);
 
     for path in &args.model {
-        if !path.is_file() {
-            return Err(format!("model file not found: {}", path.display()));
+        if path.is_dir() {
+            if !path.join("config.json").is_file() {
+                return Err(format!(
+                    "model directory missing config.json: {}",
+                    path.display()
+                ));
+            }
+        } else if !path.is_file() {
+            return Err(format!("model path not found: {}", path.display()));
         }
+
+        let resolved_id = args
+            .model_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| resolve_default_model_id(path))
+            .ok_or_else(|| {
+                format!(
+                    "unable to determine model_id for model path: {}",
+                    path.display()
+                )
+            })?;
+        if !seen_ids.insert(resolved_id.clone()) {
+            return Err(format!("duplicate resolved model_id '{resolved_id}'"));
+        }
+
+        let model_id_override = args.model_id.clone().or_else(|| {
+            if path.is_dir() {
+                Some(resolved_id)
+            } else {
+                None
+            }
+        });
+
         specs.push(ModelLoadSpec {
             path: path.clone(),
-            model_id_override: args.model_id.clone(),
+            model_id_override,
             max_batch: args.max_batch,
             max_context_tokens: args.max_context,
             flags,
@@ -270,10 +305,18 @@ fn resolve_model_specs(args: &ServeArgs) -> Result<Vec<ModelLoadSpec>, String> {
                     path.display()
                 ));
             }
-            let id_override = args.model_id.clone().or_else(|| Some(base_id.to_owned()));
+            let id_override = args
+                .model_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| base_id.to_owned());
+            if !seen_ids.insert(id_override.clone()) {
+                return Err(format!("duplicate resolved model_id '{id_override}'"));
+            }
             specs.push(ModelLoadSpec {
                 path,
-                model_id_override: id_override,
+                model_id_override: Some(id_override),
                 max_batch: args.max_batch,
                 max_context_tokens: args.max_context,
                 flags,
@@ -397,38 +440,136 @@ mod tests {
     }
 
     #[test]
-    fn resolve_model_specs_rejects_multiple_models_before_gpu_init() {
+    fn resolve_model_specs_accepts_multiple_warp_and_safetensors_models() {
         let dir = TempDirGuard::new("multi");
+        let dir_str = dir.0.to_str().expect("utf8 path");
+        let m1 = dir.0.join("gemma4:12b-it-qat-mxfp8.warp");
+        let m2 = dir.0.join("pplx-decider:4b.warp");
+        fs::write(&m1, b"stub").expect("write m1");
+        fs::write(&m2, b"stub").expect("write m2");
+
+        let st_dir = dir.0.join("pplx-decider-bf16");
+        fs::create_dir_all(&st_dir).expect("create safetensors dir");
+        fs::write(st_dir.join("config.json"), br#"{"model_type":"qwen3_5"}"#)
+            .expect("write config.json");
+
+        let m1_str = m1.to_str().expect("utf8");
+        let m2_str = m2.to_str().expect("utf8");
+        let st_str = st_dir.to_str().expect("utf8");
+
+        // Multi-model .warp + .warp via --model.
+        let args = parse_serve_args(&["--model", m1_str, "--model", m2_str]);
+        let specs = resolve_model_specs(&args).expect("multi --model .warp succeeds");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].path, m1);
+        assert_eq!(specs[1].path, m2);
+        assert_eq!(specs[0].model_id_override, None);
+        assert_eq!(specs[1].model_id_override, None);
+
+        // Multi-model .warp + Safetensors directory.
+        let args = parse_serve_args(&["--model", m1_str, "--model", st_str]);
+        let specs = resolve_model_specs(&args).expect(".warp + Safetensors dir succeeds");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].path, m1);
+        assert_eq!(specs[1].path, st_dir);
+        assert_eq!(
+            specs[1].model_id_override.as_deref(),
+            Some("pplx-decider-bf16")
+        );
+
+        // Multi-model via --preload + --preload and mixed --model + --preload.
+        let args = parse_serve_args(&[
+            "--models-dir",
+            dir_str,
+            "--preload",
+            "gemma4:12b-it-qat-mxfp8",
+            "--preload",
+            "pplx-decider:4b",
+        ]);
+        let specs = resolve_model_specs(&args).expect("multi --preload succeeds");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(
+            specs[0].model_id_override.as_deref(),
+            Some("gemma4:12b-it-qat-mxfp8")
+        );
+        assert_eq!(
+            specs[1].model_id_override.as_deref(),
+            Some("pplx-decider:4b")
+        );
+
+        let args = parse_serve_args(&[
+            "--models-dir",
+            dir_str,
+            "--model",
+            m1_str,
+            "--preload",
+            "pplx-decider:4b",
+        ]);
+        let specs = resolve_model_specs(&args).expect("mixed --model and --preload succeeds");
+        assert_eq!(specs.len(), 2);
+    }
+
+    #[test]
+    fn resolve_model_specs_rejects_model_id_with_multiple_models_and_duplicates() {
+        let dir = TempDirGuard::new("dups");
         let dir_str = dir.0.to_str().expect("utf8 path");
         let m1 = dir.0.join("m1.warp");
         let m2 = dir.0.join("m2.warp");
+        let sub = dir.0.join("alt");
+        fs::create_dir_all(&sub).expect("create alt dir");
+        let m1_dup = sub.join("m1.warp");
         fs::write(&m1, b"stub").expect("write m1");
         fs::write(&m2, b"stub").expect("write m2");
+        fs::write(&m1_dup, b"stub").expect("write m1 dup");
+
+        let empty_st_dir = dir.0.join("no_config_dir");
+        fs::create_dir_all(&empty_st_dir).expect("create empty dir");
+
         let m1_str = m1.to_str().expect("utf8");
         let m2_str = m2.to_str().expect("utf8");
+        let m1_dup_str = m1_dup.to_str().expect("utf8");
+        let empty_st_str = empty_st_dir.to_str().expect("utf8");
 
-        for argv in [
-            vec!["--model", m1_str, "--model", m2_str],
-            vec![
-                "--models-dir",
-                dir_str,
-                "--preload",
-                "m1",
-                "--preload",
-                "m2",
-            ],
-            vec![
-                "--models-dir",
-                dir_str,
-                "--model",
-                m1_str,
-                "--preload",
-                "m2",
-            ],
-        ] {
-            let args = parse_serve_args(&argv);
-            let err = resolve_model_specs(&args).expect_err("multi-model must be rejected");
-            assert!(err.contains("v0.1") && err.contains("Phase 13"), "{err}");
+        // --model-id with > 1 model must fail.
+        let args = parse_serve_args(&["--model", m1_str, "--model", m2_str, "--model-id", "one"]);
+        let err = resolve_model_specs(&args).expect_err("--model-id with 2 models must fail");
+        assert!(err.contains("--model-id"), "{err}");
+
+        // Duplicate resolved model_id via --model + --model must fail.
+        let args = parse_serve_args(&["--model", m1_str, "--model", m1_dup_str]);
+        let err = resolve_model_specs(&args).expect_err("duplicate --model id must fail");
+        assert!(err.contains("duplicate") && err.contains("m1"), "{err}");
+
+        // Duplicate resolved model_id via --model + --preload must fail.
+        let args = parse_serve_args(&[
+            "--models-dir",
+            dir_str,
+            "--model",
+            m1_str,
+            "--preload",
+            "m1",
+        ]);
+        let err = resolve_model_specs(&args).expect_err("duplicate --model/--preload must fail");
+        assert!(err.contains("duplicate") && err.contains("m1"), "{err}");
+
+        // Directory without config.json must fail cleanly.
+        let args = parse_serve_args(&["--model", empty_st_str]);
+        let err = resolve_model_specs(&args).expect_err("dir without config.json must fail");
+        assert!(err.contains("config.json"), "{err}");
+    }
+
+    #[test]
+    fn resolve_model_specs_rejects_empty_or_whitespace_model_id() {
+        let dir = TempDirGuard::new("blank_id");
+        let m1 = dir.0.join("m1.warp");
+        fs::write(&m1, b"stub").expect("write m1");
+        let m1_str = m1.to_str().expect("utf8");
+
+        for bad_id in ["", "   ", "\t\n"] {
+            let args = parse_serve_args(&["--model", m1_str, "--model-id", bad_id]);
+            let err =
+                resolve_model_specs(&args).expect_err("blank/whitespace --model-id must fail");
+            assert!(err.contains("--model-id"), "{err}");
         }
     }
 

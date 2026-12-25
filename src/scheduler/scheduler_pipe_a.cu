@@ -45,6 +45,22 @@ inline constexpr size_t kMaxFfTokensQuery = 512U;
     return checked_align_up_pow2(value, align, out);
 }
 
+template <typename T>
+[[nodiscard]] warp_status_t alloc_persistent_typed(ScratchArena& scratch, size_t bytes,
+                                                   ScopedPersistentScratch& handle_out,
+                                                   T*& ptr_out) {
+    if (bytes == 0U) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    auto res = ScopedPersistentScratch::allocate(scratch, bytes, kStageFieldAlign);
+    if (!res.ok()) {
+        return WARP_REFUSED_CAPACITY;
+    }
+    handle_out = std::move(*res.value);
+    ptr_out = reinterpret_cast<T*>(handle_out.va());
+    return WARP_OK;
+}
+
 [[nodiscard]] PrefixCacheConfig build_prefix_cache_config(const PipeAModelBackend& backend,
                                                           const SchedulerConfig& cfg) {
     PrefixCacheConfig out{};
@@ -324,51 +340,51 @@ warp_status_t SchedulerPipeA::init_gpu_resources() {
         return WARP_ERR_INVALID_ARG;
     }
 
+    // Allocate scheduler fixed-VA staging, bitmask, and sampling buffers from VA_Scratch's
+    // non-aliased persistent slice so captured CUDA Graphs and async mask copies never collide
+    // with time-shared transient scratch used by co-resident Pipeline A models.
     ScratchArena& scratch = backend_->scratch_arena();
-    auto stage_slice = scratch.alloc(stage_layout_.total_bytes, kStageFieldAlign);
-    if (!stage_slice.ok()) {
-        return stage_slice.status;
+    if (const warp_status_t st = alloc_persistent_typed(scratch, stage_layout_.total_bytes,
+                                                        stage_scratch_, d_stage_base_);
+        st != WARP_OK) {
+        return st;
     }
-    d_stage_base_ = reinterpret_cast<std::byte*>(stage_slice.value->va);
-
-    auto mask_slice = scratch.alloc(total_mask_bytes, kStageFieldAlign);
-    if (!mask_slice.ok()) {
-        return mask_slice.status;
+    if (const warp_status_t st =
+            alloc_persistent_typed(scratch, total_mask_bytes, bitmasks_scratch_, d_bitmasks_);
+        st != WARP_OK) {
+        return st;
     }
-    d_bitmasks_ = reinterpret_cast<std::byte*>(mask_slice.value->va);
 
     const size_t res_bytes =
         static_cast<size_t>(max_bucket_rows_) * sizeof(sampling::SamplingTokenResult);
-    auto res_slice = scratch.alloc(res_bytes, kStageFieldAlign);
-    if (!res_slice.ok()) {
-        return res_slice.status;
+    if (const warp_status_t st = alloc_persistent_typed(
+            scratch, res_bytes, sampling_results_scratch_, d_sampling_results_);
+        st != WARP_OK) {
+        return st;
     }
-    d_sampling_results_ = reinterpret_cast<sampling::SamplingTokenResult*>(res_slice.value->va);
 
     const int max_samp_rows =
         std::max({max_bucket_rows_, config_.eval_lm_head_micro_batch, backend_->max_logits_rows()});
     d_sampling_scratch_bytes_ = sampling::sampling_scratch_bytes(max_samp_rows);
-    auto samp_slice = scratch.alloc(d_sampling_scratch_bytes_, kStageFieldAlign);
-    if (!samp_slice.ok()) {
-        return samp_slice.status;
+    if (const warp_status_t st = alloc_persistent_typed(scratch, d_sampling_scratch_bytes_,
+                                                        sampling_scratch_, d_sampling_scratch_);
+        st != WARP_OK) {
+        return st;
     }
-    d_sampling_scratch_ = reinterpret_cast<void*>(samp_slice.value->va);
 
     const int max_forced_rows = std::max(1, backend_->max_logits_rows());
-    auto ft_slice =
-        scratch.alloc(static_cast<size_t>(max_forced_rows) * sizeof(int32_t), kStageFieldAlign);
-    if (!ft_slice.ok()) {
-        return ft_slice.status;
+    if (const warp_status_t st =
+            alloc_persistent_typed(scratch, static_cast<size_t>(max_forced_rows) * sizeof(int32_t),
+                                   forced_targets_scratch_, d_forced_targets_);
+        st != WARP_OK) {
+        return st;
     }
-    d_forced_targets_ = reinterpret_cast<int32_t*>(ft_slice.value->va);
-
-    auto fo_slice =
-        scratch.alloc(static_cast<size_t>(max_forced_rows) * sizeof(sampling::ForcedScoreRowOutput),
-                      kStageFieldAlign);
-    if (!fo_slice.ok()) {
-        return fo_slice.status;
+    if (const warp_status_t st = alloc_persistent_typed(
+            scratch, static_cast<size_t>(max_forced_rows) * sizeof(sampling::ForcedScoreRowOutput),
+            forced_outputs_scratch_, d_forced_outputs_);
+        st != WARP_OK) {
+        return st;
     }
-    d_forced_outputs_ = reinterpret_cast<sampling::ForcedScoreRowOutput*>(fo_slice.value->va);
 
     PinnedHostMemory& pinned_mgr = PinnedHostMemory::global();
     auto stg = pinned_mgr.reserve_unregistered(stage_layout_.total_bytes);

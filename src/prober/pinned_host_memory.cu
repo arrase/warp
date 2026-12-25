@@ -199,4 +199,8 @@ PinnedHostMemory::ReserveOutcome PinnedHostMemory::reserve_unregistered(size_t l
     return ReserveOutcome{CudaPinned(std::move(*raw.block)), WARP_OK, {}};
 }
 
+HostMlockedOutcome PinnedHostMemory::reserve_mlocked(size_t logical_size, const HostMlockOps* ops) {
+    return tracker_.reserve_mlocked(logical_size, ops);
+}
+
 } // namespace warp

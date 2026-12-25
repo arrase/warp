@@ -2,8 +2,6 @@
 
 #include "warp/attn/attn_types.hpp"
 #include "warp/checked_math.hpp"
-#include "warp/pinned_host_memory.hpp"
-#include "warp/vmm.hpp"
 #include "warp/warp_format.hpp"
 
 #include <cuda_runtime.h>
@@ -24,29 +22,32 @@ namespace warp::models::gemma4_12b {
 namespace {
 
 inline constexpr uint64_t kKvArenaVaCapacityBytes = 4ULL * kGiB;
+inline constexpr size_t kKvArenaMaxPages =
+    static_cast<size_t>(kKvArenaVaCapacityBytes / kVmmPageBytes);
 inline constexpr uint64_t kScratchAlign = 256ULL;
+inline constexpr size_t kKvMinHeadroomPages = 2U;
 
-class ScopedCudaStream {
-  public:
-    ScopedCudaStream() = default;
-    ~ScopedCudaStream() noexcept {
-        if (handle_ != nullptr) {
-            (void)cudaStreamSynchronize(handle_);
-            (void)cudaStreamDestroy(handle_);
-        }
-    }
-
-    ScopedCudaStream(const ScopedCudaStream&) = delete;
-    ScopedCudaStream& operator=(const ScopedCudaStream&) = delete;
-
-    [[nodiscard]] cudaError_t create() noexcept {
-        return cudaStreamCreateWithFlags(&handle_, cudaStreamNonBlocking);
-    }
-    [[nodiscard]] cudaStream_t get() const noexcept { return handle_; }
-
-  private:
-    cudaStream_t handle_ = nullptr;
+struct PersistentRopeTable {
+    kernels::RopeTab tab{};
+    ScopedPersistentScratch lo;
+    ScopedPersistentScratch hi;
 };
+
+[[nodiscard]] size_t compute_bounded_kv_max_pages(uint64_t required_bytes, int max_chunk_tokens,
+                                                  int block_tokens, int num_layers,
+                                                  bool enable_prefix_cache) noexcept {
+    const size_t req_pages = std::max<size_t>(
+        1U, static_cast<size_t>(round_up_u64(required_bytes, kVmmPageBytes) / kVmmPageBytes));
+    const uint64_t cow_bytes =
+        ceil_div_u64(static_cast<uint64_t>(max_chunk_tokens), static_cast<uint64_t>(block_tokens)) *
+        static_cast<uint64_t>(num_layers) * static_cast<uint64_t>(kKvSubBlock64KiB);
+    const size_t cow_pages =
+        static_cast<size_t>(round_up_u64(cow_bytes, kVmmPageBytes) / kVmmPageBytes) + 1U;
+    const size_t headroom = enable_prefix_cache
+                                ? std::max({kKvMinHeadroomPages, req_pages / 8U, cow_pages})
+                                : kKvMinHeadroomPages;
+    return std::min(kKvArenaMaxPages, req_pages + headroom);
+}
 
 [[nodiscard]] Result<const void*>
 resolve_bf16_tensor(const WarpTensorIndex& index, std::string_view name,
@@ -113,7 +114,7 @@ resolve_int4_tensor(const WarpTensorIndex& index, std::string_view name,
     });
 }
 
-[[nodiscard]] Result<kernels::RopeTab>
+[[nodiscard]] Result<PersistentRopeTable>
 build_and_upload_rope_table(ScratchArena& scratch, int head_dim, int rotary_pairs, double theta,
                             int64_t max_positions, cudaStream_t stream) {
     const size_t lo_count = kernels::rope_lo_floats(rotary_pairs);
@@ -123,33 +124,44 @@ build_and_upload_rope_table(ScratchArena& scratch, int head_dim, int rotary_pair
     if (const warp_status_t st =
             kernels::build_rope_table(head_dim, rotary_pairs, theta, max_positions, h_lo, h_hi);
         st != WARP_OK) {
-        return Result<kernels::RopeTab>::failure("failed to build RoPE table on host");
+        return Result<PersistentRopeTable>::failure("failed to build RoPE table on host");
     }
 
-    auto lo_slice = scratch.alloc(lo_count * sizeof(float), kScratchAlign);
-    if (!lo_slice.ok()) {
-        return Result<kernels::RopeTab>::failure("VA_Scratch exhausted allocating RoPE lo table");
+    auto lo_alloc =
+        ScopedPersistentScratch::allocate(scratch, lo_count * sizeof(float), kScratchAlign);
+    if (!lo_alloc.ok()) {
+        return Result<PersistentRopeTable>::failure(std::format(
+            "VA_Scratch persistent slice exhausted allocating RoPE lo table: {}", lo_alloc.error));
     }
-    auto hi_slice = scratch.alloc(hi_count * sizeof(float), kScratchAlign);
-    if (!hi_slice.ok()) {
-        return Result<kernels::RopeTab>::failure("VA_Scratch exhausted allocating RoPE hi table");
+    auto hi_alloc =
+        ScopedPersistentScratch::allocate(scratch, hi_count * sizeof(float), kScratchAlign);
+    if (!hi_alloc.ok()) {
+        return Result<PersistentRopeTable>::failure(std::format(
+            "VA_Scratch persistent slice exhausted allocating RoPE hi table: {}", hi_alloc.error));
     }
 
-    auto* d_lo = reinterpret_cast<float*>(lo_slice.value->va);
-    auto* d_hi = reinterpret_cast<float*>(hi_slice.value->va);
+    auto* d_lo = reinterpret_cast<float*>(lo_alloc.value->va());
+    auto* d_hi = reinterpret_cast<float*>(hi_alloc.value->va());
     if (cudaMemcpyAsync(d_lo, h_lo.data(), lo_count * sizeof(float), cudaMemcpyHostToDevice,
                         stream) != cudaSuccess ||
         cudaMemcpyAsync(d_hi, h_hi.data(), hi_count * sizeof(float), cudaMemcpyHostToDevice,
-                        stream) != cudaSuccess) {
-        return Result<kernels::RopeTab>::failure("failed to upload RoPE tables to VA_Scratch");
+                        stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        return Result<PersistentRopeTable>::failure(
+            "failed to upload RoPE tables to VA_Scratch persistent slice");
     }
 
-    return Result<kernels::RopeTab>::success(kernels::RopeTab{
-        .lo = d_lo,
-        .hi = d_hi,
-        .head_dim = head_dim,
-        .rotary_pairs = rotary_pairs,
-        .max_positions = max_positions,
+    return Result<PersistentRopeTable>::success(PersistentRopeTable{
+        .tab =
+            kernels::RopeTab{
+                .lo = d_lo,
+                .hi = d_hi,
+                .head_dim = head_dim,
+                .rotary_pairs = rotary_pairs,
+                .max_positions = max_positions,
+            },
+        .lo = std::move(*lo_alloc.value),
+        .hi = std::move(*hi_alloc.value),
     });
 }
 
@@ -157,6 +169,10 @@ build_and_upload_rope_table(ScratchArena& scratch, int head_dim, int rotary_pair
 
 Result<std::unique_ptr<Gemma4_12bWeights>>
 Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
+    if (options.runtime == nullptr) {
+        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
+            "Gemma4_12bOptions::runtime must not be null");
+    }
     if (options.warp_path.empty()) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
             "Gemma4_12bOptions::warp_path must not be empty");
@@ -201,75 +217,15 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
                         options.scheduler.max_context_tokens, cfg.dims.max_position_embeddings));
     }
 
+    core::PipelineARuntime& rt = *options.runtime;
+
     auto out = std::make_unique<Gemma4_12bWeights>(PrivateTag{});
+    out->runtime_ = options.runtime;
     out->vocab_ = std::move(*vocab_res.value);
     out->config_ = std::move(*cfg_res.value);
-
-    if (options.preprobed_result != nullptr) {
-        if (options.preprobed_result->struct_size != sizeof(warp_prober_result_t) ||
-            options.preprobed_result->device_index != options.device_index ||
-            options.preprobed_result->sm_count == 0U ||
-            options.preprobed_result->vram_total_bytes == 0ULL) {
-            return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-                "Gemma4_12bOptions::preprobed_result is invalid or mismatches device_index");
-        }
-        out->prober_result_ = *options.preprobed_result;
-    } else {
-        // Probe real hardware & derive TierBudget + roofline INT4 crossover.
-        warp_prober_options_t probe_opts{};
-        probe_opts.struct_size = sizeof(warp_prober_options_t);
-        probe_opts.device_index = options.device_index;
-        probe_opts.flags = WARP_PROBER_FLAG_NONE;
-        out->prober_result_.struct_size = sizeof(warp_prober_result_t);
-        if (const warp_status_t st = warp_prober_run(&probe_opts, &out->prober_result_);
-            st != WARP_OK) {
-            return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-                std::format("warp_prober_run failed (status={})", static_cast<int>(st)));
-        }
-    }
-
-    const TierBudgetOutcome tb_out = compute_tier_budget(TierBudgetInput{
-        .vram_total_bytes = out->prober_result_.vram_total_bytes,
-        .vram_free_bytes = out->prober_result_.vram_free_bytes,
-        .desktop_reserve_bytes = out->prober_result_.desktop_reserve_bytes,
-        .sm_count = out->prober_result_.sm_count,
-    });
-    if (!tb_out.ok()) {
-        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-            "compute_tier_budget failed for detected GPU");
-    }
-    out->tier_budget_ = *tb_out.budget;
     out->int4_cal_ = kernels::calibrate_int4_gemm_from_roofline(
-        static_cast<int>(out->prober_result_.sm_count), out->prober_result_.bf16_tflops,
-        out->prober_result_.int8_tops);
-
-    (void)PinnedHostMemory::global(out->prober_result_.max_pinned_ram_budget_bytes);
-
-    auto vmm_ops_res = make_cuda_vmm_driver_ops(options.device_index);
-    if (!vmm_ops_res.ok()) {
-        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-            std::format("make_cuda_vmm_driver_ops failed: {}", vmm_ops_res.error));
-    }
-    out->vmm_ops_ = *vmm_ops_res.value;
-
-    ScopedCudaStream init_stream;
-    if (init_stream.create() != cudaSuccess) {
-        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-            "failed to create init CUDA stream");
-    }
-
-    PhysicalPageReservoirConfig res_cfg =
-        make_cuda_reservoir_config(out->tier_budget_, out->prober_result_.desktop_reserve_bytes,
-                                   reinterpret_cast<VmmStreamHandle>(init_stream.get()));
-    auto res_out = PhysicalPageReservoir::create(out->vmm_ops_, std::move(res_cfg));
-    if (!res_out.ok()) {
-        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-            std::format("PhysicalPageReservoir::create failed: {}", res_out.error));
-    }
-    out->reservoir_ = std::move(*res_out.value);
-    out->quiescer_ = std::make_unique<StreamQuiescer>(out->vmm_ops_);
-    out->graphs_budget_ =
-        std::make_unique<CudaGraphsPoolBudget>(out->tier_budget_.cuda_graphs_pool_bytes);
+        static_cast<int>(rt.prober_result().sm_count), rt.prober_result().bf16_tflops,
+        rt.prober_result().int8_tops);
 
     // Configure SWA and Global attention layouts (Phase 06 Gate A winners).
     out->swa_attn_cfg_ = attn::AttnLayerConfig{
@@ -347,7 +303,7 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
     }
 
     const uint64_t dense_va_bytes = round_up_u64(dense_load_bytes, kVmmPageBytes);
-    auto dense_arena_res = VirtualArena::create(*out->reservoir_, *out->quiescer_,
+    auto dense_arena_res = VirtualArena::create(rt.reservoir(), rt.quiescer(),
                                                 VirtualArenaConfig{.virtual_bytes = dense_va_bytes,
                                                                    .trailing_guard_pages = 1U,
                                                                    .internal_guard_pages = {}});
@@ -385,7 +341,7 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         emb_base = static_cast<const std::byte*>(out->embed_pinned_arena_.device_ptr());
     } else {
         const uint64_t emb_va_bytes = round_up_u64(emb_sec->size, kVmmPageBytes);
-        auto emb_arena_res = VirtualArena::create(*out->reservoir_, *out->quiescer_,
+        auto emb_arena_res = VirtualArena::create(rt.reservoir(), rt.quiescer(),
                                                   VirtualArenaConfig{.virtual_bytes = emb_va_bytes,
                                                                      .trailing_guard_pages = 1U,
                                                                      .internal_guard_pages = {}});
@@ -410,34 +366,41 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         emb_base = reinterpret_cast<const std::byte*>(out->embed_vram_arena_.base_va());
     }
 
-    // Create demand-paged SWA & Global KV arenas + 224 MiB ScratchArena.
-    auto swa_kv_res = KvArena::create(*out->reservoir_, *out->quiescer_,
+    // Create demand-paged SWA & Global KV arenas bounded to configured (max_batch,
+    // max_context_tokens) plus prefix-cache CoW burst headroom so co-resident models are not
+    // starved while avoiding WARP_REFUSED_CAPACITY on SWA ring wrap-around CoW.
+    const uint64_t swa_req_bytes = attn::estimate_model_kv_bytes(
+        out->config_.num_swa_layers, out->swa_attn_cfg_, 0, out->global_attn_cfg_,
+        options.scheduler.max_context_tokens, options.scheduler.max_batch);
+    const uint64_t global_req_bytes = attn::estimate_model_kv_bytes(
+        0, out->swa_attn_cfg_, out->config_.num_global_layers, out->global_attn_cfg_,
+        options.scheduler.max_context_tokens, options.scheduler.max_batch);
+    const size_t swa_max_pages = compute_bounded_kv_max_pages(
+        swa_req_bytes, options.scheduler.max_chunk_tokens, swa_geom.block_tokens,
+        out->config_.num_swa_layers, options.scheduler.enable_prefix_cache);
+    const size_t global_max_pages = compute_bounded_kv_max_pages(
+        global_req_bytes, options.scheduler.max_chunk_tokens, global_geom.block_tokens,
+        out->config_.num_global_layers, options.scheduler.enable_prefix_cache);
+
+    auto swa_kv_res = KvArena::create(rt.reservoir(), rt.quiescer(),
                                       KvArenaConfig{.va_capacity_bytes = kKvArenaVaCapacityBytes,
-                                                    .sub_block_bytes = kKvSubBlock64KiB});
+                                                    .sub_block_bytes = kKvSubBlock64KiB,
+                                                    .max_pages = swa_max_pages});
     if (!swa_kv_res.ok()) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
             std::format("failed to create SWA KvArena: {}", swa_kv_res.error));
     }
     out->swa_kv_arena_ = std::move(*swa_kv_res.value);
 
-    auto global_kv_res = KvArena::create(*out->reservoir_, *out->quiescer_,
+    auto global_kv_res = KvArena::create(rt.reservoir(), rt.quiescer(),
                                          KvArenaConfig{.va_capacity_bytes = kKvArenaVaCapacityBytes,
-                                                       .sub_block_bytes = kKvSubBlock64KiB});
+                                                       .sub_block_bytes = kKvSubBlock64KiB,
+                                                       .max_pages = global_max_pages});
     if (!global_kv_res.ok()) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
             std::format("failed to create Global KvArena: {}", global_kv_res.error));
     }
     out->global_kv_arena_ = std::move(*global_kv_res.value);
-
-    auto scratch_res = ScratchArena::create(
-        *out->reservoir_, *out->quiescer_,
-        ScratchArenaConfig{.slab_bytes = out->tier_budget_.va_scratch_bytes,
-                           .encoder_region_bytes = kVmmDefaultEncoderRegionBytes});
-    if (!scratch_res.ok()) {
-        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-            std::format("failed to create ScratchArena: {}", scratch_res.error));
-    }
-    out->scratch_arena_ = std::move(*scratch_res.value);
 
     // Resolve all tensor pointers strictly from tensors.index.
     const auto* dense_base = reinterpret_cast<const std::byte*>(out->dense_arena_.base_va());
@@ -581,7 +544,7 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         lw.down_proj = *down.value;
     }
 
-    // Build and upload SWA & Global RoPE tables into VA_Scratch.
+    // Build and upload SWA & Global RoPE tables into VA_Scratch's non-aliased persistent slice.
     const int swa_rot_pairs = static_cast<int>(std::llround(
         static_cast<double>(out->config_.head_dim / 2) * out->config_.rope.sliding_partial_factor));
     const int global_rot_pairs =
@@ -589,37 +552,26 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
                                       out->config_.rope.full_partial_factor));
 
     auto swa_rope = build_and_upload_rope_table(
-        out->scratch_arena_, out->config_.head_dim, swa_rot_pairs, out->config_.rope.sliding_theta,
-        options.scheduler.max_context_tokens, init_stream.get());
+        rt.scratch_arena(), out->config_.head_dim, swa_rot_pairs, out->config_.rope.sliding_theta,
+        options.scheduler.max_context_tokens, rt.compute_stream());
     if (!swa_rope.ok()) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(std::move(swa_rope.error));
     }
-    out->swa_rope_tab_ = *swa_rope.value;
+    out->swa_rope_tab_ = swa_rope.value->tab;
+    out->swa_rope_lo_scratch_ = std::move(swa_rope.value->lo);
+    out->swa_rope_hi_scratch_ = std::move(swa_rope.value->hi);
 
     auto global_rope = build_and_upload_rope_table(
-        out->scratch_arena_, out->config_.global_head_dim, global_rot_pairs,
-        out->config_.rope.full_theta, options.scheduler.max_context_tokens, init_stream.get());
+        rt.scratch_arena(), out->config_.global_head_dim, global_rot_pairs,
+        out->config_.rope.full_theta, options.scheduler.max_context_tokens, rt.compute_stream());
     if (!global_rope.ok()) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(std::move(global_rope.error));
     }
-    out->global_rope_tab_ = *global_rope.value;
+    out->global_rope_tab_ = global_rope.value->tab;
+    out->global_rope_lo_scratch_ = std::move(global_rope.value->lo);
+    out->global_rope_hi_scratch_ = std::move(global_rope.value->hi);
 
-    // Initialize cuBLASLt workspace, pipeline, and prepare lm_head GEMM on real weights.
-    const CublasLtWorkspaceLayout ws_layout = derive_cublaslt_workspace_layout(out->tier_budget_);
-    auto ws_res = CudaDeviceArena::allocate(ws_layout.per_workspace_bytes);
-    if (!ws_res.ok()) {
-        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-            std::format("failed to allocate cuBLASLt workspace: {}", ws_res.error));
-    }
-    out->cublaslt_workspace_ = std::move(*ws_res.value);
-    if (const warp_status_t st = out->cublaslt_pipeline_.init(
-            CublasLtSession::shared(), static_cast<std::byte*>(out->cublaslt_workspace_.data()),
-            out->cublaslt_workspace_.size());
-        st != WARP_OK) {
-        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-            std::format("CublasLtPipelineState::init failed (status={})", static_cast<int>(st)));
-    }
-
+    // Prepare lm_head GEMM on the shared Pipeline A cuBLASLt executor.
     out->lm_head_key_ = CublasLtAlgoKey{
         .precision = out->uses_mxfp8_lm_head_ ? CublasLtPrecision::MXFP8 : CublasLtPrecision::BF16,
         .n = vocab_u64,
@@ -633,30 +585,16 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         .weight_sample = out->uses_mxfp8_lm_head_ ? out->lm_head_mxfp8_.codes : out->lm_head_bf16_,
         .weight_scale_sample = out->uses_mxfp8_lm_head_ ? out->lm_head_mxfp8_.scales : nullptr,
     };
-    if (const warp_status_t st = out->cublaslt_executor_.prepare_one(out->cublaslt_pipeline_,
-                                                                     lm_spec, init_stream.get());
+    if (const warp_status_t st = rt.cublaslt_executor().prepare_one(rt.cublaslt_pipeline(), lm_spec,
+                                                                    rt.compute_stream());
         st != WARP_OK) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(std::format(
             "CublasLtExecutor::prepare_one failed for lm_head (status={})", static_cast<int>(st)));
     }
-    if (cudaStreamSynchronize(init_stream.get()) != cudaSuccess) {
+    if (cudaStreamSynchronize(rt.compute_stream()) != cudaSuccess) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-            "failed to synchronize init stream after weight/RoPE/cuBLASLt setup");
+            "failed to synchronize compute stream after weight/RoPE/cuBLASLt setup");
     }
-
-    size_t free_now = 0U;
-    size_t total_now = 0U;
-    if (cudaMemGetInfo(&free_now, &total_now) != cudaSuccess) {
-        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
-            "cudaMemGetInfo failed after Gemma 4 weight load");
-    }
-    const uint64_t pinned_mmu = PinnedHostMemory::global().active_mmu_vram_overhead_bytes();
-    const uint64_t reserved = out->prober_result_.desktop_reserve_bytes + pinned_mmu +
-                              out->tier_budget_.cuda_graphs_pool_bytes;
-    const uint64_t avail_vram = sat_sub_u64(static_cast<uint64_t>(free_now), reserved);
-    const uint64_t live_cap = 1ULL + static_cast<uint64_t>(out->reservoir_->created_pages()) +
-                              (avail_vram / kVmmPageBytes);
-    out->reservoir_->set_max_pages(std::min(out->reservoir_->max_pages(), live_cap));
 
     const uint64_t vram_weights_bytes =
         (out->dense_arena_.mapped_pages() + out->embed_vram_arena_.mapped_pages()) * kVmmPageBytes;

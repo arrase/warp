@@ -39,7 +39,7 @@ from warp_bench.nvml_helper import (
     collect_process_tree_pids,
     is_throttled,
 )
-from warp_bench.sse_client import KeepAliveHttpClient, StreamMetrics
+from warp_bench.sse_client import HttpStatusError, KeepAliveHttpClient, StreamMetrics
 
 L3_VALID_CASES = (
     "pp512",
@@ -49,6 +49,16 @@ L3_VALID_CASES = (
     "tg128_b1_llg_json",
     "tg128_b1_llg_tools",
 )
+PPLX_DECIDER_MODEL_ID = "pplx-decider:4b"
+L3_PPLX_VALID_CASES = (
+    "classify_short_noul",
+    "classify_choice_4",
+    "classify_opts_255",
+    "classify_multi_sep",
+    "classify_multi_iso",
+)
+L3_PPLX_COEXIST_CASE = "coexist_12b_pplx"
+L3_PPLX_ALL_CASES = (*L3_PPLX_VALID_CASES, L3_PPLX_COEXIST_CASE)
 
 L3_DECODE_OVERHEAD_LIMIT_PCT = 2.0
 L3_TTFT_OVERHEAD_LIMIT_MS = 1.5
@@ -56,6 +66,8 @@ L3_TTFT_OVERHEAD_LIMIT_MS = 1.5
 # Derived from benchmarks/baselines/rtx5060ti_16g/l2_gemma4_12b.json (Option A MXFP8 lm_head + INT4 dense).
 GEMMA4_12B_ACTIVE_WEIGHT_BYTES = 7_169_384_293
 GEMMA4_12B_KV_BYTES_PER_TOKEN = 335_504
+# Derived from pplx-decider:4b.warp dense + readout VirtualArena weights (2.408 GiB).
+PPLX_DECIDER_ACTIVE_WEIGHT_BYTES = 2_585_356_288
 
 _BYTES_PER_MIB = 1024.0 * 1024.0
 _MIN_OVERHEAD_BASE = 1e-12
@@ -64,6 +76,21 @@ _MIN_DECODE_TOKENS = 2
 _COLD_PROMPT_OVERHEAD_RESERVE = 34
 _STDERR_TAIL_BYTES = 2048
 _UNIT_TOK_S = "tok/s"
+_UNIT_REQ_S = "req/s"
+_UNIT_Q_S = "q/s"
+_PPLX_SHORT_SLA_32G_MS = 3.0
+_PPLX_SHORT_SLA_HIGH_BW_MS = 9.0
+_PPLX_SHORT_SLA_5060TI_MS = 12.0
+_PPLX_HIGH_BW_THRESHOLD_GBS = 600.0
+_PPLX_32G_VRAM_THRESHOLD_MIB = 26_624.0
+_PPLX_HIGH_SM_THRESHOLD = 64
+_PPLX_MIN_SHORT_PASSES = 15
+_PPLX_DEFAULT_PASSES_THRESHOLD = 5
+_PPLX_OPTS_255_COUNT = 255
+_PPLX_OPTS_255_TARGET_INDEX = 137
+_PPLX_MULTI_QUESTION_COUNT = 8
+_PPLX_MULTI_STATE_WORDS = 360
+_PPLX_32G_PLUS_TIERS = frozenset({"32G", "48G", "96G"})
 _PROMPT_WORDS = (
     "alpha",
     "amber",
@@ -217,6 +244,7 @@ _LLG_TOOLS_DEFS: list[dict[str, Any]] = [
 ]
 
 _PROM_METRIC_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(\S+)")
+_PROM_MODEL_LABEL_RE = re.compile(r'\bmodel="((?:\\.|[^"\\])*)"')
 _VMHWM_RE = re.compile(r"^VmHWM:\s+(\d+)\s+kB$")
 
 
@@ -234,6 +262,7 @@ class ServeBenchConfig:
     url: str | None = None
     warp_bin: Path | None = None
     model_path: Path | None = None
+    extra_model_paths: tuple[Path, ...] = ()
     bind: str = "127.0.0.1"
     port: int = 8080
     api_key: str | None = None
@@ -241,7 +270,7 @@ class ServeBenchConfig:
     server_args: tuple[str, ...] = ()
     startup_timeout_s: float = 180.0
     model_id: str | None = None
-    cases: tuple[str, ...] = L3_VALID_CASES
+    cases: tuple[str, ...] | None = None
     warmup: int = 1
     passes: int = 5
     max_tokens: int = 128
@@ -270,6 +299,10 @@ class _RunContext:
     gddr7_bw_gbs: float
     active_weight_bytes: int | None
     l2_baseline: dict[str, Any] | None
+    tier: str | None = None
+    vram_usable_mib: float = 0.0
+    sm_count: int = 0
+    coexist_chat_model_id: str = DEFAULT_L2_MODEL_ID
     nonce_counter: int = 1
     extra_body: dict[str, Any] = field(default_factory=dict)
 
@@ -305,20 +338,72 @@ def compute_stats(samples: list[float]) -> BenchStats:
     )
 
 
-def parse_l3_case_filter(csv: str | None) -> tuple[str, ...]:
+def default_l3_cases(model_id: str | None, *, has_extra_models: bool = False) -> tuple[str, ...]:
+    """Return the default L3 case list for a target model."""
+    if model_id == PPLX_DECIDER_MODEL_ID:
+        return L3_PPLX_ALL_CASES if has_extra_models else L3_PPLX_VALID_CASES
+    return L3_VALID_CASES
+
+
+def _split_raw_cases(csv: str) -> tuple[str, ...]:
+    tokens = [raw.strip() for raw in csv.split(",")]
+    if not tokens or any(not tok for tok in tokens):
+        raise ValueError("--cases must not contain empty entries")
+    return tuple(tokens)
+
+
+def parse_l3_case_filter(
+    csv: str | None,
+    *,
+    model_id: str | None = None,
+    has_extra_models: bool = False,
+) -> tuple[str, ...]:
     """Validate and normalize a comma-separated L3 case filter."""
+    valid_cases = L3_PPLX_ALL_CASES if model_id == PPLX_DECIDER_MODEL_ID else L3_VALID_CASES
     if not csv:
-        return L3_VALID_CASES
+        return default_l3_cases(model_id, has_extra_models=has_extra_models)
     seen: set[str] = set()
-    for raw in csv.split(","):
-        token = raw.strip()
-        if not token:
-            raise ValueError("--cases must not contain empty entries")
-        if token not in L3_VALID_CASES:
-            valid = ", ".join(L3_VALID_CASES)
+    for token in _split_raw_cases(csv):
+        if token not in valid_cases:
+            valid = ", ".join(valid_cases)
             raise ValueError(f"unsupported --cases entry {token!r} (expected subset of: {valid})")
         seen.add(token)
-    return tuple(case for case in L3_VALID_CASES if case in seen)
+    return tuple(case for case in valid_cases if case in seen)
+
+
+def compute_pplx_short_classify_sla_ms(
+    *,
+    tier: str | None,
+    vram_usable_mib: float,
+    sm_count: int,
+    gddr7_bw_gbs: float,
+) -> float:
+    """Compute tier- and bandwidth-grounded P0-System1 short-prompt classify SLA (ms)."""
+    if tier in _PPLX_32G_PLUS_TIERS or (tier is None and vram_usable_mib >= _PPLX_32G_VRAM_THRESHOLD_MIB):
+        return _PPLX_SHORT_SLA_32G_MS
+    if (math.isfinite(gddr7_bw_gbs) and gddr7_bw_gbs >= _PPLX_HIGH_BW_THRESHOLD_GBS) or (
+        gddr7_bw_gbs <= 0.0 and sm_count >= _PPLX_HIGH_SM_THRESHOLD
+    ):
+        return _PPLX_SHORT_SLA_HIGH_BW_MS
+    return _PPLX_SHORT_SLA_5060TI_MS
+
+
+def compute_classify_mbu_pct(
+    latency_p50_ms: float,
+    gddr7_bw_gbs: float,
+    active_weight_bytes: int,
+) -> float | None:
+    """Compute single-pass classify MBU% matching warp::compute_l2_classify_mbu_pct."""
+    if (
+        not math.isfinite(latency_p50_ms)
+        or latency_p50_ms <= 0.0
+        or not math.isfinite(gddr7_bw_gbs)
+        or gddr7_bw_gbs <= 0.0
+        or active_weight_bytes <= 0
+    ):
+        return None
+    achieved_bw_gbs = float(active_weight_bytes) / (latency_p50_ms * 1e6)
+    return (achieved_bw_gbs / gddr7_bw_gbs) * 100.0
 
 
 def default_cold_word_budget(target_tokens: int) -> int:
@@ -537,15 +622,47 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
     return values
 
 
-async def scrape_prometheus_metrics(client: KeepAliveHttpClient) -> dict[str, float]:
-    """Fetch GET /metrics and return parsed numeric gauges (empty dict if unavailable)."""
+def parse_prometheus_model_metric(text: str, metric_name: str, model_id: str) -> float | None:
+    """Extract a numeric Prometheus metric matching metric_name and label model=<model_id>."""
+    prefix = f"{metric_name}{{"
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or not line.startswith(prefix):
+            continue
+        brace_end = line.find("}")
+        if brace_end == -1:
+            continue
+        label_match = _PROM_MODEL_LABEL_RE.search(line[len(prefix) : brace_end])
+        if not label_match:
+            continue
+        parsed_model = label_match.group(1).replace('\\"', '"').replace("\\\\", "\\")
+        if parsed_model != model_id:
+            continue
+        rest = line[brace_end + 1 :].strip().split(None, 1)
+        if not rest:
+            continue
+        try:
+            val = float(rest[0])
+        except ValueError:
+            continue
+        if math.isfinite(val):
+            return val
+    return None
+
+
+async def scrape_prometheus_text(client: KeepAliveHttpClient) -> str:
+    """Fetch raw GET /metrics text (empty string if unavailable)."""
     try:
         status, text = await client.get_text("/metrics")
     except (OSError, ValueError):
-        return {}
-    if status != _HTTP_OK:
-        return {}
-    return parse_prometheus_metrics(text)
+        return ""
+    return text if status == _HTTP_OK else ""
+
+
+async def scrape_prometheus_metrics(client: KeepAliveHttpClient) -> dict[str, float]:
+    """Fetch GET /metrics and return parsed numeric gauges (empty dict if unavailable)."""
+    text = await scrape_prometheus_text(client)
+    return parse_prometheus_metrics(text) if text else {}
 
 
 def _find_metric_by_suffix(metrics: dict[str, float], *suffixes: str) -> float | None:
@@ -677,6 +794,7 @@ def resolve_run_metadata(
 
     resolved_model_id, model_sha256 = _resolve_model_identity(config.model_path, config.model_id, base)
     pci_bus_id = probe_data.get("pci_bus_id")
+    tier = probe_data.get("tier")
     return {
         "schema_version": 1,
         "git_sha": _detect_git_sha(),
@@ -691,6 +809,7 @@ def resolve_run_metadata(
         "cpu_isa": _pick_str_meta(probe_data, base, "cpu_isa"),
         "prober_roofline": roofline if isinstance(roofline, dict) else None,
         "pci_bus_id": pci_bus_id if isinstance(pci_bus_id, str) else None,
+        "tier": tier if isinstance(tier, str) else None,
         "model_id": resolved_model_id,
         "model_sha256": model_sha256,
     }
@@ -828,6 +947,8 @@ def _launch_warp_server(
         "--model",
         str(config.model_path.resolve()),
     ]
+    for extra_path in config.extra_model_paths:
+        cmd.extend(["--model", str(extra_path.resolve())])
     if config.api_key:
         cmd.extend(["--api-key", config.api_key])
     cmd.extend(config.server_args)
@@ -842,19 +963,41 @@ def _launch_warp_server(
     return proc, url
 
 
-async def _detect_model_id_from_server(client: KeepAliveHttpClient) -> str | None:
+async def _detect_model_ids_from_server(client: KeepAliveHttpClient) -> list[str]:
     try:
         status, data = await client.get_json("/v1/models")
     except (OSError, ValueError):
-        return None
+        return []
     if status != _HTTP_OK or not isinstance(data, dict):
-        return None
+        return []
     items = data.get("data")
-    if isinstance(items, list) and items and isinstance(items[0], dict):
-        mid = items[0].get("id")
-        if isinstance(mid, str) and mid:
+    if not isinstance(items, list):
+        return []
+    return [item["id"] for item in items if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]]
+
+
+async def _detect_model_id_from_server(client: KeepAliveHttpClient) -> str | None:
+    ids = await _detect_model_ids_from_server(client)
+    return ids[0] if ids else None
+
+
+async def _resolve_coexist_chat_model_id(
+    client: KeepAliveHttpClient,
+    extra_model_paths: tuple[Path, ...],
+    primary_model_id: str,
+) -> str:
+    for extra_path in extra_model_paths:
+        if extra_path.is_file():
+            try:
+                detected = read_warp_model_id(extra_path)
+            except (OSError, ValueError):
+                detected = None
+            if detected and detected != primary_model_id:
+                return detected
+    for mid in await _detect_model_ids_from_server(client):
+        if mid != primary_model_id:
             return mid
-    return None
+    return DEFAULT_L2_MODEL_ID
 
 
 def _make_l3_case(  # noqa: PLR0913
@@ -869,6 +1012,7 @@ def _make_l3_case(  # noqa: PLR0913
     pinned_ram_peak_mib: float,
     rss_peak_mib: float,
     mbu_pct: float | None = None,
+    sla_limit: float | None = None,
 ) -> dict[str, Any]:
     return {
         "ddr_bw_pct": None,
@@ -885,7 +1029,7 @@ def _make_l3_case(  # noqa: PLR0913
         "p99": stats.p99,
         "pinned_ram_peak_mib": pinned_ram_peak_mib,
         "rss_peak_mib": rss_peak_mib,
-        "sla_limit": None,
+        "sla_limit": sla_limit,
         "suite": "serve",
         "telemetry": poll.telemetry.to_dict() if nvml_available else None,
         "unit": unit,
@@ -1338,9 +1482,410 @@ def _validate_serve_config(config: ServeBenchConfig) -> None:
         raise ValueError("--passes must be >= 1")
     if config.max_tokens < 1:
         raise ValueError("--max-tokens must be >= 1")
+    if config.cases is not None:
+        if not config.cases or any(not tok.strip() for tok in config.cases):
+            raise ValueError("--cases must not contain empty entries")
+        if config.warp_bin is not None and L3_PPLX_COEXIST_CASE in config.cases and not config.extra_model_paths:
+            raise ValueError(f"--cases {L3_PPLX_COEXIST_CASE!r} with --warp-bin requires --extra-model-path")
+
+
+def _build_classify_short_noul_payload(model_id: str) -> dict[str, Any]:
+    return {
+        "model": model_id,
+        "mode": "separate",
+        "state": "What is the current share price of NVIDIA right now?",
+        "questions": {
+            "needs_web": {
+                "type": "noul",
+                "instructions": "Does this query require live external data?",
+            }
+        },
+    }
+
+
+def _build_classify_choice_4_payload(model_id: str) -> dict[str, Any]:
+    return {
+        "model": model_id,
+        "mode": "separate",
+        "state": "Compute the eigenvalues of a 4x4 symmetric tridiagonal matrix in Python.",
+        "questions": {
+            "route": {
+                "type": "choice",
+                "instructions": "Select the best execution route.",
+                "criteria": {
+                    "local": "Answer directly from parametric knowledge",
+                    "search": "Fetch fresh web results first",
+                    "reason": "Multi-step mathematical derivation",
+                    "code": "Run Python code to compute the result",
+                },
+            }
+        },
+    }
+
+
+def _build_classify_opts_255_payload(model_id: str) -> dict[str, Any]:
+    return {
+        "model": model_id,
+        "mode": "separate",
+        "state": (
+            "A team is profiling warp-level FP8 and NVFP4 GEMM tensor core throughput on NVIDIA Blackwell "
+            "sm_120 using cuBLASLt and custom PTX epilogues."
+        ),
+        "questions": {
+            "topic_255": {
+                "type": "choice",
+                "instructions": "Pick the single best matching fine-grained topic tag.",
+                "criteria": {
+                    f"tag_{i:03d}": (
+                        "GPU tensor-core GEMM and CUDA kernel optimization"
+                        if i == _PPLX_OPTS_255_TARGET_INDEX
+                        else f"Fine-grained catalog category {i:03d}"
+                    )
+                    for i in range(_PPLX_OPTS_255_COUNT)
+                },
+            }
+        },
+    }
+
+
+def _build_classify_multi_payload(model_id: str, *, mode: str) -> dict[str, Any]:
+    n_words = len(_PROMPT_WORDS)
+    body = " ".join(_PROMPT_WORDS[(i * 7 + 3) % n_words] for i in range(_PPLX_MULTI_STATE_WORDS))
+    state = (
+        "Incident #9021: API gateway p99 latency rose from 22 ms to 410 ms after deploying "
+        "TLS session ticket rotation; 1.8% of /v1/classify requests returned HTTP 502. "
+        f"Trace summary: {body}."
+    )
+    questions: dict[str, Any] = {
+        "severity": {
+            "type": "choice",
+            "instructions": "Classify incident severity.",
+            "criteria": {
+                "sev1": "Full service outage affecting all users",
+                "sev2": "Partial degradation or elevated 5xx errors",
+                "sev3": "Minor non-customer-facing regression",
+                "sev4": "Informational alert with no user impact",
+            },
+        },
+        "complexity": {
+            "type": "score",
+            "instructions": "Score debugging complexity from 0 to 4.",
+            "criteria": [
+                "Trivial configuration typo",
+                "Single-service log inspection",
+                "Cross-component networking or TLS diagnosis",
+                "Deep kernel or distributed consensus debugging",
+                "Novel hardware or silicon errata investigation",
+            ],
+        },
+        "rollback": {
+            "type": "noul",
+            "instructions": "Should the recent deployment be rolled back immediately?",
+        },
+        "customer_impact": {
+            "type": "noul",
+            "instructions": "Are external customers directly impacted by HTTP 502 errors?",
+        },
+        "owner_team": {
+            "type": "choice",
+            "instructions": "Route incident to the primary owning team.",
+            "criteria": {
+                "edge": "API gateway and TLS termination",
+                "runtime": "Inference engine and GPU scheduling",
+                "storage": "Model registry and disk I/O",
+                "security": "Authentication and key management",
+            },
+        },
+        "urgency": {
+            "type": "score",
+            "instructions": "Rate response urgency from 0 to 3.",
+            "criteria": ["Backlog", "Next business day", "Same day", "Page on-call immediately"],
+        },
+        "needs_postmortem": {
+            "type": "noul",
+            "instructions": "Does this incident require a formal postmortem review?",
+        },
+        "root_cause_area": {
+            "type": "choice",
+            "instructions": "Identify the most likely root cause subsystem.",
+            "criteria": {
+                "tls": "TLS handshake or session ticket rotation",
+                "gpu": "CUDA kernel or VRAM allocation",
+                "dns": "Service discovery or DNS resolution",
+                "client": "Malformed caller payload",
+            },
+        },
+    }
+    return {
+        "model": model_id,
+        "mode": mode,
+        "state": state,
+        "questions": questions,
+    }
+
+
+@dataclass(frozen=True)
+class _ClassifyCaseSpec:
+    key: str
+    payload: dict[str, Any]
+    rate_suffix: str
+    rate_metric: str
+    rate_unit: str
+    rate_numerator: float = 1.0
+    is_short: bool = False
+    report_mbu: bool = False
+    has_short_sla: bool = False
+
+
+async def _send_classify(client: KeepAliveHttpClient, payload: dict[str, Any]) -> float:
+    elapsed_ms, status_code, body = await client.post_json("/v1/classify", payload)
+    if status_code != _HTTP_OK:
+        detail = body if isinstance(body, str) else json.dumps(body)
+        raise HttpStatusError(status_code, detail)
+    if not isinstance(body, dict):
+        raise ValueError("/v1/classify response must be a JSON object")
+    return elapsed_ms
+
+
+def _resolve_classify_mbu(
+    ctx: _RunContext,
+    l2_case_id: str,
+    latency_p50_ms: float,
+    metrics_text: str,
+) -> float | None:
+    if ctx.gddr7_bw_gbs <= 0.0 or latency_p50_ms <= 0.0:
+        return None
+    if ctx.active_weight_bytes is not None:
+        return compute_classify_mbu_pct(latency_p50_ms, ctx.gddr7_bw_gbs, ctx.active_weight_bytes)
+    if ctx.l2_baseline is not None:
+        base_bw = _extract_gddr7_bw(ctx.l2_baseline)
+        for base_case in ctx.l2_baseline.get("cases", ()):
+            if isinstance(base_case, dict) and base_case.get("id") == l2_case_id:
+                base_mbu = base_case.get("mbu_pct")
+                base_p50 = base_case.get("p50")
+                if (
+                    isinstance(base_mbu, (int, float))
+                    and isinstance(base_p50, (int, float))
+                    and base_mbu > 0.0
+                    and base_p50 > 0.0
+                    and base_bw > 0.0
+                ):
+                    return float(base_mbu) * (float(base_p50) / latency_p50_ms) * (base_bw / ctx.gddr7_bw_gbs)
+    labeled_weights = parse_prometheus_model_metric(metrics_text, "warp_model_vram_weights_bytes", ctx.model_id)
+    weight_bytes = (
+        int(labeled_weights)
+        if labeled_weights is not None and labeled_weights > 0.0
+        else PPLX_DECIDER_ACTIVE_WEIGHT_BYTES
+    )
+    return compute_classify_mbu_pct(latency_p50_ms, ctx.gddr7_bw_gbs, weight_bytes)
+
+
+async def _run_classify_case(ctx: _RunContext, spec: _ClassifyCaseSpec) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+    for _ in range(ctx.warmup):
+        await _send_classify(ctx.client, spec.payload)
+
+    effective_passes = (
+        max(ctx.passes, _PPLX_MIN_SHORT_PASSES)
+        if spec.is_short and ctx.passes >= _PPLX_DEFAULT_PASSES_THRESHOLD
+        else ctx.passes
+    )
+    lat_samples: list[float] = []
+    rate_samples: list[float] = []
+    with VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller:
+        for _ in range(effective_passes):
+            elapsed_ms = await _send_classify(ctx.client, spec.payload)
+            lat_samples.append(elapsed_ms)
+            rate_samples.append((spec.rate_numerator * 1000.0) / max(elapsed_ms, _MIN_OVERHEAD_BASE))
+        poll = poller.stop()
+
+    prom_text = await scrape_prometheus_text(ctx.client)
+    prom = parse_prometheus_metrics(prom_text) if prom_text else {}
+    pinned_mib = _extract_metric_by_suffix(prom, "pinned_ram_peak_bytes") / _BYTES_PER_MIB
+    rss_mib = read_proc_vm_hwm_mib(ctx.server_pid)
+    lat_stats = compute_stats(lat_samples)
+    sla_limit = (
+        compute_pplx_short_classify_sla_ms(
+            tier=ctx.tier,
+            vram_usable_mib=ctx.vram_usable_mib,
+            sm_count=ctx.sm_count,
+            gddr7_bw_gbs=ctx.gddr7_bw_gbs,
+        )
+        if spec.has_short_sla
+        else None
+    )
+    mbu_pct = (
+        _resolve_classify_mbu(ctx, f"l2_{spec.key}_latency_ms", lat_stats.p50, prom_text) if spec.report_mbu else None
+    )
+    return [
+        _make_l3_case(
+            case_id=f"l3_{spec.key}_latency_ms",
+            metric="classify_latency",
+            unit="ms",
+            direction="lower_is_better",
+            stats=lat_stats,
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=rss_mib,
+            mbu_pct=mbu_pct,
+            sla_limit=sla_limit,
+        ),
+        _make_l3_case(
+            case_id=f"l3_{spec.key}_{spec.rate_suffix}",
+            metric=spec.rate_metric,
+            unit=spec.rate_unit,
+            direction="higher_is_better",
+            stats=compute_stats(rate_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=rss_mib,
+        ),
+    ]
+
+
+async def _run_coexist_12b_pplx_case(ctx: _RunContext) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(2)
+    cls_payload = _build_classify_short_noul_payload(ctx.model_id)
+
+    async def run_once() -> float:
+        nonce = ctx.next_nonce()
+        chat_payload: dict[str, Any] = {
+            "model": ctx.coexist_chat_model_id,
+            "messages": [{"role": "user", "content": make_decode_prompt(nonce=nonce, slot=0)}],
+            "max_tokens": ctx.max_tokens,
+            "temperature": 0.0,
+            "enable_thinking": False,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        first_token_event = asyncio.Event()
+        chat_task = asyncio.create_task(
+            ctx.client.stream_chat_completion(chat_payload, first_token_event=first_token_event)
+        )
+        first_token_waiter = asyncio.create_task(first_token_event.wait())
+        try:
+            await asyncio.wait(
+                (chat_task, first_token_waiter),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not first_token_waiter.done():
+                first_token_waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await first_token_waiter
+            if chat_task.done():
+                await chat_task
+            elapsed_ms = await _send_classify(ctx.client, cls_payload)
+            if not chat_task.done():
+                await chat_task
+        except BaseException:
+            first_token_waiter.cancel()
+            chat_task.cancel()
+            with contextlib.suppress(BaseException):
+                await first_token_waiter
+            with contextlib.suppress(BaseException):
+                await chat_task
+            raise
+        return elapsed_ms
+
+    for _ in range(ctx.warmup):
+        await run_once()
+
+    lat_samples: list[float] = []
+    rate_samples: list[float] = []
+    with VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller:
+        for _ in range(ctx.passes):
+            elapsed_ms = await run_once()
+            lat_samples.append(elapsed_ms)
+            rate_samples.append(1000.0 / max(elapsed_ms, _MIN_OVERHEAD_BASE))
+        poll = poller.stop()
+
+    prom = await scrape_prometheus_metrics(ctx.client)
+    pinned_mib = _extract_metric_by_suffix(prom, "pinned_ram_peak_bytes") / _BYTES_PER_MIB
+    rss_mib = read_proc_vm_hwm_mib(ctx.server_pid)
+    return [
+        _make_l3_case(
+            case_id="l3_coexist_12b_pplx_latency_ms",
+            metric="classify_coexist_latency",
+            unit="ms",
+            direction="lower_is_better",
+            stats=compute_stats(lat_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=rss_mib,
+        ),
+        _make_l3_case(
+            case_id="l3_coexist_12b_pplx_req_s",
+            metric="classify_coexist_throughput",
+            unit=_UNIT_REQ_S,
+            direction="higher_is_better",
+            stats=compute_stats(rate_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=rss_mib,
+        ),
+    ]
+
+
+async def _execute_pplx_l3_cases(ctx: _RunContext, case_keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    spec_map: dict[str, _ClassifyCaseSpec] = {
+        "classify_short_noul": _ClassifyCaseSpec(
+            key="classify_short_noul",
+            payload=_build_classify_short_noul_payload(ctx.model_id),
+            rate_suffix="req_s",
+            rate_metric="classify_throughput",
+            rate_unit=_UNIT_REQ_S,
+            is_short=True,
+            report_mbu=True,
+            has_short_sla=True,
+        ),
+        "classify_choice_4": _ClassifyCaseSpec(
+            key="classify_choice_4",
+            payload=_build_classify_choice_4_payload(ctx.model_id),
+            rate_suffix="req_s",
+            rate_metric="classify_throughput",
+            rate_unit=_UNIT_REQ_S,
+            is_short=True,
+        ),
+        "classify_opts_255": _ClassifyCaseSpec(
+            key="classify_opts_255",
+            payload=_build_classify_opts_255_payload(ctx.model_id),
+            rate_suffix="req_s",
+            rate_metric="classify_throughput",
+            rate_unit=_UNIT_REQ_S,
+        ),
+        "classify_multi_sep": _ClassifyCaseSpec(
+            key="classify_multi_sep",
+            payload=_build_classify_multi_payload(ctx.model_id, mode="separate"),
+            rate_suffix="q_s",
+            rate_metric="classify_question_throughput",
+            rate_unit=_UNIT_Q_S,
+            rate_numerator=float(_PPLX_MULTI_QUESTION_COUNT),
+        ),
+        "classify_multi_iso": _ClassifyCaseSpec(
+            key="classify_multi_iso",
+            payload=_build_classify_multi_payload(ctx.model_id, mode="isolated"),
+            rate_suffix="q_s",
+            rate_metric="classify_question_throughput",
+            rate_unit=_UNIT_Q_S,
+            rate_numerator=float(_PPLX_MULTI_QUESTION_COUNT),
+        ),
+    }
+    cases_out: list[dict[str, Any]] = []
+    for case_key in case_keys:
+        if case_key in spec_map:
+            cases_out.extend(await _run_classify_case(ctx, spec_map[case_key]))
+        elif case_key == L3_PPLX_COEXIST_CASE:
+            cases_out.extend(await _run_coexist_12b_pplx_case(ctx))
+    return cases_out
 
 
 async def _execute_l3_cases(ctx: _RunContext, case_keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    if ctx.model_id == PPLX_DECIDER_MODEL_ID:
+        return await _execute_pplx_l3_cases(ctx, case_keys)
     cases_out: list[dict[str, Any]] = []
     batch_map = {"tg128_b1": 1, "tg128_b2": 2, "tg128_b4": 4}
     for case_key in case_keys:
@@ -1398,6 +1943,12 @@ async def run_l3_bench_async(
     _validate_serve_config(config)
     l2_baseline = load_json(config.l2_baseline_path) if config.l2_baseline_path is not None else None
     meta = resolve_run_metadata(config, l2_baseline)
+    if config.cases is not None and meta["model_id"] is not None:
+        parse_l3_case_filter(
+            ",".join(config.cases),
+            model_id=meta["model_id"],
+            has_extra_models=bool(config.extra_model_paths),
+        )
 
     owned_monitor = monitor is None
     if monitor is None:
@@ -1430,6 +1981,22 @@ async def run_l3_bench_async(
             async with KeepAliveHttpClient(base_url, api_key=config.api_key, timeout_s=config.timeout_s) as client:
                 resolved_model = meta["model_id"] or await _detect_model_id_from_server(client) or DEFAULT_L2_MODEL_ID
                 meta["model_id"] = resolved_model
+                effective_cases = (
+                    parse_l3_case_filter(
+                        ",".join(config.cases),
+                        model_id=resolved_model,
+                        has_extra_models=bool(config.extra_model_paths),
+                    )
+                    if config.cases is not None
+                    else default_l3_cases(resolved_model, has_extra_models=bool(config.extra_model_paths))
+                )
+                coexist_chat_model = DEFAULT_L2_MODEL_ID
+                if L3_PPLX_COEXIST_CASE in effective_cases:
+                    coexist_chat_model = await _resolve_coexist_chat_model_id(
+                        client,
+                        config.extra_model_paths,
+                        resolved_model,
+                    )
                 ctx = _RunContext(
                     client=client,
                     monitor=monitor,
@@ -1441,8 +2008,12 @@ async def run_l3_bench_async(
                     gddr7_bw_gbs=_extract_gddr7_bw(meta),
                     active_weight_bytes=config.active_weight_bytes,
                     l2_baseline=l2_baseline,
+                    tier=meta.get("tier"),
+                    vram_usable_mib=float(meta["vram_usable_mib"]),
+                    sm_count=int(meta["sm_count"]),
+                    coexist_chat_model_id=coexist_chat_model,
                 )
-                cases_out = await _execute_l3_cases(ctx, config.cases)
+                cases_out = await _execute_l3_cases(ctx, effective_cases)
 
             return _assemble_l3_document(meta, cases_out), l2_baseline
         finally:
@@ -1456,7 +2027,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Benchmark Warp OpenAI /v1/chat/completions SSE serving (L3).")
     parser.add_argument("--url", type=str, default=None, help="Base URL of an already-running server.")
     parser.add_argument("--warp-bin", type=Path, default=None, help="Path to warp binary to auto-launch 'warp serve'.")
-    parser.add_argument("--model-path", type=Path, default=None, help="Path to .warp model file.")
+    parser.add_argument("--model-path", type=Path, default=None, help="Path to primary .warp model file or directory.")
+    parser.add_argument(
+        "--extra-model-path",
+        action="append",
+        type=Path,
+        default=[],
+        help="Additional model path passed via repeatable --model to 'warp serve' for multi-model coexistence.",
+    )
     parser.add_argument("--bind", type=str, default="127.0.0.1", help="Bind address when launching --warp-bin.")
     parser.add_argument("--port", type=int, default=8080, help="Port when launching --warp-bin.")
     parser.add_argument("--api-key", type=str, default=None, help="Optional Bearer API key.")
@@ -1468,12 +2046,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Extra flag passed verbatim to 'warp serve' (repeatable).",
     )
     parser.add_argument("--startup-timeout", type=float, default=180.0, help="Seconds to wait for /health.")
-    parser.add_argument("--model", type=str, default=None, help="Model ID sent in OpenAI requests.")
+    parser.add_argument("--model", type=str, default=None, help="Model ID sent in OpenAI/classify requests.")
     parser.add_argument(
         "--cases",
         type=str,
         default=None,
-        help=f"Comma-separated subset of cases ({', '.join(L3_VALID_CASES)}).",
+        help=(
+            f"Comma-separated subset of cases (gemma4: {', '.join(L3_VALID_CASES)}; "
+            f"pplx-decider:4b: {', '.join(L3_PPLX_ALL_CASES)})."
+        ),
     )
     parser.add_argument("--warmup", type=int, default=1, help="Warmup passes per case (default: 1).")
     parser.add_argument("--passes", type=int, default=5, help="Measured passes per case (default: 5).")
@@ -1509,11 +2090,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        selected_cases = parse_l3_case_filter(args.cases)
+        selected_cases = _split_raw_cases(args.cases) if args.cases is not None else None
         config = ServeBenchConfig(
             url=args.url,
             warp_bin=args.warp_bin,
             model_path=args.model_path,
+            extra_model_paths=tuple(args.extra_model_path),
             bind=args.bind,
             port=args.port,
             api_key=args.api_key,

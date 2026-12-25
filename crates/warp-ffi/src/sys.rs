@@ -15,6 +15,7 @@ pub const WARP_PROBER_VERSION_BUF_SIZE: usize = 64;
 pub const WARP_MODEL_ID_MAX_LEN: usize = 128;
 pub const WARP_MAX_TOP_LOGPROBS: usize = 20;
 pub const WARP_EVENT_SIZE_BYTES: usize = 64;
+pub const WARP_CLASSIFY_PAYLOAD_MAGIC: u32 = 0x5743_4C53;
 
 pub const WARP_ENGINE_FLAG_NONE: u32 = 0;
 
@@ -133,8 +134,17 @@ pub use warp_residency_t::*;
 pub enum warp_task_kind_t {
     WARP_TASK_GENERATE = 0,
     WARP_TASK_SCORE_FORCED = 1,
+    WARP_TASK_CLASSIFY = 2,
 }
 pub use warp_task_kind_t::*;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum warp_classify_mode_t {
+    WARP_CLASSIFY_MODE_SEPARATE = 0,
+    WARP_CLASSIFY_MODE_ISOLATED = 1,
+}
+pub use warp_classify_mode_t::*;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -175,6 +185,7 @@ pub enum warp_event_kind_t {
     WARP_EVENT_SCORE_CHUNK = 1,
     WARP_EVENT_COMPLETE = 2,
     WARP_EVENT_ERROR = 3,
+    WARP_EVENT_CLASSIFY = 4,
 }
 pub use warp_event_kind_t::*;
 
@@ -432,6 +443,9 @@ pub struct warp_model_info_t {
     pub active_weight_bytes_per_token: u64,
     pub kv_bytes_per_token_per_seq: u64,
     pub swa_active_kv_bytes_per_seq: u64,
+    pub host_mlocked_bytes: u64,
+    pub is_mlocked: u32,
+    pub reserved_mlock: u32,
 }
 
 impl Default for warp_model_info_t {
@@ -442,6 +456,8 @@ impl Default for warp_model_info_t {
         out
     }
 }
+
+const _: () = assert!(size_of::<warp_model_info_t>() == 232);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -485,6 +501,44 @@ pub struct warp_score_entry_t {
     pub target_logprob: f32,
     pub argmax_id: i32,
 }
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct warp_classify_payload_header_t {
+    pub struct_size: u32,
+    pub magic: u32,
+    pub mode: u32,
+    pub total_tokens: u32,
+    pub num_questions: u32,
+    pub num_seqs_or_units: u32,
+    pub num_segments: u32,
+    pub tokens_byte_offset: u32,
+    pub seq_offsets_byte_offset: u32,
+    pub seg_lengths_byte_offset: u32,
+    pub markers_byte_offset: u32,
+    pub reserved: u32,
+}
+
+impl Default for warp_classify_payload_header_t {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            magic: WARP_CLASSIFY_PAYLOAD_MAGIC,
+            mode: WARP_CLASSIFY_MODE_SEPARATE as u32,
+            total_tokens: 0,
+            num_questions: 0,
+            num_seqs_or_units: 0,
+            num_segments: 0,
+            tokens_byte_offset: 0,
+            seq_offsets_byte_offset: 0,
+            seg_lengths_byte_offset: 0,
+            markers_byte_offset: 0,
+            reserved: 0,
+        }
+    }
+}
+
+const _: () = assert!(size_of::<warp_classify_payload_header_t>() == 48);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -626,6 +680,8 @@ pub struct warp_engine_metrics_t {
     pub llg_mask_count: u64,
     pub llg_reject_count: u64,
     pub llg_ff_tokens_total: u64,
+    pub host_mlocked_current_bytes: u64,
+    pub host_mlocked_peak_bytes: u64,
 }
 
 impl Default for warp_engine_metrics_t {
@@ -636,6 +692,8 @@ impl Default for warp_engine_metrics_t {
         out
     }
 }
+
+const _: () = assert!(size_of::<warp_engine_metrics_t>() == 208);
 
 #[repr(C)]
 pub struct warp_format_file_t {

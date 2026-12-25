@@ -15,6 +15,8 @@
 #include <unistd.h>
 
 #define K_MODEL_ID "gemma4-c99-gpu"
+#define K_PPLX_MODEL_ID "pplx-decider:4b"
+#define K_PPLX_READOUT_CLASSES 255U
 #define K_VOCAB_SIZE 262144U
 #define K_SPSC_CAP 64U
 #define K_STAGING_POOL_BYTES (2ULL * 1024ULL * 1024ULL)
@@ -798,9 +800,474 @@ static int test_backpressure_cancel_residency_and_destroy(warp_engine_t* eng, in
     return failures;
 }
 
+static int submit_pplx_classify_payload(warp_engine_t* eng, uint64_t req_id) {
+    int failures = 0;
+    const int32_t tokens[34] = {
+        248045, 9707, 11,   1917,   220,    16,   248061, 300,  400,  500,    600,    700,
+        800,    900,  1000, 248062, 248045, 9707, 11,     1917, 220,  17,     248061, 350,
+        450,    550,  650,  750,    850,    950,  1050,   1150, 1250, 248062,
+    };
+    const int32_t cu_seqlens[3] = {0, 16, 34};
+    const int32_t markers[2] = {15, 33};
+    const uint32_t tok_off = (uint32_t)sizeof(warp_classify_payload_header_t);
+    const uint32_t cu_off = tok_off + (uint32_t)sizeof(tokens);
+    const uint32_t mrk_off = cu_off + (uint32_t)sizeof(cu_seqlens);
+    const uint64_t total_bytes = (uint64_t)mrk_off + (uint64_t)sizeof(markers);
+    warp_staging_lease_t lease;
+    warp_classify_payload_header_t hdr;
+    warp_request_t req;
+
+    (void)memset(&lease, 0, sizeof(lease));
+    lease.struct_size = (uint32_t)sizeof(lease);
+    failures += check_status("pplx_staging_acquire", warp_staging_acquire(eng, total_bytes, &lease),
+                             WARP_OK);
+    if (lease.data == NULL) {
+        return failures + 1;
+    }
+
+    (void)memset(lease.data, 0xA5, (size_t)total_bytes);
+    (void)memset(&hdr, 0, sizeof(hdr));
+    hdr.struct_size = (uint32_t)sizeof(hdr);
+    hdr.magic = WARP_CLASSIFY_PAYLOAD_MAGIC;
+    hdr.mode = (uint32_t)WARP_CLASSIFY_MODE_SEPARATE;
+    hdr.total_tokens = 34U;
+    hdr.num_questions = 2U;
+    hdr.num_seqs_or_units = 2U;
+    hdr.num_segments = 0U;
+    hdr.tokens_byte_offset = tok_off;
+    hdr.seq_offsets_byte_offset = cu_off;
+    hdr.seg_lengths_byte_offset = 0U;
+    hdr.markers_byte_offset = mrk_off;
+    hdr.reserved = 0U;
+
+    {
+        unsigned char* base = (unsigned char*)lease.data;
+        (void)memcpy(base, &hdr, sizeof(hdr));
+        (void)memcpy(base + tok_off, tokens, sizeof(tokens));
+        (void)memcpy(base + cu_off, cu_seqlens, sizeof(cu_seqlens));
+        (void)memcpy(base + mrk_off, markers, sizeof(markers));
+    }
+
+    (void)memset(&req, 0, sizeof(req));
+    req.struct_size = (uint32_t)sizeof(req);
+    req.task_kind = (uint32_t)WARP_TASK_CLASSIFY;
+    req.request_id = req_id;
+    req.model_id = K_PPLX_MODEL_ID;
+    req.prompt_tokens = NULL;
+    req.prompt_token_count = 34U;
+    req.staging_lease_handle = lease.handle;
+    req.priority = (uint32_t)WARP_PRIORITY_P0_SYSTEM1;
+    failures += check_status("pplx_classify_submit", warp_submit(eng, &req), WARP_OK);
+    return failures;
+}
+
+static int run_pplx_classify_once(warp_engine_t* eng, int efd, uint64_t req_id,
+                                  float out_logits[2][K_PPLX_READOUT_CLASSES]) {
+    int failures = 0;
+    warp_event_t batch[8];
+    uint32_t seen_questions = 0U;
+    int finished = 0;
+    const uint64_t deadline = monotonic_ms() + K_WAIT_TIMEOUT_MS;
+
+    /* Sentinel pre-fill output buffer so partial writes cannot silently pass. */
+    for (uint32_t q = 0U; q < 2U; ++q) {
+        for (uint32_t c = 0U; c < K_PPLX_READOUT_CLASSES; ++c) {
+            out_logits[q][c] = NAN;
+        }
+    }
+
+    failures += submit_pplx_classify_payload(eng, req_id);
+
+    while (!finished && monotonic_ms() < deadline) {
+        uint32_t got = 0U;
+        failures += check_status("pplx_classify_drain",
+                                 warp_drain_events(eng, WARP_PIPELINE_A, batch, 8U, &got), WARP_OK);
+        if (got == 0U) {
+            (void)poll_event_fd(efd, 200);
+            continue;
+        }
+        for (uint32_t i = 0U; i < got; ++i) {
+            const warp_event_t* ev = &batch[i];
+            if (ev->request_id == req_id) {
+                failures += check_cond("pplx_ev_ok", ev->status == (uint32_t)WARP_OK);
+                failures +=
+                    check_cond("pplx_ev_kind", ev->event_kind == (uint8_t)WARP_EVENT_CLASSIFY);
+                failures += check_cond("pplx_slab_kind",
+                                       ev->output_slab_kind == (uint8_t)WARP_SLAB_CLASSIFY);
+                failures += check_cond("pplx_classes_255", ev->aux_u32 == K_PPLX_READOUT_CLASSES);
+                failures += check_cond("pplx_slab_bytes",
+                                       ev->output_slab_bytes ==
+                                           K_PPLX_READOUT_CLASSES * (uint32_t)sizeof(float));
+                failures += check_cond("pplx_step_idx",
+                                       ev->step_index == seen_questions && ev->step_index < 2U);
+                if (ev->output_slab_data != NULL && ev->step_index < 2U) {
+                    (void)memcpy(out_logits[ev->step_index], ev->output_slab_data,
+                                 K_PPLX_READOUT_CLASSES * sizeof(float));
+                }
+                ++seen_questions;
+                if ((ev->flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    finished = 1;
+                }
+            }
+            if (ev->output_slab_handle != 0ULL) {
+                failures += check_status("pplx_slab_release",
+                                         warp_output_release(eng, ev->output_slab_handle), WARP_OK);
+            }
+        }
+    }
+
+    failures += check_cond("pplx_classify_finished", finished && seen_questions == 2U);
+    for (uint32_t q = 0U; q < 2U; ++q) {
+        for (uint32_t c = 0U; c < K_PPLX_READOUT_CLASSES; ++c) {
+            if (!isfinite(out_logits[q][c])) {
+                failures += check_cond("pplx_logit_finite", 0);
+                break;
+            }
+        }
+    }
+    return failures;
+}
+
+static int test_pplx_classify_ram_parking_and_coexistence(warp_engine_t* eng, int efd,
+                                                          const char* pplx_path) {
+    int failures = 0;
+    warp_model_config_t pcfg;
+    warp_model_load_result_t load_res;
+    warp_model_info_t infos[4];
+    uint32_t count = 0U;
+    float baseline[2][K_PPLX_READOUT_CLASSES];
+    float reloaded[2][K_PPLX_READOUT_CLASSES];
+    warp_engine_metrics_t m_before;
+    warp_engine_metrics_t m_parked;
+    warp_engine_metrics_t m_active;
+
+    if (access(pplx_path, R_OK) != 0) {
+        (void)printf("[C99 GPU pplx] skipping coexistence/RAM-parking test (%s not found)\n",
+                     pplx_path);
+        return 0;
+    }
+
+    /* 1) Load pplx-decider:4b alongside already-resident gemma4:12b in 16 GB VRAM! */
+    (void)memset(&pcfg, 0, sizeof(pcfg));
+    pcfg.struct_size = (uint32_t)sizeof(pcfg);
+    pcfg.flags = WARP_MODEL_FLAG_NONE;
+    pcfg.model_id = K_PPLX_MODEL_ID;
+    pcfg.model_path = pplx_path;
+    pcfg.max_batch = 1U;
+    pcfg.max_context_tokens = 4096U;
+    pcfg.target_residency = (uint32_t)WARP_RESIDENCY_VRAM_ACTIVE;
+
+    (void)memset(&load_res, 0, sizeof(load_res));
+    load_res.struct_size = (uint32_t)sizeof(load_res);
+    failures += check_status("pplx_coexist_load", warp_model_load(eng, &pcfg, &load_res), WARP_OK);
+    failures += check_cond(
+        "pplx_load_res_valid",
+        load_res.feasible == 1U && load_res.residency == (uint32_t)WARP_RESIDENCY_VRAM_ACTIVE &&
+            load_res.vram_weights_bytes > 0ULL && load_res.pinned_ram_bytes > 0ULL);
+
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        (void)memset(&infos[i], 0, sizeof(infos[i]));
+        infos[i].struct_size = (uint32_t)sizeof(infos[i]);
+    }
+    failures +=
+        check_status("coexist_models_query", warp_models_query(eng, infos, 4U, &count), WARP_OK);
+    failures += check_cond("coexist_count_2", count == 2U);
+
+    /* 2) Run baseline classify pass and capture exact FP32 logits. */
+    failures += run_pplx_classify_once(eng, efd, 8001ULL, baseline);
+
+    /* 2b) Interleaved coexistence: start 48-token Gemma 4 generation and submit P0-System1
+     *     pplx-decider classify mid-generation, verifying bit-exact parity for BOTH models. */
+    {
+        enum { K_INTERLEAVE_TOKENS = 48 };
+        const int32_t gen_prompt[8] = {2, 105, 2364, 107, 1200, 1201, 106, 107};
+        const warp_logit_bias_t eos_suppress[3] = {{1, -100.0F}, {50, -100.0F}, {106, -100.0F}};
+        int32_t ref_gen_tokens[K_INTERLEAVE_TOKENS];
+        int32_t got_gen_tokens[K_INTERLEAVE_TOKENS];
+        float got_cls_logits[2][K_PPLX_READOUT_CLASSES];
+        uint32_t ref_gen_count = 0U;
+        uint32_t got_gen_count = 0U;
+        uint32_t got_cls_questions = 0U;
+        int ref_gen_finished = 0;
+        int got_gen_finished = 0;
+        int cls_submitted = 0;
+        int cls_finished = 0;
+        int cls_finished_before_gen = 0;
+
+        for (uint32_t i = 0U; i < (uint32_t)K_INTERLEAVE_TOKENS; ++i) {
+            ref_gen_tokens[i] = -1;
+            got_gen_tokens[i] = -1;
+        }
+        for (uint32_t q = 0U; q < 2U; ++q) {
+            for (uint32_t c = 0U; c < K_PPLX_READOUT_CLASSES; ++c) {
+                got_cls_logits[q][c] = NAN;
+            }
+        }
+
+        /* Standalone Gemma 4 reference sequence. */
+        failures +=
+            check_status("interleave_ref_cache_clear", warp_cache_clear(eng, K_MODEL_ID), WARP_OK);
+        {
+            const warp_request_t ref_req = make_gen_request(
+                8049ULL, gen_prompt, 8U, 0ULL, (uint32_t)K_INTERLEAVE_TOKENS, 0U, eos_suppress, 3U);
+            warp_event_t batch[16];
+            const uint64_t deadline = monotonic_ms() + K_WAIT_TIMEOUT_MS;
+            failures += check_status("interleave_ref_submit", warp_submit(eng, &ref_req), WARP_OK);
+            while (!ref_gen_finished && monotonic_ms() < deadline) {
+                uint32_t got = 0U;
+                failures += check_status("interleave_ref_drain",
+                                         warp_drain_events(eng, WARP_PIPELINE_A, batch, 16U, &got),
+                                         WARP_OK);
+                if (got == 0U) {
+                    (void)poll_event_fd(efd, 200);
+                    continue;
+                }
+                for (uint32_t i = 0U; i < got; ++i) {
+                    if (batch[i].output_slab_handle != 0ULL) {
+                        failures += check_status(
+                            "interleave_ref_slab_rel",
+                            warp_output_release(eng, batch[i].output_slab_handle), WARP_OK);
+                    }
+                    if (batch[i].request_id == 8049ULL) {
+                        failures +=
+                            check_cond("interleave_ref_ok", batch[i].status == (uint32_t)WARP_OK);
+                        if (batch[i].event_kind == (uint8_t)WARP_EVENT_TOKEN &&
+                            ref_gen_count < (uint32_t)K_INTERLEAVE_TOKENS) {
+                            ref_gen_tokens[ref_gen_count++] = batch[i].token_id;
+                        }
+                        if ((batch[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                            ref_gen_finished = 1;
+                        }
+                    }
+                }
+            }
+        }
+        failures += check_cond("interleave_ref_complete",
+                               ref_gen_finished && ref_gen_count == (uint32_t)K_INTERLEAVE_TOKENS);
+
+        /* Interleaved run: submit Gemma 4, inject P0-System1 classify after first 2 tokens. */
+        failures +=
+            check_status("interleave_run_cache_clear", warp_cache_clear(eng, K_MODEL_ID), WARP_OK);
+        {
+            const warp_request_t run_req = make_gen_request(
+                8050ULL, gen_prompt, 8U, 0ULL, (uint32_t)K_INTERLEAVE_TOKENS, 0U, eos_suppress, 3U);
+            warp_event_t batch[8];
+            const uint64_t deadline = monotonic_ms() + K_WAIT_TIMEOUT_MS;
+            failures += check_status("interleave_gen_submit", warp_submit(eng, &run_req), WARP_OK);
+            while ((!got_gen_finished || !cls_finished) && monotonic_ms() < deadline) {
+                const uint32_t cap = cls_submitted ? 8U : 1U;
+                uint32_t got = 0U;
+                failures += check_status("interleave_drain",
+                                         warp_drain_events(eng, WARP_PIPELINE_A, batch, cap, &got),
+                                         WARP_OK);
+                if (got == 0U) {
+                    (void)poll_event_fd(efd, 200);
+                    continue;
+                }
+                for (uint32_t i = 0U; i < got; ++i) {
+                    const warp_event_t* ev = &batch[i];
+                    if (ev->request_id == 8050ULL) {
+                        failures +=
+                            check_cond("interleave_gen_ok", ev->status == (uint32_t)WARP_OK);
+                        if (ev->event_kind == (uint8_t)WARP_EVENT_TOKEN &&
+                            got_gen_count < (uint32_t)K_INTERLEAVE_TOKENS) {
+                            got_gen_tokens[got_gen_count++] = ev->token_id;
+                        }
+                        if ((ev->flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                            got_gen_finished = 1;
+                        }
+                        if (!cls_submitted && !got_gen_finished && got_gen_count >= 2U) {
+                            failures += submit_pplx_classify_payload(eng, 8051ULL);
+                            cls_submitted = 1;
+                        }
+                    } else if (ev->request_id == 8051ULL) {
+                        failures +=
+                            check_cond("interleave_cls_ok", ev->status == (uint32_t)WARP_OK);
+                        failures += check_cond("interleave_cls_kind",
+                                               ev->event_kind == (uint8_t)WARP_EVENT_CLASSIFY);
+                        if (ev->output_slab_data != NULL && ev->step_index < 2U) {
+                            (void)memcpy(got_cls_logits[ev->step_index], ev->output_slab_data,
+                                         K_PPLX_READOUT_CLASSES * sizeof(float));
+                        }
+                        ++got_cls_questions;
+                        if ((ev->flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                            cls_finished = 1;
+                            if (!got_gen_finished) {
+                                cls_finished_before_gen = 1;
+                            }
+                        }
+                    }
+                    if (ev->output_slab_handle != 0ULL) {
+                        failures +=
+                            check_status("interleave_slab_rel",
+                                         warp_output_release(eng, ev->output_slab_handle), WARP_OK);
+                    }
+                }
+            }
+        }
+        failures += check_cond("interleave_cls_submitted_mid_gen", cls_submitted);
+        failures += check_cond("interleave_cls_finished", cls_finished && got_cls_questions == 2U);
+        failures += check_cond("interleave_p0_preempted_mid_gen", cls_finished_before_gen);
+        failures += check_cond("interleave_cls_logits_bit_exact",
+                               memcmp(baseline, got_cls_logits, sizeof(baseline)) == 0);
+        failures += check_cond("interleave_gen_finished",
+                               got_gen_finished && got_gen_count == (uint32_t)K_INTERLEAVE_TOKENS);
+        failures += check_cond("interleave_gen_tokens_bit_exact",
+                               memcmp(ref_gen_tokens, got_gen_tokens, sizeof(ref_gen_tokens)) == 0);
+        (void)printf("[C99 GPU interleaved coexistence] gemma4=%u tok + pplx P0 mid-gen: "
+                     "BIT-EXACT (p0_before_gen_done=%d)\n",
+                     got_gen_count, cls_finished_before_gen);
+    }
+
+    /* 3) Negative control: out-of-bounds marker rejected with WARP_ERR_INVALID_ARG. */
+    {
+        warp_staging_lease_t bad_lease;
+        warp_classify_payload_header_t bad_hdr;
+        warp_request_t bad_req;
+        const int32_t toks[4] = {10, 20, 30, 248062};
+        const int32_t cu[2] = {0, 4};
+        const int32_t bad_mrk[1] = {4}; /* == total_tokens -> OOB! */
+        const uint32_t tok_off = (uint32_t)sizeof(bad_hdr);
+        const uint32_t cu_off = tok_off + (uint32_t)sizeof(toks);
+        const uint32_t mrk_off = cu_off + (uint32_t)sizeof(cu);
+        const uint64_t total_sz = (uint64_t)mrk_off + (uint64_t)sizeof(bad_mrk);
+
+        (void)memset(&bad_lease, 0, sizeof(bad_lease));
+        bad_lease.struct_size = (uint32_t)sizeof(bad_lease);
+        failures += check_status("pplx_neg_acquire",
+                                 warp_staging_acquire(eng, total_sz, &bad_lease), WARP_OK);
+        (void)memset(&bad_hdr, 0, sizeof(bad_hdr));
+        bad_hdr.struct_size = (uint32_t)sizeof(bad_hdr);
+        bad_hdr.magic = WARP_CLASSIFY_PAYLOAD_MAGIC;
+        bad_hdr.mode = (uint32_t)WARP_CLASSIFY_MODE_SEPARATE;
+        bad_hdr.total_tokens = 4U;
+        bad_hdr.num_questions = 1U;
+        bad_hdr.num_seqs_or_units = 1U;
+        bad_hdr.tokens_byte_offset = tok_off;
+        bad_hdr.seq_offsets_byte_offset = cu_off;
+        bad_hdr.markers_byte_offset = mrk_off;
+        {
+            unsigned char* base = (unsigned char*)bad_lease.data;
+            (void)memcpy(base, &bad_hdr, sizeof(bad_hdr));
+            (void)memcpy(base + tok_off, toks, sizeof(toks));
+            (void)memcpy(base + cu_off, cu, sizeof(cu));
+            (void)memcpy(base + mrk_off, bad_mrk, sizeof(bad_mrk));
+        }
+
+        (void)memset(&bad_req, 0, sizeof(bad_req));
+        bad_req.struct_size = (uint32_t)sizeof(bad_req);
+        bad_req.task_kind = (uint32_t)WARP_TASK_CLASSIFY;
+        bad_req.request_id = 8002ULL;
+        bad_req.model_id = K_PPLX_MODEL_ID;
+        bad_req.staging_lease_handle = bad_lease.handle;
+        bad_req.priority = (uint32_t)WARP_PRIORITY_P0_SYSTEM1;
+        failures +=
+            check_status("pplx_neg_oob_marker", warp_submit(eng, &bad_req), WARP_ERR_INVALID_ARG);
+        failures += check_status("pplx_neg_release_lease",
+                                 warp_staging_release(eng, bad_lease.handle), WARP_OK);
+    }
+
+    /* 4) Repeated VRAM_ACTIVE <-> RAM_PARKED cycles with bit-exact logits & 3-pool accounting. */
+    (void)memset(&m_before, 0, sizeof(m_before));
+    m_before.struct_size = (uint32_t)sizeof(m_before);
+    failures += check_status("pplx_metrics_before", warp_engine_metrics(eng, &m_before), WARP_OK);
+
+    for (uint32_t cycle = 0U; cycle < 2U; ++cycle) {
+        uint64_t parked_bytes = 0ULL;
+        failures += check_status(
+            "pplx_park", warp_model_set_residency(eng, K_PPLX_MODEL_ID, WARP_RESIDENCY_RAM_PARKED),
+            WARP_OK);
+
+        for (uint32_t i = 0U; i < 4U; ++i) {
+            (void)memset(&infos[i], 0, sizeof(infos[i]));
+            infos[i].struct_size = (uint32_t)sizeof(infos[i]);
+        }
+        failures +=
+            check_status("pplx_query_parked", warp_models_query(eng, infos, 4U, &count), WARP_OK);
+        failures += check_cond("pplx_query_parked_count", count == 2U);
+        for (uint32_t i = 0U; i < count; ++i) {
+            if (strcmp(infos[i].model_id, K_PPLX_MODEL_ID) == 0) {
+                failures += check_cond("pplx_info_parked",
+                                       infos[i].residency == (uint32_t)WARP_RESIDENCY_RAM_PARKED &&
+                                           infos[i].vram_weights_bytes == 0ULL &&
+                                           infos[i].host_mlocked_bytes > 0ULL &&
+                                           infos[i].pinned_ram_bytes == load_res.pinned_ram_bytes);
+                parked_bytes = infos[i].host_mlocked_bytes;
+            } else if (strcmp(infos[i].model_id, K_MODEL_ID) == 0) {
+                failures += check_cond("gemma4_stays_active_while_pplx_parked",
+                                       infos[i].residency == (uint32_t)WARP_RESIDENCY_VRAM_ACTIVE);
+            }
+        }
+
+        /* Submitting classify while parked must return WARP_ERR_NOT_FOUND and keep lease. */
+        if (cycle == 0U) {
+            warp_staging_lease_t p_lease;
+            warp_request_t p_req;
+            (void)memset(&p_lease, 0, sizeof(p_lease));
+            p_lease.struct_size = (uint32_t)sizeof(p_lease);
+            failures += check_status("pplx_parked_lease_acq",
+                                     warp_staging_acquire(eng, 128ULL, &p_lease), WARP_OK);
+            (void)memset(&p_req, 0, sizeof(p_req));
+            p_req.struct_size = (uint32_t)sizeof(p_req);
+            p_req.task_kind = (uint32_t)WARP_TASK_CLASSIFY;
+            p_req.request_id = 8009ULL;
+            p_req.model_id = K_PPLX_MODEL_ID;
+            p_req.staging_lease_handle = p_lease.handle;
+            p_req.priority = (uint32_t)WARP_PRIORITY_P0_SYSTEM1;
+            failures += check_status("pplx_submit_while_parked", warp_submit(eng, &p_req),
+                                     WARP_ERR_NOT_FOUND);
+            failures += check_status("pplx_parked_lease_rel",
+                                     warp_staging_release(eng, p_lease.handle), WARP_OK);
+        }
+
+        (void)memset(&m_parked, 0, sizeof(m_parked));
+        m_parked.struct_size = (uint32_t)sizeof(m_parked);
+        failures +=
+            check_status("pplx_metrics_parked", warp_engine_metrics(eng, &m_parked), WARP_OK);
+        failures +=
+            check_cond("pplx_3pool_parked",
+                       m_parked.host_mlocked_current_bytes == parked_bytes &&
+                           m_parked.host_mlocked_peak_bytes >= parked_bytes &&
+                           m_parked.pinned_ram_current_bytes == m_before.pinned_ram_current_bytes &&
+                           m_parked.vram_weights_bytes < m_before.vram_weights_bytes);
+
+        failures += check_status(
+            "pplx_unpark",
+            warp_model_set_residency(eng, K_PPLX_MODEL_ID, WARP_RESIDENCY_VRAM_ACTIVE), WARP_OK);
+
+        (void)memset(&m_active, 0, sizeof(m_active));
+        m_active.struct_size = (uint32_t)sizeof(m_active);
+        failures +=
+            check_status("pplx_metrics_active", warp_engine_metrics(eng, &m_active), WARP_OK);
+        failures +=
+            check_cond("pplx_3pool_reconciled",
+                       m_active.host_mlocked_current_bytes == 0ULL &&
+                           m_active.pinned_ram_current_bytes == m_before.pinned_ram_current_bytes &&
+                           m_active.vram_weights_bytes == m_before.vram_weights_bytes);
+
+        failures += run_pplx_classify_once(eng, efd, 8010ULL + (uint64_t)cycle, reloaded);
+        failures += check_cond("pplx_bit_exact_after_unpark",
+                               memcmp(baseline, reloaded, sizeof(baseline)) == 0);
+    }
+
+    (void)printf("[C99 GPU pplx] coexistence + 2x RAM Parking OK (peak_mlocked=%" PRIu64
+                 " B, pinned=%" PRIu64 " B)\n",
+                 m_active.host_mlocked_peak_bytes, m_active.pinned_ram_current_bytes);
+
+    /* 5) Unload pplx-decider:4b so Gemma 4 single-model tests continue cleanly. */
+    failures += check_status(
+        "pplx_unload", warp_model_set_residency(eng, K_PPLX_MODEL_ID, WARP_RESIDENCY_UNLOADED),
+        WARP_OK);
+    failures +=
+        check_status("pplx_count_after_unload", warp_models_query(eng, NULL, 0U, &count), WARP_OK);
+    failures += check_cond("pplx_only_gemma4_left", count == 1U);
+    return failures;
+}
+
 int main(void) {
     int failures = 0;
     const char* model_path = WARP_SOURCE_DIR "/.warp_golden/gemma4:12b-it-qat-mxfp8.warp";
+    const char* pplx_path = WARP_SOURCE_DIR "/.warp_golden/pplx-decider:4b.warp";
     warp_prober_options_t probe_opts;
     warp_prober_result_t probe_res;
     warp_engine_options_t eng_opts;
@@ -883,6 +1350,7 @@ int main(void) {
     }
 
     failures += test_staging_and_single_submit(eng, efd);
+    failures += test_pplx_classify_ram_parking_and_coexistence(eng, efd, pplx_path);
     failures += test_spsc_saturation_and_zero_drops(eng, efd);
     failures += test_score_forced_answer_now_and_admission_cap(eng, efd);
 

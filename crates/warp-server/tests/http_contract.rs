@@ -208,6 +208,7 @@ fn token_event(
         event: EventFields {
             token_id,
             logprob: -0.25,
+            step_index: 0,
             status: sys::WARP_OK as u32,
             aux_u32: 0,
             flags: if finished {
@@ -221,6 +222,7 @@ fn token_event(
             finish_reason: finish_reason as u8,
         },
         top_logprobs: Vec::new(),
+        classify_logits: Vec::new(),
     }
 }
 
@@ -250,6 +252,8 @@ impl InferenceBackend for SharedMockBackend {
             vram_weights_bytes: 7_000_000_000,
             vram_kv_bytes: 1_000_000,
             pinned_ram_bytes: 1_500_000_000,
+            host_mlocked_bytes: 0,
+            is_mlocked: false,
         }])
     }
 
@@ -1046,6 +1050,7 @@ fn error_event(status: sys::warp_status_t) -> MockEvent {
         event: EventFields {
             token_id: -1,
             logprob: 0.0,
+            step_index: 0,
             status: status as u32,
             aux_u32: 0,
             flags: sys::WARP_EVENT_FLAG_FINISHED,
@@ -1055,6 +1060,7 @@ fn error_event(status: sys::warp_status_t) -> MockEvent {
             finish_reason: sys::WARP_FINISH_ERROR as u8,
         },
         top_logprobs: Vec::new(),
+        classify_logits: Vec::new(),
     }
 }
 
@@ -1066,6 +1072,7 @@ fn complete_event(
         event: EventFields {
             token_id: -1,
             logprob: 0.0,
+            step_index: 0,
             status: status as u32,
             aux_u32: 0,
             flags: sys::WARP_EVENT_FLAG_FINISHED,
@@ -1075,6 +1082,7 @@ fn complete_event(
             finish_reason: finish_reason as u8,
         },
         top_logprobs: Vec::new(),
+        classify_logits: Vec::new(),
     }
 }
 

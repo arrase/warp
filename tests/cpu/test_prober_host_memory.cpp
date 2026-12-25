@@ -10,16 +10,20 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1015,6 +1019,475 @@ TEST(HostPinnedConcurrencyTest, MultiThreadedReserveReleaseReturnsCleanlyToZero)
     EXPECT_EQ(tracker.active_mmu_vram_overhead_bytes(), 0ULL);
     EXPECT_GT(tracker.peak_pinned_bytes(), 0ULL);
     EXPECT_LE(tracker.peak_pinned_bytes(), kBlockSize * 2ULL);
+}
+
+// ============================================================================
+// 4. Unregistered HostMlocked pool (zero pinned tax, soft degradation, ordering, TSan)
+// ============================================================================
+
+struct MockMlockState {
+    std::mutex mu;
+    uint64_t rlimit_bytes = std::numeric_limits<uint64_t>::max();
+    uint64_t vm_lck_bytes = 0ULL;
+    bool throw_on_vmlck = false;
+    int mlock_errno = 0;
+    size_t mlock_calls = 0U;
+    size_t munlock_calls = 0U;
+    size_t munmap_calls = 0U;
+    const std::byte* last_mlock_addr = nullptr;
+    size_t last_mlock_len = 0U;
+    const std::byte* last_munlock_addr = nullptr;
+    size_t last_munlock_len = 0U;
+    std::byte* last_munmap_addr = nullptr;
+    size_t last_munmap_len = 0U;
+    std::vector<std::string> events;
+
+    [[nodiscard]] static MockMlockState& from_ctx(HostMlockContext* ctx) noexcept {
+        return *reinterpret_cast<MockMlockState*>(ctx);
+    }
+
+    [[nodiscard]] static int on_mlock(HostMlockContext* ctx, const std::byte* addr,
+                                      size_t len) noexcept {
+        MockMlockState& st = from_ctx(ctx);
+        const std::scoped_lock lock(st.mu);
+        st.mlock_calls += 1U;
+        st.last_mlock_addr = addr;
+        st.last_mlock_len = len;
+        st.events.emplace_back("mlock");
+        if (st.mlock_errno != 0) {
+            errno = st.mlock_errno;
+            return -1;
+        }
+        return 0;
+    }
+
+    [[nodiscard]] static int on_munlock(HostMlockContext* ctx, const std::byte* addr,
+                                        size_t len) noexcept {
+        MockMlockState& st = from_ctx(ctx);
+        const std::scoped_lock lock(st.mu);
+        st.munlock_calls += 1U;
+        st.last_munlock_addr = addr;
+        st.last_munlock_len = len;
+        st.events.emplace_back("munlock");
+        return 0;
+    }
+
+    [[nodiscard]] static int on_munmap(HostMlockContext* ctx, std::byte* addr,
+                                       size_t len) noexcept {
+        MockMlockState& st = from_ctx(ctx);
+        {
+            const std::scoped_lock lock(st.mu);
+            st.munmap_calls += 1U;
+            st.last_munmap_addr = addr;
+            st.last_munmap_len = len;
+            st.events.emplace_back("munmap");
+        }
+        return ::munmap(addr, len);
+    }
+
+    [[nodiscard]] static uint64_t on_rlimit(HostMlockContext* ctx) noexcept {
+        MockMlockState& st = from_ctx(ctx);
+        const std::scoped_lock lock(st.mu);
+        return st.rlimit_bytes;
+    }
+
+    [[nodiscard]] static uint64_t on_vmlck(HostMlockContext* ctx) {
+        MockMlockState& st = from_ctx(ctx);
+        const std::scoped_lock lock(st.mu);
+        if (st.throw_on_vmlck) {
+            throw std::runtime_error("simulated query_vm_lck failure");
+        }
+        return st.vm_lck_bytes;
+    }
+
+    [[nodiscard]] HostMlockOps make_ops() noexcept {
+        return HostMlockOps{
+            .ctx = reinterpret_cast<HostMlockContext*>(this),
+            .mlock_fn = &MockMlockState::on_mlock,
+            .munlock_fn = &MockMlockState::on_munlock,
+            .munmap_fn = &MockMlockState::on_munmap,
+            .query_rlimit_memlock = &MockMlockState::on_rlimit,
+            .query_vm_lck = &MockMlockState::on_vmlck,
+        };
+    }
+};
+
+TEST(HostMlockedTest, ZeroPinnedOverheadUnconditionalNohugepageAndStrictMunlockBeforeMunmap) {
+    // Tight vram_mmu_budget_bytes (1 B) proves reserve_mlocked ignores VRAM MMU budget completely
+    // and adds 0 B to pinned/36 and pinned/512 accounting.
+    HostPinnedBudgetTracker tracker(64ULL * kMiB, 1ULL, []() { return 0ULL; });
+
+    MockMlockState mock;
+    const HostMlockOps ops = mock.make_ops();
+
+    const size_t logical = static_cast<size_t>(2ULL * kMiB + 123ULL);
+    const size_t expected_mapped = static_cast<size_t>(align_up_u64(logical, kPageAlign4K));
+
+    auto res = tracker.reserve_mlocked(logical, &ops);
+    ASSERT_TRUE(res.ok()) << res.error;
+    EXPECT_EQ(res.status, WARP_OK);
+    EXPECT_TRUE(res.warning.empty());
+
+    HostMlockedBlock block = std::move(*res.block);
+    EXPECT_TRUE(static_cast<bool>(block));
+    EXPECT_NE(block.data(), nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(block.data()) % kHugePageAlign2M, 0ULL);
+    EXPECT_EQ(block.logical_size(), logical);
+    EXPECT_EQ(block.mapped_size(), expected_mapped);
+    EXPECT_TRUE(block.is_mlocked());
+    EXPECT_TRUE(block.nohugepage_applied());
+
+    // Unconditional MADV_NOHUGEPAGE even when cma_free_bytes == 0.
+    const auto has_nh = smaps_has_vmflag(block.data(), "nh");
+    ASSERT_TRUE(has_nh.has_value()) << "VMA not found in /proc/self/smaps";
+    EXPECT_TRUE(*has_nh);
+
+    // Zero CudaPinned, zero pinned/36, zero pinned/512.
+    EXPECT_EQ(tracker.active_pinned_bytes(), 0ULL);
+    EXPECT_EQ(tracker.peak_pinned_bytes(), 0ULL);
+    EXPECT_EQ(tracker.active_driver_ram_overhead_bytes(), 0ULL);
+    EXPECT_EQ(tracker.active_mmu_vram_overhead_bytes(), 0ULL);
+    EXPECT_EQ(tracker.active_parked_bytes(), expected_mapped);
+    EXPECT_EQ(tracker.peak_parked_bytes(), expected_mapped);
+    EXPECT_EQ(tracker.active_mlocked_bytes(), expected_mapped);
+    EXPECT_EQ(tracker.peak_mlocked_bytes(), expected_mapped);
+
+    // Data read/write integrity.
+    std::memset(block.data(), 0x5A, 4096U);
+    EXPECT_EQ(block.data()[0], std::byte{0x5A});
+    EXPECT_EQ(block.data()[4095], std::byte{0x5A});
+
+    // Move construction preserves ownership and counters without calling munlock/munmap.
+    std::byte* const expected_ptr = block.data();
+    HostMlockedBlock moved(std::move(block));
+    EXPECT_FALSE(static_cast<bool>(block));
+    EXPECT_EQ(moved.data(), expected_ptr);
+    EXPECT_EQ(mock.munlock_calls, 0U);
+    EXPECT_EQ(mock.munmap_calls, 0U);
+
+    // Move assignment into an empty target transfers ownership without teardown.
+    HostMlockedBlock assigned;
+    assigned = std::move(moved);
+    EXPECT_FALSE(static_cast<bool>(moved));
+    EXPECT_EQ(assigned.data(), expected_ptr);
+    EXPECT_EQ(mock.munlock_calls, 0U);
+    EXPECT_EQ(mock.munmap_calls, 0U);
+
+    // Strict munlock-before-munmap teardown ordering red control.
+    assigned.reset();
+    EXPECT_FALSE(static_cast<bool>(assigned));
+    ASSERT_EQ(mock.events.size(), 3U);
+    EXPECT_EQ(mock.events[0], "mlock");
+    EXPECT_EQ(mock.events[1], "munlock");
+    EXPECT_EQ(mock.events[2], "munmap");
+    EXPECT_EQ(mock.last_mlock_addr, expected_ptr);
+    EXPECT_EQ(mock.last_mlock_len, expected_mapped);
+    EXPECT_EQ(mock.last_munlock_addr, expected_ptr);
+    EXPECT_EQ(mock.last_munlock_len, expected_mapped);
+    EXPECT_EQ(mock.last_munmap_addr, expected_ptr);
+    EXPECT_EQ(mock.last_munmap_len, expected_mapped);
+
+    EXPECT_EQ(tracker.active_parked_bytes(), 0ULL);
+    EXPECT_EQ(tracker.active_mlocked_bytes(), 0ULL);
+    EXPECT_EQ(tracker.peak_parked_bytes(), expected_mapped);
+    EXPECT_EQ(tracker.peak_mlocked_bytes(), expected_mapped);
+
+    tracker.reset_peak();
+    EXPECT_EQ(tracker.peak_parked_bytes(), 0ULL);
+    EXPECT_EQ(tracker.peak_mlocked_bytes(), 0ULL);
+}
+
+TEST(HostMlockedTest, SoftDegradesOnNarrowRlimitVmLckSubtractionAndMlockErrors) {
+    HostPinnedBudgetTracker tracker(64ULL * kMiB, 0ULL, []() { return 0ULL; });
+
+    // 1. Narrow RLIMIT_MEMLOCK (8 MiB) with 12 MiB request -> soft-degrades without calling mlock.
+    {
+        MockMlockState mock;
+        mock.rlimit_bytes = 8ULL * kMiB;
+        mock.vm_lck_bytes = 0ULL;
+        const HostMlockOps ops = mock.make_ops();
+
+        auto res = tracker.reserve_mlocked(static_cast<size_t>(12ULL * kMiB), &ops);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_FALSE(res.warning.empty());
+        EXPECT_FALSE(res.block->is_mlocked());
+        EXPECT_TRUE(res.block->nohugepage_applied());
+        EXPECT_EQ(mock.mlock_calls, 0U);
+        EXPECT_EQ(tracker.active_parked_bytes(), 12ULL * kMiB);
+        EXPECT_EQ(tracker.active_mlocked_bytes(), 0ULL);
+
+        // Allocation remains readable and writable despite soft degradation.
+        res.block->data()[0] = std::byte{0xC3};
+        res.block->data()[(12ULL * kMiB) - 1U] = std::byte{0x3C};
+        EXPECT_EQ(res.block->data()[0], std::byte{0xC3});
+        EXPECT_EQ(res.block->data()[(12ULL * kMiB) - 1U], std::byte{0x3C});
+
+        // Reset calls munmap only (never munlock when not locked).
+        res.block->reset();
+        ASSERT_EQ(mock.events.size(), 1U);
+        EXPECT_EQ(mock.events[0], "munmap");
+        EXPECT_EQ(mock.munlock_calls, 0U);
+        EXPECT_EQ(tracker.active_parked_bytes(), 0ULL);
+    }
+
+    // 2. Live VmLck subtraction: rlimit = 16 MiB, vm_lck = 10 MiB -> live_rem = 6 MiB.
+    {
+        MockMlockState mock;
+        mock.rlimit_bytes = 16ULL * kMiB;
+        mock.vm_lck_bytes = 10ULL * kMiB;
+        const HostMlockOps ops = mock.make_ops();
+
+        auto over = tracker.reserve_mlocked(static_cast<size_t>(8ULL * kMiB), &ops);
+        ASSERT_TRUE(over.ok()) << over.error;
+        EXPECT_FALSE(over.block->is_mlocked());
+        EXPECT_FALSE(over.warning.empty());
+        EXPECT_EQ(mock.mlock_calls, 0U);
+        over.block->reset();
+
+        auto fit = tracker.reserve_mlocked(static_cast<size_t>(4ULL * kMiB), &ops);
+        ASSERT_TRUE(fit.ok()) << fit.error;
+        EXPECT_TRUE(fit.block->is_mlocked());
+        EXPECT_TRUE(fit.warning.empty());
+        EXPECT_EQ(mock.mlock_calls, 1U);
+        EXPECT_EQ(tracker.active_mlocked_bytes(), 4ULL * kMiB);
+        fit.block->reset();
+        EXPECT_EQ(tracker.active_mlocked_bytes(), 0ULL);
+    }
+
+    // 3. mlock ENOMEM and EPERM failures soft-degrade cleanly (allocation succeeds, no munlock).
+    for (const int err_code : std::array<int, 2>{ENOMEM, EPERM}) {
+        MockMlockState mock;
+        mock.rlimit_bytes = std::numeric_limits<uint64_t>::max();
+        mock.mlock_errno = err_code;
+        const HostMlockOps ops = mock.make_ops();
+
+        auto res = tracker.reserve_mlocked(static_cast<size_t>(2ULL * kMiB), &ops);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_FALSE(res.block->is_mlocked());
+        EXPECT_FALSE(res.warning.empty());
+        EXPECT_EQ(mock.mlock_calls, 1U);
+        EXPECT_EQ(tracker.active_parked_bytes(), 2ULL * kMiB);
+        EXPECT_EQ(tracker.active_mlocked_bytes(), 0ULL);
+
+        res.block->data()[0] = std::byte{0x77};
+        EXPECT_EQ(res.block->data()[0], std::byte{0x77});
+
+        res.block->reset();
+        ASSERT_EQ(mock.events.size(), 2U);
+        EXPECT_EQ(mock.events[0], "mlock");
+        EXPECT_EQ(mock.events[1], "munmap");
+        EXPECT_EQ(mock.munlock_calls, 0U);
+        EXPECT_EQ(tracker.active_parked_bytes(), 0ULL);
+    }
+}
+
+TEST(HostMlockedTest, SharedHostRamCapInvalidArgsAndConcurrentReconciliation) {
+    // 1. Invalid args.
+    {
+        HostPinnedBudgetTracker tracker(16ULL * kMiB, 0ULL, []() { return 0ULL; });
+        EXPECT_EQ(tracker.reserve_mlocked(0U).status, WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(tracker.reserve_mlocked(std::numeric_limits<size_t>::max()).status,
+                  WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(tracker.active_parked_bytes(), 0ULL);
+    }
+
+    // 2. Shared host RAM cap enforced bidirectionally between CudaPinned and HostMlocked.
+    {
+        const uint64_t pinned_sz = 4ULL * kMiB;
+        const uint64_t pinned_cost = pinned_sz + pinned_driver_ram_overhead_bytes(pinned_sz);
+        const uint64_t parked_sz = 4ULL * kMiB;
+        HostPinnedBudgetTracker tracker(pinned_cost + parked_sz, 0ULL, []() { return 0ULL; });
+
+        MockMlockState mock;
+        const HostMlockOps ops = mock.make_ops();
+
+        // CudaPinned first -> exact remaining room fits HostMlocked, +4 KiB is refused.
+        auto pinned = tracker.reserve(static_cast<size_t>(pinned_sz));
+        ASSERT_TRUE(pinned.ok());
+        EXPECT_EQ(
+            tracker.reserve_mlocked(static_cast<size_t>(parked_sz + kPageAlign4K), &ops).status,
+            WARP_REFUSED_CAPACITY);
+        auto parked = tracker.reserve_mlocked(static_cast<size_t>(parked_sz), &ops);
+        ASSERT_TRUE(parked.ok());
+        EXPECT_EQ(tracker.active_pinned_bytes(), pinned_sz);
+        EXPECT_EQ(tracker.active_parked_bytes(), parked_sz);
+        EXPECT_EQ(tracker.active_mlocked_bytes(), parked_sz);
+        pinned.block->reset();
+
+        // Now HostMlocked is held -> CudaPinned exceeding remaining budget is refused.
+        EXPECT_EQ(tracker.reserve(static_cast<size_t>(pinned_sz + kPageAlign4K)).status,
+                  WARP_REFUSED_CAPACITY);
+        auto pinned_fit = tracker.reserve(static_cast<size_t>(pinned_sz));
+        ASSERT_TRUE(pinned_fit.ok());
+        pinned_fit.block->reset();
+        parked.block->reset();
+        EXPECT_EQ(tracker.active_pinned_bytes(), 0ULL);
+        EXPECT_EQ(tracker.active_parked_bytes(), 0ULL);
+        EXPECT_EQ(tracker.active_mlocked_bytes(), 0ULL);
+    }
+
+    // 3. Concurrent multi-threaded reserve/release across CudaPinned and HostMlocked (TSan target).
+    {
+        constexpr uint64_t kBlockSize = 64ULL * kKiB;
+        const uint64_t pinned_cost = kBlockSize + pinned_driver_ram_overhead_bytes(kBlockSize);
+        const uint64_t host_budget = pinned_cost * 3ULL;
+        HostPinnedBudgetTracker tracker(host_budget, 0ULL, []() { return 0ULL; });
+
+        MockMlockState mock;
+        mock.rlimit_bytes = 2ULL * kBlockSize;
+        const HostMlockOps ops = mock.make_ops();
+
+        std::atomic<uint64_t> parked_ok{0};
+        std::atomic<uint64_t> pinned_ok{0};
+        {
+            std::vector<std::jthread> threads;
+            threads.reserve(4U);
+            for (int t = 0; t < 4; ++t) {
+                threads.emplace_back([&, t]() {
+                    for (int iter = 0; iter < 25; ++iter) {
+                        if (((t + iter) & 1) == 0) {
+                            auto out =
+                                tracker.reserve_mlocked(static_cast<size_t>(kBlockSize), &ops);
+                            if (out.ok()) {
+                                parked_ok.fetch_add(1U, std::memory_order_relaxed);
+                                out.block->data()[0] = std::byte{0x11};
+                                out.block->reset();
+                            } else {
+                                EXPECT_EQ(out.status, WARP_REFUSED_CAPACITY);
+                            }
+                        } else {
+                            auto out = tracker.reserve(static_cast<size_t>(kBlockSize));
+                            if (out.ok()) {
+                                pinned_ok.fetch_add(1U, std::memory_order_relaxed);
+                                out.block->data()[0] = std::byte{0x22};
+                                out.block->reset();
+                            } else {
+                                EXPECT_EQ(out.status, WARP_REFUSED_CAPACITY);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        EXPECT_GT(parked_ok.load(), 0ULL);
+        EXPECT_GT(pinned_ok.load(), 0ULL);
+        EXPECT_EQ(tracker.active_pinned_bytes(), 0ULL);
+        EXPECT_EQ(tracker.active_driver_ram_overhead_bytes(), 0ULL);
+        EXPECT_EQ(tracker.active_mmu_vram_overhead_bytes(), 0ULL);
+        EXPECT_EQ(tracker.active_parked_bytes(), 0ULL);
+        EXPECT_EQ(tracker.active_mlocked_bytes(), 0ULL);
+    }
+}
+
+TEST(HostMlockedTest, MoveOverwriteSelfMoveOutlivingTrackerAndThrowingVmLckRollback) {
+    // 1. Move-assignment overwriting an active locked block runs munlock -> munmap and releases
+    //    accounting counters; self-move is a safe no-op.
+    {
+        HostPinnedBudgetTracker tracker(16ULL * kMiB, 0ULL, []() { return 0ULL; });
+        MockMlockState mock;
+        const HostMlockOps ops = mock.make_ops();
+
+        auto res_a = tracker.reserve_mlocked(static_cast<size_t>(2ULL * kMiB), &ops);
+        auto res_b = tracker.reserve_mlocked(static_cast<size_t>(4ULL * kMiB), &ops);
+        ASSERT_TRUE(res_a.ok()) << res_a.error;
+        ASSERT_TRUE(res_b.ok()) << res_b.error;
+
+        HostMlockedBlock block_a = std::move(*res_a.block);
+        HostMlockedBlock block_b = std::move(*res_b.block);
+        std::byte* const ptr_a = block_a.data();
+        std::byte* const ptr_b = block_b.data();
+        ptr_a[0] = std::byte{0x42};
+
+        EXPECT_EQ(tracker.active_parked_bytes(), 6ULL * kMiB);
+        EXPECT_EQ(tracker.active_mlocked_bytes(), 6ULL * kMiB);
+        EXPECT_EQ(tracker.peak_parked_bytes(), 6ULL * kMiB);
+        EXPECT_EQ(tracker.peak_mlocked_bytes(), 6ULL * kMiB);
+
+        mock.events.clear();
+        block_b = std::move(block_a);
+        EXPECT_FALSE(static_cast<bool>(block_a));
+        EXPECT_EQ(block_b.data(), ptr_a);
+        EXPECT_EQ(block_b.mapped_size(), static_cast<size_t>(2ULL * kMiB));
+        EXPECT_TRUE(block_b.is_mlocked());
+        ASSERT_EQ(mock.events.size(), 2U);
+        EXPECT_EQ(mock.events[0], "munlock");
+        EXPECT_EQ(mock.events[1], "munmap");
+        EXPECT_EQ(mock.last_munlock_addr, ptr_b);
+        EXPECT_EQ(mock.last_munlock_len, static_cast<size_t>(4ULL * kMiB));
+        EXPECT_EQ(mock.last_munmap_addr, ptr_b);
+        EXPECT_EQ(mock.last_munmap_len, static_cast<size_t>(4ULL * kMiB));
+        EXPECT_EQ(tracker.active_parked_bytes(), 2ULL * kMiB);
+        EXPECT_EQ(tracker.active_mlocked_bytes(), 2ULL * kMiB);
+
+        // Self-move leaves active block, memory, and counters intact.
+        mock.events.clear();
+        HostMlockedBlock* const self_ptr = &block_b;
+        *self_ptr = std::move(block_b);
+        EXPECT_TRUE(mock.events.empty());
+        EXPECT_TRUE(static_cast<bool>(block_b));
+        EXPECT_EQ(block_b.data(), ptr_a);
+        EXPECT_EQ(block_b.data()[0], std::byte{0x42});
+        EXPECT_EQ(tracker.active_parked_bytes(), 2ULL * kMiB);
+        EXPECT_EQ(tracker.active_mlocked_bytes(), 2ULL * kMiB);
+
+        block_b.reset();
+        EXPECT_EQ(tracker.active_parked_bytes(), 0ULL);
+        EXPECT_EQ(tracker.active_mlocked_bytes(), 0ULL);
+    }
+
+    // 2. HostMlockedBlock outliving local HostPinnedBudgetTracker (ASan zero-UAF verification).
+    {
+        MockMlockState mock;
+        const HostMlockOps ops = mock.make_ops();
+        HostMlockedBlock surviving;
+        {
+            HostPinnedBudgetTracker local_tracker(16ULL * kMiB, 0ULL, []() { return 0ULL; });
+            auto res = local_tracker.reserve_mlocked(static_cast<size_t>(2ULL * kMiB), &ops);
+            ASSERT_TRUE(res.ok()) << res.error;
+            surviving = std::move(*res.block);
+            EXPECT_EQ(local_tracker.active_parked_bytes(), 2ULL * kMiB);
+            EXPECT_EQ(local_tracker.active_mlocked_bytes(), 2ULL * kMiB);
+        }
+        ASSERT_TRUE(static_cast<bool>(surviving));
+        surviving.data()[0] = std::byte{0xDE};
+        EXPECT_EQ(surviving.data()[0], std::byte{0xDE});
+        mock.events.clear();
+        surviving.reset();
+        EXPECT_FALSE(static_cast<bool>(surviving));
+        ASSERT_EQ(mock.events.size(), 2U);
+        EXPECT_EQ(mock.events[0], "munlock");
+        EXPECT_EQ(mock.events[1], "munmap");
+    }
+
+    // 3. Throwing query_vm_lck rolls back pending parked counter and unmaps cleanly (LSan-clean).
+    {
+        constexpr uint64_t kBlockBytes = 2ULL * kMiB;
+        HostPinnedBudgetTracker tracker(kBlockBytes, 0ULL, []() { return 0ULL; });
+        MockMlockState mock;
+        mock.throw_on_vmlck = true;
+        const HostMlockOps ops = mock.make_ops();
+
+        EXPECT_THROW((void)tracker.reserve_mlocked(static_cast<size_t>(kBlockBytes), &ops),
+                     std::runtime_error);
+        EXPECT_EQ(mock.mlock_calls, 0U);
+        EXPECT_EQ(mock.munlock_calls, 0U);
+        EXPECT_EQ(mock.munmap_calls, 1U);
+        EXPECT_EQ(tracker.active_parked_bytes(), 0ULL);
+        EXPECT_EQ(tracker.active_mlocked_bytes(), 0ULL);
+        EXPECT_EQ(tracker.peak_parked_bytes(), 0ULL);
+
+        // Exact-budget follow-up succeeds, proving pending_parked_bytes was rolled back.
+        mock.throw_on_vmlck = false;
+        auto recovered = tracker.reserve_mlocked(static_cast<size_t>(kBlockBytes), &ops);
+        ASSERT_TRUE(recovered.ok()) << recovered.error;
+        EXPECT_TRUE(recovered.block->is_mlocked());
+        EXPECT_EQ(tracker.active_parked_bytes(), kBlockBytes);
+        EXPECT_EQ(tracker.active_mlocked_bytes(), kBlockBytes);
+        recovered.block->reset();
+        EXPECT_EQ(tracker.active_parked_bytes(), 0ULL);
+        EXPECT_EQ(tracker.active_mlocked_bytes(), 0ULL);
+    }
 }
 
 } // namespace

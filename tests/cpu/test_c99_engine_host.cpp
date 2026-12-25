@@ -1,11 +1,16 @@
+#include "fake_vmm_driver.hpp"
 #include "warp.h"
 #include "warp_engine.hpp"
 
+#include "warp/core/classify_facade.hpp"
 #include "warp/core/generational_handle.hpp"
+#include "warp/core/residency_manager.hpp"
+#include "warp/host_memory.hpp"
 #include "warp/sampling/phase_sampler.hpp"
 #include "warp/scheduler/llg_slot_controller.hpp"
 #include "warp/scheduler/scheduler_core.hpp"
 #include "warp/scheduler/scheduler_types.hpp"
+#include "warp/vmm_arenas.hpp"
 
 #include <gtest/gtest.h>
 #include <llguidance.h>
@@ -14,15 +19,18 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <poll.h>
 #include <stdexcept>
 #include <string>
+#include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -309,6 +317,7 @@ using UniqueEngine = std::unique_ptr<warp_engine_t, EngineDeleter>;
                                                    const warp_prober_result_t&) {
         return ModelLoadOutcome{
             .facade = std::make_unique<FakePipeAFacade>(cfg.model_id, counters),
+            .classify_facade = nullptr,
             .vram_kv_budget_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL,
             .pinned_ram_bytes = 128ULL * 1024ULL * 1024ULL,
             .status = WARP_OK,
@@ -1473,6 +1482,983 @@ TEST(C99EngineHostTest, StagedZeroCopyPromptAndIsolatedCapacityReject) {
     metrics.struct_size = sizeof(metrics);
     ASSERT_EQ(warp_engine_metrics(eng.get(), &metrics), WARP_OK);
     EXPECT_EQ(metrics.staging_leases_live, 0ULL);
+}
+
+// ============================================================================
+// Phase 12: Multi-Model Coexistence, Classify Slabs, P0-System1, & RAM Parking
+// ============================================================================
+
+struct HostMockResidencyEnv {
+    vmm_test::FakeVmmDriver driver;
+    StreamQuiescer quiescer;
+    std::unique_ptr<PhysicalPageReservoir> reservoir;
+    HostPinnedBudgetTracker tracker;
+    std::mutex mu;
+    std::unordered_map<VmmPhysHandle, std::vector<std::byte>> phys_mem;
+
+    HostMockResidencyEnv()
+        : quiescer(driver.make_ops()), reservoir(vmm_test::create_reservoir_or_fail(driver, 32ULL)),
+          tracker(128ULL * kMiB, 1ULL, []() noexcept { return 0ULL; }) {}
+
+    [[nodiscard]] ResidencyOps make_ops() noexcept {
+        return ResidencyOps{
+            .ctx = reinterpret_cast<ResidencyOpsContext*>(this),
+            .quiesce_fn = &thunk_quiesce,
+            .copy_d2h_fn = &thunk_d2h,
+            .copy_h2d_fn = &thunk_h2d,
+            .reserve_mlocked_fn = &thunk_reserve_mlocked,
+        };
+    }
+
+    [[nodiscard]] HostMlockOps make_mlock_ops() noexcept {
+        HostMlockOps ops{};
+        ops.mlock_fn = [](HostMlockContext*, const std::byte*, size_t) noexcept { return 0; };
+        ops.munlock_fn = [](HostMlockContext*, const std::byte*, size_t) noexcept { return 0; };
+        ops.munmap_fn = [](HostMlockContext*, std::byte* addr, size_t len) noexcept {
+            return ::munmap(addr, len);
+        };
+        ops.query_rlimit_memlock = [](HostMlockContext*) noexcept {
+            return std::numeric_limits<uint64_t>::max();
+        };
+        ops.query_vm_lck = [](HostMlockContext*) -> uint64_t { return 0ULL; };
+        return ops;
+    }
+
+    void write_weight_tag(const VirtualArena& arena, uint32_t tag) {
+        const std::scoped_lock lock(mu);
+        for (size_t p = 0U; p < arena.usable_pages(); ++p) {
+            const VmmPhysHandle h = arena.page_handle(p);
+            std::vector<std::byte>& page = phys_mem[h];
+            page.resize(kVmmPageBytes, std::byte{0x5A});
+            std::memcpy(page.data(), &tag, sizeof(tag));
+        }
+    }
+
+    [[nodiscard]] uint32_t read_weight_tag(const VirtualArena& arena) {
+        const std::scoped_lock lock(mu);
+        if (arena.usable_pages() == 0U) {
+            return 0U;
+        }
+        const VmmPhysHandle h = arena.page_handle(0U);
+        const auto it = phys_mem.find(h);
+        if (it == phys_mem.end() || it->second.size() < sizeof(uint32_t)) {
+            return 0U;
+        }
+        uint32_t tag = 0U;
+        std::memcpy(&tag, it->second.data(), sizeof(tag));
+        return tag;
+    }
+
+  private:
+    static HostMockResidencyEnv* self(ResidencyOpsContext* ctx) noexcept {
+        return reinterpret_cast<HostMockResidencyEnv*>(ctx);
+    }
+
+    static warp_status_t thunk_quiesce(ResidencyOpsContext* ctx) noexcept {
+        return self(ctx)->quiescer.quiesce_and_run([]() noexcept { return WARP_OK; });
+    }
+
+    static warp_status_t thunk_d2h(ResidencyOpsContext* ctx, std::byte* dst, VmmDevicePtr src_va,
+                                   size_t bytes) noexcept {
+        HostMockResidencyEnv* env = self(ctx);
+        const std::scoped_lock lock(env->mu);
+        const size_t pages = bytes / kVmmPageBytes;
+        for (size_t p = 0U; p < pages; ++p) {
+            const auto h = env->driver.mapping_handle(src_va + (p * kVmmPageBytes));
+            if (!h.has_value()) {
+                return WARP_ERR_CUDA;
+            }
+            const auto it = env->phys_mem.find(*h);
+            if (it == env->phys_mem.end() || it->second.size() != kVmmPageBytes) {
+                return WARP_ERR_INTERNAL;
+            }
+            std::memcpy(dst + (p * kVmmPageBytes), it->second.data(), kVmmPageBytes);
+        }
+        return WARP_OK;
+    }
+
+    static warp_status_t thunk_h2d(ResidencyOpsContext* ctx, VmmDevicePtr dst_va,
+                                   const std::byte* src, size_t bytes) noexcept {
+        HostMockResidencyEnv* env = self(ctx);
+        const std::scoped_lock lock(env->mu);
+        const size_t pages = bytes / kVmmPageBytes;
+        for (size_t p = 0U; p < pages; ++p) {
+            const auto h = env->driver.mapping_handle(dst_va + (p * kVmmPageBytes));
+            if (!h.has_value()) {
+                return WARP_ERR_CUDA;
+            }
+            std::vector<std::byte>& page = env->phys_mem[*h];
+            page.resize(kVmmPageBytes, std::byte{0xDD});
+            std::memcpy(page.data(), src + (p * kVmmPageBytes), kVmmPageBytes);
+        }
+        return WARP_OK;
+    }
+
+    static HostMlockedOutcome thunk_reserve_mlocked(ResidencyOpsContext* ctx, size_t bytes) {
+        HostMockResidencyEnv* env = self(ctx);
+        const HostMlockOps mops = env->make_mlock_ops();
+        return env->tracker.reserve_mlocked(bytes, &mops);
+    }
+};
+
+struct MockClassifyCounters {
+    std::atomic<uint64_t> runs{0ULL};
+    std::atomic<uint64_t> parked_cb{0ULL};
+    std::atomic<uint64_t> reactivated_cb{0ULL};
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool gate_enabled = false;
+    uint64_t runs_entered = 0ULL;
+    uint64_t runs_allowed = 0ULL;
+    std::mutex order_mu;
+    std::vector<std::string> exec_order;
+};
+
+class MockClassifyFacade final : public ClassifyModelFacade {
+  public:
+    static constexpr uint32_t kNumClasses = 255U;
+    static constexpr size_t kArenaPages = 2U;
+    static constexpr uint64_t kArenaBytes = kArenaPages * kVmmPageBytes;
+    static constexpr uint32_t kWeightTag = 0x12345678U;
+
+    MockClassifyFacade(HostMockResidencyEnv* env, std::shared_ptr<MockClassifyCounters> counters)
+        : env_(env), counters_(std::move(counters)) {
+        spec_.vocab_size = kFakeVocabSize;
+        spec_.hidden_size = 2560U;
+        spec_.num_layers = 32U;
+        spec_.max_context_tokens = 256U;
+        spec_.num_readout_classes = kNumClasses;
+        spec_.vram_weights_bytes = kArenaBytes;
+        spec_.pinned_ram_bytes = 64ULL * kMiB;
+        spec_.active_weight_bytes_per_token = kArenaBytes;
+        spec_.readout_temperature = 1.3302962111834522;
+
+        if (env_ != nullptr) {
+            auto out = VirtualArena::create(*env_->reservoir, env_->quiescer,
+                                            VirtualArenaConfig{.virtual_bytes = kArenaBytes,
+                                                               .trailing_guard_pages = 1U,
+                                                               .internal_guard_pages = {}});
+            EXPECT_TRUE(out.ok());
+            arena_ = std::move(*out.value);
+            EXPECT_EQ(arena_.map_range(0U, kArenaPages), WARP_OK);
+            env_->write_weight_tag(arena_, kWeightTag);
+        }
+    }
+
+    ~MockClassifyFacade() noexcept override = default;
+
+    [[nodiscard]] ClassifyModelSpec spec() const noexcept override { return spec_; }
+
+    [[nodiscard]] VirtualArena* weight_arena() noexcept override {
+        return arena_.valid() ? &arena_ : nullptr;
+    }
+
+    void on_weights_parked() noexcept override {
+        counters_->parked_cb.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] warp_status_t on_weights_reactivated() noexcept override {
+        counters_->reactivated_cb.fetch_add(1ULL, std::memory_order_relaxed);
+        return WARP_OK;
+    }
+
+    [[nodiscard]] warp_status_t run_classify(const ClassifyRunInput& input,
+                                             std::vector<float>& out_logits) noexcept override {
+        {
+            std::unique_lock lock(counters_->gate_mu);
+            const uint64_t my_seq = ++counters_->runs_entered;
+            counters_->gate_cv.notify_all();
+            counters_->gate_cv.wait(lock, [&]() noexcept {
+                return !counters_->gate_enabled || counters_->runs_allowed >= my_seq;
+            });
+        }
+        counters_->runs.fetch_add(1ULL, std::memory_order_relaxed);
+        {
+            const std::scoped_lock lock(counters_->order_mu);
+            counters_->exec_order.emplace_back("classify");
+        }
+        const uint32_t tag = (env_ != nullptr) ? env_->read_weight_tag(arena_) : kWeightTag;
+        const float tag_bias = (tag == kWeightTag) ? 1.0F : -999.0F;
+        const size_t q_count = input.markers.size();
+        out_logits.resize(q_count * kNumClasses);
+        for (size_t q = 0U; q < q_count; ++q) {
+            const int32_t marker_pos = input.markers[q];
+            const int32_t marker_tok = input.tokens[static_cast<size_t>(marker_pos)];
+            for (uint32_t c = 0U; c < kNumClasses; ++c) {
+                out_logits[(q * kNumClasses) + c] =
+                    tag_bias + (0.01F * static_cast<float>(marker_tok)) +
+                    (0.001F * static_cast<float>(c)) + (0.1F * static_cast<float>(q));
+            }
+        }
+        return WARP_OK;
+    }
+
+  private:
+    HostMockResidencyEnv* env_ = nullptr;
+    std::shared_ptr<MockClassifyCounters> counters_;
+    ClassifyModelSpec spec_{};
+    VirtualArena arena_;
+};
+
+[[nodiscard]] uint64_t stage_classify_payload(warp_engine_t* eng, warp_classify_mode_t mode,
+                                              std::span<const int32_t> tokens,
+                                              std::span<const int32_t> seq_offsets,
+                                              std::span<const int32_t> seg_lengths,
+                                              std::span<const int32_t> markers,
+                                              warp_staging_lease_t& out_lease) {
+    const uint64_t hdr_sz = sizeof(warp_classify_payload_header_t);
+    const uint64_t tok_sz = tokens.size() * sizeof(int32_t);
+    const uint64_t seq_sz = seq_offsets.size() * sizeof(int32_t);
+    const uint64_t seg_sz =
+        (mode == WARP_CLASSIFY_MODE_ISOLATED) ? (seg_lengths.size() * sizeof(int32_t)) : 0ULL;
+    const uint64_t mrk_sz = markers.size() * sizeof(int32_t);
+    const uint64_t total_bytes = hdr_sz + tok_sz + seq_sz + seg_sz + mrk_sz;
+
+    out_lease = {};
+    out_lease.struct_size = sizeof(out_lease);
+    EXPECT_EQ(warp_staging_acquire(eng, total_bytes, &out_lease), WARP_OK);
+    if (out_lease.data == nullptr) {
+        return 0ULL;
+    }
+
+    std::memset(out_lease.data, 0xA5, static_cast<size_t>(total_bytes));
+    const auto tok_off = static_cast<uint32_t>(hdr_sz);
+    const auto seq_off = static_cast<uint32_t>(tok_off + tok_sz);
+    const uint32_t seg_off =
+        (mode == WARP_CLASSIFY_MODE_ISOLATED) ? static_cast<uint32_t>(seq_off + seq_sz) : 0U;
+    const uint32_t mrk_off = (mode == WARP_CLASSIFY_MODE_ISOLATED)
+                                 ? static_cast<uint32_t>(seg_off + seg_sz)
+                                 : static_cast<uint32_t>(seq_off + seq_sz);
+
+    warp_classify_payload_header_t hdr{};
+    hdr.struct_size = sizeof(hdr);
+    hdr.magic = WARP_CLASSIFY_PAYLOAD_MAGIC;
+    hdr.mode = static_cast<uint32_t>(mode);
+    hdr.total_tokens = static_cast<uint32_t>(tokens.size());
+    hdr.num_questions = static_cast<uint32_t>(markers.size());
+    hdr.num_seqs_or_units =
+        seq_offsets.empty() ? 0U : static_cast<uint32_t>(seq_offsets.size() - 1U);
+    hdr.num_segments =
+        (mode == WARP_CLASSIFY_MODE_ISOLATED) ? static_cast<uint32_t>(seg_lengths.size()) : 0U;
+    hdr.tokens_byte_offset = tok_off;
+    hdr.seq_offsets_byte_offset = seq_off;
+    hdr.seg_lengths_byte_offset = seg_off;
+    hdr.markers_byte_offset = mrk_off;
+    hdr.reserved = 0U;
+
+    auto* base = static_cast<std::byte*>(out_lease.data);
+    std::memcpy(base, &hdr, sizeof(hdr));
+    if (tok_sz > 0ULL) {
+        std::memcpy(base + tok_off, tokens.data(), static_cast<size_t>(tok_sz));
+    }
+    if (seq_sz > 0ULL) {
+        std::memcpy(base + seq_off, seq_offsets.data(), static_cast<size_t>(seq_sz));
+    }
+    if (seg_sz > 0ULL) {
+        std::memcpy(base + seg_off, seg_lengths.data(), static_cast<size_t>(seg_sz));
+    }
+    if (mrk_sz > 0ULL) {
+        std::memcpy(base + mrk_off, markers.data(), static_cast<size_t>(mrk_sz));
+    }
+    return out_lease.handle;
+}
+
+TEST(C99EngineHostTest, MultiModelCoexistenceClassifySlabsAndRamParkingRoundTrip) {
+    HostMockResidencyEnv res_env;
+    auto chat_counters = std::make_shared<FakeFacadeCounters>();
+    auto cls_counters = std::make_shared<MockClassifyCounters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 4ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.max_queue_depth = 32U;
+    hooks.residency_ops = res_env.make_ops();
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 64ULL * kMiB;
+    hooks.model_loader = [&res_env, chat_counters, cls_counters](
+                             const warp_model_config_t& cfg, const scheduler::SchedulerConfig&,
+                             const warp_prober_result_t&) -> ModelLoadOutcome {
+        const std::string_view id(cfg.model_id);
+        if (id.starts_with("cls-")) {
+            return ModelLoadOutcome{
+                .facade = nullptr,
+                .classify_facade = std::make_unique<MockClassifyFacade>(&res_env, cls_counters),
+                .vram_kv_budget_bytes = 0ULL,
+                .pinned_ram_bytes = 64ULL * kMiB,
+                .status = WARP_OK,
+                .error = {},
+            };
+        }
+        return ModelLoadOutcome{
+            .facade = std::make_unique<FakePipeAFacade>(cfg.model_id, chat_counters),
+            .classify_facade = nullptr,
+            .vram_kv_budget_bytes = 4ULL * kGiB,
+            .pinned_ram_bytes = 128ULL * kMiB,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    // 1. Load 1 chat model + 1 classify model simultaneously; reject reload & DRY_RUN.
+    const warp_model_config_t chat_cfg = make_model_cfg("chat-a");
+    const warp_model_config_t cls_cfg = make_model_cfg("cls-b");
+    ASSERT_EQ(warp_model_load(eng.get(), &chat_cfg, nullptr), WARP_OK);
+    ASSERT_EQ(warp_model_load(eng.get(), &cls_cfg, nullptr), WARP_OK);
+
+    EXPECT_EQ(warp_model_load(eng.get(), &chat_cfg, nullptr), WARP_ERR_UNSUPPORTED);
+    EXPECT_EQ(warp_model_load(eng.get(), &cls_cfg, nullptr), WARP_ERR_UNSUPPORTED);
+    warp_model_config_t dry_cfg = make_model_cfg("cls-dry");
+    dry_cfg.flags = WARP_MODEL_FLAG_DRY_RUN;
+    EXPECT_EQ(warp_model_load(eng.get(), &dry_cfg, nullptr), WARP_ERR_UNSUPPORTED);
+
+    std::array<warp_model_info_t, 4> infos{};
+    for (warp_model_info_t& info : infos) {
+        info.struct_size = sizeof(info);
+    }
+    uint32_t model_count = 0U;
+    ASSERT_EQ(warp_models_query(eng.get(), infos.data(), 4U, &model_count), WARP_OK);
+    ASSERT_EQ(model_count, 2U);
+    EXPECT_STREQ(infos[0].model_id, "chat-a");
+    EXPECT_STREQ(infos[1].model_id, "cls-b");
+    EXPECT_EQ(infos[1].residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(infos[1].host_mlocked_bytes, 0ULL);
+    EXPECT_EQ(infos[1].is_mlocked, 0U);
+
+    // 2. WARP_TASK_CLASSIFY (SEPARATE mode, 3 questions -> 3 Class-1 1020 B slabs).
+    const std::array<int32_t, 12> sep_tokens = {10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33};
+    const std::array<int32_t, 4> sep_cu = {0, 4, 8, 12};
+    const std::array<int32_t, 3> sep_markers = {3, 7, 11};
+    warp_staging_lease_t lease_sep{};
+    ASSERT_NE(stage_classify_payload(eng.get(), WARP_CLASSIFY_MODE_SEPARATE, sep_tokens, sep_cu, {},
+                                     sep_markers, lease_sep),
+              0ULL);
+
+    warp_request_t cls_req{};
+    cls_req.struct_size = sizeof(cls_req);
+    cls_req.task_kind = WARP_TASK_CLASSIFY;
+    cls_req.request_id = 5001ULL;
+    cls_req.model_id = "cls-b";
+    cls_req.prompt_tokens = nullptr;
+    cls_req.prompt_token_count = static_cast<uint32_t>(sep_tokens.size());
+    cls_req.staging_lease_handle = lease_sep.handle;
+    cls_req.priority = WARP_PRIORITY_P0_SYSTEM1;
+    ASSERT_EQ(warp_submit(eng.get(), &cls_req), WARP_OK);
+
+    const std::vector<warp_event_t> sep_evs = drain_until_finished(eng.get(), efd, 5001ULL);
+    ASSERT_EQ(sep_evs.size(), 3U);
+    std::vector<float> baseline_logits;
+    for (uint32_t q = 0U; q < 3U; ++q) {
+        const warp_event_t& ev = sep_evs[q];
+        EXPECT_EQ(ev.event_kind, static_cast<uint8_t>(WARP_EVENT_CLASSIFY));
+        EXPECT_EQ(ev.output_slab_kind, static_cast<uint8_t>(WARP_SLAB_CLASSIFY));
+        EXPECT_EQ(ev.step_index, q);
+        EXPECT_EQ(ev.aux_u32, MockClassifyFacade::kNumClasses);
+        EXPECT_EQ(ev.output_slab_bytes, MockClassifyFacade::kNumClasses * sizeof(float));
+        EXPECT_EQ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U, (q == 2U));
+        ASSERT_NE(ev.output_slab_data, nullptr);
+        const auto* row = static_cast<const float*>(ev.output_slab_data);
+        baseline_logits.insert(baseline_logits.end(), row, row + MockClassifyFacade::kNumClasses);
+        ASSERT_EQ(warp_output_release(eng.get(), ev.output_slab_handle), WARP_OK);
+    }
+
+    // 3. WARP_TASK_CLASSIFY (ISOLATED mode, 2 units, 4 questions).
+    const std::array<int32_t, 14> iso_tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+    const std::array<int32_t, 3> iso_unit_offsets = {0, 3, 6};
+    const std::array<int32_t, 6> iso_seg_lengths = {3, 2, 2, 3, 2, 2};
+    const std::array<int32_t, 4> iso_markers = {4, 6, 11, 13};
+    warp_staging_lease_t lease_iso{};
+    ASSERT_NE(stage_classify_payload(eng.get(), WARP_CLASSIFY_MODE_ISOLATED, iso_tokens,
+                                     iso_unit_offsets, iso_seg_lengths, iso_markers, lease_iso),
+              0ULL);
+    cls_req.request_id = 5002ULL;
+    cls_req.prompt_token_count = static_cast<uint32_t>(iso_tokens.size());
+    cls_req.staging_lease_handle = lease_iso.handle;
+    ASSERT_EQ(warp_submit(eng.get(), &cls_req), WARP_OK);
+
+    const std::vector<warp_event_t> iso_evs = drain_until_finished(eng.get(), efd, 5002ULL);
+    ASSERT_EQ(iso_evs.size(), 4U);
+    for (uint32_t q = 0U; q < 4U; ++q) {
+        EXPECT_EQ(iso_evs[q].event_kind, static_cast<uint8_t>(WARP_EVENT_CLASSIFY));
+        EXPECT_EQ(iso_evs[q].step_index, q);
+        EXPECT_EQ(iso_evs[q].aux_u32, MockClassifyFacade::kNumClasses);
+        ASSERT_EQ(warp_output_release(eng.get(), iso_evs[q].output_slab_handle), WARP_OK);
+    }
+
+    // 4. RAM Parking round-trip on cls-b while chat-a stays VRAM_ACTIVE!
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "cls-b", WARP_RESIDENCY_RAM_PARKED), WARP_OK);
+    EXPECT_EQ(cls_counters->parked_cb.load(), 1ULL);
+    EXPECT_EQ(res_env.reservoir->in_use_pages(), 0U);
+
+    ASSERT_EQ(warp_models_query(eng.get(), infos.data(), 4U, &model_count), WARP_OK);
+    ASSERT_EQ(model_count, 2U);
+    EXPECT_EQ(infos[0].residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(infos[1].residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+    EXPECT_EQ(infos[1].vram_weights_bytes, 0ULL);
+    EXPECT_EQ(infos[1].host_mlocked_bytes, MockClassifyFacade::kArenaBytes);
+    EXPECT_EQ(infos[1].is_mlocked, 1U);
+
+    warp_engine_metrics_t m{};
+    m.struct_size = sizeof(m);
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+    EXPECT_EQ(m.host_mlocked_current_bytes, MockClassifyFacade::kArenaBytes);
+    EXPECT_EQ(m.host_mlocked_peak_bytes, MockClassifyFacade::kArenaBytes);
+
+    // Submitting to parked model returns WARP_ERR_NOT_FOUND and retains staging lease.
+    warp_staging_lease_t lease_parked{};
+    ASSERT_NE(stage_classify_payload(eng.get(), WARP_CLASSIFY_MODE_SEPARATE, sep_tokens, sep_cu, {},
+                                     sep_markers, lease_parked),
+              0ULL);
+    cls_req.request_id = 5003ULL;
+    cls_req.prompt_token_count = static_cast<uint32_t>(sep_tokens.size());
+    cls_req.staging_lease_handle = lease_parked.handle;
+    EXPECT_EQ(warp_submit(eng.get(), &cls_req), WARP_ERR_NOT_FOUND);
+    EXPECT_EQ(warp_staging_release(eng.get(), lease_parked.handle), WARP_OK);
+
+    // Unpark cls-b -> bit-exact logits restored and host_mlocked reconciled back to 0!
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "cls-b", WARP_RESIDENCY_VRAM_ACTIVE), WARP_OK);
+    EXPECT_EQ(cls_counters->reactivated_cb.load(), 1ULL);
+    EXPECT_EQ(res_env.reservoir->in_use_pages(), MockClassifyFacade::kArenaPages);
+
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+    EXPECT_EQ(m.host_mlocked_current_bytes, 0ULL);
+    EXPECT_EQ(m.host_mlocked_peak_bytes, MockClassifyFacade::kArenaBytes);
+
+    warp_staging_lease_t lease_after{};
+    ASSERT_NE(stage_classify_payload(eng.get(), WARP_CLASSIFY_MODE_SEPARATE, sep_tokens, sep_cu, {},
+                                     sep_markers, lease_after),
+              0ULL);
+    cls_req.request_id = 5004ULL;
+    cls_req.staging_lease_handle = lease_after.handle;
+    ASSERT_EQ(warp_submit(eng.get(), &cls_req), WARP_OK);
+
+    const std::vector<warp_event_t> after_evs = drain_until_finished(eng.get(), efd, 5004ULL);
+    ASSERT_EQ(after_evs.size(), 3U);
+    std::vector<float> restored_logits;
+    for (const warp_event_t& ev : after_evs) {
+        const auto* row = static_cast<const float*>(ev.output_slab_data);
+        restored_logits.insert(restored_logits.end(), row, row + MockClassifyFacade::kNumClasses);
+        ASSERT_EQ(warp_output_release(eng.get(), ev.output_slab_handle), WARP_OK);
+    }
+    EXPECT_EQ(restored_logits, baseline_logits);
+
+    // 5. Load directly with target_residency = WARP_RESIDENCY_RAM_PARKED.
+    warp_model_config_t parked_load_cfg = make_model_cfg("cls-preparked");
+    parked_load_cfg.target_residency = WARP_RESIDENCY_RAM_PARKED;
+    warp_model_load_result_t parked_load_res{};
+    parked_load_res.struct_size = sizeof(parked_load_res);
+    ASSERT_EQ(warp_model_load(eng.get(), &parked_load_cfg, &parked_load_res), WARP_OK);
+    EXPECT_EQ(parked_load_res.residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+    EXPECT_EQ(parked_load_res.vram_weights_bytes, 0ULL);
+
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+    EXPECT_EQ(m.staging_leases_live, 0ULL);
+    EXPECT_EQ(m.output_slabs_live, 0ULL);
+    EXPECT_EQ(m.host_mlocked_current_bytes, MockClassifyFacade::kArenaBytes);
+
+    eng.reset();
+    res_env.reservoir.reset();
+    res_env.driver.expect_zero_leaks();
+}
+
+TEST(C99EngineHostTest, P0System1ClassifyPreemptsQueuedGenerationAtStepBoundary) {
+    auto chat_counters = std::make_shared<FakeFacadeCounters>();
+    auto cls_counters = std::make_shared<MockClassifyCounters>();
+
+    class SlowOrderChatFacade final : public scheduler::PipeAEngineFacade {
+      public:
+        SlowOrderChatFacade(std::shared_ptr<FakeFacadeCounters> chat_c,
+                            std::shared_ptr<MockClassifyCounters> cls_c)
+            : inner_("chat-p1", std::move(chat_c)), cls_c_(std::move(cls_c)) {}
+
+        warp_status_t submit(const scheduler::GenerationRequest& req) override {
+            return inner_.submit(req);
+        }
+        warp_status_t step(const scheduler::StepCallback& on_event) override {
+            {
+                const std::scoped_lock lock(cls_c_->order_mu);
+                cls_c_->exec_order.emplace_back("chat_step");
+            }
+            return inner_.step(on_event);
+        }
+        warp_status_t run_until_idle(const scheduler::StepCallback& on_event) override {
+            return inner_.run_until_idle(on_event);
+        }
+        warp_status_t cancel(uint64_t id) override { return inner_.cancel(id); }
+        warp_status_t answer_now(uint64_t id) override { return inner_.answer_now(id); }
+        warp_status_t clear_cache() override { return inner_.clear_cache(); }
+        warp_status_t score_forced(const scheduler::ForcedScoreRequest& r,
+                                   scheduler::ForcedScoreResult& o) override {
+            return inner_.score_forced(r, o);
+        }
+        scheduler::EngineMetrics metrics() const override { return inner_.metrics(); }
+        const scheduler::EngineModelInfo& model_info() const override {
+            return inner_.model_info();
+        }
+        const sampling::ReasoningDialect& dialect() const override { return inner_.dialect(); }
+
+      private:
+        FakePipeAFacade inner_;
+        std::shared_ptr<MockClassifyCounters> cls_c_;
+    };
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 128U;
+    opts.staging_pool_bytes = 2ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 64ULL * kMiB;
+    hooks.model_loader = [chat_counters, cls_counters](
+                             const warp_model_config_t& cfg, const scheduler::SchedulerConfig&,
+                             const warp_prober_result_t&) -> ModelLoadOutcome {
+        if (std::string_view(cfg.model_id) == "cls-p0") {
+            return ModelLoadOutcome{
+                .facade = nullptr,
+                .classify_facade = std::make_unique<MockClassifyFacade>(nullptr, cls_counters),
+                .vram_kv_budget_bytes = 0ULL,
+                .pinned_ram_bytes = 0ULL,
+                .status = WARP_OK,
+                .error = {},
+            };
+        }
+        return ModelLoadOutcome{
+            .facade = std::make_unique<SlowOrderChatFacade>(chat_counters, cls_counters),
+            .classify_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = 0ULL,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    const warp_model_config_t chat_cfg = make_model_cfg("chat-p1");
+    const warp_model_config_t cls_cfg = make_model_cfg("cls-p0");
+    ASSERT_EQ(warp_model_load(eng.get(), &chat_cfg, nullptr), WARP_OK);
+    ASSERT_EQ(warp_model_load(eng.get(), &cls_cfg, nullptr), WARP_OK);
+
+    // Pause chat steps, queue a long generation request, then submit P0-System1 classify.
+    chat_counters->block_steps.store(true, std::memory_order_release);
+
+    const std::array<int32_t, 2> prompt = {10, 11};
+    warp_request_t gen_req{};
+    gen_req.struct_size = sizeof(gen_req);
+    gen_req.task_kind = WARP_TASK_GENERATE;
+    gen_req.request_id = 6001ULL;
+    gen_req.model_id = "chat-p1";
+    gen_req.prompt_tokens = prompt.data();
+    gen_req.prompt_token_count = 2U;
+    gen_req.max_new_tokens = 25U;
+    gen_req.top_p = 1.0F;
+    ASSERT_EQ(warp_submit(eng.get(), &gen_req), WARP_OK);
+
+    // Wait for worker to enter chat_step (paused at step boundary).
+    const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < wait_deadline) {
+        const std::scoped_lock lock(cls_counters->order_mu);
+        if (!cls_counters->exec_order.empty()) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    // Queue a second generation AND a P0-System1 classify while chat is paused!
+    gen_req.request_id = 6002ULL;
+    gen_req.max_new_tokens = 10U;
+    ASSERT_EQ(warp_submit(eng.get(), &gen_req), WARP_OK);
+
+    const std::array<int32_t, 4> cls_tokens = {1, 2, 3, 4};
+    const std::array<int32_t, 2> cls_cu = {0, 4};
+    const std::array<int32_t, 1> cls_markers = {3};
+    warp_staging_lease_t lease{};
+    ASSERT_NE(stage_classify_payload(eng.get(), WARP_CLASSIFY_MODE_SEPARATE, cls_tokens, cls_cu, {},
+                                     cls_markers, lease),
+              0ULL);
+    warp_request_t cls_req{};
+    cls_req.struct_size = sizeof(cls_req);
+    cls_req.task_kind = WARP_TASK_CLASSIFY;
+    cls_req.request_id = 6003ULL;
+    cls_req.model_id = "cls-p0";
+    cls_req.staging_lease_handle = lease.handle;
+    cls_req.priority = WARP_PRIORITY_P0_SYSTEM1;
+    ASSERT_EQ(warp_submit(eng.get(), &cls_req), WARP_OK);
+
+    // Unblock chat: classify MUST run at the very next step boundary strictly before gen finishes!
+    chat_counters->block_steps.store(false, std::memory_order_release);
+
+    bool cls_done = false;
+    bool gen1_done = false;
+    bool gen2_done = false;
+    bool cls_finished_before_gen1 = false;
+    std::array<warp_event_t, 32> buf{};
+    const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while ((!cls_done || !gen1_done || !gen2_done) &&
+           std::chrono::steady_clock::now() < drain_deadline) {
+        uint32_t got = 0U;
+        ASSERT_EQ(warp_drain_events(eng.get(), WARP_PIPELINE_A, buf.data(), 32U, &got), WARP_OK);
+        if (got == 0U) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        for (uint32_t i = 0U; i < got; ++i) {
+            if (buf[i].output_slab_handle != 0ULL) {
+                ASSERT_EQ(warp_output_release(eng.get(), buf[i].output_slab_handle), WARP_OK);
+            }
+            if ((buf[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                if (buf[i].request_id == 6003ULL) {
+                    cls_done = true;
+                    cls_finished_before_gen1 = !gen1_done;
+                } else if (buf[i].request_id == 6001ULL) {
+                    gen1_done = true;
+                } else if (buf[i].request_id == 6002ULL) {
+                    gen2_done = true;
+                }
+            }
+        }
+    }
+    EXPECT_TRUE(cls_done);
+    EXPECT_TRUE(gen1_done);
+    EXPECT_TRUE(gen2_done);
+    EXPECT_TRUE(cls_finished_before_gen1);
+    EXPECT_EQ(cls_counters->runs.load(), 1ULL);
+}
+
+TEST(C99EngineHostTest, ClassifyPayloadNegativeRedControlsAndBusyPark) {
+    HostMockResidencyEnv res_env;
+    auto chat_counters = std::make_shared<FakeFacadeCounters>();
+    auto cls_counters = std::make_shared<MockClassifyCounters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 2ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.residency_ops = res_env.make_ops();
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 64ULL * kMiB;
+    hooks.model_loader = [&res_env, chat_counters, cls_counters](
+                             const warp_model_config_t& cfg, const scheduler::SchedulerConfig&,
+                             const warp_prober_result_t&) -> ModelLoadOutcome {
+        if (std::string_view(cfg.model_id) == "cls-neg") {
+            return ModelLoadOutcome{
+                .facade = nullptr,
+                .classify_facade = std::make_unique<MockClassifyFacade>(&res_env, cls_counters),
+                .vram_kv_budget_bytes = 0ULL,
+                .pinned_ram_bytes = 0ULL,
+                .status = WARP_OK,
+                .error = {},
+            };
+        }
+        return ModelLoadOutcome{
+            .facade = std::make_unique<FakePipeAFacade>(cfg.model_id, chat_counters),
+            .classify_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = 0ULL,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    const warp_model_config_t chat_cfg = make_model_cfg("chat-neg");
+    const warp_model_config_t cls_cfg = make_model_cfg("cls-neg");
+    ASSERT_EQ(warp_model_load(eng.get(), &chat_cfg, nullptr), WARP_OK);
+    ASSERT_EQ(warp_model_load(eng.get(), &cls_cfg, nullptr), WARP_OK);
+
+    const auto expect_classify_rejected = [&](const warp_classify_payload_header_t& hdr,
+                                              std::span<const int32_t> tail_words,
+                                              warp_status_t expected_status,
+                                              const char* target_model = "cls-neg") {
+        warp_staging_lease_t lease{};
+        lease.struct_size = sizeof(lease);
+        const uint64_t bytes = sizeof(hdr) + (tail_words.size() * sizeof(int32_t)) + 64ULL;
+        ASSERT_EQ(warp_staging_acquire(eng.get(), bytes, &lease), WARP_OK);
+        auto* base = static_cast<std::byte*>(lease.data);
+        std::memcpy(base, &hdr, sizeof(hdr));
+        if (!tail_words.empty()) {
+            std::memcpy(base + sizeof(hdr), tail_words.data(), tail_words.size() * sizeof(int32_t));
+        }
+
+        warp_request_t req{};
+        req.struct_size = sizeof(req);
+        req.task_kind = WARP_TASK_CLASSIFY;
+        req.request_id = 7000ULL;
+        req.model_id = target_model;
+        req.staging_lease_handle = lease.handle;
+        req.priority = WARP_PRIORITY_P0_SYSTEM1;
+        EXPECT_EQ(warp_submit(eng.get(), &req), expected_status);
+        // Caller MUST retain staging lease on failure.
+        EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
+    };
+
+    // Valid baseline header layout: [hdr(48)] [tokens:4(16)] [cu:2(8)] [markers:1(4)]
+    warp_classify_payload_header_t valid_hdr{};
+    valid_hdr.struct_size = sizeof(valid_hdr);
+    valid_hdr.magic = WARP_CLASSIFY_PAYLOAD_MAGIC;
+    valid_hdr.mode = WARP_CLASSIFY_MODE_SEPARATE;
+    valid_hdr.total_tokens = 4U;
+    valid_hdr.num_questions = 1U;
+    valid_hdr.num_seqs_or_units = 1U;
+    valid_hdr.num_segments = 0U;
+    valid_hdr.tokens_byte_offset = 48U;
+    valid_hdr.seq_offsets_byte_offset = 64U;
+    valid_hdr.seg_lengths_byte_offset = 0U;
+    valid_hdr.markers_byte_offset = 72U;
+    const std::array<int32_t, 7> valid_tail = {1, 2, 3, 4, 0, 4, 3};
+
+    // 1. Bad struct_size, bad magic, nonzero reserved, bad mode.
+    {
+        auto h = valid_hdr;
+        h.struct_size = 44U;
+        expect_classify_rejected(h, valid_tail, WARP_ERR_INVALID_ARG);
+
+        h = valid_hdr;
+        h.magic = 0xDEADBEEFU;
+        expect_classify_rejected(h, valid_tail, WARP_ERR_INVALID_ARG);
+
+        h = valid_hdr;
+        h.reserved = 1U;
+        expect_classify_rejected(h, valid_tail, WARP_ERR_INVALID_ARG);
+
+        h = valid_hdr;
+        h.mode = 99U;
+        expect_classify_rejected(h, valid_tail, WARP_ERR_INVALID_ARG);
+    }
+
+    // 2. Unaligned offset, header overlap, out-of-bounds offset overflow.
+    {
+        auto h = valid_hdr;
+        h.tokens_byte_offset = 49U;
+        expect_classify_rejected(h, valid_tail, WARP_ERR_INVALID_ARG);
+
+        h = valid_hdr;
+        h.tokens_byte_offset = 16U;
+        expect_classify_rejected(h, valid_tail, WARP_ERR_INVALID_ARG);
+
+        h = valid_hdr;
+        h.markers_byte_offset = 0xFFFFFFFCU;
+        expect_classify_rejected(h, valid_tail, WARP_ERR_INVALID_ARG);
+    }
+
+    // 3. Out-of-bounds marker, non-monotonic cu_seqlens, out-of-vocab token, SEPARATE with segments.
+    {
+        std::array<int32_t, 7> bad_marker = valid_tail;
+        bad_marker[6] = 4; // == total_tokens -> out of bounds!
+        expect_classify_rejected(valid_hdr, bad_marker, WARP_ERR_INVALID_ARG);
+
+        bad_marker[6] = -1;
+        expect_classify_rejected(valid_hdr, bad_marker, WARP_ERR_INVALID_ARG);
+
+        std::array<int32_t, 7> bad_cu = valid_tail;
+        bad_cu[5] = 3; // cu[1] != total_tokens
+        expect_classify_rejected(valid_hdr, bad_cu, WARP_ERR_INVALID_ARG);
+
+        std::array<int32_t, 7> bad_tok = valid_tail;
+        bad_tok[2] = kFakeVocabSize; // >= vocab_size
+        expect_classify_rejected(valid_hdr, bad_tok, WARP_ERR_INVALID_ARG);
+
+        auto h = valid_hdr;
+        h.num_segments = 2U;
+        expect_classify_rejected(h, valid_tail, WARP_ERR_INVALID_ARG);
+    }
+
+    // 4. ISOLATED negative: unit with < 2 segments, zero seg_length, sum != total_tokens.
+    {
+        warp_classify_payload_header_t iso = valid_hdr;
+        iso.mode = WARP_CLASSIFY_MODE_ISOLATED;
+        iso.num_seqs_or_units = 1U;
+        iso.num_segments = 2U;
+        iso.tokens_byte_offset = 48U;
+        iso.seq_offsets_byte_offset = 64U;
+        iso.seg_lengths_byte_offset = 72U;
+        iso.markers_byte_offset = 80U;
+        // tokens[4], unit_offsets[2] = {0, 2}, seg_lengths[2] = {2, 1} (sum=3 != 4), marker=3
+        const std::array<int32_t, 9> bad_sum = {1, 2, 3, 4, 0, 2, 2, 1, 3};
+        expect_classify_rejected(iso, bad_sum, WARP_ERR_INVALID_ARG);
+
+        const std::array<int32_t, 9> zero_seg = {1, 2, 3, 4, 0, 2, 4, 0, 3};
+        expect_classify_rejected(iso, zero_seg, WARP_ERR_INVALID_ARG);
+    }
+
+    // 4b. Oversized batch: 2 sequences each <= max_context_tokens (256), but total_tokens > 256 ->
+    // rejected synchronously with WARP_ERR_INVALID_ARG, preserving caller's StagingLease.
+    {
+        const std::vector<int32_t> big_toks(300U, 5);
+        const std::array<int32_t, 3> big_cu = {0, 150, 300};
+        const std::array<int32_t, 2> big_mrk = {149, 299};
+        warp_staging_lease_t big_lease{};
+        ASSERT_NE(stage_classify_payload(eng.get(), WARP_CLASSIFY_MODE_SEPARATE, big_toks, big_cu,
+                                         {}, big_mrk, big_lease),
+                  0ULL);
+        warp_request_t big_req{};
+        big_req.struct_size = sizeof(big_req);
+        big_req.task_kind = WARP_TASK_CLASSIFY;
+        big_req.request_id = 7009ULL;
+        big_req.model_id = "cls-neg";
+        big_req.staging_lease_handle = big_lease.handle;
+        big_req.priority = WARP_PRIORITY_P0_SYSTEM1;
+        EXPECT_EQ(warp_submit(eng.get(), &big_req), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(warp_staging_release(eng.get(), big_lease.handle), WARP_OK);
+    }
+
+    // 5. Wrong task kind for model kind -> WARP_ERR_UNSUPPORTED.
+    expect_classify_rejected(valid_hdr, valid_tail, WARP_ERR_UNSUPPORTED, "chat-neg");
+    {
+        const std::array<int32_t, 2> p = {1, 2};
+        warp_request_t gen_to_cls{};
+        gen_to_cls.struct_size = sizeof(gen_to_cls);
+        gen_to_cls.task_kind = WARP_TASK_GENERATE;
+        gen_to_cls.request_id = 7001ULL;
+        gen_to_cls.model_id = "cls-neg";
+        gen_to_cls.prompt_tokens = p.data();
+        gen_to_cls.prompt_token_count = 2U;
+        gen_to_cls.max_new_tokens = 1U;
+        gen_to_cls.top_p = 1.0F;
+        EXPECT_EQ(warp_submit(eng.get(), &gen_to_cls), WARP_ERR_UNSUPPORTED);
+    }
+
+    // 6. Parking classify model while a request is in flight -> WARP_ERR_BUSY (deterministic,
+    // zero sleeps). Maintain invariant in_flight >= 2 before releasing each gated request so that
+    // the worker's step-boundary drain_and_handle_controls() is guaranteed to see in_flight >= 1
+    // the moment park_thread enqueues SetResidency.
+    {
+        const std::scoped_lock lock(cls_counters->gate_mu);
+        cls_counters->gate_enabled = true;
+        cls_counters->runs_entered = 0ULL;
+        cls_counters->runs_allowed = 0ULL;
+    }
+
+    const std::array<int32_t, 4> busy_toks = {1, 2, 3, 4};
+    const std::array<int32_t, 2> busy_cu = {0, 4};
+    const std::array<int32_t, 1> busy_mrk = {3};
+    uint64_t next_req_id = 7010ULL;
+    uint64_t submitted_count = 0ULL;
+    const auto submit_busy_classify = [&]() {
+        warp_staging_lease_t lease{};
+        ASSERT_NE(stage_classify_payload(eng.get(), WARP_CLASSIFY_MODE_SEPARATE, busy_toks, busy_cu,
+                                         {}, busy_mrk, lease),
+                  0ULL);
+        warp_request_t req{};
+        req.struct_size = sizeof(req);
+        req.task_kind = WARP_TASK_CLASSIFY;
+        req.request_id = next_req_id++;
+        req.model_id = "cls-neg";
+        req.staging_lease_handle = lease.handle;
+        req.priority = WARP_PRIORITY_P0_SYSTEM1;
+        ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+        ++submitted_count;
+    };
+
+    submit_busy_classify(); // 7010: blocks inside run_classify (runs_entered -> 1)
+    {
+        std::unique_lock lock(cls_counters->gate_mu);
+        ASSERT_TRUE(cls_counters->gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() noexcept {
+            return cls_counters->runs_entered >= 1ULL;
+        }));
+    }
+    submit_busy_classify(); // 7011: queued behind 7010 (in_flight == 2)
+
+    std::atomic<warp_status_t> park_status{WARP_OK};
+    std::atomic<bool> park_done{false};
+    std::thread park_thread([&] {
+        park_status.store(warp_model_set_residency(eng.get(), "cls-neg", WARP_RESIDENCY_RAM_PARKED),
+                          std::memory_order_release);
+        park_done.store(true, std::memory_order_release);
+        cls_counters->gate_cv.notify_all();
+    });
+
+    uint64_t drained_finished = 0ULL;
+    const auto drain_completed_nonblocking = [&]() {
+        std::array<warp_event_t, 32> buf{};
+        uint32_t got = 0U;
+        while (warp_drain_events(eng.get(), WARP_PIPELINE_A, buf.data(), 32U, &got) == WARP_OK &&
+               got > 0U) {
+            for (uint32_t i = 0U; i < got; ++i) {
+                if (buf[i].output_slab_handle != 0ULL) {
+                    EXPECT_EQ(warp_output_release(eng.get(), buf[i].output_slab_handle), WARP_OK);
+                }
+                if ((buf[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    ++drained_finished;
+                }
+            }
+        }
+    };
+
+    const auto busy_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    uint64_t released = 0ULL;
+    while (!park_done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < busy_deadline) {
+        drain_completed_nonblocking();
+        // Ensure at least one additional classify stays queued behind the currently gated one.
+        if (submitted_count < released + 2ULL) {
+            submit_busy_classify();
+        }
+        {
+            const std::scoped_lock lock(cls_counters->gate_mu);
+            ++released;
+            cls_counters->runs_allowed = released;
+        }
+        cls_counters->gate_cv.notify_all();
+
+        std::unique_lock lock(cls_counters->gate_mu);
+        (void)cls_counters->gate_cv.wait_for(lock, std::chrono::milliseconds(50), [&]() noexcept {
+            return park_done.load(std::memory_order_acquire) ||
+                   cls_counters->runs_entered > released;
+        });
+    }
+
+    {
+        const std::scoped_lock lock(cls_counters->gate_mu);
+        cls_counters->gate_enabled = false;
+    }
+    cls_counters->gate_cv.notify_all();
+    park_thread.join();
+
+    EXPECT_TRUE(park_done.load(std::memory_order_acquire));
+    EXPECT_EQ(park_status.load(std::memory_order_acquire), WARP_ERR_BUSY);
+
+    const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (drained_finished < submitted_count &&
+           std::chrono::steady_clock::now() < drain_deadline) {
+        drain_completed_nonblocking();
+        if (drained_finished < submitted_count) {
+            pollfd pfd{.fd = efd, .events = POLLIN, .revents = 0};
+            if (::poll(&pfd, 1U, 50) > 0) {
+                uint64_t val = 0ULL;
+                while (::read(efd, &val, sizeof(val)) > 0) {
+                }
+            }
+        }
+    }
+    EXPECT_EQ(drained_finished, submitted_count);
+
+    eng.reset();
+    res_env.reservoir.reset();
+    res_env.driver.expect_zero_leaks();
 }
 
 } // namespace

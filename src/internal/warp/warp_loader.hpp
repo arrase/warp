@@ -147,6 +147,7 @@ enum class TensorPlacement : uint8_t {
 };
 
 using TensorPlacementFn = std::function<TensorPlacement(const TensorInfo&)>;
+using ExternalVramAllocFn = std::function<Result<void*>(size_t vram_bytes)>;
 
 struct SafetensorsStagingOptions {
     size_t staging_slot_bytes = 16ULL * 1024ULL * 1024ULL;
@@ -178,6 +179,7 @@ struct StagedSafetensorsStats {
 
 struct StagedSafetensorsResult {
     CudaDeviceArena vram_arena;
+    void* vram_base = nullptr;
     PinnedWarpArena pinned_portable_arena;
     PinnedWarpArena pinned_mapped_arena;
     StringMap<StagedTensorView> tensors;
@@ -194,6 +196,18 @@ class SafetensorsCudaStaging {
     [[nodiscard]] static Result<StagedSafetensorsResult>
     load(const SafetensorsCheckpoint& checkpoint, const TensorPlacementFn& route,
          const SafetensorsStagingOptions& opts = {});
+
+    // Streams VRAM-routed tensors into caller-managed VRAM allocated by alloc_vram(vram_bytes)
+    // instead of allocating StagedSafetensorsResult::vram_arena.
+    // Contract:
+    //  - alloc_vram must return a non-null device pointer aligned to kWarpPlaneAlign (256 B) with
+    //    at least vram_bytes writable capacity.
+    //  - StagedSafetensorsResult::vram_base (and all Vram StagedTensorView::device_ptr views)
+    //    are non-owning; the caller must keep the backing VRAM alive while those pointers are used.
+    [[nodiscard]] static Result<StagedSafetensorsResult>
+    load_into_external_vram(const SafetensorsCheckpoint& checkpoint, const TensorPlacementFn& route,
+                            const ExternalVramAllocFn& alloc_vram,
+                            const SafetensorsStagingOptions& opts = {});
 };
 
 } // namespace warp

@@ -303,6 +303,61 @@ void accumulate_cgroup_ancestor(const std::filesystem::path& dir, CgroupMemoryIn
     };
 }
 
+[[nodiscard]] HostMlockedOutcome make_mlocked_failure(warp_status_t status, std::string msg) {
+    return HostMlockedOutcome{
+        .block = std::nullopt,
+        .status = status,
+        .error = std::move(msg),
+        .warning = {},
+    };
+}
+
+[[nodiscard]] int default_mlock_fn(HostMlockContext* /*ctx*/, const std::byte* addr,
+                                   size_t len) noexcept {
+    return ::mlock(addr, len);
+}
+
+[[nodiscard]] int default_munlock_fn(HostMlockContext* /*ctx*/, const std::byte* addr,
+                                     size_t len) noexcept {
+    return ::munlock(addr, len);
+}
+
+[[nodiscard]] int default_munmap_fn(HostMlockContext* /*ctx*/, std::byte* addr,
+                                    size_t len) noexcept {
+    return ::munmap(addr, len);
+}
+
+[[nodiscard]] uint64_t default_query_rlimit_memlock(HostMlockContext* /*ctx*/) noexcept {
+    return query_rlimit_memlock_bytes();
+}
+
+[[nodiscard]] uint64_t default_query_vm_lck(HostMlockContext* /*ctx*/) {
+    return read_proc_status_vmlck();
+}
+
+[[nodiscard]] HostMlockOps resolve_mlock_ops(const HostMlockOps* ops) noexcept {
+    HostMlockOps resolved;
+    if (ops != nullptr) {
+        resolved = *ops;
+    }
+    if (resolved.mlock_fn == nullptr) {
+        resolved.mlock_fn = &default_mlock_fn;
+    }
+    if (resolved.munlock_fn == nullptr) {
+        resolved.munlock_fn = &default_munlock_fn;
+    }
+    if (resolved.munmap_fn == nullptr) {
+        resolved.munmap_fn = &default_munmap_fn;
+    }
+    if (resolved.query_rlimit_memlock == nullptr) {
+        resolved.query_rlimit_memlock = &default_query_rlimit_memlock;
+    }
+    if (resolved.query_vm_lck == nullptr) {
+        resolved.query_vm_lck = &default_query_vm_lck;
+    }
+    return resolved;
+}
+
 [[nodiscard]] bool needs_nohugepage_advice(const CmaFreeProvider& provider) {
     if (provider) {
         return cma_requires_nohugepage(provider());
@@ -343,10 +398,14 @@ struct MmapResult {
 
 class MmapGuard {
   public:
-    MmapGuard(std::byte* ptr, size_t size) noexcept : ptr_(ptr), size_(size) {}
+    using MunmapFn = int (*)(HostMlockContext*, std::byte*, size_t) noexcept;
+
+    MmapGuard(std::byte* ptr, size_t size, HostMlockContext* ctx = nullptr,
+              MunmapFn munmap_fn = &default_munmap_fn) noexcept
+        : ptr_(ptr), size_(size), ctx_(ctx), munmap_fn_(munmap_fn) {}
     ~MmapGuard() noexcept {
         if (ptr_ != nullptr) {
-            (void)::munmap(ptr_, size_);
+            (void)munmap_fn_(ctx_, ptr_, size_);
         }
     }
 
@@ -367,6 +426,8 @@ class MmapGuard {
   private:
     std::byte* ptr_ = nullptr;
     size_t size_ = 0U;
+    HostMlockContext* ctx_ = nullptr;
+    MunmapFn munmap_fn_ = &default_munmap_fn;
 };
 
 } // namespace
@@ -379,11 +440,17 @@ struct AccountingState {
     std::atomic<uint64_t> vram_mmu_budget_bytes{0};
     std::atomic<uint64_t> active_pinned_bytes{0};
     std::atomic<uint64_t> peak_pinned_bytes{0};
+    std::atomic<uint64_t> active_mlocked_bytes{0};
+    std::atomic<uint64_t> peak_mlocked_bytes{0};
+    std::atomic<uint64_t> active_parked_bytes{0};
+    std::atomic<uint64_t> peak_parked_bytes{0};
     std::atomic<uint64_t> active_driver_ram_overhead_bytes{0};
     std::atomic<uint64_t> active_mmu_vram_overhead_bytes{0};
     uint64_t pending_pinned_bytes = 0;
     uint64_t pending_driver_ram_overhead_bytes = 0;
     uint64_t pending_mmu_vram_overhead_bytes = 0;
+    uint64_t pending_parked_bytes = 0;
+    uint64_t pending_mlocked_bytes = 0;
 
     AccountingState(uint64_t host_budget, uint64_t mmu_budget) noexcept
         : host_pinned_budget_bytes(host_budget), vram_mmu_budget_bytes(mmu_budget) {}
@@ -425,6 +492,45 @@ struct AccountingState {
         active_mmu_vram_overhead_bytes.store(
             sat_sub_u64(active_mmu_vram_overhead_bytes.load(), mmu_vram));
     }
+
+    void release_pending_parked(uint64_t mapped_size) noexcept {
+        const NoexceptMutexLock lock(mu);
+        pending_parked_bytes = sat_sub_u64(pending_parked_bytes, mapped_size);
+    }
+
+    void release_pending_mlock(uint64_t mlock_bytes) noexcept {
+        const NoexceptMutexLock lock(mu);
+        pending_mlocked_bytes = sat_sub_u64(pending_mlocked_bytes, mlock_bytes);
+    }
+
+    void commit_pending_parked(uint64_t mapped_size, uint64_t pending_mlock_bytes,
+                               bool is_mlocked) noexcept {
+        const NoexceptMutexLock lock(mu);
+        pending_parked_bytes = sat_sub_u64(pending_parked_bytes, mapped_size);
+        pending_mlocked_bytes = sat_sub_u64(pending_mlocked_bytes, pending_mlock_bytes);
+
+        const uint64_t next_parked = active_parked_bytes.load() + mapped_size;
+        active_parked_bytes.store(next_parked);
+        if (next_parked > peak_parked_bytes.load()) {
+            peak_parked_bytes.store(next_parked);
+        }
+
+        if (is_mlocked) {
+            const uint64_t next_mlocked = active_mlocked_bytes.load() + mapped_size;
+            active_mlocked_bytes.store(next_mlocked);
+            if (next_mlocked > peak_mlocked_bytes.load()) {
+                peak_mlocked_bytes.store(next_mlocked);
+            }
+        }
+    }
+
+    void release_active_parked(uint64_t mapped_size, bool is_mlocked) noexcept {
+        const NoexceptMutexLock lock(mu);
+        active_parked_bytes.store(sat_sub_u64(active_parked_bytes.load(), mapped_size));
+        if (is_mlocked) {
+            active_mlocked_bytes.store(sat_sub_u64(active_mlocked_bytes.load(), mapped_size));
+        }
+    }
 };
 
 } // namespace detail
@@ -438,6 +544,7 @@ namespace {
     const std::scoped_lock lock(state.mu);
     const uint64_t cur_pinned = state.active_pinned_bytes.load();
     const uint64_t cur_driver = state.active_driver_ram_overhead_bytes.load();
+    const uint64_t cur_parked = state.active_parked_bytes.load();
     const uint64_t cur_mmu = state.active_mmu_vram_overhead_bytes.load();
     const uint64_t host_budget = state.host_pinned_budget_bytes.load();
     const uint64_t mmu_budget = state.vram_mmu_budget_bytes.load();
@@ -445,10 +552,11 @@ namespace {
     const auto total_pinned = checked_add3_u64(cur_pinned, state.pending_pinned_bytes, mapped_size);
     const auto total_driver =
         checked_add3_u64(cur_driver, state.pending_driver_ram_overhead_bytes, driver_ram);
-    if (!total_pinned.has_value() || !total_driver.has_value()) {
+    const auto total_parked = checked_add_u64(cur_parked, state.pending_parked_bytes);
+    if (!total_pinned.has_value() || !total_driver.has_value() || !total_parked.has_value()) {
         return std::string("host pinned RAM accounting overflow");
     }
-    if (const auto total_host = checked_add_u64(*total_pinned, *total_driver);
+    if (const auto total_host = checked_add3_u64(*total_pinned, *total_driver, *total_parked);
         !total_host.has_value() || *total_host > host_budget) {
         return std::string("host pinned RAM budget exceeded");
     }
@@ -467,6 +575,75 @@ namespace {
     state.pending_mmu_vram_overhead_bytes += mmu_vram;
     return std::nullopt;
 }
+
+[[nodiscard]] std::optional<std::string> admit_pending_parked(detail::AccountingState& state,
+                                                              uint64_t mapped_size) {
+    const std::scoped_lock lock(state.mu);
+    const uint64_t cur_pinned = state.active_pinned_bytes.load();
+    const uint64_t cur_driver = state.active_driver_ram_overhead_bytes.load();
+    const uint64_t cur_parked = state.active_parked_bytes.load();
+    const uint64_t host_budget = state.host_pinned_budget_bytes.load();
+
+    const auto total_pinned = checked_add_u64(cur_pinned, state.pending_pinned_bytes);
+    const auto total_driver = checked_add_u64(cur_driver, state.pending_driver_ram_overhead_bytes);
+    const auto total_parked = checked_add3_u64(cur_parked, state.pending_parked_bytes, mapped_size);
+    if (!total_pinned.has_value() || !total_driver.has_value() || !total_parked.has_value()) {
+        return std::string("host RAM accounting overflow");
+    }
+    if (const auto total_host = checked_add3_u64(*total_pinned, *total_driver, *total_parked);
+        !total_host.has_value() || *total_host > host_budget) {
+        return std::string("host RAM budget exceeded");
+    }
+
+    state.pending_parked_bytes += mapped_size;
+    return std::nullopt;
+}
+
+class PendingParkedGuard {
+  public:
+    PendingParkedGuard(detail::AccountingState& state, uint64_t mapped_size) noexcept
+        : state_(&state), mapped_size_(mapped_size) {}
+
+    ~PendingParkedGuard() noexcept {
+        if (state_ != nullptr) {
+            state_->release_pending_parked(mapped_size_);
+        }
+    }
+
+    PendingParkedGuard(const PendingParkedGuard&) = delete;
+    PendingParkedGuard& operator=(const PendingParkedGuard&) = delete;
+    PendingParkedGuard(PendingParkedGuard&&) = delete;
+    PendingParkedGuard& operator=(PendingParkedGuard&&) = delete;
+
+    void dismiss() noexcept { state_ = nullptr; }
+
+  private:
+    detail::AccountingState* state_ = nullptr;
+    uint64_t mapped_size_ = 0;
+};
+
+class PendingMlockGuard {
+  public:
+    PendingMlockGuard(detail::AccountingState& state, uint64_t mlock_bytes) noexcept
+        : state_((mlock_bytes > 0ULL) ? &state : nullptr), mlock_bytes_(mlock_bytes) {}
+
+    ~PendingMlockGuard() noexcept {
+        if (state_ != nullptr) {
+            state_->release_pending_mlock(mlock_bytes_);
+        }
+    }
+
+    PendingMlockGuard(const PendingMlockGuard&) = delete;
+    PendingMlockGuard& operator=(const PendingMlockGuard&) = delete;
+    PendingMlockGuard(PendingMlockGuard&&) = delete;
+    PendingMlockGuard& operator=(PendingMlockGuard&&) = delete;
+
+    void dismiss() noexcept { state_ = nullptr; }
+
+  private:
+    detail::AccountingState* state_ = nullptr;
+    uint64_t mlock_bytes_ = 0;
+};
 
 class PendingReleaseGuard {
   public:
@@ -769,6 +946,68 @@ void HostPinnedBlock::reset() noexcept {
     nohugepage_applied_ = false;
 }
 
+// ---- HostMlockedBlock ----
+
+HostMlockedBlock::HostMlockedBlock(std::byte* ptr, size_t logical_size, size_t mapped_size,
+                                   bool is_mlocked, bool nohugepage_applied,
+                                   HostMlockContext* ops_ctx, MunlockFn munlock_fn,
+                                   MunmapFn munmap_fn,
+                                   std::shared_ptr<detail::AccountingState> state) noexcept
+    : ptr_(ptr), logical_size_(logical_size), mapped_size_(mapped_size), is_mlocked_(is_mlocked),
+      nohugepage_applied_(nohugepage_applied), ops_ctx_(ops_ctx), munlock_fn_(munlock_fn),
+      munmap_fn_(munmap_fn), state_(std::move(state)) {}
+
+HostMlockedBlock::~HostMlockedBlock() {
+    reset();
+}
+
+HostMlockedBlock::HostMlockedBlock(HostMlockedBlock&& other) noexcept
+    : ptr_(std::exchange(other.ptr_, nullptr)),
+      logical_size_(std::exchange(other.logical_size_, 0)),
+      mapped_size_(std::exchange(other.mapped_size_, 0)),
+      is_mlocked_(std::exchange(other.is_mlocked_, false)),
+      nohugepage_applied_(std::exchange(other.nohugepage_applied_, false)),
+      ops_ctx_(std::exchange(other.ops_ctx_, nullptr)),
+      munlock_fn_(std::exchange(other.munlock_fn_, nullptr)),
+      munmap_fn_(std::exchange(other.munmap_fn_, nullptr)), state_(std::move(other.state_)) {}
+
+HostMlockedBlock& HostMlockedBlock::operator=(HostMlockedBlock&& other) noexcept {
+    if (this != &other) {
+        reset();
+        ptr_ = std::exchange(other.ptr_, nullptr);
+        logical_size_ = std::exchange(other.logical_size_, 0);
+        mapped_size_ = std::exchange(other.mapped_size_, 0);
+        is_mlocked_ = std::exchange(other.is_mlocked_, false);
+        nohugepage_applied_ = std::exchange(other.nohugepage_applied_, false);
+        ops_ctx_ = std::exchange(other.ops_ctx_, nullptr);
+        munlock_fn_ = std::exchange(other.munlock_fn_, nullptr);
+        munmap_fn_ = std::exchange(other.munmap_fn_, nullptr);
+        state_ = std::move(other.state_);
+    }
+    return *this;
+}
+
+void HostMlockedBlock::reset() noexcept {
+    if (ptr_ != nullptr) {
+        if (is_mlocked_) {
+            (void)munlock_fn_(ops_ctx_, ptr_, mapped_size_);
+        }
+        (void)munmap_fn_(ops_ctx_, ptr_, mapped_size_);
+    }
+    if (state_ != nullptr) {
+        state_->release_active_parked(static_cast<uint64_t>(mapped_size_), is_mlocked_);
+        state_.reset();
+    }
+    ptr_ = nullptr;
+    logical_size_ = 0;
+    mapped_size_ = 0;
+    is_mlocked_ = false;
+    nohugepage_applied_ = false;
+    ops_ctx_ = nullptr;
+    munlock_fn_ = nullptr;
+    munmap_fn_ = nullptr;
+}
+
 // ---- HostPinnedBudgetTracker ----
 
 HostPinnedBudgetTracker::HostPinnedBudgetTracker(uint64_t host_pinned_budget_bytes,
@@ -837,12 +1076,118 @@ HostReserveOutcome HostPinnedBudgetTracker::reserve(size_t logical_size) {
     };
 }
 
+HostMlockedOutcome HostPinnedBudgetTracker::reserve_mlocked(size_t logical_size,
+                                                            const HostMlockOps* ops) {
+    if (logical_size == 0U) {
+        return make_mlocked_failure(WARP_ERR_INVALID_ARG, "HostMlocked logical_size must be > 0");
+    }
+
+    if (constexpr uint64_t kMaxLogicalSize =
+            std::numeric_limits<uint64_t>::max() - kHugePageAlign2M - (kPageAlign4K - 1ULL);
+        static_cast<uint64_t>(logical_size) > kMaxLogicalSize) {
+        return make_mlocked_failure(WARP_ERR_INVALID_ARG, "HostMlocked logical_size overflow");
+    }
+
+    const HostMlockOps resolved_ops = resolve_mlock_ops(ops);
+    const uint64_t mapped_size_u64 =
+        align_up_u64(static_cast<uint64_t>(logical_size), kPageAlign4K);
+
+    if (auto err = admit_pending_parked(*state_, mapped_size_u64); err.has_value()) {
+        return make_mlocked_failure(WARP_REFUSED_CAPACITY, std::move(*err));
+    }
+    PendingParkedGuard pending_parked_guard(*state_, mapped_size_u64);
+
+    const auto mapped_size = static_cast<size_t>(mapped_size_u64);
+    const MmapResult mapped = mmap_aligned_2m(mapped_size);
+    if (mapped.ptr == nullptr) {
+        const warp_status_t status =
+            (mapped.err == ENOMEM) ? WARP_ERR_OUT_OF_MEMORY : WARP_ERR_INTERNAL;
+        return make_mlocked_failure(status, "mmap failed for HostMlockedBlock: " +
+                                                errno_message(mapped.err));
+    }
+    MmapGuard mmap_guard(mapped.ptr, mapped_size, resolved_ops.ctx, resolved_ops.munmap_fn);
+
+    // Unconditionally disable THP on parked host blocks to avoid VmLck amplification and
+    // compaction stalls.
+    if (::madvise(mmap_guard.get(), mapped_size, MADV_NOHUGEPAGE) != 0) {
+        return make_mlocked_failure(WARP_ERR_INTERNAL,
+                                    "madvise(MADV_NOHUGEPAGE) failed: " + errno_message(errno));
+    }
+
+    const uint64_t rlimit = resolved_ops.query_rlimit_memlock(resolved_ops.ctx);
+    const uint64_t vm_lck = resolved_ops.query_vm_lck(resolved_ops.ctx);
+    const uint64_t live_rem = (rlimit == std::numeric_limits<uint64_t>::max())
+                                  ? std::numeric_limits<uint64_t>::max()
+                                  : sat_sub_u64(rlimit, vm_lck);
+
+    uint64_t reserved_pending_mlock = 0ULL;
+    uint64_t effective_rem = 0ULL;
+    {
+        const std::scoped_lock lock(state_->mu);
+        effective_rem = (live_rem == std::numeric_limits<uint64_t>::max())
+                            ? std::numeric_limits<uint64_t>::max()
+                            : sat_sub_u64(live_rem, state_->pending_mlocked_bytes);
+        if (mapped_size_u64 <= effective_rem) {
+            state_->pending_mlocked_bytes += mapped_size_u64;
+            reserved_pending_mlock = mapped_size_u64;
+        }
+    }
+    PendingMlockGuard pending_mlock_guard(*state_, reserved_pending_mlock);
+
+    bool is_mlocked = false;
+    std::string warning;
+    if (reserved_pending_mlock > 0ULL) {
+        errno = 0;
+        if (resolved_ops.mlock_fn(resolved_ops.ctx, mmap_guard.get(), mapped_size) == 0) {
+            is_mlocked = true;
+        } else {
+            const int err = errno;
+            warning = "mlock failed (" + errno_message(err) +
+                      "); proceeding with unlocked HostMlockedBlock";
+        }
+    } else {
+        warning = "RLIMIT_MEMLOCK remaining (" + std::to_string(effective_rem) +
+                  " B) is below requested " + std::to_string(mapped_size_u64) +
+                  " B; proceeding with unlocked HostMlockedBlock";
+    }
+
+    state_->commit_pending_parked(mapped_size_u64, reserved_pending_mlock, is_mlocked);
+    pending_mlock_guard.dismiss();
+    pending_parked_guard.dismiss();
+
+    HostMlockedBlock block(mmap_guard.release(), logical_size, mapped_size, is_mlocked, true,
+                           resolved_ops.ctx, resolved_ops.munlock_fn, resolved_ops.munmap_fn,
+                           state_);
+    return HostMlockedOutcome{
+        .block = std::move(block),
+        .status = WARP_OK,
+        .error = {},
+        .warning = std::move(warning),
+    };
+}
+
 uint64_t HostPinnedBudgetTracker::active_pinned_bytes() const noexcept {
     return state_->active_pinned_bytes.load();
 }
 
 uint64_t HostPinnedBudgetTracker::peak_pinned_bytes() const noexcept {
     return state_->peak_pinned_bytes.load();
+}
+
+uint64_t HostPinnedBudgetTracker::active_mlocked_bytes() const noexcept {
+    return state_->active_mlocked_bytes.load();
+}
+
+uint64_t HostPinnedBudgetTracker::peak_mlocked_bytes() const noexcept {
+    return state_->peak_mlocked_bytes.load();
+}
+
+uint64_t HostPinnedBudgetTracker::active_parked_bytes() const noexcept {
+    return state_->active_parked_bytes.load();
+}
+
+uint64_t HostPinnedBudgetTracker::peak_parked_bytes() const noexcept {
+    return state_->peak_parked_bytes.load();
 }
 
 uint64_t HostPinnedBudgetTracker::active_driver_ram_overhead_bytes() const noexcept {
@@ -864,6 +1209,8 @@ uint64_t HostPinnedBudgetTracker::vram_mmu_budget_bytes() const noexcept {
 void HostPinnedBudgetTracker::reset_peak() noexcept {
     const NoexceptMutexLock lock(state_->mu);
     state_->peak_pinned_bytes.store(state_->active_pinned_bytes.load());
+    state_->peak_mlocked_bytes.store(state_->active_mlocked_bytes.load());
+    state_->peak_parked_bytes.store(state_->active_parked_bytes.load());
 }
 
 void HostPinnedBudgetTracker::set_budgets(uint64_t host_pinned_budget_bytes,

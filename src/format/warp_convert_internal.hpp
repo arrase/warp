@@ -35,6 +35,8 @@ struct ReadoutPlan {
     std::string source_tensor_name;
     double temperature = 0.0;
     std::string protocol;
+    std::vector<std::string> readout_codes;
+    std::vector<int32_t> readout_token_ids;
     nlohmann::json release_manifest;
 };
 
@@ -52,6 +54,7 @@ struct CommonMetaInputs {
     WarpArchId arch_id = WarpArchId::GEMMA4_UNIFIED;
     std::string default_model_id;
     std::string default_upstream_repo;
+    std::string pipeline = "A";
     std::string embed_placement = "vram";
     nlohmann::json capabilities;
     nlohmann::json hf_config;

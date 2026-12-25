@@ -167,6 +167,12 @@ warp_add_cpu_test(
 )
 
 warp_add_cpu_test(
+  NAME test_vmm_core
+  SOURCES test_vmm_core.cpp
+  LIBS warp_vmm_core
+)
+
+warp_add_cpu_test(
   NAME test_phase_sampler
   SOURCES test_phase_sampler.cpp
   LIBS warp_sampling_core
@@ -197,6 +203,12 @@ warp_add_cpu_test(
 )
 
 warp_add_cpu_test(
+  NAME test_residency_manager
+  SOURCES test_residency_manager.cpp
+  LIBS warp_vmm_core warp_prober_core Threads::Threads
+)
+
+warp_add_cpu_test(
   NAME test_llg_controller
   SOURCES test_llg_controller.cpp
   LIBS warp_llg_controller warp_llguidance_c warp_format
@@ -205,7 +217,7 @@ warp_add_cpu_test(
 warp_add_cpu_test(
   NAME test_c99_engine_host
   SOURCES test_c99_engine_host.cpp
-  LIBS warp_core warp_llg_controller warp_llguidance_c CUDA::cudart_static
+  LIBS warp_core warp_vmm_core warp_llg_controller warp_llguidance_c CUDA::cudart_static
 )
 target_include_directories(test_c99_engine_host PRIVATE
   "${CMAKE_SOURCE_DIR}/src/core"
@@ -251,7 +263,9 @@ add_custom_target(warp_tsan_tests
   DEPENDS
     tsan_red_control
     test_gdn_core
+    test_prober_host_memory
     test_spsc_and_pools
+    test_residency_manager
     test_c99_engine_host
     test_c99_abi
     test_warp_format

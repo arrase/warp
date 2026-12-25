@@ -4,10 +4,10 @@
 #include "gemma4_12b_engine.hpp"
 
 #include "warp/attn/attn_types.hpp"
+#include "warp/core/pipeline_a_runtime.hpp"
 #include "warp/cublaslt_executor.hpp"
 #include "warp/kernels/elementwise.hpp"
 #include "warp/kernels/int4_gemm.hpp"
-#include "warp/prober_core.hpp"
 #include "warp/result.hpp"
 #include "warp/vmm_arenas.hpp"
 #include "warp/warp_loader.hpp"
@@ -76,7 +76,7 @@ class Gemma4_12bWeights {
     }
     [[nodiscard]] const WarpVocabTable& vocab() const noexcept { return vocab_; }
     [[nodiscard]] const warp_prober_result_t& prober_result() const noexcept {
-        return prober_result_;
+        return runtime_->prober_result();
     }
     [[nodiscard]] const kernels::Int4GemmCalibration& int4_cal() const noexcept {
         return int4_cal_;
@@ -92,17 +92,24 @@ class Gemma4_12bWeights {
         return global_rope_tab_;
     }
 
-    [[nodiscard]] PhysicalPageReservoir& reservoir() noexcept { return *reservoir_; }
-    [[nodiscard]] StreamQuiescer& quiescer() noexcept { return *quiescer_; }
-    [[nodiscard]] CudaGraphsPoolBudget& graphs_budget() noexcept { return *graphs_budget_; }
+    [[nodiscard]] core::PipelineARuntime& runtime() noexcept { return *runtime_; }
+    [[nodiscard]] PhysicalPageReservoir& reservoir() noexcept { return runtime_->reservoir(); }
+    [[nodiscard]] StreamQuiescer& quiescer() noexcept { return runtime_->quiescer(); }
+    [[nodiscard]] CudaGraphsPoolBudget& graphs_budget() noexcept {
+        return runtime_->graphs_budget();
+    }
     [[nodiscard]] KvArena& swa_kv_arena() noexcept { return swa_kv_arena_; }
     [[nodiscard]] const KvArena& swa_kv_arena() const noexcept { return swa_kv_arena_; }
     [[nodiscard]] KvArena& global_kv_arena() noexcept { return global_kv_arena_; }
     [[nodiscard]] const KvArena& global_kv_arena() const noexcept { return global_kv_arena_; }
-    [[nodiscard]] ScratchArena& scratch_arena() noexcept { return scratch_arena_; }
+    [[nodiscard]] ScratchArena& scratch_arena() noexcept { return runtime_->scratch_arena(); }
 
-    [[nodiscard]] CublasLtPipelineState& cublaslt_pipeline() noexcept { return cublaslt_pipeline_; }
-    [[nodiscard]] CublasLtExecutor& cublaslt_executor() noexcept { return cublaslt_executor_; }
+    [[nodiscard]] CublasLtPipelineState& cublaslt_pipeline() noexcept {
+        return runtime_->cublaslt_pipeline();
+    }
+    [[nodiscard]] CublasLtExecutor& cublaslt_executor() noexcept {
+        return runtime_->cublaslt_executor();
+    }
     [[nodiscard]] const CublasLtAlgoKey& lm_head_key() const noexcept { return lm_head_key_; }
 
     [[nodiscard]] const __nv_bfloat16* embed_table() const noexcept { return embed_table_; }
@@ -122,24 +129,21 @@ class Gemma4_12bWeights {
     explicit Gemma4_12bWeights(PrivateTag) noexcept {}
 
   private:
-    // Destruction order: arenas/pipelines release pages BEFORE quiescer_ and reservoir_ destroy.
-    warp_prober_result_t prober_result_{};
-    TierBudget tier_budget_{};
-    VmmDriverOps vmm_ops_{};
-    std::unique_ptr<PhysicalPageReservoir> reservoir_;
-    std::unique_ptr<StreamQuiescer> quiescer_;
-    std::unique_ptr<CudaGraphsPoolBudget> graphs_budget_;
+    // Non-owning shared Pipeline A runtime (must outlive Gemma4_12bWeights).
+    // Model-owned arenas and persistent scratch handles release cleanly back to runtime_.
+    core::PipelineARuntime* runtime_ = nullptr;
 
     VirtualArena dense_arena_;
     VirtualArena embed_vram_arena_;
     PinnedWarpArena embed_pinned_arena_;
     KvArena swa_kv_arena_;
     KvArena global_kv_arena_;
-    ScratchArena scratch_arena_;
 
-    CudaDeviceArena cublaslt_workspace_;
-    CublasLtPipelineState cublaslt_pipeline_;
-    CublasLtExecutor cublaslt_executor_;
+    ScopedPersistentScratch swa_rope_lo_scratch_;
+    ScopedPersistentScratch swa_rope_hi_scratch_;
+    ScopedPersistentScratch global_rope_lo_scratch_;
+    ScopedPersistentScratch global_rope_hi_scratch_;
+
     CublasLtAlgoKey lm_head_key_{};
 
     WarpVocabTable vocab_;

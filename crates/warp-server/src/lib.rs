@@ -11,15 +11,18 @@ pub use config::{DEFAULT_MAX_CONCURRENCY, ServerRuntimeConfig};
 pub use dto::{
     AnswerNowResponse, ChatCompletionChoice, ChatCompletionChunk, ChatCompletionChunkChoice,
     ChatCompletionRequest, ChatCompletionResponse, ChatTemplateKwargsDto, ChunkDelta,
-    CompletionTokensDetails, HealthResponse, JsonSchemaFormatDto, LogprobsContent, ModelObject,
-    ModelsListResponse, PromptTokensDetails, ReasoningEffortDto, ResponseFormatDto,
+    ClassifyResponse, ClassifyResultItemDto, ClassifyUsageDto, CompletionTokensDetails,
+    HealthResponse, JsonSchemaFormatDto, LogprobsContent, ModelObject, ModelsListResponse,
+    NoulProbabilitiesDto, PromptTokensDetails, ReasoningEffortDto, ResponseFormatDto,
     ResponseMessage, StopSequences, StreamOptionsDto, TokenLogprob, ToolCall, ToolCallDelta,
     ToolCallFunction, ToolCallFunctionDelta, ToolChoiceDto, TopLogprob, Usage,
 };
 pub use metrics::{PROMETHEUS_CONTENT_TYPE, ServerMetrics};
 pub use server::{NoDelayTcpListener, build_router, serve_with_shutdown};
 pub use state::{
-    AppState, CancelHandle, EventFields, EventStreamRx, EventTopLogprobs, InferenceBackend,
-    LoadedModel, MockEvent, ModelHandle, ModelLoadSpec, ModelQueryEntry, PrepareInput,
-    PreparedPrompt, ReceivedEvent, SubmitParams, WarpRuntime,
+    AppState, CancelHandle, ClassifySubmitParams, EventFields, EventSlab, EventStreamRx,
+    EventTopLogprobs, InferenceBackend, LoadedChatModel, LoadedClassifyModel, LoadedModel,
+    LoadedModelKind, MockEvent, ModelHandle, ModelLoadSpec, ModelLookupError, ModelQueryEntry,
+    PrepareInput, PreparedPrompt, ReceivedEvent, SubmitParams, WarpRuntime,
+    resolve_default_model_id,
 };

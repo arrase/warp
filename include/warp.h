@@ -21,6 +21,7 @@ extern "C" {
 #define WARP_MODEL_ID_MAX_LEN 128U
 #define WARP_MAX_TOP_LOGPROBS 20U
 #define WARP_EVENT_SIZE_BYTES 64U
+#define WARP_CLASSIFY_PAYLOAD_MAGIC 0x57434C53U
 
 #define WARP_ENGINE_FLAG_NONE 0U
 
@@ -91,8 +92,14 @@ typedef enum warp_residency_t {
 
 typedef enum warp_task_kind_t {
     WARP_TASK_GENERATE = 0,
-    WARP_TASK_SCORE_FORCED = 1
+    WARP_TASK_SCORE_FORCED = 1,
+    WARP_TASK_CLASSIFY = 2
 } warp_task_kind_t;
+
+typedef enum warp_classify_mode_t {
+    WARP_CLASSIFY_MODE_SEPARATE = 0,
+    WARP_CLASSIFY_MODE_ISOLATED = 1
+} warp_classify_mode_t;
 
 typedef enum warp_priority_t {
     WARP_PRIORITY_P0_ULTRA = 0,
@@ -121,7 +128,8 @@ typedef enum warp_event_kind_t {
     WARP_EVENT_TOKEN = 0,
     WARP_EVENT_SCORE_CHUNK = 1,
     WARP_EVENT_COMPLETE = 2,
-    WARP_EVENT_ERROR = 3
+    WARP_EVENT_ERROR = 3,
+    WARP_EVENT_CLASSIFY = 4
 } warp_event_kind_t;
 
 typedef enum warp_finish_reason_t {
@@ -286,6 +294,9 @@ typedef struct warp_model_info_t {
     uint64_t active_weight_bytes_per_token;
     uint64_t kv_bytes_per_token_per_seq;
     uint64_t swa_active_kv_bytes_per_seq;
+    uint64_t host_mlocked_bytes;
+    uint32_t is_mlocked;
+    uint32_t reserved_mlock;
 } warp_model_info_t;
 
 typedef struct warp_staging_lease_t {
@@ -310,6 +321,22 @@ typedef struct warp_score_entry_t {
     float target_logprob;
     int32_t argmax_id;
 } warp_score_entry_t;
+
+typedef struct warp_classify_payload_header_t {
+    uint32_t struct_size;
+    uint32_t magic;
+    uint32_t mode; /* warp_classify_mode_t */
+    uint32_t total_tokens;
+    uint32_t num_questions;
+    uint32_t num_seqs_or_units;       /* separate: num_seqs; isolated: num_units */
+    uint32_t num_segments;            /* isolated: total segments; separate: 0 */
+    uint32_t tokens_byte_offset;      /* int32_t[total_tokens] */
+    uint32_t seq_offsets_byte_offset; /* separate: cu_seqlens[num_seqs+1];
+                                         isolated: unit_seg_offsets[num_units+1] */
+    uint32_t seg_lengths_byte_offset; /* isolated: int32_t[num_segments]; separate: 0 */
+    uint32_t markers_byte_offset;     /* int32_t[num_questions] */
+    uint32_t reserved;
+} warp_classify_payload_header_t;
 
 typedef struct warp_request_t {
     uint32_t struct_size;
@@ -386,6 +413,8 @@ typedef struct warp_engine_metrics_t {
     uint64_t llg_mask_count;
     uint64_t llg_reject_count;
     uint64_t llg_ff_tokens_total;
+    uint64_t host_mlocked_current_bytes;
+    uint64_t host_mlocked_peak_bytes;
 } warp_engine_metrics_t;
 
 warp_status_t warp_prober_run(const warp_prober_options_t* opts,

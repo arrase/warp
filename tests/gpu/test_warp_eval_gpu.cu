@@ -2,6 +2,7 @@
 #include "gemma4_12b/gemma4_12b_engine.hpp"
 #include "golden.hpp"
 #include "warp.h"
+#include "warp/core/pipeline_a_runtime.hpp"
 #include "warp/hash.hpp"
 #include "warp/warp_format.hpp"
 #include "warp/warp_vocab.hpp"
@@ -384,10 +385,14 @@ TEST(WarpEvalGpuTest, EndToEndCApiPplGateGenerateForcedScoreAndDistributionAgree
     // Part 1d: MXFP8 distribution-agreement on scoped internal diagnostic seam
     // ------------------------------------------------------------------------
     {
+        auto rt_res = core::PipelineARuntime::create(prober, prober.device_index);
+        ASSERT_TRUE(rt_res.ok()) << rt_res.error;
+        const std::unique_ptr<core::PipelineARuntime> runtime = std::move(*rt_res.value);
+
         Gemma4_12bOptions m_opts{};
         m_opts.warp_path = mxfp8_warp_path();
         m_opts.force_tied_bf16_lm_head = false;
-        m_opts.preprobed_result = &prober;
+        m_opts.runtime = runtime.get();
         m_opts.scheduler.max_batch = 1;
         m_opts.scheduler.max_context_tokens = 2048;
         m_opts.scheduler.max_chunk_tokens = 512;
@@ -484,10 +489,14 @@ TEST(WarpEvalGpuTest, EndToEndCApiPplGateGenerateForcedScoreAndDistributionAgree
     // Part 2b: Tied BF16 distribution-agreement on scoped internal seam
     // ------------------------------------------------------------------------
     {
+        auto rt_res = core::PipelineARuntime::create(prober, prober.device_index);
+        ASSERT_TRUE(rt_res.ok()) << rt_res.error;
+        const std::unique_ptr<core::PipelineARuntime> runtime = std::move(*rt_res.value);
+
         Gemma4_12bOptions bf_opts{};
         bf_opts.warp_path = mxfp8_warp_path();
         bf_opts.force_tied_bf16_lm_head = true;
-        bf_opts.preprobed_result = &prober;
+        bf_opts.runtime = runtime.get();
         bf_opts.scheduler.max_batch = 1;
         bf_opts.scheduler.max_context_tokens = 2048;
         bf_opts.scheduler.max_chunk_tokens = 512;

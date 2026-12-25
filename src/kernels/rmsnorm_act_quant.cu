@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
 namespace warp::kernels {
 namespace {
@@ -46,6 +47,19 @@ __device__ __forceinline__ float2 bf16x2_bits_to_f32x2(uint32_t bits) noexcept {
     return __bfloat1622float2(pair);
 }
 
+__device__ __forceinline__ uint32_t f32x2_to_bf16x2_bits(float a, float b) noexcept {
+    const __nv_bfloat162 pair = __floats2bfloat162_rn(a, b);
+    uint32_t bits = 0U;
+    memcpy(&bits, &pair, sizeof(bits));
+    return bits;
+}
+
+__device__ __forceinline__ uint32_t add_bf16x2_bits(uint32_t x_bits, uint32_t b_bits) noexcept {
+    const float2 xf = bf16x2_bits_to_f32x2(x_bits);
+    const float2 bf = bf16x2_bits_to_f32x2(b_bits);
+    return f32x2_to_bf16x2_bits(xf.x + bf.x, xf.y + bf.y);
+}
+
 __device__ __forceinline__ Float8 unpack_bf16_u4(uint4 raw) noexcept {
     const float2 p0 = bf16x2_bits_to_f32x2(raw.x);
     const float2 p1 = bf16x2_bits_to_f32x2(raw.y);
@@ -71,6 +85,67 @@ __device__ __forceinline__ float load_x1(const InT* row_ptr, int64_t elem_idx) n
         return __bfloat162float(row_ptr[elem_idx]);
     } else {
         return row_ptr[elem_idx];
+    }
+}
+
+template <typename InT, bool kAddRes> using XPtrT = std::conditional_t<kAddRes, InT*, const InT*>;
+
+template <typename InT, bool kAddRes>
+__device__ __forceinline__ Float8 load_maybe_add_x8(XPtrT<InT, kAddRes> row_ptr,
+                                                    const __nv_bfloat16* branch_row,
+                                                    int vec_idx) noexcept {
+    if constexpr (!kAddRes) {
+        return load_x8(row_ptr, vec_idx);
+    } else {
+        const uint4 bv = reinterpret_cast<const uint4*>(branch_row)[vec_idx];
+        if constexpr (sizeof(InT) == sizeof(__nv_bfloat16)) {
+            auto* x_u4 = reinterpret_cast<uint4*>(row_ptr);
+            const uint4 xv = x_u4[vec_idx];
+            const uint4 updated =
+                make_uint4(add_bf16x2_bits(xv.x, bv.x), add_bf16x2_bits(xv.y, bv.y),
+                           add_bf16x2_bits(xv.z, bv.z), add_bf16x2_bits(xv.w, bv.w));
+            x_u4[vec_idx] = updated;
+            return unpack_bf16_u4(updated);
+        } else {
+            auto* f4_ptr = reinterpret_cast<float4*>(row_ptr);
+            float4 lo = f4_ptr[vec_idx * 2];
+            const float2 b0 = bf16x2_bits_to_f32x2(bv.x);
+            const float2 b1 = bf16x2_bits_to_f32x2(bv.y);
+            lo.x += b0.x;
+            lo.y += b0.y;
+            lo.z += b1.x;
+            lo.w += b1.y;
+            f4_ptr[vec_idx * 2] = lo;
+
+            float4 hi = f4_ptr[(vec_idx * 2) + 1];
+            const float2 b2 = bf16x2_bits_to_f32x2(bv.z);
+            const float2 b3 = bf16x2_bits_to_f32x2(bv.w);
+            hi.x += b2.x;
+            hi.y += b2.y;
+            hi.z += b3.x;
+            hi.w += b3.y;
+            f4_ptr[(vec_idx * 2) + 1] = hi;
+            return {lo, hi};
+        }
+    }
+}
+
+template <typename InT, bool kAddRes>
+__device__ __forceinline__ float load_maybe_add_x1(XPtrT<InT, kAddRes> row_ptr,
+                                                   const __nv_bfloat16* branch_row,
+                                                   int64_t elem_idx) noexcept {
+    if constexpr (!kAddRes) {
+        return load_x1(row_ptr, elem_idx);
+    } else {
+        const float sum = load_x1(row_ptr, elem_idx) + __bfloat162float(branch_row[elem_idx]);
+        if constexpr (sizeof(InT) == sizeof(__nv_bfloat16)) {
+            const __nv_bfloat16 q = __float2bfloat16_rn(sum);
+            row_ptr[elem_idx] = q;
+            return __bfloat162float(q);
+        } else {
+            row_ptr[elem_idx] = sum;
+            return sum;
+        }
     }
 }
 
@@ -284,10 +359,13 @@ __device__ __forceinline__ void zero_nvfp4_pad_rows(uint8_t* scales_ue4m3_out, u
 
 // Pass 1 for multi-row dynamic mode (shared by FP8 and NVFP4): computes per-tensor amax of
 // RMSNorm(x, w, eps, weight_offset) directly in FP32 without writing an intermediate BF16 tensor.
-template <typename InT, bool kVec, bool kCached>
+// When kAddRes is true, updates x += branch_out in-place during this pass so Pass 2 can reuse the
+// standard kAddRes=false quant kernel directly.
+template <typename InT, bool kVec, bool kCached, bool kAddRes>
 __global__ void __launch_bounds__(kBlockThreads)
-    rmsnorm_amax_kernel(const InT* x, const __nv_bfloat16* weight, float* scratch_f32,
-                        uint64_t rows, int hidden_dim, float eps, float weight_offset) {
+    rmsnorm_amax_kernel(XPtrT<InT, kAddRes> x, const __nv_bfloat16* branch_out,
+                        const __nv_bfloat16* weight, float* scratch_f32, uint64_t rows,
+                        int hidden_dim, float eps, float weight_offset) {
     pdl_wait();
 
     const auto* w_u4 = reinterpret_cast<const uint4*>(weight);
@@ -296,7 +374,9 @@ __global__ void __launch_bounds__(kBlockThreads)
 
     for (uint64_t row = static_cast<uint64_t>(blockIdx.x); row < rows;
          row += static_cast<uint64_t>(gridDim.x)) {
-        const InT* x_row = x + (static_cast<size_t>(row) * static_cast<size_t>(hidden_dim));
+        const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(hidden_dim);
+        XPtrT<InT, kAddRes> x_row = x + row_off;
+        const __nv_bfloat16* b_row = kAddRes ? (branch_out + row_off) : nullptr;
 
         if constexpr (kVec && kCached) {
             Float8 cache[kMaxCachedChunks];
@@ -305,7 +385,7 @@ __global__ void __launch_bounds__(kBlockThreads)
             for (int c = 0; c < kMaxCachedChunks; ++c) {
                 const int idx = (c * kBlockThreads) + static_cast<int>(threadIdx.x);
                 if (idx < n_vecs) {
-                    cache[c] = load_x8(x_row, idx);
+                    cache[c] = load_maybe_add_x8<InT, kAddRes>(x_row, b_row, idx);
                     ss += sum_sq_f8(cache[c]);
                 } else {
                     cache[c] = {};
@@ -325,7 +405,7 @@ __global__ void __launch_bounds__(kBlockThreads)
         } else if constexpr (kVec) {
             float ss = 0.0F;
             for (int idx = static_cast<int>(threadIdx.x); idx < n_vecs; idx += kBlockThreads) {
-                ss += sum_sq_f8(load_x8(x_row, idx));
+                ss += sum_sq_f8(load_maybe_add_x8<InT, kAddRes>(x_row, b_row, idx));
             }
             const float total_ss = block_sum(ss);
             const float inv_rms = 1.0F / sqrtf((total_ss / static_cast<float>(hidden_dim)) + eps);
@@ -339,7 +419,7 @@ __global__ void __launch_bounds__(kBlockThreads)
             const auto hd_i64 = static_cast<int64_t>(hidden_dim);
             float ss = 0.0F;
             for (int64_t i = static_cast<int64_t>(threadIdx.x); i < hd_i64; i += kBlockThreads) {
-                const float v = load_x1(x_row, i);
+                const float v = load_maybe_add_x1<InT, kAddRes>(x_row, b_row, i);
                 ss = fmaf(v, v, ss);
             }
             const float total_ss = block_sum(ss);
@@ -364,11 +444,12 @@ __global__ void __launch_bounds__(kBlockThreads)
 }
 
 // Single-row 1-pass dynamic fused RMSNorm + FP8 (zero intermediate writes, single read of x).
-template <typename InT>
+template <typename InT, bool kAddRes>
 __global__ void __launch_bounds__(kBlockThreads)
-    rmsnorm_act_fp8_single_row_kernel(const InT* x, const __nv_bfloat16* weight,
-                                      uint8_t* codes_e4m3_out, float* scale_out, int hidden_dim,
-                                      float eps, float weight_offset) {
+    rmsnorm_act_fp8_single_row_kernel(XPtrT<InT, kAddRes> x, const __nv_bfloat16* branch_out,
+                                      const __nv_bfloat16* weight, uint8_t* codes_e4m3_out,
+                                      float* scale_out, int hidden_dim, float eps,
+                                      float weight_offset) {
     pdl_wait();
 
     const auto* w_u4 = reinterpret_cast<const uint4*>(weight);
@@ -380,7 +461,7 @@ __global__ void __launch_bounds__(kBlockThreads)
     for (int c = 0; c < kMaxCachedChunks; ++c) {
         const int idx = (c * kBlockThreads) + static_cast<int>(threadIdx.x);
         if (idx < n_vecs) {
-            cache[c] = load_x8(x, idx);
+            cache[c] = load_maybe_add_x8<InT, kAddRes>(x, branch_out, idx);
             ss += sum_sq_f8(cache[c]);
         } else {
             cache[c] = {};
@@ -419,12 +500,13 @@ __global__ void __launch_bounds__(kBlockThreads)
 }
 
 // General fused RMSNorm + FP8 quantize kernel (Pass 2 for dynamic mode, or single-pass static).
-template <typename InT, bool kVec, bool kCached, bool kDynamic>
+template <typename InT, bool kVec, bool kCached, bool kDynamic, bool kAddRes>
 __global__ void __launch_bounds__(kBlockThreads)
-    rmsnorm_act_fp8_quant_kernel(const InT* x, const __nv_bfloat16* weight,
-                                 const float* scratch_f32, uint8_t* codes_e4m3_out,
-                                 float* scale_out, uint64_t rows, int hidden_dim, float eps,
-                                 float weight_offset, uint32_t amax_blocks, float fixed_scale) {
+    rmsnorm_act_fp8_quant_kernel(XPtrT<InT, kAddRes> x, const __nv_bfloat16* branch_out,
+                                 const __nv_bfloat16* weight, const float* scratch_f32,
+                                 uint8_t* codes_e4m3_out, float* scale_out, uint64_t rows,
+                                 int hidden_dim, float eps, float weight_offset,
+                                 uint32_t amax_blocks, float fixed_scale) {
     pdl_wait();
 
     float s_a = fixed_scale;
@@ -445,7 +527,8 @@ __global__ void __launch_bounds__(kBlockThreads)
     for (uint64_t row = static_cast<uint64_t>(blockIdx.x); row < rows;
          row += static_cast<uint64_t>(gridDim.x)) {
         const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(hidden_dim);
-        const InT* x_row = x + row_off;
+        XPtrT<InT, kAddRes> x_row = x + row_off;
+        const __nv_bfloat16* b_row = kAddRes ? (branch_out + row_off) : nullptr;
         uint8_t* out_row = codes_e4m3_out + row_off;
 
         if constexpr (kVec && kCached) {
@@ -455,7 +538,7 @@ __global__ void __launch_bounds__(kBlockThreads)
             for (int c = 0; c < kMaxCachedChunks; ++c) {
                 const int idx = (c * kBlockThreads) + static_cast<int>(threadIdx.x);
                 if (idx < n_vecs) {
-                    cache[c] = load_x8(x_row, idx);
+                    cache[c] = load_maybe_add_x8<InT, kAddRes>(x_row, b_row, idx);
                     ss += sum_sq_f8(cache[c]);
                 } else {
                     cache[c] = {};
@@ -475,7 +558,7 @@ __global__ void __launch_bounds__(kBlockThreads)
         } else if constexpr (kVec) {
             float ss = 0.0F;
             for (int idx = static_cast<int>(threadIdx.x); idx < n_vecs; idx += kBlockThreads) {
-                ss += sum_sq_f8(load_x8(x_row, idx));
+                ss += sum_sq_f8(load_maybe_add_x8<InT, kAddRes>(x_row, b_row, idx));
             }
             const float total_ss = block_sum(ss);
             const float inv_rms = 1.0F / sqrtf((total_ss / static_cast<float>(hidden_dim)) + eps);
@@ -489,7 +572,7 @@ __global__ void __launch_bounds__(kBlockThreads)
             const auto hd_i64 = static_cast<int64_t>(hidden_dim);
             float ss = 0.0F;
             for (int64_t i = static_cast<int64_t>(threadIdx.x); i < hd_i64; i += kBlockThreads) {
-                const float v = load_x1(x_row, i);
+                const float v = load_maybe_add_x1<InT, kAddRes>(x_row, b_row, i);
                 ss = fmaf(v, v, ss);
             }
             const float total_ss = block_sum(ss);
@@ -512,12 +595,12 @@ __global__ void __launch_bounds__(kBlockThreads)
 // Single-row 1-pass dynamic fused RMSNorm + NVFP4 G16 (zero intermediate writes, single read of x).
 // Block 0 normalizes, computes global_scale/alpha, and emits row 0 codes & scales; blocks 1..pad
 // zero the 127 padded rows in parallel.
-template <typename InT>
+template <typename InT, bool kAddRes>
 __global__ void __launch_bounds__(kBlockThreads)
-    rmsnorm_act_nvfp4_single_row_kernel(const InT* x, const __nv_bfloat16* weight,
-                                        uint8_t* codes_e2m1_out, uint8_t* scales_ue4m3_out,
-                                        float* global_scale_out, float* alpha_out,
-                                        float weight_global_scale, int hidden_dim,
+    rmsnorm_act_nvfp4_single_row_kernel(XPtrT<InT, kAddRes> x, const __nv_bfloat16* branch_out,
+                                        const __nv_bfloat16* weight, uint8_t* codes_e2m1_out,
+                                        uint8_t* scales_ue4m3_out, float* global_scale_out,
+                                        float* alpha_out, float weight_global_scale, int hidden_dim,
                                         uint64_t k_groups, uint64_t k_tiles, float eps,
                                         float weight_offset, uint32_t pad_blocks) {
     pdl_wait();
@@ -533,7 +616,7 @@ __global__ void __launch_bounds__(kBlockThreads)
         for (int c = 0; c < kMaxCachedChunks; ++c) {
             const int idx = (c * kBlockThreads) + static_cast<int>(threadIdx.x);
             if (idx < n_vecs) {
-                cache[c] = load_x8(x, idx);
+                cache[c] = load_maybe_add_x8<InT, kAddRes>(x, branch_out, idx);
                 ss += sum_sq_f8(cache[c]);
             } else {
                 cache[c] = {};
@@ -582,13 +665,14 @@ __global__ void __launch_bounds__(kBlockThreads)
 }
 
 // General fused RMSNorm + NVFP4 G16 quantize kernel (Pass 2 for dynamic mode, or 1-pass static).
-template <typename InT, bool kCached, bool kDynamic>
+template <typename InT, bool kCached, bool kDynamic, bool kAddRes>
 __global__ void __launch_bounds__(kBlockThreads, 4)
-    rmsnorm_act_nvfp4_quant_kernel(const InT* x, const __nv_bfloat16* weight,
-                                   const float* scratch_f32, uint8_t* codes_e2m1_out,
-                                   uint8_t* scales_ue4m3_out, float* global_scale_out,
-                                   float* alpha_out, float weight_global_scale, uint64_t rows,
-                                   int hidden_dim, uint32_t k_groups, uint32_t k_tiles, float eps,
+    rmsnorm_act_nvfp4_quant_kernel(XPtrT<InT, kAddRes> x, const __nv_bfloat16* branch_out,
+                                   const __nv_bfloat16* weight, const float* scratch_f32,
+                                   uint8_t* codes_e2m1_out, uint8_t* scales_ue4m3_out,
+                                   float* global_scale_out, float* alpha_out,
+                                   float weight_global_scale, uint64_t rows, int hidden_dim,
+                                   uint32_t k_groups, uint32_t k_tiles, float eps,
                                    float weight_offset, uint32_t amax_blocks, uint32_t row_blocks,
                                    uint32_t pad_blocks, float fixed_global_scale) {
     pdl_wait();
@@ -626,7 +710,9 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
 
     for (uint64_t row = static_cast<uint64_t>(blockIdx.x); row < rows;
          row += static_cast<uint64_t>(row_blocks)) {
-        const InT* x_row = x + (static_cast<size_t>(row) * static_cast<size_t>(hidden_dim));
+        const size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(hidden_dim);
+        XPtrT<InT, kAddRes> x_row = x + row_off;
+        const __nv_bfloat16* b_row = kAddRes ? (branch_out + row_off) : nullptr;
 
         if constexpr (kCached) {
             Float8 cache[kMaxCachedChunks];
@@ -635,7 +721,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
             for (int c = 0; c < kMaxCachedChunks; ++c) {
                 const int idx = (c * kBlockThreads) + static_cast<int>(threadIdx.x);
                 if (idx < n_vecs) {
-                    cache[c] = load_x8(x_row, idx);
+                    cache[c] = load_maybe_add_x8<InT, kAddRes>(x_row, b_row, idx);
                     ss += sum_sq_f8(cache[c]);
                 } else {
                     cache[c] = {};
@@ -659,7 +745,7 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
         } else {
             float ss = 0.0F;
             for (int idx = static_cast<int>(threadIdx.x); idx < n_vecs; idx += kBlockThreads) {
-                ss += sum_sq_f8(load_x8(x_row, idx));
+                ss += sum_sq_f8(load_maybe_add_x8<InT, kAddRes>(x_row, b_row, idx));
             }
             const float total_ss = block_sum(ss);
             const float inv_rms = 1.0F / sqrtf((total_ss / static_cast<float>(hidden_dim)) + eps);
@@ -680,20 +766,23 @@ __global__ void __launch_bounds__(kBlockThreads, 4)
     pdl_launch_dependents();
 }
 
-template <typename InT>
+template <typename InT, bool kAddRes>
 [[nodiscard]] warp_status_t
-launch_rmsnorm_act_fp8(const InT* x, const void* weight, WarpElemDType weight_dtype,
-                       uint8_t* codes_e4m3_out, float* scale_out, int64_t rows, int64_t k_dim,
-                       float eps, void* scratch, size_t scratch_bytes, cudaStream_t stream,
-                       float weight_offset, float fixed_scale) noexcept {
+launch_rmsnorm_act_fp8(XPtrT<InT, kAddRes> x, const __nv_bfloat16* branch_out, const void* weight,
+                       WarpElemDType weight_dtype, uint8_t* codes_e4m3_out, float* scale_out,
+                       int64_t rows, int64_t k_dim, float eps, void* scratch, size_t scratch_bytes,
+                       cudaStream_t stream, float weight_offset, float fixed_scale) noexcept {
     constexpr int64_t kMaxDim = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
-    if (x == nullptr || codes_e4m3_out == nullptr || scale_out == nullptr || rows <= 0LL ||
-        k_dim <= 0LL || rows > kMaxDim || k_dim > kMaxDim || !is_aligned(scale_out, 4U) ||
-        !std::isfinite(eps) || eps < 0.0F || !std::isfinite(weight_offset) ||
-        !std::isfinite(fixed_scale) || fixed_scale < 0.0F) {
+    if (x == nullptr || (kAddRes && branch_out == nullptr) || codes_e4m3_out == nullptr ||
+        scale_out == nullptr || rows <= 0LL || k_dim <= 0LL || rows > kMaxDim || k_dim > kMaxDim ||
+        !is_aligned(x, alignof(InT)) ||
+        (kAddRes && !is_aligned(branch_out, alignof(__nv_bfloat16))) ||
+        !is_aligned(scale_out, 4U) || !std::isfinite(eps) || eps < 0.0F ||
+        !std::isfinite(weight_offset) || !std::isfinite(fixed_scale) || fixed_scale < 0.0F) {
         return WARP_ERR_INVALID_ARG;
     }
-    if (weight != nullptr && weight_dtype != WarpElemDType::BF16) {
+    if (weight != nullptr &&
+        (weight_dtype != WarpElemDType::BF16 || !is_aligned(weight, alignof(__nv_bfloat16)))) {
         return WARP_ERR_INVALID_ARG;
     }
 
@@ -706,15 +795,16 @@ launch_rmsnorm_act_fp8(const InT* x, const void* weight, WarpElemDType weight_dt
     const auto* w_bf16 = static_cast<const __nv_bfloat16*>(weight);
     const auto u_rows = static_cast<uint64_t>(rows);
     const auto k32 = static_cast<int>(k_dim);
-    const bool vec_ok = ((k_dim % 8LL) == 0LL) && is_aligned(x, 16U) &&
-                        is_aligned(codes_e4m3_out, 8U) &&
-                        (w_bf16 == nullptr || is_aligned(w_bf16, 16U));
+    const bool vec_ok =
+        ((k_dim % 8LL) == 0LL) && is_aligned(x, 16U) && (!kAddRes || is_aligned(branch_out, 16U)) &&
+        is_aligned(codes_e4m3_out, 8U) && (w_bf16 == nullptr || is_aligned(w_bf16, 16U));
     const bool cached = vec_ok && (k_dim <= static_cast<int64_t>(kCachedMaxHidden));
     const dim3 block(kBlockThreads);
 
     if (dynamic && rows == 1LL && cached) {
-        return launch_pdl(rmsnorm_act_fp8_single_row_kernel<InT>, dim3(1U), block, 0U, stream, x,
-                          w_bf16, codes_e4m3_out, scale_out, k32, eps, weight_offset);
+        return launch_pdl(rmsnorm_act_fp8_single_row_kernel<InT, kAddRes>, dim3(1U), block, 0U,
+                          stream, x, branch_out, w_bf16, codes_e4m3_out, scale_out, k32, eps,
+                          weight_offset);
     }
 
     const auto row_blocks = static_cast<uint32_t>(std::min<uint64_t>(kMaxGridBlocks, u_rows));
@@ -724,62 +814,73 @@ launch_rmsnorm_act_fp8(const InT* x, const void* weight, WarpElemDType weight_dt
         const auto amax_blocks = static_cast<uint32_t>(std::min<uint64_t>(kMaxAmaxBlocks, u_rows));
         warp_status_t amax_st = WARP_OK;
         if (cached) {
-            amax_st = launch_pdl(rmsnorm_amax_kernel<InT, true, true>, dim3(amax_blocks), block, 0U,
-                                 stream, x, w_bf16, scratch_f32, u_rows, k32, eps, weight_offset);
+            amax_st = launch_pdl(rmsnorm_amax_kernel<InT, true, true, kAddRes>, dim3(amax_blocks),
+                                 block, 0U, stream, x, branch_out, w_bf16, scratch_f32, u_rows, k32,
+                                 eps, weight_offset);
         } else if (vec_ok) {
-            amax_st =
-                launch_pdl(rmsnorm_amax_kernel<InT, true, false>, dim3(amax_blocks), block, 0U,
-                           stream, x, w_bf16, scratch_f32, u_rows, k32, eps, weight_offset);
+            amax_st = launch_pdl(rmsnorm_amax_kernel<InT, true, false, kAddRes>, dim3(amax_blocks),
+                                 block, 0U, stream, x, branch_out, w_bf16, scratch_f32, u_rows, k32,
+                                 eps, weight_offset);
         } else {
-            amax_st =
-                launch_pdl(rmsnorm_amax_kernel<InT, false, false>, dim3(amax_blocks), block, 0U,
-                           stream, x, w_bf16, scratch_f32, u_rows, k32, eps, weight_offset);
+            amax_st = launch_pdl(rmsnorm_amax_kernel<InT, false, false, kAddRes>, dim3(amax_blocks),
+                                 block, 0U, stream, x, branch_out, w_bf16, scratch_f32, u_rows, k32,
+                                 eps, weight_offset);
         }
         if (amax_st != WARP_OK) {
             return amax_st;
         }
 
+        // Pass 1 already updated x in-place when kAddRes is true; Pass 2 reads updated x cleanly.
+        const InT* x_ro = x;
         if (cached) {
-            return launch_pdl(rmsnorm_act_fp8_quant_kernel<InT, true, true, true>, dim3(row_blocks),
-                              block, 0U, stream, x, w_bf16, scratch_f32, codes_e4m3_out, scale_out,
-                              u_rows, k32, eps, weight_offset, amax_blocks, 0.0F);
+            return launch_pdl(rmsnorm_act_fp8_quant_kernel<InT, true, true, true, false>,
+                              dim3(row_blocks), block, 0U, stream, x_ro, nullptr, w_bf16,
+                              scratch_f32, codes_e4m3_out, scale_out, u_rows, k32, eps,
+                              weight_offset, amax_blocks, 0.0F);
         }
         if (vec_ok) {
-            return launch_pdl(rmsnorm_act_fp8_quant_kernel<InT, true, false, true>,
-                              dim3(row_blocks), block, 0U, stream, x, w_bf16, scratch_f32,
-                              codes_e4m3_out, scale_out, u_rows, k32, eps, weight_offset,
-                              amax_blocks, 0.0F);
+            return launch_pdl(rmsnorm_act_fp8_quant_kernel<InT, true, false, true, false>,
+                              dim3(row_blocks), block, 0U, stream, x_ro, nullptr, w_bf16,
+                              scratch_f32, codes_e4m3_out, scale_out, u_rows, k32, eps,
+                              weight_offset, amax_blocks, 0.0F);
         }
-        return launch_pdl(rmsnorm_act_fp8_quant_kernel<InT, false, false, true>, dim3(row_blocks),
-                          block, 0U, stream, x, w_bf16, scratch_f32, codes_e4m3_out, scale_out,
-                          u_rows, k32, eps, weight_offset, amax_blocks, 0.0F);
+        return launch_pdl(rmsnorm_act_fp8_quant_kernel<InT, false, false, true, false>,
+                          dim3(row_blocks), block, 0U, stream, x_ro, nullptr, w_bf16, scratch_f32,
+                          codes_e4m3_out, scale_out, u_rows, k32, eps, weight_offset, amax_blocks,
+                          0.0F);
     }
 
     if (cached) {
-        return launch_pdl(rmsnorm_act_fp8_quant_kernel<InT, true, true, false>, dim3(row_blocks),
-                          block, 0U, stream, x, w_bf16, nullptr, codes_e4m3_out, scale_out, u_rows,
-                          k32, eps, weight_offset, 0U, fixed_scale);
+        return launch_pdl(rmsnorm_act_fp8_quant_kernel<InT, true, true, false, kAddRes>,
+                          dim3(row_blocks), block, 0U, stream, x, branch_out, w_bf16, nullptr,
+                          codes_e4m3_out, scale_out, u_rows, k32, eps, weight_offset, 0U,
+                          fixed_scale);
     }
     if (vec_ok) {
-        return launch_pdl(rmsnorm_act_fp8_quant_kernel<InT, true, false, false>, dim3(row_blocks),
-                          block, 0U, stream, x, w_bf16, nullptr, codes_e4m3_out, scale_out, u_rows,
-                          k32, eps, weight_offset, 0U, fixed_scale);
+        return launch_pdl(rmsnorm_act_fp8_quant_kernel<InT, true, false, false, kAddRes>,
+                          dim3(row_blocks), block, 0U, stream, x, branch_out, w_bf16, nullptr,
+                          codes_e4m3_out, scale_out, u_rows, k32, eps, weight_offset, 0U,
+                          fixed_scale);
     }
-    return launch_pdl(rmsnorm_act_fp8_quant_kernel<InT, false, false, false>, dim3(row_blocks),
-                      block, 0U, stream, x, w_bf16, nullptr, codes_e4m3_out, scale_out, u_rows, k32,
-                      eps, weight_offset, 0U, fixed_scale);
+    return launch_pdl(rmsnorm_act_fp8_quant_kernel<InT, false, false, false, kAddRes>,
+                      dim3(row_blocks), block, 0U, stream, x, branch_out, w_bf16, nullptr,
+                      codes_e4m3_out, scale_out, u_rows, k32, eps, weight_offset, 0U, fixed_scale);
 }
 
-template <typename InT>
-[[nodiscard]] warp_status_t launch_rmsnorm_act_nvfp4(
-    const InT* x, const void* weight, WarpElemDType weight_dtype, uint8_t* codes_e2m1_out,
-    uint8_t* scales_ue4m3_out, float* global_scale_out, float* alpha_out, float weight_global_scale,
-    int64_t rows, int64_t k_dim, float eps, void* scratch, size_t scratch_bytes,
-    cudaStream_t stream, float weight_offset, float fixed_global_scale) noexcept {
+template <typename InT, bool kAddRes>
+[[nodiscard]] warp_status_t
+launch_rmsnorm_act_nvfp4(XPtrT<InT, kAddRes> x, const __nv_bfloat16* branch_out, const void* weight,
+                         WarpElemDType weight_dtype, uint8_t* codes_e2m1_out,
+                         uint8_t* scales_ue4m3_out, float* global_scale_out, float* alpha_out,
+                         float weight_global_scale, int64_t rows, int64_t k_dim, float eps,
+                         void* scratch, size_t scratch_bytes, cudaStream_t stream,
+                         float weight_offset, float fixed_global_scale) noexcept {
     constexpr int64_t kMaxDim = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
-    if (x == nullptr || codes_e2m1_out == nullptr || scales_ue4m3_out == nullptr || rows <= 0LL ||
-        k_dim <= 0LL || (k_dim % kNvfp4ActKAlign) != 0LL || rows > kMaxDim || k_dim > kMaxDim ||
-        !is_aligned(x, 16U) || !is_aligned(codes_e2m1_out, kNvfp4OutputAlignBytes) ||
+    if (x == nullptr || (kAddRes && branch_out == nullptr) || codes_e2m1_out == nullptr ||
+        scales_ue4m3_out == nullptr || rows <= 0LL || k_dim <= 0LL ||
+        (k_dim % kNvfp4ActKAlign) != 0LL || rows > kMaxDim || k_dim > kMaxDim ||
+        !is_aligned(x, 16U) || (kAddRes && !is_aligned(branch_out, 16U)) ||
+        !is_aligned(codes_e2m1_out, kNvfp4OutputAlignBytes) ||
         !is_aligned(scales_ue4m3_out, kNvfp4OutputAlignBytes) ||
         (global_scale_out != nullptr && !is_aligned(global_scale_out, sizeof(float))) ||
         (alpha_out != nullptr && !is_aligned(alpha_out, sizeof(float))) || !std::isfinite(eps) ||
@@ -819,10 +920,10 @@ template <typename InT>
     const dim3 block(kBlockThreads);
 
     if (dynamic && rows == 1LL && cached) {
-        return launch_pdl(rmsnorm_act_nvfp4_single_row_kernel<InT>, dim3(1U + pad_blocks), block,
-                          0U, stream, x, w_bf16, codes_e2m1_out, scales_ue4m3_out, global_scale_out,
-                          alpha_out, weight_global_scale, k32, k_groups, k_tiles, eps,
-                          weight_offset, pad_blocks);
+        return launch_pdl(rmsnorm_act_nvfp4_single_row_kernel<InT, kAddRes>, dim3(1U + pad_blocks),
+                          block, 0U, stream, x, branch_out, w_bf16, codes_e2m1_out,
+                          scales_ue4m3_out, global_scale_out, alpha_out, weight_global_scale, k32,
+                          k_groups, k_tiles, eps, weight_offset, pad_blocks);
     }
 
     const auto k_groups32 = static_cast<uint32_t>(k_groups);
@@ -832,35 +933,39 @@ template <typename InT>
         const auto amax_blocks = static_cast<uint32_t>(std::min<uint64_t>(kMaxAmaxBlocks, u_rows));
         auto* scratch_f32 = static_cast<float*>(scratch);
         const warp_status_t amax_st =
-            cached ? launch_pdl(rmsnorm_amax_kernel<InT, true, true>, dim3(amax_blocks), block, 0U,
-                                stream, x, w_bf16, scratch_f32, u_rows, k32, eps, weight_offset)
-                   : launch_pdl(rmsnorm_amax_kernel<InT, true, false>, dim3(amax_blocks), block, 0U,
-                                stream, x, w_bf16, scratch_f32, u_rows, k32, eps, weight_offset);
+            cached ? launch_pdl(rmsnorm_amax_kernel<InT, true, true, kAddRes>, dim3(amax_blocks),
+                                block, 0U, stream, x, branch_out, w_bf16, scratch_f32, u_rows, k32,
+                                eps, weight_offset)
+                   : launch_pdl(rmsnorm_amax_kernel<InT, true, false, kAddRes>, dim3(amax_blocks),
+                                block, 0U, stream, x, branch_out, w_bf16, scratch_f32, u_rows, k32,
+                                eps, weight_offset);
         if (amax_st != WARP_OK) {
             return amax_st;
         }
-        return cached ? launch_pdl(rmsnorm_act_nvfp4_quant_kernel<InT, true, true>, quant_grid,
-                                   block, 0U, stream, x, w_bf16, scratch_f32, codes_e2m1_out,
-                                   scales_ue4m3_out, global_scale_out, alpha_out,
-                                   weight_global_scale, u_rows, k32, k_groups32, k_tiles32, eps,
-                                   weight_offset, amax_blocks, row_blocks, pad_blocks, 0.0F)
-                      : launch_pdl(rmsnorm_act_nvfp4_quant_kernel<InT, false, true>, quant_grid,
-                                   block, 0U, stream, x, w_bf16, scratch_f32, codes_e2m1_out,
-                                   scales_ue4m3_out, global_scale_out, alpha_out,
-                                   weight_global_scale, u_rows, k32, k_groups32, k_tiles32, eps,
-                                   weight_offset, amax_blocks, row_blocks, pad_blocks, 0.0F);
+        const InT* x_ro = x;
+        return cached
+                   ? launch_pdl(rmsnorm_act_nvfp4_quant_kernel<InT, true, true, false>, quant_grid,
+                                block, 0U, stream, x_ro, nullptr, w_bf16, scratch_f32,
+                                codes_e2m1_out, scales_ue4m3_out, global_scale_out, alpha_out,
+                                weight_global_scale, u_rows, k32, k_groups32, k_tiles32, eps,
+                                weight_offset, amax_blocks, row_blocks, pad_blocks, 0.0F)
+                   : launch_pdl(rmsnorm_act_nvfp4_quant_kernel<InT, false, true, false>, quant_grid,
+                                block, 0U, stream, x_ro, nullptr, w_bf16, scratch_f32,
+                                codes_e2m1_out, scales_ue4m3_out, global_scale_out, alpha_out,
+                                weight_global_scale, u_rows, k32, k_groups32, k_tiles32, eps,
+                                weight_offset, amax_blocks, row_blocks, pad_blocks, 0.0F);
     }
 
-    return cached ? launch_pdl(rmsnorm_act_nvfp4_quant_kernel<InT, true, false>, quant_grid, block,
-                               0U, stream, x, w_bf16, nullptr, codes_e2m1_out, scales_ue4m3_out,
-                               global_scale_out, alpha_out, weight_global_scale, u_rows, k32,
-                               k_groups32, k_tiles32, eps, weight_offset, 0U, row_blocks,
-                               pad_blocks, fixed_global_scale)
-                  : launch_pdl(rmsnorm_act_nvfp4_quant_kernel<InT, false, false>, quant_grid, block,
-                               0U, stream, x, w_bf16, nullptr, codes_e2m1_out, scales_ue4m3_out,
-                               global_scale_out, alpha_out, weight_global_scale, u_rows, k32,
-                               k_groups32, k_tiles32, eps, weight_offset, 0U, row_blocks,
-                               pad_blocks, fixed_global_scale);
+    return cached ? launch_pdl(rmsnorm_act_nvfp4_quant_kernel<InT, true, false, kAddRes>,
+                               quant_grid, block, 0U, stream, x, branch_out, w_bf16, nullptr,
+                               codes_e2m1_out, scales_ue4m3_out, global_scale_out, alpha_out,
+                               weight_global_scale, u_rows, k32, k_groups32, k_tiles32, eps,
+                               weight_offset, 0U, row_blocks, pad_blocks, fixed_global_scale)
+                  : launch_pdl(rmsnorm_act_nvfp4_quant_kernel<InT, false, false, kAddRes>,
+                               quant_grid, block, 0U, stream, x, branch_out, w_bf16, nullptr,
+                               codes_e2m1_out, scales_ue4m3_out, global_scale_out, alpha_out,
+                               weight_global_scale, u_rows, k32, k_groups32, k_tiles32, eps,
+                               weight_offset, 0U, row_blocks, pad_blocks, fixed_global_scale);
 }
 
 } // namespace
@@ -870,8 +975,9 @@ warp_status_t rmsnorm_act_fp8_bf16(const __nv_bfloat16* x, const void* weight,
                                    float* scale_out, int64_t rows, int64_t k_dim, float eps,
                                    void* scratch, size_t scratch_bytes, cudaStream_t stream,
                                    float weight_offset, float fixed_scale) noexcept {
-    return launch_rmsnorm_act_fp8(x, weight, weight_dtype, codes_e4m3_out, scale_out, rows, k_dim,
-                                  eps, scratch, scratch_bytes, stream, weight_offset, fixed_scale);
+    return launch_rmsnorm_act_fp8<__nv_bfloat16, false>(
+        x, nullptr, weight, weight_dtype, codes_e4m3_out, scale_out, rows, k_dim, eps, scratch,
+        scratch_bytes, stream, weight_offset, fixed_scale);
 }
 
 warp_status_t rmsnorm_act_fp8_f32(const float* x, const void* weight, WarpElemDType weight_dtype,
@@ -879,8 +985,9 @@ warp_status_t rmsnorm_act_fp8_f32(const float* x, const void* weight, WarpElemDT
                                   int64_t k_dim, float eps, void* scratch, size_t scratch_bytes,
                                   cudaStream_t stream, float weight_offset,
                                   float fixed_scale) noexcept {
-    return launch_rmsnorm_act_fp8(x, weight, weight_dtype, codes_e4m3_out, scale_out, rows, k_dim,
-                                  eps, scratch, scratch_bytes, stream, weight_offset, fixed_scale);
+    return launch_rmsnorm_act_fp8<float, false>(x, nullptr, weight, weight_dtype, codes_e4m3_out,
+                                                scale_out, rows, k_dim, eps, scratch, scratch_bytes,
+                                                stream, weight_offset, fixed_scale);
 }
 
 warp_status_t rmsnorm_act_nvfp4_g16_bf16(const __nv_bfloat16* x, const void* weight,
@@ -890,10 +997,10 @@ warp_status_t rmsnorm_act_nvfp4_g16_bf16(const __nv_bfloat16* x, const void* wei
                                          int64_t k_dim, float eps, void* scratch,
                                          size_t scratch_bytes, cudaStream_t stream,
                                          float weight_offset, float fixed_global_scale) noexcept {
-    return launch_rmsnorm_act_nvfp4(x, weight, weight_dtype, codes_e2m1_out, scales_ue4m3_out,
-                                    global_scale_out, alpha_out, weight_global_scale, rows, k_dim,
-                                    eps, scratch, scratch_bytes, stream, weight_offset,
-                                    fixed_global_scale);
+    return launch_rmsnorm_act_nvfp4<__nv_bfloat16, false>(
+        x, nullptr, weight, weight_dtype, codes_e2m1_out, scales_ue4m3_out, global_scale_out,
+        alpha_out, weight_global_scale, rows, k_dim, eps, scratch, scratch_bytes, stream,
+        weight_offset, fixed_global_scale);
 }
 
 warp_status_t rmsnorm_act_nvfp4_g16_f32(const float* x, const void* weight,
@@ -903,10 +1010,60 @@ warp_status_t rmsnorm_act_nvfp4_g16_f32(const float* x, const void* weight,
                                         int64_t k_dim, float eps, void* scratch,
                                         size_t scratch_bytes, cudaStream_t stream,
                                         float weight_offset, float fixed_global_scale) noexcept {
-    return launch_rmsnorm_act_nvfp4(x, weight, weight_dtype, codes_e2m1_out, scales_ue4m3_out,
-                                    global_scale_out, alpha_out, weight_global_scale, rows, k_dim,
-                                    eps, scratch, scratch_bytes, stream, weight_offset,
-                                    fixed_global_scale);
+    return launch_rmsnorm_act_nvfp4<float, false>(
+        x, nullptr, weight, weight_dtype, codes_e2m1_out, scales_ue4m3_out, global_scale_out,
+        alpha_out, weight_global_scale, rows, k_dim, eps, scratch, scratch_bytes, stream,
+        weight_offset, fixed_global_scale);
+}
+
+warp_status_t residual_add_rmsnorm_act_fp8_bf16(__nv_bfloat16* x_residual,
+                                                const __nv_bfloat16* branch_out, const void* norm_w,
+                                                WarpElemDType w_dtype, uint8_t* codes_e4m3_out,
+                                                float* scale_out, int64_t rows, int hidden_dim,
+                                                float eps, void* scratch, size_t scratch_bytes,
+                                                cudaStream_t stream, float weight_offset,
+                                                float fixed_scale) noexcept {
+    return launch_rmsnorm_act_fp8<__nv_bfloat16, true>(
+        x_residual, branch_out, norm_w, w_dtype, codes_e4m3_out, scale_out, rows,
+        static_cast<int64_t>(hidden_dim), eps, scratch, scratch_bytes, stream, weight_offset,
+        fixed_scale);
+}
+
+warp_status_t residual_add_rmsnorm_act_fp8_f32(float* x_residual, const __nv_bfloat16* branch_out,
+                                               const void* norm_w, WarpElemDType w_dtype,
+                                               uint8_t* codes_e4m3_out, float* scale_out,
+                                               int64_t rows, int hidden_dim, float eps,
+                                               void* scratch, size_t scratch_bytes,
+                                               cudaStream_t stream, float weight_offset,
+                                               float fixed_scale) noexcept {
+    return launch_rmsnorm_act_fp8<float, true>(x_residual, branch_out, norm_w, w_dtype,
+                                               codes_e4m3_out, scale_out, rows,
+                                               static_cast<int64_t>(hidden_dim), eps, scratch,
+                                               scratch_bytes, stream, weight_offset, fixed_scale);
+}
+
+warp_status_t residual_add_rmsnorm_act_nvfp4_g16_bf16(
+    __nv_bfloat16* x_residual, const __nv_bfloat16* branch_out, const void* norm_w,
+    WarpElemDType w_dtype, uint8_t* codes_e2m1_out, uint8_t* scales_ue4m3_out,
+    float* global_scale_out, float* alpha_out, float weight_global_scale, int64_t rows,
+    int hidden_dim, float eps, void* scratch, size_t scratch_bytes, cudaStream_t stream,
+    float weight_offset, float fixed_global_scale) noexcept {
+    return launch_rmsnorm_act_nvfp4<__nv_bfloat16, true>(
+        x_residual, branch_out, norm_w, w_dtype, codes_e2m1_out, scales_ue4m3_out, global_scale_out,
+        alpha_out, weight_global_scale, rows, static_cast<int64_t>(hidden_dim), eps, scratch,
+        scratch_bytes, stream, weight_offset, fixed_global_scale);
+}
+
+warp_status_t residual_add_rmsnorm_act_nvfp4_g16_f32(
+    float* x_residual, const __nv_bfloat16* branch_out, const void* norm_w, WarpElemDType w_dtype,
+    uint8_t* codes_e2m1_out, uint8_t* scales_ue4m3_out, float* global_scale_out, float* alpha_out,
+    float weight_global_scale, int64_t rows, int hidden_dim, float eps, void* scratch,
+    size_t scratch_bytes, cudaStream_t stream, float weight_offset,
+    float fixed_global_scale) noexcept {
+    return launch_rmsnorm_act_nvfp4<float, true>(
+        x_residual, branch_out, norm_w, w_dtype, codes_e2m1_out, scales_ue4m3_out, global_scale_out,
+        alpha_out, weight_global_scale, rows, static_cast<int64_t>(hidden_dim), eps, scratch,
+        scratch_bytes, stream, weight_offset, fixed_global_scale);
 }
 
 } // namespace warp::kernels

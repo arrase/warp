@@ -1,5 +1,6 @@
 #pragma once
 
+#include "warp/result.hpp"
 #include "warp/vmm_reservoir.hpp"
 
 #include <array>
@@ -252,9 +253,12 @@ class KvArena {
 
 using KvPageTable = KvArena;
 
+inline constexpr uint64_t kDefaultPersistentScratchBytes = 8ULL * 1024ULL * 1024ULL;
+
 struct ScratchArenaConfig {
     uint64_t slab_bytes = kVaScratchBytes;
     uint64_t encoder_region_bytes = kVmmDefaultEncoderRegionBytes;
+    std::optional<uint64_t> persistent_bytes = std::nullopt;
 };
 
 struct ScratchSlice {
@@ -295,6 +299,9 @@ class ScratchArena {
     [[nodiscard]] warp_status_t reset(ScratchMark mark) noexcept;
     void reset_all() noexcept;
 
+    [[nodiscard]] Result<uint64_t> alloc_persistent(size_t bytes, size_t align = 256U);
+    void free_persistent(uint64_t va) noexcept;
+
     [[nodiscard]] warp_status_t map_encoder_range(size_t rel_start_page, size_t page_count);
     [[nodiscard]] warp_status_t unmap_encoder_range(size_t rel_start_page, size_t page_count);
     [[nodiscard]] warp_status_t replace_slab_page(size_t slab_page_idx);
@@ -305,8 +312,20 @@ class ScratchArena {
     [[nodiscard]] VmmDevicePtr slab_base_va() const noexcept { return arena_.base_va(); }
     [[nodiscard]] uint64_t slab_bytes() const noexcept { return slab_pages_ * kVmmPageBytes; }
     [[nodiscard]] size_t slab_pages() const noexcept { return slab_pages_; }
+    [[nodiscard]] VmmDevicePtr persistent_base_va() const noexcept { return slab_base_va(); }
+    [[nodiscard]] uint64_t persistent_bytes() const noexcept { return persistent_bytes_; }
+    [[nodiscard]] uint64_t persistent_used_bytes() const noexcept { return persistent_used_bytes_; }
+    [[nodiscard]] uint64_t persistent_free_bytes() const noexcept {
+        return persistent_bytes_ - persistent_used_bytes_;
+    }
+    [[nodiscard]] VmmDevicePtr transient_base_va() const noexcept {
+        return slab_base_va() + persistent_bytes_;
+    }
+    [[nodiscard]] uint64_t transient_bytes() const noexcept {
+        return slab_bytes() - persistent_bytes_;
+    }
     [[nodiscard]] uint64_t used_bytes() const noexcept { return cursor_; }
-    [[nodiscard]] uint64_t remaining_bytes() const noexcept { return slab_bytes() - cursor_; }
+    [[nodiscard]] uint64_t remaining_bytes() const noexcept { return transient_bytes() - cursor_; }
     [[nodiscard]] uint64_t peak_used_bytes() const noexcept { return peak_used_bytes_; }
 
     [[nodiscard]] VmmDevicePtr internal_guard_va() const noexcept {
@@ -326,6 +345,11 @@ class ScratchArena {
     [[nodiscard]] const VirtualArena& virtual_arena() const noexcept { return arena_; }
 
   private:
+    struct PersistentBlock {
+        uint64_t offset = 0ULL;
+        uint64_t size = 0ULL;
+    };
+
     [[nodiscard]] warp_status_t check_slab_ready() const noexcept;
 
     VirtualArena arena_;
@@ -333,11 +357,79 @@ class ScratchArena {
     size_t encoder_start_page_ = 0U;
     size_t encoder_pages_ = 0U;
     size_t encoder_mapped_pages_ = 0U;
+    uint64_t persistent_bytes_ = 0ULL;
+    uint64_t persistent_used_bytes_ = 0ULL;
     uint64_t cursor_ = 0ULL;
     uint64_t peak_used_bytes_ = 0ULL;
     uint64_t next_mark_token_ = 1ULL;
     warp_status_t slab_fault_status_ = WARP_OK;
     std::vector<ScratchMark> active_marks_;
+    std::vector<PersistentBlock> persistent_free_;
+    std::vector<PersistentBlock> persistent_allocs_;
+};
+
+// Move-only RAII handle for a persistent slice allocation inside ScratchArena.
+class ScopedPersistentScratch {
+  public:
+    ScopedPersistentScratch() noexcept = default;
+    ~ScopedPersistentScratch() noexcept;
+
+    ScopedPersistentScratch(const ScopedPersistentScratch&) = delete;
+    ScopedPersistentScratch& operator=(const ScopedPersistentScratch&) = delete;
+    ScopedPersistentScratch(ScopedPersistentScratch&& other) noexcept;
+    ScopedPersistentScratch& operator=(ScopedPersistentScratch&& other) noexcept;
+
+    [[nodiscard]] static Result<ScopedPersistentScratch> allocate(ScratchArena& arena, size_t bytes,
+                                                                  size_t align = 256U);
+
+    void reset() noexcept;
+
+    [[nodiscard]] uint64_t va() const noexcept { return va_; }
+    [[nodiscard]] size_t size_bytes() const noexcept { return size_bytes_; }
+    [[nodiscard]] bool valid() const noexcept { return va_ != 0ULL; }
+    [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
+
+  private:
+    ScopedPersistentScratch(ScratchArena* arena, uint64_t va, size_t size_bytes) noexcept;
+
+    ScratchArena* arena_ = nullptr;
+    uint64_t va_ = 0ULL;
+    size_t size_bytes_ = 0U;
+};
+
+using ScratchPersistentHandle = ScopedPersistentScratch;
+
+// Move-only RAII borrow of transient 2 MiB VMM pages from ScratchArena's EncoderRegion.
+class ScopedEncoderBorrow {
+  public:
+    ScopedEncoderBorrow() noexcept = default;
+    ~ScopedEncoderBorrow() noexcept;
+
+    ScopedEncoderBorrow(const ScopedEncoderBorrow&) = delete;
+    ScopedEncoderBorrow& operator=(const ScopedEncoderBorrow&) = delete;
+    ScopedEncoderBorrow(ScopedEncoderBorrow&& other) noexcept;
+    ScopedEncoderBorrow& operator=(ScopedEncoderBorrow&& other) noexcept;
+
+    [[nodiscard]] static VmmOutcome<ScopedEncoderBorrow>
+    acquire(ScratchArena& arena, size_t rel_start_page, size_t page_count);
+
+    void reset() noexcept;
+
+    [[nodiscard]] bool valid() const noexcept { return arena_ != nullptr && page_count_ > 0U; }
+    [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
+    [[nodiscard]] VmmDevicePtr base_va() const noexcept;
+    [[nodiscard]] size_t rel_start_page() const noexcept { return rel_start_page_; }
+    [[nodiscard]] size_t page_count() const noexcept { return page_count_; }
+    [[nodiscard]] uint64_t size_bytes() const noexcept {
+        return static_cast<uint64_t>(page_count_) * kVmmPageBytes;
+    }
+
+  private:
+    ScopedEncoderBorrow(ScratchArena* arena, size_t rel_start_page, size_t page_count) noexcept;
+
+    ScratchArena* arena_ = nullptr;
+    size_t rel_start_page_ = 0U;
+    size_t page_count_ = 0U;
 };
 
 } // namespace warp

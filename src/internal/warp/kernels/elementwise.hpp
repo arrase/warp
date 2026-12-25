@@ -112,6 +112,47 @@ residual_add_rmsnorm_scale(float* x_residual, const __nv_bfloat16* mlp_out, cons
                                                      int64_t vocab_size, float scale,
                                                      cudaStream_t stream) noexcept;
 
+// Unscaled row gather: dst[i, :] = src[indices[i], :] (writes 0 for out-of-range indices).
+[[nodiscard]] warp_status_t gather_rows_bf16(const __nv_bfloat16* src, const int32_t* indices,
+                                             __nv_bfloat16* dst, int64_t num_indices,
+                                             int hidden_dim, int64_t src_rows,
+                                             cudaStream_t stream) noexcept;
+
+[[nodiscard]] warp_status_t gather_rows_f32(const float* src, const int32_t* indices, float* dst,
+                                            int64_t num_indices, int hidden_dim, int64_t src_rows,
+                                            cudaStream_t stream) noexcept;
+
+// In-place pre-norm residual addition: x_residual[i] = bf16(float(x_residual[i]) + float(branch)).
+[[nodiscard]] warp_status_t residual_add_bf16(__nv_bfloat16* x_residual,
+                                              const __nv_bfloat16* branch_out, int64_t rows,
+                                              int hidden_dim, cudaStream_t stream) noexcept;
+
+// In-place FP32 residual addition: x_residual[i] += float(branch_out[i]).
+[[nodiscard]] warp_status_t residual_add_f32_bf16(float* x_residual,
+                                                  const __nv_bfloat16* branch_out, int64_t rows,
+                                                  int hidden_dim, cudaStream_t stream) noexcept;
+
+// Fused in-place pre-norm residual addition + RMSNorm (matching rmsnorm.cu FP32 semantics).
+[[nodiscard]] warp_status_t
+residual_add_prenorm_bf16(__nv_bfloat16* x_residual, const __nv_bfloat16* branch_out,
+                          const void* next_norm_w, WarpElemDType w_dtype, __nv_bfloat16* next_out,
+                          int64_t rows, int hidden_dim, float eps, cudaStream_t stream,
+                          float weight_offset = 0.0F) noexcept;
+
+[[nodiscard]] warp_status_t residual_add_prenorm_f32(float* x_residual,
+                                                     const __nv_bfloat16* branch_out,
+                                                     const void* next_norm_w, WarpElemDType w_dtype,
+                                                     __nv_bfloat16* next_out, int64_t rows,
+                                                     int hidden_dim, float eps, cudaStream_t stream,
+                                                     float weight_offset = 0.0F) noexcept;
+
+// Fused narrow-output BF16 dual linear projection reading x [rows, k_dim] once and writing
+// separate contiguous outputs out_a = x @ w_a^T and out_b = x @ w_b^T ([rows, out_dim]).
+[[nodiscard]] warp_status_t
+bf16_dual_proj_split_out(const __nv_bfloat16* x, const __nv_bfloat16* w_a, const __nv_bfloat16* w_b,
+                         __nv_bfloat16* out_a, __nv_bfloat16* out_b, int64_t rows, int out_dim,
+                         int k_dim, cudaStream_t stream) noexcept;
+
 [[nodiscard]] warp_status_t logit_softcap_f32(float* logits, int64_t count, float cap,
                                               cudaStream_t stream) noexcept;
 

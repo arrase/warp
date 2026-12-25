@@ -28,9 +28,12 @@ fn make_byte_tokenizer() -> LlgTokenizerHandle {
 
 #[test]
 fn c_abi_status_messages_and_event_layout() {
+    assert_eq!(size_of::<sys::warp_classify_payload_header_t>(), 48);
     assert_eq!(size_of::<sys::warp_event_t>(), 64);
     assert_eq!(align_of::<sys::warp_event_t>(), 64);
     assert_eq!(size_of::<sys::warp_format_header_info_t>(), 64);
+    assert_eq!(size_of::<sys::warp_model_info_t>(), 232);
+    assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 208);
 
     assert_eq!(status_message(sys::WARP_OK), "WARP_OK");
     assert_eq!(
@@ -671,6 +674,12 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
         metrics.struct_size as usize,
         size_of::<sys::warp_engine_metrics_t>()
     );
+    let classify_hdr = sys::warp_classify_payload_header_t::default();
+    assert_eq!(
+        classify_hdr.struct_size as usize,
+        size_of::<sys::warp_classify_payload_header_t>()
+    );
+    assert_eq!(classify_hdr.magic, sys::WARP_CLASSIFY_PAYLOAD_MAGIC);
 
     // Exercise CPU-only Rust wrapper builders and error conversions.
     assert_eq!(WarpPipeline::A.to_raw(), sys::WARP_PIPELINE_A);
@@ -684,6 +693,13 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
     assert_eq!(gen_req.request_id, 99);
     assert_eq!(gen_req.task_kind, sys::WARP_TASK_GENERATE);
     assert_eq!(gen_req.prompt_tokens, &[2, 10, 20]);
+
+    let cls_req = WarpRequest::classify(100, "pplx-decider:4b", 77);
+    assert_eq!(cls_req.request_id, 100);
+    assert_eq!(cls_req.task_kind, sys::WARP_TASK_CLASSIFY);
+    assert_eq!(cls_req.priority, sys::WARP_PRIORITY_P0_SYSTEM1);
+    assert_eq!(cls_req.prompt_token_count, 77);
+    assert!(cls_req.prompt_tokens.is_empty());
 
     let submit_err = SubmitError {
         error: WarpError::from_status(sys::WARP_REFUSED_CAPACITY),

@@ -6,13 +6,16 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aho-corasick.workspace = true
 minijinja.workspace = true
 minijinja-contrib.workspace = true
 rayon.workspace = true
+regex-syntax.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokenizers.workspace = true
 tokio.workspace = true
+unicode-normalization-alignments.workspace = true
 warp-ffi = { path = "../warp-ffi" }

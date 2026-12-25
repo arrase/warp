@@ -467,6 +467,9 @@ void write_synthetic_hybrid_checkpoint(const std::filesystem::path& dir, uint32_
     };
     write_safetensors_raw(dir / "readout.safetensors", readout);
     write_text_file(
+        dir / "decision_config.json",
+        R"({"temperature": 1.33, "codes": ["A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P"], "token_ids": [32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47]})");
+    write_text_file(
         dir / "release-manifest.json",
         R"({"temperature": 1.33, "joint_protocol": {"template": "joint-chunked-readout-v1"}})");
 }
