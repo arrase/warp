@@ -7,8 +7,10 @@
 #include "warp/vmm_arenas.hpp"
 #include "warp/warp_vocab.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <vector>
 
 #if defined(__CUDACC__) || defined(WARP_KERNELS_CUDA_API)
 #include <cuda_runtime_api.h>
@@ -105,6 +107,20 @@ class PipeAModelBackend {
     [[nodiscard]] virtual warp_status_t forward_lm_head_rows(const uint16_t* d_norm_bf16,
                                                              int64_t rows, float* d_logits_f32_out,
                                                              cudaStream_t stream) = 0;
+
+    [[nodiscard]] virtual warp_status_t reconfigure(const SchedulerConfig& new_cfg,
+                                                    size_t new_swa_max_pages,
+                                                    size_t new_global_max_pages) {
+        (void)new_cfg;
+        (void)new_swa_max_pages;
+        (void)new_global_max_pages;
+        return WARP_ERR_UNSUPPORTED;
+    }
+
+    [[nodiscard]] virtual std::vector<VirtualArena*> weight_arenas() { return {}; }
+    [[nodiscard]] virtual uint64_t persistent_scratch_bytes() const noexcept { return 0ULL; }
+    virtual void on_weights_parked() noexcept {}
+    [[nodiscard]] virtual warp_status_t on_weights_reactivated() noexcept { return WARP_OK; }
 
   protected:
     PipeAModelBackend() = default;

@@ -1,0 +1,741 @@
+#include "warp/core/memory_governor.hpp"
+
+#include "warp/attn/attn_types.hpp"
+#include "warp/gdn/gdn_types.hpp"
+#include "warp/warp_feasibility_c.h"
+#include "warp/warp_format.hpp"
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <numeric>
+#include <string>
+#include <vector>
+
+namespace warp::core {
+namespace {
+
+constexpr uint64_t mib(uint64_t n) noexcept {
+    return n * kMiB;
+}
+
+constexpr uint64_t gib(uint64_t n) noexcept {
+    return n * kGiB;
+}
+
+[[nodiscard]] BudgetSnapshot make_budget(uint64_t usable_mib, uint64_t overhead_mib,
+                                         uint64_t host_avail_gib = 48ULL,
+                                         uint64_t pinned_budget_gib = 24ULL) noexcept {
+    BudgetSnapshot b{};
+    b.gpu_tier = WARP_TIER_16G;
+    b.sm_count = 36U;
+    b.vram_total_bytes = usable_mib * kMiB + gib(1ULL);
+    b.vram_usable_bytes = usable_mib * kMiB;
+    b.va_scratch_bytes = kVaScratchBytes;
+    b.cuda_graphs_pool_bytes = (overhead_mib > 256ULL) ? mib(overhead_mib - 256ULL) : mib(320ULL);
+    b.cublaslt_reserved_bytes = mib(32ULL);
+    b.cublaslt_allocated_bytes = mib(32ULL);
+    b.vram_reserved_runtime_overhead_bytes = overhead_mib * kMiB;
+    b.vram_allocated_runtime_overhead_bytes = overhead_mib * kMiB;
+    b.vram_budget_for_arenas_bytes =
+        sat_sub_u64(b.vram_usable_bytes, b.vram_reserved_runtime_overhead_bytes);
+    b.host_pinned_budget_bytes = gib(pinned_budget_gib);
+    b.host_ram_available_bytes = gib(host_avail_gib);
+    b.rlimit_memlock_remaining_bytes = gib(host_avail_gib);
+    b.persistent_scratch_capacity_bytes = kDefaultPersistentScratchBytes;
+    return b;
+}
+
+[[nodiscard]] ModelFootprintSpec make_gemma4_spec() noexcept {
+    ModelFootprintSpec s{};
+    s.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
+    s.pipeline_kind = WARP_PIPELINE_A;
+    s.kv_codec_mask = WARP_KV_CODEC_MASK_BF16;
+    s.supported_speculative_mask = WARP_SPEC_MASK_NONE;
+    s.default_priority = WARP_MODEL_PRIORITY_P1;
+    s.native_context_tokens = 262144U;
+    s.vocab_size = 262144U;
+    s.hidden_size = 3840U;
+    s.swa_layers = 40U;
+    s.global_layers = 8U;
+    s.swa_kv_heads = 8U;
+    s.swa_head_dim = 256U;
+    s.swa_window_size = 1024U;
+    s.swa_rotary_pairs = 128U;
+    s.global_kv_heads = 1U;
+    s.global_head_dim = 512U;
+    s.global_k_eq_v = true;
+    s.global_rotary_pairs = 64U;
+    s.default_max_batch = 4U;
+    s.vram_weights_bytes = 7172259840ULL;           // 6.680 GiB
+    s.vram_weights_tied_bf16_bytes = 8147435520ULL; // 7.588 GiB
+    s.pinned_embed_bytes = 2013265920ULL;           // 1.875 GiB
+    return s;
+}
+
+[[nodiscard]] ModelFootprintSpec make_qwen4exp_qsa_spec() noexcept {
+    ModelFootprintSpec s{};
+    s.arch_id = static_cast<uint32_t>(WarpArchId::QWEN4EXP);
+    s.pipeline_kind = WARP_PIPELINE_A;
+    s.kv_codec_mask = WARP_KV_CODEC_MASK_INT8 | WARP_KV_CODEC_MASK_NVFP4_FWHT256;
+    s.supported_speculative_mask = WARP_SPEC_MASK_NONE;
+    s.default_priority = WARP_MODEL_PRIORITY_P1;
+    s.native_context_tokens = 262144U;
+    s.vocab_size = 151936U;
+    s.hidden_size = 4096U;
+    s.global_layers = 12U;
+    s.global_kv_heads = 4U;
+    s.global_head_dim = 256U;
+    s.global_k_eq_v = false;
+    s.global_rotary_pairs = 64U;
+    s.gdn_layers = 36U;
+    s.gdn_k_heads = 16U;
+    s.gdn_v_heads = 32U;
+    s.gdn_head_dim = 128U;
+    s.gdn_conv_kernel = 4U;
+    s.default_max_batch = 2U;
+    s.vram_weights_bytes = align_up_u64(mib(4400ULL), kVmmPageBytes);
+    return s;
+}
+
+void write_minimal_safetensors(const std::filesystem::path& path,
+                               const std::vector<std::pair<std::string, uint64_t>>& tensors) {
+    nlohmann::json hdr = nlohmann::json::object();
+    uint64_t offset = 0ULL;
+    for (const auto& [name, nbytes] : tensors) {
+        const uint64_t elems = nbytes / 2ULL;
+        hdr[name] = {
+            {"dtype", "BF16"},
+            {"shape", nlohmann::json::array({elems})},
+            {"data_offsets", nlohmann::json::array({offset, offset + nbytes})},
+        };
+        offset += nbytes;
+    }
+    const std::string hdr_str = hdr.dump();
+    const uint64_t hdr_len = hdr_str.size();
+    std::ofstream ofs(path, std::ios::binary);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(&hdr_len), sizeof(hdr_len));
+    ofs.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
+    std::vector<char> zeros(static_cast<size_t>(offset), '\0');
+    if (!zeros.empty()) {
+        ofs.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    }
+    ASSERT_TRUE(ofs.good());
+}
+
+TEST(FeasibilityCodecAndSpeculativeTest, MatrixAcrossGemma4Qwen35AndQwen4ExpQsa) {
+    const BudgetSnapshot b = make_budget(15000ULL, 732ULL);
+    const ModelFootprintSpec gemma = make_gemma4_spec();
+
+    // GEMMA4_UNIFIED: AUTO -> BF16, BF16 OK, INT8 & NVFP4 rejected.
+    const auto g_auto = MemoryGovernorCore::validate_kv_codec(gemma, WARP_KV_CODEC_AUTO);
+    ASSERT_TRUE(g_auto.ok());
+    EXPECT_EQ(*g_auto.value, WARP_KV_CODEC_BF16);
+    EXPECT_TRUE(MemoryGovernorCore::validate_kv_codec(gemma, WARP_KV_CODEC_BF16).ok());
+    EXPECT_FALSE(MemoryGovernorCore::validate_kv_codec(gemma, WARP_KV_CODEC_INT8).ok());
+    EXPECT_FALSE(MemoryGovernorCore::validate_kv_codec(gemma, WARP_KV_CODEC_NVFP4_FWHT256).ok());
+
+    warp_model_config_t bad_codec_cfg{};
+    bad_codec_cfg.struct_size = sizeof(bad_codec_cfg);
+    bad_codec_cfg.kv_codec = WARP_KV_CODEC_INT8;
+    const warp_feasibility_t bad_codec_f =
+        MemoryGovernorCore::evaluate_feasibility(gemma, b, &bad_codec_cfg);
+    EXPECT_EQ(bad_codec_f.feasible, 0U);
+    EXPECT_EQ(bad_codec_f.infeasible_reason,
+              static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC));
+    EXPECT_EQ(bad_codec_f.recommended_kv_codec, static_cast<uint32_t>(WARP_KV_CODEC_BF16));
+
+    // GEMMA4 & QWEN3_5 also BF16-only.
+    ModelFootprintSpec q35 = gemma;
+    q35.arch_id = static_cast<uint32_t>(WarpArchId::QWEN3_5);
+    EXPECT_TRUE(MemoryGovernorCore::validate_kv_codec(q35, WARP_KV_CODEC_BF16).ok());
+    EXPECT_FALSE(MemoryGovernorCore::validate_kv_codec(q35, WARP_KV_CODEC_INT8).ok());
+    EXPECT_FALSE(MemoryGovernorCore::validate_kv_codec(q35, WARP_KV_CODEC_NVFP4_FWHT256).ok());
+
+    // QWEN4EXP QSA: supports ONLY INT8 | NVFP4_FWHT256 (rejects BF16).
+    const ModelFootprintSpec q4 = make_qwen4exp_qsa_spec();
+    const auto q4_auto = MemoryGovernorCore::validate_kv_codec(q4, WARP_KV_CODEC_AUTO);
+    ASSERT_TRUE(q4_auto.ok());
+    EXPECT_EQ(*q4_auto.value, WARP_KV_CODEC_INT8);
+    EXPECT_TRUE(MemoryGovernorCore::validate_kv_codec(q4, WARP_KV_CODEC_INT8).ok());
+    EXPECT_TRUE(MemoryGovernorCore::validate_kv_codec(q4, WARP_KV_CODEC_NVFP4_FWHT256).ok());
+    EXPECT_FALSE(MemoryGovernorCore::validate_kv_codec(q4, WARP_KV_CODEC_BF16).ok());
+
+    warp_model_config_t q4_bf16_cfg{};
+    q4_bf16_cfg.struct_size = sizeof(q4_bf16_cfg);
+    q4_bf16_cfg.kv_codec = WARP_KV_CODEC_BF16;
+    const warp_feasibility_t q4_bf16_f =
+        MemoryGovernorCore::evaluate_feasibility(q4, b, &q4_bf16_cfg);
+    EXPECT_EQ(q4_bf16_f.feasible, 0U);
+    EXPECT_EQ(q4_bf16_f.infeasible_reason,
+              static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC));
+
+    // When AUTO on QWEN4EXP overflows VRAM at INT8 but fits at NVFP4_FWHT256, AUTO recommends NVFP4!
+    const BudgetSnapshot tight_q4_budget = make_budget(9500ULL, 732ULL);
+    warp_model_config_t q4_auto_cfg{};
+    q4_auto_cfg.struct_size = sizeof(q4_auto_cfg);
+    q4_auto_cfg.max_batch = 2U;
+    q4_auto_cfg.max_context_tokens = 131072U;
+    q4_auto_cfg.kv_codec = WARP_KV_CODEC_INT8;
+    const warp_feasibility_t int8_f =
+        MemoryGovernorCore::evaluate_feasibility(q4, tight_q4_budget, &q4_auto_cfg);
+    q4_auto_cfg.kv_codec = WARP_KV_CODEC_NVFP4_FWHT256;
+    const warp_feasibility_t fp4_f =
+        MemoryGovernorCore::evaluate_feasibility(q4, tight_q4_budget, &q4_auto_cfg);
+    q4_auto_cfg.kv_codec = WARP_KV_CODEC_AUTO;
+    const warp_feasibility_t auto_f =
+        MemoryGovernorCore::evaluate_feasibility(q4, tight_q4_budget, &q4_auto_cfg);
+    EXPECT_EQ(int8_f.feasible, 0U);
+    EXPECT_EQ(fp4_f.feasible, 1U);
+    EXPECT_EQ(auto_f.feasible, 1U);
+    EXPECT_EQ(auto_f.recommended_kv_codec, static_cast<uint32_t>(WARP_KV_CODEC_NVFP4_FWHT256));
+
+    // Speculative mode: drafter-less accepts AUTO/DISABLED, rejects ENABLED/SUFFIX_ONLY.
+    EXPECT_EQ(*MemoryGovernorCore::validate_speculative(gemma, WARP_SPECULATIVE_AUTO).value,
+              WARP_SPECULATIVE_DISABLED);
+    EXPECT_EQ(*MemoryGovernorCore::validate_speculative(gemma, WARP_SPECULATIVE_DISABLED).value,
+              WARP_SPECULATIVE_DISABLED);
+    EXPECT_FALSE(MemoryGovernorCore::validate_speculative(gemma, WARP_SPECULATIVE_ENABLED).ok());
+    EXPECT_FALSE(
+        MemoryGovernorCore::validate_speculative(gemma, WARP_SPECULATIVE_SUFFIX_ONLY).ok());
+
+    warp_model_config_t spec_cfg{};
+    spec_cfg.struct_size = sizeof(spec_cfg);
+    spec_cfg.speculative = WARP_SPECULATIVE_ENABLED;
+    MemoryGovernorCore gov(b);
+    const LoadPlanOutcome spec_plan = gov.plan_load_or_reconfig(gemma, spec_cfg);
+    EXPECT_EQ(spec_plan.status, WARP_ERR_UNSUPPORTED);
+    EXPECT_EQ(spec_plan.feasibility.infeasible_reason,
+              static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE));
+}
+
+TEST(FeasibilityExactLayoutTest, ZeroDriftKvPagesGdnBytesAndPersistentScratchOverflow) {
+    const BudgetSnapshot b = make_budget(15000ULL, 732ULL);
+    const ModelFootprintSpec gemma = make_gemma4_spec();
+
+    // Verify exact Gemma4_12bWeights KV pages @ B=4, ctx=32768, chunk=512, prefix_cache=true
+    // directly against Phase 06 attn::estimate_model_kv_bytes:
+    // SWA: ring=1600 -> 200 blk/seq * 40L * 4 * 64 KiB = 1000 pages + max(2, 125, 81) = 1125 pages.
+    // Global: 32768/64 = 512 blk/seq * 8L * 4 * 64 KiB = 512 pages + max(2, 64, 3) = 576 pages.
+    const attn::AttnLayerConfig swa_cfg{
+        .n_head = 16,
+        .n_kv = 8,
+        .head_dim = 256,
+        .window_size = 1024,
+        .attn_scale = 1.0F,
+        .k_eq_v = false,
+        .kv_layout = attn::kDefaultSwaKvLayout,
+        .sub_block_bytes = attn::kDefaultSwaSubBlockBytes,
+        .ring_capacity_tokens = 1600,
+        .max_chunk_tokens = 512,
+    };
+    const attn::AttnLayerConfig global_cfg{
+        .n_head = 16,
+        .n_kv = 1,
+        .head_dim = 512,
+        .window_size = 0,
+        .attn_scale = 1.0F,
+        .k_eq_v = true,
+        .kv_layout = attn::kDefaultGlobalKvLayout,
+        .sub_block_bytes = attn::kDefaultGlobalSubBlockBytes,
+        .ring_capacity_tokens = 0,
+        .max_chunk_tokens = 512,
+    };
+    const uint64_t oracle_swa_req_pages =
+        attn::estimate_model_kv_bytes(40, swa_cfg, 0, global_cfg, 32768, 4) / kVmmPageBytes;
+    const uint64_t oracle_global_req_pages =
+        attn::estimate_model_kv_bytes(0, swa_cfg, 8, global_cfg, 32768, 4) / kVmmPageBytes;
+    ASSERT_EQ(oracle_swa_req_pages, 1000ULL);
+    ASSERT_EQ(oracle_global_req_pages, 512ULL);
+
+    warp_model_config_t cfg{};
+    cfg.struct_size = sizeof(cfg);
+    cfg.max_batch = 4U;
+    cfg.max_context_tokens = 32768U;
+    cfg.max_chunk_tokens = 512U;
+    uint64_t swa_pages = 0ULL;
+    uint64_t global_pages = 0ULL;
+    const warp_feasibility_t f =
+        MemoryGovernorCore::evaluate_feasibility(gemma, b, &cfg, &swa_pages, &global_pages);
+    EXPECT_EQ(f.feasible, 1U);
+    EXPECT_EQ(swa_pages, 1125ULL);
+    EXPECT_EQ(global_pages, 576ULL);
+    EXPECT_EQ(f.vram_kv_budget_bytes, (1125ULL + 576ULL) * kVmmPageBytes);
+
+    // Verify exact GDN VRAM + pinned snapshot bytes on QWEN4EXP.
+    const ModelFootprintSpec q4 = make_qwen4exp_qsa_spec();
+    const gdn::GdnConfig gdn_cfg{
+        .n_k_heads = 16,
+        .n_v_heads = 32,
+        .head_k_dim = 128,
+        .head_v_dim = 128,
+        .conv_kernel = 4,
+        .eps = 1.0e-6F,
+        .gate = gdn::GdnGate::Silu,
+    };
+    warp_model_config_t q4_cfg{};
+    q4_cfg.struct_size = sizeof(q4_cfg);
+    q4_cfg.max_batch = 2U;
+    q4_cfg.max_context_tokens = 16384U;
+    const warp_feasibility_t q4_f = MemoryGovernorCore::evaluate_feasibility(q4, b, &q4_cfg);
+    EXPECT_EQ(q4_f.vram_gdn_bytes, gdn::gdn_vram_bytes(36, 2, 0, gdn_cfg));
+    const uint64_t expected_snap = gdn::gdn_snapshot_pinned_bytes(36, 2, gdn_cfg);
+    EXPECT_GE(q4_f.pinned_ram_bytes, expected_snap);
+
+    // Verify 8 MiB persistent VA_Scratch overflow rejection (B=64, ctx=262144 on 96 GB GPU!).
+    const BudgetSnapshot b96 = make_budget(94000ULL, 1376ULL, 128ULL, 64ULL);
+    warp_model_config_t overflow_cfg{};
+    overflow_cfg.struct_size = sizeof(overflow_cfg);
+    overflow_cfg.max_batch = 64U;
+    overflow_cfg.max_context_tokens = 262144U;
+    const uint64_t pers_bytes =
+        MemoryGovernorCore::estimate_persistent_scratch_bytes(gemma, 64U, 262144U, 512U, 64U);
+    EXPECT_GT(pers_bytes, kDefaultPersistentScratchBytes);
+    const warp_feasibility_t ov_f =
+        MemoryGovernorCore::evaluate_feasibility(gemma, b96, &overflow_cfg);
+    EXPECT_EQ(ov_f.feasible, 0U);
+    EXPECT_EQ(ov_f.infeasible_reason, static_cast<uint32_t>(WARP_INFEASIBLE_PERSISTENT_SCRATCH));
+    EXPECT_GT(ov_f.max_achievable_context_tokens, 0U);
+    EXPECT_LT(ov_f.max_achievable_context_tokens, 262144U);
+
+    // Native context overflow returns WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE.
+    warp_model_config_t ctx_ov{};
+    ctx_ov.struct_size = sizeof(ctx_ov);
+    ctx_ov.max_batch = 1U;
+    ctx_ov.max_context_tokens = gemma.native_context_tokens + 1U;
+    const warp_feasibility_t ctx_f = MemoryGovernorCore::evaluate_feasibility(gemma, b96, &ctx_ov);
+    EXPECT_EQ(ctx_f.feasible, 0U);
+    EXPECT_EQ(ctx_f.infeasible_reason,
+              static_cast<uint32_t>(WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE));
+}
+
+TEST(FeasibilityInspectTest, SafetensorsDirectoryReadoutFastPathAndNonReadout) {
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "warp_test_feas_st_readout";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    ASSERT_TRUE(std::filesystem::create_directories(tmp_dir, ec));
+
+    const nlohmann::json cfg_json = {
+        {"model_type", "qwen3_5"},
+        {"text_config",
+         {
+             {"vocab_size", 248320},
+             {"hidden_size", 2560},
+             {"num_hidden_layers", 32},
+             {"num_attention_heads", 16},
+             {"num_key_value_heads", 4},
+             {"head_dim", 256},
+             {"full_attention_interval", 4},
+             {"linear_num_key_heads", 16},
+             {"linear_num_value_heads", 32},
+             {"linear_key_head_dim", 128},
+             {"linear_value_head_dim", 128},
+             {"linear_conv_kernel_dim", 4},
+             {"max_position_embeddings", 262144},
+             {"partial_rotary_factor", 0.25},
+         }},
+    };
+    {
+        std::ofstream ofs(tmp_dir / "config.json");
+        ofs << cfg_json.dump(2);
+    }
+    {
+        std::ofstream ofs(tmp_dir / "decision_config.json");
+        ofs << R"({"codes":["A","B"],"token_ids":[32,33]})";
+    }
+    write_minimal_safetensors(tmp_dir / "model.safetensors",
+                              {
+                                  {"language_model.embed_tokens.weight", 8192ULL},
+                                  {"language_model.layers.0.weight", 65536ULL},
+                                  {"visual.patch_embed.weight", 131072ULL},
+                                  {"mtp.layers.0.weight", 65536ULL},
+                                  {"language_model.lm_head.weight", 32768ULL},
+                              });
+    write_minimal_safetensors(tmp_dir / "readout.safetensors", {{"weight", 4096ULL}});
+
+    const auto res = ModelFootprintSpec::from_path(tmp_dir);
+    ASSERT_TRUE(res.ok()) << res.error;
+    const ModelFootprintSpec& spec = *res.value;
+    EXPECT_EQ(spec.arch_id, static_cast<uint32_t>(WarpArchId::QWEN3_5));
+    EXPECT_TRUE(spec.stateless_readout);
+    EXPECT_FALSE(spec.has_kv_cache());
+    EXPECT_FALSE(spec.has_gdn_state());
+    EXPECT_EQ(spec.default_priority, WARP_MODEL_PRIORITY_P0_SYSTEM1);
+    EXPECT_EQ(spec.pinned_embed_bytes, align_up_u64(8192ULL, kPageAlign4K));
+    // Visual, MTP, and lm_head excluded; only layers.0 (65536) + readout (4096) aligned up to 2 MiB.
+    EXPECT_EQ(spec.vram_weights_bytes, kVmmPageBytes);
+    EXPECT_EQ(spec.global_layers, 8U);
+    EXPECT_EQ(spec.gdn_layers, 24U);
+    EXPECT_EQ(spec.global_rotary_pairs, 32U);
+
+    // Evaluate stateless readout -> 0 B persistent KV and 0 B persistent GDN, 4096 B graph_io_pinned,
+    // and 0 B FP8 device scales for BF16 Safetensors dir (dev_scales_scratch_ is not allocated).
+    EXPECT_FALSE(spec.uses_quantized_scales);
+    const uint64_t st_staging =
+        MemoryGovernorCore::estimate_pinned_staging_bytes(spec, 1U, 32768U, 512U);
+    EXPECT_EQ(st_staging, kPageAlign4K);
+    const uint64_t st_pers =
+        MemoryGovernorCore::estimate_persistent_scratch_bytes(spec, 1U, 32768U, 512U);
+    // 24L GDN FP32 params (24 * 2 * 256) + partial RoPE lo (256 * 32 * 8) + hi (128 * 32 * 8)
+    const uint64_t expected_bf16_pers =
+        (24ULL * 2ULL * 256ULL) + (256ULL * 32ULL * 8ULL) + (128ULL * 32ULL * 8ULL);
+    EXPECT_EQ(st_pers, expected_bf16_pers);
+
+    const BudgetSnapshot b = make_budget(14000ULL, 732ULL);
+    const warp_feasibility_t f = MemoryGovernorCore::evaluate_feasibility(spec, b);
+    EXPECT_EQ(f.feasible, 1U);
+    EXPECT_EQ(f.vram_kv_budget_bytes, 0ULL);
+    EXPECT_EQ(f.vram_gdn_bytes, 0ULL);
+    EXPECT_EQ(f.pinned_ram_bytes, spec.pinned_embed_bytes + kPageAlign4K);
+
+    // Quantized .warp metadata for the same geometry adds (24*3 + 8*4 + 1) * 256 = 26880 B
+    // FP8 device scales, and round-trips through warp_feasibility_model_spec_t unchanged in ABI.
+    const nlohmann::json warp_meta = {
+        {"arch", "qwen3_5"},
+        {"pipeline", "A_system1"},
+        {"readout_codes", nlohmann::json::array({"A", "B"})},
+        {"hf_config", cfg_json},
+        {"footprint", {{"dense", 65536}, {"embeddings", 8192}, {"readout", 4096}}},
+    };
+    const auto warp_res = ModelFootprintSpec::from_warp_meta_json(
+        static_cast<uint32_t>(WarpArchId::QWEN3_5), warp_meta.dump());
+    ASSERT_TRUE(warp_res.ok()) << warp_res.error;
+    EXPECT_TRUE(warp_res.value->stateless_readout);
+    EXPECT_TRUE(warp_res.value->uses_quantized_scales);
+    const uint64_t warp_pers =
+        MemoryGovernorCore::estimate_persistent_scratch_bytes(*warp_res.value, 1U, 32768U, 512U);
+    EXPECT_EQ(warp_pers, expected_bf16_pers + (105ULL * 256ULL));
+    EXPECT_EQ(MemoryGovernorCore::estimate_pinned_staging_bytes(*warp_res.value, 1U, 32768U, 512U),
+              kPageAlign4K);
+
+    // Verify C ABI round-trip preserves uses_quantized_scales for both BF16 dir and quantized .warp.
+    const ModelFootprintSpec st_rt = ModelFootprintSpec::from_c(spec.to_c());
+    EXPECT_TRUE(st_rt.stateless_readout);
+    EXPECT_FALSE(st_rt.uses_quantized_scales);
+    const ModelFootprintSpec warp_rt = ModelFootprintSpec::from_c(warp_res.value->to_c());
+    EXPECT_TRUE(warp_rt.stateless_readout);
+    EXPECT_TRUE(warp_rt.uses_quantized_scales);
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+// Independent clean-room binary-search oracle over single-context feasibility queries (Phase 13
+// Gate D reference validating the pruned production O(1) analytical solver).
+[[nodiscard]] uint32_t binary_search_reference_solver(const ModelFootprintSpec& spec,
+                                                      const BudgetSnapshot& budget,
+                                                      const warp_model_config_t& base_cfg,
+                                                      uint32_t resolved_codec) {
+    const uint32_t native_ctx =
+        (spec.native_context_tokens > 0U) ? spec.native_context_tokens : 32768U;
+    auto fits_at = [&](uint32_t ctx) -> bool {
+        warp_model_config_t trial = base_cfg;
+        trial.max_context_tokens = ctx;
+        trial.kv_codec = resolved_codec;
+        return MemoryGovernorCore::evaluate_feasibility(spec, budget, &trial).feasible != 0U;
+    };
+    if (native_ctx == 0U || !fits_at(1U)) {
+        return 0U;
+    }
+    if (fits_at(native_ctx)) {
+        return native_ctx;
+    }
+    uint32_t lo = 1U;
+    uint32_t hi = native_ctx;
+    while ((lo + 1U) < hi) {
+        const uint32_t mid = lo + ((hi - lo) / 2U);
+        if (fits_at(mid)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+TEST(FeasibilityGateDTest, AnalyticalMatchesBinarySearchBitForBitAcrossSweep) {
+    const std::vector<ModelFootprintSpec> specs = {
+        make_gemma4_spec(),
+        make_qwen4exp_qsa_spec(),
+        []() {
+            // SWA-only spec
+            ModelFootprintSpec s = make_gemma4_spec();
+            s.global_layers = 0U;
+            return s;
+        }(),
+        []() {
+            // Global-only spec
+            ModelFootprintSpec s = make_gemma4_spec();
+            s.swa_layers = 0U;
+            return s;
+        }(),
+        []() {
+            // Stateless readout spec
+            ModelFootprintSpec s = make_gemma4_spec();
+            s.stateless_readout = true;
+            return s;
+        }(),
+    };
+
+    const std::vector<uint64_t> vram_mibs = {7200ULL,  8200ULL,  9000ULL,  10000ULL,
+                                             12000ULL, 15000ULL, 24000ULL, 90000ULL};
+    const std::vector<uint32_t> batches = {1U, 2U, 4U, 8U, 32U};
+    const std::vector<bool> prefix_flags = {true, false};
+
+    int cases_checked = 0;
+    for (const ModelFootprintSpec& spec : specs) {
+        for (const uint64_t vmib : vram_mibs) {
+            const BudgetSnapshot b = make_budget(vmib, 732ULL, 64ULL, 32ULL);
+            for (const uint32_t batch : batches) {
+                for (const bool pc : prefix_flags) {
+                    warp_model_config_t cfg{};
+                    cfg.struct_size = sizeof(cfg);
+                    cfg.max_batch = batch;
+                    cfg.max_context_tokens = 32768U;
+                    cfg.flags = pc ? WARP_MODEL_FLAG_NONE : WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE;
+
+                    const warp_feasibility_t a =
+                        MemoryGovernorCore::evaluate_feasibility(spec, b, &cfg);
+                    const uint32_t oracle_max_ctx =
+                        binary_search_reference_solver(spec, b, cfg, a.recommended_kv_codec);
+
+                    ASSERT_EQ(a.max_achievable_context_tokens, oracle_max_ctx)
+                        << "arch=" << spec.arch_id << " vmib=" << vmib << " B=" << batch
+                        << " pc=" << pc;
+                    ++cases_checked;
+                }
+            }
+        }
+    }
+    EXPECT_GE(cases_checked, 200);
+}
+
+TEST(FeasibilityGateDTest, GoldenWarpFilesExactZeroDriftAndSubMillisecondBenchmark) {
+    const std::filesystem::path repo_root(WARP_SOURCE_DIR);
+    const std::filesystem::path p_gemma_tied = repo_root / ".warp_golden/gemma4:12b-it-qat.warp";
+    const std::filesystem::path p_gemma_mxfp8 =
+        repo_root / ".warp_golden/gemma4:12b-it-qat-mxfp8.warp";
+    const std::filesystem::path p_pplx = repo_root / ".warp_golden/pplx-decider:4b.warp";
+
+    const BudgetSnapshot b16 = make_budget(14856ULL, 732ULL, 64ULL, 32ULL);
+    warp_model_config_t cfg{};
+    cfg.struct_size = sizeof(cfg);
+    cfg.max_batch = 4U;
+    cfg.max_context_tokens = 32768U;
+
+    auto bench_file = [&](const std::filesystem::path& path, const char* label) {
+        if (!std::filesystem::is_regular_file(path)) {
+            return;
+        }
+        // Cold pass (open + read meta + solve).
+        const auto t_cold0 = std::chrono::steady_clock::now();
+        const auto spec_res = ModelFootprintSpec::from_path(path);
+        ASSERT_TRUE(spec_res.ok()) << spec_res.error;
+        const warp_feasibility_t fa_cold =
+            MemoryGovernorCore::evaluate_feasibility(*spec_res.value, b16, &cfg);
+        const auto t_cold1 = std::chrono::steady_clock::now();
+
+        const uint32_t oracle_max_ctx =
+            binary_search_reference_solver(*spec_res.value, b16, cfg, fa_cold.recommended_kv_codec);
+        EXPECT_EQ(fa_cold.max_achievable_context_tokens, oracle_max_ctx);
+
+        // Warm pass (1000 solver iterations).
+        constexpr int kWarmIters = 1000;
+        const auto t_warm0 = std::chrono::steady_clock::now();
+        uint64_t sink = 0ULL;
+        for (int i = 0; i < kWarmIters; ++i) {
+            sink += MemoryGovernorCore::evaluate_feasibility(*spec_res.value, b16, &cfg)
+                        .max_achievable_context_tokens;
+        }
+        const auto t_warm1 = std::chrono::steady_clock::now();
+        EXPECT_EQ(sink, static_cast<uint64_t>(oracle_max_ctx) * kWarmIters);
+
+        const double cold_us = std::chrono::duration<double, std::micro>(t_cold1 - t_cold0).count();
+        const double warm_us =
+            std::chrono::duration<double, std::micro>(t_warm1 - t_warm0).count() / kWarmIters;
+
+        std::cout << "[Gate D] " << label << ": cold=" << cold_us << " us, warm=" << warm_us
+                  << " us, max_ctx=" << fa_cold.max_achievable_context_tokens << "\n";
+
+        EXPECT_LT(warm_us, 1000.0);
+    };
+
+    if (std::filesystem::is_regular_file(p_gemma_mxfp8)) {
+        const auto s = ModelFootprintSpec::from_path(p_gemma_mxfp8);
+        ASSERT_TRUE(s.ok());
+        EXPECT_EQ(s.value->vram_weights_bytes, 7172259840ULL);
+        EXPECT_EQ(s.value->pinned_embed_bytes, 2013265920ULL);
+        EXPECT_EQ(s.value->vram_weights_tied_bf16_bytes, 8147435520ULL);
+        EXPECT_EQ(s.value->effective_vram_weights_bytes(WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD),
+                  8147435520ULL);
+        EXPECT_EQ(s.value->effective_pinned_embed_bytes(WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD),
+                  0ULL);
+        bench_file(p_gemma_mxfp8, "gemma4:12b-it-qat-mxfp8.warp");
+    }
+    if (std::filesystem::is_regular_file(p_gemma_tied)) {
+        const auto s = ModelFootprintSpec::from_path(p_gemma_tied);
+        ASSERT_TRUE(s.ok());
+        EXPECT_EQ(s.value->vram_weights_bytes, 8147435520ULL);
+        EXPECT_EQ(s.value->pinned_embed_bytes, 0ULL);
+        bench_file(p_gemma_tied, "gemma4:12b-it-qat.warp");
+    }
+    if (std::filesystem::is_regular_file(p_pplx)) {
+        const auto s = ModelFootprintSpec::from_path(p_pplx);
+        ASSERT_TRUE(s.ok());
+        EXPECT_EQ(s.value->vram_weights_bytes, 2585788416ULL);
+        EXPECT_EQ(s.value->pinned_embed_bytes, 1271398400ULL);
+        EXPECT_TRUE(s.value->stateless_readout);
+        EXPECT_TRUE(s.value->uses_quantized_scales);
+        EXPECT_EQ(s.value->default_priority, WARP_MODEL_PRIORITY_P0_SYSTEM1);
+        EXPECT_EQ(MemoryGovernorCore::estimate_pinned_staging_bytes(*s.value, 1U, 32768U, 512U),
+                  kPageAlign4K);
+        const warp_feasibility_t pf = MemoryGovernorCore::evaluate_feasibility(*s.value, b16);
+        EXPECT_EQ(pf.pinned_ram_bytes, s.value->pinned_embed_bytes + kPageAlign4K);
+        bench_file(p_pplx, "pplx-decider:4b.warp");
+    }
+}
+
+TEST(FeasibilityC99ShimTest, ValidationNullableConfigAndRoundTrip) {
+    warp_feasibility_model_spec_t bad_spec{};
+    bad_spec.struct_size = static_cast<uint32_t>(sizeof(bad_spec) - 1U);
+    EXPECT_EQ(warp_feasibility_inspect_path("/tmp/x.warp", &bad_spec), WARP_ERR_STRUCT_SIZE);
+
+    warp_feasibility_model_spec_t spec{};
+    spec.struct_size = static_cast<uint32_t>(sizeof(spec));
+    EXPECT_EQ(warp_feasibility_inspect_path(nullptr, &spec), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_feasibility_inspect_path("/nonexistent_warp_file_12345.warp", &spec),
+              WARP_ERR_NOT_FOUND);
+
+    warp_prober_result_t prober{};
+    prober.struct_size = static_cast<uint32_t>(sizeof(prober));
+    prober.sm_count = 36U;
+    prober.tier = static_cast<uint32_t>(WARP_TIER_16G);
+    prober.vram_total_bytes = mib(15852ULL);
+    prober.vram_free_bytes = mib(15200ULL);
+    prober.vram_usable_bytes = mib(14856ULL);
+    prober.va_scratch_bytes = kVaScratchBytes;
+    prober.cuda_graphs_pool_bytes = mib(476ULL);
+    prober.cublaslt_workspaces_bytes = mib(32ULL);
+    prober.base_runtime_overhead_bytes = mib(732ULL);
+    prober.vram_budget_for_arenas_bytes = mib(14856ULL - 732ULL);
+    prober.effective_host_avail_bytes = gib(48ULL);
+    prober.max_pinned_ram_budget_bytes = gib(24ULL);
+
+    warp_feasibility_budget_t budget{};
+    budget.struct_size = static_cast<uint32_t>(sizeof(budget));
+    ASSERT_EQ(warp_feasibility_budget_from_prober(&prober, &budget), WARP_OK);
+    EXPECT_EQ(budget.base_runtime_overhead_bytes, mib(732ULL));
+
+    spec = make_gemma4_spec().to_c();
+    warp_feasibility_t out{};
+
+    // req_cfg == nullptr allowed.
+    ASSERT_EQ(warp_feasibility_evaluate(&spec, &budget, nullptr, &out), WARP_OK);
+    EXPECT_EQ(out.feasible, 1U);
+
+    // req_cfg with model_id == nullptr and model_path == nullptr allowed.
+    warp_model_config_t cfg{};
+    cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+    cfg.model_id = nullptr;
+    cfg.model_path = nullptr;
+    cfg.max_batch = 2U;
+    cfg.max_context_tokens = 16384U;
+    ASSERT_EQ(warp_feasibility_evaluate(&spec, &budget, &cfg, &out), WARP_OK);
+    EXPECT_EQ(out.feasible, 1U);
+    EXPECT_GT(out.vram_kv_budget_bytes, 0ULL);
+
+    // Invalid enum returns WARP_ERR_INVALID_ARG.
+    cfg.kv_codec = 99U;
+    EXPECT_EQ(warp_feasibility_evaluate(&spec, &budget, &cfg, &out), WARP_ERR_INVALID_ARG);
+}
+
+TEST(FeasibilityRamParkedTest, ContextValidationMemlockSoftDegradationAndRetainedResources) {
+    const ModelFootprintSpec gemma = make_gemma4_spec();
+    BudgetSnapshot b = make_budget(15000ULL, 732ULL, 48ULL, 24ULL);
+
+    warp_model_config_t cfg{};
+    cfg.struct_size = sizeof(cfg);
+    cfg.max_batch = 2U;
+    cfg.max_context_tokens = 32768U;
+    cfg.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
+
+    // 1. req_ctx > native_ctx MUST be rejected with WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE even
+    //    when target_residency == RAM_PARKED.
+    warp_model_config_t bad_ctx = cfg;
+    bad_ctx.max_context_tokens = gemma.native_context_tokens + 1U;
+    const warp_feasibility_t bad_f = MemoryGovernorCore::evaluate_feasibility(gemma, b, &bad_ctx);
+    EXPECT_EQ(bad_f.feasible, 0U);
+    EXPECT_EQ(bad_f.infeasible_reason,
+              static_cast<uint32_t>(WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE));
+
+    // 2. Sufficient RLIMIT_MEMLOCK locks full weights_vram with 0 extra unlocked host RAM, and
+    //    pinned_ram_bytes includes retained pinned_staging_bytes.
+    const uint64_t expected_staging =
+        MemoryGovernorCore::estimate_pinned_staging_bytes(gemma, 2U, 32768U, 512U);
+    EXPECT_GT(expected_staging, 0ULL);
+    b.rlimit_memlock_remaining_bytes = gemma.vram_weights_bytes;
+    const warp_feasibility_t mlock_f = MemoryGovernorCore::evaluate_feasibility(gemma, b, &cfg);
+    EXPECT_EQ(mlock_f.feasible, 1U);
+    EXPECT_EQ(mlock_f.vram_weights_bytes, 0ULL);
+    EXPECT_EQ(mlock_f.host_mlocked_bytes, gemma.vram_weights_bytes);
+    EXPECT_EQ(mlock_f.host_ram_bytes, gemma.host_ram_bytes);
+    EXPECT_EQ(mlock_f.pinned_ram_bytes, gemma.pinned_embed_bytes + expected_staging);
+    EXPECT_EQ(mlock_f.vram_mmu_overhead_bytes,
+              pinned_mmu_vram_overhead_bytes(gemma.pinned_embed_bytes + expected_staging));
+
+    // 3. RLIMIT_MEMLOCK below weights_vram matches HostPinnedBudgetTracker::reserve_mlocked
+    //    all-or-nothing soft degradation: 0 B mlocked, full weights_vram in host_ram_bytes.
+    b.rlimit_memlock_remaining_bytes = gemma.vram_weights_bytes - kPageAlign4K;
+    const warp_feasibility_t degraded_f = MemoryGovernorCore::evaluate_feasibility(gemma, b, &cfg);
+    EXPECT_EQ(degraded_f.feasible, 1U);
+    EXPECT_EQ(degraded_f.host_mlocked_bytes, 0ULL);
+    EXPECT_EQ(degraded_f.host_ram_bytes, gemma.host_ram_bytes + gemma.vram_weights_bytes);
+    EXPECT_EQ(degraded_f.ram_deficit_bytes, 0ULL);
+
+    // 4. Retained persistent scratch overflow is caught even for RAM_PARKED.
+    BudgetSnapshot tight_scratch = b;
+    const uint64_t expected_pers =
+        MemoryGovernorCore::estimate_persistent_scratch_bytes(gemma, 2U, 32768U, 512U);
+    tight_scratch.persistent_scratch_used_bytes =
+        tight_scratch.persistent_scratch_capacity_bytes - (expected_pers / 2ULL);
+    const warp_feasibility_t pers_f =
+        MemoryGovernorCore::evaluate_feasibility(gemma, tight_scratch, &cfg);
+    EXPECT_EQ(pers_f.feasible, 0U);
+    EXPECT_EQ(pers_f.infeasible_reason, static_cast<uint32_t>(WARP_INFEASIBLE_PERSISTENT_SCRATCH));
+}
+
+TEST(FeasibilityCodecAndSpeculativeTest, CodecAwarePersistentScratchAndPinnedStagingEstimators) {
+    const ModelFootprintSpec q4 = make_qwen4exp_qsa_spec();
+    const uint64_t int8_pers = MemoryGovernorCore::estimate_persistent_scratch_bytes(
+        q4, 4U, 262144U, 512U, 64U, WARP_KV_CODEC_INT8);
+    const uint64_t fp4_pers = MemoryGovernorCore::estimate_persistent_scratch_bytes(
+        q4, 4U, 262144U, 512U, 64U, WARP_KV_CODEC_NVFP4_FWHT256);
+    const uint64_t int8_stage = MemoryGovernorCore::estimate_pinned_staging_bytes(
+        q4, 4U, 262144U, 512U, WARP_KV_CODEC_INT8);
+    const uint64_t fp4_stage = MemoryGovernorCore::estimate_pinned_staging_bytes(
+        q4, 4U, 262144U, 512U, WARP_KV_CODEC_NVFP4_FWHT256);
+
+    EXPECT_LT(fp4_pers, int8_pers);
+    EXPECT_LT(fp4_stage, int8_stage);
+
+    const BudgetSnapshot b96 = make_budget(94000ULL, 1376ULL, 128ULL, 64ULL);
+    warp_model_config_t cfg{};
+    cfg.struct_size = sizeof(cfg);
+    cfg.max_batch = 4U;
+    cfg.max_context_tokens = 262144U;
+    cfg.flags = WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE;
+    cfg.kv_codec = WARP_KV_CODEC_NVFP4_FWHT256;
+    const warp_feasibility_t fp4_f = MemoryGovernorCore::evaluate_feasibility(q4, b96, &cfg);
+    EXPECT_EQ(fp4_f.feasible, 1U);
+    EXPECT_EQ(fp4_f.pinned_ram_bytes, fp4_stage);
+}
+
+} // namespace
+} // namespace warp::core

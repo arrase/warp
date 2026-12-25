@@ -99,8 +99,30 @@ class PrefixCache {
     bool evict_one_swa();
     bool evict_one_global();
 
+    // Enables or disables caching; disabling evicts all unpinned entries and reclaims empty pages.
+    void set_enabled(bool enabled);
+
+    // Updates cache geometry/enabled flag while no sequences are pinned.
+    [[nodiscard]] warp_status_t reconfigure(const PrefixCacheConfig& new_config);
+
+    // Evicts minimal unpinned LRU entries until mapped pages fit <= target caps, returning
+    // total reclaimed physical 2 MiB pages.
+    [[nodiscard]] size_t evict_until_pages_at_most(size_t max_swa_pages, size_t max_global_pages);
+
+    // Reclaims up to target_pages_to_reclaim physical pages from empty/unpinned entries (SWA
+    // before Global), never touching pinned blocks.
+    [[nodiscard]] size_t evict_unpinned_pages(size_t target_pages_to_reclaim);
+
     // Evicts all unpinned LRU entries and calls reclaim_empty_pages() on both arenas.
     void clear();
+
+    [[nodiscard]] size_t reclaimable_unpinned_pages() const noexcept;
+    [[nodiscard]] size_t reclaimable_unpinned_swa_blocks() const noexcept;
+    [[nodiscard]] size_t reclaimable_unpinned_global_blocks() const noexcept;
+    [[nodiscard]] size_t reclaimable_unpinned_blocks() const noexcept;
+    [[nodiscard]] size_t pinned_swa_blocks() const noexcept;
+    [[nodiscard]] size_t pinned_global_blocks() const noexcept;
+    [[nodiscard]] size_t pinned_blocks() const noexcept;
 
     [[nodiscard]] const PrefixCacheConfig& config() const noexcept { return config_; }
     [[nodiscard]] int align_tokens() const noexcept { return align_tokens_; }

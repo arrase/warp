@@ -1505,9 +1505,11 @@ TEST(L2BenchCoreTest, ParsesAndCanonicalizesCaseFilterCsv) {
     const std::vector<std::string> expected{"pp4096", "pp4096_cached", "tg512_b1"};
     EXPECT_EQ(*subset.value, expected);
 
-    const auto llg_subset = parse_l2_case_filter("tg128_b1_llg_tools,tg128_b1_llg_json");
+    const auto llg_subset =
+        parse_l2_case_filter("hot_reconfig,tg128_b1_llg_tools,tg128_b1_llg_json");
     ASSERT_TRUE(llg_subset.ok()) << llg_subset.error;
-    const std::vector<std::string> expected_llg{"tg128_b1_llg_json", "tg128_b1_llg_tools"};
+    const std::vector<std::string> expected_llg{"tg128_b1_llg_json", "tg128_b1_llg_tools",
+                                                "hot_reconfig"};
     EXPECT_EQ(*llg_subset.value, expected_llg);
 
     EXPECT_FALSE(parse_l2_case_filter("pp512,").ok());

@@ -929,5 +929,170 @@ TEST(SchedulerCoreTest, MultipleDeferredUnstartedSlotsPreserveFifoAndExactPrefix
     driver.expect_zero_leaks();
 }
 
+TEST(SchedulerCoreTest, ReconfigureResizesSlotsTogglesCacheAndRejectsWhenBusy) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x2BU)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 16U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.enabled = true;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig cfg{};
+        cfg.max_batch = 2;
+        cfg.max_context_tokens = 2048;
+        cfg.max_chunk_tokens = 256;
+        cfg.enable_prefix_cache = true;
+        cfg.enable_cuda_graphs = true;
+
+        CudaGraphsPoolBudget graphs_budget(4ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(cfg, cache, graphs_budget);
+        EXPECT_EQ(sched.available_slots(), 2U);
+
+        // Red control 1: invalid dimensions rejected.
+        SchedulerConfig bad = cfg;
+        bad.max_batch = 0;
+        EXPECT_EQ(sched.reconfigure(bad), WARP_ERR_INVALID_ARG);
+
+        // Submit 1 request -> active_slot_count() == 1 -> reconfigure MUST reject with BUSY.
+        ASSERT_EQ(sched.submit(make_request(1ULL, 128, 1, 100)), WARP_OK);
+        EXPECT_EQ(sched.available_slots(), 1U);
+        SchedulerConfig grow = cfg;
+        grow.max_batch = 4;
+        grow.max_context_tokens = 4096;
+        EXPECT_EQ(sched.reconfigure(grow), WARP_ERR_BUSY);
+        EXPECT_EQ(sched.config().max_batch, 2);
+
+        // Complete request 1 so prefix cache holds unpinned entries and scheduler is idle.
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 42, true), WARP_OK);
+        EXPECT_EQ(sched.available_slots(), 2U);
+        ASSERT_GT(cache.reclaimable_unpinned_blocks(), 0U);
+
+        // Grow max_batch 2 -> 4 and disable prefix_cache (must drain unpinned LRU & reclaim pages).
+        grow.enable_prefix_cache = false;
+        ASSERT_EQ(sched.reconfigure(grow), WARP_OK);
+        EXPECT_EQ(sched.config().max_batch, 4);
+        EXPECT_EQ(sched.config().max_context_tokens, 4096);
+        EXPECT_EQ(sched.available_slots(), 4U);
+        EXPECT_FALSE(cache.config().enabled);
+        EXPECT_EQ(swa.mapped_pages(), 0U);
+        EXPECT_EQ(glob.mapped_pages(), 0U);
+
+        // Verify all 4 slots can be occupied concurrently, then cancel and shrink 4 -> 1.
+        for (uint64_t id = 10ULL; id < 14ULL; ++id) {
+            ASSERT_EQ(sched.submit(make_request(id, 32, 2, static_cast<int32_t>(id * 100ULL))),
+                      WARP_OK);
+        }
+        EXPECT_EQ(sched.available_slots(), 0U);
+        for (uint64_t id = 10ULL; id < 14ULL; ++id) {
+            ASSERT_EQ(sched.cancel(id), WARP_OK);
+        }
+        SchedulerConfig shrink = grow;
+        shrink.max_batch = 1;
+        ASSERT_EQ(sched.reconfigure(shrink), WARP_OK);
+        EXPECT_EQ(sched.available_slots(), 1U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, CanAdmitRequestNeverCountsPinnedPrefixCacheAndClearsGraphsBudget) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x2CU)), WARP_OK);
+    {
+        // Tight SWA arena: 1 page = 32 blocks (256 tokens). Global: 1 page = 32 blocks.
+        auto res = create_reservoir_or_fail(driver, 4ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 1U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 1U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.enabled = true;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig cfg{};
+        cfg.max_batch = 2;
+        cfg.max_context_tokens = 512;
+        cfg.max_chunk_tokens = 256;
+        cfg.enable_prefix_cache = true;
+        cfg.enable_cuda_graphs = true;
+
+        CudaGraphsPoolBudget graphs_budget(4ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(cfg, cache, graphs_budget);
+
+        // Warm cache with 192-token prompt (24 SWA blocks, 3 Global blocks -> unpinned after done).
+        ASSERT_EQ(sched.submit(make_request(1ULL, 192, 1, 1000)), WARP_OK);
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 10, true), WARP_OK);
+
+        // Unpinned cached blocks ARE counted as reclaimable -> full 32 SWA blocks available!
+        const auto [avail_swa_unpinned, avail_glob_unpinned] = sched.available_kv_blocks();
+        EXPECT_EQ(avail_swa_unpinned, 32U);
+        EXPECT_EQ(avail_glob_unpinned, 32U);
+        EXPECT_TRUE(sched.can_admit_request(200U, 56U)); // 256 tokens = 32 SWA blocks -> fits!
+        EXPECT_FALSE(sched.can_admit_request(0U, 10U));  // empty prompt invalid
+        EXPECT_FALSE(sched.can_admit_request(600U, 1U)); // > max_context_tokens
+
+        // Red control: Request 2 hits and PINS the 128-token prefix (16 SWA blocks pinned!),
+        // leaving only 16 free/reclaimable SWA blocks (128 tokens). A newcomer needing 160 tokens
+        // (20 SWA blocks) MUST be rejected by can_admit_request even though 16 free + 16 pinned
+        // == 32 >= 20!
+        ASSERT_EQ(sched.submit(make_request(2ULL, 192, 4, 1000)), WARP_OK);
+        EXPECT_EQ(sched.available_slots(), 1U);
+        const auto [avail_swa_pinned, avail_glob_pinned] = sched.available_kv_blocks();
+        EXPECT_EQ(avail_swa_pinned, 16U);
+        EXPECT_LT(avail_glob_pinned, 32U);
+        EXPECT_FALSE(sched.can_admit_request(160U, 0U)); // 20 SWA blocks > 16 avail
+        EXPECT_TRUE(sched.can_admit_request(120U, 8U));  // 16 SWA blocks <= 16 avail
+
+        // Saturate both slots -> available_slots() == 0 -> even 1-token request rejected!
+        ASSERT_EQ(sched.submit(make_request(3ULL, 8, 1, 9000)), WARP_OK);
+        EXPECT_EQ(sched.available_slots(), 0U);
+        EXPECT_FALSE(sched.can_admit_request(1U, 1U));
+
+        ASSERT_EQ(sched.cancel(3ULL), WARP_OK);
+        ASSERT_EQ(sched.cancel(2ULL), WARP_OK);
+        EXPECT_EQ(sched.available_slots(), 2U);
+        EXPECT_TRUE(sched.can_admit_request(200U, 56U));
+
+        // Verify clear_captured_graphs() reconciles graphs_reserved_bytes and CudaGraphsPoolBudget.
+        EXPECT_TRUE(sched.should_capture_graph(1));
+        EXPECT_TRUE(sched.should_capture_graph(2));
+        EXPECT_TRUE(sched.should_capture_graph(4));
+        EXPECT_EQ(sched.graphs_reserved_bytes(), 3ULL * kEstimatedBytesPerGraph);
+        EXPECT_EQ(graphs_budget.available_bytes(), kEstimatedBytesPerGraph);
+
+        sched.clear_captured_graphs();
+        EXPECT_EQ(sched.graphs_reserved_bytes(), 0ULL);
+        EXPECT_FALSE(sched.is_graph_captured(1));
+        EXPECT_FALSE(sched.is_graph_captured(2));
+        EXPECT_FALSE(sched.is_graph_captured(4));
+        EXPECT_EQ(graphs_budget.available_bytes(), 4ULL * kEstimatedBytesPerGraph);
+
+        sched.clear_cache();
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
 } // namespace
 } // namespace warp::scheduler

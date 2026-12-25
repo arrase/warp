@@ -21,11 +21,29 @@
 namespace warp::models::gemma4_12b {
 namespace {
 
-inline constexpr uint64_t kKvArenaVaCapacityBytes = 4ULL * kGiB;
-inline constexpr size_t kKvArenaMaxPages =
-    static_cast<size_t>(kKvArenaVaCapacityBytes / kVmmPageBytes);
+inline constexpr uint64_t kMinKvArenaVaCapacityBytes = 4ULL * kGiB;
 inline constexpr uint64_t kScratchAlign = 256ULL;
 inline constexpr size_t kKvMinHeadroomPages = 2U;
+
+struct StreamSyncGuard {
+    cudaStream_t stream = nullptr;
+    bool active = false;
+
+    explicit StreamSyncGuard(cudaStream_t s, bool armed = true) noexcept
+        : stream(s), active(armed) {}
+    ~StreamSyncGuard() noexcept {
+        if (active) {
+            (void)cudaStreamSynchronize(stream);
+        }
+    }
+
+    StreamSyncGuard(const StreamSyncGuard&) = delete;
+    StreamSyncGuard& operator=(const StreamSyncGuard&) = delete;
+    StreamSyncGuard(StreamSyncGuard&&) = delete;
+    StreamSyncGuard& operator=(StreamSyncGuard&&) = delete;
+
+    void dismiss() noexcept { active = false; }
+};
 
 struct PersistentRopeTable {
     kernels::RopeTab tab{};
@@ -35,7 +53,8 @@ struct PersistentRopeTable {
 
 [[nodiscard]] size_t compute_bounded_kv_max_pages(uint64_t required_bytes, int max_chunk_tokens,
                                                   int block_tokens, int num_layers,
-                                                  bool enable_prefix_cache) noexcept {
+                                                  bool enable_prefix_cache,
+                                                  size_t arena_max_pages) noexcept {
     const size_t req_pages = std::max<size_t>(
         1U, static_cast<size_t>(round_up_u64(required_bytes, kVmmPageBytes) / kVmmPageBytes));
     const uint64_t cow_bytes =
@@ -46,7 +65,7 @@ struct PersistentRopeTable {
     const size_t headroom = enable_prefix_cache
                                 ? std::max({kKvMinHeadroomPages, req_pages / 8U, cow_pages})
                                 : kKvMinHeadroomPages;
-    return std::min(kKvArenaMaxPages, req_pages + headroom);
+    return std::min(arena_max_pages, req_pages + headroom);
 }
 
 [[nodiscard]] Result<const void*>
@@ -127,19 +146,23 @@ build_and_upload_rope_table(ScratchArena& scratch, int head_dim, int rotary_pair
         return Result<PersistentRopeTable>::failure("failed to build RoPE table on host");
     }
 
-    auto lo_alloc =
-        ScopedPersistentScratch::allocate(scratch, lo_count * sizeof(float), kScratchAlign);
+    const size_t lo_alloc_bytes =
+        static_cast<size_t>(round_up_u64(lo_count * sizeof(float), kScratchAlign));
+    const size_t hi_alloc_bytes =
+        static_cast<size_t>(round_up_u64(hi_count * sizeof(float), kScratchAlign));
+    auto lo_alloc = ScopedPersistentScratch::allocate(scratch, lo_alloc_bytes, kScratchAlign);
     if (!lo_alloc.ok()) {
         return Result<PersistentRopeTable>::failure(std::format(
             "VA_Scratch persistent slice exhausted allocating RoPE lo table: {}", lo_alloc.error));
     }
-    auto hi_alloc =
-        ScopedPersistentScratch::allocate(scratch, hi_count * sizeof(float), kScratchAlign);
+    auto hi_alloc = ScopedPersistentScratch::allocate(scratch, hi_alloc_bytes, kScratchAlign);
     if (!hi_alloc.ok()) {
         return Result<PersistentRopeTable>::failure(std::format(
             "VA_Scratch persistent slice exhausted allocating RoPE hi table: {}", hi_alloc.error));
     }
 
+    // Declared after h_lo/h_hi/lo_alloc/hi_alloc so destructor syncs stream before freeing memory.
+    StreamSyncGuard dma_sync(stream, /*armed=*/true);
     auto* d_lo = reinterpret_cast<float*>(lo_alloc.value->va());
     auto* d_hi = reinterpret_cast<float*>(hi_alloc.value->va());
     if (cudaMemcpyAsync(d_lo, h_lo.data(), lo_count * sizeof(float), cudaMemcpyHostToDevice,
@@ -150,6 +173,7 @@ build_and_upload_rope_table(ScratchArena& scratch, int head_dim, int rotary_pair
         return Result<PersistentRopeTable>::failure(
             "failed to upload RoPE tables to VA_Scratch persistent slice");
     }
+    dma_sync.dismiss();
 
     return Result<PersistentRopeTable>::success(PersistentRopeTable{
         .tab =
@@ -163,6 +187,40 @@ build_and_upload_rope_table(ScratchArena& scratch, int head_dim, int rotary_pair
         .lo = std::move(*lo_alloc.value),
         .hi = std::move(*hi_alloc.value),
     });
+}
+
+[[nodiscard]] warp_status_t build_and_upload_rope_hi(ScratchArena& scratch, int head_dim,
+                                                     int rotary_pairs, double theta,
+                                                     int64_t max_positions, cudaStream_t stream,
+                                                     ScopedPersistentScratch& out_hi) {
+    const size_t lo_count = kernels::rope_lo_floats(rotary_pairs);
+    const size_t hi_count = kernels::rope_hi_floats(rotary_pairs, max_positions);
+    std::vector<float> h_lo(lo_count);
+    std::vector<float> h_hi(hi_count);
+    if (const warp_status_t st =
+            kernels::build_rope_table(head_dim, rotary_pairs, theta, max_positions, h_lo, h_hi);
+        st != WARP_OK) {
+        return st;
+    }
+
+    const size_t hi_alloc_bytes =
+        static_cast<size_t>(round_up_u64(hi_count * sizeof(float), kScratchAlign));
+    auto hi_alloc = ScopedPersistentScratch::allocate(scratch, hi_alloc_bytes, kScratchAlign);
+    if (!hi_alloc.ok()) {
+        return WARP_REFUSED_CAPACITY;
+    }
+
+    // Declared after h_hi and hi_alloc so destructor syncs stream before freeing host/device mem.
+    StreamSyncGuard dma_sync(stream, /*armed=*/true);
+    auto* d_hi = reinterpret_cast<float*>(hi_alloc.value->va());
+    if (cudaMemcpyAsync(d_hi, h_hi.data(), hi_count * sizeof(float), cudaMemcpyHostToDevice,
+                        stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        return WARP_ERR_CUDA;
+    }
+    dma_sync.dismiss();
+    out_hi = std::move(*hi_alloc.value);
+    return WARP_OK;
 }
 
 } // namespace
@@ -366,9 +424,13 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         emb_base = reinterpret_cast<const std::byte*>(out->embed_vram_arena_.base_va());
     }
 
-    // Create demand-paged SWA & Global KV arenas bounded to configured (max_batch,
-    // max_context_tokens) plus prefix-cache CoW burst headroom so co-resident models are not
-    // starved while avoiding WARP_REFUSED_CAPACITY on SWA ring wrap-around CoW.
+    // Create demand-paged SWA & Global KV arenas with VA sized to usable VRAM (0 B physical at
+    // rest via Zero-Page) and max_pages bounded to configured (max_batch, max_context_tokens)
+    // plus prefix-cache CoW burst headroom.
+    const uint64_t kv_arena_va_bytes =
+        std::max(kMinKvArenaVaCapacityBytes,
+                 round_up_u64(rt.prober_result().vram_usable_bytes, kVmmPageBytes));
+    const size_t kv_arena_max_pages = static_cast<size_t>(kv_arena_va_bytes / kVmmPageBytes);
     const uint64_t swa_req_bytes = attn::estimate_model_kv_bytes(
         out->config_.num_swa_layers, out->swa_attn_cfg_, 0, out->global_attn_cfg_,
         options.scheduler.max_context_tokens, options.scheduler.max_batch);
@@ -377,13 +439,13 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         options.scheduler.max_context_tokens, options.scheduler.max_batch);
     const size_t swa_max_pages = compute_bounded_kv_max_pages(
         swa_req_bytes, options.scheduler.max_chunk_tokens, swa_geom.block_tokens,
-        out->config_.num_swa_layers, options.scheduler.enable_prefix_cache);
+        out->config_.num_swa_layers, options.scheduler.enable_prefix_cache, kv_arena_max_pages);
     const size_t global_max_pages = compute_bounded_kv_max_pages(
         global_req_bytes, options.scheduler.max_chunk_tokens, global_geom.block_tokens,
-        out->config_.num_global_layers, options.scheduler.enable_prefix_cache);
+        out->config_.num_global_layers, options.scheduler.enable_prefix_cache, kv_arena_max_pages);
 
     auto swa_kv_res = KvArena::create(rt.reservoir(), rt.quiescer(),
-                                      KvArenaConfig{.va_capacity_bytes = kKvArenaVaCapacityBytes,
+                                      KvArenaConfig{.va_capacity_bytes = kv_arena_va_bytes,
                                                     .sub_block_bytes = kKvSubBlock64KiB,
                                                     .max_pages = swa_max_pages});
     if (!swa_kv_res.ok()) {
@@ -393,7 +455,7 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
     out->swa_kv_arena_ = std::move(*swa_kv_res.value);
 
     auto global_kv_res = KvArena::create(rt.reservoir(), rt.quiescer(),
-                                         KvArenaConfig{.va_capacity_bytes = kKvArenaVaCapacityBytes,
+                                         KvArenaConfig{.va_capacity_bytes = kv_arena_va_bytes,
                                                        .sub_block_bytes = kKvSubBlock64KiB,
                                                        .max_pages = global_max_pages});
     if (!global_kv_res.ok()) {
@@ -602,6 +664,7 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         out->config_.num_swa_layers, out->swa_attn_cfg_, 0, out->global_attn_cfg_,
         options.scheduler.max_context_tokens, 1);
 
+    out->max_context_tokens_ = options.scheduler.max_context_tokens;
     out->model_info_ = scheduler::EngineModelInfo{
         .model_id = out->config_.model_id,
         .vocab_size = out->config_.dims.vocab_size,
@@ -617,6 +680,187 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
     };
 
     return Result<std::unique_ptr<Gemma4_12bWeights>>::success(std::move(out));
+}
+
+std::vector<VirtualArena*> Gemma4_12bWeights::weight_arenas() {
+    std::vector<VirtualArena*> out;
+    if (dense_arena_.valid()) {
+        out.push_back(&dense_arena_);
+    }
+    if (embed_vram_arena_.valid()) {
+        out.push_back(&embed_vram_arena_);
+    }
+    return out;
+}
+
+uint64_t Gemma4_12bWeights::persistent_scratch_bytes() const noexcept {
+    return static_cast<uint64_t>(swa_rope_lo_scratch_.size_bytes()) +
+           static_cast<uint64_t>(swa_rope_hi_scratch_.size_bytes()) +
+           static_cast<uint64_t>(global_rope_lo_scratch_.size_bytes()) +
+           static_cast<uint64_t>(global_rope_hi_scratch_.size_bytes());
+}
+
+warp_status_t Gemma4_12bWeights::reconfigure(int new_max_context_tokens, size_t new_swa_max_pages,
+                                             size_t new_global_max_pages,
+                                             int new_max_chunk_tokens) {
+    if (runtime_ == nullptr) {
+        return WARP_ERR_INTERNAL;
+    }
+    if (new_max_context_tokens <= 0 ||
+        new_max_context_tokens > config_.dims.max_position_embeddings || new_max_chunk_tokens < 0) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    const size_t old_swa_max = swa_kv_arena_.max_pages();
+    const size_t old_global_max = global_kv_arena_.max_pages();
+
+    if (const warp_status_t st = swa_kv_arena_.shrink_to_max_pages(new_swa_max_pages);
+        st != WARP_OK) {
+        return st;
+    }
+    if (const warp_status_t st = global_kv_arena_.shrink_to_max_pages(new_global_max_pages);
+        st != WARP_OK) {
+        swa_kv_arena_.set_max_pages(old_swa_max);
+        return st;
+    }
+
+    const bool ctx_changed = (new_max_context_tokens != max_context_tokens_);
+    const bool rope_hi_missing =
+        (!swa_rope_hi_scratch_.valid() || swa_rope_tab_.hi == nullptr ||
+         !global_rope_hi_scratch_.valid() || global_rope_tab_.hi == nullptr);
+
+    if (ctx_changed || rope_hi_missing) {
+        const int swa_rot_pairs = swa_rope_tab_.rotary_pairs;
+        const int global_rot_pairs = global_rope_tab_.rotary_pairs;
+        const size_t new_swa_hi_count =
+            kernels::rope_hi_floats(swa_rot_pairs, new_max_context_tokens);
+        const size_t new_global_hi_count =
+            kernels::rope_hi_floats(global_rot_pairs, new_max_context_tokens);
+        const size_t old_swa_hi_count = kernels::rope_hi_floats(swa_rot_pairs, max_context_tokens_);
+        const size_t old_global_hi_count =
+            kernels::rope_hi_floats(global_rot_pairs, max_context_tokens_);
+
+        const bool hi_size_unchanged = !rope_hi_missing && (new_swa_hi_count == old_swa_hi_count) &&
+                                       (new_global_hi_count == old_global_hi_count);
+
+        if (!hi_size_unchanged) {
+            // Only rope_hi depends on max_context_tokens; keep *_rope_lo_scratch_ untouched.
+            const uint64_t need_hi_bytes =
+                round_up_u64(new_swa_hi_count * sizeof(float), kScratchAlign) +
+                round_up_u64(new_global_hi_count * sizeof(float), kScratchAlign);
+
+            ScratchArena& scratch = runtime_->scratch_arena();
+            const uint64_t current_hi_bytes =
+                static_cast<uint64_t>(swa_rope_hi_scratch_.size_bytes()) +
+                static_cast<uint64_t>(global_rope_hi_scratch_.size_bytes());
+            if (need_hi_bytes > scratch.persistent_free_bytes() + current_hi_bytes) {
+                swa_kv_arena_.set_max_pages(old_swa_max);
+                global_kv_arena_.set_max_pages(old_global_max);
+                return WARP_REFUSED_CAPACITY;
+            }
+
+            const cudaStream_t stream = runtime_->compute_stream();
+            auto try_upload_both_hi = [&](int64_t ctx_tokens, ScopedPersistentScratch& out_swa_hi,
+                                          ScopedPersistentScratch& out_global_hi) -> warp_status_t {
+                if (const warp_status_t st = build_and_upload_rope_hi(
+                        scratch, config_.head_dim, swa_rot_pairs, config_.rope.sliding_theta,
+                        ctx_tokens, stream, out_swa_hi);
+                    st != WARP_OK) {
+                    return st;
+                }
+                if (const warp_status_t st = build_and_upload_rope_hi(
+                        scratch, config_.global_head_dim, global_rot_pairs, config_.rope.full_theta,
+                        ctx_tokens, stream, out_global_hi);
+                    st != WARP_OK) {
+                    out_swa_hi.reset();
+                    return st;
+                }
+                return WARP_OK;
+            };
+
+            ScopedPersistentScratch new_swa_hi;
+            ScopedPersistentScratch new_global_hi;
+            warp_status_t up_st = WARP_REFUSED_CAPACITY;
+            bool released_old = false;
+
+            if (need_hi_bytes <= scratch.persistent_free_bytes()) {
+                up_st = try_upload_both_hi(new_max_context_tokens, new_swa_hi, new_global_hi);
+            }
+            if (up_st == WARP_REFUSED_CAPACITY) {
+                if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                    swa_kv_arena_.set_max_pages(old_swa_max);
+                    global_kv_arena_.set_max_pages(old_global_max);
+                    return WARP_ERR_CUDA;
+                }
+                swa_rope_hi_scratch_.reset();
+                global_rope_hi_scratch_.reset();
+                swa_rope_tab_.hi = nullptr;
+                global_rope_tab_.hi = nullptr;
+                released_old = true;
+                up_st = try_upload_both_hi(new_max_context_tokens, new_swa_hi, new_global_hi);
+            }
+
+            if (up_st != WARP_OK) {
+                new_swa_hi.reset();
+                new_global_hi.reset();
+                if (released_old) {
+                    ScopedPersistentScratch old_swa_hi;
+                    ScopedPersistentScratch old_global_hi;
+                    if (try_upload_both_hi(max_context_tokens_, old_swa_hi, old_global_hi) ==
+                        WARP_OK) {
+                        swa_rope_hi_scratch_ = std::move(old_swa_hi);
+                        global_rope_hi_scratch_ = std::move(old_global_hi);
+                        swa_rope_tab_.hi =
+                            reinterpret_cast<const float*>(swa_rope_hi_scratch_.va());
+                        global_rope_tab_.hi =
+                            reinterpret_cast<const float*>(global_rope_hi_scratch_.va());
+                    } else {
+                        swa_rope_hi_scratch_.reset();
+                        global_rope_hi_scratch_.reset();
+                        swa_rope_tab_.hi = nullptr;
+                        global_rope_tab_.hi = nullptr;
+                    }
+                }
+                swa_kv_arena_.set_max_pages(old_swa_max);
+                global_kv_arena_.set_max_pages(old_global_max);
+                return up_st;
+            }
+
+            swa_rope_hi_scratch_ = std::move(new_swa_hi);
+            global_rope_hi_scratch_ = std::move(new_global_hi);
+            swa_rope_tab_.hi = reinterpret_cast<const float*>(swa_rope_hi_scratch_.va());
+            global_rope_tab_.hi = reinterpret_cast<const float*>(global_rope_hi_scratch_.va());
+        }
+
+        swa_rope_tab_.max_positions = new_max_context_tokens;
+        global_rope_tab_.max_positions = new_max_context_tokens;
+        max_context_tokens_ = new_max_context_tokens;
+        model_info_.max_context_tokens = new_max_context_tokens;
+    }
+
+    bool chunk_changed = false;
+    if (new_max_chunk_tokens > 0 && new_max_chunk_tokens != swa_attn_cfg_.max_chunk_tokens) {
+        attn::KvBlockGeometry swa_geom{};
+        attn::KvBlockGeometry global_geom{};
+        if (attn::compute_kv_block_geometry(swa_attn_cfg_, swa_geom) == WARP_OK &&
+            attn::compute_kv_block_geometry(global_attn_cfg_, global_geom) == WARP_OK) {
+            swa_attn_cfg_.max_chunk_tokens = new_max_chunk_tokens;
+            global_attn_cfg_.max_chunk_tokens = new_max_chunk_tokens;
+            const int align_tok = std::lcm(swa_geom.block_tokens, global_geom.block_tokens);
+            const int min_ring =
+                (config_.sliding_window - 1) + new_max_chunk_tokens + (swa_geom.block_tokens - 1);
+            swa_attn_cfg_.ring_capacity_tokens =
+                ((min_ring + align_tok - 1) / align_tok) * align_tok;
+            chunk_changed = true;
+        }
+    }
+
+    if (ctx_changed || chunk_changed) {
+        model_info_.swa_active_kv_bytes_per_seq = attn::estimate_model_kv_bytes(
+            config_.num_swa_layers, swa_attn_cfg_, 0, global_attn_cfg_, max_context_tokens_, 1);
+    }
+
+    return WARP_OK;
 }
 
 } // namespace warp::models::gemma4_12b

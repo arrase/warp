@@ -11,6 +11,7 @@
 #include "warp/scheduler/scheduler_core.hpp"
 #include "warp/scheduler/scheduler_types.hpp"
 #include "warp/vmm_arenas.hpp"
+#include "warp/warp_format.hpp"
 
 #include <gtest/gtest.h>
 #include <llguidance.h>
@@ -402,8 +403,13 @@ TEST(C99EngineHostTest, FullLifecycleModelQueryResidencyCacheAndMetrics) {
     EXPECT_EQ(load_res.feasible, 1U);
     EXPECT_GT(load_res.vram_weights_bytes, 0ULL);
 
-    // Reloading while loaded -> WARP_ERR_UNSUPPORTED (Phase 13).
-    EXPECT_EQ(warp_model_load(eng.get(), &cfg, &load_res), WARP_ERR_UNSUPPORTED);
+    // Reloading while loaded performs hot in-place reconfiguration (Phase 13).
+    warp_model_config_t reconfig = cfg;
+    reconfig.model_path = nullptr;
+    reconfig.max_context_tokens = 8192U;
+    EXPECT_EQ(warp_model_load(eng.get(), &reconfig, &load_res), WARP_OK);
+    EXPECT_EQ(load_res.max_context_tokens, 8192U);
+    EXPECT_EQ(load_res.feasible, 1U);
 
     // Query loaded model metadata.
     warp_model_info_t info{};
@@ -480,7 +486,8 @@ TEST(C99EngineHostTest, SubmitOwnershipRetentionOnErrorAndGenerationalHandles) {
     int efd = -1;
     ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
 
-    const warp_model_config_t cfg = make_model_cfg("model-own");
+    warp_model_config_t cfg = make_model_cfg("model-own");
+    cfg.max_batch = 2U;
     ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
 
     const UniqueLlgTokenizer tok = make_minimal_llg_tokenizer();
@@ -558,12 +565,8 @@ TEST(C99EngineHostTest, SubmitOwnershipRetentionOnErrorAndGenerationalHandles) {
     // Host MUST NOT release an in-flight lease now owned by the engine!
     EXPECT_EQ(warp_staging_release(eng.get(), lease3.handle), WARP_ERR_INVALID_HANDLE);
 
-    // Unload while request in flight -> WARP_ERR_BUSY.
-    EXPECT_EQ(warp_model_set_residency(eng.get(), "model-own", WARP_RESIDENCY_UNLOADED),
-              WARP_ERR_BUSY);
-
-    // Fill queue cap (max_queue_depth = 2): 2nd succeeds, 3rd returns WARP_REFUSED_CAPACITY
-    // without consuming its lease/matcher!
+    // Fill live max_batch = 2: 2nd succeeds, 3rd returns WARP_REFUSED_CAPACITY immediately
+    // without consuming its lease/matcher (Phase 13 Decision #1)!
     warp_request_t req2 = ok_req;
     req2.request_id = 102ULL;
     req2.staging_lease_handle = 0ULL;
@@ -583,9 +586,33 @@ TEST(C99EngineHostTest, SubmitOwnershipRetentionOnErrorAndGenerationalHandles) {
     EXPECT_EQ(warp_staging_release(eng.get(), lease4.handle), WARP_OK);
     llg_free_matcher(cap_matcher);
 
-    // Unblock worker and drain completions -> lease3 and transferred_matcher freed cleanly.
+    // Unload while requests are in flight enters DRAINING_FOR_UNLOAD (closing admission
+    // atomically while letting active requests finish), then unloads cleanly once drained!
+    std::atomic<warp_status_t> unload_st{WARP_ERR_INTERNAL};
+    std::thread unload_thread([&] {
+        unload_st.store(warp_model_set_residency(eng.get(), "model-own", WARP_RESIDENCY_UNLOADED),
+                        std::memory_order_release);
+    });
+
+    // Wait briefly for worker to process SetResidency and close admission gate.
+    const auto drain_gate_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    warp_request_t req4 = req2;
+    req4.request_id = 104ULL;
+    warp_status_t gate_st = WARP_REFUSED_CAPACITY;
+    while (std::chrono::steady_clock::now() < drain_gate_deadline) {
+        gate_st = warp_submit(eng.get(), &req4);
+        if (gate_st == WARP_ERR_BUSY) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(gate_st, WARP_ERR_BUSY);
+
+    // Unblock worker and drain completions -> lease3/transferred_matcher freed and unload finishes.
     counters->block_steps.store(false, std::memory_order_release);
     (void)drain_until_finished(eng.get(), efd, 102ULL);
+    unload_thread.join();
+    EXPECT_EQ(unload_st.load(std::memory_order_acquire), WARP_OK);
 
     // Wait briefly for both requests to complete if 101 finished before/after 102.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -1809,17 +1836,24 @@ TEST(C99EngineHostTest, MultiModelCoexistenceClassifySlabsAndRamParkingRoundTrip
     int efd = -1;
     ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
 
-    // 1. Load 1 chat model + 1 classify model simultaneously; reject reload & DRY_RUN.
+    // 1. Load 1 chat model + 1 classify model simultaneously; verify hot reconfig & CPU-only
+    //    DRY_RUN work cleanly (Phase 13).
     const warp_model_config_t chat_cfg = make_model_cfg("chat-a");
     const warp_model_config_t cls_cfg = make_model_cfg("cls-b");
     ASSERT_EQ(warp_model_load(eng.get(), &chat_cfg, nullptr), WARP_OK);
     ASSERT_EQ(warp_model_load(eng.get(), &cls_cfg, nullptr), WARP_OK);
 
-    EXPECT_EQ(warp_model_load(eng.get(), &chat_cfg, nullptr), WARP_ERR_UNSUPPORTED);
-    EXPECT_EQ(warp_model_load(eng.get(), &cls_cfg, nullptr), WARP_ERR_UNSUPPORTED);
-    warp_model_config_t dry_cfg = make_model_cfg("cls-dry");
-    dry_cfg.flags = WARP_MODEL_FLAG_DRY_RUN;
-    EXPECT_EQ(warp_model_load(eng.get(), &dry_cfg, nullptr), WARP_ERR_UNSUPPORTED);
+    warp_model_load_result_t dry_res{};
+    dry_res.struct_size = sizeof(dry_res);
+    warp_model_config_t dry_reconfig = chat_cfg;
+    dry_reconfig.model_path = nullptr;
+    dry_reconfig.flags = WARP_MODEL_FLAG_DRY_RUN;
+    EXPECT_EQ(warp_model_load(eng.get(), &dry_reconfig, &dry_res), WARP_OK);
+    EXPECT_EQ(dry_res.feasible, 1U);
+
+    warp_model_config_t dry_missing = make_model_cfg("cls-dry");
+    dry_missing.flags = WARP_MODEL_FLAG_DRY_RUN;
+    EXPECT_EQ(warp_model_load(eng.get(), &dry_missing, &dry_res), WARP_ERR_NOT_FOUND);
 
     std::array<warp_model_info_t, 4> infos{};
     for (warp_model_info_t& info : infos) {
@@ -1913,7 +1947,8 @@ TEST(C99EngineHostTest, MultiModelCoexistenceClassifySlabsAndRamParkingRoundTrip
     EXPECT_EQ(m.host_mlocked_current_bytes, MockClassifyFacade::kArenaBytes);
     EXPECT_EQ(m.host_mlocked_peak_bytes, MockClassifyFacade::kArenaBytes);
 
-    // Submitting to parked model returns WARP_ERR_NOT_FOUND and retains staging lease.
+    // Submitting a valid request to a RAM_PARKED model triggers on-demand auto-reactivation
+    // (Phase 13 Decision #2), restoring bit-exact logits and reconciling host_mlocked back to 0!
     warp_staging_lease_t lease_parked{};
     ASSERT_NE(stage_classify_payload(eng.get(), WARP_CLASSIFY_MODE_SEPARATE, sep_tokens, sep_cu, {},
                                      sep_markers, lease_parked),
@@ -1921,17 +1956,31 @@ TEST(C99EngineHostTest, MultiModelCoexistenceClassifySlabsAndRamParkingRoundTrip
     cls_req.request_id = 5003ULL;
     cls_req.prompt_token_count = static_cast<uint32_t>(sep_tokens.size());
     cls_req.staging_lease_handle = lease_parked.handle;
-    EXPECT_EQ(warp_submit(eng.get(), &cls_req), WARP_ERR_NOT_FOUND);
-    EXPECT_EQ(warp_staging_release(eng.get(), lease_parked.handle), WARP_OK);
-
-    // Unpark cls-b -> bit-exact logits restored and host_mlocked reconciled back to 0!
-    ASSERT_EQ(warp_model_set_residency(eng.get(), "cls-b", WARP_RESIDENCY_VRAM_ACTIVE), WARP_OK);
+    ASSERT_EQ(warp_submit(eng.get(), &cls_req), WARP_OK);
     EXPECT_EQ(cls_counters->reactivated_cb.load(), 1ULL);
+    EXPECT_EQ(res_env.reservoir->in_use_pages(), MockClassifyFacade::kArenaPages);
+
+    const std::vector<warp_event_t> auto_evs = drain_until_finished(eng.get(), efd, 5003ULL);
+    ASSERT_EQ(auto_evs.size(), 3U);
+    std::vector<float> auto_logits;
+    for (const warp_event_t& ev : auto_evs) {
+        const auto* row = static_cast<const float*>(ev.output_slab_data);
+        auto_logits.insert(auto_logits.end(), row, row + MockClassifyFacade::kNumClasses);
+        ASSERT_EQ(warp_output_release(eng.get(), ev.output_slab_handle), WARP_OK);
+    }
+    EXPECT_EQ(auto_logits, baseline_logits);
+
+    // Park and explicitly unpark via warp_model_set_residency(VRAM_ACTIVE) -> bit-exact too!
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "cls-b", WARP_RESIDENCY_RAM_PARKED), WARP_OK);
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "cls-b", WARP_RESIDENCY_VRAM_ACTIVE), WARP_OK);
+    EXPECT_EQ(cls_counters->reactivated_cb.load(), 2ULL);
     EXPECT_EQ(res_env.reservoir->in_use_pages(), MockClassifyFacade::kArenaPages);
 
     ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
     EXPECT_EQ(m.host_mlocked_current_bytes, 0ULL);
     EXPECT_EQ(m.host_mlocked_peak_bytes, MockClassifyFacade::kArenaBytes);
+    EXPECT_EQ(m.host_parked_current_bytes, 0ULL);
+    EXPECT_EQ(m.host_parked_peak_bytes, MockClassifyFacade::kArenaBytes);
 
     warp_staging_lease_t lease_after{};
     ASSERT_NE(stage_classify_payload(eng.get(), WARP_CLASSIFY_MODE_SEPARATE, sep_tokens, sep_cu, {},
@@ -2341,10 +2390,9 @@ TEST(C99EngineHostTest, ClassifyPayloadNegativeRedControlsAndBusyPark) {
         EXPECT_EQ(warp_submit(eng.get(), &gen_to_cls), WARP_ERR_UNSUPPORTED);
     }
 
-    // 6. Parking classify model while a request is in flight -> WARP_ERR_BUSY (deterministic,
-    // zero sleeps). Maintain invariant in_flight >= 2 before releasing each gated request so that
-    // the worker's step-boundary drain_and_handle_controls() is guaranteed to see in_flight >= 1
-    // the moment park_thread enqueues SetResidency.
+    // 6. Parking classify model while a request is in flight enters DRAINING_FOR_PARK:
+    //    admission closes atomically (new submits return WARP_ERR_BUSY so drain can never be
+    //    starved), already-admitted requests finish cleanly, and park succeeds (WARP_OK).
     {
         const std::scoped_lock lock(cls_counters->gate_mu);
         cls_counters->gate_enabled = true;
@@ -2357,11 +2405,11 @@ TEST(C99EngineHostTest, ClassifyPayloadNegativeRedControlsAndBusyPark) {
     const std::array<int32_t, 1> busy_mrk = {3};
     uint64_t next_req_id = 7010ULL;
     uint64_t submitted_count = 0ULL;
-    const auto submit_busy_classify = [&]() {
+    const auto try_submit_busy_classify = [&]() -> warp_status_t {
         warp_staging_lease_t lease{};
-        ASSERT_NE(stage_classify_payload(eng.get(), WARP_CLASSIFY_MODE_SEPARATE, busy_toks, busy_cu,
+        EXPECT_EQ(stage_classify_payload(eng.get(), WARP_CLASSIFY_MODE_SEPARATE, busy_toks, busy_cu,
                                          {}, busy_mrk, lease),
-                  0ULL);
+                  lease.handle);
         warp_request_t req{};
         req.struct_size = sizeof(req);
         req.task_kind = WARP_TASK_CLASSIFY;
@@ -2369,20 +2417,25 @@ TEST(C99EngineHostTest, ClassifyPayloadNegativeRedControlsAndBusyPark) {
         req.model_id = "cls-neg";
         req.staging_lease_handle = lease.handle;
         req.priority = WARP_PRIORITY_P0_SYSTEM1;
-        ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
-        ++submitted_count;
+        const warp_status_t st = warp_submit(eng.get(), &req);
+        if (st == WARP_OK) {
+            ++submitted_count;
+        } else {
+            EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
+        }
+        return st;
     };
 
-    submit_busy_classify(); // 7010: blocks inside run_classify (runs_entered -> 1)
+    ASSERT_EQ(try_submit_busy_classify(), WARP_OK); // 7010: blocks inside run_classify
     {
         std::unique_lock lock(cls_counters->gate_mu);
         ASSERT_TRUE(cls_counters->gate_cv.wait_for(lock, std::chrono::seconds(2), [&]() noexcept {
             return cls_counters->runs_entered >= 1ULL;
         }));
     }
-    submit_busy_classify(); // 7011: queued behind 7010 (in_flight == 2)
+    ASSERT_EQ(try_submit_busy_classify(), WARP_OK); // 7011: queued behind 7010 (in_flight == 2)
 
-    std::atomic<warp_status_t> park_status{WARP_OK};
+    std::atomic<warp_status_t> park_status{WARP_ERR_INTERNAL};
     std::atomic<bool> park_done{false};
     std::thread park_thread([&] {
         park_status.store(warp_model_set_residency(eng.get(), "cls-neg", WARP_RESIDENCY_RAM_PARKED),
@@ -2408,14 +2461,22 @@ TEST(C99EngineHostTest, ClassifyPayloadNegativeRedControlsAndBusyPark) {
         }
     };
 
+    // Step through gated requests one at a time while keeping at least one queued behind the
+    // currently gated request. As soon as park_thread enqueues SetResidency(RAM_PARKED) and the
+    // worker crosses a step boundary, the model enters DRAINING_FOR_PARK while in_flight >= 1, so
+    // the next submit MUST return WARP_ERR_BUSY and retain its staging lease.
     const auto busy_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     uint64_t released = 0ULL;
-    while (!park_done.load(std::memory_order_acquire) &&
-           std::chrono::steady_clock::now() < busy_deadline) {
+    bool saw_draining_busy = false;
+    while (!saw_draining_busy && std::chrono::steady_clock::now() < busy_deadline) {
         drain_completed_nonblocking();
-        // Ensure at least one additional classify stays queued behind the currently gated one.
         if (submitted_count < released + 2ULL) {
-            submit_busy_classify();
+            const warp_status_t st = try_submit_busy_classify();
+            if (st == WARP_ERR_BUSY) {
+                saw_draining_busy = true;
+                break;
+            }
+            ASSERT_EQ(st, WARP_OK);
         }
         {
             const std::scoped_lock lock(cls_counters->gate_mu);
@@ -2424,13 +2485,29 @@ TEST(C99EngineHostTest, ClassifyPayloadNegativeRedControlsAndBusyPark) {
         }
         cls_counters->gate_cv.notify_all();
 
-        std::unique_lock lock(cls_counters->gate_mu);
-        (void)cls_counters->gate_cv.wait_for(lock, std::chrono::milliseconds(50), [&]() noexcept {
-            return park_done.load(std::memory_order_acquire) ||
-                   cls_counters->runs_entered > released;
-        });
-    }
+        {
+            std::unique_lock lock(cls_counters->gate_mu);
+            (void)cls_counters->gate_cv.wait_for(
+                lock, std::chrono::milliseconds(50), [&]() noexcept {
+                    return park_done.load(std::memory_order_acquire) ||
+                           cls_counters->runs_entered > released;
+                });
+        }
 
+        // Probe admission immediately after the step boundary while the next request is gated.
+        if (!park_done.load(std::memory_order_acquire) && submitted_count < released + 3ULL) {
+            const warp_status_t probe_st = try_submit_busy_classify();
+            if (probe_st == WARP_ERR_BUSY) {
+                saw_draining_busy = true;
+                break;
+            }
+            ASSERT_EQ(probe_st, WARP_OK);
+        }
+    }
+    EXPECT_TRUE(saw_draining_busy);
+    EXPECT_FALSE(park_done.load(std::memory_order_acquire));
+
+    // Unblock remaining in-flight classify requests -> drain completes and park finishes WARP_OK!
     {
         const std::scoped_lock lock(cls_counters->gate_mu);
         cls_counters->gate_enabled = false;
@@ -2439,7 +2516,7 @@ TEST(C99EngineHostTest, ClassifyPayloadNegativeRedControlsAndBusyPark) {
     park_thread.join();
 
     EXPECT_TRUE(park_done.load(std::memory_order_acquire));
-    EXPECT_EQ(park_status.load(std::memory_order_acquire), WARP_ERR_BUSY);
+    EXPECT_EQ(park_status.load(std::memory_order_acquire), WARP_OK);
 
     const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (drained_finished < submitted_count &&
@@ -2459,6 +2536,475 @@ TEST(C99EngineHostTest, ClassifyPayloadNegativeRedControlsAndBusyPark) {
     eng.reset();
     res_env.reservoir.reset();
     res_env.driver.expect_zero_leaks();
+}
+
+TEST(C99EngineHostTest, ReconfigRamParkedWithAutoResidencyStaysParked) {
+    HostMockResidencyEnv res_env;
+    auto cls_counters = std::make_shared<MockClassifyCounters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 2ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.residency_ops = res_env.make_ops();
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 64ULL * kMiB;
+    hooks.model_loader = [&res_env, cls_counters](const warp_model_config_t&,
+                                                  const scheduler::SchedulerConfig&,
+                                                  const warp_prober_result_t&) -> ModelLoadOutcome {
+        return ModelLoadOutcome{
+            .facade = nullptr,
+            .classify_facade = std::make_unique<MockClassifyFacade>(&res_env, cls_counters),
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = 64ULL * kMiB,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    const warp_model_config_t load_cfg = make_model_cfg("cls-auto-parked");
+    ASSERT_EQ(warp_model_load(eng.get(), &load_cfg, nullptr), WARP_OK);
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "cls-auto-parked", WARP_RESIDENCY_RAM_PARKED),
+              WARP_OK);
+    ASSERT_EQ(res_env.reservoir->in_use_pages(), 0U);
+    ASSERT_EQ(cls_counters->reactivated_cb.load(), 0ULL);
+
+    // Reconfiguring a RAM_PARKED model with WARP_TARGET_RESIDENCY_AUTO must keep it RAM_PARKED.
+    warp_model_config_t reconfig{};
+    reconfig.struct_size = sizeof(reconfig);
+    reconfig.model_id = "cls-auto-parked";
+    reconfig.model_path = nullptr;
+    reconfig.flags = WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS;
+    reconfig.max_context_tokens = 128U;
+    reconfig.target_residency = WARP_TARGET_RESIDENCY_AUTO;
+
+    warp_model_load_result_t reconfig_res{};
+    reconfig_res.struct_size = sizeof(reconfig_res);
+    ASSERT_EQ(warp_model_load(eng.get(), &reconfig, &reconfig_res), WARP_OK);
+    EXPECT_EQ(reconfig_res.residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+    EXPECT_EQ(reconfig_res.max_context_tokens, 128U);
+    EXPECT_EQ(cls_counters->reactivated_cb.load(), 0ULL);
+    EXPECT_EQ(res_env.reservoir->in_use_pages(), 0U);
+
+    warp_model_info_t info{};
+    info.struct_size = sizeof(info);
+    uint32_t count = 0U;
+    ASSERT_EQ(warp_models_query(eng.get(), &info, 1U, &count), WARP_OK);
+    ASSERT_EQ(count, 1U);
+    EXPECT_EQ(info.residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+    EXPECT_EQ(info.max_context_tokens, 128U);
+    EXPECT_EQ(info.cuda_graphs_enabled, 0U);
+
+    eng.reset();
+    res_env.reservoir.reset();
+    res_env.driver.expect_zero_leaks();
+}
+
+TEST(C99EngineHostTest, FailedParkDuringReconfigRollsBackAndPreservesKvCapacity) {
+    struct FaultableResidencyEnv {
+        HostMockResidencyEnv base;
+        std::atomic<bool> fail_d2h{false};
+        ResidencyOps base_ops{};
+
+        FaultableResidencyEnv() : base_ops(base.make_ops()) {}
+
+        [[nodiscard]] ResidencyOps make_ops() noexcept {
+            return ResidencyOps{
+                .ctx = reinterpret_cast<ResidencyOpsContext*>(this),
+                .quiesce_fn =
+                    [](ResidencyOpsContext* ctx) noexcept {
+                        auto* s = reinterpret_cast<FaultableResidencyEnv*>(ctx);
+                        return s->base_ops.quiesce_fn(s->base_ops.ctx);
+                    },
+                .copy_d2h_fn = [](ResidencyOpsContext* ctx, std::byte* dst, VmmDevicePtr src_va,
+                                  size_t bytes) noexcept -> warp_status_t {
+                    auto* s = reinterpret_cast<FaultableResidencyEnv*>(ctx);
+                    if (s->fail_d2h.load(std::memory_order_acquire)) {
+                        return WARP_ERR_CUDA;
+                    }
+                    return s->base_ops.copy_d2h_fn(s->base_ops.ctx, dst, src_va, bytes);
+                },
+                .copy_h2d_fn =
+                    [](ResidencyOpsContext* ctx, VmmDevicePtr dst_va, const std::byte* src,
+                       size_t bytes) noexcept {
+                        auto* s = reinterpret_cast<FaultableResidencyEnv*>(ctx);
+                        return s->base_ops.copy_h2d_fn(s->base_ops.ctx, dst_va, src, bytes);
+                    },
+                .reserve_mlocked_fn =
+                    [](ResidencyOpsContext* ctx, size_t bytes) {
+                        auto* s = reinterpret_cast<FaultableResidencyEnv*>(ctx);
+                        return s->base_ops.reserve_mlocked_fn(s->base_ops.ctx, bytes);
+                    },
+            };
+        }
+    };
+
+    struct ReconfigTrack {
+        std::atomic<size_t> swa_max_pages{0U};
+        std::atomic<size_t> global_max_pages{0U};
+        std::atomic<int> max_context_tokens{0};
+        std::atomic<bool> report_zero_avail_blocks{false};
+    };
+
+    constexpr size_t kChatArenaPages = 2U;
+    constexpr uint64_t kChatArenaBytes = kChatArenaPages * kVmmPageBytes;
+
+    class ParkableChatFacade final : public scheduler::PipeAEngineFacade {
+      public:
+        ParkableChatFacade(std::string model_id, HostMockResidencyEnv* env,
+                           std::shared_ptr<FakeFacadeCounters> counters,
+                           std::shared_ptr<ReconfigTrack> track,
+                           const scheduler::SchedulerConfig& init_cfg)
+            : inner_(std::move(model_id), std::move(counters)), track_(std::move(track)),
+              cfg_(init_cfg) {
+            track_->max_context_tokens.store(init_cfg.max_context_tokens,
+                                             std::memory_order_release);
+            auto out = VirtualArena::create(*env->reservoir, env->quiescer,
+                                            VirtualArenaConfig{.virtual_bytes = kChatArenaBytes,
+                                                               .trailing_guard_pages = 1U,
+                                                               .internal_guard_pages = {}});
+            EXPECT_TRUE(out.ok());
+            arena_ = std::move(*out.value);
+            EXPECT_EQ(arena_.map_range(0U, kChatArenaPages), WARP_OK);
+            env->write_weight_tag(arena_, 0xCAFEBABEU);
+        }
+
+        warp_status_t submit(const scheduler::GenerationRequest& req) override {
+            return inner_.submit(req);
+        }
+        warp_status_t step(const scheduler::StepCallback& on_event) override {
+            return inner_.step(on_event);
+        }
+        warp_status_t run_until_idle(const scheduler::StepCallback& on_event) override {
+            return inner_.run_until_idle(on_event);
+        }
+        warp_status_t cancel(uint64_t id) override { return inner_.cancel(id); }
+        warp_status_t answer_now(uint64_t id) override { return inner_.answer_now(id); }
+        warp_status_t clear_cache() override { return inner_.clear_cache(); }
+        warp_status_t score_forced(const scheduler::ForcedScoreRequest& r,
+                                   scheduler::ForcedScoreResult& o) override {
+            return inner_.score_forced(r, o);
+        }
+        scheduler::EngineMetrics metrics() const override { return inner_.metrics(); }
+        const scheduler::EngineModelInfo& model_info() const override {
+            return inner_.model_info();
+        }
+        const sampling::ReasoningDialect& dialect() const override { return inner_.dialect(); }
+
+        std::vector<VirtualArena*> weight_arenas() override { return {&arena_}; }
+
+        warp_status_t set_kv_max_pages(size_t swa_pages, size_t global_pages) override {
+            swa_pages_ = swa_pages;
+            global_pages_ = global_pages;
+            track_->swa_max_pages.store(swa_pages_, std::memory_order_release);
+            track_->global_max_pages.store(global_pages_, std::memory_order_release);
+            return WARP_OK;
+        }
+
+        warp_status_t reconfigure(const scheduler::SchedulerConfig& new_cfg,
+                                  size_t new_swa_max_pages, size_t new_global_max_pages) override {
+            cfg_ = new_cfg;
+            swa_pages_ = new_swa_max_pages;
+            global_pages_ = new_global_max_pages;
+            track_->max_context_tokens.store(cfg_.max_context_tokens, std::memory_order_release);
+            track_->swa_max_pages.store(swa_pages_, std::memory_order_release);
+            track_->global_max_pages.store(global_pages_, std::memory_order_release);
+            return WARP_OK;
+        }
+
+        uint64_t kv_budget_bytes() const noexcept override {
+            return static_cast<uint64_t>(swa_pages_ + global_pages_) * kVmmPageBytes;
+        }
+
+        std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept override {
+            if (track_->report_zero_avail_blocks.load(std::memory_order_acquire)) {
+                return {0U, 0U};
+            }
+            constexpr uint32_t kBlocksPerPage =
+                static_cast<uint32_t>(kVmmPageBytes / kKvSubBlock64KiB);
+            return {static_cast<uint32_t>(swa_pages_) * kBlocksPerPage,
+                    static_cast<uint32_t>(global_pages_) * kBlocksPerPage};
+        }
+
+      private:
+        FakePipeAFacade inner_;
+        VirtualArena arena_;
+        std::shared_ptr<ReconfigTrack> track_;
+        scheduler::SchedulerConfig cfg_{};
+        size_t swa_pages_ = 0U;
+        size_t global_pages_ = 0U;
+    };
+
+    FaultableResidencyEnv res_env;
+    auto counters = std::make_shared<FakeFacadeCounters>();
+    auto track = std::make_shared<ReconfigTrack>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 2ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.residency_ops = res_env.make_ops();
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 64ULL * kMiB;
+    hooks.footprint_inspector = [](const warp_model_config_t&) -> Result<ModelFootprintSpec> {
+        ModelFootprintSpec spec{};
+        spec.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
+        spec.pipeline_kind = WARP_PIPELINE_A;
+        spec.kv_codec_mask = WARP_KV_CODEC_MASK_BF16;
+        spec.default_priority = WARP_MODEL_PRIORITY_P1;
+        spec.native_context_tokens = 8192U;
+        spec.vocab_size = static_cast<uint32_t>(kFakeVocabSize);
+        spec.hidden_size = 3840U;
+        spec.swa_layers = 2U;
+        spec.swa_kv_heads = 2U;
+        spec.swa_head_dim = 64U;
+        spec.swa_window_size = 512U;
+        spec.global_layers = 1U;
+        spec.global_kv_heads = 2U;
+        spec.global_head_dim = 64U;
+        spec.default_max_batch = 4U;
+        spec.vram_weights_bytes = kChatArenaBytes;
+        return Result<ModelFootprintSpec>::success(spec);
+    };
+    hooks.model_loader = [&res_env, counters,
+                          track](const warp_model_config_t& cfg,
+                                 const scheduler::SchedulerConfig& sched_cfg,
+                                 const warp_prober_result_t&) -> ModelLoadOutcome {
+        return ModelLoadOutcome{
+            .facade = std::make_unique<ParkableChatFacade>(cfg.model_id, &res_env.base, counters,
+                                                           track, sched_cfg),
+            .classify_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = 0ULL,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    const warp_model_config_t load_cfg = make_model_cfg("chat-failpark");
+    ASSERT_EQ(warp_model_load(eng.get(), &load_cfg, nullptr), WARP_OK);
+    const size_t initial_swa_pages = track->swa_max_pages.load(std::memory_order_acquire);
+    const size_t initial_global_pages = track->global_max_pages.load(std::memory_order_acquire);
+    ASSERT_GT(initial_swa_pages, 0U);
+    ASSERT_GT(initial_global_pages, 0U);
+
+    // Inject D2H failure and attempt VRAM_ACTIVE -> RAM_PARKED reconfigure with a new context size.
+    res_env.fail_d2h.store(true, std::memory_order_release);
+    warp_model_config_t reconfig = load_cfg;
+    reconfig.model_path = nullptr;
+    reconfig.max_context_tokens = 2048U;
+    reconfig.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
+    warp_model_load_result_t reconfig_res{};
+    reconfig_res.struct_size = sizeof(reconfig_res);
+    EXPECT_EQ(warp_model_load(eng.get(), &reconfig, &reconfig_res), WARP_ERR_CUDA);
+
+    // Model must remain VRAM_ACTIVE with rolled-back config and intact KV caps.
+    EXPECT_EQ(track->max_context_tokens.load(std::memory_order_acquire), 4096);
+    EXPECT_EQ(track->swa_max_pages.load(std::memory_order_acquire), initial_swa_pages);
+    EXPECT_EQ(track->global_max_pages.load(std::memory_order_acquire), initial_global_pages);
+
+    warp_model_info_t info{};
+    info.struct_size = sizeof(info);
+    uint32_t count = 0U;
+    ASSERT_EQ(warp_models_query(eng.get(), &info, 1U, &count), WARP_OK);
+    ASSERT_EQ(count, 1U);
+    EXPECT_EQ(info.residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(info.max_context_tokens, 4096U);
+
+    // Subsequent submit MUST succeed cleanly with intact KV capacity!
+    const std::array<int32_t, 4> prompt = {10, 20, 30, 40};
+    warp_request_t req{};
+    req.struct_size = sizeof(req);
+    req.task_kind = WARP_TASK_GENERATE;
+    req.request_id = 8101ULL;
+    req.model_id = "chat-failpark";
+    req.prompt_tokens = prompt.data();
+    req.prompt_token_count = static_cast<uint32_t>(prompt.size());
+    req.max_new_tokens = 4U;
+    req.top_p = 1.0F;
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+    const std::vector<warp_event_t> evs1 = drain_until_finished(eng.get(), efd, 8101ULL);
+    ASSERT_EQ(evs1.size(), 4U);
+
+    // Also verify failed explicit park on a facade reporting {0, 0} available_kv_blocks() restores
+    // KV capacity from LoadedModelEntry::planned_{swa,global}_kv_pages instead of wiping to {0, 0}.
+    track->report_zero_avail_blocks.store(true, std::memory_order_release);
+    EXPECT_EQ(warp_model_set_residency(eng.get(), "chat-failpark", WARP_RESIDENCY_RAM_PARKED),
+              WARP_ERR_CUDA);
+    req.request_id = 8102ULL;
+    ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+    const std::vector<warp_event_t> evs2 = drain_until_finished(eng.get(), efd, 8102ULL);
+    ASSERT_EQ(evs2.size(), 4U);
+
+    eng.reset();
+    res_env.base.reservoir.reset();
+    res_env.base.driver.expect_zero_leaks();
+}
+
+TEST(C99EngineHostTest, ConcurrentSubmitDuringExplicitUnparkWaitsWithoutBusyError) {
+    struct GatedUnparkResidencyEnv {
+        HostMockResidencyEnv base;
+        ResidencyOps base_ops{};
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool gate_h2d = false;
+        bool h2d_entered = false;
+        bool h2d_release = false;
+
+        GatedUnparkResidencyEnv() : base_ops(base.make_ops()) {}
+
+        [[nodiscard]] ResidencyOps make_ops() noexcept {
+            return ResidencyOps{
+                .ctx = reinterpret_cast<ResidencyOpsContext*>(this),
+                .quiesce_fn =
+                    [](ResidencyOpsContext* ctx) noexcept {
+                        auto* s = reinterpret_cast<GatedUnparkResidencyEnv*>(ctx);
+                        return s->base_ops.quiesce_fn(s->base_ops.ctx);
+                    },
+                .copy_d2h_fn =
+                    [](ResidencyOpsContext* ctx, std::byte* dst, VmmDevicePtr src_va,
+                       size_t bytes) noexcept {
+                        auto* s = reinterpret_cast<GatedUnparkResidencyEnv*>(ctx);
+                        return s->base_ops.copy_d2h_fn(s->base_ops.ctx, dst, src_va, bytes);
+                    },
+                .copy_h2d_fn =
+                    [](ResidencyOpsContext* ctx, VmmDevicePtr dst_va, const std::byte* src,
+                       size_t bytes) noexcept {
+                        auto* s = reinterpret_cast<GatedUnparkResidencyEnv*>(ctx);
+                        {
+                            std::unique_lock lock(s->gate_mu);
+                            if (s->gate_h2d) {
+                                s->h2d_entered = true;
+                                s->gate_cv.notify_all();
+                                s->gate_cv.wait(lock, [s]() noexcept { return s->h2d_release; });
+                            }
+                        }
+                        return s->base_ops.copy_h2d_fn(s->base_ops.ctx, dst_va, src, bytes);
+                    },
+                .reserve_mlocked_fn =
+                    [](ResidencyOpsContext* ctx, size_t bytes) {
+                        auto* s = reinterpret_cast<GatedUnparkResidencyEnv*>(ctx);
+                        return s->base_ops.reserve_mlocked_fn(s->base_ops.ctx, bytes);
+                    },
+            };
+        }
+    };
+
+    GatedUnparkResidencyEnv res_env;
+    auto cls_counters = std::make_shared<MockClassifyCounters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 2ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.residency_ops = res_env.make_ops();
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 64ULL * kMiB;
+    hooks.model_loader = [&res_env, cls_counters](const warp_model_config_t&,
+                                                  const scheduler::SchedulerConfig&,
+                                                  const warp_prober_result_t&) -> ModelLoadOutcome {
+        return ModelLoadOutcome{
+            .facade = nullptr,
+            .classify_facade = std::make_unique<MockClassifyFacade>(&res_env.base, cls_counters),
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = 64ULL * kMiB,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    int efd = -1;
+    ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
+
+    const warp_model_config_t cls_cfg = make_model_cfg("cls-race");
+    ASSERT_EQ(warp_model_load(eng.get(), &cls_cfg, nullptr), WARP_OK);
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "cls-race", WARP_RESIDENCY_RAM_PARKED), WARP_OK);
+
+    // Stage classify payload before launching concurrent unpark + submit.
+    const std::array<int32_t, 4> tokens = {1, 2, 3, 4};
+    const std::array<int32_t, 2> cu = {0, 4};
+    const std::array<int32_t, 1> markers = {3};
+    warp_staging_lease_t lease{};
+    ASSERT_NE(stage_classify_payload(eng.get(), WARP_CLASSIFY_MODE_SEPARATE, tokens, cu, {},
+                                     markers, lease),
+              0ULL);
+
+    {
+        const std::scoped_lock lock(res_env.gate_mu);
+        res_env.gate_h2d = true;
+    }
+
+    std::atomic<warp_status_t> unpark_st{WARP_ERR_INTERNAL};
+    std::thread unpark_thread([&] {
+        unpark_st.store(warp_model_set_residency(eng.get(), "cls-race", WARP_RESIDENCY_VRAM_ACTIVE),
+                        std::memory_order_release);
+    });
+
+    // Wait until explicit unpark is deterministically mid-transfer (slot == Reactivating).
+    {
+        std::unique_lock lock(res_env.gate_mu);
+        ASSERT_TRUE(res_env.gate_cv.wait_for(lock, std::chrono::seconds(2),
+                                             [&]() noexcept { return res_env.h2d_entered; }));
+    }
+
+    std::atomic<bool> submit_finished{false};
+    std::atomic<warp_status_t> submit_st{WARP_ERR_INTERNAL};
+    std::thread submit_thread([&] {
+        warp_request_t req{};
+        req.struct_size = sizeof(req);
+        req.task_kind = WARP_TASK_CLASSIFY;
+        req.request_id = 8201ULL;
+        req.model_id = "cls-race";
+        req.prompt_token_count = static_cast<uint32_t>(tokens.size());
+        req.staging_lease_handle = lease.handle;
+        req.priority = WARP_PRIORITY_P0_SYSTEM1;
+        submit_st.store(warp_submit(eng.get(), &req), std::memory_order_release);
+        submit_finished.store(true, std::memory_order_release);
+    });
+
+    // Submitter must block cleanly on the worker's reactivation future rather than returning BUSY.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(submit_finished.load(std::memory_order_acquire));
+
+    {
+        const std::scoped_lock lock(res_env.gate_mu);
+        res_env.h2d_release = true;
+    }
+    res_env.gate_cv.notify_all();
+
+    unpark_thread.join();
+    submit_thread.join();
+    EXPECT_EQ(unpark_st.load(std::memory_order_acquire), WARP_OK);
+    EXPECT_EQ(submit_st.load(std::memory_order_acquire), WARP_OK);
+
+    const std::vector<warp_event_t> evs = drain_until_finished(eng.get(), efd, 8201ULL);
+    ASSERT_EQ(evs.size(), 1U);
+    ASSERT_EQ(warp_output_release(eng.get(), evs[0].output_slab_handle), WARP_OK);
+
+    eng.reset();
+    res_env.base.reservoir.reset();
+    res_env.base.driver.expect_zero_leaks();
 }
 
 } // namespace

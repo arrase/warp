@@ -3,12 +3,15 @@
 #include "warp/result.hpp"
 #include "warp/vmm_reservoir.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace warp {
@@ -190,6 +193,7 @@ class KvArena {
 
     [[nodiscard]] warp_status_t replace_mapped_page(size_t page_idx);
     void set_max_pages(size_t max_pages) noexcept;
+    [[nodiscard]] warp_status_t shrink_to_max_pages(size_t new_max_pages);
     void reset() noexcept;
 
     [[nodiscard]] bool valid() const noexcept { return arena_.valid(); }
@@ -207,6 +211,13 @@ class KvArena {
     [[nodiscard]] size_t max_pages() const noexcept { return max_pages_; }
     [[nodiscard]] size_t mapped_pages() const noexcept { return arena_.mapped_pages(); }
     [[nodiscard]] size_t live_blocks() const noexcept { return live_blocks_; }
+    [[nodiscard]] size_t capacity_blocks() const noexcept {
+        return std::min(max_pages_, pages_.size()) * static_cast<size_t>(blocks_per_page_);
+    }
+    [[nodiscard]] size_t free_blocks() const noexcept {
+        const size_t cap = capacity_blocks();
+        return cap > live_blocks_ ? (cap - live_blocks_) : 0U;
+    }
 
     [[nodiscard]] uint32_t ref_count(uint32_t block_id) const noexcept;
     [[nodiscard]] uint16_t page_live_blocks(size_t page_idx) const noexcept;
@@ -282,9 +293,15 @@ struct ScratchMark {
 // [EncoderRegion VA (default 2 GiB, 0 B physical at rest)] | [2 MiB Trailing Guard RO]
 class ScratchArena {
   public:
+    using EncoderBorrowReclaimFn = std::function<warp_status_t(size_t needed_pages)>;
+
     [[nodiscard]] static VmmOutcome<ScratchArena> create(PhysicalPageReservoir& reservoir,
                                                          StreamQuiescer& quiescer,
                                                          const ScratchArenaConfig& config = {});
+
+    void set_encoder_borrow_reclaim_callback(EncoderBorrowReclaimFn cb) noexcept {
+        state_.encoder_borrow_reclaim_cb = std::move(cb);
+    }
 
     [[nodiscard]] VmmOutcome<ScratchSlice> alloc(uint64_t bytes, uint64_t align = 256ULL);
     [[nodiscard]] ScratchMark mark();
@@ -363,6 +380,7 @@ class ScratchArena {
         std::vector<ScratchMark> active_marks;
         std::vector<PersistentBlock> persistent_free;
         std::vector<PersistentBlock> persistent_allocs;
+        EncoderBorrowReclaimFn encoder_borrow_reclaim_cb;
     };
 
     State state_;

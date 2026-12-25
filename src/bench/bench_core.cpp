@@ -252,6 +252,7 @@ constexpr auto kL2GemmaValidCases = std::to_array<std::string_view>({
     "tg512_b4",
     "tg128_b1_llg_json",
     "tg128_b1_llg_tools",
+    "hot_reconfig",
 });
 
 constexpr auto kL2PplxValidCases = std::to_array<std::string_view>({
@@ -827,7 +828,8 @@ Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv,
     if (model_id == "gemma4:12b-it-qat") {
         valid_cases = kL2GemmaValidCases;
         allowed_desc = "pp512, pp4096, pp32768, pp4096_cached, tg128_b1, tg128_b2, tg128_b4, "
-                       "tg512_b1, tg512_b2, tg512_b4, tg128_b1_llg_json, tg128_b1_llg_tools";
+                       "tg512_b1, tg512_b2, tg512_b4, tg128_b1_llg_json, tg128_b1_llg_tools, "
+                       "hot_reconfig";
     } else if (model_id == "pplx-decider:4b") {
         valid_cases = kL2PplxValidCases;
         allowed_desc = "classify_short_m32, classify_short_noul, classify_choice_4, "
@@ -924,7 +926,7 @@ std::string_view bench_cli_usage() noexcept {
            "  --threads <T>           I/O worker threads for L1 io suite (default: 0 = auto)\n"
            "  --tied-bf16-lm-head     Force tied BF16 lm_head in L2 (disables MXFP8 lm_head)\n"
            "  --cases <csv>           L2 workload subset filter (gemma4: "
-           "pp512..tg128_b1_llg_tools; "
+           "pp512..tg128_b1_llg_tools,hot_reconfig; "
            "pplx-decider:4b: classify_short_m32,classify_short_noul,classify_choice_4,"
            "classify_opts_255,classify_multi_sep,classify_multi_iso,classify_ctx_4096,"
            "ram_parking,coexist_12b_pplx)\n"

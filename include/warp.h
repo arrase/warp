@@ -90,6 +90,46 @@ typedef enum warp_residency_t {
     WARP_RESIDENCY_RAM_PARKED = 2
 } warp_residency_t;
 
+typedef enum warp_kv_codec_t {
+    WARP_KV_CODEC_AUTO = 0,
+    WARP_KV_CODEC_BF16 = 1,
+    WARP_KV_CODEC_INT8 = 2,
+    WARP_KV_CODEC_NVFP4_FWHT256 = 3
+} warp_kv_codec_t;
+
+typedef enum warp_speculative_mode_t {
+    WARP_SPECULATIVE_AUTO = 0,
+    WARP_SPECULATIVE_ENABLED = 1,
+    WARP_SPECULATIVE_SUFFIX_ONLY = 2,
+    WARP_SPECULATIVE_DISABLED = 3
+} warp_speculative_mode_t;
+
+typedef enum warp_model_priority_t {
+    WARP_MODEL_PRIORITY_AUTO = 0,
+    WARP_MODEL_PRIORITY_P0_ULTRA = 1,
+    WARP_MODEL_PRIORITY_P0_SYSTEM1 = 2,
+    WARP_MODEL_PRIORITY_P1 = 3,
+    WARP_MODEL_PRIORITY_P2 = 4
+} warp_model_priority_t;
+
+typedef enum warp_target_residency_t {
+    WARP_TARGET_RESIDENCY_AUTO = 0,
+    WARP_TARGET_RESIDENCY_VRAM_ACTIVE = 1,
+    WARP_TARGET_RESIDENCY_RAM_PARKED = 2,
+    WARP_TARGET_RESIDENCY_UNLOADED = 3
+} warp_target_residency_t;
+
+typedef enum warp_infeasible_reason_t {
+    WARP_INFEASIBLE_NONE = 0,
+    WARP_INFEASIBLE_VRAM_BUDGET = 1,
+    WARP_INFEASIBLE_HOST_PINNED_BUDGET = 2,
+    WARP_INFEASIBLE_HOST_RAM_BUDGET = 3,
+    WARP_INFEASIBLE_PERSISTENT_SCRATCH = 4,
+    WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC = 5,
+    WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE = 6,
+    WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE = 7
+} warp_infeasible_reason_t;
+
 typedef enum warp_task_kind_t {
     WARP_TASK_GENERATE = 0,
     WARP_TASK_SCORE_FORCED = 1,
@@ -251,29 +291,62 @@ typedef struct warp_engine_options_t {
     uint32_t reserved1;
 } warp_engine_options_t;
 
+typedef struct warp_feasibility_t {
+    uint32_t feasible;
+    uint32_t infeasible_reason; /* warp_infeasible_reason_t */
+    uint32_t max_achievable_context_tokens;
+    uint32_t recommended_context_tokens;
+    uint32_t recommended_max_batch;
+    uint32_t recommended_kv_codec;  /* warp_kv_codec_t */
+    uint32_t recommended_profile;   /* warp_profile_t */
+    uint32_t recommended_residency; /* warp_residency_t */
+    uint32_t models_to_park_count;
+    uint32_t reserved;
+    uint64_t vram_weights_bytes;
+    uint64_t vram_kv_budget_bytes;
+    uint64_t vram_gdn_bytes;
+    uint64_t vram_runtime_overhead_bytes;
+    uint64_t vram_mmu_overhead_bytes;
+    uint64_t vram_total_required_bytes;
+    uint64_t vram_available_bytes;
+    uint64_t vram_deficit_bytes;
+    uint64_t pinned_ram_bytes;
+    uint64_t pinned_driver_ram_overhead_bytes;
+    uint64_t host_mlocked_bytes;
+    uint64_t host_ram_bytes;
+    uint64_t ram_deficit_bytes;
+} warp_feasibility_t;
+
 typedef struct warp_model_config_t {
     uint32_t struct_size;
     uint32_t flags;
     const char* model_id;
-    const char* model_path;
+    const char* model_path; /* Nullable when reconfiguring an already-loaded model_id. */
     uint32_t max_batch;
     uint32_t max_context_tokens;
     uint32_t max_chunk_tokens;
     uint32_t eval_lm_head_micro_batch;
-    uint32_t target_residency; /* warp_residency_t; 0 defaults to WARP_RESIDENCY_VRAM_ACTIVE */
-    uint32_t reserved;
+    uint32_t target_residency; /* warp_target_residency_t; 0 = AUTO */
+    uint32_t kv_codec;         /* warp_kv_codec_t; 0 = AUTO */
+    uint32_t speculative;      /* warp_speculative_mode_t; 0 = AUTO */
+    uint32_t priority;         /* warp_model_priority_t; 0 = AUTO */
 } warp_model_config_t;
 
 typedef struct warp_model_load_result_t {
     uint32_t struct_size;
-    uint32_t residency;
-    uint64_t vram_weights_bytes;
-    uint64_t vram_kv_budget_bytes;
-    uint64_t pinned_ram_bytes;
+    uint32_t residency;   /* warp_residency_t */
+    uint32_t profile;     /* warp_profile_t */
+    uint32_t kv_codec;    /* warp_kv_codec_t */
+    uint32_t speculative; /* warp_speculative_mode_t */
+    uint32_t priority;    /* warp_model_priority_t */
     uint32_t max_context_tokens;
     uint32_t max_batch;
     uint32_t feasible;
     uint32_t reserved;
+    uint64_t vram_weights_bytes;
+    uint64_t vram_kv_budget_bytes;
+    uint64_t pinned_ram_bytes;
+    warp_feasibility_t feasibility;
 } warp_model_load_result_t;
 
 typedef struct warp_model_info_t {
@@ -288,15 +361,27 @@ typedef struct warp_model_info_t {
     uint32_t max_chunk_tokens;
     uint32_t uses_mxfp8_lm_head;
     uint32_t in_flight_requests;
+    uint32_t active_flags;
+    uint32_t kv_codec;    /* warp_kv_codec_t */
+    uint32_t speculative; /* warp_speculative_mode_t */
+    uint32_t priority;    /* warp_model_priority_t */
+    uint32_t profile;     /* warp_profile_t */
+    uint32_t prefix_cache_enabled;
+    uint32_t cuda_graphs_enabled;
+    uint32_t is_mlocked;
     uint64_t vram_weights_bytes;
     uint64_t vram_kv_bytes;
+    uint64_t vram_kv_budget_bytes;
+    uint64_t vram_gdn_bytes;
+    uint64_t vram_graphs_bytes;
+    uint64_t vram_mmu_overhead_bytes;
     uint64_t pinned_ram_bytes;
+    uint64_t pinned_driver_ram_overhead_bytes;
     uint64_t active_weight_bytes_per_token;
     uint64_t kv_bytes_per_token_per_seq;
     uint64_t swa_active_kv_bytes_per_seq;
     uint64_t host_mlocked_bytes;
-    uint32_t is_mlocked;
-    uint32_t reserved_mlock;
+    uint64_t host_parked_bytes;
 } warp_model_info_t;
 
 typedef struct warp_staging_lease_t {
@@ -414,6 +499,17 @@ typedef struct warp_engine_metrics_t {
     uint64_t llg_ff_tokens_total;
     uint64_t host_mlocked_current_bytes;
     uint64_t host_mlocked_peak_bytes;
+    uint64_t vram_scratch_bytes;
+    uint64_t vram_cuda_graphs_reserved_bytes;
+    uint64_t vram_cublaslt_workspace_bytes;
+    uint64_t vram_cublaslt_reserved_bytes;
+    uint64_t vram_mmu_overhead_bytes;
+    uint64_t pinned_driver_ram_overhead_bytes;
+    uint64_t vram_reservoir_used_bytes;
+    uint64_t vram_reservoir_free_bytes;
+    uint64_t host_parked_current_bytes;
+    uint64_t host_parked_peak_bytes;
+    uint64_t refused_capacity_total;
 } warp_engine_metrics_t;
 
 warp_status_t warp_prober_run(const warp_prober_options_t* opts,

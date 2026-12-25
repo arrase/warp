@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <utility>
@@ -151,11 +152,7 @@ SchedulerCore::~SchedulerCore() noexcept {
             slot.phase = SlotPhase::Free;
         }
     }
-    for (const int bucket : captured_buckets_) {
-        (void)bucket;
-        (void)graphs_budget_.release(kEstimatedBytesPerGraph);
-    }
-    captured_buckets_.clear();
+    clear_captured_graphs();
 }
 
 bool SchedulerCore::has_request_id(uint64_t request_id) const noexcept {
@@ -613,6 +610,21 @@ void SchedulerCore::clear_cache() {
     kv_admission_blocked_ = false;
 }
 
+warp_status_t SchedulerCore::reconfigure(const SchedulerConfig& new_cfg) {
+    if (new_cfg.max_batch <= 0 || new_cfg.max_context_tokens <= 0 ||
+        new_cfg.max_chunk_tokens <= 0 || new_cfg.eval_lm_head_micro_batch <= 0) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (active_slot_count() != 0U || !waiting_.empty()) {
+        return WARP_ERR_BUSY;
+    }
+    slots_.assign(static_cast<size_t>(std::max(1, new_cfg.max_batch)), RequestSlot{});
+    config_ = new_cfg;
+    prefix_cache_.set_enabled(new_cfg.enable_prefix_cache);
+    kv_admission_blocked_ = false;
+    return WARP_OK;
+}
+
 void SchedulerCore::enqueue_ff_tokens(size_t slot_idx, std::span<const int32_t> tokens,
                                       bool grammar_stopped) {
     if (slot_idx >= slots_.size() || slots_[slot_idx].phase == SlotPhase::Free) {
@@ -647,6 +659,18 @@ void SchedulerCore::release_captured_graph(int bucket_rows) noexcept {
     }
 }
 
+void SchedulerCore::clear_captured_graphs() noexcept {
+    for (const int bucket : captured_buckets_) {
+        (void)bucket;
+        (void)graphs_budget_.release(kEstimatedBytesPerGraph);
+    }
+    captured_buckets_.clear();
+}
+
+uint64_t SchedulerCore::graphs_reserved_bytes() const noexcept {
+    return static_cast<uint64_t>(captured_buckets_.size()) * kEstimatedBytesPerGraph;
+}
+
 bool SchedulerCore::has_active_or_waiting() const noexcept {
     return !waiting_.empty() || std::ranges::any_of(slots_, [](const RequestSlot& slot) noexcept {
         return slot.phase != SlotPhase::Free;
@@ -661,6 +685,69 @@ size_t SchedulerCore::active_slot_count() const noexcept {
         }
     }
     return count;
+}
+
+uint32_t SchedulerCore::available_slots() const noexcept {
+    const size_t occupied = active_slot_count() + waiting_.size();
+    if (occupied >= slots_.size()) {
+        return 0U;
+    }
+    return static_cast<uint32_t>(slots_.size() - occupied);
+}
+
+std::pair<uint32_t, uint32_t> SchedulerCore::available_kv_blocks() const noexcept {
+    auto arena_avail = [](const KvArena& arena, size_t reclaimable_unpinned) noexcept -> uint32_t {
+        if (!arena.valid()) {
+            return 0U;
+        }
+        const size_t cap = arena.capacity_blocks();
+        const size_t free_blk = arena.free_blocks();
+        const size_t avail =
+            std::min(cap, free_blk + std::min(reclaimable_unpinned, cap - free_blk));
+        return static_cast<uint32_t>(
+            std::min<size_t>(avail, static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
+    };
+    return {
+        arena_avail(prefix_cache_.swa_arena(), prefix_cache_.reclaimable_unpinned_swa_blocks()),
+        arena_avail(prefix_cache_.global_arena(),
+                    prefix_cache_.reclaimable_unpinned_global_blocks()),
+    };
+}
+
+bool SchedulerCore::can_admit_request(uint32_t prompt_tokens,
+                                      uint32_t max_new_tokens) const noexcept {
+    if (available_slots() == 0U || prompt_tokens == 0U ||
+        std::cmp_greater(prompt_tokens, config_.max_context_tokens)) {
+        return false;
+    }
+    const uint64_t total_tokens = std::min<uint64_t>(
+        static_cast<uint64_t>(prompt_tokens) + static_cast<uint64_t>(max_new_tokens),
+        static_cast<uint64_t>(config_.max_context_tokens));
+
+    const PrefixCacheConfig& pc = prefix_cache_.config();
+    uint64_t need_swa_blocks = 0ULL;
+    if (pc.swa_layers > 0 && pc.swa_block_tokens > 0) {
+        uint64_t blocks_per_layer =
+            (total_tokens + static_cast<uint64_t>(pc.swa_block_tokens) - 1ULL) /
+            static_cast<uint64_t>(pc.swa_block_tokens);
+        if (prefix_cache_.swa_ring_blocks() > 0) {
+            blocks_per_layer = std::min<uint64_t>(
+                blocks_per_layer, static_cast<uint64_t>(prefix_cache_.swa_ring_blocks()));
+        }
+        need_swa_blocks = blocks_per_layer * static_cast<uint64_t>(pc.swa_layers);
+    }
+
+    uint64_t need_global_blocks = 0ULL;
+    if (pc.global_layers > 0 && pc.global_block_tokens > 0) {
+        const uint64_t blocks_per_layer =
+            (total_tokens + static_cast<uint64_t>(pc.global_block_tokens) - 1ULL) /
+            static_cast<uint64_t>(pc.global_block_tokens);
+        need_global_blocks = blocks_per_layer * static_cast<uint64_t>(pc.global_layers);
+    }
+
+    const auto [avail_swa, avail_global] = available_kv_blocks();
+    return need_swa_blocks <= static_cast<uint64_t>(avail_swa) &&
+           need_global_blocks <= static_cast<uint64_t>(avail_global);
 }
 
 std::optional<size_t> SchedulerCore::find_slot(uint64_t request_id) const noexcept {

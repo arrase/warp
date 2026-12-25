@@ -1,6 +1,7 @@
 #include "warp/scheduler/prefix_cache.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
@@ -53,6 +54,135 @@ void release_block_list(KvArena& arena, std::span<const uint32_t> blocks) noexce
     for (const uint32_t block_id : blocks) {
         (void)arena.release_block(block_id);
     }
+}
+
+[[nodiscard]] size_t
+release_block_list_counting_emptied(KvArena& arena, std::span<const uint32_t> blocks) noexcept {
+    const uint32_t bpp = arena.blocks_per_page();
+    size_t newly_empty = 0U;
+    for (const uint32_t block_id : blocks) {
+        const size_t page_idx = (bpp > 0U) ? (static_cast<size_t>(block_id) / bpp) : 0U;
+        const bool was_live = (bpp > 0U) && arena.virtual_arena().is_page_mapped(page_idx) &&
+                              (arena.page_live_blocks(page_idx) > 0U);
+        if (arena.release_block(block_id) == WARP_OK && was_live &&
+            arena.page_live_blocks(page_idx) == 0U) {
+            ++newly_empty;
+        }
+    }
+    return newly_empty;
+}
+
+[[nodiscard]] size_t count_empty_mapped_pages(const KvArena& arena) noexcept {
+    if (!arena.valid() || arena.mapped_pages() == 0U) {
+        return 0U;
+    }
+    if (arena.live_blocks() == 0U) {
+        return arena.mapped_pages();
+    }
+    const size_t total = arena.total_virtual_pages();
+    size_t empty = 0U;
+    for (size_t p = 0U; p < total; ++p) {
+        if (arena.virtual_arena().is_page_mapped(p) && arena.page_live_blocks(p) == 0U) {
+            ++empty;
+        }
+    }
+    return empty;
+}
+
+template <typename MapT, typename LruT>
+[[nodiscard]] bool evict_one_from_lru(KvArena& arena, MapT& map, LruT& lru,
+                                      uint64_t& eviction_counter,
+                                      size_t& out_newly_empty) noexcept {
+    out_newly_empty = 0U;
+    if (lru.empty()) {
+        return false;
+    }
+    const PrefixHash victim = lru.back();
+    lru.pop_back();
+    if (const auto it = map.find(victim); it != map.end()) {
+        out_newly_empty = release_block_list_counting_emptied(arena, it->second.block_ids);
+        map.erase(it);
+        ++eviction_counter;
+    }
+    return true;
+}
+
+template <typename MapT> [[nodiscard]] size_t count_pinned_blocks(const MapT& map) noexcept {
+    size_t total = 0U;
+    for (const auto& [hash, entry] : map) {
+        (void)hash;
+        if (entry.pin_count > 0U) {
+            total += entry.block_ids.size();
+        }
+    }
+    return total;
+}
+
+template <typename MapT>
+[[nodiscard]] size_t count_reclaimable_unpinned_blocks(const KvArena& arena,
+                                                       const MapT& map) noexcept {
+    if (!arena.valid()) {
+        return 0U;
+    }
+    size_t total = 0U;
+    for (const auto& [hash, entry] : map) {
+        (void)hash;
+        if (entry.pin_count != 0U) {
+            continue;
+        }
+        for (const uint32_t id : entry.block_ids) {
+            if (arena.ref_count(id) == 1U) {
+                ++total;
+            }
+        }
+    }
+    return total;
+}
+
+template <typename MapT>
+[[nodiscard]] size_t count_reclaimable_pages_for_arena(const KvArena& arena,
+                                                       const MapT& map) noexcept {
+    if (!arena.valid() || arena.mapped_pages() == 0U) {
+        return 0U;
+    }
+    if (arena.live_blocks() == 0U) {
+        return arena.mapped_pages();
+    }
+    const uint32_t bpp = arena.blocks_per_page();
+    if (bpp == 0U) {
+        return 0U;
+    }
+    const size_t total_pages = arena.total_virtual_pages();
+    constexpr size_t kChunk = 8192U;
+    size_t reclaimable = 0U;
+    std::array<uint16_t, kChunk> unpinned_per_page{};
+    for (size_t base = 0U; base < total_pages; base += kChunk) {
+        const size_t end = std::min(total_pages, base + kChunk);
+        const size_t span_len = end - base;
+        std::fill_n(unpinned_per_page.data(), span_len, uint16_t{0U});
+        for (const auto& [hash, entry] : map) {
+            (void)hash;
+            if (entry.pin_count != 0U) {
+                continue;
+            }
+            for (const uint32_t id : entry.block_ids) {
+                if (arena.ref_count(id) == 1U) {
+                    const size_t p = static_cast<size_t>(id) / bpp;
+                    if (p >= base && p < end) {
+                        ++unpinned_per_page[p - base];
+                    }
+                }
+            }
+        }
+        for (size_t i = 0U; i < span_len; ++i) {
+            const size_t p = base + i;
+            if (arena.virtual_arena().is_page_mapped(p) &&
+                unpinned_per_page[i] >= arena.page_live_blocks(p)) {
+                ++reclaimable;
+            }
+        }
+    }
+    return reclaimable;
 }
 
 [[nodiscard]] std::vector<PrefixHash> compute_prefix_hashes(std::span<const int32_t> prompt_tokens,
@@ -355,31 +485,166 @@ void PrefixCache::unpin_swa_super(SequenceKvState& seq, size_t super_idx) noexce
 }
 
 bool PrefixCache::evict_one_swa() {
-    if (swa_lru_.empty()) {
-        return false;
-    }
-    const PrefixHash victim = swa_lru_.back();
-    swa_lru_.pop_back();
-    if (const auto it = swa_map_.find(victim); it != swa_map_.end()) {
-        release_block_list(swa_arena_, it->second.block_ids);
-        swa_map_.erase(it);
-        ++swa_evictions_;
-    }
-    return true;
+    size_t ignored = 0U;
+    return evict_one_from_lru(swa_arena_, swa_map_, swa_lru_, swa_evictions_, ignored);
 }
 
 bool PrefixCache::evict_one_global() {
-    if (global_lru_.empty()) {
-        return false;
+    size_t ignored = 0U;
+    return evict_one_from_lru(global_arena_, global_map_, global_lru_, global_evictions_, ignored);
+}
+
+void PrefixCache::set_enabled(bool enabled) {
+    config_.enabled = enabled;
+    if (!enabled) {
+        clear();
     }
-    const PrefixHash victim = global_lru_.back();
-    global_lru_.pop_back();
-    if (const auto it = global_map_.find(victim); it != global_map_.end()) {
-        release_block_list(global_arena_, it->second.block_ids);
-        global_map_.erase(it);
-        ++global_evictions_;
+}
+
+warp_status_t PrefixCache::reconfigure(const PrefixCacheConfig& new_config) {
+    if (new_config.swa_layers < 0 || new_config.global_layers < 0 ||
+        (new_config.swa_layers > 0 && new_config.swa_block_tokens <= 0) ||
+        (new_config.global_layers > 0 && new_config.global_block_tokens <= 0)) {
+        return WARP_ERR_INVALID_ARG;
     }
-    return true;
+    if (swa_map_.size() != swa_lru_.size() || global_map_.size() != global_lru_.size()) {
+        return WARP_ERR_BUSY;
+    }
+    const bool geometry_changed =
+        (new_config.swa_layers != config_.swa_layers ||
+         new_config.global_layers != config_.global_layers ||
+         new_config.swa_window_size != config_.swa_window_size ||
+         new_config.swa_block_tokens != config_.swa_block_tokens ||
+         new_config.global_block_tokens != config_.global_block_tokens ||
+         new_config.swa_ring_capacity_tokens != config_.swa_ring_capacity_tokens);
+    if (!geometry_changed) {
+        set_enabled(new_config.enabled);
+        return WARP_OK;
+    }
+    clear();
+    config_ = new_config;
+    align_tokens_ = compute_align_tokens(config_);
+    swa_blocks_per_super_ = 0;
+    swa_ring_blocks_ = 0;
+    global_blocks_per_super_ = 0;
+    if (config_.swa_layers > 0 && config_.swa_block_tokens > 0) {
+        swa_blocks_per_super_ = align_tokens_ / config_.swa_block_tokens;
+        if (config_.swa_ring_capacity_tokens > 0) {
+            swa_ring_blocks_ = config_.swa_ring_capacity_tokens / config_.swa_block_tokens;
+        }
+    }
+    if (config_.global_layers > 0 && config_.global_block_tokens > 0) {
+        global_blocks_per_super_ = align_tokens_ / config_.global_block_tokens;
+    }
+    return WARP_OK;
+}
+
+size_t PrefixCache::evict_until_pages_at_most(size_t max_swa_pages, size_t max_global_pages) {
+    size_t total_reclaimed = 0U;
+    if (swa_arena_.valid() && swa_arena_.mapped_pages() > max_swa_pages) {
+        const size_t need = swa_arena_.mapped_pages() - max_swa_pages;
+        size_t empty = count_empty_mapped_pages(swa_arena_);
+        while (empty < need) {
+            size_t newly_empty = 0U;
+            if (!evict_one_from_lru(swa_arena_, swa_map_, swa_lru_, swa_evictions_, newly_empty)) {
+                break;
+            }
+            empty += newly_empty;
+        }
+        if (empty > 0U) {
+            if (const auto rec = swa_arena_.reclaim_empty_pages(need); rec.ok()) {
+                total_reclaimed += *rec.value;
+            }
+        }
+    }
+    if (global_arena_.valid() && global_arena_.mapped_pages() > max_global_pages) {
+        const size_t need = global_arena_.mapped_pages() - max_global_pages;
+        size_t empty = count_empty_mapped_pages(global_arena_);
+        while (empty < need) {
+            size_t newly_empty = 0U;
+            if (!evict_one_from_lru(global_arena_, global_map_, global_lru_, global_evictions_,
+                                    newly_empty)) {
+                break;
+            }
+            empty += newly_empty;
+        }
+        if (empty > 0U) {
+            if (const auto rec = global_arena_.reclaim_empty_pages(need); rec.ok()) {
+                total_reclaimed += *rec.value;
+            }
+        }
+    }
+    return total_reclaimed;
+}
+
+size_t PrefixCache::evict_unpinned_pages(size_t target_pages_to_reclaim) {
+    if (target_pages_to_reclaim == 0U) {
+        return 0U;
+    }
+    size_t reclaimed = 0U;
+    if (swa_arena_.valid()) {
+        size_t empty = count_empty_mapped_pages(swa_arena_);
+        while (empty < target_pages_to_reclaim) {
+            size_t newly_empty = 0U;
+            if (!evict_one_from_lru(swa_arena_, swa_map_, swa_lru_, swa_evictions_, newly_empty)) {
+                break;
+            }
+            empty += newly_empty;
+        }
+        if (empty > 0U) {
+            if (const auto rec = swa_arena_.reclaim_empty_pages(target_pages_to_reclaim);
+                rec.ok()) {
+                reclaimed += *rec.value;
+            }
+        }
+    }
+    if (reclaimed < target_pages_to_reclaim && global_arena_.valid()) {
+        const size_t remaining = target_pages_to_reclaim - reclaimed;
+        size_t empty = count_empty_mapped_pages(global_arena_);
+        while (empty < remaining) {
+            size_t newly_empty = 0U;
+            if (!evict_one_from_lru(global_arena_, global_map_, global_lru_, global_evictions_,
+                                    newly_empty)) {
+                break;
+            }
+            empty += newly_empty;
+        }
+        if (empty > 0U) {
+            if (const auto rec = global_arena_.reclaim_empty_pages(remaining); rec.ok()) {
+                reclaimed += *rec.value;
+            }
+        }
+    }
+    return reclaimed;
+}
+
+size_t PrefixCache::reclaimable_unpinned_pages() const noexcept {
+    return count_reclaimable_pages_for_arena(swa_arena_, swa_map_) +
+           count_reclaimable_pages_for_arena(global_arena_, global_map_);
+}
+
+size_t PrefixCache::reclaimable_unpinned_swa_blocks() const noexcept {
+    return count_reclaimable_unpinned_blocks(swa_arena_, swa_map_);
+}
+
+size_t PrefixCache::reclaimable_unpinned_global_blocks() const noexcept {
+    return count_reclaimable_unpinned_blocks(global_arena_, global_map_);
+}
+
+size_t PrefixCache::reclaimable_unpinned_blocks() const noexcept {
+    return reclaimable_unpinned_swa_blocks() + reclaimable_unpinned_global_blocks();
+}
+
+size_t PrefixCache::pinned_swa_blocks() const noexcept {
+    return count_pinned_blocks(swa_map_);
+}
+
+size_t PrefixCache::pinned_global_blocks() const noexcept {
+    return count_pinned_blocks(global_map_);
+}
+
+size_t PrefixCache::pinned_blocks() const noexcept {
+    return pinned_swa_blocks() + pinned_global_blocks();
 }
 
 VmmOutcome<uint32_t> PrefixCache::acquire_swa_block_with_eviction() {

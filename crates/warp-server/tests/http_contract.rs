@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,6 +32,7 @@ use warp_tokenizer::gemma4::{
 
 struct StubModel {
     model_id: String,
+    max_context_tokens: AtomicU32,
     vocab: Vec<Vec<u8>>,
     fail_with_fuel: bool,
     custom_template: Option<Gemma4Template>,
@@ -64,6 +65,7 @@ impl StubModel {
         vocab[107] = b"\n".to_vec();
         Self {
             model_id: model_id.to_owned(),
+            max_context_tokens: AtomicU32::new(4096),
             vocab,
             fail_with_fuel: false,
             custom_template: None,
@@ -77,7 +79,7 @@ impl ModelHandle for StubModel {
     }
 
     fn max_context_tokens(&self) -> u32 {
-        4096
+        self.max_context_tokens.load(Ordering::Acquire)
     }
 
     fn vocab_size(&self) -> usize {
@@ -152,15 +154,43 @@ struct MockBackend {
     answer_now_ids: Mutex<Vec<u64>>,
     submit_count: AtomicUsize,
     on_submit: Mutex<Option<SubmitHandler>>,
+    models_snapshot: Mutex<Vec<ModelQueryEntry>>,
     metrics_snapshot: Mutex<sys::warp_engine_metrics_t>,
 }
 
 impl MockBackend {
     fn new(model: StubModel) -> Arc<Self> {
+        let default_model_entry = ModelQueryEntry {
+            model_id: model.model_id.clone(),
+            residency: sys::WARP_RESIDENCY_VRAM_ACTIVE as u32,
+            max_batch: 4,
+            max_context_tokens: 4096,
+            in_flight_requests: 0,
+            vram_weights_bytes: 7_000_000_000,
+            vram_kv_bytes: 1_000_000,
+            vram_kv_budget_bytes: 2_684_354_560,
+            vram_gdn_bytes: 0,
+            vram_graphs_bytes: 67_108_864,
+            pinned_ram_bytes: 1_500_000_000,
+            host_mlocked_bytes: 0,
+            host_parked_bytes: 0,
+            is_mlocked: false,
+        };
         let metrics = sys::warp_engine_metrics_t {
             decode_steps: 42,
             vram_weights_bytes: 7_000_000_000,
             pinned_ram_peak_bytes: 1_500_000_000,
+            vram_scratch_bytes: 536_870_912,
+            vram_cuda_graphs_reserved_bytes: 201_326_592,
+            vram_cublaslt_workspace_bytes: 33_554_432,
+            vram_cublaslt_reserved_bytes: 33_554_432,
+            vram_mmu_overhead_bytes: 6_291_456,
+            pinned_driver_ram_overhead_bytes: 41_943_040,
+            vram_reservoir_used_bytes: 8_589_934_592,
+            vram_reservoir_free_bytes: 1_073_741_824,
+            host_parked_current_bytes: 0,
+            host_parked_peak_bytes: 2_585_356_288,
+            refused_capacity_total: 3,
             ..Default::default()
         };
         Arc::new(Self {
@@ -174,6 +204,7 @@ impl MockBackend {
             answer_now_ids: Mutex::new(Vec::new()),
             submit_count: AtomicUsize::new(0),
             on_submit: Mutex::new(None),
+            models_snapshot: Mutex::new(vec![default_model_entry]),
             metrics_snapshot: Mutex::new(metrics),
         })
     }
@@ -243,18 +274,7 @@ impl InferenceBackend for SharedMockBackend {
         if self.0.fail_models_query.load(Ordering::Acquire) {
             return Err(ApiError::internal("simulated models_query failure"));
         }
-        Ok(vec![ModelQueryEntry {
-            model_id: self.0.model.model_id.clone(),
-            residency: sys::WARP_RESIDENCY_VRAM_ACTIVE as u32,
-            max_batch: 4,
-            max_context_tokens: 4096,
-            in_flight_requests: 0,
-            vram_weights_bytes: 7_000_000_000,
-            vram_kv_bytes: 1_000_000,
-            pinned_ram_bytes: 1_500_000_000,
-            host_mlocked_bytes: 0,
-            is_mlocked: false,
-        }])
+        Ok(self.0.models_snapshot.lock().expect("lock").clone())
     }
 
     fn engine_metrics(&self) -> Result<sys::warp_engine_metrics_t, ApiError> {
@@ -731,7 +751,22 @@ async fn ops_answer_now_404_models_and_metrics_render_all_23_engine_fields() {
         "warp_engine_llg_mask_count",
         "warp_engine_llg_reject_count",
         "warp_engine_llg_ff_tokens_total",
+        "warp_engine_vram_scratch_bytes 536870912",
+        "warp_engine_vram_cuda_graphs_reserved_bytes 201326592",
+        "warp_engine_vram_cublaslt_workspace_bytes 33554432",
+        "warp_engine_vram_cublaslt_reserved_bytes 33554432",
+        "warp_engine_vram_mmu_overhead_bytes 6291456",
+        "warp_engine_pinned_driver_ram_overhead_bytes 41943040",
+        "warp_engine_vram_reservoir_used_bytes 8589934592",
+        "warp_engine_vram_reservoir_free_bytes 1073741824",
+        "warp_engine_host_parked_current_bytes 0",
+        "warp_engine_host_parked_peak_bytes 2585356288",
+        "warp_engine_refused_capacity_total 3",
         "warp_model_residency{model=\"gemma4:12b-it-qat\"} 1",
+        "warp_model_vram_kv_budget_bytes{model=\"gemma4:12b-it-qat\"} 2684354560",
+        "warp_model_vram_gdn_bytes{model=\"gemma4:12b-it-qat\"} 0",
+        "warp_model_vram_graphs_bytes{model=\"gemma4:12b-it-qat\"} 67108864",
+        "warp_model_host_parked_bytes{model=\"gemma4:12b-it-qat\"} 0",
         "warp_http_active_requests",
     ] {
         assert!(
@@ -2229,6 +2264,17 @@ fn loaded_model_and_state_cpu_helpers_from_synthetic_warp() {
         .expect("LoadedModel loads from synthetic .warp");
     assert_eq!(loaded.model_id(), "meta-model");
     assert_eq!(loaded.max_context_tokens(), 32768);
+    assert_eq!(loaded.max_batch(), 4);
+    loaded.update_limits(8192, 2);
+    assert_eq!(loaded.max_context_tokens(), 8192);
+    assert_eq!(loaded.max_batch(), 2);
+    // Zero values preserve existing limits.
+    loaded.update_limits(0, 0);
+    assert_eq!(loaded.max_context_tokens(), 8192);
+    assert_eq!(loaded.max_batch(), 2);
+    loaded.update_limits(32768, 4);
+    assert_eq!(loaded.max_context_tokens(), 32768);
+    assert_eq!(loaded.max_batch(), 4);
     assert!(loaded.vocab_size() > 500);
     assert!((loaded.default_temperature() - 0.6).abs() < 1e-6);
     assert_eq!(loaded.default_top_k(), 32);
@@ -2370,4 +2416,207 @@ fn loaded_model_and_state_cpu_helpers_from_synthetic_warp() {
     let fields = EventFields::from(&raw_ev);
     assert_eq!(fields.token_id, 10);
     assert_eq!(fields.aux_u32, 7);
+}
+
+#[tokio::test]
+async fn chat_route_reads_live_atomic_max_context_on_every_request() {
+    let backend = MockBackend::new(StubModel::new("test-model"));
+    let (app, state) = make_app(
+        Arc::clone(&backend),
+        SecurityConfig::default(),
+        ServerRuntimeConfig::default(),
+    );
+
+    // Without live WarpRuntime attached, AppState reconfigure/refresh helpers return UNSUPPORTED.
+    assert!(state.runtime().is_none());
+    assert_eq!(
+        state
+            .reconfigure_model(&warp_ffi::WarpModelConfig::reconfigure("test-model"))
+            .unwrap_err()
+            .error
+            .status(),
+        sys::WARP_ERR_UNSUPPORTED
+    );
+    assert_eq!(
+        state.refresh_model_limits().unwrap_err().status(),
+        sys::WARP_ERR_UNSUPPORTED
+    );
+
+    let payload = json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    // StubModel emits 4 prompt tokens; succeeds at 4096.
+    let resp = app
+        .clone()
+        .oneshot(post_json_req("/v1/chat/completions", payload.clone()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Shrinking live atomic max_context_tokens to 3 immediately rejects the next request.
+    backend.model.max_context_tokens.store(3, Ordering::Release);
+    let resp = app
+        .clone()
+        .oneshot(post_json_req("/v1/chat/completions", payload.clone()))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(val["error"]["code"], "context_length_exceeded");
+
+    // Expanding live atomic max_context_tokens back to 8192 immediately admits again.
+    backend
+        .model
+        .max_context_tokens
+        .store(8192, Ordering::Release);
+    let resp = app
+        .oneshot(post_json_req("/v1/chat/completions", payload))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+async fn wait_for_submitted(
+    held_txs: &Mutex<Vec<mpsc::UnboundedSender<MockEvent>>>,
+    notify: &Notify,
+    target: usize,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let notified = notify.notified();
+            if held_txs.lock().expect("lock").len() >= target {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("timed out waiting for concurrent requests to enter backend");
+}
+
+#[tokio::test]
+async fn admission_capacity_grows_on_live_max_batch_expansion() {
+    let backend = MockBackend::new(StubModel::new("test-model"));
+    backend.models_snapshot.lock().expect("lock")[0].max_batch = 1;
+
+    let held_txs: Arc<Mutex<Vec<mpsc::UnboundedSender<MockEvent>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let submitted_notify = Arc::new(Notify::new());
+    let held_for_cb = Arc::clone(&held_txs);
+    let notify_for_cb = Arc::clone(&submitted_notify);
+    backend.set_submit_handler(move |_params, tx| {
+        held_for_cb.lock().expect("lock").push(tx);
+        notify_for_cb.notify_waiters();
+    });
+
+    let runtime_cfg = ServerRuntimeConfig {
+        max_concurrency: 1,
+        ..ServerRuntimeConfig::default()
+    };
+    let (app, state) = make_app(Arc::clone(&backend), SecurityConfig::default(), runtime_cfg);
+    assert_eq!(state.admission_capacity(), 1);
+    assert_eq!(state.admission.available_permits(), 1);
+
+    let payload = json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    // 1. At startup max_concurrency = 1, hold 1 request in-flight and verify a 2nd gets 503.
+    let mut handles = vec![tokio::spawn(
+        app.clone()
+            .oneshot(post_json_req("/v1/chat/completions", payload.clone())),
+    )];
+    wait_for_submitted(&held_txs, &submitted_notify, 1).await;
+    assert_eq!(state.admission.available_permits(), 0);
+
+    let resp_busy = app
+        .clone()
+        .oneshot(post_json_req("/v1/chat/completions", payload.clone()))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp_busy).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(val["error"]["code"], "capacity_exceeded");
+
+    // 2. Hot-expand live max_batch from 1 -> 4 while Request 1 is still in-flight.
+    //    CAS must add exactly (4 - 1) = 3 permits so available_permits becomes 3 (not 4).
+    backend.models_snapshot.lock().expect("lock")[0].max_batch = 4;
+    state.sync_admission_capacity();
+    assert_eq!(state.admission_capacity(), 4);
+    assert_eq!(state.admission.available_permits(), 3);
+
+    // 3. Admit 3 more concurrent requests alongside Request 1 -> all 4 execute concurrently!
+    for _ in 0..3 {
+        handles.push(tokio::spawn(
+            app.clone()
+                .oneshot(post_json_req("/v1/chat/completions", payload.clone())),
+        ));
+    }
+    wait_for_submitted(&held_txs, &submitted_notify, 4).await;
+    assert_eq!(state.admission.available_permits(), 0);
+
+    // A 5th concurrent request while all 4 permits are held still fails fast with 503.
+    let resp_fifth = app
+        .clone()
+        .oneshot(post_json_req("/v1/chat/completions", payload))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp_fifth).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(val["error"]["code"], "capacity_exceeded");
+
+    // Release all 4 held requests and confirm every one completes 200 OK and returns its permit.
+    for tx in held_txs.lock().expect("lock").drain(..) {
+        let _ = tx.send(token_event(10, false, sys::WARP_FINISH_NONE));
+        let _ = tx.send(token_event(106, true, sys::WARP_FINISH_STOP));
+    }
+    for h in handles {
+        let resp = h.await.unwrap().unwrap();
+        let (st, val) = read_json(resp).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(val["choices"][0]["message"]["content"], "Hello");
+    }
+    assert_eq!(state.admission_capacity(), 4);
+    assert_eq!(state.admission.available_permits(), 4);
+
+    // 4. Co-resident active models sum their max_batch while RAM-parked models are excluded.
+    {
+        let mut models = backend.models_snapshot.lock().expect("lock");
+        models.push(ModelQueryEntry {
+            model_id: "pplx-decider:4b".to_owned(),
+            residency: sys::WARP_RESIDENCY_VRAM_ACTIVE as u32,
+            max_batch: 2,
+            max_context_tokens: 4096,
+            ..Default::default()
+        });
+        models.push(ModelQueryEntry {
+            model_id: "parked-model".to_owned(),
+            residency: sys::WARP_RESIDENCY_RAM_PARKED as u32,
+            max_batch: 8,
+            max_context_tokens: 4096,
+            ..Default::default()
+        });
+    }
+    state.sync_admission_capacity();
+    assert_eq!(state.admission_capacity(), 6);
+    assert_eq!(state.admission.available_permits(), 6);
+
+    // 5. Shrinking live max_batch never underflows or shrinks admission_capacity (C++ enforces shrink).
+    {
+        let mut models = backend.models_snapshot.lock().expect("lock");
+        models.truncate(1);
+        models[0].max_batch = 1;
+    }
+    state.sync_admission_capacity();
+    assert_eq!(state.admission_capacity(), 6);
+    assert_eq!(state.admission.available_permits(), 6);
+
+    // 6. Transient models_query failure is a safe no-op.
+    backend.fail_models_query.store(true, Ordering::Release);
+    state.sync_admission_capacity();
+    assert_eq!(state.admission_capacity(), 6);
+    assert_eq!(state.admission.available_permits(), 6);
 }

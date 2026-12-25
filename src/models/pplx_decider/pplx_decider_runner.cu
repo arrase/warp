@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -789,6 +790,7 @@ slice_tiles_for_q_chunk(std::span<const attn::AttnNonPagedQTileDesc> full_tiles,
 
 struct FastSingleShotState {
     const PplxDecider4bWeights& w;
+    kernels::RopeTab rope_tab{};
     ScratchArena& scratch;
     cudaStream_t stream = nullptr;
     cudaStream_t aux_stream = nullptr;
@@ -1231,7 +1233,7 @@ struct FastSingleShotState {
                 .head_dim = cfg.head_dim,
                 .eps = cfg.rms_norm_eps,
                 .weight_offset = kQwenNormWeightOffset,
-                .rope_tab = w.rope_tab(),
+                .rope_tab = ctx.rope_tab,
             };
             if (const warp_status_t st = attn::attn_qkv_prep_gated_bf16(prep, stream);
                 st != WARP_OK) {
@@ -1471,7 +1473,7 @@ struct FastSingleShotState {
             .head_dim = cfg.head_dim,
             .eps = cfg.rms_norm_eps,
             .weight_offset = kQwenNormWeightOffset,
-            .rope_tab = w.rope_tab(),
+            .rope_tab = ctx.rope_tab,
         };
         if (const warp_status_t st = attn::attn_qkv_prep_gated_bf16(prep, stream); st != WARP_OK) {
             return st;
@@ -1935,12 +1937,11 @@ struct ChunkedTileSlice {
     int32_t tile_count = 0;
 };
 
-[[nodiscard]] warp_status_t run_chunked_kv_prep(const PplxDecider4bWeights& w,
-                                                const PplxLayerWeights& lw, const __nv_bfloat16* h,
-                                                int total_tokens, const int32_t* d_positions,
-                                                __nv_bfloat16* d_k, __nv_bfloat16* d_v,
-                                                ScratchArena& scratch,
-                                                cudaStream_t stream) noexcept {
+[[nodiscard]] warp_status_t
+run_chunked_kv_prep(const PplxDecider4bWeights& w, const PplxLayerWeights& lw,
+                    const __nv_bfloat16* h, int total_tokens, const int32_t* d_positions,
+                    const kernels::RopeTab& rope_tab, __nv_bfloat16* d_k, __nv_bfloat16* d_v,
+                    ScratchArena& scratch, cudaStream_t stream) noexcept {
     const PplxDecider4bConfig& cfg = w.config();
     const int64_t kv_cols =
         static_cast<int64_t>(cfg.num_key_value_heads) * static_cast<int64_t>(cfg.head_dim);
@@ -2018,7 +2019,7 @@ struct ChunkedTileSlice {
             .head_dim = cfg.head_dim,
             .eps = cfg.rms_norm_eps,
             .weight_offset = kQwenNormWeightOffset,
-            .rope_tab = w.rope_tab(),
+            .rope_tab = rope_tab,
         };
         if (const warp_status_t st = attn::attn_qkv_prep_gated_bf16(kprep, stream); st != WARP_OK) {
             return st;
@@ -2029,9 +2030,9 @@ struct ChunkedTileSlice {
 
 [[nodiscard]] warp_status_t run_chunked_full_attn_layer(
     const PplxDecider4bWeights& w, const PplxLayerWeights& lw, __nv_bfloat16* h, int total_tokens,
-    const int32_t* d_positions, const attn::AttnNonPagedQTileDesc* d_chunk_tiles,
-    std::span<const ChunkedTileSlice> q_chunks, const attn::AttnNonPagedConfig& attn_cfg,
-    ScratchArena& scratch, cudaStream_t stream) noexcept {
+    const int32_t* d_positions, const kernels::RopeTab& rope_tab,
+    const attn::AttnNonPagedQTileDesc* d_chunk_tiles, std::span<const ChunkedTileSlice> q_chunks,
+    const attn::AttnNonPagedConfig& attn_cfg, ScratchArena& scratch, cudaStream_t stream) noexcept {
     const PplxDecider4bConfig& cfg = w.config();
     const int64_t q_proj_cols =
         static_cast<int64_t>(cfg.num_attention_heads) * static_cast<int64_t>(cfg.head_dim) * 2LL;
@@ -2049,8 +2050,8 @@ struct ChunkedTileSlice {
         return WARP_ERR_OUT_OF_MEMORY;
     }
 
-    if (const warp_status_t st =
-            run_chunked_kv_prep(w, lw, h, total_tokens, d_positions, d_k, d_v, scratch, stream);
+    if (const warp_status_t st = run_chunked_kv_prep(w, lw, h, total_tokens, d_positions, rope_tab,
+                                                     d_k, d_v, scratch, stream);
         st != WARP_OK) {
         return st;
     }
@@ -2127,7 +2128,7 @@ struct ChunkedTileSlice {
             .head_dim = cfg.head_dim,
             .eps = cfg.rms_norm_eps,
             .weight_offset = kQwenNormWeightOffset,
-            .rope_tab = w.rope_tab(),
+            .rope_tab = rope_tab,
         };
         if (const warp_status_t st = attn::attn_qkv_prep_gated_bf16(qprep, stream); st != WARP_OK) {
             return st;
@@ -2166,8 +2167,8 @@ struct ChunkedTileSlice {
 
 [[nodiscard]] warp_status_t run_chunked_layer31_prune_last(
     const PplxDecider4bWeights& w, const __nv_bfloat16* h, int total_tokens, int num_q,
-    const int32_t* d_positions, const int32_t* d_markers, const int32_t* d_pos_sel,
-    const attn::AttnNonPagedQTileDesc* d_prune_tiles, int num_prune_tiles,
+    const int32_t* d_positions, const kernels::RopeTab& rope_tab, const int32_t* d_markers,
+    const int32_t* d_pos_sel, const attn::AttnNonPagedQTileDesc* d_prune_tiles, int num_prune_tiles,
     const attn::AttnNonPagedConfig& attn_cfg, float* d_logits_f32, const PplxTraceHooks* trace,
     ScratchArena& scratch, cudaStream_t stream) noexcept {
     const PplxDecider4bConfig& cfg = w.config();
@@ -2188,8 +2189,8 @@ struct ChunkedTileSlice {
         return WARP_ERR_OUT_OF_MEMORY;
     }
 
-    if (const warp_status_t st =
-            run_chunked_kv_prep(w, lw, h, total_tokens, d_positions, d_k, d_v, scratch, stream);
+    if (const warp_status_t st = run_chunked_kv_prep(w, lw, h, total_tokens, d_positions, rope_tab,
+                                                     d_k, d_v, scratch, stream);
         st != WARP_OK) {
         return st;
     }
@@ -2240,7 +2241,7 @@ struct ChunkedTileSlice {
         .head_dim = cfg.head_dim,
         .eps = cfg.rms_norm_eps,
         .weight_offset = kQwenNormWeightOffset,
-        .rope_tab = w.rope_tab(),
+        .rope_tab = rope_tab,
     };
     if (const warp_status_t st = attn::attn_qkv_prep_gated_bf16(qprep, stream); st != WARP_OK) {
         return st;
@@ -2412,11 +2413,25 @@ PplxDecider4bRunner::create(const PplxDecider4bOptions& options) {
 }
 
 core::ClassifyModelSpec PplxDecider4bRunner::spec() const noexcept {
-    return weights_->spec();
+    core::ClassifyModelSpec s = weights_->spec();
+    s.pinned_ram_bytes += static_cast<uint64_t>(graph_io_pinned_.mapped_size());
+    return s;
 }
 
 VirtualArena* PplxDecider4bRunner::weight_arena() noexcept {
     return &weights_->weight_arena();
+}
+
+std::vector<VirtualArena*> PplxDecider4bRunner::weight_arenas() {
+    if (VirtualArena* arena = weight_arena(); arena != nullptr && arena->valid()) {
+        return {arena};
+    }
+    return {};
+}
+
+warp_status_t PplxDecider4bRunner::on_before_park() {
+    clear_graph_cache();
+    return WARP_OK;
 }
 
 void PplxDecider4bRunner::on_weights_parked() noexcept {
@@ -2425,6 +2440,54 @@ void PplxDecider4bRunner::on_weights_parked() noexcept {
 
 warp_status_t PplxDecider4bRunner::on_weights_reactivated() noexcept {
     weights_parked_ = false;
+    return WARP_OK;
+}
+
+uint64_t PplxDecider4bRunner::graphs_reserved_bytes() const noexcept {
+    uint64_t total = 0ULL;
+    for (const auto& [bucket, entry] : graph_cache_) {
+        (void)bucket;
+        if (entry.budget_reserved) {
+            total += kEstimatedBytesPerGraph;
+        }
+    }
+    return total;
+}
+
+uint64_t PplxDecider4bRunner::persistent_scratch_bytes() const noexcept {
+    return weights_ ? weights_->persistent_scratch_bytes() : 0ULL;
+}
+
+warp_status_t PplxDecider4bRunner::reconfigure(uint32_t max_context_tokens,
+                                               bool enable_cuda_graphs) {
+    if (!weights_) {
+        return WARP_ERR_INTERNAL;
+    }
+    const PplxDecider4bConfig& cfg = weights_->config();
+    if (max_context_tokens == 0U ||
+        max_context_tokens > static_cast<uint32_t>(cfg.max_position_embeddings)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    core::PipelineARuntime& rt = weights_->runtime();
+    if (const cudaError_t err = cudaSetDevice(rt.device_index()); err != cudaSuccess) {
+        return cuda_to_warp(err);
+    }
+
+    if (max_context_tokens != weights_->spec().max_context_tokens ||
+        weights_->rope_tab().hi == nullptr) {
+        clear_graph_cache();
+        if (const warp_status_t st = weights_->reconfigure_rope(
+                static_cast<int>(max_context_tokens), rt.compute_stream());
+            st != WARP_OK) {
+            return st;
+        }
+    }
+
+    if (!enable_cuda_graphs) {
+        clear_graph_cache();
+    }
+    enable_cuda_graphs_ = enable_cuda_graphs;
     return WARP_OK;
 }
 
@@ -2442,6 +2505,9 @@ warp_status_t PplxDecider4bRunner::run_classify_ext(const core::ClassifyRunInput
     }
     if (weights_parked_) {
         return WARP_ERR_BUSY;
+    }
+    if (weights_->rope_tab().hi == nullptr) {
+        return WARP_ERR_CUDA;
     }
     if (const warp_status_t val_st =
             validate_classify_input(input, weights_->config(), weights_->spec().max_context_tokens);
@@ -2544,6 +2610,7 @@ PplxDecider4bRunner::capture_short_bucket_graph(int bucket_m,
 
     const FastSingleShotState ss{
         .w = *weights_,
+        .rope_tab = weights_->rope_tab(),
         .scratch = scratch,
         .stream = stream,
         .aux_stream = aux_stream_,
@@ -2848,6 +2915,7 @@ warp_status_t PplxDecider4bRunner::run_eager(const core::ClassifyRunInput& input
 
         const FastSingleShotState ss{
             .w = *weights_,
+            .rope_tab = weights_->rope_tab(),
             .scratch = scratch,
             .stream = stream,
             .aux_stream = aux_stream_,
@@ -2968,8 +3036,8 @@ warp_status_t PplxDecider4bRunner::run_eager(const core::ClassifyRunInput& input
                 }
             } else {
                 if (const warp_status_t st = run_chunked_full_attn_layer(
-                        *weights_, lw, h, total_t, d_positions, d_chunk_tiles, q_chunks, attn_cfg,
-                        scratch, stream);
+                        *weights_, lw, h, total_t, d_positions, weights_->rope_tab(), d_chunk_tiles,
+                        q_chunks, attn_cfg, scratch, stream);
                     st != WARP_OK) {
                     return st;
                 }
@@ -2989,9 +3057,9 @@ warp_status_t PplxDecider4bRunner::run_eager(const core::ClassifyRunInput& input
 
         if (prune_last_layer) {
             if (const warp_status_t st = run_chunked_layer31_prune_last(
-                    *weights_, h, total_t, num_q, d_positions, d_markers, d_pos_sel, d_prune_tiles,
-                    static_cast<int>(h_prune_tiles.size()), attn_cfg, d_logits, trace, scratch,
-                    stream);
+                    *weights_, h, total_t, num_q, d_positions, weights_->rope_tab(), d_markers,
+                    d_pos_sel, d_prune_tiles, static_cast<int>(h_prune_tiles.size()), attn_cfg,
+                    d_logits, trace, scratch, stream);
                 st != WARP_OK) {
                 return st;
             }

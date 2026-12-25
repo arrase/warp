@@ -429,7 +429,25 @@ warp_status_t KvArena::replace_mapped_page(size_t page_idx) {
 }
 
 void KvArena::set_max_pages(size_t max_pages) noexcept {
-    max_pages_ = max_pages;
+    max_pages_ = std::min(max_pages, pages_.size());
+}
+
+warp_status_t KvArena::shrink_to_max_pages(size_t new_max_pages) {
+    if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
+        return ready;
+    }
+    const size_t target = std::min(new_max_pages, pages_.size());
+    if (arena_.mapped_pages() > target) {
+        const auto rec = reclaim_empty_pages(arena_.mapped_pages() - target);
+        if (!rec.ok()) {
+            return rec.status;
+        }
+        if (arena_.mapped_pages() > target) {
+            return WARP_ERR_BUSY;
+        }
+    }
+    max_pages_ = target;
+    return WARP_OK;
 }
 
 void KvArena::reset() noexcept {

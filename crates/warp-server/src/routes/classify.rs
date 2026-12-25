@@ -318,7 +318,7 @@ async fn handle_classify(
     let req_guard = ClassifyRequestGuard::new(Arc::clone(&state), permit, request_start);
 
     // 3. Encode & plan on tokenizer_pool (inline for short prompts <= 512 B).
-    let max_context = model.max_context_tokens.max(1) as usize;
+    let max_context = model.max_context_tokens().max(1) as usize;
     let classify_req = Arc::new(parsed.request);
     let model_for_pool = Arc::clone(&model);
     let req_for_pool = Arc::clone(&classify_req);

@@ -218,6 +218,14 @@ warp_add_gpu_test(
 )
 set_tests_properties(test_bench_l2_gpu PROPERTIES RUN_SERIAL TRUE)
 
+warp_add_gpu_test(
+  NAME test_memory_governor_gpu
+  SOURCES test_memory_governor_gpu.cu
+  LIBS warp_core warp_core_host warp_prober warp_vmm
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_memory_governor_gpu PROPERTIES RUN_SERIAL TRUE)
+
 add_executable(test_c99_abi_gpu
   test_c99_abi_gpu.c
 )

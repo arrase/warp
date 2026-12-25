@@ -536,5 +536,368 @@ TEST(PrefixCacheTest, CrossArenaReclaimsEmptyPeerPagesBeforeEvictionWithEmptyLru
     driver.expect_zero_leaks();
 }
 
+TEST(PrefixCacheTest, SetEnabledReconfigureAndPinnedVsUnpinnedAccounting) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x18U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa_arena = make_arena_or_fail(*res, quiescer, 8U);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig cfg{};
+        cfg.swa_layers = 1;
+        cfg.global_layers = 1;
+        cfg.swa_window_size = 1024;
+        cfg.swa_block_tokens = 8;
+        cfg.global_block_tokens = 64;
+        cfg.swa_ring_capacity_tokens = 1536;
+        cfg.enabled = true;
+
+        PrefixCache cache(cfg, swa_arena, global_arena);
+
+        // Prompt A (256 tokens -> 4 super-blocks = 32 SWA blocks = 1 full page, 4 Global blocks).
+        // Prompt B (256 tokens, disjoint -> 4 super-blocks = 32 SWA blocks = 2nd full page, 4 Global).
+        const std::vector<int32_t> prompt_a = make_token_seq(256, 100);
+        const std::vector<int32_t> prompt_b = make_token_seq(256, 5000);
+        SequenceKvState seq_a{};
+        ASSERT_EQ(cache.allocate_blocks_for_range(seq_a, 0, 256), WARP_OK);
+        ASSERT_EQ(cache.publish_prefix_blocks(seq_a, prompt_a, 256), WARP_OK);
+        cache.release_sequence(seq_a);
+
+        SequenceKvState seq_b{};
+        ASSERT_EQ(cache.allocate_blocks_for_range(seq_b, 0, 256), WARP_OK);
+        ASSERT_EQ(cache.publish_prefix_blocks(seq_b, prompt_b, 256), WARP_OK);
+        cache.release_sequence(seq_b);
+
+        EXPECT_EQ(swa_arena.mapped_pages(), 2U);
+        EXPECT_EQ(global_arena.mapped_pages(), 1U);
+        EXPECT_EQ(cache.reclaimable_unpinned_swa_blocks(), 64U);
+        EXPECT_EQ(cache.reclaimable_unpinned_global_blocks(), 8U);
+        EXPECT_EQ(cache.reclaimable_unpinned_blocks(), 72U);
+        EXPECT_EQ(cache.pinned_swa_blocks(), 0U);
+        EXPECT_EQ(cache.pinned_global_blocks(), 0U);
+        EXPECT_EQ(cache.pinned_blocks(), 0U);
+        EXPECT_EQ(cache.reclaimable_unpinned_pages(), 3U);
+
+        // Pin prompt A's first 192 tokens (3 super-blocks = 24 SWA blocks on page 0, 3 Global on
+        // page 0). SWA page 0 has pinned blocks (NOT reclaimable); SWA page 1 is 100% unpinned
+        // (1 reclaimable page); Global page 0 mixes pinned + unpinned (NOT reclaimable).
+        SequenceKvState seq_pin{};
+        ASSERT_EQ(cache.lookup_and_pin(prompt_a, seq_pin), 192);
+        EXPECT_EQ(cache.pinned_swa_blocks(), 24U);
+        EXPECT_EQ(cache.pinned_global_blocks(), 3U);
+        EXPECT_EQ(cache.pinned_blocks(), 27U);
+        EXPECT_EQ(cache.reclaimable_unpinned_swa_blocks(), 40U);
+        EXPECT_EQ(cache.reclaimable_unpinned_global_blocks(), 5U);
+        EXPECT_EQ(cache.reclaimable_unpinned_pages(), 1U);
+
+        // Red control: reconfigure while entries are pinned MUST fail with WARP_ERR_BUSY.
+        EXPECT_EQ(cache.reconfigure(cfg), WARP_ERR_BUSY);
+
+        // Disabling PrefixCache evicts unpinned LRU and reclaims SWA page 1, keeping pinned intact.
+        cache.set_enabled(false);
+        EXPECT_FALSE(cache.config().enabled);
+        EXPECT_EQ(swa_arena.mapped_pages(), 1U);
+        EXPECT_EQ(cache.pinned_blocks(), 27U);
+        EXPECT_EQ(cache.reclaimable_unpinned_blocks(), 0U);
+
+        // Release pinned sequence -> its blocks return to LRU, then clear/reconfigure succeeds.
+        cache.release_sequence(seq_pin);
+        cache.clear();
+        EXPECT_EQ(swa_arena.mapped_pages(), 0U);
+        EXPECT_EQ(global_arena.mapped_pages(), 0U);
+
+        PrefixCacheConfig updated = cfg;
+        updated.swa_ring_capacity_tokens = 1600;
+        updated.enabled = true;
+        ASSERT_EQ(cache.reconfigure(updated), WARP_OK);
+        EXPECT_EQ(cache.swa_ring_blocks(), 200);
+        EXPECT_TRUE(cache.config().enabled);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(PrefixCacheTest, EvictUntilPagesAtMostAndEvictUnpinnedPagesSwaFirst) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x19U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa_arena = make_arena_or_fail(*res, quiescer, 8U);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig cfg{};
+        cfg.swa_layers = 1;
+        cfg.global_layers = 8; // 8 global blocks per super-block -> 4 super-blocks = 1 full page
+        cfg.swa_window_size = 1024;
+        cfg.swa_block_tokens = 8;
+        cfg.global_block_tokens = 64;
+        cfg.swa_ring_capacity_tokens = 1536;
+        cfg.enabled = true;
+
+        PrefixCache cache(cfg, swa_arena, global_arena);
+
+        // Publish 4 disjoint 256-token prompts: each fills 1 SWA page (32 blocks) + 1 Global page
+        // (32 blocks) -> 4 mapped SWA pages and 4 mapped Global pages.
+        std::vector<std::vector<int32_t>> prompts;
+        for (int p = 0; p < 4; ++p) {
+            prompts.push_back(make_token_seq(256, 10000 + (p * 1000)));
+            SequenceKvState seq{};
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq, 0, 256), WARP_OK);
+            ASSERT_EQ(cache.publish_prefix_blocks(seq, prompts.back(), 256), WARP_OK);
+            cache.release_sequence(seq);
+        }
+        ASSERT_EQ(swa_arena.mapped_pages(), 4U);
+        ASSERT_EQ(global_arena.mapped_pages(), 4U);
+
+        // Shrink both arenas via evict_until_pages_at_most(2, 3) -> single batched quiesce per
+        // arena, preserving the remaining warm LRU entries!
+        const uint64_t syncs_before = driver.sync_calls();
+        const size_t reclaimed = cache.evict_until_pages_at_most(2U, 3U);
+        EXPECT_EQ(reclaimed, 3U); // 2 SWA + 1 Global
+        EXPECT_EQ(swa_arena.mapped_pages(), 2U);
+        EXPECT_EQ(global_arena.mapped_pages(), 3U);
+        EXPECT_LE(driver.sync_calls() - syncs_before, 2ULL);
+        EXPECT_GT(cache.stats().swa_lru_groups, 0U);
+        EXPECT_GT(cache.stats().global_lru_groups, 0U);
+
+        // Pin one remaining prompt's prefix so its pages cannot be evicted.
+        SequenceKvState pinned{};
+        const int hit = cache.lookup_and_pin(prompts.back(), pinned);
+        ASSERT_EQ(hit, 192);
+        const size_t pinned_before = cache.pinned_blocks();
+        ASSERT_GT(pinned_before, 0U);
+
+        // Ask evict_unpinned_pages(3) -> evicts SWA-first then Global, never touching pinned!
+        const uint64_t swa_ev_before = cache.stats().swa_evictions;
+        const size_t got = cache.evict_unpinned_pages(3U);
+        EXPECT_EQ(got, 3U); // 1 remaining unpinned SWA page + 2 unpinned Global pages
+        EXPECT_GT(cache.stats().swa_evictions, swa_ev_before);
+        EXPECT_EQ(cache.pinned_blocks(), pinned_before);
+        EXPECT_EQ(swa_arena.mapped_pages(), 1U);
+        EXPECT_EQ(global_arena.mapped_pages(), 1U);
+
+        cache.release_sequence(pinned);
+        cache.clear();
+        EXPECT_EQ(swa_arena.mapped_pages(), 0U);
+        EXPECT_EQ(global_arena.mapped_pages(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(PrefixCacheTest, KvArenaShrinkToMaxPagesAndScratchEncoderBorrowReclaimCallback) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x1AU)), WARP_OK);
+    {
+        // Tight reservoir: 1 Zero-Page + 4 physical data pages (2 slab + 2 shared KV/Encoder).
+        auto res = create_reservoir_or_fail(driver, 5ULL);
+        ASSERT_NE(res, nullptr);
+
+        auto scratch_out =
+            ScratchArena::create(*res, quiescer,
+                                 ScratchArenaConfig{.slab_bytes = 2ULL * kVmmPageBytes,
+                                                    .encoder_region_bytes = 4ULL * kVmmPageBytes});
+        ASSERT_TRUE(scratch_out.ok());
+        ScratchArena scratch = std::move(*scratch_out.value);
+
+        KvArena swa_arena = make_arena_or_fail(*res, quiescer, 4U);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 4U);
+
+        // set_max_pages clamps to total_virtual_pages().
+        swa_arena.set_max_pages(999U);
+        EXPECT_EQ(swa_arena.max_pages(), swa_arena.total_virtual_pages());
+
+        PrefixCacheConfig cfg{};
+        cfg.swa_layers = 1;
+        cfg.global_layers = 0;
+        cfg.swa_window_size = 1024;
+        cfg.swa_block_tokens = 8;
+        cfg.global_block_tokens = 64;
+        cfg.swa_ring_capacity_tokens = 1536;
+        cfg.enabled = true;
+        PrefixCache cache(cfg, swa_arena, global_arena);
+
+        // Fill the remaining 2 reservoir pages with unpinned SWA PrefixCache entries.
+        const std::vector<int32_t> p1 = make_token_seq(256, 100);
+        const std::vector<int32_t> p2 = make_token_seq(256, 5000);
+        SequenceKvState s1{};
+        ASSERT_EQ(cache.allocate_blocks_for_range(s1, 0, 256), WARP_OK);
+        ASSERT_EQ(cache.publish_prefix_blocks(s1, p1, 256), WARP_OK);
+        cache.release_sequence(s1);
+
+        SequenceKvState s2{};
+        ASSERT_EQ(cache.allocate_blocks_for_range(s2, 0, 256), WARP_OK);
+        ASSERT_EQ(cache.publish_prefix_blocks(s2, p2, 256), WARP_OK);
+        cache.release_sequence(s2);
+        ASSERT_EQ(swa_arena.mapped_pages(), 2U);
+
+        // Red control: shrink_to_max_pages(1) fails with WARP_ERR_BUSY while 2 pages hold blocks,
+        // leaving max_pages() unchanged!
+        const size_t max_before = swa_arena.max_pages();
+        EXPECT_EQ(swa_arena.shrink_to_max_pages(1U), WARP_ERR_BUSY);
+        EXPECT_EQ(swa_arena.max_pages(), max_before);
+
+        // Wire ScratchArena's encoder borrow reclaim callback to evict unpinned KV pages on OOM.
+        uint32_t reclaim_cb_calls = 0U;
+        scratch.set_encoder_borrow_reclaim_callback([&](size_t needed_pages) -> warp_status_t {
+            ++reclaim_cb_calls;
+            const size_t freed = cache.evict_unpinned_pages(needed_pages);
+            return (freed > 0U) ? WARP_OK : WARP_REFUSED_CAPACITY;
+        });
+
+        // Reservoir is currently 100% full (2 slab + 2 SWA KV = 4/4). Acquiring 2 encoder pages
+        // triggers callback once, reclaims 2 unpinned SWA KV pages, and succeeds cleanly!
+        {
+            auto borrow = ScopedEncoderBorrow::acquire(scratch, 0U, 2U);
+            ASSERT_TRUE(borrow.ok());
+            EXPECT_EQ(reclaim_cb_calls, 1U);
+            EXPECT_EQ(swa_arena.mapped_pages(), 0U);
+            EXPECT_EQ(scratch.encoder_mapped_pages(), 2U);
+        }
+        // Scope exit returned 100% of encoder pages; shrink_to_max_pages(1) now succeeds!
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+        EXPECT_EQ(swa_arena.shrink_to_max_pages(1U), WARP_OK);
+        EXPECT_EQ(swa_arena.max_pages(), 1U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(PrefixCacheTest, ReclaimableUnpinnedBlocksExcludeRefCountGt1AfterWrapAndPartialCow) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x1BU)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 48ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa_arena = make_arena_or_fail(*res, quiescer, 24U);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 8U);
+
+        // Case 1: Wrapped SWA ring partially CoWs 1 of 8 blocks in super-block 0, unpinning
+        // super-block 0 while the active sequence still holds ref_count == 2 on blocks [1..7].
+        {
+            PrefixCacheConfig cfg{};
+            cfg.swa_layers = 1;
+            cfg.global_layers = 1;
+            cfg.swa_window_size = 1024;
+            cfg.swa_block_tokens = 8;
+            cfg.global_block_tokens = 64;
+            cfg.swa_ring_capacity_tokens = 1536; // 192 ring blocks
+            cfg.enabled = true;
+
+            PrefixCache cache(cfg, swa_arena, global_arena);
+
+            // Cache [0..512): 8 super-blocks = 64 SWA blocks, 8 Global blocks.
+            const std::vector<int32_t> prompt_a = make_token_seq(512, 3000);
+            SequenceKvState seq_a{};
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq_a, 0, 512), WARP_OK);
+            ASSERT_EQ(cache.publish_prefix_blocks(seq_a, prompt_a, 512), WARP_OK);
+            const std::vector<uint32_t> super0_swa(seq_a.swa_block_tables[0].begin(),
+                                                   seq_a.swa_block_tables[0].begin() + 8);
+            cache.release_sequence(seq_a);
+
+            ASSERT_EQ(cache.reclaimable_unpinned_swa_blocks(), 64U);
+            ASSERT_EQ(cache.reclaimable_unpinned_global_blocks(), 8U);
+
+            // Seq B pins super-blocks [0..6] (448 tokens = 56 SWA blocks); super-block 7 (8 SWA
+            // blocks) remains unpinned with ref_count == 1.
+            SequenceKvState seq_b{};
+            ASSERT_EQ(cache.lookup_and_pin(prompt_a, seq_b), 448);
+            EXPECT_EQ(cache.reclaimable_unpinned_swa_blocks(), 8U);
+            EXPECT_EQ(cache.reclaimable_unpinned_global_blocks(), 1U);
+
+            // Advance through [448..1536) (private ring slots 56..191).
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq_b, 448, 1536 - 448), WARP_OK);
+            EXPECT_EQ(cache.reclaimable_unpinned_swa_blocks(), 8U);
+
+            // Wrap 1 SWA block (pos 1536 -> ring slot 0): unpins super-block 0 and CoWs ONLY
+            // block 0; blocks [1..7] stay ref_count == 2 in seq_b and MUST NOT be counted!
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq_b, 1536, 8), WARP_OK);
+            EXPECT_EQ(cache.stats().swa_pinned_groups, 6U);
+            EXPECT_EQ(cache.stats().swa_lru_groups, 2U);
+            EXPECT_EQ(swa_arena.ref_count(super0_swa[0]), 1U);
+            for (size_t j = 1U; j < 8U; ++j) {
+                EXPECT_EQ(swa_arena.ref_count(super0_swa[j]), 2U);
+            }
+            EXPECT_EQ(cache.reclaimable_unpinned_swa_blocks(), 9U);
+
+            // Advance 2 more SWA blocks (ring slots 1 and 2): 2 more super-block 0 blocks drop to
+            // ref_count == 1, while [3..7] remain ref_count == 2.
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq_b, 1544, 16), WARP_OK);
+            EXPECT_EQ(swa_arena.ref_count(super0_swa[1]), 1U);
+            EXPECT_EQ(swa_arena.ref_count(super0_swa[2]), 1U);
+            for (size_t j = 3U; j < 8U; ++j) {
+                EXPECT_EQ(swa_arena.ref_count(super0_swa[j]), 2U);
+            }
+            EXPECT_EQ(cache.reclaimable_unpinned_swa_blocks(), 11U);
+
+            // Evicting both unpinned LRU entries drops live_blocks by exactly 11 (not 16), leaving
+            // seq_b's 5 remaining shared blocks alive at ref_count == 1.
+            const size_t live_before_evict = swa_arena.live_blocks();
+            ASSERT_TRUE(cache.evict_one_swa());
+            ASSERT_TRUE(cache.evict_one_swa());
+            EXPECT_EQ(live_before_evict - swa_arena.live_blocks(), 11U);
+            for (size_t j = 3U; j < 8U; ++j) {
+                EXPECT_EQ(swa_arena.ref_count(super0_swa[j]), 1U);
+            }
+
+            cache.release_sequence(seq_b);
+            cache.clear();
+            EXPECT_EQ(swa_arena.live_blocks(), 0U);
+            EXPECT_EQ(global_arena.live_blocks(), 0U);
+        }
+
+        // Case 2: Partial Global CoW inside a multi-block Global super-block unpins the super-block
+        // while its remaining Global blocks still have ref_count == 2 in the active sequence.
+        {
+            PrefixCacheConfig cfg{};
+            cfg.swa_layers = 1;
+            cfg.global_layers = 1;
+            cfg.swa_window_size = 1024;
+            cfg.swa_block_tokens = 24;
+            cfg.global_block_tokens = 16; // align_tokens = lcm(24, 16) = 48 -> 3 global blk/super
+            cfg.swa_ring_capacity_tokens = 1536;
+            cfg.enabled = true;
+
+            PrefixCache cache(cfg, swa_arena, global_arena);
+            ASSERT_EQ(cache.align_tokens(), 48);
+            ASSERT_EQ(cache.global_blocks_per_super(), 3);
+
+            const std::vector<int32_t> prompt = make_token_seq(96, 9000);
+            SequenceKvState seq_a{};
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq_a, 0, 96), WARP_OK);
+            ASSERT_EQ(cache.publish_prefix_blocks(seq_a, prompt, 96), WARP_OK);
+            const std::vector<uint32_t> super0_global(seq_a.global_block_tables[0].begin(),
+                                                      seq_a.global_block_tables[0].begin() + 3);
+            cache.release_sequence(seq_a);
+
+            // Seq B pins super-block 0 (48 tokens = 3 Global blocks); super-block 1 (3 Global
+            // blocks) remains unpinned with ref_count == 1.
+            SequenceKvState seq_b{};
+            ASSERT_EQ(cache.lookup_and_pin(prompt, seq_b), 48);
+            EXPECT_EQ(cache.reclaimable_unpinned_global_blocks(), 3U);
+
+            // CoW ONLY Global block 0 [0..16): unpins super-block 0 while blocks 1 and 2 stay at
+            // ref_count == 2 in seq_b!
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq_b, 0, 16), WARP_OK);
+            EXPECT_EQ(cache.stats().global_pinned_groups, 0U);
+            EXPECT_EQ(cache.stats().global_lru_groups, 2U);
+            EXPECT_EQ(global_arena.ref_count(super0_global[0]), 1U);
+            EXPECT_EQ(global_arena.ref_count(super0_global[1]), 2U);
+            EXPECT_EQ(global_arena.ref_count(super0_global[2]), 2U);
+            EXPECT_EQ(cache.reclaimable_unpinned_global_blocks(), 4U);
+
+            cache.release_sequence(seq_b);
+            cache.clear();
+            EXPECT_EQ(swa_arena.live_blocks(), 0U);
+            EXPECT_EQ(global_arena.live_blocks(), 0U);
+        }
+    }
+    driver.expect_zero_leaks();
+}
+
 } // namespace
 } // namespace warp::scheduler

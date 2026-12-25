@@ -80,6 +80,7 @@ Gemma4_12bBackend::create(const Gemma4_12bOptions& options) {
     }
 
     auto backend = std::make_unique<Gemma4_12bBackend>(PrivateTag{}, std::move(*weights_res.value));
+    backend->current_cfg_ = options.scheduler;
     if (const warp_status_t st = backend->alloc_scratch_buffers(options.scheduler); st != WARP_OK) {
         return Result<std::unique_ptr<Gemma4_12bBackend>>::failure(std::format(
             "failed to allocate Gemma 4 12B VA_Scratch buffers (status={})", static_cast<int>(st)));
@@ -260,6 +261,9 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
                                                        uint16_t* d_final_norm_bf16_out,
                                                        bool compute_all_norm_rows,
                                                        cudaStream_t stream) {
+    if (weights_parked_) {
+        return WARP_ERR_BUSY;
+    }
     if (args.chunk_len <= 0 || args.chunk_len > max_chunk_tokens_ || args.q_offset < 0 ||
         args.kv_len_after <= 0 || args.kv_len_after > max_context_tokens_ ||
         args.d_token_ids == nullptr || args.d_positions == nullptr) {
@@ -487,6 +491,9 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
 
 warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRunArgs& args,
                                                       float* d_logits_out, cudaStream_t stream) {
+    if (weights_parked_) {
+        return WARP_ERR_BUSY;
+    }
     if (args.total_rows <= 0 || args.total_rows > max_decode_rows_ || args.max_kv_len <= 0 ||
         args.max_kv_len > max_context_tokens_ || args.d_token_ids == nullptr ||
         args.d_positions == nullptr || d_logits_out == nullptr) {
@@ -651,6 +658,9 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
 warp_status_t Gemma4_12bBackend::forward_lm_head_rows(const uint16_t* d_norm_bf16, int64_t rows,
                                                       float* d_logits_f32_out,
                                                       cudaStream_t stream) {
+    if (weights_parked_) {
+        return WARP_ERR_BUSY;
+    }
     if (d_norm_bf16 == nullptr || d_logits_f32_out == nullptr || rows <= 0LL ||
         rows > static_cast<int64_t>(max_logits_rows_)) {
         return WARP_ERR_INVALID_ARG;
@@ -693,6 +703,63 @@ warp_status_t Gemma4_12bBackend::forward_lm_head_rows(const uint16_t* d_norm_bf1
     };
     return weights_->cublaslt_executor().execute(weights_->cublaslt_pipeline(),
                                                  weights_->lm_head_key(), ops, stream);
+}
+
+warp_status_t Gemma4_12bBackend::reconfigure(const scheduler::SchedulerConfig& new_cfg,
+                                             size_t new_swa_max_pages,
+                                             size_t new_global_max_pages) {
+    if (new_cfg.max_batch <= 0 || new_cfg.max_context_tokens <= 0 ||
+        new_cfg.max_chunk_tokens <= 0 || new_cfg.eval_lm_head_micro_batch <= 0) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    const scheduler::SchedulerConfig old_cfg = current_cfg_;
+    const size_t old_swa_max = weights_->swa_kv_arena().max_pages();
+    const size_t old_global_max = weights_->global_kv_arena().max_pages();
+    const int prev_max_context = max_context_tokens_;
+
+    if (const warp_status_t st =
+            weights_->reconfigure(new_cfg.max_context_tokens, new_swa_max_pages,
+                                  new_global_max_pages, new_cfg.max_chunk_tokens);
+        st != WARP_OK) {
+        return st;
+    }
+
+    const bool scratch_changed =
+        (new_cfg.max_batch != old_cfg.max_batch ||
+         new_cfg.max_context_tokens != old_cfg.max_context_tokens ||
+         new_cfg.max_chunk_tokens != old_cfg.max_chunk_tokens ||
+         new_cfg.eval_lm_head_micro_batch != old_cfg.eval_lm_head_micro_batch);
+
+    if (scratch_changed) {
+        if (const warp_status_t sc_st = alloc_scratch_buffers(new_cfg); sc_st != WARP_OK) {
+            max_context_tokens_ = prev_max_context;
+            (void)weights_->reconfigure(old_cfg.max_context_tokens, old_swa_max, old_global_max,
+                                        old_cfg.max_chunk_tokens);
+            (void)alloc_scratch_buffers(old_cfg);
+            return sc_st;
+        }
+        if (new_cfg.max_chunk_tokens != old_cfg.max_chunk_tokens) {
+            attn_prepared_ = false;
+        }
+        if (max_w4a16_m_ > prepared_w4a16_m_) {
+            prepared_w4a16_m_ = 0;
+        }
+        max_context_tokens_ = new_cfg.max_context_tokens;
+        if (const warp_status_t prep_st = prepare_for_capture(static_cast<int>(max_w4a16_m_),
+                                                              new_cfg.max_context_tokens, nullptr);
+            prep_st != WARP_OK) {
+            max_context_tokens_ = prev_max_context;
+            (void)weights_->reconfigure(old_cfg.max_context_tokens, old_swa_max, old_global_max,
+                                        old_cfg.max_chunk_tokens);
+            (void)alloc_scratch_buffers(old_cfg);
+            return prep_st;
+        }
+    }
+
+    current_cfg_ = new_cfg;
+    max_context_tokens_ = new_cfg.max_context_tokens;
+    return WARP_OK;
 }
 
 Result<std::unique_ptr<scheduler::PipeAEngineFacade>>

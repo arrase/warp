@@ -45,14 +45,153 @@ inline constexpr size_t kMaxFfTokensQuery = 512U;
     return checked_align_up_pow2(value, align, out);
 }
 
+struct DynamicLayout {
+    int max_bucket_rows = 1;
+    int max_meta_rows = 1;
+    int max_swa_blocks_per_seq = 0;
+    int max_global_blocks_per_seq = 0;
+    int swa_layer_stride_entries = 0;
+    int global_layer_stride_entries = 0;
+    size_t max_bias_entries = 0U;
+    size_t token_ids_off = 0U;
+    size_t positions_off = 0U;
+    size_t kv_lens_off = 0U;
+    size_t row_to_seq_off = 0U;
+    size_t row_params_off = 0U;
+    size_t bias_entries_off = 0U;
+    size_t swa_tables_off = 0U;
+    size_t global_tables_off = 0U;
+    size_t stage_total_bytes = 0U;
+    size_t mask_words_per_slot = 0U;
+    size_t mask_bytes_per_slot = 0U;
+    size_t mask_stride_bytes = 0U;
+    size_t total_mask_bytes = 0U;
+    size_t res_bytes = 0U;
+    size_t sampling_scratch_bytes = 0U;
+    size_t forced_targets_bytes = 0U;
+    size_t forced_outputs_bytes = 0U;
+    size_t total_persistent_bytes = 0U;
+};
+
+[[nodiscard]] warp_status_t compute_dynamic_layout(const PipeAModelBackend& backend,
+                                                   const SchedulerConfig& cfg,
+                                                   DynamicLayout& out) noexcept {
+    out = DynamicLayout{};
+    if (cfg.max_batch <= 0 || cfg.max_context_tokens <= 0 || cfg.max_chunk_tokens <= 0 ||
+        cfg.eval_lm_head_micro_batch <= 0) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    const int32_t vocab_size = backend.model_info().vocab_size;
+    if (vocab_size <= 0) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    out.max_bucket_rows =
+        std::max(std::max(cfg.max_batch, select_decode_bucket(cfg.max_batch, cfg.max_batch)),
+                 kMaxFfDecodeRows);
+    out.max_meta_rows = std::max(cfg.max_chunk_tokens, out.max_bucket_rows);
+    out.max_bias_entries = static_cast<size_t>(out.max_bucket_rows) * kBiasEntriesPerRowCap;
+
+    if (backend.num_swa_layers() > 0) {
+        attn::KvBlockGeometry swa_geom{};
+        if (const warp_status_t st =
+                attn::compute_kv_block_geometry(backend.swa_attn_config(), swa_geom);
+            st != WARP_OK) {
+            return st;
+        }
+        const int ring_cap = backend.swa_attn_config().ring_capacity_tokens;
+        if (ring_cap <= 0 || (ring_cap % swa_geom.block_tokens) != 0) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        out.max_swa_blocks_per_seq = ring_cap / swa_geom.block_tokens;
+        out.swa_layer_stride_entries = cfg.max_batch * out.max_swa_blocks_per_seq;
+    }
+
+    if (backend.num_global_layers() > 0) {
+        attn::KvBlockGeometry global_geom{};
+        if (const warp_status_t st =
+                attn::compute_kv_block_geometry(backend.global_attn_config(), global_geom);
+            st != WARP_OK) {
+            return st;
+        }
+        out.max_global_blocks_per_seq =
+            (cfg.max_context_tokens + global_geom.block_tokens - 1) / global_geom.block_tokens;
+        out.global_layer_stride_entries = cfg.max_batch * out.max_global_blocks_per_seq;
+    }
+
+    size_t cursor = 0U;
+    auto push_field = [&](size_t bytes, size_t& out_off) noexcept -> bool {
+        if (!align_up_size(cursor, kStageFieldAlign, out_off)) {
+            return false;
+        }
+        return checked_add(out_off, bytes, cursor);
+    };
+
+    const size_t swa_table_entries = static_cast<size_t>(backend.num_swa_layers()) *
+                                     static_cast<size_t>(out.swa_layer_stride_entries);
+    const size_t global_table_entries = static_cast<size_t>(backend.num_global_layers()) *
+                                        static_cast<size_t>(out.global_layer_stride_entries);
+
+    if (!push_field(static_cast<size_t>(out.max_meta_rows) * sizeof(int32_t), out.token_ids_off) ||
+        !push_field(static_cast<size_t>(out.max_meta_rows) * sizeof(int32_t), out.positions_off) ||
+        !push_field(static_cast<size_t>(out.max_meta_rows) * sizeof(int32_t), out.kv_lens_off) ||
+        !push_field(static_cast<size_t>(out.max_meta_rows) * sizeof(int32_t), out.row_to_seq_off) ||
+        !push_field(static_cast<size_t>(out.max_bucket_rows) *
+                        sizeof(sampling::DeviceSamplingRowParams),
+                    out.row_params_off) ||
+        !push_field(out.max_bias_entries * sizeof(sampling::LogitBiasEntry),
+                    out.bias_entries_off) ||
+        !push_field(std::max<size_t>(1U, swa_table_entries) * sizeof(uint32_t),
+                    out.swa_tables_off) ||
+        !push_field(std::max<size_t>(1U, global_table_entries) * sizeof(uint32_t),
+                    out.global_tables_off) ||
+        !align_up_size(cursor, kStageFieldAlign, out.stage_total_bytes)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    out.mask_words_per_slot = (static_cast<size_t>(vocab_size) + 31U) / 32U;
+    out.mask_bytes_per_slot = out.mask_words_per_slot * sizeof(uint32_t);
+    if (!align_up_size(out.mask_bytes_per_slot, kStageFieldAlign, out.mask_stride_bytes) ||
+        !checked_mul(static_cast<size_t>(cfg.max_batch), out.mask_stride_bytes,
+                     out.total_mask_bytes)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    out.res_bytes =
+        static_cast<size_t>(out.max_bucket_rows) * sizeof(sampling::SamplingTokenResult);
+    const int max_samp_rows =
+        std::max({out.max_bucket_rows, cfg.eval_lm_head_micro_batch, backend.max_logits_rows()});
+    out.sampling_scratch_bytes = sampling::sampling_scratch_bytes(max_samp_rows);
+    const int max_forced_rows = std::max(1, backend.max_logits_rows());
+    out.forced_targets_bytes = static_cast<size_t>(max_forced_rows) * sizeof(int32_t);
+    out.forced_outputs_bytes =
+        static_cast<size_t>(max_forced_rows) * sizeof(sampling::ForcedScoreRowOutput);
+
+    size_t persist_sum = 0U;
+    const std::array<size_t, 6U> persist_slices = {
+        out.stage_total_bytes,      out.total_mask_bytes,     out.res_bytes,
+        out.sampling_scratch_bytes, out.forced_targets_bytes, out.forced_outputs_bytes,
+    };
+    for (const size_t sz : persist_slices) {
+        size_t aligned = 0U;
+        if (!align_up_size(sz, kStageFieldAlign, aligned) ||
+            !checked_add(persist_sum, aligned, persist_sum)) {
+            return WARP_ERR_INVALID_ARG;
+        }
+    }
+    out.total_persistent_bytes = persist_sum;
+    return WARP_OK;
+}
+
 template <typename T>
 [[nodiscard]] warp_status_t alloc_persistent_typed(ScratchArena& scratch, size_t bytes,
                                                    ScopedPersistentScratch& handle_out,
                                                    T*& ptr_out) {
-    if (bytes == 0U) {
+    size_t aligned_bytes = 0U;
+    if (bytes == 0U || !align_up_size(bytes, kStageFieldAlign, aligned_bytes)) {
         return WARP_ERR_INVALID_ARG;
     }
-    auto res = ScopedPersistentScratch::allocate(scratch, bytes, kStageFieldAlign);
+    auto res = ScopedPersistentScratch::allocate(scratch, aligned_bytes, kStageFieldAlign);
     if (!res.ok()) {
         return WARP_REFUSED_CAPACITY;
     }
@@ -190,19 +329,7 @@ SchedulerPipeA::SchedulerPipeA(PrivateTag, std::unique_ptr<PipeAModelBackend> ba
       slot_rt_(static_cast<size_t>(config_.max_batch)) {}
 
 SchedulerPipeA::~SchedulerPipeA() noexcept {
-    if (mask_copy_stream_ != nullptr) {
-        (void)cudaStreamSynchronize(mask_copy_stream_);
-    }
-    if (stream_ != nullptr) {
-        (void)cudaStreamSynchronize(stream_);
-    }
-    for (auto& [bucket, exec] : captured_graphs_) {
-        if (exec != nullptr) {
-            (void)cudaGraphExecDestroy(exec);
-        }
-        core_.release_captured_graph(bucket);
-    }
-    captured_graphs_.clear();
+    invalidate_graphs();
 
     if (mask_ready_event_ != nullptr) {
         (void)cudaEventDestroy(mask_ready_event_);
@@ -225,6 +352,189 @@ SchedulerPipeA::~SchedulerPipeA() noexcept {
         (void)cudaStreamDestroy(stream_);
         stream_ = nullptr;
     }
+}
+
+void SchedulerPipeA::invalidate_graphs() noexcept {
+    if (mask_copy_stream_ != nullptr) {
+        (void)cudaStreamSynchronize(mask_copy_stream_);
+    }
+    if (stream_ != nullptr) {
+        (void)cudaStreamSynchronize(stream_);
+    }
+    for (auto& [bucket, exec] : captured_graphs_) {
+        if (exec != nullptr) {
+            (void)cudaGraphExecDestroy(exec);
+        }
+        core_.release_captured_graph(bucket);
+    }
+    captured_graphs_.clear();
+    core_.clear_captured_graphs();
+}
+
+void SchedulerPipeA::release_dynamic_resources() noexcept {
+    if (mask_copy_stream_ != nullptr) {
+        (void)cudaStreamSynchronize(mask_copy_stream_);
+    }
+    if (stream_ != nullptr) {
+        (void)cudaStreamSynchronize(stream_);
+    }
+    stage_scratch_.reset();
+    bitmasks_scratch_.reset();
+    sampling_results_scratch_.reset();
+    sampling_scratch_.reset();
+    forced_targets_scratch_.reset();
+    forced_outputs_scratch_.reset();
+    d_stage_base_ = nullptr;
+    d_bitmasks_ = nullptr;
+    d_sampling_results_ = nullptr;
+    d_sampling_scratch_ = nullptr;
+    d_sampling_scratch_bytes_ = 0U;
+    d_forced_targets_ = nullptr;
+    d_forced_outputs_ = nullptr;
+    host_stage_.reset();
+    host_results_.reset();
+    host_bitmasks_.reset();
+}
+
+warp_status_t SchedulerPipeA::alloc_dynamic_resources(const SchedulerConfig& cfg) {
+    DynamicLayout dyn{};
+    if (const warp_status_t st = compute_dynamic_layout(*backend_, cfg, dyn); st != WARP_OK) {
+        return st;
+    }
+
+    ScratchArena& scratch = backend_->scratch_arena();
+    if (dyn.total_persistent_bytes > scratch.persistent_free_bytes()) {
+        return WARP_REFUSED_CAPACITY;
+    }
+
+    // Allocate into local RAII temporaries so any failure leaks zero persistent/pinned bytes.
+    ScopedPersistentScratch new_stage_scratch;
+    ScopedPersistentScratch new_bitmasks_scratch;
+    ScopedPersistentScratch new_sampling_results_scratch;
+    ScopedPersistentScratch new_sampling_scratch;
+    ScopedPersistentScratch new_forced_targets_scratch;
+    ScopedPersistentScratch new_forced_outputs_scratch;
+    std::byte* new_d_stage_base = nullptr;
+    std::byte* new_d_bitmasks = nullptr;
+    sampling::SamplingTokenResult* new_d_sampling_results = nullptr;
+    void* new_d_sampling_scratch = nullptr;
+    int32_t* new_d_forced_targets = nullptr;
+    sampling::ForcedScoreRowOutput* new_d_forced_outputs = nullptr;
+
+    if (const warp_status_t st = alloc_persistent_typed(scratch, dyn.stage_total_bytes,
+                                                        new_stage_scratch, new_d_stage_base);
+        st != WARP_OK) {
+        return st;
+    }
+    if (const warp_status_t st = alloc_persistent_typed(scratch, dyn.total_mask_bytes,
+                                                        new_bitmasks_scratch, new_d_bitmasks);
+        st != WARP_OK) {
+        return st;
+    }
+    if (const warp_status_t st = alloc_persistent_typed(
+            scratch, dyn.res_bytes, new_sampling_results_scratch, new_d_sampling_results);
+        st != WARP_OK) {
+        return st;
+    }
+    if (const warp_status_t st = alloc_persistent_typed(
+            scratch, dyn.sampling_scratch_bytes, new_sampling_scratch, new_d_sampling_scratch);
+        st != WARP_OK) {
+        return st;
+    }
+    if (const warp_status_t st = alloc_persistent_typed(
+            scratch, dyn.forced_targets_bytes, new_forced_targets_scratch, new_d_forced_targets);
+        st != WARP_OK) {
+        return st;
+    }
+    if (const warp_status_t st = alloc_persistent_typed(
+            scratch, dyn.forced_outputs_bytes, new_forced_outputs_scratch, new_d_forced_outputs);
+        st != WARP_OK) {
+        return st;
+    }
+
+    PinnedHostMemory& pinned_mgr = PinnedHostMemory::global();
+    auto stg = pinned_mgr.reserve_unregistered(dyn.stage_total_bytes);
+    if (!stg.ok()) {
+        return stg.status;
+    }
+    if (auto pin = stg.block->pin_with_cuda(HostRegisterMode::Portable); !pin.ok()) {
+        return WARP_ERR_CUDA;
+    }
+
+    auto rbuf = pinned_mgr.reserve_unregistered(dyn.res_bytes);
+    if (!rbuf.ok()) {
+        return rbuf.status;
+    }
+    if (auto pin = rbuf.block->pin_with_cuda(HostRegisterMode::Portable); !pin.ok()) {
+        return WARP_ERR_CUDA;
+    }
+
+    auto hmask = pinned_mgr.reserve_unregistered(dyn.total_mask_bytes);
+    if (!hmask.ok()) {
+        return hmask.status;
+    }
+    if (auto pin = hmask.block->pin_with_cuda(HostRegisterMode::Portable); !pin.ok()) {
+        return WARP_ERR_CUDA;
+    }
+
+    if (const cudaError_t err =
+            cudaMemsetAsync(new_d_bitmasks, 0xFF, dyn.total_mask_bytes, stream_);
+        err != cudaSuccess) {
+        return cuda_to_warp(err);
+    }
+    if (const cudaError_t err = cudaStreamSynchronize(stream_); err != cudaSuccess) {
+        return cuda_to_warp(err);
+    }
+    if (const warp_status_t st =
+            backend_->prepare_for_capture(dyn.max_bucket_rows, cfg.max_context_tokens, stream_);
+        st != WARP_OK) {
+        return st;
+    }
+
+    max_bucket_rows_ = dyn.max_bucket_rows;
+    max_meta_rows_ = dyn.max_meta_rows;
+    max_bias_entries_ = dyn.max_bias_entries;
+    max_swa_blocks_per_seq_ = dyn.max_swa_blocks_per_seq;
+    max_global_blocks_per_seq_ = dyn.max_global_blocks_per_seq;
+    swa_layer_stride_entries_ = dyn.swa_layer_stride_entries;
+    global_layer_stride_entries_ = dyn.global_layer_stride_entries;
+    mask_words_per_slot_ = dyn.mask_words_per_slot;
+    mask_bytes_per_slot_ = dyn.mask_bytes_per_slot;
+    mask_stride_bytes_ = dyn.mask_stride_bytes;
+    stage_layout_ = StageLayout{
+        .token_ids_off = dyn.token_ids_off,
+        .positions_off = dyn.positions_off,
+        .kv_lens_off = dyn.kv_lens_off,
+        .row_to_seq_off = dyn.row_to_seq_off,
+        .row_params_off = dyn.row_params_off,
+        .bias_entries_off = dyn.bias_entries_off,
+        .swa_tables_off = dyn.swa_tables_off,
+        .global_tables_off = dyn.global_tables_off,
+        .total_bytes = dyn.stage_total_bytes,
+    };
+
+    stage_scratch_ = std::move(new_stage_scratch);
+    bitmasks_scratch_ = std::move(new_bitmasks_scratch);
+    sampling_results_scratch_ = std::move(new_sampling_results_scratch);
+    sampling_scratch_ = std::move(new_sampling_scratch);
+    forced_targets_scratch_ = std::move(new_forced_targets_scratch);
+    forced_outputs_scratch_ = std::move(new_forced_outputs_scratch);
+    d_stage_base_ = new_d_stage_base;
+    d_bitmasks_ = new_d_bitmasks;
+    d_sampling_results_ = new_d_sampling_results;
+    d_sampling_scratch_ = new_d_sampling_scratch;
+    d_sampling_scratch_bytes_ = dyn.sampling_scratch_bytes;
+    d_forced_targets_ = new_d_forced_targets;
+    d_forced_outputs_ = new_d_forced_outputs;
+
+    host_stage_ = std::move(*stg.block);
+    std::memset(host_stage_.data(), 0, stage_layout_.total_bytes);
+    fill_all_block_tables_guard();
+
+    host_results_ = std::move(*rbuf.block);
+    host_bitmasks_ = std::move(*hmask.block);
+    std::memset(host_bitmasks_.data(), 0xFF, dyn.total_mask_bytes);
+    return WARP_OK;
 }
 
 warp_status_t SchedulerPipeA::init_gpu_resources() {
@@ -257,175 +567,7 @@ warp_status_t SchedulerPipeA::init_gpu_resources() {
         return cuda_to_warp(err);
     }
 
-    max_bucket_rows_ = std::max(
-        std::max(config_.max_batch, select_decode_bucket(config_.max_batch, config_.max_batch)),
-        kMaxFfDecodeRows);
-    max_meta_rows_ = std::max(config_.max_chunk_tokens, max_bucket_rows_);
-    max_bias_entries_ = static_cast<size_t>(max_bucket_rows_) * kBiasEntriesPerRowCap;
-
-    if (backend_->num_swa_layers() > 0) {
-        attn::KvBlockGeometry swa_geom{};
-        if (const warp_status_t st =
-                attn::compute_kv_block_geometry(backend_->swa_attn_config(), swa_geom);
-            st != WARP_OK) {
-            return st;
-        }
-        const int ring_cap = backend_->swa_attn_config().ring_capacity_tokens;
-        if (ring_cap <= 0 || (ring_cap % swa_geom.block_tokens) != 0) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        max_swa_blocks_per_seq_ = ring_cap / swa_geom.block_tokens;
-        swa_layer_stride_entries_ = config_.max_batch * max_swa_blocks_per_seq_;
-    }
-
-    if (backend_->num_global_layers() > 0) {
-        attn::KvBlockGeometry global_geom{};
-        if (const warp_status_t st =
-                attn::compute_kv_block_geometry(backend_->global_attn_config(), global_geom);
-            st != WARP_OK) {
-            return st;
-        }
-        max_global_blocks_per_seq_ =
-            (config_.max_context_tokens + global_geom.block_tokens - 1) / global_geom.block_tokens;
-        global_layer_stride_entries_ = config_.max_batch * max_global_blocks_per_seq_;
-    }
-
-    // Compute fixed-VA single-DMA staging layout (256 B aligned per field).
-    size_t cursor = 0U;
-    auto push_field = [&](size_t bytes, size_t& out_off) -> bool {
-        if (!align_up_size(cursor, kStageFieldAlign, out_off)) {
-            return false;
-        }
-        return checked_add(out_off, bytes, cursor);
-    };
-
-    const size_t swa_table_entries = static_cast<size_t>(backend_->num_swa_layers()) *
-                                     static_cast<size_t>(swa_layer_stride_entries_);
-    const size_t global_table_entries = static_cast<size_t>(backend_->num_global_layers()) *
-                                        static_cast<size_t>(global_layer_stride_entries_);
-
-    if (!push_field(static_cast<size_t>(max_meta_rows_) * sizeof(int32_t),
-                    stage_layout_.token_ids_off) ||
-        !push_field(static_cast<size_t>(max_meta_rows_) * sizeof(int32_t),
-                    stage_layout_.positions_off) ||
-        !push_field(static_cast<size_t>(max_meta_rows_) * sizeof(int32_t),
-                    stage_layout_.kv_lens_off) ||
-        !push_field(static_cast<size_t>(max_meta_rows_) * sizeof(int32_t),
-                    stage_layout_.row_to_seq_off) ||
-        !push_field(static_cast<size_t>(max_bucket_rows_) *
-                        sizeof(sampling::DeviceSamplingRowParams),
-                    stage_layout_.row_params_off) ||
-        !push_field(max_bias_entries_ * sizeof(sampling::LogitBiasEntry),
-                    stage_layout_.bias_entries_off) ||
-        !push_field(std::max<size_t>(1U, swa_table_entries) * sizeof(uint32_t),
-                    stage_layout_.swa_tables_off) ||
-        !push_field(std::max<size_t>(1U, global_table_entries) * sizeof(uint32_t),
-                    stage_layout_.global_tables_off) ||
-        !align_up_size(cursor, kStageFieldAlign, stage_layout_.total_bytes)) {
-        return WARP_ERR_INVALID_ARG;
-    }
-
-    const int32_t vocab_size = backend_->model_info().vocab_size;
-    if (vocab_size <= 0) {
-        return WARP_ERR_INVALID_ARG;
-    }
-    mask_words_per_slot_ = (static_cast<size_t>(vocab_size) + 31U) / 32U;
-    mask_bytes_per_slot_ = mask_words_per_slot_ * sizeof(uint32_t);
-    if (!align_up_size(mask_bytes_per_slot_, kStageFieldAlign, mask_stride_bytes_)) {
-        return WARP_ERR_INVALID_ARG;
-    }
-    size_t total_mask_bytes = 0U;
-    if (!checked_mul(static_cast<size_t>(config_.max_batch), mask_stride_bytes_,
-                     total_mask_bytes)) {
-        return WARP_ERR_INVALID_ARG;
-    }
-
-    // Allocate scheduler fixed-VA staging, bitmask, and sampling buffers from VA_Scratch's
-    // non-aliased persistent slice so captured CUDA Graphs and async mask copies never collide
-    // with time-shared transient scratch used by co-resident Pipeline A models.
-    ScratchArena& scratch = backend_->scratch_arena();
-    if (const warp_status_t st = alloc_persistent_typed(scratch, stage_layout_.total_bytes,
-                                                        stage_scratch_, d_stage_base_);
-        st != WARP_OK) {
-        return st;
-    }
-    if (const warp_status_t st =
-            alloc_persistent_typed(scratch, total_mask_bytes, bitmasks_scratch_, d_bitmasks_);
-        st != WARP_OK) {
-        return st;
-    }
-
-    const size_t res_bytes =
-        static_cast<size_t>(max_bucket_rows_) * sizeof(sampling::SamplingTokenResult);
-    if (const warp_status_t st = alloc_persistent_typed(
-            scratch, res_bytes, sampling_results_scratch_, d_sampling_results_);
-        st != WARP_OK) {
-        return st;
-    }
-
-    const int max_samp_rows =
-        std::max({max_bucket_rows_, config_.eval_lm_head_micro_batch, backend_->max_logits_rows()});
-    d_sampling_scratch_bytes_ = sampling::sampling_scratch_bytes(max_samp_rows);
-    if (const warp_status_t st = alloc_persistent_typed(scratch, d_sampling_scratch_bytes_,
-                                                        sampling_scratch_, d_sampling_scratch_);
-        st != WARP_OK) {
-        return st;
-    }
-
-    const int max_forced_rows = std::max(1, backend_->max_logits_rows());
-    if (const warp_status_t st =
-            alloc_persistent_typed(scratch, static_cast<size_t>(max_forced_rows) * sizeof(int32_t),
-                                   forced_targets_scratch_, d_forced_targets_);
-        st != WARP_OK) {
-        return st;
-    }
-    if (const warp_status_t st = alloc_persistent_typed(
-            scratch, static_cast<size_t>(max_forced_rows) * sizeof(sampling::ForcedScoreRowOutput),
-            forced_outputs_scratch_, d_forced_outputs_);
-        st != WARP_OK) {
-        return st;
-    }
-
-    PinnedHostMemory& pinned_mgr = PinnedHostMemory::global();
-    auto stg = pinned_mgr.reserve_unregistered(stage_layout_.total_bytes);
-    if (!stg.ok()) {
-        return stg.status;
-    }
-    if (auto pin = stg.block->pin_with_cuda(HostRegisterMode::Portable); !pin.ok()) {
-        return WARP_ERR_CUDA;
-    }
-    host_stage_ = std::move(*stg.block);
-    std::memset(host_stage_.data(), 0, stage_layout_.total_bytes);
-    fill_all_block_tables_guard();
-
-    auto rbuf = pinned_mgr.reserve_unregistered(res_bytes);
-    if (!rbuf.ok()) {
-        return rbuf.status;
-    }
-    if (auto pin = rbuf.block->pin_with_cuda(HostRegisterMode::Portable); !pin.ok()) {
-        return WARP_ERR_CUDA;
-    }
-    host_results_ = std::move(*rbuf.block);
-
-    auto hmask = pinned_mgr.reserve_unregistered(total_mask_bytes);
-    if (!hmask.ok()) {
-        return hmask.status;
-    }
-    if (auto pin = hmask.block->pin_with_cuda(HostRegisterMode::Portable); !pin.ok()) {
-        return WARP_ERR_CUDA;
-    }
-    host_bitmasks_ = std::move(*hmask.block);
-    std::memset(host_bitmasks_.data(), 0xFF, total_mask_bytes);
-
-    if (const cudaError_t err = cudaMemsetAsync(d_bitmasks_, 0xFF, total_mask_bytes, stream_);
-        err != cudaSuccess) {
-        return cuda_to_warp(err);
-    }
-    if (const cudaError_t err = cudaStreamSynchronize(stream_); err != cudaSuccess) {
-        return cuda_to_warp(err);
-    }
-
-    return backend_->prepare_for_capture(max_bucket_rows_, config_.max_context_tokens, stream_);
+    return alloc_dynamic_resources(config_);
 }
 
 warp_status_t SchedulerPipeA::ensure_slot_sampler(size_t slot_idx) {
@@ -2046,6 +2188,290 @@ const EngineModelInfo& SchedulerPipeA::model_info() const {
 
 const sampling::ReasoningDialect& SchedulerPipeA::dialect() const {
     return backend_->dialect();
+}
+
+warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t new_swa_max_pages,
+                                          size_t new_global_max_pages) {
+    if (new_cfg.max_batch <= 0 || new_cfg.max_context_tokens <= 0 ||
+        new_cfg.max_chunk_tokens <= 0 || new_cfg.eval_lm_head_micro_batch <= 0) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (core_.active_slot_count() != 0U || core_.waiting_count() != 0U) {
+        return WARP_ERR_BUSY;
+    }
+
+    SchedulerConfig effective = new_cfg;
+    if (!backend_->supports_full_resident_graphs()) {
+        effective.enable_cuda_graphs = false;
+    }
+
+    const SchedulerConfig old_cfg = config_;
+    const size_t old_swa_max_pages = backend_->swa_kv_arena().max_pages();
+    const size_t old_global_max_pages = backend_->global_kv_arena().max_pages();
+
+    if (mask_copy_stream_ != nullptr) {
+        (void)cudaStreamSynchronize(mask_copy_stream_);
+    }
+    if (stream_ != nullptr) {
+        (void)cudaStreamSynchronize(stream_);
+    }
+
+    const bool batch_changed = (effective.max_batch != old_cfg.max_batch);
+    const bool chunk_changed = (effective.max_chunk_tokens != old_cfg.max_chunk_tokens);
+    const bool micro_batch_changed =
+        (effective.eval_lm_head_micro_batch != old_cfg.eval_lm_head_micro_batch);
+    const bool ctx_changed = (effective.max_context_tokens != old_cfg.max_context_tokens);
+
+    // Delta-aware selective reconfig (Gate A2 winner): when no dynamic buffer dimensions changed
+    // (e.g., prefix_cache toggle, cuda_graphs toggle, or KV page cap rebalance only).
+    if (!batch_changed && !chunk_changed && !micro_batch_changed && !ctx_changed) {
+        if (!effective.enable_cuda_graphs && old_cfg.enable_cuda_graphs) {
+            invalidate_graphs();
+        }
+        if (!effective.enable_prefix_cache) {
+            prefix_cache_.clear();
+        } else if (backend_->swa_kv_arena().mapped_pages() > new_swa_max_pages ||
+                   backend_->global_kv_arena().mapped_pages() > new_global_max_pages) {
+            (void)prefix_cache_.evict_until_pages_at_most(new_swa_max_pages, new_global_max_pages);
+        }
+        if (const warp_status_t st =
+                backend_->reconfigure(effective, new_swa_max_pages, new_global_max_pages);
+            st != WARP_OK) {
+            return st;
+        }
+        if (const warp_status_t st = core_.reconfigure(effective); st != WARP_OK) {
+            (void)backend_->reconfigure(old_cfg, old_swa_max_pages, old_global_max_pages);
+            return st;
+        }
+        config_ = effective;
+        return WARP_OK;
+    }
+
+    // Selective context-only reconfig (Gate A2 winner): preserves valid unpinned PrefixCache
+    // blocks and untouched bitmask/sampling/forced buffers; rebuilds only RoPE + stage buffers.
+    if (!batch_changed && !chunk_changed && !micro_batch_changed && ctx_changed) {
+        invalidate_graphs();
+        if (!effective.enable_prefix_cache) {
+            prefix_cache_.clear();
+        } else if (backend_->swa_kv_arena().mapped_pages() > new_swa_max_pages ||
+                   backend_->global_kv_arena().mapped_pages() > new_global_max_pages) {
+            (void)prefix_cache_.evict_until_pages_at_most(new_swa_max_pages, new_global_max_pages);
+        }
+
+        ScratchArena& scratch = backend_->scratch_arena();
+        stage_scratch_.reset();
+        d_stage_base_ = nullptr;
+
+        if (const warp_status_t be_st =
+                backend_->reconfigure(effective, new_swa_max_pages, new_global_max_pages);
+            be_st != WARP_OK) {
+            (void)alloc_persistent_typed(scratch, stage_layout_.total_bytes, stage_scratch_,
+                                         d_stage_base_);
+            return be_st;
+        }
+
+        DynamicLayout dyn{};
+        warp_status_t stage_st = compute_dynamic_layout(*backend_, effective, dyn);
+        size_t stage_aligned = 0U;
+        if (stage_st == WARP_OK &&
+            (!align_up_size(dyn.stage_total_bytes, kStageFieldAlign, stage_aligned) ||
+             stage_aligned > scratch.persistent_free_bytes())) {
+            stage_st = WARP_REFUSED_CAPACITY;
+        }
+
+        ScopedPersistentScratch new_stage_scratch;
+        std::byte* new_d_stage_base = nullptr;
+        PinnedHostMemory::CudaPinned new_host_stage;
+        auto reserve_pinned_stage = [](size_t bytes,
+                                       PinnedHostMemory::CudaPinned& out) -> warp_status_t {
+            auto stg = PinnedHostMemory::global().reserve_unregistered(bytes);
+            if (!stg.ok()) {
+                return stg.status;
+            }
+            if (auto pin = stg.block->pin_with_cuda(HostRegisterMode::Portable); !pin.ok()) {
+                return WARP_ERR_CUDA;
+            }
+            out = std::move(*stg.block);
+            return WARP_OK;
+        };
+        if (stage_st == WARP_OK) {
+            stage_st = alloc_persistent_typed(scratch, dyn.stage_total_bytes, new_stage_scratch,
+                                              new_d_stage_base);
+        }
+        bool host_stage_released = false;
+        if (stage_st == WARP_OK) {
+            host_stage_.reset();
+            host_stage_released = true;
+            stage_st = reserve_pinned_stage(dyn.stage_total_bytes, new_host_stage);
+        }
+        if (stage_st == WARP_OK) {
+            stage_st = backend_->prepare_for_capture(dyn.max_bucket_rows,
+                                                     effective.max_context_tokens, stream_);
+        }
+        if (stage_st != WARP_OK) {
+            new_stage_scratch.reset();
+            new_host_stage.reset();
+            (void)backend_->reconfigure(old_cfg, old_swa_max_pages, old_global_max_pages);
+            (void)alloc_persistent_typed(scratch, stage_layout_.total_bytes, stage_scratch_,
+                                         d_stage_base_);
+            if (host_stage_released &&
+                reserve_pinned_stage(stage_layout_.total_bytes, host_stage_) == WARP_OK) {
+                std::memset(host_stage_.data(), 0, stage_layout_.total_bytes);
+                fill_all_block_tables_guard();
+            }
+            (void)backend_->prepare_for_capture(max_bucket_rows_, old_cfg.max_context_tokens,
+                                                stream_);
+            return stage_st;
+        }
+
+        max_global_blocks_per_seq_ = dyn.max_global_blocks_per_seq;
+        global_layer_stride_entries_ = dyn.global_layer_stride_entries;
+        stage_layout_ = StageLayout{
+            .token_ids_off = dyn.token_ids_off,
+            .positions_off = dyn.positions_off,
+            .kv_lens_off = dyn.kv_lens_off,
+            .row_to_seq_off = dyn.row_to_seq_off,
+            .row_params_off = dyn.row_params_off,
+            .bias_entries_off = dyn.bias_entries_off,
+            .swa_tables_off = dyn.swa_tables_off,
+            .global_tables_off = dyn.global_tables_off,
+            .total_bytes = dyn.stage_total_bytes,
+        };
+        stage_scratch_ = std::move(new_stage_scratch);
+        d_stage_base_ = new_d_stage_base;
+        host_stage_ = std::move(new_host_stage);
+        std::memset(host_stage_.data(), 0, stage_layout_.total_bytes);
+        fill_all_block_tables_guard();
+
+        (void)prefix_cache_.reconfigure(build_prefix_cache_config(*backend_, effective));
+        (void)core_.reconfigure(effective);
+        config_ = effective;
+        return WARP_OK;
+    }
+
+    // Batch/chunk/micro-batch dimension changes: preserve PrefixCache when chunk size is unchanged
+    // and cache stays enabled; rebuild dynamic staging/bitmask/sampling buffers.
+    invalidate_graphs();
+    if (chunk_changed || !effective.enable_prefix_cache) {
+        prefix_cache_.clear();
+    } else if (backend_->swa_kv_arena().mapped_pages() > new_swa_max_pages ||
+               backend_->global_kv_arena().mapped_pages() > new_global_max_pages) {
+        (void)prefix_cache_.evict_until_pages_at_most(new_swa_max_pages, new_global_max_pages);
+    }
+
+    release_dynamic_resources();
+
+    if (const warp_status_t be_st =
+            backend_->reconfigure(effective, new_swa_max_pages, new_global_max_pages);
+        be_st != WARP_OK) {
+        (void)alloc_dynamic_resources(old_cfg);
+        return be_st;
+    }
+
+    if (const warp_status_t dyn_st = alloc_dynamic_resources(effective); dyn_st != WARP_OK) {
+        release_dynamic_resources();
+        (void)backend_->reconfigure(old_cfg, old_swa_max_pages, old_global_max_pages);
+        (void)alloc_dynamic_resources(old_cfg);
+        return dyn_st;
+    }
+
+    (void)prefix_cache_.reconfigure(build_prefix_cache_config(*backend_, effective));
+    (void)core_.reconfigure(effective);
+    config_ = effective;
+    slot_rt_.clear();
+    slot_rt_.resize(static_cast<size_t>(effective.max_batch));
+    pending_llg_.clear();
+    pending_answer_now_.clear();
+    return WARP_OK;
+}
+
+std::vector<VirtualArena*> SchedulerPipeA::weight_arenas() {
+    return backend_->weight_arenas();
+}
+
+warp_status_t SchedulerPipeA::on_before_park() {
+    if (core_.active_slot_count() != 0U || core_.waiting_count() != 0U) {
+        return WARP_ERR_BUSY;
+    }
+    invalidate_graphs();
+    core_.clear_cache();
+    if (backend_->swa_kv_arena().mapped_pages() > 0U ||
+        backend_->global_kv_arena().mapped_pages() > 0U) {
+        return WARP_ERR_BUSY;
+    }
+    return WARP_OK;
+}
+
+void SchedulerPipeA::on_weights_parked() noexcept {
+    backend_->on_weights_parked();
+}
+
+warp_status_t SchedulerPipeA::on_weights_reactivated() noexcept {
+    return backend_->on_weights_reactivated();
+}
+
+size_t SchedulerPipeA::reclaimable_kv_pages() const noexcept {
+    return prefix_cache_.reclaimable_unpinned_pages();
+}
+
+size_t SchedulerPipeA::evict_unpinned_kv_pages(size_t target_pages) {
+    return prefix_cache_.evict_unpinned_pages(target_pages);
+}
+
+warp_status_t SchedulerPipeA::set_kv_max_pages(size_t new_swa_max_pages,
+                                               size_t new_global_max_pages) {
+    KvArena& swa = backend_->swa_kv_arena();
+    KvArena& glob = backend_->global_kv_arena();
+    if (swa.mapped_pages() > new_swa_max_pages || glob.mapped_pages() > new_global_max_pages) {
+        (void)prefix_cache_.evict_until_pages_at_most(new_swa_max_pages, new_global_max_pages);
+    }
+    const size_t old_swa = swa.max_pages();
+    if (const warp_status_t st = swa.shrink_to_max_pages(new_swa_max_pages); st != WARP_OK) {
+        return st;
+    }
+    if (const warp_status_t st = glob.shrink_to_max_pages(new_global_max_pages); st != WARP_OK) {
+        swa.set_max_pages(old_swa);
+        return st;
+    }
+    return WARP_OK;
+}
+
+uint64_t SchedulerPipeA::kv_swa_mapped_bytes() const noexcept {
+    return static_cast<uint64_t>(backend_->swa_kv_arena().mapped_pages()) * kVmmPageBytes;
+}
+
+uint64_t SchedulerPipeA::kv_global_mapped_bytes() const noexcept {
+    return static_cast<uint64_t>(backend_->global_kv_arena().mapped_pages()) * kVmmPageBytes;
+}
+
+uint64_t SchedulerPipeA::kv_budget_bytes() const noexcept {
+    return static_cast<uint64_t>(backend_->swa_kv_arena().max_pages() +
+                                 backend_->global_kv_arena().max_pages()) *
+           kVmmPageBytes;
+}
+
+uint64_t SchedulerPipeA::graphs_reserved_bytes() const noexcept {
+    return core_.graphs_reserved_bytes();
+}
+
+uint64_t SchedulerPipeA::persistent_scratch_bytes() const noexcept {
+    return backend_->persistent_scratch_bytes() +
+           static_cast<uint64_t>(stage_scratch_.size_bytes()) +
+           static_cast<uint64_t>(bitmasks_scratch_.size_bytes()) +
+           static_cast<uint64_t>(sampling_results_scratch_.size_bytes()) +
+           static_cast<uint64_t>(sampling_scratch_.size_bytes()) +
+           static_cast<uint64_t>(forced_targets_scratch_.size_bytes()) +
+           static_cast<uint64_t>(forced_outputs_scratch_.size_bytes());
+}
+
+uint64_t SchedulerPipeA::pinned_staging_bytes() const noexcept {
+    return static_cast<uint64_t>(host_stage_.mapped_size()) +
+           static_cast<uint64_t>(host_results_.mapped_size()) +
+           static_cast<uint64_t>(host_bitmasks_.mapped_size());
+}
+
+std::pair<uint32_t, uint32_t> SchedulerPipeA::available_kv_blocks() const noexcept {
+    return core_.available_kv_blocks();
 }
 
 } // namespace warp::scheduler

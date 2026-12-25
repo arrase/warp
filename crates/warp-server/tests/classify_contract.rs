@@ -201,8 +201,12 @@ impl MultiModelMockBackend {
                 in_flight_requests: 0,
                 vram_weights_bytes: 7_172_595_712,
                 vram_kv_bytes: 2_684_354_560,
+                vram_kv_budget_bytes: 2_684_354_560,
+                vram_gdn_bytes: 0,
+                vram_graphs_bytes: 0,
                 pinned_ram_bytes: 0,
                 host_mlocked_bytes: 0,
+                host_parked_bytes: 0,
                 is_mlocked: false,
             },
             ModelQueryEntry {
@@ -213,8 +217,12 @@ impl MultiModelMockBackend {
                 in_flight_requests: 0,
                 vram_weights_bytes: 0,
                 vram_kv_bytes: 0,
+                vram_kv_budget_bytes: 0,
+                vram_gdn_bytes: 0,
+                vram_graphs_bytes: 0,
                 pinned_ram_bytes: 1_271_398_400,
                 host_mlocked_bytes: 2_585_356_288,
+                host_parked_bytes: 2_585_356_288,
                 is_mlocked: true,
             },
         ];
@@ -1049,6 +1057,8 @@ async fn models_list_and_metrics_expose_multimodel_and_host_mlocked_gauges() {
         "warp_engine_host_mlocked_peak_bytes 2585356288",
         &format!("warp_model_host_mlocked_bytes{{model=\"{CHAT_MODEL_ID}\"}} 0"),
         &format!("warp_model_host_mlocked_bytes{{model=\"{CLASSIFY_MODEL_ID}\"}} 2585356288"),
+        &format!("warp_model_host_parked_bytes{{model=\"{CHAT_MODEL_ID}\"}} 0"),
+        &format!("warp_model_host_parked_bytes{{model=\"{CLASSIFY_MODEL_ID}\"}} 2585356288"),
         &format!("warp_model_is_mlocked{{model=\"{CHAT_MODEL_ID}\"}} 0"),
         &format!("warp_model_is_mlocked{{model=\"{CLASSIFY_MODEL_ID}\"}} 1"),
         "route=\"/v1/classify\"",
@@ -1161,6 +1171,10 @@ fn loaded_classify_model_from_warp_and_safetensors_dir_and_event_slab() {
     let from_warp = LoadedClassifyModel::load_from_warp_file(&warp_guard.0, None)
         .expect("load classify model from .warp");
     assert_eq!(from_warp.model_id, "pplx-decider:4b");
+    assert_eq!(from_warp.max_batch(), 1);
+    from_warp.update_limits(16_384, 2);
+    assert_eq!(from_warp.max_context_tokens(), 16_384);
+    assert_eq!(from_warp.max_batch(), 2);
     assert!((from_warp.encoder.temperature() - TEST_TEMPERATURE).abs() < 1e-15);
 
     // 2. Synthetic Safetensors directory
@@ -1326,4 +1340,58 @@ async fn classify_cancels_inflight_on_non_terminal_error_and_validates_aux_u32()
         assert!(backend.cancelled_ids().is_empty());
         state.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn classify_route_reads_live_atomic_max_context_after_update_limits() {
+    let backend = MultiModelMockBackend::new(32_768);
+    let model = Arc::clone(backend.classify_models.get(CLASSIFY_MODEL_ID).unwrap());
+    let (app, state) = make_app(Arc::clone(&backend), 8);
+
+    let req_body = json!({
+        "model": CLASSIFY_MODEL_ID,
+        "mode": "isolated",
+        "state": "Shared state text for live context limit update test.",
+        "questions": {
+            "q1": { "type": "noul", "instructions": "First live limit question?" },
+            "q2": { "type": "noul", "instructions": "Second live limit question?" },
+            "q3": { "type": "noul", "instructions": "Third live limit question?" },
+            "q4": { "type": "noul", "instructions": "Fourth live limit question?" }
+        }
+    });
+
+    // At 32_768 context tokens, all 4 questions fit in a single classify batch.
+    let resp = app
+        .clone()
+        .oneshot(post_json_req("/v1/classify", req_body.clone()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(backend.recorded_submits().len(), 1);
+
+    // Live atomic shrink to 340 tokens forces the next request to bisect into >= 2 batches.
+    model.update_limits(340, 2);
+    assert_eq!(model.max_context_tokens(), 340);
+    assert_eq!(model.max_batch(), 2);
+
+    let resp = app
+        .oneshot(post_json_req("/v1/classify", req_body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let submits = backend.recorded_submits();
+    assert!(
+        submits.len() >= 3,
+        "expected >= 2 additional bisected batches after live shrink, total submits={}",
+        submits.len()
+    );
+    for batch in &submits[1..] {
+        assert!(
+            batch.tokens.len() <= 340,
+            "bisected batch tokens {} exceeded live updated limit 340",
+            batch.tokens.len()
+        );
+    }
+
+    state.shutdown().await;
 }

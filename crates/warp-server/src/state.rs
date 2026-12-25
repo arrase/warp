@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Semaphore, mpsc};
 use warp_ffi::{
-    EventItem, EventReactor, LlgMatcherGuard, OutputSlabGuard, RequestCancelGuard, StagingLease,
-    WarpEngine, WarpError, WarpFormatFile, WarpModelConfig, WarpPipeline, WarpRequest, sys,
+    EventItem, EventReactor, LlgMatcherGuard, ModelLoadError, OutputSlabGuard, RequestCancelGuard,
+    StagingLease, WarpEngine, WarpError, WarpFormatFile, WarpModelConfig, WarpPipeline,
+    WarpRequest, sys,
 };
 use warp_security::ApiError;
 use warp_tokenizer::gemma4::{
@@ -35,7 +36,7 @@ pub struct ModelLoadSpec {
     pub flags: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ModelQueryEntry {
     pub model_id: String,
     pub residency: u32,
@@ -44,8 +45,12 @@ pub struct ModelQueryEntry {
     pub in_flight_requests: u32,
     pub vram_weights_bytes: u64,
     pub vram_kv_bytes: u64,
+    pub vram_kv_budget_bytes: u64,
+    pub vram_gdn_bytes: u64,
+    pub vram_graphs_bytes: u64,
     pub pinned_ram_bytes: u64,
     pub host_mlocked_bytes: u64,
+    pub host_parked_bytes: u64,
     pub is_mlocked: bool,
 }
 
@@ -309,8 +314,8 @@ pub type LoadedChatModel = LoadedModel;
 
 pub struct LoadedClassifyModel {
     pub model_id: String,
-    pub max_context_tokens: u32,
-    pub max_batch: u32,
+    max_context_tokens: AtomicU32,
+    max_batch: AtomicU32,
     pub encoder: DeciderEncoder,
 }
 
@@ -323,9 +328,29 @@ impl LoadedClassifyModel {
     ) -> Self {
         Self {
             model_id: model_id.into(),
-            max_context_tokens,
-            max_batch: 1,
+            max_context_tokens: AtomicU32::new(max_context_tokens),
+            max_batch: AtomicU32::new(1),
             encoder,
+        }
+    }
+
+    #[must_use]
+    pub fn max_context_tokens(&self) -> u32 {
+        self.max_context_tokens.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn max_batch(&self) -> u32 {
+        self.max_batch.load(Ordering::Acquire)
+    }
+
+    pub fn update_limits(&self, max_context_tokens: u32, max_batch: u32) {
+        if max_context_tokens > 0 {
+            self.max_context_tokens
+                .store(max_context_tokens, Ordering::Release);
+        }
+        if max_batch > 0 {
+            self.max_batch.store(max_batch, Ordering::Release);
         }
     }
 
@@ -389,6 +414,15 @@ impl LoadedClassifyModel {
 pub enum LoadedModelKind {
     Chat(Arc<LoadedChatModel>),
     Classify(Arc<LoadedClassifyModel>),
+}
+
+impl LoadedModelKind {
+    pub fn update_limits(&self, max_context_tokens: u32, max_batch: u32) {
+        match self {
+            Self::Chat(m) => m.update_limits(max_context_tokens, max_batch),
+            Self::Classify(m) => m.update_limits(max_context_tokens, max_batch),
+        }
+    }
 }
 
 #[must_use]
@@ -462,8 +496,8 @@ fn resolve_warp_model_id(
 
 pub struct LoadedModel {
     pub model_id: String,
-    pub max_context_tokens: u32,
-    pub max_batch: u32,
+    max_context_tokens: AtomicU32,
+    max_batch: AtomicU32,
     pub default_temperature: f32,
     pub default_top_k: i32,
     pub default_top_p: f32,
@@ -521,8 +555,8 @@ impl LoadedModel {
 
         Ok(Self {
             model_id: parsed.model_id,
-            max_context_tokens: 32768,
-            max_batch: 4,
+            max_context_tokens: AtomicU32::new(32768),
+            max_batch: AtomicU32::new(4),
             default_temperature: parsed.default_temperature,
             default_top_k: parsed.default_top_k,
             default_top_p: parsed.default_top_p,
@@ -530,6 +564,26 @@ impl LoadedModel {
             template,
             tokenizer,
         })
+    }
+
+    #[must_use]
+    pub fn max_context_tokens(&self) -> u32 {
+        self.max_context_tokens.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn max_batch(&self) -> u32 {
+        self.max_batch.load(Ordering::Acquire)
+    }
+
+    pub fn update_limits(&self, max_context_tokens: u32, max_batch: u32) {
+        if max_context_tokens > 0 {
+            self.max_context_tokens
+                .store(max_context_tokens, Ordering::Release);
+        }
+        if max_batch > 0 {
+            self.max_batch.store(max_batch, Ordering::Release);
+        }
     }
 }
 
@@ -539,7 +593,7 @@ impl ModelHandle for LoadedModel {
     }
 
     fn max_context_tokens(&self) -> u32 {
-        self.max_context_tokens
+        self.max_context_tokens.load(Ordering::Acquire)
     }
 
     fn vocab_size(&self) -> usize {
@@ -744,22 +798,12 @@ impl PreparedModel {
         load_result: &sys::warp_model_load_result_t,
     ) -> LoadedModelKind {
         match self {
-            Self::Chat(mut m) => {
-                if load_result.max_context_tokens > 0 {
-                    m.max_context_tokens = load_result.max_context_tokens;
-                }
-                if load_result.max_batch > 0 {
-                    m.max_batch = load_result.max_batch;
-                }
+            Self::Chat(m) => {
+                m.update_limits(load_result.max_context_tokens, load_result.max_batch);
                 LoadedModelKind::Chat(Arc::from(m))
             }
-            Self::Classify(mut m) => {
-                if load_result.max_context_tokens > 0 {
-                    m.max_context_tokens = load_result.max_context_tokens;
-                }
-                if load_result.max_batch > 0 {
-                    m.max_batch = load_result.max_batch;
-                }
+            Self::Classify(m) => {
+                m.update_limits(load_result.max_context_tokens, load_result.max_batch);
                 LoadedModelKind::Classify(Arc::from(m))
             }
         }
@@ -850,6 +894,40 @@ impl WarpRuntime {
     pub fn engine(&self) -> &Arc<WarpEngine> {
         &self.engine
     }
+
+    /// Invokes `warp_model_load` (hot in-place reconfiguration or `DRY_RUN`) and, on live
+    /// non-dry-run success, synchronizes every loaded model's atomic limits via `models_query`.
+    #[allow(clippy::result_large_err)]
+    pub fn reconfigure_model(
+        &self,
+        cfg: &WarpModelConfig,
+    ) -> Result<sys::warp_model_load_result_t, ModelLoadError> {
+        let result = self.engine.model_load(cfg)?;
+        if (cfg.flags & sys::WARP_MODEL_FLAG_DRY_RUN) == 0 {
+            if let Some(model) = self.models.get(&cfg.model_id) {
+                model.update_limits(result.max_context_tokens, result.max_batch);
+            }
+            self.refresh_model_limits()
+                .map_err(|error| ModelLoadError { error, result })?;
+        }
+        Ok(result)
+    }
+
+    /// Queries `warp_models_query` and updates every loaded model's live atomic
+    /// `max_context_tokens` and `max_batch`.
+    pub fn refresh_model_limits(&self) -> Result<(), WarpError> {
+        let capacity = u32::try_from(self.models.len())
+            .unwrap_or(MODELS_QUERY_CAPACITY)
+            .max(MODELS_QUERY_CAPACITY);
+        let raw_models = self.engine.models_query(capacity)?;
+        for info in &raw_models {
+            let id = c_buf_to_string(&info.model_id);
+            if let Some(model) = self.models.get(&id) {
+                model.update_limits(info.max_context_tokens, info.max_batch);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl InferenceBackend for WarpRuntime {
@@ -880,10 +958,10 @@ impl InferenceBackend for WarpRuntime {
     }
 
     fn models_query(&self) -> Result<Vec<ModelQueryEntry>, ApiError> {
-        let raw_models = self
-            .engine
-            .models_query(MODELS_QUERY_CAPACITY)
-            .map_err(map_warp_error)?;
+        let capacity = u32::try_from(self.models.len())
+            .unwrap_or(MODELS_QUERY_CAPACITY)
+            .max(MODELS_QUERY_CAPACITY);
+        let raw_models = self.engine.models_query(capacity).map_err(map_warp_error)?;
         Ok(raw_models
             .iter()
             .map(|info| ModelQueryEntry {
@@ -894,8 +972,12 @@ impl InferenceBackend for WarpRuntime {
                 in_flight_requests: info.in_flight_requests,
                 vram_weights_bytes: info.vram_weights_bytes,
                 vram_kv_bytes: info.vram_kv_bytes,
+                vram_kv_budget_bytes: info.vram_kv_budget_bytes,
+                vram_gdn_bytes: info.vram_gdn_bytes,
+                vram_graphs_bytes: info.vram_graphs_bytes,
                 pinned_ram_bytes: info.pinned_ram_bytes,
                 host_mlocked_bytes: info.host_mlocked_bytes,
+                host_parked_bytes: info.host_parked_bytes,
                 is_mlocked: info.is_mlocked != 0,
             })
             .collect())
@@ -1025,6 +1107,7 @@ pub struct AppState {
     pub prober: sys::warp_prober_result_t,
     pub tokenizer_pool: Arc<TokenizerPool>,
     pub admission: Arc<Semaphore>,
+    admission_capacity: AtomicUsize,
     pub active_requests: Arc<RwLock<HashMap<String, u64>>>,
     pub next_request_id: AtomicU64,
     pub metrics: Arc<ServerMetrics>,
@@ -1040,12 +1123,14 @@ impl AppState {
     ) -> Result<Self, TokenizerError> {
         let tokenizer_pool = Arc::new(TokenizerPool::new(config.tokenizer_pool_config())?);
         let backend: Arc<dyn InferenceBackend> = Arc::clone(&runtime) as Arc<dyn InferenceBackend>;
+        let initial_concurrency = config.max_concurrency.max(1);
         Ok(Self {
             backend,
             runtime: Some(runtime),
             prober,
             tokenizer_pool,
-            admission: Arc::new(Semaphore::new(config.max_concurrency.max(1))),
+            admission: Arc::new(Semaphore::new(initial_concurrency)),
+            admission_capacity: AtomicUsize::new(initial_concurrency),
             active_requests: Arc::new(RwLock::new(HashMap::new())),
             next_request_id: AtomicU64::new(1),
             metrics: Arc::new(ServerMetrics::new()),
@@ -1059,18 +1144,92 @@ impl AppState {
         config: ServerRuntimeConfig,
     ) -> Result<Self, TokenizerError> {
         let tokenizer_pool = Arc::new(TokenizerPool::new(config.tokenizer_pool_config())?);
+        let initial_concurrency = config.max_concurrency.max(1);
         Ok(Self {
             backend,
             runtime: None,
             prober: sys::warp_prober_result_t::default(),
             tokenizer_pool,
-            admission: Arc::new(Semaphore::new(config.max_concurrency.max(1))),
+            admission: Arc::new(Semaphore::new(initial_concurrency)),
+            admission_capacity: AtomicUsize::new(initial_concurrency),
             active_requests: Arc::new(RwLock::new(HashMap::new())),
             next_request_id: AtomicU64::new(1),
             metrics: Arc::new(ServerMetrics::new()),
             config,
             started_at_unix: unix_timestamp_secs(),
         })
+    }
+
+    #[must_use]
+    pub fn runtime(&self) -> Option<&Arc<WarpRuntime>> {
+        self.runtime.as_ref()
+    }
+
+    #[must_use]
+    pub fn admission_capacity(&self) -> usize {
+        self.admission_capacity.load(Ordering::Acquire)
+    }
+
+    /// Grows `admission` permits monotonically when the sum of VRAM-active models'
+    /// live `max_batch` exceeds `admission_capacity`. Shrinking below
+    /// `admission_capacity` is enforced synchronously by C++ `warp_submit()`
+    /// (`WARP_REFUSED_CAPACITY` -> HTTP 503).
+    pub fn sync_admission_capacity(&self) {
+        let Ok(models) = self.backend.models_query() else {
+            return;
+        };
+        let required = models
+            .iter()
+            .filter(|m| m.residency == sys::WARP_RESIDENCY_VRAM_ACTIVE as u32)
+            .fold(0usize, |acc, m| acc.saturating_add(m.max_batch as usize))
+            .max(1);
+
+        let mut cur = self.admission_capacity.load(Ordering::Acquire);
+        while required > cur {
+            match self.admission_capacity.compare_exchange_weak(
+                cur,
+                required,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.admission.add_permits(required - cur);
+                    break;
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn reconfigure_model(
+        &self,
+        cfg: &WarpModelConfig,
+    ) -> Result<sys::warp_model_load_result_t, ModelLoadError> {
+        let runtime = self.runtime.as_ref().ok_or_else(|| ModelLoadError {
+            error: WarpError::with_detail(
+                sys::WARP_ERR_UNSUPPORTED,
+                "live WarpRuntime is not attached to AppState",
+            ),
+            result: sys::warp_model_load_result_t::default(),
+        })?;
+        let result = runtime.reconfigure_model(cfg)?;
+        if (cfg.flags & sys::WARP_MODEL_FLAG_DRY_RUN) == 0 {
+            self.sync_admission_capacity();
+        }
+        Ok(result)
+    }
+
+    pub fn refresh_model_limits(&self) -> Result<(), WarpError> {
+        let runtime = self.runtime.as_ref().ok_or_else(|| {
+            WarpError::with_detail(
+                sys::WARP_ERR_UNSUPPORTED,
+                "live WarpRuntime is not attached to AppState",
+            )
+        })?;
+        runtime.refresh_model_limits()?;
+        self.sync_admission_capacity();
+        Ok(())
     }
 
     pub fn allocate_request_id(&self) -> (u64, String) {

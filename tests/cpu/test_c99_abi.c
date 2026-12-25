@@ -1,6 +1,7 @@
 #include "warp.h"
 
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,7 +45,10 @@ static warp_model_config_t make_valid_model_cfg(void) {
     cfg.max_context_tokens = 4096U;
     cfg.max_chunk_tokens = 512U;
     cfg.eval_lm_head_micro_batch = 64U;
-    cfg.target_residency = WARP_RESIDENCY_VRAM_ACTIVE;
+    cfg.target_residency = WARP_TARGET_RESIDENCY_VRAM_ACTIVE;
+    cfg.kv_codec = WARP_KV_CODEC_AUTO;
+    cfg.speculative = WARP_SPECULATIVE_AUTO;
+    cfg.priority = WARP_MODEL_PRIORITY_AUTO;
     return cfg;
 }
 
@@ -269,9 +273,34 @@ static int test_engine_and_model_contracts(void) {
         }
 
         warp_model_config_t bad = valid;
-        bad.reserved = 1U;
-        failures += check_status("model_load_reserved", warp_model_load(NULL, &bad, &valid_res),
+        bad.kv_codec = (uint32_t)WARP_KV_CODEC_NVFP4_FWHT256 + 1U;
+        failures += check_status("model_load_bad_kv_codec", warp_model_load(NULL, &bad, &valid_res),
                                  WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.kv_codec = (uint32_t)WARP_KV_CODEC_INT8;
+        failures += check_status("model_load_valid_kv_codec_int8_null_engine",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.speculative = (uint32_t)WARP_SPECULATIVE_DISABLED + 1U;
+        failures += check_status("model_load_bad_speculative",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.speculative = (uint32_t)WARP_SPECULATIVE_SUFFIX_ONLY;
+        failures += check_status("model_load_valid_speculative_null_engine",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.priority = (uint32_t)WARP_MODEL_PRIORITY_P2 + 1U;
+        failures += check_status("model_load_bad_priority", warp_model_load(NULL, &bad, &valid_res),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.priority = (uint32_t)WARP_MODEL_PRIORITY_P0_SYSTEM1;
+        failures += check_status("model_load_valid_priority_null_engine",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
 
         bad = valid;
         bad.flags = (1U << 30U);
@@ -280,16 +309,16 @@ static int test_engine_and_model_contracts(void) {
 
         bad = valid;
         bad.flags = WARP_MODEL_FLAG_DRY_RUN;
-        failures += check_status("model_load_dry_run_unsupported",
-                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_UNSUPPORTED);
+        failures += check_status("model_load_dry_run_null_engine",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
 
         bad = valid;
-        bad.target_residency = WARP_RESIDENCY_RAM_PARKED;
+        bad.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
         failures += check_status("model_load_ram_parked_null_engine",
                                  warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
 
         bad = valid;
-        bad.target_residency = 99U;
+        bad.target_residency = (uint32_t)WARP_TARGET_RESIDENCY_UNLOADED + 1U;
         failures += check_status("model_load_bad_residency",
                                  warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
 
@@ -299,9 +328,32 @@ static int test_engine_and_model_contracts(void) {
                                  WARP_ERR_INVALID_ARG);
 
         bad = valid;
-        bad.model_path = NULL;
-        failures += check_status("model_load_null_path", warp_model_load(NULL, &bad, &valid_res),
+        bad.model_path = "";
+        failures += check_status("model_load_empty_path", warp_model_load(NULL, &bad, &valid_res),
                                  WARP_ERR_INVALID_ARG);
+
+        /* NULL-engine contract check: verify struct_size validation and out-of-range enum
+         * rejection with model_path == NULL and zero-init AUTO defaults (live non-NULL acceptance
+         * of NULL-path in-place reconfiguration and valid enum values is verified in
+         * test_c99_engine_host and test_c99_abi_gpu). */
+        {
+            warp_model_config_t reconf;
+            warp_model_load_result_t bad_res;
+            (void)memset(&reconf, 0, sizeof(reconf));
+            reconf.struct_size = (uint32_t)sizeof(warp_model_config_t);
+            reconf.model_id = "test-model";
+            reconf.model_path = NULL;
+            reconf.flags = WARP_MODEL_FLAG_DRY_RUN;
+
+            (void)memset(&bad_res, 0, sizeof(bad_res));
+            bad_res.struct_size = (uint32_t)(sizeof(warp_model_load_result_t) - 1U);
+            failures +=
+                check_status("model_load_reconf_null_path_bad_res_size",
+                             warp_model_load(NULL, &reconf, &bad_res), WARP_ERR_STRUCT_SIZE);
+            failures +=
+                check_status("model_load_null_path_null_engine",
+                             warp_model_load(NULL, &reconf, &valid_res), WARP_ERR_INVALID_ARG);
+        }
 
         failures += check_status("model_load_null_engine",
                                  warp_model_load(NULL, &valid, &valid_res), WARP_ERR_INVALID_ARG);
@@ -630,10 +682,118 @@ static int test_runtime_and_control_contracts(void) {
     return failures;
 }
 
+static int test_phase13_struct_layouts_and_enums(void) {
+    int failures = 0;
+
+    /* Zero-init AUTO sentinels must equal 0 so memset(&cfg, 0, ...) is unambiguous. */
+    failures += check_cond("enum_kv_codec_auto_0", (uint32_t)WARP_KV_CODEC_AUTO == 0U);
+    failures += check_cond("enum_speculative_auto_0", (uint32_t)WARP_SPECULATIVE_AUTO == 0U);
+    failures += check_cond("enum_model_priority_auto_0", (uint32_t)WARP_MODEL_PRIORITY_AUTO == 0U);
+    failures +=
+        check_cond("enum_target_residency_auto_0", (uint32_t)WARP_TARGET_RESIDENCY_AUTO == 0U);
+    failures += check_cond("enum_infeasible_none_0", (uint32_t)WARP_INFEASIBLE_NONE == 0U);
+
+    /* Flat zero-padding struct sizes and field offsets (in lockstep with warp_c_abi.cpp/sys.rs). */
+    failures += check_cond("feasibility_size_144", sizeof(warp_feasibility_t) == 144U);
+    failures += check_cond("model_config_size_56", sizeof(warp_model_config_t) == 56U);
+    failures += check_cond("model_load_result_size_208", sizeof(warp_model_load_result_t) == 208U);
+    failures += check_cond("model_info_size_304", sizeof(warp_model_info_t) == 304U);
+    failures += check_cond("engine_metrics_size_296", sizeof(warp_engine_metrics_t) == 296U);
+
+    failures += check_cond("model_config_off_target_residency",
+                           offsetof(warp_model_config_t, target_residency) == 40U);
+    failures +=
+        check_cond("model_config_off_kv_codec", offsetof(warp_model_config_t, kv_codec) == 44U);
+    failures += check_cond("model_config_off_speculative",
+                           offsetof(warp_model_config_t, speculative) == 48U);
+    failures +=
+        check_cond("model_config_off_priority", offsetof(warp_model_config_t, priority) == 52U);
+    failures += check_cond("model_load_result_off_vram_weights",
+                           offsetof(warp_model_load_result_t, vram_weights_bytes) == 40U);
+    failures += check_cond("model_load_result_off_feasibility",
+                           offsetof(warp_model_load_result_t, feasibility) == 64U);
+    failures +=
+        check_cond("model_info_off_is_mlocked", offsetof(warp_model_info_t, is_mlocked) == 196U);
+    failures += check_cond("model_info_off_vram_weights",
+                           offsetof(warp_model_info_t, vram_weights_bytes) == 200U);
+    failures += check_cond("model_info_off_host_parked",
+                           offsetof(warp_model_info_t, host_parked_bytes) == 296U);
+    failures += check_cond("engine_metrics_off_vram_scratch",
+                           offsetof(warp_engine_metrics_t, vram_scratch_bytes) == 208U);
+    failures += check_cond("engine_metrics_off_refused_capacity",
+                           offsetof(warp_engine_metrics_t, refused_capacity_total) == 288U);
+
+    /* Verify every evolved field is accessible under strict ISO C99. */
+    {
+        warp_model_load_result_t res;
+        warp_model_info_t info;
+        warp_engine_metrics_t m;
+
+        (void)memset(&res, 0, sizeof(res));
+        res.struct_size = (uint32_t)sizeof(res);
+        res.feasibility.infeasible_reason = (uint32_t)WARP_INFEASIBLE_PERSISTENT_SCRATCH;
+        res.feasibility.max_achievable_context_tokens = 16384U;
+        res.feasibility.models_to_park_count = 1U;
+        res.feasibility.vram_deficit_bytes = 2097152ULL;
+        failures += check_cond("feasibility_fields_c99",
+                               res.feasibility.infeasible_reason ==
+                                       (uint32_t)WARP_INFEASIBLE_PERSISTENT_SCRATCH &&
+                                   res.feasibility.max_achievable_context_tokens == 16384U &&
+                                   res.feasibility.models_to_park_count == 1U &&
+                                   res.feasibility.vram_deficit_bytes == 2097152ULL);
+
+        (void)memset(&info, 0, sizeof(info));
+        info.struct_size = (uint32_t)sizeof(info);
+        info.kv_codec = (uint32_t)WARP_KV_CODEC_BF16;
+        info.speculative = (uint32_t)WARP_SPECULATIVE_DISABLED;
+        info.priority = (uint32_t)WARP_MODEL_PRIORITY_P1;
+        info.profile = (uint32_t)WARP_PROFILE_FULL_RESIDENT;
+        info.prefix_cache_enabled = 1U;
+        info.cuda_graphs_enabled = 1U;
+        info.vram_kv_budget_bytes = 1024ULL;
+        info.vram_gdn_bytes = 2048ULL;
+        info.vram_graphs_bytes = 4096ULL;
+        info.vram_mmu_overhead_bytes = 8192ULL;
+        info.pinned_driver_ram_overhead_bytes = 16384ULL;
+        info.host_parked_bytes = 32768ULL;
+        failures += check_cond(
+            "model_info_fields_c99",
+            info.vram_kv_budget_bytes == 1024ULL && info.vram_gdn_bytes == 2048ULL &&
+                info.vram_graphs_bytes == 4096ULL && info.vram_mmu_overhead_bytes == 8192ULL &&
+                info.pinned_driver_ram_overhead_bytes == 16384ULL &&
+                info.host_parked_bytes == 32768ULL);
+
+        (void)memset(&m, 0, sizeof(m));
+        m.struct_size = (uint32_t)sizeof(m);
+        m.vram_scratch_bytes = 1ULL;
+        m.vram_cuda_graphs_reserved_bytes = 2ULL;
+        m.vram_cublaslt_workspace_bytes = 3ULL;
+        m.vram_cublaslt_reserved_bytes = 4ULL;
+        m.vram_mmu_overhead_bytes = 5ULL;
+        m.pinned_driver_ram_overhead_bytes = 6ULL;
+        m.vram_reservoir_used_bytes = 7ULL;
+        m.vram_reservoir_free_bytes = 8ULL;
+        m.host_parked_current_bytes = 9ULL;
+        m.host_parked_peak_bytes = 10ULL;
+        m.refused_capacity_total = 11ULL;
+        failures += check_cond(
+            "engine_metrics_fields_c99",
+            m.vram_scratch_bytes == 1ULL && m.vram_cuda_graphs_reserved_bytes == 2ULL &&
+                m.vram_cublaslt_workspace_bytes == 3ULL && m.vram_cublaslt_reserved_bytes == 4ULL &&
+                m.vram_mmu_overhead_bytes == 5ULL && m.pinned_driver_ram_overhead_bytes == 6ULL &&
+                m.vram_reservoir_used_bytes == 7ULL && m.vram_reservoir_free_bytes == 8ULL &&
+                m.host_parked_current_bytes == 9ULL && m.host_parked_peak_bytes == 10ULL &&
+                m.refused_capacity_total == 11ULL);
+    }
+
+    return failures;
+}
+
 int main(void) {
     int failures = 0;
 
     failures += check_cond("event_size_64", sizeof(warp_event_t) == WARP_EVENT_SIZE_BYTES);
+    failures += test_phase13_struct_layouts_and_enums();
     {
         warp_classify_payload_header_t hdr;
         (void)memset(&hdr, 0, sizeof(hdr));

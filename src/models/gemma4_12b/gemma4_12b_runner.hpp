@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace warp::models::gemma4_12b {
 
@@ -98,6 +99,21 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
                                                      float* d_logits_f32_out,
                                                      cudaStream_t stream) override;
 
+    [[nodiscard]] warp_status_t reconfigure(const scheduler::SchedulerConfig& new_cfg,
+                                            size_t new_swa_max_pages,
+                                            size_t new_global_max_pages) override;
+    [[nodiscard]] std::vector<VirtualArena*> weight_arenas() override {
+        return weights_->weight_arenas();
+    }
+    [[nodiscard]] uint64_t persistent_scratch_bytes() const noexcept override {
+        return weights_->persistent_scratch_bytes();
+    }
+    void on_weights_parked() noexcept override { weights_parked_ = true; }
+    [[nodiscard]] warp_status_t on_weights_reactivated() noexcept override {
+        weights_parked_ = false;
+        return WARP_OK;
+    }
+
   private:
     struct PrivateTag {};
 
@@ -109,6 +125,8 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] warp_status_t alloc_scratch_buffers(const scheduler::SchedulerConfig& cfg);
 
     std::unique_ptr<Gemma4_12bWeights> weights_;
+    scheduler::SchedulerConfig current_cfg_{};
+    bool weights_parked_ = false;
 
     int max_chunk_tokens_ = 512;
     int max_decode_rows_ = 4;

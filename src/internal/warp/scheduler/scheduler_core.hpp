@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace warp::scheduler {
@@ -161,6 +162,7 @@ class SchedulerCore {
 
     [[nodiscard]] warp_status_t cancel(uint64_t request_id);
     void clear_cache();
+    [[nodiscard]] warp_status_t reconfigure(const SchedulerConfig& new_cfg);
 
     void enqueue_ff_tokens(size_t slot_idx, std::span<const int32_t> tokens, bool grammar_stopped);
 
@@ -168,9 +170,15 @@ class SchedulerCore {
     [[nodiscard]] bool should_capture_graph(int bucket_rows);
     [[nodiscard]] bool is_graph_captured(int bucket_rows) const noexcept;
     void release_captured_graph(int bucket_rows) noexcept;
+    void clear_captured_graphs() noexcept;
+    [[nodiscard]] uint64_t graphs_reserved_bytes() const noexcept;
 
     [[nodiscard]] bool has_active_or_waiting() const noexcept;
     [[nodiscard]] size_t active_slot_count() const noexcept;
+    [[nodiscard]] uint32_t available_slots() const noexcept;
+    [[nodiscard]] std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept;
+    [[nodiscard]] bool can_admit_request(uint32_t prompt_tokens,
+                                         uint32_t max_new_tokens) const noexcept;
     [[nodiscard]] size_t waiting_count() const noexcept { return waiting_.size(); }
     [[nodiscard]] std::optional<size_t> find_slot(uint64_t request_id) const noexcept;
     [[nodiscard]] const RequestSlot& slot(size_t slot_idx) const noexcept {

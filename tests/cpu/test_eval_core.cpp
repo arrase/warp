@@ -911,8 +911,10 @@ TEST(EvalCoreCliTest, ParsesAllFlagsDefaultsAndPrefixCacheOverrides) {
         EXPECT_EQ(mcfg.flags & WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE, 0U);
         EXPECT_NE(mcfg.flags & WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS, 0U);
         EXPECT_NE(mcfg.flags & WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD, 0U);
-        EXPECT_EQ(mcfg.target_residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
-        EXPECT_EQ(mcfg.reserved, 0U);
+        EXPECT_EQ(mcfg.target_residency, static_cast<uint32_t>(WARP_TARGET_RESIDENCY_VRAM_ACTIVE));
+        EXPECT_EQ(mcfg.kv_codec, static_cast<uint32_t>(WARP_KV_CODEC_AUTO));
+        EXPECT_EQ(mcfg.speculative, static_cast<uint32_t>(WARP_SPECULATIVE_AUTO));
+        EXPECT_EQ(mcfg.priority, static_cast<uint32_t>(WARP_MODEL_PRIORITY_AUTO));
     }
 
     EXPECT_EQ(eval_mode_name(EvalMode::DistributionAgreement), "distribution-agreement");
