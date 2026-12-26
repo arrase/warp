@@ -8,11 +8,11 @@ add_library(warp_kernels_cpu STATIC
 )
 
 set_source_files_properties(moe_kernels_avx2.cpp PROPERTIES
-  COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mno-avxvnni;-mno-avx512f;-fno-lto"
+  COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mno-avxvnni;-mno-avx512f;-fno-lto;-fno-exceptions"
 )
 
 set_source_files_properties(moe_kernels_avx2_vnni.cpp PROPERTIES
-  COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni;-mno-avx512f;-fno-lto"
+  COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mavxvnni;-mno-avx512f;-fno-lto;-fno-exceptions"
 )
 
 target_include_directories(warp_kernels_cpu

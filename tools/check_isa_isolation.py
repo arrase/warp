@@ -56,9 +56,7 @@ FORBIDDEN_SIMD_BINDINGS: frozenset[str] = frozenset({"WEAK", "UNIQUE"})
 WARP_CPU_DETAIL_PREFIX = "warp::kernels::cpu_detail::"
 WARP_AVX2_IMPL_PREFIX = f"{WARP_CPU_DETAIL_PREFIX}avx2_impl::"
 WARP_AVX2_VNNI_IMPL_PREFIX = f"{WARP_CPU_DETAIL_PREFIX}avx2_vnni_impl::"
-CLONE_SUFFIX_RE = re.compile(
-    r"(?:\s+\[clone\s+[^\]]+\]|(?:\.(?:constprop|isra|part|cold|hot|unlikely|lto_priv)(?:\.\d+)?))+$"
-)
+DOT_CLONE_SUFFIX_RE = re.compile(r"\.(?:constprop|isra|part|cold|hot|unlikely|lto_priv)(?:\.\d+)?$")
 DIRECT_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -354,10 +352,25 @@ def audit_object(path: Path, objdump_bin: str, readelf_bin: str) -> list[Violati
     return violations
 
 
+def _strip_clone_suffixes(name: str) -> str:
+    cur = name.strip()
+    while True:
+        if cur.endswith("]"):
+            idx = cur.rfind(" [clone ")
+            if idx != -1 and "[" not in cur[idx + 8 : -1] and "]" not in cur[idx + 8 : -1]:
+                cur = cur[:idx].rstrip()
+                continue
+        match = DOT_CLONE_SUFFIX_RE.search(cur)
+        if match is not None:
+            cur = cur[: match.start()].rstrip()
+            continue
+        return cur
+
+
 def _symbol_qualified_name(symbol: str) -> str:
     normalized = symbol.replace("(anonymous namespace)::", "__anon__::")
     head = normalized.split("(", 1)[0].strip()
-    return CLONE_SUFFIX_RE.sub("", head).strip()
+    return _strip_clone_suffixes(head)
 
 
 def _is_warp_direct_fn(qname: str, suffix: str) -> bool:

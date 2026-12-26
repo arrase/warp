@@ -373,12 +373,12 @@ void cpu_moe_test_avx2_vnni(const int8_t* a, const int8_t* b, int32_t* out) noex
     avx2_o = _compile_object(
         avx2_src,
         tmp_path / "moe_kernels_avx2.cpp.o",
-        ["-mavx2", "-mfma", "-mf16c", "-mno-avxvnni", "-mno-avx512f", "-fno-lto"],
+        ["-mavx2", "-mfma", "-mf16c", "-mno-avxvnni", "-mno-avx512f", "-fno-lto", "-fno-exceptions"],
     )
     vnni_o = _compile_object(
         vnni_src,
         tmp_path / "moe_kernels_avx2_vnni.cpp.o",
-        ["-mavx2", "-mfma", "-mf16c", "-mavxvnni", "-mno-avx512f", "-fno-lto"],
+        ["-mavx2", "-mfma", "-mf16c", "-mavxvnni", "-mno-avx512f", "-fno-lto", "-fno-exceptions"],
     )
 
     res = _run_cli("--object", str(base_o), "--object", str(avx2_o), "--object", str(vnni_o))
@@ -403,7 +403,7 @@ FnPtr expose_weak() noexcept { return &leaked_weak_helper; }
     obj = _compile_object(
         src,
         tmp_path / "bad_weak_avx2.cpp.o",
-        ["-mavx2", "-mfma", "-mf16c", "-mno-avxvnni", "-mno-avx512f", "-fno-lto"],
+        ["-mavx2", "-mfma", "-mf16c", "-mno-avxvnni", "-mno-avx512f", "-fno-lto", "-fno-exceptions"],
     )
 
     res = _run_cli("--object", str(obj))
@@ -426,7 +426,7 @@ int read_bad_init() noexcept { return g_bad_init; }
     obj = _compile_object(
         src,
         tmp_path / "bad_ctor_avx2.cpp.o",
-        ["-mavx2", "-mfma", "-mf16c", "-mno-avxvnni", "-mno-avx512f", "-fno-lto"],
+        ["-mavx2", "-mfma", "-mf16c", "-mno-avxvnni", "-mno-avx512f", "-fno-lto", "-fno-exceptions"],
     )
 
     res = _run_cli("--object", str(obj))
@@ -476,7 +476,7 @@ void leaked_vnni(const int8_t* a, const int8_t* b, int32_t* out) noexcept {
     obj = _compile_object(
         src,
         tmp_path / "leaked_vnni_avx2.cpp.o",
-        ["-mavx2", "-mfma", "-mf16c", "-mavxvnni", "-mno-avx512f", "-fno-lto"],
+        ["-mavx2", "-mfma", "-mf16c", "-mavxvnni", "-mno-avx512f", "-fno-lto", "-fno-exceptions"],
     )
 
     res = _run_cli("--object", str(obj))
@@ -488,8 +488,11 @@ void leaked_vnni(const int8_t* a, const int8_t* b, int32_t* out) noexcept {
 @pytest.mark.parametrize(
     ("tu_suffix", "flags"),
     [
-        ("_avx2.cpp.o", ["-mavx2", "-mfma", "-mf16c", "-mno-avxvnni", "-mno-avx512f", "-fno-lto"]),
-        ("_avx2_vnni.cpp.o", ["-mavx2", "-mfma", "-mf16c", "-mavxvnni", "-mno-avx512f", "-fno-lto"]),
+        ("_avx2.cpp.o", ["-mavx2", "-mfma", "-mf16c", "-mno-avxvnni", "-mno-avx512f", "-fno-lto", "-fno-exceptions"]),
+        (
+            "_avx2_vnni.cpp.o",
+            ["-mavx2", "-mfma", "-mf16c", "-mavxvnni", "-mno-avx512f", "-fno-lto", "-fno-exceptions"],
+        ),
     ],
 )
 def test_avx2_and_avx2_vnni_reject_bare_and_prefixed_evex(
@@ -590,12 +593,12 @@ void cpu_moe_test_avx2_vnni(const int8_t* a, const int8_t* b, int32_t* out) noex
     avx2_o = _compile_object(
         avx2_src,
         tmp_path / "dep_avx2.cpp.o",
-        ["-mavx2", "-mfma", "-mf16c", "-mno-avxvnni", "-mno-avx512f", "-fno-lto"],
+        ["-mavx2", "-mfma", "-mf16c", "-mno-avxvnni", "-mno-avx512f", "-fno-lto", "-fno-exceptions"],
     )
     vnni_o = _compile_object(
         vnni_src,
         tmp_path / "dep_avx2_vnni.cpp.o",
-        ["-mavx2", "-mfma", "-mf16c", "-mavxvnni", "-mno-avx512f", "-fno-lto"],
+        ["-mavx2", "-mfma", "-mf16c", "-mavxvnni", "-mno-avx512f", "-fno-lto", "-fno-exceptions"],
     )
     binary = _link_binary([main_o, avx2_o, vnni_o], tmp_path / "synthetic_app")
 

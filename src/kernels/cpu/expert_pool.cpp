@@ -744,6 +744,48 @@ struct ExpertPool::Impl {
         }
     }
 
+    [[nodiscard]] bool prepare_worklist_and_active_mask(const CpuColdWorklist& worklist,
+                                                        const CpuMoeLayerView& layer,
+                                                        uint16_t* active_token_mask,
+                                                        uint32_t* total_mid_slots) noexcept {
+        uint16_t mask = 0U;
+        uint32_t mid_slots = 0U;
+        for (uint32_t ce = 0U; ce < worklist.num_cold_experts; ++ce) {
+            const CpuColdExpertEntry& entry = worklist.entries[ce];
+            if (layer.layout.codec == WarpCodec::NVFP4_PLANES) {
+                const float* exp_scales =
+                    layer.host_experts_scales +
+                    (static_cast<size_t>(entry.expert_id) * kWarpMoeNvfp4GlobalScalesPerExpert);
+                if (!is_valid_expert_scales_3(exp_scales)) {
+                    return false;
+                }
+            }
+            mid_expert_token_base[ce] = mid_slots;
+            mid_slots += entry.token_count;
+            for (uint32_t ti = 0U; ti < entry.token_count; ++ti) {
+                mask |= static_cast<uint16_t>(1U << entry.token_ids[ti]);
+            }
+        }
+        *active_token_mask = mask;
+        *total_mid_slots = mid_slots;
+        return true;
+    }
+
+    void quantize_active_tokens(const CpuColdWorklist& worklist, const uint16_t* h_x_bf16,
+                                const MoeExpertBlobLayout& layout, uint16_t active_token_mask,
+                                uint32_t x_group_stride) noexcept {
+        const uint32_t h = layout.hidden_size;
+        for (uint32_t tok = 0U; tok < worklist.num_tokens; ++tok) {
+            if ((active_token_mask & static_cast<uint16_t>(1U << tok)) == 0U) {
+                continue;
+            }
+            const size_t x_group_off = static_cast<size_t>(tok) * x_group_stride;
+            quantize_input_token(layout.codec, h_x_bf16 + (static_cast<size_t>(tok) * h), h,
+                                 x_q8.data() + (static_cast<size_t>(tok) * h),
+                                 x_scales.data() + x_group_off, x_sums.data() + x_group_off);
+        }
+    }
+
     [[nodiscard]] warp_status_t execute_layer(const CpuColdWorklist& worklist,
                                               const uint16_t* h_x_bf16,
                                               const CpuMoeLayerView& layer,
@@ -761,6 +803,7 @@ struct ExpertPool::Impl {
             return WARP_ERR_INVALID_ARG;
         }
 
+        // Zero-cold fast path: zero output without starting worker threads.
         if (worklist.num_cold_experts == 0U) {
             const size_t total_elems =
                 static_cast<size_t>(worklist.num_tokens) * static_cast<size_t>(layout.hidden_size);
@@ -774,27 +817,16 @@ struct ExpertPool::Impl {
 
         uint16_t active_token_mask = 0U;
         uint32_t total_mid_slots = 0U;
-        for (uint32_t ce = 0U; ce < worklist.num_cold_experts; ++ce) {
-            const CpuColdExpertEntry& entry = worklist.entries[ce];
-            if (layout.codec == WarpCodec::NVFP4_PLANES) {
-                const float* exp_scales =
-                    layer.host_experts_scales +
-                    (static_cast<size_t>(entry.expert_id) * kWarpMoeNvfp4GlobalScalesPerExpert);
-                if (!is_valid_expert_scales_3(exp_scales)) {
-                    return WARP_ERR_INVALID_ARG;
-                }
-            }
-            mid_expert_token_base[ce] = total_mid_slots;
-            total_mid_slots += entry.token_count;
-            for (uint32_t ti = 0U; ti < entry.token_count; ++ti) {
-                active_token_mask |= static_cast<uint16_t>(1U << entry.token_ids[ti]);
-            }
+        if (!prepare_worklist_and_active_mask(worklist, layer, &active_token_mask,
+                                              &total_mid_slots)) {
+            return WARP_ERR_INVALID_ARG;
         }
 
         if (const warp_status_t start_rc = ensure_started(); start_rc != WARP_OK) {
             return start_rc;
         }
 
+        // Transition Quiesced -> BoundedSpin while preserving an active begin_step() StepSpin hint.
         WaitHint expected_hint = WaitHint::Quiesced;
         (void)wait_hint.compare_exchange_strong(expected_hint, WaitHint::BoundedSpin,
                                                 std::memory_order_acq_rel,
@@ -813,20 +845,13 @@ struct ExpertPool::Impl {
             return WARP_ERR_OUT_OF_MEMORY;
         }
 
-        for (uint32_t tok = 0U; tok < worklist.num_tokens; ++tok) {
-            if ((active_token_mask & static_cast<uint16_t>(1U << tok)) == 0U) {
-                continue;
-            }
-            const size_t x_group_off = static_cast<size_t>(tok) * x_group_stride;
-            quantize_input_token(layout.codec, h_x_bf16 + (static_cast<size_t>(tok) * h), h,
-                                 x_q8.data() + (static_cast<size_t>(tok) * h),
-                                 x_scales.data() + x_group_off, x_sums.data() + x_group_off);
-        }
+        quantize_active_tokens(worklist, h_x_bf16, layout, active_token_mask, x_group_stride);
 
         const uint32_t tile_rows = codec_tile_rows(layout.codec);
         const uint32_t num_n_tiles = inter / tile_rows;
         const uint32_t num_h_tiles = h / tile_rows;
 
+        // Pass 1 computes gate/up + fused activation + mid Q8; Pass 2 accumulates weighted down.
         const ActivePhase pass1{
             .kind = PhaseKind::Pass1GateUp,
             .worklist = &worklist,
