@@ -1,0 +1,37 @@
+# Warp linked-binary ISA isolation allowlist for tools/check_isa_isolation.py.
+#
+# Format (one rule per non-empty line; '#' begins a comment):
+#   <kind> <symbol_prefix>
+#
+# Valid kinds:
+#   vex       Permits VEX (AVX / AVX2 / FMA / F16C) instructions in matching symbols.
+#   vex_vnni  Permits {vex} vpdp* (AVX-VNNI) instructions in matching symbols.
+#   evex      Permits EVEX (AVX-512) instructions in matching symbols.
+#
+# Prefix matching applies to demangled symbols from `objdump -d -C` (with optional
+# leading `<` stripped for Rust inherent/trait impls such as `<crate::Type>::method`).
+#
+# Warp's own runtime-dispatched symbols (`warp::kernels::cpu_detail::avx2_impl::*`,
+# `warp::kernels::cpu_detail::avx2_vnni_impl::*`, and direct
+# `warp::kernels::cpu_detail::*_avx2` / `*_avx2_vnni` functions) are permitted
+# automatically for their respective ISA class; this file lists only verified
+# runtime-dispatched third-party symbols in linked binaries.
+#
+# Zero EVEX or VEX_VNNI third-party rules are permitted.
+
+# Runtime-dispatched AVX2 paths in Rust `memchr` (linked via libllguidance.a in
+# build/warp-bench, build/warp-eval, CPU tests, and target/release/warp):
+vex memchr::arch::x86_64::
+
+# Runtime-dispatched AVX2 paths in Rust `aho-corasick` (target/release/warp):
+vex aho_corasick::packed::teddy::builder::x86_64::
+
+# Runtime-dispatched AVX/AVX2 paths in Rust `rand_chacha` (target/release/warp):
+vex rand_chacha::guts::
+
+# Runtime-dispatched AVX2 HTTP parser paths in Rust `httparse` (target/release/warp):
+vex httparse::simd::avx2::
+
+# Out-of-line Rust std/core AVX2 load intrinsic invoked by runtime-dispatched
+# callers above (target/release/warp):
+vex core::core_arch::x86::avx::

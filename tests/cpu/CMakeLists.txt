@@ -185,6 +185,18 @@ warp_add_cpu_test(
 )
 
 warp_add_cpu_test(
+  NAME test_moe_cpu_kernels
+  SOURCES test_moe_cpu_kernels.cpp
+  LIBS warp_kernels_cpu
+)
+
+warp_add_cpu_test(
+  NAME test_expert_pool
+  SOURCES test_expert_pool.cpp
+  LIBS warp_kernels_cpu Threads::Threads
+)
+
+warp_add_cpu_test(
   NAME test_vmm_core
   SOURCES test_vmm_core.cpp
   LIBS warp_vmm_core
@@ -306,4 +318,5 @@ add_custom_target(warp_tsan_tests
     test_warp_verify
     test_vmm_moe_arena
     test_moe_planner
+    test_expert_pool
 )

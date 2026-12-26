@@ -162,6 +162,10 @@ template <typename DstT>
         align_st != WARP_OK) {
         return align_st;
     }
+    if (params.ev_cold_worklist_ready != nullptr &&
+        cudaEventRecord(params.ev_cold_worklist_ready, stream) != cudaSuccess) {
+        return WARP_ERR_CUDA;
+    }
 
     if (lay.mode == MoeDispatchMode::TileOnly) {
         if constexpr (std::is_same_v<DstT, float>) {

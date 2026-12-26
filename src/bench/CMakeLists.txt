@@ -1,5 +1,6 @@
 add_library(warp_bench_core STATIC
   bench_core.cpp
+  llc_flush.cpp
 )
 add_dependencies(warp_bench_core warp_git_sha)
 target_include_directories(warp_bench_core
@@ -23,6 +24,7 @@ add_library(warp_bench STATIC
   bench_attn.cu
   bench_gdn.cu
   bench_moe_gpu.cu
+  bench_moe_cpu.cu
   bench_l2.cu
   l2_flush.cu
 )
@@ -43,6 +45,7 @@ target_link_libraries(warp_bench
     warp_kernels_sm120a
     warp_kernels_moe_sm120a
     warp_kernels_moe_gpu
+    warp_kernels_cpu
     warp_attn
     warp_gdn
     warp_vmm

@@ -33,6 +33,7 @@ def make_case(
     sla_limit: float | None = None,
     mbu_pct: float | None = 80.0,
     mfu_pct: float | None = None,
+    ddr_bw_pct: float | None = None,
 ) -> dict[str, Any]:
     return {
         "id": case_id,
@@ -52,7 +53,7 @@ def make_case(
         "sla_limit": sla_limit,
         "mbu_pct": mbu_pct,
         "mfu_pct": mfu_pct,
-        "ddr_bw_pct": None,
+        "ddr_bw_pct": ddr_bw_pct,
         "telemetry": {
             "sm_clock_mhz_before": 2500,
             "sm_clock_mhz_after": 2500,
@@ -784,3 +785,93 @@ def test_total_throughput_collapse_cannot_be_waived_by_noise(cur_p50: float) -> 
 
     assert len(violations) == 1
     assert "performance regression" in violations[0]
+
+
+def test_ddr_bw_pct_renders_in_roofline_column_for_matched_and_new_cases() -> None:
+    base = make_result(
+        [
+            make_case(
+                case_id="l1_moe_cpu_int4",
+                suite="moe_cpu",
+                metric="bandwidth",
+                unit="GB/s",
+                p50=38.0,
+                p95=37.5,
+                mbu_pct=None,
+                mfu_pct=None,
+                ddr_bw_pct=89.0,
+            ),
+            make_case(
+                case_id="l1_gpu_case",
+                mbu_pct=82.5,
+                mfu_pct=None,
+                ddr_bw_pct=50.0,
+            ),
+        ]
+    )
+    cur = make_result(
+        [
+            make_case(
+                case_id="l1_moe_cpu_int4",
+                suite="moe_cpu",
+                metric="bandwidth",
+                unit="GB/s",
+                p50=39.0,
+                p95=38.5,
+                mbu_pct=None,
+                mfu_pct=None,
+                ddr_bw_pct=91.3,
+            ),
+            make_case(
+                case_id="l1_gpu_case",
+                mbu_pct=82.5,
+                mfu_pct=None,
+                ddr_bw_pct=50.0,
+            ),
+            make_case(
+                case_id="l1_moe_cpu_nvfp4",
+                suite="moe_cpu",
+                metric="bandwidth",
+                unit="GB/s",
+                p50=36.0,
+                p95=35.5,
+                mbu_pct=None,
+                mfu_pct=None,
+                ddr_bw_pct=84.2,
+            ),
+        ]
+    )
+
+    report, violations = compare_runs(base, cur)
+
+    assert not violations
+    assert "| l1_moe_cpu_int4 |" in report
+    assert "| DDR 91.3% |" in report
+    assert "| l1_moe_cpu_nvfp4 |" in report
+    assert "| DDR 84.2% |" in report
+    # When mbu_pct or mfu_pct is present, normal MBU% / MFU% formatting takes precedence.
+    assert "| 82.5% (+0.0pp) / - |" in report
+    assert "DDR 50.0%" not in report
+
+
+def test_omitted_ddr_bw_pct_key_remains_valid() -> None:
+    case_without_ddr = make_case(case_id="legacy_case", mbu_pct=None, mfu_pct=None)
+    del case_without_ddr["ddr_bw_pct"]
+    base = make_result([case_without_ddr])
+    cur = copy.deepcopy(base)
+
+    report, violations = compare_runs(base, cur)
+
+    assert not violations
+    assert "| legacy_case |" in report
+    assert "DDR " not in report
+
+
+@pytest.mark.parametrize("bad_ddr", ["85.0", True, False, float("nan"), float("inf"), float("-inf"), {}])
+def test_invalid_ddr_bw_pct_fails_structurally(bad_ddr: Any) -> None:
+    base = make_result([make_case(mbu_pct=None, mfu_pct=None, ddr_bw_pct=80.0)])
+    cur = make_result([make_case(mbu_pct=None, mfu_pct=None, ddr_bw_pct=bad_ddr)])
+
+    _, violations = compare_runs(base, cur)
+
+    assert any("'ddr_bw_pct' must be null or a finite number" in v for v in violations)

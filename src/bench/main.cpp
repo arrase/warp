@@ -69,6 +69,13 @@ warp::BenchResult run_selected_bench(const warp::BenchCliOptions& opts) {
             .iters = opts.iters,
         });
     }
+    if (opts.suite == "moe_cpu") {
+        return warp::run_moe_cpu_bench(warp::MoeCpuBenchOptions{
+            .device_index = opts.device_index,
+            .warmup = opts.warmup,
+            .iters = opts.iters,
+        });
+    }
     if (opts.suite == "gemm_ref") {
         return warp::run_gemm_ref_bench(warp::GemmRefBenchOptions{
             .file_path = opts.file_path,

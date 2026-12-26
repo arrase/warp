@@ -2871,8 +2871,8 @@ TEST(MoeE2eVmmGraphGpuTest, Test6NegativeArgsAndSentinelPreservation) {
     bad_i4.d_tma_table = nullptr;
     bad_i4.m = kM;
 
-    // Cold worklist with m = 9 > kMoeMaxColdTokens (8) must be rejected.
-    bad_i4.m = 9LL;
+    // Cold worklist with m = 17 > kMoeMaxColdTokens (16) must be rejected.
+    bad_i4.m = static_cast<int64_t>(kMoeMaxColdTokens) + 1LL;
     bad_i4.d_pinned_cold_worklist = pinned_wl.ptr;
     EXPECT_EQ(moe_int4_dispatch_layer_f32(bad_i4, d_out_f32.ptr, stream.handle),
               WARP_ERR_INVALID_ARG);
@@ -2939,7 +2939,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test6NegativeArgsAndSentinelPreservation) {
               WARP_ERR_INVALID_ARG);
     bad_nv.fixed_input_global_scale = 0.0F;
 
-    bad_nv.m = 9LL;
+    bad_nv.m = static_cast<int64_t>(kMoeMaxColdTokens) + 1LL;
     bad_nv.d_pinned_cold_worklist = pinned_wl.ptr;
     EXPECT_EQ(moe_nvfp4_dispatch_layer_f32(bad_nv, d_out_f32.ptr, stream.handle),
               WARP_ERR_INVALID_ARG);

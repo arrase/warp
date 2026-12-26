@@ -2,6 +2,7 @@ add_library(warp_platform STATIC
   cpu_isa.cpp
   cpu_model.cpp
   nvml.cpp
+  thread_affinity.cpp
 )
 target_include_directories(warp_platform PUBLIC
   "${CMAKE_SOURCE_DIR}/include"
@@ -9,6 +10,7 @@ target_include_directories(warp_platform PUBLIC
 )
 target_link_libraries(warp_platform PRIVATE
   ${CMAKE_DL_LIBS}
+  Threads::Threads
 )
 
 add_library(warp_cublaslt STATIC

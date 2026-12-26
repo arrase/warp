@@ -1,6 +1,7 @@
 #include "warp/cpu_topology.hpp"
 
 #include "warp/host_memory.hpp"
+#include "warp/platform/thread_affinity.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,8 +12,6 @@
 #include <cstdint>
 #include <cstring>
 #include <emmintrin.h>
-#include <pthread.h>
-#include <sched.h>
 #include <span>
 #include <sys/mman.h>
 #include <thread>
@@ -59,27 +58,6 @@ class ScopedMmap {
     std::byte* ptr_ = nullptr;
     size_t size_ = 0U;
 };
-
-void pin_current_thread(uint32_t cpu_id) noexcept {
-    if (cpu_id < static_cast<uint32_t>(CPU_SETSIZE)) {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(cpu_id, &set);
-        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set);
-        return;
-    }
-
-    const size_t num_cpus = static_cast<size_t>(cpu_id) + 1U;
-    cpu_set_t* set = CPU_ALLOC(num_cpus);
-    if (set == nullptr) {
-        return;
-    }
-    const size_t set_bytes = CPU_ALLOC_SIZE(num_cpus);
-    CPU_ZERO_S(set_bytes, set);
-    CPU_SET_S(cpu_id, set_bytes, set);
-    (void)::pthread_setaffinity_np(::pthread_self(), set_bytes, set);
-    CPU_FREE(set);
-}
 
 __m128i load_vec128(const std::byte* ptr) noexcept {
     __m128i vec{};
@@ -178,7 +156,7 @@ struct PhaseTimer {
 template <typename CompletionFn>
 void run_static_ddr_worker(size_t idx, uint32_t cpu_id, WorkerSlice slice, std::byte* base_bytes,
                            std::barrier<CompletionFn>& sync_point) {
-    pin_current_thread(cpu_id);
+    warp::pin_current_thread(cpu_id);
     first_touch_range(base_bytes, slice.offset, slice.size, idx);
 
     const std::byte* const slice_bytes = base_bytes + slice.offset;
@@ -216,7 +194,7 @@ struct DynamicDdrContext {
 template <typename CompletionFn>
 void run_dynamic_ddr_worker(size_t idx, uint32_t cpu_id, DynamicDdrContext& ctx,
                             std::barrier<CompletionFn>& sync_point) {
-    pin_current_thread(cpu_id);
+    warp::pin_current_thread(cpu_id);
 
     for (;;) {
         const size_t chunk = ctx.touch_cursor.fetch_add(1U);
