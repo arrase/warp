@@ -17,17 +17,34 @@
 #include <vector>
 
 namespace warp {
+
+struct detail::MoeArenaTransitionAccess {
+    struct Ctx {
+        VirtualArena& arena;
+        StreamQuiescer* quiescer;
+        const detail::MoeArenaConfigState& cfg;
+        std::mutex& state_mu;
+        bool& slot_table_dirty;
+        std::vector<detail::MoePendingPromotion>& in_flight;
+        detail::MoeArenaRuntimeState& state;
+    };
+
+    [[nodiscard]] static Ctx make(MoeArena& self) noexcept {
+        return Ctx{
+            .arena = self.arena_,
+            .quiescer = self.quiescer_,
+            .cfg = self.cfg_,
+            .state_mu = self.state_mu_,
+            .slot_table_dirty = self.slot_table_dirty_,
+            .in_flight = self.in_flight_,
+            .state = self.state_,
+        };
+    }
+};
+
 namespace {
 
-struct TransitionCtx {
-    VirtualArena& arena;
-    StreamQuiescer* quiescer;
-    const detail::MoeArenaConfigState& cfg;
-    std::mutex& state_mu;
-    bool& slot_table_dirty;
-    std::vector<detail::MoePendingPromotion>& in_flight;
-    detail::MoeArenaRuntimeState& state;
-};
+using TransitionCtx = detail::MoeArenaTransitionAccess::Ctx;
 
 struct SlotRange {
     size_t begin = 0U;
@@ -176,8 +193,8 @@ struct PlannedReloc {
 
 [[nodiscard]] warp_status_t upload_slot_table_and_sync(TransitionCtx& ctx, VmmDevicePtr d_slot_va,
                                                        VmmStreamHandle compute_stream) noexcept {
-    const MoeTransferOps& ops = ctx.cfg.config.transfer_ops;
-    if (d_slot_va != 0ULL && ops.upload_slot_table_async != nullptr) {
+    if (const MoeTransferOps& ops = ctx.cfg.config.transfer_ops;
+        d_slot_va != 0ULL && ops.upload_slot_table_async != nullptr) {
         if (const warp_status_t up_st =
                 ops.upload_slot_table_async(ops.ctx, d_slot_va, ctx.state.expert_to_slot.data(),
                                             ctx.state.expert_to_slot.size(), compute_stream);
@@ -451,8 +468,8 @@ execute_victim_swaps(TransitionCtx& ctx, std::span<const PlannedSwap> swaps, Vmm
 
 [[nodiscard]] bool commit_ready_promotion(TransitionCtx& ctx, const detail::MoePendingPromotion& p,
                                           size_t cap) {
-    const MoeTransferOps& ops = ctx.cfg.config.transfer_ops;
-    if (p.event != nullptr && ops.destroy_event != nullptr) {
+    if (const MoeTransferOps& ops = ctx.cfg.config.transfer_ops;
+        p.event != nullptr && ops.destroy_event != nullptr) {
         (void)ops.destroy_event(ops.ctx, p.event);
     }
     if (p.target_slot >= cap || ctx.state.slot_to_expert[p.target_slot] >= 0 ||
@@ -519,13 +536,11 @@ collect_tail_occupied_slots(std::span<const int32_t> slot_to_expert, SlotRange t
     const MoeTransferOps& ops = config.transfer_ops;
     size_t completed_relocs = 0U;
     for (const PlannedReloc& r : relocs) {
-        const VmmDevicePtr dst_va =
-            ctx.cfg.base_va + (static_cast<uint64_t>(r.dst_slot) * config.blob_stride_bytes);
-        const VmmDevicePtr src_va =
-            ctx.cfg.base_va + (static_cast<uint64_t>(r.src_slot) * config.blob_stride_bytes);
-        if (ops.copy_d2d_async(ops.ctx, dst_va, src_va,
-                               static_cast<size_t>(config.blob_stride_bytes),
-                               compute_stream) != WARP_OK) {
+        if (ops.copy_d2d_async(
+                ops.ctx,
+                ctx.cfg.base_va + (static_cast<uint64_t>(r.dst_slot) * config.blob_stride_bytes),
+                ctx.cfg.base_va + (static_cast<uint64_t>(r.src_slot) * config.blob_stride_bytes),
+                static_cast<size_t>(config.blob_stride_bytes), compute_stream) != WARP_OK) {
             break;
         }
         ++completed_relocs;
@@ -710,15 +725,7 @@ MoeArena::MoeArena(PrivateTag, VirtualArena arena, StreamQuiescer& quiescer,
 
 MoeArena::~MoeArena() noexcept {
     const NoexceptMutexLock transition_lock(transition_mu_);
-    TransitionCtx ctx{
-        .arena = arena_,
-        .quiescer = quiescer_,
-        .cfg = cfg_,
-        .state_mu = state_mu_,
-        .slot_table_dirty = slot_table_dirty_,
-        .in_flight = in_flight_,
-        .state = state_,
-    };
+    TransitionCtx ctx = detail::MoeArenaTransitionAccess::make(*this);
     cancel_promotions_transition(ctx, 0U);
     arena_.reset();
     const NoexceptMutexLock state_lock(state_mu_);
@@ -760,15 +767,7 @@ warp_status_t MoeArena::seed_from_profile(std::span<const float> frequencies, si
                                           VmmStreamHandle copy_stream,
                                           VmmStreamHandle compute_stream) {
     const std::scoped_lock transition_lock(transition_mu_);
-    TransitionCtx ctx{
-        .arena = arena_,
-        .quiescer = quiescer_,
-        .cfg = cfg_,
-        .state_mu = state_mu_,
-        .slot_table_dirty = slot_table_dirty_,
-        .in_flight = in_flight_,
-        .state = state_,
-    };
+    TransitionCtx ctx = detail::MoeArenaTransitionAccess::make(*this);
     compute_stream = resolve_compute_stream(cfg_.config, compute_stream);
     if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return ready;
@@ -880,15 +879,7 @@ warp_status_t MoeArena::record_layer_activations(uint32_t layer,
 VmmOutcome<size_t> MoeArena::submit_pending_promotions(VmmStreamHandle copy_stream,
                                                        VmmStreamHandle compute_stream) {
     const std::scoped_lock transition_lock(transition_mu_);
-    TransitionCtx ctx{
-        .arena = arena_,
-        .quiescer = quiescer_,
-        .cfg = cfg_,
-        .state_mu = state_mu_,
-        .slot_table_dirty = slot_table_dirty_,
-        .in_flight = in_flight_,
-        .state = state_,
-    };
+    TransitionCtx ctx = detail::MoeArenaTransitionAccess::make(*this);
     compute_stream = resolve_compute_stream(cfg_.config, compute_stream);
     if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return VmmOutcome<size_t>::failure(ready, "MoeArena is not ready");
@@ -943,15 +934,7 @@ VmmOutcome<size_t> MoeArena::submit_pending_promotions(VmmStreamHandle copy_stre
 
 VmmOutcome<size_t> MoeArena::poll_and_commit_promotions(VmmStreamHandle compute_stream) {
     const std::scoped_lock transition_lock(transition_mu_);
-    TransitionCtx ctx{
-        .arena = arena_,
-        .quiescer = quiescer_,
-        .cfg = cfg_,
-        .state_mu = state_mu_,
-        .slot_table_dirty = slot_table_dirty_,
-        .in_flight = in_flight_,
-        .state = state_,
-    };
+    TransitionCtx ctx = detail::MoeArenaTransitionAccess::make(*this);
     compute_stream = resolve_compute_stream(cfg_.config, compute_stream);
     if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return VmmOutcome<size_t>::failure(ready, "MoeArena is not ready");
@@ -1011,15 +994,7 @@ VmmOutcome<size_t> MoeArena::poll_and_commit_promotions(VmmStreamHandle compute_
 
 warp_status_t MoeArena::retract_tail_pages(size_t target_pages, VmmStreamHandle compute_stream) {
     const std::scoped_lock transition_lock(transition_mu_);
-    TransitionCtx ctx{
-        .arena = arena_,
-        .quiescer = quiescer_,
-        .cfg = cfg_,
-        .state_mu = state_mu_,
-        .slot_table_dirty = slot_table_dirty_,
-        .in_flight = in_flight_,
-        .state = state_,
-    };
+    TransitionCtx ctx = detail::MoeArenaTransitionAccess::make(*this);
     return retract_tail_pages_transition(ctx, target_pages, compute_stream);
 }
 
@@ -1061,15 +1036,7 @@ size_t MoeArena::reclaimable_pages() const noexcept {
 
 size_t MoeArena::reclaim_pages(size_t max_pages) {
     const std::scoped_lock transition_lock(transition_mu_);
-    TransitionCtx ctx{
-        .arena = arena_,
-        .quiescer = quiescer_,
-        .cfg = cfg_,
-        .state_mu = state_mu_,
-        .slot_table_dirty = slot_table_dirty_,
-        .in_flight = in_flight_,
-        .state = state_,
-    };
+    TransitionCtx ctx = detail::MoeArenaTransitionAccess::make(*this);
     size_t before = 0U;
     size_t cur_min = 0U;
     {
@@ -1093,15 +1060,7 @@ size_t MoeArena::reclaim_pages(size_t max_pages) {
 
 warp_status_t MoeArena::set_page_cap(size_t new_cap_pages) {
     const std::scoped_lock transition_lock(transition_mu_);
-    TransitionCtx ctx{
-        .arena = arena_,
-        .quiescer = quiescer_,
-        .cfg = cfg_,
-        .state_mu = state_mu_,
-        .slot_table_dirty = slot_table_dirty_,
-        .in_flight = in_flight_,
-        .state = state_,
-    };
+    TransitionCtx ctx = detail::MoeArenaTransitionAccess::make(*this);
     if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return ready;
     }

@@ -162,11 +162,11 @@ load_planned_tensor_source(const SafetensorsCheckpoint& ckpt, const PlannedTenso
 void advise_dontneed_planned_sources(const SafetensorsCheckpoint& ckpt,
                                      const PlannedTensor& pt) noexcept;
 
-[[nodiscard]] Result<bool> plan_gemma4_layer_qkv(const SafetensorsCheckpoint& ckpt,
-                                                 bool attention_k_eq_v,
-                                                 std::span<const std::string> layer_types,
-                                                 uint64_t layer_idx, const std::string& prefix,
-                                                 LayoutPlan& plan);
+[[nodiscard]] Result<bool> plan_gemma4_layer_attention(const SafetensorsCheckpoint& ckpt,
+                                                       bool attention_k_eq_v,
+                                                       std::span<const std::string> layer_types,
+                                                       uint64_t layer_idx,
+                                                       const std::string& prefix, LayoutPlan& plan);
 [[nodiscard]] Result<bool> append_gemma4_tail_norm_and_lm_head(const ConvertOptions& options,
                                                                const SafetensorsCheckpoint& ckpt,
                                                                LayoutPlan& plan);

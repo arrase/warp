@@ -218,14 +218,6 @@ Result<bool> plan_gemma4_moe_layer(const SafetensorsCheckpoint& ckpt, const Conv
     const auto layer_i32 = static_cast<int32_t>(layer_idx);
     const std::string prefix = std::format("model.language_model.layers.{}.", layer_idx);
 
-    constexpr std::array<std::string_view, 2> kQkNorms = {
-        "self_attn.q_norm.weight",
-        "self_attn.k_norm.weight",
-    };
-    constexpr std::array<std::string_view, 2> kPostAttnNorms = {
-        "post_attention_layernorm.weight",
-        "pre_feedforward_layernorm.weight",
-    };
     constexpr std::array<std::string_view, 4> kTailWeights = {
         "pre_feedforward_layernorm_2.weight",
         "post_feedforward_layernorm_2.weight",
@@ -233,27 +225,8 @@ Result<bool> plan_gemma4_moe_layer(const SafetensorsCheckpoint& ckpt, const Conv
         "layer_scalar",
     };
 
-    if (auto r = append_dense_passthrough(ckpt, prefix + "input_layernorm.weight",
-                                          prefix + "input_layernorm.weight", plan, layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = plan_gemma4_layer_qkv(ckpt, cfg.attention_k_eq_v, cfg.layer_types, layer_idx,
-                                       prefix, plan);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_dense_passthroughs(ckpt, prefix, prefix, kQkNorms, plan, layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_dense_int4(
-            ckpt, prefix + "self_attn.o_proj.weight",
-            {{.label = "o_proj", .src_name = prefix + "self_attn.o_proj.weight"}}, plan, layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_dense_passthroughs(ckpt, prefix, prefix, kPostAttnNorms, plan, layer_i32);
+    if (auto r = plan_gemma4_layer_attention(ckpt, cfg.attention_k_eq_v, cfg.layer_types, layer_idx,
+                                             prefix, plan);
         !r.ok()) {
         return r;
     }

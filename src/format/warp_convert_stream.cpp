@@ -15,7 +15,6 @@
 #include <new>
 #include <semaphore>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -957,8 +956,6 @@ Result<bool> quantize_expert_slot_blob(ExpertProduceContext& ctx, const MoeLayer
         }
     } catch (const std::bad_alloc&) {
         q_res = Result<bool>::failure("expert quantization out of memory");
-    } catch (const std::runtime_error& err) {
-        q_res = Result<bool>::failure(std::string("expert quantization failed: ") + err.what());
     }
 
     ctx.ckpt.advise_dontneed_subrange(layer.gate_up_src_name, gu_off, slices.gu_expert_bytes);

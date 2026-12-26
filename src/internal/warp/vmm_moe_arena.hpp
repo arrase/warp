@@ -82,6 +82,8 @@ struct MoeArenaStats {
 
 namespace detail {
 
+struct MoeArenaTransitionAccess;
+
 struct MoePendingPromotion {
     uint32_t expert_idx = 0U;
     size_t target_slot = 0U;
@@ -191,6 +193,8 @@ class MoeArena {
     [[nodiscard]] const VirtualArena& virtual_arena() const noexcept { return arena_; }
 
   private:
+    friend struct detail::MoeArenaTransitionAccess;
+
     // Guarded exclusively by transition_mu_ (never mutated while reader threads access cfg_).
     VirtualArena arena_;
     StreamQuiescer* quiescer_ = nullptr;

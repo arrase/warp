@@ -1596,9 +1596,9 @@ struct ActiveMoePlan {
     plan.hybrid_min_params.pinned_moe = experts_bytes;
 
     if (req.moe_vram_budget_bytes > 0ULL) {
-        const uint64_t capped_moe =
-            align_down_u64(std::min(req.moe_vram_budget_bytes, experts_bytes), kVmmPageBytes);
-        if (capped_moe >= experts_bytes) {
+        if (const uint64_t capped_moe =
+                align_down_u64(std::min(req.moe_vram_budget_bytes, experts_bytes), kVmmPageBytes);
+            capped_moe >= experts_bytes) {
             params.vram_moe = experts_bytes;
             params.pinned_moe = 0ULL;
             out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT);
