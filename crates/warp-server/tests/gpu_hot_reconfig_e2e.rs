@@ -496,6 +496,29 @@ fn validate_sse_body(body: &[u8], expected_request_id: &str) -> String {
     content
 }
 
+fn assert_capacity_exceeded_body(body: &[u8]) {
+    const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+    assert!(
+        body.len() <= MAX_ERROR_BODY_BYTES,
+        "unexpectedly large 503 error body ({} bytes)",
+        body.len()
+    );
+    let body_str = std::str::from_utf8(body).unwrap_or_else(|err| {
+        panic!(
+            "expected UTF-8 JSON 503 error envelope, got '{}': {err}",
+            String::from_utf8_lossy(body)
+        )
+    });
+    let trimmed = body_str.trim();
+    assert!(
+        trimmed.starts_with("{\"error\":{")
+            && trimmed.ends_with("}}")
+            && trimmed.contains("\"type\":\"server_error\"")
+            && trimmed.contains("\"code\":\"capacity_exceeded\""),
+        "unexpected 503 capacity_exceeded body: {trimmed}"
+    );
+}
+
 async fn send_sse_chat(addr: SocketAddr, prompt: &str, max_tokens: u32) -> SseOutcome {
     let payload = json!({
         "model": MODEL_ID,
@@ -527,16 +550,7 @@ async fn send_sse_chat(addr: SocketAddr, prompt: &str, max_tokens: u32) -> SseOu
         }
         503 => {
             let body = read_http_body(&mut reader, &headers).await;
-            let err_val: Value = serde_json::from_slice(&body).unwrap_or_else(|err| {
-                panic!(
-                    "expected JSON 503 error envelope, got '{}': {err}",
-                    String::from_utf8_lossy(&body)
-                )
-            });
-            assert_eq!(
-                err_val["error"]["code"], "capacity_exceeded",
-                "unexpected 503 body: {err_val}"
-            );
+            assert_capacity_exceeded_body(&body);
             SseOutcome::CapacityExceeded
         }
         other => {
@@ -1316,21 +1330,19 @@ async fn gpu_hot_reconfig_e2e_live_sse_dry_run_and_saturation() {
                 )
                 .await;
                 let resp = read_http_response(stream).await;
-                let val: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|err| {
-                    panic!(
-                        "expected JSON from excess request {idx} (status {}), got '{}': {err}",
-                        resp.status,
-                        String::from_utf8_lossy(&resp.body)
-                    )
-                });
-                (resp.status, val)
+                (resp.status, resp.body)
             }));
         }
 
         for handle in excess_handles {
-            let (st, val) = handle.await.expect("excess task join");
-            assert_eq!(st, 503, "excess request must fail fast with 503: {val}");
-            assert_eq!(val["error"]["code"], "capacity_exceeded");
+            let (st, body) = handle.await.expect("excess task join");
+            assert_eq!(
+                st,
+                503,
+                "excess request must fail fast with 503: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_capacity_exceeded_body(&body);
         }
 
         // Healthy in-flight streams must complete cleanly without disruption.

@@ -2763,13 +2763,13 @@ TEST(C99EngineHostTest, FailedParkDuringReconfigRollsBackAndPreservesKvCapacity)
         spec.native_context_tokens = 8192U;
         spec.vocab_size = static_cast<uint32_t>(kFakeVocabSize);
         spec.hidden_size = 3840U;
-        spec.swa_layers = 2U;
-        spec.swa_kv_heads = 2U;
-        spec.swa_head_dim = 64U;
-        spec.swa_window_size = 512U;
-        spec.global_layers = 1U;
-        spec.global_kv_heads = 2U;
-        spec.global_head_dim = 64U;
+        spec.kv.swa_layers = 2U;
+        spec.kv.swa_kv_heads = 2U;
+        spec.kv.swa_head_dim = 64U;
+        spec.kv.swa_window_size = 512U;
+        spec.kv.global_layers = 1U;
+        spec.kv.global_kv_heads = 2U;
+        spec.kv.global_head_dim = 64U;
         spec.default_max_batch = 4U;
         spec.vram_weights_bytes = kChatArenaBytes;
         return Result<ModelFootprintSpec>::success(spec);
@@ -2856,56 +2856,76 @@ TEST(C99EngineHostTest, FailedParkDuringReconfigRollsBackAndPreservesKvCapacity)
     res_env.base.driver.expect_zero_leaks();
 }
 
-TEST(C99EngineHostTest, ConcurrentSubmitDuringExplicitUnparkWaitsWithoutBusyError) {
-    struct GatedUnparkResidencyEnv {
-        HostMockResidencyEnv base;
-        ResidencyOps base_ops{};
-        std::mutex gate_mu;
-        std::condition_variable gate_cv;
-        bool gate_h2d = false;
-        bool h2d_entered = false;
-        bool h2d_release = false;
+// Residency test double that pauses H2D reactivation so concurrent warp_submit() calls can be
+// observed deterministically while a model slot is in the Reactivating state.
+struct GatedUnparkResidencyEnv {
+    HostMockResidencyEnv base;
+    ResidencyOps base_ops{};
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool gate_h2d = false;
+    bool h2d_entered = false;
+    bool h2d_release = false;
 
-        GatedUnparkResidencyEnv() : base_ops(base.make_ops()) {}
+    GatedUnparkResidencyEnv() : base_ops(base.make_ops()) {}
 
-        [[nodiscard]] ResidencyOps make_ops() noexcept {
-            return ResidencyOps{
-                .ctx = reinterpret_cast<ResidencyOpsContext*>(this),
-                .quiesce_fn =
-                    [](ResidencyOpsContext* ctx) noexcept {
-                        auto* s = reinterpret_cast<GatedUnparkResidencyEnv*>(ctx);
-                        return s->base_ops.quiesce_fn(s->base_ops.ctx);
-                    },
-                .copy_d2h_fn =
-                    [](ResidencyOpsContext* ctx, std::byte* dst, VmmDevicePtr src_va,
-                       size_t bytes) noexcept {
-                        auto* s = reinterpret_cast<GatedUnparkResidencyEnv*>(ctx);
-                        return s->base_ops.copy_d2h_fn(s->base_ops.ctx, dst, src_va, bytes);
-                    },
-                .copy_h2d_fn =
-                    [](ResidencyOpsContext* ctx, VmmDevicePtr dst_va, const std::byte* src,
-                       size_t bytes) noexcept {
-                        auto* s = reinterpret_cast<GatedUnparkResidencyEnv*>(ctx);
-                        {
-                            std::unique_lock lock(s->gate_mu);
-                            if (s->gate_h2d) {
-                                s->h2d_entered = true;
-                                s->gate_cv.notify_all();
-                                s->gate_cv.wait(lock, [s]() noexcept { return s->h2d_release; });
-                            }
-                        }
-                        return s->base_ops.copy_h2d_fn(s->base_ops.ctx, dst_va, src, bytes);
-                    },
-                .reserve_mlocked_fn =
-                    [](ResidencyOpsContext* ctx, size_t bytes) {
-                        auto* s = reinterpret_cast<GatedUnparkResidencyEnv*>(ctx);
-                        return s->base_ops.reserve_mlocked_fn(s->base_ops.ctx, bytes);
-                    },
-            };
+    void arm_h2d_gate() {
+        const std::scoped_lock lock(gate_mu);
+        gate_h2d = true;
+    }
+
+    [[nodiscard]] bool wait_h2d_entered(std::chrono::seconds timeout) {
+        std::unique_lock lock(gate_mu);
+        return gate_cv.wait_for(lock, timeout, [this]() noexcept { return h2d_entered; });
+    }
+
+    void release_h2d_gate() {
+        {
+            const std::scoped_lock lock(gate_mu);
+            h2d_release = true;
         }
-    };
+        gate_cv.notify_all();
+    }
 
-    GatedUnparkResidencyEnv res_env;
+    [[nodiscard]] ResidencyOps make_ops() noexcept {
+        return ResidencyOps{
+            .ctx = reinterpret_cast<ResidencyOpsContext*>(this),
+            .quiesce_fn =
+                [](ResidencyOpsContext* ctx) noexcept {
+                    auto* s = reinterpret_cast<GatedUnparkResidencyEnv*>(ctx);
+                    return s->base_ops.quiesce_fn(s->base_ops.ctx);
+                },
+            .copy_d2h_fn =
+                [](ResidencyOpsContext* ctx, std::byte* dst, VmmDevicePtr src_va,
+                   size_t bytes) noexcept {
+                    auto* s = reinterpret_cast<GatedUnparkResidencyEnv*>(ctx);
+                    return s->base_ops.copy_d2h_fn(s->base_ops.ctx, dst, src_va, bytes);
+                },
+            .copy_h2d_fn =
+                [](ResidencyOpsContext* ctx, VmmDevicePtr dst_va, const std::byte* src,
+                   size_t bytes) noexcept {
+                    auto* s = reinterpret_cast<GatedUnparkResidencyEnv*>(ctx);
+                    {
+                        std::unique_lock lock(s->gate_mu);
+                        if (s->gate_h2d) {
+                            s->h2d_entered = true;
+                            s->gate_cv.notify_all();
+                            s->gate_cv.wait(lock, [s]() noexcept { return s->h2d_release; });
+                        }
+                    }
+                    return s->base_ops.copy_h2d_fn(s->base_ops.ctx, dst_va, src, bytes);
+                },
+            .reserve_mlocked_fn =
+                [](ResidencyOpsContext* ctx, size_t bytes) {
+                    auto* s = reinterpret_cast<GatedUnparkResidencyEnv*>(ctx);
+                    return s->base_ops.reserve_mlocked_fn(s->base_ops.ctx, bytes);
+                },
+        };
+    }
+};
+
+[[nodiscard]] warp_status_t create_gated_classify_engine(GatedUnparkResidencyEnv& res_env,
+                                                         UniqueEngine& out_eng) {
     auto cls_counters = std::make_shared<MockClassifyCounters>();
 
     warp_engine_options_t opts{};
@@ -2931,8 +2951,15 @@ TEST(C99EngineHostTest, ConcurrentSubmitDuringExplicitUnparkWaitsWithoutBusyErro
     };
 
     warp_engine_t* raw = nullptr;
-    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
-    UniqueEngine eng(raw);
+    const warp_status_t st = create_test_engine(&opts, std::move(hooks), &raw);
+    out_eng.reset(raw);
+    return st;
+}
+
+TEST(C99EngineHostTest, ConcurrentSubmitDuringExplicitUnparkWaitsWithoutBusyError) {
+    GatedUnparkResidencyEnv res_env;
+    UniqueEngine eng;
+    ASSERT_EQ(create_gated_classify_engine(res_env, eng), WARP_OK);
 
     int efd = -1;
     ASSERT_EQ(warp_engine_event_fd(eng.get(), WARP_PIPELINE_A, &efd), WARP_OK);
@@ -2950,10 +2977,7 @@ TEST(C99EngineHostTest, ConcurrentSubmitDuringExplicitUnparkWaitsWithoutBusyErro
                                      markers, lease),
               0ULL);
 
-    {
-        const std::scoped_lock lock(res_env.gate_mu);
-        res_env.gate_h2d = true;
-    }
+    res_env.arm_h2d_gate();
 
     std::atomic<warp_status_t> unpark_st{WARP_ERR_INTERNAL};
     std::thread unpark_thread([&] {
@@ -2962,11 +2986,7 @@ TEST(C99EngineHostTest, ConcurrentSubmitDuringExplicitUnparkWaitsWithoutBusyErro
     });
 
     // Wait until explicit unpark is deterministically mid-transfer (slot == Reactivating).
-    {
-        std::unique_lock lock(res_env.gate_mu);
-        ASSERT_TRUE(res_env.gate_cv.wait_for(lock, std::chrono::seconds(2),
-                                             [&]() noexcept { return res_env.h2d_entered; }));
-    }
+    ASSERT_TRUE(res_env.wait_h2d_entered(std::chrono::seconds(2)));
 
     std::atomic<bool> submit_finished{false};
     std::atomic<warp_status_t> submit_st{WARP_ERR_INTERNAL};
@@ -2987,11 +3007,7 @@ TEST(C99EngineHostTest, ConcurrentSubmitDuringExplicitUnparkWaitsWithoutBusyErro
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     EXPECT_FALSE(submit_finished.load(std::memory_order_acquire));
 
-    {
-        const std::scoped_lock lock(res_env.gate_mu);
-        res_env.h2d_release = true;
-    }
-    res_env.gate_cv.notify_all();
+    res_env.release_h2d_gate();
 
     unpark_thread.join();
     submit_thread.join();

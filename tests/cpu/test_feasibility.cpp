@@ -45,9 +45,9 @@ constexpr uint64_t gib(uint64_t n) noexcept {
     b.vram_allocated_runtime_overhead_bytes = overhead_mib * kMiB;
     b.vram_budget_for_arenas_bytes =
         sat_sub_u64(b.vram_usable_bytes, b.vram_reserved_runtime_overhead_bytes);
-    b.host_pinned_budget_bytes = gib(pinned_budget_gib);
-    b.host_ram_available_bytes = gib(host_avail_gib);
-    b.rlimit_memlock_remaining_bytes = gib(host_avail_gib);
+    b.host.pinned_budget_bytes = gib(pinned_budget_gib);
+    b.host.ram_available_bytes = gib(host_avail_gib);
+    b.host.rlimit_memlock_remaining_bytes = gib(host_avail_gib);
     b.persistent_scratch_capacity_bytes = kDefaultPersistentScratchBytes;
     return b;
 }
@@ -62,16 +62,16 @@ constexpr uint64_t gib(uint64_t n) noexcept {
     s.native_context_tokens = 262144U;
     s.vocab_size = 262144U;
     s.hidden_size = 3840U;
-    s.swa_layers = 40U;
-    s.global_layers = 8U;
-    s.swa_kv_heads = 8U;
-    s.swa_head_dim = 256U;
-    s.swa_window_size = 1024U;
-    s.swa_rotary_pairs = 128U;
-    s.global_kv_heads = 1U;
-    s.global_head_dim = 512U;
-    s.global_k_eq_v = true;
-    s.global_rotary_pairs = 64U;
+    s.kv.swa_layers = 40U;
+    s.kv.global_layers = 8U;
+    s.kv.swa_kv_heads = 8U;
+    s.kv.swa_head_dim = 256U;
+    s.kv.swa_window_size = 1024U;
+    s.kv.swa_rotary_pairs = 128U;
+    s.kv.global_kv_heads = 1U;
+    s.kv.global_head_dim = 512U;
+    s.kv.global_k_eq_v = true;
+    s.kv.global_rotary_pairs = 64U;
     s.default_max_batch = 4U;
     s.vram_weights_bytes = 7172259840ULL;           // 6.680 GiB
     s.vram_weights_tied_bf16_bytes = 8147435520ULL; // 7.588 GiB
@@ -89,16 +89,16 @@ constexpr uint64_t gib(uint64_t n) noexcept {
     s.native_context_tokens = 262144U;
     s.vocab_size = 151936U;
     s.hidden_size = 4096U;
-    s.global_layers = 12U;
-    s.global_kv_heads = 4U;
-    s.global_head_dim = 256U;
-    s.global_k_eq_v = false;
-    s.global_rotary_pairs = 64U;
-    s.gdn_layers = 36U;
-    s.gdn_k_heads = 16U;
-    s.gdn_v_heads = 32U;
-    s.gdn_head_dim = 128U;
-    s.gdn_conv_kernel = 4U;
+    s.kv.global_layers = 12U;
+    s.kv.global_kv_heads = 4U;
+    s.kv.global_head_dim = 256U;
+    s.kv.global_k_eq_v = false;
+    s.kv.global_rotary_pairs = 64U;
+    s.gdn.layers = 36U;
+    s.gdn.k_heads = 16U;
+    s.gdn.v_heads = 32U;
+    s.gdn.head_dim = 128U;
+    s.gdn.conv_kernel = 4U;
     s.default_max_batch = 2U;
     s.vram_weights_bytes = align_up_u64(mib(4400ULL), kVmmPageBytes);
     return s;
@@ -372,9 +372,9 @@ TEST(FeasibilityInspectTest, SafetensorsDirectoryReadoutFastPathAndNonReadout) {
     EXPECT_EQ(spec.pinned_embed_bytes, align_up_u64(8192ULL, kPageAlign4K));
     // Visual, MTP, and lm_head excluded; only layers.0 (65536) + readout (4096) aligned up to 2 MiB.
     EXPECT_EQ(spec.vram_weights_bytes, kVmmPageBytes);
-    EXPECT_EQ(spec.global_layers, 8U);
-    EXPECT_EQ(spec.gdn_layers, 24U);
-    EXPECT_EQ(spec.global_rotary_pairs, 32U);
+    EXPECT_EQ(spec.kv.global_layers, 8U);
+    EXPECT_EQ(spec.gdn.layers, 24U);
+    EXPECT_EQ(spec.kv.global_rotary_pairs, 32U);
 
     // Evaluate stateless readout -> 0 B persistent KV and 0 B persistent GDN, 4096 B graph_io_pinned,
     // and 0 B FP8 device scales for BF16 Safetensors dir (dev_scales_scratch_ is not allocated).
@@ -467,13 +467,13 @@ TEST(FeasibilityGateDTest, AnalyticalMatchesBinarySearchBitForBitAcrossSweep) {
         []() {
             // SWA-only spec
             ModelFootprintSpec s = make_gemma4_spec();
-            s.global_layers = 0U;
+            s.kv.global_layers = 0U;
             return s;
         }(),
         []() {
             // Global-only spec
             ModelFootprintSpec s = make_gemma4_spec();
-            s.swa_layers = 0U;
+            s.kv.swa_layers = 0U;
             return s;
         }(),
         []() {
@@ -680,7 +680,7 @@ TEST(FeasibilityRamParkedTest, ContextValidationMemlockSoftDegradationAndRetaine
     const uint64_t expected_staging =
         MemoryGovernorCore::estimate_pinned_staging_bytes(gemma, 2U, 32768U, 512U);
     EXPECT_GT(expected_staging, 0ULL);
-    b.rlimit_memlock_remaining_bytes = gemma.vram_weights_bytes;
+    b.host.rlimit_memlock_remaining_bytes = gemma.vram_weights_bytes;
     const warp_feasibility_t mlock_f = MemoryGovernorCore::evaluate_feasibility(gemma, b, &cfg);
     EXPECT_EQ(mlock_f.feasible, 1U);
     EXPECT_EQ(mlock_f.vram_weights_bytes, 0ULL);
@@ -692,7 +692,7 @@ TEST(FeasibilityRamParkedTest, ContextValidationMemlockSoftDegradationAndRetaine
 
     // 3. RLIMIT_MEMLOCK below weights_vram matches HostPinnedBudgetTracker::reserve_mlocked
     //    all-or-nothing soft degradation: 0 B mlocked, full weights_vram in host_ram_bytes.
-    b.rlimit_memlock_remaining_bytes = gemma.vram_weights_bytes - kPageAlign4K;
+    b.host.rlimit_memlock_remaining_bytes = gemma.vram_weights_bytes - kPageAlign4K;
     const warp_feasibility_t degraded_f = MemoryGovernorCore::evaluate_feasibility(gemma, b, &cfg);
     EXPECT_EQ(degraded_f.feasible, 1U);
     EXPECT_EQ(degraded_f.host_mlocked_bytes, 0ULL);

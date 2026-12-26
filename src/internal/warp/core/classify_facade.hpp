@@ -60,7 +60,9 @@ class ClassifyModelFacade {
     }
     [[nodiscard]] virtual warp_status_t on_weights_reactivated() noexcept { return WARP_OK; }
 
-    virtual void clear_graph_cache() noexcept {}
+    virtual void clear_graph_cache() noexcept {
+        // Default no-op for facades without a CUDA graph cache.
+    }
     [[nodiscard]] virtual uint64_t graphs_reserved_bytes() const noexcept { return 0ULL; }
     [[nodiscard]] virtual uint64_t persistent_scratch_bytes() const noexcept { return 0ULL; }
     [[nodiscard]] virtual bool cuda_graphs_enabled() const noexcept { return true; }

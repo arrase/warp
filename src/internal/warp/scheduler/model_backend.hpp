@@ -79,9 +79,7 @@ class PipeAModelBackend {
     [[nodiscard]] virtual const attn::AttnLayerConfig& swa_attn_config() const noexcept = 0;
     [[nodiscard]] virtual const attn::AttnLayerConfig& global_attn_config() const noexcept = 0;
     [[nodiscard]] virtual KvArena& swa_kv_arena() noexcept = 0;
-    [[nodiscard]] virtual const KvArena& swa_kv_arena() const noexcept = 0;
     [[nodiscard]] virtual KvArena& global_kv_arena() noexcept = 0;
-    [[nodiscard]] virtual const KvArena& global_kv_arena() const noexcept = 0;
     [[nodiscard]] virtual ScratchArena& scratch_arena() noexcept = 0;
     [[nodiscard]] virtual PhysicalPageReservoir& reservoir() noexcept = 0;
     [[nodiscard]] virtual StreamQuiescer& quiescer() noexcept = 0;
@@ -119,7 +117,9 @@ class PipeAModelBackend {
 
     [[nodiscard]] virtual std::vector<VirtualArena*> weight_arenas() { return {}; }
     [[nodiscard]] virtual uint64_t persistent_scratch_bytes() const noexcept { return 0ULL; }
-    virtual void on_weights_parked() noexcept {}
+    virtual void on_weights_parked() noexcept {
+        // Default no-op hook for non-parkable backends.
+    }
     [[nodiscard]] virtual warp_status_t on_weights_reactivated() noexcept { return WARP_OK; }
 
   protected:

@@ -314,10 +314,9 @@ warp_status_t ScratchArena::map_encoder_range(size_t rel_start_page, size_t page
     const size_t mapped_before = arena_.mapped_pages();
     warp_status_t st = arena_.map_range(state_.encoder_start_page + rel_start_page, page_count);
     if ((st == WARP_ERR_OUT_OF_MEMORY || st == WARP_REFUSED_CAPACITY) && !arena_.is_poisoned() &&
-        state_.encoder_borrow_reclaim_cb) {
-        if (state_.encoder_borrow_reclaim_cb(page_count) == WARP_OK) {
-            st = arena_.map_range(state_.encoder_start_page + rel_start_page, page_count);
-        }
+        state_.encoder_borrow_reclaim_cb &&
+        state_.encoder_borrow_reclaim_cb(page_count) == WARP_OK) {
+        st = arena_.map_range(state_.encoder_start_page + rel_start_page, page_count);
     }
     state_.encoder_mapped_pages += arena_.mapped_pages() - mapped_before;
     return st;

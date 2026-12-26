@@ -189,27 +189,7 @@ class SchedulerCore {
     [[nodiscard]] EngineMetrics metrics() const noexcept;
 
   private:
-    struct DeferredSlot {
-        uint64_t admission_seq = 0ULL;
-        GenerationRequest req{};
-    };
-
-    void admit_waiting();
-    void release_slot(size_t slot_idx);
-    void defer_slot(size_t slot_idx, std::vector<DeferredSlot>& deferred);
-    [[nodiscard]] bool defer_unstarted_prefills(size_t exclude_idx, uint64_t min_admission_seq,
-                                                std::vector<DeferredSlot>& deferred);
-    [[nodiscard]] warp_status_t reject_slot_capacity(size_t slot_idx, StepPlan& out_plan);
-    [[nodiscard]] std::optional<warp_status_t>
-    try_plan_prefill_slot(size_t slot_idx, std::vector<DeferredSlot>& deferred, StepPlan& out_plan);
-    [[nodiscard]] std::optional<warp_status_t>
-    try_plan_prefill_step(std::vector<DeferredSlot>& deferred, StepPlan& out_plan);
-    [[nodiscard]] warp_status_t plan_decode_step(std::vector<size_t> decode_slots,
-                                                 std::vector<DeferredSlot>& deferred,
-                                                 StepPlan& out_plan);
-    [[nodiscard]] warp_status_t plan_next_step_impl(StepPlan& out_plan,
-                                                    std::vector<DeferredSlot>& deferred);
-    [[nodiscard]] bool has_request_id(uint64_t request_id) const noexcept;
+    friend struct SchedulerCoreOps;
 
     SchedulerConfig config_{};
     PrefixCache& prefix_cache_;

@@ -51,13 +51,7 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
         return weights_->global_attn_cfg();
     }
     [[nodiscard]] KvArena& swa_kv_arena() noexcept override { return weights_->swa_kv_arena(); }
-    [[nodiscard]] const KvArena& swa_kv_arena() const noexcept override {
-        return weights_->swa_kv_arena();
-    }
     [[nodiscard]] KvArena& global_kv_arena() noexcept override {
-        return weights_->global_kv_arena();
-    }
-    [[nodiscard]] const KvArena& global_kv_arena() const noexcept override {
         return weights_->global_kv_arena();
     }
     [[nodiscard]] ScratchArena& scratch_arena() noexcept override {

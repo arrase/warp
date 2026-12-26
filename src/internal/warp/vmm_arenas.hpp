@@ -165,14 +165,6 @@ struct KvArenaConfig {
 // Level 2 VA_KV arena & anti-pinning per-page slab allocator (Prefix Cache ref_count-ready).
 class KvArena {
   public:
-    KvArena() noexcept = default;
-    ~KvArena() noexcept;
-
-    KvArena(const KvArena&) = delete;
-    KvArena& operator=(const KvArena&) = delete;
-    KvArena(KvArena&& other) noexcept;
-    KvArena& operator=(KvArena&& other) noexcept;
-
     [[nodiscard]] static VmmOutcome<KvArena>
     create(PhysicalPageReservoir& reservoir, StreamQuiescer& quiescer, const KvArenaConfig& config);
 
@@ -200,23 +192,24 @@ class KvArena {
     [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
     [[nodiscard]] VmmDevicePtr base_va() const noexcept { return arena_.base_va(); }
     [[nodiscard]] uint64_t va_capacity_bytes() const noexcept { return arena_.usable_bytes(); }
-    [[nodiscard]] uint32_t sub_block_bytes() const noexcept { return sub_block_bytes_; }
-    [[nodiscard]] uint32_t blocks_per_page() const noexcept { return blocks_per_page_; }
-    [[nodiscard]] size_t total_virtual_pages() const noexcept { return pages_.size(); }
-    [[nodiscard]] uint32_t total_blocks() const noexcept { return total_blocks_; }
-    [[nodiscard]] uint32_t guard_block_id() const noexcept { return total_blocks_; }
+    [[nodiscard]] uint32_t sub_block_bytes() const noexcept { return state_.sub_block_bytes; }
+    [[nodiscard]] uint32_t blocks_per_page() const noexcept { return state_.blocks_per_page; }
+    [[nodiscard]] size_t total_virtual_pages() const noexcept { return state_.pages.size(); }
+    [[nodiscard]] uint32_t total_blocks() const noexcept { return state_.total_blocks; }
+    [[nodiscard]] uint32_t guard_block_id() const noexcept { return state_.total_blocks; }
     [[nodiscard]] VmmDevicePtr guard_page_va() const noexcept {
-        return arena_.page_va(pages_.size());
+        return arena_.page_va(state_.pages.size());
     }
-    [[nodiscard]] size_t max_pages() const noexcept { return max_pages_; }
+    [[nodiscard]] size_t max_pages() const noexcept { return state_.max_pages; }
     [[nodiscard]] size_t mapped_pages() const noexcept { return arena_.mapped_pages(); }
-    [[nodiscard]] size_t live_blocks() const noexcept { return live_blocks_; }
+    [[nodiscard]] size_t live_blocks() const noexcept { return state_.live_blocks; }
     [[nodiscard]] size_t capacity_blocks() const noexcept {
-        return std::min(max_pages_, pages_.size()) * static_cast<size_t>(blocks_per_page_);
+        return std::min(state_.max_pages, state_.pages.size()) *
+               static_cast<size_t>(state_.blocks_per_page);
     }
     [[nodiscard]] size_t free_blocks() const noexcept {
         const size_t cap = capacity_blocks();
-        return cap > live_blocks_ ? (cap - live_blocks_) : 0U;
+        return cap > state_.live_blocks ? (cap - state_.live_blocks) : 0U;
     }
 
     [[nodiscard]] uint32_t ref_count(uint32_t block_id) const noexcept;
@@ -244,22 +237,27 @@ class KvArena {
         void clear_all() noexcept;
     };
 
+    // Pure bookkeeping data so both State and KvArena follow the Rule of Zero.
+    struct State {
+        PhysicalPageReservoir* reservoir = nullptr;
+        uint32_t sub_block_bytes = 0U;
+        uint32_t blocks_per_page = 0U;
+        uint32_t blocks_per_page_shift = 0U;
+        uint32_t total_blocks = 0U;
+        std::array<uint64_t, 2> valid_slot_mask{0ULL, 0ULL};
+        size_t max_pages = 0U;
+        size_t live_blocks = 0U;
+        std::vector<PageMeta> pages;
+        std::vector<uint32_t> ref_counts;
+        TwoLevelBitset mapped_with_free;
+        TwoLevelBitset unmapped_pages;
+        TwoLevelBitset empty_mapped_pages;
+    };
+
     [[nodiscard]] uint32_t allocate_from_page_unchecked(size_t page_idx) noexcept;
 
-    PhysicalPageReservoir* reservoir_ = nullptr;
+    State state_;
     VirtualArena arena_;
-    uint32_t sub_block_bytes_ = 0U;
-    uint32_t blocks_per_page_ = 0U;
-    uint32_t blocks_per_page_shift_ = 0U;
-    uint32_t total_blocks_ = 0U;
-    std::array<uint64_t, 2> valid_slot_mask_{0ULL, 0ULL};
-    size_t max_pages_ = 0U;
-    size_t live_blocks_ = 0U;
-    std::vector<PageMeta> pages_;
-    std::vector<uint32_t> ref_counts_;
-    TwoLevelBitset mapped_with_free_;
-    TwoLevelBitset unmapped_pages_;
-    TwoLevelBitset empty_mapped_pages_;
 };
 
 using KvPageTable = KvArena;

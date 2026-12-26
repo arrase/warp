@@ -163,14 +163,27 @@ struct ModelAdmissionRecord {
     bool reactivation_in_progress = false;
 
     void store_geometry(const KvAdmissionGeometry& g) noexcept {
-        swa_layers.store(g.swa_layers, std::memory_order_release);
-        swa_block_tokens.store(g.swa_block_tokens, std::memory_order_release);
-        swa_ids_per_logical.store(g.swa_ids_per_logical, std::memory_order_release);
-        swa_ring_blocks.store(g.swa_ring_blocks, std::memory_order_release);
-        global_layers.store(g.global_layers, std::memory_order_release);
-        global_block_tokens.store(g.global_block_tokens, std::memory_order_release);
-        global_ids_per_logical.store(g.global_ids_per_logical, std::memory_order_release);
+        swa_layers.store(g.swa_layers);
+        swa_block_tokens.store(g.swa_block_tokens);
+        swa_ids_per_logical.store(g.swa_ids_per_logical);
+        swa_ring_blocks.store(g.swa_ring_blocks);
+        global_layers.store(g.global_layers);
+        global_block_tokens.store(g.global_block_tokens);
+        global_ids_per_logical.store(g.global_ids_per_logical);
     }
+};
+
+struct ModelMemoryUsage {
+    uint64_t vram_weights_bytes = 0ULL;
+    uint64_t vram_kv_bytes = 0ULL;
+    uint64_t vram_kv_budget_bytes = 0ULL;
+    uint64_t vram_gdn_bytes = 0ULL;
+    uint64_t vram_graphs_bytes = 0ULL;
+    uint64_t persistent_scratch_bytes = 0ULL;
+    uint64_t pinned_ram_bytes = 0ULL;
+    uint64_t host_mlocked_bytes = 0ULL;
+    uint64_t host_parked_bytes = 0ULL;
+    bool is_mlocked = false;
 };
 
 struct ModelSnapshot {
@@ -186,14 +199,7 @@ struct ModelSnapshot {
     uint32_t max_chunk_tokens = 0U;
     uint32_t eval_lm_head_micro_batch = 0U;
     uint32_t max_logits_rows = 0U;
-    uint64_t vram_kv_budget_bytes = 0ULL;
-    uint64_t vram_kv_bytes = 0ULL;
-    uint64_t vram_gdn_bytes = 0ULL;
-    uint64_t vram_graphs_bytes = 0ULL;
-    uint64_t pinned_ram_bytes = 0ULL;
-    uint64_t host_mlocked_bytes = 0ULL;
-    uint64_t host_parked_bytes = 0ULL;
-    bool is_mlocked = false;
+    ModelMemoryUsage mem{};
     std::shared_ptr<ModelAdmissionRecord> admission;
 };
 
@@ -223,17 +229,9 @@ struct LoadedModelEntry {
     ResolvedModelConfig active_config{};
     warp_residency_t residency = WARP_RESIDENCY_VRAM_ACTIVE;
     bool parkable = false;
-    uint64_t vram_weights_bytes = 0ULL;
-    uint64_t vram_kv_budget_bytes = 0ULL;
+    ModelMemoryUsage mem{};
     uint64_t planned_swa_kv_pages = 0ULL;
     uint64_t planned_global_kv_pages = 0ULL;
-    uint64_t vram_gdn_bytes = 0ULL;
-    uint64_t vram_graphs_bytes = 0ULL;
-    uint64_t persistent_scratch_bytes = 0ULL;
-    uint64_t pinned_ram_bytes = 0ULL;
-    uint64_t host_mlocked_bytes = 0ULL;
-    uint64_t host_parked_bytes = 0ULL;
-    bool is_mlocked = false;
     uint32_t max_batch = 4U;
     uint32_t max_context_tokens = 32768U;
     uint32_t max_chunk_tokens = 512U;
@@ -310,6 +308,7 @@ class WarpEngine {
 
   private:
     friend struct EngineWorker;
+    friend struct ModelLifecycleOps;
 
     struct PrivateTag {};
 

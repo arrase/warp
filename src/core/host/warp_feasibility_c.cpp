@@ -73,6 +73,36 @@ template <typename Fn> [[nodiscard]] warp_status_t feasibility_ffi_guard(Fn&& fn
     return WARP_ERR_FORMAT;
 }
 
+[[nodiscard]] warp_status_t evaluate_feasibility_impl(const warp_feasibility_model_spec_t* spec,
+                                                      const warp_feasibility_budget_t* budget,
+                                                      const warp_model_config_t* req_cfg,
+                                                      warp_feasibility_t* out_result) {
+    if (spec == nullptr || budget == nullptr || out_result == nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (spec->struct_size != sizeof(warp_feasibility_model_spec_t) ||
+        budget->struct_size != sizeof(warp_feasibility_budget_t)) {
+        return WARP_ERR_STRUCT_SIZE;
+    }
+    if (req_cfg != nullptr) {
+        if (req_cfg->struct_size != sizeof(warp_model_config_t)) {
+            return WARP_ERR_STRUCT_SIZE;
+        }
+        if (req_cfg->kv_codec > static_cast<uint32_t>(WARP_KV_CODEC_NVFP4_FWHT256) ||
+            req_cfg->speculative > static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED) ||
+            req_cfg->priority > static_cast<uint32_t>(WARP_MODEL_PRIORITY_P2) ||
+            req_cfg->target_residency > static_cast<uint32_t>(WARP_TARGET_RESIDENCY_UNLOADED)) {
+            return WARP_ERR_INVALID_ARG;
+        }
+    }
+
+    const warp::core::ModelFootprintSpec cpp_spec = warp::core::ModelFootprintSpec::from_c(*spec);
+    const warp::core::BudgetSnapshot cpp_budget = warp::core::BudgetSnapshot::from_c(*budget);
+    *out_result =
+        warp::core::MemoryGovernorCore::evaluate_feasibility(cpp_spec, cpp_budget, req_cfg);
+    return WARP_OK;
+}
+
 } // namespace
 
 extern "C" {
@@ -118,31 +148,7 @@ warp_status_t warp_feasibility_evaluate(const warp_feasibility_model_spec_t* spe
                                         const warp_model_config_t* req_cfg,
                                         warp_feasibility_t* out_result) noexcept {
     return feasibility_ffi_guard([spec, budget, req_cfg, out_result] {
-        if (spec == nullptr || budget == nullptr || out_result == nullptr) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (spec->struct_size != sizeof(warp_feasibility_model_spec_t) ||
-            budget->struct_size != sizeof(warp_feasibility_budget_t)) {
-            return WARP_ERR_STRUCT_SIZE;
-        }
-        if (req_cfg != nullptr) {
-            if (req_cfg->struct_size != sizeof(warp_model_config_t)) {
-                return WARP_ERR_STRUCT_SIZE;
-            }
-            if (req_cfg->kv_codec > static_cast<uint32_t>(WARP_KV_CODEC_NVFP4_FWHT256) ||
-                req_cfg->speculative > static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED) ||
-                req_cfg->priority > static_cast<uint32_t>(WARP_MODEL_PRIORITY_P2) ||
-                req_cfg->target_residency > static_cast<uint32_t>(WARP_TARGET_RESIDENCY_UNLOADED)) {
-                return WARP_ERR_INVALID_ARG;
-            }
-        }
-
-        const warp::core::ModelFootprintSpec cpp_spec =
-            warp::core::ModelFootprintSpec::from_c(*spec);
-        const warp::core::BudgetSnapshot cpp_budget = warp::core::BudgetSnapshot::from_c(*budget);
-        *out_result =
-            warp::core::MemoryGovernorCore::evaluate_feasibility(cpp_spec, cpp_budget, req_cfg);
-        return WARP_OK;
+        return evaluate_feasibility_impl(spec, budget, req_cfg, out_result);
     });
 }
 

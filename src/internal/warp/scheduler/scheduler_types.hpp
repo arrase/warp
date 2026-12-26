@@ -152,10 +152,14 @@ class PipeAEngineFacade {
         (void)new_global_max_pages;
         return WARP_ERR_UNSUPPORTED;
     }
-    virtual void invalidate_graphs() noexcept {}
+    virtual void invalidate_graphs() noexcept {
+        // Default no-op for facades without captured CUDA graphs.
+    }
     [[nodiscard]] virtual std::vector<VirtualArena*> weight_arenas() { return {}; }
     [[nodiscard]] virtual warp_status_t on_before_park() { return WARP_OK; }
-    virtual void on_weights_parked() noexcept {}
+    virtual void on_weights_parked() noexcept {
+        // Default no-op hook for non-parkable facades.
+    }
     [[nodiscard]] virtual warp_status_t on_weights_reactivated() noexcept { return WARP_OK; }
     [[nodiscard]] virtual size_t reclaimable_kv_pages() const noexcept { return 0U; }
     [[nodiscard]] virtual size_t evict_unpinned_kv_pages(size_t target_pages) {

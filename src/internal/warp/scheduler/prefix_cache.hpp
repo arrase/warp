@@ -136,6 +136,8 @@ class PrefixCache {
     [[nodiscard]] const KvArena& global_arena() const noexcept { return global_arena_; }
 
   private:
+    friend struct PrefixCacheOps;
+
     using LruList = std::list<PrefixHash>;
 
     struct BlockGroupEntry {
@@ -146,23 +148,6 @@ class PrefixCache {
     };
 
     using GroupMap = std::unordered_map<PrefixHash, BlockGroupEntry, PrefixHashHasher>;
-
-    void init_sequence_tables(SequenceKvState& seq) const;
-    [[nodiscard]] size_t find_hit_super_count(std::span<const PrefixHash> hashes) const;
-    [[nodiscard]] size_t find_swa_hit_super(std::span<const PrefixHash> hashes,
-                                            size_t full_super) const;
-    [[nodiscard]] bool pin_global_super_blocks(std::span<const PrefixHash> hashes, size_t hit_super,
-                                               SequenceKvState& out_state);
-    [[nodiscard]] bool pin_swa_super_blocks(std::span<const PrefixHash> hashes, size_t hit_super,
-                                            SequenceKvState& out_state);
-    void unpin_global_super(SequenceKvState& seq, size_t super_idx) noexcept;
-    void unpin_swa_super(SequenceKvState& seq, size_t super_idx) noexcept;
-    [[nodiscard]] VmmOutcome<uint32_t> acquire_swa_block_with_eviction();
-    [[nodiscard]] VmmOutcome<uint32_t> acquire_global_block_with_eviction();
-    [[nodiscard]] warp_status_t publish_global_super(SequenceKvState& seq, int super_idx,
-                                                     PrefixHash hash);
-    [[nodiscard]] warp_status_t publish_swa_super(SequenceKvState& seq, int super_idx,
-                                                  PrefixHash hash);
 
     PrefixCacheConfig config_{};
     KvArena& swa_arena_;

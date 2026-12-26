@@ -310,12 +310,45 @@ pub trait InferenceBackend: Send + Sync + 'static {
     fn shutdown_blocking(&self) {}
 }
 
+struct AtomicModelLimits {
+    max_context_tokens: AtomicU32,
+    max_batch: AtomicU32,
+}
+
+impl AtomicModelLimits {
+    const fn new(max_context_tokens: u32, max_batch: u32) -> Self {
+        Self {
+            max_context_tokens: AtomicU32::new(max_context_tokens),
+            max_batch: AtomicU32::new(max_batch),
+        }
+    }
+
+    #[must_use]
+    fn max_context_tokens(&self) -> u32 {
+        self.max_context_tokens.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    fn max_batch(&self) -> u32 {
+        self.max_batch.load(Ordering::Acquire)
+    }
+
+    fn update(&self, max_context_tokens: u32, max_batch: u32) {
+        if max_context_tokens > 0 {
+            self.max_context_tokens
+                .store(max_context_tokens, Ordering::Release);
+        }
+        if max_batch > 0 {
+            self.max_batch.store(max_batch, Ordering::Release);
+        }
+    }
+}
+
 pub type LoadedChatModel = LoadedModel;
 
 pub struct LoadedClassifyModel {
     pub model_id: String,
-    max_context_tokens: AtomicU32,
-    max_batch: AtomicU32,
+    limits: AtomicModelLimits,
     pub encoder: DeciderEncoder,
 }
 
@@ -328,30 +361,23 @@ impl LoadedClassifyModel {
     ) -> Self {
         Self {
             model_id: model_id.into(),
-            max_context_tokens: AtomicU32::new(max_context_tokens),
-            max_batch: AtomicU32::new(1),
+            limits: AtomicModelLimits::new(max_context_tokens, 1),
             encoder,
         }
     }
 
     #[must_use]
     pub fn max_context_tokens(&self) -> u32 {
-        self.max_context_tokens.load(Ordering::Acquire)
+        self.limits.max_context_tokens()
     }
 
     #[must_use]
     pub fn max_batch(&self) -> u32 {
-        self.max_batch.load(Ordering::Acquire)
+        self.limits.max_batch()
     }
 
     pub fn update_limits(&self, max_context_tokens: u32, max_batch: u32) {
-        if max_context_tokens > 0 {
-            self.max_context_tokens
-                .store(max_context_tokens, Ordering::Release);
-        }
-        if max_batch > 0 {
-            self.max_batch.store(max_batch, Ordering::Release);
-        }
+        self.limits.update(max_context_tokens, max_batch);
     }
 
     pub fn load_from_warp_file(
@@ -496,8 +522,7 @@ fn resolve_warp_model_id(
 
 pub struct LoadedModel {
     pub model_id: String,
-    max_context_tokens: AtomicU32,
-    max_batch: AtomicU32,
+    limits: AtomicModelLimits,
     pub default_temperature: f32,
     pub default_top_k: i32,
     pub default_top_p: f32,
@@ -555,8 +580,7 @@ impl LoadedModel {
 
         Ok(Self {
             model_id: parsed.model_id,
-            max_context_tokens: AtomicU32::new(32768),
-            max_batch: AtomicU32::new(4),
+            limits: AtomicModelLimits::new(32768, 4),
             default_temperature: parsed.default_temperature,
             default_top_k: parsed.default_top_k,
             default_top_p: parsed.default_top_p,
@@ -568,22 +592,16 @@ impl LoadedModel {
 
     #[must_use]
     pub fn max_context_tokens(&self) -> u32 {
-        self.max_context_tokens.load(Ordering::Acquire)
+        self.limits.max_context_tokens()
     }
 
     #[must_use]
     pub fn max_batch(&self) -> u32 {
-        self.max_batch.load(Ordering::Acquire)
+        self.limits.max_batch()
     }
 
     pub fn update_limits(&self, max_context_tokens: u32, max_batch: u32) {
-        if max_context_tokens > 0 {
-            self.max_context_tokens
-                .store(max_context_tokens, Ordering::Release);
-        }
-        if max_batch > 0 {
-            self.max_batch.store(max_batch, Ordering::Release);
-        }
+        self.limits.update(max_context_tokens, max_batch);
     }
 }
 
@@ -593,7 +611,7 @@ impl ModelHandle for LoadedModel {
     }
 
     fn max_context_tokens(&self) -> u32 {
-        self.max_context_tokens.load(Ordering::Acquire)
+        self.limits.max_context_tokens()
     }
 
     fn vocab_size(&self) -> usize {

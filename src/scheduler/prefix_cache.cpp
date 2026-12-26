@@ -140,6 +140,24 @@ template <typename MapT>
 }
 
 template <typename MapT>
+void tally_unpinned_blocks_in_page_range(const KvArena& arena, const MapT& map, uint32_t bpp,
+                                         size_t base, size_t end,
+                                         std::span<uint16_t> unpinned_per_page) noexcept {
+    for (const auto& [hash, entry] : map) {
+        (void)hash;
+        if (entry.pin_count != 0U) {
+            continue;
+        }
+        for (const uint32_t id : entry.block_ids) {
+            const size_t p = static_cast<size_t>(id) / bpp;
+            if (p >= base && p < end && arena.ref_count(id) == 1U) {
+                ++unpinned_per_page[p - base];
+            }
+        }
+    }
+}
+
+template <typename MapT>
 [[nodiscard]] size_t count_reclaimable_pages_for_arena(const KvArena& arena,
                                                        const MapT& map) noexcept {
     if (!arena.valid() || arena.mapped_pages() == 0U) {
@@ -160,20 +178,8 @@ template <typename MapT>
         const size_t end = std::min(total_pages, base + kChunk);
         const size_t span_len = end - base;
         std::fill_n(unpinned_per_page.data(), span_len, uint16_t{0U});
-        for (const auto& [hash, entry] : map) {
-            (void)hash;
-            if (entry.pin_count != 0U) {
-                continue;
-            }
-            for (const uint32_t id : entry.block_ids) {
-                if (arena.ref_count(id) == 1U) {
-                    const size_t p = static_cast<size_t>(id) / bpp;
-                    if (p >= base && p < end) {
-                        ++unpinned_per_page[p - base];
-                    }
-                }
-            }
-        }
+        tally_unpinned_blocks_in_page_range(
+            arena, map, bpp, base, end, std::span<uint16_t>(unpinned_per_page.data(), span_len));
         for (size_t i = 0U; i < span_len; ++i) {
             const size_t p = base + i;
             if (arena.virtual_arena().is_page_mapped(p) &&
@@ -381,6 +387,336 @@ void commit_swa_allocs(PrefixCache& cache, SequenceKvState& seq, const BlockRang
 
 } // namespace
 
+struct PrefixCacheOps {
+    static void init_sequence_tables(const PrefixCache& cache, SequenceKvState& seq) {
+        const auto swa_layers = static_cast<size_t>(std::max(0, cache.config_.swa_layers));
+        const auto global_layers = static_cast<size_t>(std::max(0, cache.config_.global_layers));
+        seq.global_block_tables.resize(global_layers);
+        seq.swa_block_tables.resize(swa_layers);
+        if (cache.swa_ring_blocks_ > 0 && swa_layers > 0U) {
+            const auto ring_len = static_cast<size_t>(cache.swa_ring_blocks_);
+            const uint32_t swa_guard = cache.swa_arena_.guard_block_id();
+            for (auto& layer_tbl : seq.swa_block_tables) {
+                if (layer_tbl.size() != ring_len) {
+                    layer_tbl.assign(ring_len, swa_guard);
+                }
+            }
+            if (seq.swa_ring_logical_blocks.size() != ring_len) {
+                seq.swa_ring_logical_blocks.assign(ring_len, -1);
+            }
+        }
+    }
+
+    static void unpin_global_super(PrefixCache& cache, SequenceKvState& seq,
+                                   size_t super_idx) noexcept {
+        if (super_idx >= seq.pinned_global_super.size() ||
+            !seq.pinned_global_super[super_idx].has_value()) {
+            return;
+        }
+        const PrefixHash hash = *seq.pinned_global_super[super_idx];
+        seq.pinned_global_super[super_idx].reset();
+        const auto it = cache.global_map_.find(hash);
+        if (it == cache.global_map_.end() || it->second.pin_count == 0U) {
+            return;
+        }
+        --it->second.pin_count;
+        if (it->second.pin_count == 0U && !it->second.in_lru) {
+            cache.global_lru_.push_front(hash);
+            it->second.lru_it = cache.global_lru_.begin();
+            it->second.in_lru = true;
+        }
+    }
+
+    static void unpin_swa_super(PrefixCache& cache, SequenceKvState& seq,
+                                size_t super_idx) noexcept {
+        if (super_idx >= seq.pinned_swa_super.size() ||
+            !seq.pinned_swa_super[super_idx].has_value()) {
+            return;
+        }
+        const PrefixHash hash = *seq.pinned_swa_super[super_idx];
+        seq.pinned_swa_super[super_idx].reset();
+        const auto it = cache.swa_map_.find(hash);
+        if (it == cache.swa_map_.end() || it->second.pin_count == 0U) {
+            return;
+        }
+        --it->second.pin_count;
+        if (it->second.pin_count == 0U && !it->second.in_lru) {
+            cache.swa_lru_.push_front(hash);
+            it->second.lru_it = cache.swa_lru_.begin();
+            it->second.in_lru = true;
+        }
+    }
+
+    [[nodiscard]] static VmmOutcome<uint32_t> acquire_swa_block_with_eviction(PrefixCache& cache) {
+        auto out = cache.swa_arena_.acquire_block();
+        if (!out.ok() &&
+            (out.status == WARP_REFUSED_CAPACITY || out.status == WARP_ERR_OUT_OF_MEMORY)) {
+            if (cache.global_arena_.valid()) {
+                (void)cache.global_arena_.reclaim_empty_pages();
+            }
+            out = cache.swa_arena_.acquire_block();
+        }
+        while (!out.ok() &&
+               (out.status == WARP_REFUSED_CAPACITY || out.status == WARP_ERR_OUT_OF_MEMORY)) {
+            if (cache.evict_one_swa()) {
+                out = cache.swa_arena_.acquire_block();
+                if (out.ok()) {
+                    return out;
+                }
+                (void)cache.swa_arena_.reclaim_empty_pages();
+                out = cache.swa_arena_.acquire_block();
+                continue;
+            }
+            if (cache.evict_one_global()) {
+                (void)cache.global_arena_.reclaim_empty_pages();
+                out = cache.swa_arena_.acquire_block();
+                continue;
+            }
+            break;
+        }
+        return out;
+    }
+
+    [[nodiscard]] static VmmOutcome<uint32_t>
+    acquire_global_block_with_eviction(PrefixCache& cache) {
+        auto out = cache.global_arena_.acquire_block();
+        if (!out.ok() &&
+            (out.status == WARP_REFUSED_CAPACITY || out.status == WARP_ERR_OUT_OF_MEMORY)) {
+            if (cache.swa_arena_.valid()) {
+                (void)cache.swa_arena_.reclaim_empty_pages();
+            }
+            out = cache.global_arena_.acquire_block();
+        }
+        while (!out.ok() &&
+               (out.status == WARP_REFUSED_CAPACITY || out.status == WARP_ERR_OUT_OF_MEMORY)) {
+            if (cache.evict_one_swa()) {
+                (void)cache.swa_arena_.reclaim_empty_pages();
+                out = cache.global_arena_.acquire_block();
+                continue;
+            }
+            if (cache.evict_one_global()) {
+                out = cache.global_arena_.acquire_block();
+                if (out.ok()) {
+                    return out;
+                }
+                (void)cache.global_arena_.reclaim_empty_pages();
+                out = cache.global_arena_.acquire_block();
+                continue;
+            }
+            break;
+        }
+        return out;
+    }
+
+    [[nodiscard]] static size_t find_swa_hit_super(const PrefixCache& cache,
+                                                   std::span<const PrefixHash> hashes,
+                                                   size_t full_super) {
+        std::vector swa_run(full_super, 0);
+        int run = 0;
+        for (size_t s = 0U; s < full_super; ++s) {
+            if (cache.swa_map_.contains(hashes[s])) {
+                ++run;
+            } else {
+                run = 0;
+            }
+            swa_run[s] = run;
+        }
+        for (size_t k = full_super; k >= 1U; --k) {
+            const int cand_tokens = static_cast<int>(k) * cache.align_tokens_;
+            const int live_start_pos =
+                std::max(0, cand_tokens - (cache.config_.swa_window_size - 1));
+            const int first_live_super = live_start_pos / cache.align_tokens_;
+            const int required_super = static_cast<int>(k) - first_live_super;
+            if (swa_run[k - 1U] >= required_super) {
+                return k;
+            }
+        }
+        return 0U;
+    }
+
+    [[nodiscard]] static size_t find_hit_super_count(const PrefixCache& cache,
+                                                     std::span<const PrefixHash> hashes) {
+        size_t full_super = hashes.size();
+        if (cache.config_.global_layers > 0) {
+            full_super = 0U;
+            while (full_super < hashes.size() && cache.global_map_.contains(hashes[full_super])) {
+                ++full_super;
+            }
+        }
+        if (full_super == 0U || cache.config_.swa_layers <= 0) {
+            return full_super;
+        }
+        return find_swa_hit_super(cache, hashes, full_super);
+    }
+
+    [[nodiscard]] static bool pin_global_super_blocks(PrefixCache& cache,
+                                                      std::span<const PrefixHash> hashes,
+                                                      size_t hit_super,
+                                                      SequenceKvState& out_state) {
+        if (cache.config_.global_layers <= 0) {
+            return true;
+        }
+        const auto g_bps = static_cast<size_t>(cache.global_blocks_per_super_);
+        const uint32_t global_guard = cache.global_arena_.guard_block_id();
+        out_state.pinned_global_super.assign(hit_super, std::nullopt);
+        for (auto& tbl : out_state.global_block_tables) {
+            tbl.assign(hit_super * g_bps, global_guard);
+        }
+        for (size_t s = 0U; s < hit_super; ++s) {
+            auto& entry = cache.global_map_.at(hashes[s]);
+            if (entry.pin_count == 0U && entry.in_lru) {
+                cache.global_lru_.erase(entry.lru_it);
+                entry.in_lru = false;
+            }
+            ++entry.pin_count;
+            out_state.pinned_global_super[s] = hashes[s];
+            if (!retain_global_super_blocks(cache.global_arena_, entry.block_ids, s, g_bps,
+                                            out_state.global_block_tables)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] static bool pin_swa_super_blocks(PrefixCache& cache,
+                                                   std::span<const PrefixHash> hashes,
+                                                   size_t hit_super, SequenceKvState& out_state) {
+        if (cache.config_.swa_layers <= 0 || cache.swa_ring_blocks_ <= 0) {
+            return true;
+        }
+        const auto s_bps = static_cast<size_t>(cache.swa_blocks_per_super_);
+        const int hit_tokens = static_cast<int>(hit_super) * cache.align_tokens_;
+        const int live_start_pos = std::max(0, hit_tokens - (cache.config_.swa_window_size - 1));
+        const auto first_live_super = static_cast<size_t>(live_start_pos / cache.align_tokens_);
+
+        out_state.pinned_swa_super.assign(hit_super, std::nullopt);
+        for (size_t s = first_live_super; s < hit_super; ++s) {
+            auto& entry = cache.swa_map_.at(hashes[s]);
+            if (entry.pin_count == 0U && entry.in_lru) {
+                cache.swa_lru_.erase(entry.lru_it);
+                entry.in_lru = false;
+            }
+            ++entry.pin_count;
+            out_state.pinned_swa_super[s] = hashes[s];
+            if (!retain_swa_super_blocks(cache.swa_arena_, entry.block_ids, s, s_bps,
+                                         cache.swa_ring_blocks_, out_state)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] static warp_status_t
+    publish_global_super(PrefixCache& cache, SequenceKvState& seq, int super_idx, PrefixHash hash) {
+        const auto su = static_cast<size_t>(super_idx);
+        if (su < seq.pinned_global_super.size() && seq.pinned_global_super[su].has_value()) {
+            return WARP_OK;
+        }
+        if (cache.global_map_.contains(hash)) {
+            return WARP_OK;
+        }
+
+        const auto global_layers = static_cast<size_t>(cache.config_.global_layers);
+        const auto g_bps = static_cast<size_t>(cache.global_blocks_per_super_);
+        const uint32_t global_guard = cache.global_arena_.guard_block_id();
+        if (seq.global_block_tables.size() < global_layers) {
+            return WARP_OK;
+        }
+
+        std::vector<uint32_t> block_ids;
+        block_ids.reserve(global_layers * g_bps);
+        for (size_t l = 0U; l < global_layers; ++l) {
+            const auto& tbl = seq.global_block_tables[l];
+            if (tbl.size() < (su + 1U) * g_bps) {
+                return WARP_OK;
+            }
+            for (size_t j = 0U; j < g_bps; ++j) {
+                const uint32_t id = tbl[(su * g_bps) + j];
+                if (id == global_guard) {
+                    return WARP_OK;
+                }
+                block_ids.push_back(id);
+            }
+        }
+
+        for (size_t i = 0U; i < block_ids.size(); ++i) {
+            if (const warp_status_t st = cache.global_arena_.retain_block(block_ids[i]);
+                st != WARP_OK) {
+                release_block_list(cache.global_arena_,
+                                   std::span<const uint32_t>(block_ids.data(), i));
+                return st;
+            }
+        }
+
+        cache.global_map_.try_emplace(hash, PrefixCache::BlockGroupEntry{
+                                                .block_ids = std::move(block_ids),
+                                                .pin_count = 1U,
+                                                .lru_it = cache.global_lru_.end(),
+                                                .in_lru = false,
+                                            });
+        if (seq.pinned_global_super.size() <= su) {
+            seq.pinned_global_super.resize(su + 1U, std::nullopt);
+        }
+        seq.pinned_global_super[su] = hash;
+        return WARP_OK;
+    }
+
+    [[nodiscard]] static warp_status_t publish_swa_super(PrefixCache& cache, SequenceKvState& seq,
+                                                         int super_idx, PrefixHash hash) {
+        const auto su = static_cast<size_t>(super_idx);
+        if (su < seq.pinned_swa_super.size() && seq.pinned_swa_super[su].has_value()) {
+            return WARP_OK;
+        }
+        if (cache.swa_map_.contains(hash)) {
+            return WARP_OK;
+        }
+
+        const auto swa_layers = static_cast<size_t>(cache.config_.swa_layers);
+        const auto s_bps = static_cast<size_t>(cache.swa_blocks_per_super_);
+        const uint32_t swa_guard = cache.swa_arena_.guard_block_id();
+        if (seq.swa_block_tables.size() < swa_layers || cache.swa_ring_blocks_ <= 0) {
+            return WARP_OK;
+        }
+
+        std::vector<uint32_t> block_ids;
+        block_ids.reserve(swa_layers * s_bps);
+        for (size_t l = 0U; l < swa_layers; ++l) {
+            const auto& tbl = seq.swa_block_tables[l];
+            for (size_t j = 0U; j < s_bps; ++j) {
+                const auto logical_b = static_cast<int>((su * s_bps) + j);
+                const auto table_idx = static_cast<size_t>(logical_b % cache.swa_ring_blocks_);
+                if (table_idx >= seq.swa_ring_logical_blocks.size() ||
+                    seq.swa_ring_logical_blocks[table_idx] != logical_b ||
+                    table_idx >= tbl.size() || tbl[table_idx] == swa_guard) {
+                    return WARP_OK;
+                }
+                block_ids.push_back(tbl[table_idx]);
+            }
+        }
+
+        for (size_t i = 0U; i < block_ids.size(); ++i) {
+            if (const warp_status_t st = cache.swa_arena_.retain_block(block_ids[i]);
+                st != WARP_OK) {
+                release_block_list(cache.swa_arena_,
+                                   std::span<const uint32_t>(block_ids.data(), i));
+                return st;
+            }
+        }
+
+        cache.swa_map_.try_emplace(hash, PrefixCache::BlockGroupEntry{
+                                             .block_ids = std::move(block_ids),
+                                             .pin_count = 1U,
+                                             .lru_it = cache.swa_lru_.end(),
+                                             .in_lru = false,
+                                         });
+        if (seq.pinned_swa_super.size() <= su) {
+            seq.pinned_swa_super.resize(su + 1U, std::nullopt);
+        }
+        seq.pinned_swa_super[su] = hash;
+        return WARP_OK;
+    }
+};
+
 PrefixHash hash_prefix_super_block(PrefixHash parent, std::span<const int32_t> tokens) noexcept {
     uint64_t lo = splitmix64(parent.lo ^ 0xA0761D6478BD642FULL);
     uint64_t hi = splitmix64(parent.hi ^ 0xE7037ED1A0B428DBULL);
@@ -428,62 +764,6 @@ PrefixCache::~PrefixCache() noexcept {
     global_lru_.clear();
 }
 
-void PrefixCache::init_sequence_tables(SequenceKvState& seq) const {
-    const auto swa_layers = static_cast<size_t>(std::max(0, config_.swa_layers));
-    const auto global_layers = static_cast<size_t>(std::max(0, config_.global_layers));
-    seq.global_block_tables.resize(global_layers);
-    seq.swa_block_tables.resize(swa_layers);
-    if (swa_ring_blocks_ > 0 && swa_layers > 0U) {
-        const auto ring_len = static_cast<size_t>(swa_ring_blocks_);
-        const uint32_t swa_guard = swa_arena_.guard_block_id();
-        for (auto& layer_tbl : seq.swa_block_tables) {
-            if (layer_tbl.size() != ring_len) {
-                layer_tbl.assign(ring_len, swa_guard);
-            }
-        }
-        if (seq.swa_ring_logical_blocks.size() != ring_len) {
-            seq.swa_ring_logical_blocks.assign(ring_len, -1);
-        }
-    }
-}
-
-void PrefixCache::unpin_global_super(SequenceKvState& seq, size_t super_idx) noexcept {
-    if (super_idx >= seq.pinned_global_super.size() ||
-        !seq.pinned_global_super[super_idx].has_value()) {
-        return;
-    }
-    const PrefixHash hash = *seq.pinned_global_super[super_idx];
-    seq.pinned_global_super[super_idx].reset();
-    const auto it = global_map_.find(hash);
-    if (it == global_map_.end() || it->second.pin_count == 0U) {
-        return;
-    }
-    --it->second.pin_count;
-    if (it->second.pin_count == 0U && !it->second.in_lru) {
-        global_lru_.push_front(hash);
-        it->second.lru_it = global_lru_.begin();
-        it->second.in_lru = true;
-    }
-}
-
-void PrefixCache::unpin_swa_super(SequenceKvState& seq, size_t super_idx) noexcept {
-    if (super_idx >= seq.pinned_swa_super.size() || !seq.pinned_swa_super[super_idx].has_value()) {
-        return;
-    }
-    const PrefixHash hash = *seq.pinned_swa_super[super_idx];
-    seq.pinned_swa_super[super_idx].reset();
-    const auto it = swa_map_.find(hash);
-    if (it == swa_map_.end() || it->second.pin_count == 0U) {
-        return;
-    }
-    --it->second.pin_count;
-    if (it->second.pin_count == 0U && !it->second.in_lru) {
-        swa_lru_.push_front(hash);
-        it->second.lru_it = swa_lru_.begin();
-        it->second.in_lru = true;
-    }
-}
-
 bool PrefixCache::evict_one_swa() {
     size_t ignored = 0U;
     return evict_one_from_lru(swa_arena_, swa_map_, swa_lru_, swa_evictions_, ignored);
@@ -510,14 +790,14 @@ warp_status_t PrefixCache::reconfigure(const PrefixCacheConfig& new_config) {
     if (swa_map_.size() != swa_lru_.size() || global_map_.size() != global_lru_.size()) {
         return WARP_ERR_BUSY;
     }
-    const bool geometry_changed =
-        (new_config.swa_layers != config_.swa_layers ||
-         new_config.global_layers != config_.global_layers ||
-         new_config.swa_window_size != config_.swa_window_size ||
-         new_config.swa_block_tokens != config_.swa_block_tokens ||
-         new_config.global_block_tokens != config_.global_block_tokens ||
-         new_config.swa_ring_capacity_tokens != config_.swa_ring_capacity_tokens);
-    if (!geometry_changed) {
+    if (const bool geometry_changed =
+            (new_config.swa_layers != config_.swa_layers ||
+             new_config.global_layers != config_.global_layers ||
+             new_config.swa_window_size != config_.swa_window_size ||
+             new_config.swa_block_tokens != config_.swa_block_tokens ||
+             new_config.global_block_tokens != config_.global_block_tokens ||
+             new_config.swa_ring_capacity_tokens != config_.swa_ring_capacity_tokens);
+        !geometry_changed) {
         set_enabled(new_config.enabled);
         return WARP_OK;
     }
@@ -647,162 +927,10 @@ size_t PrefixCache::pinned_blocks() const noexcept {
     return pinned_swa_blocks() + pinned_global_blocks();
 }
 
-VmmOutcome<uint32_t> PrefixCache::acquire_swa_block_with_eviction() {
-    auto out = swa_arena_.acquire_block();
-    if (!out.ok() &&
-        (out.status == WARP_REFUSED_CAPACITY || out.status == WARP_ERR_OUT_OF_MEMORY)) {
-        if (global_arena_.valid()) {
-            (void)global_arena_.reclaim_empty_pages();
-        }
-        out = swa_arena_.acquire_block();
-    }
-    while (!out.ok() &&
-           (out.status == WARP_REFUSED_CAPACITY || out.status == WARP_ERR_OUT_OF_MEMORY)) {
-        if (evict_one_swa()) {
-            out = swa_arena_.acquire_block();
-            if (out.ok()) {
-                return out;
-            }
-            (void)swa_arena_.reclaim_empty_pages();
-            out = swa_arena_.acquire_block();
-            continue;
-        }
-        if (evict_one_global()) {
-            (void)global_arena_.reclaim_empty_pages();
-            out = swa_arena_.acquire_block();
-            continue;
-        }
-        break;
-    }
-    return out;
-}
-
-VmmOutcome<uint32_t> PrefixCache::acquire_global_block_with_eviction() {
-    auto out = global_arena_.acquire_block();
-    if (!out.ok() &&
-        (out.status == WARP_REFUSED_CAPACITY || out.status == WARP_ERR_OUT_OF_MEMORY)) {
-        if (swa_arena_.valid()) {
-            (void)swa_arena_.reclaim_empty_pages();
-        }
-        out = global_arena_.acquire_block();
-    }
-    while (!out.ok() &&
-           (out.status == WARP_REFUSED_CAPACITY || out.status == WARP_ERR_OUT_OF_MEMORY)) {
-        if (evict_one_swa()) {
-            (void)swa_arena_.reclaim_empty_pages();
-            out = global_arena_.acquire_block();
-            continue;
-        }
-        if (evict_one_global()) {
-            out = global_arena_.acquire_block();
-            if (out.ok()) {
-                return out;
-            }
-            (void)global_arena_.reclaim_empty_pages();
-            out = global_arena_.acquire_block();
-            continue;
-        }
-        break;
-    }
-    return out;
-}
-
-size_t PrefixCache::find_swa_hit_super(std::span<const PrefixHash> hashes,
-                                       size_t full_super) const {
-    std::vector swa_run(full_super, 0);
-    int run = 0;
-    for (size_t s = 0U; s < full_super; ++s) {
-        if (swa_map_.contains(hashes[s])) {
-            ++run;
-        } else {
-            run = 0;
-        }
-        swa_run[s] = run;
-    }
-    for (size_t k = full_super; k >= 1U; --k) {
-        const int cand_tokens = static_cast<int>(k) * align_tokens_;
-        const int live_start_pos = std::max(0, cand_tokens - (config_.swa_window_size - 1));
-        const int first_live_super = live_start_pos / align_tokens_;
-        const int required_super = static_cast<int>(k) - first_live_super;
-        if (swa_run[k - 1U] >= required_super) {
-            return k;
-        }
-    }
-    return 0U;
-}
-
-size_t PrefixCache::find_hit_super_count(std::span<const PrefixHash> hashes) const {
-    size_t full_super = hashes.size();
-    if (config_.global_layers > 0) {
-        full_super = 0U;
-        while (full_super < hashes.size() && global_map_.contains(hashes[full_super])) {
-            ++full_super;
-        }
-    }
-    if (full_super == 0U || config_.swa_layers <= 0) {
-        return full_super;
-    }
-    return find_swa_hit_super(hashes, full_super);
-}
-
-bool PrefixCache::pin_global_super_blocks(std::span<const PrefixHash> hashes, size_t hit_super,
-                                          SequenceKvState& out_state) {
-    if (config_.global_layers <= 0) {
-        return true;
-    }
-    const auto g_bps = static_cast<size_t>(global_blocks_per_super_);
-    const uint32_t global_guard = global_arena_.guard_block_id();
-    out_state.pinned_global_super.assign(hit_super, std::nullopt);
-    for (auto& tbl : out_state.global_block_tables) {
-        tbl.assign(hit_super * g_bps, global_guard);
-    }
-    for (size_t s = 0U; s < hit_super; ++s) {
-        auto& entry = global_map_.at(hashes[s]);
-        if (entry.pin_count == 0U && entry.in_lru) {
-            global_lru_.erase(entry.lru_it);
-            entry.in_lru = false;
-        }
-        ++entry.pin_count;
-        out_state.pinned_global_super[s] = hashes[s];
-        if (!retain_global_super_blocks(global_arena_, entry.block_ids, s, g_bps,
-                                        out_state.global_block_tables)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool PrefixCache::pin_swa_super_blocks(std::span<const PrefixHash> hashes, size_t hit_super,
-                                       SequenceKvState& out_state) {
-    if (config_.swa_layers <= 0 || swa_ring_blocks_ <= 0) {
-        return true;
-    }
-    const auto s_bps = static_cast<size_t>(swa_blocks_per_super_);
-    const int hit_tokens = static_cast<int>(hit_super) * align_tokens_;
-    const int live_start_pos = std::max(0, hit_tokens - (config_.swa_window_size - 1));
-    const auto first_live_super = static_cast<size_t>(live_start_pos / align_tokens_);
-
-    out_state.pinned_swa_super.assign(hit_super, std::nullopt);
-    for (size_t s = first_live_super; s < hit_super; ++s) {
-        auto& entry = swa_map_.at(hashes[s]);
-        if (entry.pin_count == 0U && entry.in_lru) {
-            swa_lru_.erase(entry.lru_it);
-            entry.in_lru = false;
-        }
-        ++entry.pin_count;
-        out_state.pinned_swa_super[s] = hashes[s];
-        if (!retain_swa_super_blocks(swa_arena_, entry.block_ids, s, s_bps, swa_ring_blocks_,
-                                     out_state)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 int PrefixCache::lookup_and_pin(std::span<const int32_t> prompt_tokens,
                                 SequenceKvState& out_state) {
     release_sequence(out_state);
-    init_sequence_tables(out_state);
+    PrefixCacheOps::init_sequence_tables(*this, out_state);
 
     if (!config_.enabled || align_tokens_ <= 0 ||
         prompt_tokens.size() <= static_cast<size_t>(align_tokens_)) {
@@ -816,15 +944,15 @@ int PrefixCache::lookup_and_pin(std::span<const int32_t> prompt_tokens,
     }
 
     const std::vector<PrefixHash> hashes = compute_prefix_hashes(prompt_tokens, max_super, align_u);
-    const size_t hit_super = find_hit_super_count(hashes);
+    const size_t hit_super = PrefixCacheOps::find_hit_super_count(*this, hashes);
     if (hit_super == 0U) {
         return 0;
     }
 
-    if (!pin_global_super_blocks(hashes, hit_super, out_state) ||
-        !pin_swa_super_blocks(hashes, hit_super, out_state)) {
+    if (!PrefixCacheOps::pin_global_super_blocks(*this, hashes, hit_super, out_state) ||
+        !PrefixCacheOps::pin_swa_super_blocks(*this, hashes, hit_super, out_state)) {
         release_sequence(out_state);
-        init_sequence_tables(out_state);
+        PrefixCacheOps::init_sequence_tables(*this, out_state);
         return 0;
     }
 
@@ -839,7 +967,7 @@ warp_status_t PrefixCache::allocate_blocks_for_range(SequenceKvState& seq, int s
     if (count == 0) {
         return WARP_OK;
     }
-    init_sequence_tables(seq);
+    PrefixCacheOps::init_sequence_tables(*this, seq);
 
     const BlockRangePlan global_plan = plan_global_allocs(*this, seq, start_pos, count);
     BlockRangePlan swa_plan{};
@@ -852,7 +980,8 @@ warp_status_t PrefixCache::allocate_blocks_for_range(SequenceKvState& seq, int s
     std::vector<uint32_t> fresh_global;
     if (const warp_status_t st = acquire_block_batch(
             global_arena_, global_plan.allocs.size(),
-            [this] { return acquire_global_block_with_eviction(); }, fresh_global);
+            [this] { return PrefixCacheOps::acquire_global_block_with_eviction(*this); },
+            fresh_global);
         st != WARP_OK) {
         return st;
     }
@@ -860,127 +989,20 @@ warp_status_t PrefixCache::allocate_blocks_for_range(SequenceKvState& seq, int s
     std::vector<uint32_t> fresh_swa;
     if (const warp_status_t st = acquire_block_batch(
             swa_arena_, swa_plan.allocs.size(),
-            [this] { return acquire_swa_block_with_eviction(); }, fresh_swa);
+            [this] { return PrefixCacheOps::acquire_swa_block_with_eviction(*this); }, fresh_swa);
         st != WARP_OK) {
         release_block_list(global_arena_, fresh_global);
         return st;
     }
 
-    commit_global_allocs(
-        *this, seq, global_plan, fresh_global,
-        [this, &seq](size_t super_idx) noexcept { unpin_global_super(seq, super_idx); });
-    commit_swa_allocs(*this, seq, swa_plan, fresh_swa,
-                      [this, &seq](size_t super_idx) noexcept { unpin_swa_super(seq, super_idx); });
+    commit_global_allocs(*this, seq, global_plan, fresh_global,
+                         [this, &seq](size_t super_idx) noexcept {
+                             PrefixCacheOps::unpin_global_super(*this, seq, super_idx);
+                         });
+    commit_swa_allocs(*this, seq, swa_plan, fresh_swa, [this, &seq](size_t super_idx) noexcept {
+        PrefixCacheOps::unpin_swa_super(*this, seq, super_idx);
+    });
 
-    return WARP_OK;
-}
-
-warp_status_t PrefixCache::publish_global_super(SequenceKvState& seq, int super_idx,
-                                                PrefixHash hash) {
-    const auto su = static_cast<size_t>(super_idx);
-    if (su < seq.pinned_global_super.size() && seq.pinned_global_super[su].has_value()) {
-        return WARP_OK;
-    }
-    if (global_map_.contains(hash)) {
-        return WARP_OK;
-    }
-
-    const auto global_layers = static_cast<size_t>(config_.global_layers);
-    const auto g_bps = static_cast<size_t>(global_blocks_per_super_);
-    const uint32_t global_guard = global_arena_.guard_block_id();
-    if (seq.global_block_tables.size() < global_layers) {
-        return WARP_OK;
-    }
-
-    std::vector<uint32_t> block_ids;
-    block_ids.reserve(global_layers * g_bps);
-    for (size_t l = 0U; l < global_layers; ++l) {
-        const auto& tbl = seq.global_block_tables[l];
-        if (tbl.size() < (su + 1U) * g_bps) {
-            return WARP_OK;
-        }
-        for (size_t j = 0U; j < g_bps; ++j) {
-            const uint32_t id = tbl[(su * g_bps) + j];
-            if (id == global_guard) {
-                return WARP_OK;
-            }
-            block_ids.push_back(id);
-        }
-    }
-
-    for (size_t i = 0U; i < block_ids.size(); ++i) {
-        if (const warp_status_t st = global_arena_.retain_block(block_ids[i]); st != WARP_OK) {
-            release_block_list(global_arena_, std::span<const uint32_t>(block_ids.data(), i));
-            return st;
-        }
-    }
-
-    global_map_.try_emplace(hash, BlockGroupEntry{
-                                      .block_ids = std::move(block_ids),
-                                      .pin_count = 1U,
-                                      .lru_it = global_lru_.end(),
-                                      .in_lru = false,
-                                  });
-    if (seq.pinned_global_super.size() <= su) {
-        seq.pinned_global_super.resize(su + 1U, std::nullopt);
-    }
-    seq.pinned_global_super[su] = hash;
-    return WARP_OK;
-}
-
-warp_status_t PrefixCache::publish_swa_super(SequenceKvState& seq, int super_idx, PrefixHash hash) {
-    const auto su = static_cast<size_t>(super_idx);
-    if (su < seq.pinned_swa_super.size() && seq.pinned_swa_super[su].has_value()) {
-        return WARP_OK;
-    }
-    if (swa_map_.contains(hash)) {
-        return WARP_OK;
-    }
-
-    const auto swa_layers = static_cast<size_t>(config_.swa_layers);
-    const auto s_bps = static_cast<size_t>(swa_blocks_per_super_);
-    const uint32_t swa_guard = swa_arena_.guard_block_id();
-    if (seq.swa_block_tables.size() < swa_layers) {
-        return WARP_OK;
-    }
-
-    if (swa_ring_blocks_ <= 0) {
-        return WARP_OK;
-    }
-
-    std::vector<uint32_t> block_ids;
-    block_ids.reserve(swa_layers * s_bps);
-    for (size_t l = 0U; l < swa_layers; ++l) {
-        const auto& tbl = seq.swa_block_tables[l];
-        for (size_t j = 0U; j < s_bps; ++j) {
-            const auto logical_b = static_cast<int>((su * s_bps) + j);
-            const auto table_idx = static_cast<size_t>(logical_b % swa_ring_blocks_);
-            if (table_idx >= seq.swa_ring_logical_blocks.size() ||
-                seq.swa_ring_logical_blocks[table_idx] != logical_b || table_idx >= tbl.size() ||
-                tbl[table_idx] == swa_guard) {
-                return WARP_OK;
-            }
-            block_ids.push_back(tbl[table_idx]);
-        }
-    }
-
-    for (size_t i = 0U; i < block_ids.size(); ++i) {
-        if (const warp_status_t st = swa_arena_.retain_block(block_ids[i]); st != WARP_OK) {
-            release_block_list(swa_arena_, std::span<const uint32_t>(block_ids.data(), i));
-            return st;
-        }
-    }
-
-    swa_map_.try_emplace(hash, BlockGroupEntry{
-                                   .block_ids = std::move(block_ids),
-                                   .pin_count = 1U,
-                                   .lru_it = swa_lru_.end(),
-                                   .in_lru = false,
-                               });
-    if (seq.pinned_swa_super.size() <= su) {
-        seq.pinned_swa_super.resize(su + 1U, std::nullopt);
-    }
-    seq.pinned_swa_super[su] = hash;
     return WARP_OK;
 }
 
@@ -1007,12 +1029,14 @@ warp_status_t PrefixCache::publish_prefix_blocks(SequenceKvState& seq,
         cur =
             hash_prefix_super_block(cur, tokens.subspan(static_cast<size_t>(s) * align_u, align_u));
         if (config_.global_layers > 0) {
-            if (const warp_status_t st = publish_global_super(seq, s, cur); st != WARP_OK) {
+            if (const warp_status_t st = PrefixCacheOps::publish_global_super(*this, seq, s, cur);
+                st != WARP_OK) {
                 return st;
             }
         }
         if (config_.swa_layers > 0 && s >= first_live_swa_super) {
-            if (const warp_status_t st = publish_swa_super(seq, s, cur); st != WARP_OK) {
+            if (const warp_status_t st = PrefixCacheOps::publish_swa_super(*this, seq, s, cur);
+                st != WARP_OK) {
                 return st;
             }
         }
@@ -1045,12 +1069,12 @@ void PrefixCache::release_sequence(SequenceKvState& seq) {
     seq.swa_ring_logical_blocks.clear();
 
     for (size_t s = 0U; s < seq.pinned_global_super.size(); ++s) {
-        unpin_global_super(seq, s);
+        PrefixCacheOps::unpin_global_super(*this, seq, s);
     }
     seq.pinned_global_super.clear();
 
     for (size_t s = 0U; s < seq.pinned_swa_super.size(); ++s) {
-        unpin_swa_super(seq, s);
+        PrefixCacheOps::unpin_swa_super(*this, seq, s);
     }
     seq.pinned_swa_super.clear();
 }

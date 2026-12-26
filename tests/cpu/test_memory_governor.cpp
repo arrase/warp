@@ -64,16 +64,16 @@ make_tier_budget_snapshot(uint64_t vram_total_bytes, uint64_t vram_free_bytes,
     spec.native_context_tokens = 262144U;
     spec.vocab_size = 262144U;
     spec.hidden_size = 3840U;
-    spec.swa_layers = 40U;
-    spec.global_layers = 8U;
-    spec.swa_kv_heads = 8U;
-    spec.swa_head_dim = 256U;
-    spec.swa_window_size = 1024U;
-    spec.swa_rotary_pairs = 128U;
-    spec.global_kv_heads = 1U;
-    spec.global_head_dim = 512U;
-    spec.global_k_eq_v = true;
-    spec.global_rotary_pairs = 64U;
+    spec.kv.swa_layers = 40U;
+    spec.kv.global_layers = 8U;
+    spec.kv.swa_kv_heads = 8U;
+    spec.kv.swa_head_dim = 256U;
+    spec.kv.swa_window_size = 1024U;
+    spec.kv.swa_rotary_pairs = 128U;
+    spec.kv.global_kv_heads = 1U;
+    spec.kv.global_head_dim = 512U;
+    spec.kv.global_k_eq_v = true;
+    spec.kv.global_rotary_pairs = 64U;
     spec.default_max_batch = 4U;
     spec.vram_weights_bytes = 7172259840ULL;           // 6.680 GiB (MXFP8 lm_head)
     spec.vram_weights_tied_bf16_bytes = 8147435520ULL; // 7.588 GiB (tied BF16)
@@ -91,15 +91,15 @@ make_tier_budget_snapshot(uint64_t vram_total_bytes, uint64_t vram_free_bytes,
     spec.native_context_tokens = 262144U;
     spec.vocab_size = 248320U;
     spec.hidden_size = 2560U;
-    spec.global_layers = 8U;
-    spec.global_kv_heads = 4U;
-    spec.global_head_dim = 256U;
-    spec.global_rotary_pairs = 32U;
-    spec.gdn_layers = 24U;
-    spec.gdn_k_heads = 16U;
-    spec.gdn_v_heads = 32U;
-    spec.gdn_head_dim = 128U;
-    spec.gdn_conv_kernel = 4U;
+    spec.kv.global_layers = 8U;
+    spec.kv.global_kv_heads = 4U;
+    spec.kv.global_head_dim = 256U;
+    spec.kv.global_rotary_pairs = 32U;
+    spec.gdn.layers = 24U;
+    spec.gdn.k_heads = 16U;
+    spec.gdn.v_heads = 32U;
+    spec.gdn.head_dim = 128U;
+    spec.gdn.conv_kernel = 4U;
     spec.stateless_readout = true;
     spec.uses_quantized_scales = true;
     spec.default_max_batch = 1U;
@@ -136,16 +136,16 @@ make_tier_budget_snapshot(uint64_t vram_total_bytes, uint64_t vram_free_bytes,
     spec.native_context_tokens = 262144U;
     spec.vocab_size = 262144U;
     spec.hidden_size = 3840U;
-    spec.global_layers = 8U;
-    spec.global_kv_heads = 2U;
-    spec.global_head_dim = 256U;
-    spec.global_rotary_pairs = 64U;
-    spec.gdn_layers = gdn_layers;
+    spec.kv.global_layers = 8U;
+    spec.kv.global_kv_heads = 2U;
+    spec.kv.global_head_dim = 256U;
+    spec.kv.global_rotary_pairs = 64U;
+    spec.gdn.layers = gdn_layers;
     if (gdn_layers > 0U) {
-        spec.gdn_k_heads = 16U;
-        spec.gdn_v_heads = 32U;
-        spec.gdn_head_dim = 128U;
-        spec.gdn_conv_kernel = 4U;
+        spec.gdn.k_heads = 16U;
+        spec.gdn.v_heads = 32U;
+        spec.gdn.head_dim = 128U;
+        spec.gdn.conv_kernel = 4U;
     }
     spec.default_max_batch = 2U;
     spec.vram_weights_bytes = align_up_u64(vram_bytes, kVmmPageBytes);
@@ -418,8 +418,8 @@ TEST(MemoryGovernorPolicyTest, HostRamPressureUnloadsOldestIdleRamParkedModels) 
     // Tight host RAM (10 GiB available) with two 4 GiB RAM_PARKED models and one 5 GiB VRAM_ACTIVE.
     BudgetSnapshot tight =
         make_tier_budget_snapshot(mib(15852ULL), mib(14856ULL), mib(724ULL), 36U, 16ULL, 12ULL);
-    tight.host_ram_available_bytes = gib(10ULL);
-    tight.host_pinned_budget_bytes = gib(10ULL);
+    tight.host.ram_available_bytes = gib(10ULL);
+    tight.host.pinned_budget_bytes = gib(10ULL);
     MemoryGovernorCore gov(tight);
 
     const ModelFootprintSpec m4 =
@@ -678,8 +678,8 @@ TEST(MemoryGovernorPolicyTest, NonDoubleCountedRamHeadroomAndNonZeroParkingRamDe
         make_tier_budget_snapshot(mib(15852ULL), mib(14856ULL), mib(724ULL), 36U, 16ULL, 12ULL);
     tight.vram_budget_for_arenas_bytes = gib(12ULL);
     tight.vram_usable_bytes = gib(12ULL) + tight.vram_reserved_runtime_overhead_bytes;
-    tight.host_ram_available_bytes = gib(10ULL);
-    tight.host_pinned_budget_bytes = gib(10ULL);
+    tight.host.ram_available_bytes = gib(10ULL);
+    tight.host.pinned_budget_bytes = gib(10ULL);
 
     const ModelFootprintSpec m2 =
         make_synthetic_moe_spec(static_cast<uint32_t>(WarpArchId::GEMMA4), gib(2ULL));
@@ -712,8 +712,8 @@ TEST(MemoryGovernorPolicyTest, NonDoubleCountedRamHeadroomAndNonZeroParkingRamDe
     // When parked victim is 4 GiB (with 12 GiB host RAM -> same 8 GiB headroom), unloading
     // parked_4g covers the >3 GiB RAM deficit so the plan succeeds.
     BudgetSnapshot enough = tight;
-    enough.host_ram_available_bytes = gib(12ULL);
-    enough.host_pinned_budget_bytes = gib(12ULL);
+    enough.host.ram_available_bytes = gib(12ULL);
+    enough.host.pinned_budget_bytes = gib(12ULL);
     const ModelFootprintSpec m4 =
         make_synthetic_moe_spec(static_cast<uint32_t>(WarpArchId::GEMMA4), gib(4ULL));
     MemoryGovernorCore gov_ok(enough);
@@ -735,7 +735,7 @@ TEST(MemoryGovernorPolicyTest, NonDoubleCountedRamHeadroomAndNonZeroParkingRamDe
     // Parking-only RAM overflow (incoming model_ram_req small, no parked victims) must also
     // report exact non-zero ram_deficit_bytes (never 0!).
     BudgetSnapshot park_only_tight = tight;
-    park_only_tight.host_ram_available_bytes = gib(4ULL);
+    park_only_tight.host.ram_available_bytes = gib(4ULL);
     MemoryGovernorCore gov_no_parked(park_only_tight);
     ASSERT_EQ(
         gov_no_parked.register_model(make_record("active_6g", m6, WARP_MODEL_PRIORITY_P1,
@@ -754,7 +754,7 @@ TEST(MemoryGovernorPolicyTest, HostPinnedBudgetRecoveryUnloadsRamParkedThenVramA
     // Ample VRAM (32 GB) and ample total host RAM (64 GiB), but tight host_pinned_budget (3 GiB).
     BudgetSnapshot tight_pinned =
         make_tier_budget_snapshot(gib(32ULL), mib(30720ULL), mib(1024ULL), 170U, 64ULL, 52ULL);
-    tight_pinned.host_pinned_budget_bytes = gib(3ULL);
+    tight_pinned.host.pinned_budget_bytes = gib(3ULL);
 
     const ModelFootprintSpec gemma = make_gemma4_12b_v02_spec(); // 1.875 GiB pinned embeddings
     const warp_model_config_t cfg = make_model_cfg("incoming", 1U, 4096U);
@@ -795,7 +795,7 @@ TEST(MemoryGovernorPolicyTest, HostPinnedBudgetRecoveryUnloadsRamParkedThenVramA
     {
         BudgetSnapshot tight_both =
             make_tier_budget_snapshot(mib(15852ULL), mib(14856ULL), mib(724ULL), 36U, 64ULL, 52ULL);
-        tight_both.host_pinned_budget_bytes = gib(3ULL);
+        tight_both.host.pinned_budget_bytes = gib(3ULL);
         MemoryGovernorCore gov(tight_both);
         ASSERT_EQ(gov.register_model(make_record("active_pinned", gemma, WARP_MODEL_PRIORITY_P1,
                                                  ModelLifecycleState::VramActive, true, 100ULL)),

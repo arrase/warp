@@ -95,6 +95,365 @@ struct VictimCandidate {
     return a.model_id < b.model_id;
 }
 
+[[nodiscard]] constexpr uint32_t value_or_default(uint32_t value, uint32_t fallback) noexcept {
+    return (value > 0U) ? value : fallback;
+}
+
+[[nodiscard]] constexpr warp_residency_t resolve_target_residency(uint32_t raw_target) noexcept {
+    switch (static_cast<warp_target_residency_t>(raw_target)) {
+    case WARP_TARGET_RESIDENCY_RAM_PARKED:
+        return WARP_RESIDENCY_RAM_PARKED;
+    case WARP_TARGET_RESIDENCY_UNLOADED:
+        return WARP_RESIDENCY_UNLOADED;
+    case WARP_TARGET_RESIDENCY_AUTO:
+    case WARP_TARGET_RESIDENCY_VRAM_ACTIVE:
+        return WARP_RESIDENCY_VRAM_ACTIVE;
+    }
+    return WARP_RESIDENCY_VRAM_ACTIVE;
+}
+
+[[nodiscard]] constexpr bool is_hard_policy_failure(uint32_t infeasible_reason) noexcept {
+    switch (static_cast<warp_infeasible_reason_t>(infeasible_reason)) {
+    case WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC:
+    case WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE:
+    case WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE:
+    case WARP_INFEASIBLE_PERSISTENT_SCRATCH:
+        return true;
+    case WARP_INFEASIBLE_NONE:
+    case WARP_INFEASIBLE_VRAM_BUDGET:
+    case WARP_INFEASIBLE_HOST_PINNED_BUDGET:
+    case WARP_INFEASIBLE_HOST_RAM_BUDGET:
+        return false;
+    }
+    return false;
+}
+
+[[nodiscard]] constexpr warp_infeasible_reason_t
+classify_budget_deficit(uint64_t vram_def, uint64_t pinned_def) noexcept {
+    if (vram_def > 0ULL) {
+        return WARP_INFEASIBLE_VRAM_BUDGET;
+    }
+    if (pinned_def > 0ULL) {
+        return WARP_INFEASIBLE_HOST_PINNED_BUDGET;
+    }
+    return WARP_INFEASIBLE_HOST_RAM_BUDGET;
+}
+
+struct EvictionRamBudget {
+    uint64_t host_ram_available_bytes = 0ULL;
+    uint64_t remaining_headroom = 0ULL;
+    uint64_t direct_ram_needed = 0ULL;
+
+    [[nodiscard]] uint64_t total_ram_needed(uint64_t park_cost) const noexcept {
+        if (host_ram_available_bytes == 0ULL) {
+            return 0ULL;
+        }
+        const uint64_t park_ram_needed = sat_sub_u64(park_cost, remaining_headroom);
+        uint64_t total = 0ULL;
+        if (!checked_add_u64(direct_ram_needed, park_ram_needed, total)) {
+            return std::numeric_limits<uint64_t>::max();
+        }
+        return total;
+    }
+};
+
+// Consume host RAM headroom ONCE across both incoming model_ram_req_bytes and parking_ram_cost.
+[[nodiscard]] EvictionRamBudget make_eviction_ram_budget(uint64_t host_ram_available_bytes,
+                                                         uint64_t current_host_ram_used,
+                                                         uint64_t model_ram_req_bytes) noexcept {
+    const uint64_t ram_headroom = (host_ram_available_bytes > 0ULL)
+                                      ? sat_sub_u64(host_ram_available_bytes, current_host_ram_used)
+                                      : std::numeric_limits<uint64_t>::max();
+    return EvictionRamBudget{
+        .host_ram_available_bytes = host_ram_available_bytes,
+        .remaining_headroom = sat_sub_u64(ram_headroom, model_ram_req_bytes),
+        .direct_ram_needed = sat_sub_u64(model_ram_req_bytes, ram_headroom),
+    };
+}
+
+[[nodiscard]] uint64_t
+select_active_victims_to_park(const std::vector<VictimCandidate>& active_victims,
+                              uint64_t vram_needed_bytes, ParkingPlan& plan) {
+    uint64_t parking_ram_cost = 0ULL;
+    for (const VictimCandidate& v : active_victims) {
+        if (plan.vram_freed_bytes >= vram_needed_bytes) {
+            break;
+        }
+        if (!v.parkable || v.vram_freed_bytes == 0ULL) {
+            continue;
+        }
+        plan.victims_to_park.push_back(v.model_id);
+        plan.vram_freed_bytes += v.vram_freed_bytes;
+        parking_ram_cost += v.vram_weights_bytes;
+    }
+    return parking_ram_cost;
+}
+
+void select_parked_victims_to_unload(const std::vector<VictimCandidate>& parked_victims,
+                                     uint64_t total_ram_needed, uint64_t pinned_needed_bytes,
+                                     ParkingPlan& plan) {
+    for (const VictimCandidate& v : parked_victims) {
+        const bool need_ram = plan.ram_freed_bytes < total_ram_needed;
+        const bool need_pinned = plan.pinned_freed_bytes < pinned_needed_bytes;
+        if (!need_ram && !need_pinned) {
+            break;
+        }
+        if ((!need_ram || v.ram_freed_bytes == 0ULL) &&
+            (!need_pinned || v.pinned_freed_bytes == 0ULL)) {
+            continue;
+        }
+        plan.victims_to_unload.push_back(v.model_id);
+        plan.ram_freed_bytes += v.ram_freed_bytes;
+        plan.pinned_freed_bytes += v.pinned_freed_bytes;
+        plan.vram_freed_bytes += v.mmu_freed_bytes;
+    }
+}
+
+// Parking does not release pinned RAM; unload idle VRAM_ACTIVE victims if pinned budget is
+// still short after checking RAM_PARKED victims.
+[[nodiscard]] uint64_t
+unload_active_victims_for_pinned(const std::vector<VictimCandidate>& active_victims,
+                                 uint64_t pinned_needed_bytes, const EvictionRamBudget& ram_budget,
+                                 uint64_t& parking_ram_cost, ParkingPlan& plan) {
+    uint64_t total_ram_needed = ram_budget.total_ram_needed(parking_ram_cost);
+    for (const VictimCandidate& v : active_victims) {
+        if (plan.pinned_freed_bytes >= pinned_needed_bytes) {
+            break;
+        }
+        if (v.pinned_freed_bytes == 0ULL) {
+            continue;
+        }
+        if (const auto park_it = std::ranges::find(plan.victims_to_park, v.model_id);
+            park_it != plan.victims_to_park.end()) {
+            plan.victims_to_park.erase(park_it);
+            parking_ram_cost = sat_sub_u64(parking_ram_cost, v.vram_weights_bytes);
+            total_ram_needed = ram_budget.total_ram_needed(parking_ram_cost);
+            plan.vram_freed_bytes += v.mmu_freed_bytes;
+        } else {
+            plan.vram_freed_bytes += v.vram_freed_bytes + v.mmu_freed_bytes;
+        }
+        plan.victims_to_unload.push_back(v.model_id);
+        plan.ram_freed_bytes += v.ram_freed_bytes;
+        plan.pinned_freed_bytes += v.pinned_freed_bytes;
+    }
+    return total_ram_needed;
+}
+
+[[nodiscard]] warp_model_config_t
+merge_reconfig_defaults(const warp_model_config_t& req_cfg,
+                        const RegisteredModelRecord& existing) noexcept {
+    warp_model_config_t eff = req_cfg;
+    const ResolvedModelConfig& cur = existing.active_config;
+    eff.max_batch = value_or_default(eff.max_batch, cur.max_batch);
+    eff.max_context_tokens = value_or_default(eff.max_context_tokens, cur.max_context_tokens);
+    eff.max_chunk_tokens = value_or_default(eff.max_chunk_tokens, cur.max_chunk_tokens);
+    eff.eval_lm_head_micro_batch =
+        value_or_default(eff.eval_lm_head_micro_batch, cur.eval_lm_head_micro_batch);
+    if (eff.kv_codec == static_cast<uint32_t>(WARP_KV_CODEC_AUTO)) {
+        eff.kv_codec = static_cast<uint32_t>(cur.kv_codec);
+    }
+    if (eff.speculative == static_cast<uint32_t>(WARP_SPECULATIVE_AUTO)) {
+        eff.speculative = static_cast<uint32_t>(cur.speculative);
+    }
+    if (eff.priority == static_cast<uint32_t>(WARP_MODEL_PRIORITY_AUTO)) {
+        eff.priority = static_cast<uint32_t>(cur.priority);
+    }
+    if (eff.target_residency == static_cast<uint32_t>(WARP_TARGET_RESIDENCY_AUTO)) {
+        eff.target_residency =
+            static_cast<uint32_t>(residency_to_target(lifecycle_to_residency(existing.state)));
+    }
+    return eff;
+}
+
+[[nodiscard]] ResolvedModelConfig
+build_resolved_model_config(const ModelFootprintSpec& spec, const warp_model_config_t& eff,
+                            const warp_feasibility_t& feas,
+                            const Result<warp_kv_codec_t>& codec_res,
+                            const Result<warp_speculative_mode_t>& spec_res) noexcept {
+    const uint32_t default_batch =
+        spec.stateless_readout ? 1U : std::max(1U, spec.default_max_batch);
+    const uint32_t native_ctx =
+        value_or_default(spec.native_context_tokens, kDefaultMaxContextTokens);
+    const warp_kv_codec_t fallback_codec = codec_res.ok() ? *codec_res.value : WARP_KV_CODEC_BF16;
+
+    ResolvedModelConfig resolved{};
+    resolved.flags = eff.flags;
+    resolved.max_batch = value_or_default(eff.max_batch, default_batch);
+    resolved.max_context_tokens =
+        value_or_default(eff.max_context_tokens, std::min(kDefaultMaxContextTokens, native_ctx));
+    resolved.max_chunk_tokens = value_or_default(eff.max_chunk_tokens, kDefaultMaxChunkTokens);
+    resolved.eval_lm_head_micro_batch =
+        value_or_default(eff.eval_lm_head_micro_batch, kDefaultEvalLmHeadMicroBatch);
+    resolved.target_residency = resolve_target_residency(eff.target_residency);
+    resolved.kv_codec = (feas.recommended_kv_codec != 0U)
+                            ? static_cast<warp_kv_codec_t>(feas.recommended_kv_codec)
+                            : fallback_codec;
+    resolved.speculative = spec_res.ok() ? *spec_res.value : WARP_SPECULATIVE_DISABLED;
+    resolved.priority = MemoryGovernorCore::resolve_priority(spec, eff.priority);
+    resolved.profile = static_cast<warp_profile_t>(feas.recommended_profile);
+    resolved.prefix_cache_enabled = (eff.flags & WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE) == 0U;
+    resolved.cuda_graphs_enabled = (eff.flags & WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS) == 0U;
+    return resolved;
+}
+
+struct EvictionDeficits {
+    uint64_t vram_needed = 0ULL;
+    uint64_t model_ram_req = 0ULL;
+    uint64_t ram_needed = 0ULL;
+    uint64_t pinned_needed = 0ULL;
+
+    [[nodiscard]] bool any_needed() const noexcept {
+        return vram_needed > 0ULL || ram_needed > 0ULL || pinned_needed > 0ULL;
+    }
+};
+
+[[nodiscard]] EvictionDeficits compute_eviction_deficits(const BudgetSnapshot& budget,
+                                                         const warp_feasibility_t& feas) noexcept {
+    const uint64_t vram_avail_no_park = sat_sub_u64(budget.vram_budget_for_arenas_bytes,
+                                                    budget.vram_occupied_by_other_models_bytes) +
+                                        budget.vram_reserved_runtime_overhead_bytes;
+    const uint64_t model_ram_req = feas.pinned_ram_bytes + feas.pinned_driver_ram_overhead_bytes +
+                                   feas.host_mlocked_bytes + feas.host_ram_bytes;
+    const uint64_t ram_avail_no_unload =
+        (budget.host.ram_available_bytes > 0ULL)
+            ? sat_sub_u64(budget.host.ram_available_bytes, budget.host.ram_used_by_models_bytes)
+            : std::numeric_limits<uint64_t>::max();
+    const uint64_t model_pinned_req = feas.pinned_ram_bytes + feas.pinned_driver_ram_overhead_bytes;
+    const uint64_t pinned_avail_no_unload =
+        (budget.host.pinned_budget_bytes > 0ULL)
+            ? sat_sub_u64(budget.host.pinned_budget_bytes, budget.host.pinned_used_bytes)
+            : std::numeric_limits<uint64_t>::max();
+    return EvictionDeficits{
+        .vram_needed = sat_sub_u64(feas.vram_total_required_bytes, vram_avail_no_park),
+        .model_ram_req = model_ram_req,
+        .ram_needed = sat_sub_u64(model_ram_req, ram_avail_no_unload),
+        .pinned_needed = sat_sub_u64(model_pinned_req, pinned_avail_no_unload),
+    };
+}
+
+void apply_eviction_plan_outcome(LoadPlanOutcome& outcome, const EvictionDeficits& deficits,
+                                 uint32_t eval_ctx) noexcept {
+    outcome.feasibility.models_to_park_count =
+        static_cast<uint32_t>(outcome.parking_plan.victims_to_park.size());
+    if (!outcome.parking_plan.sufficient) {
+        const uint64_t vram_def =
+            sat_sub_u64(deficits.vram_needed, outcome.parking_plan.vram_freed_bytes);
+        const uint64_t ram_def = sat_sub_u64(outcome.parking_plan.total_ram_needed_bytes,
+                                             outcome.parking_plan.ram_freed_bytes);
+        const uint64_t pinned_def =
+            sat_sub_u64(deficits.pinned_needed, outcome.parking_plan.pinned_freed_bytes);
+
+        if (outcome.feasibility.feasible != 0U) {
+            outcome.feasibility.feasible = 0U;
+            outcome.feasibility.infeasible_reason =
+                static_cast<uint32_t>(classify_budget_deficit(vram_def, pinned_def));
+        }
+        outcome.feasibility.vram_deficit_bytes = vram_def;
+        outcome.feasibility.ram_deficit_bytes = std::max(ram_def, pinned_def);
+        return;
+    }
+
+    if (outcome.feasibility.feasible == 0U && !outcome.parking_plan.victims_to_unload.empty()) {
+        // Eviction planning confirmed VRAM, host RAM (including parking cost), and host
+        // pinned budget are all satisfied after unloading selected victims.
+        outcome.feasibility.feasible = 1U;
+        outcome.feasibility.infeasible_reason = static_cast<uint32_t>(WARP_INFEASIBLE_NONE);
+        outcome.feasibility.vram_deficit_bytes = 0ULL;
+        outcome.feasibility.ram_deficit_bytes = 0ULL;
+        outcome.feasibility.recommended_residency =
+            static_cast<uint32_t>(outcome.resolved.target_residency);
+        outcome.feasibility.recommended_context_tokens = eval_ctx;
+        outcome.feasibility.recommended_max_batch = outcome.resolved.max_batch;
+        outcome.feasibility.max_achievable_context_tokens =
+            std::max(outcome.feasibility.max_achievable_context_tokens, eval_ctx);
+    }
+}
+
+void finalize_load_plan_status(LoadPlanOutcome& outcome, const Result<warp_kv_codec_t>& codec_res,
+                               const Result<warp_speculative_mode_t>& spec_res) {
+    outcome.status = (outcome.feasibility.feasible != 0U)
+                         ? WARP_OK
+                         : infeasible_reason_to_status(outcome.feasibility.infeasible_reason);
+    if (outcome.ok()) {
+        return;
+    }
+    if (!codec_res.ok()) {
+        outcome.error = codec_res.error;
+    } else if (!spec_res.ok()) {
+        outcome.error = spec_res.error;
+    } else {
+        outcome.error = "model configuration failed feasibility check";
+    }
+}
+
+struct LedgerTotals {
+    uint64_t vram_weights = 0ULL;
+    uint64_t vram_kv_budget = 0ULL;
+    uint64_t vram_kv_mapped = 0ULL;
+    uint64_t vram_gdn = 0ULL;
+    uint64_t vram_graphs = 0ULL;
+    uint64_t persistent_used = 0ULL;
+    uint64_t pinned_ram = 0ULL;
+    uint64_t host_parked = 0ULL;
+    uint64_t host_mlocked = 0ULL;
+    uint64_t host_ram = 0ULL;
+};
+
+struct LiveAccountingOverrides {
+    std::optional<uint64_t> pinned_ram;
+    std::optional<uint64_t> graphs_reserved;
+    std::optional<uint64_t> host_parked;
+    std::optional<uint64_t> host_mlocked;
+};
+
+[[nodiscard]] VramAccountingSnapshot
+build_vram_accounting_snapshot(const BudgetSnapshot& base, const LedgerTotals& ledger,
+                               uint64_t vram_kv_mapped,
+                               const LiveAccountingOverrides& live) noexcept {
+    const uint64_t pinned_ram = live.pinned_ram.value_or(ledger.pinned_ram);
+    const uint64_t graphs_reserved = live.graphs_reserved.value_or(ledger.vram_graphs);
+    const uint64_t host_parked = live.host_parked.value_or(ledger.host_parked);
+    const uint64_t host_mlocked = live.host_mlocked.value_or(ledger.host_mlocked);
+
+    const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(pinned_ram);
+    const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(pinned_ram);
+
+    const uint64_t arena_committed =
+        ledger.vram_weights + ledger.vram_kv_budget + ledger.vram_gdn + vram_mmu;
+    const uint64_t total_committed = base.vram_reserved_runtime_overhead_bytes + arena_committed;
+    const uint64_t headroom = (base.vram_usable_bytes > 0ULL)
+                                  ? sat_sub_u64(base.vram_usable_bytes, total_committed)
+                                  : sat_sub_u64(base.vram_budget_for_arenas_bytes, arena_committed);
+
+    const uint64_t arena_vmm_budget = sat_sub_u64(base.vram_budget_for_arenas_bytes, vram_mmu);
+    const uint64_t recommended_pages =
+        (base.va_scratch_bytes / kVmmPageBytes) +
+        (align_down_u64(arena_vmm_budget, kVmmPageBytes) / kVmmPageBytes);
+
+    return VramAccountingSnapshot{
+        .vram_usable_bytes = base.vram_usable_bytes,
+        .vram_reserved_runtime_overhead_bytes = base.vram_reserved_runtime_overhead_bytes,
+        .vram_allocated_runtime_overhead_bytes = base.vram_allocated_runtime_overhead_bytes,
+        .vram_budget_for_arenas_bytes = base.vram_budget_for_arenas_bytes,
+        .vram_weights_bytes = ledger.vram_weights,
+        .vram_kv_budget_bytes = ledger.vram_kv_budget,
+        .vram_kv_mapped_bytes = vram_kv_mapped,
+        .vram_gdn_bytes = ledger.vram_gdn,
+        .vram_graphs_reserved_bytes = graphs_reserved,
+        .vram_mmu_overhead_bytes = vram_mmu,
+        .vram_total_committed_bytes = total_committed,
+        .vram_free_headroom_bytes = headroom,
+        .persistent_scratch_used_bytes = ledger.persistent_used,
+        .persistent_scratch_capacity_bytes = base.persistent_scratch_capacity_bytes,
+        .pinned_ram_bytes = pinned_ram,
+        .pinned_driver_ram_overhead_bytes = driver_ram,
+        .host_parked_bytes = host_parked,
+        .host_mlocked_bytes = host_mlocked,
+        .host_ram_bytes = ledger.host_ram,
+        .recommended_reservoir_max_pages = recommended_pages,
+    };
+}
+
 } // namespace
 
 MemoryGovernorCore::MemoryGovernorCore(const BudgetSnapshot& base_budget) noexcept
@@ -119,8 +478,8 @@ BudgetSnapshot MemoryGovernorCore::current_budget_locked(std::string_view exclud
     BudgetSnapshot snap = base_budget_;
     snap.vram_occupied_by_other_models_bytes = 0ULL;
     snap.vram_reclaimable_by_parking_bytes = 0ULL;
-    snap.host_pinned_used_bytes = 0ULL;
-    snap.host_ram_used_by_models_bytes = 0ULL;
+    snap.host.pinned_used_bytes = 0ULL;
+    snap.host.ram_used_by_models_bytes = 0ULL;
     snap.persistent_scratch_used_bytes = 0ULL;
 
     uint64_t mlocked_used = 0ULL;
@@ -132,8 +491,8 @@ BudgetSnapshot MemoryGovernorCore::current_budget_locked(std::string_view exclud
         const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.pinned_ram_bytes);
         const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.pinned_ram_bytes);
 
-        snap.host_pinned_used_bytes += rec.pinned_ram_bytes + driver_ram;
-        snap.host_ram_used_by_models_bytes +=
+        snap.host.pinned_used_bytes += rec.pinned_ram_bytes + driver_ram;
+        snap.host.ram_used_by_models_bytes +=
             rec.pinned_ram_bytes + driver_ram + rec.host_parked_bytes + rec.host_ram_bytes;
         mlocked_used += rec.host_mlocked_bytes;
         snap.persistent_scratch_used_bytes += rec.persistent_scratch_bytes;
@@ -153,9 +512,9 @@ BudgetSnapshot MemoryGovernorCore::current_budget_locked(std::string_view exclud
         }
     }
 
-    if (base_budget_.rlimit_memlock_remaining_bytes != std::numeric_limits<uint64_t>::max()) {
-        snap.rlimit_memlock_remaining_bytes =
-            sat_sub_u64(base_budget_.rlimit_memlock_remaining_bytes, mlocked_used);
+    if (base_budget_.host.rlimit_memlock_remaining_bytes != std::numeric_limits<uint64_t>::max()) {
+        snap.host.rlimit_memlock_remaining_bytes =
+            sat_sub_u64(base_budget_.host.rlimit_memlock_remaining_bytes, mlocked_used);
     }
     return snap;
 }
@@ -165,7 +524,7 @@ warp_status_t MemoryGovernorCore::register_model(const RegisteredModelRecord& re
         return WARP_ERR_INVALID_ARG;
     }
     const std::scoped_lock lock(mu_);
-    const auto [it, inserted] = models_.try_emplace(record.model_id, record);
+    const bool inserted = models_.try_emplace(record.model_id, record).second;
     return inserted ? WARP_OK : WARP_ERR_BUSY;
 }
 
@@ -271,7 +630,7 @@ warp_status_t MemoryGovernorCore::register_arena(const GovernorArenaDescriptor& 
         return WARP_ERR_INVALID_ARG;
     }
     const std::scoped_lock lock(mu_);
-    const auto [it, inserted] = arenas_.try_emplace(desc.arena_id, desc);
+    const bool inserted = arenas_.try_emplace(desc.arena_id, desc).second;
     return inserted ? WARP_OK : WARP_ERR_BUSY;
 }
 
@@ -385,28 +744,28 @@ bool MemoryGovernorCore::try_claim(uint64_t vram_bytes, uint64_t pinned_ram_byte
     const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(pinned_ram_bytes);
     const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(pinned_ram_bytes);
 
-    uint64_t total_vram = 0ULL;
-    if (!checked_add_u64(snap.vram_occupied_by_other_models_bytes, vram_bytes, total_vram) ||
+    if (uint64_t total_vram = 0ULL;
+        !checked_add_u64(snap.vram_occupied_by_other_models_bytes, vram_bytes, total_vram) ||
         !checked_add_u64(total_vram, vram_mmu, total_vram) ||
         total_vram > snap.vram_budget_for_arenas_bytes) {
         return false;
     }
 
-    if (snap.host_pinned_budget_bytes > 0ULL) {
-        uint64_t total_pinned = 0ULL;
-        if (!checked_add_u64(snap.host_pinned_used_bytes, pinned_ram_bytes, total_pinned) ||
+    if (snap.host.pinned_budget_bytes > 0ULL) {
+        if (uint64_t total_pinned = 0ULL;
+            !checked_add_u64(snap.host.pinned_used_bytes, pinned_ram_bytes, total_pinned) ||
             !checked_add_u64(total_pinned, driver_ram, total_pinned) ||
-            total_pinned > snap.host_pinned_budget_bytes) {
+            total_pinned > snap.host.pinned_budget_bytes) {
             return false;
         }
     }
 
-    if (snap.host_ram_available_bytes > 0ULL) {
-        uint64_t total_ram = 0ULL;
-        if (!checked_add_u64(snap.host_ram_used_by_models_bytes, pinned_ram_bytes, total_ram) ||
+    if (snap.host.ram_available_bytes > 0ULL) {
+        if (uint64_t total_ram = 0ULL;
+            !checked_add_u64(snap.host.ram_used_by_models_bytes, pinned_ram_bytes, total_ram) ||
             !checked_add_u64(total_ram, driver_ram, total_ram) ||
             !checked_add_u64(total_ram, host_ram_bytes, total_ram) ||
-            total_ram > snap.host_ram_available_bytes) {
+            total_ram > snap.host.ram_available_bytes) {
             return false;
         }
     }
@@ -508,79 +867,16 @@ ParkingPlan MemoryGovernorCore::plan_evictions_locked(uint64_t vram_needed_bytes
     std::ranges::sort(active_victims, victim_comes_first);
     std::ranges::sort(parked_victims, victim_comes_first);
 
-    uint64_t parking_ram_cost = 0ULL;
-    for (const VictimCandidate& v : active_victims) {
-        if (plan.vram_freed_bytes >= vram_needed_bytes) {
-            break;
-        }
-        if (!v.parkable || v.vram_freed_bytes == 0ULL) {
-            continue;
-        }
-        plan.victims_to_park.push_back(v.model_id);
-        plan.vram_freed_bytes += v.vram_freed_bytes;
-        parking_ram_cost += v.vram_weights_bytes;
-    }
+    uint64_t parking_ram_cost =
+        select_active_victims_to_park(active_victims, vram_needed_bytes, plan);
+    const EvictionRamBudget ram_budget = make_eviction_ram_budget(
+        base_budget_.host.ram_available_bytes, current_host_ram_used, model_ram_req_bytes);
+    uint64_t total_ram_needed = ram_budget.total_ram_needed(parking_ram_cost);
 
-    // Consume host RAM headroom ONCE across both incoming model_ram_req_bytes and parking_ram_cost.
-    const uint64_t ram_headroom =
-        (base_budget_.host_ram_available_bytes > 0ULL)
-            ? sat_sub_u64(base_budget_.host_ram_available_bytes, current_host_ram_used)
-            : std::numeric_limits<uint64_t>::max();
-    const uint64_t remaining_headroom = sat_sub_u64(ram_headroom, model_ram_req_bytes);
-    const uint64_t direct_ram_needed = sat_sub_u64(model_ram_req_bytes, ram_headroom);
-    const auto compute_total_ram_needed = [&](uint64_t park_cost) noexcept -> uint64_t {
-        if (base_budget_.host_ram_available_bytes == 0ULL) {
-            return 0ULL;
-        }
-        const uint64_t park_ram_needed = sat_sub_u64(park_cost, remaining_headroom);
-        uint64_t total = 0ULL;
-        if (!checked_add_u64(direct_ram_needed, park_ram_needed, total)) {
-            return std::numeric_limits<uint64_t>::max();
-        }
-        return total;
-    };
-    uint64_t total_ram_needed = compute_total_ram_needed(parking_ram_cost);
-
-    for (const VictimCandidate& v : parked_victims) {
-        const bool need_ram = plan.ram_freed_bytes < total_ram_needed;
-        const bool need_pinned = plan.pinned_freed_bytes < pinned_needed_bytes;
-        if (!need_ram && !need_pinned) {
-            break;
-        }
-        const bool helps_ram = need_ram && (v.ram_freed_bytes > 0ULL);
-        const bool helps_pinned = need_pinned && (v.pinned_freed_bytes > 0ULL);
-        if (!helps_ram && !helps_pinned) {
-            continue;
-        }
-        plan.victims_to_unload.push_back(v.model_id);
-        plan.ram_freed_bytes += v.ram_freed_bytes;
-        plan.pinned_freed_bytes += v.pinned_freed_bytes;
-        plan.vram_freed_bytes += v.mmu_freed_bytes;
-    }
-
-    // Parking does not release pinned RAM; unload idle VRAM_ACTIVE victims if pinned budget is
-    // still short after checking RAM_PARKED victims.
+    select_parked_victims_to_unload(parked_victims, total_ram_needed, pinned_needed_bytes, plan);
     if (plan.pinned_freed_bytes < pinned_needed_bytes) {
-        for (const VictimCandidate& v : active_victims) {
-            if (plan.pinned_freed_bytes >= pinned_needed_bytes) {
-                break;
-            }
-            if (v.pinned_freed_bytes == 0ULL) {
-                continue;
-            }
-            if (const auto park_it = std::ranges::find(plan.victims_to_park, v.model_id);
-                park_it != plan.victims_to_park.end()) {
-                plan.victims_to_park.erase(park_it);
-                parking_ram_cost = sat_sub_u64(parking_ram_cost, v.vram_weights_bytes);
-                total_ram_needed = compute_total_ram_needed(parking_ram_cost);
-                plan.vram_freed_bytes += v.mmu_freed_bytes;
-            } else {
-                plan.vram_freed_bytes += v.vram_freed_bytes + v.mmu_freed_bytes;
-            }
-            plan.victims_to_unload.push_back(v.model_id);
-            plan.ram_freed_bytes += v.ram_freed_bytes;
-            plan.pinned_freed_bytes += v.pinned_freed_bytes;
-        }
+        total_ram_needed = unload_active_victims_for_pinned(active_victims, pinned_needed_bytes,
+                                                            ram_budget, parking_ram_cost, plan);
     }
 
     plan.total_ram_needed_bytes = total_ram_needed;
@@ -625,196 +921,48 @@ MemoryGovernorCore::plan_load_or_reconfig(const ModelFootprintSpec& spec,
         return outcome;
     }
 
-    warp_model_config_t eff = req_cfg;
-    if (existing != nullptr) {
-        if (eff.max_batch == 0U) {
-            eff.max_batch = existing->active_config.max_batch;
-        }
-        if (eff.max_context_tokens == 0U) {
-            eff.max_context_tokens = existing->active_config.max_context_tokens;
-        }
-        if (eff.max_chunk_tokens == 0U) {
-            eff.max_chunk_tokens = existing->active_config.max_chunk_tokens;
-        }
-        if (eff.eval_lm_head_micro_batch == 0U) {
-            eff.eval_lm_head_micro_batch = existing->active_config.eval_lm_head_micro_batch;
-        }
-        if (eff.kv_codec == static_cast<uint32_t>(WARP_KV_CODEC_AUTO)) {
-            eff.kv_codec = static_cast<uint32_t>(existing->active_config.kv_codec);
-        }
-        if (eff.speculative == static_cast<uint32_t>(WARP_SPECULATIVE_AUTO)) {
-            eff.speculative = static_cast<uint32_t>(existing->active_config.speculative);
-        }
-        if (eff.priority == static_cast<uint32_t>(WARP_MODEL_PRIORITY_AUTO)) {
-            eff.priority = static_cast<uint32_t>(existing->active_config.priority);
-        }
-        if (eff.target_residency == static_cast<uint32_t>(WARP_TARGET_RESIDENCY_AUTO)) {
-            eff.target_residency =
-                static_cast<uint32_t>(residency_to_target(lifecycle_to_residency(existing->state)));
-        }
-    }
-
+    const warp_model_config_t eff =
+        (existing != nullptr) ? merge_reconfig_defaults(req_cfg, *existing) : req_cfg;
     const std::string_view exclude_id = (existing != nullptr) ? model_id : std::string_view{};
     const BudgetSnapshot budget = current_budget_locked(exclude_id);
 
-    uint64_t swa_pages = 0ULL;
-    uint64_t global_pages = 0ULL;
-    outcome.feasibility = evaluate_feasibility(spec, budget, &eff, &swa_pages, &global_pages);
-    outcome.planned_swa_kv_pages = swa_pages;
-    outcome.planned_global_kv_pages = global_pages;
-
-    const uint32_t default_batch =
-        spec.stateless_readout ? 1U : std::max(1U, spec.default_max_batch);
-    const uint32_t native_ctx =
-        (spec.native_context_tokens > 0U) ? spec.native_context_tokens : kDefaultMaxContextTokens;
-    const uint32_t resolved_batch = (eff.max_batch > 0U) ? eff.max_batch : default_batch;
-    const uint32_t resolved_ctx = (eff.max_context_tokens > 0U)
-                                      ? eff.max_context_tokens
-                                      : std::min(kDefaultMaxContextTokens, native_ctx);
-    const uint32_t resolved_chunk =
-        (eff.max_chunk_tokens > 0U) ? eff.max_chunk_tokens : kDefaultMaxChunkTokens;
-    const uint32_t resolved_eval_mb = (eff.eval_lm_head_micro_batch > 0U)
-                                          ? eff.eval_lm_head_micro_batch
-                                          : kDefaultEvalLmHeadMicroBatch;
-
-    warp_residency_t target_residency = WARP_RESIDENCY_VRAM_ACTIVE;
-    if (eff.target_residency == static_cast<uint32_t>(WARP_TARGET_RESIDENCY_RAM_PARKED)) {
-        target_residency = WARP_RESIDENCY_RAM_PARKED;
-    } else if (eff.target_residency == static_cast<uint32_t>(WARP_TARGET_RESIDENCY_UNLOADED)) {
-        target_residency = WARP_RESIDENCY_UNLOADED;
-    }
+    outcome.feasibility = evaluate_feasibility(spec, budget, &eff, &outcome.planned_swa_kv_pages,
+                                               &outcome.planned_global_kv_pages);
 
     const auto codec_res = validate_kv_codec(spec, eff.kv_codec);
     const auto spec_res = validate_speculative(spec, eff.speculative);
+    outcome.resolved =
+        build_resolved_model_config(spec, eff, outcome.feasibility, codec_res, spec_res);
 
-    outcome.resolved.flags = eff.flags;
-    outcome.resolved.max_batch = resolved_batch;
-    outcome.resolved.max_context_tokens = resolved_ctx;
-    outcome.resolved.max_chunk_tokens = resolved_chunk;
-    outcome.resolved.eval_lm_head_micro_batch = resolved_eval_mb;
-    outcome.resolved.target_residency = target_residency;
-    const warp_kv_codec_t fallback_codec = codec_res.ok() ? *codec_res.value : WARP_KV_CODEC_BF16;
-    outcome.resolved.kv_codec =
-        (outcome.feasibility.recommended_kv_codec != 0U)
-            ? static_cast<warp_kv_codec_t>(outcome.feasibility.recommended_kv_codec)
-            : fallback_codec;
-    outcome.resolved.speculative = spec_res.ok() ? *spec_res.value : WARP_SPECULATIVE_DISABLED;
-    outcome.resolved.priority = resolve_priority(spec, eff.priority);
-    outcome.resolved.profile = static_cast<warp_profile_t>(outcome.feasibility.recommended_profile);
-    outcome.resolved.prefix_cache_enabled =
-        (eff.flags & WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE) == 0U;
-    outcome.resolved.cuda_graphs_enabled = (eff.flags & WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS) == 0U;
-
-    if (target_residency == WARP_RESIDENCY_VRAM_ACTIVE ||
-        target_residency == WARP_RESIDENCY_RAM_PARKED) {
-        const uint32_t eval_ctx = std::min(resolved_ctx, native_ctx);
-        outcome.planned_persistent_scratch_bytes =
-            estimate_persistent_scratch_bytes(spec, resolved_batch, eval_ctx, resolved_chunk,
-                                              resolved_eval_mb, outcome.resolved.kv_codec);
+    const uint32_t native_ctx =
+        value_or_default(spec.native_context_tokens, kDefaultMaxContextTokens);
+    const uint32_t eval_ctx = std::min(outcome.resolved.max_context_tokens, native_ctx);
+    if (outcome.resolved.target_residency == WARP_RESIDENCY_VRAM_ACTIVE ||
+        outcome.resolved.target_residency == WARP_RESIDENCY_RAM_PARKED) {
+        outcome.planned_persistent_scratch_bytes = estimate_persistent_scratch_bytes(
+            spec, outcome.resolved.max_batch, eval_ctx, outcome.resolved.max_chunk_tokens,
+            outcome.resolved.eval_lm_head_micro_batch, outcome.resolved.kv_codec);
         outcome.planned_pinned_staging_bytes = estimate_pinned_staging_bytes(
-            spec, resolved_batch, eval_ctx, resolved_chunk, outcome.resolved.kv_codec);
+            spec, outcome.resolved.max_batch, eval_ctx, outcome.resolved.max_chunk_tokens,
+            outcome.resolved.kv_codec);
     }
 
     // Plan concrete VRAM parking and RAM_PARKED/VRAM_ACTIVE -> UNLOADED evictions against the live
     // ledger.
-    const bool hard_policy_failure =
-        outcome.feasibility.infeasible_reason ==
-            static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC) ||
-        outcome.feasibility.infeasible_reason ==
-            static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE) ||
-        outcome.feasibility.infeasible_reason ==
-            static_cast<uint32_t>(WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE) ||
-        outcome.feasibility.infeasible_reason ==
-            static_cast<uint32_t>(WARP_INFEASIBLE_PERSISTENT_SCRATCH);
-
-    if (!hard_policy_failure) {
-        const uint64_t vram_avail_no_park =
-            sat_sub_u64(budget.vram_budget_for_arenas_bytes,
-                        budget.vram_occupied_by_other_models_bytes) +
-            budget.vram_reserved_runtime_overhead_bytes;
-        const uint64_t vram_needed =
-            sat_sub_u64(outcome.feasibility.vram_total_required_bytes, vram_avail_no_park);
-
-        const uint64_t model_ram_req = outcome.feasibility.pinned_ram_bytes +
-                                       outcome.feasibility.pinned_driver_ram_overhead_bytes +
-                                       outcome.feasibility.host_mlocked_bytes +
-                                       outcome.feasibility.host_ram_bytes;
-        const uint64_t ram_avail_no_unload =
-            (budget.host_ram_available_bytes > 0ULL)
-                ? sat_sub_u64(budget.host_ram_available_bytes, budget.host_ram_used_by_models_bytes)
-                : std::numeric_limits<uint64_t>::max();
-        const uint64_t ram_needed = sat_sub_u64(model_ram_req, ram_avail_no_unload);
-
-        const uint64_t model_pinned_req = outcome.feasibility.pinned_ram_bytes +
-                                          outcome.feasibility.pinned_driver_ram_overhead_bytes;
-        const uint64_t pinned_avail_no_unload =
-            (budget.host_pinned_budget_bytes > 0ULL)
-                ? sat_sub_u64(budget.host_pinned_budget_bytes, budget.host_pinned_used_bytes)
-                : std::numeric_limits<uint64_t>::max();
-        const uint64_t pinned_needed = sat_sub_u64(model_pinned_req, pinned_avail_no_unload);
-
-        if (vram_needed > 0ULL || ram_needed > 0ULL || pinned_needed > 0ULL) {
-            outcome.parking_plan =
-                plan_evictions_locked(vram_needed, model_ram_req, pinned_needed, exclude_id);
-            outcome.feasibility.models_to_park_count =
-                static_cast<uint32_t>(outcome.parking_plan.victims_to_park.size());
-
-            if (!outcome.parking_plan.sufficient) {
-                const uint64_t vram_def =
-                    sat_sub_u64(vram_needed, outcome.parking_plan.vram_freed_bytes);
-                const uint64_t ram_def = sat_sub_u64(outcome.parking_plan.total_ram_needed_bytes,
-                                                     outcome.parking_plan.ram_freed_bytes);
-                const uint64_t pinned_def =
-                    sat_sub_u64(pinned_needed, outcome.parking_plan.pinned_freed_bytes);
-
-                if (outcome.feasibility.feasible != 0U) {
-                    outcome.feasibility.feasible = 0U;
-                    if (vram_def > 0ULL) {
-                        outcome.feasibility.infeasible_reason =
-                            static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET);
-                    } else if (pinned_def > 0ULL) {
-                        outcome.feasibility.infeasible_reason =
-                            static_cast<uint32_t>(WARP_INFEASIBLE_HOST_PINNED_BUDGET);
-                    } else {
-                        outcome.feasibility.infeasible_reason =
-                            static_cast<uint32_t>(WARP_INFEASIBLE_HOST_RAM_BUDGET);
-                    }
-                }
-                outcome.feasibility.vram_deficit_bytes = vram_def;
-                outcome.feasibility.ram_deficit_bytes = std::max(ram_def, pinned_def);
-            } else if (outcome.feasibility.feasible == 0U &&
-                       !outcome.parking_plan.victims_to_unload.empty()) {
-                // Eviction planning confirmed VRAM, host RAM (including parking cost), and host
-                // pinned budget are all satisfied after unloading selected victims.
-                const uint32_t eval_ctx = std::min(resolved_ctx, native_ctx);
-                outcome.feasibility.feasible = 1U;
-                outcome.feasibility.infeasible_reason = static_cast<uint32_t>(WARP_INFEASIBLE_NONE);
-                outcome.feasibility.vram_deficit_bytes = 0ULL;
-                outcome.feasibility.ram_deficit_bytes = 0ULL;
-                outcome.feasibility.recommended_residency = static_cast<uint32_t>(target_residency);
-                outcome.feasibility.recommended_context_tokens = eval_ctx;
-                outcome.feasibility.recommended_max_batch = resolved_batch;
-                outcome.feasibility.max_achievable_context_tokens =
-                    std::max(outcome.feasibility.max_achievable_context_tokens, eval_ctx);
-            }
+    if (!is_hard_policy_failure(outcome.feasibility.infeasible_reason)) {
+        if (const EvictionDeficits deficits =
+                compute_eviction_deficits(budget, outcome.feasibility);
+            deficits.any_needed()) {
+            outcome.parking_plan = plan_evictions_locked(
+                deficits.vram_needed, deficits.model_ram_req, deficits.pinned_needed, exclude_id);
+            apply_eviction_plan_outcome(outcome, deficits, eval_ctx);
         } else {
             outcome.parking_plan.sufficient = true;
             outcome.feasibility.models_to_park_count = 0U;
         }
     }
 
-    outcome.status = (outcome.feasibility.feasible != 0U)
-                         ? WARP_OK
-                         : infeasible_reason_to_status(outcome.feasibility.infeasible_reason);
-    if (!outcome.ok()) {
-        if (!codec_res.ok()) {
-            outcome.error = codec_res.error;
-        } else if (!spec_res.ok()) {
-            outcome.error = spec_res.error;
-        } else {
-            outcome.error = "model configuration failed feasibility check";
-        }
-    }
+    finalize_load_plan_status(outcome, codec_res, spec_res);
     return outcome;
 }
 
@@ -824,19 +972,9 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
     std::optional<uint64_t> live_host_parked_bytes,
     std::optional<uint64_t> live_host_mlocked_bytes) const {
     BudgetSnapshot base{};
-    uint64_t vram_weights = 0ULL;
-    uint64_t vram_kv_budget = 0ULL;
-    uint64_t vram_kv_mapped_ledger = 0ULL;
-    uint64_t vram_gdn = 0ULL;
-    uint64_t vram_graphs_ledger = 0ULL;
-    uint64_t persistent_used = 0ULL;
-    uint64_t pinned_ledger = 0ULL;
-    uint64_t parked_ledger = 0ULL;
-    uint64_t mlocked_ledger = 0ULL;
-    uint64_t host_ram = 0ULL;
+    LedgerTotals ledger{};
 
     struct MappedQuery {
-        ArenaAccountingClass accounting_class = ArenaAccountingClass::VramElasticKv;
         uint64_t page_bytes = kVmmPageBytes;
         std::function<size_t()> mapped_pages_fn;
     };
@@ -851,17 +989,17 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
                 continue;
             }
             if (is_vram_resident_state(rec.state)) {
-                vram_weights += rec.vram_weights_bytes;
-                vram_kv_budget += rec.vram_kv_budget_bytes;
-                vram_kv_mapped_ledger += rec.vram_kv_mapped_bytes;
-                vram_gdn += rec.vram_gdn_bytes;
-                vram_graphs_ledger += rec.vram_graphs_bytes;
+                ledger.vram_weights += rec.vram_weights_bytes;
+                ledger.vram_kv_budget += rec.vram_kv_budget_bytes;
+                ledger.vram_kv_mapped += rec.vram_kv_mapped_bytes;
+                ledger.vram_gdn += rec.vram_gdn_bytes;
+                ledger.vram_graphs += rec.vram_graphs_bytes;
             }
-            persistent_used += rec.persistent_scratch_bytes;
-            pinned_ledger += rec.pinned_ram_bytes;
-            parked_ledger += rec.host_parked_bytes;
-            mlocked_ledger += rec.host_mlocked_bytes;
-            host_ram += rec.host_ram_bytes;
+            ledger.persistent_used += rec.persistent_scratch_bytes;
+            ledger.pinned_ram += rec.pinned_ram_bytes;
+            ledger.host_parked += rec.host_parked_bytes;
+            ledger.host_mlocked += rec.host_mlocked_bytes;
+            ledger.host_ram += rec.host_ram_bytes;
         }
         queries.reserve(arenas_.size());
         for (const auto& [id, desc] : arenas_) {
@@ -869,7 +1007,6 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
             if (desc.accounting_class == ArenaAccountingClass::VramElasticKv &&
                 desc.callbacks.mapped_pages_fn) {
                 queries.push_back(MappedQuery{
-                    .accounting_class = desc.accounting_class,
                     .page_bytes = (desc.page_bytes > 0ULL) ? desc.page_bytes : kVmmPageBytes,
                     .mapped_pages_fn = desc.callbacks.mapped_pages_fn,
                 });
@@ -878,7 +1015,7 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
     }
 
     // Invoke snapshotted arena callbacks strictly outside mu_.
-    uint64_t vram_kv_mapped = vram_kv_mapped_ledger;
+    uint64_t vram_kv_mapped = ledger.vram_kv_mapped;
     if (!queries.empty()) {
         uint64_t live_kv_mapped = 0ULL;
         for (const MappedQuery& q : queries) {
@@ -887,47 +1024,13 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
         vram_kv_mapped = live_kv_mapped;
     }
 
-    const uint64_t pinned_ram = live_pinned_ram_bytes.value_or(pinned_ledger);
-    const uint64_t graphs_reserved = live_graphs_reserved_bytes.value_or(vram_graphs_ledger);
-    const uint64_t host_parked = live_host_parked_bytes.value_or(parked_ledger);
-    const uint64_t host_mlocked = live_host_mlocked_bytes.value_or(mlocked_ledger);
-
-    const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(pinned_ram);
-    const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(pinned_ram);
-
-    const uint64_t arena_committed = vram_weights + vram_kv_budget + vram_gdn + vram_mmu;
-    const uint64_t total_committed = base.vram_reserved_runtime_overhead_bytes + arena_committed;
-    const uint64_t headroom = (base.vram_usable_bytes > 0ULL)
-                                  ? sat_sub_u64(base.vram_usable_bytes, total_committed)
-                                  : sat_sub_u64(base.vram_budget_for_arenas_bytes, arena_committed);
-
-    const uint64_t arena_vmm_budget = sat_sub_u64(base.vram_budget_for_arenas_bytes, vram_mmu);
-    const uint64_t recommended_pages =
-        (base.va_scratch_bytes / kVmmPageBytes) +
-        (align_down_u64(arena_vmm_budget, kVmmPageBytes) / kVmmPageBytes);
-
-    return VramAccountingSnapshot{
-        .vram_usable_bytes = base.vram_usable_bytes,
-        .vram_reserved_runtime_overhead_bytes = base.vram_reserved_runtime_overhead_bytes,
-        .vram_allocated_runtime_overhead_bytes = base.vram_allocated_runtime_overhead_bytes,
-        .vram_budget_for_arenas_bytes = base.vram_budget_for_arenas_bytes,
-        .vram_weights_bytes = vram_weights,
-        .vram_kv_budget_bytes = vram_kv_budget,
-        .vram_kv_mapped_bytes = vram_kv_mapped,
-        .vram_gdn_bytes = vram_gdn,
-        .vram_graphs_reserved_bytes = graphs_reserved,
-        .vram_mmu_overhead_bytes = vram_mmu,
-        .vram_total_committed_bytes = total_committed,
-        .vram_free_headroom_bytes = headroom,
-        .persistent_scratch_used_bytes = persistent_used,
-        .persistent_scratch_capacity_bytes = base.persistent_scratch_capacity_bytes,
-        .pinned_ram_bytes = pinned_ram,
-        .pinned_driver_ram_overhead_bytes = driver_ram,
-        .host_parked_bytes = host_parked,
-        .host_mlocked_bytes = host_mlocked,
-        .host_ram_bytes = host_ram,
-        .recommended_reservoir_max_pages = recommended_pages,
-    };
+    return build_vram_accounting_snapshot(base, ledger, vram_kv_mapped,
+                                          LiveAccountingOverrides{
+                                              .pinned_ram = live_pinned_ram_bytes,
+                                              .graphs_reserved = live_graphs_reserved_bytes,
+                                              .host_parked = live_host_parked_bytes,
+                                              .host_mlocked = live_host_mlocked_bytes,
+                                          });
 }
 
 } // namespace warp::core

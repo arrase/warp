@@ -35,27 +35,31 @@ enum class ModelLifecycleState : uint8_t {
 };
 
 [[nodiscard]] constexpr bool is_draining_state(ModelLifecycleState state) noexcept {
-    return state == ModelLifecycleState::DrainingForReconfig ||
-           state == ModelLifecycleState::DrainingForPark ||
-           state == ModelLifecycleState::DrainingForUnload;
+    using enum ModelLifecycleState;
+    return state == DrainingForReconfig || state == DrainingForPark || state == DrainingForUnload;
 }
 
 [[nodiscard]] constexpr warp_residency_t
 lifecycle_to_residency(ModelLifecycleState state) noexcept {
+    using enum ModelLifecycleState;
     switch (state) {
-    case ModelLifecycleState::Unloaded:
+    case Unloaded:
         return WARP_RESIDENCY_UNLOADED;
-    case ModelLifecycleState::RamParked:
-    case ModelLifecycleState::Reactivating:
+    case RamParked:
+    case Reactivating:
         return WARP_RESIDENCY_RAM_PARKED;
-    case ModelLifecycleState::VramActive:
-    case ModelLifecycleState::DrainingForReconfig:
-    case ModelLifecycleState::DrainingForPark:
-    case ModelLifecycleState::DrainingForUnload:
+    case VramActive:
+    case DrainingForReconfig:
+    case DrainingForPark:
+    case DrainingForUnload:
         return WARP_RESIDENCY_VRAM_ACTIVE;
     }
     return WARP_RESIDENCY_UNLOADED;
 }
+
+[[nodiscard]] bool compute_codec_block_tokens(uint32_t kv_heads, uint32_t head_dim, bool k_eq_v,
+                                              warp_kv_codec_t codec, uint32_t& out_block_tokens,
+                                              uint32_t& out_ids_per_logical) noexcept;
 
 enum class ArenaAccountingClass : uint8_t {
     VramFixed = 0U,
@@ -85,15 +89,7 @@ struct GovernorArenaDescriptor {
     GovernorArenaCallbacks callbacks{};
 };
 
-struct ModelFootprintSpec {
-    uint32_t arch_id = 0U;
-    warp_pipeline_t pipeline_kind = WARP_PIPELINE_A;
-    uint32_t kv_codec_mask = WARP_KV_CODEC_MASK_BF16;
-    uint32_t supported_speculative_mask = WARP_SPEC_MASK_NONE;
-    warp_model_priority_t default_priority = WARP_MODEL_PRIORITY_P1;
-    uint32_t native_context_tokens = 32768U;
-    uint32_t vocab_size = 0U;
-    uint32_t hidden_size = 0U;
+struct KvAttentionSpec {
     uint32_t swa_layers = 0U;
     uint32_t global_layers = 0U;
     uint32_t swa_kv_heads = 0U;
@@ -104,11 +100,27 @@ struct ModelFootprintSpec {
     uint32_t global_head_dim = 0U;
     bool global_k_eq_v = false;
     uint32_t global_rotary_pairs = 0U; // 0 = global_head_dim / 2
-    uint32_t gdn_layers = 0U;
-    uint32_t gdn_v_heads = 0U;
-    uint32_t gdn_k_heads = 0U;
-    uint32_t gdn_head_dim = 0U;
-    uint32_t gdn_conv_kernel = 0U;
+};
+
+struct GdnSpec {
+    uint32_t layers = 0U;
+    uint32_t v_heads = 0U;
+    uint32_t k_heads = 0U;
+    uint32_t head_dim = 0U;
+    uint32_t conv_kernel = 0U;
+};
+
+struct ModelFootprintSpec {
+    uint32_t arch_id = 0U;
+    warp_pipeline_t pipeline_kind = WARP_PIPELINE_A;
+    uint32_t kv_codec_mask = WARP_KV_CODEC_MASK_BF16;
+    uint32_t supported_speculative_mask = WARP_SPEC_MASK_NONE;
+    warp_model_priority_t default_priority = WARP_MODEL_PRIORITY_P1;
+    uint32_t native_context_tokens = 32768U;
+    uint32_t vocab_size = 0U;
+    uint32_t hidden_size = 0U;
+    KvAttentionSpec kv{};
+    GdnSpec gdn{};
     bool stateless_readout = false;
     bool uses_quantized_scales = false;
     uint32_t default_max_batch = 4U;
@@ -130,11 +142,19 @@ struct ModelFootprintSpec {
     [[nodiscard]] uint64_t effective_vram_weights_bytes(uint32_t model_flags) const noexcept;
     [[nodiscard]] uint64_t effective_pinned_embed_bytes(uint32_t model_flags) const noexcept;
     [[nodiscard]] bool has_kv_cache() const noexcept {
-        return !stateless_readout && (swa_layers > 0U || global_layers > 0U);
+        return !stateless_readout && (kv.swa_layers > 0U || kv.global_layers > 0U);
     }
     [[nodiscard]] bool has_gdn_state() const noexcept {
-        return !stateless_readout && gdn_layers > 0U;
+        return !stateless_readout && gdn.layers > 0U;
     }
+};
+
+struct HostBudget {
+    uint64_t pinned_budget_bytes = 0ULL;
+    uint64_t pinned_used_bytes = 0ULL;
+    uint64_t ram_available_bytes = 0ULL;
+    uint64_t ram_used_by_models_bytes = 0ULL;
+    uint64_t rlimit_memlock_remaining_bytes = 0ULL;
 };
 
 struct BudgetSnapshot {
@@ -153,11 +173,7 @@ struct BudgetSnapshot {
     uint64_t vram_budget_for_arenas_bytes = 0ULL;
     uint64_t vram_occupied_by_other_models_bytes = 0ULL;
     uint64_t vram_reclaimable_by_parking_bytes = 0ULL;
-    uint64_t host_pinned_budget_bytes = 0ULL;
-    uint64_t host_pinned_used_bytes = 0ULL;
-    uint64_t host_ram_available_bytes = 0ULL;
-    uint64_t host_ram_used_by_models_bytes = 0ULL;
-    uint64_t rlimit_memlock_remaining_bytes = 0ULL;
+    HostBudget host{};
     uint64_t persistent_scratch_capacity_bytes = kDefaultPersistentScratchBytes;
     uint64_t persistent_scratch_used_bytes = 0ULL;
 
@@ -295,23 +311,23 @@ class ModelAdmissionSlot {
     }
 
     void reset(ModelLifecycleState state, uint32_t avail_slots) noexcept {
-        reserved_kv_blocks_.store(0ULL, std::memory_order_release);
-        packed_.store(pack(state, 0U, avail_slots), std::memory_order_release);
+        reserved_kv_blocks_.store(0ULL);
+        packed_.store(pack(state, 0U, avail_slots));
     }
 
     void reset(ModelLifecycleState state, uint32_t avail_slots, uint32_t swa_kv_cap,
                uint32_t global_kv_cap) noexcept {
-        kv_capacity_blocks_.store(pack_u32_pair(swa_kv_cap, global_kv_cap),
-                                  std::memory_order_release);
-        reserved_kv_blocks_.store(0ULL, std::memory_order_release);
-        packed_.store(pack(state, 0U, avail_slots), std::memory_order_release);
+        kv_capacity_blocks_.store(pack_u32_pair(swa_kv_cap, global_kv_cap));
+        reserved_kv_blocks_.store(0ULL);
+        packed_.store(pack(state, 0U, avail_slots));
     }
 
     [[nodiscard]] TryAdmitResult try_admit() noexcept {
-        uint64_t cur = packed_.load(std::memory_order_acquire);
+        using enum ModelLifecycleState;
+        uint64_t cur = packed_.load();
         for (;;) {
             const ModelLifecycleState st = unpack_state(cur);
-            if (st == ModelLifecycleState::RamParked || st == ModelLifecycleState::Reactivating) {
+            if (st == RamParked || st == Reactivating) {
                 return TryAdmitResult{
                     .status = WARP_ERR_BUSY,
                     .observed_state = st,
@@ -327,7 +343,7 @@ class ModelAdmissionSlot {
                     .slot_acquired = false,
                 };
             }
-            if (st != ModelLifecycleState::VramActive) {
+            if (st != VramActive) {
                 return TryAdmitResult{
                     .status = WARP_ERR_NOT_FOUND,
                     .observed_state = st,
@@ -346,8 +362,7 @@ class ModelAdmissionSlot {
                 };
             }
             const uint64_t next = pack(st, inflight + 1U, avail - 1U);
-            if (packed_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
-                                              std::memory_order_acquire)) {
+            if (packed_.compare_exchange_weak(cur, next)) {
                 return TryAdmitResult{
                     .status = WARP_OK,
                     .observed_state = st,
@@ -359,7 +374,7 @@ class ModelAdmissionSlot {
     }
 
     void release_admitted() noexcept {
-        uint64_t cur = packed_.load(std::memory_order_acquire);
+        uint64_t cur = packed_.load();
         for (;;) {
             const uint32_t inflight = unpack_in_flight(cur);
             if (inflight == 0U) {
@@ -370,8 +385,7 @@ class ModelAdmissionSlot {
             const uint32_t next_avail =
                 (avail < std::numeric_limits<uint32_t>::max()) ? (avail + 1U) : avail;
             const uint64_t next = pack(st, inflight - 1U, next_avail);
-            if (packed_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
-                                              std::memory_order_acquire)) {
+            if (packed_.compare_exchange_weak(cur, next)) {
                 return;
             }
         }
@@ -382,7 +396,8 @@ class ModelAdmissionSlot {
     [[nodiscard]] bool try_begin_drain(ModelLifecycleState draining_state,
                                        ModelLifecycleState& out_prev,
                                        uint32_t* out_in_flight = nullptr) noexcept {
-        uint64_t cur = packed_.load(std::memory_order_acquire);
+        using enum ModelLifecycleState;
+        uint64_t cur = packed_.load();
         if (!is_draining_state(draining_state)) {
             out_prev = unpack_state(cur);
             if (out_in_flight != nullptr) {
@@ -393,10 +408,8 @@ class ModelAdmissionSlot {
         for (;;) {
             const ModelLifecycleState prev = unpack_state(cur);
             const uint32_t inflight = unpack_in_flight(cur);
-            if (is_draining_state(prev) || prev == ModelLifecycleState::Reactivating ||
-                prev == ModelLifecycleState::Unloaded ||
-                (draining_state == ModelLifecycleState::DrainingForPark &&
-                 prev == ModelLifecycleState::RamParked)) {
+            if (is_draining_state(prev) || prev == Reactivating || prev == Unloaded ||
+                (draining_state == DrainingForPark && prev == RamParked)) {
                 out_prev = prev;
                 if (out_in_flight != nullptr) {
                     *out_in_flight = inflight;
@@ -404,8 +417,7 @@ class ModelAdmissionSlot {
                 return false;
             }
             const uint64_t next = pack(draining_state, inflight, unpack_avail_slots(cur));
-            if (packed_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
-                                              std::memory_order_acquire)) {
+            if (packed_.compare_exchange_weak(cur, next)) {
                 out_prev = prev;
                 if (out_in_flight != nullptr) {
                     *out_in_flight = inflight;
@@ -419,7 +431,7 @@ class ModelAdmissionSlot {
     [[nodiscard]] bool try_transition_state(ModelLifecycleState expected,
                                             ModelLifecycleState desired,
                                             uint32_t* out_in_flight = nullptr) noexcept {
-        uint64_t cur = packed_.load(std::memory_order_acquire);
+        uint64_t cur = packed_.load();
         for (;;) {
             const uint32_t inflight = unpack_in_flight(cur);
             if (unpack_state(cur) != expected) {
@@ -429,8 +441,7 @@ class ModelAdmissionSlot {
                 return false;
             }
             const uint64_t next = pack(desired, inflight, unpack_avail_slots(cur));
-            if (packed_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
-                                              std::memory_order_acquire)) {
+            if (packed_.compare_exchange_weak(cur, next)) {
                 if (out_in_flight != nullptr) {
                     *out_in_flight = inflight;
                 }
@@ -454,17 +465,16 @@ class ModelAdmissionSlot {
     }
 
     [[nodiscard]] std::pair<uint32_t, uint32_t> kv_capacity_blocks() const noexcept {
-        return unpack_u32_pair(kv_capacity_blocks_.load(std::memory_order_acquire));
+        return unpack_u32_pair(kv_capacity_blocks_.load());
     }
 
     [[nodiscard]] std::pair<uint32_t, uint32_t> reserved_kv_blocks() const noexcept {
-        return unpack_u32_pair(reserved_kv_blocks_.load(std::memory_order_acquire));
+        return unpack_u32_pair(reserved_kv_blocks_.load());
     }
 
     [[nodiscard]] bool try_reserve_kv_blocks(uint32_t swa_blocks, uint32_t global_blocks) noexcept {
-        const auto [swa_cap, global_cap] =
-            unpack_u32_pair(kv_capacity_blocks_.load(std::memory_order_acquire));
-        uint64_t cur = reserved_kv_blocks_.load(std::memory_order_acquire);
+        const auto [swa_cap, global_cap] = unpack_u32_pair(kv_capacity_blocks_.load());
+        uint64_t cur = reserved_kv_blocks_.load();
         for (;;) {
             const auto [swa_res, global_res] = unpack_u32_pair(cur);
             if (swa_blocks > std::numeric_limits<uint32_t>::max() - swa_res ||
@@ -480,8 +490,7 @@ class ModelAdmissionSlot {
                 return true;
             }
             const uint64_t next = pack_u32_pair(next_swa, next_global);
-            if (reserved_kv_blocks_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
-                                                          std::memory_order_acquire)) {
+            if (reserved_kv_blocks_.compare_exchange_weak(cur, next)) {
                 return true;
             }
         }
@@ -491,23 +500,20 @@ class ModelAdmissionSlot {
         if (swa_blocks == 0U && global_blocks == 0U) {
             return;
         }
-        uint64_t cur = reserved_kv_blocks_.load(std::memory_order_acquire);
+        uint64_t cur = reserved_kv_blocks_.load();
         for (;;) {
             const auto [swa_res, global_res] = unpack_u32_pair(cur);
             const uint32_t next_swa = (swa_res > swa_blocks) ? (swa_res - swa_blocks) : 0U;
             const uint32_t next_global =
                 (global_res > global_blocks) ? (global_res - global_blocks) : 0U;
             const uint64_t next = pack_u32_pair(next_swa, next_global);
-            if (reserved_kv_blocks_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
-                                                          std::memory_order_acquire)) {
+            if (reserved_kv_blocks_.compare_exchange_weak(cur, next)) {
                 return;
             }
         }
     }
 
-    [[nodiscard]] uint64_t load_raw() const noexcept {
-        return packed_.load(std::memory_order_acquire);
-    }
+    [[nodiscard]] uint64_t load_raw() const noexcept { return packed_.load(); }
     [[nodiscard]] ModelLifecycleState state() const noexcept { return unpack_state(load_raw()); }
     [[nodiscard]] uint32_t in_flight() const noexcept { return unpack_in_flight(load_raw()); }
     [[nodiscard]] uint32_t avail_slots() const noexcept { return unpack_avail_slots(load_raw()); }
@@ -526,20 +532,18 @@ class ModelAdmissionSlot {
                                               uint32_t new_avail_slots, bool update_kv_cap,
                                               uint32_t new_swa_kv_cap,
                                               uint32_t new_global_kv_cap) noexcept {
-        uint64_t cur = packed_.load(std::memory_order_acquire);
+        uint64_t cur = packed_.load();
         for (;;) {
             if (unpack_in_flight(cur) != 0U ||
                 unpack_state(cur) == ModelLifecycleState::VramActive) {
                 return false;
             }
             if (update_kv_cap) {
-                kv_capacity_blocks_.store(pack_u32_pair(new_swa_kv_cap, new_global_kv_cap),
-                                          std::memory_order_release);
+                kv_capacity_blocks_.store(pack_u32_pair(new_swa_kv_cap, new_global_kv_cap));
             }
-            reserved_kv_blocks_.store(0ULL, std::memory_order_release);
+            reserved_kv_blocks_.store(0ULL);
             const uint64_t next = pack(new_state, 0U, new_avail_slots);
-            if (packed_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
-                                              std::memory_order_acquire)) {
+            if (packed_.compare_exchange_weak(cur, next)) {
                 return true;
             }
         }
