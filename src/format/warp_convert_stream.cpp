@@ -705,18 +705,414 @@ Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoin
     return Result<bool>::success(true);
 }
 
-uint64_t compute_planned_warp_file_size(uint64_t meta_size, uint64_t tok_size, uint64_t index_size,
-                                        uint64_t readout_size, uint64_t emb_size,
-                                        uint64_t dense_size) noexcept {
+struct ExpertWriteSlot {
+    std::vector<std::byte> blob;
+    bool eof = false;
+    std::binary_semaphore empty{1};
+    std::binary_semaphore full{0};
+};
+
+struct ExpertsStreamState {
+    WarpWriter* writer = nullptr;
+    std::array<ExpertWriteSlot, 2> slots;
+    uint64_t experts_written = 0;
+    std::atomic<bool> failed{false};
+    std::atomic<const char*> fatal_err{nullptr};
+    std::string writer_err;
+};
+
+void release_expert_slot(ExpertWriteSlot*& held) noexcept {
+    if (held != nullptr) {
+        held->empty.release();
+        held = nullptr;
+    }
+}
+
+void run_experts_writer(ExpertsStreamState& state) noexcept {
+    ExpertWriteSlot* held = nullptr;
+    try {
+        size_t c_idx = 0;
+        for (;;) {
+            ExpertWriteSlot& slot = state.slots[c_idx & 1U];
+            slot.full.acquire();
+            held = &slot;
+            if (slot.eof) {
+                release_expert_slot(held);
+                return;
+            }
+            if (auto res = write_bytes_chunked(*state.writer, slot.blob); !res.ok()) {
+                state.writer_err = std::move(res.error);
+                state.failed.store(true);
+                release_expert_slot(held);
+                return;
+            }
+            state.experts_written += slot.blob.size();
+            release_expert_slot(held);
+            ++c_idx;
+        }
+    } catch (const std::bad_alloc&) {
+        state.fatal_err.store("worker out of memory");
+        state.failed.store(true);
+        release_expert_slot(held);
+    } catch (const std::exception&) {
+        state.fatal_err.store("worker threw unexpected exception");
+        state.failed.store(true);
+        release_expert_slot(held);
+    }
+}
+
+struct Int4ExpertScratch {
+    std::vector<uint8_t> gu_codes;
+    std::vector<uint16_t> gu_scales;
+    std::vector<uint8_t> dn_codes;
+    std::vector<uint16_t> dn_scales;
+};
+
+struct Int4ExpertInput {
+    std::span<const std::byte> gu_slice;
+    DType gu_dtype = DType::BF16;
+    std::span<const std::byte> dn_slice;
+    DType dn_dtype = DType::BF16;
+    size_t num_threads = 0U;
+};
+
+struct ExpertLayerSlices {
+    std::span<const std::byte> gu_bytes;
+    std::span<const std::byte> dn_bytes;
+    uint64_t gate_slice_bytes = 0ULL;
+    uint64_t gu_expert_bytes = 0ULL;
+    uint64_t dn_expert_bytes = 0ULL;
+};
+
+struct ExpertProduceContext {
+    const SafetensorsCheckpoint& ckpt;
+    const ConvertOptions& options;
+    const ConvertQuantBackend* quant_backend = nullptr;
+    const MoePlan& moe_plan;
+    ExpertsStreamState& state;
+    Int4ExpertScratch int4_scratch;
+    size_t next_slot = 0U;
+};
+
+struct LayerProduceStatus {
+    std::string error;
+    bool stop_without_eof = false;
+};
+
+// Signals consumer thread termination on the next double-buffered slot; skips signalling when
+// the writer thread has already stopped due to a fatal I/O failure.
+void signal_expert_stream_eof(ExpertsStreamState& state, size_t slot_idx) {
+    ExpertWriteSlot& eof_slot = state.slots[slot_idx & 1U];
+    eof_slot.empty.acquire();
+    if (!state.failed.load()) {
+        eof_slot.eof = true;
+        eof_slot.full.release();
+    } else {
+        eof_slot.empty.release();
+    }
+}
+
+Result<bool> quantize_int4_expert_blob(const MoeExpertBlobLayout& layout,
+                                       const Int4ExpertInput& input, Int4ExpertScratch& scratch,
+                                       std::span<std::byte> blob_out) {
+    const uint64_t h = layout.hidden_size;
+    const uint64_t inter = layout.intermediate_size;
+    const uint64_t gate_up_rows = inter * 2ULL;
+    const MoeExpertPlanes& planes = layout.planes;
+
+    scratch.gu_codes.resize(static_cast<size_t>(planes.gate_up_codes_bytes));
+    scratch.gu_scales.resize(static_cast<size_t>(planes.gate_up_scales_bytes / sizeof(uint16_t)));
+    scratch.dn_codes.resize(static_cast<size_t>(planes.down_codes_bytes));
+    scratch.dn_scales.resize(static_cast<size_t>(planes.down_scales_bytes / sizeof(uint16_t)));
+
+    if (auto q = quantize_qat_int4_sym_g32(input.gu_slice, input.gu_dtype, gate_up_rows, h,
+                                           scratch.gu_codes, scratch.gu_scales, input.num_threads);
+        !q.ok()) {
+        return q;
+    }
+    if (auto q = quantize_qat_int4_sym_g32(input.dn_slice, input.dn_dtype, h, inter,
+                                           scratch.dn_codes, scratch.dn_scales, input.num_threads);
+        !q.ok()) {
+        return q;
+    }
+
+    std::memcpy(blob_out
+                    .subspan(static_cast<size_t>(planes.gate_codes_offset),
+                             static_cast<size_t>(planes.gate_up_codes_bytes))
+                    .data(),
+                scratch.gu_codes.data(), static_cast<size_t>(planes.gate_up_codes_bytes));
+    std::memcpy(blob_out
+                    .subspan(static_cast<size_t>(planes.gate_scales_offset),
+                             static_cast<size_t>(planes.gate_up_scales_bytes))
+                    .data(),
+                scratch.gu_scales.data(), static_cast<size_t>(planes.gate_up_scales_bytes));
+    std::memcpy(blob_out
+                    .subspan(static_cast<size_t>(planes.down_codes_offset),
+                             static_cast<size_t>(planes.down_codes_bytes))
+                    .data(),
+                scratch.dn_codes.data(), static_cast<size_t>(planes.down_codes_bytes));
+    std::memcpy(blob_out
+                    .subspan(static_cast<size_t>(planes.down_scales_offset),
+                             static_cast<size_t>(planes.down_scales_bytes))
+                    .data(),
+                scratch.dn_scales.data(), static_cast<size_t>(planes.down_scales_bytes));
+    if (layout.tail_pad_bytes > 0ULL) {
+        std::ranges::fill(blob_out.subspan(static_cast<size_t>(layout.payload_bytes),
+                                           static_cast<size_t>(layout.tail_pad_bytes)),
+                          std::byte{0});
+    }
+    return Result<bool>::success(true);
+}
+
+// Loads and validates the 3D source tensors for one MoE layer before per-expert slicing.
+// Evicts already-mapped source pages immediately if validation fails.
+Result<ExpertLayerSlices> load_expert_layer_slices(const SafetensorsCheckpoint& ckpt,
+                                                   const MoeExpertBlobLayout& layout,
+                                                   const MoeLayerPlan& layer, uint32_t layer_idx) {
+    auto gu_res = ckpt.tensor_bytes(layer.gate_up_src_name);
+    if (!gu_res.ok()) {
+        return Result<ExpertLayerSlices>::failure(std::move(gu_res.error));
+    }
+    auto dn_res = ckpt.tensor_bytes(layer.down_src_name);
+    if (!dn_res.ok()) {
+        ckpt.advise_dontneed(layer.gate_up_src_name);
+        return Result<ExpertLayerSlices>::failure(std::move(dn_res.error));
+    }
+
+    const uint64_t gate_slice_bytes = static_cast<uint64_t>(layout.intermediate_size) *
+                                      static_cast<uint64_t>(layout.hidden_size) *
+                                      static_cast<uint64_t>(dtype_size(layer.gate_up_dtype));
+    const uint64_t gu_expert_bytes = gate_slice_bytes * 2ULL;
+    const uint64_t dn_expert_bytes = static_cast<uint64_t>(layout.hidden_size) *
+                                     static_cast<uint64_t>(layout.intermediate_size) *
+                                     static_cast<uint64_t>(dtype_size(layer.down_dtype));
+
+    if (gu_res.value->size() !=
+            static_cast<size_t>(static_cast<uint64_t>(layout.num_experts) * gu_expert_bytes) ||
+        dn_res.value->size() !=
+            static_cast<size_t>(static_cast<uint64_t>(layout.num_experts) * dn_expert_bytes)) {
+        ckpt.advise_dontneed(layer.gate_up_src_name);
+        ckpt.advise_dontneed(layer.down_src_name);
+        return Result<ExpertLayerSlices>::failure(
+            std::format("3D expert tensor byte size mismatch on layer {}", layer_idx));
+    }
+
+    return Result<ExpertLayerSlices>::success(ExpertLayerSlices{
+        .gu_bytes = *gu_res.value,
+        .dn_bytes = *dn_res.value,
+        .gate_slice_bytes = gate_slice_bytes,
+        .gu_expert_bytes = gu_expert_bytes,
+        .dn_expert_bytes = dn_expert_bytes,
+    });
+}
+
+// Quantizes a single MoE expert into a double-buffer slot and drops source sub-ranges from the
+// kernel page cache immediately to bound RSS during streaming conversion.
+Result<bool> quantize_expert_slot_blob(ExpertProduceContext& ctx, const MoeLayerPlan& layer,
+                                       uint32_t layer_idx, uint32_t expert_idx,
+                                       const ExpertLayerSlices& slices,
+                                       std::vector<std::byte>& blob_out) {
+    const MoeExpertBlobLayout& layout = ctx.moe_plan.layout;
+    const uint64_t gu_off = static_cast<uint64_t>(expert_idx) * slices.gu_expert_bytes;
+    const uint64_t dn_off = static_cast<uint64_t>(expert_idx) * slices.dn_expert_bytes;
+    const auto gu_slice = slices.gu_bytes.subspan(static_cast<size_t>(gu_off),
+                                                  static_cast<size_t>(slices.gu_expert_bytes));
+    const auto dn_slice = slices.dn_bytes.subspan(static_cast<size_t>(dn_off),
+                                                  static_cast<size_t>(slices.dn_expert_bytes));
+
+    Result<bool> q_res = Result<bool>::success(true);
+    try {
+        blob_out.resize(static_cast<size_t>(layout.blob_stride_bytes));
+        if (layout.codec == WarpCodec::NVFP4_PLANES) {
+            const auto scale_base = static_cast<size_t>(
+                ((static_cast<uint64_t>(layer_idx) * layout.num_experts) + expert_idx) *
+                kWarpMoeNvfp4GlobalScalesPerExpert);
+            const std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert> exp_scales{
+                ctx.moe_plan.global_scales[scale_base + 0U],
+                ctx.moe_plan.global_scales[scale_base + 1U],
+                ctx.moe_plan.global_scales[scale_base + 2U],
+            };
+            const MoeExpertSourceView src{
+                .layer_index = layer.layer_index,
+                .expert_index = expert_idx,
+                .gate_bytes = gu_slice.subspan(0U, static_cast<size_t>(slices.gate_slice_bytes)),
+                .up_bytes = gu_slice.subspan(static_cast<size_t>(slices.gate_slice_bytes),
+                                             static_cast<size_t>(slices.gate_slice_bytes)),
+                .down_bytes = dn_slice,
+                .gate_up_dtype = layer.gate_up_dtype,
+                .down_dtype = layer.down_dtype,
+            };
+            q_res = quantize_moe_nvfp4_expert_blob(*ctx.quant_backend, layout, src, exp_scales,
+                                                   blob_out, ctx.options.nvfp4_method);
+        } else {
+            const Int4ExpertInput input{
+                .gu_slice = gu_slice,
+                .gu_dtype = layer.gate_up_dtype,
+                .dn_slice = dn_slice,
+                .dn_dtype = layer.down_dtype,
+                .num_threads = ctx.options.num_threads,
+            };
+            q_res = quantize_int4_expert_blob(layout, input, ctx.int4_scratch, blob_out);
+        }
+    } catch (const std::bad_alloc&) {
+        q_res = Result<bool>::failure("expert quantization out of memory");
+    }
+
+    ctx.ckpt.advise_dontneed_subrange(layer.gate_up_src_name, gu_off, slices.gu_expert_bytes);
+    ctx.ckpt.advise_dontneed_subrange(layer.down_src_name, dn_off, slices.dn_expert_bytes);
+    return q_res;
+}
+
+// Streams all experts of a single MoE layer through the double-buffered writer queue.
+// Preserves the semaphore EOF contract: failures while holding a slot terminate the consumer via
+// that slot directly; pre-slot failures defer EOF signalling to produce_expert_slots.
+LayerProduceStatus produce_layer_experts(ExpertProduceContext& ctx, const MoeLayerPlan& layer,
+                                         uint32_t layer_idx, LayerScopeGuard& layer_guard) {
+    const MoeExpertBlobLayout& layout = ctx.moe_plan.layout;
+    if (layout.codec == WarpCodec::NVFP4_PLANES) {
+        if (auto tr = layer_guard.transition(layer.layer_index); !tr.ok()) {
+            return {.error = std::move(tr.error), .stop_without_eof = false};
+        }
+    }
+
+    auto slices_res = load_expert_layer_slices(ctx.ckpt, layout, layer, layer_idx);
+    if (!slices_res.ok()) {
+        return {.error = std::move(slices_res.error), .stop_without_eof = false};
+    }
+
+    for (uint32_t e = 0U; e < layout.num_experts; ++e) {
+        ExpertWriteSlot& slot = ctx.state.slots[ctx.next_slot & 1U];
+        slot.empty.acquire();
+        if (ctx.state.failed.load()) {
+            slot.empty.release();
+            ctx.ckpt.advise_dontneed(layer.gate_up_src_name);
+            ctx.ckpt.advise_dontneed(layer.down_src_name);
+            return {.error = {}, .stop_without_eof = true};
+        }
+
+        if (auto q_res =
+                quantize_expert_slot_blob(ctx, layer, layer_idx, e, *slices_res.value, slot.blob);
+            !q_res.ok()) {
+            slot.eof = true;
+            slot.full.release();
+            ctx.ckpt.advise_dontneed(layer.gate_up_src_name);
+            ctx.ckpt.advise_dontneed(layer.down_src_name);
+            return {
+                .error = std::format("failed to quantize expert [layer={}, expert={}]: {}",
+                                     layer_idx, e, q_res.error),
+                .stop_without_eof = true,
+            };
+        }
+
+        slot.eof = false;
+        slot.full.release();
+        ++ctx.next_slot;
+    }
+
+    ctx.ckpt.advise_dontneed(layer.gate_up_src_name);
+    ctx.ckpt.advise_dontneed(layer.down_src_name);
+    return {};
+}
+
+// Drives layer-by-layer expert quantization onto the double-buffered writer thread and ensures
+// the consumer always observes an EOF marker before joining.
+std::string produce_expert_slots(const SafetensorsCheckpoint& ckpt, const ConvertOptions& options,
+                                 const ConvertQuantBackend* quant_backend, const MoePlan& moe_plan,
+                                 ExpertsStreamState& state) {
+    const bool is_nvfp4 = (moe_plan.layout.codec == WarpCodec::NVFP4_PLANES);
+    LayerScopeGuard layer_guard{is_nvfp4 ? quant_backend : nullptr};
+    ExpertProduceContext ctx{
+        .ckpt = ckpt,
+        .options = options,
+        .quant_backend = quant_backend,
+        .moe_plan = moe_plan,
+        .state = state,
+        .int4_scratch = {},
+        .next_slot = 0U,
+    };
+
+    if (is_nvfp4 && (quant_backend == nullptr || quant_backend->quantize_tensor == nullptr)) {
+        signal_expert_stream_eof(state, ctx.next_slot);
+        return "missing ConvertQuantBackend for NVFP4_PLANES experts";
+    }
+
+    for (uint32_t layer_idx = 0U; layer_idx < moe_plan.layers.size(); ++layer_idx) {
+        LayerProduceStatus status =
+            produce_layer_experts(ctx, moe_plan.layers[layer_idx], layer_idx, layer_guard);
+        if (status.stop_without_eof) {
+            return std::move(status.error);
+        }
+        if (!status.error.empty()) {
+            signal_expert_stream_eof(state, ctx.next_slot);
+            return std::move(status.error);
+        }
+    }
+
+    layer_guard.close();
+    signal_expert_stream_eof(state, ctx.next_slot);
+    return {};
+}
+
+Result<bool> stream_experts_section(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
+                                    const ConvertOptions& options, const MoePlan& moe_plan,
+                                    const ConvertQuantBackend* quant_backend) {
+    if (auto b = writer.begin_section(kSectionExperts, kWarpAlign2M); !b.ok()) {
+        return b;
+    }
+
+    ExpertsStreamState state;
+    state.writer = &writer;
+    std::string producer_err;
+    {
+        std::jthread writer_thread(run_experts_writer, std::ref(state));
+        producer_err = produce_expert_slots(ckpt, options, quant_backend, moe_plan, state);
+    }
+
+    if (const char* fatal = state.fatal_err.load(); fatal != nullptr) {
+        return Result<bool>::failure(fatal);
+    }
+    if (!state.writer_err.empty()) {
+        return Result<bool>::failure(std::move(state.writer_err));
+    }
+    if (!producer_err.empty()) {
+        return Result<bool>::failure(std::move(producer_err));
+    }
+    if (state.experts_written != moe_plan.layout.total_experts_bytes) {
+        return Result<bool>::failure("internal error: experts written byte count mismatch");
+    }
+    if (auto end_res = writer.end_section(); !end_res.ok()) {
+        return Result<bool>::failure(std::move(end_res.error));
+    }
+    return Result<bool>::success(true);
+}
+
+struct PlannedSectionSizes {
+    uint64_t meta = 0;
+    uint64_t tokenizer = 0;
+    uint64_t tensor_index = 0;
+    uint64_t readout = 0;
+    uint64_t experts_layout = 0;
+    uint64_t experts_scales = 0;
+    uint64_t experts_prof = 0;
+    uint64_t embeddings = 0;
+    uint64_t dense = 0;
+    uint64_t experts = 0;
+};
+
+uint64_t compute_planned_warp_file_size(const PlannedSectionSizes& sizes) noexcept {
     uint64_t cur = kWarpHeaderSize;
     uint64_t stored = 0;
     const auto sections = std::to_array<std::pair<uint64_t, uint32_t>>({
-        {meta_size, kWarpAlign4K},
-        {tok_size, kWarpAlign4K},
-        {index_size, kWarpAlign4K},
-        {readout_size, kWarpAlign4K},
-        {emb_size, kWarpAlign2M},
-        {dense_size, kWarpAlign2M},
+        {sizes.meta, kWarpAlign4K},
+        {sizes.tokenizer, kWarpAlign4K},
+        {sizes.tensor_index, kWarpAlign4K},
+        {sizes.readout, kWarpAlign4K},
+        {sizes.experts_layout, kWarpAlign4K},
+        {sizes.experts_scales, kWarpAlign4K},
+        {sizes.experts_prof, kWarpAlign4K},
+        {sizes.embeddings, kWarpAlign2M},
+        {sizes.dense, kWarpAlign2M},
+        {sizes.experts, kWarpAlign2M},
     });
     for (const auto& [sz, align] : sections) {
         if (sz == 0ULL) {
@@ -728,6 +1124,62 @@ uint64_t compute_planned_warp_file_size(uint64_t meta_size, uint64_t tok_size, u
         }
     }
     return cur;
+}
+
+PlannedSectionSizes build_planned_section_sizes(const StreamMetaSections& meta_sections,
+                                                const LayoutPlan& layout) noexcept {
+    PlannedSectionSizes sizes{
+        .meta = meta_sections.meta_text.size(),
+        .tokenizer = meta_sections.tokenizer_bytes.size(),
+        .tensor_index = meta_sections.tensor_index_text.size(),
+        .readout = layout.readout_size,
+        .embeddings = layout.embeddings_size,
+        .dense = layout.dense_size,
+    };
+    if (layout.moe_plan.has_value()) {
+        const MoePlan& moe = *layout.moe_plan;
+        sizes.experts_layout = moe.layout_json_text.size();
+        sizes.experts_scales = moe.layout.experts_scales_bytes;
+        sizes.experts_prof = moe.prof_bytes.size();
+        sizes.experts = moe.layout.total_experts_bytes;
+    }
+    return sizes;
+}
+
+Result<bool> write_moe_metadata_sections(WarpWriter& writer, const MoePlan& moe) {
+    if (auto s = writer.write_section(kSectionExpertsLayout, kWarpAlign4K,
+                                      std::as_bytes(std::span<const char>(moe.layout_json_text)));
+        !s.ok()) {
+        return Result<bool>::failure(std::move(s.error));
+    }
+    if (moe.layout.experts_scales_bytes > 0ULL) {
+        const auto scales_span = std::as_bytes(std::span<const float>(moe.global_scales));
+        if (scales_span.size() != moe.layout.experts_scales_bytes) {
+            return Result<bool>::failure("internal error: experts.scales byte size mismatch");
+        }
+        if (auto s = writer.write_section(kSectionExpertsScales, kWarpAlign4K, scales_span);
+            !s.ok()) {
+            return Result<bool>::failure(std::move(s.error));
+        }
+    }
+    if (auto s = writer.write_section(kSectionExpertsProf, kWarpAlign4K, moe.prof_bytes); !s.ok()) {
+        return Result<bool>::failure(std::move(s.error));
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> stream_embeddings_section(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
+                                       const PlannedTensor& embed_plan) {
+    if (auto b = writer.begin_section("embeddings", kWarpAlign2M); !b.ok()) {
+        return Result<bool>::failure(std::move(b.error));
+    }
+    if (auto w = stream_passthrough_tensor(writer, ckpt, embed_plan.src_names[0]); !w.ok()) {
+        return Result<bool>::failure(std::move(w.error));
+    }
+    if (auto e = writer.end_section(); !e.ok()) {
+        return Result<bool>::failure(std::move(e.error));
+    }
+    return Result<bool>::success(true);
 }
 
 } // namespace
@@ -743,10 +1195,8 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
     }
     WarpWriter& writer = *writer_res.value;
 
-    if (const uint64_t planned_total = compute_planned_warp_file_size(
-            meta_sections.meta_text.size(), meta_sections.tokenizer_bytes.size(),
-            meta_sections.tensor_index_text.size(), layout.readout_size, layout.embeddings_size,
-            layout.dense_size);
+    const PlannedSectionSizes planned_sizes = build_planned_section_sizes(meta_sections, layout);
+    if (const uint64_t planned_total = compute_planned_warp_file_size(planned_sizes);
         planned_total > 0ULL) {
         writer.preallocate(planned_total);
     }
@@ -771,19 +1221,22 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
             return Result<WarpWriteSummary>::failure(std::move(r.error));
         }
     }
-
-    if (auto b = writer.begin_section("embeddings", kWarpAlign2M); !b.ok()) {
-        return Result<WarpWriteSummary>::failure(std::move(b.error));
+    if (layout.moe_plan.has_value()) {
+        if (auto m = write_moe_metadata_sections(writer, *layout.moe_plan); !m.ok()) {
+            return Result<WarpWriteSummary>::failure(std::move(m.error));
+        }
     }
-    if (auto w = stream_passthrough_tensor(writer, ckpt, layout.embed_plan.src_names[0]); !w.ok()) {
-        return Result<WarpWriteSummary>::failure(std::move(w.error));
+    if (auto emb = stream_embeddings_section(writer, ckpt, layout.embed_plan); !emb.ok()) {
+        return Result<WarpWriteSummary>::failure(std::move(emb.error));
     }
-    if (auto e = writer.end_section(); !e.ok()) {
-        return Result<WarpWriteSummary>::failure(std::move(e.error));
-    }
-
     if (auto d = stream_dense_section(writer, ckpt, options, layout, quant_backend); !d.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(d.error));
+    }
+    if (layout.moe_plan.has_value()) {
+        if (auto e = stream_experts_section(writer, ckpt, options, *layout.moe_plan, quant_backend);
+            !e.ok()) {
+            return Result<WarpWriteSummary>::failure(std::move(e.error));
+        }
     }
     return writer.finalize();
 }

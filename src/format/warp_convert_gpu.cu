@@ -180,12 +180,14 @@ template <typename T> class DeviceBuffer {
     const size_t dot = tensor_name.rfind('.');
     const std::string_view proj =
         (dot == std::string_view::npos) ? tensor_name : tensor_name.substr(dot + 1U);
+    const bool is_expert = (tensor_name.find(".experts.") != std::string_view::npos) ||
+                           tensor_name.starts_with("experts.");
 
     if (proj == "gate_proj" || proj == "up_proj" || proj == "gate_up_proj") {
-        return "mlp_in";
+        return is_expert ? "expert_in" : "mlp_in";
     }
     if (proj == "down_proj") {
-        return "down_in";
+        return is_expert ? "expert_down_in" : "down_in";
     }
     if (proj == "in_proj_qkv" || proj == "in_proj_z" || proj == "q_proj" || proj == "k_proj" ||
         proj == "v_proj" || proj == "qkv_proj" || proj == "qk_proj") {
@@ -879,6 +881,18 @@ struct GpuQuantizerSession::Impl {
         if (auto r = check_cuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(quantize)");
             !r.ok()) {
             return r;
+        }
+
+        if (req.codec == WarpCodec::NVFP4_PLANES) {
+            for (size_t i = 0; i < out.scales_out.size(); ++i) {
+                if (const auto b = std::to_integer<uint8_t>(out.scales_out[i]);
+                    b > kWarpNvfp4ScaleMax) {
+                    return Result<bool>::failure(std::format(
+                        "NVFP4_PLANES GPU quantizer emitted illegal UE4M3 scale byte 0x{:02X} "
+                        "(> 0x7E) for '{}' at scales offset {}",
+                        b, req.tensor_name, i));
+                }
+            }
         }
 
         out.global_scale_out = global_scale;

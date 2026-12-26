@@ -1,4 +1,5 @@
 #include "warp/hash.hpp"
+#include "warp/moe_layout.hpp"
 #include "warp/safetensors.hpp"
 #include "warp/warp_format.hpp"
 #include "warp/warp_format_c.h"
@@ -2377,6 +2378,170 @@ TEST(WarpFormatCShimTest, ConcurrentMultiThreadedSectionReads) {
     }
     warp_format_close(file);
     EXPECT_EQ(failures.load(), 0);
+}
+
+TEST(WarpFormatTest, DirectOnlyModeAndMoeSectionPresence) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto warp_path = tmp.path / "moe_direct_only.warp";
+
+    const auto layout_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+        .codec = WarpCodec::NVFP4_PLANES,
+        .activation = MoeActivation::SwiGlu,
+        .router_policy = MoeRouterPolicy::SoftmaxTopK,
+        .num_layers = 2U,
+        .num_experts = 4U,
+        .top_k = 2U,
+        .hidden_size = 128U,
+        .intermediate_size = 128U,
+        .norm_topk_prob = true,
+    });
+    ASSERT_TRUE(layout_res.ok()) << layout_res.error;
+    const MoeExpertBlobLayout& layout = *layout_res.value;
+    ASSERT_EQ(layout.blob_stride_bytes % kWarpAlign4K, 0ULL);
+
+    const std::string layout_json = serialize_moe_layout_json(layout);
+    const auto prof_res = make_uniform_moe_profile(layout.num_layers, layout.num_experts);
+    ASSERT_TRUE(prof_res.ok()) << prof_res.error;
+    const auto prof_bytes = serialize_moe_prof(*prof_res.value);
+    ASSERT_TRUE(prof_bytes.ok()) << prof_bytes.error;
+
+    std::vector<float> scales_f32(static_cast<size_t>(layout.num_layers * layout.num_experts *
+                                                      kWarpMoeNvfp4GlobalScalesPerExpert),
+                                  0.125F);
+    std::vector<std::byte> experts_payload(static_cast<size_t>(layout.total_experts_bytes));
+    for (size_t i = 0; i < experts_payload.size(); ++i) {
+        experts_payload[i] = static_cast<std::byte>((i * 73U + 19U) & 0x7EU);
+    }
+
+    const std::string meta_json = R"({"schema_version":1,"model_id":"moe-direct-test"})";
+    const std::string tok_json = R"({"version":"1.0"})";
+
+    {
+        auto writer_res = WarpWriter::create(warp_path, WarpArchId::GEMMA4);
+        ASSERT_TRUE(writer_res.ok()) << writer_res.error;
+        WarpWriter& writer = *writer_res.value;
+
+        ASSERT_TRUE(writer
+                        .write_section("meta", kWarpAlign4K,
+                                       std::as_bytes(std::span<const char>(meta_json)))
+                        .ok());
+        ASSERT_TRUE(writer
+                        .write_section("tokenizer", kWarpAlign4K,
+                                       std::as_bytes(std::span<const char>(tok_json)))
+                        .ok());
+        ASSERT_TRUE(writer
+                        .write_section(kSectionExpertsLayout, kWarpAlign4K,
+                                       std::as_bytes(std::span<const char>(layout_json)))
+                        .ok());
+        ASSERT_TRUE(writer
+                        .write_section(kSectionExpertsScales, kWarpAlign4K,
+                                       std::as_bytes(std::span<const float>(scales_f32)))
+                        .ok());
+        ASSERT_TRUE(
+            writer.write_section(kSectionExpertsProf, kWarpAlign4K, *prof_bytes.value).ok());
+        ASSERT_TRUE(writer.write_section(kSectionExperts, kWarpAlign2M, experts_payload).ok());
+        ASSERT_TRUE(writer.finalize().ok());
+    }
+
+    auto wf_res = WarpFile::open(warp_path);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    const WarpFile& wf = *wf_res.value;
+
+    EXPECT_EQ(wf.header().arch_id, static_cast<uint32_t>(WarpArchId::GEMMA4));
+    const SectionEntry* layout_sec = wf.find_section(kSectionExpertsLayout);
+    const SectionEntry* scales_sec = wf.find_section(kSectionExpertsScales);
+    const SectionEntry* prof_sec = wf.find_section(kSectionExpertsProf);
+    const SectionEntry* experts_sec = wf.find_section(kSectionExperts);
+    ASSERT_NE(layout_sec, nullptr);
+    ASSERT_NE(scales_sec, nullptr);
+    ASSERT_NE(prof_sec, nullptr);
+    ASSERT_NE(experts_sec, nullptr);
+    EXPECT_EQ(layout_sec->alignment, kWarpAlign4K);
+    EXPECT_EQ(scales_sec->alignment, kWarpAlign4K);
+    EXPECT_EQ(prof_sec->alignment, kWarpAlign4K);
+    EXPECT_EQ(experts_sec->alignment, kWarpAlign2M);
+    EXPECT_EQ(experts_sec->size, layout.total_experts_bytes);
+    EXPECT_EQ(scales_sec->size, layout.experts_scales_bytes);
+
+    void* aligned_buf = ::mmap(nullptr, experts_sec->stored_size, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(aligned_buf, MAP_FAILED);
+    auto* aligned_bytes = static_cast<std::byte*>(aligned_buf);
+
+    // Negative controls: DirectOnly MUST reject unaligned pointer, offset, or length without
+    // falling back to buffered I/O.
+    {
+        std::vector<std::byte> unaligned_storage(kWarpAlign4K + 64U, std::byte{0xA5});
+        std::byte* unaligned_ptr = unaligned_storage.data();
+        if ((std::bit_cast<uintptr_t>(unaligned_ptr) & (kWarpAlign4K - 1ULL)) == 0ULL) {
+            unaligned_ptr += 64U;
+        }
+        EXPECT_FALSE(wf.read_chunk_into(experts_sec->offset, kWarpAlign4K, unaligned_ptr,
+                                        WarpReadMode::DirectOnly)
+                         .ok());
+        EXPECT_FALSE(wf.read_range_into(experts_sec->offset, kWarpAlign4K, unaligned_ptr, 2U,
+                                        WarpReadMode::DirectOnly)
+                         .ok());
+        EXPECT_FALSE(wf.read_chunk_into(experts_sec->offset + 512ULL, kWarpAlign4K, aligned_bytes,
+                                        WarpReadMode::DirectOnly)
+                         .ok());
+        EXPECT_FALSE(wf.read_range_into(experts_sec->offset + 512ULL, kWarpAlign4K, aligned_bytes,
+                                        2U, WarpReadMode::DirectOnly)
+                         .ok());
+        EXPECT_FALSE(wf.read_chunk_into(experts_sec->offset, kWarpAlign4K + 512ULL, aligned_bytes,
+                                        WarpReadMode::DirectOnly)
+                         .ok());
+        EXPECT_FALSE(wf.read_range_into(experts_sec->offset, kWarpAlign4K + 512ULL, aligned_bytes,
+                                        2U, WarpReadMode::DirectOnly)
+                         .ok());
+    }
+
+    // Positive control on O_DIRECT-capable block FS: single-expert and full-range DirectOnly reads
+    // succeed with used_direct_io == true and fell_back_to_buffered == false.
+    if (probe_direct_io_supported(warp_path)) {
+        const uint64_t single_off = experts_sec->offset + layout.expert_blob_offset(1U, 2U);
+        std::memset(aligned_bytes, 0xA5, static_cast<size_t>(layout.blob_stride_bytes));
+        const auto chunk_res = wf.read_chunk_into(single_off, layout.blob_stride_bytes,
+                                                  aligned_bytes, WarpReadMode::DirectOnly);
+        ASSERT_TRUE(chunk_res.ok()) << chunk_res.error;
+        EXPECT_TRUE(chunk_res.value->used_direct_io);
+        EXPECT_FALSE(chunk_res.value->fell_back_to_buffered);
+        EXPECT_EQ(chunk_res.value->bytes_read, layout.blob_stride_bytes);
+        EXPECT_EQ(std::memcmp(aligned_bytes,
+                              experts_payload.data() + layout.expert_blob_offset(1U, 2U),
+                              static_cast<size_t>(layout.blob_stride_bytes)),
+                  0);
+
+        std::memset(aligned_bytes, 0x5A, static_cast<size_t>(experts_sec->stored_size));
+        const auto range_res = wf.read_range_into(experts_sec->offset, experts_sec->stored_size,
+                                                  aligned_bytes, 2U, WarpReadMode::DirectOnly);
+        ASSERT_TRUE(range_res.ok()) << range_res.error;
+        EXPECT_TRUE(range_res.value->used_direct_io);
+        EXPECT_FALSE(range_res.value->fell_back_to_buffered);
+        EXPECT_EQ(range_res.value->bytes_read, experts_sec->stored_size);
+        EXPECT_EQ(std::memcmp(aligned_bytes, experts_payload.data(), experts_payload.size()), 0);
+    }
+
+    // Negative control on /dev/shm when tmpfs rejects O_DIRECT: DirectOnly must fail cleanly.
+    if (std::filesystem::is_directory("/dev/shm")) {
+        ScopedTempDir shm_tmp("/dev/shm");
+        const auto shm_path = shm_tmp.path / "tmpfs_direct_only.warp";
+        std::filesystem::copy_file(warp_path, shm_path);
+        if (!probe_direct_io_supported(shm_path)) {
+            auto shm_wf = WarpFile::open(shm_path);
+            ASSERT_TRUE(shm_wf.ok()) << shm_wf.error;
+            EXPECT_FALSE(shm_wf.value
+                             ->read_chunk_into(experts_sec->offset, layout.blob_stride_bytes,
+                                               aligned_bytes, WarpReadMode::DirectOnly)
+                             .ok());
+            EXPECT_FALSE(shm_wf.value
+                             ->read_range_into(experts_sec->offset, experts_sec->stored_size,
+                                               aligned_bytes, 2U, WarpReadMode::DirectOnly)
+                             .ok());
+        }
+    }
+
+    ::munmap(aligned_buf, experts_sec->stored_size);
 }
 
 } // namespace

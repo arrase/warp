@@ -9,8 +9,10 @@ add_library(warp_format STATIC
   int4_sym_g32.cpp
   mxfp8_g32.cpp
   nvfp4_planes.cpp
+  moe_layout.cpp
   warp_vocab.cpp
   warp_convert_gemma4.cpp
+  warp_convert_gemma4_moe.cpp
   warp_convert_qwen3_5.cpp
   warp_convert_stream.cpp
   warp_convert.cpp

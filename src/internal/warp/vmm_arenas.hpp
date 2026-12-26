@@ -141,6 +141,7 @@ class VirtualArena {
     [[nodiscard]] size_t mapped_pages() const noexcept { return slots_.mapped_pages(); }
     [[nodiscard]] bool is_poisoned() const noexcept { return slots_.is_poisoned(); }
     [[nodiscard]] warp_status_t poison_status() const noexcept { return slots_.poison_status(); }
+    [[nodiscard]] const PhysicalPageReservoir* reservoir() const noexcept { return reservoir_; }
 
     [[nodiscard]] bool is_guard_page(size_t page_idx) const noexcept;
     [[nodiscard]] bool is_page_mapped(size_t page_idx) const noexcept;

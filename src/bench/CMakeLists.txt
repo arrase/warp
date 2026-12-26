@@ -22,6 +22,7 @@ add_library(warp_bench STATIC
   bench_vmm.cu
   bench_attn.cu
   bench_gdn.cu
+  bench_moe_gpu.cu
   bench_l2.cu
   l2_flush.cu
 )
@@ -40,6 +41,8 @@ target_link_libraries(warp_bench
     warp_cublaslt_executor
     warp_kernels_dense_int4
     warp_kernels_sm120a
+    warp_kernels_moe_sm120a
+    warp_kernels_moe_gpu
     warp_attn
     warp_gdn
     warp_vmm

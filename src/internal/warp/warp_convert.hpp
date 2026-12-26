@@ -1,7 +1,9 @@
 #pragma once
 
+#include "warp/moe_layout.hpp"
 #include "warp/warp_format.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -105,6 +107,7 @@ struct ConvertOptions {
     size_t num_threads = 0;
     bool mxfp8_lm_head = false;
     std::filesystem::path calibration_dir;
+    std::filesystem::path expert_profile_path;
     Nvfp4QuantMethod nvfp4_method = Nvfp4QuantMethod::Auto;
     Fp8QuantMethod fp8_method = Fp8QuantMethod::Auto;
     int32_t device_index = 0;
@@ -142,5 +145,30 @@ struct ConvertCliParseResult {
 [[nodiscard]] Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options);
 [[nodiscard]] Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
                                                         const ConvertQuantBackend* quant_backend);
+
+struct MoeExpertSourceView {
+    int32_t layer_index = 0;
+    uint32_t expert_index = 0;
+    std::span<const std::byte> gate_bytes;
+    std::span<const std::byte> up_bytes;
+    std::span<const std::byte> down_bytes;
+    DType gate_up_dtype = DType::BF16;
+    DType down_dtype = DType::BF16;
+};
+
+// Calibrates distinct {s_gate, s_up, s_down} FP32 global scales for one NVFP4_PLANES MoE expert.
+[[nodiscard]] Result<std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert>>
+calibrate_moe_nvfp4_expert_scales(const ConvertQuantBackend& quant_backend,
+                                  const MoeExpertBlobLayout& layout, const MoeExpertSourceView& src,
+                                  Nvfp4QuantMethod nvfp4_method = Nvfp4QuantMethod::Auto);
+
+// Quantizes one NVFP4_PLANES MoE expert into its MoeExpertBlobLayout buffer, enforcing
+// scale_ue4m3 <= 0x7E with 0xFF sentinel pre-fill and zero-filled tail_pad_bytes.
+[[nodiscard]] Result<bool>
+quantize_moe_nvfp4_expert_blob(const ConvertQuantBackend& quant_backend,
+                               const MoeExpertBlobLayout& layout, const MoeExpertSourceView& src,
+                               const std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert>& scales,
+                               std::span<std::byte> blob_out,
+                               Nvfp4QuantMethod nvfp4_method = Nvfp4QuantMethod::Auto);
 
 } // namespace warp

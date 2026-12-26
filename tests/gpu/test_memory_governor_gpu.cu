@@ -2,6 +2,8 @@
 
 #include "warp/core/memory_governor.hpp"
 #include "warp/host_memory.hpp"
+#include "warp/vmm.hpp"
+#include "warp/vmm_moe_arena.hpp"
 #include "warp/warp_feasibility_c.h"
 
 #include <cuda_runtime.h>
@@ -1811,6 +1813,260 @@ TEST(MemoryGovernorGpuTest, KvCodecAndSpeculativeRejectionOnGpu) {
 
     // No models were actually loaded by any rejected load or dry_run.
     EXPECT_TRUE(query_models(eng).empty());
+}
+
+// =========================================================================
+// 8. Live GPU MoeArena Tail Retraction under ScopedEncoderBorrow + Async Promotion
+// =========================================================================
+TEST(MemoryGovernorGpuTest, LiveMoeArenaTailRetractionScopedEncoderBorrowAndAsyncPromotion) {
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+    auto ops_out = make_cuda_vmm_driver_ops(0);
+    ASSERT_TRUE(ops_out.ok()) << ops_out.error;
+
+    struct StreamGuard {
+        cudaStream_t stream = nullptr;
+        ~StreamGuard() noexcept {
+            if (stream != nullptr) {
+                (void)cudaStreamDestroy(stream);
+            }
+        }
+    };
+    StreamGuard compute_s{};
+    StreamGuard copy_s{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&compute_s.stream, cudaStreamNonBlocking), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreateWithFlags(&copy_s.stream, cudaStreamNonBlocking), cudaSuccess);
+    auto* const vmm_compute_stream = reinterpret_cast<VmmStreamHandle>(compute_s.stream);
+    auto* const vmm_copy_stream = reinterpret_cast<VmmStreamHandle>(copy_s.stream);
+
+    StreamQuiescer quiescer(*ops_out.value);
+    ASSERT_EQ(quiescer.register_stream(vmm_compute_stream), WARP_OK);
+    ASSERT_EQ(quiescer.register_stream(vmm_copy_stream), WARP_OK);
+
+    // 14 usable 2 MiB pages + 1 shared PROT_READ Zero-Page = 15 max pages.
+    PhysicalPageReservoirConfig res_cfg{};
+    res_cfg.max_pages = 15ULL;
+    res_cfg.init_stream = vmm_compute_stream;
+    auto res_out = PhysicalPageReservoir::create(*ops_out.value, res_cfg);
+    ASSERT_TRUE(res_out.ok()) << res_out.error;
+    PhysicalPageReservoir& reservoir = **res_out.value;
+
+    constexpr uint32_t kLayers = 2U;
+    constexpr uint32_t kExperts = 4U;
+    constexpr uint32_t kTotalExperts = kLayers * kExperts;
+    constexpr uint64_t kBlobStride = 3346432ULL; // 817 * 4096 B (1.5957 x 2 MiB)
+    constexpr size_t kHostMirrorBytes = static_cast<size_t>(kTotalExperts) * kBlobStride;
+
+    struct PinnedHostGuard {
+        std::byte* ptr = nullptr;
+        ~PinnedHostGuard() noexcept {
+            if (ptr != nullptr) {
+                (void)cudaFreeHost(ptr);
+            }
+        }
+    };
+    PinnedHostGuard host_mirror{};
+    ASSERT_EQ(cudaHostAlloc(reinterpret_cast<void**>(&host_mirror.ptr), kHostMirrorBytes,
+                            cudaHostAllocDefault),
+              cudaSuccess);
+    for (uint32_t e = 0U; e < kTotalExperts; ++e) {
+        const auto tag = static_cast<uint8_t>(((e * 23U + 11U) | 1U) & 0xFFU);
+        std::memset(host_mirror.ptr + (static_cast<size_t>(e) * kBlobStride), tag, kBlobStride);
+    }
+
+    {
+        auto scratch_out =
+            ScratchArena::create(reservoir, quiescer,
+                                 ScratchArenaConfig{.slab_bytes = 2ULL * kVmmPageBytes,
+                                                    .encoder_region_bytes = 8ULL * kVmmPageBytes,
+                                                    .persistent_bytes = 64ULL * 1024ULL});
+        ASSERT_TRUE(scratch_out.ok()) << scratch_out.error;
+        ScratchArena scratch = std::move(*scratch_out.value);
+
+        auto d_slot_handle =
+            ScopedPersistentScratch::allocate(scratch, kTotalExperts * sizeof(int32_t), 256U);
+        ASSERT_TRUE(d_slot_handle.ok()) << d_slot_handle.error;
+        const VmmDevicePtr d_slot_va = d_slot_handle.value->va();
+        // Sentinel pre-fill device slot table with 0x7F before seeding.
+        ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(static_cast<uintptr_t>(d_slot_va)), 0x7F,
+                                  kTotalExperts * sizeof(int32_t), compute_s.stream),
+                  cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(compute_s.stream), cudaSuccess);
+
+        MoeArenaConfig moe_cfg{};
+        moe_cfg.num_layers = kLayers;
+        moe_cfg.num_experts = kExperts;
+        moe_cfg.blob_stride_bytes = kBlobStride;
+        moe_cfg.backing_mode = MoeBackingMode::HybridPinned;
+        moe_cfg.host_experts_base = host_mirror.ptr;
+        moe_cfg.host_experts_bytes = kHostMirrorBytes;
+        moe_cfg.d_expert_slot_va = d_slot_va;
+        moe_cfg.min_pages = 2U;
+        moe_cfg.default_compute_stream = vmm_compute_stream;
+        moe_cfg.transfer_ops = make_cuda_moe_transfer_ops();
+
+        auto moe_out = MoeArena::create(reservoir, quiescer, moe_cfg);
+        ASSERT_TRUE(moe_out.ok()) << moe_out.error;
+        MoeArena& moe = **moe_out.value;
+        const VmmDevicePtr immutable_moe_va = moe.virtual_arena().base_va();
+
+        // Seed 7 pages -> cap_slots(7) = 4 slots; slot 3 straddles 6 * 2 MiB!
+        const std::vector<float> prof = {40.0F, 5.0F, 80.0F, 20.0F, 1.0F, 60.0F, 10.0F, 100.0F};
+        ASSERT_EQ(moe.seed_from_profile(prof, 7U, vmm_copy_stream, vmm_compute_stream), WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(copy_s.stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(compute_s.stream), cudaSuccess);
+        EXPECT_EQ(moe.stats().mapped_pages, 7U);
+        EXPECT_EQ(moe.stats().hot_expert_count, 4U);
+
+        // Populate 2 reclaimable KvArena pages (2 slab + 7 MoE + 2 KV = 11/14 pages in use).
+        auto kv_out = KvArena::create(reservoir, quiescer,
+                                      KvArenaConfig{.va_capacity_bytes = 4ULL * kVmmPageBytes,
+                                                    .sub_block_bytes = kKvSubBlock64KiB});
+        ASSERT_TRUE(kv_out.ok()) << kv_out.error;
+        KvArena kv = std::move(*kv_out.value);
+        std::vector<uint32_t> kv_blocks;
+        kv_blocks.reserve(64U);
+        for (int i = 0; i < 64; ++i) {
+            auto blk = kv.acquire_block();
+            ASSERT_TRUE(blk.ok()) << blk.error;
+            kv_blocks.push_back(*blk.value);
+        }
+        for (const uint32_t b : kv_blocks) {
+            ASSERT_EQ(kv.release_block(b), WARP_OK);
+        }
+        ASSERT_EQ(kv.mapped_pages(), 2U);
+        ASSERT_EQ(reservoir.in_use_pages(), 11U);
+
+        // Register both elastic arenas under the same model (":va_kv" < ":va_moe" alphabetically).
+        MemoryGovernorCore gov;
+        ASSERT_EQ(gov.register_arena(moe.make_governor_descriptor("gpu-m:va_moe", "gpu-m")),
+                  WARP_OK);
+        GovernorArenaDescriptor kv_desc{};
+        kv_desc.arena_id = "gpu-m:va_kv";
+        kv_desc.owner_model_id = "gpu-m";
+        kv_desc.accounting_class = ArenaAccountingClass::VramElasticKv;
+        kv_desc.callbacks.mapped_pages_fn = [&kv]() noexcept { return kv.mapped_pages(); };
+        kv_desc.callbacks.reclaimable_pages_fn = [&kv]() noexcept { return kv.mapped_pages(); };
+        kv_desc.callbacks.reclaim_pages_fn = [&kv](size_t max_p) {
+            auto r = kv.reclaim_empty_pages(max_p);
+            return r.ok() ? *r.value : 0U;
+        };
+        ASSERT_EQ(gov.register_arena(std::move(kv_desc)), WARP_OK);
+
+        size_t observed_deficit = 0U;
+        scratch.set_encoder_borrow_reclaim_callback([&](size_t needed_pages) -> warp_status_t {
+            observed_deficit = needed_pages;
+            const size_t reclaimed = gov.reclaim_unpinned_pages_for_borrow(needed_pages);
+            return (reclaimed >= needed_pages) ? WARP_OK : WARP_REFUSED_CAPACITY;
+        });
+
+        auto verify_slot_bytes = [&](size_t slot, uint32_t flat_expert) {
+            std::vector<std::byte> readback(kBlobStride, std::byte{0xA5}); // Sentinel pre-fill
+            const VmmDevicePtr src = moe.slot_va(slot);
+            ASSERT_EQ(cudaMemcpyAsync(readback.data(),
+                                      reinterpret_cast<const void*>(static_cast<uintptr_t>(src)),
+                                      kBlobStride, cudaMemcpyDeviceToHost, compute_s.stream),
+                      cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(compute_s.stream), cudaSuccess);
+            EXPECT_EQ(
+                std::memcmp(readback.data(),
+                            host_mirror.ptr + (static_cast<size_t>(flat_expert) * kBlobStride),
+                            kBlobStride),
+                0);
+        };
+
+        auto read_device_slots = [&]() {
+            std::vector<int32_t> host_slots(kTotalExperts, 0x7F7F7F7F); // Sentinel pre-fill
+            EXPECT_EQ(
+                cudaMemcpyAsync(host_slots.data(),
+                                reinterpret_cast<const void*>(static_cast<uintptr_t>(d_slot_va)),
+                                kTotalExperts * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                compute_s.stream),
+                cudaSuccess);
+            EXPECT_EQ(cudaStreamSynchronize(compute_s.stream), cudaSuccess);
+            return host_slots;
+        };
+
+        verify_slot_bytes(0U, 7U);
+        EXPECT_EQ(read_device_slots(), moe.snapshot_slot_table());
+
+        // Borrow 6 pages when 3 are available -> deficit == 3 -> MemoryGovernor reclaims 3 pages
+        // strictly from VramElasticMoE (7 -> 4 pages; cap_slots(4) = 2), leaving KV untouched!
+        {
+            auto borrow = ScopedEncoderBorrow::acquire(scratch, 0U, 6U);
+            ASSERT_TRUE(borrow.ok()) << borrow.error;
+            EXPECT_EQ(observed_deficit, 3U);
+            EXPECT_EQ(moe.virtual_arena().base_va(), immutable_moe_va);
+            const MoeArenaStats moe_stats = moe.stats();
+            EXPECT_EQ(moe_stats.mapped_pages, 4U);
+            EXPECT_EQ(moe_stats.slot_capacity, 2U);
+            EXPECT_EQ(moe_stats.hot_expert_count, 2U);
+            EXPECT_EQ(kv.mapped_pages(), 2U); // Strictly untouched!
+            EXPECT_EQ(scratch.encoder_mapped_pages(), 6U);
+            EXPECT_EQ(gov.reconcile_vram_accounting().moe.vram_bytes, 4ULL * kVmmPageBytes);
+
+            // Verify borrowed encoder memory is writable RW VRAM.
+            ASSERT_EQ(cudaMemsetAsync(
+                          reinterpret_cast<void*>(static_cast<uintptr_t>(borrow.value->base_va())),
+                          0x3C, static_cast<size_t>(borrow.value->size_bytes()), compute_s.stream),
+                      cudaSuccess);
+            std::vector<std::byte> enc_check(4096U, std::byte{0xA5});
+            ASSERT_EQ(cudaMemcpyAsync(enc_check.data(),
+                                      reinterpret_cast<const void*>(
+                                          static_cast<uintptr_t>(borrow.value->base_va())),
+                                      enc_check.size(), cudaMemcpyDeviceToHost, compute_s.stream),
+                      cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(compute_s.stream), cudaSuccess);
+            EXPECT_EQ(enc_check.front(), std::byte{0x3C});
+            EXPECT_EQ(enc_check.back(), std::byte{0x3C});
+
+            // Surviving hot slot 0 is intact and device slot table reflects tail evictions (-1).
+            verify_slot_bytes(0U, 7U);
+            const std::vector<int32_t> dev_slots = read_device_slots();
+            EXPECT_EQ(dev_slots, moe.snapshot_slot_table());
+            EXPECT_EQ(dev_slots[0], -1);
+            EXPECT_EQ(dev_slots[5], -1);
+            EXPECT_EQ(dev_slots[7], 0);
+        }
+
+        // Borrow scope exited -> 100% of encoder pages returned to reservoir!
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+        EXPECT_EQ(reservoir.in_use_pages(), 8U); // 2 slab + 4 MoE + 2 KV
+
+        // Re-expand VA_MoE tail 4 -> 7 pages and promote 2 cold experts asynchronously on
+        // copy_stream using real cudaEvent_t + quiesced step-boundary commit on compute_stream!
+        ASSERT_EQ(moe.expand_tail_pages(7U), WARP_OK);
+        const std::array<uint32_t, 8> promo_acts = {0U, 0U, 0U, 500U, 0U, 400U, 0U, 0U};
+        ASSERT_EQ(moe.record_activations(promo_acts), WARP_OK);
+
+        const auto sub = moe.submit_pending_promotions(vmm_copy_stream, vmm_compute_stream);
+        ASSERT_TRUE(sub.ok()) << sub.error;
+        EXPECT_EQ(*sub.value, 2U);
+        ASSERT_EQ(cudaStreamSynchronize(copy_s.stream), cudaSuccess);
+
+        const auto committed = moe.poll_and_commit_promotions(vmm_compute_stream);
+        ASSERT_TRUE(committed.ok()) << committed.error;
+        EXPECT_EQ(*committed.value, 2U);
+        const MoeArenaStats after_stats = moe.stats();
+        EXPECT_EQ(after_stats.in_flight_promotion_count, 0U);
+        EXPECT_EQ(after_stats.hot_expert_count, 4U);
+        EXPECT_EQ(moe.virtual_arena().base_va(), immutable_moe_va);
+        ASSERT_EQ(cudaStreamSynchronize(compute_s.stream), cudaSuccess);
+
+        // Verify promoted experts (flat 3 -> slot 2, flat 5 -> slot 3) landed bit-exact on GPU!
+        EXPECT_EQ(moe.expert_slot(0U, 3U), 2);
+        EXPECT_EQ(moe.expert_slot(1U, 1U), 3);
+        EXPECT_EQ(read_device_slots(), moe.snapshot_slot_table());
+        verify_slot_bytes(2U, 3U);
+        verify_slot_bytes(3U, 5U);
+
+        ASSERT_EQ(gov.unregister_arena("gpu-m:va_moe"), WARP_OK);
+        ASSERT_EQ(gov.unregister_arena("gpu-m:va_kv"), WARP_OK);
+    }
+
+    EXPECT_EQ(reservoir.in_use_pages(), 0U);
+    ASSERT_EQ(quiescer.unregister_stream(vmm_copy_stream), WARP_OK);
+    ASSERT_EQ(quiescer.unregister_stream(vmm_compute_stream), WARP_OK);
 }
 
 } // namespace

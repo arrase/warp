@@ -2,6 +2,7 @@
 
 #include "warp/cuda_driver_loader.hpp"
 #include "warp/pinned_host_memory.hpp"
+#include "warp/vmm_moe_arena.hpp"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -360,6 +361,101 @@ warp_status_t cuda_stream_synchronize(VmmDriverContext* /*ctx*/, VmmStreamHandle
     return map_cuda_error(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream)));
 }
 
+warp_status_t cuda_moe_copy_h2d_async(MoeTransferContext* /*ctx*/, VmmDevicePtr dst_va,
+                                      const std::byte* src_host, size_t bytes,
+                                      VmmStreamHandle stream) noexcept {
+    if (bytes == 0U) {
+        return WARP_OK;
+    }
+    if (dst_va == 0ULL || src_host == nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    void* const dst = reinterpret_cast<void*>(static_cast<uintptr_t>(dst_va));
+    return map_cuda_error(cudaMemcpyAsync(dst, static_cast<const void*>(src_host), bytes,
+                                          cudaMemcpyHostToDevice,
+                                          reinterpret_cast<cudaStream_t>(stream)));
+}
+
+warp_status_t cuda_moe_copy_d2d_async(MoeTransferContext* /*ctx*/, VmmDevicePtr dst_va,
+                                      VmmDevicePtr src_va, size_t bytes,
+                                      VmmStreamHandle stream) noexcept {
+    if (bytes == 0U) {
+        return WARP_OK;
+    }
+    if (dst_va == 0ULL || src_va == 0ULL) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    void* const dst = reinterpret_cast<void*>(static_cast<uintptr_t>(dst_va));
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    const void* const src = reinterpret_cast<const void*>(static_cast<uintptr_t>(src_va));
+    return map_cuda_error(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice,
+                                          reinterpret_cast<cudaStream_t>(stream)));
+}
+
+warp_status_t cuda_moe_upload_slot_table_async(MoeTransferContext* /*ctx*/,
+                                               VmmDevicePtr d_slot_table,
+                                               const int32_t* host_slot_table, size_t count,
+                                               VmmStreamHandle stream) noexcept {
+    if (count == 0U) {
+        return WARP_OK;
+    }
+    if (d_slot_table == 0ULL || host_slot_table == nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    void* const dst = reinterpret_cast<void*>(static_cast<uintptr_t>(d_slot_table));
+    return map_cuda_error(cudaMemcpyAsync(dst, static_cast<const void*>(host_slot_table),
+                                          count * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                          reinterpret_cast<cudaStream_t>(stream)));
+}
+
+warp_status_t cuda_moe_record_event(MoeTransferContext* /*ctx*/, VmmStreamHandle stream,
+                                    MoeEventHandle* out_event) noexcept {
+    if (out_event == nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    *out_event = nullptr;
+    cudaEvent_t ev = nullptr;
+    if (const cudaError_t err = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+        err != cudaSuccess) {
+        return map_cuda_error(err);
+    }
+    if (const cudaError_t err = cudaEventRecord(ev, reinterpret_cast<cudaStream_t>(stream));
+        err != cudaSuccess) {
+        (void)cudaEventDestroy(ev);
+        return map_cuda_error(err);
+    }
+    *out_event = reinterpret_cast<MoeEventHandle>(ev);
+    return WARP_OK;
+}
+
+warp_status_t cuda_moe_query_event(MoeTransferContext* /*ctx*/, MoeEventHandle event,
+                                   bool* out_done) noexcept {
+    if (event == nullptr || out_done == nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    const cudaError_t err = cudaEventQuery(reinterpret_cast<cudaEvent_t>(event));
+    if (err == cudaSuccess) {
+        *out_done = true;
+        return WARP_OK;
+    }
+    if (err == cudaErrorNotReady) {
+        *out_done = false;
+        return WARP_OK;
+    }
+    *out_done = false;
+    return map_cuda_error(err);
+}
+
+warp_status_t cuda_moe_destroy_event(MoeTransferContext* /*ctx*/, MoeEventHandle event) noexcept {
+    if (event == nullptr) {
+        return WARP_OK;
+    }
+    return map_cuda_error(cudaEventDestroy(reinterpret_cast<cudaEvent_t>(event)));
+}
+
 } // namespace
 
 VmmOutcome<VmmCudaDeviceInfo> query_cuda_vmm_device_info(int device_index) {
@@ -454,6 +550,17 @@ PhysicalPageReservoirConfig make_cuda_reservoir_config(const TierBudget& budget,
     return make_reservoir_config(
         budget, desktop_reserve_bytes,
         [&pinned]() noexcept { return pinned.active_mmu_vram_overhead_bytes(); }, init_stream);
+}
+
+MoeTransferOps make_cuda_moe_transfer_ops() noexcept {
+    MoeTransferOps ops{};
+    ops.copy_h2d_async = &cuda_moe_copy_h2d_async;
+    ops.copy_d2d_async = &cuda_moe_copy_d2d_async;
+    ops.upload_slot_table_async = &cuda_moe_upload_slot_table_async;
+    ops.record_event = &cuda_moe_record_event;
+    ops.query_event = &cuda_moe_query_event;
+    ops.destroy_event = &cuda_moe_destroy_event;
+    return ops;
 }
 
 } // namespace warp

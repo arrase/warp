@@ -51,6 +51,10 @@ typedef struct warp_feasibility_model_spec_t {
     uint64_t vram_weights_tied_bf16_bytes;
     uint64_t pinned_embed_bytes;
     uint64_t host_ram_bytes;
+    uint64_t vram_experts_bytes;
+    uint32_t moe_layers;
+    uint32_t moe_num_experts;
+    uint64_t moe_blob_stride_bytes;
 } warp_feasibility_model_spec_t;
 
 typedef struct warp_feasibility_budget_t {

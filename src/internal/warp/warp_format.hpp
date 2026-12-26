@@ -345,6 +345,7 @@ dequantize_nvfp4_planes_rows(std::span<const uint8_t> codes, std::span<const uin
 enum class WarpReadMode : uint8_t {
     DirectWithFallback,
     BufferedOnly,
+    DirectOnly,
 };
 
 struct WarpReadStats {
@@ -379,8 +380,9 @@ class WarpFile {
     [[nodiscard]] Result<std::string> read_section_text(std::string_view name) const;
     [[nodiscard]] Result<WarpTensorIndex> load_tensor_index() const;
 
-    // Multi-threaded O_DIRECT (with transparent EINVAL fallback) or buffered pread into dst.
-    // For DirectWithFallback, file_offset, byte_length, and dst must be 4096-byte aligned.
+    // Multi-threaded O_DIRECT (with transparent EINVAL fallback or strict DirectOnly) or buffered
+    // pread into dst. For DirectWithFallback and DirectOnly, file_offset, byte_length, and dst
+    // must be 4096-byte aligned; DirectOnly fails on unaligned inputs or O_DIRECT EINVAL.
     [[nodiscard]] Result<WarpReadStats>
     read_range_into(uint64_t file_offset, uint64_t byte_length, std::byte* dst,
                     size_t num_threads = 0,

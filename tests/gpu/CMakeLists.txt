@@ -66,6 +66,23 @@ warp_add_gpu_test(
   LIBS warp_vmm
 )
 
+# Phase 14 Wave-0 empirical silicon probe: 352 B / 1056 B row-pitch INT4 matrices crossing
+# 2 MiB cuMemMap boundaries inside VirtualArena (2D TMA SWIZZLE_64B / SWIZZLE_32B vs cp.async 16 B).
+warp_add_gpu_test(
+  NAME test_moe_tma_2d_vmm
+  SOURCES test_moe_tma_2d_vmm.cu
+  LIBS warp_vmm
+)
+
+# Phase 14 Empirical A/B Gate A probe: HostMlocked (background worker + 16 MiB CudaPinned ring)
+# vs full CudaPinned cold-expert pool backing across promotion, prefill streaming, and CPU reads.
+warp_add_gpu_test(
+  NAME test_moe_host_backing_gate_a
+  SOURCES test_moe_host_backing_gate_a.cu
+  LIBS warp_prober warp_loader
+)
+set_tests_properties(test_moe_host_backing_gate_a PROPERTIES RUN_SERIAL TRUE)
+
 warp_add_gpu_test(
   NAME test_cublaslt_executor_gpu
   SOURCES test_cublaslt_executor_gpu.cu
@@ -271,6 +288,34 @@ warp_add_gpu_test(
   SOURCES test_convert_gpu.cu
   LIBS warp_convert_gpu warp_format warp_golden
 )
+
+warp_add_gpu_test(
+  NAME test_moe_router_gpu
+  SOURCES test_moe_router_gpu.cu
+  LIBS warp_kernels_moe_gpu warp_cublaslt_executor warp_bench
+)
+set_tests_properties(test_moe_router_gpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
+  NAME test_moe_int4_gpu
+  SOURCES test_moe_int4_gpu.cu
+  LIBS warp_kernels_moe_gpu warp_kernels_dense_int4 warp_bench warp_vmm
+)
+set_tests_properties(test_moe_int4_gpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
+  NAME test_moe_nvfp4_gpu
+  SOURCES test_moe_nvfp4_gpu.cu
+  LIBS warp_kernels_moe_sm120a warp_kernels_moe_gpu warp_bench warp_vmm
+)
+set_tests_properties(test_moe_nvfp4_gpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
+  NAME test_moe_e2e_vmm_graph_gpu
+  SOURCES test_moe_e2e_vmm_graph_gpu.cu
+  LIBS warp_kernels_moe_sm120a warp_kernels_moe_gpu warp_cublaslt_executor warp_vmm warp_core_host warp_loader warp_bench
+)
+set_tests_properties(test_moe_e2e_vmm_graph_gpu PROPERTIES RUN_SERIAL TRUE)
 
 add_executable(vmm_prot_read_fault
   vmm_prot_read_fault.cu

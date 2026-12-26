@@ -23,14 +23,14 @@ from warp_bench.bench_diff import is_schema_v1, load_json
 REPO_ROOT = Path(__file__).resolve().parents[4]
 BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
 BENCH_SERVE_SCRIPT = Path(__file__).resolve().with_name("bench_serve.py")
-MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn", "gdn")
+MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn", "gdn", "moe_gpu")
 DEFAULT_L2_MODEL_ID = "gemma4:12b-it-qat"
 
 
 @dataclass(frozen=True)
 class ModelBenchSpec:
     slug: str
-    gemm_suite: str
+    gemm_suite: str | None = None
     l2_baseline: str | None = None
     l3_baseline: str | None = None
     l3_server_args: tuple[str, ...] = ()
@@ -47,6 +47,9 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
         # per-pass warp_cache_clear and the v0.1 L3 baseline).
         l3_server_args=("--disable-prefix-cache",),
     ),
+    "gemma4:26b-a4b-it-qat": ModelBenchSpec(
+        slug="gemma4_26b",
+    ),
     "pplx-decider:4b": ModelBenchSpec(
         slug="pplx_decider_4b",
         gemm_suite="gemm_sm120a",
@@ -54,7 +57,9 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
         l3_baseline="l3_pplx_decider_4b.json",
     ),
 }
-MODEL_GEMM_SUITES = frozenset(spec.gemm_suite for spec in MODEL_BENCH_SPECS.values())
+MODEL_GEMM_SUITES: frozenset[str] = frozenset(
+    spec.gemm_suite for spec in MODEL_BENCH_SPECS.values() if spec.gemm_suite is not None
+)
 VALID_SUITES = frozenset((*MODEL_INDEPENDENT_SUITES, "io", "gemm_ref", *MODEL_GEMM_SUITES, "l2", "l3"))
 
 WARP_MAGIC = b"WARPFILE"
@@ -311,11 +316,15 @@ def _validate_selected_l1_suites(
     suites: set[str] | None,
 ) -> None:
     if suites is None:
+        for inp in warp_inputs:
+            _require_model_spec(inp)
         return
     if ("io" in suites or "gemm_ref" in suites) and not warp_inputs:
         needed = sorted(suites & {"io", "gemm_ref"})
         raise ValueError(f"--suites {','.join(needed)!r} requires at least one --warp-file")
-    available_gemm = {inp.spec.gemm_suite for inp in warp_inputs if inp.spec is not None}
+    available_gemm = {
+        inp.spec.gemm_suite for inp in warp_inputs if inp.spec is not None and inp.spec.gemm_suite is not None
+    }
     for gemm_suite in sorted(suites & MODEL_GEMM_SUITES):
         if gemm_suite not in available_gemm:
             raise ValueError(f"--suites {gemm_suite!r} matched no provided --warp-file")
@@ -598,7 +607,11 @@ def _check_model_l1(
     if suites is None:
         gemm_suite: str | None = _require_model_spec(inp).gemm_suite
     else:
-        gemm_suite = inp.spec.gemm_suite if inp.spec is not None and inp.spec.gemm_suite in suites else None
+        gemm_suite = (
+            inp.spec.gemm_suite
+            if inp.spec is not None and inp.spec.gemm_suite is not None and inp.spec.gemm_suite in suites
+            else None
+        )
 
     if not want_ref and gemm_suite is None:
         return True
@@ -816,7 +829,11 @@ def _stage_model_l1_update(
     if suites is None:
         gemm_suite: str | None = _require_model_spec(inp).gemm_suite
     else:
-        gemm_suite = inp.spec.gemm_suite if inp.spec is not None and inp.spec.gemm_suite in suites else None
+        gemm_suite = (
+            inp.spec.gemm_suite
+            if inp.spec is not None and inp.spec.gemm_suite is not None and inp.spec.gemm_suite in suites
+            else None
+        )
 
     if not want_ref and gemm_suite is None:
         return []

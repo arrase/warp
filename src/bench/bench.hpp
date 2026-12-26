@@ -157,6 +157,12 @@ struct GdnBenchOptions {
     int iters = 50;
 };
 
+struct MoeGpuBenchOptions {
+    int device_index = 0;
+    int warmup = 10;
+    int iters = 50;
+};
+
 struct GemmShape {
     uint64_t n = 0;
     uint64_t k = 0;
@@ -265,6 +271,7 @@ parse_l2_case_filter(std::string_view csv, std::string_view model_id = "gemma4:1
 [[nodiscard]] BenchResult run_vmm_bench(const VmmBenchOptions& options);
 [[nodiscard]] BenchResult run_attn_bench(const AttnBenchOptions& options);
 [[nodiscard]] BenchResult run_gdn_bench(const GdnBenchOptions& options);
+[[nodiscard]] BenchResult run_moe_gpu_bench(const MoeGpuBenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_int4_bench(const GemmInt4BenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_sm120a_bench(const GemmSm120aBenchOptions& options);

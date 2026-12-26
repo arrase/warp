@@ -2,6 +2,7 @@
 
 #include "warp/attn/attn_types.hpp"
 #include "warp/gdn/gdn_types.hpp"
+#include "warp/moe_layout.hpp"
 #include "warp/warp_feasibility_c.h"
 #include "warp/warp_format.hpp"
 
@@ -735,6 +736,303 @@ TEST(FeasibilityCodecAndSpeculativeTest, CodecAwarePersistentScratchAndPinnedSta
     const warp_feasibility_t fp4_f = MemoryGovernorCore::evaluate_feasibility(q4, b96, &cfg);
     EXPECT_EQ(fp4_f.feasible, 1U);
     EXPECT_EQ(fp4_f.pinned_ram_bytes, fp4_stage);
+}
+
+[[nodiscard]] ModelFootprintSpec make_elastic_moe_26b_spec() noexcept {
+    ModelFootprintSpec s{};
+    s.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4);
+    s.pipeline_kind = WARP_PIPELINE_A;
+    s.kv_codec_mask = WARP_KV_CODEC_MASK_BF16;
+    s.supported_speculative_mask = WARP_SPEC_MASK_NONE;
+    s.default_priority = WARP_MODEL_PRIORITY_P1;
+    s.native_context_tokens = 262144U;
+    s.vocab_size = 262144U;
+    s.hidden_size = 2816U;
+    s.kv.swa_layers = 25U;
+    s.kv.global_layers = 5U;
+    s.kv.swa_kv_heads = 8U;
+    s.kv.swa_head_dim = 256U;
+    s.kv.swa_window_size = 1024U;
+    s.kv.swa_rotary_pairs = 128U;
+    s.kv.global_kv_heads = 2U;
+    s.kv.global_head_dim = 512U;
+    s.kv.global_k_eq_v = true;
+    s.kv.global_rotary_pairs = 256U;
+    s.default_max_batch = 4U;
+    s.vram_weights_bytes = align_up_u64(mib(2336ULL), kVmmPageBytes); // 2.28 GiB fixed base
+    s.moe.layers = 30U;
+    s.moe.num_experts = 128U;
+    s.moe.blob_stride_bytes = 3346432ULL; // 817 * 4096 B
+    s.moe.vram_experts_bytes = round_up_u64(static_cast<uint64_t>(s.moe.layers) *
+                                                s.moe.num_experts * s.moe.blob_stride_bytes,
+                                            kVmmPageBytes); // ~11.97 GiB
+    return s;
+}
+
+TEST(FeasibilityElasticMoETest, SixteenGHybridElasticTwentyFourToNinetySixGFullResidentAndBudget) {
+    const ModelFootprintSpec moe = make_elastic_moe_26b_spec();
+
+    // 1. 16 GB tier (14,856 MiB usable, 732 MiB overhead) @ B=4, ctx=32768 -> HYBRID_ELASTIC
+    //    with VA_MoE in [8.15, 8.95] GiB, >= 1.0 GiB KV, and CudaPinned pinned/36 + pinned/512!
+    const BudgetSnapshot b16 = make_budget(14856ULL, 732ULL, 48ULL, 24ULL);
+    warp_model_config_t cfg{};
+    cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+    cfg.max_batch = 4U;
+    cfg.max_context_tokens = 32768U;
+    cfg.max_chunk_tokens = 512U;
+
+    const warp_feasibility_t f16 = MemoryGovernorCore::evaluate_feasibility(moe, b16, &cfg);
+    EXPECT_EQ(f16.feasible, 1U);
+    EXPECT_EQ(f16.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
+    EXPECT_EQ(f16.vram_weights_bytes, moe.vram_weights_bytes);
+    EXPECT_EQ(f16.vram_moe_budget_bytes % kVmmPageBytes, 0ULL);
+    EXPECT_GE(f16.vram_moe_budget_bytes, static_cast<uint64_t>(8.15 * static_cast<double>(kGiB)));
+    EXPECT_LE(f16.vram_moe_budget_bytes, static_cast<uint64_t>(8.95 * static_cast<double>(kGiB)));
+    EXPECT_GE(f16.vram_kv_budget_bytes, kGiB);
+    EXPECT_GE(f16.pinned_ram_bytes, moe.moe.vram_experts_bytes);
+    EXPECT_EQ(f16.pinned_driver_ram_overhead_bytes,
+              pinned_driver_ram_overhead_bytes(f16.pinned_ram_bytes));
+    EXPECT_EQ(f16.vram_mmu_overhead_bytes, pinned_mmu_vram_overhead_bytes(f16.pinned_ram_bytes));
+    EXPECT_EQ(f16.vram_total_required_bytes, f16.vram_weights_bytes + f16.vram_moe_budget_bytes +
+                                                 f16.vram_kv_budget_bytes + f16.vram_gdn_bytes +
+                                                 f16.vram_runtime_overhead_bytes +
+                                                 f16.vram_mmu_overhead_bytes);
+    EXPECT_EQ(f16.vram_deficit_bytes, 0ULL);
+    EXPECT_EQ(f16.ram_deficit_bytes, 0ULL);
+
+    // 1b. Tighter 16 GB desktop with small requested KV (< 1.0 GiB @ B=1, ctx=32768) still reserves
+    //     >= 1.0 GiB KV headroom!
+    warp_model_config_t cfg_b1 = cfg;
+    cfg_b1.max_batch = 1U;
+    const warp_feasibility_t f16_b1 = MemoryGovernorCore::evaluate_feasibility(moe, b16, &cfg_b1);
+    EXPECT_EQ(f16_b1.feasible, 1U);
+    EXPECT_EQ(f16_b1.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
+    const uint64_t non_kv_vram = f16_b1.vram_weights_bytes + f16_b1.vram_moe_budget_bytes +
+                                 f16_b1.vram_gdn_bytes + f16_b1.vram_runtime_overhead_bytes +
+                                 f16_b1.vram_mmu_overhead_bytes;
+    EXPECT_GE(sat_sub_u64(f16_b1.vram_available_bytes, non_kv_vram), kGiB);
+
+    // 1c. Insufficient host pinned RAM (< 11.97 GiB + driver overhead) fails cleanly.
+    const BudgetSnapshot b16_tight_pin = make_budget(14856ULL, 732ULL, 48ULL, 8ULL);
+    const warp_feasibility_t f16_pin_fail =
+        MemoryGovernorCore::evaluate_feasibility(moe, b16_tight_pin, &cfg);
+    EXPECT_EQ(f16_pin_fail.feasible, 0U);
+    EXPECT_EQ(f16_pin_fail.infeasible_reason,
+              static_cast<uint32_t>(WARP_INFEASIBLE_HOST_PINNED_BUDGET));
+    EXPECT_GT(f16_pin_fail.ram_deficit_bytes, 0ULL);
+
+    // 2. 24 GB - 96 GB tiers -> FULL_RESIDENT with 0 B host expert mirror!
+    for (const uint64_t usable_mib : {22000ULL, 30000ULL, 46000ULL, 92000ULL}) {
+        const BudgetSnapshot b_hi = make_budget(usable_mib, 1272ULL, 64ULL, 32ULL);
+        const warp_feasibility_t f_hi = MemoryGovernorCore::evaluate_feasibility(moe, b_hi, &cfg);
+        EXPECT_EQ(f_hi.feasible, 1U) << "usable_mib=" << usable_mib;
+        EXPECT_EQ(f_hi.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT));
+        EXPECT_EQ(f_hi.vram_moe_budget_bytes, moe.moe.vram_experts_bytes);
+        EXPECT_LT(f_hi.pinned_ram_bytes, mib(64ULL)); // Staging only, 0 B expert mirror!
+    }
+
+    // 3. Explicit moe_vram_budget_bytes on 24 GB forces HYBRID_ELASTIC at exact 2 MiB-aligned cap.
+    const BudgetSnapshot b24 = make_budget(22000ULL, 1026ULL, 64ULL, 32ULL);
+    warp_model_config_t explicit_cfg = cfg;
+    explicit_cfg.moe_vram_budget_bytes = gib(6ULL);
+    const warp_feasibility_t f_exp =
+        MemoryGovernorCore::evaluate_feasibility(moe, b24, &explicit_cfg);
+    EXPECT_EQ(f_exp.feasible, 1U);
+    EXPECT_EQ(f_exp.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
+    EXPECT_EQ(f_exp.vram_moe_budget_bytes, gib(6ULL));
+    EXPECT_GE(f_exp.pinned_ram_bytes, moe.moe.vram_experts_bytes);
+
+    // Negative control: explicit moe_vram_budget_bytes < align_up_2m(blob_stride) (= 4 MiB) fails!
+    warp_model_config_t too_small_cfg = cfg;
+    too_small_cfg.moe_vram_budget_bytes = mib(2ULL);
+    const warp_feasibility_t f_small =
+        MemoryGovernorCore::evaluate_feasibility(moe, b24, &too_small_cfg);
+    EXPECT_EQ(f_small.feasible, 0U);
+    EXPECT_EQ(f_small.infeasible_reason, static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET));
+    EXPECT_GE(f_small.vram_deficit_bytes, mib(2ULL));
+    EXPECT_EQ(f_small.max_achievable_context_tokens, 0U);
+
+    // 4. Analytical max_achievable_context_tokens matches binary search oracle bit-for-bit on MoE.
+    EXPECT_EQ(f16.max_achievable_context_tokens,
+              binary_search_reference_solver(moe, b16, cfg, f16.recommended_kv_codec));
+    EXPECT_EQ(f_exp.max_achievable_context_tokens,
+              binary_search_reference_solver(moe, b24, explicit_cfg, f_exp.recommended_kv_codec));
+
+    // 5. RAM_PARKED on HYBRID_ELASTIC MoE does not double-park experts into HostMlocked.
+    warp_model_config_t park_cfg = cfg;
+    park_cfg.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
+    const warp_feasibility_t f_park = MemoryGovernorCore::evaluate_feasibility(moe, b16, &park_cfg);
+    EXPECT_EQ(f_park.feasible, 1U);
+    EXPECT_EQ(f_park.vram_moe_budget_bytes, 0ULL);
+    EXPECT_EQ(f_park.host_mlocked_bytes, moe.vram_weights_bytes);
+    EXPECT_GE(f_park.pinned_ram_bytes, moe.moe.vram_experts_bytes);
+
+    // 6. C-ABI round-trip preserves all 4 MoE spec fields.
+    const ModelFootprintSpec rt = ModelFootprintSpec::from_c(moe.to_c());
+    EXPECT_EQ(rt.moe.vram_experts_bytes, moe.moe.vram_experts_bytes);
+    EXPECT_EQ(rt.moe.layers, moe.moe.layers);
+    EXPECT_EQ(rt.moe.num_experts, moe.moe.num_experts);
+    EXPECT_EQ(rt.moe.blob_stride_bytes, moe.moe.blob_stride_bytes);
+}
+
+TEST(FeasibilityElasticMoETest, AutoMoeTightPinnedHostRecommendsFullResidentAndB1Fallback) {
+    const ModelFootprintSpec moe = make_elastic_moe_26b_spec();
+
+    // 1. Tight-pinned host (8 GiB < 11.97 GiB experts) on ~17.5 GiB usable VRAM:
+    //    FULL_RESIDENT fits smaller context (full_ctx > 0) while requested B=4, ctx=262144 exceeds
+    //    VRAM and HYBRID_ELASTIC fails host pinned budget (hybrid_ctx == 0).
+    //    MUST report recommended_profile == FULL_RESIDENT with FULL_RESIDENT's VRAM deficit!
+    const BudgetSnapshot b_tight_pin = make_budget(17500ULL, 732ULL, 48ULL, 8ULL);
+    warp_model_config_t cfg{};
+    cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+    cfg.max_batch = 4U;
+    cfg.max_context_tokens = 262144U;
+    cfg.max_chunk_tokens = 512U;
+
+    const warp_feasibility_t f = MemoryGovernorCore::evaluate_feasibility(moe, b_tight_pin, &cfg);
+    EXPECT_EQ(f.feasible, 0U);
+    EXPECT_EQ(f.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT));
+    EXPECT_EQ(f.infeasible_reason, static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET));
+    EXPECT_GT(f.vram_deficit_bytes, 0ULL);
+    EXPECT_EQ(f.ram_deficit_bytes, 0ULL);
+    EXPECT_GT(f.max_achievable_context_tokens, 0U);
+    EXPECT_EQ(f.recommended_residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(f.recommended_max_batch, 4U);
+    EXPECT_EQ(f.recommended_context_tokens, f.max_achievable_context_tokens);
+
+    warp_model_config_t rec_cfg = cfg;
+    rec_cfg.max_context_tokens = f.recommended_context_tokens;
+    const warp_feasibility_t f_rec =
+        MemoryGovernorCore::evaluate_feasibility(moe, b_tight_pin, &rec_cfg);
+    EXPECT_EQ(f_rec.feasible, 1U);
+    EXPECT_EQ(f_rec.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT));
+
+    // 2. B=1 recommendation fallback tries BOTH FULL_RESIDENT and HYBRID_ELASTIC:
+    //    With GDN state, B=4 fails FULL_RESIDENT VRAM even at ctx=1 (full_ctx == 0) AND tight
+    //    pinned RAM blocks HYBRID_ELASTIC at all batches (hybrid_ctx == 0), while B=1 FULL_RESIDENT
+    //    fits cleanly!
+    ModelFootprintSpec moe_gdn = moe;
+    moe_gdn.kv = make_qwen4exp_qsa_spec().kv;
+    moe_gdn.gdn = make_qwen4exp_qsa_spec().gdn;
+
+    const gdn::GdnConfig gdn_cfg{
+        .n_k_heads = static_cast<int>(moe_gdn.gdn.k_heads),
+        .n_v_heads = static_cast<int>(moe_gdn.gdn.v_heads),
+        .head_k_dim = static_cast<int>(moe_gdn.gdn.head_dim),
+        .head_v_dim = static_cast<int>(moe_gdn.gdn.head_dim),
+        .conv_kernel = static_cast<int>(moe_gdn.gdn.conv_kernel),
+    };
+    const uint64_t gdn_b1 =
+        gdn::gdn_vram_bytes(static_cast<int>(moe_gdn.gdn.layers), 1, 0, gdn_cfg);
+    const uint64_t gdn_b4 =
+        gdn::gdn_vram_bytes(static_cast<int>(moe_gdn.gdn.layers), 4, 0, gdn_cfg);
+    ASSERT_GT(gdn_b4, gdn_b1 + mib(128ULL));
+
+    const uint64_t arena_target_bytes =
+        moe_gdn.vram_weights_bytes + moe_gdn.moe.vram_experts_bytes + gdn_b1 + mib(128ULL);
+    const uint64_t overhead_mib = 732ULL;
+    const uint64_t usable_mib = (arena_target_bytes / kMiB) + overhead_mib;
+    const BudgetSnapshot b_b1_only = make_budget(usable_mib, overhead_mib, 48ULL, 8ULL);
+
+    warp_model_config_t cfg_gdn{};
+    cfg_gdn.struct_size = static_cast<uint32_t>(sizeof(cfg_gdn));
+    cfg_gdn.max_batch = 4U;
+    cfg_gdn.max_context_tokens = 32768U;
+    cfg_gdn.max_chunk_tokens = 512U;
+    cfg_gdn.flags = WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE;
+
+    const warp_feasibility_t f_b4 =
+        MemoryGovernorCore::evaluate_feasibility(moe_gdn, b_b1_only, &cfg_gdn);
+    EXPECT_EQ(f_b4.feasible, 0U);
+    EXPECT_EQ(f_b4.max_achievable_context_tokens, 0U);
+    EXPECT_EQ(f_b4.recommended_residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(f_b4.recommended_max_batch, 1U);
+    EXPECT_EQ(f_b4.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT));
+    EXPECT_GT(f_b4.recommended_context_tokens, 0U);
+
+    warp_model_config_t cfg_b1_rec = cfg_gdn;
+    cfg_b1_rec.max_batch = f_b4.recommended_max_batch;
+    cfg_b1_rec.max_context_tokens = f_b4.recommended_context_tokens;
+    const warp_feasibility_t f_b1_ok =
+        MemoryGovernorCore::evaluate_feasibility(moe_gdn, b_b1_only, &cfg_b1_rec);
+    EXPECT_EQ(f_b1_ok.feasible, 1U);
+    EXPECT_EQ(f_b1_ok.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT));
+}
+
+TEST(FeasibilityElasticMoETest, InspectWarpFileParsesExpertsSectionAndExpertsLayout) {
+    const std::filesystem::path tmp_warp =
+        std::filesystem::temp_directory_path() / "warp_test_feas_moe_inspect.warp";
+    std::error_code ec;
+    std::filesystem::remove(tmp_warp, ec);
+
+    const auto layout_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+        .codec = WarpCodec::INT4_SYM_G32,
+        .activation = MoeActivation::GeGlu,
+        .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+        .num_layers = 2U,
+        .num_experts = 4U,
+        .top_k = 2U,
+        .hidden_size = 256U,
+        .intermediate_size = 128U,
+        .norm_topk_prob = true,
+    });
+    ASSERT_TRUE(layout_res.ok()) << layout_res.error;
+    const MoeExpertBlobLayout& layout = *layout_res.value;
+    const std::string layout_json = serialize_moe_layout_json(layout);
+
+    const nlohmann::json meta = {
+        {"arch", "gemma4"},
+        {"pipeline", "A"},
+        {"embed_placement", "vram"},
+        {"hf_config",
+         {
+             {"model_type", "gemma4"},
+             {"vocab_size", 4096},
+             {"hidden_size", 256},
+             {"num_hidden_layers", 2},
+             {"num_attention_heads", 4},
+             {"num_key_value_heads", 2},
+             {"head_dim", 64},
+             {"max_position_embeddings", 32768},
+         }},
+        {"footprint",
+         {
+             {"dense", 4096},
+             {"experts", layout.total_experts_bytes},
+         }},
+    };
+    const std::string meta_str = meta.dump();
+    const std::vector<std::byte> dense_payload(4096U, std::byte{0x11});
+    const std::vector<std::byte> experts_payload(static_cast<size_t>(layout.total_experts_bytes),
+                                                 std::byte{0x22});
+
+    {
+        auto writer_res = WarpWriter::create(tmp_warp, WarpArchId::GEMMA4);
+        ASSERT_TRUE(writer_res.ok()) << writer_res.error;
+        WarpWriter& w = *writer_res.value;
+        ASSERT_TRUE(
+            w.write_section("meta", kWarpAlign4K,
+                            std::as_bytes(std::span<const char>(meta_str.data(), meta_str.size())))
+                .ok());
+        ASSERT_TRUE(w.write_section(kSectionExpertsLayout, kWarpAlign4K,
+                                    std::as_bytes(std::span<const char>(layout_json.data(),
+                                                                        layout_json.size())))
+                        .ok());
+        ASSERT_TRUE(w.write_section("dense", kWarpAlign2M, dense_payload).ok());
+        ASSERT_TRUE(w.write_section(kSectionExperts, kWarpAlign2M, experts_payload).ok());
+        ASSERT_TRUE(w.finalize().ok());
+    }
+
+    warp_feasibility_model_spec_t c_spec{};
+    c_spec.struct_size = static_cast<uint32_t>(sizeof(c_spec));
+    ASSERT_EQ(warp_feasibility_inspect_path(tmp_warp.c_str(), &c_spec), WARP_OK);
+    EXPECT_EQ(c_spec.vram_weights_bytes, kVmmPageBytes); // Fixed dense only!
+    EXPECT_EQ(c_spec.vram_experts_bytes, round_up_u64(layout.total_experts_bytes, kVmmPageBytes));
+    EXPECT_EQ(c_spec.moe_layers, layout.num_layers);
+    EXPECT_EQ(c_spec.moe_num_experts, layout.num_experts);
+    EXPECT_EQ(c_spec.moe_blob_stride_bytes, layout.blob_stride_bytes);
+
+    std::filesystem::remove(tmp_warp, ec);
 }
 
 } // namespace

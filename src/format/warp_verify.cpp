@@ -2,6 +2,7 @@
 
 #include "format_internal.hpp"
 #include "json_parse.hpp"
+#include "warp/moe_layout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -634,6 +635,276 @@ void verify_readout_section(int fd, std::span<const SectionEntry> active_section
                           static_cast<off_t>(readout_sec->stored_size), POSIX_FADV_DONTNEED);
 }
 
+Result<bool> verify_nvfp4_scale_range(int fd, uint64_t file_offset, uint64_t byte_len,
+                                      std::string_view label, std::vector<std::byte>& buf) {
+    const auto need = static_cast<size_t>(std::min<uint64_t>(kVerifyChunkBytes, byte_len));
+    if (buf.size() < need) {
+        buf.resize(need);
+    }
+    uint64_t done = 0ULL;
+    while (done < byte_len) {
+        const auto chunk = static_cast<size_t>(std::min<uint64_t>(byte_len - done, need));
+        if (int err = 0; !read_exact_pread(fd, buf.data(), chunk, file_offset + done, err)) {
+            const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
+            return Result<bool>::failure(
+                std::format("failed reading NVFP4_PLANES scales for {}: {}", label, detail));
+        }
+        for (size_t i = 0; i < chunk; ++i) {
+            if (const auto b = std::to_integer<uint8_t>(buf[i]); b > kWarpNvfp4ScaleMax) {
+                const uint64_t rel_off = done + i;
+                return Result<bool>::failure(std::format(
+                    "NVFP4_PLANES {} contains forbidden UE4M3 scale byte 0x{:02X} (> 0x7E) at "
+                    "scales offset {} (file offset {})",
+                    label, b, rel_off, file_offset + rel_off));
+            }
+        }
+        done += chunk;
+    }
+    return Result<bool>::success(true);
+}
+
+void verify_moe_prof_section(int fd, const SectionEntry* prof_sec,
+                             const MoeExpertBlobLayout& layout, std::vector<std::string>& errors) {
+    if (prof_sec == nullptr) {
+        errors.emplace_back("MoE file with 'experts.layout' is missing required 'experts.prof' "
+                            "section");
+        return;
+    }
+    if (prof_sec->alignment != kWarpAlign4K) {
+        errors.push_back(std::format("experts.prof section must use ALIGN_4K alignment (got {})",
+                                     prof_sec->alignment));
+    }
+    if (prof_sec->size > kMaxWarpTextSectionBytes) {
+        errors.emplace_back("experts.prof section exceeds maximum allowed size (64 MiB)");
+        return;
+    }
+    std::vector<std::byte> prof_bytes(static_cast<size_t>(prof_sec->size));
+    int err = 0;
+    const bool read_ok =
+        read_exact_pread(fd, prof_bytes.data(), prof_sec->size, prof_sec->offset, err);
+    (void)::posix_fadvise(fd, static_cast<off_t>(prof_sec->offset),
+                          static_cast<off_t>(prof_sec->stored_size), POSIX_FADV_DONTNEED);
+    if (!read_ok) {
+        const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
+        errors.push_back("failed to read section 'experts.prof': " + detail);
+        return;
+    }
+    if (auto parsed = parse_moe_prof(prof_bytes, layout.num_layers, layout.num_experts);
+        !parsed.ok()) {
+        errors.push_back(std::move(parsed.error));
+    }
+}
+
+void verify_moe_experts_scales_section(int fd, const SectionEntry* scales_sec,
+                                       const MoeExpertBlobLayout& layout,
+                                       std::vector<std::byte>& buf,
+                                       std::vector<std::string>& errors) {
+    if (layout.codec != WarpCodec::NVFP4_PLANES) {
+        if (scales_sec != nullptr) {
+            errors.push_back(std::format("{} MoE file must not contain 'experts.scales' section",
+                                         warp_codec_name(layout.codec)));
+        }
+        return;
+    }
+    if (scales_sec == nullptr) {
+        errors.emplace_back("NVFP4_PLANES MoE file is missing required 'experts.scales' section");
+        return;
+    }
+    if (scales_sec->alignment != kWarpAlign4K) {
+        errors.push_back(std::format("experts.scales section must use ALIGN_4K alignment (got {})",
+                                     scales_sec->alignment));
+    }
+    if (scales_sec->size != layout.experts_scales_bytes) {
+        errors.push_back(
+            std::format("experts.scales section size ({}) does not match expected ({})",
+                        scales_sec->size, layout.experts_scales_bytes));
+        return;
+    }
+
+    const uint64_t total_bytes = scales_sec->size;
+    const auto chunk_cap = static_cast<size_t>(
+        std::min<uint64_t>(kVerifyChunkBytes - (kVerifyChunkBytes % sizeof(float)), total_bytes));
+    if (buf.size() < chunk_cap) {
+        buf.resize(chunk_cap);
+    }
+
+    uint64_t done = 0ULL;
+    bool failed = false;
+    while (done < total_bytes && !failed) {
+        const auto chunk = static_cast<size_t>(std::min<uint64_t>(total_bytes - done, chunk_cap));
+        if (int err = 0; !read_exact_pread(fd, buf.data(), chunk, scales_sec->offset + done, err)) {
+            const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
+            errors.push_back("failed reading experts.scales section: " + detail);
+            break;
+        }
+        const std::span<const std::byte> chunk_bytes(buf.data(), chunk);
+        for (size_t off = 0U; off + sizeof(float) <= chunk_bytes.size(); off += sizeof(float)) {
+            float val = 0.0F;
+            std::memcpy(&val, chunk_bytes.subspan(off, sizeof(val)).data(), sizeof(val));
+            if (!std::isfinite(val) || val <= 0.0F) {
+                const uint64_t flat_idx = (done + off) / sizeof(float);
+                const uint64_t expert_flat = flat_idx / kWarpMoeNvfp4GlobalScalesPerExpert;
+                const uint64_t proj_idx = flat_idx % kWarpMoeNvfp4GlobalScalesPerExpert;
+                const uint64_t layer = expert_flat / layout.num_experts;
+                const uint64_t expert = expert_flat % layout.num_experts;
+                errors.push_back(std::format(
+                    "experts.scales[layer={}, expert={}, proj={}] must be finite positive float "
+                    "(got {}, file offset {})",
+                    layer, expert, proj_idx, val, scales_sec->offset + done + off));
+                failed = true;
+                break;
+            }
+        }
+        done += chunk;
+    }
+    (void)::posix_fadvise(fd, static_cast<off_t>(scales_sec->offset),
+                          static_cast<off_t>(scales_sec->stored_size), POSIX_FADV_DONTNEED);
+}
+
+Result<bool> verify_single_moe_expert_blob(int fd, uint64_t blob_base,
+                                           const MoeExpertBlobLayout& layout, uint32_t layer,
+                                           uint32_t expert, std::vector<std::byte>& buf) {
+    if (layout.codec == WarpCodec::NVFP4_PLANES) {
+        struct ScalePlane {
+            std::string_view name;
+            uint64_t offset;
+            uint64_t bytes;
+        };
+        const std::array<ScalePlane, 2> planes{
+            {
+                {
+                    .name = "gate_up.scales",
+                    .offset = layout.planes.gate_scales_offset,
+                    .bytes = layout.planes.gate_up_scales_bytes,
+                },
+                {
+                    .name = "down.scales",
+                    .offset = layout.planes.down_scales_offset,
+                    .bytes = layout.planes.down_scales_bytes,
+                },
+            },
+        };
+        for (const ScalePlane& plane : planes) {
+            const std::string label =
+                std::format("experts[layer={}, expert={}].{}", layer, expert, plane.name);
+            if (auto r =
+                    verify_nvfp4_scale_range(fd, blob_base + plane.offset, plane.bytes, label, buf);
+                !r.ok()) {
+                return r;
+            }
+        }
+    }
+
+    if (layout.tail_pad_bytes > 0ULL) {
+        const std::string label =
+            std::format("experts[layer={}, expert={}] tail padding", layer, expert);
+        if (auto z = verify_zero_range(fd, blob_base + layout.payload_bytes, layout.tail_pad_bytes,
+                                       label, buf);
+            !z.ok()) {
+            return z;
+        }
+    }
+    return Result<bool>::success(true);
+}
+
+void verify_moe_experts_payload(int fd, const SectionEntry& experts_sec,
+                                const MoeExpertBlobLayout& layout, std::vector<std::byte>& buf,
+                                std::vector<std::string>& errors) {
+    if (layout.tail_pad_bytes == 0ULL && layout.codec != WarpCodec::NVFP4_PLANES) {
+        return;
+    }
+
+    const uint64_t sec_end = experts_sec.offset + experts_sec.stored_size;
+    uint64_t evicted_up_to = experts_sec.offset;
+    auto evict_tail = [fd, &evicted_up_to, sec_end]() noexcept {
+        if (sec_end > evicted_up_to) {
+            (void)::posix_fadvise(fd, static_cast<off_t>(evicted_up_to),
+                                  static_cast<off_t>(sec_end - evicted_up_to), POSIX_FADV_DONTNEED);
+            evicted_up_to = sec_end;
+        }
+    };
+
+    const uint64_t total_experts =
+        static_cast<uint64_t>(layout.num_layers) * static_cast<uint64_t>(layout.num_experts);
+    for (uint64_t flat = 0ULL; flat < total_experts; ++flat) {
+        const auto layer = static_cast<uint32_t>(flat / layout.num_experts);
+        const auto expert = static_cast<uint32_t>(flat % layout.num_experts);
+        const uint64_t blob_base = experts_sec.offset + layout.expert_blob_offset(layer, expert);
+
+        if (auto res = verify_single_moe_expert_blob(fd, blob_base, layout, layer, expert, buf);
+            !res.ok()) {
+            errors.push_back(std::move(res.error));
+            evict_tail();
+            return;
+        }
+
+        if (const uint64_t blob_end = blob_base + layout.blob_stride_bytes;
+            blob_end > evicted_up_to && (blob_end - evicted_up_to) >= kVerifyEvictWindowBytes) {
+            (void)::posix_fadvise(fd, static_cast<off_t>(evicted_up_to),
+                                  static_cast<off_t>(blob_end - evicted_up_to),
+                                  POSIX_FADV_DONTNEED);
+            evicted_up_to = blob_end;
+        }
+    }
+    evict_tail();
+}
+
+void verify_moe_sections(int fd, std::span<const SectionEntry> active_sections, bool full_mode,
+                         std::vector<std::byte>& buf, std::vector<std::string>& errors) {
+    const SectionEntry* layout_sec = find_active_section(active_sections, kSectionExpertsLayout);
+    const SectionEntry* experts_sec = find_active_section(active_sections, kSectionExperts);
+    const SectionEntry* scales_sec = find_active_section(active_sections, kSectionExpertsScales);
+    const SectionEntry* prof_sec = find_active_section(active_sections, kSectionExpertsProf);
+    if (layout_sec == nullptr && experts_sec == nullptr && scales_sec == nullptr &&
+        prof_sec == nullptr) {
+        return;
+    }
+    if (layout_sec == nullptr) {
+        errors.emplace_back("MoE sections require 'experts.layout'");
+        return;
+    }
+    if (layout_sec->alignment != kWarpAlign4K) {
+        errors.push_back(std::format("experts.layout section must use ALIGN_4K alignment (got {})",
+                                     layout_sec->alignment));
+    }
+
+    auto layout_text = read_section_text_fd(fd, *layout_sec);
+    if (!layout_text.ok()) {
+        errors.push_back(std::move(layout_text.error));
+        return;
+    }
+    auto layout_res = parse_moe_layout_json(*layout_text.value);
+    if (!layout_res.ok()) {
+        errors.push_back(std::move(layout_res.error));
+        return;
+    }
+    const MoeExpertBlobLayout& layout = *layout_res.value;
+
+    bool experts_size_valid = false;
+    if (experts_sec == nullptr) {
+        errors.emplace_back("MoE file with 'experts.layout' is missing required 'experts' section");
+    } else {
+        if (experts_sec->alignment != kWarpAlign2M) {
+            errors.push_back(std::format("experts section must use ALIGN_2M alignment (got {})",
+                                         experts_sec->alignment));
+        }
+        if (experts_sec->size != layout.total_experts_bytes) {
+            errors.push_back(std::format(
+                "experts section size ({}) does not match experts.layout total_experts_bytes ({})",
+                experts_sec->size, layout.total_experts_bytes));
+        } else {
+            experts_size_valid = true;
+        }
+    }
+
+    verify_moe_experts_scales_section(fd, scales_sec, layout, buf, errors);
+    verify_moe_prof_section(fd, prof_sec, layout, errors);
+
+    if (full_mode && experts_size_valid) {
+        verify_moe_experts_payload(fd, *experts_sec, layout, buf, errors);
+    }
+}
+
 void verify_meta_and_index(int fd, uint32_t arch_id, std::span<const SectionEntry> active_sections,
                            VerifyReport& report, std::optional<WarpTensorIndex>& out_index,
                            std::optional<size_t>& out_readout_code_count) {
@@ -1017,6 +1288,7 @@ VerifyReport verify_warp_file(const std::filesystem::path& path, const VerifyOpt
     std::vector<std::byte> io_buf;
     verify_readout_section(fd.get(), active_sections, parsed_index, meta_readout_code_count,
                            !options.quick, io_buf, report.errors);
+    verify_moe_sections(fd.get(), active_sections, !options.quick, io_buf, report.errors);
 
     if (!options.quick) {
         (void)::posix_fadvise(fd.get(), 0, 0, POSIX_FADV_SEQUENTIAL);

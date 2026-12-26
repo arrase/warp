@@ -1,4 +1,5 @@
 #include "golden.hpp"
+#include "warp/moe_layout.hpp"
 #include "warp/safetensors.hpp"
 #include "warp/warp_convert.hpp"
 #include "warp/warp_format.hpp"
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
@@ -384,8 +386,8 @@ TEST(WarpConvertNegativeTest, RejectsInvalidCheckpoints) {
     ScopedTempDir tmp(std::filesystem::current_path());
     const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
 
-    // Unsupported model_type (e.g. llama or unimplemented gemma4 MoE).
-    for (const std::string_view bad_type : {"llama", "gemma4"}) {
+    // Unsupported model_type (e.g. llama or not-yet-wired qwen4exp).
+    for (const std::string_view bad_type : {"llama", "qwen4exp"}) {
         const auto dir = tmp.path / ("bad_arch_" + std::string(bad_type));
         write_synthetic_gemma4_checkpoint(dir, tensors, false);
         write_text_file(
@@ -542,13 +544,14 @@ TEST(CliParserTest, ParsesConvertAndVerifyArguments) {
         EXPECT_FALSE(res.options.convert.mxfp8_lm_head);
     }
 
-    // warp-convert --mxfp8-lm-head, Phase 10 flags & usage text.
+    // warp-convert --mxfp8-lm-head, Phase 10/14 flags & usage text.
     {
-        const std::array<std::string_view, 14> args{
+        const std::array<std::string_view, 16> args{
             "--input",           "/tmp/hf",
             "--output",          "/tmp/out.warp",
             "--mxfp8-lm-head",   "--fuse-gate-up",
             "--calibration-dir", "/tmp/cal",
+            "--expert-profile",  "/tmp/exp.prof",
             "--nvfp4-method",    "4over6",
             "--fp8-method",      "mse",
             "--device",          "2",
@@ -558,11 +561,13 @@ TEST(CliParserTest, ParsesConvertAndVerifyArguments) {
         EXPECT_TRUE(res.options.convert.mxfp8_lm_head);
         EXPECT_TRUE(res.options.convert.fuse_gate_up);
         EXPECT_EQ(res.options.convert.calibration_dir, "/tmp/cal");
+        EXPECT_EQ(res.options.convert.expert_profile_path, "/tmp/exp.prof");
         EXPECT_EQ(res.options.convert.nvfp4_method, Nvfp4QuantMethod::FourOverSix);
         EXPECT_EQ(res.options.convert.fp8_method, Fp8QuantMethod::Mse);
         EXPECT_EQ(res.options.convert.device_index, 2);
         EXPECT_NE(convert_cli_usage().find("--mxfp8-lm-head"), std::string_view::npos);
         EXPECT_NE(convert_cli_usage().find("--calibration-dir"), std::string_view::npos);
+        EXPECT_NE(convert_cli_usage().find("--expert-profile"), std::string_view::npos);
         EXPECT_NE(convert_cli_usage().find("--nvfp4-method"), std::string_view::npos);
         EXPECT_NE(convert_cli_usage().find("--fp8-method"), std::string_view::npos);
         EXPECT_NE(convert_cli_usage().find("--device"), std::string_view::npos);
@@ -1644,6 +1649,474 @@ TEST(CliExecutablesTest, EndToEndWarpConvertAndWarpVerifyBinaries) {
     EXPECT_NE(run_process({WARP_VERIFY_BIN, out_warp.string()}), 0);
 }
 #endif
+
+SyntheticTensor make_stacked_qat_3d_bf16_tensor(std::string name, uint64_t num_experts, uint64_t n,
+                                                uint64_t k, uint64_t seed) {
+    SyntheticTensor out;
+    out.name = std::move(name);
+    out.dtype = DType::BF16;
+    out.shape = {num_experts, n, k};
+    const size_t expert_bytes = static_cast<size_t>(n * k * sizeof(uint16_t));
+    out.raw_bytes.reserve(static_cast<size_t>(num_experts) * expert_bytes);
+    out.expected_f64.reserve(static_cast<size_t>(num_experts * n * k));
+
+    for (uint64_t e = 0; e < num_experts; ++e) {
+        SyntheticTensor slice = make_qat_bf16_tensor("slice", n, k, seed + (e * 17ULL), e == 0ULL);
+        out.raw_bytes.insert(out.raw_bytes.end(), slice.raw_bytes.begin(), slice.raw_bytes.end());
+        out.expected_f64.insert(out.expected_f64.end(), slice.expected_f64.begin(),
+                                slice.expected_f64.end());
+    }
+    return out;
+}
+
+std::vector<SyntheticTensor> build_synthetic_gemma4_moe_tensors() {
+    constexpr uint64_t kVocab = 64U;
+    constexpr uint64_t kHidden = 128U;
+    constexpr uint64_t kDenseInter = 128U;
+    constexpr uint64_t kMoeInter = 64U;
+    constexpr uint64_t kNumExperts = 4U;
+    constexpr uint64_t kHeadDim = 64U;
+    constexpr uint64_t kQRows = 128U;
+    constexpr uint64_t kKvRows = 64U;
+
+    std::vector<SyntheticTensor> tensors;
+    tensors.push_back(
+        make_bf16_tensor("model.language_model.embed_tokens.weight", {kVocab, kHidden}, 1U));
+
+    for (uint64_t layer = 0; layer < 2U; ++layer) {
+        const std::string p = std::format("model.language_model.layers.{}.", layer);
+        const uint64_t base_seed = 100U + (layer * 50U);
+
+        tensors.push_back(
+            layer == 0U ? make_f32_tensor(p + "input_layernorm.weight", {kHidden}, base_seed)
+                        : make_bf16_tensor(p + "input_layernorm.weight", {kHidden}, base_seed));
+        tensors.push_back(make_qat_bf16_tensor(p + "self_attn.q_proj.weight", kQRows, kHidden,
+                                               base_seed + 1U, layer == 0U));
+        tensors.push_back(
+            make_qat_bf16_tensor(p + "self_attn.k_proj.weight", kKvRows, kHidden, base_seed + 2U));
+        if (layer == 0U) {
+            tensors.push_back(make_qat_bf16_tensor(p + "self_attn.v_proj.weight", kKvRows, kHidden,
+                                                   base_seed + 3U));
+        }
+        tensors.push_back(
+            make_bf16_tensor(p + "self_attn.q_norm.weight", {kHeadDim}, base_seed + 4U));
+        tensors.push_back(
+            make_bf16_tensor(p + "self_attn.k_norm.weight", {kHeadDim}, base_seed + 5U));
+        tensors.push_back(
+            make_qat_bf16_tensor(p + "self_attn.o_proj.weight", kHidden, kQRows, base_seed + 6U));
+        tensors.push_back(
+            make_bf16_tensor(p + "post_attention_layernorm.weight", {kHidden}, base_seed + 7U));
+        tensors.push_back(
+            make_bf16_tensor(p + "pre_feedforward_layernorm.weight", {kHidden}, base_seed + 8U));
+        tensors.push_back(
+            make_qat_bf16_tensor(p + "mlp.gate_proj.weight", kDenseInter, kHidden, base_seed + 9U));
+        tensors.push_back(
+            make_qat_bf16_tensor(p + "mlp.up_proj.weight", kDenseInter, kHidden, base_seed + 10U));
+        tensors.push_back(make_qat_bf16_tensor(p + "mlp.down_proj.weight", kHidden, kDenseInter,
+                                               base_seed + 11U));
+        tensors.push_back(make_bf16_tensor(p + "post_feedforward_layernorm_1.weight", {kHidden},
+                                           base_seed + 12U));
+        tensors.push_back(
+            make_bf16_tensor(p + "router.proj.weight", {kNumExperts, kHidden}, base_seed + 13U));
+        tensors.push_back(make_f32_tensor(p + "router.scale", {kHidden}, base_seed + 14U));
+        tensors.push_back(
+            make_f32_tensor(p + "router.per_expert_scale", {kNumExperts}, base_seed + 15U));
+        tensors.push_back(
+            make_bf16_tensor(p + "pre_feedforward_layernorm_2.weight", {kHidden}, base_seed + 16U));
+        tensors.push_back(make_bf16_tensor(p + "post_feedforward_layernorm_2.weight", {kHidden},
+                                           base_seed + 17U));
+        tensors.push_back(
+            make_bf16_tensor(p + "post_feedforward_layernorm.weight", {kHidden}, base_seed + 18U));
+        tensors.push_back(make_f32_tensor(p + "layer_scalar", {1U}, base_seed + 19U));
+
+        // 3D stacked routed expert tensors (NO .weight suffix, matching HF checkpoint).
+        tensors.push_back(make_stacked_qat_3d_bf16_tensor(
+            p + "experts.gate_up_proj", kNumExperts, kMoeInter * 2U, kHidden, base_seed + 20U));
+        tensors.push_back(make_stacked_qat_3d_bf16_tensor(p + "experts.down_proj", kNumExperts,
+                                                          kHidden, kMoeInter, base_seed + 30U));
+    }
+
+    tensors.push_back(make_bf16_tensor("model.language_model.norm.weight", {kHidden}, 250U));
+
+    // Vision tensors covering every skipped prefix in Phase 14.
+    tensors.push_back(
+        make_bf16_tensor("model.vision_tower.encoder.layers.0.weight", {32U, 32U}, 300U));
+    tensors.push_back(
+        make_bf16_tensor("model.embed_vision.embedding_projection.weight", {32U, 32U}, 301U));
+    tensors.push_back(make_bf16_tensor("vision_tower.patch_embed.weight", {32U, 32U}, 302U));
+    tensors.push_back(make_bf16_tensor("embed_vision.proj.weight", {32U, 32U}, 303U));
+    tensors.push_back(make_bf16_tensor("visual.patch_embed.weight", {32U, 32U}, 304U));
+    tensors.push_back(make_bf16_tensor("model.visual.blocks.0.weight", {32U, 32U}, 305U));
+    return tensors;
+}
+
+void write_synthetic_gemma4_moe_checkpoint(const std::filesystem::path& dir,
+                                           std::span<const SyntheticTensor> tensors, bool sharded) {
+    std::filesystem::create_directories(dir);
+    const nlohmann::json config{
+        {"model_type", "gemma4"},
+        {"tie_word_embeddings", true},
+        {"text_config",
+         {
+             {"model_type", "gemma4_text"},
+             {"enable_moe_block", true},
+             {"num_hidden_layers", 2},
+             {"hidden_size", 128},
+             {"intermediate_size", 128},
+             {"num_experts", 4},
+             {"top_k_experts", 2},
+             {"moe_intermediate_size", 64},
+             {"head_dim", 64},
+             {"global_head_dim", 64},
+             {"num_attention_heads", 2},
+             {"num_key_value_heads", 1},
+             {"num_global_key_value_heads", 1},
+             {"vocab_size", 64},
+             {"attention_k_eq_v", true},
+             {"tie_word_embeddings", true},
+             {"layer_types", {"sliding_attention", "full_attention"}},
+         }},
+    };
+    write_text_file(dir / "config.json", config.dump(2));
+    write_text_file(
+        dir / "tokenizer.json",
+        R"({"version":"1.0","model":{"type":"BPE","vocab":{"<pad>":0,"<eos>":1,"<bos>":2,"▁hello":3}},"added_tokens":[{"id":0,"content":"<pad>","special":true},{"id":1,"content":"<eos>","special":true},{"id":2,"content":"<bos>","special":true}]})");
+    write_text_file(dir / "tokenizer_config.json", R"({"bos_token":"<bos>","eos_token":"<eos>"})");
+    write_text_file(dir / "generation_config.json", R"({"bos_token_id":2,"eos_token_id":[1,106]})");
+
+    if (!sharded) {
+        write_safetensors_file(dir / "model.safetensors", tensors);
+        return;
+    }
+
+    const size_t split = tensors.size() / 2U;
+    write_safetensors_file(dir / "model-00001-of-00002.safetensors", tensors.subspan(0, split));
+    write_safetensors_file(dir / "model-00002-of-00002.safetensors", tensors.subspan(split));
+    nlohmann::json weight_map = nlohmann::json::object();
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        weight_map[tensors[i].name] =
+            (i < split) ? "model-00001-of-00002.safetensors" : "model-00002-of-00002.safetensors";
+    }
+    write_text_file(dir / "model.safetensors.index.json",
+                    nlohmann::json({{"weight_map", std::move(weight_map)}}).dump(2));
+}
+
+TEST(WarpConvertGemma4MoeTest, Converts3DStackedExpertsUniformFallbackVisionSkipAndRoundtrip) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_moe_tensors();
+    StringMap<const SyntheticTensor*> by_name;
+    for (const SyntheticTensor& t : tensors) {
+        by_name.emplace(t.name, &t);
+    }
+
+    const auto single_dir = tmp.path / "moe_single";
+    const auto sharded_dir = tmp.path / "moe_sharded";
+    write_synthetic_gemma4_moe_checkpoint(single_dir, tensors, false);
+    write_synthetic_gemma4_moe_checkpoint(sharded_dir, tensors, true);
+
+    const auto single_warp = tmp.path / "moe_single.warp";
+    const auto sharded_warp = tmp.path / "moe_sharded.warp";
+
+    ConvertOptions opts;
+    opts.input_dir = single_dir;
+    opts.output_path = single_warp;
+    opts.num_threads = 2U;
+    const auto single_res = convert_hf_to_warp(opts);
+    ASSERT_TRUE(single_res.ok()) << single_res.error;
+    EXPECT_EQ(single_res.value->arch_id, WarpArchId::GEMMA4);
+    EXPECT_EQ(single_res.value->model_id, "gemma4:26b-a4b-it-qat");
+    // meta, tokenizer, tensors.index, experts.layout, experts.prof (4K) + embeddings, dense, experts (2M)
+    EXPECT_EQ(single_res.value->section_count, 8U);
+    // 1 embed + 2 * 17 layer tensors + 1 final norm = 36
+    EXPECT_EQ(single_res.value->tensor_count, 36U);
+    EXPECT_EQ(single_res.value->quantized_tensors, 8U);
+
+    opts.input_dir = sharded_dir;
+    opts.output_path = sharded_warp;
+    const auto sharded_res = convert_hf_to_warp(opts);
+    ASSERT_TRUE(sharded_res.ok()) << sharded_res.error;
+    EXPECT_EQ(single_res.value->header_sha256_hex, sharded_res.value->header_sha256_hex);
+    EXPECT_EQ(single_res.value->file_size, sharded_res.value->file_size);
+
+    const VerifyReport quick = verify_warp_file(single_warp, VerifyOptions{.quick = true});
+    ASSERT_TRUE(quick.valid) << verify_report_to_text(quick);
+    const VerifyReport full =
+        verify_warp_file(single_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+    ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+    auto wf_res = WarpFile::open(single_warp);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    const WarpFile& wf = *wf_res.value;
+
+    // Verify section ordering and absence of zero-size experts.scales for INT4_SYM_G32.
+    ASSERT_EQ(wf.sections().size(), 8U);
+    EXPECT_EQ(section_entry_name(wf.sections()[0]), "meta");
+    EXPECT_EQ(section_entry_name(wf.sections()[1]), "tokenizer");
+    EXPECT_EQ(section_entry_name(wf.sections()[2]), "tensors.index");
+    EXPECT_EQ(section_entry_name(wf.sections()[3]), kSectionExpertsLayout);
+    EXPECT_EQ(section_entry_name(wf.sections()[4]), kSectionExpertsProf);
+    EXPECT_EQ(section_entry_name(wf.sections()[5]), "embeddings");
+    EXPECT_EQ(section_entry_name(wf.sections()[6]), "dense");
+    EXPECT_EQ(section_entry_name(wf.sections()[7]), kSectionExperts);
+    EXPECT_EQ(wf.find_section(kSectionExpertsScales), nullptr);
+
+    // Check meta capabilities and footprint.
+    auto meta_text = wf.read_section_text("meta");
+    ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+    const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+    EXPECT_EQ(meta.at("arch").get<std::string>(), "gemma4");
+    EXPECT_FALSE(meta.at("capabilities").at("vision").get<bool>());
+    EXPECT_TRUE(meta.at("capabilities").at("moe").get<bool>());
+    EXPECT_FALSE(meta.at("footprint").contains(std::string(kSectionExpertsScales)));
+
+    // Check tensors.index: zero vision tensors, zero routed experts, unquantized router & norms.
+    auto idx_res = wf.load_tensor_index();
+    ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+    const WarpTensorIndex& idx = *idx_res.value;
+    for (const WarpTensorDesc& desc : idx.tensors) {
+        EXPECT_EQ(desc.name.find("vision_tower"), std::string::npos) << desc.name;
+        EXPECT_EQ(desc.name.find("embed_vision"), std::string::npos) << desc.name;
+        EXPECT_EQ(desc.name.find("visual"), std::string::npos) << desc.name;
+        EXPECT_EQ(desc.name.find(".experts."), std::string::npos) << desc.name;
+    }
+    const WarpTensorDesc* router_proj0 =
+        idx.find("model.language_model.layers.0.router.proj.weight");
+    const WarpTensorDesc* router_scale0 = idx.find("model.language_model.layers.0.router.scale");
+    const WarpTensorDesc* router_pes0 =
+        idx.find("model.language_model.layers.0.router.per_expert_scale");
+    ASSERT_NE(router_proj0, nullptr);
+    ASSERT_NE(router_scale0, nullptr);
+    ASSERT_NE(router_pes0, nullptr);
+    EXPECT_EQ(router_proj0->codec, WarpCodec::BF16);
+    EXPECT_EQ(router_scale0->codec, WarpCodec::F32);
+    EXPECT_EQ(router_pes0->codec, WarpCodec::F32);
+    EXPECT_NE(idx.find("model.language_model.layers.0.self_attn.qkv_proj.weight"), nullptr);
+    EXPECT_NE(idx.find("model.language_model.layers.1.self_attn.qk_proj.weight"), nullptr);
+
+    // Check experts.layout and uniform experts.prof round-trip.
+    auto layout_text = wf.read_section_text(kSectionExpertsLayout);
+    ASSERT_TRUE(layout_text.ok()) << layout_text.error;
+    auto parsed_layout = parse_moe_layout_json(*layout_text.value);
+    ASSERT_TRUE(parsed_layout.ok()) << parsed_layout.error;
+    const MoeExpertBlobLayout& layout = *parsed_layout.value;
+    EXPECT_EQ(layout.codec, WarpCodec::INT4_SYM_G32);
+    EXPECT_EQ(layout.activation, MoeActivation::GeGlu);
+    EXPECT_EQ(layout.router_policy, MoeRouterPolicy::PreNormScaledSoftmax);
+    EXPECT_EQ(layout.blob_stride_bytes % kWarpAlign4K, 0ULL);
+    EXPECT_GT(layout.tail_pad_bytes, 0ULL);
+
+    auto prof_bytes = wf.read_section_bytes(kSectionExpertsProf);
+    ASSERT_TRUE(prof_bytes.ok()) << prof_bytes.error;
+    auto parsed_prof = parse_moe_prof(*prof_bytes.value, layout.num_layers, layout.num_experts);
+    ASSERT_TRUE(parsed_prof.ok()) << parsed_prof.error;
+    EXPECT_EQ(parsed_prof.value->flags, kWarpMoeProfFlagUniform);
+    for (float f : parsed_prof.value->frequencies) {
+        EXPECT_FLOAT_EQ(f, 0.25F);
+    }
+
+    // Bit-exact round-trip check for EVERY expert's gate, up, and down matrices plus zero tail-pad.
+    auto experts_bytes = wf.read_section_bytes(kSectionExperts);
+    ASSERT_TRUE(experts_bytes.ok()) << experts_bytes.error;
+    ASSERT_EQ(experts_bytes.value->size(), layout.total_experts_bytes);
+
+    const Tolerances exact_tol{
+        .max_abs_err = 0.0,
+        .max_rel_l2_err = 0.0,
+        .min_cosine_similarity = 1.0,
+    };
+    for (uint32_t layer = 0U; layer < layout.num_layers; ++layer) {
+        const SyntheticTensor& gu_src =
+            *by_name.at(std::format("model.language_model.layers.{}.experts.gate_up_proj", layer));
+        const SyntheticTensor& dn_src =
+            *by_name.at(std::format("model.language_model.layers.{}.experts.down_proj", layer));
+        const size_t gate_elems = static_cast<size_t>(
+            static_cast<uint64_t>(layout.intermediate_size) * layout.hidden_size);
+        const size_t dn_elems = static_cast<size_t>(static_cast<uint64_t>(layout.hidden_size) *
+                                                    layout.intermediate_size);
+
+        for (uint32_t e = 0U; e < layout.num_experts; ++e) {
+            const std::byte* blob =
+                experts_bytes.value->data() + layout.expert_blob_offset(layer, e);
+
+            // Tail padding must be strictly all-zero.
+            for (uint64_t p = layout.payload_bytes; p < layout.blob_stride_bytes; ++p) {
+                EXPECT_EQ(blob[p], std::byte{0}) << "layer=" << layer << " e=" << e << " p=" << p;
+            }
+
+            // Gate sub-plane.
+            const auto gate_codes = std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(blob + layout.planes.gate_codes_offset),
+                static_cast<size_t>(layout.planes.gate_codes_bytes));
+            const auto gate_scales = std::span<const uint16_t>(
+                reinterpret_cast<const uint16_t*>(blob + layout.planes.gate_scales_offset),
+                static_cast<size_t>(layout.planes.gate_scales_bytes / sizeof(uint16_t)));
+            auto gate_dq = dequantize_int4_sym_g32(gate_codes, gate_scales,
+                                                   layout.intermediate_size, layout.hidden_size);
+            ASSERT_TRUE(gate_dq.ok()) << gate_dq.error;
+            const auto gate_ref = std::span<const double>(gu_src.expected_f64)
+                                      .subspan(e * 2U * gate_elems, gate_elems);
+            const std::array<uint64_t, 2> gate_shape{layout.intermediate_size, layout.hidden_size};
+            EXPECT_TRUE(
+                compare_tensors(gate_ref, floats_to_doubles(*gate_dq.value), gate_shape, exact_tol)
+                    .passed);
+
+            // Up sub-plane.
+            const auto up_codes = std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(blob + layout.planes.up_codes_offset),
+                static_cast<size_t>(layout.planes.up_codes_bytes));
+            const auto up_scales = std::span<const uint16_t>(
+                reinterpret_cast<const uint16_t*>(blob + layout.planes.up_scales_offset),
+                static_cast<size_t>(layout.planes.up_scales_bytes / sizeof(uint16_t)));
+            auto up_dq = dequantize_int4_sym_g32(up_codes, up_scales, layout.intermediate_size,
+                                                 layout.hidden_size);
+            ASSERT_TRUE(up_dq.ok()) << up_dq.error;
+            const auto up_ref = std::span<const double>(gu_src.expected_f64)
+                                    .subspan((e * 2U * gate_elems) + gate_elems, gate_elems);
+            EXPECT_TRUE(
+                compare_tensors(up_ref, floats_to_doubles(*up_dq.value), gate_shape, exact_tol)
+                    .passed);
+
+            // Down sub-plane.
+            const auto dn_codes = std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(blob + layout.planes.down_codes_offset),
+                static_cast<size_t>(layout.planes.down_codes_bytes));
+            const auto dn_scales = std::span<const uint16_t>(
+                reinterpret_cast<const uint16_t*>(blob + layout.planes.down_scales_offset),
+                static_cast<size_t>(layout.planes.down_scales_bytes / sizeof(uint16_t)));
+            auto dn_dq = dequantize_int4_sym_g32(dn_codes, dn_scales, layout.hidden_size,
+                                                 layout.intermediate_size);
+            ASSERT_TRUE(dn_dq.ok()) << dn_dq.error;
+            const auto dn_ref =
+                std::span<const double>(dn_src.expected_f64).subspan(e * dn_elems, dn_elems);
+            const std::array<uint64_t, 2> dn_shape{layout.hidden_size, layout.intermediate_size};
+            EXPECT_TRUE(
+                compare_tensors(dn_ref, floats_to_doubles(*dn_dq.value), dn_shape, exact_tol)
+                    .passed);
+        }
+    }
+}
+
+TEST(WarpConvertGemma4MoeTest, CustomExpertProfileMxfp8LmHeadAndNegativeControls) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_moe_tensors();
+    const auto ckpt_dir = tmp.path / "moe_custom";
+    write_synthetic_gemma4_moe_checkpoint(ckpt_dir, tensors, false);
+
+    // 1. Custom JSON profile + --mxfp8-lm-head + --no-fuse-gate-up.
+    const auto json_prof_path = tmp.path / "custom_profile.json";
+    write_text_file(
+        json_prof_path,
+        R"({"num_layers":2,"num_experts":4,"frequencies":[[0.6,0.2,0.15,0.05],[0.1,0.4,0.4,0.1]]})");
+    const auto out_json = tmp.path / "moe_custom_json.warp";
+    {
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_json;
+        opts.expert_profile_path = json_prof_path;
+        opts.mxfp8_lm_head = true;
+        opts.fuse_gate_up = false;
+        opts.num_threads = 2U;
+        const auto res = convert_hf_to_warp(opts);
+        ASSERT_TRUE(res.ok()) << res.error;
+        ASSERT_TRUE(verify_warp_file(out_json, VerifyOptions{.quick = false}).valid);
+
+        auto wf = WarpFile::open(out_json);
+        ASSERT_TRUE(wf.ok()) << wf.error;
+        auto prof_bytes = wf.value->read_section_bytes(kSectionExpertsProf);
+        ASSERT_TRUE(prof_bytes.ok()) << prof_bytes.error;
+        auto prof = parse_moe_prof(*prof_bytes.value, 2U, 4U);
+        ASSERT_TRUE(prof.ok()) << prof.error;
+        EXPECT_EQ(prof.value->flags, 0U);
+        EXPECT_FLOAT_EQ(prof.value->frequencies[0], 0.6F);
+        EXPECT_FLOAT_EQ(prof.value->frequencies[5], 0.4F);
+
+        auto idx = wf.value->load_tensor_index();
+        ASSERT_TRUE(idx.ok()) << idx.error;
+        EXPECT_NE(idx.value->find("model.language_model.lm_head.weight"), nullptr);
+        EXPECT_NE(idx.value->find("model.language_model.layers.0.mlp.gate_proj.weight"), nullptr);
+        EXPECT_NE(idx.value->find("model.language_model.layers.0.mlp.up_proj.weight"), nullptr);
+    }
+
+    // 2. Binary .prof profile round-trip matches JSON profile identically.
+    const MoeExpertProfile bin_prof{
+        .num_layers = 2U,
+        .num_experts = 4U,
+        .flags = 0U,
+        .frequencies = {0.6F, 0.2F, 0.15F, 0.05F, 0.1F, 0.4F, 0.4F, 0.1F},
+    };
+    const auto bin_prof_bytes = serialize_moe_prof(bin_prof);
+    ASSERT_TRUE(bin_prof_bytes.ok());
+    const auto bin_prof_path = tmp.path / "custom_profile.prof";
+    {
+        std::ofstream out(bin_prof_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bin_prof_bytes.value->data()),
+                  static_cast<std::streamsize>(bin_prof_bytes.value->size()));
+    }
+    const auto out_bin = tmp.path / "moe_custom_bin.warp";
+    {
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_bin;
+        opts.expert_profile_path = bin_prof_path;
+        opts.mxfp8_lm_head = true;
+        opts.fuse_gate_up = false;
+        opts.num_threads = 2U;
+        const auto res = convert_hf_to_warp(opts);
+        ASSERT_TRUE(res.ok()) << res.error;
+        auto wf_j = WarpFile::open(out_json);
+        auto wf_b = WarpFile::open(out_bin);
+        ASSERT_TRUE(wf_j.ok() && wf_b.ok());
+        EXPECT_EQ(wf_j.value->header_sha256_hex(), wf_b.value->header_sha256_hex());
+    }
+
+    // 3. Negative controls: enable_moe_block=false, wrong profile shape, NaN in 3D experts tensor.
+    {
+        const auto dir = tmp.path / "moe_disabled";
+        write_synthetic_gemma4_moe_checkpoint(dir, tensors, false);
+        std::ifstream cfg_in(dir / "config.json");
+        nlohmann::json cfg = nlohmann::json::parse(cfg_in);
+        cfg["text_config"]["enable_moe_block"] = false;
+        write_text_file(dir / "config.json", cfg.dump(2));
+
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "moe_disabled.warp";
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("enable_moe_block"), std::string::npos) << res.error;
+    }
+    {
+        const auto bad_prof_path = tmp.path / "wrong_shape.json";
+        write_text_file(bad_prof_path,
+                        R"({"num_layers":1,"num_experts":4,"frequencies":[[1,0,0,0]]})");
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = tmp.path / "bad_prof.warp";
+        opts.expert_profile_path = bad_prof_path;
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+    {
+        std::vector<SyntheticTensor> nan_tensors = tensors;
+        for (SyntheticTensor& t : nan_tensors) {
+            if (t.name == "model.language_model.layers.1.experts.gate_up_proj") {
+                const uint16_t bf16_nan = 0x7FC0U;
+                std::memcpy(t.raw_bytes.data(), &bf16_nan, sizeof(bf16_nan));
+                break;
+            }
+        }
+        const auto nan_dir = tmp.path / "moe_nan_expert";
+        write_synthetic_gemma4_moe_checkpoint(nan_dir, nan_tensors, false);
+        const auto nan_out = tmp.path / "moe_nan_expert.warp";
+        ConvertOptions opts;
+        opts.input_dir = nan_dir;
+        opts.output_path = nan_out;
+        opts.num_threads = 2U;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("non-finite"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(nan_out));
+    }
+}
 
 } // namespace
 } // namespace warp
