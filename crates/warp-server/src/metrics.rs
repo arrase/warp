@@ -242,6 +242,72 @@ fn append_engine_metrics(out: &mut String, m: &sys::warp_engine_metrics_t) {
         "gauge",
         m.host_mlocked_peak_bytes,
     );
+    write_metric_u64(
+        out,
+        "warp_engine_vram_scratch_bytes",
+        "gauge",
+        m.vram_scratch_bytes,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_vram_cuda_graphs_reserved_bytes",
+        "gauge",
+        m.vram_cuda_graphs_reserved_bytes,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_vram_cublaslt_workspace_bytes",
+        "gauge",
+        m.vram_cublaslt_workspace_bytes,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_vram_cublaslt_reserved_bytes",
+        "gauge",
+        m.vram_cublaslt_reserved_bytes,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_vram_mmu_overhead_bytes",
+        "gauge",
+        m.vram_mmu_overhead_bytes,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_pinned_driver_ram_overhead_bytes",
+        "gauge",
+        m.pinned_driver_ram_overhead_bytes,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_vram_reservoir_used_bytes",
+        "gauge",
+        m.vram_reservoir_used_bytes,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_vram_reservoir_free_bytes",
+        "gauge",
+        m.vram_reservoir_free_bytes,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_host_parked_current_bytes",
+        "gauge",
+        m.host_parked_current_bytes,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_host_parked_peak_bytes",
+        "gauge",
+        m.host_parked_peak_bytes,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_refused_capacity_total",
+        "counter",
+        m.refused_capacity_total,
+    );
 }
 
 fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
@@ -289,6 +355,36 @@ fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
         );
     }
 
+    let _ = writeln!(out, "# TYPE warp_model_vram_kv_budget_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_vram_kv_budget_bytes{{model=\"{label}\"}} {}",
+            model.vram_kv_budget_bytes
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_vram_gdn_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_vram_gdn_bytes{{model=\"{label}\"}} {}",
+            model.vram_gdn_bytes
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_vram_graphs_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_vram_graphs_bytes{{model=\"{label}\"}} {}",
+            model.vram_graphs_bytes
+        );
+    }
+
     let _ = writeln!(out, "# TYPE warp_model_pinned_ram_bytes gauge");
     for model in models {
         let label = escape_label(&model.model_id);
@@ -306,6 +402,16 @@ fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
             out,
             "warp_model_host_mlocked_bytes{{model=\"{label}\"}} {}",
             model.host_mlocked_bytes
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_host_parked_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_host_parked_bytes{{model=\"{label}\"}} {}",
+            model.host_parked_bytes
         );
     }
 

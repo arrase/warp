@@ -59,6 +59,8 @@ TSAN_TARGETS=(
   test_gdn_core
   test_prober_host_memory
   test_spsc_and_pools
+  test_memory_governor
+  test_feasibility
   test_residency_manager
   test_c99_engine_host
   test_c99_abi

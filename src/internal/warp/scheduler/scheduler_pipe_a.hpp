@@ -17,6 +17,7 @@
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #if defined(__CUDACC__) || defined(WARP_KERNELS_CUDA_API)
@@ -54,6 +55,27 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     [[nodiscard]] int max_logits_rows() const noexcept override {
         return backend_->max_logits_rows();
     }
+
+    [[nodiscard]] warp_status_t reconfigure(const SchedulerConfig& new_cfg,
+                                            size_t new_swa_max_pages,
+                                            size_t new_global_max_pages) override;
+    void invalidate_graphs() noexcept override;
+    [[nodiscard]] std::vector<VirtualArena*> weight_arenas() override;
+    [[nodiscard]] warp_status_t on_before_park() override;
+    void on_weights_parked() noexcept override;
+    [[nodiscard]] warp_status_t on_weights_reactivated() noexcept override;
+    [[nodiscard]] size_t reclaimable_kv_pages() const noexcept override;
+    [[nodiscard]] size_t evict_unpinned_kv_pages(size_t target_pages) override;
+    [[nodiscard]] warp_status_t set_kv_max_pages(size_t new_swa_max_pages,
+                                                 size_t new_global_max_pages) override;
+    [[nodiscard]] uint64_t kv_swa_mapped_bytes() const noexcept override;
+    [[nodiscard]] uint64_t kv_global_mapped_bytes() const noexcept override;
+    [[nodiscard]] uint64_t kv_budget_bytes() const noexcept override;
+    [[nodiscard]] uint64_t graphs_reserved_bytes() const noexcept override;
+    [[nodiscard]] uint64_t persistent_scratch_bytes() const noexcept override;
+    [[nodiscard]] uint64_t pinned_staging_bytes() const noexcept override;
+    [[nodiscard]] SchedulerConfig active_config() const noexcept override { return config_; }
+    [[nodiscard]] std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept override;
 
   private:
     struct PrivateTag {};
@@ -107,6 +129,8 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     };
 
     [[nodiscard]] warp_status_t init_gpu_resources();
+    [[nodiscard]] warp_status_t alloc_dynamic_resources(const SchedulerConfig& cfg);
+    void release_dynamic_resources() noexcept;
     [[nodiscard]] warp_status_t ensure_slot_sampler(size_t slot_idx);
     void clear_slot_runtime(size_t slot_idx) noexcept;
 

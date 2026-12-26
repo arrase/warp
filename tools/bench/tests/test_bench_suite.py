@@ -930,6 +930,7 @@ def test_bench_suite_optional_l3_check_update_and_skip(
     serve_cmds = [cmd for cmd in recorded if len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py"]
     assert len(serve_cmds) == 1
     assert serve_cmds[0][serve_cmds[0].index("--port") + 1] == "19090"
+    assert "--server-arg=--disable-prefix-cache" in serve_cmds[0]
 
     recorded_chk: list[list[str]] = []
     base_chk = _make_fake_subprocess(recorded_cmds=recorded_chk)

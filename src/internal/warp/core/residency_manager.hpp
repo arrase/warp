@@ -10,9 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -38,6 +40,7 @@ struct ResidencyOps {
 };
 
 struct ResidencyCallbacks {
+    std::function<warp_status_t()> on_before_park;
     std::function<void()> on_weights_parked;
     std::function<warp_status_t()> on_weights_reactivated;
 };
@@ -46,12 +49,15 @@ struct ResidencyModelInfo {
     std::string model_id;
     warp_residency_t residency = WARP_RESIDENCY_UNLOADED;
     uint64_t vram_weights_bytes = 0ULL;
-    uint64_t host_mlocked_bytes = 0ULL;
+    uint64_t host_parked_bytes = 0ULL;
+    uint64_t host_mlocked_bytes = 0ULL; // Non-zero only when is_mlocked == true.
     bool is_mlocked = false;
     bool parkable = false;
 };
 
 struct ResidencySummary {
+    uint64_t active_host_parked_bytes = 0ULL;
+    uint64_t peak_host_parked_bytes = 0ULL;
     uint64_t active_host_mlocked_bytes = 0ULL;
     uint64_t peak_host_mlocked_bytes = 0ULL;
 };
@@ -63,6 +69,9 @@ class CudaResidencyTransfer {
   public:
     [[nodiscard]] static Result<std::unique_ptr<CudaResidencyTransfer>>
     create(PipelineARuntime& runtime);
+
+    [[nodiscard]] static Result<std::unique_ptr<CudaResidencyTransfer>>
+    create(StreamQuiescer& quiescer, int device_index = 0);
 
     ~CudaResidencyTransfer() noexcept;
 
@@ -90,7 +99,8 @@ class CudaResidencyTransfer {
     std::unique_ptr<Impl, ImplDeleter> impl_;
 };
 
-// Manages VRAM_ACTIVE <-> RAM_PARKED <-> UNLOADED transitions over VirtualArena + HostMlocked.
+// Manages VRAM_ACTIVE <-> RAM_PARKED <-> UNLOADED transitions over one or more VirtualArenas
+// packed contiguously into a single unregistered HostMlocked block per model.
 // Thread-safe for concurrent state queries while transitions execute sequentially.
 class ModelResidencyManager {
   public:
@@ -102,11 +112,22 @@ class ModelResidencyManager {
     ModelResidencyManager(ModelResidencyManager&&) = delete;
     ModelResidencyManager& operator=(ModelResidencyManager&&) = delete;
 
-    [[nodiscard]] warp_status_t register_model(std::string model_id, VirtualArena* arena,
+    [[nodiscard]] warp_status_t register_model(std::string model_id,
+                                               std::vector<VirtualArena*> arenas,
                                                uint64_t vram_weights_bytes,
                                                ResidencyCallbacks callbacks = {}) {
         if (model_id.empty()) {
             return WARP_ERR_INVALID_ARG;
+        }
+        for (size_t i = 0U; i < arenas.size(); ++i) {
+            if (arenas[i] == nullptr) {
+                return WARP_ERR_INVALID_ARG;
+            }
+            for (size_t j = i + 1U; j < arenas.size(); ++j) {
+                if (arenas[i] == arenas[j]) {
+                    return WARP_ERR_INVALID_ARG;
+                }
+            }
         }
         const std::scoped_lock locks(transition_mu_, state_mu_);
         if (entries_.contains(model_id)) {
@@ -114,12 +135,23 @@ class ModelResidencyManager {
         }
         ModelEntry entry{};
         entry.model_id = model_id;
-        entry.arena = arena;
+        entry.arenas = std::move(arenas);
         entry.vram_weights_bytes = vram_weights_bytes;
         entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
         entry.callbacks = std::move(callbacks);
         entries_.try_emplace(std::move(model_id), std::move(entry));
         return WARP_OK;
+    }
+
+    [[nodiscard]] warp_status_t register_model(std::string model_id, VirtualArena* arena,
+                                               uint64_t vram_weights_bytes,
+                                               ResidencyCallbacks callbacks = {}) {
+        std::vector<VirtualArena*> arenas;
+        if (arena != nullptr) {
+            arenas.push_back(arena);
+        }
+        return register_model(std::move(model_id), std::move(arenas), vram_weights_bytes,
+                              std::move(callbacks));
     }
 
     [[nodiscard]] warp_status_t set_residency(std::string_view model_id,
@@ -140,7 +172,8 @@ class ModelResidencyManager {
     [[nodiscard]] warp_status_t park(std::string_view model_id, uint32_t in_flight_requests) {
         const std::scoped_lock transition_lock(transition_mu_);
 
-        VirtualArena* arena = nullptr;
+        std::vector<VirtualArena*> arenas;
+        std::function<warp_status_t()> on_before_park;
         std::function<void()> on_parked;
         {
             const std::scoped_lock state_lock(state_mu_);
@@ -155,54 +188,55 @@ class ModelResidencyManager {
             if (entry.residency != WARP_RESIDENCY_VRAM_ACTIVE) {
                 return WARP_ERR_INVALID_ARG;
             }
-            if (entry.arena == nullptr) {
+            if (entry.arenas.empty()) {
                 return WARP_ERR_UNSUPPORTED;
             }
             if (in_flight_requests > 0U) {
                 return WARP_ERR_BUSY;
             }
-            arena = entry.arena;
+            arenas = entry.arenas;
+            on_before_park = entry.callbacks.on_before_park;
             on_parked = entry.callbacks.on_weights_parked;
         }
 
-        if (!arena->valid() || arena->usable_pages() == 0U ||
-            arena->mapped_pages() != arena->usable_pages()) {
-            return WARP_ERR_INVALID_ARG;
+        size_t total_bytes = 0U;
+        if (const warp_status_t st =
+                compute_arenas_total_bytes(arenas, true, WARP_ERR_INVALID_ARG, total_bytes);
+            st != WARP_OK) {
+            return st;
         }
         if (ops_.copy_d2h_fn == nullptr || ops_.reserve_mlocked_fn == nullptr) {
             return WARP_ERR_UNSUPPORTED;
         }
-
-        if (ops_.quiesce_fn != nullptr) {
-            if (const warp_status_t q_st = ops_.quiesce_fn(ops_.ctx); q_st != WARP_OK) {
-                return q_st;
-            }
+        if (const warp_status_t q_st =
+                (ops_.quiesce_fn != nullptr) ? ops_.quiesce_fn(ops_.ctx) : WARP_OK;
+            q_st != WARP_OK) {
+            return q_st;
         }
 
-        const size_t arena_bytes = arena->usable_bytes();
-        HostMlockedOutcome reserve_out = ops_.reserve_mlocked_fn(ops_.ctx, arena_bytes);
-        if (!reserve_out.ok()) {
-            return (reserve_out.status != WARP_OK) ? reserve_out.status : WARP_ERR_OUT_OF_MEMORY;
+        HostMlockedBlock parked;
+        if (const warp_status_t res_st = reserve_parked_block(total_bytes, parked);
+            res_st != WARP_OK) {
+            return res_st;
         }
-        HostMlockedBlock parked = std::move(*reserve_out.block);
-
-        if (const warp_status_t copy_st =
-                ops_.copy_d2h_fn(ops_.ctx, parked.data(), arena->base_va(), arena_bytes);
+        if (const warp_status_t copy_st = copy_arenas_d2h(arenas, parked.data());
             copy_st != WARP_OK) {
             parked.reset();
             return copy_st;
         }
-
-        if (const warp_status_t unmap_st = arena->unmap_range(0U, arena->usable_pages());
-            unmap_st != WARP_OK) {
-            return handle_park_unmap_failure(model_id, *arena, on_parked, std::move(parked),
+        if (const warp_status_t bp_st = on_before_park ? on_before_park() : WARP_OK;
+            bp_st != WARP_OK) {
+            parked.reset();
+            return bp_st;
+        }
+        if (const warp_status_t unmap_st = unmap_arenas_for_park(arenas); unmap_st != WARP_OK) {
+            return handle_park_unmap_failure(model_id, arenas, on_parked, std::move(parked),
                                              unmap_st);
         }
 
         if (on_parked) {
             on_parked();
         }
-
         commit_parked_state(model_id, std::move(parked));
         return WARP_OK;
     }
@@ -210,7 +244,7 @@ class ModelResidencyManager {
     [[nodiscard]] warp_status_t unpark(std::string_view model_id) {
         const std::scoped_lock transition_lock(transition_mu_);
 
-        VirtualArena* arena = nullptr;
+        std::vector<VirtualArena*> arenas;
         const std::byte* parked_data = nullptr;
         size_t parked_logical_bytes = 0U;
         std::function<warp_status_t()> on_reactivated;
@@ -227,82 +261,43 @@ class ModelResidencyManager {
             if (entry.residency != WARP_RESIDENCY_RAM_PARKED) {
                 return WARP_ERR_INVALID_ARG;
             }
-            if (entry.arena == nullptr || !entry.parked_block.has_value() ||
+            if (entry.arenas.empty() || !entry.parked_block.has_value() ||
                 !static_cast<bool>(*entry.parked_block)) {
                 return WARP_ERR_INTERNAL;
             }
-            arena = entry.arena;
+            arenas = entry.arenas;
             parked_data = entry.parked_block->data();
             parked_logical_bytes = entry.parked_block->logical_size();
             on_reactivated = entry.callbacks.on_weights_reactivated;
         }
 
-        if (!arena->valid() || arena->usable_pages() == 0U ||
-            parked_logical_bytes < arena->usable_bytes()) {
+        size_t total_bytes = 0U;
+        if (const warp_status_t st =
+                compute_arenas_total_bytes(arenas, false, WARP_ERR_INTERNAL, total_bytes);
+            st != WARP_OK) {
+            return st;
+        }
+        if (parked_logical_bytes < total_bytes) {
             return WARP_ERR_INTERNAL;
         }
         if (ops_.copy_h2d_fn == nullptr) {
             return WARP_ERR_UNSUPPORTED;
         }
 
-        const size_t usable_pages = arena->usable_pages();
-        const size_t arena_bytes = arena->usable_bytes();
-
-        if (arena->mapped_pages() == 0U) {
-            if (const warp_status_t map_st = arena->map_range(0U, usable_pages);
-                map_st != WARP_OK) {
-                return map_st;
-            }
-        } else if (arena->mapped_pages() < usable_pages) {
-            std::vector<size_t> unmapped_pages;
-            unmapped_pages.reserve(usable_pages - arena->mapped_pages());
-            for (size_t p = 0U; p < usable_pages; ++p) {
-                if (!arena->is_page_mapped(p)) {
-                    unmapped_pages.push_back(p);
-                }
-            }
-            if (const warp_status_t map_st = arena->map_pages(unmapped_pages); map_st != WARP_OK) {
-                return map_st;
-            }
+        if (const warp_status_t map_st = map_all_arenas(arenas); map_st != WARP_OK) {
+            return map_st;
         }
-
-        if (const warp_status_t copy_st =
-                ops_.copy_h2d_fn(ops_.ctx, arena->base_va(), parked_data, arena_bytes);
+        if (const warp_status_t copy_st = copy_arenas_h2d(arenas, parked_data);
             copy_st != WARP_OK) {
-            (void)arena->unmap_range(0U, usable_pages);
             return copy_st;
         }
-
-        if (on_reactivated) {
-            if (const warp_status_t react_st = on_reactivated(); react_st != WARP_OK) {
-                (void)arena->unmap_range(0U, usable_pages);
-                return react_st;
-            }
+        if (const warp_status_t react_st = on_reactivated ? on_reactivated() : WARP_OK;
+            react_st != WARP_OK) {
+            unmap_all_mapped_pages(arenas);
+            return react_st;
         }
 
-        // Release HostMlocked (munlock strictly before munmap) before marking VRAM_ACTIVE so VmLck
-        // reconciles to 0 before any caller observes the active state.
-        HostMlockedBlock to_release;
-        uint64_t released_bytes = 0ULL;
-        {
-            const std::scoped_lock state_lock(state_mu_);
-            ModelEntry& entry = entries_.find(model_id)->second;
-            if (entry.parked_block.has_value()) {
-                to_release = std::move(*entry.parked_block);
-                entry.parked_block.reset();
-            }
-            released_bytes = entry.host_mlocked_bytes;
-        }
-        to_release.reset();
-
-        {
-            const std::scoped_lock state_lock(state_mu_);
-            ModelEntry& entry = entries_.find(model_id)->second;
-            entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
-            entry.host_mlocked_bytes = 0ULL;
-            entry.is_mlocked = false;
-            active_host_mlocked_bytes_ = sat_sub_u64(active_host_mlocked_bytes_, released_bytes);
-        }
+        release_parked_and_commit_active(model_id);
         return WARP_OK;
     }
 
@@ -324,22 +319,25 @@ class ModelResidencyManager {
         }
 
         HostMlockedBlock to_release;
-        uint64_t released_bytes = 0ULL;
         {
             const std::scoped_lock state_lock(state_mu_);
             const auto it = entries_.find(model_id);
-            if (it == entries_.end()) {
-                return WARP_ERR_NOT_FOUND;
-            }
             if (it->second.parked_block.has_value()) {
                 to_release = std::move(*it->second.parked_block);
                 it->second.parked_block.reset();
             }
-            released_bytes = it->second.host_mlocked_bytes;
-            active_host_mlocked_bytes_ = sat_sub_u64(active_host_mlocked_bytes_, released_bytes);
-            entries_.erase(it);
         }
         to_release.reset();
+
+        {
+            const std::scoped_lock state_lock(state_mu_);
+            const auto it = entries_.find(model_id);
+            active_host_parked_bytes_ =
+                sat_sub_u64(active_host_parked_bytes_, it->second.host_parked_bytes);
+            active_host_mlocked_bytes_ =
+                sat_sub_u64(active_host_mlocked_bytes_, it->second.host_mlocked_bytes);
+            entries_.erase(it);
+        }
         return WARP_OK;
     }
 
@@ -349,6 +347,7 @@ class ModelResidencyManager {
         {
             const NoexceptMutexLock state_lock(state_mu_);
             drained.swap(entries_);
+            active_host_parked_bytes_ = 0ULL;
             active_host_mlocked_bytes_ = 0ULL;
         }
         for (auto& [id, entry] : drained) {
@@ -371,9 +370,10 @@ class ModelResidencyManager {
             .residency = entry.residency,
             .vram_weights_bytes =
                 (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE) ? entry.vram_weights_bytes : 0ULL,
+            .host_parked_bytes = entry.host_parked_bytes,
             .host_mlocked_bytes = entry.host_mlocked_bytes,
             .is_mlocked = entry.is_mlocked,
-            .parkable = (entry.arena != nullptr),
+            .parkable = !entry.arenas.empty(),
         };
     }
 
@@ -389,6 +389,8 @@ class ModelResidencyManager {
     [[nodiscard]] ResidencySummary summary() const {
         const std::scoped_lock state_lock(state_mu_);
         return ResidencySummary{
+            .active_host_parked_bytes = active_host_parked_bytes_,
+            .peak_host_parked_bytes = peak_host_parked_bytes_,
             .active_host_mlocked_bytes = active_host_mlocked_bytes_,
             .peak_host_mlocked_bytes = peak_host_mlocked_bytes_,
         };
@@ -400,32 +402,190 @@ class ModelResidencyManager {
     }
 
   private:
+    [[nodiscard]] static warp_status_t
+    compute_arenas_total_bytes(std::span<VirtualArena* const> arenas, bool require_fully_mapped,
+                               warp_status_t invalid_status, size_t& out_total_bytes) noexcept {
+        out_total_bytes = 0U;
+        for (const VirtualArena* arena : arenas) {
+            if (arena == nullptr || !arena->valid() || arena->usable_pages() == 0U) {
+                return invalid_status;
+            }
+            if (require_fully_mapped && arena->mapped_pages() != arena->usable_pages()) {
+                return invalid_status;
+            }
+            const size_t arena_bytes = arena->usable_bytes();
+            if (arena_bytes > std::numeric_limits<size_t>::max() - out_total_bytes) {
+                return invalid_status;
+            }
+            out_total_bytes += arena_bytes;
+        }
+        return WARP_OK;
+    }
+
+    [[nodiscard]] warp_status_t reserve_parked_block(size_t total_bytes,
+                                                     HostMlockedBlock& out_block) const {
+        HostMlockedOutcome reserve_out = ops_.reserve_mlocked_fn(ops_.ctx, total_bytes);
+        if (!reserve_out.ok()) {
+            return (reserve_out.status != WARP_OK) ? reserve_out.status : WARP_ERR_OUT_OF_MEMORY;
+        }
+        HostMlockedBlock parked = std::move(*reserve_out.block);
+        if (!static_cast<bool>(parked) || parked.logical_size() < total_bytes) {
+            parked.reset();
+            return WARP_ERR_INTERNAL;
+        }
+        out_block = std::move(parked);
+        return WARP_OK;
+    }
+
+    [[nodiscard]] warp_status_t copy_arenas_d2h(std::span<VirtualArena* const> arenas,
+                                                std::byte* dst) const noexcept {
+        size_t offset = 0U;
+        for (const VirtualArena* arena : arenas) {
+            const size_t arena_bytes = arena->usable_bytes();
+            if (const warp_status_t copy_st =
+                    ops_.copy_d2h_fn(ops_.ctx, dst + offset, arena->base_va(), arena_bytes);
+                copy_st != WARP_OK) {
+                return copy_st;
+            }
+            offset += arena_bytes;
+        }
+        return WARP_OK;
+    }
+
+    [[nodiscard]] static warp_status_t
+    unmap_arenas_for_park(std::span<VirtualArena* const> arenas) {
+        for (VirtualArena* arena : arenas) {
+            if (const warp_status_t unmap_st = arena->unmap_range(0U, arena->usable_pages());
+                unmap_st != WARP_OK) {
+                return unmap_st;
+            }
+        }
+        return WARP_OK;
+    }
+
+    [[nodiscard]] static warp_status_t map_arena_fully(VirtualArena& arena) {
+        const size_t usable_pages = arena.usable_pages();
+        const size_t mapped = arena.mapped_pages();
+        if (mapped >= usable_pages) {
+            return WARP_OK;
+        }
+        if (mapped == 0U) {
+            return arena.map_range(0U, usable_pages);
+        }
+        std::vector<size_t> unmapped_pages;
+        unmapped_pages.reserve(usable_pages - mapped);
+        for (size_t p = 0U; p < usable_pages; ++p) {
+            if (!arena.is_page_mapped(p)) {
+                unmapped_pages.push_back(p);
+            }
+        }
+        return arena.map_pages(unmapped_pages);
+    }
+
+    [[nodiscard]] static warp_status_t map_all_arenas(std::span<VirtualArena* const> arenas) {
+        for (VirtualArena* arena : arenas) {
+            if (const warp_status_t map_st = map_arena_fully(*arena); map_st != WARP_OK) {
+                unmap_all_mapped_pages(arenas);
+                return map_st;
+            }
+        }
+        return WARP_OK;
+    }
+
+    [[nodiscard]] warp_status_t copy_arenas_h2d(std::span<VirtualArena* const> arenas,
+                                                const std::byte* src) const {
+        size_t offset = 0U;
+        for (const VirtualArena* arena : arenas) {
+            const size_t arena_bytes = arena->usable_bytes();
+            if (const warp_status_t copy_st =
+                    ops_.copy_h2d_fn(ops_.ctx, arena->base_va(), src + offset, arena_bytes);
+                copy_st != WARP_OK) {
+                unmap_all_mapped_pages(arenas);
+                return copy_st;
+            }
+            offset += arena_bytes;
+        }
+        return WARP_OK;
+    }
+
+    void release_parked_and_commit_active(std::string_view model_id) {
+        // Release HostMlocked (munlock strictly before munmap) before marking VRAM_ACTIVE so VmLck
+        // reconciles to 0 before any caller observes the active state.
+        HostMlockedBlock to_release;
+        uint64_t released_parked_bytes = 0ULL;
+        uint64_t released_mlocked_bytes = 0ULL;
+        {
+            const std::scoped_lock state_lock(state_mu_);
+            ModelEntry& entry = entries_.find(model_id)->second;
+            if (entry.parked_block.has_value()) {
+                to_release = std::move(*entry.parked_block);
+                entry.parked_block.reset();
+            }
+            released_parked_bytes = entry.host_parked_bytes;
+            released_mlocked_bytes = entry.host_mlocked_bytes;
+        }
+        to_release.reset();
+
+        {
+            const std::scoped_lock state_lock(state_mu_);
+            ModelEntry& entry = entries_.find(model_id)->second;
+            entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
+            entry.host_parked_bytes = 0ULL;
+            entry.host_mlocked_bytes = 0ULL;
+            entry.is_mlocked = false;
+            active_host_parked_bytes_ =
+                sat_sub_u64(active_host_parked_bytes_, released_parked_bytes);
+            active_host_mlocked_bytes_ =
+                sat_sub_u64(active_host_mlocked_bytes_, released_mlocked_bytes);
+        }
+    }
+
+    static void unmap_all_mapped_pages(std::span<VirtualArena* const> arenas) {
+        for (VirtualArena* arena : arenas) {
+            if (arena == nullptr || !arena->valid() || arena->mapped_pages() == 0U) {
+                continue;
+            }
+            if (arena->mapped_pages() == arena->usable_pages()) {
+                (void)arena->unmap_range(0U, arena->usable_pages());
+                continue;
+            }
+            std::vector<size_t> mapped_pages;
+            mapped_pages.reserve(arena->mapped_pages());
+            for (size_t p = 0U; p < arena->usable_pages(); ++p) {
+                if (arena->is_page_mapped(p)) {
+                    mapped_pages.push_back(p);
+                }
+            }
+            if (!mapped_pages.empty()) {
+                (void)arena->unmap_pages(mapped_pages);
+            }
+        }
+    }
+
     [[nodiscard]] warp_status_t handle_park_unmap_failure(std::string_view model_id,
-                                                          VirtualArena& arena,
+                                                          std::span<VirtualArena* const> arenas,
                                                           const std::function<void()>& on_parked,
                                                           HostMlockedBlock parked,
                                                           warp_status_t unmap_st) {
         // Only discard the HostMlocked backup and remain VRAM_ACTIVE when zero pages were
-        // unmapped. If any page was already unmapped/zeroed, preserve the intact HostMlocked
-        // backup, notify the model, best-effort unmap remaining pages, and transition to
-        // RAM_PARKED so a subsequent unpark() can restore bit-exact weights cleanly.
-        if (arena.mapped_pages() == arena.usable_pages()) {
+        // unmapped across all arenas. If any page was already unmapped/zeroed, preserve the intact
+        // HostMlocked backup, notify the model, best-effort unmap remaining pages, and transition
+        // to RAM_PARKED so a subsequent unpark() can restore bit-exact weights cleanly.
+        bool any_unmapped = false;
+        for (const VirtualArena* arena : arenas) {
+            if (arena->mapped_pages() < arena->usable_pages()) {
+                any_unmapped = true;
+                break;
+            }
+        }
+        if (!any_unmapped) {
             parked.reset();
             return unmap_st;
         }
         if (on_parked) {
             on_parked();
         }
-        std::vector<size_t> remaining_pages;
-        remaining_pages.reserve(arena.mapped_pages());
-        for (size_t p = 0U; p < arena.usable_pages(); ++p) {
-            if (arena.is_page_mapped(p)) {
-                remaining_pages.push_back(p);
-            }
-        }
-        if (!remaining_pages.empty()) {
-            (void)arena.unmap_pages(remaining_pages);
-        }
+        unmap_all_mapped_pages(arenas);
         commit_parked_state(model_id, std::move(parked));
         return unmap_st;
     }
@@ -433,13 +593,17 @@ class ModelResidencyManager {
     void commit_parked_state(std::string_view model_id, HostMlockedBlock parked) {
         const auto parked_bytes = static_cast<uint64_t>(parked.mapped_size());
         const bool locked = parked.is_mlocked();
+        const uint64_t mlocked_bytes = locked ? parked_bytes : 0ULL;
         const std::scoped_lock state_lock(state_mu_);
         ModelEntry& entry = entries_.find(model_id)->second;
         entry.parked_block = std::move(parked);
         entry.residency = WARP_RESIDENCY_RAM_PARKED;
-        entry.host_mlocked_bytes = parked_bytes;
+        entry.host_parked_bytes = parked_bytes;
+        entry.host_mlocked_bytes = mlocked_bytes;
         entry.is_mlocked = locked;
-        active_host_mlocked_bytes_ += parked_bytes;
+        active_host_parked_bytes_ += parked_bytes;
+        peak_host_parked_bytes_ = std::max(peak_host_parked_bytes_, active_host_parked_bytes_);
+        active_host_mlocked_bytes_ += mlocked_bytes;
         peak_host_mlocked_bytes_ = std::max(peak_host_mlocked_bytes_, active_host_mlocked_bytes_);
     }
 
@@ -453,9 +617,10 @@ class ModelResidencyManager {
 
     struct ModelEntry {
         std::string model_id;
-        VirtualArena* arena = nullptr;
+        std::vector<VirtualArena*> arenas;
         uint64_t vram_weights_bytes = 0ULL;
         warp_residency_t residency = WARP_RESIDENCY_VRAM_ACTIVE;
+        uint64_t host_parked_bytes = 0ULL;
         uint64_t host_mlocked_bytes = 0ULL;
         bool is_mlocked = false;
         ResidencyCallbacks callbacks;
@@ -468,6 +633,8 @@ class ModelResidencyManager {
     mutable std::mutex transition_mu_;
     mutable std::mutex state_mu_;
     EntryMap entries_;
+    uint64_t active_host_parked_bytes_ = 0ULL;
+    uint64_t peak_host_parked_bytes_ = 0ULL;
     uint64_t active_host_mlocked_bytes_ = 0ULL;
     uint64_t peak_host_mlocked_bytes_ = 0ULL;
 };

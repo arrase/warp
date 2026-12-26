@@ -2,6 +2,7 @@
 
 #include "gemma4_12b/gemma4_12b_engine.hpp"
 #include "pplx_decider/pplx_decider_engine.hpp"
+#include "warp/checked_math.hpp"
 #include "warp/core/pipeline_a_runtime.hpp"
 #include "warp/host_memory.hpp"
 #include "warp/noexcept_mutex_lock.hpp"
@@ -25,7 +26,9 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -41,9 +44,11 @@ constexpr uint32_t kDefaultMaxBatch = 4U;
 constexpr uint32_t kDefaultMaxContextTokens = 32768U;
 constexpr uint32_t kDefaultMaxChunkTokens = 512U;
 constexpr uint32_t kDefaultEvalLmHeadMicroBatch = 64U;
+constexpr uint32_t kMaxAutoReactivationRetries = 4U;
 constexpr auto kMaxI32 = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
 constexpr std::chrono::milliseconds kBackpressureWaitTimeout{50};
 constexpr std::chrono::milliseconds kIdleWaitTimeout{250};
+constexpr std::chrono::milliseconds kDrainWaitTimeout{1};
 
 [[nodiscard]] uint64_t monotonic_ns() noexcept {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -54,6 +59,350 @@ template <size_t N> void copy_cstr(char (&dst)[N], std::string_view src) noexcep
     static_assert(N > 0U);
     const size_t n = src.copy(dst, N - 1U);
     dst[n] = '\0';
+}
+
+[[nodiscard]] warp_status_t classify_inspect_error(std::string_view err) noexcept {
+    if (err.starts_with("model path does not exist")) {
+        return WARP_ERR_NOT_FOUND;
+    }
+    if (err.starts_with("failed to ") || err.starts_with(".warp path is not a regular file") ||
+        err.starts_with("model path is neither")) {
+        return WARP_ERR_IO;
+    }
+    return WARP_ERR_FORMAT;
+}
+
+[[nodiscard]] constexpr warp_target_residency_t
+residency_to_target(warp_residency_t residency) noexcept {
+    switch (residency) {
+    case WARP_RESIDENCY_VRAM_ACTIVE:
+        return WARP_TARGET_RESIDENCY_VRAM_ACTIVE;
+    case WARP_RESIDENCY_RAM_PARKED:
+        return WARP_TARGET_RESIDENCY_RAM_PARKED;
+    case WARP_RESIDENCY_UNLOADED:
+        return WARP_TARGET_RESIDENCY_UNLOADED;
+    }
+    return WARP_TARGET_RESIDENCY_VRAM_ACTIVE;
+}
+
+[[nodiscard]] uint32_t clamp_u64_to_u32(uint64_t val) noexcept {
+    return static_cast<uint32_t>(
+        std::min<uint64_t>(val, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())));
+}
+
+[[nodiscard]] detail::KvAdmissionGeometry
+compute_kv_admission_geometry(const ModelFootprintSpec& spec, uint32_t max_chunk_tokens,
+                              warp_kv_codec_t kv_codec) noexcept {
+    detail::KvAdmissionGeometry out{};
+    if (!spec.has_kv_cache()) {
+        return out;
+    }
+    const uint32_t chunk = std::max(1U, max_chunk_tokens);
+
+    if (spec.kv.swa_layers > 0U) {
+        uint32_t bt = 0U;
+        uint32_t ids = 1U;
+        if (compute_codec_block_tokens(spec.kv.swa_kv_heads, spec.kv.swa_head_dim, false, kv_codec,
+                                       bt, ids)) {
+            out.swa_layers = spec.kv.swa_layers;
+            out.swa_block_tokens = bt;
+            out.swa_ids_per_logical = ids;
+        }
+    }
+    if (spec.kv.global_layers > 0U) {
+        uint32_t bt = 0U;
+        uint32_t ids = 1U;
+        if (compute_codec_block_tokens(spec.kv.global_kv_heads, spec.kv.global_head_dim,
+                                       spec.kv.global_k_eq_v, kv_codec, bt, ids)) {
+            out.global_layers = spec.kv.global_layers;
+            out.global_block_tokens = bt;
+            out.global_ids_per_logical = ids;
+        }
+    }
+    if (out.swa_layers > 0U && out.swa_block_tokens > 0U && spec.kv.swa_window_size > 0U) {
+        const uint64_t align_tok = (out.global_layers > 0U && out.global_block_tokens > 0U)
+                                       ? std::lcm(static_cast<uint64_t>(out.swa_block_tokens),
+                                                  static_cast<uint64_t>(out.global_block_tokens))
+                                       : static_cast<uint64_t>(out.swa_block_tokens);
+        const uint64_t min_ring = static_cast<uint64_t>(spec.kv.swa_window_size - 1U) +
+                                  static_cast<uint64_t>(chunk) +
+                                  static_cast<uint64_t>(out.swa_block_tokens - 1U);
+        const uint64_t ring_cap = ceil_div_u64(min_ring, align_tok) * align_tok;
+        out.swa_ring_blocks =
+            clamp_u64_to_u32(ring_cap / static_cast<uint64_t>(out.swa_block_tokens));
+    }
+    return out;
+}
+
+[[nodiscard]] uint32_t compute_group_kv_blocks(uint32_t layers, uint32_t block_tokens,
+                                               uint32_t ids_per_logical, uint32_t ring_blocks,
+                                               uint64_t total_tokens) noexcept {
+    if (layers == 0U || block_tokens == 0U || total_tokens == 0ULL) {
+        return 0U;
+    }
+    uint64_t blocks_per_layer = ceil_div_u64(total_tokens, block_tokens);
+    if (ring_blocks > 0U) {
+        blocks_per_layer = std::min<uint64_t>(blocks_per_layer, ring_blocks);
+    }
+    return clamp_u64_to_u32(blocks_per_layer * static_cast<uint64_t>(ids_per_logical) *
+                            static_cast<uint64_t>(layers));
+}
+
+[[nodiscard]] std::pair<uint32_t, uint32_t>
+compute_request_kv_blocks(const detail::ModelAdmissionRecord& rec, warp_task_kind_t task_kind,
+                          uint32_t prompt_tokens, uint32_t max_new_tokens) noexcept {
+    if (task_kind == WARP_TASK_CLASSIFY) {
+        return {0U, 0U};
+    }
+    const uint32_t max_ctx = rec.max_context_tokens.load();
+    const uint64_t added =
+        (task_kind == WARP_TASK_GENERATE) ? static_cast<uint64_t>(max_new_tokens) : 0ULL;
+    const uint64_t total_tokens = std::min<uint64_t>(static_cast<uint64_t>(prompt_tokens) + added,
+                                                     static_cast<uint64_t>(max_ctx));
+    return {
+        compute_group_kv_blocks(rec.swa_layers.load(), rec.swa_block_tokens.load(),
+                                rec.swa_ids_per_logical.load(), rec.swa_ring_blocks.load(),
+                                total_tokens),
+        compute_group_kv_blocks(rec.global_layers.load(), rec.global_block_tokens.load(),
+                                rec.global_ids_per_logical.load(), 0U, total_tokens),
+    };
+}
+
+[[nodiscard]] warp_model_load_result_t
+make_load_result_from_plan(const LoadPlanOutcome& plan,
+                           std::optional<warp_residency_t> actual_residency = std::nullopt,
+                           std::optional<uint64_t> actual_vram_weights = std::nullopt,
+                           std::optional<uint64_t> actual_vram_kv_budget = std::nullopt,
+                           std::optional<uint64_t> actual_pinned_ram = std::nullopt) noexcept {
+    const warp_residency_t res = actual_residency.value_or(
+        (plan.feasibility.feasible != 0U)
+            ? plan.resolved.target_residency
+            : static_cast<warp_residency_t>(plan.feasibility.recommended_residency));
+    const uint64_t vram_weights = actual_vram_weights.value_or(
+        (res == WARP_RESIDENCY_VRAM_ACTIVE) ? plan.feasibility.vram_weights_bytes : 0ULL);
+    const uint64_t vram_kv_budget = actual_vram_kv_budget.value_or(
+        (res == WARP_RESIDENCY_VRAM_ACTIVE) ? plan.feasibility.vram_kv_budget_bytes : 0ULL);
+    const uint64_t pinned_ram = actual_pinned_ram.value_or(plan.feasibility.pinned_ram_bytes);
+
+    return warp_model_load_result_t{
+        .struct_size = sizeof(warp_model_load_result_t),
+        .residency = static_cast<uint32_t>(res),
+        .profile = static_cast<uint32_t>(plan.resolved.profile),
+        .kv_codec = static_cast<uint32_t>(plan.resolved.kv_codec),
+        .speculative = static_cast<uint32_t>(plan.resolved.speculative),
+        .priority = static_cast<uint32_t>(plan.resolved.priority),
+        .max_context_tokens = plan.resolved.max_context_tokens,
+        .max_batch = plan.resolved.max_batch,
+        .feasible = plan.feasibility.feasible,
+        .reserved = 0U,
+        .vram_weights_bytes = vram_weights,
+        .vram_kv_budget_bytes = vram_kv_budget,
+        .pinned_ram_bytes = pinned_ram,
+        .feasibility = plan.feasibility,
+    };
+}
+
+[[nodiscard]] warp_model_config_t
+make_c_config_from_payload(const detail::ModelLoadPayload& payload,
+                           const ResolvedModelConfig* resolved = nullptr) noexcept {
+    warp_model_config_t cfg{};
+    cfg.struct_size = sizeof(warp_model_config_t);
+    cfg.model_id = payload.model_id.c_str();
+    cfg.model_path = payload.has_model_path ? payload.model_path.c_str() : nullptr;
+    if (resolved != nullptr) {
+        cfg.flags = resolved->flags;
+        cfg.max_batch = resolved->max_batch;
+        cfg.max_context_tokens = resolved->max_context_tokens;
+        cfg.max_chunk_tokens = resolved->max_chunk_tokens;
+        cfg.eval_lm_head_micro_batch = resolved->eval_lm_head_micro_batch;
+        cfg.target_residency =
+            static_cast<uint32_t>(residency_to_target(resolved->target_residency));
+        cfg.kv_codec = static_cast<uint32_t>(resolved->kv_codec);
+        cfg.speculative = static_cast<uint32_t>(resolved->speculative);
+        cfg.priority = static_cast<uint32_t>(resolved->priority);
+    } else {
+        cfg.flags = payload.flags;
+        cfg.max_batch = payload.max_batch;
+        cfg.max_context_tokens = payload.max_context_tokens;
+        cfg.max_chunk_tokens = payload.max_chunk_tokens;
+        cfg.eval_lm_head_micro_batch = payload.eval_lm_head_micro_batch;
+        cfg.target_residency = payload.target_residency;
+        cfg.kv_codec = payload.kv_codec;
+        cfg.speculative = payload.speculative;
+        cfg.priority = payload.priority;
+    }
+    return cfg;
+}
+
+[[nodiscard]] warp_model_config_t
+make_c_config_from_resolved(const std::string& model_id, const ResolvedModelConfig& cfg_in,
+                            warp_target_residency_t target_override) noexcept {
+    warp_model_config_t cfg{};
+    cfg.struct_size = sizeof(warp_model_config_t);
+    cfg.flags = cfg_in.flags;
+    cfg.model_id = model_id.c_str();
+    cfg.model_path = nullptr;
+    cfg.max_batch = cfg_in.max_batch;
+    cfg.max_context_tokens = cfg_in.max_context_tokens;
+    cfg.max_chunk_tokens = cfg_in.max_chunk_tokens;
+    cfg.eval_lm_head_micro_batch = cfg_in.eval_lm_head_micro_batch;
+    cfg.target_residency = static_cast<uint32_t>(target_override);
+    cfg.kv_codec = static_cast<uint32_t>(cfg_in.kv_codec);
+    cfg.speculative = static_cast<uint32_t>(cfg_in.speculative);
+    cfg.priority = static_cast<uint32_t>(cfg_in.priority);
+    return cfg;
+}
+
+[[nodiscard]] ModelFootprintSpec spec_from_loaded_outcome(const ModelLoadOutcome& outcome,
+                                                          const warp_model_config_t& cfg) noexcept {
+    ModelFootprintSpec spec{};
+    spec.pipeline_kind = WARP_PIPELINE_A;
+    spec.kv_codec_mask = WARP_KV_CODEC_MASK_BF16;
+    spec.supported_speculative_mask = WARP_SPEC_MASK_NONE;
+    if (outcome.classify_facade != nullptr) {
+        const ClassifyModelSpec cs = outcome.classify_facade->spec();
+        spec.arch_id = static_cast<uint32_t>(WarpArchId::QWEN3_5);
+        spec.stateless_readout = true;
+        spec.default_priority = WARP_MODEL_PRIORITY_P0_SYSTEM1;
+        spec.default_max_batch = (cfg.max_batch > 0U) ? cfg.max_batch : 1U;
+        spec.native_context_tokens = std::max<uint32_t>(
+            (cs.max_context_tokens > 0U) ? cs.max_context_tokens : 32768U, cfg.max_context_tokens);
+        spec.vocab_size = cs.vocab_size;
+        spec.hidden_size = cs.hidden_size;
+        spec.vram_weights_bytes = cs.vram_weights_bytes;
+        spec.pinned_embed_bytes =
+            (outcome.pinned_ram_bytes > 0ULL) ? outcome.pinned_ram_bytes : cs.pinned_ram_bytes;
+    } else if (outcome.facade != nullptr) {
+        const scheduler::EngineModelInfo& info = outcome.facade->model_info();
+        spec.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED);
+        spec.stateless_readout = false;
+        spec.default_priority = WARP_MODEL_PRIORITY_P1;
+        spec.default_max_batch = (cfg.max_batch > 0U) ? cfg.max_batch : kDefaultMaxBatch;
+        spec.native_context_tokens = std::max<uint32_t>({
+            static_cast<uint32_t>(std::max(0, info.max_context_tokens)),
+            cfg.max_context_tokens,
+            kDefaultMaxContextTokens,
+        });
+        spec.vocab_size = static_cast<uint32_t>(std::max(0, info.vocab_size));
+        spec.hidden_size = static_cast<uint32_t>(std::max(0, info.hidden_size));
+        spec.vram_weights_bytes = info.vram_weights_bytes;
+        spec.pinned_embed_bytes = outcome.pinned_ram_bytes;
+    }
+    return spec;
+}
+
+[[nodiscard]] std::pair<uint32_t, uint32_t>
+resolve_kv_block_caps(const detail::LoadedModelEntry& entry, uint64_t planned_swa_pages,
+                      uint64_t planned_global_pages) noexcept {
+    if (entry.kind != ModelKind::Generate || entry.chat_facade == nullptr) {
+        return {0U, 0U};
+    }
+    auto [swa_cap, global_cap] = entry.chat_facade->available_kv_blocks();
+    constexpr uint64_t kBlocksPer2MiBPage = kVmmPageBytes / kKvSubBlock64KiB;
+    if (swa_cap == 0U && planned_swa_pages > 0ULL) {
+        swa_cap = clamp_u64_to_u32(planned_swa_pages * kBlocksPer2MiBPage);
+    }
+    if (global_cap == 0U && planned_global_pages > 0ULL) {
+        global_cap = clamp_u64_to_u32(planned_global_pages * kBlocksPer2MiBPage);
+    }
+    return {swa_cap, global_cap};
+}
+
+void sync_residency_from_manager(const ModelResidencyManager* mgr,
+                                 detail::LoadedModelEntry& entry) noexcept {
+    if (mgr == nullptr) {
+        return;
+    }
+    if (const std::optional<ResidencyModelInfo> rinfo = mgr->query(entry.model_id);
+        rinfo.has_value()) {
+        entry.residency = rinfo->residency;
+        entry.mem.host_parked_bytes = rinfo->host_parked_bytes;
+        entry.mem.host_mlocked_bytes = rinfo->host_mlocked_bytes;
+        entry.mem.is_mlocked = rinfo->is_mlocked;
+    }
+}
+
+[[nodiscard]] constexpr ModelLifecycleState
+residency_to_settled_lifecycle(warp_residency_t residency) noexcept {
+    return (residency == WARP_RESIDENCY_RAM_PARKED) ? ModelLifecycleState::RamParked
+                                                    : ModelLifecycleState::VramActive;
+}
+
+[[nodiscard]] scheduler::SchedulerConfig
+make_scheduler_config_from_entry(const detail::LoadedModelEntry& entry) noexcept {
+    scheduler::SchedulerConfig cfg{};
+    cfg.max_batch = static_cast<int>(entry.max_batch);
+    cfg.max_context_tokens = static_cast<int>(entry.max_context_tokens);
+    cfg.max_chunk_tokens = static_cast<int>(entry.max_chunk_tokens);
+    cfg.eval_lm_head_micro_batch = static_cast<int>(entry.eval_lm_head_micro_batch);
+    cfg.enable_prefix_cache = entry.active_config.prefix_cache_enabled;
+    cfg.enable_cuda_graphs = entry.active_config.cuda_graphs_enabled;
+    return cfg;
+}
+
+[[nodiscard]] uint64_t compute_vram_scratch_bytes(const GovernorRuntimeBindings& bindings,
+                                                  const warp_prober_result_t& prober) noexcept {
+    if (bindings.scratch_arena != nullptr) {
+        return bindings.scratch_arena->slab_bytes() +
+               (static_cast<uint64_t>(bindings.scratch_arena->encoder_mapped_pages()) *
+                kVmmPageBytes);
+    }
+    return prober.va_scratch_bytes;
+}
+
+void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
+                                    const detail::LoadedModelEntry& entry,
+                                    int32_t vocab_size) noexcept {
+    rec.max_context_tokens.store(entry.max_context_tokens);
+    rec.max_batch.store(entry.max_batch);
+    rec.max_chunk_tokens.store(entry.max_chunk_tokens);
+    rec.eval_lm_head_micro_batch.store(entry.eval_lm_head_micro_batch);
+    rec.max_logits_rows.store(entry.max_logits_rows);
+    rec.vocab_size.store(vocab_size);
+    if (entry.kind == ModelKind::Generate) {
+        rec.store_geometry(compute_kv_admission_geometry(entry.spec, entry.max_chunk_tokens,
+                                                         entry.active_config.kv_codec));
+    } else {
+        rec.store_geometry(detail::KvAdmissionGeometry{});
+    }
+}
+
+[[nodiscard]] RegisteredModelRecord build_governor_record(const detail::LoadedModelEntry& entry,
+                                                          ModelLifecycleState state,
+                                                          uint64_t last_active_ns) {
+    RegisteredModelRecord rec{};
+    rec.model_id = entry.model_id;
+    rec.spec = entry.spec;
+    rec.active_config = entry.active_config;
+    rec.state = state;
+    rec.parkable = entry.parkable;
+    rec.in_flight_requests = (entry.admission != nullptr) ? entry.admission->slot.in_flight() : 0U;
+    rec.last_active_ns = last_active_ns;
+    rec.vram_weights_bytes = entry.mem.vram_weights_bytes;
+    rec.vram_kv_budget_bytes = entry.mem.vram_kv_budget_bytes;
+    rec.vram_kv_mapped_bytes = (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr &&
+                                state != ModelLifecycleState::RamParked)
+                                   ? (entry.chat_facade->kv_swa_mapped_bytes() +
+                                      entry.chat_facade->kv_global_mapped_bytes())
+                                   : 0ULL;
+    rec.vram_gdn_bytes = entry.mem.vram_gdn_bytes;
+    rec.vram_graphs_bytes = entry.mem.vram_graphs_bytes;
+    rec.persistent_scratch_bytes = entry.mem.persistent_scratch_bytes;
+    rec.pinned_ram_bytes = entry.mem.pinned_ram_bytes;
+    rec.host_parked_bytes = entry.mem.host_parked_bytes;
+    rec.host_mlocked_bytes = entry.mem.host_mlocked_bytes;
+    rec.host_ram_bytes = entry.spec.host_ram_bytes;
+    rec.is_mlocked = entry.mem.is_mlocked;
+    return rec;
+}
+
+void clear_reactivation_state(const std::shared_ptr<detail::ModelAdmissionRecord>& rec) noexcept {
+    if (rec == nullptr) {
+        return;
+    }
+    const NoexceptMutexLock lock(rec->reactivate_mu);
+    rec->reactivation_in_progress = false;
+    rec->active_reactivation = {};
 }
 
 // GPU pinned staging backing over Phase 03's PinnedHostMemory::CudaPinned.
@@ -233,11 +582,11 @@ class CudaPinnedStagingBacking final : public StagingBacking {
     const uint64_t pinned_after =
         PinnedHostMemory::global(prober.max_pinned_ram_budget_bytes).active_pinned_bytes();
 
-    const uint64_t weights_bytes = (*engine_res.value)->model_info().vram_weights_bytes;
+    const uint64_t kv_budget_bytes = (*engine_res.value)->kv_budget_bytes();
     return ModelLoadOutcome{
         .facade = std::move(*engine_res.value),
         .classify_facade = nullptr,
-        .vram_kv_budget_bytes = sat_sub_u64(prober.vram_budget_for_arenas_bytes, weights_bytes),
+        .vram_kv_budget_bytes = kv_budget_bytes,
         .pinned_ram_bytes = sat_sub_u64(pinned_after, pinned_before),
         .status = WARP_OK,
         .error = {},
@@ -290,6 +639,11 @@ void complete_command(const ControlCommand& cmd, warp_status_t status) {
 }
 
 void cancel_command_completion(const ControlCommand& cmd) noexcept {
+    if (cmd.kind == ControlCommandKind::SetResidency &&
+        cmd.target_residency == WARP_RESIDENCY_VRAM_ACTIVE && cmd.payload != nullptr) {
+        auto rec = std::static_pointer_cast<detail::ModelAdmissionRecord>(cmd.payload);
+        clear_reactivation_state(rec);
+    }
     if (cmd.completion != nullptr) {
         try {
             cmd.completion->set_value(WARP_ERR_CANCELLED);
@@ -546,14 +900,17 @@ void populate_generation_request(const warp_request_t& req, scheduler::Generatio
 struct EngineFactoryConfig {
     const warp_engine_options_t* opts = nullptr;
     warp_prober_result_t prober{};
+    BudgetSnapshot base_budget{};
+    GovernorRuntimeBindings runtime_bindings{};
     std::unique_ptr<StagingBacking> backing;
     std::unique_ptr<PipelineARuntime> pipe_a_runtime;
     std::unique_ptr<CudaResidencyTransfer> cuda_residency_transfer;
     std::unique_ptr<ModelResidencyManager> residency_manager;
     ModelLoaderFn loader;
-    uint32_t max_queue_depth = 0U;
+    FootprintInspectorFn footprint_inspector;
     std::optional<OutputSlabPoolConfig> slab_override;
     bool using_cuda_pinned = false;
+    bool allow_synthetic_test_loader_fallback = false;
 };
 
 struct ActiveScopedRequestGuard {
@@ -579,19 +936,25 @@ struct ScoreChunkState {
     bool& emitted_any;
 };
 
-void populate_classify_model_entry(const detail::ModelLoadPayload& payload,
+void populate_classify_model_entry(const ResolvedModelConfig& resolved,
                                    std::unique_ptr<ClassifyModelFacade> classify_facade,
                                    detail::LoadedModelEntry& entry, detail::ModelSnapshot& snap,
-                                   VirtualArena*& parkable_arena, ResidencyCallbacks& callbacks) {
+                                   std::vector<VirtualArena*>& parkable_arenas,
+                                   ResidencyCallbacks& callbacks) {
     entry.kind = ModelKind::Classify;
     entry.classify_facade = std::move(classify_facade);
     const ClassifyModelSpec spec = entry.classify_facade->spec();
-    entry.vram_weights_bytes = spec.vram_weights_bytes;
-    entry.max_batch = 1U;
+    entry.mem.vram_weights_bytes = spec.vram_weights_bytes;
+    entry.mem.vram_kv_budget_bytes = 0ULL;
+    entry.mem.vram_gdn_bytes = 0ULL;
+    entry.mem.vram_graphs_bytes = entry.classify_facade->graphs_reserved_bytes();
+    entry.mem.persistent_scratch_bytes = entry.classify_facade->persistent_scratch_bytes();
+    entry.max_batch = std::max(1U, resolved.max_batch);
     entry.max_context_tokens =
-        (spec.max_context_tokens > 0U) ? spec.max_context_tokens : payload.max_context_tokens;
+        (spec.max_context_tokens > 0U) ? spec.max_context_tokens : resolved.max_context_tokens;
     entry.max_chunk_tokens = 0U;
     entry.eval_lm_head_micro_batch = 0U;
+    entry.max_logits_rows = 0U;
 
     snap.kind = ModelKind::Classify;
     snap.info.model_id = entry.model_id;
@@ -605,9 +968,14 @@ void populate_classify_model_entry(const detail::ModelLoadPayload& payload,
     snap.num_readout_classes = spec.num_readout_classes;
     snap.max_batch = entry.max_batch;
     snap.max_context_tokens = entry.max_context_tokens;
+    snap.mem.vram_kv_budget_bytes = 0ULL;
+    snap.mem.vram_kv_bytes = 0ULL;
+    snap.mem.vram_gdn_bytes = 0ULL;
+    snap.mem.vram_graphs_bytes = entry.mem.vram_graphs_bytes;
 
     ClassifyModelFacade* raw_cls = entry.classify_facade.get();
-    parkable_arena = raw_cls->weight_arena();
+    parkable_arenas = raw_cls->weight_arenas();
+    callbacks.on_before_park = [raw_cls] { return raw_cls->on_before_park(); };
     callbacks.on_weights_parked = [raw_cls]() noexcept { raw_cls->on_weights_parked(); };
     callbacks.on_weights_reactivated = [raw_cls]() noexcept {
         return raw_cls->on_weights_reactivated();
@@ -615,20 +983,45 @@ void populate_classify_model_entry(const detail::ModelLoadPayload& payload,
 }
 
 void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade> chat_facade,
-                                   detail::LoadedModelEntry& entry, detail::ModelSnapshot& snap) {
+                                   const LoadPlanOutcome& plan, detail::LoadedModelEntry& entry,
+                                   detail::ModelSnapshot& snap,
+                                   std::vector<VirtualArena*>& parkable_arenas,
+                                   ResidencyCallbacks& callbacks) {
     entry.kind = ModelKind::Generate;
     entry.chat_facade = std::move(chat_facade);
+
+    if (plan.planned_swa_kv_pages > 0ULL || plan.planned_global_kv_pages > 0ULL) {
+        if (const warp_status_t cap_st = entry.chat_facade->set_kv_max_pages(
+                static_cast<size_t>(plan.planned_swa_kv_pages),
+                static_cast<size_t>(plan.planned_global_kv_pages));
+            cap_st != WARP_OK && cap_st != WARP_ERR_UNSUPPORTED) {
+            record_last_error("failed to align initial KvArena max_pages to governor plan");
+        }
+    }
+
     const scheduler::EngineModelInfo& info = entry.chat_facade->model_info();
     const scheduler::EngineMetrics init_metrics = entry.chat_facade->metrics();
-    entry.vram_weights_bytes = info.vram_weights_bytes;
+    entry.mem.vram_weights_bytes = info.vram_weights_bytes;
+    if (const uint64_t facade_kv_budget = entry.chat_facade->kv_budget_bytes();
+        facade_kv_budget > 0ULL) {
+        entry.mem.vram_kv_budget_bytes = facade_kv_budget;
+    } else if (plan.feasibility.vram_kv_budget_bytes > 0ULL) {
+        entry.mem.vram_kv_budget_bytes = plan.feasibility.vram_kv_budget_bytes;
+    }
+    entry.mem.vram_gdn_bytes = plan.feasibility.vram_gdn_bytes;
+    entry.mem.vram_graphs_bytes = entry.chat_facade->graphs_reserved_bytes();
+    const uint64_t facade_persist = entry.chat_facade->persistent_scratch_bytes();
+    entry.mem.persistent_scratch_bytes =
+        (facade_persist > 0ULL) ? facade_persist : plan.planned_persistent_scratch_bytes;
+
     const int facade_max_logits = entry.chat_facade->max_logits_rows();
-    const uint32_t max_logits_rows = (facade_max_logits > 0)
-                                         ? static_cast<uint32_t>(facade_max_logits)
-                                         : std::max({
-                                               entry.max_batch,
-                                               static_cast<uint32_t>(scheduler::kMaxFfDecodeRows),
-                                               entry.eval_lm_head_micro_batch,
-                                           });
+    entry.max_logits_rows = (facade_max_logits > 0)
+                                ? static_cast<uint32_t>(facade_max_logits)
+                                : std::max({
+                                      entry.max_batch,
+                                      static_cast<uint32_t>(scheduler::kMaxFfDecodeRows),
+                                      entry.eval_lm_head_micro_batch,
+                                  });
 
     snap.kind = ModelKind::Generate;
     snap.info = info;
@@ -636,8 +1029,19 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
     snap.max_context_tokens = entry.max_context_tokens;
     snap.max_chunk_tokens = entry.max_chunk_tokens;
     snap.eval_lm_head_micro_batch = entry.eval_lm_head_micro_batch;
-    snap.max_logits_rows = max_logits_rows;
-    snap.vram_kv_bytes = init_metrics.vram_kv_bytes;
+    snap.max_logits_rows = entry.max_logits_rows;
+    snap.mem.vram_kv_budget_bytes = entry.mem.vram_kv_budget_bytes;
+    snap.mem.vram_kv_bytes = init_metrics.vram_kv_bytes;
+    snap.mem.vram_gdn_bytes = entry.mem.vram_gdn_bytes;
+    snap.mem.vram_graphs_bytes = entry.mem.vram_graphs_bytes;
+
+    scheduler::PipeAEngineFacade* raw_chat = entry.chat_facade.get();
+    parkable_arenas = raw_chat->weight_arenas();
+    callbacks.on_before_park = [raw_chat] { return raw_chat->on_before_park(); };
+    callbacks.on_weights_parked = [raw_chat]() noexcept { raw_chat->on_weights_parked(); };
+    callbacks.on_weights_reactivated = [raw_chat]() noexcept {
+        return raw_chat->on_weights_reactivated();
+    };
 }
 
 [[nodiscard]] detail::ModelSnapshot*
@@ -649,12 +1053,6 @@ find_snapshot_locked(std::vector<detail::ModelSnapshot>& snapshots,
         }
     }
     return nullptr;
-}
-
-[[nodiscard]] uint32_t in_flight_for_model_locked(const detail::StringU32Map& in_flight_by_model,
-                                                  std::string_view model_id) {
-    const auto it = in_flight_by_model.find(model_id);
-    return (it != in_flight_by_model.end()) ? it->second : 0U;
 }
 
 [[nodiscard]] warp_status_t clear_all_generate_caches(detail::LoadedModelMap& models) {
@@ -672,43 +1070,1209 @@ find_snapshot_locked(std::vector<detail::ModelSnapshot>& snapshots,
     return status;
 }
 
-void track_request_locked(std::unordered_map<uint64_t, std::string>& known_requests,
-                          detail::StringU32Map& in_flight_by_model, uint64_t request_id,
-                          const std::string& model_id) {
-    auto [cnt_it, cnt_inserted] = in_flight_by_model.try_emplace(model_id, 0U);
-    try {
-        known_requests.try_emplace(request_id, model_id);
-    } catch (...) {
-        if (cnt_inserted) {
-            in_flight_by_model.erase(cnt_it);
-        }
-        throw;
+void sync_snapshot_from_entry_locked(detail::ModelSnapshot& snap,
+                                     const detail::LoadedModelEntry& entry,
+                                     ModelLifecycleState state) noexcept {
+    snap.lifecycle_state = state;
+    snap.residency = entry.residency;
+    snap.active_config = entry.active_config;
+    snap.max_batch = entry.max_batch;
+    snap.max_context_tokens = entry.max_context_tokens;
+    snap.max_chunk_tokens = entry.max_chunk_tokens;
+    snap.eval_lm_head_micro_batch = entry.eval_lm_head_micro_batch;
+    snap.max_logits_rows = entry.max_logits_rows;
+    const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
+    snap.mem.vram_kv_budget_bytes = active ? entry.mem.vram_kv_budget_bytes : 0ULL;
+    snap.mem.vram_gdn_bytes = active ? entry.mem.vram_gdn_bytes : 0ULL;
+    snap.mem.vram_graphs_bytes = active ? entry.mem.vram_graphs_bytes : 0ULL;
+    snap.mem.pinned_ram_bytes = entry.mem.pinned_ram_bytes;
+    snap.mem.host_mlocked_bytes = entry.mem.host_mlocked_bytes;
+    snap.mem.host_parked_bytes = entry.mem.host_parked_bytes;
+    snap.mem.is_mlocked = entry.mem.is_mlocked;
+    if (!active) {
+        snap.mem.vram_kv_bytes = 0ULL;
     }
-    ++cnt_it->second;
+    if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr) {
+        snap.info = entry.chat_facade->model_info();
+    } else {
+        snap.info.max_context_tokens = static_cast<int32_t>(entry.max_context_tokens);
+    }
 }
 
-void untrack_request_locked(std::unordered_map<uint64_t, std::string>& known_requests,
-                            detail::StringU32Map& in_flight_by_model,
-                            uint64_t request_id) noexcept {
-    const auto it = known_requests.find(request_id);
-    if (it == known_requests.end()) {
+struct ReconfigFacadeSnapshot {
+    scheduler::SchedulerConfig sched{};
+    uint64_t swa_pages = 0ULL;
+    uint64_t global_pages = 0ULL;
+    uint32_t max_context_tokens = 0U;
+    bool cuda_graphs_enabled = true;
+};
+
+[[nodiscard]] ReconfigFacadeSnapshot
+capture_reconfig_snapshot(const detail::LoadedModelEntry& entry) noexcept {
+    return ReconfigFacadeSnapshot{
+        .sched = make_scheduler_config_from_entry(entry),
+        .swa_pages = entry.planned_swa_kv_pages,
+        .global_pages = entry.planned_global_kv_pages,
+        .max_context_tokens = entry.max_context_tokens,
+        .cuda_graphs_enabled = entry.active_config.cuda_graphs_enabled,
+    };
+}
+
+[[nodiscard]] warp_status_t apply_facade_reconfigure(detail::LoadedModelEntry& entry,
+                                                     const LoadPlanOutcome& plan,
+                                                     uint64_t swa_pages, uint64_t global_pages,
+                                                     bool using_cuda_pinned) {
+    if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr) {
+        scheduler::SchedulerConfig new_sched{};
+        new_sched.max_batch = static_cast<int>(plan.resolved.max_batch);
+        new_sched.max_context_tokens = static_cast<int>(plan.resolved.max_context_tokens);
+        new_sched.max_chunk_tokens = static_cast<int>(plan.resolved.max_chunk_tokens);
+        new_sched.eval_lm_head_micro_batch =
+            static_cast<int>(plan.resolved.eval_lm_head_micro_batch);
+        new_sched.enable_prefix_cache = plan.resolved.prefix_cache_enabled;
+        new_sched.enable_cuda_graphs = plan.resolved.cuda_graphs_enabled;
+
+        warp_status_t st = entry.chat_facade->reconfigure(new_sched, static_cast<size_t>(swa_pages),
+                                                          static_cast<size_t>(global_pages));
+        if (st == WARP_ERR_UNSUPPORTED && !using_cuda_pinned && entry.spec.kv.swa_layers == 0U &&
+            entry.spec.kv.global_layers == 0U) {
+            // Allow minimal fake CPU facades without a reconfigure override to update metadata.
+            st = WARP_OK;
+        }
+        return st;
+    }
+    if (entry.kind == ModelKind::Classify && entry.classify_facade != nullptr) {
+        return entry.classify_facade->reconfigure(plan.resolved.max_context_tokens,
+                                                  plan.resolved.cuda_graphs_enabled);
+    }
+    return WARP_OK;
+}
+
+void rollback_facade_reconfigure(detail::LoadedModelEntry& entry,
+                                 const ReconfigFacadeSnapshot& old_snap) {
+    if (entry.residency != WARP_RESIDENCY_VRAM_ACTIVE) {
         return;
     }
-    if (const auto cnt_it = in_flight_by_model.find(it->second);
-        cnt_it != in_flight_by_model.end()) {
-        if (cnt_it->second <= 1U) {
-            in_flight_by_model.erase(cnt_it);
-        } else {
-            --cnt_it->second;
-        }
+    if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr) {
+        (void)entry.chat_facade->reconfigure(old_snap.sched,
+                                             static_cast<size_t>(old_snap.swa_pages),
+                                             static_cast<size_t>(old_snap.global_pages));
+    } else if (entry.kind == ModelKind::Classify && entry.classify_facade != nullptr) {
+        (void)entry.classify_facade->reconfigure(old_snap.max_context_tokens,
+                                                 old_snap.cuda_graphs_enabled);
     }
-    known_requests.erase(it);
+}
+
+void commit_reconfigured_entry(detail::LoadedModelEntry& entry, const LoadPlanOutcome& plan) {
+    entry.active_config = plan.resolved;
+    entry.max_batch = plan.resolved.max_batch;
+    entry.max_context_tokens = plan.resolved.max_context_tokens;
+    entry.max_chunk_tokens = plan.resolved.max_chunk_tokens;
+    entry.eval_lm_head_micro_batch = plan.resolved.eval_lm_head_micro_batch;
+    const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
+    if (active) {
+        entry.planned_swa_kv_pages = plan.planned_swa_kv_pages;
+        entry.planned_global_kv_pages = plan.planned_global_kv_pages;
+    }
+
+    if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr) {
+        if (active) {
+            const uint64_t kv_budget = entry.chat_facade->kv_budget_bytes();
+            entry.mem.vram_kv_budget_bytes =
+                (kv_budget > 0ULL) ? kv_budget : plan.feasibility.vram_kv_budget_bytes;
+            entry.mem.vram_graphs_bytes = entry.chat_facade->graphs_reserved_bytes();
+        } else {
+            entry.mem.vram_kv_budget_bytes = 0ULL;
+            entry.mem.vram_graphs_bytes = 0ULL;
+        }
+        const uint64_t persist = entry.chat_facade->persistent_scratch_bytes();
+        entry.mem.persistent_scratch_bytes =
+            (persist > 0ULL) ? persist : plan.planned_persistent_scratch_bytes;
+        const uint64_t staging_pin = entry.chat_facade->pinned_staging_bytes();
+        if (const uint64_t embed_pin =
+                entry.spec.effective_pinned_embed_bytes(entry.active_config.flags);
+            staging_pin > 0ULL || embed_pin > 0ULL) {
+            entry.mem.pinned_ram_bytes = embed_pin + staging_pin;
+        }
+        if (const int facade_logits = entry.chat_facade->max_logits_rows(); facade_logits > 0) {
+            entry.max_logits_rows = static_cast<uint32_t>(facade_logits);
+        }
+    } else if (entry.kind == ModelKind::Classify && entry.classify_facade != nullptr) {
+        entry.mem.vram_graphs_bytes =
+            active ? entry.classify_facade->graphs_reserved_bytes() : 0ULL;
+        entry.mem.persistent_scratch_bytes = entry.classify_facade->persistent_scratch_bytes();
+    }
+
+    const int32_t vocab_size = (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr)
+                                   ? entry.chat_facade->model_info().vocab_size
+                                   : static_cast<int32_t>(entry.spec.vocab_size);
+    if (entry.admission != nullptr) {
+        sync_admission_record_metadata(*entry.admission, entry, vocab_size);
+    }
+}
+
+struct LoadedModelInitRecords {
+    detail::LoadedModelEntry entry{};
+    detail::ModelSnapshot snap{};
+    std::vector<VirtualArena*> parkable_arenas;
+    ResidencyCallbacks callbacks{};
+};
+
+[[nodiscard]] LoadedModelInitRecords init_loaded_model_records(std::string_view model_id,
+                                                               const ModelFootprintSpec& spec,
+                                                               const LoadPlanOutcome& plan,
+                                                               ModelLoadOutcome outcome) {
+    LoadedModelInitRecords out{};
+    out.entry.model_id = std::string(model_id);
+    out.entry.spec = spec;
+    out.entry.active_config = plan.resolved;
+    out.entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
+    out.entry.mem.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
+    out.entry.mem.pinned_ram_bytes = outcome.pinned_ram_bytes;
+    out.entry.planned_swa_kv_pages = plan.planned_swa_kv_pages;
+    out.entry.planned_global_kv_pages = plan.planned_global_kv_pages;
+    out.entry.max_batch = plan.resolved.max_batch;
+    out.entry.max_context_tokens = plan.resolved.max_context_tokens;
+    out.entry.max_chunk_tokens = plan.resolved.max_chunk_tokens;
+    out.entry.eval_lm_head_micro_batch = plan.resolved.eval_lm_head_micro_batch;
+
+    out.snap.model_id = out.entry.model_id;
+    out.snap.lifecycle_state = ModelLifecycleState::VramActive;
+    out.snap.residency = WARP_RESIDENCY_VRAM_ACTIVE;
+    out.snap.active_config = plan.resolved;
+    out.snap.mem.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
+    out.snap.mem.pinned_ram_bytes = outcome.pinned_ram_bytes;
+
+    if (outcome.classify_facade != nullptr) {
+        populate_classify_model_entry(plan.resolved, std::move(outcome.classify_facade), out.entry,
+                                      out.snap, out.parkable_arenas, out.callbacks);
+    } else {
+        populate_generate_model_entry(std::move(outcome.facade), plan, out.entry, out.snap,
+                                      out.parkable_arenas, out.callbacks);
+    }
+    out.entry.parkable = !out.parkable_arenas.empty();
+    return out;
+}
+
+void register_va_kv_arena(MemoryGovernorCore& governor, const detail::LoadedModelEntry& stored) {
+    if (stored.kind != ModelKind::Generate || stored.chat_facade == nullptr) {
+        return;
+    }
+    scheduler::PipeAEngineFacade* raw_chat = stored.chat_facade.get();
+    GovernorArenaDescriptor kv_desc{};
+    kv_desc.arena_id = stored.model_id + ":va_kv";
+    kv_desc.owner_model_id = stored.model_id;
+    kv_desc.accounting_class = ArenaAccountingClass::VramElasticKv;
+    kv_desc.concurrency_scaled = true;
+    kv_desc.page_bytes = kVmmPageBytes;
+    kv_desc.callbacks.mapped_pages_fn = [raw_chat] {
+        return static_cast<size_t>(
+            (raw_chat->kv_swa_mapped_bytes() + raw_chat->kv_global_mapped_bytes()) / kVmmPageBytes);
+    };
+    kv_desc.callbacks.reclaimable_pages_fn = [raw_chat] {
+        return raw_chat->reclaimable_kv_pages();
+    };
+    kv_desc.callbacks.reclaim_pages_fn = [raw_chat](size_t max_pages) {
+        return raw_chat->evict_unpinned_kv_pages(max_pages);
+    };
+    (void)governor.register_arena(kv_desc);
+}
+
+[[nodiscard]] std::optional<warp_status_t>
+ensure_reactivating_slot(ModelAdmissionSlot& slot) noexcept {
+    using enum ModelLifecycleState;
+    if (slot.state() == Reactivating || slot.try_transition_state(RamParked, Reactivating)) {
+        return std::nullopt;
+    }
+    return (slot.state() == VramActive) ? WARP_OK : WARP_ERR_BUSY;
+}
+
+[[nodiscard]] std::optional<warp_status_t>
+acquire_unpark_slot_transition(const std::shared_ptr<detail::ModelAdmissionRecord>& admission,
+                               bool caller_owns_reactivation,
+                               std::shared_ptr<std::promise<warp_status_t>>& out_worker_promise,
+                               std::shared_ptr<detail::ModelAdmissionRecord>& active_react_rec) {
+    using enum ModelLifecycleState;
+    if (caller_owns_reactivation) {
+        return ensure_reactivating_slot(admission->slot);
+    }
+
+    const std::scoped_lock react_lock(admission->reactivate_mu);
+    if (admission->reactivation_in_progress) {
+        return ensure_reactivating_slot(admission->slot);
+    }
+    if (admission->slot.try_transition_state(RamParked, Reactivating)) {
+        try {
+            out_worker_promise = std::make_shared<std::promise<warp_status_t>>();
+            admission->active_reactivation = out_worker_promise->get_future().share();
+        } catch (...) {
+            (void)admission->slot.try_transition_state(Reactivating, RamParked);
+            out_worker_promise.reset();
+            throw;
+        }
+        admission->reactivation_in_progress = true;
+        active_react_rec = admission;
+        return std::nullopt;
+    }
+    if (admission->slot.state() == VramActive) {
+        return WARP_OK;
+    }
+    if (admission->slot.state() == Reactivating) {
+        return std::nullopt;
+    }
+    return WARP_ERR_BUSY;
+}
+
+[[nodiscard]] warp_status_t
+map_reactivation_failure(warp_status_t react_st,
+                         std::atomic<uint64_t>& refused_capacity_total) noexcept {
+    if (react_st == WARP_REFUSED_CAPACITY || react_st == WARP_ERR_OUT_OF_MEMORY) {
+        refused_capacity_total.fetch_add(1ULL);
+        return WARP_REFUSED_CAPACITY;
+    }
+    return react_st;
+}
+
+[[nodiscard]] BudgetSnapshot make_unbounded_test_budget() noexcept {
+    BudgetSnapshot snap{};
+    snap.gpu_tier = WARP_TIER_96G;
+    snap.sm_count = 64U;
+    snap.vram_total_bytes = 64ULL * kGiB;
+    snap.vram_usable_bytes = 64ULL * kGiB;
+    snap.va_scratch_bytes = kVaScratchBytes;
+    snap.vram_reserved_runtime_overhead_bytes = kVaScratchBytes;
+    snap.vram_allocated_runtime_overhead_bytes = kVaScratchBytes;
+    snap.vram_budget_for_arenas_bytes = 63ULL * kGiB;
+    snap.host.pinned_budget_bytes = 0ULL;
+    snap.host.ram_available_bytes = 0ULL;
+    snap.host.rlimit_memlock_remaining_bytes = std::numeric_limits<uint64_t>::max();
+    snap.persistent_scratch_capacity_bytes = 0ULL;
+    return snap;
 }
 
 } // namespace
 
-// Worker-thread controller owning scheduler loop, P0-System1 priority, control handling, and
-// outbound event flushing.
+// Model lifecycle controller owning load, hot reconfig, parking/unparking, unload,
+// MemoryGovernor accounting reconciliation, and cached telemetry snapshots.
+struct ModelLifecycleOps {
+    WarpEngine& eng;
+
+    void reconcile_and_sync_accounting() {
+        std::optional<uint64_t> live_pinned;
+        std::optional<uint64_t> live_graphs;
+        std::optional<uint64_t> live_parked;
+        std::optional<uint64_t> live_mlocked;
+
+        if (eng.runtime_bindings_.pinned_host_memory != nullptr) {
+            const PinnedHostMemory& pinned = *eng.runtime_bindings_.pinned_host_memory;
+            live_pinned = pinned.active_pinned_bytes();
+            live_parked = pinned.active_parked_bytes();
+            live_mlocked = pinned.active_mlocked_bytes();
+        } else if (eng.residency_manager_ != nullptr) {
+            const ResidencySummary rsum = eng.residency_manager_->summary();
+            live_parked = rsum.active_host_parked_bytes;
+            live_mlocked = rsum.active_host_mlocked_bytes;
+        }
+        if (eng.runtime_bindings_.graphs_budget != nullptr) {
+            live_graphs = eng.runtime_bindings_.graphs_budget->reserved_bytes();
+        }
+
+        const VramAccountingSnapshot acct = eng.governor_.reconcile_vram_accounting(
+            live_pinned, live_graphs, live_parked, live_mlocked);
+
+        if (eng.runtime_bindings_.reservoir != nullptr &&
+            acct.recommended_reservoir_max_pages > 0ULL) {
+            // PhysicalPageReservoir::max_pages includes the 1 dedicated 2 MiB Zero-Page.
+            const uint64_t min_pages =
+                static_cast<uint64_t>(eng.runtime_bindings_.reservoir->in_use_pages()) + 1ULL;
+            eng.runtime_bindings_.reservoir->set_max_pages(
+                std::max<uint64_t>(min_pages, acct.recommended_reservoir_max_pages + 1ULL));
+        }
+
+        const uint64_t scratch_bytes =
+            compute_vram_scratch_bytes(eng.runtime_bindings_, eng.config_.prober_result);
+        const std::scoped_lock lock(eng.state_mu_);
+        eng.shared_.last_accounting = acct;
+        eng.shared_.vram_scratch_bytes = scratch_bytes;
+    }
+
+    void refresh_cached_metrics() {
+        scheduler::EngineMetrics agg{};
+        struct ModelTelemetry {
+            std::string model_id;
+            uint64_t vram_kv_bytes = 0ULL;
+            uint64_t vram_graphs_bytes = 0ULL;
+        };
+        std::vector<ModelTelemetry> per_model;
+        per_model.reserve(eng.models_.size());
+
+        for (auto& [id, entry] : eng.models_) {
+            if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr) {
+                const scheduler::EngineMetrics m = entry.chat_facade->metrics();
+                const uint64_t graphs_bytes = entry.chat_facade->graphs_reserved_bytes();
+                entry.mem.vram_graphs_bytes = graphs_bytes;
+                agg.decode_steps += m.decode_steps;
+                agg.graph_launches += m.graph_launches;
+                agg.eager_decode_launches += m.eager_decode_launches;
+                agg.captured_graph_count += m.captured_graph_count;
+                agg.prefix_cache_hits += m.prefix_cache_hits;
+                agg.prefix_cache_hit_tokens += m.prefix_cache_hit_tokens;
+                agg.prefix_cache_misses += m.prefix_cache_misses;
+                agg.kv_swa_live_blocks += m.kv_swa_live_blocks;
+                agg.kv_global_live_blocks += m.kv_global_live_blocks;
+                agg.vram_kv_bytes += m.vram_kv_bytes;
+                agg.llg_validate_count += m.llg_validate_count;
+                agg.llg_validate_p50_ns = std::max(agg.llg_validate_p50_ns, m.llg_validate_p50_ns);
+                agg.llg_mask_count += m.llg_mask_count;
+                agg.llg_reject_count += m.llg_reject_count;
+                agg.llg_ff_tokens_total += m.llg_ff_tokens_total;
+                if (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE) {
+                    agg.vram_weights_bytes += m.vram_weights_bytes;
+                }
+                per_model.push_back(ModelTelemetry{
+                    .model_id = id,
+                    .vram_kv_bytes = m.vram_kv_bytes,
+                    .vram_graphs_bytes = graphs_bytes,
+                });
+            } else if (entry.kind == ModelKind::Classify && entry.classify_facade != nullptr) {
+                const uint64_t graphs_bytes = entry.classify_facade->graphs_reserved_bytes();
+                entry.mem.vram_graphs_bytes = graphs_bytes;
+                if (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE) {
+                    agg.vram_weights_bytes += entry.mem.vram_weights_bytes;
+                }
+                per_model.push_back(ModelTelemetry{
+                    .model_id = id,
+                    .vram_kv_bytes = 0ULL,
+                    .vram_graphs_bytes = graphs_bytes,
+                });
+            }
+        }
+
+        const uint64_t scratch_bytes =
+            compute_vram_scratch_bytes(eng.runtime_bindings_, eng.config_.prober_result);
+        const std::scoped_lock lock(eng.state_mu_);
+        eng.shared_.cached_metrics = agg;
+        eng.shared_.vram_scratch_bytes = scratch_bytes;
+        for (const ModelTelemetry& tel : per_model) {
+            if (WarpEngine::ModelSnapshot* snap =
+                    find_snapshot_locked(eng.shared_.model_snapshots, tel.model_id);
+                snap != nullptr) {
+                snap->mem.vram_kv_bytes = tel.vram_kv_bytes;
+                snap->mem.vram_graphs_bytes = tel.vram_graphs_bytes;
+            }
+        }
+    }
+
+    void register_admission_record(const std::shared_ptr<WarpEngine::ModelAdmissionRecord>& rec) {
+        const std::unique_lock lock(eng.admission_dir_mu_);
+        eng.admission_dir_.push_back(rec);
+    }
+
+    void unregister_admission_record(std::string_view model_id) {
+        const std::unique_lock lock(eng.admission_dir_mu_);
+        std::erase_if(eng.admission_dir_,
+                      [model_id](const std::shared_ptr<WarpEngine::ModelAdmissionRecord>& r) {
+                          return r->model_id == model_id;
+                      });
+    }
+
+    [[nodiscard]] bool has_pending_transition_for(std::string_view model_id) const noexcept {
+        return std::ranges::any_of(eng.worker_state_.pending_transitions,
+                                   [model_id](const WarpEngine::PendingTransition& tr) noexcept {
+                                       return tr.model_id == model_id;
+                                   });
+    }
+
+    void publish_settled_model_state(const WarpEngine::LoadedModelEntry& entry,
+                                     ModelLifecycleState settled_state) {
+        using enum ModelLifecycleState;
+        const uint64_t ts =
+            (entry.admission != nullptr) ? entry.admission->last_active_ns.load() : monotonic_ns();
+        (void)eng.governor_.update_model_footprint(entry.model_id,
+                                                   build_governor_record(entry, settled_state, ts));
+        {
+            const std::scoped_lock lock(eng.state_mu_);
+            if (WarpEngine::ModelSnapshot* snap =
+                    find_snapshot_locked(eng.shared_.model_snapshots, entry.model_id);
+                snap != nullptr) {
+                sync_snapshot_from_entry_locked(*snap, entry, settled_state);
+            }
+        }
+        if (entry.admission != nullptr) {
+            if (settled_state == VramActive) {
+                const auto [swa_cap, global_cap] = resolve_kv_block_caps(
+                    entry, entry.planned_swa_kv_pages, entry.planned_global_kv_pages);
+                (void)entry.admission->slot.finish_transition(VramActive, entry.max_batch, swa_cap,
+                                                              global_cap);
+            } else {
+                (void)entry.admission->slot.finish_transition(settled_state, 0U, 0U, 0U);
+            }
+        }
+        reconcile_and_sync_accounting();
+        refresh_cached_metrics();
+    }
+
+    // Executes an immediate unload of a model already in DrainingForUnload with in_flight == 0.
+    void execute_unload_now(std::string_view model_id) {
+        const auto model_it = eng.models_.find(model_id);
+        if (model_it == eng.models_.end()) {
+            return;
+        }
+        const std::string owned_id = model_it->second.model_id;
+        const std::shared_ptr<WarpEngine::ModelAdmissionRecord> rec = model_it->second.admission;
+
+        if (eng.residency_manager_ != nullptr) {
+            (void)eng.residency_manager_->prepare_unload(owned_id, 0U);
+        }
+        (void)eng.governor_.unregister_arena(owned_id + ":va_kv");
+        (void)eng.governor_.unregister_model(owned_id);
+
+        if (rec != nullptr) {
+            (void)rec->slot.finish_transition(ModelLifecycleState::Unloaded, 0U, 0U, 0U);
+            clear_reactivation_state(rec);
+        }
+        unregister_admission_record(owned_id);
+        {
+            const std::scoped_lock lock(eng.state_mu_);
+            std::erase_if(eng.shared_.model_snapshots,
+                          [&owned_id](const auto& snap) { return snap.model_id == owned_id; });
+        }
+        eng.models_.erase(model_it);
+        reconcile_and_sync_accounting();
+        refresh_cached_metrics();
+    }
+
+    // Executes an immediate park of a model already in DrainingForPark with in_flight == 0.
+    // Retains freed 2 MiB physical handles in LIFO PhysicalPageReservoir (Gate C1 winner).
+    [[nodiscard]] warp_status_t execute_park_now(WarpEngine::LoadedModelEntry& entry) {
+        const warp_status_t st = eng.residency_manager_->park(entry.model_id, 0U);
+        sync_residency_from_manager(eng.residency_manager_.get(), entry);
+
+        const ModelLifecycleState final_state = residency_to_settled_lifecycle(entry.residency);
+        if (final_state == ModelLifecycleState::RamParked) {
+            entry.mem.vram_graphs_bytes = 0ULL;
+        }
+        publish_settled_model_state(entry, final_state);
+        return st;
+    }
+
+    // Attempts to execute a ParkingPlan by atomically verifying each idle victim via
+    // try_begin_drain (in_flight == 0) before unloading/parking it.
+    [[nodiscard]] bool execute_parking_plan_once(const ParkingPlan& plan) {
+        using enum ModelLifecycleState;
+        for (const std::string& victim_id : plan.victims_to_unload) {
+            const auto it = eng.models_.find(victim_id);
+            if (it == eng.models_.end() || it->second.admission == nullptr) {
+                continue;
+            }
+            if (has_pending_transition_for(victim_id)) {
+                return false;
+            }
+            ModelLifecycleState prev = Unloaded;
+            uint32_t inflight = 0U;
+            if (!it->second.admission->slot.try_begin_drain(DrainingForUnload, prev, &inflight)) {
+                return false;
+            }
+            if (inflight > 0U) {
+                (void)it->second.admission->slot.try_transition_state(DrainingForUnload, prev);
+                return false;
+            }
+            execute_unload_now(victim_id);
+        }
+
+        for (const std::string& victim_id : plan.victims_to_park) {
+            const auto it = eng.models_.find(victim_id);
+            if (it == eng.models_.end() || it->second.admission == nullptr ||
+                it->second.residency == WARP_RESIDENCY_RAM_PARKED) {
+                continue;
+            }
+            if (has_pending_transition_for(victim_id)) {
+                return false;
+            }
+            ModelLifecycleState prev = Unloaded;
+            uint32_t inflight = 0U;
+            if (!it->second.admission->slot.try_begin_drain(DrainingForPark, prev, &inflight)) {
+                return false;
+            }
+            if (inflight > 0U) {
+                (void)it->second.admission->slot.try_transition_state(DrainingForPark, prev);
+                return false;
+            }
+            if (execute_park_now(it->second) != WARP_OK) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Executes make_room with one re-plan retry in case a chosen victim became active between
+    // planning and try_begin_drain.
+    [[nodiscard]] bool make_room_for_plan(const ModelFootprintSpec& spec,
+                                          const warp_model_config_t& cfg, LoadPlanOutcome& plan) {
+        if (plan.parking_plan.victims_to_park.empty() &&
+            plan.parking_plan.victims_to_unload.empty()) {
+            return true;
+        }
+        if (execute_parking_plan_once(plan.parking_plan)) {
+            return true;
+        }
+        eng.sync_governor_live_stats();
+        plan = eng.governor_.plan_load_or_reconfig(spec, cfg);
+        if (!plan.ok()) {
+            return false;
+        }
+        if (plan.parking_plan.victims_to_park.empty() &&
+            plan.parking_plan.victims_to_unload.empty()) {
+            return true;
+        }
+        return execute_parking_plan_once(plan.parking_plan);
+    }
+
+    // Unparks a RAM_PARKED model after making room without calling slot.finish_transition so
+    // callers like Reconfig can run facade->reconfigure() before reopening admission.
+    [[nodiscard]] warp_status_t make_room_and_unpark(WarpEngine::LoadedModelEntry& entry,
+                                                     const warp_model_config_t& active_cfg,
+                                                     LoadPlanOutcome& out_plan) {
+        eng.sync_governor_live_stats();
+        out_plan = eng.governor_.plan_load_or_reconfig(entry.spec, active_cfg);
+        if (!out_plan.ok()) {
+            return out_plan.status;
+        }
+        if (!make_room_for_plan(entry.spec, active_cfg, out_plan)) {
+            return WARP_REFUSED_CAPACITY;
+        }
+        reconcile_and_sync_accounting();
+
+        if (const warp_status_t st = eng.residency_manager_->unpark(entry.model_id);
+            st != WARP_OK) {
+            sync_residency_from_manager(eng.residency_manager_.get(), entry);
+            return st;
+        }
+
+        if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr &&
+            (out_plan.planned_swa_kv_pages > 0ULL || out_plan.planned_global_kv_pages > 0ULL)) {
+            if (const warp_status_t cap_st = entry.chat_facade->set_kv_max_pages(
+                    static_cast<size_t>(out_plan.planned_swa_kv_pages),
+                    static_cast<size_t>(out_plan.planned_global_kv_pages));
+                cap_st != WARP_OK && cap_st != WARP_ERR_UNSUPPORTED) {
+                (void)eng.residency_manager_->park(entry.model_id, 0U);
+                sync_residency_from_manager(eng.residency_manager_.get(), entry);
+                return cap_st;
+            }
+            if (const uint64_t facade_kv = entry.chat_facade->kv_budget_bytes(); facade_kv > 0ULL) {
+                entry.mem.vram_kv_budget_bytes = facade_kv;
+            } else if (out_plan.feasibility.vram_kv_budget_bytes > 0ULL) {
+                entry.mem.vram_kv_budget_bytes = out_plan.feasibility.vram_kv_budget_bytes;
+            }
+        }
+        entry.planned_swa_kv_pages = out_plan.planned_swa_kv_pages;
+        entry.planned_global_kv_pages = out_plan.planned_global_kv_pages;
+
+        const std::optional<ResidencyModelInfo> rinfo =
+            eng.residency_manager_->query(entry.model_id);
+        entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
+        entry.mem.host_parked_bytes = rinfo.has_value() ? rinfo->host_parked_bytes : 0ULL;
+        entry.mem.host_mlocked_bytes = rinfo.has_value() ? rinfo->host_mlocked_bytes : 0ULL;
+        entry.mem.is_mlocked = rinfo.has_value() && rinfo->is_mlocked;
+        return WARP_OK;
+    }
+
+    void process_ready_transitions() {
+        auto& q = eng.worker_state_.pending_transitions;
+        size_t idx = 0U;
+        while (idx < q.size()) {
+            if (const auto model_it = eng.models_.find(q[idx].model_id);
+                model_it != eng.models_.end() && model_it->second.admission != nullptr &&
+                model_it->second.admission->slot.in_flight() != 0U) {
+                ++idx;
+                continue;
+            }
+            const WarpEngine::PendingTransition tr = std::move(q[idx]);
+            q.erase(q.begin() + static_cast<std::ptrdiff_t>(idx));
+            execute_ready_transition(tr);
+        }
+    }
+
+    void execute_ready_transition(const WarpEngine::PendingTransition& tr) {
+        const auto model_it = eng.models_.find(tr.model_id);
+        if (model_it == eng.models_.end()) {
+            complete_command(tr.cmd, WARP_ERR_NOT_FOUND);
+            return;
+        }
+
+        if (tr.kind == WarpEngine::PendingTransitionKind::Unload) {
+            execute_unload_now(tr.model_id);
+            if (tr.cmd.kind == ControlCommandKind::ModelLoad && tr.cmd.payload != nullptr) {
+                auto payload =
+                    std::static_pointer_cast<WarpEngine::ModelLoadPayload>(tr.cmd.payload);
+                warp_model_load_result_t unload_res{};
+                unload_res.struct_size = sizeof(warp_model_load_result_t);
+                unload_res.residency = static_cast<uint32_t>(WARP_RESIDENCY_UNLOADED);
+                unload_res.feasible = 1U;
+                unload_res.feasibility.feasible = 1U;
+                unload_res.feasibility.recommended_residency =
+                    static_cast<uint32_t>(WARP_RESIDENCY_UNLOADED);
+                payload->result = unload_res;
+            }
+            complete_command(tr.cmd, WARP_OK);
+            return;
+        }
+
+        if (tr.kind == WarpEngine::PendingTransitionKind::Park) {
+            const warp_status_t st = execute_park_now(model_it->second);
+            complete_command(tr.cmd, st);
+            return;
+        }
+
+        execute_reconfig_transition(model_it->second, tr);
+    }
+
+    void fail_reconfig_transition(const WarpEngine::LoadedModelEntry& entry,
+                                  const WarpEngine::PendingTransition& tr,
+                                  WarpEngine::ModelLoadPayload& payload, LoadPlanOutcome& plan,
+                                  ModelLifecycleState restored_state, warp_status_t err_st) {
+        plan.feasibility.feasible = 0U;
+        payload.result = make_load_result_from_plan(plan);
+        publish_settled_model_state(entry, restored_state);
+        complete_command(tr.cmd, err_st);
+    }
+
+    [[nodiscard]] warp_status_t prepare_reconfig_plan(const WarpEngine::LoadedModelEntry& entry,
+                                                      const WarpEngine::PendingTransition& tr,
+                                                      WarpEngine::ModelLoadPayload& payload,
+                                                      LoadPlanOutcome& out_plan) {
+        warp_model_config_t req_cfg = make_c_config_from_payload(payload);
+        if (req_cfg.target_residency == static_cast<uint32_t>(WARP_TARGET_RESIDENCY_AUTO)) {
+            req_cfg.target_residency =
+                static_cast<uint32_t>(residency_to_target(lifecycle_to_residency(tr.prev_state)));
+        }
+        eng.sync_governor_live_stats();
+        out_plan = eng.governor_.plan_load_or_reconfig(entry.spec, req_cfg);
+        if (!out_plan.ok()) {
+            payload.result = make_load_result_from_plan(out_plan);
+            return out_plan.status;
+        }
+        if (out_plan.resolved.target_residency == WARP_RESIDENCY_RAM_PARKED && !entry.parkable) {
+            payload.result = make_load_result_from_plan(out_plan);
+            payload.result.feasible = 0U;
+            return WARP_ERR_UNSUPPORTED;
+        }
+        if (!make_room_for_plan(entry.spec, req_cfg, out_plan)) {
+            out_plan.feasibility.feasible = 0U;
+            out_plan.feasibility.infeasible_reason =
+                static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET);
+            payload.result = make_load_result_from_plan(out_plan);
+            return WARP_REFUSED_CAPACITY;
+        }
+        reconcile_and_sync_accounting();
+        return WARP_OK;
+    }
+
+    void execute_reconfig_transition(WarpEngine::LoadedModelEntry& entry,
+                                     const WarpEngine::PendingTransition& tr) {
+        auto payload = std::static_pointer_cast<WarpEngine::ModelLoadPayload>(tr.cmd.payload);
+        if (payload == nullptr) {
+            publish_settled_model_state(entry, tr.prev_state);
+            complete_command(tr.cmd, WARP_ERR_INVALID_ARG);
+            return;
+        }
+
+        LoadPlanOutcome plan{};
+        if (const warp_status_t prep_st = prepare_reconfig_plan(entry, tr, *payload, plan);
+            prep_st != WARP_OK) {
+            publish_settled_model_state(entry, tr.prev_state);
+            complete_command(tr.cmd, prep_st);
+            return;
+        }
+
+        // If transitioning RAM_PARKED -> VRAM_ACTIVE, unpark weights first.
+        bool unparked_now = false;
+        if (tr.prev_state == ModelLifecycleState::RamParked &&
+            plan.resolved.target_residency == WARP_RESIDENCY_VRAM_ACTIVE) {
+            if (const warp_status_t up_st = eng.residency_manager_->unpark(entry.model_id);
+                up_st != WARP_OK) {
+                sync_residency_from_manager(eng.residency_manager_.get(), entry);
+                fail_reconfig_transition(entry, tr, *payload, plan,
+                                         residency_to_settled_lifecycle(entry.residency), up_st);
+                return;
+            }
+            unparked_now = true;
+            entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
+            entry.mem.host_parked_bytes = 0ULL;
+            entry.mem.host_mlocked_bytes = 0ULL;
+            entry.mem.is_mlocked = false;
+        }
+
+        // Keep existing KV arena caps while still VRAM_ACTIVE before park() succeeds so
+        // on_before_park() reclaims empty KV pages cleanly and a failed park() leaves KV intact.
+        const ReconfigFacadeSnapshot old_snap = capture_reconfig_snapshot(entry);
+        const bool parking_from_active =
+            (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE &&
+             plan.resolved.target_residency == WARP_RESIDENCY_RAM_PARKED);
+        const uint64_t swa_pages =
+            parking_from_active ? old_snap.swa_pages : plan.planned_swa_kv_pages;
+        const uint64_t global_pages =
+            parking_from_active ? old_snap.global_pages : plan.planned_global_kv_pages;
+
+        if (const warp_status_t reconfig_st = apply_facade_reconfigure(
+                entry, plan, swa_pages, global_pages, eng.config_.using_cuda_pinned);
+            reconfig_st != WARP_OK) {
+            if (unparked_now) {
+                (void)eng.residency_manager_->park(entry.model_id, 0U);
+                sync_residency_from_manager(eng.residency_manager_.get(), entry);
+            }
+            const ModelLifecycleState restored_state =
+                unparked_now ? residency_to_settled_lifecycle(entry.residency) : tr.prev_state;
+            fail_reconfig_transition(entry, tr, *payload, plan, restored_state, reconfig_st);
+            return;
+        }
+
+        if (parking_from_active) {
+            if (const warp_status_t pk_st = eng.residency_manager_->park(entry.model_id, 0U);
+                pk_st != WARP_OK) {
+                sync_residency_from_manager(eng.residency_manager_.get(), entry);
+                rollback_facade_reconfigure(entry, old_snap);
+                fail_reconfig_transition(entry, tr, *payload, plan,
+                                         residency_to_settled_lifecycle(entry.residency), pk_st);
+                return;
+            }
+            sync_residency_from_manager(eng.residency_manager_.get(), entry);
+        }
+
+        commit_reconfigured_entry(entry, plan);
+        publish_settled_model_state(entry, residency_to_settled_lifecycle(entry.residency));
+
+        const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
+        payload->result = make_load_result_from_plan(
+            plan, entry.residency, active ? entry.mem.vram_weights_bytes : 0ULL,
+            active ? entry.mem.vram_kv_budget_bytes : 0ULL, entry.mem.pinned_ram_bytes);
+        complete_command(tr.cmd, WARP_OK);
+    }
+
+    void handle_model_load(const ControlCommand& cmd) {
+        auto payload = std::static_pointer_cast<WarpEngine::ModelLoadPayload>(cmd.payload);
+        if (payload == nullptr) {
+            complete_command(cmd, WARP_ERR_INVALID_ARG);
+            return;
+        }
+
+        // Branch 1: In-place reconfiguration of an already-loaded model_id.
+        if (const auto existing_it = eng.models_.find(payload->model_id);
+            existing_it != eng.models_.end()) {
+            handle_existing_model_reconfig(existing_it->second, *payload, cmd);
+            return;
+        }
+
+        // Branch 2: New model load (model_path is strictly required).
+        if (!payload->has_model_path || payload->model_path.empty()) {
+            complete_command(cmd, WARP_ERR_INVALID_ARG);
+            return;
+        }
+
+        eng.sync_governor_live_stats();
+        const warp_model_config_t req_cfg = make_c_config_from_payload(*payload);
+
+        Result<ModelFootprintSpec> spec_res =
+            eng.config_.footprint_inspector
+                ? eng.config_.footprint_inspector(req_cfg)
+                : ModelFootprintSpec::from_path(std::filesystem::path(payload->model_path));
+
+        if (!spec_res.ok()) {
+            if (!eng.config_.allow_synthetic_test_loader_fallback ||
+                static_cast<bool>(eng.config_.footprint_inspector)) {
+                complete_command(cmd, classify_inspect_error(spec_res.error));
+                return;
+            }
+            handle_synthetic_test_model_load(*payload, cmd);
+            return;
+        }
+
+        LoadPlanOutcome plan = eng.governor_.plan_load_or_reconfig(*spec_res.value, req_cfg);
+        if (!plan.ok()) {
+            payload->result = make_load_result_from_plan(plan);
+            complete_command(cmd, plan.status);
+            return;
+        }
+
+        if (plan.resolved.target_residency == WARP_RESIDENCY_UNLOADED) {
+            payload->result =
+                make_load_result_from_plan(plan, WARP_RESIDENCY_UNLOADED, 0ULL, 0ULL, 0ULL);
+            complete_command(cmd, WARP_OK);
+            return;
+        }
+
+        if (!make_room_for_plan(*spec_res.value, req_cfg, plan)) {
+            plan.feasibility.feasible = 0U;
+            plan.feasibility.infeasible_reason = static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET);
+            payload->result = make_load_result_from_plan(plan);
+            complete_command(cmd, WARP_REFUSED_CAPACITY);
+            return;
+        }
+        reconcile_and_sync_accounting();
+
+        const warp_model_config_t loader_cfg = make_c_config_from_payload(*payload, &plan.resolved);
+        scheduler::SchedulerConfig sched_cfg{};
+        sched_cfg.max_batch = static_cast<int>(plan.resolved.max_batch);
+        sched_cfg.max_context_tokens = static_cast<int>(plan.resolved.max_context_tokens);
+        sched_cfg.max_chunk_tokens = static_cast<int>(plan.resolved.max_chunk_tokens);
+        sched_cfg.eval_lm_head_micro_batch =
+            static_cast<int>(plan.resolved.eval_lm_head_micro_batch);
+        sched_cfg.enable_prefix_cache = plan.resolved.prefix_cache_enabled;
+        sched_cfg.enable_cuda_graphs = plan.resolved.cuda_graphs_enabled;
+
+        try {
+            ModelLoadOutcome outcome =
+                eng.config_.model_loader(loader_cfg, sched_cfg, eng.config_.prober_result);
+            if (!outcome.ok()) {
+                plan.feasibility.feasible = 0U;
+                payload->result = make_load_result_from_plan(plan);
+                complete_command(cmd,
+                                 outcome.status != WARP_OK ? outcome.status : WARP_ERR_INTERNAL);
+                return;
+            }
+            const warp_status_t install_st =
+                install_loaded_model(*payload, *spec_res.value, plan, std::move(outcome));
+            complete_command(cmd, install_st);
+        } catch (const std::bad_alloc&) {
+            plan.feasibility.feasible = 0U;
+            payload->result = make_load_result_from_plan(plan);
+            complete_command(cmd, WARP_ERR_OUT_OF_MEMORY);
+        } catch (const std::system_error&) {
+            plan.feasibility.feasible = 0U;
+            payload->result = make_load_result_from_plan(plan);
+            complete_command(cmd, WARP_ERR_INTERNAL);
+        }
+    }
+
+    void handle_synthetic_test_model_load(WarpEngine::ModelLoadPayload& payload,
+                                          const ControlCommand& cmd) {
+        warp_model_config_t loader_cfg = make_c_config_from_payload(payload);
+        if (loader_cfg.max_batch == 0U) {
+            loader_cfg.max_batch = kDefaultMaxBatch;
+        }
+        if (loader_cfg.max_context_tokens == 0U) {
+            loader_cfg.max_context_tokens = kDefaultMaxContextTokens;
+        }
+        if (loader_cfg.max_chunk_tokens == 0U) {
+            loader_cfg.max_chunk_tokens = kDefaultMaxChunkTokens;
+        }
+        if (loader_cfg.eval_lm_head_micro_batch == 0U) {
+            loader_cfg.eval_lm_head_micro_batch = kDefaultEvalLmHeadMicroBatch;
+        }
+
+        scheduler::SchedulerConfig sched_cfg{};
+        sched_cfg.max_batch = static_cast<int>(loader_cfg.max_batch);
+        sched_cfg.max_context_tokens = static_cast<int>(loader_cfg.max_context_tokens);
+        sched_cfg.max_chunk_tokens = static_cast<int>(loader_cfg.max_chunk_tokens);
+        sched_cfg.eval_lm_head_micro_batch = static_cast<int>(loader_cfg.eval_lm_head_micro_batch);
+        sched_cfg.enable_prefix_cache =
+            (loader_cfg.flags & WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE) == 0U;
+        sched_cfg.enable_cuda_graphs =
+            (loader_cfg.flags & WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS) == 0U;
+
+        try {
+            ModelLoadOutcome outcome =
+                eng.config_.model_loader(loader_cfg, sched_cfg, eng.config_.prober_result);
+            if (!outcome.ok()) {
+                complete_command(cmd,
+                                 outcome.status != WARP_OK ? outcome.status : WARP_ERR_INTERNAL);
+                return;
+            }
+            const ModelFootprintSpec spec = spec_from_loaded_outcome(outcome, loader_cfg);
+            const warp_model_config_t req_cfg = make_c_config_from_payload(payload);
+            LoadPlanOutcome plan = eng.governor_.plan_load_or_reconfig(spec, req_cfg);
+            if (!plan.ok()) {
+                payload.result = make_load_result_from_plan(plan);
+                complete_command(cmd, plan.status);
+                return;
+            }
+            if (!make_room_for_plan(spec, req_cfg, plan)) {
+                plan.feasibility.feasible = 0U;
+                payload.result = make_load_result_from_plan(plan);
+                complete_command(cmd, WARP_REFUSED_CAPACITY);
+                return;
+            }
+            const warp_status_t install_st =
+                install_loaded_model(payload, spec, plan, std::move(outcome));
+            complete_command(cmd, install_st);
+        } catch (const std::bad_alloc&) {
+            complete_command(cmd, WARP_ERR_OUT_OF_MEMORY);
+        } catch (const std::system_error&) {
+            complete_command(cmd, WARP_ERR_INTERNAL);
+        }
+    }
+
+    [[nodiscard]] bool begin_drain_transition(const WarpEngine::LoadedModelEntry& entry,
+                                              WarpEngine::PendingTransitionKind kind,
+                                              ModelLifecycleState draining_state,
+                                              const ControlCommand& cmd) {
+        ModelLifecycleState prev_state = ModelLifecycleState::VramActive;
+        uint32_t inflight = 0U;
+        if (entry.admission == nullptr ||
+            !entry.admission->slot.try_begin_drain(draining_state, prev_state, &inflight)) {
+            return false;
+        }
+        (void)eng.governor_.update_model_state(entry.model_id, draining_state);
+        {
+            const std::scoped_lock lock(eng.state_mu_);
+            if (WarpEngine::ModelSnapshot* snap =
+                    find_snapshot_locked(eng.shared_.model_snapshots, entry.model_id);
+                snap != nullptr) {
+                snap->lifecycle_state = draining_state;
+            }
+        }
+        WarpEngine::PendingTransition tr{
+            .kind = kind,
+            .model_id = entry.model_id,
+            .prev_state = prev_state,
+            .draining_state = draining_state,
+            .cmd = cmd,
+        };
+        if (inflight == 0U) {
+            execute_ready_transition(tr);
+        } else {
+            eng.worker_state_.pending_transitions.push_back(std::move(tr));
+        }
+        return true;
+    }
+
+    void handle_existing_model_reconfig(const WarpEngine::LoadedModelEntry& entry,
+                                        WarpEngine::ModelLoadPayload& payload,
+                                        const ControlCommand& cmd) {
+        if (has_pending_transition_for(entry.model_id)) {
+            complete_command(cmd, WARP_ERR_BUSY);
+            return;
+        }
+
+        const warp_model_config_t req_cfg = make_c_config_from_payload(payload);
+        eng.sync_governor_live_stats();
+        const LoadPlanOutcome plan = eng.governor_.plan_load_or_reconfig(entry.spec, req_cfg);
+        if (!plan.ok()) {
+            payload.result = make_load_result_from_plan(plan);
+            complete_command(cmd, plan.status);
+            return;
+        }
+        if (plan.resolved.target_residency == WARP_RESIDENCY_RAM_PARKED && !entry.parkable) {
+            payload.result = make_load_result_from_plan(plan);
+            payload.result.feasible = 0U;
+            complete_command(cmd, WARP_ERR_UNSUPPORTED);
+            return;
+        }
+
+        const bool is_unload = (plan.resolved.target_residency == WARP_RESIDENCY_UNLOADED);
+        const auto kind = is_unload ? WarpEngine::PendingTransitionKind::Unload
+                                    : WarpEngine::PendingTransitionKind::Reconfig;
+        const ModelLifecycleState draining = is_unload ? ModelLifecycleState::DrainingForUnload
+                                                       : ModelLifecycleState::DrainingForReconfig;
+        if (!begin_drain_transition(entry, kind, draining, cmd)) {
+            complete_command(cmd, WARP_ERR_BUSY);
+        }
+    }
+
+    [[nodiscard]] warp_status_t finalize_installed_residency(WarpEngine::LoadedModelEntry& stored,
+                                                             const LoadPlanOutcome& plan,
+                                                             ModelLifecycleState& out_state) {
+        using enum ModelLifecycleState;
+        if (plan.resolved.target_residency == WARP_RESIDENCY_RAM_PARKED) {
+            if (const warp_status_t park_st = eng.residency_manager_->park(stored.model_id, 0U);
+                park_st != WARP_OK) {
+                return park_st;
+            }
+            const std::optional<ResidencyModelInfo> rinfo =
+                eng.residency_manager_->query(stored.model_id);
+            stored.residency = WARP_RESIDENCY_RAM_PARKED;
+            stored.mem.host_parked_bytes = rinfo.has_value() ? rinfo->host_parked_bytes : 0ULL;
+            stored.mem.host_mlocked_bytes = rinfo.has_value() ? rinfo->host_mlocked_bytes : 0ULL;
+            stored.mem.is_mlocked = rinfo.has_value() && rinfo->is_mlocked;
+            stored.mem.vram_graphs_bytes = 0ULL;
+            out_state = RamParked;
+            stored.admission->slot.reset(RamParked, 0U, 0U, 0U);
+            return WARP_OK;
+        }
+
+        out_state = VramActive;
+        const auto [swa_cap, global_cap] = resolve_kv_block_caps(
+            stored, stored.planned_swa_kv_pages, stored.planned_global_kv_pages);
+        stored.admission->slot.reset(VramActive, stored.max_batch, swa_cap, global_cap);
+        return WARP_OK;
+    }
+
+    // Registers a loaded classify or generate model, optionally parks it in RAM, wires
+    // MemoryGovernor + ModelAdmissionSlot, and publishes its snapshot to the engine state table.
+    [[nodiscard]] warp_status_t install_loaded_model(WarpEngine::ModelLoadPayload& payload,
+                                                     const ModelFootprintSpec& spec,
+                                                     const LoadPlanOutcome& plan,
+                                                     ModelLoadOutcome outcome) {
+        auto [entry, snap, parkable_arenas, callbacks] =
+            init_loaded_model_records(payload.model_id, spec, plan, std::move(outcome));
+
+        if (const warp_status_t reg_st = eng.residency_manager_->register_model(
+                entry.model_id, std::move(parkable_arenas), entry.mem.vram_weights_bytes,
+                std::move(callbacks));
+            reg_st != WARP_OK) {
+            return reg_st;
+        }
+
+        auto admission = std::make_shared<WarpEngine::ModelAdmissionRecord>();
+        admission->model_id = entry.model_id;
+        admission->kind = entry.kind;
+        const uint64_t now_ns = monotonic_ns();
+        admission->last_active_ns.store(now_ns);
+        sync_admission_record_metadata(*admission, entry, snap.info.vocab_size);
+        entry.admission = admission;
+        snap.admission = admission;
+
+        auto [inserted_it, inserted] = eng.models_.try_emplace(entry.model_id, std::move(entry));
+        (void)inserted;
+        WarpEngine::LoadedModelEntry& stored = inserted_it->second;
+        register_va_kv_arena(eng.governor_, stored);
+
+        ModelLifecycleState initial_state = ModelLifecycleState::VramActive;
+        if (const warp_status_t res_st = finalize_installed_residency(stored, plan, initial_state);
+            res_st != WARP_OK) {
+            (void)eng.governor_.unregister_arena(stored.model_id + ":va_kv");
+            (void)eng.residency_manager_->prepare_unload(stored.model_id, 0U);
+            eng.models_.erase(inserted_it);
+            return res_st;
+        }
+
+        sync_snapshot_from_entry_locked(snap, stored, initial_state);
+        (void)eng.governor_.register_model(build_governor_record(stored, initial_state, now_ns));
+        register_admission_record(admission);
+        {
+            const std::scoped_lock lock(eng.state_mu_);
+            eng.shared_.model_snapshots.push_back(std::move(snap));
+        }
+        reconcile_and_sync_accounting();
+        refresh_cached_metrics();
+
+        const bool active = (stored.residency == WARP_RESIDENCY_VRAM_ACTIVE);
+        payload.result = make_load_result_from_plan(
+            plan, stored.residency, active ? stored.mem.vram_weights_bytes : 0ULL,
+            active ? stored.mem.vram_kv_budget_bytes : 0ULL, stored.mem.pinned_ram_bytes);
+        return WARP_OK;
+    }
+
+    void handle_set_residency_active(
+        WarpEngine::LoadedModelEntry& entry, const ControlCommand& cmd,
+        const std::shared_ptr<WarpEngine::ModelAdmissionRecord>& react_rec) {
+        auto active_react_rec = react_rec;
+        std::shared_ptr<std::promise<warp_status_t>> worker_react_promise;
+        auto finish_cmd = [&](warp_status_t st) {
+            clear_reactivation_state(active_react_rec);
+            if (worker_react_promise != nullptr) {
+                worker_react_promise->set_value(st);
+                worker_react_promise.reset();
+            }
+            complete_command(cmd, st);
+        };
+
+        if (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE) {
+            finish_cmd(WARP_OK);
+            return;
+        }
+        if (entry.admission == nullptr) {
+            finish_cmd(WARP_ERR_INTERNAL);
+            return;
+        }
+        if (const std::optional<warp_status_t> early_status = acquire_unpark_slot_transition(
+                entry.admission, react_rec != nullptr, worker_react_promise, active_react_rec);
+            early_status.has_value()) {
+            finish_cmd(*early_status);
+            return;
+        }
+
+        (void)eng.governor_.update_model_state(entry.model_id, ModelLifecycleState::Reactivating);
+        const warp_model_config_t active_cfg = make_c_config_from_resolved(
+            entry.model_id, entry.active_config, WARP_TARGET_RESIDENCY_VRAM_ACTIVE);
+        LoadPlanOutcome plan{};
+        if (const warp_status_t st = make_room_and_unpark(entry, active_cfg, plan); st != WARP_OK) {
+            sync_residency_from_manager(eng.residency_manager_.get(), entry);
+            publish_settled_model_state(entry, residency_to_settled_lifecycle(entry.residency));
+            finish_cmd(st);
+            return;
+        }
+
+        entry.admission->last_active_ns.store(monotonic_ns());
+        publish_settled_model_state(entry, ModelLifecycleState::VramActive);
+        finish_cmd(WARP_OK);
+    }
+
+    void handle_set_residency(const ControlCommand& cmd) {
+        const auto react_rec =
+            (cmd.target_residency == WARP_RESIDENCY_VRAM_ACTIVE && cmd.payload != nullptr)
+                ? std::static_pointer_cast<WarpEngine::ModelAdmissionRecord>(cmd.payload)
+                : nullptr;
+        auto fail_early = [&](warp_status_t st) {
+            clear_reactivation_state(react_rec);
+            complete_command(cmd, st);
+        };
+
+        const auto model_it = eng.models_.find(cmd.model_id);
+        if (model_it == eng.models_.end()) {
+            fail_early(WARP_ERR_NOT_FOUND);
+            return;
+        }
+        WarpEngine::LoadedModelEntry& entry = model_it->second;
+
+        if (cmd.target_residency != WARP_RESIDENCY_UNLOADED &&
+            cmd.target_residency != WARP_RESIDENCY_VRAM_ACTIVE &&
+            cmd.target_residency != WARP_RESIDENCY_RAM_PARKED) {
+            fail_early(WARP_ERR_INVALID_ARG);
+            return;
+        }
+        if (has_pending_transition_for(entry.model_id)) {
+            fail_early(WARP_ERR_BUSY);
+            return;
+        }
+
+        if (cmd.target_residency == WARP_RESIDENCY_VRAM_ACTIVE) {
+            handle_set_residency_active(entry, cmd, react_rec);
+            return;
+        }
+        if (cmd.target_residency == WARP_RESIDENCY_RAM_PARKED) {
+            if (entry.residency == WARP_RESIDENCY_RAM_PARKED) {
+                complete_command(cmd, WARP_OK);
+                return;
+            }
+            if (!entry.parkable) {
+                complete_command(cmd, WARP_ERR_UNSUPPORTED);
+                return;
+            }
+            if (!begin_drain_transition(entry, WarpEngine::PendingTransitionKind::Park,
+                                        ModelLifecycleState::DrainingForPark, cmd)) {
+                complete_command(cmd, WARP_ERR_BUSY);
+            }
+            return;
+        }
+
+        if (!begin_drain_transition(entry, WarpEngine::PendingTransitionKind::Unload,
+                                    ModelLifecycleState::DrainingForUnload, cmd)) {
+            complete_command(cmd, WARP_ERR_BUSY);
+        }
+    }
+
+    void handle_cache_clear(const ControlCommand& cmd) {
+        warp_status_t status = WARP_OK;
+        if (cmd.model_id.empty()) {
+            status = clear_all_generate_caches(eng.models_);
+            refresh_cached_metrics();
+        } else {
+            const auto it = eng.models_.find(cmd.model_id);
+            if (it == eng.models_.end()) {
+                status = WARP_ERR_NOT_FOUND;
+            } else if (it->second.kind == ModelKind::Generate &&
+                       it->second.chat_facade != nullptr) {
+                status = it->second.chat_facade->clear_cache();
+                refresh_cached_metrics();
+            }
+        }
+        complete_command(cmd, status);
+    }
+};
+
+// Worker-thread controller owning scheduler loop, P0-System1 priority, control handling,
+// request execution, and outbound event flushing.
 struct EngineWorker {
     WarpEngine& eng;
 
@@ -733,6 +2297,8 @@ struct EngineWorker {
 
         WarpEngine::EngineCreateParams params{
             .prober = cfg.prober,
+            .base_budget = cfg.base_budget,
+            .runtime_bindings = cfg.runtime_bindings,
             .spsc_capacity = spsc_cap,
             .staging_pool = std::move(staging_pool),
             .slab_cfg = cfg.slab_override.value_or(OutputSlabPoolConfig{}),
@@ -740,8 +2306,9 @@ struct EngineWorker {
             .cuda_residency_transfer = std::move(cfg.cuda_residency_transfer),
             .residency_manager = std::move(cfg.residency_manager),
             .model_loader = std::move(cfg.loader),
-            .max_queue_depth = cfg.max_queue_depth,
+            .footprint_inspector = std::move(cfg.footprint_inspector),
             .using_cuda_pinned = cfg.using_cuda_pinned,
+            .allow_synthetic_test_loader_fallback = cfg.allow_synthetic_test_loader_fallback,
         };
         auto engine = std::make_unique<WarpEngine>(WarpEngine::PrivateTag{}, std::move(params));
         if (!engine->eventfd_.valid()) {
@@ -792,6 +2359,9 @@ struct EngineWorker {
             return;
         }
 
+        // 1b. Complete any draining transitions whose in_flight has reached 0.
+        ModelLifecycleOps{eng}.process_ready_transitions();
+
         // 2. Try to flush any previously backpressured outbound events.
         (void)flush_pending_events();
 
@@ -803,7 +2373,8 @@ struct EngineWorker {
             const WarpEngine::SubmitItem classify_item = std::move(p0_queue.front());
             p0_queue.pop_front();
             execute_classify(classify_item, stop_requested);
-            refresh_cached_metrics();
+            ModelLifecycleOps{eng}.process_ready_transitions();
+            ModelLifecycleOps{eng}.refresh_cached_metrics();
             return;
         }
 
@@ -816,7 +2387,8 @@ struct EngineWorker {
             const WarpEngine::SubmitItem score_item = std::move(submits.front());
             submits.pop_front();
             execute_score_forced(score_item, stop_requested);
-            refresh_cached_metrics();
+            ModelLifecycleOps{eng}.process_ready_transitions();
+            ModelLifecycleOps{eng}.refresh_cached_metrics();
             return;
         }
 
@@ -837,6 +2409,32 @@ struct EngineWorker {
         step_or_wait_generation();
     }
 
+    void wait_when_idle() {
+        if (const auto& ws = eng.worker_state_; !ws.pending_transitions.empty()) {
+            ModelLifecycleOps{eng}.process_ready_transitions();
+            if (!ws.pending_transitions.empty()) {
+                (void)eng.control_channel_.wait_for_work_or_space(kDrainWaitTimeout,
+                                                                  /*wake_on_submit=*/true);
+            }
+            return;
+        }
+        (void)eng.control_channel_.wait_for_work_or_space(kIdleWaitTimeout,
+                                                          /*wake_on_submit=*/true);
+    }
+
+    [[nodiscard]] std::vector<std::string> collect_active_generate_models() const {
+        std::vector<std::string> models_to_step;
+        models_to_step.reserve(eng.models_.size());
+        for (const auto& [req_id, state] : eng.worker_state_.active_requests) {
+            (void)req_id;
+            if (!state.is_score_forced &&
+                std::ranges::find(models_to_step, state.model_id) == models_to_step.end()) {
+                models_to_step.push_back(state.model_id);
+            }
+        }
+        return models_to_step;
+    }
+
     void step_or_wait_generation() {
         const auto& ws = eng.worker_state_;
         const bool has_active_gen = !ws.active_requests.empty();
@@ -844,8 +2442,7 @@ struct EngineWorker {
 
         if (!has_active_gen && !has_pending_out && ws.pending_submits.empty() &&
             ws.pending_p0_system1.empty()) {
-            (void)eng.control_channel_.wait_for_work_or_space(kIdleWaitTimeout,
-                                                              /*wake_on_submit=*/true);
+            wait_when_idle();
             return;
         }
 
@@ -860,24 +2457,11 @@ struct EngineWorker {
                 return;
             }
         }
-
         if (!has_active_gen) {
             return;
         }
 
-        std::vector<std::string> models_to_step;
-        models_to_step.reserve(eng.models_.size());
-        for (const auto& [req_id, state] : ws.active_requests) {
-            (void)req_id;
-            if (state.is_score_forced) {
-                continue;
-            }
-            if (std::ranges::find(models_to_step, state.model_id) == models_to_step.end()) {
-                models_to_step.push_back(state.model_id);
-            }
-        }
-
-        for (const std::string& model_id : models_to_step) {
+        for (const std::string& model_id : collect_active_generate_models()) {
             const auto it = eng.models_.find(model_id);
             if (it == eng.models_.end() || it->second.kind != ModelKind::Generate ||
                 it->second.residency != WARP_RESIDENCY_VRAM_ACTIVE ||
@@ -890,12 +2474,18 @@ struct EngineWorker {
                 fail_active_generation_for_model(model_id, st);
             }
         }
-        refresh_cached_metrics();
+        ModelLifecycleOps{eng}.process_ready_transitions();
+        ModelLifecycleOps{eng}.refresh_cached_metrics();
         (void)flush_pending_events();
     }
 
     void cleanup_on_exit() noexcept {
         auto& ws = eng.worker_state_;
+        while (!ws.pending_transitions.empty()) {
+            const WarpEngine::PendingTransition tr = std::move(ws.pending_transitions.front());
+            ws.pending_transitions.pop_front();
+            cancel_command_completion(tr.cmd);
+        }
         while (!ws.deferred_controls.empty()) {
             const ControlCommand cmd = std::move(ws.deferred_controls.front());
             ws.deferred_controls.pop_front();
@@ -921,6 +2511,23 @@ struct EngineWorker {
         }
         ws.pending_submits.clear();
 
+        // Unregister all governor arenas and models BEFORE destroying facades so no arena callback
+        // can ever dangle during shutdown.
+        for (const auto& [id, entry] : eng.models_) {
+            (void)entry;
+            (void)eng.governor_.unregister_arena(id + ":va_kv");
+            (void)eng.governor_.unregister_model(id);
+        }
+
+        {
+            const std::unique_lock dir_lock(eng.admission_dir_mu_);
+            for (const auto& rec : eng.admission_dir_) {
+                clear_reactivation_state(rec);
+                rec->slot.reset(ModelLifecycleState::Unloaded, 0U, 0U, 0U);
+            }
+            eng.admission_dir_.clear();
+        }
+
         if (eng.residency_manager_ != nullptr) {
             eng.residency_manager_->clear();
         }
@@ -943,8 +2550,10 @@ struct EngineWorker {
             const std::scoped_lock lock(eng.state_mu_);
             eng.shared_.model_snapshots.clear();
             eng.shared_.known_requests.clear();
-            eng.shared_.in_flight_by_model.clear();
             eng.shared_.cached_metrics = scheduler::EngineMetrics{};
+            eng.shared_.last_accounting = VramAccountingSnapshot{};
+            eng.shared_.vram_scratch_bytes =
+                compute_vram_scratch_bytes(eng.runtime_bindings_, eng.config_.prober_result);
         }
     }
 
@@ -1018,262 +2627,15 @@ struct EngineWorker {
             handle_answer_now(cmd.request_id);
             return;
         case CacheClear:
-            handle_cache_clear(cmd);
+            ModelLifecycleOps{eng}.handle_cache_clear(cmd);
             return;
         case ModelLoad:
-            handle_model_load(cmd);
+            ModelLifecycleOps{eng}.handle_model_load(cmd);
             return;
         case SetResidency:
-            handle_set_residency(cmd);
+            ModelLifecycleOps{eng}.handle_set_residency(cmd);
             return;
         }
-    }
-
-    void handle_model_load(const ControlCommand& cmd) {
-        auto payload = std::static_pointer_cast<WarpEngine::ModelLoadPayload>(cmd.payload);
-        if (payload == nullptr) {
-            complete_command(cmd, WARP_ERR_INVALID_ARG);
-            return;
-        }
-        // Reloading an already-loaded model_id (in-place reconfiguration) is Phase 13.
-        if (eng.models_.contains(payload->model_id)) {
-            complete_command(cmd, WARP_ERR_UNSUPPORTED);
-            return;
-        }
-
-        warp_model_config_t cfg{};
-        cfg.struct_size = sizeof(warp_model_config_t);
-        cfg.flags = payload->flags;
-        cfg.model_id = payload->model_id.c_str();
-        cfg.model_path = payload->model_path.c_str();
-        cfg.max_batch = payload->max_batch;
-        cfg.max_context_tokens = payload->max_context_tokens;
-        cfg.max_chunk_tokens = payload->max_chunk_tokens;
-        cfg.eval_lm_head_micro_batch = payload->eval_lm_head_micro_batch;
-        cfg.target_residency = payload->target_residency;
-
-        scheduler::SchedulerConfig sched_cfg{};
-        sched_cfg.max_batch = static_cast<int>(payload->max_batch);
-        sched_cfg.max_context_tokens = static_cast<int>(payload->max_context_tokens);
-        sched_cfg.max_chunk_tokens = static_cast<int>(payload->max_chunk_tokens);
-        sched_cfg.eval_lm_head_micro_batch = static_cast<int>(payload->eval_lm_head_micro_batch);
-        sched_cfg.enable_prefix_cache =
-            (payload->flags & WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE) == 0U;
-        sched_cfg.enable_cuda_graphs = (payload->flags & WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS) == 0U;
-
-        try {
-            ModelLoadOutcome outcome =
-                eng.config_.model_loader(cfg, sched_cfg, eng.config_.prober_result);
-            if (!outcome.ok()) {
-                complete_command(cmd,
-                                 outcome.status != WARP_OK ? outcome.status : WARP_ERR_INTERNAL);
-                return;
-            }
-            const warp_status_t install_st = install_loaded_model(*payload, std::move(outcome));
-            complete_command(cmd, install_st);
-        } catch (const std::bad_alloc&) {
-            complete_command(cmd, WARP_ERR_OUT_OF_MEMORY);
-        } catch (const std::system_error&) {
-            complete_command(cmd, WARP_ERR_INTERNAL);
-        }
-    }
-
-    // Registers a loaded classify or generate model, optionally parks it in RAM, and publishes its
-    // snapshot to the engine state table.
-    [[nodiscard]] warp_status_t install_loaded_model(WarpEngine::ModelLoadPayload& payload,
-                                                     ModelLoadOutcome outcome) {
-        WarpEngine::LoadedModelEntry entry{};
-        entry.model_id = payload.model_id;
-        entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
-        entry.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
-        entry.pinned_ram_bytes = outcome.pinned_ram_bytes;
-        entry.max_batch = payload.max_batch;
-        entry.max_context_tokens = payload.max_context_tokens;
-        entry.max_chunk_tokens = payload.max_chunk_tokens;
-        entry.eval_lm_head_micro_batch = payload.eval_lm_head_micro_batch;
-
-        WarpEngine::ModelSnapshot snap{};
-        snap.model_id = payload.model_id;
-        snap.residency = WARP_RESIDENCY_VRAM_ACTIVE;
-        snap.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
-        snap.pinned_ram_bytes = outcome.pinned_ram_bytes;
-
-        VirtualArena* parkable_arena = nullptr;
-        ResidencyCallbacks callbacks{};
-
-        if (outcome.classify_facade != nullptr) {
-            populate_classify_model_entry(payload, std::move(outcome.classify_facade), entry, snap,
-                                          parkable_arena, callbacks);
-        } else {
-            populate_generate_model_entry(std::move(outcome.facade), entry, snap);
-        }
-
-        if (const warp_status_t reg_st = eng.residency_manager_->register_model(
-                entry.model_id, parkable_arena, entry.vram_weights_bytes, std::move(callbacks));
-            reg_st != WARP_OK) {
-            return reg_st;
-        }
-
-        auto [inserted_it, inserted] = eng.models_.try_emplace(entry.model_id, std::move(entry));
-        (void)inserted;
-        WarpEngine::LoadedModelEntry& stored = inserted_it->second;
-
-        if (payload.target_residency == static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED)) {
-            if (const warp_status_t park_st = eng.residency_manager_->park(stored.model_id, 0U);
-                park_st != WARP_OK) {
-                (void)eng.residency_manager_->prepare_unload(stored.model_id, 0U);
-                eng.models_.erase(inserted_it);
-                return park_st;
-            }
-            const std::optional<ResidencyModelInfo> rinfo =
-                eng.residency_manager_->query(stored.model_id);
-            stored.residency = WARP_RESIDENCY_RAM_PARKED;
-            stored.host_mlocked_bytes = rinfo.has_value() ? rinfo->host_mlocked_bytes : 0ULL;
-            stored.is_mlocked = rinfo.has_value() && rinfo->is_mlocked;
-
-            snap.residency = WARP_RESIDENCY_RAM_PARKED;
-            snap.host_mlocked_bytes = stored.host_mlocked_bytes;
-            snap.is_mlocked = stored.is_mlocked;
-        }
-
-        {
-            const std::scoped_lock lock(eng.state_mu_);
-            eng.shared_.model_snapshots.push_back(std::move(snap));
-        }
-        refresh_cached_metrics();
-
-        payload.result = warp_model_load_result_t{
-            .struct_size = sizeof(warp_model_load_result_t),
-            .residency = static_cast<uint32_t>(stored.residency),
-            .vram_weights_bytes =
-                (stored.residency == WARP_RESIDENCY_VRAM_ACTIVE) ? stored.vram_weights_bytes : 0ULL,
-            .vram_kv_budget_bytes = stored.vram_kv_budget_bytes,
-            .pinned_ram_bytes = stored.pinned_ram_bytes,
-            .max_context_tokens = stored.max_context_tokens,
-            .max_batch = stored.max_batch,
-            .feasible = 1U,
-            .reserved = 0U,
-        };
-        return WARP_OK;
-    }
-
-    void handle_set_residency(const ControlCommand& cmd) {
-        const auto model_it = eng.models_.find(cmd.model_id);
-        if (model_it == eng.models_.end()) {
-            complete_command(cmd, WARP_ERR_NOT_FOUND);
-            return;
-        }
-        WarpEngine::LoadedModelEntry& entry = model_it->second;
-
-        if (cmd.target_residency != WARP_RESIDENCY_UNLOADED &&
-            cmd.target_residency != WARP_RESIDENCY_VRAM_ACTIVE &&
-            cmd.target_residency != WARP_RESIDENCY_RAM_PARKED) {
-            complete_command(cmd, WARP_ERR_INVALID_ARG);
-            return;
-        }
-
-        if (cmd.target_residency == entry.residency) {
-            complete_command(cmd, WARP_OK);
-            return;
-        }
-
-        // Atomically check in-flight requests and block new submissions during park/unload.
-        const bool blocks_new_submits = (cmd.target_residency == WARP_RESIDENCY_RAM_PARKED ||
-                                         cmd.target_residency == WARP_RESIDENCY_UNLOADED);
-        uint32_t in_flight = 0U;
-        bool busy = false;
-        {
-            const std::scoped_lock lock(eng.state_mu_);
-            in_flight = in_flight_for_model_locked(eng.shared_.in_flight_by_model, cmd.model_id);
-            if (blocks_new_submits && in_flight > 0U) {
-                busy = true;
-            } else if (blocks_new_submits) {
-                if (WarpEngine::ModelSnapshot* snap =
-                        find_snapshot_locked(eng.shared_.model_snapshots, cmd.model_id);
-                    snap != nullptr) {
-                    snap->residency_transitioning = true;
-                }
-            }
-        }
-        if (busy) {
-            complete_command(cmd, WARP_ERR_BUSY);
-            return;
-        }
-
-        if (const warp_status_t st = eng.residency_manager_->set_residency(
-                cmd.model_id, cmd.target_residency, in_flight);
-            st != WARP_OK) {
-            if (const std::optional<ResidencyModelInfo> rinfo =
-                    eng.residency_manager_->query(cmd.model_id);
-                rinfo.has_value()) {
-                entry.residency = rinfo->residency;
-                entry.host_mlocked_bytes = rinfo->host_mlocked_bytes;
-                entry.is_mlocked = rinfo->is_mlocked;
-            }
-            {
-                const std::scoped_lock lock(eng.state_mu_);
-                if (WarpEngine::ModelSnapshot* snap =
-                        find_snapshot_locked(eng.shared_.model_snapshots, cmd.model_id);
-                    snap != nullptr) {
-                    snap->residency = entry.residency;
-                    snap->host_mlocked_bytes = entry.host_mlocked_bytes;
-                    snap->is_mlocked = entry.is_mlocked;
-                    snap->residency_transitioning = false;
-                }
-            }
-            refresh_cached_metrics();
-            complete_command(cmd, st);
-            return;
-        }
-
-        if (cmd.target_residency == WARP_RESIDENCY_UNLOADED) {
-            {
-                const std::scoped_lock lock(eng.state_mu_);
-                std::erase_if(eng.shared_.model_snapshots,
-                              [&cmd](const auto& snap) { return snap.model_id == cmd.model_id; });
-            }
-            eng.models_.erase(model_it);
-            refresh_cached_metrics();
-            complete_command(cmd, WARP_OK);
-            return;
-        }
-
-        const std::optional<ResidencyModelInfo> rinfo = eng.residency_manager_->query(cmd.model_id);
-        entry.residency = cmd.target_residency;
-        entry.host_mlocked_bytes = rinfo.has_value() ? rinfo->host_mlocked_bytes : 0ULL;
-        entry.is_mlocked = rinfo.has_value() && rinfo->is_mlocked;
-
-        {
-            const std::scoped_lock lock(eng.state_mu_);
-            if (WarpEngine::ModelSnapshot* snap =
-                    find_snapshot_locked(eng.shared_.model_snapshots, cmd.model_id);
-                snap != nullptr) {
-                snap->residency = entry.residency;
-                snap->host_mlocked_bytes = entry.host_mlocked_bytes;
-                snap->is_mlocked = entry.is_mlocked;
-                snap->residency_transitioning = false;
-            }
-        }
-        refresh_cached_metrics();
-        complete_command(cmd, WARP_OK);
-    }
-
-    void handle_cache_clear(const ControlCommand& cmd) {
-        warp_status_t status = WARP_OK;
-        if (cmd.model_id.empty()) {
-            status = clear_all_generate_caches(eng.models_);
-            refresh_cached_metrics();
-        } else {
-            const auto it = eng.models_.find(cmd.model_id);
-            if (it == eng.models_.end()) {
-                status = WARP_ERR_NOT_FOUND;
-            } else if (it->second.kind == ModelKind::Generate &&
-                       it->second.chat_facade != nullptr) {
-                status = it->second.chat_facade->clear_cache();
-                refresh_cached_metrics();
-            }
-        }
-        complete_command(cmd, status);
     }
 
     [[nodiscard]] bool cancel_from_queue(std::deque<WarpEngine::SubmitItem>& queue,
@@ -1333,7 +2695,7 @@ struct EngineWorker {
                 .event = make_terminal_event(request_id, WARP_ERR_CANCELLED, WARP_EVENT_COMPLETE,
                                              WARP_FINISH_CANCELLED),
             });
-            refresh_cached_metrics();
+            ModelLifecycleOps{eng}.refresh_cached_metrics();
             (void)flush_pending_events();
         }
     }
@@ -1914,72 +3276,103 @@ struct EngineWorker {
     }
 
     void remove_known_request_id(uint64_t request_id) noexcept {
-        const NoexceptMutexLock lock(eng.state_mu_);
-        untrack_request_locked(eng.shared_.known_requests, eng.shared_.in_flight_by_model,
-                               request_id);
+        WarpEngine::RequestTrackEntry tracked{};
+        {
+            const NoexceptMutexLock lock(eng.state_mu_);
+            const auto it = eng.shared_.known_requests.find(request_id);
+            if (it == eng.shared_.known_requests.end()) {
+                return;
+            }
+            tracked = std::move(it->second);
+            eng.shared_.known_requests.erase(it);
+        }
+        if (tracked.admission != nullptr) {
+            tracked.admission->slot.release_kv_blocks(tracked.reserved_swa_blocks,
+                                                      tracked.reserved_global_blocks);
+            tracked.admission->slot.release_admitted();
+        }
     }
 
-    void refresh_cached_metrics() {
-        scheduler::EngineMetrics agg{};
-        std::vector<std::pair<std::string, uint64_t>> kv_by_model;
-        kv_by_model.reserve(eng.models_.size());
-
-        for (const auto& [id, entry] : eng.models_) {
-            if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr) {
-                const scheduler::EngineMetrics m = entry.chat_facade->metrics();
-                agg.decode_steps += m.decode_steps;
-                agg.graph_launches += m.graph_launches;
-                agg.eager_decode_launches += m.eager_decode_launches;
-                agg.captured_graph_count += m.captured_graph_count;
-                agg.prefix_cache_hits += m.prefix_cache_hits;
-                agg.prefix_cache_hit_tokens += m.prefix_cache_hit_tokens;
-                agg.prefix_cache_misses += m.prefix_cache_misses;
-                agg.kv_swa_live_blocks += m.kv_swa_live_blocks;
-                agg.kv_global_live_blocks += m.kv_global_live_blocks;
-                agg.vram_kv_bytes += m.vram_kv_bytes;
-                agg.llg_validate_count += m.llg_validate_count;
-                agg.llg_validate_p50_ns = std::max(agg.llg_validate_p50_ns, m.llg_validate_p50_ns);
-                agg.llg_mask_count += m.llg_mask_count;
-                agg.llg_reject_count += m.llg_reject_count;
-                agg.llg_ff_tokens_total += m.llg_ff_tokens_total;
-                if (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE) {
-                    agg.vram_weights_bytes += m.vram_weights_bytes;
-                }
-                kv_by_model.emplace_back(id, m.vram_kv_bytes);
-            } else if (entry.kind == ModelKind::Classify &&
-                       entry.residency == WARP_RESIDENCY_VRAM_ACTIVE) {
-                agg.vram_weights_bytes += entry.vram_weights_bytes;
+    [[nodiscard]] static warp_status_t
+    try_commit_admitted_submit(WarpEngine& eng, const warp_request_t& req,
+                               WarpEngine::SubmitItem& item,
+                               const std::shared_ptr<WarpEngine::ModelAdmissionRecord>& rec,
+                               const std::optional<StagingLeaseView>& lease_view) {
+        auto release_slot_and_wake = [&](bool release_kv, uint32_t swa_blocks,
+                                         uint32_t global_blocks) noexcept {
+            if (release_kv) {
+                rec->slot.release_kv_blocks(swa_blocks, global_blocks);
             }
+            rec->slot.release_admitted();
+            if (is_draining_state(rec->slot.state())) {
+                eng.control_channel_.notify_space_available();
+            }
+        };
+
+        if (const warp_status_t reval_st =
+                WarpEngine::validate_submit_against_admission(req, *rec, lease_view, item);
+            reval_st != WARP_OK) {
+            release_slot_and_wake(/*release_kv=*/false, 0U, 0U);
+            return reval_st;
+        }
+        const auto [req_swa_blocks, req_global_blocks] = compute_request_kv_blocks(
+            *rec, item.task_kind, req.prompt_token_count, req.max_new_tokens);
+        if (!rec->slot.try_reserve_kv_blocks(req_swa_blocks, req_global_blocks)) {
+            release_slot_and_wake(/*release_kv=*/false, 0U, 0U);
+            eng.refused_capacity_total_.fetch_add(1ULL);
+            return WARP_REFUSED_CAPACITY;
         }
 
-        const std::scoped_lock lock(eng.state_mu_);
-        eng.shared_.cached_metrics = agg;
-        for (const auto& [id, kv_bytes] : kv_by_model) {
-            if (WarpEngine::ModelSnapshot* snap =
-                    find_snapshot_locked(eng.shared_.model_snapshots, id);
-                snap != nullptr) {
-                snap->vram_kv_bytes = kv_bytes;
-            }
+        rec->last_active_ns.store(monotonic_ns());
+
+        warp_status_t commit_st = WARP_OK;
+        try {
+            const std::scoped_lock lock(eng.state_mu_);
+            commit_st =
+                eng.commit_submitted_item_locked(req, item, rec, req_swa_blocks, req_global_blocks);
+        } catch (...) {
+            release_slot_and_wake(/*release_kv=*/true, req_swa_blocks, req_global_blocks);
+            throw;
         }
+        if (commit_st != WARP_OK) {
+            release_slot_and_wake(/*release_kv=*/true, req_swa_blocks, req_global_blocks);
+        }
+        return commit_st;
     }
 };
 
 WarpEngine::WarpEngine(PrivateTag, EngineCreateParams params)
     : spsc_ring_(params.spsc_capacity), output_slabs_(params.slab_cfg),
-      staging_pool_(std::move(params.staging_pool)),
-      pipe_a_runtime_(std::move(params.pipe_a_runtime)),
+      staging_pool_(std::move(params.staging_pool)), governor_(params.base_budget),
+      runtime_bindings_(params.runtime_bindings), pipe_a_runtime_(std::move(params.pipe_a_runtime)),
       cuda_residency_transfer_(std::move(params.cuda_residency_transfer)),
       residency_manager_(std::move(params.residency_manager)),
       config_(EngineConfig{
           .model_loader = std::move(params.model_loader),
+          .footprint_inspector = std::move(params.footprint_inspector),
           .prober_result = params.prober,
-          .max_queue_depth =
-              (params.max_queue_depth > 0U) ? params.max_queue_depth : kDefaultMaxQueueDepth,
           .using_cuda_pinned = params.using_cuda_pinned,
-      }) {}
+          .allow_synthetic_test_loader_fallback = params.allow_synthetic_test_loader_fallback,
+      }) {
+    shared_.vram_scratch_bytes =
+        compute_vram_scratch_bytes(runtime_bindings_, config_.prober_result);
+    if (runtime_bindings_.scratch_arena != nullptr) {
+        runtime_bindings_.scratch_arena->set_encoder_borrow_reclaim_callback(
+            [this](size_t needed_pages) {
+                if (needed_pages == 0U) {
+                    return WARP_OK;
+                }
+                const size_t reclaimed = governor_.reclaim_unpinned_pages_for_borrow(needed_pages);
+                return (reclaimed > 0U) ? WARP_OK : WARP_REFUSED_CAPACITY;
+            });
+    }
+}
 
 WarpEngine::~WarpEngine() noexcept {
     shutdown();
+    if (runtime_bindings_.scratch_arena != nullptr) {
+        runtime_bindings_.scratch_arena->set_encoder_borrow_reclaim_callback({});
+    }
 }
 
 warp_status_t WarpEngine::create(const warp_engine_options_t* opts,
@@ -2018,10 +3411,30 @@ warp_status_t WarpEngine::create(const warp_engine_options_t* opts,
     }
     auto residency_mgr = std::make_unique<ModelResidencyManager>((*transfer_res.value)->make_ops());
 
+    BudgetSnapshot base_budget =
+        BudgetSnapshot::from_prober(prober, raw_runtime->cublaslt_allocated_workspace_bytes());
+    if (raw_runtime->live_vram_arena_budget_bytes() < base_budget.vram_budget_for_arenas_bytes) {
+        base_budget.vram_budget_for_arenas_bytes = raw_runtime->live_vram_arena_budget_bytes();
+        base_budget.vram_usable_bytes = base_budget.vram_budget_for_arenas_bytes +
+                                        base_budget.vram_reserved_runtime_overhead_bytes;
+    }
+
+    GovernorRuntimeBindings bindings{
+        .reservoir = &raw_runtime->reservoir(),
+        .quiescer = &raw_runtime->quiescer(),
+        .graphs_budget = &raw_runtime->graphs_budget(),
+        .scratch_arena = &raw_runtime->scratch_arena(),
+        .pinned_host_memory = &PinnedHostMemory::global(prober.max_pinned_ram_budget_bytes),
+        .cublaslt_allocated_bytes = raw_runtime->cublaslt_allocated_workspace_bytes(),
+        .cublaslt_reserved_bytes = raw_runtime->cublaslt_reserved_workspace_bytes(),
+    };
+
     return EngineWorker::create_impl(
         EngineFactoryConfig{
             .opts = opts,
             .prober = prober,
+            .base_budget = base_budget,
+            .runtime_bindings = bindings,
             .backing =
                 std::make_unique<CudaPinnedStagingBacking>(prober.max_pinned_ram_budget_bytes),
             .pipe_a_runtime = std::move(*runtime_res.value),
@@ -2033,9 +3446,10 @@ warp_status_t WarpEngine::create(const warp_engine_options_t* opts,
                               const warp_prober_result_t& probe) {
                     return default_model_loader(cfg, sched_cfg, probe, *raw_runtime);
                 },
-            .max_queue_depth = kDefaultMaxQueueDepth,
+            .footprint_inspector = {},
             .slab_override = std::nullopt,
             .using_cuda_pinned = true,
+            .allow_synthetic_test_loader_fallback = false,
         },
         out);
 }
@@ -2053,11 +3467,22 @@ warp_status_t WarpEngine::create_for_test(const warp_engine_options_t* opts, Eng
         prober.max_pinned_ram_budget_bytes = 256ULL * kMiB;
     }
 
+    BudgetSnapshot base_budget{};
+    if (hooks.base_budget_override.has_value()) {
+        base_budget = *hooks.base_budget_override;
+    } else if (prober.vram_total_bytes > 0ULL || prober.vram_usable_bytes > 0ULL ||
+               prober.vram_budget_for_arenas_bytes > 0ULL) {
+        base_budget = BudgetSnapshot::from_prober(prober);
+    } else {
+        base_budget = make_unbounded_test_budget();
+    }
+
     std::unique_ptr<StagingBacking> backing = std::move(hooks.staging_backing);
     if (backing == nullptr) {
         backing = std::make_unique<HostStagingBacking>(prober.max_pinned_ram_budget_bytes);
     }
 
+    const auto has_custom_loader = static_cast<bool>(hooks.model_loader);
     ModelLoaderFn loader = std::move(hooks.model_loader);
     if (!loader) {
         loader = [](const warp_model_config_t&, const scheduler::SchedulerConfig&,
@@ -2068,19 +3493,32 @@ warp_status_t WarpEngine::create_for_test(const warp_engine_options_t* opts, Eng
 
     auto residency_mgr = std::make_unique<ModelResidencyManager>(hooks.residency_ops);
 
+    GovernorRuntimeBindings bindings{
+        .reservoir = hooks.reservoir,
+        .quiescer = hooks.quiescer,
+        .graphs_budget = hooks.graphs_budget,
+        .scratch_arena = hooks.scratch_arena,
+        .pinned_host_memory = nullptr,
+        .cublaslt_allocated_bytes = base_budget.cublaslt_allocated_bytes,
+        .cublaslt_reserved_bytes = base_budget.cublaslt_reserved_bytes,
+    };
+
     return EngineWorker::create_impl(
         EngineFactoryConfig{
             .opts = opts,
             .prober = prober,
+            .base_budget = base_budget,
+            .runtime_bindings = bindings,
             .backing = std::move(backing),
             .pipe_a_runtime = nullptr,
             .cuda_residency_transfer = nullptr,
             .residency_manager = std::move(residency_mgr),
             .loader = std::move(loader),
-            .max_queue_depth = hooks.max_queue_depth,
+            .footprint_inspector = std::move(hooks.footprint_inspector),
             .slab_override =
                 hooks.override_slab_config ? std::optional(hooks.slab_config) : std::nullopt,
             .using_cuda_pinned = false,
+            .allow_synthetic_test_loader_fallback = has_custom_loader,
         },
         out);
 }
@@ -2100,23 +3538,83 @@ void WarpEngine::shutdown() noexcept {
     }
 }
 
+std::shared_ptr<WarpEngine::ModelAdmissionRecord>
+WarpEngine::lookup_admission_record(std::string_view model_id) const {
+    const std::shared_lock lock(admission_dir_mu_);
+    for (const auto& rec : admission_dir_) {
+        if (rec->model_id == model_id) {
+            return rec;
+        }
+    }
+    return nullptr;
+}
+
+void WarpEngine::sync_governor_live_stats() {
+    std::vector<std::shared_ptr<ModelAdmissionRecord>> dir_copy;
+    {
+        const std::shared_lock lock(admission_dir_mu_);
+        dir_copy = admission_dir_;
+    }
+    for (const auto& rec : dir_copy) {
+        (void)governor_.set_model_in_flight(rec->model_id, rec->slot.in_flight());
+        if (const uint64_t ts = rec->last_active_ns.load(); ts > 0ULL) {
+            (void)governor_.touch_last_active(rec->model_id, ts);
+        }
+    }
+}
+
+warp_status_t WarpEngine::model_load_dry_run(const warp_model_config_t& cfg,
+                                             warp_model_load_result_t* out_result) {
+    // Pure-CPU side-effect-free fast path: ZERO CUDA calls and bypasses the GPU worker completely.
+    sync_governor_live_stats();
+
+    ModelFootprintSpec spec{};
+    if (const std::optional<RegisteredModelRecord> existing = governor_.find_model(cfg.model_id);
+        existing.has_value()) {
+        spec = existing->spec;
+    } else {
+        if (cfg.model_path == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        Result<ModelFootprintSpec> spec_res =
+            config_.footprint_inspector
+                ? config_.footprint_inspector(cfg)
+                : ModelFootprintSpec::from_path(std::filesystem::path(cfg.model_path));
+        if (!spec_res.ok()) {
+            return classify_inspect_error(spec_res.error);
+        }
+        spec = *spec_res.value;
+    }
+
+    const LoadPlanOutcome plan = governor_.plan_load_or_reconfig(spec, cfg);
+    if (out_result != nullptr) {
+        *out_result = make_load_result_from_plan(plan);
+    }
+    return plan.status;
+}
+
 warp_status_t WarpEngine::model_load(const warp_model_config_t& cfg,
                                      warp_model_load_result_t* out_result) {
+    if ((cfg.flags & WARP_MODEL_FLAG_DRY_RUN) != 0U) {
+        return model_load_dry_run(cfg, out_result);
+    }
+
     auto payload = std::make_shared<ModelLoadPayload>();
     payload->model_id = cfg.model_id;
-    payload->model_path = cfg.model_path;
+    payload->has_model_path = (cfg.model_path != nullptr);
+    if (cfg.model_path != nullptr) {
+        payload->model_path = cfg.model_path;
+    }
     payload->flags = cfg.flags;
-    payload->max_batch = (cfg.max_batch > 0U) ? cfg.max_batch : kDefaultMaxBatch;
-    payload->max_context_tokens =
-        (cfg.max_context_tokens > 0U) ? cfg.max_context_tokens : kDefaultMaxContextTokens;
-    payload->max_chunk_tokens =
-        (cfg.max_chunk_tokens > 0U) ? cfg.max_chunk_tokens : kDefaultMaxChunkTokens;
-    payload->eval_lm_head_micro_batch = (cfg.eval_lm_head_micro_batch > 0U)
-                                            ? cfg.eval_lm_head_micro_batch
-                                            : kDefaultEvalLmHeadMicroBatch;
-    payload->target_residency = (cfg.target_residency == WARP_RESIDENCY_UNLOADED)
-                                    ? static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE)
-                                    : cfg.target_residency;
+    payload->max_batch = cfg.max_batch;
+    payload->max_context_tokens = cfg.max_context_tokens;
+    payload->max_chunk_tokens = cfg.max_chunk_tokens;
+    payload->eval_lm_head_micro_batch = cfg.eval_lm_head_micro_batch;
+    payload->target_residency = cfg.target_residency;
+    payload->kv_codec = cfg.kv_codec;
+    payload->speculative = cfg.speculative;
+    payload->priority = cfg.priority;
+    payload->result.struct_size = sizeof(warp_model_load_result_t);
 
     auto promise = std::make_shared<std::promise<warp_status_t>>();
     std::future<warp_status_t> future = promise->get_future();
@@ -2125,7 +3623,6 @@ warp_status_t WarpEngine::model_load(const warp_model_config_t& cfg,
     cmd.kind = ControlCommandKind::ModelLoad;
     cmd.model_id = payload->model_id;
     cmd.model_path = payload->model_path;
-    cmd.target_residency = static_cast<warp_residency_t>(payload->target_residency);
     cmd.payload = payload;
     cmd.completion = std::move(promise);
 
@@ -2138,7 +3635,7 @@ warp_status_t WarpEngine::model_load(const warp_model_config_t& cfg,
     }
 
     const warp_status_t st = future.get();
-    if (st == WARP_OK && out_result != nullptr) {
+    if (out_result != nullptr) {
         *out_result = payload->result;
     }
     return st;
@@ -2190,18 +3687,32 @@ warp_status_t WarpEngine::models_query(warp_model_info_t* out_models, uint32_t c
         dst.max_batch = snap.max_batch;
         dst.max_chunk_tokens = snap.max_chunk_tokens;
         dst.uses_mxfp8_lm_head = snap.info.uses_mxfp8_lm_head ? 1U : 0U;
-        const auto inflight_it = shared_.in_flight_by_model.find(snap.model_id);
         dst.in_flight_requests =
-            (inflight_it != shared_.in_flight_by_model.end()) ? inflight_it->second : 0U;
-        dst.vram_weights_bytes =
-            (snap.residency == WARP_RESIDENCY_VRAM_ACTIVE) ? snap.info.vram_weights_bytes : 0ULL;
-        dst.vram_kv_bytes = snap.vram_kv_bytes;
-        dst.pinned_ram_bytes = snap.pinned_ram_bytes;
+            (snap.admission != nullptr) ? snap.admission->slot.in_flight() : 0U;
+        dst.active_flags = snap.active_config.flags;
+        dst.kv_codec = static_cast<uint32_t>(snap.active_config.kv_codec);
+        dst.speculative = static_cast<uint32_t>(snap.active_config.speculative);
+        dst.priority = static_cast<uint32_t>(snap.active_config.priority);
+        dst.profile = static_cast<uint32_t>(snap.active_config.profile);
+        dst.prefix_cache_enabled = snap.active_config.prefix_cache_enabled ? 1U : 0U;
+        dst.cuda_graphs_enabled = snap.active_config.cuda_graphs_enabled ? 1U : 0U;
+        dst.is_mlocked = snap.mem.is_mlocked ? 1U : 0U;
+
+        const bool active = (snap.residency == WARP_RESIDENCY_VRAM_ACTIVE);
+        dst.vram_weights_bytes = active ? snap.info.vram_weights_bytes : 0ULL;
+        dst.vram_kv_bytes = active ? snap.mem.vram_kv_bytes : 0ULL;
+        dst.vram_kv_budget_bytes = active ? snap.mem.vram_kv_budget_bytes : 0ULL;
+        dst.vram_gdn_bytes = active ? snap.mem.vram_gdn_bytes : 0ULL;
+        dst.vram_graphs_bytes = active ? snap.mem.vram_graphs_bytes : 0ULL;
+        dst.vram_mmu_overhead_bytes = pinned_mmu_vram_overhead_bytes(snap.mem.pinned_ram_bytes);
+        dst.pinned_ram_bytes = snap.mem.pinned_ram_bytes;
+        dst.pinned_driver_ram_overhead_bytes =
+            pinned_driver_ram_overhead_bytes(snap.mem.pinned_ram_bytes);
         dst.active_weight_bytes_per_token = snap.info.active_weight_bytes_per_token;
         dst.kv_bytes_per_token_per_seq = snap.info.kv_bytes_per_token_per_seq;
         dst.swa_active_kv_bytes_per_seq = snap.info.swa_active_kv_bytes_per_seq;
-        dst.host_mlocked_bytes = snap.host_mlocked_bytes;
-        dst.is_mlocked = snap.is_mlocked ? 1U : 0U;
+        dst.host_mlocked_bytes = snap.mem.host_mlocked_bytes;
+        dst.host_parked_bytes = snap.mem.host_parked_bytes;
     }
 
     out_count = to_write;
@@ -2235,44 +3746,47 @@ WarpEngine::SubmitItem WarpEngine::build_submit_item(const warp_request_t& req,
     return item;
 }
 
-warp_status_t
-WarpEngine::validate_submit_against_snapshot(const warp_request_t& req, const ModelSnapshot& snap,
-                                             const std::optional<StagingLeaseView>& lease_view,
-                                             SubmitItem& item) noexcept {
+warp_status_t WarpEngine::validate_submit_against_admission(
+    const warp_request_t& req, const ModelAdmissionRecord& rec,
+    const std::optional<StagingLeaseView>& lease_view, SubmitItem& item) noexcept {
+    const uint32_t max_ctx = rec.max_context_tokens.load();
+    const int32_t vocab_size = rec.vocab_size.load();
+
     if (item.task_kind == WARP_TASK_CLASSIFY) {
-        if (snap.kind != ModelKind::Classify) {
+        if (rec.kind != ModelKind::Classify) {
             return WARP_ERR_UNSUPPORTED;
         }
         if (!lease_view.has_value()) {
             return WARP_ERR_INVALID_ARG;
         }
-        return validate_classify_payload(req, *lease_view, snap.max_context_tokens,
-                                         snap.info.vocab_size, item.classify);
+        return validate_classify_payload(req, *lease_view, max_ctx, vocab_size, item.classify);
     }
 
-    if (snap.kind != ModelKind::Generate) {
+    if (rec.kind != ModelKind::Generate) {
         return WARP_ERR_UNSUPPORTED;
     }
 
     if (!validate_prompt_tokens(std::span<const int32_t>(req.prompt_tokens, req.prompt_token_count),
-                                snap.max_context_tokens, snap.info.vocab_size)) {
+                                max_ctx, vocab_size)) {
         return WARP_ERR_INVALID_ARG;
     }
     if (item.task_kind == WARP_TASK_GENERATE) {
         if (req.logit_bias_count > 0U &&
             !validate_logit_biases(
                 std::span<const warp_logit_bias_t>(req.logit_biases, req.logit_bias_count),
-                snap.info.vocab_size)) {
+                vocab_size)) {
             return WARP_ERR_INVALID_ARG;
         }
         return WARP_OK;
     }
 
-    const uint32_t chunk_sz =
-        (req.score_chunk_size > 0U) ? req.score_chunk_size : snap.max_chunk_tokens;
-    const uint32_t micro_b = (req.score_lm_head_micro_batch > 0U) ? req.score_lm_head_micro_batch
-                                                                  : snap.eval_lm_head_micro_batch;
-    if (chunk_sz > snap.max_chunk_tokens || micro_b == 0U || micro_b > snap.max_logits_rows) {
+    const uint32_t max_chunk = rec.max_chunk_tokens.load();
+    const uint32_t eval_mb = rec.eval_lm_head_micro_batch.load();
+    const uint32_t max_logits = rec.max_logits_rows.load();
+    const uint32_t chunk_sz = (req.score_chunk_size > 0U) ? req.score_chunk_size : max_chunk;
+    const uint32_t micro_b =
+        (req.score_lm_head_micro_batch > 0U) ? req.score_lm_head_micro_batch : eval_mb;
+    if (chunk_sz > max_chunk || micro_b == 0U || micro_b > max_logits) {
         return WARP_ERR_INVALID_ARG;
     }
     item.score.chunk_size = static_cast<int>(chunk_sz);
@@ -2280,13 +3794,86 @@ WarpEngine::validate_submit_against_snapshot(const warp_request_t& req, const Mo
     return WARP_OK;
 }
 
-warp_status_t WarpEngine::commit_submitted_item_locked(const warp_request_t& req,
-                                                       SubmitItem& item) {
+warp_status_t
+WarpEngine::reactivate_model_if_parked(const std::shared_ptr<ModelAdmissionRecord>& rec) {
+    using enum ModelLifecycleState;
+    std::shared_future<warp_status_t> wait_future;
+    bool i_am_leader = false;
+    std::shared_ptr<std::promise<warp_status_t>> leader_promise;
+
+    {
+        const std::scoped_lock lock(rec->reactivate_mu);
+        if (rec->reactivation_in_progress) {
+            wait_future = rec->active_reactivation;
+        } else if (rec->slot.try_transition_state(RamParked, Reactivating)) {
+            try {
+                leader_promise = std::make_shared<std::promise<warp_status_t>>();
+                wait_future = leader_promise->get_future().share();
+            } catch (...) {
+                (void)rec->slot.try_transition_state(Reactivating, RamParked);
+                throw;
+            }
+            i_am_leader = true;
+            rec->active_reactivation = wait_future;
+            rec->reactivation_in_progress = true;
+        } else {
+            return WARP_OK;
+        }
+    }
+
+    if (i_am_leader) {
+        bool enqueued = false;
+        try {
+            ControlCommand cmd{};
+            cmd.kind = ControlCommandKind::SetResidency;
+            cmd.model_id = rec->model_id;
+            cmd.target_residency = WARP_RESIDENCY_VRAM_ACTIVE;
+            cmd.payload = rec;
+            cmd.completion = leader_promise;
+
+            const std::scoped_lock lock(state_mu_);
+            if (!shared_.shutting_down) {
+                control_channel_.push_control(std::move(cmd));
+                enqueued = true;
+            }
+        } catch (...) {
+            (void)rec->slot.try_transition_state(Reactivating, RamParked);
+            clear_reactivation_state(rec);
+            leader_promise->set_value(WARP_ERR_OUT_OF_MEMORY);
+            throw;
+        }
+        if (!enqueued) {
+            (void)rec->slot.try_transition_state(Reactivating, RamParked);
+            clear_reactivation_state(rec);
+            leader_promise->set_value(WARP_ERR_CANCELLED);
+            return WARP_ERR_CANCELLED;
+        }
+    }
+
+    return wait_future.get();
+}
+
+warp_status_t
+WarpEngine::commit_submitted_item_locked(const warp_request_t& req, SubmitItem& item,
+                                         const std::shared_ptr<ModelAdmissionRecord>& rec,
+                                         uint32_t swa_blocks, uint32_t global_blocks) {
+    if (shared_.shutting_down) {
+        return WARP_ERR_CANCELLED;
+    }
+    if (shared_.known_requests.contains(req.request_id)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
     const uint64_t lease = req.staging_lease_handle;
+    shared_.known_requests.try_emplace(req.request_id, RequestTrackEntry{
+                                                           .admission = rec,
+                                                           .reserved_swa_blocks = swa_blocks,
+                                                           .reserved_global_blocks = global_blocks,
+                                                       });
+
     if (lease != kInvalidHandle) {
         if (const warp_status_t st = staging_pool_->mark_submitted(lease); st != WARP_OK) {
-            untrack_request_locked(shared_.known_requests, shared_.in_flight_by_model,
-                                   req.request_id);
+            shared_.known_requests.erase(req.request_id);
             return st;
         }
     }
@@ -2298,7 +3885,7 @@ warp_status_t WarpEngine::commit_submitted_item_locked(const warp_request_t& req
         if (lease != kInvalidHandle) {
             (void)staging_pool_->revert_submitted(lease);
         }
-        untrack_request_locked(shared_.known_requests, shared_.in_flight_by_model, req_id);
+        shared_.known_requests.erase(req_id);
     };
 
     bool pushed = false;
@@ -2332,36 +3919,39 @@ warp_status_t WarpEngine::submit(const warp_request_t& req) {
     // Build SubmitItem before touching ownership state so std::bad_alloc leaves caller intact.
     SubmitItem item = build_submit_item(req, staged_zero_copy);
 
-    const std::scoped_lock lock(state_mu_);
-    if (shared_.shutting_down) {
-        return WARP_ERR_CANCELLED;
-    }
-
-    const ModelSnapshot* target_snap = find_snapshot_locked(shared_.model_snapshots, req.model_id);
-    if (target_snap == nullptr || target_snap->residency != WARP_RESIDENCY_VRAM_ACTIVE ||
-        target_snap->residency_transitioning) {
+    const std::shared_ptr<ModelAdmissionRecord> rec = lookup_admission_record(req.model_id);
+    if (rec == nullptr) {
         return WARP_ERR_NOT_FOUND;
     }
 
-    if (const warp_status_t st =
-            validate_submit_against_snapshot(req, *target_snap, lease_view, item);
-        st != WARP_OK) {
-        return st;
+    // Validate request geometry and payload BEFORE attempting auto-reactivation or slot claim so
+    // malformed requests never trigger spurious unpark or consume caller ownership.
+    if (const warp_status_t val_st = validate_submit_against_admission(req, *rec, lease_view, item);
+        val_st != WARP_OK) {
+        return val_st;
     }
 
-    if (shared_.known_requests.contains(req.request_id)) {
-        return WARP_ERR_INVALID_ARG;
-    }
-    if (shared_.known_requests.size() >= static_cast<size_t>(config_.max_queue_depth)) {
-        return WARP_REFUSED_CAPACITY;
+    for (uint32_t attempt = 0U; attempt < kMaxAutoReactivationRetries; ++attempt) {
+        // Lock-free ModelAdmissionSlot CAS fast-path (Gate B2 winner: zero mutexes on capacity
+        // refusal and atomic drain-gate closure before in_flight++).
+        const ModelAdmissionSlot::TryAdmitResult admit = rec->slot.try_admit();
+        if (admit.needs_reactivation) {
+            if (const warp_status_t react_st = reactivate_model_if_parked(rec);
+                react_st != WARP_OK) {
+                return map_reactivation_failure(react_st, refused_capacity_total_);
+            }
+            continue;
+        }
+        if (admit.status != WARP_OK) {
+            if (admit.status == WARP_REFUSED_CAPACITY) {
+                refused_capacity_total_.fetch_add(1ULL);
+            }
+            return admit.status;
+        }
+        return EngineWorker::try_commit_admitted_submit(*this, req, item, rec, lease_view);
     }
 
-    // Record before transitioning staging lease so any allocation failure leaves caller intact.
-    track_request_locked(shared_.known_requests, shared_.in_flight_by_model, req.request_id,
-                         item.model_id);
-
-    // Commit point: atomically take ownership of staging lease and grammar_matcher.
-    return commit_submitted_item_locked(req, item);
+    return WARP_ERR_BUSY;
 }
 
 warp_status_t WarpEngine::drain_events(warp_event_t* out_events, uint32_t capacity,
@@ -2412,9 +4002,13 @@ warp_status_t WarpEngine::answer_now(uint64_t request_id) {
 
 warp_status_t WarpEngine::metrics(warp_engine_metrics_t& out_metrics) const {
     scheduler::EngineMetrics snap{};
+    VramAccountingSnapshot acct{};
+    uint64_t vram_scratch_bytes = 0ULL;
     {
         const std::scoped_lock lock(state_mu_);
         snap = shared_.cached_metrics;
+        acct = shared_.last_accounting;
+        vram_scratch_bytes = shared_.vram_scratch_bytes;
     }
 
     std::memset(&out_metrics, 0, sizeof(out_metrics));
@@ -2431,12 +4025,16 @@ warp_status_t WarpEngine::metrics(warp_engine_metrics_t& out_metrics) const {
     out_metrics.vram_weights_bytes = snap.vram_weights_bytes;
     out_metrics.vram_kv_bytes = snap.vram_kv_bytes;
 
-    if (config_.using_cuda_pinned) {
-        const PinnedHostMemory& pinned = PinnedHostMemory::global();
+    if (runtime_bindings_.pinned_host_memory != nullptr) {
+        const PinnedHostMemory& pinned = *runtime_bindings_.pinned_host_memory;
         out_metrics.pinned_ram_current_bytes = pinned.active_pinned_bytes();
         out_metrics.pinned_ram_peak_bytes = pinned.peak_pinned_bytes();
-        out_metrics.host_mlocked_current_bytes = pinned.active_parked_bytes();
-        out_metrics.host_mlocked_peak_bytes = pinned.peak_parked_bytes();
+        out_metrics.host_mlocked_current_bytes = pinned.active_mlocked_bytes();
+        out_metrics.host_mlocked_peak_bytes = pinned.peak_mlocked_bytes();
+        out_metrics.host_parked_current_bytes = pinned.active_parked_bytes();
+        out_metrics.host_parked_peak_bytes = pinned.peak_parked_bytes();
+        out_metrics.vram_mmu_overhead_bytes = pinned.active_mmu_vram_overhead_bytes();
+        out_metrics.pinned_driver_ram_overhead_bytes = pinned.active_driver_ram_overhead_bytes();
     } else {
         out_metrics.pinned_ram_current_bytes = staging_pool_->used_bytes();
         out_metrics.pinned_ram_peak_bytes = staging_pool_->peak_used_bytes();
@@ -2444,6 +4042,26 @@ warp_status_t WarpEngine::metrics(warp_engine_metrics_t& out_metrics) const {
             (residency_manager_ != nullptr) ? residency_manager_->summary() : ResidencySummary{};
         out_metrics.host_mlocked_current_bytes = res_sum.active_host_mlocked_bytes;
         out_metrics.host_mlocked_peak_bytes = res_sum.peak_host_mlocked_bytes;
+        out_metrics.host_parked_current_bytes = res_sum.active_host_parked_bytes;
+        out_metrics.host_parked_peak_bytes = res_sum.peak_host_parked_bytes;
+        out_metrics.vram_mmu_overhead_bytes = acct.vram_mmu_overhead_bytes;
+        out_metrics.pinned_driver_ram_overhead_bytes = acct.pinned_driver_ram_overhead_bytes;
+    }
+
+    out_metrics.vram_scratch_bytes = vram_scratch_bytes;
+    if (runtime_bindings_.graphs_budget != nullptr) {
+        out_metrics.vram_cuda_graphs_reserved_bytes =
+            runtime_bindings_.graphs_budget->reserved_bytes();
+    } else {
+        out_metrics.vram_cuda_graphs_reserved_bytes = acct.vram_graphs_reserved_bytes;
+    }
+    out_metrics.vram_cublaslt_workspace_bytes = runtime_bindings_.cublaslt_allocated_bytes;
+    out_metrics.vram_cublaslt_reserved_bytes = runtime_bindings_.cublaslt_reserved_bytes;
+    if (runtime_bindings_.reservoir != nullptr) {
+        out_metrics.vram_reservoir_used_bytes =
+            static_cast<uint64_t>(runtime_bindings_.reservoir->in_use_pages()) * kVmmPageBytes;
+        out_metrics.vram_reservoir_free_bytes =
+            static_cast<uint64_t>(runtime_bindings_.reservoir->free_pool_pages()) * kVmmPageBytes;
     }
 
     out_metrics.staging_leases_live = staging_pool_->live_leases();
@@ -2456,6 +4074,7 @@ warp_status_t WarpEngine::metrics(warp_engine_metrics_t& out_metrics) const {
     out_metrics.llg_mask_count = snap.llg_mask_count;
     out_metrics.llg_reject_count = snap.llg_reject_count;
     out_metrics.llg_ff_tokens_total = snap.llg_ff_tokens_total;
+    out_metrics.refused_capacity_total = refused_capacity_total_.load();
     return WARP_OK;
 }
 

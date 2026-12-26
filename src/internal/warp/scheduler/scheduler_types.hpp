@@ -4,14 +4,20 @@
 #include "warp/sampling/sampling_types.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct LlgMatcher;
+
+namespace warp {
+class VirtualArena;
+} // namespace warp
 
 namespace warp::scheduler {
 
@@ -137,6 +143,45 @@ class PipeAEngineFacade {
     [[nodiscard]] virtual const EngineModelInfo& model_info() const = 0;
     [[nodiscard]] virtual const sampling::ReasoningDialect& dialect() const = 0;
     [[nodiscard]] virtual int max_logits_rows() const noexcept { return 0; }
+
+    [[nodiscard]] virtual warp_status_t reconfigure(const SchedulerConfig& new_cfg,
+                                                    size_t new_swa_max_pages,
+                                                    size_t new_global_max_pages) {
+        (void)new_cfg;
+        (void)new_swa_max_pages;
+        (void)new_global_max_pages;
+        return WARP_ERR_UNSUPPORTED;
+    }
+    virtual void invalidate_graphs() noexcept {
+        // Default no-op for facades without captured CUDA graphs.
+    }
+    [[nodiscard]] virtual std::vector<VirtualArena*> weight_arenas() { return {}; }
+    [[nodiscard]] virtual warp_status_t on_before_park() { return WARP_OK; }
+    virtual void on_weights_parked() noexcept {
+        // Default no-op hook for non-parkable facades.
+    }
+    [[nodiscard]] virtual warp_status_t on_weights_reactivated() noexcept { return WARP_OK; }
+    [[nodiscard]] virtual size_t reclaimable_kv_pages() const noexcept { return 0U; }
+    [[nodiscard]] virtual size_t evict_unpinned_kv_pages(size_t target_pages) {
+        (void)target_pages;
+        return 0U;
+    }
+    [[nodiscard]] virtual warp_status_t set_kv_max_pages(size_t new_swa_max_pages,
+                                                         size_t new_global_max_pages) {
+        (void)new_swa_max_pages;
+        (void)new_global_max_pages;
+        return WARP_ERR_UNSUPPORTED;
+    }
+    [[nodiscard]] virtual uint64_t kv_swa_mapped_bytes() const noexcept { return 0ULL; }
+    [[nodiscard]] virtual uint64_t kv_global_mapped_bytes() const noexcept { return 0ULL; }
+    [[nodiscard]] virtual uint64_t kv_budget_bytes() const noexcept { return 0ULL; }
+    [[nodiscard]] virtual uint64_t graphs_reserved_bytes() const noexcept { return 0ULL; }
+    [[nodiscard]] virtual uint64_t persistent_scratch_bytes() const noexcept { return 0ULL; }
+    [[nodiscard]] virtual uint64_t pinned_staging_bytes() const noexcept { return 0ULL; }
+    [[nodiscard]] virtual SchedulerConfig active_config() const noexcept { return {}; }
+    [[nodiscard]] virtual std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept {
+        return {0U, 0U};
+    }
 
   protected:
     PipeAEngineFacade() = default;

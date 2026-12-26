@@ -121,6 +121,13 @@ class Gemma4_12bWeights {
     [[nodiscard]] const Mxfp8WeightView& lm_head_mxfp8() const noexcept { return lm_head_mxfp8_; }
     [[nodiscard]] const std::byte* lm_head_bf16() const noexcept { return lm_head_bf16_; }
     [[nodiscard]] const std::vector<Gemma4LayerWeights>& layers() const noexcept { return layers_; }
+    [[nodiscard]] int max_context_tokens() const noexcept { return max_context_tokens_; }
+
+    [[nodiscard]] std::vector<VirtualArena*> weight_arenas();
+    [[nodiscard]] uint64_t persistent_scratch_bytes() const noexcept;
+    [[nodiscard]] warp_status_t reconfigure(int new_max_context_tokens, size_t new_swa_max_pages,
+                                            size_t new_global_max_pages,
+                                            int new_max_chunk_tokens = 0);
 
   private:
     struct PrivateTag {};
@@ -162,6 +169,7 @@ class Gemma4_12bWeights {
     Mxfp8WeightView lm_head_mxfp8_{};
     const std::byte* lm_head_bf16_ = nullptr;
     std::vector<Gemma4LayerWeights> layers_;
+    int max_context_tokens_ = 0;
 };
 
 } // namespace warp::models::gemma4_12b

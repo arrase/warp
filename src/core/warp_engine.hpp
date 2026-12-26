@@ -4,6 +4,7 @@
 #include "warp/core/classify_facade.hpp"
 #include "warp/core/control_channel.hpp"
 #include "warp/core/eventfd_notifier.hpp"
+#include "warp/core/memory_governor.hpp"
 #include "warp/core/output_slab_pool.hpp"
 #include "warp/core/residency_manager.hpp"
 #include "warp/core/spsc_ring.hpp"
@@ -18,10 +19,12 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -29,6 +32,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace warp {
+class PinnedHostMemory;
+} // namespace warp
 
 namespace warp::core {
 
@@ -81,11 +88,30 @@ using ModelLoaderFn = std::function<ModelLoadOutcome(const warp_model_config_t& 
                                                      const scheduler::SchedulerConfig& sched_cfg,
                                                      const warp_prober_result_t& prober)>;
 
+using FootprintInspectorFn =
+    std::function<Result<ModelFootprintSpec>(const warp_model_config_t& cfg)>;
+
+struct GovernorRuntimeBindings {
+    PhysicalPageReservoir* reservoir = nullptr;
+    StreamQuiescer* quiescer = nullptr;
+    CudaGraphsPoolBudget* graphs_budget = nullptr;
+    ScratchArena* scratch_arena = nullptr;
+    PinnedHostMemory* pinned_host_memory = nullptr;
+    uint64_t cublaslt_allocated_bytes = 0ULL;
+    uint64_t cublaslt_reserved_bytes = 0ULL;
+};
+
 struct EngineTestHooks {
     ModelLoaderFn model_loader;
+    FootprintInspectorFn footprint_inspector;
     std::unique_ptr<StagingBacking> staging_backing;
     ResidencyOps residency_ops{};
     warp_prober_result_t prober_result{};
+    std::optional<BudgetSnapshot> base_budget_override;
+    PhysicalPageReservoir* reservoir = nullptr;
+    StreamQuiescer* quiescer = nullptr;
+    CudaGraphsPoolBudget* graphs_budget = nullptr;
+    ScratchArena* scratch_arena = nullptr;
     uint32_t max_queue_depth = 0U;
     OutputSlabPoolConfig slab_config{};
     bool override_slab_config = false;
@@ -101,11 +127,71 @@ struct TransparentStringHash {
 
 namespace detail {
 
+struct KvAdmissionGeometry {
+    uint32_t swa_layers = 0U;
+    uint32_t swa_block_tokens = 0U;
+    uint32_t swa_ids_per_logical = 1U;
+    uint32_t swa_ring_blocks = 0U;
+    uint32_t global_layers = 0U;
+    uint32_t global_block_tokens = 0U;
+    uint32_t global_ids_per_logical = 1U;
+};
+
+struct ModelAdmissionRecord {
+    std::string model_id;
+    ModelKind kind = ModelKind::Generate;
+    ModelAdmissionSlot slot;
+
+    std::atomic<uint32_t> max_context_tokens{0U};
+    std::atomic<uint32_t> max_batch{0U};
+    std::atomic<uint32_t> max_chunk_tokens{0U};
+    std::atomic<uint32_t> eval_lm_head_micro_batch{0U};
+    std::atomic<uint32_t> max_logits_rows{0U};
+    std::atomic<int32_t> vocab_size{0};
+
+    std::atomic<uint32_t> swa_layers{0U};
+    std::atomic<uint32_t> swa_block_tokens{0U};
+    std::atomic<uint32_t> swa_ids_per_logical{1U};
+    std::atomic<uint32_t> swa_ring_blocks{0U};
+    std::atomic<uint32_t> global_layers{0U};
+    std::atomic<uint32_t> global_block_tokens{0U};
+    std::atomic<uint32_t> global_ids_per_logical{1U};
+    std::atomic<uint64_t> last_active_ns{0ULL};
+
+    std::mutex reactivate_mu;
+    std::shared_future<warp_status_t> active_reactivation;
+    bool reactivation_in_progress = false;
+
+    void store_geometry(const KvAdmissionGeometry& g) noexcept {
+        swa_layers.store(g.swa_layers);
+        swa_block_tokens.store(g.swa_block_tokens);
+        swa_ids_per_logical.store(g.swa_ids_per_logical);
+        swa_ring_blocks.store(g.swa_ring_blocks);
+        global_layers.store(g.global_layers);
+        global_block_tokens.store(g.global_block_tokens);
+        global_ids_per_logical.store(g.global_ids_per_logical);
+    }
+};
+
+struct ModelMemoryUsage {
+    uint64_t vram_weights_bytes = 0ULL;
+    uint64_t vram_kv_bytes = 0ULL;
+    uint64_t vram_kv_budget_bytes = 0ULL;
+    uint64_t vram_gdn_bytes = 0ULL;
+    uint64_t vram_graphs_bytes = 0ULL;
+    uint64_t persistent_scratch_bytes = 0ULL;
+    uint64_t pinned_ram_bytes = 0ULL;
+    uint64_t host_mlocked_bytes = 0ULL;
+    uint64_t host_parked_bytes = 0ULL;
+    bool is_mlocked = false;
+};
+
 struct ModelSnapshot {
     ModelKind kind = ModelKind::Generate;
     std::string model_id;
+    ModelLifecycleState lifecycle_state = ModelLifecycleState::Unloaded;
     warp_residency_t residency = WARP_RESIDENCY_UNLOADED;
-    bool residency_transitioning = false;
+    ResolvedModelConfig active_config{};
     scheduler::EngineModelInfo info{};
     uint32_t num_readout_classes = 0U;
     uint32_t max_batch = 0U;
@@ -113,22 +199,23 @@ struct ModelSnapshot {
     uint32_t max_chunk_tokens = 0U;
     uint32_t eval_lm_head_micro_batch = 0U;
     uint32_t max_logits_rows = 0U;
-    uint64_t vram_kv_budget_bytes = 0ULL;
-    uint64_t vram_kv_bytes = 0ULL;
-    uint64_t pinned_ram_bytes = 0ULL;
-    uint64_t host_mlocked_bytes = 0ULL;
-    bool is_mlocked = false;
+    ModelMemoryUsage mem{};
+    std::shared_ptr<ModelAdmissionRecord> admission;
 };
 
 struct ModelLoadPayload {
     std::string model_id;
     std::string model_path;
+    bool has_model_path = false;
     uint32_t flags = 0U;
     uint32_t max_batch = 0U;
     uint32_t max_context_tokens = 0U;
     uint32_t max_chunk_tokens = 0U;
     uint32_t eval_lm_head_micro_batch = 0U;
-    uint32_t target_residency = WARP_RESIDENCY_VRAM_ACTIVE;
+    uint32_t target_residency = WARP_TARGET_RESIDENCY_AUTO;
+    uint32_t kv_codec = WARP_KV_CODEC_AUTO;
+    uint32_t speculative = WARP_SPECULATIVE_AUTO;
+    uint32_t priority = WARP_MODEL_PRIORITY_AUTO;
     warp_model_load_result_t result{};
 };
 
@@ -137,20 +224,41 @@ struct LoadedModelEntry {
     std::string model_id;
     std::unique_ptr<scheduler::PipeAEngineFacade> chat_facade;
     std::unique_ptr<ClassifyModelFacade> classify_facade;
+    std::shared_ptr<ModelAdmissionRecord> admission;
+    ModelFootprintSpec spec{};
+    ResolvedModelConfig active_config{};
     warp_residency_t residency = WARP_RESIDENCY_VRAM_ACTIVE;
-    uint64_t vram_weights_bytes = 0ULL;
-    uint64_t vram_kv_budget_bytes = 0ULL;
-    uint64_t pinned_ram_bytes = 0ULL;
-    uint64_t host_mlocked_bytes = 0ULL;
-    bool is_mlocked = false;
+    bool parkable = false;
+    ModelMemoryUsage mem{};
+    uint64_t planned_swa_kv_pages = 0ULL;
+    uint64_t planned_global_kv_pages = 0ULL;
     uint32_t max_batch = 4U;
     uint32_t max_context_tokens = 32768U;
     uint32_t max_chunk_tokens = 512U;
     uint32_t eval_lm_head_micro_batch = 64U;
+    uint32_t max_logits_rows = 64U;
 };
 
-using StringU32Map =
-    std::unordered_map<std::string, uint32_t, TransparentStringHash, std::equal_to<>>;
+struct RequestTrackEntry {
+    std::shared_ptr<ModelAdmissionRecord> admission;
+    uint32_t reserved_swa_blocks = 0U;
+    uint32_t reserved_global_blocks = 0U;
+};
+
+enum class PendingTransitionKind : uint8_t {
+    Reconfig = 0U,
+    Park = 1U,
+    Unload = 2U,
+};
+
+struct PendingTransition {
+    PendingTransitionKind kind = PendingTransitionKind::Reconfig;
+    std::string model_id;
+    ModelLifecycleState prev_state = ModelLifecycleState::VramActive;
+    ModelLifecycleState draining_state = ModelLifecycleState::DrainingForReconfig;
+    ControlCommand cmd{};
+};
+
 using LoadedModelMap =
     std::unordered_map<std::string, LoadedModelEntry, TransparentStringHash, std::equal_to<>>;
 
@@ -200,6 +308,7 @@ class WarpEngine {
 
   private:
     friend struct EngineWorker;
+    friend struct ModelLifecycleOps;
 
     struct PrivateTag {};
 
@@ -234,9 +343,15 @@ class WarpEngine {
     using ModelSnapshot = detail::ModelSnapshot;
     using ModelLoadPayload = detail::ModelLoadPayload;
     using LoadedModelEntry = detail::LoadedModelEntry;
+    using ModelAdmissionRecord = detail::ModelAdmissionRecord;
+    using RequestTrackEntry = detail::RequestTrackEntry;
+    using PendingTransition = detail::PendingTransition;
+    using PendingTransitionKind = detail::PendingTransitionKind;
 
     struct EngineCreateParams {
         warp_prober_result_t prober{};
+        BudgetSnapshot base_budget{};
+        GovernorRuntimeBindings runtime_bindings{};
         uint64_t spsc_capacity = SpscRing::kDefaultCapacity;
         std::unique_ptr<StagingLeasePool> staging_pool;
         OutputSlabPoolConfig slab_cfg{};
@@ -244,15 +359,17 @@ class WarpEngine {
         std::unique_ptr<CudaResidencyTransfer> cuda_residency_transfer;
         std::unique_ptr<ModelResidencyManager> residency_manager;
         ModelLoaderFn model_loader;
-        uint32_t max_queue_depth = 0U;
+        FootprintInspectorFn footprint_inspector;
         bool using_cuda_pinned = false;
+        bool allow_synthetic_test_loader_fallback = false;
     };
 
     struct EngineConfig {
         ModelLoaderFn model_loader;
+        FootprintInspectorFn footprint_inspector;
         warp_prober_result_t prober_result{};
-        uint32_t max_queue_depth = kDefaultMaxQueueDepth;
         bool using_cuda_pinned = false;
+        bool allow_synthetic_test_loader_fallback = false;
     };
 
     struct WorkerState {
@@ -264,15 +381,17 @@ class WarpEngine {
         std::deque<SubmitItem> pending_submits;
         std::deque<PendingEvent> pending_events;
         std::deque<ControlCommand> deferred_controls;
+        std::deque<PendingTransition> pending_transitions;
         std::vector<float> classify_logits_scratch;
         bool active_score_cancelled = false;
         bool active_classify_cancelled = false;
     };
 
     struct SharedState {
-        std::unordered_map<uint64_t, std::string> known_requests;
-        detail::StringU32Map in_flight_by_model;
+        std::unordered_map<uint64_t, RequestTrackEntry> known_requests;
         scheduler::EngineMetrics cached_metrics{};
+        VramAccountingSnapshot last_accounting{};
+        uint64_t vram_scratch_bytes = 0ULL;
         std::vector<ModelSnapshot> model_snapshots;
         bool shutting_down = false;
     };
@@ -281,16 +400,23 @@ class WarpEngine {
     WarpEngine(PrivateTag, EngineCreateParams params);
 
   private:
-    static constexpr uint32_t kDefaultMaxQueueDepth = 256U;
-
     [[nodiscard]] static SubmitItem build_submit_item(const warp_request_t& req,
                                                       bool staged_zero_copy);
     [[nodiscard]] static warp_status_t
-    validate_submit_against_snapshot(const warp_request_t& req, const ModelSnapshot& snap,
-                                     const std::optional<StagingLeaseView>& lease_view,
-                                     SubmitItem& item) noexcept;
-    [[nodiscard]] warp_status_t commit_submitted_item_locked(const warp_request_t& req,
-                                                             SubmitItem& item);
+    validate_submit_against_admission(const warp_request_t& req, const ModelAdmissionRecord& rec,
+                                      const std::optional<StagingLeaseView>& lease_view,
+                                      SubmitItem& item) noexcept;
+    [[nodiscard]] std::shared_ptr<ModelAdmissionRecord>
+    lookup_admission_record(std::string_view model_id) const;
+    void sync_governor_live_stats();
+    [[nodiscard]] warp_status_t
+    reactivate_model_if_parked(const std::shared_ptr<ModelAdmissionRecord>& rec);
+    [[nodiscard]] warp_status_t model_load_dry_run(const warp_model_config_t& cfg,
+                                                   warp_model_load_result_t* out_result);
+    [[nodiscard]] warp_status_t
+    commit_submitted_item_locked(const warp_request_t& req, SubmitItem& item,
+                                 const std::shared_ptr<ModelAdmissionRecord>& rec,
+                                 uint32_t swa_blocks, uint32_t global_blocks);
 
     // Cache-line aligned (64 B) lock-free/sync primitives first to minimize class padding.
     SpscRing spsc_ring_;
@@ -300,15 +426,20 @@ class WarpEngine {
 
     std::unique_ptr<StagingLeasePool> staging_pool_;
     std::atomic<uint64_t> spsc_backpressure_stalls_{0ULL};
+    std::atomic<uint64_t> refused_capacity_total_{0ULL};
 
     // Destruction order (reverse): worker_ -> models_ -> residency_manager_
-    // -> cuda_residency_transfer_ -> pipe_a_runtime_.
+    // -> cuda_residency_transfer_ -> pipe_a_runtime_ -> governor_.
+    MemoryGovernorCore governor_;
+    GovernorRuntimeBindings runtime_bindings_{};
     std::unique_ptr<PipelineARuntime> pipe_a_runtime_;
     std::unique_ptr<CudaResidencyTransfer> cuda_residency_transfer_;
     std::unique_ptr<ModelResidencyManager> residency_manager_;
     EngineConfig config_;
     detail::LoadedModelMap models_;
     WorkerState worker_state_;
+    mutable std::shared_mutex admission_dir_mu_;
+    std::vector<std::shared_ptr<ModelAdmissionRecord>> admission_dir_;
     mutable std::mutex state_mu_;
     SharedState shared_;
     std::jthread worker_;

@@ -170,6 +170,8 @@ class PplxDecider4bWeights {
     [[nodiscard]] const float* d_beta_zero() const noexcept { return d_beta_zero_; }
     [[nodiscard]] const std::vector<PplxLayerWeights>& layers() const noexcept { return layers_; }
     [[nodiscard]] size_t loaded_visual_tensors() const noexcept { return loaded_visual_tensors_; }
+    [[nodiscard]] uint64_t persistent_scratch_bytes() const noexcept;
+    [[nodiscard]] warp_status_t reconfigure_rope(int new_max_context_tokens, cudaStream_t stream);
 
   private:
     struct PrivateTag {};

@@ -203,6 +203,19 @@ warp_add_cpu_test(
 )
 
 warp_add_cpu_test(
+  NAME test_memory_governor
+  SOURCES test_memory_governor.cpp
+  LIBS warp_core_host
+)
+
+warp_add_cpu_test(
+  NAME test_feasibility
+  SOURCES test_feasibility.cpp
+  LIBS warp_core_host nlohmann_json::nlohmann_json
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warp_add_cpu_test(
   NAME test_residency_manager
   SOURCES test_residency_manager.cpp
   LIBS warp_vmm_core warp_prober_core Threads::Threads
@@ -265,6 +278,8 @@ add_custom_target(warp_tsan_tests
     test_gdn_core
     test_prober_host_memory
     test_spsc_and_pools
+    test_memory_governor
+    test_feasibility
     test_residency_manager
     test_c99_engine_host
     test_c99_abi

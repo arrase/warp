@@ -275,6 +275,7 @@ TEST(ModelResidencyManagerTest, FullLifecycleRepeatedParkUnparkBitExactAndZeroTa
         ModelResidencyManager mgr(backend.make_ops());
         ASSERT_EQ(mgr.register_model("cls-a", &arena, kArenaBytes,
                                      ResidencyCallbacks{
+                                         .on_before_park = {},
                                          .on_weights_parked = [&] { ++parked_cb_count; },
                                          .on_weights_reactivated =
                                              [&]() noexcept {
@@ -311,6 +312,7 @@ TEST(ModelResidencyManagerTest, FullLifecycleRepeatedParkUnparkBitExactAndZeroTa
             ASSERT_TRUE(info.has_value());
             EXPECT_EQ(info->residency, WARP_RESIDENCY_RAM_PARKED);
             EXPECT_EQ(info->vram_weights_bytes, 0ULL);
+            EXPECT_EQ(info->host_parked_bytes, kArenaBytes);
             EXPECT_EQ(info->host_mlocked_bytes, kArenaBytes);
             EXPECT_TRUE(info->is_mlocked);
 
@@ -341,6 +343,7 @@ TEST(ModelResidencyManagerTest, FullLifecycleRepeatedParkUnparkBitExactAndZeroTa
             ASSERT_TRUE(active_info.has_value());
             EXPECT_EQ(active_info->residency, WARP_RESIDENCY_VRAM_ACTIVE);
             EXPECT_EQ(active_info->vram_weights_bytes, kArenaBytes);
+            EXPECT_EQ(active_info->host_parked_bytes, 0ULL);
             EXPECT_EQ(active_info->host_mlocked_bytes, 0ULL);
             EXPECT_FALSE(active_info->is_mlocked);
 
@@ -360,6 +363,8 @@ TEST(ModelResidencyManagerTest, FullLifecycleRepeatedParkUnparkBitExactAndZeroTa
         EXPECT_EQ(mgr.unpark("missing"), WARP_ERR_NOT_FOUND);
 
         const ResidencySummary sum = mgr.summary();
+        EXPECT_EQ(sum.active_host_parked_bytes, 0ULL);
+        EXPECT_EQ(sum.peak_host_parked_bytes, kArenaBytes);
         EXPECT_EQ(sum.active_host_mlocked_bytes, 0ULL);
         EXPECT_EQ(sum.peak_host_mlocked_bytes, kArenaBytes);
     }
@@ -403,8 +408,12 @@ TEST(ModelResidencyManagerTest, SoftDegradesUnderNarrow8MiBRlimitMemlock) {
         const auto info = mgr.query("soft-model");
         ASSERT_TRUE(info.has_value());
         EXPECT_EQ(info->residency, WARP_RESIDENCY_RAM_PARKED);
-        EXPECT_EQ(info->host_mlocked_bytes, kArenaBytes);
+        EXPECT_EQ(info->host_parked_bytes, kArenaBytes);
+        EXPECT_EQ(info->host_mlocked_bytes, 0ULL);
         EXPECT_FALSE(info->is_mlocked);
+        const ResidencySummary soft_sum = mgr.summary();
+        EXPECT_EQ(soft_sum.active_host_parked_bytes, kArenaBytes);
+        EXPECT_EQ(soft_sum.active_host_mlocked_bytes, 0ULL);
 
         backend.poison_all_physical_pages(std::byte{0xEE});
         ASSERT_EQ(mgr.unpark("soft-model"), WARP_OK);
@@ -442,6 +451,7 @@ TEST(ModelResidencyManagerTest, BusyNonParkableAndFailureRollbacksLeakZeroPages)
         ASSERT_EQ(mgr.register_model(
                       "parkable", &arena, kArenaBytes,
                       ResidencyCallbacks{
+                          .on_before_park = {},
                           .on_weights_parked = {},
                           .on_weights_reactivated =
                               [&]() noexcept { return fail_reactivate ? WARP_ERR_CUDA : WARP_OK; },
@@ -487,6 +497,7 @@ TEST(ModelResidencyManagerTest, BusyNonParkableAndFailureRollbacksLeakZeroPages)
             ASSERT_EQ(
                 partial_mgr.register_model("partial-park", &arena, kArenaBytes,
                                            ResidencyCallbacks{
+                                               .on_before_park = {},
                                                .on_weights_parked = [&] { ++partial_parked_cb; },
                                                .on_weights_reactivated =
                                                    [&]() noexcept {
@@ -505,6 +516,7 @@ TEST(ModelResidencyManagerTest, BusyNonParkableAndFailureRollbacksLeakZeroPages)
             ASSERT_TRUE(pinfo.has_value());
             EXPECT_EQ(pinfo->residency, WARP_RESIDENCY_RAM_PARKED);
             EXPECT_EQ(pinfo->vram_weights_bytes, 0ULL);
+            EXPECT_EQ(pinfo->host_parked_bytes, kArenaBytes);
             EXPECT_EQ(pinfo->host_mlocked_bytes, kArenaBytes);
             EXPECT_EQ(backend.tracker.active_parked_bytes(), kArenaBytes);
             EXPECT_EQ(arena.mapped_pages(), 0U);
@@ -632,6 +644,133 @@ TEST(ModelResidencyManagerTest, ConcurrentStateQueriesDuringTransitionsAreRaceFr
         EXPECT_GT(queries_completed.load(std::memory_order_relaxed), 0ULL);
         EXPECT_EQ(mgr.summary().active_host_mlocked_bytes, 0ULL);
         EXPECT_EQ(mgr.summary().peak_host_mlocked_bytes, 2ULL * kBytes);
+    }
+    backend.driver.expect_zero_leaks();
+}
+
+TEST(ModelResidencyManagerTest, MultiArenaParkUnparkRollbackAndOnBeforePark) {
+    FakeResidencyBackend backend(128ULL * kMiB);
+    ASSERT_EQ(backend.quiescer.register_stream(make_stream(0x50U)), WARP_OK);
+
+    {
+        auto reservoir = create_reservoir_or_fail(backend.driver, 16ULL);
+        ASSERT_NE(reservoir, nullptr);
+
+        constexpr size_t kDensePages = 4U;
+        constexpr size_t kEmbedPages = 2U;
+        constexpr uint64_t kDenseBytes = kDensePages * kVmmPageBytes;
+        constexpr uint64_t kEmbedBytes = kEmbedPages * kVmmPageBytes;
+        constexpr uint64_t kTotalBytes = kDenseBytes + kEmbedBytes;
+
+        auto dense_out = VirtualArena::create(*reservoir, backend.quiescer,
+                                              VirtualArenaConfig{.virtual_bytes = kDenseBytes,
+                                                                 .trailing_guard_pages = 1U,
+                                                                 .internal_guard_pages = {}});
+        auto embed_out = VirtualArena::create(*reservoir, backend.quiescer,
+                                              VirtualArenaConfig{.virtual_bytes = kEmbedBytes,
+                                                                 .trailing_guard_pages = 1U,
+                                                                 .internal_guard_pages = {}});
+        ASSERT_TRUE(dense_out.ok() && embed_out.ok());
+        VirtualArena dense_arena = std::move(*dense_out.value);
+        VirtualArena embed_arena = std::move(*embed_out.value);
+        ASSERT_EQ(dense_arena.map_range(0U, kDensePages), WARP_OK);
+        ASSERT_EQ(embed_arena.map_range(0U, kEmbedPages), WARP_OK);
+
+        const VmmDevicePtr dense_va = dense_arena.base_va();
+        const VmmDevicePtr embed_va = embed_arena.base_va();
+        backend.write_pattern(dense_arena, 0x21U);
+        backend.write_pattern(embed_arena, 0x87U);
+        const std::vector<std::byte> expected_dense = backend.read_arena_bytes(dense_arena);
+        const std::vector<std::byte> expected_embed = backend.read_arena_bytes(embed_arena);
+
+        ModelResidencyManager mgr(backend.make_ops());
+
+        // Red controls: null or duplicate arenas rejected on registration.
+        EXPECT_EQ(mgr.register_model("bad-null", std::vector<VirtualArena*>{&dense_arena, nullptr},
+                                     kTotalBytes),
+                  WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(mgr.register_model("bad-dup",
+                                     std::vector<VirtualArena*>{&dense_arena, &dense_arena},
+                                     kTotalBytes),
+                  WARP_ERR_INVALID_ARG);
+
+        bool fail_before_park = true;
+        uint32_t before_park_calls = 0U;
+        uint32_t parked_calls = 0U;
+        uint32_t reactivated_calls = 0U;
+        ASSERT_EQ(mgr.register_model("dual-arena",
+                                     std::vector<VirtualArena*>{&dense_arena, &embed_arena},
+                                     kTotalBytes,
+                                     ResidencyCallbacks{
+                                         .on_before_park =
+                                             [&]() noexcept {
+                                                 ++before_park_calls;
+                                                 return fail_before_park ? WARP_ERR_BUSY : WARP_OK;
+                                             },
+                                         .on_weights_parked = [&] { ++parked_calls; },
+                                         .on_weights_reactivated =
+                                             [&]() noexcept {
+                                                 ++reactivated_calls;
+                                                 return WARP_OK;
+                                             },
+                                     }),
+                  WARP_OK);
+
+        // 1. Failing on_before_park aborts park cleanly without unmapping weights or leaking RAM.
+        EXPECT_EQ(mgr.park("dual-arena", 0U), WARP_ERR_BUSY);
+        EXPECT_EQ(before_park_calls, 1U);
+        EXPECT_EQ(parked_calls, 0U);
+        EXPECT_EQ(mgr.residency("dual-arena"), WARP_RESIDENCY_VRAM_ACTIVE);
+        EXPECT_EQ(dense_arena.mapped_pages(), kDensePages);
+        EXPECT_EQ(embed_arena.mapped_pages(), kEmbedPages);
+        EXPECT_EQ(backend.tracker.active_parked_bytes(), 0ULL);
+        EXPECT_EQ(backend.tracker.active_mlocked_bytes(), 0ULL);
+
+        // 2. Successful multi-arena park packs both arenas into ONE contiguous HostMlockedBlock.
+        fail_before_park = false;
+        backend.mlock_state.mlock_calls = 0ULL;
+        ASSERT_EQ(mgr.park("dual-arena", 0U), WARP_OK);
+        EXPECT_EQ(before_park_calls, 2U);
+        EXPECT_EQ(parked_calls, 1U);
+        EXPECT_EQ(backend.mlock_state.mlock_calls, 1ULL);
+        EXPECT_EQ(dense_arena.base_va(), dense_va);
+        EXPECT_EQ(embed_arena.base_va(), embed_va);
+        EXPECT_EQ(dense_arena.mapped_pages(), 0U);
+        EXPECT_EQ(embed_arena.mapped_pages(), 0U);
+        EXPECT_EQ(reservoir->in_use_pages(), 0U);
+
+        const auto parked_info = mgr.query("dual-arena");
+        ASSERT_TRUE(parked_info.has_value());
+        EXPECT_EQ(parked_info->residency, WARP_RESIDENCY_RAM_PARKED);
+        EXPECT_EQ(parked_info->vram_weights_bytes, 0ULL);
+        EXPECT_EQ(parked_info->host_parked_bytes, kTotalBytes);
+        EXPECT_EQ(parked_info->host_mlocked_bytes, kTotalBytes);
+        EXPECT_TRUE(parked_info->is_mlocked);
+        EXPECT_TRUE(parked_info->parkable);
+
+        // 3. Mid-unpark VMM OOM on 2nd arena rolls back 1st arena too (0 leaked pages!).
+        ASSERT_EQ(reservoir->trim_free_pool(0U), WARP_OK);
+        backend.driver.inject_fault(VmmOp::MemCreate, kDensePages + 1ULL, WARP_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(mgr.unpark("dual-arena"), WARP_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(dense_arena.mapped_pages(), 0U);
+        EXPECT_EQ(embed_arena.mapped_pages(), 0U);
+        EXPECT_EQ(reservoir->in_use_pages(), 0U);
+        EXPECT_EQ(mgr.residency("dual-arena"), WARP_RESIDENCY_RAM_PARKED);
+        EXPECT_EQ(backend.tracker.active_parked_bytes(), kTotalBytes);
+
+        // 4. Clean recovery unpark restores BOTH arenas bit-exact after sentinel poisoning.
+        backend.poison_all_physical_pages(std::byte{0xCC});
+        ASSERT_EQ(mgr.unpark("dual-arena"), WARP_OK);
+        EXPECT_EQ(reactivated_calls, 1U);
+        EXPECT_EQ(dense_arena.base_va(), dense_va);
+        EXPECT_EQ(embed_arena.base_va(), embed_va);
+        EXPECT_EQ(dense_arena.mapped_pages(), kDensePages);
+        EXPECT_EQ(embed_arena.mapped_pages(), kEmbedPages);
+        EXPECT_EQ(reservoir->in_use_pages(), kDensePages + kEmbedPages);
+        EXPECT_EQ(backend.tracker.active_parked_bytes(), 0ULL);
+        EXPECT_EQ(backend.tracker.active_mlocked_bytes(), 0ULL);
+        EXPECT_EQ(backend.read_arena_bytes(dense_arena), expected_dense);
+        EXPECT_EQ(backend.read_arena_bytes(embed_arena), expected_embed);
     }
     backend.driver.expect_zero_leaks();
 }

@@ -2517,8 +2517,10 @@ warp_model_config_t make_model_config(const EvalCliOptions& opts, const char* mo
     cfg.max_chunk_tokens = static_cast<uint32_t>(std::max(1, scfg.max_chunk_tokens));
     cfg.eval_lm_head_micro_batch =
         static_cast<uint32_t>(std::max(1, scfg.eval_lm_head_micro_batch));
-    cfg.target_residency = static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE);
-    cfg.reserved = 0U;
+    cfg.target_residency = static_cast<uint32_t>(WARP_TARGET_RESIDENCY_VRAM_ACTIVE);
+    cfg.kv_codec = static_cast<uint32_t>(WARP_KV_CODEC_AUTO);
+    cfg.speculative = static_cast<uint32_t>(WARP_SPECULATIVE_AUTO);
+    cfg.priority = static_cast<uint32_t>(WARP_MODEL_PRIORITY_AUTO);
     return cfg;
 }
 

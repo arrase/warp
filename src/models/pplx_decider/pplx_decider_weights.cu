@@ -36,10 +36,12 @@ inline constexpr size_t kScaleSlotFloats = kScratchAlign / sizeof(float);
 
 struct StreamSyncGuard {
     cudaStream_t stream = nullptr;
+    bool active = false;
 
-    explicit StreamSyncGuard(cudaStream_t s) noexcept : stream(s) {}
+    explicit StreamSyncGuard(cudaStream_t s, bool armed = true) noexcept
+        : stream(s), active(armed) {}
     ~StreamSyncGuard() noexcept {
-        if (stream != nullptr) {
+        if (active) {
             (void)cudaStreamSynchronize(stream);
         }
     }
@@ -49,7 +51,7 @@ struct StreamSyncGuard {
     StreamSyncGuard(StreamSyncGuard&&) = delete;
     StreamSyncGuard& operator=(StreamSyncGuard&&) = delete;
 
-    void dismiss() noexcept { stream = nullptr; }
+    void dismiss() noexcept { active = false; }
 };
 
 [[nodiscard]] bool is_visual_tensor_name(std::string_view name) noexcept {
@@ -722,6 +724,7 @@ Result<bool> PplxDecider4bWeights::load_from_warp(const std::string& model_path,
             "persistent scratch allocation failed for FP8 scale table: {}", scale_alloc.error));
     }
     dev_scales_scratch_ = std::move(*scale_alloc.value);
+    StreamSyncGuard scales_dma_sync(rt.compute_stream(), /*armed=*/true);
     if (cudaMemcpyAsync(reinterpret_cast<void*>(dev_scales_scratch_.va()), h_dev_scales.data(),
                         h_dev_scales.size() * sizeof(float), cudaMemcpyHostToDevice,
                         rt.compute_stream()) != cudaSuccess) {
@@ -785,13 +788,19 @@ Result<bool> PplxDecider4bWeights::load_from_warp(const std::string& model_path,
         lw.a_log_f32 = reinterpret_cast<const float*>(gdn_params_f32_scratch_.va() + a_off);
         lw.dt_bias_f32 = reinterpret_cast<const float*>(gdn_params_f32_scratch_.va() + b_off);
     }
+    StreamSyncGuard gdn_dma_sync(rt.compute_stream(), /*armed=*/true);
     if (cudaMemcpyAsync(reinterpret_cast<void*>(gdn_params_f32_scratch_.va()), h_gdn_params.data(),
                         h_gdn_params.size(), cudaMemcpyHostToDevice,
                         rt.compute_stream()) != cudaSuccess) {
         return Result<bool>::failure("failed to upload GDN FP32 params to persistent scratch");
     }
 
-    return finish_common_setup(max_context_tokens, active_weight_bytes);
+    auto common_res = finish_common_setup(max_context_tokens, active_weight_bytes);
+    if (common_res.ok()) {
+        gdn_dma_sync.dismiss();
+        scales_dma_sync.dismiss();
+    }
+    return common_res;
 }
 
 Result<bool> PplxDecider4bWeights::load_from_safetensors(const std::string& model_path,
@@ -947,6 +956,7 @@ Result<bool> PplxDecider4bWeights::load_from_safetensors(const std::string& mode
 
     // Stream companion readout.safetensors right after staged VRAM tensors inside weight_arena_.
     auto* readout_dst = reinterpret_cast<std::byte*>(weight_arena_.base_va() + readout_offset);
+    StreamSyncGuard readout_dma_sync(rt.compute_stream(), /*armed=*/true);
     if (cudaMemcpyAsync(readout_dst, readout_bytes_res.value->data(),
                         readout_bytes_res.value->size(), cudaMemcpyHostToDevice,
                         rt.compute_stream()) != cudaSuccess) {
@@ -1163,13 +1173,19 @@ Result<bool> PplxDecider4bWeights::load_from_safetensors(const std::string& mode
         lw.a_log_f32 = reinterpret_cast<const float*>(gdn_params_f32_scratch_.va() + a_off);
         lw.dt_bias_f32 = reinterpret_cast<const float*>(gdn_params_f32_scratch_.va() + b_off);
     }
+    StreamSyncGuard gdn_dma_sync(rt.compute_stream(), /*armed=*/true);
     if (cudaMemcpyAsync(reinterpret_cast<void*>(gdn_params_f32_scratch_.va()), h_gdn_params.data(),
                         h_gdn_params.size(), cudaMemcpyHostToDevice,
                         rt.compute_stream()) != cudaSuccess) {
         return Result<bool>::failure("failed to upload GDN FP32 params to persistent scratch");
     }
 
-    return finish_common_setup(max_context_tokens, active_weight_bytes);
+    auto common_res = finish_common_setup(max_context_tokens, active_weight_bytes);
+    if (common_res.ok()) {
+        gdn_dma_sync.dismiss();
+        readout_dma_sync.dismiss();
+    }
+    return common_res;
 }
 
 Result<bool> PplxDecider4bWeights::finish_common_setup(uint32_t max_context_tokens,
@@ -1230,16 +1246,22 @@ Result<bool> PplxDecider4bWeights::finish_common_setup(uint32_t max_context_toke
         return Result<bool>::failure("failed to build partial NeoX RoPE table");
     }
 
-    auto lo_alloc = ScopedPersistentScratch::allocate(rt.scratch_arena(), lo_count * sizeof(float),
-                                                      kScratchAlign);
-    auto hi_alloc = ScopedPersistentScratch::allocate(rt.scratch_arena(), hi_count * sizeof(float),
-                                                      kScratchAlign);
+    const size_t lo_alloc_bytes =
+        static_cast<size_t>(round_up_u64(lo_count * sizeof(float), kScratchAlign));
+    const size_t hi_alloc_bytes =
+        static_cast<size_t>(round_up_u64(hi_count * sizeof(float), kScratchAlign));
+    auto lo_alloc =
+        ScopedPersistentScratch::allocate(rt.scratch_arena(), lo_alloc_bytes, kScratchAlign);
+    auto hi_alloc =
+        ScopedPersistentScratch::allocate(rt.scratch_arena(), hi_alloc_bytes, kScratchAlign);
     if (!lo_alloc.ok() || !hi_alloc.ok()) {
         return Result<bool>::failure("persistent scratch exhausted allocating partial RoPE tables");
     }
     rope_lo_scratch_ = std::move(*lo_alloc.value);
     rope_hi_scratch_ = std::move(*hi_alloc.value);
 
+    // Declared after h_lo/h_hi so destructor syncs stream before freeing host buffers on error.
+    StreamSyncGuard rope_dma_sync(stream, /*armed=*/true);
     auto* d_lo = reinterpret_cast<float*>(rope_lo_scratch_.va());
     auto* d_hi = reinterpret_cast<float*>(rope_hi_scratch_.va());
     if (cudaMemcpyAsync(d_lo, h_lo.data(), lo_count * sizeof(float), cudaMemcpyHostToDevice,
@@ -1447,6 +1469,7 @@ Result<bool> PplxDecider4bWeights::finish_common_setup(uint32_t max_context_toke
         return Result<bool>::failure(
             "failed to synchronize compute stream after pplx-decider:4b load");
     }
+    rope_dma_sync.dismiss();
 
     spec_ = core::ClassifyModelSpec{
         .vocab_size = static_cast<uint32_t>(config_.vocab_size),
@@ -1461,6 +1484,122 @@ Result<bool> PplxDecider4bWeights::finish_common_setup(uint32_t max_context_toke
     };
 
     return Result<bool>::success(true);
+}
+
+uint64_t PplxDecider4bWeights::persistent_scratch_bytes() const noexcept {
+    return static_cast<uint64_t>(rope_lo_scratch_.size_bytes()) +
+           static_cast<uint64_t>(rope_hi_scratch_.size_bytes()) +
+           static_cast<uint64_t>(gdn_params_f32_scratch_.size_bytes()) +
+           static_cast<uint64_t>(dev_scales_scratch_.size_bytes());
+}
+
+warp_status_t PplxDecider4bWeights::reconfigure_rope(int new_max_context_tokens,
+                                                     cudaStream_t stream) {
+    if (runtime_ == nullptr) {
+        return WARP_ERR_INTERNAL;
+    }
+    if (new_max_context_tokens <= 0 || new_max_context_tokens > config_.max_position_embeddings) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    const int old_max_context_tokens = static_cast<int>(spec_.max_context_tokens);
+    const bool rope_hi_missing = (!rope_hi_scratch_.valid() || rope_tab_.hi == nullptr);
+    if (new_max_context_tokens == old_max_context_tokens && !rope_hi_missing) {
+        return WARP_OK;
+    }
+
+    const int rotary_dim = rope_tab_.head_dim;
+    const int rotary_pairs = rope_tab_.rotary_pairs;
+    const size_t new_hi_count =
+        kernels::rope_hi_floats(rotary_pairs, static_cast<int64_t>(new_max_context_tokens));
+    const size_t old_hi_count =
+        kernels::rope_hi_floats(rotary_pairs, static_cast<int64_t>(old_max_context_tokens));
+
+    if (!rope_hi_missing && new_hi_count == old_hi_count) {
+        rope_tab_.max_positions = static_cast<int64_t>(new_max_context_tokens);
+        spec_.max_context_tokens = static_cast<uint32_t>(new_max_context_tokens);
+        return WARP_OK;
+    }
+
+    const size_t lo_count = kernels::rope_lo_floats(rotary_pairs);
+    std::vector<float> h_lo(lo_count);
+    std::vector<float> h_hi(new_hi_count);
+    if (const warp_status_t st =
+            kernels::build_rope_table(rotary_dim, rotary_pairs, config_.rope_theta,
+                                      static_cast<int64_t>(new_max_context_tokens), h_lo, h_hi);
+        st != WARP_OK) {
+        return st;
+    }
+
+    ScratchArena& scratch = runtime_->scratch_arena();
+    const uint64_t new_hi_bytes = round_up_u64(new_hi_count * sizeof(float), kScratchAlign);
+    const uint64_t old_hi_bytes = static_cast<uint64_t>(rope_hi_scratch_.size_bytes());
+    if (new_hi_bytes > scratch.persistent_free_bytes() + old_hi_bytes) {
+        return WARP_REFUSED_CAPACITY;
+    }
+
+    auto upload_hi = [&](std::span<const float> host_hi,
+                         ScopedPersistentScratch& out_scratch) -> warp_status_t {
+        const size_t alloc_bytes =
+            static_cast<size_t>(round_up_u64(host_hi.size() * sizeof(float), kScratchAlign));
+        auto hi_alloc = ScopedPersistentScratch::allocate(scratch, alloc_bytes, kScratchAlign);
+        if (!hi_alloc.ok()) {
+            return WARP_REFUSED_CAPACITY;
+        }
+        // Declared after hi_alloc so destructor syncs stream before freeing host/device memory.
+        StreamSyncGuard dma_sync(stream, /*armed=*/true);
+        auto* d_hi = reinterpret_cast<float*>(hi_alloc.value->va());
+        if (cudaMemcpyAsync(d_hi, host_hi.data(), host_hi.size() * sizeof(float),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            return WARP_ERR_CUDA;
+        }
+        dma_sync.dismiss();
+        out_scratch = std::move(*hi_alloc.value);
+        return WARP_OK;
+    };
+
+    ScopedPersistentScratch new_hi_scratch;
+    warp_status_t up_st = WARP_REFUSED_CAPACITY;
+    bool released_old = false;
+
+    if (new_hi_bytes <= scratch.persistent_free_bytes()) {
+        up_st = upload_hi(h_hi, new_hi_scratch);
+    }
+    if (up_st == WARP_REFUSED_CAPACITY) {
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            return WARP_ERR_CUDA;
+        }
+        rope_hi_scratch_.reset();
+        rope_tab_.hi = nullptr;
+        released_old = true;
+        up_st = upload_hi(h_hi, new_hi_scratch);
+    }
+
+    if (up_st != WARP_OK) {
+        new_hi_scratch.reset();
+        if (released_old) {
+            std::vector<float> old_hi(old_hi_count);
+            ScopedPersistentScratch restored_hi;
+            if (kernels::build_rope_table(rotary_dim, rotary_pairs, config_.rope_theta,
+                                          static_cast<int64_t>(old_max_context_tokens), h_lo,
+                                          old_hi) == WARP_OK &&
+                upload_hi(old_hi, restored_hi) == WARP_OK) {
+                rope_hi_scratch_ = std::move(restored_hi);
+                rope_tab_.hi = reinterpret_cast<const float*>(rope_hi_scratch_.va());
+            } else {
+                rope_hi_scratch_.reset();
+                rope_tab_.hi = nullptr;
+            }
+        }
+        return up_st;
+    }
+
+    rope_hi_scratch_ = std::move(new_hi_scratch);
+    rope_tab_.hi = reinterpret_cast<const float*>(rope_hi_scratch_.va());
+    rope_tab_.max_positions = static_cast<int64_t>(new_max_context_tokens);
+    spec_.max_context_tokens = static_cast<uint32_t>(new_max_context_tokens);
+    return WARP_OK;
 }
 
 } // namespace warp::models::pplx_decider

@@ -40,7 +40,7 @@
 ---
 
 > [!NOTE]
-> **Active Development — 12 / 27 sprints completed.**
+> **Active Development — 13 / 27 sprints completed.**
 > Warp is built incrementally across 6 milestones (`v0.0` → `v1.0`) from the [MVP v1.0 Design Specification](docs/design/warp_mvp_v1_spec.md).
 
 ## Roadmap
@@ -66,14 +66,14 @@
 | **08** | [17-Function C-ABI Boundary & `llguidance` Grammars](docs/phases/08_v0.1_c_abi_17_function_boundary_and_llguidance.md) | ✅ Completed |
 | **09** | [Rust Host Server & OpenAI `/v1/chat/completions`](docs/phases/09_v0.1_rust_host_base_and_chat_completions.md) | ✅ Completed |
 
-### `v0.2` — `sm_120a` Quantized Kernels, GDN & Multi-Model Governor `(3/4)`
+### `v0.2` — `sm_120a` Quantized Kernels, GDN & Multi-Model Governor `(4/4)`
 
 | # | Step | Status |
 | :---: | :--- | :---: |
 | **10** | [`sm_120a` `W8A8` / `NVFP4` Kernels & GPU GPTQ Quantizer](docs/phases/10_v0.2_sm120a_w8a8_nvfp4_kernels_and_gptq_convert.md) | ✅ Completed |
 | **11** | [Gated DeltaNet (`GDN`) & Bidirectional FA2](docs/phases/11_v0.2_gdn_substrate_and_gated_bidirectional_fa2.md) | ✅ Completed |
 | **12** | [`pplx-decider:4b` Runner, RAM Parking & `/v1/classify`](docs/phases/12_v0.2_pplx_decider_4b_runner_ram_parking_and_classify.md) | ✅ Completed |
-| **13** | [Multi-Model `MemoryGovernor` & Hot Reconfiguration](docs/phases/13_v0.2_multimodel_memory_governor_and_hot_reconfiguration.md) | ⬜ Pending |
+| **13** | [Multi-Model `MemoryGovernor` & Hot Reconfiguration](docs/phases/13_v0.2_multimodel_memory_governor_and_hot_reconfiguration.md) | ✅ Completed |
 
 ### `v0.3` — Hybrid MoE, Vision Encoder & MTP Speculative Decoding `(0/4)`
 

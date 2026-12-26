@@ -39,9 +39,18 @@ class PplxDecider4bRunner final : public warp::core::ClassifyModelFacade {
 
     [[nodiscard]] warp::core::ClassifyModelSpec spec() const noexcept override;
     [[nodiscard]] VirtualArena* weight_arena() noexcept override;
+    [[nodiscard]] std::vector<VirtualArena*> weight_arenas() override;
 
+    [[nodiscard]] warp_status_t on_before_park() override;
     void on_weights_parked() noexcept override;
     [[nodiscard]] warp_status_t on_weights_reactivated() noexcept override;
+
+    void clear_graph_cache() noexcept override;
+    [[nodiscard]] uint64_t graphs_reserved_bytes() const noexcept override;
+    [[nodiscard]] uint64_t persistent_scratch_bytes() const noexcept override;
+    [[nodiscard]] bool cuda_graphs_enabled() const noexcept override { return enable_cuda_graphs_; }
+    [[nodiscard]] warp_status_t reconfigure(uint32_t max_context_tokens,
+                                            bool enable_cuda_graphs) override;
 
     [[nodiscard]] warp_status_t run_classify(const warp::core::ClassifyRunInput& input,
                                              std::vector<float>& out_logits) noexcept override;
@@ -53,7 +62,6 @@ class PplxDecider4bRunner final : public warp::core::ClassifyModelFacade {
                                                  bool prune_last_layer = true) noexcept;
 
     [[nodiscard]] const PplxDecider4bWeights& weights() const noexcept { return *weights_; }
-    void clear_graph_cache() noexcept;
     [[nodiscard]] size_t captured_graph_count() const noexcept { return graph_cache_.size(); }
 
   private:

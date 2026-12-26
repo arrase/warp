@@ -51,6 +51,15 @@ class PipelineARuntime {
     [[nodiscard]] const CudaDeviceArena& cublaslt_workspace() const noexcept {
         return cublaslt_workspace_;
     }
+    [[nodiscard]] uint64_t cublaslt_allocated_workspace_bytes() const noexcept {
+        return cublaslt_workspace_.size();
+    }
+    [[nodiscard]] uint64_t cublaslt_reserved_workspace_bytes() const noexcept {
+        return tier_budget_.cublaslt_workspaces_bytes;
+    }
+    [[nodiscard]] uint64_t live_vram_arena_budget_bytes() const noexcept {
+        return live_vram_arena_budget_bytes_;
+    }
     [[nodiscard]] cudaStream_t compute_stream() const noexcept { return compute_stream_; }
     [[nodiscard]] const warp_prober_result_t& prober_result() const noexcept {
         return prober_result_;
@@ -68,6 +77,7 @@ class PipelineARuntime {
   private:
     warp_prober_result_t prober_result_{};
     TierBudget tier_budget_{};
+    uint64_t live_vram_arena_budget_bytes_ = 0ULL;
     int device_index_ = 0;
 
     // Reverse-destruction order:

@@ -74,14 +74,18 @@ CudaResidencyTransfer::~CudaResidencyTransfer() noexcept = default;
 
 Result<std::unique_ptr<CudaResidencyTransfer>>
 CudaResidencyTransfer::create(PipelineARuntime& runtime) {
-    const int device_index = runtime.device_index();
+    return create(runtime.quiescer(), runtime.device_index());
+}
+
+Result<std::unique_ptr<CudaResidencyTransfer>>
+CudaResidencyTransfer::create(StreamQuiescer& quiescer, int device_index) {
     if (const cudaError_t err = cudaSetDevice(device_index); err != cudaSuccess) {
         return Result<std::unique_ptr<CudaResidencyTransfer>>::failure(
             std::format("cudaSetDevice({}) failed: {}", device_index, cudaGetErrorString(err)));
     }
 
     std::unique_ptr<Impl, ImplDeleter> impl(new Impl());
-    impl->quiescer = &runtime.quiescer();
+    impl->quiescer = &quiescer;
     impl->device_index = device_index;
 
     if (const cudaError_t err =

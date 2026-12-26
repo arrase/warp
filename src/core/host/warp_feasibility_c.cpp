@@ -1,0 +1,155 @@
+#include "warp/warp_feasibility_c.h"
+
+#include "warp/core/memory_governor.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <new>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
+namespace {
+
+static_assert(std::is_standard_layout_v<warp_feasibility_model_spec_t>);
+static_assert(std::is_trivially_copyable_v<warp_feasibility_model_spec_t>);
+static_assert(sizeof(warp_feasibility_model_spec_t) == 136U);
+static_assert(offsetof(warp_feasibility_model_spec_t, struct_size) == 0U);
+static_assert(offsetof(warp_feasibility_model_spec_t, arch_id) == 4U);
+static_assert(offsetof(warp_feasibility_model_spec_t, pipeline_kind) == 8U);
+static_assert(offsetof(warp_feasibility_model_spec_t, kv_codec_mask) == 12U);
+static_assert(offsetof(warp_feasibility_model_spec_t, supported_speculative_mask) == 16U);
+static_assert(offsetof(warp_feasibility_model_spec_t, default_priority) == 20U);
+static_assert(offsetof(warp_feasibility_model_spec_t, native_context_tokens) == 24U);
+static_assert(offsetof(warp_feasibility_model_spec_t, default_max_batch) == 100U);
+static_assert(offsetof(warp_feasibility_model_spec_t, vram_weights_bytes) == 104U);
+static_assert(offsetof(warp_feasibility_model_spec_t, vram_weights_tied_bf16_bytes) == 112U);
+static_assert(offsetof(warp_feasibility_model_spec_t, pinned_embed_bytes) == 120U);
+static_assert(offsetof(warp_feasibility_model_spec_t, host_ram_bytes) == 128U);
+
+static_assert(std::is_standard_layout_v<warp_feasibility_budget_t>);
+static_assert(std::is_trivially_copyable_v<warp_feasibility_budget_t>);
+static_assert(sizeof(warp_feasibility_budget_t) == 160U);
+static_assert(offsetof(warp_feasibility_budget_t, struct_size) == 0U);
+static_assert(offsetof(warp_feasibility_budget_t, gpu_tier) == 4U);
+static_assert(offsetof(warp_feasibility_budget_t, sm_count) == 8U);
+static_assert(offsetof(warp_feasibility_budget_t, cpu_moe_capable) == 12U);
+static_assert(offsetof(warp_feasibility_budget_t, vram_total_bytes) == 16U);
+static_assert(offsetof(warp_feasibility_budget_t, base_runtime_overhead_bytes) == 72U);
+static_assert(offsetof(warp_feasibility_budget_t, vram_budget_for_arenas_bytes) == 80U);
+static_assert(offsetof(warp_feasibility_budget_t, persistent_scratch_capacity_bytes) == 144U);
+static_assert(offsetof(warp_feasibility_budget_t, persistent_scratch_used_bytes) == 152U);
+
+static_assert(std::is_standard_layout_v<warp_feasibility_t>);
+static_assert(std::is_trivially_copyable_v<warp_feasibility_t>);
+static_assert(sizeof(warp_feasibility_t) == 144U);
+static_assert(offsetof(warp_feasibility_t, feasible) == 0U);
+static_assert(offsetof(warp_feasibility_t, infeasible_reason) == 4U);
+static_assert(offsetof(warp_feasibility_t, max_achievable_context_tokens) == 8U);
+static_assert(offsetof(warp_feasibility_t, models_to_park_count) == 32U);
+static_assert(offsetof(warp_feasibility_t, vram_weights_bytes) == 40U);
+static_assert(offsetof(warp_feasibility_t, vram_deficit_bytes) == 96U);
+static_assert(offsetof(warp_feasibility_t, ram_deficit_bytes) == 136U);
+
+template <typename Fn> [[nodiscard]] warp_status_t feasibility_ffi_guard(Fn&& fn) noexcept {
+    try {
+        return std::forward<Fn>(fn)();
+    } catch (const std::bad_alloc&) {
+        return WARP_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return WARP_ERR_INTERNAL;
+    }
+}
+
+[[nodiscard]] warp_status_t classify_inspect_error(std::string_view err) noexcept {
+    if (err.starts_with("model path does not exist")) {
+        return WARP_ERR_NOT_FOUND;
+    }
+    if (err.starts_with("failed to ") || err.starts_with(".warp path is not a regular file") ||
+        err.starts_with("model path is neither")) {
+        return WARP_ERR_IO;
+    }
+    return WARP_ERR_FORMAT;
+}
+
+[[nodiscard]] warp_status_t evaluate_feasibility_impl(const warp_feasibility_model_spec_t* spec,
+                                                      const warp_feasibility_budget_t* budget,
+                                                      const warp_model_config_t* req_cfg,
+                                                      warp_feasibility_t* out_result) {
+    if (spec == nullptr || budget == nullptr || out_result == nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (spec->struct_size != sizeof(warp_feasibility_model_spec_t) ||
+        budget->struct_size != sizeof(warp_feasibility_budget_t)) {
+        return WARP_ERR_STRUCT_SIZE;
+    }
+    if (req_cfg != nullptr) {
+        if (req_cfg->struct_size != sizeof(warp_model_config_t)) {
+            return WARP_ERR_STRUCT_SIZE;
+        }
+        if (req_cfg->kv_codec > static_cast<uint32_t>(WARP_KV_CODEC_NVFP4_FWHT256) ||
+            req_cfg->speculative > static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED) ||
+            req_cfg->priority > static_cast<uint32_t>(WARP_MODEL_PRIORITY_P2) ||
+            req_cfg->target_residency > static_cast<uint32_t>(WARP_TARGET_RESIDENCY_UNLOADED)) {
+            return WARP_ERR_INVALID_ARG;
+        }
+    }
+
+    const warp::core::ModelFootprintSpec cpp_spec = warp::core::ModelFootprintSpec::from_c(*spec);
+    const warp::core::BudgetSnapshot cpp_budget = warp::core::BudgetSnapshot::from_c(*budget);
+    *out_result =
+        warp::core::MemoryGovernorCore::evaluate_feasibility(cpp_spec, cpp_budget, req_cfg);
+    return WARP_OK;
+}
+
+} // namespace
+
+extern "C" {
+
+warp_status_t warp_feasibility_inspect_path(const char* model_path,
+                                            warp_feasibility_model_spec_t* out_spec) noexcept {
+    return feasibility_ffi_guard([model_path, out_spec] {
+        if (model_path == nullptr || model_path[0] == '\0' || out_spec == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (out_spec->struct_size != sizeof(warp_feasibility_model_spec_t)) {
+            return WARP_ERR_STRUCT_SIZE;
+        }
+
+        const auto res =
+            warp::core::ModelFootprintSpec::from_path(std::filesystem::path(model_path));
+        if (!res.ok()) {
+            return classify_inspect_error(res.error);
+        }
+        *out_spec = res.value->to_c();
+        return WARP_OK;
+    });
+}
+
+warp_status_t warp_feasibility_budget_from_prober(const warp_prober_result_t* prober,
+                                                  warp_feasibility_budget_t* out_budget) noexcept {
+    return feasibility_ffi_guard([prober, out_budget] {
+        if (prober == nullptr || out_budget == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (prober->struct_size != sizeof(warp_prober_result_t) ||
+            out_budget->struct_size != sizeof(warp_feasibility_budget_t)) {
+            return WARP_ERR_STRUCT_SIZE;
+        }
+
+        *out_budget = warp::core::BudgetSnapshot::from_prober(*prober).to_c();
+        return WARP_OK;
+    });
+}
+
+warp_status_t warp_feasibility_evaluate(const warp_feasibility_model_spec_t* spec,
+                                        const warp_feasibility_budget_t* budget,
+                                        const warp_model_config_t* req_cfg,
+                                        warp_feasibility_t* out_result) noexcept {
+    return feasibility_ffi_guard([spec, budget, req_cfg, out_result] {
+        return evaluate_feasibility_impl(spec, budget, req_cfg, out_result);
+    });
+}
+
+} // extern "C"

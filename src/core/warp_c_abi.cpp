@@ -37,7 +37,29 @@ constexpr uint32_t kValidReqFlags =
 static_assert(sizeof(warp_event_t) == WARP_EVENT_SIZE_BYTES);
 static_assert(alignof(warp_event_t) == WARP_EVENT_SIZE_BYTES);
 static_assert(sizeof(warp_classify_payload_header_t) == 48U);
+static_assert(sizeof(warp_feasibility_t) == 144U);
+static_assert(alignof(warp_feasibility_t) == 8U);
+static_assert(sizeof(warp_model_config_t) == 56U);
+static_assert(alignof(warp_model_config_t) == 8U);
+static_assert(sizeof(warp_model_load_result_t) == 208U);
+static_assert(alignof(warp_model_load_result_t) == 8U);
+static_assert(sizeof(warp_model_info_t) == 304U);
+static_assert(alignof(warp_model_info_t) == 8U);
+static_assert(sizeof(warp_engine_metrics_t) == 296U);
+static_assert(alignof(warp_engine_metrics_t) == 8U);
+static_assert(offsetof(warp_model_config_t, target_residency) == 40U);
+static_assert(offsetof(warp_model_config_t, kv_codec) == 44U);
+static_assert(offsetof(warp_model_config_t, speculative) == 48U);
+static_assert(offsetof(warp_model_config_t, priority) == 52U);
+static_assert(offsetof(warp_model_load_result_t, vram_weights_bytes) == 40U);
+static_assert(offsetof(warp_model_load_result_t, feasibility) == 64U);
+static_assert(offsetof(warp_model_info_t, is_mlocked) == 196U);
+static_assert(offsetof(warp_model_info_t, vram_weights_bytes) == 200U);
+static_assert(offsetof(warp_model_info_t, host_parked_bytes) == 296U);
+static_assert(offsetof(warp_engine_metrics_t, vram_scratch_bytes) == 208U);
+static_assert(offsetof(warp_engine_metrics_t, refused_capacity_total) == 288U);
 static_assert(std::is_standard_layout_v<warp_engine_options_t>);
+static_assert(std::is_standard_layout_v<warp_feasibility_t>);
 static_assert(std::is_standard_layout_v<warp_model_config_t>);
 static_assert(std::is_standard_layout_v<warp_model_load_result_t>);
 static_assert(std::is_standard_layout_v<warp_model_info_t>);
@@ -100,18 +122,19 @@ validate_model_config(const warp_model_config_t* cfg,
     if (out_result != nullptr && out_result->struct_size != sizeof(warp_model_load_result_t)) {
         return WARP_ERR_STRUCT_SIZE;
     }
-    if (cfg->reserved != 0U) {
-        return WARP_ERR_INVALID_ARG;
-    }
     if ((cfg->flags & ~kValidModelFlags) != 0U) {
         return WARP_ERR_INVALID_ARG;
     }
-    if ((cfg->flags & WARP_MODEL_FLAG_DRY_RUN) != 0U) {
-        return WARP_ERR_UNSUPPORTED;
+    if (cfg->target_residency > static_cast<uint32_t>(WARP_TARGET_RESIDENCY_UNLOADED)) {
+        return WARP_ERR_INVALID_ARG;
     }
-    if (cfg->target_residency != static_cast<uint32_t>(WARP_RESIDENCY_UNLOADED) &&
-        cfg->target_residency != static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE) &&
-        cfg->target_residency != static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED)) {
+    if (cfg->kv_codec > static_cast<uint32_t>(WARP_KV_CODEC_NVFP4_FWHT256)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (cfg->speculative > static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (cfg->priority > static_cast<uint32_t>(WARP_MODEL_PRIORITY_P2)) {
         return WARP_ERR_INVALID_ARG;
     }
     if (cfg->model_id == nullptr || cfg->model_id[0] == '\0' ||
@@ -119,7 +142,9 @@ validate_model_config(const warp_model_config_t* cfg,
             WARP_MODEL_ID_MAX_LEN) {
         return WARP_ERR_INVALID_ARG;
     }
-    if (cfg->model_path == nullptr || cfg->model_path[0] == '\0') {
+    // model_path may be nullptr when reconfiguring an already-loaded model_id (validated inside
+    // WarpEngine); a non-null empty string is always invalid.
+    if (cfg->model_path != nullptr && cfg->model_path[0] == '\0') {
         return WARP_ERR_INVALID_ARG;
     }
     if (cfg->max_batch > kMaxI32 || cfg->max_context_tokens > kMaxI32 ||

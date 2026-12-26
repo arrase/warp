@@ -49,6 +49,12 @@ inline constexpr int kL2CachedPrefixLen = 3968; // 62 * 64 aligned prefix super-
 inline constexpr int kL2CachedSuffixLen = 128;
 inline constexpr int kL2LlgTargetTokens = 128;
 inline constexpr int kL2LlgMinTokens = 64;
+inline constexpr uint32_t kL2HotReconfigBaseBatch = 4U;
+inline constexpr uint32_t kL2HotReconfigAltBatch = 2U;
+inline constexpr uint32_t kL2HotReconfigBaseCtx = 8192U;
+inline constexpr uint32_t kL2HotReconfigExpandCtx = 16384U;
+inline constexpr int kL2HotReconfigVerifyPromptLen = 64;
+inline constexpr uint32_t kL2HotReconfigVerifyGenTokens = 8U;
 inline constexpr double kL2GraphHitsSlaPct = 99.0;
 inline constexpr float kL2EosSuppressBias = -1000.0F;
 inline constexpr int32_t kSafeTokenPoolStart = 1000;
@@ -1190,6 +1196,137 @@ void run_llg_decode_case(L2BenchRuntime& rt, const LlgWorkload& workload,
                                      pinned_mib));
 }
 
+void run_hot_reconfig_case(L2BenchRuntime& rt, bool tied_bf16_lm_head,
+                           std::vector<BenchCase>& out_cases) {
+    const uint32_t base_flags =
+        tied_bf16_lm_head ? WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD : WARP_MODEL_FLAG_NONE;
+    const std::vector<int32_t> verify_prompt = make_prompt_tokens(
+        rt.token_pool, rt.meta_info.bos_token_id, kL2HotReconfigVerifyPromptLen, 0x4E0C0F16ULL);
+
+    auto apply_reconfig = [&](uint32_t batch, uint32_t max_ctx) -> double {
+        warp_model_config_t cfg{};
+        cfg.struct_size = sizeof(warp_model_config_t);
+        cfg.flags = base_flags;
+        cfg.model_id = rt.model_info.model_id;
+        cfg.model_path = nullptr;
+        cfg.max_batch = batch;
+        cfg.max_context_tokens = max_ctx;
+        cfg.max_chunk_tokens = static_cast<uint32_t>(kL2ChunkSize);
+        cfg.eval_lm_head_micro_batch = static_cast<uint32_t>(kL2EvalMicroBatch);
+        cfg.target_residency = static_cast<uint32_t>(WARP_TARGET_RESIDENCY_VRAM_ACTIVE);
+
+        warp_model_load_result_t load_res{};
+        load_res.struct_size = sizeof(warp_model_load_result_t);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        check_status(warp_model_load(rt.engine, &cfg, &load_res), "warp_model_load(hot_reconfig)");
+        const auto t1 = std::chrono::steady_clock::now();
+
+        if (load_res.feasible == 0U || load_res.max_batch != batch ||
+            load_res.max_context_tokens != max_ctx) {
+            throw BenchError(
+                std::format("hot_reconfig result mismatch (expected B={}, ctx={}, got B={}, "
+                            "ctx={}, feasible={})",
+                            batch, max_ctx, load_res.max_batch, load_res.max_context_tokens,
+                            load_res.feasible));
+        }
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+
+    auto run_greedy_verify = [&]() -> std::vector<int32_t> {
+        warp_request_t req = make_base_gen_request(rt, rt.next_request_id++, verify_prompt,
+                                                   kL2HotReconfigVerifyGenTokens);
+        if (!rt.eos_suppress_bias.empty()) {
+            req.logit_biases = rt.eos_suppress_bias.data();
+            req.logit_bias_count = static_cast<uint32_t>(rt.eos_suppress_bias.size());
+        }
+        std::vector<int32_t> tokens;
+        tokens.reserve(kL2HotReconfigVerifyGenTokens);
+        bool finished = false;
+        check_status(warp_submit(rt.engine, &req), "warp_submit(hot_reconfig verify)");
+        drain_events_until(
+            rt.engine, rt.event_fd, [&]() { return finished; },
+            [&](const warp_event_t& ev) {
+                check_status(static_cast<warp_status_t>(ev.status), "hot_reconfig verify event");
+                if (ev.token_id >= 0) {
+                    tokens.push_back(ev.token_id);
+                }
+                if ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    finished = true;
+                }
+            });
+        if (tokens.size() != kL2HotReconfigVerifyGenTokens) {
+            throw BenchError(std::format("hot_reconfig verify expected {} tokens, got {}",
+                                         kL2HotReconfigVerifyGenTokens, tokens.size()));
+        }
+        return tokens;
+    };
+
+    // Align to B=4, ctx=8192, capture reference greedy decode, and record empty-KV reservoir floor.
+    check_status(warp_cache_clear(rt.engine, rt.model_info.model_id), "warp_cache_clear");
+    (void)apply_reconfig(kL2HotReconfigBaseBatch, kL2HotReconfigBaseCtx);
+    const std::vector<int32_t> golden_tokens = run_greedy_verify();
+    check_status(warp_cache_clear(rt.engine, rt.model_info.model_id), "warp_cache_clear");
+    const uint64_t baseline_reservoir_used = query_metrics(rt.engine).vram_reservoir_used_bytes;
+
+    struct Transition {
+        uint32_t batch;
+        uint32_t max_ctx;
+    };
+    constexpr auto kTransitions = std::to_array<Transition>({
+        {.batch = kL2HotReconfigBaseBatch, .max_ctx = kL2HotReconfigExpandCtx},
+        {.batch = kL2HotReconfigBaseBatch, .max_ctx = kL2HotReconfigBaseCtx},
+        {.batch = kL2HotReconfigAltBatch, .max_ctx = kL2HotReconfigBaseCtx},
+        {.batch = kL2HotReconfigBaseBatch, .max_ctx = kL2HotReconfigBaseCtx},
+    });
+
+    auto run_cycle = [&](std::vector<double>* samples_out, BenchSampleWindow* window) {
+        // Warm prefix cache and active decode graph before transitioning.
+        if (run_greedy_verify() != golden_tokens) {
+            throw BenchError("hot_reconfig pre-cycle greedy decode diverged from golden");
+        }
+        for (const Transition& tr : kTransitions) {
+            const double pause_ms = apply_reconfig(tr.batch, tr.max_ctx);
+            if (samples_out != nullptr) {
+                samples_out->push_back(pause_ms);
+            }
+            if (run_greedy_verify() != golden_tokens) {
+                throw BenchError(std::format(
+                    "hot_reconfig post-transition (B={}, ctx={}) greedy decode diverged", tr.batch,
+                    tr.max_ctx));
+            }
+        }
+        if (window != nullptr) {
+            window->sample_peak();
+        }
+        check_status(warp_cache_clear(rt.engine, rt.model_info.model_id), "warp_cache_clear");
+        const uint64_t used_after = query_metrics(rt.engine).vram_reservoir_used_bytes;
+        if (used_after != baseline_reservoir_used) {
+            throw BenchError(
+                std::format("hot_reconfig leaked reservoir pages: before={} B, after={} B",
+                            baseline_reservoir_used, used_after));
+        }
+    };
+
+    for (int i = 0; i < rt.warmup; ++i) {
+        run_cycle(nullptr, nullptr);
+    }
+    cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before L2 hot_reconfig");
+
+    std::vector<double> pause_samples;
+    pause_samples.reserve(static_cast<size_t>(rt.iters) * kTransitions.size());
+    BenchSampleWindow window(rt.ctx);
+    for (int i = 0; i < rt.iters; ++i) {
+        run_cycle(&pause_samples, &window);
+    }
+    const CaseTelemetry telemetry = window.finish();
+    const double pinned_mib = current_pinned_peak_mib(rt.engine);
+
+    out_cases.push_back(make_l2_case("l2_hot_reconfig_pause_ms", "hot_reconfig_pause", "ms",
+                                     "lower_is_better", compute_stats(pause_samples), telemetry,
+                                     pinned_mib));
+}
+
 struct StagingLeaseGuard {
     warp_engine_t* engine = nullptr;
     uint64_t handle = 0ULL;
@@ -2054,6 +2191,9 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     check_status(warp_engine_event_fd(engine.get(), WARP_PIPELINE_A, &event_fd),
                  "warp_engine_event_fd");
 
+    const bool hot_reconfig_only =
+        (selected_cases.size() == 1U && selected_cases[0] == "hot_reconfig");
+
     warp_model_config_t model_cfg{};
     model_cfg.struct_size = sizeof(warp_model_config_t);
     model_cfg.flags =
@@ -2061,10 +2201,11 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     model_cfg.model_id = options.model_id.c_str();
     model_cfg.model_path = options.file_path.c_str();
     model_cfg.max_batch = static_cast<uint32_t>(kL2MaxBatch);
-    model_cfg.max_context_tokens = static_cast<uint32_t>(kL2MaxContextTokens);
+    model_cfg.max_context_tokens =
+        hot_reconfig_only ? kL2HotReconfigBaseCtx : static_cast<uint32_t>(kL2MaxContextTokens);
     model_cfg.max_chunk_tokens = static_cast<uint32_t>(kL2ChunkSize);
     model_cfg.eval_lm_head_micro_batch = static_cast<uint32_t>(kL2EvalMicroBatch);
-    model_cfg.target_residency = static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE);
+    model_cfg.target_residency = static_cast<uint32_t>(WARP_TARGET_RESIDENCY_VRAM_ACTIVE);
     check_status(warp_model_load(engine.get(), &model_cfg, nullptr), "warp_model_load");
 
     warp_model_info_t model_info{};
@@ -2127,6 +2268,9 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
         if (is_enabled(llg_case.key)) {
             run_llg_decode_case(rt, llg_case, result.cases);
         }
+    }
+    if (is_enabled("hot_reconfig")) {
+        run_hot_reconfig_case(rt, options.tied_bf16_lm_head, result.cases);
     }
 
     finalize_result_telemetry(result);

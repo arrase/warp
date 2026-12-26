@@ -128,21 +128,29 @@ PipelineARuntime::create(const warp_prober_result_t& prober, int device_index) {
             std::format("CublasLtPipelineState::init failed (status={})", static_cast<int>(st)));
     }
 
-    // Calibrate live reservoir cap once after allocating Zero-Page, VA_Scratch slab, and cuBLASLt
-    // workspace/context so subsequent multi-model loads share a single ground-truth VRAM budget.
+    // Measure live VRAM headroom once after allocating Zero-Page, VA_Scratch slab, and Pipeline A's
+    // first cuBLASLt workspace. Reserve only still-unallocated runtime slices (desktop_reserve,
+    // cuda_graphs_pool, and any unallocated 2nd cuBLASLt workspace on >= 64 SMs) without baking
+    // dynamic pinned_mmu into the base arena budget; MemoryGovernor dynamically reconciles live
+    // pinned_mmu and updates reservoir_->set_max_pages(...) on every transition.
     size_t free_now = 0U;
     size_t total_now = 0U;
     if (cudaMemGetInfo(&free_now, &total_now) != cudaSuccess) {
         return Result<std::unique_ptr<PipelineARuntime>>::failure(
             "cudaMemGetInfo failed after PipelineARuntime initialization");
     }
-    const uint64_t pinned_mmu = PinnedHostMemory::global().active_mmu_vram_overhead_bytes();
-    const uint64_t reserved =
-        prober.desktop_reserve_bytes + pinned_mmu + out->tier_budget_.cuda_graphs_pool_bytes;
-    const uint64_t avail_vram = sat_sub_u64(static_cast<uint64_t>(free_now), reserved);
-    const uint64_t live_cap = 1ULL + static_cast<uint64_t>(out->reservoir_->created_pages()) +
-                              (avail_vram / kVmmPageBytes);
-    out->reservoir_->set_max_pages(std::min(out->reservoir_->max_pages(), live_cap));
+    const uint64_t unallocated_cublaslt =
+        sat_sub_u64(out->tier_budget_.cublaslt_workspaces_bytes, out->cublaslt_workspace_.size());
+    const uint64_t live_reserved = prober.desktop_reserve_bytes +
+                                   out->tier_budget_.cuda_graphs_pool_bytes + unallocated_cublaslt;
+    const uint64_t live_avail_for_arenas =
+        sat_sub_u64(static_cast<uint64_t>(free_now), live_reserved);
+    out->live_vram_arena_budget_bytes_ =
+        std::min(out->tier_budget_.vram_budget_for_arenas_bytes, live_avail_for_arenas);
+    const uint64_t startup_cap =
+        1ULL + static_cast<uint64_t>(out->reservoir_->created_pages()) +
+        (align_down_u64(out->live_vram_arena_budget_bytes_, kVmmPageBytes) / kVmmPageBytes);
+    out->reservoir_->set_max_pages(startup_cap);
 
     return Result<std::unique_ptr<PipelineARuntime>>::success(std::move(out));
 }

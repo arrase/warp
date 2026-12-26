@@ -141,46 +141,6 @@ void KvArena::TwoLevelBitset::clear_all() noexcept {
 
 // ---- KvArena ----
 
-KvArena::~KvArena() noexcept {
-    reset();
-}
-
-KvArena::KvArena(KvArena&& other) noexcept
-    : reservoir_(std::exchange(other.reservoir_, nullptr)), arena_(std::move(other.arena_)),
-      sub_block_bytes_(std::exchange(other.sub_block_bytes_, 0U)),
-      blocks_per_page_(std::exchange(other.blocks_per_page_, 0U)),
-      blocks_per_page_shift_(std::exchange(other.blocks_per_page_shift_, 0U)),
-      total_blocks_(std::exchange(other.total_blocks_, 0U)),
-      valid_slot_mask_(std::exchange(other.valid_slot_mask_, std::array<uint64_t, 2>{0ULL, 0ULL})),
-      max_pages_(std::exchange(other.max_pages_, 0U)),
-      live_blocks_(std::exchange(other.live_blocks_, 0U)), pages_(std::move(other.pages_)),
-      ref_counts_(std::move(other.ref_counts_)),
-      mapped_with_free_(std::move(other.mapped_with_free_)),
-      unmapped_pages_(std::move(other.unmapped_pages_)),
-      empty_mapped_pages_(std::move(other.empty_mapped_pages_)) {}
-
-KvArena& KvArena::operator=(KvArena&& other) noexcept {
-    if (this != &other) {
-        reset();
-        reservoir_ = std::exchange(other.reservoir_, nullptr);
-        arena_ = std::move(other.arena_);
-        sub_block_bytes_ = std::exchange(other.sub_block_bytes_, 0U);
-        blocks_per_page_ = std::exchange(other.blocks_per_page_, 0U);
-        blocks_per_page_shift_ = std::exchange(other.blocks_per_page_shift_, 0U);
-        total_blocks_ = std::exchange(other.total_blocks_, 0U);
-        valid_slot_mask_ =
-            std::exchange(other.valid_slot_mask_, std::array<uint64_t, 2>{0ULL, 0ULL});
-        max_pages_ = std::exchange(other.max_pages_, 0U);
-        live_blocks_ = std::exchange(other.live_blocks_, 0U);
-        pages_ = std::move(other.pages_);
-        ref_counts_ = std::move(other.ref_counts_);
-        mapped_with_free_ = std::move(other.mapped_with_free_);
-        unmapped_pages_ = std::move(other.unmapped_pages_);
-        empty_mapped_pages_ = std::move(other.empty_mapped_pages_);
-    }
-    return *this;
-}
-
 VmmOutcome<KvArena> KvArena::create(PhysicalPageReservoir& reservoir, StreamQuiescer& quiescer,
                                     const KvArenaConfig& config) {
     const auto geom = resolve_kv_sub_block_geometry(config.sub_block_bytes);
@@ -208,46 +168,47 @@ VmmOutcome<KvArena> KvArena::create(PhysicalPageReservoir& reservoir, StreamQuie
 
     const auto num_pages = static_cast<size_t>(num_pages_u64);
     KvArena kv;
-    kv.reservoir_ = &reservoir;
     kv.arena_ = std::move(*arena_out.value);
-    kv.sub_block_bytes_ = config.sub_block_bytes;
-    kv.blocks_per_page_ = geom->blocks_per_page;
-    kv.blocks_per_page_shift_ = geom->shift;
-    kv.total_blocks_ = static_cast<uint32_t>(total_blocks_u64);
-    kv.valid_slot_mask_ = geom->valid_slot_mask;
-    kv.max_pages_ = config.max_pages.value_or(num_pages);
-    kv.pages_.assign(num_pages, PageMeta{});
-    kv.ref_counts_.assign(static_cast<size_t>(total_blocks_u64), 0U);
-    kv.mapped_with_free_.init(num_pages, false);
-    kv.unmapped_pages_.init(num_pages, true);
-    kv.empty_mapped_pages_.init(num_pages, false);
+    kv.state_.reservoir = &reservoir;
+    kv.state_.sub_block_bytes = config.sub_block_bytes;
+    kv.state_.blocks_per_page = geom->blocks_per_page;
+    kv.state_.blocks_per_page_shift = geom->shift;
+    kv.state_.total_blocks = static_cast<uint32_t>(total_blocks_u64);
+    kv.state_.valid_slot_mask = geom->valid_slot_mask;
+    kv.state_.max_pages = config.max_pages.value_or(num_pages);
+    kv.state_.pages.assign(num_pages, PageMeta{});
+    kv.state_.ref_counts.assign(static_cast<size_t>(total_blocks_u64), 0U);
+    kv.state_.mapped_with_free.init(num_pages, false);
+    kv.state_.unmapped_pages.init(num_pages, true);
+    kv.state_.empty_mapped_pages.init(num_pages, false);
     return VmmOutcome<KvArena>::success(std::move(kv));
 }
 
 uint32_t KvArena::allocate_from_page_unchecked(size_t page_idx) noexcept {
-    PageMeta& meta = pages_[page_idx];
+    PageMeta& meta = state_.pages[page_idx];
     uint32_t slot_in_page = 0U;
-    if (const uint64_t free_lo = valid_slot_mask_[0] & ~meta.occupied_mask[0]; free_lo != 0ULL) {
+    if (const uint64_t free_lo = state_.valid_slot_mask[0] & ~meta.occupied_mask[0];
+        free_lo != 0ULL) {
         const auto bit = static_cast<uint32_t>(std::countr_zero(free_lo));
         meta.occupied_mask[0] |= (1ULL << bit);
         slot_in_page = bit;
     } else {
-        const uint64_t free_hi = valid_slot_mask_[1] & ~meta.occupied_mask[1];
+        const uint64_t free_hi = state_.valid_slot_mask[1] & ~meta.occupied_mask[1];
         const auto bit = static_cast<uint32_t>(std::countr_zero(free_hi));
         meta.occupied_mask[1] |= (1ULL << bit);
         slot_in_page = 64U + bit;
     }
     ++meta.live_blocks;
-    ++live_blocks_;
+    ++state_.live_blocks;
     if (meta.live_blocks == 1U) {
-        empty_mapped_pages_.clear(page_idx);
+        state_.empty_mapped_pages.clear(page_idx);
     }
-    if (meta.live_blocks == blocks_per_page_) {
-        mapped_with_free_.clear(page_idx);
+    if (meta.live_blocks == state_.blocks_per_page) {
+        state_.mapped_with_free.clear(page_idx);
     }
     const uint32_t block_id =
-        static_cast<uint32_t>(page_idx << blocks_per_page_shift_) + slot_in_page;
-    ref_counts_[block_id] = 1U;
+        static_cast<uint32_t>(page_idx << state_.blocks_per_page_shift) + slot_in_page;
+    state_.ref_counts[block_id] = 1U;
     return block_id;
 }
 
@@ -260,16 +221,16 @@ VmmOutcome<uint32_t> KvArena::acquire_block() {
     }
 
     // Fast path O(1): pack into lowest-index already-mapped page with a free slot (zero VMM calls).
-    if (const auto page_idx = mapped_with_free_.find_first_set(); page_idx.has_value()) {
+    if (const auto page_idx = state_.mapped_with_free.find_first_set(); page_idx.has_value()) {
         return VmmOutcome<uint32_t>::success(allocate_from_page_unchecked(*page_idx));
     }
 
     // Slow grow path: map lowest-index unmapped page under cap.
-    if (arena_.mapped_pages() >= max_pages_) {
+    if (arena_.mapped_pages() >= state_.max_pages) {
         return VmmOutcome<uint32_t>::failure(WARP_REFUSED_CAPACITY,
                                              "KvArena max_pages cap reached");
     }
-    const auto next_page = unmapped_pages_.find_first_set();
+    const auto next_page = state_.unmapped_pages.find_first_set();
     if (!next_page.has_value()) {
         return VmmOutcome<uint32_t>::failure(WARP_REFUSED_CAPACITY,
                                              "KvArena virtual capacity exhausted");
@@ -279,9 +240,9 @@ VmmOutcome<uint32_t> KvArena::acquire_block() {
         return VmmOutcome<uint32_t>::failure(st, "KvArena failed to map physical page");
     }
 
-    pages_[*next_page].mapped = true;
-    unmapped_pages_.clear(*next_page);
-    mapped_with_free_.set(*next_page);
+    state_.pages[*next_page].mapped = true;
+    state_.unmapped_pages.clear(*next_page);
+    state_.mapped_with_free.set(*next_page);
     return VmmOutcome<uint32_t>::success(allocate_from_page_unchecked(*next_page));
 }
 
@@ -289,14 +250,14 @@ warp_status_t KvArena::retain_block(uint32_t block_id) noexcept {
     if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return ready;
     }
-    if (block_id >= total_blocks_ || ref_counts_[block_id] == 0U ||
-        !pages_[block_id >> blocks_per_page_shift_].mapped) {
+    if (block_id >= state_.total_blocks || state_.ref_counts[block_id] == 0U ||
+        !state_.pages[block_id >> state_.blocks_per_page_shift].mapped) {
         return WARP_ERR_INVALID_ARG;
     }
-    if (ref_counts_[block_id] == std::numeric_limits<uint32_t>::max()) {
+    if (state_.ref_counts[block_id] == std::numeric_limits<uint32_t>::max()) {
         return WARP_REFUSED_CAPACITY;
     }
-    ++ref_counts_[block_id];
+    ++state_.ref_counts[block_id];
     return WARP_OK;
 }
 
@@ -304,31 +265,31 @@ warp_status_t KvArena::release_block(uint32_t block_id) noexcept {
     if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return ready;
     }
-    if (block_id >= total_blocks_ || ref_counts_[block_id] == 0U) {
+    if (block_id >= state_.total_blocks || state_.ref_counts[block_id] == 0U) {
         return WARP_ERR_INVALID_ARG;
     }
-    --ref_counts_[block_id];
-    if (ref_counts_[block_id] > 0U) {
+    --state_.ref_counts[block_id];
+    if (state_.ref_counts[block_id] > 0U) {
         return WARP_OK;
     }
 
-    const auto page_idx = static_cast<size_t>(block_id >> blocks_per_page_shift_);
-    const uint32_t slot_in_page = block_id & (blocks_per_page_ - 1U);
-    PageMeta& meta = pages_[page_idx];
+    const auto page_idx = static_cast<size_t>(block_id >> state_.blocks_per_page_shift);
+    const uint32_t slot_in_page = block_id & (state_.blocks_per_page - 1U);
+    PageMeta& meta = state_.pages[page_idx];
     const auto word = static_cast<size_t>(slot_in_page >> 6U);
     const unsigned bit = slot_in_page & 63U;
     meta.occupied_mask[word] &= ~(1ULL << bit);
     --meta.live_blocks;
-    --live_blocks_;
+    --state_.live_blocks;
     if (meta.mapped) {
-        if (static_cast<uint32_t>(meta.live_blocks) + 1U == blocks_per_page_) {
-            mapped_with_free_.set(page_idx);
+        if (static_cast<uint32_t>(meta.live_blocks) + 1U == state_.blocks_per_page) {
+            state_.mapped_with_free.set(page_idx);
         }
         if (meta.live_blocks == 0U) {
-            empty_mapped_pages_.set(page_idx);
+            state_.empty_mapped_pages.set(page_idx);
         }
     } else if (meta.live_blocks == 0U) {
-        unmapped_pages_.set(page_idx);
+        state_.unmapped_pages.set(page_idx);
     }
     return WARP_OK;
 }
@@ -344,7 +305,7 @@ VmmOutcome<size_t> KvArena::reclaim_empty_pages(size_t max_pages_to_reclaim) {
         return VmmOutcome<size_t>::success(0U);
     }
 
-    auto next = empty_mapped_pages_.find_last_set_below(pages_.size());
+    auto next = state_.empty_mapped_pages.find_last_set_below(state_.pages.size());
     if (!next.has_value()) {
         return VmmOutcome<size_t>::success(0U);
     }
@@ -352,7 +313,7 @@ VmmOutcome<size_t> KvArena::reclaim_empty_pages(size_t max_pages_to_reclaim) {
     std::vector<size_t> to_reclaim;
     to_reclaim.push_back(*next);
     while (to_reclaim.size() < max_pages_to_reclaim) {
-        next = empty_mapped_pages_.find_last_set_below(*next);
+        next = state_.empty_mapped_pages.find_last_set_below(*next);
         if (!next.has_value()) {
             break;
         }
@@ -362,10 +323,10 @@ VmmOutcome<size_t> KvArena::reclaim_empty_pages(size_t max_pages_to_reclaim) {
     const warp_status_t st = arena_.unmap_pages(to_reclaim);
     for (const size_t page_idx : to_reclaim) {
         if (!arena_.is_page_mapped(page_idx)) {
-            pages_[page_idx].mapped = false;
-            mapped_with_free_.clear(page_idx);
-            empty_mapped_pages_.clear(page_idx);
-            unmapped_pages_.set(page_idx);
+            state_.pages[page_idx].mapped = false;
+            state_.mapped_with_free.clear(page_idx);
+            state_.empty_mapped_pages.clear(page_idx);
+            state_.unmapped_pages.set(page_idx);
         }
     }
     if (st != WARP_OK) {
@@ -395,8 +356,8 @@ warp_status_t KvArena::upload_block_table_async(VmmDevicePtr fixed_dst_va,
         if (id == guard_block_id()) {
             continue;
         }
-        if (id >= total_blocks_ || ref_counts_[id] == 0U ||
-            !pages_[id >> blocks_per_page_shift_].mapped) {
+        if (id >= state_.total_blocks || state_.ref_counts[id] == 0U ||
+            !state_.pages[id >> state_.blocks_per_page_shift].mapped) {
             return WARP_ERR_INVALID_ARG;
         }
     }
@@ -404,7 +365,7 @@ warp_status_t KvArena::upload_block_table_async(VmmDevicePtr fixed_dst_va,
         return WARP_OK;
     }
 
-    const VmmDriverOps& ops = reservoir_->ops();
+    const VmmDriverOps& ops = state_.reservoir->ops();
     return ops.mem_memcpy_h2d_async(ops.ctx, fixed_dst_va, std::as_bytes(block_ids).data(),
                                     static_cast<size_t>(copy_bytes), stream);
 }
@@ -413,53 +374,58 @@ warp_status_t KvArena::replace_mapped_page(size_t page_idx) {
     if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return ready;
     }
-    if (page_idx >= pages_.size() || !pages_[page_idx].mapped) {
+    if (page_idx >= state_.pages.size() || !state_.pages[page_idx].mapped) {
         return WARP_ERR_INVALID_ARG;
     }
     const warp_status_t st = arena_.replace_page(page_idx);
     if (st != WARP_OK && !arena_.is_page_mapped(page_idx)) {
-        pages_[page_idx].mapped = false;
-        mapped_with_free_.clear(page_idx);
-        empty_mapped_pages_.clear(page_idx);
-        if (pages_[page_idx].live_blocks == 0U) {
-            unmapped_pages_.set(page_idx);
+        state_.pages[page_idx].mapped = false;
+        state_.mapped_with_free.clear(page_idx);
+        state_.empty_mapped_pages.clear(page_idx);
+        if (state_.pages[page_idx].live_blocks == 0U) {
+            state_.unmapped_pages.set(page_idx);
         }
     }
     return st;
 }
 
 void KvArena::set_max_pages(size_t max_pages) noexcept {
-    max_pages_ = max_pages;
+    state_.max_pages = std::min(max_pages, state_.pages.size());
+}
+
+warp_status_t KvArena::shrink_to_max_pages(size_t new_max_pages) {
+    if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
+        return ready;
+    }
+    const size_t target = std::min(new_max_pages, state_.pages.size());
+    if (arena_.mapped_pages() > target) {
+        if (const auto rec = reclaim_empty_pages(arena_.mapped_pages() - target); !rec.ok()) {
+            return rec.status;
+        }
+        if (arena_.mapped_pages() > target) {
+            return WARP_ERR_BUSY;
+        }
+    }
+    state_.max_pages = target;
+    return WARP_OK;
 }
 
 void KvArena::reset() noexcept {
     arena_.reset();
-    reservoir_ = nullptr;
-    sub_block_bytes_ = 0U;
-    blocks_per_page_ = 0U;
-    blocks_per_page_shift_ = 0U;
-    total_blocks_ = 0U;
-    valid_slot_mask_ = {0ULL, 0ULL};
-    max_pages_ = 0U;
-    live_blocks_ = 0U;
-    pages_.clear();
-    ref_counts_.clear();
-    mapped_with_free_.clear_all();
-    unmapped_pages_.clear_all();
-    empty_mapped_pages_.clear_all();
+    state_ = State{};
 }
 
 uint32_t KvArena::ref_count(uint32_t block_id) const noexcept {
-    return (valid() && block_id < total_blocks_) ? ref_counts_[block_id] : 0U;
+    return (valid() && block_id < state_.total_blocks) ? state_.ref_counts[block_id] : 0U;
 }
 
 uint16_t KvArena::page_live_blocks(size_t page_idx) const noexcept {
-    return (valid() && page_idx < pages_.size()) ? pages_[page_idx].live_blocks : 0U;
+    return (valid() && page_idx < state_.pages.size()) ? state_.pages[page_idx].live_blocks : 0U;
 }
 
 std::array<uint64_t, 2> KvArena::page_occupancy_mask(size_t page_idx) const noexcept {
-    return (valid() && page_idx < pages_.size()) ? pages_[page_idx].occupied_mask
-                                                 : std::array<uint64_t, 2>{0ULL, 0ULL};
+    return (valid() && page_idx < state_.pages.size()) ? state_.pages[page_idx].occupied_mask
+                                                       : std::array<uint64_t, 2>{0ULL, 0ULL};
 }
 
 VmmOutcome<VmmDevicePtr> KvArena::block_va(uint32_t block_id) const noexcept {
@@ -471,7 +437,7 @@ VmmOutcome<VmmDevicePtr> KvArena::block_va(uint32_t block_id) const noexcept {
         };
     }
     const uint64_t byte_offset =
-        static_cast<uint64_t>(block_id) * static_cast<uint64_t>(sub_block_bytes_);
+        static_cast<uint64_t>(block_id) * static_cast<uint64_t>(state_.sub_block_bytes);
     return VmmOutcome<VmmDevicePtr>{
         .value = base_va() + byte_offset,
         .status = WARP_OK,

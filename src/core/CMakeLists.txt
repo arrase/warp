@@ -61,17 +61,17 @@ target_link_libraries(warp_core
     $<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:warp_llguidance_c>
 )
 
-# Emit static link manifest for Phase 09 Rust build.rs (deliberately excluding libllguidance.a,
-# which is supplied as a Cargo rlib in the unified Rust binary, and clearly marking CPU-only
-# libwarp_format.a).
+# Emit static link manifest for Phase 09+ Rust build.rs (deliberately excluding libllguidance.a,
+# which is supplied as a Cargo rlib in the unified Rust binary, and clearly marking pure-CPU
+# archives in exact topological order for zero-GPU-wakeup inspection/feasibility crates).
 file(GENERATE
   OUTPUT "${CMAKE_BINARY_DIR}/warp_core_link_manifest.txt"
   CONTENT
 "# Warp C++20/CUDA static link manifest for Rust build.rs (topological order)\n\
 # NOTE: libllguidance.a is intentionally excluded; Phase 09 links llguidance via Cargo rlib.\n\
-# NOTE: libwarp_format.a is CPU-only and independently linkable without GPU/CUDA wake-up.\n\
+# NOTE: cpu_only_archive= entries are pure-CPU and independently linkable without GPU wake-up.\n\
 archive=$<TARGET_FILE:warp_core>\n\
-archive=$<TARGET_FILE:warp_core_host>\n\
+cpu_only_archive=$<TARGET_FILE:warp_core_host>\n\
 archive=$<TARGET_FILE:warp_model_gemma4_12b>\n\
 archive=$<TARGET_FILE:warp_model_pplx_decider>\n\
 archive=$<TARGET_FILE:warp_pipeline_a_runtime>\n\
@@ -86,17 +86,17 @@ archive=$<TARGET_FILE:warp_cublaslt_executor>\n\
 archive=$<TARGET_FILE:warp_cublaslt_plan>\n\
 archive=$<TARGET_FILE:warp_cublaslt>\n\
 archive=$<TARGET_FILE:warp_attn>\n\
-archive=$<TARGET_FILE:warp_attn_host>\n\
+cpu_only_archive=$<TARGET_FILE:warp_attn_host>\n\
 archive=$<TARGET_FILE:warp_gdn>\n\
-archive=$<TARGET_FILE:warp_gdn_host>\n\
+cpu_only_archive=$<TARGET_FILE:warp_gdn_host>\n\
 archive=$<TARGET_FILE:warp_kernels_sm120a>\n\
 archive=$<TARGET_FILE:warp_kernels_dense_int4>\n\
 archive=$<TARGET_FILE:warp_kernels_host>\n\
 archive=$<TARGET_FILE:warp_vmm>\n\
-archive=$<TARGET_FILE:warp_vmm_core>\n\
+cpu_only_archive=$<TARGET_FILE:warp_vmm_core>\n\
 archive=$<TARGET_FILE:warp_prober>\n\
-archive=$<TARGET_FILE:warp_prober_core>\n\
-archive=$<TARGET_FILE:warp_platform>\n\
+cpu_only_archive=$<TARGET_FILE:warp_prober_core>\n\
+cpu_only_archive=$<TARGET_FILE:warp_platform>\n\
 cuda_static=$<TARGET_FILE:CUDA::cudart_static>\n\
 system_lib=crypto\n\
 system_lib=pthread\n\

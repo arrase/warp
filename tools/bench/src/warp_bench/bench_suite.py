@@ -33,6 +33,7 @@ class ModelBenchSpec:
     gemm_suite: str
     l2_baseline: str | None = None
     l3_baseline: str | None = None
+    l3_server_args: tuple[str, ...] = ()
 
 
 MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
@@ -41,6 +42,10 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
         gemm_suite="gemm_int4",
         l2_baseline="l2_gemma4_12b.json",
         l3_baseline="l3_gemma4_12b.json",
+        # All chat L3 cases use unique cold-nonce prompts without an HTTP cache-clear endpoint;
+        # disable prefix caching so dead nonces do not accumulate across cases (matching L2's
+        # per-pass warp_cache_clear and the v0.1 L3 baseline).
+        l3_server_args=("--disable-prefix-cache",),
     ),
     "pplx-decider:4b": ModelBenchSpec(
         slug="pplx_decider_4b",
@@ -489,6 +494,9 @@ def run_bench_serve(  # noqa: PLR0913
                 str(l3_options.port),
             ]
         )
+        spec = MODEL_BENCH_SPECS.get(model_id)
+        if spec is not None:
+            cmd.extend(f"--server-arg={server_arg}" for server_arg in spec.l3_server_args)
     if l2_baseline_path is not None and l2_baseline_path.is_file():
         cmd.extend(["--l2-baseline", _resolve_cli_path(l2_baseline_path, "l2_baseline_path")])
 

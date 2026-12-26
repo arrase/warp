@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, c_void};
 use std::fs;
-use std::mem::{align_of, size_of};
+use std::mem::{align_of, offset_of, size_of};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use warp_ffi::llg::llg_anchor_count;
 use warp_ffi::{
-    LlgTokenizerHandle, SubmitError, WarpEngine, WarpEngineOptions, WarpError, WarpFormatFile,
-    WarpModelConfig, WarpPipeline, WarpRequest, prober_run, status_message, sys,
+    LlgTokenizerHandle, ModelLoadError, SubmitError, WarpEngine, WarpEngineOptions, WarpError,
+    WarpFormatFile, WarpModelConfig, WarpPipeline, WarpRequest, budget_from_prober,
+    evaluate_feasibility, inspect_model_spec, prober_run, status_message, sys,
 };
 
 fn make_byte_tokenizer() -> LlgTokenizerHandle {
@@ -32,8 +33,62 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(size_of::<sys::warp_event_t>(), 64);
     assert_eq!(align_of::<sys::warp_event_t>(), 64);
     assert_eq!(size_of::<sys::warp_format_header_info_t>(), 64);
-    assert_eq!(size_of::<sys::warp_model_info_t>(), 232);
-    assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 208);
+    assert_eq!(size_of::<sys::warp_feasibility_t>(), 144);
+    assert_eq!(align_of::<sys::warp_feasibility_t>(), 8);
+    assert_eq!(size_of::<sys::warp_model_config_t>(), 56);
+    assert_eq!(align_of::<sys::warp_model_config_t>(), 8);
+    assert_eq!(size_of::<sys::warp_model_load_result_t>(), 208);
+    assert_eq!(align_of::<sys::warp_model_load_result_t>(), 8);
+    assert_eq!(size_of::<sys::warp_model_info_t>(), 304);
+    assert_eq!(align_of::<sys::warp_model_info_t>(), 8);
+    assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 296);
+    assert_eq!(align_of::<sys::warp_engine_metrics_t>(), 8);
+    assert_eq!(size_of::<sys::warp_feasibility_model_spec_t>(), 136);
+    assert_eq!(align_of::<sys::warp_feasibility_model_spec_t>(), 8);
+    assert_eq!(size_of::<sys::warp_feasibility_budget_t>(), 160);
+    assert_eq!(align_of::<sys::warp_feasibility_budget_t>(), 8);
+
+    assert_eq!(offset_of!(sys::warp_feasibility_t, vram_weights_bytes), 40);
+    assert_eq!(offset_of!(sys::warp_feasibility_t, ram_deficit_bytes), 136);
+    assert_eq!(offset_of!(sys::warp_model_config_t, target_residency), 40);
+    assert_eq!(offset_of!(sys::warp_model_config_t, kv_codec), 44);
+    assert_eq!(offset_of!(sys::warp_model_config_t, speculative), 48);
+    assert_eq!(offset_of!(sys::warp_model_config_t, priority), 52);
+    assert_eq!(
+        offset_of!(sys::warp_model_load_result_t, vram_weights_bytes),
+        40
+    );
+    assert_eq!(offset_of!(sys::warp_model_load_result_t, feasibility), 64);
+    assert_eq!(offset_of!(sys::warp_model_info_t, is_mlocked), 196);
+    assert_eq!(offset_of!(sys::warp_model_info_t, vram_weights_bytes), 200);
+    assert_eq!(offset_of!(sys::warp_model_info_t, host_parked_bytes), 296);
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, vram_scratch_bytes),
+        208
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, refused_capacity_total),
+        288
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, vram_weights_bytes),
+        104
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, host_ram_bytes),
+        128
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_budget_t, vram_total_bytes),
+        16
+    );
+    assert_eq!(
+        offset_of!(
+            sys::warp_feasibility_budget_t,
+            persistent_scratch_used_bytes
+        ),
+        152
+    );
 
     assert_eq!(status_message(sys::WARP_OK), "WARP_OK");
     assert_eq!(
@@ -674,6 +729,19 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
         metrics.struct_size as usize,
         size_of::<sys::warp_engine_metrics_t>()
     );
+    let feas = sys::warp_feasibility_t::default();
+    assert_eq!(feas.feasible, 0);
+    assert_eq!(feas.infeasible_reason, sys::WARP_INFEASIBLE_NONE as u32);
+    let feas_spec = sys::warp_feasibility_model_spec_t::default();
+    assert_eq!(
+        feas_spec.struct_size as usize,
+        size_of::<sys::warp_feasibility_model_spec_t>()
+    );
+    let feas_budget = sys::warp_feasibility_budget_t::default();
+    assert_eq!(
+        feas_budget.struct_size as usize,
+        size_of::<sys::warp_feasibility_budget_t>()
+    );
     let classify_hdr = sys::warp_classify_payload_header_t::default();
     assert_eq!(
         classify_hdr.struct_size as usize,
@@ -687,7 +755,50 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
 
     let cfg = WarpModelConfig::new("demo-model", "/tmp/demo.warp");
     assert_eq!(cfg.model_id, "demo-model");
-    assert_eq!(cfg.target_residency, sys::WARP_RESIDENCY_VRAM_ACTIVE);
+    assert_eq!(cfg.model_path, Some(PathBuf::from("/tmp/demo.warp")));
+    assert_eq!(cfg.target_residency, sys::WARP_TARGET_RESIDENCY_AUTO);
+    assert_eq!(cfg.kv_codec, sys::WARP_KV_CODEC_AUTO);
+    assert_eq!(cfg.speculative, sys::WARP_SPECULATIVE_AUTO);
+    assert_eq!(cfg.priority, sys::WARP_MODEL_PRIORITY_AUTO);
+
+    let reconfig_cfg = WarpModelConfig::reconfigure("demo-model");
+    assert_eq!(reconfig_cfg.model_id, "demo-model");
+    assert_eq!(reconfig_cfg.model_path, None);
+    assert_eq!(
+        reconfig_cfg.target_residency,
+        sys::WARP_TARGET_RESIDENCY_AUTO
+    );
+    assert_eq!(reconfig_cfg.kv_codec, sys::WARP_KV_CODEC_AUTO);
+    assert_eq!(reconfig_cfg.speculative, sys::WARP_SPECULATIVE_AUTO);
+    assert_eq!(reconfig_cfg.priority, sys::WARP_MODEL_PRIORITY_AUTO);
+
+    let default_cfg = WarpModelConfig::default();
+    assert!(default_cfg.model_id.is_empty());
+    assert_eq!(default_cfg.model_path, None);
+    assert_eq!(
+        default_cfg.target_residency,
+        sys::WARP_TARGET_RESIDENCY_AUTO
+    );
+
+    let load_err = ModelLoadError {
+        error: WarpError::from_status(sys::WARP_REFUSED_CAPACITY),
+        result: sys::warp_model_load_result_t {
+            feasible: 0,
+            feasibility: sys::warp_feasibility_t {
+                infeasible_reason: sys::WARP_INFEASIBLE_VRAM_BUDGET as u32,
+                vram_deficit_bytes: 1_073_741_824,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    };
+    assert_eq!(load_err.to_string(), "WARP_REFUSED_CAPACITY");
+    assert_eq!(
+        load_err.result.feasibility.infeasible_reason,
+        sys::WARP_INFEASIBLE_VRAM_BUDGET as u32
+    );
+    let converted_load_err: WarpError = load_err.into();
+    assert!(converted_load_err.is_capacity_refused());
 
     let gen_req = WarpRequest::generate(99, "demo-model", &[2, 10, 20]);
     assert_eq!(gen_req.request_id, 99);
@@ -757,4 +868,179 @@ fn llg_matcher_validate_consume_regex_and_error_guards() {
     // Consuming an invalid token triggers error path.
     let mut strict = tok.new_regex_matcher("a").expect("regex matcher compiles");
     assert!(strict.consume_tokens(&[u32::from(b'z')]).is_err());
+}
+
+#[test]
+fn feasibility_cpu_only_c_abi_and_infeasible_breakdown() {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    // 1. Struct-size & null-pointer validation before touching filesystem or CUDA.
+    let mut bad_spec = sys::warp_feasibility_model_spec_t {
+        struct_size: size_of::<sys::warp_feasibility_model_spec_t>() as u32 - 1,
+        ..Default::default()
+    };
+    let mut out_feas = sys::warp_feasibility_t::default();
+    let mut good_spec_default = sys::warp_feasibility_model_spec_t::default();
+    let good_budget_default = sys::warp_feasibility_budget_t::default();
+    assert_eq!(
+        unsafe { sys::warp_feasibility_inspect_path(c"/tmp/x.warp".as_ptr(), &mut bad_spec) },
+        sys::WARP_ERR_STRUCT_SIZE
+    );
+    assert_eq!(
+        unsafe { sys::warp_feasibility_inspect_path(ptr::null(), &mut good_spec_default) },
+        sys::WARP_ERR_INVALID_ARG
+    );
+
+    let mut bad_budget = sys::warp_feasibility_budget_t {
+        struct_size: size_of::<sys::warp_feasibility_budget_t>() as u32 - 1,
+        ..Default::default()
+    };
+    let good_prober = sys::warp_prober_result_t::default();
+    assert_eq!(
+        unsafe { sys::warp_feasibility_budget_from_prober(&good_prober, &mut bad_budget) },
+        sys::WARP_ERR_STRUCT_SIZE
+    );
+    assert_eq!(
+        unsafe {
+            sys::warp_feasibility_evaluate(
+                &bad_spec,
+                &good_budget_default,
+                ptr::null(),
+                &mut out_feas,
+            )
+        },
+        sys::WARP_ERR_STRUCT_SIZE
+    );
+    assert_eq!(
+        unsafe {
+            sys::warp_feasibility_evaluate(
+                &good_spec_default,
+                &bad_budget,
+                ptr::null(),
+                &mut out_feas,
+            )
+        },
+        sys::WARP_ERR_STRUCT_SIZE
+    );
+    let bad_req_cfg = sys::warp_model_config_t {
+        struct_size: size_of::<sys::warp_model_config_t>() as u32 - 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe {
+            sys::warp_feasibility_evaluate(
+                &good_spec_default,
+                &good_budget_default,
+                &bad_req_cfg,
+                &mut out_feas,
+            )
+        },
+        sys::WARP_ERR_STRUCT_SIZE
+    );
+
+    // 2. inspect_model_spec error paths (NUL and missing file) + optional golden .warp.
+    let nul_path = Path::new(OsStr::from_bytes(b"/tmp/bad\0spec.warp"));
+    assert!(inspect_model_spec(nul_path).unwrap_err().is_invalid_arg());
+    let missing_err = inspect_model_spec(Path::new("/nonexistent/does_not_exist.warp"))
+        .expect_err("missing path must fail");
+    assert!(
+        missing_err.status() == sys::WARP_ERR_IO || missing_err.status() == sys::WARP_ERR_NOT_FOUND,
+        "unexpected status: {missing_err}"
+    );
+
+    // 3. budget_from_prober on a synthetic 16 GiB workstation prober snapshot.
+    let prober = sys::warp_prober_result_t {
+        sm_count: 36,
+        tier: sys::WARP_TIER_16G as u32,
+        tier_default_profile: sys::WARP_PROFILE_HYBRID_ELASTIC as u32,
+        vram_total_bytes: 16 * GIB,
+        vram_free_bytes: 15 * GIB,
+        vram_usable_bytes: 15 * GIB,
+        desktop_reserve_bytes: 1024 * MIB,
+        va_scratch_bytes: 512 * MIB,
+        cuda_graphs_pool_bytes: 192 * MIB,
+        cublaslt_workspaces_bytes: 32 * MIB,
+        base_runtime_overhead_bytes: 736 * MIB,
+        vram_budget_for_arenas_bytes: 15 * GIB - 736 * MIB,
+        effective_host_total_bytes: 64 * GIB,
+        effective_host_avail_bytes: 48 * GIB,
+        max_pinned_ram_budget_bytes: 24 * GIB,
+        rlimit_memlock_remaining_bytes: 16 * GIB,
+        ..Default::default()
+    };
+    let budget = budget_from_prober(&prober).expect("budget_from_prober must succeed CPU-only");
+    assert_eq!(budget.gpu_tier, sys::WARP_TIER_16G as u32);
+    assert_eq!(budget.sm_count, 36);
+    assert_eq!(budget.vram_usable_bytes, 15 * GIB);
+    assert_eq!(budget.vram_budget_for_arenas_bytes, 15 * GIB - 736 * MIB);
+
+    // 4. evaluate_feasibility: feasible synthetic model spec.
+    let mut synth_spec = sys::warp_feasibility_model_spec_t {
+        arch_id: 1,
+        pipeline_kind: sys::WARP_PIPELINE_A as u32,
+        kv_codec_mask: sys::WARP_KV_CODEC_MASK_BF16,
+        supported_speculative_mask: sys::WARP_SPEC_MASK_NONE,
+        default_priority: sys::WARP_MODEL_PRIORITY_P1 as u32,
+        native_context_tokens: 32_768,
+        vocab_size: 32_768,
+        hidden_size: 2_048,
+        swa_layers: 16,
+        global_layers: 4,
+        swa_kv_heads: 4,
+        swa_head_dim: 256,
+        swa_window_size: 1_024,
+        global_kv_heads: 2,
+        global_head_dim: 512,
+        global_k_eq_v: 1,
+        default_max_batch: 4,
+        vram_weights_bytes: 4 * GIB,
+        ..Default::default()
+    };
+
+    let ok_feas = evaluate_feasibility(&synth_spec, &budget, None)
+        .expect("evaluate_feasibility must succeed on valid synthetic spec");
+    assert_eq!(ok_feas.feasible, 1);
+    assert_eq!(ok_feas.infeasible_reason, sys::WARP_INFEASIBLE_NONE as u32);
+    assert_eq!(ok_feas.vram_weights_bytes, 4 * GIB);
+    assert!(ok_feas.vram_kv_budget_bytes > 0);
+    assert_eq!(ok_feas.vram_deficit_bytes, 0);
+
+    // 5. evaluate_feasibility: over-budget VRAM failure populates deficit breakdown.
+    synth_spec.vram_weights_bytes = 24 * GIB;
+    let oom_feas = evaluate_feasibility(&synth_spec, &budget, None)
+        .expect("evaluate_feasibility returns Ok with feasible == 0 on budget deficit");
+    assert_eq!(oom_feas.feasible, 0);
+    assert_eq!(
+        oom_feas.infeasible_reason,
+        sys::WARP_INFEASIBLE_VRAM_BUDGET as u32
+    );
+    assert!(oom_feas.vram_deficit_bytes > 0);
+    assert!(oom_feas.vram_total_required_bytes > oom_feas.vram_available_bytes);
+
+    // 6. evaluate_feasibility: unsupported KV codec override on BF16-only spec.
+    synth_spec.vram_weights_bytes = 4 * GIB;
+    let bad_codec_cfg = WarpModelConfig {
+        kv_codec: sys::WARP_KV_CODEC_INT8,
+        ..Default::default()
+    };
+    let codec_feas = evaluate_feasibility(&synth_spec, &budget, Some(&bad_codec_cfg))
+        .expect("evaluate_feasibility must evaluate explicit codec override");
+    assert_eq!(codec_feas.feasible, 0);
+    assert_eq!(
+        codec_feas.infeasible_reason,
+        sys::WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC as u32
+    );
+
+    // 7. Optional CPU-only golden .warp inspection + evaluation when present on disk.
+    let golden = Path::new("/home/arrase/Develop/warp/.warp_golden/gemma4:12b-it-qat-mxfp8.warp");
+    if golden.is_file() {
+        let inspected = inspect_model_spec(golden).expect("golden .warp inspection must succeed");
+        assert!(inspected.vram_weights_bytes > 0);
+        assert!(inspected.native_context_tokens > 0);
+        let golden_feas = evaluate_feasibility(&inspected, &budget, None)
+            .expect("golden .warp feasibility evaluation must succeed");
+        assert_eq!(golden_feas.feasible, 1);
+        assert!(golden_feas.vram_kv_budget_bytes > 0);
+    }
 }

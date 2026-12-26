@@ -1,6 +1,7 @@
 build/
 build-coverage/
 build-tsan/
+build-release/
 /target/
 .venv/
 __pycache__/

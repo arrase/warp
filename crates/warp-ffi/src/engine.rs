@@ -71,27 +71,122 @@ pub struct WarpEngineOptions {
 #[derive(Debug, Clone)]
 pub struct WarpModelConfig {
     pub model_id: String,
-    pub model_path: PathBuf,
+    pub model_path: Option<PathBuf>,
     pub flags: u32,
     pub max_batch: u32,
     pub max_context_tokens: u32,
     pub max_chunk_tokens: u32,
     pub eval_lm_head_micro_batch: u32,
-    pub target_residency: sys::warp_residency_t,
+    pub target_residency: sys::warp_target_residency_t,
+    pub kv_codec: sys::warp_kv_codec_t,
+    pub speculative: sys::warp_speculative_mode_t,
+    pub priority: sys::warp_model_priority_t,
+}
+
+impl Default for WarpModelConfig {
+    fn default() -> Self {
+        Self {
+            model_id: String::new(),
+            model_path: None,
+            flags: sys::WARP_MODEL_FLAG_NONE,
+            max_batch: 0,
+            max_context_tokens: 0,
+            max_chunk_tokens: 0,
+            eval_lm_head_micro_batch: 0,
+            target_residency: sys::WARP_TARGET_RESIDENCY_AUTO,
+            kv_codec: sys::WARP_KV_CODEC_AUTO,
+            speculative: sys::WARP_SPECULATIVE_AUTO,
+            priority: sys::WARP_MODEL_PRIORITY_AUTO,
+        }
+    }
 }
 
 impl WarpModelConfig {
     pub fn new(model_id: impl Into<String>, model_path: impl Into<PathBuf>) -> Self {
         Self {
             model_id: model_id.into(),
-            model_path: model_path.into(),
-            flags: sys::WARP_MODEL_FLAG_NONE,
-            max_batch: 0,
-            max_context_tokens: 0,
-            max_chunk_tokens: 0,
-            eval_lm_head_micro_batch: 0,
-            target_residency: sys::WARP_RESIDENCY_VRAM_ACTIVE,
+            model_path: Some(model_path.into()),
+            ..Self::default()
         }
+    }
+
+    pub fn reconfigure(model_id: impl Into<String>) -> Self {
+        Self {
+            model_id: model_id.into(),
+            ..Self::default()
+        }
+    }
+}
+
+pub(crate) struct PreparedModelConfig {
+    model_id: CString,
+    model_path: Option<CString>,
+    flags: u32,
+    max_batch: u32,
+    max_context_tokens: u32,
+    max_chunk_tokens: u32,
+    eval_lm_head_micro_batch: u32,
+    target_residency: u32,
+    kv_codec: u32,
+    speculative: u32,
+    priority: u32,
+}
+
+impl PreparedModelConfig {
+    pub(crate) fn new(cfg: &WarpModelConfig) -> Result<Self, WarpError> {
+        let model_id = CString::new(cfg.model_id.as_str()).map_err(|_| {
+            WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "model_id contains NUL")
+        })?;
+        let model_path = match &cfg.model_path {
+            Some(path) => Some(CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "model_path contains NUL")
+            })?),
+            None => None,
+        };
+        Ok(Self {
+            model_id,
+            model_path,
+            flags: cfg.flags,
+            max_batch: cfg.max_batch,
+            max_context_tokens: cfg.max_context_tokens,
+            max_chunk_tokens: cfg.max_chunk_tokens,
+            eval_lm_head_micro_batch: cfg.eval_lm_head_micro_batch,
+            target_residency: cfg.target_residency as u32,
+            kv_codec: cfg.kv_codec as u32,
+            speculative: cfg.speculative as u32,
+            priority: cfg.priority as u32,
+        })
+    }
+
+    pub(crate) fn to_raw(&self) -> sys::warp_model_config_t {
+        sys::warp_model_config_t {
+            flags: self.flags,
+            model_id: self.model_id.as_ptr(),
+            model_path: self.model_path.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+            max_batch: self.max_batch,
+            max_context_tokens: self.max_context_tokens,
+            max_chunk_tokens: self.max_chunk_tokens,
+            eval_lm_head_micro_batch: self.eval_lm_head_micro_batch,
+            target_residency: self.target_residency,
+            kv_codec: self.kv_codec,
+            speculative: self.speculative,
+            priority: self.priority,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{error}")]
+pub struct ModelLoadError {
+    #[source]
+    pub error: WarpError,
+    pub result: sys::warp_model_load_result_t,
+}
+
+impl From<ModelLoadError> for WarpError {
+    fn from(value: ModelLoadError) -> Self {
+        value.error
     }
 }
 
@@ -277,32 +372,25 @@ impl WarpEngine {
         Ok(fd)
     }
 
+    #[allow(clippy::result_large_err)]
     pub fn model_load(
         &self,
         cfg: &WarpModelConfig,
-    ) -> Result<sys::warp_model_load_result_t, WarpError> {
-        let c_id = CString::new(cfg.model_id.as_str()).map_err(|_| {
-            WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "model_id contains NUL")
-        })?;
-        let c_path = CString::new(cfg.model_path.as_os_str().as_bytes()).map_err(|_| {
-            WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "model_path contains NUL")
-        })?;
-        let raw_cfg = sys::warp_model_config_t {
-            flags: cfg.flags,
-            model_id: c_id.as_ptr(),
-            model_path: c_path.as_ptr(),
-            max_batch: cfg.max_batch,
-            max_context_tokens: cfg.max_context_tokens,
-            max_chunk_tokens: cfg.max_chunk_tokens,
-            eval_lm_head_micro_batch: cfg.eval_lm_head_micro_batch,
-            target_residency: cfg.target_residency as u32,
-            ..Default::default()
-        };
+    ) -> Result<sys::warp_model_load_result_t, ModelLoadError> {
         let mut result = sys::warp_model_load_result_t::default();
-        // SAFETY: `c_id`, `c_path`, `raw_cfg`, and `result` outlive the FFI call.
+        let prepared =
+            PreparedModelConfig::new(cfg).map_err(|error| ModelLoadError { error, result })?;
+        let raw_cfg = prepared.to_raw();
+        // SAFETY: `prepared`, `raw_cfg`, and `result` outlive the FFI call.
         let status = unsafe { sys::warp_model_load(self.raw.as_ptr(), &raw_cfg, &mut result) };
-        check_status(status)?;
-        Ok(result)
+        if status == sys::WARP_OK {
+            Ok(result)
+        } else {
+            Err(ModelLoadError {
+                error: WarpError::from_status(status),
+                result,
+            })
+        }
     }
 
     pub fn model_set_residency(

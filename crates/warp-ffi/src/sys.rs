@@ -37,6 +37,14 @@ pub const WARP_EVENT_FLAG_FINISHED: u16 = 1 << 0;
 pub const WARP_EVENT_FLAG_FORCED: u16 = 1 << 1;
 pub const WARP_EVENT_FLAG_GRAMMAR_MUTATED: u16 = 1 << 2;
 
+pub const WARP_KV_CODEC_MASK_BF16: u32 = 1 << 0;
+pub const WARP_KV_CODEC_MASK_INT8: u32 = 1 << 1;
+pub const WARP_KV_CODEC_MASK_NVFP4_FWHT256: u32 = 1 << 2;
+
+pub const WARP_SPEC_MASK_NONE: u32 = 0;
+pub const WARP_SPEC_MASK_ENABLED: u32 = 1 << 0;
+pub const WARP_SPEC_MASK_SUFFIX_ONLY: u32 = 1 << 1;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum warp_status_t {
@@ -128,6 +136,61 @@ pub enum warp_residency_t {
     WARP_RESIDENCY_RAM_PARKED = 2,
 }
 pub use warp_residency_t::*;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum warp_kv_codec_t {
+    WARP_KV_CODEC_AUTO = 0,
+    WARP_KV_CODEC_BF16 = 1,
+    WARP_KV_CODEC_INT8 = 2,
+    WARP_KV_CODEC_NVFP4_FWHT256 = 3,
+}
+pub use warp_kv_codec_t::*;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum warp_speculative_mode_t {
+    WARP_SPECULATIVE_AUTO = 0,
+    WARP_SPECULATIVE_ENABLED = 1,
+    WARP_SPECULATIVE_SUFFIX_ONLY = 2,
+    WARP_SPECULATIVE_DISABLED = 3,
+}
+pub use warp_speculative_mode_t::*;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum warp_model_priority_t {
+    WARP_MODEL_PRIORITY_AUTO = 0,
+    WARP_MODEL_PRIORITY_P0_ULTRA = 1,
+    WARP_MODEL_PRIORITY_P0_SYSTEM1 = 2,
+    WARP_MODEL_PRIORITY_P1 = 3,
+    WARP_MODEL_PRIORITY_P2 = 4,
+}
+pub use warp_model_priority_t::*;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum warp_target_residency_t {
+    WARP_TARGET_RESIDENCY_AUTO = 0,
+    WARP_TARGET_RESIDENCY_VRAM_ACTIVE = 1,
+    WARP_TARGET_RESIDENCY_RAM_PARKED = 2,
+    WARP_TARGET_RESIDENCY_UNLOADED = 3,
+}
+pub use warp_target_residency_t::*;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum warp_infeasible_reason_t {
+    WARP_INFEASIBLE_NONE = 0,
+    WARP_INFEASIBLE_VRAM_BUDGET = 1,
+    WARP_INFEASIBLE_HOST_PINNED_BUDGET = 2,
+    WARP_INFEASIBLE_HOST_RAM_BUDGET = 3,
+    WARP_INFEASIBLE_PERSISTENT_SCRATCH = 4,
+    WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC = 5,
+    WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE = 6,
+    WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE = 7,
+}
+pub use warp_infeasible_reason_t::*;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -362,6 +425,37 @@ impl Default for warp_engine_options_t {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct warp_feasibility_t {
+    pub feasible: u32,
+    pub infeasible_reason: u32,
+    pub max_achievable_context_tokens: u32,
+    pub recommended_context_tokens: u32,
+    pub recommended_max_batch: u32,
+    pub recommended_kv_codec: u32,
+    pub recommended_profile: u32,
+    pub recommended_residency: u32,
+    pub models_to_park_count: u32,
+    pub reserved: u32,
+    pub vram_weights_bytes: u64,
+    pub vram_kv_budget_bytes: u64,
+    pub vram_gdn_bytes: u64,
+    pub vram_runtime_overhead_bytes: u64,
+    pub vram_mmu_overhead_bytes: u64,
+    pub vram_total_required_bytes: u64,
+    pub vram_available_bytes: u64,
+    pub vram_deficit_bytes: u64,
+    pub pinned_ram_bytes: u64,
+    pub pinned_driver_ram_overhead_bytes: u64,
+    pub host_mlocked_bytes: u64,
+    pub host_ram_bytes: u64,
+    pub ram_deficit_bytes: u64,
+}
+
+const _: () =
+    assert!(size_of::<warp_feasibility_t>() == 144 && align_of::<warp_feasibility_t>() == 8);
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct warp_model_config_t {
     pub struct_size: u32,
@@ -373,7 +467,9 @@ pub struct warp_model_config_t {
     pub max_chunk_tokens: u32,
     pub eval_lm_head_micro_batch: u32,
     pub target_residency: u32,
-    pub reserved: u32,
+    pub kv_codec: u32,
+    pub speculative: u32,
+    pub priority: u32,
 }
 
 impl Default for warp_model_config_t {
@@ -387,24 +483,34 @@ impl Default for warp_model_config_t {
             max_context_tokens: 0,
             max_chunk_tokens: 0,
             eval_lm_head_micro_batch: 0,
-            target_residency: WARP_RESIDENCY_UNLOADED as u32,
-            reserved: 0,
+            target_residency: WARP_TARGET_RESIDENCY_AUTO as u32,
+            kv_codec: WARP_KV_CODEC_AUTO as u32,
+            speculative: WARP_SPECULATIVE_AUTO as u32,
+            priority: WARP_MODEL_PRIORITY_AUTO as u32,
         }
     }
 }
+
+const _: () =
+    assert!(size_of::<warp_model_config_t>() == 56 && align_of::<warp_model_config_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct warp_model_load_result_t {
     pub struct_size: u32,
     pub residency: u32,
-    pub vram_weights_bytes: u64,
-    pub vram_kv_budget_bytes: u64,
-    pub pinned_ram_bytes: u64,
+    pub profile: u32,
+    pub kv_codec: u32,
+    pub speculative: u32,
+    pub priority: u32,
     pub max_context_tokens: u32,
     pub max_batch: u32,
     pub feasible: u32,
     pub reserved: u32,
+    pub vram_weights_bytes: u64,
+    pub vram_kv_budget_bytes: u64,
+    pub pinned_ram_bytes: u64,
+    pub feasibility: warp_feasibility_t,
 }
 
 impl Default for warp_model_load_result_t {
@@ -412,16 +518,25 @@ impl Default for warp_model_load_result_t {
         Self {
             struct_size: size_of::<Self>() as u32,
             residency: WARP_RESIDENCY_UNLOADED as u32,
-            vram_weights_bytes: 0,
-            vram_kv_budget_bytes: 0,
-            pinned_ram_bytes: 0,
+            profile: WARP_PROFILE_HYBRID_ELASTIC as u32,
+            kv_codec: WARP_KV_CODEC_AUTO as u32,
+            speculative: WARP_SPECULATIVE_AUTO as u32,
+            priority: WARP_MODEL_PRIORITY_AUTO as u32,
             max_context_tokens: 0,
             max_batch: 0,
             feasible: 0,
             reserved: 0,
+            vram_weights_bytes: 0,
+            vram_kv_budget_bytes: 0,
+            pinned_ram_bytes: 0,
+            feasibility: warp_feasibility_t::default(),
         }
     }
 }
+
+const _: () = assert!(
+    size_of::<warp_model_load_result_t>() == 208 && align_of::<warp_model_load_result_t>() == 8
+);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -437,15 +552,27 @@ pub struct warp_model_info_t {
     pub max_chunk_tokens: u32,
     pub uses_mxfp8_lm_head: u32,
     pub in_flight_requests: u32,
+    pub active_flags: u32,
+    pub kv_codec: u32,
+    pub speculative: u32,
+    pub priority: u32,
+    pub profile: u32,
+    pub prefix_cache_enabled: u32,
+    pub cuda_graphs_enabled: u32,
+    pub is_mlocked: u32,
     pub vram_weights_bytes: u64,
     pub vram_kv_bytes: u64,
+    pub vram_kv_budget_bytes: u64,
+    pub vram_gdn_bytes: u64,
+    pub vram_graphs_bytes: u64,
+    pub vram_mmu_overhead_bytes: u64,
     pub pinned_ram_bytes: u64,
+    pub pinned_driver_ram_overhead_bytes: u64,
     pub active_weight_bytes_per_token: u64,
     pub kv_bytes_per_token_per_seq: u64,
     pub swa_active_kv_bytes_per_seq: u64,
     pub host_mlocked_bytes: u64,
-    pub is_mlocked: u32,
-    pub reserved_mlock: u32,
+    pub host_parked_bytes: u64,
 }
 
 impl Default for warp_model_info_t {
@@ -457,7 +584,8 @@ impl Default for warp_model_info_t {
     }
 }
 
-const _: () = assert!(size_of::<warp_model_info_t>() == 232);
+const _: () =
+    assert!(size_of::<warp_model_info_t>() == 304 && align_of::<warp_model_info_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -682,6 +810,17 @@ pub struct warp_engine_metrics_t {
     pub llg_ff_tokens_total: u64,
     pub host_mlocked_current_bytes: u64,
     pub host_mlocked_peak_bytes: u64,
+    pub vram_scratch_bytes: u64,
+    pub vram_cuda_graphs_reserved_bytes: u64,
+    pub vram_cublaslt_workspace_bytes: u64,
+    pub vram_cublaslt_reserved_bytes: u64,
+    pub vram_mmu_overhead_bytes: u64,
+    pub pinned_driver_ram_overhead_bytes: u64,
+    pub vram_reservoir_used_bytes: u64,
+    pub vram_reservoir_free_bytes: u64,
+    pub host_parked_current_bytes: u64,
+    pub host_parked_peak_bytes: u64,
+    pub refused_capacity_total: u64,
 }
 
 impl Default for warp_engine_metrics_t {
@@ -693,7 +832,97 @@ impl Default for warp_engine_metrics_t {
     }
 }
 
-const _: () = assert!(size_of::<warp_engine_metrics_t>() == 208);
+const _: () =
+    assert!(size_of::<warp_engine_metrics_t>() == 296 && align_of::<warp_engine_metrics_t>() == 8);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct warp_feasibility_model_spec_t {
+    pub struct_size: u32,
+    pub arch_id: u32,
+    pub pipeline_kind: u32,
+    pub kv_codec_mask: u32,
+    pub supported_speculative_mask: u32,
+    pub default_priority: u32,
+    pub native_context_tokens: u32,
+    pub vocab_size: u32,
+    pub hidden_size: u32,
+    pub swa_layers: u32,
+    pub global_layers: u32,
+    pub swa_kv_heads: u32,
+    pub swa_head_dim: u32,
+    pub swa_window_size: u32,
+    pub swa_rotary_pairs: u32,
+    pub global_kv_heads: u32,
+    pub global_head_dim: u32,
+    pub global_k_eq_v: u32,
+    pub global_rotary_pairs: u32,
+    pub gdn_layers: u32,
+    pub gdn_v_heads: u32,
+    pub gdn_k_heads: u32,
+    pub gdn_head_dim: u32,
+    pub gdn_conv_kernel: u32,
+    pub stateless_readout: u32,
+    pub default_max_batch: u32,
+    pub vram_weights_bytes: u64,
+    pub vram_weights_tied_bf16_bytes: u64,
+    pub pinned_embed_bytes: u64,
+    pub host_ram_bytes: u64,
+}
+
+impl Default for warp_feasibility_model_spec_t {
+    fn default() -> Self {
+        // SAFETY: All fields are plain integer scalars; zero is a valid bit pattern.
+        let mut out: Self = unsafe { std::mem::zeroed() };
+        out.struct_size = size_of::<Self>() as u32;
+        out
+    }
+}
+
+const _: () = assert!(
+    size_of::<warp_feasibility_model_spec_t>() == 136
+        && align_of::<warp_feasibility_model_spec_t>() == 8
+);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct warp_feasibility_budget_t {
+    pub struct_size: u32,
+    pub gpu_tier: u32,
+    pub sm_count: u32,
+    pub cpu_moe_capable: u32,
+    pub vram_total_bytes: u64,
+    pub vram_usable_bytes: u64,
+    pub desktop_reserve_bytes: u64,
+    pub va_scratch_bytes: u64,
+    pub cuda_graphs_pool_bytes: u64,
+    pub cublaslt_reserved_bytes: u64,
+    pub cublaslt_allocated_bytes: u64,
+    pub base_runtime_overhead_bytes: u64,
+    pub vram_budget_for_arenas_bytes: u64,
+    pub vram_occupied_by_other_models_bytes: u64,
+    pub vram_reclaimable_by_parking_bytes: u64,
+    pub host_pinned_budget_bytes: u64,
+    pub host_pinned_used_bytes: u64,
+    pub host_ram_available_bytes: u64,
+    pub host_ram_used_by_models_bytes: u64,
+    pub rlimit_memlock_remaining_bytes: u64,
+    pub persistent_scratch_capacity_bytes: u64,
+    pub persistent_scratch_used_bytes: u64,
+}
+
+impl Default for warp_feasibility_budget_t {
+    fn default() -> Self {
+        // SAFETY: All fields are plain integer scalars; zero is a valid bit pattern.
+        let mut out: Self = unsafe { std::mem::zeroed() };
+        out.struct_size = size_of::<Self>() as u32;
+        out
+    }
+}
+
+const _: () = assert!(
+    size_of::<warp_feasibility_budget_t>() == 160 && align_of::<warp_feasibility_budget_t>() == 8
+);
 
 #[repr(C)]
 pub struct warp_format_file_t {
@@ -826,5 +1055,22 @@ unsafe extern "C" {
         out_buf: *mut c_void,
         buf_capacity: u64,
         out_bytes: *mut u64,
+    ) -> warp_status_t;
+
+    pub fn warp_feasibility_inspect_path(
+        model_path: *const c_char,
+        out_spec: *mut warp_feasibility_model_spec_t,
+    ) -> warp_status_t;
+
+    pub fn warp_feasibility_budget_from_prober(
+        prober: *const warp_prober_result_t,
+        out_budget: *mut warp_feasibility_budget_t,
+    ) -> warp_status_t;
+
+    pub fn warp_feasibility_evaluate(
+        spec: *const warp_feasibility_model_spec_t,
+        budget: *const warp_feasibility_budget_t,
+        req_cfg: *const warp_model_config_t,
+        out_result: *mut warp_feasibility_t,
     ) -> warp_status_t;
 }
