@@ -11,13 +11,13 @@ namespace warp::kernels::cpu_detail {
 
 namespace {
 
-__m128i load_vec128(const void* ptr) noexcept {
+__m128i load_vec128(const uint16_t* ptr) noexcept {
     __m128i vec{};
     std::memcpy(&vec, ptr, sizeof(vec));
     return vec;
 }
 
-void store_vec128(void* ptr, __m128i vec) noexcept {
+void store_vec128(int8_t* ptr, __m128i vec) noexcept {
     std::memcpy(ptr, &vec, sizeof(vec));
 }
 
