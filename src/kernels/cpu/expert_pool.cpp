@@ -1,6 +1,7 @@
 #include "warp/kernels/cpu_moe.hpp"
 
 #include "cpu_moe_microkernels.hpp"
+#include "warp/platform/thread_affinity.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,8 +13,6 @@
 #include <emmintrin.h>
 #include <memory>
 #include <new>
-#include <pthread.h>
-#include <sched.h>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -23,7 +22,6 @@ namespace warp::kernels {
 namespace {
 
 constexpr size_t kCacheLinePad = 128U;
-constexpr uint32_t kMaxPinCpuId = 4096U;
 constexpr uint32_t kSpinCheckInterval = 64U;
 constexpr uint32_t kStepScopedSafetyCapUs = 5000U;
 constexpr uint32_t kHostJoinYieldSpinLimit = 4096U;
@@ -36,7 +34,8 @@ static_assert(static_cast<uint8_t>(MoeActivation::SwiGlu) == cpu_detail::kCpuAct
 
 [[nodiscard]] cpu_detail::CpuMoeIsaOps select_ops(CpuIsa isa) noexcept {
     switch (isa) {
-    case CpuIsa::SSE2:
+        using enum CpuIsa;
+    case SSE2:
         return cpu_detail::CpuMoeIsaOps{
             .int4_gemm_tile = cpu_detail::cpu_moe_int4_gemm_tile_scalar,
             .int4_raw_dot = cpu_detail::cpu_moe_int4_raw_dot_scalar,
@@ -44,7 +43,7 @@ static_assert(static_cast<uint8_t>(MoeActivation::SwiGlu) == cpu_detail::kCpuAct
             .nvfp4_raw_dot = cpu_detail::cpu_moe_nvfp4_raw_dot_scalar,
             .simd_activation = nullptr,
         };
-    case CpuIsa::AVX2:
+    case AVX2:
         return cpu_detail::CpuMoeIsaOps{
             .int4_gemm_tile = cpu_detail::cpu_moe_int4_gemm_tile_avx2,
             .int4_raw_dot = cpu_detail::cpu_moe_int4_raw_dot_avx2,
@@ -52,7 +51,7 @@ static_assert(static_cast<uint8_t>(MoeActivation::SwiGlu) == cpu_detail::kCpuAct
             .nvfp4_raw_dot = cpu_detail::cpu_moe_nvfp4_raw_dot_avx2,
             .simd_activation = cpu_detail::cpu_moe_activation_avx2,
         };
-    case CpuIsa::AVX2_VNNI:
+    case AVX2_VNNI:
         return cpu_detail::CpuMoeIsaOps{
             .int4_gemm_tile = cpu_detail::cpu_moe_int4_gemm_tile_avx2_vnni,
             .int4_raw_dot = cpu_detail::cpu_moe_int4_raw_dot_avx2_vnni,
@@ -186,28 +185,10 @@ void apply_activation_unchecked(const cpu_detail::CpuMoeIsaOps& ops, MoeActivati
     cpu_detail::cpu_moe_activation_scalar(gate, up, out, count, kind);
 }
 
-void pin_current_thread(uint32_t cpu_id) noexcept {
-    if (cpu_id >= kMaxPinCpuId) {
-        return;
-    }
-    if (cpu_id < static_cast<uint32_t>(CPU_SETSIZE)) {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(cpu_id, &set);
-        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set);
-        return;
-    }
-
-    const size_t num_cpus = static_cast<size_t>(cpu_id) + 1U;
-    cpu_set_t* set = CPU_ALLOC(num_cpus);
-    if (set == nullptr) {
-        return;
-    }
-    const size_t set_bytes = CPU_ALLOC_SIZE(num_cpus);
-    CPU_ZERO_S(set_bytes, set);
-    CPU_SET_S(cpu_id, set_bytes, set);
-    (void)::pthread_setaffinity_np(::pthread_self(), set_bytes, set);
-    CPU_FREE(set);
+template <typename T>
+[[nodiscard]] const T* blob_ptr(const std::byte* base, uint64_t offset) noexcept {
+    const void* raw = base + offset;
+    return static_cast<const T*>(raw);
 }
 
 [[nodiscard]] uint32_t codec_tile_rows(WarpCodec codec) noexcept {
@@ -256,9 +237,8 @@ struct Pass1TileContext {
 
     if (layout.codec == WarpCodec::INT4_SYM_G32) {
         cpu_detail::CpuInt4TileArgs args{
-            .codes = reinterpret_cast<const uint8_t*>(ctx.expert_blob + planes.gate_codes_offset),
-            .scales_f16 =
-                reinterpret_cast<const uint16_t*>(ctx.expert_blob + planes.gate_scales_offset),
+            .codes = blob_ptr<uint8_t>(ctx.expert_blob, planes.gate_codes_offset),
+            .scales_f16 = blob_ptr<uint16_t>(ctx.expert_blob, planes.gate_scales_offset),
             .act_q8 = ctx.x_q8,
             .act_scales = ctx.x_scales,
             .act_sums = ctx.x_sums,
@@ -274,16 +254,17 @@ struct Pass1TileContext {
         };
         ctx.ops->int4_gemm_tile(&args);
 
-        args.codes = reinterpret_cast<const uint8_t*>(ctx.expert_blob + planes.up_codes_offset);
-        args.scales_f16 =
-            reinterpret_cast<const uint16_t*>(ctx.expert_blob + planes.up_scales_offset);
+        args.codes = blob_ptr<uint8_t>(ctx.expert_blob, planes.up_codes_offset);
+        args.scales_f16 = blob_ptr<uint16_t>(ctx.expert_blob, planes.up_scales_offset);
         args.out_f32 = up_tmp.data();
         ctx.ops->int4_gemm_tile(&args);
     } else {
+        if (ctx.expert_scales_3 == nullptr) {
+            return false;
+        }
         cpu_detail::CpuNvfp4TileArgs args{
-            .codes = reinterpret_cast<const uint8_t*>(ctx.expert_blob + planes.gate_codes_offset),
-            .scales_ue4m3 =
-                reinterpret_cast<const uint8_t*>(ctx.expert_blob + planes.gate_scales_offset),
+            .codes = blob_ptr<uint8_t>(ctx.expert_blob, planes.gate_codes_offset),
+            .scales_ue4m3 = blob_ptr<uint8_t>(ctx.expert_blob, planes.gate_scales_offset),
             .act_q8 = ctx.x_q8,
             .act_scales_g16 = ctx.x_scales,
             .act_sums_g16 = ctx.x_sums,
@@ -302,9 +283,8 @@ struct Pass1TileContext {
             return false;
         }
 
-        args.codes = reinterpret_cast<const uint8_t*>(ctx.expert_blob + planes.up_codes_offset);
-        args.scales_ue4m3 =
-            reinterpret_cast<const uint8_t*>(ctx.expert_blob + planes.up_scales_offset);
+        args.codes = blob_ptr<uint8_t>(ctx.expert_blob, planes.up_codes_offset);
+        args.scales_ue4m3 = blob_ptr<uint8_t>(ctx.expert_blob, planes.up_scales_offset);
         args.out_f32 = up_tmp.data();
         args.global_scale = ctx.expert_scales_3[1];
         if (!ctx.ops->nvfp4_gemm_tile(&args)) {
@@ -360,9 +340,8 @@ struct Pass2TileContext {
 
     if (layout.codec == WarpCodec::INT4_SYM_G32) {
         const cpu_detail::CpuInt4TileArgs args{
-            .codes = reinterpret_cast<const uint8_t*>(ctx.expert_blob + planes.down_codes_offset),
-            .scales_f16 =
-                reinterpret_cast<const uint16_t*>(ctx.expert_blob + planes.down_scales_offset),
+            .codes = blob_ptr<uint8_t>(ctx.expert_blob, planes.down_codes_offset),
+            .scales_f16 = blob_ptr<uint16_t>(ctx.expert_blob, planes.down_scales_offset),
             .act_q8 = ctx.mid_q8_base,
             .act_scales = ctx.mid_scales_base,
             .act_sums = ctx.mid_sums_base,
@@ -380,10 +359,13 @@ struct Pass2TileContext {
         return true;
     }
 
+    if (ctx.expert_scales_3 == nullptr) {
+        return false;
+    }
+
     const cpu_detail::CpuNvfp4TileArgs args{
-        .codes = reinterpret_cast<const uint8_t*>(ctx.expert_blob + planes.down_codes_offset),
-        .scales_ue4m3 =
-            reinterpret_cast<const uint8_t*>(ctx.expert_blob + planes.down_scales_offset),
+        .codes = blob_ptr<uint8_t>(ctx.expert_blob, planes.down_codes_offset),
+        .scales_ue4m3 = blob_ptr<uint8_t>(ctx.expert_blob, planes.down_scales_offset),
         .act_q8 = ctx.mid_q8_base,
         .act_scales_g16 = ctx.mid_scales_base,
         .act_sums_g16 = ctx.mid_sums_base,
@@ -515,6 +497,24 @@ struct ExpertPool::Impl {
         }
     }
 
+    [[nodiscard]] uint32_t spin_wait_for_epoch(uint32_t seen_epoch, uint32_t budget_us) noexcept {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::microseconds(budget_us);
+        for (;;) {
+            for (uint32_t i = 0U; i < kSpinCheckInterval; ++i) {
+                _mm_pause();
+                if (const uint32_t cur = phase_epoch.value.load(std::memory_order_acquire);
+                    cur != seen_epoch) {
+                    return cur;
+                }
+            }
+            if (wait_hint.load(std::memory_order_acquire) == WaitHint::Quiesced ||
+                std::chrono::steady_clock::now() >= deadline) {
+                return seen_epoch;
+            }
+        }
+    }
+
     [[nodiscard]] uint32_t wait_for_epoch(uint32_t seen_epoch) noexcept {
         uint32_t cur = phase_epoch.value.load(std::memory_order_acquire);
         if (cur != seen_epoch) {
@@ -529,20 +529,9 @@ struct ExpertPool::Impl {
             budget_us = config.spin_us;
         }
         if (budget_us > 0U) {
-            const auto deadline =
-                std::chrono::steady_clock::now() + std::chrono::microseconds(budget_us);
-            for (;;) {
-                for (uint32_t i = 0U; i < kSpinCheckInterval; ++i) {
-                    _mm_pause();
-                    cur = phase_epoch.value.load(std::memory_order_acquire);
-                    if (cur != seen_epoch) {
-                        return cur;
-                    }
-                }
-                if (wait_hint.load(std::memory_order_acquire) == WaitHint::Quiesced ||
-                    std::chrono::steady_clock::now() >= deadline) {
-                    break;
-                }
+            cur = spin_wait_for_epoch(seen_epoch, budget_us);
+            if (cur != seen_epoch) {
+                return cur;
             }
         }
 
@@ -554,7 +543,7 @@ struct ExpertPool::Impl {
     }
 
     void worker_loop(uint32_t cpu_id) noexcept {
-        pin_current_thread(cpu_id);
+        warp::pin_current_thread(cpu_id);
         uint32_t seen_epoch = 0U;
         for (;;) {
             const uint32_t next_epoch = wait_for_epoch(seen_epoch);
@@ -852,31 +841,31 @@ struct ExpertPool::Impl {
         const uint32_t num_h_tiles = h / tile_rows;
 
         // Pass 1 computes gate/up + fused activation + mid Q8; Pass 2 accumulates weighted down.
-        const ActivePhase pass1{
-            .kind = PhaseKind::Pass1GateUp,
-            .worklist = &worklist,
-            .layer = &layer,
-            .h_y_cpu_f32 = h_y_cpu_f32,
-            .num_n_tiles = num_n_tiles,
-            .total_tasks = worklist.num_cold_experts * num_n_tiles,
-            .tile_rows = tile_rows,
-            .mid_group_stride = mid_group_stride,
-        };
-        if (!dispatch_phase(pass1)) {
+        if (const ActivePhase pass1{
+                .kind = PhaseKind::Pass1GateUp,
+                .worklist = &worklist,
+                .layer = &layer,
+                .h_y_cpu_f32 = h_y_cpu_f32,
+                .num_n_tiles = num_n_tiles,
+                .total_tasks = worklist.num_cold_experts * num_n_tiles,
+                .tile_rows = tile_rows,
+                .mid_group_stride = mid_group_stride,
+            };
+            !dispatch_phase(pass1)) {
             return WARP_ERR_INVALID_ARG;
         }
 
-        const ActivePhase pass2{
-            .kind = PhaseKind::Pass2Down,
-            .worklist = &worklist,
-            .layer = &layer,
-            .h_y_cpu_f32 = h_y_cpu_f32,
-            .num_n_tiles = num_n_tiles,
-            .total_tasks = num_h_tiles,
-            .tile_rows = tile_rows,
-            .mid_group_stride = mid_group_stride,
-        };
-        if (!dispatch_phase(pass2)) {
+        if (const ActivePhase pass2{
+                .kind = PhaseKind::Pass2Down,
+                .worklist = &worklist,
+                .layer = &layer,
+                .h_y_cpu_f32 = h_y_cpu_f32,
+                .num_n_tiles = num_n_tiles,
+                .total_tasks = num_h_tiles,
+                .tile_rows = tile_rows,
+                .mid_group_stride = mid_group_stride,
+            };
+            !dispatch_phase(pass2)) {
             return WARP_ERR_INVALID_ARG;
         }
 
@@ -884,11 +873,12 @@ struct ExpertPool::Impl {
     }
 };
 
-ExpertPool::ExpertPool(CpuMoeConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {}
+void ExpertPool::ImplDeleter::operator()(Impl* ptr) const noexcept {
+    std::default_delete<Impl>{}(ptr);
+}
 
-ExpertPool::~ExpertPool() noexcept = default;
-ExpertPool::ExpertPool(ExpertPool&&) noexcept = default;
-ExpertPool& ExpertPool::operator=(ExpertPool&&) noexcept = default;
+ExpertPool::ExpertPool(CpuMoeConfig config)
+    : impl_(std::make_unique<Impl>(std::move(config)).release()) {}
 
 warp_status_t ExpertPool::ensure_started() noexcept {
     if (!impl_) {
@@ -932,12 +922,13 @@ warp_status_t ExpertPool::execute_layer(const CpuColdWorklist& worklist, const u
 bool cpu_moe_isa_supported(CpuIsa requested) noexcept {
     const CpuIsa detected = detect_cpu_isa();
     switch (requested) {
-    case CpuIsa::SSE2:
+        using enum CpuIsa;
+    case SSE2:
         return true;
-    case CpuIsa::AVX2:
-        return detected == CpuIsa::AVX2 || detected == CpuIsa::AVX2_VNNI;
-    case CpuIsa::AVX2_VNNI:
-        return detected == CpuIsa::AVX2_VNNI;
+    case AVX2:
+        return detected == AVX2 || detected == AVX2_VNNI;
+    case AVX2_VNNI:
+        return detected == AVX2_VNNI;
     }
     return false;
 }

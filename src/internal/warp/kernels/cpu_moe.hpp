@@ -33,12 +33,6 @@ struct CpuMoeLayerView {
 class ExpertPool {
   public:
     explicit ExpertPool(CpuMoeConfig config);
-    ~ExpertPool() noexcept;
-
-    ExpertPool(const ExpertPool&) = delete;
-    ExpertPool& operator=(const ExpertPool&) = delete;
-    ExpertPool(ExpertPool&&) noexcept;
-    ExpertPool& operator=(ExpertPool&&) noexcept;
 
     [[nodiscard]] warp_status_t ensure_started() noexcept;
     void begin_step() noexcept;
@@ -58,7 +52,10 @@ class ExpertPool {
 
   private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    struct ImplDeleter {
+        void operator()(Impl* ptr) const noexcept;
+    };
+    std::unique_ptr<Impl, ImplDeleter> impl_;
 };
 
 // Direct pure-CPU test & benchmark entrypoints (explicit ISA selection, runtime-checked against

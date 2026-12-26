@@ -27,5 +27,6 @@ target_link_libraries(warp_kernels_cpu
   PUBLIC
     warp_kernels_host
     warp_format
+    warp_platform
     Threads::Threads
 )

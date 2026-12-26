@@ -17,8 +17,8 @@ constexpr size_t kOsPageBytes = 4096U;
 } // namespace
 
 LlcFlush::LlcFlush(uint64_t cpu_llc_bytes) {
-    constexpr auto kMaxSize = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
-    if (cpu_llc_bytes > (kMaxSize - kFlushMarginBytes) / 2ULL) {
+    if (constexpr auto kMaxSize = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+        cpu_llc_bytes > (kMaxSize - kFlushMarginBytes) / 2ULL) {
         throw std::overflow_error("LlcFlush size overflow");
     }
 

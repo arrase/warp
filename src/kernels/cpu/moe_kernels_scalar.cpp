@@ -1,20 +1,21 @@
 #include "cpu_moe_microkernels.hpp"
 
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 namespace warp::kernels::cpu_detail {
 
 namespace {
 
 // +12 bias-shifted unsigned representation of 2 * E2M1 in [0, 24].
-constexpr uint8_t kNvfp4ShiftedLut[16] = {
+constexpr std::array<uint8_t, 16> kNvfp4ShiftedLut = {
     12U, 13U, 14U, 15U, 16U, 18U, 20U, 24U, 12U, 11U, 10U, 9U, 8U, 6U, 4U, 0U,
 };
 
 // Exact 0.5 * UE4M3 LUT for codes [0x00, 0x7E]; index 0x7F is guarded before access.
-constexpr float kHalfUe4m3Lut[128] = {
+constexpr std::array<float, 128> kHalfUe4m3Lut = {
     0.0F,
     1.0F / 1024.0F,
     2.0F / 1024.0F,
@@ -175,16 +176,14 @@ float f16_to_f32_scalar(uint16_t bits) noexcept {
         f32_bits = (sign << 31U) | (f32_exp << 23U) | (mant << 13U);
     }
 
-    float out = 0.0F;
-    std::memcpy(&out, &f32_bits, sizeof(out));
-    return out;
+    return std::bit_cast<float>(f32_bits);
 }
 
 int32_t int4_dot_g32_scalar(const uint8_t* codes_grp, const int8_t* act_even,
                             const int8_t* act_odd) noexcept {
     int32_t dot = 0;
     for (uint32_t b = 0U; b < 16U; ++b) {
-        const uint8_t packed = codes_grp[b];
+        const uint32_t packed = codes_grp[b];
         const auto lo = static_cast<int32_t>(packed & 0x0FU);
         const auto hi = static_cast<int32_t>(packed >> 4U);
         dot += lo * static_cast<int32_t>(act_even[b]);
@@ -197,13 +196,17 @@ int32_t nvfp4_dot_g16_scalar(const uint8_t* codes_grp, const int8_t* act_even,
                              const int8_t* act_odd) noexcept {
     int32_t dot = 0;
     for (uint32_t b = 0U; b < 8U; ++b) {
-        const uint8_t packed = codes_grp[b];
+        const uint32_t packed = codes_grp[b];
         const auto u_lo = static_cast<int32_t>(kNvfp4ShiftedLut[packed & 0x0FU]);
         const auto u_hi = static_cast<int32_t>(kNvfp4ShiftedLut[packed >> 4U]);
         dot += u_lo * static_cast<int32_t>(act_even[b]);
         dot += u_hi * static_cast<int32_t>(act_odd[b]);
     }
     return dot;
+}
+
+uint32_t resolve_token_id(const uint8_t* ids, uint32_t t) noexcept {
+    return (ids != nullptr) ? static_cast<uint32_t>(ids[t]) : t;
 }
 
 size_t int4_scale_index(uint32_t row, uint32_t kg, uint32_t k_groups) noexcept {
@@ -217,6 +220,50 @@ size_t nvfp4_scale_index(uint32_t row, uint32_t k_atom, size_t sub, uint32_t k_a
     const auto in_tile_row = static_cast<size_t>(row % 128U);
     const size_t tile_base = ((row_tile * k_atoms) + k_atom) * 512U;
     return tile_base + ((in_tile_row % 32U) * 16U) + ((in_tile_row / 32U) * 4U) + sub;
+}
+
+[[nodiscard]] bool validate_nvfp4_row_scales(const uint8_t* scales_ue4m3, uint32_t row,
+                                             uint32_t k_atoms) noexcept {
+    for (uint32_t k_atom = 0U; k_atom < k_atoms; ++k_atom) {
+        for (size_t sub = 0U; sub < 4U; ++sub) {
+            if (scales_ue4m3[nvfp4_scale_index(row, k_atom, sub, k_atoms)] > kNvfp4ScaleMax) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] float nvfp4_dot_row_token_scalar(const CpuNvfp4TileArgs& args,
+                                               const uint8_t* codes_row, uint32_t row,
+                                               uint32_t src_t) noexcept {
+    const uint32_t k_groups16 = args.k / 16U;
+    const uint32_t k_atoms = args.k / 64U;
+    const int8_t* const act_tok = args.act_q8 + (static_cast<size_t>(src_t) * args.k);
+    const float* const act_scales_tok =
+        args.act_scales_g16 + (static_cast<size_t>(src_t) * k_groups16);
+    const int32_t* const act_sums_tok =
+        args.act_sums_g16 + (static_cast<size_t>(src_t) * k_groups16);
+
+    float acc = 0.0F;
+    for (uint32_t k_atom = 0U; k_atom < k_atoms; ++k_atom) {
+        const uint32_t k_off = k_atom * 64U;
+        const uint8_t* const c_atom = codes_row + (static_cast<size_t>(k_off) / 2U);
+        const int8_t* const a_even = act_tok + k_off;
+        const int8_t* const a_odd = act_tok + k_off + 32U;
+
+        for (size_t sub = 0U; sub < 4U; ++sub) {
+            const size_t g16 = (static_cast<size_t>(k_atom) * 4U) + sub;
+            const uint8_t s_byte = args.scales_ue4m3[nvfp4_scale_index(row, k_atom, sub, k_atoms)];
+            const float w_scale = kHalfUe4m3Lut[s_byte];
+            const float a_scale = act_scales_tok[g16];
+            const int32_t raw_dot =
+                nvfp4_dot_g16_scalar(c_atom + (sub * 8U), a_even + (sub * 8U), a_odd + (sub * 8U));
+            const int32_t dot_centered = raw_dot - (12 * act_sums_tok[g16]);
+            acc += static_cast<float>(dot_centered) * (w_scale * a_scale);
+        }
+    }
+    return acc;
 }
 
 } // namespace
@@ -261,10 +308,8 @@ void cpu_moe_int4_gemm_tile_scalar(const CpuInt4TileArgs* args) noexcept {
     const uint32_t k64 = k & ~63U;
 
     for (uint32_t t = 0U; t < nt; ++t) {
-        const uint32_t src_t =
-            (args->src_token_ids != nullptr) ? static_cast<uint32_t>(args->src_token_ids[t]) : t;
-        const uint32_t dst_t =
-            (args->dst_token_ids != nullptr) ? static_cast<uint32_t>(args->dst_token_ids[t]) : t;
+        const uint32_t src_t = resolve_token_id(args->src_token_ids, t);
+        const uint32_t dst_t = resolve_token_id(args->dst_token_ids, t);
         const int8_t* const act_tok = args->act_q8 + (static_cast<size_t>(src_t) * k);
         const float* const act_scales_tok =
             args->act_scales + (static_cast<size_t>(src_t) * k_groups);
@@ -348,61 +393,23 @@ bool cpu_moe_nvfp4_gemm_tile_scalar(const CpuNvfp4TileArgs* args) noexcept {
         return true;
     }
 
-    const uint32_t k_groups16 = k / 16U;
     const uint32_t k_atoms = k / 64U;
     const size_t row_bytes = static_cast<size_t>(k) / 2U;
 
     for (uint32_t lr = 0U; lr < row_count; ++lr) {
         const uint32_t row = args->row_start + lr;
         const uint8_t* const codes_row = args->codes + (static_cast<size_t>(row) * row_bytes);
-
-        // Validate every scale byte for this row before indexing kHalfUe4m3Lut.
-        for (uint32_t k_atom = 0U; k_atom < k_atoms; ++k_atom) {
-            for (size_t sub = 0U; sub < 4U; ++sub) {
-                const uint8_t s_byte =
-                    args->scales_ue4m3[nvfp4_scale_index(row, k_atom, sub, k_atoms)];
-                if (s_byte > kNvfp4ScaleMax) {
-                    return false;
-                }
-            }
+        if (!validate_nvfp4_row_scales(args->scales_ue4m3, row, k_atoms)) {
+            return false;
         }
 
         for (uint32_t t = 0U; t < nt; ++t) {
-            const uint32_t src_t = (args->src_token_ids != nullptr)
-                                       ? static_cast<uint32_t>(args->src_token_ids[t])
-                                       : t;
-            const uint32_t dst_t = (args->dst_token_ids != nullptr)
-                                       ? static_cast<uint32_t>(args->dst_token_ids[t])
-                                       : t;
-            const int8_t* const act_tok = args->act_q8 + (static_cast<size_t>(src_t) * k);
-            const float* const act_scales_tok =
-                args->act_scales_g16 + (static_cast<size_t>(src_t) * k_groups16);
-            const int32_t* const act_sums_tok =
-                args->act_sums_g16 + (static_cast<size_t>(src_t) * k_groups16);
+            const uint32_t src_t = resolve_token_id(args->src_token_ids, t);
+            const uint32_t dst_t = resolve_token_id(args->dst_token_ids, t);
             float* const out_tok = args->out_f32 + (static_cast<size_t>(dst_t) *
                                                     static_cast<size_t>(args->out_stride));
-
-            float acc = 0.0F;
-            for (uint32_t k_atom = 0U; k_atom < k_atoms; ++k_atom) {
-                const uint32_t k_off = k_atom * 64U;
-                const uint8_t* const c_atom = codes_row + (static_cast<size_t>(k_off) / 2U);
-                const int8_t* const a_even = act_tok + k_off;
-                const int8_t* const a_odd = act_tok + k_off + 32U;
-
-                for (size_t sub = 0U; sub < 4U; ++sub) {
-                    const size_t g16 = (static_cast<size_t>(k_atom) * 4U) + sub;
-                    const uint8_t s_byte =
-                        args->scales_ue4m3[nvfp4_scale_index(row, k_atom, sub, k_atoms)];
-                    const float w_scale = kHalfUe4m3Lut[s_byte];
-                    const float a_scale = act_scales_tok[g16];
-                    const int32_t raw_dot = nvfp4_dot_g16_scalar(
-                        c_atom + (sub * 8U), a_even + (sub * 8U), a_odd + (sub * 8U));
-                    const int32_t dot_centered = raw_dot - (12 * act_sums_tok[g16]);
-                    acc += static_cast<float>(dot_centered) * (w_scale * a_scale);
-                }
-            }
-
-            const float val = acc * args->global_scale;
+            const float val =
+                nvfp4_dot_row_token_scalar(*args, codes_row, row, src_t) * args->global_scale;
             if (args->accumulate_weights != nullptr) {
                 out_tok[lr] += args->accumulate_weights[t] * val;
             } else {
