@@ -69,6 +69,49 @@ struct MoeArenaConfig {
     MoeTransferOps transfer_ops{};
 };
 
+struct MoeArenaStats {
+    size_t mapped_pages = 0U;
+    size_t min_pages = 0U;
+    size_t max_pages = 0U;
+    size_t slot_capacity = 0U;
+    size_t hot_expert_count = 0U;
+    size_t in_flight_promotion_count = 0U;
+    uint64_t eviction_count = 0ULL;
+    uint64_t promotion_commit_count = 0ULL;
+};
+
+namespace detail {
+
+struct MoePendingPromotion {
+    uint32_t expert_idx = 0U;
+    size_t target_slot = 0U;
+    MoeEventHandle event = nullptr;
+};
+
+struct MoeArenaConfigState {
+    MoeArenaConfig config{};
+    uint32_t total_experts = 0U;
+    VmmDevicePtr base_va = 0ULL;
+};
+
+struct MoeArenaRuntimeState {
+    const std::byte* host_experts_base = nullptr;
+    uint64_t host_experts_bytes = 0ULL;
+    VmmDevicePtr d_expert_slot_va = 0ULL;
+    size_t min_pages = 0U;
+    size_t max_pages = 0U;
+    size_t mapped_pages = 0U;
+    size_t hot_expert_count = 0U;
+    size_t in_flight_count = 0U;
+    uint64_t eviction_count = 0ULL;
+    uint64_t promotion_commit_count = 0ULL;
+    std::vector<int32_t> expert_to_slot;
+    std::vector<int32_t> slot_to_expert;
+    std::vector<float> scores;
+};
+
+} // namespace detail
+
 // Compact hot-slot VA_MoE arena built over VirtualArena with keep_hottest() EWMA + hysteresis,
 // tail retraction/expansion onto PROT_READ Zero-Page, async background promotion with quiesced
 // step-boundary slot-table commits, and MemoryGovernor VramElasticMoE integration.
@@ -104,12 +147,12 @@ class MoeArena {
 
     // Stages background promotions into free slots (or quiesced victim slots when
     // best_cold_score > worst_hot_score * hysteresis_ratio) on `copy_stream`.
-    // Never publishes new experts in `expert_to_slot_` until `poll_and_commit_promotions()`.
+    // Never publishes new experts in `expert_to_slot` until `poll_and_commit_promotions()`.
     [[nodiscard]] VmmOutcome<size_t>
     submit_pending_promotions(VmmStreamHandle copy_stream,
                               VmmStreamHandle compute_stream = nullptr);
 
-    // Polls completion events and atomically commits ready promotions into `expert_to_slot_` +
+    // Polls completion events and atomically commits ready promotions into `expert_to_slot` +
     // uploads `d_expert_slot` on `compute_stream` at a quiesced step/layer boundary.
     [[nodiscard]] VmmOutcome<size_t>
     poll_and_commit_promotions(VmmStreamHandle compute_stream = nullptr);
@@ -121,7 +164,7 @@ class MoeArena {
                                                    VmmStreamHandle compute_stream = nullptr);
     [[nodiscard]] warp_status_t expand_tail_pages(size_t target_pages);
 
-    // GovernorArenaCallbacks targets (respects min_pages_ for borrow reclamation).
+    // GovernorArenaCallbacks targets (respects min_pages for borrow reclamation).
     [[nodiscard]] size_t reclaimable_pages() const noexcept;
     [[nodiscard]] size_t reclaim_pages(size_t max_pages);
     [[nodiscard]] warp_status_t set_page_cap(size_t new_cap_pages);
@@ -132,29 +175,10 @@ class MoeArena {
     void set_d_expert_slot_va(VmmDevicePtr d_expert_slot_va) noexcept;
     void set_host_experts(const std::byte* base, uint64_t bytes) noexcept;
 
-    [[nodiscard]] bool valid() const noexcept;
-    [[nodiscard]] VmmDevicePtr base_va() const noexcept;
-    [[nodiscard]] size_t reserved_bytes() const noexcept;
-    [[nodiscard]] size_t usable_bytes() const noexcept;
-    [[nodiscard]] size_t total_virtual_pages() const noexcept;
-    [[nodiscard]] size_t mapped_pages() const noexcept;
-    [[nodiscard]] size_t min_pages() const noexcept;
-    [[nodiscard]] size_t max_pages() const noexcept;
-
-    [[nodiscard]] uint32_t num_layers() const noexcept { return num_layers_; }
-    [[nodiscard]] uint32_t num_experts() const noexcept { return num_experts_; }
-    [[nodiscard]] uint32_t total_experts() const noexcept { return total_experts_; }
-    [[nodiscard]] uint64_t blob_stride_bytes() const noexcept { return blob_stride_bytes_; }
-    [[nodiscard]] MoeBackingMode backing_mode() const noexcept { return backing_mode_; }
+    [[nodiscard]] const MoeArenaConfig& config() const noexcept { return cfg_.config; }
+    [[nodiscard]] MoeArenaStats stats() const noexcept;
     [[nodiscard]] VmmDevicePtr d_expert_slot_va() const noexcept;
-    [[nodiscard]] const MoeTransferOps& transfer_ops() const noexcept { return transfer_ops_; }
-
     [[nodiscard]] size_t cap_slots(size_t pages) const noexcept;
-    [[nodiscard]] size_t slot_capacity() const noexcept;
-    [[nodiscard]] size_t hot_expert_count() const noexcept;
-    [[nodiscard]] size_t in_flight_promotion_count() const noexcept;
-    [[nodiscard]] uint64_t eviction_count() const noexcept;
-    [[nodiscard]] uint64_t promotion_commit_count() const noexcept;
 
     [[nodiscard]] int32_t expert_slot(uint32_t layer, uint32_t expert) const noexcept;
     [[nodiscard]] VmmDevicePtr expert_va(uint32_t layer, uint32_t expert) const noexcept;
@@ -167,65 +191,18 @@ class MoeArena {
     [[nodiscard]] const VirtualArena& virtual_arena() const noexcept { return arena_; }
 
   private:
-    struct PendingPromotion {
-        uint32_t expert_idx = 0U;
-        size_t target_slot = 0U;
-        MoeEventHandle event = nullptr;
-    };
-
-    [[nodiscard]] VmmStreamHandle resolve_compute_stream(VmmStreamHandle stream) const noexcept {
-        return (stream != nullptr) ? stream : default_compute_stream_;
-    }
-    [[nodiscard]] bool is_slot_in_flight_transition(size_t slot) const noexcept;
-    [[nodiscard]] bool is_expert_in_flight_transition(uint32_t expert_idx) const noexcept;
-    [[nodiscard]] warp_status_t sync_stream_transition(VmmStreamHandle stream) const noexcept;
-    [[nodiscard]] warp_status_t transfer_expert_to_slot_transition(uint32_t expert_idx, size_t slot,
-                                                                   VmmStreamHandle stream) noexcept;
-    [[nodiscard]] warp_status_t
-    quiesced_upload_and_sync_transition(VmmDevicePtr d_slot_va,
-                                        VmmStreamHandle compute_stream) noexcept;
-    void cancel_promotions_transition(size_t min_slot_inclusive) noexcept;
-    [[nodiscard]] warp_status_t retract_tail_pages_transition(size_t target_pages,
-                                                              VmmStreamHandle compute_stream);
-
-    // Guarded exclusively by transition_mu_ (never accessed by reader threads).
+    // Guarded exclusively by transition_mu_ (never mutated while reader threads access cfg_).
     VirtualArena arena_;
     StreamQuiescer* quiescer_ = nullptr;
-    uint32_t num_layers_ = 0U;
-    uint32_t num_experts_ = 0U;
-    uint32_t total_experts_ = 0U;
-    uint64_t blob_stride_bytes_ = 0ULL;
-    MoeBackingMode backing_mode_ = MoeBackingMode::HybridPinned;
-    float ewma_decay_ = 0.90F;
-    float hysteresis_ratio_ = 1.15F;
-    size_t max_in_flight_promotions_ = 4U;
-    VmmStreamHandle default_compute_stream_ = nullptr;
-    MoeTransferOps transfer_ops_{};
-    VmmDevicePtr base_va_ = 0ULL;
-    size_t reserved_bytes_ = 0U;
-    size_t usable_bytes_ = 0U;
-    size_t total_virtual_pages_ = 0U;
+    detail::MoeArenaConfigState cfg_{};
 
     // Lock order: transition_mu_ -> StreamQuiescer::gate_mu_ -> streams_mu_ -> reservoir.mu_.
-    // state_mu_ is strictly a leaf mutex (never held across quiescer_, arena_, or transfer_ops_).
+    // state_mu_ is strictly a leaf mutex (never held across quiescer_, arena_, or transfer_ops).
     mutable std::mutex transition_mu_;
     mutable std::mutex state_mu_;
     bool slot_table_dirty_ = false;
-    std::vector<PendingPromotion> in_flight_;
-
-    const std::byte* host_experts_base_ = nullptr;
-    uint64_t host_experts_bytes_ = 0ULL;
-    VmmDevicePtr d_expert_slot_va_ = 0ULL;
-    size_t min_pages_ = 0U;
-    size_t max_pages_ = 0U;
-    size_t mapped_pages_ = 0U;
-    size_t hot_expert_count_ = 0U;
-    size_t in_flight_count_ = 0U;
-    uint64_t eviction_count_ = 0ULL;
-    uint64_t promotion_commit_count_ = 0ULL;
-    std::vector<int32_t> expert_to_slot_;
-    std::vector<int32_t> slot_to_expert_;
-    std::vector<float> scores_;
+    std::vector<detail::MoePendingPromotion> in_flight_;
+    detail::MoeArenaRuntimeState state_{};
 };
 
 // Double-buffered VA_Scratch prefill streaming helper (2 x batch_slots x blob_stride_bytes).
@@ -264,8 +241,8 @@ class MoePrefillStreamCoordinator {
     plan_layer(const MoeArena& arena, uint32_t layer,
                std::span<const uint32_t> active_experts = {}) const;
 
-    // Populates `out_expert_ptrs` (length == arena.num_experts()) with resident VA_MoE VAs and
-    // transient streamed VA_Scratch VAs from `batch` (0ULL for experts neither resident nor in
+    // Populates `out_expert_ptrs` (length == arena.config().num_experts) with resident VA_MoE VAs
+    // and transient streamed VA_Scratch VAs from `batch` (0ULL for experts neither resident nor in
     // `batch`).
     [[nodiscard]] warp_status_t
     build_expert_ptrs(const MoeArena& arena, uint32_t layer, const MoeStreamBatch& batch,

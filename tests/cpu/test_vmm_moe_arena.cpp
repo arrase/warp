@@ -312,23 +312,23 @@ TEST(MoeArenaTest, SeedBoundaryStraddleRetractionAndInteriorCompaction) {
         ASSERT_TRUE(arena_out.ok()) << arena_out.error;
         MoeArena& moe = **arena_out.value;
 
-        EXPECT_EQ(moe.total_virtual_pages(), 13U);
-        EXPECT_EQ(moe.mapped_pages(), 0U);
+        EXPECT_EQ(moe.virtual_arena().usable_pages(), 13U);
+        EXPECT_EQ(moe.stats().mapped_pages, 0U);
         EXPECT_EQ(moe.cap_slots(7U), 4U);
         EXPECT_EQ(moe.cap_slots(6U), 3U);
         EXPECT_EQ(moe.cap_slots(2U), 1U);
         EXPECT_EQ(moe.cap_slots(1U), 0U);
 
-        const VmmDevicePtr base_va = moe.base_va();
+        const VmmDevicePtr base_va = moe.virtual_arena().base_va();
         ASSERT_NE(base_va, 0ULL);
 
         // Profile ranking: expert 7 (100), 2 (80), 5 (60), 0 (40), 3 (20), 6 (10), 1 (5), 4 (1).
         const std::vector<float> prof = {40.0F, 5.0F, 80.0F, 20.0F, 1.0F, 60.0F, 10.0F, 100.0F};
         ASSERT_EQ(moe.seed_from_profile(prof, 7U, make_stream(0x11U), make_stream(0x10U)), WARP_OK);
 
-        EXPECT_EQ(moe.mapped_pages(), 7U);
-        EXPECT_EQ(moe.slot_capacity(), 4U);
-        EXPECT_EQ(moe.hot_expert_count(), 4U);
+        EXPECT_EQ(moe.stats().mapped_pages, 7U);
+        EXPECT_EQ(moe.stats().slot_capacity, 4U);
+        EXPECT_EQ(moe.stats().hot_expert_count, 4U);
         EXPECT_EQ(moe.expert_slot(1U, 3U), 0); // flat 7 -> slot 0
         EXPECT_EQ(moe.expert_slot(0U, 2U), 1); // flat 2 -> slot 1
         EXPECT_EQ(moe.expert_slot(1U, 1U), 2); // flat 5 -> slot 2
@@ -339,10 +339,10 @@ TEST(MoeArenaTest, SeedBoundaryStraddleRetractionAndInteriorCompaction) {
         // Retract 7 -> 6 pages: slot 3 straddles 6 * 2 MiB = 12,582,912 B -> MUST be evicted!
         const VmmDevicePtr slot0_va_before = moe.expert_va(1U, 3U);
         ASSERT_EQ(moe.retract_tail_pages(6U, make_stream(0x10U)), WARP_OK);
-        EXPECT_EQ(moe.base_va(), base_va);
-        EXPECT_EQ(moe.mapped_pages(), 6U);
-        EXPECT_EQ(moe.slot_capacity(), 3U);
-        EXPECT_EQ(moe.hot_expert_count(), 3U);
+        EXPECT_EQ(moe.virtual_arena().base_va(), base_va);
+        EXPECT_EQ(moe.stats().mapped_pages, 6U);
+        EXPECT_EQ(moe.stats().slot_capacity, 3U);
+        EXPECT_EQ(moe.stats().hot_expert_count, 3U);
         EXPECT_EQ(moe.expert_slot(0U, 0U), -1); // boundary-straddling slot evicted
         EXPECT_EQ(moe.expert_va(1U, 3U), slot0_va_before);
         EXPECT_EQ(xfer.read_device_slot_table()[0], -1);
@@ -375,7 +375,7 @@ TEST(MoeArenaTest, SeedBoundaryStraddleRetractionAndInteriorCompaction) {
         ASSERT_EQ(moe.retract_tail_pages(6U, make_stream(0x10U)), WARP_OK);
         EXPECT_EQ(xfer.d2d_calls, d2d_before + 1ULL);
         EXPECT_EQ(moe.expert_slot(0U, 0U), 2); // Compacted from tail slot 3 -> interior slot 2!
-        EXPECT_EQ(moe.hot_expert_count(), 3U);
+        EXPECT_EQ(moe.stats().hot_expert_count, 3U);
         const std::vector<std::byte> compacted_bytes = xfer.read_slot_bytes(moe.slot_va(2U));
         ASSERT_EQ(compacted_bytes.size(), kStride3346K);
         EXPECT_EQ(std::memcmp(compacted_bytes.data(), host_mirror.data(), kStride3346K), 0);
@@ -383,9 +383,9 @@ TEST(MoeArenaTest, SeedBoundaryStraddleRetractionAndInteriorCompaction) {
         // Verify retraction to 1 page evicts slot 0 (which straddles page 1 since
         // 3,346,432 > 2,097,152)!
         ASSERT_EQ(moe.retract_tail_pages(1U, make_stream(0x10U)), WARP_OK);
-        EXPECT_EQ(moe.mapped_pages(), 1U);
-        EXPECT_EQ(moe.slot_capacity(), 0U);
-        EXPECT_EQ(moe.hot_expert_count(), 0U);
+        EXPECT_EQ(moe.stats().mapped_pages, 1U);
+        EXPECT_EQ(moe.stats().slot_capacity, 0U);
+        EXPECT_EQ(moe.stats().hot_expert_count, 0U);
         for (const int32_t s : xfer.read_device_slot_table()) {
             EXPECT_EQ(s, -1);
         }
@@ -446,7 +446,7 @@ TEST(MoeArenaTest, KeepHottestEwmaHysteresisAndQuiescedStepBoundaryCommit) {
         const auto sub0 = moe.submit_pending_promotions(make_stream(0x21U), make_stream(0x20U));
         ASSERT_TRUE(sub0.ok());
         EXPECT_EQ(*sub0.value, 0U);
-        EXPECT_EQ(moe.in_flight_promotion_count(), 0U);
+        EXPECT_EQ(moe.stats().in_flight_promotion_count, 0U);
 
         // Step 2: e0 gets 0 (score -> 10), e1 gets 20 (score -> 30), cold e2 gets 6 (score -> 12).
         // 12 <= 10 * 1.25 (12.5) -> STILL blocked by hysteresis!
@@ -466,7 +466,7 @@ TEST(MoeArenaTest, KeepHottestEwmaHysteresisAndQuiescedStepBoundaryCommit) {
         const auto sub2 = moe.submit_pending_promotions(make_stream(0x21U), make_stream(0x20U));
         ASSERT_TRUE(sub2.ok());
         EXPECT_EQ(*sub2.value, 1U);
-        EXPECT_EQ(moe.in_flight_promotion_count(), 1U);
+        EXPECT_EQ(moe.stats().in_flight_promotion_count, 1U);
         EXPECT_GT(driver.sync_calls(), sync_before); // Quiesced victim slot before H2D!
 
         // Before event completes: victim e0 is ALREADY -1, incoming e2 is STILL -1 (zero ABA!).
@@ -485,9 +485,9 @@ TEST(MoeArenaTest, KeepHottestEwmaHysteresisAndQuiescedStepBoundaryCommit) {
         const auto poll_done = moe.poll_and_commit_promotions(make_stream(0x20U));
         ASSERT_TRUE(poll_done.ok());
         EXPECT_EQ(*poll_done.value, 1U);
-        EXPECT_EQ(moe.in_flight_promotion_count(), 0U);
+        EXPECT_EQ(moe.stats().in_flight_promotion_count, 0U);
         EXPECT_EQ(moe.expert_slot(0U, 2U), 0);
-        EXPECT_EQ(moe.promotion_commit_count(), 1ULL);
+        EXPECT_EQ(moe.stats().promotion_commit_count, 1ULL);
         EXPECT_EQ(xfer.read_device_slot_table()[2], 0);
         EXPECT_EQ(xfer.live_events, 0ULL);
 
@@ -531,24 +531,24 @@ TEST(MoeArenaTest, FullResidentDirectReloadAndTailCancellation) {
 
         // Full resident: 4 experts * 1,769,472 B = 7,077,888 B -> 4 pages.
         ASSERT_EQ(moe.seed_from_profile({}, 4U, make_stream(0x30U), make_stream(0x30U)), WARP_OK);
-        EXPECT_EQ(moe.hot_expert_count(), 4U);
+        EXPECT_EQ(moe.stats().hot_expert_count, 4U);
         EXPECT_EQ(xfer.h2d_calls, 0ULL);
         EXPECT_EQ(xfer.direct_load_calls, 4ULL);
 
         // Retract tail 4 -> 2 pages (evicts slots 2, 3), then expand back to 4 pages.
         ASSERT_EQ(moe.retract_tail_pages(2U, make_stream(0x30U)), WARP_OK);
-        EXPECT_EQ(moe.hot_expert_count(), 2U);
+        EXPECT_EQ(moe.stats().hot_expert_count, 2U);
         ASSERT_EQ(moe.expand_tail_pages(4U), WARP_OK);
 
         // Stage O_DIRECT reload into free tail slots 2 & 3, then cancel via retract_tail_pages(2)!
         const auto sub = moe.submit_pending_promotions(make_stream(0x30U), make_stream(0x30U));
         ASSERT_TRUE(sub.ok());
         EXPECT_EQ(*sub.value, 2U);
-        EXPECT_EQ(moe.in_flight_promotion_count(), 2U);
+        EXPECT_EQ(moe.stats().in_flight_promotion_count, 2U);
         EXPECT_EQ(xfer.live_events, 2ULL);
 
         ASSERT_EQ(moe.retract_tail_pages(2U, make_stream(0x30U)), WARP_OK);
-        EXPECT_EQ(moe.in_flight_promotion_count(), 0U);
+        EXPECT_EQ(moe.stats().in_flight_promotion_count, 0U);
         EXPECT_EQ(xfer.live_events, 0ULL); // Cancelled events destroyed cleanly!
 
         // Re-expand and complete O_DIRECT reload.
@@ -560,7 +560,7 @@ TEST(MoeArenaTest, FullResidentDirectReloadAndTailCancellation) {
         const auto comm2 = moe.poll_and_commit_promotions(make_stream(0x30U));
         ASSERT_TRUE(comm2.ok());
         EXPECT_EQ(*comm2.value, 2U);
-        EXPECT_EQ(moe.hot_expert_count(), 4U);
+        EXPECT_EQ(moe.stats().hot_expert_count, 4U);
         EXPECT_EQ(xfer.h2d_calls, 0ULL);
         EXPECT_EQ(xfer.direct_load_calls, 8ULL);
     }
@@ -600,7 +600,7 @@ TEST(MoeArenaTest, ScratchEncoderBorrowDeficitFixAndGovernorMoEPrecedence) {
         auto moe_out = MoeArena::create(*reservoir, quiescer, moe_cfg);
         ASSERT_TRUE(moe_out.ok());
         MoeArena& moe = **moe_out.value;
-        ASSERT_EQ(moe.total_virtual_pages(), 7U);
+        ASSERT_EQ(moe.virtual_arena().usable_pages(), 7U);
         ASSERT_EQ(moe.seed_from_profile({}, 7U), WARP_OK);
 
         auto kv_out = KvArena::create(*reservoir, quiescer,
@@ -651,8 +651,8 @@ TEST(MoeArenaTest, ScratchEncoderBorrowDeficitFixAndGovernorMoEPrecedence) {
             auto borrow = ScopedEncoderBorrow::acquire(scratch, 0U, 6U);
             ASSERT_TRUE(borrow.ok()) << borrow.error;
             EXPECT_EQ(observed_deficit, 4U);
-            EXPECT_EQ(moe.mapped_pages(), 3U); // 7 - 4 = 3
-            EXPECT_EQ(kv.mapped_pages(), 2U);  // Untouched! VramElasticMoE reclaimed first!
+            EXPECT_EQ(moe.stats().mapped_pages, 3U); // 7 - 4 = 3
+            EXPECT_EQ(kv.mapped_pages(), 2U);        // Untouched! VramElasticMoE reclaimed first!
             EXPECT_EQ(scratch.encoder_mapped_pages(), 6U);
         }
         EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
@@ -667,8 +667,8 @@ TEST(MoeArenaTest, ScratchEncoderBorrowDeficitFixAndGovernorMoEPrecedence) {
                 EXPECT_EQ(a.callbacks.set_page_cap_fn(2U), WARP_OK);
             }
         }
-        EXPECT_EQ(moe.mapped_pages(), 2U);
-        EXPECT_EQ(moe.max_pages(), 2U);
+        EXPECT_EQ(moe.stats().mapped_pages, 2U);
+        EXPECT_EQ(moe.stats().max_pages, 2U);
         EXPECT_EQ(moe.expand_tail_pages(3U), WARP_REFUSED_CAPACITY);
     }
     driver.expect_zero_leaks();
@@ -728,7 +728,7 @@ TEST(MoeArenaTest, ScratchEncoderBorrowClampsReusableByCapHeadroom) {
             auto borrow = ScopedEncoderBorrow::acquire(scratch, 0U, 4U);
             ASSERT_TRUE(borrow.ok()) << borrow.error;
             EXPECT_EQ(observed_deficit, 3U);
-            EXPECT_EQ(moe.mapped_pages(), 3U); // 6 - 3 = 3
+            EXPECT_EQ(moe.stats().mapped_pages, 3U); // 6 - 3 = 3
             EXPECT_EQ(scratch.encoder_mapped_pages(), 4U);
         }
         EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
@@ -758,14 +758,14 @@ TEST(MoeArenaTest, TailFirstDescendingUnmapPreservesContiguousPrefixOnFault) {
         ASSERT_TRUE(moe_out.ok());
         MoeArena& moe = **moe_out.value;
         ASSERT_EQ(moe.seed_from_profile({}, 7U, make_stream(0x42U), make_stream(0x42U)), WARP_OK);
-        ASSERT_EQ(moe.mapped_pages(), 7U);
+        ASSERT_EQ(moe.stats().mapped_pages, 7U);
 
         // Inject cuMemUnmap failure on 2nd page unmapped:
         // Tail-first descending order [6, 5, 4, 3] unmaps page 6 cleanly and fails on page 5,
         // preserving contiguous prefix [0 .. 6) with ZERO interior holes!
         driver.inject_fault(VmmOp::MemUnmap, 2ULL, WARP_ERR_CUDA);
         EXPECT_EQ(moe.retract_tail_pages(3U, make_stream(0x42U)), WARP_ERR_CUDA);
-        EXPECT_EQ(moe.mapped_pages(), 6U);
+        EXPECT_EQ(moe.stats().mapped_pages, 6U);
         for (size_t p = 0U; p < 6U; ++p) {
             EXPECT_TRUE(moe.virtual_arena().is_page_mapped(p)) << "page " << p;
         }
@@ -774,7 +774,7 @@ TEST(MoeArenaTest, TailFirstDescendingUnmapPreservesContiguousPrefixOnFault) {
 
         // Retry retraction and subsequent expansion both succeed cleanly on contiguous prefix.
         ASSERT_EQ(moe.retract_tail_pages(3U, make_stream(0x42U)), WARP_OK);
-        EXPECT_EQ(moe.mapped_pages(), 3U);
+        EXPECT_EQ(moe.stats().mapped_pages, 3U);
         for (size_t p = 0U; p < 3U; ++p) {
             EXPECT_TRUE(moe.virtual_arena().is_page_mapped(p));
         }
@@ -782,13 +782,13 @@ TEST(MoeArenaTest, TailFirstDescendingUnmapPreservesContiguousPrefixOnFault) {
             EXPECT_FALSE(moe.virtual_arena().is_page_mapped(p));
         }
         ASSERT_EQ(moe.expand_tail_pages(7U), WARP_OK);
-        EXPECT_EQ(moe.mapped_pages(), 7U);
+        EXPECT_EQ(moe.stats().mapped_pages, 7U);
 
         // Same invariant when seed_from_profile shrinks mapped pages under a partial MemUnmap fault.
         driver.inject_fault(VmmOp::MemUnmap, 2ULL, WARP_ERR_CUDA);
         EXPECT_EQ(moe.seed_from_profile({}, 3U, make_stream(0x42U), make_stream(0x42U)),
                   WARP_ERR_CUDA);
-        EXPECT_EQ(moe.mapped_pages(), 6U);
+        EXPECT_EQ(moe.stats().mapped_pages, 6U);
         for (size_t p = 0U; p < 6U; ++p) {
             EXPECT_TRUE(moe.virtual_arena().is_page_mapped(p)) << "page " << p;
         }
@@ -941,7 +941,7 @@ TEST(MoeArenaTest, PrefillStreamCoordinatorDoubleBufferingAndExpertPtrs) {
         // Map 1 page (2 MiB -> 4 slots): experts 0, 1, 2, 3 resident; 4, 5, 6, 7 cold.
         const std::array<float, 8> coord_prof = {8.F, 7.F, 6.F, 5.F, 4.F, 3.F, 2.F, 1.F};
         ASSERT_EQ(moe.seed_from_profile(coord_prof, 1U), WARP_OK);
-        ASSERT_EQ(moe.hot_expert_count(), 4U);
+        ASSERT_EQ(moe.stats().hot_expert_count, 4U);
 
         // Scratch double buffer: 2 banks x 2 slots x 512 KiB = 2 MiB.
         auto scratch_out =
@@ -1093,12 +1093,11 @@ TEST(MoeArenaTest, MultiThreadedTsanStressActivationsPromotionsAndGovernorReclai
 
         std::thread observer([&]() {
             while (!stop.load(std::memory_order_acquire)) {
-                (void)moe.mapped_pages();
+                (void)moe.stats();
                 (void)moe.reclaimable_pages();
-                (void)moe.hot_expert_count();
                 (void)moe.snapshot_slot_table();
                 const auto acct = gov.reconcile_vram_accounting();
-                EXPECT_LE(acct.vram_moe_bytes, 4ULL * kVmmPageBytes);
+                EXPECT_LE(acct.moe.vram_bytes, 4ULL * kVmmPageBytes);
             }
         });
 
@@ -1124,7 +1123,8 @@ TEST(MoeArenaTest, MultiThreadedTsanStressActivationsPromotionsAndGovernorReclai
         observer.join();
 
         ASSERT_EQ(gov.unregister_arena("stress:va_moe"), WARP_OK);
-        EXPECT_LE(moe.hot_expert_count(), moe.slot_capacity());
+        const MoeArenaStats final_stats = moe.stats();
+        EXPECT_LE(final_stats.hot_expert_count, final_stats.slot_capacity);
     }
     EXPECT_EQ(xfer.live_events, 0ULL);
     driver.expect_zero_leaks();

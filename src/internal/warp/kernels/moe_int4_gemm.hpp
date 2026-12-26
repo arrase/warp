@@ -57,12 +57,12 @@ make_moe_int4_expert_weights(const MoeExpertBlobLayout& layout, const void* expe
         .d_expert_ptrs = d_expert_ptrs,
         .d_expert_slot = d_expert_slot,
         .blob_stride_bytes = layout.blob_stride_bytes,
-        .gate_codes_offset = layout.gate_codes_offset,
-        .up_codes_offset = layout.up_codes_offset,
-        .gate_scales_offset = layout.gate_scales_offset,
-        .up_scales_offset = layout.up_scales_offset,
-        .down_codes_offset = layout.down_codes_offset,
-        .down_scales_offset = layout.down_scales_offset,
+        .gate_codes_offset = layout.planes.gate_codes_offset,
+        .up_codes_offset = layout.planes.up_codes_offset,
+        .gate_scales_offset = layout.planes.gate_scales_offset,
+        .up_scales_offset = layout.planes.up_scales_offset,
+        .down_codes_offset = layout.planes.down_codes_offset,
+        .down_scales_offset = layout.planes.down_scales_offset,
     };
 }
 

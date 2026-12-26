@@ -218,6 +218,33 @@ def _accumulate_router_logits(
         np.add.at(counts[layer_idx], topk_idx.reshape(-1), 1)
 
 
+def _load_hf_model_and_device(input_root: Path, device: str) -> tuple[Any, Any]:
+    dtype = _TORCH.bfloat16
+    if device == "auto":
+        model = _AUTO_MODEL.from_pretrained(str(input_root), dtype=dtype, device_map="auto")
+        model.requires_grad_(requires_grad=False).eval()
+        target = getattr(model, "language_model", model)
+        return target, next(target.parameters()).device
+
+    torch_device = _TORCH.device(device)
+    model = _AUTO_MODEL.from_pretrained(str(input_root), dtype=dtype)
+    model.requires_grad_(requires_grad=False).eval().to(torch_device)
+    target = getattr(model, "language_model", model)
+    return target, torch_device
+
+
+def _normalize_layer_frequencies(counts: np.ndarray, num_experts: int) -> np.ndarray:
+    num_layers = int(counts.shape[0])
+    freq = np.empty((num_layers, num_experts), dtype=np.float32)
+    for layer_idx in range(num_layers):
+        row_total = int(np.sum(counts[layer_idx]))
+        if row_total > 0:
+            freq[layer_idx] = (counts[layer_idx].astype(np.float64) / float(row_total)).astype(np.float32)
+        else:
+            freq[layer_idx] = np.float32(1.0 / num_experts)
+    return freq
+
+
 def capture_hf_moe_profile(
     input_dir: Path,
     *,
@@ -241,18 +268,7 @@ def capture_hf_moe_profile(
     tokenizer = _AUTO_TOKENIZER.from_pretrained(str(input_root))
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
-    dtype = _TORCH.bfloat16
-    if device == "auto":
-        model = _AUTO_MODEL.from_pretrained(str(input_root), dtype=dtype, device_map="auto")
-        model.requires_grad_(requires_grad=False).eval()
-        target = getattr(model, "language_model", model)
-        input_device = next(target.parameters()).device
-    else:
-        torch_device = _TORCH.device(device)
-        model = _AUTO_MODEL.from_pretrained(str(input_root), dtype=dtype)
-        model.requires_grad_(requires_grad=False).eval().to(torch_device)
-        target = getattr(model, "language_model", model)
-        input_device = torch_device
+    target, input_device = _load_hf_model_and_device(input_root, device)
 
     counts = np.zeros((num_layers, num_experts), dtype=np.int64)
     with _TORCH.inference_mode():
@@ -285,14 +301,7 @@ def capture_hf_moe_profile(
                 top_k=top_k,
             )
 
-    freq = np.empty((num_layers, num_experts), dtype=np.float32)
-    for layer_idx in range(num_layers):
-        row_total = int(np.sum(counts[layer_idx]))
-        if row_total > 0:
-            freq[layer_idx] = (counts[layer_idx].astype(np.float64) / float(row_total)).astype(np.float32)
-        else:
-            freq[layer_idx] = np.float32(1.0 / num_experts)
-    return freq
+    return _normalize_layer_frequencies(counts, num_experts)
 
 
 def _safe_cli_output_path(path: Path) -> Path:

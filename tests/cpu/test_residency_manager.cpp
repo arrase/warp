@@ -853,11 +853,11 @@ TEST(ModelResidencyManagerTest, UnmapOnlyHookWithRealMoeArenaParkFailedUnparkAnd
 
         const std::array<float, 8> prof = {80.F, 70.F, 60.F, 50.F, 40.F, 30.F, 20.F, 10.F};
         ASSERT_EQ(moe.seed_from_profile(prof, kMoeMappedPages, compute_s, compute_s), WARP_OK);
-        ASSERT_EQ(moe.mapped_pages(), kMoeMappedPages);
-        ASSERT_EQ(moe.hot_expert_count(), 3U);
+        ASSERT_EQ(moe.stats().mapped_pages, kMoeMappedPages);
+        ASSERT_EQ(moe.stats().hot_expert_count, 3U);
 
         const VmmDevicePtr dense_va = dense_arena.base_va();
-        const VmmDevicePtr moe_va = moe.base_va();
+        const VmmDevicePtr moe_va = moe.virtual_arena().base_va();
         backend.write_pattern(dense_arena, 0x4DU);
         const std::vector<std::byte> expected_dense = backend.read_arena_bytes(dense_arena);
 
@@ -871,18 +871,18 @@ TEST(ModelResidencyManagerTest, UnmapOnlyHookWithRealMoeArenaParkFailedUnparkAnd
                           .retract_all_fn = [&]() { return moe.retract_tail_pages(0U); },
                       }}),
                   WARP_ERR_INVALID_ARG);
-        EXPECT_EQ(
-            mgr.register_model("bad-hook-no-retract", std::vector<VirtualArena*>{&dense_arena},
-                               kDenseBytes, {},
-                               std::vector<UnmapOnlyHook>{UnmapOnlyHook{
-                                   .mapped_pages_fn = [&]() noexcept { return moe.mapped_pages(); },
-                                   .retract_all_fn = {},
-                               }}),
-            WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(mgr.register_model(
+                      "bad-hook-no-retract", std::vector<VirtualArena*>{&dense_arena}, kDenseBytes,
+                      {},
+                      std::vector<UnmapOnlyHook>{UnmapOnlyHook{
+                          .mapped_pages_fn = [&]() noexcept { return moe.stats().mapped_pages; },
+                          .retract_all_fn = {},
+                      }}),
+                  WARP_ERR_INVALID_ARG);
 
         auto make_moe_hook = [&moe]() {
             return UnmapOnlyHook{
-                .mapped_pages_fn = [&moe]() noexcept { return moe.mapped_pages(); },
+                .mapped_pages_fn = [&moe]() noexcept { return moe.stats().mapped_pages; },
                 .retract_all_fn = [&moe]() { return moe.retract_tail_pages(0U); },
             };
         };
@@ -912,10 +912,10 @@ TEST(ModelResidencyManagerTest, UnmapOnlyHookWithRealMoeArenaParkFailedUnparkAnd
         ASSERT_EQ(mgr.park("hybrid-moe", 0U), WARP_OK);
         EXPECT_EQ(backend.d2h_calls, 1ULL);
         EXPECT_EQ(dense_arena.base_va(), dense_va);
-        EXPECT_EQ(moe.base_va(), moe_va);
+        EXPECT_EQ(moe.virtual_arena().base_va(), moe_va);
         EXPECT_EQ(dense_arena.mapped_pages(), 0U);
-        EXPECT_EQ(moe.mapped_pages(), 0U);
-        EXPECT_EQ(moe.hot_expert_count(), 0U);
+        EXPECT_EQ(moe.stats().mapped_pages, 0U);
+        EXPECT_EQ(moe.stats().hot_expert_count, 0U);
         EXPECT_EQ(moe.expert_slot(0U, 0U), -1);
         EXPECT_EQ(moe.slot_expert(0U), -1);
         for (const int32_t s : spy.read_slots()) {
@@ -936,8 +936,8 @@ TEST(ModelResidencyManagerTest, UnmapOnlyHookWithRealMoeArenaParkFailedUnparkAnd
         fail_reactivate = true;
         EXPECT_EQ(mgr.unpark("hybrid-moe"), WARP_ERR_IO);
         EXPECT_EQ(dense_arena.mapped_pages(), 0U);
-        EXPECT_EQ(moe.mapped_pages(), 0U);
-        EXPECT_EQ(moe.hot_expert_count(), 0U);
+        EXPECT_EQ(moe.stats().mapped_pages, 0U);
+        EXPECT_EQ(moe.stats().hot_expert_count, 0U);
         EXPECT_EQ(moe.expert_slot(0U, 0U), -1);
         for (const int32_t s : spy.read_slots()) {
             EXPECT_EQ(s, -1);
@@ -952,10 +952,10 @@ TEST(ModelResidencyManagerTest, UnmapOnlyHookWithRealMoeArenaParkFailedUnparkAnd
         ASSERT_EQ(mgr.unpark("hybrid-moe"), WARP_OK);
         EXPECT_EQ(reseed_calls, 2U);
         EXPECT_EQ(dense_arena.base_va(), dense_va);
-        EXPECT_EQ(moe.base_va(), moe_va);
+        EXPECT_EQ(moe.virtual_arena().base_va(), moe_va);
         EXPECT_EQ(dense_arena.mapped_pages(), kDensePages);
-        EXPECT_EQ(moe.mapped_pages(), kMoeMappedPages);
-        EXPECT_EQ(moe.hot_expert_count(), 3U);
+        EXPECT_EQ(moe.stats().mapped_pages, kMoeMappedPages);
+        EXPECT_EQ(moe.stats().hot_expert_count, 3U);
         EXPECT_EQ(moe.expert_slot(0U, 0U), 0);
         EXPECT_EQ(spy.read_slots(), moe.snapshot_slot_table());
         EXPECT_EQ(reservoir->in_use_pages(), kDensePages + kMoeMappedPages);
@@ -969,14 +969,14 @@ TEST(ModelResidencyManagerTest, UnmapOnlyHookWithRealMoeArenaParkFailedUnparkAnd
         EXPECT_EQ(mgr.park("hybrid-moe", 0U), WARP_ERR_CUDA);
         EXPECT_EQ(mgr.residency("hybrid-moe"), WARP_RESIDENCY_RAM_PARKED);
         EXPECT_EQ(dense_arena.mapped_pages(), 0U);
-        EXPECT_EQ(moe.mapped_pages(), 0U);
+        EXPECT_EQ(moe.stats().mapped_pages, 0U);
         EXPECT_EQ(reservoir->in_use_pages(), 0U);
         EXPECT_EQ(backend.tracker.active_parked_bytes(), kDenseBytes);
 
         backend.poison_all_physical_pages(std::byte{0xEE});
         ASSERT_EQ(mgr.unpark("hybrid-moe"), WARP_OK);
         EXPECT_EQ(dense_arena.mapped_pages(), kDensePages);
-        EXPECT_EQ(moe.mapped_pages(), kMoeMappedPages);
+        EXPECT_EQ(moe.stats().mapped_pages, kMoeMappedPages);
         EXPECT_EQ(backend.read_arena_bytes(dense_arena), expected_dense);
         ASSERT_EQ(mgr.prepare_unload("hybrid-moe", 0U), WARP_OK);
 
@@ -1002,18 +1002,18 @@ TEST(ModelResidencyManagerTest, UnmapOnlyHookWithRealMoeArenaParkFailedUnparkAnd
         EXPECT_EQ(mgr.park("moe-only", 0U), WARP_ERR_CUDA);
         EXPECT_EQ(mgr.residency("moe-only"), WARP_RESIDENCY_VRAM_ACTIVE);
         EXPECT_EQ(uo_parked_cb, 0U);
-        EXPECT_EQ(moe.mapped_pages(), 4U);
+        EXPECT_EQ(moe.stats().mapped_pages, 4U);
 
         backend.driver.inject_fault(VmmOp::MemUnmap, 2ULL, WARP_ERR_CUDA);
         EXPECT_EQ(mgr.park("moe-only", 0U), WARP_ERR_CUDA);
         EXPECT_EQ(mgr.residency("moe-only"), WARP_RESIDENCY_RAM_PARKED);
         EXPECT_EQ(uo_parked_cb, 1U);
-        EXPECT_EQ(moe.mapped_pages(), 0U);
+        EXPECT_EQ(moe.stats().mapped_pages, 0U);
 
         ASSERT_EQ(mgr.unpark("moe-only"), WARP_OK);
         EXPECT_EQ(mgr.residency("moe-only"), WARP_RESIDENCY_VRAM_ACTIVE);
-        EXPECT_EQ(moe.mapped_pages(), 4U);
-        EXPECT_EQ(moe.hot_expert_count(), 4U);
+        EXPECT_EQ(moe.stats().mapped_pages, 4U);
+        EXPECT_EQ(moe.stats().hot_expert_count, 4U);
     }
     backend.driver.expect_zero_leaks();
 }

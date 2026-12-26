@@ -84,21 +84,19 @@ Result<bool> populate_int4_planes(MoeExpertBlobLayout& layout) {
     uint64_t gate_scales = 0ULL;
     uint64_t down_codes = 0ULL;
     uint64_t down_scales = 0ULL;
-    const uint64_t h_groups = h / kWarpInt4GroupSize;
-    const uint64_t inter_groups = inter / kWarpInt4GroupSize;
     if (!checked_mul_u64(inter, h / 2ULL, gate_codes) ||
-        !checked_mul_u64(inter, h_groups * sizeof(uint16_t), gate_scales) ||
+        !checked_mul_u64(inter, (h / kWarpInt4GroupSize) * sizeof(uint16_t), gate_scales) ||
         !checked_mul_u64(h, inter / 2ULL, down_codes) ||
-        !checked_mul_u64(h, inter_groups * sizeof(uint16_t), down_scales)) {
+        !checked_mul_u64(h, (inter / kWarpInt4GroupSize) * sizeof(uint16_t), down_scales)) {
         return Result<bool>::failure("INT4_SYM_G32 MoE plane byte calculation overflow");
     }
 
-    layout.gate_codes_bytes = gate_codes;
-    layout.up_codes_bytes = gate_codes;
-    layout.gate_scales_bytes = gate_scales;
-    layout.up_scales_bytes = gate_scales;
-    layout.down_codes_bytes = down_codes;
-    layout.down_scales_bytes = down_scales;
+    layout.planes.gate_codes_bytes = gate_codes;
+    layout.planes.up_codes_bytes = gate_codes;
+    layout.planes.gate_scales_bytes = gate_scales;
+    layout.planes.up_scales_bytes = gate_scales;
+    layout.planes.down_codes_bytes = down_codes;
+    layout.planes.down_scales_bytes = down_scales;
     layout.scales_dtype = std::string(kWarpInt4ScalesDtype);
     layout.scale_layout = std::string(kWarpInt4ScaleLayout);
     layout.codes_layout = std::string(kWarpInt4CodesLayout);
@@ -123,12 +121,12 @@ Result<bool> populate_nvfp4_planes(MoeExpertBlobLayout& layout) {
         return Result<bool>::failure("NVFP4_PLANES MoE plane byte calculation overflow");
     }
 
-    layout.gate_codes_bytes = gate_codes;
-    layout.up_codes_bytes = gate_codes;
-    layout.gate_scales_bytes = gate_scales;
-    layout.up_scales_bytes = gate_scales;
-    layout.down_codes_bytes = down_codes;
-    layout.down_scales_bytes = down_scales;
+    layout.planes.gate_codes_bytes = gate_codes;
+    layout.planes.up_codes_bytes = gate_codes;
+    layout.planes.gate_scales_bytes = gate_scales;
+    layout.planes.up_scales_bytes = gate_scales;
+    layout.planes.down_codes_bytes = down_codes;
+    layout.planes.down_scales_bytes = down_scales;
     layout.scales_dtype = std::string(kWarpNvfp4ScalesDtype);
     layout.scale_layout = std::string(kWarpNvfp4ScaleLayout);
     layout.codes_layout = std::string(kWarpNvfp4CodesLayout);
@@ -252,42 +250,40 @@ std::optional<MoeRouterPolicy> parse_moe_router_policy(std::string_view name) no
     return std::nullopt;
 }
 
-Result<MoeExpertBlobLayout>
-compute_moe_blob_layout(WarpCodec codec, MoeActivation activation, MoeRouterPolicy router_policy,
-                        uint32_t num_layers, uint32_t num_experts, uint32_t top_k,
-                        uint32_t hidden_size, uint32_t intermediate_size, bool norm_topk_prob) {
-    if (num_layers == 0U || num_experts == 0U || top_k == 0U || top_k > num_experts) {
+Result<MoeExpertBlobLayout> compute_moe_blob_layout(const MoeBlobLayoutSpec& spec) {
+    if (spec.num_layers == 0U || spec.num_experts == 0U || spec.top_k == 0U ||
+        spec.top_k > spec.num_experts) {
         return Result<MoeExpertBlobLayout>::failure(
             "MoE layout requires num_layers > 0, num_experts > 0, and 1 <= top_k <= num_experts");
     }
-    if (hidden_size == 0U || intermediate_size == 0U) {
+    if (spec.hidden_size == 0U || spec.intermediate_size == 0U) {
         return Result<MoeExpertBlobLayout>::failure(
             "MoE layout requires positive hidden_size and intermediate_size");
     }
-    if (moe_activation_name(activation).empty()) {
+    if (moe_activation_name(spec.activation).empty()) {
         return Result<MoeExpertBlobLayout>::failure("unsupported MoE activation");
     }
-    if (moe_router_policy_name(router_policy).empty()) {
+    if (moe_router_policy_name(spec.router_policy).empty()) {
         return Result<MoeExpertBlobLayout>::failure("unsupported MoE router policy");
     }
 
     MoeExpertBlobLayout layout;
     layout.schema_version = kWarpMoeLayoutVersion;
-    layout.codec = codec;
-    layout.activation = activation;
-    layout.router_policy = router_policy;
-    layout.num_layers = num_layers;
-    layout.num_experts = num_experts;
-    layout.top_k = top_k;
-    layout.hidden_size = hidden_size;
-    layout.intermediate_size = intermediate_size;
-    layout.norm_topk_prob = norm_topk_prob;
+    layout.codec = spec.codec;
+    layout.activation = spec.activation;
+    layout.router_policy = spec.router_policy;
+    layout.num_layers = spec.num_layers;
+    layout.num_experts = spec.num_experts;
+    layout.top_k = spec.top_k;
+    layout.hidden_size = spec.hidden_size;
+    layout.intermediate_size = spec.intermediate_size;
+    layout.norm_topk_prob = spec.norm_topk_prob;
 
-    if (codec == WarpCodec::INT4_SYM_G32) {
+    if (spec.codec == WarpCodec::INT4_SYM_G32) {
         if (auto ok = populate_int4_planes(layout); !ok.ok()) {
             return Result<MoeExpertBlobLayout>::failure(std::move(ok.error));
         }
-    } else if (codec == WarpCodec::NVFP4_PLANES) {
+    } else if (spec.codec == WarpCodec::NVFP4_PLANES) {
         if (auto ok = populate_nvfp4_planes(layout); !ok.ok()) {
             return Result<MoeExpertBlobLayout>::failure(std::move(ok.error));
         }
@@ -296,20 +292,21 @@ compute_moe_blob_layout(WarpCodec codec, MoeActivation activation, MoeRouterPoli
             "MoE blob layout supports only INT4_SYM_G32 and NVFP4_PLANES codecs");
     }
 
-    layout.gate_codes_offset = 0ULL;
-    layout.up_codes_offset = layout.gate_codes_bytes;
-    if (!checked_add_u64(layout.gate_codes_bytes, layout.up_codes_bytes,
-                         layout.gate_up_codes_bytes) ||
-        !checked_add_u64(layout.gate_up_codes_bytes, 0ULL, layout.gate_scales_offset) ||
-        !checked_add_u64(layout.gate_scales_offset, layout.gate_scales_bytes,
-                         layout.up_scales_offset) ||
-        !checked_add_u64(layout.gate_scales_bytes, layout.up_scales_bytes,
-                         layout.gate_up_scales_bytes) ||
-        !checked_add_u64(layout.gate_scales_offset, layout.gate_up_scales_bytes,
-                         layout.down_codes_offset) ||
-        !checked_add_u64(layout.down_codes_offset, layout.down_codes_bytes,
-                         layout.down_scales_offset) ||
-        !checked_add_u64(layout.down_scales_offset, layout.down_scales_bytes,
+    MoeExpertPlanes& planes = layout.planes;
+    planes.gate_codes_offset = 0ULL;
+    planes.up_codes_offset = planes.gate_codes_bytes;
+    if (!checked_add_u64(planes.gate_codes_bytes, planes.up_codes_bytes,
+                         planes.gate_up_codes_bytes) ||
+        !checked_add_u64(planes.gate_up_codes_bytes, 0ULL, planes.gate_scales_offset) ||
+        !checked_add_u64(planes.gate_scales_offset, planes.gate_scales_bytes,
+                         planes.up_scales_offset) ||
+        !checked_add_u64(planes.gate_scales_bytes, planes.up_scales_bytes,
+                         planes.gate_up_scales_bytes) ||
+        !checked_add_u64(planes.gate_scales_offset, planes.gate_up_scales_bytes,
+                         planes.down_codes_offset) ||
+        !checked_add_u64(planes.down_codes_offset, planes.down_codes_bytes,
+                         planes.down_scales_offset) ||
+        !checked_add_u64(planes.down_scales_offset, planes.down_scales_bytes,
                          layout.payload_bytes) ||
         !checked_round_up_u64(layout.payload_bytes, kWarpAlign4K, layout.blob_stride_bytes)) {
         return Result<MoeExpertBlobLayout>::failure("MoE blob offset calculation overflow");
@@ -317,13 +314,13 @@ compute_moe_blob_layout(WarpCodec codec, MoeActivation activation, MoeRouterPoli
     layout.tail_pad_bytes = layout.blob_stride_bytes - layout.payload_bytes;
 
     uint64_t total_expert_count = 0ULL;
-    if (!checked_mul_u64(num_layers, num_experts, total_expert_count) ||
+    if (!checked_mul_u64(spec.num_layers, spec.num_experts, total_expert_count) ||
         !checked_mul_u64(total_expert_count, layout.blob_stride_bytes,
                          layout.total_experts_bytes)) {
         return Result<MoeExpertBlobLayout>::failure("MoE total_experts_bytes overflow");
     }
 
-    if (codec == WarpCodec::NVFP4_PLANES) {
+    if (spec.codec == WarpCodec::NVFP4_PLANES) {
         constexpr uint64_t kBytesPerExpertScales =
             static_cast<uint64_t>(kWarpMoeNvfp4GlobalScalesPerExpert) * sizeof(float);
         if (!checked_mul_u64(total_expert_count, kBytesPerExpertScales,
@@ -338,6 +335,7 @@ compute_moe_blob_layout(WarpCodec codec, MoeActivation activation, MoeRouterPoli
 }
 
 std::string serialize_moe_layout_json(const MoeExpertBlobLayout& layout) {
+    const MoeExpertPlanes& planes = layout.planes;
     const nlohmann::json doc{
         {"schema_version", layout.schema_version},
         {"codec", warp_codec_name(layout.codec)},
@@ -349,20 +347,20 @@ std::string serialize_moe_layout_json(const MoeExpertBlobLayout& layout) {
         {"hidden_size", layout.hidden_size},
         {"intermediate_size", layout.intermediate_size},
         {"norm_topk_prob", layout.norm_topk_prob},
-        {"gate_codes_offset", layout.gate_codes_offset},
-        {"gate_codes_bytes", layout.gate_codes_bytes},
-        {"up_codes_offset", layout.up_codes_offset},
-        {"up_codes_bytes", layout.up_codes_bytes},
-        {"gate_up_codes_bytes", layout.gate_up_codes_bytes},
-        {"gate_scales_offset", layout.gate_scales_offset},
-        {"gate_scales_bytes", layout.gate_scales_bytes},
-        {"up_scales_offset", layout.up_scales_offset},
-        {"up_scales_bytes", layout.up_scales_bytes},
-        {"gate_up_scales_bytes", layout.gate_up_scales_bytes},
-        {"down_codes_offset", layout.down_codes_offset},
-        {"down_codes_bytes", layout.down_codes_bytes},
-        {"down_scales_offset", layout.down_scales_offset},
-        {"down_scales_bytes", layout.down_scales_bytes},
+        {"gate_codes_offset", planes.gate_codes_offset},
+        {"gate_codes_bytes", planes.gate_codes_bytes},
+        {"up_codes_offset", planes.up_codes_offset},
+        {"up_codes_bytes", planes.up_codes_bytes},
+        {"gate_up_codes_bytes", planes.gate_up_codes_bytes},
+        {"gate_scales_offset", planes.gate_scales_offset},
+        {"gate_scales_bytes", planes.gate_scales_bytes},
+        {"up_scales_offset", planes.up_scales_offset},
+        {"up_scales_bytes", planes.up_scales_bytes},
+        {"gate_up_scales_bytes", planes.gate_up_scales_bytes},
+        {"down_codes_offset", planes.down_codes_offset},
+        {"down_codes_bytes", planes.down_codes_bytes},
+        {"down_scales_offset", planes.down_scales_offset},
+        {"down_scales_bytes", planes.down_scales_bytes},
         {"payload_bytes", layout.payload_bytes},
         {"tail_pad_bytes", layout.tail_pad_bytes},
         {"blob_stride_bytes", layout.blob_stride_bytes},
@@ -387,17 +385,18 @@ Result<MoeExpertBlobLayout> parse_moe_layout_json(std::string_view json_text) {
     std::string activation_str;
     std::string router_policy_str;
 
-    const bool header_ok = read_required_u32(doc, "schema_version", parsed.schema_version) &&
-                           read_required_string(doc, "codec", codec_str) &&
-                           read_required_string(doc, "activation", activation_str) &&
-                           read_required_string(doc, "router_policy", router_policy_str) &&
-                           read_required_u32(doc, "num_layers", parsed.num_layers) &&
-                           read_required_u32(doc, "num_experts", parsed.num_experts) &&
-                           read_required_u32(doc, "top_k", parsed.top_k) &&
-                           read_required_u32(doc, "hidden_size", parsed.hidden_size) &&
-                           read_required_u32(doc, "intermediate_size", parsed.intermediate_size) &&
-                           read_required_bool(doc, "norm_topk_prob", parsed.norm_topk_prob);
-    if (!header_ok) {
+    if (const bool header_ok =
+            read_required_u32(doc, "schema_version", parsed.schema_version) &&
+            read_required_string(doc, "codec", codec_str) &&
+            read_required_string(doc, "activation", activation_str) &&
+            read_required_string(doc, "router_policy", router_policy_str) &&
+            read_required_u32(doc, "num_layers", parsed.num_layers) &&
+            read_required_u32(doc, "num_experts", parsed.num_experts) &&
+            read_required_u32(doc, "top_k", parsed.top_k) &&
+            read_required_u32(doc, "hidden_size", parsed.hidden_size) &&
+            read_required_u32(doc, "intermediate_size", parsed.intermediate_size) &&
+            read_required_bool(doc, "norm_topk_prob", parsed.norm_topk_prob);
+        !header_ok) {
         return Result<MoeExpertBlobLayout>::failure(
             "experts.layout JSON missing or invalid header fields");
     }
@@ -417,31 +416,31 @@ Result<MoeExpertBlobLayout> parse_moe_layout_json(std::string_view json_text) {
     parsed.activation = *activation;
     parsed.router_policy = *router_policy;
 
-    const bool offsets_ok =
-        read_required_u64(doc, "gate_codes_offset", parsed.gate_codes_offset) &&
-        read_required_u64(doc, "gate_codes_bytes", parsed.gate_codes_bytes) &&
-        read_required_u64(doc, "up_codes_offset", parsed.up_codes_offset) &&
-        read_required_u64(doc, "up_codes_bytes", parsed.up_codes_bytes) &&
-        read_required_u64(doc, "gate_up_codes_bytes", parsed.gate_up_codes_bytes) &&
-        read_required_u64(doc, "gate_scales_offset", parsed.gate_scales_offset) &&
-        read_required_u64(doc, "gate_scales_bytes", parsed.gate_scales_bytes) &&
-        read_required_u64(doc, "up_scales_offset", parsed.up_scales_offset) &&
-        read_required_u64(doc, "up_scales_bytes", parsed.up_scales_bytes) &&
-        read_required_u64(doc, "gate_up_scales_bytes", parsed.gate_up_scales_bytes) &&
-        read_required_u64(doc, "down_codes_offset", parsed.down_codes_offset) &&
-        read_required_u64(doc, "down_codes_bytes", parsed.down_codes_bytes) &&
-        read_required_u64(doc, "down_scales_offset", parsed.down_scales_offset) &&
-        read_required_u64(doc, "down_scales_bytes", parsed.down_scales_bytes) &&
-        read_required_u64(doc, "payload_bytes", parsed.payload_bytes) &&
-        read_required_u64(doc, "tail_pad_bytes", parsed.tail_pad_bytes) &&
-        read_required_u64(doc, "blob_stride_bytes", parsed.blob_stride_bytes) &&
-        read_required_u64(doc, "total_experts_bytes", parsed.total_experts_bytes) &&
-        read_required_u64(doc, "experts_scales_bytes", parsed.experts_scales_bytes) &&
-        read_required_string(doc, "scales_dtype", parsed.scales_dtype) &&
-        read_required_string(doc, "scale_layout", parsed.scale_layout) &&
-        read_required_string(doc, "codes_layout", parsed.codes_layout) &&
-        read_required_u32(doc, "group_size", parsed.group_size);
-    if (!offsets_ok) {
+    if (const bool offsets_ok =
+            read_required_u64(doc, "gate_codes_offset", parsed.planes.gate_codes_offset) &&
+            read_required_u64(doc, "gate_codes_bytes", parsed.planes.gate_codes_bytes) &&
+            read_required_u64(doc, "up_codes_offset", parsed.planes.up_codes_offset) &&
+            read_required_u64(doc, "up_codes_bytes", parsed.planes.up_codes_bytes) &&
+            read_required_u64(doc, "gate_up_codes_bytes", parsed.planes.gate_up_codes_bytes) &&
+            read_required_u64(doc, "gate_scales_offset", parsed.planes.gate_scales_offset) &&
+            read_required_u64(doc, "gate_scales_bytes", parsed.planes.gate_scales_bytes) &&
+            read_required_u64(doc, "up_scales_offset", parsed.planes.up_scales_offset) &&
+            read_required_u64(doc, "up_scales_bytes", parsed.planes.up_scales_bytes) &&
+            read_required_u64(doc, "gate_up_scales_bytes", parsed.planes.gate_up_scales_bytes) &&
+            read_required_u64(doc, "down_codes_offset", parsed.planes.down_codes_offset) &&
+            read_required_u64(doc, "down_codes_bytes", parsed.planes.down_codes_bytes) &&
+            read_required_u64(doc, "down_scales_offset", parsed.planes.down_scales_offset) &&
+            read_required_u64(doc, "down_scales_bytes", parsed.planes.down_scales_bytes) &&
+            read_required_u64(doc, "payload_bytes", parsed.payload_bytes) &&
+            read_required_u64(doc, "tail_pad_bytes", parsed.tail_pad_bytes) &&
+            read_required_u64(doc, "blob_stride_bytes", parsed.blob_stride_bytes) &&
+            read_required_u64(doc, "total_experts_bytes", parsed.total_experts_bytes) &&
+            read_required_u64(doc, "experts_scales_bytes", parsed.experts_scales_bytes) &&
+            read_required_string(doc, "scales_dtype", parsed.scales_dtype) &&
+            read_required_string(doc, "scale_layout", parsed.scale_layout) &&
+            read_required_string(doc, "codes_layout", parsed.codes_layout) &&
+            read_required_u32(doc, "group_size", parsed.group_size);
+        !offsets_ok) {
         return Result<MoeExpertBlobLayout>::failure(
             "experts.layout JSON missing or invalid offset/metadata fields");
     }
@@ -451,10 +450,17 @@ Result<MoeExpertBlobLayout> parse_moe_layout_json(std::string_view json_text) {
             "experts.layout blob_stride_bytes must be a multiple of 4096");
     }
 
-    auto expected_res = compute_moe_blob_layout(
-        parsed.codec, parsed.activation, parsed.router_policy, parsed.num_layers,
-        parsed.num_experts, parsed.top_k, parsed.hidden_size, parsed.intermediate_size,
-        parsed.norm_topk_prob);
+    auto expected_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+        .codec = parsed.codec,
+        .activation = parsed.activation,
+        .router_policy = parsed.router_policy,
+        .num_layers = parsed.num_layers,
+        .num_experts = parsed.num_experts,
+        .top_k = parsed.top_k,
+        .hidden_size = parsed.hidden_size,
+        .intermediate_size = parsed.intermediate_size,
+        .norm_topk_prob = parsed.norm_topk_prob,
+    });
     if (!expected_res.ok()) {
         return Result<MoeExpertBlobLayout>::failure(std::move(expected_res.error));
     }
@@ -510,9 +516,10 @@ Result<std::vector<std::byte>> serialize_moe_prof(const MoeExpertProfile& profil
     };
 
     std::vector<std::byte> out(static_cast<size_t>(total_bytes));
-    std::memcpy(out.data(), &header, sizeof(header));
-    std::memcpy(out.data() + sizeof(header), profile.frequencies.data(),
-                static_cast<size_t>(payload_bytes));
+    const std::span<std::byte> out_span(out);
+    std::memcpy(out_span.data(), &header, sizeof(header));
+    std::memcpy(out_span.subspan(sizeof(header), static_cast<size_t>(payload_bytes)).data(),
+                profile.frequencies.data(), static_cast<size_t>(payload_bytes));
     return Result<std::vector<std::byte>>::success(std::move(out));
 }
 
@@ -567,7 +574,8 @@ Result<MoeExpertProfile> parse_moe_prof(std::span<const std::byte> bytes, uint32
     profile.num_experts = header.num_experts;
     profile.flags = header.flags;
     profile.frequencies.resize(static_cast<size_t>(expected_count));
-    std::memcpy(profile.frequencies.data(), bytes.data() + sizeof(MoeProfHeader),
+    std::memcpy(profile.frequencies.data(),
+                bytes.subspan(sizeof(MoeProfHeader), static_cast<size_t>(payload_bytes)).data(),
                 static_cast<size_t>(payload_bytes));
 
     if (auto valid = validate_profile_values(profile); !valid.ok()) {
@@ -606,8 +614,7 @@ Result<MoeExpertProfile> load_moe_profile_file(const std::filesystem::path& path
 
     const auto file_bytes = static_cast<size_t>(st.st_size);
     std::vector<std::byte> raw(file_bytes);
-    int read_err = 0;
-    if (!read_exact_pread(guard.get(), raw.data(), file_bytes, 0ULL, read_err)) {
+    if (int read_err = 0; !read_exact_pread(guard.get(), raw.data(), file_bytes, 0ULL, read_err)) {
         return Result<MoeExpertProfile>::failure("failed to read MoE profile file: " +
                                                  path.string());
     }

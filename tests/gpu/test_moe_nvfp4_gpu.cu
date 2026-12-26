@@ -338,10 +338,17 @@ void fill_packed_nvfp4_plane(uint8_t* codes_dst, uint8_t* scales_dst, uint64_t r
                                                            int64_t hidden_size,
                                                            int64_t intermediate_size, uint32_t& rng,
                                                            bool include_zero_blocks = true) {
-    auto lay_res = warp::compute_moe_blob_layout(
-        WarpCodec::NVFP4_PLANES, MoeActivation::SwiGlu, MoeRouterPolicy::SoftmaxTopK, 1U,
-        static_cast<uint32_t>(num_experts), static_cast<uint32_t>(top_k),
-        static_cast<uint32_t>(hidden_size), static_cast<uint32_t>(intermediate_size), true);
+    auto lay_res = warp::compute_moe_blob_layout(warp::MoeBlobLayoutSpec{
+        .codec = WarpCodec::NVFP4_PLANES,
+        .activation = MoeActivation::SwiGlu,
+        .router_policy = MoeRouterPolicy::SoftmaxTopK,
+        .num_layers = 1U,
+        .num_experts = static_cast<uint32_t>(num_experts),
+        .top_k = static_cast<uint32_t>(top_k),
+        .hidden_size = static_cast<uint32_t>(hidden_size),
+        .intermediate_size = static_cast<uint32_t>(intermediate_size),
+        .norm_topk_prob = true,
+    });
     EXPECT_TRUE(lay_res.ok()) << lay_res.error;
 
     SyntheticNvfp4Experts out;
@@ -357,16 +364,16 @@ void fill_packed_nvfp4_plane(uint8_t* codes_dst, uint8_t* scales_dst, uint64_t r
     for (int32_t e = 0; e < num_experts; ++e) {
         uint8_t* blob = out.host_blobs.data() + (static_cast<size_t>(e) *
                                                  static_cast<size_t>(out.layout.blob_stride_bytes));
-        fill_packed_nvfp4_plane(blob + out.layout.gate_codes_offset,
-                                blob + out.layout.gate_scales_offset,
+        fill_packed_nvfp4_plane(blob + out.layout.planes.gate_codes_offset,
+                                blob + out.layout.planes.gate_scales_offset,
                                 static_cast<uint64_t>(intermediate_size),
                                 static_cast<uint64_t>(hidden_size), rng, include_zero_blocks);
-        fill_packed_nvfp4_plane(blob + out.layout.up_codes_offset,
-                                blob + out.layout.up_scales_offset,
+        fill_packed_nvfp4_plane(blob + out.layout.planes.up_codes_offset,
+                                blob + out.layout.planes.up_scales_offset,
                                 static_cast<uint64_t>(intermediate_size),
                                 static_cast<uint64_t>(hidden_size), rng, include_zero_blocks);
-        fill_packed_nvfp4_plane(blob + out.layout.down_codes_offset,
-                                blob + out.layout.down_scales_offset,
+        fill_packed_nvfp4_plane(blob + out.layout.planes.down_codes_offset,
+                                blob + out.layout.planes.down_scales_offset,
                                 static_cast<uint64_t>(hidden_size),
                                 static_cast<uint64_t>(intermediate_size), rng, include_zero_blocks);
 
@@ -448,14 +455,14 @@ struct DeqExpertCache {
         const int64_t h = static_cast<int64_t>(experts.layout.hidden_size);
         const int64_t inter = static_cast<int64_t>(experts.layout.intermediate_size);
         Entry ent;
-        ent.gate = dequantize_plane_f64(blob + experts.layout.gate_codes_offset,
-                                        blob + experts.layout.gate_scales_offset,
+        ent.gate = dequantize_plane_f64(blob + experts.layout.planes.gate_codes_offset,
+                                        blob + experts.layout.planes.gate_scales_offset,
                                         static_cast<double>(experts.s_gate(e)), inter, h);
-        ent.up = dequantize_plane_f64(blob + experts.layout.up_codes_offset,
-                                      blob + experts.layout.up_scales_offset,
+        ent.up = dequantize_plane_f64(blob + experts.layout.planes.up_codes_offset,
+                                      blob + experts.layout.planes.up_scales_offset,
                                       static_cast<double>(experts.s_up(e)), inter, h);
-        ent.down = dequantize_plane_f64(blob + experts.layout.down_codes_offset,
-                                        blob + experts.layout.down_scales_offset,
+        ent.down = dequantize_plane_f64(blob + experts.layout.planes.down_codes_offset,
+                                        blob + experts.layout.planes.down_scales_offset,
                                         static_cast<double>(experts.s_down(e)), h, inter);
         return cache.emplace(e, std::move(ent)).first->second;
     }

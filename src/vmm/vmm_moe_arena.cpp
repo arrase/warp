@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <span>
 #include <string>
@@ -18,7 +19,33 @@
 namespace warp {
 namespace {
 
-[[nodiscard]] bool is_valid_moe_config(const MoeArenaConfig& cfg, uint32_t& out_total_experts,
+struct TransitionCtx {
+    VirtualArena& arena;
+    StreamQuiescer* quiescer;
+    const detail::MoeArenaConfigState& cfg;
+    std::mutex& state_mu;
+    bool& slot_table_dirty;
+    std::vector<detail::MoePendingPromotion>& in_flight;
+    detail::MoeArenaRuntimeState& state;
+};
+
+struct SlotRange {
+    size_t begin = 0U;
+    size_t end = 0U;
+};
+
+struct PlannedSwap {
+    uint32_t cold_expert = 0U;
+    uint32_t victim_expert = 0U;
+    size_t slot = 0U;
+};
+
+struct PlannedReloc {
+    size_t src_slot = 0U;
+    size_t dst_slot = 0U;
+};
+
+[[nodiscard]] bool is_valid_moe_config(const MoeArenaConfig& cfg,
                                        uint64_t& out_virtual_bytes) noexcept {
     if (cfg.num_layers == 0U || cfg.num_experts == 0U || cfg.blob_stride_bytes == 0ULL ||
         (cfg.blob_stride_bytes % kPageAlign4K) != 0ULL) {
@@ -46,7 +73,6 @@ namespace {
     if (total_bytes > std::numeric_limits<uint64_t>::max() - (kVmmPageBytes - 1ULL)) {
         return false;
     }
-    out_total_experts = static_cast<uint32_t>(total_experts_u64);
     out_virtual_bytes = align_up_u64(total_bytes, kVmmPageBytes);
     return out_virtual_bytes > 0ULL;
 }
@@ -56,6 +82,43 @@ namespace {
     return d_expert_slot_va != 0ULL || ops.upload_slot_table_async != nullptr ||
            ops.copy_h2d_async != nullptr || ops.copy_d2d_async != nullptr ||
            ops.load_direct_to_vram != nullptr;
+}
+
+[[nodiscard]] size_t cap_slots_for_cfg(const detail::MoeArenaConfigState& cfg,
+                                       size_t pages) noexcept {
+    if (cfg.config.blob_stride_bytes == 0ULL || pages == 0U) {
+        return 0U;
+    }
+    const uint64_t mapped_bytes = static_cast<uint64_t>(pages) * kVmmPageBytes;
+    return static_cast<size_t>(
+        std::min<uint64_t>(cfg.total_experts, mapped_bytes / cfg.config.blob_stride_bytes));
+}
+
+[[nodiscard]] VmmStreamHandle resolve_compute_stream(const MoeArenaConfig& cfg,
+                                                     VmmStreamHandle stream) noexcept {
+    return (stream != nullptr) ? stream : cfg.default_compute_stream;
+}
+
+[[nodiscard]] bool is_slot_in_flight(const TransitionCtx& ctx, size_t slot) noexcept {
+    return std::ranges::any_of(
+        ctx.in_flight,
+        [slot](const detail::MoePendingPromotion& p) noexcept { return p.target_slot == slot; });
+}
+
+[[nodiscard]] bool is_expert_in_flight(const TransitionCtx& ctx, uint32_t expert_idx) noexcept {
+    return std::ranges::any_of(ctx.in_flight,
+                               [expert_idx](const detail::MoePendingPromotion& p) noexcept {
+                                   return p.expert_idx == expert_idx;
+                               });
+}
+
+[[nodiscard]] warp_status_t sync_stream_transition(const VirtualArena& arena,
+                                                   VmmStreamHandle stream) noexcept {
+    const PhysicalPageReservoir* res = arena.reservoir();
+    if (res == nullptr || res->ops().stream_synchronize == nullptr) {
+        return WARP_OK;
+    }
+    return res->ops().stream_synchronize(res->ops().ctx, stream);
 }
 
 // Unmaps strictly tail-first (descending indices) so a partial cuMemUnmap failure preserves the
@@ -73,43 +136,602 @@ namespace {
     return arena.unmap_pages(desc_indices);
 }
 
+// Copies a single expert blob from host-pinned memory or direct storage into `slot`.
+[[nodiscard]] warp_status_t transfer_expert_to_slot(TransitionCtx& ctx, uint32_t expert_idx,
+                                                    size_t slot, VmmStreamHandle stream) noexcept {
+    const std::byte* host_base = nullptr;
+    uint64_t host_bytes = 0ULL;
+    VmmDevicePtr d_slot_va = 0ULL;
+    {
+        const NoexceptMutexLock state_lock(ctx.state_mu);
+        host_base = ctx.state.host_experts_base;
+        host_bytes = ctx.state.host_experts_bytes;
+        d_slot_va = ctx.state.d_expert_slot_va;
+    }
+
+    const MoeArenaConfig& config = ctx.cfg.config;
+    const MoeTransferOps& ops = config.transfer_ops;
+    const VmmDevicePtr dst_va =
+        ctx.cfg.base_va + (static_cast<uint64_t>(slot) * config.blob_stride_bytes);
+    if (config.backing_mode == MoeBackingMode::HybridPinned) {
+        if (ops.copy_h2d_async == nullptr) {
+            return has_active_transfer_backend(ops, d_slot_va) ? WARP_ERR_UNSUPPORTED : WARP_OK;
+        }
+        const uint64_t byte_off = static_cast<uint64_t>(expert_idx) * config.blob_stride_bytes;
+        if (host_base == nullptr || (byte_off + config.blob_stride_bytes) > host_bytes) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return ops.copy_h2d_async(ops.ctx, dst_va, host_base + byte_off,
+                                  static_cast<size_t>(config.blob_stride_bytes), stream);
+    }
+
+    if (ops.load_direct_to_vram == nullptr) {
+        return has_active_transfer_backend(ops, d_slot_va) ? WARP_ERR_UNSUPPORTED : WARP_OK;
+    }
+    const uint32_t layer = expert_idx / config.num_experts;
+    const uint32_t expert = expert_idx % config.num_experts;
+    return ops.load_direct_to_vram(ops.ctx, layer, expert, dst_va,
+                                   static_cast<size_t>(config.blob_stride_bytes), stream);
+}
+
+[[nodiscard]] warp_status_t upload_slot_table_and_sync(TransitionCtx& ctx, VmmDevicePtr d_slot_va,
+                                                       VmmStreamHandle compute_stream) noexcept {
+    const MoeTransferOps& ops = ctx.cfg.config.transfer_ops;
+    if (d_slot_va != 0ULL && ops.upload_slot_table_async != nullptr) {
+        if (const warp_status_t up_st =
+                ops.upload_slot_table_async(ops.ctx, d_slot_va, ctx.state.expert_to_slot.data(),
+                                            ctx.state.expert_to_slot.size(), compute_stream);
+            up_st != WARP_OK) {
+            return up_st;
+        }
+        if (const warp_status_t sync_st = sync_stream_transition(ctx.arena, compute_stream);
+            sync_st != WARP_OK) {
+            return sync_st;
+        }
+    }
+    ctx.slot_table_dirty = false;
+    return WARP_OK;
+}
+
+[[nodiscard]] warp_status_t
+quiesced_upload_and_sync_transition(TransitionCtx& ctx, VmmDevicePtr d_slot_va,
+                                    VmmStreamHandle compute_stream) noexcept {
+    if (ctx.quiescer != nullptr) {
+        return ctx.quiescer->quiesce_and_run([&ctx, d_slot_va, compute_stream]() noexcept {
+            return upload_slot_table_and_sync(ctx, d_slot_va, compute_stream);
+        });
+    }
+    return upload_slot_table_and_sync(ctx, d_slot_va, compute_stream);
+}
+
+// Quiesces streams and destroys pending promotion events targeting slots >= `min_slot_inclusive`.
+void cancel_promotions_transition(TransitionCtx& ctx, size_t min_slot_inclusive) noexcept {
+    if (!std::ranges::any_of(ctx.in_flight,
+                             [min_slot_inclusive](const detail::MoePendingPromotion& p) noexcept {
+                                 return p.target_slot >= min_slot_inclusive;
+                             })) {
+        return;
+    }
+    if (ctx.quiescer != nullptr) {
+        (void)ctx.quiescer->quiesce_and_run([]() noexcept { return WARP_OK; });
+    }
+    const MoeTransferOps& ops = ctx.cfg.config.transfer_ops;
+    size_t write_idx = 0U;
+    for (const detail::MoePendingPromotion p : ctx.in_flight) {
+        if (p.target_slot >= min_slot_inclusive) {
+            if (p.event != nullptr && ops.destroy_event != nullptr) {
+                (void)ops.destroy_event(ops.ctx, p.event);
+            }
+        } else {
+            ctx.in_flight[write_idx++] = p;
+        }
+    }
+    while (ctx.in_flight.size() > write_idx) {
+        ctx.in_flight.pop_back();
+    }
+    const NoexceptMutexLock state_lock(ctx.state_mu);
+    ctx.state.in_flight_count = ctx.in_flight.size();
+}
+
+[[nodiscard]] bool validate_seed_frequencies(std::span<const float> frequencies,
+                                             uint32_t total_experts) noexcept {
+    if (frequencies.empty()) {
+        return true;
+    }
+    if (frequencies.size() != total_experts) {
+        return false;
+    }
+    return std::ranges::all_of(frequencies,
+                               [](float f) noexcept { return std::isfinite(f) && f >= 0.0F; });
+}
+
+[[nodiscard]] warp_status_t
+resize_mapped_pages_transition(TransitionCtx& ctx, size_t& cur_mapped_pages, size_t target_pages) {
+    warp_status_t st = WARP_OK;
+    if (cur_mapped_pages > target_pages) {
+        st = unmap_tail_descending(ctx.arena, cur_mapped_pages, target_pages);
+    } else if (cur_mapped_pages < target_pages) {
+        st = ctx.arena.map_range(cur_mapped_pages, target_pages - cur_mapped_pages);
+    } else {
+        return WARP_OK;
+    }
+    cur_mapped_pages = ctx.arena.mapped_pages();
+    {
+        const std::scoped_lock state_lock(ctx.state_mu);
+        ctx.state.mapped_pages = cur_mapped_pages;
+    }
+    return st;
+}
+
+[[nodiscard]] std::vector<float> build_seed_scores(std::span<const float> frequencies,
+                                                   uint32_t total_experts) {
+    if (!frequencies.empty()) {
+        return std::vector<float>(frequencies.begin(), frequencies.end());
+    }
+    return std::vector<float>(total_experts, 1.0F / static_cast<float>(total_experts));
+}
+
+// Transfers the hottest experts into slots [0 .. hot_count) and enforces cross-stream ordering.
+[[nodiscard]] warp_status_t stage_seed_slots(TransitionCtx& ctx, std::span<const uint32_t> order,
+                                             size_t hot_count, VmmStreamHandle copy_stream,
+                                             VmmStreamHandle compute_stream,
+                                             VmmDevicePtr d_slot_va) noexcept {
+    size_t seeded_count = 0U;
+    for (size_t slot = 0U; slot < hot_count; ++slot) {
+        if (const warp_status_t xfer_st =
+                transfer_expert_to_slot(ctx, order[slot], slot, copy_stream);
+            xfer_st != WARP_OK) {
+            if (seeded_count > 0U && copy_stream != compute_stream) {
+                (void)sync_stream_transition(ctx.arena, copy_stream);
+            }
+            (void)quiesced_upload_and_sync_transition(ctx, d_slot_va, compute_stream);
+            return xfer_st;
+        }
+        ++seeded_count;
+    }
+    // Prevent cross-stream RAW race before exposing slots on compute_stream via d_expert_slot.
+    if (seeded_count > 0U && copy_stream != compute_stream) {
+        return sync_stream_transition(ctx.arena, copy_stream);
+    }
+    return WARP_OK;
+}
+
+[[nodiscard]] std::vector<uint32_t> collect_cold_candidates(const TransitionCtx& ctx,
+                                                            std::span<const float> scores_snap) {
+    std::vector<uint32_t> cold_cands;
+    cold_cands.reserve(ctx.cfg.total_experts);
+    for (uint32_t e = 0U; e < ctx.cfg.total_experts; ++e) {
+        if (ctx.state.expert_to_slot[e] < 0 && !is_expert_in_flight(ctx, e) &&
+            scores_snap[e] > 0.0F) {
+            cold_cands.push_back(e);
+        }
+    }
+    std::ranges::stable_sort(cold_cands, [scores_snap](uint32_t a, uint32_t b) noexcept {
+        return scores_snap[a] > scores_snap[b];
+    });
+    return cold_cands;
+}
+
+[[nodiscard]] std::vector<size_t> collect_free_slots(const TransitionCtx& ctx, size_t cap) {
+    std::vector<size_t> free_slots;
+    free_slots.reserve(cap);
+    for (size_t s = 0U; s < cap; ++s) {
+        if (ctx.state.slot_to_expert[s] < 0 && !is_slot_in_flight(ctx, s)) {
+            free_slots.push_back(s);
+        }
+    }
+    return free_slots;
+}
+
+// Enqueues an async expert copy into `slot` and records a completion event for step-boundary commit.
+[[nodiscard]] warp_status_t stage_one_promotion(TransitionCtx& ctx, uint32_t expert_idx,
+                                                size_t slot, VmmStreamHandle copy_stream) {
+    if (const warp_status_t xfer_st = transfer_expert_to_slot(ctx, expert_idx, slot, copy_stream);
+        xfer_st != WARP_OK) {
+        return xfer_st;
+    }
+    const MoeTransferOps& ops = ctx.cfg.config.transfer_ops;
+    MoeEventHandle ev = nullptr;
+    if (ops.record_event != nullptr) {
+        if (const warp_status_t ev_st = ops.record_event(ops.ctx, copy_stream, &ev);
+            ev_st != WARP_OK) {
+            return ev_st;
+        }
+    }
+    ctx.in_flight.push_back(detail::MoePendingPromotion{
+        .expert_idx = expert_idx,
+        .target_slot = slot,
+        .event = ev,
+    });
+    const std::scoped_lock state_lock(ctx.state_mu);
+    ctx.state.in_flight_count = ctx.in_flight.size();
+    return WARP_OK;
+}
+
+// Phase 1 promotion: fill free slots immediately with zero quiesce overhead.
+[[nodiscard]] VmmOutcome<size_t> stage_free_slot_promotions(TransitionCtx& ctx,
+                                                            std::span<const uint32_t> cold_cands,
+                                                            std::span<const size_t> free_slots,
+                                                            size_t budget,
+                                                            VmmStreamHandle copy_stream) {
+    const size_t count = std::min({free_slots.size(), cold_cands.size(), budget});
+    for (size_t i = 0U; i < count; ++i) {
+        if (const warp_status_t st =
+                stage_one_promotion(ctx, cold_cands[i], free_slots[i], copy_stream);
+            st != WARP_OK) {
+            return VmmOutcome<size_t>::failure(st, "MoeArena failed to stage free-slot promotion");
+        }
+    }
+    return VmmOutcome<size_t>::success(count);
+}
+
+// Selects coldest resident victims whose scores are beaten by cold candidates above hysteresis.
+[[nodiscard]] std::vector<PlannedSwap> plan_victim_swaps(const TransitionCtx& ctx,
+                                                         std::span<const uint32_t> cold_remaining,
+                                                         std::span<const float> scores_snap,
+                                                         size_t cap, size_t max_swaps) {
+    struct HotVictim {
+        uint32_t expert_idx = 0U;
+        size_t slot = 0U;
+        float score = 0.0F;
+    };
+    std::vector<HotVictim> hot_victims;
+    hot_victims.reserve(cap);
+    for (size_t s = 0U; s < cap; ++s) {
+        if (ctx.state.slot_to_expert[s] >= 0) {
+            const auto e = static_cast<uint32_t>(ctx.state.slot_to_expert[s]);
+            hot_victims.push_back(HotVictim{.expert_idx = e, .slot = s, .score = scores_snap[e]});
+        }
+    }
+    std::ranges::sort(hot_victims, [](const HotVictim& a, const HotVictim& b) noexcept {
+        if (a.score != b.score) {
+            return a.score < b.score;
+        }
+        return a.slot > b.slot;
+    });
+
+    const float hysteresis = ctx.cfg.config.hysteresis_ratio;
+    const size_t limit = std::min({hot_victims.size(), cold_remaining.size(), max_swaps});
+    std::vector<PlannedSwap> swaps;
+    swaps.reserve(limit);
+    for (size_t i = 0U; i < limit; ++i) {
+        const uint32_t cand = cold_remaining[i];
+        if (scores_snap[cand] <= (hot_victims[i].score * hysteresis)) {
+            break;
+        }
+        swaps.push_back(PlannedSwap{
+            .cold_expert = cand,
+            .victim_expert = hot_victims[i].expert_idx,
+            .slot = hot_victims[i].slot,
+        });
+    }
+    return swaps;
+}
+
+// Phase 2 promotion: evict victims to -1, quiesce compute_stream, then stage replacements.
+[[nodiscard]] VmmOutcome<size_t>
+execute_victim_swaps(TransitionCtx& ctx, std::span<const PlannedSwap> swaps, VmmDevicePtr d_slot_va,
+                     VmmStreamHandle copy_stream, VmmStreamHandle compute_stream) {
+    {
+        const std::scoped_lock state_lock(ctx.state_mu);
+        for (const PlannedSwap& sw : swaps) {
+            ctx.state.expert_to_slot[sw.victim_expert] = -1;
+            ctx.state.slot_to_expert[sw.slot] = -1;
+            --ctx.state.hot_expert_count;
+            ++ctx.state.eviction_count;
+        }
+    }
+    ctx.slot_table_dirty = true;
+    if (const warp_status_t q_st =
+            quiesced_upload_and_sync_transition(ctx, d_slot_va, compute_stream);
+        q_st != WARP_OK) {
+        return VmmOutcome<size_t>::failure(
+            q_st, "MoeArena failed to quiesce and upload slot table before victim eviction");
+    }
+    size_t staged = 0U;
+    for (const PlannedSwap& sw : swaps) {
+        if (const warp_status_t st = stage_one_promotion(ctx, sw.cold_expert, sw.slot, copy_stream);
+            st != WARP_OK) {
+            return VmmOutcome<size_t>::failure(
+                st, "MoeArena failed to stage victim-replacement promotion");
+        }
+        ++staged;
+    }
+    return VmmOutcome<size_t>::success(staged);
+}
+
+[[nodiscard]] warp_status_t query_promotion_done(const MoeTransferOps& ops, MoeEventHandle event,
+                                                 bool& out_done) noexcept {
+    out_done = true;
+    if (event != nullptr && ops.query_event != nullptr) {
+        return ops.query_event(ops.ctx, event, &out_done);
+    }
+    return WARP_OK;
+}
+
+[[nodiscard]] bool commit_ready_promotion(TransitionCtx& ctx, const detail::MoePendingPromotion& p,
+                                          size_t cap) {
+    const MoeTransferOps& ops = ctx.cfg.config.transfer_ops;
+    if (p.event != nullptr && ops.destroy_event != nullptr) {
+        (void)ops.destroy_event(ops.ctx, p.event);
+    }
+    if (p.target_slot >= cap || ctx.state.slot_to_expert[p.target_slot] >= 0 ||
+        ctx.state.expert_to_slot[p.expert_idx] >= 0) {
+        return false;
+    }
+    {
+        const std::scoped_lock state_lock(ctx.state_mu);
+        ctx.state.expert_to_slot[p.expert_idx] = static_cast<int32_t>(p.target_slot);
+        ctx.state.slot_to_expert[p.target_slot] = static_cast<int32_t>(p.expert_idx);
+        ++ctx.state.hot_expert_count;
+        ++ctx.state.promotion_commit_count;
+    }
+    ctx.slot_table_dirty = true;
+    return true;
+}
+
+[[nodiscard]] std::vector<size_t>
+collect_tail_occupied_slots(std::span<const int32_t> slot_to_expert, SlotRange tail_range) {
+    std::vector<size_t> tail_occupied;
+    tail_occupied.reserve(tail_range.end - tail_range.begin);
+    for (size_t s = tail_range.begin; s < tail_range.end; ++s) {
+        if (slot_to_expert[s] >= 0) {
+            tail_occupied.push_back(s);
+        }
+    }
+    return tail_occupied;
+}
+
+// Plans D2D compaction of the hottest tail experts into free interior slots before tail unmap.
+[[nodiscard]] std::vector<PlannedReloc> plan_tail_relocations(const TransitionCtx& ctx,
+                                                              std::vector<size_t> tail_occupied,
+                                                              std::span<const float> scores_snap,
+                                                              size_t new_cap) {
+    if (ctx.cfg.config.transfer_ops.copy_d2d_async == nullptr || tail_occupied.empty() ||
+        new_cap == 0U) {
+        return {};
+    }
+    const auto& slot_to_expert = ctx.state.slot_to_expert;
+    std::ranges::stable_sort(tail_occupied,
+                             [&slot_to_expert, scores_snap](size_t sa, size_t sb) noexcept {
+                                 return scores_snap[static_cast<size_t>(slot_to_expert[sa])] >
+                                        scores_snap[static_cast<size_t>(slot_to_expert[sb])];
+                             });
+    std::vector<size_t> interior_free;
+    for (size_t f = 0U; f < new_cap; ++f) {
+        if (slot_to_expert[f] < 0 && !is_slot_in_flight(ctx, f)) {
+            interior_free.push_back(f);
+        }
+    }
+    const size_t reloc_count = std::min(tail_occupied.size(), interior_free.size());
+    std::vector<PlannedReloc> relocs;
+    relocs.reserve(reloc_count);
+    for (size_t i = 0U; i < reloc_count; ++i) {
+        relocs.push_back(PlannedReloc{.src_slot = tail_occupied[i], .dst_slot = interior_free[i]});
+    }
+    return relocs;
+}
+
+[[nodiscard]] size_t enqueue_tail_d2d_relocations(const TransitionCtx& ctx,
+                                                  std::span<const PlannedReloc> relocs,
+                                                  VmmStreamHandle compute_stream) noexcept {
+    const MoeArenaConfig& config = ctx.cfg.config;
+    const MoeTransferOps& ops = config.transfer_ops;
+    size_t completed_relocs = 0U;
+    for (const PlannedReloc& r : relocs) {
+        const VmmDevicePtr dst_va =
+            ctx.cfg.base_va + (static_cast<uint64_t>(r.dst_slot) * config.blob_stride_bytes);
+        const VmmDevicePtr src_va =
+            ctx.cfg.base_va + (static_cast<uint64_t>(r.src_slot) * config.blob_stride_bytes);
+        if (ops.copy_d2d_async(ops.ctx, dst_va, src_va,
+                               static_cast<size_t>(config.blob_stride_bytes),
+                               compute_stream) != WARP_OK) {
+            break;
+        }
+        ++completed_relocs;
+    }
+    return completed_relocs;
+}
+
+void commit_tail_relocs_and_evictions(TransitionCtx& ctx, std::span<const PlannedReloc> relocs,
+                                      size_t completed_relocs, SlotRange tail_range) noexcept {
+    const NoexceptMutexLock state_lock(ctx.state_mu);
+    for (size_t i = 0U; i < completed_relocs; ++i) {
+        const PlannedReloc& r = relocs[i];
+        const int32_t expert_idx = ctx.state.slot_to_expert[r.src_slot];
+        ctx.state.slot_to_expert[r.dst_slot] = expert_idx;
+        ctx.state.expert_to_slot[static_cast<size_t>(expert_idx)] =
+            static_cast<int32_t>(r.dst_slot);
+        ctx.state.slot_to_expert[r.src_slot] = -1;
+        ctx.slot_table_dirty = true;
+    }
+    for (size_t s = tail_range.begin; s < tail_range.end; ++s) {
+        if (ctx.state.slot_to_expert[s] >= 0) {
+            const auto expert_idx = static_cast<size_t>(ctx.state.slot_to_expert[s]);
+            ctx.state.expert_to_slot[expert_idx] = -1;
+            ctx.state.slot_to_expert[s] = -1;
+            --ctx.state.hot_expert_count;
+            ++ctx.state.eviction_count;
+            ctx.slot_table_dirty = true;
+        }
+    }
+}
+
+[[nodiscard]] warp_status_t upload_and_sync_after_retract(TransitionCtx& ctx,
+                                                          VmmDevicePtr d_slot_va,
+                                                          VmmStreamHandle compute_stream,
+                                                          size_t completed_relocs) noexcept {
+    const MoeTransferOps& ops = ctx.cfg.config.transfer_ops;
+    const bool has_upload = (d_slot_va != 0ULL && ops.upload_slot_table_async != nullptr);
+    bool did_upload = false;
+    if (ctx.slot_table_dirty && has_upload) {
+        if (const warp_status_t up_st =
+                ops.upload_slot_table_async(ops.ctx, d_slot_va, ctx.state.expert_to_slot.data(),
+                                            ctx.state.expert_to_slot.size(), compute_stream);
+            up_st != WARP_OK) {
+            if (completed_relocs > 0U) {
+                (void)sync_stream_transition(ctx.arena, compute_stream);
+            }
+            return up_st;
+        }
+        did_upload = true;
+    }
+    ctx.slot_table_dirty = false;
+    if (completed_relocs > 0U || did_upload) {
+        return sync_stream_transition(ctx.arena, compute_stream);
+    }
+    return WARP_OK;
+}
+
+// Runs D2D compaction, tail slot eviction, slot-table upload, and stream sync while quiesced.
+[[nodiscard]] warp_status_t
+run_relocations_and_evict_tail(TransitionCtx& ctx, std::span<const PlannedReloc> relocs,
+                               SlotRange tail_range, VmmDevicePtr d_slot_va,
+                               VmmStreamHandle compute_stream) noexcept {
+    const size_t completed_relocs = enqueue_tail_d2d_relocations(ctx, relocs, compute_stream);
+    commit_tail_relocs_and_evictions(ctx, relocs, completed_relocs, tail_range);
+    return upload_and_sync_after_retract(ctx, d_slot_va, compute_stream, completed_relocs);
+}
+
+// Retracts mapped tail pages onto PROT_READ Zero-Page after quiescing and evicting tail slots.
+[[nodiscard]] warp_status_t retract_tail_pages_transition(TransitionCtx& ctx, size_t target_pages,
+                                                          VmmStreamHandle compute_stream) {
+    compute_stream = resolve_compute_stream(ctx.cfg.config, compute_stream);
+    if (const warp_status_t ready = detail::check_arena_ready(ctx.arena); ready != WARP_OK) {
+        return ready;
+    }
+
+    size_t cur_mapped_pages = 0U;
+    VmmDevicePtr d_slot_va = 0ULL;
+    std::vector<float> scores_snap;
+    {
+        const std::scoped_lock state_lock(ctx.state_mu);
+        cur_mapped_pages = ctx.state.mapped_pages;
+        d_slot_va = ctx.state.d_expert_slot_va;
+        scores_snap = ctx.state.scores;
+    }
+    if (target_pages >= cur_mapped_pages) {
+        return WARP_OK;
+    }
+
+    const SlotRange tail_range{
+        .begin = cap_slots_for_cfg(ctx.cfg, target_pages),
+        .end = cap_slots_for_cfg(ctx.cfg, cur_mapped_pages),
+    };
+    cancel_promotions_transition(ctx, tail_range.begin);
+
+    const std::vector<size_t> tail_occupied =
+        collect_tail_occupied_slots(ctx.state.slot_to_expert, tail_range);
+    const std::vector<PlannedReloc> relocs =
+        plan_tail_relocations(ctx, tail_occupied, scores_snap, tail_range.begin);
+
+    if (!tail_occupied.empty() || ctx.slot_table_dirty) {
+        const std::span<const PlannedReloc> relocs_span(relocs);
+        const warp_status_t q_st =
+            (ctx.quiescer != nullptr)
+                ? ctx.quiescer->quiesce_and_run(
+                      [&ctx, relocs_span, tail_range, d_slot_va, compute_stream]() noexcept {
+                          return run_relocations_and_evict_tail(ctx, relocs_span, tail_range,
+                                                                d_slot_va, compute_stream);
+                      })
+                : run_relocations_and_evict_tail(ctx, relocs_span, tail_range, d_slot_va,
+                                                 compute_stream);
+        if (q_st != WARP_OK) {
+            return q_st;
+        }
+    }
+
+    const warp_status_t unmap_st = unmap_tail_descending(ctx.arena, cur_mapped_pages, target_pages);
+    const size_t after_mapped = ctx.arena.mapped_pages();
+    {
+        const std::scoped_lock state_lock(ctx.state_mu);
+        ctx.state.mapped_pages = after_mapped;
+    }
+    return unmap_st;
+}
+
+[[nodiscard]] warp_status_t enqueue_single_batch_copy(const MoeArena& arena,
+                                                      const MoeStreamCopyItem& item,
+                                                      uint64_t blob_stride_bytes,
+                                                      bool backend_active,
+                                                      VmmStreamHandle copy_stream) noexcept {
+    const MoeArenaConfig& cfg = arena.config();
+    if (item.layer >= cfg.num_layers || item.expert >= cfg.num_experts || item.dst_va == 0ULL) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    const MoeTransferOps& ops = cfg.transfer_ops;
+    if (cfg.backing_mode == MoeBackingMode::HybridPinned) {
+        if (ops.copy_h2d_async == nullptr) {
+            return backend_active ? WARP_ERR_UNSUPPORTED : WARP_OK;
+        }
+        const std::byte* src = arena.host_expert_ptr(item.layer, item.expert);
+        if (src == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return ops.copy_h2d_async(ops.ctx, item.dst_va, src, static_cast<size_t>(blob_stride_bytes),
+                                  copy_stream);
+    }
+    if (ops.load_direct_to_vram == nullptr) {
+        return backend_active ? WARP_ERR_UNSUPPORTED : WARP_OK;
+    }
+    return ops.load_direct_to_vram(ops.ctx, item.layer, item.expert, item.dst_va,
+                                   static_cast<size_t>(blob_stride_bytes), copy_stream);
+}
+
 } // namespace
 
 // ---- MoeArena ----
 
 MoeArena::MoeArena(PrivateTag, VirtualArena arena, StreamQuiescer& quiescer,
                    const MoeArenaConfig& config, size_t max_pages)
-    : arena_(std::move(arena)), quiescer_(&quiescer), num_layers_(config.num_layers),
-      num_experts_(config.num_experts), total_experts_(config.num_layers * config.num_experts),
-      blob_stride_bytes_(config.blob_stride_bytes), backing_mode_(config.backing_mode),
-      ewma_decay_(config.ewma_decay), hysteresis_ratio_(config.hysteresis_ratio),
-      max_in_flight_promotions_(config.max_in_flight_promotions),
-      default_compute_stream_(config.default_compute_stream), transfer_ops_(config.transfer_ops),
-      base_va_(arena_.base_va()), reserved_bytes_(arena_.reserved_bytes()),
-      usable_bytes_(arena_.usable_bytes()), total_virtual_pages_(arena_.usable_pages()),
-      host_experts_base_(config.host_experts_base), host_experts_bytes_(config.host_experts_bytes),
-      d_expert_slot_va_(config.d_expert_slot_va), min_pages_(config.min_pages),
-      max_pages_(max_pages), expert_to_slot_(total_experts_, -1),
-      slot_to_expert_(total_experts_, -1), scores_(total_experts_, 0.0F) {
-    in_flight_.reserve(max_in_flight_promotions_);
+    : arena_(std::move(arena)), quiescer_(&quiescer),
+      cfg_{
+          .config = config,
+          .total_experts = config.num_layers * config.num_experts,
+          .base_va = arena_.base_va(),
+      },
+      state_{
+          .host_experts_base = config.host_experts_base,
+          .host_experts_bytes = config.host_experts_bytes,
+          .d_expert_slot_va = config.d_expert_slot_va,
+          .min_pages = config.min_pages,
+          .max_pages = max_pages,
+          .mapped_pages = 0U,
+          .hot_expert_count = 0U,
+          .in_flight_count = 0U,
+          .eviction_count = 0ULL,
+          .promotion_commit_count = 0ULL,
+          .expert_to_slot = std::vector<int32_t>(cfg_.total_experts, -1),
+          .slot_to_expert = std::vector<int32_t>(cfg_.total_experts, -1),
+          .scores = std::vector<float>(cfg_.total_experts, 0.0F),
+      } {
+    in_flight_.reserve(cfg_.config.max_in_flight_promotions);
 }
 
 MoeArena::~MoeArena() noexcept {
     const NoexceptMutexLock transition_lock(transition_mu_);
-    cancel_promotions_transition(0U);
+    TransitionCtx ctx{
+        .arena = arena_,
+        .quiescer = quiescer_,
+        .cfg = cfg_,
+        .state_mu = state_mu_,
+        .slot_table_dirty = slot_table_dirty_,
+        .in_flight = in_flight_,
+        .state = state_,
+    };
+    cancel_promotions_transition(ctx, 0U);
     arena_.reset();
     const NoexceptMutexLock state_lock(state_mu_);
-    mapped_pages_ = 0U;
-    hot_expert_count_ = 0U;
-    in_flight_count_ = 0U;
+    state_.mapped_pages = 0U;
+    state_.hot_expert_count = 0U;
+    state_.in_flight_count = 0U;
 }
 
 VmmOutcome<std::unique_ptr<MoeArena>> MoeArena::create(PhysicalPageReservoir& reservoir,
                                                        StreamQuiescer& quiescer,
                                                        const MoeArenaConfig& config) {
-    uint32_t total_experts = 0U;
     uint64_t virtual_bytes = 0ULL;
-    if (!is_valid_moe_config(config, total_experts, virtual_bytes)) {
+    if (!is_valid_moe_config(config, virtual_bytes)) {
         return VmmOutcome<std::unique_ptr<MoeArena>>::failure(
             WARP_ERR_INVALID_ARG, "invalid MoeArenaConfig dimensions or policy parameters");
     }
@@ -130,125 +752,24 @@ VmmOutcome<std::unique_ptr<MoeArena>> MoeArena::create(PhysicalPageReservoir& re
             WARP_ERR_INVALID_ARG, "MoeArenaConfig min_pages exceeds max_pages");
     }
 
-    (void)total_experts;
     return VmmOutcome<std::unique_ptr<MoeArena>>::success(std::make_unique<MoeArena>(
         PrivateTag{}, std::move(*arena_out.value), quiescer, config, max_pages));
-}
-
-bool MoeArena::is_slot_in_flight_transition(size_t slot) const noexcept {
-    return std::ranges::any_of(
-        in_flight_, [slot](const PendingPromotion& p) noexcept { return p.target_slot == slot; });
-}
-
-bool MoeArena::is_expert_in_flight_transition(uint32_t expert_idx) const noexcept {
-    return std::ranges::any_of(in_flight_, [expert_idx](const PendingPromotion& p) noexcept {
-        return p.expert_idx == expert_idx;
-    });
-}
-
-warp_status_t MoeArena::sync_stream_transition(VmmStreamHandle stream) const noexcept {
-    const PhysicalPageReservoir* res = arena_.reservoir();
-    if (res == nullptr || res->ops().stream_synchronize == nullptr) {
-        return WARP_OK;
-    }
-    return res->ops().stream_synchronize(res->ops().ctx, stream);
-}
-
-warp_status_t MoeArena::transfer_expert_to_slot_transition(uint32_t expert_idx, size_t slot,
-                                                           VmmStreamHandle stream) noexcept {
-    const std::byte* host_base = nullptr;
-    uint64_t host_bytes = 0ULL;
-    VmmDevicePtr d_slot_va = 0ULL;
-    {
-        const NoexceptMutexLock state_lock(state_mu_);
-        host_base = host_experts_base_;
-        host_bytes = host_experts_bytes_;
-        d_slot_va = d_expert_slot_va_;
-    }
-
-    const VmmDevicePtr dst_va = base_va_ + (static_cast<uint64_t>(slot) * blob_stride_bytes_);
-    if (backing_mode_ == MoeBackingMode::HybridPinned) {
-        if (transfer_ops_.copy_h2d_async == nullptr) {
-            return has_active_transfer_backend(transfer_ops_, d_slot_va) ? WARP_ERR_UNSUPPORTED
-                                                                         : WARP_OK;
-        }
-        const uint64_t byte_off = static_cast<uint64_t>(expert_idx) * blob_stride_bytes_;
-        if (host_base == nullptr || (byte_off + blob_stride_bytes_) > host_bytes) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        return transfer_ops_.copy_h2d_async(transfer_ops_.ctx, dst_va, host_base + byte_off,
-                                            static_cast<size_t>(blob_stride_bytes_), stream);
-    }
-
-    if (transfer_ops_.load_direct_to_vram == nullptr) {
-        return has_active_transfer_backend(transfer_ops_, d_slot_va) ? WARP_ERR_UNSUPPORTED
-                                                                     : WARP_OK;
-    }
-    const uint32_t layer = expert_idx / num_experts_;
-    const uint32_t expert = expert_idx % num_experts_;
-    return transfer_ops_.load_direct_to_vram(transfer_ops_.ctx, layer, expert, dst_va,
-                                             static_cast<size_t>(blob_stride_bytes_), stream);
-}
-
-warp_status_t
-MoeArena::quiesced_upload_and_sync_transition(VmmDevicePtr d_slot_va,
-                                              VmmStreamHandle compute_stream) noexcept {
-    const bool has_upload = (d_slot_va != 0ULL && transfer_ops_.upload_slot_table_async != nullptr);
-    auto run_upload = [this, d_slot_va, compute_stream, has_upload]() noexcept -> warp_status_t {
-        if (has_upload) {
-            if (const warp_status_t up_st = transfer_ops_.upload_slot_table_async(
-                    transfer_ops_.ctx, d_slot_va, expert_to_slot_.data(), expert_to_slot_.size(),
-                    compute_stream);
-                up_st != WARP_OK) {
-                return up_st;
-            }
-            if (const warp_status_t sync_st = sync_stream_transition(compute_stream);
-                sync_st != WARP_OK) {
-                return sync_st;
-            }
-        }
-        slot_table_dirty_ = false;
-        return WARP_OK;
-    };
-    if (quiescer_ != nullptr) {
-        return quiescer_->quiesce_and_run(run_upload);
-    }
-    return run_upload();
-}
-
-void MoeArena::cancel_promotions_transition(size_t min_slot_inclusive) noexcept {
-    const bool any_cancelled =
-        std::ranges::any_of(in_flight_, [min_slot_inclusive](const PendingPromotion& p) noexcept {
-            return p.target_slot >= min_slot_inclusive;
-        });
-    if (!any_cancelled) {
-        return;
-    }
-    if (quiescer_ != nullptr) {
-        (void)quiescer_->quiesce_and_run([]() noexcept { return WARP_OK; });
-    }
-    size_t write_idx = 0U;
-    for (const PendingPromotion p : in_flight_) {
-        if (p.target_slot >= min_slot_inclusive) {
-            if (p.event != nullptr && transfer_ops_.destroy_event != nullptr) {
-                (void)transfer_ops_.destroy_event(transfer_ops_.ctx, p.event);
-            }
-        } else {
-            in_flight_[write_idx++] = p;
-        }
-    }
-    while (in_flight_.size() > write_idx) {
-        in_flight_.pop_back();
-    }
-    const NoexceptMutexLock state_lock(state_mu_);
-    in_flight_count_ = in_flight_.size();
 }
 
 warp_status_t MoeArena::seed_from_profile(std::span<const float> frequencies, size_t initial_pages,
                                           VmmStreamHandle copy_stream,
                                           VmmStreamHandle compute_stream) {
     const std::scoped_lock transition_lock(transition_mu_);
-    compute_stream = resolve_compute_stream(compute_stream);
+    TransitionCtx ctx{
+        .arena = arena_,
+        .quiescer = quiescer_,
+        .cfg = cfg_,
+        .state_mu = state_mu_,
+        .slot_table_dirty = slot_table_dirty_,
+        .in_flight = in_flight_,
+        .state = state_,
+    };
+    compute_stream = resolve_compute_stream(cfg_.config, compute_stream);
     if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return ready;
     }
@@ -259,147 +780,99 @@ warp_status_t MoeArena::seed_from_profile(std::span<const float> frequencies, si
     VmmDevicePtr d_slot_va = 0ULL;
     {
         const std::scoped_lock state_lock(state_mu_);
-        cur_max_pages = max_pages_;
-        cur_mapped_pages = mapped_pages_;
-        prev_hot_count = hot_expert_count_;
-        d_slot_va = d_expert_slot_va_;
+        cur_max_pages = state_.max_pages;
+        cur_mapped_pages = state_.mapped_pages;
+        prev_hot_count = state_.hot_expert_count;
+        d_slot_va = state_.d_expert_slot_va;
     }
 
-    if (initial_pages > cur_max_pages || initial_pages > arena_.usable_pages()) {
+    if (initial_pages > cur_max_pages || initial_pages > arena_.usable_pages() ||
+        !validate_seed_frequencies(frequencies, cfg_.total_experts)) {
         return WARP_ERR_INVALID_ARG;
     }
-    if (!frequencies.empty()) {
-        if (frequencies.size() != total_experts_) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        for (const float f : frequencies) {
-            if (!std::isfinite(f) || f < 0.0F) {
-                return WARP_ERR_INVALID_ARG;
-            }
-        }
-    }
 
-    cancel_promotions_transition(0U);
-
-    // Clear resident mappings before shrinking or overwriting live slots.
+    cancel_promotions_transition(ctx, 0U);
     {
         const std::scoped_lock state_lock(state_mu_);
-        std::ranges::fill(expert_to_slot_, -1);
-        std::ranges::fill(slot_to_expert_, -1);
-        hot_expert_count_ = 0U;
+        std::ranges::fill(state_.expert_to_slot, -1);
+        std::ranges::fill(state_.slot_to_expert, -1);
+        state_.hot_expert_count = 0U;
     }
     slot_table_dirty_ = true;
 
     // On live re-seed or page shrink, upload cleared -1s and quiesce before overwriting/unmapping.
     if (prev_hot_count > 0U || cur_mapped_pages > initial_pages) {
         if (const warp_status_t q_st =
-                quiesced_upload_and_sync_transition(d_slot_va, compute_stream);
+                quiesced_upload_and_sync_transition(ctx, d_slot_va, compute_stream);
             q_st != WARP_OK) {
             return q_st;
         }
     }
 
-    if (cur_mapped_pages > initial_pages) {
-        const warp_status_t unmap_st =
-            unmap_tail_descending(arena_, cur_mapped_pages, initial_pages);
-        cur_mapped_pages = arena_.mapped_pages();
-        {
-            const std::scoped_lock state_lock(state_mu_);
-            mapped_pages_ = cur_mapped_pages;
-        }
-        if (unmap_st != WARP_OK) {
-            return unmap_st;
-        }
-    } else if (cur_mapped_pages < initial_pages) {
-        const warp_status_t map_st =
-            arena_.map_range(cur_mapped_pages, initial_pages - cur_mapped_pages);
-        cur_mapped_pages = arena_.mapped_pages();
-        {
-            const std::scoped_lock state_lock(state_mu_);
-            mapped_pages_ = cur_mapped_pages;
-        }
-        if (map_st != WARP_OK) {
-            return map_st;
-        }
+    if (const warp_status_t resize_st =
+            resize_mapped_pages_transition(ctx, cur_mapped_pages, initial_pages);
+        resize_st != WARP_OK) {
+        return resize_st;
     }
 
-    std::vector<float> scores_snap(total_experts_, 0.0F);
-    if (!frequencies.empty()) {
-        std::ranges::copy(frequencies, scores_snap.begin());
-    } else {
-        const float uniform = 1.0F / static_cast<float>(total_experts_);
-        std::ranges::fill(scores_snap, uniform);
-    }
+    const std::vector<float> scores_snap = build_seed_scores(frequencies, cfg_.total_experts);
     {
         const std::scoped_lock state_lock(state_mu_);
-        scores_ = scores_snap;
+        state_.scores = scores_snap;
     }
 
-    std::vector<uint32_t> order(total_experts_);
+    std::vector<uint32_t> order(cfg_.total_experts);
     std::iota(order.begin(), order.end(), 0U);
     std::ranges::stable_sort(order, [&scores_snap](uint32_t a, uint32_t b) noexcept {
         return scores_snap[a] > scores_snap[b];
     });
 
-    const size_t hot_count = std::min<size_t>(total_experts_, cap_slots(cur_mapped_pages));
-    size_t seeded_count = 0U;
-    for (size_t slot = 0U; slot < hot_count; ++slot) {
-        const uint32_t expert_idx = order[slot];
-        if (const warp_status_t xfer_st =
-                transfer_expert_to_slot_transition(expert_idx, slot, copy_stream);
-            xfer_st != WARP_OK) {
-            if (seeded_count > 0U && copy_stream != compute_stream) {
-                (void)sync_stream_transition(copy_stream);
-            }
-            (void)quiesced_upload_and_sync_transition(d_slot_va, compute_stream);
-            return xfer_st;
-        }
-        ++seeded_count;
-    }
-
-    // Prevent cross-stream RAW race: finish seed DMAs on copy_stream before exposing slots on
-    // compute_stream via d_expert_slot.
-    if (seeded_count > 0U && copy_stream != compute_stream) {
-        if (const warp_status_t sync_st = sync_stream_transition(copy_stream); sync_st != WARP_OK) {
-            return sync_st;
-        }
+    const size_t hot_count =
+        std::min<size_t>(cfg_.total_experts, cap_slots_for_cfg(cfg_, cur_mapped_pages));
+    if (const warp_status_t stage_st =
+            stage_seed_slots(ctx, order, hot_count, copy_stream, compute_stream, d_slot_va);
+        stage_st != WARP_OK) {
+        return stage_st;
     }
 
     {
         const std::scoped_lock state_lock(state_mu_);
-        for (size_t slot = 0U; slot < seeded_count; ++slot) {
+        for (size_t slot = 0U; slot < hot_count; ++slot) {
             const uint32_t expert_idx = order[slot];
-            expert_to_slot_[expert_idx] = static_cast<int32_t>(slot);
-            slot_to_expert_[slot] = static_cast<int32_t>(expert_idx);
+            state_.expert_to_slot[expert_idx] = static_cast<int32_t>(slot);
+            state_.slot_to_expert[slot] = static_cast<int32_t>(expert_idx);
         }
-        hot_expert_count_ = seeded_count;
+        state_.hot_expert_count = hot_count;
     }
 
     slot_table_dirty_ = true;
-    return quiesced_upload_and_sync_transition(d_slot_va, compute_stream);
+    return quiesced_upload_and_sync_transition(ctx, d_slot_va, compute_stream);
 }
 
 warp_status_t MoeArena::record_activations(std::span<const uint32_t> counts_per_expert) {
-    if (counts_per_expert.size() != total_experts_) {
+    if (counts_per_expert.size() != cfg_.total_experts) {
         return WARP_ERR_INVALID_ARG;
     }
+    const float decay = cfg_.config.ewma_decay;
     const std::scoped_lock state_lock(state_mu_);
-    for (size_t e = 0U; e < total_experts_; ++e) {
-        scores_[e] = (ewma_decay_ * scores_[e]) + static_cast<float>(counts_per_expert[e]);
+    for (size_t e = 0U; e < cfg_.total_experts; ++e) {
+        state_.scores[e] = (decay * state_.scores[e]) + static_cast<float>(counts_per_expert[e]);
     }
     return WARP_OK;
 }
 
 warp_status_t MoeArena::record_layer_activations(uint32_t layer,
                                                  std::span<const uint32_t> counts_per_expert) {
-    if (layer >= num_layers_ || counts_per_expert.size() != num_experts_) {
+    const uint32_t num_experts = cfg_.config.num_experts;
+    if (layer >= cfg_.config.num_layers || counts_per_expert.size() != num_experts) {
         return WARP_ERR_INVALID_ARG;
     }
+    const float decay = cfg_.config.ewma_decay;
     const std::scoped_lock state_lock(state_mu_);
-    const size_t base = static_cast<size_t>(layer) * static_cast<size_t>(num_experts_);
-    for (size_t i = 0U; i < num_experts_; ++i) {
-        scores_[base + i] =
-            (ewma_decay_ * scores_[base + i]) + static_cast<float>(counts_per_expert[i]);
+    const size_t base = static_cast<size_t>(layer) * static_cast<size_t>(num_experts);
+    for (size_t i = 0U; i < num_experts; ++i) {
+        state_.scores[base + i] =
+            (decay * state_.scores[base + i]) + static_cast<float>(counts_per_expert[i]);
     }
     return WARP_OK;
 }
@@ -407,163 +880,61 @@ warp_status_t MoeArena::record_layer_activations(uint32_t layer,
 VmmOutcome<size_t> MoeArena::submit_pending_promotions(VmmStreamHandle copy_stream,
                                                        VmmStreamHandle compute_stream) {
     const std::scoped_lock transition_lock(transition_mu_);
-    compute_stream = resolve_compute_stream(compute_stream);
+    TransitionCtx ctx{
+        .arena = arena_,
+        .quiescer = quiescer_,
+        .cfg = cfg_,
+        .state_mu = state_mu_,
+        .slot_table_dirty = slot_table_dirty_,
+        .in_flight = in_flight_,
+        .state = state_,
+    };
+    compute_stream = resolve_compute_stream(cfg_.config, compute_stream);
     if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return VmmOutcome<size_t>::failure(ready, "MoeArena is not ready");
     }
 
     size_t cur_mapped_pages = 0U;
-    size_t cur_hot_count = 0U;
     VmmDevicePtr d_slot_va = 0ULL;
     std::vector<float> scores_snap;
     {
         const std::scoped_lock state_lock(state_mu_);
-        cur_mapped_pages = mapped_pages_;
-        cur_hot_count = hot_expert_count_;
-        d_slot_va = d_expert_slot_va_;
-        scores_snap = scores_;
+        cur_mapped_pages = state_.mapped_pages;
+        d_slot_va = state_.d_expert_slot_va;
+        scores_snap = state_.scores;
     }
 
-    const size_t cap = cap_slots(cur_mapped_pages);
-    if (cap == 0U || in_flight_.size() >= max_in_flight_promotions_) {
+    const size_t cap = cap_slots_for_cfg(cfg_, cur_mapped_pages);
+    const size_t max_in_flight = cfg_.config.max_in_flight_promotions;
+    if (cap == 0U || in_flight_.size() >= max_in_flight) {
         return VmmOutcome<size_t>::success(0U);
     }
 
-    const size_t budget = max_in_flight_promotions_ - in_flight_.size();
-
-    std::vector<uint32_t> cold_cands;
-    cold_cands.reserve(total_experts_);
-    for (uint32_t e = 0U; e < total_experts_; ++e) {
-        if (expert_to_slot_[e] < 0 && !is_expert_in_flight_transition(e) && scores_snap[e] > 0.0F) {
-            cold_cands.push_back(e);
-        }
-    }
+    const std::vector<uint32_t> cold_cands = collect_cold_candidates(ctx, scores_snap);
     if (cold_cands.empty()) {
         return VmmOutcome<size_t>::success(0U);
     }
-    std::ranges::stable_sort(cold_cands, [&scores_snap](uint32_t a, uint32_t b) noexcept {
-        return scores_snap[a] > scores_snap[b];
-    });
 
-    std::vector<size_t> free_slots;
-    free_slots.reserve(cap);
-    for (size_t s = 0U; s < cap; ++s) {
-        if (slot_to_expert_[s] < 0 && !is_slot_in_flight_transition(s)) {
-            free_slots.push_back(s);
-        }
+    const size_t budget = max_in_flight - in_flight_.size();
+    const std::vector<size_t> free_slots = collect_free_slots(ctx, cap);
+    VmmOutcome<size_t> free_out =
+        stage_free_slot_promotions(ctx, cold_cands, free_slots, budget, copy_stream);
+    if (!free_out.ok()) {
+        return free_out;
     }
+    size_t submitted = *free_out.value;
 
-    auto stage_one = [&](uint32_t expert_idx, size_t slot) -> warp_status_t {
-        if (const warp_status_t xfer_st =
-                transfer_expert_to_slot_transition(expert_idx, slot, copy_stream);
-            xfer_st != WARP_OK) {
-            return xfer_st;
-        }
-        MoeEventHandle ev = nullptr;
-        if (transfer_ops_.record_event != nullptr) {
-            if (const warp_status_t ev_st =
-                    transfer_ops_.record_event(transfer_ops_.ctx, copy_stream, &ev);
-                ev_st != WARP_OK) {
-                return ev_st;
-            }
-        }
-        in_flight_.push_back(PendingPromotion{
-            .expert_idx = expert_idx,
-            .target_slot = slot,
-            .event = ev,
-        });
-        {
-            const std::scoped_lock state_lock(state_mu_);
-            in_flight_count_ = in_flight_.size();
-        }
-        return WARP_OK;
-    };
-
-    size_t submitted = 0U;
-    size_t cold_cursor = 0U;
-
-    // Phase 1: Fill free slots immediately with zero quiesce overhead.
-    for (size_t fi = 0U;
-         fi < free_slots.size() && cold_cursor < cold_cands.size() && submitted < budget; ++fi) {
-        if (const warp_status_t st = stage_one(cold_cands[cold_cursor], free_slots[fi]);
-            st != WARP_OK) {
-            return VmmOutcome<size_t>::failure(st, "MoeArena failed to stage free-slot promotion");
-        }
-        ++cold_cursor;
-        ++submitted;
-    }
-
-    // Phase 2: Replace coldest hot victims strictly above hysteresis_ratio_, uploading -1s and
-    // quiescing compute_stream inside gate_mu_ before copy_stream writes into victim slots.
-    if (submitted < budget && cold_cursor < cold_cands.size()) {
-        struct HotVictim {
-            uint32_t expert_idx = 0U;
-            size_t slot = 0U;
-            float score = 0.0F;
-        };
-        std::vector<HotVictim> hot_victims;
-        hot_victims.reserve(cur_hot_count);
-        for (size_t s = 0U; s < cap; ++s) {
-            if (slot_to_expert_[s] >= 0) {
-                const auto e = static_cast<uint32_t>(slot_to_expert_[s]);
-                hot_victims.push_back(
-                    HotVictim{.expert_idx = e, .slot = s, .score = scores_snap[e]});
-            }
-        }
-        std::ranges::sort(hot_victims, [](const HotVictim& a, const HotVictim& b) noexcept {
-            if (a.score != b.score) {
-                return a.score < b.score;
-            }
-            return a.slot > b.slot;
-        });
-
-        struct PlannedSwap {
-            uint32_t cold_expert = 0U;
-            uint32_t victim_expert = 0U;
-            size_t slot = 0U;
-        };
-        std::vector<PlannedSwap> swaps;
-        for (size_t hi = 0U; hi < hot_victims.size() && cold_cursor < cold_cands.size() &&
-                             (submitted + swaps.size()) < budget;
-             ++hi) {
-            const uint32_t cand = cold_cands[cold_cursor];
-            if (scores_snap[cand] > (hot_victims[hi].score * hysteresis_ratio_)) {
-                swaps.push_back(PlannedSwap{
-                    .cold_expert = cand,
-                    .victim_expert = hot_victims[hi].expert_idx,
-                    .slot = hot_victims[hi].slot,
-                });
-                ++cold_cursor;
-            } else {
-                break;
-            }
-        }
-
+    if (submitted < budget && submitted < cold_cands.size()) {
+        const auto cold_remaining = std::span<const uint32_t>(cold_cands).subspan(submitted);
+        const std::vector<PlannedSwap> swaps =
+            plan_victim_swaps(ctx, cold_remaining, scores_snap, cap, budget - submitted);
         if (!swaps.empty()) {
-            {
-                const std::scoped_lock state_lock(state_mu_);
-                for (const PlannedSwap& sw : swaps) {
-                    expert_to_slot_[sw.victim_expert] = -1;
-                    slot_to_expert_[sw.slot] = -1;
-                    --hot_expert_count_;
-                    ++eviction_count_;
-                }
+            VmmOutcome<size_t> swap_out =
+                execute_victim_swaps(ctx, swaps, d_slot_va, copy_stream, compute_stream);
+            if (!swap_out.ok()) {
+                return swap_out;
             }
-            slot_table_dirty_ = true;
-            if (const warp_status_t q_st =
-                    quiesced_upload_and_sync_transition(d_slot_va, compute_stream);
-                q_st != WARP_OK) {
-                return VmmOutcome<size_t>::failure(
-                    q_st,
-                    "MoeArena failed to quiesce and upload slot table before victim eviction");
-            }
-            for (const PlannedSwap& sw : swaps) {
-                if (const warp_status_t st = stage_one(sw.cold_expert, sw.slot); st != WARP_OK) {
-                    return VmmOutcome<size_t>::failure(
-                        st, "MoeArena failed to stage victim-replacement promotion");
-                }
-                ++submitted;
-            }
+            submitted += *swap_out.value;
         }
     }
 
@@ -572,7 +943,16 @@ VmmOutcome<size_t> MoeArena::submit_pending_promotions(VmmStreamHandle copy_stre
 
 VmmOutcome<size_t> MoeArena::poll_and_commit_promotions(VmmStreamHandle compute_stream) {
     const std::scoped_lock transition_lock(transition_mu_);
-    compute_stream = resolve_compute_stream(compute_stream);
+    TransitionCtx ctx{
+        .arena = arena_,
+        .quiescer = quiescer_,
+        .cfg = cfg_,
+        .state_mu = state_mu_,
+        .slot_table_dirty = slot_table_dirty_,
+        .in_flight = in_flight_,
+        .state = state_,
+    };
+    compute_stream = resolve_compute_stream(cfg_.config, compute_stream);
     if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return VmmOutcome<size_t>::failure(ready, "MoeArena is not ready");
     }
@@ -581,62 +961,46 @@ VmmOutcome<size_t> MoeArena::poll_and_commit_promotions(VmmStreamHandle compute_
     VmmDevicePtr d_slot_va = 0ULL;
     {
         const std::scoped_lock state_lock(state_mu_);
-        cur_mapped_pages = mapped_pages_;
-        d_slot_va = d_expert_slot_va_;
+        cur_mapped_pages = state_.mapped_pages;
+        d_slot_va = state_.d_expert_slot_va;
     }
 
-    const size_t cap = cap_slots(cur_mapped_pages);
+    const size_t cap = cap_slots_for_cfg(cfg_, cur_mapped_pages);
+    const MoeTransferOps& ops = cfg_.config.transfer_ops;
     size_t committed = 0U;
-    std::vector<PendingPromotion> still_pending;
+    std::vector<detail::MoePendingPromotion> still_pending;
     still_pending.reserve(in_flight_.size());
 
     for (size_t i = 0U; i < in_flight_.size(); ++i) {
-        const PendingPromotion& p = in_flight_[i];
+        const detail::MoePendingPromotion& p = in_flight_[i];
         bool done = true;
-        if (p.event != nullptr && transfer_ops_.query_event != nullptr) {
-            if (const warp_status_t q_st =
-                    transfer_ops_.query_event(transfer_ops_.ctx, p.event, &done);
-                q_st != WARP_OK) {
-                for (size_t j = i; j < in_flight_.size(); ++j) {
-                    still_pending.push_back(in_flight_[j]);
-                }
-                in_flight_ = std::move(still_pending);
-                {
-                    const std::scoped_lock state_lock(state_mu_);
-                    in_flight_count_ = in_flight_.size();
-                }
-                return VmmOutcome<size_t>::failure(q_st, "MoeArena query_event failed");
-            }
+        if (const warp_status_t q_st = query_promotion_done(ops, p.event, done); q_st != WARP_OK) {
+            still_pending.insert(still_pending.end(),
+                                 in_flight_.begin() + static_cast<std::ptrdiff_t>(i),
+                                 in_flight_.end());
+            in_flight_ = std::move(still_pending);
+            const std::scoped_lock state_lock(state_mu_);
+            state_.in_flight_count = in_flight_.size();
+            return VmmOutcome<size_t>::failure(q_st, "MoeArena query_event failed");
         }
         if (!done) {
             still_pending.push_back(p);
             continue;
         }
-        if (p.event != nullptr && transfer_ops_.destroy_event != nullptr) {
-            (void)transfer_ops_.destroy_event(transfer_ops_.ctx, p.event);
-        }
-        if (p.target_slot < cap && slot_to_expert_[p.target_slot] < 0 &&
-            expert_to_slot_[p.expert_idx] < 0) {
-            {
-                const std::scoped_lock state_lock(state_mu_);
-                expert_to_slot_[p.expert_idx] = static_cast<int32_t>(p.target_slot);
-                slot_to_expert_[p.target_slot] = static_cast<int32_t>(p.expert_idx);
-                ++hot_expert_count_;
-                ++promotion_commit_count_;
-            }
-            slot_table_dirty_ = true;
+        if (commit_ready_promotion(ctx, p, cap)) {
             ++committed;
         }
     }
+
     in_flight_ = std::move(still_pending);
     {
         const std::scoped_lock state_lock(state_mu_);
-        in_flight_count_ = in_flight_.size();
+        state_.in_flight_count = in_flight_.size();
     }
 
     if (slot_table_dirty_) {
         if (const warp_status_t up_st =
-                quiesced_upload_and_sync_transition(d_slot_va, compute_stream);
+                quiesced_upload_and_sync_transition(ctx, d_slot_va, compute_stream);
             up_st != WARP_OK) {
             return VmmOutcome<size_t>::failure(up_st,
                                                "MoeArena failed to upload committed slot table");
@@ -645,154 +1009,18 @@ VmmOutcome<size_t> MoeArena::poll_and_commit_promotions(VmmStreamHandle compute_
     return VmmOutcome<size_t>::success(committed);
 }
 
-warp_status_t MoeArena::retract_tail_pages_transition(size_t target_pages,
-                                                      VmmStreamHandle compute_stream) {
-    compute_stream = resolve_compute_stream(compute_stream);
-    if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
-        return ready;
-    }
-
-    size_t cur_mapped_pages = 0U;
-    VmmDevicePtr d_slot_va = 0ULL;
-    std::vector<float> scores_snap;
-    {
-        const std::scoped_lock state_lock(state_mu_);
-        cur_mapped_pages = mapped_pages_;
-        d_slot_va = d_expert_slot_va_;
-        scores_snap = scores_;
-    }
-
-    if (target_pages >= cur_mapped_pages) {
-        return WARP_OK;
-    }
-
-    const size_t old_cap = cap_slots(cur_mapped_pages);
-    const size_t new_cap = cap_slots(target_pages);
-
-    cancel_promotions_transition(new_cap);
-
-    std::vector<size_t> tail_occupied;
-    tail_occupied.reserve(old_cap - new_cap);
-    for (size_t s = new_cap; s < old_cap; ++s) {
-        if (slot_to_expert_[s] >= 0) {
-            tail_occupied.push_back(s);
-        }
-    }
-
-    struct PlannedReloc {
-        size_t src_slot = 0U;
-        size_t dst_slot = 0U;
-    };
-    std::vector<PlannedReloc> relocs;
-    if (transfer_ops_.copy_d2d_async != nullptr && !tail_occupied.empty() && new_cap > 0U) {
-        std::ranges::stable_sort(tail_occupied,
-                                 [this, &scores_snap](size_t sa, size_t sb) noexcept {
-                                     return scores_snap[static_cast<size_t>(slot_to_expert_[sa])] >
-                                            scores_snap[static_cast<size_t>(slot_to_expert_[sb])];
-                                 });
-        std::vector<size_t> interior_free;
-        for (size_t f = 0U; f < new_cap; ++f) {
-            if (slot_to_expert_[f] < 0 && !is_slot_in_flight_transition(f)) {
-                interior_free.push_back(f);
-            }
-        }
-        const size_t reloc_count = std::min(tail_occupied.size(), interior_free.size());
-        relocs.reserve(reloc_count);
-        for (size_t i = 0U; i < reloc_count; ++i) {
-            relocs.push_back(
-                PlannedReloc{.src_slot = tail_occupied[i], .dst_slot = interior_free[i]});
-        }
-    }
-
-    // Execute D2D compaction + slot-table eviction/upload + compute_stream sync strictly inside
-    // quiesce_and_run so no compute kernel can reference tail slots before arena_.unmap_pages().
-    if (!tail_occupied.empty() || slot_table_dirty_) {
-        const bool has_upload =
-            (d_slot_va != 0ULL && transfer_ops_.upload_slot_table_async != nullptr);
-        auto run_reloc_and_upload = [&]() noexcept -> warp_status_t {
-            size_t completed_relocs = 0U;
-            for (const PlannedReloc& r : relocs) {
-                const VmmDevicePtr dst_va =
-                    base_va_ + (static_cast<uint64_t>(r.dst_slot) * blob_stride_bytes_);
-                const VmmDevicePtr src_va =
-                    base_va_ + (static_cast<uint64_t>(r.src_slot) * blob_stride_bytes_);
-                if (const warp_status_t d2d_st = transfer_ops_.copy_d2d_async(
-                        transfer_ops_.ctx, dst_va, src_va, static_cast<size_t>(blob_stride_bytes_),
-                        compute_stream);
-                    d2d_st != WARP_OK) {
-                    break;
-                }
-                ++completed_relocs;
-            }
-
-            {
-                const NoexceptMutexLock state_lock(state_mu_);
-                for (size_t i = 0U; i < completed_relocs; ++i) {
-                    const PlannedReloc& r = relocs[i];
-                    const int32_t expert_idx = slot_to_expert_[r.src_slot];
-                    slot_to_expert_[r.dst_slot] = expert_idx;
-                    expert_to_slot_[static_cast<size_t>(expert_idx)] =
-                        static_cast<int32_t>(r.dst_slot);
-                    slot_to_expert_[r.src_slot] = -1;
-                    slot_table_dirty_ = true;
-                }
-                for (size_t s = new_cap; s < old_cap; ++s) {
-                    if (slot_to_expert_[s] >= 0) {
-                        const auto expert_idx = static_cast<size_t>(slot_to_expert_[s]);
-                        expert_to_slot_[expert_idx] = -1;
-                        slot_to_expert_[s] = -1;
-                        --hot_expert_count_;
-                        ++eviction_count_;
-                        slot_table_dirty_ = true;
-                    }
-                }
-            }
-
-            bool did_upload = false;
-            if (slot_table_dirty_) {
-                if (has_upload) {
-                    if (const warp_status_t up_st = transfer_ops_.upload_slot_table_async(
-                            transfer_ops_.ctx, d_slot_va, expert_to_slot_.data(),
-                            expert_to_slot_.size(), compute_stream);
-                        up_st != WARP_OK) {
-                        if (completed_relocs > 0U) {
-                            (void)sync_stream_transition(compute_stream);
-                        }
-                        return up_st;
-                    }
-                    did_upload = true;
-                }
-                slot_table_dirty_ = false;
-            }
-            if (completed_relocs > 0U || did_upload) {
-                if (const warp_status_t sync_st = sync_stream_transition(compute_stream);
-                    sync_st != WARP_OK) {
-                    return sync_st;
-                }
-            }
-            return WARP_OK;
-        };
-
-        const warp_status_t q_st = (quiescer_ != nullptr)
-                                       ? quiescer_->quiesce_and_run(run_reloc_and_upload)
-                                       : run_reloc_and_upload();
-        if (q_st != WARP_OK) {
-            return q_st;
-        }
-    }
-
-    const warp_status_t unmap_st = unmap_tail_descending(arena_, cur_mapped_pages, target_pages);
-    const size_t after_mapped = arena_.mapped_pages();
-    {
-        const std::scoped_lock state_lock(state_mu_);
-        mapped_pages_ = after_mapped;
-    }
-    return unmap_st;
-}
-
 warp_status_t MoeArena::retract_tail_pages(size_t target_pages, VmmStreamHandle compute_stream) {
     const std::scoped_lock transition_lock(transition_mu_);
-    return retract_tail_pages_transition(target_pages, compute_stream);
+    TransitionCtx ctx{
+        .arena = arena_,
+        .quiescer = quiescer_,
+        .cfg = cfg_,
+        .state_mu = state_mu_,
+        .slot_table_dirty = slot_table_dirty_,
+        .in_flight = in_flight_,
+        .state = state_,
+    };
+    return retract_tail_pages_transition(ctx, target_pages, compute_stream);
 }
 
 warp_status_t MoeArena::expand_tail_pages(size_t target_pages) {
@@ -804,8 +1032,8 @@ warp_status_t MoeArena::expand_tail_pages(size_t target_pages) {
     size_t cur_mapped_pages = 0U;
     {
         const std::scoped_lock state_lock(state_mu_);
-        cur_max_pages = max_pages_;
-        cur_mapped_pages = mapped_pages_;
+        cur_max_pages = state_.max_pages;
+        cur_mapped_pages = state_.mapped_pages;
     }
     if (target_pages > arena_.usable_pages()) {
         return WARP_ERR_INVALID_ARG;
@@ -821,40 +1049,59 @@ warp_status_t MoeArena::expand_tail_pages(size_t target_pages) {
     const size_t after_mapped = arena_.mapped_pages();
     {
         const std::scoped_lock state_lock(state_mu_);
-        mapped_pages_ = after_mapped;
+        state_.mapped_pages = after_mapped;
     }
     return map_st;
 }
 
 size_t MoeArena::reclaimable_pages() const noexcept {
     const NoexceptMutexLock state_lock(state_mu_);
-    return (mapped_pages_ > min_pages_) ? (mapped_pages_ - min_pages_) : 0U;
+    return (state_.mapped_pages > state_.min_pages) ? (state_.mapped_pages - state_.min_pages) : 0U;
 }
 
 size_t MoeArena::reclaim_pages(size_t max_pages) {
     const std::scoped_lock transition_lock(transition_mu_);
+    TransitionCtx ctx{
+        .arena = arena_,
+        .quiescer = quiescer_,
+        .cfg = cfg_,
+        .state_mu = state_mu_,
+        .slot_table_dirty = slot_table_dirty_,
+        .in_flight = in_flight_,
+        .state = state_,
+    };
     size_t before = 0U;
     size_t cur_min = 0U;
     {
         const std::scoped_lock state_lock(state_mu_);
-        before = mapped_pages_;
-        cur_min = min_pages_;
+        before = state_.mapped_pages;
+        cur_min = state_.min_pages;
     }
     if (max_pages == 0U || before <= cur_min) {
         return 0U;
     }
     const size_t to_reclaim = std::min(max_pages, before - cur_min);
-    (void)retract_tail_pages_transition(before - to_reclaim, default_compute_stream_);
+    (void)retract_tail_pages_transition(ctx, before - to_reclaim,
+                                        cfg_.config.default_compute_stream);
     size_t after = 0U;
     {
         const std::scoped_lock state_lock(state_mu_);
-        after = mapped_pages_;
+        after = state_.mapped_pages;
     }
     return (before > after) ? (before - after) : 0U;
 }
 
 warp_status_t MoeArena::set_page_cap(size_t new_cap_pages) {
     const std::scoped_lock transition_lock(transition_mu_);
+    TransitionCtx ctx{
+        .arena = arena_,
+        .quiescer = quiescer_,
+        .cfg = cfg_,
+        .state_mu = state_mu_,
+        .slot_table_dirty = slot_table_dirty_,
+        .in_flight = in_flight_,
+        .state = state_,
+    };
     if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
         return ready;
     }
@@ -862,18 +1109,18 @@ warp_status_t MoeArena::set_page_cap(size_t new_cap_pages) {
     size_t cur_mapped = 0U;
     {
         const std::scoped_lock state_lock(state_mu_);
-        cur_mapped = mapped_pages_;
+        cur_mapped = state_.mapped_pages;
     }
     if (cur_mapped > clamped) {
         if (const warp_status_t st =
-                retract_tail_pages_transition(clamped, default_compute_stream_);
+                retract_tail_pages_transition(ctx, clamped, cfg_.config.default_compute_stream);
             st != WARP_OK) {
             return st;
         }
     }
     const std::scoped_lock state_lock(state_mu_);
-    max_pages_ = clamped;
-    min_pages_ = std::min(min_pages_, max_pages_);
+    state_.max_pages = clamped;
+    state_.min_pages = std::min(state_.min_pages, state_.max_pages);
     return WARP_OK;
 }
 
@@ -885,7 +1132,7 @@ core::GovernorArenaDescriptor MoeArena::make_governor_descriptor(std::string are
     desc.accounting_class = core::ArenaAccountingClass::VramElasticMoE;
     desc.concurrency_scaled = false;
     desc.page_bytes = kVmmPageBytes;
-    desc.callbacks.mapped_pages_fn = [this]() noexcept { return mapped_pages(); };
+    desc.callbacks.mapped_pages_fn = [this]() noexcept { return stats().mapped_pages; };
     desc.callbacks.reclaimable_pages_fn = [this]() noexcept { return reclaimable_pages(); };
     desc.callbacks.reclaim_pages_fn = [this](size_t max_pages) { return reclaim_pages(max_pages); };
     desc.callbacks.set_page_cap_fn = [this](size_t new_cap) { return set_page_cap(new_cap); };
@@ -894,154 +1141,104 @@ core::GovernorArenaDescriptor MoeArena::make_governor_descriptor(std::string are
 
 void MoeArena::set_d_expert_slot_va(VmmDevicePtr d_expert_slot_va) noexcept {
     const NoexceptMutexLock state_lock(state_mu_);
-    d_expert_slot_va_ = d_expert_slot_va;
+    state_.d_expert_slot_va = d_expert_slot_va;
 }
 
 void MoeArena::set_host_experts(const std::byte* base, uint64_t bytes) noexcept {
     const NoexceptMutexLock state_lock(state_mu_);
-    host_experts_base_ = base;
-    host_experts_bytes_ = bytes;
+    state_.host_experts_base = base;
+    state_.host_experts_bytes = bytes;
 }
 
-bool MoeArena::valid() const noexcept {
-    return base_va_ != 0ULL;
-}
-
-VmmDevicePtr MoeArena::base_va() const noexcept {
-    return base_va_;
-}
-
-size_t MoeArena::reserved_bytes() const noexcept {
-    return reserved_bytes_;
-}
-
-size_t MoeArena::usable_bytes() const noexcept {
-    return usable_bytes_;
-}
-
-size_t MoeArena::total_virtual_pages() const noexcept {
-    return total_virtual_pages_;
-}
-
-size_t MoeArena::mapped_pages() const noexcept {
+MoeArenaStats MoeArena::stats() const noexcept {
     const NoexceptMutexLock state_lock(state_mu_);
-    return mapped_pages_;
-}
-
-size_t MoeArena::min_pages() const noexcept {
-    const NoexceptMutexLock state_lock(state_mu_);
-    return min_pages_;
-}
-
-size_t MoeArena::max_pages() const noexcept {
-    const NoexceptMutexLock state_lock(state_mu_);
-    return max_pages_;
+    return MoeArenaStats{
+        .mapped_pages = state_.mapped_pages,
+        .min_pages = state_.min_pages,
+        .max_pages = state_.max_pages,
+        .slot_capacity = cap_slots_for_cfg(cfg_, state_.mapped_pages),
+        .hot_expert_count = state_.hot_expert_count,
+        .in_flight_promotion_count = state_.in_flight_count,
+        .eviction_count = state_.eviction_count,
+        .promotion_commit_count = state_.promotion_commit_count,
+    };
 }
 
 VmmDevicePtr MoeArena::d_expert_slot_va() const noexcept {
     const NoexceptMutexLock state_lock(state_mu_);
-    return d_expert_slot_va_;
+    return state_.d_expert_slot_va;
 }
 
 size_t MoeArena::cap_slots(size_t pages) const noexcept {
-    if (blob_stride_bytes_ == 0ULL || pages == 0U) {
-        return 0U;
-    }
-    const uint64_t mapped_bytes = static_cast<uint64_t>(pages) * kVmmPageBytes;
-    return static_cast<size_t>(
-        std::min<uint64_t>(total_experts_, mapped_bytes / blob_stride_bytes_));
-}
-
-size_t MoeArena::slot_capacity() const noexcept {
-    const NoexceptMutexLock state_lock(state_mu_);
-    return cap_slots(mapped_pages_);
-}
-
-size_t MoeArena::hot_expert_count() const noexcept {
-    const NoexceptMutexLock state_lock(state_mu_);
-    return hot_expert_count_;
-}
-
-size_t MoeArena::in_flight_promotion_count() const noexcept {
-    const NoexceptMutexLock state_lock(state_mu_);
-    return in_flight_count_;
-}
-
-uint64_t MoeArena::eviction_count() const noexcept {
-    const NoexceptMutexLock state_lock(state_mu_);
-    return eviction_count_;
-}
-
-uint64_t MoeArena::promotion_commit_count() const noexcept {
-    const NoexceptMutexLock state_lock(state_mu_);
-    return promotion_commit_count_;
+    return cap_slots_for_cfg(cfg_, pages);
 }
 
 int32_t MoeArena::expert_slot(uint32_t layer, uint32_t expert) const noexcept {
-    if (layer >= num_layers_ || expert >= num_experts_) {
+    if (layer >= cfg_.config.num_layers || expert >= cfg_.config.num_experts) {
         return -1;
     }
     const NoexceptMutexLock state_lock(state_mu_);
-    const size_t idx = (static_cast<size_t>(layer) * num_experts_) + expert;
-    return expert_to_slot_[idx];
+    const size_t idx = (static_cast<size_t>(layer) * cfg_.config.num_experts) + expert;
+    return state_.expert_to_slot[idx];
 }
 
 VmmDevicePtr MoeArena::expert_va(uint32_t layer, uint32_t expert) const noexcept {
-    if (layer >= num_layers_ || expert >= num_experts_) {
+    if (layer >= cfg_.config.num_layers || expert >= cfg_.config.num_experts) {
         return 0ULL;
     }
     const NoexceptMutexLock state_lock(state_mu_);
-    const size_t idx = (static_cast<size_t>(layer) * num_experts_) + expert;
-    const int32_t slot = expert_to_slot_[idx];
+    const size_t idx = (static_cast<size_t>(layer) * cfg_.config.num_experts) + expert;
+    const int32_t slot = state_.expert_to_slot[idx];
     if (slot < 0) {
         return 0ULL;
     }
-    return base_va_ + (static_cast<uint64_t>(slot) * blob_stride_bytes_);
+    return cfg_.base_va + (static_cast<uint64_t>(slot) * cfg_.config.blob_stride_bytes);
 }
 
 VmmDevicePtr MoeArena::slot_va(size_t slot) const noexcept {
-    if (slot >= total_experts_ || base_va_ == 0ULL) {
+    if (slot >= cfg_.total_experts || cfg_.base_va == 0ULL) {
         return 0ULL;
     }
-    return base_va_ + (static_cast<uint64_t>(slot) * blob_stride_bytes_);
+    return cfg_.base_va + (static_cast<uint64_t>(slot) * cfg_.config.blob_stride_bytes);
 }
 
 int32_t MoeArena::slot_expert(size_t slot) const noexcept {
     const NoexceptMutexLock state_lock(state_mu_);
-    if (slot >= slot_to_expert_.size()) {
+    if (slot >= state_.slot_to_expert.size()) {
         return -1;
     }
-    return slot_to_expert_[slot];
+    return state_.slot_to_expert[slot];
 }
 
 float MoeArena::expert_score(uint32_t layer, uint32_t expert) const noexcept {
-    if (layer >= num_layers_ || expert >= num_experts_) {
+    if (layer >= cfg_.config.num_layers || expert >= cfg_.config.num_experts) {
         return 0.0F;
     }
     const NoexceptMutexLock state_lock(state_mu_);
-    const size_t idx = (static_cast<size_t>(layer) * num_experts_) + expert;
-    return scores_[idx];
+    const size_t idx = (static_cast<size_t>(layer) * cfg_.config.num_experts) + expert;
+    return state_.scores[idx];
 }
 
 std::vector<int32_t> MoeArena::snapshot_slot_table() const {
     const std::scoped_lock state_lock(state_mu_);
-    return expert_to_slot_;
+    return state_.expert_to_slot;
 }
 
 const std::byte* MoeArena::host_expert_ptr(uint32_t layer, uint32_t expert) const noexcept {
-    if (layer >= num_layers_ || expert >= num_experts_) {
+    if (layer >= cfg_.config.num_layers || expert >= cfg_.config.num_experts) {
         return nullptr;
     }
     const NoexceptMutexLock state_lock(state_mu_);
-    if (backing_mode_ != MoeBackingMode::HybridPinned || host_experts_base_ == nullptr) {
+    if (cfg_.config.backing_mode != MoeBackingMode::HybridPinned ||
+        state_.host_experts_base == nullptr) {
         return nullptr;
     }
-    const uint64_t flat = (static_cast<uint64_t>(layer) * num_experts_) + expert;
-    const uint64_t byte_off = flat * blob_stride_bytes_;
-    if (byte_off + blob_stride_bytes_ > host_experts_bytes_) {
+    const uint64_t flat = (static_cast<uint64_t>(layer) * cfg_.config.num_experts) + expert;
+    const uint64_t byte_off = flat * cfg_.config.blob_stride_bytes;
+    if (byte_off + cfg_.config.blob_stride_bytes > state_.host_experts_bytes) {
         return nullptr;
     }
-    return host_experts_base_ + byte_off;
+    return state_.host_experts_base + byte_off;
 }
 
 // ---- MoePrefillStreamCoordinator ----
@@ -1055,10 +1252,12 @@ MoePrefillStreamCoordinator::create(VmmDevicePtr scratch_va, uint64_t scratch_by
     }
     uint64_t bank_bytes = 0ULL;
     uint64_t total_required = 0ULL;
-    uint64_t scratch_end = 0ULL;
     if (!checked_mul_u64(static_cast<uint64_t>(batch_slots), blob_stride_bytes, bank_bytes) ||
-        !checked_mul_u64(2ULL, bank_bytes, total_required) || total_required > scratch_bytes ||
-        !checked_add_u64(scratch_va, total_required, scratch_end)) {
+        !checked_mul_u64(2ULL, bank_bytes, total_required) || total_required > scratch_bytes) {
+        return VmmOutcome<MoePrefillStreamCoordinator>::failure(
+            WARP_ERR_INVALID_ARG, "scratch buffer too small for double-buffered MoE streaming");
+    }
+    if (uint64_t scratch_end = 0ULL; !checked_add_u64(scratch_va, total_required, scratch_end)) {
         return VmmOutcome<MoePrefillStreamCoordinator>::failure(
             WARP_ERR_INVALID_ARG, "scratch buffer too small for double-buffered MoE streaming");
     }
@@ -1089,13 +1288,13 @@ VmmDevicePtr MoePrefillStreamCoordinator::slot_va(uint32_t bank,
 std::vector<MoeStreamBatch>
 MoePrefillStreamCoordinator::plan_layer(const MoeArena& arena, uint32_t layer,
                                         std::span<const uint32_t> active_experts) const {
+    const MoeArenaConfig& cfg = arena.config();
     std::vector<MoeStreamBatch> batches;
-    if (!valid() || layer >= arena.num_layers() ||
-        arena.blob_stride_bytes() != blob_stride_bytes_) {
+    if (!valid() || layer >= cfg.num_layers || cfg.blob_stride_bytes != blob_stride_bytes_) {
         return batches;
     }
 
-    const uint32_t num_experts = arena.num_experts();
+    const uint32_t num_experts = cfg.num_experts;
     std::vector<uint32_t> cold;
     if (active_experts.empty()) {
         cold.reserve(num_experts);
@@ -1140,16 +1339,16 @@ MoePrefillStreamCoordinator::plan_layer(const MoeArena& arena, uint32_t layer,
 warp_status_t MoePrefillStreamCoordinator::build_expert_ptrs(
     const MoeArena& arena, uint32_t layer, const MoeStreamBatch& batch,
     std::span<VmmDevicePtr> out_expert_ptrs) const noexcept {
-    if (!valid() || layer >= arena.num_layers() ||
-        arena.blob_stride_bytes() != blob_stride_bytes_ ||
-        out_expert_ptrs.size() != arena.num_experts()) {
+    const MoeArenaConfig& cfg = arena.config();
+    if (!valid() || layer >= cfg.num_layers || cfg.blob_stride_bytes != blob_stride_bytes_ ||
+        out_expert_ptrs.size() != cfg.num_experts) {
         return WARP_ERR_INVALID_ARG;
     }
-    for (uint32_t e = 0U; e < arena.num_experts(); ++e) {
+    for (uint32_t e = 0U; e < cfg.num_experts; ++e) {
         out_expert_ptrs[e] = arena.expert_va(layer, e);
     }
     for (const MoeStreamCopyItem& item : batch.copies) {
-        if (item.layer != layer || item.expert >= arena.num_experts() || item.dst_va == 0ULL) {
+        if (item.layer != layer || item.expert >= cfg.num_experts || item.dst_va == 0ULL) {
             return WARP_ERR_INVALID_ARG;
         }
         out_expert_ptrs[item.expert] = item.dst_va;
@@ -1161,46 +1360,17 @@ warp_status_t
 MoePrefillStreamCoordinator::enqueue_batch_copies(const MoeArena& arena,
                                                   const MoeStreamBatch& batch,
                                                   VmmStreamHandle copy_stream) const noexcept {
-    if (!valid() || arena.blob_stride_bytes() != blob_stride_bytes_) {
+    const MoeArenaConfig& cfg = arena.config();
+    if (!valid() || cfg.blob_stride_bytes != blob_stride_bytes_) {
         return WARP_ERR_INVALID_ARG;
     }
-    const MoeTransferOps& ops = arena.transfer_ops();
-    const bool backend_active = has_active_transfer_backend(ops, arena.d_expert_slot_va());
+    const bool backend_active =
+        has_active_transfer_backend(cfg.transfer_ops, arena.d_expert_slot_va());
     for (const MoeStreamCopyItem& item : batch.copies) {
-        if (item.layer >= arena.num_layers() || item.expert >= arena.num_experts() ||
-            item.dst_va == 0ULL) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (arena.backing_mode() == MoeBackingMode::HybridPinned) {
-            if (ops.copy_h2d_async == nullptr) {
-                if (backend_active) {
-                    return WARP_ERR_UNSUPPORTED;
-                }
-                continue;
-            }
-            const std::byte* src = arena.host_expert_ptr(item.layer, item.expert);
-            if (src == nullptr) {
-                return WARP_ERR_INVALID_ARG;
-            }
-            if (const warp_status_t st =
-                    ops.copy_h2d_async(ops.ctx, item.dst_va, src,
-                                       static_cast<size_t>(blob_stride_bytes_), copy_stream);
-                st != WARP_OK) {
-                return st;
-            }
-        } else {
-            if (ops.load_direct_to_vram == nullptr) {
-                if (backend_active) {
-                    return WARP_ERR_UNSUPPORTED;
-                }
-                continue;
-            }
-            if (const warp_status_t st =
-                    ops.load_direct_to_vram(ops.ctx, item.layer, item.expert, item.dst_va,
-                                            static_cast<size_t>(blob_stride_bytes_), copy_stream);
-                st != WARP_OK) {
-                return st;
-            }
+        if (const warp_status_t st = enqueue_single_batch_copy(arena, item, blob_stride_bytes_,
+                                                               backend_active, copy_stream);
+            st != WARP_OK) {
+            return st;
         }
     }
     return WARP_OK;

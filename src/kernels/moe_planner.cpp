@@ -48,15 +48,14 @@ inline constexpr int64_t kNvfp4ChunkK = 256LL;     // 16 * G16 = 256
 } // namespace
 
 bool is_valid_moe_geometry(const MoeLayerGeometry& geom) noexcept {
-    const bool valid_activation =
-        (geom.activation == MoeActivation::GeGlu || geom.activation == MoeActivation::SwiGlu);
-    const bool valid_router_policy = (geom.router_policy == MoeRouterPolicy::PreNormScaledSoftmax ||
-                                      geom.router_policy == MoeRouterPolicy::SoftmaxTopK);
-    if (!valid_activation || !valid_router_policy || geom.hidden_size <= 0LL ||
-        geom.intermediate_size <= 0LL || geom.num_experts <= 0 ||
-        geom.num_experts > kMoeMaxExperts || geom.top_k <= 0 || geom.top_k > geom.num_experts ||
-        geom.top_k > kMoeMaxTopK || !std::isfinite(geom.router_rms_eps) ||
-        geom.router_rms_eps < 0.0F) {
+    if (const bool valid_enums =
+            (geom.activation == MoeActivation::GeGlu || geom.activation == MoeActivation::SwiGlu) &&
+            (geom.router_policy == MoeRouterPolicy::PreNormScaledSoftmax ||
+             geom.router_policy == MoeRouterPolicy::SoftmaxTopK);
+        !valid_enums || geom.hidden_size <= 0LL || geom.intermediate_size <= 0LL ||
+        geom.num_experts <= 0 || geom.num_experts > kMoeMaxExperts || geom.top_k <= 0 ||
+        geom.top_k > geom.num_experts || geom.top_k > kMoeMaxTopK ||
+        !std::isfinite(geom.router_rms_eps) || geom.router_rms_eps < 0.0F) {
         return false;
     }
     if (geom.codec == WarpCodec::INT4_SYM_G32) {
@@ -102,8 +101,8 @@ int64_t moe_m_e_switch(const MoeDispatchCalibration& cal, WarpCodec codec) noexc
 
 MoeExpertRegime select_moe_expert_regime(const MoeDispatchCalibration& cal, WarpCodec codec,
                                          int64_t expert_tokens) noexcept {
-    const int64_t threshold = moe_m_e_switch(cal, codec);
-    if (threshold <= 0LL || expert_tokens < threshold) {
+    if (const int64_t threshold = moe_m_e_switch(cal, codec);
+        threshold <= 0LL || expert_tokens < threshold) {
         return MoeExpertRegime::DecodeTile;
     }
     return MoeExpertRegime::PrefillGrouped;
@@ -111,13 +110,14 @@ MoeExpertRegime select_moe_expert_regime(const MoeDispatchCalibration& cal, Warp
 
 MoeDispatchMode select_moe_dispatch_mode(int64_t m, const MoeLayerGeometry& geom,
                                          const MoeDispatchCalibration& cal) noexcept {
+    using enum MoeDispatchMode;
     const int64_t sw = moe_m_e_switch(cal, geom.codec);
     if (m <= 0LL || !is_valid_moe_geometry(geom) || sw <= 0LL || cal.hybrid_min_avg_me <= 0LL ||
         cal.grouped_min_avg_me < cal.hybrid_min_avg_me) {
-        return MoeDispatchMode::TileOnly;
+        return TileOnly;
     }
     if (m < sw) {
-        return MoeDispatchMode::TileOnly;
+        return TileOnly;
     }
 
     // Exact overflow-free comparison of floor((m * top_k) / (scale * E)) against thresholds:
@@ -132,16 +132,16 @@ MoeDispatchMode select_moe_dispatch_mode(int64_t m, const MoeLayerGeometry& geom
     uint64_t scaled_avg_me = 0ULL;
     if (!warp::checked_mul(q, uk, q_pairs) ||
         !warp::checked_add(q_pairs, (r * uk) / se, scaled_avg_me)) {
-        return MoeDispatchMode::GroupedOnly;
+        return GroupedOnly;
     }
 
     if (std::cmp_less(scaled_avg_me, cal.hybrid_min_avg_me)) {
-        return MoeDispatchMode::TileOnly;
+        return TileOnly;
     }
     if (std::cmp_greater_equal(scaled_avg_me, cal.grouped_min_avg_me)) {
-        return MoeDispatchMode::GroupedOnly;
+        return GroupedOnly;
     }
-    return MoeDispatchMode::HybridSplit;
+    return HybridSplit;
 }
 
 int choose_moe_tile_split_k(WarpCodec codec, int64_t n, int64_t k, int sm_count) noexcept {
@@ -250,7 +250,7 @@ MoeAlignWorkspace bind_moe_align_workspace(void* scratch_base, size_t scratch_by
     }
 
     auto* base = static_cast<uint8_t*>(scratch_base);
-    auto ptr_at = [base](size_t offset) noexcept -> int32_t* {
+    auto ptr_at = [base](size_t offset) noexcept {
         return reinterpret_cast<int32_t*>(base + offset);
     };
 
@@ -287,16 +287,15 @@ MoeRouterScratchLayout moe_router_scratch_layout(int64_t m, const MoeLayerGeomet
     MoeRouterScratchLayout lay{};
     size_t cursor = 0U;
     if (geom.router_policy == MoeRouterPolicy::PreNormScaledSoftmax) {
-        size_t mh = 0U;
-        if (!warp::checked_mul(um, uh, mh) ||
+        if (size_t mh = 0U;
+            !warp::checked_mul(um, uh, mh) ||
             !append_aligned_slice(cursor, mh, sizeof(uint16_t), lay.normed_offset)) {
             return {};
         }
     }
 
-    size_t me = 0U;
-    if (!warp::checked_mul(um, ue, me) ||
-        !append_aligned_slice(cursor, me, logit_bytes, lay.logits_offset)) {
+    if (size_t me = 0U; !warp::checked_mul(um, ue, me) ||
+                        !append_aligned_slice(cursor, me, logit_bytes, lay.logits_offset)) {
         return {};
     }
 

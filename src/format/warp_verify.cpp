@@ -737,12 +737,12 @@ void verify_moe_experts_scales_section(int fd, const SectionEntry* scales_sec,
             errors.push_back("failed reading experts.scales section: " + detail);
             break;
         }
-        const size_t count = chunk / sizeof(float);
-        for (size_t i = 0; i < count; ++i) {
+        const std::span<const std::byte> chunk_bytes(buf.data(), chunk);
+        for (size_t off = 0U; off + sizeof(float) <= chunk_bytes.size(); off += sizeof(float)) {
             float val = 0.0F;
-            std::memcpy(&val, buf.data() + (i * sizeof(float)), sizeof(val));
+            std::memcpy(&val, chunk_bytes.subspan(off, sizeof(val)).data(), sizeof(val));
             if (!std::isfinite(val) || val <= 0.0F) {
-                const uint64_t flat_idx = (done / sizeof(float)) + i;
+                const uint64_t flat_idx = (done + off) / sizeof(float);
                 const uint64_t expert_flat = flat_idx / kWarpMoeNvfp4GlobalScalesPerExpert;
                 const uint64_t proj_idx = flat_idx % kWarpMoeNvfp4GlobalScalesPerExpert;
                 const uint64_t layer = expert_flat / layout.num_experts;
@@ -750,7 +750,7 @@ void verify_moe_experts_scales_section(int fd, const SectionEntry* scales_sec,
                 errors.push_back(std::format(
                     "experts.scales[layer={}, expert={}, proj={}] must be finite positive float "
                     "(got {}, file offset {})",
-                    layer, expert, proj_idx, val, scales_sec->offset + done + (i * sizeof(float))));
+                    layer, expert, proj_idx, val, scales_sec->offset + done + off));
                 failed = true;
                 break;
             }
@@ -761,12 +761,56 @@ void verify_moe_experts_scales_section(int fd, const SectionEntry* scales_sec,
                           static_cast<off_t>(scales_sec->stored_size), POSIX_FADV_DONTNEED);
 }
 
+Result<bool> verify_single_moe_expert_blob(int fd, uint64_t blob_base,
+                                           const MoeExpertBlobLayout& layout, uint32_t layer,
+                                           uint32_t expert, std::vector<std::byte>& buf) {
+    if (layout.codec == WarpCodec::NVFP4_PLANES) {
+        struct ScalePlane {
+            std::string_view name;
+            uint64_t offset;
+            uint64_t bytes;
+        };
+        const std::array<ScalePlane, 2> planes{
+            {
+                {
+                    .name = "gate_up.scales",
+                    .offset = layout.planes.gate_scales_offset,
+                    .bytes = layout.planes.gate_up_scales_bytes,
+                },
+                {
+                    .name = "down.scales",
+                    .offset = layout.planes.down_scales_offset,
+                    .bytes = layout.planes.down_scales_bytes,
+                },
+            },
+        };
+        for (const ScalePlane& plane : planes) {
+            const std::string label =
+                std::format("experts[layer={}, expert={}].{}", layer, expert, plane.name);
+            if (auto r =
+                    verify_nvfp4_scale_range(fd, blob_base + plane.offset, plane.bytes, label, buf);
+                !r.ok()) {
+                return r;
+            }
+        }
+    }
+
+    if (layout.tail_pad_bytes > 0ULL) {
+        const std::string label =
+            std::format("experts[layer={}, expert={}] tail padding", layer, expert);
+        if (auto z = verify_zero_range(fd, blob_base + layout.payload_bytes, layout.tail_pad_bytes,
+                                       label, buf);
+            !z.ok()) {
+            return z;
+        }
+    }
+    return Result<bool>::success(true);
+}
+
 void verify_moe_experts_payload(int fd, const SectionEntry& experts_sec,
                                 const MoeExpertBlobLayout& layout, std::vector<std::byte>& buf,
                                 std::vector<std::string>& errors) {
-    const bool check_tail_pad = (layout.tail_pad_bytes > 0ULL);
-    const bool check_nvfp4_scales = (layout.codec == WarpCodec::NVFP4_PLANES);
-    if (!check_tail_pad && !check_nvfp4_scales) {
+    if (layout.tail_pad_bytes == 0ULL && layout.codec != WarpCodec::NVFP4_PLANES) {
         return;
     }
 
@@ -780,63 +824,26 @@ void verify_moe_experts_payload(int fd, const SectionEntry& experts_sec,
         }
     };
 
-    for (uint32_t layer = 0U; layer < layout.num_layers; ++layer) {
-        for (uint32_t expert = 0U; expert < layout.num_experts; ++expert) {
-            const uint64_t blob_base =
-                experts_sec.offset + layout.expert_blob_offset(layer, expert);
+    const uint64_t total_experts =
+        static_cast<uint64_t>(layout.num_layers) * static_cast<uint64_t>(layout.num_experts);
+    for (uint64_t flat = 0ULL; flat < total_experts; ++flat) {
+        const auto layer = static_cast<uint32_t>(flat / layout.num_experts);
+        const auto expert = static_cast<uint32_t>(flat % layout.num_experts);
+        const uint64_t blob_base = experts_sec.offset + layout.expert_blob_offset(layer, expert);
 
-            if (check_nvfp4_scales) {
-                struct ScalePlane {
-                    std::string_view name;
-                    uint64_t offset;
-                    uint64_t bytes;
-                };
-                const std::array<ScalePlane, 2> planes{
-                    {
-                        {
-                            .name = "gate_up.scales",
-                            .offset = layout.gate_scales_offset,
-                            .bytes = layout.gate_up_scales_bytes,
-                        },
-                        {
-                            .name = "down.scales",
-                            .offset = layout.down_scales_offset,
-                            .bytes = layout.down_scales_bytes,
-                        },
-                    },
-                };
-                for (const ScalePlane& plane : planes) {
-                    const std::string label =
-                        std::format("experts[layer={}, expert={}].{}", layer, expert, plane.name);
-                    if (auto r = verify_nvfp4_scale_range(fd, blob_base + plane.offset, plane.bytes,
-                                                          label, buf);
-                        !r.ok()) {
-                        errors.push_back(std::move(r.error));
-                        evict_tail();
-                        return;
-                    }
-                }
-            }
+        if (auto res = verify_single_moe_expert_blob(fd, blob_base, layout, layer, expert, buf);
+            !res.ok()) {
+            errors.push_back(std::move(res.error));
+            evict_tail();
+            return;
+        }
 
-            if (check_tail_pad) {
-                const std::string label =
-                    std::format("experts[layer={}, expert={}] tail padding", layer, expert);
-                if (auto z = verify_zero_range(fd, blob_base + layout.payload_bytes,
-                                               layout.tail_pad_bytes, label, buf);
-                    !z.ok()) {
-                    errors.push_back(std::move(z.error));
-                    evict_tail();
-                    return;
-                }
-            }
-
-            if (const uint64_t blob_end = blob_base + layout.blob_stride_bytes;
-                blob_end > evicted_up_to && (blob_end - evicted_up_to) >= kVerifyEvictWindowBytes) {
-                (void)::posix_fadvise(fd, static_cast<off_t>(evicted_up_to),
-                                      static_cast<off_t>(blob_end - evicted_up_to),
-                                      POSIX_FADV_DONTNEED);
-                evicted_up_to = blob_end;
-            }
+        if (const uint64_t blob_end = blob_base + layout.blob_stride_bytes;
+            blob_end > evicted_up_to && (blob_end - evicted_up_to) >= kVerifyEvictWindowBytes) {
+            (void)::posix_fadvise(fd, static_cast<off_t>(evicted_up_to),
+                                  static_cast<off_t>(blob_end - evicted_up_to),
+                                  POSIX_FADV_DONTNEED);
+            evicted_up_to = blob_end;
         }
     }
     evict_tail();

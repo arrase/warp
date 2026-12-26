@@ -517,7 +517,7 @@ TEST(MemoryGovernorAccountingTest, ReconcileAccountsMmuZeroForMlockedAndAdjustsR
               pinned_driver_ram_overhead_bytes(expected_pinned));
     EXPECT_EQ(snap.host_parked_bytes, pplx.vram_weights_bytes);
     EXPECT_EQ(snap.host_mlocked_bytes, 0ULL);
-    EXPECT_EQ(snap.vram_kv_mapped_bytes, 64ULL * kVmmPageBytes);
+    EXPECT_EQ(snap.kv.vram_mapped_bytes, 64ULL * kVmmPageBytes);
 
     // Reservoir cap must deduct pinned MMU overhead relative to zero-pinned baseline.
     const uint64_t zero_mmu_pages =
@@ -998,13 +998,13 @@ TEST(MemoryGovernorMoETest, ReclaimOrderPrioritizesVramElasticMoEBeforeVramElast
     EXPECT_EQ(p1_kv_pages, 4U);
     EXPECT_EQ(p1_older_kv_pages, 4U);
 
-    // Reconcile includes live VramElasticMoE mapped pages in vram_moe_bytes & total committed.
+    // Reconcile includes live VramElasticMoE mapped pages in moe.vram_bytes & total committed.
     p1_moe_pages = 50U;
     const VramAccountingSnapshot acct = gov.reconcile_vram_accounting();
-    EXPECT_EQ(acct.vram_moe_bytes, 50ULL * kVmmPageBytes);
-    EXPECT_EQ(acct.vram_kv_mapped_bytes, 8ULL * kVmmPageBytes);
+    EXPECT_EQ(acct.moe.vram_bytes, 50ULL * kVmmPageBytes);
+    EXPECT_EQ(acct.kv.vram_mapped_bytes, 8ULL * kVmmPageBytes);
     EXPECT_GE(acct.vram_total_committed_bytes, b16.vram_reserved_runtime_overhead_bytes +
-                                                   acct.vram_weights_bytes + acct.vram_moe_bytes);
+                                                   acct.vram_weights_bytes + acct.moe.vram_bytes);
 }
 
 TEST(MemoryGovernorMoETest, PlanEvictionsSkipsHostBackedMoEInParkingRamCost) {
@@ -1023,7 +1023,7 @@ TEST(MemoryGovernorMoETest, PlanEvictionsSkipsHostBackedMoEInParkingRamCost) {
                     /*parkable=*/true, 100ULL, gib(1ULL));
     hybrid_rec.active_config.profile = WARP_PROFILE_HYBRID_ELASTIC;
     hybrid_rec.vram_weights_bytes = mib(2336ULL);
-    hybrid_rec.vram_moe_budget_bytes = mib(8704ULL); // 8.5 GiB
+    hybrid_rec.moe.vram_budget_bytes = mib(8704ULL); // 8.5 GiB
     hybrid_rec.pinned_ram_bytes = mib(12258ULL);     // 11.97 GiB CudaPinned mirror
 
     MemoryGovernorCore gov_hybrid(tight);
@@ -1069,10 +1069,10 @@ TEST(MemoryGovernorMoETest, SubMinimumExplicitMoeBudgetNeverFlipsFeasibleViaEvic
 
     ModelFootprintSpec moe =
         make_synthetic_moe_spec(static_cast<uint32_t>(WarpArchId::GEMMA4), gib(2ULL));
-    moe.moe_layers = 30U;
-    moe.moe_num_experts = 128U;
-    moe.moe_blob_stride_bytes = 3346432ULL; // align_up_2m = 4 MiB minimum VA_MoE
-    moe.vram_experts_bytes = gib(12ULL);
+    moe.moe.layers = 30U;
+    moe.moe.num_experts = 128U;
+    moe.moe.blob_stride_bytes = 3346432ULL; // align_up_2m = 4 MiB minimum VA_MoE
+    moe.moe.vram_experts_bytes = gib(12ULL);
 
     warp_model_config_t cfg = make_model_cfg("moe_submin", 2U, 32768U);
     cfg.moe_vram_budget_bytes = mib(2ULL); // Below 4 MiB minimum -> unrecoverable by eviction!

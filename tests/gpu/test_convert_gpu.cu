@@ -1382,9 +1382,17 @@ TEST(ConvertGpuTest, MoeNvfp4512x2048ExpertQuantizationScalesAndCalibrationSlotS
     constexpr uint32_t kHidden = 2048U;
     constexpr uint32_t kInter = 512U;
 
-    const auto layout_res = compute_moe_blob_layout(WarpCodec::NVFP4_PLANES, MoeActivation::SwiGlu,
-                                                    MoeRouterPolicy::SoftmaxTopK, kLayers, kExperts,
-                                                    kTopK, kHidden, kInter, true);
+    const auto layout_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+        .codec = WarpCodec::NVFP4_PLANES,
+        .activation = MoeActivation::SwiGlu,
+        .router_policy = MoeRouterPolicy::SoftmaxTopK,
+        .num_layers = kLayers,
+        .num_experts = kExperts,
+        .top_k = kTopK,
+        .hidden_size = kHidden,
+        .intermediate_size = kInter,
+        .norm_topk_prob = true,
+    });
     ASSERT_TRUE(layout_res.ok()) << layout_res.error;
     const MoeExpertBlobLayout& layout = *layout_res.value;
     EXPECT_EQ(layout.blob_stride_bytes, 1769472ULL);
@@ -1479,15 +1487,15 @@ TEST(ConvertGpuTest, MoeNvfp4512x2048ExpertQuantizationScalesAndCalibrationSlotS
                 EXPECT_LT(*rl2.value, 0.15) << label;
             };
 
-            check_plane("gate", layout.gate_codes_offset, layout.gate_codes_bytes,
-                        layout.gate_scales_offset, layout.gate_scales_bytes, gs[0], kInter, kHidden,
-                        experts[e].gate_bf16);
-            check_plane("up", layout.up_codes_offset, layout.up_codes_bytes,
-                        layout.up_scales_offset, layout.up_scales_bytes, gs[1], kInter, kHidden,
-                        experts[e].up_bf16);
-            check_plane("down", layout.down_codes_offset, layout.down_codes_bytes,
-                        layout.down_scales_offset, layout.down_scales_bytes, gs[2], kHidden, kInter,
-                        experts[e].down_bf16);
+            check_plane("gate", layout.planes.gate_codes_offset, layout.planes.gate_codes_bytes,
+                        layout.planes.gate_scales_offset, layout.planes.gate_scales_bytes, gs[0],
+                        kInter, kHidden, experts[e].gate_bf16);
+            check_plane("up", layout.planes.up_codes_offset, layout.planes.up_codes_bytes,
+                        layout.planes.up_scales_offset, layout.planes.up_scales_bytes, gs[1],
+                        kInter, kHidden, experts[e].up_bf16);
+            check_plane("down", layout.planes.down_codes_offset, layout.planes.down_codes_bytes,
+                        layout.planes.down_scales_offset, layout.planes.down_scales_bytes, gs[2],
+                        kHidden, kInter, experts[e].down_bf16);
         }
 
         // Package into a .warp container and certify with full warp-verify (including 100% UE4M3

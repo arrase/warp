@@ -1380,6 +1380,84 @@ calibrate_moe_nvfp4_expert_scales(const ConvertQuantBackend& quant_backend,
     return Result<std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert>>::success(scales);
 }
 
+namespace {
+
+struct Nvfp4ExpertPlaneSpec {
+    std::string_view tensor_name;
+    std::span<const std::byte> src_bytes;
+    DType dtype = DType::BF16;
+    uint64_t rows = 0ULL;
+    uint64_t cols = 0ULL;
+    uint64_t codes_offset = 0ULL;
+    uint64_t codes_bytes = 0ULL;
+    uint64_t scales_offset = 0ULL;
+    uint64_t scales_bytes = 0ULL;
+    float global_scale = 0.0F;
+};
+
+// Quantizes one NVFP4_PLANES expert matrix (gate, up, or down) into its pre-allocated sub-planes.
+// Pre-fills scales with sentinel 0xFF and audits every byte <= kWarpNvfp4ScaleMax (0x7E) so any
+// unwritten cell or illegal UE4M3 NaN/Inf scale fails conversion immediately.
+Result<bool> quantize_moe_nvfp4_plane(const ConvertQuantBackend& quant_backend,
+                                      const Nvfp4ExpertPlaneSpec& spec, int32_t layer_index,
+                                      Nvfp4QuantMethod nvfp4_method,
+                                      std::span<uint8_t> codes_scratch,
+                                      std::span<std::byte> blob_out) {
+    if (!std::isfinite(spec.global_scale) || spec.global_scale <= 0.0F) {
+        return Result<bool>::failure(
+            std::format("invalid global_scale {} for '{}'", spec.global_scale, spec.tensor_name));
+    }
+
+    const auto codes_out = codes_scratch.subspan(0U, static_cast<size_t>(spec.codes_bytes));
+    const auto scales_span = blob_out.subspan(static_cast<size_t>(spec.scales_offset),
+                                              static_cast<size_t>(spec.scales_bytes));
+    std::ranges::fill(scales_span, std::byte{0xFFU});
+
+    const ConvertQuantRequest req{
+        .tensor_name = spec.tensor_name,
+        .src_names = {},
+        .src_bytes = spec.src_bytes,
+        .src_dtype = spec.dtype,
+        .codec = WarpCodec::NVFP4_PLANES,
+        .rows = spec.rows,
+        .cols = spec.cols,
+        .layer_index = layer_index,
+        .global_scale = spec.global_scale,
+        .nvfp4_method = nvfp4_method,
+        .fp8_method = Fp8QuantMethod::Auto,
+    };
+    ConvertQuantOutput out{
+        .codes_out = codes_out,
+        .scales_out = scales_span,
+        .global_scale_out = 0.0F,
+    };
+    if (auto q_res = quant_backend.quantize_tensor(quant_backend.ctx, req, out); !q_res.ok()) {
+        return Result<bool>::failure(
+            std::format("failed to quantize '{}': {}", spec.tensor_name, q_res.error));
+    }
+    if (std::bit_cast<uint32_t>(out.global_scale_out) !=
+        std::bit_cast<uint32_t>(spec.global_scale)) {
+        return Result<bool>::failure(
+            std::format("quantization backend global_scale mismatch for '{}' (expected {}, got {})",
+                        spec.tensor_name, spec.global_scale, out.global_scale_out));
+    }
+    for (size_t s = 0; s < scales_span.size(); ++s) {
+        if (const auto b = std::to_integer<uint8_t>(scales_span[s]); b > kWarpNvfp4ScaleMax) {
+            return Result<bool>::failure(std::format(
+                "NVFP4_PLANES backend emitted illegal UE4M3 scale byte 0x{:02X} (> 0x7E) for "
+                "'{}' at scales offset {}",
+                b, spec.tensor_name, s));
+        }
+    }
+    std::memcpy(blob_out.subspan(static_cast<size_t>(spec.codes_offset), codes_out.size()).data(),
+                codes_out.data(), codes_out.size());
+    return Result<bool>::success(true);
+}
+
+} // namespace
+
+// Quantizes all three NVFP4_PLANES matrices (gate, up, down) of a single MoE expert using distinct
+// calibrated FP32 global scales, audits UE4M3 <= 0x7E per plane, and zeroes any 4 KiB tail pad.
 Result<bool>
 quantize_moe_nvfp4_expert_blob(const ConvertQuantBackend& quant_backend,
                                const MoeExpertBlobLayout& layout, const MoeExpertSourceView& src,
@@ -1403,106 +1481,58 @@ quantize_moe_nvfp4_expert_blob(const ConvertQuantBackend& quant_backend,
         std::format("model.language_model.layers.{}.experts.{}.down_proj", src.layer_index,
                     src.expert_index),
     };
-    struct PlaneSpec {
-        std::span<const std::byte> src_bytes;
-        DType dtype;
-        uint64_t rows;
-        uint64_t cols;
-        uint64_t codes_offset;
-        uint64_t codes_bytes;
-        uint64_t scales_offset;
-        uint64_t scales_bytes;
-    };
-    const std::array<PlaneSpec, kWarpMoeNvfp4GlobalScalesPerExpert> specs = {
+    const MoeExpertPlanes& planes = layout.planes;
+    const std::array<Nvfp4ExpertPlaneSpec, kWarpMoeNvfp4GlobalScalesPerExpert> specs = {
         {
             {
+                .tensor_name = names[0],
                 .src_bytes = src.gate_bytes,
                 .dtype = src.gate_up_dtype,
                 .rows = layout.intermediate_size,
                 .cols = layout.hidden_size,
-                .codes_offset = layout.gate_codes_offset,
-                .codes_bytes = layout.gate_codes_bytes,
-                .scales_offset = layout.gate_scales_offset,
-                .scales_bytes = layout.gate_scales_bytes,
+                .codes_offset = planes.gate_codes_offset,
+                .codes_bytes = planes.gate_codes_bytes,
+                .scales_offset = planes.gate_scales_offset,
+                .scales_bytes = planes.gate_scales_bytes,
+                .global_scale = scales[0],
             },
             {
+                .tensor_name = names[1],
                 .src_bytes = src.up_bytes,
                 .dtype = src.gate_up_dtype,
                 .rows = layout.intermediate_size,
                 .cols = layout.hidden_size,
-                .codes_offset = layout.up_codes_offset,
-                .codes_bytes = layout.up_codes_bytes,
-                .scales_offset = layout.up_scales_offset,
-                .scales_bytes = layout.up_scales_bytes,
+                .codes_offset = planes.up_codes_offset,
+                .codes_bytes = planes.up_codes_bytes,
+                .scales_offset = planes.up_scales_offset,
+                .scales_bytes = planes.up_scales_bytes,
+                .global_scale = scales[1],
             },
             {
+                .tensor_name = names[2],
                 .src_bytes = src.down_bytes,
                 .dtype = src.down_dtype,
                 .rows = layout.hidden_size,
                 .cols = layout.intermediate_size,
-                .codes_offset = layout.down_codes_offset,
-                .codes_bytes = layout.down_codes_bytes,
-                .scales_offset = layout.down_scales_offset,
-                .scales_bytes = layout.down_scales_bytes,
+                .codes_offset = planes.down_codes_offset,
+                .codes_bytes = planes.down_codes_bytes,
+                .scales_offset = planes.down_scales_offset,
+                .scales_bytes = planes.down_scales_bytes,
+                .global_scale = scales[2],
             },
         },
     };
 
     const auto max_codes_bytes =
-        static_cast<size_t>(std::max<uint64_t>(layout.gate_codes_bytes, layout.down_codes_bytes));
+        static_cast<size_t>(std::max<uint64_t>(planes.gate_codes_bytes, planes.down_codes_bytes));
     std::vector<uint8_t> codes_tmp(max_codes_bytes);
 
-    for (size_t i = 0; i < kWarpMoeNvfp4GlobalScalesPerExpert; ++i) {
-        if (!std::isfinite(scales[i]) || scales[i] <= 0.0F) {
-            return Result<bool>::failure(
-                std::format("invalid global_scale {} for '{}'", scales[i], names[i]));
+    for (const Nvfp4ExpertPlaneSpec& spec : specs) {
+        if (auto res = quantize_moe_nvfp4_plane(quant_backend, spec, src.layer_index, nvfp4_method,
+                                                codes_tmp, blob_out);
+            !res.ok()) {
+            return res;
         }
-        const PlaneSpec& sp = specs[i];
-        const auto codes_out =
-            std::span<uint8_t>(codes_tmp.data(), static_cast<size_t>(sp.codes_bytes));
-        const auto scales_span = blob_out.subspan(static_cast<size_t>(sp.scales_offset),
-                                                  static_cast<size_t>(sp.scales_bytes));
-        // Sentinel pre-fill scale sub-plane with 0xFF so any unwritten UE4M3 cell fails loudly.
-        std::ranges::fill(scales_span, std::byte{0xFFU});
-
-        const ConvertQuantRequest req{
-            .tensor_name = names[i],
-            .src_names = {},
-            .src_bytes = sp.src_bytes,
-            .src_dtype = sp.dtype,
-            .codec = WarpCodec::NVFP4_PLANES,
-            .rows = sp.rows,
-            .cols = sp.cols,
-            .layer_index = src.layer_index,
-            .global_scale = scales[i],
-            .nvfp4_method = nvfp4_method,
-            .fp8_method = Fp8QuantMethod::Auto,
-        };
-        ConvertQuantOutput out{
-            .codes_out = codes_out,
-            .scales_out = scales_span,
-            .global_scale_out = 0.0F,
-        };
-        if (auto q_res = quant_backend.quantize_tensor(quant_backend.ctx, req, out); !q_res.ok()) {
-            return Result<bool>::failure(
-                std::format("failed to quantize '{}': {}", names[i], q_res.error));
-        }
-        if (std::bit_cast<uint32_t>(out.global_scale_out) != std::bit_cast<uint32_t>(scales[i])) {
-            return Result<bool>::failure(
-                std::format("quantization backend global_scale mismatch for '{}' (expected {}, "
-                            "got {})",
-                            names[i], scales[i], out.global_scale_out));
-        }
-        for (size_t s = 0; s < scales_span.size(); ++s) {
-            if (const auto b = std::to_integer<uint8_t>(scales_span[s]); b > kWarpNvfp4ScaleMax) {
-                return Result<bool>::failure(std::format(
-                    "NVFP4_PLANES backend emitted illegal UE4M3 scale byte 0x{:02X} (> 0x7E) for "
-                    "'{}' at scales offset {}",
-                    b, names[i], s));
-            }
-        }
-        std::memcpy(blob_out.data() + static_cast<size_t>(sp.codes_offset), codes_out.data(),
-                    codes_out.size());
     }
 
     if (layout.tail_pad_bytes > 0ULL) {

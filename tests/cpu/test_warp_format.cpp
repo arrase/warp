@@ -2384,9 +2384,17 @@ TEST(WarpFormatTest, DirectOnlyModeAndMoeSectionPresence) {
     ScopedTempDir tmp(std::filesystem::current_path());
     const auto warp_path = tmp.path / "moe_direct_only.warp";
 
-    const auto layout_res =
-        compute_moe_blob_layout(WarpCodec::NVFP4_PLANES, MoeActivation::SwiGlu,
-                                MoeRouterPolicy::SoftmaxTopK, 2U, 4U, 2U, 128U, 128U, true);
+    const auto layout_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+        .codec = WarpCodec::NVFP4_PLANES,
+        .activation = MoeActivation::SwiGlu,
+        .router_policy = MoeRouterPolicy::SoftmaxTopK,
+        .num_layers = 2U,
+        .num_experts = 4U,
+        .top_k = 2U,
+        .hidden_size = 128U,
+        .intermediate_size = 128U,
+        .norm_topk_prob = true,
+    });
     ASSERT_TRUE(layout_res.ok()) << layout_res.error;
     const MoeExpertBlobLayout& layout = *layout_res.value;
     ASSERT_EQ(layout.blob_stride_bytes % kWarpAlign4K, 0ULL);

@@ -1135,9 +1135,17 @@ TEST(WarpVerifyMoeTest, PositiveAndNegativeInt4AndNvfp4MoeAudits) {
     ScopedTempDir tmp(std::filesystem::current_path());
 
     // ---- 1. INT4_SYM_G32 MoE fixture (H=128, I=64 -> non-zero tail_pad_bytes = 2560 B) ----
-    const auto int4_layout_res =
-        compute_moe_blob_layout(WarpCodec::INT4_SYM_G32, MoeActivation::GeGlu,
-                                MoeRouterPolicy::PreNormScaledSoftmax, 2U, 4U, 2U, 128U, 64U, true);
+    const auto int4_layout_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+        .codec = WarpCodec::INT4_SYM_G32,
+        .activation = MoeActivation::GeGlu,
+        .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+        .num_layers = 2U,
+        .num_experts = 4U,
+        .top_k = 2U,
+        .hidden_size = 128U,
+        .intermediate_size = 64U,
+        .norm_topk_prob = true,
+    });
     ASSERT_TRUE(int4_layout_res.ok()) << int4_layout_res.error;
     const MoeExpertBlobLayout& int4_layout = *int4_layout_res.value;
     ASSERT_GT(int4_layout.tail_pad_bytes, 0ULL);
@@ -1241,9 +1249,17 @@ TEST(WarpVerifyMoeTest, PositiveAndNegativeInt4AndNvfp4MoeAudits) {
     }
 
     // ---- 2. NVFP4_PLANES MoE fixture (H=256, I=256 -> 0 B tail_pad, UE4M3 scales + experts.scales) ----
-    const auto nvfp4_layout_res =
-        compute_moe_blob_layout(WarpCodec::NVFP4_PLANES, MoeActivation::SwiGlu,
-                                MoeRouterPolicy::SoftmaxTopK, 2U, 2U, 1U, 256U, 256U, true);
+    const auto nvfp4_layout_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+        .codec = WarpCodec::NVFP4_PLANES,
+        .activation = MoeActivation::SwiGlu,
+        .router_policy = MoeRouterPolicy::SoftmaxTopK,
+        .num_layers = 2U,
+        .num_experts = 2U,
+        .top_k = 1U,
+        .hidden_size = 256U,
+        .intermediate_size = 256U,
+        .norm_topk_prob = true,
+    });
     ASSERT_TRUE(nvfp4_layout_res.ok()) << nvfp4_layout_res.error;
     const MoeExpertBlobLayout& nvfp4_layout = *nvfp4_layout_res.value;
     ASSERT_EQ(nvfp4_layout.tail_pad_bytes, 0ULL);
@@ -1260,10 +1276,10 @@ TEST(WarpVerifyMoeTest, PositiveAndNegativeInt4AndNvfp4MoeAudits) {
     std::vector<std::byte> nvfp4_experts(static_cast<size_t>(nvfp4_layout.total_experts_bytes),
                                          std::byte{kWarpNvfp4ScaleUnit});
     // Place valid UE4M3 boundary values 0x00 and 0x7E in scale planes -> must PASS.
-    nvfp4_experts[static_cast<size_t>(nvfp4_layout.gate_scales_offset)] =
+    nvfp4_experts[static_cast<size_t>(nvfp4_layout.planes.gate_scales_offset)] =
         std::byte{kWarpNvfp4ScaleZero};
-    nvfp4_experts[static_cast<size_t>(nvfp4_layout.down_scales_offset +
-                                      nvfp4_layout.down_scales_bytes - 1ULL)] =
+    nvfp4_experts[static_cast<size_t>(nvfp4_layout.planes.down_scales_offset +
+                                      nvfp4_layout.planes.down_scales_bytes - 1ULL)] =
         std::byte{kWarpNvfp4ScaleMax};
 
     const auto nvfp4_base = tmp.path / "moe_nvfp4_valid.warp";
@@ -1282,9 +1298,11 @@ TEST(WarpVerifyMoeTest, PositiveAndNegativeInt4AndNvfp4MoeAudits) {
     };
     const uint64_t exp11 = nvfp4_layout.expert_blob_offset(1U, 1U);
     const std::array<BadExpertScaleCase, 3> bad_exp_scales{{
-        {"gate_up_0x7f", exp11 + nvfp4_layout.gate_scales_offset + 7ULL, 0x7FU, "0x7F"},
-        {"down_0x80", exp11 + nvfp4_layout.down_scales_offset + 3ULL, 0x80U, "0x80"},
-        {"down_0xff", exp11 + nvfp4_layout.down_scales_offset + nvfp4_layout.down_scales_bytes - 1U,
+        {"gate_up_0x7f", exp11 + nvfp4_layout.planes.gate_scales_offset + 7ULL, 0x7FU, "0x7F"},
+        {"down_0x80", exp11 + nvfp4_layout.planes.down_scales_offset + 3ULL, 0x80U, "0x80"},
+        {"down_0xff",
+         exp11 + nvfp4_layout.planes.down_scales_offset + nvfp4_layout.planes.down_scales_bytes -
+             1U,
          0xFFU, "0xFF"},
     }};
     for (const auto& c : bad_exp_scales) {

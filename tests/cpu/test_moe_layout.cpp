@@ -8,6 +8,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -62,9 +63,16 @@ TEST(MoeLayoutTest, EnumNameAndParseRoundTrip) {
 }
 
 TEST(MoeLayoutTest, Int4SymG32ExactBytesAndAlignment) {
-    const auto res =
-        compute_moe_blob_layout(WarpCodec::INT4_SYM_G32, MoeActivation::GeGlu,
-                                MoeRouterPolicy::PreNormScaledSoftmax, 30U, 128U, 8U, 2816U, 704U);
+    const auto res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+        .codec = WarpCodec::INT4_SYM_G32,
+        .activation = MoeActivation::GeGlu,
+        .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+        .num_layers = 30U,
+        .num_experts = 128U,
+        .top_k = 8U,
+        .hidden_size = 2816U,
+        .intermediate_size = 704U,
+    });
     ASSERT_TRUE(res.ok()) << res.error;
     const MoeExpertBlobLayout& l = *res.value;
 
@@ -74,22 +82,22 @@ TEST(MoeLayoutTest, Int4SymG32ExactBytesAndAlignment) {
     EXPECT_EQ(l.router_policy, MoeRouterPolicy::PreNormScaledSoftmax);
     EXPECT_TRUE(l.norm_topk_prob);
 
-    EXPECT_EQ(l.gate_codes_offset, 0ULL);
-    EXPECT_EQ(l.gate_codes_bytes, 991232ULL);
-    EXPECT_EQ(l.up_codes_offset, 991232ULL);
-    EXPECT_EQ(l.up_codes_bytes, 991232ULL);
-    EXPECT_EQ(l.gate_up_codes_bytes, 1982464ULL);
+    EXPECT_EQ(l.planes.gate_codes_offset, 0ULL);
+    EXPECT_EQ(l.planes.gate_codes_bytes, 991232ULL);
+    EXPECT_EQ(l.planes.up_codes_offset, 991232ULL);
+    EXPECT_EQ(l.planes.up_codes_bytes, 991232ULL);
+    EXPECT_EQ(l.planes.gate_up_codes_bytes, 1982464ULL);
 
-    EXPECT_EQ(l.gate_scales_offset, 1982464ULL);
-    EXPECT_EQ(l.gate_scales_bytes, 123904ULL);
-    EXPECT_EQ(l.up_scales_offset, 2106368ULL);
-    EXPECT_EQ(l.up_scales_bytes, 123904ULL);
-    EXPECT_EQ(l.gate_up_scales_bytes, 247808ULL);
+    EXPECT_EQ(l.planes.gate_scales_offset, 1982464ULL);
+    EXPECT_EQ(l.planes.gate_scales_bytes, 123904ULL);
+    EXPECT_EQ(l.planes.up_scales_offset, 2106368ULL);
+    EXPECT_EQ(l.planes.up_scales_bytes, 123904ULL);
+    EXPECT_EQ(l.planes.gate_up_scales_bytes, 247808ULL);
 
-    EXPECT_EQ(l.down_codes_offset, 2230272ULL);
-    EXPECT_EQ(l.down_codes_bytes, 991232ULL);
-    EXPECT_EQ(l.down_scales_offset, 3221504ULL);
-    EXPECT_EQ(l.down_scales_bytes, 123904ULL);
+    EXPECT_EQ(l.planes.down_codes_offset, 2230272ULL);
+    EXPECT_EQ(l.planes.down_codes_bytes, 991232ULL);
+    EXPECT_EQ(l.planes.down_scales_offset, 3221504ULL);
+    EXPECT_EQ(l.planes.down_scales_bytes, 123904ULL);
 
     EXPECT_EQ(l.payload_bytes, 3345408ULL);
     EXPECT_EQ(l.tail_pad_bytes, 1024ULL);
@@ -99,12 +107,12 @@ TEST(MoeLayoutTest, Int4SymG32ExactBytesAndAlignment) {
     EXPECT_EQ(l.total_experts_bytes, 12850298880ULL);
     EXPECT_EQ(l.experts_scales_bytes, 0ULL);
 
-    EXPECT_EQ(l.gate_codes_offset % kWarpPlaneAlign, 0ULL);
-    EXPECT_EQ(l.up_codes_offset % kWarpPlaneAlign, 0ULL);
-    EXPECT_EQ(l.gate_scales_offset % kWarpPlaneAlign, 0ULL);
-    EXPECT_EQ(l.up_scales_offset % kWarpPlaneAlign, 0ULL);
-    EXPECT_EQ(l.down_codes_offset % kWarpPlaneAlign, 0ULL);
-    EXPECT_EQ(l.down_scales_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(l.planes.gate_codes_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(l.planes.up_codes_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(l.planes.gate_scales_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(l.planes.up_scales_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(l.planes.down_codes_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(l.planes.down_scales_offset % kWarpPlaneAlign, 0ULL);
 
     EXPECT_EQ(l.scales_dtype, kWarpInt4ScalesDtype);
     EXPECT_EQ(l.scale_layout, kWarpInt4ScaleLayout);
@@ -114,28 +122,36 @@ TEST(MoeLayoutTest, Int4SymG32ExactBytesAndAlignment) {
 }
 
 TEST(MoeLayoutTest, Nvfp4PlanesExactBytesAndAlignment) {
-    const auto res =
-        compute_moe_blob_layout(WarpCodec::NVFP4_PLANES, MoeActivation::SwiGlu,
-                                MoeRouterPolicy::SoftmaxTopK, 40U, 256U, 8U, 2048U, 512U, true);
+    const auto res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+        .codec = WarpCodec::NVFP4_PLANES,
+        .activation = MoeActivation::SwiGlu,
+        .router_policy = MoeRouterPolicy::SoftmaxTopK,
+        .num_layers = 40U,
+        .num_experts = 256U,
+        .top_k = 8U,
+        .hidden_size = 2048U,
+        .intermediate_size = 512U,
+        .norm_topk_prob = true,
+    });
     ASSERT_TRUE(res.ok()) << res.error;
     const MoeExpertBlobLayout& l = *res.value;
 
-    EXPECT_EQ(l.gate_codes_offset, 0ULL);
-    EXPECT_EQ(l.gate_codes_bytes, 524288ULL);
-    EXPECT_EQ(l.up_codes_offset, 524288ULL);
-    EXPECT_EQ(l.up_codes_bytes, 524288ULL);
-    EXPECT_EQ(l.gate_up_codes_bytes, 1048576ULL);
+    EXPECT_EQ(l.planes.gate_codes_offset, 0ULL);
+    EXPECT_EQ(l.planes.gate_codes_bytes, 524288ULL);
+    EXPECT_EQ(l.planes.up_codes_offset, 524288ULL);
+    EXPECT_EQ(l.planes.up_codes_bytes, 524288ULL);
+    EXPECT_EQ(l.planes.gate_up_codes_bytes, 1048576ULL);
 
-    EXPECT_EQ(l.gate_scales_offset, 1048576ULL);
-    EXPECT_EQ(l.gate_scales_bytes, 65536ULL);
-    EXPECT_EQ(l.up_scales_offset, 1114112ULL);
-    EXPECT_EQ(l.up_scales_bytes, 65536ULL);
-    EXPECT_EQ(l.gate_up_scales_bytes, 131072ULL);
+    EXPECT_EQ(l.planes.gate_scales_offset, 1048576ULL);
+    EXPECT_EQ(l.planes.gate_scales_bytes, 65536ULL);
+    EXPECT_EQ(l.planes.up_scales_offset, 1114112ULL);
+    EXPECT_EQ(l.planes.up_scales_bytes, 65536ULL);
+    EXPECT_EQ(l.planes.gate_up_scales_bytes, 131072ULL);
 
-    EXPECT_EQ(l.down_codes_offset, 1179648ULL);
-    EXPECT_EQ(l.down_codes_bytes, 524288ULL);
-    EXPECT_EQ(l.down_scales_offset, 1703936ULL);
-    EXPECT_EQ(l.down_scales_bytes, 65536ULL);
+    EXPECT_EQ(l.planes.down_codes_offset, 1179648ULL);
+    EXPECT_EQ(l.planes.down_codes_bytes, 524288ULL);
+    EXPECT_EQ(l.planes.down_scales_offset, 1703936ULL);
+    EXPECT_EQ(l.planes.down_scales_bytes, 65536ULL);
 
     EXPECT_EQ(l.payload_bytes, 1769472ULL);
     EXPECT_EQ(l.tail_pad_bytes, 0ULL);
@@ -145,12 +161,12 @@ TEST(MoeLayoutTest, Nvfp4PlanesExactBytesAndAlignment) {
     EXPECT_EQ(l.total_experts_bytes, 18119393280ULL);
     EXPECT_EQ(l.experts_scales_bytes, 122880ULL);
 
-    EXPECT_EQ(l.gate_codes_offset % kWarpPlaneAlign, 0ULL);
-    EXPECT_EQ(l.up_codes_offset % kWarpPlaneAlign, 0ULL);
-    EXPECT_EQ(l.gate_scales_offset % kWarpPlaneAlign, 0ULL);
-    EXPECT_EQ(l.up_scales_offset % kWarpPlaneAlign, 0ULL);
-    EXPECT_EQ(l.down_codes_offset % kWarpPlaneAlign, 0ULL);
-    EXPECT_EQ(l.down_scales_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(l.planes.gate_codes_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(l.planes.up_codes_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(l.planes.gate_scales_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(l.planes.up_scales_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(l.planes.down_codes_offset % kWarpPlaneAlign, 0ULL);
+    EXPECT_EQ(l.planes.down_scales_offset % kWarpPlaneAlign, 0ULL);
 
     EXPECT_EQ(l.scales_dtype, kWarpNvfp4ScalesDtype);
     EXPECT_EQ(l.scale_layout, kWarpNvfp4ScaleLayout);
@@ -160,55 +176,128 @@ TEST(MoeLayoutTest, Nvfp4PlanesExactBytesAndAlignment) {
 }
 
 TEST(MoeLayoutTest, RejectsInvalidDivisibilityAndParameters) {
-    EXPECT_FALSE(compute_moe_blob_layout(WarpCodec::INT4_SYM_G32, MoeActivation::GeGlu,
-                                         MoeRouterPolicy::PreNormScaledSoftmax, 0U, 128U, 8U, 2816U,
-                                         704U)
+    EXPECT_FALSE(compute_moe_blob_layout(MoeBlobLayoutSpec{
+                                             .codec = WarpCodec::INT4_SYM_G32,
+                                             .activation = MoeActivation::GeGlu,
+                                             .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+                                             .num_layers = 0U,
+                                             .num_experts = 128U,
+                                             .top_k = 8U,
+                                             .hidden_size = 2816U,
+                                             .intermediate_size = 704U,
+                                         })
                      .ok());
-    EXPECT_FALSE(compute_moe_blob_layout(WarpCodec::INT4_SYM_G32, MoeActivation::GeGlu,
-                                         MoeRouterPolicy::PreNormScaledSoftmax, 30U, 0U, 8U, 2816U,
-                                         704U)
+    EXPECT_FALSE(compute_moe_blob_layout(MoeBlobLayoutSpec{
+                                             .codec = WarpCodec::INT4_SYM_G32,
+                                             .activation = MoeActivation::GeGlu,
+                                             .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+                                             .num_layers = 30U,
+                                             .num_experts = 0U,
+                                             .top_k = 8U,
+                                             .hidden_size = 2816U,
+                                             .intermediate_size = 704U,
+                                         })
                      .ok());
-    EXPECT_FALSE(compute_moe_blob_layout(WarpCodec::INT4_SYM_G32, MoeActivation::GeGlu,
-                                         MoeRouterPolicy::PreNormScaledSoftmax, 30U, 8U, 9U, 2816U,
-                                         704U)
+    EXPECT_FALSE(compute_moe_blob_layout(MoeBlobLayoutSpec{
+                                             .codec = WarpCodec::INT4_SYM_G32,
+                                             .activation = MoeActivation::GeGlu,
+                                             .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+                                             .num_layers = 30U,
+                                             .num_experts = 8U,
+                                             .top_k = 9U,
+                                             .hidden_size = 2816U,
+                                             .intermediate_size = 704U,
+                                         })
                      .ok());
-    EXPECT_FALSE(compute_moe_blob_layout(WarpCodec::BF16, MoeActivation::GeGlu,
-                                         MoeRouterPolicy::PreNormScaledSoftmax, 30U, 128U, 8U,
-                                         2816U, 704U)
+    EXPECT_FALSE(compute_moe_blob_layout(MoeBlobLayoutSpec{
+                                             .codec = WarpCodec::BF16,
+                                             .activation = MoeActivation::GeGlu,
+                                             .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+                                             .num_layers = 30U,
+                                             .num_experts = 128U,
+                                             .top_k = 8U,
+                                             .hidden_size = 2816U,
+                                             .intermediate_size = 704U,
+                                         })
                      .ok());
 
     // INT4_SYM_G32 requires hidden_size % 64 == 0 and intermediate_size % 64 == 0.
-    EXPECT_FALSE(compute_moe_blob_layout(WarpCodec::INT4_SYM_G32, MoeActivation::GeGlu,
-                                         MoeRouterPolicy::PreNormScaledSoftmax, 1U, 16U, 4U, 96U,
-                                         64U)
+    EXPECT_FALSE(compute_moe_blob_layout(MoeBlobLayoutSpec{
+                                             .codec = WarpCodec::INT4_SYM_G32,
+                                             .activation = MoeActivation::GeGlu,
+                                             .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+                                             .num_layers = 1U,
+                                             .num_experts = 16U,
+                                             .top_k = 4U,
+                                             .hidden_size = 96U,
+                                             .intermediate_size = 64U,
+                                         })
                      .ok());
-    EXPECT_FALSE(compute_moe_blob_layout(WarpCodec::INT4_SYM_G32, MoeActivation::GeGlu,
-                                         MoeRouterPolicy::PreNormScaledSoftmax, 1U, 16U, 4U, 64U,
-                                         32U)
+    EXPECT_FALSE(compute_moe_blob_layout(MoeBlobLayoutSpec{
+                                             .codec = WarpCodec::INT4_SYM_G32,
+                                             .activation = MoeActivation::GeGlu,
+                                             .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+                                             .num_layers = 1U,
+                                             .num_experts = 16U,
+                                             .top_k = 4U,
+                                             .hidden_size = 64U,
+                                             .intermediate_size = 32U,
+                                         })
                      .ok());
 
     // NVFP4_PLANES requires hidden_size % 128 == 0 and intermediate_size % 128 == 0.
-    EXPECT_FALSE(compute_moe_blob_layout(WarpCodec::NVFP4_PLANES, MoeActivation::SwiGlu,
-                                         MoeRouterPolicy::SoftmaxTopK, 1U, 16U, 4U, 192U, 128U)
+    EXPECT_FALSE(compute_moe_blob_layout(MoeBlobLayoutSpec{
+                                             .codec = WarpCodec::NVFP4_PLANES,
+                                             .activation = MoeActivation::SwiGlu,
+                                             .router_policy = MoeRouterPolicy::SoftmaxTopK,
+                                             .num_layers = 1U,
+                                             .num_experts = 16U,
+                                             .top_k = 4U,
+                                             .hidden_size = 192U,
+                                             .intermediate_size = 128U,
+                                         })
                      .ok());
-    EXPECT_FALSE(compute_moe_blob_layout(WarpCodec::NVFP4_PLANES, MoeActivation::SwiGlu,
-                                         MoeRouterPolicy::SoftmaxTopK, 1U, 16U, 4U, 128U, 64U)
+    EXPECT_FALSE(compute_moe_blob_layout(MoeBlobLayoutSpec{
+                                             .codec = WarpCodec::NVFP4_PLANES,
+                                             .activation = MoeActivation::SwiGlu,
+                                             .router_policy = MoeRouterPolicy::SoftmaxTopK,
+                                             .num_layers = 1U,
+                                             .num_experts = 16U,
+                                             .top_k = 4U,
+                                             .hidden_size = 128U,
+                                             .intermediate_size = 64U,
+                                         })
                      .ok());
 }
 
 TEST(MoeLayoutTest, JsonRoundTripAndTamperingRejection) {
-    const auto int4_res =
-        compute_moe_blob_layout(WarpCodec::INT4_SYM_G32, MoeActivation::GeGlu,
-                                MoeRouterPolicy::PreNormScaledSoftmax, 30U, 128U, 8U, 2816U, 704U);
+    const auto int4_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+        .codec = WarpCodec::INT4_SYM_G32,
+        .activation = MoeActivation::GeGlu,
+        .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+        .num_layers = 30U,
+        .num_experts = 128U,
+        .top_k = 8U,
+        .hidden_size = 2816U,
+        .intermediate_size = 704U,
+    });
     ASSERT_TRUE(int4_res.ok());
     const std::string int4_json = serialize_moe_layout_json(*int4_res.value);
     const auto parsed_int4 = parse_moe_layout_json(int4_json);
     ASSERT_TRUE(parsed_int4.ok()) << parsed_int4.error;
     EXPECT_EQ(*parsed_int4.value, *int4_res.value);
 
-    const auto nvfp4_res =
-        compute_moe_blob_layout(WarpCodec::NVFP4_PLANES, MoeActivation::SwiGlu,
-                                MoeRouterPolicy::SoftmaxTopK, 40U, 256U, 8U, 2048U, 512U, false);
+    const auto nvfp4_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+        .codec = WarpCodec::NVFP4_PLANES,
+        .activation = MoeActivation::SwiGlu,
+        .router_policy = MoeRouterPolicy::SoftmaxTopK,
+        .num_layers = 40U,
+        .num_experts = 256U,
+        .top_k = 8U,
+        .hidden_size = 2048U,
+        .intermediate_size = 512U,
+        .norm_topk_prob = false,
+    });
     ASSERT_TRUE(nvfp4_res.ok());
     const std::string nvfp4_json = serialize_moe_layout_json(*nvfp4_res.value);
     const auto parsed_nvfp4 = parse_moe_layout_json(nvfp4_json);
@@ -297,26 +386,36 @@ TEST(MoeProfTest, RejectsCorruptedNaNNegativeAndTruncatedBuffers) {
     // Corrupted version.
     auto bad_version = valid;
     const uint32_t v2 = 2U;
-    std::memcpy(bad_version.data() + offsetof(MoeProfHeader, version), &v2, sizeof(v2));
+    std::memcpy(std::span<std::byte>(bad_version)
+                    .subspan(offsetof(MoeProfHeader, version), sizeof(v2))
+                    .data(),
+                &v2, sizeof(v2));
     EXPECT_FALSE(parse_moe_prof(bad_version, 2U, 4U).ok());
 
     // Unsupported flag bit.
     auto bad_flags = valid;
     const uint32_t f2 = 2U;
-    std::memcpy(bad_flags.data() + offsetof(MoeProfHeader, flags), &f2, sizeof(f2));
+    std::memcpy(
+        std::span<std::byte>(bad_flags).subspan(offsetof(MoeProfHeader, flags), sizeof(f2)).data(),
+        &f2, sizeof(f2));
     EXPECT_FALSE(parse_moe_prof(bad_flags, 2U, 4U).ok());
 
     // Non-zero reserved field.
     auto bad_reserved = valid;
     const uint64_t r1 = 1ULL;
-    std::memcpy(bad_reserved.data() + offsetof(MoeProfHeader, reserved), &r1, sizeof(r1));
+    std::memcpy(std::span<std::byte>(bad_reserved)
+                    .subspan(offsetof(MoeProfHeader, reserved), sizeof(r1))
+                    .data(),
+                &r1, sizeof(r1));
     EXPECT_FALSE(parse_moe_prof(bad_reserved, 2U, 4U).ok());
 
     // NaN, +Inf, and negative frequency values.
     for (const float bad_val : {std::numeric_limits<float>::quiet_NaN(),
                                 std::numeric_limits<float>::infinity(), -0.001F}) {
         auto corrupted = valid;
-        std::memcpy(corrupted.data() + sizeof(MoeProfHeader), &bad_val, sizeof(bad_val));
+        std::memcpy(
+            std::span<std::byte>(corrupted).subspan(sizeof(MoeProfHeader), sizeof(bad_val)).data(),
+            &bad_val, sizeof(bad_val));
         EXPECT_FALSE(parse_moe_prof(corrupted, 2U, 4U).ok());
     }
 }

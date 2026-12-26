@@ -64,8 +64,7 @@ enum class MoeRouterPolicy : uint8_t {
 [[nodiscard]] std::optional<MoeRouterPolicy>
 parse_moe_router_policy(std::string_view name) noexcept;
 
-struct MoeExpertBlobLayout {
-    uint32_t schema_version = kWarpMoeLayoutVersion;
+struct MoeBlobLayoutSpec {
     WarpCodec codec = WarpCodec::INT4_SYM_G32;
     MoeActivation activation = MoeActivation::GeGlu;
     MoeRouterPolicy router_policy = MoeRouterPolicy::PreNormScaledSoftmax;
@@ -75,7 +74,9 @@ struct MoeExpertBlobLayout {
     uint32_t hidden_size = 0U;
     uint32_t intermediate_size = 0U;
     bool norm_topk_prob = true;
+};
 
+struct MoeExpertPlanes {
     uint64_t gate_codes_offset = 0ULL;
     uint64_t gate_codes_bytes = 0ULL;
     uint64_t up_codes_offset = 0ULL;
@@ -92,6 +93,23 @@ struct MoeExpertBlobLayout {
     uint64_t down_codes_bytes = 0ULL;
     uint64_t down_scales_offset = 0ULL;
     uint64_t down_scales_bytes = 0ULL;
+
+    [[nodiscard]] bool operator==(const MoeExpertPlanes&) const = default;
+};
+
+struct MoeExpertBlobLayout {
+    uint32_t schema_version = kWarpMoeLayoutVersion;
+    WarpCodec codec = WarpCodec::INT4_SYM_G32;
+    MoeActivation activation = MoeActivation::GeGlu;
+    MoeRouterPolicy router_policy = MoeRouterPolicy::PreNormScaledSoftmax;
+    uint32_t num_layers = 0U;
+    uint32_t num_experts = 0U;
+    uint32_t top_k = 0U;
+    uint32_t hidden_size = 0U;
+    uint32_t intermediate_size = 0U;
+    bool norm_topk_prob = true;
+
+    MoeExpertPlanes planes{};
 
     uint64_t payload_bytes = 0ULL;
     uint64_t tail_pad_bytes = 0ULL;
@@ -114,11 +132,7 @@ struct MoeExpertBlobLayout {
     [[nodiscard]] bool operator==(const MoeExpertBlobLayout&) const = default;
 };
 
-[[nodiscard]] Result<MoeExpertBlobLayout>
-compute_moe_blob_layout(WarpCodec codec, MoeActivation activation, MoeRouterPolicy router_policy,
-                        uint32_t num_layers, uint32_t num_experts, uint32_t top_k,
-                        uint32_t hidden_size, uint32_t intermediate_size,
-                        bool norm_topk_prob = true);
+[[nodiscard]] Result<MoeExpertBlobLayout> compute_moe_blob_layout(const MoeBlobLayoutSpec& spec);
 
 [[nodiscard]] std::string serialize_moe_layout_json(const MoeExpertBlobLayout& layout);
 [[nodiscard]] Result<MoeExpertBlobLayout> parse_moe_layout_json(std::string_view json_text);

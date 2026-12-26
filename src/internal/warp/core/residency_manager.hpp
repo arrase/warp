@@ -106,6 +106,33 @@ class CudaResidencyTransfer {
     std::unique_ptr<Impl, ImplDeleter> impl_;
 };
 
+namespace detail {
+
+[[nodiscard]] inline warp_status_t retract_unmap_only_hooks(std::span<const UnmapOnlyHook> hooks) {
+    for (const UnmapOnlyHook& hook : hooks) {
+        if (const warp_status_t st = hook.retract_all_fn(); st != WARP_OK) {
+            return st;
+        }
+    }
+    return WARP_OK;
+}
+
+inline void retract_all_unmap_only_hooks_best_effort(std::span<const UnmapOnlyHook> hooks) {
+    for (const UnmapOnlyHook& hook : hooks) {
+        size_t prev = hook.mapped_pages_fn();
+        while (prev > 0U) {
+            const warp_status_t st = hook.retract_all_fn();
+            const size_t cur = hook.mapped_pages_fn();
+            if (st == WARP_OK || cur >= prev) {
+                break;
+            }
+            prev = cur;
+        }
+    }
+}
+
+} // namespace detail
+
 // Manages VRAM_ACTIVE <-> RAM_PARKED <-> UNLOADED transitions over one or more VirtualArenas
 // packed contiguously into a single unregistered HostMlocked block per model.
 // Thread-safe for concurrent state queries while transitions execute sequentially.
@@ -186,94 +213,51 @@ class ModelResidencyManager {
     [[nodiscard]] warp_status_t park(std::string_view model_id, uint32_t in_flight_requests) {
         const std::scoped_lock transition_lock(transition_mu_);
 
-        std::vector<VirtualArena*> arenas;
-        std::vector<UnmapOnlyHook> unmap_only_hooks;
-        std::function<warp_status_t()> on_before_park;
-        std::function<void()> on_parked;
-        {
-            const std::scoped_lock state_lock(state_mu_);
-            const auto it = entries_.find(model_id);
-            if (it == entries_.end()) {
-                return WARP_ERR_NOT_FOUND;
-            }
-            const ModelEntry& entry = it->second;
-            if (entry.residency == WARP_RESIDENCY_RAM_PARKED) {
-                return WARP_OK;
-            }
-            if (entry.residency != WARP_RESIDENCY_VRAM_ACTIVE) {
-                return WARP_ERR_INVALID_ARG;
-            }
-            if (entry.arenas.empty() && entry.unmap_only_hooks.empty()) {
-                return WARP_ERR_UNSUPPORTED;
-            }
-            if (in_flight_requests > 0U) {
-                return WARP_ERR_BUSY;
-            }
-            arenas = entry.arenas;
-            unmap_only_hooks = entry.unmap_only_hooks;
-            on_before_park = entry.callbacks.on_before_park;
-            on_parked = entry.callbacks.on_weights_parked;
+        ParkSnapshot snap{};
+        if (const warp_status_t st = snapshot_for_park(model_id, in_flight_requests, snap);
+            st != WARP_OK) {
+            return st;
+        }
+        if (snap.already_parked) {
+            return WARP_OK;
         }
 
         std::vector<size_t> unmap_only_pages_before;
-        unmap_only_pages_before.reserve(unmap_only_hooks.size());
-        for (const UnmapOnlyHook& hook : unmap_only_hooks) {
+        unmap_only_pages_before.reserve(snap.unmap_only_hooks.size());
+        for (const UnmapOnlyHook& hook : snap.unmap_only_hooks) {
             unmap_only_pages_before.push_back(hook.mapped_pages_fn());
         }
 
-        size_t total_bytes = 0U;
-        if (!arenas.empty()) {
-            if (const warp_status_t st =
-                    compute_arenas_total_bytes(arenas, true, WARP_ERR_INVALID_ARG, total_bytes);
-                st != WARP_OK) {
-                return st;
-            }
-            if (ops_.copy_d2h_fn == nullptr || ops_.reserve_mlocked_fn == nullptr) {
-                return WARP_ERR_UNSUPPORTED;
-            }
-        }
-        if (const warp_status_t q_st =
-                (ops_.quiesce_fn != nullptr) ? ops_.quiesce_fn(ops_.ctx) : WARP_OK;
-            q_st != WARP_OK) {
-            return q_st;
-        }
-
         HostMlockedBlock parked;
-        if (!arenas.empty()) {
-            if (const warp_status_t res_st = reserve_parked_block(total_bytes, parked);
-                res_st != WARP_OK) {
-                return res_st;
-            }
-            if (const warp_status_t copy_st = copy_arenas_d2h(arenas, parked.data());
-                copy_st != WARP_OK) {
-                parked.reset();
-                return copy_st;
-            }
+        if (const warp_status_t st = prepare_and_copy_park_backup(snap.arenas, parked);
+            st != WARP_OK) {
+            return st;
         }
-        if (const warp_status_t bp_st = on_before_park ? on_before_park() : WARP_OK;
+        if (const warp_status_t bp_st = snap.on_before_park ? snap.on_before_park() : WARP_OK;
             bp_st != WARP_OK) {
             parked.reset();
             return bp_st;
         }
-        if (!arenas.empty()) {
-            if (const warp_status_t unmap_st = unmap_arenas_for_park(arenas); unmap_st != WARP_OK) {
-                return handle_park_unmap_failure(model_id, arenas, unmap_only_hooks, on_parked,
-                                                 std::move(parked), unmap_st);
+        if (!snap.arenas.empty()) {
+            if (const warp_status_t unmap_st = unmap_arenas_for_park(snap.arenas);
+                unmap_st != WARP_OK) {
+                return handle_park_unmap_failure(model_id, snap.arenas, snap.unmap_only_hooks,
+                                                 snap.on_parked, std::move(parked), unmap_st);
             }
         }
-        if (!unmap_only_hooks.empty()) {
-            if (const warp_status_t uo_st = retract_unmap_only_hooks(unmap_only_hooks);
+        if (!snap.unmap_only_hooks.empty()) {
+            if (const warp_status_t uo_st = detail::retract_unmap_only_hooks(snap.unmap_only_hooks);
                 uo_st != WARP_OK) {
-                return handle_unmap_only_park_failure(model_id, arenas, unmap_only_hooks,
-                                                      unmap_only_pages_before, on_parked,
+                return handle_unmap_only_park_failure(model_id, snap.arenas, snap.unmap_only_hooks,
+                                                      unmap_only_pages_before, snap.on_parked,
                                                       std::move(parked), uo_st);
             }
         }
 
-        if (on_parked) {
-            on_parked();
+        if (snap.on_parked) {
+            snap.on_parked();
         }
-        if (!arenas.empty()) {
+        if (!snap.arenas.empty()) {
             commit_parked_state(model_id, std::move(parked));
         } else {
             commit_unmap_only_parked_state(model_id);
@@ -343,7 +327,7 @@ class ModelResidencyManager {
         if (const warp_status_t react_st = on_reactivated ? on_reactivated() : WARP_OK;
             react_st != WARP_OK) {
             unmap_all_mapped_pages(arenas);
-            retract_all_unmap_only_hooks_best_effort(unmap_only_hooks);
+            detail::retract_all_unmap_only_hooks_best_effort(unmap_only_hooks);
             return react_st;
         }
 
@@ -452,6 +436,76 @@ class ModelResidencyManager {
     }
 
   private:
+    struct ParkSnapshot {
+        std::vector<VirtualArena*> arenas;
+        std::vector<UnmapOnlyHook> unmap_only_hooks;
+        std::function<warp_status_t()> on_before_park;
+        std::function<void()> on_parked;
+        bool already_parked = false;
+    };
+
+    [[nodiscard]] warp_status_t snapshot_for_park(std::string_view model_id,
+                                                  uint32_t in_flight_requests,
+                                                  ParkSnapshot& out) const {
+        const std::scoped_lock state_lock(state_mu_);
+        const auto it = entries_.find(model_id);
+        if (it == entries_.end()) {
+            return WARP_ERR_NOT_FOUND;
+        }
+        const ModelEntry& entry = it->second;
+        if (entry.residency == WARP_RESIDENCY_RAM_PARKED) {
+            out.already_parked = true;
+            return WARP_OK;
+        }
+        if (entry.residency != WARP_RESIDENCY_VRAM_ACTIVE) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        if (entry.arenas.empty() && entry.unmap_only_hooks.empty()) {
+            return WARP_ERR_UNSUPPORTED;
+        }
+        if (in_flight_requests > 0U) {
+            return WARP_ERR_BUSY;
+        }
+        out.arenas = entry.arenas;
+        out.unmap_only_hooks = entry.unmap_only_hooks;
+        out.on_before_park = entry.callbacks.on_before_park;
+        out.on_parked = entry.callbacks.on_weights_parked;
+        return WARP_OK;
+    }
+
+    [[nodiscard]] warp_status_t prepare_and_copy_park_backup(std::span<VirtualArena* const> arenas,
+                                                             HostMlockedBlock& out_parked) const {
+        size_t total_bytes = 0U;
+        if (!arenas.empty()) {
+            if (const warp_status_t st =
+                    compute_arenas_total_bytes(arenas, true, WARP_ERR_INVALID_ARG, total_bytes);
+                st != WARP_OK) {
+                return st;
+            }
+            if (ops_.copy_d2h_fn == nullptr || ops_.reserve_mlocked_fn == nullptr) {
+                return WARP_ERR_UNSUPPORTED;
+            }
+        }
+        if (const warp_status_t q_st =
+                (ops_.quiesce_fn != nullptr) ? ops_.quiesce_fn(ops_.ctx) : WARP_OK;
+            q_st != WARP_OK) {
+            return q_st;
+        }
+        if (arenas.empty()) {
+            return WARP_OK;
+        }
+        if (const warp_status_t res_st = reserve_parked_block(total_bytes, out_parked);
+            res_st != WARP_OK) {
+            return res_st;
+        }
+        if (const warp_status_t copy_st = copy_arenas_d2h(arenas, out_parked.data());
+            copy_st != WARP_OK) {
+            out_parked.reset();
+            return copy_st;
+        }
+        return WARP_OK;
+    }
+
     [[nodiscard]] static warp_status_t
     compute_arenas_total_bytes(std::span<VirtualArena* const> arenas, bool require_fully_mapped,
                                warp_status_t invalid_status, size_t& out_total_bytes) noexcept {
@@ -612,30 +666,6 @@ class ModelResidencyManager {
         }
     }
 
-    [[nodiscard]] static warp_status_t
-    retract_unmap_only_hooks(std::span<const UnmapOnlyHook> hooks) {
-        for (const UnmapOnlyHook& hook : hooks) {
-            if (const warp_status_t st = hook.retract_all_fn(); st != WARP_OK) {
-                return st;
-            }
-        }
-        return WARP_OK;
-    }
-
-    static void retract_all_unmap_only_hooks_best_effort(std::span<const UnmapOnlyHook> hooks) {
-        for (const UnmapOnlyHook& hook : hooks) {
-            size_t prev = hook.mapped_pages_fn();
-            while (prev > 0U) {
-                const warp_status_t st = hook.retract_all_fn();
-                const size_t cur = hook.mapped_pages_fn();
-                if (st == WARP_OK || cur >= prev) {
-                    break;
-                }
-                prev = cur;
-            }
-        }
-    }
-
     [[nodiscard]] warp_status_t
     handle_park_unmap_failure(std::string_view model_id, std::span<VirtualArena* const> arenas,
                               std::span<const UnmapOnlyHook> unmap_only_hooks,
@@ -660,7 +690,7 @@ class ModelResidencyManager {
             on_parked();
         }
         unmap_all_mapped_pages(arenas);
-        retract_all_unmap_only_hooks_best_effort(unmap_only_hooks);
+        detail::retract_all_unmap_only_hooks_best_effort(unmap_only_hooks);
         commit_parked_state(model_id, std::move(parked));
         return unmap_st;
     }
@@ -684,7 +714,7 @@ class ModelResidencyManager {
         if (on_parked) {
             on_parked();
         }
-        retract_all_unmap_only_hooks_best_effort(unmap_only_hooks);
+        detail::retract_all_unmap_only_hooks_best_effort(unmap_only_hooks);
         if (!arenas.empty()) {
             commit_parked_state(model_id, std::move(parked));
         } else {

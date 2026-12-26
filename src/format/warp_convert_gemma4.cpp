@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <format>
 #include <nlohmann/json.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -72,36 +73,6 @@ Result<Gemma4Config> parse_gemma4_config(const nlohmann::json& config) {
     return Result<Gemma4Config>::success(std::move(out));
 }
 
-Result<bool> plan_gemma4_layer_qkv(const SafetensorsCheckpoint& ckpt, const Gemma4Config& cfg,
-                                   uint64_t layer_idx, const std::string& prefix,
-                                   LayoutPlan& plan) {
-    const auto layer_i32 = static_cast<int32_t>(layer_idx);
-    const std::string q_name = prefix + "self_attn.q_proj.weight";
-    const std::string k_name = prefix + "self_attn.k_proj.weight";
-    const std::string v_name = prefix + "self_attn.v_proj.weight";
-    if (ckpt.contains(v_name)) {
-        return append_dense_int4(ckpt, prefix + "self_attn.qkv_proj.weight",
-                                 {
-                                     {.label = "q_proj", .src_name = q_name},
-                                     {.label = "k_proj", .src_name = k_name},
-                                     {.label = "v_proj", .src_name = v_name},
-                                 },
-                                 plan, layer_i32);
-    }
-
-    if (const bool is_full_attn =
-            (layer_idx < cfg.layer_types.size() && cfg.layer_types[layer_idx] == "full_attention");
-        cfg.attention_k_eq_v && is_full_attn) {
-        return append_dense_int4(ckpt, prefix + "self_attn.qk_proj.weight",
-                                 {
-                                     {.label = "q_proj", .src_name = q_name},
-                                     {.label = "k_proj", .src_name = k_name},
-                                 },
-                                 plan, layer_i32);
-    }
-    return Result<bool>::failure("missing required tensor '" + v_name + "'");
-}
-
 Result<bool> plan_gemma4_layer(const SafetensorsCheckpoint& ckpt, const Gemma4Config& cfg,
                                uint64_t layer_idx, LayoutPlan& plan) {
     const auto layer_i32 = static_cast<int32_t>(layer_idx);
@@ -124,7 +95,9 @@ Result<bool> plan_gemma4_layer(const SafetensorsCheckpoint& ckpt, const Gemma4Co
         !r.ok()) {
         return r;
     }
-    if (auto r = plan_gemma4_layer_qkv(ckpt, cfg, layer_idx, prefix, plan); !r.ok()) {
+    if (auto r = plan_gemma4_layer_qkv(ckpt, cfg.attention_k_eq_v, cfg.layer_types, layer_idx,
+                                       prefix, plan);
+        !r.ok()) {
         return r;
     }
     if (auto r = append_dense_passthroughs(ckpt, prefix, prefix, kQkNorms, plan, layer_i32);
@@ -161,6 +134,57 @@ Result<bool> plan_gemma4_layer(const SafetensorsCheckpoint& ckpt, const Gemma4Co
 }
 
 } // namespace
+
+Result<bool> plan_gemma4_layer_qkv(const SafetensorsCheckpoint& ckpt, bool attention_k_eq_v,
+                                   std::span<const std::string> layer_types, uint64_t layer_idx,
+                                   const std::string& prefix, LayoutPlan& plan) {
+    const auto layer_i32 = static_cast<int32_t>(layer_idx);
+    const std::string q_name = prefix + "self_attn.q_proj.weight";
+    const std::string k_name = prefix + "self_attn.k_proj.weight";
+    const std::string v_name = prefix + "self_attn.v_proj.weight";
+    if (ckpt.contains(v_name)) {
+        return append_dense_int4(ckpt, prefix + "self_attn.qkv_proj.weight",
+                                 {
+                                     {.label = "q_proj", .src_name = q_name},
+                                     {.label = "k_proj", .src_name = k_name},
+                                     {.label = "v_proj", .src_name = v_name},
+                                 },
+                                 plan, layer_i32);
+    }
+
+    if (const bool is_full_attn =
+            (layer_idx < layer_types.size() && layer_types[layer_idx] == "full_attention");
+        attention_k_eq_v && is_full_attn) {
+        return append_dense_int4(ckpt, prefix + "self_attn.qk_proj.weight",
+                                 {
+                                     {.label = "q_proj", .src_name = q_name},
+                                     {.label = "k_proj", .src_name = k_name},
+                                 },
+                                 plan, layer_i32);
+    }
+    return Result<bool>::failure("missing required tensor '" + v_name + "'");
+}
+
+Result<bool> append_gemma4_tail_norm_and_lm_head(const ConvertOptions& options,
+                                                 const SafetensorsCheckpoint& ckpt,
+                                                 LayoutPlan& plan) {
+    if (auto r = append_dense_passthrough(ckpt, "model.language_model.norm.weight",
+                                          "model.language_model.norm.weight", plan);
+        !r.ok()) {
+        return r;
+    }
+    if (options.mxfp8_lm_head) {
+        auto lm_res =
+            plan_mxfp8_tensor(ckpt, "model.language_model.lm_head.weight",
+                              "model.language_model.embed_tokens.weight", plan.dense_size);
+        if (!lm_res.ok()) {
+            return Result<bool>::failure(std::move(lm_res.error));
+        }
+        plan.dense_plan.push_back(std::move(*lm_res.value));
+        ++plan.quantized_tensors;
+    }
+    return Result<bool>::success(true);
+}
 
 Result<LayoutPlan> plan_gemma4(const ConvertOptions& options, const SafetensorsCheckpoint& ckpt,
                                CommonMetaInputs& meta_inputs) {
@@ -199,20 +223,8 @@ Result<LayoutPlan> plan_gemma4(const ConvertOptions& options, const SafetensorsC
             return Result<LayoutPlan>::failure(std::move(r.error));
         }
     }
-    if (auto r = append_dense_passthrough(ckpt, "model.language_model.norm.weight",
-                                          "model.language_model.norm.weight", plan);
-        !r.ok()) {
+    if (auto r = append_gemma4_tail_norm_and_lm_head(options, ckpt, plan); !r.ok()) {
         return Result<LayoutPlan>::failure(std::move(r.error));
-    }
-    if (options.mxfp8_lm_head) {
-        auto lm_res =
-            plan_mxfp8_tensor(ckpt, "model.language_model.lm_head.weight",
-                              "model.language_model.embed_tokens.weight", plan.dense_size);
-        if (!lm_res.ok()) {
-            return Result<LayoutPlan>::failure(std::move(lm_res.error));
-        }
-        plan.dense_plan.push_back(std::move(*lm_res.value));
-        ++plan.quantized_tensors;
     }
     return Result<LayoutPlan>::success(std::move(plan));
 }

@@ -66,12 +66,12 @@ make_moe_nvfp4_expert_table(const MoeExpertBlobLayout& layout, const uint8_t* ex
         .d_expert_slot = d_expert_slot,
         .d_expert_ptrs = d_expert_ptrs,
         .d_experts_scales = d_experts_scales,
-        .gate_codes_offset = layout.gate_codes_offset,
-        .up_codes_offset = layout.up_codes_offset,
-        .gate_scales_offset = layout.gate_scales_offset,
-        .up_scales_offset = layout.up_scales_offset,
-        .down_codes_offset = layout.down_codes_offset,
-        .down_scales_offset = layout.down_scales_offset,
+        .gate_codes_offset = layout.planes.gate_codes_offset,
+        .up_codes_offset = layout.planes.up_codes_offset,
+        .gate_scales_offset = layout.planes.gate_scales_offset,
+        .up_scales_offset = layout.planes.up_scales_offset,
+        .down_codes_offset = layout.planes.down_codes_offset,
+        .down_scales_offset = layout.planes.down_scales_offset,
         .blob_stride_bytes = layout.blob_stride_bytes,
     };
 }

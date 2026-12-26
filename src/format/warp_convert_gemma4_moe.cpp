@@ -119,36 +119,6 @@ Result<Gemma4MoeConfig> parse_gemma4_moe_config(const nlohmann::json& config) {
     return Result<Gemma4MoeConfig>::success(std::move(out));
 }
 
-Result<bool> plan_gemma4_moe_layer_qkv(const SafetensorsCheckpoint& ckpt,
-                                       const Gemma4MoeConfig& cfg, uint32_t layer_idx,
-                                       const std::string& prefix, LayoutPlan& plan) {
-    const auto layer_i32 = static_cast<int32_t>(layer_idx);
-    const std::string q_name = prefix + "self_attn.q_proj.weight";
-    const std::string k_name = prefix + "self_attn.k_proj.weight";
-    const std::string v_name = prefix + "self_attn.v_proj.weight";
-    if (ckpt.contains(v_name)) {
-        return append_dense_int4(ckpt, prefix + "self_attn.qkv_proj.weight",
-                                 {
-                                     {.label = "q_proj", .src_name = q_name},
-                                     {.label = "k_proj", .src_name = k_name},
-                                     {.label = "v_proj", .src_name = v_name},
-                                 },
-                                 plan, layer_i32);
-    }
-
-    if (const bool is_full_attn =
-            (layer_idx < cfg.layer_types.size() && cfg.layer_types[layer_idx] == "full_attention");
-        cfg.attention_k_eq_v && is_full_attn) {
-        return append_dense_int4(ckpt, prefix + "self_attn.qk_proj.weight",
-                                 {
-                                     {.label = "q_proj", .src_name = q_name},
-                                     {.label = "k_proj", .src_name = k_name},
-                                 },
-                                 plan, layer_i32);
-    }
-    return Result<bool>::failure("missing required tensor '" + v_name + "'");
-}
-
 Result<bool> plan_gemma4_moe_layer_router(const SafetensorsCheckpoint& ckpt,
                                           const Gemma4MoeConfig& cfg, const std::string& prefix,
                                           int32_t layer_i32, LayoutPlan& plan) {
@@ -156,8 +126,7 @@ Result<bool> plan_gemma4_moe_layer_router(const SafetensorsCheckpoint& ckpt,
     const std::string scale_name = prefix + "router.scale";
     const std::string per_exp_name = prefix + "router.per_expert_scale";
 
-    auto validate_shape = [&](const std::string& name,
-                              std::span<const uint64_t> expected) -> Result<bool> {
+    auto validate_shape = [&](const std::string& name, std::span<const uint64_t> expected) {
         const TensorInfo* info = ckpt.find(name);
         if (info == nullptr) {
             return Result<bool>::failure(std::format("missing required tensor '{}'", name));
@@ -208,8 +177,8 @@ Result<MoeLayerPlan> validate_gemma4_moe_layer_experts(const SafetensorsCheckpoi
             std::format("3D expert tensor '{}' has unsupported dtype '{}' (expected BF16/F16/F32)",
                         gate_up_name, dtype_name(gu_info->dtype)));
     }
-    const uint64_t gate_up_rows = static_cast<uint64_t>(cfg.moe_intermediate_size) * 2ULL;
-    if (gu_info->shape.size() != 3U || gu_info->shape[0] != cfg.num_experts ||
+    if (const uint64_t gate_up_rows = static_cast<uint64_t>(cfg.moe_intermediate_size) * 2ULL;
+        gu_info->shape.size() != 3U || gu_info->shape[0] != cfg.num_experts ||
         gu_info->shape[1] != gate_up_rows || gu_info->shape[2] != cfg.hidden_size) {
         return Result<MoeLayerPlan>::failure(
             std::format("3D expert tensor '{}' must have shape [{}, {}, {}]", gate_up_name,
@@ -269,7 +238,9 @@ Result<bool> plan_gemma4_moe_layer(const SafetensorsCheckpoint& ckpt, const Conv
         !r.ok()) {
         return r;
     }
-    if (auto r = plan_gemma4_moe_layer_qkv(ckpt, cfg, layer_idx, prefix, plan); !r.ok()) {
+    if (auto r = plan_gemma4_layer_qkv(ckpt, cfg.attention_k_eq_v, cfg.layer_types, layer_idx,
+                                       prefix, plan);
+        !r.ok()) {
         return r;
     }
     if (auto r = append_dense_passthroughs(ckpt, prefix, prefix, kQkNorms, plan, layer_i32);
@@ -352,10 +323,17 @@ Result<LayoutPlan> plan_gemma4_moe(const ConvertOptions& options, const Safetens
     }
     const Gemma4MoeConfig& cfg = *cfg_res.value;
 
-    auto moe_layout_res = compute_moe_blob_layout(
-        WarpCodec::INT4_SYM_G32, MoeActivation::GeGlu, MoeRouterPolicy::PreNormScaledSoftmax,
-        cfg.num_hidden_layers, cfg.num_experts, cfg.top_k_experts, cfg.hidden_size,
-        cfg.moe_intermediate_size, true);
+    auto moe_layout_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+        .codec = WarpCodec::INT4_SYM_G32,
+        .activation = MoeActivation::GeGlu,
+        .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+        .num_layers = cfg.num_hidden_layers,
+        .num_experts = cfg.num_experts,
+        .top_k = cfg.top_k_experts,
+        .hidden_size = cfg.hidden_size,
+        .intermediate_size = cfg.moe_intermediate_size,
+        .norm_topk_prob = true,
+    });
     if (!moe_layout_res.ok()) {
         return Result<LayoutPlan>::failure(std::move(moe_layout_res.error));
     }
@@ -415,20 +393,8 @@ Result<LayoutPlan> plan_gemma4_moe(const ConvertOptions& options, const Safetens
         }
     }
 
-    if (auto r = append_dense_passthrough(ckpt, "model.language_model.norm.weight",
-                                          "model.language_model.norm.weight", plan);
-        !r.ok()) {
+    if (auto r = append_gemma4_tail_norm_and_lm_head(options, ckpt, plan); !r.ok()) {
         return Result<LayoutPlan>::failure(std::move(r.error));
-    }
-    if (options.mxfp8_lm_head) {
-        auto lm_res =
-            plan_mxfp8_tensor(ckpt, "model.language_model.lm_head.weight",
-                              "model.language_model.embed_tokens.weight", plan.dense_size);
-        if (!lm_res.ok()) {
-            return Result<LayoutPlan>::failure(std::move(lm_res.error));
-        }
-        plan.dense_plan.push_back(std::move(*lm_res.value));
-        ++plan.quantized_tensors;
     }
 
     plan.moe_plan = std::move(moe_plan);

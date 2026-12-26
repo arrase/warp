@@ -1908,15 +1908,15 @@ TEST(MemoryGovernorGpuTest, LiveMoeArenaTailRetractionScopedEncoderBorrowAndAsyn
         auto moe_out = MoeArena::create(reservoir, quiescer, moe_cfg);
         ASSERT_TRUE(moe_out.ok()) << moe_out.error;
         MoeArena& moe = **moe_out.value;
-        const VmmDevicePtr immutable_moe_va = moe.base_va();
+        const VmmDevicePtr immutable_moe_va = moe.virtual_arena().base_va();
 
         // Seed 7 pages -> cap_slots(7) = 4 slots; slot 3 straddles 6 * 2 MiB!
         const std::vector<float> prof = {40.0F, 5.0F, 80.0F, 20.0F, 1.0F, 60.0F, 10.0F, 100.0F};
         ASSERT_EQ(moe.seed_from_profile(prof, 7U, vmm_copy_stream, vmm_compute_stream), WARP_OK);
         ASSERT_EQ(cudaStreamSynchronize(copy_s.stream), cudaSuccess);
         ASSERT_EQ(cudaStreamSynchronize(compute_s.stream), cudaSuccess);
-        EXPECT_EQ(moe.mapped_pages(), 7U);
-        EXPECT_EQ(moe.hot_expert_count(), 4U);
+        EXPECT_EQ(moe.stats().mapped_pages, 7U);
+        EXPECT_EQ(moe.stats().hot_expert_count, 4U);
 
         // Populate 2 reclaimable KvArena pages (2 slab + 7 MoE + 2 KV = 11/14 pages in use).
         auto kv_out = KvArena::create(reservoir, quiescer,
@@ -1996,13 +1996,14 @@ TEST(MemoryGovernorGpuTest, LiveMoeArenaTailRetractionScopedEncoderBorrowAndAsyn
             auto borrow = ScopedEncoderBorrow::acquire(scratch, 0U, 6U);
             ASSERT_TRUE(borrow.ok()) << borrow.error;
             EXPECT_EQ(observed_deficit, 3U);
-            EXPECT_EQ(moe.base_va(), immutable_moe_va);
-            EXPECT_EQ(moe.mapped_pages(), 4U);
-            EXPECT_EQ(moe.slot_capacity(), 2U);
-            EXPECT_EQ(moe.hot_expert_count(), 2U);
+            EXPECT_EQ(moe.virtual_arena().base_va(), immutable_moe_va);
+            const MoeArenaStats moe_stats = moe.stats();
+            EXPECT_EQ(moe_stats.mapped_pages, 4U);
+            EXPECT_EQ(moe_stats.slot_capacity, 2U);
+            EXPECT_EQ(moe_stats.hot_expert_count, 2U);
             EXPECT_EQ(kv.mapped_pages(), 2U); // Strictly untouched!
             EXPECT_EQ(scratch.encoder_mapped_pages(), 6U);
-            EXPECT_EQ(gov.reconcile_vram_accounting().vram_moe_bytes, 4ULL * kVmmPageBytes);
+            EXPECT_EQ(gov.reconcile_vram_accounting().moe.vram_bytes, 4ULL * kVmmPageBytes);
 
             // Verify borrowed encoder memory is writable RW VRAM.
             ASSERT_EQ(cudaMemsetAsync(
@@ -2046,9 +2047,10 @@ TEST(MemoryGovernorGpuTest, LiveMoeArenaTailRetractionScopedEncoderBorrowAndAsyn
         const auto committed = moe.poll_and_commit_promotions(vmm_compute_stream);
         ASSERT_TRUE(committed.ok()) << committed.error;
         EXPECT_EQ(*committed.value, 2U);
-        EXPECT_EQ(moe.in_flight_promotion_count(), 0U);
-        EXPECT_EQ(moe.hot_expert_count(), 4U);
-        EXPECT_EQ(moe.base_va(), immutable_moe_va);
+        const MoeArenaStats after_stats = moe.stats();
+        EXPECT_EQ(after_stats.in_flight_promotion_count, 0U);
+        EXPECT_EQ(after_stats.hot_expert_count, 4U);
+        EXPECT_EQ(moe.virtual_arena().base_va(), immutable_moe_va);
         ASSERT_EQ(cudaStreamSynchronize(compute_s.stream), cudaSuccess);
 
         // Verify promoted experts (flat 3 -> slot 2, flat 5 -> slot 3) landed bit-exact on GPU!

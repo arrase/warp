@@ -110,6 +110,13 @@ struct GdnSpec {
     uint32_t conv_kernel = 0U;
 };
 
+struct MoeSpec {
+    uint64_t vram_experts_bytes = 0ULL;
+    uint32_t layers = 0U;
+    uint32_t num_experts = 0U;
+    uint64_t blob_stride_bytes = 0ULL;
+};
+
 struct ModelFootprintSpec {
     uint32_t arch_id = 0U;
     warp_pipeline_t pipeline_kind = WARP_PIPELINE_A;
@@ -121,6 +128,7 @@ struct ModelFootprintSpec {
     uint32_t hidden_size = 0U;
     KvAttentionSpec kv{};
     GdnSpec gdn{};
+    MoeSpec moe{};
     bool stateless_readout = false;
     bool uses_quantized_scales = false;
     uint32_t default_max_batch = 4U;
@@ -128,10 +136,6 @@ struct ModelFootprintSpec {
     uint64_t vram_weights_tied_bf16_bytes = 0ULL;
     uint64_t pinned_embed_bytes = 0ULL;
     uint64_t host_ram_bytes = 0ULL;
-    uint64_t vram_experts_bytes = 0ULL;
-    uint32_t moe_layers = 0U;
-    uint32_t moe_num_experts = 0U;
-    uint64_t moe_blob_stride_bytes = 0ULL;
 
     [[nodiscard]] static ModelFootprintSpec
     from_c(const warp_feasibility_model_spec_t& spec) noexcept;
@@ -145,7 +149,7 @@ struct ModelFootprintSpec {
 
     [[nodiscard]] uint64_t effective_vram_weights_bytes(uint32_t model_flags) const noexcept;
     [[nodiscard]] uint64_t effective_pinned_embed_bytes(uint32_t model_flags) const noexcept;
-    [[nodiscard]] bool is_moe() const noexcept { return vram_experts_bytes > 0ULL; }
+    [[nodiscard]] bool is_moe() const noexcept { return moe.vram_experts_bytes > 0ULL; }
     [[nodiscard]] bool has_kv_cache() const noexcept {
         return !stateless_readout && (kv.swa_layers > 0U || kv.global_layers > 0U);
     }
@@ -235,6 +239,13 @@ struct LoadPlanOutcome {
     [[nodiscard]] bool ok() const noexcept { return status == WARP_OK; }
 };
 
+struct RegisteredMoeStats {
+    uint64_t vram_budget_bytes = 0ULL;
+    uint64_t vram_mapped_bytes = 0ULL;
+    uint32_t hot_experts = 0U;
+    uint32_t total_experts = 0U;
+};
+
 struct RegisteredModelRecord {
     std::string model_id;
     ModelFootprintSpec spec{};
@@ -244,10 +255,7 @@ struct RegisteredModelRecord {
     uint32_t in_flight_requests = 0U;
     uint64_t last_active_ns = 0ULL;
     uint64_t vram_weights_bytes = 0ULL;
-    uint64_t vram_moe_budget_bytes = 0ULL;
-    uint64_t vram_moe_mapped_bytes = 0ULL;
-    uint32_t moe_hot_experts = 0U;
-    uint32_t moe_total_experts = 0U;
+    RegisteredMoeStats moe{};
     uint64_t vram_kv_budget_bytes = 0ULL;
     uint64_t vram_kv_mapped_bytes = 0ULL;
     uint64_t vram_gdn_bytes = 0ULL;
@@ -260,23 +268,35 @@ struct RegisteredModelRecord {
     bool is_mlocked = false;
 };
 
+struct MoeAccountingSnapshot {
+    uint64_t vram_bytes = 0ULL;
+    uint64_t vram_budget_bytes = 0ULL;
+};
+
+struct KvAccountingSnapshot {
+    uint64_t vram_budget_bytes = 0ULL;
+    uint64_t vram_mapped_bytes = 0ULL;
+};
+
+struct ScratchAccountingSnapshot {
+    uint64_t used_bytes = 0ULL;
+    uint64_t capacity_bytes = 0ULL;
+};
+
 struct VramAccountingSnapshot {
     uint64_t vram_usable_bytes = 0ULL;
     uint64_t vram_reserved_runtime_overhead_bytes = 0ULL;
     uint64_t vram_allocated_runtime_overhead_bytes = 0ULL;
     uint64_t vram_budget_for_arenas_bytes = 0ULL;
     uint64_t vram_weights_bytes = 0ULL;
-    uint64_t vram_moe_bytes = 0ULL;
-    uint64_t vram_moe_budget_bytes = 0ULL;
-    uint64_t vram_kv_budget_bytes = 0ULL;
-    uint64_t vram_kv_mapped_bytes = 0ULL;
+    MoeAccountingSnapshot moe{};
+    KvAccountingSnapshot kv{};
     uint64_t vram_gdn_bytes = 0ULL;
     uint64_t vram_graphs_reserved_bytes = 0ULL;
     uint64_t vram_mmu_overhead_bytes = 0ULL;
     uint64_t vram_total_committed_bytes = 0ULL;
     uint64_t vram_free_headroom_bytes = 0ULL;
-    uint64_t persistent_scratch_used_bytes = 0ULL;
-    uint64_t persistent_scratch_capacity_bytes = 0ULL;
+    ScratchAccountingSnapshot persistent_scratch{};
     uint64_t pinned_ram_bytes = 0ULL;
     uint64_t pinned_driver_ram_overhead_bytes = 0ULL;
     uint64_t host_parked_bytes = 0ULL;

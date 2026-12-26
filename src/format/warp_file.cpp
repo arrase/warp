@@ -592,6 +592,7 @@ Result<WarpReadStats> WarpFile::read_chunk_into(uint64_t file_offset, uint64_t b
 Result<WarpReadStats> WarpFile::read_range_into(uint64_t file_offset, uint64_t byte_length,
                                                 std::byte* dst, size_t num_threads,
                                                 WarpReadMode mode) const {
+    using enum WarpReadMode;
     if (auto req =
             validate_read_request(buffered_fd_, header_.file_size, file_offset, byte_length, dst);
         !req.ok()) {
@@ -601,7 +602,7 @@ Result<WarpReadStats> WarpFile::read_range_into(uint64_t file_offset, uint64_t b
         return Result<WarpReadStats>::success(WarpReadStats{});
     }
 
-    if (mode == WarpReadMode::DirectOnly) {
+    if (mode == DirectOnly) {
         if (!is_direct_aligned(dst, file_offset, byte_length)) {
             return Result<WarpReadStats>::failure(
                 "DirectOnly O_DIRECT read requires 4096-byte aligned buffer, offset, and length");
@@ -612,14 +613,14 @@ Result<WarpReadStats> WarpFile::read_range_into(uint64_t file_offset, uint64_t b
                 "DirectOnly O_DIRECT file descriptor unavailable");
         }
     } else {
-        if (mode == WarpReadMode::DirectWithFallback) {
+        if (mode == DirectWithFallback) {
             prepare_direct_io();
         }
-        if (const bool use_buffered_contiguous = (mode == WarpReadMode::BufferedOnly) ||
-                                                 (direct_fd() < 0) || direct_pread_failed_.load();
+        if (const bool use_buffered_contiguous =
+                (mode == BufferedOnly) || (direct_fd() < 0) || direct_pread_failed_.load();
             use_buffered_contiguous) {
             return read_range_buffered(buffered_fd_, file_offset, byte_length, dst, num_threads,
-                                       mode == WarpReadMode::DirectWithFallback);
+                                       mode == DirectWithFallback);
         }
     }
 

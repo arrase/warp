@@ -290,14 +290,14 @@ void fill_int4_expert_blob(uint8_t* blob, const MoeExpertBlobLayout& layout,
     std::memset(blob, 0, static_cast<size_t>(layout.blob_stride_bytes));
     const auto h = static_cast<int64_t>(layout.hidden_size);
     const auto inter = static_cast<int64_t>(layout.intermediate_size);
-    fill_int4_matrix(blob + layout.gate_codes_offset,
-                     reinterpret_cast<uint16_t*>(blob + layout.gate_scales_offset), inter, h,
+    fill_int4_matrix(blob + layout.planes.gate_codes_offset,
+                     reinterpret_cast<uint16_t*>(blob + layout.planes.gate_scales_offset), inter, h,
                      scale_lut, rng);
-    fill_int4_matrix(blob + layout.up_codes_offset,
-                     reinterpret_cast<uint16_t*>(blob + layout.up_scales_offset), inter, h,
+    fill_int4_matrix(blob + layout.planes.up_codes_offset,
+                     reinterpret_cast<uint16_t*>(blob + layout.planes.up_scales_offset), inter, h,
                      scale_lut, rng);
-    fill_int4_matrix(blob + layout.down_codes_offset,
-                     reinterpret_cast<uint16_t*>(blob + layout.down_scales_offset), h, inter,
+    fill_int4_matrix(blob + layout.planes.down_codes_offset,
+                     reinterpret_cast<uint16_t*>(blob + layout.planes.down_scales_offset), h, inter,
                      scale_lut, rng);
 }
 
@@ -321,12 +321,14 @@ void fill_nvfp4_plane(uint8_t* codes_dst, uint8_t* scales_dst, uint64_t rows, ui
 
 void fill_nvfp4_expert_blob(uint8_t* blob, const MoeExpertBlobLayout& layout, uint32_t& rng) {
     std::memset(blob, 0, static_cast<size_t>(layout.blob_stride_bytes));
-    fill_nvfp4_plane(blob + layout.gate_codes_offset, blob + layout.gate_scales_offset,
+    fill_nvfp4_plane(blob + layout.planes.gate_codes_offset,
+                     blob + layout.planes.gate_scales_offset, layout.intermediate_size,
+                     layout.hidden_size, rng);
+    fill_nvfp4_plane(blob + layout.planes.up_codes_offset, blob + layout.planes.up_scales_offset,
                      layout.intermediate_size, layout.hidden_size, rng);
-    fill_nvfp4_plane(blob + layout.up_codes_offset, blob + layout.up_scales_offset,
-                     layout.intermediate_size, layout.hidden_size, rng);
-    fill_nvfp4_plane(blob + layout.down_codes_offset, blob + layout.down_scales_offset,
-                     layout.hidden_size, layout.intermediate_size, rng);
+    fill_nvfp4_plane(blob + layout.planes.down_codes_offset,
+                     blob + layout.planes.down_scales_offset, layout.hidden_size,
+                     layout.intermediate_size, rng);
 }
 
 [[nodiscard]] std::vector<float> make_nvfp4_expert_scales(int32_t num_experts, int64_t hidden_size,
@@ -502,13 +504,19 @@ void benchmark_moe_routers(const MoeBenchEnv& env, std::vector<BenchCase>& cases
 
 void benchmark_moe_int4(const MoeBenchEnv& env, std::vector<BenchCase>& cases_out) {
     const kernels::MoeLayerGeometry geom = make_int4_geom();
-    const MoeExpertBlobLayout blob_layout = unwrap_result(
-        compute_moe_blob_layout(geom.codec, geom.activation, geom.router_policy, 1U,
-                                static_cast<uint32_t>(geom.num_experts),
-                                static_cast<uint32_t>(geom.top_k),
-                                static_cast<uint32_t>(geom.hidden_size),
-                                static_cast<uint32_t>(geom.intermediate_size), geom.norm_topk_prob),
-        "compute_moe_blob_layout(int4)");
+    const MoeExpertBlobLayout blob_layout =
+        unwrap_result(compute_moe_blob_layout(MoeBlobLayoutSpec{
+                          .codec = geom.codec,
+                          .activation = geom.activation,
+                          .router_policy = geom.router_policy,
+                          .num_layers = 1U,
+                          .num_experts = static_cast<uint32_t>(geom.num_experts),
+                          .top_k = static_cast<uint32_t>(geom.top_k),
+                          .hidden_size = static_cast<uint32_t>(geom.hidden_size),
+                          .intermediate_size = static_cast<uint32_t>(geom.intermediate_size),
+                          .norm_topk_prob = geom.norm_topk_prob,
+                      }),
+                      "compute_moe_blob_layout(int4)");
 
     std::array<uint16_t, 64U> scale_lut{};
     uint32_t rng = 0x14A00001U;
@@ -649,13 +657,19 @@ void benchmark_moe_int4(const MoeBenchEnv& env, std::vector<BenchCase>& cases_ou
 
 void benchmark_moe_nvfp4(const MoeBenchEnv& env, std::vector<BenchCase>& cases_out) {
     const kernels::MoeLayerGeometry geom = make_nvfp4_geom();
-    const MoeExpertBlobLayout blob_layout = unwrap_result(
-        compute_moe_blob_layout(geom.codec, geom.activation, geom.router_policy, 1U,
-                                static_cast<uint32_t>(geom.num_experts),
-                                static_cast<uint32_t>(geom.top_k),
-                                static_cast<uint32_t>(geom.hidden_size),
-                                static_cast<uint32_t>(geom.intermediate_size), geom.norm_topk_prob),
-        "compute_moe_blob_layout(nvfp4)");
+    const MoeExpertBlobLayout blob_layout =
+        unwrap_result(compute_moe_blob_layout(MoeBlobLayoutSpec{
+                          .codec = geom.codec,
+                          .activation = geom.activation,
+                          .router_policy = geom.router_policy,
+                          .num_layers = 1U,
+                          .num_experts = static_cast<uint32_t>(geom.num_experts),
+                          .top_k = static_cast<uint32_t>(geom.top_k),
+                          .hidden_size = static_cast<uint32_t>(geom.hidden_size),
+                          .intermediate_size = static_cast<uint32_t>(geom.intermediate_size),
+                          .norm_topk_prob = geom.norm_topk_prob,
+                      }),
+                      "compute_moe_blob_layout(nvfp4)");
 
     uint32_t rng = 0x14C00001U;
     std::vector<uint8_t> h_blobs(static_cast<size_t>(blob_layout.total_experts_bytes));
@@ -812,12 +826,19 @@ void benchmark_moe_vmm_promote(const MoeBenchEnv& env, int device_index,
         PinnedHostMemory::global(env.timing.ctx.probe_res.max_pinned_ram_budget_bytes);
 
     auto run_promote_case = [&](const char* case_id, const kernels::MoeLayerGeometry& geom) {
-        const MoeExpertBlobLayout blob_layout = unwrap_result(
-            compute_moe_blob_layout(
-                geom.codec, geom.activation, geom.router_policy, 1U, kPromotePoolExperts,
-                static_cast<uint32_t>(geom.top_k), static_cast<uint32_t>(geom.hidden_size),
-                static_cast<uint32_t>(geom.intermediate_size), geom.norm_topk_prob),
-            "compute_moe_blob_layout(promote)");
+        const MoeExpertBlobLayout blob_layout =
+            unwrap_result(compute_moe_blob_layout(MoeBlobLayoutSpec{
+                              .codec = geom.codec,
+                              .activation = geom.activation,
+                              .router_policy = geom.router_policy,
+                              .num_layers = 1U,
+                              .num_experts = kPromotePoolExperts,
+                              .top_k = static_cast<uint32_t>(geom.top_k),
+                              .hidden_size = static_cast<uint32_t>(geom.hidden_size),
+                              .intermediate_size = static_cast<uint32_t>(geom.intermediate_size),
+                              .norm_topk_prob = geom.norm_topk_prob,
+                          }),
+                          "compute_moe_blob_layout(promote)");
 
         pinned_mgr.reset_peak();
         PinnedWarpArena pinned =
@@ -850,11 +871,11 @@ void benchmark_moe_vmm_promote(const MoeBenchEnv& env, int device_index,
                                             to_vmm_stream(env.timing.stream)),
                    "MoeArena::seed_from_profile");
 
-        const size_t slot_cap = arena->slot_capacity();
+        const size_t slot_cap = arena->stats().slot_capacity;
         if (slot_cap == 0U) {
             throw std::runtime_error("MoeArena has zero mapped slots for promote benchmark");
         }
-        const MoeTransferOps& xfer = arena->transfer_ops();
+        const MoeTransferOps& xfer = arena->config().transfer_ops;
         const auto copy_bytes = static_cast<size_t>(blob_layout.blob_stride_bytes);
 
         BenchSampleWindow window(env.timing.ctx);

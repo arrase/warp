@@ -313,6 +313,20 @@ void expect_all_sentinel(const DevBuf<T>& buf, const char* label, int byte_val =
     };
 }
 
+[[nodiscard]] MoeBlobLayoutSpec make_blob_layout_spec(const MoeLayerGeometry& geom) noexcept {
+    return MoeBlobLayoutSpec{
+        .codec = geom.codec,
+        .activation = geom.activation,
+        .router_policy = geom.router_policy,
+        .num_layers = 1U,
+        .num_experts = static_cast<uint32_t>(geom.num_experts),
+        .top_k = static_cast<uint32_t>(geom.top_k),
+        .hidden_size = static_cast<uint32_t>(geom.hidden_size),
+        .intermediate_size = static_cast<uint32_t>(geom.intermediate_size),
+        .norm_topk_prob = geom.norm_topk_prob,
+    };
+}
+
 [[nodiscard]] std::vector<__nv_bfloat16> make_bf16_input(int64_t m, int64_t hidden, uint32_t& rng,
                                                          float scale = 0.35F) {
     std::vector<__nv_bfloat16> x(static_cast<size_t>(m * hidden));
@@ -537,12 +551,15 @@ void fill_int4_expert_blob(uint8_t* blob, const MoeExpertBlobLayout& layout, uin
     std::memset(blob, 0, static_cast<size_t>(layout.blob_stride_bytes));
     const auto h = static_cast<int64_t>(layout.hidden_size);
     const auto inter = static_cast<int64_t>(layout.intermediate_size);
-    fill_int4_matrix(blob + layout.gate_codes_offset,
-                     reinterpret_cast<uint16_t*>(blob + layout.gate_scales_offset), inter, h, rng);
-    fill_int4_matrix(blob + layout.up_codes_offset,
-                     reinterpret_cast<uint16_t*>(blob + layout.up_scales_offset), inter, h, rng);
-    fill_int4_matrix(blob + layout.down_codes_offset,
-                     reinterpret_cast<uint16_t*>(blob + layout.down_scales_offset), h, inter, rng);
+    fill_int4_matrix(blob + layout.planes.gate_codes_offset,
+                     reinterpret_cast<uint16_t*>(blob + layout.planes.gate_scales_offset), inter, h,
+                     rng);
+    fill_int4_matrix(blob + layout.planes.up_codes_offset,
+                     reinterpret_cast<uint16_t*>(blob + layout.planes.up_scales_offset), inter, h,
+                     rng);
+    fill_int4_matrix(blob + layout.planes.down_codes_offset,
+                     reinterpret_cast<uint16_t*>(blob + layout.planes.down_scales_offset), h, inter,
+                     rng);
 }
 
 void ref_int4_matvec_f64(const double* x, const uint8_t* codes, const uint16_t* scales, int64_t n,
@@ -581,19 +598,19 @@ void ref_int4_single_expert_f64(const std::vector<double>& x_row, const uint8_t*
     std::vector<double> gate_out;
     std::vector<double> up_out;
     std::vector<double> act_out(static_cast<size_t>(inter));
-    ref_int4_matvec_f64(x_row.data(), blob + layout.gate_codes_offset,
-                        reinterpret_cast<const uint16_t*>(blob + layout.gate_scales_offset), inter,
-                        h, gate_out);
-    ref_int4_matvec_f64(x_row.data(), blob + layout.up_codes_offset,
-                        reinterpret_cast<const uint16_t*>(blob + layout.up_scales_offset), inter, h,
-                        up_out);
+    ref_int4_matvec_f64(x_row.data(), blob + layout.planes.gate_codes_offset,
+                        reinterpret_cast<const uint16_t*>(blob + layout.planes.gate_scales_offset),
+                        inter, h, gate_out);
+    ref_int4_matvec_f64(x_row.data(), blob + layout.planes.up_codes_offset,
+                        reinterpret_cast<const uint16_t*>(blob + layout.planes.up_scales_offset),
+                        inter, h, up_out);
     for (int64_t c = 0LL; c < inter; ++c) {
         act_out[static_cast<size_t>(c)] =
             apply_act_f64(act, gate_out[static_cast<size_t>(c)], up_out[static_cast<size_t>(c)]);
     }
-    ref_int4_matvec_f64(act_out.data(), blob + layout.down_codes_offset,
-                        reinterpret_cast<const uint16_t*>(blob + layout.down_scales_offset), h,
-                        inter, down_out);
+    ref_int4_matvec_f64(act_out.data(), blob + layout.planes.down_codes_offset,
+                        reinterpret_cast<const uint16_t*>(blob + layout.planes.down_scales_offset),
+                        h, inter, down_out);
 }
 
 [[nodiscard]] std::vector<double>
@@ -706,12 +723,15 @@ void fill_packed_nvfp4_plane(uint8_t* codes_dst, uint8_t* scales_dst, uint64_t r
 
 void fill_nvfp4_expert_blob(uint8_t* blob, const MoeExpertBlobLayout& layout, uint32_t& rng) {
     std::memset(blob, 0, static_cast<size_t>(layout.blob_stride_bytes));
-    fill_packed_nvfp4_plane(blob + layout.gate_codes_offset, blob + layout.gate_scales_offset,
-                            layout.intermediate_size, layout.hidden_size, rng);
-    fill_packed_nvfp4_plane(blob + layout.up_codes_offset, blob + layout.up_scales_offset,
-                            layout.intermediate_size, layout.hidden_size, rng);
-    fill_packed_nvfp4_plane(blob + layout.down_codes_offset, blob + layout.down_scales_offset,
-                            layout.hidden_size, layout.intermediate_size, rng);
+    fill_packed_nvfp4_plane(blob + layout.planes.gate_codes_offset,
+                            blob + layout.planes.gate_scales_offset, layout.intermediate_size,
+                            layout.hidden_size, rng);
+    fill_packed_nvfp4_plane(blob + layout.planes.up_codes_offset,
+                            blob + layout.planes.up_scales_offset, layout.intermediate_size,
+                            layout.hidden_size, rng);
+    fill_packed_nvfp4_plane(blob + layout.planes.down_codes_offset,
+                            blob + layout.planes.down_scales_offset, layout.hidden_size,
+                            layout.intermediate_size, rng);
 }
 
 [[nodiscard]] std::vector<float> make_nvfp4_expert_scales(int32_t num_experts, int64_t hidden_size,
@@ -763,19 +783,19 @@ void ref_nvfp4_single_expert_f64(const std::vector<double>& x_row, const uint8_t
     std::vector<double> gate_out;
     std::vector<double> up_out;
     std::vector<double> act_out(static_cast<size_t>(inter));
-    ref_nvfp4_matvec_f64(x_row.data(), blob + layout.gate_codes_offset,
-                         blob + layout.gate_scales_offset, static_cast<double>(expert_scales_3[0]),
-                         inter, h, gate_out);
-    ref_nvfp4_matvec_f64(x_row.data(), blob + layout.up_codes_offset,
-                         blob + layout.up_scales_offset, static_cast<double>(expert_scales_3[1]),
-                         inter, h, up_out);
+    ref_nvfp4_matvec_f64(x_row.data(), blob + layout.planes.gate_codes_offset,
+                         blob + layout.planes.gate_scales_offset,
+                         static_cast<double>(expert_scales_3[0]), inter, h, gate_out);
+    ref_nvfp4_matvec_f64(x_row.data(), blob + layout.planes.up_codes_offset,
+                         blob + layout.planes.up_scales_offset,
+                         static_cast<double>(expert_scales_3[1]), inter, h, up_out);
     for (int64_t c = 0LL; c < inter; ++c) {
         act_out[static_cast<size_t>(c)] =
             apply_act_f64(act, gate_out[static_cast<size_t>(c)], up_out[static_cast<size_t>(c)]);
     }
-    ref_nvfp4_matvec_f64(act_out.data(), blob + layout.down_codes_offset,
-                         blob + layout.down_scales_offset, static_cast<double>(expert_scales_3[2]),
-                         h, inter, down_out);
+    ref_nvfp4_matvec_f64(act_out.data(), blob + layout.planes.down_codes_offset,
+                         blob + layout.planes.down_scales_offset,
+                         static_cast<double>(expert_scales_3[2]), h, inter, down_out);
 }
 
 [[nodiscard]] std::vector<double>
@@ -914,11 +934,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test1UnpreparedInt4DispatchCudaGraphCaptureRejected)
     const MoeDispatchCalibration cal = default_moe_dispatch_calibration(sm);
     constexpr int64_t kM = 16LL;
 
-    auto lay_res = compute_moe_blob_layout(
-        geom.codec, geom.activation, geom.router_policy, 1U,
-        static_cast<uint32_t>(geom.num_experts), static_cast<uint32_t>(geom.top_k),
-        static_cast<uint32_t>(geom.hidden_size), static_cast<uint32_t>(geom.intermediate_size),
-        geom.norm_topk_prob);
+    auto lay_res = compute_moe_blob_layout(make_blob_layout_spec(geom));
     ASSERT_TRUE(lay_res.ok()) << lay_res.error;
     const MoeExpertBlobLayout& blob_layout = *lay_res.value;
 
@@ -1004,11 +1020,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test2FullResidentDecodeSingleCudaGraphAndOracleParit
     // ---- Part A: INT4_SYM_G32 (128 x 704x2816, PreNormScaledSoftmax + GeGLU) ----
     {
         const MoeLayerGeometry geom = make_int4_geom();
-        auto lay_res = compute_moe_blob_layout(
-            geom.codec, geom.activation, geom.router_policy, 1U,
-            static_cast<uint32_t>(geom.num_experts), static_cast<uint32_t>(geom.top_k),
-            static_cast<uint32_t>(geom.hidden_size), static_cast<uint32_t>(geom.intermediate_size),
-            geom.norm_topk_prob);
+        auto lay_res = compute_moe_blob_layout(make_blob_layout_spec(geom));
         ASSERT_TRUE(lay_res.ok()) << lay_res.error;
         const MoeExpertBlobLayout& blob_layout = *lay_res.value;
 
@@ -1170,11 +1182,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test2FullResidentDecodeSingleCudaGraphAndOracleParit
     // ---- Part B: NVFP4_PLANES (256 x 512x2048, SoftmaxTopK + SwiGLU) ----
     {
         const MoeLayerGeometry geom = make_nvfp4_geom();
-        auto lay_res = compute_moe_blob_layout(
-            geom.codec, geom.activation, geom.router_policy, 1U,
-            static_cast<uint32_t>(geom.num_experts), static_cast<uint32_t>(geom.top_k),
-            static_cast<uint32_t>(geom.hidden_size), static_cast<uint32_t>(geom.intermediate_size),
-            geom.norm_topk_prob);
+        auto lay_res = compute_moe_blob_layout(make_blob_layout_spec(geom));
         ASSERT_TRUE(lay_res.ok()) << lay_res.error;
         const MoeExpertBlobLayout& blob_layout = *lay_res.value;
 
@@ -1332,11 +1340,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test2bInt4HybridSplitM128CudaGraphAfterPrepare64) {
     ASSERT_EQ(select_moe_dispatch_mode(kM, geom, cal), MoeDispatchMode::HybridSplit);
 
     uint32_t rng = 0x1402B128U;
-    auto lay_res = compute_moe_blob_layout(
-        geom.codec, geom.activation, geom.router_policy, 1U,
-        static_cast<uint32_t>(geom.num_experts), static_cast<uint32_t>(geom.top_k),
-        static_cast<uint32_t>(geom.hidden_size), static_cast<uint32_t>(geom.intermediate_size),
-        geom.norm_topk_prob);
+    auto lay_res = compute_moe_blob_layout(make_blob_layout_spec(geom));
     ASSERT_TRUE(lay_res.ok()) << lay_res.error;
     const MoeExpertBlobLayout& blob_layout = *lay_res.value;
 
@@ -1443,11 +1447,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test3DispatchRegimesAndDeterministicInvariance) {
     // ---- Part A: INT4_SYM_G32 ----
     {
         const MoeLayerGeometry geom = make_int4_geom();
-        auto lay_res = compute_moe_blob_layout(
-            geom.codec, geom.activation, geom.router_policy, 1U,
-            static_cast<uint32_t>(geom.num_experts), static_cast<uint32_t>(geom.top_k),
-            static_cast<uint32_t>(geom.hidden_size), static_cast<uint32_t>(geom.intermediate_size),
-            geom.norm_topk_prob);
+        auto lay_res = compute_moe_blob_layout(make_blob_layout_spec(geom));
         ASSERT_TRUE(lay_res.ok()) << lay_res.error;
         const MoeExpertBlobLayout& blob_layout = *lay_res.value;
 
@@ -1582,11 +1582,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test3DispatchRegimesAndDeterministicInvariance) {
     // ---- Part B: NVFP4_PLANES (C1 dynamic and C2 static) ----
     {
         const MoeLayerGeometry geom = make_nvfp4_geom();
-        auto lay_res = compute_moe_blob_layout(
-            geom.codec, geom.activation, geom.router_policy, 1U,
-            static_cast<uint32_t>(geom.num_experts), static_cast<uint32_t>(geom.top_k),
-            static_cast<uint32_t>(geom.hidden_size), static_cast<uint32_t>(geom.intermediate_size),
-            geom.norm_topk_prob);
+        auto lay_res = compute_moe_blob_layout(make_blob_layout_spec(geom));
         ASSERT_TRUE(lay_res.ok()) << lay_res.error;
         const MoeExpertBlobLayout& blob_layout = *lay_res.value;
 
@@ -1757,11 +1753,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test4HybridElasticLifecycleBorrowRetractionAndAsyncP
         const bool is_int4 = (geom.codec == WarpCodec::INT4_SYM_G32);
         SCOPED_TRACE(is_int4 ? "HYBRID_ELASTIC INT4_SYM_G32" : "HYBRID_ELASTIC NVFP4_PLANES");
 
-        auto lay_res = compute_moe_blob_layout(
-            geom.codec, geom.activation, geom.router_policy, 1U,
-            static_cast<uint32_t>(geom.num_experts), static_cast<uint32_t>(geom.top_k),
-            static_cast<uint32_t>(geom.hidden_size), static_cast<uint32_t>(geom.intermediate_size),
-            geom.norm_topk_prob);
+        auto lay_res = compute_moe_blob_layout(make_blob_layout_spec(geom));
         ASSERT_TRUE(lay_res.ok()) << lay_res.error;
         const MoeExpertBlobLayout& blob_layout = *lay_res.value;
 
@@ -1928,8 +1920,8 @@ TEST(MoeE2eVmmGraphGpuTest, Test4HybridElasticLifecycleBorrowRetractionAndAsyncP
         ASSERT_EQ(moe_arena.seed_from_profile(profile, initial_pages, copy_stream.vmm_handle(),
                                               compute_stream.vmm_handle()),
                   WARP_OK);
-        ASSERT_EQ(moe_arena.mapped_pages(), initial_pages);
-        ASSERT_EQ(moe_arena.hot_expert_count(), initial_slot_cap);
+        ASSERT_EQ(moe_arena.stats().mapped_pages, initial_pages);
+        ASSERT_EQ(moe_arena.stats().hot_expert_count, initial_slot_cap);
 
         // Confirm token 3 has 0/8 hot experts!
         for (int32_t s = 0; s < geom.top_k; ++s) {
@@ -1937,14 +1929,14 @@ TEST(MoeE2eVmmGraphGpuTest, Test4HybridElasticLifecycleBorrowRetractionAndAsyncP
             ASSERT_EQ(moe_arena.expert_slot(0U, static_cast<uint32_t>(e)), -1);
         }
 
-        const auto* va_moe_base =
-            reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(moe_arena.base_va()));
+        const auto* va_moe_base = reinterpret_cast<const uint8_t*>(
+            static_cast<uintptr_t>(moe_arena.virtual_arena().base_va()));
         DevBuf<MoeInt4SlotTmaDescs> d_tma(is_int4 ? initial_slot_cap : 0U);
         auto reencode_int4_tma = [&]() {
             if (!is_int4) {
                 return;
             }
-            const auto slot_cap = static_cast<int32_t>(moe_arena.slot_capacity());
+            const auto slot_cap = static_cast<int32_t>(moe_arena.stats().slot_capacity);
             if (slot_cap > 0) {
                 const MoeInt4ExpertWeights w_desc =
                     make_moe_int4_expert_weights(blob_layout, va_moe_base, d_expert_slot.ptr);
@@ -2104,8 +2096,9 @@ TEST(MoeE2eVmmGraphGpuTest, Test4HybridElasticLifecycleBorrowRetractionAndAsyncP
         {
             auto borrow_out = ScopedEncoderBorrow::acquire(scratch_arena, 0U, borrow_pages);
             ASSERT_TRUE(borrow_out.ok()) << borrow_out.error;
-            EXPECT_EQ(moe_arena.mapped_pages(), expected_after_pages);
-            EXPECT_EQ(moe_arena.slot_capacity(), expected_after_cap);
+            const MoeArenaStats after_stats = moe_arena.stats();
+            EXPECT_EQ(after_stats.mapped_pages, expected_after_pages);
+            EXPECT_EQ(after_stats.slot_capacity, expected_after_cap);
             EXPECT_EQ(d_expert_slot.download(), moe_arena.snapshot_slot_table());
             for (const int32_t e : retracted_experts) {
                 EXPECT_EQ(moe_arena.expert_slot(0U, static_cast<uint32_t>(e)), -1);
@@ -2133,8 +2126,9 @@ TEST(MoeE2eVmmGraphGpuTest, Test4HybridElasticLifecycleBorrowRetractionAndAsyncP
 
         // ---- Phase C: Background Async Promotion ----
         ASSERT_EQ(moe_arena.expand_tail_pages(initial_pages), WARP_OK);
-        ASSERT_EQ(moe_arena.mapped_pages(), initial_pages);
-        ASSERT_EQ(moe_arena.slot_capacity(), initial_slot_cap);
+        const MoeArenaStats expanded_stats = moe_arena.stats();
+        ASSERT_EQ(expanded_stats.mapped_pages, initial_pages);
+        ASSERT_EQ(expanded_stats.slot_capacity, initial_slot_cap);
 
         // Feed GPU online activation counts into MoeArena keep_hottest() EWMA (boosting token 3's
         // experts strongly so background promotion pulls cold experts into the freed tail slots!).
@@ -2214,11 +2208,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test5PrefillDoubleBufferedVaScratchStreaming) {
                              : "VA_Scratch Streaming NVFP4_PLANES GroupedOnly");
         ASSERT_EQ(select_moe_dispatch_mode(m, geom, cal), MoeDispatchMode::GroupedOnly);
 
-        auto lay_res = compute_moe_blob_layout(
-            geom.codec, geom.activation, geom.router_policy, 1U,
-            static_cast<uint32_t>(geom.num_experts), static_cast<uint32_t>(geom.top_k),
-            static_cast<uint32_t>(geom.hidden_size), static_cast<uint32_t>(geom.intermediate_size),
-            geom.norm_topk_prob);
+        auto lay_res = compute_moe_blob_layout(make_blob_layout_spec(geom));
         ASSERT_TRUE(lay_res.ok()) << lay_res.error;
         const MoeExpertBlobLayout& blob_layout = *lay_res.value;
 
@@ -2282,8 +2272,9 @@ TEST(MoeE2eVmmGraphGpuTest, Test5PrefillDoubleBufferedVaScratchStreaming) {
         ASSERT_EQ(moe_arena.seed_from_profile(prof, hot_pages, copy_stream.vmm_handle(),
                                               compute_stream.vmm_handle()),
                   WARP_OK);
-        ASSERT_GT(moe_arena.hot_expert_count(), 0U);
-        ASSERT_LT(moe_arena.hot_expert_count(), static_cast<size_t>(geom.num_experts));
+        const size_t hot_count = moe_arena.stats().hot_expert_count;
+        ASSERT_GT(hot_count, 0U);
+        ASSERT_LT(hot_count, static_cast<size_t>(geom.num_experts));
 
         const uint64_t stream_buf_bytes =
             2ULL * static_cast<uint64_t>(batch_slots) * blob_layout.blob_stride_bytes;
@@ -2547,11 +2538,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test5bExpertPtrsOnlyResidencyWithoutExpertSlot) {
                              : "d_expert_ptrs only NVFP4_PLANES");
 
         constexpr int64_t kM = 4LL;
-        auto lay_res = compute_moe_blob_layout(
-            geom.codec, geom.activation, geom.router_policy, 1U,
-            static_cast<uint32_t>(geom.num_experts), static_cast<uint32_t>(geom.top_k),
-            static_cast<uint32_t>(geom.hidden_size), static_cast<uint32_t>(geom.intermediate_size),
-            geom.norm_topk_prob);
+        auto lay_res = compute_moe_blob_layout(make_blob_layout_spec(geom));
         ASSERT_TRUE(lay_res.ok()) << lay_res.error;
         const MoeExpertBlobLayout& blob_layout = *lay_res.value;
 
@@ -2837,9 +2824,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test6NegativeArgsAndSentinelPreservation) {
     d_i4_scratch.fill_sentinel(kSentinelByte, stream.handle);
     ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
 
-    auto i4_blob_res =
-        compute_moe_blob_layout(int4_geom.codec, int4_geom.activation, int4_geom.router_policy, 1U,
-                                kInt4E, kInt4TopK, kInt4H, kInt4I);
+    auto i4_blob_res = compute_moe_blob_layout(make_blob_layout_spec(int4_geom));
     ASSERT_TRUE(i4_blob_res.ok());
     DevBuf<uint8_t> d_dummy_blob(static_cast<size_t>(i4_blob_res.value->blob_stride_bytes));
 
@@ -2921,9 +2906,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test6NegativeArgsAndSentinelPreservation) {
     d_nv_scratch.fill_sentinel(kSentinelByte, stream.handle);
     ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
 
-    auto nv_blob_res =
-        compute_moe_blob_layout(nvfp4_geom.codec, nvfp4_geom.activation, nvfp4_geom.router_policy,
-                                1U, kNvfp4E, kNvfp4TopK, kNvfp4H, kNvfp4I);
+    auto nv_blob_res = compute_moe_blob_layout(make_blob_layout_spec(nvfp4_geom));
     ASSERT_TRUE(nv_blob_res.ok());
     DevBuf<float> d_nv_scales(static_cast<size_t>(kNvfp4E) * 3U);
 
@@ -3039,8 +3022,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test7GateDInt4AndNvfp4EmpiricalDispatchSweep) {
     // ---- Gate D Part 1: INT4_SYM_G32 (128 x 704x2816, top_k=8, GeGLU) ----
     {
         const MoeLayerGeometry geom = make_int4_geom();
-        auto lay_res = compute_moe_blob_layout(geom.codec, geom.activation, geom.router_policy, 1U,
-                                               kInt4E, kInt4TopK, kInt4H, kInt4I);
+        auto lay_res = compute_moe_blob_layout(make_blob_layout_spec(geom));
         ASSERT_TRUE(lay_res.ok()) << lay_res.error;
         const MoeExpertBlobLayout& blob_layout = *lay_res.value;
 
@@ -3223,8 +3205,7 @@ TEST(MoeE2eVmmGraphGpuTest, Test7GateDInt4AndNvfp4EmpiricalDispatchSweep) {
     // ---- Gate D Part 2: NVFP4_PLANES (256 x 512x2048, top_k=8, SwiGLU, C2) ----
     {
         const MoeLayerGeometry geom = make_nvfp4_geom();
-        auto lay_res = compute_moe_blob_layout(geom.codec, geom.activation, geom.router_policy, 1U,
-                                               kNvfp4E, kNvfp4TopK, kNvfp4H, kNvfp4I);
+        auto lay_res = compute_moe_blob_layout(make_blob_layout_spec(geom));
         ASSERT_TRUE(lay_res.ok()) << lay_res.error;
         const MoeExpertBlobLayout& blob_layout = *lay_res.value;
 

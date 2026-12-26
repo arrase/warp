@@ -1945,11 +1945,11 @@ TEST(WarpConvertGemma4MoeTest, Converts3DStackedExpertsUniformFallbackVisionSkip
 
             // Gate sub-plane.
             const auto gate_codes = std::span<const uint8_t>(
-                reinterpret_cast<const uint8_t*>(blob + layout.gate_codes_offset),
-                static_cast<size_t>(layout.gate_codes_bytes));
+                reinterpret_cast<const uint8_t*>(blob + layout.planes.gate_codes_offset),
+                static_cast<size_t>(layout.planes.gate_codes_bytes));
             const auto gate_scales = std::span<const uint16_t>(
-                reinterpret_cast<const uint16_t*>(blob + layout.gate_scales_offset),
-                static_cast<size_t>(layout.gate_scales_bytes / sizeof(uint16_t)));
+                reinterpret_cast<const uint16_t*>(blob + layout.planes.gate_scales_offset),
+                static_cast<size_t>(layout.planes.gate_scales_bytes / sizeof(uint16_t)));
             auto gate_dq = dequantize_int4_sym_g32(gate_codes, gate_scales,
                                                    layout.intermediate_size, layout.hidden_size);
             ASSERT_TRUE(gate_dq.ok()) << gate_dq.error;
@@ -1962,11 +1962,11 @@ TEST(WarpConvertGemma4MoeTest, Converts3DStackedExpertsUniformFallbackVisionSkip
 
             // Up sub-plane.
             const auto up_codes = std::span<const uint8_t>(
-                reinterpret_cast<const uint8_t*>(blob + layout.up_codes_offset),
-                static_cast<size_t>(layout.up_codes_bytes));
+                reinterpret_cast<const uint8_t*>(blob + layout.planes.up_codes_offset),
+                static_cast<size_t>(layout.planes.up_codes_bytes));
             const auto up_scales = std::span<const uint16_t>(
-                reinterpret_cast<const uint16_t*>(blob + layout.up_scales_offset),
-                static_cast<size_t>(layout.up_scales_bytes / sizeof(uint16_t)));
+                reinterpret_cast<const uint16_t*>(blob + layout.planes.up_scales_offset),
+                static_cast<size_t>(layout.planes.up_scales_bytes / sizeof(uint16_t)));
             auto up_dq = dequantize_int4_sym_g32(up_codes, up_scales, layout.intermediate_size,
                                                  layout.hidden_size);
             ASSERT_TRUE(up_dq.ok()) << up_dq.error;
@@ -1978,11 +1978,11 @@ TEST(WarpConvertGemma4MoeTest, Converts3DStackedExpertsUniformFallbackVisionSkip
 
             // Down sub-plane.
             const auto dn_codes = std::span<const uint8_t>(
-                reinterpret_cast<const uint8_t*>(blob + layout.down_codes_offset),
-                static_cast<size_t>(layout.down_codes_bytes));
+                reinterpret_cast<const uint8_t*>(blob + layout.planes.down_codes_offset),
+                static_cast<size_t>(layout.planes.down_codes_bytes));
             const auto dn_scales = std::span<const uint16_t>(
-                reinterpret_cast<const uint16_t*>(blob + layout.down_scales_offset),
-                static_cast<size_t>(layout.down_scales_bytes / sizeof(uint16_t)));
+                reinterpret_cast<const uint16_t*>(blob + layout.planes.down_scales_offset),
+                static_cast<size_t>(layout.planes.down_scales_bytes / sizeof(uint16_t)));
             auto dn_dq = dequantize_int4_sym_g32(dn_codes, dn_scales, layout.hidden_size,
                                                  layout.intermediate_size);
             ASSERT_TRUE(dn_dq.ok()) << dn_dq.error;

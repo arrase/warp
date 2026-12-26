@@ -760,12 +760,12 @@ TEST(FeasibilityCodecAndSpeculativeTest, CodecAwarePersistentScratchAndPinnedSta
     s.kv.global_rotary_pairs = 256U;
     s.default_max_batch = 4U;
     s.vram_weights_bytes = align_up_u64(mib(2336ULL), kVmmPageBytes); // 2.28 GiB fixed base
-    s.moe_layers = 30U;
-    s.moe_num_experts = 128U;
-    s.moe_blob_stride_bytes = 3346432ULL; // 817 * 4096 B
-    s.vram_experts_bytes = round_up_u64(static_cast<uint64_t>(s.moe_layers) * s.moe_num_experts *
-                                            s.moe_blob_stride_bytes,
-                                        kVmmPageBytes); // ~11.97 GiB
+    s.moe.layers = 30U;
+    s.moe.num_experts = 128U;
+    s.moe.blob_stride_bytes = 3346432ULL; // 817 * 4096 B
+    s.moe.vram_experts_bytes = round_up_u64(static_cast<uint64_t>(s.moe.layers) *
+                                                s.moe.num_experts * s.moe.blob_stride_bytes,
+                                            kVmmPageBytes); // ~11.97 GiB
     return s;
 }
 
@@ -789,7 +789,7 @@ TEST(FeasibilityElasticMoETest, SixteenGHybridElasticTwentyFourToNinetySixGFullR
     EXPECT_GE(f16.vram_moe_budget_bytes, static_cast<uint64_t>(8.15 * static_cast<double>(kGiB)));
     EXPECT_LE(f16.vram_moe_budget_bytes, static_cast<uint64_t>(8.95 * static_cast<double>(kGiB)));
     EXPECT_GE(f16.vram_kv_budget_bytes, kGiB);
-    EXPECT_GE(f16.pinned_ram_bytes, moe.vram_experts_bytes);
+    EXPECT_GE(f16.pinned_ram_bytes, moe.moe.vram_experts_bytes);
     EXPECT_EQ(f16.pinned_driver_ram_overhead_bytes,
               pinned_driver_ram_overhead_bytes(f16.pinned_ram_bytes));
     EXPECT_EQ(f16.vram_mmu_overhead_bytes, pinned_mmu_vram_overhead_bytes(f16.pinned_ram_bytes));
@@ -827,7 +827,7 @@ TEST(FeasibilityElasticMoETest, SixteenGHybridElasticTwentyFourToNinetySixGFullR
         const warp_feasibility_t f_hi = MemoryGovernorCore::evaluate_feasibility(moe, b_hi, &cfg);
         EXPECT_EQ(f_hi.feasible, 1U) << "usable_mib=" << usable_mib;
         EXPECT_EQ(f_hi.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT));
-        EXPECT_EQ(f_hi.vram_moe_budget_bytes, moe.vram_experts_bytes);
+        EXPECT_EQ(f_hi.vram_moe_budget_bytes, moe.moe.vram_experts_bytes);
         EXPECT_LT(f_hi.pinned_ram_bytes, mib(64ULL)); // Staging only, 0 B expert mirror!
     }
 
@@ -840,7 +840,7 @@ TEST(FeasibilityElasticMoETest, SixteenGHybridElasticTwentyFourToNinetySixGFullR
     EXPECT_EQ(f_exp.feasible, 1U);
     EXPECT_EQ(f_exp.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
     EXPECT_EQ(f_exp.vram_moe_budget_bytes, gib(6ULL));
-    EXPECT_GE(f_exp.pinned_ram_bytes, moe.vram_experts_bytes);
+    EXPECT_GE(f_exp.pinned_ram_bytes, moe.moe.vram_experts_bytes);
 
     // Negative control: explicit moe_vram_budget_bytes < align_up_2m(blob_stride) (= 4 MiB) fails!
     warp_model_config_t too_small_cfg = cfg;
@@ -865,14 +865,14 @@ TEST(FeasibilityElasticMoETest, SixteenGHybridElasticTwentyFourToNinetySixGFullR
     EXPECT_EQ(f_park.feasible, 1U);
     EXPECT_EQ(f_park.vram_moe_budget_bytes, 0ULL);
     EXPECT_EQ(f_park.host_mlocked_bytes, moe.vram_weights_bytes);
-    EXPECT_GE(f_park.pinned_ram_bytes, moe.vram_experts_bytes);
+    EXPECT_GE(f_park.pinned_ram_bytes, moe.moe.vram_experts_bytes);
 
     // 6. C-ABI round-trip preserves all 4 MoE spec fields.
     const ModelFootprintSpec rt = ModelFootprintSpec::from_c(moe.to_c());
-    EXPECT_EQ(rt.vram_experts_bytes, moe.vram_experts_bytes);
-    EXPECT_EQ(rt.moe_layers, moe.moe_layers);
-    EXPECT_EQ(rt.moe_num_experts, moe.moe_num_experts);
-    EXPECT_EQ(rt.moe_blob_stride_bytes, moe.moe_blob_stride_bytes);
+    EXPECT_EQ(rt.moe.vram_experts_bytes, moe.moe.vram_experts_bytes);
+    EXPECT_EQ(rt.moe.layers, moe.moe.layers);
+    EXPECT_EQ(rt.moe.num_experts, moe.moe.num_experts);
+    EXPECT_EQ(rt.moe.blob_stride_bytes, moe.moe.blob_stride_bytes);
 }
 
 TEST(FeasibilityElasticMoETest, AutoMoeTightPinnedHostRecommendsFullResidentAndB1Fallback) {
@@ -929,7 +929,7 @@ TEST(FeasibilityElasticMoETest, AutoMoeTightPinnedHostRecommendsFullResidentAndB
     ASSERT_GT(gdn_b4, gdn_b1 + mib(128ULL));
 
     const uint64_t arena_target_bytes =
-        moe_gdn.vram_weights_bytes + moe_gdn.vram_experts_bytes + gdn_b1 + mib(128ULL);
+        moe_gdn.vram_weights_bytes + moe_gdn.moe.vram_experts_bytes + gdn_b1 + mib(128ULL);
     const uint64_t overhead_mib = 732ULL;
     const uint64_t usable_mib = (arena_target_bytes / kMiB) + overhead_mib;
     const BudgetSnapshot b_b1_only = make_budget(usable_mib, overhead_mib, 48ULL, 8ULL);
@@ -965,9 +965,17 @@ TEST(FeasibilityElasticMoETest, InspectWarpFileParsesExpertsSectionAndExpertsLay
     std::error_code ec;
     std::filesystem::remove(tmp_warp, ec);
 
-    const auto layout_res =
-        compute_moe_blob_layout(WarpCodec::INT4_SYM_G32, MoeActivation::GeGlu,
-                                MoeRouterPolicy::PreNormScaledSoftmax, 2U, 4U, 2U, 256U, 128U);
+    const auto layout_res = compute_moe_blob_layout(MoeBlobLayoutSpec{
+        .codec = WarpCodec::INT4_SYM_G32,
+        .activation = MoeActivation::GeGlu,
+        .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+        .num_layers = 2U,
+        .num_experts = 4U,
+        .top_k = 2U,
+        .hidden_size = 256U,
+        .intermediate_size = 128U,
+        .norm_topk_prob = true,
+    });
     ASSERT_TRUE(layout_res.ok()) << layout_res.error;
     const MoeExpertBlobLayout& layout = *layout_res.value;
     const std::string layout_json = serialize_moe_layout_json(layout);

@@ -382,13 +382,13 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
     rec.in_flight_requests = (entry.admission != nullptr) ? entry.admission->slot.in_flight() : 0U;
     rec.last_active_ns = last_active_ns;
     rec.vram_weights_bytes = entry.mem.vram_weights_bytes;
-    rec.vram_moe_budget_bytes =
+    rec.moe.vram_budget_bytes =
         (state != ModelLifecycleState::RamParked) ? entry.mem.vram_moe_budget_bytes : 0ULL;
-    rec.vram_moe_mapped_bytes =
+    rec.moe.vram_mapped_bytes =
         (state != ModelLifecycleState::RamParked) ? entry.mem.vram_moe_bytes : 0ULL;
-    rec.moe_hot_experts =
+    rec.moe.hot_experts =
         (state != ModelLifecycleState::RamParked) ? entry.mem.moe_hot_experts : 0U;
-    rec.moe_total_experts = entry.mem.moe_total_experts;
+    rec.moe.total_experts = entry.mem.moe_total_experts;
     rec.vram_kv_budget_bytes = entry.mem.vram_kv_budget_bytes;
     rec.vram_kv_mapped_bytes = (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr &&
                                 state != ModelLifecycleState::RamParked)
@@ -1245,7 +1245,7 @@ struct LoadedModelInitRecords {
     out.entry.active_config = plan.resolved;
     out.entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
     out.entry.mem.vram_moe_budget_bytes = plan.feasibility.vram_moe_budget_bytes;
-    out.entry.mem.moe_total_experts = spec.moe_layers * spec.moe_num_experts;
+    out.entry.mem.moe_total_experts = spec.moe.layers * spec.moe.num_experts;
     out.entry.mem.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
     out.entry.mem.pinned_ram_bytes = outcome.pinned_ram_bytes;
     out.entry.planned_swa_kv_pages = plan.planned_swa_kv_pages;
@@ -1369,6 +1369,51 @@ map_reactivation_failure(warp_status_t react_st,
     snap.host.rlimit_memlock_remaining_bytes = std::numeric_limits<uint64_t>::max();
     snap.persistent_scratch_capacity_bytes = 0ULL;
     return snap;
+}
+
+void populate_model_info_from_snapshot(const detail::ModelSnapshot& snap,
+                                       warp_model_info_t& dst) noexcept {
+    std::memset(&dst, 0, sizeof(dst));
+    dst.struct_size = sizeof(warp_model_info_t);
+    dst.residency = static_cast<uint32_t>(snap.residency);
+    copy_cstr(dst.model_id, snap.model_id);
+    dst.vocab_size = static_cast<uint32_t>(std::max(0, snap.info.vocab_size));
+    dst.hidden_size = static_cast<uint32_t>(std::max(0, snap.info.hidden_size));
+    dst.num_layers = static_cast<uint32_t>(std::max(0, snap.info.num_layers));
+    dst.max_context_tokens = snap.max_context_tokens;
+    dst.max_batch = snap.max_batch;
+    dst.max_chunk_tokens = snap.max_chunk_tokens;
+    dst.uses_mxfp8_lm_head = snap.info.uses_mxfp8_lm_head ? 1U : 0U;
+    dst.in_flight_requests = (snap.admission != nullptr) ? snap.admission->slot.in_flight() : 0U;
+    dst.active_flags = snap.active_config.flags;
+    dst.kv_codec = static_cast<uint32_t>(snap.active_config.kv_codec);
+    dst.speculative = static_cast<uint32_t>(snap.active_config.speculative);
+    dst.priority = static_cast<uint32_t>(snap.active_config.priority);
+    dst.profile = static_cast<uint32_t>(snap.active_config.profile);
+    dst.prefix_cache_enabled = snap.active_config.prefix_cache_enabled ? 1U : 0U;
+    dst.cuda_graphs_enabled = snap.active_config.cuda_graphs_enabled ? 1U : 0U;
+    dst.is_mlocked = snap.mem.is_mlocked ? 1U : 0U;
+
+    if (snap.residency == WARP_RESIDENCY_VRAM_ACTIVE) {
+        dst.vram_weights_bytes = snap.info.vram_weights_bytes;
+        dst.vram_kv_bytes = snap.mem.vram_kv_bytes;
+        dst.vram_kv_budget_bytes = snap.mem.vram_kv_budget_bytes;
+        dst.vram_gdn_bytes = snap.mem.vram_gdn_bytes;
+        dst.vram_graphs_bytes = snap.mem.vram_graphs_bytes;
+        dst.vram_moe_bytes = snap.mem.vram_moe_bytes;
+        dst.moe_hot_experts = snap.mem.moe_hot_experts;
+    }
+
+    dst.vram_mmu_overhead_bytes = pinned_mmu_vram_overhead_bytes(snap.mem.pinned_ram_bytes);
+    dst.pinned_ram_bytes = snap.mem.pinned_ram_bytes;
+    dst.pinned_driver_ram_overhead_bytes =
+        pinned_driver_ram_overhead_bytes(snap.mem.pinned_ram_bytes);
+    dst.active_weight_bytes_per_token = snap.info.active_weight_bytes_per_token;
+    dst.kv_bytes_per_token_per_seq = snap.info.kv_bytes_per_token_per_seq;
+    dst.swa_active_kv_bytes_per_seq = snap.info.swa_active_kv_bytes_per_seq;
+    dst.host_mlocked_bytes = snap.mem.host_mlocked_bytes;
+    dst.host_parked_bytes = snap.mem.host_parked_bytes;
+    dst.moe_total_experts = snap.mem.moe_total_experts;
 }
 
 } // namespace
@@ -3697,48 +3742,7 @@ warp_status_t WarpEngine::models_query(warp_model_info_t* out_models, uint32_t c
 
     const uint32_t to_write = std::min(capacity, total);
     for (uint32_t i = 0U; i < to_write; ++i) {
-        const ModelSnapshot& snap = shared_.model_snapshots[i];
-        warp_model_info_t& dst = out_models[i];
-        std::memset(&dst, 0, sizeof(dst));
-        dst.struct_size = sizeof(warp_model_info_t);
-        dst.residency = static_cast<uint32_t>(snap.residency);
-        copy_cstr(dst.model_id, snap.model_id);
-        dst.vocab_size = static_cast<uint32_t>(std::max(0, snap.info.vocab_size));
-        dst.hidden_size = static_cast<uint32_t>(std::max(0, snap.info.hidden_size));
-        dst.num_layers = static_cast<uint32_t>(std::max(0, snap.info.num_layers));
-        dst.max_context_tokens = snap.max_context_tokens;
-        dst.max_batch = snap.max_batch;
-        dst.max_chunk_tokens = snap.max_chunk_tokens;
-        dst.uses_mxfp8_lm_head = snap.info.uses_mxfp8_lm_head ? 1U : 0U;
-        dst.in_flight_requests =
-            (snap.admission != nullptr) ? snap.admission->slot.in_flight() : 0U;
-        dst.active_flags = snap.active_config.flags;
-        dst.kv_codec = static_cast<uint32_t>(snap.active_config.kv_codec);
-        dst.speculative = static_cast<uint32_t>(snap.active_config.speculative);
-        dst.priority = static_cast<uint32_t>(snap.active_config.priority);
-        dst.profile = static_cast<uint32_t>(snap.active_config.profile);
-        dst.prefix_cache_enabled = snap.active_config.prefix_cache_enabled ? 1U : 0U;
-        dst.cuda_graphs_enabled = snap.active_config.cuda_graphs_enabled ? 1U : 0U;
-        dst.is_mlocked = snap.mem.is_mlocked ? 1U : 0U;
-
-        const bool active = (snap.residency == WARP_RESIDENCY_VRAM_ACTIVE);
-        dst.vram_weights_bytes = active ? snap.info.vram_weights_bytes : 0ULL;
-        dst.vram_kv_bytes = active ? snap.mem.vram_kv_bytes : 0ULL;
-        dst.vram_kv_budget_bytes = active ? snap.mem.vram_kv_budget_bytes : 0ULL;
-        dst.vram_gdn_bytes = active ? snap.mem.vram_gdn_bytes : 0ULL;
-        dst.vram_graphs_bytes = active ? snap.mem.vram_graphs_bytes : 0ULL;
-        dst.vram_mmu_overhead_bytes = pinned_mmu_vram_overhead_bytes(snap.mem.pinned_ram_bytes);
-        dst.pinned_ram_bytes = snap.mem.pinned_ram_bytes;
-        dst.pinned_driver_ram_overhead_bytes =
-            pinned_driver_ram_overhead_bytes(snap.mem.pinned_ram_bytes);
-        dst.active_weight_bytes_per_token = snap.info.active_weight_bytes_per_token;
-        dst.kv_bytes_per_token_per_seq = snap.info.kv_bytes_per_token_per_seq;
-        dst.swa_active_kv_bytes_per_seq = snap.info.swa_active_kv_bytes_per_seq;
-        dst.host_mlocked_bytes = snap.mem.host_mlocked_bytes;
-        dst.host_parked_bytes = snap.mem.host_parked_bytes;
-        dst.vram_moe_bytes = active ? snap.mem.vram_moe_bytes : 0ULL;
-        dst.moe_hot_experts = active ? snap.mem.moe_hot_experts : 0U;
-        dst.moe_total_experts = snap.mem.moe_total_experts;
+        populate_model_info_from_snapshot(shared_.model_snapshots[i], out_models[i]);
     }
 
     out_count = to_write;
@@ -4101,7 +4105,7 @@ warp_status_t WarpEngine::metrics(warp_engine_metrics_t& out_metrics) const {
     out_metrics.llg_reject_count = snap.llg_reject_count;
     out_metrics.llg_ff_tokens_total = snap.llg_ff_tokens_total;
     out_metrics.refused_capacity_total = refused_capacity_total_.load();
-    out_metrics.vram_moe_bytes = acct.vram_moe_bytes;
+    out_metrics.vram_moe_bytes = acct.moe.vram_bytes;
     return WARP_OK;
 }
 
