@@ -51,7 +51,7 @@ jobs:
           uv sync --frozen --all-packages
           uv run ruff check .
           uv run ruff format --check .
-          uv run mypy bench/src/warp_bench bench/tests golden/src/warp_golden golden/tests check_pdl_order.py check_model_layering.py tests/test_check_pdl_order.py tests/test_check_model_layering.py
+          uv run mypy bench/src/warp_bench bench/tests golden/src/warp_golden golden/tests check_pdl_order.py check_model_layering.py check_isa_isolation.py tests/test_check_pdl_order.py tests/test_check_model_layering.py tests/test_check_isa_isolation.py
 
   python-tests:
     name: Python Tests (${{ matrix.python-version }})
@@ -190,7 +190,7 @@ jobs:
               exit 1
             fi
           done
-          for target in build/libwarp_format.a build/libwarp_gdn_host.a build/libwarp_vmm_core.a build/libwarp_kernels_host.a build/warp-verify; do
+          for target in build/libwarp_format.a build/libwarp_gdn_host.a build/libwarp_vmm_core.a build/libwarp_kernels_host.a build/libwarp_kernels_cpu.a build/libwarp_bench_core.a build/warp-verify; do
             nm_out="$(nm "${target}")"
             if grep -qE '__cudaRegisterFatBinary|cudaLaunchKernel|cudaMalloc' <<<"${nm_out}"; then
               echo "error: ${target} must remain CPU-only (found forbidden CUDA symbols)" >&2
@@ -285,6 +285,15 @@ jobs:
             echo "error: target/release/warp defines ${rust_alloc_count} __rust_alloc symbols (expected 1; missing symbol or duplicate Rust std linked)" >&2
             exit 1
           fi
+
+      - name: Verify CPU Multi-ISA binary isolation
+        run: |
+          python3 tools/check_isa_isolation.py \
+            --build-dir build \
+            --binary build/warp-bench \
+            --binary build/warp-eval \
+            --binary target/release/warp \
+            --allow tools/isa_isolation.allow
 
       - name: Generate Rust LCOV coverage
         env:

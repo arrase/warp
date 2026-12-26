@@ -1,4 +1,5 @@
 #include "bench.hpp"
+#include "llc_flush.hpp"
 #include "warp/cublaslt.hpp"
 
 #include <dlfcn.h>
@@ -1907,6 +1908,92 @@ TEST(L2BenchCoreTest, ParsesPplxCaseFilterAndComputesClassifyMbuAndSla) {
     EXPECT_DOUBLE_EQ(
         compute_pplx_short_classify_sla_ms(static_cast<uint32_t>(WARP_TIER_16G), 423.0, false),
         12.0);
+}
+
+TEST(LlcFlushTest, DefaultConstructedAndSizedBuffersFlushCleanly) {
+    LlcFlush empty;
+    EXPECT_FALSE(empty.valid());
+    EXPECT_EQ(empty.bytes(), 0U);
+    EXPECT_EQ(empty.sink(), 0ULL);
+    empty.flush();
+    EXPECT_EQ(empty.sink(), 0ULL);
+
+    constexpr uint64_t kSmallLlcBytes = 8ULL * 1024ULL * 1024ULL;
+    LlcFlush small_flusher(kSmallLlcBytes);
+    EXPECT_TRUE(small_flusher.valid());
+    EXPECT_GE(small_flusher.bytes(), LlcFlush::kMinFlushBytes);
+    EXPECT_GT(small_flusher.bytes(), 2ULL * kSmallLlcBytes);
+    EXPECT_EQ(small_flusher.sink(), 0ULL);
+
+    small_flusher.flush();
+    const uint64_t sink_after_first = small_flusher.sink();
+    EXPECT_EQ(sink_after_first,
+              static_cast<uint64_t>(small_flusher.bytes() / LlcFlush::kCacheLineBytes));
+    small_flusher.flush();
+    EXPECT_EQ(small_flusher.sink(), sink_after_first * 3ULL);
+
+    constexpr uint64_t kLargeLlcBytes = 20ULL * 1024ULL * 1024ULL;
+    LlcFlush large_flusher(kLargeLlcBytes);
+    EXPECT_TRUE(large_flusher.valid());
+    EXPECT_GE(large_flusher.bytes(), LlcFlush::kMinFlushBytes);
+    EXPECT_GT(large_flusher.bytes(), 2ULL * kLargeLlcBytes);
+    large_flusher.flush();
+    EXPECT_GT(large_flusher.sink(), 0ULL);
+
+    EXPECT_THROW((void)LlcFlush(std::numeric_limits<uint64_t>::max()), std::overflow_error);
+}
+
+TEST(BenchCliTest, ParsesL1MoeCpuSuiteFlags) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("moe_cpu"), std::string_view::npos);
+    EXPECT_EQ(usage.find("gate_a1"), std::string_view::npos);
+
+    const std::vector<std::string_view> default_args{"--level", "l1", "--suite", "moe_cpu"};
+    const auto default_res = parse_bench_cli_args(default_args);
+    ASSERT_TRUE(default_res.ok()) << default_res.error;
+    EXPECT_EQ(default_res.options.level, "l1");
+    EXPECT_EQ(default_res.options.suite, "moe_cpu");
+    EXPECT_TRUE(default_res.options.file_path.empty());
+    EXPECT_TRUE(default_res.options.case_filter.empty());
+    EXPECT_EQ(default_res.options.device_index, 0);
+    EXPECT_EQ(default_res.options.warmup, 10);
+    EXPECT_EQ(default_res.options.iters, 50);
+
+    const std::vector<std::string_view> full_args{
+        "--level",           "L1",       "--suite", "moe_cpu", "--device", "1", "--output",
+        "/tmp/moe_cpu.json", "--warmup", "2",       "--iters", "35",
+    };
+    const auto full_res = parse_bench_cli_args(full_args);
+    ASSERT_TRUE(full_res.ok()) << full_res.error;
+    EXPECT_EQ(full_res.options.level, "l1");
+    EXPECT_EQ(full_res.options.suite, "moe_cpu");
+    EXPECT_EQ(full_res.options.device_index, 1);
+    EXPECT_EQ(full_res.options.output_path, "/tmp/moe_cpu.json");
+    EXPECT_EQ(full_res.options.warmup, 2);
+    EXPECT_EQ(full_res.options.iters, 35);
+}
+
+TEST(BenchCliTest, RejectsInvalidMoeCpuSuiteFlags) {
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"--level", "l1", "--suite", "moe_cpu", "--file", "/tmp/a.warp"},
+        {"--level", "l1", "--suite", "moe_cpu", "--reference", "/tmp/r.json"},
+        {"--level", "l1", "--suite", "moe_cpu", "--cases", ""},
+        {"--level", "l1", "--suite", "moe_cpu", "--cases", "gates"},
+        {"--level", "l1", "--suite", "moe_cpu", "--cases", "gate_a1"},
+        {"--level", "l1", "--suite", "moe_cpu", "--io-mib", "64"},
+        {"--level", "l1", "--suite", "moe_cpu", "--threads", "2"},
+        {"--level", "l1", "--suite", "moe_cpu", "--warmup", "0"},
+        {"--level", "l1", "--suite", "moe_cpu", "--iters", "29"},
+        {"--level", "l1", "--suite", "moe_cpu", "--device", "-1"},
+        {"--level", "l1", "--suite", "moe_gpu", "--cases", "gates"},
+        {"--self-test", "--suite", "moe_cpu"},
+    };
+
+    for (const auto& args : invalid_cases) {
+        const auto res = parse_bench_cli_args(args);
+        EXPECT_FALSE(res.ok());
+        EXPECT_FALSE(res.error.empty());
+    }
 }
 
 } // namespace

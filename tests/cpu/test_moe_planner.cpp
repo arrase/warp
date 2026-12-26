@@ -368,8 +368,8 @@ TEST(MoePlannerTest, RouterScratchLayoutAndColdWorklistPod) {
     EXPECT_EQ(wl.reserved[1], 0U);
     EXPECT_EQ(wl.entries[0].expert_id, 0);
     EXPECT_EQ(wl.entries[0].token_count, 0U);
-    EXPECT_EQ(sizeof(CpuColdExpertEntry), 48U);
-    EXPECT_EQ(sizeof(CpuColdWorklist), 3088U);
+    EXPECT_EQ(sizeof(CpuColdExpertEntry), 96U);
+    EXPECT_EQ(sizeof(CpuColdWorklist), 12304U);
 }
 
 TEST(MoePlannerTest, GateDDispatchModeAndScratchLayouts) {

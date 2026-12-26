@@ -37,6 +37,7 @@ REQUIRED_CASE_KEYS = (
 REQUIRED_STRING_CASE_KEYS = ("id", "level", "metric", "unit", "direction")
 REQUIRED_NUMERIC_CASE_KEYS = ("p50", "p95", "iqr", "vram_peak_mib")
 NULLABLE_NUMERIC_CASE_KEYS = ("sla_limit", "mbu_pct", "mfu_pct")
+OPTIONAL_NULLABLE_NUMERIC_CASE_KEYS = ("ddr_bw_pct",)
 
 TABLE_HEADERS = [
     "Case",
@@ -105,6 +106,11 @@ def _validate_case_structure(label: str, idx: int, case: object) -> list[str]:
         for key in NULLABLE_NUMERIC_CASE_KEYS
         if case[key] is not None and not is_finite_number(case[key])
     )
+    errors.extend(
+        f"{label} cases[{idx}] ({case_id!r}): '{key}' must be null or a finite number"
+        for key in OPTIONAL_NULLABLE_NUMERIC_CASE_KEYS
+        if key in case and case[key] is not None and not is_finite_number(case[key])
+    )
     return errors
 
 
@@ -170,8 +176,11 @@ def format_roofline(
     cur_mfu: float | None,
     base_mbu: float | None,
     base_mfu: float | None,
+    cur_ddr: float | None = None,
 ) -> str:
     if cur_mbu is None and cur_mfu is None:
+        if cur_ddr is not None:
+            return f"DDR {cur_ddr:.1f}%"
         return "-"
     mbu = format_roofline_metric(cur_mbu, base_mbu)
     mfu = format_roofline_metric(cur_mfu, base_mfu)
@@ -360,7 +369,7 @@ def _compare_matched_case(base: dict[str, Any], cur: dict[str, Any]) -> tuple[li
         format_value(base["p95"]),
         format_value(cur["p95"]),
         delta_str,
-        format_roofline(cur["mbu_pct"], cur["mfu_pct"], base["mbu_pct"], base["mfu_pct"]),
+        format_roofline(cur["mbu_pct"], cur["mfu_pct"], base["mbu_pct"], base["mfu_pct"], cur.get("ddr_bw_pct")),
         format_vram_delta(base["vram_peak_mib"], cur["vram_peak_mib"]),
         format_sla(cur["direction"], sla_limit),
         "FAIL" if case_violations else "PASS",
@@ -383,7 +392,7 @@ def _evaluate_new_case(cur: dict[str, Any]) -> tuple[list[str], list[str]]:
         "-",
         format_value(cur["p95"]),
         "NEW",
-        format_roofline(cur["mbu_pct"], cur["mfu_pct"], None, None),
+        format_roofline(cur["mbu_pct"], cur["mfu_pct"], None, None, cur.get("ddr_bw_pct")),
         f"{cur['vram_peak_mib']:.1f} (new)",
         format_sla(cur["direction"], sla_limit),
         "FAIL" if case_violations else "PASS",

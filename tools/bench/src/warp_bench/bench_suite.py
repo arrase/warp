@@ -23,7 +23,7 @@ from warp_bench.bench_diff import is_schema_v1, load_json
 REPO_ROOT = Path(__file__).resolve().parents[4]
 BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
 BENCH_SERVE_SCRIPT = Path(__file__).resolve().with_name("bench_serve.py")
-MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn", "gdn", "moe_gpu")
+MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu")
 DEFAULT_L2_MODEL_ID = "gemma4:12b-it-qat"
 
 

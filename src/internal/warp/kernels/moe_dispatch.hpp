@@ -290,6 +290,9 @@ struct MoeInt4DispatchParams {
     size_t scratch_bytes = 0U;
     uint32_t* d_online_counts = nullptr;
     CpuColdWorklist* d_pinned_cold_worklist = nullptr;
+    // Eager-stream-only (intended for HYBRID_ELASTIC eager per-layer GPU||CPU overlap); leave
+    // nullptr under CUDA Graph capture.
+    cudaEvent_t ev_cold_worklist_ready = nullptr;
 };
 
 // Unified NVFP4_PLANES MoE layer dispatch parameters (align -> compute -> deterministic finalize).
@@ -309,6 +312,9 @@ struct MoeNvfp4DispatchParams {
     float fixed_input_global_scale = 0.0F;
     uint32_t* d_online_counts = nullptr;
     CpuColdWorklist* d_pinned_cold_worklist = nullptr;
+    // Eager-stream-only (intended for HYBRID_ELASTIC eager per-layer GPU||CPU overlap); leave
+    // nullptr under CUDA Graph capture.
+    cudaEvent_t ev_cold_worklist_ready = nullptr;
 };
 
 // ---- Gate E Router + INT4_SYM_G32 Dispatcher (moe_dispatch.cu, sm_120) ----

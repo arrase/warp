@@ -480,6 +480,8 @@ void verify_align_output(const MoeAlignWorkspace& ws, const AlignRefResult& ref,
             EXPECT_EQ(g.reserved[0], 0U);
             EXPECT_EQ(g.reserved[1], 0U);
             EXPECT_EQ(g.reserved[2], 0U);
+            EXPECT_EQ(g.pad[0], 0U);
+            EXPECT_EQ(g.pad[1], 0U);
             for (int k = 0; k < kMoeMaxColdTokens; ++k) {
                 EXPECT_EQ(g.token_ids[k], e.token_ids[k]) << "cold entry " << c << " k=" << k;
                 EXPECT_EQ(g.weights[k], e.weights[k]) << "cold entry " << c << " k=" << k;
@@ -1479,12 +1481,14 @@ TEST(MoeRouterGpuTest, NegativeArgsReturnInvalidArg) {
     ScopedStream stream;
     ScopedPinnedWorklist pinned_wl;
 
+    constexpr int64_t kColdOverflowM = static_cast<int64_t>(kMoeMaxColdTokens) + 1LL;
     DevBuf<__nv_bfloat16> d_x(16U * 128U);
     DevBuf<float> d_scale(128U);
-    DevBuf<int32_t> d_idx(16U * 8U);
-    DevBuf<float> d_w(16U * 8U);
+    DevBuf<int32_t> d_idx(static_cast<size_t>(kColdOverflowM) * 8U);
+    DevBuf<float> d_w(static_cast<size_t>(kColdOverflowM) * 8U);
     const MoeAlignScratchLayout lay = moe_align_scratch_layout(8LL, 128, 8, 64);
-    DevBuf<uint8_t> d_scratch(lay.total_bytes);
+    const MoeAlignScratchLayout lay_overflow = moe_align_scratch_layout(kColdOverflowM, 128, 8, 64);
+    DevBuf<uint8_t> d_scratch(std::max(lay.total_bytes, lay_overflow.total_bytes));
 
     // Pre-norm invalid args.
     EXPECT_EQ(moe_router_prenorm_scale_bf16(nullptr, d_scale.ptr, MoeScaleDtype::F32, d_x.ptr, 4LL,
@@ -1515,11 +1519,11 @@ TEST(MoeRouterGpuTest, NegativeArgsReturnInvalidArg) {
                                           true, stream.handle),
               WARP_ERR_INVALID_ARG);
 
-    // Align invalid args (cold worklist with m=9 > 8, null weights, small/unaligned scratch,
+    // Align invalid args (cold worklist with m=17 > 16, null weights, small/unaligned scratch,
     // misaligned d_expert_ptrs).
-    EXPECT_EQ(moe_align_and_split(d_idx.ptr, d_w.ptr, nullptr, nullptr, 9LL, 128, 8, 17LL, 64,
-                                  d_scratch.ptr, d_scratch.bytes(), pinned_wl.ptr, nullptr,
-                                  stream.handle),
+    EXPECT_EQ(moe_align_and_split(d_idx.ptr, d_w.ptr, nullptr, nullptr, kColdOverflowM, 128, 8,
+                                  17LL, 64, d_scratch.ptr, d_scratch.bytes(), pinned_wl.ptr,
+                                  nullptr, stream.handle),
               WARP_ERR_INVALID_ARG);
     EXPECT_EQ(moe_align_and_split(d_idx.ptr, nullptr, nullptr, nullptr, 4LL, 128, 8, 17LL, 64,
                                   d_scratch.ptr, d_scratch.bytes(), pinned_wl.ptr, nullptr,

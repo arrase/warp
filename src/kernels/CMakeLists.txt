@@ -126,3 +126,5 @@ target_link_libraries(warp_kernels_moe_sm120a
   PUBLIC warp_kernels_moe_gpu warp_kernels_host warp_format
   PRIVATE warp_prober CUDA::cudart_static
 )
+
+add_subdirectory(cpu)

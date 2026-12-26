@@ -317,6 +317,13 @@ warp_add_gpu_test(
 )
 set_tests_properties(test_moe_e2e_vmm_graph_gpu PROPERTIES RUN_SERIAL TRUE)
 
+warp_add_gpu_test(
+  NAME test_moe_hybrid_gpu_cpu
+  SOURCES test_moe_hybrid_gpu_cpu.cu
+  LIBS warp_kernels_moe_sm120a warp_kernels_moe_gpu warp_kernels_cpu warp_vmm warp_prober warp_loader
+)
+set_tests_properties(test_moe_hybrid_gpu_cpu PROPERTIES RUN_SERIAL TRUE)
+
 add_executable(vmm_prot_read_fault
   vmm_prot_read_fault.cu
 )

@@ -18,7 +18,7 @@ namespace warp::kernels {
 inline constexpr size_t kMoeScratchAlignBytes = 256U;
 inline constexpr int32_t kMoeMaxExperts = 256;
 inline constexpr int32_t kMoeMaxTopK = 16;
-inline constexpr int32_t kMoeMaxColdTokens = 8;
+inline constexpr int32_t kMoeMaxColdTokens = 16;
 inline constexpr int32_t kMoeMaxColdTopK = 8;
 inline constexpr int32_t kMoeMaxColdWorklistEntries = kMoeMaxColdTokens * kMoeMaxColdTopK;
 inline constexpr int32_t kMoeFusedRouterMaxM = 16;
@@ -128,27 +128,29 @@ struct MoeRouterScratchLayout {
     size_t total_bytes = 0U;
 };
 
-// Host-visible pinned POD describing one cold expert active during a decode window (NT = 1..8).
+// Host-visible pinned POD describing one cold expert active during a decode window (M = 1..16).
 struct alignas(16) CpuColdExpertEntry {
     int32_t expert_id = 0;
     uint8_t token_count = 0U;
     uint8_t reserved[3] = {0U, 0U, 0U};
     uint8_t token_ids[kMoeMaxColdTokens] = {};
     float weights[kMoeMaxColdTokens] = {};
+    uint32_t pad[2] = {0U, 0U};
 };
 
 static_assert(std::is_trivially_copyable_v<CpuColdExpertEntry>);
 static_assert(std::is_standard_layout_v<CpuColdExpertEntry>);
 static_assert(alignof(CpuColdExpertEntry) == 16U);
-static_assert(sizeof(CpuColdExpertEntry) == 48U);
+static_assert(sizeof(CpuColdExpertEntry) == 96U);
 static_assert(offsetof(CpuColdExpertEntry, expert_id) == 0U);
 static_assert(offsetof(CpuColdExpertEntry, token_count) == 4U);
 static_assert(offsetof(CpuColdExpertEntry, reserved) == 5U);
 static_assert(offsetof(CpuColdExpertEntry, token_ids) == 8U);
-static_assert(offsetof(CpuColdExpertEntry, weights) == 16U);
+static_assert(offsetof(CpuColdExpertEntry, weights) == 24U);
+static_assert(offsetof(CpuColdExpertEntry, pad) == 88U);
 
 // Host-visible pinned POD written directly by moe_align_and_split for hybrid GPU<->CPU decode
-// windows (NT = 1..8, top_k <= 8 -> at most 64 distinct cold experts per layer step).
+// windows (M = 1..16, top_k <= 8 -> at most 128 distinct cold experts per layer step).
 struct alignas(16) CpuColdWorklist {
     uint32_t num_cold_experts = 0U;
     uint32_t num_tokens = 0U;
@@ -237,7 +239,7 @@ moe_router_topk_softmax_f32(const __nv_bfloat16* logits_bf16, const void* per_ex
 
 // CUDA Graph-safe, zero-D2H histogram, deterministic block-aligned permutation, small/large M_e
 // expert split, online activation counter update (hot + cold), and optional pinned CpuColdWorklist
-// builder (for hybrid decode windows NT = 1..8, top_k <= 8).
+// builder (for hybrid decode windows M = 1..16, top_k <= 8).
 // Expert e is resident iff (d_expert_ptrs != nullptr) ? (d_expert_ptrs[e] != nullptr)
 // : (d_expert_slot == nullptr || d_expert_slot[e] >= 0).
 [[nodiscard]] warp_status_t

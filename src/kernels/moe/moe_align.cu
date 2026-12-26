@@ -219,7 +219,7 @@ __global__ void __launch_bounds__(kAlignThreads)
         __syncwarp();
     }
 
-    // Pass 4 (optional): Populate host-pinned CpuColdWorklist directly for NT = 1..8, top_k <= 8.
+    // Pass 4 (optional): Populate host-pinned CpuColdWorklist directly for M = 1..16, top_k <= 8.
     if (d_pinned_cold_worklist != nullptr) {
         if (tid < total_pairs) {
             s_cold_idx[tid] = topk_indices[tid];
@@ -238,6 +238,8 @@ __global__ void __launch_bounds__(kAlignThreads)
             dst->reserved[0] = 0U;
             dst->reserved[1] = 0U;
             dst->reserved[2] = 0U;
+            dst->pad[0] = 0U;
+            dst->pad[1] = 0U;
             int tok_cnt = 0;
             for (int p = 0; p < total_pairs; ++p) {
                 if (s_cold_idx[p] == tid && tok_cnt < kMoeMaxColdTokens) {

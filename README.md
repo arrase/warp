@@ -40,7 +40,7 @@
 ---
 
 > [!NOTE]
-> **Active Development — 14 / 27 sprints completed.**
+> **Active Development — 15 / 27 sprints completed.**
 > Warp is built incrementally across 6 milestones (`v0.0` → `v1.0`) from the [MVP v1.0 Design Specification](docs/design/warp_mvp_v1_spec.md).
 
 ## Roadmap
@@ -75,12 +75,12 @@
 | **12** | [`pplx-decider:4b` Runner, RAM Parking & `/v1/classify`](docs/phases/12_v0.2_pplx_decider_4b_runner_ram_parking_and_classify.md) | ✅ Completed |
 | **13** | [Multi-Model `MemoryGovernor` & Hot Reconfiguration](docs/phases/13_v0.2_multimodel_memory_governor_and_hot_reconfiguration.md) | ✅ Completed |
 
-### `v0.3` — Hybrid MoE, Vision Encoder & MTP Speculative Decoding `(1/4)`
+### `v0.3` — Hybrid MoE, Vision Encoder & MTP Speculative Decoding `(2/4)`
 
 | # | Step | Status |
 | :---: | :--- | :---: |
 | **14** | [Elastic `VA_MoE`, Grouped MoE GEMM & `.warp` Packing](docs/phases/14_v0.3_va_moe_gpu_grouped_gemm_and_moe_packing.md) | ✅ Completed |
-| **15** | [Multi-ISA CPU MoE Expert Pool (`AVX2` / `AVX2+VNNI`)](docs/phases/15_v0.3_cpu_moe_multi_isa_expert_pool_soa.md) | ⬜ Pending |
+| **15** | [Multi-ISA CPU MoE Expert Pool (`AVX2` / `AVX2+VNNI`)](docs/phases/15_v0.3_cpu_moe_multi_isa_expert_pool_soa.md) | ✅ Completed |
 | **16** | [`gemma4:26b-a4b` MoE Runner & MTP QAT Speculative Decoding](docs/phases/16_v0.3_gemma4_26b_moe_runner_and_mtp_qat_speculative.md) | ⬜ Pending |
 | **17** | [`EncoderRegion`, Rust Image DSP & `Gemma4ViT`](docs/phases/17_v0.3_encoder_region_image_dsp_and_gemma4_vit.md) | ⬜ Pending |
 
