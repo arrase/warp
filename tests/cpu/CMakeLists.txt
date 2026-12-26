@@ -54,6 +54,12 @@ warp_add_cpu_test(
 )
 
 warp_add_cpu_test(
+  NAME test_moe_layout
+  SOURCES test_moe_layout.cpp
+  LIBS warp_format
+)
+
+warp_add_cpu_test(
   NAME test_warp_convert
   SOURCES test_warp_convert.cpp
   LIBS warp_format warp_golden nlohmann_json::nlohmann_json
@@ -164,6 +170,18 @@ warp_add_cpu_test(
   NAME test_vmm_scratch_arena
   SOURCES test_vmm_scratch_arena.cpp
   LIBS warp_vmm_core
+)
+
+warp_add_cpu_test(
+  NAME test_vmm_moe_arena
+  SOURCES test_vmm_moe_arena.cpp
+  LIBS warp_vmm_core warp_core_host Threads::Threads
+)
+
+warp_add_cpu_test(
+  NAME test_moe_planner
+  SOURCES test_moe_planner.cpp
+  LIBS warp_kernels_host
 )
 
 warp_add_cpu_test(
@@ -286,4 +304,6 @@ add_custom_target(warp_tsan_tests
     test_warp_format
     test_warp_convert
     test_warp_verify
+    test_vmm_moe_arena
+    test_moe_planner
 )

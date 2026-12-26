@@ -25,6 +25,12 @@ from warp_golden.gdn_oracle import (
     DEFAULT_GDN_SEED,
     generate_gdn_ref_package,
 )
+from warp_golden.moe_oracle import (
+    DEFAULT_MOE_REPO_ID,
+    DEFAULT_MOE_REVISION,
+    DEFAULT_MOE_SEED,
+    generate_moe_ref_package,
+)
 from warp_golden.package import (
     DEFAULT_EMBED_ROWS,
     DEFAULT_QAT_REPO_ID,
@@ -292,6 +298,27 @@ def _build_parser() -> argparse.ArgumentParser:
         help=_HELP_REVISION_MANIFEST,
     )
 
+    gen_moe = subparsers.add_parser(
+        "generate-moe-ref",
+        help="Generate clean-room FP64/FP32 Phase 14 MoE routing, packing, and hybrid layer oracles.",
+    )
+    gen_moe.add_argument(
+        "--output",
+        default="",
+        help=_HELP_OUTPUT_DIR,
+    )
+    gen_moe.add_argument("--seed", type=int, default=DEFAULT_MOE_SEED, help=_HELP_RNG_SEED)
+    gen_moe.add_argument(
+        "--repo-id",
+        default=DEFAULT_MOE_REPO_ID,
+        help=_HELP_REPO_ID,
+    )
+    gen_moe.add_argument(
+        "--revision",
+        default=DEFAULT_MOE_REVISION,
+        help=_HELP_REVISION_MANIFEST,
+    )
+
     ver = subparsers.add_parser("verify", help="Verify an existing golden package.")
     ver.add_argument("package_dir", type=Path, help="Path to the golden package directory.")
 
@@ -437,6 +464,17 @@ def _run_generate_gdn_ref(args: argparse.Namespace) -> None:
     print(f"generated GDN reference golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
 
 
+def _run_generate_moe_ref(args: argparse.Namespace) -> None:
+    output_dir = _resolve_output_dir(args.output)
+    manifest = generate_moe_ref_package(
+        output_dir=output_dir,
+        seed=args.seed,
+        repo_id=args.repo_id,
+        revision=args.revision,
+    )
+    print(f"generated MoE reference golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
 def _run_verify(args: argparse.Namespace) -> None:
     manifest = verify_package(args.package_dir)
     print(f"verified golden package at {args.package_dir} ({len(manifest['tensors'])} tensors)")
@@ -450,6 +488,7 @@ def run_cli(argv: list[str]) -> int:
         "generate-attn": _run_generate_attn,
         "generate-quant-ref": _run_generate_quant_ref,
         "generate-gdn-ref": _run_generate_gdn_ref,
+        "generate-moe-ref": _run_generate_moe_ref,
         "extract-qat": _run_extract_qat,
         "capture-activations": _run_capture_activations,
         "capture-runner-eval": _run_capture_runner_eval,

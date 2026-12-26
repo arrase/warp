@@ -928,5 +928,165 @@ TEST(MemoryGovernorPolicyTest, PlanLoadUsesResolvedKvCodecAndAccountsRetainedRam
               static_cast<uint32_t>(WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE));
 }
 
+TEST(MemoryGovernorMoETest, ReclaimOrderPrioritizesVramElasticMoEBeforeVramElasticKv) {
+    const BudgetSnapshot b16 =
+        make_tier_budget_snapshot(mib(15852ULL), mib(15200ULL), mib(0ULL), 36U);
+    MemoryGovernorCore gov(b16);
+
+    const ModelFootprintSpec spec =
+        make_synthetic_moe_spec(static_cast<uint32_t>(WarpArchId::GEMMA4), gib(2ULL));
+    ASSERT_EQ(gov.register_model(make_record("m_p1", spec, WARP_MODEL_PRIORITY_P1,
+                                             ModelLifecycleState::VramActive, true, 500ULL)),
+              WARP_OK);
+    ASSERT_EQ(gov.register_model(make_record("m_p1_older_kv", spec, WARP_MODEL_PRIORITY_P1,
+                                             ModelLifecycleState::VramActive, true, 100ULL)),
+              WARP_OK);
+    ASSERT_EQ(gov.register_model(make_record("m_p2_kv", spec, WARP_MODEL_PRIORITY_P2,
+                                             ModelLifecycleState::VramActive, true, 900ULL)),
+              WARP_OK);
+
+    std::vector<std::string> reclaim_order;
+    auto make_arena = [&](std::string arena_id, std::string owner, ArenaAccountingClass cls,
+                          size_t& pages_avail) {
+        GovernorArenaDescriptor d{};
+        d.arena_id = std::move(arena_id);
+        d.owner_model_id = std::move(owner);
+        d.accounting_class = cls;
+        d.callbacks.mapped_pages_fn = [&pages_avail]() noexcept { return pages_avail; };
+        d.callbacks.reclaimable_pages_fn = [&pages_avail]() noexcept { return pages_avail; };
+        d.callbacks.reclaim_pages_fn = [&pages_avail, &reclaim_order,
+                                        tag = d.arena_id](size_t max_p) {
+            const size_t take = std::min(pages_avail, max_p);
+            pages_avail -= take;
+            if (take > 0U) {
+                reclaim_order.push_back(tag);
+            }
+            return take;
+        };
+        return d;
+    };
+
+    size_t p1_kv_pages = 4U;
+    size_t p1_moe_pages = 4U;
+    size_t p1_older_kv_pages = 4U;
+    size_t p2_kv_pages = 3U;
+
+    // Deliberately register ":va_kv" (alphabetically < ":va_moe") first!
+    ASSERT_EQ(gov.register_arena(make_arena("m_p1:va_kv", "m_p1",
+                                            ArenaAccountingClass::VramElasticKv, p1_kv_pages)),
+              WARP_OK);
+    ASSERT_EQ(gov.register_arena(make_arena("m_p1:va_moe", "m_p1",
+                                            ArenaAccountingClass::VramElasticMoE, p1_moe_pages)),
+              WARP_OK);
+    ASSERT_EQ(
+        gov.register_arena(make_arena("m_p1_older_kv:va_kv", "m_p1_older_kv",
+                                      ArenaAccountingClass::VramElasticKv, p1_older_kv_pages)),
+        WARP_OK);
+    ASSERT_EQ(gov.register_arena(make_arena("m_p2_kv:va_kv", "m_p2_kv",
+                                            ArenaAccountingClass::VramElasticKv, p2_kv_pages)),
+              WARP_OK);
+
+    // Request 7 pages: P2 KV (3 pages) first by rank, then P1 MoE (4 pages) strictly ahead of BOTH
+    // m_p1:va_kv (same model) and m_p1_older_kv:va_kv (older P1 KV)!
+    const size_t reclaimed = gov.reclaim_unpinned_pages_for_borrow(7U);
+    EXPECT_EQ(reclaimed, 7U);
+    ASSERT_EQ(reclaim_order.size(), 2U);
+    EXPECT_EQ(reclaim_order[0], "m_p2_kv:va_kv");
+    EXPECT_EQ(reclaim_order[1], "m_p1:va_moe");
+    EXPECT_EQ(p2_kv_pages, 0U);
+    EXPECT_EQ(p1_moe_pages, 0U);
+    EXPECT_EQ(p1_kv_pages, 4U);
+    EXPECT_EQ(p1_older_kv_pages, 4U);
+
+    // Reconcile includes live VramElasticMoE mapped pages in vram_moe_bytes & total committed.
+    p1_moe_pages = 50U;
+    const VramAccountingSnapshot acct = gov.reconcile_vram_accounting();
+    EXPECT_EQ(acct.vram_moe_bytes, 50ULL * kVmmPageBytes);
+    EXPECT_EQ(acct.vram_kv_mapped_bytes, 8ULL * kVmmPageBytes);
+    EXPECT_GE(acct.vram_total_committed_bytes, b16.vram_reserved_runtime_overhead_bytes +
+                                                   acct.vram_weights_bytes + acct.vram_moe_bytes);
+}
+
+TEST(MemoryGovernorMoETest, PlanEvictionsSkipsHostBackedMoEInParkingRamCost) {
+    BudgetSnapshot tight =
+        make_tier_budget_snapshot(mib(15852ULL), mib(14856ULL), mib(724ULL), 36U, 32ULL, 18ULL);
+    tight.host.ram_available_bytes = gib(16ULL);
+    tight.host.pinned_budget_bytes = gib(16ULL);
+
+    const ModelFootprintSpec moe_spec =
+        make_synthetic_moe_spec(static_cast<uint32_t>(WarpArchId::GEMMA4), mib(2336ULL));
+
+    // HYBRID_ELASTIC MoE victim: 2.28 GiB fixed weights, 8.5 GiB elastic VA_MoE, 11.97 GiB
+    // CudaPinned expert mirror already counted in host RAM (~12.30 GiB used -> ~3.70 GiB headroom).
+    RegisteredModelRecord hybrid_rec =
+        make_record("moe-hybrid", moe_spec, WARP_MODEL_PRIORITY_P1, ModelLifecycleState::VramActive,
+                    /*parkable=*/true, 100ULL, gib(1ULL));
+    hybrid_rec.active_config.profile = WARP_PROFILE_HYBRID_ELASTIC;
+    hybrid_rec.vram_weights_bytes = mib(2336ULL);
+    hybrid_rec.vram_moe_budget_bytes = mib(8704ULL); // 8.5 GiB
+    hybrid_rec.pinned_ram_bytes = mib(12258ULL);     // 11.97 GiB CudaPinned mirror
+
+    MemoryGovernorCore gov_hybrid(tight);
+    ASSERT_EQ(gov_hybrid.register_model(hybrid_rec), WARP_OK);
+
+    // Parking frees 2.28 + 8.5 + 1.0 = 11.78 GiB VRAM while charging ONLY 2.28 GiB fixed weights
+    // into parking_ram_cost (fits inside ~3.70 GiB RAM headroom without double-charging MoE!).
+    const ParkingPlan plan_hybrid = gov_hybrid.plan_evictions(gib(10ULL), 0ULL);
+    EXPECT_TRUE(plan_hybrid.sufficient);
+    ASSERT_EQ(plan_hybrid.victims_to_park.size(), 1U);
+    EXPECT_EQ(plan_hybrid.victims_to_park[0], "moe-hybrid");
+    EXPECT_GE(plan_hybrid.vram_freed_bytes, mib(2336ULL + 8704ULL + 1024ULL));
+    EXPECT_EQ(plan_hybrid.total_ram_needed_bytes, 0ULL);
+
+    // Negative control: FULL_RESIDENT model with 0 B pinned mirror under 6 GiB RAM headroom MUST
+    // charge full (fixed + MoE = 10.78 GiB) parking RAM cost and report insufficient!
+    BudgetSnapshot full_tight = tight;
+    full_tight.host.ram_available_bytes = gib(6ULL);
+    RegisteredModelRecord full_rec = hybrid_rec;
+    full_rec.model_id = "moe-full";
+    full_rec.active_config.profile = WARP_PROFILE_FULL_RESIDENT;
+    full_rec.pinned_ram_bytes = 0ULL;
+    MemoryGovernorCore gov_full(full_tight);
+    ASSERT_EQ(gov_full.register_model(full_rec), WARP_OK);
+
+    const ParkingPlan plan_full = gov_full.plan_evictions(gib(10ULL), 0ULL);
+    EXPECT_FALSE(plan_full.sufficient);
+    EXPECT_GT(plan_full.total_ram_needed_bytes, gib(4ULL));
+}
+
+TEST(MemoryGovernorMoETest, SubMinimumExplicitMoeBudgetNeverFlipsFeasibleViaEviction) {
+    BudgetSnapshot b24 =
+        make_tier_budget_snapshot(gib(24ULL), mib(22000ULL), mib(1026ULL), 84U, 32ULL, 16ULL);
+    MemoryGovernorCore gov(b24);
+
+    // Register an idle RAM_PARKED model occupying 10 GiB pinned RAM (0 B VRAM), so the incoming
+    // MoE load has deficits.vram_needed == 0ULL while deficits.pinned_needed > 0ULL.
+    const ModelFootprintSpec gemma = make_gemma4_12b_v02_spec();
+    RegisteredModelRecord pinned_victim = make_record("idle_pinned", gemma, WARP_MODEL_PRIORITY_P2,
+                                                      ModelLifecycleState::RamParked, true, 10ULL);
+    pinned_victim.pinned_ram_bytes = gib(10ULL);
+    ASSERT_EQ(gov.register_model(pinned_victim), WARP_OK);
+
+    ModelFootprintSpec moe =
+        make_synthetic_moe_spec(static_cast<uint32_t>(WarpArchId::GEMMA4), gib(2ULL));
+    moe.moe_layers = 30U;
+    moe.moe_num_experts = 128U;
+    moe.moe_blob_stride_bytes = 3346432ULL; // align_up_2m = 4 MiB minimum VA_MoE
+    moe.vram_experts_bytes = gib(12ULL);
+
+    warp_model_config_t cfg = make_model_cfg("moe_submin", 2U, 32768U);
+    cfg.moe_vram_budget_bytes = mib(2ULL); // Below 4 MiB minimum -> unrecoverable by eviction!
+
+    const LoadPlanOutcome plan = gov.plan_load_or_reconfig(moe, cfg);
+    EXPECT_FALSE(plan.ok());
+    EXPECT_EQ(plan.status, WARP_REFUSED_CAPACITY);
+    EXPECT_EQ(plan.feasibility.feasible, 0U);
+    EXPECT_EQ(plan.feasibility.infeasible_reason,
+              static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET));
+    EXPECT_GE(plan.feasibility.vram_deficit_bytes, mib(2ULL));
+    EXPECT_TRUE(plan.parking_plan.victims_to_park.empty());
+    EXPECT_TRUE(plan.parking_plan.victims_to_unload.empty());
+}
+
 } // namespace
 } // namespace warp::core

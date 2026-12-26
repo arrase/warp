@@ -694,12 +694,14 @@ static int test_phase13_struct_layouts_and_enums(void) {
     failures += check_cond("enum_infeasible_none_0", (uint32_t)WARP_INFEASIBLE_NONE == 0U);
 
     /* Flat zero-padding struct sizes and field offsets (in lockstep with warp_c_abi.cpp/sys.rs). */
-    failures += check_cond("feasibility_size_144", sizeof(warp_feasibility_t) == 144U);
-    failures += check_cond("model_config_size_56", sizeof(warp_model_config_t) == 56U);
-    failures += check_cond("model_load_result_size_208", sizeof(warp_model_load_result_t) == 208U);
-    failures += check_cond("model_info_size_304", sizeof(warp_model_info_t) == 304U);
-    failures += check_cond("engine_metrics_size_296", sizeof(warp_engine_metrics_t) == 296U);
+    failures += check_cond("feasibility_size_152", sizeof(warp_feasibility_t) == 152U);
+    failures += check_cond("model_config_size_64", sizeof(warp_model_config_t) == 64U);
+    failures += check_cond("model_load_result_size_216", sizeof(warp_model_load_result_t) == 216U);
+    failures += check_cond("model_info_size_320", sizeof(warp_model_info_t) == 320U);
+    failures += check_cond("engine_metrics_size_304", sizeof(warp_engine_metrics_t) == 304U);
 
+    failures += check_cond("feasibility_off_vram_moe_budget",
+                           offsetof(warp_feasibility_t, vram_moe_budget_bytes) == 144U);
     failures += check_cond("model_config_off_target_residency",
                            offsetof(warp_model_config_t, target_residency) == 40U);
     failures +=
@@ -708,6 +710,8 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_model_config_t, speculative) == 48U);
     failures +=
         check_cond("model_config_off_priority", offsetof(warp_model_config_t, priority) == 52U);
+    failures += check_cond("model_config_off_moe_vram_budget",
+                           offsetof(warp_model_config_t, moe_vram_budget_bytes) == 56U);
     failures += check_cond("model_load_result_off_vram_weights",
                            offsetof(warp_model_load_result_t, vram_weights_bytes) == 40U);
     failures += check_cond("model_load_result_off_feasibility",
@@ -718,16 +722,31 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_model_info_t, vram_weights_bytes) == 200U);
     failures += check_cond("model_info_off_host_parked",
                            offsetof(warp_model_info_t, host_parked_bytes) == 296U);
+    failures +=
+        check_cond("model_info_off_vram_moe", offsetof(warp_model_info_t, vram_moe_bytes) == 304U);
+    failures += check_cond("model_info_off_moe_hot_experts",
+                           offsetof(warp_model_info_t, moe_hot_experts) == 312U);
+    failures += check_cond("model_info_off_moe_total_experts",
+                           offsetof(warp_model_info_t, moe_total_experts) == 316U);
     failures += check_cond("engine_metrics_off_vram_scratch",
                            offsetof(warp_engine_metrics_t, vram_scratch_bytes) == 208U);
     failures += check_cond("engine_metrics_off_refused_capacity",
                            offsetof(warp_engine_metrics_t, refused_capacity_total) == 288U);
+    failures += check_cond("engine_metrics_off_vram_moe",
+                           offsetof(warp_engine_metrics_t, vram_moe_bytes) == 296U);
 
     /* Verify every evolved field is accessible under strict ISO C99. */
     {
+        warp_model_config_t cfg_evolved;
         warp_model_load_result_t res;
         warp_model_info_t info;
         warp_engine_metrics_t m;
+
+        (void)memset(&cfg_evolved, 0, sizeof(cfg_evolved));
+        cfg_evolved.struct_size = (uint32_t)sizeof(cfg_evolved);
+        cfg_evolved.moe_vram_budget_bytes = 8589934592ULL;
+        failures += check_cond("model_config_moe_field_c99",
+                               cfg_evolved.moe_vram_budget_bytes == 8589934592ULL);
 
         (void)memset(&res, 0, sizeof(res));
         res.struct_size = (uint32_t)sizeof(res);
@@ -735,12 +754,14 @@ static int test_phase13_struct_layouts_and_enums(void) {
         res.feasibility.max_achievable_context_tokens = 16384U;
         res.feasibility.models_to_park_count = 1U;
         res.feasibility.vram_deficit_bytes = 2097152ULL;
+        res.feasibility.vram_moe_budget_bytes = 4294967296ULL;
         failures += check_cond("feasibility_fields_c99",
                                res.feasibility.infeasible_reason ==
                                        (uint32_t)WARP_INFEASIBLE_PERSISTENT_SCRATCH &&
                                    res.feasibility.max_achievable_context_tokens == 16384U &&
                                    res.feasibility.models_to_park_count == 1U &&
-                                   res.feasibility.vram_deficit_bytes == 2097152ULL);
+                                   res.feasibility.vram_deficit_bytes == 2097152ULL &&
+                                   res.feasibility.vram_moe_budget_bytes == 4294967296ULL);
 
         (void)memset(&info, 0, sizeof(info));
         info.struct_size = (uint32_t)sizeof(info);
@@ -756,12 +777,16 @@ static int test_phase13_struct_layouts_and_enums(void) {
         info.vram_mmu_overhead_bytes = 8192ULL;
         info.pinned_driver_ram_overhead_bytes = 16384ULL;
         info.host_parked_bytes = 32768ULL;
+        info.vram_moe_bytes = 65536ULL;
+        info.moe_hot_experts = 96U;
+        info.moe_total_experts = 128U;
         failures += check_cond(
             "model_info_fields_c99",
             info.vram_kv_budget_bytes == 1024ULL && info.vram_gdn_bytes == 2048ULL &&
                 info.vram_graphs_bytes == 4096ULL && info.vram_mmu_overhead_bytes == 8192ULL &&
                 info.pinned_driver_ram_overhead_bytes == 16384ULL &&
-                info.host_parked_bytes == 32768ULL);
+                info.host_parked_bytes == 32768ULL && info.vram_moe_bytes == 65536ULL &&
+                info.moe_hot_experts == 96U && info.moe_total_experts == 128U);
 
         (void)memset(&m, 0, sizeof(m));
         m.struct_size = (uint32_t)sizeof(m);
@@ -776,6 +801,7 @@ static int test_phase13_struct_layouts_and_enums(void) {
         m.host_parked_current_bytes = 9ULL;
         m.host_parked_peak_bytes = 10ULL;
         m.refused_capacity_total = 11ULL;
+        m.vram_moe_bytes = 12ULL;
         failures += check_cond(
             "engine_metrics_fields_c99",
             m.vram_scratch_bytes == 1ULL && m.vram_cuda_graphs_reserved_bytes == 2ULL &&
@@ -783,7 +809,7 @@ static int test_phase13_struct_layouts_and_enums(void) {
                 m.vram_mmu_overhead_bytes == 5ULL && m.pinned_driver_ram_overhead_bytes == 6ULL &&
                 m.vram_reservoir_used_bytes == 7ULL && m.vram_reservoir_free_bytes == 8ULL &&
                 m.host_parked_current_bytes == 9ULL && m.host_parked_peak_bytes == 10ULL &&
-                m.refused_capacity_total == 11ULL);
+                m.refused_capacity_total == 11ULL && m.vram_moe_bytes == 12ULL);
     }
 
     return failures;

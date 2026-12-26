@@ -33,27 +33,35 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(size_of::<sys::warp_event_t>(), 64);
     assert_eq!(align_of::<sys::warp_event_t>(), 64);
     assert_eq!(size_of::<sys::warp_format_header_info_t>(), 64);
-    assert_eq!(size_of::<sys::warp_feasibility_t>(), 144);
+    assert_eq!(size_of::<sys::warp_feasibility_t>(), 152);
     assert_eq!(align_of::<sys::warp_feasibility_t>(), 8);
-    assert_eq!(size_of::<sys::warp_model_config_t>(), 56);
+    assert_eq!(size_of::<sys::warp_model_config_t>(), 64);
     assert_eq!(align_of::<sys::warp_model_config_t>(), 8);
-    assert_eq!(size_of::<sys::warp_model_load_result_t>(), 208);
+    assert_eq!(size_of::<sys::warp_model_load_result_t>(), 216);
     assert_eq!(align_of::<sys::warp_model_load_result_t>(), 8);
-    assert_eq!(size_of::<sys::warp_model_info_t>(), 304);
+    assert_eq!(size_of::<sys::warp_model_info_t>(), 320);
     assert_eq!(align_of::<sys::warp_model_info_t>(), 8);
-    assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 296);
+    assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 304);
     assert_eq!(align_of::<sys::warp_engine_metrics_t>(), 8);
-    assert_eq!(size_of::<sys::warp_feasibility_model_spec_t>(), 136);
+    assert_eq!(size_of::<sys::warp_feasibility_model_spec_t>(), 160);
     assert_eq!(align_of::<sys::warp_feasibility_model_spec_t>(), 8);
     assert_eq!(size_of::<sys::warp_feasibility_budget_t>(), 160);
     assert_eq!(align_of::<sys::warp_feasibility_budget_t>(), 8);
 
     assert_eq!(offset_of!(sys::warp_feasibility_t, vram_weights_bytes), 40);
     assert_eq!(offset_of!(sys::warp_feasibility_t, ram_deficit_bytes), 136);
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_t, vram_moe_budget_bytes),
+        144
+    );
     assert_eq!(offset_of!(sys::warp_model_config_t, target_residency), 40);
     assert_eq!(offset_of!(sys::warp_model_config_t, kv_codec), 44);
     assert_eq!(offset_of!(sys::warp_model_config_t, speculative), 48);
     assert_eq!(offset_of!(sys::warp_model_config_t, priority), 52);
+    assert_eq!(
+        offset_of!(sys::warp_model_config_t, moe_vram_budget_bytes),
+        56
+    );
     assert_eq!(
         offset_of!(sys::warp_model_load_result_t, vram_weights_bytes),
         40
@@ -62,6 +70,9 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(offset_of!(sys::warp_model_info_t, is_mlocked), 196);
     assert_eq!(offset_of!(sys::warp_model_info_t, vram_weights_bytes), 200);
     assert_eq!(offset_of!(sys::warp_model_info_t, host_parked_bytes), 296);
+    assert_eq!(offset_of!(sys::warp_model_info_t, vram_moe_bytes), 304);
+    assert_eq!(offset_of!(sys::warp_model_info_t, moe_hot_experts), 312);
+    assert_eq!(offset_of!(sys::warp_model_info_t, moe_total_experts), 316);
     assert_eq!(
         offset_of!(sys::warp_engine_metrics_t, vram_scratch_bytes),
         208
@@ -70,6 +81,7 @@ fn c_abi_status_messages_and_event_layout() {
         offset_of!(sys::warp_engine_metrics_t, refused_capacity_total),
         288
     );
+    assert_eq!(offset_of!(sys::warp_engine_metrics_t, vram_moe_bytes), 296);
     assert_eq!(
         offset_of!(sys::warp_feasibility_model_spec_t, vram_weights_bytes),
         104
@@ -77,6 +89,22 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(
         offset_of!(sys::warp_feasibility_model_spec_t, host_ram_bytes),
         128
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, vram_experts_bytes),
+        136
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, moe_layers),
+        144
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, moe_num_experts),
+        148
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, moe_blob_stride_bytes),
+        152
     );
     assert_eq!(
         offset_of!(sys::warp_feasibility_budget_t, vram_total_bytes),

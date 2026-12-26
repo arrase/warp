@@ -175,6 +175,10 @@ struct ModelAdmissionRecord {
 
 struct ModelMemoryUsage {
     uint64_t vram_weights_bytes = 0ULL;
+    uint64_t vram_moe_bytes = 0ULL;
+    uint64_t vram_moe_budget_bytes = 0ULL;
+    uint32_t moe_hot_experts = 0U;
+    uint32_t moe_total_experts = 0U;
     uint64_t vram_kv_bytes = 0ULL;
     uint64_t vram_kv_budget_bytes = 0ULL;
     uint64_t vram_gdn_bytes = 0ULL;
@@ -216,6 +220,7 @@ struct ModelLoadPayload {
     uint32_t kv_codec = WARP_KV_CODEC_AUTO;
     uint32_t speculative = WARP_SPECULATIVE_AUTO;
     uint32_t priority = WARP_MODEL_PRIORITY_AUTO;
+    uint64_t moe_vram_budget_bytes = 0ULL;
     warp_model_load_result_t result{};
 };
 

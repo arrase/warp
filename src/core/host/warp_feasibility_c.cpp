@@ -14,7 +14,7 @@ namespace {
 
 static_assert(std::is_standard_layout_v<warp_feasibility_model_spec_t>);
 static_assert(std::is_trivially_copyable_v<warp_feasibility_model_spec_t>);
-static_assert(sizeof(warp_feasibility_model_spec_t) == 136U);
+static_assert(sizeof(warp_feasibility_model_spec_t) == 160U);
 static_assert(offsetof(warp_feasibility_model_spec_t, struct_size) == 0U);
 static_assert(offsetof(warp_feasibility_model_spec_t, arch_id) == 4U);
 static_assert(offsetof(warp_feasibility_model_spec_t, pipeline_kind) == 8U);
@@ -27,6 +27,10 @@ static_assert(offsetof(warp_feasibility_model_spec_t, vram_weights_bytes) == 104
 static_assert(offsetof(warp_feasibility_model_spec_t, vram_weights_tied_bf16_bytes) == 112U);
 static_assert(offsetof(warp_feasibility_model_spec_t, pinned_embed_bytes) == 120U);
 static_assert(offsetof(warp_feasibility_model_spec_t, host_ram_bytes) == 128U);
+static_assert(offsetof(warp_feasibility_model_spec_t, vram_experts_bytes) == 136U);
+static_assert(offsetof(warp_feasibility_model_spec_t, moe_layers) == 144U);
+static_assert(offsetof(warp_feasibility_model_spec_t, moe_num_experts) == 148U);
+static_assert(offsetof(warp_feasibility_model_spec_t, moe_blob_stride_bytes) == 152U);
 
 static_assert(std::is_standard_layout_v<warp_feasibility_budget_t>);
 static_assert(std::is_trivially_copyable_v<warp_feasibility_budget_t>);
@@ -43,7 +47,7 @@ static_assert(offsetof(warp_feasibility_budget_t, persistent_scratch_used_bytes)
 
 static_assert(std::is_standard_layout_v<warp_feasibility_t>);
 static_assert(std::is_trivially_copyable_v<warp_feasibility_t>);
-static_assert(sizeof(warp_feasibility_t) == 144U);
+static_assert(sizeof(warp_feasibility_t) == 152U);
 static_assert(offsetof(warp_feasibility_t, feasible) == 0U);
 static_assert(offsetof(warp_feasibility_t, infeasible_reason) == 4U);
 static_assert(offsetof(warp_feasibility_t, max_achievable_context_tokens) == 8U);
@@ -51,6 +55,7 @@ static_assert(offsetof(warp_feasibility_t, models_to_park_count) == 32U);
 static_assert(offsetof(warp_feasibility_t, vram_weights_bytes) == 40U);
 static_assert(offsetof(warp_feasibility_t, vram_deficit_bytes) == 96U);
 static_assert(offsetof(warp_feasibility_t, ram_deficit_bytes) == 136U);
+static_assert(offsetof(warp_feasibility_t, vram_moe_budget_bytes) == 144U);
 
 template <typename Fn> [[nodiscard]] warp_status_t feasibility_ffi_guard(Fn&& fn) noexcept {
     try {

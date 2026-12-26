@@ -1,4 +1,5 @@
 #include "warp/hash.hpp"
+#include "warp/moe_layout.hpp"
 #include "warp/warp_convert.hpp"
 #include "warp/warp_format.hpp"
 #include "warp/warp_verify.hpp"
@@ -9,9 +10,11 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
@@ -1028,6 +1031,310 @@ TEST(WarpVerifyNegativeTest, Qwen35Nvfp4ScaleAuditGlobalScaleReadoutAndEmbedPlac
                      m["readout_codes"].erase(0);
                      m["readout_token_ids"].erase(0);
                  });
+}
+
+void write_synthetic_moe_warp(const std::filesystem::path& path, WarpArchId arch_id,
+                              const MoeExpertBlobLayout& layout,
+                              std::span<const std::byte> experts_payload,
+                              std::span<const float> experts_scales,
+                              std::span<const std::byte> prof_bytes, bool include_scales_section,
+                              bool include_prof_section = true) {
+    const std::string tok_json = R"({"version":"1.0","model":{"type":"BPE","vocab":{"a":0}}})";
+    const std::vector<std::byte> emb_bytes(16U * 128U * 2U, std::byte{0x11});
+    const std::vector<std::byte> dense_bytes(128U * 2U, std::byte{0x22});
+
+    WarpTensorIndex idx;
+    idx.schema_version = 1U;
+    WarpTensorDesc emb;
+    emb.name = "model.language_model.embed_tokens.weight";
+    emb.section = "embeddings";
+    emb.codec = WarpCodec::BF16;
+    emb.shape = {16U, 128U};
+    emb.data_offset = 0ULL;
+    emb.data_size = emb_bytes.size();
+    WarpTensorDesc norm;
+    norm.name = "model.language_model.norm.weight";
+    norm.section = "dense";
+    norm.codec = WarpCodec::BF16;
+    norm.shape = {128U};
+    norm.data_offset = 0ULL;
+    norm.data_size = dense_bytes.size();
+    idx.tensors = {emb, norm};
+
+    const std::string idx_text = serialize_tensor_index(idx);
+    const std::string layout_text = serialize_moe_layout_json(layout);
+    const auto scales_bytes = std::as_bytes(experts_scales);
+
+    nlohmann::json footprint{
+        {"meta", 0ULL},
+        {"tokenizer", tok_json.size()},
+        {"tensors.index", idx_text.size()},
+        {std::string(kSectionExpertsLayout), layout_text.size()},
+        {"embeddings", emb_bytes.size()},
+        {"dense", dense_bytes.size()},
+        {std::string(kSectionExperts), experts_payload.size()},
+    };
+    if (include_scales_section) {
+        footprint[std::string(kSectionExpertsScales)] = scales_bytes.size();
+    }
+    if (include_prof_section) {
+        footprint[std::string(kSectionExpertsProf)] = prof_bytes.size();
+    }
+
+    nlohmann::json meta_doc{
+        {"schema_version", 1},
+        {"model_id", "moe-verify-test"},
+        {"arch", warp_arch_name(arch_id)},
+        {"embed_placement", "vram"},
+        {"footprint", std::move(footprint)},
+    };
+    std::string meta_text;
+    uint64_t meta_size = 0;
+    for (int iter = 0; iter < 8; ++iter) {
+        meta_doc["footprint"]["meta"] = meta_size;
+        meta_text = meta_doc.dump(2) + "\n";
+        if (meta_text.size() == meta_size) {
+            break;
+        }
+        meta_size = meta_text.size();
+    }
+    ASSERT_EQ(meta_text.size(), meta_size);
+
+    auto writer_res = WarpWriter::create(path, arch_id);
+    ASSERT_TRUE(writer_res.ok()) << writer_res.error;
+    WarpWriter& writer = *writer_res.value;
+
+    ASSERT_TRUE(
+        writer.write_section("meta", kWarpAlign4K, std::as_bytes(std::span<const char>(meta_text)))
+            .ok());
+    ASSERT_TRUE(writer
+                    .write_section("tokenizer", kWarpAlign4K,
+                                   std::as_bytes(std::span<const char>(tok_json)))
+                    .ok());
+    ASSERT_TRUE(writer
+                    .write_section("tensors.index", kWarpAlign4K,
+                                   std::as_bytes(std::span<const char>(idx_text)))
+                    .ok());
+    ASSERT_TRUE(writer
+                    .write_section(kSectionExpertsLayout, kWarpAlign4K,
+                                   std::as_bytes(std::span<const char>(layout_text)))
+                    .ok());
+    if (include_scales_section) {
+        ASSERT_TRUE(writer.write_section(kSectionExpertsScales, kWarpAlign4K, scales_bytes).ok());
+    }
+    if (include_prof_section) {
+        ASSERT_TRUE(writer.write_section(kSectionExpertsProf, kWarpAlign4K, prof_bytes).ok());
+    }
+    ASSERT_TRUE(writer.write_section("embeddings", kWarpAlign2M, emb_bytes).ok());
+    ASSERT_TRUE(writer.write_section("dense", kWarpAlign2M, dense_bytes).ok());
+    ASSERT_TRUE(writer.write_section(kSectionExperts, kWarpAlign2M, experts_payload).ok());
+    ASSERT_TRUE(writer.finalize().ok());
+}
+
+TEST(WarpVerifyMoeTest, PositiveAndNegativeInt4AndNvfp4MoeAudits) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    // ---- 1. INT4_SYM_G32 MoE fixture (H=128, I=64 -> non-zero tail_pad_bytes = 2560 B) ----
+    const auto int4_layout_res =
+        compute_moe_blob_layout(WarpCodec::INT4_SYM_G32, MoeActivation::GeGlu,
+                                MoeRouterPolicy::PreNormScaledSoftmax, 2U, 4U, 2U, 128U, 64U, true);
+    ASSERT_TRUE(int4_layout_res.ok()) << int4_layout_res.error;
+    const MoeExpertBlobLayout& int4_layout = *int4_layout_res.value;
+    ASSERT_GT(int4_layout.tail_pad_bytes, 0ULL);
+
+    const auto int4_prof_res = make_uniform_moe_profile(2U, 4U);
+    ASSERT_TRUE(int4_prof_res.ok());
+    const auto int4_prof_bytes = serialize_moe_prof(*int4_prof_res.value);
+    ASSERT_TRUE(int4_prof_bytes.ok());
+
+    std::vector<std::byte> int4_experts(static_cast<size_t>(int4_layout.total_experts_bytes),
+                                        std::byte{0});
+    for (uint32_t l = 0U; l < int4_layout.num_layers; ++l) {
+        for (uint32_t e = 0U; e < int4_layout.num_experts; ++e) {
+            const size_t base = static_cast<size_t>(int4_layout.expert_blob_offset(l, e));
+            std::memset(int4_experts.data() + base, 0x88,
+                        static_cast<size_t>(int4_layout.payload_bytes));
+        }
+    }
+
+    const auto int4_base = tmp.path / "moe_int4_valid.warp";
+    write_synthetic_moe_warp(int4_base, WarpArchId::GEMMA4, int4_layout, int4_experts, {},
+                             *int4_prof_bytes.value, false);
+    ASSERT_TRUE(verify_warp_file(int4_base, VerifyOptions{.quick = true}).valid);
+    ASSERT_TRUE(verify_warp_file(int4_base, VerifyOptions{.quick = false}).valid);
+
+    // 1a. Misaligned blob_stride_bytes in experts.layout -> fails quick and full.
+    {
+        std::string bad_layout = serialize_moe_layout_json(int4_layout);
+        const std::string from =
+            std::format("\"blob_stride_bytes\": {}", int4_layout.blob_stride_bytes);
+        const std::string to = std::format("\"blob_stride_bytes\": {}", int4_layout.payload_bytes);
+        const size_t pos = bad_layout.find(from);
+        ASSERT_NE(pos, std::string::npos);
+        bad_layout.replace(pos, from.size(), to);
+
+        const auto p = tmp.path / "moe_misaligned_stride.warp";
+        rewrite_warp_replacing_section(int4_base, p, kSectionExpertsLayout,
+                                       std::as_bytes(std::span<const char>(bad_layout)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("4096"), std::string::npos) << rep.errors[0];
+    }
+
+    // 1b. Non-zero byte in expert tail_pad_bytes (with recomputed SHA-256) -> fails full.
+    {
+        std::vector<std::byte> bad_experts = int4_experts;
+        const size_t pad_off = static_cast<size_t>(int4_layout.expert_blob_offset(1U, 3U) +
+                                                   int4_layout.payload_bytes + 17ULL);
+        bad_experts[pad_off] = std::byte{0x42U};
+
+        const auto p = tmp.path / "moe_nonzero_tail_pad.warp";
+        rewrite_warp_replacing_section(int4_base, p, kSectionExperts, bad_experts);
+        EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("tail padding"), std::string::npos) << full.errors[0];
+    }
+
+    // 1c. Unexpected experts.scales section on INT4_SYM_G32 MoE -> fails.
+    {
+        const std::vector<float> bogus_scales(24U, 1.0F);
+        const auto p = tmp.path / "moe_int4_unexpected_scales.warp";
+        write_synthetic_moe_warp(p, WarpArchId::GEMMA4, int4_layout, int4_experts, bogus_scales,
+                                 *int4_prof_bytes.value, true);
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("experts.scales"), std::string::npos) << rep.errors[0];
+    }
+
+    // 1d. Corrupted / wrong-shape / missing experts.prof -> fails.
+    {
+        std::vector<std::byte> bad_magic = *int4_prof_bytes.value;
+        bad_magic[0] = std::byte{'Z'};
+        const auto p = tmp.path / "moe_bad_prof_magic.warp";
+        rewrite_warp_replacing_section(int4_base, p, kSectionExpertsProf, bad_magic);
+        EXPECT_FALSE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+    }
+    {
+        const auto wrong_prof = make_uniform_moe_profile(3U, 4U);
+        ASSERT_TRUE(wrong_prof.ok());
+        const auto wrong_bytes = serialize_moe_prof(*wrong_prof.value);
+        ASSERT_TRUE(wrong_bytes.ok());
+        const auto p = tmp.path / "moe_wrong_prof_shape.warp";
+        rewrite_warp_replacing_section(int4_base, p, kSectionExpertsProf, *wrong_bytes.value);
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("experts.prof shape"), std::string::npos) << rep.errors[0];
+    }
+    {
+        const auto p = tmp.path / "moe_missing_prof.warp";
+        write_synthetic_moe_warp(p, WarpArchId::GEMMA4, int4_layout, int4_experts, {}, {}, false,
+                                 false);
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("experts.prof"), std::string::npos) << rep.errors[0];
+    }
+
+    // ---- 2. NVFP4_PLANES MoE fixture (H=256, I=256 -> 0 B tail_pad, UE4M3 scales + experts.scales) ----
+    const auto nvfp4_layout_res =
+        compute_moe_blob_layout(WarpCodec::NVFP4_PLANES, MoeActivation::SwiGlu,
+                                MoeRouterPolicy::SoftmaxTopK, 2U, 2U, 1U, 256U, 256U, true);
+    ASSERT_TRUE(nvfp4_layout_res.ok()) << nvfp4_layout_res.error;
+    const MoeExpertBlobLayout& nvfp4_layout = *nvfp4_layout_res.value;
+    ASSERT_EQ(nvfp4_layout.tail_pad_bytes, 0ULL);
+
+    const auto nvfp4_prof_res = make_uniform_moe_profile(2U, 2U);
+    ASSERT_TRUE(nvfp4_prof_res.ok());
+    const auto nvfp4_prof_bytes = serialize_moe_prof(*nvfp4_prof_res.value);
+    ASSERT_TRUE(nvfp4_prof_bytes.ok());
+
+    const std::vector<float> valid_scales(
+        static_cast<size_t>(nvfp4_layout.num_layers * nvfp4_layout.num_experts *
+                            kWarpMoeNvfp4GlobalScalesPerExpert),
+        0.025F);
+    std::vector<std::byte> nvfp4_experts(static_cast<size_t>(nvfp4_layout.total_experts_bytes),
+                                         std::byte{kWarpNvfp4ScaleUnit});
+    // Place valid UE4M3 boundary values 0x00 and 0x7E in scale planes -> must PASS.
+    nvfp4_experts[static_cast<size_t>(nvfp4_layout.gate_scales_offset)] =
+        std::byte{kWarpNvfp4ScaleZero};
+    nvfp4_experts[static_cast<size_t>(nvfp4_layout.down_scales_offset +
+                                      nvfp4_layout.down_scales_bytes - 1ULL)] =
+        std::byte{kWarpNvfp4ScaleMax};
+
+    const auto nvfp4_base = tmp.path / "moe_nvfp4_valid.warp";
+    write_synthetic_moe_warp(nvfp4_base, WarpArchId::QWEN4EXP, nvfp4_layout, nvfp4_experts,
+                             valid_scales, *nvfp4_prof_bytes.value, true);
+    ASSERT_TRUE(verify_warp_file(nvfp4_base, VerifyOptions{.quick = true}).valid);
+    ASSERT_TRUE(verify_warp_file(nvfp4_base, VerifyOptions{.quick = false}).valid);
+
+    // 2a. Illegal UE4M3 scale byte (> 0x7E) inside experts (0x7F in gate_up.scales, 0x80 and 0xFF
+    //     in down.scales) with valid recomputed SHA-256 -> passes quick, FAILS full!
+    struct BadExpertScaleCase {
+        std::string_view tag;
+        uint64_t offset;
+        uint8_t value;
+        std::string_view hex_str;
+    };
+    const uint64_t exp11 = nvfp4_layout.expert_blob_offset(1U, 1U);
+    const std::array<BadExpertScaleCase, 3> bad_exp_scales{{
+        {"gate_up_0x7f", exp11 + nvfp4_layout.gate_scales_offset + 7ULL, 0x7FU, "0x7F"},
+        {"down_0x80", exp11 + nvfp4_layout.down_scales_offset + 3ULL, 0x80U, "0x80"},
+        {"down_0xff", exp11 + nvfp4_layout.down_scales_offset + nvfp4_layout.down_scales_bytes - 1U,
+         0xFFU, "0xFF"},
+    }};
+    for (const auto& c : bad_exp_scales) {
+        std::vector<std::byte> bad_experts = nvfp4_experts;
+        bad_experts[static_cast<size_t>(c.offset)] = std::byte{c.value};
+        const auto p = tmp.path / ("moe_nvfp4_bad_" + std::string(c.tag) + ".warp");
+        rewrite_warp_replacing_section(nvfp4_base, p, kSectionExperts, bad_experts);
+
+        EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid) << c.tag;
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid) << c.tag;
+        ASSERT_FALSE(full.errors.empty()) << c.tag;
+        EXPECT_NE(full.errors[0].find(c.hex_str), std::string::npos)
+            << c.tag << ": " << full.errors[0];
+    }
+
+    // 2b. Invalid experts.scales values (0.0, -1.0, NaN, +Inf) -> fails quick & full.
+    for (const float bad_s : {0.0F, -1.0F, std::numeric_limits<float>::quiet_NaN(),
+                              std::numeric_limits<float>::infinity()}) {
+        std::vector<float> bad_scales = valid_scales;
+        bad_scales[5] = bad_s;
+        const auto p = tmp.path / "moe_nvfp4_bad_global_scale.warp";
+        rewrite_warp_replacing_section(nvfp4_base, p, kSectionExpertsScales,
+                                       std::as_bytes(std::span<const float>(bad_scales)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("experts.scales"), std::string::npos) << rep.errors[0];
+    }
+
+    // 2c. Missing experts.scales on NVFP4_PLANES and mismatched experts byte length -> fails.
+    {
+        const auto p = tmp.path / "moe_nvfp4_missing_scales.warp";
+        write_synthetic_moe_warp(p, WarpArchId::QWEN4EXP, nvfp4_layout, nvfp4_experts, {},
+                                 *nvfp4_prof_bytes.value, false);
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("experts.scales"), std::string::npos) << rep.errors[0];
+    }
+    {
+        const auto truncated_experts = std::span<const std::byte>(nvfp4_experts)
+                                           .subspan(0U, nvfp4_experts.size() - kWarpAlign4K);
+        const auto p = tmp.path / "moe_nvfp4_wrong_experts_size.warp";
+        rewrite_warp_replacing_section(nvfp4_base, p, kSectionExperts, truncated_experts);
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("total_experts_bytes"), std::string::npos) << rep.errors[0];
+    }
 }
 
 } // namespace

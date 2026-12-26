@@ -2,6 +2,7 @@ add_library(warp_vmm_core STATIC
   vmm_reservoir.cpp
   vmm_virtual_arena.cpp
   vmm_kv_arena.cpp
+  vmm_moe_arena.cpp
   vmm_scratch_arena.cpp
 )
 target_include_directories(warp_vmm_core

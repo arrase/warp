@@ -3,6 +3,7 @@
 #include "warp/attn/attn_types.hpp"
 #include "warp/checked_math.hpp"
 #include "warp/gdn/gdn_types.hpp"
+#include "warp/moe_layout.hpp"
 #include "warp/safetensors.hpp"
 #include "warp/sampling/sampling_gpu.hpp"
 #include "warp/sampling/sampling_types.hpp"
@@ -449,7 +450,9 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
     if (out.readout == 0ULL) {
         (void)read_json_u64(fp, "readout", out.readout);
     }
-    (void)read_json_u64(fp, "experts", out.experts);
+    if (out.experts == 0ULL) {
+        (void)read_json_u64(fp, "experts", out.experts);
+    }
     if (uint64_t hr = 0ULL; read_json_u64(fp, "host_ram", hr)) {
         out.host_ram += hr;
     }
@@ -460,7 +463,6 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
 
 [[nodiscard]] uint64_t compute_tied_bf16_vram_weights(const ModelFootprintSpec& spec,
                                                       const MetaFootprintBytes& fp,
-                                                      uint64_t experts_vram,
                                                       uint64_t embed_vram) noexcept {
     uint64_t dense_without_lm = fp.dense;
     if (fp.lm_head > 0ULL && fp.dense > fp.lm_head) {
@@ -476,7 +478,7 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
     }
     const uint64_t dense_tied_vram =
         (dense_without_lm > 0ULL) ? round_up_u64(dense_without_lm, kVmmPageBytes) : 0ULL;
-    return dense_tied_vram + experts_vram + embed_vram;
+    return dense_tied_vram + embed_vram;
 }
 
 [[nodiscard]] bool populate_footprint_vram_layout(const MetaFootprintBytes& fp,
@@ -485,6 +487,8 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
                                                   ModelFootprintSpec& spec) noexcept {
     // Match live VirtualArena packing with 0 B drift:
     // - dense + readout share one contiguous 2 MiB-aligned VirtualArena (readout aligned to 4 KiB).
+    // - experts live in their own elastic VA_MoE arena (stored in spec.vram_experts_bytes, kept
+    //   strictly separate from fixed spec.vram_weights_bytes).
     // - embeddings live either in PortableMapped pinned RAM (4 KiB aligned) or their own 2 MiB
     //   VirtualArena when embed_placement == "vram" or FORCE_TIED_BF16_LM_HEAD is active.
     uint64_t dense_arena_raw = fp.dense;
@@ -496,30 +500,28 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
     }
     const uint64_t dense_arena_vram =
         (dense_arena_raw > 0ULL) ? round_up_u64(dense_arena_raw, kVmmPageBytes) : 0ULL;
-    const uint64_t experts_vram =
-        (fp.experts > 0ULL) ? round_up_u64(fp.experts, kVmmPageBytes) : 0ULL;
     const uint64_t embed_vram = (fp.embed > 0ULL) ? round_up_u64(fp.embed, kVmmPageBytes) : 0ULL;
+    spec.vram_experts_bytes = (fp.experts > 0ULL) ? round_up_u64(fp.experts, kVmmPageBytes) : 0ULL;
 
     if (embed_placement == "vram") {
-        spec.vram_weights_bytes = dense_arena_vram + experts_vram + embed_vram;
+        spec.vram_weights_bytes = dense_arena_vram + embed_vram;
         spec.vram_weights_tied_bf16_bytes = spec.vram_weights_bytes;
         spec.pinned_embed_bytes = 0ULL;
         return true;
     }
 
-    spec.vram_weights_bytes = dense_arena_vram + experts_vram;
+    spec.vram_weights_bytes = dense_arena_vram;
     spec.pinned_embed_bytes = (fp.embed > 0ULL) ? align_up_u64(fp.embed, kPageAlign4K) : 0ULL;
     if (!spec.stateless_readout && tie_word_embeddings && fp.embed > 0ULL) {
-        spec.vram_weights_tied_bf16_bytes =
-            compute_tied_bf16_vram_weights(spec, fp, experts_vram, embed_vram);
+        spec.vram_weights_tied_bf16_bytes = compute_tied_bf16_vram_weights(spec, fp, embed_vram);
     }
     return true;
 }
 
 [[nodiscard]] Result<ModelFootprintSpec>
 parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, uint64_t dense_override,
-                     uint64_t embed_override, uint64_t lm_head_override,
-                     uint64_t readout_override) {
+                     uint64_t embed_override, uint64_t lm_head_override, uint64_t readout_override,
+                     uint64_t experts_override = 0ULL) {
     const nlohmann::json meta = nlohmann::json::parse(meta_json, nullptr, false);
     if (meta.is_discarded() || !meta.is_object()) {
         return Result<ModelFootprintSpec>::failure("invalid .warp meta JSON object");
@@ -544,6 +546,7 @@ parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, uint64_t dens
         .embed = embed_override,
         .lm_head = lm_head_override,
         .readout = readout_override,
+        .experts = experts_override,
     };
     read_footprint_bytes(meta, fp);
 
@@ -947,9 +950,11 @@ struct ActiveEvalParams {
     uint32_t eval_lm_head_micro_batch = kDefaultEvalLmHeadMicroBatch;
     bool prefix_cache = true;
     uint64_t vram_weights = 0ULL;
+    uint64_t vram_moe = 0ULL;
     uint64_t vram_gdn = 0ULL;
     uint64_t pinned_embed = 0ULL;
     uint64_t gdn_snap_pinned = 0ULL;
+    uint64_t pinned_moe = 0ULL;
     uint64_t arena_avail_with_park = 0ULL;
     uint64_t vram_available = 0ULL;
 };
@@ -966,11 +971,12 @@ struct ActiveEvalParams {
     const PersistentAndStagingSizes ps = compute_persistent_and_staging(
         p.spec, p.kv_geom, p.max_batch, ctx, p.max_chunk_tokens, p.eval_lm_head_micro_batch);
     res.persistent_scratch_bytes = ps.persistent_scratch_bytes;
-    res.pinned_total_bytes = p.pinned_embed + p.gdn_snap_pinned + ps.pinned_staging_bytes;
+    res.pinned_total_bytes =
+        p.pinned_embed + p.gdn_snap_pinned + p.pinned_moe + ps.pinned_staging_bytes;
     res.vram_mmu_bytes = pinned_mmu_vram_overhead_bytes(res.pinned_total_bytes);
     res.driver_ram_bytes = pinned_driver_ram_overhead_bytes(res.pinned_total_bytes);
 
-    res.vram_total_required = p.vram_weights + res.vram_kv_bytes + p.vram_gdn +
+    res.vram_total_required = p.vram_weights + p.vram_moe + res.vram_kv_bytes + p.vram_gdn +
                               p.budget.vram_reserved_runtime_overhead_bytes + res.vram_mmu_bytes;
     res.vram_deficit = sat_sub_u64(res.vram_total_required, p.vram_available);
     res.vram_ok = (res.vram_deficit == 0ULL);
@@ -1088,7 +1094,8 @@ struct ActiveEvalParams {
         return native_ctx;
     }
     uint64_t max_stage_bytes = std::numeric_limits<uint64_t>::max();
-    const uint64_t base_pinned = p.pinned_embed + p.gdn_snap_pinned + ps1.pinned_fixed_bytes;
+    const uint64_t base_pinned =
+        p.pinned_embed + p.gdn_snap_pinned + p.pinned_moe + ps1.pinned_fixed_bytes;
     if (p.budget.host.pinned_budget_bytes > 0ULL) {
         const uint64_t pinned_rem =
             sat_sub_u64(p.budget.host.pinned_budget_bytes, p.budget.host.pinned_used_bytes);
@@ -1177,8 +1184,8 @@ struct ActiveEvalParams {
         return native_ctx;
     }
     const EvalContextCheck check1 = evaluate_active_at_ctx(p, 1U);
-    const uint64_t kv_vram_avail =
-        sat_sub_u64(p.arena_avail_with_park, p.vram_weights + p.vram_gdn + check1.vram_mmu_bytes);
+    const uint64_t kv_vram_avail = sat_sub_u64(
+        p.arena_avail_with_park, p.vram_weights + p.vram_moe + p.vram_gdn + check1.vram_mmu_bytes);
     const uint64_t total_kv_pages = kv_vram_avail / kVmmPageBytes;
 
     const bool has_swa_ring = p.kv_geom.swa.active && p.kv_geom.swa.ring_capacity_tokens > 0U &&
@@ -1263,6 +1270,7 @@ struct FeasibilityRequest {
     uint32_t eval_mb = kDefaultEvalLmHeadMicroBatch;
     uint32_t req_codec = static_cast<uint32_t>(WARP_KV_CODEC_AUTO);
     uint32_t req_spec = static_cast<uint32_t>(WARP_SPECULATIVE_AUTO);
+    uint64_t moe_vram_budget_bytes = 0ULL;
     warp_residency_t target_residency = WARP_RESIDENCY_VRAM_ACTIVE;
     warp_kv_codec_t resolved_codec = WARP_KV_CODEC_BF16;
     warp_speculative_mode_t resolved_spec = WARP_SPECULATIVE_DISABLED;
@@ -1318,6 +1326,7 @@ normalize_feasibility_request(const ModelFootprintSpec& spec,
     }
     req.req_codec = req_cfg->kv_codec;
     req.req_spec = req_cfg->speculative;
+    req.moe_vram_budget_bytes = req_cfg->moe_vram_budget_bytes;
     if (req_cfg->target_residency == static_cast<uint32_t>(WARP_TARGET_RESIDENCY_RAM_PARKED)) {
         req.target_residency = WARP_RESIDENCY_RAM_PARKED;
     } else if (req_cfg->target_residency == static_cast<uint32_t>(WARP_TARGET_RESIDENCY_UNLOADED)) {
@@ -1397,25 +1406,40 @@ void evaluate_ram_parked_feasibility(const ModelFootprintSpec& spec, const Budge
                                      const FeasibilityRequest& req, const VramAvailability& avail,
                                      warp_feasibility_t& out) noexcept {
     const uint32_t eval_ctx = std::min(req.req_ctx, req.native_ctx);
-    const uint64_t weights_vram = spec.effective_vram_weights_bytes(req.flags);
+    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(req.flags);
     const uint64_t pinned_embed = spec.effective_pinned_embed_bytes(req.flags);
     const ModelKvGeometry kv_geom =
         build_model_kv_geometry(spec, req.max_chunk, req.resolved_codec, budget.vram_usable_bytes);
     const PersistentAndStagingSizes ps = compute_persistent_and_staging(
         spec, kv_geom, req.max_batch, eval_ctx, req.max_chunk, req.eval_mb);
-    const uint64_t pinned_total = pinned_embed + ps.pinned_staging_bytes;
+
+    const bool explicit_partial_moe =
+        spec.is_moe() && req.moe_vram_budget_bytes > 0ULL &&
+        align_down_u64(req.moe_vram_budget_bytes, kVmmPageBytes) < spec.vram_experts_bytes;
+    const bool hybrid_moe =
+        spec.is_moe() &&
+        (explicit_partial_moe ||
+         out.recommended_profile == static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
+    if (hybrid_moe) {
+        out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC);
+    }
+    const uint64_t pinned_moe = hybrid_moe ? spec.vram_experts_bytes : 0ULL;
+    const uint64_t weights_to_park =
+        hybrid_moe ? fixed_weights : (fixed_weights + spec.vram_experts_bytes);
+    const uint64_t pinned_total = pinned_embed + pinned_moe + ps.pinned_staging_bytes;
 
     // Unregistered HostMlocked parking incurs 0 B VRAM MMU and 0 B pinned/36 kernel RAM.
     // Match HostPinnedBudgetTracker::reserve_mlocked() all-or-nothing mlock soft degradation:
-    // lock the full weight block only if rlimit_memlock_remaining_bytes >= weights_vram;
-    // otherwise degrade cleanly to unlocked host RAM (0 B mlocked, full weights_vram in RAM).
+    // lock the full weight block only if rlimit_memlock_remaining_bytes >= weights_to_park;
+    // otherwise degrade cleanly to unlocked host RAM (0 B mlocked, full weights_to_park in RAM).
     const bool can_mlock =
-        (weights_vram > 0ULL) && (weights_vram <= budget.host.rlimit_memlock_remaining_bytes);
+        (weights_to_park > 0ULL) && (weights_to_park <= budget.host.rlimit_memlock_remaining_bytes);
+    out.vram_moe_budget_bytes = 0ULL;
     out.pinned_ram_bytes = pinned_total;
     out.vram_mmu_overhead_bytes = pinned_mmu_vram_overhead_bytes(pinned_total);
     out.pinned_driver_ram_overhead_bytes = pinned_driver_ram_overhead_bytes(pinned_total);
-    out.host_mlocked_bytes = can_mlock ? weights_vram : 0ULL;
-    out.host_ram_bytes = spec.host_ram_bytes + (can_mlock ? 0ULL : weights_vram);
+    out.host_mlocked_bytes = can_mlock ? weights_to_park : 0ULL;
+    out.host_ram_bytes = spec.host_ram_bytes + (can_mlock ? 0ULL : weights_to_park);
     out.vram_total_required_bytes =
         budget.vram_reserved_runtime_overhead_bytes + out.vram_mmu_overhead_bytes;
     out.vram_deficit_bytes = sat_sub_u64(out.vram_total_required_bytes, avail.vram_avail_with_park);
@@ -1468,9 +1492,9 @@ void classify_active_feasibility(bool ctx_exceeds_native, const EvalContextCheck
     }
 }
 
-void apply_active_infeasible_recommendation(const ActiveEvalParams& params,
-                                            const FeasibilityRequest& req, bool kv_valid,
-                                            warp_feasibility_t& out) noexcept {
+void apply_active_infeasible_recommendation(
+    const ActiveEvalParams& params, const FeasibilityRequest& req, bool kv_valid,
+    warp_feasibility_t& out, const ActiveEvalParams* alt_full_params = nullptr) noexcept {
     if (out.max_achievable_context_tokens > 0U) {
         out.recommended_context_tokens = std::min(req.req_ctx, out.max_achievable_context_tokens);
         out.recommended_max_batch = req.max_batch;
@@ -1480,28 +1504,50 @@ void apply_active_infeasible_recommendation(const ActiveEvalParams& params,
 
     // Check if lowering max_batch to 1 makes VRAM_ACTIVE feasible.
     if (req.max_batch > 1U && kv_valid) {
-        ActiveEvalParams b1_params = params;
-        b1_params.max_batch = 1U;
-        compute_gdn_vram_and_pinned(params.spec, 1U, req.resolved_spec, params.prefix_cache,
-                                    b1_params.vram_gdn, b1_params.gdn_snap_pinned);
-        if (const uint32_t b1_ctx = solve_max_ctx_analytical(b1_params, req.native_ctx);
-            b1_ctx > 0U) {
+        auto solve_b1 = [&req](const ActiveEvalParams& base) noexcept -> uint32_t {
+            ActiveEvalParams b1 = base;
+            b1.max_batch = 1U;
+            compute_gdn_vram_and_pinned(base.spec, 1U, req.resolved_spec, base.prefix_cache,
+                                        b1.vram_gdn, b1.gdn_snap_pinned);
+            return solve_max_ctx_analytical(b1, req.native_ctx);
+        };
+        const uint32_t b1_primary = solve_b1(params);
+        const uint32_t b1_full = (alt_full_params != nullptr) ? solve_b1(*alt_full_params) : 0U;
+        if (const uint32_t best_b1 = std::max(b1_primary, b1_full); best_b1 > 0U) {
+            if (alt_full_params != nullptr) {
+                out.recommended_profile =
+                    static_cast<uint32_t>((b1_full >= b1_primary) ? WARP_PROFILE_FULL_RESIDENT
+                                                                  : WARP_PROFILE_HYBRID_ELASTIC);
+            }
             out.recommended_max_batch = 1U;
-            out.recommended_context_tokens = std::min(req.req_ctx, b1_ctx);
+            out.recommended_context_tokens = std::min(req.req_ctx, best_b1);
             out.recommended_residency = static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE);
             return;
         }
     }
 
     // Recommend RAM_PARKED if weights fit in host RAM, otherwise UNLOADED.
-    const uint64_t park_ram_need =
-        params.budget.host.ram_used_by_models_bytes + params.vram_weights + params.pinned_embed +
-        pinned_driver_ram_overhead_bytes(params.pinned_embed) + params.spec.host_ram_bytes;
+    const uint64_t park_weights =
+        (params.pinned_moe > 0ULL) ? params.vram_weights : (params.vram_weights + params.vram_moe);
+    const uint64_t park_pinned = params.pinned_embed + params.pinned_moe;
+    const uint64_t park_ram_need = params.budget.host.ram_used_by_models_bytes + park_weights +
+                                   park_pinned + pinned_driver_ram_overhead_bytes(park_pinned) +
+                                   params.spec.host_ram_bytes;
     const bool fits_parked = (params.budget.host.ram_available_bytes == 0ULL) ||
                              (park_ram_need <= params.budget.host.ram_available_bytes);
     out.recommended_context_tokens = 0U;
     out.recommended_residency =
         static_cast<uint32_t>(fits_parked ? WARP_RESIDENCY_RAM_PARKED : WARP_RESIDENCY_UNLOADED);
+}
+
+[[nodiscard]] uint64_t min_moe_vram_bytes(const ModelFootprintSpec& spec) noexcept {
+    if (!spec.is_moe()) {
+        return 0ULL;
+    }
+    const uint64_t raw = (spec.moe_blob_stride_bytes > 0ULL)
+                             ? align_up_u64(spec.moe_blob_stride_bytes, kVmmPageBytes)
+                             : kVmmPageBytes;
+    return std::min(raw, spec.vram_experts_bytes);
 }
 
 void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const BudgetSnapshot& budget,
@@ -1516,7 +1562,11 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
     compute_gdn_vram_and_pinned(spec, req.max_batch, req.resolved_spec, prefix_cache, gdn_vram,
                                 gdn_snap_pinned);
 
-    const ActiveEvalParams params{
+    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(req.flags);
+    const uint64_t pinned_embed = spec.effective_pinned_embed_bytes(req.flags);
+    const uint32_t eval_ctx = std::min(req.req_ctx, req.native_ctx);
+
+    ActiveEvalParams params{
         .spec = spec,
         .budget = budget,
         .kv_geom = kv_geom,
@@ -1524,17 +1574,102 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
         .max_chunk_tokens = req.max_chunk,
         .eval_lm_head_micro_batch = req.eval_mb,
         .prefix_cache = prefix_cache,
-        .vram_weights = spec.effective_vram_weights_bytes(req.flags),
+        .vram_weights = fixed_weights,
+        .vram_moe = 0ULL,
         .vram_gdn = gdn_vram,
-        .pinned_embed = spec.effective_pinned_embed_bytes(req.flags),
+        .pinned_embed = pinned_embed,
         .gdn_snap_pinned = gdn_snap_pinned,
+        .pinned_moe = 0ULL,
         .arena_avail_with_park = avail.arena_avail_with_park,
         .vram_available = avail.vram_avail_with_park,
     };
 
-    const uint32_t eval_ctx = std::min(req.req_ctx, req.native_ctx);
-    const EvalContextCheck req_eval = evaluate_active_at_ctx(params, eval_ctx);
+    bool auto_moe_mode = false;
+    bool explicit_moe_below_min = false;
+    uint64_t moe_min_bytes = 0ULL;
+    ActiveEvalParams full_params = params;
+    ActiveEvalParams hybrid_min_params = params;
+
+    if (spec.is_moe()) {
+        moe_min_bytes = min_moe_vram_bytes(spec);
+        full_params.vram_moe = spec.vram_experts_bytes;
+        full_params.pinned_moe = 0ULL;
+        hybrid_min_params.vram_moe = moe_min_bytes;
+        hybrid_min_params.pinned_moe = spec.vram_experts_bytes;
+
+        if (req.moe_vram_budget_bytes > 0ULL) {
+            const uint64_t capped_moe = align_down_u64(
+                std::min(req.moe_vram_budget_bytes, spec.vram_experts_bytes), kVmmPageBytes);
+            if (capped_moe < moe_min_bytes) {
+                explicit_moe_below_min = true;
+                params.vram_moe = capped_moe;
+                params.pinned_moe = spec.vram_experts_bytes;
+                out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC);
+            } else if (capped_moe >= spec.vram_experts_bytes) {
+                params.vram_moe = spec.vram_experts_bytes;
+                params.pinned_moe = 0ULL;
+                out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT);
+            } else {
+                params.vram_moe = capped_moe;
+                params.pinned_moe = spec.vram_experts_bytes;
+                out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC);
+            }
+        } else {
+            auto_moe_mode = true;
+            if (evaluate_active_at_ctx(full_params, eval_ctx).vram_ok) {
+                params.vram_moe = spec.vram_experts_bytes;
+                params.pinned_moe = 0ULL;
+                out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT);
+            } else {
+                // HYBRID_ELASTIC (Gate A winner = CudaPinned): host-pin full experts
+                // (automatically charging pinned/36 driver RAM + pinned/512 VRAM MMU) and size
+                // VA_MoE to remaining headroom after fixed weights, GDN, MMU, and >= 1 GiB KV.
+                ActiveEvalParams probe_params = params;
+                probe_params.vram_moe = 0ULL;
+                probe_params.pinned_moe = spec.vram_experts_bytes;
+                const EvalContextCheck probe_eval = evaluate_active_at_ctx(probe_params, eval_ctx);
+                const uint64_t kv_floor = spec.has_kv_cache() ? kGiB : 0ULL;
+                const uint64_t kv_reserve = std::max(probe_eval.vram_kv_bytes, kv_floor);
+                const uint64_t non_moe_vram =
+                    fixed_weights + gdn_vram + probe_eval.vram_mmu_bytes + kv_reserve;
+                const uint64_t raw_moe_headroom =
+                    sat_sub_u64(avail.arena_avail_with_park, non_moe_vram);
+                params.vram_moe = align_down_u64(
+                    std::min(spec.vram_experts_bytes, std::max(moe_min_bytes, raw_moe_headroom)),
+                    kVmmPageBytes);
+                params.pinned_moe = spec.vram_experts_bytes;
+                out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC);
+            }
+        }
+    }
+
+    EvalContextCheck req_eval = evaluate_active_at_ctx(params, eval_ctx);
+    if (explicit_moe_below_min) {
+        req_eval.vram_ok = false;
+        req_eval.fits = false;
+        req_eval.vram_deficit =
+            std::max(req_eval.vram_deficit, sat_sub_u64(moe_min_bytes, params.vram_moe));
+    }
+
+    if (!kv_geom.valid || explicit_moe_below_min) {
+        out.max_achievable_context_tokens = 0U;
+    } else if (auto_moe_mode) {
+        const uint32_t full_ctx = solve_max_ctx_analytical(full_params, req.native_ctx);
+        const uint32_t hybrid_ctx = solve_max_ctx_analytical(hybrid_min_params, req.native_ctx);
+        out.max_achievable_context_tokens = std::max(full_ctx, hybrid_ctx);
+        if (params.pinned_moe > 0ULL && (!req_eval.pinned_ok || !req_eval.host_ram_ok) &&
+            full_ctx > hybrid_ctx) {
+            params.vram_moe = full_params.vram_moe;
+            params.pinned_moe = full_params.pinned_moe;
+            req_eval = evaluate_active_at_ctx(params, eval_ctx);
+            out.recommended_profile = static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT);
+        }
+    } else {
+        out.max_achievable_context_tokens = solve_max_ctx_analytical(params, req.native_ctx);
+    }
+
     out.vram_weights_bytes = params.vram_weights;
+    out.vram_moe_budget_bytes = params.vram_moe;
     out.vram_kv_budget_bytes = req_eval.vram_kv_bytes;
     out.vram_gdn_bytes = gdn_vram;
     out.vram_mmu_overhead_bytes = req_eval.vram_mmu_bytes;
@@ -1549,8 +1684,6 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
         out_pages->global = req_eval.global_pages;
     }
 
-    out.max_achievable_context_tokens =
-        kv_geom.valid ? solve_max_ctx_analytical(params, req.native_ctx) : 0U;
     classify_active_feasibility(req.req_ctx > req.native_ctx, req_eval, out);
 
     if (req_eval.vram_total_required > avail.vram_avail_no_park &&
@@ -1563,7 +1696,12 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
         out.recommended_residency = static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE);
         return;
     }
-    apply_active_infeasible_recommendation(params, req, kv_geom.valid, out);
+    if (auto_moe_mode) {
+        apply_active_infeasible_recommendation(hybrid_min_params, req, kv_geom.valid, out,
+                                               &full_params);
+    } else {
+        apply_active_infeasible_recommendation(params, req, kv_geom.valid, out);
+    }
 }
 
 [[nodiscard]] warp_feasibility_t evaluate_feasibility_for_codec(const ModelFootprintSpec& spec,
@@ -1617,10 +1755,33 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
     const SectionEntry* emb_sec = wf.find_section("embeddings");
     const SectionEntry* lm_sec = wf.find_section("lm_head");
     const SectionEntry* ro_sec = wf.find_section("readout");
-    return parse_warp_meta_impl(
+    const SectionEntry* exp_sec = wf.find_section(kSectionExperts);
+    auto spec_res = parse_warp_meta_impl(
         wf.header().arch_id, *meta_res.value, (dense_sec != nullptr) ? dense_sec->size : 0ULL,
         (emb_sec != nullptr) ? emb_sec->size : 0ULL, (lm_sec != nullptr) ? lm_sec->size : 0ULL,
-        (ro_sec != nullptr) ? ro_sec->size : 0ULL);
+        (ro_sec != nullptr) ? ro_sec->size : 0ULL, (exp_sec != nullptr) ? exp_sec->size : 0ULL);
+    if (!spec_res.ok()) {
+        return spec_res;
+    }
+    if (wf.find_section(kSectionExpertsLayout) != nullptr) {
+        auto layout_text = wf.read_section_text(kSectionExpertsLayout);
+        if (!layout_text.ok()) {
+            return Result<ModelFootprintSpec>::failure(std::move(layout_text.error));
+        }
+        auto layout_res = parse_moe_layout_json(*layout_text.value);
+        if (!layout_res.ok()) {
+            return Result<ModelFootprintSpec>::failure(std::move(layout_res.error));
+        }
+        spec_res.value->moe_layers = layout_res.value->num_layers;
+        spec_res.value->moe_num_experts = layout_res.value->num_experts;
+        spec_res.value->moe_blob_stride_bytes = layout_res.value->blob_stride_bytes;
+        if (spec_res.value->vram_experts_bytes == 0ULL &&
+            layout_res.value->total_experts_bytes > 0ULL) {
+            spec_res.value->vram_experts_bytes =
+                round_up_u64(layout_res.value->total_experts_bytes, kVmmPageBytes);
+        }
+    }
+    return spec_res;
 }
 
 [[nodiscard]] uint32_t detect_safetensors_arch_id(const nlohmann::json& hf_cfg) {
@@ -1822,6 +1983,10 @@ ModelFootprintSpec ModelFootprintSpec::from_c(const warp_feasibility_model_spec_
     out.vram_weights_tied_bf16_bytes = spec.vram_weights_tied_bf16_bytes;
     out.pinned_embed_bytes = spec.pinned_embed_bytes;
     out.host_ram_bytes = spec.host_ram_bytes;
+    out.vram_experts_bytes = spec.vram_experts_bytes;
+    out.moe_layers = spec.moe_layers;
+    out.moe_num_experts = spec.moe_num_experts;
+    out.moe_blob_stride_bytes = spec.moe_blob_stride_bytes;
     return out;
 }
 
@@ -1859,6 +2024,10 @@ warp_feasibility_model_spec_t ModelFootprintSpec::to_c() const noexcept {
     out.vram_weights_tied_bf16_bytes = vram_weights_tied_bf16_bytes;
     out.pinned_embed_bytes = pinned_embed_bytes;
     out.host_ram_bytes = host_ram_bytes;
+    out.vram_experts_bytes = vram_experts_bytes;
+    out.moe_layers = moe_layers;
+    out.moe_num_experts = moe_num_experts;
+    out.moe_blob_stride_bytes = moe_blob_stride_bytes;
     return out;
 }
 
@@ -2139,7 +2308,11 @@ warp_model_priority_t MemoryGovernorCore::resolve_priority(const ModelFootprintS
 warp_profile_t MemoryGovernorCore::resolve_profile(const ModelFootprintSpec& spec,
                                                    const BudgetSnapshot& budget,
                                                    uint32_t model_flags) noexcept {
-    const uint64_t weights = spec.effective_vram_weights_bytes(model_flags);
+    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(model_flags);
+    uint64_t weights = 0ULL;
+    if (!checked_add_u64(fixed_weights, spec.vram_experts_bytes, weights)) {
+        return WARP_PROFILE_HYBRID_ELASTIC;
+    }
     const uint64_t pinned_embed = spec.effective_pinned_embed_bytes(model_flags);
     const uint64_t mmu = pinned_mmu_vram_overhead_bytes(pinned_embed);
     uint64_t gdn_bytes = 0ULL;

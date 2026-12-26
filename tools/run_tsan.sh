@@ -67,6 +67,8 @@ TSAN_TARGETS=(
   test_warp_format
   test_warp_convert
   test_warp_verify
+  test_vmm_moe_arena
+  test_moe_planner
 )
 
 for bin_name in "${TSAN_TARGETS[@]}"; do

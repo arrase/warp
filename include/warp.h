@@ -315,6 +315,7 @@ typedef struct warp_feasibility_t {
     uint64_t host_mlocked_bytes;
     uint64_t host_ram_bytes;
     uint64_t ram_deficit_bytes;
+    uint64_t vram_moe_budget_bytes;
 } warp_feasibility_t;
 
 typedef struct warp_model_config_t {
@@ -326,10 +327,11 @@ typedef struct warp_model_config_t {
     uint32_t max_context_tokens;
     uint32_t max_chunk_tokens;
     uint32_t eval_lm_head_micro_batch;
-    uint32_t target_residency; /* warp_target_residency_t; 0 = AUTO */
-    uint32_t kv_codec;         /* warp_kv_codec_t; 0 = AUTO */
-    uint32_t speculative;      /* warp_speculative_mode_t; 0 = AUTO */
-    uint32_t priority;         /* warp_model_priority_t; 0 = AUTO */
+    uint32_t target_residency;      /* warp_target_residency_t; 0 = AUTO */
+    uint32_t kv_codec;              /* warp_kv_codec_t; 0 = AUTO */
+    uint32_t speculative;           /* warp_speculative_mode_t; 0 = AUTO */
+    uint32_t priority;              /* warp_model_priority_t; 0 = AUTO */
+    uint64_t moe_vram_budget_bytes; /* 0 = AUTO */
 } warp_model_config_t;
 
 typedef struct warp_model_load_result_t {
@@ -382,6 +384,9 @@ typedef struct warp_model_info_t {
     uint64_t swa_active_kv_bytes_per_seq;
     uint64_t host_mlocked_bytes;
     uint64_t host_parked_bytes;
+    uint64_t vram_moe_bytes;
+    uint32_t moe_hot_experts;
+    uint32_t moe_total_experts;
 } warp_model_info_t;
 
 typedef struct warp_staging_lease_t {
@@ -510,6 +515,7 @@ typedef struct warp_engine_metrics_t {
     uint64_t host_parked_current_bytes;
     uint64_t host_parked_peak_bytes;
     uint64_t refused_capacity_total;
+    uint64_t vram_moe_bytes;
 } warp_engine_metrics_t;
 
 warp_status_t warp_prober_run(const warp_prober_options_t* opts,

@@ -81,6 +81,7 @@ pub struct WarpModelConfig {
     pub kv_codec: sys::warp_kv_codec_t,
     pub speculative: sys::warp_speculative_mode_t,
     pub priority: sys::warp_model_priority_t,
+    pub moe_vram_budget_bytes: u64,
 }
 
 impl Default for WarpModelConfig {
@@ -97,6 +98,7 @@ impl Default for WarpModelConfig {
             kv_codec: sys::WARP_KV_CODEC_AUTO,
             speculative: sys::WARP_SPECULATIVE_AUTO,
             priority: sys::WARP_MODEL_PRIORITY_AUTO,
+            moe_vram_budget_bytes: 0,
         }
     }
 }
@@ -130,6 +132,7 @@ pub(crate) struct PreparedModelConfig {
     kv_codec: u32,
     speculative: u32,
     priority: u32,
+    moe_vram_budget_bytes: u64,
 }
 
 impl PreparedModelConfig {
@@ -155,6 +158,7 @@ impl PreparedModelConfig {
             kv_codec: cfg.kv_codec as u32,
             speculative: cfg.speculative as u32,
             priority: cfg.priority as u32,
+            moe_vram_budget_bytes: cfg.moe_vram_budget_bytes,
         })
     }
 
@@ -171,6 +175,7 @@ impl PreparedModelConfig {
             kv_codec: self.kv_codec,
             speculative: self.speculative,
             priority: self.priority,
+            moe_vram_budget_bytes: self.moe_vram_budget_bytes,
             ..Default::default()
         }
     }

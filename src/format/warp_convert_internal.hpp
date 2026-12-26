@@ -1,5 +1,6 @@
 #pragma once
 
+#include "warp/moe_layout.hpp"
 #include "warp/safetensors.hpp"
 #include "warp/warp_convert.hpp"
 #include "warp/warp_format.hpp"
@@ -40,10 +41,27 @@ struct ReadoutPlan {
     nlohmann::json release_manifest;
 };
 
+struct MoeLayerPlan {
+    int32_t layer_index = -1;
+    std::string gate_up_src_name;
+    std::string down_src_name;
+    DType gate_up_dtype = DType::BF16;
+    DType down_dtype = DType::BF16;
+};
+
+struct MoePlan {
+    MoeExpertBlobLayout layout;
+    std::string layout_json_text;
+    std::vector<std::byte> prof_bytes;
+    std::vector<float> global_scales;
+    std::vector<MoeLayerPlan> layers;
+};
+
 struct LayoutPlan {
     PlannedTensor embed_plan;
     std::optional<ReadoutPlan> readout_plan;
     std::vector<PlannedTensor> dense_plan;
+    std::optional<MoePlan> moe_plan;
     uint64_t readout_size = 0;
     uint64_t embeddings_size = 0;
     uint64_t dense_size = 0;
@@ -64,8 +82,12 @@ struct CommonMetaInputs {
     std::vector<std::byte> tokenizer_bytes;
     uint64_t tensor_index_size = 0;
     uint64_t readout_size = 0;
+    uint64_t experts_layout_size = 0;
+    uint64_t experts_scales_size = 0;
+    uint64_t experts_prof_size = 0;
     uint64_t embeddings_size = 0;
     uint64_t dense_size = 0;
+    uint64_t experts_size = 0;
 };
 
 [[nodiscard]] Result<std::vector<std::byte>> read_file_bytes(const std::filesystem::path& path);
@@ -143,6 +165,9 @@ void advise_dontneed_planned_sources(const SafetensorsCheckpoint& ckpt,
 [[nodiscard]] Result<LayoutPlan> plan_gemma4(const ConvertOptions& options,
                                              const SafetensorsCheckpoint& ckpt,
                                              CommonMetaInputs& meta_inputs);
+[[nodiscard]] Result<LayoutPlan> plan_gemma4_moe(const ConvertOptions& options,
+                                                 const SafetensorsCheckpoint& ckpt,
+                                                 CommonMetaInputs& meta_inputs);
 [[nodiscard]] Result<LayoutPlan> plan_qwen3_5(const ConvertOptions& options,
                                               const SafetensorsCheckpoint& ckpt,
                                               CommonMetaInputs& meta_inputs);

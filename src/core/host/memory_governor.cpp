@@ -78,12 +78,17 @@ struct VictimCandidate {
     uint8_t rank = 1U;
     bool parkable = false;
     uint64_t last_active_ns = 0ULL;
-    uint64_t vram_weights_bytes = 0ULL;
+    uint64_t parking_ram_cost_bytes = 0ULL;
     uint64_t vram_freed_bytes = 0ULL;
     uint64_t ram_freed_bytes = 0ULL;
     uint64_t pinned_freed_bytes = 0ULL;
     uint64_t mmu_freed_bytes = 0ULL;
 };
+
+[[nodiscard]] constexpr uint8_t
+borrow_reclaim_class_order(ArenaAccountingClass accounting_class) noexcept {
+    return (accounting_class == ArenaAccountingClass::VramElasticMoE) ? 0U : 1U;
+}
 
 [[nodiscard]] bool victim_comes_first(const VictimCandidate& a, const VictimCandidate& b) noexcept {
     if (a.rank != b.rank) {
@@ -184,7 +189,7 @@ select_active_victims_to_park(const std::vector<VictimCandidate>& active_victims
         }
         plan.victims_to_park.push_back(v.model_id);
         plan.vram_freed_bytes += v.vram_freed_bytes;
-        parking_ram_cost += v.vram_weights_bytes;
+        parking_ram_cost += v.parking_ram_cost_bytes;
     }
     return parking_ram_cost;
 }
@@ -226,7 +231,7 @@ unload_active_victims_for_pinned(const std::vector<VictimCandidate>& active_vict
         if (const auto park_it = std::ranges::find(plan.victims_to_park, v.model_id);
             park_it != plan.victims_to_park.end()) {
             plan.victims_to_park.erase(park_it);
-            parking_ram_cost = sat_sub_u64(parking_ram_cost, v.vram_weights_bytes);
+            parking_ram_cost = sat_sub_u64(parking_ram_cost, v.parking_ram_cost_bytes);
             total_ram_needed = ram_budget.total_ram_needed(parking_ram_cost);
             plan.vram_freed_bytes += v.mmu_freed_bytes;
         } else {
@@ -262,6 +267,9 @@ merge_reconfig_defaults(const warp_model_config_t& req_cfg,
         eff.target_residency =
             static_cast<uint32_t>(residency_to_target(lifecycle_to_residency(existing.state)));
     }
+    if (eff.moe_vram_budget_bytes == 0ULL) {
+        eff.moe_vram_budget_bytes = cur.moe_vram_budget_bytes;
+    }
     return eff;
 }
 
@@ -291,6 +299,7 @@ build_resolved_model_config(const ModelFootprintSpec& spec, const warp_model_con
     resolved.speculative = spec_res.ok() ? *spec_res.value : WARP_SPECULATIVE_DISABLED;
     resolved.priority = MemoryGovernorCore::resolve_priority(spec, eff.priority);
     resolved.profile = static_cast<warp_profile_t>(feas.recommended_profile);
+    resolved.moe_vram_budget_bytes = eff.moe_vram_budget_bytes;
     resolved.prefix_cache_enabled = (eff.flags & WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE) == 0U;
     resolved.cuda_graphs_enabled = (eff.flags & WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS) == 0U;
     return resolved;
@@ -388,6 +397,8 @@ void finalize_load_plan_status(LoadPlanOutcome& outcome, const Result<warp_kv_co
 
 struct LedgerTotals {
     uint64_t vram_weights = 0ULL;
+    uint64_t vram_moe_budget = 0ULL;
+    uint64_t vram_moe_mapped = 0ULL;
     uint64_t vram_kv_budget = 0ULL;
     uint64_t vram_kv_mapped = 0ULL;
     uint64_t vram_gdn = 0ULL;
@@ -408,7 +419,7 @@ struct LiveAccountingOverrides {
 
 [[nodiscard]] VramAccountingSnapshot
 build_vram_accounting_snapshot(const BudgetSnapshot& base, const LedgerTotals& ledger,
-                               uint64_t vram_kv_mapped,
+                               uint64_t vram_kv_mapped, uint64_t vram_moe_mapped,
                                const LiveAccountingOverrides& live) noexcept {
     const uint64_t pinned_ram = live.pinned_ram.value_or(ledger.pinned_ram);
     const uint64_t graphs_reserved = live.graphs_reserved.value_or(ledger.vram_graphs);
@@ -418,8 +429,9 @@ build_vram_accounting_snapshot(const BudgetSnapshot& base, const LedgerTotals& l
     const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(pinned_ram);
     const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(pinned_ram);
 
+    const uint64_t moe_committed = std::max(ledger.vram_moe_budget, vram_moe_mapped);
     const uint64_t arena_committed =
-        ledger.vram_weights + ledger.vram_kv_budget + ledger.vram_gdn + vram_mmu;
+        ledger.vram_weights + moe_committed + ledger.vram_kv_budget + ledger.vram_gdn + vram_mmu;
     const uint64_t total_committed = base.vram_reserved_runtime_overhead_bytes + arena_committed;
     const uint64_t headroom = (base.vram_usable_bytes > 0ULL)
                                   ? sat_sub_u64(base.vram_usable_bytes, total_committed)
@@ -436,6 +448,8 @@ build_vram_accounting_snapshot(const BudgetSnapshot& base, const LedgerTotals& l
         .vram_allocated_runtime_overhead_bytes = base.vram_allocated_runtime_overhead_bytes,
         .vram_budget_for_arenas_bytes = base.vram_budget_for_arenas_bytes,
         .vram_weights_bytes = ledger.vram_weights,
+        .vram_moe_bytes = vram_moe_mapped,
+        .vram_moe_budget_bytes = ledger.vram_moe_budget,
         .vram_kv_budget_bytes = ledger.vram_kv_budget,
         .vram_kv_mapped_bytes = vram_kv_mapped,
         .vram_gdn_bytes = ledger.vram_gdn,
@@ -498,8 +512,8 @@ BudgetSnapshot MemoryGovernorCore::current_budget_locked(std::string_view exclud
         snap.persistent_scratch_used_bytes += rec.persistent_scratch_bytes;
 
         if (is_vram_resident_state(rec.state)) {
-            const uint64_t arena_vram =
-                rec.vram_weights_bytes + rec.vram_kv_budget_bytes + rec.vram_gdn_bytes;
+            const uint64_t arena_vram = rec.vram_weights_bytes + rec.vram_moe_budget_bytes +
+                                        rec.vram_kv_budget_bytes + rec.vram_gdn_bytes;
             snap.vram_occupied_by_other_models_bytes += arena_vram + vram_mmu;
             if (rec.state == ModelLifecycleState::VramActive && rec.parkable &&
                 rec.in_flight_requests == 0U) {
@@ -673,6 +687,7 @@ size_t MemoryGovernorCore::reclaim_unpinned_pages_for_borrow(size_t needed_pages
 
     struct ReclaimCandidate {
         std::string arena_id;
+        ArenaAccountingClass accounting_class = ArenaAccountingClass::VramElasticKv;
         uint8_t rank = 1U;
         uint64_t last_active_ns = 0ULL;
         GovernorArenaCallbacks callbacks{};
@@ -703,6 +718,7 @@ size_t MemoryGovernorCore::reclaim_unpinned_pages_for_borrow(size_t needed_pages
             }
             candidates.push_back(ReclaimCandidate{
                 .arena_id = id,
+                .accounting_class = desc.accounting_class,
                 .rank = rank,
                 .last_active_ns = last_active,
                 .callbacks = desc.callbacks,
@@ -714,6 +730,11 @@ size_t MemoryGovernorCore::reclaim_unpinned_pages_for_borrow(size_t needed_pages
                       [](const ReclaimCandidate& a, const ReclaimCandidate& b) noexcept {
                           if (a.rank != b.rank) {
                               return a.rank < b.rank;
+                          }
+                          const uint8_t cls_a = borrow_reclaim_class_order(a.accounting_class);
+                          const uint8_t cls_b = borrow_reclaim_class_order(b.accounting_class);
+                          if (cls_a != cls_b) {
+                              return cls_a < cls_b;
                           }
                           if (a.last_active_ns != b.last_active_ns) {
                               return a.last_active_ns < b.last_active_ns;
@@ -839,14 +860,20 @@ ParkingPlan MemoryGovernorCore::plan_evictions_locked(uint64_t vram_needed_bytes
             continue;
         }
         if (rec.state == ModelLifecycleState::VramActive) {
+            // HYBRID_ELASTIC MoE experts are already host-backed in CudaPinned; parking unmaps
+            // VA_MoE with 0 B extra HostMlocked cost and parks only fixed non-MoE weights.
+            const uint64_t park_ram_cost =
+                (rec.active_config.profile == WARP_PROFILE_HYBRID_ELASTIC)
+                    ? rec.vram_weights_bytes
+                    : (rec.vram_weights_bytes + rec.vram_moe_budget_bytes);
             active_victims.push_back(VictimCandidate{
                 .model_id = id,
                 .rank = eviction_rank(rec.active_config.priority),
                 .parkable = rec.parkable,
                 .last_active_ns = rec.last_active_ns,
-                .vram_weights_bytes = rec.vram_weights_bytes,
-                .vram_freed_bytes =
-                    rec.vram_weights_bytes + rec.vram_kv_budget_bytes + rec.vram_gdn_bytes,
+                .parking_ram_cost_bytes = park_ram_cost,
+                .vram_freed_bytes = rec.vram_weights_bytes + rec.vram_moe_budget_bytes +
+                                    rec.vram_kv_budget_bytes + rec.vram_gdn_bytes,
                 .ram_freed_bytes = pinned_total + rec.host_ram_bytes,
                 .pinned_freed_bytes = pinned_total,
                 .mmu_freed_bytes = vram_mmu,
@@ -928,6 +955,7 @@ MemoryGovernorCore::plan_load_or_reconfig(const ModelFootprintSpec& spec,
 
     outcome.feasibility = evaluate_feasibility(spec, budget, &eff, &outcome.planned_swa_kv_pages,
                                                &outcome.planned_global_kv_pages);
+    outcome.planned_moe_pages = outcome.feasibility.vram_moe_budget_bytes / kVmmPageBytes;
 
     const auto codec_res = validate_kv_codec(spec, eff.kv_codec);
     const auto spec_res = validate_speculative(spec, eff.speculative);
@@ -948,17 +976,34 @@ MemoryGovernorCore::plan_load_or_reconfig(const ModelFootprintSpec& spec,
     }
 
     // Plan concrete VRAM parking and RAM_PARKED/VRAM_ACTIVE -> UNLOADED evictions against the live
-    // ledger.
+    // ledger. Skip eviction planning for unrecoverable hard policy failures and explicit
+    // sub-minimum MoE VRAM caps (unrecoverable by evicting other models).
     if (!is_hard_policy_failure(outcome.feasibility.infeasible_reason)) {
-        if (const EvictionDeficits deficits =
-                compute_eviction_deficits(budget, outcome.feasibility);
-            deficits.any_needed()) {
-            outcome.parking_plan = plan_evictions_locked(
-                deficits.vram_needed, deficits.model_ram_req, deficits.pinned_needed, exclude_id);
-            apply_eviction_plan_outcome(outcome, deficits, eval_ctx);
-        } else {
-            outcome.parking_plan.sufficient = true;
-            outcome.feasibility.models_to_park_count = 0U;
+        const EvictionDeficits deficits = compute_eviction_deficits(budget, outcome.feasibility);
+        const bool sub_min_explicit_moe_cap =
+            spec.is_moe() && outcome.resolved.target_residency == WARP_RESIDENCY_VRAM_ACTIVE &&
+            eff.moe_vram_budget_bytes > 0ULL &&
+            align_down_u64(std::min(eff.moe_vram_budget_bytes, spec.vram_experts_bytes),
+                           kVmmPageBytes) <
+                std::min((spec.moe_blob_stride_bytes > 0ULL)
+                             ? align_up_u64(spec.moe_blob_stride_bytes, kVmmPageBytes)
+                             : kVmmPageBytes,
+                         spec.vram_experts_bytes);
+        const bool unrecoverable_vram_cap =
+            sub_min_explicit_moe_cap ||
+            (outcome.feasibility.infeasible_reason ==
+                 static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET) &&
+             deficits.vram_needed == 0ULL && outcome.feasibility.vram_deficit_bytes > 0ULL);
+        if (!unrecoverable_vram_cap) {
+            if (deficits.any_needed()) {
+                outcome.parking_plan =
+                    plan_evictions_locked(deficits.vram_needed, deficits.model_ram_req,
+                                          deficits.pinned_needed, exclude_id);
+                apply_eviction_plan_outcome(outcome, deficits, eval_ctx);
+            } else {
+                outcome.parking_plan.sufficient = true;
+                outcome.feasibility.models_to_park_count = 0U;
+            }
         }
     }
 
@@ -975,6 +1020,7 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
     LedgerTotals ledger{};
 
     struct MappedQuery {
+        ArenaAccountingClass accounting_class = ArenaAccountingClass::VramElasticKv;
         uint64_t page_bytes = kVmmPageBytes;
         std::function<size_t()> mapped_pages_fn;
     };
@@ -990,6 +1036,8 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
             }
             if (is_vram_resident_state(rec.state)) {
                 ledger.vram_weights += rec.vram_weights_bytes;
+                ledger.vram_moe_budget += rec.vram_moe_budget_bytes;
+                ledger.vram_moe_mapped += rec.vram_moe_mapped_bytes;
                 ledger.vram_kv_budget += rec.vram_kv_budget_bytes;
                 ledger.vram_kv_mapped += rec.vram_kv_mapped_bytes;
                 ledger.vram_gdn += rec.vram_gdn_bytes;
@@ -1004,9 +1052,11 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
         queries.reserve(arenas_.size());
         for (const auto& [id, desc] : arenas_) {
             (void)id;
-            if (desc.accounting_class == ArenaAccountingClass::VramElasticKv &&
+            if ((desc.accounting_class == ArenaAccountingClass::VramElasticKv ||
+                 desc.accounting_class == ArenaAccountingClass::VramElasticMoE) &&
                 desc.callbacks.mapped_pages_fn) {
                 queries.push_back(MappedQuery{
+                    .accounting_class = desc.accounting_class,
                     .page_bytes = (desc.page_bytes > 0ULL) ? desc.page_bytes : kVmmPageBytes,
                     .mapped_pages_fn = desc.callbacks.mapped_pages_fn,
                 });
@@ -1015,16 +1065,24 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
     }
 
     // Invoke snapshotted arena callbacks strictly outside mu_.
-    uint64_t vram_kv_mapped = ledger.vram_kv_mapped;
-    if (!queries.empty()) {
-        uint64_t live_kv_mapped = 0ULL;
-        for (const MappedQuery& q : queries) {
-            live_kv_mapped += static_cast<uint64_t>(q.mapped_pages_fn()) * q.page_bytes;
+    bool has_kv_arena = false;
+    bool has_moe_arena = false;
+    uint64_t live_kv_mapped = 0ULL;
+    uint64_t live_moe_mapped = 0ULL;
+    for (const MappedQuery& q : queries) {
+        const uint64_t bytes = static_cast<uint64_t>(q.mapped_pages_fn()) * q.page_bytes;
+        if (q.accounting_class == ArenaAccountingClass::VramElasticMoE) {
+            has_moe_arena = true;
+            live_moe_mapped += bytes;
+        } else {
+            has_kv_arena = true;
+            live_kv_mapped += bytes;
         }
-        vram_kv_mapped = live_kv_mapped;
     }
+    const uint64_t vram_kv_mapped = has_kv_arena ? live_kv_mapped : ledger.vram_kv_mapped;
+    const uint64_t vram_moe_mapped = has_moe_arena ? live_moe_mapped : ledger.vram_moe_mapped;
 
-    return build_vram_accounting_snapshot(base, ledger, vram_kv_mapped,
+    return build_vram_accounting_snapshot(base, ledger, vram_kv_mapped, vram_moe_mapped,
                                           LiveAccountingOverrides{
                                               .pinned_ram = live_pinned_ram_bytes,
                                               .graphs_reserved = live_graphs_reserved_bytes,

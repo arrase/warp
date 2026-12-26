@@ -128,6 +128,10 @@ struct ModelFootprintSpec {
     uint64_t vram_weights_tied_bf16_bytes = 0ULL;
     uint64_t pinned_embed_bytes = 0ULL;
     uint64_t host_ram_bytes = 0ULL;
+    uint64_t vram_experts_bytes = 0ULL;
+    uint32_t moe_layers = 0U;
+    uint32_t moe_num_experts = 0U;
+    uint64_t moe_blob_stride_bytes = 0ULL;
 
     [[nodiscard]] static ModelFootprintSpec
     from_c(const warp_feasibility_model_spec_t& spec) noexcept;
@@ -141,6 +145,7 @@ struct ModelFootprintSpec {
 
     [[nodiscard]] uint64_t effective_vram_weights_bytes(uint32_t model_flags) const noexcept;
     [[nodiscard]] uint64_t effective_pinned_embed_bytes(uint32_t model_flags) const noexcept;
+    [[nodiscard]] bool is_moe() const noexcept { return vram_experts_bytes > 0ULL; }
     [[nodiscard]] bool has_kv_cache() const noexcept {
         return !stateless_readout && (kv.swa_layers > 0U || kv.global_layers > 0U);
     }
@@ -209,6 +214,7 @@ struct ResolvedModelConfig {
     warp_speculative_mode_t speculative = WARP_SPECULATIVE_DISABLED;
     warp_model_priority_t priority = WARP_MODEL_PRIORITY_P1;
     warp_profile_t profile = WARP_PROFILE_HYBRID_ELASTIC;
+    uint64_t moe_vram_budget_bytes = 0ULL;
     bool prefix_cache_enabled = true;
     bool cuda_graphs_enabled = true;
 };
@@ -221,6 +227,7 @@ struct LoadPlanOutcome {
     ParkingPlan parking_plan{};
     uint64_t planned_swa_kv_pages = 0ULL;
     uint64_t planned_global_kv_pages = 0ULL;
+    uint64_t planned_moe_pages = 0ULL;
     uint64_t planned_persistent_scratch_bytes = 0ULL;
     uint64_t planned_pinned_staging_bytes = 0ULL;
     std::string error;
@@ -237,6 +244,10 @@ struct RegisteredModelRecord {
     uint32_t in_flight_requests = 0U;
     uint64_t last_active_ns = 0ULL;
     uint64_t vram_weights_bytes = 0ULL;
+    uint64_t vram_moe_budget_bytes = 0ULL;
+    uint64_t vram_moe_mapped_bytes = 0ULL;
+    uint32_t moe_hot_experts = 0U;
+    uint32_t moe_total_experts = 0U;
     uint64_t vram_kv_budget_bytes = 0ULL;
     uint64_t vram_kv_mapped_bytes = 0ULL;
     uint64_t vram_gdn_bytes = 0ULL;
@@ -255,6 +266,8 @@ struct VramAccountingSnapshot {
     uint64_t vram_allocated_runtime_overhead_bytes = 0ULL;
     uint64_t vram_budget_for_arenas_bytes = 0ULL;
     uint64_t vram_weights_bytes = 0ULL;
+    uint64_t vram_moe_bytes = 0ULL;
+    uint64_t vram_moe_budget_bytes = 0ULL;
     uint64_t vram_kv_budget_bytes = 0ULL;
     uint64_t vram_kv_mapped_bytes = 0ULL;
     uint64_t vram_gdn_bytes = 0ULL;

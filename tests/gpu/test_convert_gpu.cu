@@ -1,4 +1,5 @@
 #include "golden.hpp"
+#include "warp/moe_layout.hpp"
 #include "warp/safetensors.hpp"
 #include "warp/warp_convert.hpp"
 #include "warp/warp_convert_gpu.hpp"
@@ -1349,6 +1350,334 @@ TEST(ConvertGpuTest, Fp8MsePropagatesExplicitCalibrationDirErrorsWithoutSilentFa
             make_quant_req("lm_head.weight", raw_bf16, DType::BF16, WarpCodec::FP8, kRows, kCols,
                            -1, Nvfp4QuantMethod::Auto, Fp8QuantMethod::Mse);
         EXPECT_TRUE(ops.calibrate_global_scale(ops.ctx, non_layer_req).ok());
+    }
+}
+
+SyntheticCalibrationData make_fast_spd_calibration(uint64_t dim, float diag_base) {
+    SyntheticCalibrationData out;
+    out.h_f32.assign(static_cast<size_t>(dim * dim), 0.0F);
+    out.act_absmean.assign(static_cast<size_t>(dim), 1.0F);
+    out.act_absmax.assign(static_cast<size_t>(dim), 2.0F);
+    out.num_tokens = 128;
+
+    for (uint64_t i = 0; i < dim; ++i) {
+        const float d = diag_base + (((i % 16ULL) == 0ULL) ? 6.0F : 0.5F);
+        out.h_f32[static_cast<size_t>((i * dim) + i)] = d;
+        out.act_absmean[static_cast<size_t>(i)] = ((i % 16ULL) == 0ULL) ? 3.0F : 0.75F;
+        if (i + 1ULL < dim) {
+            out.h_f32[static_cast<size_t>((i * dim) + i + 1ULL)] = 0.25F;
+            out.h_f32[static_cast<size_t>(((i + 1ULL) * dim) + i)] = 0.25F;
+        }
+    }
+    return out;
+}
+
+TEST(ConvertGpuTest, MoeNvfp4512x2048ExpertQuantizationScalesAndCalibrationSlotSeparation) {
+    ScopedTempDir tmp;
+    uint32_t rng = 0x14002048U;
+
+    constexpr uint32_t kLayers = 1U;
+    constexpr uint32_t kExperts = 2U;
+    constexpr uint32_t kTopK = 1U;
+    constexpr uint32_t kHidden = 2048U;
+    constexpr uint32_t kInter = 512U;
+
+    const auto layout_res = compute_moe_blob_layout(WarpCodec::NVFP4_PLANES, MoeActivation::SwiGlu,
+                                                    MoeRouterPolicy::SoftmaxTopK, kLayers, kExperts,
+                                                    kTopK, kHidden, kInter, true);
+    ASSERT_TRUE(layout_res.ok()) << layout_res.error;
+    const MoeExpertBlobLayout& layout = *layout_res.value;
+    EXPECT_EQ(layout.blob_stride_bytes, 1769472ULL);
+    EXPECT_EQ(layout.blob_stride_bytes % kWarpAlign4K, 0ULL);
+    EXPECT_EQ(layout.tail_pad_bytes, 0ULL);
+    EXPECT_EQ(layout.experts_scales_bytes,
+              static_cast<uint64_t>(kLayers * kExperts * kWarpMoeNvfp4GlobalScalesPerExpert) *
+                  sizeof(float));
+
+    struct SyntheticExpert {
+        std::vector<std::byte> gate_bf16;
+        std::vector<std::byte> up_bf16;
+        std::vector<std::byte> down_bf16;
+    };
+    std::array<SyntheticExpert, kExperts> experts;
+    for (uint32_t e = 0U; e < kExperts; ++e) {
+        const float exp_mul = 1.0F + (0.25F * static_cast<float>(e));
+        experts[e].gate_bf16 =
+            make_bf16_raw_tensor("gate", {kInter, kHidden}, rng, 0.8F * exp_mul).bytes;
+        experts[e].up_bf16 =
+            make_bf16_raw_tensor("up", {kInter, kHidden}, rng, 2.7F * exp_mul).bytes;
+        experts[e].down_bf16 =
+            make_bf16_raw_tensor("down", {kHidden, kInter}, rng, 0.35F * exp_mul).bytes;
+    }
+
+    // 1. Calibrate {s_gate, s_up, s_down} into experts.scales and quantize 512x2048 expert blobs
+    //    with 0xFF sentinel pre-fill, then audit UE4M3 <= 0x7E, dequant parity, and warp-verify.
+    {
+        GpuQuantizerSession session(0);
+        const ConvertQuantBackend ops = session.backend();
+
+        std::vector<float> experts_scales(
+            static_cast<size_t>(kLayers * kExperts * kWarpMoeNvfp4GlobalScalesPerExpert), 0.0F);
+        std::vector<std::byte> experts_section(static_cast<size_t>(layout.total_experts_bytes),
+                                               std::byte{0xFFU});
+
+        for (uint32_t e = 0U; e < kExperts; ++e) {
+            const MoeExpertSourceView src{
+                .layer_index = 0,
+                .expert_index = e,
+                .gate_bytes = experts[e].gate_bf16,
+                .up_bytes = experts[e].up_bf16,
+                .down_bytes = experts[e].down_bf16,
+                .gate_up_dtype = DType::BF16,
+                .down_dtype = DType::BF16,
+            };
+            const auto cal =
+                calibrate_moe_nvfp4_expert_scales(ops, layout, src, Nvfp4QuantMethod::FourOverSix);
+            ASSERT_TRUE(cal.ok()) << cal.error;
+            const auto& gs = *cal.value;
+            EXPECT_GT(gs[0], 0.0F);
+            EXPECT_GT(gs[1], 0.0F);
+            EXPECT_GT(gs[2], 0.0F);
+            EXPECT_TRUE(std::isfinite(gs[0]) && std::isfinite(gs[1]) && std::isfinite(gs[2]));
+            // Distinct source dynamic ranges produce distinct {s_gate, s_up, s_down}.
+            EXPECT_NE(std::bit_cast<uint32_t>(gs[0]), std::bit_cast<uint32_t>(gs[1]));
+            EXPECT_NE(std::bit_cast<uint32_t>(gs[0]), std::bit_cast<uint32_t>(gs[2]));
+            EXPECT_NE(std::bit_cast<uint32_t>(gs[1]), std::bit_cast<uint32_t>(gs[2]));
+
+            const size_t scale_base = static_cast<size_t>(e) * kWarpMoeNvfp4GlobalScalesPerExpert;
+            experts_scales[scale_base + 0U] = gs[0];
+            experts_scales[scale_base + 1U] = gs[1];
+            experts_scales[scale_base + 2U] = gs[2];
+
+            const auto blob_span =
+                std::span<std::byte>(experts_section.data() + layout.expert_blob_offset(0U, e),
+                                     static_cast<size_t>(layout.blob_stride_bytes));
+            const auto q_res = quantize_moe_nvfp4_expert_blob(ops, layout, src, gs, blob_span,
+                                                              Nvfp4QuantMethod::FourOverSix);
+            ASSERT_TRUE(q_res.ok()) << q_res.error;
+
+            auto check_plane = [&](std::string_view label, uint64_t c_off, uint64_t c_bytes,
+                                   uint64_t s_off, uint64_t s_bytes, float global_scale,
+                                   uint64_t rows, uint64_t cols,
+                                   std::span<const std::byte> ref_bf16) {
+                const auto codes_u8 = std::span<const uint8_t>(
+                    reinterpret_cast<const uint8_t*>(blob_span.data() + c_off),
+                    static_cast<size_t>(c_bytes));
+                const auto scales_u8 = std::span<const uint8_t>(
+                    reinterpret_cast<const uint8_t*>(blob_span.data() + s_off),
+                    static_cast<size_t>(s_bytes));
+                for (size_t i = 0; i < scales_u8.size(); ++i) {
+                    ASSERT_LE(scales_u8[i], kWarpNvfp4ScaleMax) << label << " idx=" << i;
+                }
+                const auto dq =
+                    dequantize_nvfp4_planes(codes_u8, scales_u8, global_scale, rows, cols);
+                ASSERT_TRUE(dq.ok()) << label << ": " << dq.error;
+                const std::vector<double> ref_f64 = decode_bf16_f64(ref_bf16);
+                const std::vector<double> got_f64 = floats_to_doubles(*dq.value);
+                const auto rl2 = rel_l2_err(ref_f64, got_f64);
+                ASSERT_TRUE(rl2.ok()) << label << ": " << rl2.error;
+                EXPECT_LT(*rl2.value, 0.15) << label;
+            };
+
+            check_plane("gate", layout.gate_codes_offset, layout.gate_codes_bytes,
+                        layout.gate_scales_offset, layout.gate_scales_bytes, gs[0], kInter, kHidden,
+                        experts[e].gate_bf16);
+            check_plane("up", layout.up_codes_offset, layout.up_codes_bytes,
+                        layout.up_scales_offset, layout.up_scales_bytes, gs[1], kInter, kHidden,
+                        experts[e].up_bf16);
+            check_plane("down", layout.down_codes_offset, layout.down_codes_bytes,
+                        layout.down_scales_offset, layout.down_scales_bytes, gs[2], kHidden, kInter,
+                        experts[e].down_bf16);
+        }
+
+        // Package into a .warp container and certify with full warp-verify (including 100% UE4M3
+        // scale scan inside experts and experts.scales audit).
+        const auto warp_path = tmp.path / "moe_nvfp4_512x2048.warp";
+        const std::string layout_json = serialize_moe_layout_json(layout);
+        const auto prof = make_uniform_moe_profile(kLayers, kExperts);
+        ASSERT_TRUE(prof.ok());
+        const auto prof_bytes = serialize_moe_prof(*prof.value);
+        ASSERT_TRUE(prof_bytes.ok());
+        const auto scales_bytes = std::as_bytes(std::span<const float>(experts_scales));
+        const std::string tok_json = R"({"version":"1.0","model":{"type":"BPE","vocab":{"a":0}}})";
+        const std::vector<std::byte> emb_bytes(16U * 128U * 2U, std::byte{0});
+        const std::vector<std::byte> dense_bytes(128U * 2U, std::byte{0});
+
+        WarpTensorIndex idx;
+        idx.schema_version = 1U;
+        WarpTensorDesc emb_desc;
+        emb_desc.name = "model.language_model.embed_tokens.weight";
+        emb_desc.section = "embeddings";
+        emb_desc.codec = WarpCodec::BF16;
+        emb_desc.shape = {16U, 128U};
+        emb_desc.data_offset = 0ULL;
+        emb_desc.data_size = emb_bytes.size();
+        idx.tensors.push_back(std::move(emb_desc));
+
+        WarpTensorDesc norm_desc;
+        norm_desc.name = "model.language_model.norm.weight";
+        norm_desc.section = "dense";
+        norm_desc.codec = WarpCodec::BF16;
+        norm_desc.shape = {128U};
+        norm_desc.data_offset = 0ULL;
+        norm_desc.data_size = dense_bytes.size();
+        idx.tensors.push_back(std::move(norm_desc));
+        const std::string idx_text = serialize_tensor_index(idx);
+
+        auto build_meta = [&](uint64_t meta_sz) {
+            return std::format("{{\n"
+                               "  \"schema_version\": 1,\n"
+                               "  \"model_id\": \"moe-nvfp4-gpu-test\",\n"
+                               "  \"arch\": \"qwen4exp\",\n"
+                               "  \"embed_placement\": \"vram\",\n"
+                               "  \"footprint\": {{\n"
+                               "    \"meta\": {},\n"
+                               "    \"tokenizer\": {},\n"
+                               "    \"tensors.index\": {},\n"
+                               "    \"experts.layout\": {},\n"
+                               "    \"experts.scales\": {},\n"
+                               "    \"experts.prof\": {},\n"
+                               "    \"embeddings\": {},\n"
+                               "    \"dense\": {},\n"
+                               "    \"experts\": {}\n"
+                               "  }}\n"
+                               "}}\n",
+                               meta_sz, tok_json.size(), idx_text.size(), layout_json.size(),
+                               scales_bytes.size(), prof_bytes.value->size(), emb_bytes.size(),
+                               dense_bytes.size(), experts_section.size());
+        };
+        std::string meta_text;
+        uint64_t meta_sz = 0ULL;
+        for (int iter = 0; iter < 8; ++iter) {
+            meta_text = build_meta(meta_sz);
+            if (meta_text.size() == meta_sz) {
+                break;
+            }
+            meta_sz = meta_text.size();
+        }
+        ASSERT_EQ(meta_text.size(), meta_sz);
+
+        auto writer_res = WarpWriter::create(warp_path, WarpArchId::QWEN4EXP);
+        ASSERT_TRUE(writer_res.ok()) << writer_res.error;
+        WarpWriter& writer = *writer_res.value;
+        ASSERT_TRUE(writer
+                        .write_section("meta", kWarpAlign4K,
+                                       std::as_bytes(std::span<const char>(meta_text)))
+                        .ok());
+        ASSERT_TRUE(writer
+                        .write_section("tokenizer", kWarpAlign4K,
+                                       std::as_bytes(std::span<const char>(tok_json)))
+                        .ok());
+        ASSERT_TRUE(writer
+                        .write_section("tensors.index", kWarpAlign4K,
+                                       std::as_bytes(std::span<const char>(idx_text)))
+                        .ok());
+        ASSERT_TRUE(writer
+                        .write_section(kSectionExpertsLayout, kWarpAlign4K,
+                                       std::as_bytes(std::span<const char>(layout_json)))
+                        .ok());
+        ASSERT_TRUE(writer.write_section(kSectionExpertsScales, kWarpAlign4K, scales_bytes).ok());
+        ASSERT_TRUE(
+            writer.write_section(kSectionExpertsProf, kWarpAlign4K, *prof_bytes.value).ok());
+        ASSERT_TRUE(writer.write_section("embeddings", kWarpAlign2M, emb_bytes).ok());
+        ASSERT_TRUE(writer.write_section("dense", kWarpAlign2M, dense_bytes).ok());
+        ASSERT_TRUE(writer.write_section(kSectionExperts, kWarpAlign2M, experts_section).ok());
+        ASSERT_TRUE(writer.finalize().ok());
+
+        const VerifyReport vr = verify_warp_file(warp_path, VerifyOptions{.quick = false});
+        ASSERT_TRUE(vr.valid) << verify_report_to_text(vr);
+    }
+
+    // 2. Verify calibration_slot_for_tensor() strictly separates .experts. ("expert_in" /
+    //    "expert_down_in") from dense MLP ("mlp_in" / "down_in") inside the same layer shard.
+    {
+        const auto calib_dir = tmp.path / "calib_moe_slots";
+        write_calibration_shard(calib_dir, 0,
+                                {
+                                    {"mlp_in", make_fast_spd_calibration(128ULL, 2.0F)},
+                                    {"down_in", make_fast_spd_calibration(128ULL, 2.0F)},
+                                    {"expert_in", make_fast_spd_calibration(kHidden, 4.0F)},
+                                    {"expert_down_in", make_fast_spd_calibration(kInter, 4.0F)},
+                                });
+
+        GpuQuantizerSession session(0, calib_dir);
+        const ConvertQuantBackend ops = session.backend();
+        ASSERT_TRUE(ops.begin_layer(ops.ctx, 0).ok());
+
+        // Dense MLP 128x128 uses mlp_in and down_in (dims=128).
+        const std::vector<std::byte> dense_w =
+            make_bf16_raw_tensor("dense", {128ULL, 128ULL}, rng, 1.0F).bytes;
+        for (const std::string_view dense_name :
+             {"model.language_model.layers.0.mlp.gate_proj.weight",
+              "model.language_model.layers.0.mlp.down_proj.weight"}) {
+            const ConvertQuantRequest req =
+                make_quant_req(dense_name, dense_w, DType::BF16, WarpCodec::NVFP4_PLANES, 128ULL,
+                               128ULL, 0, Nvfp4QuantMethod::GptqStatic, Fp8QuantMethod::Auto);
+            std::vector<uint8_t> codes(warp_nvfp4_codes_bytes(128ULL, 128ULL), 0xA5U);
+            std::vector<std::byte> scales(warp_nvfp4_scale_bytes(128ULL, 128ULL), std::byte{0xFFU});
+            ConvertQuantOutput out = make_quant_out(codes, scales);
+            const auto q = ops.quantize_tensor(ops.ctx, req, out);
+            ASSERT_TRUE(q.ok()) << dense_name << ": " << q.error;
+        }
+
+        // MoE expert 512x2048 uses expert_in (dim=2048) and expert_down_in (dim=512).
+        const MoeExpertSourceView src{
+            .layer_index = 0,
+            .expert_index = 0U,
+            .gate_bytes = experts[0].gate_bf16,
+            .up_bytes = experts[0].up_bf16,
+            .down_bytes = experts[0].down_bf16,
+            .gate_up_dtype = DType::BF16,
+            .down_dtype = DType::BF16,
+        };
+        for (const Nvfp4QuantMethod method :
+             {Nvfp4QuantMethod::GptqStatic, Nvfp4QuantMethod::AwqLite46}) {
+            const auto cal = calibrate_moe_nvfp4_expert_scales(ops, layout, src, method);
+            ASSERT_TRUE(cal.ok()) << nvfp4_quant_method_name(method) << ": " << cal.error;
+            std::vector<std::byte> blob(static_cast<size_t>(layout.blob_stride_bytes),
+                                        std::byte{0xFFU});
+            const auto q =
+                quantize_moe_nvfp4_expert_blob(ops, layout, src, *cal.value, blob, method);
+            ASSERT_TRUE(q.ok()) << nvfp4_quant_method_name(method) << ": " << q.error;
+        }
+        ops.end_layer(ops.ctx, 0);
+    }
+
+    // 3. Negative control: calibration shard containing ONLY dense mlp_in / down_in (even with
+    //    matching dimensions!) MUST fail for .experts. tensors instead of colliding with mlp_in.
+    {
+        const auto dense_only_dir = tmp.path / "calib_dense_only";
+        write_calibration_shard(dense_only_dir, 0,
+                                {
+                                    {"mlp_in", make_fast_spd_calibration(kHidden, 4.0F)},
+                                    {"down_in", make_fast_spd_calibration(kInter, 4.0F)},
+                                });
+
+        GpuQuantizerSession session(0, dense_only_dir);
+        const ConvertQuantBackend ops = session.backend();
+        ASSERT_TRUE(ops.begin_layer(ops.ctx, 0).ok());
+
+        const MoeExpertSourceView src{
+            .layer_index = 0,
+            .expert_index = 0U,
+            .gate_bytes = experts[0].gate_bf16,
+            .up_bytes = experts[0].up_bf16,
+            .down_bytes = experts[0].down_bf16,
+            .gate_up_dtype = DType::BF16,
+            .down_dtype = DType::BF16,
+        };
+        for (const Nvfp4QuantMethod method :
+             {Nvfp4QuantMethod::GptqStatic, Nvfp4QuantMethod::AwqLite46}) {
+            const auto cal = calibrate_moe_nvfp4_expert_scales(ops, layout, src, method);
+            ASSERT_TRUE(cal.ok()) << cal.error;
+            std::vector<std::byte> blob(static_cast<size_t>(layout.blob_stride_bytes),
+                                        std::byte{0xFFU});
+            const auto q =
+                quantize_moe_nvfp4_expert_blob(ops, layout, src, *cal.value, blob, method);
+            EXPECT_FALSE(q.ok()) << nvfp4_quant_method_name(method);
+            EXPECT_NE(q.error.find("expert_in"), std::string::npos) << q.error;
+        }
+        ops.end_layer(ops.ctx, 0);
     }
 }
 

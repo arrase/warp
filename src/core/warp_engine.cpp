@@ -220,6 +220,7 @@ make_c_config_from_payload(const detail::ModelLoadPayload& payload,
         cfg.kv_codec = static_cast<uint32_t>(resolved->kv_codec);
         cfg.speculative = static_cast<uint32_t>(resolved->speculative);
         cfg.priority = static_cast<uint32_t>(resolved->priority);
+        cfg.moe_vram_budget_bytes = resolved->moe_vram_budget_bytes;
     } else {
         cfg.flags = payload.flags;
         cfg.max_batch = payload.max_batch;
@@ -230,6 +231,7 @@ make_c_config_from_payload(const detail::ModelLoadPayload& payload,
         cfg.kv_codec = payload.kv_codec;
         cfg.speculative = payload.speculative;
         cfg.priority = payload.priority;
+        cfg.moe_vram_budget_bytes = payload.moe_vram_budget_bytes;
     }
     return cfg;
 }
@@ -250,6 +252,7 @@ make_c_config_from_resolved(const std::string& model_id, const ResolvedModelConf
     cfg.kv_codec = static_cast<uint32_t>(cfg_in.kv_codec);
     cfg.speculative = static_cast<uint32_t>(cfg_in.speculative);
     cfg.priority = static_cast<uint32_t>(cfg_in.priority);
+    cfg.moe_vram_budget_bytes = cfg_in.moe_vram_budget_bytes;
     return cfg;
 }
 
@@ -379,6 +382,13 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
     rec.in_flight_requests = (entry.admission != nullptr) ? entry.admission->slot.in_flight() : 0U;
     rec.last_active_ns = last_active_ns;
     rec.vram_weights_bytes = entry.mem.vram_weights_bytes;
+    rec.vram_moe_budget_bytes =
+        (state != ModelLifecycleState::RamParked) ? entry.mem.vram_moe_budget_bytes : 0ULL;
+    rec.vram_moe_mapped_bytes =
+        (state != ModelLifecycleState::RamParked) ? entry.mem.vram_moe_bytes : 0ULL;
+    rec.moe_hot_experts =
+        (state != ModelLifecycleState::RamParked) ? entry.mem.moe_hot_experts : 0U;
+    rec.moe_total_experts = entry.mem.moe_total_experts;
     rec.vram_kv_budget_bytes = entry.mem.vram_kv_budget_bytes;
     rec.vram_kv_mapped_bytes = (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr &&
                                 state != ModelLifecycleState::RamParked)
@@ -1082,6 +1092,10 @@ void sync_snapshot_from_entry_locked(detail::ModelSnapshot& snap,
     snap.eval_lm_head_micro_batch = entry.eval_lm_head_micro_batch;
     snap.max_logits_rows = entry.max_logits_rows;
     const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
+    snap.mem.vram_moe_budget_bytes = active ? entry.mem.vram_moe_budget_bytes : 0ULL;
+    snap.mem.vram_moe_bytes = active ? entry.mem.vram_moe_bytes : 0ULL;
+    snap.mem.moe_hot_experts = active ? entry.mem.moe_hot_experts : 0U;
+    snap.mem.moe_total_experts = entry.mem.moe_total_experts;
     snap.mem.vram_kv_budget_bytes = active ? entry.mem.vram_kv_budget_bytes : 0ULL;
     snap.mem.vram_gdn_bytes = active ? entry.mem.vram_gdn_bytes : 0ULL;
     snap.mem.vram_graphs_bytes = active ? entry.mem.vram_graphs_bytes : 0ULL;
@@ -1173,6 +1187,9 @@ void commit_reconfigured_entry(detail::LoadedModelEntry& entry, const LoadPlanOu
     if (active) {
         entry.planned_swa_kv_pages = plan.planned_swa_kv_pages;
         entry.planned_global_kv_pages = plan.planned_global_kv_pages;
+        entry.mem.vram_moe_budget_bytes = plan.feasibility.vram_moe_budget_bytes;
+    } else {
+        entry.mem.vram_moe_budget_bytes = 0ULL;
     }
 
     if (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr) {
@@ -1227,6 +1244,8 @@ struct LoadedModelInitRecords {
     out.entry.spec = spec;
     out.entry.active_config = plan.resolved;
     out.entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
+    out.entry.mem.vram_moe_budget_bytes = plan.feasibility.vram_moe_budget_bytes;
+    out.entry.mem.moe_total_experts = spec.moe_layers * spec.moe_num_experts;
     out.entry.mem.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
     out.entry.mem.pinned_ram_bytes = outcome.pinned_ram_bytes;
     out.entry.planned_swa_kv_pages = plan.planned_swa_kv_pages;
@@ -1240,6 +1259,8 @@ struct LoadedModelInitRecords {
     out.snap.lifecycle_state = ModelLifecycleState::VramActive;
     out.snap.residency = WARP_RESIDENCY_VRAM_ACTIVE;
     out.snap.active_config = plan.resolved;
+    out.snap.mem.vram_moe_budget_bytes = out.entry.mem.vram_moe_budget_bytes;
+    out.snap.mem.moe_total_experts = out.entry.mem.moe_total_experts;
     out.snap.mem.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
     out.snap.mem.pinned_ram_bytes = outcome.pinned_ram_bytes;
 
@@ -1667,6 +1688,7 @@ struct ModelLifecycleOps {
         }
         entry.planned_swa_kv_pages = out_plan.planned_swa_kv_pages;
         entry.planned_global_kv_pages = out_plan.planned_global_kv_pages;
+        entry.mem.vram_moe_budget_bytes = out_plan.feasibility.vram_moe_budget_bytes;
 
         const std::optional<ResidencyModelInfo> rinfo =
             eng.residency_manager_->query(entry.model_id);
@@ -3363,7 +3385,7 @@ WarpEngine::WarpEngine(PrivateTag, EngineCreateParams params)
                     return WARP_OK;
                 }
                 const size_t reclaimed = governor_.reclaim_unpinned_pages_for_borrow(needed_pages);
-                return (reclaimed > 0U) ? WARP_OK : WARP_REFUSED_CAPACITY;
+                return (reclaimed >= needed_pages) ? WARP_OK : WARP_REFUSED_CAPACITY;
             });
     }
 }
@@ -3614,6 +3636,7 @@ warp_status_t WarpEngine::model_load(const warp_model_config_t& cfg,
     payload->kv_codec = cfg.kv_codec;
     payload->speculative = cfg.speculative;
     payload->priority = cfg.priority;
+    payload->moe_vram_budget_bytes = cfg.moe_vram_budget_bytes;
     payload->result.struct_size = sizeof(warp_model_load_result_t);
 
     auto promise = std::make_shared<std::promise<warp_status_t>>();
@@ -3713,6 +3736,9 @@ warp_status_t WarpEngine::models_query(warp_model_info_t* out_models, uint32_t c
         dst.swa_active_kv_bytes_per_seq = snap.info.swa_active_kv_bytes_per_seq;
         dst.host_mlocked_bytes = snap.mem.host_mlocked_bytes;
         dst.host_parked_bytes = snap.mem.host_parked_bytes;
+        dst.vram_moe_bytes = active ? snap.mem.vram_moe_bytes : 0ULL;
+        dst.moe_hot_experts = active ? snap.mem.moe_hot_experts : 0U;
+        dst.moe_total_experts = snap.mem.moe_total_experts;
     }
 
     out_count = to_write;
@@ -4075,6 +4101,7 @@ warp_status_t WarpEngine::metrics(warp_engine_metrics_t& out_metrics) const {
     out_metrics.llg_reject_count = snap.llg_reject_count;
     out_metrics.llg_ff_tokens_total = snap.llg_ff_tokens_total;
     out_metrics.refused_capacity_total = refused_capacity_total_.load();
+    out_metrics.vram_moe_bytes = acct.vram_moe_bytes;
     return WARP_OK;
 }
 

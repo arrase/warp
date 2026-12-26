@@ -4,6 +4,9 @@
 #include "json_parse.hpp"
 #include "warp_convert_internal.hpp"
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
@@ -138,15 +141,20 @@ Result<WarpArchId> arch_id_from_hf_config(const nlohmann::json& config,
     if (model_type == "gemma4_unified" || model_type == "gemma4_unified_text") {
         return Result<WarpArchId>::success(WarpArchId::GEMMA4_UNIFIED);
     }
+    if (model_type == "gemma4" || model_type == "gemma4_text") {
+        return Result<WarpArchId>::success(WarpArchId::GEMMA4);
+    }
     if (model_type == "qwen3_5" || model_type == "qwen3_5_text") {
         return Result<WarpArchId>::success(WarpArchId::QWEN3_5);
     }
     if (model_type.empty()) {
         return Result<WarpArchId>::failure(
-            "config.json missing model_type (expected 'gemma4_unified' or 'qwen3_5')");
+            "config.json missing model_type (expected 'gemma4_unified', 'gemma4', or 'qwen3_5')");
     }
-    return Result<WarpArchId>::failure(std::format(
-        "unsupported model_type '{}' (expected 'gemma4_unified' or 'qwen3_5')", model_type));
+    return Result<WarpArchId>::failure(
+        std::format("unsupported model_type '{}' (expected 'gemma4_unified', 'gemma4', or "
+                    "'qwen3_5')",
+                    model_type));
 }
 
 Result<CommonMetaInputs> load_common_meta_inputs(const std::filesystem::path& input_dir) {
@@ -194,10 +202,84 @@ Result<CommonMetaInputs> load_common_meta_inputs(const std::filesystem::path& in
     return Result<CommonMetaInputs>::success(std::move(out));
 }
 
+Result<bool> calibrate_moe_nvfp4_global_scales(const ConvertOptions& options,
+                                               const SafetensorsCheckpoint& ckpt, MoePlan& moe_plan,
+                                               const ConvertQuantBackend& quant_backend) {
+    const MoeExpertBlobLayout& layout = moe_plan.layout;
+    uint64_t total_experts = 0ULL;
+    uint64_t total_scales = 0ULL;
+    if (!checked_mul_u64(layout.num_layers, layout.num_experts, total_experts) ||
+        !checked_mul_u64(total_experts, kWarpMoeNvfp4GlobalScalesPerExpert, total_scales)) {
+        return Result<bool>::failure("MoE experts.scales count overflow");
+    }
+    moe_plan.global_scales.assign(static_cast<size_t>(total_scales), 0.0F);
+
+    for (uint32_t layer_idx = 0U; layer_idx < moe_plan.layers.size(); ++layer_idx) {
+        const MoeLayerPlan& layer = moe_plan.layers[layer_idx];
+        auto gu_res = ckpt.tensor_bytes(layer.gate_up_src_name);
+        if (!gu_res.ok()) {
+            return Result<bool>::failure(std::move(gu_res.error));
+        }
+        auto dn_res = ckpt.tensor_bytes(layer.down_src_name);
+        if (!dn_res.ok()) {
+            return Result<bool>::failure(std::move(dn_res.error));
+        }
+
+        const uint64_t gate_slice_bytes = static_cast<uint64_t>(layout.intermediate_size) *
+                                          static_cast<uint64_t>(layout.hidden_size) *
+                                          static_cast<uint64_t>(dtype_size(layer.gate_up_dtype));
+        const uint64_t gu_expert_bytes = gate_slice_bytes * 2ULL;
+        const uint64_t dn_expert_bytes = static_cast<uint64_t>(layout.hidden_size) *
+                                         static_cast<uint64_t>(layout.intermediate_size) *
+                                         static_cast<uint64_t>(dtype_size(layer.down_dtype));
+        if (gu_res.value->size() != static_cast<size_t>(layout.num_experts * gu_expert_bytes) ||
+            dn_res.value->size() != static_cast<size_t>(layout.num_experts * dn_expert_bytes)) {
+            return Result<bool>::failure(std::format(
+                "3D expert tensor byte size mismatch during calibration on layer {}", layer_idx));
+        }
+
+        for (uint32_t e = 0U; e < layout.num_experts; ++e) {
+            const uint64_t gu_off = static_cast<uint64_t>(e) * gu_expert_bytes;
+            const uint64_t dn_off = static_cast<uint64_t>(e) * dn_expert_bytes;
+            const MoeExpertSourceView src{
+                .layer_index = layer.layer_index,
+                .expert_index = e,
+                .gate_bytes = gu_res.value->subspan(static_cast<size_t>(gu_off),
+                                                    static_cast<size_t>(gate_slice_bytes)),
+                .up_bytes = gu_res.value->subspan(static_cast<size_t>(gu_off + gate_slice_bytes),
+                                                  static_cast<size_t>(gate_slice_bytes)),
+                .down_bytes = dn_res.value->subspan(static_cast<size_t>(dn_off),
+                                                    static_cast<size_t>(dn_expert_bytes)),
+                .gate_up_dtype = layer.gate_up_dtype,
+                .down_dtype = layer.down_dtype,
+            };
+            auto scales_res =
+                calibrate_moe_nvfp4_expert_scales(quant_backend, layout, src, options.nvfp4_method);
+            ckpt.advise_dontneed_subrange(layer.gate_up_src_name, gu_off, gu_expert_bytes);
+            ckpt.advise_dontneed_subrange(layer.down_src_name, dn_off, dn_expert_bytes);
+            if (!scales_res.ok()) {
+                ckpt.advise_dontneed(layer.gate_up_src_name);
+                ckpt.advise_dontneed(layer.down_src_name);
+                return Result<bool>::failure(std::move(scales_res.error));
+            }
+            const auto base =
+                static_cast<size_t>(((static_cast<uint64_t>(layer_idx) * layout.num_experts) + e) *
+                                    kWarpMoeNvfp4GlobalScalesPerExpert);
+            moe_plan.global_scales[base + 0U] = (*scales_res.value)[0];
+            moe_plan.global_scales[base + 1U] = (*scales_res.value)[1];
+            moe_plan.global_scales[base + 2U] = (*scales_res.value)[2];
+        }
+        ckpt.advise_dontneed(layer.gate_up_src_name);
+        ckpt.advise_dontneed(layer.down_src_name);
+    }
+    return Result<bool>::success(true);
+}
+
 Result<bool> calibrate_backend_global_scales(const ConvertOptions& options,
                                              const SafetensorsCheckpoint& ckpt, LayoutPlan& layout,
                                              const ConvertQuantBackend* quant_backend) {
-    bool needs_backend = false;
+    bool needs_backend =
+        layout.moe_plan.has_value() && layout.moe_plan->layout.codec == WarpCodec::NVFP4_PLANES;
     for (const PlannedTensor& pt : layout.dense_plan) {
         if (pt.desc.codec == WarpCodec::FP8 || pt.desc.codec == WarpCodec::NVFP4_PLANES) {
             needs_backend = true;
@@ -254,6 +336,10 @@ Result<bool> calibrate_backend_global_scales(const ConvertOptions& options,
         }
         pt.desc.global_scale = gs;
     }
+
+    if (layout.moe_plan.has_value() && layout.moe_plan->layout.codec == WarpCodec::NVFP4_PLANES) {
+        return calibrate_moe_nvfp4_global_scales(options, ckpt, *layout.moe_plan, *quant_backend);
+    }
     return Result<bool>::success(true);
 }
 
@@ -282,6 +368,18 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
     };
     if (readout_plan.has_value()) {
         footprint["readout"] = inputs.readout_size;
+    }
+    if (inputs.experts_layout_size > 0ULL) {
+        footprint[std::string(kSectionExpertsLayout)] = inputs.experts_layout_size;
+    }
+    if (inputs.experts_scales_size > 0ULL) {
+        footprint[std::string(kSectionExpertsScales)] = inputs.experts_scales_size;
+    }
+    if (inputs.experts_prof_size > 0ULL) {
+        footprint[std::string(kSectionExpertsProf)] = inputs.experts_prof_size;
+    }
+    if (inputs.experts_size > 0ULL) {
+        footprint[std::string(kSectionExperts)] = inputs.experts_size;
     }
 
     nlohmann::json meta_json{
@@ -923,6 +1021,9 @@ std::optional<bool> parse_string_option_flag(std::string_view arg,
     if (arg == "--calibration-dir") {
         return require_path_arg(arg, args, index, result, cfg.calibration_dir);
     }
+    if (arg == "--expert-profile") {
+        return require_path_arg(arg, args, index, result, cfg.expert_profile_path);
+    }
     if (arg == "--model-id") {
         return require_non_empty_arg(arg, args, index, result, cfg.model_id);
     }
@@ -1053,6 +1154,7 @@ std::string_view convert_cli_usage() noexcept {
            "  --upstream-revision <rev>  Upstream Hugging Face revision override\n"
            "  --mxfp8-lm-head            Emit untied MXFP8 (VEC32_UE8M0) lm_head in dense\n"
            "  --calibration-dir <dir>    Directory containing per-layer calibration Hessians\n"
+           "  --expert-profile <path>    Optional MoE profile (.prof or .json) for experts.prof\n"
            "  --nvfp4-method <method>    NVFP4 method: "
            "auto|rtn|4over6|gptq|gptq-static|awq-lite-46\n"
            "  --fp8-method <method>      FP8 method: auto|absmax|mse|gptq\n"
@@ -1123,6 +1225,8 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
         Result<detail::LayoutPlan>::failure("unsupported WarpArchId");
     if (arch_id == WarpArchId::GEMMA4_UNIFIED) {
         layout_res = detail::plan_gemma4(options, ckpt, meta_inputs);
+    } else if (arch_id == WarpArchId::GEMMA4) {
+        layout_res = detail::plan_gemma4_moe(options, ckpt, meta_inputs);
     } else if (arch_id == WarpArchId::QWEN3_5) {
         layout_res = detail::plan_qwen3_5(options, ckpt, meta_inputs);
     }
@@ -1156,6 +1260,13 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
     meta_inputs.readout_size = layout.readout_size;
     meta_inputs.embeddings_size = layout.embeddings_size;
     meta_inputs.dense_size = layout.dense_size;
+    if (layout.moe_plan.has_value()) {
+        meta_inputs.experts_layout_size =
+            static_cast<uint64_t>(layout.moe_plan->layout_json_text.size());
+        meta_inputs.experts_scales_size = layout.moe_plan->layout.experts_scales_bytes;
+        meta_inputs.experts_prof_size = static_cast<uint64_t>(layout.moe_plan->prof_bytes.size());
+        meta_inputs.experts_size = layout.moe_plan->layout.total_experts_bytes;
+    }
     auto meta_text_res =
         detail::build_meta_json(options, model_id, meta_inputs, layout.readout_plan);
     if (!meta_text_res.ok()) {
@@ -1185,6 +1296,221 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
     out.tensor_count = tensor_index.tensors.size();
     out.quantized_tensors = layout.quantized_tensors;
     return Result<ConvertSummary>::success(std::move(out));
+}
+
+Result<std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert>>
+calibrate_moe_nvfp4_expert_scales(const ConvertQuantBackend& quant_backend,
+                                  const MoeExpertBlobLayout& layout, const MoeExpertSourceView& src,
+                                  Nvfp4QuantMethod nvfp4_method) {
+    if (layout.codec != WarpCodec::NVFP4_PLANES) {
+        return Result<std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert>>::failure(
+            "calibrate_moe_nvfp4_expert_scales requires NVFP4_PLANES layout");
+    }
+    if (quant_backend.calibrate_global_scale == nullptr) {
+        return Result<std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert>>::failure(
+            "ConvertQuantBackend missing calibrate_global_scale callback");
+    }
+
+    const std::array<std::string, kWarpMoeNvfp4GlobalScalesPerExpert> names = {
+        std::format("model.language_model.layers.{}.experts.{}.gate_proj", src.layer_index,
+                    src.expert_index),
+        std::format("model.language_model.layers.{}.experts.{}.up_proj", src.layer_index,
+                    src.expert_index),
+        std::format("model.language_model.layers.{}.experts.{}.down_proj", src.layer_index,
+                    src.expert_index),
+    };
+    struct MatrixSpec {
+        std::span<const std::byte> bytes;
+        DType dtype;
+        uint64_t rows;
+        uint64_t cols;
+    };
+    const std::array<MatrixSpec, kWarpMoeNvfp4GlobalScalesPerExpert> specs = {
+        {
+            {
+                .bytes = src.gate_bytes,
+                .dtype = src.gate_up_dtype,
+                .rows = layout.intermediate_size,
+                .cols = layout.hidden_size,
+            },
+            {
+                .bytes = src.up_bytes,
+                .dtype = src.gate_up_dtype,
+                .rows = layout.intermediate_size,
+                .cols = layout.hidden_size,
+            },
+            {
+                .bytes = src.down_bytes,
+                .dtype = src.down_dtype,
+                .rows = layout.hidden_size,
+                .cols = layout.intermediate_size,
+            },
+        },
+    };
+
+    std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert> scales{};
+    for (size_t i = 0; i < kWarpMoeNvfp4GlobalScalesPerExpert; ++i) {
+        const ConvertQuantRequest req{
+            .tensor_name = names[i],
+            .src_names = {},
+            .src_bytes = specs[i].bytes,
+            .src_dtype = specs[i].dtype,
+            .codec = WarpCodec::NVFP4_PLANES,
+            .rows = specs[i].rows,
+            .cols = specs[i].cols,
+            .layer_index = src.layer_index,
+            .global_scale = 0.0F,
+            .nvfp4_method = nvfp4_method,
+            .fp8_method = Fp8QuantMethod::Auto,
+        };
+        auto gs_res = quant_backend.calibrate_global_scale(quant_backend.ctx, req);
+        if (!gs_res.ok()) {
+            return Result<std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert>>::failure(
+                std::format("failed to calibrate global_scale for '{}': {}", names[i],
+                            gs_res.error));
+        }
+        const float gs = *gs_res.value;
+        if (!std::isfinite(gs) || gs <= 0.0F) {
+            return Result<std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert>>::failure(
+                std::format("calibrated global_scale for '{}' must be finite positive (got {})",
+                            names[i], gs));
+        }
+        scales[i] = gs;
+    }
+    return Result<std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert>>::success(scales);
+}
+
+Result<bool>
+quantize_moe_nvfp4_expert_blob(const ConvertQuantBackend& quant_backend,
+                               const MoeExpertBlobLayout& layout, const MoeExpertSourceView& src,
+                               const std::array<float, kWarpMoeNvfp4GlobalScalesPerExpert>& scales,
+                               std::span<std::byte> blob_out, Nvfp4QuantMethod nvfp4_method) {
+    if (layout.codec != WarpCodec::NVFP4_PLANES) {
+        return Result<bool>::failure("quantize_moe_nvfp4_expert_blob requires NVFP4_PLANES layout");
+    }
+    if (quant_backend.quantize_tensor == nullptr) {
+        return Result<bool>::failure("ConvertQuantBackend missing quantize_tensor callback");
+    }
+    if (blob_out.size() != layout.blob_stride_bytes) {
+        return Result<bool>::failure("expert blob output buffer size mismatch");
+    }
+
+    const std::array<std::string, kWarpMoeNvfp4GlobalScalesPerExpert> names = {
+        std::format("model.language_model.layers.{}.experts.{}.gate_proj", src.layer_index,
+                    src.expert_index),
+        std::format("model.language_model.layers.{}.experts.{}.up_proj", src.layer_index,
+                    src.expert_index),
+        std::format("model.language_model.layers.{}.experts.{}.down_proj", src.layer_index,
+                    src.expert_index),
+    };
+    struct PlaneSpec {
+        std::span<const std::byte> src_bytes;
+        DType dtype;
+        uint64_t rows;
+        uint64_t cols;
+        uint64_t codes_offset;
+        uint64_t codes_bytes;
+        uint64_t scales_offset;
+        uint64_t scales_bytes;
+    };
+    const std::array<PlaneSpec, kWarpMoeNvfp4GlobalScalesPerExpert> specs = {
+        {
+            {
+                .src_bytes = src.gate_bytes,
+                .dtype = src.gate_up_dtype,
+                .rows = layout.intermediate_size,
+                .cols = layout.hidden_size,
+                .codes_offset = layout.gate_codes_offset,
+                .codes_bytes = layout.gate_codes_bytes,
+                .scales_offset = layout.gate_scales_offset,
+                .scales_bytes = layout.gate_scales_bytes,
+            },
+            {
+                .src_bytes = src.up_bytes,
+                .dtype = src.gate_up_dtype,
+                .rows = layout.intermediate_size,
+                .cols = layout.hidden_size,
+                .codes_offset = layout.up_codes_offset,
+                .codes_bytes = layout.up_codes_bytes,
+                .scales_offset = layout.up_scales_offset,
+                .scales_bytes = layout.up_scales_bytes,
+            },
+            {
+                .src_bytes = src.down_bytes,
+                .dtype = src.down_dtype,
+                .rows = layout.hidden_size,
+                .cols = layout.intermediate_size,
+                .codes_offset = layout.down_codes_offset,
+                .codes_bytes = layout.down_codes_bytes,
+                .scales_offset = layout.down_scales_offset,
+                .scales_bytes = layout.down_scales_bytes,
+            },
+        },
+    };
+
+    const auto max_codes_bytes =
+        static_cast<size_t>(std::max<uint64_t>(layout.gate_codes_bytes, layout.down_codes_bytes));
+    std::vector<uint8_t> codes_tmp(max_codes_bytes);
+
+    for (size_t i = 0; i < kWarpMoeNvfp4GlobalScalesPerExpert; ++i) {
+        if (!std::isfinite(scales[i]) || scales[i] <= 0.0F) {
+            return Result<bool>::failure(
+                std::format("invalid global_scale {} for '{}'", scales[i], names[i]));
+        }
+        const PlaneSpec& sp = specs[i];
+        const auto codes_out =
+            std::span<uint8_t>(codes_tmp.data(), static_cast<size_t>(sp.codes_bytes));
+        const auto scales_span = blob_out.subspan(static_cast<size_t>(sp.scales_offset),
+                                                  static_cast<size_t>(sp.scales_bytes));
+        // Sentinel pre-fill scale sub-plane with 0xFF so any unwritten UE4M3 cell fails loudly.
+        std::ranges::fill(scales_span, std::byte{0xFFU});
+
+        const ConvertQuantRequest req{
+            .tensor_name = names[i],
+            .src_names = {},
+            .src_bytes = sp.src_bytes,
+            .src_dtype = sp.dtype,
+            .codec = WarpCodec::NVFP4_PLANES,
+            .rows = sp.rows,
+            .cols = sp.cols,
+            .layer_index = src.layer_index,
+            .global_scale = scales[i],
+            .nvfp4_method = nvfp4_method,
+            .fp8_method = Fp8QuantMethod::Auto,
+        };
+        ConvertQuantOutput out{
+            .codes_out = codes_out,
+            .scales_out = scales_span,
+            .global_scale_out = 0.0F,
+        };
+        if (auto q_res = quant_backend.quantize_tensor(quant_backend.ctx, req, out); !q_res.ok()) {
+            return Result<bool>::failure(
+                std::format("failed to quantize '{}': {}", names[i], q_res.error));
+        }
+        if (std::bit_cast<uint32_t>(out.global_scale_out) != std::bit_cast<uint32_t>(scales[i])) {
+            return Result<bool>::failure(
+                std::format("quantization backend global_scale mismatch for '{}' (expected {}, "
+                            "got {})",
+                            names[i], scales[i], out.global_scale_out));
+        }
+        for (size_t s = 0; s < scales_span.size(); ++s) {
+            if (const auto b = std::to_integer<uint8_t>(scales_span[s]); b > kWarpNvfp4ScaleMax) {
+                return Result<bool>::failure(std::format(
+                    "NVFP4_PLANES backend emitted illegal UE4M3 scale byte 0x{:02X} (> 0x7E) for "
+                    "'{}' at scales offset {}",
+                    b, names[i], s));
+            }
+        }
+        std::memcpy(blob_out.data() + static_cast<size_t>(sp.codes_offset), codes_out.data(),
+                    codes_out.size());
+    }
+
+    if (layout.tail_pad_bytes > 0ULL) {
+        std::ranges::fill(blob_out.subspan(static_cast<size_t>(layout.payload_bytes),
+                                           static_cast<size_t>(layout.tail_pad_bytes)),
+                          std::byte{0});
+    }
+    return Result<bool>::success(true);
 }
 
 } // namespace warp
