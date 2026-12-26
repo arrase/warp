@@ -1640,8 +1640,8 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
 [[nodiscard]] Result<uint64_t> detect_safetensors_readout_bytes(const std::filesystem::path& dir,
                                                                 ModelFootprintSpec& spec) {
     const std::filesystem::path readout_path = dir / "readout.safetensors";
-    const std::filesystem::path decision_path = dir / "decision_config.json";
-    if (!is_existing_regular_file(readout_path) || !is_existing_regular_file(decision_path)) {
+    if (!is_existing_regular_file(readout_path) ||
+        !is_existing_regular_file(dir / "decision_config.json")) {
         spec.pipeline_kind = WARP_PIPELINE_A;
         spec.default_priority = WARP_MODEL_PRIORITY_P1;
         return Result<uint64_t>::success(0ULL);

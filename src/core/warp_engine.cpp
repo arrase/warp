@@ -1211,40 +1211,47 @@ void commit_reconfigured_entry(detail::LoadedModelEntry& entry, const LoadPlanOu
     }
 }
 
-void init_loaded_model_records(const detail::ModelLoadPayload& payload,
-                               const ModelFootprintSpec& spec, const LoadPlanOutcome& plan,
-                               ModelLoadOutcome outcome, detail::LoadedModelEntry& entry,
-                               detail::ModelSnapshot& snap,
-                               std::vector<VirtualArena*>& parkable_arenas,
-                               ResidencyCallbacks& callbacks) {
-    entry.model_id = payload.model_id;
-    entry.spec = spec;
-    entry.active_config = plan.resolved;
-    entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
-    entry.mem.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
-    entry.mem.pinned_ram_bytes = outcome.pinned_ram_bytes;
-    entry.planned_swa_kv_pages = plan.planned_swa_kv_pages;
-    entry.planned_global_kv_pages = plan.planned_global_kv_pages;
-    entry.max_batch = plan.resolved.max_batch;
-    entry.max_context_tokens = plan.resolved.max_context_tokens;
-    entry.max_chunk_tokens = plan.resolved.max_chunk_tokens;
-    entry.eval_lm_head_micro_batch = plan.resolved.eval_lm_head_micro_batch;
+struct LoadedModelInitRecords {
+    detail::LoadedModelEntry entry{};
+    detail::ModelSnapshot snap{};
+    std::vector<VirtualArena*> parkable_arenas;
+    ResidencyCallbacks callbacks{};
+};
 
-    snap.model_id = payload.model_id;
-    snap.lifecycle_state = ModelLifecycleState::VramActive;
-    snap.residency = WARP_RESIDENCY_VRAM_ACTIVE;
-    snap.active_config = plan.resolved;
-    snap.mem.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
-    snap.mem.pinned_ram_bytes = outcome.pinned_ram_bytes;
+[[nodiscard]] LoadedModelInitRecords init_loaded_model_records(std::string_view model_id,
+                                                               const ModelFootprintSpec& spec,
+                                                               const LoadPlanOutcome& plan,
+                                                               ModelLoadOutcome outcome) {
+    LoadedModelInitRecords out{};
+    out.entry.model_id = std::string(model_id);
+    out.entry.spec = spec;
+    out.entry.active_config = plan.resolved;
+    out.entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
+    out.entry.mem.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
+    out.entry.mem.pinned_ram_bytes = outcome.pinned_ram_bytes;
+    out.entry.planned_swa_kv_pages = plan.planned_swa_kv_pages;
+    out.entry.planned_global_kv_pages = plan.planned_global_kv_pages;
+    out.entry.max_batch = plan.resolved.max_batch;
+    out.entry.max_context_tokens = plan.resolved.max_context_tokens;
+    out.entry.max_chunk_tokens = plan.resolved.max_chunk_tokens;
+    out.entry.eval_lm_head_micro_batch = plan.resolved.eval_lm_head_micro_batch;
+
+    out.snap.model_id = out.entry.model_id;
+    out.snap.lifecycle_state = ModelLifecycleState::VramActive;
+    out.snap.residency = WARP_RESIDENCY_VRAM_ACTIVE;
+    out.snap.active_config = plan.resolved;
+    out.snap.mem.vram_kv_budget_bytes = outcome.vram_kv_budget_bytes;
+    out.snap.mem.pinned_ram_bytes = outcome.pinned_ram_bytes;
 
     if (outcome.classify_facade != nullptr) {
-        populate_classify_model_entry(plan.resolved, std::move(outcome.classify_facade), entry,
-                                      snap, parkable_arenas, callbacks);
+        populate_classify_model_entry(plan.resolved, std::move(outcome.classify_facade), out.entry,
+                                      out.snap, out.parkable_arenas, out.callbacks);
     } else {
-        populate_generate_model_entry(std::move(outcome.facade), plan, entry, snap, parkable_arenas,
-                                      callbacks);
+        populate_generate_model_entry(std::move(outcome.facade), plan, out.entry, out.snap,
+                                      out.parkable_arenas, out.callbacks);
     }
-    entry.parkable = !parkable_arenas.empty();
+    out.entry.parkable = !out.parkable_arenas.empty();
+    return out;
 }
 
 void register_va_kv_arena(MemoryGovernorCore& governor, const detail::LoadedModelEntry& stored) {
@@ -2096,12 +2103,8 @@ struct ModelLifecycleOps {
                                                      const ModelFootprintSpec& spec,
                                                      const LoadPlanOutcome& plan,
                                                      ModelLoadOutcome outcome) {
-        WarpEngine::LoadedModelEntry entry{};
-        WarpEngine::ModelSnapshot snap{};
-        std::vector<VirtualArena*> parkable_arenas;
-        ResidencyCallbacks callbacks{};
-        init_loaded_model_records(payload, spec, plan, std::move(outcome), entry, snap,
-                                  parkable_arenas, callbacks);
+        auto [entry, snap, parkable_arenas, callbacks] =
+            init_loaded_model_records(payload.model_id, spec, plan, std::move(outcome));
 
         if (const warp_status_t reg_st = eng.residency_manager_->register_model(
                 entry.model_id, std::move(parkable_arenas), entry.mem.vram_weights_bytes,
@@ -2407,8 +2410,7 @@ struct EngineWorker {
     }
 
     void wait_when_idle() {
-        const auto& ws = eng.worker_state_;
-        if (!ws.pending_transitions.empty()) {
+        if (const auto& ws = eng.worker_state_; !ws.pending_transitions.empty()) {
             ModelLifecycleOps{eng}.process_ready_transitions();
             if (!ws.pending_transitions.empty()) {
                 (void)eng.control_channel_.wait_for_work_or_space(kDrainWaitTimeout,
