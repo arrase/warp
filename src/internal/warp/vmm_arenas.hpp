@@ -25,6 +25,8 @@ struct VirtualArenaConfig {
     std::vector<size_t> internal_guard_pages;
 };
 
+class ScratchArena;
+
 namespace detail {
 
 // Heap-allocated atomic poison flags so VmmSlotTable stays Rule-of-Zero and movable while
@@ -35,19 +37,28 @@ struct PoisonState {
 };
 
 // Heap-allocated synchronization and encoder-borrow bookkeeping so ScratchArena stays Rule-of-Zero.
-struct ScratchArenaEncoderState {
+class ScratchArenaEncoderState {
+  public:
     using ReclaimFn = std::function<warp_status_t(size_t needed_pages)>;
     using ReleaseFn = std::function<void(size_t released_pages)>;
 
-    // Lock order: borrow_mu (outer, serializes borrow/reclaim/release transactions across
-    // callbacks) -> mu (inner, guards EncoderRegion state and arena transitions).
-    mutable std::mutex borrow_mu;
-    mutable std::mutex mu;
     std::atomic<warp_status_t> slab_fault_status{WARP_OK};
     size_t mapped_pages = 0U;
     std::vector<uint8_t> page_in_use;
     ReclaimFn reclaim_cb;
     ReleaseFn release_cb;
+
+    [[nodiscard]] std::unique_lock<std::mutex> lock_state() const {
+        return std::unique_lock<std::mutex>(mu_);
+    }
+
+  private:
+    friend class warp::ScratchArena;
+
+    // Lock order: borrow_mu_ (outer, serializes borrow/reclaim/release transactions across
+    // callbacks) -> mu_ (inner, guards EncoderRegion state and arena transitions).
+    mutable std::mutex borrow_mu_;
+    mutable std::mutex mu_;
 };
 
 struct VmmPageSet {

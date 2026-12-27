@@ -14,10 +14,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Note: pillow/torchvision are omitted from uv.lock while upstream Pillow <= 13.0.0
+# has an unpatched moderate advisory (GHSA-rr9w-vmjp-9cg9); regenerate offline vision
+# goldens with `uv run --project tools --extra hf --with pillow --with torchvision ...`.
 hf = [
-    "pillow>=13.0.0",
     "torch",
-    "torchvision",
     "transformers",
     "torchaudio",
 ]

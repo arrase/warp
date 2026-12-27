@@ -387,8 +387,8 @@ void populate_spec_from_generate_facade(scheduler::PipeAEngineFacade& facade,
     spec.vram_weights_bytes = info.vram_weights_bytes;
     spec.pinned_embed_bytes = outcome_pinned_ram_bytes;
     spec.vram_drafter_bytes = mem.vram_drafter_bytes;
-    const scheduler::VisionCapabilities vis_caps = facade.vision_capabilities();
-    if (vis_caps.has_weights || vis_caps.supported || mem.vram_vision_bytes > 0ULL ||
+    if (const scheduler::VisionCapabilities vis_caps = facade.vision_capabilities();
+        vis_caps.has_weights || vis_caps.supported || mem.vram_vision_bytes > 0ULL ||
         mem.pinned_vision_bytes > 0ULL) {
         spec.vision.bytes =
             std::max({mem.vram_vision_bytes, mem.pinned_vision_bytes, kVmmPageBytes});

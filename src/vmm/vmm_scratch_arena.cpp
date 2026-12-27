@@ -97,16 +97,16 @@ void release_encoder_reservation_locked(detail::ScratchArenaEncoderState& encode
     std::optional<EncoderReclaimRequest> next_reclaim) {
     size_t reclaim_requested_total = 0U;
     constexpr size_t kMaxReclaimAttempts = 4U;
-    for (size_t attempt = 0U; attempt < kMaxReclaimAttempts && next_reclaim.has_value();
-         ++attempt) {
+    size_t attempt = 0U;
+    while (attempt < kMaxReclaimAttempts && next_reclaim.has_value()) {
         const EncoderReclaimRequest req = std::move(*next_reclaim);
         next_reclaim.reset();
         reclaim_requested_total += req.deficit;
 
-        // Invoke reclaim strictly outside encoder.mu so governor/MoE locks never invert.
+        // Invoke reclaim strictly outside encoder.mu_ so governor/MoE locks never invert.
         const warp_status_t reclaim_st = req.cb(req.deficit);
 
-        const std::scoped_lock lock(encoder.mu);
+        const auto lock = encoder.lock_state();
         if (const warp_status_t ready = check_slab_ready(arena, &encoder); ready != WARP_OK) {
             st = ready;
         } else if (reclaim_st == WARP_OK) {
@@ -117,12 +117,13 @@ void release_encoder_reservation_locked(detail::ScratchArenaEncoderState& encode
                 next_reclaim = prepare_reclaim_request_locked(arena, encoder, st, page_count);
             }
         }
+        ++attempt;
     }
 
     if (st != WARP_OK) {
         detail::ScratchArenaEncoderState::ReleaseFn release_cb;
         {
-            const std::scoped_lock lock(encoder.mu);
+            const auto lock = encoder.lock_state();
             release_encoder_reservation_locked(encoder, rel_start_page, page_count);
             if (reclaim_requested_total > 0U && !arena.is_poisoned() && encoder.release_cb) {
                 release_cb = encoder.release_cb;
@@ -256,7 +257,7 @@ void ScratchArena::set_encoder_borrow_reclaim_callback(EncoderBorrowReclaimFn cb
     if (encoder_ == nullptr) {
         return;
     }
-    const NoexceptMutexLock lock(encoder_->mu);
+    const NoexceptMutexLock lock(encoder_->mu_);
     encoder_->reclaim_cb.swap(cb);
 }
 
@@ -264,7 +265,7 @@ void ScratchArena::set_encoder_borrow_release_callback(EncoderBorrowReleaseFn cb
     if (encoder_ == nullptr) {
         return;
     }
-    const NoexceptMutexLock lock(encoder_->mu);
+    const NoexceptMutexLock lock(encoder_->mu_);
     encoder_->release_cb.swap(cb);
 }
 
@@ -272,7 +273,7 @@ size_t ScratchArena::encoder_mapped_pages() const noexcept {
     if (encoder_ == nullptr) {
         return 0U;
     }
-    const NoexceptMutexLock lock(encoder_->mu);
+    const NoexceptMutexLock lock(encoder_->mu_);
     return encoder_->mapped_pages;
 }
 
@@ -432,12 +433,12 @@ VmmOutcome<size_t> ScratchArena::map_encoder_auto(size_t page_count) {
     if (encoder_ == nullptr) {
         return VmmOutcome<size_t>::failure(WARP_ERR_INVALID_ARG, "ScratchArena is not ready");
     }
-    const std::scoped_lock borrow_lock(encoder_->borrow_mu);
+    const std::scoped_lock borrow_lock(encoder_->borrow_mu_);
     size_t rel_start_page = 0U;
     warp_status_t st = WARP_OK;
     std::optional<EncoderReclaimRequest> next_reclaim;
     {
-        const std::scoped_lock lock(encoder_->mu);
+        const std::scoped_lock lock(encoder_->mu_);
         if (const warp_status_t ready = check_slab_ready(arena_, encoder_.get());
             ready != WARP_OK) {
             return VmmOutcome<size_t>::failure(ready, "ScratchArena is not ready");
@@ -478,11 +479,11 @@ warp_status_t ScratchArena::map_encoder_range(size_t rel_start_page, size_t page
     if (encoder_ == nullptr) {
         return WARP_ERR_INVALID_ARG;
     }
-    const std::scoped_lock borrow_lock(encoder_->borrow_mu);
+    const std::scoped_lock borrow_lock(encoder_->borrow_mu_);
     warp_status_t st = WARP_OK;
     std::optional<EncoderReclaimRequest> next_reclaim;
     {
-        const std::scoped_lock lock(encoder_->mu);
+        const std::scoped_lock lock(encoder_->mu_);
         if (const warp_status_t ready = check_slab_ready(arena_, encoder_.get());
             ready != WARP_OK) {
             return ready;
@@ -516,14 +517,14 @@ warp_status_t ScratchArena::unmap_encoder_range(size_t rel_start_page, size_t pa
     if (encoder_ == nullptr) {
         return WARP_ERR_INVALID_ARG;
     }
-    const std::scoped_lock borrow_lock(encoder_->borrow_mu);
+    const std::scoped_lock borrow_lock(encoder_->borrow_mu_);
     EncoderBorrowReleaseFn release_cb;
     size_t unmapped_count = 0U;
     bool notify_release = false;
     warp_status_t st = WARP_OK;
 
     {
-        const std::scoped_lock lock(encoder_->mu);
+        const std::scoped_lock lock(encoder_->mu_);
         if (const warp_status_t ready = check_slab_ready(arena_, encoder_.get());
             ready != WARP_OK) {
             return ready;
@@ -560,7 +561,7 @@ warp_status_t ScratchArena::replace_slab_page(size_t slab_page_idx) {
     if (encoder_ == nullptr) {
         return WARP_ERR_INVALID_ARG;
     }
-    const std::scoped_lock lock(encoder_->mu);
+    const std::scoped_lock lock(encoder_->mu_);
     if (const warp_status_t ready = check_slab_ready(arena_, encoder_.get()); ready != WARP_OK) {
         return ready;
     }
@@ -578,8 +579,8 @@ void ScratchArena::reset_arena() noexcept {
     EncoderBorrowReclaimFn old_reclaim;
     EncoderBorrowReleaseFn old_release;
     if (encoder_ != nullptr) {
-        const NoexceptMutexLock borrow_lock(encoder_->borrow_mu);
-        const NoexceptMutexLock lock(encoder_->mu);
+        const NoexceptMutexLock borrow_lock(encoder_->borrow_mu_);
+        const NoexceptMutexLock lock(encoder_->mu_);
         arena_.reset();
         old_reclaim.swap(encoder_->reclaim_cb);
         old_release.swap(encoder_->release_cb);

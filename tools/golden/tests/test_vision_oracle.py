@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import ml_dtypes
 import numpy as np
@@ -544,7 +544,7 @@ class _FakeGemma4ImageProcessor:
 
     def preprocess(self, *, images: _FakePilImage, do_rescale: bool, return_tensors: str) -> dict[str, Any]:
         _ = do_rescale, return_tensors
-        rgb = vision_oracle_mod._pillow_reference_rgb8(images, composite_white=True)  # type: ignore[arg-type]
+        rgb = vision_oracle_mod._pillow_reference_rgb8(cast(Any, images), composite_white=True)
         target_h, target_w = rgb.shape[:2]
         ph = target_h // self.patch_size
         pw = target_w // self.patch_size
@@ -937,8 +937,9 @@ def test_vision_dsp_helpers_and_exif_guards(monkeypatch: pytest.MonkeyPatch) -> 
     with pytest.raises(GoldenError, match="PNG missing IEND marker"):
         _inject_png_exif(PNG_SIGNATURE + bytes(40), le_tiff, post_idat=True)
 
+    cpu_dev = cast(Any, _FakeDevice("cpu"))
     small_rgb = np.arange(UNIT_SIZE * UNIT_SIZE * 3, dtype=np.uint8).reshape(UNIT_SIZE, UNIT_SIZE, 3)
-    patches_small, pos_small, st_small = _rgb8_to_gemma4_patches(small_rgb, _FakeDevice("cpu"))  # type: ignore[arg-type]
+    patches_small, pos_small, st_small = _rgb8_to_gemma4_patches(small_rgb, cpu_dev)
     assert st_small == 1
     assert patches_small.shape == (1, GEMMA4_MAX_PATCHES, GEMMA4_PATCH_SIZE * GEMMA4_PATCH_SIZE * 3)
     assert int(pos_small.numpy()[0, -1, 0]) == -1
@@ -950,7 +951,7 @@ def test_vision_dsp_helpers_and_exif_guards(monkeypatch: pytest.MonkeyPatch) -> 
     np.testing.assert_array_equal(recovered, small_rgb)
 
     full_rgb = np.zeros((45 * GEMMA4_PATCH_SIZE, 56 * GEMMA4_PATCH_SIZE, 3), dtype=np.uint8)
-    patches_full, pos_full, st_full = _rgb8_to_gemma4_patches(full_rgb, _FakeDevice("cpu"))  # type: ignore[arg-type]
+    patches_full, pos_full, st_full = _rgb8_to_gemma4_patches(full_rgb, cpu_dev)
     assert st_full == GEMMA4_MAX_PATCHES // (GEMMA4_POOLING_KERNEL * GEMMA4_POOLING_KERNEL)
     assert patches_full.shape[1] == GEMMA4_MAX_PATCHES
     assert bool(np.all(pos_full.numpy() != -1))
@@ -961,12 +962,13 @@ def test_vision_dsp_helpers_and_exif_guards(monkeypatch: pytest.MonkeyPatch) -> 
         max_soft_tokens=280,
     )
     bad_proc.override_soft_tokens = 99
-    fake_im = vision_oracle_mod._PIL_IMAGE.fromarray(small_rgb, mode="RGB")
+    fake_im = cast(Any, vision_oracle_mod._PIL_IMAGE.fromarray(small_rgb, mode="RGB"))
+    bad_proc_any = cast(Any, bad_proc)
     with pytest.raises(GoldenError, match="soft_tokens mismatch"):
-        _torchvision_reference_rgb8(bad_proc, fake_im, UNIT_SIZE, UNIT_SIZE)  # type: ignore[arg-type]
+        _torchvision_reference_rgb8(bad_proc_any, fake_im, UNIT_SIZE, UNIT_SIZE)
 
 
-def test_vision_vit_config_device_and_hook_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vision_vit_snapshot_and_device_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _install_vision_fakes(monkeypatch, cuda_available=False)
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -990,52 +992,72 @@ def test_vision_vit_config_device_and_hook_guards(tmp_path: Path, monkeypatch: p
     assert str(_resolve_torch_device("auto")) == "cpu"
     assert str(_resolve_torch_device("cpu")) == "cpu"
 
+    cpu_dev = cast(Any, _FakeDevice("cpu"))
     with pytest.raises(GoldenError, match="no tensors matching prefix"):
-        _load_prefixed_state_dict({}, VISION_PREFIX, _FakeDevice("cpu"))  # type: ignore[arg-type]
+        _load_prefixed_state_dict({}, VISION_PREFIX, cpu_dev)
 
+    out_missing = tmp_path / "out_missing"
+    missing_dir = tmp_path / "nope"
     with pytest.raises(GoldenError, match="checkpoint directory does not exist"):
-        capture_vision_vit_package(tmp_path / "out_missing", input_dir=tmp_path / "nope")
+        capture_vision_vit_package(out_missing, input_dir=missing_dir)
 
+
+def test_vision_vit_config_and_hook_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_vision_fakes(monkeypatch, cuda_available=False)
+    cpu_dev = cast(Any, _FakeDevice("cpu"))
+
+    cfg_no_vision = cast(Any, _FakeGemma4Config(vision_config=None, text_config=_FakeTextConfig()))
     with pytest.raises(GoldenError, match="Gemma4VisionConfig"):
-        _extract_gemma4_subconfigs(_FakeGemma4Config(vision_config=None, text_config=_FakeTextConfig()))  # type: ignore[arg-type]
+        _extract_gemma4_subconfigs(cfg_no_vision)
+
+    cfg_no_text = cast(Any, _FakeGemma4Config(vision_config=_FakeVisionConfig(), text_config=None))
     with pytest.raises(GoldenError, match="Gemma4TextConfig"):
-        _extract_gemma4_subconfigs(_FakeGemma4Config(vision_config=_FakeVisionConfig(), text_config=None))  # type: ignore[arg-type]
+        _extract_gemma4_subconfigs(cfg_no_text)
+
+    cfg_no_img_id = cast(
+        Any,
+        _FakeGemma4Config(vision_config=_FakeVisionConfig(), text_config=_FakeTextConfig(), image_token_id=None),
+    )
     with pytest.raises(GoldenError, match="image_token_id"):
-        _extract_gemma4_subconfigs(
-            _FakeGemma4Config(vision_config=_FakeVisionConfig(), text_config=_FakeTextConfig(), image_token_id=None)  # type: ignore[arg-type]
-        )
+        _extract_gemma4_subconfigs(cfg_no_img_id)
 
     small_rgb = np.zeros((UNIT_SIZE, UNIT_SIZE, 3), dtype=np.uint8)
-    patches_small, pos_small, _ = _rgb8_to_gemma4_patches(small_rgb, _FakeDevice("cpu"))  # type: ignore[arg-type]
+    patches_small, pos_small, _ = _rgb8_to_gemma4_patches(small_rgb, cpu_dev)
     bad_tower = _FakeVisionModel(_FakeVisionConfig())
     bad_tower.patch_embedder = _HookableModule(lambda _x: ())
     bad_embed = _FakeMultimodalEmbedder(_FakeVisionConfig(), _FakeTextConfig())
+    bad_tower_any = cast(Any, bad_tower)
+    bad_embed_any = cast(Any, bad_embed)
     with pytest.raises(GoldenError, match="unexpected non-tensor hook output"):
-        _capture_vision_batch(bad_tower, bad_embed, patches_small, pos_small, (0,))  # type: ignore[arg-type]
+        _capture_vision_batch(bad_tower_any, bad_embed_any, patches_small, pos_small, (0,))
     assert not bad_tower.patch_embedder.hooks
 
     ckpt_dir = tmp_path / "bad_e2e_ckpt"
     _write_fake_vit_checkpoint(ckpt_dir)
     wmap = {EMBED_TOKENS_TENSOR: ckpt_dir / SINGLE_SAFETENSORS_FILENAME}
+    text_cfg_full = cast(Any, _FakeTextConfig(layer_types=["full_attention"]))
+    embeds_two = np.zeros((2, TEXT_HIDDEN), dtype=np.float32)
     with pytest.raises(GoldenError, match="e2e image mask count"):
         _build_text_inputs_embeds(
-            _FakeTextConfig(layer_types=["full_attention"]),  # type: ignore[arg-type]
+            text_cfg_full,
             IMAGE_TOKEN_ID,
             wmap,
             [2, IMAGE_TOKEN_ID, 6],
-            np.zeros((2, TEXT_HIDDEN), dtype=np.float32),
-            device=_FakeDevice("cpu"),  # type: ignore[arg-type]
+            embeds_two,
+            device=cpu_dev,
         )
 
+    text_cfg_missing_layers = cast(Any, _FakeTextConfig(layer_types=None))
+    embeds_empty = np.zeros((0, TEXT_HIDDEN), dtype=np.float32)
     with pytest.raises(GoldenError, match="missing layer_types"):
         _run_streaming_multimodal_text_forward(
-            _FakeTextConfig(layer_types=None),  # type: ignore[arg-type]
+            text_cfg_missing_layers,
             IMAGE_TOKEN_ID,
             wmap,
             [2, 6],
-            np.zeros((0, TEXT_HIDDEN), dtype=np.float32),
+            embeds_empty,
             trace_layers=(0,),
-            device=_FakeDevice("cpu"),  # type: ignore[arg-type]
+            device=cpu_dev,
         )
 
     monkeypatch.setattr(vision_oracle_mod, "_TORCHVISION", None)

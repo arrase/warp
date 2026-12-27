@@ -335,7 +335,7 @@ bool read_positive_f64(const nlohmann::json& obj, std::string_view key, double& 
 }
 
 bool checkpoint_has_vision_tower(const SafetensorsCheckpoint& ckpt) {
-    return std::ranges::any_of(ckpt.tensor_names(), [](const std::string& name) noexcept {
+    return std::ranges::any_of(ckpt.tensor_names(), [](std::string_view name) noexcept {
         return name.starts_with("model.vision_tower.");
     });
 }
