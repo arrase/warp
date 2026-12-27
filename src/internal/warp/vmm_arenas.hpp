@@ -26,6 +26,7 @@ struct VirtualArenaConfig {
 };
 
 class ScratchArena;
+struct ScratchArenaEncoderOps;
 
 namespace detail {
 
@@ -42,23 +43,19 @@ class ScratchArenaEncoderState {
     using ReclaimFn = std::function<warp_status_t(size_t needed_pages)>;
     using ReleaseFn = std::function<void(size_t released_pages)>;
 
-    std::atomic<warp_status_t> slab_fault_status{WARP_OK};
-    size_t mapped_pages = 0U;
-    std::vector<uint8_t> page_in_use;
-    ReclaimFn reclaim_cb;
-    ReleaseFn release_cb;
-
-    [[nodiscard]] std::unique_lock<std::mutex> lock_state() const {
-        return std::unique_lock<std::mutex>(mu_);
-    }
-
   private:
     friend class warp::ScratchArena;
+    friend struct warp::ScratchArenaEncoderOps;
 
     // Lock order: borrow_mu_ (outer, serializes borrow/reclaim/release transactions across
     // callbacks) -> mu_ (inner, guards EncoderRegion state and arena transitions).
     mutable std::mutex borrow_mu_;
     mutable std::mutex mu_;
+    std::atomic<warp_status_t> slab_fault_status{WARP_OK};
+    size_t mapped_pages = 0U;
+    std::vector<uint8_t> page_in_use;
+    ReclaimFn reclaim_cb;
+    ReleaseFn release_cb;
 };
 
 struct VmmPageSet {
