@@ -116,6 +116,12 @@ struct EngineModelInfo {
     uint64_t swa_active_kv_bytes_per_seq = 0ULL;
 };
 
+struct VisionCapabilities {
+    bool supported = false;
+    bool has_weights = false;
+    warp_vision_mode_t active_mode = WARP_VISION_MODE_DISABLED;
+};
+
 struct VisionMetrics {
     uint64_t vision_images_total = 0ULL;
     uint64_t vision_encode_time_us = 0ULL;
@@ -251,11 +257,7 @@ class PipeAEngineFacade {
         (void)max_pages;
         return 0U;
     }
-    [[nodiscard]] virtual bool supports_vision() const noexcept { return false; }
-    [[nodiscard]] virtual bool has_vision_weights() const noexcept { return false; }
-    [[nodiscard]] virtual warp_vision_mode_t active_vision_mode() const noexcept {
-        return WARP_VISION_MODE_DISABLED;
-    }
+    [[nodiscard]] virtual VisionCapabilities vision_capabilities() const noexcept { return {}; }
     [[nodiscard]] virtual warp_speculative_mode_t active_speculative_mode() const noexcept {
         return WARP_SPECULATIVE_DISABLED;
     }

@@ -381,27 +381,27 @@ warp_status_t VisionStreamSession::init(const VisionWeightSource& weights,
     }
 
     const VmmDevicePtr base = borrow_.base_va();
-    d_input_proj_va_ = base + off_input_proj;
-    d_pos_emb_x_va_ = base + off_pos_x;
-    d_pos_emb_y_va_ = base + off_pos_y;
+    non_layer_vas_.input_proj = base + off_input_proj;
+    non_layer_vas_.pos_emb_x = base + off_pos_x;
+    non_layer_vas_.pos_emb_y = base + off_pos_y;
     if (cfg.standardize) {
-        d_std_bias_va_ = base + off_std_bias;
-        d_std_scale_va_ = base + off_std_scale;
+        non_layer_vas_.std_bias = base + off_std_bias;
+        non_layer_vas_.std_scale = base + off_std_scale;
     }
-    d_embed_proj_va_ = base + off_embed_proj;
+    non_layer_vas_.embed_proj = base + off_embed_proj;
     slot_va_[0] = base + off_slot0;
     slot_va_[1] = base + off_slot1;
     act_base_va_ = base + off_act;
     act_capacity_bytes_ = act_aligned;
 
-    non_layer_view_.input_proj = va_to_bf16(d_input_proj_va_);
-    non_layer_view_.pos_emb_x = va_to_bf16(d_pos_emb_x_va_);
-    non_layer_view_.pos_emb_y = va_to_bf16(d_pos_emb_y_va_);
+    non_layer_view_.input_proj = va_to_bf16(non_layer_vas_.input_proj);
+    non_layer_view_.pos_emb_x = va_to_bf16(non_layer_vas_.pos_emb_x);
+    non_layer_view_.pos_emb_y = va_to_bf16(non_layer_vas_.pos_emb_y);
     if (cfg.standardize) {
-        non_layer_view_.std_bias = va_to_bf16(d_std_bias_va_);
-        non_layer_view_.std_scale = va_to_bf16(d_std_scale_va_);
+        non_layer_view_.std_bias = va_to_bf16(non_layer_vas_.std_bias);
+        non_layer_view_.std_scale = va_to_bf16(non_layer_vas_.std_scale);
     }
-    non_layer_view_.embed_vision_proj = va_to_bf16(d_embed_proj_va_);
+    non_layer_view_.embed_vision_proj = va_to_bf16(non_layer_vas_.embed_proj);
     return WARP_OK;
 }
 
@@ -424,9 +424,9 @@ warp_status_t VisionStreamSession::start_non_layer_and_prefetch(cudaStream_t com
     const auto e = static_cast<size_t>(cfg_.embed_dim);
     const size_t bf16 = sizeof(__nv_bfloat16);
 
-    if (const warp_status_t st =
-            vision_copy_h2d_async(d_input_proj_va_, h_base + weights_->non_layer.input_proj,
-                                  weights_->non_layer.input_proj_bytes, ranges, copy_stream);
+    if (const warp_status_t st = vision_copy_h2d_async(
+            non_layer_vas_.input_proj, h_base + weights_->non_layer.input_proj,
+            weights_->non_layer.input_proj_bytes, ranges, copy_stream);
         st != WARP_OK) {
         return st;
     }
@@ -435,13 +435,13 @@ warp_status_t VisionStreamSession::start_non_layer_and_prefetch(cudaStream_t com
     const size_t pos_x_bytes = static_cast<size_t>(cfg_.max_x) * e * bf16;
     const size_t pos_y_bytes = static_cast<size_t>(cfg_.max_y) * e * bf16;
     if (const warp_status_t st = vision_copy_h2d_async(
-            d_pos_emb_x_va_, h_base + weights_->non_layer.position_embedding_table, pos_x_bytes,
-            ranges, copy_stream);
+            non_layer_vas_.pos_emb_x, h_base + weights_->non_layer.position_embedding_table,
+            pos_x_bytes, ranges, copy_stream);
         st != WARP_OK) {
         return st;
     }
     if (const warp_status_t st = vision_copy_h2d_async(
-            d_pos_emb_y_va_,
+            non_layer_vas_.pos_emb_y,
             h_base + weights_->non_layer.position_embedding_table + axis_full_bytes, pos_y_bytes,
             ranges, copy_stream);
         st != WARP_OK) {
@@ -449,23 +449,23 @@ warp_status_t VisionStreamSession::start_non_layer_and_prefetch(cudaStream_t com
     }
 
     if (cfg_.standardize) {
-        if (const warp_status_t st =
-                vision_copy_h2d_async(d_std_bias_va_, h_base + weights_->non_layer.std_bias,
-                                      e * bf16, ranges, copy_stream);
+        if (const warp_status_t st = vision_copy_h2d_async(non_layer_vas_.std_bias,
+                                                           h_base + weights_->non_layer.std_bias,
+                                                           e * bf16, ranges, copy_stream);
             st != WARP_OK) {
             return st;
         }
-        if (const warp_status_t st =
-                vision_copy_h2d_async(d_std_scale_va_, h_base + weights_->non_layer.std_scale,
-                                      e * bf16, ranges, copy_stream);
+        if (const warp_status_t st = vision_copy_h2d_async(non_layer_vas_.std_scale,
+                                                           h_base + weights_->non_layer.std_scale,
+                                                           e * bf16, ranges, copy_stream);
             st != WARP_OK) {
             return st;
         }
     }
 
-    if (const warp_status_t st =
-            vision_copy_h2d_async(d_embed_proj_va_, h_base + weights_->non_layer.embed_vision_proj,
-                                  weights_->non_layer.embed_vision_proj_bytes, ranges, copy_stream);
+    if (const warp_status_t st = vision_copy_h2d_async(
+            non_layer_vas_.embed_proj, h_base + weights_->non_layer.embed_vision_proj,
+            weights_->non_layer.embed_vision_proj_bytes, ranges, copy_stream);
         st != WARP_OK) {
         return st;
     }

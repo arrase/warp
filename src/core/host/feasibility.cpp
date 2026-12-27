@@ -533,8 +533,8 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
     uint64_t hidden_size = 0ULL;
     uint64_t intermediate_size = 0ULL;
     uint64_t max_soft_tokens = 0ULL;
-    uint64_t pooling_kernel = 0ULL;
-    if (read_json_u64(vc, "hidden_size", hidden_size) && hidden_size > 0ULL &&
+    if (uint64_t pooling_kernel = 0ULL;
+        read_json_u64(vc, "hidden_size", hidden_size) && hidden_size > 0ULL &&
         read_json_u64(vc, "intermediate_size", intermediate_size) && intermediate_size > 0ULL &&
         read_json_u64(vc, "max_soft_tokens", max_soft_tokens) && max_soft_tokens > 0ULL &&
         read_json_u64(vc, "pooling_kernel_size", pooling_kernel) && pooling_kernel > 0ULL) {
@@ -543,15 +543,14 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
         uint64_t hidden_act = 0ULL;
         uint64_t inter_act = 0ULL;
         uint64_t per_patch = 0ULL;
-        uint64_t act_bytes = 0ULL;
-        if (checked_mul_u64(pooling_kernel, pooling_kernel, pool_area) &&
-            checked_mul_u64(max_soft_tokens, pool_area, max_patches) &&
-            checked_mul_u64(hidden_size, 16ULL, hidden_act) &&
-            checked_mul_u64(intermediate_size, 6ULL, inter_act) &&
-            checked_add_u64(hidden_act, inter_act, per_patch) &&
-            checked_mul_u64(max_patches, per_patch, act_bytes) &&
-            checked_mul_u64(act_bytes, 2ULL, act_bytes) &&
-            !checked_add_u64(working_bytes, act_bytes, working_bytes)) {
+        if (uint64_t act_bytes = 0ULL; checked_mul_u64(pooling_kernel, pooling_kernel, pool_area) &&
+                                       checked_mul_u64(max_soft_tokens, pool_area, max_patches) &&
+                                       checked_mul_u64(hidden_size, 16ULL, hidden_act) &&
+                                       checked_mul_u64(intermediate_size, 6ULL, inter_act) &&
+                                       checked_add_u64(hidden_act, inter_act, per_patch) &&
+                                       checked_mul_u64(max_patches, per_patch, act_bytes) &&
+                                       checked_mul_u64(act_bytes, 2ULL, act_bytes) &&
+                                       !checked_add_u64(working_bytes, act_bytes, working_bytes)) {
             return kMaxVisionEncoderBorrowPages;
         }
     }
@@ -587,7 +586,7 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
         (fp.experts > 0ULL) ? round_up_u64(fp.experts, kVmmPageBytes) : 0ULL;
     spec.vram_drafter_bytes =
         (fp.drafter_mtp > 0ULL) ? round_up_u64(fp.drafter_mtp, kVmmPageBytes) : 0ULL;
-    spec.vision_bytes = (fp.vision > 0ULL) ? round_up_u64(fp.vision, kVmmPageBytes) : 0ULL;
+    spec.vision.bytes = (fp.vision > 0ULL) ? round_up_u64(fp.vision, kVmmPageBytes) : 0ULL;
 
     if (embed_placement == "vram") {
         spec.vram_weights_bytes = dense_arena_vram + embed_vram;
@@ -644,7 +643,7 @@ parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, MetaFootprint
         return Result<ModelFootprintSpec>::failure("overflow computing dense + readout bytes");
     }
 
-    spec.vision_encoder_borrow_pages = parse_vision_encoder_borrow_pages(meta, spec.vision_bytes);
+    spec.vision.encoder_borrow_pages = parse_vision_encoder_borrow_pages(meta, spec.vision.bytes);
     spec.host_ram_bytes = fp.host_ram;
     return Result<ModelFootprintSpec>::success(spec);
 }
@@ -1484,10 +1483,10 @@ void compute_gdn_vram_and_pinned(const ModelFootprintSpec& spec, uint32_t max_ba
     if (effective_gpu_tier(budget) < WARP_TIER_32G) {
         return false;
     }
-    const bool explicit_partial_moe =
-        spec.is_moe() && req.moe_vram_budget_bytes > 0ULL &&
-        align_down_u64(req.moe_vram_budget_bytes, kVmmPageBytes) < spec.moe.vram_experts_bytes;
-    if (explicit_partial_moe) {
+    if (const bool explicit_partial_moe =
+            spec.is_moe() && req.moe_vram_budget_bytes > 0ULL &&
+            align_down_u64(req.moe_vram_budget_bytes, kVmmPageBytes) < spec.moe.vram_experts_bytes;
+        explicit_partial_moe) {
         return false;
     }
 
@@ -1504,7 +1503,7 @@ void compute_gdn_vram_and_pinned(const ModelFootprintSpec& spec, uint32_t max_ba
 
     uint64_t required = 0ULL;
     if (!checked_add_u64(fixed_weights, spec.moe.vram_experts_bytes, required) ||
-        !checked_add_u64(required, spec.vision_bytes, required) ||
+        !checked_add_u64(required, spec.vision.bytes, required) ||
         !checked_add_u64(required, gdn_vram, required) ||
         !checked_add_u64(required, mmu, required) ||
         !checked_add_u64(required, kv_cushion, required)) {
@@ -1522,7 +1521,7 @@ resolve_vision_mode(const ModelFootprintSpec& spec, const BudgetSnapshot& budget
         return Result<warp_vision_mode_t>::failure("invalid vision_mode enum value");
     }
     const auto mode = static_cast<warp_vision_mode_t>(req.req_vision_mode);
-    if (spec.vision_bytes == 0ULL) {
+    if (spec.vision.bytes == 0ULL) {
         if (mode == WARP_VISION_MODE_AUTO || mode == WARP_VISION_MODE_DISABLED) {
             return Result<warp_vision_mode_t>::success(WARP_VISION_MODE_DISABLED);
         }
@@ -1586,9 +1585,9 @@ void evaluate_ram_parked_feasibility(const ModelFootprintSpec& spec, const Budge
     }
     const uint64_t pinned_moe = hybrid_moe ? spec.moe.vram_experts_bytes : 0ULL;
     const uint64_t vram_vision =
-        (req.resolved_vision_mode == WARP_VISION_MODE_VRAM) ? spec.vision_bytes : 0ULL;
+        (req.resolved_vision_mode == WARP_VISION_MODE_VRAM) ? spec.vision.bytes : 0ULL;
     const uint64_t pinned_vision =
-        (req.resolved_vision_mode == WARP_VISION_MODE_ENCODER_REGION) ? spec.vision_bytes : 0ULL;
+        (req.resolved_vision_mode == WARP_VISION_MODE_ENCODER_REGION) ? spec.vision.bytes : 0ULL;
     const uint64_t weights_to_park =
         (hybrid_moe ? fixed_weights : (fixed_weights + spec.moe.vram_experts_bytes)) + vram_vision;
     const uint64_t pinned_total =
@@ -1808,9 +1807,9 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
     const uint64_t fixed_weights = spec.effective_vram_weights_bytes(req.flags, req.resolved_spec);
     const uint64_t pinned_embed = spec.effective_pinned_embed_bytes(req.flags);
     const uint64_t vram_vision =
-        (req.resolved_vision_mode == WARP_VISION_MODE_VRAM) ? spec.vision_bytes : 0ULL;
+        (req.resolved_vision_mode == WARP_VISION_MODE_VRAM) ? spec.vision.bytes : 0ULL;
     const uint64_t pinned_vision =
-        (req.resolved_vision_mode == WARP_VISION_MODE_ENCODER_REGION) ? spec.vision_bytes : 0ULL;
+        (req.resolved_vision_mode == WARP_VISION_MODE_ENCODER_REGION) ? spec.vision.bytes : 0ULL;
     const uint32_t eval_ctx = std::min(req.req_ctx, req.native_ctx);
 
     ActiveEvalParams params{
@@ -2193,8 +2192,8 @@ ModelFootprintSpec ModelFootprintSpec::from_c(const warp_feasibility_model_spec_
     out.moe.num_experts = spec.moe_num_experts;
     out.moe.blob_stride_bytes = spec.moe_blob_stride_bytes;
     out.vram_drafter_bytes = spec.vram_drafter_bytes;
-    out.vision_bytes = spec.vision_bytes;
-    out.vision_encoder_borrow_pages = spec.vision_encoder_borrow_pages;
+    out.vision.bytes = spec.vision_bytes;
+    out.vision.encoder_borrow_pages = spec.vision_encoder_borrow_pages;
     return out;
 }
 
@@ -2237,8 +2236,8 @@ warp_feasibility_model_spec_t ModelFootprintSpec::to_c() const noexcept {
     out.moe_num_experts = moe.num_experts;
     out.moe_blob_stride_bytes = moe.blob_stride_bytes;
     out.vram_drafter_bytes = vram_drafter_bytes;
-    out.vision_bytes = vision_bytes;
-    out.vision_encoder_borrow_pages = vision_encoder_borrow_pages;
+    out.vision_bytes = vision.bytes;
+    out.vision_encoder_borrow_pages = vision.encoder_borrow_pages;
     return out;
 }
 

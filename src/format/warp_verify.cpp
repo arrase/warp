@@ -625,15 +625,8 @@ void verify_meta_vision_slabs(const nlohmann::json& vc, uint64_t section_size, u
     }
 }
 
-void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry> active_sections,
-                        std::optional<VerifiedVisionMeta>& out_vision_meta,
-                        std::vector<std::string>& errors) {
-    const SectionEntry* vision_sec = find_active_section(active_sections, kSectionVision);
-    if (vision_sec == nullptr) {
-        verify_meta_vision_absent(doc, errors);
-        return;
-    }
-
+void verify_meta_vision_capability_and_modality(const nlohmann::json& doc,
+                                                std::vector<std::string>& errors) {
     bool has_vision_capability = false;
     if (const auto caps_it = doc.find("capabilities");
         caps_it != doc.end() && caps_it->is_object()) {
@@ -649,26 +642,18 @@ void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry>
 
     bool has_image_modality = false;
     if (const auto mod_it = doc.find("modalities"); mod_it != doc.end() && mod_it->is_array()) {
-        for (const nlohmann::json& item : *mod_it) {
-            if (item.is_string() && item.get_ref<const std::string&>() == "image") {
-                has_image_modality = true;
-                break;
-            }
-        }
+        has_image_modality = std::ranges::any_of(*mod_it, [](const nlohmann::json& item) {
+            return item.is_string() && item.get_ref<const std::string&>() == "image";
+        });
     }
     if (!has_image_modality) {
         errors.emplace_back(
             "meta section modalities must include 'image' when 'vision' section is present");
     }
+}
 
-    const auto vc_it = doc.find("vision_config");
-    if (vc_it == doc.end() || !vc_it->is_object()) {
-        errors.emplace_back(
-            "meta section 'vision_config' must be a JSON object when 'vision' section is present");
-        return;
-    }
-    const nlohmann::json& vc = *vc_it;
-
+bool verify_meta_vision_config_scalars(const nlohmann::json& vc, std::vector<std::string>& errors,
+                                       bool& out_standardize) {
     constexpr std::array<std::string_view, 11> kPosU64Keys = {
         "num_layers",        "hidden_size",     "num_heads",           "head_dim",
         "intermediate_size", "patch_size",      "pooling_kernel_size", "max_soft_tokens",
@@ -695,19 +680,47 @@ void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry>
             "meta section vision_config.rope_theta must be a finite positive number");
     }
     const auto std_it = vc.find("standardize");
-    if (std_it == vc.end() || !std_it->is_boolean()) {
+    const bool std_ok = std_it != vc.end() && std_it->is_boolean();
+    if (!std_ok) {
         errors.emplace_back("meta section vision_config.standardize must be a boolean");
+    } else {
+        out_standardize = std_it->get<bool>();
     }
     if (const auto clip_it = vc.find("use_clipped_linears");
         clip_it == vc.end() || !clip_it->is_boolean() || clip_it->get<bool>()) {
         errors.emplace_back("meta section vision_config.use_clipped_linears must be false");
     }
     const auto fused_it = vc.find("fused_projections");
-    if (fused_it == vc.end() || !fused_it->is_boolean() || !fused_it->get<bool>()) {
+    const bool fused_ok = fused_it != vc.end() && fused_it->is_boolean() && fused_it->get<bool>();
+    if (!fused_ok) {
         errors.emplace_back("meta section vision_config.fused_projections must be true");
     }
-    if (!dims_ok || std_it == vc.end() || !std_it->is_boolean() || fused_it == vc.end() ||
-        !fused_it->is_boolean() || !fused_it->get<bool>()) {
+    return dims_ok && std_ok && fused_ok;
+}
+
+// Validates optional vision metadata, capabilities, scalars, and slab layout against the active
+// 'vision' section.
+void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry> active_sections,
+                        std::optional<VerifiedVisionMeta>& out_vision_meta,
+                        std::vector<std::string>& errors) {
+    const SectionEntry* vision_sec = find_active_section(active_sections, kSectionVision);
+    if (vision_sec == nullptr) {
+        verify_meta_vision_absent(doc, errors);
+        return;
+    }
+
+    verify_meta_vision_capability_and_modality(doc, errors);
+
+    const auto vc_it = doc.find("vision_config");
+    if (vc_it == doc.end() || !vc_it->is_object()) {
+        errors.emplace_back(
+            "meta section 'vision_config' must be a JSON object when 'vision' section is present");
+        return;
+    }
+    const nlohmann::json& vc = *vc_it;
+
+    bool standardize = false;
+    if (!verify_meta_vision_config_scalars(vc, errors, standardize)) {
         return;
     }
 
@@ -728,7 +741,7 @@ void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry>
     VerifiedVisionMeta parsed;
     parsed.num_layers = num_layers;
     parsed.non_layer_bytes = non_layer_bytes;
-    parsed.standardize = std_it->get<bool>();
+    parsed.standardize = standardize;
     const size_t prev_err_count = errors.size();
     verify_meta_vision_slabs(vc, vision_sec->size, num_layers, non_layer_bytes, max_layer_bytes,
                              parsed, errors);

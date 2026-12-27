@@ -118,6 +118,11 @@ struct MoeSpec {
     uint64_t blob_stride_bytes = 0ULL;
 };
 
+struct VisionSpec {
+    uint64_t bytes = 0ULL;
+    uint32_t encoder_borrow_pages = 0U;
+};
+
 struct ModelFootprintSpec {
     uint32_t arch_id = 0U;
     warp_pipeline_t pipeline_kind = WARP_PIPELINE_A;
@@ -130,6 +135,7 @@ struct ModelFootprintSpec {
     KvAttentionSpec kv{};
     GdnSpec gdn{};
     MoeSpec moe{};
+    VisionSpec vision{};
     bool stateless_readout = false;
     bool uses_quantized_scales = false;
     uint32_t default_max_batch = 4U;
@@ -138,8 +144,6 @@ struct ModelFootprintSpec {
     uint64_t pinned_embed_bytes = 0ULL;
     uint64_t host_ram_bytes = 0ULL;
     uint64_t vram_drafter_bytes = 0ULL;
-    uint64_t vision_bytes = 0ULL;
-    uint32_t vision_encoder_borrow_pages = 0U;
 
     [[nodiscard]] static ModelFootprintSpec
     from_c(const warp_feasibility_model_spec_t& spec) noexcept;
@@ -164,7 +168,7 @@ struct ModelFootprintSpec {
     [[nodiscard]] bool has_gdn_state() const noexcept {
         return !stateless_readout && gdn.layers > 0U;
     }
-    [[nodiscard]] bool has_vision() const noexcept { return vision_bytes > 0ULL; }
+    [[nodiscard]] bool has_vision() const noexcept { return vision.bytes > 0ULL; }
 };
 
 struct HostBudget {
@@ -258,6 +262,11 @@ struct RegisteredMoeStats {
     uint32_t total_experts = 0U;
 };
 
+struct RegisteredVisionStats {
+    uint64_t vram_bytes = 0ULL;
+    uint64_t pinned_bytes = 0ULL;
+};
+
 struct RegisteredModelRecord {
     std::string model_id;
     ModelFootprintSpec spec{};
@@ -268,14 +277,13 @@ struct RegisteredModelRecord {
     uint64_t last_active_ns = 0ULL;
     uint64_t vram_weights_bytes = 0ULL;
     RegisteredMoeStats moe{};
+    RegisteredVisionStats vision{};
     uint64_t vram_kv_budget_bytes = 0ULL;
     uint64_t vram_kv_mapped_bytes = 0ULL;
     uint64_t vram_gdn_bytes = 0ULL;
     uint64_t vram_graphs_bytes = 0ULL;
-    uint64_t vram_vision_bytes = 0ULL;
     uint64_t persistent_scratch_bytes = 0ULL;
     uint64_t pinned_ram_bytes = 0ULL;
-    uint64_t pinned_vision_bytes = 0ULL;
     uint64_t host_parked_bytes = 0ULL;
     uint64_t host_mlocked_bytes = 0ULL;
     uint64_t host_ram_bytes = 0ULL;
@@ -608,12 +616,6 @@ class ModelAdmissionSlot {
 class MemoryGovernorCore {
   public:
     explicit MemoryGovernorCore(const BudgetSnapshot& base_budget = {}) noexcept;
-    ~MemoryGovernorCore() noexcept = default;
-
-    MemoryGovernorCore(const MemoryGovernorCore&) = delete;
-    MemoryGovernorCore& operator=(const MemoryGovernorCore&) = delete;
-    MemoryGovernorCore(MemoryGovernorCore&&) = delete;
-    MemoryGovernorCore& operator=(MemoryGovernorCore&&) = delete;
 
     void set_base_budget(const BudgetSnapshot& base_budget);
     [[nodiscard]] BudgetSnapshot base_budget() const;
@@ -719,16 +721,11 @@ class MemoryGovernorCore {
         size_t borrowed_deficit_pages = 0U;
     };
 
+    friend struct MemoryGovernorOps;
+
     using ModelMap =
         std::unordered_map<std::string, RegisteredModelRecord, StringViewHash, std::equal_to<>>;
     using ArenaMap = std::unordered_map<std::string, ArenaEntry, StringViewHash, std::equal_to<>>;
-
-    [[nodiscard]] BudgetSnapshot current_budget_locked(std::string_view exclude_model_id) const;
-    [[nodiscard]] ParkingPlan plan_evictions_locked(uint64_t vram_needed_bytes,
-                                                    uint64_t model_ram_req_bytes,
-                                                    uint64_t pinned_needed_bytes,
-                                                    std::string_view exclude_model_id) const;
-    void add_borrowed_deficits(const std::vector<std::pair<std::string, size_t>>& updates);
 
     mutable std::mutex mu_;
     BudgetSnapshot base_budget_{};

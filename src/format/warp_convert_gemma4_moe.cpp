@@ -335,12 +335,9 @@ bool read_positive_f64(const nlohmann::json& obj, std::string_view key, double& 
 }
 
 bool checkpoint_has_vision_tower(const SafetensorsCheckpoint& ckpt) {
-    for (const std::string& name : ckpt.tensor_names()) {
-        if (name.starts_with("model.vision_tower.")) {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(ckpt.tensor_names(), [](const std::string& name) noexcept {
+        return name.starts_with("model.vision_tower.");
+    });
 }
 
 Result<double> parse_vision_rope_theta(const nlohmann::json& vis_cfg) {
@@ -623,12 +620,9 @@ Result<bool> plan_gemma4_vision_non_layer(const SafetensorsCheckpoint& ckpt,
                                      embed_proj_shape, vis);
 }
 
-Result<bool> plan_gemma4_vision_layer(const SafetensorsCheckpoint& ckpt,
-                                      const Gemma4VisionConfig& vcfg, uint32_t layer_idx,
-                                      VisionPlan& vis) {
-    const auto layer_i32 = static_cast<int32_t>(layer_idx);
-    const std::string p = std::format("model.vision_tower.encoder.layers.{}.", layer_idx);
-
+Result<bool> plan_gemma4_vision_layer_attn(const SafetensorsCheckpoint& ckpt,
+                                           const Gemma4VisionConfig& vcfg, const std::string& p,
+                                           int32_t layer_i32, VisionPlan& vis) {
     uint64_t q_dim = 0ULL;
     uint64_t kv_dim = 0ULL;
     if (!checked_mul_u64(vcfg.num_heads, vcfg.head_dim, q_dim) ||
@@ -689,12 +683,15 @@ Result<bool> plan_gemma4_vision_layer(const SafetensorsCheckpoint& ckpt,
         !r.ok()) {
         return r;
     }
-    if (auto r = append_vision_bf16_tensor(ckpt, p + "post_attention_layernorm.weight",
-                                           p + "post_attention_layernorm.weight", hidden_shape, vis,
-                                           layer_i32);
-        !r.ok()) {
-        return r;
-    }
+    return append_vision_bf16_tensor(ckpt, p + "post_attention_layernorm.weight",
+                                     p + "post_attention_layernorm.weight", hidden_shape, vis,
+                                     layer_i32);
+}
+
+Result<bool> plan_gemma4_vision_layer_mlp(const SafetensorsCheckpoint& ckpt,
+                                          const Gemma4VisionConfig& vcfg, const std::string& p,
+                                          int32_t layer_i32, VisionPlan& vis) {
+    const std::array<uint64_t, 1> hidden_shape{vcfg.hidden_size};
     if (auto r = append_vision_bf16_tensor(ckpt, p + "pre_feedforward_layernorm.weight",
                                            p + "pre_feedforward_layernorm.weight", hidden_shape,
                                            vis, layer_i32);
@@ -730,6 +727,18 @@ Result<bool> plan_gemma4_vision_layer(const SafetensorsCheckpoint& ckpt,
     return append_vision_bf16_tensor(ckpt, p + "post_feedforward_layernorm.weight",
                                      p + "post_feedforward_layernorm.weight", hidden_shape, vis,
                                      layer_i32);
+}
+
+// Plans all 10 per-layer vision encoder tensors (attention + MLP) in packed slab order.
+Result<bool> plan_gemma4_vision_layer(const SafetensorsCheckpoint& ckpt,
+                                      const Gemma4VisionConfig& vcfg, uint32_t layer_idx,
+                                      VisionPlan& vis) {
+    const auto layer_i32 = static_cast<int32_t>(layer_idx);
+    const std::string p = std::format("model.vision_tower.encoder.layers.{}.", layer_idx);
+    if (auto r = plan_gemma4_vision_layer_attn(ckpt, vcfg, p, layer_i32, vis); !r.ok()) {
+        return r;
+    }
+    return plan_gemma4_vision_layer_mlp(ckpt, vcfg, p, layer_i32, vis);
 }
 
 Result<std::optional<VisionPlan>> plan_optional_gemma4_vision(const SafetensorsCheckpoint& ckpt,

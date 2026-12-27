@@ -1277,13 +1277,13 @@ TEST(MemoryGovernorAccountingTest, VisionVramAccountingAndInvalidVisionModeRejec
 
     ModelFootprintSpec spec =
         make_synthetic_moe_spec(static_cast<uint32_t>(WarpArchId::GEMMA4), gib(4ULL));
-    spec.vision_bytes = mib(1092ULL);
-    spec.vision_encoder_borrow_pages = 180U;
+    spec.vision.bytes = mib(1092ULL);
+    spec.vision.encoder_borrow_pages = 180U;
     EXPECT_TRUE(spec.has_vision());
 
     RegisteredModelRecord rec = make_record("vision_vram", spec, WARP_MODEL_PRIORITY_P1,
                                             ModelLifecycleState::VramActive, true, 100ULL);
-    rec.vram_vision_bytes = mib(1092ULL);
+    rec.vision.vram_bytes = mib(1092ULL);
     ASSERT_EQ(gov.register_model(rec), WARP_OK);
 
     const BudgetSnapshot cur = gov.current_budget();

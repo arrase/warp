@@ -542,6 +542,151 @@ build_vram_accounting_snapshot(const BudgetSnapshot& base, const LedgerTotals& l
 
 } // namespace
 
+struct MemoryGovernorOps {
+    [[nodiscard]] static BudgetSnapshot current_budget_locked(const MemoryGovernorCore& gov,
+                                                              std::string_view exclude_model_id) {
+        BudgetSnapshot snap = gov.base_budget_;
+        snap.vram_occupied_by_other_models_bytes = 0ULL;
+        snap.vram_reclaimable_by_parking_bytes = 0ULL;
+        snap.host.pinned_used_bytes = 0ULL;
+        snap.host.ram_used_by_models_bytes = 0ULL;
+        snap.persistent_scratch_used_bytes = 0ULL;
+
+        uint64_t mlocked_used = 0ULL;
+        for (const auto& [id, rec] : gov.models_) {
+            if ((!exclude_model_id.empty() && id == exclude_model_id) ||
+                rec.state == ModelLifecycleState::Unloaded) {
+                continue;
+            }
+            const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.pinned_ram_bytes);
+            const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.pinned_ram_bytes);
+
+            snap.host.pinned_used_bytes += rec.pinned_ram_bytes + driver_ram;
+            snap.host.ram_used_by_models_bytes +=
+                rec.pinned_ram_bytes + driver_ram + rec.host_parked_bytes + rec.host_ram_bytes;
+            mlocked_used += rec.host_mlocked_bytes;
+            snap.persistent_scratch_used_bytes += rec.persistent_scratch_bytes;
+
+            if (is_vram_resident_state(rec.state)) {
+                const uint64_t arena_vram = rec.vram_weights_bytes + rec.moe.vram_budget_bytes +
+                                            rec.vram_kv_budget_bytes + rec.vram_gdn_bytes +
+                                            rec.vision.vram_bytes;
+                snap.vram_occupied_by_other_models_bytes += arena_vram + vram_mmu;
+                if (rec.state == ModelLifecycleState::VramActive && rec.parkable &&
+                    rec.in_flight_requests == 0U) {
+                    snap.vram_reclaimable_by_parking_bytes += arena_vram;
+                }
+            } else {
+                // Parked models keep 0 B weights/KV/GDN in VRAM and 0 B MMU for HostMlocked, while
+                // any still-pinned embeddings retain their pinned/512 MMU table entries.
+                snap.vram_occupied_by_other_models_bytes += vram_mmu;
+            }
+        }
+
+        if (gov.base_budget_.host.rlimit_memlock_remaining_bytes !=
+            std::numeric_limits<uint64_t>::max()) {
+            snap.host.rlimit_memlock_remaining_bytes =
+                sat_sub_u64(gov.base_budget_.host.rlimit_memlock_remaining_bytes, mlocked_used);
+        }
+        return snap;
+    }
+
+    static void add_borrowed_deficits(MemoryGovernorCore& gov,
+                                      const std::vector<std::pair<std::string, size_t>>& updates) {
+        if (updates.empty()) {
+            return;
+        }
+        const std::scoped_lock lock(gov.mu_);
+        for (const auto& [arena_id, pages] : updates) {
+            if (const auto it = gov.arenas_.find(arena_id); it != gov.arenas_.end()) {
+                it->second.borrowed_deficit_pages += pages;
+            }
+        }
+    }
+
+    [[nodiscard]] static ParkingPlan plan_evictions_locked(const MemoryGovernorCore& gov,
+                                                           uint64_t vram_needed_bytes,
+                                                           uint64_t model_ram_req_bytes,
+                                                           uint64_t pinned_needed_bytes,
+                                                           std::string_view exclude_model_id) {
+        ParkingPlan plan{};
+        std::vector<VictimCandidate> active_victims;
+        std::vector<VictimCandidate> parked_victims;
+        active_victims.reserve(gov.models_.size());
+        parked_victims.reserve(gov.models_.size());
+
+        uint64_t current_host_ram_used = 0ULL;
+        for (const auto& [id, rec] : gov.models_) {
+            if ((!exclude_model_id.empty() && id == exclude_model_id) ||
+                rec.state == ModelLifecycleState::Unloaded) {
+                continue;
+            }
+            const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.pinned_ram_bytes);
+            const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.pinned_ram_bytes);
+            const uint64_t pinned_total = rec.pinned_ram_bytes + driver_ram;
+            current_host_ram_used += pinned_total + rec.host_parked_bytes + rec.host_ram_bytes;
+
+            if (rec.in_flight_requests != 0U) {
+                continue;
+            }
+            if (rec.state == ModelLifecycleState::VramActive) {
+                // HYBRID_ELASTIC MoE experts are already host-backed in CudaPinned; parking unmaps
+                // VA_MoE with 0 B extra HostMlocked cost and parks only fixed non-MoE weights (plus
+                // any VRAM-resident vision weights).
+                const uint64_t park_ram_cost =
+                    (rec.active_config.profile == WARP_PROFILE_HYBRID_ELASTIC)
+                        ? (rec.vram_weights_bytes + rec.vision.vram_bytes)
+                        : (rec.vram_weights_bytes + rec.moe.vram_budget_bytes +
+                           rec.vision.vram_bytes);
+                active_victims.push_back(VictimCandidate{
+                    .model_id = id,
+                    .rank = eviction_rank(rec.active_config.priority),
+                    .parkable = rec.parkable,
+                    .last_active_ns = rec.last_active_ns,
+                    .parking_ram_cost_bytes = park_ram_cost,
+                    .vram_freed_bytes = rec.vram_weights_bytes + rec.moe.vram_budget_bytes +
+                                        rec.vram_kv_budget_bytes + rec.vram_gdn_bytes +
+                                        rec.vision.vram_bytes,
+                    .ram_freed_bytes = pinned_total + rec.host_ram_bytes,
+                    .pinned_freed_bytes = pinned_total,
+                    .mmu_freed_bytes = vram_mmu,
+                });
+            } else if (rec.state == ModelLifecycleState::RamParked) {
+                parked_victims.push_back(VictimCandidate{
+                    .model_id = id,
+                    .rank = eviction_rank(rec.active_config.priority),
+                    .parkable = false,
+                    .last_active_ns = rec.last_active_ns,
+                    .ram_freed_bytes = rec.host_parked_bytes + pinned_total + rec.host_ram_bytes,
+                    .pinned_freed_bytes = pinned_total,
+                    .mmu_freed_bytes = vram_mmu,
+                });
+            }
+        }
+
+        std::ranges::sort(active_victims, victim_comes_first);
+        std::ranges::sort(parked_victims, victim_comes_first);
+
+        uint64_t parking_ram_cost =
+            select_active_victims_to_park(active_victims, vram_needed_bytes, plan);
+        const EvictionRamBudget ram_budget = make_eviction_ram_budget(
+            gov.base_budget_.host.ram_available_bytes, current_host_ram_used, model_ram_req_bytes);
+        uint64_t total_ram_needed = ram_budget.total_ram_needed(parking_ram_cost);
+
+        select_parked_victims_to_unload(parked_victims, total_ram_needed, pinned_needed_bytes,
+                                        plan);
+        if (plan.pinned_freed_bytes < pinned_needed_bytes) {
+            total_ram_needed = unload_active_victims_for_pinned(active_victims, pinned_needed_bytes,
+                                                                ram_budget, parking_ram_cost, plan);
+        }
+        plan.total_ram_needed_bytes = total_ram_needed;
+        plan.sufficient = (plan.vram_freed_bytes >= vram_needed_bytes) &&
+                          (plan.ram_freed_bytes >= total_ram_needed) &&
+                          (plan.pinned_freed_bytes >= pinned_needed_bytes);
+        return plan;
+    }
+};
+
 MemoryGovernorCore::MemoryGovernorCore(const BudgetSnapshot& base_budget) noexcept
     : base_budget_(base_budget) {}
 
@@ -557,53 +702,7 @@ BudgetSnapshot MemoryGovernorCore::base_budget() const {
 
 BudgetSnapshot MemoryGovernorCore::current_budget(std::string_view exclude_model_id) const {
     const std::scoped_lock lock(mu_);
-    return current_budget_locked(exclude_model_id);
-}
-
-BudgetSnapshot MemoryGovernorCore::current_budget_locked(std::string_view exclude_model_id) const {
-    BudgetSnapshot snap = base_budget_;
-    snap.vram_occupied_by_other_models_bytes = 0ULL;
-    snap.vram_reclaimable_by_parking_bytes = 0ULL;
-    snap.host.pinned_used_bytes = 0ULL;
-    snap.host.ram_used_by_models_bytes = 0ULL;
-    snap.persistent_scratch_used_bytes = 0ULL;
-
-    uint64_t mlocked_used = 0ULL;
-    for (const auto& [id, rec] : models_) {
-        if ((!exclude_model_id.empty() && id == exclude_model_id) ||
-            rec.state == ModelLifecycleState::Unloaded) {
-            continue;
-        }
-        const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.pinned_ram_bytes);
-        const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.pinned_ram_bytes);
-
-        snap.host.pinned_used_bytes += rec.pinned_ram_bytes + driver_ram;
-        snap.host.ram_used_by_models_bytes +=
-            rec.pinned_ram_bytes + driver_ram + rec.host_parked_bytes + rec.host_ram_bytes;
-        mlocked_used += rec.host_mlocked_bytes;
-        snap.persistent_scratch_used_bytes += rec.persistent_scratch_bytes;
-
-        if (is_vram_resident_state(rec.state)) {
-            const uint64_t arena_vram = rec.vram_weights_bytes + rec.moe.vram_budget_bytes +
-                                        rec.vram_kv_budget_bytes + rec.vram_gdn_bytes +
-                                        rec.vram_vision_bytes;
-            snap.vram_occupied_by_other_models_bytes += arena_vram + vram_mmu;
-            if (rec.state == ModelLifecycleState::VramActive && rec.parkable &&
-                rec.in_flight_requests == 0U) {
-                snap.vram_reclaimable_by_parking_bytes += arena_vram;
-            }
-        } else {
-            // Parked models keep 0 B weights/KV/GDN in VRAM and 0 B MMU for HostMlocked, while
-            // any still-pinned embeddings retain their pinned/512 MMU table entries.
-            snap.vram_occupied_by_other_models_bytes += vram_mmu;
-        }
-    }
-
-    if (base_budget_.host.rlimit_memlock_remaining_bytes != std::numeric_limits<uint64_t>::max()) {
-        snap.host.rlimit_memlock_remaining_bytes =
-            sat_sub_u64(base_budget_.host.rlimit_memlock_remaining_bytes, mlocked_used);
-    }
-    return snap;
+    return MemoryGovernorOps::current_budget_locked(*this, exclude_model_id);
 }
 
 warp_status_t MemoryGovernorCore::register_model(const RegisteredModelRecord& record) {
@@ -859,7 +958,7 @@ size_t MemoryGovernorCore::reclaim_unpinned_pages_for_borrow(size_t needed_pages
         }
     }
 
-    add_borrowed_deficits(deficit_updates);
+    MemoryGovernorOps::add_borrowed_deficits(*this, deficit_updates);
     return reclaimed;
 }
 
@@ -955,21 +1054,8 @@ size_t MemoryGovernorCore::on_encoder_borrow_released(size_t released_pages) {
         }
     }
 
-    add_borrowed_deficits(unrestored);
+    MemoryGovernorOps::add_borrowed_deficits(*this, unrestored);
     return total_restored;
-}
-
-void MemoryGovernorCore::add_borrowed_deficits(
-    const std::vector<std::pair<std::string, size_t>>& updates) {
-    if (updates.empty()) {
-        return;
-    }
-    const std::scoped_lock lock(mu_);
-    for (const auto& [arena_id, pages] : updates) {
-        if (const auto it = arenas_.find(arena_id); it != arenas_.end()) {
-            it->second.borrowed_deficit_pages += pages;
-        }
-    }
 }
 
 size_t MemoryGovernorCore::borrowed_deficit_pages(std::string_view arena_id) const {
@@ -990,7 +1076,7 @@ bool MemoryGovernorCore::try_claim(uint64_t vram_bytes, uint64_t pinned_ram_byte
                                    uint64_t host_ram_bytes,
                                    std::string_view exclude_model_id) const {
     const std::scoped_lock lock(mu_);
-    const BudgetSnapshot snap = current_budget_locked(exclude_model_id);
+    const BudgetSnapshot snap = MemoryGovernorOps::current_budget_locked(*this, exclude_model_id);
 
     const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(pinned_ram_bytes);
     const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(pinned_ram_bytes);
@@ -1061,88 +1147,8 @@ ParkingPlan MemoryGovernorCore::plan_evictions(uint64_t vram_needed_bytes,
                                                std::string_view exclude_model_id,
                                                uint64_t pinned_needed_bytes) const {
     const std::scoped_lock lock(mu_);
-    return plan_evictions_locked(vram_needed_bytes, model_ram_req_bytes, pinned_needed_bytes,
-                                 exclude_model_id);
-}
-
-ParkingPlan MemoryGovernorCore::plan_evictions_locked(uint64_t vram_needed_bytes,
-                                                      uint64_t model_ram_req_bytes,
-                                                      uint64_t pinned_needed_bytes,
-                                                      std::string_view exclude_model_id) const {
-    ParkingPlan plan{};
-    std::vector<VictimCandidate> active_victims;
-    std::vector<VictimCandidate> parked_victims;
-    active_victims.reserve(models_.size());
-    parked_victims.reserve(models_.size());
-
-    uint64_t current_host_ram_used = 0ULL;
-    for (const auto& [id, rec] : models_) {
-        if ((!exclude_model_id.empty() && id == exclude_model_id) ||
-            rec.state == ModelLifecycleState::Unloaded) {
-            continue;
-        }
-        const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.pinned_ram_bytes);
-        const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.pinned_ram_bytes);
-        const uint64_t pinned_total = rec.pinned_ram_bytes + driver_ram;
-        current_host_ram_used += pinned_total + rec.host_parked_bytes + rec.host_ram_bytes;
-
-        if (rec.in_flight_requests != 0U) {
-            continue;
-        }
-        if (rec.state == ModelLifecycleState::VramActive) {
-            // HYBRID_ELASTIC MoE experts are already host-backed in CudaPinned; parking unmaps
-            // VA_MoE with 0 B extra HostMlocked cost and parks only fixed non-MoE weights (plus
-            // any VRAM-resident vision weights).
-            const uint64_t park_ram_cost =
-                (rec.active_config.profile == WARP_PROFILE_HYBRID_ELASTIC)
-                    ? (rec.vram_weights_bytes + rec.vram_vision_bytes)
-                    : (rec.vram_weights_bytes + rec.moe.vram_budget_bytes + rec.vram_vision_bytes);
-            active_victims.push_back(VictimCandidate{
-                .model_id = id,
-                .rank = eviction_rank(rec.active_config.priority),
-                .parkable = rec.parkable,
-                .last_active_ns = rec.last_active_ns,
-                .parking_ram_cost_bytes = park_ram_cost,
-                .vram_freed_bytes = rec.vram_weights_bytes + rec.moe.vram_budget_bytes +
-                                    rec.vram_kv_budget_bytes + rec.vram_gdn_bytes +
-                                    rec.vram_vision_bytes,
-                .ram_freed_bytes = pinned_total + rec.host_ram_bytes,
-                .pinned_freed_bytes = pinned_total,
-                .mmu_freed_bytes = vram_mmu,
-            });
-        } else if (rec.state == ModelLifecycleState::RamParked) {
-            parked_victims.push_back(VictimCandidate{
-                .model_id = id,
-                .rank = eviction_rank(rec.active_config.priority),
-                .parkable = false,
-                .last_active_ns = rec.last_active_ns,
-                .ram_freed_bytes = rec.host_parked_bytes + pinned_total + rec.host_ram_bytes,
-                .pinned_freed_bytes = pinned_total,
-                .mmu_freed_bytes = vram_mmu,
-            });
-        }
-    }
-
-    std::ranges::sort(active_victims, victim_comes_first);
-    std::ranges::sort(parked_victims, victim_comes_first);
-
-    uint64_t parking_ram_cost =
-        select_active_victims_to_park(active_victims, vram_needed_bytes, plan);
-    const EvictionRamBudget ram_budget = make_eviction_ram_budget(
-        base_budget_.host.ram_available_bytes, current_host_ram_used, model_ram_req_bytes);
-    uint64_t total_ram_needed = ram_budget.total_ram_needed(parking_ram_cost);
-
-    select_parked_victims_to_unload(parked_victims, total_ram_needed, pinned_needed_bytes, plan);
-    if (plan.pinned_freed_bytes < pinned_needed_bytes) {
-        total_ram_needed = unload_active_victims_for_pinned(active_victims, pinned_needed_bytes,
-                                                            ram_budget, parking_ram_cost, plan);
-    }
-
-    plan.total_ram_needed_bytes = total_ram_needed;
-    plan.sufficient = (plan.vram_freed_bytes >= vram_needed_bytes) &&
-                      (plan.ram_freed_bytes >= total_ram_needed) &&
-                      (plan.pinned_freed_bytes >= pinned_needed_bytes);
-    return plan;
+    return MemoryGovernorOps::plan_evictions_locked(*this, vram_needed_bytes, model_ram_req_bytes,
+                                                    pinned_needed_bytes, exclude_model_id);
 }
 
 LoadPlanOutcome
@@ -1184,7 +1190,7 @@ MemoryGovernorCore::plan_load_or_reconfig(const ModelFootprintSpec& spec,
     const warp_model_config_t eff =
         (existing != nullptr) ? merge_reconfig_defaults(req_cfg, *existing) : req_cfg;
     const std::string_view exclude_id = (existing != nullptr) ? model_id : std::string_view{};
-    const BudgetSnapshot budget = current_budget_locked(exclude_id);
+    const BudgetSnapshot budget = MemoryGovernorOps::current_budget_locked(*this, exclude_id);
 
     outcome.feasibility = evaluate_feasibility(spec, budget, &eff, &outcome.planned_swa_kv_pages,
                                                &outcome.planned_global_kv_pages);
@@ -1231,9 +1237,9 @@ MemoryGovernorCore::plan_load_or_reconfig(const ModelFootprintSpec& spec,
              deficits.vram_needed == 0ULL && outcome.feasibility.vram_deficit_bytes > 0ULL);
         if (!unrecoverable_vram_cap) {
             if (deficits.any_needed()) {
-                outcome.parking_plan =
-                    plan_evictions_locked(deficits.vram_needed, deficits.model_ram_req,
-                                          deficits.pinned_needed, exclude_id);
+                outcome.parking_plan = MemoryGovernorOps::plan_evictions_locked(
+                    *this, deficits.vram_needed, deficits.model_ram_req, deficits.pinned_needed,
+                    exclude_id);
                 apply_eviction_plan_outcome(outcome, deficits, eval_ctx);
             } else {
                 outcome.parking_plan.sufficient = true;
@@ -1276,7 +1282,7 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
                 ledger.vram_kv_budget += rec.vram_kv_budget_bytes;
                 ledger.vram_kv_mapped += rec.vram_kv_mapped_bytes;
                 ledger.vram_gdn += rec.vram_gdn_bytes;
-                ledger.vram_vision += rec.vram_vision_bytes;
+                ledger.vram_vision += rec.vision.vram_bytes;
                 ledger.vram_graphs += rec.vram_graphs_bytes;
             }
             ledger.persistent_used += rec.persistent_scratch_bytes;

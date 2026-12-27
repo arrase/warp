@@ -248,48 +248,36 @@ fn encode_webp_rgb(img: &RgbImage) -> Result<Vec<u8>, String> {
 }
 
 fn build_fixtures() -> Result<Vec<BenchFixture>, String> {
-    let img_512_rgba = build_rgba_image(512, 512, 1);
     let img_1080p = build_rgb_image(1920, 1080, 2);
     let img_4k = build_rgb_image(3840, 2160, 3);
-    let img_16mp = build_rgb_image(4000, 4000, 4);
-
-    let png_512_rgba = encode_png_rgba(&img_512_rgba)?;
-    let png_1080p = encode_png_rgb(&img_1080p)?;
-    let jpeg_1080p_exif6 = encode_jpeg_exif6(&img_1080p)?;
-    let png_4k = encode_png_rgb(&img_4k)?;
-    let webp_4k = encode_webp_rgb(&img_4k)?;
-    let png_16mp = encode_png_rgb(&img_16mp)?;
-
-    let mut batch_1080p = Vec::with_capacity(4);
-    for idx in 0..4u32 {
-        let img = build_rgb_image(1920, 1080, 10 + idx);
-        batch_1080p.push(encode_png_rgb(&img)?);
-    }
+    let batch_1080p = (0..4u32)
+        .map(|idx| encode_png_rgb(&build_rgb_image(1920, 1080, 10 + idx)))
+        .collect::<Result<Vec<_>, _>>()?;
 
     Ok(vec![
         BenchFixture {
             id: "image_dsp_512x512_png_rgba",
-            input: BenchInput::Single(Arc::new(png_512_rgba)),
+            input: BenchInput::Single(Arc::new(encode_png_rgba(&build_rgba_image(512, 512, 1))?)),
         },
         BenchFixture {
             id: "image_dsp_1080p_png_rgb",
-            input: BenchInput::Single(Arc::new(png_1080p)),
+            input: BenchInput::Single(Arc::new(encode_png_rgb(&img_1080p)?)),
         },
         BenchFixture {
             id: "image_dsp_1080p_jpeg_exif6",
-            input: BenchInput::Single(Arc::new(jpeg_1080p_exif6)),
+            input: BenchInput::Single(Arc::new(encode_jpeg_exif6(&img_1080p)?)),
         },
         BenchFixture {
             id: "image_dsp_4k_png_rgb",
-            input: BenchInput::Single(Arc::new(png_4k)),
+            input: BenchInput::Single(Arc::new(encode_png_rgb(&img_4k)?)),
         },
         BenchFixture {
             id: "image_dsp_4k_webp_rgb",
-            input: BenchInput::Single(Arc::new(webp_4k)),
+            input: BenchInput::Single(Arc::new(encode_webp_rgb(&img_4k)?)),
         },
         BenchFixture {
             id: "image_dsp_16mp_png_rgb",
-            input: BenchInput::Single(Arc::new(png_16mp)),
+            input: BenchInput::Single(Arc::new(encode_png_rgb(&build_rgb_image(4000, 4000, 4))?)),
         },
         BenchFixture {
             id: "image_dsp_4x1080p_batch",
@@ -581,23 +569,17 @@ fn write_json_output(path: Option<&Path>, json: &str) -> Result<(), String> {
     }
 }
 
-fn run_main() -> Result<(), String> {
-    let Some(args) = parse_args(env::args())? else {
-        print_usage();
-        return Ok(());
-    };
-
+fn run_suite(args: CliArgs, fixtures: &[BenchFixture]) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .map_err(|err| format!("failed to build tokio runtime: {err}"))?;
     let pool = MediaPool::with_defaults()
         .map_err(|err| format!("failed to initialize MediaPool: {err}"))?;
-    let fixtures = build_fixtures()?;
     let (cpu_model, cpu_isa) = detect_host_cpu();
 
     let profile = Gemma4Profile::profile();
     let mut cases = Vec::with_capacity(fixtures.len());
-    for fixture in &fixtures {
+    for fixture in fixtures {
         let measured = measure_fixture(&rt, &pool, fixture, profile, args.iters)?;
         if fixture.id == "image_dsp_1080p_jpeg_exif6" {
             let meta = measured.sample_output[0].meta;
@@ -616,6 +598,15 @@ fn run_main() -> Result<(), String> {
     write_json_output(args.output.as_deref(), &json)
 }
 
+fn run_main() -> Result<(), String> {
+    let Some(args) = parse_args(env::args())? else {
+        print_usage();
+        return Ok(());
+    };
+    let fixtures = build_fixtures()?;
+    run_suite(args, &fixtures)
+}
+
 fn main() -> ExitCode {
     match run_main() {
         Ok(()) => ExitCode::SUCCESS,
@@ -628,40 +619,139 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
 
+    fn temp_output_path(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        env::temp_dir()
+            .join(format!(
+                "warp-bench-image-dsp-{label}-{}-{id}",
+                std::process::id()
+            ))
+            .join("nested")
+            .join("result.json")
+    }
+
+    fn parse(raw: &[&str]) -> Result<Option<CliArgs>, String> {
+        parse_args(raw.iter().map(|s| (*s).to_owned()))
+    }
+
     #[test]
-    fn stats_match_linear_interpolation_percentile() {
+    fn cli_flag_parsing_valid_help_and_errors() {
+        print_usage();
+
+        let defaults = parse(&["bench_image_dsp"]).unwrap().unwrap();
+        assert!(defaults.output.is_none());
+        assert_eq!(defaults.gpu_slug, "cpu");
+        assert_eq!(defaults.iters, DEFAULT_ITERS);
+
+        assert!(parse(&["bench_image_dsp", "--help"]).unwrap().is_none());
+        assert!(parse(&["bench_image_dsp", "-h"]).unwrap().is_none());
+
+        let custom = parse(&[
+            "bench_image_dsp",
+            "--output",
+            "/tmp/bench.json",
+            "--gpu-slug",
+            "rtx5060ti_16g",
+            "--iters",
+            "7",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(custom.output, Some(PathBuf::from("/tmp/bench.json")));
+        assert_eq!(custom.gpu_slug, "rtx5060ti_16g");
+        assert_eq!(custom.iters, 7);
+
+        for bad in [
+            &["bench_image_dsp", "--output"][..],
+            &["bench_image_dsp", "--gpu-slug"][..],
+            &["bench_image_dsp", "--gpu-slug", ""][..],
+            &["bench_image_dsp", "--iters"][..],
+            &["bench_image_dsp", "--iters", "abc"][..],
+            &["bench_image_dsp", "--iters", "0"][..],
+            &["bench_image_dsp", "--unknown"][..],
+        ] {
+            assert!(
+                parse(bad).is_err(),
+                "expected CLI parse failure for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stats_match_linear_interpolation_percentile_and_reject_invalid() {
         let stats = compute_stats(&[10.0, 20.0, 30.0, 40.0, 50.0]).unwrap();
         assert!((stats.min - 10.0).abs() < 1e-12);
         assert!((stats.p50 - 30.0).abs() < 1e-12);
         assert!((stats.p95 - 48.0).abs() < 1e-12);
         assert!((stats.p99 - 49.6).abs() < 1e-12);
         assert!((stats.iqr - 20.0).abs() < 1e-12);
+
+        let single = compute_stats(&[4.25]).unwrap();
+        assert!((single.min - 4.25).abs() < 1e-12);
+        assert!((single.p99 - 4.25).abs() < 1e-12);
+        assert!((single.iqr - 0.0).abs() < 1e-12);
+
+        assert!(compute_stats(&[]).is_err());
+        assert!(compute_stats(&[1.0, f64::NAN]).is_err());
+        assert!(compute_stats(&[1.0, f64::INFINITY]).is_err());
     }
 
     #[test]
-    fn parse_vm_hwm_and_cpu_isa_flags() {
+    fn parse_vm_hwm_and_host_detectors() {
         let status = "Name:\tbench\nVmHWM:\t  65536 kB\nVmRSS:\t 32768 kB\n";
         assert!((parse_vm_hwm_mib(status) - 64.0).abs() < 1e-9);
+        assert!((parse_vm_hwm_mib("Name:\tbench\n") - 0.0).abs() < 1e-12);
+        assert!(read_rss_peak_mib() >= 0.0);
+
         assert_eq!(
             detect_cpu_isa_from_flags("sse2 avx avx2 avx_vnni"),
             "AVX2+VNNI"
         );
         assert_eq!(detect_cpu_isa_from_flags("sse2 avx2"), "AVX2");
         assert_eq!(detect_cpu_isa_from_flags("sse2"), "SSE2");
+
+        let (cpu_model, cpu_isa) = detect_host_cpu();
+        assert!(!cpu_model.is_empty());
+        assert!(matches!(cpu_isa.as_str(), "SSE2" | "AVX2" | "AVX2+VNNI"));
+        assert!(!detect_git_sha().is_empty());
     }
 
     #[test]
-    fn jpeg_exif6_rotates_landscape_to_portrait() {
-        let img = build_rgb_image(120, 80, 7);
-        let jpeg = encode_jpeg_exif6(&img).unwrap();
-        let out = preprocess_image_to_vec(&jpeg, &Gemma4Profile::profile()).unwrap();
+    fn fixture_encoders_and_exif6_rotation_work_on_small_images() {
+        let rgb = build_rgb_image(48, 24, 7);
+        let rgba = build_rgba_image(32, 32, 3);
+        let profile = Gemma4Profile::profile();
+
+        let png_rgb = encode_png_rgb(&rgb).unwrap();
+        let png_rgba = encode_png_rgba(&rgba).unwrap();
+        let webp_rgb = encode_webp_rgb(&rgb).unwrap();
+        let jpeg_exif6 = encode_jpeg_exif6(&rgb).unwrap();
+
+        assert!(preprocess_image_to_vec(&png_rgb, &profile).is_ok());
+        assert!(preprocess_image_to_vec(&png_rgba, &profile).is_ok());
+        assert!(preprocess_image_to_vec(&webp_rgb, &profile).is_ok());
+        let out = preprocess_image_to_vec(&jpeg_exif6, &profile).unwrap();
         assert!(out.meta.height > out.meta.width);
     }
 
     #[test]
-    fn json_output_contains_canonical_v1_schema_fields() {
+    fn json_output_handles_empty_and_multi_case_and_stdout() {
+        let empty_doc = build_result_doc(
+            "cpu".to_owned(),
+            "Test CPU".to_owned(),
+            "SSE2".to_owned(),
+            Vec::new(),
+        );
+        let empty_text = format_bench_result_json(&empty_doc).unwrap();
+        let empty_parsed: serde_json::Value = serde_json::from_str(&empty_text).unwrap();
+        assert_eq!(empty_parsed["cases"].as_array().unwrap().len(), 0);
+        write_json_output(None, &empty_text).unwrap();
+
         let measured = MeasuredCase {
             stats: BenchStats {
                 min: 1.0,
@@ -677,20 +767,102 @@ mod tests {
             "rtx5060ti_16g".to_owned(),
             "Test CPU".to_owned(),
             "AVX2+VNNI".to_owned(),
-            vec![build_case_json("image_dsp_test", &measured)],
+            vec![
+                build_case_json("image_dsp_test_a", &measured),
+                build_case_json("image_dsp_test_b", &measured),
+            ],
         );
         let text = format_bench_result_json(&doc).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["schema_version"], 1);
         assert_eq!(parsed["gpu_slug"], "rtx5060ti_16g");
         assert_eq!(parsed["throttled"], false);
+        assert_eq!(parsed["cases"].as_array().unwrap().len(), 2);
         let case = &parsed["cases"][0];
-        assert_eq!(case["id"], "image_dsp_test");
+        assert_eq!(case["id"], "image_dsp_test_a");
         assert_eq!(case["level"], "L1");
         assert_eq!(case["suite"], "image_dsp");
         assert_eq!(case["direction"], "lower_is_better");
         assert_eq!(case["unit"], "ms");
         assert_eq!(case["vram_peak_mib"], 0.0);
         assert_eq!(case["rss_peak_mib"], 42.5);
+    }
+
+    #[test]
+    fn run_suite_executes_single_batch_and_writes_json_file() {
+        let out_path = temp_output_path("suite");
+        let root_dir = out_path.parent().unwrap().parent().unwrap().to_path_buf();
+
+        let small_rgb = build_rgb_image(32, 16, 1);
+        let small_rgba = build_rgba_image(16, 16, 2);
+        let fixtures = vec![
+            BenchFixture {
+                id: "image_dsp_small_rgba",
+                input: BenchInput::Single(Arc::new(encode_png_rgba(&small_rgba).unwrap())),
+            },
+            BenchFixture {
+                id: "image_dsp_1080p_jpeg_exif6",
+                input: BenchInput::Single(Arc::new(encode_jpeg_exif6(&small_rgb).unwrap())),
+            },
+            BenchFixture {
+                id: "image_dsp_small_batch",
+                input: BenchInput::Batch(Arc::new(vec![
+                    encode_png_rgb(&small_rgb).unwrap(),
+                    encode_webp_rgb(&small_rgb).unwrap(),
+                ])),
+            },
+        ];
+
+        run_suite(
+            CliArgs {
+                output: Some(out_path.clone()),
+                gpu_slug: "cpu".to_owned(),
+                iters: 2,
+            },
+            &fixtures,
+        )
+        .unwrap();
+
+        let written = fs::read_to_string(&out_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(parsed["cases"].as_array().unwrap().len(), 3);
+        assert_eq!(parsed["cases"][1]["id"], "image_dsp_1080p_jpeg_exif6");
+        let _ = fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn run_suite_reports_exif6_transpose_failure_and_corrupt_input() {
+        // Portrait input rotated 90 deg CW becomes landscape -> fails EXIF-6 height > width guard.
+        let portrait = build_rgb_image(16, 32, 5);
+        let bad_exif_fixture = vec![BenchFixture {
+            id: "image_dsp_1080p_jpeg_exif6",
+            input: BenchInput::Single(Arc::new(encode_jpeg_exif6(&portrait).unwrap())),
+        }];
+        let err = run_suite(
+            CliArgs {
+                output: None,
+                gpu_slug: "cpu".to_owned(),
+                iters: 1,
+            },
+            &bad_exif_fixture,
+        )
+        .unwrap_err();
+        assert!(err.contains("EXIF-6 transpose check failed"));
+
+        // Corrupt fixture fails during warmup.
+        let corrupt = vec![BenchFixture {
+            id: "image_dsp_corrupt",
+            input: BenchInput::Single(Arc::new(b"not-valid-image".to_vec())),
+        }];
+        let warmup_err = run_suite(
+            CliArgs {
+                output: None,
+                gpu_slug: "cpu".to_owned(),
+                iters: 1,
+            },
+            &corrupt,
+        )
+        .unwrap_err();
+        assert!(warmup_err.contains("warmup failed"));
     }
 }

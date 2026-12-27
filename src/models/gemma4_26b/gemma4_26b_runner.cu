@@ -38,6 +38,38 @@ inline constexpr uint64_t kScratchAlign = 256ULL;
 inline constexpr uint64_t kMinStageMarginBytes = 16ULL * 1024ULL * 1024ULL;
 inline constexpr uint32_t kExpertPoolSpinUs = 200U;
 
+[[nodiscard]] const int32_t* d_expert_slot_layer(const Gemma4_26bWeights& w, int layer) noexcept {
+    return w.moe().d_expert_slot +
+           (static_cast<size_t>(layer) * static_cast<size_t>(w.meta().config.dims.num_experts));
+}
+
+[[nodiscard]] uint32_t* d_online_counts_layer(const Gemma4_26bWeights& w, int layer) noexcept {
+    return w.moe().d_online_counts +
+           (static_cast<size_t>(layer) * static_cast<size_t>(w.meta().config.dims.num_experts));
+}
+
+[[nodiscard]] const void** d_stream_ptrs_bank(const Gemma4_26bWeights& w, uint32_t bank) noexcept {
+    return w.moe().d_stream_ptrs +
+           (static_cast<size_t>(bank) * static_cast<size_t>(w.meta().config.dims.num_experts));
+}
+
+[[nodiscard]] kernels::MoeInt4SlotTmaDescs* d_tma_bank(const Gemma4_26bWeights& w,
+                                                       uint32_t bank) noexcept {
+    return w.moe().d_tma_bank +
+           (static_cast<size_t>(bank) * static_cast<size_t>(w.meta().config.dims.num_experts));
+}
+
+[[nodiscard]] kernels::CpuMoeLayerView cpu_layer_view(const Gemma4_26bWeights& w,
+                                                      int layer) noexcept {
+    return kernels::CpuMoeLayerView{
+        .layout = w.meta().moe_blob_layout,
+        .host_experts_base =
+            w.moe().moe_arena ? w.moe().moe_arena->host_expert_ptr(static_cast<uint32_t>(layer), 0U)
+                              : nullptr,
+        .host_experts_scales = nullptr,
+    };
+}
+
 // Overwrites [residual_row_start, residual_row_start + num_rows) in d_residual_f32 with
 // unscaled BF16->FP32 visual embeddings (never multiplying by text embed_scale = 53.0f).
 __global__ void scatter_visual_embeds_bf16_to_f32_kernel(
@@ -718,7 +750,7 @@ struct Gemma4_26bBackendOps {
                 .topk_weights = ffn_moe.d_topk_weights,
                 .weights = kernels::make_moe_int4_expert_weights(
                     meta.moe_blob_layout, self.weights_->va_moe_base(),
-                    self.weights_->d_expert_slot_layer(layer_idx)),
+                    d_expert_slot_layer(*self.weights_, layer_idx)),
                 .d_tma_table = moe.d_tma_slots,
                 .tma_indexed_by_expert = false,
                 .m = rows,
@@ -727,7 +759,7 @@ struct Gemma4_26bBackendOps {
                 .scratch = ffn_moe.d_moe_dispatch_scratch,
                 .scratch_bytes = ffn_moe.d_moe_dispatch_scratch_bytes,
                 .d_online_counts = moe.is_hybrid_elastic
-                                       ? self.weights_->d_online_counts_layer(layer_idx)
+                                       ? d_online_counts_layer(*self.weights_, layer_idx)
                                        : nullptr,
                 .d_pinned_cold_worklist = nullptr,
                 .ev_cold_worklist_ready = nullptr,
@@ -832,7 +864,7 @@ struct Gemma4_26bBackendOps {
                 h_ptrs[e] = (va != 0ULL) ? reinterpret_cast<const void*>(static_cast<uintptr_t>(va))
                                          : nullptr;
             }
-            const void** const d_ptrs = self.weights_->d_stream_ptrs_bank(cur_bank);
+            const void** const d_ptrs = d_stream_ptrs_bank(*self.weights_, cur_bank);
             if (const cudaError_t err = cudaMemcpyAsync(
                     d_ptrs, h_ptrs, static_cast<size_t>(num_experts) * sizeof(const void*),
                     cudaMemcpyHostToDevice, stream);
@@ -841,7 +873,7 @@ struct Gemma4_26bBackendOps {
             }
 
             kernels::MoeInt4SlotTmaDescs* const d_tma =
-                need_tma ? self.weights_->d_tma_bank(cur_bank) : nullptr;
+                need_tma ? d_tma_bank(*self.weights_, cur_bank) : nullptr;
             if (need_tma) {
                 if (const warp_status_t st = kernels::moe_int4_encode_tma_table_ptrs(
                         h_ptrs, num_experts, int4_offsets, h, mc.dims.moe_intermediate_size, d_tma,
@@ -871,7 +903,7 @@ struct Gemma4_26bBackendOps {
                 .scratch = ffn_moe.d_moe_dispatch_scratch,
                 .scratch_bytes = ffn_moe.d_moe_dispatch_scratch_bytes,
                 .d_online_counts = (bi == 0U && moe.is_hybrid_elastic)
-                                       ? self.weights_->d_online_counts_layer(layer_idx)
+                                       ? d_online_counts_layer(*self.weights_, layer_idx)
                                        : nullptr,
                 .d_pinned_cold_worklist = nullptr,
                 .ev_cold_worklist_ready = nullptr,
@@ -946,8 +978,8 @@ struct Gemma4_26bBackendOps {
         kernels::MoeAlignWorkspace ws{};
         if (const warp_status_t st = kernels::moe_align_and_split(
                 ffn_moe.d_topk_indices, ffn_moe.d_topk_weights,
-                self.weights_->d_expert_slot_layer(layer_idx), nullptr,
-                self.weights_->d_online_counts_layer(layer_idx), rows, mc.dims.num_experts,
+                d_expert_slot_layer(*self.weights_, layer_idx), nullptr,
+                d_online_counts_layer(*self.weights_, layer_idx), rows, mc.dims.num_experts,
                 mc.dims.top_k_experts, meta.moe_cal.m_e_switch_int4, lay.block_m,
                 sc_base + lay.align_offset, lay.align.total_bytes, self.host_ipc_.h_worklist_dev,
                 &ws, stream);
@@ -970,7 +1002,7 @@ struct Gemma4_26bBackendOps {
         }
         const kernels::MoeInt4ExpertWeights hot_w = kernels::make_moe_int4_expert_weights(
             meta.moe_blob_layout, self.weights_->va_moe_base(),
-            self.weights_->d_expert_slot_layer(layer_idx));
+            d_expert_slot_layer(*self.weights_, layer_idx));
         if (const warp_status_t st = kernels::moe_int4_w4a16_tile_layer_f32(
                 ffn_moe.d_pre_ffw2_bf16, ffn_moe.d_topk_indices, ffn_moe.d_topk_weights, hot_w, ws,
                 ffn_moe.d_moe_accum_f32, rows, h, mc.dims.moe_intermediate_size,
@@ -999,7 +1031,7 @@ struct Gemma4_26bBackendOps {
         const auto cpu_t0 = std::chrono::steady_clock::now();
         const warp_status_t cpu_st = self.expert_pool_->execute_layer(
             *self.host_ipc_.h_worklist_host, self.host_ipc_.h_x_moe_bf16_host,
-            self.weights_->cpu_layer_view(layer_idx), self.host_ipc_.h_y_cpu_f32_host);
+            cpu_layer_view(*self.weights_, layer_idx), self.host_ipc_.h_y_cpu_f32_host);
         const auto cpu_t1 = std::chrono::steady_clock::now();
         self.telemetry_.moe_cpu_time_us += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(cpu_t1 - cpu_t0).count());
@@ -1396,7 +1428,7 @@ struct Gemma4_26bBackendOps {
                     .topk_weights = ffn_moe.d_topk_weights,
                     .weights = kernels::make_moe_int4_expert_weights(
                         meta.moe_blob_layout, self.weights_->va_moe_base(),
-                        self.weights_->d_expert_slot_layer(l)),
+                        d_expert_slot_layer(*self.weights_, l)),
                     .d_tma_table = moe.d_tma_slots,
                     .tma_indexed_by_expert = false,
                     .m = m,
@@ -1429,6 +1461,16 @@ struct Gemma4_26bBackendOps {
             }
         }
         return WARP_OK;
+    }
+
+    static void set_moe_trace_hooks(Gemma4_26bBackend& self,
+                                    const Gemma4_26bMoeTraceHooks* hooks) noexcept {
+        self.moe_trace_hooks_ = hooks;
+    }
+
+    [[nodiscard]] static const Gemma4_26bScratchBudget&
+    scratch_budget(const Gemma4_26bBackend& self) noexcept {
+        return self.scratch_budget_;
     }
 };
 
@@ -2300,6 +2342,15 @@ void Gemma4_26bBackend::fill_moe_metrics(scheduler::EngineMetrics& out) const no
     out.moe.gpu_time_us = moe_gpu_time_us_;
     out.moe.cpu_time_us = telemetry_.moe_cpu_time_us;
     out.moe.cold_experts_total = telemetry_.moe_cold_experts_total;
+}
+
+void set_moe_trace_hooks(Gemma4_26bBackend& backend,
+                         const Gemma4_26bMoeTraceHooks* hooks) noexcept {
+    Gemma4_26bBackendOps::set_moe_trace_hooks(backend, hooks);
+}
+
+const Gemma4_26bScratchBudget& scratch_budget(const Gemma4_26bBackend& backend) noexcept {
+    return Gemma4_26bBackendOps::scratch_budget(backend);
 }
 
 Result<std::unique_ptr<scheduler::PipeAEngineFacade>>

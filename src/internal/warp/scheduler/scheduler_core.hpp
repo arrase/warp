@@ -103,6 +103,11 @@ struct RequestSlot {
         SpeculativeKvSnapshot kv_snapshot{};
     };
 
+    struct MediaState {
+        std::vector<MediaSpanDesc> spans;
+        std::function<void()> on_consumed;
+    };
+
     SlotPhase phase = SlotPhase::Free;
     uint64_t request_id = 0ULL;
     uint64_t admission_seq = 0ULL;
@@ -112,8 +117,7 @@ struct RequestSlot {
     sampling::SamplingParams sampling{};
     sampling::ReasoningConfig reasoning{};
     GrammarState grammar{};
-    std::vector<MediaSpanDesc> media_spans;
-    std::function<void()> on_media_consumed;
+    MediaState media{};
     int prefilled_tokens = 0;
     int generated_tokens = 0;
     int kv_len = 0;
@@ -243,7 +247,6 @@ class SchedulerCore {
 
     [[nodiscard]] bool has_active_or_waiting() const noexcept;
     [[nodiscard]] bool has_pending_prefill() const noexcept;
-    [[nodiscard]] bool has_active_prefill() const noexcept;
     [[nodiscard]] std::vector<size_t> active_decode_slots() const;
     [[nodiscard]] size_t active_slot_count() const noexcept;
     [[nodiscard]] uint32_t available_slots() const noexcept;

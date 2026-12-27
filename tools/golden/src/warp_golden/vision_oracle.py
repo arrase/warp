@@ -456,7 +456,7 @@ def generate_vision_dsp_package(
     repo_id: str = DEFAULT_VISION_DSP_REPO_ID,
     revision: str = DEFAULT_VISION_DSP_REVISION,
 ) -> dict[str, Any]:
-    """Generate deterministic Vision DSP golden package with Pillow 12.3 and torchvision references."""
+    """Generate deterministic Vision DSP golden package with Pillow and torchvision references."""
     _require_vision_hf_deps("generate-vision-dsp")
     fixtures, lossless_ids, jpeg_ids = _build_vision_dsp_fixtures(seed)
     processor = _GEMMA4_IMG_PROC_MOD.Gemma4ImageProcessor(
@@ -637,9 +637,13 @@ def _capture_vision_batch(
     captured: dict[str, torch.Tensor] = {}
     handles: list[RemovableHandle] = []
 
-    def _hook_tensor(key: str) -> Callable[[torch.nn.Module, tuple[object, ...], object], None]:
-        def _fn(_mod: torch.nn.Module, _inp: tuple[object, ...], out: object) -> None:
-            raw = out[0] if isinstance(out, tuple) else out
+    def _hook_tensor(
+        key: str,
+    ) -> Callable[[torch.nn.Module, tuple[object, ...], torch.Tensor | tuple[object, ...]], None]:
+        def _fn(_mod: torch.nn.Module, _inp: tuple[object, ...], out: torch.Tensor | tuple[object, ...]) -> None:
+            raw: object = out
+            if isinstance(out, tuple) and out:
+                raw = out[0]
             if not isinstance(raw, _TORCH.Tensor):
                 raise GoldenError(f"unexpected non-tensor hook output for '{key}'")
             captured[key] = raw.detach()

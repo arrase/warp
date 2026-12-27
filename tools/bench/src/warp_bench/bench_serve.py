@@ -2845,6 +2845,40 @@ def _spawn_warp_server(
     return proc, url, stderr_file
 
 
+def _open_l3_monitor(config: ServeBenchConfig, meta: dict[str, Any]) -> NvmlMonitor:
+    if config.no_nvml:
+        return NvmlMonitor.try_open(library_path="__disabled__")
+    return NvmlMonitor.try_open(device_index=config.device_index, pci_bus_id=meta.get("pci_bus_id"))
+
+
+async def _resolve_effective_l3_cases(
+    client: KeepAliveHttpClient,
+    config: ServeBenchConfig,
+    resolved_model: str,
+) -> tuple[str, ...]:
+    if config.cases is not None:
+        return parse_l3_case_filter(
+            ",".join(config.cases),
+            model_id=resolved_model,
+            has_extra_models=bool(config.extra_model_paths),
+            speculative=config.speculative,
+        )
+
+    if config.include_vision is not None:
+        include_vision = config.include_vision
+    elif resolved_model == GEMMA4_26B_MODEL_ID:
+        include_vision = await _server_supports_vision(client, resolved_model)
+    else:
+        include_vision = False
+
+    return default_l3_cases(
+        resolved_model,
+        has_extra_models=bool(config.extra_model_paths),
+        speculative=config.speculative,
+        include_vision=include_vision,
+    )
+
+
 async def run_l3_bench_async(
     config: ServeBenchConfig,
     *,
@@ -2864,11 +2898,7 @@ async def run_l3_bench_async(
 
     owned_monitor = monitor is None
     if monitor is None:
-        monitor = (
-            NvmlMonitor.try_open(library_path="__disabled__")
-            if config.no_nvml
-            else NvmlMonitor.try_open(device_index=config.device_index, pci_bus_id=meta.get("pci_bus_id"))
-        )
+        monitor = _open_l3_monitor(config, meta)
 
     with contextlib.ExitStack() as stack:
         proc: subprocess.Popen[bytes] | None = None
@@ -2893,29 +2923,7 @@ async def run_l3_bench_async(
             async with KeepAliveHttpClient(base_url, api_key=config.api_key, timeout_s=config.timeout_s) as client:
                 resolved_model = meta["model_id"] or await _detect_model_id_from_server(client) or DEFAULT_L2_MODEL_ID
                 meta["model_id"] = resolved_model
-                if config.cases is not None:
-                    effective_cases = parse_l3_case_filter(
-                        ",".join(config.cases),
-                        model_id=resolved_model,
-                        has_extra_models=bool(config.extra_model_paths),
-                        speculative=config.speculative,
-                    )
-                else:
-                    include_vision = (
-                        config.include_vision
-                        if config.include_vision is not None
-                        else (
-                            await _server_supports_vision(client, resolved_model)
-                            if resolved_model == GEMMA4_26B_MODEL_ID
-                            else False
-                        )
-                    )
-                    effective_cases = default_l3_cases(
-                        resolved_model,
-                        has_extra_models=bool(config.extra_model_paths),
-                        speculative=config.speculative,
-                        include_vision=include_vision,
-                    )
+                effective_cases = await _resolve_effective_l3_cases(client, config, resolved_model)
                 coexist_chat_model = DEFAULT_L2_MODEL_ID
                 if L3_PPLX_COEXIST_CASE in effective_cases:
                     coexist_chat_model = await _resolve_coexist_chat_model_id(

@@ -180,12 +180,15 @@ class VisionStreamSession {
     size_t act_capacity_bytes_ = 0U;
 
     // Non-layer destination VAs inside EncoderRegion (valid when !is_vram_resident_).
-    VmmDevicePtr d_input_proj_va_ = 0ULL;
-    VmmDevicePtr d_pos_emb_x_va_ = 0ULL;
-    VmmDevicePtr d_pos_emb_y_va_ = 0ULL;
-    VmmDevicePtr d_std_bias_va_ = 0ULL;
-    VmmDevicePtr d_std_scale_va_ = 0ULL;
-    VmmDevicePtr d_embed_proj_va_ = 0ULL;
+    struct NonLayerDeviceVas {
+        VmmDevicePtr input_proj = 0ULL;
+        VmmDevicePtr pos_emb_x = 0ULL;
+        VmmDevicePtr pos_emb_y = 0ULL;
+        VmmDevicePtr std_bias = 0ULL;
+        VmmDevicePtr std_scale = 0ULL;
+        VmmDevicePtr embed_proj = 0ULL;
+    };
+    NonLayerDeviceVas non_layer_vas_{};
 
     std::array<cudaEvent_t, 2U> h2d_done_{nullptr, nullptr};
     std::array<cudaEvent_t, 2U> compute_done_{nullptr, nullptr};

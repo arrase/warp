@@ -185,11 +185,7 @@ class PipeAModelBackend {
         return 0U;
     }
     virtual void fill_moe_metrics(EngineMetrics& out) const noexcept { (void)out; }
-    [[nodiscard]] virtual bool supports_vision() const noexcept { return false; }
-    [[nodiscard]] virtual bool has_vision_weights() const noexcept { return false; }
-    [[nodiscard]] virtual warp_vision_mode_t active_vision_mode() const noexcept {
-        return WARP_VISION_MODE_DISABLED;
-    }
+    [[nodiscard]] virtual VisionCapabilities vision_capabilities() const noexcept { return {}; }
     [[nodiscard]] virtual std::vector<std::pair<int32_t, int32_t>>
     suffix_drafter_ignored_token_ranges() const {
         return {};

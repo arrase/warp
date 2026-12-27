@@ -1408,7 +1408,7 @@ warp_status_t SchedulerPipeA::capture_decode_graph(int bucket_rows) {
 }
 
 warp_status_t SchedulerPipeA::submit(const GenerationRequest& req) {
-    if (!req.media_spans.empty() && !backend_->supports_vision()) {
+    if (!req.media_spans.empty() && !backend_->vision_capabilities().supported) {
         return WARP_ERR_UNSUPPORTED;
     }
     const int32_t vocab_size = backend_->model_info().vocab_size;
@@ -1453,11 +1453,11 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
 
     // Encode all uncached media spans once per request outside the StreamQuiescer execution guard,
     // because backend EncoderRegion borrowing / VA_MoE restoration calls quiesce_and_run().
-    if (!rt.media_prepared && !slot.media_spans.empty()) {
+    if (!rt.media_prepared && !slot.media.spans.empty()) {
         const auto prompt_len = static_cast<int>(slot.prompt_span().size());
         std::vector<MediaSpanDesc> uncached_spans;
-        uncached_spans.reserve(slot.media_spans.size());
-        for (const MediaSpanDesc& span : slot.media_spans) {
+        uncached_spans.reserve(slot.media.spans.size());
+        for (const MediaSpanDesc& span : slot.media.spans) {
             const int span_end = span.token_offset + span.token_count;
             if (span_end > slot.prefilled_tokens && span.token_offset < prompt_len) {
                 uncached_spans.push_back(span);
@@ -1495,13 +1495,13 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
             }
             rt.has_backend_media = true;
         }
-        for (MediaSpanDesc& span : slot.media_spans) {
+        for (MediaSpanDesc& span : slot.media.spans) {
             span.host_bytes = nullptr;
             span.byte_length = 0U;
         }
-        if (slot.on_media_consumed) {
-            auto cb = std::move(slot.on_media_consumed);
-            slot.on_media_consumed = nullptr;
+        if (slot.media.on_consumed) {
+            auto cb = std::move(slot.media.on_consumed);
+            slot.media.on_consumed = nullptr;
             cb();
         }
         rt.media_prepared = true;
@@ -1520,11 +1520,11 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
     }
 
     std::vector<attn::AttnBidirSpan> chunk_bidir_spans;
-    if (!slot.media_spans.empty()) {
+    if (!slot.media.spans.empty()) {
         const int chunk_beg = plan.q_offset;
         const int chunk_end = plan.q_offset + plan.chunk_len;
-        chunk_bidir_spans.reserve(slot.media_spans.size());
-        for (const MediaSpanDesc& span : slot.media_spans) {
+        chunk_bidir_spans.reserve(slot.media.spans.size());
+        for (const MediaSpanDesc& span : slot.media.spans) {
             const int s = span.token_offset;
             const int e = span.token_offset + span.token_count;
             if (s < chunk_end && e > chunk_beg) {
@@ -3372,7 +3372,7 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
 
     const int total_tokens = static_cast<int>(req.token_ids.size());
     if (!req.media_spans.empty()) {
-        if (!backend_->supports_vision()) {
+        if (!backend_->vision_capabilities().supported) {
             return WARP_ERR_UNSUPPORTED;
         }
         if (req.chunk_size == 1 ||
@@ -4194,16 +4194,8 @@ size_t SchedulerPipeA::restore_borrowed_moe_pages(size_t max_pages) {
     return backend_->restore_borrowed_moe_pages(max_pages);
 }
 
-bool SchedulerPipeA::supports_vision() const noexcept {
-    return backend_->supports_vision();
-}
-
-bool SchedulerPipeA::has_vision_weights() const noexcept {
-    return backend_->has_vision_weights();
-}
-
-warp_vision_mode_t SchedulerPipeA::active_vision_mode() const noexcept {
-    return backend_->active_vision_mode();
+VisionCapabilities SchedulerPipeA::vision_capabilities() const noexcept {
+    return backend_->vision_capabilities();
 }
 
 warp_speculative_mode_t SchedulerPipeA::active_speculative_mode() const noexcept {
@@ -4220,8 +4212,13 @@ warp_speculative_mode_t SchedulerPipeA::active_speculative_mode() const noexcept
 }
 
 bool SchedulerPipeA::has_active_prefill() const noexcept {
-    if (core_.has_active_prefill()) {
-        return true;
+    const auto slot_count = static_cast<size_t>(std::max(1, core_.config().max_batch));
+    for (size_t i = 0U; i < slot_count; ++i) {
+        const RequestSlot& slot = core_.slot(i);
+        if (slot.phase == SlotPhase::Prefilling && slot.prefilled_tokens > 0 &&
+            std::cmp_less(slot.prefilled_tokens, slot.prompt_span().size())) {
+            return true;
+        }
     }
     return std::ranges::any_of(slot_rt_,
                                [](const SlotRuntime& rt) noexcept { return rt.has_backend_media; });

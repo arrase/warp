@@ -138,6 +138,16 @@ struct KvAdmissionGeometry {
 };
 
 struct ModelAdmissionRecord {
+    struct KvAtomics {
+        std::atomic<uint32_t> swa_layers{0U};
+        std::atomic<uint32_t> swa_block_tokens{0U};
+        std::atomic<uint32_t> swa_ids_per_logical{1U};
+        std::atomic<uint32_t> swa_ring_blocks{0U};
+        std::atomic<uint32_t> global_layers{0U};
+        std::atomic<uint32_t> global_block_tokens{0U};
+        std::atomic<uint32_t> global_ids_per_logical{1U};
+    };
+
     std::string model_id;
     ModelKind kind = ModelKind::Generate;
     ModelAdmissionSlot slot;
@@ -151,13 +161,7 @@ struct ModelAdmissionRecord {
     std::atomic<uint32_t> hidden_size{0U};
     std::atomic<bool> supports_vision{false};
 
-    std::atomic<uint32_t> swa_layers{0U};
-    std::atomic<uint32_t> swa_block_tokens{0U};
-    std::atomic<uint32_t> swa_ids_per_logical{1U};
-    std::atomic<uint32_t> swa_ring_blocks{0U};
-    std::atomic<uint32_t> global_layers{0U};
-    std::atomic<uint32_t> global_block_tokens{0U};
-    std::atomic<uint32_t> global_ids_per_logical{1U};
+    KvAtomics kv;
     std::atomic<uint64_t> last_active_ns{0ULL};
 
     std::mutex reactivate_mu;
@@ -165,13 +169,13 @@ struct ModelAdmissionRecord {
     bool reactivation_in_progress = false;
 
     void store_geometry(const KvAdmissionGeometry& g) noexcept {
-        swa_layers.store(g.swa_layers);
-        swa_block_tokens.store(g.swa_block_tokens);
-        swa_ids_per_logical.store(g.swa_ids_per_logical);
-        swa_ring_blocks.store(g.swa_ring_blocks);
-        global_layers.store(g.global_layers);
-        global_block_tokens.store(g.global_block_tokens);
-        global_ids_per_logical.store(g.global_ids_per_logical);
+        kv.swa_layers.store(g.swa_layers);
+        kv.swa_block_tokens.store(g.swa_block_tokens);
+        kv.swa_ids_per_logical.store(g.swa_ids_per_logical);
+        kv.swa_ring_blocks.store(g.swa_ring_blocks);
+        kv.global_layers.store(g.global_layers);
+        kv.global_block_tokens.store(g.global_block_tokens);
+        kv.global_ids_per_logical.store(g.global_ids_per_logical);
     }
 };
 

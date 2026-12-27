@@ -78,9 +78,7 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     [[nodiscard]] std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept override;
     [[nodiscard]] warp::MoeArena* moe_arena() noexcept override;
     [[nodiscard]] size_t restore_borrowed_moe_pages(size_t max_pages) override;
-    [[nodiscard]] bool supports_vision() const noexcept override;
-    [[nodiscard]] bool has_vision_weights() const noexcept override;
-    [[nodiscard]] warp_vision_mode_t active_vision_mode() const noexcept override;
+    [[nodiscard]] VisionCapabilities vision_capabilities() const noexcept override;
     [[nodiscard]] warp_speculative_mode_t active_speculative_mode() const noexcept override;
     [[nodiscard]] bool has_active_prefill() const noexcept override;
 

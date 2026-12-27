@@ -76,10 +76,7 @@ pub(crate) fn decode_to_rgb8(
     check_image_dimensions(width, height)?;
 
     // Apply alpha policy after EXIF orientation so geometry and pixels are finalized.
-    let rgb8 = match alpha_policy {
-        AlphaPolicy::CompositeWhite => flatten_alpha_over_white(&mut img),
-        AlphaPolicy::DiscardRgb8 => discard_alpha_to_rgb8(&mut img),
-    };
+    let rgb8 = convert_to_rgb8(&mut img, alpha_policy);
 
     Ok(DecodedRgb8 {
         width,
@@ -361,95 +358,286 @@ fn composite_rgba8_over_white(rgba: &[u8]) -> Vec<u8> {
     rgb
 }
 
-fn flatten_alpha_over_white(img: &mut DynamicImage) -> Vec<u8> {
+fn expand_luma_to_rgb8<T: Copy>(
+    raw: &[T],
+    stride: usize,
+    pixel_fn: impl Fn(&[T]) -> u8,
+) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((raw.len() / stride) * 3);
+    for px in raw.chunks_exact(stride) {
+        let v = pixel_fn(px);
+        rgb.extend_from_slice(&[v, v, v]);
+    }
+    rgb
+}
+
+fn convert_rgba16_to_rgb8(raw: &[u16], composite_white: bool) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((raw.len() / 4) * 3);
+    for px in raw.chunks_exact(4) {
+        let (r, g, b) = ((px[0] >> 8) as u8, (px[1] >> 8) as u8, (px[2] >> 8) as u8);
+        if composite_white {
+            let a = (px[3] >> 8) as u8;
+            rgb.extend_from_slice(&[
+                composite_channel_white(r, a),
+                composite_channel_white(g, a),
+                composite_channel_white(b, a),
+            ]);
+        } else {
+            rgb.extend_from_slice(&[r, g, b]);
+        }
+    }
+    rgb
+}
+
+fn convert_to_rgb8(img: &mut DynamicImage, alpha_policy: AlphaPolicy) -> Vec<u8> {
+    let composite_white = alpha_policy == AlphaPolicy::CompositeWhite;
     match img {
-        DynamicImage::ImageRgba8(rgba) => composite_rgba8_over_white(rgba.as_raw()),
-        DynamicImage::ImageLumaA8(la) => {
-            let raw = la.as_raw();
-            let mut rgb = Vec::with_capacity((raw.len() / 2) * 3);
-            for px in raw.chunks_exact(2) {
-                let v = composite_channel_white(px[0], px[1]);
-                rgb.push(v);
-                rgb.push(v);
-                rgb.push(v);
-            }
-            rgb
+        DynamicImage::ImageRgba8(rgba) if composite_white => {
+            composite_rgba8_over_white(rgba.as_raw())
+        }
+        DynamicImage::ImageLumaA8(la) if composite_white => {
+            expand_luma_to_rgb8(la.as_raw(), 2, |px| composite_channel_white(px[0], px[1]))
         }
         // Pillow strips 16-bit PNG channels by taking the top byte (v >> 8) before compositing.
         DynamicImage::ImageRgba16(rgba16) => {
-            let raw = rgba16.as_raw();
-            let mut rgb = Vec::with_capacity((raw.len() / 4) * 3);
-            for px in raw.chunks_exact(4) {
-                let a = (px[3] >> 8) as u8;
-                rgb.push(composite_channel_white((px[0] >> 8) as u8, a));
-                rgb.push(composite_channel_white((px[1] >> 8) as u8, a));
-                rgb.push(composite_channel_white((px[2] >> 8) as u8, a));
-            }
-            rgb
+            convert_rgba16_to_rgb8(rgba16.as_raw(), composite_white)
         }
-        DynamicImage::ImageLumaA16(la16) => {
-            let raw = la16.as_raw();
-            let mut rgb = Vec::with_capacity((raw.len() / 2) * 3);
-            for px in raw.chunks_exact(2) {
-                let v = composite_channel_white((px[0] >> 8) as u8, (px[1] >> 8) as u8);
-                rgb.push(v);
-                rgb.push(v);
-                rgb.push(v);
+        DynamicImage::ImageLumaA16(la16) => expand_luma_to_rgb8(la16.as_raw(), 2, |px| {
+            let luma = (px[0] >> 8) as u8;
+            if composite_white {
+                composite_channel_white(luma, (px[1] >> 8) as u8)
+            } else {
+                luma
             }
-            rgb
-        }
+        }),
         DynamicImage::ImageRgb16(rgb16) => rgb16.as_raw().iter().map(|&v| (v >> 8) as u8).collect(),
         DynamicImage::ImageLuma16(l16) => {
-            let raw = l16.as_raw();
-            let mut rgb = Vec::with_capacity(raw.len() * 3);
-            for &px in raw {
-                let v = (px >> 8) as u8;
-                rgb.push(v);
-                rgb.push(v);
-                rgb.push(v);
-            }
-            rgb
+            expand_luma_to_rgb8(l16.as_raw(), 1, |px| (px[0] >> 8) as u8)
         }
-        DynamicImage::ImageRgb8(_) => std::mem::take(img).into_rgb8().into_raw(),
         _ => std::mem::take(img).into_rgb8().into_raw(),
     }
 }
 
-fn discard_alpha_to_rgb8(img: &mut DynamicImage) -> Vec<u8> {
-    match img {
-        DynamicImage::ImageRgba16(rgba16) => {
-            let raw = rgba16.as_raw();
-            let mut rgb = Vec::with_capacity((raw.len() / 4) * 3);
-            for px in raw.chunks_exact(4) {
-                rgb.push((px[0] >> 8) as u8);
-                rgb.push((px[1] >> 8) as u8);
-                rgb.push((px[2] >> 8) as u8);
-            }
-            rgb
+#[cfg(test)]
+mod tests {
+    use image::{ImageBuffer, Luma, LumaA, Rgb, Rgba};
+
+    use super::*;
+
+    fn build_tiff_exif(
+        big_endian: bool,
+        entries: &[(u16, u16, u32, u16)],
+        with_app1_prefix: bool,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        if with_app1_prefix {
+            buf.extend_from_slice(b"Exif\0\0");
         }
-        DynamicImage::ImageLumaA16(la16) => {
-            let raw = la16.as_raw();
-            let mut rgb = Vec::with_capacity((raw.len() / 2) * 3);
-            for px in raw.chunks_exact(2) {
-                let v = (px[0] >> 8) as u8;
-                rgb.push(v);
-                rgb.push(v);
-                rgb.push(v);
-            }
-            rgb
+        let push_u16 = |out: &mut Vec<u8>, v: u16| {
+            out.extend_from_slice(&if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            });
+        };
+        let push_u32 = |out: &mut Vec<u8>, v: u32| {
+            out.extend_from_slice(&if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            });
+        };
+
+        buf.extend_from_slice(if big_endian { b"MM" } else { b"II" });
+        push_u16(&mut buf, 0x002A);
+        push_u32(&mut buf, 8);
+        push_u16(&mut buf, entries.len() as u16);
+        for &(tag, field_type, count, value) in entries {
+            push_u16(&mut buf, tag);
+            push_u16(&mut buf, field_type);
+            push_u32(&mut buf, count);
+            push_u16(&mut buf, value);
+            push_u16(&mut buf, 0);
         }
-        DynamicImage::ImageRgb16(rgb16) => rgb16.as_raw().iter().map(|&v| (v >> 8) as u8).collect(),
-        DynamicImage::ImageLuma16(l16) => {
-            let raw = l16.as_raw();
-            let mut rgb = Vec::with_capacity(raw.len() * 3);
-            for &px in raw {
-                let v = (px >> 8) as u8;
-                rgb.push(v);
-                rgb.push(v);
-                rgb.push(v);
-            }
-            rgb
+        push_u32(&mut buf, 0);
+        buf
+    }
+
+    #[test]
+    fn check_image_dimensions_rejects_zero_and_oversized() {
+        assert!(check_image_dimensions(1, 1).is_ok());
+        assert!(check_image_dimensions(8000, 8000).is_ok());
+        for (w, h) in [
+            (0, 10),
+            (10, 0),
+            (MAX_IMAGE_DIMENSION + 1, 1),
+            (1, MAX_IMAGE_DIMENSION + 1),
+            (8001, 8000),
+        ] {
+            assert!(matches!(
+                check_image_dimensions(w, h),
+                Err(ImageDspError::DimensionsOutOfBounds { .. })
+            ));
         }
-        _ => std::mem::take(img).into_rgb8().into_raw(),
+    }
+
+    #[test]
+    fn scan_png_exif_chunk_handles_malformed_and_absent_chunks() {
+        assert!(matches!(
+            scan_png_exif_chunk(b"not-a-png"),
+            Err(ImageDspError::Decode(_))
+        ));
+
+        let mut trunc_hdr = PNG_SIGNATURE.to_vec();
+        trunc_hdr.extend_from_slice(&[0, 0, 0, 1]);
+        assert!(matches!(
+            scan_png_exif_chunk(&trunc_hdr),
+            Err(ImageDspError::Decode(_))
+        ));
+
+        let mut trunc_body = PNG_SIGNATURE.to_vec();
+        trunc_body.extend_from_slice(&100u32.to_be_bytes());
+        trunc_body.extend_from_slice(b"IHDR");
+        trunc_body.extend_from_slice(&[0; 8]);
+        assert!(matches!(
+            scan_png_exif_chunk(&trunc_body),
+            Err(ImageDspError::Decode(_))
+        ));
+
+        let mut iend_only = PNG_SIGNATURE.to_vec();
+        iend_only.extend_from_slice(&0u32.to_be_bytes());
+        iend_only.extend_from_slice(b"IEND");
+        iend_only.extend_from_slice(&crc32_ieee(b"IEND").to_be_bytes());
+        assert_eq!(scan_png_exif_chunk(&iend_only).unwrap(), None);
+    }
+
+    #[test]
+    fn parse_exif_orientation_covers_endianness_prefix_and_errors() {
+        for big_endian in [false, true] {
+            for orient in 1u16..=8 {
+                let exif = build_tiff_exif(
+                    big_endian,
+                    &[
+                        (0x010F, TIFF_TYPE_SHORT, 1, 0),
+                        (EXIF_TAG_ORIENTATION, TIFF_TYPE_SHORT, 1, orient),
+                    ],
+                    big_endian,
+                );
+                let parsed = parse_exif_orientation(&exif).unwrap();
+                assert_eq!(parsed, Orientation::from_exif(orient as u8).unwrap());
+            }
+
+            // IFD0 without an Orientation tag yields NoTransforms.
+            let no_orient = build_tiff_exif(big_endian, &[(0x010F, TIFF_TYPE_SHORT, 1, 0)], false);
+            assert_eq!(
+                parse_exif_orientation(&no_orient).unwrap(),
+                Orientation::NoTransforms
+            );
+        }
+
+        // IFD0 offset < 8.
+        let low_offset = b"II*\x00\x04\x00\x00\x00\x00\x00";
+        assert!(matches!(
+            parse_exif_orientation(low_offset),
+            Err(ImageDspError::CorruptExif(_))
+        ));
+
+        // Invalid field_type, count, u16 > 255, and orientation == 0.
+        for bad_entry in [
+            (EXIF_TAG_ORIENTATION, 4, 1, 1),
+            (EXIF_TAG_ORIENTATION, TIFF_TYPE_SHORT, 2, 1),
+            (EXIF_TAG_ORIENTATION, TIFF_TYPE_SHORT, 1, 0x0100),
+            (EXIF_TAG_ORIENTATION, TIFF_TYPE_SHORT, 1, 0),
+        ] {
+            let exif = build_tiff_exif(false, &[bad_entry], false);
+            assert!(matches!(
+                parse_exif_orientation(&exif),
+                Err(ImageDspError::CorruptExif(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn convert_to_rgb8_matches_exact_alpha_and_16bit_semantics() {
+        let comp = |fg: u8, a: u8| composite_channel_white(fg, a);
+
+        // RGBA8: half-transparent pixel.
+        let mut rgba8 =
+            DynamicImage::ImageRgba8(ImageBuffer::from_pixel(1, 1, Rgba([10, 100, 200, 128])));
+        assert_eq!(
+            convert_to_rgb8(&mut rgba8, AlphaPolicy::CompositeWhite),
+            vec![comp(10, 128), comp(100, 128), comp(200, 128)]
+        );
+        let mut rgba8_discard =
+            DynamicImage::ImageRgba8(ImageBuffer::from_pixel(1, 1, Rgba([10, 100, 200, 128])));
+        assert_eq!(
+            convert_to_rgb8(&mut rgba8_discard, AlphaPolicy::DiscardRgb8),
+            vec![10, 100, 200]
+        );
+
+        // LumaA8.
+        let mut la8 = DynamicImage::ImageLumaA8(ImageBuffer::from_pixel(1, 1, LumaA([40, 128])));
+        let v_la8 = comp(40, 128);
+        assert_eq!(
+            convert_to_rgb8(&mut la8, AlphaPolicy::CompositeWhite),
+            vec![v_la8, v_la8, v_la8]
+        );
+        let mut la8_discard =
+            DynamicImage::ImageLumaA8(ImageBuffer::from_pixel(1, 1, LumaA([40, 128])));
+        assert_eq!(
+            convert_to_rgb8(&mut la8_discard, AlphaPolicy::DiscardRgb8),
+            vec![40, 40, 40]
+        );
+
+        // RGBA16 (top-byte shift before compositing/discarding).
+        let px16 = Rgba([0x12FF, 0x3480, 0x5600, 0x8000]);
+        let mut rgba16 = DynamicImage::ImageRgba16(ImageBuffer::from_pixel(1, 1, px16));
+        assert_eq!(
+            convert_to_rgb8(&mut rgba16, AlphaPolicy::CompositeWhite),
+            vec![comp(0x12, 0x80), comp(0x34, 0x80), comp(0x56, 0x80)]
+        );
+        let mut rgba16_discard = DynamicImage::ImageRgba16(ImageBuffer::from_pixel(1, 1, px16));
+        assert_eq!(
+            convert_to_rgb8(&mut rgba16_discard, AlphaPolicy::DiscardRgb8),
+            vec![0x12, 0x34, 0x56]
+        );
+
+        // LumaA16.
+        let mut la16 =
+            DynamicImage::ImageLumaA16(ImageBuffer::from_pixel(1, 1, LumaA([0x20FF, 0x8000])));
+        let v_la16 = comp(0x20, 0x80);
+        assert_eq!(
+            convert_to_rgb8(&mut la16, AlphaPolicy::CompositeWhite),
+            vec![v_la16, v_la16, v_la16]
+        );
+        let mut la16_discard =
+            DynamicImage::ImageLumaA16(ImageBuffer::from_pixel(1, 1, LumaA([0x20FF, 0x8000])));
+        assert_eq!(
+            convert_to_rgb8(&mut la16_discard, AlphaPolicy::DiscardRgb8),
+            vec![0x20, 0x20, 0x20]
+        );
+
+        // RGB16 & Luma16 & RGB8 & Luma8.
+        let mut rgb16 =
+            DynamicImage::ImageRgb16(ImageBuffer::from_pixel(1, 1, Rgb([0xAA00, 0xBB11, 0xCC22])));
+        assert_eq!(
+            convert_to_rgb8(&mut rgb16, AlphaPolicy::CompositeWhite),
+            vec![0xAA, 0xBB, 0xCC]
+        );
+        let mut luma16 = DynamicImage::ImageLuma16(ImageBuffer::from_pixel(1, 1, Luma([0x7F99])));
+        assert_eq!(
+            convert_to_rgb8(&mut luma16, AlphaPolicy::DiscardRgb8),
+            vec![0x7F, 0x7F, 0x7F]
+        );
+        let mut rgb8 = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(1, 1, Rgb([1, 2, 3])));
+        assert_eq!(
+            convert_to_rgb8(&mut rgb8, AlphaPolicy::CompositeWhite),
+            vec![1, 2, 3]
+        );
+        let mut luma8 = DynamicImage::ImageLuma8(ImageBuffer::from_pixel(1, 1, Luma([99])));
+        assert_eq!(
+            convert_to_rgb8(&mut luma8, AlphaPolicy::CompositeWhite),
+            vec![99, 99, 99]
+        );
     }
 }

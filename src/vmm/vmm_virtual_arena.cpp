@@ -144,15 +144,18 @@ void VmmSlotTable::prepare(size_t usable_pages, size_t total_pages,
     base_va_ = 0ULL;
     usable_pages_ = usable_pages;
     mapped_pages_ = 0U;
-    poisoned_.store(false, std::memory_order_relaxed);
-    poison_status_.store(WARP_OK, std::memory_order_relaxed);
+    if (poison_ == nullptr) {
+        poison_ = std::make_unique<PoisonState>();
+    }
+    poison_->poisoned.store(false);
+    poison_->poison_status.store(WARP_OK);
     slots_ = std::move(slots);
 }
 
 void VmmSlotTable::mark_poisoned(warp_status_t err) noexcept {
-    if (!poisoned_.load(std::memory_order_relaxed)) {
-        poison_status_.store((err != WARP_OK) ? err : WARP_ERR_INTERNAL, std::memory_order_release);
-        poisoned_.store(true, std::memory_order_release);
+    if (poison_ != nullptr && !poison_->poisoned.load()) {
+        poison_->poison_status.store((err != WARP_OK) ? err : WARP_ERR_INTERNAL);
+        poison_->poisoned.store(true);
     }
 }
 

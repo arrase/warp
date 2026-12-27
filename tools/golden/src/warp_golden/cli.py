@@ -200,7 +200,7 @@ def _add_vision_parsers(
 ) -> None:
     gen_vdsp = subparsers.add_parser(
         "generate-vision-dsp",
-        help="Generate deterministic Vision DSP fixtures with Pillow 12.3 and torchvision references.",
+        help="Generate deterministic Vision DSP fixtures with Pillow and torchvision references.",
     )
     gen_vdsp.add_argument(
         "--output",

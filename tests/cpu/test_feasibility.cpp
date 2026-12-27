@@ -612,8 +612,22 @@ TEST(FeasibilityC99ShimTest, ValidationNullableConfigAndRoundTrip) {
     warp_feasibility_model_spec_t spec{};
     spec.struct_size = static_cast<uint32_t>(sizeof(spec));
     EXPECT_EQ(warp_feasibility_inspect_path(nullptr, &spec), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_feasibility_inspect_path("", &spec), WARP_ERR_INVALID_ARG);
     EXPECT_EQ(warp_feasibility_inspect_path("/nonexistent_warp_file_12345.warp", &spec),
               WARP_ERR_NOT_FOUND);
+    EXPECT_EQ(warp_feasibility_inspect_path("/dev/null", &spec), WARP_ERR_IO);
+
+    {
+        const std::filesystem::path bad_warp =
+            std::filesystem::temp_directory_path() / "warp_bad_feasibility_shim.warp";
+        {
+            std::ofstream ofs(bad_warp, std::ios::binary | std::ios::trunc);
+            ofs << "not-a-warp-file";
+        }
+        EXPECT_EQ(warp_feasibility_inspect_path(bad_warp.c_str(), &spec), WARP_ERR_FORMAT);
+        std::error_code ec;
+        std::filesystem::remove(bad_warp, ec);
+    }
 
     warp_prober_result_t prober{};
     prober.struct_size = static_cast<uint32_t>(sizeof(prober));
@@ -631,6 +645,8 @@ TEST(FeasibilityC99ShimTest, ValidationNullableConfigAndRoundTrip) {
     prober.max_pinned_ram_budget_bytes = gib(24ULL);
 
     warp_feasibility_budget_t budget{};
+    EXPECT_EQ(warp_feasibility_budget_from_prober(nullptr, &budget), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_feasibility_budget_from_prober(&prober, &budget), WARP_ERR_STRUCT_SIZE);
     budget.struct_size = static_cast<uint32_t>(sizeof(budget));
     ASSERT_EQ(warp_feasibility_budget_from_prober(&prober, &budget), WARP_OK);
     EXPECT_EQ(budget.base_runtime_overhead_bytes, mib(732ULL));
@@ -638,12 +654,16 @@ TEST(FeasibilityC99ShimTest, ValidationNullableConfigAndRoundTrip) {
     spec = make_gemma4_spec().to_c();
     warp_feasibility_t out{};
 
+    EXPECT_EQ(warp_feasibility_evaluate(nullptr, &budget, nullptr, &out), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_feasibility_evaluate(&bad_spec, &budget, nullptr, &out), WARP_ERR_STRUCT_SIZE);
+
     // req_cfg == nullptr allowed.
     ASSERT_EQ(warp_feasibility_evaluate(&spec, &budget, nullptr, &out), WARP_OK);
     EXPECT_EQ(out.feasible, 1U);
 
     // req_cfg with model_id == nullptr and model_path == nullptr allowed.
     warp_model_config_t cfg{};
+    EXPECT_EQ(warp_feasibility_evaluate(&spec, &budget, &cfg, &out), WARP_ERR_STRUCT_SIZE);
     cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
     cfg.model_id = nullptr;
     cfg.model_path = nullptr;
@@ -1129,8 +1149,8 @@ TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesO
 
     const ModelFootprintSpec rt = ModelFootprintSpec::from_c(c_spec);
     EXPECT_EQ(rt.vram_drafter_bytes, c_spec.vram_drafter_bytes);
-    EXPECT_EQ(rt.vision_bytes, c_spec.vision_bytes);
-    EXPECT_EQ(rt.vision_encoder_borrow_pages, c_spec.vision_encoder_borrow_pages);
+    EXPECT_EQ(rt.vision.bytes, c_spec.vision_bytes);
+    EXPECT_EQ(rt.vision.encoder_borrow_pages, c_spec.vision_encoder_borrow_pages);
     EXPECT_EQ(rt.to_c().vram_drafter_bytes, c_spec.vram_drafter_bytes);
     EXPECT_EQ(rt.to_c().vision_bytes, c_spec.vision_bytes);
     EXPECT_EQ(rt.to_c().vision_encoder_borrow_pages, c_spec.vision_encoder_borrow_pages);
@@ -1233,8 +1253,8 @@ TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesO
 
 TEST(FeasibilityVisionModeTest, ZeroDriftAccountingAcrossTiersModesAndTextOnlyRejection) {
     ModelFootprintSpec moe_vis = make_elastic_moe_26b_spec();
-    moe_vis.vision_bytes = round_up_u64(1145594880ULL, kVmmPageBytes); // 1,147,142,144 B (547*2MiB)
-    moe_vis.vision_encoder_borrow_pages = 172U;
+    moe_vis.vision.bytes = round_up_u64(1145594880ULL, kVmmPageBytes); // 1,147,142,144 B (547*2MiB)
+    moe_vis.vision.encoder_borrow_pages = 172U;
 
     const ModelFootprintSpec moe_text = make_elastic_moe_26b_spec();
 
@@ -1253,8 +1273,8 @@ TEST(FeasibilityVisionModeTest, ZeroDriftAccountingAcrossTiersModesAndTextOnlyRe
     EXPECT_EQ(f16.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
     EXPECT_EQ(f16.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_ENCODER_REGION));
     EXPECT_EQ(f16.vram_vision_bytes, 0ULL);
-    EXPECT_EQ(f16.pinned_vision_bytes, moe_vis.vision_bytes);
-    EXPECT_GE(f16.pinned_ram_bytes, moe_vis.moe.vram_experts_bytes + moe_vis.vision_bytes);
+    EXPECT_EQ(f16.pinned_vision_bytes, moe_vis.vision.bytes);
+    EXPECT_GE(f16.pinned_ram_bytes, moe_vis.moe.vram_experts_bytes + moe_vis.vision.bytes);
     EXPECT_EQ(f16.pinned_driver_ram_overhead_bytes,
               pinned_driver_ram_overhead_bytes(f16.pinned_ram_bytes));
     EXPECT_EQ(f16.vram_mmu_overhead_bytes, pinned_mmu_vram_overhead_bytes(f16.pinned_ram_bytes));
@@ -1276,7 +1296,7 @@ TEST(FeasibilityVisionModeTest, ZeroDriftAccountingAcrossTiersModesAndTextOnlyRe
     EXPECT_EQ(f24_auto.recommended_vision_mode,
               static_cast<uint32_t>(WARP_VISION_MODE_ENCODER_REGION));
     EXPECT_EQ(f24_auto.vram_vision_bytes, 0ULL);
-    EXPECT_EQ(f24_auto.pinned_vision_bytes, moe_vis.vision_bytes);
+    EXPECT_EQ(f24_auto.pinned_vision_bytes, moe_vis.vision.bytes);
     EXPECT_EQ(f24_auto.pinned_driver_ram_overhead_bytes,
               pinned_driver_ram_overhead_bytes(f24_auto.pinned_ram_bytes));
     EXPECT_EQ(f24_auto.vram_mmu_overhead_bytes,
@@ -1289,7 +1309,7 @@ TEST(FeasibilityVisionModeTest, ZeroDriftAccountingAcrossTiersModesAndTextOnlyRe
     EXPECT_EQ(f24_vram.feasible, 1U);
     EXPECT_EQ(f24_vram.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT));
     EXPECT_EQ(f24_vram.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
-    EXPECT_EQ(f24_vram.vram_vision_bytes, moe_vis.vision_bytes);
+    EXPECT_EQ(f24_vram.vram_vision_bytes, moe_vis.vision.bytes);
     EXPECT_EQ(f24_vram.pinned_vision_bytes, 0ULL);
     EXPECT_EQ(f24_vram.vram_total_required_bytes,
               f24_vram.vram_weights_bytes + f24_vram.vram_moe_budget_bytes +
@@ -1305,7 +1325,7 @@ TEST(FeasibilityVisionModeTest, ZeroDriftAccountingAcrossTiersModesAndTextOnlyRe
     EXPECT_EQ(f32_auto.feasible, 1U);
     EXPECT_EQ(f32_auto.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT));
     EXPECT_EQ(f32_auto.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
-    EXPECT_EQ(f32_auto.vram_vision_bytes, moe_vis.vision_bytes);
+    EXPECT_EQ(f32_auto.vram_vision_bytes, moe_vis.vision.bytes);
     EXPECT_EQ(f32_auto.pinned_vision_bytes, 0ULL);
     EXPECT_EQ(f32_auto.max_achievable_context_tokens,
               binary_search_reference_solver(moe_vis, b32, cfg, f32_auto.recommended_kv_codec));
@@ -1360,7 +1380,7 @@ TEST(FeasibilityVisionModeTest, ZeroDriftAccountingAcrossTiersModesAndTextOnlyRe
             MemoryGovernorCore::evaluate_feasibility(moe_vis, b16, &park_enc);
         EXPECT_EQ(p_enc.feasible, 1U);
         EXPECT_EQ(p_enc.vram_vision_bytes, 0ULL);
-        EXPECT_EQ(p_enc.pinned_vision_bytes, moe_vis.vision_bytes);
+        EXPECT_EQ(p_enc.pinned_vision_bytes, moe_vis.vision.bytes);
         EXPECT_EQ(p_enc.host_mlocked_bytes, moe_vis.vram_weights_bytes);
 
         warp_model_config_t park_vram = cfg;
@@ -1373,7 +1393,7 @@ TEST(FeasibilityVisionModeTest, ZeroDriftAccountingAcrossTiersModesAndTextOnlyRe
         EXPECT_EQ(p_vram.pinned_vision_bytes, 0ULL);
         EXPECT_EQ(p_vram.host_mlocked_bytes, moe_vis.vram_weights_bytes +
                                                  moe_vis.moe.vram_experts_bytes +
-                                                 moe_vis.vision_bytes);
+                                                 moe_vis.vision.bytes);
     }
 
     // 8. Parsing meta["vision_config"] computes bounded vision_encoder_borrow_pages <= 180.
@@ -1409,9 +1429,9 @@ TEST(FeasibilityVisionModeTest, ZeroDriftAccountingAcrossTiersModesAndTextOnlyRe
         const auto parsed = ModelFootprintSpec::from_warp_meta_json(
             static_cast<uint32_t>(WarpArchId::GEMMA4), vis_meta.dump());
         ASSERT_TRUE(parsed.ok()) << parsed.error;
-        EXPECT_EQ(parsed.value->vision_bytes, round_up_u64(1145594880ULL, kVmmPageBytes));
-        EXPECT_GE(parsed.value->vision_encoder_borrow_pages, 1U);
-        EXPECT_LE(parsed.value->vision_encoder_borrow_pages, 180U);
+        EXPECT_EQ(parsed.value->vision.bytes, round_up_u64(1145594880ULL, kVmmPageBytes));
+        EXPECT_GE(parsed.value->vision.encoder_borrow_pages, 1U);
+        EXPECT_LE(parsed.value->vision.encoder_borrow_pages, 180U);
     }
 }
 

@@ -76,14 +76,12 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] size_t restore_borrowed_moe_pages(size_t max_pages) override {
         return weights_->restore_borrowed_moe_pages(max_pages);
     }
-    [[nodiscard]] bool supports_vision() const noexcept override {
-        return weights_->vision_enabled();
-    }
-    [[nodiscard]] bool has_vision_weights() const noexcept override {
-        return weights_->has_vision_weights();
-    }
-    [[nodiscard]] warp_vision_mode_t active_vision_mode() const noexcept override {
-        return weights_->vision().mode;
+    [[nodiscard]] scheduler::VisionCapabilities vision_capabilities() const noexcept override {
+        return scheduler::VisionCapabilities{
+            .supported = weights_->vision_enabled(),
+            .has_weights = weights_->has_vision_weights(),
+            .active_mode = weights_->vision().mode,
+        };
     }
     [[nodiscard]] std::vector<std::pair<int32_t, int32_t>>
     suffix_drafter_ignored_token_ranges() const override;
@@ -117,21 +115,7 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
         return weights_->meta().vocab;
     }
 
-    // Diagnostics and debug trace hooks (callable from tests & benchmarks).
-    void set_moe_trace_hooks(const Gemma4_26bMoeTraceHooks* hooks) noexcept {
-        moe_trace_hooks_ = hooks;
-    }
-    [[nodiscard]] const encoders::gemma4_vit::VisionWeightSource&
-    vision_weight_source() const noexcept {
-        return weights_->vision().weight_source;
-    }
-    [[nodiscard]] const Gemma4_26bVisionConfig& vision_config() const noexcept {
-        return weights_->meta().config.vision;
-    }
-    [[nodiscard]] const Gemma4_26bScratchBudget& scratch_budget() const noexcept {
-        return scratch_budget_;
-    }
-    [[nodiscard]] const Gemma4_26bWeights& weights() const noexcept { return *weights_; }
+    // Diagnostics access (callable from tests & benchmarks).
     [[nodiscard]] Gemma4_26bWeights& weights() noexcept { return *weights_; }
 
   private:
@@ -256,6 +240,10 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
     bool weights_parked_ = false;
     bool drafter_was_enabled_before_park_ = false;
 };
+
+void set_moe_trace_hooks(Gemma4_26bBackend& backend, const Gemma4_26bMoeTraceHooks* hooks) noexcept;
+[[nodiscard]] const Gemma4_26bScratchBudget&
+scratch_budget(const Gemma4_26bBackend& backend) noexcept;
 
 [[nodiscard]] Result<std::unique_ptr<scheduler::PipeAEngineFacade>>
 create_gemma4_26b_engine(const Gemma4_26bOptions& options,

@@ -159,17 +159,24 @@ fn opens_multi_shard_package_and_decodes_all_six_dtypes() {
     assert_eq!(pkg.find_tensor("t_u8").unwrap().dtype, GoldenDType::U8);
     assert_eq!(pkg.find_tensor("t_u8").unwrap().shape, vec![2, 2]);
     assert_eq!(pkg.read_f32("t_f32").unwrap(), vec![1.5, -2.25, 0.0]);
+    assert_eq!(pkg.read_f32("t_f64").unwrap(), vec![3.125_f32, -4.5_f32]);
     assert_eq!(pkg.read_f64("t_f64").unwrap(), vec![3.125, -4.5]);
+    assert_eq!(pkg.read_f64("t_f32").unwrap(), vec![1.5, -2.25, 0.0]);
     assert_eq!(pkg.read_bf16_as_f32("t_bf16").unwrap(), vec![1.5, -0.75]);
     assert_eq!(pkg.read_f32("t_bf16").unwrap(), vec![1.5, -0.75]);
     assert_eq!(pkg.read_f64("t_bf16").unwrap(), vec![1.5, -0.75]);
     assert_eq!(pkg.read_f16_as_f32("t_f16").unwrap(), vec![0.5, -3.25]);
     assert_eq!(pkg.read_f32("t_f16").unwrap(), vec![0.5, -3.25]);
+    assert_eq!(pkg.read_f64("t_f16").unwrap(), vec![0.5, -3.25]);
     assert_eq!(pkg.read_i32("t_i32").unwrap(), vec![-42, 0, 258_880]);
     assert_eq!(pkg.read_u8("t_u8").unwrap(), vec![0, 127, 128, 255]);
 
     assert!(matches!(
         pkg.read_f32("t_i32"),
+        Err(GoldenError::DTypeMismatch(_))
+    ));
+    assert!(matches!(
+        pkg.read_f64("t_u8"),
         Err(GoldenError::DTypeMismatch(_))
     ));
     assert!(matches!(
@@ -187,6 +194,26 @@ fn opens_multi_shard_package_and_decodes_all_six_dtypes() {
     assert!(matches!(
         pkg.read_f16_as_f32("t_bf16"),
         Err(GoldenError::DTypeMismatch(_))
+    ));
+    assert!(matches!(
+        pkg.read_f32("missing"),
+        Err(GoldenError::TensorNotFound(_))
+    ));
+    assert!(matches!(
+        pkg.read_f64("missing"),
+        Err(GoldenError::TensorNotFound(_))
+    ));
+    assert!(matches!(
+        pkg.read_bf16_as_f32("missing"),
+        Err(GoldenError::TensorNotFound(_))
+    ));
+    assert!(matches!(
+        pkg.read_f16_as_f32("missing"),
+        Err(GoldenError::TensorNotFound(_))
+    ));
+    assert!(matches!(
+        pkg.read_i32("missing"),
+        Err(GoldenError::TensorNotFound(_))
     ));
     assert!(matches!(
         pkg.read_u8("missing"),
@@ -367,4 +394,372 @@ fn metrics_match_exact_fp64_formulas_and_reject_nan_inf() {
     let bad_report = compare_tensors(&[1.0, f64::NAN], &[1.0, 2.0], &[2], &Tolerances::default());
     assert!(!bad_report.passed);
     assert!(!bad_report.error.is_empty());
+}
+
+#[test]
+fn golden_dtype_metadata_and_numel_helpers() {
+    let cases = [
+        ("F32", StDtype::F32, GoldenDType::F32, 4, true),
+        ("F64", StDtype::F64, GoldenDType::F64, 8, true),
+        ("BF16", StDtype::BF16, GoldenDType::BF16, 2, true),
+        ("F16", StDtype::F16, GoldenDType::F16, 2, true),
+        ("I32", StDtype::I32, GoldenDType::I32, 4, false),
+        ("U8", StDtype::U8, GoldenDType::U8, 1, false),
+    ];
+    for (name, st, expected, size, is_float) in cases {
+        assert_eq!(GoldenDType::parse(name), Some(expected));
+        assert_eq!(GoldenDType::from_safetensors(st), Some(expected));
+        assert_eq!(expected.as_str(), name);
+        assert_eq!(expected.byte_size(), size);
+        assert_eq!(expected.is_float(), is_float);
+    }
+    assert_eq!(GoldenDType::parse("I64"), None);
+    assert_eq!(GoldenDType::from_safetensors(StDtype::I64), None);
+
+    let overflow_entry = warp_golden::GoldenTensorEntry {
+        name: "huge".to_owned(),
+        file: "s.safetensors".to_owned(),
+        dtype: GoldenDType::U8,
+        shape: vec![u64::MAX, 2],
+    };
+    assert!(matches!(
+        overflow_entry.numel(),
+        Err(GoldenError::Metric(_))
+    ));
+}
+
+#[test]
+fn manifest_open_rejects_missing_corrupt_and_malformed_fields() {
+    let dir = TempDir::new("manifest_errors");
+
+    // Non-existent path and regular file path.
+    assert!(matches!(
+        GoldenPackage::open(dir.path().join("does_not_exist")),
+        Err(GoldenError::Io(_))
+    ));
+    let file_path = dir.path().join("regular_file");
+    fs::write(&file_path, b"hello").unwrap();
+    assert!(matches!(
+        GoldenPackage::open(&file_path),
+        Err(GoldenError::Io(_))
+    ));
+
+    // Missing manifest.json.
+    let empty_dir = dir.path().join("empty");
+    fs::create_dir_all(&empty_dir).unwrap();
+    assert!(matches!(
+        GoldenPackage::open(&empty_dir),
+        Err(GoldenError::Io(_))
+    ));
+
+    // Write valid shard once for manifest mutation tests.
+    let shard = safetensors::serialize(
+        [("t", TensorView::new(StDtype::U8, vec![2], &[1, 2]).unwrap())],
+        None,
+    )
+    .unwrap();
+    let shard_hash = sha256_hex(&shard);
+    fs::write(dir.path().join("s.safetensors"), &shard).unwrap();
+    let manifest_path = dir.path().join("manifest.json");
+
+    // Valid manifest with omitted optional metadata.
+    let minimal_ok = json!({
+        "schema_version": 1,
+        "repo_id": "warp/minimal",
+        "revision": "r0",
+        "files_sha256": { "s.safetensors": shard_hash },
+        "tensors": [{ "name": "t", "file": "s.safetensors", "dtype": "U8", "shape": [2] }]
+    });
+    fs::write(&manifest_path, serde_json::to_string(&minimal_ok).unwrap()).unwrap();
+    let pkg = GoldenPackage::open(dir.path()).unwrap();
+    assert!(pkg.metadata().is_empty());
+
+    // Malformed JSON and non-object root.
+    fs::write(&manifest_path, "{not-valid-json").unwrap();
+    assert!(matches!(
+        GoldenPackage::open(dir.path()),
+        Err(GoldenError::InvalidManifest(_))
+    ));
+    fs::write(&manifest_path, "[]").unwrap();
+    assert!(matches!(
+        GoldenPackage::open(dir.path()),
+        Err(GoldenError::InvalidManifest(_))
+    ));
+
+    // Invalid manifest field mutations -> InvalidManifest.
+    let bad_manifests = [
+        json!({ "schema_version": 2, "repo_id": "r", "revision": "1", "files_sha256": { "s.safetensors": shard_hash }, "tensors": [{ "name": "t", "file": "s.safetensors", "dtype": "U8", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "", "revision": "1", "files_sha256": { "s.safetensors": shard_hash }, "tensors": [{ "name": "t", "file": "s.safetensors", "dtype": "U8", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "", "files_sha256": { "s.safetensors": shard_hash }, "tensors": [{ "name": "t", "file": "s.safetensors", "dtype": "U8", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "metadata": [], "files_sha256": { "s.safetensors": shard_hash }, "tensors": [{ "name": "t", "file": "s.safetensors", "dtype": "U8", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "metadata": { "k": 123 }, "files_sha256": { "s.safetensors": shard_hash }, "tensors": [{ "name": "t", "file": "s.safetensors", "dtype": "U8", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": [], "tensors": [{ "name": "t", "file": "s.safetensors", "dtype": "U8", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": {}, "tensors": [{ "name": "t", "file": "s.safetensors", "dtype": "U8", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": { "s.safetensors": 42 }, "tensors": [{ "name": "t", "file": "s.safetensors", "dtype": "U8", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": { "s.safetensors": "abcd" }, "tensors": [{ "name": "t", "file": "s.safetensors", "dtype": "U8", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": { "s.safetensors": shard_hash }, "tensors": "bad" }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": { "s.safetensors": shard_hash }, "tensors": [] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": { "s.safetensors": shard_hash }, "tensors": [42] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": { "s.safetensors": shard_hash }, "tensors": [{ "name": "", "file": "s.safetensors", "dtype": "U8", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": { "s.safetensors": shard_hash }, "tensors": [{ "name": "t", "dtype": "U8", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": { "s.safetensors": shard_hash }, "tensors": [{ "name": "t", "file": "other.safetensors", "dtype": "U8", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": { "s.safetensors": shard_hash }, "tensors": [{ "name": "t", "file": "s.safetensors", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": { "s.safetensors": shard_hash }, "tensors": [{ "name": "t", "file": "s.safetensors", "dtype": "I64", "shape": [2] }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": { "s.safetensors": shard_hash }, "tensors": [{ "name": "t", "file": "s.safetensors", "dtype": "U8" }] }),
+        json!({ "schema_version": 1, "repo_id": "r", "revision": "1", "files_sha256": { "s.safetensors": shard_hash }, "tensors": [{ "name": "t", "file": "s.safetensors", "dtype": "U8", "shape": [-1] }] }),
+    ];
+    for (idx, doc) in bad_manifests.iter().enumerate() {
+        fs::write(&manifest_path, serde_json::to_string(doc).unwrap()).unwrap();
+        let err = GoldenPackage::open(dir.path()).err().unwrap_or_else(|| {
+            panic!("manifest case {idx} should fail");
+        });
+        assert!(
+            matches!(err, GoldenError::InvalidManifest(_)),
+            "manifest case {idx} expected InvalidManifest, got {err:?}"
+        );
+    }
+
+    // Path traversal edge cases: empty, NUL byte, absolute path.
+    for bad_rel in ["", "a\0b.safetensors", "/etc/hosts"] {
+        let doc = json!({
+            "schema_version": 1,
+            "repo_id": "r",
+            "revision": "1",
+            "files_sha256": { bad_rel: shard_hash },
+            "tensors": [{ "name": "t", "file": bad_rel, "dtype": "U8", "shape": [2] }]
+        });
+        fs::write(&manifest_path, serde_json::to_string(&doc).unwrap()).unwrap();
+        assert!(matches!(
+            GoldenPackage::open(dir.path()),
+            Err(GoldenError::PathTraversal(_))
+        ));
+    }
+
+    // Missing shard file and directory masquerading as shard -> Io.
+    for rel in ["missing.safetensors", "empty"] {
+        let doc = json!({
+            "schema_version": 1,
+            "repo_id": "r",
+            "revision": "1",
+            "files_sha256": { rel: shard_hash },
+            "tensors": [{ "name": "t", "file": rel, "dtype": "U8", "shape": [2] }]
+        });
+        fs::write(&manifest_path, serde_json::to_string(&doc).unwrap()).unwrap();
+        assert!(matches!(
+            GoldenPackage::open(dir.path()),
+            Err(GoldenError::Io(_))
+        ));
+    }
+}
+
+#[test]
+fn shard_verification_rejects_corrupt_missing_dtype_and_shape_mismatches() {
+    let dir = TempDir::new("shard_errors");
+    let manifest_path = dir.path().join("manifest.json");
+
+    // Truncated / corrupt safetensors file whose SHA-256 matches manifest.
+    let bad_shard = b"not-valid-safetensors";
+    fs::write(dir.path().join("bad.safetensors"), bad_shard).unwrap();
+    let bad_doc = json!({
+        "schema_version": 1,
+        "repo_id": "r",
+        "revision": "1",
+        "files_sha256": { "bad.safetensors": sha256_hex(bad_shard) },
+        "tensors": [{ "name": "t", "file": "bad.safetensors", "dtype": "U8", "shape": [2] }]
+    });
+    fs::write(&manifest_path, serde_json::to_string(&bad_doc).unwrap()).unwrap();
+    assert!(matches!(
+        GoldenPackage::open(dir.path()),
+        Err(GoldenError::Safetensors(_))
+    ));
+
+    // Valid safetensors shard containing F32 [2] tensor "x" and unsupported I64 [1] tensor "y".
+    let f32_bytes: Vec<u8> = [1.0_f32, 2.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let i64_bytes = 7_i64.to_le_bytes();
+    let shard = safetensors::serialize(
+        [
+            (
+                "x",
+                TensorView::new(StDtype::F32, vec![2], &f32_bytes).unwrap(),
+            ),
+            (
+                "y",
+                TensorView::new(StDtype::I64, vec![1], &i64_bytes).unwrap(),
+            ),
+        ],
+        None,
+    )
+    .unwrap();
+    let hash = sha256_hex(&shard);
+    fs::write(dir.path().join("mix.safetensors"), &shard).unwrap();
+
+    // Missing tensor in shard.
+    let missing_tensor = json!({
+        "schema_version": 1,
+        "repo_id": "r",
+        "revision": "1",
+        "files_sha256": { "mix.safetensors": hash },
+        "tensors": [{ "name": "absent", "file": "mix.safetensors", "dtype": "F32", "shape": [2] }]
+    });
+    fs::write(
+        &manifest_path,
+        serde_json::to_string(&missing_tensor).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        GoldenPackage::open(dir.path()),
+        Err(GoldenError::Safetensors(_))
+    ));
+
+    // Unsupported safetensors dtype (I64 in shard, I32 in manifest).
+    let unsupported_st_dtype = json!({
+        "schema_version": 1,
+        "repo_id": "r",
+        "revision": "1",
+        "files_sha256": { "mix.safetensors": hash },
+        "tensors": [{ "name": "y", "file": "mix.safetensors", "dtype": "I32", "shape": [1] }]
+    });
+    fs::write(
+        &manifest_path,
+        serde_json::to_string(&unsupported_st_dtype).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        GoldenPackage::open(dir.path()),
+        Err(GoldenError::DTypeMismatch(_))
+    ));
+
+    // Manifest dtype disagrees with shard dtype (F32 in shard, F64 in manifest).
+    let wrong_dtype = json!({
+        "schema_version": 1,
+        "repo_id": "r",
+        "revision": "1",
+        "files_sha256": { "mix.safetensors": hash },
+        "tensors": [{ "name": "x", "file": "mix.safetensors", "dtype": "F64", "shape": [2] }]
+    });
+    fs::write(&manifest_path, serde_json::to_string(&wrong_dtype).unwrap()).unwrap();
+    assert!(matches!(
+        GoldenPackage::open(dir.path()),
+        Err(GoldenError::DTypeMismatch(_))
+    ));
+
+    // Manifest rank/shape disagrees with shard shape ([2] in shard, [1, 2] in manifest).
+    let wrong_shape = json!({
+        "schema_version": 1,
+        "repo_id": "r",
+        "revision": "1",
+        "files_sha256": { "mix.safetensors": hash },
+        "tensors": [{ "name": "x", "file": "mix.safetensors", "dtype": "F32", "shape": [1, 2] }]
+    });
+    fs::write(&manifest_path, serde_json::to_string(&wrong_shape).unwrap()).unwrap();
+    assert!(matches!(
+        GoldenPackage::open(dir.path()),
+        Err(GoldenError::ShapeMismatch(_))
+    ));
+}
+
+#[test]
+fn metrics_edge_cases_overflows_and_tolerance_failures() {
+    // Empty and zero-vector edge cases.
+    assert_eq!(l2_norm(&[]).unwrap(), 0.0);
+    assert_eq!(l2_norm(&[0.0, 0.0]).unwrap(), 0.0);
+    assert_eq!(max_abs_err(&[], &[]).unwrap(), 0.0);
+    assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 0.0]).unwrap(), 0.0);
+    assert_eq!(cosine_similarity(&[1.0, 0.0], &[0.0, 0.0]).unwrap(), 0.0);
+    assert_eq!(cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]).unwrap(), 0.0);
+    assert_eq!(cosine_similarity(&[1.0, 0.0], &[-1.0, 0.0]).unwrap(), -1.0);
+    assert_eq!(rel_l2_err(&[0.0, 0.0], &[0.0, 0.0]).unwrap(), 0.0);
+    assert!((rel_l2_err(&[3.0, 4.0], &[3.0, 5.0]).unwrap() - 0.2).abs() < 1e-15);
+
+    // Overflow & error branches in metric primitives.
+    assert!(l2_norm(&[f64::MAX, f64::MAX]).is_err());
+    assert!(max_abs_err(&[1.0], &[f64::INFINITY]).is_err());
+    assert!(max_abs_err(&[f64::MAX], &[-f64::MAX]).is_err());
+    assert!(cosine_similarity(&[1.0], &[1.0, 2.0]).is_err());
+    assert!(rel_l2_err(&[1.0], &[1.0, 2.0]).is_err());
+    assert!(rel_l2_err(&[f64::MAX], &[-f64::MAX]).is_err());
+    assert!(rel_l2_err(&[f64::MIN_POSITIVE], &[f64::MAX]).is_err());
+
+    // KLD error branches: size mismatch, empty shape, vocab=0, shape overflow, total=0,
+    // shape mismatch, non-finite got, log probability overflow.
+    assert!(kld(&[1.0], &[1.0, 2.0], &[1, 1]).is_err());
+    assert!(kld(&[1.0], &[1.0], &[]).is_err());
+    assert!(kld(&[], &[], &[1, 0]).is_err());
+    assert!(kld(&[1.0], &[1.0], &[u64::MAX, 2]).is_err());
+    assert!(kld(&[], &[], &[0, 2]).is_err());
+    assert!(kld(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0], &[2, 2]).is_err());
+    assert!(kld(&[0.0, 1.0], &[0.0, f64::INFINITY], &[1, 2]).is_err());
+    assert!(kld(&[0.0, 1.0], &[f64::MAX, -f64::MAX], &[1, 2]).is_err());
+
+    // compare_tensors invalid tolerances.
+    for bad_tol in [
+        Tolerances {
+            max_abs_err: -1.0,
+            ..Tolerances::default()
+        },
+        Tolerances {
+            max_abs_err: f64::NAN,
+            ..Tolerances::default()
+        },
+        Tolerances {
+            max_rel_l2_err: -0.1,
+            ..Tolerances::default()
+        },
+        Tolerances {
+            min_cosine_similarity: f64::NAN,
+            ..Tolerances::default()
+        },
+        Tolerances {
+            max_kld: Some(-0.1),
+            ..Tolerances::default()
+        },
+        Tolerances {
+            max_kld: Some(f64::INFINITY),
+            ..Tolerances::default()
+        },
+    ] {
+        let rep = compare_tensors(&[1.0], &[1.0], &[1], &bad_tol);
+        assert!(!rep.passed);
+        assert!(rep.error.contains("invalid tolerance"));
+    }
+
+    // compare_tensors input validation & numerical error paths.
+    assert!(!compare_tensors(&[1.0], &[1.0, 2.0], &[1], &Tolerances::default()).passed);
+    assert!(!compare_tensors(&[1.0], &[1.0], &[u64::MAX, 2], &Tolerances::default()).passed);
+    assert!(!compare_tensors(&[1.0, 2.0], &[1.0, 2.0], &[3], &Tolerances::default()).passed);
+    assert!(!compare_tensors(&[1.0], &[f64::NAN], &[1], &Tolerances::default()).passed);
+    assert!(!compare_tensors(&[f64::MAX], &[-f64::MAX], &[1], &Tolerances::default()).passed);
+    assert!(!compare_tensors(&[0.0, 0.0], &[1.0, 0.0], &[2], &Tolerances::default()).passed);
+    let scalar_kld = compare_tensors(
+        &[1.0],
+        &[1.0],
+        &[],
+        &Tolerances {
+            max_kld: Some(0.1),
+            ..Tolerances::default()
+        },
+    );
+    assert!(!scalar_kld.passed);
+    assert!(scalar_kld.error.contains("non-empty shape"));
+
+    // compare_tensors threshold failures across all 4 metrics simultaneously.
+    let fail_all = compare_tensors(
+        &[1.0, 0.0, 0.0],
+        &[0.0, 0.0, 10.0],
+        &[1, 3],
+        &Tolerances {
+            max_abs_err: 0.01,
+            max_rel_l2_err: 0.01,
+            min_cosine_similarity: 0.99,
+            max_kld: Some(0.01),
+        },
+    );
+    assert!(!fail_all.passed);
+    assert!(fail_all.error.contains("max_abs_err"));
+    assert!(fail_all.error.contains("rel_l2_err"));
+    assert!(fail_all.error.contains("cosine_similarity"));
+    assert!(fail_all.error.contains("kld"));
 }

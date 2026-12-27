@@ -292,7 +292,7 @@ class Gemma4_26bWeights {
     [[nodiscard]] warp_status_t set_vision_mode(warp_vision_mode_t target_mode,
                                                 bool is_parked = false);
 
-    // MoE residency, streams, and persistent metadata views.
+    // MoE residency base pointer.
     [[nodiscard]] const void* va_moe_base() const noexcept {
         if (!moe_.moe_arena) {
             return nullptr;
@@ -300,31 +300,6 @@ class Gemma4_26bWeights {
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
         return reinterpret_cast<const void*>(
             static_cast<uintptr_t>(moe_.moe_arena->virtual_arena().base_va()));
-    }
-    [[nodiscard]] const int32_t* d_expert_slot_layer(int layer) const noexcept {
-        return moe_.d_expert_slot +
-               (static_cast<size_t>(layer) * static_cast<size_t>(meta_.config.dims.num_experts));
-    }
-    [[nodiscard]] uint32_t* d_online_counts_layer(int layer) const noexcept {
-        return moe_.d_online_counts +
-               (static_cast<size_t>(layer) * static_cast<size_t>(meta_.config.dims.num_experts));
-    }
-    [[nodiscard]] const void** d_stream_ptrs_bank(uint32_t bank) const noexcept {
-        return moe_.d_stream_ptrs +
-               (static_cast<size_t>(bank) * static_cast<size_t>(meta_.config.dims.num_experts));
-    }
-    [[nodiscard]] kernels::MoeInt4SlotTmaDescs* d_tma_bank(uint32_t bank) const noexcept {
-        return moe_.d_tma_bank +
-               (static_cast<size_t>(bank) * static_cast<size_t>(meta_.config.dims.num_experts));
-    }
-    [[nodiscard]] kernels::CpuMoeLayerView cpu_layer_view(int layer) const noexcept {
-        return kernels::CpuMoeLayerView{
-            .layout = meta_.moe_blob_layout,
-            .host_experts_base =
-                moe_.moe_arena ? moe_.moe_arena->host_expert_ptr(static_cast<uint32_t>(layer), 0U)
-                               : nullptr,
-            .host_experts_scales = nullptr,
-        };
     }
 
     // Returns fixed VRAM arenas only (dense + optional VRAM embed); NEVER VA_MoE (avoids double

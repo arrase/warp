@@ -162,37 +162,41 @@ compute_request_kv_blocks(const detail::ModelAdmissionRecord& rec, warp_task_kin
     const uint64_t total_tokens = std::min<uint64_t>(static_cast<uint64_t>(prompt_tokens) + added,
                                                      static_cast<uint64_t>(max_ctx));
     return {
-        compute_group_kv_blocks(rec.swa_layers.load(), rec.swa_block_tokens.load(),
-                                rec.swa_ids_per_logical.load(), rec.swa_ring_blocks.load(),
+        compute_group_kv_blocks(rec.kv.swa_layers.load(), rec.kv.swa_block_tokens.load(),
+                                rec.kv.swa_ids_per_logical.load(), rec.kv.swa_ring_blocks.load(),
                                 total_tokens),
-        compute_group_kv_blocks(rec.global_layers.load(), rec.global_block_tokens.load(),
-                                rec.global_ids_per_logical.load(), 0U, total_tokens),
+        compute_group_kv_blocks(rec.kv.global_layers.load(), rec.kv.global_block_tokens.load(),
+                                rec.kv.global_ids_per_logical.load(), 0U, total_tokens),
     };
 }
 
+struct LoadResultOverrides {
+    std::optional<warp_residency_t> residency = std::nullopt;
+    std::optional<uint64_t> vram_weights = std::nullopt;
+    std::optional<uint64_t> vram_kv_budget = std::nullopt;
+    std::optional<uint64_t> pinned_ram = std::nullopt;
+    std::optional<warp_vision_mode_t> vision_mode = std::nullopt;
+    std::optional<uint64_t> vram_vision = std::nullopt;
+    std::optional<uint64_t> pinned_vision = std::nullopt;
+};
+
 [[nodiscard]] warp_model_load_result_t
 make_load_result_from_plan(const LoadPlanOutcome& plan,
-                           std::optional<warp_residency_t> actual_residency = std::nullopt,
-                           std::optional<uint64_t> actual_vram_weights = std::nullopt,
-                           std::optional<uint64_t> actual_vram_kv_budget = std::nullopt,
-                           std::optional<uint64_t> actual_pinned_ram = std::nullopt,
-                           std::optional<warp_vision_mode_t> actual_vision_mode = std::nullopt,
-                           std::optional<uint64_t> actual_vram_vision = std::nullopt,
-                           std::optional<uint64_t> actual_pinned_vision = std::nullopt) noexcept {
-    const warp_residency_t res = actual_residency.value_or(
+                           const LoadResultOverrides& actual = {}) noexcept {
+    const warp_residency_t res = actual.residency.value_or(
         (plan.feasibility.feasible != 0U)
             ? plan.resolved.target_residency
             : static_cast<warp_residency_t>(plan.feasibility.recommended_residency));
-    const uint64_t vram_weights = actual_vram_weights.value_or(
+    const uint64_t vram_weights = actual.vram_weights.value_or(
         (res == WARP_RESIDENCY_VRAM_ACTIVE) ? plan.feasibility.vram_weights_bytes : 0ULL);
-    const uint64_t vram_kv_budget = actual_vram_kv_budget.value_or(
+    const uint64_t vram_kv_budget = actual.vram_kv_budget.value_or(
         (res == WARP_RESIDENCY_VRAM_ACTIVE) ? plan.feasibility.vram_kv_budget_bytes : 0ULL);
-    const uint64_t pinned_ram = actual_pinned_ram.value_or(plan.feasibility.pinned_ram_bytes);
-    const warp_vision_mode_t vis_mode = actual_vision_mode.value_or(plan.resolved.vision_mode);
-    const uint64_t vram_vision = actual_vram_vision.value_or(
+    const uint64_t pinned_ram = actual.pinned_ram.value_or(plan.feasibility.pinned_ram_bytes);
+    const warp_vision_mode_t vis_mode = actual.vision_mode.value_or(plan.resolved.vision_mode);
+    const uint64_t vram_vision = actual.vram_vision.value_or(
         (res == WARP_RESIDENCY_VRAM_ACTIVE) ? plan.feasibility.vram_vision_bytes : 0ULL);
     const uint64_t pinned_vision =
-        actual_pinned_vision.value_or(plan.feasibility.pinned_vision_bytes);
+        actual.pinned_vision.value_or(plan.feasibility.pinned_vision_bytes);
 
     return warp_model_load_result_t{
         .struct_size = sizeof(warp_model_load_result_t),
@@ -383,9 +387,10 @@ void populate_spec_from_generate_facade(scheduler::PipeAEngineFacade& facade,
     spec.vram_weights_bytes = info.vram_weights_bytes;
     spec.pinned_embed_bytes = outcome_pinned_ram_bytes;
     spec.vram_drafter_bytes = mem.vram_drafter_bytes;
-    if (facade.has_vision_weights() || facade.supports_vision() || mem.vram_vision_bytes > 0ULL ||
+    const scheduler::VisionCapabilities vis_caps = facade.vision_capabilities();
+    if (vis_caps.has_weights || vis_caps.supported || mem.vram_vision_bytes > 0ULL ||
         mem.pinned_vision_bytes > 0ULL) {
-        spec.vision_bytes =
+        spec.vision.bytes =
             std::max({mem.vram_vision_bytes, mem.pinned_vision_bytes, kVmmPageBytes});
     }
 
@@ -511,7 +516,7 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
             : entry.spec.hidden_size;
     rec.hidden_size.store(hidden_sz);
     rec.supports_vision.store(entry.kind == ModelKind::Generate && entry.chat_facade != nullptr &&
-                              entry.chat_facade->supports_vision());
+                              entry.chat_facade->vision_capabilities().supported);
     if (entry.kind == ModelKind::Generate) {
         rec.store_geometry(compute_kv_admission_geometry(entry.spec, entry.max_chunk_tokens,
                                                          entry.active_config.kv_codec));
@@ -547,11 +552,11 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
     }
     rec.vram_gdn_bytes = entry.mem.vram_gdn_bytes;
     rec.vram_graphs_bytes = entry.mem.vram_graphs_bytes;
-    rec.vram_vision_bytes =
+    rec.vision.vram_bytes =
         (state != ModelLifecycleState::RamParked) ? entry.mem.vram_vision_bytes : 0ULL;
     rec.persistent_scratch_bytes = entry.mem.persistent_scratch_bytes;
     rec.pinned_ram_bytes = entry.mem.pinned_ram_bytes;
-    rec.pinned_vision_bytes = entry.mem.pinned_vision_bytes;
+    rec.vision.pinned_bytes = entry.mem.pinned_vision_bytes;
     rec.host_parked_bytes = entry.mem.host_parked_bytes;
     rec.host_mlocked_bytes = entry.mem.host_mlocked_bytes;
     rec.host_ram_bytes = entry.spec.host_ram_bytes;
@@ -1097,50 +1102,111 @@ constexpr uint32_t kMaxMultimodalSpans =
 constexpr uint64_t kVisionSideMultiple = 48ULL;
 constexpr uint64_t kMaxVisionSoftTokensPerImage = 280ULL;
 
-[[nodiscard]] warp_status_t
-validate_multimodal_payload(const warp_request_t& req, const StagingLeaseView& lease,
-                            uint32_t max_chunk_tokens, uint32_t hidden_size,
-                            std::vector<scheduler::MediaSpanDesc>& out_spans) {
-    out_spans.clear();
+[[nodiscard]] warp_status_t validate_multimodal_header(const warp_request_t& req,
+                                                       const StagingLeaseView& lease,
+                                                       warp_media_payload_header_t& out_hdr,
+                                                       uint64_t& out_items_end) noexcept {
     if (lease.data == nullptr || lease.capacity_bytes < sizeof(warp_media_payload_header_t) ||
         (std::bit_cast<uintptr_t>(lease.data) % alignof(warp_media_payload_header_t)) != 0U) {
         return WARP_ERR_INVALID_ARG;
     }
 
-    warp_media_payload_header_t hdr{};
-    std::memcpy(&hdr, lease.data, sizeof(hdr));
-    if (hdr.struct_size != sizeof(warp_media_payload_header_t) ||
-        hdr.magic != WARP_MEDIA_PAYLOAD_MAGIC || hdr.token_count == 0U ||
-        hdr.token_count != req.prompt_token_count || hdr.item_count == 0U ||
-        hdr.item_count > kMaxMultimodalSpans ||
-        hdr.tokens_byte_offset != sizeof(warp_media_payload_header_t) ||
-        hdr.total_payload_bytes > lease.capacity_bytes) {
+    std::memcpy(&out_hdr, lease.data, sizeof(out_hdr));
+    if (out_hdr.struct_size != sizeof(warp_media_payload_header_t) ||
+        out_hdr.magic != WARP_MEDIA_PAYLOAD_MAGIC || out_hdr.token_count == 0U ||
+        out_hdr.token_count != req.prompt_token_count || out_hdr.item_count == 0U ||
+        out_hdr.item_count > kMaxMultimodalSpans ||
+        out_hdr.tokens_byte_offset != sizeof(warp_media_payload_header_t) ||
+        out_hdr.total_payload_bytes > lease.capacity_bytes) {
         return WARP_ERR_INVALID_ARG;
     }
 
     const auto* const lease_bytes = static_cast<const std::byte*>(lease.data);
-    const auto expected_tokens_ptr = std::bit_cast<uintptr_t>(lease_bytes + hdr.tokens_byte_offset);
-    if (std::bit_cast<uintptr_t>(req.prompt_tokens) != expected_tokens_ptr) {
+    if (const auto expected_tokens_ptr =
+            std::bit_cast<uintptr_t>(lease_bytes + out_hdr.tokens_byte_offset);
+        std::bit_cast<uintptr_t>(req.prompt_tokens) != expected_tokens_ptr) {
         return WARP_ERR_INVALID_ARG;
     }
 
     uint64_t tokens_bytes = 0ULL;
     uint64_t tokens_end = 0ULL;
     uint64_t expected_items_off = 0ULL;
-    uint64_t items_bytes = 0ULL;
-    uint64_t items_end = 0ULL;
-    if (!checked_mul_u64(static_cast<uint64_t>(hdr.token_count), sizeof(int32_t), tokens_bytes) ||
-        !checked_add_u64(static_cast<uint64_t>(hdr.tokens_byte_offset), tokens_bytes, tokens_end) ||
+    if (uint64_t items_bytes = 0ULL;
+        !checked_mul_u64(static_cast<uint64_t>(out_hdr.token_count), sizeof(int32_t),
+                         tokens_bytes) ||
+        !checked_add_u64(static_cast<uint64_t>(out_hdr.tokens_byte_offset), tokens_bytes,
+                         tokens_end) ||
         !checked_align_up_pow2(tokens_end, static_cast<uint64_t>(alignof(warp_media_item_desc_t)),
                                expected_items_off) ||
-        hdr.items_byte_offset != expected_items_off ||
-        !checked_mul_u64(static_cast<uint64_t>(hdr.item_count), sizeof(warp_media_item_desc_t),
+        out_hdr.items_byte_offset != expected_items_off ||
+        !checked_mul_u64(static_cast<uint64_t>(out_hdr.item_count), sizeof(warp_media_item_desc_t),
                          items_bytes) ||
-        !checked_add_u64(static_cast<uint64_t>(hdr.items_byte_offset), items_bytes, items_end) ||
-        items_end > hdr.total_payload_bytes) {
+        !checked_add_u64(static_cast<uint64_t>(out_hdr.items_byte_offset), items_bytes,
+                         out_items_end) ||
+        out_items_end > out_hdr.total_payload_bytes) {
         return WARP_ERR_INVALID_ARG;
     }
+    return WARP_OK;
+}
 
+[[nodiscard]] bool validate_multimodal_item_desc(const warp_media_item_desc_t& desc,
+                                                 const warp_media_payload_header_t& hdr,
+                                                 uint32_t max_chunk_tokens, uint64_t items_end,
+                                                 uint64_t& prev_tok_end,
+                                                 uint64_t& total_soft_tokens) noexcept {
+    uint64_t tok_end = 0ULL;
+    if (desc.kind != static_cast<uint32_t>(WARP_MEDIA_IMAGE_RGB8) || desc.token_count == 0U ||
+        desc.token_count > kMaxVisionSoftTokensPerImage || desc.token_offset > kMaxI32 ||
+        desc.token_count > kMaxI32 ||
+        (max_chunk_tokens > 0U && desc.token_count > max_chunk_tokens) ||
+        !checked_add_u64(desc.token_offset, desc.token_count, tok_end) ||
+        tok_end > hdr.token_count || desc.token_offset < prev_tok_end) {
+        return false;
+    }
+
+    if (uint64_t expected_soft_tokens = 0ULL;
+        desc.dim0 == 0U || desc.dim1 == 0U || desc.dim2 != 3U ||
+        (desc.dim0 % kVisionSideMultiple) != 0U || (desc.dim1 % kVisionSideMultiple) != 0U ||
+        !checked_mul_u64(desc.dim0 / kVisionSideMultiple, desc.dim1 / kVisionSideMultiple,
+                         expected_soft_tokens) ||
+        expected_soft_tokens != desc.token_count) {
+        return false;
+    }
+
+    uint64_t hw = 0ULL;
+    if (!checked_mul_u64(desc.dim0, desc.dim1, hw)) {
+        return false;
+    }
+    if (uint64_t expected_bytes = 0ULL;
+        !checked_mul_u64(hw, desc.dim2, expected_bytes) || desc.byte_length != expected_bytes) {
+        return false;
+    }
+    if (uint64_t byte_end = 0ULL;
+        (desc.byte_offset % 64ULL) != 0ULL || desc.byte_offset < items_end ||
+        !checked_add_u64(desc.byte_offset, desc.byte_length, byte_end) ||
+        byte_end > hdr.total_payload_bytes ||
+        !checked_add_u64(total_soft_tokens, desc.token_count, total_soft_tokens)) {
+        return false;
+    }
+
+    prev_tok_end = tok_end;
+    return true;
+}
+
+// Validates a staged multimodal payload header, item spans, and vision embedding VA capacity.
+[[nodiscard]] warp_status_t
+validate_multimodal_payload(const warp_request_t& req, const StagingLeaseView& lease,
+                            uint32_t max_chunk_tokens, uint32_t hidden_size,
+                            std::vector<scheduler::MediaSpanDesc>& out_spans) {
+    out_spans.clear();
+    warp_media_payload_header_t hdr{};
+    uint64_t items_end = 0ULL;
+    if (const warp_status_t st = validate_multimodal_header(req, lease, hdr, items_end);
+        st != WARP_OK) {
+        return st;
+    }
+
+    const auto* const lease_bytes = static_cast<const std::byte*>(lease.data);
     out_spans.reserve(hdr.item_count);
     uint64_t prev_tok_end = 0ULL;
     uint64_t total_soft_tokens = 0ULL;
@@ -1150,32 +1216,11 @@ validate_multimodal_payload(const warp_request_t& req, const StagingLeaseView& l
                                   (static_cast<uint64_t>(i) * sizeof(warp_media_item_desc_t));
         std::memcpy(&desc, lease_bytes + desc_off, sizeof(desc));
 
-        uint64_t tok_end = 0ULL;
-        uint64_t hw = 0ULL;
-        uint64_t expected_bytes = 0ULL;
-        uint64_t byte_end = 0ULL;
-        uint64_t expected_soft_tokens = 0ULL;
-        if (desc.kind != static_cast<uint32_t>(WARP_MEDIA_IMAGE_RGB8) || desc.token_count == 0U ||
-            desc.token_count > kMaxVisionSoftTokensPerImage || desc.token_offset > kMaxI32 ||
-            desc.token_count > kMaxI32 ||
-            (max_chunk_tokens > 0U && desc.token_count > max_chunk_tokens) ||
-            !checked_add_u64(desc.token_offset, desc.token_count, tok_end) ||
-            tok_end > hdr.token_count || desc.token_offset < prev_tok_end || desc.dim0 == 0U ||
-            desc.dim1 == 0U || desc.dim2 != 3U || (desc.dim0 % kVisionSideMultiple) != 0U ||
-            (desc.dim1 % kVisionSideMultiple) != 0U ||
-            !checked_mul_u64(desc.dim0 / kVisionSideMultiple, desc.dim1 / kVisionSideMultiple,
-                             expected_soft_tokens) ||
-            expected_soft_tokens != desc.token_count ||
-            !checked_mul_u64(desc.dim0, desc.dim1, hw) ||
-            !checked_mul_u64(hw, desc.dim2, expected_bytes) || desc.byte_length != expected_bytes ||
-            (desc.byte_offset % 64ULL) != 0ULL || desc.byte_offset < items_end ||
-            !checked_add_u64(desc.byte_offset, desc.byte_length, byte_end) ||
-            byte_end > hdr.total_payload_bytes ||
-            !checked_add_u64(total_soft_tokens, desc.token_count, total_soft_tokens)) {
+        if (!validate_multimodal_item_desc(desc, hdr, max_chunk_tokens, items_end, prev_tok_end,
+                                           total_soft_tokens)) {
             out_spans.clear();
             return WARP_ERR_INVALID_ARG;
         }
-        prev_tok_end = tok_end;
         out_spans.push_back(scheduler::MediaSpanDesc{
             .kind = desc.kind,
             .token_offset = static_cast<int32_t>(desc.token_offset),
@@ -1191,10 +1236,12 @@ validate_multimodal_payload(const warp_request_t& req, const StagingLeaseView& l
     }
 
     uint64_t embed_elems = 0ULL;
-    uint64_t embed_bytes = 0ULL;
-    if (hidden_size == 0U || !checked_mul_u64(total_soft_tokens, hidden_size, embed_elems) ||
-        !checked_mul_u64(embed_elems, sizeof(uint16_t), embed_bytes) ||
-        embed_bytes > models::gemma4_26b::kVisionEmbedArenaVaBytes) {
+    if (hidden_size == 0U || !checked_mul_u64(total_soft_tokens, hidden_size, embed_elems)) {
+        out_spans.clear();
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (uint64_t embed_bytes = 0ULL; !checked_mul_u64(embed_elems, sizeof(uint16_t), embed_bytes) ||
+                                     embed_bytes > models::gemma4_26b::kVisionEmbedArenaVaBytes) {
         out_spans.clear();
         return WARP_ERR_INVALID_ARG;
     }
@@ -1316,11 +1363,12 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
         entry.mem.moe_total_experts = total_exp;
     }
     entry.active_config.speculative = entry.chat_facade->active_speculative_mode();
+    const scheduler::VisionCapabilities vis_caps = entry.chat_facade->vision_capabilities();
     entry.mem.vram_vision_bytes = mem.vram_vision_bytes;
     entry.mem.pinned_vision_bytes = mem.pinned_vision_bytes;
-    entry.mem.has_vision = entry.chat_facade->has_vision_weights() || entry.spec.has_vision();
-    if (entry.chat_facade->has_vision_weights()) {
-        entry.active_config.vision_mode = entry.chat_facade->active_vision_mode();
+    entry.mem.has_vision = vis_caps.has_weights || entry.spec.has_vision();
+    if (vis_caps.has_weights) {
+        entry.active_config.vision_mode = vis_caps.active_mode;
     } else if (!entry.mem.has_vision) {
         entry.active_config.vision_mode = WARP_VISION_MODE_DISABLED;
     }
@@ -1499,10 +1547,11 @@ void sync_active_generate_facade_stats(detail::LoadedModelEntry& entry) noexcept
         entry.mem.moe_total_experts = total_exp;
     }
     entry.active_config.speculative = facade.active_speculative_mode();
+    const scheduler::VisionCapabilities vis_caps = facade.vision_capabilities();
     entry.mem.vram_vision_bytes = mem.vram_vision_bytes;
     entry.mem.pinned_vision_bytes = mem.pinned_vision_bytes;
-    if (facade.has_vision_weights()) {
-        entry.active_config.vision_mode = facade.active_vision_mode();
+    if (vis_caps.has_weights) {
+        entry.active_config.vision_mode = vis_caps.active_mode;
     }
 }
 
@@ -1552,8 +1601,9 @@ void sync_generate_entry_after_reconfig(detail::LoadedModelEntry& entry,
         entry.mem.vram_graphs_bytes = 0ULL;
         entry.mem.vram_vision_bytes = 0ULL;
         entry.mem.pinned_vision_bytes = mem.pinned_vision_bytes;
-        if (facade.has_vision_weights()) {
-            entry.active_config.vision_mode = facade.active_vision_mode();
+        if (const scheduler::VisionCapabilities vis_caps = facade.vision_capabilities();
+            vis_caps.has_weights) {
+            entry.active_config.vision_mode = vis_caps.active_mode;
         }
     }
 
@@ -1979,8 +2029,8 @@ struct ModelLifecycleOps {
         gov_rec->active_config.speculative = entry.active_config.speculative;
         gov_rec->active_config.vision_mode = entry.active_config.vision_mode;
         gov_rec->vram_weights_bytes = entry.mem.vram_weights_bytes;
-        gov_rec->vram_vision_bytes = active ? entry.mem.vram_vision_bytes : 0ULL;
-        gov_rec->pinned_vision_bytes = entry.mem.pinned_vision_bytes;
+        gov_rec->vision.vram_bytes = active ? entry.mem.vram_vision_bytes : 0ULL;
+        gov_rec->vision.pinned_bytes = entry.mem.pinned_vision_bytes;
         gov_rec->moe.vram_mapped_bytes = active ? entry.mem.vram_moe_bytes : 0ULL;
         gov_rec->moe.hot_experts = active ? entry.mem.moe_hot_experts : 0U;
         gov_rec->moe.total_experts = entry.mem.moe_total_experts;
@@ -2010,9 +2060,9 @@ struct ModelLifecycleOps {
         const uint64_t live_vision_pinned = mem.pinned_vision_bytes;
         uint32_t live_moe_hot = 0U;
         warp_speculative_mode_t live_spec = entry.active_config.speculative;
-        const warp_vision_mode_t live_vis_mode = facade.has_vision_weights()
-                                                     ? facade.active_vision_mode()
-                                                     : entry.active_config.vision_mode;
+        const scheduler::VisionCapabilities vis_caps = facade.vision_capabilities();
+        const warp_vision_mode_t live_vis_mode =
+            vis_caps.has_weights ? vis_caps.active_mode : entry.active_config.vision_mode;
         if (active) {
             graphs_bytes = mem.graphs_reserved_bytes;
             live_weights = facade_total_vram_weights_bytes(facade, mem);
@@ -2504,10 +2554,15 @@ struct ModelLifecycleOps {
 
         const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
         payload->result = make_load_result_from_plan(
-            plan, entry.residency, active ? entry.mem.vram_weights_bytes : 0ULL,
-            active ? entry.mem.vram_kv_budget_bytes : 0ULL, entry.mem.pinned_ram_bytes,
-            entry.active_config.vision_mode, active ? entry.mem.vram_vision_bytes : 0ULL,
-            entry.mem.pinned_vision_bytes);
+            plan, LoadResultOverrides{
+                      .residency = entry.residency,
+                      .vram_weights = active ? entry.mem.vram_weights_bytes : 0ULL,
+                      .vram_kv_budget = active ? entry.mem.vram_kv_budget_bytes : 0ULL,
+                      .pinned_ram = entry.mem.pinned_ram_bytes,
+                      .vision_mode = entry.active_config.vision_mode,
+                      .vram_vision = active ? entry.mem.vram_vision_bytes : 0ULL,
+                      .pinned_vision = entry.mem.pinned_vision_bytes,
+                  });
         complete_command(tr.cmd, WARP_OK);
     }
 
@@ -2558,7 +2613,12 @@ struct ModelLifecycleOps {
 
         if (plan.resolved.target_residency == WARP_RESIDENCY_UNLOADED) {
             payload->result =
-                make_load_result_from_plan(plan, WARP_RESIDENCY_UNLOADED, 0ULL, 0ULL, 0ULL);
+                make_load_result_from_plan(plan, LoadResultOverrides{
+                                                     .residency = WARP_RESIDENCY_UNLOADED,
+                                                     .vram_weights = 0ULL,
+                                                     .vram_kv_budget = 0ULL,
+                                                     .pinned_ram = 0ULL,
+                                                 });
             complete_command(cmd, WARP_OK);
             return;
         }
@@ -2817,10 +2877,15 @@ struct ModelLifecycleOps {
 
         const bool active = (stored.residency == WARP_RESIDENCY_VRAM_ACTIVE);
         payload.result = make_load_result_from_plan(
-            plan, stored.residency, active ? stored.mem.vram_weights_bytes : 0ULL,
-            active ? stored.mem.vram_kv_budget_bytes : 0ULL, stored.mem.pinned_ram_bytes,
-            stored.active_config.vision_mode, active ? stored.mem.vram_vision_bytes : 0ULL,
-            stored.mem.pinned_vision_bytes);
+            plan, LoadResultOverrides{
+                      .residency = stored.residency,
+                      .vram_weights = active ? stored.mem.vram_weights_bytes : 0ULL,
+                      .vram_kv_budget = active ? stored.mem.vram_kv_budget_bytes : 0ULL,
+                      .pinned_ram = stored.mem.pinned_ram_bytes,
+                      .vision_mode = stored.active_config.vision_mode,
+                      .vram_vision = active ? stored.mem.vram_vision_bytes : 0ULL,
+                      .pinned_vision = stored.mem.pinned_vision_bytes,
+                  });
         return WARP_OK;
     }
 
@@ -4398,6 +4463,46 @@ WarpEngine::SubmitItem WarpEngine::build_submit_item(const warp_request_t& req,
     return item;
 }
 
+namespace {
+
+[[nodiscard]] warp_status_t
+validate_submit_multimodal(const warp_request_t& req, const detail::ModelAdmissionRecord& rec,
+                           const std::optional<StagingLeaseView>& lease_view, uint32_t max_chunk,
+                           warp_task_kind_t task_kind,
+                           std::vector<scheduler::MediaSpanDesc>& spans_out) {
+    if (!rec.supports_vision.load()) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    if (!lease_view.has_value()) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    const uint32_t effective_chunk =
+        (task_kind == WARP_TASK_SCORE_FORCED && req.score_chunk_size > 0U) ? req.score_chunk_size
+                                                                           : max_chunk;
+    return validate_multimodal_payload(req, *lease_view, effective_chunk, rec.hidden_size.load(),
+                                       spans_out);
+}
+
+[[nodiscard]] warp_status_t
+validate_score_forced_submit(const warp_request_t& req, const detail::ModelAdmissionRecord& rec,
+                             uint32_t max_chunk, bool is_multimodal,
+                             scheduler::ForcedScoreRequest& score) noexcept {
+    const uint32_t eval_mb = rec.eval_lm_head_micro_batch.load();
+    const uint32_t max_logits = rec.max_logits_rows.load();
+    const uint32_t chunk_sz = (req.score_chunk_size > 0U) ? req.score_chunk_size : max_chunk;
+    const uint32_t micro_b =
+        (req.score_lm_head_micro_batch > 0U) ? req.score_lm_head_micro_batch : eval_mb;
+    if (chunk_sz > max_chunk || micro_b == 0U || micro_b > max_logits ||
+        (is_multimodal && chunk_sz == 1U)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    score.chunk_size = static_cast<int>(chunk_sz);
+    score.lm_head_micro_batch = static_cast<int>(micro_b);
+    return WARP_OK;
+}
+
+} // namespace
+
 warp_status_t WarpEngine::validate_submit_against_admission(
     const warp_request_t& req, const ModelAdmissionRecord& rec,
     const std::optional<StagingLeaseView>& lease_view, SubmitItem& item) {
@@ -4417,7 +4522,6 @@ warp_status_t WarpEngine::validate_submit_against_admission(
     if (rec.kind != ModelKind::Generate) {
         return WARP_ERR_UNSUPPORTED;
     }
-
     if (!validate_prompt_tokens(std::span<const int32_t>(req.prompt_tokens, req.prompt_token_count),
                                 max_ctx, vocab_size)) {
         return WARP_ERR_INVALID_ARG;
@@ -4425,20 +4529,10 @@ warp_status_t WarpEngine::validate_submit_against_admission(
 
     const uint32_t max_chunk = rec.max_chunk_tokens.load();
     if (item.is_multimodal) {
-        if (!rec.supports_vision.load()) {
-            return WARP_ERR_UNSUPPORTED;
-        }
-        if (!lease_view.has_value()) {
-            return WARP_ERR_INVALID_ARG;
-        }
-        const uint32_t effective_chunk =
-            (item.task_kind == WARP_TASK_SCORE_FORCED && req.score_chunk_size > 0U)
-                ? req.score_chunk_size
-                : max_chunk;
         auto& spans_out =
             (item.task_kind == WARP_TASK_GENERATE) ? item.gen.media_spans : item.score.media_spans;
-        if (const warp_status_t vst = validate_multimodal_payload(
-                req, *lease_view, effective_chunk, rec.hidden_size.load(), spans_out);
+        if (const warp_status_t vst = validate_submit_multimodal(req, rec, lease_view, max_chunk,
+                                                                 item.task_kind, spans_out);
             vst != WARP_OK) {
             return vst;
         }
@@ -4454,18 +4548,7 @@ warp_status_t WarpEngine::validate_submit_against_admission(
         return WARP_OK;
     }
 
-    const uint32_t eval_mb = rec.eval_lm_head_micro_batch.load();
-    const uint32_t max_logits = rec.max_logits_rows.load();
-    const uint32_t chunk_sz = (req.score_chunk_size > 0U) ? req.score_chunk_size : max_chunk;
-    const uint32_t micro_b =
-        (req.score_lm_head_micro_batch > 0U) ? req.score_lm_head_micro_batch : eval_mb;
-    if (chunk_sz > max_chunk || micro_b == 0U || micro_b > max_logits ||
-        (item.is_multimodal && chunk_sz == 1U)) {
-        return WARP_ERR_INVALID_ARG;
-    }
-    item.score.chunk_size = static_cast<int>(chunk_sz);
-    item.score.lm_head_micro_batch = static_cast<int>(micro_b);
-    return WARP_OK;
+    return validate_score_forced_submit(req, rec, max_chunk, item.is_multimodal, item.score);
 }
 
 warp_status_t

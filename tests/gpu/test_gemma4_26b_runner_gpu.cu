@@ -335,7 +335,7 @@ TEST(Gemma4_26bRunnerGpuTest, StageTracesGoldenParityAndScratchBudget) {
     ASSERT_NE(pair.backend, nullptr);
 
     // 1) Verify VA_Scratch stage aliasing budget & persistent metadata separation.
-    const Gemma4_26bScratchBudget sb = pair.backend->scratch_budget();
+    const Gemma4_26bScratchBudget sb = scratch_budget(*pair.backend);
     std::cout << "[VA_Scratch] cap=" << (sb.transient_capacity_bytes / kMiB) << "MiB"
               << " slab0=" << (static_cast<double>(sb.slab0_bytes) / static_cast<double>(kMiB))
               << "MiB stg1_attn="
@@ -527,7 +527,7 @@ TEST(Gemma4_26bRunnerGpuTest, StageTracesGoldenParityAndScratchBudget) {
     EXPECT_TRUE(dist_rep.passed) << dist_rep.error;
 
     // W4A16 C=16 (Hybrid70 Ovl_E2) on prompt64: strict >95% top-1 and <0.05 nats tail-8 KLD.
-    pair.backend->set_moe_trace_hooks(nullptr);
+    set_moe_trace_hooks(*pair.backend, nullptr);
     ForcedScoreRequest freq16 = freq;
     freq16.chunk_size = 16;
     ForcedScoreResult res16{};
@@ -900,7 +900,7 @@ TEST(Gemma4_26bRunnerGpuTest, CrossRegimeParityDeterminismAndSentinelFinalNorm) 
             hook_final_norm =
                 download_device(d_fn, static_cast<size_t>(rows) * static_cast<size_t>(kHiddenSize));
         };
-        pair.backend->set_moe_trace_hooks(&fn_hook);
+        set_moe_trace_hooks(*pair.backend, &fn_hook);
 
         const auto* d_i32 = static_cast<const int32_t*>(d_meta.ptr);
         const DecodeRunArgs dargs{
@@ -925,7 +925,7 @@ TEST(Gemma4_26bRunnerGpuTest, CrossRegimeParityDeterminismAndSentinelFinalNorm) 
                   WARP_OK);
         ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
         ASSERT_EQ(pair.backend->on_slots_committed(1, stream), WARP_OK);
-        pair.backend->set_moe_trace_hooks(nullptr);
+        set_moe_trace_hooks(*pair.backend, nullptr);
 
         const std::vector<uint16_t> got_fn_opt = download_device(
             static_cast<const uint16_t*>(d_final_norm_opt.ptr), static_cast<size_t>(kHiddenSize));

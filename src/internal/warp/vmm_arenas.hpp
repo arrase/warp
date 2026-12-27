@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -26,38 +27,27 @@ struct VirtualArenaConfig {
 
 namespace detail {
 
-// Non-copyable, movable std::atomic<T> value wrapper so enclosing state structs remain
-// Rule-of-Zero while exposing lock-free acquire/release reads across concurrent pipelines.
-template <typename T> class MovableAtomic {
-  public:
-    constexpr MovableAtomic() noexcept = default;
-    constexpr explicit MovableAtomic(T initial) noexcept : value_(initial) {}
-    ~MovableAtomic() noexcept = default;
+// Heap-allocated atomic poison flags so VmmSlotTable stays Rule-of-Zero and movable while
+// exposing lock-free sequential-consistency reads across concurrent pipelines.
+struct PoisonState {
+    std::atomic<bool> poisoned{false};
+    std::atomic<warp_status_t> poison_status{WARP_OK};
+};
 
-    MovableAtomic(const MovableAtomic&) = delete;
-    MovableAtomic& operator=(const MovableAtomic&) = delete;
+// Heap-allocated synchronization and encoder-borrow bookkeeping so ScratchArena stays Rule-of-Zero.
+struct ScratchArenaEncoderState {
+    using ReclaimFn = std::function<warp_status_t(size_t needed_pages)>;
+    using ReleaseFn = std::function<void(size_t released_pages)>;
 
-    MovableAtomic(MovableAtomic&& other) noexcept
-        : value_(other.value_.exchange(T{}, std::memory_order_acq_rel)) {}
-
-    MovableAtomic& operator=(MovableAtomic&& other) noexcept {
-        if (this != &other) {
-            value_.store(other.value_.exchange(T{}, std::memory_order_acq_rel),
-                         std::memory_order_release);
-        }
-        return *this;
-    }
-
-    [[nodiscard]] T load(std::memory_order order = std::memory_order_acquire) const noexcept {
-        return value_.load(order);
-    }
-
-    void store(T v, std::memory_order order = std::memory_order_release) noexcept {
-        value_.store(v, order);
-    }
-
-  private:
-    std::atomic<T> value_{};
+    // Lock order: borrow_mu (outer, serializes borrow/reclaim/release transactions across
+    // callbacks) -> mu (inner, guards EncoderRegion state and arena transitions).
+    mutable std::mutex borrow_mu;
+    mutable std::mutex mu;
+    std::atomic<warp_status_t> slab_fault_status{WARP_OK};
+    size_t mapped_pages = 0U;
+    std::vector<uint8_t> page_in_use;
+    ReclaimFn reclaim_cb;
+    ReleaseFn release_cb;
 };
 
 struct VmmPageSet {
@@ -93,10 +83,10 @@ class VmmSlotTable {
     [[nodiscard]] size_t usable_pages() const noexcept { return usable_pages_; }
     [[nodiscard]] size_t mapped_pages() const noexcept { return mapped_pages_; }
     [[nodiscard]] bool is_poisoned() const noexcept {
-        return poisoned_.load(std::memory_order_acquire);
+        return poison_ != nullptr && poison_->poisoned.load();
     }
     [[nodiscard]] warp_status_t poison_status() const noexcept {
-        return poison_status_.load(std::memory_order_acquire);
+        return (poison_ != nullptr) ? poison_->poison_status.load() : WARP_OK;
     }
 
     [[nodiscard]] bool is_guard_page(size_t page_idx) const noexcept;
@@ -132,8 +122,7 @@ class VmmSlotTable {
     VmmDevicePtr base_va_ = 0ULL;
     size_t usable_pages_ = 0U;
     size_t mapped_pages_ = 0U;
-    MovableAtomic<bool> poisoned_{false};
-    MovableAtomic<warp_status_t> poison_status_{WARP_OK};
+    std::unique_ptr<PoisonState> poison_;
     std::vector<Slot> slots_;
 };
 
@@ -332,16 +321,8 @@ struct ScratchMark {
 // [EncoderRegion VA (default 2 GiB, 0 B physical at rest)] | [2 MiB Trailing Guard RO]
 class ScratchArena {
   public:
-    using EncoderBorrowReclaimFn = std::function<warp_status_t(size_t needed_pages)>;
-    using EncoderBorrowReleaseFn = std::function<void(size_t released_pages)>;
-
-    ScratchArena() noexcept = default;
-    ~ScratchArena() noexcept = default;
-
-    ScratchArena(const ScratchArena&) = delete;
-    ScratchArena& operator=(const ScratchArena&) = delete;
-    ScratchArena(ScratchArena&& other) noexcept;
-    ScratchArena& operator=(ScratchArena&& other) noexcept;
+    using EncoderBorrowReclaimFn = detail::ScratchArenaEncoderState::ReclaimFn;
+    using EncoderBorrowReleaseFn = detail::ScratchArenaEncoderState::ReleaseFn;
 
     [[nodiscard]] static VmmOutcome<ScratchArena> create(PhysicalPageReservoir& reservoir,
                                                          StreamQuiescer& quiescer,
@@ -411,35 +392,24 @@ class ScratchArena {
         uint64_t size = 0ULL;
     };
 
-    // Pure bookkeeping data so State follows the Rule of Zero while ScratchArena guards
-    // EncoderRegion page-range reservations and VirtualArena transitions with encoder_mu_.
+    // Pure slab bookkeeping data so ScratchArena follows the Rule of Zero while encoder_ guards
+    // EncoderRegion page-range reservations and VirtualArena transitions.
     struct State {
         size_t slab_pages = 0U;
         size_t encoder_start_page = 0U;
         size_t encoder_pages = 0U;
-        size_t encoder_mapped_pages = 0U;
         uint64_t persistent_bytes = 0ULL;
         uint64_t persistent_used_bytes = 0ULL;
         uint64_t cursor = 0ULL;
         uint64_t peak_used_bytes = 0ULL;
         uint64_t next_mark_token = 1ULL;
-        detail::MovableAtomic<warp_status_t> slab_fault_status{WARP_OK};
         std::vector<ScratchMark> active_marks;
         std::vector<PersistentBlock> persistent_free;
         std::vector<PersistentBlock> persistent_allocs;
-        std::vector<uint8_t> encoder_page_in_use;
-        EncoderBorrowReclaimFn encoder_borrow_reclaim_cb;
-        EncoderBorrowReleaseFn encoder_borrow_release_cb;
     };
 
-    [[nodiscard]] warp_status_t
-    map_reserved_encoder_range_locked(std::unique_lock<std::mutex>& lock, size_t rel_start_page,
-                                      size_t page_count);
-
-    // Lock order: encoder_borrow_mu_ (outer, serializes borrow/reclaim/release transactions
-    // across callbacks) -> encoder_mu_ (inner, guards EncoderRegion state and arena transitions).
-    mutable std::mutex encoder_borrow_mu_;
-    mutable std::mutex encoder_mu_;
+    // Declared before arena_ so destruction runs arena_ -> state_ -> encoder_.
+    std::unique_ptr<detail::ScratchArenaEncoderState> encoder_;
     State state_;
     VirtualArena arena_;
 };

@@ -1,7 +1,7 @@
 use std::io::Cursor;
 use std::path::PathBuf;
 
-use image::{DynamicImage, ImageFormat, RgbImage};
+use image::{DynamicImage, ImageBuffer, ImageFormat, Luma, LumaA, Rgb, RgbImage, Rgba, RgbaImage};
 use warp_golden::{GoldenPackage, Tolerances, compare_tensors};
 use warp_media_image::{
     AlphaPolicy, Gemma4Profile, ImageDspError, ImageProfile, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
@@ -620,4 +620,178 @@ async fn media_pool_executes_on_dedicated_threads_and_handles_close() {
     pool.close();
     let closed_err = pool.run(|_| Ok(())).await.unwrap_err();
     assert!(matches!(closed_err, ImageDspError::PoolClosed));
+
+    // Default pool & worker panic recovery.
+    let default_pool = MediaPool::with_defaults().unwrap();
+    assert!(default_pool.num_threads() >= 1);
+    let panic_err = default_pool
+        .run::<(), _>(|_| panic!("intentional worker panic"))
+        .await
+        .unwrap_err();
+    assert!(matches!(panic_err, ImageDspError::Internal(_)));
+}
+
+fn encode_image(img: &DynamicImage, format: ImageFormat) -> Vec<u8> {
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), format).unwrap();
+    out
+}
+
+fn build_jpeg_with_exif_orientation(img: &RgbImage, orient: u16, big_endian: bool) -> Vec<u8> {
+    let jpeg = encode_image(&DynamicImage::ImageRgb8(img.clone()), ImageFormat::Jpeg);
+    assert_eq!(&jpeg[..2], b"\xFF\xD8");
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend_from_slice(if big_endian { b"MM" } else { b"II" });
+    let u16_bytes = |v: u16| {
+        if big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        }
+    };
+    let u32_bytes = |v: u32| {
+        if big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        }
+    };
+    app1.extend_from_slice(&u16_bytes(0x002A));
+    app1.extend_from_slice(&u32_bytes(8));
+    app1.extend_from_slice(&u16_bytes(1));
+    app1.extend_from_slice(&u16_bytes(0x0112));
+    app1.extend_from_slice(&u16_bytes(3));
+    app1.extend_from_slice(&u32_bytes(1));
+    app1.extend_from_slice(&u16_bytes(orient));
+    app1.extend_from_slice(&u16_bytes(0));
+    app1.extend_from_slice(&u32_bytes(0));
+
+    let seg_len = (2 + app1.len()) as u16;
+    let mut out = Vec::with_capacity(jpeg.len() + 4 + app1.len());
+    out.extend_from_slice(&jpeg[..2]);
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&seg_len.to_be_bytes());
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+#[test]
+fn synthetic_all_codecs_alpha_policies_and_exif_orientations() {
+    let composite = Gemma4Profile::profile();
+    let discard = ImageProfile {
+        alpha_policy: AlphaPolicy::DiscardRgb8,
+        ..composite
+    };
+
+    // Asymmetric 24x12 pattern so every orientation produces a distinct pixel layout.
+    let rgb8 = RgbImage::from_fn(24, 12, |x, y| {
+        Rgb([
+            (x * 10) as u8,
+            (y * 20) as u8,
+            if x < 6 && y < 4 { 250 } else { 30 },
+        ])
+    });
+    let rgba8 = RgbaImage::from_fn(16, 16, |x, y| {
+        Rgba([
+            (x * 15) as u8,
+            (y * 15) as u8,
+            40,
+            if x < 8 { 0 } else { 128 },
+        ])
+    });
+    let luma8 = ImageBuffer::from_fn(12, 12, |x, y| Luma([((x + y) * 10) as u8]));
+    let lumaa8 = ImageBuffer::from_fn(12, 12, |x, y| LumaA([(x * 20) as u8, (y * 20) as u8]));
+    let rgb16 = ImageBuffer::from_fn(8, 8, |x, y| {
+        Rgb([(x as u16) * 4096, (y as u16) * 4096, 0x8000])
+    });
+    let rgba16 = ImageBuffer::from_fn(8, 8, |x, _| {
+        Rgba([0x2000, 0x4000, 0x6000, if x < 4 { 0x0000 } else { 0x8000 }])
+    });
+    let luma16 = ImageBuffer::from_fn(8, 8, |x, _| Luma([(x as u16) * 8192]));
+    let lumaa16 = ImageBuffer::from_fn(8, 8, |x, _| LumaA([0x2000, (x as u16) * 8192]));
+
+    // All 5 allowed codecs decode cleanly without .warp_golden/.
+    let rgb_dyn = DynamicImage::ImageRgb8(rgb8.clone());
+    for fmt in [
+        ImageFormat::Png,
+        ImageFormat::Jpeg,
+        ImageFormat::Bmp,
+        ImageFormat::Gif,
+        ImageFormat::WebP,
+    ] {
+        let encoded = encode_image(&rgb_dyn, fmt);
+        let out = preprocess_image_to_vec(&encoded, &composite)
+            .unwrap_or_else(|err| panic!("codec {fmt:?} failed: {err}"));
+        assert!(out.meta.width > out.meta.height);
+        assert_eq!(out.rgb8.len(), out.meta.rgb8_bytes_len);
+    }
+
+    // PNG color types (8-bit and 16-bit, with and without alpha) under both alpha policies.
+    for (img, has_alpha) in [
+        (DynamicImage::ImageRgba8(rgba8), true),
+        (DynamicImage::ImageLuma8(luma8), false),
+        (DynamicImage::ImageLumaA8(lumaa8), true),
+        (DynamicImage::ImageRgb16(rgb16), false),
+        (DynamicImage::ImageRgba16(rgba16), true),
+        (DynamicImage::ImageLuma16(luma16), false),
+        (DynamicImage::ImageLumaA16(lumaa16), true),
+    ] {
+        let png = encode_image(&img, ImageFormat::Png);
+        let out_comp = preprocess_image_to_vec(&png, &composite).unwrap();
+        let out_disc = preprocess_image_to_vec(&png, &discard).unwrap();
+        assert_eq!((out_comp.meta.width, out_comp.meta.height), (768, 768));
+        if has_alpha {
+            assert_ne!(out_comp.rgb8, out_disc.rgb8);
+        } else {
+            assert_eq!(out_comp.rgb8, out_disc.rgb8);
+        }
+    }
+
+    // All 8 EXIF orientations (both LE and BE) transpose 5..=8 and produce unique hashes.
+    let mut seen_hashes = Vec::new();
+    for orient in 1u16..=8 {
+        let big_endian = orient % 2 == 0;
+        let jpeg = build_jpeg_with_exif_orientation(&rgb8, orient, big_endian);
+        let out = preprocess_image_to_vec(&jpeg, &composite).unwrap();
+        if orient >= 5 {
+            assert!(
+                out.meta.height > out.meta.width,
+                "orient {orient} must swap W<->H"
+            );
+        } else {
+            assert!(
+                out.meta.width > out.meta.height,
+                "orient {orient} must keep W>H"
+            );
+        }
+        assert!(
+            !seen_hashes.contains(&out.meta.content_hash),
+            "orient {orient} collided with an earlier orientation hash"
+        );
+        seen_hashes.push(out.meta.content_hash);
+    }
+}
+
+#[test]
+fn bicubic_validation_downscale_and_multitile_vertical_pass() {
+    let mut dst = vec![0u8; 4 * 4 * 3];
+    assert!(matches!(
+        resize_rgb8_bicubic_into(&[], 0, 4, 4, 4, &mut dst),
+        Err(ImageDspError::InvalidProfile(_))
+    ));
+    assert!(matches!(
+        resize_rgb8_bicubic_into(&[0u8; 3], 4, 4, 4, 4, &mut dst),
+        Err(ImageDspError::Decode(_))
+    ));
+    assert!(matches!(
+        resize_rgb8_bicubic_into(&[0u8; 4 * 4 * 3], 4, 4, 4, 4, &mut [0u8; 3]),
+        Err(ImageDspError::OutputBufferMismatch { .. })
+    ));
+
+    // Downscale 96x32 -> 72x16 exercises filterscale > 1.0 and multi-tile vertical pass (72*3 > 192).
+    let src = vec![142u8; 96 * 32 * 3];
+    let mut out = vec![0xA5_u8; 72 * 16 * 3];
+    resize_rgb8_bicubic_into(&src, 96, 32, 72, 16, &mut out).unwrap();
+    assert!(out.iter().all(|&b| b == 142));
 }

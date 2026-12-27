@@ -732,13 +732,17 @@ std::string produce_dense_slots(const SafetensorsCheckpoint& ckpt, const Convert
     return {};
 }
 
+struct TensorSectionDesc {
+    std::string_view name;
+    std::span<const PlannedTensor> plan;
+    uint64_t expected_bytes = 0ULL;
+    bool validate_finite_bf16 = false;
+};
+
 Result<bool> stream_tensor_section(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
-                                   std::string_view section_name,
-                                   std::span<const PlannedTensor> section_plan,
-                                   uint64_t expected_bytes, const ConvertOptions& options,
-                                   const ConvertQuantBackend* quant_backend,
-                                   bool validate_finite_bf16 = false) {
-    if (auto b = writer.begin_section(section_name, kWarpAlign2M); !b.ok()) {
+                                   const TensorSectionDesc& section, const ConvertOptions& options,
+                                   const ConvertQuantBackend* quant_backend) {
+    if (auto b = writer.begin_section(section.name, kWarpAlign2M); !b.ok()) {
         return b;
     }
 
@@ -746,12 +750,12 @@ Result<bool> stream_tensor_section(WarpWriter& writer, const SafetensorsCheckpoi
     state.writer = &writer;
     state.ckpt = &ckpt;
     state.num_threads = options.num_threads;
-    state.validate_finite_bf16 = validate_finite_bf16;
+    state.validate_finite_bf16 = section.validate_finite_bf16;
     std::string producer_err;
 
     {
         std::jthread writer_thread(run_dense_writer, std::ref(state));
-        producer_err = produce_dense_slots(ckpt, options, quant_backend, section_plan, state);
+        producer_err = produce_dense_slots(ckpt, options, quant_backend, section.plan, state);
     }
 
     if (const char* fatal = state.fatal_err.load(); fatal != nullptr) {
@@ -763,16 +767,16 @@ Result<bool> stream_tensor_section(WarpWriter& writer, const SafetensorsCheckpoi
     if (!producer_err.empty()) {
         return Result<bool>::failure(std::move(producer_err));
     }
-    if (state.dense_written < expected_bytes &&
-        (expected_bytes - state.dense_written) < kWarpPlaneAlign) {
-        if (auto z = writer.write_zeros(expected_bytes - state.dense_written); !z.ok()) {
+    if (state.dense_written < section.expected_bytes &&
+        (section.expected_bytes - state.dense_written) < kWarpPlaneAlign) {
+        if (auto z = writer.write_zeros(section.expected_bytes - state.dense_written); !z.ok()) {
             return z;
         }
-        state.dense_written = expected_bytes;
+        state.dense_written = section.expected_bytes;
     }
-    if (state.dense_written != expected_bytes) {
+    if (state.dense_written != section.expected_bytes) {
         return Result<bool>::failure(
-            std::format("internal error: section '{}' written byte count mismatch", section_name));
+            std::format("internal error: section '{}' written byte count mismatch", section.name));
     }
     if (auto end_res = writer.end_section(); !end_res.ok()) {
         return Result<bool>::failure(std::move(end_res.error));
@@ -1315,7 +1319,12 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
     if (auto emb = stream_embeddings_section(writer, ckpt, layout.embed_plan); !emb.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(emb.error));
     }
-    if (auto d = stream_tensor_section(writer, ckpt, "dense", layout.dense_plan, layout.dense_size,
+    if (auto d = stream_tensor_section(writer, ckpt,
+                                       TensorSectionDesc{
+                                           .name = "dense",
+                                           .plan = layout.dense_plan,
+                                           .expected_bytes = layout.dense_size,
+                                       },
                                        options, quant_backend);
         !d.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(d.error));
@@ -1331,17 +1340,26 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
             return Result<WarpWriteSummary>::failure(
                 "internal error: missing drafter checkpoint for drafter/mtp section");
         }
-        if (auto dr = stream_tensor_section(writer, *drafter_ckpt, kSectionDrafterMtp,
-                                            layout.drafter_plan->tensors,
-                                            layout.drafter_plan->section_size, options, nullptr);
+        if (auto dr = stream_tensor_section(writer, *drafter_ckpt,
+                                            TensorSectionDesc{
+                                                .name = kSectionDrafterMtp,
+                                                .plan = layout.drafter_plan->tensors,
+                                                .expected_bytes = layout.drafter_plan->section_size,
+                                            },
+                                            options, nullptr);
             !dr.ok()) {
             return Result<WarpWriteSummary>::failure(std::move(dr.error));
         }
     }
     if (layout.vision_plan.has_value()) {
-        if (auto vis =
-                stream_tensor_section(writer, ckpt, kSectionVision, layout.vision_plan->tensors,
-                                      layout.vision_plan->section_size, options, nullptr, true);
+        if (auto vis = stream_tensor_section(writer, ckpt,
+                                             TensorSectionDesc{
+                                                 .name = kSectionVision,
+                                                 .plan = layout.vision_plan->tensors,
+                                                 .expected_bytes = layout.vision_plan->section_size,
+                                                 .validate_finite_bf16 = true,
+                                             },
+                                             options, nullptr);
             !vis.ok()) {
             return Result<WarpWriteSummary>::failure(std::move(vis.error));
         }

@@ -3825,10 +3825,13 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
     }
     const scheduler::EngineModelInfo& model_info() const override { return info_; }
     const sampling::ReasoningDialect& dialect() const override { return dialect_; }
-    bool supports_vision() const noexcept override { return vision_enabled_; }
-    bool has_vision_weights() const noexcept override { return vision_enabled_; }
-    warp_vision_mode_t active_vision_mode() const noexcept override {
-        return vision_enabled_ ? WARP_VISION_MODE_ENCODER_REGION : WARP_VISION_MODE_DISABLED;
+    scheduler::VisionCapabilities vision_capabilities() const noexcept override {
+        return scheduler::VisionCapabilities{
+            .supported = vision_enabled_,
+            .has_weights = vision_enabled_,
+            .active_mode =
+                vision_enabled_ ? WARP_VISION_MODE_ENCODER_REGION : WARP_VISION_MODE_DISABLED,
+        };
     }
     bool has_active_prefill() const noexcept override {
         return std::ranges::any_of(slots_, [](const Slot& s) noexcept {

@@ -685,8 +685,8 @@ struct PrefixCacheOps {
             const int live_start_pos =
                 std::max(0, cand_tokens - (cache.config_.swa_window_size - 1));
             const int first_live_super = live_start_pos / cache.geometry_.align_tokens;
-            const int required_super = static_cast<int>(k) - first_live_super;
-            if (swa_run[k - 1U] >= required_super) {
+            if (const int required_super = static_cast<int>(k) - first_live_super;
+                swa_run[k - 1U] >= required_super) {
                 return k;
             }
             --k;
@@ -913,8 +913,8 @@ PrefixHash hash_prefix_super_block(PrefixHash parent, std::span<const int32_t> t
             continue;
         }
         const auto span_beg = static_cast<int64_t>(span.token_offset);
-        const int64_t span_end = span_beg + static_cast<int64_t>(span.token_count);
-        if (span_end <= block_beg || span_beg >= block_end) {
+        if (const int64_t span_end = span_beg + static_cast<int64_t>(span.token_count);
+            span_end <= block_beg || span_beg >= block_end) {
             continue;
         }
         any_overlap = true;
@@ -1277,7 +1277,7 @@ warp_status_t PrefixCache::publish_prefix_blocks(SequenceKvState& seq,
     if (raw_super <= 0) {
         return WARP_OK;
     }
-    const int num_super = static_cast<int>(clamp_super_for_media_spans(
+    const auto num_super = static_cast<int>(clamp_super_for_media_spans(
         static_cast<size_t>(raw_super), geometry_.align_tokens, media_spans));
     if (num_super <= 0) {
         return WARP_OK;
