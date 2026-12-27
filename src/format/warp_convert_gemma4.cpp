@@ -588,12 +588,119 @@ Result<bool> append_drafter_linear(const SafetensorsCheckpoint& ckpt,
     return Result<bool>::success(true);
 }
 
+struct DrafterLayerCtx {
+    const DrafterMtpConfig* cfg = nullptr;
+    std::string dst_pfx;
+    std::string src_pfx;
+    uint64_t hd = 0ULL;
+    uint64_t q_dim = 0ULL;
+    uint64_t gate_up_rows = 0ULL;
+    int32_t layer_idx = 0;
+};
+
+// Plan attention norms and Q/O INT4 projections for one FROZEN_KV_MTP drafter layer.
+Result<bool> plan_drafter_mtp_attn(const SafetensorsCheckpoint& ckpt, const DrafterLayerCtx& ctx,
+                                   DrafterPlan& drafter, size_t& out_quantized) {
+    const DrafterMtpConfig& cfg = *ctx.cfg;
+    if (auto r = append_drafter_passthrough_1d(ckpt, ctx.dst_pfx + "input_layernorm.weight",
+                                               ctx.src_pfx + "input_layernorm.weight",
+                                               cfg.hidden_size, drafter, ctx.layer_idx);
+        !r.ok()) {
+        return r;
+    }
+    if (auto r = append_drafter_linear(
+            ckpt,
+            {
+                .name = ctx.dst_pfx + "self_attn.q_proj.weight",
+                .expected_rows = ctx.q_dim,
+                .expected_cols = cfg.hidden_size,
+                .layer_idx = ctx.layer_idx,
+            },
+            {{.label = "q_proj", .src_name = ctx.src_pfx + "self_attn.q_proj.weight"}}, drafter,
+            out_quantized);
+        !r.ok()) {
+        return r;
+    }
+    if (auto r = append_drafter_passthrough_1d(ckpt, ctx.dst_pfx + "self_attn.q_norm.weight",
+                                               ctx.src_pfx + "self_attn.q_norm.weight", ctx.hd,
+                                               drafter, ctx.layer_idx);
+        !r.ok()) {
+        return r;
+    }
+    if (auto r = append_drafter_linear(
+            ckpt,
+            {
+                .name = ctx.dst_pfx + "self_attn.o_proj.weight",
+                .expected_rows = cfg.hidden_size,
+                .expected_cols = ctx.q_dim,
+                .layer_idx = ctx.layer_idx,
+            },
+            {{.label = "o_proj", .src_name = ctx.src_pfx + "self_attn.o_proj.weight"}}, drafter,
+            out_quantized);
+        !r.ok()) {
+        return r;
+    }
+    return append_drafter_passthrough_1d(ckpt, ctx.dst_pfx + "post_attention_layernorm.weight",
+                                         ctx.src_pfx + "post_attention_layernorm.weight",
+                                         cfg.hidden_size, drafter, ctx.layer_idx);
+}
+
+// Plan feedforward norms, fused gate_up/down INT4 projections, and layer_scalar for one MTP layer.
+Result<bool> plan_drafter_mtp_mlp(const SafetensorsCheckpoint& ckpt, const DrafterLayerCtx& ctx,
+                                  DrafterPlan& drafter, size_t& out_quantized) {
+    const DrafterMtpConfig& cfg = *ctx.cfg;
+    if (auto r =
+            append_drafter_passthrough_1d(ckpt, ctx.dst_pfx + "pre_feedforward_layernorm.weight",
+                                          ctx.src_pfx + "pre_feedforward_layernorm.weight",
+                                          cfg.hidden_size, drafter, ctx.layer_idx);
+        !r.ok()) {
+        return r;
+    }
+    if (auto r = append_drafter_linear(
+            ckpt,
+            {
+                .name = ctx.dst_pfx + "mlp.gate_up_proj.weight",
+                .expected_rows = ctx.gate_up_rows,
+                .expected_cols = cfg.hidden_size,
+                .layer_idx = ctx.layer_idx,
+            },
+            {
+                {.label = "gate_proj", .src_name = ctx.src_pfx + "mlp.gate_proj.weight"},
+                {.label = "up_proj", .src_name = ctx.src_pfx + "mlp.up_proj.weight"},
+            },
+            drafter, out_quantized);
+        !r.ok()) {
+        return r;
+    }
+    if (auto r = append_drafter_linear(
+            ckpt,
+            {
+                .name = ctx.dst_pfx + "mlp.down_proj.weight",
+                .expected_rows = cfg.hidden_size,
+                .expected_cols = cfg.intermediate_size,
+                .layer_idx = ctx.layer_idx,
+            },
+            {{.label = "down_proj", .src_name = ctx.src_pfx + "mlp.down_proj.weight"}}, drafter,
+            out_quantized);
+        !r.ok()) {
+        return r;
+    }
+    if (auto r =
+            append_drafter_passthrough_1d(ckpt, ctx.dst_pfx + "post_feedforward_layernorm.weight",
+                                          ctx.src_pfx + "post_feedforward_layernorm.weight",
+                                          cfg.hidden_size, drafter, ctx.layer_idx);
+        !r.ok()) {
+        return r;
+    }
+    return append_drafter_passthrough_1d(ckpt, ctx.dst_pfx + "layer_scalar",
+                                         ctx.src_pfx + "layer_scalar", 1ULL, drafter,
+                                         ctx.layer_idx);
+}
+
+// Plan all attention and MLP tensors for one FROZEN_KV_MTP drafter transformer layer.
 Result<bool> plan_drafter_mtp_layer(const SafetensorsCheckpoint& ckpt, const DrafterMtpConfig& cfg,
                                     uint64_t layer_idx, DrafterPlan& drafter,
                                     size_t& out_quantized) {
-    const auto layer_i32 = static_cast<int32_t>(layer_idx);
-    const std::string dst_pfx = std::format("drafter.mtp.layers.{}.", layer_idx);
-    const std::string src_pfx = std::format("model.layers.{}.", layer_idx);
     const bool is_full = (cfg.layer_types[layer_idx] == "full_attention");
     const uint64_t hd = is_full ? cfg.global_head_dim : cfg.head_dim;
     uint64_t q_dim = 0ULL;
@@ -603,93 +710,19 @@ Result<bool> plan_drafter_mtp_layer(const SafetensorsCheckpoint& ckpt, const Dra
         return Result<bool>::failure("drafter layer dimension overflow");
     }
 
-    if (auto r = append_drafter_passthrough_1d(ckpt, dst_pfx + "input_layernorm.weight",
-                                               src_pfx + "input_layernorm.weight", cfg.hidden_size,
-                                               drafter, layer_i32);
-        !r.ok()) {
+    const DrafterLayerCtx ctx{
+        .cfg = &cfg,
+        .dst_pfx = std::format("drafter.mtp.layers.{}.", layer_idx),
+        .src_pfx = std::format("model.layers.{}.", layer_idx),
+        .hd = hd,
+        .q_dim = q_dim,
+        .gate_up_rows = gate_up_rows,
+        .layer_idx = static_cast<int32_t>(layer_idx),
+    };
+    if (auto r = plan_drafter_mtp_attn(ckpt, ctx, drafter, out_quantized); !r.ok()) {
         return r;
     }
-    if (auto r = append_drafter_linear(
-            ckpt,
-            {
-                .name = dst_pfx + "self_attn.q_proj.weight",
-                .expected_rows = q_dim,
-                .expected_cols = cfg.hidden_size,
-                .layer_idx = layer_i32,
-            },
-            {{.label = "q_proj", .src_name = src_pfx + "self_attn.q_proj.weight"}}, drafter,
-            out_quantized);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_drafter_passthrough_1d(ckpt, dst_pfx + "self_attn.q_norm.weight",
-                                               src_pfx + "self_attn.q_norm.weight", hd, drafter,
-                                               layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_drafter_linear(
-            ckpt,
-            {
-                .name = dst_pfx + "self_attn.o_proj.weight",
-                .expected_rows = cfg.hidden_size,
-                .expected_cols = q_dim,
-                .layer_idx = layer_i32,
-            },
-            {{.label = "o_proj", .src_name = src_pfx + "self_attn.o_proj.weight"}}, drafter,
-            out_quantized);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_drafter_passthrough_1d(ckpt, dst_pfx + "post_attention_layernorm.weight",
-                                               src_pfx + "post_attention_layernorm.weight",
-                                               cfg.hidden_size, drafter, layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_drafter_passthrough_1d(ckpt, dst_pfx + "pre_feedforward_layernorm.weight",
-                                               src_pfx + "pre_feedforward_layernorm.weight",
-                                               cfg.hidden_size, drafter, layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_drafter_linear(
-            ckpt,
-            {
-                .name = dst_pfx + "mlp.gate_up_proj.weight",
-                .expected_rows = gate_up_rows,
-                .expected_cols = cfg.hidden_size,
-                .layer_idx = layer_i32,
-            },
-            {
-                {.label = "gate_proj", .src_name = src_pfx + "mlp.gate_proj.weight"},
-                {.label = "up_proj", .src_name = src_pfx + "mlp.up_proj.weight"},
-            },
-            drafter, out_quantized);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_drafter_linear(
-            ckpt,
-            {
-                .name = dst_pfx + "mlp.down_proj.weight",
-                .expected_rows = cfg.hidden_size,
-                .expected_cols = cfg.intermediate_size,
-                .layer_idx = layer_i32,
-            },
-            {{.label = "down_proj", .src_name = src_pfx + "mlp.down_proj.weight"}}, drafter,
-            out_quantized);
-        !r.ok()) {
-        return r;
-    }
-    if (auto r = append_drafter_passthrough_1d(ckpt, dst_pfx + "post_feedforward_layernorm.weight",
-                                               src_pfx + "post_feedforward_layernorm.weight",
-                                               cfg.hidden_size, drafter, layer_i32);
-        !r.ok()) {
-        return r;
-    }
-    return append_drafter_passthrough_1d(ckpt, dst_pfx + "layer_scalar", src_pfx + "layer_scalar",
-                                         1ULL, drafter, layer_i32);
+    return plan_drafter_mtp_mlp(ckpt, ctx, drafter, out_quantized);
 }
 
 Result<bool> append_drafter_lm_head(const SafetensorsCheckpoint& ckpt, const DrafterMtpConfig& cfg,

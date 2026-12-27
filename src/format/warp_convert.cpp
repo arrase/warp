@@ -1123,12 +1123,13 @@ bool parse_convert_flag(std::string_view arg, std::span<const std::string_view> 
 Result<detail::LayoutPlan> plan_arch_layout(const ConvertOptions& options,
                                             const SafetensorsCheckpoint& ckpt,
                                             detail::CommonMetaInputs& meta_inputs) {
+    using enum WarpArchId;
     switch (meta_inputs.arch_id) {
-    case WarpArchId::GEMMA4_UNIFIED:
+    case GEMMA4_UNIFIED:
         return detail::plan_gemma4(options, ckpt, meta_inputs);
-    case WarpArchId::GEMMA4:
+    case GEMMA4:
         return detail::plan_gemma4_moe(options, ckpt, meta_inputs);
-    case WarpArchId::QWEN3_5:
+    case QWEN3_5:
         return detail::plan_qwen3_5(options, ckpt, meta_inputs);
     default:
         return Result<detail::LayoutPlan>::failure("unsupported WarpArchId");

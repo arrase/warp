@@ -113,15 +113,15 @@ make_layer_kv_view(const Gemma4_26bLayerWeights& layer, const Gemma4_26bWeights&
 
 struct Gemma4_26bBackendOps {
     static void drain_pending_moe_gpu_timing(const Gemma4_26bBackend& self) noexcept {
-        if (self.events_.pending_moe_timing_layers <= 0) {
+        if (self.pending_moe_timing_layers_ <= 0) {
             return;
         }
-        const int last_idx = self.events_.pending_moe_timing_layers - 1;
+        const int last_idx = self.pending_moe_timing_layers_ - 1;
         if (cudaEventQuery(self.events_.ev_moe_end[static_cast<size_t>(last_idx)]) != cudaSuccess) {
             return;
         }
         double total_ms = 0.0;
-        for (int l = 0; l < self.events_.pending_moe_timing_layers; ++l) {
+        for (int l = 0; l < self.pending_moe_timing_layers_; ++l) {
             float ms = 0.0F;
             if (cudaEventElapsedTime(&ms, self.events_.ev_moe_start[static_cast<size_t>(l)],
                                      self.events_.ev_moe_end[static_cast<size_t>(l)]) ==
@@ -130,8 +130,8 @@ struct Gemma4_26bBackendOps {
                 total_ms += static_cast<double>(ms);
             }
         }
-        self.telemetry_.moe_gpu_time_us += static_cast<uint64_t>(total_ms * 1000.0);
-        self.events_.pending_moe_timing_layers = 0;
+        self.moe_gpu_time_us_ += static_cast<uint64_t>(total_ms * 1000.0);
+        self.pending_moe_timing_layers_ = 0;
     }
 
     [[nodiscard]] static warp_status_t init_runtime_resources(Gemma4_26bBackend& self) {
@@ -958,8 +958,7 @@ struct Gemma4_26bBackendOps {
             err != cudaSuccess) {
             return cuda_to_warp(err);
         }
-        self.events_.pending_moe_timing_layers =
-            std::max(self.events_.pending_moe_timing_layers, layer_idx + 1);
+        self.pending_moe_timing_layers_ = std::max(self.pending_moe_timing_layers_, layer_idx + 1);
 
         // Ovl_E2 host overlap: wait for worklist + x D2H, execute cold experts on ExpertPool,
         // then merge GPU FP32 partial with pinned-host UVA h_y_cpu_f32_dev (zero H2D copy).
@@ -2039,7 +2038,7 @@ scheduler::BackendMemoryStats Gemma4_26bBackend::memory_stats() const noexcept {
 
 void Gemma4_26bBackend::fill_moe_metrics(scheduler::EngineMetrics& out) const noexcept {
     Gemma4_26bBackendOps::drain_pending_moe_gpu_timing(*this);
-    out.moe.gpu_time_us = telemetry_.moe_gpu_time_us;
+    out.moe.gpu_time_us = moe_gpu_time_us_;
     out.moe.cpu_time_us = telemetry_.moe_cpu_time_us;
     out.moe.cold_experts_total = telemetry_.moe_cold_experts_total;
 }

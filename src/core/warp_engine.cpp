@@ -1358,7 +1358,7 @@ compute_generate_pinned_moe_bytes(const detail::LoadedModelEntry& entry) noexcep
 
 void sync_generate_entry_after_reconfig(detail::LoadedModelEntry& entry,
                                         const LoadPlanOutcome& plan, bool active) noexcept {
-    scheduler::PipeAEngineFacade& facade = *entry.chat_facade;
+    const scheduler::PipeAEngineFacade& facade = *entry.chat_facade;
     const scheduler::EngineMemorySnapshot mem = facade.memory_snapshot();
     if (active) {
         sync_active_generate_facade_stats(entry);

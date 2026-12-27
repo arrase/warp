@@ -197,13 +197,11 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
         std::array<cudaEvent_t, 2U> ev_bank_done{nullptr, nullptr};
         std::vector<cudaEvent_t> ev_moe_start;
         std::vector<cudaEvent_t> ev_moe_end;
-        mutable int pending_moe_timing_layers = 0;
         std::array<bool, 2U> bank_used{false, false};
     };
 
     // Telemetry accumulators & online promotion tracking.
     struct MoeTelemetry {
-        mutable uint64_t moe_gpu_time_us = 0ULL;
         uint64_t moe_cpu_time_us = 0ULL;
         uint64_t moe_cold_experts_total = 0ULL;
         bool online_counts_dirty = false;
@@ -223,6 +221,8 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
     HostIpcBuffers host_ipc_{};
     SyncEvents events_{};
     MoeTelemetry telemetry_{};
+    mutable uint64_t moe_gpu_time_us_ = 0ULL;
+    mutable int pending_moe_timing_layers_ = 0;
     bool weights_parked_ = false;
     bool drafter_was_enabled_before_park_ = false;
 };
