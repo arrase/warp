@@ -56,6 +56,7 @@ inline constexpr float kWarpNvfp4ScaleMaxFloat = 448.0F;
 inline constexpr std::string_view kWarpNvfp4ScalesDtype = "UE4M3";
 inline constexpr std::string_view kWarpNvfp4ScaleLayout = "tiled_128x4";
 inline constexpr std::string_view kWarpNvfp4CodesLayout = "row_k_lo_hi";
+inline constexpr std::string_view kSectionVision = "vision";
 
 enum class WarpArchId : uint8_t {
     GEMMA4_UNIFIED = 1U, // HF model_type "gemma4_unified"

@@ -23,7 +23,7 @@ target_link_libraries(warp_model_pplx_decider
     warp_pipeline_a_runtime
     warp_gdn
     warp_gdn_host
-    warp_attn
+    warp_attn_nonpaged
     warp_attn_host
     warp_kernels_sm120a
     warp_kernels_dense_int4

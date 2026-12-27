@@ -6,10 +6,14 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <mutex>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace warp {
 namespace {
@@ -421,6 +425,272 @@ TEST(ScratchArenaTest, PostPoisonEnforcementCreateFailureAndCrossArenaOverlaps) 
             EXPECT_EQ(scratch_a.map_encoder_range(1U, 1U), expected);
             EXPECT_EQ(scratch_a.unmap_encoder_range(0U, 1U), expected);
             EXPECT_EQ(scratch_a.replace_slab_page(0U), expected);
+        }
+        driver.expect_zero_leaks();
+    }
+}
+
+TEST(ScratchArenaTest, ConcurrentEncoderBorrowAutoDisjointRangesAndReleaseCallbackOutsideMutex) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x52U)), WARP_OK);
+    {
+        // 4 slab pages + 32 encoder pages; reservoir holds all 36 usable pages + 1 Zero-Page.
+        auto res = create_reservoir_or_fail(driver, 40ULL);
+        ASSERT_NE(res, nullptr);
+        std::atomic<size_t> total_released_pages{0U};
+        std::atomic<size_t> release_callback_calls{0U};
+        auto out =
+            ScratchArena::create(*res, quiescer,
+                                 ScratchArenaConfig{.slab_bytes = 4ULL * kVmmPageBytes,
+                                                    .encoder_region_bytes = 32ULL * kVmmPageBytes,
+                                                    .persistent_bytes = 0ULL});
+        ASSERT_TRUE(out.ok()) << out.error;
+        ScratchArena scratch = std::move(*out.value);
+
+        scratch.set_encoder_borrow_release_callback([&](size_t released_pages) {
+            // Re-entering scratch.encoder_mapped_pages() proves encoder_mu_ is NOT held across
+            // the release callback (zero self-deadlock / lock-order inversion).
+            (void)scratch.encoder_mapped_pages();
+            total_released_pages.fetch_add(released_pages, std::memory_order_relaxed);
+            release_callback_calls.fetch_add(1U, std::memory_order_relaxed);
+        });
+
+        // Track active page ranges across all worker threads to verify strict disjointness.
+        std::mutex check_mu;
+        std::vector<uint8_t> active_pages(scratch.encoder_total_pages(), 0U);
+        std::atomic<bool> overlap_detected{false};
+        std::atomic<size_t> expected_released_pages{0U};
+
+        constexpr size_t kThreads = 4U;
+        constexpr size_t kItersPerThread = 40U;
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (size_t t = 0U; t < kThreads; ++t) {
+            workers.emplace_back([&, t]() {
+                for (size_t iter = 0U; iter < kItersPerThread; ++iter) {
+                    const size_t pages = ((t + iter) % 3U) + 1U; // 1..3 pages (max 12 concurrent)
+                    auto borrow = ScopedEncoderBorrow::acquire_auto(scratch, pages);
+                    ASSERT_TRUE(borrow.ok()) << borrow.error;
+                    const size_t start = borrow.value->rel_start_page();
+                    EXPECT_EQ(borrow.value->base_va(),
+                              scratch.encoder_base_va() +
+                                  (static_cast<uint64_t>(start) * kVmmPageBytes));
+
+                    {
+                        const std::scoped_lock lk(check_mu);
+                        for (size_t p = 0U; p < pages; ++p) {
+                            if (active_pages[start + p] != 0U) {
+                                overlap_detected.store(true, std::memory_order_relaxed);
+                            }
+                            active_pages[start + p] = 1U;
+                        }
+                    }
+
+                    std::this_thread::yield();
+
+                    {
+                        const std::scoped_lock lk(check_mu);
+                        for (size_t p = 0U; p < pages; ++p) {
+                            active_pages[start + p] = 0U;
+                        }
+                    }
+                    expected_released_pages.fetch_add(pages, std::memory_order_relaxed);
+                }
+            });
+        }
+
+        for (std::thread& th : workers) {
+            th.join();
+        }
+
+        EXPECT_FALSE(overlap_detected.load());
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+        EXPECT_EQ(res->in_use_pages(), 4U);
+        EXPECT_EQ(release_callback_calls.load(), kThreads * kItersPerThread);
+        EXPECT_EQ(total_released_pages.load(), expected_released_pages.load());
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(ScratchArenaTest, EncoderBorrowNegativeControlsOverlapExceedCapacityAndOomRollback) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x53U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 16ULL);
+        ASSERT_NE(res, nullptr);
+        std::atomic<size_t> release_calls{0U};
+        auto out =
+            ScratchArena::create(*res, quiescer,
+                                 ScratchArenaConfig{.slab_bytes = 2ULL * kVmmPageBytes,
+                                                    .encoder_region_bytes = 6ULL * kVmmPageBytes,
+                                                    .persistent_bytes = 0ULL});
+        ASSERT_TRUE(out.ok()) << out.error;
+        ScratchArena scratch = std::move(*out.value);
+
+        scratch.set_encoder_borrow_release_callback(
+            [&](size_t /*released*/) { release_calls.fetch_add(1U, std::memory_order_relaxed); });
+
+        // Red-control 1: requesting 0 or > encoder_total_pages() fails without leaking slots.
+        EXPECT_EQ(ScopedEncoderBorrow::acquire_auto(scratch, 0U).status, WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(ScopedEncoderBorrow::acquire_auto(scratch, 7U).status, WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+        EXPECT_EQ(release_calls.load(), 0U);
+
+        // Red-control 2: overlapping explicit map_encoder_range against active acquire_auto fails.
+        {
+            auto borrow = ScopedEncoderBorrow::acquire_auto(scratch, 3U);
+            ASSERT_TRUE(borrow.ok()) << borrow.error;
+            ASSERT_EQ(borrow.value->rel_start_page(), 0U);
+
+            EXPECT_EQ(scratch.map_encoder_range(0U, 1U), WARP_ERR_INVALID_ARG);
+            EXPECT_EQ(scratch.map_encoder_range(2U, 2U), WARP_ERR_INVALID_ARG);
+            EXPECT_EQ(scratch.encoder_mapped_pages(), 3U);
+
+            // Fragment remaining VA: reserve [4, 5), leaving [3, 4) and [5, 6) free.
+            ASSERT_EQ(scratch.map_encoder_range(4U, 1U), WARP_OK);
+            // Asking for 2 contiguous pages must fail with WARP_REFUSED_CAPACITY (no leak).
+            EXPECT_EQ(ScopedEncoderBorrow::acquire_auto(scratch, 2U).status, WARP_REFUSED_CAPACITY);
+            EXPECT_EQ(scratch.encoder_mapped_pages(), 4U);
+
+            // Asking for 1 page succeeds in the interior hole at page 3.
+            auto hole_borrow = ScopedEncoderBorrow::acquire_auto(scratch, 1U);
+            ASSERT_TRUE(hole_borrow.ok()) << hole_borrow.error;
+            EXPECT_EQ(hole_borrow.value->rel_start_page(), 3U);
+
+            ASSERT_EQ(scratch.unmap_encoder_range(4U, 1U), WARP_OK);
+        }
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+
+        // Red-control 3: driver OOM during acquire_auto releases page reservation cleanly so the
+        // full 6-page EncoderRegion can be acquired immediately afterward.
+        driver.inject_fault(VmmOp::MemMap, 2ULL, WARP_ERR_OUT_OF_MEMORY);
+        auto oom_borrow = ScopedEncoderBorrow::acquire_auto(scratch, 6U);
+        EXPECT_EQ(oom_borrow.status, WARP_ERR_OUT_OF_MEMORY);
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+
+        auto full_borrow = ScopedEncoderBorrow::acquire_auto(scratch, 6U);
+        ASSERT_TRUE(full_borrow.ok()) << full_borrow.error;
+        EXPECT_EQ(full_borrow.value->rel_start_page(), 0U);
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 6U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(ScratchArenaTest, ConcurrentSlabAllocAndEncoderBorrowFaultsAreTsanRaceFree) {
+    // 1. Concurrent lock-free slab alloc/mark/reset/alloc_persistent (Pipeline A) alongside
+    //    EncoderRegion borrow/unmap + terminal poison transition (Pipeline B).
+    {
+        FakeVmmDriver driver;
+        StreamQuiescer quiescer(driver.make_ops());
+        ASSERT_EQ(quiescer.register_stream(make_stream(0x54U)), WARP_OK);
+        {
+            auto res = create_reservoir_or_fail(driver, 16ULL);
+            ASSERT_NE(res, nullptr);
+            auto out = ScratchArena::create(
+                *res, quiescer,
+                ScratchArenaConfig{.slab_bytes = 2ULL * kVmmPageBytes,
+                                   .encoder_region_bytes = 4ULL * kVmmPageBytes,
+                                   .persistent_bytes = 64ULL * 1024ULL});
+            ASSERT_TRUE(out.ok()) << out.error;
+            ScratchArena scratch = std::move(*out.value);
+
+            std::atomic<bool> started{false};
+            std::atomic<bool> observed_poison{false};
+            std::thread slab_thread([&]() {
+                started.store(true, std::memory_order_release);
+                for (;;) {
+                    const ScratchMark m = scratch.mark();
+                    const auto sl = scratch.alloc(1024ULL);
+                    if (!sl.ok()) {
+                        EXPECT_EQ(sl.status, WARP_ERR_OUT_OF_MEMORY);
+                        observed_poison.store(true, std::memory_order_release);
+                        break;
+                    }
+                    const warp_status_t rst = scratch.reset(m);
+                    if (rst != WARP_OK) {
+                        EXPECT_EQ(rst, WARP_ERR_OUT_OF_MEMORY);
+                        observed_poison.store(true, std::memory_order_release);
+                        break;
+                    }
+                    const auto p = scratch.alloc_persistent(256U);
+                    if (p.ok()) {
+                        scratch.free_persistent(*p.value);
+                    } else {
+                        observed_poison.store(true, std::memory_order_release);
+                        break;
+                    }
+                }
+            });
+
+            while (!started.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+
+            for (int i = 0; i < 20; ++i) {
+                auto b = ScopedEncoderBorrow::acquire_auto(scratch, 2U);
+                ASSERT_TRUE(b.ok()) << b.error;
+                std::this_thread::yield();
+            }
+
+            // Trigger arena poisoning on encoder unmap while slab_thread is active.
+            ASSERT_EQ(scratch.map_encoder_range(0U, 1U), WARP_OK);
+            driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_OUT_OF_MEMORY);
+            EXPECT_EQ(scratch.unmap_encoder_range(0U, 1U), WARP_ERR_OUT_OF_MEMORY);
+            ASSERT_TRUE(scratch.virtual_arena().is_poisoned());
+
+            slab_thread.join();
+            EXPECT_TRUE(observed_poison.load(std::memory_order_acquire));
+        }
+        driver.expect_zero_leaks();
+    }
+
+    // 2. Concurrent lock-free slab alloc/mark/reset alongside replace_slab_page fault
+    //    updating atomic slab_fault_status.
+    {
+        FakeVmmDriver driver;
+        StreamQuiescer quiescer(driver.make_ops());
+        ASSERT_EQ(quiescer.register_stream(make_stream(0x55U)), WARP_OK);
+        {
+            auto res = create_reservoir_or_fail(driver, 16ULL);
+            ASSERT_NE(res, nullptr);
+            auto out = ScratchArena::create(
+                *res, quiescer,
+                ScratchArenaConfig{.slab_bytes = 2ULL * kVmmPageBytes,
+                                   .encoder_region_bytes = 2ULL * kVmmPageBytes,
+                                   .persistent_bytes = 0ULL});
+            ASSERT_TRUE(out.ok()) << out.error;
+            ScratchArena scratch = std::move(*out.value);
+
+            std::atomic<bool> started{false};
+            std::atomic<bool> observed_fault{false};
+            std::thread slab_thread([&]() {
+                started.store(true, std::memory_order_release);
+                for (;;) {
+                    const ScratchMark m = scratch.mark();
+                    const auto sl = scratch.alloc(512ULL);
+                    if (!sl.ok()) {
+                        EXPECT_EQ(sl.status, WARP_ERR_OUT_OF_MEMORY);
+                        observed_fault.store(true, std::memory_order_release);
+                        break;
+                    }
+                    if (const warp_status_t rst = scratch.reset(m); rst != WARP_OK) {
+                        EXPECT_EQ(rst, WARP_ERR_OUT_OF_MEMORY);
+                        observed_fault.store(true, std::memory_order_release);
+                        break;
+                    }
+                }
+            });
+
+            while (!started.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            driver.inject_fault(VmmOp::MemMap, 1ULL, WARP_ERR_OUT_OF_MEMORY);
+            EXPECT_EQ(scratch.replace_slab_page(0U), WARP_ERR_OUT_OF_MEMORY);
+
+            slab_thread.join();
+            EXPECT_TRUE(observed_fault.load(std::memory_order_acquire));
         }
         driver.expect_zero_leaks();
     }

@@ -1082,5 +1082,150 @@ TEST(VmmGpuTest, ZeroLeakCyclesAndTenThousandKvRandomCycles) {
     }
 }
 
+TEST(VmmGpuTest, ScopedEncoderBorrowAutoDisjointRwAndZeroPageReturn) {
+    const auto ops_out = make_cuda_vmm_driver_ops(0);
+    ASSERT_TRUE(ops_out.ok()) << ops_out.error;
+    const VmmDriverOps ops = *ops_out.value;
+
+    ScopedCudaStream stream;
+    ASSERT_EQ(stream.create_non_blocking(), cudaSuccess);
+
+    PhysicalPageReservoirConfig res_cfg{};
+    res_cfg.max_pages = 16ULL;
+    res_cfg.desktop_reserve_bytes = 0ULL;
+    res_cfg.init_stream = stream.handle();
+    auto res_out = PhysicalPageReservoir::create(ops, res_cfg);
+    ASSERT_TRUE(res_out.ok()) << res_out.error;
+    std::unique_ptr<PhysicalPageReservoir> reservoir = std::move(*res_out.value);
+
+    StreamQuiescer quiescer(ops);
+    ScopedStreamRegistration stream_reg(quiescer, stream.handle());
+    ASSERT_EQ(stream_reg.register_now(), WARP_OK);
+
+    size_t released_total = 0U;
+    ScratchArenaConfig scratch_cfg{};
+    scratch_cfg.slab_bytes = 2ULL * kVmmPageBytes;
+    scratch_cfg.encoder_region_bytes = 8ULL * kVmmPageBytes;
+    scratch_cfg.persistent_bytes = 0ULL;
+    auto scratch_out = ScratchArena::create(*reservoir, quiescer, scratch_cfg);
+    ASSERT_TRUE(scratch_out.ok()) << scratch_out.error;
+    ScratchArena scratch = std::move(*scratch_out.value);
+    ASSERT_EQ(scratch.encoder_mapped_pages(), 0U);
+    ASSERT_EQ(reservoir->in_use_pages(), 2U);
+
+    scratch.set_encoder_borrow_release_callback(
+        [&](size_t released_pages) { released_total += released_pages; });
+
+    VmmDevicePtr borrow_a_va = 0ULL;
+    VmmDevicePtr borrow_b_va = 0ULL;
+    {
+        auto borrow_a = ScopedEncoderBorrow::acquire_auto(scratch, 2U);
+        ASSERT_TRUE(borrow_a.ok()) << borrow_a.error;
+        auto borrow_b = ScopedEncoderBorrow::acquire_auto(scratch, 3U);
+        ASSERT_TRUE(borrow_b.ok()) << borrow_b.error;
+
+        EXPECT_EQ(borrow_a.value->rel_start_page(), 0U);
+        EXPECT_EQ(borrow_b.value->rel_start_page(), 2U);
+        borrow_a_va = borrow_a.value->base_va();
+        borrow_b_va = borrow_b.value->base_va();
+        EXPECT_EQ(borrow_b_va, borrow_a_va + (2ULL * kVmmPageBytes));
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 5U);
+        EXPECT_EQ(reservoir->in_use_pages(), 7U);
+
+        // Verify both borrowed ranges are mapped PROT_READ|PROT_WRITE and support real GPU RW.
+        for (size_t p = 0U; p < 5U; ++p) {
+            VmmAccessProt prot = VmmAccessProt::None;
+            ASSERT_EQ(ops.mem_get_access(ops.ctx, ops.device_index,
+                                         scratch.encoder_base_va() +
+                                             (static_cast<uint64_t>(p) * kVmmPageBytes),
+                                         &prot),
+                      WARP_OK);
+            EXPECT_EQ(prot, VmmAccessProt::ReadWrite);
+        }
+
+        // Sentinel-fill borrowed GPU ranges and read back boundary bytes.
+        ASSERT_EQ(cudaMemsetAsync(device_ptr_cast<void>(borrow_a_va), 0xA5,
+                                  static_cast<size_t>(borrow_a.value->size_bytes()), stream.get()),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemsetAsync(device_ptr_cast<void>(borrow_b_va), 0x5A,
+                                  static_cast<size_t>(borrow_b.value->size_bytes()), stream.get()),
+                  cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+
+        std::array<uint8_t, 4> host_check = {0xFFU, 0xFFU, 0xFFU, 0xFFU};
+        ASSERT_EQ(cudaMemcpyAsync(&host_check[0], device_ptr_cast<const void>(borrow_a_va), 1U,
+                                  cudaMemcpyDeviceToHost, stream.get()),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(&host_check[1],
+                                  device_ptr_cast<const void>(borrow_a_va +
+                                                              borrow_a.value->size_bytes() - 1ULL),
+                                  1U, cudaMemcpyDeviceToHost, stream.get()),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(&host_check[2], device_ptr_cast<const void>(borrow_b_va), 1U,
+                                  cudaMemcpyDeviceToHost, stream.get()),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(&host_check[3],
+                                  device_ptr_cast<const void>(borrow_b_va +
+                                                              borrow_b.value->size_bytes() - 1ULL),
+                                  1U, cudaMemcpyDeviceToHost, stream.get()),
+                  cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+        EXPECT_EQ(host_check[0], 0xA5U);
+        EXPECT_EQ(host_check[1], 0xA5U);
+        EXPECT_EQ(host_check[2], 0x5AU);
+        EXPECT_EQ(host_check[3], 0x5AU);
+
+        // Negative red-control: overlapping explicit map_encoder_range fails cleanly.
+        EXPECT_EQ(scratch.map_encoder_range(1U, 2U), WARP_ERR_INVALID_ARG);
+    }
+
+    // Drop returns 100% of borrowed pages to PROT_READ Zero-Page and triggers release callback.
+    EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+    EXPECT_EQ(reservoir->in_use_pages(), 2U);
+    EXPECT_EQ(released_total, 5U);
+
+    for (size_t p = 0U; p < 5U; ++p) {
+        VmmAccessProt prot = VmmAccessProt::None;
+        ASSERT_EQ(ops.mem_get_access(ops.ctx, ops.device_index,
+                                     scratch.encoder_base_va() +
+                                         (static_cast<uint64_t>(p) * kVmmPageBytes),
+                                     &prot),
+                  WARP_OK);
+        EXPECT_EQ(prot, VmmAccessProt::Read);
+    }
+
+    // Verify real GPU reads over the returned PROT_READ Zero-Page range yield all zeros
+    // (sentinel pre-fill output buffers before kernel launch).
+    constexpr size_t kBlocks = 32U;
+    ScopedDeviceBuffer out_or_dev;
+    ScopedDeviceBuffer out_sum_dev;
+    ASSERT_EQ(out_or_dev.allocate(kBlocks * sizeof(uint32_t)), cudaSuccess);
+    ASSERT_EQ(out_sum_dev.allocate(kBlocks * sizeof(uint64_t)), cudaSuccess);
+    ASSERT_EQ(out_or_dev.fill_sentinel(0xDDU, stream.get()), cudaSuccess);
+    ASSERT_EQ(out_sum_dev.fill_sentinel(0xEEU, stream.get()), cudaSuccess);
+
+    const size_t returned_words = (5U * static_cast<size_t>(kVmmPageBytes)) / sizeof(uint32_t);
+    verify_zero_page_full_range_kernel<<<kBlocks, 256, 0, stream.get()>>>(
+        device_ptr_cast<const uint32_t>(borrow_a_va), returned_words,
+        reinterpret_cast<uint32_t*>(out_or_dev.ptr()),
+        reinterpret_cast<uint64_t*>(out_sum_dev.ptr()));
+    ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+
+    std::vector<uint32_t> host_or(kBlocks, 0xFFFFFFFFU);
+    std::vector<uint64_t> host_sum(kBlocks, 0xFFFFFFFFFFFFFFFFULL);
+    ASSERT_EQ(cudaMemcpyAsync(host_or.data(), out_or_dev.ptr(), kBlocks * sizeof(uint32_t),
+                              cudaMemcpyDeviceToHost, stream.get()),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(host_sum.data(), out_sum_dev.ptr(), kBlocks * sizeof(uint64_t),
+                              cudaMemcpyDeviceToHost, stream.get()),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+    for (size_t i = 0U; i < kBlocks; ++i) {
+        EXPECT_EQ(host_or[i], 0U);
+        EXPECT_EQ(host_sum[i], 0ULL);
+    }
+}
+
 } // namespace
 } // namespace warp

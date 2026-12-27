@@ -1,13 +1,17 @@
 #include "warp_convert_internal.hpp"
 
+#include "format_internal.hpp"
 #include "json_parse.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <format>
 #include <limits>
 #include <nlohmann/json.hpp>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -286,6 +290,534 @@ Result<bool> plan_gemma4_moe_layer(const SafetensorsCheckpoint& ckpt, const Conv
     return Result<bool>::success(true);
 }
 
+struct Gemma4VisionConfig {
+    uint32_t num_layers = 0U;
+    uint32_t hidden_size = 0U;
+    uint32_t num_heads = 0U;
+    uint32_t num_kv_heads = 0U;
+    uint32_t head_dim = 0U;
+    uint32_t intermediate_size = 0U;
+    uint32_t patch_size = 0U;
+    uint32_t pooling_kernel_size = 0U;
+    uint32_t position_embedding_size = 0U;
+    uint32_t max_soft_tokens = 0U;
+    uint32_t vision_out_dim = 0U;
+    uint32_t boi_token_id = 0U;
+    uint32_t image_token_id = 0U;
+    uint32_t eoi_token_id = 0U;
+    double rope_theta = 0.0;
+    double rms_norm_eps = 1.0e-6;
+    bool standardize = false;
+    bool use_clipped_linears = false;
+};
+
+bool read_non_neg_u32(const nlohmann::json& obj, std::string_view key, uint32_t& out) {
+    const auto it = obj.find(key);
+    uint64_t raw = 0ULL;
+    if (it == obj.end() || !parse_u64(*it, raw) || raw > std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    out = static_cast<uint32_t>(raw);
+    return true;
+}
+
+bool read_positive_f64(const nlohmann::json& obj, std::string_view key, double& out) {
+    const auto it = obj.find(key);
+    if (it == obj.end() || it->is_boolean() || !it->is_number()) {
+        return false;
+    }
+    const double val = it->get<double>();
+    if (!std::isfinite(val) || val <= 0.0) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+bool checkpoint_has_vision_tower(const SafetensorsCheckpoint& ckpt) {
+    for (const std::string& name : ckpt.tensor_names()) {
+        if (name.starts_with("model.vision_tower.")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+Result<double> parse_vision_rope_theta(const nlohmann::json& vis_cfg) {
+    if (const auto rp_it = vis_cfg.find("rope_parameters");
+        rp_it != vis_cfg.end() && !rp_it->is_null()) {
+        if (!rp_it->is_object()) {
+            return Result<double>::failure("vision_config.rope_parameters must be a JSON object");
+        }
+        if (const auto rt_it = rp_it->find("rope_type");
+            rt_it != rp_it->end() && !rt_it->is_null()) {
+            if (!rt_it->is_string()) {
+                return Result<double>::failure("vision_config.rope_parameters.rope_type must be a "
+                                               "string");
+            }
+            const std::string_view rt = rt_it->get_ref<const std::string&>();
+            if (rt != "default" && rt != "axial") {
+                return Result<double>::failure(std::format(
+                    "unsupported vision_config.rope_parameters.rope_type '{}' (expected 'default' "
+                    "or 'axial')",
+                    rt));
+            }
+        }
+        double theta = 0.0;
+        if (!read_positive_f64(*rp_it, "rope_theta", theta)) {
+            return Result<double>::failure(
+                "vision_config.rope_parameters missing valid positive rope_theta");
+        }
+        return Result<double>::success(theta);
+    }
+
+    double theta = 0.0;
+    if (!read_positive_f64(vis_cfg, "rope_theta", theta)) {
+        return Result<double>::failure("vision_config missing valid positive rope_theta");
+    }
+    return Result<double>::success(theta);
+}
+
+Result<Gemma4VisionConfig> parse_gemma4_vision_config(const nlohmann::json& hf_config,
+                                                      const nlohmann::json& vis_cfg,
+                                                      uint32_t text_hidden_size) {
+    Gemma4VisionConfig out;
+    out.vision_out_dim = text_hidden_size;
+
+    if (!read_positive_u32(vis_cfg, "num_hidden_layers", out.num_layers) ||
+        out.num_layers > kMaxHiddenLayers) {
+        return Result<Gemma4VisionConfig>::failure(
+            "vision_config missing valid positive integer num_hidden_layers");
+    }
+    if (!read_positive_u32(vis_cfg, "hidden_size", out.hidden_size) ||
+        !read_positive_u32(vis_cfg, "num_attention_heads", out.num_heads) ||
+        !read_positive_u32(vis_cfg, "head_dim", out.head_dim) ||
+        !read_positive_u32(vis_cfg, "intermediate_size", out.intermediate_size) ||
+        !read_positive_u32(vis_cfg, "patch_size", out.patch_size) ||
+        !read_positive_u32(vis_cfg, "pooling_kernel_size", out.pooling_kernel_size)) {
+        return Result<Gemma4VisionConfig>::failure(
+            "vision_config missing required positive integer geometry fields");
+    }
+    out.num_kv_heads = out.num_heads;
+    if (const auto kv_it = vis_cfg.find("num_key_value_heads");
+        kv_it != vis_cfg.end() && !kv_it->is_null()) {
+        if (!read_positive_u32(vis_cfg, "num_key_value_heads", out.num_kv_heads)) {
+            return Result<Gemma4VisionConfig>::failure(
+                "vision_config.num_key_value_heads must be a positive integer");
+        }
+        if (out.num_kv_heads != out.num_heads) {
+            return Result<Gemma4VisionConfig>::failure(std::format(
+                "vision_config.num_key_value_heads ({}) must equal num_attention_heads ({})",
+                out.num_kv_heads, out.num_heads));
+        }
+    }
+    if (const auto pos_it = vis_cfg.find("position_embedding_size");
+        pos_it != vis_cfg.end() && !pos_it->is_null() &&
+        !read_positive_u32(vis_cfg, "position_embedding_size", out.position_embedding_size)) {
+        return Result<Gemma4VisionConfig>::failure(
+            "vision_config.position_embedding_size must be a positive integer");
+    }
+    if (!read_positive_u32(vis_cfg, "max_soft_tokens", out.max_soft_tokens) &&
+        !read_positive_u32(hf_config, "vision_soft_tokens_per_image", out.max_soft_tokens) &&
+        !read_positive_u32(vis_cfg, "default_output_length", out.max_soft_tokens)) {
+        return Result<Gemma4VisionConfig>::failure(
+            "config.json missing valid positive vision_soft_tokens_per_image / "
+            "default_output_length");
+    }
+    if (!read_non_neg_u32(hf_config, "boi_token_id", out.boi_token_id) ||
+        !read_non_neg_u32(hf_config, "image_token_id", out.image_token_id) ||
+        !read_non_neg_u32(hf_config, "eoi_token_id", out.eoi_token_id)) {
+        return Result<Gemma4VisionConfig>::failure(
+            "config.json missing required boi_token_id / image_token_id / eoi_token_id");
+    }
+
+    auto rope_res = parse_vision_rope_theta(vis_cfg);
+    if (!rope_res.ok()) {
+        return Result<Gemma4VisionConfig>::failure(std::move(rope_res.error));
+    }
+    out.rope_theta = *rope_res.value;
+
+    if (const auto eps_it = vis_cfg.find("rms_norm_eps");
+        eps_it != vis_cfg.end() && !eps_it->is_null() &&
+        !read_positive_f64(vis_cfg, "rms_norm_eps", out.rms_norm_eps)) {
+        return Result<Gemma4VisionConfig>::failure(
+            "vision_config.rms_norm_eps must be a finite positive number");
+    }
+
+    auto std_res = parse_optional_json_bool(vis_cfg, "standardize");
+    if (!std_res.ok()) {
+        return Result<Gemma4VisionConfig>::failure("vision_config." + std_res.error);
+    }
+    out.standardize = std_res.value->value_or(false);
+
+    auto clip_res = parse_optional_json_bool(vis_cfg, "use_clipped_linears");
+    if (!clip_res.ok()) {
+        return Result<Gemma4VisionConfig>::failure("vision_config." + clip_res.error);
+    }
+    out.use_clipped_linears = clip_res.value->value_or(false);
+    if (out.use_clipped_linears) {
+        return Result<Gemma4VisionConfig>::failure(
+            "vision_config.use_clipped_linears=true is not supported");
+    }
+
+    return Result<Gemma4VisionConfig>::success(out);
+}
+
+Result<bool> append_vision_bf16_tensor(const SafetensorsCheckpoint& ckpt, std::string_view name,
+                                       std::string_view src_name,
+                                       std::span<const uint64_t> expected_shape, VisionPlan& vis,
+                                       int32_t layer_index = -1) {
+    const TensorInfo* info = ckpt.find(src_name);
+    if (info == nullptr) {
+        return Result<bool>::failure(std::format("missing required vision tensor '{}'", src_name));
+    }
+    if (info->dtype != DType::BF16) {
+        return Result<bool>::failure(std::format("vision tensor '{}' must be BF16 (got '{}')",
+                                                 src_name, dtype_name(info->dtype)));
+    }
+    if (info->shape.size() != expected_shape.size() ||
+        !std::equal(info->shape.begin(), info->shape.end(), expected_shape.begin())) {
+        return Result<bool>::failure(
+            std::format("unexpected shape for vision tensor '{}'", src_name));
+    }
+
+    auto pt = plan_passthrough_tensor(ckpt, name, src_name, kSectionVision, vis.section_size,
+                                      layer_index);
+    if (!pt.ok()) {
+        return Result<bool>::failure(std::move(pt.error));
+    }
+    vis.tensors.push_back(std::move(*pt.value));
+    return Result<bool>::success(true);
+}
+
+struct VisionFusedSliceSpec {
+    std::string label;
+    std::string src_name;
+    uint64_t expected_rows = 0ULL;
+};
+
+Result<bool> append_vision_fused_bf16_tensor(const SafetensorsCheckpoint& ckpt,
+                                             const std::string& name,
+                                             std::span<const VisionFusedSliceSpec> slices,
+                                             uint64_t expected_k, VisionPlan& vis,
+                                             int32_t layer_index) {
+    uint64_t total_n = 0ULL;
+    std::vector<WarpFusedSlice> fused_slices;
+    std::vector<std::string> src_names;
+    src_names.reserve(slices.size());
+    if (slices.size() > 1U) {
+        fused_slices.reserve(slices.size());
+    }
+
+    for (const VisionFusedSliceSpec& slice : slices) {
+        const TensorInfo* info = ckpt.find(slice.src_name);
+        if (info == nullptr) {
+            return Result<bool>::failure(
+                std::format("missing required vision tensor '{}'", slice.src_name));
+        }
+        if (info->dtype != DType::BF16) {
+            return Result<bool>::failure(std::format("vision tensor '{}' must be BF16 (got '{}')",
+                                                     slice.src_name, dtype_name(info->dtype)));
+        }
+        if (info->shape.size() != 2U || info->shape[0] != slice.expected_rows ||
+            info->shape[1] != expected_k) {
+            return Result<bool>::failure(
+                std::format("unexpected shape for vision linear tensor '{}' (expected [{}, {}])",
+                            slice.src_name, slice.expected_rows, expected_k));
+        }
+        if (!checked_add_u64(total_n, info->shape[0], total_n)) {
+            return Result<bool>::failure(
+                std::format("row count overflow for vision tensor '{}'", name));
+        }
+        src_names.push_back(slice.src_name);
+        if (slices.size() > 1U) {
+            fused_slices.push_back(WarpFusedSlice{.name = slice.label, .rows = info->shape[0]});
+        }
+    }
+
+    uint64_t numel = 0ULL;
+    uint64_t total_bytes = 0ULL;
+    uint64_t offset = 0ULL;
+    uint64_t next_cursor = 0ULL;
+    if (!checked_mul_u64(total_n, expected_k, numel) ||
+        !checked_mul_u64(numel, sizeof(uint16_t), total_bytes) ||
+        !checked_round_up_u64(vis.section_size, kWarpPlaneAlign, offset) ||
+        !checked_add_u64(offset, total_bytes, next_cursor)) {
+        return Result<bool>::failure(
+            std::format("section size overflow planning vision tensor '{}'", name));
+    }
+    vis.section_size = next_cursor;
+
+    PlannedTensor planned;
+    planned.desc.name = name;
+    planned.desc.section = std::string(kSectionVision);
+    planned.desc.codec = WarpCodec::BF16;
+    planned.desc.shape = {total_n, expected_k};
+    planned.desc.data_offset = offset;
+    planned.desc.data_size = total_bytes;
+    planned.desc.fused_slices = std::move(fused_slices);
+    planned.src_names = std::move(src_names);
+    planned.layer_index = layer_index;
+    vis.tensors.push_back(std::move(planned));
+    return Result<bool>::success(true);
+}
+
+Result<bool> plan_gemma4_vision_non_layer(const SafetensorsCheckpoint& ckpt,
+                                          Gemma4VisionConfig& vcfg, VisionPlan& vis) {
+    uint64_t patch_area = 0ULL;
+    uint64_t patch_dim = 0ULL;
+    if (!checked_mul_u64(vcfg.patch_size, vcfg.patch_size, patch_area) ||
+        !checked_mul_u64(patch_area, 3ULL, patch_dim)) {
+        return Result<bool>::failure("vision patch dimension overflow");
+    }
+
+    const std::array<uint64_t, 2> input_proj_shape{vcfg.hidden_size, patch_dim};
+    if (auto r = append_vision_bf16_tensor(
+            ckpt, "model.vision_tower.patch_embedder.input_proj.weight",
+            "model.vision_tower.patch_embedder.input_proj.weight", input_proj_shape, vis);
+        !r.ok()) {
+        return r;
+    }
+
+    const std::string_view pos_name = "model.vision_tower.patch_embedder.position_embedding_table";
+    const TensorInfo* pos_info = ckpt.find(pos_name);
+    if (pos_info == nullptr) {
+        return Result<bool>::failure(std::format("missing required vision tensor '{}'", pos_name));
+    }
+    if (pos_info->shape.size() != 3U || pos_info->shape[0] != 2ULL || pos_info->shape[1] == 0ULL ||
+        pos_info->shape[1] > std::numeric_limits<uint32_t>::max() ||
+        pos_info->shape[2] != vcfg.hidden_size) {
+        return Result<bool>::failure(std::format("vision tensor '{}' must have shape [2, P, {}]",
+                                                 pos_name, vcfg.hidden_size));
+    }
+    if (vcfg.position_embedding_size == 0U) {
+        vcfg.position_embedding_size = static_cast<uint32_t>(pos_info->shape[1]);
+    } else if (pos_info->shape[1] != vcfg.position_embedding_size) {
+        return Result<bool>::failure(std::format("vision tensor '{}' dim 1 ({}) does not match "
+                                                 "vision_config.position_embedding_size ({})",
+                                                 pos_name, pos_info->shape[1],
+                                                 vcfg.position_embedding_size));
+    }
+    const std::array<uint64_t, 3> pos_shape{2ULL, vcfg.position_embedding_size, vcfg.hidden_size};
+    if (auto r = append_vision_bf16_tensor(ckpt, pos_name, pos_name, pos_shape, vis); !r.ok()) {
+        return r;
+    }
+
+    if (vcfg.standardize) {
+        const std::array<uint64_t, 1> hidden_shape{vcfg.hidden_size};
+        if (auto r = append_vision_bf16_tensor(ckpt, "model.vision_tower.std_bias",
+                                               "model.vision_tower.std_bias", hidden_shape, vis);
+            !r.ok()) {
+            return r;
+        }
+        if (auto r = append_vision_bf16_tensor(ckpt, "model.vision_tower.std_scale",
+                                               "model.vision_tower.std_scale", hidden_shape, vis);
+            !r.ok()) {
+            return r;
+        }
+    }
+
+    const std::array<uint64_t, 2> embed_proj_shape{vcfg.vision_out_dim, vcfg.hidden_size};
+    return append_vision_bf16_tensor(ckpt, "model.embed_vision.embedding_projection.weight",
+                                     "model.embed_vision.embedding_projection.weight",
+                                     embed_proj_shape, vis);
+}
+
+Result<bool> plan_gemma4_vision_layer(const SafetensorsCheckpoint& ckpt,
+                                      const Gemma4VisionConfig& vcfg, uint32_t layer_idx,
+                                      VisionPlan& vis) {
+    const auto layer_i32 = static_cast<int32_t>(layer_idx);
+    const std::string p = std::format("model.vision_tower.encoder.layers.{}.", layer_idx);
+
+    uint64_t q_dim = 0ULL;
+    uint64_t kv_dim = 0ULL;
+    if (!checked_mul_u64(vcfg.num_heads, vcfg.head_dim, q_dim) ||
+        !checked_mul_u64(vcfg.num_kv_heads, vcfg.head_dim, kv_dim)) {
+        return Result<bool>::failure("vision layer dimension overflow");
+    }
+
+    const std::array<uint64_t, 1> hidden_shape{vcfg.hidden_size};
+    const std::array<uint64_t, 1> head_shape{vcfg.head_dim};
+
+    if (auto r =
+            append_vision_bf16_tensor(ckpt, p + "input_layernorm.weight",
+                                      p + "input_layernorm.weight", hidden_shape, vis, layer_i32);
+        !r.ok()) {
+        return r;
+    }
+
+    const std::array<VisionFusedSliceSpec, 3> qkv_slices{
+        VisionFusedSliceSpec{
+            .label = "q_proj",
+            .src_name = p + "self_attn.q_proj.linear.weight",
+            .expected_rows = q_dim,
+        },
+        VisionFusedSliceSpec{
+            .label = "k_proj",
+            .src_name = p + "self_attn.k_proj.linear.weight",
+            .expected_rows = kv_dim,
+        },
+        VisionFusedSliceSpec{
+            .label = "v_proj",
+            .src_name = p + "self_attn.v_proj.linear.weight",
+            .expected_rows = kv_dim,
+        },
+    };
+    if (auto r = append_vision_fused_bf16_tensor(ckpt, p + "self_attn.qkv_proj.weight", qkv_slices,
+                                                 vcfg.hidden_size, vis, layer_i32);
+        !r.ok()) {
+        return r;
+    }
+
+    if (auto r =
+            append_vision_bf16_tensor(ckpt, p + "self_attn.q_norm.weight",
+                                      p + "self_attn.q_norm.weight", head_shape, vis, layer_i32);
+        !r.ok()) {
+        return r;
+    }
+    if (auto r =
+            append_vision_bf16_tensor(ckpt, p + "self_attn.k_norm.weight",
+                                      p + "self_attn.k_norm.weight", head_shape, vis, layer_i32);
+        !r.ok()) {
+        return r;
+    }
+
+    const std::array<uint64_t, 2> o_shape{vcfg.hidden_size, q_dim};
+    if (auto r = append_vision_bf16_tensor(ckpt, p + "self_attn.o_proj.weight",
+                                           p + "self_attn.o_proj.linear.weight", o_shape, vis,
+                                           layer_i32);
+        !r.ok()) {
+        return r;
+    }
+    if (auto r = append_vision_bf16_tensor(ckpt, p + "post_attention_layernorm.weight",
+                                           p + "post_attention_layernorm.weight", hidden_shape, vis,
+                                           layer_i32);
+        !r.ok()) {
+        return r;
+    }
+    if (auto r = append_vision_bf16_tensor(ckpt, p + "pre_feedforward_layernorm.weight",
+                                           p + "pre_feedforward_layernorm.weight", hidden_shape,
+                                           vis, layer_i32);
+        !r.ok()) {
+        return r;
+    }
+
+    const std::array<VisionFusedSliceSpec, 2> gu_slices{
+        VisionFusedSliceSpec{
+            .label = "gate_proj",
+            .src_name = p + "mlp.gate_proj.linear.weight",
+            .expected_rows = vcfg.intermediate_size,
+        },
+        VisionFusedSliceSpec{
+            .label = "up_proj",
+            .src_name = p + "mlp.up_proj.linear.weight",
+            .expected_rows = vcfg.intermediate_size,
+        },
+    };
+    if (auto r = append_vision_fused_bf16_tensor(ckpt, p + "mlp.gate_up_proj.weight", gu_slices,
+                                                 vcfg.hidden_size, vis, layer_i32);
+        !r.ok()) {
+        return r;
+    }
+
+    const std::array<uint64_t, 2> down_shape{vcfg.hidden_size, vcfg.intermediate_size};
+    if (auto r = append_vision_bf16_tensor(ckpt, p + "mlp.down_proj.weight",
+                                           p + "mlp.down_proj.linear.weight", down_shape, vis,
+                                           layer_i32);
+        !r.ok()) {
+        return r;
+    }
+    return append_vision_bf16_tensor(ckpt, p + "post_feedforward_layernorm.weight",
+                                     p + "post_feedforward_layernorm.weight", hidden_shape, vis,
+                                     layer_i32);
+}
+
+Result<std::optional<VisionPlan>> plan_optional_gemma4_vision(const SafetensorsCheckpoint& ckpt,
+                                                              const Gemma4MoeConfig& text_cfg,
+                                                              const nlohmann::json& hf_config) {
+    const auto vis_it = hf_config.find("vision_config");
+    if (vis_it == hf_config.end() || vis_it->is_null()) {
+        return Result<std::optional<VisionPlan>>::success(std::nullopt);
+    }
+    if (!vis_it->is_object()) {
+        return Result<std::optional<VisionPlan>>::failure(
+            "config.json vision_config must be a JSON object");
+    }
+    if (!checkpoint_has_vision_tower(ckpt)) {
+        return Result<std::optional<VisionPlan>>::success(std::nullopt);
+    }
+
+    auto vcfg_res = parse_gemma4_vision_config(hf_config, *vis_it, text_cfg.hidden_size);
+    if (!vcfg_res.ok()) {
+        return Result<std::optional<VisionPlan>>::failure(std::move(vcfg_res.error));
+    }
+    Gemma4VisionConfig vcfg = *vcfg_res.value;
+
+    VisionPlan vis;
+    const size_t non_layer_count = vcfg.standardize ? 5U : 3U;
+    constexpr size_t kPerLayerCount = 10U;
+    vis.tensors.reserve(non_layer_count + (static_cast<size_t>(vcfg.num_layers) * kPerLayerCount));
+
+    if (auto r = plan_gemma4_vision_non_layer(ckpt, vcfg, vis); !r.ok()) {
+        return Result<std::optional<VisionPlan>>::failure(std::move(r.error));
+    }
+    uint64_t non_layer_bytes = 0ULL;
+    if (!checked_round_up_u64(vis.section_size, kWarpPlaneAlign, non_layer_bytes)) {
+        return Result<std::optional<VisionPlan>>::failure(
+            "vision section non_layer_bytes overflow");
+    }
+    vis.section_size = non_layer_bytes;
+
+    std::vector<uint64_t> layer_offsets;
+    std::vector<uint64_t> layer_sizes;
+    layer_offsets.reserve(vcfg.num_layers);
+    layer_sizes.reserve(vcfg.num_layers);
+    uint64_t max_layer_bytes = 0ULL;
+
+    for (uint32_t l = 0U; l < vcfg.num_layers; ++l) {
+        const uint64_t layer_start = vis.section_size;
+        if (auto r = plan_gemma4_vision_layer(ckpt, vcfg, l, vis); !r.ok()) {
+            return Result<std::optional<VisionPlan>>::failure(std::move(r.error));
+        }
+        uint64_t layer_end = 0ULL;
+        if (!checked_round_up_u64(vis.section_size, kWarpPlaneAlign, layer_end)) {
+            return Result<std::optional<VisionPlan>>::failure("vision layer alignment overflow");
+        }
+        vis.section_size = layer_end;
+        const uint64_t layer_size = layer_end - layer_start;
+        layer_offsets.push_back(layer_start);
+        layer_sizes.push_back(layer_size);
+        max_layer_bytes = std::max(max_layer_bytes, layer_size);
+    }
+
+    vis.vision_meta = nlohmann::json{
+        {"num_layers", vcfg.num_layers},
+        {"hidden_size", vcfg.hidden_size},
+        {"num_heads", vcfg.num_heads},
+        {"num_kv_heads", vcfg.num_kv_heads},
+        {"head_dim", vcfg.head_dim},
+        {"intermediate_size", vcfg.intermediate_size},
+        {"patch_size", vcfg.patch_size},
+        {"pooling_kernel_size", vcfg.pooling_kernel_size},
+        {"position_embedding_size", vcfg.position_embedding_size},
+        {"max_soft_tokens", vcfg.max_soft_tokens},
+        {"rope_theta", vcfg.rope_theta},
+        {"rms_norm_eps", vcfg.rms_norm_eps},
+        {"standardize", vcfg.standardize},
+        {"use_clipped_linears", vcfg.use_clipped_linears},
+        {"vision_out_dim", vcfg.vision_out_dim},
+        {"boi_token_id", vcfg.boi_token_id},
+        {"image_token_id", vcfg.image_token_id},
+        {"eoi_token_id", vcfg.eoi_token_id},
+        {"fused_projections", true},
+        {"non_layer_bytes", non_layer_bytes},
+        {"layer_offsets", std::move(layer_offsets)},
+        {"layer_sizes", std::move(layer_sizes)},
+        {"max_layer_bytes", max_layer_bytes},
+    };
+    return Result<std::optional<VisionPlan>>::success(std::move(vis));
+}
+
 } // namespace
 
 Result<LayoutPlan> plan_gemma4_moe(const ConvertOptions& options, const SafetensorsCheckpoint& ckpt,
@@ -374,6 +906,15 @@ Result<LayoutPlan> plan_gemma4_moe(const ConvertOptions& options, const Safetens
 
     if (auto r = append_gemma4_tail_norm_and_lm_head(options, ckpt, plan); !r.ok()) {
         return Result<LayoutPlan>::failure(std::move(r.error));
+    }
+
+    auto vis_res = plan_optional_gemma4_vision(ckpt, cfg, meta_inputs.hf_config);
+    if (!vis_res.ok()) {
+        return Result<LayoutPlan>::failure(std::move(vis_res.error));
+    }
+    if (vis_res.value->has_value()) {
+        meta_inputs.capabilities["vision"] = true;
+        plan.vision_plan = std::move(**vis_res.value);
     }
 
     plan.moe_plan = std::move(moe_plan);

@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/warp-ffi",
+    "crates/warp-golden",
+    "crates/warp-media-image",
     "crates/warp-security",
     "crates/warp-parsers",
     "crates/warp-tokenizer",
@@ -18,11 +20,14 @@ rust-version = "1.88"
 [workspace.dependencies]
 aho-corasick = "1.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "original-uri", "query", "tokio"] }
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 futures-core = "0.3"
+half = "2"
 http = "1"
 http-body-util = "0.1"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "bmp", "gif", "webp"] }
 libc = "0.2"
 llguidance = { version = "=1.11.0", default-features = false, features = ["lark", "referencing", "ahash", "ffi-export-symbols"] }
 metrics = "0.24"
@@ -32,6 +37,7 @@ minijinja-contrib = { version = "2", features = ["pycompat"] }
 pin-project-lite = "0.2"
 rayon = "1.10"
 regex-syntax = "0.8"
+safetensors = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"

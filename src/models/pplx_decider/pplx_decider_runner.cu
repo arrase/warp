@@ -2990,7 +2990,7 @@ warp_status_t PplxDecider4bRunner::run_eager(const core::ClassifyRunInput& input
         if (needs_encoder_borrow) {
             const size_t pages =
                 static_cast<size_t>(round_up_u64(h_bytes, kVmmPageBytes) / kVmmPageBytes);
-            auto borrow_res = ScopedEncoderBorrow::acquire(scratch, 0U, pages);
+            auto borrow_res = ScopedEncoderBorrow::acquire_auto(scratch, pages);
             if (!borrow_res.ok()) {
                 return (borrow_res.status == WARP_ERR_OUT_OF_MEMORY ||
                         borrow_res.status == WARP_REFUSED_CAPACITY)

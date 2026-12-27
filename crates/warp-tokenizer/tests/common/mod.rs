@@ -277,3 +277,43 @@ pub fn synthetic_tokenizer() -> Gemma4Tokenizer {
     let bytes = synthetic_gemma4_tokenizer_json();
     Gemma4Tokenizer::from_json_bytes(&bytes).expect("synthetic tokenizer loads")
 }
+
+/// Extends `synthetic_gemma4_tokenizer_json()` with exact Gemma 4 vision special token IDs
+/// (`<|image>` = 255999, `<|image|>` = 258880, `<image|>` = 258882).
+pub fn synthetic_multimodal_gemma4_tokenizer_json() -> Vec<u8> {
+    let mut doc: Value = serde_json::from_slice(&synthetic_gemma4_tokenizer_json())
+        .expect("synthetic tokenizer JSON parses");
+    let vision_specials: &[(u32, &str)] = &[
+        (255_999, "<|image>"),
+        (258_880, "<|image|>"),
+        (258_882, "<image|>"),
+    ];
+    {
+        let vocab = doc["model"]["vocab"].as_object_mut().expect("vocab map");
+        for &(id, content) in vision_specials {
+            vocab.insert(content.to_owned(), Value::from(id as u64));
+        }
+    }
+    {
+        let added = doc["added_tokens"]
+            .as_array_mut()
+            .expect("added_tokens array");
+        for &(id, content) in vision_specials {
+            added.push(json!({
+                "id": id,
+                "content": content,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }));
+        }
+    }
+    serde_json::to_vec(&doc).expect("multimodal synthetic tokenizer serializes")
+}
+
+pub fn synthetic_multimodal_tokenizer() -> Gemma4Tokenizer {
+    let bytes = synthetic_multimodal_gemma4_tokenizer_json();
+    Gemma4Tokenizer::from_json_bytes(&bytes).expect("synthetic multimodal tokenizer loads")
+}

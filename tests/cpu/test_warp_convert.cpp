@@ -2926,5 +2926,350 @@ TEST(WarpConvertDrafterMtpTest, CoversDrafterMissingAndMalformedTensorErrors) {
                       dr_tensors, make_bf16_tensor("model.embed_tokens.weight", {32U, 64U}, 402U)));
 }
 
+std::vector<SyntheticTensor> build_synthetic_gemma4_moe_vision_tensors() {
+    // Strip the legacy Phase 14 dummy skipped vision tensors before appending full vision tower.
+    std::vector<SyntheticTensor> tensors;
+    for (SyntheticTensor& t : build_synthetic_gemma4_moe_tensors()) {
+        if (t.name.find("vision_tower") != std::string::npos ||
+            t.name.find("embed_vision") != std::string::npos ||
+            t.name.find("visual") != std::string::npos) {
+            continue;
+        }
+        tensors.push_back(std::move(t));
+    }
+
+    constexpr uint64_t kVisHidden = 64U;
+    constexpr uint64_t kVisInter = 128U;
+    constexpr uint64_t kVisHeadDim = 16U;
+    constexpr uint64_t kVisPatchSize = 4U;
+    constexpr uint64_t kVisPatchDim = 3U * kVisPatchSize * kVisPatchSize; // 48
+    constexpr uint64_t kVisPosSize = 32U;
+    constexpr uint64_t kTextHidden = 128U;
+
+    tensors.push_back(make_bf16_tensor("model.vision_tower.patch_embedder.input_proj.weight",
+                                       {kVisHidden, kVisPatchDim}, 500U));
+    tensors.push_back(make_bf16_tensor("model.vision_tower.patch_embedder.position_embedding_table",
+                                       {2U, kVisPosSize, kVisHidden}, 501U));
+    tensors.push_back(make_bf16_tensor("model.vision_tower.std_bias", {kVisHidden}, 502U));
+    tensors.push_back(make_bf16_tensor("model.vision_tower.std_scale", {kVisHidden}, 503U));
+    tensors.push_back(make_bf16_tensor("model.embed_vision.embedding_projection.weight",
+                                       {kTextHidden, kVisHidden}, 504U));
+
+    for (uint64_t l = 0U; l < 2U; ++l) {
+        const std::string p = std::format("model.vision_tower.encoder.layers.{}.", l);
+        const uint64_t seed = 520U + (l * 30U);
+        tensors.push_back(make_bf16_tensor(p + "input_layernorm.weight", {kVisHidden}, seed));
+        tensors.push_back(make_bf16_tensor(p + "self_attn.q_proj.linear.weight",
+                                           {kVisHidden, kVisHidden}, seed + 1U));
+        tensors.push_back(make_bf16_tensor(p + "self_attn.k_proj.linear.weight",
+                                           {kVisHidden, kVisHidden}, seed + 2U));
+        tensors.push_back(make_bf16_tensor(p + "self_attn.v_proj.linear.weight",
+                                           {kVisHidden, kVisHidden}, seed + 3U));
+        tensors.push_back(
+            make_bf16_tensor(p + "self_attn.q_norm.weight", {kVisHeadDim}, seed + 4U));
+        tensors.push_back(
+            make_bf16_tensor(p + "self_attn.k_norm.weight", {kVisHeadDim}, seed + 5U));
+        tensors.push_back(make_bf16_tensor(p + "self_attn.o_proj.linear.weight",
+                                           {kVisHidden, kVisHidden}, seed + 6U));
+        tensors.push_back(
+            make_bf16_tensor(p + "post_attention_layernorm.weight", {kVisHidden}, seed + 7U));
+        tensors.push_back(
+            make_bf16_tensor(p + "pre_feedforward_layernorm.weight", {kVisHidden}, seed + 8U));
+        tensors.push_back(make_bf16_tensor(p + "mlp.gate_proj.linear.weight",
+                                           {kVisInter, kVisHidden}, seed + 9U));
+        tensors.push_back(
+            make_bf16_tensor(p + "mlp.up_proj.linear.weight", {kVisInter, kVisHidden}, seed + 10U));
+        tensors.push_back(make_bf16_tensor(p + "mlp.down_proj.linear.weight",
+                                           {kVisHidden, kVisInter}, seed + 11U));
+        tensors.push_back(
+            make_bf16_tensor(p + "post_feedforward_layernorm.weight", {kVisHidden}, seed + 12U));
+    }
+    return tensors;
+}
+
+void write_synthetic_gemma4_moe_vision_checkpoint(const std::filesystem::path& dir,
+                                                  std::span<const SyntheticTensor> tensors,
+                                                  std::string_view rope_type = "default",
+                                                  bool use_clipped_linears = false) {
+    write_synthetic_gemma4_moe_checkpoint(dir, tensors, false);
+    nlohmann::json cfg = load_json_file(dir / "config.json");
+    cfg["boi_token_id"] = 255999;
+    cfg["image_token_id"] = 258880;
+    cfg["eoi_token_id"] = 258882;
+    cfg["vision_soft_tokens_per_image"] = 16;
+    cfg["vision_config"] = {
+        {"model_type", "gemma4_vision"},
+        {"num_hidden_layers", 2},
+        {"hidden_size", 64},
+        {"num_attention_heads", 4},
+        {"num_key_value_heads", 4},
+        {"head_dim", 16},
+        {"intermediate_size", 128},
+        {"patch_size", 4},
+        {"pooling_kernel_size", 2},
+        {"position_embedding_size", 32},
+        {"default_output_length", 16},
+        {"rms_norm_eps", 1.0e-6},
+        {"rope_parameters", {{"rope_type", rope_type}, {"rope_theta", 100.0}}},
+        {"standardize", true},
+        {"use_clipped_linears", use_clipped_linears},
+    };
+    write_text_file(dir / "config.json", cfg.dump(2));
+}
+
+TEST(WarpConvertGemma4VisionTest, ConvertsMultimodalVisionRoundtrip) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_moe_vision_tensors();
+    StringMap<const SyntheticTensor*> by_name;
+    for (const SyntheticTensor& t : tensors) {
+        by_name.emplace(t.name, &t);
+    }
+
+    // 1. Fused projections (default, rope_type="default").
+    {
+        const auto ckpt_dir = tmp.path / "moe_vis_fused_ckpt";
+        write_synthetic_gemma4_moe_vision_checkpoint(ckpt_dir, tensors, "default");
+        const auto out_warp = tmp.path / "moe_vis_fused.warp";
+
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_warp;
+        opts.num_threads = 2U;
+        const auto conv = convert_hf_to_warp(opts);
+        ASSERT_TRUE(conv.ok()) << conv.error;
+        // 8 base MoE sections + 1 vision section = 9 sections.
+        EXPECT_EQ(conv.value->section_count, 9U);
+        // 36 base MoE tensors + (5 non-layer + 2 * 10 fused layer tensors = 25) = 61 tensors.
+        EXPECT_EQ(conv.value->tensor_count, 61U);
+
+        ASSERT_TRUE(verify_warp_file(out_warp, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full =
+            verify_warp_file(out_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+        auto wf_res = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        const WarpFile& wf = *wf_res.value;
+        const SectionEntry* vis_sec = wf.find_section(kSectionVision);
+        ASSERT_NE(vis_sec, nullptr);
+        EXPECT_EQ(vis_sec->alignment, kWarpAlign2M);
+        EXPECT_EQ(vis_sec->size % kWarpPlaneAlign, 0ULL);
+
+        auto meta_text = wf.read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_TRUE(meta.at("capabilities").at("vision").get<bool>());
+        EXPECT_EQ(meta.at("modalities"), nlohmann::json::array({"text", "image"}));
+        EXPECT_EQ(meta.at("footprint").at(std::string(kSectionVision)).get<uint64_t>(),
+                  vis_sec->size);
+
+        const nlohmann::json& vc = meta.at("vision_config");
+        EXPECT_EQ(vc.at("num_layers").get<uint32_t>(), 2U);
+        EXPECT_EQ(vc.at("hidden_size").get<uint32_t>(), 64U);
+        EXPECT_EQ(vc.at("num_heads").get<uint32_t>(), 4U);
+        EXPECT_EQ(vc.at("num_kv_heads").get<uint32_t>(), 4U);
+        EXPECT_EQ(vc.at("head_dim").get<uint32_t>(), 16U);
+        EXPECT_EQ(vc.at("intermediate_size").get<uint32_t>(), 128U);
+        EXPECT_EQ(vc.at("patch_size").get<uint32_t>(), 4U);
+        EXPECT_EQ(vc.at("pooling_kernel_size").get<uint32_t>(), 2U);
+        EXPECT_EQ(vc.at("max_soft_tokens").get<uint32_t>(), 16U);
+        EXPECT_DOUBLE_EQ(vc.at("rope_theta").get<double>(), 100.0);
+        EXPECT_TRUE(vc.at("standardize").get<bool>());
+        EXPECT_FALSE(vc.at("use_clipped_linears").get<bool>());
+        EXPECT_EQ(vc.at("vision_out_dim").get<uint32_t>(), 128U);
+        EXPECT_EQ(vc.at("boi_token_id").get<uint32_t>(), 255999U);
+        EXPECT_EQ(vc.at("image_token_id").get<uint32_t>(), 258880U);
+        EXPECT_EQ(vc.at("eoi_token_id").get<uint32_t>(), 258882U);
+        EXPECT_TRUE(vc.at("fused_projections").get<bool>());
+        ASSERT_EQ(vc.at("layer_offsets").size(), 2U);
+        ASSERT_EQ(vc.at("layer_sizes").size(), 2U);
+        const uint64_t non_layer_bytes = vc.at("non_layer_bytes").get<uint64_t>();
+        EXPECT_EQ(non_layer_bytes % kWarpPlaneAlign, 0ULL);
+        EXPECT_EQ(vc.at("layer_offsets")[0].get<uint64_t>(), non_layer_bytes);
+        EXPECT_EQ(vc.at("layer_sizes")[0].get<uint64_t>(), vc.at("layer_sizes")[1].get<uint64_t>());
+        EXPECT_EQ(vc.at("max_layer_bytes").get<uint64_t>(),
+                  vc.at("layer_sizes")[0].get<uint64_t>());
+        EXPECT_EQ(vc.at("layer_offsets")[1].get<uint64_t>() +
+                      vc.at("layer_sizes")[1].get<uint64_t>(),
+                  vis_sec->size);
+
+        // Bit-exact BF16 verification of non-layer, fused QKV, fused gate_up, and single projs.
+        auto idx_res = wf.load_tensor_index();
+        ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+        auto vis_bytes_res = wf.read_section_bytes(kSectionVision);
+        ASSERT_TRUE(vis_bytes_res.ok()) << vis_bytes_res.error;
+        const std::vector<std::byte>& vis_bytes = *vis_bytes_res.value;
+
+        const WarpTensorDesc* qkv0 =
+            idx_res.value->find("model.vision_tower.encoder.layers.0.self_attn.qkv_proj.weight");
+        ASSERT_NE(qkv0, nullptr);
+        EXPECT_EQ(qkv0->codec, WarpCodec::BF16);
+        ASSERT_EQ(qkv0->fused_slices.size(), 3U);
+        const std::array<std::string_view, 3> qkv_src_names{
+            "model.vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight",
+            "model.vision_tower.encoder.layers.0.self_attn.k_proj.linear.weight",
+            "model.vision_tower.encoder.layers.0.self_attn.v_proj.linear.weight",
+        };
+        uint64_t byte_cursor = qkv0->data_offset;
+        for (const std::string_view src_name : qkv_src_names) {
+            const SyntheticTensor& src = *by_name.at(std::string(src_name));
+            EXPECT_EQ(std::memcmp(vis_bytes.data() + byte_cursor, src.raw_bytes.data(),
+                                  src.raw_bytes.size()),
+                      0)
+                << src_name;
+            byte_cursor += src.raw_bytes.size();
+        }
+
+        const WarpTensorDesc* gu1 =
+            idx_res.value->find("model.vision_tower.encoder.layers.1.mlp.gate_up_proj.weight");
+        ASSERT_NE(gu1, nullptr);
+        ASSERT_EQ(gu1->fused_slices.size(), 2U);
+        const SyntheticTensor& g1 =
+            *by_name.at("model.vision_tower.encoder.layers.1.mlp.gate_proj.linear.weight");
+        const SyntheticTensor& u1 =
+            *by_name.at("model.vision_tower.encoder.layers.1.mlp.up_proj.linear.weight");
+        EXPECT_EQ(std::memcmp(vis_bytes.data() + gu1->data_offset, g1.raw_bytes.data(),
+                              g1.raw_bytes.size()),
+                  0);
+        EXPECT_EQ(std::memcmp(vis_bytes.data() + gu1->data_offset + g1.raw_bytes.size(),
+                              u1.raw_bytes.data(), u1.raw_bytes.size()),
+                  0);
+
+        const WarpTensorDesc* emb_vis =
+            idx_res.value->find("model.embed_vision.embedding_projection.weight");
+        ASSERT_NE(emb_vis, nullptr);
+        const SyntheticTensor& emb_src =
+            *by_name.at("model.embed_vision.embedding_projection.weight");
+        EXPECT_EQ(std::memcmp(vis_bytes.data() + emb_vis->data_offset, emb_src.raw_bytes.data(),
+                              emb_src.raw_bytes.size()),
+                  0);
+    }
+
+    // 2. rope_type="axial" roundtrip (always fused QKV + gate_up).
+    {
+        const auto ckpt_dir = tmp.path / "moe_vis_axial_ckpt";
+        write_synthetic_gemma4_moe_vision_checkpoint(ckpt_dir, tensors, "axial");
+        const auto out_warp = tmp.path / "moe_vis_axial.warp";
+
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_warp;
+        opts.num_threads = 2U;
+        const auto conv = convert_hf_to_warp(opts);
+        ASSERT_TRUE(conv.ok()) << conv.error;
+        EXPECT_EQ(conv.value->tensor_count, 61U);
+
+        const VerifyReport full =
+            verify_warp_file(out_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+        auto wf_res = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        auto meta_text = wf_res.value->read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_TRUE(meta.at("vision_config").at("fused_projections").get<bool>());
+    }
+}
+
+TEST(WarpConvertGemma4VisionTest, RejectsNonFiniteMissingEmbedVisionAndBadVisionConfig) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_moe_vision_tensors();
+
+    // 1. Non-finite BF16 (NaN) inside a fused vision tensor fails cleanly and cleans up output.
+    {
+        std::vector<SyntheticTensor> nan_tensors = tensors;
+        for (SyntheticTensor& t : nan_tensors) {
+            if (t.name == "model.vision_tower.encoder.layers.0.self_attn.k_proj.linear.weight") {
+                const uint16_t bf16_nan = 0x7FC0U;
+                std::memcpy(t.raw_bytes.data(), &bf16_nan, sizeof(bf16_nan));
+                break;
+            }
+        }
+        const auto dir = tmp.path / "vis_nan";
+        write_synthetic_gemma4_moe_vision_checkpoint(dir, nan_tensors);
+        const auto out = tmp.path / "vis_nan.warp";
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = out;
+        opts.num_threads = 2U;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("non-finite BF16"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(out));
+    }
+
+    // 2. Missing model.embed_vision.embedding_projection.weight fails conversion cleanly.
+    {
+        const auto dir = tmp.path / "vis_missing_embed";
+        write_synthetic_gemma4_moe_vision_checkpoint(
+            dir, drop_synthetic_tensor(tensors, "model.embed_vision.embedding_projection.weight"));
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "vis_missing_embed.warp";
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("embedding_projection.weight"), std::string::npos) << res.error;
+    }
+
+    // 3. Unsupported rope_type and use_clipped_linears=true fail cleanly.
+    {
+        const auto dir = tmp.path / "vis_bad_rope";
+        write_synthetic_gemma4_moe_vision_checkpoint(dir, tensors, "linear");
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "vis_bad_rope.warp";
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+    {
+        const auto dir = tmp.path / "vis_clipped";
+        write_synthetic_gemma4_moe_vision_checkpoint(dir, tensors, "default", true);
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "vis_clipped.warp";
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+
+    // 4. Invalid or mismatched vision_config.num_key_value_heads fails strictly (no silent
+    //    fallback to num_heads), while omitting num_key_value_heads defaults cleanly to num_heads.
+    {
+        const auto dir = tmp.path / "vis_kv_heads";
+        write_synthetic_gemma4_moe_vision_checkpoint(dir, tensors);
+        const nlohmann::json base_cfg = load_json_file(dir / "config.json");
+
+        for (const auto& [tag, bad_val] :
+             std::array<std::pair<std::string_view, nlohmann::json>, 4>{
+                 {{"zero", 0}, {"neg", -1}, {"str", "4"}, {"mismatch", 2}}}) {
+            nlohmann::json cfg = base_cfg;
+            cfg["vision_config"]["num_key_value_heads"] = bad_val;
+            write_text_file(dir / "config.json", cfg.dump(2));
+            ConvertOptions opts;
+            opts.input_dir = dir;
+            opts.output_path = tmp.path / ("vis_kv_" + std::string(tag) + ".warp");
+            const auto res = convert_hf_to_warp(opts);
+            EXPECT_FALSE(res.ok()) << tag;
+            EXPECT_NE(res.error.find("num_key_value_heads"), std::string::npos)
+                << tag << ": " << res.error;
+        }
+
+        // Omitting num_key_value_heads defaults cleanly to num_attention_heads and persists it.
+        nlohmann::json omitted_cfg = base_cfg;
+        omitted_cfg["vision_config"].erase("num_key_value_heads");
+        write_text_file(dir / "config.json", omitted_cfg.dump(2));
+        const auto out_ok = tmp.path / "vis_kv_omitted.warp";
+        ConvertOptions ok_opts;
+        ok_opts.input_dir = dir;
+        ok_opts.output_path = out_ok;
+        const auto ok_res = convert_hf_to_warp(ok_opts);
+        ASSERT_TRUE(ok_res.ok()) << ok_res.error;
+        auto wf_res = WarpFile::open(out_ok);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        auto meta_text = wf_res.value->read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_EQ(meta.at("vision_config").at("num_kv_heads").get<uint32_t>(), 4U);
+    }
+}
+
 } // namespace
 } // namespace warp

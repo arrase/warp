@@ -15,7 +15,9 @@ dependencies = [
 
 [project.optional-dependencies]
 hf = [
+    "pillow>=10.0,<=12.3",
     "torch",
+    "torchvision",
     "transformers",
     "torchaudio",
 ]

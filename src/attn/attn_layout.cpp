@@ -353,7 +353,40 @@ bool is_supported_phase06_head_dim(int head_dim) noexcept {
 }
 
 bool is_supported_phase11_nonpaged_head_dim(int head_dim) noexcept {
-    return head_dim == 256;
+    return head_dim == 64 || head_dim == 80 || head_dim == 256;
+}
+
+bool is_supported_nonpaged_unpad_head_dim(int head_dim, int unpadded_head_dim) noexcept {
+    if (!is_supported_phase11_nonpaged_head_dim(head_dim)) {
+        return false;
+    }
+    if (unpadded_head_dim == 0 || unpadded_head_dim == head_dim) {
+        return true;
+    }
+    return head_dim == 80 && unpadded_head_dim == 72;
+}
+
+warp_status_t validate_nonpaged_tile_slice(int total_tiles, int tile_offset,
+                                           int num_q_tiles) noexcept {
+    if (total_tiles <= 0 || tile_offset < 0 || num_q_tiles <= 0 || tile_offset >= total_tiles ||
+        num_q_tiles > (total_tiles - tile_offset)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    return WARP_OK;
+}
+
+warp_status_t validate_attn_bidir_spans(std::span<const AttnBidirSpan> spans, int kv_len) noexcept {
+    if (kv_len < 0) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    int32_t prev_end = 0;
+    for (const AttnBidirSpan& s : spans) {
+        if (s.start < prev_end || s.end <= s.start || s.end > kv_len) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        prev_end = s.end;
+    }
+    return WARP_OK;
 }
 
 warp_status_t validate_attn_layer_config(const AttnLayerConfig& cfg) noexcept {

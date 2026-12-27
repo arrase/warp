@@ -142,6 +142,9 @@ jobs:
           cmake -DTARGET_FILE=build/libwarp_kernels_moe_gpu.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_kernels_moe_sm120a.a -DEXPECTED_ARCH=sm_120a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_attn.a -P cmake/check_kernel_stack.cmake
+          cmake -DTARGET_FILE=build/libwarp_attn_nonpaged.a -P cmake/check_kernel_stack.cmake
+          cmake -DTARGET_FILE=build/libwarp_gemma4_vit.a -P cmake/check_kernel_stack.cmake
+          cmake -DTARGET_FILE=build/libwarp_model_gemma4_26b.a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_gdn.a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_sampling_gpu.a -P cmake/check_kernel_stack.cmake
           cmake -DTARGET_FILE=build/libwarp_speculative_mtp.a -DEXPECTED_ARCH=sm_120 -P cmake/check_kernel_stack.cmake
@@ -168,6 +171,9 @@ jobs:
             build/libwarp_kernels_moe_gpu.a \
             build/libwarp_kernels_moe_sm120a.a \
             build/libwarp_attn.a \
+            build/libwarp_attn_nonpaged.a \
+            build/libwarp_gemma4_vit.a \
+            build/libwarp_model_gemma4_26b.a \
             build/libwarp_gdn.a \
             build/libwarp_sampling_gpu.a \
             build/libwarp_speculative_mtp.a \

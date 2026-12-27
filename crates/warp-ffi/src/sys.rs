@@ -16,6 +16,7 @@ pub const WARP_MODEL_ID_MAX_LEN: usize = 128;
 pub const WARP_MAX_TOP_LOGPROBS: usize = 20;
 pub const WARP_EVENT_SIZE_BYTES: usize = 64;
 pub const WARP_CLASSIFY_PAYLOAD_MAGIC: u32 = 0x5743_4C53;
+pub const WARP_MEDIA_PAYLOAD_MAGIC: u32 = 0x574D_4544;
 
 pub const WARP_ENGINE_FLAG_NONE: u32 = 0;
 
@@ -31,6 +32,7 @@ pub const WARP_REQ_FLAG_PROMPT_OPENS_THOUGHT: u32 = 1 << 1;
 pub const WARP_REQ_FLAG_GRAMMAR_AFTER_THOUGHT: u32 = 1 << 2;
 pub const WARP_REQ_FLAG_USE_PREFIX_CACHE: u32 = 1 << 3;
 pub const WARP_REQ_FLAG_GRAMMAR_LAZY_TOOL_TRIGGER: u32 = 1 << 4;
+pub const WARP_REQ_FLAG_MULTIMODAL_PAYLOAD: u32 = 1 << 5;
 
 pub const WARP_EVENT_FLAG_NONE: u16 = 0;
 pub const WARP_EVENT_FLAG_FINISHED: u16 = 1 << 0;
@@ -159,6 +161,23 @@ pub use warp_speculative_mode_t::*;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum warp_vision_mode_t {
+    WARP_VISION_MODE_AUTO = 0,
+    WARP_VISION_MODE_VRAM = 1,
+    WARP_VISION_MODE_ENCODER_REGION = 2,
+    WARP_VISION_MODE_DISABLED = 3,
+}
+pub use warp_vision_mode_t::*;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum warp_media_kind_t {
+    WARP_MEDIA_IMAGE_RGB8 = 1,
+}
+pub use warp_media_kind_t::*;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum warp_model_priority_t {
     WARP_MODEL_PRIORITY_AUTO = 0,
     WARP_MODEL_PRIORITY_P0_ULTRA = 1,
@@ -189,6 +208,7 @@ pub enum warp_infeasible_reason_t {
     WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC = 5,
     WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE = 6,
     WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE = 7,
+    WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE = 8,
 }
 pub use warp_infeasible_reason_t::*;
 
@@ -451,10 +471,14 @@ pub struct warp_feasibility_t {
     pub host_ram_bytes: u64,
     pub ram_deficit_bytes: u64,
     pub vram_moe_budget_bytes: u64,
+    pub vram_vision_bytes: u64,
+    pub pinned_vision_bytes: u64,
+    pub recommended_vision_mode: u32,
+    pub reserved_v17: u32,
 }
 
 const _: () =
-    assert!(size_of::<warp_feasibility_t>() == 152 && align_of::<warp_feasibility_t>() == 8);
+    assert!(size_of::<warp_feasibility_t>() == 176 && align_of::<warp_feasibility_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -472,6 +496,8 @@ pub struct warp_model_config_t {
     pub speculative: u32,
     pub priority: u32,
     pub moe_vram_budget_bytes: u64,
+    pub vision_mode: u32,
+    pub reserved_v17: u32,
 }
 
 impl Default for warp_model_config_t {
@@ -490,12 +516,14 @@ impl Default for warp_model_config_t {
             speculative: WARP_SPECULATIVE_AUTO as u32,
             priority: WARP_MODEL_PRIORITY_AUTO as u32,
             moe_vram_budget_bytes: 0,
+            vision_mode: WARP_VISION_MODE_AUTO as u32,
+            reserved_v17: 0,
         }
     }
 }
 
 const _: () =
-    assert!(size_of::<warp_model_config_t>() == 64 && align_of::<warp_model_config_t>() == 8);
+    assert!(size_of::<warp_model_config_t>() == 72 && align_of::<warp_model_config_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -514,6 +542,10 @@ pub struct warp_model_load_result_t {
     pub vram_kv_budget_bytes: u64,
     pub pinned_ram_bytes: u64,
     pub feasibility: warp_feasibility_t,
+    pub vision_mode: u32,
+    pub reserved_v17: u32,
+    pub vram_vision_bytes: u64,
+    pub pinned_vision_bytes: u64,
 }
 
 impl Default for warp_model_load_result_t {
@@ -533,12 +565,16 @@ impl Default for warp_model_load_result_t {
             vram_kv_budget_bytes: 0,
             pinned_ram_bytes: 0,
             feasibility: warp_feasibility_t::default(),
+            vision_mode: WARP_VISION_MODE_AUTO as u32,
+            reserved_v17: 0,
+            vram_vision_bytes: 0,
+            pinned_vision_bytes: 0,
         }
     }
 }
 
 const _: () = assert!(
-    size_of::<warp_model_load_result_t>() == 216 && align_of::<warp_model_load_result_t>() == 8
+    size_of::<warp_model_load_result_t>() == 264 && align_of::<warp_model_load_result_t>() == 8
 );
 
 #[repr(C)]
@@ -579,6 +615,10 @@ pub struct warp_model_info_t {
     pub vram_moe_bytes: u64,
     pub moe_hot_experts: u32,
     pub moe_total_experts: u32,
+    pub vision_mode: u32,
+    pub has_vision: u32,
+    pub vram_vision_bytes: u64,
+    pub pinned_vision_bytes: u64,
 }
 
 impl Default for warp_model_info_t {
@@ -591,7 +631,7 @@ impl Default for warp_model_info_t {
 }
 
 const _: () =
-    assert!(size_of::<warp_model_info_t>() == 320 && align_of::<warp_model_info_t>() == 8);
+    assert!(size_of::<warp_model_info_t>() == 344 && align_of::<warp_model_info_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -673,6 +713,55 @@ impl Default for warp_classify_payload_header_t {
 }
 
 const _: () = assert!(size_of::<warp_classify_payload_header_t>() == 48);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct warp_media_payload_header_t {
+    pub struct_size: u32,
+    pub magic: u32,
+    pub token_count: u32,
+    pub item_count: u32,
+    pub tokens_byte_offset: u32,
+    pub items_byte_offset: u32,
+    pub total_payload_bytes: u64,
+}
+
+impl Default for warp_media_payload_header_t {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            magic: WARP_MEDIA_PAYLOAD_MAGIC,
+            token_count: 0,
+            item_count: 0,
+            tokens_byte_offset: 0,
+            items_byte_offset: 0,
+            total_payload_bytes: 0,
+        }
+    }
+}
+
+const _: () = assert!(
+    size_of::<warp_media_payload_header_t>() == 32
+        && align_of::<warp_media_payload_header_t>() == 8
+);
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct warp_media_item_desc_t {
+    pub kind: u32,
+    pub token_offset: u32,
+    pub token_count: u32,
+    pub dim0: u32,
+    pub dim1: u32,
+    pub dim2: u32,
+    pub byte_offset: u64,
+    pub byte_length: u64,
+    pub content_hash_lo: u64,
+    pub content_hash_hi: u64,
+}
+
+const _: () =
+    assert!(size_of::<warp_media_item_desc_t>() == 56 && align_of::<warp_media_item_desc_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -836,6 +925,10 @@ pub struct warp_engine_metrics_t {
     pub moe_gpu_time_us: u64,
     pub moe_cpu_time_us: u64,
     pub moe_cold_experts_total: u64,
+    pub vision_images_total: u64,
+    pub vision_encode_time_us: u64,
+    pub encoder_borrow_count: u64,
+    pub encoder_borrow_time_us: u64,
 }
 
 impl Default for warp_engine_metrics_t {
@@ -848,7 +941,7 @@ impl Default for warp_engine_metrics_t {
 }
 
 const _: () =
-    assert!(size_of::<warp_engine_metrics_t>() == 368 && align_of::<warp_engine_metrics_t>() == 8);
+    assert!(size_of::<warp_engine_metrics_t>() == 400 && align_of::<warp_engine_metrics_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -888,6 +981,9 @@ pub struct warp_feasibility_model_spec_t {
     pub moe_num_experts: u32,
     pub moe_blob_stride_bytes: u64,
     pub vram_drafter_bytes: u64,
+    pub vision_bytes: u64,
+    pub vision_encoder_borrow_pages: u32,
+    pub reserved_v17: u32,
 }
 
 impl Default for warp_feasibility_model_spec_t {
@@ -900,7 +996,7 @@ impl Default for warp_feasibility_model_spec_t {
 }
 
 const _: () = assert!(
-    size_of::<warp_feasibility_model_spec_t>() == 168
+    size_of::<warp_feasibility_model_spec_t>() == 184
         && align_of::<warp_feasibility_model_spec_t>() == 8
 );
 

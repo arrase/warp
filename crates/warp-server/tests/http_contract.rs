@@ -26,8 +26,8 @@ use warp_server::{
 };
 use warp_tokenizer::TokenizerError;
 use warp_tokenizer::gemma4::{
-    ChatMessage, CompiledGrammar, ContentPart, Gemma4Template, MessageContent, RenderOptions,
-    ResponseFormat, ToolChoice, ToolDefinition, ToolFunctionDefinition,
+    ChatMessage, CompiledGrammar, ContentPart, Gemma4Template, ImageUrlPart, MessageContent,
+    RenderOptions, ResponseFormat, ToolChoice, ToolDefinition, ToolFunctionDefinition,
 };
 
 struct StubModel {
@@ -119,6 +119,7 @@ impl ModelHandle for StubModel {
         Ok(PreparedPrompt {
             prompt_tokens: vec![2, 10, 11, 12],
             prompt_opens_thought: false,
+            image_spans: Vec::new(),
             grammar: CompiledGrammar {
                 matcher: None,
                 lazy_tool_trigger: false,
@@ -178,6 +179,10 @@ impl MockBackend {
             vram_moe_bytes: 8_589_934_592,
             moe_hot_experts: 2800,
             moe_total_experts: 3840,
+            vision_mode: sys::WARP_VISION_MODE_ENCODER_REGION as u32,
+            has_vision: true,
+            vram_vision_bytes: 0,
+            pinned_vision_bytes: 1_145_588_832,
         };
         let metrics = sys::warp_engine_metrics_t {
             decode_steps: 42,
@@ -203,6 +208,10 @@ impl MockBackend {
             moe_gpu_time_us: 9000,
             moe_cpu_time_us: 6000,
             moe_cold_experts_total: 240,
+            vision_images_total: 7,
+            vision_encode_time_us: 12_345,
+            encoder_borrow_count: 4,
+            encoder_borrow_time_us: 8_900,
             ..Default::default()
         };
         Arc::new(Self {
@@ -783,6 +792,10 @@ async fn ops_answer_now_404_models_and_metrics_render_all_23_engine_fields() {
         "warp_engine_moe_gpu_time_us_total 9000",
         "warp_engine_moe_cpu_time_us_total 6000",
         "warp_engine_moe_cold_experts_total 240",
+        "warp_engine_vision_images_total 7",
+        "warp_engine_vision_encode_time_us_total 12345",
+        "warp_engine_encoder_borrow_count 4",
+        "warp_engine_encoder_borrow_time_us_total 8900",
         "warp_model_residency{model=\"gemma4:12b-it-qat\"} 1",
         "warp_model_vram_kv_budget_bytes{model=\"gemma4:12b-it-qat\"} 2684354560",
         "warp_model_vram_gdn_bytes{model=\"gemma4:12b-it-qat\"} 0",
@@ -791,6 +804,10 @@ async fn ops_answer_now_404_models_and_metrics_render_all_23_engine_fields() {
         "warp_model_vram_moe_bytes{model=\"gemma4:12b-it-qat\"} 8589934592",
         "warp_model_moe_hot_experts{model=\"gemma4:12b-it-qat\"} 2800",
         "warp_model_moe_total_experts{model=\"gemma4:12b-it-qat\"} 3840",
+        "warp_model_vision_mode{model=\"gemma4:12b-it-qat\"} 2",
+        "warp_model_has_vision{model=\"gemma4:12b-it-qat\"} 1",
+        "warp_model_vram_vision_bytes{model=\"gemma4:12b-it-qat\"} 0",
+        "warp_model_pinned_vision_bytes{model=\"gemma4:12b-it-qat\"} 1145588832",
         "warp_http_active_requests",
     ] {
         assert!(
@@ -1730,13 +1747,50 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
     r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
         kind: "image_url".to_owned(),
         text: None,
+        image_url: None,
     }]));
     assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
 
     let mut r = minimal_chat_req();
     r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
+        kind: "image_url".to_owned(),
+        text: None,
+        image_url: Some(ImageUrlPart {
+            url: "   ".to_owned(),
+            detail: None,
+        }),
+    }]));
+    assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
+
+    let mut r = minimal_chat_req();
+    r.messages[0].role = "assistant".to_owned();
+    r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
+        kind: "image_url".to_owned(),
+        text: None,
+        image_url: Some(ImageUrlPart {
+            url: "data:image/png;base64,AAAA".to_owned(),
+            detail: None,
+        }),
+    }]));
+    assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
+
+    let mut r = minimal_chat_req();
+    r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
+        kind: "image_url".to_owned(),
+        text: None,
+        image_url: Some(ImageUrlPart {
+            url: "data:image/png;base64,AAAA".to_owned(),
+            detail: None,
+        }),
+    }]));
+    assert!(r.validate().is_ok());
+    assert!(r.has_image_parts());
+
+    let mut r = minimal_chat_req();
+    r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
         kind: "text".to_owned(),
         text: None,
+        image_url: None,
     }]));
     assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
 
@@ -1744,8 +1798,10 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
     r.messages[0].content = Some(MessageContent::Parts(vec![ContentPart {
         kind: "text".to_owned(),
         text: Some("ok part".to_owned()),
+        image_url: None,
     }]));
     assert!(r.validate().is_ok());
+    assert!(!r.has_image_parts());
 
     let mut r = minimal_chat_req();
     r.n = Some(2);
@@ -1936,10 +1992,12 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
             ContentPart {
                 kind: "text".to_owned(),
                 text: Some("part".to_owned()),
+                image_url: None,
             },
             ContentPart {
                 kind: "text".to_owned(),
                 text: None,
+                image_url: None,
             },
         ])),
         name: None,
@@ -1949,7 +2007,26 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
         reasoning_content: Some("r2".to_owned()),
     });
     rich.tools = Some(vec![sample_tool("weather")]);
-    assert!(rich.approx_input_bytes() > 80);
+    let base_bytes = rich.approx_input_bytes();
+    assert!(base_bytes > 80);
+
+    rich.messages.push(ChatMessage {
+        role: "user".to_owned(),
+        content: Some(MessageContent::Parts(vec![ContentPart {
+            kind: "image_url".to_owned(),
+            text: None,
+            image_url: Some(ImageUrlPart {
+                url: "data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
+                detail: None,
+            }),
+        }])),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+        reasoning: None,
+        reasoning_content: None,
+    });
+    assert!(rich.approx_input_bytes() >= base_bytes + 62);
 
     assert!(ChunkDelta::default().is_empty());
     let usage = Usage::new(10, 20, 4, 8);

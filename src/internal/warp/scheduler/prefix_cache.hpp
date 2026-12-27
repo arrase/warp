@@ -30,6 +30,10 @@ struct PrefixHashHasher {
 [[nodiscard]] PrefixHash hash_prefix_super_block(PrefixHash parent,
                                                  std::span<const int32_t> tokens) noexcept;
 
+[[nodiscard]] PrefixHash
+hash_prefix_super_block(PrefixHash parent, std::span<const int32_t> tokens, int32_t block_start,
+                        std::span<const MediaSpanDesc> media_spans) noexcept;
+
 struct PrefixCacheConfig {
     int swa_layers = 0;
     int global_layers = 0;
@@ -104,8 +108,11 @@ class PrefixCache {
 
     // Looks up largest aligned hit <= prompt_tokens.size() - 1 with intact trailing SWA window.
     // Pins matched Global and live-window SWA super-blocks into out_state.
+    // Clamps any hit that falls strictly inside a MediaSpanDesc down to <= span.token_offset
+    // aligned to align_tokens().
     [[nodiscard]] int lookup_and_pin(std::span<const int32_t> prompt_tokens,
-                                     SequenceKvState& out_state);
+                                     SequenceKvState& out_state,
+                                     std::span<const MediaSpanDesc> media_spans = {});
 
     // Allocates physical KV blocks covering token positions [start_pos, start_pos + count).
     // Guarantees shared blocks (ref_count > 1) are never mutated in-place (Static Ring + CoW).
@@ -132,9 +139,9 @@ class PrefixCache {
                                                int committed_kv_len) noexcept;
 
     // Publishes completed align_tokens-aligned Global & live-window SWA super-blocks.
-    [[nodiscard]] warp_status_t publish_prefix_blocks(SequenceKvState& seq,
-                                                      std::span<const int32_t> tokens,
-                                                      int published_upto);
+    [[nodiscard]] warp_status_t
+    publish_prefix_blocks(SequenceKvState& seq, std::span<const int32_t> tokens, int published_upto,
+                          std::span<const MediaSpanDesc> media_spans = {});
 
     // Releases all blocks owned by seq and unpins its cache references (moving unpinned to LRU).
     void release_sequence(SequenceKvState& seq);

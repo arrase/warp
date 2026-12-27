@@ -230,6 +230,13 @@ struct GemmSm120aBenchOptions {
     std::vector<uint64_t> m_values;
 };
 
+struct VisionBenchOptions {
+    std::string file_path;
+    int device_index = 0;
+    int warmup = 10;
+    int iters = 50;
+};
+
 struct BenchCliParseResult {
     BenchCliOptions options;
     std::string error;
@@ -295,6 +302,7 @@ parse_l2_case_filter(std::string_view csv, std::string_view model_id = "gemma4:1
 [[nodiscard]] BenchResult run_gemm_ref_bench(const GemmRefBenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_int4_bench(const GemmInt4BenchOptions& options);
 [[nodiscard]] BenchResult run_gemm_sm120a_bench(const GemmSm120aBenchOptions& options);
+[[nodiscard]] BenchResult run_vision_bench(const VisionBenchOptions& options);
 [[nodiscard]] BenchResult run_l2_bench(const BenchCliOptions& options);
 
 } // namespace warp

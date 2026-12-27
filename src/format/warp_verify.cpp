@@ -551,9 +551,196 @@ void verify_meta_drafter(const nlohmann::json& doc, std::span<const SectionEntry
     verify_meta_drafter_scalars_and_codecs(dr, errors);
 }
 
+struct VerifiedVisionMeta {
+    uint64_t num_layers = 0ULL;
+    uint64_t non_layer_bytes = 0ULL;
+    bool standardize = false;
+    std::vector<uint64_t> layer_offsets;
+    std::vector<uint64_t> layer_sizes;
+};
+
+void verify_meta_vision_absent(const nlohmann::json& doc, std::vector<std::string>& errors) {
+    if (const auto vis_it = doc.find("vision_config"); vis_it != doc.end() && !vis_it->is_null()) {
+        errors.emplace_back(
+            "meta section contains 'vision_config' metadata without a 'vision' section");
+    }
+    if (const auto caps_it = doc.find("capabilities");
+        caps_it != doc.end() && caps_it->is_object()) {
+        if (const auto v_it = caps_it->find("vision");
+            v_it != caps_it->end() && v_it->is_boolean() && v_it->get<bool>()) {
+            errors.emplace_back(
+                "meta section capabilities.vision is true without a 'vision' section");
+        }
+    }
+}
+
+void verify_meta_vision_slabs(const nlohmann::json& vc, uint64_t section_size, uint64_t num_layers,
+                              uint64_t non_layer_bytes, uint64_t recorded_max_layer_bytes,
+                              VerifiedVisionMeta& parsed, std::vector<std::string>& errors) {
+    const auto offs_it = vc.find("layer_offsets");
+    const auto sizes_it = vc.find("layer_sizes");
+    if (offs_it == vc.end() || !offs_it->is_array() || offs_it->size() != num_layers ||
+        sizes_it == vc.end() || !sizes_it->is_array() || sizes_it->size() != num_layers) {
+        errors.push_back(std::format(
+            "meta section vision_config.layer_offsets and layer_sizes must be arrays of length {}",
+            num_layers));
+        return;
+    }
+
+    parsed.layer_offsets.reserve(static_cast<size_t>(num_layers));
+    parsed.layer_sizes.reserve(static_cast<size_t>(num_layers));
+    uint64_t prev_end = non_layer_bytes;
+    uint64_t computed_max = 0ULL;
+    for (size_t i = 0; i < static_cast<size_t>(num_layers); ++i) {
+        uint64_t off = 0ULL;
+        uint64_t sz = 0ULL;
+        if (!parse_u64((*offs_it)[i], off) || !parse_u64((*sizes_it)[i], sz) || sz == 0ULL) {
+            errors.push_back(std::format(
+                "meta section vision_config layer {} must have valid non-negative offset and "
+                "positive size",
+                i));
+            return;
+        }
+        if ((off % kWarpPlaneAlign) != 0ULL || (sz % kWarpPlaneAlign) != 0ULL) {
+            errors.push_back(std::format(
+                "meta section vision_config layer {} offset/size must be 256-byte aligned", i));
+            return;
+        }
+        if (off < prev_end || off > section_size || sz > section_size - off) {
+            errors.push_back(std::format(
+                "meta section vision_config layer {} slab [{}, {}) is out of bounds or overlapping "
+                "(section size {})",
+                i, off, off + sz, section_size));
+            return;
+        }
+        parsed.layer_offsets.push_back(off);
+        parsed.layer_sizes.push_back(sz);
+        prev_end = off + sz;
+        computed_max = std::max(computed_max, sz);
+    }
+    if (computed_max == 0ULL || computed_max != recorded_max_layer_bytes) {
+        errors.push_back(std::format(
+            "meta section vision_config.max_layer_bytes ({}) does not match max(layer_sizes) ({})",
+            recorded_max_layer_bytes, computed_max));
+    }
+}
+
+void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry> active_sections,
+                        std::optional<VerifiedVisionMeta>& out_vision_meta,
+                        std::vector<std::string>& errors) {
+    const SectionEntry* vision_sec = find_active_section(active_sections, kSectionVision);
+    if (vision_sec == nullptr) {
+        verify_meta_vision_absent(doc, errors);
+        return;
+    }
+
+    bool has_vision_capability = false;
+    if (const auto caps_it = doc.find("capabilities");
+        caps_it != doc.end() && caps_it->is_object()) {
+        if (const auto v_it = caps_it->find("vision");
+            v_it != caps_it->end() && v_it->is_boolean() && v_it->get<bool>()) {
+            has_vision_capability = true;
+        }
+    }
+    if (!has_vision_capability) {
+        errors.emplace_back(
+            "meta section capabilities.vision must be true when 'vision' section is present");
+    }
+
+    bool has_image_modality = false;
+    if (const auto mod_it = doc.find("modalities"); mod_it != doc.end() && mod_it->is_array()) {
+        for (const nlohmann::json& item : *mod_it) {
+            if (item.is_string() && item.get_ref<const std::string&>() == "image") {
+                has_image_modality = true;
+                break;
+            }
+        }
+    }
+    if (!has_image_modality) {
+        errors.emplace_back(
+            "meta section modalities must include 'image' when 'vision' section is present");
+    }
+
+    const auto vc_it = doc.find("vision_config");
+    if (vc_it == doc.end() || !vc_it->is_object()) {
+        errors.emplace_back(
+            "meta section 'vision_config' must be a JSON object when 'vision' section is present");
+        return;
+    }
+    const nlohmann::json& vc = *vc_it;
+
+    constexpr std::array<std::string_view, 11> kPosU64Keys = {
+        "num_layers",        "hidden_size",     "num_heads",           "head_dim",
+        "intermediate_size", "patch_size",      "pooling_kernel_size", "max_soft_tokens",
+        "vision_out_dim",    "non_layer_bytes", "max_layer_bytes",
+    };
+    bool dims_ok = true;
+    for (const std::string_view key : kPosU64Keys) {
+        if (!has_valid_u64(vc, key, true)) {
+            errors.push_back(
+                std::format("meta section vision_config.{} must be a positive integer", key));
+            dims_ok = false;
+        }
+    }
+    for (const std::string_view key : {"boi_token_id", "image_token_id", "eoi_token_id"}) {
+        if (!has_valid_u64(vc, key, false)) {
+            errors.push_back(
+                std::format("meta section vision_config.{} must be a non-negative integer", key));
+        }
+    }
+    if (const auto rt_it = vc.find("rope_theta");
+        rt_it == vc.end() || rt_it->is_boolean() || !rt_it->is_number() ||
+        !std::isfinite(rt_it->get<double>()) || rt_it->get<double>() <= 0.0) {
+        errors.emplace_back(
+            "meta section vision_config.rope_theta must be a finite positive number");
+    }
+    const auto std_it = vc.find("standardize");
+    if (std_it == vc.end() || !std_it->is_boolean()) {
+        errors.emplace_back("meta section vision_config.standardize must be a boolean");
+    }
+    if (const auto clip_it = vc.find("use_clipped_linears");
+        clip_it == vc.end() || !clip_it->is_boolean() || clip_it->get<bool>()) {
+        errors.emplace_back("meta section vision_config.use_clipped_linears must be false");
+    }
+    const auto fused_it = vc.find("fused_projections");
+    if (fused_it == vc.end() || !fused_it->is_boolean() || !fused_it->get<bool>()) {
+        errors.emplace_back("meta section vision_config.fused_projections must be true");
+    }
+    if (!dims_ok || std_it == vc.end() || !std_it->is_boolean() || fused_it == vc.end() ||
+        !fused_it->is_boolean() || !fused_it->get<bool>()) {
+        return;
+    }
+
+    uint64_t num_layers = 0ULL;
+    uint64_t non_layer_bytes = 0ULL;
+    uint64_t max_layer_bytes = 0ULL;
+    (void)parse_u64(vc.at("num_layers"), num_layers);
+    (void)parse_u64(vc.at("non_layer_bytes"), non_layer_bytes);
+    (void)parse_u64(vc.at("max_layer_bytes"), max_layer_bytes);
+    if ((non_layer_bytes % kWarpPlaneAlign) != 0ULL || non_layer_bytes > vision_sec->size) {
+        errors.push_back(std::format(
+            "meta section vision_config.non_layer_bytes ({}) must be 256-byte aligned and <= "
+            "vision section size ({})",
+            non_layer_bytes, vision_sec->size));
+        return;
+    }
+
+    VerifiedVisionMeta parsed;
+    parsed.num_layers = num_layers;
+    parsed.non_layer_bytes = non_layer_bytes;
+    parsed.standardize = std_it->get<bool>();
+    const size_t prev_err_count = errors.size();
+    verify_meta_vision_slabs(vc, vision_sec->size, num_layers, non_layer_bytes, max_layer_bytes,
+                             parsed, errors);
+    if (errors.size() == prev_err_count) {
+        out_vision_meta = std::move(parsed);
+    }
+}
+
 void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
                          std::span<const SectionEntry> active_sections,
                          std::optional<size_t>& out_readout_code_count,
+                         std::optional<VerifiedVisionMeta>& out_vision_meta,
                          std::vector<std::string>& errors) {
     auto meta_text = read_section_text_fd(fd, meta_sec);
     if (!meta_text.ok()) {
@@ -582,6 +769,7 @@ void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
     }
     verify_meta_embed_and_readout(doc, active_sections, out_readout_code_count, errors);
     verify_meta_drafter(doc, active_sections, errors);
+    verify_meta_vision(doc, active_sections, out_vision_meta, errors);
     const auto fp_it = doc.find("footprint");
     if (fp_it == doc.end() || !fp_it->is_object()) {
         errors.emplace_back("meta section footprint must be a JSON object");
@@ -649,10 +837,13 @@ find_non_finite_bf16_index(std::span<const std::byte> chunk) noexcept {
     return std::nullopt;
 }
 
-Result<bool> scan_readout_bf16_chunks(int fd, const SectionEntry& readout_sec,
-                                      const WarpTensorDesc& readout_desc,
-                                      std::vector<std::byte>& buf) {
-    const uint64_t total_bytes = readout_desc.data_size;
+Result<bool> scan_bf16_tensor_chunks(int fd, const SectionEntry& sec, const WarpTensorDesc& desc,
+                                     std::string_view label, std::vector<std::byte>& buf) {
+    const uint64_t total_bytes = desc.data_size;
+    if ((total_bytes % sizeof(uint16_t)) != 0ULL) {
+        return Result<bool>::failure(std::format(
+            "{} tensor '{}' byte size {} is not a multiple of 2", label, desc.name, total_bytes));
+    }
     const auto need = static_cast<size_t>(std::min<uint64_t>(kVerifyChunkBytes, total_bytes));
     const size_t chunk_cap = need - (need % sizeof(uint16_t));
     if (chunk_cap == 0U) {
@@ -662,23 +853,24 @@ Result<bool> scan_readout_bf16_chunks(int fd, const SectionEntry& readout_sec,
         buf.resize(chunk_cap);
     }
 
+    const uint64_t base_off = sec.offset + desc.data_offset;
     uint64_t done = 0ULL;
     while (done < total_bytes) {
         const auto chunk = static_cast<size_t>(std::min<uint64_t>(total_bytes - done, chunk_cap));
-        if (int err = 0; !read_exact_pread(fd, buf.data(), chunk, readout_sec.offset + done, err)) {
+        if (int err = 0; !read_exact_pread(fd, buf.data(), chunk, base_off + done, err)) {
             const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
             return Result<bool>::failure(
-                std::format("failed reading readout tensor '{}': {}", readout_desc.name, detail));
+                std::format("failed reading {} tensor '{}': {}", label, desc.name, detail));
         }
         if (const auto hit =
                 find_non_finite_bf16_index(std::span<const std::byte>(buf.data(), chunk));
             hit.has_value()) {
             const uint64_t elem_idx = (done / sizeof(uint16_t)) + hit->elem_index;
-            return Result<bool>::failure(std::format(
-                "readout tensor '{}' contains non-finite BF16 element 0x{:04X} at index {} "
-                "(file offset {})",
-                readout_desc.name, hit->raw_bits, elem_idx,
-                readout_sec.offset + done + (hit->elem_index * sizeof(uint16_t))));
+            return Result<bool>::failure(
+                std::format("{} tensor '{}' contains non-finite BF16 element 0x{:04X} at index {} "
+                            "(file offset {})",
+                            label, desc.name, hit->raw_bits, elem_idx,
+                            base_off + done + (hit->elem_index * sizeof(uint16_t))));
         }
         done += chunk;
     }
@@ -746,7 +938,8 @@ void verify_readout_section(int fd, std::span<const SectionEntry> active_section
         return;
     }
 
-    if (auto res = scan_readout_bf16_chunks(fd, *readout_sec, *readout_desc, buf); !res.ok()) {
+    if (auto res = scan_bf16_tensor_chunks(fd, *readout_sec, *readout_desc, "readout", buf);
+        !res.ok()) {
         errors.push_back(std::move(res.error));
     }
     (void)::posix_fadvise(fd, static_cast<off_t>(readout_sec->offset),
@@ -1084,14 +1277,138 @@ void verify_drafter_mtp_section(std::span<const SectionEntry> active_sections,
     }
 }
 
+void verify_vision_required_tensors(const WarpTensorIndex& index, const VerifiedVisionMeta& vm,
+                                    std::vector<std::string>& errors) {
+    auto require_vision_tensor = [&](std::string_view name, uint64_t range_lo, uint64_t range_hi,
+                                     size_t expected_fused_slices = 0U) {
+        const WarpTensorDesc* desc = index.find(name);
+        if (desc == nullptr || desc->section != kSectionVision) {
+            errors.push_back(std::format("vision section is missing required tensor '{}'", name));
+            return;
+        }
+        if (desc->data_offset < range_lo || desc->data_offset + desc->data_size > range_hi) {
+            errors.push_back(std::format(
+                "vision tensor '{}' [{}, {}) lies outside expected slab [{}, {})", name,
+                desc->data_offset, desc->data_offset + desc->data_size, range_lo, range_hi));
+        }
+        if (expected_fused_slices > 0U && desc->fused_slices.size() != expected_fused_slices) {
+            errors.push_back(std::format("vision tensor '{}' must have {} fused_slices (got {})",
+                                         name, expected_fused_slices, desc->fused_slices.size()));
+        }
+    };
+
+    require_vision_tensor("model.vision_tower.patch_embedder.input_proj.weight", 0ULL,
+                          vm.non_layer_bytes);
+    require_vision_tensor("model.vision_tower.patch_embedder.position_embedding_table", 0ULL,
+                          vm.non_layer_bytes);
+    if (vm.standardize) {
+        require_vision_tensor("model.vision_tower.std_bias", 0ULL, vm.non_layer_bytes);
+        require_vision_tensor("model.vision_tower.std_scale", 0ULL, vm.non_layer_bytes);
+    }
+    require_vision_tensor("model.embed_vision.embedding_projection.weight", 0ULL,
+                          vm.non_layer_bytes);
+
+    for (uint64_t l = 0ULL; l < vm.num_layers; ++l) {
+        const uint64_t lo = vm.layer_offsets[static_cast<size_t>(l)];
+        const uint64_t hi = lo + vm.layer_sizes[static_cast<size_t>(l)];
+        const std::string p = std::format("model.vision_tower.encoder.layers.{}.", l);
+
+        constexpr std::array<std::string_view, 8> kCommonLayerTensors = {
+            "input_layernorm.weight",
+            "self_attn.q_norm.weight",
+            "self_attn.k_norm.weight",
+            "self_attn.o_proj.weight",
+            "post_attention_layernorm.weight",
+            "pre_feedforward_layernorm.weight",
+            "mlp.down_proj.weight",
+            "post_feedforward_layernorm.weight",
+        };
+        for (const std::string_view suffix : kCommonLayerTensors) {
+            require_vision_tensor(p + std::string(suffix), lo, hi);
+        }
+        require_vision_tensor(p + "self_attn.qkv_proj.weight", lo, hi, 3U);
+        require_vision_tensor(p + "mlp.gate_up_proj.weight", lo, hi, 2U);
+    }
+}
+
+void verify_vision_section(int fd, std::span<const SectionEntry> active_sections,
+                           const std::optional<WarpTensorIndex>& index,
+                           const std::optional<VerifiedVisionMeta>& vision_meta, bool full_mode,
+                           std::vector<std::byte>& buf, std::vector<std::string>& errors) {
+    const SectionEntry* vision_sec = find_active_section(active_sections, kSectionVision);
+    if (vision_sec == nullptr) {
+        return;
+    }
+    if (vision_sec->alignment != kWarpAlign2M) {
+        errors.push_back(std::format("vision section must use ALIGN_2M alignment (got {})",
+                                     vision_sec->alignment));
+    }
+    if (!index.has_value()) {
+        if (find_active_section(active_sections, "tensors.index") == nullptr) {
+            errors.emplace_back("vision section requires tensors.index");
+        }
+        return;
+    }
+
+    size_t vision_tensor_count = 0U;
+    for (const WarpTensorDesc& desc : index->tensors) {
+        if (desc.section != kSectionVision) {
+            continue;
+        }
+        ++vision_tensor_count;
+        if (desc.codec != WarpCodec::BF16) {
+            errors.push_back(std::format("vision tensor '{}' must have codec BF16 (got '{}')",
+                                         desc.name, warp_codec_name(desc.codec)));
+        }
+    }
+    if (vision_tensor_count == 0U) {
+        errors.emplace_back("vision section contains no tensors in tensors.index");
+        return;
+    }
+
+    if (vision_meta.has_value()) {
+        verify_vision_required_tensors(*index, *vision_meta, errors);
+    }
+
+    if (!full_mode) {
+        return;
+    }
+
+    const uint64_t sec_end = vision_sec->offset + vision_sec->stored_size;
+    uint64_t evicted_up_to = vision_sec->offset;
+    for (const WarpTensorDesc& desc : index->tensors) {
+        if (desc.section != kSectionVision || desc.codec != WarpCodec::BF16 ||
+            desc.data_offset > vision_sec->size ||
+            desc.data_size > vision_sec->size - desc.data_offset) {
+            continue;
+        }
+        if (auto res = scan_bf16_tensor_chunks(fd, *vision_sec, desc, "vision", buf); !res.ok()) {
+            errors.push_back(std::move(res.error));
+            break;
+        }
+        if (const uint64_t tensor_end = vision_sec->offset + desc.data_offset + desc.data_size;
+            tensor_end > evicted_up_to && (tensor_end - evicted_up_to) >= kVerifyEvictWindowBytes) {
+            (void)::posix_fadvise(fd, static_cast<off_t>(evicted_up_to),
+                                  static_cast<off_t>(tensor_end - evicted_up_to),
+                                  POSIX_FADV_DONTNEED);
+            evicted_up_to = tensor_end;
+        }
+    }
+    if (sec_end > evicted_up_to) {
+        (void)::posix_fadvise(fd, static_cast<off_t>(evicted_up_to),
+                              static_cast<off_t>(sec_end - evicted_up_to), POSIX_FADV_DONTNEED);
+    }
+}
+
 void verify_meta_and_index(int fd, uint32_t arch_id, std::span<const SectionEntry> active_sections,
                            VerifyReport& report, std::optional<WarpTensorIndex>& out_index,
-                           std::optional<size_t>& out_readout_code_count) {
+                           std::optional<size_t>& out_readout_code_count,
+                           std::optional<VerifiedVisionMeta>& out_vision_meta) {
     for (const SectionEntry& sec : active_sections) {
         const std::string_view name = section_entry_name(sec);
         if (name == "meta") {
             verify_meta_section(fd, sec, arch_id, active_sections, out_readout_code_count,
-                                report.errors);
+                                out_vision_meta, report.errors);
         } else if (name == "tensors.index") {
             verify_tensor_index_section(fd, sec, active_sections, report, out_index);
         }
@@ -1486,14 +1803,17 @@ VerifyReport verify_warp_file(const std::filesystem::path& path, const VerifyOpt
 
     std::optional<WarpTensorIndex> parsed_index;
     std::optional<size_t> meta_readout_code_count;
+    std::optional<VerifiedVisionMeta> vision_meta;
     verify_meta_and_index(fd.get(), block.file_header.arch_id, active_sections, report,
-                          parsed_index, meta_readout_code_count);
+                          parsed_index, meta_readout_code_count, vision_meta);
 
     std::vector<std::byte> io_buf;
     verify_readout_section(fd.get(), active_sections, parsed_index, meta_readout_code_count,
                            !options.quick, io_buf, report.errors);
     verify_moe_sections(fd.get(), active_sections, !options.quick, io_buf, report.errors);
     verify_drafter_mtp_section(active_sections, parsed_index, report.errors);
+    verify_vision_section(fd.get(), active_sections, parsed_index, vision_meta, !options.quick,
+                          io_buf, report.errors);
 
     if (!options.quick) {
         (void)::posix_fadvise(fd.get(), 0, 0, POSIX_FADV_SEQUENTIAL);

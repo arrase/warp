@@ -18,6 +18,7 @@ const MAX_TOJSON_INDENT: usize = 16;
 const RAISE_EXCEPTION_PREFIX: &str = "__WARP_RAISE_EXCEPTION__:";
 const GEMMA4_BOS_TOKEN: &str = "<bos>";
 const THOUGHT_OPEN_SUFFIX: &str = "<|channel>thought\n";
+const IMAGE_MARKER: &str = "<|image|>";
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -25,12 +26,21 @@ fn default_function_type() -> String {
     "function".to_owned()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageUrlPart {
+    pub url: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContentPart {
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<ImageUrlPart>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -160,6 +170,7 @@ pub struct RenderOptions {
 pub struct RenderedPrompt {
     pub segments: Vec<PromptSegment>,
     pub prompt_opens_thought: bool,
+    pub image_urls: Vec<String>,
 }
 
 impl RenderedPrompt {
@@ -169,12 +180,14 @@ impl RenderedPrompt {
             .iter()
             .map(|seg| match seg {
                 PromptSegment::Control(s) | PromptSegment::UserText(s) => s.len(),
+                PromptSegment::ImageSlot(_) => IMAGE_MARKER.len(),
             })
             .sum();
         let mut out = String::with_capacity(total);
         for seg in &self.segments {
             match seg {
                 PromptSegment::Control(s) | PromptSegment::UserText(s) => out.push_str(s),
+                PromptSegment::ImageSlot(_) => out.push_str(IMAGE_MARKER),
             }
         }
         out
@@ -236,14 +249,17 @@ impl Gemma4Template {
 
         let prefix = pick_non_colliding_prefix(&self.source, &normalized_messages, tools_slice);
         let mut subst = SentinelTable::new(prefix);
+        let mut image_urls = Vec::new();
 
-        let template_messages = build_template_messages(&normalized_messages, &mut subst);
+        let template_messages =
+            build_template_messages(&normalized_messages, &mut subst, &mut image_urls);
         let template_tools = tools_slice
             .map(|t| build_template_tools(t, &mut subst))
             .transpose()?;
 
         let rendered = self.render_raw(template_messages, template_tools, options)?;
-        let segments = split_on_sentinels(&rendered, &subst)?;
+        let raw_segments = split_on_sentinels(&rendered, &subst)?;
+        let segments = expand_control_image_slots(raw_segments, image_urls.len())?;
         let prompt_opens_thought = matches!(
             segments.last(),
             Some(PromptSegment::Control(s)) if s.ends_with(THOUGHT_OPEN_SUFFIX)
@@ -252,6 +268,7 @@ impl Gemma4Template {
         Ok(RenderedPrompt {
             segments,
             prompt_opens_thought,
+            image_urls,
         })
     }
 
@@ -526,21 +543,48 @@ fn normalize_messages(messages: &[ChatMessage]) -> Result<Vec<NormalizedMessage>
 fn validate_messages_input(messages: &[ChatMessage]) -> Result<(), TokenizerError> {
     for msg in messages {
         validate_role(&msg.role)?;
-        validate_content_parts(msg.content.as_ref())?;
+        if msg.role != "assistant" && msg.tool_calls.as_deref().is_some_and(|tc| !tc.is_empty()) {
+            let role = &msg.role;
+            return Err(TokenizerError::BadRequest(format!(
+                "tool_calls is not supported for role '{role}'"
+            )));
+        }
+        validate_content_parts(&msg.role, msg.content.as_ref())?;
     }
     Ok(())
 }
 
-fn validate_content_parts(content: Option<&MessageContent>) -> Result<(), TokenizerError> {
+fn validate_content_parts(
+    role: &str,
+    content: Option<&MessageContent>,
+) -> Result<(), TokenizerError> {
     let Some(MessageContent::Parts(parts)) = content else {
         return Ok(());
     };
     for part in parts {
-        if part.kind != "text" {
-            return Err(TokenizerError::BadRequest(format!(
-                "unsupported content part type '{}': only 'text' is supported",
-                part.kind
-            )));
+        match part.kind.as_str() {
+            "text" => {}
+            "image_url" => {
+                if role != "user" && role != "tool" {
+                    return Err(TokenizerError::BadRequest(format!(
+                        "content part type 'image_url' is not supported for role '{role}'"
+                    )));
+                }
+                let valid_url = part
+                    .image_url
+                    .as_ref()
+                    .is_some_and(|img| !img.url.trim().is_empty());
+                if !valid_url {
+                    return Err(TokenizerError::BadRequest(
+                        "content part type 'image_url' requires a non-empty image_url.url".into(),
+                    ));
+                }
+            }
+            other => {
+                return Err(TokenizerError::BadRequest(format!(
+                    "unsupported content part type '{other}': only 'text' and 'image_url' are supported"
+                )));
+            }
         }
     }
     Ok(())
@@ -897,6 +941,7 @@ fn strip_thinking(text: &str) -> String {
 fn build_template_messages(
     messages: &[NormalizedMessage],
     subst: &mut SentinelTable,
+    image_urls: &mut Vec<String>,
 ) -> Vec<serde_json::Value> {
     messages
         .iter()
@@ -922,7 +967,11 @@ fn build_template_messages(
                                     "type".to_owned(),
                                     serde_json::Value::String(part.kind.clone()),
                                 );
-                                if let Some(text) = &part.text {
+                                if part.kind == "image_url" {
+                                    if let Some(image_url) = &part.image_url {
+                                        image_urls.push(image_url.url.clone());
+                                    }
+                                } else if let Some(text) = &part.text {
                                     let prepared = prepare_content_text(&msg.role, text);
                                     pmap.insert(
                                         "text".to_owned(),
@@ -1235,6 +1284,48 @@ fn split_on_sentinels(
     }
 
     Ok(segments)
+}
+
+fn expand_control_image_slots(
+    raw_segments: Vec<PromptSegment>,
+    expected_images: usize,
+) -> Result<Vec<PromptSegment>, TokenizerError> {
+    let mut out = Vec::with_capacity(raw_segments.len());
+    let mut next_image_idx = 0usize;
+
+    for seg in raw_segments {
+        match seg {
+            PromptSegment::Control(text) => {
+                let mut rest = text.as_str();
+                while let Some(pos) = rest.find(IMAGE_MARKER) {
+                    if pos > 0 {
+                        push_control(&mut out, &rest[..pos]);
+                    }
+                    if next_image_idx >= expected_images {
+                        return Err(TokenizerError::TemplateRender(format!(
+                            "chat template emitted more image markers than structured image_url parts ({expected_images})"
+                        )));
+                    }
+                    out.push(PromptSegment::ImageSlot(next_image_idx));
+                    next_image_idx += 1;
+                    rest = &rest[pos + IMAGE_MARKER.len()..];
+                }
+                if !rest.is_empty() {
+                    push_control(&mut out, rest);
+                }
+            }
+            PromptSegment::UserText(text) => push_user_text(&mut out, &text),
+            PromptSegment::ImageSlot(idx) => out.push(PromptSegment::ImageSlot(idx)),
+        }
+    }
+
+    if next_image_idx != expected_images {
+        return Err(TokenizerError::BadRequest(format!(
+            "structured image_url count ({expected_images}) does not match template image slots ({next_image_idx})"
+        )));
+    }
+
+    Ok(out)
 }
 
 fn push_control(segments: &mut Vec<PromptSegment>, text: &str) {

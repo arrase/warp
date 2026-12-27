@@ -175,7 +175,10 @@ make_load_result_from_plan(const LoadPlanOutcome& plan,
                            std::optional<warp_residency_t> actual_residency = std::nullopt,
                            std::optional<uint64_t> actual_vram_weights = std::nullopt,
                            std::optional<uint64_t> actual_vram_kv_budget = std::nullopt,
-                           std::optional<uint64_t> actual_pinned_ram = std::nullopt) noexcept {
+                           std::optional<uint64_t> actual_pinned_ram = std::nullopt,
+                           std::optional<warp_vision_mode_t> actual_vision_mode = std::nullopt,
+                           std::optional<uint64_t> actual_vram_vision = std::nullopt,
+                           std::optional<uint64_t> actual_pinned_vision = std::nullopt) noexcept {
     const warp_residency_t res = actual_residency.value_or(
         (plan.feasibility.feasible != 0U)
             ? plan.resolved.target_residency
@@ -185,6 +188,11 @@ make_load_result_from_plan(const LoadPlanOutcome& plan,
     const uint64_t vram_kv_budget = actual_vram_kv_budget.value_or(
         (res == WARP_RESIDENCY_VRAM_ACTIVE) ? plan.feasibility.vram_kv_budget_bytes : 0ULL);
     const uint64_t pinned_ram = actual_pinned_ram.value_or(plan.feasibility.pinned_ram_bytes);
+    const warp_vision_mode_t vis_mode = actual_vision_mode.value_or(plan.resolved.vision_mode);
+    const uint64_t vram_vision = actual_vram_vision.value_or(
+        (res == WARP_RESIDENCY_VRAM_ACTIVE) ? plan.feasibility.vram_vision_bytes : 0ULL);
+    const uint64_t pinned_vision =
+        actual_pinned_vision.value_or(plan.feasibility.pinned_vision_bytes);
 
     return warp_model_load_result_t{
         .struct_size = sizeof(warp_model_load_result_t),
@@ -201,6 +209,10 @@ make_load_result_from_plan(const LoadPlanOutcome& plan,
         .vram_kv_budget_bytes = vram_kv_budget,
         .pinned_ram_bytes = pinned_ram,
         .feasibility = plan.feasibility,
+        .vision_mode = static_cast<uint32_t>(vis_mode),
+        .reserved_v17 = 0U,
+        .vram_vision_bytes = vram_vision,
+        .pinned_vision_bytes = pinned_vision,
     };
 }
 
@@ -223,6 +235,8 @@ make_c_config_from_payload(const detail::ModelLoadPayload& payload,
         cfg.speculative = static_cast<uint32_t>(resolved->speculative);
         cfg.priority = static_cast<uint32_t>(resolved->priority);
         cfg.moe_vram_budget_bytes = resolved->moe_vram_budget_bytes;
+        cfg.vision_mode = static_cast<uint32_t>(resolved->vision_mode);
+        cfg.reserved_v17 = 0U;
     } else {
         cfg.flags = payload.flags;
         cfg.max_batch = payload.max_batch;
@@ -234,6 +248,8 @@ make_c_config_from_payload(const detail::ModelLoadPayload& payload,
         cfg.speculative = payload.speculative;
         cfg.priority = payload.priority;
         cfg.moe_vram_budget_bytes = payload.moe_vram_budget_bytes;
+        cfg.vision_mode = payload.vision_mode;
+        cfg.reserved_v17 = 0U;
     }
     return cfg;
 }
@@ -255,6 +271,8 @@ make_c_config_from_resolved(const std::string& model_id, const ResolvedModelConf
     cfg.speculative = static_cast<uint32_t>(cfg_in.speculative);
     cfg.priority = static_cast<uint32_t>(cfg_in.priority);
     cfg.moe_vram_budget_bytes = cfg_in.moe_vram_budget_bytes;
+    cfg.vision_mode = static_cast<uint32_t>(cfg_in.vision_mode);
+    cfg.reserved_v17 = 0U;
     return cfg;
 }
 
@@ -365,6 +383,11 @@ void populate_spec_from_generate_facade(scheduler::PipeAEngineFacade& facade,
     spec.vram_weights_bytes = info.vram_weights_bytes;
     spec.pinned_embed_bytes = outcome_pinned_ram_bytes;
     spec.vram_drafter_bytes = mem.vram_drafter_bytes;
+    if (facade.has_vision_weights() || facade.supports_vision() || mem.vram_vision_bytes > 0ULL ||
+        mem.pinned_vision_bytes > 0ULL) {
+        spec.vision_bytes =
+            std::max({mem.vram_vision_bytes, mem.pinned_vision_bytes, kVmmPageBytes});
+    }
 
     if (const warp_speculative_mode_t active_spec = facade.active_speculative_mode();
         spec.vram_drafter_bytes > 0ULL || active_spec == WARP_SPECULATIVE_ENABLED) {
@@ -438,6 +461,7 @@ make_scheduler_config_from_plan(const LoadPlanOutcome& plan) noexcept {
     cfg.enable_prefix_cache = plan.resolved.prefix_cache_enabled;
     cfg.enable_cuda_graphs = plan.resolved.cuda_graphs_enabled;
     cfg.speculative = plan.resolved.speculative;
+    cfg.vision_mode = plan.resolved.vision_mode;
     cfg.moe_vram_budget_bytes = plan.feasibility.vram_moe_budget_bytes;
     cfg.moe_max_pages = static_cast<size_t>(plan.planned_moe_pages);
     cfg.is_hybrid_elastic = (plan.resolved.profile == WARP_PROFILE_HYBRID_ELASTIC);
@@ -454,6 +478,7 @@ make_scheduler_config_from_entry(const detail::LoadedModelEntry& entry) noexcept
     cfg.enable_prefix_cache = entry.active_config.prefix_cache_enabled;
     cfg.enable_cuda_graphs = entry.active_config.cuda_graphs_enabled;
     cfg.speculative = entry.active_config.speculative;
+    cfg.vision_mode = entry.active_config.vision_mode;
     cfg.moe_vram_budget_bytes = entry.mem.vram_moe_budget_bytes;
     cfg.moe_max_pages = static_cast<size_t>(entry.planned_moe_pages);
     cfg.is_hybrid_elastic = (entry.active_config.profile == WARP_PROFILE_HYBRID_ELASTIC);
@@ -479,6 +504,14 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
     rec.eval_lm_head_micro_batch.store(entry.eval_lm_head_micro_batch);
     rec.max_logits_rows.store(entry.max_logits_rows);
     rec.vocab_size.store(vocab_size);
+    const uint32_t hidden_sz =
+        (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr &&
+         entry.chat_facade->model_info().hidden_size > 0)
+            ? static_cast<uint32_t>(entry.chat_facade->model_info().hidden_size)
+            : entry.spec.hidden_size;
+    rec.hidden_size.store(hidden_sz);
+    rec.supports_vision.store(entry.kind == ModelKind::Generate && entry.chat_facade != nullptr &&
+                              entry.chat_facade->supports_vision());
     if (entry.kind == ModelKind::Generate) {
         rec.store_geometry(compute_kv_admission_geometry(entry.spec, entry.max_chunk_tokens,
                                                          entry.active_config.kv_codec));
@@ -514,8 +547,11 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
     }
     rec.vram_gdn_bytes = entry.mem.vram_gdn_bytes;
     rec.vram_graphs_bytes = entry.mem.vram_graphs_bytes;
+    rec.vram_vision_bytes =
+        (state != ModelLifecycleState::RamParked) ? entry.mem.vram_vision_bytes : 0ULL;
     rec.persistent_scratch_bytes = entry.mem.persistent_scratch_bytes;
     rec.pinned_ram_bytes = entry.mem.pinned_ram_bytes;
+    rec.pinned_vision_bytes = entry.mem.pinned_vision_bytes;
     rec.host_parked_bytes = entry.mem.host_parked_bytes;
     rec.host_mlocked_bytes = entry.mem.host_mlocked_bytes;
     rec.host_ram_bytes = entry.spec.host_ram_bytes;
@@ -1039,6 +1075,132 @@ void populate_generation_request(const warp_request_t& req, scheduler::Generatio
     return WARP_OK;
 }
 
+void release_lease_once(StagingLeasePool& pool,
+                        const std::shared_ptr<std::atomic<uint64_t>>& shared_lease,
+                        uint64_t& raw_handle) noexcept {
+    if (shared_lease != nullptr) {
+        const uint64_t h = shared_lease->exchange(kInvalidHandle);
+        raw_handle = kInvalidHandle;
+        if (h != kInvalidHandle) {
+            (void)pool.release_from_engine(h);
+        }
+        return;
+    }
+    if (raw_handle != kInvalidHandle) {
+        const uint64_t h = std::exchange(raw_handle, kInvalidHandle);
+        (void)pool.release_from_engine(h);
+    }
+}
+
+constexpr uint32_t kMaxMultimodalSpans =
+    static_cast<uint32_t>(models::gemma4_26b::kMaxChunkBidirSpans);
+constexpr uint64_t kVisionSideMultiple = 48ULL;
+constexpr uint64_t kMaxVisionSoftTokensPerImage = 280ULL;
+
+[[nodiscard]] warp_status_t
+validate_multimodal_payload(const warp_request_t& req, const StagingLeaseView& lease,
+                            uint32_t max_chunk_tokens, uint32_t hidden_size,
+                            std::vector<scheduler::MediaSpanDesc>& out_spans) {
+    out_spans.clear();
+    if (lease.data == nullptr || lease.capacity_bytes < sizeof(warp_media_payload_header_t) ||
+        (std::bit_cast<uintptr_t>(lease.data) % alignof(warp_media_payload_header_t)) != 0U) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    warp_media_payload_header_t hdr{};
+    std::memcpy(&hdr, lease.data, sizeof(hdr));
+    if (hdr.struct_size != sizeof(warp_media_payload_header_t) ||
+        hdr.magic != WARP_MEDIA_PAYLOAD_MAGIC || hdr.token_count == 0U ||
+        hdr.token_count != req.prompt_token_count || hdr.item_count == 0U ||
+        hdr.item_count > kMaxMultimodalSpans ||
+        hdr.tokens_byte_offset != sizeof(warp_media_payload_header_t) ||
+        hdr.total_payload_bytes > lease.capacity_bytes) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    const auto* const lease_bytes = static_cast<const std::byte*>(lease.data);
+    const auto expected_tokens_ptr = std::bit_cast<uintptr_t>(lease_bytes + hdr.tokens_byte_offset);
+    if (std::bit_cast<uintptr_t>(req.prompt_tokens) != expected_tokens_ptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    uint64_t tokens_bytes = 0ULL;
+    uint64_t tokens_end = 0ULL;
+    uint64_t expected_items_off = 0ULL;
+    uint64_t items_bytes = 0ULL;
+    uint64_t items_end = 0ULL;
+    if (!checked_mul_u64(static_cast<uint64_t>(hdr.token_count), sizeof(int32_t), tokens_bytes) ||
+        !checked_add_u64(static_cast<uint64_t>(hdr.tokens_byte_offset), tokens_bytes, tokens_end) ||
+        !checked_align_up_pow2(tokens_end, static_cast<uint64_t>(alignof(warp_media_item_desc_t)),
+                               expected_items_off) ||
+        hdr.items_byte_offset != expected_items_off ||
+        !checked_mul_u64(static_cast<uint64_t>(hdr.item_count), sizeof(warp_media_item_desc_t),
+                         items_bytes) ||
+        !checked_add_u64(static_cast<uint64_t>(hdr.items_byte_offset), items_bytes, items_end) ||
+        items_end > hdr.total_payload_bytes) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    out_spans.reserve(hdr.item_count);
+    uint64_t prev_tok_end = 0ULL;
+    uint64_t total_soft_tokens = 0ULL;
+    for (uint32_t i = 0U; i < hdr.item_count; ++i) {
+        warp_media_item_desc_t desc{};
+        const uint64_t desc_off = static_cast<uint64_t>(hdr.items_byte_offset) +
+                                  (static_cast<uint64_t>(i) * sizeof(warp_media_item_desc_t));
+        std::memcpy(&desc, lease_bytes + desc_off, sizeof(desc));
+
+        uint64_t tok_end = 0ULL;
+        uint64_t hw = 0ULL;
+        uint64_t expected_bytes = 0ULL;
+        uint64_t byte_end = 0ULL;
+        uint64_t expected_soft_tokens = 0ULL;
+        if (desc.kind != static_cast<uint32_t>(WARP_MEDIA_IMAGE_RGB8) || desc.token_count == 0U ||
+            desc.token_count > kMaxVisionSoftTokensPerImage || desc.token_offset > kMaxI32 ||
+            desc.token_count > kMaxI32 ||
+            (max_chunk_tokens > 0U && desc.token_count > max_chunk_tokens) ||
+            !checked_add_u64(desc.token_offset, desc.token_count, tok_end) ||
+            tok_end > hdr.token_count || desc.token_offset < prev_tok_end || desc.dim0 == 0U ||
+            desc.dim1 == 0U || desc.dim2 != 3U || (desc.dim0 % kVisionSideMultiple) != 0U ||
+            (desc.dim1 % kVisionSideMultiple) != 0U ||
+            !checked_mul_u64(desc.dim0 / kVisionSideMultiple, desc.dim1 / kVisionSideMultiple,
+                             expected_soft_tokens) ||
+            expected_soft_tokens != desc.token_count ||
+            !checked_mul_u64(desc.dim0, desc.dim1, hw) ||
+            !checked_mul_u64(hw, desc.dim2, expected_bytes) || desc.byte_length != expected_bytes ||
+            (desc.byte_offset % 64ULL) != 0ULL || desc.byte_offset < items_end ||
+            !checked_add_u64(desc.byte_offset, desc.byte_length, byte_end) ||
+            byte_end > hdr.total_payload_bytes ||
+            !checked_add_u64(total_soft_tokens, desc.token_count, total_soft_tokens)) {
+            out_spans.clear();
+            return WARP_ERR_INVALID_ARG;
+        }
+        prev_tok_end = tok_end;
+        out_spans.push_back(scheduler::MediaSpanDesc{
+            .kind = desc.kind,
+            .token_offset = static_cast<int32_t>(desc.token_offset),
+            .token_count = static_cast<int32_t>(desc.token_count),
+            .dim0 = desc.dim0,
+            .dim1 = desc.dim1,
+            .dim2 = desc.dim2,
+            .host_bytes = lease_bytes + desc.byte_offset,
+            .byte_length = static_cast<size_t>(desc.byte_length),
+            .content_hash_lo = desc.content_hash_lo,
+            .content_hash_hi = desc.content_hash_hi,
+        });
+    }
+
+    uint64_t embed_elems = 0ULL;
+    uint64_t embed_bytes = 0ULL;
+    if (hidden_size == 0U || !checked_mul_u64(total_soft_tokens, hidden_size, embed_elems) ||
+        !checked_mul_u64(embed_elems, sizeof(uint16_t), embed_bytes) ||
+        embed_bytes > models::gemma4_26b::kVisionEmbedArenaVaBytes) {
+        out_spans.clear();
+        return WARP_ERR_INVALID_ARG;
+    }
+    return WARP_OK;
+}
+
 struct EngineFactoryConfig {
     const warp_engine_options_t* opts = nullptr;
     warp_prober_result_t prober{};
@@ -1154,6 +1316,14 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
         entry.mem.moe_total_experts = total_exp;
     }
     entry.active_config.speculative = entry.chat_facade->active_speculative_mode();
+    entry.mem.vram_vision_bytes = mem.vram_vision_bytes;
+    entry.mem.pinned_vision_bytes = mem.pinned_vision_bytes;
+    entry.mem.has_vision = entry.chat_facade->has_vision_weights() || entry.spec.has_vision();
+    if (entry.chat_facade->has_vision_weights()) {
+        entry.active_config.vision_mode = entry.chat_facade->active_vision_mode();
+    } else if (!entry.mem.has_vision) {
+        entry.active_config.vision_mode = WARP_VISION_MODE_DISABLED;
+    }
     if (mem.kv_budget_bytes > 0ULL) {
         entry.mem.vram_kv_budget_bytes = mem.kv_budget_bytes;
     } else if (plan.feasibility.vram_kv_budget_bytes > 0ULL) {
@@ -1190,6 +1360,9 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
     snap.mem.vram_kv_bytes = init_metrics.vram_kv_bytes;
     snap.mem.vram_gdn_bytes = entry.mem.vram_gdn_bytes;
     snap.mem.vram_graphs_bytes = entry.mem.vram_graphs_bytes;
+    snap.mem.vram_vision_bytes = entry.mem.vram_vision_bytes;
+    snap.mem.pinned_vision_bytes = entry.mem.pinned_vision_bytes;
+    snap.mem.has_vision = entry.mem.has_vision;
 
     scheduler::PipeAEngineFacade* raw_chat = entry.chat_facade.get();
     parkable_arenas = raw_chat->weight_arenas();
@@ -1256,7 +1429,10 @@ void sync_snapshot_from_entry_locked(detail::ModelSnapshot& snap,
     snap.mem.vram_kv_budget_bytes = active ? entry.mem.vram_kv_budget_bytes : 0ULL;
     snap.mem.vram_gdn_bytes = active ? entry.mem.vram_gdn_bytes : 0ULL;
     snap.mem.vram_graphs_bytes = active ? entry.mem.vram_graphs_bytes : 0ULL;
+    snap.mem.vram_vision_bytes = active ? entry.mem.vram_vision_bytes : 0ULL;
     snap.mem.pinned_ram_bytes = entry.mem.pinned_ram_bytes;
+    snap.mem.pinned_vision_bytes = entry.mem.pinned_vision_bytes;
+    snap.mem.has_vision = entry.mem.has_vision;
     snap.mem.host_mlocked_bytes = entry.mem.host_mlocked_bytes;
     snap.mem.host_parked_bytes = entry.mem.host_parked_bytes;
     snap.mem.is_mlocked = entry.mem.is_mlocked;
@@ -1323,6 +1499,11 @@ void sync_active_generate_facade_stats(detail::LoadedModelEntry& entry) noexcept
         entry.mem.moe_total_experts = total_exp;
     }
     entry.active_config.speculative = facade.active_speculative_mode();
+    entry.mem.vram_vision_bytes = mem.vram_vision_bytes;
+    entry.mem.pinned_vision_bytes = mem.pinned_vision_bytes;
+    if (facade.has_vision_weights()) {
+        entry.active_config.vision_mode = facade.active_vision_mode();
+    }
 }
 
 void rollback_facade_reconfigure(detail::LoadedModelEntry& entry,
@@ -1369,6 +1550,11 @@ void sync_generate_entry_after_reconfig(detail::LoadedModelEntry& entry,
     } else {
         entry.mem.vram_kv_budget_bytes = 0ULL;
         entry.mem.vram_graphs_bytes = 0ULL;
+        entry.mem.vram_vision_bytes = 0ULL;
+        entry.mem.pinned_vision_bytes = mem.pinned_vision_bytes;
+        if (facade.has_vision_weights()) {
+            entry.active_config.vision_mode = facade.active_vision_mode();
+        }
     }
 
     entry.mem.persistent_scratch_bytes = (mem.persistent_scratch_bytes > 0ULL)
@@ -1377,8 +1563,10 @@ void sync_generate_entry_after_reconfig(detail::LoadedModelEntry& entry,
     const uint64_t staging_pin = mem.pinned_staging_bytes;
     const uint64_t embed_pin = entry.spec.effective_pinned_embed_bytes(entry.active_config.flags);
     if (const uint64_t moe_pin = compute_generate_pinned_moe_bytes(entry);
-        staging_pin > 0ULL || embed_pin > 0ULL || moe_pin > 0ULL) {
-        entry.mem.pinned_ram_bytes = embed_pin + moe_pin + staging_pin;
+        staging_pin > 0ULL || embed_pin > 0ULL || moe_pin > 0ULL ||
+        entry.mem.pinned_vision_bytes > 0ULL) {
+        entry.mem.pinned_ram_bytes =
+            embed_pin + moe_pin + entry.mem.pinned_vision_bytes + staging_pin;
     }
     if (const int facade_logits = facade.max_logits_rows(); facade_logits > 0) {
         entry.max_logits_rows = static_cast<uint32_t>(facade_logits);
@@ -1473,8 +1661,13 @@ void register_va_moe_arena(MemoryGovernorCore& governor, const detail::LoadedMod
         return;
     }
     if (MoeArena* raw_moe = stored.chat_facade->moe_arena(); raw_moe != nullptr) {
-        (void)governor.register_arena(
-            raw_moe->make_governor_descriptor(stored.model_id + ":va_moe", stored.model_id));
+        GovernorArenaDescriptor desc =
+            raw_moe->make_governor_descriptor(stored.model_id + ":va_moe", stored.model_id);
+        scheduler::PipeAEngineFacade* raw_chat = stored.chat_facade.get();
+        desc.callbacks.restore_pages_fn = [raw_chat](size_t max_pages) {
+            return raw_chat->restore_borrowed_moe_pages(max_pages);
+        };
+        (void)governor.register_arena(desc);
     }
 }
 
@@ -1608,6 +1801,7 @@ void populate_model_info_from_snapshot(const detail::ModelSnapshot& snap,
         dst.vram_graphs_bytes = snap.mem.vram_graphs_bytes;
         dst.vram_moe_bytes = snap.mem.vram_moe_bytes;
         dst.moe_hot_experts = snap.mem.moe_hot_experts;
+        dst.vram_vision_bytes = snap.mem.vram_vision_bytes;
     }
 
     dst.vram_mmu_overhead_bytes = pinned_mmu_vram_overhead_bytes(snap.mem.pinned_ram_bytes);
@@ -1620,6 +1814,9 @@ void populate_model_info_from_snapshot(const detail::ModelSnapshot& snap,
     dst.host_mlocked_bytes = snap.mem.host_mlocked_bytes;
     dst.host_parked_bytes = snap.mem.host_parked_bytes;
     dst.moe_total_experts = snap.mem.moe_total_experts;
+    dst.vision_mode = static_cast<uint32_t>(snap.active_config.vision_mode);
+    dst.has_vision = snap.mem.has_vision ? 1U : 0U;
+    dst.pinned_vision_bytes = snap.mem.pinned_vision_bytes;
 }
 
 struct ModelTelemetry {
@@ -1628,10 +1825,14 @@ struct ModelTelemetry {
     uint64_t vram_kv_bytes = 0ULL;
     uint64_t vram_graphs_bytes = 0ULL;
     uint64_t vram_moe_bytes = 0ULL;
+    uint64_t vram_vision_bytes = 0ULL;
+    uint64_t pinned_vision_bytes = 0ULL;
     uint32_t moe_hot_experts = 0U;
     uint32_t moe_total_experts = 0U;
     warp_speculative_mode_t speculative = WARP_SPECULATIVE_DISABLED;
+    warp_vision_mode_t vision_mode = WARP_VISION_MODE_DISABLED;
     bool has_speculative = false;
+    bool has_vision_mode = false;
 };
 
 void accumulate_generate_metrics(scheduler::EngineMetrics& agg,
@@ -1659,6 +1860,10 @@ void accumulate_generate_metrics(scheduler::EngineMetrics& agg,
     agg.moe.gpu_time_us += m.moe.gpu_time_us;
     agg.moe.cpu_time_us += m.moe.cpu_time_us;
     agg.moe.cold_experts_total += m.moe.cold_experts_total;
+    agg.vision.vision_images_total += m.vision.vision_images_total;
+    agg.vision.vision_encode_time_us += m.vision.vision_encode_time_us;
+    agg.vision.encoder_borrow_count += m.vision.encoder_borrow_count;
+    agg.vision.encoder_borrow_time_us += m.vision.encoder_borrow_time_us;
 }
 
 void apply_model_telemetry_locked(std::vector<detail::ModelSnapshot>& snapshots,
@@ -1671,10 +1876,15 @@ void apply_model_telemetry_locked(std::vector<detail::ModelSnapshot>& snapshots,
     snap->mem.vram_kv_bytes = tel.vram_kv_bytes;
     snap->mem.vram_graphs_bytes = tel.vram_graphs_bytes;
     snap->mem.vram_moe_bytes = tel.vram_moe_bytes;
+    snap->mem.vram_vision_bytes = tel.vram_vision_bytes;
+    snap->mem.pinned_vision_bytes = tel.pinned_vision_bytes;
     snap->mem.moe_hot_experts = tel.moe_hot_experts;
     snap->mem.moe_total_experts = tel.moe_total_experts;
     if (tel.has_speculative) {
         snap->active_config.speculative = tel.speculative;
+    }
+    if (tel.has_vision_mode) {
+        snap->active_config.vision_mode = tel.vision_mode;
     }
 }
 
@@ -1767,7 +1977,10 @@ struct ModelLifecycleOps {
             return;
         }
         gov_rec->active_config.speculative = entry.active_config.speculative;
+        gov_rec->active_config.vision_mode = entry.active_config.vision_mode;
         gov_rec->vram_weights_bytes = entry.mem.vram_weights_bytes;
+        gov_rec->vram_vision_bytes = active ? entry.mem.vram_vision_bytes : 0ULL;
+        gov_rec->pinned_vision_bytes = entry.mem.pinned_vision_bytes;
         gov_rec->moe.vram_mapped_bytes = active ? entry.mem.vram_moe_bytes : 0ULL;
         gov_rec->moe.hot_experts = active ? entry.mem.moe_hot_experts : 0U;
         gov_rec->moe.total_experts = entry.mem.moe_total_experts;
@@ -1793,12 +2006,18 @@ struct ModelLifecycleOps {
         uint64_t graphs_bytes = 0ULL;
         uint64_t live_weights = entry.mem.vram_weights_bytes;
         uint64_t live_moe_bytes = 0ULL;
+        uint64_t live_vision_vram = 0ULL;
+        const uint64_t live_vision_pinned = mem.pinned_vision_bytes;
         uint32_t live_moe_hot = 0U;
         warp_speculative_mode_t live_spec = entry.active_config.speculative;
+        const warp_vision_mode_t live_vis_mode = facade.has_vision_weights()
+                                                     ? facade.active_vision_mode()
+                                                     : entry.active_config.vision_mode;
         if (active) {
             graphs_bytes = mem.graphs_reserved_bytes;
             live_weights = facade_total_vram_weights_bytes(facade, mem);
             live_moe_bytes = facade_vram_moe_bytes(mem, moe);
+            live_vision_vram = mem.vram_vision_bytes;
             live_moe_hot = facade_moe_hot_experts(mem, moe);
             live_spec = facade.active_speculative_mode();
             agg.vram_weights_bytes += live_weights;
@@ -1809,14 +2028,20 @@ struct ModelLifecycleOps {
                                   (entry.mem.moe_hot_experts != live_moe_hot) ||
                                   (entry.mem.moe_total_experts != live_moe_total) ||
                                   (entry.mem.vram_weights_bytes != live_weights) ||
-                                  (entry.active_config.speculative != live_spec);
+                                  (entry.mem.vram_vision_bytes != live_vision_vram) ||
+                                  (entry.mem.pinned_vision_bytes != live_vision_pinned) ||
+                                  (entry.active_config.speculative != live_spec) ||
+                                  (entry.active_config.vision_mode != live_vis_mode);
 
         entry.mem.vram_graphs_bytes = graphs_bytes;
         entry.mem.vram_moe_bytes = live_moe_bytes;
+        entry.mem.vram_vision_bytes = live_vision_vram;
+        entry.mem.pinned_vision_bytes = live_vision_pinned;
         entry.mem.moe_hot_experts = live_moe_hot;
         entry.mem.moe_total_experts = live_moe_total;
         entry.mem.vram_weights_bytes = live_weights;
         entry.active_config.speculative = live_spec;
+        entry.active_config.vision_mode = live_vis_mode;
         if (live_changed) {
             sync_governor_live_generate_footprint(id, entry, active);
         }
@@ -1828,10 +2053,14 @@ struct ModelLifecycleOps {
             .vram_kv_bytes = m.vram_kv_bytes,
             .vram_graphs_bytes = graphs_bytes,
             .vram_moe_bytes = live_moe_bytes,
+            .vram_vision_bytes = live_vision_vram,
+            .pinned_vision_bytes = live_vision_pinned,
             .moe_hot_experts = live_moe_hot,
             .moe_total_experts = live_moe_total,
             .speculative = entry.active_config.speculative,
+            .vision_mode = entry.active_config.vision_mode,
             .has_speculative = true,
+            .has_vision_mode = true,
         };
     }
 
@@ -1968,6 +2197,7 @@ struct ModelLifecycleOps {
         if (final_state == ModelLifecycleState::RamParked) {
             entry.mem.vram_graphs_bytes = 0ULL;
             entry.mem.vram_moe_bytes = 0ULL;
+            entry.mem.vram_vision_bytes = 0ULL;
             entry.mem.moe_hot_experts = 0U;
         }
         publish_settled_model_state(entry, final_state);
@@ -2275,7 +2505,9 @@ struct ModelLifecycleOps {
         const bool active = (entry.residency == WARP_RESIDENCY_VRAM_ACTIVE);
         payload->result = make_load_result_from_plan(
             plan, entry.residency, active ? entry.mem.vram_weights_bytes : 0ULL,
-            active ? entry.mem.vram_kv_budget_bytes : 0ULL, entry.mem.pinned_ram_bytes);
+            active ? entry.mem.vram_kv_budget_bytes : 0ULL, entry.mem.pinned_ram_bytes,
+            entry.active_config.vision_mode, active ? entry.mem.vram_vision_bytes : 0ULL,
+            entry.mem.pinned_vision_bytes);
         complete_command(tr.cmd, WARP_OK);
     }
 
@@ -2397,6 +2629,7 @@ struct ModelLifecycleOps {
         sched_cfg.enable_cuda_graphs =
             (loader_cfg.flags & WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS) == 0U;
         sched_cfg.speculative = static_cast<warp_speculative_mode_t>(loader_cfg.speculative);
+        sched_cfg.vision_mode = static_cast<warp_vision_mode_t>(loader_cfg.vision_mode);
         sched_cfg.moe_vram_budget_bytes = loader_cfg.moe_vram_budget_bytes;
         sched_cfg.moe_max_pages =
             static_cast<size_t>(loader_cfg.moe_vram_budget_bytes / kVmmPageBytes);
@@ -2517,6 +2750,7 @@ struct ModelLifecycleOps {
             stored.mem.is_mlocked = rinfo.has_value() && rinfo->is_mlocked;
             stored.mem.vram_graphs_bytes = 0ULL;
             stored.mem.vram_moe_bytes = 0ULL;
+            stored.mem.vram_vision_bytes = 0ULL;
             stored.mem.moe_hot_experts = 0U;
             out_state = RamParked;
             stored.admission->slot.reset(RamParked, 0U, 0U, 0U);
@@ -2584,7 +2818,9 @@ struct ModelLifecycleOps {
         const bool active = (stored.residency == WARP_RESIDENCY_VRAM_ACTIVE);
         payload.result = make_load_result_from_plan(
             plan, stored.residency, active ? stored.mem.vram_weights_bytes : 0ULL,
-            active ? stored.mem.vram_kv_budget_bytes : 0ULL, stored.mem.pinned_ram_bytes);
+            active ? stored.mem.vram_kv_budget_bytes : 0ULL, stored.mem.pinned_ram_bytes,
+            stored.active_config.vision_mode, active ? stored.mem.vram_vision_bytes : 0ULL,
+            stored.mem.pinned_vision_bytes);
         return WARP_OK;
     }
 
@@ -2816,15 +3052,22 @@ struct EngineWorker {
         // 5. Ingest queued generation submissions into their target generative facades.
         ingest_pending_submits();
 
-        // 6. Execute queued forced-score task if present at head of pending_submits.
+        // 6. Execute queued forced-score task if present at head of pending_submits, deferring
+        //    while the target model has an active mid-prefill (e.g. holding vision_embed_arena_).
         if (auto& submits = eng.worker_state_.pending_submits;
             !submits.empty() && submits.front().task_kind == WARP_TASK_SCORE_FORCED) {
-            const WarpEngine::SubmitItem score_item = std::move(submits.front());
-            submits.pop_front();
-            execute_score_forced(score_item, stop_requested);
-            ModelLifecycleOps{eng}.process_ready_transitions();
-            ModelLifecycleOps{eng}.refresh_cached_metrics();
-            return;
+            const auto target_it = eng.models_.find(submits.front().model_id);
+            const bool defer_for_prefill =
+                (target_it != eng.models_.end() && target_it->second.chat_facade != nullptr &&
+                 target_it->second.chat_facade->has_active_prefill());
+            if (!defer_for_prefill) {
+                const WarpEngine::SubmitItem score_item = std::move(submits.front());
+                submits.pop_front();
+                execute_score_forced(score_item, stop_requested);
+                ModelLifecycleOps{eng}.process_ready_transitions();
+                ModelLifecycleOps{eng}.refresh_cached_metrics();
+                return;
+            }
         }
 
         // 7. Retry any queued answer_now commands for newly admitted requests.
@@ -2969,11 +3212,9 @@ struct EngineWorker {
         }
         eng.models_.clear();
 
-        for (const auto& [req_id, state] : ws.active_requests) {
+        for (auto& [req_id, state] : ws.active_requests) {
             (void)req_id;
-            if (state.staging_lease_handle != kInvalidHandle) {
-                (void)eng.staging_pool_->release_from_engine(state.staging_lease_handle);
-            }
+            release_lease_once(*eng.staging_pool_, state.shared_lease, state.staging_lease_handle);
         }
         ws.active_requests.clear();
         ws.pending_answer_now.clear();
@@ -2996,10 +3237,7 @@ struct EngineWorker {
 
     void release_unadmitted_resources(WarpEngine::SubmitItem& item) noexcept {
         free_matcher_if_present(item.gen.grammar_matcher);
-        if (item.staging_lease_handle != kInvalidHandle) {
-            (void)eng.staging_pool_->release_from_engine(item.staging_lease_handle);
-            item.staging_lease_handle = kInvalidHandle;
-        }
+        release_lease_once(*eng.staging_pool_, item.shared_lease, item.staging_lease_handle);
     }
 
     void drain_fresh_submits() {
@@ -3202,6 +3440,7 @@ struct EngineWorker {
                                            WarpEngine::ActiveRequestState{
                                                .model_id = item.model_id,
                                                .staging_lease_handle = item.staging_lease_handle,
+                                               .shared_lease = item.shared_lease,
                                                .step_index = 0U,
                                                .needs_top_logprobs = item.needs_top_logprobs,
                                                .is_score_forced = false,
@@ -3247,10 +3486,13 @@ struct EngineWorker {
         EngineWorker* worker = nullptr;
         uint64_t req_id = 0ULL;
         uint64_t lease_handle = kInvalidHandle;
+        std::shared_ptr<std::atomic<uint64_t>> shared_lease;
         bool known_active = true;
 
-        InFlightRequestCleanupGuard(EngineWorker* w, uint64_t id, uint64_t lease) noexcept
-            : worker(w), req_id(id), lease_handle(lease) {}
+        InFlightRequestCleanupGuard(
+            EngineWorker* w, uint64_t id, uint64_t lease,
+            std::shared_ptr<std::atomic<uint64_t>> shared = nullptr) noexcept
+            : worker(w), req_id(id), lease_handle(lease), shared_lease(std::move(shared)) {}
         ~InFlightRequestCleanupGuard() noexcept {
             release_lease();
             finish_known();
@@ -3262,10 +3504,7 @@ struct EngineWorker {
         InFlightRequestCleanupGuard& operator=(InFlightRequestCleanupGuard&&) = delete;
 
         void release_lease() noexcept {
-            if (lease_handle != kInvalidHandle) {
-                (void)worker->eng.staging_pool_->release_from_engine(lease_handle);
-                lease_handle = kInvalidHandle;
-            }
+            release_lease_once(*worker->eng.staging_pool_, shared_lease, lease_handle);
         }
 
         void finish_known() noexcept {
@@ -3451,6 +3690,9 @@ struct EngineWorker {
         ev.reasoning_phase = static_cast<uint8_t>(WARP_PHASE_ANSWER);
         ev.finish_reason = static_cast<uint8_t>(is_final ? WARP_FINISH_STOP : WARP_FINISH_NONE);
 
+        if (is_final) {
+            ModelLifecycleOps{eng}.refresh_cached_metrics();
+        }
         (void)eng.spsc_ring_.try_push(ev);
         eng.eventfd_.notify_after_push();
         state.emitted_any = true;
@@ -3460,7 +3702,8 @@ struct EngineWorker {
     void execute_score_forced(const WarpEngine::SubmitItem& item, bool& stop_requested) {
         const uint64_t req_id = item.request_id;
         auto& ws = eng.worker_state_;
-        InFlightRequestCleanupGuard cleanup(this, req_id, item.staging_lease_handle);
+        InFlightRequestCleanupGuard cleanup(this, req_id, item.staging_lease_handle,
+                                            item.shared_lease);
 
         const auto model_it = eng.models_.find(item.model_id);
         if (model_it == eng.models_.end() || model_it->second.kind != ModelKind::Generate ||
@@ -3705,9 +3948,8 @@ struct EngineWorker {
     void release_request_resources(uint64_t request_id) noexcept {
         auto& active = eng.worker_state_.active_requests;
         if (const auto it = active.find(request_id); it != active.end()) {
-            if (it->second.staging_lease_handle != kInvalidHandle) {
-                (void)eng.staging_pool_->release_from_engine(it->second.staging_lease_handle);
-            }
+            release_lease_once(*eng.staging_pool_, it->second.shared_lease,
+                               it->second.staging_lease_handle);
             active.erase(it);
         }
     }
@@ -3802,6 +4044,10 @@ WarpEngine::WarpEngine(PrivateTag, EngineCreateParams params)
                 const size_t reclaimed = governor_.reclaim_unpinned_pages_for_borrow(needed_pages);
                 return (reclaimed >= needed_pages) ? WARP_OK : WARP_REFUSED_CAPACITY;
             });
+        runtime_bindings_.scratch_arena->set_encoder_borrow_release_callback(
+            [this](size_t released_pages) {
+                (void)governor_.on_encoder_borrow_released(released_pages);
+            });
     }
 }
 
@@ -3809,6 +4055,7 @@ WarpEngine::~WarpEngine() noexcept {
     shutdown();
     if (runtime_bindings_.scratch_arena != nullptr) {
         runtime_bindings_.scratch_arena->set_encoder_borrow_reclaim_callback({});
+        runtime_bindings_.scratch_arena->set_encoder_borrow_release_callback({});
     }
 }
 
@@ -4052,6 +4299,7 @@ warp_status_t WarpEngine::model_load(const warp_model_config_t& cfg,
     payload->speculative = cfg.speculative;
     payload->priority = cfg.priority;
     payload->moe_vram_budget_bytes = cfg.moe_vram_budget_bytes;
+    payload->vision_mode = cfg.vision_mode;
     payload->result.struct_size = sizeof(warp_model_load_result_t);
 
     auto promise = std::make_shared<std::promise<warp_status_t>>();
@@ -4135,10 +4383,14 @@ WarpEngine::SubmitItem WarpEngine::build_submit_item(const warp_request_t& req,
     item.request_id = req.request_id;
     item.model_id = req.model_id;
     item.staging_lease_handle = req.staging_lease_handle;
+    item.is_multimodal = (req.flags & WARP_REQ_FLAG_MULTIMODAL_PAYLOAD) != 0U;
     item.needs_top_logprobs = (req.top_logprobs > 0U);
     if (item.task_kind == WARP_TASK_GENERATE) {
-        populate_generation_request(req, item.gen, staged_zero_copy);
+        // Multimodal requests release their staging lease right after encode_request_media(),
+        // so always copy the small prompt token vector instead of pinning a view into the lease.
+        populate_generation_request(req, item.gen, staged_zero_copy && !item.is_multimodal);
     } else if (item.task_kind == WARP_TASK_SCORE_FORCED) {
+        item.score.request_id = req.request_id;
         item.score.token_ids.assign(req.prompt_tokens, req.prompt_tokens + req.prompt_token_count);
         item.score.use_prefix_cache = (req.flags & WARP_REQ_FLAG_USE_PREFIX_CACHE) != 0U;
         item.score.capture_full_logits = false;
@@ -4148,7 +4400,7 @@ WarpEngine::SubmitItem WarpEngine::build_submit_item(const warp_request_t& req,
 
 warp_status_t WarpEngine::validate_submit_against_admission(
     const warp_request_t& req, const ModelAdmissionRecord& rec,
-    const std::optional<StagingLeaseView>& lease_view, SubmitItem& item) noexcept {
+    const std::optional<StagingLeaseView>& lease_view, SubmitItem& item) {
     const uint32_t max_ctx = rec.max_context_tokens.load();
     const int32_t vocab_size = rec.vocab_size.load();
 
@@ -4170,6 +4422,28 @@ warp_status_t WarpEngine::validate_submit_against_admission(
                                 max_ctx, vocab_size)) {
         return WARP_ERR_INVALID_ARG;
     }
+
+    const uint32_t max_chunk = rec.max_chunk_tokens.load();
+    if (item.is_multimodal) {
+        if (!rec.supports_vision.load()) {
+            return WARP_ERR_UNSUPPORTED;
+        }
+        if (!lease_view.has_value()) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        const uint32_t effective_chunk =
+            (item.task_kind == WARP_TASK_SCORE_FORCED && req.score_chunk_size > 0U)
+                ? req.score_chunk_size
+                : max_chunk;
+        auto& spans_out =
+            (item.task_kind == WARP_TASK_GENERATE) ? item.gen.media_spans : item.score.media_spans;
+        if (const warp_status_t vst = validate_multimodal_payload(
+                req, *lease_view, effective_chunk, rec.hidden_size.load(), spans_out);
+            vst != WARP_OK) {
+            return vst;
+        }
+    }
+
     if (item.task_kind == WARP_TASK_GENERATE) {
         if (req.logit_bias_count > 0U &&
             !validate_logit_biases(
@@ -4180,13 +4454,13 @@ warp_status_t WarpEngine::validate_submit_against_admission(
         return WARP_OK;
     }
 
-    const uint32_t max_chunk = rec.max_chunk_tokens.load();
     const uint32_t eval_mb = rec.eval_lm_head_micro_batch.load();
     const uint32_t max_logits = rec.max_logits_rows.load();
     const uint32_t chunk_sz = (req.score_chunk_size > 0U) ? req.score_chunk_size : max_chunk;
     const uint32_t micro_b =
         (req.score_lm_head_micro_batch > 0U) ? req.score_lm_head_micro_batch : eval_mb;
-    if (chunk_sz > max_chunk || micro_b == 0U || micro_b > max_logits) {
+    if (chunk_sz > max_chunk || micro_b == 0U || micro_b > max_logits ||
+        (item.is_multimodal && chunk_sz == 1U)) {
         return WARP_ERR_INVALID_ARG;
     }
     item.score.chunk_size = static_cast<int>(chunk_sz);
@@ -4277,11 +4551,31 @@ WarpEngine::commit_submitted_item_locked(const warp_request_t& req, SubmitItem& 
             return st;
         }
     }
+    std::shared_ptr<std::atomic<uint64_t>> multimodal_holder;
+    if (item.is_multimodal && lease != kInvalidHandle) {
+        multimodal_holder = std::make_shared<std::atomic<uint64_t>>(lease);
+        item.shared_lease = multimodal_holder;
+        StagingLeasePool* raw_pool = staging_pool_.get();
+        auto release_cb = [raw_pool, holder = multimodal_holder]() noexcept {
+            const uint64_t h = holder->exchange(kInvalidHandle);
+            if (h != kInvalidHandle) {
+                (void)raw_pool->release_from_engine(h);
+            }
+        };
+        if (item.task_kind == WARP_TASK_GENERATE) {
+            item.gen.on_media_consumed = std::move(release_cb);
+        } else if (item.task_kind == WARP_TASK_SCORE_FORCED) {
+            item.score.on_media_consumed = std::move(release_cb);
+        }
+    }
     if (item.task_kind == WARP_TASK_GENERATE) {
         item.gen.grammar_matcher = static_cast<LlgMatcher*>(req.grammar_matcher);
     }
 
-    auto rollback_commit = [this, lease, req_id = req.request_id] {
+    auto rollback_commit = [this, lease, multimodal_holder, req_id = req.request_id] {
+        if (multimodal_holder != nullptr) {
+            multimodal_holder->store(kInvalidHandle);
+        }
         if (lease != kInvalidHandle) {
             (void)staging_pool_->revert_submitted(lease);
         }
@@ -4486,6 +4780,10 @@ warp_status_t WarpEngine::metrics(warp_engine_metrics_t& out_metrics) const {
     out_metrics.moe_gpu_time_us = snap.moe.gpu_time_us;
     out_metrics.moe_cpu_time_us = snap.moe.cpu_time_us;
     out_metrics.moe_cold_experts_total = snap.moe.cold_experts_total;
+    out_metrics.vision_images_total = snap.vision.vision_images_total;
+    out_metrics.vision_encode_time_us = snap.vision.vision_encode_time_us;
+    out_metrics.encoder_borrow_count = snap.vision.encoder_borrow_count;
+    out_metrics.encoder_borrow_time_us = snap.vision.encoder_borrow_time_us;
     return WARP_OK;
 }
 

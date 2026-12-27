@@ -1,11 +1,15 @@
 #include "vmm_internal.hpp"
+#include "warp/noexcept_mutex_lock.hpp"
 #include "warp/vmm_arenas.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -24,12 +28,32 @@ namespace {
     return WARP_OK;
 }
 
-[[nodiscard]] warp_status_t check_slab_ready(const VirtualArena& arena,
-                                             warp_status_t slab_fault_status) noexcept {
+[[nodiscard]] warp_status_t
+check_slab_ready(const VirtualArena& arena,
+                 const detail::MovableAtomic<warp_status_t>& slab_fault_status) noexcept {
     if (const warp_status_t ready = detail::check_arena_ready(arena); ready != WARP_OK) {
         return ready;
     }
-    return slab_fault_status;
+    return slab_fault_status.load(std::memory_order_acquire);
+}
+
+[[nodiscard]] std::optional<size_t> find_free_encoder_run(const std::vector<uint8_t>& in_use,
+                                                          size_t page_count) noexcept {
+    if (page_count == 0U || page_count > in_use.size()) {
+        return std::nullopt;
+    }
+    size_t run = 0U;
+    for (size_t i = 0U; i < in_use.size(); ++i) {
+        if (in_use[i] == 0U) {
+            ++run;
+            if (run == page_count) {
+                return (i + 1U) - page_count;
+            }
+        } else {
+            run = 0U;
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -85,6 +109,29 @@ VmmOutcome<ScratchSlice> ScratchSlice::subslice(uint64_t rel_offset,
 
 // ---- ScratchArena ----
 
+ScratchArena::ScratchArena(ScratchArena&& other) noexcept {
+    const NoexceptMutexLock borrow_lock(other.encoder_borrow_mu_);
+    const NoexceptMutexLock lock(other.encoder_mu_);
+    state_ = std::exchange(other.state_, State{});
+    arena_ = std::move(other.arena_);
+}
+
+ScratchArena& ScratchArena::operator=(ScratchArena&& other) noexcept {
+    if (this != &other) {
+        const bool this_first = std::less<const ScratchArena*>{}(this, &other);
+        ScratchArena& first = this_first ? *this : other;
+        ScratchArena& second = this_first ? other : *this;
+        const NoexceptMutexLock borrow_first(first.encoder_borrow_mu_);
+        const NoexceptMutexLock borrow_second(second.encoder_borrow_mu_);
+        const NoexceptMutexLock lock_first(first.encoder_mu_);
+        const NoexceptMutexLock lock_second(second.encoder_mu_);
+        arena_.reset();
+        state_ = std::exchange(other.state_, State{});
+        arena_ = std::move(other.arena_);
+    }
+    return *this;
+}
+
 VmmOutcome<ScratchArena> ScratchArena::create(PhysicalPageReservoir& reservoir,
                                               StreamQuiescer& quiescer,
                                               const ScratchArenaConfig& config) {
@@ -136,6 +183,7 @@ VmmOutcome<ScratchArena> ScratchArena::create(PhysicalPageReservoir& reservoir,
     scratch.state_.encoder_start_page = static_cast<size_t>(encoder_start_u64);
     scratch.state_.encoder_pages = static_cast<size_t>(encoder_pages_u64);
     scratch.state_.encoder_mapped_pages = 0U;
+    scratch.state_.encoder_page_in_use.assign(scratch.state_.encoder_pages, uint8_t{0U});
     scratch.state_.persistent_bytes = persistent_bytes;
     scratch.state_.active_marks.reserve(16U);
     if (persistent_bytes > 0ULL) {
@@ -145,6 +193,21 @@ VmmOutcome<ScratchArena> ScratchArena::create(PhysicalPageReservoir& reservoir,
             PersistentBlock{.offset = 0ULL, .size = persistent_bytes});
     }
     return VmmOutcome<ScratchArena>::success(std::move(scratch));
+}
+
+void ScratchArena::set_encoder_borrow_reclaim_callback(EncoderBorrowReclaimFn cb) noexcept {
+    const NoexceptMutexLock lock(encoder_mu_);
+    state_.encoder_borrow_reclaim_cb.swap(cb);
+}
+
+void ScratchArena::set_encoder_borrow_release_callback(EncoderBorrowReleaseFn cb) noexcept {
+    const NoexceptMutexLock lock(encoder_mu_);
+    state_.encoder_borrow_release_cb.swap(cb);
+}
+
+size_t ScratchArena::encoder_mapped_pages() const noexcept {
+    const NoexceptMutexLock lock(encoder_mu_);
+    return state_.encoder_mapped_pages;
 }
 
 VmmOutcome<ScratchSlice> ScratchArena::alloc(uint64_t bytes, uint64_t align) {
@@ -301,20 +364,28 @@ void ScratchArena::free_persistent(uint64_t va) noexcept {
     }
 }
 
-warp_status_t ScratchArena::map_encoder_range(size_t rel_start_page, size_t page_count) {
-    if (const warp_status_t ready = check_slab_ready(arena_, state_.slab_fault_status);
-        ready != WARP_OK) {
-        return ready;
-    }
-    if (const warp_status_t st =
-            validate_encoder_range(state_.encoder_pages, rel_start_page, page_count);
-        st != WARP_OK) {
-        return st;
-    }
+warp_status_t ScratchArena::map_reserved_encoder_range_locked(std::unique_lock<std::mutex>& lock,
+                                                              size_t rel_start_page,
+                                                              size_t page_count) {
+    auto release_reservation = [&]() noexcept {
+        if (detail::checked_range_in_bounds(rel_start_page, page_count,
+                                            state_.encoder_page_in_use.size())) {
+            std::fill_n(state_.encoder_page_in_use.begin() +
+                            static_cast<std::ptrdiff_t>(rel_start_page),
+                        page_count, uint8_t{0U});
+        }
+    };
+
     const size_t mapped_before = arena_.mapped_pages();
     warp_status_t st = arena_.map_range(state_.encoder_start_page + rel_start_page, page_count);
-    if ((st == WARP_ERR_OUT_OF_MEMORY || st == WARP_REFUSED_CAPACITY) && !arena_.is_poisoned() &&
-        state_.encoder_borrow_reclaim_cb) {
+    state_.encoder_mapped_pages += arena_.mapped_pages() - mapped_before;
+
+    size_t reclaim_requested_total = 0U;
+    constexpr size_t kMaxReclaimAttempts = 4U;
+    for (size_t attempt = 0U; attempt < kMaxReclaimAttempts &&
+                              (st == WARP_ERR_OUT_OF_MEMORY || st == WARP_REFUSED_CAPACITY) &&
+                              !arena_.is_poisoned() && state_.encoder_borrow_reclaim_cb;
+         ++attempt) {
         size_t reusable = 0U;
         if (const PhysicalPageReservoir* res = arena_.reservoir(); res != nullptr) {
             const uint64_t cap_headroom =
@@ -322,15 +393,68 @@ warp_status_t ScratchArena::map_encoder_range(size_t rel_start_page, size_t page
             reusable = std::min(res->free_pool_pages(), static_cast<size_t>(cap_headroom));
         }
         const size_t deficit = (page_count > reusable) ? (page_count - reusable) : page_count;
-        if (state_.encoder_borrow_reclaim_cb(deficit) == WARP_OK) {
-            st = arena_.map_range(state_.encoder_start_page + rel_start_page, page_count);
+        reclaim_requested_total += deficit;
+        const EncoderBorrowReclaimFn reclaim_cb = state_.encoder_borrow_reclaim_cb;
+
+        // Invoke reclaim strictly outside encoder_mu_ so governor/MoE locks never invert.
+        lock.unlock();
+        const warp_status_t reclaim_st = reclaim_cb(deficit);
+        lock.lock();
+
+        if (const warp_status_t ready = check_slab_ready(arena_, state_.slab_fault_status);
+            ready != WARP_OK) {
+            st = ready;
+            break;
+        }
+        if (reclaim_st != WARP_OK) {
+            break;
+        }
+        const size_t retry_before = arena_.mapped_pages();
+        st = arena_.map_range(state_.encoder_start_page + rel_start_page, page_count);
+        state_.encoder_mapped_pages += arena_.mapped_pages() - retry_before;
+    }
+
+    if (st != WARP_OK) {
+        release_reservation();
+        if (reclaim_requested_total > 0U && !arena_.is_poisoned() &&
+            state_.encoder_borrow_release_cb) {
+            const EncoderBorrowReleaseFn release_cb = state_.encoder_borrow_release_cb;
+            lock.unlock();
+            release_cb(reclaim_requested_total);
         }
     }
-    state_.encoder_mapped_pages += arena_.mapped_pages() - mapped_before;
     return st;
 }
 
-warp_status_t ScratchArena::unmap_encoder_range(size_t rel_start_page, size_t page_count) {
+VmmOutcome<size_t> ScratchArena::map_encoder_auto(size_t page_count) {
+    const std::scoped_lock borrow_lock(encoder_borrow_mu_);
+    std::unique_lock lock(encoder_mu_);
+    if (const warp_status_t ready = check_slab_ready(arena_, state_.slab_fault_status);
+        ready != WARP_OK) {
+        return VmmOutcome<size_t>::failure(ready, "ScratchArena is not ready");
+    }
+    if (page_count == 0U || page_count > state_.encoder_pages) {
+        return VmmOutcome<size_t>::failure(WARP_ERR_INVALID_ARG,
+                                           "invalid ScratchArena encoder borrow page_count");
+    }
+    const std::optional<size_t> rel_start =
+        find_free_encoder_run(state_.encoder_page_in_use, page_count);
+    if (!rel_start.has_value()) {
+        return VmmOutcome<size_t>::failure(
+            WARP_REFUSED_CAPACITY, "ScratchArena EncoderRegion has no contiguous free page range");
+    }
+    std::fill_n(state_.encoder_page_in_use.begin() + static_cast<std::ptrdiff_t>(*rel_start),
+                page_count, uint8_t{1U});
+    if (const warp_status_t st = map_reserved_encoder_range_locked(lock, *rel_start, page_count);
+        st != WARP_OK) {
+        return VmmOutcome<size_t>::failure(st, "ScratchArena failed to map auto encoder range");
+    }
+    return VmmOutcome<size_t>::success(*rel_start);
+}
+
+warp_status_t ScratchArena::map_encoder_range(size_t rel_start_page, size_t page_count) {
+    const std::scoped_lock borrow_lock(encoder_borrow_mu_);
+    std::unique_lock lock(encoder_mu_);
     if (const warp_status_t ready = check_slab_ready(arena_, state_.slab_fault_status);
         ready != WARP_OK) {
         return ready;
@@ -340,14 +464,59 @@ warp_status_t ScratchArena::unmap_encoder_range(size_t rel_start_page, size_t pa
         st != WARP_OK) {
         return st;
     }
-    const size_t mapped_before = arena_.mapped_pages();
-    const warp_status_t st =
-        arena_.unmap_range(state_.encoder_start_page + rel_start_page, page_count);
-    state_.encoder_mapped_pages -= mapped_before - arena_.mapped_pages();
+    for (size_t i = 0U; i < page_count; ++i) {
+        if (state_.encoder_page_in_use[rel_start_page + i] != 0U) {
+            return WARP_ERR_INVALID_ARG;
+        }
+    }
+    std::fill_n(state_.encoder_page_in_use.begin() + static_cast<std::ptrdiff_t>(rel_start_page),
+                page_count, uint8_t{1U});
+    return map_reserved_encoder_range_locked(lock, rel_start_page, page_count);
+}
+
+warp_status_t ScratchArena::unmap_encoder_range(size_t rel_start_page, size_t page_count) {
+    const std::scoped_lock borrow_lock(encoder_borrow_mu_);
+    EncoderBorrowReleaseFn release_cb;
+    size_t unmapped_count = 0U;
+    bool notify_release = false;
+    warp_status_t st = WARP_OK;
+
+    {
+        const std::scoped_lock lock(encoder_mu_);
+        if (const warp_status_t ready = check_slab_ready(arena_, state_.slab_fault_status);
+            ready != WARP_OK) {
+            return ready;
+        }
+        if (const warp_status_t valid_st =
+                validate_encoder_range(state_.encoder_pages, rel_start_page, page_count);
+            valid_st != WARP_OK) {
+            return valid_st;
+        }
+        const size_t mapped_before = arena_.mapped_pages();
+        st = arena_.unmap_range(state_.encoder_start_page + rel_start_page, page_count);
+        unmapped_count = mapped_before - arena_.mapped_pages();
+        state_.encoder_mapped_pages -= unmapped_count;
+        if (unmapped_count > 0U) {
+            for (size_t i = 0U; i < page_count; ++i) {
+                if (!arena_.is_page_mapped(state_.encoder_start_page + rel_start_page + i)) {
+                    state_.encoder_page_in_use[rel_start_page + i] = 0U;
+                }
+            }
+            if (!arena_.is_poisoned() && state_.encoder_borrow_release_cb) {
+                release_cb = state_.encoder_borrow_release_cb;
+                notify_release = true;
+            }
+        }
+    }
+
+    if (notify_release) {
+        release_cb(unmapped_count);
+    }
     return st;
 }
 
 warp_status_t ScratchArena::replace_slab_page(size_t slab_page_idx) {
+    const std::scoped_lock lock(encoder_mu_);
     if (const warp_status_t ready = check_slab_ready(arena_, state_.slab_fault_status);
         ready != WARP_OK) {
         return ready;
@@ -357,14 +526,22 @@ warp_status_t ScratchArena::replace_slab_page(size_t slab_page_idx) {
     }
     const warp_status_t st = arena_.replace_page(slab_page_idx);
     if (st != WARP_OK && !arena_.is_page_mapped(slab_page_idx)) {
-        state_.slab_fault_status = st;
+        state_.slab_fault_status.store(st, std::memory_order_release);
     }
     return st;
 }
 
 void ScratchArena::reset_arena() noexcept {
-    arena_.reset();
-    state_ = State{};
+    EncoderBorrowReclaimFn old_reclaim;
+    EncoderBorrowReleaseFn old_release;
+    {
+        const NoexceptMutexLock borrow_lock(encoder_borrow_mu_);
+        const NoexceptMutexLock lock(encoder_mu_);
+        arena_.reset();
+        old_reclaim.swap(state_.encoder_borrow_reclaim_cb);
+        old_release.swap(state_.encoder_borrow_release_cb);
+        state_ = State{};
+    }
 }
 
 // ---- ScopedPersistentScratch ----
@@ -445,6 +622,19 @@ ScopedEncoderBorrow::acquire(ScratchArena& arena, size_t rel_start_page, size_t 
     }
     return VmmOutcome<ScopedEncoderBorrow>::success(
         ScopedEncoderBorrow(&arena, rel_start_page, page_count));
+}
+
+VmmOutcome<ScopedEncoderBorrow> ScopedEncoderBorrow::acquire_auto(ScratchArena& arena,
+                                                                  size_t page_count) {
+    auto start_out = arena.map_encoder_auto(page_count);
+    if (!start_out.ok()) {
+        return VmmOutcome<ScopedEncoderBorrow>::failure(
+            start_out.status, start_out.error.empty()
+                                  ? "ScopedEncoderBorrow failed to auto-map encoder range"
+                                  : std::move(start_out.error));
+    }
+    return VmmOutcome<ScopedEncoderBorrow>::success(
+        ScopedEncoderBorrow(&arena, *start_out.value, page_count));
 }
 
 void ScopedEncoderBorrow::reset() noexcept {

@@ -1,21 +1,23 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Semaphore, mpsc};
 use warp_ffi::{
-    EventItem, EventReactor, LlgMatcherGuard, ModelLoadError, OutputSlabGuard, RequestCancelGuard,
-    StagingLease, WarpEngine, WarpError, WarpFormatFile, WarpModelConfig, WarpPipeline,
-    WarpRequest, sys,
+    EventItem, EventReactor, LlgMatcherGuard, MediaItemWriteSpec, MediaKind, ModelLoadError,
+    OutputSlabGuard, RequestCancelGuard, StagingLease, VisionMode, WarpEngine, WarpError,
+    WarpFormatFile, WarpModelConfig, WarpPipeline, WarpRequest, sys,
 };
+use warp_media_image::{AlphaPolicy, ImageProfile, MediaPool, ProcessedImage, ResizePolicy};
 use warp_security::ApiError;
 use warp_tokenizer::gemma4::{
     ChatMessage, CompiledGrammar, Gemma4GrammarCompiler, Gemma4Template, Gemma4Tokenizer,
-    RenderOptions, ResponseFormat, ToolChoice, ToolDefinition, prompt_tokens_open_thought,
+    ImageTokenSpan, RenderOptions, RenderedPrompt, ResponseFormat, ToolChoice, ToolDefinition,
+    prompt_tokens_open_thought,
 };
 use warp_tokenizer::qwen35::{DEFAULT_MAX_LENGTH, DeciderEncoder};
 use warp_tokenizer::{TokenizerError, TokenizerPool};
@@ -37,6 +39,7 @@ pub struct ModelLoadSpec {
     pub flags: u32,
     pub speculative: sys::warp_speculative_mode_t,
     pub moe_vram_budget_bytes: u64,
+    pub vision_mode: VisionMode,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -58,6 +61,10 @@ pub struct ModelQueryEntry {
     pub vram_moe_bytes: u64,
     pub moe_hot_experts: u32,
     pub moe_total_experts: u32,
+    pub vision_mode: u32,
+    pub has_vision: bool,
+    pub vram_vision_bytes: u64,
+    pub pinned_vision_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -74,13 +81,21 @@ pub struct PrepareInput {
 pub struct PreparedPrompt {
     pub prompt_tokens: Vec<i32>,
     pub prompt_opens_thought: bool,
+    pub image_spans: Vec<ImageTokenSpan>,
     pub grammar: CompiledGrammar,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedMediaInput {
+    pub image: ProcessedImage,
+    pub span: ImageTokenSpan,
 }
 
 pub struct SubmitParams {
     pub request_id: u64,
     pub model_id: String,
     pub prompt_tokens: Vec<i32>,
+    pub media_items: Vec<StagedMediaInput>,
     pub logit_biases: Vec<sys::warp_logit_bias_t>,
     pub grammar_matcher: Option<LlgMatcherGuard>,
     pub seed: u64,
@@ -271,11 +286,36 @@ pub trait ModelHandle: Send + Sync + 'static {
     fn default_temperature(&self) -> f32;
     fn default_top_k(&self) -> i32;
     fn default_top_p(&self) -> f32;
+    fn vision_profile(&self) -> Option<&ImageProfile> {
+        None
+    }
     fn prepare_request(
         &self,
         input: &PrepareInput,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<PreparedPrompt, TokenizerError>;
+    fn render_prompt(
+        &self,
+        input: &PrepareInput,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<RenderedPrompt, TokenizerError> {
+        let _ = (input, is_cancelled);
+        Err(TokenizerError::BadRequest(
+            "model does not support multimodal prompt rendering".into(),
+        ))
+    }
+    fn finalize_multimodal_prompt(
+        &self,
+        input: &PrepareInput,
+        rendered: &RenderedPrompt,
+        image_soft_token_counts: &[u32],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<PreparedPrompt, TokenizerError> {
+        let _ = (input, rendered, image_soft_token_counts, is_cancelled);
+        Err(TokenizerError::BadRequest(
+            "model does not support multimodal prompt finalization".into(),
+        ))
+    }
     fn token_bytes(&self, token_id: i32) -> &[u8];
     fn is_special_token(&self, token_id: i32) -> bool;
 }
@@ -455,6 +495,12 @@ impl LoadedModelKind {
             Self::Classify(m) => m.update_limits(max_context_tokens, max_batch),
         }
     }
+
+    pub fn update_vision_mode(&self, vision_mode: u32) {
+        if let Self::Chat(m) = self {
+            m.update_vision_mode(vision_mode);
+        }
+    }
 }
 
 #[must_use]
@@ -529,6 +575,8 @@ fn resolve_warp_model_id(
 pub struct LoadedModel {
     pub model_id: String,
     limits: AtomicModelLimits,
+    vision_profile: Option<ImageProfile>,
+    vision_enabled: AtomicBool,
     pub default_temperature: f32,
     pub default_top_k: i32,
     pub default_top_p: f32,
@@ -544,6 +592,7 @@ struct ParsedWarpMeta {
     default_temperature: f32,
     default_top_k: i32,
     default_top_p: f32,
+    vision_profile: Option<ImageProfile>,
 }
 
 impl LoadedModel {
@@ -584,9 +633,12 @@ impl LoadedModel {
                 )
             })?;
 
+        let has_vision = parsed.vision_profile.is_some();
         Ok(Self {
             model_id: parsed.model_id,
             limits: AtomicModelLimits::new(32768, 4),
+            vision_profile: parsed.vision_profile,
+            vision_enabled: AtomicBool::new(has_vision),
             default_temperature: parsed.default_temperature,
             default_top_k: parsed.default_top_k,
             default_top_p: parsed.default_top_p,
@@ -608,6 +660,12 @@ impl LoadedModel {
 
     pub fn update_limits(&self, max_context_tokens: u32, max_batch: u32) {
         self.limits.update(max_context_tokens, max_batch);
+    }
+
+    pub fn update_vision_mode(&self, vision_mode: u32) {
+        let enabled =
+            self.vision_profile.is_some() && vision_mode != sys::WARP_VISION_MODE_DISABLED as u32;
+        self.vision_enabled.store(enabled, Ordering::Release);
     }
 }
 
@@ -636,11 +694,19 @@ impl ModelHandle for LoadedModel {
         self.default_top_p
     }
 
-    fn prepare_request(
+    fn vision_profile(&self) -> Option<&ImageProfile> {
+        if self.vision_enabled.load(Ordering::Acquire) {
+            self.vision_profile.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn render_prompt(
         &self,
         input: &PrepareInput,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<PreparedPrompt, TokenizerError> {
+    ) -> Result<RenderedPrompt, TokenizerError> {
         if is_cancelled() {
             return Err(TokenizerError::Cancelled);
         }
@@ -651,14 +717,53 @@ impl ModelHandle for LoadedModel {
             input.tools.as_deref()
         };
 
-        let rendered = self.template.render(
+        self.template.render(
             &input.messages,
             template_tools,
             RenderOptions {
                 enable_thinking: input.enable_thinking,
                 preserve_thinking: input.preserve_thinking,
             },
-        )?;
+        )
+    }
+
+    fn finalize_multimodal_prompt(
+        &self,
+        input: &PrepareInput,
+        rendered: &RenderedPrompt,
+        image_soft_token_counts: &[u32],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<PreparedPrompt, TokenizerError> {
+        if is_cancelled() {
+            return Err(TokenizerError::Cancelled);
+        }
+
+        let encoded = self
+            .tokenizer
+            .encode_segments_with_images(&rendered.segments, image_soft_token_counts)?;
+        let prompt_opens_thought =
+            rendered.prompt_opens_thought || prompt_tokens_open_thought(&encoded.tokens);
+
+        if is_cancelled() {
+            return Err(TokenizerError::Cancelled);
+        }
+
+        let grammar = compile_request_grammar(&self.grammar_compiler, input)?;
+
+        Ok(PreparedPrompt {
+            prompt_tokens: encoded.tokens,
+            prompt_opens_thought,
+            image_spans: encoded.image_spans,
+            grammar,
+        })
+    }
+
+    fn prepare_request(
+        &self,
+        input: &PrepareInput,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<PreparedPrompt, TokenizerError> {
+        let rendered = self.render_prompt(input, is_cancelled)?;
 
         if is_cancelled() {
             return Err(TokenizerError::Cancelled);
@@ -677,6 +782,7 @@ impl ModelHandle for LoadedModel {
         Ok(PreparedPrompt {
             prompt_tokens,
             prompt_opens_thought,
+            image_spans: Vec::new(),
             grammar,
         })
     }
@@ -785,13 +891,61 @@ fn parse_warp_meta(
         .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
         .unwrap_or(0.95);
 
+    let has_vision = meta
+        .get("capabilities")
+        .and_then(|c| c.get("vision"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    let vision_profile = if has_vision {
+        let vc = meta
+            .get("vision_config")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| {
+                WarpError::with_detail(
+                    sys::WARP_ERR_FORMAT,
+                    ".warp meta has capabilities.vision=true without vision_config object",
+                )
+            })?;
+        let patch_size = read_positive_u32(vc, "patch_size")?;
+        let pooling_kernel_size = read_positive_u32(vc, "pooling_kernel_size")?;
+        let max_soft_tokens = read_positive_u32(vc, "max_soft_tokens")?;
+        Some(ImageProfile {
+            alpha_policy: AlphaPolicy::CompositeWhite,
+            resize_policy: ResizePolicy::Gemma4AspectRatio {
+                patch_size,
+                pooling_kernel_size,
+                max_soft_tokens,
+            },
+        })
+    } else {
+        None
+    };
+
     Ok(ParsedWarpMeta {
         model_id,
         chat_template,
         default_temperature,
         default_top_k,
         default_top_p,
+        vision_profile,
     })
+}
+
+fn read_positive_u32(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<u32, WarpError> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            WarpError::with_detail(
+                sys::WARP_ERR_FORMAT,
+                format!(".warp meta vision_config.{key} must be a positive integer"),
+            )
+        })
 }
 
 pub struct WarpRuntime {
@@ -824,6 +978,7 @@ impl PreparedModel {
         match self {
             Self::Chat(m) => {
                 m.update_limits(load_result.max_context_tokens, load_result.max_batch);
+                m.update_vision_mode(load_result.vision_mode);
                 LoadedModelKind::Chat(Arc::from(m))
             }
             Self::Classify(m) => {
@@ -858,6 +1013,7 @@ fn prepare_model_host_state(spec: &ModelLoadSpec) -> Result<PreparedModel, WarpE
                 &format_file,
                 spec.model_id_override.as_deref(),
             )?;
+            chat.update_vision_mode(spec.vision_mode.to_raw() as u32);
             Ok(PreparedModel::Chat(Box::new(chat)))
         }
         WARP_ARCH_QWEN3_5 => {
@@ -898,6 +1054,7 @@ impl WarpRuntime {
             model_cfg.max_context_tokens = spec.max_context_tokens;
             model_cfg.speculative = spec.speculative;
             model_cfg.moe_vram_budget_bytes = spec.moe_vram_budget_bytes;
+            model_cfg.vision_mode = spec.vision_mode;
 
             let load_result = engine.model_load(&model_cfg)?;
             models.insert(model_id, prepared.apply_load_result_and_wrap(&load_result));
@@ -932,6 +1089,7 @@ impl WarpRuntime {
         if (cfg.flags & sys::WARP_MODEL_FLAG_DRY_RUN) == 0 {
             if let Some(model) = self.models.get(&cfg.model_id) {
                 model.update_limits(result.max_context_tokens, result.max_batch);
+                model.update_vision_mode(result.vision_mode);
             }
             self.refresh_model_limits()
                 .map_err(|error| ModelLoadError { error, result })?;
@@ -950,6 +1108,7 @@ impl WarpRuntime {
             let id = c_buf_to_string(&info.model_id);
             if let Some(model) = self.models.get(&id) {
                 model.update_limits(info.max_context_tokens, info.max_batch);
+                model.update_vision_mode(info.vision_mode);
             }
         }
         Ok(())
@@ -1008,6 +1167,10 @@ impl InferenceBackend for WarpRuntime {
                 vram_moe_bytes: info.vram_moe_bytes,
                 moe_hot_experts: info.moe_hot_experts,
                 moe_total_experts: info.moe_total_experts,
+                vision_mode: info.vision_mode,
+                has_vision: info.has_vision != 0,
+                vram_vision_bytes: info.vram_vision_bytes,
+                pinned_vision_bytes: info.pinned_vision_bytes,
             })
             .collect())
     }
@@ -1020,24 +1183,64 @@ impl InferenceBackend for WarpRuntime {
         &self,
         params: SubmitParams,
     ) -> Result<(EventStreamRx, CancelHandle), ApiError> {
-        let byte_len = (params.prompt_tokens.len() as u64)
-            .checked_mul(std::mem::size_of::<i32>() as u64)
-            .ok_or_else(|| ApiError::bad_request("prompt token byte size overflow"))?;
-        let mut staging_lease = self
-            .engine
-            .staging_acquire(byte_len)
-            .map_err(map_warp_error)?;
-        staging_lease
-            .write_i32_slice(&params.prompt_tokens)
-            .map_err(map_warp_error)?;
+        let (staging_lease, mut raw_req) = if params.media_items.is_empty() {
+            let byte_len = (params.prompt_tokens.len() as u64)
+                .checked_mul(std::mem::size_of::<i32>() as u64)
+                .ok_or_else(|| ApiError::bad_request("prompt token byte size overflow"))?;
+            let mut lease = self
+                .engine
+                .staging_acquire(byte_len)
+                .map_err(map_warp_error)?;
+            lease
+                .write_i32_slice(&params.prompt_tokens)
+                .map_err(map_warp_error)?;
+            // Pass empty slice so WarpEngine::submit uses the pinned lease pointer directly
+            // (zero-copy staged prompt handoff).
+            let req = WarpRequest::generate(params.request_id, &params.model_id, &[]);
+            (lease, req)
+        } else {
+            let item_lens: Vec<usize> = params
+                .media_items
+                .iter()
+                .map(|item| item.image.rgb8.len())
+                .collect();
+            let layout =
+                StagingLease::multimodal_payload_layout(params.prompt_tokens.len(), &item_lens)
+                    .ok_or_else(|| {
+                        ApiError::bad_request("multimodal payload byte size overflow")
+                    })?;
+            let mut lease = self
+                .engine
+                .staging_acquire(layout.total_payload_bytes as u64)
+                .map_err(map_warp_error)?;
+            let items: Vec<(MediaItemWriteSpec, &[u8])> = params
+                .media_items
+                .iter()
+                .map(|item| {
+                    let spec = MediaItemWriteSpec {
+                        kind: MediaKind::ImageRgb8,
+                        token_offset: item.span.token_offset,
+                        token_count: item.span.token_count,
+                        dim0: item.image.meta.height,
+                        dim1: item.image.meta.width,
+                        dim2: 3,
+                        byte_length: item.image.rgb8.len() as u64,
+                        content_hash: item.image.meta.content_hash,
+                    };
+                    (spec, item.image.rgb8.as_slice())
+                })
+                .collect();
+            lease
+                .write_multimodal_payload(&params.prompt_tokens, &items)
+                .map_err(map_warp_error)?;
+            let req = WarpRequest::generate_multimodal(params.request_id, &params.model_id);
+            (lease, req)
+        };
 
-        // Pass empty slice so WarpEngine::submit uses the pinned lease pointer directly
-        // (zero-copy staged prompt handoff).
-        let mut raw_req = WarpRequest::generate(params.request_id, &params.model_id, &[]);
         raw_req.logit_biases = &params.logit_biases;
         raw_req.seed = params.seed;
         raw_req.max_new_tokens = params.max_new_tokens;
-        raw_req.flags = params.flags;
+        raw_req.flags |= params.flags;
         raw_req.top_logprobs = params.top_logprobs;
         raw_req.temperature = params.temperature;
         raw_req.top_k = params.top_k;
@@ -1135,6 +1338,7 @@ pub struct AppState {
     runtime: Option<Arc<WarpRuntime>>,
     pub prober: sys::warp_prober_result_t,
     pub tokenizer_pool: Arc<TokenizerPool>,
+    pub media_pool: Arc<MediaPool>,
     pub admission: Arc<Semaphore>,
     admission_capacity: AtomicUsize,
     pub active_requests: Arc<RwLock<HashMap<String, u64>>>,
@@ -1151,6 +1355,9 @@ impl AppState {
         config: ServerRuntimeConfig,
     ) -> Result<Self, TokenizerError> {
         let tokenizer_pool = Arc::new(TokenizerPool::new(config.tokenizer_pool_config())?);
+        let media_pool = Arc::new(MediaPool::with_defaults().map_err(|err| {
+            TokenizerError::Tokenize(format!("failed to initialize media worker pool: {err}"))
+        })?);
         let backend: Arc<dyn InferenceBackend> = Arc::clone(&runtime) as Arc<dyn InferenceBackend>;
         let initial_concurrency = config.max_concurrency.max(1);
         Ok(Self {
@@ -1158,6 +1365,7 @@ impl AppState {
             runtime: Some(runtime),
             prober,
             tokenizer_pool,
+            media_pool,
             admission: Arc::new(Semaphore::new(initial_concurrency)),
             admission_capacity: AtomicUsize::new(initial_concurrency),
             active_requests: Arc::new(RwLock::new(HashMap::new())),
@@ -1173,12 +1381,16 @@ impl AppState {
         config: ServerRuntimeConfig,
     ) -> Result<Self, TokenizerError> {
         let tokenizer_pool = Arc::new(TokenizerPool::new(config.tokenizer_pool_config())?);
+        let media_pool = Arc::new(MediaPool::with_defaults().map_err(|err| {
+            TokenizerError::Tokenize(format!("failed to initialize media worker pool: {err}"))
+        })?);
         let initial_concurrency = config.max_concurrency.max(1);
         Ok(Self {
             backend,
             runtime: None,
             prober: sys::warp_prober_result_t::default(),
             tokenizer_pool,
+            media_pool,
             admission: Arc::new(Semaphore::new(initial_concurrency)),
             admission_capacity: AtomicUsize::new(initial_concurrency),
             active_requests: Arc::new(RwLock::new(HashMap::new())),
@@ -1276,6 +1488,7 @@ impl AppState {
     }
 
     pub async fn shutdown(&self) {
+        self.media_pool.close();
         self.tokenizer_pool.close();
         if let Some(runtime) = &self.runtime {
             runtime.shutdown().await;

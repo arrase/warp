@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
-use warp_ffi::{WarpEngine, WarpEngineOptions, prober_run, sys};
+use warp_ffi::{VisionMode, WarpEngine, WarpEngineOptions, prober_run, sys};
 use warp_security::SecurityConfig;
 use warp_server::{AppState, ModelLoadSpec, ServerRuntimeConfig, WarpRuntime, serve_with_shutdown};
 
@@ -42,6 +42,7 @@ impl LiveServer {
             flags: model_flags,
             speculative: sys::WARP_SPECULATIVE_AUTO,
             moe_vram_budget_bytes: 0,
+            vision_mode: VisionMode::Auto,
         }];
         let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));
         let state = Arc::new(
@@ -1068,6 +1069,7 @@ async fn gpu_e2e_08_multimodel_coexistence_chat_and_classify() {
             flags: sys::WARP_MODEL_FLAG_NONE,
             speculative: sys::WARP_SPECULATIVE_AUTO,
             moe_vram_budget_bytes: 0,
+            vision_mode: VisionMode::Auto,
         },
         ModelLoadSpec {
             path: classify_path,
@@ -1077,6 +1079,7 @@ async fn gpu_e2e_08_multimodel_coexistence_chat_and_classify() {
             flags: sys::WARP_MODEL_FLAG_NONE,
             speculative: sys::WARP_SPECULATIVE_AUTO,
             moe_vram_budget_bytes: 0,
+            vision_mode: VisionMode::Auto,
         },
     ];
     let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));

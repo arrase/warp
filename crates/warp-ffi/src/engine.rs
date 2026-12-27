@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::ffi::{CString, c_int, c_void};
 use std::mem::{align_of, size_of};
 use std::num::NonZeroU64;
+use std::ops::Range;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -34,6 +35,94 @@ impl WarpPipeline {
             Self::B => 1,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum VisionMode {
+    #[default]
+    Auto,
+    Vram,
+    EncoderRegion,
+    Disabled,
+}
+
+impl VisionMode {
+    pub const fn to_raw(self) -> sys::warp_vision_mode_t {
+        match self {
+            Self::Auto => sys::WARP_VISION_MODE_AUTO,
+            Self::Vram => sys::WARP_VISION_MODE_VRAM,
+            Self::EncoderRegion => sys::WARP_VISION_MODE_ENCODER_REGION,
+            Self::Disabled => sys::WARP_VISION_MODE_DISABLED,
+        }
+    }
+
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Auto),
+            1 => Some(Self::Vram),
+            2 => Some(Self::EncoderRegion),
+            3 => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+}
+
+impl From<VisionMode> for sys::warp_vision_mode_t {
+    fn from(mode: VisionMode) -> Self {
+        mode.to_raw()
+    }
+}
+
+impl From<sys::warp_vision_mode_t> for VisionMode {
+    fn from(raw: sys::warp_vision_mode_t) -> Self {
+        match raw {
+            sys::WARP_VISION_MODE_AUTO => Self::Auto,
+            sys::WARP_VISION_MODE_VRAM => Self::Vram,
+            sys::WARP_VISION_MODE_ENCODER_REGION => Self::EncoderRegion,
+            sys::WARP_VISION_MODE_DISABLED => Self::Disabled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MediaKind {
+    ImageRgb8,
+}
+
+impl MediaKind {
+    pub const fn to_raw(self) -> sys::warp_media_kind_t {
+        match self {
+            Self::ImageRgb8 => sys::WARP_MEDIA_IMAGE_RGB8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaItemWriteSpec {
+    pub kind: MediaKind,
+    pub token_offset: u32,
+    pub token_count: u32,
+    pub dim0: u32,
+    pub dim1: u32,
+    pub dim2: u32,
+    pub byte_length: u64,
+    pub content_hash: [u8; 16],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultimodalPayloadLayout {
+    pub tokens_byte_offset: usize,
+    pub items_byte_offset: usize,
+    pub item_byte_offsets: Vec<usize>,
+    pub total_payload_bytes: usize,
+}
+
+const MULTIMODAL_ITEM_ALIGN: usize = 64;
+
+fn align_up_checked(value: usize, align: usize) -> Option<usize> {
+    debug_assert!(align.is_power_of_two());
+    let mask = align - 1;
+    value.checked_add(mask).map(|v| v & !mask)
 }
 
 pub fn prober_run(
@@ -82,6 +171,7 @@ pub struct WarpModelConfig {
     pub speculative: sys::warp_speculative_mode_t,
     pub priority: sys::warp_model_priority_t,
     pub moe_vram_budget_bytes: u64,
+    pub vision_mode: VisionMode,
 }
 
 impl Default for WarpModelConfig {
@@ -99,6 +189,7 @@ impl Default for WarpModelConfig {
             speculative: sys::WARP_SPECULATIVE_AUTO,
             priority: sys::WARP_MODEL_PRIORITY_AUTO,
             moe_vram_budget_bytes: 0,
+            vision_mode: VisionMode::Auto,
         }
     }
 }
@@ -133,6 +224,7 @@ pub(crate) struct PreparedModelConfig {
     speculative: u32,
     priority: u32,
     moe_vram_budget_bytes: u64,
+    vision_mode: u32,
 }
 
 impl PreparedModelConfig {
@@ -159,6 +251,7 @@ impl PreparedModelConfig {
             speculative: cfg.speculative as u32,
             priority: cfg.priority as u32,
             moe_vram_budget_bytes: cfg.moe_vram_budget_bytes,
+            vision_mode: cfg.vision_mode.to_raw() as u32,
         })
     }
 
@@ -176,6 +269,7 @@ impl PreparedModelConfig {
             speculative: self.speculative,
             priority: self.priority,
             moe_vram_budget_bytes: self.moe_vram_budget_bytes,
+            vision_mode: self.vision_mode,
             ..Default::default()
         }
     }
@@ -247,6 +341,12 @@ impl<'a> WarpRequest<'a> {
             score_chunk_size: 0,
             score_lm_head_micro_batch: 0,
         }
+    }
+
+    pub fn generate_multimodal(request_id: u64, model_id: &'a str) -> Self {
+        let mut req = Self::generate(request_id, model_id, &[]);
+        req.flags = sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+        req
     }
 
     pub fn classify(request_id: u64, model_id: &'a str, total_tokens: u32) -> Self {
@@ -444,6 +544,8 @@ impl WarpEngine {
             data,
             capacity_bytes: raw_lease.capacity_bytes,
             staged_token_count: 0,
+            staged_multimodal: false,
+            staged_tokens_byte_offset: 0,
         })
     }
 
@@ -477,7 +579,74 @@ impl WarpEngine {
             }
         };
 
-        let (prompt_ptr, prompt_count) = if req.task_kind == sys::WARP_TASK_CLASSIFY {
+        let is_multimodal = (req.flags & sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD) != 0;
+        if is_multimodal && req.task_kind == sys::WARP_TASK_CLASSIFY {
+            return Err(SubmitError {
+                error: WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    "WARP_REQ_FLAG_MULTIMODAL_PAYLOAD cannot be combined with WARP_TASK_CLASSIFY",
+                ),
+                staging_lease,
+                grammar_matcher,
+            });
+        }
+        if !is_multimodal && staging_lease.as_ref().is_some_and(|l| l.staged_multimodal) {
+            return Err(SubmitError {
+                error: WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    "multimodal-staged StagingLease requires WARP_REQ_FLAG_MULTIMODAL_PAYLOAD",
+                ),
+                staging_lease,
+                grammar_matcher,
+            });
+        }
+
+        let (prompt_ptr, prompt_count) = if is_multimodal {
+            let Some(ref lease) = staging_lease else {
+                return Err(SubmitError {
+                    error: WarpError::with_detail(
+                        sys::WARP_ERR_INVALID_ARG,
+                        "WARP_REQ_FLAG_MULTIMODAL_PAYLOAD requires a multimodal-staged StagingLease",
+                    ),
+                    staging_lease,
+                    grammar_matcher,
+                });
+            };
+            if !lease.staged_multimodal || lease.staged_token_count == 0 {
+                return Err(SubmitError {
+                    error: WarpError::with_detail(
+                        sys::WARP_ERR_INVALID_ARG,
+                        "WARP_REQ_FLAG_MULTIMODAL_PAYLOAD requires a StagingLease prepared via prepare_multimodal_payload",
+                    ),
+                    staging_lease,
+                    grammar_matcher,
+                });
+            }
+            if (!req.prompt_tokens.is_empty()
+                && req.prompt_tokens.len() != lease.staged_token_count as usize)
+                || (req.prompt_token_count != 0
+                    && req.prompt_token_count != lease.staged_token_count)
+            {
+                return Err(SubmitError {
+                    error: WarpError::with_detail(
+                        sys::WARP_ERR_INVALID_ARG,
+                        "prompt_token_count does not match multimodal-staged token count",
+                    ),
+                    staging_lease,
+                    grammar_matcher,
+                });
+            }
+            // SAFETY: `prepare_multimodal_payload` verified `staged_tokens_byte_offset` +
+            // `staged_token_count * 4 <= capacity_bytes` and 4-byte alignment.
+            let tokens_ptr = unsafe {
+                lease
+                    .data
+                    .as_ptr()
+                    .add(lease.staged_tokens_byte_offset)
+                    .cast::<i32>() as *const i32
+            };
+            (tokens_ptr, lease.staged_token_count)
+        } else if req.task_kind == sys::WARP_TASK_CLASSIFY {
             let count = if req.prompt_token_count > 0 {
                 req.prompt_token_count
             } else {
@@ -682,6 +851,8 @@ pub struct StagingLease {
     data: NonNull<u8>,
     capacity_bytes: u64,
     staged_token_count: u32,
+    staged_multimodal: bool,
+    staged_tokens_byte_offset: usize,
 }
 
 // SAFETY: A `StagingLease` uniquely owns a disjoint extent in pinned host staging memory.
@@ -698,6 +869,10 @@ impl StagingLease {
 
     pub fn staged_token_count(&self) -> u32 {
         self.staged_token_count
+    }
+
+    pub fn is_multimodal(&self) -> bool {
+        self.staged_multimodal
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -737,7 +912,248 @@ impl StagingLease {
             }
         }
         self.staged_token_count = token_count;
+        self.staged_multimodal = false;
+        self.staged_tokens_byte_offset = 0;
         Ok(base_ptr.cast::<i32>() as *const i32)
+    }
+
+    /// Computes exact checked byte offsets for a `WARP_MEDIA_PAYLOAD_MAGIC` staging envelope:
+    /// - 32-byte `warp_media_payload_header_t` at offset 0
+    /// - 4-byte-aligned `int32_t[token_count]` at `tokens_byte_offset`
+    /// - 8-byte-aligned `warp_media_item_desc_t[item_count]` at `items_byte_offset`
+    /// - 64-byte-aligned per-item media blobs at `item_byte_offsets[i]`
+    pub fn multimodal_payload_layout(
+        token_count: usize,
+        item_byte_lengths: &[usize],
+    ) -> Option<MultimodalPayloadLayout> {
+        u32::try_from(token_count).ok()?;
+        u32::try_from(item_byte_lengths.len()).ok()?;
+
+        let header_bytes = size_of::<sys::warp_media_payload_header_t>();
+        let tokens_byte_offset = align_up_checked(header_bytes, align_of::<i32>())?;
+        let tokens_bytes = token_count.checked_mul(size_of::<i32>())?;
+        let tokens_end = tokens_byte_offset.checked_add(tokens_bytes)?;
+        let items_byte_offset =
+            align_up_checked(tokens_end, align_of::<sys::warp_media_item_desc_t>())?;
+
+        u32::try_from(tokens_byte_offset).ok()?;
+        u32::try_from(items_byte_offset).ok()?;
+
+        let items_bytes = item_byte_lengths
+            .len()
+            .checked_mul(size_of::<sys::warp_media_item_desc_t>())?;
+        let mut cursor = items_byte_offset.checked_add(items_bytes)?;
+        let mut item_byte_offsets = Vec::with_capacity(item_byte_lengths.len());
+        for &byte_len in item_byte_lengths {
+            let item_off = align_up_checked(cursor, MULTIMODAL_ITEM_ALIGN)?;
+            cursor = item_off.checked_add(byte_len)?;
+            item_byte_offsets.push(item_off);
+        }
+
+        Some(MultimodalPayloadLayout {
+            tokens_byte_offset,
+            items_byte_offset,
+            item_byte_offsets,
+            total_payload_bytes: cursor,
+        })
+    }
+
+    /// Writes `warp_media_payload_header_t`, `tokens`, and `warp_media_item_desc_t[]` into this
+    /// pinned lease (zeroing inter-section alignment padding) and returns the exact 64-byte-aligned
+    /// `Range<usize>` byte slices inside `self.as_mut_slice()` for zero-copy item pixel writes.
+    ///
+    /// Never overwrites the returned item byte ranges, so callers may either fill pixels after
+    /// calling this method or fill pixels first using `multimodal_payload_layout()` and commit the
+    /// header/descriptors (with finalized `content_hash`) afterward.
+    pub fn prepare_multimodal_payload(
+        &mut self,
+        tokens: &[i32],
+        items: &[MediaItemWriteSpec],
+    ) -> Result<Vec<Range<usize>>, WarpError> {
+        if tokens.is_empty() || items.is_empty() {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "multimodal payload requires non-empty tokens and items",
+            ));
+        }
+
+        let mut item_lengths = Vec::with_capacity(items.len());
+        let mut prev_span_end: usize = 0;
+        for spec in items {
+            if spec.token_count == 0 {
+                return Err(WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    "media item token_count must be greater than zero",
+                ));
+            }
+            let span_start = spec.token_offset as usize;
+            if span_start < prev_span_end {
+                return Err(WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    "media item token spans must be strictly ascending and disjoint",
+                ));
+            }
+            let span_end = span_start
+                .checked_add(spec.token_count as usize)
+                .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+            if span_end > tokens.len() {
+                return Err(WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    "media item token span exceeds prompt token count",
+                ));
+            }
+            prev_span_end = span_end;
+            match spec.kind {
+                MediaKind::ImageRgb8 => {
+                    if spec.dim0 == 0 || spec.dim1 == 0 || spec.dim2 != 3 {
+                        return Err(WarpError::with_detail(
+                            sys::WARP_ERR_INVALID_ARG,
+                            "IMAGE_RGB8 requires dim0 > 0, dim1 > 0, and dim2 == 3",
+                        ));
+                    }
+                    let expected_bytes = u64::from(spec.dim0)
+                        .checked_mul(u64::from(spec.dim1))
+                        .and_then(|px| px.checked_mul(u64::from(spec.dim2)))
+                        .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+                    if spec.byte_length != expected_bytes {
+                        return Err(WarpError::with_detail(
+                            sys::WARP_ERR_INVALID_ARG,
+                            "IMAGE_RGB8 byte_length must equal dim0 * dim1 * dim2",
+                        ));
+                    }
+                }
+            }
+            let len = usize::try_from(spec.byte_length)
+                .map_err(|_| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+            item_lengths.push(len);
+        }
+
+        let layout =
+            Self::multimodal_payload_layout(tokens.len(), &item_lengths).ok_or_else(|| {
+                WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    "multimodal payload layout overflow",
+                )
+            })?;
+
+        if (layout.total_payload_bytes as u64) > self.capacity_bytes {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "multimodal payload exceeds staging lease capacity",
+            ));
+        }
+
+        let base_ptr = self.data.as_ptr();
+        if !(base_ptr as usize).is_multiple_of(MULTIMODAL_ITEM_ALIGN) {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INTERNAL,
+                "staging lease base pointer is not 64-byte aligned",
+            ));
+        }
+
+        let header_bytes = size_of::<sys::warp_media_payload_header_t>();
+        let tokens_bytes = std::mem::size_of_val(tokens);
+        let tokens_end = layout.tokens_byte_offset + tokens_bytes;
+        let desc_bytes = size_of::<sys::warp_media_item_desc_t>();
+        let items_end = layout.items_byte_offset + items.len() * desc_bytes;
+
+        let header = sys::warp_media_payload_header_t {
+            struct_size: header_bytes as u32,
+            magic: sys::WARP_MEDIA_PAYLOAD_MAGIC,
+            token_count: tokens.len() as u32,
+            item_count: items.len() as u32,
+            tokens_byte_offset: layout.tokens_byte_offset as u32,
+            items_byte_offset: layout.items_byte_offset as u32,
+            total_payload_bytes: layout.total_payload_bytes as u64,
+        };
+
+        let mut ranges = Vec::with_capacity(items.len());
+        // SAFETY: `layout.total_payload_bytes <= capacity_bytes`, `base_ptr` is 64-byte aligned,
+        // all offsets satisfy their struct/element alignments, and source data does not alias this
+        // exclusively owned staging lease.
+        unsafe {
+            ptr::copy_nonoverlapping(ptr::from_ref(&header).cast::<u8>(), base_ptr, header_bytes);
+            ptr::copy_nonoverlapping(
+                tokens.as_ptr().cast::<u8>(),
+                base_ptr.add(layout.tokens_byte_offset),
+                tokens_bytes,
+            );
+            if layout.items_byte_offset > tokens_end {
+                ptr::write_bytes(
+                    base_ptr.add(tokens_end),
+                    0,
+                    layout.items_byte_offset - tokens_end,
+                );
+            }
+            let mut prev_end = items_end;
+            for (idx, (spec, &item_off)) in items.iter().zip(&layout.item_byte_offsets).enumerate()
+            {
+                let content_hash_lo = u64::from_le_bytes(
+                    spec.content_hash[0..8]
+                        .try_into()
+                        .expect("8-byte content_hash_lo"),
+                );
+                let content_hash_hi = u64::from_le_bytes(
+                    spec.content_hash[8..16]
+                        .try_into()
+                        .expect("8-byte content_hash_hi"),
+                );
+                let desc = sys::warp_media_item_desc_t {
+                    kind: spec.kind.to_raw() as u32,
+                    token_offset: spec.token_offset,
+                    token_count: spec.token_count,
+                    dim0: spec.dim0,
+                    dim1: spec.dim1,
+                    dim2: spec.dim2,
+                    byte_offset: item_off as u64,
+                    byte_length: spec.byte_length,
+                    content_hash_lo,
+                    content_hash_hi,
+                };
+                ptr::copy_nonoverlapping(
+                    ptr::from_ref(&desc).cast::<u8>(),
+                    base_ptr.add(layout.items_byte_offset + idx * desc_bytes),
+                    desc_bytes,
+                );
+                if item_off > prev_end {
+                    ptr::write_bytes(base_ptr.add(prev_end), 0, item_off - prev_end);
+                }
+                let item_len = item_lengths[idx];
+                prev_end = item_off + item_len;
+                ranges.push(item_off..prev_end);
+            }
+        }
+
+        self.staged_token_count = tokens.len() as u32;
+        self.staged_multimodal = true;
+        self.staged_tokens_byte_offset = layout.tokens_byte_offset;
+        Ok(ranges)
+    }
+
+    /// Convenience helper that stages `tokens` plus already-buffered `(spec, bytes)` media items
+    /// into a `WARP_MEDIA_PAYLOAD_MAGIC` envelope and returns `total_payload_bytes`.
+    pub fn write_multimodal_payload(
+        &mut self,
+        tokens: &[i32],
+        items: &[(MediaItemWriteSpec, &[u8])],
+    ) -> Result<usize, WarpError> {
+        let mut specs = Vec::with_capacity(items.len());
+        for (spec, data) in items {
+            if (data.len() as u64) != spec.byte_length {
+                return Err(WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    "media item data slice length does not match spec.byte_length",
+                ));
+            }
+            specs.push(*spec);
+        }
+        let ranges = self.prepare_multimodal_payload(tokens, &specs)?;
+        let total = ranges.last().map_or(0, |r| r.end);
+        let slice = self.as_mut_slice();
+        for (range, (_, data)) in ranges.into_iter().zip(items) {
+            slice[range].copy_from_slice(data);
+        }
+        Ok(total)
     }
 
     pub fn classify_payload_size(
@@ -943,6 +1359,8 @@ impl StagingLease {
         }
 
         self.staged_token_count = total_tokens;
+        self.staged_multimodal = false;
+        self.staged_tokens_byte_offset = 0;
         Ok(total_bytes)
     }
 
@@ -1150,6 +1568,8 @@ mod tests {
             data: NonNull::dangling(),
             capacity_bytes: 64,
             staged_token_count: 0,
+            staged_multimodal: false,
+            staged_tokens_byte_offset: 0,
         };
         let req = WarpRequest::generate(1, "model", &[1, 2, 3]);
 
@@ -1188,6 +1608,8 @@ mod tests {
             data: NonNull::new(backing.as_mut_ptr().cast::<u8>()).unwrap(),
             capacity_bytes: (backing.len() * size_of::<u32>()) as u64,
             staged_token_count: 0,
+            staged_multimodal: false,
+            staged_tokens_byte_offset: 0,
         };
 
         let tokens = [10, 20, 30, 40, 50];
@@ -1384,5 +1806,319 @@ mod tests {
             sys::WARP_ERR_FORMAT
         );
         bad_len.handle = None;
+    }
+
+    #[repr(align(64))]
+    #[derive(Clone, Copy)]
+    struct Aligned64 {
+        _bytes: [u8; 64],
+    }
+
+    #[test]
+    fn multimodal_payload_layout_zero_copy_prepare_write_and_validation() {
+        let engine = WarpEngine::new_dangling_for_test(0x7000);
+        // Sentinel pre-fill with 0xA5 so any uninitialized padding gap is caught immediately.
+        let mut backing = vec![
+            Aligned64 {
+                _bytes: [0xA5u8; 64]
+            };
+            16
+        ];
+        let mut lease = StagingLease {
+            engine: Arc::clone(&engine),
+            handle: NonZeroU64::new(9),
+            data: NonNull::new(backing.as_mut_ptr().cast::<u8>()).unwrap(),
+            capacity_bytes: (backing.len() * 64) as u64,
+            staged_token_count: 0,
+            staged_multimodal: false,
+            staged_tokens_byte_offset: 0,
+        };
+
+        // Odd token count (7) forces +4 bytes of alignment padding before 8-byte-aligned item descs.
+        let tokens = [2, 105, 255_999, 258_880, 258_880, 258_882, 106];
+        let hash0: [u8; 16] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16,
+            0x17, 0x18,
+        ];
+        let hash1: [u8; 16] = [
+            0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+            0x90, 0xA0,
+        ];
+        let spec0 = MediaItemWriteSpec {
+            kind: MediaKind::ImageRgb8,
+            token_offset: 3,
+            token_count: 2,
+            dim0: 2,
+            dim1: 3,
+            dim2: 3,
+            byte_length: 18,
+            content_hash: hash0,
+        };
+        let spec1 = MediaItemWriteSpec {
+            kind: MediaKind::ImageRgb8,
+            token_offset: 5,
+            token_count: 1,
+            dim0: 1,
+            dim1: 4,
+            dim2: 3,
+            byte_length: 12,
+            content_hash: hash1,
+        };
+
+        let layout = StagingLease::multimodal_payload_layout(tokens.len(), &[18, 12])
+            .expect("layout must succeed");
+        assert_eq!(layout.tokens_byte_offset, 32);
+        // 32 + 7 * 4 = 60 -> aligned to 8 = 64.
+        assert_eq!(layout.items_byte_offset, 64);
+        // 64 + 2 * 56 = 176 -> aligned to 64 = 192.
+        // 192 + 18 = 210 -> aligned to 64 = 256.
+        assert_eq!(layout.item_byte_offsets, vec![192, 256]);
+        assert_eq!(layout.total_payload_bytes, 268);
+
+        // Zero-copy flow: prepare_multimodal_payload returns exact 64-byte-aligned ranges.
+        let ranges = lease
+            .prepare_multimodal_payload(&tokens, &[spec0, spec1])
+            .expect("prepare_multimodal_payload succeeds");
+        assert_eq!(ranges, vec![192..210, 256..268]);
+        assert!(lease.is_multimodal());
+        assert_eq!(lease.staged_token_count(), 7);
+
+        let img0_bytes: Vec<u8> = (0u8..18).collect();
+        let img1_bytes: Vec<u8> = (100u8..112).collect();
+        lease.as_mut_slice()[ranges[0].clone()].copy_from_slice(&img0_bytes);
+        lease.as_mut_slice()[ranges[1].clone()].copy_from_slice(&img1_bytes);
+
+        // Re-committing descriptors with updated hash preserves already-written zero-copy pixels.
+        let updated_spec0 = MediaItemWriteSpec {
+            content_hash: [0x5Au8; 16],
+            ..spec0
+        };
+        let ranges_again = lease
+            .prepare_multimodal_payload(&tokens, &[updated_spec0, spec1])
+            .expect("re-commit succeeds");
+        assert_eq!(ranges_again, ranges);
+        assert_eq!(&lease.as_mut_slice()[192..210], img0_bytes.as_slice());
+        assert_eq!(&lease.as_mut_slice()[256..268], img1_bytes.as_slice());
+
+        // Convenience write_multimodal_payload writes header, tokens, descs, and pixels together.
+        let written = lease
+            .write_multimodal_payload(&tokens, &[(spec0, &img0_bytes), (spec1, &img1_bytes)])
+            .expect("write_multimodal_payload succeeds");
+        assert_eq!(written, 268);
+
+        let raw_ptr = backing.as_ptr().cast::<u8>();
+        let hdr = unsafe { ptr::read(raw_ptr.cast::<sys::warp_media_payload_header_t>()) };
+        assert_eq!(hdr.struct_size, 32);
+        assert_eq!(hdr.magic, sys::WARP_MEDIA_PAYLOAD_MAGIC);
+        assert_eq!(hdr.token_count, 7);
+        assert_eq!(hdr.item_count, 2);
+        assert_eq!(hdr.tokens_byte_offset, 32);
+        assert_eq!(hdr.items_byte_offset, 64);
+        assert_eq!(hdr.total_payload_bytes, 268);
+
+        let raw_slice = unsafe { std::slice::from_raw_parts(raw_ptr, written) };
+        // Padding between tokens (60..64), descs (176..192), and items (210..256) must be zeroed.
+        assert_eq!(&raw_slice[60..64], &[0u8; 4]);
+        assert_eq!(&raw_slice[176..192], &[0u8; 16]);
+        assert_eq!(&raw_slice[210..256], &[0u8; 46]);
+
+        let desc0 = unsafe { ptr::read(raw_ptr.add(64).cast::<sys::warp_media_item_desc_t>()) };
+        assert_eq!(desc0.kind, sys::WARP_MEDIA_IMAGE_RGB8 as u32);
+        assert_eq!(desc0.token_offset, 3);
+        assert_eq!(desc0.token_count, 2);
+        assert_eq!((desc0.dim0, desc0.dim1, desc0.dim2), (2, 3, 3));
+        assert_eq!(desc0.byte_offset, 192);
+        assert_eq!(desc0.byte_length, 18);
+        assert_eq!(desc0.content_hash_lo, 0x0807_0605_0403_0201);
+        assert_eq!(desc0.content_hash_hi, 0x1817_1615_1413_1211);
+
+        let desc1 =
+            unsafe { ptr::read(raw_ptr.add(64 + 56).cast::<sys::warp_media_item_desc_t>()) };
+        assert_eq!(desc1.token_offset, 5);
+        assert_eq!(desc1.token_count, 1);
+        assert_eq!(desc1.byte_offset, 256);
+        assert_eq!(desc1.byte_length, 12);
+        assert_eq!(desc1.content_hash_lo, 0x2010_FFEE_DDCC_BBAA);
+        assert_eq!(desc1.content_hash_hi, 0xA090_8070_6050_4030);
+        assert_eq!(&raw_slice[192..210], img0_bytes.as_slice());
+        assert_eq!(&raw_slice[256..268], img1_bytes.as_slice());
+
+        // Negative validation tests.
+        assert!(
+            lease
+                .prepare_multimodal_payload(&[], &[spec0])
+                .unwrap_err()
+                .is_invalid_arg()
+        );
+        assert!(
+            lease
+                .prepare_multimodal_payload(&tokens, &[])
+                .unwrap_err()
+                .is_invalid_arg()
+        );
+        assert!(
+            lease
+                .prepare_multimodal_payload(
+                    &tokens,
+                    &[MediaItemWriteSpec {
+                        token_offset: 6,
+                        token_count: 2,
+                        ..spec0
+                    }],
+                )
+                .unwrap_err()
+                .is_invalid_arg()
+        );
+        assert!(
+            lease
+                .prepare_multimodal_payload(&tokens, &[MediaItemWriteSpec { dim2: 4, ..spec0 }],)
+                .unwrap_err()
+                .is_invalid_arg()
+        );
+        assert!(
+            lease
+                .prepare_multimodal_payload(
+                    &tokens,
+                    &[MediaItemWriteSpec {
+                        byte_length: 19,
+                        ..spec0
+                    }],
+                )
+                .unwrap_err()
+                .is_invalid_arg()
+        );
+        assert!(
+            lease
+                .write_multimodal_payload(&tokens, &[(spec0, &[0u8; 17])])
+                .unwrap_err()
+                .is_invalid_arg()
+        );
+        // Layout overflow check.
+        assert!(StagingLease::multimodal_payload_layout(usize::MAX, &[1]).is_none());
+        assert!(StagingLease::multimodal_payload_layout(4, &[usize::MAX]).is_none());
+
+        // Switching the same lease back to plain i32 tokens clears `is_multimodal()`.
+        lease.write_i32_slice(&tokens).expect("write_i32_slice ok");
+        assert!(!lease.is_multimodal());
+
+        lease.disarm();
+    }
+
+    #[test]
+    fn prepare_multimodal_payload_rejects_overlapping_and_unsorted_spans() {
+        let engine = WarpEngine::new_dangling_for_test(0x7001);
+        let mut backing = vec![Aligned64 { _bytes: [0u8; 64] }; 8];
+        let mut lease = StagingLease {
+            engine: Arc::clone(&engine),
+            handle: NonZeroU64::new(10),
+            data: NonNull::new(backing.as_mut_ptr().cast::<u8>()).unwrap(),
+            capacity_bytes: (backing.len() * 64) as u64,
+            staged_token_count: 0,
+            staged_multimodal: false,
+            staged_tokens_byte_offset: 0,
+        };
+
+        let tokens = [2, 105, 255_999, 258_880, 258_880, 258_882, 106];
+        let make_spec = |token_offset: u32, token_count: u32| MediaItemWriteSpec {
+            kind: MediaKind::ImageRgb8,
+            token_offset,
+            token_count,
+            dim0: 1,
+            dim1: 1,
+            dim2: 3,
+            byte_length: 3,
+            content_hash: [0x22; 16],
+        };
+
+        // Overlapping: [3, 5) followed by [4, 5).
+        let overlap_err = lease
+            .prepare_multimodal_payload(&tokens, &[make_spec(3, 2), make_spec(4, 1)])
+            .expect_err("overlapping token spans must be rejected");
+        assert_eq!(overlap_err.status(), sys::WARP_ERR_INVALID_ARG);
+
+        // Unsorted: [5, 6) followed by [3, 5).
+        let unsorted_err = lease
+            .prepare_multimodal_payload(&tokens, &[make_spec(5, 1), make_spec(3, 2)])
+            .expect_err("unsorted token spans must be rejected");
+        assert_eq!(unsorted_err.status(), sys::WARP_ERR_INVALID_ARG);
+
+        // Identical span start: [2, 3) followed by [2, 3).
+        let dup_err = lease
+            .prepare_multimodal_payload(&tokens, &[make_spec(2, 1), make_spec(2, 1)])
+            .expect_err("duplicate token spans must be rejected");
+        assert_eq!(dup_err.status(), sys::WARP_ERR_INVALID_ARG);
+
+        lease.disarm();
+    }
+
+    #[test]
+    fn submit_validates_multimodal_flag_and_staging_lease_contract() {
+        let engine = WarpEngine::new_dangling_for_test(0x8000);
+        let mut backing = vec![Aligned64 { _bytes: [0u8; 64] }; 8];
+
+        // 1. Flag set without a staging lease -> rejected before C++.
+        let mm_req = WarpRequest::generate_multimodal(10, "gemma4:26b");
+        let err = engine
+            .submit(&mm_req, None, None)
+            .expect_err("multimodal flag without lease must fail");
+        assert!(err.error.is_invalid_arg());
+
+        // 2. Flag set with a non-multimodal staging lease -> rejected & returns lease intact.
+        let mut plain_lease = StagingLease {
+            engine: Arc::clone(&engine),
+            handle: NonZeroU64::new(11),
+            data: NonNull::new(backing.as_mut_ptr().cast::<u8>()).unwrap(),
+            capacity_bytes: (backing.len() * 64) as u64,
+            staged_token_count: 0,
+            staged_multimodal: false,
+            staged_tokens_byte_offset: 0,
+        };
+        plain_lease.write_i32_slice(&[2, 105, 106]).unwrap();
+        let mut err = engine
+            .submit(&mm_req, Some(plain_lease), None)
+            .expect_err("multimodal flag with non-multimodal lease must fail");
+        assert!(err.error.is_invalid_arg());
+        let mut lease = err.staging_lease.take().expect("lease returned intact");
+
+        // 3. Multimodal-staged lease submitted WITHOUT WARP_REQ_FLAG_MULTIMODAL_PAYLOAD -> rejected.
+        let spec = MediaItemWriteSpec {
+            kind: MediaKind::ImageRgb8,
+            token_offset: 1,
+            token_count: 1,
+            dim0: 1,
+            dim1: 1,
+            dim2: 3,
+            byte_length: 3,
+            content_hash: [0x11; 16],
+        };
+        lease
+            .write_multimodal_payload(&[2, 258_880, 106], &[(spec, &[1, 2, 3])])
+            .unwrap();
+        let text_req = WarpRequest::generate(11, "gemma4:26b", &[]);
+        let mut err = engine
+            .submit(&text_req, Some(lease), None)
+            .expect_err("multimodal lease without multimodal flag must fail");
+        assert!(err.error.is_invalid_arg());
+        let lease = err.staging_lease.take().expect("lease returned intact");
+
+        // 4. Multimodal flag combined with WARP_TASK_CLASSIFY -> rejected.
+        let mut cls_req = WarpRequest::classify(12, "pplx", 3);
+        cls_req.flags = sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+        let mut err = engine
+            .submit(&cls_req, Some(lease), None)
+            .expect_err("multimodal flag on classify task must fail");
+        assert!(err.error.is_invalid_arg());
+        let mut lease = err.staging_lease.take().expect("lease returned intact");
+
+        // 5. Mismatched prompt_token_count -> rejected.
+        let mut bad_count_req = WarpRequest::generate_multimodal(13, "gemma4:26b");
+        bad_count_req.prompt_token_count = 99;
+        let mut err = engine
+            .submit(&bad_count_req, Some(lease), None)
+            .expect_err("mismatched prompt_token_count must fail");
+        assert!(err.error.is_invalid_arg());
+        lease = err.staging_lease.take().expect("lease returned intact");
+
+        lease.disarm();
     }
 }

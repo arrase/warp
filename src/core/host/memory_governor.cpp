@@ -63,6 +63,7 @@ infeasible_reason_to_status(uint32_t infeasible_reason) noexcept {
     case WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE:
         return WARP_ERR_INVALID_ARG;
     case WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE:
+    case WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE:
         return WARP_ERR_UNSUPPORTED;
     case WARP_INFEASIBLE_VRAM_BUDGET:
     case WARP_INFEASIBLE_HOST_PINNED_BUDGET:
@@ -88,6 +89,45 @@ struct VictimCandidate {
 [[nodiscard]] constexpr uint8_t
 borrow_reclaim_class_order(ArenaAccountingClass accounting_class) noexcept {
     return (accounting_class == ArenaAccountingClass::VramElasticMoE) ? 0U : 1U;
+}
+
+struct BorrowOrderKey {
+    ArenaAccountingClass accounting_class = ArenaAccountingClass::VramElasticKv;
+    uint8_t rank = 1U;
+    uint64_t last_active_ns = 0ULL;
+    std::string_view arena_id;
+};
+
+[[nodiscard]] bool borrow_reclaim_comes_first(const BorrowOrderKey& a,
+                                              const BorrowOrderKey& b) noexcept {
+    if (a.rank != b.rank) {
+        return a.rank < b.rank;
+    }
+    if (const auto [cls_a, cls_b] = std::pair{borrow_reclaim_class_order(a.accounting_class),
+                                              borrow_reclaim_class_order(b.accounting_class)};
+        cls_a != cls_b) {
+        return cls_a < cls_b;
+    }
+    if (a.last_active_ns != b.last_active_ns) {
+        return a.last_active_ns < b.last_active_ns;
+    }
+    return a.arena_id < b.arena_id;
+}
+
+[[nodiscard]] bool borrow_restore_comes_first(const BorrowOrderKey& a,
+                                              const BorrowOrderKey& b) noexcept {
+    if (const auto [cls_a, cls_b] = std::pair{borrow_reclaim_class_order(a.accounting_class),
+                                              borrow_reclaim_class_order(b.accounting_class)};
+        cls_a != cls_b) {
+        return cls_a < cls_b;
+    }
+    if (a.rank != b.rank) {
+        return a.rank > b.rank;
+    }
+    if (a.last_active_ns != b.last_active_ns) {
+        return a.last_active_ns > b.last_active_ns;
+    }
+    return a.arena_id < b.arena_id;
 }
 
 [[nodiscard]] bool victim_comes_first(const VictimCandidate& a, const VictimCandidate& b) noexcept {
@@ -121,6 +161,7 @@ borrow_reclaim_class_order(ArenaAccountingClass accounting_class) noexcept {
     switch (static_cast<warp_infeasible_reason_t>(infeasible_reason)) {
     case WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC:
     case WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE:
+    case WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE:
     case WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE:
     case WARP_INFEASIBLE_PERSISTENT_SCRATCH:
         return true;
@@ -270,6 +311,9 @@ merge_reconfig_defaults(const warp_model_config_t& req_cfg,
     if (eff.moe_vram_budget_bytes == 0ULL) {
         eff.moe_vram_budget_bytes = cur.moe_vram_budget_bytes;
     }
+    if (eff.vision_mode == static_cast<uint32_t>(WARP_VISION_MODE_AUTO)) {
+        eff.vision_mode = static_cast<uint32_t>(cur.vision_mode);
+    }
     return eff;
 }
 
@@ -299,6 +343,15 @@ build_resolved_model_config(const ModelFootprintSpec& spec, const warp_model_con
     resolved.speculative = spec_res.ok() ? *spec_res.value : WARP_SPECULATIVE_DISABLED;
     resolved.priority = MemoryGovernorCore::resolve_priority(spec, eff.priority);
     resolved.profile = static_cast<warp_profile_t>(feas.recommended_profile);
+    if (feas.recommended_vision_mode != static_cast<uint32_t>(WARP_VISION_MODE_AUTO) &&
+        feas.recommended_vision_mode <= static_cast<uint32_t>(WARP_VISION_MODE_DISABLED)) {
+        resolved.vision_mode = static_cast<warp_vision_mode_t>(feas.recommended_vision_mode);
+    } else if (eff.vision_mode != static_cast<uint32_t>(WARP_VISION_MODE_AUTO) &&
+               eff.vision_mode <= static_cast<uint32_t>(WARP_VISION_MODE_DISABLED)) {
+        resolved.vision_mode = static_cast<warp_vision_mode_t>(eff.vision_mode);
+    } else {
+        resolved.vision_mode = WARP_VISION_MODE_DISABLED;
+    }
     resolved.moe_vram_budget_bytes = eff.moe_vram_budget_bytes;
     resolved.prefix_cache_enabled = (eff.flags & WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE) == 0U;
     resolved.cuda_graphs_enabled = (eff.flags & WARP_MODEL_FLAG_DISABLE_CUDA_GRAPHS) == 0U;
@@ -373,6 +426,11 @@ void apply_eviction_plan_outcome(LoadPlanOutcome& outcome, const EvictionDeficit
             static_cast<uint32_t>(outcome.resolved.target_residency);
         outcome.feasibility.recommended_context_tokens = eval_ctx;
         outcome.feasibility.recommended_max_batch = outcome.resolved.max_batch;
+        if (outcome.feasibility.recommended_vision_mode ==
+            static_cast<uint32_t>(WARP_VISION_MODE_AUTO)) {
+            outcome.feasibility.recommended_vision_mode =
+                static_cast<uint32_t>(outcome.resolved.vision_mode);
+        }
         outcome.feasibility.max_achievable_context_tokens =
             std::max(outcome.feasibility.max_achievable_context_tokens, eval_ctx);
     }
@@ -390,6 +448,9 @@ void finalize_load_plan_status(LoadPlanOutcome& outcome, const Result<warp_kv_co
         outcome.error = codec_res.error;
     } else if (!spec_res.ok()) {
         outcome.error = spec_res.error;
+    } else if (outcome.feasibility.infeasible_reason ==
+               static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE)) {
+        outcome.error = "requested vision_mode is unsupported by this model";
     } else {
         outcome.error = "model configuration failed feasibility check";
     }
@@ -402,6 +463,7 @@ struct LedgerTotals {
     uint64_t vram_kv_budget = 0ULL;
     uint64_t vram_kv_mapped = 0ULL;
     uint64_t vram_gdn = 0ULL;
+    uint64_t vram_vision = 0ULL;
     uint64_t vram_graphs = 0ULL;
     uint64_t persistent_used = 0ULL;
     uint64_t pinned_ram = 0ULL;
@@ -430,8 +492,8 @@ build_vram_accounting_snapshot(const BudgetSnapshot& base, const LedgerTotals& l
     const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(pinned_ram);
 
     const uint64_t moe_committed = std::max(ledger.vram_moe_budget, vram_moe_mapped);
-    const uint64_t arena_committed =
-        ledger.vram_weights + moe_committed + ledger.vram_kv_budget + ledger.vram_gdn + vram_mmu;
+    const uint64_t arena_committed = ledger.vram_weights + moe_committed + ledger.vram_kv_budget +
+                                     ledger.vram_gdn + ledger.vram_vision + vram_mmu;
     const uint64_t total_committed = base.vram_reserved_runtime_overhead_bytes + arena_committed;
     const uint64_t headroom = (base.vram_usable_bytes > 0ULL)
                                   ? sat_sub_u64(base.vram_usable_bytes, total_committed)
@@ -459,6 +521,7 @@ build_vram_accounting_snapshot(const BudgetSnapshot& base, const LedgerTotals& l
                 .vram_mapped_bytes = vram_kv_mapped,
             },
         .vram_gdn_bytes = ledger.vram_gdn,
+        .vram_vision_bytes = ledger.vram_vision,
         .vram_graphs_reserved_bytes = graphs_reserved,
         .vram_mmu_overhead_bytes = vram_mmu,
         .vram_total_committed_bytes = total_committed,
@@ -522,7 +585,8 @@ BudgetSnapshot MemoryGovernorCore::current_budget_locked(std::string_view exclud
 
         if (is_vram_resident_state(rec.state)) {
             const uint64_t arena_vram = rec.vram_weights_bytes + rec.moe.vram_budget_bytes +
-                                        rec.vram_kv_budget_bytes + rec.vram_gdn_bytes;
+                                        rec.vram_kv_budget_bytes + rec.vram_gdn_bytes +
+                                        rec.vram_vision_bytes;
             snap.vram_occupied_by_other_models_bytes += arena_vram + vram_mmu;
             if (rec.state == ModelLifecycleState::VramActive && rec.parkable &&
                 rec.in_flight_requests == 0U) {
@@ -653,7 +717,9 @@ warp_status_t MemoryGovernorCore::register_arena(const GovernorArenaDescriptor& 
         return WARP_ERR_INVALID_ARG;
     }
     const std::scoped_lock lock(mu_);
-    const bool inserted = arenas_.try_emplace(desc.arena_id, desc).second;
+    const bool inserted =
+        arenas_.try_emplace(desc.arena_id, ArenaEntry{.desc = desc, .borrowed_deficit_pages = 0U})
+            .second;
     return inserted ? WARP_OK : WARP_ERR_BUSY;
 }
 
@@ -661,12 +727,34 @@ warp_status_t MemoryGovernorCore::unregister_arena(std::string_view arena_id) {
     if (arena_id.empty()) {
         return WARP_ERR_INVALID_ARG;
     }
-    const std::scoped_lock lock(mu_);
-    const auto it = arenas_.find(arena_id);
-    if (it == arenas_.end()) {
-        return WARP_ERR_NOT_FOUND;
+    ArenaEntry removed{};
+    {
+        const std::scoped_lock lock(mu_);
+        const auto it = arenas_.find(arena_id);
+        if (it == arenas_.end()) {
+            return WARP_ERR_NOT_FOUND;
+        }
+        removed = std::move(it->second);
+        arenas_.erase(it);
     }
-    arenas_.erase(it);
+    return WARP_OK;
+}
+
+warp_status_t MemoryGovernorCore::set_arena_restore_callback(std::string_view arena_id,
+                                                             BorrowRestoreFn restore_pages_fn) {
+    if (arena_id.empty()) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    BorrowRestoreFn old_cb{};
+    {
+        const std::scoped_lock lock(mu_);
+        const auto it = arenas_.find(arena_id);
+        if (it == arenas_.end()) {
+            return WARP_ERR_NOT_FOUND;
+        }
+        old_cb = std::move(it->second.desc.callbacks.restore_pages_fn);
+        it->second.desc.callbacks.restore_pages_fn = std::move(restore_pages_fn);
+    }
     return WARP_OK;
 }
 
@@ -676,12 +764,12 @@ MemoryGovernorCore::list_arenas(std::string_view owner_model_id) const {
     {
         const std::scoped_lock lock(mu_);
         out.reserve(arenas_.size());
-        for (const auto& [id, desc] : arenas_) {
+        for (const auto& [id, entry] : arenas_) {
             (void)id;
-            if (!owner_model_id.empty() && desc.owner_model_id != owner_model_id) {
+            if (!owner_model_id.empty() && entry.desc.owner_model_id != owner_model_id) {
                 continue;
             }
-            out.push_back(desc);
+            out.push_back(entry.desc);
         }
     }
     std::ranges::sort(out, {}, &GovernorArenaDescriptor::arena_id);
@@ -708,7 +796,8 @@ size_t MemoryGovernorCore::reclaim_unpinned_pages_for_borrow(size_t needed_pages
     {
         const std::scoped_lock lock(mu_);
         candidates.reserve(arenas_.size());
-        for (const auto& [id, desc] : arenas_) {
+        for (const auto& [id, entry] : arenas_) {
+            const GovernorArenaDescriptor& desc = entry.desc;
             if (desc.accounting_class != ArenaAccountingClass::VramElasticKv &&
                 desc.accounting_class != ArenaAccountingClass::VramElasticMoE) {
                 continue;
@@ -735,23 +824,25 @@ size_t MemoryGovernorCore::reclaim_unpinned_pages_for_borrow(size_t needed_pages
         }
     }
 
-    std::ranges::sort(candidates, [](const ReclaimCandidate& a,
-                                     const ReclaimCandidate& b) noexcept {
-        if (a.rank != b.rank) {
-            return a.rank < b.rank;
-        }
-        if (const auto [cls_a, cls_b] = std::pair{borrow_reclaim_class_order(a.accounting_class),
-                                                  borrow_reclaim_class_order(b.accounting_class)};
-            cls_a != cls_b) {
-            return cls_a < cls_b;
-        }
-        if (a.last_active_ns != b.last_active_ns) {
-            return a.last_active_ns < b.last_active_ns;
-        }
-        return a.arena_id < b.arena_id;
-    });
+    std::ranges::sort(candidates,
+                      [](const ReclaimCandidate& a, const ReclaimCandidate& b) noexcept {
+                          return borrow_reclaim_comes_first(
+                              BorrowOrderKey{
+                                  .accounting_class = a.accounting_class,
+                                  .rank = a.rank,
+                                  .last_active_ns = a.last_active_ns,
+                                  .arena_id = a.arena_id,
+                              },
+                              BorrowOrderKey{
+                                  .accounting_class = b.accounting_class,
+                                  .rank = b.rank,
+                                  .last_active_ns = b.last_active_ns,
+                                  .arena_id = b.arena_id,
+                              });
+                      });
 
     size_t reclaimed = 0U;
+    std::vector<std::pair<std::string, size_t>> deficit_updates;
     for (const ReclaimCandidate& cand : candidates) {
         if (reclaimed >= needed_pages) {
             break;
@@ -760,9 +851,139 @@ size_t MemoryGovernorCore::reclaim_unpinned_pages_for_borrow(size_t needed_pages
         if (cand.callbacks.reclaimable_pages_fn && cand.callbacks.reclaimable_pages_fn() == 0U) {
             continue;
         }
-        reclaimed += cand.callbacks.reclaim_pages_fn(remaining);
+        const size_t got = cand.callbacks.reclaim_pages_fn(remaining);
+        reclaimed += got;
+        if (got > 0U && (cand.accounting_class == ArenaAccountingClass::VramElasticMoE ||
+                         cand.callbacks.restore_pages_fn)) {
+            deficit_updates.emplace_back(cand.arena_id, got);
+        }
     }
+
+    add_borrowed_deficits(deficit_updates);
     return reclaimed;
+}
+
+size_t MemoryGovernorCore::on_encoder_borrow_released(size_t released_pages) {
+    if (released_pages == 0U) {
+        return 0U;
+    }
+
+    struct RestoreCandidate {
+        std::string arena_id;
+        ArenaAccountingClass accounting_class = ArenaAccountingClass::VramElasticMoE;
+        uint8_t rank = 1U;
+        uint64_t last_active_ns = 0ULL;
+    };
+
+    struct RestoreWork {
+        std::string arena_id;
+        size_t claimed_pages = 0U;
+        BorrowRestoreFn restore_pages_fn;
+    };
+
+    // Prioritize VramElasticMoE arenas with pending deficits, claim their budgets atomically
+    // under mu_, and invoke restore callbacks strictly outside mu_.
+    std::vector<RestoreWork> work;
+    {
+        const std::scoped_lock lock(mu_);
+        std::vector<RestoreCandidate> candidates;
+        candidates.reserve(arenas_.size());
+        for (const auto& [id, entry] : arenas_) {
+            if (entry.borrowed_deficit_pages == 0U || !entry.desc.callbacks.restore_pages_fn) {
+                continue;
+            }
+            uint8_t rank = 1U;
+            uint64_t last_active = 0ULL;
+            if (const auto m_it = models_.find(entry.desc.owner_model_id); m_it != models_.end()) {
+                rank = eviction_rank(m_it->second.active_config.priority);
+                last_active = m_it->second.last_active_ns;
+            }
+            candidates.push_back(RestoreCandidate{
+                .arena_id = id,
+                .accounting_class = entry.desc.accounting_class,
+                .rank = rank,
+                .last_active_ns = last_active,
+            });
+        }
+
+        std::ranges::sort(candidates,
+                          [](const RestoreCandidate& a, const RestoreCandidate& b) noexcept {
+                              return borrow_restore_comes_first(
+                                  BorrowOrderKey{
+                                      .accounting_class = a.accounting_class,
+                                      .rank = a.rank,
+                                      .last_active_ns = a.last_active_ns,
+                                      .arena_id = a.arena_id,
+                                  },
+                                  BorrowOrderKey{
+                                      .accounting_class = b.accounting_class,
+                                      .rank = b.rank,
+                                      .last_active_ns = b.last_active_ns,
+                                      .arena_id = b.arena_id,
+                                  });
+                          });
+
+        size_t remaining = released_pages;
+        work.reserve(candidates.size());
+        for (const RestoreCandidate& cand : candidates) {
+            if (remaining == 0U) {
+                break;
+            }
+            ArenaEntry& entry = arenas_.at(cand.arena_id);
+            const size_t claim = std::min(remaining, entry.borrowed_deficit_pages);
+            if (claim == 0U) {
+                continue;
+            }
+            entry.borrowed_deficit_pages -= claim;
+            remaining -= claim;
+            work.push_back(RestoreWork{
+                .arena_id = cand.arena_id,
+                .claimed_pages = claim,
+                .restore_pages_fn = entry.desc.callbacks.restore_pages_fn,
+            });
+        }
+    }
+
+    size_t total_restored = 0U;
+    std::vector<std::pair<std::string, size_t>> unrestored;
+    for (const RestoreWork& item : work) {
+        const size_t restored =
+            std::min(item.restore_pages_fn(item.claimed_pages), item.claimed_pages);
+        total_restored += restored;
+        if (restored < item.claimed_pages) {
+            unrestored.emplace_back(item.arena_id, item.claimed_pages - restored);
+        }
+    }
+
+    add_borrowed_deficits(unrestored);
+    return total_restored;
+}
+
+void MemoryGovernorCore::add_borrowed_deficits(
+    const std::vector<std::pair<std::string, size_t>>& updates) {
+    if (updates.empty()) {
+        return;
+    }
+    const std::scoped_lock lock(mu_);
+    for (const auto& [arena_id, pages] : updates) {
+        if (const auto it = arenas_.find(arena_id); it != arenas_.end()) {
+            it->second.borrowed_deficit_pages += pages;
+        }
+    }
+}
+
+size_t MemoryGovernorCore::borrowed_deficit_pages(std::string_view arena_id) const {
+    const std::scoped_lock lock(mu_);
+    if (!arena_id.empty()) {
+        const auto it = arenas_.find(arena_id);
+        return (it != arenas_.end()) ? it->second.borrowed_deficit_pages : 0U;
+    }
+    size_t total = 0U;
+    for (const auto& [id, entry] : arenas_) {
+        (void)id;
+        total += entry.borrowed_deficit_pages;
+    }
+    return total;
 }
 
 bool MemoryGovernorCore::try_claim(uint64_t vram_bytes, uint64_t pinned_ram_bytes,
@@ -870,11 +1091,12 @@ ParkingPlan MemoryGovernorCore::plan_evictions_locked(uint64_t vram_needed_bytes
         }
         if (rec.state == ModelLifecycleState::VramActive) {
             // HYBRID_ELASTIC MoE experts are already host-backed in CudaPinned; parking unmaps
-            // VA_MoE with 0 B extra HostMlocked cost and parks only fixed non-MoE weights.
+            // VA_MoE with 0 B extra HostMlocked cost and parks only fixed non-MoE weights (plus
+            // any VRAM-resident vision weights).
             const uint64_t park_ram_cost =
                 (rec.active_config.profile == WARP_PROFILE_HYBRID_ELASTIC)
-                    ? rec.vram_weights_bytes
-                    : (rec.vram_weights_bytes + rec.moe.vram_budget_bytes);
+                    ? (rec.vram_weights_bytes + rec.vram_vision_bytes)
+                    : (rec.vram_weights_bytes + rec.moe.vram_budget_bytes + rec.vram_vision_bytes);
             active_victims.push_back(VictimCandidate{
                 .model_id = id,
                 .rank = eviction_rank(rec.active_config.priority),
@@ -882,7 +1104,8 @@ ParkingPlan MemoryGovernorCore::plan_evictions_locked(uint64_t vram_needed_bytes
                 .last_active_ns = rec.last_active_ns,
                 .parking_ram_cost_bytes = park_ram_cost,
                 .vram_freed_bytes = rec.vram_weights_bytes + rec.moe.vram_budget_bytes +
-                                    rec.vram_kv_budget_bytes + rec.vram_gdn_bytes,
+                                    rec.vram_kv_budget_bytes + rec.vram_gdn_bytes +
+                                    rec.vram_vision_bytes,
                 .ram_freed_bytes = pinned_total + rec.host_ram_bytes,
                 .pinned_freed_bytes = pinned_total,
                 .mmu_freed_bytes = vram_mmu,
@@ -940,9 +1163,10 @@ MemoryGovernorCore::plan_load_or_reconfig(const ModelFootprintSpec& spec,
     outcome.is_reconfigure = (existing != nullptr);
 
     if (req_cfg.target_residency > static_cast<uint32_t>(WARP_TARGET_RESIDENCY_UNLOADED) ||
-        req_cfg.priority > static_cast<uint32_t>(WARP_MODEL_PRIORITY_P2)) {
+        req_cfg.priority > static_cast<uint32_t>(WARP_MODEL_PRIORITY_P2) ||
+        req_cfg.vision_mode > static_cast<uint32_t>(WARP_VISION_MODE_DISABLED)) {
         outcome.status = WARP_ERR_INVALID_ARG;
-        outcome.error = "invalid target_residency or priority enum value";
+        outcome.error = "invalid target_residency, priority, or vision_mode enum value";
         return outcome;
     }
 
@@ -965,6 +1189,8 @@ MemoryGovernorCore::plan_load_or_reconfig(const ModelFootprintSpec& spec,
     outcome.feasibility = evaluate_feasibility(spec, budget, &eff, &outcome.planned_swa_kv_pages,
                                                &outcome.planned_global_kv_pages);
     outcome.planned_moe_pages = outcome.feasibility.vram_moe_budget_bytes / kVmmPageBytes;
+    outcome.planned_vram_vision_bytes = outcome.feasibility.vram_vision_bytes;
+    outcome.planned_pinned_vision_bytes = outcome.feasibility.pinned_vision_bytes;
 
     const auto codec_res = validate_kv_codec(spec, eff.kv_codec);
     const auto spec_res = validate_speculative(spec, eff.speculative);
@@ -1050,6 +1276,7 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
                 ledger.vram_kv_budget += rec.vram_kv_budget_bytes;
                 ledger.vram_kv_mapped += rec.vram_kv_mapped_bytes;
                 ledger.vram_gdn += rec.vram_gdn_bytes;
+                ledger.vram_vision += rec.vram_vision_bytes;
                 ledger.vram_graphs += rec.vram_graphs_bytes;
             }
             ledger.persistent_used += rec.persistent_scratch_bytes;
@@ -1059,8 +1286,9 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
             ledger.host_ram += rec.host_ram_bytes;
         }
         queries.reserve(arenas_.size());
-        for (const auto& [id, desc] : arenas_) {
+        for (const auto& [id, entry] : arenas_) {
             (void)id;
+            const GovernorArenaDescriptor& desc = entry.desc;
             if ((desc.accounting_class == ArenaAccountingClass::VramElasticKv ||
                  desc.accounting_class == ArenaAccountingClass::VramElasticMoE) &&
                 desc.callbacks.mapped_pages_fn) {

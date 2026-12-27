@@ -52,6 +52,13 @@ inline constexpr int32_t kExpectedSwaHeadDim = 256;
 inline constexpr int32_t kExpectedGlobalHeadDim = 512;
 inline constexpr int32_t kExpectedVocab = 262144;
 inline constexpr int32_t kExpectedSlidingWindow = 1024;
+inline constexpr int32_t kExpectedVisionLayers = 27;
+inline constexpr int32_t kExpectedVisionHidden = 1152;
+inline constexpr int32_t kExpectedVisionHeads = 16;
+inline constexpr int32_t kExpectedVisionHeadDim = 72;
+inline constexpr int32_t kExpectedVisionFfn = 4304;
+inline constexpr int32_t kExpectedVisionPatch = 16;
+inline constexpr int32_t kExpectedVisionPool = 3;
 
 inline constexpr uint64_t kMinKvArenaVaCapacityBytes = 4ULL * kGiB;
 inline constexpr uint64_t kScratchAlign = 256ULL;
@@ -600,13 +607,320 @@ template <typename T>
     return Result<T*>::success(reinterpret_cast<T*>(out_handle.va()));
 }
 
-[[nodiscard]] size_t compute_moe_min_pages(bool is_hybrid_elastic, size_t target_pages) noexcept {
-    if (!is_hybrid_elastic) {
+[[nodiscard]] bool read_u64_field(const nlohmann::json& obj, std::string_view key, uint64_t& out) {
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_number_unsigned()) {
+        return false;
+    }
+    out = it->get<uint64_t>();
+    return true;
+}
+
+[[nodiscard]] bool read_bool_field(const nlohmann::json& obj, std::string_view key, bool& out) {
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_boolean()) {
+        return false;
+    }
+    out = it->get<bool>();
+    return true;
+}
+
+[[nodiscard]] bool read_u64_array(const nlohmann::json& obj, std::string_view key,
+                                  size_t expected_len, std::vector<uint64_t>& out) {
+    out.clear();
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_array() || it->size() != expected_len) {
+        return false;
+    }
+    out.reserve(expected_len);
+    for (const nlohmann::json& item : *it) {
+        if (!item.is_number_unsigned()) {
+            return false;
+        }
+        out.push_back(item.get<uint64_t>());
+    }
+    return true;
+}
+
+[[nodiscard]] Result<bool> parse_optional_vision_config(const nlohmann::json& meta,
+                                                        int32_t text_hidden_size,
+                                                        Gemma4_26bVisionConfig& out) {
+    out = Gemma4_26bVisionConfig{};
+    const auto vis_it = meta.find("vision_config");
+    if (vis_it == meta.end() || vis_it->is_null()) {
+        return Result<bool>::success(true);
+    }
+    if (!vis_it->is_object()) {
+        return Result<bool>::failure(".warp meta vision_config must be a JSON object");
+    }
+    const nlohmann::json& v = *vis_it;
+
+    int32_t num_layers = 0;
+    int32_t ffn_dim = 0;
+    int32_t vision_out_dim = 0;
+    int32_t patch_size = 0;
+    int32_t pooling_kernel_size = 0;
+    int32_t max_soft_tokens = 0;
+    double rope_theta = 0.0;
+    double rms_norm_eps = 0.0;
+    bool fused_projections = false;
+
+    if (!read_i32_field(v, "num_layers", num_layers) ||
+        !read_i32_field(v, "hidden_size", out.hidden_size) ||
+        !read_i32_field(v, "num_heads", out.num_heads) ||
+        !read_i32_field(v, "num_kv_heads", out.num_kv_heads) ||
+        !read_i32_field(v, "head_dim", out.head_dim) ||
+        !read_i32_field(v, "intermediate_size", ffn_dim) ||
+        !read_i32_field(v, "patch_size", patch_size) ||
+        !read_i32_field(v, "pooling_kernel_size", pooling_kernel_size) ||
+        !read_i32_field(v, "position_embedding_size", out.position_embedding_size) ||
+        !read_i32_field(v, "max_soft_tokens", max_soft_tokens) ||
+        !read_i32_field(v, "vision_out_dim", vision_out_dim) ||
+        !read_i32_field(v, "boi_token_id", out.boi_token_id) ||
+        !read_i32_field(v, "image_token_id", out.image_token_id) ||
+        !read_i32_field(v, "eoi_token_id", out.eoi_token_id) ||
+        !read_f64_field(v, "rope_theta", rope_theta) ||
+        !read_f64_field(v, "rms_norm_eps", rms_norm_eps) ||
+        !read_bool_field(v, "standardize", out.standardize) ||
+        !read_bool_field(v, "use_clipped_linears", out.use_clipped_linears) ||
+        !read_bool_field(v, "fused_projections", fused_projections) ||
+        !read_u64_field(v, "non_layer_bytes", out.non_layer_bytes) ||
+        !read_u64_field(v, "max_layer_bytes", out.max_layer_bytes)) {
+        return Result<bool>::failure("Gemma 4 26B vision_config missing required fields");
+    }
+
+    if (num_layers != kExpectedVisionLayers || out.hidden_size != kExpectedVisionHidden ||
+        out.num_heads != kExpectedVisionHeads || out.num_kv_heads != kExpectedVisionHeads ||
+        out.head_dim != kExpectedVisionHeadDim || ffn_dim != kExpectedVisionFfn ||
+        patch_size != kExpectedVisionPatch || pooling_kernel_size != kExpectedVisionPool ||
+        out.position_embedding_size <= 0 || max_soft_tokens <= 0 ||
+        vision_out_dim != text_hidden_size || rope_theta <= 0.0 || rms_norm_eps <= 0.0 ||
+        !out.standardize || out.use_clipped_linears || !fused_projections) {
+        return Result<bool>::failure(
+            "Gemma 4 26B vision_config geometry mismatch against 27L/1152H/16x72/4304FFN ViT");
+    }
+
+    if (!read_u64_array(v, "layer_offsets", static_cast<size_t>(num_layers), out.layer_offsets) ||
+        !read_u64_array(v, "layer_sizes", static_cast<size_t>(num_layers), out.layer_sizes)) {
+        return Result<bool>::failure(
+            "Gemma 4 26B vision_config missing 27-entry layer_offsets/layer_sizes arrays");
+    }
+
+    out.vit = encoders::gemma4_vit::Gemma4ViTConfig{
+        .num_layers = num_layers,
+        .ffn_dim = ffn_dim,
+        .out_dim = vision_out_dim,
+        .patch_size = patch_size,
+        .pooling_kernel_size = pooling_kernel_size,
+        .max_soft_tokens = max_soft_tokens,
+        .rope_theta = static_cast<float>(rope_theta),
+        .rms_norm_eps = static_cast<float>(rms_norm_eps),
+    };
+    out.present = true;
+    return Result<bool>::success(true);
+}
+
+[[nodiscard]] Result<std::pair<size_t, size_t>>
+resolve_vision_bf16_offset(const WarpTensorIndex& index, std::string_view name,
+                           uint64_t section_bytes, std::span<const uint64_t> expected_shape) {
+    const WarpTensorDesc* desc = index.find(name);
+    if (desc == nullptr) {
+        return Result<std::pair<size_t, size_t>>::failure(
+            std::format("missing vision tensor '{}' in tensors.index", name));
+    }
+    if (desc->section != kSectionVision || desc->codec != WarpCodec::BF16) {
+        return Result<std::pair<size_t, size_t>>::failure(
+            std::format("vision tensor '{}' expected vision/BF16", name));
+    }
+    if (desc->shape.size() != expected_shape.size() ||
+        !std::equal(desc->shape.begin(), desc->shape.end(), expected_shape.begin())) {
+        return Result<std::pair<size_t, size_t>>::failure(
+            std::format("vision tensor '{}' shape mismatch", name));
+    }
+    uint64_t end_off = 0ULL;
+    if ((desc->data_offset % encoders::gemma4_vit::kVisionAlignBytes) != 0ULL ||
+        !checked_add_u64(desc->data_offset, desc->data_size, end_off) || end_off > section_bytes) {
+        return Result<std::pair<size_t, size_t>>::failure(
+            std::format("vision tensor '{}' alignment/bounds violation", name));
+    }
+    return Result<std::pair<size_t, size_t>>::success(
+        {static_cast<size_t>(desc->data_offset), static_cast<size_t>(desc->data_size)});
+}
+
+[[nodiscard]] Result<encoders::gemma4_vit::VisionWeightSource>
+build_vision_weight_source_layout(const WarpTensorIndex& index, const Gemma4_26bVisionConfig& vcfg,
+                                  uint64_t section_bytes) {
+    using namespace encoders::gemma4_vit;
+    VisionWeightSource src{};
+
+    const auto e = static_cast<uint64_t>(vcfg.hidden_size);
+    const auto ffn = static_cast<uint64_t>(vcfg.vit.ffn_dim);
+    const auto out_dim = static_cast<uint64_t>(vcfg.vit.out_dim);
+    const auto hd = static_cast<uint64_t>(vcfg.head_dim);
+    const auto patch_dim = 3ULL * static_cast<uint64_t>(vcfg.vit.patch_size) *
+                           static_cast<uint64_t>(vcfg.vit.patch_size);
+
+    const std::array<uint64_t, 2U> input_shape{e, patch_dim};
+    const std::array<uint64_t, 3U> pos_shape{
+        2ULL, static_cast<uint64_t>(vcfg.position_embedding_size), e};
+    const std::array<uint64_t, 1U> e_shape{e};
+    const std::array<uint64_t, 1U> hd_shape{hd};
+    const std::array<uint64_t, 2U> proj_shape{out_dim, e};
+
+    auto in_proj = resolve_vision_bf16_offset(
+        index, "model.vision_tower.patch_embedder.input_proj.weight", section_bytes, input_shape);
+    auto pos_emb = resolve_vision_bf16_offset(
+        index, "model.vision_tower.patch_embedder.position_embedding_table", section_bytes,
+        pos_shape);
+    auto std_b =
+        resolve_vision_bf16_offset(index, "model.vision_tower.std_bias", section_bytes, e_shape);
+    auto std_s =
+        resolve_vision_bf16_offset(index, "model.vision_tower.std_scale", section_bytes, e_shape);
+    auto emb_proj = resolve_vision_bf16_offset(
+        index, "model.embed_vision.embedding_projection.weight", section_bytes, proj_shape);
+    if (!in_proj.ok() || !pos_emb.ok() || !std_b.ok() || !std_s.ok() || !emb_proj.ok()) {
+        return Result<VisionWeightSource>::failure(
+            "failed to resolve non-layer vision tensors from .warp");
+    }
+
+    src.non_layer = VisionNonLayerOffsets{
+        .input_proj = in_proj.value->first,
+        .input_proj_bytes = in_proj.value->second,
+        .position_embedding_table = pos_emb.value->first,
+        .position_embedding_size = static_cast<size_t>(vcfg.position_embedding_size),
+        .std_bias = std_b.value->first,
+        .std_scale = std_s.value->first,
+        .embed_vision_proj = emb_proj.value->first,
+        .embed_vision_proj_bytes = emb_proj.value->second,
+    };
+
+    const std::array<uint64_t, 2U> ee_shape{e, e};
+    const std::array<uint64_t, 2U> qkv_shape{3ULL * e, e};
+    const std::array<uint64_t, 2U> gu_shape{2ULL * ffn, e};
+    const std::array<uint64_t, 2U> e_ffn_shape{e, ffn};
+
+    src.layers.reserve(static_cast<size_t>(vcfg.vit.num_layers));
+    for (int l = 0; l < vcfg.vit.num_layers; ++l) {
+        const uint64_t l_off = vcfg.layer_offsets[static_cast<size_t>(l)];
+        const uint64_t l_sz = vcfg.layer_sizes[static_cast<size_t>(l)];
+        uint64_t l_end = 0ULL;
+        if ((l_off % kVisionAlignBytes) != 0ULL || l_sz == 0ULL ||
+            !checked_add_u64(l_off, l_sz, l_end) || l_end > section_bytes) {
+            return Result<VisionWeightSource>::failure(
+                std::format("vision layer {} offset/size out of bounds", l));
+        }
+        src.layers.push_back(EncoderLayerBlob{
+            .byte_offset = static_cast<size_t>(l_off),
+            .byte_size = static_cast<size_t>(l_sz),
+        });
+
+        const std::string p = std::format("model.vision_tower.encoder.layers.{}.", l);
+        auto check_rel = [&](std::string_view suffix, std::span<const uint64_t> shape,
+                             size_t& slot_off) -> Result<bool> {
+            auto r =
+                resolve_vision_bf16_offset(index, p + std::string(suffix), section_bytes, shape);
+            if (!r.ok()) {
+                return Result<bool>::failure(std::move(r.error));
+            }
+            const auto abs_off = static_cast<uint64_t>(r.value->first);
+            const auto sz = static_cast<uint64_t>(r.value->second);
+            if (abs_off < l_off || (abs_off - l_off) + sz > l_sz) {
+                return Result<bool>::failure(
+                    std::format("vision tensor '{}{}' outside layer {} blob", p, suffix, l));
+            }
+            const auto rel = static_cast<size_t>(abs_off - l_off);
+            if (l == 0) {
+                slot_off = rel;
+            } else if (slot_off != rel) {
+                return Result<bool>::failure(
+                    std::format("vision layer {} relative offset mismatch for '{}'", l, suffix));
+            }
+            return Result<bool>::success(true);
+        };
+
+        auto& lo = src.layer_offsets;
+        if (auto r = check_rel("input_layernorm.weight", e_shape, lo.input_layernorm); !r.ok()) {
+            return Result<VisionWeightSource>::failure(std::move(r.error));
+        }
+        if (auto r = check_rel("self_attn.q_norm.weight", hd_shape, lo.q_norm); !r.ok()) {
+            return Result<VisionWeightSource>::failure(std::move(r.error));
+        }
+        if (auto r = check_rel("self_attn.k_norm.weight", hd_shape, lo.k_norm); !r.ok()) {
+            return Result<VisionWeightSource>::failure(std::move(r.error));
+        }
+        if (auto r = check_rel("self_attn.qkv_proj.weight", qkv_shape, lo.qkv_proj); !r.ok()) {
+            return Result<VisionWeightSource>::failure(std::move(r.error));
+        }
+        if (auto r = check_rel("mlp.gate_up_proj.weight", gu_shape, lo.gate_up_proj); !r.ok()) {
+            return Result<VisionWeightSource>::failure(std::move(r.error));
+        }
+        if (auto r = check_rel("self_attn.o_proj.weight", ee_shape, lo.o_proj); !r.ok()) {
+            return Result<VisionWeightSource>::failure(std::move(r.error));
+        }
+        if (auto r =
+                check_rel("post_attention_layernorm.weight", e_shape, lo.post_attention_layernorm);
+            !r.ok()) {
+            return Result<VisionWeightSource>::failure(std::move(r.error));
+        }
+        if (auto r = check_rel("pre_feedforward_layernorm.weight", e_shape,
+                               lo.pre_feedforward_layernorm);
+            !r.ok()) {
+            return Result<VisionWeightSource>::failure(std::move(r.error));
+        }
+        if (auto r = check_rel("mlp.down_proj.weight", e_ffn_shape, lo.down_proj); !r.ok()) {
+            return Result<VisionWeightSource>::failure(std::move(r.error));
+        }
+        if (auto r = check_rel("post_feedforward_layernorm.weight", e_shape,
+                               lo.post_feedforward_layernorm);
+            !r.ok()) {
+            return Result<VisionWeightSource>::failure(std::move(r.error));
+        }
+    }
+
+    return Result<VisionWeightSource>::success(std::move(src));
+}
+
+[[nodiscard]] size_t compute_moe_min_pages(bool is_hybrid_elastic, bool has_encoder_region_vision,
+                                           size_t target_pages) noexcept {
+    if (!is_hybrid_elastic && !has_encoder_region_vision) {
         return target_pages;
     }
     return (target_pages > kEncoderRetractableTailPages)
                ? (target_pages - kEncoderRetractableTailPages)
                : 0U;
+}
+
+[[nodiscard]] warp_vision_mode_t resolve_initial_vision_mode(
+    const Gemma4_26bOptions& options, const PhysicalPageReservoir& reservoir, size_t full_moe_pages,
+    size_t swa_max_pages, size_t global_max_pages, const SectionEntry* drafter_sec,
+    const SectionEntry* vision_sec) noexcept {
+    if (vision_sec == nullptr) {
+        return WARP_VISION_MODE_DISABLED;
+    }
+    if (options.scheduler.vision_mode != WARP_VISION_MODE_AUTO) {
+        return options.scheduler.vision_mode;
+    }
+    if (options.scheduler.is_hybrid_elastic) {
+        return WARP_VISION_MODE_ENCODER_REGION;
+    }
+    const uint64_t max_res = reservoir.max_pages();
+    const size_t in_use = reservoir.in_use_pages();
+    const size_t avail_pages =
+        (max_res > static_cast<uint64_t>(in_use)) ? static_cast<size_t>(max_res - in_use) : 0U;
+    const bool reserve_drafter =
+        drafter_sec != nullptr && (options.scheduler.speculative == WARP_SPECULATIVE_ENABLED ||
+                                   options.scheduler.speculative == WARP_SPECULATIVE_AUTO);
+    const size_t drafter_pages =
+        reserve_drafter
+            ? static_cast<size_t>(round_up_u64(drafter_sec->size, kVmmPageBytes) / kVmmPageBytes)
+            : 0U;
+    const size_t vision_pages =
+        static_cast<size_t>(round_up_u64(vision_sec->size, kVmmPageBytes) / kVmmPageBytes);
+    const size_t kv_reserve = std::max(kAutoMinKvReservePages, swa_max_pages + global_max_pages);
+    if (avail_pages >= full_moe_pages + drafter_pages + kv_reserve + vision_pages) {
+        return WARP_VISION_MODE_VRAM;
+    }
+    return WARP_VISION_MODE_ENCODER_REGION;
 }
 
 // Slice-aware H2D copy for PinnedWarpLoader arenas registered in 32 MiB cudaHostRegister chunks
@@ -762,6 +1076,10 @@ Result<Gemma4_26bConfig> parse_gemma4_26b_config(std::string_view meta_json_text
     }
     if (auto rope_res = parse_rope_section(text_cfg, out.rope); !rope_res.ok()) {
         return Result<Gemma4_26bConfig>::failure(std::move(rope_res.error));
+    }
+    if (auto vis_res = parse_optional_vision_config(meta, out.dims.hidden_size, out.vision);
+        !vis_res.ok()) {
+        return Result<Gemma4_26bConfig>::failure(std::move(vis_res.error));
     }
 
     const nlohmann::json empty_obj = nlohmann::json::object();
@@ -1347,9 +1665,62 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
     }
     out->moe_.copy_stream_registered = true;
 
-    // Resolve HYBRID_ELASTIC vs FULL_RESIDENT and VA_MoE initial page budget.
+    // Resolve optional vision section and load according to resolved vision_mode BEFORE sizing
+    // VA_MoE so VRAM-resident vision pages are accounted in reservoir.in_use_pages().
+    const SectionEntry* vision_sec = warp_file.find_section(kSectionVision);
+    if (cfg.vision.present != (vision_sec != nullptr)) {
+        return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
+            ".warp vision_config metadata and 'vision' section presence mismatch");
+    }
     out->moe_.full_moe_pages =
         static_cast<size_t>(round_up_u64(mlay.total_experts_bytes, kVmmPageBytes) / kVmmPageBytes);
+    if (cfg.vision.present) {
+        auto vis_layout_res =
+            build_vision_weight_source_layout(tensor_idx, cfg.vision, vision_sec->size);
+        if (!vis_layout_res.ok()) {
+            return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
+                std::move(vis_layout_res.error));
+        }
+        out->vision_.weight_source = std::move(*vis_layout_res.value);
+        out->vision_.section_offset = vision_sec->offset;
+        out->vision_.section_size = vision_sec->size;
+
+        // Reserve 0 B-at-rest 32 MiB VirtualArena for transient per-request visual embeddings.
+        auto vis_emb_res =
+            VirtualArena::create(rt.reservoir(), rt.quiescer(),
+                                 VirtualArenaConfig{.virtual_bytes = kVisionEmbedArenaVaBytes,
+                                                    .trailing_guard_pages = 1U,
+                                                    .internal_guard_pages = {}});
+        if (!vis_emb_res.ok()) {
+            return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
+                std::format("failed to reserve vision_embed_arena: {}", vis_emb_res.error));
+        }
+        out->arenas_.vision_embed_arena = std::move(*vis_emb_res.value);
+
+        auto bidir_res = alloc_persistent_typed<attn::AttnBidirSpan>(
+            rt.scratch_arena(), kMaxChunkBidirSpans, out->arenas_.d_bidir_spans_scratch);
+        if (!bidir_res.ok()) {
+            return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
+                "VA_Scratch persistent slice exhausted allocating d_bidir_spans");
+        }
+        out->vision_.d_bidir_spans = *bidir_res.value;
+
+        const warp_vision_mode_t init_vis_mode = resolve_initial_vision_mode(
+            options, rt.reservoir(), out->moe_.full_moe_pages, swa_max_pages, global_max_pages,
+            warp_file.find_section(kSectionDrafterMtp), vision_sec);
+        if (const warp_status_t vst = out->set_vision_mode(init_vis_mode, /*is_parked=*/false);
+            vst != WARP_OK) {
+            return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
+                std::format("failed to initialize vision mode {} (status={})",
+                            static_cast<int>(init_vis_mode), static_cast<int>(vst)));
+        }
+    } else if (options.scheduler.vision_mode == WARP_VISION_MODE_VRAM ||
+               options.scheduler.vision_mode == WARP_VISION_MODE_ENCODER_REGION) {
+        return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
+            "vision_mode requested for text-only .warp file without 'vision' section");
+    }
+
+    // Resolve HYBRID_ELASTIC vs FULL_RESIDENT and VA_MoE initial page budget.
     const size_t target_moe_pages =
         resolve_target_moe_pages(options, rt.reservoir(), out->moe_.full_moe_pages, swa_max_pages,
                                  global_max_pages, warp_file.find_section(kSectionDrafterMtp));
@@ -1363,7 +1734,9 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
     moe_cfg.blob_stride_bytes = mlay.blob_stride_bytes;
     moe_cfg.d_expert_slot_va =
         static_cast<VmmDevicePtr>(reinterpret_cast<uintptr_t>(out->moe_.d_expert_slot));
-    moe_cfg.min_pages = compute_moe_min_pages(out->moe_.is_hybrid_elastic, target_moe_pages);
+    moe_cfg.min_pages = compute_moe_min_pages(out->moe_.is_hybrid_elastic,
+                                              out->vision_.mode == WARP_VISION_MODE_ENCODER_REGION,
+                                              target_moe_pages);
     moe_cfg.max_pages = target_moe_pages;
     moe_cfg.default_compute_stream = reinterpret_cast<VmmStreamHandle>(rt.compute_stream());
     moe_cfg.transfer_ops = make_cuda_moe_transfer_ops();
@@ -1531,13 +1904,255 @@ uint64_t Gemma4_26bWeights::persistent_scratch_bytes() const noexcept {
            static_cast<uint64_t>(arenas_.d_online_counts_scratch.size_bytes()) +
            static_cast<uint64_t>(arenas_.d_stream_ptrs_scratch.size_bytes()) +
            static_cast<uint64_t>(arenas_.d_tma_bank_scratch.size_bytes()) +
-           static_cast<uint64_t>(arenas_.d_tma_slots_scratch.size_bytes());
+           static_cast<uint64_t>(arenas_.d_tma_slots_scratch.size_bytes()) +
+           static_cast<uint64_t>(arenas_.d_bidir_spans_scratch.size_bytes());
+}
+
+uint64_t Gemma4_26bWeights::vram_vision_bytes() const noexcept {
+    const size_t pages =
+        (arenas_.vision_vram_arena.valid() ? arenas_.vision_vram_arena.mapped_pages() : 0U) +
+        (arenas_.vision_embed_arena.valid() ? arenas_.vision_embed_arena.mapped_pages() : 0U);
+    return static_cast<uint64_t>(pages) * kVmmPageBytes;
+}
+
+uint64_t Gemma4_26bWeights::pinned_vision_bytes() const noexcept {
+    return (arenas_.vision_pinned_arena.data() != nullptr)
+               ? round_up_u64(arenas_.vision_pinned_arena.mapped_size(), 4096ULL)
+               : 0ULL;
+}
+
+warp_status_t Gemma4_26bWeights::ensure_vit_prepared(cudaStream_t stream) {
+    if (!meta_.config.vision.present) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    if (vision_.vit_prepared) {
+        return WARP_OK;
+    }
+    if (runtime_ == nullptr) {
+        return WARP_ERR_INTERNAL;
+    }
+    const cudaStream_t s = (stream != nullptr) ? stream : runtime_->compute_stream();
+    if (const warp_status_t st = encoders::gemma4_vit::Gemma4ViT26b::prepare(
+            meta_.config.vision.vit, runtime_->cublaslt_executor(), runtime_->cublaslt_pipeline(),
+            s);
+        st != WARP_OK) {
+        return st;
+    }
+    vision_.vit_prepared = true;
+    return WARP_OK;
+}
+
+warp_status_t Gemma4_26bWeights::set_vision_mode(warp_vision_mode_t target_mode, bool is_parked) {
+    if (runtime_ == nullptr) {
+        return WARP_ERR_INTERNAL;
+    }
+    if (target_mode == WARP_VISION_MODE_AUTO) {
+        return WARP_OK;
+    }
+    if (!meta_.config.vision.present) {
+        return (target_mode == WARP_VISION_MODE_DISABLED) ? WARP_OK : WARP_ERR_UNSUPPORTED;
+    }
+    if (target_mode != WARP_VISION_MODE_VRAM && target_mode != WARP_VISION_MODE_ENCODER_REGION &&
+        target_mode != WARP_VISION_MODE_DISABLED) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (target_mode == vision_.mode) {
+        return WARP_OK;
+    }
+
+    if (moe_.copy_stream != nullptr) {
+        (void)cudaStreamSynchronize(moe_.copy_stream);
+    }
+    (void)cudaStreamSynchronize(runtime_->compute_stream());
+
+    if (target_mode == WARP_VISION_MODE_VRAM) {
+        if (!arenas_.vision_vram_arena.valid()) {
+            const uint64_t va_bytes = round_up_u64(vision_.section_size, kVmmPageBytes);
+            auto va_res = VirtualArena::create(runtime_->reservoir(), runtime_->quiescer(),
+                                               VirtualArenaConfig{.virtual_bytes = va_bytes,
+                                                                  .trailing_guard_pages = 1U,
+                                                                  .internal_guard_pages = {}});
+            if (!va_res.ok()) {
+                return WARP_ERR_OUT_OF_MEMORY;
+            }
+            arenas_.vision_vram_arena = std::move(*va_res.value);
+        }
+        if (!is_parked &&
+            arenas_.vision_vram_arena.mapped_pages() < arenas_.vision_vram_arena.usable_pages()) {
+            const size_t usable = arenas_.vision_vram_arena.usable_pages();
+            if (const warp_status_t st = arenas_.vision_vram_arena.map_range(0U, usable);
+                st != WARP_OK) {
+                if (arenas_.vision_vram_arena.mapped_pages() > 0U) {
+                    (void)arenas_.vision_vram_arena.unmap_range(0U, usable);
+                }
+                return st;
+            }
+            if (auto sr = WarpVramStreamer::stream_section(
+                    warp_file_, kSectionVision,
+                    reinterpret_cast<void*>(arenas_.vision_vram_arena.base_va()),
+                    arenas_.vision_vram_arena.usable_bytes());
+                !sr.ok()) {
+                (void)arenas_.vision_vram_arena.unmap_range(0U, usable);
+                return WARP_ERR_IO;
+            }
+        }
+        if (const warp_status_t st = ensure_vit_prepared(runtime_->compute_stream());
+            st != WARP_OK) {
+            if (!is_parked && arenas_.vision_vram_arena.mapped_pages() > 0U) {
+                (void)arenas_.vision_vram_arena.unmap_range(
+                    0U, arenas_.vision_vram_arena.usable_pages());
+            }
+            return st;
+        }
+        arenas_.vision_pinned_arena = PinnedWarpArena{};
+        vision_.weight_source.is_vram_resident = true;
+        vision_.weight_source.vram_base = arenas_.vision_vram_arena.base_va();
+        vision_.weight_source.vram_total_bytes = static_cast<size_t>(vision_.section_size);
+        vision_.weight_source.host_base = nullptr;
+        vision_.weight_source.host_total_bytes = 0U;
+        vision_.weight_source.pinned_ranges.clear();
+    } else if (target_mode == WARP_VISION_MODE_ENCODER_REGION) {
+        PinnedWarpArena staged_pinned;
+        if (arenas_.vision_pinned_arena.data() == nullptr) {
+            PinnedLoadOptions pin_opts{};
+            pin_opts.register_mode = HostRegisterMode::Portable;
+            auto pin_res = PinnedWarpLoader::load_section(warp_file_, kSectionVision, pin_opts);
+            if (!pin_res.ok()) {
+                return WARP_ERR_OUT_OF_MEMORY;
+            }
+            staged_pinned = std::move(*pin_res.value);
+        }
+        if (const warp_status_t st = ensure_vit_prepared(runtime_->compute_stream());
+            st != WARP_OK) {
+            return st;
+        }
+        const PinnedWarpArena& active_pinned =
+            (staged_pinned.data() != nullptr) ? staged_pinned : arenas_.vision_pinned_arena;
+        const auto reg = active_pinned.registered_ranges();
+        std::vector<encoders::gemma4_vit::PinnedRangeSpan> staged_ranges;
+        staged_ranges.reserve(reg.size());
+        for (const auto r : reg) {
+            staged_ranges.push_back(
+                encoders::gemma4_vit::PinnedRangeSpan{.base = r.data(), .size = r.size()});
+        }
+        if (arenas_.vision_vram_arena.valid() && arenas_.vision_vram_arena.mapped_pages() > 0U) {
+            if (const warp_status_t st = arenas_.vision_vram_arena.unmap_range(
+                    0U, arenas_.vision_vram_arena.usable_pages());
+                st != WARP_OK) {
+                return st;
+            }
+        }
+        if (staged_pinned.data() != nullptr) {
+            arenas_.vision_pinned_arena = std::move(staged_pinned);
+        }
+        vision_.weight_source.is_vram_resident = false;
+        vision_.weight_source.vram_base = 0ULL;
+        vision_.weight_source.vram_total_bytes = 0U;
+        vision_.weight_source.host_base = arenas_.vision_pinned_arena.data();
+        vision_.weight_source.host_total_bytes = arenas_.vision_pinned_arena.size();
+        vision_.weight_source.pinned_ranges = std::move(staged_ranges);
+    } else {
+        if (arenas_.vision_vram_arena.valid() && arenas_.vision_vram_arena.mapped_pages() > 0U) {
+            (void)arenas_.vision_vram_arena.unmap_range(0U,
+                                                        arenas_.vision_vram_arena.usable_pages());
+        }
+        arenas_.vision_pinned_arena = PinnedWarpArena{};
+        vision_.weight_source.is_vram_resident = false;
+        vision_.weight_source.vram_base = 0ULL;
+        vision_.weight_source.vram_total_bytes = 0U;
+        vision_.weight_source.host_base = nullptr;
+        vision_.weight_source.host_total_bytes = 0U;
+        vision_.weight_source.pinned_ranges.clear();
+    }
+
+    vision_.mode = target_mode;
+    if (moe_.moe_arena != nullptr) {
+        const size_t cur_cap = moe_.moe_arena->stats().max_pages;
+        const size_t new_min = compute_moe_min_pages(
+            moe_.is_hybrid_elastic, vision_.mode == WARP_VISION_MODE_ENCODER_REGION,
+            std::min(moe_.active_moe_pages, cur_cap));
+        (void)moe_.moe_arena->set_min_pages(new_min);
+    }
+    return WARP_OK;
+}
+
+size_t Gemma4_26bWeights::restore_borrowed_moe_pages(size_t max_pages) {
+    if (moe_.moe_arena == nullptr || runtime_ == nullptr || max_pages == 0U) {
+        return 0U;
+    }
+    const MoeArenaStats st = moe_.moe_arena->stats();
+    const size_t target_cap = std::min(moe_.active_moe_pages, st.max_pages);
+    if (st.mapped_pages >= target_cap) {
+        return 0U;
+    }
+    const size_t expand_to = std::min(st.mapped_pages + max_pages, target_cap);
+    const warp_status_t expand_st = moe_.moe_arena->expand_tail_pages(expand_to);
+    const size_t after_mapped = moe_.moe_arena->stats().mapped_pages;
+    const size_t restored =
+        (after_mapped > st.mapped_pages) ? (after_mapped - st.mapped_pages) : 0U;
+    if (!moe_.is_hybrid_elastic && (expand_st != WARP_OK || after_mapped < expand_to)) {
+        vision_.moe_restore_failed = true;
+    }
+    if (restored == 0U) {
+        return 0U;
+    }
+
+    const size_t total_experts = static_cast<size_t>(meta_.config.dims.num_hidden_layers) *
+                                 static_cast<size_t>(meta_.config.dims.num_experts);
+    const auto copy_vmm = reinterpret_cast<VmmStreamHandle>(moe_.copy_stream);
+    const auto comp_vmm = reinterpret_cast<VmmStreamHandle>(runtime_->compute_stream());
+    auto refilled = moe_.moe_arena->refill_free_slots_async(copy_vmm);
+    if (!refilled.ok()) {
+        // Drain any already-staged in-flight promotions before returning so zero orphaned
+        // promotions remain in MoeArena.
+        if (moe_.copy_stream != nullptr) {
+            (void)cudaStreamSynchronize(moe_.copy_stream);
+        }
+        (void)moe_.moe_arena->poll_and_commit_promotions(comp_vmm);
+        if (!moe_.is_hybrid_elastic) {
+            vision_.moe_restore_failed = true;
+        }
+        return restored;
+    }
+    if (*refilled.value == 0U) {
+        if (!moe_.is_hybrid_elastic && moe_.moe_arena->stats().hot_expert_count != total_experts) {
+            vision_.moe_restore_failed = true;
+        }
+        return restored;
+    }
+
+    // BlockingImmediate restoration: synchronize copy_stream and commit all refilled slots now
+    // so subsequent multimodal prefill immediately hits restored hot experts.
+    cudaError_t sync_err = cudaSuccess;
+    if (moe_.copy_stream != nullptr) {
+        sync_err = cudaStreamSynchronize(moe_.copy_stream);
+    }
+    auto commit_out = moe_.moe_arena->poll_and_commit_promotions(comp_vmm);
+    if (!moe_.is_hybrid_elastic) {
+        vision_.moe_restore_failed = (sync_err != cudaSuccess || !commit_out.ok() ||
+                                      moe_.moe_arena->stats().hot_expert_count != total_experts);
+    }
+    return restored;
+}
+
+warp_status_t Gemma4_26bWeights::verify_full_resident_moe() const noexcept {
+    if (moe_.is_hybrid_elastic) {
+        return WARP_OK;
+    }
+    const size_t total_experts = static_cast<size_t>(meta_.config.dims.num_hidden_layers) *
+                                 static_cast<size_t>(meta_.config.dims.num_experts);
+    if (vision_.moe_restore_failed || moe_.moe_arena == nullptr ||
+        moe_.moe_arena->stats().hot_expert_count != total_experts) {
+        return WARP_ERR_INTERNAL;
+    }
+    return WARP_OK;
 }
 
 warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t new_swa_max_pages,
                                              size_t new_global_max_pages, int new_max_chunk_tokens,
                                              size_t new_moe_max_pages,
-                                             uint64_t new_moe_vram_budget_bytes) {
+                                             uint64_t new_moe_vram_budget_bytes,
+                                             warp_vision_mode_t new_vision_mode, bool is_parked) {
     if (runtime_ == nullptr) {
         return WARP_ERR_INTERNAL;
     }
@@ -1547,16 +2162,40 @@ warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t 
         return WARP_ERR_INVALID_ARG;
     }
 
+    const warp_vision_mode_t old_vision_mode = vision_.mode;
+    const bool vision_mode_changing =
+        (new_vision_mode != WARP_VISION_MODE_AUTO && new_vision_mode != old_vision_mode);
+    const bool releasing_vision_vram =
+        vision_mode_changing && (old_vision_mode == WARP_VISION_MODE_VRAM);
+    if (vision_mode_changing && !meta_.config.vision.present &&
+        new_vision_mode != WARP_VISION_MODE_DISABLED) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+
+    // Release VRAM-resident vision weights first when leaving VRAM mode so freed pages are
+    // available for any KV/MoE expansion in the same reconfigure call.
+    if (releasing_vision_vram) {
+        if (const warp_status_t vst = set_vision_mode(new_vision_mode, is_parked); vst != WARP_OK) {
+            return vst;
+        }
+    }
+
     const size_t old_swa_max = arenas_.swa_kv_arena.max_pages();
     const size_t old_global_max = arenas_.global_kv_arena.max_pages();
 
     if (const warp_status_t st = arenas_.swa_kv_arena.shrink_to_max_pages(new_swa_max_pages);
         st != WARP_OK) {
+        if (releasing_vision_vram) {
+            (void)set_vision_mode(old_vision_mode, is_parked);
+        }
         return st;
     }
     if (const warp_status_t st = arenas_.global_kv_arena.shrink_to_max_pages(new_global_max_pages);
         st != WARP_OK) {
         arenas_.swa_kv_arena.set_max_pages(old_swa_max);
+        if (releasing_vision_vram) {
+            (void)set_vision_mode(old_vision_mode, is_parked);
+        }
         return st;
     }
 
@@ -1566,9 +2205,19 @@ warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t 
     const size_t old_moe_max = (moe_.moe_arena != nullptr) ? moe_.moe_arena->stats().max_pages : 0U;
     const size_t old_moe_mapped =
         (moe_.moe_arena != nullptr) ? moe_.moe_arena->stats().mapped_pages : 0U;
+    const int old_swa_rope_max_pos = meta_.swa_rope_tab.max_positions;
+    const int old_global_rope_max_pos = meta_.global_rope_tab.max_positions;
+    const int old_swa_max_chunk = meta_.swa_attn_cfg.max_chunk_tokens;
+    const int old_global_max_chunk = meta_.global_attn_cfg.max_chunk_tokens;
+    const int old_swa_ring_cap = meta_.swa_attn_cfg.ring_capacity_tokens;
     bool moe_reconfigured = false;
 
     auto rollback_kv_and_moe = [&]() noexcept {
+        meta_.swa_rope_tab.max_positions = old_swa_rope_max_pos;
+        meta_.global_rope_tab.max_positions = old_global_rope_max_pos;
+        meta_.swa_attn_cfg.max_chunk_tokens = old_swa_max_chunk;
+        meta_.global_attn_cfg.max_chunk_tokens = old_global_max_chunk;
+        meta_.swa_attn_cfg.ring_capacity_tokens = old_swa_ring_cap;
         arenas_.swa_kv_arena.set_max_pages(old_swa_max);
         arenas_.global_kv_arena.set_max_pages(old_global_max);
         if (moe_reconfigured && moe_.moe_arena != nullptr) {
@@ -1585,7 +2234,13 @@ warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t 
             }
             moe_.active_moe_pages = old_active_moe_pages;
         }
+        if (vision_.mode != old_vision_mode) {
+            (void)set_vision_mode(old_vision_mode, is_parked);
+        }
     };
+
+    const warp_vision_mode_t effective_vision_mode =
+        vision_mode_changing ? new_vision_mode : old_vision_mode;
 
     if (moe_.moe_arena != nullptr && (new_moe_max_pages > 0U || new_moe_vram_budget_bytes > 0ULL)) {
         const size_t raw_target =
@@ -1597,7 +2252,9 @@ warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t 
             rollback_kv_and_moe();
             return WARP_ERR_UNSUPPORTED;
         }
-        const size_t target_min_pages = compute_moe_min_pages(moe_.is_hybrid_elastic, target_pages);
+        const size_t target_min_pages = compute_moe_min_pages(
+            moe_.is_hybrid_elastic, effective_vision_mode == WARP_VISION_MODE_ENCODER_REGION,
+            target_pages);
         const auto comp_vmm = reinterpret_cast<VmmStreamHandle>(runtime_->compute_stream());
         const auto copy_vmm = reinterpret_cast<VmmStreamHandle>(moe_.copy_stream);
         const size_t cur_mapped = moe_.moe_arena->stats().mapped_pages;
@@ -1631,7 +2288,6 @@ warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t 
                 return st;
             }
             // Populate newly expanded pages when active; avoid mapping VRAM while parked.
-            const bool is_parked = (cur_mapped == 0U && old_active_moe_pages > 0U);
             if (!is_parked) {
                 if (const warp_status_t st = moe_.moe_arena->seed_from_profile(
                         tensors_.seed_frequencies, target_pages, copy_vmm, comp_vmm);
@@ -1653,6 +2309,13 @@ warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t 
             }
         }
         moe_.active_moe_pages = target_pages;
+    }
+
+    if (vision_mode_changing && !releasing_vision_vram) {
+        if (const warp_status_t vst = set_vision_mode(new_vision_mode, is_parked); vst != WARP_OK) {
+            rollback_kv_and_moe();
+            return vst;
+        }
     }
 
     const bool ctx_changed = (new_max_context_tokens != moe_.max_context_tokens);
@@ -1782,25 +2445,62 @@ warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t 
 Gemma4_26bWeights::Gemma4_26bWeights(PrivateTag) noexcept {}
 
 void Gemma4_26bWeights::on_weights_parked() noexcept {
-    // Unmap VA_MoE onto PROT_READ Zero-Page without copying to HostMlocked (zero double-parking).
+    // Unmap VA_MoE and optional VRAM vision arenas without double-parking to HostMlocked.
     if (moe_.moe_arena != nullptr && runtime_ != nullptr) {
         (void)moe_.moe_arena->retract_tail_pages(
             0U, reinterpret_cast<VmmStreamHandle>(runtime_->compute_stream()));
     }
+    vision_.moe_restore_failed = false;
+    if (arenas_.vision_embed_arena.valid() && arenas_.vision_embed_arena.mapped_pages() > 0U) {
+        (void)arenas_.vision_embed_arena.unmap_range(0U, arenas_.vision_embed_arena.mapped_pages());
+    }
+    if (arenas_.vision_vram_arena.valid() && arenas_.vision_vram_arena.mapped_pages() > 0U) {
+        (void)arenas_.vision_vram_arena.unmap_range(0U, arenas_.vision_vram_arena.usable_pages());
+    }
 }
 
 warp_status_t Gemma4_26bWeights::on_weights_reactivated() noexcept {
-    if (moe_.moe_arena == nullptr || runtime_ == nullptr) {
+    if (runtime_ == nullptr) {
+        return WARP_OK;
+    }
+    if (vision_.mode == WARP_VISION_MODE_VRAM && arenas_.vision_vram_arena.valid() &&
+        arenas_.vision_vram_arena.mapped_pages() < arenas_.vision_vram_arena.usable_pages()) {
+        const size_t usable = arenas_.vision_vram_arena.usable_pages();
+        if (const warp_status_t st = arenas_.vision_vram_arena.map_range(0U, usable);
+            st != WARP_OK) {
+            if (arenas_.vision_vram_arena.mapped_pages() > 0U) {
+                (void)arenas_.vision_vram_arena.unmap_range(0U, usable);
+            }
+            return st;
+        }
+        if (auto sr = WarpVramStreamer::stream_section(
+                warp_file_, kSectionVision,
+                reinterpret_cast<void*>(arenas_.vision_vram_arena.base_va()),
+                arenas_.vision_vram_arena.usable_bytes());
+            !sr.ok()) {
+            (void)arenas_.vision_vram_arena.unmap_range(0U, usable);
+            return WARP_ERR_IO;
+        }
+    }
+    if (moe_.moe_arena == nullptr) {
         return WARP_OK;
     }
     const size_t target_pages = std::min(moe_.active_moe_pages, moe_.moe_arena->stats().max_pages);
     if (moe_.moe_arena->stats().mapped_pages >= target_pages) {
         return WARP_OK;
     }
-    return moe_.moe_arena->seed_from_profile(
+    const warp_status_t moe_st = moe_.moe_arena->seed_from_profile(
         tensors_.seed_frequencies, target_pages,
         reinterpret_cast<VmmStreamHandle>(moe_.copy_stream),
         reinterpret_cast<VmmStreamHandle>(runtime_->compute_stream()));
+    if (moe_st != WARP_OK && vision_.mode == WARP_VISION_MODE_VRAM &&
+        arenas_.vision_vram_arena.valid() && arenas_.vision_vram_arena.mapped_pages() > 0U) {
+        (void)arenas_.vision_vram_arena.unmap_range(0U, arenas_.vision_vram_arena.usable_pages());
+    }
+    if (moe_st == WARP_OK) {
+        vision_.moe_restore_failed = false;
+    }
+    return moe_st;
 }
 
 } // namespace warp::models::gemma4_26b

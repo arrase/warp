@@ -17,6 +17,8 @@ benchmarks/
 │   ├── l1_gdn.json            # warp-bench --level l1 --suite gdn
 │   ├── l1_moe_gpu.json        # warp-bench --level l1 --suite moe_gpu
 │   ├── l1_moe_cpu.json        # warp-bench --level l1 --suite moe_cpu
+│   ├── l1_vision.json         # warp-bench --level l1 --suite vision --file <gemma4-26b-vision.warp>
+│   ├── l1_image_dsp.json      # target/release/bench_image_dsp --gpu-slug <gpu_slug>
 │   ├── l2_gemma4_12b.json     # warp-bench --level l2 --model gemma4:12b-it-qat --file <model-mxfp8.warp>
 │   ├── l2_gemma4_26b.json     # warp-bench --level l2 --model gemma4:26b-a4b-it-qat --file <gemma4-26b.warp>
 │   ├── l2_pplx_decider_4b.json # warp-bench --level l2 --model pplx-decider:4b --file <pplx-decider.warp>
@@ -31,7 +33,7 @@ benchmarks/
 
 ### `baselines/<gpu_slug>/` (Code-Dependent Gates)
 
-Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, `l1_gemm_sm120a`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, `l1_moe_cpu`, `l2_gemma4_12b`, `l2_gemma4_26b`, `l2_pplx_decider_4b`, `l3_gemma4_12b`, `l3_gemma4_26b`, `l3_pplx_decider_4b`, and future L2/L3 kernel and engine suites).
+Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, `l1_gemm_sm120a`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, `l1_moe_cpu`, `l1_vision`, `l1_image_dsp`, `l2_gemma4_12b`, `l2_gemma4_26b`, `l2_pplx_decider_4b`, `l3_gemma4_12b`, `l3_gemma4_26b`, `l3_pplx_decider_4b`, and future L2/L3 kernel and engine suites).
 
 - Always re-run during verification and compared with `uv run --project tools bench-diff --strict`.
 - `l1_gemm_int4` runs custom `INT4_SYM_G32` kernels (`W4A16` decode + `W4A8` TMA prefill over real `.warp` weights with `L2Flush`), a 14-kernel Gemma 4 SWA CUDA Graph `PdlScope` chain, Gate D fused prefill epilogues (`geglu_q8_g32_bf16`, `rmsnorm_q8_g32_f32`), and `lm_head` `MXFP8` (`act_mxfp8_g32_bf16` + `CublasLtExecutor` `FP32` logits). When `--reference <l1_gemm_ref_gemma4_12b.json>` is passed (automatic in `bench-suite`), it also emits direct `unit: "x"` speedup ratios against `cuBLASLt` `BF16` and `FP8` (`AGENTS.md` §3).
@@ -40,6 +42,8 @@ Stores results for suites whose performance depends directly on Warp code (`l1_p
 - `l1_gdn` runs 13 model-independent Gated DeltaNet (`16K/32V, hd=128, conv=4`, `HeadVK` + `CompactKvRaw`) cases over `VA_Scratch` (`224 MiB`) and direct-`2 MiB` `VirtualArena` `GdnStatePool`: fused `conv4 + SiLU` double-BF16 `CK=16` chunked prefill (`512`, `4×1024` varlen, `32K` transient in `224 MiB`, `2K+32×32` `isolated` fork, and `GdnGate::Sigmoid` `4K`), cold-L2 `gdn_step_decode` (`B=1` `Silu`/`Sigmoid` + `B=4`), non-mutating `NT=8` `gdn_verify_window` + `K=8` `gdn_commit_replay` (`B=1, 4`, cold L2), and async `30L` `CheckpointDeferral` D2H/H2D snapshot round-trip (`62.8125 MiB` into `PinnedHostMemory::CudaPinned`).
 - `l1_moe_gpu` runs 20 model-independent GPU MoE cases (`L2Flush` on router `M ≤ 64` and all MoE dispatch cases): Gate E `cuBLASLt BF16 + top-K` router (`PreNormScaledSoftmax` `128×2816` `M = 1, 8, 512` and `SoftmaxTopK` `256×2048` `M = 1, 512`), `INT4_SYM_G32` (`128 × 704×2816` top-8 GeGLU) 3-band dispatch (`TileOnly` `W4A16` decode `M = 1, 4, 8`, `HybridSplit` Zipf `M = 128`, `GroupedOnly` `W4A8` 2D-TMA prefill `M = 256` uniform and `M = 512` uniform & Zipf), `NVFP4_PLANES` (`256 × 512×2048` top-8 SwiGLU, `C2` static `DirectNvfp4Epilogue`) 3-band dispatch (`TileOnly` `W4A16` decode `M = 1, 4, 8`, `HybridSplit` Zipf `M = 256`, `GroupedOnly` `W4A4` `OMMA.SF` prefill `M = 512` uniform & Zipf), and Gate A `VA_MoE` single-expert H2D promotion from `PinnedWarpArena` (`CudaPinned`) on `copy_stream`.
 - `l1_moe_cpu` runs 32 model-independent CPU MoE cases (`LlcFlush > 2× LLC` across `avx2` + `avx2_vnni` ISA tiers): `INT4_SYM_G32` (`704×2816` GeGLU) and `NVFP4_PLANES` (`512×2048` SwiGLU) over `NT ∈ {1, 2, 4, 8}`, reporting latency (`µs/expert`), effective weight bandwidth (`GB/s`), and `ddr_bw_pct`.
+- `l1_vision` runs 10 multimodal Gemma 4 26B vision cases over a multimodal `.warp` (`vision` section): 180-page `EncoderRegion` VMM retract → borrow → unmap → restore (`encoder_region_borrow_unmap_180p`), non-paged `HD = 72 → 80` bidirectional varlen FA2 (`UnpadStoreEpilogue<80, 72>` across `630`, `2520`, `4×2520`), paged SWA hybrid-span vs text-only prefill (`swa_hybrid_span_1img_280`, `swa_text_only_pp512`), and full 27-layer `Gemma4ViT` + `embed_vision` (VRAM-resident `1×2520` and 2-slot `EncoderRegion` streaming `1×2520`, `2×2520`, `4×2520`).
+- `l1_image_dsp` runs 7 pure-safe-Rust CPU `warp-media-image` preprocessing cases (decode, EXIF orientation, 22-bit bicubic resize via `MediaPool` Rayon row stripes, RGB8 staging) across `512²`, `1080p` PNG/JPEG EXIF-6, `4K` PNG/WebP, `16 MP` PNG, and `4× 1080p` batch.
 - `l2_gemma4_12b` runs the end-to-end 48-layer Gemma 4 12B QAT text runner exclusively through the flat 17-function C99 C-ABI (`MXFP8 lm_head` + UVA `embed_tokens`, `StaticRingCow` SWA paging, `C = 512`, `FusedPostGraph` GPU sampling, `Sync` decode loop, CUDA Graphs with `PdlScope`, `GraphOverlappedMask` + `MultiRowDecodeGraph` `llguidance`, Dekker `eventfd` + blocking wait, and `MultiClass` output slabs) across `pp512`, `pp4096`, `pp32768`, `pp4096_cached`, `tg128`/`tg512` (`B = 1, 2, 4`), constrained `tg128_b1_llg_json` / `tg128_b1_llg_tools`, in-place `hot_reconfig` (`l2_hot_reconfig_pause_ms`), and realistic Phase 16 speculative decoding cases (`tg256_b1_{prose,code}_{off,mtp}` + `tg128_b1_llg_json_mtp` using `SuffixDrafter` → 4L QAT `INT4_SYM_G32` MTP), enforcing `graph_hits_pct >= 99.0%` SLA.
 - `l2_gemma4_26b` runs the end-to-end 30-layer Gemma 4 26B-A4B MoE runner (`128` experts, `top-8`, Tied BF16 `lm_head` + `INT4_SYM_G32` dense/MoE + `VA_MoE` `HYBRID_ELASTIC` / `FULL_RESIDENT` + overlapped `Ovl_E2` CPU `ExpertPool` + `SuffixDrafter` → 4L QAT `INT4_SYM_G32` MTP) exclusively through the flat 17-function C99 C-ABI across `pp512`, `pp4096`, `pp32768`, `pp4096_cached`, `tg128` (`B = 1, 2`), and realistic prose/code/JSON-grammar speculative cases (`off` & `mtp`), reporting `tok/s`, `TTFT`, `ITL`, `MBU%`, `vram_peak_mib`, `rss_peak_mib`, `τ`, `drafter_ms_per_step`, and `moe_gpu_pct` / `moe_cpu_pct`.
 - `l3_gemma4_26b` benchmarks the unified `warp` binary over HTTP/1.1 keep-alive `POST /v1/chat/completions` (`bench-serve --model gemma4:26b-a4b-it-qat --server-arg=--disable-prefix-cache --server-arg=--max-batch --server-arg=2`) with speculative decoding enabled by default (`auto`), covering `pp512/4096/32768`, `tg128` (`B = 1, 2`), realistic prose/code `tg256` (`B = 1, 2`), and constrained `llguidance` JSON/tools decode (`tg128_b1_llg_{json,tools}_mtp`).
@@ -62,6 +66,7 @@ Build in **Release** mode first (`bench-diff` rejects non-`Release` results):
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build
+cargo build --release -p warp-media-image --bin bench_image_dsp
 ```
 
 ### Check Against Baselines (Skips Matching `gemm_ref`)
@@ -75,7 +80,7 @@ uv run --project tools bench-suite check \
   --warp-file .warp_golden/pplx-decider:4b.warp
 ```
 
-Omit `--warp-file` to run only the model-independent suites (`l1_prober`, `l1_vmm`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, and `l1_moe_cpu`), or pass `--suites attn,gdn,moe_gpu,moe_cpu` to target specific suites.
+Omit `--warp-file` to run only the model-independent suites (`l1_prober`, `l1_vmm`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, `l1_moe_cpu`, and `l1_image_dsp`), or pass `--suites attn,gdn,moe_gpu,moe_cpu,image_dsp` to target specific suites. Pass a multimodal `gemma4:26b-a4b-it-qat.warp` (with embedded `vision` section) to include `l1_vision` (text-only `26b` `.warp` files automatically skip `l1_vision` unless `--suites vision` is explicitly requested).
 
 ### Regenerate Baselines and Stale References
 
@@ -95,6 +100,8 @@ uv run --project tools bench-suite update \
 ./build/warp-bench --level l1 --suite gdn --output /tmp/l1_gdn.json
 ./build/warp-bench --level l1 --suite moe_gpu --output /tmp/l1_moe_gpu.json
 ./build/warp-bench --level l1 --suite moe_cpu --output /tmp/l1_moe_cpu.json
+./build/warp-bench --level l1 --suite vision --file .warp_golden/gemma4:26b-a4b-it-qat.warp --output /tmp/l1_vision.json
+./target/release/bench_image_dsp --gpu-slug <gpu_slug> --output /tmp/l1_image_dsp.json
 ./build/warp-bench --level l1 --suite io --file .warp_golden/gemma4:12b-it-qat.warp --output /tmp/l1_io.json
 ./build/warp-bench --level l1 --suite gemm_ref --file .warp_golden/gemma4:12b-it-qat.warp --output /tmp/l1_gemm_ref_gemma4_12b.json
 ./build/warp-bench --level l1 --suite gemm_ref --file .warp_golden/gemma4:26b-a4b-it-qat.warp --output /tmp/l1_gemm_ref_gemma4_26b.json
@@ -114,6 +121,8 @@ uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_at
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_gdn.json /tmp/l1_gdn.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_moe_gpu.json /tmp/l1_moe_gpu.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_moe_cpu.json /tmp/l1_moe_cpu.json
+uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_vision.json /tmp/l1_vision.json
+uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_image_dsp.json /tmp/l1_image_dsp.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_gemma4_12b.json /tmp/l2_gemma4_12b.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_gemma4_26b.json /tmp/l2_gemma4_26b.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_pplx_decider_4b.json /tmp/l2_pplx_decider_4b.json
@@ -431,3 +440,31 @@ Sequential apples-to-apples runs on `RTX 5060 Ti 16 GB` + `i5-13400F` (`sm_120`,
 *Takeaways:*
 - **Scenario 1 (+MTP, `12b`):** `warp` beats `basalt v0.8.0` across **every** decode workload (`+14%` to `+33%` tok/s, `1.24×–1.60×` lower ITL p95, up to `1.81×` lower batch TTFT) while using **`-1.27` to `-2.33 GiB` less VRAM** across all cases (`-1.27` to `-1.84 GiB` in decode; `-2.13 GiB` overall peak) and **`-360` to `-816 MiB` less Host RAM** (`-396` to `-816 MiB` in decode).
 - **Scenario 2 (`26b-a4b` 16 GB spilled MoE):** With MTP ON, `warp` ties prose `B=1` (`1.00×` tok/s, **`1.68×` lower TTFT**, **`1.11×` lower ITL p95**) and beats `basalt v0.8.0` on `B=1` code (**`1.20×`**), `B=2` prose (**`1.03×`**), and `B=2` code (**`1.15×`**, `1.57×–1.72×` lower decode TTFT) — even while keeping the higher-accuracy Gate B **Tied BF16 `lm_head`** (`0.0463 nats < 0.05` strict quality gate) vs `basalt`'s FP8 head (which accounts for `basalt`'s `2%–9%` spec-OFF decode margin). `basalt` leads long prefill (`pp4096`/`pp32768`) via `sm_120a` `414 TFLOPS` NVFP4 MoE + `60%` CPU prefill sharing vs Warp's baseline `sm_120` `207 TOPS` `INT4_SYM_G32` prefill (`sm_120a` `NVFP4_PLANES` MoE enters in `qwen4:35b-a3b`), and uses half the Host RAM (**`6.75` vs `12.92 GiB`**) by keeping only the cold expert subset resident in RAM vs Warp's full-expert `PinnedWarpArena` (`12.03 GiB` `CudaPinned`).
+
+## Phase 17 Empirical Silicon Gates (Gates A–E, `rtx5060ti_16g` + `i5-13400F`)
+
+Every architectural choice in `EncoderRegion` (`VA_Encoder` ephemeral borrowing), `Gemma4ViT` (`27L` `HD = 72` vision encoder + `embed_vision`), `swa_hybrid_span` paged SWA attention, and pure-safe-Rust `warp-media-image` was gated empirically on `RTX 5060 Ti 16 GB` (`sm_120`, 36 SMs, 32 MiB L2, CUDA 13.1, PCIe Gen4 x8) + `i5-13400F` (`6P+4E`, `AVX2+VNNI`, DDR4-3200, `throttled == false`, `Release`), and all losing A/B branches were pruned before locking the official Phase 17 baselines:
+
+| Gate | Component | Winning Decision | Measured Evidence & Rationale |
+| :---: | :--- | :--- | :--- |
+| **Gate A1/A2** | `EncoderRegion` H2D streaming (`K = 1, 2, 4` images) | Locked **`(A1)` 2-Slot Overlapped H2D**; **pruned `(A2)` 1-slot serial** | Decisive win across all image batch sizes: `K = 1` **`111.40` vs `181.61 ms`** (**`1.63×`**, `61.5%` vs `37.7% MFU`), `K = 2` **`200.46` vs `273.40 ms`** (**`1.37×`**, `68.3% MFU`), and `K = 4` **`389.72` vs `458.80 ms`** (**`1.18×`**, `70.3% MFU`). |
+| **Gate A3/A4** | `position_embedding_table` (`45.00 MiB`) H2D in `EncoderRegion` | Locked **`(A3)` Active-Row Sliced Transfer**; **pruned `(A4)` full `45 MiB` copy** | **`111.46` vs `116.28 ms`** (**`1.043×`**, `-4.82 ms/req`) while cutting **`~41 MiB`** of borrowed `EncoderRegion` pages per request. |
+| **Gate A5/A6** | `VA_MoE` post-borrow restoration (`30L` E2E: `1 img + 512 prefill + 32 decode`) | Locked **`(A6)` `BlockingImmediate`**; **pruned `(A5)` `OverlappedAsync` & `LazyKeepHottest`** | **`TTFT = 339.42 ms`**, **`Total = 683.41 ms`**, **`IQR = 1.70 ms`**, beating `(A5)` `OverlappedAsync` (`348.41 / 714.79 ms`, `+31.4 ms`, `IQR = 25.10 ms` due to PCIe x8 contention with prefill expert streaming) and `LazyKeepHottest` (`336.79 / 718.84 ms`, `+35.4 ms` CPU MoE misses in decode), while guaranteeing identical safe restoration for both `HYBRID_ELASTIC` and `FULL_RESIDENT`. |
+| **Gate B** | `HD = 72 → 80` unpad epilogue & `27L` ViT residual precision | Locked **`(B1)` Fused `UnpadStoreEpilogue<80, 72>`** + **`BF16` `27L` ViT residual** (post-encoder `3×3` pool + `× sqrt(1152)` + `std_bias/std_scale` unconditionally `FP32`); **pruned standalone `vit_unpad_bf16` & `fp32_residual`** | `UnpadStoreEpilogue<80, 72>` is **`1.068×–1.097×`** faster across `M ∈ {630, 1260, 2520, 4×2520}`, reaching **`87.9% MFU`** at `4×2520` (`2.859` vs `3.123 ms`) and `0.728` vs `0.777 ms` at `M = 2520`. `BF16` residual matches/beats `FP32` (`88.83` vs `89.20 ms`, `77.1% MFU`) at half the residual VRAM. |
+| **Gate C** | `Gemma4ViT` projection packing & elementwise fusion | Locked **`(C1)` Fused `QKV` + `gate_up`** & **`(C2)` Fused ViT Elementwise Kernels under `PdlScope`**; **pruned unfused projections & standalone elementwise branches** | `(C1)` wins `4/4` shapes (**`1.005×–1.016×`**, `88.44 ms` / `77.4% MFU` at `M = 2520`); `(C2)` wins `4/4` shapes (**`1.002×–1.007×`**) under `PdlScope`. |
+| **Gate D** | `swa_hybrid_span` paged SWA FA2 dispatch | Locked **`(D1)` Specialized `SwaHybridSpanMask`**; **pruned `force_unified_hybrid_mask`** | **`0%` regression** on text-only `SlidingWindowMask`: `0.1167` vs `0.1188 ms` (**`1.017×`**) at `KV = 512`, `0.3461` vs `0.3502 ms` (**`1.012×`**) at `KV = 4096`. |
+| **Gate E** | `warp-media-image` 22-bit bicubic on `i5-13400F` (`MediaPool`) | Locked **`(E2)` `MediaPool` Rayon Row Stripes** (`par_chunks_exact_mut`); **pruned scalar `parallel_rows = false` toggle** | **`1.24×–1.51×`** faster across all 6 single-image sizes: `512²` `4.84 ms` (**`1.51×`**), `1080p PNG` `17.14 ms` (**`1.43×`**), `1080p JPEG EXIF-6` `15.78 ms` (**`1.47×`**), `4K PNG` `58.50 ms` (**`1.36×`**), `4K WebP` `89.61 ms` (**`1.24×`**), `16 MP PNG` `116.02 ms` (**`1.34×`**), plus `4× 1080p` batch `28.49 ms` (tighter p95 `28.83` vs `30.24 ms`), with **`0 LSB`** bit-exact parity across all 7 cases. |
+
+### Official `v0.3` Baseline Closure (`rtx5060ti_16g` + `i5-13400F`, `Release`, `throttled == false`)
+
+Verified with `0` regressions via `bench-diff --strict` against Phase 16 baselines across `l1_attn` (33 cases PASS), `l2_gemma4_26b` (27 cases PASS on the promoted multimodal `16.82 GB` `.warp`, `warp-eval = 0.04629 nats < 0.05`, `0 B` resident vision VRAM), and `l3_gemma4_26b` (22 cases PASS, L3 vs L2 overhead gate PASS: `l3_pp512` `2202.84 tok/s` / `232.43 ms`, `l3_pp4096` `2168.70 tok/s`, `l3_pp32768` `1757.47 tok/s`, `l3_tg256_b2_code_mtp` `230.08 tok/s`, `l3_tg128_b1_llg_tools_mtp` `266.39 tok/s`):
+
+- **`l1_vision.json` (`10` cases, `gemma4:26b-a4b-it-qat.warp`, `sm_120`, `throttled == false`):**
+  - `encoder_region_borrow_unmap_180p`: **`18.08 ms`** p50 / `18.26 ms` p95 (`180` borrowed pages, **`0` residual pages**, `548 MiB` peak VRAM).
+  - `fa2_nonpaged_hd80` (`HD = 72 → 80` fused `UnpadStoreEpilogue<80, 72>`): `M = 630` **`0.063 ms`** (`62.2% MFU`), `M = 2520` **`0.723 ms`** (**`87.3% MFU`**), `4 × 2520` **`3.067 ms`** (**`82.4% MFU`**).
+  - `swa_hybrid_span`: `swa_hybrid_span_1img_280` **`0.182 ms`** (`29.7% MFU`), `swa_text_only_pp512` **`0.117 ms`** (`35.8% MFU`, `0%` text-only regression).
+  - `Gemma4ViT` (`27L` + `embed_vision`): `VRAM` `1 × 2520` **`92.60 ms`** (`74.3% MFU`, `1524 MiB` VRAM); `EncoderRegion` `1 × 2520` **`109.54 ms`** (`62.8% MFU`, `80` borrowed pages, `590 MiB` peak VRAM, **`0 MiB` at rest**), `2 × 2520` **`199.63 ms`** (`68.9% MFU`, `86` borrowed pages, `602 MiB`), `4 × 2520` **`387.80 ms`** (`71.0% MFU`, `113` borrowed pages, `656 MiB`).
+- **`l1_image_dsp.json` (`7` cases, `i5-13400F`, pure-safe Rust `warp-media-image` + `MediaPool`):** `512² PNG RGBA` **`5.01 ms`**, `1080p PNG RGB` **`16.97 ms`**, `1080p JPEG EXIF-6` **`16.01 ms`**, `4K PNG RGB` **`58.96 ms`**, `4K WebP RGB` **`89.91 ms`**, `16 MP PNG RGB` **`117.46 ms`**, and `4 × 1080p` parallel batch **`28.75 ms`** (`p95 = 28.94 ms`).
+- **`l3_gemma4_26b.json` (extended with `2` multimodal SSE cases over `target/release/warp serve --max-batch 2`, `vision_mode = ENCODER_REGION`, `3141 / 3840` hot MoE experts restored after every encode, `0 MiB` vision VRAM at rest):**
+  - `l3_vision_single_img_ttft`: **`331.32 ms`** p50 / **`333.21 ms`** p95 (`vision_encode = 103.2 ms/req`, `13,880 MiB` peak VRAM, `0` residual borrowed pages).
+  - `l3_vision_multi_img_ttft` (`2` images): **`629.86 ms`** p50 / **`632.02 ms`** p95 (`vision_encode = 179.3 ms/req`, `13,900 MiB` peak VRAM, `0` residual borrowed pages).

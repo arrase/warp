@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -1843,6 +1844,308 @@ TEST(SchedulerCoreTest, SpeculativeLookaheadKvExhaustionClampsToSingleRowInstead
 
         ASSERT_EQ(sched.cancel(1ULL), WARP_OK);
         EXPECT_FALSE(sched.has_active_or_waiting());
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, ChunkedPrefillAlignsAroundSingleMediaSpanWithoutBisection) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x31U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 48ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 24U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.swa_ring_capacity_tokens = 1600;
+        pc_cfg.enabled = true;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 4096;
+        sc_cfg.max_chunk_tokens = 512;
+        sc_cfg.enable_prefix_cache = true;
+
+        CudaGraphsPoolBudget graphs_budget(4ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        // Red control: reject invalid media spans at admission (> max_chunk_tokens, out of bounds,
+        // non-positive count, negative offset, overlapping spans).
+        {
+            GenerationRequest oversized = make_request(90ULL, 800, 1, 100);
+            oversized.media_spans.push_back(MediaSpanDesc{
+                .kind = WARP_MEDIA_IMAGE_RGB8,
+                .token_offset = 10,
+                .token_count = 513,
+            });
+            EXPECT_EQ(sched.submit(oversized), WARP_ERR_INVALID_ARG);
+
+            GenerationRequest oob = make_request(91ULL, 500, 1, 100);
+            oob.media_spans.push_back(MediaSpanDesc{
+                .kind = WARP_MEDIA_IMAGE_RGB8,
+                .token_offset = 400,
+                .token_count = 101,
+            });
+            EXPECT_EQ(sched.submit(oob), WARP_ERR_INVALID_ARG);
+
+            GenerationRequest overlap = make_request(92ULL, 800, 1, 100);
+            overlap.media_spans.push_back(MediaSpanDesc{
+                .kind = WARP_MEDIA_IMAGE_RGB8,
+                .token_offset = 100,
+                .token_count = 200,
+            });
+            overlap.media_spans.push_back(MediaSpanDesc{
+                .kind = WARP_MEDIA_IMAGE_RGB8,
+                .token_offset = 250,
+                .token_count = 100,
+            });
+            EXPECT_EQ(sched.submit(overlap), WARP_ERR_INVALID_ARG);
+        }
+
+        // Prompt of 800 tokens with image span [400, 680) under max_chunk_tokens == 512:
+        // Chunk 1 MUST shorten to [0, 400) so [400, 680) runs intact inside Chunk 2 [400, 800)!
+        GenerationRequest req1 = make_request(1ULL, 800, 1, 1000);
+        req1.media_spans.push_back(MediaSpanDesc{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 400,
+            .token_count = 280,
+            .content_hash_lo = 0xAA11223344556677ULL,
+            .content_hash_hi = 0xBB8899AABBCCDDEEULL,
+        });
+        ASSERT_EQ(sched.submit(req1), WARP_OK);
+
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.request_id, 1ULL);
+        EXPECT_EQ(plan.prefill.q_offset, 0);
+        EXPECT_EQ(plan.prefill.chunk_len, 400);
+        EXPECT_EQ(plan.prefill.kv_len_after, 400);
+        EXPECT_FALSE(plan.prefill.is_final_prompt_chunk);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill), WARP_OK);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.request_id, 1ULL);
+        EXPECT_EQ(plan.prefill.q_offset, 400);
+        EXPECT_EQ(plan.prefill.chunk_len, 400);
+        EXPECT_EQ(plan.prefill.kv_len_after, 800);
+        EXPECT_TRUE(plan.prefill.is_final_prompt_chunk);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 42, true), WARP_OK);
+        EXPECT_FALSE(sched.has_active_or_waiting());
+
+        // Same prompt + SAME image hash hits PrefixCache past the image (hit == 768).
+        GenerationRequest req2 = make_request(2ULL, 800, 1, 1000);
+        req2.media_spans = req1.media_spans;
+        ASSERT_EQ(sched.submit(req2), WARP_OK);
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.q_offset, 768);
+        EXPECT_EQ(plan.prefill.chunk_len, 32);
+        EXPECT_TRUE(plan.prefill.is_final_prompt_chunk);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 43, true), WARP_OK);
+
+        // Same prompt + DIFFERENT image hash hits ONLY text prefix [0..384) before [400, 680),
+        // then prefills [384, 800) in one chunk containing [400, 680) intact!
+        GenerationRequest req3 = make_request(3ULL, 800, 1, 1000);
+        req3.media_spans = req1.media_spans;
+        req3.media_spans[0].content_hash_lo ^= 1ULL;
+        ASSERT_EQ(sched.submit(req3), WARP_OK);
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.q_offset, 384);
+        EXPECT_EQ(plan.prefill.chunk_len, 416);
+        EXPECT_TRUE(plan.prefill.is_final_prompt_chunk);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 44, true), WARP_OK);
+
+        // Cancellation fires on_media_consumed exactly once for both active and waiting requests.
+        int consumed_active = 0;
+        int consumed_waiting = 0;
+        GenerationRequest r_hold = make_request(4ULL, 64, 1, 2000);
+        GenerationRequest r_act = make_request(5ULL, 64, 1, 3000);
+        r_act.on_media_consumed = [&]() { ++consumed_active; };
+        GenerationRequest r_wait = make_request(6ULL, 64, 1, 4000);
+        r_wait.on_media_consumed = [&]() { ++consumed_waiting; };
+        ASSERT_EQ(sched.submit(r_hold), WARP_OK);
+        ASSERT_EQ(sched.submit(r_act), WARP_OK);
+        ASSERT_EQ(sched.submit(r_wait), WARP_OK);
+        EXPECT_EQ(sched.waiting_count(), 1U);
+        ASSERT_EQ(sched.cancel(6ULL), WARP_OK);
+        EXPECT_EQ(consumed_waiting, 1);
+        ASSERT_EQ(sched.cancel(5ULL), WARP_OK);
+        EXPECT_EQ(consumed_active, 1);
+        ASSERT_EQ(sched.cancel(4ULL), WARP_OK);
+
+        sched.clear_cache();
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, ChunkedPrefillPreservesMultiImageSpansAcross1024Tokens) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x32U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 48ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 24U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.swa_ring_capacity_tokens = 1600;
+        pc_cfg.enabled = false;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 4096;
+        sc_cfg.max_chunk_tokens = 512;
+        sc_cfg.enable_prefix_cache = false;
+
+        CudaGraphsPoolBudget graphs_budget(4ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        // Multi-image prompt (1024 tokens) with 2 spans: [200, 480) and [490, 770).
+        // Chunk 1: [0, 490)    -> preserves [200, 480), breaks cleanly before [490, 770).
+        // Chunk 2: [490, 1002) -> preserves [490, 770).
+        // Chunk 3: [1002, 1024)-> final tail.
+        GenerationRequest req = make_request(1ULL, 1024, 1, 5000);
+        req.media_spans = {
+            MediaSpanDesc{
+                .kind = WARP_MEDIA_IMAGE_RGB8,
+                .token_offset = 200,
+                .token_count = 280,
+                .content_hash_lo = 0x1111ULL,
+                .content_hash_hi = 0x2222ULL,
+            },
+            MediaSpanDesc{
+                .kind = WARP_MEDIA_IMAGE_RGB8,
+                .token_offset = 490,
+                .token_count = 280,
+                .content_hash_lo = 0x3333ULL,
+                .content_hash_hi = 0x4444ULL,
+            },
+        };
+        const std::vector<MediaSpanDesc> expected_spans = req.media_spans;
+        ASSERT_EQ(sched.submit(req), WARP_OK);
+
+        std::vector<std::pair<int, int>> chunks;
+        StepPlan plan{};
+        while (sched.has_active_or_waiting()) {
+            ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+            ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+            chunks.emplace_back(plan.prefill.q_offset, plan.prefill.kv_len_after);
+            const bool fin = plan.prefill.is_final_prompt_chunk;
+            ASSERT_EQ(sched.complete_prefill_chunk(
+                          plan.prefill, fin ? std::optional<int32_t>(99) : std::nullopt, fin),
+                      WARP_OK);
+        }
+
+        ASSERT_EQ(chunks.size(), 3U);
+        EXPECT_EQ(chunks[0], std::make_pair(0, 490));
+        EXPECT_EQ(chunks[1], std::make_pair(490, 1002));
+        EXPECT_EQ(chunks[2], std::make_pair(1002, 1024));
+
+        // Universal non-bisection invariant: every span is completely inside exactly one chunk.
+        for (const MediaSpanDesc& span : expected_spans) {
+            const int s = span.token_offset;
+            const int e = span.token_offset + span.token_count;
+            int containing_chunks = 0;
+            for (const auto& [c_beg, c_end] : chunks) {
+                const bool disjoint = (e <= c_beg || s >= c_end);
+                const bool contained = (c_beg <= s && e <= c_end);
+                EXPECT_TRUE(disjoint || contained);
+                if (contained) {
+                    ++containing_chunks;
+                }
+            }
+            EXPECT_EQ(containing_chunks, 1);
+        }
+
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, TeardownInvokesOnMediaConsumedForAdmittedAndWaitingRequests) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x33U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 32ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 16U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.swa_ring_capacity_tokens = 1600;
+        pc_cfg.enabled = true;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 4096;
+        sc_cfg.max_chunk_tokens = 512;
+        sc_cfg.enable_prefix_cache = true;
+
+        CudaGraphsPoolBudget graphs_budget(4ULL * kEstimatedBytesPerGraph);
+
+        int consumed_slot0 = 0;
+        int consumed_slot1 = 0;
+        int consumed_wait0 = 0;
+        int consumed_wait1 = 0;
+        {
+            SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+            GenerationRequest r1 = make_request(101ULL, 64, 4, 100);
+            r1.on_media_consumed = [&]() { ++consumed_slot0; };
+            GenerationRequest r2 = make_request(102ULL, 64, 4, 200);
+            r2.on_media_consumed = [&]() { ++consumed_slot1; };
+            GenerationRequest r3 = make_request(103ULL, 64, 4, 300);
+            r3.on_media_consumed = [&]() { ++consumed_wait0; };
+            GenerationRequest r4 = make_request(104ULL, 64, 4, 400);
+            r4.on_media_consumed = [&]() { ++consumed_wait1; };
+
+            ASSERT_EQ(sched.submit(r1), WARP_OK);
+            ASSERT_EQ(sched.submit(r2), WARP_OK);
+            ASSERT_EQ(sched.submit(r3), WARP_OK);
+            ASSERT_EQ(sched.submit(r4), WARP_OK);
+
+            ASSERT_EQ(sched.active_slot_count(), 2U);
+            ASSERT_EQ(sched.waiting_count(), 2U);
+            EXPECT_EQ(consumed_slot0, 0);
+            EXPECT_EQ(consumed_slot1, 0);
+            EXPECT_EQ(consumed_wait0, 0);
+            EXPECT_EQ(consumed_wait1, 0);
+        }
+
+        EXPECT_EQ(consumed_slot0, 1);
+        EXPECT_EQ(consumed_slot1, 1);
+        EXPECT_EQ(consumed_wait0, 1);
+        EXPECT_EQ(consumed_wait1, 1);
         EXPECT_EQ(swa.live_blocks(), 0U);
         EXPECT_EQ(glob.live_blocks(), 0U);
     }

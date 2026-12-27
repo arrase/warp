@@ -1996,6 +1996,66 @@ TEST(BenchCliTest, RejectsInvalidMoeCpuSuiteFlags) {
     }
 }
 
+TEST(BenchCliTest, ParsesL1VisionSuiteFlags) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("vision"), std::string_view::npos);
+
+    const std::vector<std::string_view> default_args{
+        "--level", "l1", "--suite", "vision", "--file", "/tmp/gemma4_26b_vision.warp",
+    };
+    const auto default_res = parse_bench_cli_args(default_args);
+    ASSERT_TRUE(default_res.ok()) << default_res.error;
+    EXPECT_FALSE(default_res.options.show_help);
+    EXPECT_FALSE(default_res.options.self_test);
+    EXPECT_EQ(default_res.options.level, "l1");
+    EXPECT_EQ(default_res.options.suite, "vision");
+    EXPECT_EQ(default_res.options.file_path, "/tmp/gemma4_26b_vision.warp");
+    EXPECT_EQ(default_res.options.device_index, 0);
+    EXPECT_EQ(default_res.options.warmup, 10);
+    EXPECT_EQ(default_res.options.iters, 50);
+
+    const std::vector<std::string_view> full_args{
+        "--level",  "L1",
+        "--suite",  "vision",
+        "--file",   "/tmp/gemma4_26b_vision.warp",
+        "--device", "1",
+        "--output", "/tmp/l1_vision.json",
+        "--warmup", "2",
+        "--iters",  "35",
+    };
+    const auto full_res = parse_bench_cli_args(full_args);
+    ASSERT_TRUE(full_res.ok()) << full_res.error;
+    EXPECT_EQ(full_res.options.level, "l1");
+    EXPECT_EQ(full_res.options.suite, "vision");
+    EXPECT_EQ(full_res.options.file_path, "/tmp/gemma4_26b_vision.warp");
+    EXPECT_EQ(full_res.options.device_index, 1);
+    EXPECT_EQ(full_res.options.output_path, "/tmp/l1_vision.json");
+    EXPECT_EQ(full_res.options.warmup, 2);
+    EXPECT_EQ(full_res.options.iters, 35);
+}
+
+TEST(BenchCliTest, RejectsInvalidVisionSuiteFlags) {
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"--level", "l1", "--suite", "vision"},
+        {"--level", "l1", "--suite", "vision", "--file", ""},
+        {"--level", "l1", "--suite", "vision", "--file", "/tmp/a.warp", "--reference",
+         "/tmp/r.json"},
+        {"--level", "l1", "--suite", "vision", "--file", "/tmp/a.warp", "--io-mib", "64"},
+        {"--level", "l1", "--suite", "vision", "--file", "/tmp/a.warp", "--threads", "2"},
+        {"--level", "l1", "--suite", "vision", "--file", "/tmp/a.warp", "--warmup", "0"},
+        {"--level", "l1", "--suite", "vision", "--file", "/tmp/a.warp", "--iters", "29"},
+        {"--level", "l1", "--suite", "vision", "--file", "/tmp/a.warp", "--device", "-1"},
+        {"--self-test", "--suite", "vision"},
+        {"--self-test", "--level", "l1", "--suite", "vision", "--file", "/tmp/a.warp"},
+    };
+
+    for (const auto& args : invalid_cases) {
+        const auto res = parse_bench_cli_args(args);
+        EXPECT_FALSE(res.ok());
+        EXPECT_FALSE(res.error.empty());
+    }
+}
+
 TEST(BenchCliTest, ParsesByteSizesAndL2PolicyFlags) {
     EXPECT_EQ(parse_bench_byte_size("0"), 0ULL);
     EXPECT_EQ(parse_bench_byte_size("4096"), 4096ULL);

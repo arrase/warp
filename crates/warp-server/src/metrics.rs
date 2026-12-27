@@ -357,6 +357,30 @@ fn append_engine_metrics(out: &mut String, m: &sys::warp_engine_metrics_t) {
         "counter",
         m.moe_cold_experts_total,
     );
+    write_metric_u64(
+        out,
+        "warp_engine_vision_images_total",
+        "counter",
+        m.vision_images_total,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_vision_encode_time_us_total",
+        "counter",
+        m.vision_encode_time_us,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_encoder_borrow_count",
+        "counter",
+        m.encoder_borrow_count,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_encoder_borrow_time_us_total",
+        "counter",
+        m.encoder_borrow_time_us,
+    );
 }
 
 fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
@@ -521,6 +545,46 @@ fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
             out,
             "warp_model_moe_total_experts{{model=\"{label}\"}} {}",
             model.moe_total_experts
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_vision_mode gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_vision_mode{{model=\"{label}\"}} {}",
+            model.vision_mode
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_has_vision gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_has_vision{{model=\"{label}\"}} {}",
+            u8::from(model.has_vision)
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_vram_vision_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_vram_vision_bytes{{model=\"{label}\"}} {}",
+            model.vram_vision_bytes
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_pinned_vision_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_pinned_vision_bytes{{model=\"{label}\"}} {}",
+            model.pinned_vision_bytes
         );
     }
 }

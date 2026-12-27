@@ -9,7 +9,7 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
-use warp_ffi::{WarpEngine, WarpEngineOptions, prober_run, sys};
+use warp_ffi::{VisionMode, WarpEngine, WarpEngineOptions, prober_run, sys};
 use warp_security::{DEFAULT_BIND_IP, DEFAULT_MAX_BODY_BYTES, DEFAULT_PORT, SecurityConfig};
 use warp_server::{
     AppState, DEFAULT_MAX_CONCURRENCY, ModelLoadSpec, ServerRuntimeConfig, WarpRuntime,
@@ -53,6 +53,26 @@ impl SpeculativeCliMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum VisionCliMode {
+    Auto,
+    Vram,
+    #[value(name = "encoder_region", alias = "encoder-region")]
+    EncoderRegion,
+    Disabled,
+}
+
+impl VisionCliMode {
+    const fn to_ffi(self) -> VisionMode {
+        match self {
+            Self::Auto => VisionMode::Auto,
+            Self::Vram => VisionMode::Vram,
+            Self::EncoderRegion => VisionMode::EncoderRegion,
+            Self::Disabled => VisionMode::Disabled,
+        }
+    }
+}
+
 fn parse_byte_size(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -73,6 +93,11 @@ fn parse_byte_size(raw: &str) -> Result<u64, String> {
     })?;
     val.checked_mul(mult)
         .ok_or_else(|| format!("byte size '{raw}' overflows u64"))
+}
+
+fn parse_usize_byte_size(raw: &str) -> Result<usize, String> {
+    let bytes = parse_byte_size(raw)?;
+    usize::try_from(bytes).map_err(|_| format!("byte size '{raw}' overflows usize"))
 }
 
 #[derive(Debug, Args)]
@@ -136,6 +161,14 @@ struct ServeArgs {
     /// Maximum VRAM budget for elastic MoE experts in bytes (0 = auto; accepts KiB/MiB/GiB)
     #[arg(long, default_value = "0", value_parser = parse_byte_size)]
     moe_vram_budget: u64,
+
+    /// Vision encoder placement mode (auto, vram, encoder_region, disabled)
+    #[arg(long, value_enum, default_value_t = VisionCliMode::Auto)]
+    vision_mode: VisionCliMode,
+
+    /// Maximum HTTP request body size in bytes (default: 96MiB; accepts KiB/MiB/GiB)
+    #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES, value_parser = parse_usize_byte_size)]
+    max_body_bytes: usize,
 }
 
 fn main() -> ExitCode {
@@ -165,7 +198,7 @@ fn run_serve(args: ServeArgs) -> Result<(), String> {
             args.bind,
             args.port,
             args.api_key.as_deref(),
-            DEFAULT_MAX_BODY_BYTES,
+            args.max_body_bytes,
         )
         .map_err(|err| err.to_string())?,
     );
@@ -321,6 +354,7 @@ fn build_explicit_model_spec(
         flags,
         speculative: args.speculative.to_ffi(),
         moe_vram_budget_bytes: args.moe_vram_budget,
+        vision_mode: args.vision_mode.to_ffi(),
     })
 }
 
@@ -357,6 +391,7 @@ fn build_preload_model_spec(
         flags,
         speculative: args.speculative.to_ffi(),
         moe_vram_budget_bytes: args.moe_vram_budget,
+        vision_mode: args.vision_mode.to_ffi(),
     })
 }
 
@@ -671,6 +706,7 @@ mod tests {
             );
             assert_eq!(specs[0].speculative, sys::WARP_SPECULATIVE_AUTO);
             assert_eq!(specs[0].moe_vram_budget_bytes, 0);
+            assert_eq!(specs[0].vision_mode, VisionMode::Auto);
         }
     }
 
@@ -722,5 +758,62 @@ mod tests {
                 "expected invalid byte size '{bad}' to fail"
             );
         }
+    }
+
+    #[test]
+    fn serve_args_parses_vision_mode_and_max_body_bytes() {
+        let dir = TempDirGuard::new("vision_cli");
+        let file = dir.0.join("gemma4:26b.warp");
+        fs::write(&file, b"stub").expect("write model");
+        let file_str = file.to_str().expect("utf8");
+
+        let default_args = parse_serve_args(&["--model", file_str]);
+        assert_eq!(default_args.vision_mode, VisionCliMode::Auto);
+        assert_eq!(default_args.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
+
+        for (raw, expected) in [
+            ("auto", VisionMode::Auto),
+            ("vram", VisionMode::Vram),
+            ("encoder_region", VisionMode::EncoderRegion),
+            ("encoder-region", VisionMode::EncoderRegion),
+            ("disabled", VisionMode::Disabled),
+        ] {
+            let args = parse_serve_args(&["--model", file_str, "--vision-mode", raw]);
+            let specs = resolve_model_specs(&args).expect("vision mode resolves");
+            assert_eq!(specs[0].vision_mode, expected);
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "warp",
+                "serve",
+                "--model",
+                file_str,
+                "--vision-mode",
+                "invalid"
+            ])
+            .is_err()
+        );
+
+        for (raw, expected_bytes) in [
+            ("64MiB", 64usize * 1024 * 1024),
+            ("128mib", 128usize * 1024 * 1024),
+            ("1GiB", 1024usize * 1024 * 1024),
+            ("4096", 4096usize),
+        ] {
+            let args = parse_serve_args(&["--model", file_str, "--max-body-bytes", raw]);
+            assert_eq!(args.max_body_bytes, expected_bytes);
+        }
+
+        let zero_body = parse_serve_args(&["--model", file_str, "--max-body-bytes", "0"]);
+        assert!(
+            SecurityConfig::new(
+                zero_body.bind,
+                zero_body.port,
+                zero_body.api_key.as_deref(),
+                zero_body.max_body_bytes,
+            )
+            .is_err()
+        );
     }
 }

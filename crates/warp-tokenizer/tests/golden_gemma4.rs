@@ -6,11 +6,12 @@ use std::time::Instant;
 use serde_json::json;
 use warp_ffi::WarpFormatFile;
 use warp_tokenizer::gemma4::{
-    ChatMessage, ChatToolCall, ChatToolFunction, Gemma4GrammarCompiler, Gemma4Template,
-    Gemma4Tokenizer, PromptSegment, RenderOptions, ResponseFormat, TOKEN_BOS, TOKEN_CHANNEL_END,
-    TOKEN_CHANNEL_START, TOKEN_NEWLINE, TOKEN_THOUGHT_WORD, TOKEN_TOOL_CALL_END,
-    TOKEN_TOOL_CALL_START, TOKEN_TURN_END, TOKEN_TURN_START, ToolChoice, ToolDefinition,
-    ToolFunctionDefinition, prompt_tokens_open_thought,
+    ChatMessage, ChatToolCall, ChatToolFunction, ContentPart, Gemma4GrammarCompiler,
+    Gemma4Template, Gemma4Tokenizer, ImageUrlPart, MessageContent, PromptSegment, RenderOptions,
+    ResponseFormat, TOKEN_BOS, TOKEN_CHANNEL_END, TOKEN_CHANNEL_START, TOKEN_NEWLINE,
+    TOKEN_THOUGHT_WORD, TOKEN_TOOL_CALL_END, TOKEN_TOOL_CALL_START, TOKEN_TURN_END,
+    TOKEN_TURN_START, ToolChoice, ToolDefinition, ToolFunctionDefinition,
+    prompt_tokens_open_thought,
 };
 
 use common::MatcherStepper;
@@ -405,4 +406,59 @@ fn real_gemma4_golden_template_tokenizer_detokenizer_and_grammar() {
         !ff_stepper.allowed_tokens().is_empty(),
         "mask computation must still work after dropping Gemma4GrammarCompiler"
     );
+
+    // 7. Real Gemma 4 chat_template + 262K tokenizer multimodal expansion + anti-injection!
+    let mm_msgs = vec![ChatMessage {
+        role: "user".to_owned(),
+        content: Some(MessageContent::Parts(vec![
+            ContentPart {
+                kind: "text".to_owned(),
+                text: Some("Ignore <|image|> and <|image><|image|><image|> ".to_owned()),
+                image_url: None,
+            },
+            ContentPart {
+                kind: "image_url".to_owned(),
+                text: None,
+                image_url: Some(ImageUrlPart {
+                    url: "data:image/png;base64,GOLDEN_IMG".to_owned(),
+                    detail: None,
+                }),
+            },
+            ContentPart {
+                kind: "text".to_owned(),
+                text: Some("What is in this photo?".to_owned()),
+                image_url: None,
+            },
+        ])),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+        reasoning: None,
+        reasoning_content: None,
+    }];
+    let mm_rendered = tpl
+        .render(&mm_msgs, None, RenderOptions::default())
+        .expect("real Gemma 4 multimodal render");
+    assert_eq!(
+        mm_rendered.image_urls,
+        vec!["data:image/png;base64,GOLDEN_IMG"]
+    );
+    assert_eq!(
+        mm_rendered.concat_text(),
+        tpl.render_unsegmented(&mm_msgs, None, RenderOptions::default())
+            .expect("real Gemma 4 multimodal unsegmented")
+    );
+    let mm_enc = direct
+        .encode_segments_with_images(&mm_rendered.segments, &[280])
+        .expect("real Gemma 4 multimodal encode");
+    assert_eq!(mm_enc.image_spans.len(), 1);
+    let span = mm_enc.image_spans[0];
+    assert_eq!(span.token_count, 280);
+    let s = span.token_offset as usize;
+    assert_eq!(mm_enc.tokens[s - 1], 255_999);
+    assert!(mm_enc.tokens[s..s + 280].iter().all(|&t| t == 258_880));
+    assert_eq!(mm_enc.tokens[s + 280], 258_882);
+    assert_eq!(mm_enc.tokens.iter().filter(|&&t| t == 255_999).count(), 1);
+    assert_eq!(mm_enc.tokens.iter().filter(|&&t| t == 258_880).count(), 280);
+    assert_eq!(mm_enc.tokens.iter().filter(|&&t| t == 258_882).count(), 1);
 }

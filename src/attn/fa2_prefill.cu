@@ -155,12 +155,58 @@ __global__ void __launch_bounds__(Fa2PrefillLayout<kHeadDim>::kThreads, kPrefill
     warp::kernels::pdl_launch_dependents();
 }
 
+__global__ void __launch_bounds__(Fa2PrefillLayout<256>::kThreads, kPrefillMinCtas<256>)
+    fa2_prefill_swa_hybrid_span_hd256_kernel(const __nv_bfloat16* q, __nv_bfloat16* out, int q_len,
+                                             int q_offset, int kv_len, int seq_id, int n_head,
+                                             int group_size, int window_size, float attn_scale,
+                                             KvDeviceView kv, const AttnBidirSpan* d_bidir_spans,
+                                             int num_bidir_spans) {
+    using L = Fa2PrefillLayout<256>;
+
+    warp::kernels::pdl_wait();
+
+    // Reverse q_block so long blocks launch first, reducing wave-tail imbalance.
+    const int q_block = static_cast<int>(gridDim.x) - 1 - static_cast<int>(blockIdx.x);
+    const int q_tile_start = q_block * L::kBr;
+    const int q_head = static_cast<int>(blockIdx.y);
+    const int kv_head = q_head / group_size;
+
+    const int q_tile_rows = ((q_len - q_tile_start) < L::kBr) ? (q_len - q_tile_start) : L::kBr;
+    const int q_min = q_offset + q_tile_start;
+    const int q_max = q_min + q_tile_rows - 1;
+
+    int k_start = 0;
+    int k_end = 0;
+    SwaHybridSpanMask::compute_kv_tile_bounds(q_min, q_max, kv_len, window_size, d_bidir_spans,
+                                              num_bidir_spans, k_start, k_end);
+
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    const size_t row_stride = static_cast<size_t>(n_head) * static_cast<size_t>(256);
+    const PagedKvLoader<256> kv_loader{.kv = kv, .seq_id = seq_id, .kv_head = kv_head};
+    const PlainStoreEpilogue<256> epilogue{.out = out, .out_row_stride = row_stride};
+    const SwaHybridSpanMask mask{.spans = d_bidir_spans, .num_spans = num_bidir_spans};
+
+    fa2_prefill_execute_tile<256, 1, SwaHybridSpanMask>(
+        smem_raw, q, row_stride, q_tile_start, q_len, q_min, q_min, q_max, q_head, window_size,
+        attn_scale, k_start, k_end, 0, 0, kv_loader, epilogue, mask);
+
+    warp::kernels::pdl_launch_dependents();
+}
+
 template <int kHeadDim>
 [[nodiscard]] warp_status_t prepare_fa2_prefill_hd(bool sliding_window) noexcept {
     constexpr size_t kSmem = Fa2PrefillLayout<kHeadDim>::kTotalBytes;
     if (sliding_window) {
-        return warp::kernels::prepare_dynamic_smem(fa2_prefill_kernel<kHeadDim, SlidingWindowMask>,
-                                                   kSmem);
+        if (const warp_status_t st = warp::kernels::prepare_dynamic_smem(
+                fa2_prefill_kernel<kHeadDim, SlidingWindowMask>, kSmem);
+            st != WARP_OK) {
+            return st;
+        }
+        if constexpr (kHeadDim == 256) {
+            return warp::kernels::prepare_dynamic_smem(fa2_prefill_swa_hybrid_span_hd256_kernel,
+                                                       kSmem);
+        }
+        return WARP_OK;
     }
     return warp::kernels::prepare_dynamic_smem(fa2_prefill_kernel<kHeadDim, CausalMask>, kSmem);
 }
@@ -176,6 +222,15 @@ template <int kHeadDim>
     const int group_size = params.cfg.n_head / params.cfg.n_kv;
 
     if (params.cfg.window_size > 0) {
+        if constexpr (kHeadDim == 256) {
+            if (params.num_bidir_spans > 0) {
+                return warp::kernels::launch_pdl(
+                    fa2_prefill_swa_hybrid_span_hd256_kernel, grid, block, L::kTotalBytes, stream,
+                    params.q, params.out, params.q_len, params.q_offset, params.kv_len,
+                    params.seq_id, params.cfg.n_head, group_size, params.cfg.window_size,
+                    params.cfg.attn_scale, kv, params.d_bidir_spans, params.num_bidir_spans);
+            }
+        }
         return warp::kernels::launch_pdl(
             fa2_prefill_kernel<kHeadDim, SlidingWindowMask>, grid, block, L::kTotalBytes, stream,
             params.q, params.out, params.q_len, params.q_offset, params.kv_len, params.seq_id,

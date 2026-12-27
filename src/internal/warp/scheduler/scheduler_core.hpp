@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <span>
 #include <unordered_set>
@@ -111,6 +112,8 @@ struct RequestSlot {
     sampling::SamplingParams sampling{};
     sampling::ReasoningConfig reasoning{};
     GrammarState grammar{};
+    std::vector<MediaSpanDesc> media_spans;
+    std::function<void()> on_media_consumed;
     int prefilled_tokens = 0;
     int generated_tokens = 0;
     int kv_len = 0;
@@ -240,6 +243,7 @@ class SchedulerCore {
 
     [[nodiscard]] bool has_active_or_waiting() const noexcept;
     [[nodiscard]] bool has_pending_prefill() const noexcept;
+    [[nodiscard]] bool has_active_prefill() const noexcept;
     [[nodiscard]] std::vector<size_t> active_decode_slots() const;
     [[nodiscard]] size_t active_slot_count() const noexcept;
     [[nodiscard]] uint32_t available_slots() const noexcept;

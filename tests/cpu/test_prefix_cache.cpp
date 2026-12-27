@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <numeric>
 #include <utility>
@@ -1184,6 +1185,253 @@ TEST(PrefixCacheTest, RedControlSpeculativeSwaRingAntiOverwriteInvariant) {
 
         safe_cache.release_sequence(seq);
         safe_cache.clear();
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(PrefixCacheTest, MultimodalContentHashPreventsCrossImageCollisionAndHitsIdenticalImage) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x1FU)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 48ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa_arena = make_arena_or_fail(*res, quiescer, 24U);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig cfg{};
+        cfg.swa_layers = 1;
+        cfg.global_layers = 1;
+        cfg.swa_window_size = 1024;
+        cfg.swa_block_tokens = 8;
+        cfg.global_block_tokens = 64;
+        cfg.swa_ring_capacity_tokens = 1536;
+        cfg.enabled = true;
+        PrefixCache cache(cfg, swa_arena, global_arena);
+
+        // Bit-identical compatibility: empty media_spans or non-overlapping spans produce the
+        // exact same super-block hash as the legacy 2-argument overload.
+        const std::vector<int32_t> block0 = make_token_seq(64, 500);
+        const PrefixHash seed{.lo = 0x243F6A8885A308D3ULL, .hi = 0x13198A2E03707344ULL};
+        const PrefixHash legacy_h = hash_prefix_super_block(seed, block0);
+        EXPECT_EQ(hash_prefix_super_block(seed, block0, 0, {}), legacy_h);
+        const std::array<MediaSpanDesc, 1U> later_span = {MediaSpanDesc{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 128,
+            .token_count = 280,
+            .content_hash_lo = 0xAAAABBBBCCCCDDDDULL,
+            .content_hash_hi = 0x1111222233334444ULL,
+        }};
+        EXPECT_EQ(hash_prefix_super_block(seed, block0, 0, later_span), legacy_h);
+
+        // Case 1: Identical token sequence [255999, 258880 * 280, 258882, ...] starting at pos 0
+        // (span [1, 281) overlaps super-block 0 [0, 64)).
+        std::vector<int32_t> img_prompt(384, 777);
+        img_prompt[0] = 255999;
+        for (size_t i = 1U; i <= 280U; ++i) {
+            img_prompt[i] = 258880;
+        }
+        img_prompt[281] = 258882;
+
+        const std::array<MediaSpanDesc, 1U> image_a = {MediaSpanDesc{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 1,
+            .token_count = 280,
+            .content_hash_lo = 0x1122334455667788ULL,
+            .content_hash_hi = 0x99AABBCCDDEEFF00ULL,
+        }};
+        std::array<MediaSpanDesc, 1U> image_b = image_a;
+        image_b[0].content_hash_lo ^= 1ULL;
+        std::array<MediaSpanDesc, 1U> image_c = image_a;
+        image_c[0].content_hash_hi ^= 1ULL;
+
+        SequenceKvState seq_a{};
+        ASSERT_EQ(cache.lookup_and_pin(img_prompt, seq_a, image_a), 0);
+        ASSERT_EQ(cache.allocate_blocks_for_range(seq_a, 0, 384), WARP_OK);
+        ASSERT_EQ(cache.publish_prefix_blocks(seq_a, img_prompt, 384, image_a), WARP_OK);
+        const std::vector<uint32_t> expected_global(seq_a.global_block_tables[0].begin(),
+                                                    seq_a.global_block_tables[0].begin() + 5);
+        cache.release_sequence(seq_a);
+
+        // Negative collision red control: distinct image hashes with IDENTICAL tokens MUST miss!
+        SequenceKvState seq_b{};
+        EXPECT_EQ(cache.lookup_and_pin(img_prompt, seq_b, image_b), 0);
+        cache.release_sequence(seq_b);
+
+        SequenceKvState seq_c{};
+        EXPECT_EQ(cache.lookup_and_pin(img_prompt, seq_c, image_c), 0);
+        cache.release_sequence(seq_c);
+
+        // Negative domain-separation check: text-only prompt with literal placeholder tokens MUST
+        // miss cached image blocks!
+        SequenceKvState seq_text{};
+        EXPECT_EQ(cache.lookup_and_pin(img_prompt, seq_text), 0);
+        cache.release_sequence(seq_text);
+
+        // Positive hit: identical image hash + identical tokens hits 320 (aligned <= 383, >= 281).
+        SequenceKvState seq_hit{};
+        EXPECT_EQ(cache.lookup_and_pin(img_prompt, seq_hit, image_a), 320);
+        EXPECT_EQ(seq_hit.global_block_tables[0], expected_global);
+        for (uint32_t id : seq_hit.global_block_tables[0]) {
+            EXPECT_EQ(global_arena.ref_count(id), 2U);
+        }
+        cache.release_sequence(seq_hit);
+
+        // Case 2: Shared text prefix [0..100) before image [101..381) (total 512 tokens).
+        // Distinct image MUST hit ONLY text-only super-block [0..64) and miss [64..128)+!
+        cache.clear();
+        std::vector<int32_t> prefixed = make_token_seq(512, 1000);
+        prefixed[100] = 255999;
+        for (size_t i = 101U; i < 381U; ++i) {
+            prefixed[i] = 258880;
+        }
+        prefixed[381] = 258882;
+        const std::array<MediaSpanDesc, 1U> pref_img_a = {MediaSpanDesc{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 101,
+            .token_count = 280,
+            .content_hash_lo = 0xDEADBEEFCAFEBABEULL,
+            .content_hash_hi = 0x0123456789ABCDEFULL,
+        }};
+        std::array<MediaSpanDesc, 1U> pref_img_b = pref_img_a;
+        pref_img_b[0].content_hash_lo ^= 0x80ULL;
+
+        SequenceKvState p_a{};
+        ASSERT_EQ(cache.allocate_blocks_for_range(p_a, 0, 512), WARP_OK);
+        ASSERT_EQ(cache.publish_prefix_blocks(p_a, prefixed, 512, pref_img_a), WARP_OK);
+        cache.release_sequence(p_a);
+
+        SequenceKvState p_b{};
+        EXPECT_EQ(cache.lookup_and_pin(prefixed, p_b, pref_img_b), 64);
+        cache.release_sequence(p_b);
+
+        SequenceKvState p_same{};
+        EXPECT_EQ(cache.lookup_and_pin(prefixed, p_same, pref_img_a), 448);
+        cache.release_sequence(p_same);
+
+        cache.clear();
+        EXPECT_EQ(swa_arena.live_blocks(), 0U);
+        EXPECT_EQ(global_arena.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(PrefixCacheTest, MultimodalPartialHitClampsCleanlyToSpanStartAligned64) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x1EU)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 64ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa_arena = make_arena_or_fail(*res, quiescer, 24U);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig cfg{};
+        cfg.swa_layers = 1;
+        cfg.global_layers = 1;
+        cfg.swa_window_size = 1024;
+        cfg.swa_block_tokens = 8;
+        cfg.global_block_tokens = 64;
+        cfg.swa_ring_capacity_tokens = 1536;
+        cfg.enabled = true;
+        PrefixCache cache(cfg, swa_arena, global_arena);
+
+        // Case 1: Span [100, 380) published inside a 512-token prompt. A 381-token query has
+        // raw max_super = (381 - 1) / 64 = 5 (320 tokens), which lands strictly inside [100, 380)
+        // and MUST clamp down to floor(100 / 64) * 64 == 64.
+        const std::vector<int32_t> prompt_512 = make_token_seq(512, 2000);
+        const std::array<MediaSpanDesc, 1U> span_100 = {MediaSpanDesc{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 100,
+            .token_count = 280,
+            .content_hash_lo = 0xAA01ULL,
+            .content_hash_hi = 0xBB02ULL,
+        }};
+        SequenceKvState seq_a{};
+        ASSERT_EQ(cache.allocate_blocks_for_range(seq_a, 0, 512), WARP_OK);
+        // Mid-span publish_upto=256 also clamps to 64 (never publishes incomplete span).
+        ASSERT_EQ(cache.publish_prefix_blocks(seq_a, prompt_512, 256, span_100), WARP_OK);
+        EXPECT_EQ(cache.stats().global_cached_groups, 1U);
+        // Full publish at 512 (>= 380) publishes all 8 super-blocks.
+        ASSERT_EQ(cache.publish_prefix_blocks(seq_a, prompt_512, 512, span_100), WARP_OK);
+        EXPECT_EQ(cache.stats().global_cached_groups, 8U);
+        cache.release_sequence(seq_a);
+
+        const std::vector<int32_t> query_381(prompt_512.begin(), prompt_512.begin() + 381);
+        SequenceKvState seq_b{};
+        EXPECT_EQ(cache.lookup_and_pin(query_381, seq_b, span_100), 64);
+        ASSERT_EQ(seq_b.global_block_tables[0].size(), 1U);
+        cache.release_sequence(seq_b);
+
+        // Case 2: Span [10, 290) starting inside super-block 0 clamps mid-span hit down to 0.
+        cache.clear();
+        const std::vector<int32_t> prompt_384 = make_token_seq(384, 3000);
+        const std::array<MediaSpanDesc, 1U> span_10 = {MediaSpanDesc{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 10,
+            .token_count = 280,
+            .content_hash_lo = 0xCC03ULL,
+            .content_hash_hi = 0xDD04ULL,
+        }};
+        SequenceKvState seq_c{};
+        ASSERT_EQ(cache.allocate_blocks_for_range(seq_c, 0, 384), WARP_OK);
+        ASSERT_EQ(cache.publish_prefix_blocks(seq_c, prompt_384, 384, span_10), WARP_OK);
+        cache.release_sequence(seq_c);
+
+        const std::vector<int32_t> query_291(prompt_384.begin(), prompt_384.begin() + 291);
+        SequenceKvState seq_d{};
+        EXPECT_EQ(cache.lookup_and_pin(query_291, seq_d, span_10), 0);
+        cache.release_sequence(seq_d);
+
+        // Case 3: Span [128, 408) aligned on 64-token boundary clamps 384 cleanly to 128.
+        cache.clear();
+        const std::vector<int32_t> prompt_aligned = make_token_seq(512, 4000);
+        const std::array<MediaSpanDesc, 1U> span_128 = {MediaSpanDesc{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 128,
+            .token_count = 280,
+            .content_hash_lo = 0xEE05ULL,
+            .content_hash_hi = 0xFF06ULL,
+        }};
+        SequenceKvState seq_e{};
+        ASSERT_EQ(cache.allocate_blocks_for_range(seq_e, 0, 512), WARP_OK);
+        ASSERT_EQ(cache.publish_prefix_blocks(seq_e, prompt_aligned, 512, span_128), WARP_OK);
+        cache.release_sequence(seq_e);
+
+        const std::vector<int32_t> query_409(prompt_aligned.begin(), prompt_aligned.begin() + 409);
+        SequenceKvState seq_f{};
+        EXPECT_EQ(cache.lookup_and_pin(query_409, seq_f, span_128), 128);
+        cache.release_sequence(seq_f);
+
+        // Case 4: Span clamping interacts safely with SWA live-window eviction (never pins a
+        // clamped boundary whose trailing SWA window was evicted).
+        cache.clear();
+        const std::vector<int32_t> prompt_2048 = make_token_seq(2048, 8000);
+        const std::array<MediaSpanDesc, 1U> span_1200 = {MediaSpanDesc{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 1200,
+            .token_count = 280,
+            .content_hash_lo = 0x1234ULL,
+            .content_hash_hi = 0x5678ULL,
+        }};
+        SequenceKvState seq_long{};
+        for (int pos = 0; pos < 2048; pos += 512) {
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq_long, pos, 512), WARP_OK);
+        }
+        // Only trailing SWA window [1024..2048) is resident in SWA cache.
+        ASSERT_EQ(cache.publish_prefix_blocks(seq_long, prompt_2048, 2048, span_1200), WARP_OK);
+        cache.release_sequence(seq_long);
+
+        // Query 1481 tokens: raw match 1472 falls inside [1200, 1480) -> clamps to 1152, whose
+        // SWA window needs [129..1152) (not resident) -> MUST back off safely to 0!
+        const std::vector<int32_t> query_1481(prompt_2048.begin(), prompt_2048.begin() + 1481);
+        SequenceKvState seq_clamped_swa{};
+        EXPECT_EQ(cache.lookup_and_pin(query_1481, seq_clamped_swa, span_1200), 0);
+        cache.release_sequence(seq_clamped_swa);
+
+        cache.clear();
+        EXPECT_EQ(swa_arena.live_blocks(), 0U);
+        EXPECT_EQ(global_arena.live_blocks(), 0U);
     }
     driver.expect_zero_leaks();
 }

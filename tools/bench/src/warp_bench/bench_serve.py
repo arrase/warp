@@ -5,16 +5,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import json
 import math
 import os
 import re
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -77,7 +80,12 @@ L3_GEMMA4_26B_SPEC_CASES = (
     "tg128_b1_llg_json_mtp",
     "tg128_b1_llg_tools_mtp",
 )
-L3_GEMMA4_26B_VALID_CASES = (*L3_GEMMA4_26B_NON_MTP_CASES, *L3_GEMMA4_26B_SPEC_CASES)
+L3_GEMMA4_26B_VISION_CASES = (
+    "vision_single_img",
+    "vision_multi_img",
+)
+L3_GEMMA4_26B_TEXT_CASES = (*L3_GEMMA4_26B_NON_MTP_CASES, *L3_GEMMA4_26B_SPEC_CASES)
+L3_GEMMA4_26B_VALID_CASES = (*L3_GEMMA4_26B_TEXT_CASES, *L3_GEMMA4_26B_VISION_CASES)
 L3_GEMMA4_26B_ALL_CASES = (
     *L3_GEMMA4_26B_VALID_CASES,
     "tg256_b2_prose_mtp",
@@ -117,6 +125,14 @@ _HTTP_OK = 200
 _MIN_DECODE_TOKENS = 2
 _DEFAULT_GEN_TOKENS = 128
 _SPEC_GEN_TOKENS = 256
+_VISION_GEN_TOKENS = 32
+_VISION_IMAGE_SIZE = 768
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_BIT_DEPTH = 8
+_PNG_COLOR_RGB = 2
+_PNG_RGB_CHANNELS = 3
+_PNG_BAND_COUNT = 16
+_PNG_BAND_HEIGHT = 48
 _COLD_PROMPT_OVERHEAD_RESERVE = 34
 _STDERR_TAIL_BYTES = 2048
 _BYTE_SIZE_RE = re.compile(r"^\d+(?:[kmg]ib)?$", re.IGNORECASE)
@@ -505,6 +521,7 @@ class ServeBenchConfig:
     startup_timeout_s: float = 180.0
     model_id: str | None = None
     cases: tuple[str, ...] | None = None
+    include_vision: bool | None = None
     warmup: int = 1
     passes: int = 5
     max_tokens: int = 128
@@ -577,12 +594,14 @@ def default_l3_cases(
     *,
     has_extra_models: bool = False,
     speculative: str | None = None,
+    include_vision: bool = True,
 ) -> tuple[str, ...]:
     """Return the default L3 case list for a target model."""
     if model_id == PPLX_DECIDER_MODEL_ID:
         return L3_PPLX_ALL_CASES if has_extra_models else L3_PPLX_VALID_CASES
     if model_id == GEMMA4_26B_MODEL_ID:
-        return L3_GEMMA4_26B_NON_MTP_CASES if speculative == "disabled" else L3_GEMMA4_26B_VALID_CASES
+        text_cases = L3_GEMMA4_26B_NON_MTP_CASES if speculative == "disabled" else L3_GEMMA4_26B_TEXT_CASES
+        return (*text_cases, *L3_GEMMA4_26B_VISION_CASES) if include_vision else text_cases
     if speculative in ("enabled", "suffix_only"):
         return L3_GEMMA4_12B_ALL_CASES
     return L3_VALID_CASES
@@ -609,11 +628,17 @@ def parse_l3_case_filter(
     model_id: str | None = None,
     has_extra_models: bool = False,
     speculative: str | None = None,
+    include_vision: bool = True,
 ) -> tuple[str, ...]:
     """Validate and normalize a comma-separated L3 case filter."""
     valid_cases = _valid_cases_for_model(model_id)
     if not csv:
-        return default_l3_cases(model_id, has_extra_models=has_extra_models, speculative=speculative)
+        return default_l3_cases(
+            model_id,
+            has_extra_models=has_extra_models,
+            speculative=speculative,
+            include_vision=include_vision,
+        )
     seen: set[str] = set()
     for token in _split_raw_cases(csv):
         if token not in valid_cases:
@@ -732,6 +757,46 @@ def make_code_corpus_prompt(*, nonce: int, slot: int) -> str:
     """Return a deterministic realistic Python/C++ code prompt for speculative decode benchmarking."""
     body = _CODE_CORPUS_PROMPTS[(nonce + slot) % len(_CODE_CORPUS_PROMPTS)]
     return f"Engineering task #{nonce:06d} (stream {slot}). {body}"
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _build_png_band_row(width: int, band: int, seed: int) -> bytes:
+    row = bytearray(1 + width * _PNG_RGB_CHANNELS)
+    r_base = (band * 17 + seed * 31) & 0xFF
+    g_base = (band * 29 + seed * 13) & 0xFF
+    b_base = (band * 43 + seed * 7) & 0xFF
+    for x in range(width):
+        pos = 1 + x * _PNG_RGB_CHANNELS
+        block = (x // _PNG_BAND_HEIGHT) & 1
+        row[pos] = (r_base + (x * 255) // width) & 0xFF
+        row[pos + 1] = (g_base ^ (0x55 if block else 0xAA)) & 0xFF
+        row[pos + 2] = (b_base + ((x * 3) & 0xFF)) & 0xFF
+    return bytes(row)
+
+
+def make_deterministic_png_bytes(width: int, height: int, *, seed: int = 0) -> bytes:
+    """Generate a deterministic 8-bit RGB PNG in memory using only Python stdlib (zlib + struct)."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f"PNG dimensions must be positive, got {width}x{height}")
+    ihdr = struct.pack(">IIBBBBB", width, height, _PNG_BIT_DEPTH, _PNG_COLOR_RGB, 0, 0, 0)
+    bands = [_build_png_band_row(width, band, seed) for band in range(_PNG_BAND_COUNT)]
+    first_row = bytearray(bands[0])
+    seed_bytes = struct.pack(">I", seed & 0xFFFFFFFF)
+    for idx in range(min(len(seed_bytes), width * _PNG_RGB_CHANNELS)):
+        first_row[1 + idx] ^= seed_bytes[idx]
+    rows = [bytes(first_row), *(bands[(y // _PNG_BAND_HEIGHT) % _PNG_BAND_COUNT] for y in range(1, height))]
+    idat = zlib.compress(b"".join(rows), level=1)
+    return _PNG_SIGNATURE + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+
+
+def make_deterministic_png_data_uri(width: int, height: int, *, seed: int = 0) -> str:
+    """Return a deterministic inline data:image/png;base64,... URI."""
+    encoded = base64.b64encode(make_deterministic_png_bytes(width, height, seed=seed)).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
 
 
 def _count_post_start_decode_tokens(item: StreamMetrics, t_dec_start: int) -> float:
@@ -1572,6 +1637,32 @@ _CHAT_LLG_CASES = frozenset(
 )
 
 
+@dataclass(frozen=True)
+class _VisionCaseSpec:
+    key: str
+    case_id: str
+    image_count: int
+    prompt: str
+    image_size: int = _VISION_IMAGE_SIZE
+    default_gen_tokens: int = _VISION_GEN_TOKENS
+
+
+_CHAT_VISION_CASES: dict[str, _VisionCaseSpec] = {
+    "vision_single_img": _VisionCaseSpec(
+        key="vision_single_img",
+        case_id="l3_vision_single_img_ttft",
+        image_count=1,
+        prompt="Describe the main colors and geometric pattern visible in this image in one concise sentence.",
+    ),
+    "vision_multi_img": _VisionCaseSpec(
+        key="vision_multi_img",
+        case_id="l3_vision_multi_img_ttft",
+        image_count=2,
+        prompt="Compare the colors and geometric patterns between the first and second images in one concise sentence.",
+    ),
+}
+
+
 _KNOWN_ACTIVE_WEIGHT_BYTES: dict[str, int] = {
     GEMMA4_26B_MODEL_ID: GEMMA4_26B_ACTIVE_WEIGHT_BYTES,
     DEFAULT_L2_MODEL_ID: GEMMA4_12B_ACTIVE_WEIGHT_BYTES,
@@ -2003,6 +2094,133 @@ async def _run_llg_case(ctx: _RunContext, case_key: str) -> list[dict[str, Any]]
             rss_peak_mib=ram_poll.rss_peak_mib,
             extras=extras,
         ),
+    ]
+
+
+def _build_vision_payload(ctx: _RunContext, spec: _VisionCaseSpec, nonce: int, gen_tokens: int) -> dict[str, Any]:
+    content: list[dict[str, Any]] = [
+        {
+            "type": "image_url",
+            "image_url": {
+                "url": make_deterministic_png_data_uri(
+                    spec.image_size,
+                    spec.image_size,
+                    seed=nonce * 16 + idx,
+                )
+            },
+        }
+        for idx in range(spec.image_count)
+    ]
+    content.append({"type": "text", "text": f"Visual query #{nonce:06d}. {spec.prompt}"})
+    return _base_chat_payload(
+        ctx,
+        [{"role": "user", "content": content}],
+        max_tokens=gen_tokens,
+    )
+
+
+def _merge_vision_telemetry_extras(
+    extras: dict[str, int | float] | None,
+    prom_before_text: str,
+    prom_after_text: str,
+    *,
+    model_id: str,
+    passes: int,
+) -> dict[str, int | float] | None:
+    if not prom_after_text:
+        return extras
+    before = parse_prometheus_metrics(prom_before_text) if prom_before_text else {}
+    after = parse_prometheus_metrics(prom_after_text)
+    merged: dict[str, int | float] = dict(extras) if extras is not None else {}
+
+    encode_us_d = max(
+        0.0,
+        after.get("warp_engine_vision_encode_time_us_total", 0.0)
+        - before.get("warp_engine_vision_encode_time_us_total", 0.0),
+    )
+    if encode_us_d > 0.0:
+        merged["vision_encode_ms_per_req"] = (encode_us_d / 1000.0) / float(passes)
+
+    borrow_count_d = max(
+        0,
+        round(after.get("warp_engine_encoder_borrow_count", 0.0) - before.get("warp_engine_encoder_borrow_count", 0.0)),
+    )
+    if borrow_count_d > 0:
+        merged["encoder_borrow_count"] = borrow_count_d
+
+    borrow_us_d = max(
+        0.0,
+        after.get("warp_engine_encoder_borrow_time_us_total", 0.0)
+        - before.get("warp_engine_encoder_borrow_time_us_total", 0.0),
+    )
+    if borrow_us_d > 0.0:
+        merged["encoder_borrow_ms"] = borrow_us_d / 1000.0
+
+    vram_vis = parse_prometheus_model_metric(prom_after_text, "warp_model_vram_vision_bytes", model_id)
+    if vram_vis is not None and vram_vis > 0.0:
+        merged["vram_vision_mib"] = vram_vis / _BYTES_PER_MIB
+
+    pinned_vis = parse_prometheus_model_metric(prom_after_text, "warp_model_pinned_vision_bytes", model_id)
+    if pinned_vis is not None and pinned_vis > 0.0:
+        merged["pinned_vision_mib"] = pinned_vis / _BYTES_PER_MIB
+
+    return merged or None
+
+
+async def _run_vision_case(ctx: _RunContext, spec: _VisionCaseSpec) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(1)
+    gen_tokens = spec.default_gen_tokens if ctx.max_tokens == _DEFAULT_GEN_TOKENS else ctx.max_tokens
+
+    for _ in range(ctx.warmup):
+        await ctx.client.stream_chat_completion(_build_vision_payload(ctx, spec, ctx.next_nonce(), gen_tokens))
+
+    # Pre-encode PNG payloads before polling so client PNG generation never perturbs TTFT or RSS/VRAM sampling.
+    pass_payloads = [_build_vision_payload(ctx, spec, ctx.next_nonce(), gen_tokens) for _ in range(ctx.passes)]
+    prom_before_text = await scrape_prometheus_text(ctx.client)
+    p16_before = parse_phase16_metrics(prom_before_text, model_id=ctx.model_id)
+
+    ttft_samples: list[float] = []
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
+        for payload in pass_payloads:
+            metrics = await ctx.client.stream_chat_completion(payload)
+            ttft_samples.append(metrics.ttft_ms)
+        poll = poller.stop()
+        ram_poll = ram_poller.stop()
+
+    prom_after_text = await scrape_prometheus_text(ctx.client)
+    p16_after = parse_phase16_metrics(prom_after_text, model_id=ctx.model_id)
+    delta = compute_phase16_metrics_delta(p16_before, p16_after)
+    pinned_mib = p16_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
+    extras = build_phase16_case_extras(
+        delta,
+        vram_peak_mib=poll.vram_peak_mib,
+        rss_peak_mib=ram_poll.rss_peak_mib,
+        vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
+        force_include=True,
+    )
+    extras = _merge_vision_telemetry_extras(
+        extras,
+        prom_before_text,
+        prom_after_text,
+        model_id=ctx.model_id,
+        passes=ctx.passes,
+    )
+    return [
+        _make_l3_case(
+            case_id=spec.case_id,
+            metric="vision_ttft",
+            unit="ms",
+            direction="lower_is_better",
+            stats=compute_stats(ttft_samples),
+            poll=poll,
+            nvml_available=ctx.monitor.available,
+            pinned_ram_peak_mib=pinned_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            extras=extras,
+        )
     ]
 
 
@@ -2572,7 +2790,23 @@ async def _execute_l3_cases(ctx: _RunContext, case_keys: tuple[str, ...]) -> lis
             cases_out.extend(await _run_decode_case(ctx, _CHAT_DECODE_CASES[case_key]))
         elif case_key in _CHAT_LLG_CASES:
             cases_out.extend(await _run_llg_case(ctx, case_key))
+        elif case_key in _CHAT_VISION_CASES:
+            cases_out.extend(await _run_vision_case(ctx, _CHAT_VISION_CASES[case_key]))
     return cases_out
+
+
+_WARP_VISION_MODE_DISABLED = 3
+
+
+async def _server_supports_vision(client: KeepAliveHttpClient, model_id: str) -> bool:
+    prom_text = await scrape_prometheus_text(client)
+    if not prom_text:
+        return True
+    has_vision = parse_prometheus_model_metric(prom_text, "warp_model_has_vision", model_id)
+    if has_vision is not None and has_vision <= 0.0:
+        return False
+    vis_mode = parse_prometheus_model_metric(prom_text, "warp_model_vision_mode", model_id)
+    return vis_mode is None or round(vis_mode) != _WARP_VISION_MODE_DISABLED
 
 
 def _assemble_l3_document(meta: dict[str, Any], cases_out: list[dict[str, Any]]) -> dict[str, Any]:
@@ -2659,20 +2893,29 @@ async def run_l3_bench_async(
             async with KeepAliveHttpClient(base_url, api_key=config.api_key, timeout_s=config.timeout_s) as client:
                 resolved_model = meta["model_id"] or await _detect_model_id_from_server(client) or DEFAULT_L2_MODEL_ID
                 meta["model_id"] = resolved_model
-                effective_cases = (
-                    parse_l3_case_filter(
+                if config.cases is not None:
+                    effective_cases = parse_l3_case_filter(
                         ",".join(config.cases),
                         model_id=resolved_model,
                         has_extra_models=bool(config.extra_model_paths),
                         speculative=config.speculative,
                     )
-                    if config.cases is not None
-                    else default_l3_cases(
+                else:
+                    include_vision = (
+                        config.include_vision
+                        if config.include_vision is not None
+                        else (
+                            await _server_supports_vision(client, resolved_model)
+                            if resolved_model == GEMMA4_26B_MODEL_ID
+                            else False
+                        )
+                    )
+                    effective_cases = default_l3_cases(
                         resolved_model,
                         has_extra_models=bool(config.extra_model_paths),
                         speculative=config.speculative,
+                        include_vision=include_vision,
                     )
-                )
                 coexist_chat_model = DEFAULT_L2_MODEL_ID
                 if L3_PPLX_COEXIST_CASE in effective_cases:
                     coexist_chat_model = await _resolve_coexist_chat_model_id(
@@ -2753,6 +2996,12 @@ def build_parser() -> argparse.ArgumentParser:
             f"pplx-decider:4b: {', '.join(L3_PPLX_ALL_CASES)})."
         ),
     )
+    parser.add_argument(
+        "--include-vision",
+        action="store_true",
+        default=None,
+        help="Explicitly include multimodal vision cases (enabled automatically on multimodal gemma4:26b-a4b-it-qat).",
+    )
     parser.add_argument("--warmup", type=int, default=1, help="Warmup passes per case (default: 1).")
     parser.add_argument("--passes", type=int, default=5, help="Measured passes per case (default: 5).")
     parser.add_argument("--max-tokens", type=int, default=128, help="Decode max_tokens override (default: 128).")
@@ -2803,6 +3052,7 @@ def main(argv: list[str] | None = None) -> int:
             startup_timeout_s=args.startup_timeout,
             model_id=args.model,
             cases=selected_cases,
+            include_vision=args.include_vision,
             warmup=args.warmup,
             passes=args.passes,
             max_tokens=args.max_tokens,

@@ -49,6 +49,14 @@ from warp_golden.quant_oracle import (
     DEFAULT_QUANT_SEED,
     generate_quant_ref_package,
 )
+from warp_golden.vision_oracle import (
+    DEFAULT_VISION_DSP_REPO_ID,
+    DEFAULT_VISION_DSP_REVISION,
+    DEFAULT_VISION_SEED,
+    DEFAULT_VISION_VIT_REPO_ID,
+    capture_vision_vit_package,
+    generate_vision_dsp_package,
+)
 
 _HELP_INPUT_DIR = "Local Hugging Face safetensors checkpoint directory."
 _HELP_OUTPUT_DIR = "Output package directory (falls back to WARP_GOLDEN_DIR)."
@@ -184,6 +192,70 @@ def _add_capture_mtp_trace_parser(
         choices=("cpu", "cuda"),
         default="cpu",
         help="Execution device ('cpu' pure-NumPy or 'cuda' layer-streamed PyTorch).",
+    )
+
+
+def _add_vision_parsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    gen_vdsp = subparsers.add_parser(
+        "generate-vision-dsp",
+        help="Generate deterministic Vision DSP fixtures with Pillow 12.3 and torchvision references.",
+    )
+    gen_vdsp.add_argument(
+        "--output",
+        default="",
+        help=_HELP_OUTPUT_DIR,
+    )
+    gen_vdsp.add_argument("--seed", type=int, default=DEFAULT_VISION_SEED, help=_HELP_RNG_SEED)
+    gen_vdsp.add_argument(
+        "--repo-id",
+        default=DEFAULT_VISION_DSP_REPO_ID,
+        help=_HELP_REPO_ID,
+    )
+    gen_vdsp.add_argument(
+        "--revision",
+        default=DEFAULT_VISION_DSP_REVISION,
+        help=_HELP_REVISION_MANIFEST,
+    )
+
+    cap_vit = subparsers.add_parser(
+        "capture-vision-vit",
+        help="Capture bisectable HF Gemma4ViT + embed_vision + multimodal prompt logits.",
+    )
+    cap_vit.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        help="Optional local HF checkpoint directory (defaults to cached Gemma 4 26B QAT snapshot).",
+    )
+    cap_vit.add_argument(
+        "--output",
+        default="",
+        help=_HELP_OUTPUT_DIR,
+    )
+    cap_vit.add_argument(
+        "--repo-id",
+        default=DEFAULT_VISION_VIT_REPO_ID,
+        help=_HELP_REPO_ID,
+    )
+    cap_vit.add_argument(
+        "--revision",
+        default="",
+        help=_HELP_REVISION_LOCAL,
+    )
+    cap_vit.add_argument("--seed", type=int, default=DEFAULT_VISION_SEED, help=_HELP_RNG_SEED)
+    cap_vit.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help="Execution device ('auto', 'cpu', or 'cuda').",
+    )
+    cap_vit.add_argument(
+        "--max-logit-rows",
+        type=int,
+        default=DEFAULT_MAX_LOGIT_ROWS,
+        help="Number of trailing rows saved in e2e.lm_head_logits.",
     )
 
 
@@ -390,6 +462,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help=_HELP_REVISION_MANIFEST,
     )
 
+    _add_vision_parsers(subparsers)
+
     ver = subparsers.add_parser("verify", help="Verify an existing golden package.")
     ver.add_argument("package_dir", type=Path, help="Path to the golden package directory.")
 
@@ -573,6 +647,31 @@ def _run_generate_moe_ref(args: argparse.Namespace) -> None:
     print(f"generated MoE reference golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
 
 
+def _run_generate_vision_dsp(args: argparse.Namespace) -> None:
+    output_dir = _resolve_output_dir(args.output)
+    manifest = generate_vision_dsp_package(
+        output_dir=output_dir,
+        seed=args.seed,
+        repo_id=args.repo_id,
+        revision=args.revision,
+    )
+    print(f"generated Vision DSP golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
+def _run_capture_vision_vit(args: argparse.Namespace) -> None:
+    output_dir = _resolve_output_dir(args.output)
+    manifest = capture_vision_vit_package(
+        output_dir=output_dir,
+        input_dir=args.input,
+        repo_id=args.repo_id,
+        revision=args.revision,
+        seed=args.seed,
+        device=args.device,
+        max_logit_rows=args.max_logit_rows,
+    )
+    print(f"captured Gemma4ViT golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
 def _run_verify(args: argparse.Namespace) -> None:
     manifest = verify_package(args.package_dir)
     print(f"verified golden package at {args.package_dir} ({len(manifest['tensors'])} tensors)")
@@ -587,6 +686,8 @@ def run_cli(argv: list[str]) -> int:
         "generate-quant-ref": _run_generate_quant_ref,
         "generate-gdn-ref": _run_generate_gdn_ref,
         "generate-moe-ref": _run_generate_moe_ref,
+        "generate-vision-dsp": _run_generate_vision_dsp,
+        "capture-vision-vit": _run_capture_vision_vit,
         "extract-qat": _run_extract_qat,
         "capture-activations": _run_capture_activations,
         "capture-runner-eval": _run_capture_runner_eval,

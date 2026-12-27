@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <utility>
@@ -23,6 +25,40 @@ struct VirtualArenaConfig {
 };
 
 namespace detail {
+
+// Non-copyable, movable std::atomic<T> value wrapper so enclosing state structs remain
+// Rule-of-Zero while exposing lock-free acquire/release reads across concurrent pipelines.
+template <typename T> class MovableAtomic {
+  public:
+    constexpr MovableAtomic() noexcept = default;
+    constexpr explicit MovableAtomic(T initial) noexcept : value_(initial) {}
+    ~MovableAtomic() noexcept = default;
+
+    MovableAtomic(const MovableAtomic&) = delete;
+    MovableAtomic& operator=(const MovableAtomic&) = delete;
+
+    MovableAtomic(MovableAtomic&& other) noexcept
+        : value_(other.value_.exchange(T{}, std::memory_order_acq_rel)) {}
+
+    MovableAtomic& operator=(MovableAtomic&& other) noexcept {
+        if (this != &other) {
+            value_.store(other.value_.exchange(T{}, std::memory_order_acq_rel),
+                         std::memory_order_release);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] T load(std::memory_order order = std::memory_order_acquire) const noexcept {
+        return value_.load(order);
+    }
+
+    void store(T v, std::memory_order order = std::memory_order_release) noexcept {
+        value_.store(v, order);
+    }
+
+  private:
+    std::atomic<T> value_{};
+};
 
 struct VmmPageSet {
     std::span<const size_t> indices;
@@ -56,8 +92,12 @@ class VmmSlotTable {
     [[nodiscard]] size_t total_pages() const noexcept { return slots_.size(); }
     [[nodiscard]] size_t usable_pages() const noexcept { return usable_pages_; }
     [[nodiscard]] size_t mapped_pages() const noexcept { return mapped_pages_; }
-    [[nodiscard]] bool is_poisoned() const noexcept { return poisoned_; }
-    [[nodiscard]] warp_status_t poison_status() const noexcept { return poison_status_; }
+    [[nodiscard]] bool is_poisoned() const noexcept {
+        return poisoned_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] warp_status_t poison_status() const noexcept {
+        return poison_status_.load(std::memory_order_acquire);
+    }
 
     [[nodiscard]] bool is_guard_page(size_t page_idx) const noexcept;
     [[nodiscard]] bool is_page_mapped(size_t page_idx) const noexcept;
@@ -92,8 +132,8 @@ class VmmSlotTable {
     VmmDevicePtr base_va_ = 0ULL;
     size_t usable_pages_ = 0U;
     size_t mapped_pages_ = 0U;
-    bool poisoned_ = false;
-    warp_status_t poison_status_ = WARP_OK;
+    MovableAtomic<bool> poisoned_{false};
+    MovableAtomic<warp_status_t> poison_status_{WARP_OK};
     std::vector<Slot> slots_;
 };
 
@@ -293,14 +333,22 @@ struct ScratchMark {
 class ScratchArena {
   public:
     using EncoderBorrowReclaimFn = std::function<warp_status_t(size_t needed_pages)>;
+    using EncoderBorrowReleaseFn = std::function<void(size_t released_pages)>;
+
+    ScratchArena() noexcept = default;
+    ~ScratchArena() noexcept = default;
+
+    ScratchArena(const ScratchArena&) = delete;
+    ScratchArena& operator=(const ScratchArena&) = delete;
+    ScratchArena(ScratchArena&& other) noexcept;
+    ScratchArena& operator=(ScratchArena&& other) noexcept;
 
     [[nodiscard]] static VmmOutcome<ScratchArena> create(PhysicalPageReservoir& reservoir,
                                                          StreamQuiescer& quiescer,
                                                          const ScratchArenaConfig& config = {});
 
-    void set_encoder_borrow_reclaim_callback(EncoderBorrowReclaimFn cb) noexcept {
-        state_.encoder_borrow_reclaim_cb = std::move(cb);
-    }
+    void set_encoder_borrow_reclaim_callback(EncoderBorrowReclaimFn cb) noexcept;
+    void set_encoder_borrow_release_callback(EncoderBorrowReleaseFn cb) noexcept;
 
     [[nodiscard]] VmmOutcome<ScratchSlice> alloc(uint64_t bytes, uint64_t align = 256ULL);
     [[nodiscard]] ScratchMark mark();
@@ -310,6 +358,7 @@ class ScratchArena {
     [[nodiscard]] Result<uint64_t> alloc_persistent(size_t bytes, size_t align = 256U);
     void free_persistent(uint64_t va) noexcept;
 
+    [[nodiscard]] VmmOutcome<size_t> map_encoder_auto(size_t page_count);
     [[nodiscard]] warp_status_t map_encoder_range(size_t rel_start_page, size_t page_count);
     [[nodiscard]] warp_status_t unmap_encoder_range(size_t rel_start_page, size_t page_count);
     [[nodiscard]] warp_status_t replace_slab_page(size_t slab_page_idx);
@@ -350,9 +399,7 @@ class ScratchArena {
         return state_.encoder_pages * kVmmPageBytes;
     }
     [[nodiscard]] size_t encoder_total_pages() const noexcept { return state_.encoder_pages; }
-    [[nodiscard]] size_t encoder_mapped_pages() const noexcept {
-        return state_.encoder_mapped_pages;
-    }
+    [[nodiscard]] size_t encoder_mapped_pages() const noexcept;
     [[nodiscard]] VmmDevicePtr trailing_guard_va() const noexcept {
         return arena_.page_va(state_.encoder_start_page + state_.encoder_pages);
     }
@@ -364,7 +411,8 @@ class ScratchArena {
         uint64_t size = 0ULL;
     };
 
-    // Pure bookkeeping data so both State and ScratchArena follow the Rule of Zero.
+    // Pure bookkeeping data so State follows the Rule of Zero while ScratchArena guards
+    // EncoderRegion page-range reservations and VirtualArena transitions with encoder_mu_.
     struct State {
         size_t slab_pages = 0U;
         size_t encoder_start_page = 0U;
@@ -375,13 +423,23 @@ class ScratchArena {
         uint64_t cursor = 0ULL;
         uint64_t peak_used_bytes = 0ULL;
         uint64_t next_mark_token = 1ULL;
-        warp_status_t slab_fault_status = WARP_OK;
+        detail::MovableAtomic<warp_status_t> slab_fault_status{WARP_OK};
         std::vector<ScratchMark> active_marks;
         std::vector<PersistentBlock> persistent_free;
         std::vector<PersistentBlock> persistent_allocs;
+        std::vector<uint8_t> encoder_page_in_use;
         EncoderBorrowReclaimFn encoder_borrow_reclaim_cb;
+        EncoderBorrowReleaseFn encoder_borrow_release_cb;
     };
 
+    [[nodiscard]] warp_status_t
+    map_reserved_encoder_range_locked(std::unique_lock<std::mutex>& lock, size_t rel_start_page,
+                                      size_t page_count);
+
+    // Lock order: encoder_borrow_mu_ (outer, serializes borrow/reclaim/release transactions
+    // across callbacks) -> encoder_mu_ (inner, guards EncoderRegion state and arena transitions).
+    mutable std::mutex encoder_borrow_mu_;
+    mutable std::mutex encoder_mu_;
     State state_;
     VirtualArena arena_;
 };
@@ -430,6 +488,8 @@ class ScopedEncoderBorrow {
 
     [[nodiscard]] static VmmOutcome<ScopedEncoderBorrow>
     acquire(ScratchArena& arena, size_t rel_start_page, size_t page_count);
+    [[nodiscard]] static VmmOutcome<ScopedEncoderBorrow> acquire_auto(ScratchArena& arena,
+                                                                      size_t page_count);
 
     void reset() noexcept;
 

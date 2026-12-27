@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use warp_ffi::llg::llg_anchor_count;
 use warp_ffi::{
-    LlgTokenizerHandle, ModelLoadError, SubmitError, WarpEngine, WarpEngineOptions, WarpError,
-    WarpFormatFile, WarpModelConfig, WarpPipeline, WarpRequest, budget_from_prober,
-    evaluate_feasibility, inspect_model_spec, prober_run, status_message, sys,
+    LlgTokenizerHandle, MediaKind, ModelLoadError, SubmitError, VisionMode, WarpEngine,
+    WarpEngineOptions, WarpError, WarpFormatFile, WarpModelConfig, WarpPipeline, WarpRequest,
+    budget_from_prober, evaluate_feasibility, inspect_model_spec, prober_run, status_message, sys,
 };
 
 fn make_byte_tokenizer() -> LlgTokenizerHandle {
@@ -30,23 +30,55 @@ fn make_byte_tokenizer() -> LlgTokenizerHandle {
 #[test]
 fn c_abi_status_messages_and_event_layout() {
     assert_eq!(size_of::<sys::warp_classify_payload_header_t>(), 48);
+    assert_eq!(size_of::<sys::warp_media_payload_header_t>(), 32);
+    assert_eq!(align_of::<sys::warp_media_payload_header_t>(), 8);
+    assert_eq!(size_of::<sys::warp_media_item_desc_t>(), 56);
+    assert_eq!(align_of::<sys::warp_media_item_desc_t>(), 8);
     assert_eq!(size_of::<sys::warp_event_t>(), 64);
     assert_eq!(align_of::<sys::warp_event_t>(), 64);
     assert_eq!(size_of::<sys::warp_format_header_info_t>(), 64);
-    assert_eq!(size_of::<sys::warp_feasibility_t>(), 152);
+    assert_eq!(size_of::<sys::warp_feasibility_t>(), 176);
     assert_eq!(align_of::<sys::warp_feasibility_t>(), 8);
-    assert_eq!(size_of::<sys::warp_model_config_t>(), 64);
+    assert_eq!(size_of::<sys::warp_model_config_t>(), 72);
     assert_eq!(align_of::<sys::warp_model_config_t>(), 8);
-    assert_eq!(size_of::<sys::warp_model_load_result_t>(), 216);
+    assert_eq!(size_of::<sys::warp_model_load_result_t>(), 264);
     assert_eq!(align_of::<sys::warp_model_load_result_t>(), 8);
-    assert_eq!(size_of::<sys::warp_model_info_t>(), 320);
+    assert_eq!(size_of::<sys::warp_model_info_t>(), 344);
     assert_eq!(align_of::<sys::warp_model_info_t>(), 8);
-    assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 368);
+    assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 400);
     assert_eq!(align_of::<sys::warp_engine_metrics_t>(), 8);
-    assert_eq!(size_of::<sys::warp_feasibility_model_spec_t>(), 168);
+    assert_eq!(size_of::<sys::warp_feasibility_model_spec_t>(), 184);
     assert_eq!(align_of::<sys::warp_feasibility_model_spec_t>(), 8);
     assert_eq!(size_of::<sys::warp_feasibility_budget_t>(), 160);
     assert_eq!(align_of::<sys::warp_feasibility_budget_t>(), 8);
+
+    assert_eq!(offset_of!(sys::warp_media_payload_header_t, struct_size), 0);
+    assert_eq!(offset_of!(sys::warp_media_payload_header_t, magic), 4);
+    assert_eq!(offset_of!(sys::warp_media_payload_header_t, token_count), 8);
+    assert_eq!(offset_of!(sys::warp_media_payload_header_t, item_count), 12);
+    assert_eq!(
+        offset_of!(sys::warp_media_payload_header_t, tokens_byte_offset),
+        16
+    );
+    assert_eq!(
+        offset_of!(sys::warp_media_payload_header_t, items_byte_offset),
+        20
+    );
+    assert_eq!(
+        offset_of!(sys::warp_media_payload_header_t, total_payload_bytes),
+        24
+    );
+
+    assert_eq!(offset_of!(sys::warp_media_item_desc_t, kind), 0);
+    assert_eq!(offset_of!(sys::warp_media_item_desc_t, token_offset), 4);
+    assert_eq!(offset_of!(sys::warp_media_item_desc_t, token_count), 8);
+    assert_eq!(offset_of!(sys::warp_media_item_desc_t, dim0), 12);
+    assert_eq!(offset_of!(sys::warp_media_item_desc_t, dim1), 16);
+    assert_eq!(offset_of!(sys::warp_media_item_desc_t, dim2), 20);
+    assert_eq!(offset_of!(sys::warp_media_item_desc_t, byte_offset), 24);
+    assert_eq!(offset_of!(sys::warp_media_item_desc_t, byte_length), 32);
+    assert_eq!(offset_of!(sys::warp_media_item_desc_t, content_hash_lo), 40);
+    assert_eq!(offset_of!(sys::warp_media_item_desc_t, content_hash_hi), 48);
 
     assert_eq!(offset_of!(sys::warp_feasibility_t, vram_weights_bytes), 40);
     assert_eq!(offset_of!(sys::warp_feasibility_t, ram_deficit_bytes), 136);
@@ -54,6 +86,16 @@ fn c_abi_status_messages_and_event_layout() {
         offset_of!(sys::warp_feasibility_t, vram_moe_budget_bytes),
         144
     );
+    assert_eq!(offset_of!(sys::warp_feasibility_t, vram_vision_bytes), 152);
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_t, pinned_vision_bytes),
+        160
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_t, recommended_vision_mode),
+        168
+    );
+    assert_eq!(offset_of!(sys::warp_feasibility_t, reserved_v17), 172);
     assert_eq!(offset_of!(sys::warp_model_config_t, target_residency), 40);
     assert_eq!(offset_of!(sys::warp_model_config_t, kv_codec), 44);
     assert_eq!(offset_of!(sys::warp_model_config_t, speculative), 48);
@@ -62,17 +104,33 @@ fn c_abi_status_messages_and_event_layout() {
         offset_of!(sys::warp_model_config_t, moe_vram_budget_bytes),
         56
     );
+    assert_eq!(offset_of!(sys::warp_model_config_t, vision_mode), 64);
+    assert_eq!(offset_of!(sys::warp_model_config_t, reserved_v17), 68);
     assert_eq!(
         offset_of!(sys::warp_model_load_result_t, vram_weights_bytes),
         40
     );
     assert_eq!(offset_of!(sys::warp_model_load_result_t, feasibility), 64);
+    assert_eq!(offset_of!(sys::warp_model_load_result_t, vision_mode), 240);
+    assert_eq!(offset_of!(sys::warp_model_load_result_t, reserved_v17), 244);
+    assert_eq!(
+        offset_of!(sys::warp_model_load_result_t, vram_vision_bytes),
+        248
+    );
+    assert_eq!(
+        offset_of!(sys::warp_model_load_result_t, pinned_vision_bytes),
+        256
+    );
     assert_eq!(offset_of!(sys::warp_model_info_t, is_mlocked), 196);
     assert_eq!(offset_of!(sys::warp_model_info_t, vram_weights_bytes), 200);
     assert_eq!(offset_of!(sys::warp_model_info_t, host_parked_bytes), 296);
     assert_eq!(offset_of!(sys::warp_model_info_t, vram_moe_bytes), 304);
     assert_eq!(offset_of!(sys::warp_model_info_t, moe_hot_experts), 312);
     assert_eq!(offset_of!(sys::warp_model_info_t, moe_total_experts), 316);
+    assert_eq!(offset_of!(sys::warp_model_info_t, vision_mode), 320);
+    assert_eq!(offset_of!(sys::warp_model_info_t, has_vision), 324);
+    assert_eq!(offset_of!(sys::warp_model_info_t, vram_vision_bytes), 328);
+    assert_eq!(offset_of!(sys::warp_model_info_t, pinned_vision_bytes), 336);
     assert_eq!(
         offset_of!(sys::warp_engine_metrics_t, vram_scratch_bytes),
         208
@@ -109,6 +167,22 @@ fn c_abi_status_messages_and_event_layout() {
         360
     );
     assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, vision_images_total),
+        368
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, vision_encode_time_us),
+        376
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, encoder_borrow_count),
+        384
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, encoder_borrow_time_us),
+        392
+    );
+    assert_eq!(
         offset_of!(sys::warp_feasibility_model_spec_t, vram_weights_bytes),
         104
     );
@@ -135,6 +209,21 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(
         offset_of!(sys::warp_feasibility_model_spec_t, vram_drafter_bytes),
         160
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, vision_bytes),
+        168
+    );
+    assert_eq!(
+        offset_of!(
+            sys::warp_feasibility_model_spec_t,
+            vision_encoder_borrow_pages
+        ),
+        176
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, reserved_v17),
+        180
     );
     assert_eq!(
         offset_of!(sys::warp_feasibility_budget_t, vram_total_bytes),
@@ -807,6 +896,33 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
     );
     assert_eq!(classify_hdr.magic, sys::WARP_CLASSIFY_PAYLOAD_MAGIC);
 
+    let media_hdr = sys::warp_media_payload_header_t::default();
+    assert_eq!(
+        media_hdr.struct_size as usize,
+        size_of::<sys::warp_media_payload_header_t>()
+    );
+    assert_eq!(media_hdr.magic, sys::WARP_MEDIA_PAYLOAD_MAGIC);
+    let media_desc = sys::warp_media_item_desc_t::default();
+    assert_eq!(media_desc.kind, 0);
+    assert_eq!(MediaKind::ImageRgb8.to_raw(), sys::WARP_MEDIA_IMAGE_RGB8);
+    assert_eq!(sys::WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE as u32, 8);
+    assert_eq!(sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD, 1 << 5);
+
+    for (mode, raw) in [
+        (VisionMode::Auto, sys::WARP_VISION_MODE_AUTO),
+        (VisionMode::Vram, sys::WARP_VISION_MODE_VRAM),
+        (
+            VisionMode::EncoderRegion,
+            sys::WARP_VISION_MODE_ENCODER_REGION,
+        ),
+        (VisionMode::Disabled, sys::WARP_VISION_MODE_DISABLED),
+    ] {
+        assert_eq!(mode.to_raw(), raw);
+        assert_eq!(VisionMode::from(raw), mode);
+        assert_eq!(VisionMode::from_raw(raw as u32), Some(mode));
+    }
+    assert_eq!(VisionMode::from_raw(4), None);
+
     // Exercise CPU-only Rust wrapper builders and error conversions.
     assert_eq!(WarpPipeline::A.to_raw(), sys::WARP_PIPELINE_A);
     assert_eq!(WarpPipeline::B.to_raw(), sys::WARP_PIPELINE_B);
@@ -818,6 +934,7 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
     assert_eq!(cfg.kv_codec, sys::WARP_KV_CODEC_AUTO);
     assert_eq!(cfg.speculative, sys::WARP_SPECULATIVE_AUTO);
     assert_eq!(cfg.priority, sys::WARP_MODEL_PRIORITY_AUTO);
+    assert_eq!(cfg.vision_mode, VisionMode::Auto);
 
     let reconfig_cfg = WarpModelConfig::reconfigure("demo-model");
     assert_eq!(reconfig_cfg.model_id, "demo-model");
@@ -829,6 +946,7 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
     assert_eq!(reconfig_cfg.kv_codec, sys::WARP_KV_CODEC_AUTO);
     assert_eq!(reconfig_cfg.speculative, sys::WARP_SPECULATIVE_AUTO);
     assert_eq!(reconfig_cfg.priority, sys::WARP_MODEL_PRIORITY_AUTO);
+    assert_eq!(reconfig_cfg.vision_mode, VisionMode::Auto);
 
     let default_cfg = WarpModelConfig::default();
     assert!(default_cfg.model_id.is_empty());
@@ -837,6 +955,7 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
         default_cfg.target_residency,
         sys::WARP_TARGET_RESIDENCY_AUTO
     );
+    assert_eq!(default_cfg.vision_mode, VisionMode::Auto);
 
     let load_err = ModelLoadError {
         error: WarpError::from_status(sys::WARP_REFUSED_CAPACITY),
@@ -862,6 +981,13 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
     assert_eq!(gen_req.request_id, 99);
     assert_eq!(gen_req.task_kind, sys::WARP_TASK_GENERATE);
     assert_eq!(gen_req.prompt_tokens, &[2, 10, 20]);
+
+    let mm_req = WarpRequest::generate_multimodal(101, "gemma4:26b");
+    assert_eq!(mm_req.request_id, 101);
+    assert_eq!(mm_req.task_kind, sys::WARP_TASK_GENERATE);
+    assert_eq!(mm_req.flags, sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD);
+    assert!(mm_req.prompt_tokens.is_empty());
+    assert_eq!(mm_req.prompt_token_count, 0);
 
     let cls_req = WarpRequest::classify(100, "pplx-decider:4b", 77);
     assert_eq!(cls_req.request_id, 100);

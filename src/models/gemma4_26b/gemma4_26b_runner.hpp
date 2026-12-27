@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace warp::speculative::mtp {
@@ -72,6 +73,24 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] MoeArena* moe_arena() noexcept override {
         return weights_->moe().moe_arena.get();
     }
+    [[nodiscard]] size_t restore_borrowed_moe_pages(size_t max_pages) override {
+        return weights_->restore_borrowed_moe_pages(max_pages);
+    }
+    [[nodiscard]] bool supports_vision() const noexcept override {
+        return weights_->vision_enabled();
+    }
+    [[nodiscard]] bool has_vision_weights() const noexcept override {
+        return weights_->has_vision_weights();
+    }
+    [[nodiscard]] warp_vision_mode_t active_vision_mode() const noexcept override {
+        return weights_->vision().mode;
+    }
+    [[nodiscard]] std::vector<std::pair<int32_t, int32_t>>
+    suffix_drafter_ignored_token_ranges() const override;
+    [[nodiscard]] warp_status_t
+    encode_request_media(uint64_t request_id, std::span<const scheduler::MediaSpanDesc> media_spans,
+                         scheduler::VisionMetrics& metrics_out, cudaStream_t stream) override;
+    void release_request_media(uint64_t request_id) noexcept override;
     [[nodiscard]] scheduler::BackendMemoryStats memory_stats() const noexcept override;
     void fill_moe_metrics(scheduler::EngineMetrics& out) const noexcept override;
     [[nodiscard]] warp_status_t reconfigure(const scheduler::SchedulerConfig& new_cfg,
@@ -101,6 +120,13 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
     // Diagnostics and debug trace hooks (callable from tests & benchmarks).
     void set_moe_trace_hooks(const Gemma4_26bMoeTraceHooks* hooks) noexcept {
         moe_trace_hooks_ = hooks;
+    }
+    [[nodiscard]] const encoders::gemma4_vit::VisionWeightSource&
+    vision_weight_source() const noexcept {
+        return weights_->vision().weight_source;
+    }
+    [[nodiscard]] const Gemma4_26bVisionConfig& vision_config() const noexcept {
+        return weights_->meta().config.vision;
     }
     [[nodiscard]] const Gemma4_26bScratchBudget& scratch_budget() const noexcept {
         return scratch_budget_;
@@ -187,12 +213,14 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
         kernels::CpuColdWorklist* h_worklist_dev = nullptr;
         std::array<const void**, 2U> h_stream_ptrs_pinned{nullptr, nullptr};
         uint32_t* h_online_counts_pinned = nullptr;
+        attn::AttnBidirSpan* h_bidir_spans_pinned = nullptr;
     };
 
     // Synchronization & timing events.
     struct SyncEvents {
         cudaEvent_t ev_cold_worklist_ready = nullptr;
         cudaEvent_t ev_stage2b_ready = nullptr;
+        cudaEvent_t ev_rgb8_dma_done = nullptr;
         std::array<cudaEvent_t, 2U> ev_bank_ready{nullptr, nullptr};
         std::array<cudaEvent_t, 2U> ev_bank_done{nullptr, nullptr};
         std::vector<cudaEvent_t> ev_moe_start;
@@ -223,6 +251,8 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
     MoeTelemetry telemetry_{};
     mutable uint64_t moe_gpu_time_us_ = 0ULL;
     mutable int pending_moe_timing_layers_ = 0;
+    std::optional<uint64_t> active_media_request_id_;
+    std::vector<scheduler::EncodedMediaScatter> encoded_media_scatters_;
     bool weights_parked_ = false;
     bool drafter_was_enabled_before_park_ = false;
 };

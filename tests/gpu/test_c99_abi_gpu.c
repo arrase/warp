@@ -1972,7 +1972,9 @@ int main(void) {
         failures += check_cond(
             "load_res_valid",
             load_res.feasible == 1U && load_res.residency == (uint32_t)WARP_RESIDENCY_VRAM_ACTIVE &&
-                load_res.vram_weights_bytes > 0ULL && load_res.max_batch == K_SAT_BATCH);
+                load_res.vram_weights_bytes > 0ULL && load_res.max_batch == K_SAT_BATCH &&
+                load_res.vision_mode == (uint32_t)WARP_VISION_MODE_DISABLED &&
+                load_res.vram_vision_bytes == 0ULL && load_res.pinned_vision_bytes == 0ULL);
 
         (void)memset(&info, 0, sizeof(info));
         info.struct_size = (uint32_t)sizeof(info);
@@ -1985,7 +1987,52 @@ int main(void) {
                 info.vram_weights_bytes > 0ULL &&
                 info.residency == (uint32_t)WARP_RESIDENCY_VRAM_ACTIVE &&
                 info.in_flight_requests == 0U && info.kv_bytes_per_token_per_seq > 0ULL &&
-                info.swa_active_kv_bytes_per_seq > 0ULL);
+                info.swa_active_kv_bytes_per_seq > 0ULL && info.has_vision == 0U &&
+                info.vision_mode == (uint32_t)WARP_VISION_MODE_DISABLED &&
+                info.vram_vision_bytes == 0ULL && info.pinned_vision_bytes == 0ULL);
+
+        /* Text-only model must reject WARP_REQ_FLAG_MULTIMODAL_PAYLOAD with WARP_ERR_UNSUPPORTED
+         * and retain caller lease ownership. */
+        {
+            warp_staging_lease_t mm_lease;
+            (void)memset(&mm_lease, 0, sizeof(mm_lease));
+            mm_lease.struct_size = (uint32_t)sizeof(mm_lease);
+            failures += check_status("text_only_mm_lease_acq",
+                                     warp_staging_acquire(eng, 4096ULL, &mm_lease), WARP_OK);
+            uint8_t* base = (uint8_t*)mm_lease.data;
+            (void)memset(base, 0, 4096U);
+            warp_media_payload_header_t hdr;
+            hdr.struct_size = (uint32_t)sizeof(hdr);
+            hdr.magic = WARP_MEDIA_PAYLOAD_MAGIC;
+            hdr.token_count = 4U;
+            hdr.item_count = 1U;
+            hdr.tokens_byte_offset = (uint32_t)sizeof(hdr);
+            hdr.items_byte_offset = 48U;
+            hdr.total_payload_bytes = 256U;
+            (void)memcpy(base, &hdr, sizeof(hdr));
+            const int32_t toks[4] = {2, 100, 101, 102};
+            (void)memcpy(base + hdr.tokens_byte_offset, toks, sizeof(toks));
+            warp_media_item_desc_t item;
+            (void)memset(&item, 0, sizeof(item));
+            item.kind = (uint32_t)WARP_MEDIA_IMAGE_RGB8;
+            item.token_offset = 1U;
+            item.token_count = 2U;
+            item.dim0 = 4U;
+            item.dim1 = 4U;
+            item.dim2 = 3U;
+            item.byte_offset = 128ULL;
+            item.byte_length = 48ULL;
+            (void)memcpy(base + hdr.items_byte_offset, &item, sizeof(item));
+
+            warp_request_t mm_req =
+                make_gen_request(77777ULL, (const int32_t*)(base + hdr.tokens_byte_offset), 4U,
+                                 mm_lease.handle, 4U, 0U, NULL, 0U);
+            mm_req.flags = WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+            failures += check_status("text_only_mm_rejected", warp_submit(eng, &mm_req),
+                                     WARP_ERR_UNSUPPORTED);
+            failures += check_status("text_only_mm_lease_rel",
+                                     warp_staging_release(eng, mm_lease.handle), WARP_OK);
+        }
     }
 
     failures += test_staging_and_single_submit(eng, efd);

@@ -12,6 +12,7 @@ target_include_directories(warp_model_gemma4_26b
     "${CMAKE_SOURCE_DIR}/include"
     "${CMAKE_SOURCE_DIR}/src/internal"
     "${CMAKE_SOURCE_DIR}/src/models"
+    "${CMAKE_SOURCE_DIR}/src/encoders"
   PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_SOURCE_DIR}/src/speculative_mtp"
@@ -25,6 +26,7 @@ target_link_libraries(warp_model_gemma4_26b
     warp_format
     warp_pipeline_a_runtime
     warp_speculative_mtp
+    warp_gemma4_vit
   PRIVATE
     warp_loader
     warp_vmm
