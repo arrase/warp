@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 from pathlib import Path
@@ -10,10 +11,14 @@ from typing import Any
 import ml_dtypes
 import numpy as np
 import pytest
+from _fake_torch import FakeTensor, FakeTorch, fake_safe_open
 from safetensors import safe_open
 from safetensors.numpy import save_file
 
+from warp_golden import activations as activations_mod
+from warp_golden import mtp_oracle as mtp_oracle_mod
 from warp_golden.activations import (
+    TargetForwardResult,
     _gelu_pytorch_tanh,
     _rms_norm,
     capture_runner_eval_package,
@@ -26,6 +31,14 @@ from warp_golden.mtp_oracle import (
     ASSISTANT_FINAL_NORM_TENSOR,
     ASSISTANT_POST_PROJ_TENSOR,
     ASSISTANT_PRE_PROJ_TENSOR,
+    _apply_rope_single_pos_cuda,
+    _apply_rope_single_pos_numpy,
+    _linear_f32_numpy,
+    _load_assistant_all_cuda,
+    _read_assistant_tensor_numpy,
+    _validate_assistant_safetensors,
+    _validate_assistant_weights,
+    _validate_target_assistant_compatibility,
     capture_mtp_trace_package,
     parse_gemma4_assistant_config,
 )
@@ -550,8 +563,244 @@ def test_mtp_and_moe_negative_validations(tmp_path: Path) -> None:
         json.dumps({"weight_map": {EMBED_TOKENS_TENSOR: "escape.safetensors"}}),
         encoding="utf-8",
     )
+    resolved_bad_snap = bad_snap.resolve()
     with pytest.raises(GoldenError, match="escapes weight_map directory"):
-        load_gemma4_weight_map(bad_snap.resolve())
+        load_gemma4_weight_map(resolved_bad_snap)
 
     # 7) Verify GeGLU activation helper finite check on synthetic values.
     assert np.isfinite(_gelu_pytorch_tanh(np.array([-2.0, 0.0, 2.0], dtype=np.float32))).all()
+
+
+def test_mtp_assistant_config_and_weight_validation_edges(tmp_path: Path) -> None:
+    target_dir = tmp_path / "target"
+    asst_dir = tmp_path / "asst"
+    _write_ckpt(target_dir, _build_target_config(enable_moe=False), _build_target_weights(enable_moe=False))
+    _write_ckpt(asst_dir, _build_assistant_config(), _build_assistant_weights())
+
+    bad_cfg_cases: list[tuple[str, dict[str, Any], str]] = [
+        ("bad_type", _build_assistant_config(model_type="unknown_asst"), "unsupported assistant model_type"),
+        ("bad_bb", _build_assistant_config(backbone_hidden=0), "backbone_hidden_size"),
+    ]
+    bad_ordered = _build_assistant_config()
+    bad_ordered["use_ordered_embeddings"] = "no"
+    bad_cfg_cases.append(("bad_ordered_type", bad_ordered, "use_ordered_embeddings"))
+
+    bad_moe_asst = _build_assistant_config()
+    bad_moe_asst["text_config"]["enable_moe_block"] = True
+    bad_moe_asst["text_config"]["num_experts"] = NUM_EXPERTS
+    bad_moe_asst["text_config"]["top_k_experts"] = TOP_K
+    bad_moe_asst["text_config"]["moe_intermediate_size"] = MOE_INTER
+    bad_cfg_cases.append(("moe_asst", bad_moe_asst, "enable_moe_block=False"))
+
+    bad_lt_len = _build_assistant_config()
+    bad_lt_len["text_config"]["layer_types"] = ["sliding_attention"]
+    bad_cfg_cases.append(("lt_len", bad_lt_len, "layer_types"))
+
+    bad_lt_val = _build_assistant_config()
+    bad_lt_val["text_config"]["layer_types"] = [
+        "sliding_attention",
+        "linear_attention",
+        "sliding_attention",
+        "full_attention",
+    ]
+    bad_cfg_cases.append(("lt_val", bad_lt_val, "layer_type"))
+
+    for tag, bad_doc, pattern in bad_cfg_cases:
+        d = tmp_path / f"cfg_{tag}"
+        d.mkdir()
+        (d / CONFIG_FILENAME).write_text(json.dumps(bad_doc), encoding="utf-8")
+        with pytest.raises(GoldenError, match=pattern):
+            parse_gemma4_assistant_config(d)
+
+    target_cfg = parse_gemma4_text_config(target_dir)
+    asst_cfg = parse_gemma4_assistant_config(asst_dir)
+    bad_vocab_doc = _build_assistant_config()
+    bad_vocab_doc["text_config"]["vocab_size"] = VOCAB_SIZE + 8
+    bad_vocab_dir = tmp_path / "bad_vocab_asst"
+    bad_vocab_dir.mkdir()
+    (bad_vocab_dir / CONFIG_FILENAME).write_text(json.dumps(bad_vocab_doc), encoding="utf-8")
+    bad_vocab_cfg = parse_gemma4_assistant_config(bad_vocab_dir)
+    with pytest.raises(GoldenError, match="assistant vocab_size"):
+        _validate_target_assistant_compatibility(target_cfg, bad_vocab_cfg)
+
+    with pytest.raises(GoldenError, match="missing required assistant tensor"):
+        _validate_assistant_weights(asst_cfg, {})
+
+
+def test_mtp_rollout_and_safetensors_validation_edges(tmp_path: Path) -> None:
+    target_dir = tmp_path / "target"
+    asst_dir = tmp_path / "asst"
+    asst_cfg_doc = _build_assistant_config()
+    asst_weights = _build_assistant_weights()
+    _write_ckpt(target_dir, _build_target_config(enable_moe=False), _build_target_weights(enable_moe=False))
+    _write_ckpt(asst_dir, asst_cfg_doc, asst_weights)
+
+    q_sample = np.ones((NUM_HEADS, SWA_HEAD_DIM), dtype=np.float32)
+    assert _apply_rope_single_pos_numpy(q_sample, 5, rope_theta=10000.0, partial_rotary_factor=0.0) is q_sample
+
+    int_shard = tmp_path / "int_asst.safetensors"
+    save_file({"bad_t": np.ones((4, 4), dtype=np.int32)}, str(int_shard))
+    with contextlib.ExitStack() as stack:
+        readers = {int_shard: activations_mod._open_shard(stack, int_shard)}
+        with pytest.raises(GoldenError, match="unsupported dtype"):
+            _read_assistant_tensor_numpy(readers, {"bad_t": int_shard}, "bad_t")
+
+    x_bad = _bf16(np.ones((1, 8), dtype=np.float32))
+    w_bad = _bf16(np.ones((4, 4), dtype=np.float32))
+    with pytest.raises(GoldenError, match="incompatible with width"):
+        _linear_f32_numpy(x_bad, w_bad, "w")
+
+    bad_q_w = dict(asst_weights)
+    bad_q_w["model.layers.0.self_attn.q_proj.weight"] = _bf16(
+        np.zeros((NUM_HEADS * SWA_HEAD_DIM - 1, ASST_HIDDEN), dtype=np.float32)
+    )
+    bad_q_dir = tmp_path / "asst_bad_q"
+    _write_ckpt(bad_q_dir, asst_cfg_doc, bad_q_w)
+    out_bad_q = tmp_path / "out_bad_q"
+    with pytest.raises(GoldenError, match="q_proj width"):
+        capture_mtp_trace_package(target_dir, bad_q_dir, out_bad_q, token_ids=TEST_TOKENS, num_draft_steps=1)
+
+    bad_sc_w = dict(asst_weights)
+    bad_sc_w["model.layers.0.layer_scalar"] = _bf16(np.array([1.0, 2.0], dtype=np.float32))
+    bad_sc_dir = tmp_path / "asst_bad_sc"
+    _write_ckpt(bad_sc_dir, asst_cfg_doc, bad_sc_w)
+    out_bad_sc = tmp_path / "out_bad_sc"
+    with pytest.raises(GoldenError, match="must have 1 element"):
+        capture_mtp_trace_package(target_dir, bad_sc_dir, out_bad_sc, token_ids=TEST_TOKENS, num_draft_steps=1)
+
+    missing_dir = tmp_path / "missing_asst_dir"
+    with pytest.raises(GoldenError, match="assistant directory does not exist"):
+        _validate_assistant_safetensors(missing_dir, {})
+
+    missing_shard = tmp_path / "missing_shard.safetensors"
+    with pytest.raises(GoldenError, match="missing assistant safetensors shard"):
+        _validate_assistant_safetensors(asst_dir, {"t": missing_shard})
+
+    corrupt_shard = tmp_path / "corrupt_asst.safetensors"
+    corrupt_shard.write_bytes(b"corrupt")
+    with pytest.raises(GoldenError, match="invalid assistant safetensors file"):
+        _validate_assistant_safetensors(asst_dir, {"t": corrupt_shard})
+
+    empty_shard = tmp_path / "empty_asst.safetensors"
+    save_file({}, str(empty_shard))
+    with pytest.raises(GoldenError, match="contains no tensors"):
+        _validate_assistant_safetensors(asst_dir, {"t": empty_shard})
+
+
+def test_cli_capture_mtp_trace_tokens_file_and_missing_kv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target_dir = tmp_path / "target"
+    asst_dir = tmp_path / "asst"
+    _write_ckpt(target_dir, _build_target_config(enable_moe=False), _build_target_weights(enable_moe=False))
+    _write_ckpt(asst_dir, _build_assistant_config(), _build_assistant_weights())
+
+    missing_dir = tmp_path / "missing_dir"
+    out_missing = tmp_path / "out_missing"
+    with pytest.raises(GoldenError, match="target directory does not exist"):
+        capture_mtp_trace_package(missing_dir, asst_dir, out_missing, token_ids=TEST_TOKENS)
+    with pytest.raises(GoldenError, match="assistant directory does not exist"):
+        capture_mtp_trace_package(target_dir, missing_dir, out_missing, token_ids=TEST_TOKENS)
+
+    tokens_file = tmp_path / "mtp_tokens.json"
+    tokens_file.write_text(json.dumps(list(TEST_TOKENS)), encoding="utf-8")
+    cli_tok_out = tmp_path / "mtp_cli_file"
+    assert (
+        run_cli(
+            [
+                "capture-mtp-trace",
+                "--target",
+                str(target_dir),
+                "--assistant",
+                str(asst_dir),
+                "--output",
+                str(cli_tok_out),
+                "--tokens-file",
+                str(tokens_file),
+                "--num-draft-steps",
+                "2",
+            ]
+        )
+        == 0
+    )
+    assert (
+        run_cli(
+            [
+                "capture-mtp-trace",
+                "--target",
+                str(target_dir),
+                "--assistant",
+                str(asst_dir),
+                "--output",
+                str(tmp_path / "mtp_cli_conflict"),
+                "--token-ids",
+                "2,7",
+                "--tokens-file",
+                str(tokens_file),
+            ]
+        )
+        == 1
+    )
+
+    def fake_forward_no_kv(*_args: Any, **_kwargs: Any) -> TargetForwardResult:
+        return TargetForwardResult(
+            embed_out=np.zeros((len(TEST_TOKENS), HIDDEN_SIZE), dtype=np.float32),
+            lm_head_in_bf16=_bf16(np.zeros((len(TEST_TOKENS), HIDDEN_SIZE), dtype=np.float32)),
+            stage_tensors={},
+            shared_kv=None,
+        )
+
+    monkeypatch.setattr(mtp_oracle_mod, "run_gemma4_target_forward", fake_forward_no_kv)
+    out_no_kv = tmp_path / "out_no_kv"
+    with pytest.raises(GoldenError, match="did not capture shared KV"):
+        capture_mtp_trace_package(target_dir, asst_dir, out_no_kv, token_ids=TEST_TOKENS, num_draft_steps=1)
+
+
+def test_moe_and_mtp_cuda_paths_parity_with_fake_torch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_torch = FakeTorch(cuda_available=True)
+    monkeypatch.setattr(activations_mod, "_TORCH", fake_torch)
+    monkeypatch.setattr(activations_mod, "safe_open", fake_safe_open)
+    monkeypatch.setattr(mtp_oracle_mod, "_TORCH", fake_torch)
+
+    moe_dir = tmp_path / "moe_ckpt"
+    _write_ckpt(moe_dir, _build_target_config(enable_moe=True), _build_target_weights(enable_moe=True, seed=91))
+    moe_cpu = tmp_path / "moe_cpu"
+    moe_cuda = tmp_path / "moe_cuda"
+    capture_runner_eval_package(moe_dir, moe_cpu, layers="all", token_ids=TEST_TOKENS, max_logit_rows=3, device="cpu")
+    capture_runner_eval_package(moe_dir, moe_cuda, layers="all", token_ids=TEST_TOKENS, max_logit_rows=3, device="cuda")
+
+    moe_cpu_t = _load_pkg(moe_cpu)
+    moe_cuda_t = _load_pkg(moe_cuda)
+    assert set(moe_cpu_t) == set(moe_cuda_t)
+    for key, cpu_val in moe_cpu_t.items():
+        if np.issubdtype(cpu_val.dtype, np.integer):
+            assert np.array_equal(moe_cuda_t[key], cpu_val), key
+        else:
+            np.testing.assert_allclose(moe_cuda_t[key], cpu_val, rtol=1e-4, atol=1e-4, err_msg=key)
+
+    asst_dir = tmp_path / "asst_ckpt"
+    _write_ckpt(asst_dir, _build_assistant_config(), _build_assistant_weights(seed=211))
+    mtp_cpu = tmp_path / "mtp_cpu"
+    mtp_cuda = tmp_path / "mtp_cuda"
+    capture_mtp_trace_package(moe_dir, asst_dir, mtp_cpu, token_ids=TEST_TOKENS, num_draft_steps=3, device="cpu")
+    capture_mtp_trace_package(moe_dir, asst_dir, mtp_cuda, token_ids=TEST_TOKENS, num_draft_steps=3, device="cuda")
+
+    mtp_cpu_t = _load_pkg(mtp_cpu)
+    mtp_cuda_t = _load_pkg(mtp_cuda)
+    assert set(mtp_cpu_t) == set(mtp_cuda_t)
+    for key, cpu_val in mtp_cpu_t.items():
+        if np.issubdtype(cpu_val.dtype, np.integer):
+            assert np.array_equal(mtp_cuda_t[key], cpu_val), key
+        else:
+            np.testing.assert_allclose(mtp_cuda_t[key], cpu_val, rtol=1e-4, atol=1e-4, err_msg=key)
+
+    q_cuda: Any = FakeTensor(np.ones((NUM_HEADS, SWA_HEAD_DIM), dtype=np.float32))
+    assert _apply_rope_single_pos_cuda(q_cuda, 3, rope_theta=10000.0, partial_rotary_factor=0.0) is q_cuda
+
+    asst_cfg = parse_gemma4_assistant_config(asst_dir)
+    bad_asst_weights = _build_assistant_weights(seed=212)
+    bad_asst_weights[ASSISTANT_PRE_PROJ_TENSOR] = np.ones((ASST_HIDDEN, 2 * HIDDEN_SIZE), dtype=np.int32)
+    bad_asst_dir = tmp_path / "bad_asst_dtype"
+    _write_ckpt(bad_asst_dir, _build_assistant_config(), bad_asst_weights)
+    bad_asst_map = load_gemma4_weight_map(bad_asst_dir)
+    cuda_dev: Any = "cuda"
+    with pytest.raises(GoldenError, match="unsupported dtype"):
+        _load_assistant_all_cuda(asst_cfg, bad_asst_map, cuda_dev)

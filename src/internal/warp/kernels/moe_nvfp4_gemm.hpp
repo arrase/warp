@@ -285,8 +285,8 @@ moe_nvfp4_tile_proj_scratch_layout(int64_t m, int32_t num_experts, int32_t top_k
 moe_nvfp4_grouped_scratch_layout(int64_t m, int32_t num_experts, int32_t top_k, int64_t hidden_size,
                                  int64_t intermediate_size, int32_t block_m,
                                  MoeNvfp4GroupedMode mode) noexcept {
-    constexpr auto kMaxDim = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
-    if (m <= 0LL || num_experts <= 0 || num_experts > kMoeMaxExperts || top_k <= 0 ||
+    if (constexpr auto kMaxDim = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+        m <= 0LL || num_experts <= 0 || num_experts > kMoeMaxExperts || top_k <= 0 ||
         top_k > num_experts || top_k > kMoeMaxTopK || hidden_size <= 0LL || hidden_size > kMaxDim ||
         (hidden_size % kNvfp4GemmRowAlign) != 0LL || intermediate_size <= 0LL ||
         intermediate_size > (kMaxDim / 2LL) || (intermediate_size % kNvfp4GemmRowAlign) != 0LL ||

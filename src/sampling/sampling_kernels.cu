@@ -2318,9 +2318,7 @@ __global__ void __launch_bounds__(kBlockThreads, 2)
             entries[k].logprob = smem_top_lps[k];
         }
         out.accepted = accepted;
-        out.reserved[0] = 0U;
-        out.reserved[1] = 0U;
-        out.reserved[2] = 0U;
+        out.reserved = {};
     }
 
     warp::kernels::pdl_launch_dependents();

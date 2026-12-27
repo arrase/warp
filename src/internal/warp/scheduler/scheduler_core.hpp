@@ -94,6 +94,14 @@ struct RequestSlot {
         bool stopped = false;
     };
 
+    struct SpecState {
+        int base_kv_len = 0;
+        int allocated_kv_len = 0;
+        std::array<int32_t, kMaxSpecDraftTokens> pending_draft_tokens{};
+        int pending_draft_count = 0;
+        SpeculativeKvSnapshot kv_snapshot{};
+    };
+
     SlotPhase phase = SlotPhase::Free;
     uint64_t request_id = 0ULL;
     uint64_t admission_seq = 0ULL;
@@ -110,11 +118,7 @@ struct RequestSlot {
     int32_t last_token_id = -1;
     bool finished = false;
     bool cancelled = false;
-    int spec_base_kv_len = 0;
-    int spec_allocated_kv_len = 0;
-    std::array<int32_t, kMaxSpecDraftTokens> pending_draft_tokens{};
-    int pending_draft_count = 0;
-    SpeculativeKvSnapshot spec_kv_snapshot{};
+    SpecState spec{};
     std::vector<int32_t> committed_kv_tokens;
     SequenceKvState kv_state{};
 

@@ -342,43 +342,60 @@ def _parse_optional_bool(entry: dict[str, Any], key: str) -> bool:
     raise ValueError(f"engine {entry['name']!r}: '{key}' must be a boolean")
 
 
-def _parse_engine_entry(entry: dict[str, Any]) -> EngineTarget:
-    for required in ("name", "model", "url"):
-        val = entry.get(required)
-        if not isinstance(val, str) or not val:
-            raise ValueError(f"engine entry missing non-empty string '{required}'")
-    extra_body = entry.get("extra_body", {})
-    if not isinstance(extra_body, dict):
-        raise ValueError(f"engine {entry['name']!r}: 'extra_body' must be a JSON object")
-    env_map = entry.get("env", {})
-    if not isinstance(env_map, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env_map.items()):
-        raise ValueError(f"engine {entry['name']!r}: 'env' must be a string-to-string object")
+def _parse_optional_str(entry: dict[str, Any], key: str) -> str | None:
+    val = entry.get(key)
+    return val if isinstance(val, str) else None
+
+
+def _parse_str_dict(entry: dict[str, Any], key: str) -> dict[str, str]:
+    raw = entry.get(key, {})
+    if not isinstance(raw, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw.items()):
+        raise ValueError(f"engine {entry['name']!r}: '{key}' must be a string-to-string object")
+    return dict(raw)
+
+
+def _parse_optional_model_family(entry: dict[str, Any]) -> str | None:
     model_family = entry.get("model_family")
-    if model_family is not None and (not isinstance(model_family, str) or model_family not in MODEL_FOOTPRINT_SPECS):
+    if model_family is None:
+        return None
+    if not isinstance(model_family, str) or model_family not in MODEL_FOOTPRINT_SPECS:
         valid_fams = ", ".join(sorted(MODEL_FOOTPRINT_SPECS))
         raise ValueError(
             f"engine {entry['name']!r}: unsupported model_family {model_family!r} (expected one of: {valid_fams})"
         )
+    return model_family
+
+
+def _validate_required_str_fields(entry: dict[str, Any], keys: tuple[str, ...]) -> None:
+    for required in keys:
+        val = entry.get(required)
+        if not isinstance(val, str) or not val:
+            raise ValueError(f"engine entry missing non-empty string '{required}'")
+
+
+def _parse_engine_entry(entry: dict[str, Any]) -> EngineTarget:
+    _validate_required_str_fields(entry, ("name", "model", "url"))
+    extra_body = entry.get("extra_body", {})
+    if not isinstance(extra_body, dict):
+        raise ValueError(f"engine {entry['name']!r}: 'extra_body' must be a JSON object")
     return EngineTarget(
         name=entry["name"],
         model=entry["model"],
         url=entry["url"],
         cmd=_as_str_tuple(entry.get("cmd"), "cmd"),
         version_cmd=_as_str_tuple(entry.get("version_cmd"), "version_cmd"),
-        health_url=entry.get("health_url") if isinstance(entry.get("health_url"), str) else None,
-        metrics_url=entry.get("metrics_url") if isinstance(entry.get("metrics_url"), str) else None,
+        health_url=_parse_optional_str(entry, "health_url"),
+        metrics_url=_parse_optional_str(entry, "metrics_url"),
         scrape_warp_metrics=_parse_optional_bool(entry, "scrape_warp_metrics"),
-        api_key=entry.get("api_key") if isinstance(entry.get("api_key"), str) else None,
+        api_key=_parse_optional_str(entry, "api_key"),
         extra_body=dict(extra_body),
         quant_label=str(entry.get("quant_label", "")),
-        model_family=model_family,
+        model_family=_parse_optional_model_family(entry),
         active_weight_bytes_per_token=_parse_optional_pos_int(entry, "active_weight_bytes_per_token"),
-        quality_report_json=entry.get("quality_report_json")
-        if isinstance(entry.get("quality_report_json"), str)
-        else None,
+        quality_report_json=_parse_optional_str(entry, "quality_report_json"),
         startup_timeout_s=float(entry.get("startup_timeout_s", 180.0)),
-        cwd=entry.get("cwd") if isinstance(entry.get("cwd"), str) else None,
-        env=dict(env_map),
+        cwd=_parse_optional_str(entry, "cwd"),
+        env=_parse_str_dict(entry, "env"),
         pid=_parse_optional_pos_int(entry, "pid"),
     )
 
@@ -1336,7 +1353,7 @@ def _parse_optional_int_list(raw: object, name: str) -> tuple[int, ...] | None:
     raise ValueError(f"config '{name}' must be a list of positive integers")
 
 
-def _build_compete_config_from_args(args: argparse.Namespace) -> CompeteConfig:
+def _collect_cli_engines(args: argparse.Namespace) -> tuple[dict[str, Any], tuple[EngineTarget, ...]]:
     cfg_meta: dict[str, Any] = {}
     engines: list[EngineTarget] = []
     if args.config is not None:
@@ -1349,35 +1366,44 @@ def _build_compete_config_from_args(args: argparse.Namespace) -> CompeteConfig:
         )
     if len({e.name for e in engines}) != len(engines):
         raise ValueError("duplicate engine names across --config / --engine inputs")
+    return cfg_meta, tuple(engines)
 
-    scenario = args.scenario or (str(cfg_meta["scenario"]) if "scenario" in cfg_meta else "1")
+
+def _resolve_int_list_arg(
+    cli_raw: str | None,
+    flag: str,
+    cfg_meta: dict[str, Any],
+    key: str,
+) -> tuple[int, ...] | None:
+    if cli_raw is not None:
+        return _parse_int_csv(cli_raw, flag)
+    return _parse_optional_int_list(cfg_meta.get(key), key)
+
+
+def _resolve_str_arg(cli_val: str | None, cfg_meta: dict[str, Any], key: str) -> str | None:
+    if cli_val:
+        return cli_val
+    meta_val = cfg_meta.get(key)
+    return str(meta_val) if isinstance(meta_val, str) else None
+
+
+def _resolve_active_weight_bytes_arg(cli_val: int | None, cfg_meta: dict[str, Any]) -> int | None:
+    if cli_val is not None:
+        return cli_val
+    meta_val = cfg_meta.get("active_weight_bytes_per_token")
+    return int(meta_val) if isinstance(meta_val, int) and not isinstance(meta_val, bool) else None
+
+
+def _build_compete_config_from_args(args: argparse.Namespace) -> CompeteConfig:
+    cfg_meta, engines = _collect_cli_engines(args)
+    scenario = args.scenario or str(cfg_meta.get("scenario", "1"))
     include_spec = bool(args.include_speculative or cfg_meta.get("include_speculative", False))
-    prefill_lens = (
-        _parse_int_csv(args.prefill_lens, "prefill-lens")
-        if args.prefill_lens is not None
-        else _parse_optional_int_list(cfg_meta.get("prefill_lens"), "prefill_lens")
-    )
-    batches = (
-        _parse_int_csv(args.batches, "batches")
-        if args.batches is not None
-        else _parse_optional_int_list(cfg_meta.get("batches"), "batches")
-    )
     corpora = _parse_corpora_csv(args.corpora) if args.corpora is not None else None
     decode_tokens = (
         args.decode_tokens
         if args.decode_tokens is not None
         else int(cfg_meta.get("decode_tokens", DEFAULT_DECODE_TOKENS))
     )
-    baseline_engine = args.baseline_engine or (
-        str(cfg_meta["baseline_engine"]) if isinstance(cfg_meta.get("baseline_engine"), str) else None
-    )
-    model_family = args.model_family or (
-        str(cfg_meta["model_family"]) if isinstance(cfg_meta.get("model_family"), str) else None
-    )
-    active_weight_bytes = args.active_weight_bytes
-    if active_weight_bytes is None and isinstance(cfg_meta.get("active_weight_bytes_per_token"), int):
-        active_weight_bytes = int(cfg_meta["active_weight_bytes_per_token"])
-
     gddr7_bw_gbs = _resolve_gddr7_bw_gbs(
         args.gddr7_bw_gbs,
         args.l2_baseline,
@@ -1385,20 +1411,20 @@ def _build_compete_config_from_args(args: argparse.Namespace) -> CompeteConfig:
         no_probe=args.no_probe,
     )
     return CompeteConfig(
-        engines=tuple(engines),
+        engines=engines,
         scenario=scenario,
         include_speculative=include_spec,
-        prefill_lens=prefill_lens,
+        prefill_lens=_resolve_int_list_arg(args.prefill_lens, "prefill-lens", cfg_meta, "prefill_lens"),
         decode_tokens=decode_tokens,
-        batches=batches,
+        batches=_resolve_int_list_arg(args.batches, "batches", cfg_meta, "batches"),
         corpora=corpora,
         warmup=args.warmup,
         passes=args.passes,
         timeout_s=args.timeout,
-        baseline_engine=baseline_engine,
+        baseline_engine=_resolve_str_arg(args.baseline_engine, cfg_meta, "baseline_engine"),
         gddr7_bw_gbs=gddr7_bw_gbs,
-        model_family=model_family,
-        active_weight_bytes=active_weight_bytes,
+        model_family=_resolve_str_arg(args.model_family, cfg_meta, "model_family"),
+        active_weight_bytes=_resolve_active_weight_bytes_arg(args.active_weight_bytes, cfg_meta),
         device_index=args.device,
         no_nvml=args.no_nvml,
         vram_settle_tolerance_mib=args.vram_settle_tolerance_mib,

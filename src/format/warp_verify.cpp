@@ -435,52 +435,29 @@ void verify_meta_embed_and_readout(const nlohmann::json& doc,
     }
 }
 
-void verify_meta_drafter(const nlohmann::json& doc, std::span<const SectionEntry> active_sections,
-                         std::vector<std::string>& errors) {
-    const SectionEntry* drafter_sec = find_active_section(active_sections, kSectionDrafterMtp);
-    const auto drafter_it = doc.find("drafter");
-    const auto caps_it = doc.find("capabilities");
+bool has_valid_u64(const nlohmann::json& obj, std::string_view key, bool positive_only) {
+    const auto it = obj.find(key);
+    uint64_t val = 0ULL;
+    return it != obj.end() && parse_u64(*it, val) && (!positive_only || val > 0ULL);
+}
 
-    if (drafter_sec == nullptr) {
-        if (drafter_it != doc.end() && !drafter_it->is_null()) {
-            errors.emplace_back(
-                "meta section contains 'drafter' metadata without a 'drafter/mtp' section");
-        }
-        if (caps_it != doc.end() && caps_it->is_object()) {
-            if (const auto mtp_it = caps_it->find("mtp");
-                mtp_it != caps_it->end() && mtp_it->is_boolean() && mtp_it->get<bool>()) {
-                errors.emplace_back(
-                    "meta section capabilities.mtp is true without a 'drafter/mtp' section");
-            }
-        }
-        return;
-    }
-
-    if (caps_it != doc.end() && caps_it->is_object()) {
-        if (const auto mtp_it = caps_it->find("mtp");
-            mtp_it == caps_it->end() || !mtp_it->is_boolean() || !mtp_it->get<bool>()) {
-            errors.emplace_back(
-                "meta section capabilities.mtp must be true when 'drafter/mtp' section is present");
-        }
-    }
-
-    if (drafter_it == doc.end() || !drafter_it->is_object()) {
+void verify_meta_drafter_absent(const nlohmann::json& doc, std::vector<std::string>& errors) {
+    if (const auto drafter_it = doc.find("drafter");
+        drafter_it != doc.end() && !drafter_it->is_null()) {
         errors.emplace_back(
-            "meta section 'drafter' must be a JSON object when 'drafter/mtp' section is present");
-        return;
+            "meta section contains 'drafter' metadata without a 'drafter/mtp' section");
     }
-    const nlohmann::json& dr = *drafter_it;
+    if (const auto caps_it = doc.find("capabilities");
+        caps_it != doc.end() && caps_it->is_object()) {
+        if (const auto mtp_it = caps_it->find("mtp");
+            mtp_it != caps_it->end() && mtp_it->is_boolean() && mtp_it->get<bool>()) {
+            errors.emplace_back(
+                "meta section capabilities.mtp is true without a 'drafter/mtp' section");
+        }
+    }
+}
 
-    if (const auto type_it = dr.find("type");
-        type_it == dr.end() || !type_it->is_string() ||
-        type_it->get_ref<const std::string&>() != "frozen_kv_mtp") {
-        errors.emplace_back("meta section drafter.type must be 'frozen_kv_mtp'");
-    }
-    if (const auto mt_it = dr.find("model_type");
-        mt_it == dr.end() || !mt_it->is_string() || mt_it->get_ref<const std::string&>().empty()) {
-        errors.emplace_back("meta section drafter.model_type must be a non-empty string");
-    }
-
+void verify_meta_drafter_dims(const nlohmann::json& dr, std::vector<std::string>& errors) {
     constexpr std::array<std::string_view, 10> kPosU64Keys = {
         "hidden_size",
         "intermediate_size",
@@ -494,27 +471,28 @@ void verify_meta_drafter(const nlohmann::json& doc, std::span<const SectionEntry
         "sliding_window",
     };
     for (const std::string_view key : kPosU64Keys) {
-        const auto it = dr.find(key);
-        if (uint64_t val = 0ULL; it == dr.end() || !parse_u64(*it, val) || val == 0ULL) {
+        if (!has_valid_u64(dr, key, true)) {
             errors.push_back(
                 std::format("meta section drafter.{} must be a positive integer", key));
         }
     }
     for (const std::string_view key : {"target_swa_layer", "target_global_layer"}) {
-        const auto it = dr.find(key);
-        if (uint64_t val = 0ULL; it == dr.end() || !parse_u64(*it, val)) {
+        if (!has_valid_u64(dr, key, false)) {
             errors.push_back(
                 std::format("meta section drafter.{} must be a non-negative integer", key));
         }
     }
+}
 
-    const auto eps_it = dr.find("rms_norm_eps");
-    if (eps_it == dr.end() || eps_it->is_boolean() || !eps_it->is_number() ||
+void verify_meta_drafter_scalars_and_codecs(const nlohmann::json& dr,
+                                            std::vector<std::string>& errors) {
+    if (const auto eps_it = dr.find("rms_norm_eps");
+        eps_it == dr.end() || eps_it->is_boolean() || !eps_it->is_number() ||
         !std::isfinite(eps_it->get<double>()) || eps_it->get<double>() <= 0.0) {
         errors.emplace_back("meta section drafter.rms_norm_eps must be a finite positive number");
     }
-    const auto sc_it = dr.find("final_logit_softcapping");
-    if (sc_it == dr.end() || sc_it->is_boolean() || !sc_it->is_number() ||
+    if (const auto sc_it = dr.find("final_logit_softcapping");
+        sc_it == dr.end() || sc_it->is_boolean() || !sc_it->is_number() ||
         !std::isfinite(sc_it->get<double>()) || sc_it->get<double>() < 0.0) {
         errors.emplace_back(
             "meta section drafter.final_logit_softcapping must be a finite non-negative number");
@@ -533,6 +511,44 @@ void verify_meta_drafter(const nlohmann::json& doc, std::span<const SectionEntry
         lm_it->get_ref<const std::string&>() != warp_codec_name(WarpCodec::MXFP8)) {
         errors.emplace_back("meta section drafter.lm_head_codec must be 'MXFP8'");
     }
+}
+
+void verify_meta_drafter(const nlohmann::json& doc, std::span<const SectionEntry> active_sections,
+                         std::vector<std::string>& errors) {
+    if (find_active_section(active_sections, kSectionDrafterMtp) == nullptr) {
+        verify_meta_drafter_absent(doc, errors);
+        return;
+    }
+
+    if (const auto caps_it = doc.find("capabilities");
+        caps_it != doc.end() && caps_it->is_object()) {
+        if (const auto mtp_it = caps_it->find("mtp");
+            mtp_it == caps_it->end() || !mtp_it->is_boolean() || !mtp_it->get<bool>()) {
+            errors.emplace_back(
+                "meta section capabilities.mtp must be true when 'drafter/mtp' section is present");
+        }
+    }
+
+    const auto drafter_it = doc.find("drafter");
+    if (drafter_it == doc.end() || !drafter_it->is_object()) {
+        errors.emplace_back(
+            "meta section 'drafter' must be a JSON object when 'drafter/mtp' section is present");
+        return;
+    }
+    const nlohmann::json& dr = *drafter_it;
+
+    if (const auto type_it = dr.find("type");
+        type_it == dr.end() || !type_it->is_string() ||
+        type_it->get_ref<const std::string&>() != "frozen_kv_mtp") {
+        errors.emplace_back("meta section drafter.type must be 'frozen_kv_mtp'");
+    }
+    if (const auto mt_it = dr.find("model_type");
+        mt_it == dr.end() || !mt_it->is_string() || mt_it->get_ref<const std::string&>().empty()) {
+        errors.emplace_back("meta section drafter.model_type must be a non-empty string");
+    }
+
+    verify_meta_drafter_dims(dr, errors);
+    verify_meta_drafter_scalars_and_codecs(dr, errors);
 }
 
 void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,

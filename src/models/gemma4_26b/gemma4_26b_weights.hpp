@@ -115,43 +115,112 @@ struct Mxfp8WeightView {
     uint64_t k = 0;
 };
 
-struct Gemma4_26bLayerWeights {
-    const void* input_layernorm_w = nullptr;
-    const __nv_bfloat16* q_norm_w = nullptr;
-    const __nv_bfloat16* k_norm_w = nullptr;
-    const void* post_attn_norm_w = nullptr;
-    const void* pre_ffw_norm_w = nullptr;
-    const void* post_ffw_1_norm_w = nullptr;
-    const __nv_bfloat16* router_proj_bf16 = nullptr;
-    const void* router_scale = nullptr;
-    const void* router_per_expert_scale = nullptr;
-    const void* pre_ffw_2_norm_w = nullptr;
-    const void* post_ffw_2_norm_w = nullptr;
-    const void* post_ffw_norm_w = nullptr;
-    const void* layer_scalar = nullptr;
+struct NormWeightRef {
+    const void* ptr = nullptr;
+    kernels::WarpElemDType dtype = kernels::WarpElemDType::BF16;
+};
+
+struct AttnWeights {
     Int4WeightView qkv_or_qk_proj{};
     Int4WeightView o_proj{};
+    const __nv_bfloat16* q_norm_w = nullptr;
+    const __nv_bfloat16* k_norm_w = nullptr;
+};
+
+struct RouterWeights {
+    const __nv_bfloat16* proj_bf16 = nullptr;
+    const void* scale = nullptr;
+    const void* per_expert_scale = nullptr;
+    kernels::WarpElemDType scale_elem_dtype = kernels::WarpElemDType::BF16;
+    kernels::MoeScaleDtype scale_moe_dtype = kernels::MoeScaleDtype::BF16;
+    kernels::MoeScaleDtype per_expert_scale_dtype = kernels::MoeScaleDtype::BF16;
+};
+
+struct Gemma4_26bLayerWeights {
+    NormWeightRef input_layernorm{};
+    NormWeightRef post_attn_norm{};
+    NormWeightRef pre_ffw_norm{};
+    NormWeightRef post_ffw_1_norm{};
+    NormWeightRef pre_ffw_2_norm{};
+    NormWeightRef post_ffw_2_norm{};
+    NormWeightRef post_ffw_norm{};
+    NormWeightRef layer_scalar{};
+    AttnWeights attn{};
+    RouterWeights router{};
     Int4WeightView gate_up_proj{};
     Int4WeightView down_proj{};
     int group_idx = 0;
     bool is_global = false;
-    kernels::WarpElemDType input_layernorm_dtype = kernels::WarpElemDType::BF16;
-    kernels::WarpElemDType post_attn_norm_dtype = kernels::WarpElemDType::BF16;
-    kernels::WarpElemDType pre_ffw_norm_dtype = kernels::WarpElemDType::BF16;
-    kernels::WarpElemDType post_ffw_1_norm_dtype = kernels::WarpElemDType::BF16;
-    kernels::WarpElemDType router_scale_elem_dtype = kernels::WarpElemDType::BF16;
-    kernels::MoeScaleDtype router_scale_moe_dtype = kernels::MoeScaleDtype::BF16;
-    kernels::MoeScaleDtype router_per_expert_scale_dtype = kernels::MoeScaleDtype::BF16;
-    kernels::WarpElemDType pre_ffw_2_norm_dtype = kernels::WarpElemDType::BF16;
-    kernels::WarpElemDType post_ffw_2_norm_dtype = kernels::WarpElemDType::BF16;
-    kernels::WarpElemDType post_ffw_norm_dtype = kernels::WarpElemDType::BF16;
-    kernels::WarpElemDType layer_scalar_dtype = kernels::WarpElemDType::BF16;
 };
 
 struct DirectExpertsLoaderCtx;
 
 class Gemma4_26bWeights {
   public:
+    // Declaration order preserves CUDA teardown order (persistent scratches -> KV -> pinned ->
+    // dense) after MoeArena and copy_stream are torn down.
+    struct Arenas {
+        VirtualArena dense_arena;
+        VirtualArena embed_vram_arena;
+        PinnedWarpArena embed_pinned_arena;
+        PinnedWarpArena experts_pinned_arena;
+        KvArena swa_kv_arena;
+        KvArena global_kv_arena;
+
+        ScopedPersistentScratch swa_rope_lo_scratch;
+        ScopedPersistentScratch swa_rope_hi_scratch;
+        ScopedPersistentScratch global_rope_lo_scratch;
+        ScopedPersistentScratch global_rope_hi_scratch;
+        ScopedPersistentScratch d_expert_slot_scratch;
+        ScopedPersistentScratch d_online_counts_scratch;
+        ScopedPersistentScratch d_stream_ptrs_scratch;
+        ScopedPersistentScratch d_tma_bank_scratch;
+        ScopedPersistentScratch d_tma_slots_scratch;
+    };
+
+    struct ModelMeta {
+        WarpVocabTable vocab;
+        Gemma4_26bConfig config{};
+        scheduler::EngineModelInfo model_info{};
+        kernels::Int4GemmCalibration int4_cal{};
+        kernels::MoeDispatchCalibration moe_cal{};
+        kernels::MoeLayerGeometry moe_geom{};
+        MoeExpertBlobLayout moe_blob_layout{};
+        kernels::RopeTab swa_rope_tab{};
+        kernels::RopeTab global_rope_tab{};
+        CublasLtAlgoKey lm_head_key{};
+        CublasLtAlgoKey router_decode_key{};
+        CublasLtAlgoKey router_prefill_key{};
+        attn::AttnLayerConfig swa_attn_cfg{};
+        attn::AttnLayerConfig global_attn_cfg{};
+    };
+
+    struct TensorViews {
+        const __nv_bfloat16* embed_table = nullptr;
+        const void* final_norm_w = nullptr;
+        Mxfp8WeightView lm_head_mxfp8{};
+        const std::byte* lm_head_bf16 = nullptr;
+        std::vector<Gemma4_26bLayerWeights> layers;
+        std::vector<float> seed_frequencies;
+        kernels::WarpElemDType final_norm_dtype = kernels::WarpElemDType::BF16;
+        bool uses_mxfp8_lm_head = false;
+    };
+
+    struct MoeState {
+        cudaStream_t copy_stream = nullptr;
+        std::unique_ptr<MoeArena> moe_arena;
+        int32_t* d_expert_slot = nullptr;
+        uint32_t* d_online_counts = nullptr;
+        const void** d_stream_ptrs = nullptr;
+        kernels::MoeInt4SlotTmaDescs* d_tma_bank = nullptr;
+        kernels::MoeInt4SlotTmaDescs* d_tma_slots = nullptr;
+        size_t full_moe_pages = 0U;
+        size_t active_moe_pages = 0U;
+        int max_context_tokens = 0;
+        bool copy_stream_registered = false;
+        bool is_hybrid_elastic = true;
+    };
+
     [[nodiscard]] static Result<std::unique_ptr<Gemma4_26bWeights>>
     load(const Gemma4_26bOptions& options);
 
@@ -162,115 +231,46 @@ class Gemma4_26bWeights {
     Gemma4_26bWeights(Gemma4_26bWeights&&) = delete;
     Gemma4_26bWeights& operator=(Gemma4_26bWeights&&) = delete;
 
-    [[nodiscard]] const WarpFile& warp_file() const noexcept { return warp_file_; }
-    [[nodiscard]] const Gemma4_26bConfig& config() const noexcept { return config_; }
-    [[nodiscard]] const scheduler::EngineModelInfo& model_info() const noexcept {
-        return model_info_;
-    }
-    [[nodiscard]] const WarpVocabTable& vocab() const noexcept { return vocab_; }
-    [[nodiscard]] const warp_prober_result_t& prober_result() const noexcept {
-        return runtime_->prober_result();
-    }
-    [[nodiscard]] const kernels::Int4GemmCalibration& int4_cal() const noexcept {
-        return int4_cal_;
-    }
-    [[nodiscard]] const kernels::MoeDispatchCalibration& moe_cal() const noexcept {
-        return moe_cal_;
-    }
-    [[nodiscard]] const kernels::MoeLayerGeometry& moe_geom() const noexcept { return moe_geom_; }
-    [[nodiscard]] const MoeExpertBlobLayout& moe_blob_layout() const noexcept {
-        return moe_blob_layout_;
-    }
-    [[nodiscard]] const attn::AttnLayerConfig& swa_attn_cfg() const noexcept {
-        return swa_attn_cfg_;
-    }
-    [[nodiscard]] const attn::AttnLayerConfig& global_attn_cfg() const noexcept {
-        return global_attn_cfg_;
-    }
-    [[nodiscard]] const kernels::RopeTab& swa_rope_tab() const noexcept { return swa_rope_tab_; }
-    [[nodiscard]] const kernels::RopeTab& global_rope_tab() const noexcept {
-        return global_rope_tab_;
-    }
-
     [[nodiscard]] core::PipelineARuntime& runtime() noexcept { return *runtime_; }
-    [[nodiscard]] PhysicalPageReservoir& reservoir() noexcept { return runtime_->reservoir(); }
-    [[nodiscard]] StreamQuiescer& quiescer() noexcept { return runtime_->quiescer(); }
-    [[nodiscard]] CudaGraphsPoolBudget& graphs_budget() noexcept {
-        return runtime_->graphs_budget();
-    }
-    [[nodiscard]] KvArena& swa_kv_arena() noexcept { return swa_kv_arena_; }
-    [[nodiscard]] const KvArena& swa_kv_arena() const noexcept { return swa_kv_arena_; }
-    [[nodiscard]] KvArena& global_kv_arena() noexcept { return global_kv_arena_; }
-    [[nodiscard]] const KvArena& global_kv_arena() const noexcept { return global_kv_arena_; }
-    [[nodiscard]] ScratchArena& scratch_arena() noexcept { return runtime_->scratch_arena(); }
-
-    [[nodiscard]] CublasLtPipelineState& cublaslt_pipeline() noexcept {
-        return runtime_->cublaslt_pipeline();
-    }
-    [[nodiscard]] CublasLtExecutor& cublaslt_executor() noexcept {
-        return runtime_->cublaslt_executor();
-    }
-    [[nodiscard]] const CublasLtAlgoKey& lm_head_key() const noexcept { return lm_head_key_; }
-    [[nodiscard]] const CublasLtAlgoKey& router_decode_key() const noexcept {
-        return router_decode_key_;
-    }
-    [[nodiscard]] const CublasLtAlgoKey& router_prefill_key() const noexcept {
-        return router_prefill_key_;
-    }
-
-    [[nodiscard]] const __nv_bfloat16* embed_table() const noexcept { return embed_table_; }
-    [[nodiscard]] const void* final_norm_w() const noexcept { return final_norm_w_; }
-    [[nodiscard]] kernels::WarpElemDType final_norm_dtype() const noexcept {
-        return final_norm_dtype_;
-    }
-    [[nodiscard]] bool uses_mxfp8_lm_head() const noexcept { return uses_mxfp8_lm_head_; }
-    [[nodiscard]] const Mxfp8WeightView& lm_head_mxfp8() const noexcept { return lm_head_mxfp8_; }
-    [[nodiscard]] const std::byte* lm_head_bf16() const noexcept { return lm_head_bf16_; }
-    [[nodiscard]] const std::vector<Gemma4_26bLayerWeights>& layers() const noexcept {
-        return layers_;
-    }
-    [[nodiscard]] int max_context_tokens() const noexcept { return max_context_tokens_; }
+    [[nodiscard]] const WarpFile& warp_file() const noexcept { return warp_file_; }
+    [[nodiscard]] const ModelMeta& meta() const noexcept { return meta_; }
+    [[nodiscard]] const TensorViews& tensors() const noexcept { return tensors_; }
+    [[nodiscard]] Arenas& arenas() noexcept { return arenas_; }
+    [[nodiscard]] const Arenas& arenas() const noexcept { return arenas_; }
+    [[nodiscard]] MoeState& moe() noexcept { return moe_; }
+    [[nodiscard]] const MoeState& moe() const noexcept { return moe_; }
 
     // MoE residency, streams, and persistent metadata views.
-    [[nodiscard]] bool is_hybrid_elastic() const noexcept { return is_hybrid_elastic_; }
-    [[nodiscard]] MoeArena* moe_arena() noexcept { return moe_arena_.get(); }
-    [[nodiscard]] const MoeArena* moe_arena() const noexcept { return moe_arena_.get(); }
-    [[nodiscard]] cudaStream_t copy_stream() const noexcept { return copy_stream_; }
     [[nodiscard]] const void* va_moe_base() const noexcept {
-        if (!moe_arena_) {
+        if (!moe_.moe_arena) {
             return nullptr;
         }
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
         return reinterpret_cast<const void*>(
-            static_cast<uintptr_t>(moe_arena_->virtual_arena().base_va()));
+            static_cast<uintptr_t>(moe_.moe_arena->virtual_arena().base_va()));
     }
-    [[nodiscard]] int32_t* d_expert_slot_all() const noexcept { return d_expert_slot_; }
     [[nodiscard]] const int32_t* d_expert_slot_layer(int layer) const noexcept {
-        return d_expert_slot_ +
-               (static_cast<size_t>(layer) * static_cast<size_t>(config_.dims.num_experts));
+        return moe_.d_expert_slot +
+               (static_cast<size_t>(layer) * static_cast<size_t>(meta_.config.dims.num_experts));
     }
-    [[nodiscard]] uint32_t* d_online_counts_all() const noexcept { return d_online_counts_; }
     [[nodiscard]] uint32_t* d_online_counts_layer(int layer) const noexcept {
-        return d_online_counts_ +
-               (static_cast<size_t>(layer) * static_cast<size_t>(config_.dims.num_experts));
+        return moe_.d_online_counts +
+               (static_cast<size_t>(layer) * static_cast<size_t>(meta_.config.dims.num_experts));
     }
     [[nodiscard]] const void** d_stream_ptrs_bank(uint32_t bank) const noexcept {
-        return d_stream_ptrs_ +
-               (static_cast<size_t>(bank) * static_cast<size_t>(config_.dims.num_experts));
+        return moe_.d_stream_ptrs +
+               (static_cast<size_t>(bank) * static_cast<size_t>(meta_.config.dims.num_experts));
     }
     [[nodiscard]] kernels::MoeInt4SlotTmaDescs* d_tma_bank(uint32_t bank) const noexcept {
-        return d_tma_bank_ +
-               (static_cast<size_t>(bank) * static_cast<size_t>(config_.dims.num_experts));
-    }
-    [[nodiscard]] const kernels::MoeInt4SlotTmaDescs* d_tma_slots() const noexcept {
-        return d_tma_slots_;
+        return moe_.d_tma_bank +
+               (static_cast<size_t>(bank) * static_cast<size_t>(meta_.config.dims.num_experts));
     }
     [[nodiscard]] kernels::CpuMoeLayerView cpu_layer_view(int layer) const noexcept {
         return kernels::CpuMoeLayerView{
-            .layout = moe_blob_layout_,
-            .host_experts_base = moe_arena_
-                                     ? moe_arena_->host_expert_ptr(static_cast<uint32_t>(layer), 0U)
-                                     : nullptr,
+            .layout = meta_.moe_blob_layout,
+            .host_experts_base =
+                moe_.moe_arena ? moe_.moe_arena->host_expert_ptr(static_cast<uint32_t>(layer), 0U)
+                               : nullptr,
             .host_experts_scales = nullptr,
         };
     }
@@ -294,66 +294,15 @@ class Gemma4_26bWeights {
     explicit Gemma4_26bWeights(PrivateTag) noexcept;
 
   private:
+    // Teardown order (reverse of declaration, after ~Gemma4_26bWeights resets moe_.moe_arena and
+    // copy_stream): moe_ -> tensors_ -> meta_ -> arenas_ -> direct_loader_ctx_ -> warp_file_.
     core::PipelineARuntime* runtime_ = nullptr;
     WarpFile warp_file_;
     std::unique_ptr<DirectExpertsLoaderCtx> direct_loader_ctx_;
-
-    VirtualArena dense_arena_;
-    VirtualArena embed_vram_arena_;
-    PinnedWarpArena embed_pinned_arena_;
-    PinnedWarpArena experts_pinned_arena_;
-    KvArena swa_kv_arena_;
-    KvArena global_kv_arena_;
-
-    ScopedPersistentScratch swa_rope_lo_scratch_;
-    ScopedPersistentScratch swa_rope_hi_scratch_;
-    ScopedPersistentScratch global_rope_lo_scratch_;
-    ScopedPersistentScratch global_rope_hi_scratch_;
-    ScopedPersistentScratch d_expert_slot_scratch_;
-    ScopedPersistentScratch d_online_counts_scratch_;
-    ScopedPersistentScratch d_stream_ptrs_scratch_;
-    ScopedPersistentScratch d_tma_bank_scratch_;
-    ScopedPersistentScratch d_tma_slots_scratch_;
-
-    cudaStream_t copy_stream_ = nullptr;
-    bool copy_stream_registered_ = false;
-    std::unique_ptr<MoeArena> moe_arena_;
-
-    CublasLtAlgoKey lm_head_key_{};
-    CublasLtAlgoKey router_decode_key_{};
-    CublasLtAlgoKey router_prefill_key_{};
-
-    WarpVocabTable vocab_;
-    Gemma4_26bConfig config_{};
-    scheduler::EngineModelInfo model_info_{};
-    kernels::Int4GemmCalibration int4_cal_{};
-    kernels::MoeDispatchCalibration moe_cal_{};
-    kernels::MoeLayerGeometry moe_geom_{};
-    MoeExpertBlobLayout moe_blob_layout_{};
-    attn::AttnLayerConfig swa_attn_cfg_{};
-    attn::AttnLayerConfig global_attn_cfg_{};
-    kernels::RopeTab swa_rope_tab_{};
-    kernels::RopeTab global_rope_tab_{};
-
-    const __nv_bfloat16* embed_table_ = nullptr;
-    const void* final_norm_w_ = nullptr;
-    kernels::WarpElemDType final_norm_dtype_ = kernels::WarpElemDType::BF16;
-    bool uses_mxfp8_lm_head_ = false;
-    Mxfp8WeightView lm_head_mxfp8_{};
-    const std::byte* lm_head_bf16_ = nullptr;
-    std::vector<Gemma4_26bLayerWeights> layers_;
-    std::vector<float> seed_frequencies_;
-
-    int32_t* d_expert_slot_ = nullptr;
-    uint32_t* d_online_counts_ = nullptr;
-    const void** d_stream_ptrs_ = nullptr;
-    kernels::MoeInt4SlotTmaDescs* d_tma_bank_ = nullptr;
-    kernels::MoeInt4SlotTmaDescs* d_tma_slots_ = nullptr;
-
-    int max_context_tokens_ = 0;
-    bool is_hybrid_elastic_ = true;
-    size_t full_moe_pages_ = 0U;
-    size_t active_moe_pages_ = 0U;
+    Arenas arenas_;
+    ModelMeta meta_;
+    TensorViews tensors_;
+    MoeState moe_;
 };
 
 } // namespace warp::models::gemma4_26b

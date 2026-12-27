@@ -824,6 +824,46 @@ warp_status_t Gemma4_12bBackend::reconfigure(const scheduler::SchedulerConfig& n
     return WARP_OK;
 }
 
+scheduler::BackendAttnGeometry Gemma4_12bBackend::attn_geometry() const noexcept {
+    const Gemma4_12bConfig& mc = weights_->config();
+    return scheduler::BackendAttnGeometry{
+        .swa_attn_config = &weights_->swa_attn_cfg(),
+        .global_attn_config = &weights_->global_attn_cfg(),
+        .num_swa_layers = mc.num_swa_layers,
+        .num_global_layers = mc.num_global_layers,
+        .final_logit_softcap = mc.final_logit_softcapping,
+        .supports_full_resident_graphs = true,
+    };
+}
+
+scheduler::BackendRuntimeRefs Gemma4_12bBackend::runtime_refs() noexcept {
+    return scheduler::BackendRuntimeRefs{
+        .swa_kv_arena = &weights_->swa_kv_arena(),
+        .global_kv_arena = &weights_->global_kv_arena(),
+        .scratch_arena = &weights_->scratch_arena(),
+        .reservoir = &weights_->reservoir(),
+        .quiescer = &weights_->quiescer(),
+        .graphs_budget = &weights_->graphs_budget(),
+        .prober_result = &weights_->prober_result(),
+    };
+}
+
+scheduler::BackendOutputBuffers Gemma4_12bBackend::output_buffers() noexcept {
+    return scheduler::BackendOutputBuffers{
+        .d_decode_logits = d_decode_logits_,
+        .d_prefill_norm = static_cast<uint16_t*>(static_cast<void*>(d_norm_bf16_)),
+        .max_logits_rows = max_logits_rows_,
+    };
+}
+
+scheduler::BackendMemoryStats Gemma4_12bBackend::memory_stats() const noexcept {
+    return scheduler::BackendMemoryStats{
+        .persistent_scratch_bytes = weights_->persistent_scratch_bytes(),
+        .vram_drafter_bytes =
+            (weights_->drafter() != nullptr) ? weights_->drafter()->vram_bytes() : 0ULL,
+    };
+}
+
 Result<std::unique_ptr<scheduler::PipeAEngineFacade>>
 create_gemma4_12b_engine(const Gemma4_12bOptions& options,
                          const scheduler::RunnerTraceHooks* trace_hooks) {

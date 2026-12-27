@@ -70,6 +70,13 @@ struct SpeculativeKvSnapshot {
     std::vector<SwaSlotRecord> swa_slots;
 };
 
+struct PrefixCacheGeometry {
+    int align_tokens = 64;
+    int swa_blocks_per_super = 0;
+    int global_blocks_per_super = 0;
+    int swa_ring_blocks = 0;
+};
+
 struct PrefixCacheStats {
     size_t global_cached_groups = 0U;
     size_t global_pinned_groups = 0U;
@@ -77,6 +84,9 @@ struct PrefixCacheStats {
     size_t swa_cached_groups = 0U;
     size_t swa_pinned_groups = 0U;
     size_t swa_lru_groups = 0U;
+    size_t swa_pinned_blocks = 0U;
+    size_t global_pinned_blocks = 0U;
+    size_t pinned_blocks = 0U;
     uint64_t swa_evictions = 0ULL;
     uint64_t global_evictions = 0ULL;
 };
@@ -154,18 +164,12 @@ class PrefixCache {
     [[nodiscard]] size_t reclaimable_unpinned_swa_blocks() const noexcept;
     [[nodiscard]] size_t reclaimable_unpinned_global_blocks() const noexcept;
     [[nodiscard]] size_t reclaimable_unpinned_blocks() const noexcept;
-    [[nodiscard]] size_t pinned_swa_blocks() const noexcept;
-    [[nodiscard]] size_t pinned_global_blocks() const noexcept;
-    [[nodiscard]] size_t pinned_blocks() const noexcept;
 
     [[nodiscard]] const PrefixCacheConfig& config() const noexcept { return config_; }
-    [[nodiscard]] int align_tokens() const noexcept { return align_tokens_; }
-    [[nodiscard]] int swa_blocks_per_super() const noexcept { return swa_blocks_per_super_; }
-    [[nodiscard]] int global_blocks_per_super() const noexcept { return global_blocks_per_super_; }
-    [[nodiscard]] int swa_ring_blocks() const noexcept { return swa_ring_blocks_; }
+    [[nodiscard]] const PrefixCacheGeometry& geometry() const noexcept { return geometry_; }
+    [[nodiscard]] int align_tokens() const noexcept { return geometry_.align_tokens; }
+    [[nodiscard]] int swa_ring_blocks() const noexcept { return geometry_.swa_ring_blocks; }
     [[nodiscard]] PrefixCacheStats stats() const noexcept;
-    [[nodiscard]] KvArena& swa_arena() noexcept { return swa_arena_; }
-    [[nodiscard]] KvArena& global_arena() noexcept { return global_arena_; }
     [[nodiscard]] const KvArena& swa_arena() const noexcept { return swa_arena_; }
     [[nodiscard]] const KvArena& global_arena() const noexcept { return global_arena_; }
 
@@ -186,10 +190,7 @@ class PrefixCache {
     PrefixCacheConfig config_{};
     KvArena& swa_arena_;
     KvArena& global_arena_;
-    int align_tokens_ = 64;
-    int swa_blocks_per_super_ = 0;
-    int global_blocks_per_super_ = 0;
-    int swa_ring_blocks_ = 0;
+    PrefixCacheGeometry geometry_{};
 
     GroupMap global_map_;
     LruList global_lru_;

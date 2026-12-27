@@ -663,8 +663,8 @@ TEST(WarpEvalGpuTest, Gemma4_26bHybridForcedScoreAndDistributionAgreement) {
         EXPECT_TRUE(hyb_fs_sum.passed) << hyb_fs_sum.error;
         ASSERT_TRUE(hyb_fs_sum.forced_score.has_value());
         EXPECT_LT(hyb_fs_sum.forced_score->abs_delta_nats.mean, kStrictNatsGate);
-        EXPECT_GT(hyb_fs_sum.metrics.moe_cpu_time_us, 0ULL);
-        EXPECT_GT(hyb_fs_sum.metrics.moe_gpu_time_us, 0ULL);
+        EXPECT_GT(hyb_fs_sum.metrics.moe.cpu_time_us, 0ULL);
+        EXPECT_GT(hyb_fs_sum.metrics.moe.gpu_time_us, 0ULL);
 
         // 1c) Cross-regime self-reference (--chunk-sizes 1 --ref-chunk-size 512) on natural prose.
         const std::vector<int32_t> base_prompt = build_prose_prompt(vocab);

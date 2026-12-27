@@ -76,7 +76,7 @@ struct SlotPolicySnapshot {
 // recovery probes, and strict exclusion of grammar-mutated windows from EWMA / K updates.
 class DraftPolicy {
   public:
-    explicit DraftPolicy(DraftPolicyConfig config = {});
+    explicit DraftPolicy(const DraftPolicyConfig& config = {});
 
     DraftPolicy(const DraftPolicy&) = delete;
     DraftPolicy& operator=(const DraftPolicy&) = delete;
@@ -84,7 +84,8 @@ class DraftPolicy {
     DraftPolicy& operator=(DraftPolicy&&) = delete;
     ~DraftPolicy() = default;
 
-    [[nodiscard]] static Result<std::unique_ptr<DraftPolicy>> create(DraftPolicyConfig config);
+    [[nodiscard]] static Result<std::unique_ptr<DraftPolicy>>
+    create(const DraftPolicyConfig& config);
 
     [[nodiscard]] DraftDecision choose_draft(const DraftPolicyRequest& request,
                                              const SuffixDrafter* suffix_drafter) noexcept;
@@ -112,6 +113,12 @@ class DraftPolicy {
     [[nodiscard]] warp_speculative_mode_t effective_mode_unlocked() const noexcept;
     [[nodiscard]] int compute_optimal_neural_k_unlocked(float tau_neural, int max_k,
                                                         int active_batch_size) const noexcept;
+    [[nodiscard]] DraftDecision select_suffix_decision_unlocked(SlotPolicyState& slot,
+                                                                const DraftProposal& suffix_prop,
+                                                                bool neural_allowed,
+                                                                int neural_k) const noexcept;
+    [[nodiscard]] DraftDecision select_neural_decision_unlocked(SlotPolicyState& slot, int neural_k,
+                                                                int max_k) const noexcept;
     void init_slot_unlocked(SlotPolicyState& slot) const noexcept;
 
     mutable std::mutex mu_;

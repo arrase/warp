@@ -1616,6 +1616,55 @@ def _compute_model_mbu(
     return compute_decode_mbu_pct(query.tok_s_p50, ctx.gddr7_bw_gbs, weight_bytes, kv_per_seq, query.batch_size)
 
 
+def _baseline_step_tok_s(base_case: dict[str, Any], base_p50: float) -> float:
+    base_extras = base_case.get("extras")
+    if not isinstance(base_extras, dict):
+        return base_p50
+    base_tau = base_extras.get("tokens_per_verify_step")
+    if isinstance(base_tau, (int, float)) and not isinstance(base_tau, bool) and base_tau > 1.0:
+        return base_p50 / float(base_tau)
+    return base_p50
+
+
+def _scale_baseline_case_mbu(
+    base_case: dict[str, Any],
+    *,
+    base_bw: float,
+    tok_s_p50: float,
+    gddr7_bw_gbs: float,
+) -> float | None:
+    base_mbu = base_case.get("mbu_pct")
+    base_p50 = base_case.get("p50")
+    if not (isinstance(base_mbu, (int, float)) and isinstance(base_p50, (int, float))):
+        return None
+    if base_mbu <= 0.0 or base_p50 <= 0.0:
+        return None
+    base_step_tok_s = _baseline_step_tok_s(base_case, float(base_p50))
+    return float(base_mbu) * (tok_s_p50 / base_step_tok_s) * (base_bw / gddr7_bw_gbs)
+
+
+def _scale_l2_baseline_mbu(
+    l2_baseline: dict[str, Any],
+    query: _MbuQuery,
+    gddr7_bw_gbs: float,
+) -> float | None:
+    base_bw = _extract_gddr7_bw(l2_baseline)
+    if base_bw <= 0.0:
+        return None
+    for base_case in l2_baseline.get("cases", ()):
+        if not isinstance(base_case, dict) or base_case.get("id") != query.l2_case_id:
+            continue
+        scaled = _scale_baseline_case_mbu(
+            base_case,
+            base_bw=base_bw,
+            tok_s_p50=query.tok_s_p50,
+            gddr7_bw_gbs=gddr7_bw_gbs,
+        )
+        if scaled is not None:
+            return scaled
+    return None
+
+
 def _resolve_case_mbu(
     ctx: _RunContext,
     query: _MbuQuery,
@@ -1623,29 +1672,10 @@ def _resolve_case_mbu(
 ) -> float | None:
     if ctx.gddr7_bw_gbs <= 0.0 or query.tok_s_p50 <= 0.0:
         return None
-
     if ctx.l2_baseline is not None:
-        base_bw = _extract_gddr7_bw(ctx.l2_baseline)
-        for base_case in ctx.l2_baseline.get("cases", ()):
-            if isinstance(base_case, dict) and base_case.get("id") == query.l2_case_id:
-                base_mbu = base_case.get("mbu_pct")
-                base_p50 = base_case.get("p50")
-                if (
-                    isinstance(base_mbu, (int, float))
-                    and isinstance(base_p50, (int, float))
-                    and base_mbu > 0.0
-                    and base_p50 > 0.0
-                    and base_bw > 0.0
-                ):
-                    base_extras = base_case.get("extras")
-                    base_tau = base_extras.get("tokens_per_verify_step") if isinstance(base_extras, dict) else None
-                    base_step_tok_s = (
-                        float(base_p50) / float(base_tau)
-                        if isinstance(base_tau, (int, float)) and not isinstance(base_tau, bool) and base_tau > 1.0
-                        else float(base_p50)
-                    )
-                    return float(base_mbu) * (query.tok_s_p50 / base_step_tok_s) * (base_bw / ctx.gddr7_bw_gbs)
-
+        scaled = _scale_l2_baseline_mbu(ctx.l2_baseline, query, ctx.gddr7_bw_gbs)
+        if scaled is not None:
+            return scaled
     return _compute_model_mbu(ctx, query, metrics_text)
 
 

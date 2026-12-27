@@ -229,9 +229,10 @@ def _resolve_shard_file(input_root: Path, rel_name: str) -> Path:
     resolved = _resolve_candidate_path(input_root, rel_name, "weight_map")
     if resolved.is_relative_to(input_root):
         return resolved
-    blobs_dir = input_root.parent.parent / "blobs"
-    if input_root.parent.name == "snapshots" and blobs_dir.is_dir() and resolved.is_relative_to(blobs_dir.resolve()):
-        return resolved
+    if input_root.parent.name == "snapshots":
+        for blobs_dir in (input_root.parent.parent / "blobs", input_root.parent.parent.parent / "blobs"):
+            if blobs_dir.is_dir() and resolved.is_relative_to(blobs_dir.resolve()):
+                return resolved
     raise GoldenError(f"file path {rel_name!r} escapes weight_map directory")
 
 

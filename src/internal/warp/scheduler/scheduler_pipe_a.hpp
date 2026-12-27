@@ -58,7 +58,7 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     [[nodiscard]] const EngineModelInfo& model_info() const override;
     [[nodiscard]] const sampling::ReasoningDialect& dialect() const override;
     [[nodiscard]] int max_logits_rows() const noexcept override {
-        return backend_->max_logits_rows();
+        return backend_->output_buffers().max_logits_rows;
     }
 
     [[nodiscard]] warp_status_t reconfigure(const SchedulerConfig& new_cfg,
@@ -73,19 +73,10 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     [[nodiscard]] size_t evict_unpinned_kv_pages(size_t target_pages) override;
     [[nodiscard]] warp_status_t set_kv_max_pages(size_t new_swa_max_pages,
                                                  size_t new_global_max_pages) override;
-    [[nodiscard]] uint64_t kv_swa_mapped_bytes() const noexcept override;
-    [[nodiscard]] uint64_t kv_global_mapped_bytes() const noexcept override;
-    [[nodiscard]] uint64_t kv_budget_bytes() const noexcept override;
-    [[nodiscard]] uint64_t graphs_reserved_bytes() const noexcept override;
-    [[nodiscard]] uint64_t persistent_scratch_bytes() const noexcept override;
-    [[nodiscard]] uint64_t pinned_staging_bytes() const noexcept override;
+    [[nodiscard]] EngineMemorySnapshot memory_snapshot() const noexcept override;
     [[nodiscard]] SchedulerConfig active_config() const noexcept override { return config_; }
     [[nodiscard]] std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept override;
     [[nodiscard]] warp::MoeArena* moe_arena() noexcept override;
-    [[nodiscard]] uint64_t vram_moe_bytes() const noexcept override;
-    [[nodiscard]] uint32_t moe_hot_experts() const noexcept override;
-    [[nodiscard]] uint32_t moe_total_experts() const noexcept override;
-    [[nodiscard]] uint64_t vram_drafter_bytes() const noexcept override;
     [[nodiscard]] warp_speculative_mode_t active_speculative_mode() const noexcept override;
 
     // Speculative verification test controls and policy inspection helpers.

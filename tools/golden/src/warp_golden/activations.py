@@ -21,12 +21,11 @@ from warp_golden.package import (
     FINAL_NORM_TENSOR,
     GEMMA4_12B_NUM_LAYERS,
     GEMMA4_12B_REPRESENTATIVE_LAYERS,
-    INDEX_SAFETENSORS_FILENAME,
     MODEL_PREFIX,
     REQUIRED_LAYER_SUFFIXES,
-    SINGLE_SAFETENSORS_FILENAME,
     V_PROJ_SUFFIX,
     GoldenError,
+    load_checkpoint_weight_map,
     load_json_object,
     write_package,
 )
@@ -1483,55 +1482,9 @@ def run_gemma4_target_forward(  # noqa: PLR0913
     )
 
 
-def _resolve_gemma4_shard_file(input_root: Path, rel_name: str) -> Path:
-    if not rel_name or "\x00" in rel_name:
-        raise GoldenError(f"invalid relative file path {rel_name!r} in weight_map")
-    rel_path = Path(rel_name)
-    if rel_path.is_absolute() or ".." in rel_path.parts:
-        raise GoldenError(f"invalid relative file path {rel_name!r} in weight_map")
-    try:
-        resolved = (input_root / rel_path).resolve()
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise GoldenError(f"failed to resolve file path {rel_name!r} in weight_map: {exc}") from exc
-    if resolved.is_relative_to(input_root):
-        return resolved
-    if input_root.parent.name == "snapshots":
-        for blobs_dir in (input_root.parent.parent / "blobs", input_root.parent.parent.parent / "blobs"):
-            if blobs_dir.is_dir() and resolved.is_relative_to(blobs_dir.resolve()):
-                return resolved
-    raise GoldenError(f"file path {rel_name!r} escapes weight_map directory")
-
-
 def load_gemma4_weight_map(input_root: Path) -> dict[str, Path]:
     """Load safetensors weight_map supporting both repo-local and shared HF hub/blobs symlinks."""
-    index_path = input_root / INDEX_SAFETENSORS_FILENAME
-    if index_path.is_file():
-        index_doc = load_json_object(index_path, "safetensors index")
-        raw_map = index_doc.get("weight_map")
-        if not isinstance(raw_map, dict) or not raw_map:
-            raise GoldenError(f"{index_path.name} 'weight_map' must be a non-empty object")
-        resolved_shards: dict[str, Path] = {}
-        weight_map: dict[str, Path] = {}
-        for tensor_name, rel_shard in raw_map.items():
-            if not isinstance(tensor_name, str) or not tensor_name:
-                raise GoldenError(f"{index_path.name} 'weight_map' keys must be non-empty strings")
-            if not isinstance(rel_shard, str):
-                raise GoldenError(f"{index_path.name} shard path for '{tensor_name}' must be a string")
-            shard_path = resolved_shards.get(rel_shard)
-            if shard_path is None:
-                shard_path = _resolve_gemma4_shard_file(input_root, rel_shard)
-                resolved_shards[rel_shard] = shard_path
-            weight_map[tensor_name] = shard_path
-        return weight_map
-
-    single_path = input_root / SINGLE_SAFETENSORS_FILENAME
-    if single_path.is_file():
-        try:
-            with safe_open(str(single_path), framework="numpy") as reader:
-                return dict.fromkeys(reader.keys(), single_path)
-        except SafetensorError as exc:
-            raise GoldenError(f"invalid safetensors file '{single_path.name}': {exc}") from exc
-    raise GoldenError(f"missing {SINGLE_SAFETENSORS_FILENAME} or {INDEX_SAFETENSORS_FILENAME} in {input_root}")
+    return load_checkpoint_weight_map(input_root)
 
 
 def capture_activations_package(  # noqa: PLR0913
@@ -1679,6 +1632,27 @@ def _finalize_lm_head_result(
     )
 
 
+def _init_lm_head_eval_buffers(
+    seq_len: int,
+    vocab_size: int,
+    target_ids: np.ndarray,
+    logit_start: int | None,
+) -> tuple[np.ndarray | None, _LmHeadAccumulator]:
+    num_targets = int(target_ids.shape[0])
+    lm_head_logits = (
+        np.empty((seq_len - logit_start, vocab_size), dtype=np.float32) if logit_start is not None else None
+    )
+    acc = _LmHeadAccumulator(
+        target_ids=target_ids,
+        lse_max=np.full(num_targets, -np.inf, dtype=np.float64),
+        lse_sum=np.zeros(num_targets, dtype=np.float64),
+        target_logits=np.empty(num_targets, dtype=np.float64),
+        best_val=np.full(num_targets, -np.inf, dtype=np.float32),
+        best_id=np.zeros(num_targets, dtype=np.int32),
+    )
+    return lm_head_logits, acc
+
+
 def _eval_lm_head_streaming(  # noqa: PLR0913
     weight_map: dict[str, Path],
     lm_head_in_bf16: np.ndarray,
@@ -1697,18 +1671,7 @@ def _eval_lm_head_streaming(  # noqa: PLR0913
         reader = _open_shard(stack, shard_path)
         tensor_slice = reader.get_slice(EMBED_TOKENS_TENSOR)
         vocab_size = _validate_embed_slice(tensor_slice, hidden_size)
-
-        lm_head_logits = (
-            np.empty((seq_len - logit_start, vocab_size), dtype=np.float32) if logit_start is not None else None
-        )
-        acc = _LmHeadAccumulator(
-            target_ids=target_ids,
-            lse_max=np.full(num_targets, -np.inf, dtype=np.float64),
-            lse_sum=np.zeros(num_targets, dtype=np.float64),
-            target_logits=np.empty(num_targets, dtype=np.float64),
-            best_val=np.full(num_targets, -np.inf, dtype=np.float32),
-            best_id=np.zeros(num_targets, dtype=np.int32),
-        )
+        lm_head_logits, acc = _init_lm_head_eval_buffers(seq_len, vocab_size, target_ids, logit_start)
 
         for v_start in range(0, vocab_size, vocab_chunk_size):
             v_end = min(v_start + vocab_chunk_size, vocab_size)
@@ -1754,17 +1717,7 @@ def _eval_lm_head_streaming_cuda(  # noqa: PLR0913
             vocab_size = _validate_embed_slice(tensor_slice, hidden_size)
 
             lm_in_gpu = _TORCH.from_numpy(lm_head_in_bf16.astype(np.float32)).to(device)
-            lm_head_logits = (
-                np.empty((seq_len - logit_start, vocab_size), dtype=np.float32) if logit_start is not None else None
-            )
-            acc = _LmHeadAccumulator(
-                target_ids=target_ids,
-                lse_max=np.full(num_targets, -np.inf, dtype=np.float64),
-                lse_sum=np.zeros(num_targets, dtype=np.float64),
-                target_logits=np.empty(num_targets, dtype=np.float64),
-                best_val=np.full(num_targets, -np.inf, dtype=np.float32),
-                best_id=np.zeros(num_targets, dtype=np.int32),
-            )
+            lm_head_logits, acc = _init_lm_head_eval_buffers(seq_len, vocab_size, target_ids, logit_start)
 
             for v_start in range(0, vocab_size, vocab_chunk_size):
                 v_end = min(v_start + vocab_chunk_size, vocab_size)

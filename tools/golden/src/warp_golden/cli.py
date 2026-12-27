@@ -56,6 +56,7 @@ _HELP_REPO_ID = "Repository identifier recorded in manifest.json."
 _HELP_REVISION_LOCAL = "Revision identifier recorded in manifest.json (defaults to snapshots/<sha> or 'local')."
 _HELP_REVISION_MANIFEST = "Revision identifier recorded in manifest.json."
 _HELP_RNG_SEED = "Deterministic RNG seed."
+_HELP_PROMPT_IDS = "Comma-separated prompt token IDs (defaults to the pinned 64-token Gemma 4 prompt)."
 
 
 def _add_capture_runner_eval_parser(
@@ -94,7 +95,7 @@ def _add_capture_runner_eval_parser(
     eval_cap.add_argument(
         "--token-ids",
         default=None,
-        help="Comma-separated prompt token IDs (defaults to the pinned 64-token Gemma 4 prompt).",
+        help=_HELP_PROMPT_IDS,
     )
     eval_cap.add_argument(
         "--tokens-file",
@@ -164,7 +165,7 @@ def _add_capture_mtp_trace_parser(
     mtp_cap.add_argument(
         "--token-ids",
         default=None,
-        help="Comma-separated prompt token IDs (defaults to the pinned 64-token Gemma 4 prompt).",
+        help=_HELP_PROMPT_IDS,
     )
     mtp_cap.add_argument(
         "--tokens-file",
@@ -281,7 +282,7 @@ def _build_parser() -> argparse.ArgumentParser:
     cap.add_argument(
         "--token-ids",
         default=None,
-        help="Comma-separated prompt token IDs (defaults to the pinned 64-token Gemma 4 prompt).",
+        help=_HELP_PROMPT_IDS,
     )
     cap.add_argument(
         "--student-t-seed",
@@ -484,14 +485,16 @@ def _parse_layers_arg(raw: str | None) -> list[int] | str | None:
     return _parse_int_csv(raw, "--layers")
 
 
-def _run_capture_runner_eval(args: argparse.Namespace) -> None:
+def _resolve_cli_tokens(args: argparse.Namespace) -> list[int] | None:
     if args.token_ids is not None and args.tokens_file is not None:
         raise GoldenError("--token-ids and --tokens-file are mutually exclusive")
-    tokens = (
-        _load_tokens_file(args.tokens_file)
-        if args.tokens_file is not None
-        else _parse_int_csv(args.token_ids, "--token-ids")
-    )
+    if args.tokens_file is not None:
+        return _load_tokens_file(args.tokens_file)
+    return _parse_int_csv(args.token_ids, "--token-ids")
+
+
+def _run_capture_runner_eval(args: argparse.Namespace) -> None:
+    tokens = _resolve_cli_tokens(args)
     output_dir = _resolve_output_dir(args.output)
     manifest = capture_runner_eval_package(
         input_dir=args.input,
@@ -509,13 +512,7 @@ def _run_capture_runner_eval(args: argparse.Namespace) -> None:
 
 
 def _run_capture_mtp_trace(args: argparse.Namespace) -> None:
-    if args.token_ids is not None and args.tokens_file is not None:
-        raise GoldenError("--token-ids and --tokens-file are mutually exclusive")
-    tokens = (
-        _load_tokens_file(args.tokens_file)
-        if args.tokens_file is not None
-        else _parse_int_csv(args.token_ids, "--token-ids")
-    )
+    tokens = _resolve_cli_tokens(args)
     output_dir = _resolve_output_dir(args.output)
     manifest = capture_mtp_trace_package(
         target_dir=args.target,

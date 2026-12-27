@@ -1804,7 +1804,7 @@ TEST(SchedulerCoreTest, SpeculativeLookaheadKvExhaustionClampsToSingleRowInstead
             EXPECT_EQ(sl.row_count, 1);
             EXPECT_EQ(sl.spec_draft_count, 0);
             EXPECT_FALSE(sl.is_speculative);
-            EXPECT_EQ(sched.slot(sl.slot_idx).pending_draft_count, 0);
+            EXPECT_EQ(sched.slot(sl.slot_idx).spec.pending_draft_count, 0);
         }
 
         const std::array<int32_t, 1U> tok1 = {51};
@@ -1827,7 +1827,7 @@ TEST(SchedulerCoreTest, SpeculativeLookaheadKvExhaustionClampsToSingleRowInstead
         EXPECT_EQ(plan.reject.request_id, 2ULL);
         EXPECT_EQ(plan.reject.status, WARP_REFUSED_CAPACITY);
         EXPECT_EQ(sched.active_slot_count(), 1U);
-        EXPECT_FALSE(sched.slot(0U).spec_kv_snapshot.active);
+        EXPECT_FALSE(sched.slot(0U).spec.kv_snapshot.active);
         EXPECT_EQ(swa.live_blocks(), 16U);
 
         // With Req 2's 16 SWA blocks reclaimed, Req 1 now speculates all 4 drafts (5 rows ->

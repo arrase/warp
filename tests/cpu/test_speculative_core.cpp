@@ -751,8 +751,17 @@ TEST(SpeculativeCoreTest, VerifyStochasticGrammarMaskAndMonteCarloInvariance) {
         const std::array<float, 1> u_acc = {philox_uniform_f32(111ULL, step * 2ULL)};
         const float u_res = philox_uniform_f32(111ULL, (step * 2ULL) + 1ULL);
         VerifyDecision dec = make_sentinel_decision();
-        ASSERT_EQ(verify_stochastic_prefix(forbidden_draft, target_rows, {}, 6, u_acc, u_res,
-                                           ForcedVerifyMode::Normal, dec),
+        ASSERT_EQ(verify_stochastic_prefix(
+                      StochasticVerifyParams{
+                          .draft_tokens = forbidden_draft,
+                          .target_probs = target_rows,
+                          .draft_probs = {},
+                          .vocab_size = 6,
+                          .accept_uniforms = u_acc,
+                          .resample_uniform = u_res,
+                          .forced_mode = ForcedVerifyMode::Normal,
+                      },
+                      dec),
                   WARP_OK);
         EXPECT_EQ(dec.accepted_count, 0);
         const int32_t emitted = dec.committed_tokens[0];
@@ -779,8 +788,17 @@ TEST(SpeculativeCoreTest, VerifyStochasticGrammarMaskAndMonteCarloInvariance) {
         const std::array<float, 1> u_acc = {philox_uniform_f32(42ULL, t * 2ULL)};
         const float u_res = philox_uniform_f32(42ULL, (t * 2ULL) + 1ULL);
         VerifyDecision dec{};
-        ASSERT_EQ(verify_stochastic_prefix(fixed_draft, two_row_p, {}, kVocab, u_acc, u_res,
-                                           ForcedVerifyMode::Normal, dec),
+        ASSERT_EQ(verify_stochastic_prefix(
+                      StochasticVerifyParams{
+                          .draft_tokens = fixed_draft,
+                          .target_probs = two_row_p,
+                          .draft_probs = {},
+                          .vocab_size = kVocab,
+                          .accept_uniforms = u_acc,
+                          .resample_uniform = u_res,
+                          .forced_mode = ForcedVerifyMode::Normal,
+                      },
+                      dec),
                   WARP_OK);
         ++point_counts[static_cast<size_t>(dec.committed_tokens[0])];
     }
@@ -797,8 +815,17 @@ TEST(SpeculativeCoreTest, VerifyStochasticGrammarMaskAndMonteCarloInvariance) {
         const std::array<float, 1> u_acc = {philox_uniform_f32(99ULL, (t * 3ULL) + 1ULL)};
         const float u_res = philox_uniform_f32(99ULL, (t * 3ULL) + 2ULL);
         VerifyDecision dec{};
-        ASSERT_EQ(verify_stochastic_prefix(sampled_draft, two_row_p, draft_q, kVocab, u_acc, u_res,
-                                           ForcedVerifyMode::Normal, dec),
+        ASSERT_EQ(verify_stochastic_prefix(
+                      StochasticVerifyParams{
+                          .draft_tokens = sampled_draft,
+                          .target_probs = two_row_p,
+                          .draft_probs = draft_q,
+                          .vocab_size = kVocab,
+                          .accept_uniforms = u_acc,
+                          .resample_uniform = u_res,
+                          .forced_mode = ForcedVerifyMode::Normal,
+                      },
+                      dec),
                   WARP_OK);
         ++full_counts[static_cast<size_t>(dec.committed_tokens[0])];
     }
@@ -814,18 +841,38 @@ TEST(SpeculativeCoreTest, VerifyStochasticGrammarMaskAndMonteCarloInvariance) {
     EXPECT_GT(red_dist.chi_square, 1000.0);
 
     // 3) ForcedVerifyMode checks on stochastic verification.
+    const std::array<int32_t, 1> force_zero_draft = {2};
+    const std::array<float, 1> force_zero_u = {0.0F};
     VerifyDecision dec = make_sentinel_decision();
-    ASSERT_EQ(verify_stochastic_prefix(std::array<int32_t, 1>{2}, two_row_p, draft_q, kVocab,
-                                       std::array<float, 1>{0.0F}, 0.5F,
-                                       ForcedVerifyMode::ForceZeroAccept, dec),
+    ASSERT_EQ(verify_stochastic_prefix(
+                  StochasticVerifyParams{
+                      .draft_tokens = force_zero_draft,
+                      .target_probs = two_row_p,
+                      .draft_probs = draft_q,
+                      .vocab_size = kVocab,
+                      .accept_uniforms = force_zero_u,
+                      .resample_uniform = 0.5F,
+                      .forced_mode = ForcedVerifyMode::ForceZeroAccept,
+                  },
+                  dec),
               WARP_OK);
     EXPECT_EQ(dec.accepted_count, 0);
     EXPECT_EQ(dec.committed_count, 1);
 
+    const std::array<int32_t, 1> force_full_draft = {0};
+    const std::array<float, 1> force_full_u = {0.9999F};
     dec = make_sentinel_decision();
-    ASSERT_EQ(verify_stochastic_prefix(std::array<int32_t, 1>{0}, two_row_p, draft_q, kVocab,
-                                       std::array<float, 1>{0.9999F}, 0.5F,
-                                       ForcedVerifyMode::ForceFullAccept, dec),
+    ASSERT_EQ(verify_stochastic_prefix(
+                  StochasticVerifyParams{
+                      .draft_tokens = force_full_draft,
+                      .target_probs = two_row_p,
+                      .draft_probs = draft_q,
+                      .vocab_size = kVocab,
+                      .accept_uniforms = force_full_u,
+                      .resample_uniform = 0.5F,
+                      .forced_mode = ForcedVerifyMode::ForceFullAccept,
+                  },
+                  dec),
               WARP_OK);
     EXPECT_EQ(dec.accepted_count, 1);
     EXPECT_EQ(dec.committed_count, 2);

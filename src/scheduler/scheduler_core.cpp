@@ -43,7 +43,7 @@ void fill_decode_plan_rows(std::span<const RequestSlot> slots, DecodePlan& dec) 
             if (j == 0) {
                 dec.token_ids[ru] = slot.last_token_id;
             } else if (sl.is_speculative) {
-                dec.token_ids[ru] = slot.pending_draft_tokens[static_cast<size_t>(j - 1)];
+                dec.token_ids[ru] = slot.spec.pending_draft_tokens[static_cast<size_t>(j - 1)];
             } else {
                 dec.token_ids[ru] = slot.grammar.pending_ff_tokens[static_cast<size_t>(j - 1)];
             }
@@ -56,16 +56,12 @@ void fill_decode_plan_rows(std::span<const RequestSlot> slots, DecodePlan& dec) 
 }
 
 void clear_slot_spec_state(RequestSlot& slot) noexcept {
-    slot.spec_base_kv_len = 0;
-    slot.spec_allocated_kv_len = 0;
-    slot.pending_draft_count = 0;
-    slot.pending_draft_tokens.fill(0);
-    slot.spec_kv_snapshot = SpeculativeKvSnapshot{};
+    slot.spec = RequestSlot::SpecState{};
 }
 
 [[nodiscard]] std::vector<int> distribute_extra_row_budget(std::span<const int> desired,
                                                            int extra_budget) {
-    std::vector<int> granted(desired.size(), 0);
+    std::vector granted(desired.size(), 0);
     if (extra_budget <= 0 || desired.empty()) {
         return granted;
     }
@@ -78,17 +74,14 @@ void clear_slot_spec_state(RequestSlot& slot) noexcept {
         return granted;
     }
     int remaining = extra_budget;
-    while (remaining > 0) {
-        bool progressed = false;
-        for (size_t i = 0U; i < desired.size() && remaining > 0; ++i) {
-            if (granted[i] < desired[i]) {
+    int prev_remaining = -1;
+    while (remaining > 0 && remaining != prev_remaining) {
+        prev_remaining = remaining;
+        for (size_t i = 0U; i < desired.size(); ++i) {
+            if (remaining > 0 && granted[i] < desired[i]) {
                 ++granted[i];
                 --remaining;
-                progressed = true;
             }
-        }
-        if (!progressed) {
-            break;
         }
     }
     return granted;
@@ -111,19 +104,24 @@ should_cut_after_reasoning_step(sampling::ReasoningPhase pre_phase,
 
 [[nodiscard]] bool validate_commit_input(const RequestSlot& slot,
                                          const SpecSlotCommitInput& in) noexcept {
-    if (slot.phase != SlotPhase::Decoding || !slot.spec_kv_snapshot.active) {
+    if (slot.phase != SlotPhase::Decoding || !slot.spec.kv_snapshot.active) {
         return false;
     }
-    const int alloc_span = slot.spec_allocated_kv_len - slot.spec_base_kv_len;
+    const int alloc_span = slot.spec.allocated_kv_len - slot.spec.base_kv_len;
     const size_t n = in.accepted_tokens.size();
     if (alloc_span <= 0 || std::cmp_greater(n, alloc_span)) {
         return false;
     }
-    const std::array<size_t, 6> optional_sizes = {
-        in.token_logprobs.size(),        in.top_counts.size(),      in.top_logprobs.size(),
-        in.token_grammar_mutated.size(), in.token_is_forced.size(), in.token_finish_reasons.size(),
-    };
-    if (std::ranges::any_of(optional_sizes,
+    if (const std::array optional_sizes =
+            {
+                in.token_logprobs.size(),
+                in.top_counts.size(),
+                in.top_logprobs.size(),
+                in.token_grammar_mutated.size(),
+                in.token_is_forced.size(),
+                in.token_finish_reasons.size(),
+            };
+        std::ranges::any_of(optional_sizes,
                             [n](size_t sz) noexcept { return sz != 0U && sz != n; })) {
         return false;
     }
@@ -132,6 +130,39 @@ should_cut_after_reasoning_step(sampling::ReasoningPhase pre_phase,
         return false;
     }
     return true;
+}
+
+void classify_spec_commit_event(StepEvent& ev, warp_finish_reason_t ext_reason, bool was_forced,
+                                bool hit_limit,
+                                const sampling::PhaseSamplerHost& sampler) noexcept {
+    if (ev.status != WARP_OK) {
+        ev.is_finished = true;
+        ev.finish_reason = WARP_FINISH_ERROR;
+    } else if (ext_reason != WARP_FINISH_NONE) {
+        ev.is_finished = true;
+        ev.finish_reason = ext_reason;
+    } else if (!was_forced && sampler.controller().is_stop_token(ev.token_id)) {
+        ev.is_finished = true;
+        ev.finish_reason = WARP_FINISH_STOP;
+    } else if (ev.is_finished || hit_limit) {
+        ev.is_finished = true;
+        ev.finish_reason = WARP_FINISH_LENGTH;
+    } else {
+        ev.finish_reason = WARP_FINISH_NONE;
+    }
+}
+
+[[nodiscard]] DecodeSlotSlice resolve_decode_slot_slice(const DecodePlan& plan, size_t s) noexcept {
+    if (!plan.slot_slices.empty()) {
+        return plan.slot_slices[s];
+    }
+    return DecodeSlotSlice{
+        .slot_idx = plan.slot_indices[s],
+        .start_row = static_cast<int>(s),
+        .row_count = 1,
+        .ff_token_count = 0,
+        .sample_last_row = true,
+    };
 }
 
 [[nodiscard]] sampling::SamplingTokenResult build_commit_token_result(const SpecSlotCommitInput& in,
@@ -393,9 +424,9 @@ struct SchedulerCoreOps {
                 continue;
             }
             RequestSlot& slot = core.slots_[idx];
-            if (slot.spec_kv_snapshot.active) {
-                (void)core.prefix_cache_.rollback_range(slot.kv_state, slot.spec_kv_snapshot,
-                                                        slot.spec_base_kv_len);
+            if (slot.spec.kv_snapshot.active) {
+                (void)core.prefix_cache_.rollback_range(slot.kv_state, slot.spec.kv_snapshot,
+                                                        slot.spec.base_kv_len);
                 clear_slot_spec_state(slot);
             }
         }
@@ -471,28 +502,28 @@ struct SchedulerCoreOps {
         int row_count = 1 + grant.extra;
 
         warp_status_t st = core.prefix_cache_.allocate_speculative_range(
-            slot.kv_state, slot.kv_len, row_count, slot.spec_kv_snapshot);
+            slot.kv_state, slot.kv_len, row_count, slot.spec.kv_snapshot);
         if (st != WARP_OK && is_kv_capacity_error(st) &&
             defer_unstarted_prefills(core, idx, 0ULL, deferred)) {
             st = core.prefix_cache_.allocate_speculative_range(slot.kv_state, slot.kv_len,
-                                                               row_count, slot.spec_kv_snapshot);
+                                                               row_count, slot.spec.kv_snapshot);
         }
         if (st != WARP_OK && is_kv_capacity_error(st) && !grant.ff_mode && spec_draft_count > 0) {
             spec_draft_count = 0;
             row_count = 1;
             st = core.prefix_cache_.allocate_speculative_range(slot.kv_state, slot.kv_len, 1,
-                                                               slot.spec_kv_snapshot);
+                                                               slot.spec.kv_snapshot);
         }
         if (st != WARP_OK) {
             return st;
         }
 
-        slot.spec_base_kv_len = slot.kv_len;
-        slot.spec_allocated_kv_len = slot.kv_len + row_count;
-        slot.pending_draft_count = spec_draft_count;
-        slot.pending_draft_tokens.fill(0);
+        slot.spec.base_kv_len = slot.kv_len;
+        slot.spec.allocated_kv_len = slot.kv_len + row_count;
+        slot.spec.pending_draft_count = spec_draft_count;
+        slot.spec.pending_draft_tokens.fill(0);
         for (int d = 0; d < spec_draft_count; ++d) {
-            slot.pending_draft_tokens[static_cast<size_t>(d)] =
+            slot.spec.pending_draft_tokens[static_cast<size_t>(d)] =
                 per_slot_drafts[idx][static_cast<size_t>(d)];
         }
 
@@ -515,54 +546,10 @@ struct SchedulerCoreOps {
         return WARP_OK;
     }
 
-    // Plan a multi-row speculative / grammar-FF decode step with transactional KV snapshots and
-    // atomic rollback if any slot hits unrecoverable KV capacity exhaustion.
-    [[nodiscard]] static warp_status_t
-    plan_speculative_decode_step(SchedulerCore& core, std::vector<size_t> decode_slots,
-                                 std::span<const std::span<const int32_t>> per_slot_drafts,
-                                 std::vector<DeferredSlot>& deferred, StepPlan& out_plan) {
-        for (const size_t idx : decode_slots) {
-            if (core.slots_[idx].spec_kv_snapshot.active) {
-                return WARP_ERR_BUSY;
-            }
-        }
-
-        const int max_decode_rows = std::max(core.config_.max_batch, kMaxSpecBatchRows);
-        const int extra_budget =
-            std::max(0, kMaxSpecBatchRows - static_cast<int>(decode_slots.size()));
-
-        std::vector<int> desired_extra(decode_slots.size(), 0);
-        std::vector<uint8_t> is_ff_slot(decode_slots.size(), 0U);
-        compute_spec_desired_extra(core, decode_slots, per_slot_drafts, desired_extra, is_ff_slot);
-
-        const std::vector<int> granted_extra =
-            distribute_extra_row_budget(desired_extra, extra_budget);
-
-        std::vector<DecodeSlotSlice> slices;
-        slices.reserve(decode_slots.size());
-        std::vector<size_t> allocated_slots;
-        allocated_slots.reserve(decode_slots.size());
-        int total_live_rows = 0;
-        bool any_multi_row = false;
-
-        for (size_t s = 0U; s < decode_slots.size(); ++s) {
-            const size_t idx = decode_slots[s];
-            DecodeSlotSlice slice{};
-            const SpecRowGrant grant{.ff_mode = (is_ff_slot[s] != 0U), .extra = granted_extra[s]};
-            const warp_status_t st =
-                allocate_spec_slot_slice(core, idx, grant, per_slot_drafts, deferred, slice);
-            if (st != WARP_OK) {
-                rollback_allocated_spec_slots(core, allocated_slots);
-                return is_kv_capacity_error(st) ? reject_slot_capacity(core, idx, out_plan) : st;
-            }
-            allocated_slots.push_back(idx);
-            slice.start_row = total_live_rows;
-            total_live_rows += slice.row_count;
-            any_multi_row = any_multi_row || (slice.row_count > 1);
-            slices.push_back(slice);
-        }
-
-        const int bucket_cap = any_multi_row ? max_decode_rows : core.config_.max_batch;
+    // Materializes the bucketed DecodePlan arrays and row mappings for a planned decode batch.
+    static void finalize_decode_plan(const SchedulerCore& core, std::vector<size_t> decode_slots,
+                                     std::vector<DecodeSlotSlice> slices, int total_live_rows,
+                                     int bucket_cap, StepPlan& out_plan) {
         const int bucket_rows = select_decode_bucket(total_live_rows, bucket_cap);
         const auto bucket_u = static_cast<size_t>(bucket_rows);
 
@@ -581,6 +568,58 @@ struct SchedulerCoreOps {
 
         fill_decode_plan_rows(core.slots_, dec);
         out_plan.kind = StepKind::DecodeBatch;
+    }
+
+    // Plan a multi-row speculative / grammar-FF decode step with transactional KV snapshots and
+    // atomic rollback if any slot hits unrecoverable KV capacity exhaustion.
+    [[nodiscard]] static warp_status_t
+    plan_speculative_decode_step(SchedulerCore& core, std::vector<size_t> decode_slots,
+                                 std::span<const std::span<const int32_t>> per_slot_drafts,
+                                 std::vector<DeferredSlot>& deferred, StepPlan& out_plan) {
+        for (const size_t idx : decode_slots) {
+            if (core.slots_[idx].spec.kv_snapshot.active) {
+                return WARP_ERR_BUSY;
+            }
+        }
+
+        const int max_decode_rows = std::max(core.config_.max_batch, kMaxSpecBatchRows);
+        const int extra_budget =
+            std::max(0, kMaxSpecBatchRows - static_cast<int>(decode_slots.size()));
+
+        std::vector desired_extra(decode_slots.size(), 0);
+        std::vector<uint8_t> is_ff_slot(decode_slots.size(), 0U);
+        compute_spec_desired_extra(core, decode_slots, per_slot_drafts, desired_extra, is_ff_slot);
+
+        const std::vector<int> granted_extra =
+            distribute_extra_row_budget(desired_extra, extra_budget);
+
+        std::vector<DecodeSlotSlice> slices;
+        slices.reserve(decode_slots.size());
+        std::vector<size_t> allocated_slots;
+        allocated_slots.reserve(decode_slots.size());
+        int total_live_rows = 0;
+        bool any_multi_row = false;
+
+        for (size_t s = 0U; s < decode_slots.size(); ++s) {
+            const size_t idx = decode_slots[s];
+            DecodeSlotSlice slice{};
+            const SpecRowGrant grant{.ff_mode = (is_ff_slot[s] != 0U), .extra = granted_extra[s]};
+            if (const warp_status_t st =
+                    allocate_spec_slot_slice(core, idx, grant, per_slot_drafts, deferred, slice);
+                st != WARP_OK) {
+                rollback_allocated_spec_slots(core, allocated_slots);
+                return is_kv_capacity_error(st) ? reject_slot_capacity(core, idx, out_plan) : st;
+            }
+            allocated_slots.push_back(idx);
+            slice.start_row = total_live_rows;
+            total_live_rows += slice.row_count;
+            any_multi_row = any_multi_row || (slice.row_count > 1);
+            slices.push_back(slice);
+        }
+
+        const int bucket_cap = any_multi_row ? max_decode_rows : core.config_.max_batch;
+        finalize_decode_plan(core, std::move(decode_slots), std::move(slices), total_live_rows,
+                             bucket_cap, out_plan);
         return WARP_OK;
     }
 
@@ -593,7 +632,7 @@ struct SchedulerCoreOps {
         RequestSlot& slot = core.slots_[in.slot_idx];
         const uint64_t req_id = slot.request_id;
         if (const warp_status_t st = core.prefix_cache_.rollback_range(
-                slot.kv_state, slot.spec_kv_snapshot, slot.spec_base_kv_len);
+                slot.kv_state, slot.spec.kv_snapshot, slot.spec.base_kv_len);
             st != WARP_OK) {
             return st;
         }
@@ -639,40 +678,24 @@ struct SchedulerCoreOps {
                                      ? (in.token_grammar_mutated[j] != 0U)
                                      : in.grammar_mutated;
 
-            const int kv_len_after_tok = slot.spec_base_kv_len + out.emitted + 1;
-            const bool hit_ctx = (kv_len_after_tok >= core.config_.max_context_tokens);
-            const bool hit_max_new =
+            const bool hit_limit =
+                (slot.spec.base_kv_len + out.emitted + 1 >= core.config_.max_context_tokens) ||
                 (slot.generated_tokens + out.emitted + 1 >= slot.max_new_tokens);
             const warp_finish_reason_t ext_reason =
                 !in.token_finish_reasons.empty() ? in.token_finish_reasons[j] : WARP_FINISH_NONE;
-
-            if (ev.status != WARP_OK) {
-                ev.is_finished = true;
-                ev.finish_reason = WARP_FINISH_ERROR;
-            } else if (ext_reason != WARP_FINISH_NONE) {
-                ev.is_finished = true;
-                ev.finish_reason = ext_reason;
-            } else if (!was_forced && sampler.controller().is_stop_token(ev.token_id)) {
-                ev.is_finished = true;
-                ev.finish_reason = WARP_FINISH_STOP;
-            } else if (ev.is_finished || hit_max_new || hit_ctx) {
-                ev.is_finished = true;
-                ev.finish_reason = WARP_FINISH_LENGTH;
-            } else {
-                ev.finish_reason = WARP_FINISH_NONE;
-            }
+            classify_spec_commit_event(ev, ext_reason, was_forced, hit_limit, sampler);
 
             events_out.push_back(ev);
             ++out.emitted;
 
+            const bool cut_reasoning =
+                !ev.is_finished && should_cut_after_reasoning_step(pre_phase, sampler.phase(),
+                                                                   pre_in_tool_call, sampler);
             if (ev.is_finished) {
                 out.finished = true;
                 out.final_reason = ev.finish_reason;
-                out.truncated = (j + 1U < in.accepted_tokens.size());
-                break;
             }
-            if (should_cut_after_reasoning_step(pre_phase, sampler.phase(), pre_in_tool_call,
-                                                sampler)) {
+            if (ev.is_finished || cut_reasoning) {
                 out.truncated = (j + 1U < in.accepted_tokens.size());
                 break;
             }
@@ -687,9 +710,9 @@ struct SchedulerCoreOps {
                                  const SpecSlotCommitInput& in, const SpecConsumeOutcome& outcome,
                                  SpecSlotCommitResult& res_out, bool& released_out) {
         RequestSlot& slot = core.slots_[in.slot_idx];
-        const int base_kv = slot.spec_base_kv_len;
-        const int alloc_kv = slot.spec_allocated_kv_len;
-        const int prev_draft_count = slot.pending_draft_count;
+        const int base_kv = slot.spec.base_kv_len;
+        const int alloc_kv = slot.spec.allocated_kv_len;
+        const int prev_draft_count = slot.spec.pending_draft_count;
         const int32_t prev_last_token = slot.last_token_id;
         const int committed_kv_len = base_kv + outcome.emitted;
 
@@ -762,8 +785,8 @@ struct SchedulerCoreOps {
             .request_id = slot.request_id,
             .actual_committed_count = 0,
             .accepted_draft_count = 0,
-            .kv_len_after = slot.spec_base_kv_len,
-            .rolled_back_kv_tokens = slot.spec_allocated_kv_len - slot.spec_base_kv_len,
+            .kv_len_after = slot.spec.base_kv_len,
+            .rolled_back_kv_tokens = slot.spec.allocated_kv_len - slot.spec.base_kv_len,
             .truncated_by_stop_or_reasoning = false,
             .is_finished = false,
             .slot_released = false,
@@ -776,13 +799,60 @@ struct SchedulerCoreOps {
         }
 
         const SpecConsumeOutcome outcome = consume_spec_accepted_tokens(core, slot, in, events_out);
-        const int committed_kv_len = slot.spec_base_kv_len + outcome.emitted;
+        const int committed_kv_len = slot.spec.base_kv_len + outcome.emitted;
         if (const warp_status_t st = core.prefix_cache_.rollback_range(
-                slot.kv_state, slot.spec_kv_snapshot, committed_kv_len);
+                slot.kv_state, slot.spec.kv_snapshot, committed_kv_len);
             st != WARP_OK) {
             return st;
         }
         return finalize_committed_spec_slot(core, slice, in, outcome, res_out, released_out);
+    }
+
+    // Advances one decoding slot's KV/generation counters and grammar FF queue after a step.
+    [[nodiscard]] static warp_status_t
+    complete_one_decode_slot(SchedulerCore& core, const DecodeSlotSlice& sl, int32_t sampled_token,
+                             bool is_finished, bool& released_out) {
+        released_out = false;
+        if (sl.slot_idx >= core.slots_.size() ||
+            core.slots_[sl.slot_idx].phase != SlotPhase::Decoding) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        RequestSlot& slot = core.slots_[sl.slot_idx];
+        if (sl.ff_token_count < 0 ||
+            std::cmp_greater(sl.ff_token_count, slot.grammar.pending_ff_tokens.size())) {
+            return WARP_ERR_INVALID_ARG;
+        }
+
+        if (core.config_.enable_prefix_cache && !slot.committed_kv_tokens.empty()) {
+            slot.committed_kv_tokens.push_back(slot.last_token_id);
+            for (int j = 0; j < sl.ff_token_count; ++j) {
+                slot.committed_kv_tokens.push_back(
+                    slot.grammar.pending_ff_tokens[static_cast<size_t>(j)]);
+            }
+        }
+
+        slot.kv_len += sl.row_count;
+        for (int j = 0; j < sl.ff_token_count; ++j) {
+            slot.grammar.pending_ff_tokens.pop_front();
+        }
+        slot.generated_tokens += sl.ff_token_count;
+
+        if (sl.sample_last_row) {
+            slot.last_token_id = sampled_token;
+            ++slot.generated_tokens;
+        } else if (!is_finished && !slot.grammar.pending_ff_tokens.empty()) {
+            slot.grammar.pending_ff_tokens.pop_front();
+            slot.last_token_id = sampled_token;
+            ++slot.generated_tokens;
+        }
+
+        if (is_finished || slot.generated_tokens >= slot.max_new_tokens ||
+            slot.kv_len >= core.config_.max_context_tokens) {
+            slot.finished = true;
+            release_slot(core, sl.slot_idx);
+            released_out = true;
+        }
+        return WARP_OK;
     }
 
     [[nodiscard]] static warp_status_t plan_decode_step(SchedulerCore& core,
@@ -790,7 +860,7 @@ struct SchedulerCoreOps {
                                                         std::vector<DeferredSlot>& deferred,
                                                         StepPlan& out_plan) {
         for (const size_t idx : decode_slots) {
-            if (core.slots_[idx].spec_kv_snapshot.active) {
+            if (core.slots_[idx].spec.kv_snapshot.active) {
                 return WARP_ERR_BUSY;
             }
         }
@@ -849,24 +919,8 @@ struct SchedulerCoreOps {
         }
 
         const int bucket_cap = any_ff_packed ? max_decode_rows : core.config_.max_batch;
-        const int bucket_rows = select_decode_bucket(total_live_rows, bucket_cap);
-        const auto bucket_u = static_cast<size_t>(bucket_rows);
-
-        DecodePlan& dec = out_plan.decode;
-        dec.live_rows = total_live_rows;
-        dec.graph_bucket_rows = bucket_rows;
-        dec.use_cuda_graph = can_use_graph_for_bucket(core.config_, core.captured_buckets_,
-                                                      core.graphs_budget_, bucket_rows);
-        dec.slot_indices = std::move(decode_slots);
-        dec.slot_slices = std::move(slices);
-        dec.token_ids.assign(bucket_u, -1);
-        dec.positions.assign(bucket_u, -1);
-        dec.kv_lens.assign(bucket_u, 0);
-        dec.row_to_seq.assign(bucket_u, -1);
-        dec.max_kv_len = 0;
-
-        fill_decode_plan_rows(core.slots_, dec);
-        out_plan.kind = StepKind::DecodeBatch;
+        finalize_decode_plan(core, std::move(decode_slots), std::move(slices), total_live_rows,
+                             bucket_cap, out_plan);
         return WARP_OK;
     }
 
@@ -1096,56 +1150,14 @@ warp_status_t SchedulerCore::complete_decode_step(const DecodePlan& plan,
 
     bool any_released = false;
     for (size_t s = 0U; s < slot_count; ++s) {
-        const size_t slot_idx = plan.slot_indices[s];
-        if (slot_idx >= slots_.size() || slots_[slot_idx].phase != SlotPhase::Decoding) {
-            return WARP_ERR_INVALID_ARG;
+        const DecodeSlotSlice sl = resolve_decode_slot_slice(plan, s);
+        bool released = false;
+        if (const warp_status_t st = SchedulerCoreOps::complete_one_decode_slot(
+                *this, sl, sampled_tokens[s], finished_flags[s], released);
+            st != WARP_OK) {
+            return st;
         }
-        RequestSlot& slot = slots_[slot_idx];
-        const DecodeSlotSlice sl =
-            plan.slot_slices.empty()
-                ? DecodeSlotSlice{
-                      .slot_idx = slot_idx,
-                      .start_row = static_cast<int>(s),
-                      .row_count = 1,
-                      .ff_token_count = 0,
-                      .sample_last_row = true,
-                  }
-                : plan.slot_slices[s];
-
-        if (sl.ff_token_count < 0 ||
-            std::cmp_greater(sl.ff_token_count, slot.grammar.pending_ff_tokens.size())) {
-            return WARP_ERR_INVALID_ARG;
-        }
-
-        if (config_.enable_prefix_cache && !slot.committed_kv_tokens.empty()) {
-            slot.committed_kv_tokens.push_back(slot.last_token_id);
-            for (int j = 0; j < sl.ff_token_count; ++j) {
-                slot.committed_kv_tokens.push_back(
-                    slot.grammar.pending_ff_tokens[static_cast<size_t>(j)]);
-            }
-        }
-
-        slot.kv_len += sl.row_count;
-        for (int j = 0; j < sl.ff_token_count; ++j) {
-            slot.grammar.pending_ff_tokens.pop_front();
-        }
-        slot.generated_tokens += sl.ff_token_count;
-
-        if (sl.sample_last_row) {
-            slot.last_token_id = sampled_tokens[s];
-            ++slot.generated_tokens;
-        } else if (!finished_flags[s] && !slot.grammar.pending_ff_tokens.empty()) {
-            slot.grammar.pending_ff_tokens.pop_front();
-            slot.last_token_id = sampled_tokens[s];
-            ++slot.generated_tokens;
-        }
-
-        if (finished_flags[s] || slot.generated_tokens >= slot.max_new_tokens ||
-            slot.kv_len >= config_.max_context_tokens) {
-            slot.finished = true;
-            SchedulerCoreOps::release_slot(*this, slot_idx);
-            any_released = true;
-        }
+        any_released = any_released || released;
     }
     if (any_released) {
         SchedulerCoreOps::admit_waiting(*this);
@@ -1189,17 +1201,7 @@ warp_status_t SchedulerCore::commit_slots(const DecodePlan& plan,
     bool any_released = false;
 
     for (size_t s = 0U; s < slot_count; ++s) {
-        const size_t slot_idx = plan.slot_indices[s];
-        const DecodeSlotSlice slice =
-            plan.slot_slices.empty()
-                ? DecodeSlotSlice{
-                      .slot_idx = slot_idx,
-                      .start_row = static_cast<int>(s),
-                      .row_count = 1,
-                      .ff_token_count = 0,
-                      .sample_last_row = true,
-                  }
-                : plan.slot_slices[s];
+        const DecodeSlotSlice slice = resolve_decode_slot_slice(plan, s);
         bool released = false;
         if (const warp_status_t st = SchedulerCoreOps::commit_one_spec_slot(
                 *this, slice, inputs[s], all_events, out_results[s], released);
@@ -1233,9 +1235,9 @@ warp_status_t SchedulerCore::cancel(uint64_t request_id) {
     }
     for (size_t i = 0U; i < slots_.size(); ++i) {
         if (slots_[i].phase != SlotPhase::Free && slots_[i].request_id == request_id) {
-            if (slots_[i].spec_kv_snapshot.active) {
-                (void)prefix_cache_.rollback_range(slots_[i].kv_state, slots_[i].spec_kv_snapshot,
-                                                   slots_[i].spec_base_kv_len);
+            if (slots_[i].spec.kv_snapshot.active) {
+                (void)prefix_cache_.rollback_range(slots_[i].kv_state, slots_[i].spec.kv_snapshot,
+                                                   slots_[i].spec.base_kv_len);
                 clear_slot_spec_state(slots_[i]);
             }
             slots_[i].cancelled = true;

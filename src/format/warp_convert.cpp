@@ -362,27 +362,27 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
     nlohmann::json footprint{
         {"meta", 0ULL},
         {"tokenizer", static_cast<uint64_t>(inputs.tokenizer_bytes.size())},
-        {"tensors.index", inputs.tensor_index_size},
-        {"embeddings", inputs.embeddings_size},
-        {"dense", inputs.dense_size},
+        {"tensors.index", inputs.sizes.tensor_index},
+        {"embeddings", inputs.sizes.embeddings},
+        {"dense", inputs.sizes.dense},
     };
     if (readout_plan.has_value()) {
-        footprint["readout"] = inputs.readout_size;
+        footprint["readout"] = inputs.sizes.readout;
     }
-    if (inputs.experts_layout_size > 0ULL) {
-        footprint[std::string(kSectionExpertsLayout)] = inputs.experts_layout_size;
+    if (inputs.sizes.experts_layout > 0ULL) {
+        footprint[std::string(kSectionExpertsLayout)] = inputs.sizes.experts_layout;
     }
-    if (inputs.experts_scales_size > 0ULL) {
-        footprint[std::string(kSectionExpertsScales)] = inputs.experts_scales_size;
+    if (inputs.sizes.experts_scales > 0ULL) {
+        footprint[std::string(kSectionExpertsScales)] = inputs.sizes.experts_scales;
     }
-    if (inputs.experts_prof_size > 0ULL) {
-        footprint[std::string(kSectionExpertsProf)] = inputs.experts_prof_size;
+    if (inputs.sizes.experts_prof > 0ULL) {
+        footprint[std::string(kSectionExpertsProf)] = inputs.sizes.experts_prof;
     }
-    if (inputs.experts_size > 0ULL) {
-        footprint[std::string(kSectionExperts)] = inputs.experts_size;
+    if (inputs.sizes.experts > 0ULL) {
+        footprint[std::string(kSectionExperts)] = inputs.sizes.experts;
     }
-    if (inputs.drafter_mtp_size > 0ULL) {
-        footprint[std::string(kSectionDrafterMtp)] = inputs.drafter_mtp_size;
+    if (inputs.sizes.drafter_mtp > 0ULL) {
+        footprint[std::string(kSectionDrafterMtp)] = inputs.sizes.drafter_mtp;
     }
 
     nlohmann::json meta_json{
@@ -402,7 +402,7 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
         {"tokenizer_config", std::move(inputs.tokenizer_config)},
         {"chat_template", std::move(inputs.chat_template)},
     };
-    if (inputs.drafter_mtp_size > 0ULL) {
+    if (inputs.sizes.drafter_mtp > 0ULL) {
         meta_json["drafter"] = std::move(inputs.drafter_meta);
     }
     if (readout_plan.has_value()) {
@@ -1120,6 +1120,95 @@ bool parse_convert_flag(std::string_view arg, std::span<const std::string_view> 
     return false;
 }
 
+Result<detail::LayoutPlan> plan_arch_layout(const ConvertOptions& options,
+                                            const SafetensorsCheckpoint& ckpt,
+                                            detail::CommonMetaInputs& meta_inputs) {
+    switch (meta_inputs.arch_id) {
+    case WarpArchId::GEMMA4_UNIFIED:
+        return detail::plan_gemma4(options, ckpt, meta_inputs);
+    case WarpArchId::GEMMA4:
+        return detail::plan_gemma4_moe(options, ckpt, meta_inputs);
+    case WarpArchId::QWEN3_5:
+        return detail::plan_qwen3_5(options, ckpt, meta_inputs);
+    default:
+        return Result<detail::LayoutPlan>::failure("unsupported WarpArchId");
+    }
+}
+
+Result<bool> plan_optional_drafter(const ConvertOptions& options, WarpArchId arch_id,
+                                   const detail::CommonMetaInputs& meta_inputs,
+                                   detail::LayoutPlan& layout,
+                                   std::optional<SafetensorsCheckpoint>& out_drafter_ckpt) {
+    if (options.drafter_dir.empty()) {
+        return Result<bool>::success(true);
+    }
+    if (std::error_code ec; !std::filesystem::is_directory(options.drafter_dir, ec)) {
+        return Result<bool>::failure("drafter_dir does not exist or is not a directory: '" +
+                                     options.drafter_dir.string() + "'");
+    }
+    auto dckpt_res = SafetensorsCheckpoint::open(options.drafter_dir);
+    if (!dckpt_res.ok()) {
+        return Result<bool>::failure(std::move(dckpt_res.error));
+    }
+    out_drafter_ckpt.emplace(std::move(*dckpt_res.value));
+    out_drafter_ckpt->advise_sequential();
+
+    size_t drafter_quantized = 0U;
+    auto drafter_res = detail::plan_drafter_mtp(options, arch_id, *out_drafter_ckpt, meta_inputs,
+                                                drafter_quantized);
+    if (!drafter_res.ok()) {
+        return Result<bool>::failure(std::move(drafter_res.error));
+    }
+    layout.quantized_tensors += drafter_quantized;
+    layout.drafter_plan = std::move(*drafter_res.value);
+    return Result<bool>::success(true);
+}
+
+WarpTensorIndex build_tensor_index(const detail::LayoutPlan& layout) {
+    WarpTensorIndex tensor_index;
+    tensor_index.schema_version = 1U;
+    size_t tensor_cap = 1U + layout.dense_plan.size();
+    if (layout.readout_plan.has_value()) {
+        ++tensor_cap;
+    }
+    if (layout.drafter_plan.has_value()) {
+        tensor_cap += layout.drafter_plan->tensors.size();
+    }
+    tensor_index.tensors.reserve(tensor_cap);
+    if (layout.readout_plan.has_value()) {
+        tensor_index.tensors.push_back(layout.readout_plan->tensor.desc);
+    }
+    tensor_index.tensors.push_back(layout.embed_plan.desc);
+    for (const detail::PlannedTensor& pt : layout.dense_plan) {
+        tensor_index.tensors.push_back(pt.desc);
+    }
+    if (layout.drafter_plan.has_value()) {
+        for (const detail::PlannedTensor& pt : layout.drafter_plan->tensors) {
+            tensor_index.tensors.push_back(pt.desc);
+        }
+    }
+    return tensor_index;
+}
+
+void populate_meta_section_sizes(const detail::LayoutPlan& layout, uint64_t tensor_index_size,
+                                 detail::CommonMetaInputs& meta_inputs) {
+    meta_inputs.sizes.tensor_index = tensor_index_size;
+    meta_inputs.sizes.readout = layout.readout_size;
+    meta_inputs.sizes.embeddings = layout.embeddings_size;
+    meta_inputs.sizes.dense = layout.dense_size;
+    if (layout.moe_plan.has_value()) {
+        meta_inputs.sizes.experts_layout =
+            static_cast<uint64_t>(layout.moe_plan->layout_json_text.size());
+        meta_inputs.sizes.experts_scales = layout.moe_plan->layout.experts_scales_bytes;
+        meta_inputs.sizes.experts_prof = static_cast<uint64_t>(layout.moe_plan->prof_bytes.size());
+        meta_inputs.sizes.experts = layout.moe_plan->layout.total_experts_bytes;
+    }
+    if (layout.drafter_plan.has_value()) {
+        meta_inputs.sizes.drafter_mtp = layout.drafter_plan->section_size;
+        meta_inputs.drafter_meta = layout.drafter_plan->meta_json;
+    }
+}
+
 } // namespace
 
 std::optional<Nvfp4QuantMethod> parse_nvfp4_quant_method(std::string_view name) noexcept {
@@ -1244,42 +1333,16 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
     const SafetensorsCheckpoint& ckpt = *ckpt_res.value;
     ckpt.advise_sequential();
 
-    Result<detail::LayoutPlan> layout_res =
-        Result<detail::LayoutPlan>::failure("unsupported WarpArchId");
-    if (arch_id == WarpArchId::GEMMA4_UNIFIED) {
-        layout_res = detail::plan_gemma4(options, ckpt, meta_inputs);
-    } else if (arch_id == WarpArchId::GEMMA4) {
-        layout_res = detail::plan_gemma4_moe(options, ckpt, meta_inputs);
-    } else if (arch_id == WarpArchId::QWEN3_5) {
-        layout_res = detail::plan_qwen3_5(options, ckpt, meta_inputs);
-    }
+    auto layout_res = plan_arch_layout(options, ckpt, meta_inputs);
     if (!layout_res.ok()) {
         return Result<ConvertSummary>::failure(std::move(layout_res.error));
     }
     detail::LayoutPlan& layout = *layout_res.value;
 
     std::optional<SafetensorsCheckpoint> drafter_ckpt;
-    if (!options.drafter_dir.empty()) {
-        if (std::error_code ec; !std::filesystem::is_directory(options.drafter_dir, ec)) {
-            return Result<ConvertSummary>::failure(
-                "drafter_dir does not exist or is not a directory: '" +
-                options.drafter_dir.string() + "'");
-        }
-        auto dckpt_res = SafetensorsCheckpoint::open(options.drafter_dir);
-        if (!dckpt_res.ok()) {
-            return Result<ConvertSummary>::failure(std::move(dckpt_res.error));
-        }
-        drafter_ckpt.emplace(std::move(*dckpt_res.value));
-        drafter_ckpt->advise_sequential();
-
-        size_t drafter_quantized = 0U;
-        auto drafter_res = detail::plan_drafter_mtp(options, arch_id, *drafter_ckpt, meta_inputs,
-                                                    drafter_quantized);
-        if (!drafter_res.ok()) {
-            return Result<ConvertSummary>::failure(std::move(drafter_res.error));
-        }
-        layout.quantized_tensors += drafter_quantized;
-        layout.drafter_plan = std::move(*drafter_res.value);
+    if (auto dr_res = plan_optional_drafter(options, arch_id, meta_inputs, layout, drafter_ckpt);
+        !dr_res.ok()) {
+        return Result<ConvertSummary>::failure(std::move(dr_res.error));
     }
 
     if (auto cal_res =
@@ -1288,42 +1351,13 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
         return Result<ConvertSummary>::failure(std::move(cal_res.error));
     }
 
-    WarpTensorIndex tensor_index;
-    tensor_index.schema_version = 1U;
-    tensor_index.tensors.reserve(
-        (layout.readout_plan.has_value() ? 2U : 1U) + layout.dense_plan.size() +
-        (layout.drafter_plan.has_value() ? layout.drafter_plan->tensors.size() : 0U));
-    if (layout.readout_plan.has_value()) {
-        tensor_index.tensors.push_back(layout.readout_plan->tensor.desc);
-    }
-    tensor_index.tensors.push_back(layout.embed_plan.desc);
-    for (const detail::PlannedTensor& pt : layout.dense_plan) {
-        tensor_index.tensors.push_back(pt.desc);
-    }
-    if (layout.drafter_plan.has_value()) {
-        for (const detail::PlannedTensor& pt : layout.drafter_plan->tensors) {
-            tensor_index.tensors.push_back(pt.desc);
-        }
-    }
+    const WarpTensorIndex tensor_index = build_tensor_index(layout);
     const std::string tensor_index_text = serialize_tensor_index(tensor_index);
 
     const std::string model_id =
         options.model_id.empty() ? meta_inputs.default_model_id : options.model_id;
-    meta_inputs.tensor_index_size = static_cast<uint64_t>(tensor_index_text.size());
-    meta_inputs.readout_size = layout.readout_size;
-    meta_inputs.embeddings_size = layout.embeddings_size;
-    meta_inputs.dense_size = layout.dense_size;
-    if (layout.moe_plan.has_value()) {
-        meta_inputs.experts_layout_size =
-            static_cast<uint64_t>(layout.moe_plan->layout_json_text.size());
-        meta_inputs.experts_scales_size = layout.moe_plan->layout.experts_scales_bytes;
-        meta_inputs.experts_prof_size = static_cast<uint64_t>(layout.moe_plan->prof_bytes.size());
-        meta_inputs.experts_size = layout.moe_plan->layout.total_experts_bytes;
-    }
-    if (layout.drafter_plan.has_value()) {
-        meta_inputs.drafter_mtp_size = layout.drafter_plan->section_size;
-        meta_inputs.drafter_meta = layout.drafter_plan->meta_json;
-    }
+    populate_meta_section_sizes(layout, static_cast<uint64_t>(tensor_index_text.size()),
+                                meta_inputs);
     auto meta_text_res =
         detail::build_meta_json(options, model_id, meta_inputs, layout.readout_plan);
     if (!meta_text_res.ok()) {

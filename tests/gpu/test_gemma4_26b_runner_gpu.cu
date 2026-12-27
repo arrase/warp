@@ -350,14 +350,15 @@ TEST(Gemma4_26bRunnerGpuTest, StageTracesGoldenParityAndScratchBudget) {
               << "MiB margin="
               << (static_cast<double>(sb.remaining_margin_bytes) / static_cast<double>(kMiB))
               << "MiB stream_slots=" << sb.prefill_stream_batch_slots
-              << " persistent_scratch=" << pair.backend->persistent_scratch_bytes() << "B\n";
+              << " persistent_scratch=" << pair.backend->memory_stats().persistent_scratch_bytes
+              << "B\n";
 
     EXPECT_GE(sb.transient_capacity_bytes, 216ULL * kMiB);
     EXPECT_LE(sb.peak_bytes, sb.transient_capacity_bytes);
     EXPECT_GE(sb.remaining_margin_bytes, 16ULL * kMiB);
     EXPECT_GE(sb.prefill_stream_batch_slots, 16U);
-    EXPECT_GT(pair.backend->persistent_scratch_bytes(), 0ULL);
-    EXPECT_LT(pair.backend->persistent_scratch_bytes(), 4ULL * kMiB);
+    EXPECT_GT(pair.backend->memory_stats().persistent_scratch_bytes, 0ULL);
+    EXPECT_LT(pair.backend->memory_stats().persistent_scratch_bytes, 4ULL * kMiB);
 
     // 2) Verify TargetFrozenKvViews for Phase 16 MTP drafter seam.
     const TargetFrozenKvViews tv = pair.backend->target_frozen_kv_views();
@@ -655,10 +656,10 @@ TEST(Gemma4_26bRunnerGpuTest, CrossRegimeParityDeterminismAndSentinelFinalNorm) 
     EngineMetrics m_after_70{};
     pair.backend->fill_moe_metrics(m_after_70);
     const uint64_t cold_70_delta =
-        (m_after_70.moe_cold_experts_total - m_before_70.moe_cold_experts_total) / 2ULL;
+        (m_after_70.moe.cold_experts_total - m_before_70.moe.cold_experts_total) / 2ULL;
     EXPECT_GT(cold_70_delta, 0ULL);
-    EXPECT_GT(m_after_70.moe_cpu_time_us - m_before_70.moe_cpu_time_us, 0ULL);
-    EXPECT_GT(m_after_70.moe_gpu_time_us - m_before_70.moe_gpu_time_us, 0ULL);
+    EXPECT_GT(m_after_70.moe.cpu_time_us - m_before_70.moe.cpu_time_us, 0ULL);
+    EXPECT_GT(m_after_70.moe.gpu_time_us - m_before_70.moe.gpu_time_us, 0ULL);
 
     constexpr int64_t kTailRows = 8LL;
     const size_t tail_elems = static_cast<size_t>(kTailRows) * static_cast<size_t>(kVocabSize);
@@ -711,13 +712,14 @@ TEST(Gemma4_26bRunnerGpuTest, CrossRegimeParityDeterminismAndSentinelFinalNorm) 
 
     // 4) Retract VA_MoE 70% -> 40% hot and re-verify cross-regime parity (GPU vs Hybrid40)
     //    AND bit-exact GPU prefill streaming invariance across VA_MoE budgets (70% vs 40% vs 16MiB).
-    const uint32_t hot_70 = pair.backend->moe_hot_experts();
+    const uint32_t hot_70 = pair.backend->memory_stats().moe_hot_experts;
     SchedulerConfig cfg40 = opts.scheduler;
     cfg40.moe_max_pages = kMoePages40Pct;
-    ASSERT_EQ(pair.engine->reconfigure(cfg40, pair.backend->swa_kv_arena().max_pages(),
-                                       pair.backend->global_kv_arena().max_pages()),
+    ASSERT_EQ(pair.engine->reconfigure(cfg40,
+                                       pair.backend->runtime_refs().swa_kv_arena->max_pages(),
+                                       pair.backend->runtime_refs().global_kv_arena->max_pages()),
               WARP_OK);
-    const uint32_t hot_40 = pair.backend->moe_hot_experts();
+    const uint32_t hot_40 = pair.backend->memory_stats().moe_hot_experts;
     EXPECT_LT(hot_40, hot_70);
 
     ForcedScoreResult res_gpu64_40{};
@@ -752,7 +754,7 @@ TEST(Gemma4_26bRunnerGpuTest, CrossRegimeParityDeterminismAndSentinelFinalNorm) 
     EngineMetrics m_after_40{};
     pair.backend->fill_moe_metrics(m_after_40);
     const uint64_t cold_40_delta =
-        m_after_40.moe_cold_experts_total - m_before_40.moe_cold_experts_total;
+        m_after_40.moe.cold_experts_total - m_before_40.moe.cold_experts_total;
     EXPECT_GT(cold_40_delta, cold_70_delta);
 
     const DistributionAgreementReport dist_pre_vs_dec40 = distribution_agreement(
@@ -764,7 +766,7 @@ TEST(Gemma4_26bRunnerGpuTest, CrossRegimeParityDeterminismAndSentinelFinalNorm) 
     const double cos_70_vs_40 =
         compute_tail_logits_cosine(res_dec70_r1.full_logits, res_dec40.full_logits, 8U);
     std::cout << "[CrossRegime64 GPU64 vs Hybrid40] hot=" << hot_40 << "/"
-              << pair.backend->moe_total_experts() << " cold_experts=" << cold_40_delta
+              << pair.backend->memory_stats().moe_total_experts << " cold_experts=" << cold_40_delta
               << " tail8_kld=" << dist_pre_vs_dec40.kld_nats.mean
               << " tail8_cos=" << cos_pre_vs_dec40
               << " h70_vs_h40_kld=" << dist_70_vs_40.kld_nats.mean
@@ -783,10 +785,11 @@ TEST(Gemma4_26bRunnerGpuTest, CrossRegimeParityDeterminismAndSentinelFinalNorm) 
     //     and assert BIT-EXACT parity vs 70% budget on both chunk=64 and chunk=512.
     SchedulerConfig cfg16m = opts.scheduler;
     cfg16m.moe_max_pages = 8U;
-    ASSERT_EQ(pair.engine->reconfigure(cfg16m, pair.backend->swa_kv_arena().max_pages(),
-                                       pair.backend->global_kv_arena().max_pages()),
+    ASSERT_EQ(pair.engine->reconfigure(cfg16m,
+                                       pair.backend->runtime_refs().swa_kv_arena->max_pages(),
+                                       pair.backend->runtime_refs().global_kv_arena->max_pages()),
               WARP_OK);
-    EXPECT_LT(pair.backend->moe_hot_experts(), hot_40);
+    EXPECT_LT(pair.backend->memory_stats().moe_hot_experts, hot_40);
 
     ForcedScoreResult res_gpu64_16m{};
     ASSERT_EQ(pair.engine->score_forced(ForcedScoreRequest{.token_ids = prompt64,
@@ -840,8 +843,8 @@ TEST(Gemma4_26bRunnerGpuTest, CrossRegimeParityDeterminismAndSentinelFinalNorm) 
     // 6) Sentinel pre-fill check on d_final_norm_out_optional + d_logits_out.
     {
         ScopedKvBlocks kv_blocks{};
-        kv_blocks.swa = &pair.backend->swa_kv_arena();
-        kv_blocks.global = &pair.backend->global_kv_arena();
+        kv_blocks.swa = pair.backend->runtime_refs().swa_kv_arena;
+        kv_blocks.global = pair.backend->runtime_refs().global_kv_arena;
         kv_blocks.swa_ids.reserve(25U);
         kv_blocks.global_ids.reserve(5U);
         for (int i = 0; i < 25; ++i) {
@@ -1079,25 +1082,25 @@ TEST(Gemma4_26bRunnerGpuTest, IsolationVaMoeLifecycleParkUnparkAndNegatives) {
 
     // 4) VA_MoE retraction (70% -> 40%), re-expansion (40% -> 60%), and online promotion under
     //    StreamQuiescer.
-    const size_t swa_max = pair.backend->swa_kv_arena().max_pages();
-    const size_t glob_max = pair.backend->global_kv_arena().max_pages();
-    const uint64_t moe_bytes_70 = pair.backend->vram_moe_bytes();
+    const size_t swa_max = pair.backend->runtime_refs().swa_kv_arena->max_pages();
+    const size_t glob_max = pair.backend->runtime_refs().global_kv_arena->max_pages();
+    const uint64_t moe_bytes_70 = pair.backend->memory_stats().vram_moe_bytes;
 
     SchedulerConfig cfg40 = opts.scheduler;
     cfg40.moe_max_pages = kMoePages40Pct;
     ASSERT_EQ(pair.engine->reconfigure(cfg40, swa_max, glob_max), WARP_OK);
     EXPECT_EQ(pair.backend->moe_arena()->stats().mapped_pages, kMoePages40Pct);
     EXPECT_GE(pair.backend->moe_arena()->reclaimable_pages(), kMinRetractablePages);
-    EXPECT_LT(pair.backend->vram_moe_bytes(), moe_bytes_70);
+    EXPECT_LT(pair.backend->memory_stats().vram_moe_bytes, moe_bytes_70);
 
     SchedulerConfig cfg60 = opts.scheduler;
     cfg60.moe_max_pages = kMoePages60Pct;
     ASSERT_EQ(pair.engine->reconfigure(cfg60, swa_max, glob_max), WARP_OK);
     EXPECT_EQ(pair.backend->moe_arena()->stats().mapped_pages, kMoePages60Pct);
     EXPECT_GE(pair.backend->moe_arena()->reclaimable_pages(), kMinRetractablePages);
-    EXPECT_EQ(pair.backend->moe_hot_experts(),
+    EXPECT_EQ(pair.backend->memory_stats().moe_hot_experts,
               static_cast<uint32_t>(pair.backend->moe_arena()->stats().slot_capacity));
-    EXPECT_GT(pair.backend->vram_moe_bytes(),
+    EXPECT_GT(pair.backend->memory_stats().vram_moe_bytes,
               static_cast<uint64_t>(kMoePages40Pct) * kVmmPageBytes);
 
     // Run greedy generation + exercise online EWMA & promotion pipeline under StreamQuiescer.
@@ -1126,8 +1129,9 @@ TEST(Gemma4_26bRunnerGpuTest, IsolationVaMoeLifecycleParkUnparkAndNegatives) {
         DecodeRunArgs bad_args{};
         bad_args.total_rows = 1;
         bad_args.max_kv_len = 1;
-        EXPECT_EQ(pair.backend->forward_decode_batch(
-                      bad_args, pair.backend->d_decode_logits_buffer(), runtime->compute_stream()),
+        EXPECT_EQ(pair.backend->forward_decode_batch(bad_args,
+                                                     pair.backend->output_buffers().d_decode_logits,
+                                                     runtime->compute_stream()),
                   WARP_ERR_INVALID_ARG);
 
         // 5b) Attempting full-graph capture in HYBRID_ELASTIC must fail with WARP_ERR_UNSUPPORTED.
@@ -1143,7 +1147,7 @@ TEST(Gemma4_26bRunnerGpuTest, IsolationVaMoeLifecycleParkUnparkAndNegatives) {
         const cudaStream_t stream = runtime->compute_stream();
         ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), cudaSuccess);
         EXPECT_EQ(pair.backend->forward_decode_batch(
-                      cap_args, pair.backend->d_decode_logits_buffer(), stream),
+                      cap_args, pair.backend->output_buffers().d_decode_logits, stream),
                   WARP_ERR_UNSUPPORTED);
         cudaGraph_t cap_graph = nullptr;
         (void)cudaStreamEndCapture(stream, &cap_graph);
@@ -1163,8 +1167,8 @@ TEST(Gemma4_26bRunnerGpuTest, IsolationVaMoeLifecycleParkUnparkAndNegatives) {
     ASSERT_EQ(pair.engine->clear_cache(), WARP_OK);
     ASSERT_EQ(pair.engine->on_before_park(), WARP_OK);
     pair.engine->on_weights_parked();
-    EXPECT_EQ(pair.backend->vram_moe_bytes(), 0ULL);
-    EXPECT_EQ(pair.backend->moe_hot_experts(), 0U);
+    EXPECT_EQ(pair.backend->memory_stats().vram_moe_bytes, 0ULL);
+    EXPECT_EQ(pair.backend->memory_stats().moe_hot_experts, 0U);
 
     // Red control: any forward entry point while parked MUST return WARP_ERR_BUSY.
     EXPECT_EQ(
@@ -1177,8 +1181,8 @@ TEST(Gemma4_26bRunnerGpuTest, IsolationVaMoeLifecycleParkUnparkAndNegatives) {
               WARP_ERR_BUSY);
 
     ASSERT_EQ(pair.engine->on_weights_reactivated(), WARP_OK);
-    EXPECT_GT(pair.backend->vram_moe_bytes(), 0ULL);
-    EXPECT_GT(pair.backend->moe_hot_experts(), 0U);
+    EXPECT_GT(pair.backend->memory_stats().vram_moe_bytes, 0ULL);
+    EXPECT_GT(pair.backend->memory_stats().moe_hot_experts, 0U);
 
     ForcedScoreResult post_park{};
     ASSERT_EQ(
@@ -1293,19 +1297,19 @@ TEST(Gemma4_26bRunnerGpuTest, HybridEagerDecodeThroughputAndDeterminism) {
 
         ASSERT_GT(timed_steps, 0);
         EXPECT_GT(timed_tokens, 0);
-        EXPECT_GT(m1.moe_gpu_time_us - m0.moe_gpu_time_us, 0ULL);
-        EXPECT_GT(m1.moe_cpu_time_us - m0.moe_cpu_time_us, 0ULL);
+        EXPECT_GT(m1.moe.gpu_time_us - m0.moe.gpu_time_us, 0ULL);
+        EXPECT_GT(m1.moe.cpu_time_us - m0.moe.cpu_time_us, 0ULL);
 
         const double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         const double itl_ms = total_ms / static_cast<double>(timed_steps);
         const double tok_s =
             (static_cast<double>(timed_tokens) * 1000.0) / std::max(total_ms, 1e-6);
-        const double gpu_us_step = static_cast<double>(m1.moe_gpu_time_us - m0.moe_gpu_time_us) /
+        const double gpu_us_step = static_cast<double>(m1.moe.gpu_time_us - m0.moe.gpu_time_us) /
                                    static_cast<double>(timed_steps);
-        const double cpu_us_step = static_cast<double>(m1.moe_cpu_time_us - m0.moe_cpu_time_us) /
+        const double cpu_us_step = static_cast<double>(m1.moe.cpu_time_us - m0.moe.cpu_time_us) /
                                    static_cast<double>(timed_steps);
         const double cold_step =
-            static_cast<double>(m1.moe_cold_experts_total - m0.moe_cold_experts_total) /
+            static_cast<double>(m1.moe.cold_experts_total - m0.moe.cold_experts_total) /
             static_cast<double>(timed_steps);
 
         std::cout << "[EagerOvlE2 Bench M=" << batch_m << "] steps=" << timed_steps
@@ -1321,7 +1325,7 @@ TEST(Gemma4_26bRunnerGpuTest, HybridEagerDecodeThroughputAndDeterminism) {
     }
 
     // Fixed-residency EagerOvlE2 decode determinism (--repeat 2 bit-exact with zero promotions).
-    ASSERT_EQ(cudaStreamSynchronize(pair.backend->weights().copy_stream()), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(pair.backend->weights().moe().copy_stream), cudaSuccess);
     ASSERT_EQ(pair.backend->on_slots_committed(0, runtime->compute_stream()), WARP_OK);
     const std::vector<int32_t> slot_table_before = pair.backend->moe_arena()->snapshot_slot_table();
     ForcedScoreResult r1{};

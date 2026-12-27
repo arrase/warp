@@ -527,9 +527,7 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
 }
 
 [[nodiscard]] Result<ModelFootprintSpec>
-parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, uint64_t dense_override,
-                     uint64_t embed_override, uint64_t lm_head_override, uint64_t readout_override,
-                     uint64_t experts_override = 0ULL, uint64_t drafter_override = 0ULL) {
+parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, MetaFootprintBytes fp) {
     const nlohmann::json meta = nlohmann::json::parse(meta_json, nullptr, false);
     if (meta.is_discarded() || !meta.is_object()) {
         return Result<ModelFootprintSpec>::failure("invalid .warp meta JSON object");
@@ -549,14 +547,6 @@ parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, uint64_t dens
     parse_meta_geometry(meta, spec, tie_word_embeddings);
     parse_capabilities_and_codecs(meta, spec, tie_word_embeddings);
 
-    MetaFootprintBytes fp{
-        .dense = dense_override,
-        .embed = embed_override,
-        .lm_head = lm_head_override,
-        .readout = readout_override,
-        .experts = experts_override,
-        .drafter_mtp = drafter_override,
-    };
     read_footprint_bytes(meta, fp);
 
     if (fp.readout > 0ULL || meta.contains("readout_codes")) {
@@ -1798,11 +1788,16 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
     const SectionEntry* ro_sec = wf.find_section("readout");
     const SectionEntry* exp_sec = wf.find_section(kSectionExperts);
     const SectionEntry* drafter_sec = wf.find_section(kSectionDrafterMtp);
-    auto spec_res = parse_warp_meta_impl(
-        wf.header().arch_id, *meta_res.value, (dense_sec != nullptr) ? dense_sec->size : 0ULL,
-        (emb_sec != nullptr) ? emb_sec->size : 0ULL, (lm_sec != nullptr) ? lm_sec->size : 0ULL,
-        (ro_sec != nullptr) ? ro_sec->size : 0ULL, (exp_sec != nullptr) ? exp_sec->size : 0ULL,
-        (drafter_sec != nullptr) ? drafter_sec->size : 0ULL);
+    auto spec_res =
+        parse_warp_meta_impl(wf.header().arch_id, *meta_res.value,
+                             MetaFootprintBytes{
+                                 .dense = (dense_sec != nullptr) ? dense_sec->size : 0ULL,
+                                 .embed = (emb_sec != nullptr) ? emb_sec->size : 0ULL,
+                                 .lm_head = (lm_sec != nullptr) ? lm_sec->size : 0ULL,
+                                 .readout = (ro_sec != nullptr) ? ro_sec->size : 0ULL,
+                                 .experts = (exp_sec != nullptr) ? exp_sec->size : 0ULL,
+                                 .drafter_mtp = (drafter_sec != nullptr) ? drafter_sec->size : 0ULL,
+                             });
     if (!spec_res.ok()) {
         return spec_res;
     }
@@ -2111,8 +2106,13 @@ uint64_t ModelFootprintSpec::effective_pinned_embed_bytes(uint32_t model_flags) 
 Result<ModelFootprintSpec> ModelFootprintSpec::from_warp_meta_json(
     uint32_t arch_id, std::string_view meta_json, uint64_t weights_section_bytes,
     uint64_t embed_section_bytes, uint64_t lm_head_section_bytes, uint64_t drafter_section_bytes) {
-    return parse_warp_meta_impl(arch_id, meta_json, weights_section_bytes, embed_section_bytes,
-                                lm_head_section_bytes, 0ULL, 0ULL, drafter_section_bytes);
+    return parse_warp_meta_impl(arch_id, meta_json,
+                                MetaFootprintBytes{
+                                    .dense = weights_section_bytes,
+                                    .embed = embed_section_bytes,
+                                    .lm_head = lm_head_section_bytes,
+                                    .drafter_mtp = drafter_section_bytes,
+                                });
 }
 
 Result<ModelFootprintSpec> ModelFootprintSpec::from_path(const std::filesystem::path& path) {

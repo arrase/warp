@@ -73,7 +73,7 @@ struct DynamicLayout {
     size_t total_persistent_bytes = 0U;
 };
 
-[[nodiscard]] warp_status_t compute_dynamic_layout(const PipeAModelBackend& backend,
+[[nodiscard]] warp_status_t compute_dynamic_layout(PipeAModelBackend& backend,
                                                    const SchedulerConfig& cfg,
                                                    DynamicLayout& out) noexcept {
     out = DynamicLayout{};
@@ -85,6 +85,8 @@ struct DynamicLayout {
     if (vocab_size <= 0) {
         return WARP_ERR_INVALID_ARG;
     }
+    const BackendAttnGeometry attn_geom = backend.attn_geometry();
+    const BackendOutputBuffers out_bufs = backend.output_buffers();
 
     out.max_bucket_rows =
         std::max(std::max(cfg.max_batch, select_decode_bucket(cfg.max_batch, cfg.max_batch)),
@@ -92,14 +94,14 @@ struct DynamicLayout {
     out.max_meta_rows = std::max(cfg.max_chunk_tokens, out.max_bucket_rows);
     out.max_bias_entries = static_cast<size_t>(out.max_bucket_rows) * kBiasEntriesPerRowCap;
 
-    if (backend.num_swa_layers() > 0) {
+    if (attn_geom.num_swa_layers > 0) {
         attn::KvBlockGeometry swa_geom{};
         if (const warp_status_t st =
-                attn::compute_kv_block_geometry(backend.swa_attn_config(), swa_geom);
+                attn::compute_kv_block_geometry(*attn_geom.swa_attn_config, swa_geom);
             st != WARP_OK) {
             return st;
         }
-        const int ring_cap = backend.swa_attn_config().ring_capacity_tokens;
+        const int ring_cap = attn_geom.swa_attn_config->ring_capacity_tokens;
         if (ring_cap <= 0 || (ring_cap % swa_geom.block_tokens) != 0) {
             return WARP_ERR_INVALID_ARG;
         }
@@ -107,10 +109,10 @@ struct DynamicLayout {
         out.swa_layer_stride_entries = cfg.max_batch * out.max_swa_blocks_per_seq;
     }
 
-    if (backend.num_global_layers() > 0) {
+    if (attn_geom.num_global_layers > 0) {
         attn::KvBlockGeometry global_geom{};
         if (const warp_status_t st =
-                attn::compute_kv_block_geometry(backend.global_attn_config(), global_geom);
+                attn::compute_kv_block_geometry(*attn_geom.global_attn_config, global_geom);
             st != WARP_OK) {
             return st;
         }
@@ -127,9 +129,9 @@ struct DynamicLayout {
         return checked_add(out_off, bytes, cursor);
     };
 
-    const size_t swa_table_entries = static_cast<size_t>(backend.num_swa_layers()) *
+    const size_t swa_table_entries = static_cast<size_t>(attn_geom.num_swa_layers) *
                                      static_cast<size_t>(out.swa_layer_stride_entries);
-    const size_t global_table_entries = static_cast<size_t>(backend.num_global_layers()) *
+    const size_t global_table_entries = static_cast<size_t>(attn_geom.num_global_layers) *
                                         static_cast<size_t>(out.global_layer_stride_entries);
 
     if (!push_field(static_cast<size_t>(out.max_meta_rows) * sizeof(int32_t), out.token_ids_off) ||
@@ -160,9 +162,9 @@ struct DynamicLayout {
     out.res_bytes =
         static_cast<size_t>(out.max_bucket_rows) * sizeof(sampling::SamplingTokenResult);
     const int max_samp_rows =
-        std::max({out.max_bucket_rows, cfg.eval_lm_head_micro_batch, backend.max_logits_rows()});
+        std::max({out.max_bucket_rows, cfg.eval_lm_head_micro_batch, out_bufs.max_logits_rows});
     out.sampling_scratch_bytes = sampling::sampling_scratch_bytes(max_samp_rows);
-    const int max_forced_rows = std::max(1, backend.max_logits_rows());
+    const int max_forced_rows = std::max(1, out_bufs.max_logits_rows);
     out.forced_targets_bytes = static_cast<size_t>(max_forced_rows) * sizeof(int32_t);
     out.forced_outputs_bytes =
         static_cast<size_t>(max_forced_rows) * sizeof(sampling::ForcedScoreRowOutput);
@@ -202,22 +204,24 @@ template <typename T>
 
 [[nodiscard]] PrefixCacheConfig build_prefix_cache_config(const PipeAModelBackend& backend,
                                                           const SchedulerConfig& cfg) {
+    const BackendAttnGeometry attn_geom = backend.attn_geometry();
     PrefixCacheConfig out{};
-    out.swa_layers = backend.num_swa_layers();
-    out.global_layers = backend.num_global_layers();
+    out.swa_layers = attn_geom.num_swa_layers;
+    out.global_layers = attn_geom.num_global_layers;
     out.enabled = cfg.enable_prefix_cache;
 
     if (out.swa_layers > 0) {
         attn::KvBlockGeometry swa_geom{};
-        if (attn::compute_kv_block_geometry(backend.swa_attn_config(), swa_geom) == WARP_OK) {
+        if (attn::compute_kv_block_geometry(*attn_geom.swa_attn_config, swa_geom) == WARP_OK) {
             out.swa_block_tokens = swa_geom.block_tokens;
         }
-        out.swa_window_size = backend.swa_attn_config().window_size;
-        out.swa_ring_capacity_tokens = backend.swa_attn_config().ring_capacity_tokens;
+        out.swa_window_size = attn_geom.swa_attn_config->window_size;
+        out.swa_ring_capacity_tokens = attn_geom.swa_attn_config->ring_capacity_tokens;
     }
     if (out.global_layers > 0) {
         attn::KvBlockGeometry global_geom{};
-        if (attn::compute_kv_block_geometry(backend.global_attn_config(), global_geom) == WARP_OK) {
+        if (attn::compute_kv_block_geometry(*attn_geom.global_attn_config, global_geom) ==
+            WARP_OK) {
             out.global_block_tokens = global_geom.block_tokens;
         }
     }
@@ -302,7 +306,8 @@ build_draft_policy_config(PipeAModelBackend& backend, const SchedulerConfig& cfg
     p.mode = cfg.speculative;
     p.max_seq_slots = std::max(1, cfg.max_batch);
     p.max_draft_tokens = speculative::kMaxSpecDraftTokens;
-    p.is_hybrid_elastic = cfg.is_hybrid_elastic || !backend.supports_full_resident_graphs();
+    p.is_hybrid_elastic =
+        cfg.is_hybrid_elastic || !backend.attn_geometry().supports_full_resident_graphs;
     const speculative::NeuralDrafter* drafter = backend.neural_drafter();
     p.has_neural_drafter = (drafter != nullptr && drafter->is_ready());
     return p;
@@ -359,7 +364,7 @@ SchedulerPipeA::create(std::unique_ptr<PipeAModelBackend> backend, const Schedul
     }
 
     SchedulerConfig effective = config;
-    if (!backend->supports_full_resident_graphs()) {
+    if (!backend->attn_geometry().supports_full_resident_graphs) {
         effective.enable_cuda_graphs = false;
     }
 
@@ -379,8 +384,9 @@ SchedulerPipeA::SchedulerPipeA(PrivateTag, std::unique_ptr<PipeAModelBackend> ba
                                const PrefixCacheConfig& cache_cfg,
                                const RunnerTraceHooks* trace_hooks)
     : backend_(std::move(backend)), config_(effective_config), trace_hooks_(trace_hooks),
-      prefix_cache_(cache_cfg, backend_->swa_kv_arena(), backend_->global_kv_arena()),
-      core_(config_, prefix_cache_, backend_->graphs_budget()),
+      prefix_cache_(cache_cfg, *backend_->runtime_refs().swa_kv_arena,
+                    *backend_->runtime_refs().global_kv_arena),
+      core_(config_, prefix_cache_, *backend_->runtime_refs().graphs_budget),
       slot_rt_(static_cast<size_t>(config_.max_batch)),
       suffix_drafter_(
           std::make_unique<speculative::SuffixDrafter>(build_suffix_drafter_config(config_))),
@@ -395,7 +401,7 @@ SchedulerPipeA::~SchedulerPipeA() noexcept {
         mask_ready_event_ = nullptr;
     }
     if (mask_stream_registered_ && backend_) {
-        (void)backend_->quiescer().unregister_stream(
+        (void)backend_->runtime_refs().quiescer->unregister_stream(
             reinterpret_cast<VmmStreamHandle>(mask_copy_stream_));
         mask_stream_registered_ = false;
     }
@@ -404,7 +410,8 @@ SchedulerPipeA::~SchedulerPipeA() noexcept {
         mask_copy_stream_ = nullptr;
     }
     if (stream_registered_ && backend_) {
-        (void)backend_->quiescer().unregister_stream(reinterpret_cast<VmmStreamHandle>(stream_));
+        (void)backend_->runtime_refs().quiescer->unregister_stream(
+            reinterpret_cast<VmmStreamHandle>(stream_));
         stream_registered_ = false;
     }
     if (stream_ != nullptr) {
@@ -660,7 +667,7 @@ warp_status_t SchedulerPipeA::alloc_dynamic_resources(const SchedulerConfig& cfg
         return st;
     }
 
-    ScratchArena& scratch = backend_->scratch_arena();
+    ScratchArena& scratch = *backend_->runtime_refs().scratch_arena;
     if (dyn.total_persistent_bytes > scratch.persistent_free_bytes()) {
         return WARP_REFUSED_CAPACITY;
     }
@@ -800,8 +807,8 @@ warp_status_t SchedulerPipeA::init_gpu_resources() {
         err != cudaSuccess) {
         return cuda_to_warp(err);
     }
-    if (const warp_status_t st =
-            backend_->quiescer().register_stream(reinterpret_cast<VmmStreamHandle>(stream_));
+    if (const warp_status_t st = backend_->runtime_refs().quiescer->register_stream(
+            reinterpret_cast<VmmStreamHandle>(stream_));
         st != WARP_OK) {
         return st;
     }
@@ -812,7 +819,7 @@ warp_status_t SchedulerPipeA::init_gpu_resources() {
         err != cudaSuccess) {
         return cuda_to_warp(err);
     }
-    if (const warp_status_t st = backend_->quiescer().register_stream(
+    if (const warp_status_t st = backend_->runtime_refs().quiescer->register_stream(
             reinterpret_cast<VmmStreamHandle>(mask_copy_stream_));
         st != WARP_OK) {
         return st;
@@ -873,27 +880,31 @@ void SchedulerPipeA::record_llg_cpu_latency(uint64_t latency_ns) noexcept {
 }
 
 void SchedulerPipeA::fill_all_block_tables_guard() {
+    const BackendAttnGeometry attn_geom = backend_->attn_geometry();
+    const BackendRuntimeRefs rt = backend_->runtime_refs();
     std::byte* base = host_stage_ptr();
-    if (backend_->num_swa_layers() > 0 && swa_layer_stride_entries_ > 0) {
+    if (attn_geom.num_swa_layers > 0 && swa_layer_stride_entries_ > 0) {
         auto* dst = reinterpret_cast<uint32_t*>(base + stage_layout_.swa_tables_off);
-        const size_t total = static_cast<size_t>(backend_->num_swa_layers()) *
+        const size_t total = static_cast<size_t>(attn_geom.num_swa_layers) *
                              static_cast<size_t>(swa_layer_stride_entries_);
-        std::fill_n(dst, total, backend_->swa_kv_arena().guard_block_id());
+        std::fill_n(dst, total, rt.swa_kv_arena->guard_block_id());
     }
-    if (backend_->num_global_layers() > 0 && global_layer_stride_entries_ > 0) {
+    if (attn_geom.num_global_layers > 0 && global_layer_stride_entries_ > 0) {
         auto* dst = reinterpret_cast<uint32_t*>(base + stage_layout_.global_tables_off);
-        const size_t total = static_cast<size_t>(backend_->num_global_layers()) *
+        const size_t total = static_cast<size_t>(attn_geom.num_global_layers) *
                              static_cast<size_t>(global_layer_stride_entries_);
-        std::fill_n(dst, total, backend_->global_kv_arena().guard_block_id());
+        std::fill_n(dst, total, rt.global_kv_arena->guard_block_id());
     }
 }
 
 void SchedulerPipeA::pack_slot_block_tables(size_t slot_idx, const SequenceKvState& kv_state) {
+    const BackendAttnGeometry attn_geom = backend_->attn_geometry();
+    const BackendRuntimeRefs rt = backend_->runtime_refs();
     std::byte* base = host_stage_ptr();
-    const int swa_layers = backend_->num_swa_layers();
+    const int swa_layers = attn_geom.num_swa_layers;
     if (swa_layers > 0 && max_swa_blocks_per_seq_ > 0) {
         auto* swa_dst = reinterpret_cast<uint32_t*>(base + stage_layout_.swa_tables_off);
-        const uint32_t guard = backend_->swa_kv_arena().guard_block_id();
+        const uint32_t guard = rt.swa_kv_arena->guard_block_id();
         const auto max_b = static_cast<size_t>(max_swa_blocks_per_seq_);
         const auto layer_stride = static_cast<size_t>(swa_layer_stride_entries_);
         for (int l = 0; l < swa_layers; ++l) {
@@ -910,10 +921,10 @@ void SchedulerPipeA::pack_slot_block_tables(size_t slot_idx, const SequenceKvSta
         }
     }
 
-    const int global_layers = backend_->num_global_layers();
+    const int global_layers = attn_geom.num_global_layers;
     if (global_layers > 0 && max_global_blocks_per_seq_ > 0) {
         auto* global_dst = reinterpret_cast<uint32_t*>(base + stage_layout_.global_tables_off);
-        const uint32_t guard = backend_->global_kv_arena().guard_block_id();
+        const uint32_t guard = rt.global_kv_arena->guard_block_id();
         const auto max_b = static_cast<size_t>(max_global_blocks_per_seq_);
         const auto layer_stride = static_cast<size_t>(global_layer_stride_entries_);
         for (int l = 0; l < global_layers; ++l) {
@@ -942,9 +953,9 @@ warp_status_t SchedulerPipeA::upload_stage_async(size_t bytes) {
 
 warp_status_t SchedulerPipeA::launch_sampling_tail(int rows, uint32_t max_top_logprobs,
                                                    cudaStream_t stream) noexcept {
-    float* const d_logits = backend_->d_decode_logits_buffer();
+    float* const d_logits = backend_->output_buffers().d_decode_logits;
     const int vocab_size = backend_->model_info().vocab_size;
-    const float softcap = backend_->final_logit_softcap();
+    const float softcap = backend_->attn_geometry().final_logit_softcap;
     const auto* d_row_params = reinterpret_cast<const sampling::DeviceSamplingRowParams*>(
         d_stage_base_ + stage_layout_.row_params_off);
     const auto* d_bias_entries = reinterpret_cast<const sampling::LogitBiasEntry*>(
@@ -959,9 +970,9 @@ warp_status_t SchedulerPipeA::launch_sampling_single_row(int logits_row, int par
                                                          uint32_t top_logprobs,
                                                          cudaStream_t stream) noexcept {
     const int vocab_size = backend_->model_info().vocab_size;
-    float* const d_row_logits = backend_->d_decode_logits_buffer() +
+    float* const d_row_logits = backend_->output_buffers().d_decode_logits +
                                 (static_cast<size_t>(logits_row) * static_cast<size_t>(vocab_size));
-    const float softcap = backend_->final_logit_softcap();
+    const float softcap = backend_->attn_geometry().final_logit_softcap;
     const auto* d_row_params = reinterpret_cast<const sampling::DeviceSamplingRowParams*>(
                                    d_stage_base_ + stage_layout_.row_params_off) +
                                param_idx;
@@ -1247,8 +1258,8 @@ warp_status_t SchedulerPipeA::capture_decode_graph(int bucket_rows) {
 
     auto run_body = [&]() -> warp_status_t {
         const PdlScope pdl_scope;
-        return backend_->forward_decode_batch(graph_args, backend_->d_decode_logits_buffer(),
-                                              stream_);
+        return backend_->forward_decode_batch(graph_args,
+                                              backend_->output_buffers().d_decode_logits, stream_);
     };
 
     {
@@ -1359,7 +1370,7 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
     sampling::SamplingTokenResult sampled_res{};
 
     {
-        const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         StreamSyncOnExit sync_on_exit(stream_);
 
         std::byte* base = host_stage_ptr();
@@ -1447,7 +1458,8 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
             .trace_hooks = trace_hooks_,
         };
 
-        uint16_t* const norm_out = run_sampling ? backend_->d_prefill_norm_buffer() : nullptr;
+        const BackendOutputBuffers out_bufs = backend_->output_buffers();
+        uint16_t* const norm_out = run_sampling ? out_bufs.d_prefill_norm : nullptr;
         if (const warp_status_t st = backend_->forward_prefill_chunk(
                 args, norm_out, /*compute_all_norm_rows=*/false, stream_);
             st != WARP_OK) {
@@ -1466,7 +1478,7 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
                 }
             }
             if (const warp_status_t st = backend_->forward_lm_head_rows(
-                    norm_out, 1LL, backend_->d_decode_logits_buffer(), stream_);
+                    norm_out, 1LL, out_bufs.d_decode_logits, stream_);
                 st != WARP_OK) {
                 return st;
             }
@@ -1605,7 +1617,7 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
     bool all_identity_rows = (static_cast<int>(slot_count) == live_rows);
 
     {
-        const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         StreamSyncOnExit sync_on_exit(stream_);
 
         // Lazily capture graph before packing the live step into the staging buffer.
@@ -1765,7 +1777,7 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
             };
             const PdlScope pdl_scope;
             if (const warp_status_t st = backend_->forward_decode_batch(
-                    eager_args, backend_->d_decode_logits_buffer(), stream_);
+                    eager_args, backend_->output_buffers().d_decode_logits, stream_);
                 st != WARP_OK) {
                 return st;
             }
@@ -1925,7 +1937,7 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
     int total_committed_tokens = 0;
     const int hidden_size = backend_->model_info().hidden_size;
     {
-        const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         for (size_t s = 0U; s < slot_count; ++s) {
             const size_t slot_idx = plan.slot_indices[s];
             const DecodeSlotSlice sl = plan.slot_slices.empty()
@@ -2148,7 +2160,7 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
             }
         }
 
-        const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         StreamSyncOnExit sync_on_exit(stream_);
 
         std::byte* h_base = host_stage_ptr();
@@ -2319,7 +2331,8 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
 
     const int live_rows = plan.live_rows;
     const size_t slot_count = plan.slot_indices.size();
-    bool launch_graph = plan.use_cuda_graph && backend_->supports_full_resident_graphs();
+    bool launch_graph =
+        plan.use_cuda_graph && backend_->attn_geometry().supports_full_resident_graphs;
 
     std::vector<int> spec_consumed_drafts(slot_count, 0);
     std::vector<int> slot_llg_stopped_at_draft(slot_count, -1);
@@ -2343,7 +2356,7 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
 
     float verify_ms = 0.0F;
     {
-        const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         StreamSyncOnExit sync_on_exit(stream_);
 
         const int bucket_rows = launch_graph ? plan.graph_bucket_rows : live_rows;
@@ -2519,7 +2532,7 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
             };
             const PdlScope pdl_scope;
             if (const warp_status_t st = backend_->forward_decode_batch(
-                    eager_args, backend_->d_decode_logits_buffer(), stream_);
+                    eager_args, backend_->output_buffers().d_decode_logits, stream_);
                 st != WARP_OK) {
                 return st;
             }
@@ -2626,9 +2639,9 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
             const auto* d_bias_entries = reinterpret_cast<const sampling::LogitBiasEntry*>(
                 d_stage_base_ + stage_layout_.bias_entries_off);
             if (const warp_status_t st = sampling::speculative_verify_and_resample_f32(
-                    backend_->d_decode_logits_buffer(), d_spec_row_params_, d_bias_entries,
+                    backend_->output_buffers().d_decode_logits, d_spec_row_params_, d_bias_entries,
                     d_spec_results_, d_sampling_scratch_, d_sampling_scratch_bytes_, live_rows,
-                    vocab_size, max_top_lp, backend_->final_logit_softcap(), stream_);
+                    vocab_size, max_top_lp, backend_->attn_geometry().final_logit_softcap, stream_);
                 st != WARP_OK) {
                 rollback_spec_llg();
                 return st;
@@ -2890,7 +2903,7 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
 
     int total_committed_tokens = 0;
     {
-        const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         for (size_t s = 0U; s < slot_count; ++s) {
             const DecodeSlotSlice& sl = plan.slot_slices[s];
             const SpecSlotCommitResult& cr = commit_results[s];
@@ -3101,7 +3114,7 @@ warp_status_t SchedulerPipeA::run_until_idle(const StepCallback& on_event) {
 
 warp_status_t SchedulerPipeA::cancel(uint64_t request_id) {
     const std::optional<size_t> slot_idx = core_.find_slot(request_id);
-    if (in_spec_step_ && slot_idx.has_value() && core_.slot(*slot_idx).spec_kv_snapshot.active) {
+    if (in_spec_step_ && slot_idx.has_value() && core_.slot(*slot_idx).spec.kv_snapshot.active) {
         pending_cancel_ids_.insert(request_id);
         pending_llg_.erase(request_id);
         pending_answer_now_.erase(request_id);
@@ -3137,7 +3150,7 @@ warp_status_t SchedulerPipeA::clear_cache() {
     core_.clear_cache();
     validate_ns_count_ = 0U;
     validate_ns_head_ = 0U;
-    (void)backend_->reservoir().trim_free_pool(0U);
+    (void)backend_->runtime_refs().reservoir->trim_free_pool(0U);
     return WARP_OK;
 }
 
@@ -3160,10 +3173,11 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
     const int32_t vocab_size = backend_->model_info().vocab_size;
     const int32_t hidden_size = backend_->model_info().hidden_size;
 
+    const BackendOutputBuffers out_bufs = backend_->output_buffers();
     if (req.token_ids.size() < 2U ||
         std::cmp_greater(req.token_ids.size(), config_.max_context_tokens) || req.chunk_size <= 0 ||
         req.chunk_size > config_.max_chunk_tokens || req.lm_head_micro_batch <= 0 ||
-        req.lm_head_micro_batch > backend_->max_logits_rows()) {
+        req.lm_head_micro_batch > out_bufs.max_logits_rows) {
         return WARP_ERR_INVALID_ARG;
     }
     for (const int32_t tok : req.token_ids) {
@@ -3200,8 +3214,8 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
         }
     }
 
-    const float softcap = backend_->final_logit_softcap();
-    float* const d_logits = backend_->d_decode_logits_buffer();
+    const float softcap = backend_->attn_geometry().final_logit_softcap;
+    float* const d_logits = out_bufs.d_decode_logits;
     std::vector<sampling::ForcedScoreRowOutput> host_forced_out(
         static_cast<size_t>(std::max(1, req.lm_head_micro_batch)));
     double sum_logprob = 0.0;
@@ -3263,7 +3277,8 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
             }
             const bool has_target = (pos < (total_tokens - 1));
             {
-                const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+                const auto exec_guard =
+                    backend_->runtime_refs().quiescer->acquire_execution_guard();
                 StreamSyncOnExit sync_on_exit(stream_);
 
                 tok_ids[0] = req.token_ids[static_cast<size_t>(pos)];
@@ -3405,9 +3420,10 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
                 st != WARP_OK) {
                 return st;
             }
-            uint16_t* const norm_buf = backend_->d_prefill_norm_buffer();
+            uint16_t* const norm_buf = out_bufs.d_prefill_norm;
             {
-                const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+                const auto exec_guard =
+                    backend_->runtime_refs().quiescer->acquire_execution_guard();
                 StreamSyncOnExit sync_on_exit(stream_);
 
                 for (int i = 0; i < chunk_len; ++i) {
@@ -3471,7 +3487,8 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
                 }
 
                 {
-                    const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+                    const auto exec_guard =
+                        backend_->runtime_refs().quiescer->acquire_execution_guard();
                     StreamSyncOnExit sync_on_exit(stream_);
 
                     const uint16_t* row_ptr = norm_buf + (static_cast<size_t>(mb.local_offset) *
@@ -3581,15 +3598,15 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
 }
 
 EngineMetrics SchedulerPipeA::metrics() const {
+    const BackendRuntimeRefs rt = backend_->runtime_refs();
     EngineMetrics m = core_.metrics();
     m.vram_weights_bytes = backend_->model_info().vram_weights_bytes;
     m.vram_kv_bytes =
-        (backend_->swa_kv_arena().mapped_pages() + backend_->global_kv_arena().mapped_pages()) *
-        kVmmPageBytes;
-    m.llg_validate_count = llg_validate_count_;
-    m.llg_mask_count = llg_mask_count_;
-    m.llg_reject_count = llg_reject_count_;
-    m.llg_ff_tokens_total = llg_ff_tokens_total_;
+        (rt.swa_kv_arena->mapped_pages() + rt.global_kv_arena->mapped_pages()) * kVmmPageBytes;
+    m.llg.validate_count = llg_validate_count_;
+    m.llg.mask_count = llg_mask_count_;
+    m.llg.reject_count = llg_reject_count_;
+    m.llg.ff_tokens_total = llg_ff_tokens_total_;
     if (validate_ns_count_ > 0U) {
         std::vector<uint64_t> samples(validate_ns_ring_.begin(),
                                       validate_ns_ring_.begin() +
@@ -3597,14 +3614,14 @@ EngineMetrics SchedulerPipeA::metrics() const {
         const size_t mid = samples.size() / 2U;
         std::nth_element(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(mid),
                          samples.end());
-        m.llg_validate_p50_ns = samples[mid];
+        m.llg.validate_p50_ns = samples[mid];
     }
     const speculative::SpeculativeStepStats sp = draft_policy_.stats();
-    m.spec_draft_tokens_total = sp.draft_tokens;
-    m.spec_accepted_tokens_total = sp.accepted_tokens;
-    m.spec_verify_steps_total = sp.verify_steps;
-    m.spec_suffix_hits_total = sp.suffix_hits;
-    m.spec_drafter_time_us = sp.drafter_time_us;
+    m.spec.draft_tokens_total = sp.draft_tokens;
+    m.spec.accepted_tokens_total = sp.accepted_tokens;
+    m.spec.verify_steps_total = sp.verify_steps;
+    m.spec.suffix_hits_total = sp.suffix_hits;
+    m.spec.drafter_time_us = sp.drafter_time_us;
     backend_->fill_moe_metrics(m);
     return m;
 }
@@ -3627,14 +3644,15 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
         return WARP_ERR_BUSY;
     }
 
+    const BackendRuntimeRefs rt = backend_->runtime_refs();
     SchedulerConfig effective = new_cfg;
-    if (!backend_->supports_full_resident_graphs()) {
+    if (!backend_->attn_geometry().supports_full_resident_graphs) {
         effective.enable_cuda_graphs = false;
     }
 
     const SchedulerConfig old_cfg = config_;
-    const size_t old_swa_max_pages = backend_->swa_kv_arena().max_pages();
-    const size_t old_global_max_pages = backend_->global_kv_arena().max_pages();
+    const size_t old_swa_max_pages = rt.swa_kv_arena->max_pages();
+    const size_t old_global_max_pages = rt.global_kv_arena->max_pages();
 
     if (mask_copy_stream_ != nullptr) {
         (void)cudaStreamSynchronize(mask_copy_stream_);
@@ -3662,8 +3680,8 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
         }
         if (!effective.enable_prefix_cache) {
             prefix_cache_.clear();
-        } else if (backend_->swa_kv_arena().mapped_pages() > new_swa_max_pages ||
-                   backend_->global_kv_arena().mapped_pages() > new_global_max_pages) {
+        } else if (rt.swa_kv_arena->mapped_pages() > new_swa_max_pages ||
+                   rt.global_kv_arena->mapped_pages() > new_global_max_pages) {
             (void)prefix_cache_.evict_until_pages_at_most(new_swa_max_pages, new_global_max_pages);
         }
         if (const warp_status_t st =
@@ -3671,7 +3689,7 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
             st != WARP_OK) {
             return st;
         }
-        if (!backend_->supports_full_resident_graphs()) {
+        if (!backend_->attn_geometry().supports_full_resident_graphs) {
             effective.enable_cuda_graphs = false;
         }
         if (const warp_status_t st = core_.reconfigure(effective); st != WARP_OK) {
@@ -3689,12 +3707,12 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
         invalidate_graphs();
         if (!effective.enable_prefix_cache) {
             prefix_cache_.clear();
-        } else if (backend_->swa_kv_arena().mapped_pages() > new_swa_max_pages ||
-                   backend_->global_kv_arena().mapped_pages() > new_global_max_pages) {
+        } else if (rt.swa_kv_arena->mapped_pages() > new_swa_max_pages ||
+                   rt.global_kv_arena->mapped_pages() > new_global_max_pages) {
             (void)prefix_cache_.evict_until_pages_at_most(new_swa_max_pages, new_global_max_pages);
         }
 
-        ScratchArena& scratch = backend_->scratch_arena();
+        ScratchArena& scratch = *rt.scratch_arena;
         stage_scratch_.reset();
         d_stage_base_ = nullptr;
 
@@ -3780,7 +3798,7 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
         fill_all_block_tables_guard();
 
         (void)prefix_cache_.reconfigure(build_prefix_cache_config(*backend_, effective));
-        if (!backend_->supports_full_resident_graphs()) {
+        if (!backend_->attn_geometry().supports_full_resident_graphs) {
             effective.enable_cuda_graphs = false;
         }
         (void)core_.reconfigure(effective);
@@ -3795,8 +3813,8 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
     release_spec_resources();
     if (chunk_changed || !effective.enable_prefix_cache) {
         prefix_cache_.clear();
-    } else if (backend_->swa_kv_arena().mapped_pages() > new_swa_max_pages ||
-               backend_->global_kv_arena().mapped_pages() > new_global_max_pages) {
+    } else if (rt.swa_kv_arena->mapped_pages() > new_swa_max_pages ||
+               rt.global_kv_arena->mapped_pages() > new_global_max_pages) {
         (void)prefix_cache_.evict_until_pages_at_most(new_swa_max_pages, new_global_max_pages);
     }
 
@@ -3816,7 +3834,7 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
         return dyn_st;
     }
 
-    if (!backend_->supports_full_resident_graphs()) {
+    if (!backend_->attn_geometry().supports_full_resident_graphs) {
         effective.enable_cuda_graphs = false;
     }
     (void)prefix_cache_.reconfigure(build_prefix_cache_config(*backend_, effective));
@@ -3842,8 +3860,8 @@ warp_status_t SchedulerPipeA::on_before_park() {
     invalidate_graphs();
     release_spec_resources();
     core_.clear_cache();
-    if (backend_->swa_kv_arena().mapped_pages() > 0U ||
-        backend_->global_kv_arena().mapped_pages() > 0U) {
+    const BackendRuntimeRefs rt = backend_->runtime_refs();
+    if (rt.swa_kv_arena->mapped_pages() > 0U || rt.global_kv_arena->mapped_pages() > 0U) {
         return WARP_ERR_BUSY;
     }
     return WARP_OK;
@@ -3871,8 +3889,9 @@ size_t SchedulerPipeA::evict_unpinned_kv_pages(size_t target_pages) {
 
 warp_status_t SchedulerPipeA::set_kv_max_pages(size_t new_swa_max_pages,
                                                size_t new_global_max_pages) {
-    KvArena& swa = backend_->swa_kv_arena();
-    KvArena& glob = backend_->global_kv_arena();
+    const BackendRuntimeRefs rt = backend_->runtime_refs();
+    KvArena& swa = *rt.swa_kv_arena;
+    KvArena& glob = *rt.global_kv_arena;
     if (swa.mapped_pages() > new_swa_max_pages || glob.mapped_pages() > new_global_max_pages) {
         (void)prefix_cache_.evict_until_pages_at_most(new_swa_max_pages, new_global_max_pages);
     }
@@ -3887,38 +3906,38 @@ warp_status_t SchedulerPipeA::set_kv_max_pages(size_t new_swa_max_pages,
     return WARP_OK;
 }
 
-uint64_t SchedulerPipeA::kv_swa_mapped_bytes() const noexcept {
-    return static_cast<uint64_t>(backend_->swa_kv_arena().mapped_pages()) * kVmmPageBytes;
-}
-
-uint64_t SchedulerPipeA::kv_global_mapped_bytes() const noexcept {
-    return static_cast<uint64_t>(backend_->global_kv_arena().mapped_pages()) * kVmmPageBytes;
-}
-
-uint64_t SchedulerPipeA::kv_budget_bytes() const noexcept {
-    return static_cast<uint64_t>(backend_->swa_kv_arena().max_pages() +
-                                 backend_->global_kv_arena().max_pages()) *
-           kVmmPageBytes;
-}
-
-uint64_t SchedulerPipeA::graphs_reserved_bytes() const noexcept {
-    return core_.graphs_reserved_bytes();
-}
-
-uint64_t SchedulerPipeA::persistent_scratch_bytes() const noexcept {
-    return backend_->persistent_scratch_bytes() +
-           static_cast<uint64_t>(stage_scratch_.size_bytes()) +
-           static_cast<uint64_t>(bitmasks_scratch_.size_bytes()) +
-           static_cast<uint64_t>(sampling_results_scratch_.size_bytes()) +
-           static_cast<uint64_t>(sampling_scratch_.size_bytes()) +
-           static_cast<uint64_t>(forced_targets_scratch_.size_bytes()) +
-           static_cast<uint64_t>(forced_outputs_scratch_.size_bytes());
-}
-
-uint64_t SchedulerPipeA::pinned_staging_bytes() const noexcept {
-    return static_cast<uint64_t>(host_stage_.mapped_size()) +
-           static_cast<uint64_t>(host_results_.mapped_size()) +
-           static_cast<uint64_t>(host_bitmasks_.mapped_size());
+EngineMemorySnapshot SchedulerPipeA::memory_snapshot() const noexcept {
+    const BackendRuntimeRefs rt = backend_->runtime_refs();
+    const BackendMemoryStats be_mem = backend_->memory_stats();
+    const uint64_t swa_mapped =
+        static_cast<uint64_t>(rt.swa_kv_arena->mapped_pages()) * kVmmPageBytes;
+    const uint64_t global_mapped =
+        static_cast<uint64_t>(rt.global_kv_arena->mapped_pages()) * kVmmPageBytes;
+    const uint64_t kv_budget =
+        static_cast<uint64_t>(rt.swa_kv_arena->max_pages() + rt.global_kv_arena->max_pages()) *
+        kVmmPageBytes;
+    const uint64_t persist_scratch = be_mem.persistent_scratch_bytes +
+                                     static_cast<uint64_t>(stage_scratch_.size_bytes()) +
+                                     static_cast<uint64_t>(bitmasks_scratch_.size_bytes()) +
+                                     static_cast<uint64_t>(sampling_results_scratch_.size_bytes()) +
+                                     static_cast<uint64_t>(sampling_scratch_.size_bytes()) +
+                                     static_cast<uint64_t>(forced_targets_scratch_.size_bytes()) +
+                                     static_cast<uint64_t>(forced_outputs_scratch_.size_bytes());
+    const uint64_t pinned_staging = static_cast<uint64_t>(host_stage_.mapped_size()) +
+                                    static_cast<uint64_t>(host_results_.mapped_size()) +
+                                    static_cast<uint64_t>(host_bitmasks_.mapped_size());
+    return EngineMemorySnapshot{
+        .kv_swa_mapped_bytes = swa_mapped,
+        .kv_global_mapped_bytes = global_mapped,
+        .kv_budget_bytes = kv_budget,
+        .graphs_reserved_bytes = core_.graphs_reserved_bytes(),
+        .persistent_scratch_bytes = persist_scratch,
+        .pinned_staging_bytes = pinned_staging,
+        .vram_moe_bytes = be_mem.vram_moe_bytes,
+        .vram_drafter_bytes = be_mem.vram_drafter_bytes,
+        .moe_hot_experts = be_mem.moe_hot_experts,
+        .moe_total_experts = be_mem.moe_total_experts,
+    };
 }
 
 std::pair<uint32_t, uint32_t> SchedulerPipeA::available_kv_blocks() const noexcept {
@@ -3927,22 +3946,6 @@ std::pair<uint32_t, uint32_t> SchedulerPipeA::available_kv_blocks() const noexce
 
 warp::MoeArena* SchedulerPipeA::moe_arena() noexcept {
     return backend_->moe_arena();
-}
-
-uint64_t SchedulerPipeA::vram_moe_bytes() const noexcept {
-    return backend_->vram_moe_bytes();
-}
-
-uint32_t SchedulerPipeA::moe_hot_experts() const noexcept {
-    return backend_->moe_hot_experts();
-}
-
-uint32_t SchedulerPipeA::moe_total_experts() const noexcept {
-    return backend_->moe_total_experts();
-}
-
-uint64_t SchedulerPipeA::vram_drafter_bytes() const noexcept {
-    return backend_->vram_drafter_bytes();
 }
 
 warp_speculative_mode_t SchedulerPipeA::active_speculative_mode() const noexcept {

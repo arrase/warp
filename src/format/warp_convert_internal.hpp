@@ -76,6 +76,18 @@ struct LayoutPlan {
 };
 
 struct CommonMetaInputs {
+    struct SectionSizes {
+        uint64_t tensor_index = 0;
+        uint64_t readout = 0;
+        uint64_t experts_layout = 0;
+        uint64_t experts_scales = 0;
+        uint64_t experts_prof = 0;
+        uint64_t embeddings = 0;
+        uint64_t dense = 0;
+        uint64_t experts = 0;
+        uint64_t drafter_mtp = 0;
+    };
+
     WarpArchId arch_id = WarpArchId::GEMMA4_UNIFIED;
     std::string default_model_id;
     std::string default_upstream_repo;
@@ -87,15 +99,7 @@ struct CommonMetaInputs {
     nlohmann::json tokenizer_config;
     nlohmann::json chat_template;
     std::vector<std::byte> tokenizer_bytes;
-    uint64_t tensor_index_size = 0;
-    uint64_t readout_size = 0;
-    uint64_t experts_layout_size = 0;
-    uint64_t experts_scales_size = 0;
-    uint64_t experts_prof_size = 0;
-    uint64_t embeddings_size = 0;
-    uint64_t dense_size = 0;
-    uint64_t experts_size = 0;
-    uint64_t drafter_mtp_size = 0;
+    SectionSizes sizes{};
     nlohmann::json drafter_meta;
 };
 

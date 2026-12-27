@@ -29,7 +29,9 @@ from warp_bench.bench_serve import (
     _MbuQuery,
     _resolve_active_weight_bytes,
     _resolve_case_mbu,
+    _resolve_kv_bytes_per_seq,
     _RunContext,
+    _validate_serve_flags,
     build_phase16_case_extras,
     calibrate_cold_word_budget,
     collect_batch_decode_itl_ms,
@@ -2772,3 +2774,56 @@ def test_resolve_active_weight_bytes_excludes_drafter_vram_and_prefers_labeled_m
     assert _resolve_active_weight_bytes(ctx_unlabeled, prom_with_drafter) == 13_702_000_000
     prom_other_only = 'warp_model_vram_weights_bytes{model="custom:7b"} 4100000000\n'
     assert _resolve_active_weight_bytes(ctx_unlabeled, prom_other_only) == 0
+    assert _resolve_active_weight_bytes(ctx_unlabeled, "") == 0
+    assert _resolve_kv_bytes_per_seq("unlabeled:3b", 256) == 0
+
+
+def test_resolve_case_mbu_and_serve_flags_edge_branches(tmp_path: Path) -> None:
+    query = _MbuQuery(l2_case_id="l2_tg128_b1_tok_s", tok_s_p50=40.0, batch_size=1, prompt_tokens=128, gen_tokens=128)
+    assert _resolve_case_mbu(_make_mbu_test_ctx(model_id="custom:7b", gddr7_bw_gbs=0.0), query, "") is None
+    assert _resolve_case_mbu(_make_mbu_test_ctx(model_id="custom:7b", gddr7_bw_gbs=420.0), query, "") is None
+
+    bad_bw_baseline = {
+        "prober_roofline": {"gddr7_bw_gbs": 0.0},
+        "cases": [{"id": "l2_tg128_b1_tok_s", "p50": 40.0, "mbu_pct": 80.0}],
+    }
+    ctx_bad_bw = _make_mbu_test_ctx(model_id=GEMMA4_26B_MODEL_ID, gddr7_bw_gbs=420.0, l2_baseline=bad_bw_baseline)
+    assert _resolve_case_mbu(ctx_bad_bw, query, "") is not None
+
+    mixed_baseline: dict[str, Any] = {
+        "prober_roofline": {"gddr7_bw_gbs": 420.0},
+        "cases": [
+            "not-a-dict",
+            {"id": "other_case", "p50": 40.0, "mbu_pct": 80.0},
+            {"id": "l2_tg128_b1_tok_s", "p50": "bad", "mbu_pct": 80.0},
+            {"id": "l2_tg128_b1_tok_s", "p50": 40.0, "mbu_pct": 0.0},
+            {"id": "l2_tg128_b1_tok_s", "p50": 40.0, "mbu_pct": 72.5, "extras": "not-a-dict"},
+        ],
+    }
+    ctx_mixed = _make_mbu_test_ctx(model_id=GEMMA4_26B_MODEL_ID, gddr7_bw_gbs=420.0, l2_baseline=mixed_baseline)
+    assert _resolve_case_mbu(ctx_mixed, query, "") == pytest.approx(72.5)
+
+    invalid_flag_configs = [
+        (ServeBenchConfig(url="http://127.0.0.1:8000", speculative="bogus"), "unsupported --speculative"),
+        (ServeBenchConfig(url="http://127.0.0.1:8000", moe_vram_budget="not-a-size"), "invalid --moe-vram-budget"),
+        (ServeBenchConfig(url="http://127.0.0.1:8000", cases=("",)), "--cases must not contain empty entries"),
+        (
+            ServeBenchConfig(warp_bin=tmp_path / "warp", cases=("coexist_12b_pplx",)),
+            "requires --extra-model-path",
+        ),
+    ]
+    for bad_cfg, pattern in invalid_flag_configs:
+        with pytest.raises(ValueError, match=pattern):
+            _validate_serve_flags(bad_cfg)
+
+
+def test_nvml_helper_proc_read_oserror_paths(tmp_path: Path) -> None:
+    proc_root = tmp_path / "proc_err"
+    pdir = proc_root / "200"
+    pdir.mkdir(parents=True)
+    (pdir / "stat").write_text("200 (warp) S 1 200 200 0 -1\n", encoding="utf-8")
+    # Make task/200/children a directory so read_text raises IsADirectoryError (OSError).
+    (pdir / "task" / "200" / "children").mkdir(parents=True)
+    # Omit 200/status so _read_single_pid_host_ram_kib hits its OSError path.
+    assert collect_process_tree_pids(200, proc_root=proc_root) == {200}
+    assert read_process_tree_host_ram_mib(200, proc_root=proc_root) == HostRamSnapshot(0.0, 0.0)

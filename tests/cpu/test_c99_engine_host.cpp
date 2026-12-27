@@ -2720,8 +2720,11 @@ TEST(C99EngineHostTest, FailedParkDuringReconfigRollsBackAndPreservesKvCapacity)
             return WARP_OK;
         }
 
-        uint64_t kv_budget_bytes() const noexcept override {
-            return static_cast<uint64_t>(swa_pages_ + global_pages_) * kVmmPageBytes;
+        [[nodiscard]] scheduler::EngineMemorySnapshot memory_snapshot() const noexcept override {
+            return scheduler::EngineMemorySnapshot{
+                .kv_budget_bytes =
+                    static_cast<uint64_t>(swa_pages_ + global_pages_) * kVmmPageBytes,
+            };
         }
 
         std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept override {
@@ -3132,14 +3135,14 @@ class MockMoeSpecFacade final : public scheduler::PipeAEngineFacade {
         scheduler::EngineMetrics m{};
         m.decode_steps = 10ULL;
         m.vram_weights_bytes = info_.vram_weights_bytes;
-        m.spec_draft_tokens_total = 40ULL;
-        m.spec_accepted_tokens_total = 32ULL;
-        m.spec_verify_steps_total = 10ULL;
-        m.spec_suffix_hits_total = 6ULL;
-        m.spec_drafter_time_us = 1200ULL;
-        m.moe_gpu_time_us = 3400ULL;
-        m.moe_cpu_time_us = 2100ULL;
-        m.moe_cold_experts_total = 48ULL;
+        m.spec.draft_tokens_total = 40ULL;
+        m.spec.accepted_tokens_total = 32ULL;
+        m.spec.verify_steps_total = 10ULL;
+        m.spec.suffix_hits_total = 6ULL;
+        m.spec.drafter_time_us = 1200ULL;
+        m.moe.gpu_time_us = 3400ULL;
+        m.moe.cpu_time_us = 2100ULL;
+        m.moe.cold_experts_total = 48ULL;
         return m;
     }
 
@@ -3221,24 +3224,22 @@ class MockMoeSpecFacade final : public scheduler::PipeAEngineFacade {
         return WARP_OK;
     }
 
-    uint64_t pinned_staging_bytes() const noexcept override { return kStagingPinnedBytes; }
+    [[nodiscard]] scheduler::EngineMemorySnapshot memory_snapshot() const noexcept override {
+        return scheduler::EngineMemorySnapshot{
+            .pinned_staging_bytes = kStagingPinnedBytes,
+            .vram_moe_bytes =
+                (moe_arena_ != nullptr)
+                    ? (static_cast<uint64_t>(moe_arena_->stats().mapped_pages) * kVmmPageBytes)
+                    : 0ULL,
+            .vram_drafter_bytes = drafter_mapped_ ? kDrafterBytes : 0ULL,
+            .moe_hot_experts = (moe_arena_ != nullptr)
+                                   ? static_cast<uint32_t>(moe_arena_->stats().hot_expert_count)
+                                   : 0U,
+            .moe_total_experts = kMoeLayers * kMoeExpertsPerLayer,
+        };
+    }
 
     MoeArena* moe_arena() noexcept override { return moe_arena_.get(); }
-    uint64_t vram_moe_bytes() const noexcept override {
-        return (moe_arena_ != nullptr)
-                   ? (static_cast<uint64_t>(moe_arena_->stats().mapped_pages) * kVmmPageBytes)
-                   : 0ULL;
-    }
-    uint32_t moe_hot_experts() const noexcept override {
-        return (moe_arena_ != nullptr) ? static_cast<uint32_t>(moe_arena_->stats().hot_expert_count)
-                                       : 0U;
-    }
-    uint32_t moe_total_experts() const noexcept override {
-        return kMoeLayers * kMoeExpertsPerLayer;
-    }
-    uint64_t vram_drafter_bytes() const noexcept override {
-        return drafter_mapped_ ? kDrafterBytes : 0ULL;
-    }
     warp_speculative_mode_t active_speculative_mode() const noexcept override { return spec_mode_; }
 
   private:

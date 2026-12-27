@@ -3,6 +3,7 @@
 #include "warp.h"
 #include "warp/sampling/sampling_types.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -65,7 +66,7 @@ static_assert(std::is_trivially_copyable_v<SpecVerifyRowParams>);
 struct SpecVerifyRowOutput {
     SamplingTokenResult token_result{};
     uint8_t accepted = 0U; // 1 if draft_token_id accepted, 0 if rejected or bonus row
-    uint8_t reserved[3]{};
+    std::array<uint8_t, 3> reserved{};
 };
 static_assert(std::is_trivially_copyable_v<SpecVerifyRowOutput>);
 

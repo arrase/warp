@@ -165,8 +165,8 @@ moe_int4_w4a16_tile_scratch_layout(int64_t m, int64_t hidden_size, int64_t inter
     lay.ks_down = ks_dn;
 
     size_t cursor = 0U;
-    const auto u_chunks = static_cast<size_t>(max_chunks);
-    if (!detail::moe_int4_append_slice(cursor, 1U, sizeof(int32_t), lay.num_chunks_offset) ||
+    if (const auto u_chunks = static_cast<size_t>(max_chunks);
+        !detail::moe_int4_append_slice(cursor, 1U, sizeof(int32_t), lay.num_chunks_offset) ||
         !detail::moe_int4_append_slice(cursor, u_chunks, sizeof(int32_t), lay.work_expert_offset) ||
         !detail::moe_int4_append_slice(cursor, u_chunks, sizeof(int32_t), lay.work_m_off_offset) ||
         !detail::moe_int4_append_slice(cursor, u_chunks, sizeof(int32_t), lay.work_m_cnt_offset) ||
@@ -206,8 +206,8 @@ moe_int4_w4a8_grouped_scratch_layout(int64_t m, int64_t hidden_size, int64_t int
     size_t slot_elems = 0U;
     const auto u_padded = static_cast<size_t>(max_padded);
     const auto u_h = static_cast<size_t>(hidden_size);
-    const auto u_i = static_cast<size_t>(intermediate_size);
-    if (!warp::checked_mul(static_cast<size_t>(m), static_cast<size_t>(top_k), total_pairs) ||
+    if (const auto u_i = static_cast<size_t>(intermediate_size);
+        !warp::checked_mul(static_cast<size_t>(m), static_cast<size_t>(top_k), total_pairs) ||
         !warp::checked_mul(u_padded, u_h, act1_codes_elems) ||
         !warp::checked_mul(u_padded, u_h / static_cast<size_t>(kInt4GemmKAlign),
                            act1_scales_elems) ||

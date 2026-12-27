@@ -45,8 +45,8 @@ class SuffixDrafter {
 
     [[nodiscard]] static Result<std::unique_ptr<SuffixDrafter>> create(SuffixDrafterConfig config);
 
-    [[nodiscard]] warp_status_t reset_slot(size_t slot);
-    [[nodiscard]] warp_status_t ingest_tokens(size_t slot, std::span<const int32_t> tokens);
+    [[nodiscard]] warp_status_t reset_slot(size_t slot) const;
+    [[nodiscard]] warp_status_t ingest_tokens(size_t slot, std::span<const int32_t> tokens) const;
     [[nodiscard]] bool propose(size_t slot, int max_draft_len, DraftProposal& out) const noexcept;
 
     [[nodiscard]] const SuffixDrafterConfig& config() const noexcept { return config_; }
@@ -54,19 +54,11 @@ class SuffixDrafter {
     [[nodiscard]] uint64_t slot_allocation_count(size_t slot) const noexcept;
 
   private:
-    struct SlotState;
-
-    [[nodiscard]] bool is_ignored_token(int32_t token) const noexcept;
-    void ensure_slot_allocated(SlotState& state) const;
-    static void reset_slot_unlocked(SlotState& state) noexcept;
-    void ingest_token_tree(SlotState& state, int32_t token) const noexcept;
-    [[nodiscard]] bool propose_tree(const SlotState& state, int max_draft_len,
-                                    DraftProposal& out) const noexcept;
+    class SlotState;
 
     SuffixDrafterConfig config_{};
     size_t tree_hash_capacity_ = 0U;
-    std::unique_ptr<SlotState[]> slots_;
-    size_t slot_count_ = 0U;
+    std::vector<std::unique_ptr<SlotState>> slots_;
 };
 
 } // namespace warp::speculative

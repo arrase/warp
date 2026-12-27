@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import socket
 import stat
@@ -17,9 +18,21 @@ from warp_bench.bench_compete import (
     MODEL_FOOTPRINT_SPECS,
     CompeteConfig,
     EngineTarget,
+    _build_compete_config_from_args,
+    _build_decode_prompt_for_corpus,
     _build_request_payload,
     _EngineRunEnv,
+    _fmt_quality,
+    _parse_corpora_csv,
+    _parse_engine_entry,
+    _parse_optional_bool,
+    _parse_optional_int_list,
+    _parse_optional_pos_int,
     _resolve_mbu,
+    _scrape_engine_metrics,
+    _split_endpoint_url,
+    _validate_compete_config,
+    build_parser,
     infer_model_family,
     load_engines_from_config,
     parse_engine_cli_spec,
@@ -930,3 +943,170 @@ def test_bench_compete_model_family_precedence_and_plan_default_fallback(tmp_pat
     )
     assert reports_plan[0]["model_family"] == "gemma4_26b"
     assert reports_plan[0]["cases"][0]["mbu_pct"] is not None
+
+
+def test_bench_compete_parsing_helpers_and_formatting() -> None:
+    assert _parse_corpora_csv("prose, code, prose") == ("prose", "code")
+    with pytest.raises(ValueError, match="empty entries"):
+        _parse_corpora_csv("prose, ")
+    with pytest.raises(ValueError, match="unsupported --corpora"):
+        _parse_corpora_csv("prose,invalid")
+
+    with pytest.raises(ValueError, match="must be a positive integer"):
+        _parse_optional_pos_int({"name": "e", "pid": True}, "pid")
+
+    for raw_true in (True, "true", "1", "YES"):
+        assert _parse_optional_bool({"name": "e", "flag": raw_true}, "flag") is True
+    for raw_false in (False, "false", "0", "no"):
+        assert _parse_optional_bool({"name": "e", "flag": raw_false}, "flag") is False
+    with pytest.raises(ValueError, match="must be a boolean"):
+        _parse_optional_bool({"name": "e", "flag": "maybe"}, "flag")
+    with pytest.raises(ValueError, match="must be a boolean"):
+        _parse_optional_bool({"name": "e", "flag": 2}, "flag")
+
+    with pytest.raises(ValueError, match="missing non-empty string 'model'"):
+        _parse_engine_entry({"name": "e", "model": "", "url": "http://127.0.0.1:8000"})
+    with pytest.raises(ValueError, match="'extra_body' must be a JSON object"):
+        _parse_engine_entry({"name": "e", "model": "m", "url": "http://127.0.0.1:8000", "extra_body": []})
+    with pytest.raises(ValueError, match="'env' must be a string-to-string object"):
+        _parse_engine_entry({"name": "e", "model": "m", "url": "http://127.0.0.1:8000", "env": {"K": 1}})
+
+    assert "```" not in _build_decode_prompt_for_corpus("prose", nonce=1, slot=0)
+    assert "```" in _build_decode_prompt_for_corpus("code", nonce=1, slot=0)
+    assert _build_decode_prompt_for_corpus("decode", nonce=1, slot=0)
+
+    assert _split_endpoint_url("http://127.0.0.1:8000", None, "/metrics") == ("http://127.0.0.1:8000", "/metrics")
+    assert _split_endpoint_url("http://127.0.0.1:8000", "/prom", "/metrics") == ("http://127.0.0.1:8000", "/prom")
+    assert _split_endpoint_url("http://127.0.0.1:8000", "http://127.0.0.1:9000/prom?fmt=1", "/metrics") == (
+        "http://127.0.0.1:9000",
+        "/prom?fmt=1",
+    )
+
+    assert _fmt_quality(None) == "-"
+    assert _fmt_quality({}) == "-"
+    assert _fmt_quality({"got_ppl": 7.5, "passed": False}) == "ppl=7.500, FAIL"
+
+
+def test_bench_compete_config_validation_and_arg_building(tmp_path: Path) -> None:
+    assert _parse_optional_int_list([64, 128], "prefill_lens") == (64, 128)
+    with pytest.raises(ValueError, match="must be a list of positive integers"):
+        _parse_optional_int_list([True], "prefill_lens")
+    with pytest.raises(ValueError, match="must be a list of positive integers"):
+        _parse_optional_int_list("64", "prefill_lens")
+
+    dummy_target = EngineTarget(name="w", model="m", url="http://127.0.0.1:8000")
+    bad_configs = [
+        (CompeteConfig(engines=()), "at least one engine"),
+        (CompeteConfig(engines=(dummy_target,), warmup=-1), "--warmup"),
+        (CompeteConfig(engines=(dummy_target,), passes=0), "--passes"),
+        (CompeteConfig(engines=(dummy_target,), decode_tokens=0), "--decode-tokens"),
+        (CompeteConfig(engines=(dummy_target,), model_family="bad_family"), "unsupported --model-family"),
+    ]
+    for bad_cfg, pattern in bad_configs:
+        with pytest.raises(ValueError, match=pattern):
+            _validate_compete_config(bad_cfg)
+
+    cfg_path = tmp_path / "meta.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "scenario": "2",
+                "active_weight_bytes_per_token": 2_500_000_000,
+                "model_family": "gemma4_26b",
+                "baseline_engine": "warp",
+                "engines": [{"name": "warp", "model": "m", "url": "http://127.0.0.1:8000"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    parsed_args = build_parser().parse_args(
+        ["--config", str(cfg_path), "--corpora", "prose,code", "--no-probe", "--no-nvml"]
+    )
+    built = _build_compete_config_from_args(parsed_args)
+    assert built.active_weight_bytes == 2_500_000_000
+    assert built.corpora == ("prose", "code")
+    assert built.model_family == "gemma4_26b"
+    assert built.baseline_engine == "warp"
+
+    empty_args = build_parser().parse_args(["--no-probe", "--no-nvml"])
+    with pytest.raises(ValueError, match="no engines provided"):
+        _build_compete_config_from_args(empty_args)
+
+    dup_args = build_parser().parse_args(
+        [
+            "--config",
+            str(cfg_path),
+            "--engine",
+            "name=warp,model=m,url=http://127.0.0.1:8001",
+            "--no-probe",
+            "--no-nvml",
+        ]
+    )
+    with pytest.raises(ValueError, match="duplicate engine names"):
+        _build_compete_config_from_args(dup_args)
+
+
+def test_bench_compete_scrape_metrics_cross_origin_and_errors(tmp_path: Path) -> None:
+    script = _write_mock_spec_moe_script(tmp_path)
+    metrics_port = _pick_free_port()
+    dead_port = _pick_free_port()
+    log_path = tmp_path / "metrics_origin.jsonl"
+    metrics_target = EngineTarget(
+        name="warp_x",
+        model="gemma4:26b-a4b-it-qat",
+        url="http://127.0.0.1:1",
+        metrics_url=f"http://127.0.0.1:{metrics_port}/metrics",
+        cmd=(sys.executable, str(script), str(metrics_port), "1.0", "10", str(log_path)),
+    )
+
+    async def exercise_scrape() -> tuple[Any, Any, Any]:
+        proc = await asyncio.create_subprocess_exec(*metrics_target.cmd)
+        try:
+            async with KeepAliveHttpClient(f"http://127.0.0.1:{metrics_port}", timeout_s=5.0) as health_client:
+                for _ in range(50):
+                    with contextlib.suppress(OSError):
+                        status, _ = await health_client.get_text("/health")
+                        if status == 200:
+                            break
+                    await asyncio.sleep(0.05)
+
+            cfg = CompeteConfig(engines=(metrics_target,), scenario="2", no_nvml=True)
+            plan = resolve_scenario_plan(cfg)
+            monitor = NvmlMonitor(NullNvmlBackend())
+            async with KeepAliveHttpClient("http://127.0.0.1:1", timeout_s=1.0) as client:
+                env_ok = _EngineRunEnv(
+                    client=client, monitor=monitor, target=metrics_target, config=cfg, plan=plan, pid=None
+                )
+                snap_ok = await _scrape_engine_metrics(env_ok)
+
+                bad_path_target = EngineTarget(
+                    name="warp_404",
+                    model="gemma4:26b-a4b-it-qat",
+                    url="http://127.0.0.1:1",
+                    metrics_url=f"http://127.0.0.1:{metrics_port}/missing",
+                )
+                env_404 = _EngineRunEnv(
+                    client=client, monitor=monitor, target=bad_path_target, config=cfg, plan=plan, pid=None
+                )
+                snap_404 = await _scrape_engine_metrics(env_404)
+
+                dead_target = EngineTarget(
+                    name="warp_dead",
+                    model="gemma4:26b-a4b-it-qat",
+                    url="http://127.0.0.1:1",
+                    metrics_url=f"http://127.0.0.1:{dead_port}/metrics",
+                )
+                env_dead = _EngineRunEnv(
+                    client=client, monitor=monitor, target=dead_target, config=cfg, plan=plan, pid=None
+                )
+                snap_dead = await _scrape_engine_metrics(env_dead)
+                return snap_ok, snap_404, snap_dead
+        finally:
+            proc.terminate()
+            await proc.wait()
+
+    snap_ok, snap_404, snap_dead = asyncio.run(exercise_scrape())
+    assert snap_ok is not None
+    assert snap_ok.vram_moe_bytes == 8_589_934_592
+    assert snap_404 is None
+    assert snap_dead is None

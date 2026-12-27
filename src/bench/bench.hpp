@@ -43,6 +43,7 @@ struct BenchStats {
 };
 
 using BenchExtraValue = std::variant<double, uint64_t, std::string>;
+using BenchExtraMap = std::map<std::string, BenchExtraValue, std::less<>>;
 
 struct BenchCase {
     std::string id;
@@ -60,7 +61,7 @@ struct BenchCase {
     std::optional<double> mfu_pct;
     std::optional<double> ddr_bw_pct;
     std::optional<NvmlTelemetry> telemetry;
-    std::map<std::string, BenchExtraValue> extras;
+    BenchExtraMap extras;
 };
 
 struct BenchResult {

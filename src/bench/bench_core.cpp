@@ -1,5 +1,6 @@
 #include "bench.hpp"
 #include "git_sha.hpp"
+#include "warp/byte_size_parse.hpp"
 #include "warp/cpu_isa.hpp"
 #include "warp/host_memory.hpp"
 
@@ -11,7 +12,6 @@
 #include <cmath>
 #include <format>
 #include <fstream>
-#include <limits>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -237,6 +237,14 @@ bool parse_cli_int(std::string_view text, int& out) noexcept {
     return true;
 }
 
+struct ParsedFlagUsage {
+    bool saw_io_mib = false;
+    bool saw_threads = false;
+    bool saw_warmup = false;
+    bool saw_iters = false;
+    bool saw_l2_knob = false;
+};
+
 struct StringFlagSpec {
     std::string_view name;
     std::string BenchCliOptions::* target = nullptr;
@@ -247,6 +255,7 @@ struct IntFlagSpec {
     std::string_view name;
     int BenchCliOptions::* target = nullptr;
     std::string_view error_msg;
+    bool ParsedFlagUsage::* seen_flag = nullptr;
 };
 
 constexpr auto kL2GemmaValidCases = std::to_array<std::string_view>({
@@ -351,21 +360,25 @@ constexpr auto kIntFlags = std::to_array<IntFlagSpec>({
         .name = "--io-mib",
         .target = &BenchCliOptions::io_mib,
         .error_msg = "--io-mib requires an integer value",
+        .seen_flag = &ParsedFlagUsage::saw_io_mib,
     },
     {
         .name = "--threads",
         .target = &BenchCliOptions::threads,
         .error_msg = "--threads requires an integer value",
+        .seen_flag = &ParsedFlagUsage::saw_threads,
     },
     {
         .name = "--warmup",
         .target = &BenchCliOptions::warmup,
         .error_msg = "--warmup requires an integer value",
+        .seen_flag = &ParsedFlagUsage::saw_warmup,
     },
     {
         .name = "--iters",
         .target = &BenchCliOptions::iters,
         .error_msg = "--iters requires an integer value",
+        .seen_flag = &ParsedFlagUsage::saw_iters,
     },
 });
 
@@ -390,54 +403,64 @@ bool consume_int_value(std::span<const std::string_view> args, size_t& index,
     return true;
 }
 
-struct ParsedFlagUsage {
-    bool saw_io_mib = false;
-    bool saw_threads = false;
-    bool saw_warmup = false;
-    bool saw_iters = false;
-    bool saw_l2_knob = false;
-};
-
 bool is_l2_string_knob(std::string_view arg) noexcept {
     return arg == "--coexist-file" || arg == "--cases";
+}
+
+void normalize_level_value(std::string& level) {
+    if (level == "L1") {
+        level = "l1";
+    } else if (level == "L2") {
+        level = "l2";
+    }
+}
+
+bool parse_speculative_flag(std::span<const std::string_view> args, size_t& index,
+                            BenchCliParseResult& result, ParsedFlagUsage& usage) {
+    std::string raw;
+    if (!consume_non_empty_string(
+            args, index, "--speculative requires a mode (auto|enabled|suffix_only|disabled)", raw,
+            result.error)) {
+        return false;
+    }
+    const auto parsed = parse_bench_speculative_mode(raw);
+    if (!parsed.has_value()) {
+        result.error = std::format(
+            "invalid --speculative '{}' (expected auto|enabled|suffix_only|disabled)", raw);
+        return false;
+    }
+    result.options.speculative = *parsed;
+    result.options.speculative_explicit = true;
+    usage.saw_l2_knob = true;
+    return true;
+}
+
+bool parse_moe_vram_budget_flag(std::span<const std::string_view> args, size_t& index,
+                                BenchCliParseResult& result, ParsedFlagUsage& usage) {
+    std::string raw;
+    if (!consume_non_empty_string(args, index,
+                                  "--moe-vram-budget requires integer bytes or KiB/MiB/GiB suffix",
+                                  raw, result.error)) {
+        return false;
+    }
+    const auto parsed = parse_bench_byte_size(raw);
+    if (!parsed.has_value()) {
+        result.error = std::format(
+            "invalid --moe-vram-budget '{}' (expected integer bytes or KiB/MiB/GiB)", raw);
+        return false;
+    }
+    result.options.moe_vram_budget_bytes = *parsed;
+    usage.saw_l2_knob = true;
+    return true;
 }
 
 bool parse_value_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
                       BenchCliParseResult& result, ParsedFlagUsage& usage) {
     if (arg == "--speculative") {
-        std::string raw;
-        if (!consume_non_empty_string(
-                args, index, "--speculative requires a mode (auto|enabled|suffix_only|disabled)",
-                raw, result.error)) {
-            return false;
-        }
-        const auto parsed = parse_bench_speculative_mode(raw);
-        if (!parsed.has_value()) {
-            result.error = std::format(
-                "invalid --speculative '{}' (expected auto|enabled|suffix_only|disabled)", raw);
-            return false;
-        }
-        result.options.speculative = *parsed;
-        result.options.speculative_explicit = true;
-        usage.saw_l2_knob = true;
-        return true;
+        return parse_speculative_flag(args, index, result, usage);
     }
     if (arg == "--moe-vram-budget") {
-        std::string raw;
-        if (!consume_non_empty_string(
-                args, index, "--moe-vram-budget requires integer bytes or KiB/MiB/GiB suffix", raw,
-                result.error)) {
-            return false;
-        }
-        const auto parsed = parse_bench_byte_size(raw);
-        if (!parsed.has_value()) {
-            result.error = std::format(
-                "invalid --moe-vram-budget '{}' (expected integer bytes or KiB/MiB/GiB)", raw);
-            return false;
-        }
-        result.options.moe_vram_budget_bytes = *parsed;
-        usage.saw_l2_knob = true;
-        return true;
+        return parse_moe_vram_budget_flag(args, index, result, usage);
     }
     if (const auto* const it = std::ranges::find(kStringFlags, arg, &StringFlagSpec::name);
         it != kStringFlags.end()) {
@@ -446,11 +469,7 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
             return false;
         }
         if (arg == "--level") {
-            if (result.options.level == "L1") {
-                result.options.level = "l1";
-            } else if (result.options.level == "L2") {
-                result.options.level = "l2";
-            }
+            normalize_level_value(result.options.level);
         } else if (is_l2_string_knob(arg)) {
             usage.saw_l2_knob = true;
         }
@@ -462,14 +481,8 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
                                result.error)) {
             return false;
         }
-        if (arg == "--io-mib") {
-            usage.saw_io_mib = true;
-        } else if (arg == "--threads") {
-            usage.saw_threads = true;
-        } else if (arg == "--warmup") {
-            usage.saw_warmup = true;
-        } else if (arg == "--iters") {
-            usage.saw_iters = true;
+        if (it->seen_flag != nullptr) {
+            usage.*it->seen_flag = true;
         }
         return true;
     }
@@ -970,58 +983,7 @@ parse_bench_speculative_mode(std::string_view text) noexcept {
 }
 
 std::optional<uint64_t> parse_bench_byte_size(std::string_view text) noexcept {
-    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) {
-        text.remove_prefix(1U);
-    }
-    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) {
-        text.remove_suffix(1U);
-    }
-    if (text.empty()) {
-        return std::nullopt;
-    }
-
-    auto ieq_suffix = [](std::string_view sv, std::string_view suffix) noexcept -> bool {
-        if (sv.size() < suffix.size()) {
-            return false;
-        }
-        const size_t start = sv.size() - suffix.size();
-        for (size_t i = 0U; i < suffix.size(); ++i) {
-            const char a = sv[start + i];
-            const char lo = (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : a;
-            if (lo != suffix[i]) {
-                return false;
-            }
-        }
-        return true;
-    };
-
-    uint64_t mult = 1ULL;
-    std::string_view digits = text;
-    if (ieq_suffix(text, "gib")) {
-        mult = 1024ULL * 1024ULL * 1024ULL;
-        digits = text.substr(0U, text.size() - 3U);
-    } else if (ieq_suffix(text, "mib")) {
-        mult = 1024ULL * 1024ULL;
-        digits = text.substr(0U, text.size() - 3U);
-    } else if (ieq_suffix(text, "kib")) {
-        mult = 1024ULL;
-        digits = text.substr(0U, text.size() - 3U);
-    }
-    while (!digits.empty() && (digits.back() == ' ' || digits.back() == '\t')) {
-        digits.remove_suffix(1U);
-    }
-    if (digits.empty()) {
-        return std::nullopt;
-    }
-
-    uint64_t val = 0ULL;
-    const char* begin = digits.data();
-    const char* end = begin + digits.size();
-    const auto [ptr, ec] = std::from_chars(begin, end, val);
-    if (ec != std::errc{} || ptr != end || val > (std::numeric_limits<uint64_t>::max() / mult)) {
-        return std::nullopt;
-    }
-    return val * mult;
+    return parse_byte_size_iec(text);
 }
 
 std::string_view bench_cli_usage() noexcept {

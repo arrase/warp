@@ -25,9 +25,9 @@ struct VerifyDecision {
     std::array<int32_t, static_cast<size_t>(kMaxSpecVerifyTokens)> committed_tokens{};
 };
 
-// Fair, priority-preserving round-robin draft budget allocator enforcing:
-//   sum_i (1 + granted_k_out[i]) <= max_total_rows (<= kMaxSpecBatchRows)
-//   0 <= granted_k_out[i] <= min(requested_k[i], kMaxSpecDraftTokens).
+// Fair, priority-preserving round-robin draft budget allocator ensuring that total verify rows
+// across the batch stay within max_total_rows (capped at kMaxSpecBatchRows) and that each granted
+// draft count is non-negative and bounded by both its request and kMaxSpecDraftTokens.
 [[nodiscard]] warp_status_t allocate_batch_draft_budgets(std::span<const int> requested_k,
                                                          int max_total_rows,
                                                          std::span<int> granted_k_out) noexcept;
@@ -48,15 +48,22 @@ struct VerifyDecision {
                                                  ForcedVerifyMode forced_mode,
                                                  VerifyDecision& out) noexcept;
 
+struct StochasticVerifyParams {
+    std::span<const int32_t> draft_tokens;
+    std::span<const float> target_probs;
+    std::span<const float> draft_probs;
+    int vocab_size = 0;
+    std::span<const float> accept_uniforms;
+    float resample_uniform = 0.0F;
+    ForcedVerifyMode forced_mode = ForcedVerifyMode::Normal;
+};
+
 // Lossless stochastic (T > 0) speculative verification supporting both:
 //   - Point-mass draft distributions (draft_probs empty, q_j = delta_{d_j})
 //   - Full draft distributions (draft_probs length K * vocab_size, a_j = min(1, p'_j / q_j))
 // Target probabilities target_probs have row-major shape [K + 1, vocab_size] and must already
 // incorporate any active grammar masks and renormalization before calling.
-[[nodiscard]] warp_status_t
-verify_stochastic_prefix(std::span<const int32_t> draft_tokens, std::span<const float> target_probs,
-                         std::span<const float> draft_probs, int vocab_size,
-                         std::span<const float> accept_uniforms, float resample_uniform,
-                         ForcedVerifyMode forced_mode, VerifyDecision& out) noexcept;
+[[nodiscard]] warp_status_t verify_stochastic_prefix(const StochasticVerifyParams& params,
+                                                     VerifyDecision& out) noexcept;
 
 } // namespace warp::speculative

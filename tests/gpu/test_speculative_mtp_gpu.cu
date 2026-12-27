@@ -1808,27 +1808,29 @@ TEST(SpeculativeMtpGpu, Gemma4_12bBackendFinalNormTapAndFrozenKvViews) {
     EXPECT_NE(views.global_rope_tab.lo, nullptr);
 
     // Allocate 1 block per layer for a single 1-token decode step to test d_final_norm_out_optional.
+    const scheduler::BackendAttnGeometry attn_geom = backend.attn_geometry();
+    const scheduler::BackendRuntimeRefs rt_refs = backend.runtime_refs();
     attn::KvBlockGeometry swa_g{};
     attn::KvBlockGeometry glob_g{};
-    ASSERT_EQ(attn::compute_kv_block_geometry(backend.swa_attn_config(), swa_g), WARP_OK);
-    ASSERT_EQ(attn::compute_kv_block_geometry(backend.global_attn_config(), glob_g), WARP_OK);
+    ASSERT_EQ(attn::compute_kv_block_geometry(*attn_geom.swa_attn_config, swa_g), WARP_OK);
+    ASSERT_EQ(attn::compute_kv_block_geometry(*attn_geom.global_attn_config, glob_g), WARP_OK);
     const int swa_blocks_per_seq =
-        backend.swa_attn_config().ring_capacity_tokens / swa_g.block_tokens;
+        attn_geom.swa_attn_config->ring_capacity_tokens / swa_g.block_tokens;
     const int glob_blocks_per_seq = (256 + glob_g.block_tokens - 1) / glob_g.block_tokens;
 
-    std::vector<uint32_t> h_swa_tbl(static_cast<size_t>(backend.num_swa_layers()) *
+    std::vector<uint32_t> h_swa_tbl(static_cast<size_t>(attn_geom.num_swa_layers) *
                                         static_cast<size_t>(swa_blocks_per_seq),
-                                    backend.swa_kv_arena().guard_block_id());
-    for (int l = 0; l < backend.num_swa_layers(); ++l) {
-        auto b = backend.swa_kv_arena().acquire_block();
+                                    rt_refs.swa_kv_arena->guard_block_id());
+    for (int l = 0; l < attn_geom.num_swa_layers; ++l) {
+        auto b = rt_refs.swa_kv_arena->acquire_block();
         ASSERT_TRUE(b.ok());
         h_swa_tbl[static_cast<size_t>(l) * static_cast<size_t>(swa_blocks_per_seq)] = *b.value;
     }
-    std::vector<uint32_t> h_glob_tbl(static_cast<size_t>(backend.num_global_layers()) *
+    std::vector<uint32_t> h_glob_tbl(static_cast<size_t>(attn_geom.num_global_layers) *
                                          static_cast<size_t>(glob_blocks_per_seq),
-                                     backend.global_kv_arena().guard_block_id());
-    for (int l = 0; l < backend.num_global_layers(); ++l) {
-        auto b = backend.global_kv_arena().acquire_block();
+                                     rt_refs.global_kv_arena->guard_block_id());
+    for (int l = 0; l < attn_geom.num_global_layers; ++l) {
+        auto b = rt_refs.global_kv_arena->acquire_block();
         ASSERT_TRUE(b.ok());
         h_glob_tbl[static_cast<size_t>(l) * static_cast<size_t>(glob_blocks_per_seq)] = *b.value;
     }
@@ -1918,20 +1920,20 @@ TEST(SpeculativeMtpGpu, Gemma4_12bBackendFinalNormTapAndFrozenKvViews) {
 
     // If the .warp carries drafter/mtp, verify hot-toggle via reconfigure().
     if (backend.neural_drafter() != nullptr) {
-        const uint64_t enabled_bytes = backend.vram_drafter_bytes();
+        const uint64_t enabled_bytes = backend.memory_stats().vram_drafter_bytes;
         EXPECT_GT(enabled_bytes, 0ULL);
         scheduler::SchedulerConfig off_cfg = opts.scheduler;
         off_cfg.speculative = WARP_SPECULATIVE_DISABLED;
-        ASSERT_EQ(backend.reconfigure(off_cfg, backend.swa_kv_arena().max_pages(),
-                                      backend.global_kv_arena().max_pages()),
+        ASSERT_EQ(backend.reconfigure(off_cfg, rt_refs.swa_kv_arena->max_pages(),
+                                      rt_refs.global_kv_arena->max_pages()),
                   WARP_OK);
-        EXPECT_EQ(backend.vram_drafter_bytes(), 0ULL);
+        EXPECT_EQ(backend.memory_stats().vram_drafter_bytes, 0ULL);
         scheduler::SchedulerConfig on_cfg = opts.scheduler;
         on_cfg.speculative = WARP_SPECULATIVE_ENABLED;
-        ASSERT_EQ(backend.reconfigure(on_cfg, backend.swa_kv_arena().max_pages(),
-                                      backend.global_kv_arena().max_pages()),
+        ASSERT_EQ(backend.reconfigure(on_cfg, rt_refs.swa_kv_arena->max_pages(),
+                                      rt_refs.global_kv_arena->max_pages()),
                   WARP_OK);
-        EXPECT_EQ(backend.vram_drafter_bytes(), enabled_bytes);
+        EXPECT_EQ(backend.memory_stats().vram_drafter_bytes, enabled_bytes);
     }
 }
 

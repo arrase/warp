@@ -76,6 +76,39 @@ struct TargetFrozenKvViews {
     warp::kernels::RopeTab global_rope_tab{};
 };
 
+struct BackendMemoryStats {
+    uint64_t persistent_scratch_bytes = 0ULL;
+    uint64_t vram_moe_bytes = 0ULL;
+    uint64_t vram_drafter_bytes = 0ULL;
+    uint32_t moe_hot_experts = 0U;
+    uint32_t moe_total_experts = 0U;
+};
+
+struct BackendAttnGeometry {
+    const attn::AttnLayerConfig* swa_attn_config = nullptr;
+    const attn::AttnLayerConfig* global_attn_config = nullptr;
+    int num_swa_layers = 0;
+    int num_global_layers = 0;
+    float final_logit_softcap = 0.0F;
+    bool supports_full_resident_graphs = false;
+};
+
+struct BackendRuntimeRefs {
+    KvArena* swa_kv_arena = nullptr;
+    KvArena* global_kv_arena = nullptr;
+    ScratchArena* scratch_arena = nullptr;
+    PhysicalPageReservoir* reservoir = nullptr;
+    StreamQuiescer* quiescer = nullptr;
+    CudaGraphsPoolBudget* graphs_budget = nullptr;
+    const warp_prober_result_t* prober_result = nullptr;
+};
+
+struct BackendOutputBuffers {
+    float* d_decode_logits = nullptr;
+    uint16_t* d_prefill_norm = nullptr;
+    int max_logits_rows = 0;
+};
+
 // Model-agnostic Pipe A execution backend consumed by SchedulerPipeA.
 class PipeAModelBackend {
   public:
@@ -89,22 +122,9 @@ class PipeAModelBackend {
     [[nodiscard]] virtual const EngineModelInfo& model_info() const noexcept = 0;
     [[nodiscard]] virtual const sampling::ReasoningDialect& dialect() const noexcept = 0;
     [[nodiscard]] virtual const WarpVocabTable& vocab_table() const noexcept = 0;
-    [[nodiscard]] virtual int num_swa_layers() const noexcept = 0;
-    [[nodiscard]] virtual int num_global_layers() const noexcept = 0;
-    [[nodiscard]] virtual const attn::AttnLayerConfig& swa_attn_config() const noexcept = 0;
-    [[nodiscard]] virtual const attn::AttnLayerConfig& global_attn_config() const noexcept = 0;
-    [[nodiscard]] virtual KvArena& swa_kv_arena() noexcept = 0;
-    [[nodiscard]] virtual KvArena& global_kv_arena() noexcept = 0;
-    [[nodiscard]] virtual ScratchArena& scratch_arena() noexcept = 0;
-    [[nodiscard]] virtual PhysicalPageReservoir& reservoir() noexcept = 0;
-    [[nodiscard]] virtual StreamQuiescer& quiescer() noexcept = 0;
-    [[nodiscard]] virtual CudaGraphsPoolBudget& graphs_budget() noexcept = 0;
-    [[nodiscard]] virtual const warp_prober_result_t& prober_result() const noexcept = 0;
-    [[nodiscard]] virtual float final_logit_softcap() const noexcept = 0;
-    [[nodiscard]] virtual bool supports_full_resident_graphs() const noexcept = 0;
-    [[nodiscard]] virtual float* d_decode_logits_buffer() noexcept = 0;
-    [[nodiscard]] virtual int max_logits_rows() const noexcept = 0;
-    [[nodiscard]] virtual uint16_t* d_prefill_norm_buffer() noexcept = 0;
+    [[nodiscard]] virtual BackendAttnGeometry attn_geometry() const noexcept = 0;
+    [[nodiscard]] virtual BackendRuntimeRefs runtime_refs() noexcept = 0;
+    [[nodiscard]] virtual BackendOutputBuffers output_buffers() noexcept = 0;
 
     [[nodiscard]] virtual warp_status_t prepare_for_capture(int max_decode_rows, int max_kv_len,
                                                             cudaStream_t stream) = 0;
@@ -131,8 +151,10 @@ class PipeAModelBackend {
     }
 
     [[nodiscard]] virtual std::vector<VirtualArena*> weight_arenas() { return {}; }
-    [[nodiscard]] virtual uint64_t persistent_scratch_bytes() const noexcept { return 0ULL; }
-    virtual void invalidate_graphs() noexcept {}
+    [[nodiscard]] virtual BackendMemoryStats memory_stats() const noexcept { return {}; }
+    virtual void invalidate_graphs() noexcept {
+        // Default no-op for backends without captured CUDA graphs.
+    }
     virtual void on_weights_parked() noexcept {
         // Default no-op hook for non-parkable backends.
     }
@@ -146,10 +168,6 @@ class PipeAModelBackend {
         return WARP_OK;
     }
     [[nodiscard]] virtual warp::MoeArena* moe_arena() noexcept { return nullptr; }
-    [[nodiscard]] virtual uint64_t vram_moe_bytes() const noexcept { return 0ULL; }
-    [[nodiscard]] virtual uint32_t moe_hot_experts() const noexcept { return 0U; }
-    [[nodiscard]] virtual uint32_t moe_total_experts() const noexcept { return 0U; }
-    [[nodiscard]] virtual uint64_t vram_drafter_bytes() const noexcept { return 0ULL; }
     virtual void fill_moe_metrics(EngineMetrics& out) const noexcept { (void)out; }
 
   protected:

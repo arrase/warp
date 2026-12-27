@@ -1,5 +1,6 @@
 #include "eval_core.hpp"
 
+#include "warp/byte_size_parse.hpp"
 #include "warp/warp_format.hpp"
 
 #include <poll.h>
@@ -219,6 +220,15 @@ template <typename IntT>
         res.options.tokens_csv = std::string(val);
         return true;
     }
+    matched = false;
+    return true;
+}
+
+[[nodiscard]] bool parse_runtime_policy_flag(std::string_view arg,
+                                             std::span<const std::string_view> args, size_t& index,
+                                             EvalCliParseResult& res, bool& matched) {
+    matched = true;
+    std::string_view val;
     if (arg == "--chunk-sizes") {
         if (!next_value(args, index, arg, val, res)) {
             return false;
@@ -523,8 +533,8 @@ template <typename IntT>
     using ValueFlagParser = bool (*)(std::string_view, std::span<const std::string_view>, size_t&,
                                      EvalCliParseResult&, bool&);
     constexpr std::array kParsers{
-        &parse_core_value_flag, &parse_runtime_int_flag, &parse_gate_flag,
-        &parse_sampling_flag,   &parse_reasoning_flag,
+        &parse_core_value_flag, &parse_runtime_policy_flag, &parse_runtime_int_flag,
+        &parse_gate_flag,       &parse_sampling_flag,       &parse_reasoning_flag,
     };
     for (const ValueFlagParser parser : kParsers) {
         bool matched = false;
@@ -565,11 +575,11 @@ void validate_eval_cli_options(EvalCliParseResult& res) {
         res.show_usage = true;
         return;
     }
-    const bool has_self_ref_chunks =
-        (res.options.runtime.ref_chunk_size > 0) ||
-        (res.options.runtime.chunk_sizes.size() == 2U &&
-         res.options.runtime.chunk_sizes[0] != res.options.runtime.chunk_sizes[1]);
-    if (res.options.mode == EvalMode::ForcedScore && res.options.golden_dir.empty() &&
+    if (const bool has_self_ref_chunks =
+            (res.options.runtime.ref_chunk_size > 0) ||
+            (res.options.runtime.chunk_sizes.size() == 2U &&
+             res.options.runtime.chunk_sizes[0] != res.options.runtime.chunk_sizes[1]);
+        res.options.mode == EvalMode::ForcedScore && res.options.golden_dir.empty() &&
         !has_self_ref_chunks) {
         res.error = "--mode forced-score requires --golden <dir>, --ref-chunk-size <N>, or two "
                     "distinct --chunk-sizes";
@@ -1235,19 +1245,19 @@ void populate_telemetry_c_abi(EvalRunSummary& summary, warp_engine_t* engine,
         summary.metrics.kv_global_live_blocks = cm.kv_global_live_blocks;
         summary.metrics.vram_weights_bytes = cm.vram_weights_bytes;
         summary.metrics.vram_kv_bytes = cm.vram_kv_bytes;
-        summary.metrics.llg_validate_count = cm.llg_validate_count;
-        summary.metrics.llg_validate_p50_ns = cm.llg_validate_p50_ns;
-        summary.metrics.llg_mask_count = cm.llg_mask_count;
-        summary.metrics.llg_reject_count = cm.llg_reject_count;
-        summary.metrics.llg_ff_tokens_total = cm.llg_ff_tokens_total;
-        summary.metrics.spec_draft_tokens_total = cm.spec_draft_tokens_total;
-        summary.metrics.spec_accepted_tokens_total = cm.spec_accepted_tokens_total;
-        summary.metrics.spec_verify_steps_total = cm.spec_verify_steps_total;
-        summary.metrics.spec_suffix_hits_total = cm.spec_suffix_hits_total;
-        summary.metrics.spec_drafter_time_us = cm.spec_drafter_time_us;
-        summary.metrics.moe_gpu_time_us = cm.moe_gpu_time_us;
-        summary.metrics.moe_cpu_time_us = cm.moe_cpu_time_us;
-        summary.metrics.moe_cold_experts_total = cm.moe_cold_experts_total;
+        summary.metrics.llg.validate_count = cm.llg_validate_count;
+        summary.metrics.llg.validate_p50_ns = cm.llg_validate_p50_ns;
+        summary.metrics.llg.mask_count = cm.llg_mask_count;
+        summary.metrics.llg.reject_count = cm.llg_reject_count;
+        summary.metrics.llg.ff_tokens_total = cm.llg_ff_tokens_total;
+        summary.metrics.spec.draft_tokens_total = cm.spec_draft_tokens_total;
+        summary.metrics.spec.accepted_tokens_total = cm.spec_accepted_tokens_total;
+        summary.metrics.spec.verify_steps_total = cm.spec_verify_steps_total;
+        summary.metrics.spec.suffix_hits_total = cm.spec_suffix_hits_total;
+        summary.metrics.spec.drafter_time_us = cm.spec_drafter_time_us;
+        summary.metrics.moe.gpu_time_us = cm.moe_gpu_time_us;
+        summary.metrics.moe.cpu_time_us = cm.moe_cpu_time_us;
+        summary.metrics.moe.cold_experts_total = cm.moe_cold_experts_total;
     }
 
     summary.vram_weights_bytes = summary.metrics.vram_weights_bytes;
@@ -1963,6 +1973,127 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
            opts.runtime.chunk_sizes[0] != opts.runtime.chunk_sizes[1];
 }
 
+struct ForcedScoreInputs {
+    std::vector<int32_t> tokens;
+    std::optional<std::vector<double>> golden_ref_lp;
+};
+
+[[nodiscard]] Result<ForcedScoreInputs> load_forced_score_inputs(const EvalCliOptions& opts,
+                                                                 bool self_ref) {
+    std::optional<GoldenPackage> pkg;
+    ForcedScoreInputs out;
+    if (!opts.golden_dir.empty()) {
+        auto pkg_res = GoldenPackage::open(opts.golden_dir);
+        if (!pkg_res.ok()) {
+            return Result<ForcedScoreInputs>::failure(std::move(pkg_res.error));
+        }
+        pkg = std::move(*pkg_res.value);
+        if (!self_ref || pkg->find_tensor("ref_target_logprobs") != nullptr) {
+            auto ref_lp_res = pkg->read_f64("ref_target_logprobs");
+            if (!ref_lp_res.ok()) {
+                return Result<ForcedScoreInputs>::failure(std::move(ref_lp_res.error));
+            }
+            out.golden_ref_lp = std::move(*ref_lp_res.value);
+        }
+    }
+
+    auto tok_res = load_tokens_with_pkg(opts, pkg.has_value() ? &(*pkg) : nullptr);
+    if (!tok_res.ok()) {
+        return Result<ForcedScoreInputs>::failure(std::move(tok_res.error));
+    }
+    out.tokens = std::move(*tok_res.value);
+    return Result<ForcedScoreInputs>::success(std::move(out));
+}
+
+[[nodiscard]] std::span<const double>
+align_ref_logprobs_span(std::span<const double> ref_logprobs,
+                        const warp::scheduler::ForcedScoreResult& cand) noexcept {
+    if (cand.prefix_hit_tokens > 0ULL &&
+        (cand.prefix_hit_tokens + cand.target_logprobs.size()) == ref_logprobs.size()) {
+        return ref_logprobs.subspan(static_cast<size_t>(cand.prefix_hit_tokens));
+    }
+    return ref_logprobs;
+}
+
+void apply_forced_score_report(EvalRunSummary& summary, const ForcedScoreReport& report) {
+    summary.forced_score = report;
+    summary.ref_ppl = report.ref_ppl;
+    summary.got_ppl = report.got_ppl;
+    summary.passed = report.passed && summary.repeat_matched;
+    if (!summary.passed && summary.error.empty()) {
+        summary.error = report.error;
+    }
+}
+
+[[nodiscard]] Result<warp::scheduler::ForcedScoreResult>
+execute_self_ref_pass_c_abi(const EvalCliOptions& opts, const CApiEvalContext& ctx,
+                            std::span<const int32_t> tokens) {
+    const int ref_chunk = (opts.runtime.ref_chunk_size > 0) ? opts.runtime.ref_chunk_size
+                                                            : opts.runtime.chunk_sizes[1];
+    if (ref_chunk <= 0 || opts.runtime.lm_head_micro_batch <= 0) {
+        return Result<warp::scheduler::ForcedScoreResult>::failure(
+            "invalid ref_chunk_size or lm_head_micro_batch configuration");
+    }
+
+    if (const warp_status_t st = ctx.ops->cache_clear(ctx.engine, nullptr); st != WARP_OK) {
+        return Result<warp::scheduler::ForcedScoreResult>::failure(
+            std::format("warp_cache_clear failed: {}", status_text(*ctx.ops, st)));
+    }
+    const ScorePassConfig ref_cfg{
+        .chunk_size = ref_chunk,
+        .lm_head_micro_batch = opts.runtime.lm_head_micro_batch,
+        .use_prefix_cache = false,
+        .req_id = 1000001ULL,
+    };
+    auto ref_pass = execute_score_pass_c_abi(ctx, tokens, ref_cfg);
+    if (!ref_pass.ok()) {
+        return Result<warp::scheduler::ForcedScoreResult>::failure(std::move(ref_pass.error));
+    }
+    if (std::string err = validate_scoring_pass_result(*ref_pass.value, tokens.size(),
+                                                       /*use_prefix_cache=*/false, /*pass=*/0);
+        !err.empty()) {
+        return Result<warp::scheduler::ForcedScoreResult>::failure(std::move(err));
+    }
+    if (const warp_status_t st = ctx.ops->cache_clear(ctx.engine, nullptr); st != WARP_OK) {
+        return Result<warp::scheduler::ForcedScoreResult>::failure(
+            std::format("warp_cache_clear failed: {}", status_text(*ctx.ops, st)));
+    }
+    return ref_pass;
+}
+
+void run_self_ref_forced_score_c_abi(const EvalCliOptions& opts, const CApiEvalContext& ctx,
+                                     const ForcedScoreInputs& inputs, EvalRunSummary& summary) {
+    auto ref_pass = execute_self_ref_pass_c_abi(opts, ctx, inputs.tokens);
+    if (!ref_pass.ok()) {
+        summary.error = std::move(ref_pass.error);
+        return;
+    }
+
+    EvalCliOptions cand_opts = opts;
+    if (opts.runtime.ref_chunk_size == 0) {
+        cand_opts.runtime.chunk_sizes = {opts.runtime.chunk_sizes[0]};
+    }
+    warp::scheduler::ForcedScoreResult cand_res{};
+    if (!execute_scoring_passes_c_abi(cand_opts, ctx, inputs.tokens, summary, cand_res)) {
+        return;
+    }
+
+    const std::span<const double> ref_span =
+        align_ref_logprobs_span(ref_pass.value->target_logprobs, cand_res);
+    ForcedScoreReport report =
+        forced_score_agreement(ref_span, cand_res.target_logprobs, opts.gates.max_nats);
+    if (inputs.golden_ref_lp.has_value()) {
+        const std::span<const double> golden_span =
+            align_ref_logprobs_span(*inputs.golden_ref_lp, cand_res);
+        if (const ForcedScoreReport golden_report =
+                forced_score_agreement(golden_span, cand_res.target_logprobs, opts.gates.max_nats);
+            report.passed && !golden_report.passed) {
+            report = golden_report;
+        }
+    }
+    apply_forced_score_report(summary, report);
+}
+
 [[nodiscard]] EvalRunSummary run_forced_score_eval_c_abi(const EvalCliOptions& opts,
                                                          const CApiEvalContext& ctx) {
     EvalRunSummary summary{};
@@ -1976,146 +2107,41 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
         return summary;
     }
 
-    std::optional<GoldenPackage> pkg;
-    std::optional<std::vector<double>> golden_ref_lp;
-    if (!opts.golden_dir.empty()) {
-        auto pkg_res = GoldenPackage::open(opts.golden_dir);
-        if (!pkg_res.ok()) {
-            summary.error = std::move(pkg_res.error);
-            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-            return summary;
-        }
-        pkg = std::move(*pkg_res.value);
-        if (!self_ref || pkg->find_tensor("ref_target_logprobs") != nullptr) {
-            auto ref_lp_res = pkg->read_f64("ref_target_logprobs");
-            if (!ref_lp_res.ok()) {
-                summary.error = std::move(ref_lp_res.error);
-                populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-                return summary;
-            }
-            golden_ref_lp = std::move(*ref_lp_res.value);
-        }
-    }
-
-    auto tok_res = load_tokens_with_pkg(opts, pkg.has_value() ? &(*pkg) : nullptr);
-    if (!tok_res.ok()) {
-        summary.error = std::move(tok_res.error);
+    auto inputs_res = load_forced_score_inputs(opts, self_ref);
+    if (!inputs_res.ok()) {
+        summary.error = std::move(inputs_res.error);
         populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
-    const std::vector<int32_t>& tokens = *tok_res.value;
-    summary.prompt_token_count = tokens.size();
+    const ForcedScoreInputs& inputs = *inputs_res.value;
+    summary.prompt_token_count = inputs.tokens.size();
 
-    if (golden_ref_lp.has_value() && golden_ref_lp->size() != (tokens.size() - 1U)) {
+    if (inputs.golden_ref_lp.has_value() &&
+        inputs.golden_ref_lp->size() != (inputs.tokens.size() - 1U)) {
         summary.error =
             std::format("ref_target_logprobs length {} does not match token_count - 1 ({})",
-                        golden_ref_lp->size(), tokens.size() - 1U);
+                        inputs.golden_ref_lp->size(), inputs.tokens.size() - 1U);
         populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
 
     if (self_ref) {
-        const int ref_chunk = (opts.runtime.ref_chunk_size > 0) ? opts.runtime.ref_chunk_size
-                                                                : opts.runtime.chunk_sizes[1];
-        if (ref_chunk <= 0 || opts.runtime.lm_head_micro_batch <= 0) {
-            summary.error = "invalid ref_chunk_size or lm_head_micro_batch configuration";
-            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-            return summary;
-        }
-
-        if (const warp_status_t st = ctx.ops->cache_clear(ctx.engine, nullptr); st != WARP_OK) {
-            summary.error = std::format("warp_cache_clear failed: {}", status_text(*ctx.ops, st));
-            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-            return summary;
-        }
-        const ScorePassConfig ref_cfg{
-            .chunk_size = ref_chunk,
-            .lm_head_micro_batch = opts.runtime.lm_head_micro_batch,
-            .use_prefix_cache = false,
-            .req_id = 1000001ULL,
-        };
-        auto ref_pass = execute_score_pass_c_abi(ctx, tokens, ref_cfg);
-        if (!ref_pass.ok()) {
-            summary.error = std::move(ref_pass.error);
-            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-            return summary;
-        }
-        if (std::string err = validate_scoring_pass_result(*ref_pass.value, tokens.size(),
-                                                           /*use_prefix_cache=*/false, /*pass=*/0);
-            !err.empty()) {
-            summary.error = std::move(err);
-            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-            return summary;
-        }
-        if (const warp_status_t st = ctx.ops->cache_clear(ctx.engine, nullptr); st != WARP_OK) {
-            summary.error = std::format("warp_cache_clear failed: {}", status_text(*ctx.ops, st));
-            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-            return summary;
-        }
-
-        EvalCliOptions cand_opts = opts;
-        if (opts.runtime.ref_chunk_size == 0) {
-            cand_opts.runtime.chunk_sizes = {opts.runtime.chunk_sizes[0]};
-        }
-        warp::scheduler::ForcedScoreResult cand_res{};
-        if (!execute_scoring_passes_c_abi(cand_opts, ctx, tokens, summary, cand_res)) {
-            populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-            return summary;
-        }
-
-        std::span<const double> ref_span(ref_pass.value->target_logprobs);
-        if (cand_res.prefix_hit_tokens > 0ULL &&
-            (cand_res.prefix_hit_tokens + cand_res.target_logprobs.size()) == ref_span.size()) {
-            ref_span = ref_span.subspan(static_cast<size_t>(cand_res.prefix_hit_tokens));
-        }
-
-        ForcedScoreReport report =
-            forced_score_agreement(ref_span, cand_res.target_logprobs, opts.gates.max_nats);
-        if (golden_ref_lp.has_value()) {
-            std::span<const double> golden_span(*golden_ref_lp);
-            if (cand_res.prefix_hit_tokens > 0ULL &&
-                (cand_res.prefix_hit_tokens + cand_res.target_logprobs.size()) ==
-                    golden_span.size()) {
-                golden_span = golden_span.subspan(static_cast<size_t>(cand_res.prefix_hit_tokens));
-            }
-            const ForcedScoreReport golden_report =
-                forced_score_agreement(golden_span, cand_res.target_logprobs, opts.gates.max_nats);
-            if (report.passed && !golden_report.passed) {
-                report = golden_report;
-            }
-        }
-        summary.forced_score = report;
-        summary.ref_ppl = report.ref_ppl;
-        summary.got_ppl = report.got_ppl;
-        summary.passed = report.passed && summary.repeat_matched;
-        if (!summary.passed && summary.error.empty()) {
-            summary.error = report.error;
-        }
+        run_self_ref_forced_score_c_abi(opts, ctx, inputs, summary);
         populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
 
     warp::scheduler::ForcedScoreResult first_res{};
-    if (!execute_scoring_passes_c_abi(opts, ctx, tokens, summary, first_res)) {
+    if (!execute_scoring_passes_c_abi(opts, ctx, inputs.tokens, summary, first_res)) {
         populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
         return summary;
     }
 
-    std::span<const double> ref_span(*golden_ref_lp);
-    if (first_res.prefix_hit_tokens > 0ULL &&
-        (first_res.prefix_hit_tokens + first_res.target_logprobs.size()) == ref_span.size()) {
-        ref_span = ref_span.subspan(static_cast<size_t>(first_res.prefix_hit_tokens));
-    }
-
+    const std::span<const double> ref_span =
+        align_ref_logprobs_span(*inputs.golden_ref_lp, first_res);
     const ForcedScoreReport report =
         forced_score_agreement(ref_span, first_res.target_logprobs, opts.gates.max_nats);
-    summary.forced_score = report;
-    summary.ref_ppl = report.ref_ppl;
-    summary.got_ppl = report.got_ppl;
-    summary.passed = report.passed && summary.repeat_matched;
-    if (!summary.passed && summary.error.empty()) {
-        summary.error = report.error;
-    }
+    apply_forced_score_report(summary, report);
     populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
     return summary;
 }
@@ -2580,44 +2606,7 @@ std::optional<warp_speculative_mode_t> parse_speculative_mode(std::string_view t
 }
 
 std::optional<uint64_t> parse_byte_size(std::string_view text) noexcept {
-    const std::string_view trimmed = trim_ascii(text);
-    if (trimmed.empty()) {
-        return std::nullopt;
-    }
-
-    auto ieq_suffix = [](std::string_view sv, std::string_view suffix) noexcept -> bool {
-        if (sv.size() < suffix.size()) {
-            return false;
-        }
-        const size_t start = sv.size() - suffix.size();
-        for (size_t i = 0U; i < suffix.size(); ++i) {
-            const char a = sv[start + i];
-            const char lo = (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : a;
-            if (lo != suffix[i]) {
-                return false;
-            }
-        }
-        return true;
-    };
-
-    uint64_t mult = 1ULL;
-    std::string_view digits = trimmed;
-    if (ieq_suffix(trimmed, "gib")) {
-        mult = 1024ULL * 1024ULL * 1024ULL;
-        digits = trim_ascii(trimmed.substr(0U, trimmed.size() - 3U));
-    } else if (ieq_suffix(trimmed, "mib")) {
-        mult = 1024ULL * 1024ULL;
-        digits = trim_ascii(trimmed.substr(0U, trimmed.size() - 3U));
-    } else if (ieq_suffix(trimmed, "kib")) {
-        mult = 1024ULL;
-        digits = trim_ascii(trimmed.substr(0U, trimmed.size() - 3U));
-    }
-
-    uint64_t val = 0ULL;
-    if (!parse_integer(digits, val) || val > (std::numeric_limits<uint64_t>::max() / mult)) {
-        return std::nullopt;
-    }
-    return val * mult;
+    return warp::parse_byte_size_iec(text);
 }
 
 std::string_view eval_cli_usage() noexcept {
@@ -3361,14 +3350,14 @@ std::string eval_summary_to_json(const EvalRunSummary& summary) {
         {"kv_global_live_blocks", summary.metrics.kv_global_live_blocks},
         {"vram_weights_bytes", summary.metrics.vram_weights_bytes},
         {"vram_kv_bytes", summary.metrics.vram_kv_bytes},
-        {"spec_draft_tokens_total", summary.metrics.spec_draft_tokens_total},
-        {"spec_accepted_tokens_total", summary.metrics.spec_accepted_tokens_total},
-        {"spec_verify_steps_total", summary.metrics.spec_verify_steps_total},
-        {"spec_suffix_hits_total", summary.metrics.spec_suffix_hits_total},
-        {"spec_drafter_time_us", summary.metrics.spec_drafter_time_us},
-        {"moe_gpu_time_us", summary.metrics.moe_gpu_time_us},
-        {"moe_cpu_time_us", summary.metrics.moe_cpu_time_us},
-        {"moe_cold_experts_total", summary.metrics.moe_cold_experts_total},
+        {"spec_draft_tokens_total", summary.metrics.spec.draft_tokens_total},
+        {"spec_accepted_tokens_total", summary.metrics.spec.accepted_tokens_total},
+        {"spec_verify_steps_total", summary.metrics.spec.verify_steps_total},
+        {"spec_suffix_hits_total", summary.metrics.spec.suffix_hits_total},
+        {"spec_drafter_time_us", summary.metrics.spec.drafter_time_us},
+        {"moe_gpu_time_us", summary.metrics.moe.gpu_time_us},
+        {"moe_cpu_time_us", summary.metrics.moe.cpu_time_us},
+        {"moe_cold_experts_total", summary.metrics.moe.cold_experts_total},
     };
     return root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
 }

@@ -67,7 +67,7 @@ warp_status_t validate_draft_policy_config(const DraftPolicyConfig& config) noex
     return WARP_OK;
 }
 
-DraftPolicy::DraftPolicy(DraftPolicyConfig config)
+DraftPolicy::DraftPolicy(const DraftPolicyConfig& config)
     : config_(config), neural_drafter_ms_per_step_ewma_(config.default_neural_drafter_ms_per_step),
       verify_step_ms_ewma_(config.default_verify_step_ms),
       slots_(config.max_seq_slots > 0 ? static_cast<size_t>(config.max_seq_slots) : 0U) {
@@ -76,7 +76,7 @@ DraftPolicy::DraftPolicy(DraftPolicyConfig config)
     }
 }
 
-Result<std::unique_ptr<DraftPolicy>> DraftPolicy::create(DraftPolicyConfig config) {
+Result<std::unique_ptr<DraftPolicy>> DraftPolicy::create(const DraftPolicyConfig& config) {
     if (validate_draft_policy_config(config) != WARP_OK) {
         return Result<std::unique_ptr<DraftPolicy>>::failure("invalid DraftPolicyConfig");
     }
@@ -135,6 +135,70 @@ void DraftPolicy::init_slot_unlocked(SlotPolicyState& slot) const noexcept {
     slot.suffix_backoff_steps = 0U;
 }
 
+DraftDecision DraftPolicy::select_suffix_decision_unlocked(SlotPolicyState& slot,
+                                                           const DraftProposal& suffix_prop,
+                                                           bool neural_allowed,
+                                                           int neural_k) const noexcept {
+    if (suffix_prop.draft_len <= 0 || suffix_prop.match_len < config_.suffix_min_match_len ||
+        suffix_prop.min_confidence < config_.suffix_min_confidence) {
+        return {};
+    }
+
+    const bool suffix_tau_ok = slot.tau_suffix_ewma >= config_.suffix_min_tau_ewma;
+    bool suffix_probe = false;
+    if (suffix_tau_ok) {
+        slot.suffix_backoff_steps = 0U;
+    } else {
+        if (slot.suffix_backoff_steps < config_.probe_interval_steps) {
+            ++slot.suffix_backoff_steps;
+        }
+        suffix_probe = (slot.suffix_backoff_steps >= config_.probe_interval_steps);
+    }
+
+    if (!suffix_tau_ok && !suffix_probe) {
+        return {};
+    }
+    if (const bool prefer_suffix =
+            !neural_allowed || neural_k == 0 || suffix_prop.draft_len >= neural_k ||
+            suffix_prop.match_len >= kStrongSuffixMatchLen ||
+            (slot.tau_suffix_ewma >= slot.tau_neural_ewma && suffix_prop.draft_len >= 2);
+        !prefer_suffix) {
+        return {};
+    }
+
+    slot.suffix_backoff_steps = 0U;
+    return DraftDecision{
+        .source = DraftSource::Suffix,
+        .target_k = suffix_prop.draft_len,
+        .suffix_proposal = suffix_prop,
+        .is_probe = suffix_probe,
+    };
+}
+
+DraftDecision DraftPolicy::select_neural_decision_unlocked(SlotPolicyState& slot, int neural_k,
+                                                           int max_k) const noexcept {
+    if (neural_k > 0) {
+        slot.neural_backoff_steps = 0U;
+        return DraftDecision{
+            .source = DraftSource::Neural,
+            .target_k = neural_k,
+            .suffix_proposal = {},
+            .is_probe = false,
+        };
+    }
+    ++slot.neural_backoff_steps;
+    if (slot.neural_backoff_steps >= config_.probe_interval_steps) {
+        slot.neural_backoff_steps = 0U;
+        return DraftDecision{
+            .source = DraftSource::Neural,
+            .target_k = std::min(config_.probe_draft_len, max_k),
+            .suffix_proposal = {},
+            .is_probe = true,
+        };
+    }
+    return {};
+}
+
 DraftDecision DraftPolicy::choose_draft(const DraftPolicyRequest& request,
                                         const SuffixDrafter* suffix_drafter) noexcept {
     bool try_suffix = false;
@@ -178,58 +242,16 @@ DraftDecision DraftPolicy::choose_draft(const DraftPolicyRequest& request,
                                                                  request.active_batch_size)
                              : 0;
 
-    const bool suffix_eligible = has_suffix && suffix_prop.draft_len > 0 &&
-                                 suffix_prop.match_len >= config_.suffix_min_match_len &&
-                                 suffix_prop.min_confidence >= config_.suffix_min_confidence;
-    if (suffix_eligible) {
-        const bool suffix_tau_ok = slot.tau_suffix_ewma >= config_.suffix_min_tau_ewma;
-        bool suffix_probe = false;
-        if (suffix_tau_ok) {
-            slot.suffix_backoff_steps = 0U;
-        } else {
-            if (slot.suffix_backoff_steps < config_.probe_interval_steps) {
-                ++slot.suffix_backoff_steps;
-            }
-            suffix_probe = (slot.suffix_backoff_steps >= config_.probe_interval_steps);
-        }
-
-        if (suffix_tau_ok || suffix_probe) {
-            const bool prefer_suffix =
-                !neural_allowed || neural_k == 0 || suffix_prop.draft_len >= neural_k ||
-                suffix_prop.match_len >= kStrongSuffixMatchLen ||
-                (slot.tau_suffix_ewma >= slot.tau_neural_ewma && suffix_prop.draft_len >= 2);
-            if (prefer_suffix) {
-                slot.suffix_backoff_steps = 0U;
-                return DraftDecision{
-                    .source = DraftSource::Suffix,
-                    .target_k = suffix_prop.draft_len,
-                    .suffix_proposal = suffix_prop,
-                    .is_probe = suffix_probe,
-                };
-            }
+    if (has_suffix) {
+        if (const DraftDecision suffix_dec =
+                select_suffix_decision_unlocked(slot, suffix_prop, neural_allowed, neural_k);
+            suffix_dec.source != DraftSource::None) {
+            return suffix_dec;
         }
     }
 
     if (neural_allowed) {
-        if (neural_k > 0) {
-            slot.neural_backoff_steps = 0U;
-            return DraftDecision{
-                .source = DraftSource::Neural,
-                .target_k = neural_k,
-                .suffix_proposal = {},
-                .is_probe = false,
-            };
-        }
-        ++slot.neural_backoff_steps;
-        if (slot.neural_backoff_steps >= config_.probe_interval_steps) {
-            slot.neural_backoff_steps = 0U;
-            return DraftDecision{
-                .source = DraftSource::Neural,
-                .target_k = std::min(config_.probe_draft_len, max_k),
-                .suffix_proposal = {},
-                .is_probe = true,
-            };
-        }
+        return select_neural_decision_unlocked(slot, neural_k, max_k);
     }
 
     return {};

@@ -832,8 +832,7 @@ std::vector<int32_t> make_suffix_tokens(const std::vector<int32_t>& pool, int le
 BenchCase make_l2_case(std::string id, std::string metric, std::string unit, std::string direction,
                        const BenchStats& stats, const CaseTelemetry& telemetry,
                        double pinned_ram_peak_mib, std::optional<double> sla_limit = std::nullopt,
-                       std::optional<double> mbu_pct = std::nullopt,
-                       std::map<std::string, BenchExtraValue> extras = {}) {
+                       std::optional<double> mbu_pct = std::nullopt, BenchExtraMap extras = {}) {
     BenchCase bench_case;
     bench_case.id = std::move(id);
     bench_case.level = "L2";
@@ -947,10 +946,10 @@ struct L2BenchRuntime {
     StringMap<double> case_p50_tok_s;
 };
 
-[[nodiscard]] std::map<std::string, BenchExtraValue>
+[[nodiscard]] BenchExtraMap
 build_l2_case_extras(L2BenchRuntime& rt, const MetricsDeltaAccumulator& acc, bool include_spec,
                      std::optional<double> net_speedup_vs_off = std::nullopt) {
-    std::map<std::string, BenchExtraValue> extras;
+    BenchExtraMap extras;
     if (include_spec) {
         const double verify_denom =
             static_cast<double>(std::max<uint64_t>(1ULL, acc.spec_verify_steps));
@@ -1129,9 +1128,8 @@ void run_prefill_case(L2BenchRuntime& rt, int prompt_len, std::vector<BenchCase>
     const double pinned_mib = current_pinned_peak_mib(rt.engine);
     check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
 
-    const std::map<std::string, BenchExtraValue> extras =
-        rt.is_moe ? build_l2_case_extras(rt, acc, /*include_spec=*/false)
-                  : std::map<std::string, BenchExtraValue>{};
+    const BenchExtraMap extras =
+        rt.is_moe ? build_l2_case_extras(rt, acc, /*include_spec=*/false) : BenchExtraMap{};
 
     out_cases.push_back(make_l2_case(std::format("l2_pp{}_tok_s", prompt_len), "prefill_throughput",
                                      "tok/s", "higher_is_better", compute_stats(tok_s_samples),
@@ -1224,9 +1222,8 @@ void run_cached_prefill_case(L2BenchRuntime& rt, std::vector<BenchCase>& out_cas
     const double pinned_mib = current_pinned_peak_mib(rt.engine);
     check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
 
-    const std::map<std::string, BenchExtraValue> extras =
-        rt.is_moe ? build_l2_case_extras(rt, acc, /*include_spec=*/false)
-                  : std::map<std::string, BenchExtraValue>{};
+    const BenchExtraMap extras =
+        rt.is_moe ? build_l2_case_extras(rt, acc, /*include_spec=*/false) : BenchExtraMap{};
 
     out_cases.push_back(make_l2_case("l2_pp4096_cached_ttft_ms", "ttft_cached", "ms",
                                      "lower_is_better", compute_stats(ttft_samples), telemetry,
@@ -1377,9 +1374,8 @@ void run_decode_case(L2BenchRuntime& rt, const DecodeWorkload& workload,
     const double mbu_pct = compute_l2_decode_mbu_pct(tok_s_stats.p50, rt.gddr7_bw_gbs,
                                                      rt.model_info.active_weight_bytes_per_token,
                                                      active_kv_bytes_per_seq, batch_size);
-    const std::map<std::string, BenchExtraValue> extras =
-        rt.is_moe ? build_l2_case_extras(rt, acc, /*include_spec=*/false)
-                  : std::map<std::string, BenchExtraValue>{};
+    const BenchExtraMap extras =
+        rt.is_moe ? build_l2_case_extras(rt, acc, /*include_spec=*/false) : BenchExtraMap{};
 
     out_cases.push_back(make_l2_case(std::format("l2_tg{}_b{}_tok_s", gen_tokens, batch_size),
                                      "decode_throughput", "tok/s", "higher_is_better", tok_s_stats,
@@ -1574,7 +1570,7 @@ void run_corpus_decode_case(L2BenchRuntime& rt, const CorpusDecodeWorkload& work
         }
     }
 
-    const std::map<std::string, BenchExtraValue> extras =
+    const BenchExtraMap extras =
         build_l2_case_extras(rt, acc, /*include_spec=*/true, speedup_vs_off);
 
     out_cases.push_back(make_l2_case(std::format("l2_{}_tok_s", workload.key), "decode_throughput",
@@ -1756,10 +1752,10 @@ void run_llg_decode_case(L2BenchRuntime& rt, const LlgWorkload& workload,
         }
     }
 
-    const std::map<std::string, BenchExtraValue> extras =
+    const BenchExtraMap extras =
         (workload.emit_spec_extras || rt.is_moe)
             ? build_l2_case_extras(rt, acc, workload.emit_spec_extras, speedup_vs_off)
-            : std::map<std::string, BenchExtraValue>{};
+            : BenchExtraMap{};
 
     out_cases.push_back(make_l2_case(std::format("l2_{}_tok_s", workload.key), "decode_throughput",
                                      "tok/s", "higher_is_better", tok_s_stats, telemetry,

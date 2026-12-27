@@ -1996,5 +1996,51 @@ TEST(BenchCliTest, RejectsInvalidMoeCpuSuiteFlags) {
     }
 }
 
+TEST(BenchCliTest, ParsesByteSizesAndL2PolicyFlags) {
+    EXPECT_EQ(parse_bench_byte_size("0"), 0ULL);
+    EXPECT_EQ(parse_bench_byte_size("4096"), 4096ULL);
+    EXPECT_EQ(parse_bench_byte_size("  16 KiB\t"), 16ULL * 1024ULL);
+    EXPECT_EQ(parse_bench_byte_size("512MiB"), 512ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(parse_bench_byte_size("6gib"), 6ULL * 1024ULL * 1024ULL * 1024ULL);
+
+    for (const std::string_view bad : std::array<std::string_view, 7>{
+             "", "   ", "GiB", "-1", "8TB", "1.5GiB", "999999999999999999999GiB"}) {
+        EXPECT_FALSE(parse_bench_byte_size(bad).has_value()) << bad;
+    }
+
+    const std::vector<std::string_view> valid_args{
+        "--level",
+        "L2",
+        "--model",
+        "gemma4:26b-a4b-it-qat",
+        "--file",
+        "/tmp/26b.warp",
+        "--speculative",
+        "suffix_only",
+        "--moe-vram-budget",
+        "4GiB",
+    };
+    const auto valid_res = parse_bench_cli_args(valid_args);
+    ASSERT_TRUE(valid_res.ok()) << valid_res.error;
+    EXPECT_EQ(valid_res.options.speculative, WARP_SPECULATIVE_SUFFIX_ONLY);
+    EXPECT_TRUE(valid_res.options.speculative_explicit);
+    EXPECT_EQ(valid_res.options.moe_vram_budget_bytes, 4ULL * 1024ULL * 1024ULL * 1024ULL);
+
+    const std::vector<std::vector<std::string_view>> invalid_args{
+        {"--level", "l2", "--model", "gemma4:26b-a4b-it-qat", "--file", "/tmp/26b.warp",
+         "--speculative", "invalid"},
+        {"--level", "l2", "--model", "gemma4:26b-a4b-it-qat", "--file", "/tmp/26b.warp",
+         "--moe-vram-budget", "8TB"},
+        {"--level", "l1", "--suite", "prober", "--moe-vram-budget", "4GiB"},
+    };
+    for (const auto& args : invalid_args) {
+        EXPECT_FALSE(parse_bench_cli_args(args).ok());
+    }
+
+    BenchCase bench_case;
+    bench_case.extras.emplace("profile", std::string("HYBRID_ELASTIC"));
+    EXPECT_TRUE(bench_case.extras.contains(std::string_view("profile")));
+}
+
 } // namespace
 } // namespace warp

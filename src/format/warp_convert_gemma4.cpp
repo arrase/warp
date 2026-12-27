@@ -561,19 +561,27 @@ Result<bool> append_drafter_passthrough_1d(const SafetensorsCheckpoint& ckpt, st
     return Result<bool>::success(true);
 }
 
-Result<bool> append_drafter_linear(const SafetensorsCheckpoint& ckpt, const std::string& name,
-                                   const std::vector<SliceSpec>& slices, uint64_t expected_rows,
-                                   uint64_t expected_cols, DrafterPlan& drafter,
-                                   size_t& out_quantized, int32_t layer_idx = -1) {
-    Result<PlannedTensor> pt =
-        plan_int4_tensor(ckpt, name, slices, drafter.section_size, layer_idx, kSectionDrafterMtp);
+struct DrafterLinearTarget {
+    std::string name;
+    uint64_t expected_rows = 0ULL;
+    uint64_t expected_cols = 0ULL;
+    int32_t layer_idx = -1;
+};
+
+Result<bool> append_drafter_linear(const SafetensorsCheckpoint& ckpt,
+                                   const DrafterLinearTarget& target,
+                                   const std::vector<SliceSpec>& slices, DrafterPlan& drafter,
+                                   size_t& out_quantized) {
+    auto pt = plan_int4_tensor(ckpt, target.name, slices, drafter.section_size, target.layer_idx,
+                               kSectionDrafterMtp);
     if (!pt.ok()) {
         return Result<bool>::failure(std::move(pt.error));
     }
-    if (pt.value->desc.shape.size() != 2U || pt.value->desc.shape[0] != expected_rows ||
-        pt.value->desc.shape[1] != expected_cols) {
+    if (pt.value->desc.shape.size() != 2U || pt.value->desc.shape[0] != target.expected_rows ||
+        pt.value->desc.shape[1] != target.expected_cols) {
         return Result<bool>::failure(std::format("drafter linear '{}' must have shape [{}, {}]",
-                                                 name, expected_rows, expected_cols));
+                                                 target.name, target.expected_rows,
+                                                 target.expected_cols));
     }
     drafter.tensors.push_back(std::move(*pt.value));
     ++out_quantized;
@@ -602,9 +610,15 @@ Result<bool> plan_drafter_mtp_layer(const SafetensorsCheckpoint& ckpt, const Dra
         return r;
     }
     if (auto r = append_drafter_linear(
-            ckpt, dst_pfx + "self_attn.q_proj.weight",
-            {{.label = "q_proj", .src_name = src_pfx + "self_attn.q_proj.weight"}}, q_dim,
-            cfg.hidden_size, drafter, out_quantized, layer_i32);
+            ckpt,
+            {
+                .name = dst_pfx + "self_attn.q_proj.weight",
+                .expected_rows = q_dim,
+                .expected_cols = cfg.hidden_size,
+                .layer_idx = layer_i32,
+            },
+            {{.label = "q_proj", .src_name = src_pfx + "self_attn.q_proj.weight"}}, drafter,
+            out_quantized);
         !r.ok()) {
         return r;
     }
@@ -615,9 +629,15 @@ Result<bool> plan_drafter_mtp_layer(const SafetensorsCheckpoint& ckpt, const Dra
         return r;
     }
     if (auto r = append_drafter_linear(
-            ckpt, dst_pfx + "self_attn.o_proj.weight",
-            {{.label = "o_proj", .src_name = src_pfx + "self_attn.o_proj.weight"}}, cfg.hidden_size,
-            q_dim, drafter, out_quantized, layer_i32);
+            ckpt,
+            {
+                .name = dst_pfx + "self_attn.o_proj.weight",
+                .expected_rows = cfg.hidden_size,
+                .expected_cols = q_dim,
+                .layer_idx = layer_i32,
+            },
+            {{.label = "o_proj", .src_name = src_pfx + "self_attn.o_proj.weight"}}, drafter,
+            out_quantized);
         !r.ok()) {
         return r;
     }
@@ -634,19 +654,31 @@ Result<bool> plan_drafter_mtp_layer(const SafetensorsCheckpoint& ckpt, const Dra
         return r;
     }
     if (auto r = append_drafter_linear(
-            ckpt, dst_pfx + "mlp.gate_up_proj.weight",
+            ckpt,
+            {
+                .name = dst_pfx + "mlp.gate_up_proj.weight",
+                .expected_rows = gate_up_rows,
+                .expected_cols = cfg.hidden_size,
+                .layer_idx = layer_i32,
+            },
             {
                 {.label = "gate_proj", .src_name = src_pfx + "mlp.gate_proj.weight"},
                 {.label = "up_proj", .src_name = src_pfx + "mlp.up_proj.weight"},
             },
-            gate_up_rows, cfg.hidden_size, drafter, out_quantized, layer_i32);
+            drafter, out_quantized);
         !r.ok()) {
         return r;
     }
     if (auto r = append_drafter_linear(
-            ckpt, dst_pfx + "mlp.down_proj.weight",
-            {{.label = "down_proj", .src_name = src_pfx + "mlp.down_proj.weight"}}, cfg.hidden_size,
-            cfg.intermediate_size, drafter, out_quantized, layer_i32);
+            ckpt,
+            {
+                .name = dst_pfx + "mlp.down_proj.weight",
+                .expected_rows = cfg.hidden_size,
+                .expected_cols = cfg.intermediate_size,
+                .layer_idx = layer_i32,
+            },
+            {{.label = "down_proj", .src_name = src_pfx + "mlp.down_proj.weight"}}, drafter,
+            out_quantized);
         !r.ok()) {
         return r;
     }
@@ -757,9 +789,14 @@ Result<DrafterPlan> plan_drafter_mtp(const ConvertOptions& options, WarpArchId a
     drafter.tensors.reserve(static_cast<size_t>((cfg.num_layers * 10ULL) + 4ULL));
 
     if (auto r = append_drafter_linear(
-            drafter_ckpt, "drafter.mtp.pre_projection.weight",
-            {{.label = "pre_projection", .src_name = "pre_projection.weight"}}, cfg.hidden_size,
-            pre_in_cols, drafter, out_quantized_tensors);
+            drafter_ckpt,
+            {
+                .name = "drafter.mtp.pre_projection.weight",
+                .expected_rows = cfg.hidden_size,
+                .expected_cols = pre_in_cols,
+            },
+            {{.label = "pre_projection", .src_name = "pre_projection.weight"}}, drafter,
+            out_quantized_tensors);
         !r.ok()) {
         return Result<DrafterPlan>::failure(std::move(r.error));
     }
@@ -777,9 +814,14 @@ Result<DrafterPlan> plan_drafter_mtp(const ConvertOptions& options, WarpArchId a
         return Result<DrafterPlan>::failure(std::move(r.error));
     }
     if (auto r = append_drafter_linear(
-            drafter_ckpt, "drafter.mtp.post_projection.weight",
-            {{.label = "post_projection", .src_name = "post_projection.weight"}},
-            cfg.backbone_hidden_size, cfg.hidden_size, drafter, out_quantized_tensors);
+            drafter_ckpt,
+            {
+                .name = "drafter.mtp.post_projection.weight",
+                .expected_rows = cfg.backbone_hidden_size,
+                .expected_cols = cfg.hidden_size,
+            },
+            {{.label = "post_projection", .src_name = "post_projection.weight"}}, drafter,
+            out_quantized_tensors);
         !r.ok()) {
         return Result<DrafterPlan>::failure(std::move(r.error));
     }

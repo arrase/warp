@@ -2459,14 +2459,14 @@ TEST(EvalCoreForcedScoreTest, CrossRegimeSelfReferenceAndSpeculativeMoeTelemetry
         EXPECT_TRUE(sum.forced_score->passed);
         EXPECT_NEAR(sum.forced_score->abs_delta_nats.mean, 0.015, 1e-5);
 
-        EXPECT_EQ(sum.metrics.spec_draft_tokens_total, 40ULL);
-        EXPECT_EQ(sum.metrics.spec_accepted_tokens_total, 28ULL);
-        EXPECT_EQ(sum.metrics.spec_verify_steps_total, 10ULL);
-        EXPECT_EQ(sum.metrics.spec_suffix_hits_total, 3ULL);
-        EXPECT_EQ(sum.metrics.spec_drafter_time_us, 15000ULL);
-        EXPECT_EQ(sum.metrics.moe_gpu_time_us, 70000ULL);
-        EXPECT_EQ(sum.metrics.moe_cpu_time_us, 30000ULL);
-        EXPECT_EQ(sum.metrics.moe_cold_experts_total, 120ULL);
+        EXPECT_EQ(sum.metrics.spec.draft_tokens_total, 40ULL);
+        EXPECT_EQ(sum.metrics.spec.accepted_tokens_total, 28ULL);
+        EXPECT_EQ(sum.metrics.spec.verify_steps_total, 10ULL);
+        EXPECT_EQ(sum.metrics.spec.suffix_hits_total, 3ULL);
+        EXPECT_EQ(sum.metrics.spec.drafter_time_us, 15000ULL);
+        EXPECT_EQ(sum.metrics.moe.gpu_time_us, 70000ULL);
+        EXPECT_EQ(sum.metrics.moe.cpu_time_us, 30000ULL);
+        EXPECT_EQ(sum.metrics.moe.cold_experts_total, 120ULL);
 
         const std::string json = eval_summary_to_json(sum);
         EXPECT_NE(json.find("\"spec_accepted_tokens_total\": 28"), std::string::npos);

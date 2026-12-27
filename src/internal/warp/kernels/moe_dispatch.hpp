@@ -137,8 +137,8 @@ moe_int4_dispatch_scratch_layout(int64_t m, const MoeLayerGeometry& geom,
 
     if (mode == MoeDispatchMode::HybridSplit) {
         size_t total_pairs = 0U;
-        size_t slot_elems = 0U;
-        if (!warp::checked_mul(static_cast<size_t>(m), static_cast<size_t>(geom.top_k),
+        if (size_t slot_elems = 0U;
+            !warp::checked_mul(static_cast<size_t>(m), static_cast<size_t>(geom.top_k),
                                total_pairs) ||
             !warp::checked_mul(total_pairs, static_cast<size_t>(geom.hidden_size), slot_elems) ||
             !detail::moe_dispatch_append_slice(cursor, slot_elems, sizeof(uint16_t),
@@ -347,7 +347,7 @@ struct MoeNvfp4DispatchParams {
                                                          __nv_bfloat16** slot_out_bf16_out,
                                                          cudaStream_t stream) noexcept;
 
-// ---- NVFP4_PLANES Dispatcher (moe_nvfp4_dispatch.cu, sm_120a) ----
+// NVFP4_PLANES dispatcher entry points for sm_120a.
 
 [[nodiscard]] warp_status_t moe_nvfp4_dispatch_prepare() noexcept;
 

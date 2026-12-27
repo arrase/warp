@@ -1480,5 +1480,184 @@ TEST(WarpVerifyDrafterMtpTest, AuditsDrafterMtpAlignmentFootprintMetadataAndScal
     }
 }
 
+std::string serialize_meta_converged(nlohmann::json doc) {
+    uint64_t meta_size = 0ULL;
+    std::string text;
+    for (int iter = 0; iter < 8; ++iter) {
+        doc["footprint"]["meta"] = meta_size;
+        text = doc.dump(2) + "\n";
+        if (text.size() == meta_size) {
+            return text;
+        }
+        meta_size = text.size();
+    }
+    return text;
+}
+
+void filter_index_tensors_out(nlohmann::json& doc, std::string_view field, std::string_view value) {
+    nlohmann::json kept = nlohmann::json::array();
+    const std::string field_key(field);
+    for (const nlohmann::json& t : doc["tensors"]) {
+        if (t.at(field_key).get<std::string>() != value) {
+            kept.push_back(t);
+        }
+    }
+    doc["tensors"] = std::move(kept);
+}
+
+void rewrite_index_tensor_to_bf16(nlohmann::json& doc, std::string_view name, uint64_t rows,
+                                  uint64_t cols) {
+    for (nlohmann::json& t : doc["tensors"]) {
+        if (t.at("name").get<std::string>() == name) {
+            t["codec"] = "BF16";
+            t["shape"] = nlohmann::json::array({rows, cols});
+            t.erase("scales_offset");
+            t.erase("scales_size");
+            t.erase("scales_dtype");
+            t.erase("scale_layout");
+            t.erase("codes_layout");
+            t.erase("group_size");
+            t.erase("fused_slices");
+        }
+    }
+}
+
+TEST(WarpVerifyDrafterMtpTest, RejectsInvalidDrafterMetadataAndTensorIndexEntries) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto base_dir = tmp.path / "gemma4_base_meta";
+    write_synthetic_gemma4_checkpoint(base_dir, build_synthetic_gemma4_tensors(), false);
+    const auto drafter_dir = tmp.path / "gemma4_drafter_meta";
+    write_synthetic_drafter_mtp_checkpoint(drafter_dir, build_synthetic_drafter_mtp_tensors());
+
+    const auto plain_warp = tmp.path / "plain_gemma4.warp";
+    {
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = plain_warp;
+        ASSERT_TRUE(convert_hf_to_warp(opts).ok());
+    }
+    const auto dr_warp = tmp.path / "drafter_gemma4.warp";
+    {
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = dr_warp;
+        opts.drafter_dir = drafter_dir;
+        ASSERT_TRUE(convert_hf_to_warp(opts).ok());
+    }
+
+    // 1. Meta errors when drafter/mtp section is absent + malformed meta JSON/schema_version.
+    {
+        auto wf_res = WarpFile::open(plain_warp);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        auto meta_text = wf_res.value->read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json plain_meta = nlohmann::json::parse(*meta_text.value);
+
+        auto run_plain_meta = [&](std::string_view tag, std::string_view expected_substr,
+                                  const std::function<void(nlohmann::json&)>& mut) {
+            nlohmann::json mutated = plain_meta;
+            mut(mutated);
+            const std::string text = serialize_meta_converged(std::move(mutated));
+            const auto p = tmp.path / ("plain_meta_" + std::string(tag) + ".warp");
+            rewrite_warp_replacing_section(plain_warp, p, "meta",
+                                           std::as_bytes(std::span<const char>(text)));
+            const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+            EXPECT_FALSE(rep.valid) << tag;
+            ASSERT_FALSE(rep.errors.empty()) << tag;
+            EXPECT_NE(rep.errors[0].find(expected_substr), std::string::npos)
+                << tag << ": " << rep.errors[0];
+        };
+
+        run_plain_meta("unexpected_drafter_obj", "without a 'drafter/mtp' section",
+                       [](nlohmann::json& m) { m["drafter"] = {{"type", "frozen_kv_mtp"}}; });
+        run_plain_meta("unexpected_caps_mtp", "capabilities.mtp is true without",
+                       [](nlohmann::json& m) { m["capabilities"]["mtp"] = true; });
+        run_plain_meta("bad_schema_version", "schema_version must be 1",
+                       [](nlohmann::json& m) { m["schema_version"] = 2; });
+
+        const std::string bad_json = "{not valid json";
+        const auto bad_json_p = tmp.path / "plain_bad_meta_json.warp";
+        rewrite_warp_replacing_section(plain_warp, bad_json_p, "meta",
+                                       std::as_bytes(std::span<const char>(bad_json)));
+        const VerifyReport bad_json_rep =
+            verify_warp_file(bad_json_p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(bad_json_rep.valid);
+        ASSERT_FALSE(bad_json_rep.errors.empty());
+        EXPECT_NE(bad_json_rep.errors[0].find("not a valid JSON object"), std::string::npos);
+    }
+
+    // 2. Meta drafter field validation errors when drafter/mtp section is present.
+    auto wf_dr = WarpFile::open(dr_warp);
+    ASSERT_TRUE(wf_dr.ok()) << wf_dr.error;
+    auto dr_meta_text = wf_dr.value->read_section_text("meta");
+    ASSERT_TRUE(dr_meta_text.ok()) << dr_meta_text.error;
+    const nlohmann::json dr_meta = nlohmann::json::parse(*dr_meta_text.value);
+
+    auto run_dr_meta = [&](std::string_view tag, std::string_view expected_substr,
+                           const std::function<void(nlohmann::json&)>& mut) {
+        nlohmann::json mutated = dr_meta;
+        mut(mutated);
+        const std::string text = serialize_meta_converged(std::move(mutated));
+        const auto p = tmp.path / ("dr_meta_" + std::string(tag) + ".warp");
+        rewrite_warp_replacing_section(dr_warp, p, "meta",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid) << tag;
+        ASSERT_FALSE(rep.errors.empty()) << tag;
+        EXPECT_NE(rep.errors[0].find(expected_substr), std::string::npos)
+            << tag << ": " << rep.errors[0];
+    };
+
+    run_dr_meta("bad_type", "drafter.type",
+                [](nlohmann::json& m) { m["drafter"]["type"] = "eagle3"; });
+    run_dr_meta("empty_model_type", "drafter.model_type",
+                [](nlohmann::json& m) { m["drafter"]["model_type"] = ""; });
+    run_dr_meta("zero_hidden", "drafter.hidden_size",
+                [](nlohmann::json& m) { m["drafter"]["hidden_size"] = 0; });
+    run_dr_meta("neg_target_swa", "drafter.target_swa_layer",
+                [](nlohmann::json& m) { m["drafter"]["target_swa_layer"] = -1; });
+    run_dr_meta("zero_eps", "drafter.rms_norm_eps",
+                [](nlohmann::json& m) { m["drafter"]["rms_norm_eps"] = 0.0; });
+    run_dr_meta("neg_softcap", "drafter.final_logit_softcapping",
+                [](nlohmann::json& m) { m["drafter"]["final_logit_softcapping"] = -1.0; });
+    run_dr_meta("ordered_emb_true", "drafter.use_ordered_embeddings",
+                [](nlohmann::json& m) { m["drafter"]["use_ordered_embeddings"] = true; });
+    run_dr_meta("bad_lm_codec", "drafter.lm_head_codec",
+                [](nlohmann::json& m) { m["drafter"]["lm_head_codec"] = "FP8"; });
+
+    // 3. Drafter tensor index structural & codec checks.
+    auto dr_idx_text = wf_dr.value->read_section_text("tensors.index");
+    ASSERT_TRUE(dr_idx_text.ok()) << dr_idx_text.error;
+    const nlohmann::json dr_idx = nlohmann::json::parse(*dr_idx_text.value);
+
+    auto run_dr_idx = [&](std::string_view tag, std::string_view expected_substr,
+                          const std::function<void(nlohmann::json&)>& mut) {
+        nlohmann::json mutated = dr_idx;
+        mut(mutated);
+        const std::string text = mutated.dump(2) + "\n";
+        const auto p = tmp.path / ("dr_idx_" + std::string(tag) + ".warp");
+        rewrite_warp_replacing_section(dr_warp, p, "tensors.index",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid) << tag;
+        ASSERT_FALSE(rep.errors.empty()) << tag;
+        EXPECT_NE(rep.errors[0].find(expected_substr), std::string::npos)
+            << tag << ": " << rep.errors[0];
+    };
+
+    run_dr_idx("no_drafter_tensors", "contains no tensors", [](nlohmann::json& doc) {
+        filter_index_tensors_out(doc, "section", kSectionDrafterMtp);
+    });
+    run_dr_idx("missing_norm", "missing required tensors", [](nlohmann::json& doc) {
+        filter_index_tensors_out(doc, "name", "drafter.mtp.norm.weight");
+    });
+    run_dr_idx("lm_head_wrong_codec", "must have codec MXFP8", [](nlohmann::json& doc) {
+        rewrite_index_tensor_to_bf16(doc, "drafter.mtp.lm_head.weight", 32U, 64U);
+    });
+    run_dr_idx("pre_proj_wrong_codec", "must have codec INT4_SYM_G32", [](nlohmann::json& doc) {
+        rewrite_index_tensor_to_bf16(doc, "drafter.mtp.pre_projection.weight", 32U, 128U);
+    });
+}
+
 } // namespace
 } // namespace warp

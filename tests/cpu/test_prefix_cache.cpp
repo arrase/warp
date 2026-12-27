@@ -56,8 +56,8 @@ TEST(PrefixCacheTest, ExactHitsReuseRefCountsAndZeroLeaks) {
 
         PrefixCache cache(cfg, swa_arena, global_arena);
         EXPECT_EQ(cache.align_tokens(), 64);
-        EXPECT_EQ(cache.swa_blocks_per_super(), 8);
-        EXPECT_EQ(cache.global_blocks_per_super(), 1);
+        EXPECT_EQ(cache.geometry().swa_blocks_per_super, 8);
+        EXPECT_EQ(cache.geometry().global_blocks_per_super, 1);
         EXPECT_EQ(cache.swa_ring_blocks(), 192);
 
         // Request A: 512 tokens, fresh miss -> allocate -> publish -> release.
@@ -576,9 +576,9 @@ TEST(PrefixCacheTest, SetEnabledReconfigureAndPinnedVsUnpinnedAccounting) {
         EXPECT_EQ(cache.reclaimable_unpinned_swa_blocks(), 64U);
         EXPECT_EQ(cache.reclaimable_unpinned_global_blocks(), 8U);
         EXPECT_EQ(cache.reclaimable_unpinned_blocks(), 72U);
-        EXPECT_EQ(cache.pinned_swa_blocks(), 0U);
-        EXPECT_EQ(cache.pinned_global_blocks(), 0U);
-        EXPECT_EQ(cache.pinned_blocks(), 0U);
+        EXPECT_EQ(cache.stats().swa_pinned_blocks, 0U);
+        EXPECT_EQ(cache.stats().global_pinned_blocks, 0U);
+        EXPECT_EQ(cache.stats().pinned_blocks, 0U);
         EXPECT_EQ(cache.reclaimable_unpinned_pages(), 3U);
 
         // Pin prompt A's first 192 tokens (3 super-blocks = 24 SWA blocks on page 0, 3 Global on
@@ -586,9 +586,9 @@ TEST(PrefixCacheTest, SetEnabledReconfigureAndPinnedVsUnpinnedAccounting) {
         // (1 reclaimable page); Global page 0 mixes pinned + unpinned (NOT reclaimable).
         SequenceKvState seq_pin{};
         ASSERT_EQ(cache.lookup_and_pin(prompt_a, seq_pin), 192);
-        EXPECT_EQ(cache.pinned_swa_blocks(), 24U);
-        EXPECT_EQ(cache.pinned_global_blocks(), 3U);
-        EXPECT_EQ(cache.pinned_blocks(), 27U);
+        EXPECT_EQ(cache.stats().swa_pinned_blocks, 24U);
+        EXPECT_EQ(cache.stats().global_pinned_blocks, 3U);
+        EXPECT_EQ(cache.stats().pinned_blocks, 27U);
         EXPECT_EQ(cache.reclaimable_unpinned_swa_blocks(), 40U);
         EXPECT_EQ(cache.reclaimable_unpinned_global_blocks(), 5U);
         EXPECT_EQ(cache.reclaimable_unpinned_pages(), 1U);
@@ -600,7 +600,7 @@ TEST(PrefixCacheTest, SetEnabledReconfigureAndPinnedVsUnpinnedAccounting) {
         cache.set_enabled(false);
         EXPECT_FALSE(cache.config().enabled);
         EXPECT_EQ(swa_arena.mapped_pages(), 1U);
-        EXPECT_EQ(cache.pinned_blocks(), 27U);
+        EXPECT_EQ(cache.stats().pinned_blocks, 27U);
         EXPECT_EQ(cache.reclaimable_unpinned_blocks(), 0U);
 
         // Release pinned sequence -> its blocks return to LRU, then clear/reconfigure succeeds.
@@ -668,7 +668,7 @@ TEST(PrefixCacheTest, EvictUntilPagesAtMostAndEvictUnpinnedPagesSwaFirst) {
         SequenceKvState pinned{};
         const int hit = cache.lookup_and_pin(prompts.back(), pinned);
         ASSERT_EQ(hit, 192);
-        const size_t pinned_before = cache.pinned_blocks();
+        const size_t pinned_before = cache.stats().pinned_blocks;
         ASSERT_GT(pinned_before, 0U);
 
         // Ask evict_unpinned_pages(3) -> evicts SWA-first then Global, never touching pinned!
@@ -676,7 +676,7 @@ TEST(PrefixCacheTest, EvictUntilPagesAtMostAndEvictUnpinnedPagesSwaFirst) {
         const size_t got = cache.evict_unpinned_pages(3U);
         EXPECT_EQ(got, 3U); // 1 remaining unpinned SWA page + 2 unpinned Global pages
         EXPECT_GT(cache.stats().swa_evictions, swa_ev_before);
-        EXPECT_EQ(cache.pinned_blocks(), pinned_before);
+        EXPECT_EQ(cache.stats().pinned_blocks, pinned_before);
         EXPECT_EQ(swa_arena.mapped_pages(), 1U);
         EXPECT_EQ(global_arena.mapped_pages(), 1U);
 
@@ -864,7 +864,7 @@ TEST(PrefixCacheTest, ReclaimableUnpinnedBlocksExcludeRefCountGt1AfterWrapAndPar
 
             PrefixCache cache(cfg, swa_arena, global_arena);
             ASSERT_EQ(cache.align_tokens(), 48);
-            ASSERT_EQ(cache.global_blocks_per_super(), 3);
+            ASSERT_EQ(cache.geometry().global_blocks_per_super, 3);
 
             const std::vector<int32_t> prompt = make_token_seq(96, 9000);
             SequenceKvState seq_a{};

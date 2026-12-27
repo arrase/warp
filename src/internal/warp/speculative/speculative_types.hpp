@@ -52,7 +52,9 @@ class SpeculativeDrafter {
     [[nodiscard]] virtual bool provides_draft_distributions() const noexcept { return false; }
     [[nodiscard]] virtual uint64_t vram_bytes() const noexcept = 0;
     [[nodiscard]] virtual warp_status_t set_enabled(bool enabled) noexcept = 0;
-    virtual void invalidate_graphs() noexcept {}
+    virtual void invalidate_graphs() noexcept {
+        // Default no-op for drafters that do not capture CUDA graphs.
+    }
 
   protected:
     SpeculativeDrafter() = default;

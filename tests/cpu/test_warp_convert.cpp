@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <iostream>
 #include <limits>
@@ -2469,6 +2470,460 @@ TEST(WarpConvertDrafterMtpTest, NegativeControlsRejectMismatchedOrInvalidDrafter
         EXPECT_FALSE(res.ok());
         EXPECT_NE(res.error.find("drafter/mtp"), std::string::npos) << res.error;
     }
+}
+
+std::vector<SyntheticTensor> drop_synthetic_tensor(std::span<const SyntheticTensor> tensors,
+                                                   std::string_view drop_name) {
+    std::vector<SyntheticTensor> out;
+    out.reserve(tensors.size());
+    for (const SyntheticTensor& t : tensors) {
+        if (t.name != drop_name) {
+            out.push_back(t);
+        }
+    }
+    return out;
+}
+
+nlohmann::json load_json_file(const std::filesystem::path& path) {
+    std::ifstream in(path);
+    return nlohmann::json::parse(in);
+}
+
+std::vector<SyntheticTensor> replace_synthetic_tensor(std::span<const SyntheticTensor> tensors,
+                                                      SyntheticTensor replacement) {
+    std::vector<SyntheticTensor> out(tensors.begin(), tensors.end());
+    for (SyntheticTensor& t : out) {
+        if (t.name == replacement.name) {
+            t = std::move(replacement);
+            break;
+        }
+    }
+    return out;
+}
+
+std::vector<SyntheticTensor> set_synthetic_tensor_dtype(std::span<const SyntheticTensor> tensors,
+                                                        std::string_view name, DType dtype) {
+    std::vector<SyntheticTensor> out(tensors.begin(), tensors.end());
+    for (SyntheticTensor& t : out) {
+        if (t.name == name) {
+            t.dtype = dtype;
+            break;
+        }
+    }
+    return out;
+}
+
+TEST(WarpConvertNegativeTest, Gemma4DenseConfigAndMissingTensorErrors) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
+
+    const auto cfg_dir = tmp.path / "gemma4_cfg_err";
+    write_synthetic_gemma4_checkpoint(cfg_dir, tensors, false);
+    const nlohmann::json base_cfg = load_json_file(cfg_dir / "config.json");
+
+    auto run_bad_cfg = [&](std::string_view tag, const std::function<void(nlohmann::json&)>& mut) {
+        nlohmann::json cfg = base_cfg;
+        mut(cfg);
+        write_text_file(cfg_dir / "config.json", cfg.dump(2));
+        ConvertOptions opts;
+        opts.input_dir = cfg_dir;
+        opts.output_path = tmp.path / ("gemma4_cfg_" + std::string(tag) + ".warp");
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok()) << tag;
+    };
+
+    run_bad_cfg("bad_text_cfg", [](nlohmann::json& c) { c["text_config"] = 42; });
+    run_bad_cfg("zero_layers",
+                [](nlohmann::json& c) { c["text_config"]["num_hidden_layers"] = 0; });
+    run_bad_cfg("bad_keqv", [](nlohmann::json& c) { c["text_config"]["attention_k_eq_v"] = "no"; });
+    run_bad_cfg("bad_layer_types", [](nlohmann::json& c) {
+        c["text_config"]["layer_types"] = nlohmann::json::array({"sliding_attention"});
+    });
+    run_bad_cfg("bad_text_tie",
+                [](nlohmann::json& c) { c["text_config"]["tie_word_embeddings"] = "yes"; });
+    run_bad_cfg("bad_root_tie", [](nlohmann::json& c) {
+        c["text_config"].erase("tie_word_embeddings");
+        c["tie_word_embeddings"] = "yes";
+    });
+
+    constexpr std::array<std::string_view, 8> kDropNames = {
+        "model.language_model.embed_tokens.weight",
+        "model.language_model.layers.0.input_layernorm.weight",
+        "model.language_model.layers.0.self_attn.v_proj.weight",
+        "model.language_model.layers.0.self_attn.q_norm.weight",
+        "model.language_model.layers.0.self_attn.o_proj.weight",
+        "model.language_model.layers.0.mlp.gate_proj.weight",
+        "model.language_model.layers.0.mlp.down_proj.weight",
+        "model.language_model.norm.weight",
+    };
+    for (size_t i = 0U; i < kDropNames.size(); ++i) {
+        const auto dir = tmp.path / std::format("gemma4_drop_{}", i);
+        write_synthetic_gemma4_checkpoint(dir, drop_synthetic_tensor(tensors, kDropNames[i]),
+                                          false);
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / std::format("gemma4_drop_{}.warp", i);
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok()) << kDropNames[i];
+    }
+
+    // MXFP8 lm_head fails cleanly when embed_tokens K is not divisible by 32.
+    const std::vector<SyntheticTensor> bad_lm_tensors = replace_synthetic_tensor(
+        tensors, make_bf16_tensor("model.language_model.embed_tokens.weight", {64U, 16U}, 9U));
+    const auto bad_lm_dir = tmp.path / "gemma4_bad_mxfp8_lm";
+    write_synthetic_gemma4_checkpoint(bad_lm_dir, bad_lm_tensors, false);
+    ConvertOptions lm_opts;
+    lm_opts.input_dir = bad_lm_dir;
+    lm_opts.output_path = tmp.path / "gemma4_bad_mxfp8_lm.warp";
+    lm_opts.mxfp8_lm_head = true;
+    EXPECT_FALSE(convert_hf_to_warp(lm_opts).ok());
+}
+
+TEST(WarpConvertGemma4MoeTest, RejectsInvalidMoeConfigsRoutersAndExperts) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_moe_tensors();
+
+    const auto cfg_dir = tmp.path / "moe_cfg_err";
+    write_synthetic_gemma4_moe_checkpoint(cfg_dir, tensors, false);
+    const nlohmann::json base_cfg = load_json_file(cfg_dir / "config.json");
+
+    auto run_bad_cfg = [&](std::string_view tag, const std::function<void(nlohmann::json&)>& mut) {
+        nlohmann::json cfg = base_cfg;
+        mut(cfg);
+        write_text_file(cfg_dir / "config.json", cfg.dump(2));
+        ConvertOptions opts;
+        opts.input_dir = cfg_dir;
+        opts.output_path = tmp.path / ("moe_cfg_" + std::string(tag) + ".warp");
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok()) << tag;
+    };
+
+    run_bad_cfg("bad_text_cfg", [](nlohmann::json& c) { c["text_config"] = 42; });
+    run_bad_cfg("bad_text_moe_flag",
+                [](nlohmann::json& c) { c["text_config"]["enable_moe_block"] = "yes"; });
+    run_bad_cfg("bad_root_moe_flag", [](nlohmann::json& c) {
+        c["text_config"].erase("enable_moe_block");
+        c["enable_moe_block"] = "yes";
+    });
+    run_bad_cfg("zero_layers",
+                [](nlohmann::json& c) { c["text_config"]["num_hidden_layers"] = 0; });
+    run_bad_cfg("zero_hidden", [](nlohmann::json& c) { c["text_config"]["hidden_size"] = 0; });
+    run_bad_cfg("zero_experts", [](nlohmann::json& c) { c["text_config"]["num_experts"] = 0; });
+    run_bad_cfg("bad_topk", [](nlohmann::json& c) { c["text_config"]["top_k_experts"] = 99; });
+    run_bad_cfg("zero_moe_inter",
+                [](nlohmann::json& c) { c["text_config"]["moe_intermediate_size"] = 0; });
+    run_bad_cfg("unaligned_moe_inter",
+                [](nlohmann::json& c) { c["text_config"]["moe_intermediate_size"] = 33; });
+    run_bad_cfg("bad_keqv", [](nlohmann::json& c) { c["text_config"]["attention_k_eq_v"] = "no"; });
+    run_bad_cfg("bad_layer_types", [](nlohmann::json& c) {
+        c["text_config"]["layer_types"] = nlohmann::json::array({"sliding_attention"});
+    });
+    run_bad_cfg("bad_text_tie",
+                [](nlohmann::json& c) { c["text_config"]["tie_word_embeddings"] = "yes"; });
+    run_bad_cfg("bad_root_tie", [](nlohmann::json& c) {
+        c["text_config"].erase("tie_word_embeddings");
+        c["tie_word_embeddings"] = "yes";
+    });
+    run_bad_cfg("untied_lm",
+                [](nlohmann::json& c) { c["text_config"]["tie_word_embeddings"] = false; });
+
+    constexpr std::array<std::pair<std::string_view, bool>, 13> kDropCases{{
+        {"model.language_model.embed_tokens.weight", true},
+        {"model.language_model.layers.0.input_layernorm.weight", true},
+        {"model.language_model.layers.0.mlp.gate_proj.weight", true},
+        {"model.language_model.layers.0.mlp.gate_proj.weight", false},
+        {"model.language_model.layers.0.mlp.up_proj.weight", false},
+        {"model.language_model.layers.0.mlp.down_proj.weight", true},
+        {"model.language_model.layers.0.post_feedforward_layernorm_1.weight", true},
+        {"model.language_model.layers.0.router.proj.weight", true},
+        {"model.language_model.layers.0.router.scale", true},
+        {"model.language_model.layers.0.router.per_expert_scale", true},
+        {"model.language_model.layers.0.post_feedforward_layernorm.weight", true},
+        {"model.language_model.layers.0.experts.gate_up_proj", true},
+        {"model.language_model.layers.0.experts.down_proj", true},
+    }};
+    for (size_t i = 0U; i < kDropCases.size(); ++i) {
+        const auto& [name, fuse] = kDropCases[i];
+        const auto dir = tmp.path / std::format("moe_drop_{}", i);
+        write_synthetic_gemma4_moe_checkpoint(dir, drop_synthetic_tensor(tensors, name), false);
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / std::format("moe_drop_{}.warp", i);
+        opts.fuse_gate_up = fuse;
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok()) << name;
+    }
+
+    // Missing final norm.
+    {
+        const auto dir = tmp.path / "moe_drop_norm";
+        write_synthetic_gemma4_moe_checkpoint(
+            dir, drop_synthetic_tensor(tensors, "model.language_model.norm.weight"), false);
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "moe_drop_norm.warp";
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+
+    // Bad shapes & non-float dtypes for embed, router, and 3D expert tensors.
+    auto run_mutated_tensors = [&](std::string_view tag, std::span<const SyntheticTensor> mutated) {
+        const auto dir = tmp.path / ("moe_mut_" + std::string(tag));
+        write_synthetic_gemma4_moe_checkpoint(dir, mutated, false);
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / ("moe_mut_" + std::string(tag) + ".warp");
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok()) << tag;
+    };
+
+    run_mutated_tensors(
+        "bad_embed_shape",
+        replace_synthetic_tensor(
+            tensors, make_bf16_tensor("model.language_model.embed_tokens.weight", {64U, 64U}, 1U)));
+    run_mutated_tensors(
+        "bad_router_shape",
+        replace_synthetic_tensor(
+            tensors,
+            make_bf16_tensor("model.language_model.layers.0.router.proj.weight", {2U, 128U}, 13U)));
+    run_mutated_tensors(
+        "bad_gu_dtype",
+        set_synthetic_tensor_dtype(tensors, "model.language_model.layers.0.experts.gate_up_proj",
+                                   DType::I16));
+    run_mutated_tensors(
+        "bad_gu_shape",
+        replace_synthetic_tensor(tensors, make_stacked_qat_3d_bf16_tensor(
+                                              "model.language_model.layers.0.experts.gate_up_proj",
+                                              4U, 64U, 128U, 20U)));
+    run_mutated_tensors(
+        "bad_dn_dtype",
+        set_synthetic_tensor_dtype(tensors, "model.language_model.layers.0.experts.down_proj",
+                                   DType::I16));
+    run_mutated_tensors(
+        "bad_dn_shape",
+        replace_synthetic_tensor(
+            tensors, make_stacked_qat_3d_bf16_tensor(
+                         "model.language_model.layers.0.experts.down_proj", 4U, 128U, 32U, 30U)));
+}
+
+TEST(WarpConvertDrafterMtpTest, CoversDrafterConfigCompatAndLayerTypeErrors) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> base_tensors = build_synthetic_gemma4_tensors();
+    const std::vector<SyntheticTensor> dr_tensors = build_synthetic_drafter_mtp_tensors();
+
+    const auto base_dir = tmp.path / "base_cfg_test";
+    write_synthetic_gemma4_checkpoint(base_dir, base_tensors, false);
+    const nlohmann::json orig_base_cfg = load_json_file(base_dir / "config.json");
+
+    const auto dr_dir = tmp.path / "drafter_cfg_test";
+    write_synthetic_drafter_mtp_checkpoint(dr_dir, dr_tensors);
+    const nlohmann::json orig_dr_cfg = load_json_file(dr_dir / "config.json");
+
+    // 1. Positive control: target sliding_window inheritance, default rms_norm_eps, positive
+    //    final_logit_softcapping, and default drafter repo/revision fallback.
+    {
+        nlohmann::json base_sw = orig_base_cfg;
+        base_sw["text_config"]["sliding_window"] = 1024;
+        write_text_file(base_dir / "config.json", base_sw.dump(2));
+
+        nlohmann::json dr_inherit = orig_dr_cfg;
+        dr_inherit["text_config"].erase("sliding_window");
+        dr_inherit["text_config"].erase("rms_norm_eps");
+        dr_inherit["text_config"]["final_logit_softcapping"] = 30.0;
+        write_text_file(dr_dir / "config.json", dr_inherit.dump(2));
+
+        const auto out_warp = tmp.path / "drafter_inherit_ok.warp";
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = out_warp;
+        opts.drafter_dir = dr_dir;
+        const auto res = convert_hf_to_warp(opts);
+        ASSERT_TRUE(res.ok()) << res.error;
+        ASSERT_TRUE(verify_warp_file(out_warp, VerifyOptions{.quick = false}).valid);
+
+        auto wf = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf.ok()) << wf.error;
+        auto meta_text = wf.value->read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_EQ(meta.at("drafter").at("sliding_window").get<uint64_t>(), 1024ULL);
+        EXPECT_DOUBLE_EQ(meta.at("drafter").at("rms_norm_eps").get<double>(), 1.0e-6);
+        EXPECT_DOUBLE_EQ(meta.at("drafter").at("final_logit_softcapping").get<double>(), 30.0);
+        EXPECT_EQ(meta.at("drafter").at("revision").get<std::string>(), "local");
+    }
+
+    // 2. Target config geometry errors and target/drafter sliding_window mismatch.
+    write_text_file(dr_dir / "config.json", orig_dr_cfg.dump(2));
+    auto run_bad_target = [&](std::string_view tag,
+                              const std::function<void(nlohmann::json&)>& mut) {
+        nlohmann::json cfg = orig_base_cfg;
+        mut(cfg);
+        write_text_file(base_dir / "config.json", cfg.dump(2));
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / ("dr_target_" + std::string(tag) + ".warp");
+        opts.drafter_dir = dr_dir;
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok()) << tag;
+    };
+
+    run_bad_target("missing_head_dim",
+                   [](nlohmann::json& c) { c["text_config"].erase("head_dim"); });
+    run_bad_target("bad_gkv_heads",
+                   [](nlohmann::json& c) { c["text_config"]["num_global_key_value_heads"] = 0; });
+    run_bad_target("bad_sw", [](nlohmann::json& c) { c["text_config"]["sliding_window"] = 0; });
+    run_bad_target("sw_mismatch",
+                   [](nlohmann::json& c) { c["text_config"]["sliding_window"] = 512; });
+    run_bad_target("no_swa_layers", [](nlohmann::json& c) {
+        c["text_config"]["layer_types"] =
+            nlohmann::json::array({"full_attention", "full_attention"});
+    });
+
+    // Target with no full_attention layers rejects a drafter that uses full_attention.
+    {
+        std::vector<SyntheticTensor> all_swa_tensors = base_tensors;
+        all_swa_tensors.push_back(make_qat_bf16_tensor(
+            "model.language_model.layers.1.self_attn.v_proj.weight", 64U, 128U, 33U));
+        const auto swa_dir = tmp.path / "base_all_swa";
+        write_synthetic_gemma4_checkpoint(swa_dir, all_swa_tensors, false);
+        nlohmann::json swa_cfg = orig_base_cfg;
+        swa_cfg["text_config"]["layer_types"] =
+            nlohmann::json::array({"sliding_attention", "sliding_attention"});
+        write_text_file(swa_dir / "config.json", swa_cfg.dump(2));
+
+        ConvertOptions opts;
+        opts.input_dir = swa_dir;
+        opts.output_path = tmp.path / "dr_no_global.warp";
+        opts.drafter_dir = dr_dir;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("no full_attention"), std::string::npos) << res.error;
+    }
+
+    // Pre-projection dimension overflow (backbone_hidden_size * 2 overflows uint64_t).
+    {
+        constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+        nlohmann::json ovf_base = orig_base_cfg;
+        ovf_base["text_config"]["hidden_size"] = kMaxU64;
+        write_text_file(base_dir / "config.json", ovf_base.dump(2));
+
+        nlohmann::json ovf_dr = orig_dr_cfg;
+        ovf_dr["backbone_hidden_size"] = kMaxU64;
+        write_text_file(dr_dir / "config.json", ovf_dr.dump(2));
+
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / "dr_pre_ovf.warp";
+        opts.drafter_dir = dr_dir;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("overflow"), std::string::npos) << res.error;
+    }
+
+    // 3. Drafter config validation errors against valid base target.
+    write_text_file(base_dir / "config.json", orig_base_cfg.dump(2));
+    auto run_bad_dr = [&](std::string_view tag, const std::function<void(nlohmann::json&)>& mut) {
+        nlohmann::json cfg = orig_dr_cfg;
+        mut(cfg);
+        write_text_file(dr_dir / "config.json", cfg.dump(2));
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / ("dr_cfg_" + std::string(tag) + ".warp");
+        opts.drafter_dir = dr_dir;
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok()) << tag;
+    };
+
+    run_bad_dr("bad_text_cfg", [](nlohmann::json& c) { c["text_config"] = 42; });
+    run_bad_dr("bad_model_type", [](nlohmann::json& c) { c["model_type"] = "llama_assistant"; });
+    run_bad_dr("bad_root_ordered", [](nlohmann::json& c) { c["use_ordered_embeddings"] = "no"; });
+    run_bad_dr("bad_text_ordered", [](nlohmann::json& c) {
+        c.erase("use_ordered_embeddings");
+        c["text_config"]["use_ordered_embeddings"] = "no";
+    });
+    run_bad_dr("missing_backbone", [](nlohmann::json& c) { c.erase("backbone_hidden_size"); });
+    run_bad_dr("missing_inter",
+               [](nlohmann::json& c) { c["text_config"].erase("intermediate_size"); });
+    run_bad_dr("bad_ghd", [](nlohmann::json& c) { c["text_config"]["global_head_dim"] = 0; });
+    run_bad_dr("missing_sw", [](nlohmann::json& c) { c["text_config"].erase("sliding_window"); });
+    run_bad_dr("bad_eps_type", [](nlohmann::json& c) { c["text_config"]["rms_norm_eps"] = "bad"; });
+    run_bad_dr("zero_eps", [](nlohmann::json& c) { c["text_config"]["rms_norm_eps"] = 0.0; });
+    run_bad_dr("bad_softcap_type",
+               [](nlohmann::json& c) { c["text_config"]["final_logit_softcapping"] = "bad"; });
+    run_bad_dr("neg_softcap",
+               [](nlohmann::json& c) { c["text_config"]["final_logit_softcapping"] = -1.0; });
+    run_bad_dr("kv_heads_mismatch",
+               [](nlohmann::json& c) { c["text_config"]["num_key_value_heads"] = 2; });
+    run_bad_dr("head_dim_mismatch", [](nlohmann::json& c) { c["text_config"]["head_dim"] = 32; });
+    run_bad_dr("bad_lt_len", [](nlohmann::json& c) {
+        c["text_config"]["layer_types"] = nlohmann::json::array({"sliding_attention"});
+    });
+    run_bad_dr("missing_lt", [](nlohmann::json& c) { c["text_config"].erase("layer_types"); });
+    run_bad_dr("bad_lt_name", [](nlohmann::json& c) {
+        c["text_config"]["layer_types"] =
+            nlohmann::json::array({"sliding_attention", "linear_attention"});
+    });
+    run_bad_dr("layer_dim_ovf", [](nlohmann::json& c) {
+        c["text_config"]["num_attention_heads"] = std::numeric_limits<uint64_t>::max();
+    });
+
+    // Missing drafter config.json and non-existent drafter_dir.
+    {
+        std::filesystem::remove(dr_dir / "config.json");
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / "dr_no_cfg.warp";
+        opts.drafter_dir = dr_dir;
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+
+        opts.drafter_dir = tmp.path / "nonexistent_drafter_dir";
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+}
+
+TEST(WarpConvertDrafterMtpTest, CoversDrafterMissingAndMalformedTensorErrors) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto base_dir = tmp.path / "base_tensor_err";
+    write_synthetic_gemma4_checkpoint(base_dir, build_synthetic_gemma4_tensors(), false);
+    const std::vector<SyntheticTensor> dr_tensors = build_synthetic_drafter_mtp_tensors();
+
+    constexpr std::array<std::string_view, 14> kDropNames = {
+        "pre_projection.weight",
+        "model.layers.0.input_layernorm.weight",
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.0.self_attn.q_norm.weight",
+        "model.layers.0.self_attn.o_proj.weight",
+        "model.layers.0.post_attention_layernorm.weight",
+        "model.layers.0.pre_feedforward_layernorm.weight",
+        "model.layers.0.mlp.gate_proj.weight",
+        "model.layers.0.mlp.down_proj.weight",
+        "model.layers.0.post_feedforward_layernorm.weight",
+        "model.layers.0.layer_scalar",
+        "model.norm.weight",
+        "post_projection.weight",
+        "model.embed_tokens.weight",
+    };
+    for (size_t i = 0U; i < kDropNames.size(); ++i) {
+        const auto dr_dir = tmp.path / std::format("dr_drop_{}", i);
+        write_synthetic_drafter_mtp_checkpoint(dr_dir,
+                                               drop_synthetic_tensor(dr_tensors, kDropNames[i]));
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / std::format("dr_drop_{}.warp", i);
+        opts.drafter_dir = dr_dir;
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok()) << kDropNames[i];
+    }
+
+    auto run_bad_shape = [&](std::string_view tag, std::span<const SyntheticTensor> mutated) {
+        const auto dr_dir = tmp.path / ("dr_shape_" + std::string(tag));
+        write_synthetic_drafter_mtp_checkpoint(dr_dir, mutated);
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / ("dr_shape_" + std::string(tag) + ".warp");
+        opts.drafter_dir = dr_dir;
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok()) << tag;
+    };
+
+    run_bad_shape("norm_1d", replace_synthetic_tensor(
+                                 dr_tensors, make_bf16_tensor("model.norm.weight", {32U}, 403U)));
+    run_bad_shape("pre_proj_2d",
+                  replace_synthetic_tensor(
+                      dr_tensors, make_qat_bf16_tensor("pre_projection.weight", 64U, 128U, 400U)));
+    run_bad_shape("embed_lm_head",
+                  replace_synthetic_tensor(
+                      dr_tensors, make_bf16_tensor("model.embed_tokens.weight", {32U, 64U}, 402U)));
 }
 
 } // namespace

@@ -560,45 +560,14 @@ class DrafterOverlayBackend final : public PipeAModelBackend {
     [[nodiscard]] const WarpVocabTable& vocab_table() const noexcept override {
         return inner_->vocab_table();
     }
-    [[nodiscard]] int num_swa_layers() const noexcept override { return inner_->num_swa_layers(); }
-    [[nodiscard]] int num_global_layers() const noexcept override {
-        return inner_->num_global_layers();
+    [[nodiscard]] BackendAttnGeometry attn_geometry() const noexcept override {
+        return inner_->attn_geometry();
     }
-    [[nodiscard]] const attn::AttnLayerConfig& swa_attn_config() const noexcept override {
-        return inner_->swa_attn_config();
+    [[nodiscard]] BackendRuntimeRefs runtime_refs() noexcept override {
+        return inner_->runtime_refs();
     }
-    [[nodiscard]] const attn::AttnLayerConfig& global_attn_config() const noexcept override {
-        return inner_->global_attn_config();
-    }
-    [[nodiscard]] KvArena& swa_kv_arena() noexcept override { return inner_->swa_kv_arena(); }
-    [[nodiscard]] KvArena& global_kv_arena() noexcept override { return inner_->global_kv_arena(); }
-    [[nodiscard]] ScratchArena& scratch_arena() noexcept override {
-        return inner_->scratch_arena();
-    }
-    [[nodiscard]] PhysicalPageReservoir& reservoir() noexcept override {
-        return inner_->reservoir();
-    }
-    [[nodiscard]] StreamQuiescer& quiescer() noexcept override { return inner_->quiescer(); }
-    [[nodiscard]] CudaGraphsPoolBudget& graphs_budget() noexcept override {
-        return inner_->graphs_budget();
-    }
-    [[nodiscard]] const warp_prober_result_t& prober_result() const noexcept override {
-        return inner_->prober_result();
-    }
-    [[nodiscard]] float final_logit_softcap() const noexcept override {
-        return inner_->final_logit_softcap();
-    }
-    [[nodiscard]] bool supports_full_resident_graphs() const noexcept override {
-        return inner_->supports_full_resident_graphs();
-    }
-    [[nodiscard]] float* d_decode_logits_buffer() noexcept override {
-        return inner_->d_decode_logits_buffer();
-    }
-    [[nodiscard]] int max_logits_rows() const noexcept override {
-        return inner_->max_logits_rows();
-    }
-    [[nodiscard]] uint16_t* d_prefill_norm_buffer() noexcept override {
-        return inner_->d_prefill_norm_buffer();
+    [[nodiscard]] BackendOutputBuffers output_buffers() noexcept override {
+        return inner_->output_buffers();
     }
     [[nodiscard]] warp_status_t prepare_for_capture(int max_decode_rows, int max_kv_len,
                                                     cudaStream_t stream) override {
@@ -640,8 +609,12 @@ class DrafterOverlayBackend final : public PipeAModelBackend {
     [[nodiscard]] std::vector<VirtualArena*> weight_arenas() override {
         return inner_->weight_arenas();
     }
-    [[nodiscard]] uint64_t persistent_scratch_bytes() const noexcept override {
-        return inner_->persistent_scratch_bytes();
+    [[nodiscard]] BackendMemoryStats memory_stats() const noexcept override {
+        BackendMemoryStats st = inner_->memory_stats();
+        if (inner_->neural_drafter() == nullptr) {
+            st.vram_drafter_bytes = (overlay_ != nullptr) ? overlay_->vram_bytes() : 0ULL;
+        }
+        return st;
     }
     void invalidate_graphs() noexcept override { inner_->invalidate_graphs(); }
     void on_weights_parked() noexcept override { inner_->on_weights_parked(); }
@@ -662,21 +635,6 @@ class DrafterOverlayBackend final : public PipeAModelBackend {
         return inner_->on_slots_committed(committed_tokens_total, stream);
     }
     [[nodiscard]] warp::MoeArena* moe_arena() noexcept override { return inner_->moe_arena(); }
-    [[nodiscard]] uint64_t vram_moe_bytes() const noexcept override {
-        return inner_->vram_moe_bytes();
-    }
-    [[nodiscard]] uint32_t moe_hot_experts() const noexcept override {
-        return inner_->moe_hot_experts();
-    }
-    [[nodiscard]] uint32_t moe_total_experts() const noexcept override {
-        return inner_->moe_total_experts();
-    }
-    [[nodiscard]] uint64_t vram_drafter_bytes() const noexcept override {
-        if (inner_->neural_drafter() != nullptr) {
-            return inner_->vram_drafter_bytes();
-        }
-        return (overlay_ != nullptr) ? overlay_->vram_bytes() : 0ULL;
-    }
     void fill_moe_metrics(EngineMetrics& out) const noexcept override {
         inner_->fill_moe_metrics(out);
     }
@@ -807,9 +765,9 @@ struct TestEngineBundle {
 
 void assert_zero_kv_leaks(PipeAModelBackend& backend, size_t base_swa, size_t base_global,
                           const char* label) {
-    EXPECT_EQ(backend.swa_kv_arena().live_blocks(), base_swa) << label << " SWA KV block leak";
-    EXPECT_EQ(backend.global_kv_arena().live_blocks(), base_global)
-        << label << " Global KV block leak";
+    const BackendRuntimeRefs rt = backend.runtime_refs();
+    EXPECT_EQ(rt.swa_kv_arena->live_blocks(), base_swa) << label << " SWA KV block leak";
+    EXPECT_EQ(rt.global_kv_arena->live_blocks(), base_global) << label << " Global KV block leak";
 }
 
 // ============================================================================
@@ -1297,8 +1255,8 @@ TEST(SpeculativeE2eGpu, Gemma4_12bGreedyParityForcedStreaksAndReconfigure) {
     ASSERT_NE(bundle.scheduler, nullptr);
     EXPECT_EQ(bundle.scheduler->active_speculative_mode(), WARP_SPECULATIVE_DISABLED);
 
-    const size_t base_swa = bundle.raw_backend->swa_kv_arena().live_blocks();
-    const size_t base_glob = bundle.raw_backend->global_kv_arena().live_blocks();
+    const size_t base_swa = bundle.raw_backend->runtime_refs().swa_kv_arena->live_blocks();
+    const size_t base_glob = bundle.raw_backend->runtime_refs().global_kv_arena->live_blocks();
 
     // 3a. Non-speculative greedy T = 0 baselines.
     auto make_greedy_req = [](uint64_t id, const std::vector<int32_t>& prompt, int max_new) {
@@ -1326,8 +1284,9 @@ TEST(SpeculativeE2eGpu, Gemma4_12bGreedyParityForcedStreaksAndReconfigure) {
     // 3b. Hot-reconfigure to Speculative ON (MTP/Neural + FlatSuffixTree, Compact6 buckets).
     SchedulerConfig on_cfg = cfg;
     on_cfg.speculative = WARP_SPECULATIVE_ENABLED;
-    ASSERT_EQ(bundle.facade->reconfigure(on_cfg, bundle.raw_backend->swa_kv_arena().max_pages(),
-                                         bundle.raw_backend->global_kv_arena().max_pages()),
+    ASSERT_EQ(bundle.facade->reconfigure(
+                  on_cfg, bundle.raw_backend->runtime_refs().swa_kv_arena->max_pages(),
+                  bundle.raw_backend->runtime_refs().global_kv_arena->max_pages()),
               WARP_OK);
     EXPECT_EQ(bundle.scheduler->active_speculative_mode(), WARP_SPECULATIVE_ENABLED);
 
@@ -1344,8 +1303,8 @@ TEST(SpeculativeE2eGpu, Gemma4_12bGreedyParityForcedStreaksAndReconfigure) {
     assert_zero_kv_leaks(*bundle.raw_backend, base_swa, base_glob, "12b-on-prose");
 
     const EngineMetrics m_prose = bundle.facade->metrics();
-    EXPECT_GT(m_prose.spec_verify_steps_total, 0ULL);
-    EXPECT_GT(m_prose.spec_draft_tokens_total, 0ULL);
+    EXPECT_GT(m_prose.spec.verify_steps_total, 0ULL);
+    EXPECT_GT(m_prose.spec.draft_tokens_total, 0ULL);
 
     // Code greedy parity (FlatSuffixTree + Neural).
     if (bundle.synth_drafter != nullptr) {
@@ -1365,8 +1324,8 @@ TEST(SpeculativeE2eGpu, Gemma4_12bGreedyParityForcedStreaksAndReconfigure) {
     const auto zero_toks = extract_tokens(zero_ev);
     const EngineMetrics after_zero = bundle.facade->metrics();
 
-    EXPECT_GT(after_zero.spec_draft_tokens_total, before_zero.spec_draft_tokens_total);
-    EXPECT_EQ(after_zero.spec_accepted_tokens_total, before_zero.spec_accepted_tokens_total)
+    EXPECT_GT(after_zero.spec.draft_tokens_total, before_zero.spec.draft_tokens_total);
+    EXPECT_EQ(after_zero.spec.accepted_tokens_total, before_zero.spec.accepted_tokens_total)
         << "ForceZeroAccept must accept 0 draft tokens";
     ASSERT_LE(zero_toks.size(), off_prose_toks.size());
     EXPECT_EQ(zero_toks, std::vector<int32_t>(off_prose_toks.begin(),
@@ -1381,9 +1340,9 @@ TEST(SpeculativeE2eGpu, Gemma4_12bGreedyParityForcedStreaksAndReconfigure) {
     const EngineMetrics after_full = bundle.facade->metrics();
 
     const uint64_t full_drafted =
-        after_full.spec_draft_tokens_total - before_full.spec_draft_tokens_total;
+        after_full.spec.draft_tokens_total - before_full.spec.draft_tokens_total;
     const uint64_t full_accepted =
-        after_full.spec_accepted_tokens_total - before_full.spec_accepted_tokens_total;
+        after_full.spec.accepted_tokens_total - before_full.spec.accepted_tokens_total;
     EXPECT_GT(full_drafted, 0ULL);
     EXPECT_EQ(full_accepted, full_drafted) << "ForceFullAccept must accept 100% of draft tokens";
     EXPECT_FALSE(full_ev.empty());
@@ -1392,11 +1351,12 @@ TEST(SpeculativeE2eGpu, Gemma4_12bGreedyParityForcedStreaksAndReconfigure) {
     bundle.scheduler->set_forced_verify_mode(speculative::ForcedVerifyMode::Normal);
 
     // 3e. Hot-reconfigure back to DISABLED releases drafter VRAM cleanly.
-    ASSERT_EQ(bundle.facade->reconfigure(cfg, bundle.raw_backend->swa_kv_arena().max_pages(),
-                                         bundle.raw_backend->global_kv_arena().max_pages()),
+    ASSERT_EQ(bundle.facade->reconfigure(
+                  cfg, bundle.raw_backend->runtime_refs().swa_kv_arena->max_pages(),
+                  bundle.raw_backend->runtime_refs().global_kv_arena->max_pages()),
               WARP_OK);
     EXPECT_EQ(bundle.scheduler->active_speculative_mode(), WARP_SPECULATIVE_DISABLED);
-    EXPECT_EQ(bundle.facade->vram_drafter_bytes(), 0ULL);
+    EXPECT_EQ(bundle.facade->memory_snapshot().vram_drafter_bytes, 0ULL);
     assert_zero_kv_leaks(*bundle.raw_backend, base_swa, base_glob, "12b-reconfig-off");
 }
 
@@ -1430,8 +1390,8 @@ TEST(SpeculativeE2eGpu, Gemma4_12bStochasticPointMassAndFullDistribution) {
 
     TestEngineBundle bundle = create_12b_spec_engine(*runtime, cfg);
     ASSERT_NE(bundle.scheduler, nullptr);
-    const size_t base_swa = bundle.raw_backend->swa_kv_arena().live_blocks();
-    const size_t base_glob = bundle.raw_backend->global_kv_arena().live_blocks();
+    const size_t base_swa = bundle.raw_backend->runtime_refs().swa_kv_arena->live_blocks();
+    const size_t base_glob = bundle.raw_backend->runtime_refs().global_kv_arena->live_blocks();
 
     const std::vector<int32_t> repeat_prompt = llg.encode(
         "\xFF<bos>\xFF<|turn>user\n"
@@ -1447,9 +1407,9 @@ TEST(SpeculativeE2eGpu, Gemma4_12bStochasticPointMassAndFullDistribution) {
          {WARP_SPECULATIVE_ENABLED, WARP_SPECULATIVE_SUFFIX_ONLY}) {
         SchedulerConfig run_cfg = cfg;
         run_cfg.speculative = spec_mode;
-        ASSERT_EQ(bundle.facade->reconfigure(run_cfg,
-                                             bundle.raw_backend->swa_kv_arena().max_pages(),
-                                             bundle.raw_backend->global_kv_arena().max_pages()),
+        ASSERT_EQ(bundle.facade->reconfigure(
+                      run_cfg, bundle.raw_backend->runtime_refs().swa_kv_arena->max_pages(),
+                      bundle.raw_backend->runtime_refs().global_kv_arena->max_pages()),
                   WARP_OK);
         EXPECT_EQ(bundle.scheduler->active_speculative_mode(), spec_mode);
 
@@ -1497,8 +1457,9 @@ TEST(SpeculativeE2eGpu, Gemma4_12bStochasticPointMassAndFullDistribution) {
     }
 
     // Multi-slot B = 2 stochastic FullDistribution (auto-selected for Neural MTP).
-    ASSERT_EQ(bundle.facade->reconfigure(cfg, bundle.raw_backend->swa_kv_arena().max_pages(),
-                                         bundle.raw_backend->global_kv_arena().max_pages()),
+    ASSERT_EQ(bundle.facade->reconfigure(
+                  cfg, bundle.raw_backend->runtime_refs().swa_kv_arena->max_pages(),
+                  bundle.raw_backend->runtime_refs().global_kv_arena->max_pages()),
               WARP_OK);
     for (uint64_t i = 0ULL; i < 2ULL; ++i) {
         GenerationRequest req{};
@@ -1554,8 +1515,8 @@ TEST(SpeculativeE2eGpu, Gemma4_12bLlguidanceJsonAndToolGrammarWithSpeculation) {
 
     TestEngineBundle bundle = create_12b_spec_engine(*runtime, cfg);
     ASSERT_NE(bundle.scheduler, nullptr);
-    const size_t base_swa = bundle.raw_backend->swa_kv_arena().live_blocks();
-    const size_t base_glob = bundle.raw_backend->global_kv_arena().live_blocks();
+    const size_t base_swa = bundle.raw_backend->runtime_refs().swa_kv_arena->live_blocks();
+    const size_t base_glob = bundle.raw_backend->runtime_refs().global_kv_arena->live_blocks();
 
     constexpr const char* kJsonSchema =
         R"({"type":"object","properties":{)"
@@ -1724,8 +1685,8 @@ TEST(SpeculativeE2eGpu, Gemma4_12bAnswerNowCancelAndMultiSlotBatchParity) {
 
     TestEngineBundle bundle = create_12b_spec_engine(*runtime, cfg);
     ASSERT_NE(bundle.scheduler, nullptr);
-    const size_t base_swa = bundle.raw_backend->swa_kv_arena().live_blocks();
-    const size_t base_glob = bundle.raw_backend->global_kv_arena().live_blocks();
+    const size_t base_swa = bundle.raw_backend->runtime_refs().swa_kv_arena->live_blocks();
+    const size_t base_glob = bundle.raw_backend->runtime_refs().global_kv_arena->live_blocks();
 
     // 6a. Mid-generation answer_now during Thought phase with speculation ON.
     {
@@ -1785,8 +1746,9 @@ TEST(SpeculativeE2eGpu, Gemma4_12bAnswerNowCancelAndMultiSlotBatchParity) {
     // 6c. Solo non-speculative greedy oracles for 4 prompts.
     SchedulerConfig off_cfg = cfg;
     off_cfg.speculative = WARP_SPECULATIVE_DISABLED;
-    ASSERT_EQ(bundle.facade->reconfigure(off_cfg, bundle.raw_backend->swa_kv_arena().max_pages(),
-                                         bundle.raw_backend->global_kv_arena().max_pages()),
+    ASSERT_EQ(bundle.facade->reconfigure(
+                  off_cfg, bundle.raw_backend->runtime_refs().swa_kv_arena->max_pages(),
+                  bundle.raw_backend->runtime_refs().global_kv_arena->max_pages()),
               WARP_OK);
 
     const std::array<std::vector<int32_t>, 4U> prompts = {p0, p1, p2, p3};
@@ -1804,8 +1766,9 @@ TEST(SpeculativeE2eGpu, Gemma4_12bAnswerNowCancelAndMultiSlotBatchParity) {
 
     // Switch back to Speculative ON and verify exact per-slot greedy parity for B = 2 and B = 4
     // (exercising sum_i NT_i <= 16 clamping across 4 concurrent speculative slots!).
-    ASSERT_EQ(bundle.facade->reconfigure(cfg, bundle.raw_backend->swa_kv_arena().max_pages(),
-                                         bundle.raw_backend->global_kv_arena().max_pages()),
+    ASSERT_EQ(bundle.facade->reconfigure(
+                  cfg, bundle.raw_backend->runtime_refs().swa_kv_arena->max_pages(),
+                  bundle.raw_backend->runtime_refs().global_kv_arena->max_pages()),
               WARP_OK);
 
     for (const size_t batch_n : {size_t{2U}, size_t{4U}}) {
@@ -1840,9 +1803,9 @@ TEST(SpeculativeE2eGpu, Gemma4_12bAnswerNowCancelAndMultiSlotBatchParity) {
         b16_cfg.max_batch = 16;
         b16_cfg.max_context_tokens = 256;
         b16_cfg.enable_cuda_graphs = false;
-        ASSERT_EQ(bundle.facade->reconfigure(b16_cfg,
-                                             bundle.raw_backend->swa_kv_arena().max_pages(),
-                                             bundle.raw_backend->global_kv_arena().max_pages()),
+        ASSERT_EQ(bundle.facade->reconfigure(
+                      b16_cfg, bundle.raw_backend->runtime_refs().swa_kv_arena->max_pages(),
+                      bundle.raw_backend->runtime_refs().global_kv_arena->max_pages()),
                   WARP_OK);
         std::unordered_map<uint64_t, size_t> b16_counts;
         for (uint64_t i = 0ULL; i < 16ULL; ++i) {
@@ -1906,13 +1869,14 @@ TEST(SpeculativeE2eGpu, Gemma4_26bHybridElastic70PctSpeculativeE2e) {
 
     TestEngineBundle bundle = create_26b_spec_engine(*runtime, cfg);
     ASSERT_NE(bundle.scheduler, nullptr);
+    const EngineMemorySnapshot mem_snap = bundle.facade->memory_snapshot();
     EXPECT_NE(bundle.facade->moe_arena(), nullptr);
-    EXPECT_GT(bundle.facade->vram_moe_bytes(), 0ULL);
-    EXPECT_GT(bundle.facade->moe_hot_experts(), 0U);
-    EXPECT_EQ(bundle.facade->moe_total_experts(), 30U * 128U);
+    EXPECT_GT(mem_snap.vram_moe_bytes, 0ULL);
+    EXPECT_GT(mem_snap.moe_hot_experts, 0U);
+    EXPECT_EQ(mem_snap.moe_total_experts, 30U * 128U);
 
-    const size_t base_swa = bundle.raw_backend->swa_kv_arena().live_blocks();
-    const size_t base_glob = bundle.raw_backend->global_kv_arena().live_blocks();
+    const size_t base_swa = bundle.raw_backend->runtime_refs().swa_kv_arena->live_blocks();
+    const size_t base_glob = bundle.raw_backend->runtime_refs().global_kv_arena->live_blocks();
 
     auto make_greedy = [](uint64_t id, const std::vector<int32_t>& prompt, int max_new) {
         GenerationRequest req{};
@@ -1937,8 +1901,9 @@ TEST(SpeculativeE2eGpu, Gemma4_26bHybridElastic70PctSpeculativeE2e) {
     // 7b. Enable Speculation on 26B HYBRID_ELASTIC.
     SchedulerConfig on_cfg = cfg;
     on_cfg.speculative = WARP_SPECULATIVE_ENABLED;
-    ASSERT_EQ(bundle.facade->reconfigure(on_cfg, bundle.raw_backend->swa_kv_arena().max_pages(),
-                                         bundle.raw_backend->global_kv_arena().max_pages()),
+    ASSERT_EQ(bundle.facade->reconfigure(
+                  on_cfg, bundle.raw_backend->runtime_refs().swa_kv_arena->max_pages(),
+                  bundle.raw_backend->runtime_refs().global_kv_arena->max_pages()),
               WARP_OK);
     EXPECT_EQ(bundle.scheduler->active_speculative_mode(), WARP_SPECULATIVE_ENABLED);
 
@@ -1952,10 +1917,10 @@ TEST(SpeculativeE2eGpu, Gemma4_26bHybridElastic70PctSpeculativeE2e) {
 
     // Verify speculative + MoE telemetry counters are populated.
     const EngineMetrics m = bundle.facade->metrics();
-    EXPECT_GT(m.spec_verify_steps_total, 0ULL);
-    EXPECT_GT(m.spec_draft_tokens_total, 0ULL);
-    EXPECT_GT(m.moe_cold_experts_total, 0ULL);
-    EXPECT_GT(m.moe_cpu_time_us, 0ULL);
+    EXPECT_GT(m.spec.verify_steps_total, 0ULL);
+    EXPECT_GT(m.spec.draft_tokens_total, 0ULL);
+    EXPECT_GT(m.moe.cold_experts_total, 0ULL);
+    EXPECT_GT(m.moe.cpu_time_us, 0ULL);
 
     // 7c. Forced 0% and 100% streaks on 26B HYBRID_ELASTIC with 0 leaked KV blocks.
     bundle.scheduler->set_forced_verify_mode(speculative::ForcedVerifyMode::ForceZeroAccept);

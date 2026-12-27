@@ -780,17 +780,17 @@ Result<Gemma4_26bConfig> parse_gemma4_26b_config(std::string_view meta_json_text
 
 Gemma4_26bWeights::~Gemma4_26bWeights() noexcept {
     // Destroy MoeArena first (cancels in-flight promotions via quiescer & transfer_ops)
-    // before unregistering/destroying copy_stream_ and releasing pinned/direct backing.
-    moe_arena_.reset();
-    if (copy_stream_ != nullptr) {
-        (void)cudaStreamSynchronize(copy_stream_);
-        if (copy_stream_registered_ && runtime_ != nullptr) {
+    // before unregistering/destroying copy_stream and releasing pinned/direct backing.
+    moe_.moe_arena.reset();
+    if (moe_.copy_stream != nullptr) {
+        (void)cudaStreamSynchronize(moe_.copy_stream);
+        if (moe_.copy_stream_registered && runtime_ != nullptr) {
             (void)runtime_->quiescer().unregister_stream(
-                reinterpret_cast<VmmStreamHandle>(copy_stream_));
-            copy_stream_registered_ = false;
+                reinterpret_cast<VmmStreamHandle>(moe_.copy_stream));
+            moe_.copy_stream_registered = false;
         }
-        (void)cudaStreamDestroy(copy_stream_);
-        copy_stream_ = nullptr;
+        (void)cudaStreamDestroy(moe_.copy_stream);
+        moe_.copy_stream = nullptr;
     }
 }
 
@@ -851,12 +851,12 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
             std::format("failed to parse experts.layout: {}", moe_layout_res.error));
     }
 
-    out->vocab_ = std::move(*vocab_res.value);
-    out->config_ = std::move(*cfg_res.value);
-    out->moe_blob_layout_ = std::move(*moe_layout_res.value);
+    out->meta_.vocab = std::move(*vocab_res.value);
+    out->meta_.config = std::move(*cfg_res.value);
+    out->meta_.moe_blob_layout = std::move(*moe_layout_res.value);
 
-    const Gemma4_26bConfig& cfg = out->config_;
-    const MoeExpertBlobLayout& mlay = out->moe_blob_layout_;
+    const Gemma4_26bConfig& cfg = out->meta_.config;
+    const MoeExpertBlobLayout& mlay = out->meta_.moe_blob_layout;
     if (options.scheduler.max_context_tokens > cfg.dims.max_position_embeddings) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
             std::format("max_context_tokens ({}) exceeds model max_position_embeddings ({})",
@@ -898,16 +898,16 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
             return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
                 std::format("failed to parse experts.prof: {}", prof_res.error));
         }
-        out->seed_frequencies_ = std::move(prof_res.value->frequencies);
+        out->tensors_.seed_frequencies = std::move(prof_res.value->frequencies);
     }
 
     core::PipelineARuntime& rt = *options.runtime;
     const int sm_count = static_cast<int>(rt.prober_result().sm_count);
-    out->int4_cal_ = kernels::calibrate_int4_gemm_from_roofline(
+    out->meta_.int4_cal = kernels::calibrate_int4_gemm_from_roofline(
         sm_count, rt.prober_result().bf16_tflops, rt.prober_result().int8_tops);
-    out->moe_cal_ = kernels::calibrate_moe_dispatch_from_roofline(
+    out->meta_.moe_cal = kernels::calibrate_moe_dispatch_from_roofline(
         sm_count, rt.prober_result().bf16_tflops, rt.prober_result().int8_tops);
-    out->moe_geom_ = kernels::MoeLayerGeometry{
+    out->meta_.moe_geom = kernels::MoeLayerGeometry{
         .hidden_size = cfg.dims.hidden_size,
         .intermediate_size = cfg.dims.moe_intermediate_size,
         .num_experts = cfg.dims.num_experts,
@@ -920,7 +920,7 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
     };
 
     // Configure SWA and Global attention layouts (25L SWA HD=256 + 5L Global HD=512 Split-D k_eq_v).
-    out->swa_attn_cfg_ = attn::AttnLayerConfig{
+    out->meta_.swa_attn_cfg = attn::AttnLayerConfig{
         .n_head = cfg.dims.num_attention_heads,
         .n_kv = cfg.num_key_value_heads,
         .head_dim = cfg.head_dim,
@@ -932,7 +932,7 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
         .ring_capacity_tokens = 0,
         .max_chunk_tokens = options.scheduler.max_chunk_tokens,
     };
-    out->global_attn_cfg_ = attn::AttnLayerConfig{
+    out->meta_.global_attn_cfg = attn::AttnLayerConfig{
         .n_head = cfg.dims.num_attention_heads,
         .n_kv = cfg.num_global_key_value_heads,
         .head_dim = cfg.global_head_dim,
@@ -947,25 +947,28 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
 
     attn::KvBlockGeometry swa_geom{};
     attn::KvBlockGeometry global_geom{};
-    if (attn::compute_kv_block_geometry(out->swa_attn_cfg_, swa_geom) != WARP_OK ||
-        attn::compute_kv_block_geometry(out->global_attn_cfg_, global_geom) != WARP_OK) {
+    if (attn::compute_kv_block_geometry(out->meta_.swa_attn_cfg, swa_geom) != WARP_OK ||
+        attn::compute_kv_block_geometry(out->meta_.global_attn_cfg, global_geom) != WARP_OK) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
             "failed to compute Gemma 4 26B KV block geometry");
     }
     const int align_tok = std::lcm(swa_geom.block_tokens, global_geom.block_tokens);
     const int min_ring =
         (cfg.sliding_window - 1) + options.scheduler.max_chunk_tokens + (swa_geom.block_tokens - 1);
-    out->swa_attn_cfg_.ring_capacity_tokens = ((min_ring + align_tok - 1) / align_tok) * align_tok;
+    out->meta_.swa_attn_cfg.ring_capacity_tokens =
+        ((min_ring + align_tok - 1) / align_tok) * align_tok;
 
     const WarpTensorIndex& tensor_idx = *idx_res.value;
     const WarpTensorDesc* lm_head_desc = tensor_idx.find("model.language_model.lm_head.weight");
-    out->uses_mxfp8_lm_head_ = !options.force_tied_bf16_lm_head && lm_head_desc != nullptr &&
-                               lm_head_desc->codec == WarpCodec::MXFP8;
+    out->tensors_.uses_mxfp8_lm_head = !options.force_tied_bf16_lm_head &&
+                                       lm_head_desc != nullptr &&
+                                       lm_head_desc->codec == WarpCodec::MXFP8;
 
     // Stream dense section into VMM VirtualArena (trimming unused trailing MXFP8 lm_head if tied).
     uint64_t dense_load_bytes = dense_sec->size;
-    if (!out->uses_mxfp8_lm_head_ && lm_head_desc != nullptr && lm_head_desc->section == "dense" &&
-        lm_head_desc->data_offset > 0ULL && lm_head_desc->data_offset <= dense_sec->size) {
+    if (!out->tensors_.uses_mxfp8_lm_head && lm_head_desc != nullptr &&
+        lm_head_desc->section == "dense" && lm_head_desc->data_offset > 0ULL &&
+        lm_head_desc->data_offset <= dense_sec->size) {
         bool all_other_before_lm_head = true;
         for (const auto& t : tensor_idx.tensors) {
             if (t.section != "dense" || t.name == lm_head_desc->name) {
@@ -994,8 +997,9 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
             std::format("failed to reserve dense VirtualArena: {}", dense_arena_res.error));
     }
-    out->dense_arena_ = std::move(*dense_arena_res.value);
-    if (const warp_status_t st = out->dense_arena_.map_range(0U, out->dense_arena_.usable_pages());
+    out->arenas_.dense_arena = std::move(*dense_arena_res.value);
+    if (const warp_status_t st =
+            out->arenas_.dense_arena.map_range(0U, out->arenas_.dense_arena.usable_pages());
         st != WARP_OK) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(std::format(
             "failed to map dense VirtualArena pages (status={})", static_cast<int>(st)));
@@ -1004,7 +1008,8 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
         std::min(dense_sec->stored_size, round_up_u64(dense_load_bytes, kWarpAlign4K));
     if (auto sr = WarpVramStreamer::stream_range(
             warp_file, dense_sec->offset, dense_load_bytes, dense_aligned_read,
-            reinterpret_cast<void*>(out->dense_arena_.base_va()), out->dense_arena_.usable_bytes());
+            reinterpret_cast<void*>(out->arenas_.dense_arena.base_va()),
+            out->arenas_.dense_arena.usable_bytes());
         !sr.ok()) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
             std::format("failed to stream dense section to VRAM: {}", sr.error));
@@ -1012,7 +1017,7 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
 
     // Load embeddings into PortableMapped Pinned Host RAM (MXFP8 lm_head) or VRAM (tied BF16).
     const std::byte* emb_base = nullptr;
-    if (out->uses_mxfp8_lm_head_) {
+    if (out->tensors_.uses_mxfp8_lm_head) {
         PinnedLoadOptions pin_opts{};
         pin_opts.register_mode = HostRegisterMode::PortableMapped;
         auto pin_res = PinnedWarpLoader::load_section(warp_file, "embeddings", pin_opts);
@@ -1020,8 +1025,8 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
             return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(std::format(
                 "failed to load embeddings into PortableMapped pinned RAM: {}", pin_res.error));
         }
-        out->embed_pinned_arena_ = std::move(*pin_res.value);
-        emb_base = static_cast<const std::byte*>(out->embed_pinned_arena_.device_ptr());
+        out->arenas_.embed_pinned_arena = std::move(*pin_res.value);
+        emb_base = static_cast<const std::byte*>(out->arenas_.embed_pinned_arena.device_ptr());
     } else {
         const uint64_t emb_va_bytes = round_up_u64(emb_sec->size, kVmmPageBytes);
         auto emb_arena_res = VirtualArena::create(rt.reservoir(), rt.quiescer(),
@@ -1032,21 +1037,22 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
             return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
                 std::format("failed to reserve embeddings VirtualArena: {}", emb_arena_res.error));
         }
-        out->embed_vram_arena_ = std::move(*emb_arena_res.value);
-        if (const warp_status_t st =
-                out->embed_vram_arena_.map_range(0U, out->embed_vram_arena_.usable_pages());
+        out->arenas_.embed_vram_arena = std::move(*emb_arena_res.value);
+        if (const warp_status_t st = out->arenas_.embed_vram_arena.map_range(
+                0U, out->arenas_.embed_vram_arena.usable_pages());
             st != WARP_OK) {
             return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(std::format(
                 "failed to map embeddings VirtualArena pages (status={})", static_cast<int>(st)));
         }
         if (auto sr = WarpVramStreamer::stream_section(
-                warp_file, "embeddings", reinterpret_cast<void*>(out->embed_vram_arena_.base_va()),
-                out->embed_vram_arena_.usable_bytes());
+                warp_file, "embeddings",
+                reinterpret_cast<void*>(out->arenas_.embed_vram_arena.base_va()),
+                out->arenas_.embed_vram_arena.usable_bytes());
             !sr.ok()) {
             return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
                 std::format("failed to stream embeddings section to VRAM: {}", sr.error));
         }
-        emb_base = reinterpret_cast<const std::byte*>(out->embed_vram_arena_.base_va());
+        emb_base = reinterpret_cast<const std::byte*>(out->arenas_.embed_vram_arena.base_va());
     }
 
     // Create demand-paged SWA & Global KV arenas (0 B physical at rest).
@@ -1055,10 +1061,10 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
                  round_up_u64(rt.prober_result().vram_usable_bytes, kVmmPageBytes));
     const size_t kv_arena_max_pages = static_cast<size_t>(kv_arena_va_bytes / kVmmPageBytes);
     const uint64_t swa_req_bytes = attn::estimate_model_kv_bytes(
-        cfg.num_swa_layers, out->swa_attn_cfg_, 0, out->global_attn_cfg_,
+        cfg.num_swa_layers, out->meta_.swa_attn_cfg, 0, out->meta_.global_attn_cfg,
         options.scheduler.max_context_tokens, options.scheduler.max_batch);
     const uint64_t global_req_bytes = attn::estimate_model_kv_bytes(
-        0, out->swa_attn_cfg_, cfg.num_global_layers, out->global_attn_cfg_,
+        0, out->meta_.swa_attn_cfg, cfg.num_global_layers, out->meta_.global_attn_cfg,
         options.scheduler.max_context_tokens, options.scheduler.max_batch);
     const size_t swa_max_pages = compute_bounded_kv_max_pages(
         swa_req_bytes, options.scheduler.max_chunk_tokens, swa_geom.block_tokens,
@@ -1075,7 +1081,7 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
             std::format("failed to create SWA KvArena: {}", swa_kv_res.error));
     }
-    out->swa_kv_arena_ = std::move(*swa_kv_res.value);
+    out->arenas_.swa_kv_arena = std::move(*swa_kv_res.value);
 
     auto global_kv_res = KvArena::create(rt.reservoir(), rt.quiescer(),
                                          KvArenaConfig{.va_capacity_bytes = kv_arena_va_bytes,
@@ -1085,10 +1091,10 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
             std::format("failed to create Global KvArena: {}", global_kv_res.error));
     }
-    out->global_kv_arena_ = std::move(*global_kv_res.value);
+    out->arenas_.global_kv_arena = std::move(*global_kv_res.value);
 
     // Resolve all dense and embedding tensor pointers verbatim from tensors.index.
-    const auto* dense_base = reinterpret_cast<const std::byte*>(out->dense_arena_.base_va());
+    const auto* dense_base = reinterpret_cast<const std::byte*>(out->arenas_.dense_arena.base_va());
     const uint64_t dense_bytes = dense_load_bytes;
     const uint64_t emb_bytes = emb_sec->size;
     const auto vocab_u64 = static_cast<uint64_t>(cfg.dims.vocab_size);
@@ -1102,7 +1108,7 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
     if (!emb_res.ok()) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(std::move(emb_res.error));
     }
-    out->embed_table_ = static_cast<const __nv_bfloat16*>(*emb_res.value);
+    out->tensors_.embed_table = static_cast<const __nv_bfloat16*>(*emb_res.value);
 
     const std::array<uint64_t, 1U> hidden_shape{hidden_u64};
     auto fnorm_res = resolve_bf16_tensor(tensor_idx, "model.language_model.norm.weight", "dense",
@@ -1110,11 +1116,11 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
     if (!fnorm_res.ok()) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(std::move(fnorm_res.error));
     }
-    out->final_norm_w_ = *fnorm_res.value;
-    out->final_norm_dtype_ = kernels::WarpElemDType::BF16;
+    out->tensors_.final_norm_w = *fnorm_res.value;
+    out->tensors_.final_norm_dtype = kernels::WarpElemDType::BF16;
 
     uint64_t active_weight_bytes = 0ULL;
-    if (out->uses_mxfp8_lm_head_) {
+    if (out->tensors_.uses_mxfp8_lm_head) {
         if (lm_head_desc->section != "dense" || lm_head_desc->shape.size() != 2U ||
             lm_head_desc->shape[0] != vocab_u64 || lm_head_desc->shape[1] != hidden_u64) {
             return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
@@ -1129,7 +1135,7 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
             return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
                 "lm_head.weight MXFP8 payload exceeds dense section");
         }
-        out->lm_head_mxfp8_ = Mxfp8WeightView{
+        out->tensors_.lm_head_mxfp8 = Mxfp8WeightView{
             .codes = dense_base + lm_head_desc->data_offset,
             .scales = dense_base + lm_head_desc->scales_offset,
             .n = vocab_u64,
@@ -1137,14 +1143,14 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
         };
         active_weight_bytes += lm_head_desc->data_size + lm_head_desc->scales_size;
     } else {
-        out->lm_head_bf16_ = reinterpret_cast<const std::byte*>(out->embed_table_);
+        out->tensors_.lm_head_bf16 = reinterpret_cast<const std::byte*>(out->tensors_.embed_table);
         active_weight_bytes += vocab_u64 * hidden_u64 * sizeof(uint16_t);
     }
 
     const std::array<uint64_t, 1U> scalar_shape{1ULL};
     const std::array<uint64_t, 2U> router_proj_shape{experts_u64, hidden_u64};
     const std::array<uint64_t, 1U> per_expert_shape{experts_u64};
-    out->layers_.resize(static_cast<size_t>(cfg.dims.num_hidden_layers));
+    out->tensors_.layers.resize(static_cast<size_t>(cfg.dims.num_hidden_layers));
     for (int l = 0; l < cfg.dims.num_hidden_layers; ++l) {
         const bool is_global = cfg.layers.is_global[static_cast<size_t>(l)];
         const int hd = is_global ? cfg.global_head_dim : cfg.head_dim;
@@ -1155,7 +1161,7 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
                                        static_cast<int64_t>(n_kv) * static_cast<int64_t>(hd));
         const std::string pfx = std::format("model.language_model.layers.{}.", l);
 
-        Gemma4_26bLayerWeights& lw = out->layers_[static_cast<size_t>(l)];
+        Gemma4_26bLayerWeights& lw = out->tensors_.layers[static_cast<size_t>(l)];
         lw.is_global = is_global;
         lw.group_idx = cfg.layers.group_index[static_cast<size_t>(l)];
 
@@ -1164,8 +1170,8 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
         if (!in_norm.ok()) {
             return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(std::move(in_norm.error));
         }
-        lw.input_layernorm_w = *in_norm.value;
-        lw.input_layernorm_dtype = kernels::WarpElemDType::BF16;
+        lw.input_layernorm =
+            NormWeightRef{.ptr = *in_norm.value, .dtype = kernels::WarpElemDType::BF16};
 
         const std::string qkv_name =
             pfx + (is_global ? "self_attn.qk_proj.weight" : "self_attn.qkv_proj.weight");
@@ -1174,7 +1180,7 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
         if (!qkv.ok()) {
             return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(std::move(qkv.error));
         }
-        lw.qkv_or_qk_proj = *qkv.value;
+        lw.attn.qkv_or_qk_proj = *qkv.value;
 
         const std::array<uint64_t, 1U> hd_shape{static_cast<uint64_t>(hd)};
         auto qn = resolve_bf16_tensor(tensor_idx, pfx + "self_attn.q_norm.weight", "dense",
@@ -1185,8 +1191,8 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
             return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
                 !qn.ok() ? std::move(qn.error) : std::move(kn.error));
         }
-        lw.q_norm_w = static_cast<const __nv_bfloat16*>(*qn.value);
-        lw.k_norm_w = static_cast<const __nv_bfloat16*>(*kn.value);
+        lw.attn.q_norm_w = static_cast<const __nv_bfloat16*>(*qn.value);
+        lw.attn.k_norm_w = static_cast<const __nv_bfloat16*>(*kn.value);
 
         auto o_proj =
             resolve_int4_tensor(tensor_idx, pfx + "self_attn.o_proj.weight", dense_base,
@@ -1194,7 +1200,7 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
         if (!o_proj.ok()) {
             return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(std::move(o_proj.error));
         }
-        lw.o_proj = *o_proj.value;
+        lw.attn.o_proj = *o_proj.value;
 
         auto post_attn = resolve_bf16_tensor(tensor_idx, pfx + "post_attention_layernorm.weight",
                                              "dense", dense_base, dense_bytes, hidden_shape);
@@ -1217,20 +1223,20 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
             return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
                 std::format("layer {} missing required norm or layer_scalar weight", l));
         }
-        lw.post_attn_norm_w = *post_attn.value;
-        lw.post_attn_norm_dtype = kernels::WarpElemDType::BF16;
-        lw.pre_ffw_norm_w = *pre_ffw.value;
-        lw.pre_ffw_norm_dtype = kernels::WarpElemDType::BF16;
-        lw.post_ffw_1_norm_w = *post_ffw_1.value;
-        lw.post_ffw_1_norm_dtype = kernels::WarpElemDType::BF16;
-        lw.pre_ffw_2_norm_w = *pre_ffw_2.value;
-        lw.pre_ffw_2_norm_dtype = kernels::WarpElemDType::BF16;
-        lw.post_ffw_2_norm_w = *post_ffw_2.value;
-        lw.post_ffw_2_norm_dtype = kernels::WarpElemDType::BF16;
-        lw.post_ffw_norm_w = *post_ffw.value;
-        lw.post_ffw_norm_dtype = kernels::WarpElemDType::BF16;
-        lw.layer_scalar = *lscalar.value;
-        lw.layer_scalar_dtype = kernels::WarpElemDType::BF16;
+        lw.post_attn_norm =
+            NormWeightRef{.ptr = *post_attn.value, .dtype = kernels::WarpElemDType::BF16};
+        lw.pre_ffw_norm =
+            NormWeightRef{.ptr = *pre_ffw.value, .dtype = kernels::WarpElemDType::BF16};
+        lw.post_ffw_1_norm =
+            NormWeightRef{.ptr = *post_ffw_1.value, .dtype = kernels::WarpElemDType::BF16};
+        lw.pre_ffw_2_norm =
+            NormWeightRef{.ptr = *pre_ffw_2.value, .dtype = kernels::WarpElemDType::BF16};
+        lw.post_ffw_2_norm =
+            NormWeightRef{.ptr = *post_ffw_2.value, .dtype = kernels::WarpElemDType::BF16};
+        lw.post_ffw_norm =
+            NormWeightRef{.ptr = *post_ffw.value, .dtype = kernels::WarpElemDType::BF16};
+        lw.layer_scalar =
+            NormWeightRef{.ptr = *lscalar.value, .dtype = kernels::WarpElemDType::BF16};
 
         auto gate_up = resolve_int4_tensor(tensor_idx, pfx + "mlp.gate_up_proj.weight", dense_base,
                                            dense_bytes, static_cast<int64_t>(ffn_u64 * 2ULL),
@@ -1256,12 +1262,14 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
             return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
                 std::format("layer {} missing required router tensor", l));
         }
-        lw.router_proj_bf16 = static_cast<const __nv_bfloat16*>(*r_proj.value);
-        lw.router_scale = r_scale.value->ptr;
-        lw.router_scale_elem_dtype = r_scale.value->elem_dtype;
-        lw.router_scale_moe_dtype = r_scale.value->moe_dtype;
-        lw.router_per_expert_scale = r_per_exp.value->ptr;
-        lw.router_per_expert_scale_dtype = r_per_exp.value->moe_dtype;
+        lw.router = RouterWeights{
+            .proj_bf16 = static_cast<const __nv_bfloat16*>(*r_proj.value),
+            .scale = r_scale.value->ptr,
+            .per_expert_scale = r_per_exp.value->ptr,
+            .scale_elem_dtype = r_scale.value->elem_dtype,
+            .scale_moe_dtype = r_scale.value->moe_dtype,
+            .per_expert_scale_dtype = r_per_exp.value->moe_dtype,
+        };
 
         active_weight_bytes += experts_u64 * hidden_u64 * sizeof(uint16_t);
         active_weight_bytes += static_cast<uint64_t>(cfg.dims.top_k_experts) * mlay.payload_bytes;
@@ -1279,9 +1287,9 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
     if (!swa_rope.ok()) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(std::move(swa_rope.error));
     }
-    out->swa_rope_tab_ = swa_rope.value->tab;
-    out->swa_rope_lo_scratch_ = std::move(swa_rope.value->lo);
-    out->swa_rope_hi_scratch_ = std::move(swa_rope.value->hi);
+    out->meta_.swa_rope_tab = swa_rope.value->tab;
+    out->arenas_.swa_rope_lo_scratch = std::move(swa_rope.value->lo);
+    out->arenas_.swa_rope_hi_scratch = std::move(swa_rope.value->hi);
 
     auto global_rope = build_and_upload_rope_table(
         rt.scratch_arena(), cfg.global_head_dim, global_rot_pairs, cfg.rope.full_theta,
@@ -1289,78 +1297,78 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
     if (!global_rope.ok()) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(std::move(global_rope.error));
     }
-    out->global_rope_tab_ = global_rope.value->tab;
-    out->global_rope_lo_scratch_ = std::move(global_rope.value->lo);
-    out->global_rope_hi_scratch_ = std::move(global_rope.value->hi);
+    out->meta_.global_rope_tab = global_rope.value->tab;
+    out->arenas_.global_rope_lo_scratch = std::move(global_rope.value->lo);
+    out->arenas_.global_rope_hi_scratch = std::move(global_rope.value->hi);
 
     // Allocate persistent MoE metadata strictly in ScopedPersistentScratch (never transient).
     const size_t total_experts =
         static_cast<size_t>(cfg.dims.num_hidden_layers) * static_cast<size_t>(cfg.dims.num_experts);
     auto slot_res = alloc_persistent_typed<int32_t>(rt.scratch_arena(), total_experts,
-                                                    out->d_expert_slot_scratch_);
+                                                    out->arenas_.d_expert_slot_scratch);
     auto counts_res = alloc_persistent_typed<uint32_t>(rt.scratch_arena(), total_experts,
-                                                       out->d_online_counts_scratch_);
+                                                       out->arenas_.d_online_counts_scratch);
     auto sptrs_res = alloc_persistent_typed<const void*>(
         rt.scratch_arena(), 2U * static_cast<size_t>(cfg.dims.num_experts),
-        out->d_stream_ptrs_scratch_);
+        out->arenas_.d_stream_ptrs_scratch);
     auto tbank_res = alloc_persistent_typed<kernels::MoeInt4SlotTmaDescs>(
         rt.scratch_arena(), 2U * static_cast<size_t>(cfg.dims.num_experts),
-        out->d_tma_bank_scratch_);
+        out->arenas_.d_tma_bank_scratch);
     auto tslots_res = alloc_persistent_typed<kernels::MoeInt4SlotTmaDescs>(
-        rt.scratch_arena(), total_experts, out->d_tma_slots_scratch_);
+        rt.scratch_arena(), total_experts, out->arenas_.d_tma_slots_scratch);
     if (!slot_res.ok() || !counts_res.ok() || !sptrs_res.ok() || !tbank_res.ok() ||
         !tslots_res.ok()) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
             "VA_Scratch persistent slice exhausted allocating MoE metadata tables");
     }
-    out->d_expert_slot_ = *slot_res.value;
-    out->d_online_counts_ = *counts_res.value;
-    out->d_stream_ptrs_ = *sptrs_res.value;
-    out->d_tma_bank_ = *tbank_res.value;
-    out->d_tma_slots_ = *tslots_res.value;
+    out->moe_.d_expert_slot = *slot_res.value;
+    out->moe_.d_online_counts = *counts_res.value;
+    out->moe_.d_stream_ptrs = *sptrs_res.value;
+    out->moe_.d_tma_bank = *tbank_res.value;
+    out->moe_.d_tma_slots = *tslots_res.value;
 
-    if (cudaMemsetAsync(out->d_online_counts_, 0, total_experts * sizeof(uint32_t),
+    if (cudaMemsetAsync(out->moe_.d_online_counts, 0, total_experts * sizeof(uint32_t),
                         rt.compute_stream()) != cudaSuccess) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
             "failed to zero persistent d_online_counts");
     }
 
     // Create dedicated non-blocking MoE copy stream and register it with StreamQuiescer.
-    if (cudaStreamCreateWithFlags(&out->copy_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+    if (cudaStreamCreateWithFlags(&out->moe_.copy_stream, cudaStreamNonBlocking) != cudaSuccess) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
             "failed to create MoE copy stream");
     }
     if (const warp_status_t st =
-            rt.quiescer().register_stream(reinterpret_cast<VmmStreamHandle>(out->copy_stream_));
+            rt.quiescer().register_stream(reinterpret_cast<VmmStreamHandle>(out->moe_.copy_stream));
         st != WARP_OK) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
             std::format("failed to register MoE copy stream with StreamQuiescer (status={})",
                         static_cast<int>(st)));
     }
-    out->copy_stream_registered_ = true;
+    out->moe_.copy_stream_registered = true;
 
     // Resolve HYBRID_ELASTIC vs FULL_RESIDENT and VA_MoE initial page budget.
-    out->full_moe_pages_ =
+    out->moe_.full_moe_pages =
         static_cast<size_t>(round_up_u64(mlay.total_experts_bytes, kVmmPageBytes) / kVmmPageBytes);
     const size_t target_moe_pages =
-        resolve_target_moe_pages(options, rt.reservoir(), out->full_moe_pages_, swa_max_pages,
+        resolve_target_moe_pages(options, rt.reservoir(), out->moe_.full_moe_pages, swa_max_pages,
                                  global_max_pages, warp_file.find_section(kSectionDrafterMtp));
-    out->is_hybrid_elastic_ =
-        options.scheduler.is_hybrid_elastic || (target_moe_pages < out->full_moe_pages_);
-    out->active_moe_pages_ = target_moe_pages;
+    out->moe_.is_hybrid_elastic =
+        options.scheduler.is_hybrid_elastic || (target_moe_pages < out->moe_.full_moe_pages);
+    out->moe_.active_moe_pages = target_moe_pages;
 
     MoeArenaConfig moe_cfg{};
     moe_cfg.num_layers = mlay.num_layers;
     moe_cfg.num_experts = mlay.num_experts;
     moe_cfg.blob_stride_bytes = mlay.blob_stride_bytes;
     moe_cfg.d_expert_slot_va =
-        static_cast<VmmDevicePtr>(reinterpret_cast<uintptr_t>(out->d_expert_slot_));
-    moe_cfg.min_pages = compute_moe_min_pages(out->is_hybrid_elastic_, target_moe_pages);
+        static_cast<VmmDevicePtr>(reinterpret_cast<uintptr_t>(out->moe_.d_expert_slot));
+    moe_cfg.min_pages = compute_moe_min_pages(out->moe_.is_hybrid_elastic, target_moe_pages);
     moe_cfg.max_pages = target_moe_pages;
     moe_cfg.default_compute_stream = reinterpret_cast<VmmStreamHandle>(rt.compute_stream());
     moe_cfg.transfer_ops = make_cuda_moe_transfer_ops();
 
-    if (out->is_hybrid_elastic_) {
+    if (out->moe_.is_hybrid_elastic) {
         // Phase 14 Gate A winner: read-first O_DIRECT + cudaHostRegister(Portable) host pool.
         moe_cfg.backing_mode = MoeBackingMode::HybridPinned;
         PinnedLoadOptions exp_pin_opts{};
@@ -1371,11 +1379,11 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
                 std::format("failed to load 'experts' section into CudaPinned host RAM: {}",
                             exp_pin_res.error));
         }
-        out->experts_pinned_arena_ = std::move(*exp_pin_res.value);
-        moe_cfg.host_experts_base = out->experts_pinned_arena_.data();
-        moe_cfg.host_experts_bytes = out->experts_pinned_arena_.size();
+        out->arenas_.experts_pinned_arena = std::move(*exp_pin_res.value);
+        moe_cfg.host_experts_base = out->arenas_.experts_pinned_arena.data();
+        moe_cfg.host_experts_bytes = out->arenas_.experts_pinned_arena.size();
         moe_cfg.transfer_ops.ctx =
-            reinterpret_cast<MoeTransferContext*>(&out->experts_pinned_arena_);
+            reinterpret_cast<MoeTransferContext*>(&out->arenas_.experts_pinned_arena);
         moe_cfg.transfer_ops.copy_h2d_async = &pinned_copy_expert_h2d_async;
     } else {
         // FULL_RESIDENT: 0 B host mirror; direct O_DIRECT streaming into VA_MoE.
@@ -1404,22 +1412,22 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
             std::format("failed to create VA_MoE MoeArena: {}", moe_arena_res.error));
     }
-    out->moe_arena_ = std::move(*moe_arena_res.value);
+    out->moe_.moe_arena = std::move(*moe_arena_res.value);
 
     // Pre-encode fixed Wave-0 SWIZZLE_64B TMA descriptors for all VA_MoE slot VAs once.
     const kernels::MoeInt4ExpertWeights slot_tma_weights =
-        kernels::make_moe_int4_expert_weights(mlay, out->va_moe_base(), out->d_expert_slot_);
+        kernels::make_moe_int4_expert_weights(mlay, out->va_moe_base(), out->moe_.d_expert_slot);
     if (const warp_status_t st = kernels::moe_int4_encode_tma_table_slots(
             slot_tma_weights, static_cast<int32_t>(total_experts), cfg.dims.hidden_size,
-            cfg.dims.moe_intermediate_size, out->d_tma_slots_, rt.compute_stream());
+            cfg.dims.moe_intermediate_size, out->moe_.d_tma_slots, rt.compute_stream());
         st != WARP_OK) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(std::format(
             "failed to encode VA_MoE slot TMA table (status={})", static_cast<int>(st)));
     }
 
-    if (const warp_status_t st = out->moe_arena_->seed_from_profile(
-            out->seed_frequencies_, target_moe_pages,
-            reinterpret_cast<VmmStreamHandle>(out->copy_stream_),
+    if (const warp_status_t st = out->moe_.moe_arena->seed_from_profile(
+            out->tensors_.seed_frequencies, target_moe_pages,
+            reinterpret_cast<VmmStreamHandle>(out->moe_.copy_stream),
             reinterpret_cast<VmmStreamHandle>(rt.compute_stream()));
         st != WARP_OK) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(std::format(
@@ -1427,8 +1435,9 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
     }
 
     // Prepare lm_head and router (Decode + Prefill) GEMMs on shared Pipeline A cuBLASLt executor.
-    out->lm_head_key_ = CublasLtAlgoKey{
-        .precision = out->uses_mxfp8_lm_head_ ? CublasLtPrecision::MXFP8 : CublasLtPrecision::BF16,
+    out->meta_.lm_head_key = CublasLtAlgoKey{
+        .precision =
+            out->tensors_.uses_mxfp8_lm_head ? CublasLtPrecision::MXFP8 : CublasLtPrecision::BF16,
         .n = vocab_u64,
         .k = hidden_u64,
         .regime = CublasLtRegime::Decode,
@@ -1436,9 +1445,11 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
         .output_layout = CublasLtOutputLayout::RowMajor,
     };
     const CublasLtPrepareSpec lm_spec{
-        .key = out->lm_head_key_,
-        .weight_sample = out->uses_mxfp8_lm_head_ ? out->lm_head_mxfp8_.codes : out->lm_head_bf16_,
-        .weight_scale_sample = out->uses_mxfp8_lm_head_ ? out->lm_head_mxfp8_.scales : nullptr,
+        .key = out->meta_.lm_head_key,
+        .weight_sample = out->tensors_.uses_mxfp8_lm_head ? out->tensors_.lm_head_mxfp8.codes
+                                                          : out->tensors_.lm_head_bf16,
+        .weight_scale_sample =
+            out->tensors_.uses_mxfp8_lm_head ? out->tensors_.lm_head_mxfp8.scales : nullptr,
     };
     if (const warp_status_t st = rt.cublaslt_executor().prepare_one(rt.cublaslt_pipeline(), lm_spec,
                                                                     rt.compute_stream());
@@ -1447,13 +1458,14 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
             "CublasLtExecutor::prepare_one failed for lm_head (status={})", static_cast<int>(st)));
     }
 
-    out->router_decode_key_ = kernels::make_moe_router_cublaslt_key(
-        out->moe_geom_, CublasLtRegime::Decode, CublasLtOutputDtype::FP32);
-    out->router_prefill_key_ = kernels::make_moe_router_cublaslt_key(
-        out->moe_geom_, CublasLtRegime::Prefill, CublasLtOutputDtype::FP32);
+    out->meta_.router_decode_key = kernels::make_moe_router_cublaslt_key(
+        out->meta_.moe_geom, CublasLtRegime::Decode, CublasLtOutputDtype::FP32);
+    out->meta_.router_prefill_key = kernels::make_moe_router_cublaslt_key(
+        out->meta_.moe_geom, CublasLtRegime::Prefill, CublasLtOutputDtype::FP32);
     const std::byte* router_sample =
-        reinterpret_cast<const std::byte*>(out->layers_[0].router_proj_bf16);
-    for (const CublasLtAlgoKey& rk : {out->router_decode_key_, out->router_prefill_key_}) {
+        reinterpret_cast<const std::byte*>(out->tensors_.layers[0].router.proj_bf16);
+    for (const CublasLtAlgoKey& rk :
+         {out->meta_.router_decode_key, out->meta_.router_prefill_key}) {
         const CublasLtPrepareSpec r_spec{
             .key = rk,
             .weight_sample = router_sample,
@@ -1468,26 +1480,27 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
         }
     }
 
-    if (cudaStreamSynchronize(out->copy_stream_) != cudaSuccess ||
+    if (cudaStreamSynchronize(out->moe_.copy_stream) != cudaSuccess ||
         cudaStreamSynchronize(rt.compute_stream()) != cudaSuccess) {
         return Result<std::unique_ptr<Gemma4_26bWeights>>::failure(
             "failed to synchronize streams after Gemma 4 26B weight/MoE/cuBLASLt setup");
     }
 
     const uint64_t vram_weights_bytes =
-        (out->dense_arena_.mapped_pages() + out->embed_vram_arena_.mapped_pages()) * kVmmPageBytes;
+        (out->arenas_.dense_arena.mapped_pages() + out->arenas_.embed_vram_arena.mapped_pages()) *
+        kVmmPageBytes;
     const uint64_t swa_active_bytes = attn::estimate_model_kv_bytes(
-        cfg.num_swa_layers, out->swa_attn_cfg_, 0, out->global_attn_cfg_,
+        cfg.num_swa_layers, out->meta_.swa_attn_cfg, 0, out->meta_.global_attn_cfg,
         options.scheduler.max_context_tokens, 1);
 
-    out->max_context_tokens_ = options.scheduler.max_context_tokens;
-    out->model_info_ = scheduler::EngineModelInfo{
+    out->moe_.max_context_tokens = options.scheduler.max_context_tokens;
+    out->meta_.model_info = scheduler::EngineModelInfo{
         .model_id = cfg.model_id,
         .vocab_size = cfg.dims.vocab_size,
         .hidden_size = cfg.dims.hidden_size,
         .num_layers = cfg.dims.num_hidden_layers,
         .max_context_tokens = options.scheduler.max_context_tokens,
-        .uses_mxfp8_lm_head = out->uses_mxfp8_lm_head_,
+        .uses_mxfp8_lm_head = out->tensors_.uses_mxfp8_lm_head,
         .vram_weights_bytes = vram_weights_bytes,
         .active_weight_bytes_per_token = active_weight_bytes,
         .kv_bytes_per_token_per_seq = static_cast<uint64_t>(cfg.num_global_layers) *
@@ -1500,25 +1513,25 @@ Gemma4_26bWeights::load(const Gemma4_26bOptions& options) {
 
 std::vector<VirtualArena*> Gemma4_26bWeights::weight_arenas() {
     std::vector<VirtualArena*> out;
-    if (dense_arena_.valid()) {
-        out.push_back(&dense_arena_);
+    if (arenas_.dense_arena.valid()) {
+        out.push_back(&arenas_.dense_arena);
     }
-    if (embed_vram_arena_.valid()) {
-        out.push_back(&embed_vram_arena_);
+    if (arenas_.embed_vram_arena.valid()) {
+        out.push_back(&arenas_.embed_vram_arena);
     }
     return out;
 }
 
 uint64_t Gemma4_26bWeights::persistent_scratch_bytes() const noexcept {
-    return static_cast<uint64_t>(swa_rope_lo_scratch_.size_bytes()) +
-           static_cast<uint64_t>(swa_rope_hi_scratch_.size_bytes()) +
-           static_cast<uint64_t>(global_rope_lo_scratch_.size_bytes()) +
-           static_cast<uint64_t>(global_rope_hi_scratch_.size_bytes()) +
-           static_cast<uint64_t>(d_expert_slot_scratch_.size_bytes()) +
-           static_cast<uint64_t>(d_online_counts_scratch_.size_bytes()) +
-           static_cast<uint64_t>(d_stream_ptrs_scratch_.size_bytes()) +
-           static_cast<uint64_t>(d_tma_bank_scratch_.size_bytes()) +
-           static_cast<uint64_t>(d_tma_slots_scratch_.size_bytes());
+    return static_cast<uint64_t>(arenas_.swa_rope_lo_scratch.size_bytes()) +
+           static_cast<uint64_t>(arenas_.swa_rope_hi_scratch.size_bytes()) +
+           static_cast<uint64_t>(arenas_.global_rope_lo_scratch.size_bytes()) +
+           static_cast<uint64_t>(arenas_.global_rope_hi_scratch.size_bytes()) +
+           static_cast<uint64_t>(arenas_.d_expert_slot_scratch.size_bytes()) +
+           static_cast<uint64_t>(arenas_.d_online_counts_scratch.size_bytes()) +
+           static_cast<uint64_t>(arenas_.d_stream_ptrs_scratch.size_bytes()) +
+           static_cast<uint64_t>(arenas_.d_tma_bank_scratch.size_bytes()) +
+           static_cast<uint64_t>(arenas_.d_tma_slots_scratch.size_bytes());
 }
 
 warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t new_swa_max_pages,
@@ -1529,86 +1542,90 @@ warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t 
         return WARP_ERR_INTERNAL;
     }
     if (new_max_context_tokens <= 0 ||
-        new_max_context_tokens > config_.dims.max_position_embeddings || new_max_chunk_tokens < 0) {
+        new_max_context_tokens > meta_.config.dims.max_position_embeddings ||
+        new_max_chunk_tokens < 0) {
         return WARP_ERR_INVALID_ARG;
     }
 
-    const size_t old_swa_max = swa_kv_arena_.max_pages();
-    const size_t old_global_max = global_kv_arena_.max_pages();
+    const size_t old_swa_max = arenas_.swa_kv_arena.max_pages();
+    const size_t old_global_max = arenas_.global_kv_arena.max_pages();
 
-    if (const warp_status_t st = swa_kv_arena_.shrink_to_max_pages(new_swa_max_pages);
+    if (const warp_status_t st = arenas_.swa_kv_arena.shrink_to_max_pages(new_swa_max_pages);
         st != WARP_OK) {
         return st;
     }
-    if (const warp_status_t st = global_kv_arena_.shrink_to_max_pages(new_global_max_pages);
+    if (const warp_status_t st = arenas_.global_kv_arena.shrink_to_max_pages(new_global_max_pages);
         st != WARP_OK) {
-        swa_kv_arena_.set_max_pages(old_swa_max);
+        arenas_.swa_kv_arena.set_max_pages(old_swa_max);
         return st;
     }
 
     // Reconfigure VA_MoE page budget when explicitly requested.
-    const size_t old_active_moe_pages = active_moe_pages_;
-    const size_t old_moe_min = (moe_arena_ != nullptr) ? moe_arena_->stats().min_pages : 0U;
-    const size_t old_moe_max = (moe_arena_ != nullptr) ? moe_arena_->stats().max_pages : 0U;
-    const size_t old_moe_mapped = (moe_arena_ != nullptr) ? moe_arena_->stats().mapped_pages : 0U;
+    const size_t old_active_moe_pages = moe_.active_moe_pages;
+    const size_t old_moe_min = (moe_.moe_arena != nullptr) ? moe_.moe_arena->stats().min_pages : 0U;
+    const size_t old_moe_max = (moe_.moe_arena != nullptr) ? moe_.moe_arena->stats().max_pages : 0U;
+    const size_t old_moe_mapped =
+        (moe_.moe_arena != nullptr) ? moe_.moe_arena->stats().mapped_pages : 0U;
     bool moe_reconfigured = false;
 
     auto rollback_kv_and_moe = [&]() noexcept {
-        swa_kv_arena_.set_max_pages(old_swa_max);
-        global_kv_arena_.set_max_pages(old_global_max);
-        if (moe_reconfigured && moe_arena_ != nullptr) {
+        arenas_.swa_kv_arena.set_max_pages(old_swa_max);
+        arenas_.global_kv_arena.set_max_pages(old_global_max);
+        if (moe_reconfigured && moe_.moe_arena != nullptr) {
             const auto comp_vmm = reinterpret_cast<VmmStreamHandle>(runtime_->compute_stream());
-            const auto copy_vmm = reinterpret_cast<VmmStreamHandle>(copy_stream_);
-            (void)moe_arena_->set_page_cap(old_moe_max);
-            (void)moe_arena_->set_min_pages(old_moe_min);
-            const size_t cur_mapped = moe_arena_->stats().mapped_pages;
+            const auto copy_vmm = reinterpret_cast<VmmStreamHandle>(moe_.copy_stream);
+            (void)moe_.moe_arena->set_page_cap(old_moe_max);
+            (void)moe_.moe_arena->set_min_pages(old_moe_min);
+            const size_t cur_mapped = moe_.moe_arena->stats().mapped_pages;
             if (old_moe_mapped < cur_mapped) {
-                (void)moe_arena_->retract_tail_pages(old_moe_mapped, comp_vmm);
+                (void)moe_.moe_arena->retract_tail_pages(old_moe_mapped, comp_vmm);
             } else if (old_moe_mapped > cur_mapped) {
-                (void)moe_arena_->seed_from_profile(seed_frequencies_, old_moe_mapped, copy_vmm,
-                                                    comp_vmm);
+                (void)moe_.moe_arena->seed_from_profile(tensors_.seed_frequencies, old_moe_mapped,
+                                                        copy_vmm, comp_vmm);
             }
-            active_moe_pages_ = old_active_moe_pages;
+            moe_.active_moe_pages = old_active_moe_pages;
         }
     };
 
-    if (moe_arena_ != nullptr && (new_moe_max_pages > 0U || new_moe_vram_budget_bytes > 0ULL)) {
+    if (moe_.moe_arena != nullptr && (new_moe_max_pages > 0U || new_moe_vram_budget_bytes > 0ULL)) {
         const size_t raw_target =
             (new_moe_max_pages > 0U)
                 ? new_moe_max_pages
                 : static_cast<size_t>(new_moe_vram_budget_bytes / kVmmPageBytes);
-        const size_t target_pages = std::min(raw_target, full_moe_pages_);
-        if (!is_hybrid_elastic_ && target_pages < full_moe_pages_) {
+        const size_t target_pages = std::min(raw_target, moe_.full_moe_pages);
+        if (!moe_.is_hybrid_elastic && target_pages < moe_.full_moe_pages) {
             rollback_kv_and_moe();
             return WARP_ERR_UNSUPPORTED;
         }
-        const size_t target_min_pages = compute_moe_min_pages(is_hybrid_elastic_, target_pages);
+        const size_t target_min_pages = compute_moe_min_pages(moe_.is_hybrid_elastic, target_pages);
         const auto comp_vmm = reinterpret_cast<VmmStreamHandle>(runtime_->compute_stream());
-        const auto copy_vmm = reinterpret_cast<VmmStreamHandle>(copy_stream_);
-        const size_t cur_mapped = moe_arena_->stats().mapped_pages;
+        const auto copy_vmm = reinterpret_cast<VmmStreamHandle>(moe_.copy_stream);
+        const size_t cur_mapped = moe_.moe_arena->stats().mapped_pages;
         moe_reconfigured = true;
 
         if (target_pages < cur_mapped) {
-            if (const warp_status_t st = moe_arena_->retract_tail_pages(target_pages, comp_vmm);
+            if (const warp_status_t st = moe_.moe_arena->retract_tail_pages(target_pages, comp_vmm);
                 st != WARP_OK) {
                 rollback_kv_and_moe();
                 return st;
             }
-            if (const warp_status_t st = moe_arena_->set_page_cap(target_pages); st != WARP_OK) {
+            if (const warp_status_t st = moe_.moe_arena->set_page_cap(target_pages);
+                st != WARP_OK) {
                 rollback_kv_and_moe();
                 return st;
             }
-            if (const warp_status_t st = moe_arena_->set_min_pages(target_min_pages);
+            if (const warp_status_t st = moe_.moe_arena->set_min_pages(target_min_pages);
                 st != WARP_OK) {
                 rollback_kv_and_moe();
                 return st;
             }
         } else if (target_pages > cur_mapped) {
-            if (const warp_status_t st = moe_arena_->set_page_cap(target_pages); st != WARP_OK) {
+            if (const warp_status_t st = moe_.moe_arena->set_page_cap(target_pages);
+                st != WARP_OK) {
                 rollback_kv_and_moe();
                 return st;
             }
-            if (const warp_status_t st = moe_arena_->set_min_pages(target_min_pages);
+            if (const warp_status_t st = moe_.moe_arena->set_min_pages(target_min_pages);
                 st != WARP_OK) {
                 rollback_kv_and_moe();
                 return st;
@@ -1616,42 +1633,44 @@ warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t 
             // Populate newly expanded pages when active; avoid mapping VRAM while parked.
             const bool is_parked = (cur_mapped == 0U && old_active_moe_pages > 0U);
             if (!is_parked) {
-                if (const warp_status_t st = moe_arena_->seed_from_profile(
-                        seed_frequencies_, target_pages, copy_vmm, comp_vmm);
+                if (const warp_status_t st = moe_.moe_arena->seed_from_profile(
+                        tensors_.seed_frequencies, target_pages, copy_vmm, comp_vmm);
                     st != WARP_OK) {
                     rollback_kv_and_moe();
                     return st;
                 }
             }
         } else {
-            if (const warp_status_t st = moe_arena_->set_page_cap(target_pages); st != WARP_OK) {
+            if (const warp_status_t st = moe_.moe_arena->set_page_cap(target_pages);
+                st != WARP_OK) {
                 rollback_kv_and_moe();
                 return st;
             }
-            if (const warp_status_t st = moe_arena_->set_min_pages(target_min_pages);
+            if (const warp_status_t st = moe_.moe_arena->set_min_pages(target_min_pages);
                 st != WARP_OK) {
                 rollback_kv_and_moe();
                 return st;
             }
         }
-        active_moe_pages_ = target_pages;
+        moe_.active_moe_pages = target_pages;
     }
 
-    const bool ctx_changed = (new_max_context_tokens != max_context_tokens_);
+    const bool ctx_changed = (new_max_context_tokens != moe_.max_context_tokens);
     const bool rope_hi_missing =
-        (!swa_rope_hi_scratch_.valid() || swa_rope_tab_.hi == nullptr ||
-         !global_rope_hi_scratch_.valid() || global_rope_tab_.hi == nullptr);
+        (!arenas_.swa_rope_hi_scratch.valid() || meta_.swa_rope_tab.hi == nullptr ||
+         !arenas_.global_rope_hi_scratch.valid() || meta_.global_rope_tab.hi == nullptr);
 
     if (ctx_changed || rope_hi_missing) {
-        const int swa_rot_pairs = swa_rope_tab_.rotary_pairs;
-        const int global_rot_pairs = global_rope_tab_.rotary_pairs;
+        const int swa_rot_pairs = meta_.swa_rope_tab.rotary_pairs;
+        const int global_rot_pairs = meta_.global_rope_tab.rotary_pairs;
         const size_t new_swa_hi_count =
             kernels::rope_hi_floats(swa_rot_pairs, new_max_context_tokens);
         const size_t new_global_hi_count =
             kernels::rope_hi_floats(global_rot_pairs, new_max_context_tokens);
-        const size_t old_swa_hi_count = kernels::rope_hi_floats(swa_rot_pairs, max_context_tokens_);
+        const size_t old_swa_hi_count =
+            kernels::rope_hi_floats(swa_rot_pairs, moe_.max_context_tokens);
         const size_t old_global_hi_count =
-            kernels::rope_hi_floats(global_rot_pairs, max_context_tokens_);
+            kernels::rope_hi_floats(global_rot_pairs, moe_.max_context_tokens);
 
         const bool hi_size_unchanged = !rope_hi_missing && (new_swa_hi_count == old_swa_hi_count) &&
                                        (new_global_hi_count == old_global_hi_count);
@@ -1663,8 +1682,8 @@ warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t 
 
             ScratchArena& scratch = runtime_->scratch_arena();
             const uint64_t current_hi_bytes =
-                static_cast<uint64_t>(swa_rope_hi_scratch_.size_bytes()) +
-                static_cast<uint64_t>(global_rope_hi_scratch_.size_bytes());
+                static_cast<uint64_t>(arenas_.swa_rope_hi_scratch.size_bytes()) +
+                static_cast<uint64_t>(arenas_.global_rope_hi_scratch.size_bytes());
             if (need_hi_bytes > scratch.persistent_free_bytes() + current_hi_bytes) {
                 rollback_kv_and_moe();
                 return WARP_REFUSED_CAPACITY;
@@ -1674,14 +1693,14 @@ warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t 
             auto try_upload_both_hi = [&](int64_t ctx_tokens, ScopedPersistentScratch& out_swa_hi,
                                           ScopedPersistentScratch& out_global_hi) -> warp_status_t {
                 if (const warp_status_t st = build_and_upload_rope_hi(
-                        scratch, config_.head_dim, swa_rot_pairs, config_.rope.sliding_theta,
-                        ctx_tokens, stream, out_swa_hi);
+                        scratch, meta_.config.head_dim, swa_rot_pairs,
+                        meta_.config.rope.sliding_theta, ctx_tokens, stream, out_swa_hi);
                     st != WARP_OK) {
                     return st;
                 }
                 if (const warp_status_t st = build_and_upload_rope_hi(
-                        scratch, config_.global_head_dim, global_rot_pairs, config_.rope.full_theta,
-                        ctx_tokens, stream, out_global_hi);
+                        scratch, meta_.config.global_head_dim, global_rot_pairs,
+                        meta_.config.rope.full_theta, ctx_tokens, stream, out_global_hi);
                     st != WARP_OK) {
                     out_swa_hi.reset();
                     return st;
@@ -1702,10 +1721,10 @@ warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t 
                     rollback_kv_and_moe();
                     return WARP_ERR_CUDA;
                 }
-                swa_rope_hi_scratch_.reset();
-                global_rope_hi_scratch_.reset();
-                swa_rope_tab_.hi = nullptr;
-                global_rope_tab_.hi = nullptr;
+                arenas_.swa_rope_hi_scratch.reset();
+                arenas_.global_rope_hi_scratch.reset();
+                meta_.swa_rope_tab.hi = nullptr;
+                meta_.global_rope_tab.hi = nullptr;
                 released_old = true;
                 up_st = try_upload_both_hi(new_max_context_tokens, new_swa_hi, new_global_hi);
             }
@@ -1713,47 +1732,50 @@ warp_status_t Gemma4_26bWeights::reconfigure(int new_max_context_tokens, size_t 
                 if (released_old) {
                     ScopedPersistentScratch restored_swa;
                     ScopedPersistentScratch restored_global;
-                    if (try_upload_both_hi(max_context_tokens_, restored_swa, restored_global) ==
-                        WARP_OK) {
-                        swa_rope_hi_scratch_ = std::move(restored_swa);
-                        global_rope_hi_scratch_ = std::move(restored_global);
-                        swa_rope_tab_.hi = reinterpret_cast<float*>(swa_rope_hi_scratch_.va());
-                        global_rope_tab_.hi =
-                            reinterpret_cast<float*>(global_rope_hi_scratch_.va());
+                    if (try_upload_both_hi(moe_.max_context_tokens, restored_swa,
+                                           restored_global) == WARP_OK) {
+                        arenas_.swa_rope_hi_scratch = std::move(restored_swa);
+                        arenas_.global_rope_hi_scratch = std::move(restored_global);
+                        meta_.swa_rope_tab.hi =
+                            reinterpret_cast<float*>(arenas_.swa_rope_hi_scratch.va());
+                        meta_.global_rope_tab.hi =
+                            reinterpret_cast<float*>(arenas_.global_rope_hi_scratch.va());
                     }
                 }
                 rollback_kv_and_moe();
                 return up_st;
             }
 
-            swa_rope_hi_scratch_ = std::move(new_swa_hi);
-            global_rope_hi_scratch_ = std::move(new_global_hi);
-            swa_rope_tab_.hi = reinterpret_cast<float*>(swa_rope_hi_scratch_.va());
-            global_rope_tab_.hi = reinterpret_cast<float*>(global_rope_hi_scratch_.va());
+            arenas_.swa_rope_hi_scratch = std::move(new_swa_hi);
+            arenas_.global_rope_hi_scratch = std::move(new_global_hi);
+            meta_.swa_rope_tab.hi = reinterpret_cast<float*>(arenas_.swa_rope_hi_scratch.va());
+            meta_.global_rope_tab.hi =
+                reinterpret_cast<float*>(arenas_.global_rope_hi_scratch.va());
         }
-        swa_rope_tab_.max_positions = new_max_context_tokens;
-        global_rope_tab_.max_positions = new_max_context_tokens;
+        meta_.swa_rope_tab.max_positions = new_max_context_tokens;
+        meta_.global_rope_tab.max_positions = new_max_context_tokens;
     }
 
-    if (new_max_chunk_tokens > 0 && new_max_chunk_tokens != swa_attn_cfg_.max_chunk_tokens) {
-        swa_attn_cfg_.max_chunk_tokens = new_max_chunk_tokens;
-        global_attn_cfg_.max_chunk_tokens = new_max_chunk_tokens;
+    if (new_max_chunk_tokens > 0 && new_max_chunk_tokens != meta_.swa_attn_cfg.max_chunk_tokens) {
+        meta_.swa_attn_cfg.max_chunk_tokens = new_max_chunk_tokens;
+        meta_.global_attn_cfg.max_chunk_tokens = new_max_chunk_tokens;
         attn::KvBlockGeometry swa_geom{};
         attn::KvBlockGeometry global_geom{};
-        if (attn::compute_kv_block_geometry(swa_attn_cfg_, swa_geom) == WARP_OK &&
-            attn::compute_kv_block_geometry(global_attn_cfg_, global_geom) == WARP_OK) {
+        if (attn::compute_kv_block_geometry(meta_.swa_attn_cfg, swa_geom) == WARP_OK &&
+            attn::compute_kv_block_geometry(meta_.global_attn_cfg, global_geom) == WARP_OK) {
             const int align_tok = std::lcm(swa_geom.block_tokens, global_geom.block_tokens);
-            const int min_ring =
-                (config_.sliding_window - 1) + new_max_chunk_tokens + (swa_geom.block_tokens - 1);
-            swa_attn_cfg_.ring_capacity_tokens =
+            const int min_ring = (meta_.config.sliding_window - 1) + new_max_chunk_tokens +
+                                 (swa_geom.block_tokens - 1);
+            meta_.swa_attn_cfg.ring_capacity_tokens =
                 ((min_ring + align_tok - 1) / align_tok) * align_tok;
         }
     }
 
-    max_context_tokens_ = new_max_context_tokens;
-    model_info_.max_context_tokens = new_max_context_tokens;
-    model_info_.swa_active_kv_bytes_per_seq = attn::estimate_model_kv_bytes(
-        config_.num_swa_layers, swa_attn_cfg_, 0, global_attn_cfg_, new_max_context_tokens, 1);
+    moe_.max_context_tokens = new_max_context_tokens;
+    meta_.model_info.max_context_tokens = new_max_context_tokens;
+    meta_.model_info.swa_active_kv_bytes_per_seq =
+        attn::estimate_model_kv_bytes(meta_.config.num_swa_layers, meta_.swa_attn_cfg, 0,
+                                      meta_.global_attn_cfg, new_max_context_tokens, 1);
     return WARP_OK;
 }
 
@@ -1761,22 +1783,23 @@ Gemma4_26bWeights::Gemma4_26bWeights(PrivateTag) noexcept {}
 
 void Gemma4_26bWeights::on_weights_parked() noexcept {
     // Unmap VA_MoE onto PROT_READ Zero-Page without copying to HostMlocked (zero double-parking).
-    if (moe_arena_ != nullptr && runtime_ != nullptr) {
-        (void)moe_arena_->retract_tail_pages(
+    if (moe_.moe_arena != nullptr && runtime_ != nullptr) {
+        (void)moe_.moe_arena->retract_tail_pages(
             0U, reinterpret_cast<VmmStreamHandle>(runtime_->compute_stream()));
     }
 }
 
 warp_status_t Gemma4_26bWeights::on_weights_reactivated() noexcept {
-    if (moe_arena_ == nullptr || runtime_ == nullptr) {
+    if (moe_.moe_arena == nullptr || runtime_ == nullptr) {
         return WARP_OK;
     }
-    const size_t target_pages = std::min(active_moe_pages_, moe_arena_->stats().max_pages);
-    if (moe_arena_->stats().mapped_pages >= target_pages) {
+    const size_t target_pages = std::min(moe_.active_moe_pages, moe_.moe_arena->stats().max_pages);
+    if (moe_.moe_arena->stats().mapped_pages >= target_pages) {
         return WARP_OK;
     }
-    return moe_arena_->seed_from_profile(
-        seed_frequencies_, target_pages, reinterpret_cast<VmmStreamHandle>(copy_stream_),
+    return moe_.moe_arena->seed_from_profile(
+        tensors_.seed_frequencies, target_pages,
+        reinterpret_cast<VmmStreamHandle>(moe_.copy_stream),
         reinterpret_cast<VmmStreamHandle>(runtime_->compute_stream()));
 }
 

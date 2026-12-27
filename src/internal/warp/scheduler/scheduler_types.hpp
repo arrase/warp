@@ -98,6 +98,28 @@ struct EngineModelInfo {
 };
 
 struct EngineMetrics {
+    struct LlgMetrics {
+        uint64_t validate_count = 0ULL;
+        uint64_t validate_p50_ns = 0ULL;
+        uint64_t mask_count = 0ULL;
+        uint64_t reject_count = 0ULL;
+        uint64_t ff_tokens_total = 0ULL;
+    };
+
+    struct SpecMetrics {
+        uint64_t draft_tokens_total = 0ULL;
+        uint64_t accepted_tokens_total = 0ULL;
+        uint64_t verify_steps_total = 0ULL;
+        uint64_t suffix_hits_total = 0ULL;
+        uint64_t drafter_time_us = 0ULL;
+    };
+
+    struct MoeMetrics {
+        uint64_t gpu_time_us = 0ULL;
+        uint64_t cpu_time_us = 0ULL;
+        uint64_t cold_experts_total = 0ULL;
+    };
+
     uint64_t decode_steps = 0ULL;
     uint64_t graph_launches = 0ULL;
     uint64_t eager_decode_launches = 0ULL;
@@ -109,19 +131,22 @@ struct EngineMetrics {
     uint64_t kv_global_live_blocks = 0ULL;
     uint64_t vram_weights_bytes = 0ULL;
     uint64_t vram_kv_bytes = 0ULL;
-    uint64_t llg_validate_count = 0ULL;
-    uint64_t llg_validate_p50_ns = 0ULL;
-    uint64_t llg_mask_count = 0ULL;
-    uint64_t llg_reject_count = 0ULL;
-    uint64_t llg_ff_tokens_total = 0ULL;
-    uint64_t spec_draft_tokens_total = 0ULL;
-    uint64_t spec_accepted_tokens_total = 0ULL;
-    uint64_t spec_verify_steps_total = 0ULL;
-    uint64_t spec_suffix_hits_total = 0ULL;
-    uint64_t spec_drafter_time_us = 0ULL;
-    uint64_t moe_gpu_time_us = 0ULL;
-    uint64_t moe_cpu_time_us = 0ULL;
-    uint64_t moe_cold_experts_total = 0ULL;
+    LlgMetrics llg{};
+    SpecMetrics spec{};
+    MoeMetrics moe{};
+};
+
+struct EngineMemorySnapshot {
+    uint64_t kv_swa_mapped_bytes = 0ULL;
+    uint64_t kv_global_mapped_bytes = 0ULL;
+    uint64_t kv_budget_bytes = 0ULL;
+    uint64_t graphs_reserved_bytes = 0ULL;
+    uint64_t persistent_scratch_bytes = 0ULL;
+    uint64_t pinned_staging_bytes = 0ULL;
+    uint64_t vram_moe_bytes = 0ULL;
+    uint64_t vram_drafter_bytes = 0ULL;
+    uint32_t moe_hot_experts = 0U;
+    uint32_t moe_total_experts = 0U;
 };
 
 using StepCallback = std::function<void(const StepEvent&)>;
@@ -185,21 +210,12 @@ class PipeAEngineFacade {
         (void)new_global_max_pages;
         return WARP_ERR_UNSUPPORTED;
     }
-    [[nodiscard]] virtual uint64_t kv_swa_mapped_bytes() const noexcept { return 0ULL; }
-    [[nodiscard]] virtual uint64_t kv_global_mapped_bytes() const noexcept { return 0ULL; }
-    [[nodiscard]] virtual uint64_t kv_budget_bytes() const noexcept { return 0ULL; }
-    [[nodiscard]] virtual uint64_t graphs_reserved_bytes() const noexcept { return 0ULL; }
-    [[nodiscard]] virtual uint64_t persistent_scratch_bytes() const noexcept { return 0ULL; }
-    [[nodiscard]] virtual uint64_t pinned_staging_bytes() const noexcept { return 0ULL; }
+    [[nodiscard]] virtual EngineMemorySnapshot memory_snapshot() const noexcept { return {}; }
     [[nodiscard]] virtual SchedulerConfig active_config() const noexcept { return {}; }
     [[nodiscard]] virtual std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept {
         return {0U, 0U};
     }
     [[nodiscard]] virtual warp::MoeArena* moe_arena() noexcept { return nullptr; }
-    [[nodiscard]] virtual uint64_t vram_moe_bytes() const noexcept { return 0ULL; }
-    [[nodiscard]] virtual uint32_t moe_hot_experts() const noexcept { return 0U; }
-    [[nodiscard]] virtual uint32_t moe_total_experts() const noexcept { return 0U; }
-    [[nodiscard]] virtual uint64_t vram_drafter_bytes() const noexcept { return 0ULL; }
     [[nodiscard]] virtual warp_speculative_mode_t active_speculative_mode() const noexcept {
         return WARP_SPECULATIVE_DISABLED;
     }

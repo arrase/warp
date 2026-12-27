@@ -628,8 +628,9 @@ def _validate_assistant_safetensors(assistant_root: Path, weight_map: dict[str, 
         if not shard_path.is_file():
             raise GoldenError(f"missing assistant safetensors shard: {shard_path}")
         try:
-            with safe_open(str(shard_path), framework="numpy"):
-                pass
+            with safe_open(str(shard_path), framework="numpy") as reader:
+                if not reader.keys():
+                    raise GoldenError(f"assistant safetensors file '{shard_path.name}' contains no tensors")
         except SafetensorError as exc:
             raise GoldenError(f"invalid assistant safetensors file '{shard_path.name}': {exc}") from exc
 
