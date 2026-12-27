@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
 namespace warp::kernels {
 namespace {
@@ -103,6 +104,18 @@ template <int kThreads> __device__ __forceinline__ float block_sum(float v) noex
     return result;
 }
 
+struct Float8 {
+    float4 lo;
+    float4 hi;
+};
+
+template <typename InputT>
+using PrenormCacheT = std::conditional_t<std::is_same_v<InputT, __nv_bfloat16>, uint4, Float8>;
+
+__device__ __forceinline__ float sum_sq_f4(float4 v) noexcept {
+    return fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
+}
+
 __device__ __forceinline__ float sum_sq_bf16_u4(uint4 v) noexcept {
     const float2 p0 = bf16x2_bits_to_f32x2(v.x);
     const float2 p1 = bf16x2_bits_to_f32x2(v.y);
@@ -114,6 +127,35 @@ __device__ __forceinline__ float sum_sq_bf16_u4(uint4 v) noexcept {
              fmaf(p1.x, p1.x,
                   fmaf(p1.y, p1.y,
                        fmaf(p2.x, p2.x, fmaf(p2.y, p2.y, fmaf(p3.x, p3.x, p3.y * p3.y)))))));
+}
+
+template <typename InputT>
+__device__ __forceinline__ PrenormCacheT<InputT> load_prenorm_vec8(const InputT* row,
+                                                                   int64_t vec_idx) noexcept {
+    if constexpr (std::is_same_v<InputT, __nv_bfloat16>) {
+        return reinterpret_cast<const uint4*>(row)[vec_idx];
+    } else {
+        const auto* f4 = reinterpret_cast<const float4*>(row);
+        return {f4[vec_idx * 2LL], f4[(vec_idx * 2LL) + 1LL]};
+    }
+}
+
+template <typename InputT>
+__device__ __forceinline__ float sum_sq_prenorm_vec8(PrenormCacheT<InputT> v) noexcept {
+    if constexpr (std::is_same_v<InputT, __nv_bfloat16>) {
+        return sum_sq_bf16_u4(v);
+    } else {
+        return sum_sq_f4(v.lo) + sum_sq_f4(v.hi);
+    }
+}
+
+template <typename InputT>
+__device__ __forceinline__ float load_input_scalar_f32(const InputT* row, int64_t idx) noexcept {
+    if constexpr (std::is_same_v<InputT, __nv_bfloat16>) {
+        return __bfloat162float(row[idx]);
+    } else {
+        return row[idx];
+    }
 }
 
 __device__ __forceinline__ float prenorm_combined_scale(float total_ss, int hidden_size,
@@ -151,28 +193,41 @@ __device__ __forceinline__ void load_scale_vec8(const void* scale_ptr, int64_t v
 }
 
 template <MoeScaleDtype kScaleDtype>
-__device__ __forceinline__ uint4 prenorm_scale_pack_u4(uint4 xv, float combined_scale,
+__device__ __forceinline__ uint4 prenorm_scale_pack_f8(Float8 xv, float combined_scale,
                                                        const void* router_scale,
                                                        int64_t vec_idx) noexcept {
-    const float2 x0 = bf16x2_bits_to_f32x2(xv.x);
-    const float2 x1 = bf16x2_bits_to_f32x2(xv.y);
-    const float2 x2 = bf16x2_bits_to_f32x2(xv.z);
-    const float2 x3 = bf16x2_bits_to_f32x2(xv.w);
-
     float4 s_lo{};
     float4 s_hi{};
     load_scale_vec8<kScaleDtype>(router_scale, vec_idx, s_lo, s_hi);
 
-    const float a0 = (x0.x * combined_scale) * s_lo.x;
-    const float a1 = (x0.y * combined_scale) * s_lo.y;
-    const float a2 = (x1.x * combined_scale) * s_lo.z;
-    const float a3 = (x1.y * combined_scale) * s_lo.w;
-    const float a4 = (x2.x * combined_scale) * s_hi.x;
-    const float a5 = (x2.y * combined_scale) * s_hi.y;
-    const float a6 = (x3.x * combined_scale) * s_hi.z;
-    const float a7 = (x3.y * combined_scale) * s_hi.w;
+    const float a0 = (xv.lo.x * combined_scale) * s_lo.x;
+    const float a1 = (xv.lo.y * combined_scale) * s_lo.y;
+    const float a2 = (xv.lo.z * combined_scale) * s_lo.z;
+    const float a3 = (xv.lo.w * combined_scale) * s_lo.w;
+    const float a4 = (xv.hi.x * combined_scale) * s_hi.x;
+    const float a5 = (xv.hi.y * combined_scale) * s_hi.y;
+    const float a6 = (xv.hi.z * combined_scale) * s_hi.z;
+    const float a7 = (xv.hi.w * combined_scale) * s_hi.w;
     return make_uint4(f32x2_to_bf16x2_bits(a0, a1), f32x2_to_bf16x2_bits(a2, a3),
                       f32x2_to_bf16x2_bits(a4, a5), f32x2_to_bf16x2_bits(a6, a7));
+}
+
+template <typename InputT, MoeScaleDtype kScaleDtype>
+__device__ __forceinline__ uint4 prenorm_scale_pack_vec8(PrenormCacheT<InputT> xv,
+                                                         float combined_scale,
+                                                         const void* router_scale,
+                                                         int64_t vec_idx) noexcept {
+    if constexpr (std::is_same_v<InputT, __nv_bfloat16>) {
+        const float2 x0 = bf16x2_bits_to_f32x2(xv.x);
+        const float2 x1 = bf16x2_bits_to_f32x2(xv.y);
+        const float2 x2 = bf16x2_bits_to_f32x2(xv.z);
+        const float2 x3 = bf16x2_bits_to_f32x2(xv.w);
+        return prenorm_scale_pack_f8<kScaleDtype>(
+            {make_float4(x0.x, x0.y, x1.x, x1.y), make_float4(x2.x, x2.y, x3.x, x3.y)},
+            combined_scale, router_scale, vec_idx);
+    } else {
+        return prenorm_scale_pack_f8<kScaleDtype>(xv, combined_scale, router_scale, vec_idx);
+    }
 }
 
 template <typename LogitT>
@@ -289,30 +344,30 @@ warp_topk_softmax_epilogue(const LogitT* logits_row, const void* per_expert_scal
 }
 
 // =========================================================================
-// 1. Pre-norm + router_scale + rsqrt(H) -> BF16
+// 1. Pre-norm + router_scale + rsqrt(H) -> BF16 (BF16 or FP32 residual)
 // =========================================================================
 
-template <MoeScaleDtype kScaleDtype>
+template <typename InputT, MoeScaleDtype kScaleDtype>
 __global__ void __launch_bounds__(kPrenormThreads)
-    moe_router_prenorm_scale_cached_kernel(const __nv_bfloat16* residual_bf16,
-                                           const void* router_scale, __nv_bfloat16* out_normed_bf16,
-                                           int hidden_size, float eps) {
+    moe_router_prenorm_scale_cached_kernel(const InputT* residual, const void* router_scale,
+                                           __nv_bfloat16* out_normed_bf16, int hidden_size,
+                                           float eps) {
     pdl_wait();
 
     const auto row = static_cast<size_t>(blockIdx.x);
     const size_t row_off = row * static_cast<size_t>(hidden_size);
     const int n_vecs = hidden_size / 8;
-    const auto* x_u4 = reinterpret_cast<const uint4*>(residual_bf16 + row_off);
+    const InputT* x_row = residual + row_off;
     auto* out_u4 = reinterpret_cast<uint4*>(out_normed_bf16 + row_off);
 
-    uint4 cache[kMaxCachedChunks];
+    PrenormCacheT<InputT> cache[kMaxCachedChunks];
     float ss = 0.0F;
 #pragma unroll
     for (int c = 0; c < kMaxCachedChunks; ++c) {
         const int idx = (c * kPrenormThreads) + static_cast<int>(threadIdx.x);
         if (idx < n_vecs) {
-            cache[c] = x_u4[idx];
-            ss += sum_sq_bf16_u4(cache[c]);
+            cache[c] = load_prenorm_vec8(x_row, idx);
+            ss += sum_sq_prenorm_vec8<InputT>(cache[c]);
         }
     }
 
@@ -323,59 +378,59 @@ __global__ void __launch_bounds__(kPrenormThreads)
     for (int c = 0; c < kMaxCachedChunks; ++c) {
         const int idx = (c * kPrenormThreads) + static_cast<int>(threadIdx.x);
         if (idx < n_vecs) {
-            out_u4[idx] =
-                prenorm_scale_pack_u4<kScaleDtype>(cache[c], combined_scale, router_scale, idx);
+            out_u4[idx] = prenorm_scale_pack_vec8<InputT, kScaleDtype>(cache[c], combined_scale,
+                                                                       router_scale, idx);
         }
     }
 
     pdl_launch_dependents();
 }
 
-template <MoeScaleDtype kScaleDtype>
+template <typename InputT, MoeScaleDtype kScaleDtype>
 __global__ void __launch_bounds__(kPrenormThreads)
-    moe_router_prenorm_scale_vec_kernel(const __nv_bfloat16* residual_bf16,
-                                        const void* router_scale, __nv_bfloat16* out_normed_bf16,
-                                        int hidden_size, float eps) {
+    moe_router_prenorm_scale_vec_kernel(const InputT* residual, const void* router_scale,
+                                        __nv_bfloat16* out_normed_bf16, int hidden_size,
+                                        float eps) {
     pdl_wait();
 
     const auto row = static_cast<size_t>(blockIdx.x);
     const size_t row_off = row * static_cast<size_t>(hidden_size);
     const int64_t n_vecs = static_cast<int64_t>(hidden_size) / 8LL;
-    const auto* x_u4 = reinterpret_cast<const uint4*>(residual_bf16 + row_off);
+    const InputT* x_row = residual + row_off;
     auto* out_u4 = reinterpret_cast<uint4*>(out_normed_bf16 + row_off);
 
     float ss = 0.0F;
     for (int64_t idx = static_cast<int64_t>(threadIdx.x); idx < n_vecs; idx += kPrenormThreads) {
-        ss += sum_sq_bf16_u4(x_u4[idx]);
+        ss += sum_sq_prenorm_vec8<InputT>(load_prenorm_vec8(x_row, idx));
     }
 
     const float total_ss = block_sum<kPrenormThreads>(ss);
     const float combined_scale = prenorm_combined_scale(total_ss, hidden_size, eps);
 
     for (int64_t idx = static_cast<int64_t>(threadIdx.x); idx < n_vecs; idx += kPrenormThreads) {
-        out_u4[idx] =
-            prenorm_scale_pack_u4<kScaleDtype>(x_u4[idx], combined_scale, router_scale, idx);
+        out_u4[idx] = prenorm_scale_pack_vec8<InputT, kScaleDtype>(
+            load_prenorm_vec8(x_row, idx), combined_scale, router_scale, idx);
     }
 
     pdl_launch_dependents();
 }
 
-template <MoeScaleDtype kScaleDtype>
+template <typename InputT, MoeScaleDtype kScaleDtype>
 __global__ void __launch_bounds__(kPrenormThreads)
-    moe_router_prenorm_scale_scalar_kernel(const __nv_bfloat16* residual_bf16,
-                                           const void* router_scale, __nv_bfloat16* out_normed_bf16,
-                                           int hidden_size, float eps) {
+    moe_router_prenorm_scale_scalar_kernel(const InputT* residual, const void* router_scale,
+                                           __nv_bfloat16* out_normed_bf16, int hidden_size,
+                                           float eps) {
     pdl_wait();
 
     const auto row = static_cast<size_t>(blockIdx.x);
     const size_t row_off = row * static_cast<size_t>(hidden_size);
-    const __nv_bfloat16* x_row = residual_bf16 + row_off;
+    const InputT* x_row = residual + row_off;
     __nv_bfloat16* out_row = out_normed_bf16 + row_off;
 
     const auto hidden_i64 = static_cast<int64_t>(hidden_size);
     float ss = 0.0F;
     for (int64_t i = static_cast<int64_t>(threadIdx.x); i < hidden_i64; i += kPrenormThreads) {
-        const float v = __bfloat162float(x_row[i]);
+        const float v = load_input_scalar_f32(x_row, i);
         ss = fmaf(v, v, ss);
     }
 
@@ -384,30 +439,57 @@ __global__ void __launch_bounds__(kPrenormThreads)
 
     for (int64_t i = static_cast<int64_t>(threadIdx.x); i < hidden_i64; i += kPrenormThreads) {
         const float s = load_scale_elem(router_scale, kScaleDtype, i);
-        const float v = (__bfloat162float(x_row[i]) * combined_scale) * s;
+        const float v = (load_input_scalar_f32(x_row, i) * combined_scale) * s;
         out_row[i] = __float2bfloat16_rn(v);
     }
 
     pdl_launch_dependents();
 }
 
-template <MoeScaleDtype kScaleDtype>
-[[nodiscard]] warp_status_t
-dispatch_prenorm_scale(const __nv_bfloat16* residual_bf16, const void* router_scale,
-                       __nv_bfloat16* out_normed_bf16, int64_t m, int hidden_size, float eps,
-                       bool vec_ok, cudaStream_t stream) noexcept {
+template <typename InputT, MoeScaleDtype kScaleDtype>
+[[nodiscard]] warp_status_t dispatch_prenorm_scale(const InputT* residual, const void* router_scale,
+                                                   __nv_bfloat16* out_normed_bf16, int64_t m,
+                                                   int hidden_size, float eps, bool vec_ok,
+                                                   cudaStream_t stream) noexcept {
     const dim3 grid(static_cast<uint32_t>(m));
     const dim3 block(kPrenormThreads);
     if (vec_ok && hidden_size <= kCachedMaxHidden) {
-        return launch_pdl(moe_router_prenorm_scale_cached_kernel<kScaleDtype>, grid, block, 0U,
-                          stream, residual_bf16, router_scale, out_normed_bf16, hidden_size, eps);
+        return launch_pdl(moe_router_prenorm_scale_cached_kernel<InputT, kScaleDtype>, grid, block,
+                          0U, stream, residual, router_scale, out_normed_bf16, hidden_size, eps);
     }
     if (vec_ok) {
-        return launch_pdl(moe_router_prenorm_scale_vec_kernel<kScaleDtype>, grid, block, 0U, stream,
-                          residual_bf16, router_scale, out_normed_bf16, hidden_size, eps);
+        return launch_pdl(moe_router_prenorm_scale_vec_kernel<InputT, kScaleDtype>, grid, block, 0U,
+                          stream, residual, router_scale, out_normed_bf16, hidden_size, eps);
     }
-    return launch_pdl(moe_router_prenorm_scale_scalar_kernel<kScaleDtype>, grid, block, 0U, stream,
-                      residual_bf16, router_scale, out_normed_bf16, hidden_size, eps);
+    return launch_pdl(moe_router_prenorm_scale_scalar_kernel<InputT, kScaleDtype>, grid, block, 0U,
+                      stream, residual, router_scale, out_normed_bf16, hidden_size, eps);
+}
+
+template <typename InputT>
+[[nodiscard]] warp_status_t
+dispatch_prenorm_scale_entry(const InputT* residual, const void* router_scale,
+                             MoeScaleDtype router_scale_dtype, __nv_bfloat16* out_normed_bf16,
+                             int64_t m, int64_t hidden_size, float eps,
+                             cudaStream_t stream) noexcept {
+    if (residual == nullptr || router_scale == nullptr || out_normed_bf16 == nullptr || m <= 0LL ||
+        m > kMaxGridRows || hidden_size <= 0LL ||
+        hidden_size > static_cast<int64_t>(std::numeric_limits<int>::max()) ||
+        !is_valid_scale_dtype(router_scale_dtype) || !std::isfinite(eps) || eps < 0.0F ||
+        !is_aligned(residual, alignof(InputT)) ||
+        !is_aligned(out_normed_bf16, alignof(__nv_bfloat16)) ||
+        !is_aligned(router_scale, scale_align_bytes(router_scale_dtype))) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    const int h = static_cast<int>(hidden_size);
+    const bool vec_ok = ((h % 8) == 0) && is_aligned_16(residual) &&
+                        is_aligned_16(out_normed_bf16) && is_aligned_16(router_scale);
+    if (router_scale_dtype == MoeScaleDtype::BF16) {
+        return dispatch_prenorm_scale<InputT, MoeScaleDtype::BF16>(
+            residual, router_scale, out_normed_bf16, m, h, eps, vec_ok, stream);
+    }
+    return dispatch_prenorm_scale<InputT, MoeScaleDtype::F32>(
+        residual, router_scale, out_normed_bf16, m, h, eps, vec_ok, stream);
 }
 
 // =========================================================================
@@ -472,25 +554,16 @@ warp_status_t moe_router_prenorm_scale_bf16(const __nv_bfloat16* residual_bf16,
                                             __nv_bfloat16* out_normed_bf16, int64_t m,
                                             int64_t hidden_size, float eps,
                                             cudaStream_t stream) noexcept {
-    if (residual_bf16 == nullptr || router_scale == nullptr || out_normed_bf16 == nullptr ||
-        m <= 0LL || m > kMaxGridRows || hidden_size <= 0LL ||
-        hidden_size > static_cast<int64_t>(std::numeric_limits<int>::max()) ||
-        !is_valid_scale_dtype(router_scale_dtype) || !std::isfinite(eps) || eps < 0.0F ||
-        !is_aligned(residual_bf16, alignof(__nv_bfloat16)) ||
-        !is_aligned(out_normed_bf16, alignof(__nv_bfloat16)) ||
-        !is_aligned(router_scale, scale_align_bytes(router_scale_dtype))) {
-        return WARP_ERR_INVALID_ARG;
-    }
+    return dispatch_prenorm_scale_entry(residual_bf16, router_scale, router_scale_dtype,
+                                        out_normed_bf16, m, hidden_size, eps, stream);
+}
 
-    const int h = static_cast<int>(hidden_size);
-    const bool vec_ok = ((h % 8) == 0) && is_aligned_16(residual_bf16) &&
-                        is_aligned_16(out_normed_bf16) && is_aligned_16(router_scale);
-    if (router_scale_dtype == MoeScaleDtype::BF16) {
-        return dispatch_prenorm_scale<MoeScaleDtype::BF16>(
-            residual_bf16, router_scale, out_normed_bf16, m, h, eps, vec_ok, stream);
-    }
-    return dispatch_prenorm_scale<MoeScaleDtype::F32>(residual_bf16, router_scale, out_normed_bf16,
-                                                      m, h, eps, vec_ok, stream);
+warp_status_t moe_router_prenorm_scale_f32(const float* x_f32, const void* router_scale,
+                                           MoeScaleDtype scale_dtype, __nv_bfloat16* out_bf16,
+                                           int64_t m, int32_t hidden_size, float eps,
+                                           cudaStream_t stream) noexcept {
+    return dispatch_prenorm_scale_entry(x_f32, router_scale, scale_dtype, out_bf16, m,
+                                        static_cast<int64_t>(hidden_size), eps, stream);
 }
 
 warp_status_t moe_router_topk_softmax_f32(const __nv_bfloat16* logits_bf16,

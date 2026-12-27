@@ -16,6 +16,7 @@ add_library(warp_kernels_dense_int4 STATIC
   rmsnorm.cu
   residual_norm_scale.cu
   prenorm_residual.cu
+  parallel_ffn_norm.cu
   geglu.cu
   swiglu.cu
   rope.cu

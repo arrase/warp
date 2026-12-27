@@ -828,6 +828,14 @@ pub struct warp_engine_metrics_t {
     pub host_parked_peak_bytes: u64,
     pub refused_capacity_total: u64,
     pub vram_moe_bytes: u64,
+    pub spec_draft_tokens_total: u64,
+    pub spec_accepted_tokens_total: u64,
+    pub spec_verify_steps_total: u64,
+    pub spec_suffix_hits_total: u64,
+    pub spec_drafter_time_us: u64,
+    pub moe_gpu_time_us: u64,
+    pub moe_cpu_time_us: u64,
+    pub moe_cold_experts_total: u64,
 }
 
 impl Default for warp_engine_metrics_t {
@@ -840,7 +848,7 @@ impl Default for warp_engine_metrics_t {
 }
 
 const _: () =
-    assert!(size_of::<warp_engine_metrics_t>() == 304 && align_of::<warp_engine_metrics_t>() == 8);
+    assert!(size_of::<warp_engine_metrics_t>() == 368 && align_of::<warp_engine_metrics_t>() == 8);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -879,6 +887,7 @@ pub struct warp_feasibility_model_spec_t {
     pub moe_layers: u32,
     pub moe_num_experts: u32,
     pub moe_blob_stride_bytes: u64,
+    pub vram_drafter_bytes: u64,
 }
 
 impl Default for warp_feasibility_model_spec_t {
@@ -891,7 +900,7 @@ impl Default for warp_feasibility_model_spec_t {
 }
 
 const _: () = assert!(
-    size_of::<warp_feasibility_model_spec_t>() == 160
+    size_of::<warp_feasibility_model_spec_t>() == 168
         && align_of::<warp_feasibility_model_spec_t>() == 8
 );
 

@@ -3,6 +3,7 @@
 #include "warp.h"
 #include "warp/sampling/sampling_types.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -47,6 +48,28 @@ struct ForcedScoreRowOutput {
 static_assert(std::is_trivially_copyable_v<ForcedScoreRowOutput>);
 static_assert(sizeof(ForcedScoreRowOutput) == 16U);
 
+enum class SpecRejectMode : uint8_t {
+    PointMass = 0U,
+    FullDistribution = 1U,
+};
+
+struct SpecVerifyRowParams {
+    DeviceSamplingRowParams sample_params{};
+    int32_t draft_token_id = -1; // >= 0 for draft rows 0..K-1, -1 for trailing bonus row K
+    const float* d_draft_logits = nullptr; // optional [vocab_size] FP32 drafter logits
+    float draft_temperature = 1.0F;
+    uint8_t reject_mode = 0U; // SpecRejectMode (0 = PointMass, 1 = FullDistribution)
+    uint8_t forced_mode = 0U; // 0 = Normal, 1 = ForceZeroAccept, 2 = ForceFullAccept
+};
+static_assert(std::is_trivially_copyable_v<SpecVerifyRowParams>);
+
+struct SpecVerifyRowOutput {
+    SamplingTokenResult token_result{};
+    uint8_t accepted = 0U; // 1 if draft_token_id accepted, 0 if rejected or bonus row
+    std::array<uint8_t, 3> reserved{};
+};
+static_assert(std::is_trivially_copyable_v<SpecVerifyRowOutput>);
+
 #if defined(__CUDACC__) || defined(WARP_KERNELS_CUDA_API)
 
 // Returns the 256 B-aligned device scratch workspace size (bytes) required for up to max_rows
@@ -81,6 +104,17 @@ sample_post_lm_head_fused_f32(float* logits, const DeviceSamplingRowParams* d_ro
 forced_target_logprobs_f32(const float* logits, const int32_t* d_target_ids,
                            ForcedScoreRowOutput* d_out, void* scratch, size_t scratch_bytes,
                            int rows, int vocab_size, float softcap, cudaStream_t stream) noexcept;
+
+// GPU lossless speculative verification & residual resampling kernel:
+// applies optional softcap, sparse logit_bias, and per-row bitmask BEFORE computing argmax (T = 0)
+// or renormalized target probabilities p'_r (T > 0), verifies each draft row independently in
+// PointMass or FullDistribution mode (or samples directly on bonus / ForceZeroAccept rows), and
+// emits exact post-mask target logprob & top_logprobs (zero grammar-forbidden leaks).
+// Uses the same scratch size as sampling_scratch_bytes(rows).
+[[nodiscard]] warp_status_t speculative_verify_and_resample_f32(
+    float* logits, const SpecVerifyRowParams* d_row_params, const LogitBiasEntry* d_bias_entries,
+    SpecVerifyRowOutput* d_results, void* scratch, size_t scratch_bytes, int rows, int vocab_size,
+    uint32_t max_top_logprobs, float softcap, cudaStream_t stream) noexcept;
 
 #endif
 

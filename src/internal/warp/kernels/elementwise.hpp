@@ -81,6 +81,64 @@ residual_add_rmsnorm_scale(float* x_residual, const __nv_bfloat16* mlp_out, cons
     WarpElemDType next_w_dtype, __nv_bfloat16* next_out, int64_t rows, int hidden_dim, float eps,
     cudaStream_t stream) noexcept;
 
+// Fused parallel-FFN entry over an FP32 residual [rows, hidden_dim]: reads x_residual_f32 once,
+// computes inv_rms = 1 / sqrt(mean(x^2) + eps) once, and writes:
+//   - out_pre_ffw_1   = bf16(x * inv_rms * (weight_offset + w_pre_ffw_1))
+//   - out_pre_ffw_2   = bf16(x * inv_rms * (weight_offset + w_pre_ffw_2))
+//   - out_router_bf16 = bf16(x * inv_rms * (1 / sqrt(hidden_dim)) * w_router_scale)
+// All weight pointers support WarpElemDType::{BF16, F32, F16}.
+struct ParallelFfnInputsF32Params {
+    const float* x_residual_f32 = nullptr;
+    const void* w_pre_ffw_1 = nullptr;
+    WarpElemDType w_pre_ffw_1_dtype = WarpElemDType::BF16;
+    const void* w_pre_ffw_2 = nullptr;
+    WarpElemDType w_pre_ffw_2_dtype = WarpElemDType::BF16;
+    const void* w_router_scale = nullptr;
+    WarpElemDType w_router_scale_dtype = WarpElemDType::F32;
+    __nv_bfloat16* out_pre_ffw_1 = nullptr;
+    __nv_bfloat16* out_pre_ffw_2 = nullptr;
+    __nv_bfloat16* out_router_bf16 = nullptr;
+    int64_t rows = 0LL;
+    int hidden_dim = 0;
+    float eps = 1.0e-6F;
+    float weight_offset = 0.0F;
+};
+
+// Fused parallel-FFN exit over an FP32 residual [rows, hidden_dim]:
+//   n1 = rmsnorm_f32(h_branch_1, w_post_1, eps)
+//   n2 = rmsnorm_f32(h_branch_2, w_post_2, eps)
+//   x_residual_f32 = (x_residual_f32 + rmsnorm_f32(n1 + n2, w_post_ffw, eps)) * layer_scalar
+// When next_input_w != nullptr && next_out != nullptr, simultaneously writes:
+//   next_out = bf16(rmsnorm_f32(x_residual_f32, next_input_w, eps))
+// When both next_input_w and next_out are nullptr, skips the next-layer norm.
+// All weight and scalar pointers support WarpElemDType::{BF16, F32, F16}.
+struct ParallelFfnMergeParams {
+    float* x_residual_f32 = nullptr;
+    const __nv_bfloat16* h_branch_1 = nullptr;
+    const __nv_bfloat16* h_branch_2 = nullptr;
+    const void* w_post_1 = nullptr;
+    const void* w_post_2 = nullptr;
+    const void* w_post_ffw = nullptr;
+    const void* layer_scalar = nullptr;
+    const void* next_input_w = nullptr;
+    __nv_bfloat16* next_out = nullptr;
+    int64_t rows = 0LL;
+    int hidden_dim = 0;
+    float eps = 1.0e-6F;
+    WarpElemDType w_post_1_dtype = WarpElemDType::BF16;
+    WarpElemDType w_post_2_dtype = WarpElemDType::BF16;
+    WarpElemDType w_post_ffw_dtype = WarpElemDType::BF16;
+    WarpElemDType layer_scalar_dtype = WarpElemDType::BF16;
+    WarpElemDType next_input_w_dtype = WarpElemDType::BF16;
+};
+
+[[nodiscard]] warp_status_t parallel_ffn_inputs_f32(const ParallelFfnInputsF32Params& params,
+                                                    cudaStream_t stream) noexcept;
+
+[[nodiscard]] warp_status_t
+parallel_ffn_merge_residual_scale_next_norm(const ParallelFfnMergeParams& params,
+                                            cudaStream_t stream) noexcept;
+
 [[nodiscard]] warp_status_t geglu_bf16(const __nv_bfloat16* gate_up, __nv_bfloat16* out,
                                        int64_t rows, int ffn_dim, cudaStream_t stream) noexcept;
 

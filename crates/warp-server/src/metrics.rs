@@ -308,6 +308,55 @@ fn append_engine_metrics(out: &mut String, m: &sys::warp_engine_metrics_t) {
         "counter",
         m.refused_capacity_total,
     );
+    write_metric_u64(out, "warp_engine_vram_moe_bytes", "gauge", m.vram_moe_bytes);
+    write_metric_u64(
+        out,
+        "warp_engine_spec_draft_tokens_total",
+        "counter",
+        m.spec_draft_tokens_total,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_spec_accepted_tokens_total",
+        "counter",
+        m.spec_accepted_tokens_total,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_spec_verify_steps_total",
+        "counter",
+        m.spec_verify_steps_total,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_spec_suffix_hits_total",
+        "counter",
+        m.spec_suffix_hits_total,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_spec_drafter_time_us_total",
+        "counter",
+        m.spec_drafter_time_us,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_moe_gpu_time_us_total",
+        "counter",
+        m.moe_gpu_time_us,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_moe_cpu_time_us_total",
+        "counter",
+        m.moe_cpu_time_us,
+    );
+    write_metric_u64(
+        out,
+        "warp_engine_moe_cold_experts_total",
+        "counter",
+        m.moe_cold_experts_total,
+    );
 }
 
 fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
@@ -442,6 +491,36 @@ fn append_model_metrics(out: &mut String, models: &[ModelQueryEntry]) {
             out,
             "warp_model_max_context_tokens{{model=\"{label}\"}} {}",
             model.max_context_tokens
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_vram_moe_bytes gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_vram_moe_bytes{{model=\"{label}\"}} {}",
+            model.vram_moe_bytes
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_moe_hot_experts gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_moe_hot_experts{{model=\"{label}\"}} {}",
+            model.moe_hot_experts
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE warp_model_moe_total_experts gauge");
+    for model in models {
+        let label = escape_label(&model.model_id);
+        let _ = writeln!(
+            out,
+            "warp_model_moe_total_experts{{model=\"{label}\"}} {}",
+            model.moe_total_experts
         );
     }
 }

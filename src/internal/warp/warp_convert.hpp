@@ -14,6 +14,8 @@
 
 namespace warp {
 
+inline constexpr std::string_view kSectionDrafterMtp = "drafter/mtp";
+
 enum class Nvfp4QuantMethod : uint8_t {
     Auto = 0U,
     Rtn,
@@ -112,6 +114,9 @@ struct ConvertOptions {
     Fp8QuantMethod fp8_method = Fp8QuantMethod::Auto;
     int32_t device_index = 0;
     bool fuse_gate_up = true;
+    std::filesystem::path drafter_dir;
+    std::string drafter_repo;
+    std::string drafter_revision;
 };
 
 struct ConvertSummary {

@@ -153,7 +153,7 @@ namespace detail {
 [[nodiscard]] inline MoeNvfp4TileScratchLayout
 moe_nvfp4_tile_scratch_layout(int64_t m, int32_t num_experts, int32_t top_k, int64_t hidden_size,
                               int64_t intermediate_size, int sm_count) noexcept {
-    constexpr int64_t kMaxDim = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+    constexpr auto kMaxDim = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
     if (m <= 0LL || num_experts <= 0 || num_experts > kMoeMaxExperts || top_k <= 0 ||
         top_k > num_experts || top_k > kMoeMaxTopK || hidden_size <= 0LL || hidden_size > kMaxDim ||
         (hidden_size % kNvfp4GemmRowAlign) != 0LL || intermediate_size <= 0LL ||
@@ -218,10 +218,9 @@ moe_nvfp4_tile_scratch_layout(int64_t m, int32_t num_experts, int32_t top_k, int
                                         lay.inter_bf16_offset)) {
         return {};
     }
-    if (lay.partial_bytes > 0U) {
-        if (!detail::moe_nvfp4_append_slice(cursor, lay.partial_bytes, 1U, lay.partial_offset)) {
-            return {};
-        }
+    if (lay.partial_bytes > 0U &&
+        !detail::moe_nvfp4_append_slice(cursor, lay.partial_bytes, 1U, lay.partial_offset)) {
+        return {};
     }
 
     lay.total_bytes = cursor;
@@ -231,7 +230,7 @@ moe_nvfp4_tile_scratch_layout(int64_t m, int32_t num_experts, int32_t top_k, int
 [[nodiscard]] inline MoeNvfp4TileScratchLayout
 moe_nvfp4_tile_proj_scratch_layout(int64_t m, int32_t num_experts, int32_t top_k, int64_t n_dim,
                                    int64_t k_dim, int sm_count) noexcept {
-    constexpr int64_t kMaxDim = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+    constexpr auto kMaxDim = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
     if (m <= 0LL || num_experts <= 0 || num_experts > kMoeMaxExperts || top_k <= 0 ||
         top_k > num_experts || top_k > kMoeMaxTopK || n_dim <= 0LL || n_dim > kMaxDim ||
         (n_dim % kNvfp4GemmRowAlign) != 0LL || k_dim <= 0LL || k_dim > kMaxDim ||
@@ -273,10 +272,9 @@ moe_nvfp4_tile_proj_scratch_layout(int64_t m, int32_t num_experts, int32_t top_k
         !detail::moe_nvfp4_append_slice(cursor, 1U, sizeof(int32_t), lay.num_items_offset)) {
         return {};
     }
-    if (partial_bytes > 0U) {
-        if (!detail::moe_nvfp4_append_slice(cursor, partial_bytes, 1U, lay.partial_offset)) {
-            return {};
-        }
+    if (partial_bytes > 0U &&
+        !detail::moe_nvfp4_append_slice(cursor, partial_bytes, 1U, lay.partial_offset)) {
+        return {};
     }
 
     lay.total_bytes = cursor;
@@ -287,8 +285,8 @@ moe_nvfp4_tile_proj_scratch_layout(int64_t m, int32_t num_experts, int32_t top_k
 moe_nvfp4_grouped_scratch_layout(int64_t m, int32_t num_experts, int32_t top_k, int64_t hidden_size,
                                  int64_t intermediate_size, int32_t block_m,
                                  MoeNvfp4GroupedMode mode) noexcept {
-    constexpr int64_t kMaxDim = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
-    if (m <= 0LL || num_experts <= 0 || num_experts > kMoeMaxExperts || top_k <= 0 ||
+    if (constexpr auto kMaxDim = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+        m <= 0LL || num_experts <= 0 || num_experts > kMoeMaxExperts || top_k <= 0 ||
         top_k > num_experts || top_k > kMoeMaxTopK || hidden_size <= 0LL || hidden_size > kMaxDim ||
         (hidden_size % kNvfp4GemmRowAlign) != 0LL || intermediate_size <= 0LL ||
         intermediate_size > (kMaxDim / 2LL) || (intermediate_size % kNvfp4GemmRowAlign) != 0LL ||

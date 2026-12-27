@@ -55,6 +55,28 @@ struct SequenceKvState {
     uint64_t cow_reallocations = 0ULL;
 };
 
+struct SpeculativeKvSnapshot {
+    struct SwaSlotRecord {
+        int32_t logical_block = -1;
+        int32_t ring_idx = -1;
+        int32_t prev_logical = -1;
+        std::vector<uint32_t> prev_block_ids;
+    };
+
+    int base_kv_len = 0;
+    int speculative_kv_len = 0;
+    int prev_global_blocks = 0;
+    bool active = false;
+    std::vector<SwaSlotRecord> swa_slots;
+};
+
+struct PrefixCacheGeometry {
+    int align_tokens = 64;
+    int swa_blocks_per_super = 0;
+    int global_blocks_per_super = 0;
+    int swa_ring_blocks = 0;
+};
+
 struct PrefixCacheStats {
     size_t global_cached_groups = 0U;
     size_t global_pinned_groups = 0U;
@@ -62,6 +84,9 @@ struct PrefixCacheStats {
     size_t swa_cached_groups = 0U;
     size_t swa_pinned_groups = 0U;
     size_t swa_lru_groups = 0U;
+    size_t swa_pinned_blocks = 0U;
+    size_t global_pinned_blocks = 0U;
+    size_t pinned_blocks = 0U;
     uint64_t swa_evictions = 0ULL;
     uint64_t global_evictions = 0ULL;
 };
@@ -86,6 +111,25 @@ class PrefixCache {
     // Guarantees shared blocks (ref_count > 1) are never mutated in-place (Static Ring + CoW).
     [[nodiscard]] warp_status_t allocate_blocks_for_range(SequenceKvState& seq, int start_pos,
                                                           int count);
+
+    // Returns true iff the SWA ring satisfies the speculative anti-overwrite invariant:
+    // swa_ring_capacity_tokens >= swa_window_size + nt + swa_block_tokens (for swa_layers > 0 and
+    // nt > 1).
+    [[nodiscard]] bool supports_speculative_nt(int nt) const noexcept;
+
+    // Captures a rollback snapshot, enforces the SWA ring anti-overwrite invariant for speculative
+    // nt > 1, and allocates KV blocks for [base_kv_len, base_kv_len + nt).
+    [[nodiscard]] warp_status_t allocate_speculative_range(SequenceKvState& seq, int base_kv_len,
+                                                           int nt,
+                                                           SpeculativeKvSnapshot& out_snapshot);
+
+    // Transactionally rolls back uncommitted speculative KV allocations beyond `committed_kv_len`
+    // (where snapshot.base_kv_len <= committed_kv_len <= snapshot.speculative_kv_len), releasing
+    // every newly allocated Global and SWA block strictly beyond committed_kv_len and restoring
+    // seq.swa_ring_logical_blocks cleanly across ring wraps and CoW splits.
+    [[nodiscard]] warp_status_t rollback_range(SequenceKvState& seq,
+                                               const SpeculativeKvSnapshot& snapshot,
+                                               int committed_kv_len) noexcept;
 
     // Publishes completed align_tokens-aligned Global & live-window SWA super-blocks.
     [[nodiscard]] warp_status_t publish_prefix_blocks(SequenceKvState& seq,
@@ -120,18 +164,12 @@ class PrefixCache {
     [[nodiscard]] size_t reclaimable_unpinned_swa_blocks() const noexcept;
     [[nodiscard]] size_t reclaimable_unpinned_global_blocks() const noexcept;
     [[nodiscard]] size_t reclaimable_unpinned_blocks() const noexcept;
-    [[nodiscard]] size_t pinned_swa_blocks() const noexcept;
-    [[nodiscard]] size_t pinned_global_blocks() const noexcept;
-    [[nodiscard]] size_t pinned_blocks() const noexcept;
 
     [[nodiscard]] const PrefixCacheConfig& config() const noexcept { return config_; }
-    [[nodiscard]] int align_tokens() const noexcept { return align_tokens_; }
-    [[nodiscard]] int swa_blocks_per_super() const noexcept { return swa_blocks_per_super_; }
-    [[nodiscard]] int global_blocks_per_super() const noexcept { return global_blocks_per_super_; }
-    [[nodiscard]] int swa_ring_blocks() const noexcept { return swa_ring_blocks_; }
+    [[nodiscard]] const PrefixCacheGeometry& geometry() const noexcept { return geometry_; }
+    [[nodiscard]] int align_tokens() const noexcept { return geometry_.align_tokens; }
+    [[nodiscard]] int swa_ring_blocks() const noexcept { return geometry_.swa_ring_blocks; }
     [[nodiscard]] PrefixCacheStats stats() const noexcept;
-    [[nodiscard]] KvArena& swa_arena() noexcept { return swa_arena_; }
-    [[nodiscard]] KvArena& global_arena() noexcept { return global_arena_; }
     [[nodiscard]] const KvArena& swa_arena() const noexcept { return swa_arena_; }
     [[nodiscard]] const KvArena& global_arena() const noexcept { return global_arena_; }
 
@@ -152,10 +190,7 @@ class PrefixCache {
     PrefixCacheConfig config_{};
     KvArena& swa_arena_;
     KvArena& global_arena_;
-    int align_tokens_ = 64;
-    int swa_blocks_per_super_ = 0;
-    int global_blocks_per_super_ = 0;
-    int swa_ring_blocks_ = 0;
+    PrefixCacheGeometry geometry_{};
 
     GroupMap global_map_;
     LruList global_lru_;

@@ -208,6 +208,7 @@ impl MultiModelMockBackend {
                 host_mlocked_bytes: 0,
                 host_parked_bytes: 0,
                 is_mlocked: false,
+                ..Default::default()
             },
             ModelQueryEntry {
                 model_id: CLASSIFY_MODEL_ID.to_owned(),
@@ -224,6 +225,7 @@ impl MultiModelMockBackend {
                 host_mlocked_bytes: 2_585_356_288,
                 host_parked_bytes: 2_585_356_288,
                 is_mlocked: true,
+                ..Default::default()
             },
         ];
 

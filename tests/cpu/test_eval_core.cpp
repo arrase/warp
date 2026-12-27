@@ -2293,5 +2293,246 @@ TEST(EvalCoreEceGateTest, RunsClassifyDatasetCAbiPayloadSerializationAndZeroLeak
     }
 }
 
+TEST(EvalCoreCliTest, ParsesSpeculativeModeMoeVramBudgetAndRefChunkSize) {
+    EXPECT_NE(eval_cli_usage().find("--speculative"), std::string_view::npos);
+    EXPECT_NE(eval_cli_usage().find("--moe-vram-budget"), std::string_view::npos);
+    EXPECT_NE(eval_cli_usage().find("--ref-chunk-size"), std::string_view::npos);
+
+    EXPECT_EQ(speculative_mode_name(WARP_SPECULATIVE_AUTO), "auto");
+    EXPECT_EQ(speculative_mode_name(WARP_SPECULATIVE_ENABLED), "enabled");
+    EXPECT_EQ(speculative_mode_name(WARP_SPECULATIVE_SUFFIX_ONLY), "suffix_only");
+    EXPECT_EQ(speculative_mode_name(WARP_SPECULATIVE_DISABLED), "disabled");
+
+    // Underscore and spec aliases for --mode.
+    EXPECT_EQ(parse_eval_mode("ppl_gate"), EvalMode::PplGate);
+    EXPECT_EQ(parse_eval_mode("forced_score"), EvalMode::ForcedScore);
+    EXPECT_EQ(parse_eval_mode("forced_score_agreement"), EvalMode::ForcedScore);
+    EXPECT_EQ(parse_eval_mode("distribution_agreement"), EvalMode::DistributionAgreement);
+
+    // Speculative modes forwarded to both SchedulerConfig and warp_model_config_t.
+    const std::array<std::pair<std::string_view, warp_speculative_mode_t>, 5> kSpecCases{{
+        {"auto", WARP_SPECULATIVE_AUTO},
+        {"enabled", WARP_SPECULATIVE_ENABLED},
+        {"suffix_only", WARP_SPECULATIVE_SUFFIX_ONLY},
+        {"suffix-only", WARP_SPECULATIVE_SUFFIX_ONLY},
+        {"disabled", WARP_SPECULATIVE_DISABLED},
+    }};
+    for (const auto& [text, expected] : kSpecCases) {
+        const auto args = std::to_array<std::string_view>(
+            {"--file", "m.warp", "--tokens", "2,3,4", "--speculative", text});
+        const EvalCliParseResult res = parse_eval_cli_args(args);
+        ASSERT_TRUE(res.ok()) << text << ": " << res.error;
+        EXPECT_EQ(res.options.runtime.speculative, expected);
+        EXPECT_EQ(make_scheduler_config(res.options).speculative, expected);
+        EXPECT_EQ(make_model_config(res.options, "eval_model", "m.warp").speculative,
+                  static_cast<uint32_t>(expected));
+    }
+
+    // Byte size parser (raw bytes and case-insensitive KiB/MiB/GiB) forwarded over C-ABI.
+    const std::array<std::pair<std::string_view, uint64_t>, 5> kBudgetCases{{
+        {"0", 0ULL},
+        {"8589934592", 8589934592ULL},
+        {"512MiB", 512ULL * 1024ULL * 1024ULL},
+        {"6gib", 6ULL * 1024ULL * 1024ULL * 1024ULL},
+        {"16KiB", 16ULL * 1024ULL},
+    }};
+    for (const auto& [text, expected_bytes] : kBudgetCases) {
+        const auto args = std::to_array<std::string_view>(
+            {"--file", "m.warp", "--tokens", "2,3,4", "--moe-vram-budget", text});
+        const EvalCliParseResult res = parse_eval_cli_args(args);
+        ASSERT_TRUE(res.ok()) << text << ": " << res.error;
+        EXPECT_EQ(res.options.runtime.moe_vram_budget_bytes, expected_bytes);
+        EXPECT_EQ(make_scheduler_config(res.options).moe_vram_budget_bytes, expected_bytes);
+        EXPECT_EQ(make_model_config(res.options, "eval_model", "m.warp").moe_vram_budget_bytes,
+                  expected_bytes);
+    }
+
+    // --ref-chunk-size and paired --chunk-sizes 1,512 allow forced-score without --golden.
+    {
+        const auto args = std::to_array<std::string_view>({
+            "--file",
+            "m.warp",
+            "--mode",
+            "forced_score_agreement",
+            "--tokens",
+            "2,3,4,5",
+            "--chunk-sizes",
+            "1",
+            "--ref-chunk-size",
+            "512",
+            "--moe-vram-budget",
+            "4GiB",
+        });
+        const EvalCliParseResult res = parse_eval_cli_args(args);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_EQ(res.options.mode, EvalMode::ForcedScore);
+        EXPECT_EQ(res.options.runtime.chunk_sizes, (std::vector<int>{1}));
+        EXPECT_EQ(res.options.runtime.ref_chunk_size, 512);
+        EXPECT_EQ(make_scheduler_config(res.options).max_chunk_tokens, 512);
+        EXPECT_EQ(make_model_config(res.options, "eval_model", "m.warp").max_chunk_tokens, 512U);
+    }
+    {
+        const auto args = std::to_array<std::string_view>({
+            "--file",
+            "m.warp",
+            "--mode",
+            "forced-score",
+            "--tokens",
+            "2,3,4,5",
+            "--chunk-sizes",
+            "1,512",
+        });
+        const EvalCliParseResult res = parse_eval_cli_args(args);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_EQ(res.options.runtime.chunk_sizes, (std::vector<int>{1, 512}));
+    }
+
+    // Negative controls: invalid --speculative, --moe-vram-budget, --ref-chunk-size.
+    for (const std::string_view bad : std::array<std::string_view, 3>{"", "bogus", "mtp_only"}) {
+        const auto args = std::to_array<std::string_view>(
+            {"--file", "m.warp", "--tokens", "2,3", "--speculative", bad});
+        EXPECT_FALSE(parse_eval_cli_args(args).ok()) << bad;
+    }
+    for (const std::string_view bad :
+         std::array<std::string_view, 5>{"", "-1", "8TB", "abc", "999999999999999999999GiB"}) {
+        const auto args = std::to_array<std::string_view>(
+            {"--file", "m.warp", "--tokens", "2,3", "--moe-vram-budget", bad});
+        EXPECT_FALSE(parse_eval_cli_args(args).ok()) << bad;
+    }
+    {
+        const auto args = std::to_array<std::string_view>(
+            {"--file", "m.warp", "--tokens", "2,3", "--ref-chunk-size", "0"});
+        EXPECT_FALSE(parse_eval_cli_args(args).ok());
+    }
+    {
+        const auto args = std::to_array<std::string_view>({
+            "--file",
+            "m.warp",
+            "--mode",
+            "forced-score",
+            "--tokens",
+            "2,3",
+            "--chunk-sizes",
+            "512,512",
+        });
+        EXPECT_FALSE(parse_eval_cli_args(args).ok());
+    }
+}
+
+TEST(EvalCoreForcedScoreTest, CrossRegimeSelfReferenceAndSpeculativeMoeTelemetry) {
+    // 1) Cross-regime comparison (--chunk-sizes 1 --ref-chunk-size 512) without --golden:
+    //    pass when delta < 0.05 nats (even though chunk=1 vs chunk=512 is non-bit-exact),
+    //    and verify speculative/MoE metrics propagate into EvalRunSummary + JSON.
+    {
+        FakeCApiEngine eng;
+        eng.current_metrics.spec_draft_tokens_total = 40ULL;
+        eng.current_metrics.spec_accepted_tokens_total = 28ULL;
+        eng.current_metrics.spec_verify_steps_total = 10ULL;
+        eng.current_metrics.spec_suffix_hits_total = 3ULL;
+        eng.current_metrics.spec_drafter_time_us = 15000ULL;
+        eng.current_metrics.moe_gpu_time_us = 70000ULL;
+        eng.current_metrics.moe_cpu_time_us = 30000ULL;
+        eng.current_metrics.moe_cold_experts_total = 120ULL;
+
+        eng.score_fn = [](int, const warp_request_t& req, FakeScoreOutput& out) {
+            const float shift = (req.score_chunk_size == 1U) ? -0.015F : 0.0F;
+            out.target_logprobs = {-0.5F + shift, -1.0F + shift, -0.75F + shift, -1.25F + shift};
+            out.argmax_ids = {3, 4, 5, 6};
+            return WARP_OK;
+        };
+
+        EvalCliOptions opts{};
+        opts.mode = EvalMode::ForcedScore;
+        opts.tokens_csv = "2,3,4,5,6";
+        opts.repeat = 2;
+        opts.runtime.chunk_sizes = {1};
+        opts.runtime.ref_chunk_size = 512;
+        opts.gates.max_nats = 0.05;
+
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
+        EXPECT_TRUE(sum.passed) << sum.error;
+        EXPECT_TRUE(sum.repeat_matched);
+        EXPECT_EQ(sum.passes_executed, 2);
+        EXPECT_EQ(eng.seen_chunk_sizes, (std::vector<uint32_t>{512U, 1U, 1U}));
+        ASSERT_TRUE(sum.forced_score.has_value());
+        EXPECT_TRUE(sum.forced_score->passed);
+        EXPECT_NEAR(sum.forced_score->abs_delta_nats.mean, 0.015, 1e-5);
+
+        EXPECT_EQ(sum.metrics.spec.draft_tokens_total, 40ULL);
+        EXPECT_EQ(sum.metrics.spec.accepted_tokens_total, 28ULL);
+        EXPECT_EQ(sum.metrics.spec.verify_steps_total, 10ULL);
+        EXPECT_EQ(sum.metrics.spec.suffix_hits_total, 3ULL);
+        EXPECT_EQ(sum.metrics.spec.drafter_time_us, 15000ULL);
+        EXPECT_EQ(sum.metrics.moe.gpu_time_us, 70000ULL);
+        EXPECT_EQ(sum.metrics.moe.cpu_time_us, 30000ULL);
+        EXPECT_EQ(sum.metrics.moe.cold_experts_total, 120ULL);
+
+        const std::string json = eval_summary_to_json(sum);
+        EXPECT_NE(json.find("\"spec_accepted_tokens_total\": 28"), std::string::npos);
+        EXPECT_NE(json.find("\"moe_cpu_time_us\": 30000"), std::string::npos);
+        EXPECT_EQ(eng.live_output_slabs(), 0U);
+        EXPECT_EQ(eng.live_staging_leases(), 0U);
+    }
+
+    // 2) Paired --chunk-sizes 1,512 without --golden: red control fails when delta >= 0.05 nats.
+    {
+        FakeCApiEngine eng;
+        eng.score_fn = [](int, const warp_request_t& req, FakeScoreOutput& out) {
+            const float shift = (req.score_chunk_size == 1U) ? -0.08F : 0.0F;
+            out.target_logprobs = {-0.5F + shift, -1.0F + shift, -0.75F + shift};
+            out.argmax_ids = {3, 4, 5};
+            return WARP_OK;
+        };
+
+        EvalCliOptions opts{};
+        opts.mode = EvalMode::ForcedScore;
+        opts.tokens_csv = "2,3,4,5";
+        opts.runtime.chunk_sizes = {1, 512};
+        opts.gates.max_nats = 0.05;
+
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
+        EXPECT_FALSE(sum.passed);
+        EXPECT_EQ(eng.seen_chunk_sizes, (std::vector<uint32_t>{512U, 1U}));
+        ASSERT_TRUE(sum.forced_score.has_value());
+        EXPECT_FALSE(sum.forced_score->passed);
+        EXPECT_GE(sum.forced_score->abs_delta_nats.mean, 0.05);
+        EXPECT_EQ(eng.live_output_slabs(), 0U);
+    }
+
+    // 3) Dual gate (--golden + --ref-chunk-size 512): catches divergence against golden even when
+    //    chunk=1 and chunk=512 agree with each other.
+    {
+        ScopedTempDir tmp;
+        const std::array<int32_t, 5> toks{2, 3, 4, 5, 6};
+        const std::array<float, 4> ref_lp{-0.5F, -1.0F, -0.75F, -1.25F};
+        write_synthetic_golden_package(
+            tmp.path, {make_tensor<int32_t>("prompt_token_ids", "I32", {5ULL}, toks),
+                       make_tensor<float>("ref_target_logprobs", "F32", {4ULL}, ref_lp)});
+
+        FakeCApiEngine eng;
+        eng.score_fn = [](int, const warp_request_t&, FakeScoreOutput& out) {
+            // Both chunk=512 and chunk=1 drift by -0.10 nats vs golden.
+            out.target_logprobs = {-0.6F, -1.1F, -0.85F, -1.35F};
+            out.argmax_ids = {3, 4, 5, 6};
+            return WARP_OK;
+        };
+
+        EvalCliOptions opts{};
+        opts.mode = EvalMode::ForcedScore;
+        opts.golden_dir = tmp.path;
+        opts.runtime.chunk_sizes = {1};
+        opts.runtime.ref_chunk_size = 512;
+        opts.gates.max_nats = 0.05;
+
+        const EvalRunSummary sum =
+            run_eval_c_abi(opts, eng.handle(), "synthetic-test-model", eng.ops());
+        EXPECT_FALSE(sum.passed);
+        ASSERT_TRUE(sum.forced_score.has_value());
+        EXPECT_GE(sum.forced_score->abs_delta_nats.mean, 0.05);
+    }
+}
+
 } // namespace
 } // namespace warp::eval

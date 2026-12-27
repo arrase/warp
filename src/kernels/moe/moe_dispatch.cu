@@ -66,17 +66,18 @@ constexpr uint64_t kW4A8TileN64 = 64ULL;
            is_aligned_u64(w.down_scales_offset, kW4A16BaseAlignBytes);
 }
 
-template <typename DstT>
-[[nodiscard]] warp_status_t run_int4_dispatch_layer(const MoeInt4DispatchParams& params, DstT* out,
-                                                    cudaStream_t stream) noexcept {
+[[nodiscard]] warp_status_t validate_and_align_int4_dispatch(const MoeInt4DispatchParams& params,
+                                                             MoeInt4DispatchScratchLayout& lay_out,
+                                                             MoeAlignWorkspace& ws_out,
+                                                             cudaStream_t stream) noexcept {
     if (params.x_bf16 == nullptr || params.topk_indices == nullptr ||
-        params.topk_weights == nullptr || out == nullptr || params.m <= 0LL || params.m > kMaxI32 ||
+        params.topk_weights == nullptr || params.m <= 0LL || params.m > kMaxI32 ||
         !is_valid_moe_geometry(params.geom) || params.geom.codec != WarpCodec::INT4_SYM_G32 ||
         !is_valid_moe_activation(params.geom.activation) || params.geom.hidden_size > kMaxI32 ||
         params.geom.intermediate_size > (kMaxI32 / 2LL) ||
         !is_aligned(params.x_bf16, kW4A16BaseAlignBytes) ||
         !is_aligned(params.topk_indices, alignof(int32_t)) ||
-        !is_aligned(params.topk_weights, alignof(float)) || !is_aligned(out, alignof(DstT))) {
+        !is_aligned(params.topk_weights, alignof(float))) {
         return WARP_ERR_INVALID_ARG;
     }
     if (params.weights.d_expert_slot != nullptr &&
@@ -150,9 +151,6 @@ template <typename DstT>
 
     auto* base = static_cast<uint8_t*>(params.scratch);
     void* align_scratch = base + lay.align_offset;
-    void* compute_scratch = base + lay.compute_offset;
-    auto* slot_out_bf16 = reinterpret_cast<__nv_bfloat16*>(base + lay.slot_out_bf16_offset);
-
     MoeAlignWorkspace ws{};
     if (const warp_status_t align_st = moe_align_and_split(
             params.topk_indices, params.topk_weights, params.weights.d_expert_slot,
@@ -166,6 +164,78 @@ template <typename DstT>
         cudaEventRecord(params.ev_cold_worklist_ready, stream) != cudaSuccess) {
         return WARP_ERR_CUDA;
     }
+
+    lay_out = lay;
+    ws_out = ws;
+    return WARP_OK;
+}
+
+[[nodiscard]] warp_status_t
+run_int4_tile_passes(const MoeInt4DispatchParams& params, const MoeInt4DispatchScratchLayout& lay,
+                     const MoeAlignWorkspace& ws, MoeExpertFilter filter, void* compute_scratch,
+                     __nv_bfloat16* slot_out_bf16, cudaStream_t stream) noexcept {
+    auto* tile_base = static_cast<uint8_t*>(compute_scratch);
+    auto* act_bf16 = reinterpret_cast<__nv_bfloat16*>(tile_base + lay.tile.act_bf16_offset);
+    if (const warp_status_t st = moe_int4_w4a16_tile_gate_up_act(
+            params.x_bf16, params.weights, ws, act_bf16, params.m, params.geom.hidden_size,
+            params.geom.intermediate_size, params.geom.num_experts, params.geom.top_k,
+            params.geom.activation, params.cal.sm_count, filter, compute_scratch,
+            lay.tile.total_bytes, stream);
+        st != WARP_OK) {
+        return st;
+    }
+    return moe_int4_w4a16_tile_down(act_bf16, params.weights, ws, slot_out_bf16, params.m,
+                                    params.geom.hidden_size, params.geom.intermediate_size,
+                                    params.geom.num_experts, params.geom.top_k, params.cal.sm_count,
+                                    filter, compute_scratch, lay.tile.total_bytes, stream);
+}
+
+[[nodiscard]] warp_status_t
+run_int4_grouped_passes(const MoeInt4DispatchParams& params,
+                        const MoeInt4DispatchScratchLayout& lay, const MoeAlignWorkspace& ws,
+                        MoeExpertFilter filter, int64_t m_e_switch, void* compute_scratch,
+                        __nv_bfloat16* slot_out_bf16, cudaStream_t stream) noexcept {
+    auto* grp_base = static_cast<uint8_t*>(compute_scratch);
+    auto* act1_codes = reinterpret_cast<int8_t*>(grp_base + lay.grouped.act1_codes_offset);
+    auto* act1_scales = reinterpret_cast<float*>(grp_base + lay.grouped.act1_scales_offset);
+    auto* act2_codes = reinterpret_cast<int8_t*>(grp_base + lay.grouped.act2_codes_offset);
+    auto* act2_scales = reinterpret_cast<float*>(grp_base + lay.grouped.act2_scales_offset);
+    if (const warp_status_t st = moe_permute_act_q8_g32_bf16(
+            params.x_bf16, ws, act1_codes, act1_scales, params.m, params.geom.hidden_size,
+            params.geom.top_k, lay.block_m, filter, m_e_switch, stream);
+        st != WARP_OK) {
+        return st;
+    }
+    if (const warp_status_t st = moe_int4_w4a8_grouped_gate_up_act(
+            act1_codes, act1_scales, params.weights, params.d_tma_table,
+            params.tma_indexed_by_expert, ws, act2_codes, act2_scales, params.geom.hidden_size,
+            params.geom.intermediate_size, lay.block_m, params.geom.activation, filter, m_e_switch,
+            stream);
+        st != WARP_OK) {
+        return st;
+    }
+    return moe_int4_w4a8_grouped_down(act2_codes, act2_scales, params.weights, params.d_tma_table,
+                                      params.tma_indexed_by_expert, ws, slot_out_bf16, params.m,
+                                      params.geom.hidden_size, params.geom.intermediate_size,
+                                      params.geom.top_k, lay.block_m, filter, m_e_switch, stream);
+}
+
+template <typename DstT>
+[[nodiscard]] warp_status_t run_int4_dispatch_layer(const MoeInt4DispatchParams& params, DstT* out,
+                                                    cudaStream_t stream) noexcept {
+    if (out == nullptr || !is_aligned(out, alignof(DstT))) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    MoeInt4DispatchScratchLayout lay{};
+    MoeAlignWorkspace ws{};
+    if (const warp_status_t st = validate_and_align_int4_dispatch(params, lay, ws, stream);
+        st != WARP_OK) {
+        return st;
+    }
+
+    auto* base = static_cast<uint8_t*>(params.scratch);
+    void* compute_scratch = base + lay.compute_offset;
+    auto* slot_out_bf16 = reinterpret_cast<__nv_bfloat16*>(base + lay.slot_out_bf16_offset);
 
     if (lay.mode == MoeDispatchMode::TileOnly) {
         if constexpr (std::is_same_v<DstT, float>) {
@@ -206,50 +276,14 @@ template <typename DstT>
     }
 
     // Hybrid per-expert M_e split: SmallOnly in W4A16 + LargeOnly in W4A8 -> single finalize.
-    auto* tile_base = static_cast<uint8_t*>(compute_scratch);
-    auto* act_bf16 = reinterpret_cast<__nv_bfloat16*>(tile_base + lay.tile.act_bf16_offset);
-    if (const warp_status_t st = moe_int4_w4a16_tile_gate_up_act(
-            params.x_bf16, params.weights, ws, act_bf16, params.m, params.geom.hidden_size,
-            params.geom.intermediate_size, params.geom.num_experts, params.geom.top_k,
-            params.geom.activation, params.cal.sm_count, MoeExpertFilter::SmallOnly,
-            compute_scratch, lay.tile.total_bytes, stream);
+    if (const warp_status_t st = run_int4_tile_passes(params, lay, ws, MoeExpertFilter::SmallOnly,
+                                                      compute_scratch, slot_out_bf16, stream);
         st != WARP_OK) {
         return st;
     }
-    if (const warp_status_t st = moe_int4_w4a16_tile_down(
-            act_bf16, params.weights, ws, slot_out_bf16, params.m, params.geom.hidden_size,
-            params.geom.intermediate_size, params.geom.num_experts, params.geom.top_k,
-            params.cal.sm_count, MoeExpertFilter::SmallOnly, compute_scratch, lay.tile.total_bytes,
-            stream);
-        st != WARP_OK) {
-        return st;
-    }
-
-    auto* grp_base = static_cast<uint8_t*>(compute_scratch);
-    auto* act1_codes = reinterpret_cast<int8_t*>(grp_base + lay.grouped.act1_codes_offset);
-    auto* act1_scales = reinterpret_cast<float*>(grp_base + lay.grouped.act1_scales_offset);
-    auto* act2_codes = reinterpret_cast<int8_t*>(grp_base + lay.grouped.act2_codes_offset);
-    auto* act2_scales = reinterpret_cast<float*>(grp_base + lay.grouped.act2_scales_offset);
-    if (const warp_status_t st = moe_permute_act_q8_g32_bf16(
-            params.x_bf16, ws, act1_codes, act1_scales, params.m, params.geom.hidden_size,
-            params.geom.top_k, lay.block_m, MoeExpertFilter::LargeOnly, params.cal.m_e_switch_int4,
-            stream);
-        st != WARP_OK) {
-        return st;
-    }
-    if (const warp_status_t st = moe_int4_w4a8_grouped_gate_up_act(
-            act1_codes, act1_scales, params.weights, params.d_tma_table,
-            params.tma_indexed_by_expert, ws, act2_codes, act2_scales, params.geom.hidden_size,
-            params.geom.intermediate_size, lay.block_m, params.geom.activation,
-            MoeExpertFilter::LargeOnly, params.cal.m_e_switch_int4, stream);
-        st != WARP_OK) {
-        return st;
-    }
-    if (const warp_status_t st = moe_int4_w4a8_grouped_down(
-            act2_codes, act2_scales, params.weights, params.d_tma_table,
-            params.tma_indexed_by_expert, ws, slot_out_bf16, params.m, params.geom.hidden_size,
-            params.geom.intermediate_size, params.geom.top_k, lay.block_m,
-            MoeExpertFilter::LargeOnly, params.cal.m_e_switch_int4, stream);
+    if (const warp_status_t st = run_int4_grouped_passes(
+            params, lay, ws, MoeExpertFilter::LargeOnly, params.cal.m_e_switch_int4,
+            compute_scratch, slot_out_bf16, stream);
         st != WARP_OK) {
         return st;
     }
@@ -267,36 +301,63 @@ template <typename DstT>
     }
 }
 
-} // namespace
-
-warp_status_t moe_router_forward(const CublasLtExecutor& executor, CublasLtPipelineState& pipeline,
-                                 const MoeRouterForwardParams& params,
-                                 cudaStream_t stream) noexcept {
-    if (params.x_bf16 == nullptr || params.router_proj_bf16 == nullptr ||
-        params.topk_indices_out == nullptr || params.topk_weights_out == nullptr ||
-        params.m <= 0LL || params.m > kMaxI32 || !is_valid_moe_geometry(params.geom) ||
-        params.geom.hidden_size > kMaxI32 ||
+[[nodiscard]] bool validate_router_forward_inputs(const MoeRouterForwardParams& params,
+                                                  bool is_prenorm, bool use_precomputed) noexcept {
+    if (params.router_proj_bf16 == nullptr || params.topk_indices_out == nullptr ||
+        params.topk_weights_out == nullptr || params.m <= 0LL || params.m > kMaxI32 ||
+        !is_valid_moe_geometry(params.geom) || params.geom.hidden_size > kMaxI32 ||
         (params.logits_dtype != CublasLtOutputDtype::BF16 &&
          params.logits_dtype != CublasLtOutputDtype::FP32) ||
         (params.cublaslt_regime != CublasLtRegime::Decode &&
          params.cublaslt_regime != CublasLtRegime::Prefill) ||
         !is_aligned(params.topk_indices_out, alignof(int32_t)) ||
         !is_aligned(params.topk_weights_out, alignof(float))) {
-        return WARP_ERR_INVALID_ARG;
+        return false;
     }
 
-    const bool is_prenorm = (params.geom.router_policy == MoeRouterPolicy::PreNormScaledSoftmax);
-    if (is_prenorm) {
-        if (params.router_scale_opt == nullptr ||
-            !is_valid_scale_dtype(params.router_scale_dtype) ||
-            !is_aligned(params.router_scale_opt, scale_align_bytes(params.router_scale_dtype))) {
-            return WARP_ERR_INVALID_ARG;
+    const bool has_bf16 = (params.x_bf16 != nullptr);
+    const bool has_f32 = (params.x_f32 != nullptr);
+    if (has_bf16 && has_f32) {
+        return false;
+    }
+    if (use_precomputed) {
+        if (!is_prenorm || !is_aligned(params.precomputed_prenorm_bf16, alignof(__nv_bfloat16))) {
+            return false;
+        }
+    } else {
+        if (has_bf16 == has_f32) {
+            return false;
+        }
+        if (has_f32 && (!is_prenorm || !is_aligned(params.x_f32, alignof(float)))) {
+            return false;
+        }
+        if (has_bf16 && !is_aligned(params.x_bf16, alignof(__nv_bfloat16))) {
+            return false;
+        }
+        if (is_prenorm &&
+            (params.router_scale_opt == nullptr ||
+             !is_valid_scale_dtype(params.router_scale_dtype) ||
+             !is_aligned(params.router_scale_opt, scale_align_bytes(params.router_scale_dtype)))) {
+            return false;
         }
     }
     if (params.per_expert_scale_opt != nullptr &&
         (!is_valid_scale_dtype(params.per_expert_scale_dtype) ||
          !is_aligned(params.per_expert_scale_opt,
                      scale_align_bytes(params.per_expert_scale_dtype)))) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+warp_status_t moe_router_forward(const CublasLtExecutor& executor, CublasLtPipelineState& pipeline,
+                                 const MoeRouterForwardParams& params,
+                                 cudaStream_t stream) noexcept {
+    const bool is_prenorm = (params.geom.router_policy == MoeRouterPolicy::PreNormScaledSoftmax);
+    const bool use_precomputed = (params.precomputed_prenorm_bf16 != nullptr);
+    if (!validate_router_forward_inputs(params, is_prenorm, use_precomputed)) {
         return WARP_ERR_INVALID_ARG;
     }
 
@@ -313,13 +374,21 @@ warp_status_t moe_router_forward(const CublasLtExecutor& executor, CublasLtPipel
     auto* normed_bf16 = reinterpret_cast<__nv_bfloat16*>(scratch_bytes_ptr + lay.normed_offset);
     std::byte* logits_bytes = scratch_bytes_ptr + lay.logits_offset;
 
+    const std::byte* gemm_act = nullptr;
+    if (use_precomputed) {
+        gemm_act = reinterpret_cast<const std::byte*>(params.precomputed_prenorm_bf16);
+    } else if (is_prenorm) {
+        gemm_act = scratch_bytes_ptr + lay.normed_offset;
+    } else {
+        gemm_act = reinterpret_cast<const std::byte*>(params.x_bf16);
+    }
+
     const CublasLtAlgoKey key =
         make_moe_router_cublaslt_key(params.geom, params.cublaslt_regime, params.logits_dtype);
     const CublasLtOperands ops{
         .m = static_cast<uint64_t>(params.m),
         .weight = reinterpret_cast<const std::byte*>(params.router_proj_bf16),
-        .activation = is_prenorm ? (scratch_bytes_ptr + lay.normed_offset)
-                                 : reinterpret_cast<const std::byte*>(params.x_bf16),
+        .activation = gemm_act,
         .output = logits_bytes,
     };
 
@@ -338,11 +407,18 @@ warp_status_t moe_router_forward(const CublasLtExecutor& executor, CublasLtPipel
         return val_st;
     }
 
-    if (is_prenorm) {
-        if (const warp_status_t norm_st = moe_router_prenorm_scale_bf16(
-                params.x_bf16, params.router_scale_opt, params.router_scale_dtype, normed_bf16,
-                params.m, params.geom.hidden_size, params.geom.router_rms_eps, stream);
-            norm_st != WARP_OK) {
+    if (is_prenorm && !use_precomputed) {
+        const warp_status_t norm_st =
+            (params.x_f32 != nullptr)
+                ? moe_router_prenorm_scale_f32(params.x_f32, params.router_scale_opt,
+                                               params.router_scale_dtype, normed_bf16, params.m,
+                                               static_cast<int32_t>(params.geom.hidden_size),
+                                               params.geom.router_rms_eps, stream)
+                : moe_router_prenorm_scale_bf16(params.x_bf16, params.router_scale_opt,
+                                                params.router_scale_dtype, normed_bf16, params.m,
+                                                params.geom.hidden_size, params.geom.router_rms_eps,
+                                                stream);
+        if (norm_st != WARP_OK) {
             return norm_st;
         }
     }
@@ -384,6 +460,43 @@ warp_status_t moe_int4_dispatch_layer_f32(const MoeInt4DispatchParams& params, f
 warp_status_t moe_int4_dispatch_layer_bf16(const MoeInt4DispatchParams& params,
                                            __nv_bfloat16* out_bf16, cudaStream_t stream) noexcept {
     return run_int4_dispatch_layer<__nv_bfloat16>(params, out_bf16, stream);
+}
+
+warp_status_t moe_int4_dispatch_slots_bf16(const MoeInt4DispatchParams& params,
+                                           __nv_bfloat16** slot_out_bf16_out,
+                                           cudaStream_t stream) noexcept {
+    if (slot_out_bf16_out == nullptr || params.d_pinned_cold_worklist != nullptr ||
+        params.ev_cold_worklist_ready != nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    MoeInt4DispatchScratchLayout lay{};
+    MoeAlignWorkspace ws{};
+    if (const warp_status_t st = validate_and_align_int4_dispatch(params, lay, ws, stream);
+        st != WARP_OK) {
+        return st;
+    }
+
+    auto* base = static_cast<uint8_t*>(params.scratch);
+    void* compute_scratch = base + lay.compute_offset;
+    auto* slot_out_bf16 = reinterpret_cast<__nv_bfloat16*>(base + lay.slot_out_bf16_offset);
+    *slot_out_bf16_out = slot_out_bf16;
+
+    if (lay.mode == MoeDispatchMode::TileOnly) {
+        return run_int4_tile_passes(params, lay, ws, MoeExpertFilter::AllResident, compute_scratch,
+                                    slot_out_bf16, stream);
+    }
+    if (lay.mode == MoeDispatchMode::GroupedOnly) {
+        return run_int4_grouped_passes(params, lay, ws, MoeExpertFilter::AllResident, 0LL,
+                                       compute_scratch, slot_out_bf16, stream);
+    }
+    if (const warp_status_t st = run_int4_tile_passes(params, lay, ws, MoeExpertFilter::SmallOnly,
+                                                      compute_scratch, slot_out_bf16, stream);
+        st != WARP_OK) {
+        return st;
+    }
+    return run_int4_grouped_passes(params, lay, ws, MoeExpertFilter::LargeOnly,
+                                   params.cal.m_e_switch_int4, compute_scratch, slot_out_bf16,
+                                   stream);
 }
 
 } // namespace warp::kernels

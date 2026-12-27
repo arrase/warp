@@ -57,11 +57,18 @@ struct MoePlan {
     std::vector<MoeLayerPlan> layers;
 };
 
+struct DrafterPlan {
+    std::vector<PlannedTensor> tensors;
+    uint64_t section_size = 0;
+    nlohmann::json meta_json;
+};
+
 struct LayoutPlan {
     PlannedTensor embed_plan;
     std::optional<ReadoutPlan> readout_plan;
     std::vector<PlannedTensor> dense_plan;
     std::optional<MoePlan> moe_plan;
+    std::optional<DrafterPlan> drafter_plan;
     uint64_t readout_size = 0;
     uint64_t embeddings_size = 0;
     uint64_t dense_size = 0;
@@ -69,6 +76,18 @@ struct LayoutPlan {
 };
 
 struct CommonMetaInputs {
+    struct SectionSizes {
+        uint64_t tensor_index = 0;
+        uint64_t readout = 0;
+        uint64_t experts_layout = 0;
+        uint64_t experts_scales = 0;
+        uint64_t experts_prof = 0;
+        uint64_t embeddings = 0;
+        uint64_t dense = 0;
+        uint64_t experts = 0;
+        uint64_t drafter_mtp = 0;
+    };
+
     WarpArchId arch_id = WarpArchId::GEMMA4_UNIFIED;
     std::string default_model_id;
     std::string default_upstream_repo;
@@ -80,14 +99,8 @@ struct CommonMetaInputs {
     nlohmann::json tokenizer_config;
     nlohmann::json chat_template;
     std::vector<std::byte> tokenizer_bytes;
-    uint64_t tensor_index_size = 0;
-    uint64_t readout_size = 0;
-    uint64_t experts_layout_size = 0;
-    uint64_t experts_scales_size = 0;
-    uint64_t experts_prof_size = 0;
-    uint64_t embeddings_size = 0;
-    uint64_t dense_size = 0;
-    uint64_t experts_size = 0;
+    SectionSizes sizes{};
+    nlohmann::json drafter_meta;
 };
 
 [[nodiscard]] Result<std::vector<std::byte>> read_file_bytes(const std::filesystem::path& path);
@@ -124,22 +137,26 @@ plan_passthrough_tensor(const SafetensorsCheckpoint& ckpt, std::string_view name
 [[nodiscard]] Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt,
                                                      const std::string& name,
                                                      const std::vector<SliceSpec>& slices,
-                                                     uint64_t& cursor, int32_t layer_index = -1);
+                                                     uint64_t& cursor, int32_t layer_index = -1,
+                                                     std::string_view section = "dense");
 
 [[nodiscard]] Result<PlannedTensor> plan_mxfp8_tensor(const SafetensorsCheckpoint& ckpt,
                                                       const std::string& name,
                                                       std::string_view src_name, uint64_t& cursor,
-                                                      int32_t layer_index = -1);
+                                                      int32_t layer_index = -1,
+                                                      std::string_view section = "dense");
 
 [[nodiscard]] Result<PlannedTensor> plan_fp8_tensor(const SafetensorsCheckpoint& ckpt,
                                                     const std::string& name,
                                                     const std::vector<SliceSpec>& slices,
-                                                    uint64_t& cursor, int32_t layer_index = -1);
+                                                    uint64_t& cursor, int32_t layer_index = -1,
+                                                    std::string_view section = "dense");
 
 [[nodiscard]] Result<PlannedTensor> plan_nvfp4_tensor(const SafetensorsCheckpoint& ckpt,
                                                       const std::string& name,
                                                       const std::vector<SliceSpec>& slices,
-                                                      uint64_t& cursor, int32_t layer_index = -1);
+                                                      uint64_t& cursor, int32_t layer_index = -1,
+                                                      std::string_view section = "dense");
 
 [[nodiscard]] Result<bool> append_dense_int4(const SafetensorsCheckpoint& ckpt,
                                              const std::string& name,
@@ -181,6 +198,12 @@ void advise_dontneed_planned_sources(const SafetensorsCheckpoint& ckpt,
                                               const SafetensorsCheckpoint& ckpt,
                                               CommonMetaInputs& meta_inputs);
 
+[[nodiscard]] Result<DrafterPlan> plan_drafter_mtp(const ConvertOptions& options,
+                                                   WarpArchId arch_id,
+                                                   const SafetensorsCheckpoint& drafter_ckpt,
+                                                   const CommonMetaInputs& meta_inputs,
+                                                   size_t& out_quantized_tensors);
+
 struct StreamMetaSections {
     std::string_view meta_text;
     std::span<const std::byte> tokenizer_bytes;
@@ -190,6 +213,7 @@ struct StreamMetaSections {
 [[nodiscard]] Result<WarpWriteSummary>
 stream_warp_sections(const ConvertOptions& options, WarpArchId arch_id,
                      const SafetensorsCheckpoint& ckpt, const StreamMetaSections& meta_sections,
-                     const LayoutPlan& layout, const ConvertQuantBackend* quant_backend);
+                     const LayoutPlan& layout, const ConvertQuantBackend* quant_backend,
+                     const SafetensorsCheckpoint* drafter_ckpt = nullptr);
 
 } // namespace warp::detail

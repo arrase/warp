@@ -7,7 +7,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import ml_dtypes  # Registers NumPy's bfloat16 dtype needed by safetensors.numpy.
 import numpy as np
@@ -29,6 +29,17 @@ from warp_golden.package import (
     load_json_object,
     write_package,
 )
+
+if TYPE_CHECKING:
+    import torch
+
+_TORCH: Any
+try:
+    import torch as _torch_mod
+
+    _TORCH = _torch_mod
+except ModuleNotFoundError:
+    _TORCH = None
 
 # Pinned 64-token Gemma 4 chat prompt encoded verbatim with the checkpoint's tokenizer.json:
 # "<bos><|turn>user\nExplain how symmetric 4-bit group quantization with group size 32 preserves
@@ -110,13 +121,27 @@ DEFAULT_FULL_ROPE_THETA = 1000000.0
 DEFAULT_FINAL_LOGIT_SOFTCAPPING = 30.0
 DEFAULT_MAX_LOGIT_ROWS = 8
 MATMUL_ROW_CHUNK = 2048
+CUDA_LM_HEAD_VOCAB_CHUNK = 32768
 LM_HEAD_TOKEN_CHUNK = 32
 ATTN_QUERY_CHUNK = 256
 MIN_EVAL_TOKENS = 2
 VECTOR_NDIM = 1
 MATRIX_NDIM = 2
+EXPERT_3D_NDIM = 3
 SQRT_2_OVER_PI = math.sqrt(2.0 / math.pi)
 GELU_CUBIC_COEFF = 0.044715
+SUPPORTED_DEVICES = frozenset({"cpu", "cuda"})
+
+MOE_LAYER_SUFFIXES = (
+    "post_feedforward_layernorm_1.weight",
+    "pre_feedforward_layernorm_2.weight",
+    "post_feedforward_layernorm_2.weight",
+    "router.proj.weight",
+    "router.scale",
+    "router.per_expert_scale",
+    "experts.gate_up_proj",
+    "experts.down_proj",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +166,30 @@ class Gemma4TextConfig:
     full_rope_theta: float
     full_partial_rotary_factor: float
     final_logit_softcapping: float
+    enable_moe_block: bool = False
+    num_experts: int = 0
+    top_k_experts: int = 0
+    moe_intermediate_size: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class SharedKvState:
+    """Target last-SWA and last-Global KV tensors in BF16 [n_kv, S, head_dim]."""
+
+    swa_k: np.ndarray
+    swa_v: np.ndarray
+    full_k: np.ndarray
+    full_v: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class TargetForwardResult:
+    """Outputs captured from a streaming Gemma 4 target forward pass."""
+
+    embed_out: np.ndarray
+    lm_head_in_bf16: np.ndarray
+    stage_tensors: dict[str, np.ndarray]
+    shared_kv: SharedKvState | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +210,7 @@ class _TensorSlice(Protocol):
     def get_shape(self) -> list[int]:
         """Return tensor shape."""
 
-    def __getitem__(self, key: tuple[int | slice, slice]) -> np.ndarray:
+    def __getitem__(self, key: tuple[int | slice, ...]) -> np.ndarray:
         """Read a sliced tensor view."""
 
 
@@ -171,6 +220,38 @@ class _ShardReader(Protocol):
 
     def get_tensor(self, name: str) -> np.ndarray:
         """Load full tensor into a NumPy array."""
+
+
+class _PtTensorSlice(Protocol):
+    def get_dtype(self) -> str:
+        """Return safetensors dtype name."""
+
+    def get_shape(self) -> list[int]:
+        """Return tensor shape."""
+
+    def __getitem__(self, key: tuple[int | slice, ...]) -> torch.Tensor:
+        """Read a sliced PyTorch tensor view."""
+
+
+class _PtShardReader(Protocol):
+    def get_slice(self, name: str) -> _PtTensorSlice:
+        """Return lazy PyTorch tensor slice handle."""
+
+    def get_tensor(self, name: str) -> torch.Tensor:
+        """Load full tensor into a PyTorch tensor."""
+
+
+@dataclass(frozen=True, slots=True)
+class _CudaLayerContext:
+    cfg: Gemma4TextConfig
+    layer_idx: int
+    geom: _LayerGeometry
+    readers: dict[Path, _PtShardReader]
+    weight_map: dict[str, Path]
+    rope_cache: tuple[torch.Tensor, torch.Tensor, int]
+    capture_router: bool
+    captured: dict[str, np.ndarray]
+    capture_kv_slot: dict[str, tuple[np.ndarray, np.ndarray]] | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,6 +375,19 @@ def parse_gemma4_text_config(input_root: Path) -> Gemma4TextConfig:
     full_theta, full_partial = _parse_rope_entry(rope_params, "full_attention", DEFAULT_FULL_ROPE_THETA)
     final_logit_softcapping = _parse_final_logit_softcapping(text_config)
 
+    enable_moe_block = text_config.get("enable_moe_block", False)
+    if not isinstance(enable_moe_block, bool):
+        raise GoldenError(f"{CONFIG_FILENAME} 'enable_moe_block' must be a boolean")
+    num_experts = 0
+    top_k_experts = 0
+    moe_intermediate_size = 0
+    if enable_moe_block:
+        num_experts = _require_positive_int(text_config, "num_experts")
+        top_k_experts = _require_positive_int(text_config, "top_k_experts")
+        if top_k_experts > num_experts:
+            raise GoldenError(f"{CONFIG_FILENAME} top_k_experts ({top_k_experts}) > num_experts ({num_experts})")
+        moe_intermediate_size = _require_positive_int(text_config, "moe_intermediate_size")
+
     return Gemma4TextConfig(
         num_hidden_layers=num_hidden_layers,
         hidden_size=hidden_size,
@@ -313,6 +407,10 @@ def parse_gemma4_text_config(input_root: Path) -> Gemma4TextConfig:
         full_rope_theta=full_theta,
         full_partial_rotary_factor=full_partial,
         final_logit_softcapping=final_logit_softcapping,
+        enable_moe_block=enable_moe_block,
+        num_experts=num_experts,
+        top_k_experts=top_k_experts,
+        moe_intermediate_size=moe_intermediate_size,
     )
 
 
@@ -322,7 +420,11 @@ def _default_revision(input_root: Path) -> str:
     return "local"
 
 
-def _select_capture_layers(cfg: Gemma4TextConfig, layers: Sequence[int] | None) -> list[int]:
+def _select_capture_layers(cfg: Gemma4TextConfig, layers: Sequence[int] | str | None) -> list[int]:
+    if layers == "all":
+        return list(range(cfg.num_hidden_layers))
+    if isinstance(layers, str):
+        raise GoldenError(f"invalid layers selector {layers!r}: expected 'all' or sequence of layer indices")
     if layers is not None:
         if not layers:
             raise GoldenError("layers must not be empty")
@@ -386,9 +488,10 @@ def _validate_checkpoint_tensors(cfg: Gemma4TextConfig, weight_map: dict[str, Pa
             raise GoldenError(f"missing required tensor: '{global_name}'")
 
     geometries: list[_LayerGeometry] = []
+    suffixes = REQUIRED_LAYER_SUFFIXES + (MOE_LAYER_SUFFIXES if cfg.enable_moe_block else ())
     for layer_idx in range(cfg.num_hidden_layers):
         prefix = f"{MODEL_PREFIX}.layers.{layer_idx}."
-        for suffix in REQUIRED_LAYER_SUFFIXES:
+        for suffix in suffixes:
             name = f"{prefix}{suffix}"
             if name not in weight_map:
                 raise GoldenError(f"missing required tensor: '{name}'")
@@ -630,9 +733,10 @@ def build_student_t_activation(
     return np.asarray(clamped, dtype=ml_dtypes.bfloat16)
 
 
-def _layer_tensor_names(layer_idx: int, geom: _LayerGeometry) -> list[str]:
+def _layer_tensor_names(cfg: Gemma4TextConfig, layer_idx: int, geom: _LayerGeometry) -> list[str]:
     prefix = f"{MODEL_PREFIX}.layers.{layer_idx}."
-    names = [f"{prefix}{suffix}" for suffix in REQUIRED_LAYER_SUFFIXES]
+    suffixes = REQUIRED_LAYER_SUFFIXES + (MOE_LAYER_SUFFIXES if cfg.enable_moe_block else ())
+    names = [f"{prefix}{suffix}" for suffix in suffixes]
     if not geom.k_eq_v:
         names.append(f"{prefix}{V_PROJ_SUFFIX}")
     return names
@@ -648,7 +752,12 @@ def _reshape_heads(proj: np.ndarray, name: str, num_heads: int, head_dim: int) -
     return proj.reshape(proj.shape[0], num_heads, head_dim)
 
 
-def _run_attention_block(x: np.ndarray, ctx: _LayerContext) -> np.ndarray:
+def _run_attention_block(
+    x: np.ndarray,
+    ctx: _LayerContext,
+    *,
+    capture_kv_slot: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
+) -> np.ndarray:
     prefix = f"{MODEL_PREFIX}.layers.{ctx.layer_idx}."
     in_norm_w = _read_small_tensor(ctx.readers, ctx.weight_map, f"{prefix}input_layernorm.weight")
     qkv_in_bf16 = _rms_norm(x, in_norm_w, ctx.cfg.rms_norm_eps).astype(ml_dtypes.bfloat16)
@@ -694,6 +803,13 @@ def _run_attention_block(x: np.ndarray, ctx: _LayerContext) -> np.ndarray:
     q = _apply_rope(q, rope_theta=ctx.geom.rope_theta, partial_rotary_factor=ctx.geom.partial_rotary_factor)
     k = _apply_rope(k, rope_theta=ctx.geom.rope_theta, partial_rotary_factor=ctx.geom.partial_rotary_factor)
 
+    if capture_kv_slot is not None:
+        kv_key = "full" if ctx.geom.is_full else "swa"
+        capture_kv_slot[kv_key] = (
+            np.ascontiguousarray(np.transpose(k, (1, 0, 2)), dtype=ml_dtypes.bfloat16),
+            np.ascontiguousarray(np.transpose(v, (1, 0, 2)), dtype=ml_dtypes.bfloat16),
+        )
+
     attn_out = _attention(q, k, v, sliding_window=ctx.geom.sliding_window)
     o_in_bf16 = attn_out.astype(ml_dtypes.bfloat16)
     o_out = _linear_chunked(
@@ -705,6 +821,13 @@ def _run_attention_block(x: np.ndarray, ctx: _LayerContext) -> np.ndarray:
 
     post_attn_w = _read_small_tensor(ctx.readers, ctx.weight_map, f"{prefix}post_attention_layernorm.weight")
     return np.asarray(x + _rms_norm(o_out, post_attn_w, ctx.cfg.rms_norm_eps), dtype=np.float32)
+
+
+def _read_layer_scalar(ctx: _LayerContext, prefix: str) -> np.float32:
+    scalar_arr = _read_small_tensor(ctx.readers, ctx.weight_map, f"{prefix}layer_scalar").astype(np.float32)
+    if scalar_arr.size != 1:
+        raise GoldenError(f"tensor '{prefix}layer_scalar' must have 1 element, got shape {list(scalar_arr.shape)}")
+    return np.float32(scalar_arr.reshape(()).item())
 
 
 def _run_mlp_block(
@@ -743,11 +866,108 @@ def _run_mlp_block(
         ctx.captured["student_t_nu3.down_ref"] = st_down_ref
 
     post_ffw_w = _read_small_tensor(ctx.readers, ctx.weight_map, f"{prefix}post_feedforward_layernorm.weight")
-    scalar_arr = _read_small_tensor(ctx.readers, ctx.weight_map, f"{prefix}layer_scalar").astype(np.float32)
-    if scalar_arr.size != 1:
-        raise GoldenError(f"tensor '{prefix}layer_scalar' must have 1 element, got shape {list(scalar_arr.shape)}")
-    layer_scalar = np.float32(scalar_arr.reshape(()).item())
+    layer_scalar = _read_layer_scalar(ctx, prefix)
     return np.asarray((x + _rms_norm(down_out, post_ffw_w, ctx.cfg.rms_norm_eps)) * layer_scalar, dtype=np.float32)
+
+
+def _router_topk_numpy(
+    router_logits: np.ndarray,
+    per_expert_scale: np.ndarray,
+    top_k: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    shifted = router_logits - np.max(router_logits, axis=-1, keepdims=True)
+    probs = np.exp(shifted)
+    probs /= np.sum(probs, axis=-1, keepdims=True)
+    order = np.argsort(-probs, axis=-1, kind="stable")[:, :top_k]
+    topk_idx = order.astype(np.int32)
+    row_idx = np.arange(probs.shape[0])[:, None]
+    topk_probs = probs[row_idx, topk_idx]
+    topk_weights = topk_probs / np.sum(topk_probs, axis=-1, keepdims=True)
+    topk_weights = topk_weights * per_expert_scale.astype(np.float32)[topk_idx]
+    return topk_idx, np.asarray(topk_weights, dtype=np.float32)
+
+
+def _validate_expert_3d_slice(
+    tensor_slice: _TensorSlice | _PtTensorSlice,
+    name: str,
+    expected_shape: tuple[int, int, int],
+) -> None:
+    dtype_name = tensor_slice.get_dtype()
+    if dtype_name not in ALLOWED_FLOAT_DTYPES:
+        raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{name}'")
+    shape = list(tensor_slice.get_shape())
+    if len(shape) != EXPERT_3D_NDIM or tuple(shape) != expected_shape:
+        raise GoldenError(f"tensor '{name}' shape {shape} incompatible with expected {list(expected_shape)}")
+
+
+def _run_moe_ffn_block(
+    x: np.ndarray,
+    ctx: _LayerContext,
+    *,
+    capture_router: bool,
+) -> np.ndarray:
+    cfg = ctx.cfg
+    prefix = f"{MODEL_PREFIX}.layers.{ctx.layer_idx}."
+
+    # 1) Dense FFN branch.
+    pre_ffw_w = _read_small_tensor(ctx.readers, ctx.weight_map, f"{prefix}pre_feedforward_layernorm.weight")
+    dense_in_bf16 = _rms_norm(x, pre_ffw_w, cfg.rms_norm_eps).astype(ml_dtypes.bfloat16)
+    gate = _linear_chunked(
+        ctx.readers, ctx.weight_map, f"{prefix}mlp.gate_proj.weight", dense_in_bf16, high_precision=False
+    )
+    up = _linear_chunked(
+        ctx.readers, ctx.weight_map, f"{prefix}mlp.up_proj.weight", dense_in_bf16, high_precision=False
+    )
+    dense_down_in_bf16 = (_gelu_pytorch_tanh(gate) * up).astype(ml_dtypes.bfloat16)
+    dense_out = _linear_chunked(
+        ctx.readers, ctx.weight_map, f"{prefix}mlp.down_proj.weight", dense_down_in_bf16, high_precision=False
+    )
+    post_ffw_1_w = _read_small_tensor(ctx.readers, ctx.weight_map, f"{prefix}post_feedforward_layernorm_1.weight")
+    h1 = _rms_norm(dense_out, post_ffw_1_w, cfg.rms_norm_eps)
+
+    # 2) Router over raw post-attention residual x (PreNormScaledSoftmax).
+    router_scale = _read_small_tensor(ctx.readers, ctx.weight_map, f"{prefix}router.scale").astype(np.float32)
+    per_expert_scale = _read_small_tensor(ctx.readers, ctx.weight_map, f"{prefix}router.per_expert_scale")
+    r_in_bf16 = (_rms_norm(x, None, cfg.rms_norm_eps) * router_scale * np.float32(cfg.hidden_size**-0.5)).astype(
+        ml_dtypes.bfloat16
+    )
+    router_logits = _linear_chunked(
+        ctx.readers, ctx.weight_map, f"{prefix}router.proj.weight", r_in_bf16, high_precision=False
+    )
+    topk_idx, topk_weights = _router_topk_numpy(router_logits, per_expert_scale, cfg.top_k_experts)
+    if capture_router:
+        ctx.captured[f"layers.{ctx.layer_idx}.router_logits"] = router_logits.copy()
+        ctx.captured[f"layers.{ctx.layer_idx}.router_topk_indices"] = topk_idx.copy()
+        ctx.captured[f"layers.{ctx.layer_idx}.router_topk_weights"] = topk_weights.copy()
+
+    # 3) MoE experts branch (lazy per-expert slicing from safetensors).
+    pre_ffw_2_w = _read_small_tensor(ctx.readers, ctx.weight_map, f"{prefix}pre_feedforward_layernorm_2.weight")
+    moe_in_f32 = _rms_norm(x, pre_ffw_2_w, cfg.rms_norm_eps).astype(ml_dtypes.bfloat16).astype(np.float32)
+
+    gu_name = f"{prefix}experts.gate_up_proj"
+    dn_name = f"{prefix}experts.down_proj"
+    gu_slice = ctx.readers[ctx.weight_map[gu_name]].get_slice(gu_name)
+    dn_slice = ctx.readers[ctx.weight_map[dn_name]].get_slice(dn_name)
+    _validate_expert_3d_slice(gu_slice, gu_name, (cfg.num_experts, 2 * cfg.moe_intermediate_size, cfg.hidden_size))
+    _validate_expert_3d_slice(dn_slice, dn_name, (cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size))
+
+    moe_acc = np.zeros_like(x, dtype=np.float32)
+    inter = cfg.moe_intermediate_size
+    for expert_id in np.unique(topk_idx).tolist():
+        tok_i, slot_i = np.nonzero(topk_idx == expert_id)
+        gu_w = gu_slice[expert_id, :, :].astype(np.float32)
+        dn_w = dn_slice[expert_id, :, :].astype(np.float32)
+        gu_out = np.matmul(moe_in_f32[tok_i], gu_w.T)
+        act_bf16 = (_gelu_pytorch_tanh(gu_out[:, :inter]) * gu_out[:, inter:]).astype(ml_dtypes.bfloat16)
+        down_e = np.matmul(act_bf16.astype(np.float32), dn_w.T)
+        np.add.at(moe_acc, tok_i, down_e * topk_weights[tok_i, slot_i, None])
+
+    post_ffw_2_w = _read_small_tensor(ctx.readers, ctx.weight_map, f"{prefix}post_feedforward_layernorm_2.weight")
+    h2 = _rms_norm(moe_acc, post_ffw_2_w, cfg.rms_norm_eps)
+
+    post_ffw_w = _read_small_tensor(ctx.readers, ctx.weight_map, f"{prefix}post_feedforward_layernorm.weight")
+    layer_scalar = _read_layer_scalar(ctx, prefix)
+    return np.asarray((x + _rms_norm(h1 + h2, post_ffw_w, cfg.rms_norm_eps)) * layer_scalar, dtype=np.float32)
 
 
 def _run_layer(  # noqa: PLR0913
@@ -760,8 +980,10 @@ def _run_layer(  # noqa: PLR0913
     capture: bool,
     captured: dict[str, np.ndarray],
     student_t_inputs: tuple[np.ndarray, np.ndarray] | None,
+    capture_router: bool = False,
+    capture_kv_slot: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> np.ndarray:
-    layer_shards = dict.fromkeys(weight_map[name] for name in _layer_tensor_names(layer_idx, geom))
+    layer_shards = dict.fromkeys(weight_map[name] for name in _layer_tensor_names(cfg, layer_idx, geom))
     with contextlib.ExitStack() as stack:
         readers = {shard: _open_shard(stack, shard) for shard in layer_shards}
         ctx = _LayerContext(
@@ -773,8 +995,496 @@ def _run_layer(  # noqa: PLR0913
             capture=capture,
             captured=captured,
         )
-        x = _run_attention_block(x, ctx)
+        x = _run_attention_block(x, ctx, capture_kv_slot=capture_kv_slot)
+        if cfg.enable_moe_block:
+            return _run_moe_ffn_block(x, ctx, capture_router=capture_router)
         return _run_mlp_block(x, ctx, student_t_inputs=student_t_inputs)
+
+
+def _validate_device(device: str) -> str:
+    if device not in SUPPORTED_DEVICES:
+        raise GoldenError(f"unsupported device '{device}': expected one of {sorted(SUPPORTED_DEVICES)}")
+    return device
+
+
+def _require_cuda_torch() -> None:
+    if _TORCH is None:
+        raise GoldenError("torch (warp-golden[hf]) is required for --device cuda")
+    if not _TORCH.cuda.is_available():
+        raise GoldenError("CUDA device requested (--device cuda) but torch.cuda.is_available() is False")
+
+
+def _open_shard_pt(stack: contextlib.ExitStack, shard_path: Path) -> _PtShardReader:
+    if not shard_path.is_file():
+        raise GoldenError(f"missing safetensors shard: {shard_path}")
+    try:
+        reader: _PtShardReader = stack.enter_context(safe_open(str(shard_path), framework="pt", device="cpu"))
+    except SafetensorError as exc:
+        raise GoldenError(f"invalid safetensors file '{shard_path.name}': {exc}") from exc
+    return reader
+
+
+def _rms_norm_cuda(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
+    x_f32 = x.float()
+    inv_rms = _TORCH.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
+    out: torch.Tensor = x_f32 * inv_rms
+    if weight is not None:
+        out = out * weight.float()
+    return out
+
+
+def _build_rope_tables_cuda(
+    seq_len: int,
+    head_dim: int,
+    *,
+    rope_theta: float,
+    partial_rotary_factor: float,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    half_dim = head_dim // 2
+    rot_pairs = round(half_dim * partial_rotary_factor)
+    if rot_pairs <= 0:
+        empty: torch.Tensor = _TORCH.empty((seq_len, 0), device=device, dtype=_TORCH.float32)
+        return empty, empty, 0
+    positions = _TORCH.arange(seq_len, device=device, dtype=_TORCH.float64)
+    freq_idx = _TORCH.arange(rot_pairs, device=device, dtype=_TORCH.float64)
+    inv_freq = rope_theta ** (-2.0 * freq_idx / float(head_dim))
+    angles = positions[:, None] * inv_freq[None, :]
+    cos: torch.Tensor = _TORCH.cos(angles).float()[:, None, :]
+    sin: torch.Tensor = _TORCH.sin(angles).float()[:, None, :]
+    return cos, sin, rot_pairs
+
+
+def _apply_rope_cuda(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rot_pairs: int) -> torch.Tensor:
+    if rot_pairs <= 0:
+        return x
+    half_dim = x.shape[-1] // 2
+    out = x.clone()
+    x1 = out[:, :, :rot_pairs].clone()
+    x2 = out[:, :, half_dim : half_dim + rot_pairs].clone()
+    out[:, :, :rot_pairs] = x1 * cos - x2 * sin
+    out[:, :, half_dim : half_dim + rot_pairs] = x2 * cos + x1 * sin
+    return out
+
+
+def _attention_cuda(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    sliding_window: int | None,
+) -> torch.Tensor:
+    seq_len, num_heads, head_dim = q.shape
+    num_kv_heads = k.shape[1]
+    group_size = num_heads // num_kv_heads
+
+    q_h = q.transpose(0, 1).contiguous()
+    k_h = k.transpose(0, 1).repeat_interleave(group_size, dim=0).contiguous()
+    v_h = v.transpose(0, 1).repeat_interleave(group_size, dim=0).contiguous()
+
+    ctx_h: torch.Tensor = _TORCH.empty_like(q_h)
+    device = q.device
+    for q_start in range(0, seq_len, ATTN_QUERY_CHUNK):
+        q_end = min(q_start + ATTN_QUERY_CHUNK, seq_len)
+        k_start = 0 if sliding_window is None else max(0, q_start - sliding_window + 1)
+        scores = _TORCH.matmul(q_h[:, q_start:q_end, :], k_h[:, k_start:q_end, :].transpose(-1, -2))
+        row_idx = _TORCH.arange(q_start, q_end, device=device)[:, None]
+        col_idx = _TORCH.arange(k_start, q_end, device=device)[None, :]
+        mask = col_idx <= row_idx
+        if sliding_window is not None:
+            mask = mask & ((row_idx - col_idx) < sliding_window)
+        scores.masked_fill_(~mask[None, :, :], float("-inf"))
+        probs = _TORCH.softmax(scores, dim=-1)
+        ctx_h[:, q_start:q_end, :] = _TORCH.matmul(probs, v_h[:, k_start:q_end, :])
+
+    return ctx_h.transpose(0, 1).reshape(seq_len, num_heads * head_dim)
+
+
+def _tensor_to_bf16_numpy(tensor: torch.Tensor) -> np.ndarray:
+    raw_u16 = tensor.to(_TORCH.bfloat16).contiguous().cpu().view(_TORCH.uint16).numpy()
+    return np.ascontiguousarray(raw_u16.view(ml_dtypes.bfloat16))
+
+
+def _load_pt_tensor(
+    readers: dict[Path, _PtShardReader],
+    weight_map: dict[str, Path],
+    name: str,
+    device: torch.device,
+) -> torch.Tensor:
+    reader = readers[weight_map[name]]
+    tensor_slice = reader.get_slice(name)
+    dtype_name = tensor_slice.get_dtype()
+    if dtype_name not in ALLOWED_FLOAT_DTYPES:
+        raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{name}'")
+    return reader.get_tensor(name).to(device)
+
+
+def _run_attention_cuda(x: torch.Tensor, ctx: _CudaLayerContext) -> torch.Tensor:
+    device = x.device
+    cfg = ctx.cfg
+    geom = ctx.geom
+    prefix = f"{MODEL_PREFIX}.layers.{ctx.layer_idx}."
+    seq_len = int(x.shape[0])
+
+    in_norm_w = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}input_layernorm.weight", device)
+    qkv_in = _rms_norm_cuda(x, in_norm_w, cfg.rms_norm_eps).to(_TORCH.bfloat16).float()
+
+    q_name = f"{prefix}self_attn.q_proj.weight"
+    k_name = f"{prefix}self_attn.k_proj.weight"
+    v_name = f"{prefix}self_attn.v_proj.weight"
+    wq = _load_pt_tensor(ctx.readers, ctx.weight_map, q_name, device).float()
+    wk = _load_pt_tensor(ctx.readers, ctx.weight_map, k_name, device).float()
+    q_proj = _TORCH.nn.functional.linear(qkv_in, wq)
+    k_proj = _TORCH.nn.functional.linear(qkv_in, wk)
+    del wq, wk
+    if geom.k_eq_v:
+        v_proj = k_proj
+    else:
+        wv = _load_pt_tensor(ctx.readers, ctx.weight_map, v_name, device).float()
+        v_proj = _TORCH.nn.functional.linear(qkv_in, wv)
+        del wv
+
+    expected_q = cfg.num_attention_heads * geom.head_dim
+    expected_kv = geom.num_kv_heads * geom.head_dim
+    if int(q_proj.shape[1]) != expected_q:
+        raise GoldenError(f"tensor '{q_name}' output width {int(q_proj.shape[1])} != {expected_q}")
+    if int(k_proj.shape[1]) != expected_kv:
+        raise GoldenError(f"tensor '{k_name}' output width {int(k_proj.shape[1])} != {expected_kv}")
+    if int(v_proj.shape[1]) != expected_kv:
+        raise GoldenError(f"tensor '{v_name}' output width {int(v_proj.shape[1])} != {expected_kv}")
+
+    q_norm_w = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}self_attn.q_norm.weight", device)
+    k_norm_w = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}self_attn.k_norm.weight", device)
+    q_views = q_proj.view(seq_len, cfg.num_attention_heads, geom.head_dim)
+    k_views = k_proj.view(seq_len, geom.num_kv_heads, geom.head_dim)
+    v_views = v_proj.view(seq_len, geom.num_kv_heads, geom.head_dim)
+    q = _rms_norm_cuda(q_views, q_norm_w, cfg.rms_norm_eps)
+    k = _rms_norm_cuda(k_views, k_norm_w, cfg.rms_norm_eps)
+    v = _rms_norm_cuda(v_views, None, cfg.rms_norm_eps)
+
+    cos, sin, rot_pairs = ctx.rope_cache
+    q = _apply_rope_cuda(q, cos, sin, rot_pairs)
+    k = _apply_rope_cuda(k, cos, sin, rot_pairs)
+
+    if ctx.capture_kv_slot is not None:
+        kv_key = "full" if geom.is_full else "swa"
+        ctx.capture_kv_slot[kv_key] = (
+            _tensor_to_bf16_numpy(k.transpose(0, 1)),
+            _tensor_to_bf16_numpy(v.transpose(0, 1)),
+        )
+
+    attn_out = _attention_cuda(q, k, v, sliding_window=geom.sliding_window)
+    o_in = attn_out.to(_TORCH.bfloat16).float()
+    wo = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}self_attn.o_proj.weight", device).float()
+    o_out = _TORCH.nn.functional.linear(o_in, wo)
+    del wo
+    post_attn_w = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}post_attention_layernorm.weight", device)
+    return x + _rms_norm_cuda(o_out, post_attn_w, cfg.rms_norm_eps)
+
+
+def _run_dense_mlp_cuda(x: torch.Tensor, ctx: _CudaLayerContext) -> torch.Tensor:
+    device = x.device
+    prefix = f"{MODEL_PREFIX}.layers.{ctx.layer_idx}."
+    pre_ffw_w = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}pre_feedforward_layernorm.weight", device)
+    mlp_in = _rms_norm_cuda(x, pre_ffw_w, ctx.cfg.rms_norm_eps).to(_TORCH.bfloat16).float()
+    wg = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}mlp.gate_proj.weight", device).float()
+    wu = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}mlp.up_proj.weight", device).float()
+    gate = _TORCH.nn.functional.linear(mlp_in, wg)
+    up = _TORCH.nn.functional.linear(mlp_in, wu)
+    del wg, wu
+    down_in = (_TORCH.nn.functional.gelu(gate, approximate="tanh") * up).to(_TORCH.bfloat16).float()
+    wd = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}mlp.down_proj.weight", device).float()
+    down_out: torch.Tensor = _TORCH.nn.functional.linear(down_in, wd)
+    del wd
+    return down_out
+
+
+def _run_moe_ffn_cuda(x: torch.Tensor, ctx: _CudaLayerContext) -> torch.Tensor:
+    device = x.device
+    cfg = ctx.cfg
+    prefix = f"{MODEL_PREFIX}.layers.{ctx.layer_idx}."
+
+    dense_out = _run_dense_mlp_cuda(x, ctx)
+    post_ffw_1_w = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}post_feedforward_layernorm_1.weight", device)
+    h1 = _rms_norm_cuda(dense_out, post_ffw_1_w, cfg.rms_norm_eps)
+
+    router_scale = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}router.scale", device).float()
+    per_expert_scale = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}router.per_expert_scale", device).float()
+    r_in = (_rms_norm_cuda(x, None, cfg.rms_norm_eps) * router_scale * (cfg.hidden_size**-0.5)).to(_TORCH.bfloat16)
+    r_proj = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}router.proj.weight", device).float()
+    router_logits = _TORCH.nn.functional.linear(r_in.float(), r_proj)
+    del r_proj
+
+    router_logits_np = router_logits.cpu().numpy().astype(np.float32, copy=False)
+    pe_scale_np = per_expert_scale.cpu().numpy()
+    topk_idx_np, topk_weights_np = _router_topk_numpy(router_logits_np, pe_scale_np, cfg.top_k_experts)
+    if ctx.capture_router:
+        ctx.captured[f"layers.{ctx.layer_idx}.router_logits"] = router_logits_np.copy()
+        ctx.captured[f"layers.{ctx.layer_idx}.router_topk_indices"] = topk_idx_np.copy()
+        ctx.captured[f"layers.{ctx.layer_idx}.router_topk_weights"] = topk_weights_np.copy()
+
+    pre_ffw_2_w = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}pre_feedforward_layernorm_2.weight", device)
+    moe_in = _rms_norm_cuda(x, pre_ffw_2_w, cfg.rms_norm_eps).to(_TORCH.bfloat16).float()
+
+    gu_name = f"{prefix}experts.gate_up_proj"
+    dn_name = f"{prefix}experts.down_proj"
+    gu_slice = ctx.readers[ctx.weight_map[gu_name]].get_slice(gu_name)
+    dn_slice = ctx.readers[ctx.weight_map[dn_name]].get_slice(dn_name)
+    _validate_expert_3d_slice(gu_slice, gu_name, (cfg.num_experts, 2 * cfg.moe_intermediate_size, cfg.hidden_size))
+    _validate_expert_3d_slice(dn_slice, dn_name, (cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size))
+
+    moe_acc: torch.Tensor = _TORCH.zeros_like(x)
+    topk_idx_t = _TORCH.from_numpy(topk_idx_np).to(device)
+    topk_w_t = _TORCH.from_numpy(topk_weights_np).to(device)
+    inter = cfg.moe_intermediate_size
+    for expert_id in np.unique(topk_idx_np).tolist():
+        tok_i, slot_i = _TORCH.where(topk_idx_t == expert_id)
+        gu_w = gu_slice[expert_id, :, :].to(device).float()
+        dn_w = dn_slice[expert_id, :, :].to(device).float()
+        gu_out = _TORCH.nn.functional.linear(moe_in[tok_i], gu_w)
+        act = (_TORCH.nn.functional.gelu(gu_out[:, :inter], approximate="tanh") * gu_out[:, inter:]).to(_TORCH.bfloat16)
+        down_e = _TORCH.nn.functional.linear(act.float(), dn_w)
+        moe_acc.index_add_(0, tok_i, down_e * topk_w_t[tok_i, slot_i, None])
+        del gu_w, dn_w
+
+    post_ffw_2_w = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}post_feedforward_layernorm_2.weight", device)
+    h2 = _rms_norm_cuda(moe_acc, post_ffw_2_w, cfg.rms_norm_eps)
+    post_ffw_w = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}post_feedforward_layernorm.weight", device)
+    layer_scalar = _load_pt_tensor(ctx.readers, ctx.weight_map, f"{prefix}layer_scalar", device).float().reshape(())
+    return (x + _rms_norm_cuda(h1 + h2, post_ffw_w, cfg.rms_norm_eps)) * layer_scalar
+
+
+def _run_layer_cuda(  # noqa: PLR0913
+    x: torch.Tensor,
+    cfg: Gemma4TextConfig,
+    layer_idx: int,
+    geom: _LayerGeometry,
+    *,
+    weight_map: dict[str, Path],
+    rope_cache: tuple[torch.Tensor, torch.Tensor, int],
+    capture_router: bool,
+    captured: dict[str, np.ndarray],
+    capture_kv_slot: dict[str, tuple[np.ndarray, np.ndarray]] | None,
+) -> torch.Tensor:
+    layer_shards = dict.fromkeys(weight_map[name] for name in _layer_tensor_names(cfg, layer_idx, geom))
+    with contextlib.ExitStack() as stack:
+        readers = {shard: _open_shard_pt(stack, shard) for shard in layer_shards}
+        ctx = _CudaLayerContext(
+            cfg=cfg,
+            layer_idx=layer_idx,
+            geom=geom,
+            readers=readers,
+            weight_map=weight_map,
+            rope_cache=rope_cache,
+            capture_router=capture_router,
+            captured=captured,
+            capture_kv_slot=capture_kv_slot,
+        )
+        x = _run_attention_cuda(x, ctx)
+        if cfg.enable_moe_block:
+            return _run_moe_ffn_cuda(x, ctx)
+        prefix = f"{MODEL_PREFIX}.layers.{layer_idx}."
+        down_out = _run_dense_mlp_cuda(x, ctx)
+        post_ffw_w = _load_pt_tensor(readers, weight_map, f"{prefix}post_feedforward_layernorm.weight", x.device)
+        layer_scalar = _load_pt_tensor(readers, weight_map, f"{prefix}layer_scalar", x.device).float().reshape(())
+        return (x + _rms_norm_cuda(down_out, post_ffw_w, cfg.rms_norm_eps)) * layer_scalar
+
+
+def _find_last_kv_layers(geometries: Sequence[_LayerGeometry]) -> tuple[int, int]:
+    last_swa = max((idx for idx, geom in enumerate(geometries) if not geom.is_full), default=-1)
+    last_full = max((idx for idx, geom in enumerate(geometries) if geom.is_full), default=-1)
+    if last_swa < 0 or last_full < 0:
+        raise GoldenError("capture_shared_kv requires both sliding_attention and full_attention layers")
+    return last_swa, last_full
+
+
+def _run_target_forward_cpu(  # noqa: PLR0913
+    cfg: Gemma4TextConfig,
+    geometries: Sequence[_LayerGeometry],
+    weight_map: dict[str, Path],
+    resolved_tokens: tuple[int, ...],
+    *,
+    selected_set: set[int],
+    capture_stage_traces: bool,
+    capture_shared_kv: bool,
+) -> TargetForwardResult:
+    embed_scale = float(ml_dtypes.bfloat16(math.sqrt(cfg.hidden_size)))
+    embed_rows = _read_embed_rows(weight_map, resolved_tokens, cfg.hidden_size)
+    x = np.asarray(embed_rows.astype(np.float32) * np.float32(embed_scale), dtype=np.float32)
+    embed_out = x.copy()
+
+    stage_tensors: dict[str, np.ndarray] = {}
+    kv_slots: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    last_swa, last_full = _find_last_kv_layers(geometries) if capture_shared_kv else (-1, -1)
+
+    for layer_idx in range(cfg.num_hidden_layers):
+        want_kv = capture_shared_kv and layer_idx in (last_swa, last_full)
+        x = _run_layer(
+            x,
+            cfg,
+            layer_idx,
+            geometries[layer_idx],
+            weight_map,
+            capture=False,
+            captured=stage_tensors,
+            student_t_inputs=None,
+            capture_router=capture_stage_traces and cfg.enable_moe_block and layer_idx in selected_set,
+            capture_kv_slot=kv_slots if want_kv else None,
+        )
+        if capture_stage_traces and layer_idx in selected_set:
+            stage_tensors[f"layers.{layer_idx}.out"] = x.copy()
+
+    final_norm_shard = weight_map[FINAL_NORM_TENSOR]
+    with contextlib.ExitStack() as stack:
+        final_readers = {final_norm_shard: _open_shard(stack, final_norm_shard)}
+        final_norm_w = _read_small_tensor(final_readers, weight_map, FINAL_NORM_TENSOR)
+    lm_head_in_bf16 = _rms_norm(x, final_norm_w, cfg.rms_norm_eps).astype(ml_dtypes.bfloat16)
+
+    shared_kv = (
+        SharedKvState(
+            swa_k=kv_slots["swa"][0],
+            swa_v=kv_slots["swa"][1],
+            full_k=kv_slots["full"][0],
+            full_v=kv_slots["full"][1],
+        )
+        if capture_shared_kv
+        else None
+    )
+    return TargetForwardResult(
+        embed_out=embed_out,
+        lm_head_in_bf16=lm_head_in_bf16,
+        stage_tensors=stage_tensors,
+        shared_kv=shared_kv,
+    )
+
+
+def _run_target_forward_cuda(  # noqa: PLR0913
+    cfg: Gemma4TextConfig,
+    geometries: Sequence[_LayerGeometry],
+    weight_map: dict[str, Path],
+    resolved_tokens: tuple[int, ...],
+    *,
+    selected_set: set[int],
+    capture_stage_traces: bool,
+    capture_shared_kv: bool,
+) -> TargetForwardResult:
+    _require_cuda_torch()
+    device = _TORCH.device("cuda")
+    prev_tf32 = bool(_TORCH.backends.cuda.matmul.allow_tf32)
+    _TORCH.backends.cuda.matmul.allow_tf32 = False
+
+    try:
+        with _TORCH.inference_mode():
+            embed_scale = float(ml_dtypes.bfloat16(math.sqrt(cfg.hidden_size)))
+            embed_rows = _read_embed_rows(weight_map, resolved_tokens, cfg.hidden_size)
+            embed_out = np.asarray(embed_rows.astype(np.float32) * np.float32(embed_scale), dtype=np.float32)
+            x: torch.Tensor = _TORCH.from_numpy(embed_out).to(device)
+
+            seq_len = len(resolved_tokens)
+            rope_swa = _build_rope_tables_cuda(
+                seq_len,
+                cfg.head_dim,
+                rope_theta=cfg.sliding_rope_theta,
+                partial_rotary_factor=cfg.sliding_partial_rotary_factor,
+                device=device,
+            )
+            rope_full = _build_rope_tables_cuda(
+                seq_len,
+                cfg.global_head_dim,
+                rope_theta=cfg.full_rope_theta,
+                partial_rotary_factor=cfg.full_partial_rotary_factor,
+                device=device,
+            )
+
+            stage_tensors: dict[str, np.ndarray] = {}
+            kv_slots: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            last_swa, last_full = _find_last_kv_layers(geometries) if capture_shared_kv else (-1, -1)
+
+            for layer_idx in range(cfg.num_hidden_layers):
+                geom = geometries[layer_idx]
+                want_kv = capture_shared_kv and layer_idx in (last_swa, last_full)
+                x = _run_layer_cuda(
+                    x,
+                    cfg,
+                    layer_idx,
+                    geom,
+                    weight_map=weight_map,
+                    rope_cache=rope_full if geom.is_full else rope_swa,
+                    capture_router=capture_stage_traces and cfg.enable_moe_block and layer_idx in selected_set,
+                    captured=stage_tensors,
+                    capture_kv_slot=kv_slots if want_kv else None,
+                )
+                if capture_stage_traces and layer_idx in selected_set:
+                    stage_tensors[f"layers.{layer_idx}.out"] = x.cpu().numpy().astype(np.float32, copy=False)
+
+            final_norm_shard = weight_map[FINAL_NORM_TENSOR]
+            with contextlib.ExitStack() as stack:
+                final_readers = {final_norm_shard: _open_shard_pt(stack, final_norm_shard)}
+                final_norm_w = _load_pt_tensor(final_readers, weight_map, FINAL_NORM_TENSOR, device)
+            lm_head_in_bf16 = _tensor_to_bf16_numpy(_rms_norm_cuda(x, final_norm_w, cfg.rms_norm_eps))
+    finally:
+        _TORCH.backends.cuda.matmul.allow_tf32 = prev_tf32
+        _TORCH.cuda.empty_cache()
+
+    shared_kv = (
+        SharedKvState(
+            swa_k=kv_slots["swa"][0],
+            swa_v=kv_slots["swa"][1],
+            full_k=kv_slots["full"][0],
+            full_v=kv_slots["full"][1],
+        )
+        if capture_shared_kv
+        else None
+    )
+    return TargetForwardResult(
+        embed_out=embed_out,
+        lm_head_in_bf16=lm_head_in_bf16,
+        stage_tensors=stage_tensors,
+        shared_kv=shared_kv,
+    )
+
+
+def run_gemma4_target_forward(  # noqa: PLR0913
+    input_root: Path,
+    cfg: Gemma4TextConfig,
+    weight_map: dict[str, Path],
+    resolved_tokens: tuple[int, ...],
+    *,
+    selected_layers: Sequence[int] = (),
+    capture_stage_traces: bool = False,
+    capture_shared_kv: bool = False,
+    device: str = "cpu",
+) -> TargetForwardResult:
+    """Execute a streaming Gemma 4 target forward pass on CPU (NumPy) or CUDA (PyTorch)."""
+    resolved_device = _validate_device(device)
+    if not input_root.is_dir():
+        raise GoldenError(f"input directory does not exist: {input_root}")
+    geometries = _validate_checkpoint_tensors(cfg, weight_map)
+    selected_set = set(selected_layers)
+    if resolved_device == "cuda":
+        return _run_target_forward_cuda(
+            cfg,
+            geometries,
+            weight_map,
+            resolved_tokens,
+            selected_set=selected_set,
+            capture_stage_traces=capture_stage_traces,
+            capture_shared_kv=capture_shared_kv,
+        )
+    return _run_target_forward_cpu(
+        cfg,
+        geometries,
+        weight_map,
+        resolved_tokens,
+        selected_set=selected_set,
+        capture_stage_traces=capture_stage_traces,
+        capture_shared_kv=capture_shared_kv,
+    )
+
+
+def load_gemma4_weight_map(input_root: Path) -> dict[str, Path]:
+    """Load safetensors weight_map supporting both repo-local and shared HF hub/blobs symlinks."""
+    return load_checkpoint_weight_map(input_root)
 
 
 def capture_activations_package(  # noqa: PLR0913
@@ -797,7 +1507,7 @@ def capture_activations_package(  # noqa: PLR0913
     selected_set = set(selected_layers)
     student_t_layer = max(selected_layers)
     resolved_tokens = _resolve_token_ids(cfg.vocab_size, token_ids)
-    weight_map = load_checkpoint_weight_map(input_root)
+    weight_map = load_gemma4_weight_map(input_root)
     geometries = _validate_checkpoint_tensors(cfg, weight_map)
 
     embed_scale = float(ml_dtypes.bfloat16(math.sqrt(cfg.hidden_size)))
@@ -889,7 +1599,7 @@ def _accumulate_lm_head_tile(
         acc.target_logits[tok_start + local_rows] = tile_f64[local_rows, targets_chunk[local_rows] - v_start]
 
 
-def _validate_embed_slice(tensor_slice: _TensorSlice, hidden_size: int) -> int:
+def _validate_embed_slice(tensor_slice: _TensorSlice | _PtTensorSlice, hidden_size: int) -> int:
     dtype_name = tensor_slice.get_dtype()
     if dtype_name not in ALLOWED_FLOAT_DTYPES:
         raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{EMBED_TOKENS_TENSOR}'")
@@ -922,6 +1632,27 @@ def _finalize_lm_head_result(
     )
 
 
+def _init_lm_head_eval_buffers(
+    seq_len: int,
+    vocab_size: int,
+    target_ids: np.ndarray,
+    logit_start: int | None,
+) -> tuple[np.ndarray | None, _LmHeadAccumulator]:
+    num_targets = int(target_ids.shape[0])
+    lm_head_logits = (
+        np.empty((seq_len - logit_start, vocab_size), dtype=np.float32) if logit_start is not None else None
+    )
+    acc = _LmHeadAccumulator(
+        target_ids=target_ids,
+        lse_max=np.full(num_targets, -np.inf, dtype=np.float64),
+        lse_sum=np.zeros(num_targets, dtype=np.float64),
+        target_logits=np.empty(num_targets, dtype=np.float64),
+        best_val=np.full(num_targets, -np.inf, dtype=np.float32),
+        best_id=np.zeros(num_targets, dtype=np.int32),
+    )
+    return lm_head_logits, acc
+
+
 def _eval_lm_head_streaming(  # noqa: PLR0913
     weight_map: dict[str, Path],
     lm_head_in_bf16: np.ndarray,
@@ -940,18 +1671,7 @@ def _eval_lm_head_streaming(  # noqa: PLR0913
         reader = _open_shard(stack, shard_path)
         tensor_slice = reader.get_slice(EMBED_TOKENS_TENSOR)
         vocab_size = _validate_embed_slice(tensor_slice, hidden_size)
-
-        lm_head_logits = (
-            np.empty((seq_len - logit_start, vocab_size), dtype=np.float32) if logit_start is not None else None
-        )
-        acc = _LmHeadAccumulator(
-            target_ids=target_ids,
-            lse_max=np.full(num_targets, -np.inf, dtype=np.float64),
-            lse_sum=np.zeros(num_targets, dtype=np.float64),
-            target_logits=np.empty(num_targets, dtype=np.float64),
-            best_val=np.full(num_targets, -np.inf, dtype=np.float32),
-            best_id=np.zeros(num_targets, dtype=np.int32),
-        )
+        lm_head_logits, acc = _init_lm_head_eval_buffers(seq_len, vocab_size, target_ids, logit_start)
 
         for v_start in range(0, vocab_size, vocab_chunk_size):
             v_end = min(v_start + vocab_chunk_size, vocab_size)
@@ -972,21 +1692,140 @@ def _eval_lm_head_streaming(  # noqa: PLR0913
     return _finalize_lm_head_result(acc, lm_head_logits)
 
 
+def _eval_lm_head_streaming_cuda(  # noqa: PLR0913
+    weight_map: dict[str, Path],
+    lm_head_in_bf16: np.ndarray,
+    target_ids: np.ndarray,
+    *,
+    softcap: float,
+    logit_start: int | None,
+    vocab_chunk_size: int = CUDA_LM_HEAD_VOCAB_CHUNK,
+) -> _LmHeadEvalResult:
+    _require_cuda_torch()
+    device = _TORCH.device("cuda")
+    prev_tf32 = bool(_TORCH.backends.cuda.matmul.allow_tf32)
+    _TORCH.backends.cuda.matmul.allow_tf32 = False
+
+    seq_len, hidden_size = lm_head_in_bf16.shape
+    num_targets = int(target_ids.shape[0])
+    shard_path = weight_map[EMBED_TOKENS_TENSOR]
+
+    try:
+        with _TORCH.inference_mode(), contextlib.ExitStack() as stack:
+            reader = _open_shard_pt(stack, shard_path)
+            tensor_slice = reader.get_slice(EMBED_TOKENS_TENSOR)
+            vocab_size = _validate_embed_slice(tensor_slice, hidden_size)
+
+            lm_in_gpu = _TORCH.from_numpy(lm_head_in_bf16.astype(np.float32)).to(device)
+            lm_head_logits, acc = _init_lm_head_eval_buffers(seq_len, vocab_size, target_ids, logit_start)
+
+            for v_start in range(0, vocab_size, vocab_chunk_size):
+                v_end = min(v_start + vocab_chunk_size, vocab_size)
+                w_chunk = tensor_slice[v_start:v_end, :].to(device).float()
+                raw_chunk = _TORCH.matmul(lm_in_gpu, w_chunk.T)
+                del w_chunk
+                if softcap > 0.0:
+                    capped_chunk = (float(softcap) * _TORCH.tanh(raw_chunk.double() / float(softcap))).float()
+                else:
+                    capped_chunk = raw_chunk
+                tile_np = capped_chunk.cpu().numpy()
+                del raw_chunk, capped_chunk
+                if not bool(np.isfinite(tile_np).all()):
+                    raise GoldenError("lm_head logits contain non-finite values (NaN or Inf)")
+                if lm_head_logits is not None and logit_start is not None:
+                    lm_head_logits[:, v_start:v_end] = tile_np[logit_start:]
+                if num_targets > 0:
+                    _accumulate_lm_head_tile(acc, tile_np[:num_targets], 0, v_start)
+    finally:
+        _TORCH.backends.cuda.matmul.allow_tf32 = prev_tf32
+        _TORCH.cuda.empty_cache()
+
+    return _finalize_lm_head_result(acc, lm_head_logits)
+
+
+def eval_lm_head_rows_streaming(
+    weight_map: dict[str, Path],
+    tensor_name: str,
+    rows_bf16: np.ndarray,
+    *,
+    softcap: float = 0.0,
+    device: str = "cpu",
+) -> np.ndarray:
+    """Compute exact full-vocab FP32 logits for a small batch of rows via chunked streaming."""
+    resolved_device = _validate_device(device)
+    rows_f32 = rows_bf16.astype(np.float32)
+    num_rows, hidden_size = rows_f32.shape
+    shard_path = weight_map[tensor_name]
+
+    if resolved_device == "cuda":
+        _require_cuda_torch()
+        torch_dev = _TORCH.device("cuda")
+        prev_tf32 = bool(_TORCH.backends.cuda.matmul.allow_tf32)
+        _TORCH.backends.cuda.matmul.allow_tf32 = False
+        try:
+            with _TORCH.inference_mode(), contextlib.ExitStack() as stack:
+                reader = _open_shard_pt(stack, shard_path)
+                tensor_slice = reader.get_slice(tensor_name)
+                dtype_name = tensor_slice.get_dtype()
+                if dtype_name not in ALLOWED_FLOAT_DTYPES:
+                    raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{tensor_name}'")
+                shape = list(tensor_slice.get_shape())
+                if len(shape) != MATRIX_NDIM or shape[1] != hidden_size or shape[0] <= 0:
+                    raise GoldenError(f"tensor '{tensor_name}' shape {shape} incompatible with width {hidden_size}")
+                vocab_size = int(shape[0])
+                out = np.empty((num_rows, vocab_size), dtype=np.float32)
+                rows_gpu = _TORCH.from_numpy(rows_f32).to(torch_dev)
+                for v_start in range(0, vocab_size, CUDA_LM_HEAD_VOCAB_CHUNK):
+                    v_end = min(v_start + CUDA_LM_HEAD_VOCAB_CHUNK, vocab_size)
+                    w_chunk = tensor_slice[v_start:v_end, :].to(torch_dev).float()
+                    raw = _TORCH.matmul(rows_gpu, w_chunk.T)
+                    del w_chunk
+                    tile = (
+                        (float(softcap) * _TORCH.tanh(raw.double() / float(softcap))).float() if softcap > 0.0 else raw
+                    )
+                    out[:, v_start:v_end] = tile.cpu().numpy()
+                    del raw, tile
+                return out
+        finally:
+            _TORCH.backends.cuda.matmul.allow_tf32 = prev_tf32
+            _TORCH.cuda.empty_cache()
+
+    with contextlib.ExitStack() as stack:
+        np_reader = _open_shard(stack, shard_path)
+        np_slice = np_reader.get_slice(tensor_name)
+        dtype_name = np_slice.get_dtype()
+        if dtype_name not in ALLOWED_FLOAT_DTYPES:
+            raise GoldenError(f"unsupported dtype '{dtype_name}' for tensor '{tensor_name}'")
+        shape = list(np_slice.get_shape())
+        if len(shape) != MATRIX_NDIM or shape[1] != hidden_size or shape[0] <= 0:
+            raise GoldenError(f"tensor '{tensor_name}' shape {shape} incompatible with width {hidden_size}")
+        vocab_size = int(shape[0])
+        out = np.empty((num_rows, vocab_size), dtype=np.float32)
+        for v_start in range(0, vocab_size, MATMUL_ROW_CHUNK):
+            v_end = min(v_start + MATMUL_ROW_CHUNK, vocab_size)
+            w_np = np_slice[v_start:v_end, :].astype(np.float32)
+            out[:, v_start:v_end] = apply_logit_softcap_f32(np.matmul(rows_f32, w_np.T), softcap)
+        return out
+
+
 def capture_runner_eval_package(  # noqa: PLR0913
     input_dir: Path,
     output_dir: Path,
     *,
     repo_id: str = DEFAULT_QAT_REPO_ID,
     revision: str = "",
-    layers: Sequence[int] | None = None,
+    layers: Sequence[int] | str | None = None,
     token_ids: Sequence[int] | None = None,
     min_tokens: int | None = None,
     max_logit_rows: int = DEFAULT_MAX_LOGIT_ROWS,
     capture_stage_traces: bool = True,
+    capture_final_norm: bool | None = None,
+    device: str = "cpu",
 ) -> dict[str, Any]:
-    """Run a streaming CPU Gemma 4 forward pass and package runner eval oracles + stage traces."""
+    """Run a streaming Gemma 4 forward pass (dense or MoE) and package eval oracles + stage traces."""
     if type(max_logit_rows) is not int or max_logit_rows <= 0:
         raise GoldenError("max_logit_rows must be a positive integer")
+    resolved_device = _validate_device(device)
 
     input_root = input_dir.resolve()
     if not input_root.is_dir():
@@ -994,51 +1833,39 @@ def capture_runner_eval_package(  # noqa: PLR0913
 
     cfg = parse_gemma4_text_config(input_root)
     selected_layers = _select_capture_layers(cfg, layers)
-    selected_set = set(selected_layers)
     base_tokens = _resolve_token_ids(cfg.vocab_size, token_ids)
     resolved_tokens = build_eval_token_sequence(base_tokens, min_tokens=min_tokens)
     if len(resolved_tokens) < MIN_EVAL_TOKENS:
         raise GoldenError(f"capture_runner_eval_package requires at least {MIN_EVAL_TOKENS} tokens")
 
-    weight_map = load_checkpoint_weight_map(input_root)
-    geometries = _validate_checkpoint_tensors(cfg, weight_map)
-
-    embed_scale = float(ml_dtypes.bfloat16(math.sqrt(cfg.hidden_size)))
-    embed_rows = _read_embed_rows(weight_map, resolved_tokens, cfg.hidden_size)
-    x = np.asarray(embed_rows.astype(np.float32) * np.float32(embed_scale), dtype=np.float32)
+    weight_map = load_gemma4_weight_map(input_root)
+    fwd = run_gemma4_target_forward(
+        input_root,
+        cfg,
+        weight_map,
+        resolved_tokens,
+        selected_layers=selected_layers,
+        capture_stage_traces=capture_stage_traces,
+        capture_shared_kv=False,
+        device=resolved_device,
+    )
 
     tensors: dict[str, np.ndarray] = {
         "prompt_token_ids": np.asarray(resolved_tokens, dtype=np.int32),
     }
     if capture_stage_traces:
-        tensors["embed_out"] = x.copy()
-
-    unused_captures: dict[str, np.ndarray] = {}
-    for layer_idx in range(cfg.num_hidden_layers):
-        x = _run_layer(
-            x,
-            cfg,
-            layer_idx,
-            geometries[layer_idx],
-            weight_map,
-            capture=False,
-            captured=unused_captures,
-            student_t_inputs=None,
-        )
-        if capture_stage_traces and layer_idx in selected_set:
-            tensors[f"layers.{layer_idx}.out"] = x.copy()
-
-    final_norm_shard = weight_map[FINAL_NORM_TENSOR]
-    with contextlib.ExitStack() as stack:
-        final_readers = {final_norm_shard: _open_shard(stack, final_norm_shard)}
-        final_norm_w = _read_small_tensor(final_readers, weight_map, FINAL_NORM_TENSOR)
-    lm_head_in_bf16 = _rms_norm(x, final_norm_w, cfg.rms_norm_eps).astype(ml_dtypes.bfloat16)
+        tensors["embed_out"] = fwd.embed_out
+        tensors.update(fwd.stage_tensors)
+        want_final_norm = cfg.enable_moe_block if capture_final_norm is None else capture_final_norm
+        if want_final_norm:
+            tensors["final_norm_out"] = fwd.lm_head_in_bf16.astype(np.float32)
 
     target_ids = np.asarray(resolved_tokens[1:], dtype=np.int32)
     logit_start = max(0, len(resolved_tokens) - max_logit_rows) if capture_stage_traces else None
-    lm_eval = _eval_lm_head_streaming(
+    eval_fn = _eval_lm_head_streaming_cuda if resolved_device == "cuda" else _eval_lm_head_streaming
+    lm_eval = eval_fn(
         weight_map,
-        lm_head_in_bf16,
+        fwd.lm_head_in_bf16,
         target_ids,
         softcap=cfg.final_logit_softcapping,
         logit_start=logit_start,

@@ -1083,6 +1083,19 @@ warp_status_t MoeArena::set_page_cap(size_t new_cap_pages) {
     return WARP_OK;
 }
 
+warp_status_t MoeArena::set_min_pages(size_t new_min_pages) {
+    const std::scoped_lock transition_lock(transition_mu_);
+    if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
+        return ready;
+    }
+    const std::scoped_lock state_lock(state_mu_);
+    if (new_min_pages > state_.max_pages) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    state_.min_pages = new_min_pages;
+    return WARP_OK;
+}
+
 core::GovernorArenaDescriptor MoeArena::make_governor_descriptor(std::string arena_id,
                                                                  std::string owner_model_id) {
     core::GovernorArenaDescriptor desc{};

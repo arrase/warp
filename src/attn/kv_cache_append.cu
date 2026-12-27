@@ -93,9 +93,13 @@ __device__ __forceinline__ uint4 load_norm_bf16_u4(const __nv_bfloat16* base, in
     return out;
 }
 
+__device__ __forceinline__ float apply_norm_weight_offset(float w, float weight_offset) noexcept {
+    return (weight_offset == 0.0F) ? w : (weight_offset + w);
+}
+
 __device__ __forceinline__ void
 transform_bf16x2_pair(uint32_t lo_bits, uint32_t hi_bits, float inv_rms, uint32_t w_lo_bits,
-                      uint32_t w_hi_bits, bool has_w, bool apply_rope,
+                      uint32_t w_hi_bits, bool has_w, float weight_offset, bool apply_rope,
                       const warp::kernels::RopeTab& rope_tab, int32_t pos, int j0, uint32_t& out_lo,
                       uint32_t& out_hi) noexcept {
     float2 a = unpack_bf16x2_to_f32(lo_bits);
@@ -107,10 +111,10 @@ transform_bf16x2_pair(uint32_t lo_bits, uint32_t hi_bits, float inv_rms, uint32_
     if (has_w) {
         const float2 wl = unpack_bf16x2_to_f32(w_lo_bits);
         const float2 wh = unpack_bf16x2_to_f32(w_hi_bits);
-        a.x *= wl.x;
-        a.y *= wl.y;
-        b.x *= wh.x;
-        b.y *= wh.y;
+        a.x *= apply_norm_weight_offset(wl.x, weight_offset);
+        a.y *= apply_norm_weight_offset(wl.y, weight_offset);
+        b.x *= apply_norm_weight_offset(wh.x, weight_offset);
+        b.y *= apply_norm_weight_offset(wh.y, weight_offset);
     }
 
     float y0x = a.x;
@@ -138,8 +142,9 @@ transform_bf16x2_pair(uint32_t lo_bits, uint32_t hi_bits, float inv_rms, uint32_
 
 __device__ __forceinline__ void
 transform_and_store_u4_pair(uint4 x_lo, uint4 x_hi, float inv_rms, const __nv_bfloat16* norm_w,
-                            bool w_aligned, bool apply_rope, const warp::kernels::RopeTab& rope_tab,
-                            int32_t pos, int vec_idx, int half_vecs, uint4* dst_u4) noexcept {
+                            bool w_aligned, float weight_offset, bool apply_rope,
+                            const warp::kernels::RopeTab& rope_tab, int32_t pos, int vec_idx,
+                            int half_vecs, uint4* dst_u4) noexcept {
     const bool has_w = (norm_w != nullptr);
     uint4 w_lo{};
     uint4 w_hi{};
@@ -152,14 +157,14 @@ transform_and_store_u4_pair(uint4 x_lo, uint4 x_hi, float inv_rms, const __nv_bf
     const bool do_rope = apply_rope && (j_base < rope_tab.rotary_pairs);
     uint4 o_lo{};
     uint4 o_hi{};
-    transform_bf16x2_pair(x_lo.x, x_hi.x, inv_rms, w_lo.x, w_hi.x, has_w, do_rope, rope_tab, pos,
-                          j_base + 0, o_lo.x, o_hi.x);
-    transform_bf16x2_pair(x_lo.y, x_hi.y, inv_rms, w_lo.y, w_hi.y, has_w, do_rope, rope_tab, pos,
-                          j_base + 2, o_lo.y, o_hi.y);
-    transform_bf16x2_pair(x_lo.z, x_hi.z, inv_rms, w_lo.z, w_hi.z, has_w, do_rope, rope_tab, pos,
-                          j_base + 4, o_lo.z, o_hi.z);
-    transform_bf16x2_pair(x_lo.w, x_hi.w, inv_rms, w_lo.w, w_hi.w, has_w, do_rope, rope_tab, pos,
-                          j_base + 6, o_lo.w, o_hi.w);
+    transform_bf16x2_pair(x_lo.x, x_hi.x, inv_rms, w_lo.x, w_hi.x, has_w, weight_offset, do_rope,
+                          rope_tab, pos, j_base + 0, o_lo.x, o_hi.x);
+    transform_bf16x2_pair(x_lo.y, x_hi.y, inv_rms, w_lo.y, w_hi.y, has_w, weight_offset, do_rope,
+                          rope_tab, pos, j_base + 2, o_lo.y, o_hi.y);
+    transform_bf16x2_pair(x_lo.z, x_hi.z, inv_rms, w_lo.z, w_hi.z, has_w, weight_offset, do_rope,
+                          rope_tab, pos, j_base + 4, o_lo.z, o_hi.z);
+    transform_bf16x2_pair(x_lo.w, x_hi.w, inv_rms, w_lo.w, w_hi.w, has_w, weight_offset, do_rope,
+                          rope_tab, pos, j_base + 6, o_lo.w, o_hi.w);
     dst_u4[vec_idx] = o_lo;
     dst_u4[vec_idx + half_vecs] = o_hi;
 }
@@ -246,8 +251,8 @@ __global__ void __launch_bounds__(kPrepBlockThreads)
                 const float inv_rms =
                     1.0F / sqrtf((total_ss / static_cast<float>(kv.head_dim)) + eps);
                 if (lane < half_vecs) {
-                    transform_and_store_u4_pair(x_lo, x_hi, inv_rms, norm_w, w_aligned, apply_rope,
-                                                rope_tab, pos, lane, half_vecs, dst_u4);
+                    transform_and_store_u4_pair(x_lo, x_hi, inv_rms, norm_w, w_aligned, 0.0F,
+                                                apply_rope, rope_tab, pos, lane, half_vecs, dst_u4);
                 }
             } else {
                 float ss = 0.0F;
@@ -259,10 +264,59 @@ __global__ void __launch_bounds__(kPrepBlockThreads)
                     1.0F / sqrtf((total_ss / static_cast<float>(kv.head_dim)) + eps);
                 for (int v = lane; v < half_vecs; v += kWarpSize) {
                     transform_and_store_u4_pair(src_u4[v], src_u4[v + half_vecs], inv_rms, norm_w,
-                                                w_aligned, apply_rope, rope_tab, pos, v, half_vecs,
-                                                dst_u4);
+                                                w_aligned, 0.0F, apply_rope, rope_tab, pos, v,
+                                                half_vecs, dst_u4);
                 }
             }
+        }
+    }
+
+    warp::kernels::pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(kPrepBlockThreads)
+    attn_prep_q_only_kernel(const __nv_bfloat16* q_src, int64_t q_in_row_stride,
+                            __nv_bfloat16* q_out, const __nv_bfloat16* q_norm_w, float eps,
+                            float weight_offset, warp::kernels::RopeTab rope_tab,
+                            const int32_t* d_positions, int n_head, int head_dim,
+                            int64_t total_heads) {
+    warp::kernels::pdl_wait();
+
+    const int warp = static_cast<int>(threadIdx.x >> 5U);
+    const int lane = static_cast<int>(threadIdx.x & 31U);
+    const int64_t flat_idx =
+        (static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(kPrepWarpsPerBlock)) + warp;
+
+    if (flat_idx < total_heads) {
+        const int row = static_cast<int>(flat_idx / static_cast<int64_t>(n_head));
+        const int head = static_cast<int>(flat_idx - (static_cast<int64_t>(row) * n_head));
+        const int32_t pos = (d_positions != nullptr) ? d_positions[row] : -1;
+        const bool w_aligned =
+            (q_norm_w != nullptr) && ((reinterpret_cast<uintptr_t>(q_norm_w) & 15U) == 0U);
+        const bool apply_rope = (rope_tab.rotary_pairs > 0) && (pos >= 0) &&
+                                (static_cast<int64_t>(pos) < rope_tab.max_positions);
+        const size_t src_off = (static_cast<size_t>(row) * static_cast<size_t>(q_in_row_stride)) +
+                               (static_cast<size_t>(head) * static_cast<size_t>(head_dim));
+        const size_t dst_off =
+            ((static_cast<size_t>(row) * static_cast<size_t>(n_head)) + static_cast<size_t>(head)) *
+            static_cast<size_t>(head_dim);
+        const auto* src_u4 = reinterpret_cast<const uint4*>(q_src + src_off);
+        auto* dst_u4 = reinterpret_cast<uint4*>(q_out + dst_off);
+        const int half_vecs = head_dim / 16;
+
+        uint4 x_lo{};
+        uint4 x_hi{};
+        float ss = 0.0F;
+        if (lane < half_vecs) {
+            x_lo = src_u4[lane];
+            x_hi = src_u4[lane + half_vecs];
+            ss = sum_sq_bf16_u4(x_lo) + sum_sq_bf16_u4(x_hi);
+        }
+        const float total_ss = warp_reduce_sum_32(ss);
+        const float inv_rms = 1.0F / sqrtf((total_ss / static_cast<float>(head_dim)) + eps);
+        if (lane < half_vecs) {
+            transform_and_store_u4_pair(x_lo, x_hi, inv_rms, q_norm_w, w_aligned, weight_offset,
+                                        apply_rope, rope_tab, pos, lane, half_vecs, dst_u4);
         }
     }
 
@@ -384,6 +438,61 @@ warp_status_t attn_prep_and_kv_append_bf16(const AttnPrepAppendParams& params,
     }
     return dispatch_prep_and_append<false>(params, effective_stride, heads_per_row, total_heads, kv,
                                            stream);
+}
+
+warp_status_t attn_prep_q_only_bf16(const AttnPrepQOnlyParams& params,
+                                    cudaStream_t stream) noexcept {
+    if (!is_supported_phase06_head_dim(params.head_dim) || params.total_rows <= 0 ||
+        params.n_head <= 0 || params.n_head > kMaxGridY || params.q_src == nullptr ||
+        params.q_out == nullptr || !std::isfinite(params.eps) || params.eps < 0.0F ||
+        !std::isfinite(params.weight_offset) || !is_aligned(params.q_src, 16U) ||
+        !is_aligned(params.q_out, 16U)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (params.q_norm_w != nullptr && !is_aligned(params.q_norm_w, alignof(__nv_bfloat16))) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    const bool no_rope = (params.rope_tab.rotary_pairs == 0) && (params.rope_tab.head_dim == 0) &&
+                         (params.rope_tab.lo == nullptr) && (params.rope_tab.hi == nullptr) &&
+                         (params.rope_tab.max_positions == 0LL);
+    if (!no_rope && !is_valid_rope_tab(params.rope_tab, params.head_dim)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (params.rope_tab.rotary_pairs > 0) {
+        if (params.d_positions == nullptr || !is_aligned(params.d_positions, alignof(int32_t))) {
+            return WARP_ERR_INVALID_ARG;
+        }
+    } else if (params.d_positions != nullptr && !is_aligned(params.d_positions, alignof(int32_t))) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    const int64_t packed_stride =
+        static_cast<int64_t>(params.n_head) * static_cast<int64_t>(params.head_dim);
+    if (params.q_in_row_stride < 0LL ||
+        (params.q_in_row_stride > 0LL &&
+         (params.q_in_row_stride < packed_stride || (params.q_in_row_stride % 8LL) != 0LL))) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    const int64_t effective_stride =
+        (params.q_in_row_stride == 0LL) ? packed_stride : params.q_in_row_stride;
+    if (params.q_out == params.q_src && effective_stride != packed_stride &&
+        params.total_rows > 1) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    const int64_t total_heads =
+        static_cast<int64_t>(params.total_rows) * static_cast<int64_t>(params.n_head);
+    const int64_t num_blocks = ((total_heads - 1LL) / kPrepWarpsPerBlock) + 1LL;
+    if (num_blocks > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    return warp::kernels::launch_pdl(
+        attn_prep_q_only_kernel, dim3(static_cast<uint32_t>(num_blocks)),
+        dim3(static_cast<uint32_t>(kPrepBlockThreads)), 0U, stream, params.q_src, effective_stride,
+        params.q_out, params.q_norm_w, params.eps, params.weight_offset, params.rope_tab,
+        params.d_positions, params.n_head, params.head_dim, total_heads);
 }
 
 } // namespace warp::attn

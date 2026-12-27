@@ -237,6 +237,7 @@ struct LoadedModelEntry {
     ModelMemoryUsage mem{};
     uint64_t planned_swa_kv_pages = 0ULL;
     uint64_t planned_global_kv_pages = 0ULL;
+    uint64_t planned_moe_pages = 0ULL;
     uint32_t max_batch = 4U;
     uint32_t max_context_tokens = 32768U;
     uint32_t max_chunk_tokens = 512U;
@@ -397,6 +398,7 @@ class WarpEngine {
         scheduler::EngineMetrics cached_metrics{};
         VramAccountingSnapshot last_accounting{};
         uint64_t vram_scratch_bytes = 0ULL;
+        uint64_t vram_moe_bytes = 0ULL;
         std::vector<ModelSnapshot> model_snapshots;
         bool shutting_down = false;
     };

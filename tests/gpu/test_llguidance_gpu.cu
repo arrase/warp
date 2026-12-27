@@ -1507,6 +1507,22 @@ TEST(LlguidanceGpuMatrixTest, FullPhase08Sm120VerificationMatrix) {
     //     verified against independent single-request B=1 oracles and fresh LlgMatcher*)
     // =========================================================================
     {
+        // Disable speculative decoding for this non-speculative GraphOverlappedMask B=2 vs B=1
+        // single-seed parity check: under WARP_SPECULATIVE_AUTO, batch-scaled K(B) shifts burst
+        // boundaries between verified tokens (top_logprobs=1) and post-step ff_tokens (=0) and
+        // changes rejection-sampling vs plain-sampling Philox draws for T > 0.
+        warp_model_config_t non_spec_cfg{};
+        non_spec_cfg.struct_size = sizeof(warp_model_config_t);
+        non_spec_cfg.flags = WARP_MODEL_FLAG_NONE;
+        non_spec_cfg.model_id = kModelId;
+        non_spec_cfg.max_batch = 4U;
+        non_spec_cfg.max_context_tokens = 4096U;
+        non_spec_cfg.max_chunk_tokens = 512U;
+        non_spec_cfg.eval_lm_head_micro_batch = 32U;
+        non_spec_cfg.target_residency = static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE);
+        non_spec_cfg.speculative = static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED);
+        ASSERT_EQ(warp_model_load(engine.get(), &non_spec_cfg, nullptr), WARP_OK);
+
         constexpr const char* kStrictCodeSchema =
             R"({"type":"object","properties":{"code":{"type":"integer","minimum":100,"maximum":999},"tag":{"type":"string","enum":["ALPHA","BETA"]}},"required":["code","tag"],"additionalProperties":false})";
         const std::vector<int32_t> prose_prompt =

@@ -175,6 +175,9 @@ impl MockBackend {
             host_mlocked_bytes: 0,
             host_parked_bytes: 0,
             is_mlocked: false,
+            vram_moe_bytes: 8_589_934_592,
+            moe_hot_experts: 2800,
+            moe_total_experts: 3840,
         };
         let metrics = sys::warp_engine_metrics_t {
             decode_steps: 42,
@@ -191,6 +194,15 @@ impl MockBackend {
             host_parked_current_bytes: 0,
             host_parked_peak_bytes: 2_585_356_288,
             refused_capacity_total: 3,
+            vram_moe_bytes: 8_589_934_592,
+            spec_draft_tokens_total: 120,
+            spec_accepted_tokens_total: 90,
+            spec_verify_steps_total: 30,
+            spec_suffix_hits_total: 12,
+            spec_drafter_time_us: 4500,
+            moe_gpu_time_us: 9000,
+            moe_cpu_time_us: 6000,
+            moe_cold_experts_total: 240,
             ..Default::default()
         };
         Arc::new(Self {
@@ -762,11 +774,23 @@ async fn ops_answer_now_404_models_and_metrics_render_all_23_engine_fields() {
         "warp_engine_host_parked_current_bytes 0",
         "warp_engine_host_parked_peak_bytes 2585356288",
         "warp_engine_refused_capacity_total 3",
+        "warp_engine_vram_moe_bytes 8589934592",
+        "warp_engine_spec_draft_tokens_total 120",
+        "warp_engine_spec_accepted_tokens_total 90",
+        "warp_engine_spec_verify_steps_total 30",
+        "warp_engine_spec_suffix_hits_total 12",
+        "warp_engine_spec_drafter_time_us_total 4500",
+        "warp_engine_moe_gpu_time_us_total 9000",
+        "warp_engine_moe_cpu_time_us_total 6000",
+        "warp_engine_moe_cold_experts_total 240",
         "warp_model_residency{model=\"gemma4:12b-it-qat\"} 1",
         "warp_model_vram_kv_budget_bytes{model=\"gemma4:12b-it-qat\"} 2684354560",
         "warp_model_vram_gdn_bytes{model=\"gemma4:12b-it-qat\"} 0",
         "warp_model_vram_graphs_bytes{model=\"gemma4:12b-it-qat\"} 67108864",
         "warp_model_host_parked_bytes{model=\"gemma4:12b-it-qat\"} 0",
+        "warp_model_vram_moe_bytes{model=\"gemma4:12b-it-qat\"} 8589934592",
+        "warp_model_moe_hot_experts{model=\"gemma4:12b-it-qat\"} 2800",
+        "warp_model_moe_total_experts{model=\"gemma4:12b-it-qat\"} 3840",
         "warp_http_active_requests",
     ] {
         assert!(

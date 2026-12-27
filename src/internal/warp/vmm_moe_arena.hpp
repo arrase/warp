@@ -170,6 +170,7 @@ class MoeArena {
     [[nodiscard]] size_t reclaimable_pages() const noexcept;
     [[nodiscard]] size_t reclaim_pages(size_t max_pages);
     [[nodiscard]] warp_status_t set_page_cap(size_t new_cap_pages);
+    [[nodiscard]] warp_status_t set_min_pages(size_t new_min_pages);
 
     [[nodiscard]] core::GovernorArenaDescriptor
     make_governor_descriptor(std::string arena_id, std::string owner_model_id);

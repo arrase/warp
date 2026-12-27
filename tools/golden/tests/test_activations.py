@@ -2,32 +2,47 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import ml_dtypes
 import numpy as np
 import pytest
+from _fake_torch import FakeTensor, FakeTorch, fake_safe_open
 from safetensors import safe_open
 from safetensors.numpy import save_file
 
+from warp_golden import activations as activations_mod
 from warp_golden.activations import (
     DEFAULT_FINAL_LOGIT_SOFTCAPPING,
     STUDENT_T_SEED,
     _apply_rope,
+    _apply_rope_cuda,
+    _build_rope_tables_cuda,
     _eval_lm_head_streaming,
+    _eval_lm_head_streaming_cuda,
+    _find_last_kv_layers,
     _gelu_pytorch_tanh,
+    _load_pt_tensor,
+    _open_shard_pt,
+    _require_cuda_torch,
     _rms_norm,
+    _select_capture_layers,
+    _validate_device,
+    _validate_expert_3d_slice,
     apply_logit_softcap_f32,
     build_eval_token_sequence,
     capture_activations_package,
     capture_runner_eval_package,
     compute_ref_logprobs_and_top1,
+    eval_lm_head_rows_streaming,
     parse_gemma4_text_config,
+    run_gemma4_target_forward,
 )
-from warp_golden.cli import run_cli
+from warp_golden.cli import _load_tokens_file, _parse_layers_arg, run_cli
 from warp_golden.package import (
     CONFIG_FILENAME,
     EMBED_TOKENS_TENSOR,
@@ -806,3 +821,243 @@ def test_capture_runner_eval_swa_crossing_and_cli(tmp_path: Path, monkeypatch: p
         )
         == 1
     )
+
+
+def test_activations_non_cuda_validation_edges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bad_moe_cfg = _synthetic_config()
+    bad_moe_cfg["text_config"]["enable_moe_block"] = "yes"
+    bad_moe_dir = tmp_path / "bad_moe_flag"
+    bad_moe_dir.mkdir()
+    (bad_moe_dir / CONFIG_FILENAME).write_text(json.dumps(bad_moe_cfg), encoding="utf-8")
+    with pytest.raises(GoldenError, match="enable_moe_block"):
+        parse_gemma4_text_config(bad_moe_dir)
+
+    ckpt_dir = tmp_path / "ckpt_valid"
+    weights = _build_synthetic_weights(seed=61)
+    _write_checkpoint(ckpt_dir, weights)
+    cfg = parse_gemma4_text_config(ckpt_dir)
+
+    with pytest.raises(GoldenError, match="invalid layers selector"):
+        _select_capture_layers(cfg, "bogus")
+    with pytest.raises(GoldenError, match="unsupported device"):
+        _validate_device("tpu")
+
+    monkeypatch.setattr(activations_mod, "_TORCH", None)
+    with pytest.raises(GoldenError, match="required for --device cuda"):
+        _require_cuda_torch()
+    monkeypatch.setattr(activations_mod, "_TORCH", FakeTorch(cuda_available=False))
+    with pytest.raises(GoldenError, match=r"torch\.cuda\.is_available\(\) is False"):
+        _require_cuda_torch()
+
+    bad_scalar_dir = tmp_path / "bad_scalar"
+    bad_scalar_w = dict(weights)
+    bad_scalar_w[f"{MODEL_PREFIX}.layers.0.layer_scalar"] = _bf16(np.array([1.0, 2.0], dtype=np.float32))
+    _write_checkpoint(bad_scalar_dir, bad_scalar_w)
+    out_scalar = tmp_path / "out_scalar"
+    with pytest.raises(GoldenError, match="must have 1 element"):
+        capture_activations_package(bad_scalar_dir, out_scalar, token_ids=TEST_TOKENS)
+
+    expert_shard = tmp_path / "expert_bad.safetensors"
+    save_file(
+        {
+            "bad_dtype": np.zeros((2, 4, 4), dtype=np.int32),
+            "bad_shape": _bf16(np.zeros((2, 3, 4), dtype=np.float32)),
+        },
+        str(expert_shard),
+    )
+    with safe_open(str(expert_shard), framework="numpy") as reader:
+        dtype_slice = reader.get_slice("bad_dtype")
+        shape_slice = reader.get_slice("bad_shape")
+        with pytest.raises(GoldenError, match="unsupported dtype"):
+            _validate_expert_3d_slice(dtype_slice, "bad_dtype", (2, 4, 4))
+        with pytest.raises(GoldenError, match="incompatible with expected"):
+            _validate_expert_3d_slice(shape_slice, "bad_shape", (2, 4, 4))
+
+
+def test_activations_kv_lm_head_and_cli_token_helpers(tmp_path: Path) -> None:
+    ckpt_dir = tmp_path / "ckpt_cli"
+    _write_checkpoint(ckpt_dir, _build_synthetic_weights(seed=62))
+    cfg = parse_gemma4_text_config(ckpt_dir)
+
+    swa_geoms = [
+        activations_mod._LayerGeometry(
+            is_full=False,
+            head_dim=SWA_HEAD_DIM,
+            num_kv_heads=SWA_KV_HEADS,
+            k_eq_v=False,
+            sliding_window=SLIDING_WINDOW,
+            rope_theta=10000.0,
+            partial_rotary_factor=1.0,
+        )
+    ]
+    with pytest.raises(GoldenError, match="requires both sliding_attention and full_attention"):
+        _find_last_kv_layers(swa_geoms)
+
+    missing_root = tmp_path / "does_not_exist"
+    weight_map = load_checkpoint_weight_map(ckpt_dir)
+    with pytest.raises(GoldenError, match="input directory does not exist"):
+        run_gemma4_target_forward(missing_root, cfg, weight_map, TEST_TOKENS)
+
+    rows_bf16 = _bf16(np.ones((2, HIDDEN_SIZE), dtype=np.float32))
+    bad_lm_shard = tmp_path / "bad_lm.safetensors"
+    save_file(
+        {
+            "int_emb": np.ones((VOCAB_SIZE, HIDDEN_SIZE), dtype=np.int32),
+            "narrow_emb": _bf16(np.ones((VOCAB_SIZE, HIDDEN_SIZE // 2), dtype=np.float32)),
+        },
+        str(bad_lm_shard),
+    )
+    bad_lm_map = {"int_emb": bad_lm_shard, "narrow_emb": bad_lm_shard}
+    with pytest.raises(GoldenError, match="unsupported dtype"):
+        eval_lm_head_rows_streaming(bad_lm_map, "int_emb", rows_bf16, device="cpu")
+    with pytest.raises(GoldenError, match="incompatible with width"):
+        eval_lm_head_rows_streaming(bad_lm_map, "narrow_emb", rows_bf16, device="cpu")
+
+    assert _parse_layers_arg("ALL") == "all"
+    assert _parse_layers_arg("0,1") == [0, 1]
+    csv_tokens = tmp_path / "tokens.txt"
+    csv_tokens.write_text("2, 7 15\n31", encoding="utf-8")
+    assert _load_tokens_file(csv_tokens) == [2, 7, 15, 31]
+
+    cli_all_dir = tmp_path / "cli_all_layers"
+    rc = run_cli(
+        [
+            "capture-runner-eval",
+            "--input",
+            str(ckpt_dir),
+            "--output",
+            str(cli_all_dir),
+            "--layers",
+            "all",
+            "--tokens-file",
+            str(csv_tokens),
+        ]
+    )
+    assert rc == 0
+
+    missing_tok = tmp_path / "missing_tok.txt"
+    with pytest.raises(GoldenError, match="missing --tokens-file"):
+        _load_tokens_file(missing_tok)
+
+    bad_tok_files = [
+        ("empty_tok.txt", "   \n", "is empty"),
+        ("bad_json.json", "[1, 2", "invalid JSON"),
+        ("bad_list.json", '["a"]', "non-empty JSON list of integers"),
+        ("bad_int.txt", "1, nope", "invalid integer token ID"),
+    ]
+    for filename, content, pattern in bad_tok_files:
+        path = tmp_path / filename
+        path.write_text(content, encoding="utf-8")
+        with pytest.raises(GoldenError, match=pattern):
+            _load_tokens_file(path)
+
+
+def test_activations_cuda_parity_with_fake_torch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_torch = FakeTorch(cuda_available=True)
+    monkeypatch.setattr(activations_mod, "_TORCH", fake_torch)
+    monkeypatch.setattr(activations_mod, "safe_open", fake_safe_open)
+
+    ckpt_dir = tmp_path / "dense_ckpt"
+    weights = _build_synthetic_weights(seed=77)
+    cfg = _synthetic_config()
+    cfg["text_config"]["final_logit_softcapping"] = 10.0
+    _write_checkpoint(ckpt_dir, weights, config=cfg)
+
+    cpu_dir = tmp_path / "dense_cpu"
+    cuda_dir = tmp_path / "dense_cuda"
+    capture_runner_eval_package(ckpt_dir, cpu_dir, token_ids=TEST_TOKENS, max_logit_rows=4, device="cpu")
+    capture_runner_eval_package(ckpt_dir, cuda_dir, token_ids=TEST_TOKENS, max_logit_rows=4, device="cuda")
+
+    cpu_tensors = _load_package_tensors(cpu_dir)
+    cuda_tensors = _load_package_tensors(cuda_dir)
+    assert set(cpu_tensors) == set(cuda_tensors)
+    for key, cpu_val in cpu_tensors.items():
+        if np.issubdtype(cpu_val.dtype, np.integer):
+            assert np.array_equal(cuda_tensors[key], cpu_val), key
+        else:
+            np.testing.assert_allclose(cuda_tensors[key], cpu_val, rtol=1e-4, atol=1e-4, err_msg=key)
+    assert fake_torch.backends.cuda.matmul.allow_tf32 is True
+    assert fake_torch.cuda.empty_cache_calls >= 2
+
+    weight_map = load_checkpoint_weight_map(ckpt_dir)
+    rows_bf16 = _bf16(np.ones((2, HIDDEN_SIZE), dtype=np.float32) * 0.25)
+    cpu_rows = eval_lm_head_rows_streaming(weight_map, EMBED_TOKENS_TENSOR, rows_bf16, softcap=10.0, device="cpu")
+    cuda_rows = eval_lm_head_rows_streaming(weight_map, EMBED_TOKENS_TENSOR, rows_bf16, softcap=10.0, device="cuda")
+    np.testing.assert_allclose(cuda_rows, cpu_rows, rtol=1e-5, atol=1e-5)
+
+    uncapped_cpu = _eval_lm_head_streaming(
+        weight_map, rows_bf16, np.array([TEST_TOKENS[1]], dtype=np.int32), softcap=0.0, logit_start=None
+    )
+    uncapped_cuda = _eval_lm_head_streaming_cuda(
+        weight_map, rows_bf16, np.array([TEST_TOKENS[1]], dtype=np.int32), softcap=0.0, logit_start=None
+    )
+    np.testing.assert_allclose(
+        uncapped_cuda.ref_target_logprobs, uncapped_cpu.ref_target_logprobs, rtol=1e-5, atol=1e-5
+    )
+
+    empty_cos, empty_sin, rot_pairs = _build_rope_tables_cuda(
+        4, SWA_HEAD_DIM, rope_theta=10000.0, partial_rotary_factor=0.0, device=cast(Any, "cuda")
+    )
+    assert rot_pairs == 0
+    assert empty_cos.shape == (4, 0)
+    sample_q: Any = FakeTensor(np.ones((4, NUM_HEADS, SWA_HEAD_DIM), dtype=np.float32))
+    assert _apply_rope_cuda(sample_q, empty_cos, empty_sin, 0) is sample_q
+
+
+def test_activations_cuda_error_paths_with_fake_torch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_torch = FakeTorch(cuda_available=True)
+    monkeypatch.setattr(activations_mod, "_TORCH", fake_torch)
+    monkeypatch.setattr(activations_mod, "safe_open", fake_safe_open)
+
+    missing_shard = tmp_path / "missing.safetensors"
+    with contextlib.ExitStack() as stack, pytest.raises(GoldenError, match="missing safetensors shard"):
+        _open_shard_pt(stack, missing_shard)
+
+    corrupt_shard = tmp_path / "corrupt.safetensors"
+    corrupt_shard.write_bytes(b"not-safetensors")
+    with contextlib.ExitStack() as stack, pytest.raises(GoldenError, match="invalid safetensors file"):
+        _open_shard_pt(stack, corrupt_shard)
+
+    bad_shard = tmp_path / "bad_cuda.safetensors"
+    save_file(
+        {
+            "int_t": np.ones((VOCAB_SIZE, HIDDEN_SIZE), dtype=np.int32),
+            "narrow_t": _bf16(np.ones((VOCAB_SIZE, HIDDEN_SIZE // 2), dtype=np.float32)),
+            EMBED_TOKENS_TENSOR: np.full((VOCAB_SIZE, HIDDEN_SIZE), np.nan, dtype=np.float32),
+        },
+        str(bad_shard),
+    )
+    bad_map = {"int_t": bad_shard, "narrow_t": bad_shard, EMBED_TOKENS_TENSOR: bad_shard}
+    cuda_dev: Any = "cuda"
+    with contextlib.ExitStack() as stack:
+        readers = {bad_shard: _open_shard_pt(stack, bad_shard)}
+        with pytest.raises(GoldenError, match="unsupported dtype"):
+            _load_pt_tensor(readers, bad_map, "int_t", cuda_dev)
+
+    rows_bf16 = _bf16(np.ones((2, HIDDEN_SIZE), dtype=np.float32) * 0.25)
+    with pytest.raises(GoldenError, match="unsupported dtype"):
+        eval_lm_head_rows_streaming(bad_map, "int_t", rows_bf16, device="cuda")
+    with pytest.raises(GoldenError, match="incompatible with width"):
+        eval_lm_head_rows_streaming(bad_map, "narrow_t", rows_bf16, device="cuda")
+
+    nan_targets = np.array([1], dtype=np.int32)
+    with pytest.raises(GoldenError, match="non-finite"):
+        _eval_lm_head_streaming_cuda(bad_map, rows_bf16, nan_targets, softcap=0.0, logit_start=None)
+
+    ckpt_dir = tmp_path / "dense_proj_ckpt"
+    weights = _build_synthetic_weights(seed=79)
+    cfg = _synthetic_config()
+    _write_checkpoint(ckpt_dir, weights, config=cfg)
+    parsed_cfg = parse_gemma4_text_config(ckpt_dir)
+    for bad_proj_key, bad_rows in (
+        ("self_attn.q_proj.weight", NUM_HEADS * SWA_HEAD_DIM - 1),
+        ("self_attn.k_proj.weight", SWA_KV_HEADS * SWA_HEAD_DIM - 1),
+        ("self_attn.v_proj.weight", SWA_KV_HEADS * SWA_HEAD_DIM - 1),
+    ):
+        bad_w = dict(weights)
+        bad_w[f"{MODEL_PREFIX}.layers.0.{bad_proj_key}"] = _bf16(np.zeros((bad_rows, HIDDEN_SIZE), dtype=np.float32))
+        bad_proj_dir = tmp_path / f"bad_{bad_proj_key.replace('.', '_')}"
+        _write_checkpoint(bad_proj_dir, bad_w, config=cfg)
+        bad_proj_map = load_checkpoint_weight_map(bad_proj_dir)
+        with pytest.raises(GoldenError, match="output width"):
+            run_gemma4_target_forward(bad_proj_dir, parsed_cfg, bad_proj_map, TEST_TOKENS, device="cuda")

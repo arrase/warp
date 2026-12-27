@@ -23,6 +23,9 @@ inline constexpr uint64_t kPrefillFullM = 512ULL;
 inline constexpr size_t kMaxWeightPatternBytes = 4ULL * 1024ULL * 1024ULL;
 inline constexpr int kBenchWarmupIters = 2;
 inline constexpr int kBenchTimedIters = 5;
+// For tiny-N Decode GEMMs (e.g. MoE routers, N <= 512) where splitK=1 launches only a few CTAs
+// and starves Blackwell SMs, deterministically prefer the first valid COMPUTE_TYPE split-K entry.
+inline constexpr uint64_t kDecodePreferSplitKMaxN = 512ULL;
 
 [[nodiscard]] warp_status_t cuda_to_warp(cudaError_t err) noexcept {
     if (err == cudaSuccess) {
@@ -513,12 +516,15 @@ void collect_candidates(const DispatchCtx& ctx, cublasLtMatmulPreference_t pref,
     };
 
     if (key.regime == CublasLtRegime::Decode) {
-        const auto none_mask = static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE);
+        // Query the joint deterministic mask (NONE + COMPUTE_TYPE split-K) first so
+        // candidates start in cuBLASLt's own deterministic heuristic order, followed by
+        // NONE-only queries as fallback.
         const uint32_t det_mask = cublaslt_reduction_scheme_mask_for_regime(CublasLtRegime::Decode);
-        query_one(none_mask, 1ULL);
-        query_one(none_mask, kDecodeInvarianceM);
+        const auto none_mask = static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE);
         query_one(det_mask, 1ULL);
         query_one(det_mask, kDecodeInvarianceM);
+        query_one(none_mask, 1ULL);
+        query_one(none_mask, kDecodeInvarianceM);
         return;
     }
     query_one(cublaslt_reduction_scheme_mask_for_regime(CublasLtRegime::Prefill), kPrefillFullM);
@@ -697,6 +703,37 @@ void collect_candidates(const DispatchCtx& ctx, cublasLtMatmulPreference_t pref,
     return true;
 }
 
+[[nodiscard]] warp_status_t
+filter_bit_equivalent_entries(const DispatchCtx& ctx, const CublasLtAlgoKey& key,
+                              const PrepareScratch& scratch, cudaStream_t stream,
+                              std::vector<CublasLtAlgoEntry>& equiv_entries) {
+    const uint64_t eq_m =
+        (key.regime == CublasLtRegime::Decode) ? kDecodeInvarianceM : kPrefillFullM;
+    const size_t eq_out_bytes =
+        static_cast<size_t>(eq_m * key.n) * out_elem_bytes(key.output_dtype);
+    const CublasLtOperands eq_ops = scratch.make_ops(eq_m);
+
+    std::vector<std::byte> anchor_out;
+    if (!run_and_download(ctx, key, equiv_entries[0].algo, eq_ops, 0xA5, eq_out_bytes, stream,
+                          anchor_out)) {
+        return WARP_ERR_CUDA;
+    }
+
+    std::vector<CublasLtAlgoEntry> bit_equiv;
+    bit_equiv.reserve(equiv_entries.size());
+    bit_equiv.push_back(equiv_entries[0]);
+    std::vector<std::byte> cand_out;
+    for (size_t i = 1U; i < equiv_entries.size(); ++i) {
+        if (run_and_download(ctx, key, equiv_entries[i].algo, eq_ops, 0x5A, eq_out_bytes, stream,
+                             cand_out) &&
+            std::memcmp(anchor_out.data(), cand_out.data(), eq_out_bytes) == 0) {
+            bit_equiv.push_back(equiv_entries[i]);
+        }
+    }
+    equiv_entries = std::move(bit_equiv);
+    return WARP_OK;
+}
+
 [[nodiscard]] float benchmark_candidate_ms(const DispatchCtx& ctx, const CublasLtAlgoKey& key,
                                            const cublasLtMatmulAlgo_t& algo,
                                            const PrepareScratch& scratch, cudaEvent_t start_ev,
@@ -814,15 +851,47 @@ warp_status_t CublasLtExecutor::prepare_one(CublasLtPipelineState& pipeline,
         return WARP_ERR_UNSUPPORTED_GPU;
     }
 
+    // Pin the reduction tree (algo_id, reduction_scheme, splitk_num) purely from deterministic
+    // heuristic order so runtime timing jitter never flips numerical outputs across processes.
+    size_t anchor_idx = 0U;
+    if (spec.key.regime == CublasLtRegime::Decode && spec.key.n <= kDecodePreferSplitKMaxN) {
+        for (size_t i = 0U; i < valid_entries.size(); ++i) {
+            if (valid_entries[i].reduction_scheme ==
+                static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE)) {
+                anchor_idx = i;
+                break;
+            }
+        }
+    }
+    const CublasLtAlgoEntry anchor = valid_entries[anchor_idx];
+    std::vector<CublasLtAlgoEntry> equiv_entries;
+    equiv_entries.reserve(valid_entries.size());
+    equiv_entries.push_back(anchor);
+    for (size_t i = anchor_idx + 1U; i < valid_entries.size(); ++i) {
+        const CublasLtAlgoEntry& entry = valid_entries[i];
+        if (entry.algo_id == anchor.algo_id && entry.reduction_scheme == anchor.reduction_scheme &&
+            entry.splitk_num == anchor.splitk_num) {
+            equiv_entries.push_back(entry);
+        }
+    }
+
+    if (equiv_entries.size() > 1U) {
+        if (const warp_status_t st =
+                filter_bit_equivalent_entries(ctx, spec.key, scratch, stream, equiv_entries);
+            st != WARP_OK) {
+            return st;
+        }
+    }
+
     size_t best_idx = 0U;
-    if (valid_entries.size() > 1U) {
+    if (equiv_entries.size() > 1U) {
         ScopedEventPair events;
         if (const warp_status_t st = events.init(); st != WARP_OK) {
             return st;
         }
         float best_ms = std::numeric_limits<float>::infinity();
-        for (size_t i = 0U; i < valid_entries.size(); ++i) {
-            const float ms = benchmark_candidate_ms(ctx, spec.key, valid_entries[i].algo, scratch,
+        for (size_t i = 0U; i < equiv_entries.size(); ++i) {
+            const float ms = benchmark_candidate_ms(ctx, spec.key, equiv_entries[i].algo, scratch,
                                                     events.start, events.stop, stream);
             if (ms < best_ms) {
                 best_ms = ms;
@@ -834,7 +903,7 @@ warp_status_t CublasLtExecutor::prepare_one(CublasLtPipelineState& pipeline,
         }
     }
 
-    cache_.insert(spec.key, valid_entries[best_idx]);
+    cache_.insert(spec.key, equiv_entries[best_idx]);
     return WARP_OK;
 }
 

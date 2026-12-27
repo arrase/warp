@@ -17,6 +17,10 @@ namespace {
     return std::filesystem::path(WARP_SOURCE_DIR) / ".warp_golden" / "gemma4:12b-it-qat-mxfp8.warp";
 }
 
+[[nodiscard]] std::filesystem::path gemma4_26b_warp_path() {
+    return std::filesystem::path(WARP_SOURCE_DIR) / ".warp_golden" / "gemma4:26b-a4b-it-qat.warp";
+}
+
 TEST(BenchL2GpuTest, RejectsInvalidOptionsAndMissingWarpFile) {
     BenchCliOptions bad_iters{};
     bad_iters.level = "l2";
@@ -147,6 +151,121 @@ TEST(BenchL2GpuTest, SmokeRunsCAbiPp512Tg128B1AndConstrainedLlgCases) {
     EXPECT_TRUE(parsed.at("prober_roofline").is_object());
     ASSERT_TRUE(parsed.at("cases").is_array());
     EXPECT_EQ(parsed.at("cases").size(), 10U);
+    // Preserve exact v0.2 baseline schema (no unexpected extras on baseline 12B cases).
+    for (const auto& c : parsed.at("cases")) {
+        EXPECT_FALSE(c.contains("extras"));
+    }
+}
+
+TEST(BenchL2GpuTest, ParsesGemma4_26bAndSpeculativeCliOptions) {
+    const std::array<std::string_view, 12> args{
+        "--level",
+        "l2",
+        "--model",
+        "gemma4:26b-a4b-it-qat",
+        "--file",
+        "/tmp/26b.warp",
+        "--speculative",
+        "suffix_only",
+        "--moe-vram-budget",
+        "6GiB",
+        "--cases",
+        "tg256_b1_prose_mtp,pp512,tg128_b1_llg_json_off",
+    };
+    const BenchCliParseResult parsed = parse_bench_cli_args(args);
+    ASSERT_TRUE(parsed.ok()) << parsed.error;
+    EXPECT_EQ(parsed.options.model_id, "gemma4:26b-a4b-it-qat");
+    EXPECT_EQ(parsed.options.speculative, WARP_SPECULATIVE_SUFFIX_ONLY);
+    EXPECT_TRUE(parsed.options.speculative_explicit);
+    EXPECT_EQ(parsed.options.moe_vram_budget_bytes, 6ULL * 1024ULL * 1024ULL * 1024ULL);
+
+    const auto filter = parse_l2_case_filter(parsed.options.case_filter, "gemma4:26b-a4b-it-qat");
+    ASSERT_TRUE(filter.ok()) << filter.error;
+    EXPECT_EQ(*filter.value,
+              (std::vector<std::string>{"pp512", "tg256_b1_prose_mtp", "tg128_b1_llg_json_off"}));
+
+    // Negative controls on --speculative and --moe-vram-budget.
+    const std::array<std::string_view, 8> bad_spec{
+        "--level",       "l2",    "--model", "gemma4:26b-a4b-it-qat", "--file", "/tmp/26b.warp",
+        "--speculative", "bogus",
+    };
+    EXPECT_FALSE(parse_bench_cli_args(bad_spec).ok());
+
+    const std::array<std::string_view, 8> bad_budget{
+        "--level",           "l2",  "--model", "gemma4:26b-a4b-it-qat", "--file", "/tmp/26b.warp",
+        "--moe-vram-budget", "8TB",
+    };
+    EXPECT_FALSE(parse_bench_cli_args(bad_budget).ok());
+}
+
+TEST(BenchL2GpuTest, SmokeRunsGemma4_26bHybridAndSpeculativeCases) {
+    const std::filesystem::path warp_path = gemma4_26b_warp_path();
+    if (!std::filesystem::exists(warp_path)) {
+        GTEST_SKIP() << "missing " << warp_path;
+    }
+
+    BenchCliOptions opts{};
+    opts.level = "l2";
+    opts.suite = "engine";
+    opts.model_id = "gemma4:26b-a4b-it-qat";
+    opts.file_path = warp_path.string();
+    opts.device_index = 0;
+    opts.warmup = 1;
+    opts.iters = kMinL2Iters;
+    opts.moe_vram_budget_bytes = 6ULL * 1024ULL * 1024ULL * 1024ULL;
+    opts.case_filter = "pp512,tg128_b1,tg256_b1_prose_off,tg256_b1_prose_mtp,"
+                       "tg128_b1_llg_json_off,tg128_b1_llg_json_mtp";
+
+    const BenchResult result = run_l2_bench(opts);
+
+    EXPECT_EQ(result.schema_version, kBenchSchemaVersion);
+    ASSERT_TRUE(result.model_id.has_value());
+    EXPECT_EQ(*result.model_id, "gemma4:26b-a4b-it-qat");
+    ASSERT_EQ(result.cases.size(), 14U);
+
+    const std::string json_text = to_json(result);
+    const nlohmann::json parsed = nlohmann::json::parse(json_text);
+    ASSERT_TRUE(parsed.at("cases").is_array());
+    ASSERT_EQ(parsed.at("cases").size(), 14U);
+
+    std::unordered_map<std::string, nlohmann::json> by_id;
+    for (const auto& c : parsed.at("cases")) {
+        const std::string id = c.at("id").get<std::string>();
+        EXPECT_EQ(c.at("level").get<std::string>(), "L2");
+        EXPECT_GT(c.at("p50").get<double>(), 0.0) << id;
+        ASSERT_TRUE(c.contains("extras")) << id;
+        const auto& ex = c.at("extras");
+        EXPECT_TRUE(ex.contains("moe_gpu_pct")) << id;
+        EXPECT_TRUE(ex.contains("moe_cpu_pct")) << id;
+        EXPECT_GT(ex.at("moe_hot_experts").get<uint64_t>(), 0ULL) << id;
+        EXPECT_GT(ex.at("moe_total_experts").get<uint64_t>(), 0ULL) << id;
+        EXPECT_GT(ex.at("vram_moe_mib").get<double>(), 0.0) << id;
+        EXPECT_LE(ex.at("vram_moe_mib").get<double>(), 6144.0 + 1.0) << id;
+        by_id.emplace(id, c);
+    }
+
+    ASSERT_TRUE(by_id.contains("l2_pp512_tok_s"));
+    ASSERT_TRUE(by_id.contains("l2_tg128_b1_tok_s"));
+    ASSERT_TRUE(by_id.contains("l2_tg256_b1_prose_off_tok_s"));
+    ASSERT_TRUE(by_id.contains("l2_tg256_b1_prose_mtp_tok_s"));
+    ASSERT_TRUE(by_id.contains("l2_tg128_b1_llg_json_off_tok_s"));
+    ASSERT_TRUE(by_id.contains("l2_tg128_b1_llg_json_mtp_tok_s"));
+
+    const auto& tg_b1 = by_id.at("l2_tg128_b1_tok_s");
+    ASSERT_FALSE(tg_b1.at("mbu_pct").is_null());
+    EXPECT_GT(tg_b1.at("mbu_pct").get<double>(), 0.0);
+
+    for (const std::string& id : {std::string("l2_tg256_b1_prose_mtp_tok_s"),
+                                  std::string("l2_tg128_b1_llg_json_mtp_tok_s")}) {
+        const auto& ex = by_id.at(id).at("extras");
+        EXPECT_GE(ex.at("mean_accepted_per_step").get<double>(), 1.0) << id;
+        EXPECT_GE(ex.at("spec_acceptance_rate").get<double>(), 0.0) << id;
+        EXPECT_LE(ex.at("spec_acceptance_rate").get<double>(), 1.0) << id;
+        EXPECT_GE(ex.at("spec_suffix_hit_rate").get<double>(), 0.0) << id;
+        EXPECT_GE(ex.at("drafter_ms_per_step").get<double>(), 0.0) << id;
+        EXPECT_TRUE(ex.contains("net_speedup_vs_off")) << id;
+        EXPECT_GT(ex.at("net_speedup_vs_off").get<double>(), 0.0) << id;
+    }
 }
 
 } // namespace

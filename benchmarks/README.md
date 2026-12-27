@@ -18,8 +18,10 @@ benchmarks/
 │   ├── l1_moe_gpu.json        # warp-bench --level l1 --suite moe_gpu
 │   ├── l1_moe_cpu.json        # warp-bench --level l1 --suite moe_cpu
 │   ├── l2_gemma4_12b.json     # warp-bench --level l2 --model gemma4:12b-it-qat --file <model-mxfp8.warp>
+│   ├── l2_gemma4_26b.json     # warp-bench --level l2 --model gemma4:26b-a4b-it-qat --file <gemma4-26b.warp>
 │   ├── l2_pplx_decider_4b.json # warp-bench --level l2 --model pplx-decider:4b --file <pplx-decider.warp>
 │   ├── l3_gemma4_12b.json     # uv run --project tools bench-serve --model-path <model-mxfp8.warp>
+│   ├── l3_gemma4_26b.json     # uv run --project tools bench-serve --model gemma4:26b-a4b-it-qat --model-path <gemma4-26b.warp>
 │   └── l3_pplx_decider_4b.json # uv run --project tools bench-serve --model pplx-decider:4b --model-path <pplx-decider.warp>
 └── reference/<gpu_slug>/      # Code-independent hardware/driver references (per-model shape catalogs)
     ├── l1_gemm_ref_gemma4_12b.json      # warp-bench --level l1 --suite gemm_ref --file <gemma4.warp>
@@ -29,7 +31,7 @@ benchmarks/
 
 ### `baselines/<gpu_slug>/` (Code-Dependent Gates)
 
-Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, `l1_gemm_sm120a`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, `l1_moe_cpu`, `l2_gemma4_12b`, `l2_pplx_decider_4b`, `l3_gemma4_12b`, `l3_pplx_decider_4b`, and future L2/L3 kernel and engine suites).
+Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, `l1_gemm_sm120a`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, `l1_moe_cpu`, `l2_gemma4_12b`, `l2_gemma4_26b`, `l2_pplx_decider_4b`, `l3_gemma4_12b`, `l3_gemma4_26b`, `l3_pplx_decider_4b`, and future L2/L3 kernel and engine suites).
 
 - Always re-run during verification and compared with `uv run --project tools bench-diff --strict`.
 - `l1_gemm_int4` runs custom `INT4_SYM_G32` kernels (`W4A16` decode + `W4A8` TMA prefill over real `.warp` weights with `L2Flush`), a 14-kernel Gemma 4 SWA CUDA Graph `PdlScope` chain, Gate D fused prefill epilogues (`geglu_q8_g32_bf16`, `rmsnorm_q8_g32_f32`), and `lm_head` `MXFP8` (`act_mxfp8_g32_bf16` + `CublasLtExecutor` `FP32` logits). When `--reference <l1_gemm_ref_gemma4_12b.json>` is passed (automatic in `bench-suite`), it also emits direct `unit: "x"` speedup ratios against `cuBLASLt` `BF16` and `FP8` (`AGENTS.md` §3).
@@ -38,7 +40,9 @@ Stores results for suites whose performance depends directly on Warp code (`l1_p
 - `l1_gdn` runs 13 model-independent Gated DeltaNet (`16K/32V, hd=128, conv=4`, `HeadVK` + `CompactKvRaw`) cases over `VA_Scratch` (`224 MiB`) and direct-`2 MiB` `VirtualArena` `GdnStatePool`: fused `conv4 + SiLU` double-BF16 `CK=16` chunked prefill (`512`, `4×1024` varlen, `32K` transient in `224 MiB`, `2K+32×32` `isolated` fork, and `GdnGate::Sigmoid` `4K`), cold-L2 `gdn_step_decode` (`B=1` `Silu`/`Sigmoid` + `B=4`), non-mutating `NT=8` `gdn_verify_window` + `K=8` `gdn_commit_replay` (`B=1, 4`, cold L2), and async `30L` `CheckpointDeferral` D2H/H2D snapshot round-trip (`62.8125 MiB` into `PinnedHostMemory::CudaPinned`).
 - `l1_moe_gpu` runs 20 model-independent GPU MoE cases (`L2Flush` on router `M ≤ 64` and all MoE dispatch cases): Gate E `cuBLASLt BF16 + top-K` router (`PreNormScaledSoftmax` `128×2816` `M = 1, 8, 512` and `SoftmaxTopK` `256×2048` `M = 1, 512`), `INT4_SYM_G32` (`128 × 704×2816` top-8 GeGLU) 3-band dispatch (`TileOnly` `W4A16` decode `M = 1, 4, 8`, `HybridSplit` Zipf `M = 128`, `GroupedOnly` `W4A8` 2D-TMA prefill `M = 256` uniform and `M = 512` uniform & Zipf), `NVFP4_PLANES` (`256 × 512×2048` top-8 SwiGLU, `C2` static `DirectNvfp4Epilogue`) 3-band dispatch (`TileOnly` `W4A16` decode `M = 1, 4, 8`, `HybridSplit` Zipf `M = 256`, `GroupedOnly` `W4A4` `OMMA.SF` prefill `M = 512` uniform & Zipf), and Gate A `VA_MoE` single-expert H2D promotion from `PinnedWarpArena` (`CudaPinned`) on `copy_stream`.
 - `l1_moe_cpu` runs 32 model-independent CPU MoE cases (`LlcFlush > 2× LLC` across `avx2` + `avx2_vnni` ISA tiers): `INT4_SYM_G32` (`704×2816` GeGLU) and `NVFP4_PLANES` (`512×2048` SwiGLU) over `NT ∈ {1, 2, 4, 8}`, reporting latency (`µs/expert`), effective weight bandwidth (`GB/s`), and `ddr_bw_pct`.
-- `l2_gemma4_12b` runs the end-to-end 48-layer Gemma 4 12B QAT text runner exclusively through the flat 17-function C99 C-ABI (`MXFP8 lm_head` + UVA `embed_tokens`, `StaticRingCow` SWA paging, `C = 512`, `FusedPostGraph` GPU sampling, `Sync` decode loop, CUDA Graphs with `PdlScope`, `GraphOverlappedMask` + `MultiRowDecodeGraph` `llguidance`, Dekker `eventfd` + blocking wait, and `MultiClass` output slabs) across `pp512`, `pp4096`, `pp32768`, `pp4096_cached`, `tg128`/`tg512` (`B = 1, 2, 4`), constrained `tg128_b1_llg_json` / `tg128_b1_llg_tools`, and in-place `hot_reconfig` (`l2_hot_reconfig_pause_ms`), enforcing `graph_hits_pct >= 99.0%` SLA.
+- `l2_gemma4_12b` runs the end-to-end 48-layer Gemma 4 12B QAT text runner exclusively through the flat 17-function C99 C-ABI (`MXFP8 lm_head` + UVA `embed_tokens`, `StaticRingCow` SWA paging, `C = 512`, `FusedPostGraph` GPU sampling, `Sync` decode loop, CUDA Graphs with `PdlScope`, `GraphOverlappedMask` + `MultiRowDecodeGraph` `llguidance`, Dekker `eventfd` + blocking wait, and `MultiClass` output slabs) across `pp512`, `pp4096`, `pp32768`, `pp4096_cached`, `tg128`/`tg512` (`B = 1, 2, 4`), constrained `tg128_b1_llg_json` / `tg128_b1_llg_tools`, in-place `hot_reconfig` (`l2_hot_reconfig_pause_ms`), and realistic Phase 16 speculative decoding cases (`tg256_b1_{prose,code}_{off,mtp}` + `tg128_b1_llg_json_mtp` using `SuffixDrafter` → 4L QAT `INT4_SYM_G32` MTP), enforcing `graph_hits_pct >= 99.0%` SLA.
+- `l2_gemma4_26b` runs the end-to-end 30-layer Gemma 4 26B-A4B MoE runner (`128` experts, `top-8`, Tied BF16 `lm_head` + `INT4_SYM_G32` dense/MoE + `VA_MoE` `HYBRID_ELASTIC` / `FULL_RESIDENT` + overlapped `Ovl_E2` CPU `ExpertPool` + `SuffixDrafter` → 4L QAT `INT4_SYM_G32` MTP) exclusively through the flat 17-function C99 C-ABI across `pp512`, `pp4096`, `pp32768`, `pp4096_cached`, `tg128` (`B = 1, 2`), and realistic prose/code/JSON-grammar speculative cases (`off` & `mtp`), reporting `tok/s`, `TTFT`, `ITL`, `MBU%`, `vram_peak_mib`, `rss_peak_mib`, `τ`, `drafter_ms_per_step`, and `moe_gpu_pct` / `moe_cpu_pct`.
+- `l3_gemma4_26b` benchmarks the unified `warp` binary over HTTP/1.1 keep-alive `POST /v1/chat/completions` (`bench-serve --model gemma4:26b-a4b-it-qat --server-arg=--disable-prefix-cache --server-arg=--max-batch --server-arg=2`) with speculative decoding enabled by default (`auto`), covering `pp512/4096/32768`, `tg128` (`B = 1, 2`), realistic prose/code `tg256` (`B = 1, 2`), and constrained `llguidance` JSON/tools decode (`tg128_b1_llg_{json,tools}_mtp`).
 - `l2_pplx_decider_4b` runs the end-to-end 32-layer `pplx-decider:4b` System 1 classifier (`NVFP4_PLANES` + `FP8`, `2.408 GiB` VRAM weights, `0 B` persistent KV/GDN, full Layer-31 `prune_last` + FP32 `readout [255, 2560]`) exclusively through the flat 17-function C99 C-ABI (`WARP_TASK_CLASSIFY` / `WARP_EVENT_CLASSIFY` / `warp_model_set_residency`) across `classify_short_m32` (`M = 32`), `classify_short_noul` (`M = 82`), `classify_choice_4` (`M = 117`), `classify_opts_255` (`K = 255`, `T = 2048`), `classify_multi_sep` / `classify_multi_iso` (`8` questions over `ctx = 512`), `classify_ctx_4096` (`T = 4096`), `ram_parking` (`VRAM_ACTIVE -> RAM_PARKED -> VRAM_ACTIVE` with `ru_majflt == 0` enforcement when `mlock`ed), and optional `coexist_12b_pplx` when `--coexist-file <gemma4.warp>` is passed. Short resident classify enforces tier- and bandwidth-grounded `P0-System1` `sla_limit` (`<= 3.0 ms` on `32–96 GB`, `<= 9.0 ms` on `16–24 GB` with `gddr7_bw_gbs >= 600 GB/s` such as RTX 5070 Ti/5080, and physically grounded `<= 10.0 ms` [`M = 32`] / `<= 12.0 ms` [`M = 82` real `noul`] on `RTX 5060 Ti 16 GB` where `36 SMs` @ `423 GB/s` impose a `6.11 ms` pure GDDR7 weight-read floor).
 - `l3_pplx_decider_4b` benchmarks the unified `warp` binary over HTTP/1.1 keep-alive `POST /v1/classify` (`bench-serve --model pplx-decider:4b`, with repeatable `--extra-model-path` for multi-model coexistence) across `classify_short_noul`, `classify_choice_4`, `classify_opts_255`, `classify_multi_sep`, `classify_multi_iso`, and optional `coexist_12b_pplx` (issuing `/v1/classify` concurrently while `/v1/chat/completions` streams on `gemma4:12b-it-qat`), reporting `latency_ms`, `req/s` / `q/s`, `mbu_pct`, `vram_peak_mib`, and tier-grounded `sla_limit`.
 - Regression gating is noise-aware: a case fails only when its regression exceeds both the base threshold (3% for L1, 5% for L2/L3) and the combined relative IQR noise floor `(base.iqr + cur.iqr) / (2 * base_stat)`.
@@ -67,6 +71,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build
 ```bash
 uv run --project tools bench-suite check \
   --warp-file .warp_golden/gemma4:12b-it-qat-mxfp8.warp \
+  --warp-file .warp_golden/gemma4:26b-a4b-it-qat.warp \
   --warp-file .warp_golden/pplx-decider:4b.warp
 ```
 
@@ -77,6 +82,7 @@ Omit `--warp-file` to run only the model-independent suites (`l1_prober`, `l1_vm
 ```bash
 uv run --project tools bench-suite update \
   --warp-file .warp_golden/gemma4:12b-it-qat-mxfp8.warp \
+  --warp-file .warp_golden/gemma4:26b-a4b-it-qat.warp \
   --warp-file .warp_golden/pplx-decider:4b.warp
 ```
 
@@ -96,7 +102,9 @@ uv run --project tools bench-suite update \
 ./build/warp-bench --level l1 --suite gemm_int4 --file .warp_golden/gemma4:12b-it-qat.warp --reference benchmarks/reference/<gpu_slug>/l1_gemm_ref_gemma4_12b.json --output /tmp/l1_gemm_int4.json
 ./build/warp-bench --level l1 --suite gemm_sm120a --file .warp_golden/pplx-decider:4b.warp --reference benchmarks/reference/<gpu_slug>/l1_gemm_ref_pplx_decider_4b.json --output /tmp/l1_gemm_sm120a.json
 ./build/warp-bench --level l2 --model gemma4:12b-it-qat --file .warp_golden/gemma4:12b-it-qat-mxfp8.warp --output /tmp/l2_gemma4_12b.json
+./build/warp-bench --level l2 --model gemma4:26b-a4b-it-qat --file .warp_golden/gemma4:26b-a4b-it-qat.warp --output /tmp/l2_gemma4_26b.json
 ./build/warp-bench --level l2 --model pplx-decider:4b --file .warp_golden/pplx-decider:4b.warp --output /tmp/l2_pplx_decider_4b.json
+uv run --project tools bench-serve --warp-bin target/release/warp --model gemma4:26b-a4b-it-qat --model-path .warp_golden/gemma4:26b-a4b-it-qat.warp --server-arg=--disable-prefix-cache --server-arg=--max-batch --server-arg=2 --l2-baseline benchmarks/baselines/<gpu_slug>/l2_gemma4_26b.json --output /tmp/l3_gemma4_26b.json
 uv run --project tools bench-serve --warp-bin target/release/warp --model pplx-decider:4b --model-path .warp_golden/pplx-decider:4b.warp --l2-baseline benchmarks/baselines/<gpu_slug>/l2_pplx_decider_4b.json --output /tmp/l3_pplx_decider_4b.json
 
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_prober.json /tmp/l1_prober.json
@@ -107,7 +115,9 @@ uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_gd
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_moe_gpu.json /tmp/l1_moe_gpu.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_moe_cpu.json /tmp/l1_moe_cpu.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_gemma4_12b.json /tmp/l2_gemma4_12b.json
+uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_gemma4_26b.json /tmp/l2_gemma4_26b.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_pplx_decider_4b.json /tmp/l2_pplx_decider_4b.json
+uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l3_gemma4_26b.json /tmp/l3_gemma4_26b.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l3_pplx_decider_4b.json /tmp/l3_pplx_decider_4b.json
 ```
 
@@ -361,3 +371,63 @@ Every microarchitectural, scheduling, activation, and GPU↔CPU overlap choice i
 
 - **`AVX2+VNNI` `INT4_SYM_G32` (`704×2816`, `3.35 MB` payload):** `NT = 1 → 8`: **`113.9 / 117.4 / 127.3 / 148.3 µs/expert`** (`62.4% DDR BW` at `NT = 1`, **`6.14×`** per-token DRAM amortization at `NT = 8`; **`+10.4%`** faster than `AVX2` `163.7 µs` at `NT = 8`).
 - **`AVX2+VNNI` `NVFP4_PLANES` (`512×2048`, `1.77 MB` payload):** `NT = 1 → 8`: **`70.4 / 70.7 / 86.3 / 131.8 µs/expert`** (`53.3% DDR BW` at `NT = 1`, **`4.28×`** per-token DRAM amortization at `NT = 8`; **`+7.0%`** faster than `AVX2` `141.0 µs` at `NT = 8`).
+
+## Phase 16 Empirical Silicon Gates (Gates A–E, `rtx5060ti_16g`, `sm_120` + `i5-13400F`)
+
+Every architectural choice in `libwarp_model_gemma4_26b.a` (`gemma4:26b-a4b-it-qat` hybrid GPU+CPU MoE runner), pure-CPU `libwarp_speculative_core.a` (`SuffixDrafter`, `DraftPolicy`, `TransactionalCommit`), and `libwarp_speculative_mtp.a` (4L QAT `FROZEN_KV_MTP` drafter) was gated empirically on `RTX 5060 Ti 16 GB` (`sm_120`, 36 SMs, 32 MiB L2, CUDA 13.1) + `i5-13400F` (`6P+4E`, `AVX2+VNNI`, DDR4-3200, `throttled == false`, `Release`), and all losing A/B branches (`-1,539` net lines) were pruned before locking the official Phase 16 baselines:
+
+| Gate | Component | Winning Decision | Measured Evidence & Rationale |
+| :---: | :--- | :--- | :--- |
+| **Gate A** | `26b` `HYBRID_ELASTIC` decode execution (`EagerOvlE2` vs `SandwichGraphlets`, frozen `70%` hot `VA_MoE`) | Locked **`EagerOvlE2`** (`0 MiB` decode graphs, freeing `22 MiB/bucket` for `VA_MoE` hot experts); **pruned `SandwichGraphlets`** | Virtually identical latency across `NT ∈ {1, 2, 4, 8}` (`12.33 / 13.44 / 16.06 / 20.99 ms` vs `12.31 / 13.47 / 16.04 / 21.03 ms`, within `≤ 0.2%` noise) while saving `22 MiB/bucket` of CUDA Graph pool VRAM on 16 GB. |
+| **Gate B** | `26b` `lm_head` precision (`Tied BF16` vs `MXFP8` + UVA `embed`, strict `forced_score_agreement < 0.05 nats`) | Locked **`Tied BF16 lm_head`** default for `gemma4:26b-a4b-it-qat` (`0 B` extra host RAM; `--mxfp8-lm-head` retained for `12b` where it passes at `0.04458 nats`) | `Tied BF16` passes `eval_1280` strictly at **`0.04629 nats < 0.05`** (`got_ppl = 9.6423` vs HF `9.7105`, bit-exact across `10 GiB / 6 GiB / 16 MiB` `VA_MoE` budgets; hybrid `chunk=1` vs `chunk=512` GPU self-ref deltas `0.04711 / 0.04767 / 0.04827 nats` across `8 GiB / 4800 MiB / 16 MiB`, both HF & self-ref `< 0.05`). `MXFP8 lm_head` was **`+8.2%–21.1%`** faster across the 4-case sweep (`110.96 tok/s` `+21.0%` OFF; `163.3 / 183.4 / 243.3 tok/s` `+21.1% / +14.9% / +8.2%` MTP; up to `+24.4%` on `code_off`) but failed the strict quality bar at **`0.05398 nats`** due to additive W4A8 + 3-bit E4M3 quantization error. |
+| **Gate C** | `26b` Parallel-FFN + FP32 MoE router fusion (`Fused` vs `Standalone`) | Locked **`Fused`** (**`parallel_ffn_inputs_f32`** + **`parallel_ffn_merge_residual_scale_next_norm`**); **pruned `Standalone`** | Wins across `NT ∈ {1, 2, 4, 8}` (**`-0.11%` to `-1.01%`**: `-0.85%` to `-1.01%` on `NT ∈ {1, 2, 4}`, `-0.11%` on `NT = 8`, eliminating 120 kernel launches/step). |
+| **Gate D1** | 4L MTP QAT drafter body codec (`INT4_SYM_G32` vs `FP8`, shared `MXFP8 lm_head`) | Locked **`INT4_SYM_G32`** (`345–347 MiB` embedded `drafter/mtp`); **pruned `FP8` MTP body** | Sweeps `FP8` across all `12b` & `26b` cases (`12b`: `107.05` vs `106.31`, `135.56` vs `128.97`, **`160.37` vs `135.40 tok/s` [+18.4%]**; `26b`: `163.26` vs `160.06`, `183.35` vs `177.28`, `243.34` vs `235.16`, `250.89` vs `240.73 tok/s`), `-0.34` to `-0.58 ms` drafter latency/step on prose/code, higher or matched `τ` on code/batch/JSON, and **`-62` to `-64 MiB` VRAM** on 12B / **`-63 MiB`** (`+20` hot experts) on 26B. |
+| **Gate D2** | 4L MTP execution & Q-prep (`Eager` vs `CudaGraphPerK` × `FusedQOnly` vs `Composed`) | Locked **`Eager + FusedQOnly`** (`0 MiB` drafter graph budget); **pruned `CudaGraphPerK` & `Composed`** | `1.00–1.10 ms/draft_tok` across `K ∈ {1, 3, 5, 7}` with `0 MiB` graph VRAM vs `42–126 MiB`, `1.2%–7.2%` faster on `26b KV=4096` for `K ∈ {3, 5, 7}` (`3.24` vs `3.50 ms` at `K=3`, `7.72` vs `7.96 ms` at `K=7`; `K = 1` tied at `1.091` vs `1.092 ms`). |
+| **Gate E1** | CPU `SuffixDrafter` index (`FlatSuffixTree` vs `NgramMod`) | Locked **`FlatSuffixTree`**; **pruned `NgramMod`** | `0.15–0.18 µs/step` CPU latency on code/edit (`0.33 µs/step` on novel prose) with **`+34%–50%`** higher accepted suffix tokens on `CodeStruct2K` (`7.00` vs `5.21`) and `EditRepeat2K` (`6.83` vs `4.54`). |
+| **Gate E2** | `DraftPolicy` cascade (`Disabled` vs `SuffixOnly` vs `Suffix → MTP` cascade) | Locked **`Suffix → MTP` cascade** (`k_max = 5`, adaptive confidence/acceptance throttle) | Sweeps every workload (`12b`: `2.02×` prose, `2.68×` code, **`4.89×`** edit `246.4 tok/s`, `1.55×` `B=4`; `26b`: `1.66×` prose, `1.95×` code, **`3.22×`** edit `277.5 tok/s`, `1.49×` `B=2`). |
+| **Gate E3** | `T > 0` lossless speculative rejection (`FullDistribution` vs `PointMass`) | Auto-selected **`FullDistribution`** for neural drafters (with exact conditional `llguidance` bitmask masking) + **`PointMass`** for `SuffixDrafter` | `+2.7%` geomean on `12b` (up to `+13.7%` on `T=0.8` prose), `+0.5%` geomean on `26b`, exact TVD `7.81e-5` under 25,600-trial grammar-truncated Monte Carlo verification. |
+| **Gate E4** | `12b` decode CUDA Graph bucket set (`Compact6 {1,2,3,4,8,16}` vs `Extended9`) | Locked **`Compact6 {1,2,3,4,8,16}`**; **pruned `Extended9`** | `+3.0%` faster on `12b` prose (`107.09` vs `103.96 tok/s`, `100.0%` graph hits) while saving **`-66 MiB`** `CudaGraphsPoolBudget` (`110` vs `176 MiB`). |
+
+### Official Phase 16 `L2` & `L3` Baselines (`rtx5060ti_16g`, `Release`, `throttled == false`)
+
+- **`l2_gemma4_12b.json` (extended with 11 speculative cases; all 28 existing `v0.2` cases PASS `bench-diff --strict` with `+0.0 MiB` VRAM):** `l2_tg256_b1_prose_mtp` **`107.20 tok/s`** (`2.17×` vs `49.30` OFF, `τ = 2.52`, `drafter = 3.02 ms/step`, `7708 MiB` VRAM); `l2_tg256_b1_code_mtp` **`135.92 tok/s`** (`2.76×` vs `49.19` OFF, `τ = 3.28`, `drafter = 3.73 ms/step`); `l2_tg128_b1_llg_json_mtp` **`160.64 tok/s`** (`2.62×` vs `61.39` OFF, `τ = 3.83`, `llg_cpu = 17.68 µs/tok`).
+- **`l3_gemma4_12b.json` (non-spec `v0.2` gate unchanged):** `bench-diff --strict` 12/12 PASS (`+0.0 MiB` VRAM, L3 vs L2 overhead `0.25%–0.38%` across gated `tg128_b{1,2,4}`, `pp512` `-0.72 ms`).
+- **`l2_gemma4_26b.json` (`gemma4:26b-a4b-it-qat.warp`, `14.60 GiB`, Tied BF16 `lm_head`, `HYBRID_ELASTIC`, `3148–3309 / 3840` hot experts OFF, `3197–3201 / 3840` [`83.4%`] hot ON, `13.08 GiB` [`13389.1 MiB`] RSS):** `pp512` `2191.1 tok/s` (`233.7 ms`), `pp4096` `2127.6 tok/s` (`1925 ms`), `pp32768` `1734.5 tok/s` (`18.89 s`), `pp4096_cached` `212.6 ms` (**`9.1×`**), `tg256_b1_prose_off` `91.70 tok/s`, `tg256_b1_prose_mtp` **`143.78 tok/s`** (`1.57×`, `τ = 2.55`, `98.3%` GPU MoE), `tg256_b1_code_mtp` **`160.68 tok/s`** (`1.76×`, `τ = 3.03`, `93.9%` GPU MoE), `tg256_b2_code_mtp` **`222.06 tok/s`** (`τ = 3.53`), `tg128_b1_llg_json_mtp` **`222.06 tok/s`** (`2.01×` vs `110.42` OFF, `τ = 3.97`, `llg_cpu = 15.91 µs/tok`).
+- **`l3_gemma4_26b.json` (unified `warp` binary, `--max-batch 2`, speculative `auto` = ON, `3122–3126 / 3840` hot experts, `13.34 GiB` [`13664 MiB`] peak VRAM, `12.92 GiB` [`13234.6 MiB`] RSS):** `pp512` `2163.2 tok/s` (`236.7 ms`), `pp4096` `2125.0 tok/s` (`1927.5 ms`), `pp32768` `1731.2 tok/s` (`18.93 s`), `tg128_b1` `127.35 tok/s`, `tg128_b2` `192.70 tok/s`, `tg256_b1_prose_mtp` `138.46 tok/s` (`τ = 2.67`), `tg256_b1_code_mtp` **`168.90 tok/s`** (`τ = 3.28`), `tg256_b2_code_mtp` **`231.83 tok/s`** (`τ = 3.30`), `tg128_b1_llg_json_mtp` `198.16 tok/s` (`τ = 3.82`), `tg128_b1_llg_tools_mtp` **`268.59 tok/s`** (`τ = 4.06`).
+
+### Head-to-Head Competitive Comparisons vs. `basalt v0.8.0` (`bench-compete --strict`, `rtx5060ti_16g`)
+
+Sequential apples-to-apples runs on `RTX 5060 Ti 16 GB` + `i5-13400F` (`sm_120`, CUDA 13.1, driver `595.112.07`, `throttled == false`, `temperature = 0`, `enable_thinking = false`, prefix/prompt cache disabled, `256/256` exact completion tokens, `5` timed passes after warmup, bit-exact greedy parity `MTP == OFF` on both engines):
+
+#### Scenario 1 (+MTP): Dense `gemma4:12b-it-qat` (`--max-context 40960`, `B = 1, 4`)
+
+- **`warp`:** `INT4_SYM_G32 + MXFP8 head + INT4 4L MTP` (`BF16` KV, `eval_1280 = 0.0446 nats / ppl 8.857`, `--speculative enabled|disabled`)
+- **`basalt v0.8.0`:** `NVFP4 MLP + FP8 Attn/Head + 4L MTP` (`FP16` KV, `--prompt-cache 0 --reproducible`, `--spec 6 --suffix-draft 3` ON vs `--spec 0 --suffix-draft 0` OFF)
+
+| Case | `warp` (MTP ON) | `basalt v0.8.0` (MTP ON) | Ratio (`warp / basalt`) | `warp` (OFF) | `basalt` (OFF) | Peak VRAM (`warp` / `basalt`) | Peak RAM (`warp` / `basalt`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pp512` (`tok/s` / TTFT) | `3601.50` / `142.16 ms` | `4613.86` / `110.97 ms` | `0.78×` | `3573.55` | `4624.41` | `7750` / `9674 MiB` (`0.80×`) | `2764` / `3131 MiB` (`0.88×`) |
+| `pp4096` (`tok/s` / TTFT) | `3192.53` / `1283.00 ms` | `4689.85` / `873.38 ms` | `0.68×` | `3214.22` | `4688.84` | `8118` / `10500 MiB` (`0.77×`) | `2767` / `3133 MiB` (`0.88×`) |
+| `pp32768` (`tok/s` / TTFT) | `2068.68` / `15840.04 ms` | `2642.90` / `12398.52 ms` | `0.78×` | `2064.38` | `2639.64` | `8342` / `10724 MiB` (`0.78×`) | `2786` / `3146 MiB` (`0.89×`) |
+| **`tg256_b1_prose`** (`tok/s` / ITL p95) | **`105.93`** / **`25.21 ms`** (`τ = 2.48`) | `88.97` / `31.37 ms` | **`1.19×` tok/s** / **`1.24×` ITL p95** | **`49.09`** | `42.90` | **`8348` / `9646 MiB` (`0.87×`)** | **`2787` / `3184 MiB` (`0.88×`)** |
+| **`tg256_b1_code`** (`tok/s` / ITL p95) | **`121.57`** / **`26.47 ms`** (`τ = 2.93`) | `106.26` / `33.98 ms` | **`1.14×` tok/s** / **`1.28×` ITL p95** | **`48.08`** | `42.28` | **`8348` / `9740 MiB` (`0.86×`)** | **`2787` / `3184 MiB` (`0.88×`)** |
+| **`tg256_b4_prose`** (`tok/s` / TTFT / ITL p95) | **`270.50`** / **`98.42 ms`** / **`35.91 ms`** (`τ = 2.35`) | `217.72` / `178.21 ms` / `48.61 ms` | **`1.24×` tok/s** / **`1.81×` TTFT** / **`1.35×` ITL p95** | **`193.22`** | `159.00` | **`8350` / `10170 MiB` (`0.82×`)** | **`2788` / `3519 MiB` (`0.79×`)** |
+| **`tg256_b4_code`** (`tok/s` / TTFT / ITL p95) | **`305.92`** / **`218.64 ms`** / **`37.56 ms`** (`τ = 2.73`) | `230.04` / `330.44 ms` / `60.16 ms` | **`1.33×` tok/s** / **`1.51×` TTFT** / **`1.60×` ITL p95** | **`185.04`** | `152.47` | **`8546` / `10428 MiB` (`0.82×`)** | **`2790` / `3606 MiB` (`0.77×`)** |
+
+#### Scenario 2: Spilled MoE `gemma4:26b-a4b-it-qat` on 16 GB (`--max-context 36864`, `B = 1, 2`)
+
+- **`warp`:** `INT4_SYM_G32 + Tied BF16 head + INT4 4L MTP` (`BF16` KV, `HYBRID_ELASTIC`, `eval_1280 = 0.0463 nats / ppl 9.642`, `--speculative enabled|disabled`)
+- **`basalt v0.8.0`:** `NVFP4 + FP16 KV + 4L MTP` (`--vision off --prompt-cache 0 --reproducible`, `--spec 6 --suffix-draft 3` ON vs `--spec 0 --suffix-draft 0` OFF)
+
+| Case | `warp` (MTP ON) | `basalt v0.8.0` (MTP ON) | Ratio (`warp / basalt`) | `warp` (OFF) | `basalt` (OFF) | Peak VRAM (`warp` / `basalt`) | Peak RAM (`warp` / `basalt`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pp4096` (`tok/s` / TTFT) | `2071.70` / `1977.12 ms` | `5478.60` / `747.64 ms` | `0.38×` | `2284.93` | `5757.20` | `13304` / `13024 MiB` (`1.02×`) | `13208` / `6799 MiB` (`1.94×`) |
+| `pp32768` (`tok/s` / TTFT) | `1699.44` / `19281.64 ms` | `3626.65` / `9035.33 ms` | `0.47×` | `1837.92` | `3711.80` | `13584` / `13304 MiB` (`1.02×`) | `13228` / `6814 MiB` (`1.94×`) |
+| **`tg256_b1_prose`** (`tok/s` / TTFT / ITL p95) | **`130.03`** / **`221.75 ms`** / **`22.20 ms`** (`τ = 2.57`, `89.0%` GPU MoE) | `130.51` / `373.37 ms` / `24.67 ms` | `1.00×` tok/s / **`1.68×` TTFT** / **`1.11×` ITL p95** | `88.07` | `95.37` | `13584` / `12426 MiB` (`1.09×`) | `13229` / `6850 MiB` (`1.93×`) |
+| **`tg256_b1_code`** (`tok/s` / TTFT / ITL p95) | **`174.04`** / **`237.12 ms`** / **`22.27 ms`** (`τ = 3.19`, `89.9%` GPU MoE) | `144.52` / `372.47 ms` / `26.15 ms` | **`1.20×` tok/s** / **`1.57×` TTFT** / **`1.17×` ITL p95** | `85.23` | `93.32` | `13584` / `12488 MiB` (`1.09×`) | `13229` / `6850 MiB` (`1.93×`) |
+| **`tg256_b2_prose`** (`tok/s` / TTFT / ITL p95) | **`190.65`** / **`332.77 ms`** / `32.97 ms` (`τ = 2.75`, `91.4%` GPU MoE) | `184.52` / `572.76 ms` / `32.23 ms` | **`1.03×` tok/s** / **`1.72×` TTFT** / `0.98×` ITL p95 | `150.19` | `155.75` | `13584` / `12504 MiB` (`1.09×`) | `13230` / `6900 MiB` (`1.92×`) |
+| **`tg256_b2_code`** (`tok/s` / TTFT / ITL p95) | **`230.93`** / **`350.84 ms`** / **`33.50 ms`** (`τ = 3.33`, `90.6%` GPU MoE) | `200.92` / `572.83 ms` / `34.65 ms` | **`1.15×` tok/s** / **`1.63×` TTFT** / **`1.03×` ITL p95** | `149.68` | `152.06` | `13584` / `12618 MiB` (`1.08×`) | `13231` / `6915 MiB` (`1.91×`) |
+
+*Takeaways:*
+- **Scenario 1 (+MTP, `12b`):** `warp` beats `basalt v0.8.0` across **every** decode workload (`+14%` to `+33%` tok/s, `1.24×–1.60×` lower ITL p95, up to `1.81×` lower batch TTFT) while using **`-1.27` to `-2.33 GiB` less VRAM** across all cases (`-1.27` to `-1.84 GiB` in decode; `-2.13 GiB` overall peak) and **`-360` to `-816 MiB` less Host RAM** (`-396` to `-816 MiB` in decode).
+- **Scenario 2 (`26b-a4b` 16 GB spilled MoE):** With MTP ON, `warp` ties prose `B=1` (`1.00×` tok/s, **`1.68×` lower TTFT**, **`1.11×` lower ITL p95**) and beats `basalt v0.8.0` on `B=1` code (**`1.20×`**), `B=2` prose (**`1.03×`**), and `B=2` code (**`1.15×`**, `1.57×–1.72×` lower decode TTFT) — even while keeping the higher-accuracy Gate B **Tied BF16 `lm_head`** (`0.0463 nats < 0.05` strict quality gate) vs `basalt`'s FP8 head (which accounts for `basalt`'s `2%–9%` spec-OFF decode margin). `basalt` leads long prefill (`pp4096`/`pp32768`) via `sm_120a` `414 TFLOPS` NVFP4 MoE + `60%` CPU prefill sharing vs Warp's baseline `sm_120` `207 TOPS` `INT4_SYM_G32` prefill (`sm_120a` `NVFP4_PLANES` MoE enters in `qwen4:35b-a3b`), and uses half the Host RAM (**`6.75` vs `12.92 GiB`**) by keeping only the cold expert subset resident in RAM vs Warp's full-expert `PinnedWarpArena` (`12.03 GiB` `CudaPinned`).

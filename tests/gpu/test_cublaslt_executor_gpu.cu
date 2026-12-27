@@ -1545,5 +1545,109 @@ TEST_F(CublasLtExecutorGpuTest, PreparedCudaGraphReplayDevicePointerModeMatchesE
     ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
 }
 
+TEST_F(CublasLtExecutorGpuTest, PrepareOneDeterministicAcrossRepeatedExecutors) {
+    struct Case {
+        const char* name;
+        CublasLtAlgoKey key;
+        uint64_t m;
+    };
+    const std::array<Case, 3U> cases = {{
+        {"router_decode_128x2816",
+         make_key(CublasLtPrecision::BF16, 128ULL, 2816ULL, CublasLtRegime::Decode,
+                  CublasLtOutputDtype::FP32, CublasLtOutputLayout::RowMajor),
+         1ULL},
+        {"router_prefill_128x2816",
+         make_key(CublasLtPrecision::BF16, 128ULL, 2816ULL, CublasLtRegime::Prefill,
+                  CublasLtOutputDtype::FP32, CublasLtOutputLayout::RowMajor),
+         64ULL},
+        {"fp8_decode_1024x2560",
+         make_key(CublasLtPrecision::FP8, 1024ULL, 2560ULL, CublasLtRegime::Decode,
+                  CublasLtOutputDtype::BF16, CublasLtOutputLayout::RowMajor),
+         1ULL},
+    }};
+
+    uint32_t rng = 0xCAFEBABEU;
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.name);
+        const bool is_fp8 = (c.key.precision == CublasLtPrecision::FP8);
+        const size_t w_bytes = cublaslt_ab_matrix_bytes(c.key.precision, c.key.n, c.key.k);
+        const size_t x_bytes = cublaslt_ab_matrix_bytes(c.key.precision, c.m, c.key.k);
+        const size_t out_elem = (c.key.output_dtype == CublasLtOutputDtype::BF16) ? 2U : 4U;
+        const size_t out_bytes = static_cast<size_t>(c.m * c.key.n) * out_elem;
+
+        std::vector<std::byte> h_w(w_bytes);
+        std::vector<std::byte> h_x(x_bytes);
+        if (is_fp8) {
+            for (auto& b : h_w) {
+                b = static_cast<std::byte>(__nv_fp8_e4m3(rand_signed(rng, 1.0F)).__x);
+            }
+            for (auto& b : h_x) {
+                b = static_cast<std::byte>(__nv_fp8_e4m3(rand_signed(rng, 1.0F)).__x);
+            }
+        } else {
+            auto* pw = reinterpret_cast<__nv_bfloat16*>(h_w.data());
+            auto* px = reinterpret_cast<__nv_bfloat16*>(h_x.data());
+            for (size_t i = 0U; i < w_bytes / 2U; ++i) {
+                pw[i] = __float2bfloat16(rand_signed(rng, 0.25F));
+            }
+            for (size_t i = 0U; i < x_bytes / 2U; ++i) {
+                px[i] = __float2bfloat16(rand_signed(rng, 0.25F));
+            }
+        }
+
+        GpuBuf d_w(w_bytes);
+        GpuBuf d_x(x_bytes);
+        GpuBuf d_out(out_bytes);
+        GpuBuf d_scale(is_fp8 ? sizeof(float) : 0U);
+        d_w.upload(h_w.data(), w_bytes);
+        d_x.upload(h_x.data(), x_bytes);
+        if (is_fp8) {
+            const float one = 1.0F;
+            d_scale.upload(&one, sizeof(one));
+        }
+
+        CublasLtAlgoEntry ref_entry{};
+        std::vector<std::byte> ref_out(out_bytes);
+        constexpr int kRuns = 5;
+        for (int run = 0; run < kRuns; ++run) {
+            CublasLtExecutor fresh_exec;
+            ASSERT_EQ(
+                fresh_exec.prepare_one(pipeline_,
+                                       {.key = c.key,
+                                        .weight_sample = d_w.ptr,
+                                        .weight_scale_sample = is_fp8 ? d_scale.ptr : nullptr},
+                                       stream_.handle),
+                WARP_OK);
+            const auto entry = fresh_exec.cache().find(c.key);
+            ASSERT_TRUE(entry.has_value());
+
+            d_out.fill_async(0xA5, out_bytes, stream_.handle);
+            const CublasLtOperands ops{
+                .m = c.m,
+                .weight = d_w.ptr,
+                .activation = d_x.ptr,
+                .output = d_out.ptr,
+                .weight_scales = is_fp8 ? d_scale.ptr : nullptr,
+                .activation_scales = is_fp8 ? d_scale.ptr : nullptr,
+            };
+            ASSERT_EQ(fresh_exec.execute(pipeline_, c.key, ops, stream_.handle), WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(stream_.handle), cudaSuccess);
+            std::vector<std::byte> got_out(out_bytes);
+            d_out.download(got_out.data(), out_bytes);
+
+            if (run == 0) {
+                ref_entry = *entry;
+                ref_out = std::move(got_out);
+            } else {
+                EXPECT_EQ(entry->algo_id, ref_entry.algo_id) << "run=" << run;
+                EXPECT_EQ(entry->reduction_scheme, ref_entry.reduction_scheme) << "run=" << run;
+                EXPECT_EQ(entry->splitk_num, ref_entry.splitk_num) << "run=" << run;
+                EXPECT_EQ(std::memcmp(got_out.data(), ref_out.data(), out_bytes), 0)
+                    << "output mismatch on run=" << run;
+            }
+        }
+    }
+}
+
 } // namespace
 } // namespace warp

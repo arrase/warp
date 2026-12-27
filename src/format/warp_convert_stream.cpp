@@ -6,12 +6,14 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <format>
 #include <functional>
+#include <limits>
 #include <new>
 #include <semaphore>
 #include <span>
@@ -626,14 +628,14 @@ Result<bool> prepare_dense_slot(const SafetensorsCheckpoint& ckpt, const Convert
 
 std::string produce_dense_slots(const SafetensorsCheckpoint& ckpt, const ConvertOptions& options,
                                 const ConvertQuantBackend* quant_backend,
-                                std::span<const PlannedTensor> dense_plan,
+                                std::span<const PlannedTensor> section_plan,
                                 DenseStreamState& state) {
     LayerScopeGuard layer_guard{quant_backend};
     std::vector<std::byte> src_scratch;
     std::vector<uint16_t> int4_scales_scratch;
 
     size_t p_idx = 0;
-    for (const PlannedTensor& pt : dense_plan) {
+    for (const PlannedTensor& pt : section_plan) {
         DenseWriteSlot& slot = state.slots[p_idx & 1U];
         slot.empty.acquire();
         if (state.failed.load()) {
@@ -669,10 +671,12 @@ std::string produce_dense_slots(const SafetensorsCheckpoint& ckpt, const Convert
     return {};
 }
 
-Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
-                                  const ConvertOptions& options, const LayoutPlan& layout,
-                                  const ConvertQuantBackend* quant_backend) {
-    if (auto b = writer.begin_section("dense", kWarpAlign2M); !b.ok()) {
+Result<bool> stream_tensor_section(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
+                                   std::string_view section_name,
+                                   std::span<const PlannedTensor> section_plan,
+                                   uint64_t expected_bytes, const ConvertOptions& options,
+                                   const ConvertQuantBackend* quant_backend) {
+    if (auto b = writer.begin_section(section_name, kWarpAlign2M); !b.ok()) {
         return b;
     }
 
@@ -684,7 +688,7 @@ Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoin
 
     {
         std::jthread writer_thread(run_dense_writer, std::ref(state));
-        producer_err = produce_dense_slots(ckpt, options, quant_backend, layout.dense_plan, state);
+        producer_err = produce_dense_slots(ckpt, options, quant_backend, section_plan, state);
     }
 
     if (const char* fatal = state.fatal_err.load(); fatal != nullptr) {
@@ -696,8 +700,9 @@ Result<bool> stream_dense_section(WarpWriter& writer, const SafetensorsCheckpoin
     if (!producer_err.empty()) {
         return Result<bool>::failure(std::move(producer_err));
     }
-    if (state.dense_written != layout.dense_size) {
-        return Result<bool>::failure("internal error: dense written byte count mismatch");
+    if (state.dense_written != expected_bytes) {
+        return Result<bool>::failure(
+            std::format("internal error: section '{}' written byte count mismatch", section_name));
     }
     if (auto end_res = writer.end_section(); !end_res.ok()) {
         return Result<bool>::failure(std::move(end_res.error));
@@ -1097,6 +1102,7 @@ struct PlannedSectionSizes {
     uint64_t embeddings = 0;
     uint64_t dense = 0;
     uint64_t experts = 0;
+    uint64_t drafter_mtp = 0;
 };
 
 uint64_t compute_planned_warp_file_size(const PlannedSectionSizes& sizes) noexcept {
@@ -1113,6 +1119,7 @@ uint64_t compute_planned_warp_file_size(const PlannedSectionSizes& sizes) noexce
         {sizes.embeddings, kWarpAlign2M},
         {sizes.dense, kWarpAlign2M},
         {sizes.experts, kWarpAlign2M},
+        {sizes.drafter_mtp, kWarpAlign2M},
     });
     for (const auto& [sz, align] : sections) {
         if (sz == 0ULL) {
@@ -1142,6 +1149,9 @@ PlannedSectionSizes build_planned_section_sizes(const StreamMetaSections& meta_s
         sizes.experts_scales = moe.layout.experts_scales_bytes;
         sizes.experts_prof = moe.prof_bytes.size();
         sizes.experts = moe.layout.total_experts_bytes;
+    }
+    if (layout.drafter_plan.has_value()) {
+        sizes.drafter_mtp = layout.drafter_plan->section_size;
     }
     return sizes;
 }
@@ -1188,7 +1198,8 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
                                               const SafetensorsCheckpoint& ckpt,
                                               const StreamMetaSections& meta_sections,
                                               const LayoutPlan& layout,
-                                              const ConvertQuantBackend* quant_backend) {
+                                              const ConvertQuantBackend* quant_backend,
+                                              const SafetensorsCheckpoint* drafter_ckpt) {
     auto writer_res = WarpWriter::create(options.output_path, arch_id);
     if (!writer_res.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(writer_res.error));
@@ -1229,13 +1240,27 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
     if (auto emb = stream_embeddings_section(writer, ckpt, layout.embed_plan); !emb.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(emb.error));
     }
-    if (auto d = stream_dense_section(writer, ckpt, options, layout, quant_backend); !d.ok()) {
+    if (auto d = stream_tensor_section(writer, ckpt, "dense", layout.dense_plan, layout.dense_size,
+                                       options, quant_backend);
+        !d.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(d.error));
     }
     if (layout.moe_plan.has_value()) {
         if (auto e = stream_experts_section(writer, ckpt, options, *layout.moe_plan, quant_backend);
             !e.ok()) {
             return Result<WarpWriteSummary>::failure(std::move(e.error));
+        }
+    }
+    if (layout.drafter_plan.has_value()) {
+        if (drafter_ckpt == nullptr) {
+            return Result<WarpWriteSummary>::failure(
+                "internal error: missing drafter checkpoint for drafter/mtp section");
+        }
+        if (auto dr = stream_tensor_section(writer, *drafter_ckpt, kSectionDrafterMtp,
+                                            layout.drafter_plan->tensors,
+                                            layout.drafter_plan->section_size, options, nullptr);
+            !dr.ok()) {
+            return Result<WarpWriteSummary>::failure(std::move(dr.error));
         }
     }
     return writer.finalize();

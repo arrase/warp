@@ -38,44 +38,10 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] const WarpVocabTable& vocab_table() const noexcept override {
         return weights_->vocab();
     }
-    [[nodiscard]] int num_swa_layers() const noexcept override {
-        return weights_->config().num_swa_layers;
-    }
-    [[nodiscard]] int num_global_layers() const noexcept override {
-        return weights_->config().num_global_layers;
-    }
-    [[nodiscard]] const attn::AttnLayerConfig& swa_attn_config() const noexcept override {
-        return weights_->swa_attn_cfg();
-    }
-    [[nodiscard]] const attn::AttnLayerConfig& global_attn_config() const noexcept override {
-        return weights_->global_attn_cfg();
-    }
-    [[nodiscard]] KvArena& swa_kv_arena() noexcept override { return weights_->swa_kv_arena(); }
-    [[nodiscard]] KvArena& global_kv_arena() noexcept override {
-        return weights_->global_kv_arena();
-    }
-    [[nodiscard]] ScratchArena& scratch_arena() noexcept override {
-        return weights_->scratch_arena();
-    }
-    [[nodiscard]] PhysicalPageReservoir& reservoir() noexcept override {
-        return weights_->reservoir();
-    }
-    [[nodiscard]] StreamQuiescer& quiescer() noexcept override { return weights_->quiescer(); }
-    [[nodiscard]] CudaGraphsPoolBudget& graphs_budget() noexcept override {
-        return weights_->graphs_budget();
-    }
-    [[nodiscard]] const warp_prober_result_t& prober_result() const noexcept override {
-        return weights_->prober_result();
-    }
-    [[nodiscard]] float final_logit_softcap() const noexcept override {
-        return weights_->config().final_logit_softcapping;
-    }
-    [[nodiscard]] bool supports_full_resident_graphs() const noexcept override { return true; }
-    [[nodiscard]] float* d_decode_logits_buffer() noexcept override { return d_decode_logits_; }
-    [[nodiscard]] int max_logits_rows() const noexcept override { return max_logits_rows_; }
-    [[nodiscard]] uint16_t* d_prefill_norm_buffer() noexcept override {
-        return reinterpret_cast<uint16_t*>(d_norm_bf16_);
-    }
+    [[nodiscard]] scheduler::BackendAttnGeometry attn_geometry() const noexcept override;
+    [[nodiscard]] scheduler::BackendRuntimeRefs runtime_refs() noexcept override;
+    [[nodiscard]] scheduler::BackendOutputBuffers output_buffers() noexcept override;
+    [[nodiscard]] scheduler::BackendMemoryStats memory_stats() const noexcept override;
 
     [[nodiscard]] warp_status_t prepare_for_capture(int max_decode_rows, int max_kv_len,
                                                     cudaStream_t stream) override;
@@ -99,13 +65,35 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] std::vector<VirtualArena*> weight_arenas() override {
         return weights_->weight_arenas();
     }
-    [[nodiscard]] uint64_t persistent_scratch_bytes() const noexcept override {
-        return weights_->persistent_scratch_bytes();
+    void invalidate_graphs() noexcept override {
+        if (auto* d = weights_->drafter(); d != nullptr) {
+            d->invalidate_graphs();
+        }
     }
-    void on_weights_parked() noexcept override { weights_parked_ = true; }
+    void on_weights_parked() noexcept override {
+        weights_parked_ = true;
+        if (auto* d = weights_->drafter(); d != nullptr && d->is_ready()) {
+            drafter_was_enabled_before_park_ = true;
+            (void)d->set_enabled(false);
+        }
+    }
     [[nodiscard]] warp_status_t on_weights_reactivated() noexcept override {
+        if (drafter_was_enabled_before_park_) {
+            if (auto* d = weights_->drafter(); d != nullptr) {
+                if (const warp_status_t st = d->set_enabled(true); st != WARP_OK) {
+                    return st;
+                }
+            }
+        }
+        drafter_was_enabled_before_park_ = false;
         weights_parked_ = false;
         return WARP_OK;
+    }
+    [[nodiscard]] scheduler::TargetFrozenKvViews target_frozen_kv_views() const noexcept override {
+        return weights_->target_frozen_kv_views();
+    }
+    [[nodiscard]] speculative::NeuralDrafter* neural_drafter() noexcept override {
+        return weights_->drafter();
     }
 
   private:
@@ -121,6 +109,7 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     std::unique_ptr<Gemma4_12bWeights> weights_;
     scheduler::SchedulerConfig current_cfg_{};
     bool weights_parked_ = false;
+    bool drafter_was_enabled_before_park_ = false;
 
     int max_chunk_tokens_ = 512;
     int max_decode_rows_ = 4;

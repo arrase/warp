@@ -1,5 +1,6 @@
 #include "eval_core.hpp"
 
+#include "warp/byte_size_parse.hpp"
 #include "warp/warp_format.hpp"
 
 #include <poll.h>
@@ -219,6 +220,15 @@ template <typename IntT>
         res.options.tokens_csv = std::string(val);
         return true;
     }
+    matched = false;
+    return true;
+}
+
+[[nodiscard]] bool parse_runtime_policy_flag(std::string_view arg,
+                                             std::span<const std::string_view> args, size_t& index,
+                                             EvalCliParseResult& res, bool& matched) {
+    matched = true;
+    std::string_view val;
     if (arg == "--chunk-sizes") {
         if (!next_value(args, index, arg, val, res)) {
             return false;
@@ -231,6 +241,32 @@ template <typename IntT>
         res.options.runtime.chunk_sizes = std::move(*chunks.value);
         return true;
     }
+    if (arg == "--speculative") {
+        if (!next_value(args, index, arg, val, res)) {
+            return false;
+        }
+        const auto parsed = parse_speculative_mode(val);
+        if (!parsed.has_value()) {
+            res.error = std::format(
+                "invalid --speculative '{}' (expected auto|enabled|suffix_only|disabled)", val);
+            return false;
+        }
+        res.options.runtime.speculative = *parsed;
+        return true;
+    }
+    if (arg == "--moe-vram-budget") {
+        if (!next_value(args, index, arg, val, res)) {
+            return false;
+        }
+        const auto parsed = parse_byte_size(val);
+        if (!parsed.has_value()) {
+            res.error = std::format(
+                "invalid --moe-vram-budget '{}' (expected integer bytes or KiB/MiB/GiB)", val);
+            return false;
+        }
+        res.options.runtime.moe_vram_budget_bytes = *parsed;
+        return true;
+    }
     matched = false;
     return true;
 }
@@ -240,6 +276,15 @@ template <typename IntT>
                                           EvalCliParseResult& res, bool& matched) {
     matched = true;
     std::string_view val;
+    if (arg == "--ref-chunk-size") {
+        int n = 0;
+        if (!next_value(args, index, arg, val, res) || !parse_integer(val, n) || n <= 0) {
+            res.error = "--ref-chunk-size must be an integer > 0";
+            return false;
+        }
+        res.options.runtime.ref_chunk_size = n;
+        return true;
+    }
     if (arg == "--repeat") {
         int n = 0;
         if (!next_value(args, index, arg, val, res) || !parse_integer(val, n) || n < 1) {
@@ -488,8 +533,8 @@ template <typename IntT>
     using ValueFlagParser = bool (*)(std::string_view, std::span<const std::string_view>, size_t&,
                                      EvalCliParseResult&, bool&);
     constexpr std::array kParsers{
-        &parse_core_value_flag, &parse_runtime_int_flag, &parse_gate_flag,
-        &parse_sampling_flag,   &parse_reasoning_flag,
+        &parse_core_value_flag, &parse_runtime_policy_flag, &parse_runtime_int_flag,
+        &parse_gate_flag,       &parse_sampling_flag,       &parse_reasoning_flag,
     };
     for (const ValueFlagParser parser : kParsers) {
         bool matched = false;
@@ -524,11 +569,20 @@ void validate_eval_cli_options(EvalCliParseResult& res) {
         }
         return;
     }
-    if ((res.options.mode == EvalMode::ForcedScore ||
-         res.options.mode == EvalMode::DistributionAgreement) &&
-        res.options.golden_dir.empty()) {
+    if (res.options.mode == EvalMode::DistributionAgreement && res.options.golden_dir.empty()) {
         res.error = std::format("--golden <dir> is required for --mode {}",
                                 eval_mode_name(res.options.mode));
+        res.show_usage = true;
+        return;
+    }
+    if (const bool has_self_ref_chunks =
+            (res.options.runtime.ref_chunk_size > 0) ||
+            (res.options.runtime.chunk_sizes.size() == 2U &&
+             res.options.runtime.chunk_sizes[0] != res.options.runtime.chunk_sizes[1]);
+        res.options.mode == EvalMode::ForcedScore && res.options.golden_dir.empty() &&
+        !has_self_ref_chunks) {
+        res.error = "--mode forced-score requires --golden <dir>, --ref-chunk-size <N>, or two "
+                    "distinct --chunk-sizes";
         res.show_usage = true;
         return;
     }
@@ -1191,11 +1245,19 @@ void populate_telemetry_c_abi(EvalRunSummary& summary, warp_engine_t* engine,
         summary.metrics.kv_global_live_blocks = cm.kv_global_live_blocks;
         summary.metrics.vram_weights_bytes = cm.vram_weights_bytes;
         summary.metrics.vram_kv_bytes = cm.vram_kv_bytes;
-        summary.metrics.llg_validate_count = cm.llg_validate_count;
-        summary.metrics.llg_validate_p50_ns = cm.llg_validate_p50_ns;
-        summary.metrics.llg_mask_count = cm.llg_mask_count;
-        summary.metrics.llg_reject_count = cm.llg_reject_count;
-        summary.metrics.llg_ff_tokens_total = cm.llg_ff_tokens_total;
+        summary.metrics.llg.validate_count = cm.llg_validate_count;
+        summary.metrics.llg.validate_p50_ns = cm.llg_validate_p50_ns;
+        summary.metrics.llg.mask_count = cm.llg_mask_count;
+        summary.metrics.llg.reject_count = cm.llg_reject_count;
+        summary.metrics.llg.ff_tokens_total = cm.llg_ff_tokens_total;
+        summary.metrics.spec.draft_tokens_total = cm.spec_draft_tokens_total;
+        summary.metrics.spec.accepted_tokens_total = cm.spec_accepted_tokens_total;
+        summary.metrics.spec.verify_steps_total = cm.spec_verify_steps_total;
+        summary.metrics.spec.suffix_hits_total = cm.spec_suffix_hits_total;
+        summary.metrics.spec.drafter_time_us = cm.spec_drafter_time_us;
+        summary.metrics.moe.gpu_time_us = cm.moe_gpu_time_us;
+        summary.metrics.moe.cpu_time_us = cm.moe_cpu_time_us;
+        summary.metrics.moe.cold_experts_total = cm.moe_cold_experts_total;
     }
 
     summary.vram_weights_bytes = summary.metrics.vram_weights_bytes;
@@ -1903,64 +1965,57 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
     return summary;
 }
 
-[[nodiscard]] EvalRunSummary run_forced_score_eval_c_abi(const EvalCliOptions& opts,
-                                                         const CApiEvalContext& ctx) {
-    EvalRunSummary summary{};
-    summary.mode = EvalMode::ForcedScore;
+[[nodiscard]] bool has_self_ref_forced_score(const EvalCliOptions& opts) noexcept {
+    if (opts.runtime.ref_chunk_size > 0) {
+        return true;
+    }
+    return opts.golden_dir.empty() && opts.runtime.chunk_sizes.size() == 2U &&
+           opts.runtime.chunk_sizes[0] != opts.runtime.chunk_sizes[1];
+}
 
-    if (opts.golden_dir.empty()) {
-        summary.error = "forced-score mode requires --golden <dir>";
-        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-        return summary;
+struct ForcedScoreInputs {
+    std::vector<int32_t> tokens;
+    std::optional<std::vector<double>> golden_ref_lp;
+};
+
+[[nodiscard]] Result<ForcedScoreInputs> load_forced_score_inputs(const EvalCliOptions& opts,
+                                                                 bool self_ref) {
+    std::optional<GoldenPackage> pkg;
+    ForcedScoreInputs out;
+    if (!opts.golden_dir.empty()) {
+        auto pkg_res = GoldenPackage::open(opts.golden_dir);
+        if (!pkg_res.ok()) {
+            return Result<ForcedScoreInputs>::failure(std::move(pkg_res.error));
+        }
+        pkg = std::move(*pkg_res.value);
+        if (!self_ref || pkg->find_tensor("ref_target_logprobs") != nullptr) {
+            auto ref_lp_res = pkg->read_f64("ref_target_logprobs");
+            if (!ref_lp_res.ok()) {
+                return Result<ForcedScoreInputs>::failure(std::move(ref_lp_res.error));
+            }
+            out.golden_ref_lp = std::move(*ref_lp_res.value);
+        }
     }
 
-    auto pkg_res = GoldenPackage::open(opts.golden_dir);
-    if (!pkg_res.ok()) {
-        summary.error = std::move(pkg_res.error);
-        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-        return summary;
-    }
-    const GoldenPackage& pkg = *pkg_res.value;
-
-    auto ref_lp_res = pkg.read_f64("ref_target_logprobs");
-    if (!ref_lp_res.ok()) {
-        summary.error = std::move(ref_lp_res.error);
-        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-        return summary;
-    }
-    const std::vector<double>& ref_lp = *ref_lp_res.value;
-
-    auto tok_res = load_tokens_with_pkg(opts, &pkg);
+    auto tok_res = load_tokens_with_pkg(opts, pkg.has_value() ? &(*pkg) : nullptr);
     if (!tok_res.ok()) {
-        summary.error = std::move(tok_res.error);
-        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-        return summary;
+        return Result<ForcedScoreInputs>::failure(std::move(tok_res.error));
     }
-    const std::vector<int32_t>& tokens = *tok_res.value;
-    summary.prompt_token_count = tokens.size();
+    out.tokens = std::move(*tok_res.value);
+    return Result<ForcedScoreInputs>::success(std::move(out));
+}
 
-    if (ref_lp.size() != (tokens.size() - 1U)) {
-        summary.error =
-            std::format("ref_target_logprobs length {} does not match token_count - 1 ({})",
-                        ref_lp.size(), tokens.size() - 1U);
-        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-        return summary;
+[[nodiscard]] std::span<const double>
+align_ref_logprobs_span(std::span<const double> ref_logprobs,
+                        const warp::scheduler::ForcedScoreResult& cand) noexcept {
+    if (cand.prefix_hit_tokens > 0ULL &&
+        (cand.prefix_hit_tokens + cand.target_logprobs.size()) == ref_logprobs.size()) {
+        return ref_logprobs.subspan(static_cast<size_t>(cand.prefix_hit_tokens));
     }
+    return ref_logprobs;
+}
 
-    warp::scheduler::ForcedScoreResult first_res{};
-    if (!execute_scoring_passes_c_abi(opts, ctx, tokens, summary, first_res)) {
-        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
-        return summary;
-    }
-
-    std::span<const double> ref_span(ref_lp);
-    if (first_res.prefix_hit_tokens > 0ULL &&
-        (first_res.prefix_hit_tokens + first_res.target_logprobs.size()) == ref_lp.size()) {
-        ref_span = ref_span.subspan(static_cast<size_t>(first_res.prefix_hit_tokens));
-    }
-
-    const ForcedScoreReport report =
-        forced_score_agreement(ref_span, first_res.target_logprobs, opts.gates.max_nats);
+void apply_forced_score_report(EvalRunSummary& summary, const ForcedScoreReport& report) {
     summary.forced_score = report;
     summary.ref_ppl = report.ref_ppl;
     summary.got_ppl = report.got_ppl;
@@ -1968,6 +2023,125 @@ execute_distribution_passes_facade(const EvalCliOptions& opts, const std::vector
     if (!summary.passed && summary.error.empty()) {
         summary.error = report.error;
     }
+}
+
+[[nodiscard]] Result<warp::scheduler::ForcedScoreResult>
+execute_self_ref_pass_c_abi(const EvalCliOptions& opts, const CApiEvalContext& ctx,
+                            std::span<const int32_t> tokens) {
+    const int ref_chunk = (opts.runtime.ref_chunk_size > 0) ? opts.runtime.ref_chunk_size
+                                                            : opts.runtime.chunk_sizes[1];
+    if (ref_chunk <= 0 || opts.runtime.lm_head_micro_batch <= 0) {
+        return Result<warp::scheduler::ForcedScoreResult>::failure(
+            "invalid ref_chunk_size or lm_head_micro_batch configuration");
+    }
+
+    if (const warp_status_t st = ctx.ops->cache_clear(ctx.engine, nullptr); st != WARP_OK) {
+        return Result<warp::scheduler::ForcedScoreResult>::failure(
+            std::format("warp_cache_clear failed: {}", status_text(*ctx.ops, st)));
+    }
+    const ScorePassConfig ref_cfg{
+        .chunk_size = ref_chunk,
+        .lm_head_micro_batch = opts.runtime.lm_head_micro_batch,
+        .use_prefix_cache = false,
+        .req_id = 1000001ULL,
+    };
+    auto ref_pass = execute_score_pass_c_abi(ctx, tokens, ref_cfg);
+    if (!ref_pass.ok()) {
+        return Result<warp::scheduler::ForcedScoreResult>::failure(std::move(ref_pass.error));
+    }
+    if (std::string err = validate_scoring_pass_result(*ref_pass.value, tokens.size(),
+                                                       /*use_prefix_cache=*/false, /*pass=*/0);
+        !err.empty()) {
+        return Result<warp::scheduler::ForcedScoreResult>::failure(std::move(err));
+    }
+    if (const warp_status_t st = ctx.ops->cache_clear(ctx.engine, nullptr); st != WARP_OK) {
+        return Result<warp::scheduler::ForcedScoreResult>::failure(
+            std::format("warp_cache_clear failed: {}", status_text(*ctx.ops, st)));
+    }
+    return ref_pass;
+}
+
+void run_self_ref_forced_score_c_abi(const EvalCliOptions& opts, const CApiEvalContext& ctx,
+                                     const ForcedScoreInputs& inputs, EvalRunSummary& summary) {
+    auto ref_pass = execute_self_ref_pass_c_abi(opts, ctx, inputs.tokens);
+    if (!ref_pass.ok()) {
+        summary.error = std::move(ref_pass.error);
+        return;
+    }
+
+    EvalCliOptions cand_opts = opts;
+    if (opts.runtime.ref_chunk_size == 0) {
+        cand_opts.runtime.chunk_sizes = {opts.runtime.chunk_sizes[0]};
+    }
+    warp::scheduler::ForcedScoreResult cand_res{};
+    if (!execute_scoring_passes_c_abi(cand_opts, ctx, inputs.tokens, summary, cand_res)) {
+        return;
+    }
+
+    const std::span<const double> ref_span =
+        align_ref_logprobs_span(ref_pass.value->target_logprobs, cand_res);
+    ForcedScoreReport report =
+        forced_score_agreement(ref_span, cand_res.target_logprobs, opts.gates.max_nats);
+    if (inputs.golden_ref_lp.has_value()) {
+        const std::span<const double> golden_span =
+            align_ref_logprobs_span(*inputs.golden_ref_lp, cand_res);
+        if (const ForcedScoreReport golden_report =
+                forced_score_agreement(golden_span, cand_res.target_logprobs, opts.gates.max_nats);
+            report.passed && !golden_report.passed) {
+            report = golden_report;
+        }
+    }
+    apply_forced_score_report(summary, report);
+}
+
+[[nodiscard]] EvalRunSummary run_forced_score_eval_c_abi(const EvalCliOptions& opts,
+                                                         const CApiEvalContext& ctx) {
+    EvalRunSummary summary{};
+    summary.mode = EvalMode::ForcedScore;
+
+    const bool self_ref = has_self_ref_forced_score(opts);
+    if (!self_ref && opts.golden_dir.empty()) {
+        summary.error = "forced-score mode requires --golden <dir>, --ref-chunk-size <N>, or two "
+                        "distinct --chunk-sizes";
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
+        return summary;
+    }
+
+    auto inputs_res = load_forced_score_inputs(opts, self_ref);
+    if (!inputs_res.ok()) {
+        summary.error = std::move(inputs_res.error);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
+        return summary;
+    }
+    const ForcedScoreInputs& inputs = *inputs_res.value;
+    summary.prompt_token_count = inputs.tokens.size();
+
+    if (inputs.golden_ref_lp.has_value() &&
+        inputs.golden_ref_lp->size() != (inputs.tokens.size() - 1U)) {
+        summary.error =
+            std::format("ref_target_logprobs length {} does not match token_count - 1 ({})",
+                        inputs.golden_ref_lp->size(), inputs.tokens.size() - 1U);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
+        return summary;
+    }
+
+    if (self_ref) {
+        run_self_ref_forced_score_c_abi(opts, ctx, inputs, summary);
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
+        return summary;
+    }
+
+    warp::scheduler::ForcedScoreResult first_res{};
+    if (!execute_scoring_passes_c_abi(opts, ctx, inputs.tokens, summary, first_res)) {
+        populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
+        return summary;
+    }
+
+    const std::span<const double> ref_span =
+        align_ref_logprobs_span(*inputs.golden_ref_lp, first_res);
+    const ForcedScoreReport report =
+        forced_score_agreement(ref_span, first_res.target_logprobs, opts.gates.max_nats);
+    apply_forced_score_report(summary, report);
     populate_telemetry_c_abi(summary, ctx.engine, *ctx.ops);
     return summary;
 }
@@ -2326,13 +2500,13 @@ std::optional<EvalMode> parse_eval_mode(std::string_view text) noexcept {
     if (text == "generate") {
         return Generate;
     }
-    if (text == "ppl-gate") {
+    if (text == "ppl-gate" || text == "ppl_gate") {
         return PplGate;
     }
-    if (text == "forced-score") {
+    if (text == "forced-score" || text == "forced_score" || text == "forced_score_agreement") {
         return ForcedScore;
     }
-    if (text == "distribution-agreement") {
+    if (text == "distribution-agreement" || text == "distribution_agreement") {
         return DistributionAgreement;
     }
     if (text == "ece_gate" || text == "ece-gate") {
@@ -2401,6 +2575,40 @@ parse_reasoning_effort(std::string_view text) noexcept {
     return std::nullopt;
 }
 
+std::string_view speculative_mode_name(warp_speculative_mode_t mode) noexcept {
+    switch (mode) {
+    case WARP_SPECULATIVE_AUTO:
+        return "auto";
+    case WARP_SPECULATIVE_ENABLED:
+        return "enabled";
+    case WARP_SPECULATIVE_SUFFIX_ONLY:
+        return "suffix_only";
+    case WARP_SPECULATIVE_DISABLED:
+        return "disabled";
+    }
+    return "auto";
+}
+
+std::optional<warp_speculative_mode_t> parse_speculative_mode(std::string_view text) noexcept {
+    if (text == "auto") {
+        return WARP_SPECULATIVE_AUTO;
+    }
+    if (text == "enabled") {
+        return WARP_SPECULATIVE_ENABLED;
+    }
+    if (text == "suffix_only" || text == "suffix-only") {
+        return WARP_SPECULATIVE_SUFFIX_ONLY;
+    }
+    if (text == "disabled") {
+        return WARP_SPECULATIVE_DISABLED;
+    }
+    return std::nullopt;
+}
+
+std::optional<uint64_t> parse_byte_size(std::string_view text) noexcept {
+    return warp::parse_byte_size_iec(text);
+}
+
 std::string_view eval_cli_usage() noexcept {
     return "Usage:\n"
            "  warp-eval --file <model.warp> [options]\n"
@@ -2421,11 +2629,16 @@ std::string_view eval_cli_usage() noexcept {
            "  --tokens-json <path.json>      JSON array or {\"token_ids\": [...]} file\n"
            "  --repeat <N>                   Passes to run with bit-exact check (default: 1)\n"
            "  --chunk-sizes <csv>            Per-pass prefill chunk sizes (default: 512)\n"
+           "  --ref-chunk-size <N>           Optional reference chunk size for forced-score\n"
            "  --lm-head-micro-batch <M>      Scoring lm_head micro-batch rows (default: 64)\n"
            "  --max-tokens <N>               Max new tokens for generate (default: 128)\n"
            "  --max-context <N>              Max sequence context length (default: 32768)\n"
            "  --device <idx>                 CUDA device index (default: 0)\n"
            "  --tied-bf16-lm-head            Force tied BF16 lm_head over MXFP8\n"
+           "  --speculative <mode>           auto | enabled | suffix_only | disabled (default: "
+           "auto)\n"
+           "  --moe-vram-budget <bytes>      Elastic MoE VRAM cap in bytes or KiB/MiB/GiB (0 = "
+           "auto)\n"
            "  --prefix-cache                 Enable hybrid prefix cache\n"
            "  --no-prefix-cache              Disable hybrid prefix cache\n"
            "  --no-cuda-graphs               Disable decode CUDA Graph capture\n"
@@ -2483,13 +2696,16 @@ warp::scheduler::SchedulerConfig make_scheduler_config(const EvalCliOptions& opt
     warp::scheduler::SchedulerConfig cfg{};
     cfg.max_batch = 1;
     cfg.max_context_tokens = opts.runtime.max_context;
-    const int max_chunk = opts.runtime.chunk_sizes.empty()
-                              ? 512
-                              : *std::ranges::max_element(opts.runtime.chunk_sizes);
+    const int max_cand_chunk = opts.runtime.chunk_sizes.empty()
+                                   ? 512
+                                   : *std::ranges::max_element(opts.runtime.chunk_sizes);
+    const int max_chunk = std::max(max_cand_chunk, opts.runtime.ref_chunk_size);
     cfg.max_chunk_tokens = std::max(1, max_chunk);
     cfg.eval_lm_head_micro_batch = std::max(1, opts.runtime.lm_head_micro_batch);
     cfg.enable_prefix_cache = opts.effective_prefix_cache();
     cfg.enable_cuda_graphs = !opts.runtime.no_cuda_graphs;
+    cfg.speculative = opts.runtime.speculative;
+    cfg.moe_vram_budget_bytes = opts.runtime.moe_vram_budget_bytes;
     return cfg;
 }
 
@@ -2519,8 +2735,9 @@ warp_model_config_t make_model_config(const EvalCliOptions& opts, const char* mo
         static_cast<uint32_t>(std::max(1, scfg.eval_lm_head_micro_batch));
     cfg.target_residency = static_cast<uint32_t>(WARP_TARGET_RESIDENCY_VRAM_ACTIVE);
     cfg.kv_codec = static_cast<uint32_t>(WARP_KV_CODEC_AUTO);
-    cfg.speculative = static_cast<uint32_t>(WARP_SPECULATIVE_AUTO);
+    cfg.speculative = static_cast<uint32_t>(opts.runtime.speculative);
     cfg.priority = static_cast<uint32_t>(WARP_MODEL_PRIORITY_AUTO);
+    cfg.moe_vram_budget_bytes = opts.runtime.moe_vram_budget_bytes;
     return cfg;
 }
 
@@ -3133,6 +3350,14 @@ std::string eval_summary_to_json(const EvalRunSummary& summary) {
         {"kv_global_live_blocks", summary.metrics.kv_global_live_blocks},
         {"vram_weights_bytes", summary.metrics.vram_weights_bytes},
         {"vram_kv_bytes", summary.metrics.vram_kv_bytes},
+        {"spec_draft_tokens_total", summary.metrics.spec.draft_tokens_total},
+        {"spec_accepted_tokens_total", summary.metrics.spec.accepted_tokens_total},
+        {"spec_verify_steps_total", summary.metrics.spec.verify_steps_total},
+        {"spec_suffix_hits_total", summary.metrics.spec.suffix_hits_total},
+        {"spec_drafter_time_us", summary.metrics.spec.drafter_time_us},
+        {"moe_gpu_time_us", summary.metrics.moe.gpu_time_us},
+        {"moe_cpu_time_us", summary.metrics.moe.cpu_time_us},
+        {"moe_cold_experts_total", summary.metrics.moe.cold_experts_total},
     };
     return root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
 }

@@ -1,5 +1,6 @@
 #include "bench.hpp"
 #include "git_sha.hpp"
+#include "warp/byte_size_parse.hpp"
 #include "warp/cpu_isa.hpp"
 #include "warp/host_memory.hpp"
 
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace warp {
@@ -130,7 +132,7 @@ std::string to_json(const BenchResult& result) {
             };
         }
 
-        cases_json.push_back(nlohmann::json{
+        nlohmann::json case_obj{
             {"id", c.id},
             {"level", c.level},
             {"suite", c.suite},
@@ -150,7 +152,15 @@ std::string to_json(const BenchResult& result) {
             {"mfu_pct", nullable_json(c.mfu_pct)},
             {"ddr_bw_pct", nullable_json(c.ddr_bw_pct)},
             {"telemetry", std::move(telemetry_json)},
-        });
+        };
+        if (!c.extras.empty()) {
+            nlohmann::json extras_obj = nlohmann::json::object();
+            for (const auto& [k, v] : c.extras) {
+                std::visit([&](const auto& val) { extras_obj[k] = val; }, v);
+            }
+            case_obj["extras"] = std::move(extras_obj);
+        }
+        cases_json.push_back(std::move(case_obj));
     }
 
     nlohmann::json roofline_json = nullptr;
@@ -227,6 +237,14 @@ bool parse_cli_int(std::string_view text, int& out) noexcept {
     return true;
 }
 
+struct ParsedFlagUsage {
+    bool saw_io_mib = false;
+    bool saw_threads = false;
+    bool saw_warmup = false;
+    bool saw_iters = false;
+    bool saw_l2_knob = false;
+};
+
 struct StringFlagSpec {
     std::string_view name;
     std::string BenchCliOptions::* target = nullptr;
@@ -237,6 +255,7 @@ struct IntFlagSpec {
     std::string_view name;
     int BenchCliOptions::* target = nullptr;
     std::string_view error_msg;
+    bool ParsedFlagUsage::* seen_flag = nullptr;
 };
 
 constexpr auto kL2GemmaValidCases = std::to_array<std::string_view>({
@@ -253,6 +272,27 @@ constexpr auto kL2GemmaValidCases = std::to_array<std::string_view>({
     "tg128_b1_llg_json",
     "tg128_b1_llg_tools",
     "hot_reconfig",
+    "tg256_b1_prose_off",
+    "tg256_b1_prose_mtp",
+    "tg256_b1_code_off",
+    "tg256_b1_code_mtp",
+    "tg128_b1_llg_json_mtp",
+});
+
+constexpr auto kL2Gemma26bValidCases = std::to_array<std::string_view>({
+    "pp512",
+    "pp4096",
+    "pp32768",
+    "pp4096_cached",
+    "tg128_b1",
+    "tg128_b2",
+    "tg256_b1_prose_off",
+    "tg256_b1_prose_mtp",
+    "tg256_b1_code_off",
+    "tg256_b1_code_mtp",
+    "tg256_b2_code_mtp",
+    "tg128_b1_llg_json_off",
+    "tg128_b1_llg_json_mtp",
 });
 
 constexpr auto kL2PplxValidCases = std::to_array<std::string_view>({
@@ -320,21 +360,25 @@ constexpr auto kIntFlags = std::to_array<IntFlagSpec>({
         .name = "--io-mib",
         .target = &BenchCliOptions::io_mib,
         .error_msg = "--io-mib requires an integer value",
+        .seen_flag = &ParsedFlagUsage::saw_io_mib,
     },
     {
         .name = "--threads",
         .target = &BenchCliOptions::threads,
         .error_msg = "--threads requires an integer value",
+        .seen_flag = &ParsedFlagUsage::saw_threads,
     },
     {
         .name = "--warmup",
         .target = &BenchCliOptions::warmup,
         .error_msg = "--warmup requires an integer value",
+        .seen_flag = &ParsedFlagUsage::saw_warmup,
     },
     {
         .name = "--iters",
         .target = &BenchCliOptions::iters,
         .error_msg = "--iters requires an integer value",
+        .seen_flag = &ParsedFlagUsage::saw_iters,
     },
 });
 
@@ -359,20 +403,65 @@ bool consume_int_value(std::span<const std::string_view> args, size_t& index,
     return true;
 }
 
-struct ParsedFlagUsage {
-    bool saw_io_mib = false;
-    bool saw_threads = false;
-    bool saw_warmup = false;
-    bool saw_iters = false;
-    bool saw_l2_knob = false;
-};
-
 bool is_l2_string_knob(std::string_view arg) noexcept {
     return arg == "--coexist-file" || arg == "--cases";
 }
 
+void normalize_level_value(std::string& level) {
+    if (level == "L1") {
+        level = "l1";
+    } else if (level == "L2") {
+        level = "l2";
+    }
+}
+
+bool parse_speculative_flag(std::span<const std::string_view> args, size_t& index,
+                            BenchCliParseResult& result, ParsedFlagUsage& usage) {
+    std::string raw;
+    if (!consume_non_empty_string(
+            args, index, "--speculative requires a mode (auto|enabled|suffix_only|disabled)", raw,
+            result.error)) {
+        return false;
+    }
+    const auto parsed = parse_bench_speculative_mode(raw);
+    if (!parsed.has_value()) {
+        result.error = std::format(
+            "invalid --speculative '{}' (expected auto|enabled|suffix_only|disabled)", raw);
+        return false;
+    }
+    result.options.speculative = *parsed;
+    result.options.speculative_explicit = true;
+    usage.saw_l2_knob = true;
+    return true;
+}
+
+bool parse_moe_vram_budget_flag(std::span<const std::string_view> args, size_t& index,
+                                BenchCliParseResult& result, ParsedFlagUsage& usage) {
+    std::string raw;
+    if (!consume_non_empty_string(args, index,
+                                  "--moe-vram-budget requires integer bytes or KiB/MiB/GiB suffix",
+                                  raw, result.error)) {
+        return false;
+    }
+    const auto parsed = parse_bench_byte_size(raw);
+    if (!parsed.has_value()) {
+        result.error = std::format(
+            "invalid --moe-vram-budget '{}' (expected integer bytes or KiB/MiB/GiB)", raw);
+        return false;
+    }
+    result.options.moe_vram_budget_bytes = *parsed;
+    usage.saw_l2_knob = true;
+    return true;
+}
+
 bool parse_value_flag(std::string_view arg, std::span<const std::string_view> args, size_t& index,
                       BenchCliParseResult& result, ParsedFlagUsage& usage) {
+    if (arg == "--speculative") {
+        return parse_speculative_flag(args, index, result, usage);
+    }
+    if (arg == "--moe-vram-budget") {
+        return parse_moe_vram_budget_flag(args, index, result, usage);
+    }
     if (const auto* const it = std::ranges::find(kStringFlags, arg, &StringFlagSpec::name);
         it != kStringFlags.end()) {
         if (!consume_non_empty_string(args, index, it->error_msg, result.options.*it->target,
@@ -380,11 +469,7 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
             return false;
         }
         if (arg == "--level") {
-            if (result.options.level == "L1") {
-                result.options.level = "l1";
-            } else if (result.options.level == "L2") {
-                result.options.level = "l2";
-            }
+            normalize_level_value(result.options.level);
         } else if (is_l2_string_knob(arg)) {
             usage.saw_l2_knob = true;
         }
@@ -396,14 +481,8 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
                                result.error)) {
             return false;
         }
-        if (arg == "--io-mib") {
-            usage.saw_io_mib = true;
-        } else if (arg == "--threads") {
-            usage.saw_threads = true;
-        } else if (arg == "--warmup") {
-            usage.saw_warmup = true;
-        } else if (arg == "--iters") {
-            usage.saw_iters = true;
+        if (it->seen_flag != nullptr) {
+            usage.*it->seen_flag = true;
         }
         return true;
     }
@@ -442,9 +521,10 @@ std::string validate_l2_options(const BenchCliOptions& options, const ParsedFlag
     if (options.model_id.empty()) {
         return "--model <id> is required for --level l2";
     }
-    if (options.model_id != "gemma4:12b-it-qat" && options.model_id != "pplx-decider:4b") {
-        return std::format("unsupported --model '{}' for --level l2 (expected 'gemma4:12b-it-qat' "
-                           "or 'pplx-decider:4b')",
+    if (options.model_id != "gemma4:12b-it-qat" && options.model_id != "gemma4:26b-a4b-it-qat" &&
+        options.model_id != "pplx-decider:4b") {
+        return std::format("unsupported --model '{}' for --level l2 (expected 'gemma4:12b-it-qat', "
+                           "'gemma4:26b-a4b-it-qat', or 'pplx-decider:4b')",
                            options.model_id);
     }
     if (options.file_path.empty()) {
@@ -830,7 +910,14 @@ Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv,
         valid_cases = kL2GemmaValidCases;
         allowed_desc = "pp512, pp4096, pp32768, pp4096_cached, tg128_b1, tg128_b2, tg128_b4, "
                        "tg512_b1, tg512_b2, tg512_b4, tg128_b1_llg_json, tg128_b1_llg_tools, "
-                       "hot_reconfig";
+                       "hot_reconfig, tg256_b1_prose_off, tg256_b1_prose_mtp, tg256_b1_code_off, "
+                       "tg256_b1_code_mtp, tg128_b1_llg_json_mtp";
+    } else if (model_id == "gemma4:26b-a4b-it-qat") {
+        valid_cases = kL2Gemma26bValidCases;
+        allowed_desc = "pp512, pp4096, pp32768, pp4096_cached, tg128_b1, tg128_b2, "
+                       "tg256_b1_prose_off, tg256_b1_prose_mtp, tg256_b1_code_off, "
+                       "tg256_b1_code_mtp, tg256_b2_code_mtp, tg128_b1_llg_json_off, "
+                       "tg128_b1_llg_json_mtp";
     } else if (model_id == "pplx-decider:4b") {
         valid_cases = kL2PplxValidCases;
         allowed_desc = "classify_short_m32, classify_short_noul, classify_choice_4, "
@@ -838,8 +925,8 @@ Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv,
                        "classify_ctx_4096, ram_parking, coexist_12b_pplx";
     } else {
         return Result<std::vector<std::string>>::failure(
-            std::format("unsupported --model '{}' for --level l2 (expected 'gemma4:12b-it-qat' or "
-                        "'pplx-decider:4b')",
+            std::format("unsupported --model '{}' for --level l2 (expected 'gemma4:12b-it-qat', "
+                        "'gemma4:26b-a4b-it-qat', or 'pplx-decider:4b')",
                         model_id));
     }
 
@@ -878,6 +965,27 @@ Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv,
     return Result<std::vector<std::string>>::success(std::move(selected));
 }
 
+std::optional<warp_speculative_mode_t>
+parse_bench_speculative_mode(std::string_view text) noexcept {
+    if (text == "auto") {
+        return WARP_SPECULATIVE_AUTO;
+    }
+    if (text == "enabled") {
+        return WARP_SPECULATIVE_ENABLED;
+    }
+    if (text == "suffix_only" || text == "suffix-only") {
+        return WARP_SPECULATIVE_SUFFIX_ONLY;
+    }
+    if (text == "disabled") {
+        return WARP_SPECULATIVE_DISABLED;
+    }
+    return std::nullopt;
+}
+
+std::optional<uint64_t> parse_bench_byte_size(std::string_view text) noexcept {
+    return parse_byte_size_iec(text);
+}
+
 std::string_view bench_cli_usage() noexcept {
     return "Usage:\n"
            "  warp-bench --self-test [--device <id>] [--output <path>] [--warmup <N>] [--iters "
@@ -910,7 +1018,8 @@ std::string_view bench_cli_usage() noexcept {
            "<N>]\n"
            "             [--iters <N>]\n"
            "  warp-bench --level l2 --model <id> --file <path.warp> [--coexist-file <path.warp>]\n"
-           "             [--device <id>] [--tied-bf16-lm-head] [--cases <csv>] [--output <path>]\n"
+           "             [--device <id>] [--tied-bf16-lm-head] [--speculative <mode>]\n"
+           "             [--moe-vram-budget <bytes>] [--cases <csv>] [--output <path>]\n"
            "             [--warmup <N>] [--iters <N>]\n"
            "\n"
            "Options:\n"
@@ -920,7 +1029,7 @@ std::string_view bench_cli_usage() noexcept {
            "  --suite <suite>         Benchmark suite (l1: io, prober, gemm_ref, gemm_int4, "
            "gemm_sm120a, vmm, attn, gdn, moe_gpu, moe_cpu; l2: engine)\n"
            "  --model <id>            Model identifier for L2 (supported: gemma4:12b-it-qat, "
-           "pplx-decider:4b)\n"
+           "gemma4:26b-a4b-it-qat, pplx-decider:4b)\n"
            "  --file <path>           Input .warp file path (required for l1 "
            "io/gemm_ref/gemm_int4/gemm_sm120a and l2)\n"
            "  --coexist-file <path>   Optional secondary .warp file (gemma4:12b-it-qat) for L2 "
@@ -932,11 +1041,14 @@ std::string_view bench_cli_usage() noexcept {
            "dense + embeddings)\n"
            "  --threads <T>           I/O worker threads for L1 io suite (default: 0 = auto)\n"
            "  --tied-bf16-lm-head     Force tied BF16 lm_head in L2 (disables MXFP8 lm_head)\n"
-           "  --cases <csv>           Optional L2 workload filter (gemma4: "
-           "pp512..tg128_b1_llg_tools,hot_reconfig; "
-           "pplx-decider:4b: classify_short_m32,classify_short_noul,classify_choice_4,"
-           "classify_opts_255,classify_multi_sep,classify_multi_iso,classify_ctx_4096,"
-           "ram_parking,coexist_12b_pplx)\n"
+           "  --speculative <mode>    Speculative mode for L2 (auto | enabled | suffix_only | "
+           "disabled)\n"
+           "  --moe-vram-budget <B>   Elastic MoE VRAM cap for L2 in bytes or KiB/MiB/GiB (0 = "
+           "auto)\n"
+           "  --cases <csv>           Optional L2 workload filter (gemma4:12b: "
+           "pp512..hot_reconfig,tg256_b1_prose_off..tg128_b1_llg_json_mtp; gemma4:26b: "
+           "pp512..tg128_b1_llg_json_mtp; "
+           "pplx-decider:4b: classify_short_m32..coexist_12b_pplx)\n"
            "  --output <path>         Write JSON output to file instead of stdout\n"
            "  --warmup <N>            Warmup iterations (default: 10 for l1, 2 for l2; minimum: "
            "1)\n"

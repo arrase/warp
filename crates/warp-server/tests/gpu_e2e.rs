@@ -40,6 +40,8 @@ impl LiveServer {
             max_batch,
             max_context_tokens: 8192,
             flags: model_flags,
+            speculative: sys::WARP_SPECULATIVE_AUTO,
+            moe_vram_budget_bytes: 0,
         }];
         let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));
         let state = Arc::new(
@@ -1064,6 +1066,8 @@ async fn gpu_e2e_08_multimodel_coexistence_chat_and_classify() {
             max_batch: 4,
             max_context_tokens: 8192,
             flags: sys::WARP_MODEL_FLAG_NONE,
+            speculative: sys::WARP_SPECULATIVE_AUTO,
+            moe_vram_budget_bytes: 0,
         },
         ModelLoadSpec {
             path: classify_path,
@@ -1071,6 +1075,8 @@ async fn gpu_e2e_08_multimodel_coexistence_chat_and_classify() {
             max_batch: 1,
             max_context_tokens: 32768,
             flags: sys::WARP_MODEL_FLAG_NONE,
+            speculative: sys::WARP_SPECULATIVE_AUTO,
+            moe_vram_budget_bytes: 0,
         },
     ];
     let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));

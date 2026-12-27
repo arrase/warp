@@ -1,5 +1,6 @@
 #pragma once
 
+#include "warp.h"
 #include "warp/nvml.hpp"
 #include "warp/platform.hpp"
 #include "warp/prober_core.hpp"
@@ -10,11 +11,13 @@
 #include <compare>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace warp {
@@ -39,6 +42,9 @@ struct BenchStats {
     double iqr = 0.0;
 };
 
+using BenchExtraValue = std::variant<double, uint64_t, std::string>;
+using BenchExtraMap = std::map<std::string, BenchExtraValue, std::less<>>;
+
 struct BenchCase {
     std::string id;
     std::string level;
@@ -55,6 +61,7 @@ struct BenchCase {
     std::optional<double> mfu_pct;
     std::optional<double> ddr_bw_pct;
     std::optional<NvmlTelemetry> telemetry;
+    BenchExtraMap extras;
 };
 
 struct BenchResult {
@@ -122,6 +129,9 @@ struct BenchCliOptions {
     int iters = 50;
     bool tied_bf16_lm_head = false;
     std::string case_filter;
+    warp_speculative_mode_t speculative = WARP_SPECULATIVE_AUTO;
+    bool speculative_explicit = false;
+    uint64_t moe_vram_budget_bytes = 0ULL;
 };
 
 struct IoBenchOptions {
@@ -230,6 +240,9 @@ struct BenchCliParseResult {
 
 [[nodiscard]] BenchCliParseResult parse_bench_cli_args(std::span<const std::string_view> args);
 [[nodiscard]] std::string_view bench_cli_usage() noexcept;
+[[nodiscard]] std::optional<warp_speculative_mode_t>
+parse_bench_speculative_mode(std::string_view text) noexcept;
+[[nodiscard]] std::optional<uint64_t> parse_bench_byte_size(std::string_view text) noexcept;
 [[nodiscard]] std::optional<std::string> extract_meta_model_id(std::string_view meta_json);
 [[nodiscard]] std::string_view gemm_ref_precision_name(GemmRefPrecision precision) noexcept;
 [[nodiscard]] std::vector<GemmShape> extract_gemm_ref_shapes(const WarpTensorIndex& index);

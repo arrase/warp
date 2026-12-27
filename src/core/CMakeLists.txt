@@ -51,7 +51,10 @@ target_link_libraries(warp_core
     warp_core_host
   PRIVATE
     warp_model_gemma4_12b
+    warp_model_gemma4_26b
     warp_model_pplx_decider
+    warp_speculative_mtp
+    warp_speculative_core
     warp_pipeline_a_runtime
     warp_format
     warp_llguidance_headers
@@ -73,14 +76,20 @@ file(GENERATE
 archive=$<TARGET_FILE:warp_core>\n\
 cpu_only_archive=$<TARGET_FILE:warp_core_host>\n\
 archive=$<TARGET_FILE:warp_model_gemma4_12b>\n\
+archive=$<TARGET_FILE:warp_model_gemma4_26b>\n\
 archive=$<TARGET_FILE:warp_model_pplx_decider>\n\
+archive=$<TARGET_FILE:warp_speculative_mtp>\n\
 archive=$<TARGET_FILE:warp_pipeline_a_runtime>\n\
 archive=$<TARGET_FILE:warp_scheduler>\n\
 archive=$<TARGET_FILE:warp_scheduler_core>\n\
+cpu_only_archive=$<TARGET_FILE:warp_speculative_core>\n\
 archive=$<TARGET_FILE:warp_llg_controller>\n\
 archive=$<TARGET_FILE:warp_sampling_gpu>\n\
 archive=$<TARGET_FILE:warp_sampling_core>\n\
 archive=$<TARGET_FILE:warp_loader>\n\
+archive=$<TARGET_FILE:warp_kernels_moe_sm120a>\n\
+archive=$<TARGET_FILE:warp_kernels_moe_gpu>\n\
+cpu_only_archive=$<TARGET_FILE:warp_kernels_cpu>\n\
 cpu_only_archive=$<TARGET_FILE:warp_format>\n\
 archive=$<TARGET_FILE:warp_cublaslt_executor>\n\
 archive=$<TARGET_FILE:warp_cublaslt_plan>\n\

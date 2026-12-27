@@ -22,15 +22,30 @@ import pytest
 from warp_bench import bench_serve, sse_client
 from warp_bench.bench_diff import compare_runs, is_schema_v1
 from warp_bench.bench_serve import (
+    GEMMA4_12B_ACTIVE_WEIGHT_BYTES,
+    GEMMA4_26B_ACTIVE_WEIGHT_BYTES,
+    GEMMA4_26B_MODEL_ID,
     ServeBenchConfig,
+    _MbuQuery,
+    _resolve_active_weight_bytes,
+    _resolve_case_mbu,
+    _resolve_kv_bytes_per_seq,
+    _RunContext,
+    _validate_serve_flags,
+    build_phase16_case_extras,
     calibrate_cold_word_budget,
     collect_batch_decode_itl_ms,
     compute_batch_decode_tok_s,
+    compute_phase16_metrics_delta,
     compute_stats,
     default_cold_word_budget,
+    default_l3_cases,
     format_bench_result_json,
+    make_code_corpus_prompt,
     make_cold_prompt,
+    make_prose_corpus_prompt,
     parse_l3_case_filter,
+    parse_phase16_metrics,
     parse_prometheus_metrics,
     read_proc_vm_hwm_mib,
     render_l3_vs_l2_overhead,
@@ -44,6 +59,8 @@ from warp_bench.nvml_helper import (
     _NVML_VALUE_NOT_AVAILABLE_U64,
     THROTTLE_MASK,
     CtypesNvmlBackend,
+    HostRamPeakPoller,
+    HostRamSnapshot,
     NullNvmlBackend,
     NvmlMonitor,
     NvmlSnapshot,
@@ -52,6 +69,7 @@ from warp_bench.nvml_helper import (
     _NvmlMemoryV2,
     collect_process_tree_pids,
     is_throttled,
+    read_process_tree_host_ram_mib,
     sum_process_tree_vram_mib,
     wait_for_clean_vram,
 )
@@ -91,6 +109,26 @@ class _MockSseServer:
     expose_decode_steps: bool = False
     decode_steps_per_request: int = 0
     decode_steps_total: int = 0
+    expose_phase16_metrics: bool = False
+    spec_draft_per_req: int = 0
+    spec_accepted_per_req: int = 0
+    spec_verify_per_req: int = 0
+    spec_suffix_per_req: int = 0
+    spec_drafter_us_per_req: int = 0
+    moe_gpu_us_per_req: int = 0
+    moe_cpu_us_per_req: int = 0
+    moe_cold_per_req: int = 0
+    vram_moe_bytes: int = 0
+    moe_hot_experts: int = 0
+    moe_total_experts: int = 0
+    spec_draft_total: int = 0
+    spec_accepted_total: int = 0
+    spec_verify_total: int = 0
+    spec_suffix_total: int = 0
+    spec_drafter_us_total: int = 0
+    moe_gpu_us_total: int = 0
+    moe_cpu_us_total: int = 0
+    moe_cold_total: int = 0
     template_overhead_tokens: int | None = None
     model_ids: list[str] = field(default_factory=lambda: ["gemma4:12b-it-qat"])
     model_vram_weights_bytes: dict[str, int] = field(default_factory=dict)
@@ -244,6 +282,24 @@ class _MockSseServer:
             prom_lines.append(f'warp_model_vram_weights_bytes{{model="{mid}"}} {wbytes}')
         if self.expose_decode_steps:
             prom_lines.append(f'warp_engine_decode_steps{{model="gemma4:12b-it-qat"}} {self.decode_steps_total}')
+        if self.expose_phase16_metrics:
+            primary_id = self.model_ids[0] if self.model_ids else GEMMA4_26B_MODEL_ID
+            prom_lines.extend(
+                [
+                    f"warp_engine_spec_draft_tokens_total {self.spec_draft_total}",
+                    f"warp_engine_spec_accepted_tokens_total {self.spec_accepted_total}",
+                    f"warp_engine_spec_verify_steps_total {self.spec_verify_total}",
+                    f"warp_engine_spec_suffix_hits_total {self.spec_suffix_total}",
+                    f"warp_engine_spec_drafter_time_us_total {self.spec_drafter_us_total}",
+                    f"warp_engine_moe_gpu_time_us_total {self.moe_gpu_us_total}",
+                    f"warp_engine_moe_cpu_time_us_total {self.moe_cpu_us_total}",
+                    f"warp_engine_moe_cold_experts_total {self.moe_cold_total}",
+                    f"warp_engine_vram_moe_bytes {self.vram_moe_bytes}",
+                    f'warp_model_vram_moe_bytes{{model="{primary_id}"}} {self.vram_moe_bytes}',
+                    f'warp_model_moe_hot_experts{{model="{primary_id}"}} {self.moe_hot_experts}',
+                    f'warp_model_moe_total_experts{{model="{primary_id}"}} {self.moe_total_experts}',
+                ]
+            )
         prom = ("\n".join(prom_lines) + "\n").encode()
         await self._write_response(writer, 200, "text/plain; version=0.0.4", prom)
 
@@ -255,6 +311,15 @@ class _MockSseServer:
             return
         if self.expose_decode_steps and self.decode_steps_per_request > 0:
             self.decode_steps_total += self.decode_steps_per_request
+        if self.expose_phase16_metrics:
+            self.spec_draft_total += self.spec_draft_per_req
+            self.spec_accepted_total += self.spec_accepted_per_req
+            self.spec_verify_total += self.spec_verify_per_req
+            self.spec_suffix_total += self.spec_suffix_per_req
+            self.spec_drafter_us_total += self.spec_drafter_us_per_req
+            self.moe_gpu_us_total += self.moe_gpu_us_per_req
+            self.moe_cpu_us_total += self.moe_cpu_us_per_req
+            self.moe_cold_total += self.moe_cold_per_req
         await self._send_sse_response(writer, payload)
 
     async def _handle_classify_post(self, writer: asyncio.StreamWriter, body: bytes) -> None:
@@ -2237,3 +2302,528 @@ server.serve_forever()
         "l3_coexist_12b_pplx_latency_ms",
         "l3_coexist_12b_pplx_req_s",
     ]
+
+
+def test_host_ram_peak_poller_proc_tree_vm_rss_vm_lck_and_errors(tmp_path: Path) -> None:
+    proc_root = tmp_path / "proc"
+    # Root 100 -> PPID child 101 -> task/*/children grandchild 102 (no PPID link in stat!)
+    # + detached pgrp member 103; unrelated desktop proc 999 with massive RSS/VmLck must be ignored.
+    entries = {
+        100: ("warp", 1, 100, 102_400, 32_768),
+        101: ("worker (moe)", 100, 100, 204_800, 65_536),
+        102: ("task-child", 1, 555, 51_200, 16_384),
+        103: ("pgrp-helper", 1, 100, 10_240, 0),
+        999: ("kwin_wayland", 1, 999, 8_388_608, 4_194_304),
+    }
+    for pid, (comm, ppid, pgid, rss_kib, lck_kib) in entries.items():
+        pdir = proc_root / str(pid)
+        pdir.mkdir(parents=True)
+        (pdir / "stat").write_text(f"{pid} ({comm}) S {ppid} {pgid} {pgid} 0 -1\n", encoding="utf-8")
+        (pdir / "status").write_text(
+            f"Name:\t{comm}\nVmRSS:\t{rss_kib} kB\nVmLck:\t{lck_kib} kB\n",
+            encoding="utf-8",
+        )
+    # Link 102 strictly via /proc/101/task/101/children to verify task-children traversal.
+    task_dir = proc_root / "101" / "task" / "101"
+    task_dir.mkdir(parents=True)
+    (task_dir / "children").write_text("102 \n", encoding="utf-8")
+
+    assert collect_process_tree_pids(100, proc_root=proc_root) == {100, 101, 102, 103}
+    snap = read_process_tree_host_ram_mib(100, proc_root=proc_root)
+    assert snap.rss_mib == pytest.approx((102_400 + 204_800 + 51_200 + 10_240) / 1024.0)
+    assert snap.vm_lck_mib == pytest.approx((32_768 + 65_536 + 16_384) / 1024.0)
+    assert read_process_tree_host_ram_mib(None, proc_root=proc_root) == HostRamSnapshot(0.0, 0.0)
+    assert read_process_tree_host_ram_mib(0, proc_root=proc_root) == HostRamSnapshot(0.0, 0.0)
+
+    # Dynamic mid-case spike is captured by background 10 ms poller even after RSS drops back down.
+    with HostRamPeakPoller(pid=100, interval_s=0.01, proc_root=proc_root) as poller:
+        time.sleep(0.025)
+        (proc_root / "101" / "status").write_text(
+            "Name:\tworker (moe)\nVmRSS:\t1048576 kB\nVmLck:\t524288 kB\n",
+            encoding="utf-8",
+        )
+        time.sleep(0.035)
+        (proc_root / "101" / "status").write_text(
+            "Name:\tworker (moe)\nVmRSS:\t204800 kB\nVmLck:\t65536 kB\n",
+            encoding="utf-8",
+        )
+        summary = poller.stop()
+
+    expected_peak_rss = (102_400 + 1_048_576 + 51_200 + 10_240) / 1024.0
+    expected_peak_lck = (32_768 + 524_288 + 16_384) / 1024.0
+    assert summary.rss_peak_mib == pytest.approx(expected_peak_rss)
+    assert summary.vm_lck_peak_mib == pytest.approx(expected_peak_lck)
+    assert summary.after.rss_mib == pytest.approx(snap.rss_mib)
+    assert summary.before.rss_mib == pytest.approx(snap.rss_mib)
+
+    # Error paths and pid=None context manager exit.
+    with pytest.raises(ValueError, match="interval_s must be > 0"):
+        HostRamPeakPoller(pid=100, interval_s=0.0)
+    idle_poller = HostRamPeakPoller(pid=None, interval_s=0.01, proc_root=proc_root)
+    with pytest.raises(RuntimeError, match="was not started"):
+        idle_poller.stop()
+    with idle_poller, pytest.raises(RuntimeError, match="already running"):
+        idle_poller.start()
+    assert idle_poller.summary is not None
+    assert idle_poller.summary.rss_peak_mib == 0.0
+    assert idle_poller.summary.vm_lck_peak_mib == 0.0
+
+
+def test_phase16_prometheus_delta_parsing_and_extras() -> None:
+    before_text = """
+# TYPE warp_engine_decode_steps counter
+warp_engine_decode_steps 10
+warp_engine_spec_draft_tokens_total 50
+warp_engine_spec_accepted_tokens_total 30
+warp_engine_spec_verify_steps_total 10
+warp_engine_spec_suffix_hits_total 2
+warp_engine_spec_drafter_time_us_total 12000
+warp_engine_moe_gpu_time_us_total 100000
+warp_engine_moe_cpu_time_us_total 50000
+warp_engine_moe_cold_experts_total 40
+warp_engine_vram_moe_bytes 8589934592
+warp_model_vram_moe_bytes{model="gemma4:26b-a4b-it-qat"} 8589934592
+warp_model_moe_hot_experts{model="gemma4:26b-a4b-it-qat"} 2880
+warp_model_moe_total_experts{model="gemma4:26b-a4b-it-qat"} 3840
+"""
+    after_text = """
+warp_engine_decode_steps 30
+warp_engine_spec_draft_tokens_total 150
+warp_engine_spec_accepted_tokens_total 90
+warp_engine_spec_verify_steps_total 30
+warp_engine_spec_suffix_hits_total 7
+warp_engine_spec_drafter_time_us_total 52000
+warp_engine_moe_gpu_time_us_total 400000
+warp_engine_moe_cpu_time_us_total 150000
+warp_engine_moe_cold_experts_total 160
+warp_engine_vram_moe_bytes 8589934592
+warp_model_vram_moe_bytes{model="gemma4:26b-a4b-it-qat"} 8589934592
+warp_model_moe_hot_experts{model="gemma4:26b-a4b-it-qat"} 2880
+warp_model_moe_total_experts{model="gemma4:26b-a4b-it-qat"} 3840
+"""
+    before = parse_phase16_metrics(before_text, model_id=GEMMA4_26B_MODEL_ID)
+    after = parse_phase16_metrics(after_text, model_id=GEMMA4_26B_MODEL_ID)
+    delta = compute_phase16_metrics_delta(before, after)
+
+    assert delta.decode_steps == 20
+    assert delta.spec_draft_tokens == 100
+    assert delta.spec_accepted_tokens == 60
+    assert delta.spec_verify_steps == 20
+    assert delta.spec_suffix_hits == 5
+    assert delta.tokens_per_verify_step == pytest.approx(1.0 + 60.0 / 20.0)
+    assert delta.spec_acceptance_rate == pytest.approx(0.60)
+    assert delta.drafter_ms_per_step == pytest.approx((40_000.0 / 1000.0) / 20.0)
+    assert delta.moe_gpu_pct == pytest.approx((300_000.0 / 400_000.0) * 100.0)
+    assert delta.moe_cpu_pct == pytest.approx((100_000.0 / 400_000.0) * 100.0)
+    assert delta.moe_cold_experts == 120
+    assert delta.vram_moe_mib == pytest.approx(8192.0)
+    assert delta.moe_hot_experts == 2880
+    assert delta.moe_total_experts == 3840
+
+    extras = build_phase16_case_extras(
+        delta,
+        vram_peak_mib=12400.0,
+        rss_peak_mib=14200.0,
+        vm_lck_peak_mib=2048.0,
+    )
+    assert extras is not None
+    assert extras["tokens_per_verify_step"] == pytest.approx(4.0)
+    assert extras["spec_acceptance_rate"] == pytest.approx(0.60)
+    assert extras["drafter_ms_per_step"] == pytest.approx(2.0)
+    assert extras["moe_gpu_pct"] == pytest.approx(75.0)
+    assert extras["moe_cpu_pct"] == pytest.approx(25.0)
+    assert extras["vram_peak_mib"] == pytest.approx(12400.0)
+    assert extras["rss_peak_mib"] == pytest.approx(14200.0)
+    assert extras["vm_lck_peak_mib"] == pytest.approx(2048.0)
+
+    # Empty non-MTP / non-MoE delta omits extras cleanly (v0.2 compatibility).
+    empty_delta = compute_phase16_metrics_delta(parse_phase16_metrics(""), parse_phase16_metrics(""))
+    assert build_phase16_case_extras(empty_delta, vram_peak_mib=7396.0, rss_peak_mib=2760.0) is None
+
+
+def test_realistic_prose_and_code_corpora_prompts() -> None:
+    prose_p = make_prose_corpus_prompt(nonce=1, slot=0)
+    code_p = make_code_corpus_prompt(nonce=1, slot=0)
+    assert "```" not in prose_p
+    assert "```" in code_p
+    assert len(prose_p) > 200
+    assert len(code_p) > 300
+    assert make_prose_corpus_prompt(nonce=1, slot=0) != make_prose_corpus_prompt(nonce=2, slot=0)
+    assert make_code_corpus_prompt(nonce=1, slot=0) != make_code_corpus_prompt(nonce=2, slot=0)
+
+
+def test_bench_serve_gemma4_26b_full_profile_realistic_corpora_and_extras(tmp_path: Path) -> None:
+    l2_doc = _make_sample_l2_baseline()
+    l2_doc["model_id"] = GEMMA4_26B_MODEL_ID
+    l2_doc["cases"] = []
+    l2_path = tmp_path / "l2_gemma4_26b_roofline.json"
+    l2_path.write_text(json.dumps(l2_doc), encoding="utf-8")
+
+    async def run_26b() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        server = _MockSseServer(
+            chunked=True,
+            delay_per_token_s=0.001,
+            model_ids=[GEMMA4_26B_MODEL_ID],
+            vram_weights_bytes=1_708_455_936,
+            model_vram_weights_bytes={GEMMA4_26B_MODEL_ID: 1_708_455_936},
+            expose_phase16_metrics=True,
+            spec_draft_per_req=25,
+            spec_accepted_per_req=15,
+            spec_verify_per_req=5,
+            spec_suffix_per_req=2,
+            spec_drafter_us_per_req=10_000,
+            moe_gpu_us_per_req=60_000,
+            moe_cpu_us_per_req=20_000,
+            moe_cold_per_req=12,
+            vram_moe_bytes=8_589_934_592,
+            moe_hot_experts=2880,
+            moe_total_experts=3840,
+        )
+        url = await server.start()
+        snap_26b = NvmlSnapshot(2760, 13801, 145.0, 62, 0x0, 12_300.0, 3700.0, 16000.0)
+        fake_nvml = NvmlMonitor(_FakeNvmlBackend([snap_26b]))
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                server_pid=os.getpid(),
+                model_id=GEMMA4_26B_MODEL_ID,
+                warmup=0,
+                passes=2,
+                max_tokens=6,
+                no_probe=True,
+                l2_baseline_path=l2_path,
+            )
+            doc, _ = await run_l3_bench_async(config, monitor=fake_nvml)
+            return doc, list(server.requests_received)
+        finally:
+            await server.stop()
+
+    doc, reqs = asyncio.run(run_26b())
+    assert is_schema_v1(doc)
+    assert doc["model_id"] == GEMMA4_26B_MODEL_ID
+    expected_ids = [
+        "l3_pp512_tok_s",
+        "l3_pp512_ttft_ms",
+        "l3_pp4096_tok_s",
+        "l3_pp4096_ttft_ms",
+        "l3_pp32768_tok_s",
+        "l3_pp32768_ttft_ms",
+        "l3_tg128_b1_tok_s",
+        "l3_tg128_b1_itl_ms",
+        "l3_tg128_b2_tok_s",
+        "l3_tg128_b2_itl_ms",
+        "l3_tg256_b1_prose_mtp_tok_s",
+        "l3_tg256_b1_prose_mtp_itl_ms",
+        "l3_tg256_b1_code_mtp_tok_s",
+        "l3_tg256_b1_code_mtp_itl_ms",
+        "l3_tg256_b2_code_mtp_tok_s",
+        "l3_tg256_b2_code_mtp_itl_ms",
+        "l3_tg128_b1_llg_json_mtp_tok_s",
+        "l3_tg128_b1_llg_json_mtp_itl_ms",
+        "l3_tg128_b1_llg_tools_mtp_tok_s",
+        "l3_tg128_b1_llg_tools_mtp_itl_ms",
+    ]
+    assert [c["id"] for c in doc["cases"]] == expected_ids
+
+    code_case = next(c for c in doc["cases"] if c["id"] == "l3_tg256_b1_code_mtp_tok_s")
+    assert code_case["mbu_pct"] is not None
+    assert code_case["mbu_pct"] > 0.0
+    extras = code_case["extras"]
+    assert extras["tokens_per_verify_step"] == pytest.approx(4.0)
+    assert extras["spec_acceptance_rate"] == pytest.approx(0.6)
+    assert extras["drafter_ms_per_step"] == pytest.approx(2.0)
+    assert extras["moe_gpu_pct"] == pytest.approx(75.0)
+    assert extras["moe_cpu_pct"] == pytest.approx(25.0)
+    assert extras["vram_moe_mib"] == pytest.approx(8192.0)
+    assert extras["moe_hot_experts"] == 2880
+    assert extras["moe_total_experts"] == 3840
+    assert extras["vram_peak_mib"] == pytest.approx(12_300.0)
+    assert extras["rss_peak_mib"] > 0.0
+
+    # Verify realistic code & prose prompts were sent to the server.
+    contents = [str(r["messages"][0]["content"]) for r in reqs]
+    assert any("Technical review request #" in c for c in contents)
+    assert any("Engineering task #" in c and "```" in c for c in contents)
+    assert any(r.get("response_format", {}).get("type") == "json_schema" for r in reqs)
+    assert any(bool(r.get("tools")) for r in reqs)
+
+    report, violations = compare_runs(doc, copy.deepcopy(doc))
+    assert not violations
+    assert "Result: PASS (20 case(s))" in report
+
+
+def test_bench_serve_speculative_and_moe_vram_budget_cli_forwarding_and_12b_compat(tmp_path: Path) -> None:
+    # 12B non-MTP compatibility vs optional MTP cases, and 26B --speculative disabled subset.
+    assert default_l3_cases("gemma4:12b-it-qat", speculative="disabled") == bench_serve.L3_VALID_CASES
+    assert default_l3_cases("gemma4:12b-it-qat", speculative=None) == bench_serve.L3_VALID_CASES
+    assert default_l3_cases("gemma4:12b-it-qat", speculative="enabled") == bench_serve.L3_GEMMA4_12B_ALL_CASES
+    assert default_l3_cases(GEMMA4_26B_MODEL_ID, speculative="disabled") == bench_serve.L3_GEMMA4_26B_NON_MTP_CASES
+    assert default_l3_cases(GEMMA4_26B_MODEL_ID, speculative="auto") == bench_serve.L3_GEMMA4_26B_VALID_CASES
+    assert parse_l3_case_filter("tg256_b1_code_mtp,pp512", model_id="gemma4:12b-it-qat") == (
+        "pp512",
+        "tg256_b1_code_mtp",
+    )
+
+    # Validation rejects bogus speculative mode or invalid moe_vram_budget.
+    with pytest.raises(ValueError, match="unsupported --speculative"):
+        asyncio.run(run_l3_bench_async(ServeBenchConfig(url="http://127.0.0.1:9", speculative="bogus")))
+    with pytest.raises(ValueError, match="invalid --moe-vram-budget"):
+        asyncio.run(run_l3_bench_async(ServeBenchConfig(url="http://127.0.0.1:9", moe_vram_budget="8TB")))
+
+    # Auto-launch forwards --speculative and --moe-vram-budget verbatim to 'warp serve'.
+    argv_log = tmp_path / "serve_argv.json"
+    mock_bin = tmp_path / "mock_warp_spec"
+    mock_bin.write_text(
+        f"""#!/usr/bin/env python3
+import http.server
+import json
+import signal
+import sys
+
+with open({str(argv_log)!r}, "w", encoding="utf-8") as fh:
+    json.dump(sys.argv[1:], fh)
+
+args = sys.argv[1:]
+port = int(args[args.index("--port") + 1])
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *_args):
+        return
+    def _send(self, code, ctype, body):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(200, "application/json", b'{{"status":"ok","loaded":true}}')
+        elif self.path == "/metrics":
+            self._send(200, "text/plain", b"warp_engine_vram_moe_bytes 8589934592\\n")
+        else:
+            self._send(200, "application/json", b'{{"object":"list","data":[{{"id":"gemma4:26b-a4b-it-qat"}}]}}')
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length)
+        body = (
+            b'data: {{"choices":[{{"index":0,"delta":{{"content":"ok"}}}}]}}\\n\\n'
+            b'data: {{"choices":[],"usage":{{"prompt_tokens":512,"completion_tokens":1}}}}\\n\\n'
+            b'data: [DONE]\\n\\n'
+        )
+        self._send(200, "text/event-stream", body)
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
+server.serve_forever()
+""",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        free_port = int(probe_sock.getsockname()[1])
+
+    model_file = tmp_path / "gemma4_26b.warp"
+    model_file.write_bytes(b"stub")
+    out_json = tmp_path / "l3_26b.json"
+
+    rc = bench_serve.main(
+        [
+            "--warp-bin",
+            str(mock_bin),
+            "--model-path",
+            str(model_file),
+            "--port",
+            str(free_port),
+            "--model",
+            GEMMA4_26B_MODEL_ID,
+            "--speculative",
+            "enabled",
+            "--moe-vram-budget",
+            "8GiB",
+            "--cases",
+            "pp512",
+            "--warmup",
+            "0",
+            "--passes",
+            "1",
+            "--no-probe",
+            "--no-nvml",
+            "--output",
+            str(out_json),
+        ]
+    )
+    assert rc == 0
+    seen_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+    assert seen_argv[seen_argv.index("--speculative") + 1] == "enabled"
+    assert seen_argv[seen_argv.index("--moe-vram-budget") + 1] == "8GiB"
+    out_doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert out_doc["cases"][0]["extras"]["vram_moe_mib"] == pytest.approx(8192.0)
+
+
+def _make_mbu_test_ctx(
+    *,
+    model_id: str,
+    gddr7_bw_gbs: float = 420.0,
+    active_weight_bytes: int | None = None,
+    l2_baseline: dict[str, Any] | None = None,
+) -> _RunContext:
+    return _RunContext(
+        client=KeepAliveHttpClient("http://127.0.0.1:9"),
+        monitor=NvmlMonitor(NullNvmlBackend()),
+        model_id=model_id,
+        server_pid=None,
+        warmup=0,
+        passes=1,
+        max_tokens=128,
+        gddr7_bw_gbs=gddr7_bw_gbs,
+        active_weight_bytes=active_weight_bytes,
+        l2_baseline=l2_baseline,
+    )
+
+
+def test_resolve_case_mbu_normalizes_speculative_baseline_tau() -> None:
+    baseline = {
+        "prober_roofline": {"gddr7_bw_gbs": 420.0},
+        "cases": [
+            {
+                "id": "l2_tg256_b1_code_mtp_tok_s",
+                "p50": 160.0,
+                "mbu_pct": 60.0,
+                "extras": {"tokens_per_verify_step": 4.0},
+            },
+            {
+                "id": "l2_tg128_b1_tok_s",
+                "p50": 50.0,
+                "mbu_pct": 85.0,
+                "extras": {"tokens_per_verify_step": True},
+            },
+        ],
+    }
+    ctx = _make_mbu_test_ctx(model_id=GEMMA4_26B_MODEL_ID, gddr7_bw_gbs=420.0, l2_baseline=baseline)
+    # query.tok_s_p50 is already normalized to verify steps/s (160 / 4 = 40); must NOT double-divide by tau.
+    same_rate_mbu = _resolve_case_mbu(
+        ctx,
+        _MbuQuery(
+            l2_case_id="l2_tg256_b1_code_mtp_tok_s",
+            tok_s_p50=40.0,
+            batch_size=1,
+            prompt_tokens=128,
+            gen_tokens=256,
+        ),
+        "",
+    )
+    assert same_rate_mbu == pytest.approx(60.0)
+
+    # Scaling with different step rate and bandwidth still applies linearly.
+    ctx_faster_bw = _make_mbu_test_ctx(model_id=GEMMA4_26B_MODEL_ID, gddr7_bw_gbs=840.0, l2_baseline=baseline)
+    scaled_mbu = _resolve_case_mbu(
+        ctx_faster_bw,
+        _MbuQuery(
+            l2_case_id="l2_tg256_b1_code_mtp_tok_s",
+            tok_s_p50=50.0,
+            batch_size=1,
+            prompt_tokens=128,
+            gen_tokens=256,
+        ),
+        "",
+    )
+    assert scaled_mbu == pytest.approx(60.0 * (50.0 / 40.0) * (420.0 / 840.0))
+
+    # Non-numeric / bool tau does not alter base_p50.
+    non_spec_mbu = _resolve_case_mbu(
+        ctx,
+        _MbuQuery(
+            l2_case_id="l2_tg128_b1_tok_s",
+            tok_s_p50=50.0,
+            batch_size=1,
+            prompt_tokens=128,
+            gen_tokens=128,
+        ),
+        "",
+    )
+    assert non_spec_mbu == pytest.approx(85.0)
+
+
+def test_resolve_active_weight_bytes_excludes_drafter_vram_and_prefers_labeled_metric() -> None:
+    prom_with_drafter = "\n".join(
+        [
+            'warp_model_vram_weights_bytes{model="gemma4:12b-it-qat"} 7532000000',
+            'warp_model_vram_weights_bytes{model="gemma4:26b-a4b-it-qat"} 2070000000',
+            'warp_model_vram_weights_bytes{model="custom:7b"} 4100000000',
+            "warp_engine_vram_weights_bytes 13702000000",
+        ]
+    )
+
+    # Known models return their active weight constants, ignoring drafter/mtp VRAM in /metrics.
+    ctx_12b = _make_mbu_test_ctx(model_id="gemma4:12b-it-qat")
+    assert _resolve_active_weight_bytes(ctx_12b, prom_with_drafter) == GEMMA4_12B_ACTIVE_WEIGHT_BYTES
+    ctx_26b = _make_mbu_test_ctx(model_id=GEMMA4_26B_MODEL_ID)
+    assert _resolve_active_weight_bytes(ctx_26b, prom_with_drafter) == GEMMA4_26B_ACTIVE_WEIGHT_BYTES
+
+    # Explicit override always wins.
+    ctx_override = _make_mbu_test_ctx(model_id=GEMMA4_26B_MODEL_ID, active_weight_bytes=3_000_000_000)
+    assert _resolve_active_weight_bytes(ctx_override, prom_with_drafter) == 3_000_000_000
+
+    # Unknown model prefers model-labeled gauge over engine total, and falls back to engine total only.
+    ctx_custom = _make_mbu_test_ctx(model_id="custom:7b")
+    assert _resolve_active_weight_bytes(ctx_custom, prom_with_drafter) == 4_100_000_000
+    ctx_unlabeled = _make_mbu_test_ctx(model_id="unlabeled:3b")
+    assert _resolve_active_weight_bytes(ctx_unlabeled, prom_with_drafter) == 13_702_000_000
+    prom_other_only = 'warp_model_vram_weights_bytes{model="custom:7b"} 4100000000\n'
+    assert _resolve_active_weight_bytes(ctx_unlabeled, prom_other_only) == 0
+    assert _resolve_active_weight_bytes(ctx_unlabeled, "") == 0
+    assert _resolve_kv_bytes_per_seq("unlabeled:3b", 256) == 0
+
+
+def test_resolve_case_mbu_and_serve_flags_edge_branches(tmp_path: Path) -> None:
+    query = _MbuQuery(l2_case_id="l2_tg128_b1_tok_s", tok_s_p50=40.0, batch_size=1, prompt_tokens=128, gen_tokens=128)
+    assert _resolve_case_mbu(_make_mbu_test_ctx(model_id="custom:7b", gddr7_bw_gbs=0.0), query, "") is None
+    assert _resolve_case_mbu(_make_mbu_test_ctx(model_id="custom:7b", gddr7_bw_gbs=420.0), query, "") is None
+
+    bad_bw_baseline = {
+        "prober_roofline": {"gddr7_bw_gbs": 0.0},
+        "cases": [{"id": "l2_tg128_b1_tok_s", "p50": 40.0, "mbu_pct": 80.0}],
+    }
+    ctx_bad_bw = _make_mbu_test_ctx(model_id=GEMMA4_26B_MODEL_ID, gddr7_bw_gbs=420.0, l2_baseline=bad_bw_baseline)
+    assert _resolve_case_mbu(ctx_bad_bw, query, "") is not None
+
+    mixed_baseline: dict[str, Any] = {
+        "prober_roofline": {"gddr7_bw_gbs": 420.0},
+        "cases": [
+            "not-a-dict",
+            {"id": "other_case", "p50": 40.0, "mbu_pct": 80.0},
+            {"id": "l2_tg128_b1_tok_s", "p50": "bad", "mbu_pct": 80.0},
+            {"id": "l2_tg128_b1_tok_s", "p50": 40.0, "mbu_pct": 0.0},
+            {"id": "l2_tg128_b1_tok_s", "p50": 40.0, "mbu_pct": 72.5, "extras": "not-a-dict"},
+        ],
+    }
+    ctx_mixed = _make_mbu_test_ctx(model_id=GEMMA4_26B_MODEL_ID, gddr7_bw_gbs=420.0, l2_baseline=mixed_baseline)
+    assert _resolve_case_mbu(ctx_mixed, query, "") == pytest.approx(72.5)
+
+    invalid_flag_configs = [
+        (ServeBenchConfig(url="http://127.0.0.1:8000", speculative="bogus"), "unsupported --speculative"),
+        (ServeBenchConfig(url="http://127.0.0.1:8000", moe_vram_budget="not-a-size"), "invalid --moe-vram-budget"),
+        (ServeBenchConfig(url="http://127.0.0.1:8000", cases=("",)), "--cases must not contain empty entries"),
+        (
+            ServeBenchConfig(warp_bin=tmp_path / "warp", cases=("coexist_12b_pplx",)),
+            "requires --extra-model-path",
+        ),
+    ]
+    for bad_cfg, pattern in invalid_flag_configs:
+        with pytest.raises(ValueError, match=pattern):
+            _validate_serve_flags(bad_cfg)
+
+
+def test_nvml_helper_proc_read_oserror_paths(tmp_path: Path) -> None:
+    proc_root = tmp_path / "proc_err"
+    pdir = proc_root / "200"
+    pdir.mkdir(parents=True)
+    (pdir / "stat").write_text("200 (warp) S 1 200 200 0 -1\n", encoding="utf-8")
+    # Make task/200/children a directory so read_text raises IsADirectoryError (OSError).
+    (pdir / "task" / "200" / "children").mkdir(parents=True)
+    # Omit 200/status so _read_single_pid_host_ram_kib hits its OSError path.
+    assert collect_process_tree_pids(200, proc_root=proc_root) == {200}
+    assert read_process_tree_host_ram_mib(200, proc_root=proc_root) == HostRamSnapshot(0.0, 0.0)

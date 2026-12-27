@@ -2,6 +2,7 @@
 
 #include "gemma4_12b_config.hpp"
 #include "gemma4_12b_engine.hpp"
+#include "gemma4_mtp_drafter.hpp"
 
 #include "warp/attn/attn_types.hpp"
 #include "warp/core/pipeline_a_runtime.hpp"
@@ -122,6 +123,11 @@ class Gemma4_12bWeights {
     [[nodiscard]] const std::byte* lm_head_bf16() const noexcept { return lm_head_bf16_; }
     [[nodiscard]] const std::vector<Gemma4LayerWeights>& layers() const noexcept { return layers_; }
     [[nodiscard]] int max_context_tokens() const noexcept { return max_context_tokens_; }
+    [[nodiscard]] scheduler::TargetFrozenKvViews target_frozen_kv_views() const noexcept;
+    [[nodiscard]] speculative::mtp::Gemma4MtpDrafter* drafter() noexcept { return drafter_.get(); }
+    [[nodiscard]] const speculative::mtp::Gemma4MtpDrafter* drafter() const noexcept {
+        return drafter_.get();
+    }
 
     [[nodiscard]] std::vector<VirtualArena*> weight_arenas();
     [[nodiscard]] uint64_t persistent_scratch_bytes() const noexcept;
@@ -169,7 +175,11 @@ class Gemma4_12bWeights {
     Mxfp8WeightView lm_head_mxfp8_{};
     const std::byte* lm_head_bf16_ = nullptr;
     std::vector<Gemma4LayerWeights> layers_;
+    int last_swa_group_idx_ = -1;
+    int last_global_group_idx_ = -1;
+    const __nv_bfloat16* last_global_k_norm_w_ = nullptr;
     int max_context_tokens_ = 0;
+    std::unique_ptr<speculative::mtp::Gemma4MtpDrafter> drafter_;
 };
 
 } // namespace warp::models::gemma4_12b

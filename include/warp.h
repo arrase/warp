@@ -516,6 +516,14 @@ typedef struct warp_engine_metrics_t {
     uint64_t host_parked_peak_bytes;
     uint64_t refused_capacity_total;
     uint64_t vram_moe_bytes;
+    uint64_t spec_draft_tokens_total;
+    uint64_t spec_accepted_tokens_total;
+    uint64_t spec_verify_steps_total;
+    uint64_t spec_suffix_hits_total;
+    uint64_t spec_drafter_time_us;
+    uint64_t moe_gpu_time_us;
+    uint64_t moe_cpu_time_us;
+    uint64_t moe_cold_experts_total;
 } warp_engine_metrics_t;
 
 warp_status_t warp_prober_run(const warp_prober_options_t* opts,
