@@ -1,5 +1,6 @@
 #include "l2_flush.hpp"
 #include "warp/cublaslt_executor.hpp"
+#include "warp/kernels/moe_dispatch.hpp"
 #include "warp/kernels/moe_gemm.hpp"
 #include "warp/pdl_state.hpp"
 
@@ -1711,6 +1712,434 @@ TEST(MoeRouterGpuTest, RouterAndAlignL2FlushTiming) {
             EXPECT_GT(e1_full_us, 0.0);
         }
     }
+}
+
+TEST(MoeRouterGpuTest, PrenormScaleF32AndRouterForwardF32OrPrecomputed) {
+    ASSERT_TRUE(CublasLtSession::shared().available());
+    ScopedStream stream;
+    uint32_t rng = 0x1602F320U;
+
+    auto ref_prenorm_f32_f64 = [](const std::vector<float>& x_f32,
+                                  const std::vector<double>& router_scale, int64_t m, int64_t h,
+                                  double eps) -> std::vector<double> {
+        std::vector<double> out(static_cast<size_t>(m * h), 0.0);
+        const double inv_sqrt_h = 1.0 / std::sqrt(static_cast<double>(h));
+        for (int64_t r = 0LL; r < m; ++r) {
+            double ss = 0.0;
+            for (int64_t c = 0LL; c < h; ++c) {
+                const double v = static_cast<double>(x_f32[static_cast<size_t>((r * h) + c)]);
+                ss += v * v;
+            }
+            const double mean_sq = (ss / static_cast<double>(h)) + eps;
+            const double inv_rms = (mean_sq > 0.0) ? (1.0 / std::sqrt(mean_sq)) : 0.0;
+            for (int64_t c = 0LL; c < h; ++c) {
+                const size_t idx = static_cast<size_t>((r * h) + c);
+                out[idx] = (static_cast<double>(x_f32[idx]) * inv_rms) *
+                           router_scale[static_cast<size_t>(c)] * inv_sqrt_h;
+            }
+        }
+        return out;
+    };
+
+    // Subtest A: moe_router_prenorm_scale_f32 across cached (2816), vec (4608), and scalar (70),
+    // both F32 & BF16 router_scale, plus eps == 0.0F all-zero row.
+    for (const int32_t h : std::array<int32_t, 3U>{2816, 4608, 70}) {
+        constexpr int64_t kM = 4LL;
+        std::vector<float> h_x(static_cast<size_t>(kM * h), 0.0F);
+        // Leave row 0 all zeros to verify eps == 0.0F safety; randomize rows 1..3.
+        for (int64_t i = static_cast<int64_t>(h); i < kM * h; ++i) {
+            h_x[static_cast<size_t>(i)] = rand_sym(rng, 2.0F);
+        }
+        std::vector<float> h_scale_f32(static_cast<size_t>(h));
+        std::vector<__nv_bfloat16> h_scale_bf16(static_cast<size_t>(h));
+        std::vector<double> ref_scale_f32(static_cast<size_t>(h));
+        std::vector<double> ref_scale_bf16(static_cast<size_t>(h));
+        for (int32_t c = 0; c < h; ++c) {
+            const float s = rand_pos(rng, 0.5F, 1.5F);
+            h_scale_f32[static_cast<size_t>(c)] = s;
+            h_scale_bf16[static_cast<size_t>(c)] = __float2bfloat16_rn(s);
+            ref_scale_f32[static_cast<size_t>(c)] = static_cast<double>(s);
+            ref_scale_bf16[static_cast<size_t>(c)] =
+                static_cast<double>(__bfloat162float(h_scale_bf16[static_cast<size_t>(c)]));
+        }
+
+        const DevBuf<float> d_x(h_x);
+        const DevBuf<float> d_scale_f32(h_scale_f32);
+        const DevBuf<__nv_bfloat16> d_scale_bf16(h_scale_bf16);
+        DevBuf<__nv_bfloat16> d_out(static_cast<size_t>(kM * h));
+
+        for (const float eps : {kDefaultEps, 0.0F}) {
+            for (const MoeScaleDtype dtype : {MoeScaleDtype::F32, MoeScaleDtype::BF16}) {
+                d_out.fill_sentinel(kSentinelByte, stream.handle);
+                const void* scale_ptr = (dtype == MoeScaleDtype::F32)
+                                            ? static_cast<const void*>(d_scale_f32.ptr)
+                                            : static_cast<const void*>(d_scale_bf16.ptr);
+                ASSERT_EQ(moe_router_prenorm_scale_f32(d_x.ptr, scale_ptr, dtype, d_out.ptr, kM, h,
+                                                       eps, stream.handle),
+                          WARP_OK);
+                ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+
+                const std::vector<__nv_bfloat16> got = d_out.download();
+                const std::vector<double> ref = ref_prenorm_f32_f64(
+                    h_x, (dtype == MoeScaleDtype::F32) ? ref_scale_f32 : ref_scale_bf16, kM, h,
+                    static_cast<double>(eps));
+                for (size_t i = 0U; i < ref.size(); ++i) {
+                    const double g = static_cast<double>(__bfloat162float(got[i]));
+                    ASSERT_TRUE(std::isfinite(g)) << "h=" << h << " eps=" << eps << " i=" << i;
+                    EXPECT_LE(std::fabs(g - ref[i]), bf16_ulp(ref[i]) + 1.0e-5)
+                        << "h=" << h << " eps=" << eps << " i=" << i;
+                }
+            }
+        }
+    }
+
+    // Subtest B: moe_router_forward with x_f32 and precomputed_prenorm_bf16 (+ CUDA Graph parity).
+    constexpr int64_t kH = 2816LL;
+    constexpr int32_t kE = 128;
+    constexpr int32_t kK = 8;
+    const MoeLayerGeometry geom{
+        .hidden_size = kH,
+        .intermediate_size = 704LL,
+        .num_experts = kE,
+        .top_k = kK,
+        .codec = WarpCodec::INT4_SYM_G32,
+        .activation = MoeActivation::GeGlu,
+        .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+        .norm_topk_prob = true,
+        .router_rms_eps = kDefaultEps,
+    };
+
+    const std::vector<__nv_bfloat16> h_proj = make_router_proj(kE, kH, rng);
+    std::vector<float> h_rscale(static_cast<size_t>(kH));
+    std::vector<float> h_escale(static_cast<size_t>(kE));
+    std::vector<double> ref_rscale(static_cast<size_t>(kH));
+    std::vector<double> ref_escale(static_cast<size_t>(kE));
+    for (int64_t c = 0LL; c < kH; ++c) {
+        const float s = rand_pos(rng, 0.7F, 1.3F);
+        h_rscale[static_cast<size_t>(c)] = s;
+        ref_rscale[static_cast<size_t>(c)] = static_cast<double>(s);
+    }
+    for (int32_t e = 0; e < kE; ++e) {
+        const float s = rand_pos(rng, 0.6F, 1.4F);
+        h_escale[static_cast<size_t>(e)] = s;
+        ref_escale[static_cast<size_t>(e)] = static_cast<double>(s);
+    }
+
+    const DevBuf<__nv_bfloat16> d_proj(h_proj);
+    const DevBuf<float> d_rscale(h_rscale);
+    const DevBuf<float> d_escale(h_escale);
+
+    DevBuf<std::byte> d_lt_ws(kCublasLtWorkspaceBytes);
+    CublasLtPipelineState pipeline;
+    ASSERT_EQ(pipeline.init(CublasLtSession::shared(), d_lt_ws.ptr, d_lt_ws.bytes()), WARP_OK);
+    CublasLtExecutor executor;
+    const CublasLtAlgoKey key =
+        make_moe_router_cublaslt_key(geom, CublasLtRegime::Decode, CublasLtOutputDtype::BF16);
+    ASSERT_EQ(executor.prepare_one(pipeline, {.key = key, .weight_sample = d_proj.raw_bytes()},
+                                   stream.handle),
+              WARP_OK);
+
+    for (const int64_t m : {1LL, 8LL}) {
+        std::vector<float> h_x_f32(static_cast<size_t>(m * kH));
+        for (float& v : h_x_f32) {
+            v = rand_sym(rng, 1.5F);
+        }
+        const DevBuf<float> d_x_f32(h_x_f32);
+        const MoeRouterScratchLayout lay = moe_router_scratch_layout(m, geom, false);
+        ASSERT_GT(lay.total_bytes, 0U);
+        ASSERT_GT(lay.logits_offset, 0U);
+
+        DevBuf<uint8_t> d_scratch_f32(lay.total_bytes);
+        DevBuf<uint8_t> d_scratch_pre(lay.total_bytes);
+        DevBuf<__nv_bfloat16> d_precomputed(static_cast<size_t>(m * kH));
+        DevBuf<int32_t> d_idx_f32(static_cast<size_t>(m * kK));
+        DevBuf<float> d_w_f32(static_cast<size_t>(m * kK));
+        DevBuf<int32_t> d_idx_pre(static_cast<size_t>(m * kK));
+        DevBuf<float> d_w_pre(static_cast<size_t>(m * kK));
+
+        d_scratch_f32.fill_sentinel(kSentinelByte, stream.handle);
+        d_idx_f32.fill_sentinel(kSentinelByte, stream.handle);
+        d_w_f32.fill_sentinel(kSentinelByte, stream.handle);
+
+        const MoeRouterForwardParams f32_params{
+            .x_bf16 = nullptr,
+            .router_proj_bf16 = d_proj.ptr,
+            .router_scale_opt = d_rscale.ptr,
+            .router_scale_dtype = MoeScaleDtype::F32,
+            .per_expert_scale_opt = d_escale.ptr,
+            .per_expert_scale_dtype = MoeScaleDtype::F32,
+            .topk_indices_out = d_idx_f32.ptr,
+            .topk_weights_out = d_w_f32.ptr,
+            .m = m,
+            .geom = geom,
+            .cublaslt_regime = CublasLtRegime::Decode,
+            .logits_dtype = CublasLtOutputDtype::BF16,
+            .scratch = d_scratch_f32.ptr,
+            .scratch_bytes = d_scratch_f32.bytes(),
+            .x_f32 = d_x_f32.ptr,
+            .precomputed_prenorm_bf16 = nullptr,
+        };
+        {
+            const PdlScope pdl;
+            ASSERT_EQ(moe_router_forward(executor, pipeline, f32_params, stream.handle), WARP_OK);
+        }
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+
+        // Compare against precomputed_prenorm_bf16 (skips prenorm -> normed scratch untouched).
+        d_precomputed.fill_sentinel(kSentinelByte, stream.handle);
+        d_scratch_pre.fill_sentinel(kSentinelByte, stream.handle);
+        d_idx_pre.fill_sentinel(kSentinelByte, stream.handle);
+        d_w_pre.fill_sentinel(kSentinelByte, stream.handle);
+
+        ASSERT_EQ(moe_router_prenorm_scale_f32(d_x_f32.ptr, d_rscale.ptr, MoeScaleDtype::F32,
+                                               d_precomputed.ptr, m, static_cast<int32_t>(kH),
+                                               kDefaultEps, stream.handle),
+                  WARP_OK);
+        const MoeRouterForwardParams pre_params{
+            .x_bf16 = nullptr,
+            .router_proj_bf16 = d_proj.ptr,
+            .router_scale_opt = nullptr,
+            .router_scale_dtype = MoeScaleDtype::F32,
+            .per_expert_scale_opt = d_escale.ptr,
+            .per_expert_scale_dtype = MoeScaleDtype::F32,
+            .topk_indices_out = d_idx_pre.ptr,
+            .topk_weights_out = d_w_pre.ptr,
+            .m = m,
+            .geom = geom,
+            .cublaslt_regime = CublasLtRegime::Decode,
+            .logits_dtype = CublasLtOutputDtype::BF16,
+            .scratch = d_scratch_pre.ptr,
+            .scratch_bytes = d_scratch_pre.bytes(),
+            .x_f32 = nullptr,
+            .precomputed_prenorm_bf16 = d_precomputed.ptr,
+        };
+        {
+            const PdlScope pdl;
+            ASSERT_EQ(moe_router_forward(executor, pipeline, pre_params, stream.handle), WARP_OK);
+        }
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+
+        EXPECT_EQ(d_idx_pre.download(), d_idx_f32.download()) << "m=" << m;
+        EXPECT_EQ(d_w_pre.download(), d_w_f32.download()) << "m=" << m;
+
+        // Verify precomputed path did not touch normed_offset slice of scratch.
+        const std::vector<uint8_t> pre_scratch = d_scratch_pre.download();
+        for (size_t b = 0U; b < lay.logits_offset; ++b) {
+            ASSERT_EQ(pre_scratch[b], static_cast<uint8_t>(kSentinelByte))
+                << "prenorm scratch unexpectedly written at byte " << b;
+        }
+
+        // Verify all three stages against clean-room FP64 reference (matching
+        // CublasLtRouterPipelineParity): prenorm BF16, cuBLASLt BF16 logits, then top-K softmax
+        // over the verified BF16 logits so sub-ULP BF16 rounding of near-tied random logits
+        // cannot spuriously swap adjacent ranks.
+        const std::vector<uint8_t> f32_scratch = d_scratch_f32.download();
+        const std::vector<double> ref_normed =
+            ref_prenorm_f32_f64(h_x_f32, ref_rscale, m, kH, static_cast<double>(kDefaultEps));
+        for (size_t i = 0U; i < ref_normed.size(); ++i) {
+            __nv_bfloat16 nb{};
+            std::memcpy(&nb, f32_scratch.data() + lay.normed_offset + (i * sizeof(__nv_bfloat16)),
+                        sizeof(__nv_bfloat16));
+            const double got_n = static_cast<double>(__bfloat162float(nb));
+            EXPECT_LE(std::fabs(got_n - ref_normed[i]), bf16_ulp(ref_normed[i]) + 1.0e-5)
+                << "normed m=" << m << " i=" << i;
+        }
+
+        const std::vector<double> ref_logits = ref_matmul_f64(ref_normed, h_proj, m, kE, kH);
+        std::vector<double> got_logits_f64(ref_logits.size());
+        for (size_t i = 0U; i < ref_logits.size(); ++i) {
+            __nv_bfloat16 lb{};
+            std::memcpy(&lb, f32_scratch.data() + lay.logits_offset + (i * sizeof(__nv_bfloat16)),
+                        sizeof(__nv_bfloat16));
+            got_logits_f64[i] = static_cast<double>(__bfloat162float(lb));
+            const double tol = bf16_ulp(ref_logits[i]) + 2.5e-2;
+            EXPECT_LE(std::fabs(got_logits_f64[i] - ref_logits[i]), tol)
+                << "logit m=" << m << " i=" << i;
+        }
+
+        const TopkRefResult ref =
+            ref_topk_softmax_f64(got_logits_f64, &ref_escale, m, kE, kK, geom.router_policy, true);
+        EXPECT_EQ(d_idx_f32.download(), ref.indices) << "m=" << m;
+        const std::vector<float> got_w = d_w_f32.download();
+        for (size_t i = 0U; i < ref.weights.size(); ++i) {
+            EXPECT_NEAR(got_w[i], ref.weights[i], 1.0e-5F) << "m=" << m << " i=" << i;
+        }
+
+        // Verify CUDA Graph capture & replay bit-exactness on the x_f32 router path.
+        if (m == 8LL) {
+            const std::vector<int32_t> eager_idx = d_idx_f32.download();
+            ScopedGraph graph;
+            ScopedGraphExec exec;
+            ASSERT_EQ(cudaStreamBeginCapture(stream.handle, cudaStreamCaptureModeThreadLocal),
+                      cudaSuccess);
+            {
+                const PdlScope pdl;
+                ASSERT_EQ(moe_router_forward(executor, pipeline, f32_params, stream.handle),
+                          WARP_OK);
+            }
+            ASSERT_EQ(cudaStreamEndCapture(stream.handle, &graph.handle), cudaSuccess);
+            ASSERT_EQ(cudaGraphInstantiate(&exec.handle, graph.handle, 0ULL), cudaSuccess);
+
+            d_scratch_f32.fill_sentinel(kSentinelByte, stream.handle);
+            d_idx_f32.fill_sentinel(kSentinelByte, stream.handle);
+            d_w_f32.fill_sentinel(kSentinelByte, stream.handle);
+            ASSERT_EQ(cudaGraphLaunch(exec.handle, stream.handle), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+            EXPECT_EQ(d_idx_f32.download(), eager_idx);
+            EXPECT_EQ(d_w_f32.download(), got_w);
+        }
+    }
+}
+
+TEST(MoeRouterGpuTest, PrenormScaleF32AndRouterForwardNegativeGuards) {
+    ASSERT_TRUE(CublasLtSession::shared().available());
+    ScopedStream stream;
+
+    constexpr int64_t kM = 4LL;
+    constexpr int64_t kH = 2816LL;
+    constexpr int32_t kE = 128;
+    constexpr int32_t kK = 8;
+
+    DevBuf<float> d_x_f32(static_cast<size_t>(kM * kH));
+    DevBuf<__nv_bfloat16> d_x_bf16(static_cast<size_t>(kM * kH));
+    DevBuf<__nv_bfloat16> d_out(static_cast<size_t>(kM * kH));
+    DevBuf<__nv_bfloat16> d_proj(static_cast<size_t>(kE * kH));
+    DevBuf<float> d_scale(static_cast<size_t>(kH));
+    DevBuf<int32_t> d_idx(static_cast<size_t>(kM * kK));
+    DevBuf<float> d_w(static_cast<size_t>(kM * kK));
+
+    // Pre-fill input buffers with a finite non-zero sentinel pattern (0x3C3C in BF16 and
+    // 0x3C3C3C3C in FP32 are both finite ~+0.0115) before CublasLtExecutor::prepare_one reads
+    // weight_sample under compute-sanitizer --tool initcheck.
+    constexpr uint8_t kFiniteInputByte = 0x3CU;
+    d_x_f32.fill_sentinel(kFiniteInputByte, stream.handle);
+    d_x_bf16.fill_sentinel(kFiniteInputByte, stream.handle);
+    d_proj.fill_sentinel(kFiniteInputByte, stream.handle);
+    d_scale.fill_sentinel(kFiniteInputByte, stream.handle);
+
+    const MoeLayerGeometry geom_pre{
+        .hidden_size = kH,
+        .intermediate_size = 704LL,
+        .num_experts = kE,
+        .top_k = kK,
+        .codec = WarpCodec::INT4_SYM_G32,
+        .activation = MoeActivation::GeGlu,
+        .router_policy = MoeRouterPolicy::PreNormScaledSoftmax,
+        .norm_topk_prob = true,
+        .router_rms_eps = kDefaultEps,
+    };
+    const MoeRouterScratchLayout lay = moe_router_scratch_layout(kM, geom_pre, false);
+    DevBuf<uint8_t> d_scratch(lay.total_bytes);
+
+    DevBuf<std::byte> d_lt_ws(kCublasLtWorkspaceBytes);
+    CublasLtPipelineState pipeline;
+    ASSERT_EQ(pipeline.init(CublasLtSession::shared(), d_lt_ws.ptr, d_lt_ws.bytes()), WARP_OK);
+    CublasLtExecutor executor;
+    const CublasLtAlgoKey key =
+        make_moe_router_cublaslt_key(geom_pre, CublasLtRegime::Decode, CublasLtOutputDtype::BF16);
+    ASSERT_EQ(executor.prepare_one(pipeline, {.key = key, .weight_sample = d_proj.raw_bytes()},
+                                   stream.handle),
+              WARP_OK);
+
+    d_out.fill_sentinel(kSentinelByte, stream.handle);
+    d_idx.fill_sentinel(kSentinelByte, stream.handle);
+    d_w.fill_sentinel(kSentinelByte, stream.handle);
+    d_scratch.fill_sentinel(kSentinelByte, stream.handle);
+    ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+    const auto out_before = d_out.download();
+    const auto idx_before = d_idx.download();
+    const auto w_before = d_w.download();
+    const auto sc_before = d_scratch.download();
+
+    // moe_router_prenorm_scale_f32 negative guards.
+    EXPECT_EQ(moe_router_prenorm_scale_f32(nullptr, d_scale.ptr, MoeScaleDtype::F32, d_out.ptr, kM,
+                                           static_cast<int32_t>(kH), kDefaultEps, stream.handle),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(moe_router_prenorm_scale_f32(d_x_f32.ptr, nullptr, MoeScaleDtype::F32, d_out.ptr, kM,
+                                           static_cast<int32_t>(kH), kDefaultEps, stream.handle),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(moe_router_prenorm_scale_f32(d_x_f32.ptr, d_scale.ptr, MoeScaleDtype::F32, nullptr,
+                                           kM, static_cast<int32_t>(kH), kDefaultEps,
+                                           stream.handle),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(moe_router_prenorm_scale_f32(d_x_f32.ptr, d_scale.ptr, MoeScaleDtype::F32, d_out.ptr,
+                                           0LL, static_cast<int32_t>(kH), kDefaultEps,
+                                           stream.handle),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(moe_router_prenorm_scale_f32(d_x_f32.ptr, d_scale.ptr, MoeScaleDtype::F32, d_out.ptr,
+                                           kM, 0, kDefaultEps, stream.handle),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(moe_router_prenorm_scale_f32(d_x_f32.ptr, d_scale.ptr, MoeScaleDtype::F32, d_out.ptr,
+                                           kM, static_cast<int32_t>(kH), -1.0F, stream.handle),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(moe_router_prenorm_scale_f32(d_x_f32.ptr, d_scale.ptr, static_cast<MoeScaleDtype>(9U),
+                                           d_out.ptr, kM, static_cast<int32_t>(kH), kDefaultEps,
+                                           stream.handle),
+              WARP_ERR_INVALID_ARG);
+
+    // moe_router_forward negative guards for x_f32 / x_bf16 / precomputed_prenorm_bf16.
+    const MoeRouterForwardParams base{
+        .x_bf16 = nullptr,
+        .router_proj_bf16 = d_proj.ptr,
+        .router_scale_opt = d_scale.ptr,
+        .router_scale_dtype = MoeScaleDtype::F32,
+        .per_expert_scale_opt = nullptr,
+        .per_expert_scale_dtype = MoeScaleDtype::F32,
+        .topk_indices_out = d_idx.ptr,
+        .topk_weights_out = d_w.ptr,
+        .m = kM,
+        .geom = geom_pre,
+        .cublaslt_regime = CublasLtRegime::Decode,
+        .logits_dtype = CublasLtOutputDtype::BF16,
+        .scratch = d_scratch.ptr,
+        .scratch_bytes = d_scratch.bytes(),
+        .x_f32 = nullptr,
+        .precomputed_prenorm_bf16 = nullptr,
+    };
+
+    // Neither x_bf16, x_f32, nor precomputed provided.
+    EXPECT_EQ(moe_router_forward(executor, pipeline, base, stream.handle), WARP_ERR_INVALID_ARG);
+    {
+        auto p = base;
+        p.x_bf16 = d_x_bf16.ptr;
+        p.x_f32 = d_x_f32.ptr; // Both set -> ambiguous
+        EXPECT_EQ(moe_router_forward(executor, pipeline, p, stream.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = base;
+        p.x_bf16 = d_x_bf16.ptr;
+        p.x_f32 = d_x_f32.ptr;
+        p.precomputed_prenorm_bf16 = d_x_bf16.ptr; // Ambiguous even with precomputed
+        EXPECT_EQ(moe_router_forward(executor, pipeline, p, stream.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = base;
+        p.x_f32 = d_x_f32.ptr;
+        p.geom.router_policy = MoeRouterPolicy::SoftmaxTopK; // x_f32 requires PreNormScaledSoftmax
+        EXPECT_EQ(moe_router_forward(executor, pipeline, p, stream.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = base;
+        p.precomputed_prenorm_bf16 = d_x_bf16.ptr;
+        p.geom.router_policy = MoeRouterPolicy::SoftmaxTopK; // precomputed requires prenorm policy
+        EXPECT_EQ(moe_router_forward(executor, pipeline, p, stream.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = base;
+        p.x_f32 = d_x_f32.ptr;
+        p.router_scale_opt = nullptr; // Required when precomputed is null
+        EXPECT_EQ(moe_router_forward(executor, pipeline, p, stream.handle), WARP_ERR_INVALID_ARG);
+    }
+
+    ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+    const auto out_after = d_out.download();
+    const auto w_after = d_w.download();
+    EXPECT_EQ(
+        std::memcmp(out_after.data(), out_before.data(), out_before.size() * sizeof(__nv_bfloat16)),
+        0);
+    EXPECT_EQ(d_idx.download(), idx_before);
+    EXPECT_EQ(std::memcmp(w_after.data(), w_before.data(), w_before.size() * sizeof(float)), 0);
+    EXPECT_EQ(d_scratch.download(), sc_before);
 }
 
 } // namespace

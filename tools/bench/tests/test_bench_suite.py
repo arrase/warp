@@ -969,6 +969,8 @@ def test_bench_suite_optional_l3_check_update_and_skip(
     assert len(serve_cmds) == 1
     assert serve_cmds[0][serve_cmds[0].index("--port") + 1] == "19090"
     assert "--server-arg=--disable-prefix-cache" in serve_cmds[0]
+    assert "--server-arg=--speculative" in serve_cmds[0]
+    assert "--server-arg=disabled" in serve_cmds[0]
 
     recorded_chk: list[list[str]] = []
     base_chk = _make_fake_subprocess(recorded_cmds=recorded_chk)
@@ -1032,14 +1034,15 @@ def test_gemm_ref_filename_registry_fallback_and_validation() -> None:
             gemm_ref_filename(bad_id)
 
     assert l2_baseline_filename("gemma4:12b-it-qat") == "l2_gemma4_12b.json"
+    assert l2_baseline_filename("gemma4:26b-a4b-it-qat") == "l2_gemma4_26b.json"
     assert l2_baseline_filename("pplx-decider:4b") == "l2_pplx_decider_4b.json"
     assert bench_suite.l3_baseline_filename("gemma4:12b-it-qat") == "l3_gemma4_12b.json"
+    assert bench_suite.l3_baseline_filename("gemma4:26b-a4b-it-qat") == "l3_gemma4_26b.json"
     assert bench_suite.l3_baseline_filename("pplx-decider:4b") == "l3_pplx_decider_4b.json"
-    for non_l2_model in ("qwen4:35b-a3b", "gemma4:26b-a4b-it-qat"):
-        with pytest.raises(ValueError, match="unsupported L2 --model-id"):
-            l2_baseline_filename(non_l2_model)
-        with pytest.raises(ValueError, match="unsupported L3 --model-id"):
-            bench_suite.l3_baseline_filename(non_l2_model)
+    with pytest.raises(ValueError, match="unsupported L2 --model-id"):
+        l2_baseline_filename("qwen4:35b-a3b")
+    with pytest.raises(ValueError, match="unsupported L3 --model-id"):
+        bench_suite.l3_baseline_filename("qwen4:35b-a3b")
 
 
 def test_single_pplx_warp_file_update_check_and_missing_baseline_failure(
@@ -1542,6 +1545,7 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "l1_moe_gpu.json",
         "l1_moe_cpu.json",
         "l1_io.json",
+        "l2_gemma4_26b.json",
     ):
         assert (baselines_dir / filename).is_file()
     ref_26b = reference_dir / "l1_gemm_ref_gemma4_26b.json"
@@ -1550,7 +1554,9 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
     assert not (baselines_dir / "l1_gemm_sm120a.json").exists()
 
     upd_cmds = [cmd for cmd in recorded_upd if Path(cmd[0]).name == "warp-bench"]
-    assert [cmd[cmd.index("--suite") + 1] for cmd in upd_cmds] == [
+    l1_upd_cmds = [cmd for cmd in upd_cmds if cmd[cmd.index("--level") + 1] == "l1"]
+    l2_upd_cmds = [cmd for cmd in upd_cmds if cmd[cmd.index("--level") + 1] == "l2"]
+    assert [cmd[cmd.index("--suite") + 1] for cmd in l1_upd_cmds] == [
         "prober",
         "vmm",
         "attn",
@@ -1560,6 +1566,7 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "io",
         "gemm_ref",
     ]
+    assert [cmd[cmd.index("--model") + 1] for cmd in l2_upd_cmds] == ["gemma4:26b-a4b-it-qat"]
 
     recorded_chk: list[list[str]] = []
     monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
@@ -1577,7 +1584,9 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
     assert rc_chk == 0
     assert "SKIP l1_gemm_ref" in capsys.readouterr().out
     chk_cmds = [cmd for cmd in recorded_chk if Path(cmd[0]).name == "warp-bench"]
-    assert [cmd[cmd.index("--suite") + 1] for cmd in chk_cmds] == [
+    l1_chk_cmds = [cmd for cmd in chk_cmds if cmd[cmd.index("--level") + 1] == "l1"]
+    l2_chk_cmds = [cmd for cmd in chk_cmds if cmd[cmd.index("--level") + 1] == "l2"]
+    assert [cmd[cmd.index("--suite") + 1] for cmd in l1_chk_cmds] == [
         "prober",
         "vmm",
         "attn",
@@ -1586,6 +1595,7 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "moe_cpu",
         "io",
     ]
+    assert [cmd[cmd.index("--model") + 1] for cmd in l2_chk_cmds] == ["gemma4:26b-a4b-it-qat"]
 
     # Missing reference re-runs gemm_ref cleanly and still skips model-specific GEMM.
     ref_26b.unlink()
@@ -1605,7 +1615,9 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
     assert rc_stale == 0
     assert "RUN l1_gemm_ref" in capsys.readouterr().out
     stale_cmds = [cmd for cmd in recorded_stale if Path(cmd[0]).name == "warp-bench"]
-    assert [cmd[cmd.index("--suite") + 1] for cmd in stale_cmds] == [
+    l1_stale_cmds = [cmd for cmd in stale_cmds if cmd[cmd.index("--level") + 1] == "l1"]
+    l2_stale_cmds = [cmd for cmd in stale_cmds if cmd[cmd.index("--level") + 1] == "l2"]
+    assert [cmd[cmd.index("--suite") + 1] for cmd in l1_stale_cmds] == [
         "prober",
         "vmm",
         "attn",
@@ -1615,6 +1627,7 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "io",
         "gemm_ref",
     ]
+    assert [cmd[cmd.index("--model") + 1] for cmd in l2_stale_cmds] == ["gemma4:26b-a4b-it-qat"]
 
     # Requesting a model GEMM suite against a gemm_suite=None model fails cleanly.
     recorded_bad: list[list[str]] = []
@@ -1678,6 +1691,7 @@ def test_gemma4_26b_combined_with_gemma4_12b_and_pplx_without_suites(
         baselines_dir / "l1_gemm_int4.json",
         baselines_dir / "l1_gemm_sm120a.json",
         baselines_dir / "l2_gemma4_12b.json",
+        baselines_dir / "l2_gemma4_26b.json",
         baselines_dir / "l2_pplx_decider_4b.json",
         reference_dir / "l1_gemm_ref_gemma4_12b.json",
         reference_dir / "l1_gemm_ref_gemma4_26b.json",
@@ -1702,7 +1716,11 @@ def test_gemma4_26b_combined_with_gemma4_12b_and_pplx_without_suites(
         "gemm_ref",
         "gemm_sm120a",
     ]
-    assert [cmd[cmd.index("--model") + 1] for cmd in l2_upd] == ["gemma4:12b-it-qat", "pplx-decider:4b"]
+    assert [cmd[cmd.index("--model") + 1] for cmd in l2_upd] == [
+        "gemma4:12b-it-qat",
+        "gemma4:26b-a4b-it-qat",
+        "pplx-decider:4b",
+    ]
 
     recorded_chk: list[list[str]] = []
     monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
@@ -1737,7 +1755,11 @@ def test_gemma4_26b_combined_with_gemma4_12b_and_pplx_without_suites(
         "gemm_int4",
         "gemm_sm120a",
     ]
-    assert [cmd[cmd.index("--model") + 1] for cmd in l2_chk] == ["gemma4:12b-it-qat", "pplx-decider:4b"]
+    assert [cmd[cmd.index("--model") + 1] for cmd in l2_chk] == [
+        "gemma4:12b-it-qat",
+        "gemma4:26b-a4b-it-qat",
+        "pplx-decider:4b",
+    ]
 
 
 @pytest.mark.parametrize("command", ["check", "update"])
@@ -1815,3 +1837,80 @@ def test_moe_cpu_suite_standalone_update_and_check(
     assert "RUN l1_moe_cpu" in capsys.readouterr().out
     chk_cmds = [cmd for cmd in recorded_chk if Path(cmd[0]).name == "warp-bench"]
     assert [cmd[cmd.index("--suite") + 1] for cmd in chk_cmds] == ["moe_cpu"]
+
+
+def test_gemma4_26b_l3_update_and_check_via_bench_suite(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gemma4_26b_warp = write_fake_warp(tmp_path / "gemma4_26b.warp", b'{"model_id":"gemma4:26b-a4b-it-qat"}')
+    warp_bin = tmp_path / "warp"
+    warp_bin.write_bytes(b"")
+    benchmarks_dir = tmp_path / "benchmarks"
+
+    recorded: list[list[str]] = []
+    base_fake = _make_fake_subprocess(recorded_cmds=recorded)
+
+    def fake_with_l3(cmd: list[str], **kwargs: Any) -> Any:
+        if len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py":
+            recorded.append(cmd)
+            out_path = Path(cmd[cmd.index("--output") + 1])
+            out_path.write_text(json.dumps(make_bench_doc(model_id="gemma4:26b-a4b-it-qat")), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return base_fake(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_with_l3)
+    rc_upd = main(
+        [
+            "update",
+            "--warp-file",
+            str(gemma4_26b_warp),
+            "--warp-bin",
+            str(warp_bin),
+            "--suites",
+            "l2,l3",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
+    assert (baselines_dir / "l2_gemma4_26b.json").is_file()
+    assert (baselines_dir / "l3_gemma4_26b.json").is_file()
+    serve_cmds = [cmd for cmd in recorded if len(cmd) >= 2 and Path(cmd[1]).name == "bench_serve.py"]
+    assert len(serve_cmds) == 1
+    assert serve_cmds[0][serve_cmds[0].index("--model") + 1] == "gemma4:26b-a4b-it-qat"
+    assert "--server-arg=--disable-prefix-cache" in serve_cmds[0]
+    assert "--server-arg=--max-batch" in serve_cmds[0]
+    assert "--server-arg=2" in serve_cmds[0]
+    assert bench_suite.MODEL_BENCH_SPECS["gemma4:12b-it-qat"].l3_server_args == (
+        "--disable-prefix-cache",
+        "--speculative",
+        "disabled",
+    )
+    assert bench_suite.MODEL_BENCH_SPECS["gemma4:26b-a4b-it-qat"].l3_server_args == (
+        "--disable-prefix-cache",
+        "--max-batch",
+        "2",
+    )
+
+    rc_chk = main(
+        [
+            "check",
+            "--warp-file",
+            str(gemma4_26b_warp),
+            "--l3-url",
+            "http://127.0.0.1:18080",
+            "--suites",
+            "l3",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    assert "RUN l3_gemma4_26b" in capsys.readouterr().out

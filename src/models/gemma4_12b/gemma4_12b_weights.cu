@@ -562,6 +562,12 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         }
         lw.q_norm_w = static_cast<const __nv_bfloat16*>(*qn.value);
         lw.k_norm_w = static_cast<const __nv_bfloat16*>(*kn.value);
+        if (is_global) {
+            out->last_global_group_idx_ = lw.group_idx;
+            out->last_global_k_norm_w_ = lw.k_norm_w;
+        } else {
+            out->last_swa_group_idx_ = lw.group_idx;
+        }
 
         auto o_proj = resolve_int4_tensor(tensor_idx, pfx + "self_attn.o_proj.weight", dense_base,
                                           dense_bytes, out->config_.dims.hidden_size, q_dim,
@@ -679,7 +685,47 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         .swa_active_kv_bytes_per_seq = swa_active_bytes,
     };
 
+    if (warp_file.find_section("drafter/mtp") != nullptr) {
+        const bool start_drafter = (options.scheduler.speculative == WARP_SPECULATIVE_AUTO ||
+                                    options.scheduler.speculative == WARP_SPECULATIVE_ENABLED);
+        const speculative::mtp::Gemma4MtpOptions mtp_opts{
+            .warp_file = &warp_file,
+            .reservoir = &rt.reservoir(),
+            .quiescer = &rt.quiescer(),
+            .cublaslt = &rt.cublaslt_executor(),
+            .swa_kv_arena = &out->swa_kv_arena_,
+            .global_kv_arena = &out->global_kv_arena_,
+            .swa_attn_cfg = out->swa_attn_cfg_,
+            .global_attn_cfg = out->global_attn_cfg_,
+            .target_views = out->target_frozen_kv_views(),
+            .sm_count = static_cast<int>(rt.prober_result().sm_count),
+            .max_context_tokens = options.scheduler.max_context_tokens,
+            .start_enabled = start_drafter,
+            .cublaslt_pipeline = &rt.cublaslt_pipeline(),
+        };
+        auto mtp_res = speculative::mtp::Gemma4MtpDrafter::create(mtp_opts);
+        if (!mtp_res.ok()) {
+            return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
+                std::format("failed to initialize Gemma 4 12B MTP drafter: {}", mtp_res.error));
+        }
+        out->drafter_ = std::move(*mtp_res.value);
+    }
+
     return Result<std::unique_ptr<Gemma4_12bWeights>>::success(std::move(out));
+}
+
+scheduler::TargetFrozenKvViews Gemma4_12bWeights::target_frozen_kv_views() const noexcept {
+    return scheduler::TargetFrozenKvViews{
+        .d_embed_table = reinterpret_cast<const uint16_t*>(embed_table_),
+        .embed_scale = config_.norm.embed_scale,
+        .vocab_size = config_.dims.vocab_size,
+        .hidden_size = config_.dims.hidden_size,
+        .last_swa_group_idx = last_swa_group_idx_,
+        .last_global_group_idx = last_global_group_idx_,
+        .d_last_global_k_norm_w = reinterpret_cast<const uint16_t*>(last_global_k_norm_w_),
+        .swa_rope_tab = swa_rope_tab_,
+        .global_rope_tab = global_rope_tab_,
+    };
 }
 
 std::vector<VirtualArena*> Gemma4_12bWeights::weight_arenas() {
@@ -855,9 +901,16 @@ warp_status_t Gemma4_12bWeights::reconfigure(int new_max_context_tokens, size_t 
         }
     }
 
-    if (ctx_changed || chunk_changed) {
+    if (ctx_changed || rope_hi_missing || chunk_changed) {
         model_info_.swa_active_kv_bytes_per_seq = attn::estimate_model_kv_bytes(
             config_.num_swa_layers, swa_attn_cfg_, 0, global_attn_cfg_, max_context_tokens_, 1);
+        if (drafter_ != nullptr) {
+            if (const warp_status_t st = drafter_->update_target_context(
+                    target_frozen_kv_views(), swa_attn_cfg_, global_attn_cfg_, max_context_tokens_);
+                st != WARP_OK) {
+                return st;
+            }
+        }
     }
 
     return WARP_OK;

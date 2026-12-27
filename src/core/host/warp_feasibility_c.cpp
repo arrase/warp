@@ -14,7 +14,7 @@ namespace {
 
 static_assert(std::is_standard_layout_v<warp_feasibility_model_spec_t>);
 static_assert(std::is_trivially_copyable_v<warp_feasibility_model_spec_t>);
-static_assert(sizeof(warp_feasibility_model_spec_t) == 160U);
+static_assert(sizeof(warp_feasibility_model_spec_t) == 168U);
 static_assert(offsetof(warp_feasibility_model_spec_t, struct_size) == 0U);
 static_assert(offsetof(warp_feasibility_model_spec_t, arch_id) == 4U);
 static_assert(offsetof(warp_feasibility_model_spec_t, pipeline_kind) == 8U);
@@ -31,6 +31,7 @@ static_assert(offsetof(warp_feasibility_model_spec_t, vram_experts_bytes) == 136
 static_assert(offsetof(warp_feasibility_model_spec_t, moe_layers) == 144U);
 static_assert(offsetof(warp_feasibility_model_spec_t, moe_num_experts) == 148U);
 static_assert(offsetof(warp_feasibility_model_spec_t, moe_blob_stride_bytes) == 152U);
+static_assert(offsetof(warp_feasibility_model_spec_t, vram_drafter_bytes) == 160U);
 
 static_assert(std::is_standard_layout_v<warp_feasibility_budget_t>);
 static_assert(std::is_trivially_copyable_v<warp_feasibility_budget_t>);

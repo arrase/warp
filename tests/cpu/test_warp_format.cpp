@@ -564,6 +564,43 @@ TEST(Int4SymG32Test, ExactF16ScaleQatRoundtripAndNonFiniteRejection) {
         EXPECT_FLOAT_EQ((*prec_dq.value)[2], src_f32[2]);
     }
 
+    // Verify exact QAT lattice recovery for sub-full-range groups (e.g. Gemma 4 26B MLP/MoE
+    // weights whose per-group extrema lie in [-6, 6] or [-7, 5] rather than hitting -8/+7).
+    {
+        constexpr uint64_t kSubN = 64U;
+        constexpr uint64_t kSubK = 32U;
+        std::vector<uint16_t> sub_bf16(kSubN * kSubK, 0U);
+        std::vector<float> sub_expected(kSubN * kSubK, 0.0F);
+        constexpr std::array<std::pair<int, int>, 4U> kRanges = {
+            std::pair{-7, 5},
+            std::pair{-6, 6},
+            std::pair{-5, 6},
+            std::pair{-4, 5},
+        };
+        for (uint64_t r = 0; r < kSubN; ++r) {
+            const auto [q_lo, q_hi] = kRanges[r % kRanges.size()];
+            const float step = 0.0078125F * static_cast<float>(1U + (r % 5U)); // exact F16/BF16
+            for (uint64_t j = 0; j < kSubK; ++j) {
+                const int span = (q_hi - q_lo) + 1;
+                const int q = q_lo + static_cast<int>((j + r) % static_cast<uint64_t>(span));
+                const uint16_t bits = f32_to_bf16(static_cast<float>(q) * step);
+                sub_bf16[(r * kSubK) + j] = bits;
+                sub_expected[(r * kSubK) + j] = bf16_to_f32(bits);
+            }
+        }
+        std::vector<uint8_t> sub_codes(int4_sym_g32_codes_bytes(kSubN, kSubK));
+        std::vector<uint16_t> sub_scales(kSubN);
+        const auto sub_q =
+            quantize_qat_int4_sym_g32(std::as_bytes(std::span<const uint16_t>(sub_bf16)),
+                                      DType::BF16, kSubN, kSubK, sub_codes, sub_scales, 2U);
+        ASSERT_TRUE(sub_q.ok()) << sub_q.error;
+        const auto sub_dq = dequantize_int4_sym_g32(sub_codes, sub_scales, kSubN, kSubK);
+        ASSERT_TRUE(sub_dq.ok()) << sub_dq.error;
+        for (size_t i = 0; i < sub_expected.size(); ++i) {
+            EXPECT_NEAR((*sub_dq.value)[i], sub_expected[i], 1e-4F) << "sub-range mismatch @" << i;
+        }
+    }
+
     // Verify row-slice dequantization matches exact sub-range.
     const auto slice_res = dequantize_int4_sym_g32_rows(codes, scales, kN, kK, 64U, 64U);
     ASSERT_TRUE(slice_res.ok()) << slice_res.error;

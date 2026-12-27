@@ -3,7 +3,8 @@
 
 Enforces three rules across ``include/`` and shared runtime libraries:
   1. ``no-model-include``: zero ``#include`` directives referencing ``models/`` or ``src/models/``.
-  2. ``no-cmake-model-dep``: zero shared-runtime CMake references to ``warp_model_*`` targets.
+  2. ``no-cmake-model-dep``: zero shared-runtime CMake references to ``warp_model_*``
+     or ``warp_speculative_mtp`` targets.
   3. ``no-model-token``: zero model-specific names, identifiers, or reasoning dialect tags
      (with a narrow allowlist for the ``.warp`` container discriminator headers
      ``src/internal/warp/warp_format.hpp`` and ``src/internal/warp/warp_convert.hpp``).
@@ -22,6 +23,7 @@ AUDITED_DIRS: tuple[str, ...] = (
     "include",
     "src/scheduler",
     "src/sampling",
+    "src/speculative",
     "src/vmm",
     "src/cublaslt",
     "src/prober",
@@ -46,7 +48,7 @@ MODEL_TOKEN_ALLOWLIST: frozenset[str] = frozenset(
 
 MODEL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"](?:[^>"]*/)?models/[^>"]*[>"]')
 CMAKE_MODEL_DEP_RE = re.compile(
-    r"\bwarp_model_[A-Za-z0-9_-]*|(?<![A-Za-z0-9_])(?:src/)?models/",
+    r"\bwarp_model_[A-Za-z0-9_-]*|\bwarp_speculative_mtp[A-Za-z0-9_-]*|(?<![A-Za-z0-9_])(?:src/)?models/",
     re.IGNORECASE,
 )
 MODEL_TOKEN_RE = re.compile(

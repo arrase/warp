@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -27,6 +28,9 @@ _DEFAULT_NVML_LIB = "libnvidia-ml.so.1"
 
 _PROC_ROOT = Path("/proc")
 _MIN_STAT_FIELDS = 3
+_KIB_PER_MIB = 1024.0
+_VM_RSS_RE = re.compile(r"^VmRSS:\s+(\d+)\s+kB$")
+_VM_LCK_RE = re.compile(r"^VmLck:\s+(\d+)\s+kB$")
 
 
 def _parse_proc_stat_ppid_pgid(raw_stat: str) -> tuple[int, int] | None:
@@ -41,6 +45,22 @@ def _parse_proc_stat_ppid_pgid(raw_stat: str) -> tuple[int, int] | None:
         return int(parts[1]), int(parts[2])
     except ValueError:
         return None
+
+
+def _read_task_children(proc_root: Path, pid: int) -> list[int]:
+    task_dir = proc_root / str(pid) / "task"
+    try:
+        tids = list(task_dir.iterdir())
+    except OSError:
+        return []
+    children: list[int] = []
+    for tid_dir in tids:
+        try:
+            raw = (tid_dir / "children").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        children.extend(int(token) for token in raw.split() if token.isdigit())
+    return children
 
 
 def _scan_proc_hierarchy(proc_root: Path) -> tuple[dict[int, list[int]], dict[int, int]] | None:
@@ -78,7 +98,8 @@ def collect_process_tree_pids(root_pid: int, proc_root: Path = _PROC_ROOT) -> se
     tree: set[int] = {root_pid}
     stack = [root_pid]
     while stack:
-        for child in children_by_ppid.get(stack.pop(), ()):
+        current = stack.pop()
+        for child in (*children_by_ppid.get(current, ()), *_read_task_children(proc_root, current)):
             if child not in tree:
                 tree.add(child)
                 stack.append(child)
@@ -86,6 +107,60 @@ def collect_process_tree_pids(root_pid: int, proc_root: Path = _PROC_ROOT) -> se
     if pgid_by_pid.get(root_pid) == root_pid:
         tree.update(pid for pid, pgid in pgid_by_pid.items() if pgid == root_pid)
     return tree
+
+
+def _read_single_pid_host_ram_kib(pid: int, proc_root: Path) -> tuple[int, int]:
+    try:
+        text = (proc_root / str(pid) / "status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0, 0
+    rss_kib = 0
+    lck_kib = 0
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        rss_match = _VM_RSS_RE.match(line)
+        if rss_match:
+            rss_kib = int(rss_match.group(1))
+            continue
+        lck_match = _VM_LCK_RE.match(line)
+        if lck_match:
+            lck_kib = int(lck_match.group(1))
+    return rss_kib, lck_kib
+
+
+@dataclass(frozen=True)
+class HostRamSnapshot:
+    rss_mib: float
+    vm_lck_mib: float = 0.0
+
+
+@dataclass(frozen=True)
+class HostRamPollSummary:
+    before: HostRamSnapshot
+    after: HostRamSnapshot
+    rss_peak_mib: float
+    vm_lck_peak_mib: float
+
+
+def read_process_tree_host_ram_mib(
+    root_pid: int | None,
+    *,
+    proc_root: Path = _PROC_ROOT,
+) -> HostRamSnapshot:
+    """Sum Linux /proc/<pid>/status VmRSS and VmLck (MiB) across ``root_pid``'s process tree."""
+    if root_pid is None or root_pid <= 0:
+        return HostRamSnapshot(rss_mib=0.0, vm_lck_mib=0.0)
+    members = collect_process_tree_pids(root_pid, proc_root=proc_root)
+    total_rss_kib = 0
+    total_lck_kib = 0
+    for member in members:
+        rss_kib, lck_kib = _read_single_pid_host_ram_kib(member, proc_root)
+        total_rss_kib += rss_kib
+        total_lck_kib += lck_kib
+    return HostRamSnapshot(
+        rss_mib=float(total_rss_kib) / _KIB_PER_MIB,
+        vm_lck_mib=float(total_lck_kib) / _KIB_PER_MIB,
+    )
 
 
 def sum_process_tree_vram_mib(
@@ -527,6 +602,87 @@ class VramPeakPoller:
 
     def __exit__(self, *_exc: object) -> None:
         if self._thread is not None:
+            self.stop()
+
+
+class HostRamPeakPoller:
+    """Background 50 ms poller tracking per-process-tree Host RAM peak (VmRSS and VmLck)."""
+
+    def __init__(
+        self,
+        *,
+        pid: int | None = None,
+        interval_s: float = 0.05,
+        proc_root: Path = _PROC_ROOT,
+    ) -> None:
+        if interval_s <= 0.0:
+            raise ValueError("interval_s must be > 0")
+        self._pid = pid
+        self._interval_s = interval_s
+        self._proc_root = proc_root
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._running = False
+        self._before: HostRamSnapshot | None = None
+        self._peak_rss_mib = 0.0
+        self._peak_vm_lck_mib = 0.0
+        self._summary: HostRamPollSummary | None = None
+
+    def start(self) -> None:
+        if self._running:
+            raise RuntimeError("HostRamPeakPoller is already running")
+        self._stop_event.clear()
+        self._summary = None
+        before = read_process_tree_host_ram_mib(self._pid, proc_root=self._proc_root)
+        self._before = before
+        self._peak_rss_mib = before.rss_mib
+        self._peak_vm_lck_mib = before.vm_lck_mib
+        self._running = True
+        if self._pid is not None and self._pid > 0:
+            self._thread = threading.Thread(target=self._poll_loop, name="warp-ram-poller", daemon=True)
+            self._thread.start()
+
+    def _poll_loop(self) -> None:
+        while not self._stop_event.wait(self._interval_s):
+            snap = read_process_tree_host_ram_mib(self._pid, proc_root=self._proc_root)
+            with self._lock:
+                self._peak_rss_mib = max(self._peak_rss_mib, snap.rss_mib)
+                self._peak_vm_lck_mib = max(self._peak_vm_lck_mib, snap.vm_lck_mib)
+
+    def stop(self) -> HostRamPollSummary:
+        if not self._running or self._before is None:
+            raise RuntimeError("HostRamPeakPoller was not started")
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(2.0, self._interval_s * 10.0))
+            self._thread = None
+        self._running = False
+
+        after = read_process_tree_host_ram_mib(self._pid, proc_root=self._proc_root)
+        with self._lock:
+            peak_rss = max(self._peak_rss_mib, after.rss_mib)
+            peak_vm_lck = max(self._peak_vm_lck_mib, after.vm_lck_mib)
+
+        summary = HostRamPollSummary(
+            before=self._before,
+            after=after,
+            rss_peak_mib=peak_rss,
+            vm_lck_peak_mib=peak_vm_lck,
+        )
+        self._summary = summary
+        return summary
+
+    @property
+    def summary(self) -> HostRamPollSummary | None:
+        return self._summary
+
+    def __enter__(self) -> HostRamPeakPoller:
+        self.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._running:
             self.stop()
 
 

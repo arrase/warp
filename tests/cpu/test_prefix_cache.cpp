@@ -899,5 +899,294 @@ TEST(PrefixCacheTest, ReclaimableUnpinnedBlocksExcludeRefCountGt1AfterWrapAndPar
     driver.expect_zero_leaks();
 }
 
+TEST(PrefixCacheTest, SpeculativeRollbackZeroPartialFullCancelAndBoundaries) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x1CU)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 48ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa_arena = make_arena_or_fail(*res, quiescer, 24U);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig cfg{};
+        cfg.swa_layers = 2;
+        cfg.global_layers = 2;
+        cfg.swa_window_size = 1024;
+        cfg.swa_block_tokens = 8;
+        cfg.global_block_tokens = 64;
+        cfg.swa_ring_capacity_tokens = 1600;
+        cfg.enabled = true;
+
+        PrefixCache cache(cfg, swa_arena, global_arena);
+        EXPECT_TRUE(cache.supports_speculative_nt(8));
+
+        // Base sequence of 63 tokens: 1 Global block/layer (2 live) and 8 SWA blocks/layer (16).
+        SequenceKvState seq{};
+        ASSERT_EQ(cache.allocate_blocks_for_range(seq, 0, 63), WARP_OK);
+        const size_t pre_swa_63 = swa_arena.live_blocks();
+        const size_t pre_glob_63 = global_arena.live_blocks();
+        ASSERT_EQ(pre_swa_63, 16U);
+        ASSERT_EQ(pre_glob_63, 2U);
+
+        // 1. 0% acceptance crossing both Global (64) and SWA (64 = block 8) boundaries:
+        //    base=63, nt=8 (spec=71) -> commits only pos 63 (committed=64).
+        SpeculativeKvSnapshot snap{};
+        ASSERT_EQ(cache.allocate_speculative_range(seq, 63, 8, snap), WARP_OK);
+        EXPECT_TRUE(snap.active);
+        EXPECT_EQ(swa_arena.live_blocks(), pre_swa_63 + 2U);
+        EXPECT_EQ(global_arena.live_blocks(), pre_glob_63 + 2U);
+
+        ASSERT_EQ(cache.rollback_range(seq, snap, 64), WARP_OK);
+        EXPECT_EQ(swa_arena.live_blocks(), pre_swa_63);
+        EXPECT_EQ(global_arena.live_blocks(), pre_glob_63);
+        for (size_t l = 0U; l < 2U; ++l) {
+            EXPECT_EQ(seq.global_block_tables[l].size(), 1U);
+            EXPECT_EQ(seq.swa_block_tables[l][8], swa_arena.guard_block_id());
+        }
+        EXPECT_EQ(seq.swa_ring_logical_blocks[8], -1);
+
+        // 2. Full cancellation at exact 64-token boundary (base=64, nt=8 -> committed=64).
+        ASSERT_EQ(cache.allocate_speculative_range(seq, 64, 8, snap), WARP_OK);
+        EXPECT_EQ(swa_arena.live_blocks(), pre_swa_63 + 2U);
+        EXPECT_EQ(global_arena.live_blocks(), pre_glob_63 + 2U);
+
+        ASSERT_EQ(cache.rollback_range(seq, snap, 64), WARP_OK);
+        EXPECT_EQ(swa_arena.live_blocks(), pre_swa_63);
+        EXPECT_EQ(global_arena.live_blocks(), pre_glob_63);
+        for (size_t l = 0U; l < 2U; ++l) {
+            EXPECT_EQ(seq.global_block_tables[l].size(), 1U);
+            EXPECT_EQ(seq.swa_block_tables[l][8], swa_arena.guard_block_id());
+        }
+        EXPECT_EQ(seq.swa_ring_logical_blocks[8], -1);
+
+        // Advance to 124 tokens: 2 Global blocks/layer (4 live), 16 SWA blocks/layer (32 live).
+        ASSERT_EQ(cache.allocate_blocks_for_range(seq, 64, 60), WARP_OK);
+        const size_t pre_swa_124 = swa_arena.live_blocks();
+        const size_t pre_glob_124 = global_arena.live_blocks();
+        ASSERT_EQ(pre_swa_124, 32U);
+        ASSERT_EQ(pre_glob_124, 4U);
+
+        // 3. Partial acceptance staying within block boundary (base=124, nt=8 -> committed=127):
+        //    rolls back both newly allocated Global block 2 and SWA block 16.
+        ASSERT_EQ(cache.allocate_speculative_range(seq, 124, 8, snap), WARP_OK);
+        EXPECT_EQ(swa_arena.live_blocks(), pre_swa_124 + 2U);
+        EXPECT_EQ(global_arena.live_blocks(), pre_glob_124 + 2U);
+
+        ASSERT_EQ(cache.rollback_range(seq, snap, 127), WARP_OK);
+        EXPECT_EQ(swa_arena.live_blocks(), pre_swa_124);
+        EXPECT_EQ(global_arena.live_blocks(), pre_glob_124);
+        EXPECT_EQ(seq.swa_ring_logical_blocks[16], -1);
+
+        // Publish invariant: publishing up to committed_kv_len=127 caches only super-block 0
+        // ([0..64)), never incomplete super-block 1 ([64..128)).
+        const std::vector<int32_t> tokens_137 = make_token_seq(137, 2000);
+        ASSERT_EQ(cache.publish_prefix_blocks(seq, tokens_137, 127), WARP_OK);
+        EXPECT_EQ(cache.stats().global_cached_groups, 1U);
+        EXPECT_EQ(cache.stats().swa_cached_groups, 1U);
+
+        // 4. Partial acceptance crossing boundary (base=127, nt=8 -> committed=129):
+        //    keeps Global block 2 and SWA block 16.
+        ASSERT_EQ(cache.allocate_speculative_range(seq, 127, 8, snap), WARP_OK);
+        ASSERT_EQ(cache.rollback_range(seq, snap, 129), WARP_OK);
+        EXPECT_EQ(swa_arena.live_blocks(), pre_swa_124 + 2U);
+        EXPECT_EQ(global_arena.live_blocks(), pre_glob_124 + 2U);
+        EXPECT_EQ(seq.swa_ring_logical_blocks[16], 16);
+
+        // 5. 100% acceptance (base=129, nt=8 -> committed=137): exact no-op.
+        ASSERT_EQ(cache.allocate_speculative_range(seq, 129, 8, snap), WARP_OK);
+        const size_t swa_137 = swa_arena.live_blocks();
+        const size_t glob_137 = global_arena.live_blocks();
+        ASSERT_EQ(cache.rollback_range(seq, snap, 137), WARP_OK);
+        EXPECT_EQ(swa_arena.live_blocks(), swa_137);
+        EXPECT_EQ(global_arena.live_blocks(), glob_137);
+
+        cache.release_sequence(seq);
+        cache.clear();
+        EXPECT_EQ(swa_arena.live_blocks(), 0U);
+        EXPECT_EQ(global_arena.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(PrefixCacheTest, SpeculativeRollbackAcrossSwaRingWrapPrivateAndCow) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x1DU)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 64ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa_arena = make_arena_or_fail(*res, quiescer, 32U);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig cfg{};
+        cfg.swa_layers = 2;
+        cfg.global_layers = 1;
+        cfg.swa_window_size = 1024;
+        cfg.swa_block_tokens = 8;
+        cfg.global_block_tokens = 64;
+        cfg.swa_ring_capacity_tokens = 1600; // 200 ring blocks
+        cfg.enabled = true;
+
+        PrefixCache cache(cfg, swa_arena, global_arena);
+
+        // Subtest A: SWA ring wrap over private blocks (ref_count == 1) at pos >= 1600.
+        {
+            SequenceKvState seq{};
+            for (int pos = 0; pos < 1536; pos += 512) {
+                ASSERT_EQ(cache.allocate_blocks_for_range(seq, pos, 512), WARP_OK);
+            }
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq, 1536, 63), WARP_OK);
+            ASSERT_EQ(seq.swa_ring_logical_blocks[0], 0);
+            const uint32_t priv_l0 = seq.swa_block_tables[0][0];
+            const uint32_t priv_l1 = seq.swa_block_tables[1][0];
+            const size_t pre_swa_live = swa_arena.live_blocks();
+            const size_t pre_glob_live = global_arena.live_blocks();
+
+            SpeculativeKvSnapshot snap{};
+            ASSERT_EQ(cache.allocate_speculative_range(seq, 1599, 8, snap), WARP_OK);
+            EXPECT_EQ(seq.swa_ring_logical_blocks[0], 200);
+            EXPECT_EQ(seq.swa_block_tables[0][0], priv_l0);
+            EXPECT_EQ(seq.swa_block_tables[1][0], priv_l1);
+            EXPECT_EQ(swa_arena.live_blocks(), pre_swa_live);
+            EXPECT_EQ(global_arena.live_blocks(), pre_glob_live + 1U);
+
+            // 0% acceptance (committed=1600): rolls back logical block 200 & Global block 25.
+            ASSERT_EQ(cache.rollback_range(seq, snap, 1600), WARP_OK);
+            EXPECT_EQ(seq.swa_ring_logical_blocks[0], -1);
+            EXPECT_EQ(seq.swa_block_tables[0][0], priv_l0);
+            EXPECT_EQ(seq.swa_block_tables[1][0], priv_l1);
+            EXPECT_EQ(swa_arena.live_blocks(), pre_swa_live);
+            EXPECT_EQ(global_arena.live_blocks(), pre_glob_live);
+
+            // Subsequent speculative step at 1600 reuses priv_l0/priv_l1 cleanly.
+            ASSERT_EQ(cache.allocate_speculative_range(seq, 1600, 8, snap), WARP_OK);
+            EXPECT_EQ(seq.swa_block_tables[0][0], priv_l0);
+            EXPECT_EQ(seq.swa_block_tables[1][0], priv_l1);
+            EXPECT_EQ(seq.swa_ring_logical_blocks[0], 200);
+            ASSERT_EQ(cache.rollback_range(seq, snap, 1608), WARP_OK);
+
+            cache.release_sequence(seq);
+            EXPECT_EQ(swa_arena.live_blocks(), 0U);
+            EXPECT_EQ(global_arena.live_blocks(), 0U);
+        }
+
+        // Subtest B: SWA ring wrap triggering CoW over shared cached prefix blocks.
+        {
+            const std::vector<int32_t> prompt_a = make_token_seq(512, 7000);
+            SequenceKvState seq_a{};
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq_a, 0, 512), WARP_OK);
+            ASSERT_EQ(cache.publish_prefix_blocks(seq_a, prompt_a, 512), WARP_OK);
+            const uint32_t cached_l0 = seq_a.swa_block_tables[0][0];
+            const uint32_t cached_l1 = seq_a.swa_block_tables[1][0];
+            cache.release_sequence(seq_a);
+
+            SequenceKvState seq_b{};
+            ASSERT_EQ(cache.lookup_and_pin(prompt_a, seq_b), 448);
+            ASSERT_EQ(seq_b.swa_block_tables[0][0], cached_l0);
+            ASSERT_EQ(seq_b.swa_block_tables[1][0], cached_l1);
+            EXPECT_EQ(swa_arena.ref_count(cached_l0), 2U);
+
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq_b, 448, 512), WARP_OK);
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq_b, 960, 512), WARP_OK);
+            ASSERT_EQ(cache.allocate_blocks_for_range(seq_b, 1472, 127), WARP_OK);
+            const size_t pre_swa_live = swa_arena.live_blocks();
+            const size_t pre_glob_live = global_arena.live_blocks();
+
+            // Speculative [1599, 1607) wraps ring slot 0 -> CoW allocates 2 fresh SWA blocks.
+            SpeculativeKvSnapshot snap{};
+            ASSERT_EQ(cache.allocate_speculative_range(seq_b, 1599, 8, snap), WARP_OK);
+            EXPECT_EQ(seq_b.cow_reallocations, 2ULL);
+            EXPECT_NE(seq_b.swa_block_tables[0][0], cached_l0);
+            EXPECT_NE(seq_b.swa_block_tables[1][0], cached_l1);
+            EXPECT_EQ(swa_arena.ref_count(cached_l0), 1U);
+            EXPECT_EQ(swa_arena.ref_count(cached_l1), 1U);
+            EXPECT_EQ(swa_arena.live_blocks(), pre_swa_live + 2U);
+            EXPECT_EQ(global_arena.live_blocks(), pre_glob_live + 1U);
+
+            // 0% acceptance (committed=1600): frees the CoW SWA blocks + Global block 25,
+            // restores exact pre-spec live counts, and leaves cached prefix intact!
+            ASSERT_EQ(cache.rollback_range(seq_b, snap, 1600), WARP_OK);
+            EXPECT_EQ(swa_arena.live_blocks(), pre_swa_live);
+            EXPECT_EQ(global_arena.live_blocks(), pre_glob_live);
+            EXPECT_EQ(seq_b.swa_block_tables[0][0], swa_arena.guard_block_id());
+            EXPECT_EQ(seq_b.swa_block_tables[1][0], swa_arena.guard_block_id());
+            EXPECT_EQ(seq_b.swa_ring_logical_blocks[0], -1);
+            EXPECT_EQ(swa_arena.ref_count(cached_l0), 1U);
+            EXPECT_EQ(swa_arena.ref_count(cached_l1), 1U);
+
+            // New request C still hits cached prefix [0..448) with untouched physical blocks!
+            SequenceKvState seq_c{};
+            EXPECT_EQ(cache.lookup_and_pin(prompt_a, seq_c), 448);
+            EXPECT_EQ(seq_c.swa_block_tables[0][0], cached_l0);
+            EXPECT_EQ(seq_c.swa_block_tables[1][0], cached_l1);
+
+            cache.release_sequence(seq_c);
+            cache.release_sequence(seq_b);
+            cache.clear();
+            EXPECT_EQ(swa_arena.live_blocks(), 0U);
+            EXPECT_EQ(global_arena.live_blocks(), 0U);
+        }
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(PrefixCacheTest, RedControlSpeculativeSwaRingAntiOverwriteInvariant) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x1EU)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 48ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa_arena = make_arena_or_fail(*res, quiescer, 24U);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 8U);
+
+        // Red control: ring capacity 1032 < swa_window_size(1024) + nt(8) + swa_block_tokens(8)
+        // == 1040 MUST be rejected deterministically with WARP_ERR_INVALID_ARG!
+        PrefixCacheConfig tight_cfg{};
+        tight_cfg.swa_layers = 1;
+        tight_cfg.global_layers = 1;
+        tight_cfg.swa_window_size = 1024;
+        tight_cfg.swa_block_tokens = 8;
+        tight_cfg.global_block_tokens = 64;
+        tight_cfg.swa_ring_capacity_tokens = 1032;
+        tight_cfg.enabled = true;
+
+        PrefixCache tight_cache(tight_cfg, swa_arena, global_arena);
+        EXPECT_TRUE(tight_cache.supports_speculative_nt(1));
+        EXPECT_FALSE(tight_cache.supports_speculative_nt(2));
+        EXPECT_FALSE(tight_cache.supports_speculative_nt(8));
+
+        SequenceKvState seq{};
+        SpeculativeKvSnapshot snap{};
+        EXPECT_EQ(tight_cache.allocate_speculative_range(seq, 0, 8, snap), WARP_ERR_INVALID_ARG);
+        EXPECT_FALSE(snap.active);
+        EXPECT_EQ(tight_cache.allocate_speculative_range(seq, 1024, 8, snap), WARP_ERR_INVALID_ARG);
+        EXPECT_FALSE(snap.active);
+        EXPECT_EQ(swa_arena.live_blocks(), 0U);
+        EXPECT_EQ(global_arena.live_blocks(), 0U);
+
+        // Invalid rollback bounds also rejected cleanly.
+        EXPECT_EQ(tight_cache.rollback_range(seq, snap, 1), WARP_ERR_INVALID_ARG);
+
+        // Safe ring at exact minimum (1040 == 1024 + 8 + 8) accepts nt == 8 cleanly.
+        PrefixCacheConfig min_safe_cfg = tight_cfg;
+        min_safe_cfg.swa_ring_capacity_tokens = 1040;
+        PrefixCache safe_cache(min_safe_cfg, swa_arena, global_arena);
+        EXPECT_TRUE(safe_cache.supports_speculative_nt(8));
+        ASSERT_EQ(safe_cache.allocate_speculative_range(seq, 1024, 8, snap), WARP_OK);
+        EXPECT_TRUE(snap.active);
+        EXPECT_EQ(safe_cache.rollback_range(seq, snap, 1023), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(safe_cache.rollback_range(seq, snap, 1033), WARP_ERR_INVALID_ARG);
+        ASSERT_EQ(safe_cache.rollback_range(seq, snap, 1024), WARP_OK);
+        EXPECT_EQ(swa_arena.live_blocks(), 0U);
+        EXPECT_EQ(global_arena.live_blocks(), 0U);
+
+        safe_cache.release_sequence(seq);
+        safe_cache.clear();
+    }
+    driver.expect_zero_leaks();
+}
+
 } // namespace
 } // namespace warp::scheduler

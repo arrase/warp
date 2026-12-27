@@ -31,6 +31,10 @@ from warp_golden.moe_oracle import (
     DEFAULT_MOE_SEED,
     generate_moe_ref_package,
 )
+from warp_golden.mtp_oracle import (
+    DEFAULT_MTP_DRAFT_STEPS,
+    capture_mtp_trace_package,
+)
 from warp_golden.package import (
     DEFAULT_EMBED_ROWS,
     DEFAULT_QAT_REPO_ID,
@@ -85,7 +89,7 @@ def _add_capture_runner_eval_parser(
     eval_cap.add_argument(
         "--layers",
         default=None,
-        help="Comma-separated layer indices to capture when stage traces are enabled (e.g. '0,5,47').",
+        help="Comma-separated layer indices or 'all' when stage traces are enabled (e.g. '0,5,29' or 'all').",
     )
     eval_cap.add_argument(
         "--token-ids",
@@ -114,6 +118,71 @@ def _add_capture_runner_eval_parser(
         "--no-stage-traces",
         action="store_true",
         help="Omit embed_out, layers.{i}.out, and lm_head_logits for compact long-sequence eval oracles.",
+    )
+    eval_cap.add_argument(
+        "--device",
+        choices=("cpu", "cuda"),
+        default="cpu",
+        help="Execution device ('cpu' pure-NumPy or 'cuda' layer-streamed PyTorch).",
+    )
+
+
+def _add_capture_mtp_trace_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    mtp_cap = subparsers.add_parser(
+        "capture-mtp-trace",
+        help="Capture Gemma 4 FROZEN_KV_MTP assistant recurrent draft trace over real target KV.",
+    )
+    mtp_cap.add_argument(
+        "--target",
+        type=Path,
+        required=True,
+        help="Local Hugging Face target model safetensors checkpoint directory.",
+    )
+    mtp_cap.add_argument(
+        "--assistant",
+        type=Path,
+        required=True,
+        help="Local Hugging Face assistant model safetensors checkpoint directory.",
+    )
+    mtp_cap.add_argument(
+        "--output",
+        default="",
+        help=_HELP_OUTPUT_DIR,
+    )
+    mtp_cap.add_argument(
+        "--repo-id",
+        default="",
+        help=_HELP_REPO_ID,
+    )
+    mtp_cap.add_argument(
+        "--revision",
+        default="",
+        help=_HELP_REVISION_LOCAL,
+    )
+    mtp_cap.add_argument(
+        "--token-ids",
+        default=None,
+        help="Comma-separated prompt token IDs (defaults to the pinned 64-token Gemma 4 prompt).",
+    )
+    mtp_cap.add_argument(
+        "--tokens-file",
+        type=Path,
+        default=None,
+        help="Path to a JSON integer array or comma/whitespace-separated token IDs file.",
+    )
+    mtp_cap.add_argument(
+        "--num-draft-steps",
+        type=int,
+        default=DEFAULT_MTP_DRAFT_STEPS,
+        help="Number of recurrent FROZEN_KV_MTP draft steps to trace (default 7).",
+    )
+    mtp_cap.add_argument(
+        "--device",
+        choices=("cpu", "cuda"),
+        default="cpu",
+        help="Execution device ('cpu' pure-NumPy or 'cuda' layer-streamed PyTorch).",
     )
 
 
@@ -222,6 +291,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     _add_capture_runner_eval_parser(subparsers)
+    _add_capture_mtp_trace_parser(subparsers)
 
     gen_attn = subparsers.add_parser(
         "generate-attn",
@@ -406,6 +476,14 @@ def _load_tokens_file(path: Path) -> list[int]:
         raise GoldenError(f"invalid integer token ID in --tokens-file '{path}'") from exc
 
 
+def _parse_layers_arg(raw: str | None) -> list[int] | str | None:
+    if raw is None:
+        return None
+    if raw.strip().lower() == "all":
+        return "all"
+    return _parse_int_csv(raw, "--layers")
+
+
 def _run_capture_runner_eval(args: argparse.Namespace) -> None:
     if args.token_ids is not None and args.tokens_file is not None:
         raise GoldenError("--token-ids and --tokens-file are mutually exclusive")
@@ -420,13 +498,36 @@ def _run_capture_runner_eval(args: argparse.Namespace) -> None:
         output_dir=output_dir,
         repo_id=args.repo_id,
         revision=args.revision,
-        layers=_parse_int_csv(args.layers, "--layers"),
+        layers=_parse_layers_arg(args.layers),
         token_ids=tokens,
         min_tokens=args.min_tokens,
         max_logit_rows=args.max_logit_rows,
         capture_stage_traces=not args.no_stage_traces,
+        device=args.device,
     )
     print(f"captured runner eval golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
+def _run_capture_mtp_trace(args: argparse.Namespace) -> None:
+    if args.token_ids is not None and args.tokens_file is not None:
+        raise GoldenError("--token-ids and --tokens-file are mutually exclusive")
+    tokens = (
+        _load_tokens_file(args.tokens_file)
+        if args.tokens_file is not None
+        else _parse_int_csv(args.token_ids, "--token-ids")
+    )
+    output_dir = _resolve_output_dir(args.output)
+    manifest = capture_mtp_trace_package(
+        target_dir=args.target,
+        assistant_dir=args.assistant,
+        output_dir=output_dir,
+        repo_id=args.repo_id,
+        revision=args.revision,
+        token_ids=tokens,
+        num_draft_steps=args.num_draft_steps,
+        device=args.device,
+    )
+    print(f"captured MTP trace golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
 
 
 def _run_generate_attn(args: argparse.Namespace) -> None:
@@ -492,6 +593,7 @@ def run_cli(argv: list[str]) -> int:
         "extract-qat": _run_extract_qat,
         "capture-activations": _run_capture_activations,
         "capture-runner-eval": _run_capture_runner_eval,
+        "capture-mtp-trace": _run_capture_mtp_trace,
         "verify": _run_verify,
     }
     try:

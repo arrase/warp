@@ -329,10 +329,16 @@ Result<LayoutPlan> plan_gemma4_moe(const ConvertOptions& options, const Safetens
     meta_inputs.pipeline = "A";
     meta_inputs.embed_placement = options.mxfp8_lm_head ? "pinned_ram" : "vram";
     meta_inputs.capabilities = nlohmann::json{
-        {"chat", true},     {"tools", true},
-        {"thinking", true}, {"structured_outputs", true},
-        {"vision", false},  {"audio", false},
-        {"moe", true},      {"tie_word_embeddings", cfg.tie_word_embeddings},
+        {"chat", true},
+        {"tools", true},
+        {"thinking", true},
+        {"structured_outputs", true},
+        {"vision", false},
+        {"audio", false},
+        {"moe", true},
+        {"mtp", !options.drafter_dir.empty()},
+        {"suffix_drafter", true},
+        {"tie_word_embeddings", cfg.tie_word_embeddings},
     };
 
     LayoutPlan plan;

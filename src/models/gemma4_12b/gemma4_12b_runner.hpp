@@ -102,10 +102,38 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] uint64_t persistent_scratch_bytes() const noexcept override {
         return weights_->persistent_scratch_bytes();
     }
-    void on_weights_parked() noexcept override { weights_parked_ = true; }
+    void invalidate_graphs() noexcept override {
+        if (auto* d = weights_->drafter(); d != nullptr) {
+            d->invalidate_graphs();
+        }
+    }
+    void on_weights_parked() noexcept override {
+        weights_parked_ = true;
+        if (auto* d = weights_->drafter(); d != nullptr && d->is_ready()) {
+            drafter_was_enabled_before_park_ = true;
+            (void)d->set_enabled(false);
+        }
+    }
     [[nodiscard]] warp_status_t on_weights_reactivated() noexcept override {
+        if (drafter_was_enabled_before_park_) {
+            if (auto* d = weights_->drafter(); d != nullptr) {
+                if (const warp_status_t st = d->set_enabled(true); st != WARP_OK) {
+                    return st;
+                }
+            }
+        }
+        drafter_was_enabled_before_park_ = false;
         weights_parked_ = false;
         return WARP_OK;
+    }
+    [[nodiscard]] scheduler::TargetFrozenKvViews target_frozen_kv_views() const noexcept override {
+        return weights_->target_frozen_kv_views();
+    }
+    [[nodiscard]] speculative::NeuralDrafter* neural_drafter() noexcept override {
+        return weights_->drafter();
+    }
+    [[nodiscard]] uint64_t vram_drafter_bytes() const noexcept override {
+        return (weights_->drafter() != nullptr) ? weights_->drafter()->vram_bytes() : 0ULL;
     }
 
   private:
@@ -121,6 +149,7 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     std::unique_ptr<Gemma4_12bWeights> weights_;
     scheduler::SchedulerConfig current_cfg_{};
     bool weights_parked_ = false;
+    bool drafter_was_enabled_before_park_ = false;
 
     int max_chunk_tokens_ = 512;
     int max_decode_rows_ = 4;

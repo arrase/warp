@@ -254,6 +254,11 @@ warp_status_t Gemma4_12bBackend::prepare_for_capture(int max_decode_rows, int ma
         }
         prepared_w4a16_m_ = target_m;
     }
+    if (auto* d = weights_->drafter(); d != nullptr && d->is_ready()) {
+        if (const warp_status_t st = d->prepare_for_capture(max_kv_len, stream); st != WARP_OK) {
+            return st;
+        }
+    }
     return WARP_OK;
 }
 
@@ -634,10 +639,16 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
         const kernels::WarpElemDType next_norm_dtype =
             has_next_layer ? layers[static_cast<size_t>(l + 1)].input_layernorm_dtype
                            : weights_->final_norm_dtype();
+        const bool direct_final_norm_tap =
+            !has_next_layer && (args.d_final_norm_out_optional != nullptr) &&
+            ((reinterpret_cast<uintptr_t>(args.d_final_norm_out_optional) & 255U) == 0U);
+        __nv_bfloat16* next_out =
+            direct_final_norm_tap ? reinterpret_cast<__nv_bfloat16*>(args.d_final_norm_out_optional)
+                                  : d_norm_bf16_;
 
         if (const warp_status_t st = kernels::residual_add_rmsnorm_scale_next_norm(
                 d_residual_, d_o_out_, lw.post_ffw_norm_w, lw.post_ffw_norm_dtype, lw.layer_scalar,
-                lw.layer_scalar_dtype, next_norm_w, next_norm_dtype, d_norm_bf16_, m,
+                lw.layer_scalar_dtype, next_norm_w, next_norm_dtype, next_out, m,
                 mc.dims.hidden_size, mc.norm.rms_norm_eps, stream);
             st != WARP_OK) {
             return st;
@@ -651,8 +662,23 @@ warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRun
         }
     }
 
-    return forward_lm_head_rows(reinterpret_cast<const uint16_t*>(d_norm_bf16_), m, d_logits_out,
-                                stream);
+    const uint16_t* lm_head_in = reinterpret_cast<const uint16_t*>(d_norm_bf16_);
+    if (args.d_final_norm_out_optional != nullptr) {
+        if ((reinterpret_cast<uintptr_t>(args.d_final_norm_out_optional) & 255U) == 0U) {
+            lm_head_in = args.d_final_norm_out_optional;
+        } else {
+            const size_t norm_bytes = static_cast<size_t>(m) *
+                                      static_cast<size_t>(mc.dims.hidden_size) * sizeof(uint16_t);
+            if (const cudaError_t err =
+                    cudaMemcpyAsync(args.d_final_norm_out_optional, d_norm_bf16_, norm_bytes,
+                                    cudaMemcpyDeviceToDevice, stream);
+                err != cudaSuccess) {
+                return cuda_to_warp(err);
+            }
+        }
+    }
+
+    return forward_lm_head_rows(lm_head_in, m, d_logits_out, stream);
 }
 
 warp_status_t Gemma4_12bBackend::forward_lm_head_rows(const uint16_t* d_norm_bf16, int64_t rows,
@@ -718,10 +744,28 @@ warp_status_t Gemma4_12bBackend::reconfigure(const scheduler::SchedulerConfig& n
     const size_t old_global_max = weights_->global_kv_arena().max_pages();
     const int prev_max_context = max_context_tokens_;
 
+    auto* drafter = weights_->drafter();
+    if (new_cfg.speculative == WARP_SPECULATIVE_ENABLED && drafter == nullptr) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    const bool want_drafter =
+        (drafter != nullptr) && (new_cfg.speculative == WARP_SPECULATIVE_AUTO ||
+                                 new_cfg.speculative == WARP_SPECULATIVE_ENABLED);
+    const bool had_drafter = (drafter != nullptr) && drafter->is_ready();
+
+    if (!weights_parked_ && had_drafter && !want_drafter) {
+        if (const warp_status_t dr_st = drafter->set_enabled(false); dr_st != WARP_OK) {
+            return dr_st;
+        }
+    }
+
     if (const warp_status_t st =
             weights_->reconfigure(new_cfg.max_context_tokens, new_swa_max_pages,
                                   new_global_max_pages, new_cfg.max_chunk_tokens);
         st != WARP_OK) {
+        if (!weights_parked_ && had_drafter && !want_drafter) {
+            (void)drafter->set_enabled(true);
+        }
         return st;
     }
 
@@ -737,6 +781,9 @@ warp_status_t Gemma4_12bBackend::reconfigure(const scheduler::SchedulerConfig& n
             (void)weights_->reconfigure(old_cfg.max_context_tokens, old_swa_max, old_global_max,
                                         old_cfg.max_chunk_tokens);
             (void)alloc_scratch_buffers(old_cfg);
+            if (!weights_parked_ && had_drafter && !want_drafter) {
+                (void)drafter->set_enabled(true);
+            }
             return sc_st;
         }
         if (new_cfg.max_chunk_tokens != old_cfg.max_chunk_tokens) {
@@ -753,7 +800,22 @@ warp_status_t Gemma4_12bBackend::reconfigure(const scheduler::SchedulerConfig& n
             (void)weights_->reconfigure(old_cfg.max_context_tokens, old_swa_max, old_global_max,
                                         old_cfg.max_chunk_tokens);
             (void)alloc_scratch_buffers(old_cfg);
+            if (!weights_parked_ && had_drafter && !want_drafter) {
+                (void)drafter->set_enabled(true);
+            }
             return prep_st;
+        }
+    }
+
+    if (weights_parked_) {
+        drafter_was_enabled_before_park_ = want_drafter;
+    } else if (want_drafter && !drafter->is_ready()) {
+        if (const warp_status_t dr_st = drafter->set_enabled(true); dr_st != WARP_OK) {
+            max_context_tokens_ = prev_max_context;
+            (void)weights_->reconfigure(old_cfg.max_context_tokens, old_swa_max, old_global_max,
+                                        old_cfg.max_chunk_tokens);
+            (void)alloc_scratch_buffers(old_cfg);
+            return dr_st;
         }
     }
 

@@ -2,8 +2,10 @@
 
 #include "warp.h"
 #include "warp/attn/attn_types.hpp"
+#include "warp/kernels/elementwise.hpp"
 #include "warp/sampling/sampling_types.hpp"
 #include "warp/scheduler/scheduler_types.hpp"
+#include "warp/speculative/neural_drafter.hpp"
 #include "warp/vmm_arenas.hpp"
 #include "warp/warp_vocab.hpp"
 
@@ -58,7 +60,20 @@ struct DecodeRunArgs {
     int global_layer_stride_entries = 0;
     int total_rows = 0;
     int max_kv_len = 0;
+    uint16_t* d_final_norm_out_optional = nullptr;
     const RunnerTraceHooks* trace_hooks = nullptr;
+};
+
+struct TargetFrozenKvViews {
+    const uint16_t* d_embed_table = nullptr;
+    float embed_scale = 1.0F;
+    int vocab_size = 0;
+    int hidden_size = 0;
+    int last_swa_group_idx = -1;
+    int last_global_group_idx = -1;
+    const uint16_t* d_last_global_k_norm_w = nullptr;
+    warp::kernels::RopeTab swa_rope_tab{};
+    warp::kernels::RopeTab global_rope_tab{};
 };
 
 // Model-agnostic Pipe A execution backend consumed by SchedulerPipeA.
@@ -117,10 +132,25 @@ class PipeAModelBackend {
 
     [[nodiscard]] virtual std::vector<VirtualArena*> weight_arenas() { return {}; }
     [[nodiscard]] virtual uint64_t persistent_scratch_bytes() const noexcept { return 0ULL; }
+    virtual void invalidate_graphs() noexcept {}
     virtual void on_weights_parked() noexcept {
         // Default no-op hook for non-parkable backends.
     }
     [[nodiscard]] virtual warp_status_t on_weights_reactivated() noexcept { return WARP_OK; }
+    [[nodiscard]] virtual TargetFrozenKvViews target_frozen_kv_views() const noexcept { return {}; }
+    [[nodiscard]] virtual speculative::NeuralDrafter* neural_drafter() noexcept { return nullptr; }
+    [[nodiscard]] virtual warp_status_t on_slots_committed(int committed_tokens_total,
+                                                           cudaStream_t stream) noexcept {
+        (void)committed_tokens_total;
+        (void)stream;
+        return WARP_OK;
+    }
+    [[nodiscard]] virtual warp::MoeArena* moe_arena() noexcept { return nullptr; }
+    [[nodiscard]] virtual uint64_t vram_moe_bytes() const noexcept { return 0ULL; }
+    [[nodiscard]] virtual uint32_t moe_hot_experts() const noexcept { return 0U; }
+    [[nodiscard]] virtual uint32_t moe_total_experts() const noexcept { return 0U; }
+    [[nodiscard]] virtual uint64_t vram_drafter_bytes() const noexcept { return 0ULL; }
+    virtual void fill_moe_metrics(EngineMetrics& out) const noexcept { (void)out; }
 
   protected:
     PipeAModelBackend() = default;

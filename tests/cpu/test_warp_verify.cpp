@@ -1355,5 +1355,130 @@ TEST(WarpVerifyMoeTest, PositiveAndNegativeInt4AndNvfp4MoeAudits) {
     }
 }
 
+TEST(WarpVerifyDrafterMtpTest, AuditsDrafterMtpAlignmentFootprintMetadataAndScales) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto base_dir = tmp.path / "gemma4_base";
+    write_synthetic_gemma4_checkpoint(base_dir, build_synthetic_gemma4_tensors(), false);
+    const auto drafter_dir = tmp.path / "gemma4_drafter";
+    write_synthetic_drafter_mtp_checkpoint(drafter_dir, build_synthetic_drafter_mtp_tensors());
+
+    const auto int4_warp = tmp.path / "drafter_int4.warp";
+    {
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = int4_warp;
+        opts.drafter_dir = drafter_dir;
+        opts.num_threads = 2U;
+        const auto res = convert_hf_to_warp(opts);
+        ASSERT_TRUE(res.ok()) << res.error;
+        ASSERT_TRUE(verify_warp_file(int4_warp, VerifyOptions{.quick = true}).valid);
+        ASSERT_TRUE(verify_warp_file(int4_warp, VerifyOptions{.quick = false}).valid);
+    }
+
+    auto wf_res = WarpFile::open(int4_warp);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    const WarpFile& wf = *wf_res.value;
+    auto idx_res = wf.load_tensor_index();
+    ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+    const WarpTensorDesc* lm_head = idx_res.value->find("drafter.mtp.lm_head.weight");
+    const WarpTensorDesc* pre_proj = idx_res.value->find("drafter.mtp.pre_projection.weight");
+    ASSERT_NE(lm_head, nullptr);
+    ASSERT_NE(pre_proj, nullptr);
+
+    auto orig_drafter_res = wf.read_section_bytes(kSectionDrafterMtp);
+    ASSERT_TRUE(orig_drafter_res.ok()) << orig_drafter_res.error;
+    const std::vector<std::byte>& orig_drafter = *orig_drafter_res.value;
+
+    // 1. Red control: inject 0xFF (UE8M0 NaN) into drafter.mtp.lm_head.weight scales (both active
+    //    and padded tail bytes, with recomputed SHA-256) -> passes quick, FAILS full!
+    for (const uint64_t rel_off : {0ULL, lm_head->scales_size - 1ULL}) {
+        std::vector<std::byte> bad_dr = orig_drafter;
+        bad_dr[static_cast<size_t>(lm_head->scales_offset + rel_off)] =
+            static_cast<std::byte>(kWarpMxfp8ScaleNaN);
+        const auto p = tmp.path / ("drafter_mxfp8_0xff_" + std::to_string(rel_off) + ".warp");
+        rewrite_warp_replacing_section(int4_warp, p, kSectionDrafterMtp, bad_dr);
+
+        EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("0xFF"), std::string::npos) << full.errors[0];
+        EXPECT_NE(full.errors[0].find("drafter.mtp.lm_head.weight"), std::string::npos)
+            << full.errors[0];
+    }
+
+    // 2. Red control: inject non-finite F16 scale (NaN 0x7E00 and +Inf 0x7C00) into INT4_SYM_G32
+    //    drafter tensor scales (with recomputed SHA-256) -> passes quick, FAILS full!
+    for (const uint16_t bad_f16 : {uint16_t{0x7C00U}, uint16_t{0x7E00U}}) {
+        std::vector<std::byte> bad_dr = orig_drafter;
+        std::memcpy(bad_dr.data() + pre_proj->scales_offset, &bad_f16, sizeof(bad_f16));
+        const auto p = tmp.path / ("drafter_int4_bad_f16_" + std::to_string(bad_f16) + ".warp");
+        rewrite_warp_replacing_section(int4_warp, p, kSectionDrafterMtp, bad_dr);
+
+        EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("non-finite F16 scale"), std::string::npos) << full.errors[0];
+        EXPECT_NE(full.errors[0].find("drafter.mtp.pre_projection.weight"), std::string::npos)
+            << full.errors[0];
+    }
+
+    // 3. Red control: mismatched meta["footprint"]["drafter/mtp"] -> FAILS quick & full!
+    auto meta_text = wf.read_section_text("meta");
+    ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+    const nlohmann::json base_meta = nlohmann::json::parse(*meta_text.value);
+    auto run_bad_meta = [&](std::string_view tag, std::string_view expected_substr,
+                            const std::function<void(nlohmann::json&)>& mutate) {
+        nlohmann::json mutated = base_meta;
+        mutate(mutated);
+        uint64_t meta_size = 0ULL;
+        std::string text;
+        for (int iter = 0; iter < 8; ++iter) {
+            mutated["footprint"]["meta"] = meta_size;
+            text = mutated.dump(2) + "\n";
+            if (text.size() == meta_size) {
+                break;
+            }
+            meta_size = text.size();
+        }
+        ASSERT_EQ(text.size(), meta_size) << tag;
+        const auto p = tmp.path / ("drafter_bad_meta_" + std::string(tag) + ".warp");
+        rewrite_warp_replacing_section(int4_warp, p, "meta",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid) << tag;
+        ASSERT_FALSE(rep.errors.empty()) << tag;
+        EXPECT_NE(rep.errors[0].find(expected_substr), std::string::npos)
+            << tag << ": " << rep.errors[0];
+    };
+
+    run_bad_meta("footprint_mismatch", "footprint size mismatch", [](nlohmann::json& m) {
+        const std::string key(kSectionDrafterMtp);
+        m["footprint"][key] = m["footprint"][key].get<uint64_t>() + 1ULL;
+    });
+    run_bad_meta("missing_drafter_obj", "meta section 'drafter'",
+                 [](nlohmann::json& m) { m.erase("drafter"); });
+    run_bad_meta("caps_mtp_false", "capabilities.mtp",
+                 [](nlohmann::json& m) { m["capabilities"]["mtp"] = false; });
+    // 4. Red control: non-INT4 body_codec ("FP8") in meta["drafter"] MUST be rejected!
+    run_bad_meta("non_int4_body_codec", "drafter.body_codec",
+                 [](nlohmann::json& m) { m["drafter"]["body_codec"] = "FP8"; });
+
+    // 5. Red control: drafter/mtp section with ALIGN_4K alignment -> FAILS verification!
+    {
+        const auto p = tmp.path / "drafter_align4k.warp";
+        auto w = WarpWriter::create(p, WarpArchId::GEMMA4_UNIFIED);
+        ASSERT_TRUE(w.ok()) << w.error;
+        const std::vector<std::byte> payload(kWarpAlign4K, std::byte{0x11});
+        ASSERT_TRUE(w.value->write_section(kSectionDrafterMtp, kWarpAlign4K, payload).ok());
+        ASSERT_TRUE(w.value->finalize().ok());
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("ALIGN_2M"), std::string::npos) << rep.errors[0];
+    }
+}
+
 } // namespace
 } // namespace warp

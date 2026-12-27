@@ -42,15 +42,22 @@ parse_classify_question_type(std::string_view text) noexcept;
 reasoning_effort_name(warp::sampling::ReasoningEffort effort) noexcept;
 [[nodiscard]] std::optional<warp::sampling::ReasoningEffort>
 parse_reasoning_effort(std::string_view text) noexcept;
+[[nodiscard]] std::string_view speculative_mode_name(warp_speculative_mode_t mode) noexcept;
+[[nodiscard]] std::optional<warp_speculative_mode_t>
+parse_speculative_mode(std::string_view text) noexcept;
+[[nodiscard]] std::optional<uint64_t> parse_byte_size(std::string_view text) noexcept;
 
 struct EvalRuntimeConfig {
     std::vector<int> chunk_sizes = {512};
+    int ref_chunk_size = 0;
     int lm_head_micro_batch = 64;
     int max_context = 32768;
     int device_index = 0;
     bool tied_bf16_lm_head = false;
     std::optional<bool> prefix_cache_override = std::nullopt;
     bool no_cuda_graphs = false;
+    warp_speculative_mode_t speculative = WARP_SPECULATIVE_AUTO;
+    uint64_t moe_vram_budget_bytes = 0ULL;
 };
 
 struct EvalGateThresholds {

@@ -33,6 +33,7 @@ from warp_bench.bench_suite import (
     read_warp_model_id,
 )
 from warp_bench.nvml_helper import (
+    HostRamPeakPoller,
     NvmlMonitor,
     PollSummary,
     VramPeakPoller,
@@ -40,6 +41,9 @@ from warp_bench.nvml_helper import (
     is_throttled,
 )
 from warp_bench.sse_client import HttpStatusError, KeepAliveHttpClient, StreamMetrics
+
+GEMMA4_26B_MODEL_ID = "gemma4:26b-a4b-it-qat"
+SPECULATIVE_MODES = ("auto", "enabled", "suffix_only", "disabled")
 
 L3_VALID_CASES = (
     "pp512",
@@ -49,6 +53,38 @@ L3_VALID_CASES = (
     "tg128_b1_llg_json",
     "tg128_b1_llg_tools",
 )
+L3_GEMMA4_12B_SPEC_CASES = (
+    "tg256_b1_prose_mtp",
+    "tg256_b1_code_mtp",
+    "tg256_b4_prose_mtp",
+    "tg256_b4_code_mtp",
+    "tg128_b1_llg_json_mtp",
+    "tg128_b1_llg_tools_mtp",
+)
+L3_GEMMA4_12B_ALL_CASES = (*L3_VALID_CASES, *L3_GEMMA4_12B_SPEC_CASES)
+
+L3_GEMMA4_26B_NON_MTP_CASES = (
+    "pp512",
+    "pp4096",
+    "pp32768",
+    "tg128_b1",
+    "tg128_b2",
+)
+L3_GEMMA4_26B_SPEC_CASES = (
+    "tg256_b1_prose_mtp",
+    "tg256_b1_code_mtp",
+    "tg256_b2_code_mtp",
+    "tg128_b1_llg_json_mtp",
+    "tg128_b1_llg_tools_mtp",
+)
+L3_GEMMA4_26B_VALID_CASES = (*L3_GEMMA4_26B_NON_MTP_CASES, *L3_GEMMA4_26B_SPEC_CASES)
+L3_GEMMA4_26B_ALL_CASES = (
+    *L3_GEMMA4_26B_VALID_CASES,
+    "tg256_b2_prose_mtp",
+    "tg128_b1_llg_json",
+    "tg128_b1_llg_tools",
+)
+
 PPLX_DECIDER_MODEL_ID = "pplx-decider:4b"
 L3_PPLX_VALID_CASES = (
     "classify_short_noul",
@@ -66,6 +102,12 @@ L3_TTFT_OVERHEAD_LIMIT_MS = 1.5
 # Derived from benchmarks/baselines/rtx5060ti_16g/l2_gemma4_12b.json (Option A MXFP8 lm_head + INT4 dense).
 GEMMA4_12B_ACTIVE_WEIGHT_BYTES = 7_169_384_293
 GEMMA4_12B_KV_BYTES_PER_TOKEN = 335_504
+# Derived from src/models/gemma4_26b/gemma4_26b_weights.cu:
+# 30L dense INT4 + router BF16 + Gate B Tied BF16 lm_head + top-8 experts.
+GEMMA4_26B_ACTIVE_WEIGHT_BYTES = 3_226_482_688
+GEMMA4_26B_SWA_KV_BYTES_PER_TOKEN = 204_800
+GEMMA4_26B_GLOBAL_KV_BYTES_PER_TOKEN = 10_240
+GEMMA4_SWA_WINDOW = 1024
 # Derived from pplx-decider:4b.warp dense + readout VirtualArena weights (2.408 GiB).
 PPLX_DECIDER_ACTIVE_WEIGHT_BYTES = 2_585_356_288
 
@@ -73,8 +115,11 @@ _BYTES_PER_MIB = 1024.0 * 1024.0
 _MIN_OVERHEAD_BASE = 1e-12
 _HTTP_OK = 200
 _MIN_DECODE_TOKENS = 2
+_DEFAULT_GEN_TOKENS = 128
+_SPEC_GEN_TOKENS = 256
 _COLD_PROMPT_OVERHEAD_RESERVE = 34
 _STDERR_TAIL_BYTES = 2048
+_BYTE_SIZE_RE = re.compile(r"^\d+(?:[kmg]ib)?$", re.IGNORECASE)
 _UNIT_TOK_S = "tok/s"
 _UNIT_REQ_S = "req/s"
 _UNIT_Q_S = "q/s"
@@ -243,6 +288,154 @@ _LLG_TOOLS_DEFS: list[dict[str, Any]] = [
     },
 ]
 
+_PROSE_CORPUS_PROMPTS: tuple[str, ...] = (
+    (
+        "Write an in-depth technical design review of a replicated log-structured storage engine built on Raft "
+        "consensus. Cover the write-ahead log framing format, CRC32C checksum verification on recovery, leader "
+        "lease reads versus ReadIndex linearizability, snapshot transfer chunking over gRPC, and how LSM-tree "
+        "leveled compaction interacts with write stalls and p99 tail latency under mixed point-lookup and range-scan "
+        "workloads. Organize the review into clear technical subsections with concrete invariants."
+    ),
+    (
+        "Explain the GPU memory hierarchy and kernel scheduling tradeoffs for quantized large language model "
+        "inference on NVIDIA Blackwell architecture. Discuss how GDDR7 memory bandwidth bounds single-batch decode "
+        "while Tensor Core throughput bounds long-context prefill, how warp-specialized TMA pipelines hide global "
+        "memory latency behind shared-memory double buffering, why CUDA Graphs eliminate host launch overhead, "
+        "and how paged KV caches prevent external fragmentation while preserving coalesced memory accesses."
+    ),
+    (
+        "Provide a thorough engineering explanation of Linux virtual memory management for high-throughput "
+        "inference servers. Walk through four-level page table translation, TLB reach with 4 KiB pages versus "
+        "2 MiB huge pages, page fault overhead during cold mmap reads versus O_DIRECT asynchronous I/O with "
+        "io_uring, mlock memory pinning constraints under RLIMIT_MEMLOCK, and how NUMA-aware thread pinning "
+        "reduces cross-socket interconnect traffic during hybrid CPU-GPU execution."
+    ),
+    (
+        "Write a detailed technical analysis of speculative decoding for autoregressive transformers. Explain "
+        "how a lightweight multi-token prediction drafter proposes candidate continuations over frozen target "
+        "KV states, how lossless rejection sampling guarantees identical output distributions at temperature "
+        "greater than zero, why suffix-matching n-gram drafters accelerate structured code and repetitive edits, "
+        "and how online acceptance-rate adaptation chooses draft length K across varying batch sizes."
+    ),
+)
+
+_CODE_CORPUS_PROMPTS: tuple[str, ...] = (
+    (
+        "Refactor and extend the following C++20 lock-free single-producer single-consumer ring buffer to support "
+        "bulk push/pop spans, cache-line padding to prevent false sharing, and unit test cases verifying "
+        "acquire-release memory ordering:\n\n"
+        "```cpp\n"
+        "#include <atomic>\n"
+        "#include <cstddef>\n"
+        "#include <vector>\n\n"
+        "template <typename T>\n"
+        "class SpscRing {\n"
+        " public:\n"
+        "  explicit SpscRing(size_t capacity_pow2)\n"
+        "      : mask_(capacity_pow2 - 1), buf_(capacity_pow2) {}\n\n"
+        "  bool try_push(const T& item) {\n"
+        "    const size_t h = head_.load(std::memory_order_relaxed);\n"
+        "    const size_t next = (h + 1) & mask_;\n"
+        "    if (next == tail_.load(std::memory_order_acquire)) return false;\n"
+        "    buf_[h] = item;\n"
+        "    head_.store(next, std::memory_order_release);\n"
+        "    return true;\n"
+        "  }\n\n"
+        "  bool try_pop(T& out) {\n"
+        "    const size_t t = tail_.load(std::memory_order_relaxed);\n"
+        "    if (t == head_.load(std::memory_order_acquire)) return false;\n"
+        "    out = buf_[t];\n"
+        "    tail_.store((t + 1) & mask_, std::memory_order_release);\n"
+        "    return true;\n"
+        "  }\n\n"
+        " private:\n"
+        "  size_t mask_;\n"
+        "  std::vector<T> buf_;\n"
+        "  std::atomic<size_t> head_{0};\n"
+        "  std::atomic<size_t> tail_{0};\n"
+        "};\n"
+        "```\n"
+        "Write the complete updated C++20 header and a self-contained test harness."
+    ),
+    (
+        "Extend the following Python 3.12 asyncio token-bucket rate limiter with per-tenant quotas, monotonic "
+        "deadline cancellation, metrics export, and comprehensive pytest cases:\n\n"
+        "```python\n"
+        "from __future__ import annotations\n"
+        "import asyncio\n"
+        "import time\n"
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class TokenBucket:\n"
+        "    rate_per_sec: float\n"
+        "    burst: float\n"
+        "    tokens: float = 0.0\n"
+        "    last_refill: float = 0.0\n\n"
+        "    def __post_init__(self) -> None:\n"
+        "        self.tokens = self.burst\n"
+        "        self.last_refill = time.monotonic()\n\n"
+        "    def _refill(self, now: float) -> None:\n"
+        "        elapsed = max(0.0, now - self.last_refill)\n"
+        "        self.tokens = min(self.burst, self.tokens + elapsed * self.rate_per_sec)\n"
+        "        self.last_refill = now\n\n"
+        "    async def acquire(self, cost: float = 1.0) -> None:\n"
+        "        while True:\n"
+        "            self._refill(time.monotonic())\n"
+        "            if self.tokens >= cost:\n"
+        "                self.tokens -= cost\n"
+        "                return\n"
+        "            wait_s = (cost - self.tokens) / self.rate_per_sec\n"
+        "            await asyncio.sleep(wait_s)\n"
+        "```\n"
+        "Provide the full typed implementation and pytest suite."
+    ),
+    (
+        "Complete and harden the following Python incremental HTTP/1.1 chunked-transfer SSE frame decoder to "
+        "handle split CRLF boundaries, chunk extensions, multi-line SSE data fields, and strict framing validation:\n\n"
+        "```python\n"
+        "from __future__ import annotations\n\n"
+        "class ChunkedSseDecoder:\n"
+        "    def __init__(self) -> None:\n"
+        "        self._buf = bytearray()\n"
+        "        self._events: list[bytes] = []\n"
+        "        self._done = False\n\n"
+        "    def feed(self, chunk: bytes) -> list[bytes]:\n"
+        "        self._buf.extend(chunk)\n"
+        "        out = list(self._events)\n"
+        "        self._events.clear()\n"
+        "        return out\n"
+        "```\n"
+        "Implement the complete state machine with clear error handling and unit tests covering split chunks."
+    ),
+    (
+        "Implement the missing `allocate`, `deallocate`, and `stats` methods of this C++20 fixed-size slab "
+        "allocator with 64-byte alignment, intrusive freelist, and double-free detection in debug builds:\n\n"
+        "```cpp\n"
+        "#include <cstddef>\n"
+        "#include <cstdint>\n"
+        "#include <memory>\n"
+        "#include <vector>\n\n"
+        "struct SlabStats {\n"
+        "  size_t capacity_slots = 0;\n"
+        "  size_t live_slots = 0;\n"
+        "  size_t peak_slots = 0;\n"
+        "};\n\n"
+        "class AlignedSlabPool {\n"
+        " public:\n"
+        "  AlignedSlabPool(size_t slot_bytes, size_t slot_count);\n"
+        "  void* allocate();\n"
+        "  void deallocate(void* ptr);\n"
+        "  SlabStats stats() const;\n"
+        " private:\n"
+        "  size_t stride_ = 0;\n"
+        "  size_t capacity_ = 0;\n"
+        "  std::vector<std::byte> storage_;\n"
+        "};\n"
+        "```\n"
+        "Write the full implementation plus unit tests verifying alignment, reuse, and exhaustion behavior."
+    ),
+)
+
 _PROM_METRIC_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(\S+)")
 _PROM_MODEL_LABEL_RE = re.compile(r'\bmodel="((?:\\.|[^"\\])*)"')
 _VMHWM_RE = re.compile(r"^VmHWM:\s+(\d+)\s+kB$")
@@ -258,6 +451,45 @@ class BenchStats:
 
 
 @dataclass(frozen=True)
+class Phase16MetricsSnapshot:
+    decode_steps: float = 0.0
+    spec_draft_tokens: float = 0.0
+    spec_accepted_tokens: float = 0.0
+    spec_verify_steps: float = 0.0
+    spec_suffix_hits: float = 0.0
+    spec_drafter_time_us: float = 0.0
+    moe_gpu_time_us: float = 0.0
+    moe_cpu_time_us: float = 0.0
+    moe_cold_experts: float = 0.0
+    vram_moe_bytes: float = 0.0
+    moe_hot_experts: float = 0.0
+    moe_total_experts: float = 0.0
+    pinned_ram_peak_bytes: float = 0.0
+    vram_weights_bytes: float = 0.0
+
+
+@dataclass(frozen=True)
+class Phase16CaseMetrics:
+    decode_steps: int = 0
+    spec_draft_tokens: int = 0
+    spec_accepted_tokens: int = 0
+    spec_verify_steps: int = 0
+    spec_suffix_hits: int = 0
+    spec_drafter_time_us: float = 0.0
+    tokens_per_verify_step: float | None = None
+    spec_acceptance_rate: float | None = None
+    drafter_ms_per_step: float | None = None
+    moe_gpu_time_us: float = 0.0
+    moe_cpu_time_us: float = 0.0
+    moe_cold_experts: int = 0
+    moe_gpu_pct: float | None = None
+    moe_cpu_pct: float | None = None
+    vram_moe_mib: float | None = None
+    moe_hot_experts: int | None = None
+    moe_total_experts: int | None = None
+
+
+@dataclass(frozen=True)
 class ServeBenchConfig:
     url: str | None = None
     warp_bin: Path | None = None
@@ -268,6 +500,8 @@ class ServeBenchConfig:
     api_key: str | None = None
     server_pid: int | None = None
     server_args: tuple[str, ...] = ()
+    speculative: str | None = None
+    moe_vram_budget: str | None = None
     startup_timeout_s: float = 180.0
     model_id: str | None = None
     cases: tuple[str, ...] | None = None
@@ -338,11 +572,28 @@ def compute_stats(samples: list[float]) -> BenchStats:
     )
 
 
-def default_l3_cases(model_id: str | None, *, has_extra_models: bool = False) -> tuple[str, ...]:
+def default_l3_cases(
+    model_id: str | None,
+    *,
+    has_extra_models: bool = False,
+    speculative: str | None = None,
+) -> tuple[str, ...]:
     """Return the default L3 case list for a target model."""
     if model_id == PPLX_DECIDER_MODEL_ID:
         return L3_PPLX_ALL_CASES if has_extra_models else L3_PPLX_VALID_CASES
+    if model_id == GEMMA4_26B_MODEL_ID:
+        return L3_GEMMA4_26B_NON_MTP_CASES if speculative == "disabled" else L3_GEMMA4_26B_VALID_CASES
+    if speculative in ("enabled", "suffix_only"):
+        return L3_GEMMA4_12B_ALL_CASES
     return L3_VALID_CASES
+
+
+def _valid_cases_for_model(model_id: str | None) -> tuple[str, ...]:
+    if model_id == PPLX_DECIDER_MODEL_ID:
+        return L3_PPLX_ALL_CASES
+    if model_id == GEMMA4_26B_MODEL_ID:
+        return L3_GEMMA4_26B_ALL_CASES
+    return L3_GEMMA4_12B_ALL_CASES
 
 
 def _split_raw_cases(csv: str) -> tuple[str, ...]:
@@ -357,11 +608,12 @@ def parse_l3_case_filter(
     *,
     model_id: str | None = None,
     has_extra_models: bool = False,
+    speculative: str | None = None,
 ) -> tuple[str, ...]:
     """Validate and normalize a comma-separated L3 case filter."""
-    valid_cases = L3_PPLX_ALL_CASES if model_id == PPLX_DECIDER_MODEL_ID else L3_VALID_CASES
+    valid_cases = _valid_cases_for_model(model_id)
     if not csv:
-        return default_l3_cases(model_id, has_extra_models=has_extra_models)
+        return default_l3_cases(model_id, has_extra_models=has_extra_models, speculative=speculative)
     seen: set[str] = set()
     for token in _split_raw_cases(csv):
         if token not in valid_cases:
@@ -468,6 +720,18 @@ def make_decode_prompt(*, nonce: int, slot: int, prompt_tokens: int = 128) -> st
     offset = (nonce * 17 + slot * 29) % n_words
     context = " ".join(_PROMPT_WORDS[(offset + i * 5) % n_words] for i in range(pad_words))
     return f"{instruction}\nReference terms: {context}."
+
+
+def make_prose_corpus_prompt(*, nonce: int, slot: int) -> str:
+    """Return a deterministic realistic technical prose prompt for speculative decode benchmarking."""
+    body = _PROSE_CORPUS_PROMPTS[(nonce + slot) % len(_PROSE_CORPUS_PROMPTS)]
+    return f"Technical review request #{nonce:06d} (stream {slot}). {body}"
+
+
+def make_code_corpus_prompt(*, nonce: int, slot: int) -> str:
+    """Return a deterministic realistic Python/C++ code prompt for speculative decode benchmarking."""
+    body = _CODE_CORPUS_PROMPTS[(nonce + slot) % len(_CODE_CORPUS_PROMPTS)]
+    return f"Engineering task #{nonce:06d} (stream {slot}). {body}"
 
 
 def _count_post_start_decode_tokens(item: StreamMetrics, t_dec_start: int) -> float:
@@ -678,6 +942,185 @@ def _find_metric_by_suffix(metrics: dict[str, float], *suffixes: str) -> float |
 def _extract_metric_by_suffix(metrics: dict[str, float], suffix: str) -> float:
     val = _find_metric_by_suffix(metrics, suffix)
     return val if val is not None else 0.0
+
+
+def _pick_model_or_engine_metric(
+    prom_text: str,
+    prom: dict[str, float],
+    *,
+    model_metric: str,
+    engine_metric: str | None,
+    model_id: str | None,
+) -> float:
+    if model_id:
+        labeled = parse_prometheus_model_metric(prom_text, model_metric, model_id)
+        if labeled is not None:
+            return labeled
+    if model_metric in prom:
+        return prom[model_metric]
+    if engine_metric is not None and engine_metric in prom:
+        return prom[engine_metric]
+    return 0.0
+
+
+def parse_phase16_metrics(prom_text: str, *, model_id: str | None = None) -> Phase16MetricsSnapshot:
+    """Parse Phase 16 speculative and MoE Prometheus counters/gauges from GET /metrics text."""
+    if not prom_text:
+        return Phase16MetricsSnapshot()
+    prom = parse_prometheus_metrics(prom_text)
+    decode_steps = _find_metric_by_suffix(prom, "decode_steps", "decode_steps_total") or 0.0
+    vram_moe_bytes = _pick_model_or_engine_metric(
+        prom_text,
+        prom,
+        model_metric="warp_model_vram_moe_bytes",
+        engine_metric="warp_engine_vram_moe_bytes",
+        model_id=model_id,
+    )
+    vram_weights_bytes = _pick_model_or_engine_metric(
+        prom_text,
+        prom,
+        model_metric="warp_model_vram_weights_bytes",
+        engine_metric="warp_engine_vram_weights_bytes",
+        model_id=model_id,
+    )
+    if vram_weights_bytes <= 0.0:
+        vram_weights_bytes = _extract_metric_by_suffix(prom, "vram_weights_bytes")
+    return Phase16MetricsSnapshot(
+        decode_steps=decode_steps,
+        spec_draft_tokens=prom.get("warp_engine_spec_draft_tokens_total", 0.0),
+        spec_accepted_tokens=prom.get("warp_engine_spec_accepted_tokens_total", 0.0),
+        spec_verify_steps=prom.get("warp_engine_spec_verify_steps_total", 0.0),
+        spec_suffix_hits=prom.get("warp_engine_spec_suffix_hits_total", 0.0),
+        spec_drafter_time_us=prom.get("warp_engine_spec_drafter_time_us_total", 0.0),
+        moe_gpu_time_us=prom.get("warp_engine_moe_gpu_time_us_total", 0.0),
+        moe_cpu_time_us=prom.get("warp_engine_moe_cpu_time_us_total", 0.0),
+        moe_cold_experts=prom.get("warp_engine_moe_cold_experts_total", 0.0),
+        vram_moe_bytes=vram_moe_bytes,
+        moe_hot_experts=_pick_model_or_engine_metric(
+            prom_text,
+            prom,
+            model_metric="warp_model_moe_hot_experts",
+            engine_metric=None,
+            model_id=model_id,
+        ),
+        moe_total_experts=_pick_model_or_engine_metric(
+            prom_text,
+            prom,
+            model_metric="warp_model_moe_total_experts",
+            engine_metric=None,
+            model_id=model_id,
+        ),
+        pinned_ram_peak_bytes=_extract_metric_by_suffix(prom, "pinned_ram_peak_bytes"),
+        vram_weights_bytes=vram_weights_bytes,
+    )
+
+
+def compute_phase16_metrics_delta(
+    before: Phase16MetricsSnapshot,
+    after: Phase16MetricsSnapshot,
+) -> Phase16CaseMetrics:
+    """Compute per-case speculative and MoE telemetry deltas between before/after /metrics scrapes."""
+    decode_steps = max(0, round(after.decode_steps - before.decode_steps))
+    draft_d = max(0.0, after.spec_draft_tokens - before.spec_draft_tokens)
+    accepted_d = max(0.0, after.spec_accepted_tokens - before.spec_accepted_tokens)
+    verify_d = max(0.0, after.spec_verify_steps - before.spec_verify_steps)
+    suffix_d = max(0.0, after.spec_suffix_hits - before.spec_suffix_hits)
+    drafter_us_d = max(0.0, after.spec_drafter_time_us - before.spec_drafter_time_us)
+    moe_gpu_us_d = max(0.0, after.moe_gpu_time_us - before.moe_gpu_time_us)
+    moe_cpu_us_d = max(0.0, after.moe_cpu_time_us - before.moe_cpu_time_us)
+    moe_cold_d = max(0, round(after.moe_cold_experts - before.moe_cold_experts))
+
+    tau = (1.0 + (accepted_d / verify_d)) if verify_d > 0.0 else None
+    accept_rate = (accepted_d / draft_d) if draft_d > 0.0 else None
+    drafter_ms = ((drafter_us_d / 1000.0) / verify_d) if verify_d > 0.0 else None
+
+    moe_total_us = moe_gpu_us_d + moe_cpu_us_d
+    moe_gpu_pct = ((moe_gpu_us_d / moe_total_us) * 100.0) if moe_total_us > 0.0 else None
+    moe_cpu_pct = ((moe_cpu_us_d / moe_total_us) * 100.0) if moe_total_us > 0.0 else None
+    vram_moe_mib = (after.vram_moe_bytes / _BYTES_PER_MIB) if after.vram_moe_bytes > 0.0 else None
+    moe_hot = round(after.moe_hot_experts) if after.moe_total_experts > 0.0 else None
+    moe_total = round(after.moe_total_experts) if after.moe_total_experts > 0.0 else None
+
+    return Phase16CaseMetrics(
+        decode_steps=decode_steps,
+        spec_draft_tokens=round(draft_d),
+        spec_accepted_tokens=round(accepted_d),
+        spec_verify_steps=round(verify_d),
+        spec_suffix_hits=round(suffix_d),
+        spec_drafter_time_us=drafter_us_d,
+        tokens_per_verify_step=tau,
+        spec_acceptance_rate=accept_rate,
+        drafter_ms_per_step=drafter_ms,
+        moe_gpu_time_us=moe_gpu_us_d,
+        moe_cpu_time_us=moe_cpu_us_d,
+        moe_cold_experts=moe_cold_d,
+        moe_gpu_pct=moe_gpu_pct,
+        moe_cpu_pct=moe_cpu_pct,
+        vram_moe_mib=vram_moe_mib,
+        moe_hot_experts=moe_hot,
+        moe_total_experts=moe_total,
+    )
+
+
+def _has_phase16_metrics(delta: Phase16CaseMetrics) -> bool:
+    return (
+        any(
+            val is not None
+            for val in (
+                delta.tokens_per_verify_step,
+                delta.spec_acceptance_rate,
+                delta.moe_gpu_pct,
+                delta.vram_moe_mib,
+                delta.moe_total_experts,
+            )
+        )
+        or delta.moe_cold_experts > 0
+    )
+
+
+def build_phase16_case_extras(
+    delta: Phase16CaseMetrics,
+    *,
+    vram_peak_mib: float,
+    rss_peak_mib: float,
+    vm_lck_peak_mib: float = 0.0,
+    force_include: bool = False,
+) -> dict[str, int | float] | None:
+    """Build optional L3 case 'extras' dictionary with speculative, MoE, and RAM/VRAM metrics."""
+    if not force_include and not _has_phase16_metrics(delta) and vm_lck_peak_mib <= 0.0:
+        return None
+    extras: dict[str, int | float] = {
+        "rss_peak_mib": rss_peak_mib,
+        "vram_peak_mib": vram_peak_mib,
+    }
+    if vm_lck_peak_mib > 0.0:
+        extras["vm_lck_peak_mib"] = vm_lck_peak_mib
+    if delta.tokens_per_verify_step is not None:
+        extras["tokens_per_verify_step"] = delta.tokens_per_verify_step
+        extras["spec_draft_tokens"] = delta.spec_draft_tokens
+        extras["spec_accepted_tokens"] = delta.spec_accepted_tokens
+        extras["spec_verify_steps"] = delta.spec_verify_steps
+        extras["spec_suffix_hits"] = delta.spec_suffix_hits
+    if delta.spec_acceptance_rate is not None:
+        extras["spec_acceptance_rate"] = delta.spec_acceptance_rate
+    if delta.drafter_ms_per_step is not None:
+        extras["drafter_ms_per_step"] = delta.drafter_ms_per_step
+    if delta.moe_gpu_pct is not None and delta.moe_cpu_pct is not None:
+        extras["moe_gpu_pct"] = delta.moe_gpu_pct
+        extras["moe_cpu_pct"] = delta.moe_cpu_pct
+    if delta.moe_cold_experts > 0 or delta.moe_total_experts is not None:
+        extras["moe_cold_experts"] = delta.moe_cold_experts
+    if delta.vram_moe_mib is not None:
+        extras["vram_moe_mib"] = delta.vram_moe_mib
+    if delta.moe_hot_experts is not None and delta.moe_total_experts is not None:
+        extras["moe_hot_experts"] = delta.moe_hot_experts
+        extras["moe_total_experts"] = delta.moe_total_experts
+    return extras
+
+
+async def scrape_phase16_metrics(client: KeepAliveHttpClient, *, model_id: str | None = None) -> Phase16MetricsSnapshot:
+    """Fetch GET /metrics and parse Phase 16 speculative and MoE counters/gauges."""
+    return parse_phase16_metrics(await scrape_prometheus_text(client), model_id=model_id)
 
 
 def read_warp_header_sha256(warp_path: Path) -> str | None:
@@ -953,6 +1396,10 @@ def _launch_warp_server(
         cmd.extend(["--model", str(extra_path.resolve())])
     if config.api_key:
         cmd.extend(["--api-key", config.api_key])
+    if config.speculative is not None:
+        cmd.extend(["--speculative", config.speculative])
+    if config.moe_vram_budget is not None:
+        cmd.extend(["--moe-vram-budget", config.moe_vram_budget])
     cmd.extend(config.server_args)
     # Explicit local binary invocation with validated arguments (no shell).
     proc = subprocess.Popen(  # noqa: S603
@@ -1015,8 +1462,9 @@ def _make_l3_case(  # noqa: PLR0913
     rss_peak_mib: float,
     mbu_pct: float | None = None,
     sla_limit: float | None = None,
+    extras: dict[str, int | float] | None = None,
 ) -> dict[str, Any]:
-    return {
+    case: dict[str, Any] = {
         "ddr_bw_pct": None,
         "direction": direction,
         "id": case_id,
@@ -1037,6 +1485,9 @@ def _make_l3_case(  # noqa: PLR0913
         "unit": unit,
         "vram_peak_mib": poll.vram_peak_mib,
     }
+    if extras:
+        case["extras"] = extras
+    return case
 
 
 @dataclass(frozen=True)
@@ -1048,32 +1499,127 @@ class _MbuQuery:
     gen_tokens: int
 
 
+@dataclass(frozen=True)
+class _DecodeCaseSpec:
+    key: str
+    batch_size: int
+    default_gen_tokens: int = _DEFAULT_GEN_TOKENS
+    corpus: str = "default"
+    is_mtp: bool = False
+
+
+_CHAT_PREFILL_CASES: dict[str, int] = {
+    "pp512": 512,
+    "pp4096": 4096,
+    "pp32768": 32768,
+}
+
+_CHAT_DECODE_CASES: dict[str, _DecodeCaseSpec] = {
+    "tg128_b1": _DecodeCaseSpec(key="tg128_b1", batch_size=1),
+    "tg128_b2": _DecodeCaseSpec(key="tg128_b2", batch_size=2),
+    "tg128_b4": _DecodeCaseSpec(key="tg128_b4", batch_size=4),
+    "tg256_b1_prose_mtp": _DecodeCaseSpec(
+        key="tg256_b1_prose_mtp",
+        batch_size=1,
+        default_gen_tokens=_SPEC_GEN_TOKENS,
+        corpus="prose",
+        is_mtp=True,
+    ),
+    "tg256_b1_code_mtp": _DecodeCaseSpec(
+        key="tg256_b1_code_mtp",
+        batch_size=1,
+        default_gen_tokens=_SPEC_GEN_TOKENS,
+        corpus="code",
+        is_mtp=True,
+    ),
+    "tg256_b2_prose_mtp": _DecodeCaseSpec(
+        key="tg256_b2_prose_mtp",
+        batch_size=2,
+        default_gen_tokens=_SPEC_GEN_TOKENS,
+        corpus="prose",
+        is_mtp=True,
+    ),
+    "tg256_b2_code_mtp": _DecodeCaseSpec(
+        key="tg256_b2_code_mtp",
+        batch_size=2,
+        default_gen_tokens=_SPEC_GEN_TOKENS,
+        corpus="code",
+        is_mtp=True,
+    ),
+    "tg256_b4_prose_mtp": _DecodeCaseSpec(
+        key="tg256_b4_prose_mtp",
+        batch_size=4,
+        default_gen_tokens=_SPEC_GEN_TOKENS,
+        corpus="prose",
+        is_mtp=True,
+    ),
+    "tg256_b4_code_mtp": _DecodeCaseSpec(
+        key="tg256_b4_code_mtp",
+        batch_size=4,
+        default_gen_tokens=_SPEC_GEN_TOKENS,
+        corpus="code",
+        is_mtp=True,
+    ),
+}
+
+_CHAT_LLG_CASES = frozenset(
+    {
+        "tg128_b1_llg_json",
+        "tg128_b1_llg_tools",
+        "tg128_b1_llg_json_mtp",
+        "tg128_b1_llg_tools_mtp",
+    }
+)
+
+
+_KNOWN_ACTIVE_WEIGHT_BYTES: dict[str, int] = {
+    GEMMA4_26B_MODEL_ID: GEMMA4_26B_ACTIVE_WEIGHT_BYTES,
+    DEFAULT_L2_MODEL_ID: GEMMA4_12B_ACTIVE_WEIGHT_BYTES,
+}
+
+
+def _resolve_active_weight_bytes(ctx: _RunContext, metrics_text: str) -> int:
+    if ctx.active_weight_bytes is not None:
+        return ctx.active_weight_bytes
+    if ctx.model_id in _KNOWN_ACTIVE_WEIGHT_BYTES:
+        return _KNOWN_ACTIVE_WEIGHT_BYTES[ctx.model_id]
+    if not metrics_text:
+        return 0
+    labeled = parse_prometheus_model_metric(metrics_text, "warp_model_vram_weights_bytes", ctx.model_id)
+    if labeled is not None and labeled > 0.0:
+        return int(labeled)
+    engine_weights = parse_prometheus_metrics(metrics_text).get("warp_engine_vram_weights_bytes", 0.0)
+    return int(engine_weights) if engine_weights > 0.0 else 0
+
+
+def _resolve_kv_bytes_per_seq(model_id: str, avg_ctx: int) -> int:
+    if model_id == DEFAULT_L2_MODEL_ID:
+        return avg_ctx * GEMMA4_12B_KV_BYTES_PER_TOKEN
+    if model_id == GEMMA4_26B_MODEL_ID:
+        swa_tokens = min(avg_ctx, GEMMA4_SWA_WINDOW)
+        return swa_tokens * GEMMA4_26B_SWA_KV_BYTES_PER_TOKEN + avg_ctx * GEMMA4_26B_GLOBAL_KV_BYTES_PER_TOKEN
+    return 0
+
+
 def _compute_model_mbu(
     ctx: _RunContext,
     query: _MbuQuery,
-    metrics_snapshot: dict[str, float],
+    metrics_text: str,
 ) -> float | None:
     if ctx.gddr7_bw_gbs <= 0.0 or query.tok_s_p50 <= 0.0 or query.batch_size <= 0:
         return None
-    weight_bytes = ctx.active_weight_bytes
-    if weight_bytes is None:
-        metric_weights = int(_extract_metric_by_suffix(metrics_snapshot, "vram_weights_bytes"))
-        if metric_weights > 0:
-            weight_bytes = metric_weights
-        elif ctx.model_id == DEFAULT_L2_MODEL_ID:
-            weight_bytes = GEMMA4_12B_ACTIVE_WEIGHT_BYTES
-    if not weight_bytes or weight_bytes <= 0:
+    weight_bytes = _resolve_active_weight_bytes(ctx, metrics_text)
+    if weight_bytes <= 0:
         return None
-
     avg_ctx = max(1, query.prompt_tokens + (query.gen_tokens // 2))
-    kv_per_seq = avg_ctx * GEMMA4_12B_KV_BYTES_PER_TOKEN if ctx.model_id == DEFAULT_L2_MODEL_ID else 0
+    kv_per_seq = _resolve_kv_bytes_per_seq(ctx.model_id, avg_ctx)
     return compute_decode_mbu_pct(query.tok_s_p50, ctx.gddr7_bw_gbs, weight_bytes, kv_per_seq, query.batch_size)
 
 
 def _resolve_case_mbu(
     ctx: _RunContext,
     query: _MbuQuery,
-    metrics_snapshot: dict[str, float],
+    metrics_text: str,
 ) -> float | None:
     if ctx.gddr7_bw_gbs <= 0.0 or query.tok_s_p50 <= 0.0:
         return None
@@ -1091,9 +1637,16 @@ def _resolve_case_mbu(
                     and base_p50 > 0.0
                     and base_bw > 0.0
                 ):
-                    return float(base_mbu) * (query.tok_s_p50 / float(base_p50)) * (base_bw / ctx.gddr7_bw_gbs)
+                    base_extras = base_case.get("extras")
+                    base_tau = base_extras.get("tokens_per_verify_step") if isinstance(base_extras, dict) else None
+                    base_step_tok_s = (
+                        float(base_p50) / float(base_tau)
+                        if isinstance(base_tau, (int, float)) and not isinstance(base_tau, bool) and base_tau > 1.0
+                        else float(base_p50)
+                    )
+                    return float(base_mbu) * (query.tok_s_p50 / base_step_tok_s) * (base_bw / ctx.gddr7_bw_gbs)
 
-    return _compute_model_mbu(ctx, query, metrics_snapshot)
+    return _compute_model_mbu(ctx, query, metrics_text)
 
 
 def _base_chat_payload(ctx: _RunContext, messages: list[dict[str, Any]], *, max_tokens: int) -> dict[str, Any]:
@@ -1111,39 +1664,59 @@ def _base_chat_payload(ctx: _RunContext, messages: list[dict[str, Any]], *, max_
     return payload
 
 
-async def _run_pp512_case(ctx: _RunContext) -> list[dict[str, Any]]:
+def _build_corpus_prompt(corpus: str, *, nonce: int, slot: int) -> str:
+    if corpus == "prose":
+        return make_prose_corpus_prompt(nonce=nonce, slot=slot)
+    if corpus == "code":
+        return make_code_corpus_prompt(nonce=nonce, slot=slot)
+    return make_decode_prompt(nonce=nonce, slot=slot)
+
+
+async def _run_prefill_case(ctx: _RunContext, prompt_len: int) -> list[dict[str, Any]]:
     await ctx.client.prewarm(1)
 
-    async def send_pp512(prompt: str) -> StreamMetrics:
+    async def send_prefill(prompt: str) -> StreamMetrics:
         return await ctx.client.stream_chat_completion(
             _base_chat_payload(ctx, [{"role": "user", "content": prompt}], max_tokens=1)
         )
 
     word_budget = await calibrate_cold_word_budget(
-        send_pp512,
-        target_tokens=512,
+        send_prefill,
+        target_tokens=prompt_len,
         warmup=ctx.warmup,
         next_nonce=ctx.next_nonce,
     )
 
+    p16_before = await scrape_phase16_metrics(ctx.client, model_id=ctx.model_id)
     tok_s_samples: list[float] = []
     ttft_samples: list[float] = []
-    with VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller:
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
         for _ in range(ctx.passes):
-            prompt = make_cold_prompt(512, nonce=ctx.next_nonce(), word_budget=word_budget)
-            metrics = await send_pp512(prompt)
-            prompt_toks = metrics.prompt_tokens if metrics.prompt_tokens > 0 else 512
+            prompt = make_cold_prompt(prompt_len, nonce=ctx.next_nonce(), word_budget=word_budget)
+            metrics = await send_prefill(prompt)
+            prompt_toks = metrics.prompt_tokens if metrics.prompt_tokens > 0 else prompt_len
             ttft_sec = max(metrics.ttft_ms / 1e3, _MIN_OVERHEAD_BASE)
             ttft_samples.append(metrics.ttft_ms)
             tok_s_samples.append(float(prompt_toks) / ttft_sec)
         poll = poller.stop()
+        ram_poll = ram_poller.stop()
 
-    prom = await scrape_prometheus_metrics(ctx.client)
-    pinned_mib = _extract_metric_by_suffix(prom, "pinned_ram_peak_bytes") / _BYTES_PER_MIB
-    rss_mib = read_proc_vm_hwm_mib(ctx.server_pid)
+    p16_after = await scrape_phase16_metrics(ctx.client, model_id=ctx.model_id)
+    delta = compute_phase16_metrics_delta(p16_before, p16_after)
+    pinned_mib = p16_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
+    extras = build_phase16_case_extras(
+        delta,
+        vram_peak_mib=poll.vram_peak_mib,
+        rss_peak_mib=ram_poll.rss_peak_mib,
+        vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
+        force_include=ctx.model_id == GEMMA4_26B_MODEL_ID,
+    )
     return [
         _make_l3_case(
-            case_id="l3_pp512_tok_s",
+            case_id=f"l3_pp{prompt_len}_tok_s",
             metric="prefill_throughput",
             unit=_UNIT_TOK_S,
             direction="higher_is_better",
@@ -1151,10 +1724,11 @@ async def _run_pp512_case(ctx: _RunContext) -> list[dict[str, Any]]:
             poll=poll,
             nvml_available=ctx.monitor.available,
             pinned_ram_peak_mib=pinned_mib,
-            rss_peak_mib=rss_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            extras=extras,
         ),
         _make_l3_case(
-            case_id="l3_pp512_ttft_ms",
+            case_id=f"l3_pp{prompt_len}_ttft_ms",
             metric="ttft",
             unit="ms",
             direction="lower_is_better",
@@ -1162,33 +1736,39 @@ async def _run_pp512_case(ctx: _RunContext) -> list[dict[str, Any]]:
             poll=poll,
             nvml_available=ctx.monitor.available,
             pinned_ram_peak_mib=pinned_mib,
-            rss_peak_mib=rss_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            extras=extras,
         ),
     ]
 
 
-async def _run_decode_batch_case(ctx: _RunContext, batch_size: int) -> list[dict[str, Any]]:
-    await ctx.client.prewarm(batch_size)
+async def _run_decode_case(ctx: _RunContext, spec: _DecodeCaseSpec) -> list[dict[str, Any]]:
+    await ctx.client.prewarm(spec.batch_size)
+    gen_tokens = spec.default_gen_tokens if ctx.max_tokens == _DEFAULT_GEN_TOKENS else ctx.max_tokens
 
     async def run_once() -> list[StreamMetrics]:
         nonce = ctx.next_nonce()
         payloads = [
             _base_chat_payload(
                 ctx,
-                [{"role": "user", "content": make_decode_prompt(nonce=nonce, slot=slot)}],
-                max_tokens=ctx.max_tokens,
+                [{"role": "user", "content": _build_corpus_prompt(spec.corpus, nonce=nonce, slot=slot)}],
+                max_tokens=gen_tokens,
             )
-            for slot in range(batch_size)
+            for slot in range(spec.batch_size)
         ]
         return list(await asyncio.gather(*(ctx.client.stream_chat_completion(p) for p in payloads)))
 
     for _ in range(ctx.warmup):
         await run_once()
 
+    p16_before = await scrape_phase16_metrics(ctx.client, model_id=ctx.model_id)
     tok_s_samples: list[float] = []
     itl_samples: list[float] = []
     prompt_tokens_observed = 128
-    with VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller:
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
         for _ in range(ctx.passes):
             batch_metrics = await run_once()
             tok_s_samples.append(compute_batch_decode_tok_s(batch_metrics))
@@ -1197,29 +1777,43 @@ async def _run_decode_batch_case(ctx: _RunContext, batch_size: int) -> list[dict
                     prompt_tokens_observed = item.prompt_tokens
             itl_samples.extend(collect_batch_decode_itl_ms(batch_metrics))
         poll = poller.stop()
+        ram_poll = ram_poller.stop()
 
     if not itl_samples:
         itl_samples = [0.0]
 
-    prom = await scrape_prometheus_metrics(ctx.client)
-    pinned_mib = _extract_metric_by_suffix(prom, "pinned_ram_peak_bytes") / _BYTES_PER_MIB
-    rss_mib = read_proc_vm_hwm_mib(ctx.server_pid)
+    prom_text = await scrape_prometheus_text(ctx.client)
+    p16_after = parse_phase16_metrics(prom_text, model_id=ctx.model_id)
+    delta = compute_phase16_metrics_delta(p16_before, p16_after)
+    pinned_mib = p16_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
     tok_s_stats = compute_stats(tok_s_samples)
     itl_stats = compute_stats(itl_samples)
+    mbu_tok_s = (
+        tok_s_stats.p50 / delta.tokens_per_verify_step
+        if delta.tokens_per_verify_step is not None and delta.tokens_per_verify_step > 1.0
+        else tok_s_stats.p50
+    )
     mbu_pct = _resolve_case_mbu(
         ctx,
         _MbuQuery(
-            l2_case_id=f"l2_tg128_b{batch_size}_tok_s",
-            tok_s_p50=tok_s_stats.p50,
-            batch_size=batch_size,
+            l2_case_id=f"l2_{spec.key}_tok_s",
+            tok_s_p50=mbu_tok_s,
+            batch_size=spec.batch_size,
             prompt_tokens=prompt_tokens_observed,
-            gen_tokens=ctx.max_tokens,
+            gen_tokens=gen_tokens,
         ),
-        prom,
+        prom_text,
+    )
+    extras = build_phase16_case_extras(
+        delta,
+        vram_peak_mib=poll.vram_peak_mib,
+        rss_peak_mib=ram_poll.rss_peak_mib,
+        vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
+        force_include=spec.is_mtp or ctx.model_id == GEMMA4_26B_MODEL_ID,
     )
     return [
         _make_l3_case(
-            case_id=f"l3_tg128_b{batch_size}_tok_s",
+            case_id=f"l3_{spec.key}_tok_s",
             metric="decode_throughput",
             unit=_UNIT_TOK_S,
             direction="higher_is_better",
@@ -1227,11 +1821,12 @@ async def _run_decode_batch_case(ctx: _RunContext, batch_size: int) -> list[dict
             poll=poll,
             nvml_available=ctx.monitor.available,
             pinned_ram_peak_mib=pinned_mib,
-            rss_peak_mib=rss_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
             mbu_pct=mbu_pct,
+            extras=extras,
         ),
         _make_l3_case(
-            case_id=f"l3_tg128_b{batch_size}_itl_ms",
+            case_id=f"l3_{spec.key}_itl_ms",
             metric="itl",
             unit="ms",
             direction="lower_is_better",
@@ -1239,13 +1834,14 @@ async def _run_decode_batch_case(ctx: _RunContext, batch_size: int) -> list[dict
             poll=poll,
             nvml_available=ctx.monitor.available,
             pinned_ram_peak_mib=pinned_mib,
-            rss_peak_mib=rss_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            extras=extras,
         ),
     ]
 
 
 def _build_llg_payload(ctx: _RunContext, case_key: str, nonce: int) -> dict[str, Any]:
-    if case_key == "tg128_b1_llg_json":
+    if case_key in ("tg128_b1_llg_json", "tg128_b1_llg_json_mtp"):
         payload = _base_chat_payload(
             ctx,
             [{"role": "user", "content": f"Request {nonce:06d}. {_LLG_JSON_PROMPT}"}],
@@ -1290,18 +1886,24 @@ async def _run_llg_case(ctx: _RunContext, case_key: str) -> list[dict[str, Any]]
     for _ in range(ctx.warmup):
         await ctx.client.stream_chat_completion(_build_llg_payload(ctx, case_key, ctx.next_nonce()))
 
+    p16_before = await scrape_phase16_metrics(ctx.client, model_id=ctx.model_id)
     tok_s_samples: list[float] = []
     steps_per_sec_samples: list[float] = []
     itl_samples: list[float] = []
     prompt_tokens_observed = 128
     gen_tokens_observed = ctx.max_tokens
+    prom_text = ""
     prom: dict[str, float] = {}
-    with VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller:
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
         for _ in range(ctx.passes):
             prom_before = await scrape_prometheus_metrics(ctx.client)
             before_steps = _find_metric_by_suffix(prom_before, "decode_steps", "decode_steps_total")
             metrics = await ctx.client.stream_chat_completion(_build_llg_payload(ctx, case_key, ctx.next_nonce()))
-            prom = await scrape_prometheus_metrics(ctx.client)
+            prom_text = await scrape_prometheus_text(ctx.client)
+            prom = parse_prometheus_metrics(prom_text) if prom_text else {}
             after_steps = _find_metric_by_suffix(prom, "decode_steps", "decode_steps_total")
             if metrics.prompt_tokens > 0:
                 prompt_tokens_observed = metrics.prompt_tokens
@@ -1314,12 +1916,14 @@ async def _run_llg_case(ctx: _RunContext, case_key: str) -> list[dict[str, Any]]
             if step_rate is not None:
                 steps_per_sec_samples.append(step_rate)
         poll = poller.stop()
+        ram_poll = ram_poller.stop()
 
     if not itl_samples:
         itl_samples = [0.0]
 
-    pinned_mib = _extract_metric_by_suffix(prom, "pinned_ram_peak_bytes") / _BYTES_PER_MIB
-    rss_mib = read_proc_vm_hwm_mib(ctx.server_pid)
+    p16_after = parse_phase16_metrics(prom_text, model_id=ctx.model_id)
+    delta = compute_phase16_metrics_delta(p16_before, p16_after)
+    pinned_mib = p16_after.pinned_ram_peak_bytes / _BYTES_PER_MIB
     tok_s_stats = compute_stats(tok_s_samples)
     itl_stats = compute_stats(itl_samples)
     mbu_pct: float | None = None
@@ -1334,8 +1938,15 @@ async def _run_llg_case(ctx: _RunContext, case_key: str) -> list[dict[str, Any]]
                 prompt_tokens=prompt_tokens_observed,
                 gen_tokens=gen_tokens_observed,
             ),
-            prom,
+            prom_text,
         )
+    extras = build_phase16_case_extras(
+        delta,
+        vram_peak_mib=poll.vram_peak_mib,
+        rss_peak_mib=ram_poll.rss_peak_mib,
+        vm_lck_peak_mib=ram_poll.vm_lck_peak_mib,
+        force_include=case_key.endswith("_mtp") or ctx.model_id == GEMMA4_26B_MODEL_ID,
+    )
     return [
         _make_l3_case(
             case_id=f"l3_{case_key}_tok_s",
@@ -1346,8 +1957,9 @@ async def _run_llg_case(ctx: _RunContext, case_key: str) -> list[dict[str, Any]]
             poll=poll,
             nvml_available=ctx.monitor.available,
             pinned_ram_peak_mib=pinned_mib,
-            rss_peak_mib=rss_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
             mbu_pct=mbu_pct,
+            extras=extras,
         ),
         _make_l3_case(
             case_id=f"l3_{case_key}_itl_ms",
@@ -1358,7 +1970,8 @@ async def _run_llg_case(ctx: _RunContext, case_key: str) -> list[dict[str, Any]]
             poll=poll,
             nvml_available=ctx.monitor.available,
             pinned_ram_peak_mib=pinned_mib,
-            rss_peak_mib=rss_mib,
+            rss_peak_mib=ram_poll.rss_peak_mib,
+            extras=extras,
         ),
     ]
 
@@ -1473,6 +2086,21 @@ def render_l3_vs_l2_overhead(l2_doc: dict[str, Any], l3_doc: dict[str, Any]) -> 
     return "\n".join(rows), violations
 
 
+def _validate_serve_flags(config: ServeBenchConfig) -> None:
+    if config.speculative is not None and config.speculative not in SPECULATIVE_MODES:
+        valid = ", ".join(SPECULATIVE_MODES)
+        raise ValueError(f"unsupported --speculative {config.speculative!r} (expected one of: {valid})")
+    if config.moe_vram_budget is not None and not _BYTE_SIZE_RE.fullmatch(config.moe_vram_budget.strip()):
+        raise ValueError(
+            f"invalid --moe-vram-budget {config.moe_vram_budget!r} (expected integer bytes or KiB/MiB/GiB)"
+        )
+    if config.cases is not None:
+        if not config.cases or any(not tok.strip() for tok in config.cases):
+            raise ValueError("--cases must not contain empty entries")
+        if config.warp_bin is not None and L3_PPLX_COEXIST_CASE in config.cases and not config.extra_model_paths:
+            raise ValueError(f"--cases {L3_PPLX_COEXIST_CASE!r} with --warp-bin requires --extra-model-path")
+
+
 def _validate_serve_config(config: ServeBenchConfig) -> None:
     if config.url is None and config.warp_bin is None:
         raise ValueError("specify either --url or --warp-bin + --model-path")
@@ -1484,11 +2112,7 @@ def _validate_serve_config(config: ServeBenchConfig) -> None:
         raise ValueError("--passes must be >= 1")
     if config.max_tokens < 1:
         raise ValueError("--max-tokens must be >= 1")
-    if config.cases is not None:
-        if not config.cases or any(not tok.strip() for tok in config.cases):
-            raise ValueError("--cases must not contain empty entries")
-        if config.warp_bin is not None and L3_PPLX_COEXIST_CASE in config.cases and not config.extra_model_paths:
-            raise ValueError(f"--cases {L3_PPLX_COEXIST_CASE!r} with --warp-bin requires --extra-model-path")
+    _validate_serve_flags(config)
 
 
 def _build_classify_short_noul_payload(model_id: str) -> dict[str, Any]:
@@ -1708,17 +2332,21 @@ async def _run_classify_case(ctx: _RunContext, spec: _ClassifyCaseSpec) -> list[
     )
     lat_samples: list[float] = []
     rate_samples: list[float] = []
-    with VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller:
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
         for _ in range(effective_passes):
             elapsed_ms = await _send_classify(ctx.client, spec.payload)
             lat_samples.append(elapsed_ms)
             rate_samples.append((spec.rate_numerator * 1000.0) / max(elapsed_ms, _MIN_OVERHEAD_BASE))
         poll = poller.stop()
+        ram_poll = ram_poller.stop()
 
     prom_text = await scrape_prometheus_text(ctx.client)
     prom = parse_prometheus_metrics(prom_text) if prom_text else {}
     pinned_mib = _extract_metric_by_suffix(prom, "pinned_ram_peak_bytes") / _BYTES_PER_MIB
-    rss_mib = read_proc_vm_hwm_mib(ctx.server_pid)
+    rss_mib = ram_poll.rss_peak_mib
     lat_stats = compute_stats(lat_samples)
     sla_limit = (
         compute_pplx_short_classify_sla_ms(
@@ -1810,16 +2438,20 @@ async def _run_coexist_12b_pplx_case(ctx: _RunContext) -> list[dict[str, Any]]:
 
     lat_samples: list[float] = []
     rate_samples: list[float] = []
-    with VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller:
+    with (
+        VramPeakPoller(ctx.monitor, pid=ctx.server_pid) as poller,
+        HostRamPeakPoller(pid=ctx.server_pid) as ram_poller,
+    ):
         for _ in range(ctx.passes):
             elapsed_ms = await run_once()
             lat_samples.append(elapsed_ms)
             rate_samples.append(1000.0 / max(elapsed_ms, _MIN_OVERHEAD_BASE))
         poll = poller.stop()
+        ram_poll = ram_poller.stop()
 
     prom = await scrape_prometheus_metrics(ctx.client)
     pinned_mib = _extract_metric_by_suffix(prom, "pinned_ram_peak_bytes") / _BYTES_PER_MIB
-    rss_mib = read_proc_vm_hwm_mib(ctx.server_pid)
+    rss_mib = ram_poll.rss_peak_mib
     return [
         _make_l3_case(
             case_id="l3_coexist_12b_pplx_latency_ms",
@@ -1903,13 +2535,12 @@ async def _execute_l3_cases(ctx: _RunContext, case_keys: tuple[str, ...]) -> lis
     if ctx.model_id == PPLX_DECIDER_MODEL_ID:
         return await _execute_pplx_l3_cases(ctx, case_keys)
     cases_out: list[dict[str, Any]] = []
-    batch_map = {"tg128_b1": 1, "tg128_b2": 2, "tg128_b4": 4}
     for case_key in case_keys:
-        if case_key == "pp512":
-            cases_out.extend(await _run_pp512_case(ctx))
-        elif case_key in batch_map:
-            cases_out.extend(await _run_decode_batch_case(ctx, batch_map[case_key]))
-        elif case_key in ("tg128_b1_llg_json", "tg128_b1_llg_tools"):
+        if case_key in _CHAT_PREFILL_CASES:
+            cases_out.extend(await _run_prefill_case(ctx, _CHAT_PREFILL_CASES[case_key]))
+        elif case_key in _CHAT_DECODE_CASES:
+            cases_out.extend(await _run_decode_case(ctx, _CHAT_DECODE_CASES[case_key]))
+        elif case_key in _CHAT_LLG_CASES:
             cases_out.extend(await _run_llg_case(ctx, case_key))
     return cases_out
 
@@ -1964,6 +2595,7 @@ async def run_l3_bench_async(
             ",".join(config.cases),
             model_id=meta["model_id"],
             has_extra_models=bool(config.extra_model_paths),
+            speculative=config.speculative,
         )
 
     owned_monitor = monitor is None
@@ -2002,9 +2634,14 @@ async def run_l3_bench_async(
                         ",".join(config.cases),
                         model_id=resolved_model,
                         has_extra_models=bool(config.extra_model_paths),
+                        speculative=config.speculative,
                     )
                     if config.cases is not None
-                    else default_l3_cases(resolved_model, has_extra_models=bool(config.extra_model_paths))
+                    else default_l3_cases(
+                        resolved_model,
+                        has_extra_models=bool(config.extra_model_paths),
+                        speculative=config.speculative,
+                    )
                 )
                 coexist_chat_model = DEFAULT_L2_MODEL_ID
                 if L3_PPLX_COEXIST_CASE in effective_cases:
@@ -2061,6 +2698,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Extra flag passed verbatim to 'warp serve' (repeatable).",
     )
+    parser.add_argument(
+        "--speculative",
+        type=str,
+        choices=SPECULATIVE_MODES,
+        default=None,
+        help="Speculative mode forwarded to 'warp serve' (auto, enabled, suffix_only, disabled).",
+    )
+    parser.add_argument(
+        "--moe-vram-budget",
+        type=str,
+        default=None,
+        help="MoE VRAM budget forwarded to 'warp serve' (bytes or KiB/MiB/GiB, e.g. 8GiB).",
+    )
     parser.add_argument("--startup-timeout", type=float, default=180.0, help="Seconds to wait for /health.")
     parser.add_argument("--model", type=str, default=None, help="Model ID sent in OpenAI/classify requests.")
     parser.add_argument(
@@ -2068,7 +2718,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help=(
-            f"Comma-separated subset of cases (gemma4: {', '.join(L3_VALID_CASES)}; "
+            f"Comma-separated subset of cases (gemma4:12b: {', '.join(L3_GEMMA4_12B_ALL_CASES)}; "
+            f"gemma4:26b: {', '.join(L3_GEMMA4_26B_VALID_CASES)}; "
             f"pplx-decider:4b: {', '.join(L3_PPLX_ALL_CASES)})."
         ),
     )
@@ -2117,6 +2768,8 @@ def main(argv: list[str] | None = None) -> int:
             api_key=args.api_key,
             server_pid=args.server_pid,
             server_args=tuple(args.server_arg),
+            speculative=args.speculative,
+            moe_vram_budget=args.moe_vram_budget,
             startup_timeout_s=args.startup_timeout,
             model_id=args.model,
             cases=selected_cases,

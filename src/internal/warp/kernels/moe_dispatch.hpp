@@ -258,6 +258,10 @@ moe_nvfp4_dispatch_scratch_layout(int64_t m, const MoeLayerGeometry& geom,
 }
 
 // End-to-end Gate E router forward parameters (optional prenorm -> cuBLASLt BF16 -> top-K softmax).
+// - When precomputed_prenorm_bf16 == nullptr: provide exactly one of x_bf16 or x_f32
+//   (x_f32 requires MoeRouterPolicy::PreNormScaledSoftmax).
+// - When precomputed_prenorm_bf16 != nullptr (PreNormScaledSoftmax only): skips router prenorm and
+//   feeds precomputed_prenorm_bf16 directly into the BF16 router projection.
 struct MoeRouterForwardParams {
     const __nv_bfloat16* x_bf16 = nullptr;
     const __nv_bfloat16* router_proj_bf16 = nullptr;
@@ -273,6 +277,8 @@ struct MoeRouterForwardParams {
     CublasLtOutputDtype logits_dtype = CublasLtOutputDtype::BF16;
     void* scratch = nullptr;
     size_t scratch_bytes = 0U;
+    const float* x_f32 = nullptr;
+    const __nv_bfloat16* precomputed_prenorm_bf16 = nullptr;
 };
 
 // Unified INT4_SYM_G32 MoE layer dispatch parameters (align -> compute -> deterministic finalize).
@@ -332,6 +338,13 @@ struct MoeNvfp4DispatchParams {
 
 [[nodiscard]] warp_status_t moe_int4_dispatch_layer_bf16(const MoeInt4DispatchParams& params,
                                                          __nv_bfloat16* out_bf16,
+                                                         cudaStream_t stream) noexcept;
+
+// Executes align + active expert compute into params.scratch[lay.slot_out_bf16_offset] without
+// finalizing, allowing multi-batch prefill streaming to populate all disjoint (token, top_k) rows
+// across batches and run a single deterministic ascending-k moe_weighted_finalize_* at the end.
+[[nodiscard]] warp_status_t moe_int4_dispatch_slots_bf16(const MoeInt4DispatchParams& params,
+                                                         __nv_bfloat16** slot_out_bf16_out,
                                                          cudaStream_t stream) noexcept;
 
 // ---- NVFP4_PLANES Dispatcher (moe_nvfp4_dispatch.cu, sm_120a) ----

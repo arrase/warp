@@ -1,5 +1,6 @@
 #include "eval_core.hpp"
 #include "gemma4_12b/gemma4_12b_engine.hpp"
+#include "gemma4_26b/gemma4_26b_runner.hpp"
 #include "warp.h"
 #include "warp/core/pipeline_a_runtime.hpp"
 #include "warp/warp_format.hpp"
@@ -53,8 +54,8 @@ int emit_summary(const warp::eval::EvalCliOptions& opts,
 }
 
 int run_distribution_mode(const warp::eval::EvalCliOptions& opts, const warp::WarpFile& warp_file) {
-    if (const auto arch_id = static_cast<warp::WarpArchId>(warp_file.header().arch_id);
-        arch_id != warp::WarpArchId::GEMMA4_UNIFIED) {
+    const auto arch_id = static_cast<warp::WarpArchId>(warp_file.header().arch_id);
+    if (arch_id != warp::WarpArchId::GEMMA4_UNIFIED && arch_id != warp::WarpArchId::GEMMA4) {
         const std::string_view arch_name = warp::warp_arch_name(arch_id);
         std::cerr << "error: unsupported .warp architecture '"
                   << (arch_name.empty() ? "unknown" : arch_name)
@@ -80,13 +81,27 @@ int run_distribution_mode(const warp::eval::EvalCliOptions& opts, const warp::Wa
     }
     const std::unique_ptr<warp::core::PipelineARuntime> runtime = std::move(*rt_res.value);
 
-    warp::models::gemma4_12b::Gemma4_12bOptions model_opts{};
-    model_opts.warp_path = opts.warp_path;
-    model_opts.force_tied_bf16_lm_head = opts.runtime.tied_bf16_lm_head;
-    model_opts.scheduler = warp::eval::make_scheduler_config(opts);
-    model_opts.runtime = runtime.get();
-
-    auto engine_res = warp::models::gemma4_12b::create_gemma4_12b_engine(model_opts);
+    warp::Result<std::unique_ptr<warp::scheduler::PipeAEngineFacade>> engine_res =
+        warp::Result<std::unique_ptr<warp::scheduler::PipeAEngineFacade>>::failure(
+            "unsupported architecture");
+    warp::scheduler::SchedulerConfig scheduler_cfg = warp::eval::make_scheduler_config(opts);
+    // score_forced never invokes speculative decoding; avoid loading unused drafter/mtp weights.
+    scheduler_cfg.speculative = WARP_SPECULATIVE_DISABLED;
+    if (arch_id == warp::WarpArchId::GEMMA4_UNIFIED) {
+        warp::models::gemma4_12b::Gemma4_12bOptions model_opts{};
+        model_opts.warp_path = opts.warp_path;
+        model_opts.force_tied_bf16_lm_head = opts.runtime.tied_bf16_lm_head;
+        model_opts.scheduler = scheduler_cfg;
+        model_opts.runtime = runtime.get();
+        engine_res = warp::models::gemma4_12b::create_gemma4_12b_engine(model_opts);
+    } else {
+        warp::models::gemma4_26b::Gemma4_26bOptions model_opts{};
+        model_opts.warp_path = opts.warp_path;
+        model_opts.force_tied_bf16_lm_head = opts.runtime.tied_bf16_lm_head;
+        model_opts.scheduler = scheduler_cfg;
+        model_opts.runtime = runtime.get();
+        engine_res = warp::models::gemma4_26b::create_gemma4_26b_engine(model_opts);
+    }
     if (!engine_res.ok()) {
         log_cli_error(engine_res.error);
         return 1;

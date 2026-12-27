@@ -310,6 +310,88 @@ inline void write_synthetic_gemma4_checkpoint(const std::filesystem::path& dir,
 }
 
 inline std::vector<SyntheticTensor>
+build_synthetic_drafter_mtp_tensors(uint64_t backbone_hidden = 128U, uint64_t hidden = 64U,
+                                    uint64_t inter = 128U, uint64_t vocab = 64U,
+                                    uint64_t num_heads = 2U, uint64_t head_dim = 64U,
+                                    uint64_t global_head_dim = 64U, uint64_t num_layers = 2U) {
+    std::vector<SyntheticTensor> tensors;
+    tensors.push_back(
+        make_qat_bf16_tensor("pre_projection.weight", hidden, backbone_hidden * 2ULL, 400U, true));
+    tensors.push_back(
+        make_qat_bf16_tensor("post_projection.weight", backbone_hidden, hidden, 401U));
+    tensors.push_back(make_bf16_tensor("model.embed_tokens.weight", {vocab, hidden}, 402U));
+    tensors.push_back(make_bf16_tensor("model.norm.weight", {hidden}, 403U));
+
+    for (uint64_t i = 0ULL; i < num_layers; ++i) {
+        const std::string p = std::format("model.layers.{}.", i);
+        const bool is_full = (i + 1ULL == num_layers);
+        const uint64_t hd = is_full ? global_head_dim : head_dim;
+        const uint64_t q_dim = num_heads * hd;
+        const uint64_t seed = 410U + (i * 20U);
+
+        tensors.push_back(make_bf16_tensor(p + "input_layernorm.weight", {hidden}, seed));
+        tensors.push_back(
+            make_qat_bf16_tensor(p + "self_attn.q_proj.weight", q_dim, hidden, seed + 1U));
+        tensors.push_back(make_bf16_tensor(p + "self_attn.q_norm.weight", {hd}, seed + 2U));
+        tensors.push_back(
+            make_qat_bf16_tensor(p + "self_attn.o_proj.weight", hidden, q_dim, seed + 3U));
+        tensors.push_back(
+            make_bf16_tensor(p + "post_attention_layernorm.weight", {hidden}, seed + 4U));
+        tensors.push_back(
+            make_bf16_tensor(p + "pre_feedforward_layernorm.weight", {hidden}, seed + 5U));
+        tensors.push_back(
+            make_qat_bf16_tensor(p + "mlp.gate_proj.weight", inter, hidden, seed + 6U));
+        tensors.push_back(make_qat_bf16_tensor(p + "mlp.up_proj.weight", inter, hidden, seed + 7U));
+        tensors.push_back(
+            make_qat_bf16_tensor(p + "mlp.down_proj.weight", hidden, inter, seed + 8U));
+        tensors.push_back(
+            make_bf16_tensor(p + "post_feedforward_layernorm.weight", {hidden}, seed + 9U));
+        tensors.push_back(make_bf16_tensor(p + "layer_scalar", {1U}, seed + 10U));
+    }
+    return tensors;
+}
+
+inline void write_synthetic_drafter_mtp_checkpoint(
+    const std::filesystem::path& dir, std::span<const SyntheticTensor> tensors,
+    std::string_view model_type = "gemma4_unified_assistant", uint64_t backbone_hidden = 128U,
+    uint64_t hidden = 64U, uint64_t inter = 128U, uint64_t vocab = 64U, uint64_t num_heads = 2U,
+    uint64_t num_kv_heads = 1U, uint64_t num_global_kv_heads = 1U, uint64_t head_dim = 64U,
+    uint64_t global_head_dim = 64U, uint64_t num_layers = 2U, bool use_ordered_embeddings = false) {
+    std::filesystem::create_directories(dir);
+    nlohmann::json layer_types = nlohmann::json::array();
+    for (uint64_t i = 0ULL; i < num_layers; ++i) {
+        layer_types.push_back((i + 1ULL == num_layers) ? "full_attention" : "sliding_attention");
+    }
+    const nlohmann::json config{
+        {"model_type", model_type},
+        {"backbone_hidden_size", backbone_hidden},
+        {"tie_word_embeddings", true},
+        {"use_ordered_embeddings", use_ordered_embeddings},
+        {"text_config",
+         {
+             {"model_type",
+              model_type == "gemma4_assistant" ? "gemma4_text" : "gemma4_unified_text"},
+             {"num_hidden_layers", num_layers},
+             {"hidden_size", hidden},
+             {"intermediate_size", inter},
+             {"vocab_size", vocab},
+             {"num_attention_heads", num_heads},
+             {"num_key_value_heads", num_kv_heads},
+             {"num_global_key_value_heads", num_global_kv_heads},
+             {"head_dim", head_dim},
+             {"global_head_dim", global_head_dim},
+             {"attention_k_eq_v", true},
+             {"sliding_window", 1024},
+             {"rms_norm_eps", 1.0e-6},
+             {"final_logit_softcapping", nullptr},
+             {"layer_types", std::move(layer_types)},
+         }},
+    };
+    write_text_file(dir / "config.json", config.dump(2));
+    write_safetensors_file(dir / "model.safetensors", tensors);
+}
+
+inline std::vector<SyntheticTensor>
 build_synthetic_qwen3_5_tensors(std::string_view prefix = "language_model.") {
     constexpr uint64_t kVocab = 64U;
     constexpr uint64_t kHidden = 128U;

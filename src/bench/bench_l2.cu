@@ -41,6 +41,7 @@ using bench_detail::GpuBenchContext;
 using bench_detail::kBytesPerMib;
 
 inline constexpr int kL2MaxBatch = 4;
+inline constexpr int kL2Gemma26bMaxBatch = 2;
 inline constexpr int kL2MaxContextTokens = 36864;
 inline constexpr int kL2ChunkSize = 512;
 inline constexpr int kL2EvalMicroBatch = 16;
@@ -49,6 +50,9 @@ inline constexpr int kL2CachedPrefixLen = 3968; // 62 * 64 aligned prefix super-
 inline constexpr int kL2CachedSuffixLen = 128;
 inline constexpr int kL2LlgTargetTokens = 128;
 inline constexpr int kL2LlgMinTokens = 64;
+inline constexpr int kL2SpecGenTokens = 256;
+inline constexpr uint64_t kSpecBurstWindowNs =
+    500'000ULL; // 0.5 ms groups tokens from 1 verify step
 inline constexpr uint32_t kL2HotReconfigBaseBatch = 4U;
 inline constexpr uint32_t kL2HotReconfigAltBatch = 2U;
 inline constexpr uint32_t kL2HotReconfigBaseCtx = 8192U;
@@ -90,7 +94,42 @@ struct LlgWorkload {
     const char* grammar_kind = nullptr;
     std::string_view prompt_marked;
     std::string_view grammar;
+    std::string_view speedup_ref_key = {};
+    bool emit_spec_extras = false;
 };
+
+struct CorpusDecodeWorkload {
+    std::string_view key;
+    int gen_tokens = kL2SpecGenTokens;
+    int batch_size = 1;
+    std::array<std::string_view, 2U> prompts_marked{};
+    bool speculative_on = false;
+    std::string_view speedup_ref_key = {};
+};
+
+constexpr std::string_view kL2ProsePrompt =
+    "\xFF<bos>\xFF<|turn>user\n"
+    "Write a thorough systems engineering technical note explaining how virtual memory management "
+    "with 2 MiB physical page pools, paged KV caches, and radix prefix trees reduces memory "
+    "fragmentation and improves time-to-first-token in modern LLM inference engines. Cover virtual "
+    "address reservation, copy-on-write block sharing, sliding-window ring buffers, and cache "
+    "eviction policies in clear, structured paragraphs.\xFF<turn|>\n"
+    "\xFF<|turn>model\n\xFF<|channel>thought\n\xFF<channel|>";
+
+constexpr std::string_view kL2CodePrompt0 =
+    "\xFF<bos>\xFF<|turn>user\n"
+    "Implement a complete, self-contained C++20 lock-free single-producer single-consumer (SPSC) "
+    "ring buffer template class SpscRing<T, Capacity> with cache-line-aligned head and tail "
+    "atomics, acquire/release memory ordering, try_push, try_pop, try_push_batch, try_pop_batch, "
+    "and a concise unit test verifying FIFO ordering and wraparound behavior.\xFF<turn|>\n"
+    "\xFF<|turn>model\n\xFF<|channel>thought\n\xFF<channel|>";
+
+constexpr std::string_view kL2CodePrompt1 =
+    "\xFF<bos>\xFF<|turn>user\n"
+    "Implement a clean Python 3.12 async HTTP client and token-bucket rate limiter using asyncio "
+    "with exponential backoff, jitter, per-endpoint concurrency semaphores, structured latency "
+    "percentile tracking (p50, p95, p99), and complete type annotations.\xFF<turn|>\n"
+    "\xFF<|turn>model\n\xFF<|channel>thought\n\xFF<channel|>";
 
 constexpr auto kPrefillWorkloads = std::to_array<PrefillWorkload>({
     {.key = "pp512", .prompt_len = 512},
@@ -182,6 +221,99 @@ constexpr auto kLlgWorkloads = std::to_array<LlgWorkload>({
     },
 });
 
+constexpr auto kGemma26bDecodeWorkloads = std::to_array<DecodeWorkload>({
+    {.key = "tg128_b1", .gen_tokens = 128, .batch_size = 1},
+    {.key = "tg128_b2", .gen_tokens = 128, .batch_size = 2},
+});
+
+constexpr auto kSpecCorpusOffWorkloads = std::to_array<CorpusDecodeWorkload>({
+    {
+        .key = "tg256_b1_prose_off",
+        .gen_tokens = kL2SpecGenTokens,
+        .batch_size = 1,
+        .prompts_marked = {kL2ProsePrompt, {}},
+        .speculative_on = false,
+    },
+    {
+        .key = "tg256_b1_code_off",
+        .gen_tokens = kL2SpecGenTokens,
+        .batch_size = 1,
+        .prompts_marked = {kL2CodePrompt0, {}},
+        .speculative_on = false,
+    },
+});
+
+constexpr auto kSpecCorpusOnWorkloads12b = std::to_array<CorpusDecodeWorkload>({
+    {
+        .key = "tg256_b1_prose_mtp",
+        .gen_tokens = kL2SpecGenTokens,
+        .batch_size = 1,
+        .prompts_marked = {kL2ProsePrompt, {}},
+        .speculative_on = true,
+        .speedup_ref_key = "tg256_b1_prose_off",
+    },
+    {
+        .key = "tg256_b1_code_mtp",
+        .gen_tokens = kL2SpecGenTokens,
+        .batch_size = 1,
+        .prompts_marked = {kL2CodePrompt0, {}},
+        .speculative_on = true,
+        .speedup_ref_key = "tg256_b1_code_off",
+    },
+});
+
+constexpr auto kSpecCorpusOnWorkloads26b = std::to_array<CorpusDecodeWorkload>({
+    {
+        .key = "tg256_b1_prose_mtp",
+        .gen_tokens = kL2SpecGenTokens,
+        .batch_size = 1,
+        .prompts_marked = {kL2ProsePrompt, {}},
+        .speculative_on = true,
+        .speedup_ref_key = "tg256_b1_prose_off",
+    },
+    {
+        .key = "tg256_b1_code_mtp",
+        .gen_tokens = kL2SpecGenTokens,
+        .batch_size = 1,
+        .prompts_marked = {kL2CodePrompt0, {}},
+        .speculative_on = true,
+        .speedup_ref_key = "tg256_b1_code_off",
+    },
+    {
+        .key = "tg256_b2_code_mtp",
+        .gen_tokens = kL2SpecGenTokens,
+        .batch_size = 2,
+        .prompts_marked = {kL2CodePrompt0, kL2CodePrompt1},
+        .speculative_on = true,
+    },
+});
+
+constexpr LlgWorkload kLlgJsonOffWorkload{
+    .key = "tg128_b1_llg_json_off",
+    .grammar_kind = "json_schema",
+    .prompt_marked = kL2LlgJsonPrompt,
+    .grammar = kL2LlgJsonSchema,
+    .emit_spec_extras = true,
+};
+
+constexpr LlgWorkload kLlgJsonMtpWorkload12b{
+    .key = "tg128_b1_llg_json_mtp",
+    .grammar_kind = "json_schema",
+    .prompt_marked = kL2LlgJsonPrompt,
+    .grammar = kL2LlgJsonSchema,
+    .speedup_ref_key = "tg128_b1_llg_json",
+    .emit_spec_extras = true,
+};
+
+constexpr LlgWorkload kLlgJsonMtpWorkload26b{
+    .key = "tg128_b1_llg_json_mtp",
+    .grammar_kind = "json_schema",
+    .prompt_marked = kL2LlgJsonPrompt,
+    .grammar = kL2LlgJsonSchema,
+    .speedup_ref_key = "tg128_b1_llg_json_off",
+    .emit_spec_extras = true,
+};
+
 struct WarpEngineDeleter {
     void operator()(warp_engine_t* engine) const noexcept { (void)warp_engine_destroy(engine); }
 };
@@ -214,6 +346,106 @@ void check_status(warp_status_t st, std::string_view context) {
 [[nodiscard]] double current_pinned_peak_mib(warp_engine_t* engine) {
     return static_cast<double>(query_metrics(engine).pinned_ram_peak_bytes) / kBytesPerMib;
 }
+
+[[nodiscard]] warp_model_info_t query_model_info_by_id(warp_engine_t* engine,
+                                                       std::string_view target_id) {
+    std::array<warp_model_info_t, 8U> infos{};
+    for (warp_model_info_t& info : infos) {
+        info.struct_size = sizeof(warp_model_info_t);
+    }
+    uint32_t count = 0U;
+    check_status(
+        warp_models_query(engine, infos.data(), static_cast<uint32_t>(infos.size()), &count),
+        "warp_models_query");
+    for (uint32_t i = 0U; i < count; ++i) {
+        if (std::string_view(infos[i].model_id) == target_id) {
+            return infos[i];
+        }
+    }
+    throw BenchError(std::format("warp_models_query did not find model '{}'", target_id));
+}
+
+[[nodiscard]] uint64_t sat_sub_u64_local(uint64_t a, uint64_t b) noexcept {
+    return (a >= b) ? (a - b) : 0ULL;
+}
+
+struct MetricsDeltaAccumulator {
+    uint64_t spec_draft_tokens = 0ULL;
+    uint64_t spec_accepted_tokens = 0ULL;
+    uint64_t spec_verify_steps = 0ULL;
+    uint64_t spec_suffix_hits = 0ULL;
+    uint64_t spec_drafter_time_us = 0ULL;
+    uint64_t moe_gpu_time_us = 0ULL;
+    uint64_t moe_cpu_time_us = 0ULL;
+    uint64_t moe_cold_experts = 0ULL;
+
+    void add_delta(const warp_engine_metrics_t& before,
+                   const warp_engine_metrics_t& after) noexcept {
+        spec_draft_tokens +=
+            sat_sub_u64_local(after.spec_draft_tokens_total, before.spec_draft_tokens_total);
+        spec_accepted_tokens +=
+            sat_sub_u64_local(after.spec_accepted_tokens_total, before.spec_accepted_tokens_total);
+        spec_verify_steps +=
+            sat_sub_u64_local(after.spec_verify_steps_total, before.spec_verify_steps_total);
+        spec_suffix_hits +=
+            sat_sub_u64_local(after.spec_suffix_hits_total, before.spec_suffix_hits_total);
+        spec_drafter_time_us +=
+            sat_sub_u64_local(after.spec_drafter_time_us, before.spec_drafter_time_us);
+        moe_gpu_time_us += sat_sub_u64_local(after.moe_gpu_time_us, before.moe_gpu_time_us);
+        moe_cpu_time_us += sat_sub_u64_local(after.moe_cpu_time_us, before.moe_cpu_time_us);
+        moe_cold_experts +=
+            sat_sub_u64_local(after.moe_cold_experts_total, before.moe_cold_experts_total);
+    }
+};
+
+struct RequestBurstItlTracker {
+    uint64_t prev_burst_end_ns = 0ULL;
+    uint64_t burst_start_ns = 0ULL;
+    uint64_t burst_end_ns = 0ULL;
+    int burst_count = 0;
+
+    void on_prefill_token(uint64_t ts_ns) noexcept {
+        prev_burst_end_ns = ts_ns;
+        burst_start_ns = 0ULL;
+        burst_end_ns = 0ULL;
+        burst_count = 0;
+    }
+
+    void flush(std::vector<double>* itl_out) {
+        if (burst_count <= 0) {
+            return;
+        }
+        const double dt_ms = (burst_end_ns > prev_burst_end_ns)
+                                 ? (static_cast<double>(burst_end_ns - prev_burst_end_ns) / 1e6)
+                                 : 1e-6;
+        if (itl_out != nullptr) {
+            const double per_tok_ms = dt_ms / static_cast<double>(burst_count);
+            for (int i = 0; i < burst_count; ++i) {
+                itl_out->push_back(per_tok_ms);
+            }
+        }
+        prev_burst_end_ns = burst_end_ns;
+        burst_count = 0;
+    }
+
+    void on_decode_token(uint64_t ts_ns, std::vector<double>* itl_out) {
+        if (burst_count == 0) {
+            burst_start_ns = ts_ns;
+            burst_end_ns = ts_ns;
+            burst_count = 1;
+            return;
+        }
+        if (ts_ns <= burst_start_ns + kSpecBurstWindowNs) {
+            burst_end_ns = std::max(burst_end_ns, ts_ns);
+            ++burst_count;
+            return;
+        }
+        flush(itl_out);
+        burst_start_ns = ts_ns;
+        burst_end_ns = ts_ns;
+        burst_count = 1;
+    }
+};
 
 [[nodiscard]] bool read_i32_field(const nlohmann::json& obj, std::string_view key, int32_t& out) {
     const auto it = obj.find(key);
@@ -600,7 +832,8 @@ std::vector<int32_t> make_suffix_tokens(const std::vector<int32_t>& pool, int le
 BenchCase make_l2_case(std::string id, std::string metric, std::string unit, std::string direction,
                        const BenchStats& stats, const CaseTelemetry& telemetry,
                        double pinned_ram_peak_mib, std::optional<double> sla_limit = std::nullopt,
-                       std::optional<double> mbu_pct = std::nullopt) {
+                       std::optional<double> mbu_pct = std::nullopt,
+                       std::map<std::string, BenchExtraValue> extras = {}) {
     BenchCase bench_case;
     bench_case.id = std::move(id);
     bench_case.level = "L2";
@@ -615,6 +848,7 @@ BenchCase make_l2_case(std::string id, std::string metric, std::string unit, std
     bench_case.sla_limit = sla_limit;
     bench_case.mbu_pct = mbu_pct;
     bench_case.telemetry = telemetry.telemetry;
+    bench_case.extras = std::move(extras);
     return bench_case;
 }
 
@@ -699,7 +933,7 @@ struct L2BenchRuntime {
     const GpuBenchContext& ctx;
     warp_engine_t* engine = nullptr;
     int event_fd = -1;
-    const warp_model_info_t& model_info;
+    warp_model_info_t model_info{};
     const L2MetaInfo& meta_info;
     const std::vector<int32_t>& token_pool;
     const std::vector<warp_logit_bias_t>& eos_suppress_bias;
@@ -707,8 +941,112 @@ struct L2BenchRuntime {
     double gddr7_bw_gbs = 0.0;
     int warmup = kDefaultL2Warmup;
     int iters = kDefaultL2Iters;
+    bool is_moe = false;
+    warp_speculative_mode_t requested_speculative = WARP_SPECULATIVE_DISABLED;
     uint64_t next_request_id = 1ULL;
+    StringMap<double> case_p50_tok_s;
 };
+
+[[nodiscard]] std::map<std::string, BenchExtraValue>
+build_l2_case_extras(L2BenchRuntime& rt, const MetricsDeltaAccumulator& acc, bool include_spec,
+                     std::optional<double> net_speedup_vs_off = std::nullopt) {
+    std::map<std::string, BenchExtraValue> extras;
+    if (include_spec) {
+        const double verify_denom =
+            static_cast<double>(std::max<uint64_t>(1ULL, acc.spec_verify_steps));
+        const double draft_denom =
+            static_cast<double>(std::max<uint64_t>(1ULL, acc.spec_draft_tokens));
+        const double accepted_drafts_per_step =
+            (acc.spec_verify_steps > 0ULL)
+                ? (static_cast<double>(acc.spec_accepted_tokens) / verify_denom)
+                : 0.0;
+        const double mean_accepted_per_step = 1.0 + accepted_drafts_per_step;
+        const double spec_acceptance_rate =
+            (acc.spec_draft_tokens > 0ULL)
+                ? (static_cast<double>(acc.spec_accepted_tokens) / draft_denom)
+                : 0.0;
+        const double spec_suffix_hit_rate =
+            (acc.spec_verify_steps > 0ULL)
+                ? (static_cast<double>(acc.spec_suffix_hits) / verify_denom)
+                : 0.0;
+        const double drafter_ms_per_step =
+            (acc.spec_verify_steps > 0ULL)
+                ? ((static_cast<double>(acc.spec_drafter_time_us) / 1000.0) / verify_denom)
+                : 0.0;
+
+        extras.emplace("mean_accepted_per_step", mean_accepted_per_step);
+        extras.emplace("accepted_drafts_per_step", accepted_drafts_per_step);
+        extras.emplace("tokens_per_verify_step", mean_accepted_per_step);
+        extras.emplace("spec_acceptance_rate", spec_acceptance_rate);
+        extras.emplace("spec_suffix_hit_rate", spec_suffix_hit_rate);
+        extras.emplace("drafter_ms_per_step", drafter_ms_per_step);
+        extras.emplace("spec_verify_steps", acc.spec_verify_steps);
+        extras.emplace("spec_draft_tokens", acc.spec_draft_tokens);
+        extras.emplace("spec_accepted_tokens", acc.spec_accepted_tokens);
+        if (net_speedup_vs_off.has_value() && std::isfinite(*net_speedup_vs_off) &&
+            *net_speedup_vs_off > 0.0) {
+            extras.emplace("net_speedup_vs_off", *net_speedup_vs_off);
+        }
+    }
+
+    if (rt.is_moe) {
+        rt.model_info = query_model_info_by_id(rt.engine, rt.model_info.model_id);
+        const uint64_t total_moe_us = acc.moe_gpu_time_us + acc.moe_cpu_time_us;
+        double moe_gpu_pct = 0.0;
+        double moe_cpu_pct = 0.0;
+        if (total_moe_us > 0ULL) {
+            moe_gpu_pct = 100.0 * static_cast<double>(acc.moe_gpu_time_us) /
+                          static_cast<double>(total_moe_us);
+            moe_cpu_pct = 100.0 * static_cast<double>(acc.moe_cpu_time_us) /
+                          static_cast<double>(total_moe_us);
+        } else if (rt.model_info.profile == static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT) ||
+                   (rt.model_info.moe_total_experts > 0U &&
+                    rt.model_info.moe_hot_experts >= rt.model_info.moe_total_experts)) {
+            moe_gpu_pct = 100.0;
+        }
+        extras.emplace("moe_gpu_pct", moe_gpu_pct);
+        extras.emplace("moe_cpu_pct", moe_cpu_pct);
+        extras.emplace("moe_hot_experts", static_cast<uint64_t>(rt.model_info.moe_hot_experts));
+        extras.emplace("moe_total_experts", static_cast<uint64_t>(rt.model_info.moe_total_experts));
+        extras.emplace("vram_moe_mib",
+                       static_cast<double>(rt.model_info.vram_moe_bytes) / kBytesPerMib);
+        extras.emplace("moe_cold_experts", acc.moe_cold_experts);
+        extras.emplace(
+            "profile",
+            std::string(rt.model_info.profile == static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT)
+                            ? "FULL_RESIDENT"
+                            : "HYBRID_ELASTIC"));
+    }
+    return extras;
+}
+
+void apply_l2_speculative_mode(L2BenchRuntime& rt, const BenchCliOptions& options,
+                               uint32_t max_batch, uint32_t max_context,
+                               warp_speculative_mode_t target_mode) {
+    if (rt.requested_speculative == target_mode && rt.model_info.max_batch == max_batch &&
+        rt.model_info.max_context_tokens == max_context) {
+        return;
+    }
+    check_status(warp_cache_clear(rt.engine, rt.model_info.model_id), "warp_cache_clear");
+
+    warp_model_config_t cfg{};
+    cfg.struct_size = sizeof(warp_model_config_t);
+    cfg.flags =
+        options.tied_bf16_lm_head ? WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD : WARP_MODEL_FLAG_NONE;
+    cfg.model_id = rt.model_info.model_id;
+    cfg.model_path = nullptr;
+    cfg.max_batch = max_batch;
+    cfg.max_context_tokens = max_context;
+    cfg.max_chunk_tokens = static_cast<uint32_t>(kL2ChunkSize);
+    cfg.eval_lm_head_micro_batch = static_cast<uint32_t>(kL2EvalMicroBatch);
+    cfg.target_residency = static_cast<uint32_t>(WARP_TARGET_RESIDENCY_VRAM_ACTIVE);
+    cfg.speculative = static_cast<uint32_t>(target_mode);
+    cfg.moe_vram_budget_bytes = options.moe_vram_budget_bytes;
+    check_status(warp_model_load(rt.engine, &cfg, nullptr), "warp_model_load(speculative)");
+
+    rt.model_info = query_model_info_by_id(rt.engine, rt.model_info.model_id);
+    rt.requested_speculative = target_mode;
+}
 
 [[nodiscard]] warp_request_t make_base_gen_request(const L2BenchRuntime& rt, uint64_t req_id,
                                                    const std::vector<int32_t>& prompt,
@@ -732,7 +1070,7 @@ void run_prefill_case(L2BenchRuntime& rt, int prompt_len, std::vector<BenchCase>
     const std::vector<int32_t> prompt = make_prompt_tokens(
         rt.token_pool, rt.meta_info.bos_token_id, prompt_len, static_cast<uint64_t>(prompt_len));
 
-    auto run_once = [&](bool verify_cold) -> double {
+    auto run_once = [&](bool verify_cold, MetricsDeltaAccumulator* acc) -> double {
         check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
         const warp_engine_metrics_t before = query_metrics(rt.engine);
 
@@ -758,18 +1096,19 @@ void run_prefill_case(L2BenchRuntime& rt, int prompt_len, std::vector<BenchCase>
             throw BenchError(
                 std::format("pp{} expected 1 emitted token, got {}", prompt_len, emitted));
         }
-        if (verify_cold) {
-            const warp_engine_metrics_t after = query_metrics(rt.engine);
-            if (after.prefix_cache_hit_tokens != before.prefix_cache_hit_tokens) {
-                throw BenchError(
-                    std::format("pp{} expected cold prefill with 0 prefix cache hits", prompt_len));
-            }
+        const warp_engine_metrics_t after = query_metrics(rt.engine);
+        if (verify_cold && after.prefix_cache_hit_tokens != before.prefix_cache_hit_tokens) {
+            throw BenchError(
+                std::format("pp{} expected cold prefill with 0 prefix cache hits", prompt_len));
+        }
+        if (acc != nullptr) {
+            acc->add_delta(before, after);
         }
         return std::chrono::duration<double>(t1 - t0).count();
     };
 
     for (int i = 0; i < rt.warmup; ++i) {
-        (void)run_once(false);
+        (void)run_once(false, nullptr);
     }
     cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before L2 prefill");
 
@@ -777,10 +1116,11 @@ void run_prefill_case(L2BenchRuntime& rt, int prompt_len, std::vector<BenchCase>
     std::vector<double> ttft_samples;
     tok_s_samples.reserve(static_cast<size_t>(rt.iters));
     ttft_samples.reserve(static_cast<size_t>(rt.iters));
+    MetricsDeltaAccumulator acc{};
 
     BenchSampleWindow window(rt.ctx);
     for (int i = 0; i < rt.iters; ++i) {
-        const double elapsed_sec = run_once(true);
+        const double elapsed_sec = run_once(true, &acc);
         window.sample_peak();
         ttft_samples.push_back(elapsed_sec * 1e3);
         tok_s_samples.push_back(static_cast<double>(prompt_len) / std::max(elapsed_sec, 1e-12));
@@ -789,12 +1129,16 @@ void run_prefill_case(L2BenchRuntime& rt, int prompt_len, std::vector<BenchCase>
     const double pinned_mib = current_pinned_peak_mib(rt.engine);
     check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
 
+    const std::map<std::string, BenchExtraValue> extras =
+        rt.is_moe ? build_l2_case_extras(rt, acc, /*include_spec=*/false)
+                  : std::map<std::string, BenchExtraValue>{};
+
     out_cases.push_back(make_l2_case(std::format("l2_pp{}_tok_s", prompt_len), "prefill_throughput",
                                      "tok/s", "higher_is_better", compute_stats(tok_s_samples),
-                                     telemetry, pinned_mib));
+                                     telemetry, pinned_mib, std::nullopt, std::nullopt, extras));
     out_cases.push_back(make_l2_case(std::format("l2_pp{}_ttft_ms", prompt_len), "ttft", "ms",
                                      "lower_is_better", compute_stats(ttft_samples), telemetry,
-                                     pinned_mib));
+                                     pinned_mib, std::nullopt, std::nullopt, extras));
 }
 
 void run_cached_prefill_case(L2BenchRuntime& rt, std::vector<BenchCase>& out_cases) {
@@ -827,7 +1171,7 @@ void run_cached_prefill_case(L2BenchRuntime& rt, std::vector<BenchCase>& out_cas
             });
     }
 
-    auto run_cached_once = [&](uint64_t suffix_seed) -> double {
+    auto run_cached_once = [&](uint64_t suffix_seed, MetricsDeltaAccumulator* acc) -> double {
         const warp_engine_metrics_t before = query_metrics(rt.engine);
         const std::vector<int32_t> prompt = make_prompt(suffix_seed);
         const warp_request_t req = make_base_gen_request(rt, rt.next_request_id++, prompt, 1U);
@@ -856,29 +1200,37 @@ void run_cached_prefill_case(L2BenchRuntime& rt, std::vector<BenchCase>& out_cas
         if (hit_tokens == 0ULL) {
             throw BenchError("pp4096_cached expected prefix_hit_tokens > 0, got 0");
         }
+        if (acc != nullptr) {
+            acc->add_delta(before, after);
+        }
         return std::chrono::duration<double, std::milli>(t1 - t0).count();
     };
 
     uint64_t suffix_seed = 1ULL;
     for (int i = 0; i < rt.warmup; ++i) {
-        (void)run_cached_once(suffix_seed++);
+        (void)run_cached_once(suffix_seed++, nullptr);
     }
     cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before L2 cached prefill");
 
     std::vector<double> ttft_samples;
     ttft_samples.reserve(static_cast<size_t>(rt.iters));
+    MetricsDeltaAccumulator acc{};
     BenchSampleWindow window(rt.ctx);
     for (int i = 0; i < rt.iters; ++i) {
-        ttft_samples.push_back(run_cached_once(suffix_seed++));
+        ttft_samples.push_back(run_cached_once(suffix_seed++, &acc));
         window.sample_peak();
     }
     const CaseTelemetry telemetry = window.finish();
     const double pinned_mib = current_pinned_peak_mib(rt.engine);
     check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
 
+    const std::map<std::string, BenchExtraValue> extras =
+        rt.is_moe ? build_l2_case_extras(rt, acc, /*include_spec=*/false)
+                  : std::map<std::string, BenchExtraValue>{};
+
     out_cases.push_back(make_l2_case("l2_pp4096_cached_ttft_ms", "ttft_cached", "ms",
                                      "lower_is_better", compute_stats(ttft_samples), telemetry,
-                                     pinned_mib));
+                                     pinned_mib, std::nullopt, std::nullopt, extras));
 }
 
 struct DecodePassStats {
@@ -901,7 +1253,8 @@ void run_decode_case(L2BenchRuntime& rt, const DecodeWorkload& workload,
             make_prompt_tokens(rt.token_pool, rt.meta_info.bos_token_id, kL2DecodePromptLen, seed));
     }
 
-    auto run_pass = [&](std::vector<double>* itl_out) -> DecodePassStats {
+    auto run_pass = [&](std::vector<double>* itl_out,
+                        MetricsDeltaAccumulator* acc) -> DecodePassStats {
         check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
         const warp_engine_metrics_t before = query_metrics(rt.engine);
 
@@ -951,6 +1304,9 @@ void run_decode_case(L2BenchRuntime& rt, const DecodeWorkload& workload,
             });
 
         const warp_engine_metrics_t after = query_metrics(rt.engine);
+        if (acc != nullptr) {
+            acc->add_delta(before, after);
+        }
         const uint64_t decode_steps = after.decode_steps - before.decode_steps;
         if (prefill_emitted != batch_size || decode_steps != static_cast<uint64_t>(gen_tokens) ||
             decode_emitted != (gen_tokens * batch_size)) {
@@ -991,7 +1347,7 @@ void run_decode_case(L2BenchRuntime& rt, const DecodeWorkload& workload,
     };
 
     for (int i = 0; i < rt.warmup; ++i) {
-        (void)run_pass(nullptr);
+        (void)run_pass(nullptr, nullptr);
     }
     cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before L2 decode");
 
@@ -1001,10 +1357,11 @@ void run_decode_case(L2BenchRuntime& rt, const DecodeWorkload& workload,
     tok_s_samples.reserve(static_cast<size_t>(rt.iters));
     itl_samples.reserve(static_cast<size_t>(rt.iters) * static_cast<size_t>(gen_tokens));
     graph_hits_samples.reserve(static_cast<size_t>(rt.iters));
+    MetricsDeltaAccumulator acc{};
 
     BenchSampleWindow window(rt.ctx);
     for (int i = 0; i < rt.iters; ++i) {
-        const DecodePassStats pass = run_pass(&itl_samples);
+        const DecodePassStats pass = run_pass(&itl_samples, &acc);
         window.sample_peak();
         tok_s_samples.push_back(pass.tok_s);
         graph_hits_samples.push_back(pass.graph_hits_pct);
@@ -1020,13 +1377,16 @@ void run_decode_case(L2BenchRuntime& rt, const DecodeWorkload& workload,
     const double mbu_pct = compute_l2_decode_mbu_pct(tok_s_stats.p50, rt.gddr7_bw_gbs,
                                                      rt.model_info.active_weight_bytes_per_token,
                                                      active_kv_bytes_per_seq, batch_size);
+    const std::map<std::string, BenchExtraValue> extras =
+        rt.is_moe ? build_l2_case_extras(rt, acc, /*include_spec=*/false)
+                  : std::map<std::string, BenchExtraValue>{};
 
     out_cases.push_back(make_l2_case(std::format("l2_tg{}_b{}_tok_s", gen_tokens, batch_size),
                                      "decode_throughput", "tok/s", "higher_is_better", tok_s_stats,
-                                     telemetry, pinned_mib, std::nullopt, mbu_pct));
+                                     telemetry, pinned_mib, std::nullopt, mbu_pct, extras));
     out_cases.push_back(make_l2_case(std::format("l2_tg{}_b{}_itl_ms", gen_tokens, batch_size),
                                      "itl", "ms", "lower_is_better", itl_stats, telemetry,
-                                     pinned_mib));
+                                     pinned_mib, std::nullopt, std::nullopt, extras));
 
     if (gen_tokens == 512 && batch_size == 1) {
         const double ceiling_tok_s = compute_decode_ceiling_tok_s(
@@ -1038,6 +1398,191 @@ void run_decode_case(L2BenchRuntime& rt, const DecodeWorkload& workload,
                                          "higher_is_better", compute_stats(graph_hits_samples),
                                          telemetry, pinned_mib, kL2GraphHitsSlaPct));
     }
+}
+
+struct CorpusPassStats {
+    double tok_s = 0.0;
+    double steps_per_sec = 0.0;
+};
+
+void run_corpus_decode_case(L2BenchRuntime& rt, const CorpusDecodeWorkload& workload,
+                            std::vector<BenchCase>& out_cases) {
+    if (rt.llg_tokenizer == nullptr) {
+        throw BenchError("LlgTokenizer not initialized for corpus decode L2 case");
+    }
+    const int gen_tokens = workload.gen_tokens;
+    const int batch_size = workload.batch_size;
+    std::vector<std::vector<int32_t>> prompts;
+    prompts.reserve(static_cast<size_t>(batch_size));
+    int avg_prompt_len = 0;
+    for (int b = 0; b < batch_size; ++b) {
+        prompts.push_back(encode_marked_prompt(rt.llg_tokenizer,
+                                               workload.prompts_marked[static_cast<size_t>(b)]));
+        avg_prompt_len += static_cast<int>(prompts.back().size());
+    }
+    avg_prompt_len = std::max(1, avg_prompt_len / batch_size);
+
+    auto run_pass = [&](std::vector<double>* itl_out,
+                        MetricsDeltaAccumulator* acc) -> CorpusPassStats {
+        check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
+        const warp_engine_metrics_t before = query_metrics(rt.engine);
+
+        std::vector<uint64_t> req_ids;
+        req_ids.reserve(static_cast<size_t>(batch_size));
+        for (int b = 0; b < batch_size; ++b) {
+            const uint64_t req_id = rt.next_request_id++;
+            req_ids.push_back(req_id);
+            warp_request_t req = make_base_gen_request(rt, req_id, prompts[static_cast<size_t>(b)],
+                                                       static_cast<uint32_t>(gen_tokens + 1));
+            if (!rt.eos_suppress_bias.empty()) {
+                req.logit_biases = rt.eos_suppress_bias.data();
+                req.logit_bias_count = static_cast<uint32_t>(rt.eos_suppress_bias.size());
+            }
+            check_status(warp_submit(rt.engine, &req), "warp_submit(corpus_decode)");
+        }
+
+        auto find_slot = [&](uint64_t req_id) -> size_t {
+            for (size_t i = 0U; i < req_ids.size(); ++i) {
+                if (req_ids[i] == req_id) {
+                    return i;
+                }
+            }
+            throw BenchError(
+                std::format("{} received event for unexpected req_id {}", workload.key, req_id));
+        };
+
+        int prefill_emitted = 0;
+        int decode_emitted = 0;
+        int finished_count = 0;
+        uint64_t t_dec_start_ns = 0ULL;
+        uint64_t t_dec_end_ns = 0ULL;
+        std::vector<int> per_req_decode(static_cast<size_t>(batch_size), 0);
+        std::vector<RequestBurstItlTracker> trackers(static_cast<size_t>(batch_size));
+
+        drain_events_until(
+            rt.engine, rt.event_fd, [&]() { return finished_count >= batch_size; },
+            [&](const warp_event_t& ev) {
+                check_status(static_cast<warp_status_t>(ev.status), "corpus decode warp_event_t");
+                const size_t slot = find_slot(ev.request_id);
+                const bool is_fin = (ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U;
+                if (ev.step_index == 0U) {
+                    if (is_fin) {
+                        throw BenchError(
+                            std::format("{} finished prematurely during prefill", workload.key));
+                    }
+                    ++prefill_emitted;
+                    trackers[slot].on_prefill_token(ev.timestamp_ns);
+                    if (prefill_emitted == batch_size) {
+                        t_dec_start_ns = ev.timestamp_ns;
+                        t_dec_end_ns = ev.timestamp_ns;
+                        for (RequestBurstItlTracker& tr : trackers) {
+                            tr.on_prefill_token(t_dec_start_ns);
+                        }
+                    }
+                } else if (ev.token_id >= 0) {
+                    ++decode_emitted;
+                    ++per_req_decode[slot];
+                    t_dec_end_ns = std::max(t_dec_end_ns, ev.timestamp_ns);
+                    trackers[slot].on_decode_token(ev.timestamp_ns, itl_out);
+                }
+                if (is_fin) {
+                    trackers[slot].flush(itl_out);
+                    ++finished_count;
+                }
+            });
+
+        const warp_engine_metrics_t after = query_metrics(rt.engine);
+        if (acc != nullptr) {
+            acc->add_delta(before, after);
+        }
+
+        if (prefill_emitted != batch_size || decode_emitted != (gen_tokens * batch_size)) {
+            throw BenchError(std::format("{} expected {} decode tokens across B={}, got {}",
+                                         workload.key, gen_tokens * batch_size, batch_size,
+                                         decode_emitted));
+        }
+        for (int b = 0; b < batch_size; ++b) {
+            if (per_req_decode[static_cast<size_t>(b)] != gen_tokens) {
+                throw BenchError(std::format("{} slot {} expected {} decode tokens, got {}",
+                                             workload.key, b, gen_tokens,
+                                             per_req_decode[static_cast<size_t>(b)]));
+            }
+        }
+        const uint64_t decode_steps = sat_sub_u64_local(after.decode_steps, before.decode_steps);
+        if (!workload.speculative_on && decode_steps != static_cast<uint64_t>(gen_tokens)) {
+            throw BenchError(std::format("{} expected {} decode steps with speculation off, got {}",
+                                         workload.key, gen_tokens, decode_steps));
+        }
+
+        const double dec_sec = (t_dec_end_ns > t_dec_start_ns)
+                                   ? (static_cast<double>(t_dec_end_ns - t_dec_start_ns) / 1e9)
+                                   : 1e-12;
+        return CorpusPassStats{
+            .tok_s = static_cast<double>(decode_emitted) / std::max(dec_sec, 1e-12),
+            .steps_per_sec = static_cast<double>(decode_steps) / std::max(dec_sec, 1e-12),
+        };
+    };
+
+    for (int i = 0; i < rt.warmup; ++i) {
+        (void)run_pass(nullptr, nullptr);
+    }
+    cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before L2 corpus decode");
+
+    std::vector<double> tok_s_samples;
+    std::vector<double> steps_per_sec_samples;
+    std::vector<double> itl_samples;
+    tok_s_samples.reserve(static_cast<size_t>(rt.iters));
+    steps_per_sec_samples.reserve(static_cast<size_t>(rt.iters));
+    itl_samples.reserve(static_cast<size_t>(rt.iters) * static_cast<size_t>(gen_tokens) *
+                        static_cast<size_t>(batch_size));
+    MetricsDeltaAccumulator acc{};
+
+    BenchSampleWindow window(rt.ctx);
+    for (int i = 0; i < rt.iters; ++i) {
+        const CorpusPassStats pass = run_pass(&itl_samples, &acc);
+        window.sample_peak();
+        tok_s_samples.push_back(pass.tok_s);
+        if (pass.steps_per_sec > 0.0) {
+            steps_per_sec_samples.push_back(pass.steps_per_sec);
+        }
+    }
+    const CaseTelemetry telemetry = window.finish();
+    const double pinned_mib = current_pinned_peak_mib(rt.engine);
+    check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
+
+    const BenchStats tok_s_stats = compute_stats(tok_s_samples);
+    const BenchStats itl_stats = compute_stats(itl_samples);
+    rt.case_p50_tok_s[std::string(workload.key)] = tok_s_stats.p50;
+
+    std::optional<double> speedup_vs_off;
+    if (!workload.speedup_ref_key.empty()) {
+        if (const auto it = rt.case_p50_tok_s.find(workload.speedup_ref_key);
+            it != rt.case_p50_tok_s.end() && it->second > 0.0) {
+            speedup_vs_off = tok_s_stats.p50 / it->second;
+        }
+    }
+
+    const uint64_t active_kv_bytes_per_seq = compute_avg_active_kv_bytes_per_seq(
+        rt.model_info, rt.meta_info, avg_prompt_len, gen_tokens);
+    std::optional<double> mbu_pct;
+    if (!steps_per_sec_samples.empty()) {
+        const BenchStats steps_stats = compute_stats(steps_per_sec_samples);
+        if (steps_stats.p50 > 0.0) {
+            mbu_pct = compute_l2_decode_mbu_pct(
+                steps_stats.p50 * static_cast<double>(batch_size), rt.gddr7_bw_gbs,
+                rt.model_info.active_weight_bytes_per_token, active_kv_bytes_per_seq, batch_size);
+        }
+    }
+
+    const std::map<std::string, BenchExtraValue> extras =
+        build_l2_case_extras(rt, acc, /*include_spec=*/true, speedup_vs_off);
+
+    out_cases.push_back(make_l2_case(std::format("l2_{}_tok_s", workload.key), "decode_throughput",
+                                     "tok/s", "higher_is_better", tok_s_stats, telemetry,
+                                     pinned_mib, std::nullopt, mbu_pct, extras));
+    out_cases.push_back(make_l2_case(std::format("l2_{}_itl_ms", workload.key), "itl", "ms",
+                                     "lower_is_better", itl_stats, telemetry, pinned_mib,
+                                     std::nullopt, std::nullopt, extras));
 }
 
 struct LlgPassStats {
@@ -1055,7 +1600,8 @@ void run_llg_decode_case(L2BenchRuntime& rt, const LlgWorkload& workload,
     const std::vector<int32_t> prompt =
         encode_marked_prompt(rt.llg_tokenizer, workload.prompt_marked);
 
-    auto run_pass = [&](std::vector<double>* itl_out, bool measure_cpu) -> LlgPassStats {
+    auto run_pass = [&](std::vector<double>* itl_out, bool measure_cpu,
+                        MetricsDeltaAccumulator* acc) -> LlgPassStats {
         check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
         const warp_engine_metrics_t before = query_metrics(rt.engine);
 
@@ -1073,6 +1619,8 @@ void run_llg_decode_case(L2BenchRuntime& rt, const LlgWorkload& workload,
         uint64_t t_dec_start_ns = 0ULL;
         uint64_t prev_step_ns = 0ULL;
         uint64_t t_dec_end_ns = 0ULL;
+        const bool use_burst_itl = workload.emit_spec_extras;
+        RequestBurstItlTracker burst_tracker{};
 
         drain_events_until(
             rt.engine, rt.event_fd, [&]() { return finished; },
@@ -1084,23 +1632,31 @@ void run_llg_decode_case(L2BenchRuntime& rt, const LlgWorkload& workload,
                     t_dec_start_ns = ev.timestamp_ns;
                     prev_step_ns = ev.timestamp_ns;
                     t_dec_end_ns = ev.timestamp_ns;
+                    burst_tracker.on_prefill_token(ev.timestamp_ns);
                 } else if (ev.token_id >= 0) {
                     ++decode_emitted;
-                    ++tokens_in_step;
                     t_dec_end_ns = ev.timestamp_ns;
-                    if (!is_forced || is_fin) {
-                        const double step_ms =
-                            (ev.timestamp_ns > prev_step_ns)
-                                ? (static_cast<double>(ev.timestamp_ns - prev_step_ns) / 1e6)
-                                : 1e-6;
-                        if (itl_out != nullptr) {
-                            itl_out->push_back(step_ms / static_cast<double>(tokens_in_step));
+                    if (use_burst_itl) {
+                        burst_tracker.on_decode_token(ev.timestamp_ns, itl_out);
+                    } else {
+                        ++tokens_in_step;
+                        if (!is_forced || is_fin) {
+                            const double step_ms =
+                                (ev.timestamp_ns > prev_step_ns)
+                                    ? (static_cast<double>(ev.timestamp_ns - prev_step_ns) / 1e6)
+                                    : 1e-6;
+                            if (itl_out != nullptr) {
+                                itl_out->push_back(step_ms / static_cast<double>(tokens_in_step));
+                            }
+                            prev_step_ns = ev.timestamp_ns;
+                            tokens_in_step = 0;
                         }
-                        prev_step_ns = ev.timestamp_ns;
-                        tokens_in_step = 0;
                     }
                 }
                 if (is_fin) {
+                    if (use_burst_itl) {
+                        burst_tracker.flush(itl_out);
+                    }
                     finished = true;
                 }
             });
@@ -1111,6 +1667,9 @@ void run_llg_decode_case(L2BenchRuntime& rt, const LlgWorkload& workload,
         }
 
         const warp_engine_metrics_t after = query_metrics(rt.engine);
+        if (acc != nullptr) {
+            acc->add_delta(before, after);
+        }
         const bool llg_ran = (after.llg_validate_count > before.llg_validate_count) ||
                              (after.llg_mask_count > before.llg_mask_count);
         if (!llg_ran) {
@@ -1122,7 +1681,7 @@ void run_llg_decode_case(L2BenchRuntime& rt, const LlgWorkload& workload,
                                    ? (static_cast<double>(t_dec_end_ns - t_dec_start_ns) / 1e9)
                                    : 1e-12;
         const double tok_s = static_cast<double>(decode_emitted) / std::max(dec_sec, 1e-12);
-        const uint64_t decode_steps = after.decode_steps - before.decode_steps;
+        const uint64_t decode_steps = sat_sub_u64_local(after.decode_steps, before.decode_steps);
         const double steps_per_sec = static_cast<double>(decode_steps) / std::max(dec_sec, 1e-12);
 
         double cpu_us = 0.0;
@@ -1142,7 +1701,7 @@ void run_llg_decode_case(L2BenchRuntime& rt, const LlgWorkload& workload,
     };
 
     for (int i = 0; i < rt.warmup; ++i) {
-        (void)run_pass(nullptr, false);
+        (void)run_pass(nullptr, false, nullptr);
     }
     cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before L2 llguidance decode");
 
@@ -1154,11 +1713,12 @@ void run_llg_decode_case(L2BenchRuntime& rt, const LlgWorkload& workload,
     steps_per_sec_samples.reserve(static_cast<size_t>(rt.iters));
     itl_samples.reserve(static_cast<size_t>(rt.iters) * static_cast<size_t>(kL2LlgTargetTokens));
     cpu_us_samples.reserve(static_cast<size_t>(rt.iters));
+    MetricsDeltaAccumulator acc{};
 
     int last_decode_emitted = kL2LlgTargetTokens;
     BenchSampleWindow window(rt.ctx);
     for (int i = 0; i < rt.iters; ++i) {
-        const LlgPassStats pass = run_pass(&itl_samples, true);
+        const LlgPassStats pass = run_pass(&itl_samples, true, &acc);
         window.sample_peak();
         tok_s_samples.push_back(pass.tok_s);
         if (pass.steps_per_sec > 0.0) {
@@ -1174,6 +1734,16 @@ void run_llg_decode_case(L2BenchRuntime& rt, const LlgWorkload& workload,
     const BenchStats tok_s_stats = compute_stats(tok_s_samples);
     const BenchStats itl_stats = compute_stats(itl_samples);
     const BenchStats cpu_us_stats = compute_stats(cpu_us_samples);
+    rt.case_p50_tok_s[std::string(workload.key)] = tok_s_stats.p50;
+
+    std::optional<double> speedup_vs_off;
+    if (!workload.speedup_ref_key.empty()) {
+        if (const auto it = rt.case_p50_tok_s.find(workload.speedup_ref_key);
+            it != rt.case_p50_tok_s.end() && it->second > 0.0) {
+            speedup_vs_off = tok_s_stats.p50 / it->second;
+        }
+    }
+
     const uint64_t active_kv_bytes_per_seq = compute_avg_active_kv_bytes_per_seq(
         rt.model_info, rt.meta_info, static_cast<int>(prompt.size()), last_decode_emitted);
     std::optional<double> mbu_pct;
@@ -1186,14 +1756,20 @@ void run_llg_decode_case(L2BenchRuntime& rt, const LlgWorkload& workload,
         }
     }
 
+    const std::map<std::string, BenchExtraValue> extras =
+        (workload.emit_spec_extras || rt.is_moe)
+            ? build_l2_case_extras(rt, acc, workload.emit_spec_extras, speedup_vs_off)
+            : std::map<std::string, BenchExtraValue>{};
+
     out_cases.push_back(make_l2_case(std::format("l2_{}_tok_s", workload.key), "decode_throughput",
                                      "tok/s", "higher_is_better", tok_s_stats, telemetry,
-                                     pinned_mib, std::nullopt, mbu_pct));
+                                     pinned_mib, std::nullopt, mbu_pct, extras));
     out_cases.push_back(make_l2_case(std::format("l2_{}_itl_ms", workload.key), "itl", "ms",
-                                     "lower_is_better", itl_stats, telemetry, pinned_mib));
+                                     "lower_is_better", itl_stats, telemetry, pinned_mib,
+                                     std::nullopt, std::nullopt, extras));
     out_cases.push_back(make_l2_case(std::format("l2_{}_cpu_us", workload.key), "llg_cpu_overhead",
                                      "us/tok", "lower_is_better", cpu_us_stats, telemetry,
-                                     pinned_mib));
+                                     pinned_mib, std::nullopt, std::nullopt, extras));
 }
 
 void run_hot_reconfig_case(L2BenchRuntime& rt, bool tied_bf16_lm_head,
@@ -1214,6 +1790,7 @@ void run_hot_reconfig_case(L2BenchRuntime& rt, bool tied_bf16_lm_head,
         cfg.max_chunk_tokens = static_cast<uint32_t>(kL2ChunkSize);
         cfg.eval_lm_head_micro_batch = static_cast<uint32_t>(kL2EvalMicroBatch);
         cfg.target_residency = static_cast<uint32_t>(WARP_TARGET_RESIDENCY_VRAM_ACTIVE);
+        cfg.speculative = static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED);
 
         warp_model_load_result_t load_res{};
         load_res.struct_size = sizeof(warp_model_load_result_t);
@@ -1325,6 +1902,8 @@ void run_hot_reconfig_case(L2BenchRuntime& rt, bool tied_bf16_lm_head,
     out_cases.push_back(make_l2_case("l2_hot_reconfig_pause_ms", "hot_reconfig_pause", "ms",
                                      "lower_is_better", compute_stats(pause_samples), telemetry,
                                      pinned_mib));
+    rt.model_info = query_model_info_by_id(rt.engine, rt.model_info.model_id);
+    rt.requested_speculative = WARP_SPECULATIVE_DISABLED;
 }
 
 struct StagingLeaseGuard {
@@ -1391,24 +1970,6 @@ struct PplxL2Runtime {
         return 0;
     }
     return static_cast<int64_t>(ru.ru_majflt);
-}
-
-[[nodiscard]] warp_model_info_t query_model_info_by_id(warp_engine_t* engine,
-                                                       std::string_view target_id) {
-    std::array<warp_model_info_t, 8U> infos{};
-    for (warp_model_info_t& info : infos) {
-        info.struct_size = sizeof(warp_model_info_t);
-    }
-    uint32_t count = 0U;
-    check_status(
-        warp_models_query(engine, infos.data(), static_cast<uint32_t>(infos.size()), &count),
-        "warp_models_query");
-    for (uint32_t i = 0U; i < count; ++i) {
-        if (std::string_view(infos[i].model_id) == target_id) {
-            return infos[i];
-        }
-    }
-    throw BenchError(std::format("warp_models_query did not find model '{}'", target_id));
 }
 
 [[nodiscard]] ClassifyPayloadSpec
@@ -2122,7 +2683,8 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     if (options.iters < kMinL2Iters) {
         throw std::invalid_argument("L2 benchmarks require iters >= 5");
     }
-    if (options.model_id != "gemma4:12b-it-qat" && options.model_id != "pplx-decider:4b") {
+    if (options.model_id != "gemma4:12b-it-qat" && options.model_id != "gemma4:26b-a4b-it-qat" &&
+        options.model_id != "pplx-decider:4b") {
         throw std::invalid_argument(std::format("unsupported L2 model '{}'", options.model_id));
     }
     if (options.file_path.empty()) {
@@ -2145,11 +2707,8 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     if (!options.coexist_file_path.empty()) {
         throw std::invalid_argument("--coexist-file is only accepted for --model pplx-decider:4b");
     }
-    auto is_enabled = [&](std::string_view key) noexcept {
-        return selected_cases.empty() ||
-               std::ranges::find(selected_cases, key) != selected_cases.end();
-    };
 
+    const bool is_26b = (options.model_id == "gemma4:26b-a4b-it-qat");
     const std::filesystem::path warp_path(options.file_path);
     auto opened = WarpFile::open(warp_path);
     if (!opened.ok()) {
@@ -2158,6 +2717,37 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     }
     const WarpFile& warp_file = *opened.value;
     const std::string model_sha256 = warp_file.header_sha256_hex();
+    const bool has_mtp_drafter = (warp_file.find_section("drafter/mtp") != nullptr);
+
+    auto is_enabled = [&](std::string_view key) noexcept {
+        return selected_cases.empty() ||
+               std::ranges::find(selected_cases, key) != selected_cases.end();
+    };
+
+    // Preserve 100% of v0.2 gemma4:12b-it-qat baseline cases unchanged unless MTP is present
+    // or explicitly enabled; on 26b run speculative cases by default unless --speculative disabled.
+    const bool run_default_spec_12b =
+        (options.speculative != WARP_SPECULATIVE_DISABLED) &&
+        (has_mtp_drafter ||
+         (options.speculative_explicit && options.speculative != WARP_SPECULATIVE_AUTO));
+    const bool run_default_spec_26b =
+        !(options.speculative_explicit && options.speculative == WARP_SPECULATIVE_DISABLED);
+    auto is_spec_case_enabled = [&](std::string_view key) noexcept {
+        if (!selected_cases.empty()) {
+            return std::ranges::find(selected_cases, key) != selected_cases.end();
+        }
+        return is_26b ? run_default_spec_26b : run_default_spec_12b;
+    };
+
+    const warp_speculative_mode_t mtp_on_mode = [&]() noexcept {
+        if (options.speculative_explicit) {
+            if (options.speculative == WARP_SPECULATIVE_AUTO) {
+                return has_mtp_drafter ? WARP_SPECULATIVE_ENABLED : WARP_SPECULATIVE_AUTO;
+            }
+            return options.speculative;
+        }
+        return has_mtp_drafter ? WARP_SPECULATIVE_ENABLED : WARP_SPECULATIVE_AUTO;
+    }();
 
     auto meta_res = warp_file.read_section_text("meta");
     if (!meta_res.ok()) {
@@ -2192,34 +2782,49 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
                  "warp_engine_event_fd");
 
     const bool hot_reconfig_only =
-        (selected_cases.size() == 1U && selected_cases[0] == "hot_reconfig");
+        (!is_26b && selected_cases.size() == 1U && selected_cases[0] == "hot_reconfig");
+    const uint32_t load_max_batch =
+        static_cast<uint32_t>(is_26b ? kL2Gemma26bMaxBatch : kL2MaxBatch);
+    const uint32_t load_max_context = (hot_reconfig_only || (is_26b && !is_enabled("pp32768")))
+                                          ? kL2HotReconfigBaseCtx
+                                          : static_cast<uint32_t>(kL2MaxContextTokens);
 
+    // Always start with speculative=DISABLED so drafter/mtp uses 0 B VRAM during non-MTP cases.
     warp_model_config_t model_cfg{};
     model_cfg.struct_size = sizeof(warp_model_config_t);
     model_cfg.flags =
         options.tied_bf16_lm_head ? WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD : WARP_MODEL_FLAG_NONE;
     model_cfg.model_id = options.model_id.c_str();
     model_cfg.model_path = options.file_path.c_str();
-    model_cfg.max_batch = static_cast<uint32_t>(kL2MaxBatch);
-    model_cfg.max_context_tokens =
-        hot_reconfig_only ? kL2HotReconfigBaseCtx : static_cast<uint32_t>(kL2MaxContextTokens);
+    model_cfg.max_batch = load_max_batch;
+    model_cfg.max_context_tokens = load_max_context;
     model_cfg.max_chunk_tokens = static_cast<uint32_t>(kL2ChunkSize);
     model_cfg.eval_lm_head_micro_batch = static_cast<uint32_t>(kL2EvalMicroBatch);
     model_cfg.target_residency = static_cast<uint32_t>(WARP_TARGET_RESIDENCY_VRAM_ACTIVE);
+    model_cfg.speculative = static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED);
+    model_cfg.moe_vram_budget_bytes = options.moe_vram_budget_bytes;
     check_status(warp_model_load(engine.get(), &model_cfg, nullptr), "warp_model_load");
 
-    warp_model_info_t model_info{};
-    model_info.struct_size = sizeof(warp_model_info_t);
-    uint32_t model_count = 0U;
-    check_status(warp_models_query(engine.get(), &model_info, 1U, &model_count),
-                 "warp_models_query");
-    if (model_count != 1U) {
-        throw BenchError(std::format("warp_models_query expected 1 model, got {}", model_count));
-    }
+    const warp_model_info_t model_info = query_model_info_by_id(engine.get(), options.model_id);
 
-    const bool need_llg =
-        std::ranges::any_of(kLlgWorkloads, [&](const LlgWorkload& w) { return is_enabled(w.key); });
-    if (need_llg) {
+    const bool any_spec_off =
+        std::ranges::any_of(kSpecCorpusOffWorkloads, [&](const CorpusDecodeWorkload& w) {
+            return is_spec_case_enabled(w.key);
+        });
+    const bool any_spec_on =
+        is_26b ? std::ranges::any_of(
+                     kSpecCorpusOnWorkloads26b,
+                     [&](const CorpusDecodeWorkload& w) { return is_spec_case_enabled(w.key); })
+               : std::ranges::any_of(kSpecCorpusOnWorkloads12b, [&](const CorpusDecodeWorkload& w) {
+                     return is_spec_case_enabled(w.key);
+                 });
+    const bool llg_json_off_enabled = is_26b && is_enabled(kLlgJsonOffWorkload.key);
+    const bool llg_json_mtp_enabled = is_spec_case_enabled("tg128_b1_llg_json_mtp");
+    const bool need_tokenizer =
+        any_spec_off || any_spec_on || llg_json_off_enabled || llg_json_mtp_enabled ||
+        (!is_26b && std::ranges::any_of(kLlgWorkloads,
+                                        [&](const LlgWorkload& w) { return is_enabled(w.key); }));
+    if (need_tokenizer) {
         auto vocab_res = WarpVocabTable::parse_tokenizer_json(*tok_json_res.value);
         if (!vocab_res.ok()) {
             throw BenchError(std::format("failed to parse .warp tokenizer: {}", vocab_res.error));
@@ -2249,8 +2854,13 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
         .gddr7_bw_gbs = result.prober_roofline->gddr7_bw_gbs,
         .warmup = options.warmup,
         .iters = options.iters,
+        .is_moe = (model_info.moe_total_experts > 0U),
+        .requested_speculative = WARP_SPECULATIVE_DISABLED,
+        .next_request_id = 1ULL,
+        .case_p50_tok_s = {},
     };
 
+    // 1) Non-speculative prefill, cached prefill, baseline decode, and baseline llguidance cases.
     for (const PrefillWorkload& prefill : kPrefillWorkloads) {
         if (is_enabled(prefill.key)) {
             run_prefill_case(rt, prefill.prompt_len, result.cases);
@@ -2259,18 +2869,66 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
     if (is_enabled("pp4096_cached")) {
         run_cached_prefill_case(rt, result.cases);
     }
-    for (const DecodeWorkload& decode : kDecodeWorkloads) {
-        if (is_enabled(decode.key)) {
-            run_decode_case(rt, decode, result.cases);
+    if (is_26b) {
+        for (const DecodeWorkload& decode : kGemma26bDecodeWorkloads) {
+            if (is_enabled(decode.key)) {
+                run_decode_case(rt, decode, result.cases);
+            }
+        }
+    } else {
+        for (const DecodeWorkload& decode : kDecodeWorkloads) {
+            if (is_enabled(decode.key)) {
+                run_decode_case(rt, decode, result.cases);
+            }
+        }
+        for (const LlgWorkload& llg_case : kLlgWorkloads) {
+            if (is_enabled(llg_case.key)) {
+                run_llg_decode_case(rt, llg_case, result.cases);
+            }
+        }
+        if (is_enabled("hot_reconfig")) {
+            run_hot_reconfig_case(rt, options.tied_bf16_lm_head, result.cases);
         }
     }
-    for (const LlgWorkload& llg_case : kLlgWorkloads) {
-        if (is_enabled(llg_case.key)) {
-            run_llg_decode_case(rt, llg_case, result.cases);
+
+    const uint32_t spec_ctx =
+        std::min<uint32_t>(rt.model_info.max_context_tokens, kL2HotReconfigBaseCtx);
+
+    // 2) Speculative OFF reference prose/code/JSON cases (still speculative=DISABLED).
+    if ((any_spec_off || llg_json_off_enabled) && (any_spec_on || llg_json_mtp_enabled)) {
+        apply_l2_speculative_mode(rt, options, load_max_batch, spec_ctx, WARP_SPECULATIVE_DISABLED);
+    }
+    for (const CorpusDecodeWorkload& w : kSpecCorpusOffWorkloads) {
+        if (is_spec_case_enabled(w.key)) {
+            run_corpus_decode_case(rt, w, result.cases);
         }
     }
-    if (is_enabled("hot_reconfig")) {
-        run_hot_reconfig_case(rt, options.tied_bf16_lm_head, result.cases);
+    if (llg_json_off_enabled) {
+        run_llg_decode_case(rt, kLlgJsonOffWorkload, result.cases);
+    }
+
+    // 3) In-place speculative enablement + MTP QAT / SuffixDrafter prose/code/JSON cases.
+    if (any_spec_on || llg_json_mtp_enabled) {
+        apply_l2_speculative_mode(rt, options, load_max_batch, spec_ctx, mtp_on_mode);
+        if (is_26b) {
+            for (const CorpusDecodeWorkload& w : kSpecCorpusOnWorkloads26b) {
+                if (is_spec_case_enabled(w.key)) {
+                    run_corpus_decode_case(rt, w, result.cases);
+                }
+            }
+            if (llg_json_mtp_enabled) {
+                run_llg_decode_case(rt, kLlgJsonMtpWorkload26b, result.cases);
+            }
+        } else {
+            for (const CorpusDecodeWorkload& w : kSpecCorpusOnWorkloads12b) {
+                if (is_spec_case_enabled(w.key)) {
+                    run_corpus_decode_case(rt, w, result.cases);
+                }
+            }
+            if (llg_json_mtp_enabled) {
+                run_llg_decode_case(rt, kLlgJsonMtpWorkload12b, result.cases);
+            }
+        }
     }
 
     finalize_result_telemetry(result);

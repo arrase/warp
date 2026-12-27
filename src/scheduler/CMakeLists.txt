@@ -37,6 +37,6 @@ target_include_directories(warp_scheduler SYSTEM PUBLIC
   ${CUDAToolkit_INCLUDE_DIRS}
 )
 target_link_libraries(warp_scheduler
-  PUBLIC warp_scheduler_core warp_llg_controller warp_format warp_sampling_gpu warp_kernels_dense_int4 warp_vmm
+  PUBLIC warp_scheduler_core warp_llg_controller warp_speculative_core warp_format warp_sampling_gpu warp_kernels_dense_int4 warp_vmm
   PRIVATE CUDA::cudart_static
 )

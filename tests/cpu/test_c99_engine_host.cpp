@@ -11,6 +11,7 @@
 #include "warp/scheduler/scheduler_core.hpp"
 #include "warp/scheduler/scheduler_types.hpp"
 #include "warp/vmm_arenas.hpp"
+#include "warp/vmm_moe_arena.hpp"
 #include "warp/warp_format.hpp"
 
 #include <gtest/gtest.h>
@@ -3022,6 +3023,658 @@ TEST(C99EngineHostTest, ConcurrentSubmitDuringExplicitUnparkWaitsWithoutBusyErro
     eng.reset();
     res_env.base.reservoir.reset();
     res_env.base.driver.expect_zero_leaks();
+}
+
+struct MockMoeSpecRecord {
+    std::mutex mu;
+    scheduler::SchedulerConfig last_load_sched{};
+    scheduler::SchedulerConfig last_reconfig_sched{};
+    uint32_t reconfig_calls = 0U;
+    uint32_t park_calls = 0U;
+    uint32_t reactivate_calls = 0U;
+    std::vector<std::string> events;
+    warp_speculative_mode_t last_active_spec_mode = WARP_SPECULATIVE_DISABLED;
+    warp_speculative_mode_t spec_mode_on_reactivate = WARP_SPECULATIVE_DISABLED;
+    bool drafter_mapped_on_reactivate = false;
+    bool fail_next_reactivate = false;
+    MoeArena* moe_arena_ptr = nullptr;
+};
+
+class MockMoeSpecFacade final : public scheduler::PipeAEngineFacade {
+  public:
+    static constexpr size_t kDensePages = 2U;
+    static constexpr uint64_t kDenseBytes = kDensePages * kVmmPageBytes;
+    static constexpr uint64_t kDrafterBytes = kVmmPageBytes;
+    static constexpr uint32_t kMoeLayers = 2U;
+    static constexpr uint32_t kMoeExpertsPerLayer = 4U;
+    static constexpr uint64_t kMoeBlobStride = 1ULL * kMiB;
+    static constexpr size_t kFullMoePages = 4U;
+    static constexpr uint64_t kStagingPinnedBytes = 64ULL * 1024ULL;
+
+    MockMoeSpecFacade(std::string model_id, HostMockResidencyEnv* env,
+                      const scheduler::SchedulerConfig& init_sched,
+                      std::shared_ptr<MockMoeSpecRecord> rec)
+        : env_(env), rec_(std::move(rec)), active_cfg_(init_sched),
+          host_experts_(kFullMoePages * kVmmPageBytes, std::byte{0x3C}) {
+        info_.model_id = std::move(model_id);
+        info_.vocab_size = kFakeVocabSize;
+        info_.hidden_size = 2816;
+        info_.num_layers = 30;
+        info_.max_context_tokens = init_sched.max_context_tokens;
+        info_.uses_mxfp8_lm_head = true;
+        info_.vram_weights_bytes = kDenseBytes;
+
+        spec_mode_ = (init_sched.speculative == WARP_SPECULATIVE_AUTO) ? WARP_SPECULATIVE_ENABLED
+                                                                       : init_sched.speculative;
+        drafter_mapped_ = (spec_mode_ == WARP_SPECULATIVE_ENABLED);
+
+        auto dense_out = VirtualArena::create(*env_->reservoir, env_->quiescer,
+                                              VirtualArenaConfig{.virtual_bytes = kDenseBytes,
+                                                                 .trailing_guard_pages = 1U,
+                                                                 .internal_guard_pages = {}});
+        EXPECT_TRUE(dense_out.ok());
+        dense_arena_ = std::move(*dense_out.value);
+        EXPECT_EQ(dense_arena_.map_range(0U, kDensePages), WARP_OK);
+        env_->write_weight_tag(dense_arena_, 0xCAFEBABEU);
+
+        MoeTransferOps xfer{};
+        xfer.copy_h2d_async = [](MoeTransferContext*, VmmDevicePtr, const std::byte*, size_t,
+                                 VmmStreamHandle) noexcept { return WARP_OK; };
+        xfer.upload_slot_table_async = [](MoeTransferContext*, VmmDevicePtr, const int32_t*, size_t,
+                                          VmmStreamHandle) noexcept { return WARP_OK; };
+
+        const size_t init_pages =
+            (init_sched.moe_max_pages > 0U)
+                ? std::min(init_sched.moe_max_pages, kFullMoePages)
+                : ((init_sched.moe_vram_budget_bytes > 0ULL)
+                       ? std::min<size_t>(
+                             static_cast<size_t>(init_sched.moe_vram_budget_bytes / kVmmPageBytes),
+                             kFullMoePages)
+                       : 3U);
+        active_moe_pages_ = init_pages;
+
+        MoeArenaConfig mcfg{};
+        mcfg.num_layers = kMoeLayers;
+        mcfg.num_experts = kMoeExpertsPerLayer;
+        mcfg.blob_stride_bytes = kMoeBlobStride;
+        mcfg.backing_mode = MoeBackingMode::HybridPinned;
+        mcfg.host_experts_base = host_experts_.data();
+        mcfg.host_experts_bytes = host_experts_.size();
+        mcfg.min_pages = 1U;
+        mcfg.max_pages = init_pages;
+        mcfg.transfer_ops = xfer;
+
+        auto moe_out = MoeArena::create(*env_->reservoir, env_->quiescer, mcfg);
+        EXPECT_TRUE(moe_out.ok());
+        moe_arena_ = std::move(*moe_out.value);
+        EXPECT_EQ(moe_arena_->seed_from_profile({}, init_pages), WARP_OK);
+        {
+            const std::scoped_lock lock(rec_->mu);
+            rec_->moe_arena_ptr = moe_arena_.get();
+            rec_->last_active_spec_mode = spec_mode_;
+        }
+    }
+
+    ~MockMoeSpecFacade() noexcept override = default;
+
+    warp_status_t submit(const scheduler::GenerationRequest&) override { return WARP_OK; }
+    warp_status_t step(const scheduler::StepCallback&) override { return WARP_OK; }
+    warp_status_t run_until_idle(const scheduler::StepCallback&) override { return WARP_OK; }
+    warp_status_t cancel(uint64_t) override { return WARP_OK; }
+    warp_status_t answer_now(uint64_t) override { return WARP_OK; }
+    warp_status_t clear_cache() override { return WARP_OK; }
+    warp_status_t score_forced(const scheduler::ForcedScoreRequest&,
+                               scheduler::ForcedScoreResult&) override {
+        return WARP_ERR_UNSUPPORTED;
+    }
+
+    scheduler::EngineMetrics metrics() const override {
+        scheduler::EngineMetrics m{};
+        m.decode_steps = 10ULL;
+        m.vram_weights_bytes = info_.vram_weights_bytes;
+        m.spec_draft_tokens_total = 40ULL;
+        m.spec_accepted_tokens_total = 32ULL;
+        m.spec_verify_steps_total = 10ULL;
+        m.spec_suffix_hits_total = 6ULL;
+        m.spec_drafter_time_us = 1200ULL;
+        m.moe_gpu_time_us = 3400ULL;
+        m.moe_cpu_time_us = 2100ULL;
+        m.moe_cold_experts_total = 48ULL;
+        return m;
+    }
+
+    const scheduler::EngineModelInfo& model_info() const override { return info_; }
+    const sampling::ReasoningDialect& dialect() const override { return dialect_; }
+
+    std::vector<VirtualArena*> weight_arenas() override { return {&dense_arena_}; }
+
+    warp_status_t reconfigure(const scheduler::SchedulerConfig& new_cfg, size_t, size_t) override {
+        spec_mode_ = (new_cfg.speculative == WARP_SPECULATIVE_AUTO) ? WARP_SPECULATIVE_ENABLED
+                                                                    : new_cfg.speculative;
+        drafter_mapped_ = !parked_ && (spec_mode_ == WARP_SPECULATIVE_ENABLED);
+        {
+            const std::scoped_lock lock(rec_->mu);
+            rec_->last_reconfig_sched = new_cfg;
+            ++rec_->reconfig_calls;
+            rec_->events.emplace_back("reconfigure");
+            rec_->last_active_spec_mode = spec_mode_;
+        }
+
+        if (moe_arena_ != nullptr &&
+            (new_cfg.moe_max_pages > 0U || new_cfg.moe_vram_budget_bytes > 0ULL)) {
+            const size_t target =
+                (new_cfg.moe_max_pages > 0U)
+                    ? std::min(new_cfg.moe_max_pages, kFullMoePages)
+                    : std::min<size_t>(
+                          static_cast<size_t>(new_cfg.moe_vram_budget_bytes / kVmmPageBytes),
+                          kFullMoePages);
+            if (target < moe_arena_->stats().mapped_pages) {
+                if (const warp_status_t st = moe_arena_->retract_tail_pages(target);
+                    st != WARP_OK) {
+                    return st;
+                }
+            }
+            if (const warp_status_t st = moe_arena_->set_page_cap(target); st != WARP_OK) {
+                return st;
+            }
+            if (!parked_ && target > moe_arena_->stats().mapped_pages) {
+                if (const warp_status_t st = moe_arena_->seed_from_profile({}, target);
+                    st != WARP_OK) {
+                    return st;
+                }
+            }
+            active_moe_pages_ = target;
+        }
+        active_cfg_ = new_cfg;
+        info_.max_context_tokens = new_cfg.max_context_tokens;
+        return WARP_OK;
+    }
+
+    void on_weights_parked() noexcept override {
+        parked_ = true;
+        drafter_mapped_ = false;
+        const std::scoped_lock lock(rec_->mu);
+        ++rec_->park_calls;
+        rec_->events.emplace_back("park");
+    }
+
+    warp_status_t on_weights_reactivated() noexcept override {
+        {
+            const std::scoped_lock lock(rec_->mu);
+            ++rec_->reactivate_calls;
+            rec_->events.emplace_back("reactivate");
+            rec_->spec_mode_on_reactivate = spec_mode_;
+            rec_->drafter_mapped_on_reactivate = (spec_mode_ == WARP_SPECULATIVE_ENABLED);
+            if (rec_->fail_next_reactivate) {
+                rec_->fail_next_reactivate = false;
+                return WARP_ERR_OUT_OF_MEMORY;
+            }
+        }
+        parked_ = false;
+        drafter_mapped_ = (spec_mode_ == WARP_SPECULATIVE_ENABLED);
+        if (moe_arena_ != nullptr) {
+            const size_t target = std::min(active_moe_pages_, moe_arena_->stats().max_pages);
+            if (moe_arena_->stats().mapped_pages < target) {
+                return moe_arena_->seed_from_profile({}, target);
+            }
+        }
+        return WARP_OK;
+    }
+
+    uint64_t pinned_staging_bytes() const noexcept override { return kStagingPinnedBytes; }
+
+    MoeArena* moe_arena() noexcept override { return moe_arena_.get(); }
+    uint64_t vram_moe_bytes() const noexcept override {
+        return (moe_arena_ != nullptr)
+                   ? (static_cast<uint64_t>(moe_arena_->stats().mapped_pages) * kVmmPageBytes)
+                   : 0ULL;
+    }
+    uint32_t moe_hot_experts() const noexcept override {
+        return (moe_arena_ != nullptr) ? static_cast<uint32_t>(moe_arena_->stats().hot_expert_count)
+                                       : 0U;
+    }
+    uint32_t moe_total_experts() const noexcept override {
+        return kMoeLayers * kMoeExpertsPerLayer;
+    }
+    uint64_t vram_drafter_bytes() const noexcept override {
+        return drafter_mapped_ ? kDrafterBytes : 0ULL;
+    }
+    warp_speculative_mode_t active_speculative_mode() const noexcept override { return spec_mode_; }
+
+  private:
+    HostMockResidencyEnv* env_ = nullptr;
+    std::shared_ptr<MockMoeSpecRecord> rec_;
+    scheduler::EngineModelInfo info_{};
+    sampling::ReasoningDialect dialect_{};
+    scheduler::SchedulerConfig active_cfg_{};
+    VirtualArena dense_arena_;
+    std::vector<std::byte> host_experts_;
+    std::unique_ptr<MoeArena> moe_arena_;
+    size_t active_moe_pages_ = 0U;
+    warp_speculative_mode_t spec_mode_ = WARP_SPECULATIVE_DISABLED;
+    bool drafter_mapped_ = false;
+    bool parked_ = false;
+};
+
+TEST(C99EngineHostTest, MoeVaAndSpeculativeLifecycleReconfigAndMetrics) {
+    HostMockResidencyEnv res_env;
+    auto rec = std::make_shared<MockMoeSpecRecord>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 2ULL * kMiB;
+
+    ModelFootprintSpec moe_spec{};
+    moe_spec.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4);
+    moe_spec.pipeline_kind = WARP_PIPELINE_A;
+    moe_spec.kv_codec_mask = WARP_KV_CODEC_MASK_BF16;
+    moe_spec.supported_speculative_mask = WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY;
+    moe_spec.default_priority = WARP_MODEL_PRIORITY_P1;
+    moe_spec.native_context_tokens = 32768U;
+    moe_spec.vocab_size = static_cast<uint32_t>(kFakeVocabSize);
+    moe_spec.hidden_size = 2816U;
+    moe_spec.default_max_batch = 2U;
+    moe_spec.vram_weights_bytes = MockMoeSpecFacade::kDenseBytes;
+    moe_spec.vram_drafter_bytes = MockMoeSpecFacade::kDrafterBytes;
+    moe_spec.moe.vram_experts_bytes = MockMoeSpecFacade::kFullMoePages * kVmmPageBytes;
+    moe_spec.moe.layers = MockMoeSpecFacade::kMoeLayers;
+    moe_spec.moe.num_experts = MockMoeSpecFacade::kMoeExpertsPerLayer;
+    moe_spec.moe.blob_stride_bytes = MockMoeSpecFacade::kMoeBlobStride;
+
+    BudgetSnapshot budget{};
+    budget.gpu_tier = WARP_TIER_16G;
+    budget.sm_count = 36U;
+    budget.vram_total_bytes = 15ULL * kMiB;
+    budget.vram_usable_bytes = 15ULL * kMiB;
+    budget.va_scratch_bytes = 2ULL * kMiB;
+    budget.vram_reserved_runtime_overhead_bytes = 2ULL * kMiB;
+    budget.vram_allocated_runtime_overhead_bytes = 2ULL * kMiB;
+    // 13 MiB arena budget: full (4+2+8=14) > 13 -> HYBRID; 13 - (6 + ~20 KiB MMU) -> 3 MoE pages.
+    budget.vram_budget_for_arenas_bytes = 13ULL * kMiB;
+    budget.host.pinned_budget_bytes = 128ULL * kMiB;
+    budget.host.ram_available_bytes = 256ULL * kMiB;
+    budget.host.rlimit_memlock_remaining_bytes = std::numeric_limits<uint64_t>::max();
+    budget.persistent_scratch_capacity_bytes = kDefaultPersistentScratchBytes;
+
+    EngineTestHooks hooks{};
+    hooks.residency_ops = res_env.make_ops();
+    hooks.reservoir = res_env.reservoir.get();
+    hooks.quiescer = &res_env.quiescer;
+    hooks.base_budget_override = budget;
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 128ULL * kMiB;
+    hooks.footprint_inspector = [moe_spec](const warp_model_config_t&) {
+        return Result<ModelFootprintSpec>::success(moe_spec);
+    };
+    hooks.model_loader = [&res_env, rec](const warp_model_config_t& cfg,
+                                         const scheduler::SchedulerConfig& sched_cfg,
+                                         const warp_prober_result_t&) -> ModelLoadOutcome {
+        {
+            const std::scoped_lock lock(rec->mu);
+            rec->last_load_sched = sched_cfg;
+        }
+        constexpr uint64_t kInitialPinned = (MockMoeSpecFacade::kFullMoePages * kVmmPageBytes) +
+                                            MockMoeSpecFacade::kStagingPinnedBytes;
+        return ModelLoadOutcome{
+            .facade = std::make_unique<MockMoeSpecFacade>(cfg.model_id, &res_env, sched_cfg, rec),
+            .classify_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = kInitialPinned,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    // 1. Load with AUTO speculative + AUTO MoE budget -> HYBRID_ELASTIC, 3 MoE pages, MTP enabled.
+    warp_model_config_t cfg = make_model_cfg("gemma4:26b-mock");
+    cfg.max_batch = 2U;
+    cfg.max_context_tokens = 4096U;
+    cfg.speculative = WARP_SPECULATIVE_AUTO;
+    cfg.moe_vram_budget_bytes = 0ULL;
+    warp_model_load_result_t lres{};
+    lres.struct_size = sizeof(lres);
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, &lres), WARP_OK);
+    EXPECT_EQ(lres.profile, static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
+    EXPECT_EQ(lres.speculative, static_cast<uint32_t>(WARP_SPECULATIVE_ENABLED));
+    EXPECT_EQ(lres.vram_weights_bytes,
+              MockMoeSpecFacade::kDenseBytes + MockMoeSpecFacade::kDrafterBytes);
+    EXPECT_EQ(lres.feasibility.vram_moe_budget_bytes, 3ULL * kVmmPageBytes);
+
+    {
+        const std::scoped_lock lock(rec->mu);
+        EXPECT_TRUE(rec->last_load_sched.is_hybrid_elastic);
+        EXPECT_EQ(rec->last_load_sched.speculative, WARP_SPECULATIVE_ENABLED);
+        EXPECT_EQ(rec->last_load_sched.moe_max_pages, 3U);
+        EXPECT_EQ(rec->last_load_sched.moe_vram_budget_bytes, 3ULL * kVmmPageBytes);
+    }
+
+    warp_model_info_t info{};
+    info.struct_size = sizeof(info);
+    uint32_t count = 0U;
+    ASSERT_EQ(warp_models_query(eng.get(), &info, 1U, &count), WARP_OK);
+    ASSERT_EQ(count, 1U);
+    EXPECT_EQ(info.speculative, static_cast<uint32_t>(WARP_SPECULATIVE_ENABLED));
+    EXPECT_EQ(info.vram_weights_bytes,
+              MockMoeSpecFacade::kDenseBytes + MockMoeSpecFacade::kDrafterBytes);
+    constexpr uint64_t kExpectedPinnedRam =
+        (MockMoeSpecFacade::kFullMoePages * kVmmPageBytes) + MockMoeSpecFacade::kStagingPinnedBytes;
+    EXPECT_EQ(info.vram_moe_bytes, 3ULL * kVmmPageBytes);
+    EXPECT_EQ(info.moe_hot_experts, 6U);
+    EXPECT_EQ(info.moe_total_experts, 8U);
+    EXPECT_EQ(info.pinned_ram_bytes, kExpectedPinnedRam);
+
+    warp_engine_metrics_t m{};
+    m.struct_size = sizeof(m);
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+    EXPECT_EQ(m.vram_weights_bytes,
+              MockMoeSpecFacade::kDenseBytes + MockMoeSpecFacade::kDrafterBytes);
+    EXPECT_EQ(m.vram_moe_bytes, 3ULL * kVmmPageBytes);
+    EXPECT_EQ(m.spec_draft_tokens_total, 40ULL);
+    EXPECT_EQ(m.spec_accepted_tokens_total, 32ULL);
+    EXPECT_EQ(m.spec_verify_steps_total, 10ULL);
+    EXPECT_EQ(m.spec_suffix_hits_total, 6ULL);
+    EXPECT_EQ(m.spec_drafter_time_us, 1200ULL);
+    EXPECT_EQ(m.moe_gpu_time_us, 3400ULL);
+    EXPECT_EQ(m.moe_cpu_time_us, 2100ULL);
+    EXPECT_EQ(m.moe_cold_experts_total, 48ULL);
+
+    // 2. Live reconfigure: switch speculative -> SUFFIX_ONLY (unmaps drafter) & shrink MoE -> 4 MiB.
+    warp_model_config_t reconf = cfg;
+    reconf.model_path = nullptr;
+    reconf.speculative = WARP_SPECULATIVE_SUFFIX_ONLY;
+    reconf.moe_vram_budget_bytes = 2ULL * kVmmPageBytes;
+    warp_model_load_result_t rres{};
+    rres.struct_size = sizeof(rres);
+    ASSERT_EQ(warp_model_load(eng.get(), &reconf, &rres), WARP_OK);
+    EXPECT_EQ(rres.speculative, static_cast<uint32_t>(WARP_SPECULATIVE_SUFFIX_ONLY));
+    EXPECT_EQ(rres.vram_weights_bytes, MockMoeSpecFacade::kDenseBytes);
+    EXPECT_EQ(rres.feasibility.vram_moe_budget_bytes, 2ULL * kVmmPageBytes);
+    EXPECT_EQ(rres.pinned_ram_bytes, kExpectedPinnedRam);
+    {
+        const std::scoped_lock lock(rec->mu);
+        EXPECT_EQ(rec->reconfig_calls, 1U);
+        EXPECT_EQ(rec->last_reconfig_sched.speculative, WARP_SPECULATIVE_SUFFIX_ONLY);
+        EXPECT_EQ(rec->last_reconfig_sched.moe_max_pages, 2U);
+        EXPECT_EQ(rec->last_reconfig_sched.moe_vram_budget_bytes, 2ULL * kVmmPageBytes);
+    }
+
+    ASSERT_EQ(warp_models_query(eng.get(), &info, 1U, &count), WARP_OK);
+    EXPECT_EQ(info.speculative, static_cast<uint32_t>(WARP_SPECULATIVE_SUFFIX_ONLY));
+    EXPECT_EQ(info.vram_weights_bytes, MockMoeSpecFacade::kDenseBytes);
+    EXPECT_EQ(info.vram_moe_bytes, 2ULL * kVmmPageBytes);
+    EXPECT_EQ(info.moe_hot_experts, 4U);
+    EXPECT_EQ(info.pinned_ram_bytes, kExpectedPinnedRam);
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+    EXPECT_EQ(m.vram_weights_bytes, MockMoeSpecFacade::kDenseBytes);
+    EXPECT_EQ(m.vram_moe_bytes, 2ULL * kVmmPageBytes);
+
+    // 3. Park: UnmapOnlyHook retracts VA_MoE to 0 pages with ZERO double-parking into HostMlocked!
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "gemma4:26b-mock", WARP_RESIDENCY_RAM_PARKED),
+              WARP_OK);
+    ASSERT_EQ(warp_models_query(eng.get(), &info, 1U, &count), WARP_OK);
+    EXPECT_EQ(info.residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+    EXPECT_EQ(info.vram_weights_bytes, 0ULL);
+    EXPECT_EQ(info.vram_moe_bytes, 0ULL);
+    EXPECT_EQ(info.moe_hot_experts, 0U);
+    EXPECT_EQ(info.host_parked_bytes, MockMoeSpecFacade::kDenseBytes);
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+    EXPECT_EQ(m.vram_moe_bytes, 0ULL);
+    EXPECT_EQ(res_env.reservoir->in_use_pages(), 0U);
+
+    // 4. Unpark: restores dense weights + VA_MoE (2 pages = 4 hot experts).
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "gemma4:26b-mock", WARP_RESIDENCY_VRAM_ACTIVE),
+              WARP_OK);
+    ASSERT_EQ(warp_models_query(eng.get(), &info, 1U, &count), WARP_OK);
+    EXPECT_EQ(info.residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(info.vram_weights_bytes, MockMoeSpecFacade::kDenseBytes);
+    EXPECT_EQ(info.vram_moe_bytes, 2ULL * kVmmPageBytes);
+    EXPECT_EQ(info.moe_hot_experts, 4U);
+    ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+    EXPECT_EQ(m.vram_moe_bytes, 2ULL * kVmmPageBytes);
+
+    // 5. Unload unregisters :va_moe cleanly and releases every physical page.
+    ASSERT_EQ(warp_model_set_residency(eng.get(), "gemma4:26b-mock", WARP_RESIDENCY_UNLOADED),
+              WARP_OK);
+    ASSERT_EQ(warp_models_query(eng.get(), nullptr, 0U, &count), WARP_OK);
+    EXPECT_EQ(count, 0U);
+
+    eng.reset();
+    res_env.reservoir.reset();
+    res_env.driver.expect_zero_leaks();
+}
+
+TEST(C99EngineHostTest, SyntheticFallbackPreservesMoeAndSpeculativeFootprintSpec) {
+    HostMockResidencyEnv res_env;
+    auto rec = std::make_shared<MockMoeSpecRecord>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 2ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.residency_ops = res_env.make_ops();
+    hooks.reservoir = res_env.reservoir.get();
+    hooks.quiescer = &res_env.quiescer;
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 128ULL * kMiB;
+    hooks.model_loader = [&res_env, rec](const warp_model_config_t& cfg,
+                                         const scheduler::SchedulerConfig& sched_cfg,
+                                         const warp_prober_result_t&) -> ModelLoadOutcome {
+        constexpr uint64_t kInitialPinned = (MockMoeSpecFacade::kFullMoePages * kVmmPageBytes) +
+                                            MockMoeSpecFacade::kStagingPinnedBytes;
+        return ModelLoadOutcome{
+            .facade = std::make_unique<MockMoeSpecFacade>(cfg.model_id, &res_env, sched_cfg, rec),
+            .classify_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = kInitialPinned,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    // Load with nonexistent path + no footprint_inspector -> exercises spec_from_loaded_outcome().
+    warp_model_config_t cfg = make_model_cfg("gemma4:26b-synth");
+    cfg.speculative = WARP_SPECULATIVE_AUTO;
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
+
+    // Dry-run reconfigure with explicit speculative=ENABLED and moe_vram_budget=4 MiB only succeeds
+    // when spec_from_loaded_outcome() preserved arch_id, supported_speculative_mask,
+    // vram_drafter_bytes, and spec.moe!
+    warp_model_config_t dry = cfg;
+    dry.model_path = nullptr;
+    dry.flags = WARP_MODEL_FLAG_DRY_RUN;
+    dry.speculative = WARP_SPECULATIVE_ENABLED;
+    dry.moe_vram_budget_bytes = 2ULL * kVmmPageBytes;
+    warp_model_load_result_t dres{};
+    dres.struct_size = sizeof(dres);
+    ASSERT_EQ(warp_model_load(eng.get(), &dry, &dres), WARP_OK);
+    EXPECT_EQ(dres.feasible, 1U);
+    EXPECT_EQ(dres.speculative, static_cast<uint32_t>(WARP_SPECULATIVE_ENABLED));
+    EXPECT_EQ(dres.vram_weights_bytes,
+              MockMoeSpecFacade::kDenseBytes + MockMoeSpecFacade::kDrafterBytes);
+    EXPECT_EQ(dres.feasibility.vram_moe_budget_bytes, 2ULL * kVmmPageBytes);
+
+    eng.reset();
+    res_env.reservoir.reset();
+    res_env.driver.expect_zero_leaks();
+}
+
+TEST(C99EngineHostTest, RamParkedToVramActiveReconfigOrdersBeforeUnparkAndRollsBackMoeCap) {
+    HostMockResidencyEnv res_env;
+    auto rec = std::make_shared<MockMoeSpecRecord>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 2ULL * kMiB;
+
+    ModelFootprintSpec moe_spec{};
+    moe_spec.arch_id = static_cast<uint32_t>(WarpArchId::GEMMA4);
+    moe_spec.pipeline_kind = WARP_PIPELINE_A;
+    moe_spec.kv_codec_mask = WARP_KV_CODEC_MASK_BF16;
+    moe_spec.supported_speculative_mask = WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY;
+    moe_spec.default_priority = WARP_MODEL_PRIORITY_P1;
+    moe_spec.native_context_tokens = 32768U;
+    moe_spec.vocab_size = static_cast<uint32_t>(kFakeVocabSize);
+    moe_spec.hidden_size = 2816U;
+    moe_spec.default_max_batch = 2U;
+    moe_spec.vram_weights_bytes = MockMoeSpecFacade::kDenseBytes;
+    moe_spec.vram_drafter_bytes = MockMoeSpecFacade::kDrafterBytes;
+    moe_spec.moe.vram_experts_bytes = MockMoeSpecFacade::kFullMoePages * kVmmPageBytes;
+    moe_spec.moe.layers = MockMoeSpecFacade::kMoeLayers;
+    moe_spec.moe.num_experts = MockMoeSpecFacade::kMoeExpertsPerLayer;
+    moe_spec.moe.blob_stride_bytes = MockMoeSpecFacade::kMoeBlobStride;
+
+    BudgetSnapshot budget{};
+    budget.gpu_tier = WARP_TIER_16G;
+    budget.sm_count = 36U;
+    budget.vram_total_bytes = 15ULL * kMiB;
+    budget.vram_usable_bytes = 15ULL * kMiB;
+    budget.va_scratch_bytes = 2ULL * kMiB;
+    budget.vram_reserved_runtime_overhead_bytes = 2ULL * kMiB;
+    budget.vram_allocated_runtime_overhead_bytes = 2ULL * kMiB;
+    budget.vram_budget_for_arenas_bytes = 13ULL * kMiB;
+    budget.host.pinned_budget_bytes = 128ULL * kMiB;
+    budget.host.ram_available_bytes = 256ULL * kMiB;
+    budget.host.rlimit_memlock_remaining_bytes = std::numeric_limits<uint64_t>::max();
+    budget.persistent_scratch_capacity_bytes = kDefaultPersistentScratchBytes;
+
+    EngineTestHooks hooks{};
+    hooks.residency_ops = res_env.make_ops();
+    hooks.reservoir = res_env.reservoir.get();
+    hooks.quiescer = &res_env.quiescer;
+    hooks.base_budget_override = budget;
+    hooks.prober_result.struct_size = sizeof(warp_prober_result_t);
+    hooks.prober_result.max_pinned_ram_budget_bytes = 128ULL * kMiB;
+    hooks.footprint_inspector = [moe_spec](const warp_model_config_t&) {
+        return Result<ModelFootprintSpec>::success(moe_spec);
+    };
+    hooks.model_loader = [&res_env, rec](const warp_model_config_t& cfg,
+                                         const scheduler::SchedulerConfig& sched_cfg,
+                                         const warp_prober_result_t&) -> ModelLoadOutcome {
+        return ModelLoadOutcome{
+            .facade = std::make_unique<MockMoeSpecFacade>(cfg.model_id, &res_env, sched_cfg, rec),
+            .classify_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = (MockMoeSpecFacade::kFullMoePages * kVmmPageBytes) +
+                                MockMoeSpecFacade::kStagingPinnedBytes,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    // 1. Load active with MTP enabled (3 MoE pages), then park into RAM.
+    warp_model_config_t cfg = make_model_cfg("gemma4:26b-reconf-order");
+    cfg.max_batch = 2U;
+    cfg.max_context_tokens = 4096U;
+    cfg.speculative = WARP_SPECULATIVE_AUTO;
+    ASSERT_EQ(warp_model_load(eng.get(), &cfg, nullptr), WARP_OK);
+    ASSERT_EQ(
+        warp_model_set_residency(eng.get(), "gemma4:26b-reconf-order", WARP_RESIDENCY_RAM_PARKED),
+        WARP_OK);
+    {
+        const std::scoped_lock lock(rec->mu);
+        rec->events.clear();
+    }
+
+    // 2. RAM_PARKED -> VRAM_ACTIVE with speculative = DISABLED & 2 MoE pages MUST run
+    //    reconfigure() BEFORE unpark() so on_weights_reactivated() never maps the disabled MTP.
+    warp_model_config_t wake_cfg = cfg;
+    wake_cfg.model_path = nullptr;
+    wake_cfg.target_residency = static_cast<uint32_t>(WARP_TARGET_RESIDENCY_VRAM_ACTIVE);
+    wake_cfg.speculative = WARP_SPECULATIVE_DISABLED;
+    wake_cfg.moe_vram_budget_bytes = 2ULL * kVmmPageBytes;
+    warp_model_load_result_t wres{};
+    wres.struct_size = sizeof(wres);
+    ASSERT_EQ(warp_model_load(eng.get(), &wake_cfg, &wres), WARP_OK);
+    {
+        const std::scoped_lock lock(rec->mu);
+        ASSERT_EQ(rec->events.size(), 2U);
+        EXPECT_EQ(rec->events[0], "reconfigure");
+        EXPECT_EQ(rec->events[1], "reactivate");
+        EXPECT_EQ(rec->spec_mode_on_reactivate, WARP_SPECULATIVE_DISABLED);
+        EXPECT_FALSE(rec->drafter_mapped_on_reactivate);
+    }
+
+    warp_model_info_t info{};
+    info.struct_size = sizeof(info);
+    uint32_t count = 0U;
+    ASSERT_EQ(warp_models_query(eng.get(), &info, 1U, &count), WARP_OK);
+    ASSERT_EQ(count, 1U);
+    EXPECT_EQ(info.residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(info.speculative, static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED));
+    EXPECT_EQ(info.vram_weights_bytes, MockMoeSpecFacade::kDenseBytes);
+    EXPECT_EQ(info.vram_moe_bytes, 2ULL * kVmmPageBytes);
+
+    // 3. Failed unpark() during RAM_PARKED -> VRAM_ACTIVE reconfigure rolls back facade config
+    //    AND restores old_moe_cap (2 pages) cleanly.
+    ASSERT_EQ(
+        warp_model_set_residency(eng.get(), "gemma4:26b-reconf-order", WARP_RESIDENCY_RAM_PARKED),
+        WARP_OK);
+    MoeArena* moe = nullptr;
+    {
+        const std::scoped_lock lock(rec->mu);
+        moe = rec->moe_arena_ptr;
+        rec->events.clear();
+        rec->fail_next_reactivate = true;
+    }
+    ASSERT_NE(moe, nullptr);
+    ASSERT_EQ(moe->stats().max_pages, 2U);
+
+    warp_model_config_t fail_wake = wake_cfg;
+    fail_wake.speculative = WARP_SPECULATIVE_ENABLED;
+    fail_wake.moe_vram_budget_bytes = 1ULL * kVmmPageBytes;
+    warp_model_load_result_t fres{};
+    fres.struct_size = sizeof(fres);
+    EXPECT_EQ(warp_model_load(eng.get(), &fail_wake, &fres), WARP_ERR_OUT_OF_MEMORY);
+    EXPECT_EQ(moe->stats().max_pages, 2U);
+    {
+        const std::scoped_lock lock(rec->mu);
+        ASSERT_GE(rec->events.size(), 3U);
+        EXPECT_EQ(rec->events[0], "reconfigure");
+        EXPECT_EQ(rec->events[1], "reactivate");
+        EXPECT_EQ(rec->events[2], "reconfigure"); // rollback while RAM_PARKED
+        EXPECT_EQ(rec->last_active_spec_mode, WARP_SPECULATIVE_DISABLED);
+    }
+    ASSERT_EQ(warp_models_query(eng.get(), &info, 1U, &count), WARP_OK);
+    EXPECT_EQ(info.residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+
+    // 4. Failed unpark() inside make_room_and_unpark restores old_moe_cap cleanly.
+    ASSERT_EQ(moe->set_page_cap(4U), WARP_OK);
+    {
+        const std::scoped_lock lock(rec->mu);
+        rec->fail_next_reactivate = true;
+    }
+    EXPECT_EQ(
+        warp_model_set_residency(eng.get(), "gemma4:26b-reconf-order", WARP_RESIDENCY_VRAM_ACTIVE),
+        WARP_ERR_OUT_OF_MEMORY);
+    EXPECT_EQ(moe->stats().max_pages, 4U);
+
+    // 5. Clean unpark & unload verify zero leaks after rollback.
+    ASSERT_EQ(
+        warp_model_set_residency(eng.get(), "gemma4:26b-reconf-order", WARP_RESIDENCY_VRAM_ACTIVE),
+        WARP_OK);
+    ASSERT_EQ(
+        warp_model_set_residency(eng.get(), "gemma4:26b-reconf-order", WARP_RESIDENCY_UNLOADED),
+        WARP_OK);
+
+    eng.reset();
+    res_env.reservoir.reset();
+    res_env.driver.expect_zero_leaks();
 }
 
 } // namespace

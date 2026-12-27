@@ -118,8 +118,33 @@ inline bool decode_group_32_sse2(const std::byte* src, uint64_t group_elem,
     return true;
 }
 
-inline double quantize_group_fast_sse2(const std::array<float, kWarpInt4GroupSize>& w, float d0_f32,
-                                       uint8_t* codes_grp) noexcept {
+// Early-exit relative MSE threshold (0.01^2 = 1e-4 => <= 1% rel L2 error) for QAT grid search.
+constexpr double kQatGridEarlyExitRelMse = 1.0e-4;
+
+struct FastQuantResult {
+    double d_ls = 0.0;
+    double sse_f16 = 0.0;
+    uint16_t scale_f16 = 0U;
+    bool valid_f16 = false;
+};
+
+inline double compute_sum_w2_sse2(const std::array<float, kWarpInt4GroupSize>& w) noexcept {
+    __m128d acc_lo = _mm_setzero_pd();
+    __m128d acc_hi = _mm_setzero_pd();
+    for (size_t idx = 0; idx < 8U; ++idx) {
+        const __m128 wv = _mm_load_ps(w.data() + (idx * 4U));
+        const __m128d lo = _mm_cvtps_pd(wv);
+        const __m128d hi = _mm_cvtps_pd(_mm_movehl_ps(wv, wv));
+        acc_lo = _mm_add_pd(acc_lo, _mm_mul_pd(lo, lo));
+        acc_hi = _mm_add_pd(acc_hi, _mm_mul_pd(hi, hi));
+    }
+    const __m128d acc = _mm_add_pd(acc_lo, acc_hi);
+    return _mm_cvtsd_f64(acc) + _mm_cvtsd_f64(_mm_unpackhi_pd(acc, acc));
+}
+
+inline FastQuantResult quantize_group_fast_sse2(const std::array<float, kWarpInt4GroupSize>& w,
+                                                double sum_w2, float d0_f32,
+                                                uint8_t* codes_grp) noexcept {
     const __m128 v_inv_d0 = _mm_set1_ps(1.0F / d0_f32);
     const __m128 v_lo = _mm_set1_ps(-8.0F);
     const __m128 v_hi = _mm_set1_ps(7.0F);
@@ -161,8 +186,22 @@ inline double quantize_group_fast_sse2(const std::array<float, kWarpInt4GroupSiz
     const __m128d acc = _mm_add_pd(acc_lo, acc_hi);
     const double sum_wq = _mm_cvtsd_f64(acc) + _mm_cvtsd_f64(_mm_unpackhi_pd(acc, acc));
 
-    // d0_f32 >= 1e-30F guarantees the extremum weight quantizes to -8 or +7, so sum_qq >= 49.
-    return sum_wq / static_cast<double>(sum_qq);
+    // d0_f32 >= 1e-30F guarantees at least one non-zero quantized code (sum_qq >= 1).
+    const double d_ls = sum_wq / static_cast<double>(sum_qq);
+    if (!std::isfinite(d_ls) || d_ls > kMaxF16Scale) {
+        return FastQuantResult{.d_ls = d_ls, .sse_f16 = 0.0, .scale_f16 = 0U, .valid_f16 = false};
+    }
+    const uint16_t scale_f16 = f32_to_f16(static_cast<float>(d_ls));
+    const auto d_f16 = static_cast<double>(f16_to_f32(scale_f16));
+    const double delta = d_f16 - d_ls;
+    const double sse_f16 =
+        std::max(0.0, (sum_w2 - (d_ls * sum_wq)) + (delta * delta * static_cast<double>(sum_qq)));
+    return FastQuantResult{
+        .d_ls = d_ls,
+        .sse_f16 = sse_f16,
+        .scale_f16 = scale_f16,
+        .valid_f16 = true,
+    };
 }
 
 [[gnu::noinline, gnu::cold]] double
@@ -210,13 +249,66 @@ inline QuantizeStatus quantize_single_group(const std::byte* src, uint64_t group
         return Ok;
     }
 
-    const double d_ls = (d0_f32 >= kFastFloatScaleFloor)
-                            ? quantize_group_fast_sse2(w, d0_f32, codes_grp)
-                            : quantize_group_tiny_f64(w, w_min, w_max, codes_grp);
-    if (!std::isfinite(d_ls) || d_ls > kMaxF16Scale) {
+    if (d0_f32 < kFastFloatScaleFloor) {
+        const double d_ls = quantize_group_tiny_f64(w, w_min, w_max, codes_grp);
+        if (!std::isfinite(d_ls) || d_ls > kMaxF16Scale) {
+            return ScaleOverflow;
+        }
+        out_scale = f32_to_f16(static_cast<float>(d_ls));
+        return Ok;
+    }
+
+    const double sum_w2 = compute_sum_w2_sse2(w);
+    const FastQuantResult base = quantize_group_fast_sse2(w, sum_w2, d0_f32, codes_grp);
+    if (!base.valid_f16) {
         return ScaleOverflow;
     }
-    out_scale = f32_to_f16(static_cast<float>(d_ls));
+
+    // Fast path: full-range QAT groups (extremum at -8 or +7) match the lattice on d0 immediately.
+    const double early_exit_sse = kQatGridEarlyExitRelMse * sum_w2;
+    if (base.sse_f16 <= early_exit_sse) {
+        out_scale = base.scale_f16;
+        return Ok;
+    }
+
+    // Sub-full-range QAT grids (e.g. Gemma 4 26B MLP/MoE groups whose max(|q|) is in {1..7})
+    // satisfy absmax = k * d_true for some integer k in [1, 7]; accept a sub-full-range lattice
+    // divisor only when it actually snaps to a QAT grid (<= 2% rel L2 error, leaving non-QAT
+    // continuous weights on the full-range d0 scale).
+    constexpr double kQatLatticeMatchRelMse = 4.0e-4;
+    const double lattice_match_sse = kQatLatticeMatchRelMse * sum_w2;
+    const float amax = std::max(-w_min, w_max);
+    double best_sse = base.sse_f16;
+    uint16_t best_scale = base.scale_f16;
+    bool found_lattice = false;
+    std::array<uint8_t, 16U> best_codes{};
+    std::array<uint8_t, 16U> cand_codes{};
+    for (int k = 7; k >= 1; --k) {
+        const float d_cand = amax / static_cast<float>(k);
+        if (d_cand <= d0_f32 * 1.0001F) {
+            continue;
+        }
+        const FastQuantResult cand = quantize_group_fast_sse2(w, sum_w2, d_cand, cand_codes.data());
+        if (!cand.valid_f16) {
+            continue;
+        }
+        if (cand.sse_f16 < best_sse && cand.sse_f16 <= lattice_match_sse) {
+            best_sse = cand.sse_f16;
+            best_scale = cand.scale_f16;
+            best_codes = cand_codes;
+            found_lattice = true;
+            if (best_sse <= early_exit_sse) {
+                break;
+            }
+        }
+    }
+
+    if (found_lattice) {
+        std::memcpy(codes_grp, best_codes.data(), best_codes.size());
+        out_scale = best_scale;
+    } else {
+        out_scale = base.scale_f16;
+    }
     return Ok;
 }
 

@@ -16,6 +16,7 @@
 struct LlgMatcher;
 
 namespace warp {
+class MoeArena;
 class VirtualArena;
 } // namespace warp
 
@@ -30,6 +31,10 @@ struct SchedulerConfig {
     int eval_lm_head_micro_batch = 64;
     bool enable_prefix_cache = true;
     bool enable_cuda_graphs = true;
+    warp_speculative_mode_t speculative = WARP_SPECULATIVE_AUTO;
+    uint64_t moe_vram_budget_bytes = 0ULL;
+    size_t moe_max_pages = 0U;
+    bool is_hybrid_elastic = false;
 };
 
 struct GenerationRequest {
@@ -109,6 +114,14 @@ struct EngineMetrics {
     uint64_t llg_mask_count = 0ULL;
     uint64_t llg_reject_count = 0ULL;
     uint64_t llg_ff_tokens_total = 0ULL;
+    uint64_t spec_draft_tokens_total = 0ULL;
+    uint64_t spec_accepted_tokens_total = 0ULL;
+    uint64_t spec_verify_steps_total = 0ULL;
+    uint64_t spec_suffix_hits_total = 0ULL;
+    uint64_t spec_drafter_time_us = 0ULL;
+    uint64_t moe_gpu_time_us = 0ULL;
+    uint64_t moe_cpu_time_us = 0ULL;
+    uint64_t moe_cold_experts_total = 0ULL;
 };
 
 using StepCallback = std::function<void(const StepEvent&)>;
@@ -181,6 +194,14 @@ class PipeAEngineFacade {
     [[nodiscard]] virtual SchedulerConfig active_config() const noexcept { return {}; }
     [[nodiscard]] virtual std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept {
         return {0U, 0U};
+    }
+    [[nodiscard]] virtual warp::MoeArena* moe_arena() noexcept { return nullptr; }
+    [[nodiscard]] virtual uint64_t vram_moe_bytes() const noexcept { return 0ULL; }
+    [[nodiscard]] virtual uint32_t moe_hot_experts() const noexcept { return 0U; }
+    [[nodiscard]] virtual uint32_t moe_total_experts() const noexcept { return 0U; }
+    [[nodiscard]] virtual uint64_t vram_drafter_bytes() const noexcept { return 0ULL; }
+    [[nodiscard]] virtual warp_speculative_mode_t active_speculative_mode() const noexcept {
+        return WARP_SPECULATIVE_DISABLED;
     }
 
   protected:

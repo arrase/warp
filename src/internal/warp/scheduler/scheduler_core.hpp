@@ -18,6 +18,10 @@
 
 namespace warp::scheduler {
 
+inline constexpr int kMaxSpecDraftTokens = 7;
+inline constexpr int kMaxSpecVerifyRows = kMaxSpecDraftTokens + 1;
+inline constexpr int kMaxSpecBatchRows = kMaxFfDecodeRows;
+
 inline constexpr std::array<int, 6U> kDecodeGraphBuckets = {1, 2, 3, 4, 8, 16};
 
 [[nodiscard]] int select_decode_bucket(int live_rows, int max_batch) noexcept;
@@ -45,6 +49,8 @@ struct DecodeSlotSlice {
     int row_count = 1;
     int ff_token_count = 0;
     bool sample_last_row = true;
+    int spec_draft_count = 0;
+    bool is_speculative = false;
 };
 
 struct DecodePlan {
@@ -104,6 +110,12 @@ struct RequestSlot {
     int32_t last_token_id = -1;
     bool finished = false;
     bool cancelled = false;
+    int spec_base_kv_len = 0;
+    int spec_allocated_kv_len = 0;
+    std::array<int32_t, kMaxSpecDraftTokens> pending_draft_tokens{};
+    int pending_draft_count = 0;
+    SpeculativeKvSnapshot spec_kv_snapshot{};
+    std::vector<int32_t> committed_kv_tokens;
     SequenceKvState kv_state{};
 
     [[nodiscard]] std::span<const int32_t> prompt_span() const noexcept {
@@ -136,6 +148,35 @@ plan_forced_score_chunks(int total_tokens, int chunk_size, int lm_head_micro_bat
                                            uint64_t& sampling_step_idx,
                                            std::vector<StepEvent>& out_events);
 
+struct SpecSlotCommitInput {
+    size_t slot_idx = 0U;
+    sampling::PhaseSamplerHost* sampler = nullptr;
+    uint64_t* sampling_step_idx = nullptr;
+    std::span<const int32_t> accepted_tokens;
+    std::span<const float> token_logprobs;
+    std::span<const uint32_t> top_counts;
+    std::span<const std::array<sampling::TopLogprobEntry, sampling::kMaxTopLogprobs>> top_logprobs;
+    std::span<const uint8_t> token_grammar_mutated;
+    std::span<const uint8_t> token_is_forced;
+    std::span<const warp_finish_reason_t> token_finish_reasons;
+    bool grammar_mutated = false;
+    bool cancelled = false;
+    warp_status_t error_status = WARP_OK;
+};
+
+struct SpecSlotCommitResult {
+    size_t slot_idx = 0U;
+    uint64_t request_id = 0ULL;
+    int actual_committed_count = 0;
+    int accepted_draft_count = 0;
+    int kv_len_after = 0;
+    int rolled_back_kv_tokens = 0;
+    bool truncated_by_stop_or_reasoning = false;
+    bool is_finished = false;
+    bool slot_released = false;
+    warp_finish_reason_t finish_reason = WARP_FINISH_NONE;
+};
+
 // Pure-CPU continuous batching planner enforcing strict P1/P2 separation and graph budgets.
 class SchedulerCore {
   public:
@@ -151,6 +192,13 @@ class SchedulerCore {
     [[nodiscard]] warp_status_t submit(const GenerationRequest& req);
     [[nodiscard]] warp_status_t plan_next_step(StepPlan& out_plan);
 
+    // Plans the next step using per-slot speculative draft proposals indexed by slot_idx (pass
+    // an empty span when proposing 0 drafts). Enforces strict P1/P2 separation, row_count_i <= 8
+    // for speculative slots, sum_i row_count_i <= 16, and captures per-slot rollback snapshots.
+    [[nodiscard]] warp_status_t
+    build_speculative_decode_step(std::span<const std::span<const int32_t>> per_slot_drafts,
+                                  StepPlan& out_plan);
+
     [[nodiscard]] warp_status_t
     complete_prefill_chunk(const PrefillPlan& plan,
                            std::optional<int32_t> sampled_token = std::nullopt,
@@ -159,6 +207,19 @@ class SchedulerCore {
     [[nodiscard]] warp_status_t complete_decode_step(const DecodePlan& plan,
                                                      std::span<const int32_t> sampled_tokens,
                                                      std::span<const bool> finished_flags);
+
+    // Transactionally commits verified speculative tokens across every slot in `plan`:
+    // walks tokens sequentially through each slot's PhaseSamplerHost / ReasoningController,
+    // truncates immediately on stop/EOS/max_new_tokens/reasoning transitions, rolls back
+    // uncommitted KV blocks via PrefixCache::rollback_range(), publishes newly completed prefix
+    // super-blocks up to committed_kv_len, emits StepEvents, and returns per-slot commit stats.
+    [[nodiscard]] warp_status_t commit_slots(const DecodePlan& plan,
+                                             std::span<const SpecSlotCommitInput> inputs,
+                                             const StepCallback& on_event,
+                                             std::vector<SpecSlotCommitResult>& out_results);
+
+    // Rolls back uncommitted speculative KV allocations for every active slot in `plan`.
+    void rollback_speculative_decode_step(const DecodePlan& plan) noexcept;
 
     [[nodiscard]] warp_status_t cancel(uint64_t request_id);
     void clear_cache();
@@ -174,6 +235,8 @@ class SchedulerCore {
     [[nodiscard]] uint64_t graphs_reserved_bytes() const noexcept;
 
     [[nodiscard]] bool has_active_or_waiting() const noexcept;
+    [[nodiscard]] bool has_pending_prefill() const noexcept;
+    [[nodiscard]] std::vector<size_t> active_decode_slots() const;
     [[nodiscard]] size_t active_slot_count() const noexcept;
     [[nodiscard]] uint32_t available_slots() const noexcept;
     [[nodiscard]] std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept;

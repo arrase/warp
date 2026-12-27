@@ -593,6 +593,28 @@ TEST(CliParserTest, ParsesConvertAndVerifyArguments) {
         EXPECT_EQ(parse_fp8_quant_method("mse"), Fp8QuantMethod::Mse);
         EXPECT_EQ(parse_fp8_quant_method("gptq"), Fp8QuantMethod::Gptq);
         EXPECT_EQ(parse_fp8_quant_method("bogus"), std::nullopt);
+
+        const std::array<std::string_view, 10> drafter_args{
+            "--input",        "/tmp/hf",       "--output",
+            "/tmp/out.warp",  "--drafter-dir", "/tmp/drafter",
+            "--drafter-repo", "org/assistant", "--drafter-revision",
+            "rev99",
+        };
+        const ConvertCliParseResult drafter_res = parse_convert_cli_args(drafter_args);
+        ASSERT_TRUE(drafter_res.ok()) << drafter_res.error;
+        EXPECT_EQ(drafter_res.options.convert.drafter_dir, "/tmp/drafter");
+        EXPECT_EQ(drafter_res.options.convert.drafter_repo, "org/assistant");
+        EXPECT_EQ(drafter_res.options.convert.drafter_revision, "rev99");
+        EXPECT_NE(convert_cli_usage().find("--drafter-dir"), std::string_view::npos);
+        EXPECT_EQ(convert_cli_usage().find("--mtp-body-codec"), std::string_view::npos);
+        EXPECT_NE(convert_cli_usage().find("--drafter-repo"), std::string_view::npos);
+        EXPECT_NE(convert_cli_usage().find("--drafter-revision"), std::string_view::npos);
+
+        // Removed Gate D1 flag must be rejected cleanly as unknown.
+        const std::array<std::string_view, 6> removed_mtp_codec{
+            "--input", "/tmp/hf", "--output", "/tmp/out.warp", "--mtp-body-codec", "fp8",
+        };
+        EXPECT_FALSE(parse_convert_cli_args(removed_mtp_codec).ok());
     }
 
     // warp-convert --help & errors.
@@ -2115,6 +2137,337 @@ TEST(WarpConvertGemma4MoeTest, CustomExpertProfileMxfp8LmHeadAndNegativeControls
         EXPECT_FALSE(res.ok());
         EXPECT_NE(res.error.find("non-finite"), std::string::npos) << res.error;
         EXPECT_FALSE(std::filesystem::exists(nan_out));
+    }
+}
+
+TEST(WarpConvertDrafterMtpTest, ConvertsGemma4DenseAndMoeInt4DraftersRoundtrip) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    // 1. Gemma 4 12B dense + official-style 4L MTP assistant in INT4_SYM_G32 + MXFP8 lm_head.
+    {
+        const auto base_dir = tmp.path / "gemma4_dense_base";
+        write_synthetic_gemma4_checkpoint(base_dir, build_synthetic_gemma4_tensors(), false);
+
+        const auto drafter_dir = tmp.path /
+                                 "models--google--gemma-4-12B-it-qat-q4_0-unquantized-assistant" /
+                                 "snapshots" / "18934064dd4c";
+        const std::vector<SyntheticTensor> drafter_tensors =
+            build_synthetic_drafter_mtp_tensors(128U, 64U, 128U, 64U, 2U, 64U, 64U, 4U);
+        StringMap<const SyntheticTensor*> by_name;
+        for (const SyntheticTensor& t : drafter_tensors) {
+            by_name.emplace(t.name, &t);
+        }
+        write_synthetic_drafter_mtp_checkpoint(drafter_dir, drafter_tensors,
+                                               "gemma4_unified_assistant", 128U, 64U, 128U, 64U, 2U,
+                                               1U, 1U, 64U, 64U, 4U, false);
+
+        const auto out_1t = tmp.path / "dense_mtp_int4_1t.warp";
+        const auto out_2t = tmp.path / "dense_mtp_int4_2t.warp";
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = out_1t;
+        opts.drafter_dir = drafter_dir;
+        opts.mxfp8_lm_head = true;
+        opts.num_threads = 1U;
+        const auto res1 = convert_hf_to_warp(opts);
+        ASSERT_TRUE(res1.ok()) << res1.error;
+
+        opts.output_path = out_2t;
+        opts.num_threads = 2U;
+        const auto res2 = convert_hf_to_warp(opts);
+        ASSERT_TRUE(res2.ok()) << res2.error;
+        EXPECT_EQ(res1.value->header_sha256_hex, res2.value->header_sha256_hex);
+        EXPECT_EQ(res1.value->file_size, res2.value->file_size);
+
+        // meta, tokenizer, tensors.index (4K) + embeddings, dense, drafter/mtp (2M) = 6 sections.
+        EXPECT_EQ(res2.value->section_count, 6U);
+        // Base 25 (with MXFP8 lm_head) + 44 drafter tensors = 69 tensors.
+        EXPECT_EQ(res2.value->tensor_count, 69U);
+        // Base 9 + 19 drafter quantized = 28 quantized tensors.
+        EXPECT_EQ(res2.value->quantized_tensors, 28U);
+
+        ASSERT_TRUE(verify_warp_file(out_2t, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full =
+            verify_warp_file(out_2t, VerifyOptions{.quick = false, .num_threads = 2U});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+        auto wf_res = WarpFile::open(out_2t);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        const WarpFile& wf = *wf_res.value;
+        const SectionEntry* drafter_sec = wf.find_section(kSectionDrafterMtp);
+        ASSERT_NE(drafter_sec, nullptr);
+        EXPECT_EQ(drafter_sec->alignment, kWarpAlign2M);
+        EXPECT_EQ(section_entry_name(wf.sections().back()), kSectionDrafterMtp);
+
+        auto meta_text = wf.read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_TRUE(meta.at("capabilities").at("mtp").get<bool>());
+        EXPECT_TRUE(meta.at("capabilities").at("suffix_drafter").get<bool>());
+        EXPECT_FALSE(meta.at("capabilities").at("vision").get<bool>());
+        EXPECT_FALSE(meta.at("capabilities").at("audio").get<bool>());
+        EXPECT_EQ(meta.at("footprint").at(std::string(kSectionDrafterMtp)).get<uint64_t>(),
+                  drafter_sec->size);
+
+        const nlohmann::json& dr = meta.at("drafter");
+        EXPECT_EQ(dr.at("type").get<std::string>(), "frozen_kv_mtp");
+        EXPECT_EQ(dr.at("model_type").get<std::string>(), "gemma4_unified_assistant");
+        EXPECT_EQ(dr.at("hidden_size").get<uint64_t>(), 64ULL);
+        EXPECT_EQ(dr.at("intermediate_size").get<uint64_t>(), 128ULL);
+        EXPECT_EQ(dr.at("num_layers").get<uint64_t>(), 4ULL);
+        EXPECT_EQ(dr.at("backbone_hidden_size").get<uint64_t>(), 128ULL);
+        EXPECT_EQ(dr.at("target_swa_layer").get<uint64_t>(), 0ULL);
+        EXPECT_EQ(dr.at("target_global_layer").get<uint64_t>(), 1ULL);
+        EXPECT_EQ(dr.at("head_dim").get<uint64_t>(), 64ULL);
+        EXPECT_EQ(dr.at("global_head_dim").get<uint64_t>(), 64ULL);
+        EXPECT_EQ(dr.at("num_attention_heads").get<uint64_t>(), 2ULL);
+        EXPECT_EQ(dr.at("num_key_value_heads").get<uint64_t>(), 1ULL);
+        EXPECT_EQ(dr.at("num_global_key_value_heads").get<uint64_t>(), 1ULL);
+        EXPECT_EQ(dr.at("sliding_window").get<uint64_t>(), 1024ULL);
+        EXPECT_DOUBLE_EQ(dr.at("rms_norm_eps").get<double>(), 1.0e-6);
+        EXPECT_DOUBLE_EQ(dr.at("final_logit_softcapping").get<double>(), 0.0);
+        EXPECT_FALSE(dr.at("use_ordered_embeddings").get<bool>());
+        EXPECT_EQ(dr.at("body_codec").get<std::string>(), "INT4_SYM_G32");
+        EXPECT_EQ(dr.at("lm_head_codec").get<std::string>(), "MXFP8");
+        EXPECT_EQ(dr.at("repo").get<std::string>(),
+                  "google/gemma-4-12B-it-qat-q4_0-unquantized-assistant");
+        EXPECT_EQ(dr.at("revision").get<std::string>(), "18934064dd4c");
+
+        auto idx_res = wf.load_tensor_index();
+        ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+        const WarpTensorIndex& idx = *idx_res.value;
+        auto dr_bytes_res = wf.read_section_bytes(kSectionDrafterMtp);
+        ASSERT_TRUE(dr_bytes_res.ok()) << dr_bytes_res.error;
+        const std::vector<std::byte>& dr_bytes = *dr_bytes_res.value;
+
+        const Tolerances exact_tol{
+            .max_abs_err = 0.0,
+            .max_rel_l2_err = 0.0,
+            .min_cosine_similarity = 1.0,
+        };
+        const WarpTensorDesc* pre = idx.find("drafter.mtp.pre_projection.weight");
+        const WarpTensorDesc* post = idx.find("drafter.mtp.post_projection.weight");
+        const WarpTensorDesc* norm = idx.find("drafter.mtp.norm.weight");
+        const WarpTensorDesc* gu0 = idx.find("drafter.mtp.layers.0.mlp.gate_up_proj.weight");
+        const WarpTensorDesc* lm = idx.find("drafter.mtp.lm_head.weight");
+        ASSERT_NE(pre, nullptr);
+        ASSERT_NE(post, nullptr);
+        ASSERT_NE(norm, nullptr);
+        ASSERT_NE(gu0, nullptr);
+        ASSERT_NE(lm, nullptr);
+        EXPECT_EQ(pre->section, kSectionDrafterMtp);
+        EXPECT_EQ(pre->codec, WarpCodec::INT4_SYM_G32);
+        EXPECT_EQ(lm->codec, WarpCodec::MXFP8);
+        EXPECT_EQ(gu0->fused_slices.size(), 2U);
+
+        // Bit-exact round-trip check for pre_projection INT4_SYM_G32.
+        const auto pre_codes = std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(dr_bytes.data() + pre->data_offset),
+            static_cast<size_t>(pre->data_size));
+        const auto pre_scales = std::span<const uint16_t>(
+            reinterpret_cast<const uint16_t*>(dr_bytes.data() + pre->scales_offset),
+            static_cast<size_t>(pre->scales_size / sizeof(uint16_t)));
+        auto pre_dq = dequantize_int4_sym_g32(pre_codes, pre_scales, pre->shape[0], pre->shape[1]);
+        ASSERT_TRUE(pre_dq.ok()) << pre_dq.error;
+        const SyntheticTensor& pre_src = *by_name.at("pre_projection.weight");
+        EXPECT_TRUE(compare_tensors(pre_src.expected_f64, floats_to_doubles(*pre_dq.value),
+                                    pre_src.shape, exact_tol)
+                        .passed);
+
+        // Bit-exact MXFP8 round-trip check for drafter.mtp.lm_head.weight.
+        const SyntheticTensor& emb_src = *by_name.at("model.embed_tokens.weight");
+        std::vector<uint16_t> emb_bf16(emb_src.raw_bytes.size() / sizeof(uint16_t));
+        std::memcpy(emb_bf16.data(), emb_src.raw_bytes.data(), emb_src.raw_bytes.size());
+        std::vector<uint8_t> exp_codes(static_cast<size_t>(lm->data_size), 0xA5U);
+        std::vector<uint8_t> exp_scales(static_cast<size_t>(lm->scales_size), 0xA5U);
+        ASSERT_TRUE(quantize_mxfp8_g32_bf16_rows(emb_bf16, lm->shape[0], lm->shape[1], exp_codes,
+                                                 exp_scales));
+        EXPECT_EQ(
+            std::memcmp(dr_bytes.data() + lm->data_offset, exp_codes.data(), exp_codes.size()), 0);
+        EXPECT_EQ(
+            std::memcmp(dr_bytes.data() + lm->scales_offset, exp_scales.data(), exp_scales.size()),
+            0);
+    }
+
+    // 2. Gemma 4 26B MoE + MTP assistant in locked INT4_SYM_G32 body codec + MXFP8 lm_head.
+    {
+        const auto moe_dir = tmp.path / "gemma4_moe_base";
+        write_synthetic_gemma4_moe_checkpoint(moe_dir, build_synthetic_gemma4_moe_tensors(), false);
+
+        const auto drafter_dir = tmp.path / "gemma4_moe_drafter";
+        const std::vector<SyntheticTensor> drafter_tensors =
+            build_synthetic_drafter_mtp_tensors(128U, 64U, 128U, 64U, 2U, 64U, 64U, 2U);
+        StringMap<const SyntheticTensor*> by_name;
+        for (const SyntheticTensor& t : drafter_tensors) {
+            by_name.emplace(t.name, &t);
+        }
+        write_synthetic_drafter_mtp_checkpoint(drafter_dir, drafter_tensors, "gemma4_assistant",
+                                               128U, 64U, 128U, 64U, 2U, 1U, 1U, 64U, 64U, 2U,
+                                               false);
+
+        const auto out_int4 = tmp.path / "moe_mtp_int4.warp";
+        ConvertOptions opts;
+        opts.input_dir = moe_dir;
+        opts.output_path = out_int4;
+        opts.drafter_dir = drafter_dir;
+        opts.drafter_repo = "google/gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant";
+        opts.drafter_revision = "9537141506fe";
+        opts.num_threads = 2U;
+        const auto res = convert_hf_to_warp(opts);
+        ASSERT_TRUE(res.ok()) << res.error;
+        // 8 MoE sections + drafter/mtp = 9 sections.
+        EXPECT_EQ(res.value->section_count, 9U);
+
+        ASSERT_TRUE(verify_warp_file(out_int4, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full =
+            verify_warp_file(out_int4, VerifyOptions{.quick = false, .num_threads = 2U});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+        auto wf_res = WarpFile::open(out_int4);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        const WarpFile& wf = *wf_res.value;
+        ASSERT_EQ(wf.sections().size(), 9U);
+        EXPECT_EQ(section_entry_name(wf.sections()[7]), kSectionExperts);
+        EXPECT_EQ(section_entry_name(wf.sections()[8]), kSectionDrafterMtp);
+
+        auto meta_text = wf.read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_TRUE(meta.at("capabilities").at("moe").get<bool>());
+        EXPECT_TRUE(meta.at("capabilities").at("mtp").get<bool>());
+        EXPECT_TRUE(meta.at("capabilities").at("suffix_drafter").get<bool>());
+        EXPECT_EQ(meta.at("drafter").at("model_type").get<std::string>(), "gemma4_assistant");
+        EXPECT_EQ(meta.at("drafter").at("body_codec").get<std::string>(), "INT4_SYM_G32");
+        EXPECT_EQ(meta.at("drafter").at("lm_head_codec").get<std::string>(), "MXFP8");
+        EXPECT_EQ(meta.at("drafter").at("repo").get<std::string>(), opts.drafter_repo);
+        EXPECT_EQ(meta.at("drafter").at("revision").get<std::string>(), opts.drafter_revision);
+
+        auto idx_res = wf.load_tensor_index();
+        ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+        const WarpTensorDesc* pre = idx_res.value->find("drafter.mtp.pre_projection.weight");
+        ASSERT_NE(pre, nullptr);
+        EXPECT_EQ(pre->codec, WarpCodec::INT4_SYM_G32);
+
+        auto dr_bytes_res = wf.read_section_bytes(kSectionDrafterMtp);
+        ASSERT_TRUE(dr_bytes_res.ok()) << dr_bytes_res.error;
+        const auto pre_codes = std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(dr_bytes_res.value->data() + pre->data_offset),
+            static_cast<size_t>(pre->data_size));
+        const auto pre_scales = std::span<const uint16_t>(
+            reinterpret_cast<const uint16_t*>(dr_bytes_res.value->data() + pre->scales_offset),
+            static_cast<size_t>(pre->scales_size / sizeof(uint16_t)));
+        auto pre_dq = dequantize_int4_sym_g32(pre_codes, pre_scales, pre->shape[0], pre->shape[1]);
+        ASSERT_TRUE(pre_dq.ok()) << pre_dq.error;
+        const SyntheticTensor& pre_src = *by_name.at("pre_projection.weight");
+        const Tolerances exact_tol{
+            .max_abs_err = 0.0,
+            .max_rel_l2_err = 0.0,
+            .min_cosine_similarity = 1.0,
+        };
+        EXPECT_TRUE(compare_tensors(pre_src.expected_f64, floats_to_doubles(*pre_dq.value),
+                                    pre_src.shape, exact_tol)
+                        .passed);
+    }
+}
+
+TEST(WarpConvertDrafterMtpTest, NegativeControlsRejectMismatchedOrInvalidDrafters) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const auto base_dir = tmp.path / "base_gemma4";
+    write_synthetic_gemma4_checkpoint(base_dir, build_synthetic_gemma4_tensors(), false);
+
+    // 1. Mismatched backbone_hidden_size.
+    {
+        const auto dr_dir = tmp.path / "bad_backbone";
+        write_synthetic_drafter_mtp_checkpoint(
+            dr_dir, build_synthetic_drafter_mtp_tensors(256U, 64U, 128U, 64U),
+            "gemma4_unified_assistant", 256U, 64U, 128U, 64U);
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / "bad_backbone.warp";
+        opts.drafter_dir = dr_dir;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("backbone_hidden_size"), std::string::npos) << res.error;
+    }
+
+    // 2. Mismatched vocab_size.
+    {
+        const auto dr_dir = tmp.path / "bad_vocab";
+        write_synthetic_drafter_mtp_checkpoint(
+            dr_dir, build_synthetic_drafter_mtp_tensors(128U, 64U, 128U, 128U),
+            "gemma4_unified_assistant", 128U, 64U, 128U, 128U);
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / "bad_vocab.warp";
+        opts.drafter_dir = dr_dir;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("vocab_size"), std::string::npos) << res.error;
+    }
+
+    // 3. Mismatched num_global_key_value_heads.
+    {
+        const auto dr_dir = tmp.path / "bad_gkv";
+        write_synthetic_drafter_mtp_checkpoint(dr_dir, build_synthetic_drafter_mtp_tensors(),
+                                               "gemma4_unified_assistant", 128U, 64U, 128U, 64U, 2U,
+                                               1U, 2U);
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / "bad_gkv.warp";
+        opts.drafter_dir = dr_dir;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("num_global_key_value_heads"), std::string::npos) << res.error;
+    }
+
+    // 4. Unsupported use_ordered_embeddings=true.
+    {
+        const auto dr_dir = tmp.path / "bad_ordered";
+        write_synthetic_drafter_mtp_checkpoint(dr_dir, build_synthetic_drafter_mtp_tensors(),
+                                               "gemma4_unified_assistant", 128U, 64U, 128U, 64U, 2U,
+                                               1U, 1U, 64U, 64U, 2U, true);
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / "bad_ordered.warp";
+        opts.drafter_dir = dr_dir;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("use_ordered_embeddings"), std::string::npos) << res.error;
+    }
+
+    // 5. Non-finite BF16 weight inside drafter fails cleanly under INT4_SYM_G32.
+    {
+        std::vector<SyntheticTensor> bad_tensors = build_synthetic_drafter_mtp_tensors();
+        const uint16_t bf16_nan = 0x7FC0U;
+        std::memcpy(bad_tensors[0].raw_bytes.data(), &bf16_nan, sizeof(bf16_nan));
+        const auto dr_dir = tmp.path / "bad_nan_drafter_int4";
+        write_synthetic_drafter_mtp_checkpoint(dr_dir, bad_tensors);
+        const auto out_path = tmp.path / "bad_nan_drafter_int4.warp";
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = out_path;
+        opts.drafter_dir = dr_dir;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("non-finite"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(out_path));
+    }
+
+    // 6. Unsupported target architecture (qwen3_5) rejects drafter_dir.
+    {
+        const auto q35_dir = tmp.path / "qwen35_target";
+        write_synthetic_qwen3_5_checkpoint(q35_dir, build_synthetic_qwen3_5_tensors(), true, false);
+        const auto dr_dir = tmp.path / "valid_drafter_for_q35";
+        write_synthetic_drafter_mtp_checkpoint(dr_dir, build_synthetic_drafter_mtp_tensors());
+        MockCpuQuantBackend mock;
+        const ConvertQuantBackend backend = mock.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = q35_dir;
+        opts.output_path = tmp.path / "q35_with_drafter.warp";
+        opts.drafter_dir = dr_dir;
+        const auto res = convert_hf_to_warp(opts, &backend);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("drafter/mtp"), std::string::npos) << res.error;
     }
 }
 

@@ -209,6 +209,12 @@ warp_add_cpu_test(
 )
 
 warp_add_cpu_test(
+  NAME test_speculative_core
+  SOURCES test_speculative_core.cpp
+  LIBS warp_speculative_core Threads::Threads
+)
+
+warp_add_cpu_test(
   NAME test_prefix_cache
   SOURCES test_prefix_cache.cpp
   LIBS warp_scheduler_core
@@ -319,4 +325,7 @@ add_custom_target(warp_tsan_tests
     test_vmm_moe_arena
     test_moe_planner
     test_expert_pool
+    test_speculative_core
+    test_prefix_cache
+    test_scheduler_core
 )

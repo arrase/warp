@@ -1094,5 +1094,760 @@ TEST(SchedulerCoreTest, CanAdmitRequestNeverCountsPinnedPrefixCacheAndClearsGrap
     driver.expect_zero_leaks();
 }
 
+sampling::ReasoningDialect make_generic_test_dialect() {
+    sampling::ReasoningDialect dialect{};
+    dialect.eos_token_ids = {1, 2};
+    dialect.thought_start_seq = {899};
+    dialect.thought_end_seq = {900};
+    dialect.tool_call_start_seq = {901};
+    return dialect;
+}
+
+TEST(SchedulerCoreTest, Compact6SpecDecodeBuckets) {
+    // Compact6 buckets: {1, 2, 3, 4, 8, 16}.
+    EXPECT_EQ(select_decode_bucket(1, 16), 1);
+    EXPECT_EQ(select_decode_bucket(2, 16), 2);
+    EXPECT_EQ(select_decode_bucket(3, 16), 3);
+    EXPECT_EQ(select_decode_bucket(4, 16), 4);
+    EXPECT_EQ(select_decode_bucket(5, 16), 8);
+    EXPECT_EQ(select_decode_bucket(6, 16), 8);
+    EXPECT_EQ(select_decode_bucket(7, 16), 8);
+    EXPECT_EQ(select_decode_bucket(8, 16), 8);
+    EXPECT_EQ(select_decode_bucket(9, 16), 16);
+    EXPECT_EQ(select_decode_bucket(6, 5), 5);
+}
+
+TEST(SchedulerCoreTest, SpeculativeCommitSlotsZeroAndFullAcceptanceStreaksAndPrefixPublish) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x2DU)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 48ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 24U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 2;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.swa_ring_capacity_tokens = 1600;
+        pc_cfg.enabled = true;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 4096;
+        sc_cfg.max_chunk_tokens = 256;
+        sc_cfg.enable_prefix_cache = true;
+        sc_cfg.enable_cuda_graphs = true;
+
+        CudaGraphsPoolBudget graphs_budget(8ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        // Request 1: 60-token prompt (just shy of 64-token Global/prefix boundary).
+        GenerationRequest req1 = make_request(1ULL, 60, 40, 100);
+        req1.reasoning.enable_thinking = false;
+        ASSERT_EQ(sched.submit(req1), WARP_OK);
+
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 500, false), WARP_OK);
+        EXPECT_FALSE(sched.has_pending_prefill());
+        EXPECT_EQ(sched.active_decode_slots(), (std::vector<size_t>{0U}));
+
+        sampling::PhaseSamplerHost sampler;
+        ASSERT_EQ(sampler.init(2048, req1.sampling, make_generic_test_dialect(), req1.reasoning,
+                               req1.max_new_tokens, {}),
+                  WARP_OK);
+        // Mirror the 1 token emitted at end of prefill.
+        (void)sampler.consume_gpu_result(1ULL, sampling::SamplingTokenResult{.sampled_id = 500});
+        uint64_t step_idx = 1ULL;
+
+        const size_t swa_before_streak = swa.live_blocks();
+        const size_t glob_before_streak = glob.live_blocks();
+        ASSERT_EQ(swa_before_streak, 16U); // 8 blocks * 2 SWA layers
+        ASSERT_EQ(glob_before_streak, 1U); // 1 Global block
+        EXPECT_EQ(cache.stats().global_cached_groups, 0U);
+
+        // 0% acceptance streak (3 steps proposing K=7 drafts crossing pos 64 each time,
+        // committing only 1 bonus token per step -> kv_len 60 -> 61 -> 62 -> 63).
+        const std::array<int32_t, 7U> drafts = {600, 601, 602, 603, 604, 605, 606};
+        for (int step = 0; step < 3; ++step) {
+            const std::array<std::span<const int32_t>, 2U> per_slot = {
+                std::span<const int32_t>(drafts),
+                {},
+            };
+            ASSERT_EQ(sched.build_speculative_decode_step(per_slot, plan), WARP_OK);
+            ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+            EXPECT_EQ(plan.decode.live_rows, 8);
+            EXPECT_EQ(plan.decode.graph_bucket_rows, 8);
+            ASSERT_EQ(plan.decode.slot_slices.size(), 1U);
+            EXPECT_TRUE(plan.decode.slot_slices[0].is_speculative);
+            EXPECT_EQ(plan.decode.slot_slices[0].spec_draft_count, 7);
+            EXPECT_EQ(plan.decode.slot_slices[0].row_count, 8);
+            // Global block 1 and SWA block 8 were speculatively allocated.
+            EXPECT_EQ(glob.live_blocks(), glob_before_streak + 1U);
+            EXPECT_EQ(swa.live_blocks(), swa_before_streak + 2U);
+
+            const std::array<int32_t, 1U> accepted = {501 + step};
+            const std::array<float, 1U> lps = {-0.25F};
+            const std::array<SpecSlotCommitInput, 1U> inputs = {SpecSlotCommitInput{
+                .slot_idx = 0U,
+                .sampler = &sampler,
+                .sampling_step_idx = &step_idx,
+                .accepted_tokens = accepted,
+                .token_logprobs = lps,
+                .grammar_mutated = false,
+            }};
+            std::vector<StepEvent> events;
+            std::vector<SpecSlotCommitResult> results;
+            ASSERT_EQ(sched.commit_slots(
+                          plan.decode, inputs, [&](const StepEvent& ev) { events.push_back(ev); },
+                          results),
+                      WARP_OK);
+            ASSERT_EQ(results.size(), 1U);
+            EXPECT_EQ(results[0].actual_committed_count, 1);
+            EXPECT_EQ(results[0].accepted_draft_count, 0);
+            EXPECT_EQ(results[0].kv_len_after, 61 + step);
+            EXPECT_EQ(results[0].rolled_back_kv_tokens, 7);
+            EXPECT_FALSE(results[0].is_finished);
+            ASSERT_EQ(events.size(), 1U);
+            EXPECT_EQ(events[0].token_id, 501 + step);
+            EXPECT_FLOAT_EQ(events[0].logprob, -0.25F);
+
+            // Rollback freed speculative Global block 1 and SWA block 8 back to exact pre-spec!
+            EXPECT_EQ(glob.live_blocks(), glob_before_streak);
+            EXPECT_EQ(swa.live_blocks(), swa_before_streak);
+            EXPECT_EQ(cache.stats().global_cached_groups, 0U);
+        }
+
+        // 100% acceptance step (base=63, K=7 -> commits all 8 tokens -> kv_len=71, crossing 64!).
+        const std::array<std::span<const int32_t>, 2U> per_slot_full = {
+            std::span<const int32_t>(drafts),
+            {},
+        };
+        ASSERT_EQ(sched.build_speculative_decode_step(per_slot_full, plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        EXPECT_EQ(plan.decode.token_ids[0], 503);
+        EXPECT_EQ(plan.decode.token_ids[1], 600);
+        EXPECT_EQ(plan.decode.token_ids[7], 606);
+        EXPECT_EQ(plan.decode.positions[0], 63);
+        EXPECT_EQ(plan.decode.positions[7], 70);
+        EXPECT_EQ(plan.decode.kv_lens[7], 71);
+
+        const std::array<int32_t, 8U> full_accepted = {600, 601, 602, 603, 604, 605, 606, 607};
+        const std::array<float, 8U> full_lps = {-0.1F, -0.2F, -0.3F, -0.4F,
+                                                -0.5F, -0.6F, -0.7F, -0.8F};
+        const std::array<SpecSlotCommitInput, 1U> full_inputs = {SpecSlotCommitInput{
+            .slot_idx = 0U,
+            .sampler = &sampler,
+            .sampling_step_idx = &step_idx,
+            .accepted_tokens = full_accepted,
+            .token_logprobs = full_lps,
+            .grammar_mutated = true,
+        }};
+        std::vector<StepEvent> full_events;
+        std::vector<SpecSlotCommitResult> full_results;
+        ASSERT_EQ(sched.commit_slots(
+                      plan.decode, full_inputs,
+                      [&](const StepEvent& ev) { full_events.push_back(ev); }, full_results),
+                  WARP_OK);
+        ASSERT_EQ(full_results.size(), 1U);
+        EXPECT_EQ(full_results[0].actual_committed_count, 8);
+        EXPECT_EQ(full_results[0].accepted_draft_count, 7);
+        EXPECT_EQ(full_results[0].kv_len_after, 71);
+        EXPECT_EQ(full_results[0].rolled_back_kv_tokens, 0);
+        EXPECT_EQ(sched.slot(0U).last_token_id, 607);
+        ASSERT_EQ(full_events.size(), 8U);
+        for (size_t i = 0U; i < 8U; ++i) {
+            EXPECT_EQ(full_events[i].token_id, full_accepted[i]);
+            EXPECT_FLOAT_EQ(full_events[i].logprob, full_lps[i]);
+            EXPECT_TRUE(full_events[i].grammar_mutated);
+        }
+
+        // Crossing committed_kv_len=64 published super-block 0 (prompt[0..59] + 500..503)!
+        EXPECT_EQ(cache.stats().global_cached_groups, 1U);
+        EXPECT_EQ(cache.stats().swa_cached_groups, 1U);
+
+        // Request 2 shares the exact 64 committed tokens + 1 new token -> hits 64 in PrefixCache!
+        GenerationRequest req2{};
+        req2.request_id = 2ULL;
+        req2.max_new_tokens = 1;
+        req2.prompt_tokens = req1.prompt_tokens;
+        req2.prompt_tokens.push_back(500);
+        req2.prompt_tokens.push_back(501);
+        req2.prompt_tokens.push_back(502);
+        req2.prompt_tokens.push_back(503);
+        req2.prompt_tokens.push_back(777);
+        ASSERT_EQ(sched.submit(req2), WARP_OK);
+        EXPECT_TRUE(sched.has_pending_prefill());
+        ASSERT_EQ(sched.build_speculative_decode_step({}, plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        EXPECT_EQ(plan.prefill.request_id, 2ULL);
+        EXPECT_EQ(plan.prefill.q_offset, 64);
+        EXPECT_EQ(plan.prefill.chunk_len, 1);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 778, true), WARP_OK);
+
+        ASSERT_EQ(sched.cancel(1ULL), WARP_OK);
+        sched.clear_cache();
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, SpeculativeCommitSlotsMidWindowTruncationAndReasoningCuts) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x2EU)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 48ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 24U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.swa_ring_capacity_tokens = 1600;
+        pc_cfg.enabled = false;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 1;
+        sc_cfg.max_context_tokens = 4096;
+        sc_cfg.max_chunk_tokens = 256;
+        sc_cfg.enable_prefix_cache = false;
+        sc_cfg.enable_cuda_graphs = false;
+
+        CudaGraphsPoolBudget graphs_budget(2ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+        const sampling::ReasoningDialect dialect = make_generic_test_dialect();
+
+        auto start_decoding_req = [&](uint64_t id, int prompt_len, int32_t max_new,
+                                      const sampling::ReasoningConfig& rcfg,
+                                      int32_t sampler_max_new,
+                                      sampling::PhaseSamplerHost& sampler_out) {
+            GenerationRequest req = make_request(id, prompt_len, max_new, 100);
+            req.reasoning = rcfg;
+            ASSERT_EQ(sched.submit(req), WARP_OK);
+            StepPlan p{};
+            ASSERT_EQ(sched.plan_next_step(p), WARP_OK);
+            ASSERT_EQ(p.kind, StepKind::PrefillChunk);
+            ASSERT_EQ(sched.complete_prefill_chunk(p.prefill, 42, false), WARP_OK);
+            ASSERT_EQ(sampler_out.init(2048, req.sampling, dialect, rcfg, sampler_max_new, {}),
+                      WARP_OK);
+            (void)sampler_out.consume_gpu_result(id,
+                                                 sampling::SamplingTokenResult{.sampled_id = 42});
+        };
+
+        // (a) Mid-window EOS truncation: tokens past EOS (id=1) are NEVER emitted and KV is rolled
+        //     back cleanly.
+        {
+            sampling::ReasoningConfig rcfg{};
+            rcfg.enable_thinking = false;
+            sampling::PhaseSamplerHost sampler;
+            start_decoding_req(10ULL, 62, 20, rcfg, 20, sampler);
+
+            const std::array<int32_t, 6U> drafts = {10, 11, 1, 12, 13, 14};
+            const std::array<std::span<const int32_t>, 1U> ps = {drafts};
+            StepPlan plan{};
+            ASSERT_EQ(sched.build_speculative_decode_step(ps, plan), WARP_OK);
+
+            const std::array<int32_t, 5U> accepted = {10, 11, 1, 12, 13};
+            const std::array<SpecSlotCommitInput, 1U> in = {SpecSlotCommitInput{
+                .slot_idx = 0U,
+                .sampler = &sampler,
+                .accepted_tokens = accepted,
+            }};
+            std::vector<StepEvent> events;
+            std::vector<SpecSlotCommitResult> results;
+            ASSERT_EQ(
+                sched.commit_slots(
+                    plan.decode, in, [&](const StepEvent& ev) { events.push_back(ev); }, results),
+                WARP_OK);
+            ASSERT_EQ(results.size(), 1U);
+            EXPECT_EQ(results[0].actual_committed_count, 3);
+            EXPECT_EQ(results[0].kv_len_after, 65);
+            EXPECT_EQ(results[0].rolled_back_kv_tokens, 4);
+            EXPECT_TRUE(results[0].truncated_by_stop_or_reasoning);
+            EXPECT_TRUE(results[0].is_finished);
+            EXPECT_EQ(results[0].finish_reason, WARP_FINISH_STOP);
+            ASSERT_EQ(events.size(), 3U);
+            EXPECT_EQ(events[2].token_id, 1);
+            EXPECT_TRUE(events[2].is_finished);
+            EXPECT_EQ(events[2].finish_reason, WARP_FINISH_STOP);
+            EXPECT_FALSE(sched.has_active_or_waiting());
+            EXPECT_EQ(swa.live_blocks(), 0U);
+            EXPECT_EQ(glob.live_blocks(), 0U);
+        }
+
+        // (b) Mid-window max_new_tokens truncation (sampler hits max_new_tokens=3 at index 1).
+        {
+            sampling::ReasoningConfig rcfg{};
+            rcfg.enable_thinking = false;
+            sampling::PhaseSamplerHost sampler;
+            start_decoding_req(11ULL, 62, 10, rcfg, 3, sampler);
+
+            const std::array<int32_t, 4U> drafts = {20, 21, 22, 23};
+            const std::array<std::span<const int32_t>, 1U> ps = {drafts};
+            StepPlan plan{};
+            ASSERT_EQ(sched.build_speculative_decode_step(ps, plan), WARP_OK);
+
+            const std::array<int32_t, 5U> accepted = {20, 21, 22, 23, 24};
+            const std::array<SpecSlotCommitInput, 1U> in = {SpecSlotCommitInput{
+                .slot_idx = 0U,
+                .sampler = &sampler,
+                .accepted_tokens = accepted,
+            }};
+            std::vector<StepEvent> events;
+            std::vector<SpecSlotCommitResult> results;
+            ASSERT_EQ(
+                sched.commit_slots(
+                    plan.decode, in, [&](const StepEvent& ev) { events.push_back(ev); }, results),
+                WARP_OK);
+            ASSERT_EQ(results.size(), 1U);
+            EXPECT_EQ(results[0].actual_committed_count, 2);
+            EXPECT_EQ(results[0].kv_len_after, 64);
+            EXPECT_EQ(results[0].rolled_back_kv_tokens, 3);
+            EXPECT_TRUE(results[0].truncated_by_stop_or_reasoning);
+            EXPECT_TRUE(results[0].is_finished);
+            EXPECT_EQ(results[0].finish_reason, WARP_FINISH_LENGTH);
+            ASSERT_EQ(events.size(), 2U);
+            EXPECT_EQ(events[1].token_id, 21);
+            EXPECT_EQ(events[1].finish_reason, WARP_FINISH_LENGTH);
+            EXPECT_EQ(swa.live_blocks(), 0U);
+            EXPECT_EQ(glob.live_blocks(), 0U);
+        }
+
+        // (c) Thought-end delimiter (Thought -> Answer) cuts immediately and rolls back tail KV.
+        {
+            sampling::ReasoningConfig rcfg{};
+            rcfg.enable_thinking = true;
+            rcfg.prompt_opens_thought = true;
+            rcfg.reasoning_budget_tokens = 100;
+            sampling::PhaseSamplerHost sampler;
+            start_decoding_req(12ULL, 62, 20, rcfg, 20, sampler);
+            ASSERT_EQ(sampler.phase(), sampling::ReasoningPhase::Thought);
+
+            const size_t pre_swa = swa.live_blocks();
+            const size_t pre_glob = glob.live_blocks();
+            const std::array<int32_t, 5U> drafts = {30, 900, 31, 32, 33};
+            const std::array<std::span<const int32_t>, 1U> ps = {drafts};
+            StepPlan plan{};
+            ASSERT_EQ(sched.build_speculative_decode_step(ps, plan), WARP_OK);
+            EXPECT_EQ(glob.live_blocks(), pre_glob + 1U);
+
+            const std::array<int32_t, 4U> accepted = {30, 900, 31, 32};
+            const std::array<SpecSlotCommitInput, 1U> in = {SpecSlotCommitInput{
+                .slot_idx = 0U,
+                .sampler = &sampler,
+                .accepted_tokens = accepted,
+            }};
+            std::vector<StepEvent> events;
+            std::vector<SpecSlotCommitResult> results;
+            ASSERT_EQ(
+                sched.commit_slots(
+                    plan.decode, in, [&](const StepEvent& ev) { events.push_back(ev); }, results),
+                WARP_OK);
+            ASSERT_EQ(results.size(), 1U);
+            EXPECT_EQ(results[0].actual_committed_count, 2);
+            EXPECT_EQ(results[0].kv_len_after, 64);
+            EXPECT_EQ(results[0].rolled_back_kv_tokens, 4);
+            EXPECT_TRUE(results[0].truncated_by_stop_or_reasoning);
+            EXPECT_FALSE(results[0].is_finished);
+            EXPECT_EQ(sampler.phase(), sampling::ReasoningPhase::Answer);
+            EXPECT_TRUE(sampler.controller().thought_closed());
+            // Rolled back Global block 1 & SWA block 8!
+            EXPECT_EQ(swa.live_blocks(), pre_swa);
+            EXPECT_EQ(glob.live_blocks(), pre_glob);
+            ASSERT_EQ(events.size(), 2U);
+            EXPECT_EQ(events[1].token_id, 900);
+
+            ASSERT_EQ(sched.cancel(12ULL), WARP_OK);
+            EXPECT_EQ(swa.live_blocks(), 0U);
+            EXPECT_EQ(glob.live_blocks(), 0U);
+        }
+
+        // (d) reasoning_budget_tokens cut (Thought -> Forcing) rolls back past-budget drafts.
+        {
+            sampling::ReasoningConfig rcfg{};
+            rcfg.enable_thinking = true;
+            rcfg.prompt_opens_thought = true;
+            rcfg.reasoning_budget_tokens = 3; // 1 already consumed at prefill -> 2 remaining
+            sampling::PhaseSamplerHost sampler;
+            start_decoding_req(13ULL, 62, 20, rcfg, 20, sampler);
+
+            const size_t pre_glob = glob.live_blocks();
+            const std::array<int32_t, 5U> drafts = {40, 41, 42, 43, 44};
+            const std::array<std::span<const int32_t>, 1U> ps = {drafts};
+            StepPlan plan{};
+            ASSERT_EQ(sched.build_speculative_decode_step(ps, plan), WARP_OK);
+
+            const std::array<int32_t, 5U> accepted = {40, 41, 42, 43, 44};
+            const std::array<SpecSlotCommitInput, 1U> in = {SpecSlotCommitInput{
+                .slot_idx = 0U,
+                .sampler = &sampler,
+                .accepted_tokens = accepted,
+            }};
+            std::vector<SpecSlotCommitResult> results;
+            ASSERT_EQ(sched.commit_slots(plan.decode, in, {}, results), WARP_OK);
+            ASSERT_EQ(results.size(), 1U);
+            EXPECT_EQ(results[0].actual_committed_count, 2);
+            EXPECT_EQ(results[0].kv_len_after, 64);
+            EXPECT_TRUE(results[0].truncated_by_stop_or_reasoning);
+            EXPECT_FALSE(results[0].is_finished);
+            EXPECT_EQ(sampler.phase(), sampling::ReasoningPhase::Forcing);
+            EXPECT_EQ(sampler.next_forced_token(), std::optional<int32_t>(900));
+            EXPECT_EQ(glob.live_blocks(), pre_glob);
+
+            ASSERT_EQ(sched.cancel(13ULL), WARP_OK);
+            EXPECT_EQ(swa.live_blocks(), 0U);
+            EXPECT_EQ(glob.live_blocks(), 0U);
+        }
+
+        // (e) thinking_loop_tokens cut (Thought -> Forcing) on repeating pattern.
+        {
+            sampling::ReasoningConfig rcfg{};
+            rcfg.enable_thinking = true;
+            rcfg.prompt_opens_thought = true;
+            rcfg.reasoning_budget_tokens = 100;
+            rcfg.thinking_loop_tokens = 4;
+            sampling::PhaseSamplerHost sampler;
+            start_decoding_req(14ULL, 60, 20, rcfg, 20, sampler);
+
+            const std::array<int32_t, 6U> drafts = {70, 71, 70, 71, 72, 73};
+            const std::array<std::span<const int32_t>, 1U> ps = {drafts};
+            StepPlan plan{};
+            ASSERT_EQ(sched.build_speculative_decode_step(ps, plan), WARP_OK);
+
+            const std::array<int32_t, 6U> accepted = {70, 71, 70, 71, 72, 73};
+            const std::array<SpecSlotCommitInput, 1U> in = {SpecSlotCommitInput{
+                .slot_idx = 0U,
+                .sampler = &sampler,
+                .accepted_tokens = accepted,
+            }};
+            std::vector<SpecSlotCommitResult> results;
+            ASSERT_EQ(sched.commit_slots(plan.decode, in, {}, results), WARP_OK);
+            ASSERT_EQ(results.size(), 1U);
+            EXPECT_EQ(results[0].actual_committed_count, 4);
+            EXPECT_EQ(results[0].kv_len_after, 64);
+            EXPECT_TRUE(results[0].truncated_by_stop_or_reasoning);
+            EXPECT_TRUE(sampler.controller().loop_detected());
+            EXPECT_EQ(sampler.phase(), sampling::ReasoningPhase::Forcing);
+            EXPECT_EQ(sampler.next_forced_token(), std::optional<int32_t>(900));
+
+            ASSERT_EQ(sched.cancel(14ULL), WARP_OK);
+            EXPECT_EQ(swa.live_blocks(), 0U);
+            EXPECT_EQ(glob.live_blocks(), 0U);
+        }
+
+        // (f) Answer Now triggered mid-speculation cuts immediately after token 0 and rolls back.
+        {
+            sampling::ReasoningConfig rcfg{};
+            rcfg.enable_thinking = true;
+            rcfg.prompt_opens_thought = true;
+            rcfg.reasoning_budget_tokens = 100;
+            sampling::PhaseSamplerHost sampler;
+            start_decoding_req(15ULL, 63, 20, rcfg, 20, sampler);
+
+            const size_t pre_glob = glob.live_blocks();
+            const std::array<int32_t, 4U> drafts = {50, 51, 52, 53};
+            const std::array<std::span<const int32_t>, 1U> ps = {drafts};
+            StepPlan plan{};
+            ASSERT_EQ(sched.build_speculative_decode_step(ps, plan), WARP_OK);
+
+            // Answer Now arrives before commit_slots.
+            sampler.request_answer_now();
+            ASSERT_EQ(sampler.phase(), sampling::ReasoningPhase::Forcing);
+
+            const std::array<int32_t, 5U> accepted = {50, 51, 52, 53, 54};
+            const std::array<SpecSlotCommitInput, 1U> in = {SpecSlotCommitInput{
+                .slot_idx = 0U,
+                .sampler = &sampler,
+                .accepted_tokens = accepted,
+            }};
+            std::vector<SpecSlotCommitResult> results;
+            ASSERT_EQ(sched.commit_slots(plan.decode, in, {}, results), WARP_OK);
+            ASSERT_EQ(results.size(), 1U);
+            EXPECT_EQ(results[0].actual_committed_count, 1);
+            EXPECT_EQ(results[0].kv_len_after, 64);
+            EXPECT_EQ(results[0].rolled_back_kv_tokens, 4);
+            EXPECT_TRUE(results[0].truncated_by_stop_or_reasoning);
+            EXPECT_EQ(sampler.next_forced_token(), std::optional<int32_t>(900));
+            EXPECT_EQ(glob.live_blocks(), pre_glob);
+
+            ASSERT_EQ(sched.cancel(15ULL), WARP_OK);
+            EXPECT_EQ(swa.live_blocks(), 0U);
+            EXPECT_EQ(glob.live_blocks(), 0U);
+        }
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, SpeculativeBatchCap16MidStepCancelAndRedControls) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x2FU)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 64ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 32U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 8U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.swa_ring_capacity_tokens = 1600;
+        pc_cfg.enabled = false;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 4;
+        sc_cfg.max_context_tokens = 4096;
+        sc_cfg.max_chunk_tokens = 256;
+        sc_cfg.enable_prefix_cache = false;
+        sc_cfg.enable_cuda_graphs = true;
+
+        CudaGraphsPoolBudget graphs_budget(8ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        // Submit 4 active slots (each proposing 7 drafts -> naive total 32 rows > 16 cap!).
+        StepPlan plan{};
+        for (uint64_t id = 1ULL; id <= 4ULL; ++id) {
+            ASSERT_EQ(sched.submit(make_request(id, 63, 20, static_cast<int32_t>(id * 100ULL))),
+                      WARP_OK);
+        }
+        for (int i = 0; i < 4; ++i) {
+            ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+            ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+            ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 100 + i, false), WARP_OK);
+        }
+
+        const size_t pre_swa = swa.live_blocks();
+        const size_t pre_glob = glob.live_blocks();
+        const std::array<int32_t, 7U> d7 = {10, 11, 12, 13, 14, 15, 16};
+        const std::array<std::span<const int32_t>, 4U> all_d7 = {d7, d7, d7, d7};
+
+        ASSERT_EQ(sched.build_speculative_decode_step(all_d7, plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        EXPECT_EQ(plan.decode.live_rows, kMaxSpecBatchRows);
+        EXPECT_EQ(plan.decode.graph_bucket_rows, kMaxSpecBatchRows);
+        ASSERT_EQ(plan.decode.slot_slices.size(), 4U);
+        int sum_rows = 0;
+        for (const DecodeSlotSlice& sl : plan.decode.slot_slices) {
+            EXPECT_TRUE(sl.is_speculative);
+            EXPECT_EQ(sl.row_count, 4);
+            EXPECT_EQ(sl.spec_draft_count, 3);
+            EXPECT_LE(sl.row_count, kMaxSpecVerifyRows);
+            sum_rows += sl.row_count;
+        }
+        EXPECT_EQ(sum_rows, kMaxSpecBatchRows);
+
+        // Red control: attempting a second decode step before committing MUST fail with BUSY.
+        StepPlan dup_plan{};
+        EXPECT_EQ(sched.build_speculative_decode_step(all_d7, dup_plan), WARP_ERR_BUSY);
+        EXPECT_EQ(sched.plan_next_step(dup_plan), WARP_ERR_BUSY);
+
+        // Rollback full speculative step cleanly returns arenas to exact pre-spec counts.
+        sched.rollback_speculative_decode_step(plan.decode);
+        EXPECT_EQ(swa.live_blocks(), pre_swa);
+        EXPECT_EQ(glob.live_blocks(), pre_glob);
+
+        // Cancel 3 slots so only slot 0 remains, then verify Compact6 rounds 5 live rows to 8.
+        ASSERT_EQ(sched.cancel(2ULL), WARP_OK);
+        ASSERT_EQ(sched.cancel(3ULL), WARP_OK);
+        ASSERT_EQ(sched.cancel(4ULL), WARP_OK);
+
+        const std::array<int32_t, 4U> d4 = {20, 21, 22, 23};
+        const std::array<std::span<const int32_t>, 4U> slot0_d4 = {d4, {}, {}, {}};
+        ASSERT_EQ(sched.build_speculative_decode_step(slot0_d4, plan), WARP_OK);
+        EXPECT_EQ(plan.decode.live_rows, 5);
+        EXPECT_EQ(plan.decode.graph_bucket_rows, 8);
+
+        // Mid-speculation cancel() rolls back uncommitted speculative KV and frees slot cleanly!
+        ASSERT_EQ(sched.cancel(1ULL), WARP_OK);
+        EXPECT_FALSE(sched.has_active_or_waiting());
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+
+        // Test commit_slots cancel & error paths (0 accepted tokens, zero leaked blocks).
+        ASSERT_EQ(sched.submit(make_request(5ULL, 63, 10, 500)), WARP_OK);
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 60, false), WARP_OK);
+        ASSERT_EQ(sched.build_speculative_decode_step(slot0_d4, plan), WARP_OK);
+        const std::array<SpecSlotCommitInput, 1U> err_in = {SpecSlotCommitInput{
+            .slot_idx = 0U,
+            .grammar_mutated = true,
+            .error_status = WARP_ERR_GRAMMAR,
+        }};
+        std::vector<StepEvent> err_events;
+        std::vector<SpecSlotCommitResult> err_results;
+        ASSERT_EQ(sched.commit_slots(
+                      plan.decode, err_in, [&](const StepEvent& ev) { err_events.push_back(ev); },
+                      err_results),
+                  WARP_OK);
+        ASSERT_EQ(err_results.size(), 1U);
+        EXPECT_EQ(err_results[0].actual_committed_count, 0);
+        EXPECT_EQ(err_results[0].finish_reason, WARP_FINISH_ERROR);
+        ASSERT_EQ(err_events.size(), 1U);
+        EXPECT_EQ(err_events[0].status, WARP_ERR_GRAMMAR);
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+
+        // Red control: tight SWA ring (< W + nt + B) rejects speculative step with INVALID_ARG
+        // and leaks 0 blocks!
+        PrefixCacheConfig tight_pc = pc_cfg;
+        tight_pc.swa_ring_capacity_tokens = 1032;
+        ASSERT_EQ(cache.reconfigure(tight_pc), WARP_OK);
+
+        ASSERT_EQ(sched.submit(make_request(6ULL, 63, 10, 600)), WARP_OK);
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 70, false), WARP_OK);
+        const size_t tight_swa_before = swa.live_blocks();
+        const size_t tight_glob_before = glob.live_blocks();
+        EXPECT_EQ(sched.build_speculative_decode_step(slot0_d4, plan), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(swa.live_blocks(), tight_swa_before);
+        EXPECT_EQ(glob.live_blocks(), tight_glob_before);
+        ASSERT_EQ(sched.cancel(6ULL), WARP_OK);
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(SchedulerCoreTest, SpeculativeLookaheadKvExhaustionClampsToSingleRowInsteadOfAborting) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x30U)), WARP_OK);
+    {
+        // Reservoir of 4 pages: 1 trailing guard page + 1 data page (32 blocks) per arena.
+        auto res = create_reservoir_or_fail(driver, 4ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 1U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 1U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 256;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.swa_ring_capacity_tokens = 512;
+        pc_cfg.enabled = false;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 512;
+        sc_cfg.max_chunk_tokens = 256;
+        sc_cfg.enable_prefix_cache = false;
+        sc_cfg.enable_cuda_graphs = true;
+
+        CudaGraphsPoolBudget graphs_budget(8ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        // Two requests fill all 32 SWA blocks (16 blocks each), leaving 0 free SWA blocks:
+        // Req 1: 125 tokens (3 slots left in SWA block 15: pos 125, 126, 127).
+        // Req 2: 127 tokens (1 slot left in SWA block 15: pos 127).
+        GenerationRequest req1 = make_request(1ULL, 125, 10, 100);
+        req1.reasoning.enable_thinking = false;
+        GenerationRequest req2 = make_request(2ULL, 127, 10, 400);
+        req2.reasoning.enable_thinking = false;
+        ASSERT_EQ(sched.submit(req1), WARP_OK);
+        ASSERT_EQ(sched.submit(req2), WARP_OK);
+
+        StepPlan plan{};
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        ASSERT_EQ(plan.prefill.request_id, 1ULL);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 50, false), WARP_OK);
+
+        ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+        ASSERT_EQ(plan.prefill.request_id, 2ULL);
+        ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 60, false), WARP_OK);
+        ASSERT_EQ(swa.live_blocks(), 32U);
+
+        sampling::PhaseSamplerHost sampler1;
+        sampling::PhaseSamplerHost sampler2;
+        ASSERT_EQ(sampler1.init(2048, req1.sampling, make_generic_test_dialect(), req1.reasoning,
+                                req1.max_new_tokens, {}),
+                  WARP_OK);
+        ASSERT_EQ(sampler2.init(2048, req2.sampling, make_generic_test_dialect(), req2.reasoning,
+                                req2.max_new_tokens, {}),
+                  WARP_OK);
+        (void)sampler1.consume_gpu_result(1ULL, sampling::SamplingTokenResult{.sampled_id = 50});
+        (void)sampler2.consume_gpu_result(2ULL, sampling::SamplingTokenResult{.sampled_id = 60});
+
+        // Proposing 4 drafts (row_count = 5) crosses SWA block 16 for both slots with 0 free
+        // blocks. Both must smoothly clamp to spec_draft_count = 0, row_count = 1 (fitting inside
+        // existing block 15) instead of aborting with WARP_REFUSED_CAPACITY.
+        const std::array<int32_t, 4U> d4 = {20, 21, 22, 23};
+        const std::array<std::span<const int32_t>, 2U> both_d4 = {d4, d4};
+        ASSERT_EQ(sched.build_speculative_decode_step(both_d4, plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        EXPECT_EQ(plan.decode.live_rows, 2);
+        EXPECT_EQ(plan.decode.graph_bucket_rows, 2);
+        ASSERT_EQ(plan.decode.slot_slices.size(), 2U);
+        for (const DecodeSlotSlice& sl : plan.decode.slot_slices) {
+            EXPECT_EQ(sl.row_count, 1);
+            EXPECT_EQ(sl.spec_draft_count, 0);
+            EXPECT_FALSE(sl.is_speculative);
+            EXPECT_EQ(sched.slot(sl.slot_idx).pending_draft_count, 0);
+        }
+
+        const std::array<int32_t, 1U> tok1 = {51};
+        const std::array<int32_t, 1U> tok2 = {61};
+        const std::array<SpecSlotCommitInput, 2U> commit_in = {
+            SpecSlotCommitInput{.slot_idx = 0U, .sampler = &sampler1, .accepted_tokens = tok1},
+            SpecSlotCommitInput{.slot_idx = 1U, .sampler = &sampler2, .accepted_tokens = tok2},
+        };
+        std::vector<SpecSlotCommitResult> commit_res;
+        ASSERT_EQ(sched.commit_slots(plan.decode, commit_in, {}, commit_res), WARP_OK);
+        ASSERT_EQ(commit_res.size(), 2U);
+        EXPECT_EQ(sched.slot(0U).kv_len, 126);
+        EXPECT_EQ(sched.slot(1U).kv_len, 128);
+
+        // Next step: Req 1 (kv_len=126) still fits in block 15 on row_count=1, but Req 2
+        // (kv_len=128) needs block 16 even after clamping to row_count=1 -> Req 1's speculative
+        // range rolls back and ONLY Req 2 is rejected with WARP_REFUSED_CAPACITY.
+        ASSERT_EQ(sched.build_speculative_decode_step(both_d4, plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::CapacityReject);
+        EXPECT_EQ(plan.reject.request_id, 2ULL);
+        EXPECT_EQ(plan.reject.status, WARP_REFUSED_CAPACITY);
+        EXPECT_EQ(sched.active_slot_count(), 1U);
+        EXPECT_FALSE(sched.slot(0U).spec_kv_snapshot.active);
+        EXPECT_EQ(swa.live_blocks(), 16U);
+
+        // With Req 2's 16 SWA blocks reclaimed, Req 1 now speculates all 4 drafts (5 rows ->
+        // Compact6 bucket 8).
+        const std::array<std::span<const int32_t>, 2U> slot0_d4 = {d4, {}};
+        ASSERT_EQ(sched.build_speculative_decode_step(slot0_d4, plan), WARP_OK);
+        ASSERT_EQ(plan.kind, StepKind::DecodeBatch);
+        ASSERT_EQ(plan.decode.slot_slices.size(), 1U);
+        EXPECT_EQ(plan.decode.slot_slices[0].row_count, 5);
+        EXPECT_EQ(plan.decode.slot_slices[0].spec_draft_count, 4);
+        EXPECT_TRUE(plan.decode.slot_slices[0].is_speculative);
+        EXPECT_EQ(plan.decode.graph_bucket_rows, 8);
+
+        ASSERT_EQ(sched.cancel(1ULL), WARP_OK);
+        EXPECT_FALSE(sched.has_active_or_waiting());
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
 } // namespace
 } // namespace warp::scheduler

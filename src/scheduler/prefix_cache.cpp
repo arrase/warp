@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <span>
 #include <vector>
@@ -35,6 +36,10 @@ struct BlockRangePlan {
     int last_block = -1;
     std::vector<PlannedSlotAlloc> allocs;
 };
+
+[[nodiscard]] constexpr int ceil_div_nonneg(int num, int den) noexcept {
+    return (num <= 0 || den <= 0) ? 0 : ((num + den - 1) / den);
+}
 
 [[nodiscard]] int compute_align_tokens(const PrefixCacheConfig& cfg) noexcept {
     if (cfg.swa_layers > 0 && cfg.global_layers > 0 && cfg.swa_block_tokens > 0 &&
@@ -1002,6 +1007,151 @@ warp_status_t PrefixCache::allocate_blocks_for_range(SequenceKvState& seq, int s
     commit_swa_allocs(*this, seq, swa_plan, fresh_swa, [this, &seq](size_t super_idx) noexcept {
         PrefixCacheOps::unpin_swa_super(*this, seq, super_idx);
     });
+
+    return WARP_OK;
+}
+
+bool PrefixCache::supports_speculative_nt(int nt) const noexcept {
+    if (nt < 0) {
+        return false;
+    }
+    if (nt <= 1 || config_.swa_layers <= 0) {
+        return true;
+    }
+    if (config_.swa_block_tokens <= 0 || swa_ring_blocks_ <= 0) {
+        return false;
+    }
+    const int64_t required = static_cast<int64_t>(std::max(0, config_.swa_window_size)) +
+                             static_cast<int64_t>(nt) +
+                             static_cast<int64_t>(config_.swa_block_tokens);
+    const int64_t effective_ring =
+        static_cast<int64_t>(swa_ring_blocks_) * static_cast<int64_t>(config_.swa_block_tokens);
+    return static_cast<int64_t>(config_.swa_ring_capacity_tokens) >= required &&
+           effective_ring >= required;
+}
+
+warp_status_t PrefixCache::allocate_speculative_range(SequenceKvState& seq, int base_kv_len, int nt,
+                                                      SpeculativeKvSnapshot& out_snapshot) {
+    out_snapshot = SpeculativeKvSnapshot{};
+    if (base_kv_len < 0 || nt < 0 || base_kv_len > std::numeric_limits<int>::max() - nt) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (nt == 0) {
+        out_snapshot.base_kv_len = base_kv_len;
+        out_snapshot.speculative_kv_len = base_kv_len;
+        out_snapshot.active = false;
+        return WARP_OK;
+    }
+    if (!supports_speculative_nt(nt)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    PrefixCacheOps::init_sequence_tables(*this, seq);
+
+    SpeculativeKvSnapshot snap{};
+    snap.base_kv_len = base_kv_len;
+    snap.speculative_kv_len = base_kv_len + nt;
+    if (config_.global_layers > 0 && !seq.global_block_tables.empty()) {
+        snap.prev_global_blocks = static_cast<int>(seq.global_block_tables[0].size());
+    }
+
+    if (config_.swa_layers > 0 && config_.swa_block_tokens > 0 && swa_ring_blocks_ > 0) {
+        const int first_swa = base_kv_len / config_.swa_block_tokens;
+        const int last_swa = (base_kv_len + nt - 1) / config_.swa_block_tokens;
+        const auto swa_layers = static_cast<size_t>(config_.swa_layers);
+        const uint32_t swa_guard = swa_arena_.guard_block_id();
+        snap.swa_slots.reserve(static_cast<size_t>(last_swa) - static_cast<size_t>(first_swa) + 1U);
+        for (int b = first_swa; b <= last_swa; ++b) {
+            const int ring_idx = b % swa_ring_blocks_;
+            const auto ru = static_cast<size_t>(ring_idx);
+            SpeculativeKvSnapshot::SwaSlotRecord rec{};
+            rec.logical_block = b;
+            rec.ring_idx = ring_idx;
+            rec.prev_logical =
+                (ru < seq.swa_ring_logical_blocks.size()) ? seq.swa_ring_logical_blocks[ru] : -1;
+            rec.prev_block_ids.resize(swa_layers, swa_guard);
+            for (size_t l = 0U; l < swa_layers; ++l) {
+                if (l < seq.swa_block_tables.size() && ru < seq.swa_block_tables[l].size()) {
+                    rec.prev_block_ids[l] = seq.swa_block_tables[l][ru];
+                }
+            }
+            snap.swa_slots.push_back(std::move(rec));
+        }
+    }
+
+    if (const warp_status_t st = allocate_blocks_for_range(seq, base_kv_len, nt); st != WARP_OK) {
+        return st;
+    }
+
+    snap.active = true;
+    out_snapshot = std::move(snap);
+    return WARP_OK;
+}
+
+warp_status_t PrefixCache::rollback_range(SequenceKvState& seq,
+                                          const SpeculativeKvSnapshot& snapshot,
+                                          int committed_kv_len) noexcept {
+    if (!snapshot.active) {
+        return (committed_kv_len == snapshot.base_kv_len &&
+                snapshot.base_kv_len == snapshot.speculative_kv_len)
+                   ? WARP_OK
+                   : WARP_ERR_INVALID_ARG;
+    }
+    if (committed_kv_len < snapshot.base_kv_len || committed_kv_len > snapshot.speculative_kv_len) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (committed_kv_len == snapshot.speculative_kv_len) {
+        return WARP_OK;
+    }
+
+    if (config_.global_layers > 0 && config_.global_block_tokens > 0) {
+        const int committed_global_blocks =
+            ceil_div_nonneg(committed_kv_len, config_.global_block_tokens);
+        const auto target_len =
+            static_cast<size_t>(std::max(committed_global_blocks, snapshot.prev_global_blocks));
+        const uint32_t global_guard = global_arena_.guard_block_id();
+        for (auto& tbl : seq.global_block_tables) {
+            if (tbl.size() <= target_len) {
+                continue;
+            }
+            for (size_t b = target_len; b < tbl.size(); ++b) {
+                if (tbl[b] != global_guard) {
+                    (void)global_arena_.release_block(tbl[b]);
+                }
+            }
+            tbl.resize(target_len);
+        }
+    }
+
+    if (config_.swa_layers > 0 && config_.swa_block_tokens > 0 && swa_ring_blocks_ > 0) {
+        const int committed_swa_blocks =
+            ceil_div_nonneg(committed_kv_len, config_.swa_block_tokens);
+        const uint32_t swa_guard = swa_arena_.guard_block_id();
+        for (const SpeculativeKvSnapshot::SwaSlotRecord& rec : snapshot.swa_slots) {
+            if (rec.logical_block < committed_swa_blocks) {
+                continue;
+            }
+            const auto ru = static_cast<size_t>(rec.ring_idx);
+            if (ru >= seq.swa_ring_logical_blocks.size() ||
+                seq.swa_ring_logical_blocks[ru] != rec.logical_block) {
+                continue;
+            }
+            for (size_t l = 0U; l < seq.swa_block_tables.size(); ++l) {
+                if (ru >= seq.swa_block_tables[l].size()) {
+                    continue;
+                }
+                const uint32_t cur = seq.swa_block_tables[l][ru];
+                const uint32_t prev =
+                    (l < rec.prev_block_ids.size()) ? rec.prev_block_ids[l] : swa_guard;
+                if (cur != prev) {
+                    if (cur != swa_guard) {
+                        (void)swa_arena_.release_block(cur);
+                    }
+                    seq.swa_block_tables[l][ru] = swa_guard;
+                }
+            }
+            seq.swa_ring_logical_blocks[ru] = -1;
+        }
+    }
 
     return WARP_OK;
 }

@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 use warp_ffi::{WarpEngine, WarpEngineOptions, prober_run, sys};
@@ -31,6 +31,48 @@ struct Cli {
 enum Command {
     /// Start the OpenAI-compatible HTTP/SSE inference server
     Serve(ServeArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SpeculativeCliMode {
+    Auto,
+    Enabled,
+    #[value(name = "suffix_only", alias = "suffix-only")]
+    SuffixOnly,
+    Disabled,
+}
+
+impl SpeculativeCliMode {
+    const fn to_ffi(self) -> sys::warp_speculative_mode_t {
+        match self {
+            Self::Auto => sys::WARP_SPECULATIVE_AUTO,
+            Self::Enabled => sys::WARP_SPECULATIVE_ENABLED,
+            Self::SuffixOnly => sys::WARP_SPECULATIVE_SUFFIX_ONLY,
+            Self::Disabled => sys::WARP_SPECULATIVE_DISABLED,
+        }
+    }
+}
+
+fn parse_byte_size(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("byte size must not be empty".to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (digits, mult) = if let Some(prefix) = lower.strip_suffix("gib") {
+        (prefix, 1024u64 * 1024 * 1024)
+    } else if let Some(prefix) = lower.strip_suffix("mib") {
+        (prefix, 1024u64 * 1024)
+    } else if let Some(prefix) = lower.strip_suffix("kib") {
+        (prefix, 1024u64)
+    } else {
+        (lower.as_str(), 1u64)
+    };
+    let val: u64 = digits.trim().parse().map_err(|_| {
+        format!("invalid byte size '{raw}' (expected integer bytes or KiB/MiB/GiB)")
+    })?;
+    val.checked_mul(mult)
+        .ok_or_else(|| format!("byte size '{raw}' overflows u64"))
 }
 
 #[derive(Debug, Args)]
@@ -86,6 +128,14 @@ struct ServeArgs {
     /// Disable CUDA Graphs for decode
     #[arg(long)]
     disable_cuda_graphs: bool,
+
+    /// Speculative decoding mode (auto, enabled, suffix_only, disabled)
+    #[arg(long, value_enum, default_value_t = SpeculativeCliMode::Auto)]
+    speculative: SpeculativeCliMode,
+
+    /// Maximum VRAM budget for elastic MoE experts in bytes (0 = auto; accepts KiB/MiB/GiB)
+    #[arg(long, default_value = "0", value_parser = parse_byte_size)]
+    moe_vram_budget: u64,
 }
 
 fn main() -> ExitCode {
@@ -269,6 +319,8 @@ fn build_explicit_model_spec(
         max_batch: args.max_batch,
         max_context_tokens: args.max_context,
         flags,
+        speculative: args.speculative.to_ffi(),
+        moe_vram_budget_bytes: args.moe_vram_budget,
     })
 }
 
@@ -303,6 +355,8 @@ fn build_preload_model_spec(
         max_batch: args.max_batch,
         max_context_tokens: args.max_context,
         flags,
+        speculative: args.speculative.to_ffi(),
+        moe_vram_budget_bytes: args.moe_vram_budget,
     })
 }
 
@@ -614,6 +668,58 @@ mod tests {
             assert_eq!(
                 specs[0].model_id_override.as_deref(),
                 Some("gemma4:12b-it-qat")
+            );
+            assert_eq!(specs[0].speculative, sys::WARP_SPECULATIVE_AUTO);
+            assert_eq!(specs[0].moe_vram_budget_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn serve_args_parses_speculative_modes_and_moe_vram_budget() {
+        let dir = TempDirGuard::new("spec_moe");
+        let file = dir.0.join("gemma4:26b.warp");
+        fs::write(&file, b"stub").expect("write model");
+        let file_str = file.to_str().expect("utf8");
+
+        for (raw, expected) in [
+            ("auto", sys::WARP_SPECULATIVE_AUTO),
+            ("enabled", sys::WARP_SPECULATIVE_ENABLED),
+            ("suffix_only", sys::WARP_SPECULATIVE_SUFFIX_ONLY),
+            ("disabled", sys::WARP_SPECULATIVE_DISABLED),
+        ] {
+            let args = parse_serve_args(&["--model", file_str, "--speculative", raw]);
+            let specs = resolve_model_specs(&args).expect("speculative mode resolves");
+            assert_eq!(specs[0].speculative, expected);
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "warp",
+                "serve",
+                "--model",
+                file_str,
+                "--speculative",
+                "bogus"
+            ])
+            .is_err()
+        );
+
+        for (raw, expected_bytes) in [
+            ("0", 0u64),
+            ("8589934592", 8_589_934_592u64),
+            ("512MiB", 512u64 * 1024 * 1024),
+            ("8GiB", 8u64 * 1024 * 1024 * 1024),
+            ("4kib", 4096u64),
+        ] {
+            let args = parse_serve_args(&["--model", file_str, "--moe-vram-budget", raw]);
+            let specs = resolve_model_specs(&args).expect("moe budget resolves");
+            assert_eq!(specs[0].moe_vram_budget_bytes, expected_bytes);
+        }
+
+        for bad in ["", "-1", "8TB", "999999999999999999999GiB", "abc"] {
+            assert!(
+                parse_byte_size(bad).is_err(),
+                "expected invalid byte size '{bad}' to fail"
             );
         }
     }

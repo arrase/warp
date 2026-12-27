@@ -7,6 +7,7 @@
 #include "warp/safetensors.hpp"
 #include "warp/sampling/sampling_gpu.hpp"
 #include "warp/sampling/sampling_types.hpp"
+#include "warp/warp_convert.hpp"
 #include "warp/warp_format.hpp"
 
 #include <nlohmann/json.hpp>
@@ -398,6 +399,7 @@ struct MetaFootprintBytes {
     uint64_t lm_head = 0ULL;
     uint64_t readout = 0ULL;
     uint64_t experts = 0ULL;
+    uint64_t drafter_mtp = 0ULL;
     uint64_t host_ram = 0ULL;
 };
 
@@ -453,6 +455,9 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
     if (out.experts == 0ULL) {
         (void)read_json_u64(fp, "experts", out.experts);
     }
+    if (out.drafter_mtp == 0ULL) {
+        (void)read_json_u64(fp, kSectionDrafterMtp, out.drafter_mtp);
+    }
     if (uint64_t hr = 0ULL; read_json_u64(fp, "host_ram", hr)) {
         out.host_ram += hr;
     }
@@ -503,6 +508,8 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
     const uint64_t embed_vram = (fp.embed > 0ULL) ? round_up_u64(fp.embed, kVmmPageBytes) : 0ULL;
     spec.moe.vram_experts_bytes =
         (fp.experts > 0ULL) ? round_up_u64(fp.experts, kVmmPageBytes) : 0ULL;
+    spec.vram_drafter_bytes =
+        (fp.drafter_mtp > 0ULL) ? round_up_u64(fp.drafter_mtp, kVmmPageBytes) : 0ULL;
 
     if (embed_placement == "vram") {
         spec.vram_weights_bytes = dense_arena_vram + embed_vram;
@@ -522,7 +529,7 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
 [[nodiscard]] Result<ModelFootprintSpec>
 parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, uint64_t dense_override,
                      uint64_t embed_override, uint64_t lm_head_override, uint64_t readout_override,
-                     uint64_t experts_override = 0ULL) {
+                     uint64_t experts_override = 0ULL, uint64_t drafter_override = 0ULL) {
     const nlohmann::json meta = nlohmann::json::parse(meta_json, nullptr, false);
     if (meta.is_discarded() || !meta.is_object()) {
         return Result<ModelFootprintSpec>::failure("invalid .warp meta JSON object");
@@ -548,6 +555,7 @@ parse_warp_meta_impl(uint32_t arch_id, std::string_view meta_json, uint64_t dens
         .lm_head = lm_head_override,
         .readout = readout_override,
         .experts = experts_override,
+        .drafter_mtp = drafter_override,
     };
     read_footprint_bytes(meta, fp);
 
@@ -907,9 +915,24 @@ compute_persistent_and_staging(const ModelFootprintSpec& spec, const ModelKvGeom
                                                            sizeof(sampling::ForcedScoreRowOutput),
                                                        kStageFieldAlign);
 
-    const uint64_t fixed_non_stage_persistent = rope_lo + total_mask_bytes + res_scratch_aligned +
-                                                samp_scratch_bytes + forced_targets_bytes +
-                                                forced_outputs_bytes;
+    uint64_t moe_persistent_bytes = 0ULL;
+    if (spec.is_moe() && spec.moe.layers > 0U && spec.moe.num_experts > 0U) {
+        // Match Gemma4_26bWeights persistent MoE metadata in ScopedPersistentScratch:
+        // d_expert_slot + d_online_counts + d_stream_ptrs[2] + d_tma_bank[2] + d_tma_slots.
+        constexpr uint64_t kMoeSlotTmaDescBytes = 512ULL;
+        const auto num_experts = static_cast<uint64_t>(spec.moe.num_experts);
+        const uint64_t total_experts = static_cast<uint64_t>(spec.moe.layers) * num_experts;
+        moe_persistent_bytes =
+            align_up_u64(total_experts * sizeof(int32_t), kStageFieldAlign) +
+            align_up_u64(total_experts * sizeof(uint32_t), kStageFieldAlign) +
+            align_up_u64(2ULL * num_experts * sizeof(uint64_t), kStageFieldAlign) +
+            align_up_u64(2ULL * num_experts * kMoeSlotTmaDescBytes, kStageFieldAlign) +
+            align_up_u64(total_experts * kMoeSlotTmaDescBytes, kStageFieldAlign);
+    }
+
+    const uint64_t fixed_non_stage_persistent = rope_lo + moe_persistent_bytes + total_mask_bytes +
+                                                res_scratch_aligned + samp_scratch_bytes +
+                                                forced_targets_bytes + forced_outputs_bytes;
     out.stage_fixed_bytes = stage_before_global;
     out.persistent_fixed_bytes = fixed_non_stage_persistent + stage_before_global;
     out.persistent_scratch_bytes = fixed_non_stage_persistent + rope_hi + stage_total;
@@ -1407,7 +1430,7 @@ void evaluate_ram_parked_feasibility(const ModelFootprintSpec& spec, const Budge
                                      const FeasibilityRequest& req, const VramAvailability& avail,
                                      warp_feasibility_t& out) noexcept {
     const uint32_t eval_ctx = std::min(req.req_ctx, req.native_ctx);
-    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(req.flags);
+    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(req.flags, req.resolved_spec);
     const uint64_t pinned_embed = spec.effective_pinned_embed_bytes(req.flags);
     const ModelKvGeometry kv_geom =
         build_model_kv_geometry(spec, req.max_chunk, req.resolved_codec, budget.vram_usable_bytes);
@@ -1636,7 +1659,7 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
     compute_gdn_vram_and_pinned(spec, req.max_batch, req.resolved_spec, prefix_cache, gdn_vram,
                                 gdn_snap_pinned);
 
-    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(req.flags);
+    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(req.flags, req.resolved_spec);
     const uint64_t pinned_embed = spec.effective_pinned_embed_bytes(req.flags);
     const uint32_t eval_ctx = std::min(req.req_ctx, req.native_ctx);
 
@@ -1729,8 +1752,8 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
     const VramAvailability avail = compute_vram_availability(budget);
     warp_feasibility_t out{};
     out.recommended_kv_codec = static_cast<uint32_t>(req.resolved_codec);
-    out.recommended_profile =
-        static_cast<uint32_t>(MemoryGovernorCore::resolve_profile(spec, budget, req.flags));
+    out.recommended_profile = static_cast<uint32_t>(
+        MemoryGovernorCore::resolve_profile(spec, budget, req.flags, req.resolved_spec));
     out.recommended_max_batch = req.max_batch;
     out.recommended_residency = static_cast<uint32_t>(req.target_residency);
     out.vram_runtime_overhead_bytes = budget.vram_reserved_runtime_overhead_bytes;
@@ -1774,10 +1797,12 @@ void evaluate_vram_active_feasibility(const ModelFootprintSpec& spec, const Budg
     const SectionEntry* lm_sec = wf.find_section("lm_head");
     const SectionEntry* ro_sec = wf.find_section("readout");
     const SectionEntry* exp_sec = wf.find_section(kSectionExperts);
+    const SectionEntry* drafter_sec = wf.find_section(kSectionDrafterMtp);
     auto spec_res = parse_warp_meta_impl(
         wf.header().arch_id, *meta_res.value, (dense_sec != nullptr) ? dense_sec->size : 0ULL,
         (emb_sec != nullptr) ? emb_sec->size : 0ULL, (lm_sec != nullptr) ? lm_sec->size : 0ULL,
-        (ro_sec != nullptr) ? ro_sec->size : 0ULL, (exp_sec != nullptr) ? exp_sec->size : 0ULL);
+        (ro_sec != nullptr) ? ro_sec->size : 0ULL, (exp_sec != nullptr) ? exp_sec->size : 0ULL,
+        (drafter_sec != nullptr) ? drafter_sec->size : 0ULL);
     if (!spec_res.ok()) {
         return spec_res;
     }
@@ -2005,6 +2030,7 @@ ModelFootprintSpec ModelFootprintSpec::from_c(const warp_feasibility_model_spec_
     out.moe.layers = spec.moe_layers;
     out.moe.num_experts = spec.moe_num_experts;
     out.moe.blob_stride_bytes = spec.moe_blob_stride_bytes;
+    out.vram_drafter_bytes = spec.vram_drafter_bytes;
     return out;
 }
 
@@ -2046,6 +2072,7 @@ warp_feasibility_model_spec_t ModelFootprintSpec::to_c() const noexcept {
     out.moe_layers = moe.layers;
     out.moe_num_experts = moe.num_experts;
     out.moe_blob_stride_bytes = moe.blob_stride_bytes;
+    out.vram_drafter_bytes = vram_drafter_bytes;
     return out;
 }
 
@@ -2062,6 +2089,17 @@ uint64_t ModelFootprintSpec::effective_vram_weights_bytes(uint32_t model_flags) 
     return vram_weights_bytes;
 }
 
+uint64_t ModelFootprintSpec::effective_vram_weights_bytes(
+    uint32_t model_flags, warp_speculative_mode_t resolved_spec) const noexcept {
+    const uint64_t base = effective_vram_weights_bytes(model_flags);
+    if (resolved_spec != WARP_SPECULATIVE_ENABLED) {
+        return base;
+    }
+    uint64_t total = 0ULL;
+    return checked_add_u64(base, vram_drafter_bytes, total) ? total
+                                                            : std::numeric_limits<uint64_t>::max();
+}
+
 uint64_t ModelFootprintSpec::effective_pinned_embed_bytes(uint32_t model_flags) const noexcept {
     if ((model_flags & WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD) != 0U && !stateless_readout &&
         (vram_weights_tied_bf16_bytes > 0ULL || pinned_embed_bytes > 0ULL)) {
@@ -2070,13 +2108,11 @@ uint64_t ModelFootprintSpec::effective_pinned_embed_bytes(uint32_t model_flags) 
     return pinned_embed_bytes;
 }
 
-Result<ModelFootprintSpec> ModelFootprintSpec::from_warp_meta_json(uint32_t arch_id,
-                                                                   std::string_view meta_json,
-                                                                   uint64_t weights_section_bytes,
-                                                                   uint64_t embed_section_bytes,
-                                                                   uint64_t lm_head_section_bytes) {
+Result<ModelFootprintSpec> ModelFootprintSpec::from_warp_meta_json(
+    uint32_t arch_id, std::string_view meta_json, uint64_t weights_section_bytes,
+    uint64_t embed_section_bytes, uint64_t lm_head_section_bytes, uint64_t drafter_section_bytes) {
     return parse_warp_meta_impl(arch_id, meta_json, weights_section_bytes, embed_section_bytes,
-                                lm_head_section_bytes, 0ULL);
+                                lm_head_section_bytes, 0ULL, 0ULL, drafter_section_bytes);
 }
 
 Result<ModelFootprintSpec> ModelFootprintSpec::from_path(const std::filesystem::path& path) {
@@ -2325,8 +2361,9 @@ warp_model_priority_t MemoryGovernorCore::resolve_priority(const ModelFootprintS
 
 warp_profile_t MemoryGovernorCore::resolve_profile(const ModelFootprintSpec& spec,
                                                    const BudgetSnapshot& budget,
-                                                   uint32_t model_flags) noexcept {
-    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(model_flags);
+                                                   uint32_t model_flags,
+                                                   warp_speculative_mode_t resolved_spec) noexcept {
+    const uint64_t fixed_weights = spec.effective_vram_weights_bytes(model_flags, resolved_spec);
     uint64_t weights = 0ULL;
     if (!checked_add_u64(fixed_weights, spec.moe.vram_experts_bytes, weights)) {
         return WARP_PROFILE_HYBRID_ELASTIC;

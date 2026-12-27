@@ -213,6 +213,30 @@ warp_add_gpu_test(
 )
 
 warp_add_gpu_test(
+  NAME test_gemma4_26b_runner_gpu
+  SOURCES test_gemma4_26b_runner_gpu.cu
+  LIBS warp_model_gemma4_26b warp_golden
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_gemma4_26b_runner_gpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
+  NAME test_speculative_mtp_gpu
+  SOURCES test_speculative_mtp_gpu.cu
+  LIBS warp_model_gemma4_12b warp_speculative_mtp warp_golden nlohmann_json::nlohmann_json
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_speculative_mtp_gpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
+  NAME test_speculative_e2e_gpu
+  SOURCES test_speculative_e2e_gpu.cu
+  LIBS warp_model_gemma4_12b warp_model_gemma4_26b warp_golden nlohmann_json::nlohmann_json
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_speculative_e2e_gpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
   NAME test_pplx_decider_runner_gpu
   SOURCES test_pplx_decider_runner_gpu.cu
   LIBS warp_model_pplx_decider warp_golden nlohmann_json::nlohmann_json

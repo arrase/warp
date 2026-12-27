@@ -41,9 +41,9 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(align_of::<sys::warp_model_load_result_t>(), 8);
     assert_eq!(size_of::<sys::warp_model_info_t>(), 320);
     assert_eq!(align_of::<sys::warp_model_info_t>(), 8);
-    assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 304);
+    assert_eq!(size_of::<sys::warp_engine_metrics_t>(), 368);
     assert_eq!(align_of::<sys::warp_engine_metrics_t>(), 8);
-    assert_eq!(size_of::<sys::warp_feasibility_model_spec_t>(), 160);
+    assert_eq!(size_of::<sys::warp_feasibility_model_spec_t>(), 168);
     assert_eq!(align_of::<sys::warp_feasibility_model_spec_t>(), 8);
     assert_eq!(size_of::<sys::warp_feasibility_budget_t>(), 160);
     assert_eq!(align_of::<sys::warp_feasibility_budget_t>(), 8);
@@ -83,6 +83,32 @@ fn c_abi_status_messages_and_event_layout() {
     );
     assert_eq!(offset_of!(sys::warp_engine_metrics_t, vram_moe_bytes), 296);
     assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, spec_draft_tokens_total),
+        304
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, spec_accepted_tokens_total),
+        312
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, spec_verify_steps_total),
+        320
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, spec_suffix_hits_total),
+        328
+    );
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, spec_drafter_time_us),
+        336
+    );
+    assert_eq!(offset_of!(sys::warp_engine_metrics_t, moe_gpu_time_us), 344);
+    assert_eq!(offset_of!(sys::warp_engine_metrics_t, moe_cpu_time_us), 352);
+    assert_eq!(
+        offset_of!(sys::warp_engine_metrics_t, moe_cold_experts_total),
+        360
+    );
+    assert_eq!(
         offset_of!(sys::warp_feasibility_model_spec_t, vram_weights_bytes),
         104
     );
@@ -105,6 +131,10 @@ fn c_abi_status_messages_and_event_layout() {
     assert_eq!(
         offset_of!(sys::warp_feasibility_model_spec_t, moe_blob_stride_bytes),
         152
+    );
+    assert_eq!(
+        offset_of!(sys::warp_feasibility_model_spec_t, vram_drafter_bytes),
+        160
     );
     assert_eq!(
         offset_of!(sys::warp_feasibility_budget_t, vram_total_bytes),

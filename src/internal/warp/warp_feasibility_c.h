@@ -55,6 +55,7 @@ typedef struct warp_feasibility_model_spec_t {
     uint32_t moe_layers;
     uint32_t moe_num_experts;
     uint64_t moe_blob_stride_bytes;
+    uint64_t vram_drafter_bytes;
 } warp_feasibility_model_spec_t;
 
 typedef struct warp_feasibility_budget_t {

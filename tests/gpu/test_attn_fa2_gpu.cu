@@ -2,6 +2,7 @@
 #include "warp/attn/attn.hpp"
 #include "warp/attn/attn_types.hpp"
 #include "warp/kernels/elementwise.hpp"
+#include "warp/pdl_state.hpp"
 #include "warp/vmm.hpp"
 #include "warp/vmm_arenas.hpp"
 
@@ -1306,6 +1307,339 @@ TEST(AttnFa2Gpu, CausalAndSwaPerturbationInvariantsWithPositiveControl) {
             << "Positive control failed: mutating in-window token " << kInsideFirst
             << " did not change FA2 decode output at pos == " << kTargetPos;
     }
+}
+
+// ============================================================================
+// 5. Q-Only Prep (HD in {64, 128, 256, 512}, In-Place, Strided, Unweighted, p-RoPE)
+// ============================================================================
+TEST(AttnFa2Gpu, PrepQOnlyAllHeadDimsInPlaceStridedAndWeightOffset) {
+    auto bf16_ulp_dist = [](__nv_bfloat16 a, __nv_bfloat16 b) noexcept -> uint32_t {
+        if (__bfloat162float(a) == __bfloat162float(b)) {
+            return 0U;
+        }
+        const __nv_bfloat16_raw ra = a;
+        const __nv_bfloat16_raw rb = b;
+        auto ord = [](uint16_t bits) noexcept -> int32_t {
+            return ((bits & 0x8000U) != 0U) ? -static_cast<int32_t>(bits & 0x7FFFU)
+                                            : static_cast<int32_t>(bits);
+        };
+        return static_cast<uint32_t>(std::abs(ord(ra.x) - ord(rb.x)));
+    };
+
+    ScopedStream stream;
+    ASSERT_NO_FATAL_FAILURE(stream.init());
+
+    uint32_t rng = 0x1601A771U;
+    constexpr int kRows = 5;
+    const std::vector<int32_t> h_pos = {0, 1, 255, 256, 4097};
+    const DevBuf<int32_t> d_pos(h_pos);
+
+    struct QOnlyCase {
+        int n_head;
+        int head_dim;
+        int rotary_pairs;
+        double theta;
+        int64_t extra_row_cols;
+        bool in_place;
+        bool weighted;
+        float weight_offset;
+    };
+    const std::array<QOnlyCase, 6> cases = {{
+        {8, 64, 32, 10000.0, 0LL, false, true, 0.0F},
+        {8, 128, 64, 10000.0, 0LL, true, true, 1.0F},
+        {16, 256, 128, 10000.0, 8LL * 256LL, false, true, 0.0F},
+        {16, 512, 64, 1000000.0, 0LL, false, true, 0.0F},
+        {8, 512, 64, 1000000.0, 0LL, true, false, 0.0F},
+        {4, 256, 0, 10000.0, 0LL, false, true, 0.0F},
+    }};
+    constexpr float kEps = 1.0e-6F;
+
+    for (const QOnlyCase& tc : cases) {
+        SCOPED_TRACE(
+            "hd=" + std::to_string(tc.head_dim) + " rot=" + std::to_string(tc.rotary_pairs) +
+            " inplace=" + std::to_string(tc.in_place) + " weighted=" + std::to_string(tc.weighted));
+
+        const int64_t packed = static_cast<int64_t>(tc.n_head) * static_cast<int64_t>(tc.head_dim);
+        const int64_t in_stride = packed + tc.extra_row_cols;
+        std::vector<__nv_bfloat16> h_src(static_cast<size_t>(kRows * in_stride));
+        for (__nv_bfloat16& v : h_src) {
+            v = rand_bf16(rng, 2.5F);
+        }
+        std::vector<__nv_bfloat16> h_w(static_cast<size_t>(tc.head_dim));
+        for (__nv_bfloat16& v : h_w) {
+            v = rand_bf16(rng, 1.25F);
+        }
+
+        DeviceRopeTable rope;
+        warp::kernels::RopeTab tab{};
+        const int32_t* pos_ptr = nullptr;
+        if (tc.rotary_pairs > 0) {
+            ASSERT_NO_FATAL_FAILURE(rope.init(tc.head_dim, tc.rotary_pairs, tc.theta, 8192LL));
+            tab = rope.tab;
+            pos_ptr = d_pos.ptr;
+        }
+
+        DevBuf<__nv_bfloat16> d_src(h_src);
+        const DevBuf<__nv_bfloat16> d_w(h_w);
+        DevBuf<__nv_bfloat16> d_out(static_cast<size_t>(kRows * packed));
+        d_out.fill_bf16_sentinel(stream.handle);
+
+        const AttnPrepQOnlyParams params{
+            .q_src = d_src.ptr,
+            .q_in_row_stride = (tc.extra_row_cols > 0LL) ? in_stride : 0LL,
+            .q_out = tc.in_place ? d_src.ptr : d_out.ptr,
+            .q_norm_w = tc.weighted ? d_w.ptr : nullptr,
+            .eps = kEps,
+            .weight_offset = tc.weight_offset,
+            .rope_tab = tab,
+            .total_rows = kRows,
+            .d_positions = pos_ptr,
+            .n_head = tc.n_head,
+            .head_dim = tc.head_dim,
+        };
+        ASSERT_EQ(attn_prep_q_only_bf16(params, stream.handle), WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+
+        const std::vector<__nv_bfloat16> got =
+            tc.in_place ? d_src.download(stream.handle) : d_out.download(stream.handle);
+
+        // Clean-room FP64 oracle: direct (weight_offset + w) RMSNorm + NeoX RoPE/p-RoPE.
+        const int half = tc.head_dim / 2;
+        uint32_t max_ulp = 0U;
+        size_t offset_red_diffs = 0U;
+        for (int r = 0; r < kRows; ++r) {
+            for (int h = 0; h < tc.n_head; ++h) {
+                const size_t src_base = static_cast<size_t>((r * in_stride) + (h * tc.head_dim));
+                const size_t dst_base = static_cast<size_t>((r * packed) + (h * tc.head_dim));
+                std::vector<double> norm_v(static_cast<size_t>(tc.head_dim));
+                double ss = 0.0;
+                for (int d = 0; d < tc.head_dim; ++d) {
+                    const double x = static_cast<double>(__bfloat162float(h_src[src_base + d]));
+                    ss += x * x;
+                }
+                const double inv_rms =
+                    1.0 / std::sqrt((ss / static_cast<double>(tc.head_dim)) + kEps);
+                for (int d = 0; d < tc.head_dim; ++d) {
+                    double v = static_cast<double>(__bfloat162float(h_src[src_base + d])) * inv_rms;
+                    if (tc.weighted) {
+                        const double w = static_cast<double>(__bfloat162float(h_w[d]));
+                        v *= (static_cast<double>(tc.weight_offset) + w);
+                    }
+                    norm_v[d] = v;
+                }
+                std::vector<double> ref_v = norm_v;
+                if (tc.rotary_pairs > 0) {
+                    const int32_t pos = h_pos[static_cast<size_t>(r)];
+                    for (int j = 0; j < tc.rotary_pairs; ++j) {
+                        const double ang =
+                            static_cast<double>(pos) *
+                            std::pow(tc.theta, (-2.0 * static_cast<double>(j)) / tc.head_dim);
+                        const double c = std::cos(ang);
+                        const double s = std::sin(ang);
+                        ref_v[j] = (norm_v[j] * c) - (norm_v[j + half] * s);
+                        ref_v[j + half] = (norm_v[j + half] * c) + (norm_v[j] * s);
+                    }
+                }
+                for (int d = 0; d < tc.head_dim; ++d) {
+                    const __nv_bfloat16 ref_bf16 =
+                        __float2bfloat16_rn(static_cast<float>(ref_v[d]));
+                    ASSERT_TRUE(std::isfinite(__bfloat162float(got[dst_base + d])));
+                    max_ulp = std::max(max_ulp, bf16_ulp_dist(got[dst_base + d], ref_bf16));
+                    if (tc.weight_offset != 0.0F && tc.weighted) {
+                        const double wrong_w = static_cast<double>(__bfloat162float(h_w[d]));
+                        const double wrong_v =
+                            static_cast<double>(__bfloat162float(h_src[src_base + d])) * inv_rms *
+                            wrong_w;
+                        if (bf16_ulp_dist(got[dst_base + d],
+                                          __float2bfloat16_rn(static_cast<float>(wrong_v))) > 1U) {
+                            ++offset_red_diffs;
+                        }
+                    }
+                }
+            }
+        }
+        EXPECT_LE(max_ulp, 1U);
+        if (tc.weight_offset != 0.0F && tc.weighted) {
+            EXPECT_GT(offset_red_diffs, static_cast<size_t>(kRows * packed) / 2U);
+        }
+    }
+
+    // CUDA Graph capture & replay bit-exactness on Global HD=512 p-RoPE.
+    {
+        constexpr int kHeads = 16;
+        constexpr int kHd = 512;
+        constexpr int kRot = 64;
+        const size_t total = static_cast<size_t>(kRows * kHeads * kHd);
+        std::vector<__nv_bfloat16> h_q(total);
+        std::vector<__nv_bfloat16> h_w(kHd);
+        for (__nv_bfloat16& v : h_q) {
+            v = rand_bf16(rng, 2.0F);
+        }
+        for (__nv_bfloat16& v : h_w) {
+            v = rand_bf16(rng, 1.0F);
+        }
+        DeviceRopeTable rope;
+        ASSERT_NO_FATAL_FAILURE(rope.init(kHd, kRot, 1000000.0, 8192LL));
+
+        const DevBuf<__nv_bfloat16> d_q(h_q);
+        const DevBuf<__nv_bfloat16> d_w(h_w);
+        DevBuf<__nv_bfloat16> d_eager(total);
+        DevBuf<__nv_bfloat16> d_graph(total);
+        d_eager.fill_bf16_sentinel(stream.handle);
+        d_graph.fill_bf16_sentinel(stream.handle);
+
+        AttnPrepQOnlyParams p{
+            .q_src = d_q.ptr,
+            .q_in_row_stride = 0LL,
+            .q_out = d_eager.ptr,
+            .q_norm_w = d_w.ptr,
+            .eps = kEps,
+            .weight_offset = 0.0F,
+            .rope_tab = rope.tab,
+            .total_rows = kRows,
+            .d_positions = d_pos.ptr,
+            .n_head = kHeads,
+            .head_dim = kHd,
+        };
+        ASSERT_EQ(attn_prep_q_only_bf16(p, stream.handle), WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+
+        p.q_out = d_graph.ptr;
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ASSERT_EQ(cudaStreamBeginCapture(stream.handle, cudaStreamCaptureModeThreadLocal),
+                  cudaSuccess);
+        {
+            const warp::PdlScope pdl;
+            ASSERT_EQ(attn_prep_q_only_bf16(p, stream.handle), WARP_OK);
+        }
+        ASSERT_EQ(cudaStreamEndCapture(stream.handle, &graph), cudaSuccess);
+        ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0ULL), cudaSuccess);
+        ASSERT_EQ(cudaGraphLaunch(exec, stream.handle), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+
+        const auto eager = d_eager.download(stream.handle);
+        const auto graphed = d_graph.download(stream.handle);
+        EXPECT_EQ(std::memcmp(eager.data(), graphed.data(), total * sizeof(__nv_bfloat16)), 0);
+        ASSERT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+        ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    }
+}
+
+TEST(AttnFa2Gpu, PrepQOnlyNegativeArgsLeaveSentinelUntouched) {
+    ScopedStream stream;
+    ASSERT_NO_FATAL_FAILURE(stream.init());
+
+    constexpr int kRows = 2;
+    constexpr int kHeads = 4;
+    constexpr int kHd = 256;
+    const size_t total = static_cast<size_t>(kRows * kHeads * kHd);
+    DevBuf<__nv_bfloat16> d_src(total + 512U);
+    DevBuf<__nv_bfloat16> d_out(total);
+    DevBuf<__nv_bfloat16> d_w(kHd);
+    DevBuf<int32_t> d_pos(std::vector<int32_t>{0, 1});
+    d_out.fill_bf16_sentinel(stream.handle);
+    ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+    const auto sentinel_before = d_out.download(stream.handle);
+
+    DeviceRopeTable rope;
+    ASSERT_NO_FATAL_FAILURE(rope.init(kHd, 128, 10000.0, 1024LL));
+
+    const AttnPrepQOnlyParams valid{
+        .q_src = d_src.ptr,
+        .q_in_row_stride = 0LL,
+        .q_out = d_out.ptr,
+        .q_norm_w = d_w.ptr,
+        .eps = 1.0e-6F,
+        .weight_offset = 0.0F,
+        .rope_tab = rope.tab,
+        .total_rows = kRows,
+        .d_positions = d_pos.ptr,
+        .n_head = kHeads,
+        .head_dim = kHd,
+    };
+
+    auto check_bad = [&](AttnPrepQOnlyParams bad, const char* tag) {
+        EXPECT_EQ(attn_prep_q_only_bf16(bad, stream.handle), WARP_ERR_INVALID_ARG) << tag;
+    };
+
+    {
+        auto p = valid;
+        p.head_dim = 96;
+        check_bad(p, "unsupported_hd_96");
+    }
+    {
+        auto p = valid;
+        p.head_dim = 1024;
+        check_bad(p, "unsupported_hd_1024");
+    }
+    {
+        auto p = valid;
+        p.total_rows = 0;
+        check_bad(p, "zero_rows");
+    }
+    {
+        auto p = valid;
+        p.n_head = 0;
+        check_bad(p, "zero_heads");
+    }
+    {
+        auto p = valid;
+        p.q_src = nullptr;
+        check_bad(p, "null_q_src");
+    }
+    {
+        auto p = valid;
+        p.q_out = nullptr;
+        check_bad(p, "null_q_out");
+    }
+    {
+        auto p = valid;
+        p.d_positions = nullptr;
+        check_bad(p, "null_positions_with_rope");
+    }
+    {
+        auto p = valid;
+        p.eps = -1.0e-6F;
+        check_bad(p, "neg_eps");
+    }
+    {
+        auto p = valid;
+        p.weight_offset = std::numeric_limits<float>::infinity();
+        check_bad(p, "inf_weight_offset");
+    }
+    {
+        auto p = valid;
+        p.rope_tab.head_dim = 128;
+        check_bad(p, "rope_hd_mismatch");
+    }
+    {
+        auto p = valid;
+        p.q_in_row_stride = (kHeads * kHd) - 8;
+        check_bad(p, "short_stride");
+    }
+    {
+        auto p = valid;
+        p.q_in_row_stride = (kHeads * kHd) + 4;
+        check_bad(p, "unaligned_stride");
+    }
+    {
+        auto p = valid;
+        p.q_out = d_src.ptr;
+        p.q_in_row_stride = (kHeads * kHd) + 64;
+        check_bad(p, "strided_inplace_multi_row");
+    }
+    {
+        auto p = valid;
+        p.q_out = d_out.ptr + 1;
+        check_bad(p, "misaligned_q_out");
+    }
+
+    ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+    const auto sentinel_after = d_out.download(stream.handle);
+    EXPECT_EQ(std::memcmp(sentinel_before.data(), sentinel_after.data(),
+                          sentinel_before.size() * sizeof(__nv_bfloat16)),
+              0);
 }
 
 } // namespace

@@ -9,6 +9,11 @@
 #include "warp/scheduler/prefix_cache.hpp"
 #include "warp/scheduler/scheduler_core.hpp"
 #include "warp/scheduler/scheduler_types.hpp"
+#include "warp/speculative/draft_policy.hpp"
+#include "warp/speculative/neural_drafter.hpp"
+#include "warp/speculative/speculative_types.hpp"
+#include "warp/speculative/speculative_verify.hpp"
+#include "warp/speculative/suffix_drafter.hpp"
 
 #include <array>
 #include <cstddef>
@@ -76,6 +81,27 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     [[nodiscard]] uint64_t pinned_staging_bytes() const noexcept override;
     [[nodiscard]] SchedulerConfig active_config() const noexcept override { return config_; }
     [[nodiscard]] std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept override;
+    [[nodiscard]] warp::MoeArena* moe_arena() noexcept override;
+    [[nodiscard]] uint64_t vram_moe_bytes() const noexcept override;
+    [[nodiscard]] uint32_t moe_hot_experts() const noexcept override;
+    [[nodiscard]] uint32_t moe_total_experts() const noexcept override;
+    [[nodiscard]] uint64_t vram_drafter_bytes() const noexcept override;
+    [[nodiscard]] warp_speculative_mode_t active_speculative_mode() const noexcept override;
+
+    // Speculative verification test controls and policy inspection helpers.
+    void set_forced_verify_mode(speculative::ForcedVerifyMode mode) noexcept {
+        forced_verify_mode_ = mode;
+    }
+    [[nodiscard]] speculative::ForcedVerifyMode forced_verify_mode() const noexcept {
+        return forced_verify_mode_;
+    }
+    [[nodiscard]] speculative::SlotPolicySnapshot
+    draft_policy_slot_snapshot(size_t slot_idx) const noexcept {
+        return draft_policy_.slot_snapshot(slot_idx);
+    }
+    [[nodiscard]] speculative::SpeculativeStepStats draft_policy_stats() const noexcept {
+        return draft_policy_.stats();
+    }
 
   private:
     struct PrivateTag {};
@@ -88,12 +114,69 @@ class SchedulerPipeA final : public PipeAEngineFacade {
   private:
     static constexpr size_t kValidateLatencyCap = 4096U;
 
+    struct SpecDeviceBuffer {
+        std::byte* data = nullptr;
+        size_t bytes = 0U;
+
+        SpecDeviceBuffer() noexcept = default;
+        ~SpecDeviceBuffer() noexcept { reset(); }
+        SpecDeviceBuffer(const SpecDeviceBuffer&) = delete;
+        SpecDeviceBuffer& operator=(const SpecDeviceBuffer&) = delete;
+        SpecDeviceBuffer(SpecDeviceBuffer&& other) noexcept
+            : data(std::exchange(other.data, nullptr)), bytes(std::exchange(other.bytes, 0U)) {}
+        SpecDeviceBuffer& operator=(SpecDeviceBuffer&& other) noexcept {
+            if (this != &other) {
+                reset();
+                data = std::exchange(other.data, nullptr);
+                bytes = std::exchange(other.bytes, 0U);
+            }
+            return *this;
+        }
+
+        void reset() noexcept {
+            if (data != nullptr) {
+                (void)cudaFree(data);
+                data = nullptr;
+            }
+            bytes = 0U;
+        }
+    };
+
+    struct SpecPinnedBuffer {
+        std::byte* data = nullptr;
+        size_t bytes = 0U;
+
+        SpecPinnedBuffer() noexcept = default;
+        ~SpecPinnedBuffer() noexcept { reset(); }
+        SpecPinnedBuffer(const SpecPinnedBuffer&) = delete;
+        SpecPinnedBuffer& operator=(const SpecPinnedBuffer&) = delete;
+        SpecPinnedBuffer(SpecPinnedBuffer&& other) noexcept
+            : data(std::exchange(other.data, nullptr)), bytes(std::exchange(other.bytes, 0U)) {}
+        SpecPinnedBuffer& operator=(SpecPinnedBuffer&& other) noexcept {
+            if (this != &other) {
+                reset();
+                data = std::exchange(other.data, nullptr);
+                bytes = std::exchange(other.bytes, 0U);
+            }
+            return *this;
+        }
+
+        void reset() noexcept {
+            if (data != nullptr) {
+                (void)cudaFreeHost(data);
+                data = nullptr;
+            }
+            bytes = 0U;
+        }
+    };
+
     struct SlotRuntime {
         uint64_t request_id = 0ULL;
         sampling::PhaseSamplerHost sampler;
         LlgSlotController llg;
         uint64_t sampling_step_idx = 0ULL;
         bool initialized = false;
+        bool has_last_x_norm = false;
     };
 
     struct StageLayout {
@@ -131,13 +214,21 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     [[nodiscard]] warp_status_t init_gpu_resources();
     [[nodiscard]] warp_status_t alloc_dynamic_resources(const SchedulerConfig& cfg);
     void release_dynamic_resources() noexcept;
+    [[nodiscard]] warp_status_t ensure_spec_resources();
+    [[nodiscard]] warp_status_t ensure_spec_draft_logits_buffer(int rows);
+    void release_spec_resources() noexcept;
+    void sync_speculative_state_after_reconfigure();
     [[nodiscard]] warp_status_t ensure_slot_sampler(size_t slot_idx);
     void clear_slot_runtime(size_t slot_idx) noexcept;
 
+    [[nodiscard]] warp_status_t dispatch_step_plan(const StepPlan& plan,
+                                                   const StepCallback& on_event);
     [[nodiscard]] warp_status_t execute_prefill_step(const PrefillPlan& plan,
                                                      const StepCallback& on_event);
     [[nodiscard]] warp_status_t execute_decode_step(const DecodePlan& plan,
                                                     const StepCallback& on_event);
+    [[nodiscard]] warp_status_t execute_speculative_step(std::span<const size_t> decode_slots,
+                                                         const StepCallback& on_event);
 
     [[nodiscard]] warp_status_t score_forced_impl(const ForcedScoreRequest& req,
                                                   const ScoreChunkCallback* on_chunk,
@@ -170,6 +261,25 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     }
     [[nodiscard]] uint32_t* dev_bitmask_ptr(size_t idx) noexcept {
         return reinterpret_cast<uint32_t*>(d_bitmasks_ + (idx * mask_stride_bytes_));
+    }
+    [[nodiscard]] uint16_t* dev_slot_last_x_norm(size_t slot_idx) noexcept {
+        return d_slot_last_x_norm_ +
+               (slot_idx * static_cast<size_t>(backend_->model_info().hidden_size));
+    }
+    [[nodiscard]] uint32_t* host_spec_bitmask_ptr(size_t row_idx) noexcept {
+        return reinterpret_cast<uint32_t*>(spec_host_buf_.data + spec_host_bitmasks_off_ +
+                                           (row_idx * mask_stride_bytes_));
+    }
+    [[nodiscard]] uint32_t* dev_spec_bitmask_ptr(size_t row_idx) noexcept {
+        return reinterpret_cast<uint32_t*>(d_spec_bitmasks_ + (row_idx * mask_stride_bytes_));
+    }
+    [[nodiscard]] sampling::SpecVerifyRowParams* host_spec_row_params_ptr() noexcept {
+        return reinterpret_cast<sampling::SpecVerifyRowParams*>(spec_host_buf_.data +
+                                                                spec_host_params_off_);
+    }
+    [[nodiscard]] sampling::SpecVerifyRowOutput* host_spec_results_ptr() noexcept {
+        return reinterpret_cast<sampling::SpecVerifyRowOutput*>(spec_host_buf_.data +
+                                                                spec_host_results_off_);
     }
 
     std::unique_ptr<PipeAModelBackend> backend_;
@@ -219,12 +329,35 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     std::vector<SlotRuntime> slot_rt_;
     std::unordered_map<uint64_t, LlgSlotController> pending_llg_;
     std::unordered_set<uint64_t> pending_answer_now_;
+    std::unordered_set<uint64_t> pending_cancel_ids_;
     std::unordered_map<int, cudaGraphExec_t> captured_graphs_;
+
+    speculative::ForcedVerifyMode forced_verify_mode_ = speculative::ForcedVerifyMode::Normal;
+    std::unique_ptr<speculative::SuffixDrafter> suffix_drafter_;
+    speculative::DraftPolicy draft_policy_;
+
+    SpecDeviceBuffer spec_device_buf_;
+    SpecDeviceBuffer spec_draft_logits_buf_;
+    SpecPinnedBuffer spec_host_buf_;
+    uint16_t* d_slot_last_x_norm_ = nullptr;
+    uint16_t* d_decode_x_norm_buf_ = nullptr;
+    sampling::SpecVerifyRowParams* d_spec_row_params_ = nullptr;
+    sampling::SpecVerifyRowOutput* d_spec_results_ = nullptr;
+    std::byte* d_spec_bitmasks_ = nullptr;
+    size_t spec_host_params_off_ = 0U;
+    size_t spec_host_results_off_ = 0U;
+    size_t spec_host_bitmasks_off_ = 0U;
+    int spec_alloc_max_batch_ = 0;
+    int spec_alloc_max_rows_ = 0;
+    bool spec_alloc_has_xnorm_ = false;
+    bool in_spec_step_ = false;
 
     std::array<uint64_t, kValidateLatencyCap> validate_ns_ring_{};
     size_t validate_ns_count_ = 0U;
     size_t validate_ns_head_ = 0U;
+    uint64_t llg_validate_count_ = 0ULL;
     uint64_t llg_mask_count_ = 0ULL;
+    uint64_t llg_reject_count_ = 0ULL;
     uint64_t llg_ff_tokens_total_ = 0ULL;
 };
 

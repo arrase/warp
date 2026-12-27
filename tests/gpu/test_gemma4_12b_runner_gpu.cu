@@ -660,7 +660,7 @@ TEST(Gemma4_12bRunnerGpuTest, GenerationCudaGraphsReasoningAndPaddedBucket) {
                 }
             }),
                       WARP_OK);
-            if (emitted == 4 && !triggered_answer_now && !finished) {
+            if (emitted >= 4 && !triggered_answer_now && !finished) {
                 ASSERT_EQ(engine->answer_now(302ULL), WARP_OK);
                 triggered_answer_now = true;
             }

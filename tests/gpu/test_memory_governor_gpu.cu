@@ -61,6 +61,10 @@ constexpr std::array<warp_logit_bias_t, 3U> kGemmaEosSuppress = {{
     return source_root() / ".warp_golden" / "pplx-decider:4b.warp";
 }
 
+[[nodiscard]] std::filesystem::path gemma26b_warp_path() {
+    return source_root() / ".warp_golden" / "gemma4:26b-a4b-it-qat.warp";
+}
+
 [[nodiscard]] bool file_readable(const std::filesystem::path& p) noexcept {
     std::error_code ec;
     return std::filesystem::is_regular_file(p, ec) && !ec && access(p.c_str(), R_OK) == 0;
@@ -617,7 +621,10 @@ TEST(MemoryGovernorGpuTest, LiveV02CoexistenceAndByteExactReconciliation) {
     EXPECT_EQ(g_info->pinned_driver_ram_overhead_bytes,
               pinned_driver_ram_overhead_bytes(g_info->pinned_ram_bytes));
     EXPECT_EQ(g_info->kv_codec, static_cast<uint32_t>(WARP_KV_CODEC_BF16));
-    EXPECT_EQ(g_info->speculative, static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED));
+    EXPECT_EQ(g_info->speculative, gemma_res.speculative);
+    EXPECT_EQ(g_info->speculative, static_cast<uint32_t>(gemma_spec.vram_drafter_bytes > 0ULL
+                                                             ? WARP_SPECULATIVE_ENABLED
+                                                             : WARP_SPECULATIVE_DISABLED));
     EXPECT_EQ(g_info->priority, static_cast<uint32_t>(WARP_MODEL_PRIORITY_P1));
 
     EXPECT_EQ(p_info->residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
@@ -722,11 +729,12 @@ TEST(MemoryGovernorGpuTest, MultiArenaParkUnparkAndBitExactDecode) {
         const char* model_id;
         std::filesystem::path path;
         uint32_t expected_mxfp8;
-        uint64_t expected_weights_bytes;
+        uint64_t expected_base_weights_bytes;
+        uint64_t expected_mtp_weights_bytes;
     };
     const std::array<VariantCase, 2U> variants = {{
-        {"gemma4-1arena-mxfp8", mxfp8_path, 1U, 7172259840ULL},
-        {"gemma4-2arena-bf16", bf16_path, 0U, 8147435520ULL},
+        {"gemma4-1arena-mxfp8", mxfp8_path, 1U, 7172259840ULL, 7537164288ULL},
+        {"gemma4-2arena-bf16", bf16_path, 0U, 8147435520ULL, 8147435520ULL},
     }};
 
     uint64_t next_req_id = 200ULL;
@@ -744,13 +752,17 @@ TEST(MemoryGovernorGpuTest, MultiArenaParkUnparkAndBitExactDecode) {
         warp_model_load_result_t lres{};
         lres.struct_size = static_cast<uint32_t>(sizeof(lres));
         ASSERT_EQ(warp_model_load(eng, &cfg, &lres), WARP_OK);
-        EXPECT_EQ(lres.vram_weights_bytes, tc.expected_weights_bytes);
+        const uint64_t expected_weights_bytes =
+            (lres.speculative == static_cast<uint32_t>(WARP_SPECULATIVE_ENABLED))
+                ? tc.expected_mtp_weights_bytes
+                : tc.expected_base_weights_bytes;
+        EXPECT_EQ(lres.vram_weights_bytes, expected_weights_bytes);
 
         const std::vector<warp_model_info_t> active_models = query_models(eng);
         const warp_model_info_t* info = find_model(active_models, tc.model_id);
         ASSERT_NE(info, nullptr);
         EXPECT_EQ(info->uses_mxfp8_lm_head, tc.expected_mxfp8);
-        EXPECT_EQ(info->vram_weights_bytes, tc.expected_weights_bytes);
+        EXPECT_EQ(info->vram_weights_bytes, expected_weights_bytes);
 
         // Baseline greedy decode activates both KV cache and CUDA Graph pool.
         const std::vector<int32_t> tokens_before =
@@ -774,14 +786,14 @@ TEST(MemoryGovernorGpuTest, MultiArenaParkUnparkAndBitExactDecode) {
         ASSERT_NE(pinfo, nullptr);
         const warp_engine_metrics_t m_parked = query_metrics(eng);
 
-        const uint64_t expected_mlock =
-            (pinfo->is_mlocked != 0U) ? tc.expected_weights_bytes : 0ULL;
+        const uint64_t expected_parked_bytes = tc.expected_base_weights_bytes;
+        const uint64_t expected_mlock = (pinfo->is_mlocked != 0U) ? expected_parked_bytes : 0ULL;
         EXPECT_EQ(pinfo->residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
         EXPECT_EQ(pinfo->vram_weights_bytes, 0ULL);
         EXPECT_EQ(pinfo->vram_kv_bytes, 0ULL);
         EXPECT_EQ(pinfo->vram_kv_budget_bytes, 0ULL);
         EXPECT_EQ(pinfo->vram_graphs_bytes, 0ULL);
-        EXPECT_EQ(pinfo->host_parked_bytes, tc.expected_weights_bytes);
+        EXPECT_EQ(pinfo->host_parked_bytes, expected_parked_bytes);
         EXPECT_EQ(pinfo->host_mlocked_bytes, expected_mlock);
 
         EXPECT_EQ(m_parked.vram_weights_bytes, 0ULL);
@@ -791,7 +803,7 @@ TEST(MemoryGovernorGpuTest, MultiArenaParkUnparkAndBitExactDecode) {
         EXPECT_EQ(m_parked.vram_cuda_graphs_reserved_bytes, 0ULL);
         EXPECT_EQ(m_parked.vram_reservoir_used_bytes, m_before.vram_reservoir_used_bytes);
         EXPECT_EQ(m_parked.vram_reservoir_free_bytes, m_active.vram_reservoir_free_bytes +
-                                                          tc.expected_weights_bytes +
+                                                          expected_weights_bytes +
                                                           m_active.vram_kv_bytes);
         EXPECT_EQ(m_parked.vram_reservoir_used_bytes + m_parked.vram_reservoir_free_bytes,
                   res_total_active);
@@ -799,7 +811,7 @@ TEST(MemoryGovernorGpuTest, MultiArenaParkUnparkAndBitExactDecode) {
         EXPECT_EQ(m_parked.vram_mmu_overhead_bytes, m_active.vram_mmu_overhead_bytes);
         EXPECT_EQ(m_parked.pinned_driver_ram_overhead_bytes,
                   m_active.pinned_driver_ram_overhead_bytes);
-        EXPECT_EQ(m_parked.host_parked_current_bytes, tc.expected_weights_bytes);
+        EXPECT_EQ(m_parked.host_parked_current_bytes, expected_parked_bytes);
         EXPECT_EQ(m_parked.host_mlocked_current_bytes, expected_mlock);
         EXPECT_EQ(vmlck_parked, vmlck_before_park + expected_mlock);
 
@@ -813,13 +825,13 @@ TEST(MemoryGovernorGpuTest, MultiArenaParkUnparkAndBitExactDecode) {
         EXPECT_EQ(m_unparked.vram_mmu_overhead_bytes, m_active.vram_mmu_overhead_bytes);
         EXPECT_EQ(m_unparked.pinned_driver_ram_overhead_bytes,
                   m_active.pinned_driver_ram_overhead_bytes);
-        EXPECT_EQ(m_unparked.vram_weights_bytes, tc.expected_weights_bytes);
+        EXPECT_EQ(m_unparked.vram_weights_bytes, expected_weights_bytes);
         EXPECT_EQ(m_unparked.vram_kv_bytes, 0ULL);
         EXPECT_EQ(m_unparked.vram_cuda_graphs_reserved_bytes, 0ULL);
         EXPECT_EQ(m_unparked.vram_reservoir_used_bytes,
-                  m_before.vram_reservoir_used_bytes + tc.expected_weights_bytes);
+                  m_before.vram_reservoir_used_bytes + expected_weights_bytes);
         EXPECT_EQ(m_unparked.vram_reservoir_free_bytes,
-                  m_parked.vram_reservoir_free_bytes - tc.expected_weights_bytes);
+                  m_parked.vram_reservoir_free_bytes - expected_weights_bytes);
         EXPECT_EQ(m_unparked.vram_reservoir_used_bytes + m_unparked.vram_reservoir_free_bytes,
                   res_total_active);
 
@@ -1758,10 +1770,15 @@ TEST(MemoryGovernorGpuTest, KvCodecAndSpeculativeRejectionOnGpu) {
         std::string path;
         uint32_t batch;
         uint32_t ctx;
+        bool supports_mtp;
+        bool supports_suffix;
     };
-    const std::array<ModelCase, 2U> models = {{
-        {"gemma4-codec-test", mxfp8_path.string(), 2U, 4096U},
-        {"pplx-codec-test", pplx_path.string(), 1U, 4096U},
+    const std::filesystem::path bf16_path = gemma_tied_bf16_path();
+    ASSERT_TRUE(file_readable(bf16_path)) << "Missing " << bf16_path;
+    const std::array<ModelCase, 3U> models = {{
+        {"gemma4-mxfp8-mtp-test", mxfp8_path.string(), 2U, 4096U, true, true},
+        {"gemma4-bf16-nomtp-test", bf16_path.string(), 2U, 4096U, false, false},
+        {"pplx-codec-test", pplx_path.string(), 1U, 4096U, false, false},
     }};
 
     for (const ModelCase& mc : models) {
@@ -1783,18 +1800,30 @@ TEST(MemoryGovernorGpuTest, KvCodecAndSpeculativeRejectionOnGpu) {
                           static_cast<uint32_t>(WARP_KV_CODEC_BF16));
             }
 
-            // Unsupported speculative modes: ENABLED and SUFFIX_ONLY -> WARP_ERR_UNSUPPORTED.
-            for (const warp_speculative_mode_t bad_spec :
+            // Speculative modes: unsupported modes fail with WARP_ERR_UNSUPPORTED (both live &
+            // dry_run); supported modes succeed cleanly under DRY_RUN without mutating state.
+            for (const warp_speculative_mode_t spec_mode :
                  {WARP_SPECULATIVE_ENABLED, WARP_SPECULATIVE_SUFFIX_ONLY}) {
+                const bool supported =
+                    (spec_mode == WARP_SPECULATIVE_ENABLED) ? mc.supports_mtp : mc.supports_suffix;
+                if (supported && mode_flag != WARP_MODEL_FLAG_DRY_RUN) {
+                    continue;
+                }
                 warp_model_config_t cfg =
                     make_model_cfg(mc.id, mc.path.c_str(), mc.batch, mc.ctx, mode_flag);
-                cfg.speculative = static_cast<uint32_t>(bad_spec);
+                cfg.speculative = static_cast<uint32_t>(spec_mode);
                 warp_model_load_result_t res{};
                 res.struct_size = static_cast<uint32_t>(sizeof(res));
-                EXPECT_EQ(warp_model_load(eng, &cfg, &res), WARP_ERR_UNSUPPORTED);
-                EXPECT_EQ(res.feasible, 0U);
-                EXPECT_EQ(res.feasibility.infeasible_reason,
-                          static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE));
+                if (supported) {
+                    EXPECT_EQ(warp_model_load(eng, &cfg, &res), WARP_OK);
+                    EXPECT_EQ(res.feasible, 1U);
+                    EXPECT_EQ(res.speculative, static_cast<uint32_t>(spec_mode));
+                } else {
+                    EXPECT_EQ(warp_model_load(eng, &cfg, &res), WARP_ERR_UNSUPPORTED);
+                    EXPECT_EQ(res.feasible, 0U);
+                    EXPECT_EQ(res.feasibility.infeasible_reason,
+                              static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE));
+                }
             }
         }
 
@@ -2067,6 +2096,131 @@ TEST(MemoryGovernorGpuTest, LiveMoeArenaTailRetractionScopedEncoderBorrowAndAsyn
     EXPECT_EQ(reservoir.in_use_pages(), 0U);
     ASSERT_EQ(quiescer.unregister_stream(vmm_copy_stream), WARP_OK);
     ASSERT_EQ(quiescer.unregister_stream(vmm_compute_stream), WARP_OK);
+}
+
+// =========================================================================
+// Phase 16: Gemma 4 26B Hybrid MoE + VA_MoE Governor, Live Reconfig, & Metrics
+// =========================================================================
+TEST(MemoryGovernorGpuTest, Gemma4_26bHybridGovernorReconfigParkAndMetrics) {
+    const std::filesystem::path path26b = gemma26b_warp_path();
+    if (!file_readable(path26b)) {
+        GTEST_SKIP() << "Missing " << path26b;
+    }
+
+    const warp_prober_result_t& prober = cached_gpu_prober();
+
+    warp_feasibility_model_spec_t spec26b{};
+    spec26b.struct_size = static_cast<uint32_t>(sizeof(spec26b));
+    ASSERT_EQ(warp_feasibility_inspect_path(path26b.c_str(), &spec26b), WARP_OK);
+    ASSERT_EQ(spec26b.arch_id, 2U);
+    ASSERT_EQ(spec26b.moe_layers, 30U);
+    ASSERT_EQ(spec26b.moe_num_experts, 128U);
+    ASSERT_GT(spec26b.vram_experts_bytes, 0ULL);
+
+    LiveEngineFixture fx = create_live_engine(prober);
+    ASSERT_NE(fx.engine, nullptr);
+    warp_engine_t* eng = fx.engine.get();
+
+    const std::string path_str = path26b.string();
+    const uint64_t initial_moe_budget = 6ULL * kGiB;
+    const uint64_t shrunk_moe_budget = 4ULL * kGiB;
+
+    warp_model_config_t cfg =
+        make_model_cfg("gemma4:26b", path_str.c_str(), 1U, 2048U, WARP_MODEL_FLAG_NONE,
+                       WARP_MODEL_PRIORITY_P1, WARP_TARGET_RESIDENCY_VRAM_ACTIVE, 512U, 16U);
+    cfg.speculative = static_cast<uint32_t>(WARP_SPECULATIVE_AUTO);
+    cfg.moe_vram_budget_bytes = initial_moe_budget;
+
+    warp_model_load_result_t lres{};
+    lres.struct_size = static_cast<uint32_t>(sizeof(lres));
+    ASSERT_EQ(warp_model_load(eng, &cfg, &lres), WARP_OK);
+    ASSERT_EQ(lres.feasible, 1U);
+    EXPECT_EQ(lres.profile, static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
+    EXPECT_EQ(lres.feasibility.vram_moe_budget_bytes, initial_moe_budget);
+    EXPECT_EQ(lres.vram_weights_bytes, lres.feasibility.vram_weights_bytes);
+
+    std::vector<warp_model_info_t> models = query_models(eng);
+    const warp_model_info_t* info = find_model(models, "gemma4:26b");
+    ASSERT_NE(info, nullptr);
+    EXPECT_EQ(info->residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(info->vram_weights_bytes, lres.feasibility.vram_weights_bytes);
+    EXPECT_EQ(info->vram_moe_bytes, initial_moe_budget);
+    EXPECT_GT(info->moe_hot_experts, 0U);
+    EXPECT_EQ(info->moe_total_experts, 3840U);
+    const uint32_t hot_at_6g = info->moe_hot_experts;
+
+    // Run greedy decode and verify MoE + speculative engine telemetry counters.
+    const std::vector<int32_t> toks_initial =
+        run_greedy_generate(eng, fx.event_fd, "gemma4:26b", 1601ULL, kShortGenPrompt, 8U);
+    ASSERT_EQ(toks_initial.size(), 8U);
+
+    const warp_engine_metrics_t m_initial = query_metrics(eng);
+    EXPECT_EQ(m_initial.vram_moe_bytes, initial_moe_budget);
+    EXPECT_GT(m_initial.moe_gpu_time_us + m_initial.moe_cpu_time_us, 0ULL);
+    EXPECT_GT(m_initial.moe_cold_experts_total, 0ULL);
+    if (spec26b.vram_drafter_bytes > 0ULL) {
+        EXPECT_EQ(info->speculative, static_cast<uint32_t>(WARP_SPECULATIVE_ENABLED));
+        EXPECT_GT(m_initial.spec_verify_steps_total, 0ULL);
+    }
+
+    // Live reconfigure: disable speculation (unmaps drafter) and shrink VA_MoE 6 GiB -> 4 GiB.
+    warp_model_config_t reconf = cfg;
+    reconf.model_path = nullptr;
+    reconf.speculative = static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED);
+    reconf.moe_vram_budget_bytes = shrunk_moe_budget;
+    warp_model_load_result_t rres{};
+    rres.struct_size = static_cast<uint32_t>(sizeof(rres));
+    ASSERT_EQ(warp_model_load(eng, &reconf, &rres), WARP_OK);
+    EXPECT_EQ(rres.feasible, 1U);
+    EXPECT_EQ(rres.speculative, static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED));
+    EXPECT_EQ(rres.vram_weights_bytes, spec26b.vram_weights_bytes);
+    EXPECT_EQ(rres.feasibility.vram_moe_budget_bytes, shrunk_moe_budget);
+
+    models = query_models(eng);
+    info = find_model(models, "gemma4:26b");
+    ASSERT_NE(info, nullptr);
+    EXPECT_EQ(info->speculative, static_cast<uint32_t>(WARP_SPECULATIVE_DISABLED));
+    EXPECT_EQ(info->vram_weights_bytes, spec26b.vram_weights_bytes);
+    EXPECT_EQ(info->vram_moe_bytes, shrunk_moe_budget);
+    EXPECT_LT(info->moe_hot_experts, hot_at_6g);
+    EXPECT_EQ(query_metrics(eng).vram_moe_bytes, shrunk_moe_budget);
+
+    const std::vector<int32_t> toks_before_park =
+        run_greedy_generate(eng, fx.event_fd, "gemma4:26b", 1602ULL, kShortGenPrompt, 4U);
+    ASSERT_EQ(toks_before_park.size(), 4U);
+
+    // Park: VA_MoE retracts to 0 B with ZERO double-parking into HostMlocked.
+    ASSERT_EQ(warp_model_set_residency(eng, "gemma4:26b", WARP_RESIDENCY_RAM_PARKED), WARP_OK);
+    models = query_models(eng);
+    info = find_model(models, "gemma4:26b");
+    ASSERT_NE(info, nullptr);
+    EXPECT_EQ(info->residency, static_cast<uint32_t>(WARP_RESIDENCY_RAM_PARKED));
+    EXPECT_EQ(info->vram_weights_bytes, 0ULL);
+    EXPECT_EQ(info->vram_moe_bytes, 0ULL);
+    EXPECT_EQ(info->moe_hot_experts, 0U);
+    EXPECT_EQ(info->host_parked_bytes, spec26b.vram_weights_bytes);
+    EXPECT_EQ(query_metrics(eng).vram_moe_bytes, 0ULL);
+
+    // Unpark: restores fixed weights + 4 GiB VA_MoE and produces identical greedy tokens.
+    ASSERT_EQ(warp_model_set_residency(eng, "gemma4:26b", WARP_RESIDENCY_VRAM_ACTIVE), WARP_OK);
+    models = query_models(eng);
+    info = find_model(models, "gemma4:26b");
+    ASSERT_NE(info, nullptr);
+    EXPECT_EQ(info->residency, static_cast<uint32_t>(WARP_RESIDENCY_VRAM_ACTIVE));
+    EXPECT_EQ(info->vram_weights_bytes, spec26b.vram_weights_bytes);
+    EXPECT_EQ(info->vram_moe_bytes, shrunk_moe_budget);
+    EXPECT_GT(info->moe_hot_experts, 0U);
+    EXPECT_EQ(query_metrics(eng).vram_moe_bytes, shrunk_moe_budget);
+
+    const std::vector<int32_t> toks_after_unpark =
+        run_greedy_generate(eng, fx.event_fd, "gemma4:26b", 1603ULL, kShortGenPrompt, 4U);
+    EXPECT_EQ(toks_after_unpark, toks_before_park);
+
+    ASSERT_EQ(warp_model_set_residency(eng, "gemma4:26b", WARP_RESIDENCY_UNLOADED), WARP_OK);
+    const warp_engine_metrics_t m_unloaded = query_metrics(eng);
+    EXPECT_EQ(m_unloaded.vram_weights_bytes, 0ULL);
+    EXPECT_EQ(m_unloaded.vram_moe_bytes, 0ULL);
+    EXPECT_EQ(m_unloaded.vram_kv_bytes, 0ULL);
 }
 
 } // namespace

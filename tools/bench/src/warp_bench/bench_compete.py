@@ -1,5 +1,24 @@
 #!/usr/bin/env python3
-"""Generic config-driven OpenAI HTTP/SSE competitive benchmark comparator (Scenario 1)."""
+"""Multi-scenario config-driven OpenAI HTTP/SSE competitive benchmark comparator (`compete_v1`).
+
+Supports reproducible head-to-head comparisons across `warp`, `basalt v0.8.0`, `llama.cpp`, `vLLM`,
+`SGLang`, and `TensorRT-LLM` for:
+
+- **Scenario 1 (`--scenario 1`, `--scenario 1 --include-speculative`, `--scenario 1_mtp`):**
+  Dense `gemma4:12b-it-qat` (`B = 1, 4`), prefill `512 / 4096 / 32768`, decode `256` tokens on
+  standard and realistic prose/code corpora (MTP OFF and MTP + `SuffixDrafter` ON).
+- **Scenario 2 (`--scenario 2`):**
+  MoE `gemma4:26b-a4b-it-qat` (spilled 16-24 GB `HYBRID_ELASTIC` and resident 32-96 GB
+  `FULL_RESIDENT`), prefill `4096 / 32768`, decode `B = 1, 2` on realistic prose & code corpora
+  (`tg256_b1_prose`, `tg256_b1_code`, `tg256_b2_prose`, `tg256_b2_code`), reporting `tok/s`,
+  `TTFT`, `ITL p50/p95`, `MBU%`, peak VRAM + Host RAM (`rss_peak_mib`), speculative `tau`,
+  `drafter_ms_per_step`, `moe_gpu_pct` / `moe_cpu_pct`, and matched quality gate metadata.
+
+Note on **`basalt v0.8.0`** speculative serving:
+`basalt serve` requires explicit `--spec N` where `N = K_draft + 1` (for example
+`--spec 6 --suffix-draft 3` or `--spec 6 --suffix-draft 0`) to enable its Gemma 4 QAT assistant
+drafter; omitting `--spec` silently leaves speculative decoding disabled.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +27,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -16,29 +36,54 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
+from urllib.parse import urlsplit
 
 from warp_bench.bench_diff import load_json
 from warp_bench.bench_serve import (
     GEMMA4_12B_ACTIVE_WEIGHT_BYTES,
-    GEMMA4_12B_KV_BYTES_PER_TOKEN,
+    GEMMA4_26B_ACTIVE_WEIGHT_BYTES,
+    GEMMA4_26B_GLOBAL_KV_BYTES_PER_TOKEN,
+    GEMMA4_26B_SWA_KV_BYTES_PER_TOKEN,
+    GEMMA4_SWA_WINDOW,
+    Phase16CaseMetrics,
+    Phase16MetricsSnapshot,
     calibrate_cold_word_budget,
     collect_batch_decode_itl_ms,
     compute_batch_decode_tok_s,
     compute_decode_mbu_pct,
+    compute_phase16_metrics_delta,
     compute_stats,
+    make_code_corpus_prompt,
     make_cold_prompt,
     make_decode_prompt,
+    make_prose_corpus_prompt,
+    parse_phase16_metrics,
     run_warp_probe,
     terminate_process,
     wait_for_health,
 )
 from warp_bench.bench_suite import DEFAULT_L2_MODEL_ID, REPO_ROOT
-from warp_bench.nvml_helper import NvmlMonitor, VramPeakPoller, is_throttled, wait_for_clean_vram
+from warp_bench.nvml_helper import (
+    HostRamPeakPoller,
+    NvmlMonitor,
+    VramPeakPoller,
+    is_throttled,
+    wait_for_clean_vram,
+)
 from warp_bench.sse_client import KeepAliveHttpClient, StreamMetrics
 
 DEFAULT_PREFILL_LENS = (512, 4096, 32768)
 DEFAULT_DECODE_TOKENS = 256
 DEFAULT_BATCHES = (1, 4)
+SCENARIO_2_PREFILL_LENS = (4096, 32768)
+SCENARIO_2_BATCHES = (1, 2)
+VALID_CORPORA = ("default", "prose", "code")
+
+_GEMMA4_12B_SWA_KV_BYTES_PER_TOKEN = 327_680
+_GEMMA4_12B_GLOBAL_KV_BYTES_PER_TOKEN = 8_192
+_QWEN4_35B_ACTIVE_WEIGHT_BYTES = 3_200_000_000
+_QWEN4_35B_GLOBAL_KV_BYTES_PER_TOKEN = 10_240
+_HTTP_OK = 200
 _MIN_DIVISOR = 1e-12
 _PARITY_EXCERPT_CHARS = 120
 _PARITY_PROMPT = (
@@ -50,6 +95,96 @@ _MIN_ENGINES_FOR_RATIO = 2
 
 
 @dataclass(frozen=True)
+class ModelFootprintSpec:
+    family: str
+    active_weight_bytes_per_token: int
+    swa_kv_bytes_per_token: int
+    swa_window: int
+    global_kv_bytes_per_token: int
+
+    def kv_bytes_per_seq(self, avg_ctx: int) -> int:
+        swa_tokens = min(avg_ctx, self.swa_window) if self.swa_window > 0 else 0
+        return swa_tokens * self.swa_kv_bytes_per_token + avg_ctx * self.global_kv_bytes_per_token
+
+
+MODEL_FOOTPRINT_SPECS: dict[str, ModelFootprintSpec] = {
+    "gemma4_12b": ModelFootprintSpec(
+        family="gemma4_12b",
+        active_weight_bytes_per_token=GEMMA4_12B_ACTIVE_WEIGHT_BYTES,
+        swa_kv_bytes_per_token=_GEMMA4_12B_SWA_KV_BYTES_PER_TOKEN,
+        swa_window=GEMMA4_SWA_WINDOW,
+        global_kv_bytes_per_token=_GEMMA4_12B_GLOBAL_KV_BYTES_PER_TOKEN,
+    ),
+    "gemma4_26b": ModelFootprintSpec(
+        family="gemma4_26b",
+        active_weight_bytes_per_token=GEMMA4_26B_ACTIVE_WEIGHT_BYTES,
+        swa_kv_bytes_per_token=GEMMA4_26B_SWA_KV_BYTES_PER_TOKEN,
+        swa_window=GEMMA4_SWA_WINDOW,
+        global_kv_bytes_per_token=GEMMA4_26B_GLOBAL_KV_BYTES_PER_TOKEN,
+    ),
+    "qwen4_35b": ModelFootprintSpec(
+        family="qwen4_35b",
+        active_weight_bytes_per_token=_QWEN4_35B_ACTIVE_WEIGHT_BYTES,
+        swa_kv_bytes_per_token=0,
+        swa_window=0,
+        global_kv_bytes_per_token=_QWEN4_35B_GLOBAL_KV_BYTES_PER_TOKEN,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class ScenarioSpec:
+    key: str
+    scenario_id: str
+    title: str
+    default_prefill_lens: tuple[int, ...]
+    default_decode_tokens: int
+    default_batches: tuple[int, ...]
+    default_corpora: tuple[str, ...]
+    default_model_family: str
+
+
+SCENARIO_SPECS: dict[str, ScenarioSpec] = {
+    "1": ScenarioSpec(
+        key="1",
+        scenario_id="scenario_1_dense_non_mtp",
+        title="Scenario 1 (Dense, Non-MTP)",
+        default_prefill_lens=DEFAULT_PREFILL_LENS,
+        default_decode_tokens=DEFAULT_DECODE_TOKENS,
+        default_batches=DEFAULT_BATCHES,
+        default_corpora=("default",),
+        default_model_family="gemma4_12b",
+    ),
+    "1_mtp": ScenarioSpec(
+        key="1_mtp",
+        scenario_id="scenario_1_dense_mtp",
+        title="Scenario 1 (Dense + MTP)",
+        default_prefill_lens=DEFAULT_PREFILL_LENS,
+        default_decode_tokens=DEFAULT_DECODE_TOKENS,
+        default_batches=DEFAULT_BATCHES,
+        default_corpora=("prose", "code"),
+        default_model_family="gemma4_12b",
+    ),
+    "2": ScenarioSpec(
+        key="2",
+        scenario_id="scenario_2_moe_26b",
+        title="Scenario 2 (MoE Spilled / Resident)",
+        default_prefill_lens=SCENARIO_2_PREFILL_LENS,
+        default_decode_tokens=DEFAULT_DECODE_TOKENS,
+        default_batches=SCENARIO_2_BATCHES,
+        default_corpora=("prose", "code"),
+        default_model_family="gemma4_26b",
+    ),
+}
+
+_SCENARIO_TITLES: dict[str, str] = {
+    "scenario_1_dense_non_mtp": "Scenario 1 (Dense, Non-MTP)",
+    "scenario_1_dense_mtp": "Scenario 1 (Dense + MTP)",
+    "scenario_2_moe_26b": "Scenario 2 (MoE Spilled / Resident)",
+}
+
+
+@dataclass(frozen=True)
 class EngineTarget:
     name: str
     model: str
@@ -57,25 +192,35 @@ class EngineTarget:
     cmd: tuple[str, ...] = ()
     version_cmd: tuple[str, ...] = ()
     health_url: str | None = None
+    metrics_url: str | None = None
+    scrape_warp_metrics: bool = False
     api_key: str | None = None
     extra_body: dict[str, Any] = field(default_factory=dict)
     quant_label: str = ""
+    model_family: str | None = None
+    active_weight_bytes_per_token: int | None = None
+    quality_report_json: str | None = None
     startup_timeout_s: float = 180.0
     cwd: str | None = None
     env: dict[str, str] = field(default_factory=dict)
+    pid: int | None = None
 
 
 @dataclass(frozen=True)
 class CompeteConfig:
     engines: tuple[EngineTarget, ...]
-    prefill_lens: tuple[int, ...] = DEFAULT_PREFILL_LENS
+    scenario: str = "1"
+    include_speculative: bool = False
+    prefill_lens: tuple[int, ...] | None = None
     decode_tokens: int = DEFAULT_DECODE_TOKENS
-    batches: tuple[int, ...] = DEFAULT_BATCHES
+    batches: tuple[int, ...] | None = None
+    corpora: tuple[str, ...] | None = None
     warmup: int = 1
     passes: int = 5
     timeout_s: float = 300.0
     baseline_engine: str | None = None
     gddr7_bw_gbs: float = 0.0
+    model_family: str | None = None
     active_weight_bytes: int | None = None
     device_index: int = 0
     no_nvml: bool = False
@@ -84,6 +229,54 @@ class CompeteConfig:
     out_dir: Path | None = None
     markdown_out: Path | None = None
     strict: bool = False
+
+
+@dataclass(frozen=True)
+class _ResolvedRunPlan:
+    scenario_id: str
+    prefill_lens: tuple[int, ...]
+    batches: tuple[int, ...]
+    corpora: tuple[str, ...]
+    default_model_family: str
+
+
+def infer_model_family(model_name: str) -> str | None:
+    """Infer a known MODEL_FOOTPRINT_SPECS family key from a model identifier."""
+    lower = model_name.lower()
+    if "26b" in lower:
+        return "gemma4_26b"
+    if "12b" in lower:
+        return "gemma4_12b"
+    if "35b" in lower:
+        return "qwen4_35b"
+    return None
+
+
+def resolve_scenario_plan(config: CompeteConfig) -> _ResolvedRunPlan:
+    """Resolve effective scenario ID, prefill lengths, batches, and corpora for a CompeteConfig."""
+    if config.scenario not in SCENARIO_SPECS:
+        valid = ", ".join(sorted(SCENARIO_SPECS))
+        raise ValueError(f"unsupported --scenario {config.scenario!r} (expected one of: {valid})")
+    spec = SCENARIO_SPECS[config.scenario]
+    scenario_id = spec.scenario_id
+    default_corpora = spec.default_corpora
+    if config.scenario == "1" and config.include_speculative:
+        scenario_id = "scenario_1_dense_mtp"
+        default_corpora = ("default", "prose", "code")
+
+    corpora = config.corpora if config.corpora is not None else default_corpora
+    for corpus in corpora:
+        if corpus not in VALID_CORPORA:
+            valid_c = ", ".join(VALID_CORPORA)
+            raise ValueError(f"unsupported corpus {corpus!r} (expected subset of: {valid_c})")
+
+    return _ResolvedRunPlan(
+        scenario_id=scenario_id,
+        prefill_lens=config.prefill_lens if config.prefill_lens is not None else spec.default_prefill_lens,
+        batches=config.batches if config.batches is not None else spec.default_batches,
+        corpora=corpora,
+        default_model_family=config.model_family or spec.default_model_family,
+    )
 
 
 def _parse_int_csv(raw: str, name: str) -> tuple[int, ...]:
@@ -102,12 +295,51 @@ def _parse_int_csv(raw: str, name: str) -> tuple[int, ...]:
     return tuple(values)
 
 
+def _parse_corpora_csv(raw: str) -> tuple[str, ...]:
+    tokens = [part.strip() for part in raw.split(",")]
+    if not tokens or any(not tok for tok in tokens):
+        raise ValueError("--corpora must not contain empty entries")
+    seen: list[str] = []
+    for tok in tokens:
+        if tok not in VALID_CORPORA:
+            valid = ", ".join(VALID_CORPORA)
+            raise ValueError(f"unsupported --corpora entry {tok!r} (expected subset of: {valid})")
+        if tok not in seen:
+            seen.append(tok)
+    return tuple(seen)
+
+
 def _as_str_tuple(raw: object, field_name: str) -> tuple[str, ...]:
     if raw is None:
         return ()
     if not isinstance(raw, list) or not all(isinstance(item, str) and item for item in raw):
         raise ValueError(f"engine '{field_name}' must be a list of non-empty strings")
     return tuple(raw)
+
+
+def _parse_optional_pos_int(entry: dict[str, Any], key: str) -> int | None:
+    raw = entry.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        raise ValueError(f"engine {entry['name']!r}: '{key}' must be a positive integer")
+    val = int(raw)
+    if val <= 0:
+        raise ValueError(f"engine {entry['name']!r}: '{key}' must be > 0")
+    return val
+
+
+def _parse_optional_bool(entry: dict[str, Any], key: str) -> bool:
+    raw = entry.get(key, False)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        lower = raw.strip().lower()
+        if lower in ("true", "1", "yes"):
+            return True
+        if lower in ("false", "0", "no"):
+            return False
+    raise ValueError(f"engine {entry['name']!r}: '{key}' must be a boolean")
 
 
 def _parse_engine_entry(entry: dict[str, Any]) -> EngineTarget:
@@ -121,6 +353,12 @@ def _parse_engine_entry(entry: dict[str, Any]) -> EngineTarget:
     env_map = entry.get("env", {})
     if not isinstance(env_map, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env_map.items()):
         raise ValueError(f"engine {entry['name']!r}: 'env' must be a string-to-string object")
+    model_family = entry.get("model_family")
+    if model_family is not None and (not isinstance(model_family, str) or model_family not in MODEL_FOOTPRINT_SPECS):
+        valid_fams = ", ".join(sorted(MODEL_FOOTPRINT_SPECS))
+        raise ValueError(
+            f"engine {entry['name']!r}: unsupported model_family {model_family!r} (expected one of: {valid_fams})"
+        )
     return EngineTarget(
         name=entry["name"],
         model=entry["model"],
@@ -128,18 +366,26 @@ def _parse_engine_entry(entry: dict[str, Any]) -> EngineTarget:
         cmd=_as_str_tuple(entry.get("cmd"), "cmd"),
         version_cmd=_as_str_tuple(entry.get("version_cmd"), "version_cmd"),
         health_url=entry.get("health_url") if isinstance(entry.get("health_url"), str) else None,
+        metrics_url=entry.get("metrics_url") if isinstance(entry.get("metrics_url"), str) else None,
+        scrape_warp_metrics=_parse_optional_bool(entry, "scrape_warp_metrics"),
         api_key=entry.get("api_key") if isinstance(entry.get("api_key"), str) else None,
         extra_body=dict(extra_body),
         quant_label=str(entry.get("quant_label", "")),
+        model_family=model_family,
+        active_weight_bytes_per_token=_parse_optional_pos_int(entry, "active_weight_bytes_per_token"),
+        quality_report_json=entry.get("quality_report_json")
+        if isinstance(entry.get("quality_report_json"), str)
+        else None,
         startup_timeout_s=float(entry.get("startup_timeout_s", 180.0)),
         cwd=entry.get("cwd") if isinstance(entry.get("cwd"), str) else None,
         env=dict(env_map),
+        pid=_parse_optional_pos_int(entry, "pid"),
     )
 
 
-def load_engines_from_config(config_path: Path) -> tuple[EngineTarget, ...]:
-    """Load EngineTarget entries from a JSON config file (either array or {'engines': [...]})."""
+def _load_config_payload(config_path: Path) -> tuple[dict[str, Any], tuple[EngineTarget, ...]]:
     raw = json.loads(config_path.read_text(encoding="utf-8"))
+    meta = raw if isinstance(raw, dict) else {}
     entries = raw.get("engines") if isinstance(raw, dict) else raw
     if not isinstance(entries, list) or not entries:
         raise ValueError(f"{config_path}: expected non-empty engine list or {{'engines': [...]}}")
@@ -153,7 +399,13 @@ def load_engines_from_config(config_path: Path) -> tuple[EngineTarget, ...]:
             raise ValueError(f"{config_path}: duplicate engine name {target.name!r}")
         seen_names.add(target.name)
         targets.append(target)
-    return tuple(targets)
+    return meta, tuple(targets)
+
+
+def load_engines_from_config(config_path: Path) -> tuple[EngineTarget, ...]:
+    """Load EngineTarget entries from a JSON config file (either array or {'engines': [...]})."""
+    _, targets = _load_config_payload(config_path)
+    return targets
 
 
 def parse_engine_cli_spec(spec: str) -> EngineTarget:
@@ -188,6 +440,33 @@ def _capture_version(target: EngineTarget) -> str:
     return output.splitlines()[0] if output else f"exit={proc.returncode}"
 
 
+def _pick_finite_float(*candidates: object) -> float | None:
+    for val in candidates:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+            return float(val)
+    return None
+
+
+def _load_quality_report(path_str: str | None) -> dict[str, Any] | None:
+    if not path_str:
+        return None
+    doc = load_json(Path(path_str))
+    forced = doc.get("forced_score")
+    forced_obj = forced if isinstance(forced, dict) else {}
+    passed = doc.get("passed") if isinstance(doc.get("passed"), bool) else forced_obj.get("passed")
+    return {
+        "source": path_str,
+        "passed": passed if isinstance(passed, bool) else None,
+        "got_ppl": _pick_finite_float(doc.get("got_ppl"), doc.get("ppl"), forced_obj.get("got_ppl")),
+        "ref_ppl": _pick_finite_float(doc.get("ref_ppl"), forced_obj.get("ref_ppl")),
+        "forced_score_mean_abs_nats": _pick_finite_float(
+            forced_obj.get("mean_abs_nats"),
+            doc.get("forced_score_agreement"),
+            doc.get("forced_score_mean_abs_nats"),
+        ),
+    }
+
+
 def _build_request_payload(
     target: EngineTarget,
     prompt: str,
@@ -208,13 +487,52 @@ def _build_request_payload(
     return payload
 
 
+def _build_decode_prompt_for_corpus(corpus: str, *, nonce: int, slot: int) -> str:
+    if corpus == "prose":
+        return make_prose_corpus_prompt(nonce=nonce, slot=slot)
+    if corpus == "code":
+        return make_code_corpus_prompt(nonce=nonce, slot=slot)
+    return make_decode_prompt(nonce=nonce, slot=slot)
+
+
+def _split_endpoint_url(base_url: str, endpoint_url: str | None, default_path: str) -> tuple[str, str]:
+    if not endpoint_url:
+        return base_url, default_path
+    if endpoint_url.startswith("/"):
+        return base_url, endpoint_url
+    parsed = urlsplit(endpoint_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    path = parsed.path or default_path
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    return origin, path
+
+
 @dataclass(frozen=True)
 class _EngineRunEnv:
     client: KeepAliveHttpClient
     monitor: NvmlMonitor
     target: EngineTarget
     config: CompeteConfig
+    plan: _ResolvedRunPlan
     pid: int | None
+
+
+async def _scrape_engine_metrics(env: _EngineRunEnv) -> Phase16MetricsSnapshot | None:
+    if not env.target.scrape_warp_metrics and env.target.metrics_url is None:
+        return None
+    origin, path = _split_endpoint_url(env.target.url, env.target.metrics_url, "/metrics")
+    try:
+        if origin == env.target.url:
+            status, text = await env.client.get_text(path)
+        else:
+            async with KeepAliveHttpClient(origin, api_key=env.target.api_key, timeout_s=5.0) as metrics_client:
+                status, text = await metrics_client.get_text(path)
+    except (OSError, ValueError):
+        return None
+    if status != _HTTP_OK or not text:
+        return None
+    return parse_phase16_metrics(text, model_id=env.target.model)
 
 
 def _resolve_mbu(
@@ -223,17 +541,54 @@ def _resolve_mbu(
     tok_s_p50: float,
     batch_size: int,
     prompt_tokens: int,
+    tau: float | None = None,
 ) -> float | None:
     if env.config.gddr7_bw_gbs <= 0.0 or tok_s_p50 <= 0.0:
         return None
-    weight_bytes = env.config.active_weight_bytes
-    if weight_bytes is None and "12b" in env.target.model.lower():
-        weight_bytes = GEMMA4_12B_ACTIVE_WEIGHT_BYTES
+    family = (
+        env.target.model_family
+        or env.config.model_family
+        or infer_model_family(env.target.model)
+        or env.plan.default_model_family
+    )
+    footprint = MODEL_FOOTPRINT_SPECS.get(family)
+    weight_bytes = env.target.active_weight_bytes_per_token
+    if weight_bytes is None:
+        weight_bytes = env.config.active_weight_bytes
+    if weight_bytes is None and footprint is not None:
+        weight_bytes = footprint.active_weight_bytes_per_token
     if not weight_bytes or weight_bytes <= 0:
         return None
     avg_ctx = max(1, prompt_tokens + (env.config.decode_tokens // 2))
-    kv_per_seq = avg_ctx * GEMMA4_12B_KV_BYTES_PER_TOKEN if "12b" in env.target.model.lower() else 0
-    return compute_decode_mbu_pct(tok_s_p50, env.config.gddr7_bw_gbs, weight_bytes, kv_per_seq, batch_size)
+    kv_per_seq = footprint.kv_bytes_per_seq(avg_ctx) if footprint is not None else 0
+    effective_step_tok_s = (tok_s_p50 / tau) if (tau is not None and tau > 1.0) else tok_s_p50
+    return compute_decode_mbu_pct(effective_step_tok_s, env.config.gddr7_bw_gbs, weight_bytes, kv_per_seq, batch_size)
+
+
+def _metrics_delta_fields(delta: Phase16CaseMetrics | None) -> dict[str, Any]:
+    if delta is None:
+        return {
+            "mean_accepted_per_step": None,
+            "spec_acceptance_rate": None,
+            "drafter_ms_per_step": None,
+            "moe_gpu_pct": None,
+            "moe_cpu_pct": None,
+            "moe_cold_experts": None,
+            "vram_moe_mib": None,
+            "moe_hot_experts": None,
+            "moe_total_experts": None,
+        }
+    return {
+        "mean_accepted_per_step": delta.tokens_per_verify_step,
+        "spec_acceptance_rate": delta.spec_acceptance_rate,
+        "drafter_ms_per_step": delta.drafter_ms_per_step,
+        "moe_gpu_pct": delta.moe_gpu_pct,
+        "moe_cpu_pct": delta.moe_cpu_pct,
+        "moe_cold_experts": delta.moe_cold_experts if delta.moe_cold_experts > 0 else None,
+        "vram_moe_mib": delta.vram_moe_mib,
+        "moe_hot_experts": delta.moe_hot_experts,
+        "moe_total_experts": delta.moe_total_experts,
+    }
 
 
 async def _bench_prefill(
@@ -261,10 +616,14 @@ async def _bench_prefill(
         next_nonce=next_nonce,
     )
 
+    m_before = await _scrape_engine_metrics(env)
     tok_s_samples: list[float] = []
     ttft_samples: list[float] = []
     prompt_tokens_list: list[int] = []
-    with VramPeakPoller(env.monitor, pid=env.pid) as poller:
+    with (
+        VramPeakPoller(env.monitor, pid=env.pid) as poller,
+        HostRamPeakPoller(pid=env.pid) as ram_poller,
+    ):
         for _ in range(env.config.passes):
             prompt = make_cold_prompt(prompt_len, nonce=next_nonce(), word_budget=word_budget)
             metrics = await send_prefill(prompt)
@@ -273,7 +632,10 @@ async def _bench_prefill(
             ttft_samples.append(metrics.ttft_ms)
             tok_s_samples.append(float(actual_prompt) / max(metrics.ttft_ms / 1e3, _MIN_DIVISOR))
         poll = poller.stop()
+        ram_poll = ram_poller.stop()
 
+    m_after = await _scrape_engine_metrics(env)
+    delta = compute_phase16_metrics_delta(m_before, m_after) if (m_before and m_after) else None
     tok_stats = compute_stats(tok_s_samples)
     ttft_stats = compute_stats(ttft_samples)
     return {
@@ -289,11 +651,14 @@ async def _bench_prefill(
         "itl_p95_ms": None,
         "mbu_pct": None,
         "vram_peak_mib": poll.vram_peak_mib,
+        "rss_peak_mib": ram_poll.rss_peak_mib,
+        "vm_lck_peak_mib": ram_poll.vm_lck_peak_mib,
         "clocks_event_reasons": poll.clocks_event_reasons,
         "throttled": is_throttled(poll.clocks_event_reasons),
         "completion_tokens": 1,
         "expected_completion_tokens": 1,
         "token_count_mismatch": False,
+        **_metrics_delta_fields(delta),
     }
 
 
@@ -301,6 +666,7 @@ async def _bench_decode(
     env: _EngineRunEnv,
     *,
     batch_size: int,
+    corpus: str,
     nonce_base: int,
 ) -> dict[str, Any]:
     await env.client.prewarm(batch_size)
@@ -308,7 +674,11 @@ async def _bench_decode(
 
     async def run_once(nonce: int) -> list[StreamMetrics]:
         payloads = [
-            _build_request_payload(env.target, make_decode_prompt(nonce=nonce, slot=slot), max_tokens=decode_tokens)
+            _build_request_payload(
+                env.target,
+                _build_decode_prompt_for_corpus(corpus, nonce=nonce, slot=slot),
+                max_tokens=decode_tokens,
+            )
             for slot in range(batch_size)
         ]
         return list(await asyncio.gather(*(env.client.stream_chat_completion(p) for p in payloads)))
@@ -316,13 +686,17 @@ async def _bench_decode(
     for w_idx in range(env.config.warmup):
         await run_once(nonce_base + w_idx)
 
+    m_before = await _scrape_engine_metrics(env)
     tok_s_samples: list[float] = []
     ttft_samples: list[float] = []
     itl_samples: list[float] = []
     completion_counts: list[int] = []
     prompt_tokens_observed = 128
 
-    with VramPeakPoller(env.monitor, pid=env.pid) as poller:
+    with (
+        VramPeakPoller(env.monitor, pid=env.pid) as poller,
+        HostRamPeakPoller(pid=env.pid) as ram_poller,
+    ):
         for p_idx in range(env.config.passes):
             batch_metrics = await run_once(nonce_base + env.config.warmup + p_idx)
             tok_s_samples.append(compute_batch_decode_tok_s(batch_metrics))
@@ -334,7 +708,10 @@ async def _bench_decode(
                 toks = item.completion_tokens if item.completion_tokens > 0 else item.emitted_deltas
                 completion_counts.append(toks)
         poll = poller.stop()
+        ram_poll = ram_poller.stop()
 
+    m_after = await _scrape_engine_metrics(env)
+    delta = compute_phase16_metrics_delta(m_before, m_after) if (m_before and m_after) else None
     if not itl_samples:
         itl_samples = [0.0]
 
@@ -343,15 +720,19 @@ async def _bench_decode(
     itl_stats = compute_stats(itl_samples)
     median_comp = round(compute_stats([float(c) for c in completion_counts]).p50)
     mismatch = any(c != decode_tokens for c in completion_counts)
+    tau = delta.tokens_per_verify_step if delta is not None else None
     mbu_pct = _resolve_mbu(
         env,
         tok_s_p50=tok_stats.p50,
         batch_size=batch_size,
         prompt_tokens=prompt_tokens_observed,
+        tau=tau,
     )
+    case_id = f"tg{decode_tokens}_b{batch_size}" if corpus == "default" else f"tg{decode_tokens}_b{batch_size}_{corpus}"
     return {
-        "id": f"tg{decode_tokens}_b{batch_size}",
+        "id": case_id,
         "kind": "decode",
+        "corpus": corpus,
         "batch_size": batch_size,
         "decode_tokens": decode_tokens,
         "tok_s_p50": tok_stats.p50,
@@ -362,12 +743,15 @@ async def _bench_decode(
         "itl_p95_ms": itl_stats.p95,
         "mbu_pct": mbu_pct,
         "vram_peak_mib": poll.vram_peak_mib,
+        "rss_peak_mib": ram_poll.rss_peak_mib,
+        "vm_lck_peak_mib": ram_poll.vm_lck_peak_mib,
         "clocks_event_reasons": poll.clocks_event_reasons,
         "throttled": is_throttled(poll.clocks_event_reasons),
         "completion_tokens": median_comp,
         "completion_tokens_all": completion_counts,
         "expected_completion_tokens": decode_tokens,
         "token_count_mismatch": mismatch,
+        **_metrics_delta_fields(delta),
     }
 
 
@@ -411,6 +795,7 @@ def _spawn_engine_process(
 async def _run_single_engine(
     target: EngineTarget,
     config: CompeteConfig,
+    plan: _ResolvedRunPlan,
     monitor: NvmlMonitor,
     *,
     idle_vram_mib: float,
@@ -423,6 +808,7 @@ async def _run_single_engine(
         )
 
     version = _capture_version(target)
+    quality = _load_quality_report(target.quality_report_json)
     with contextlib.ExitStack() as stack:
         proc: subprocess.Popen[bytes] | None = None
         stderr_file: IO[bytes] | None = None
@@ -438,18 +824,26 @@ async def _run_single_engine(
                 timeout_s=target.startup_timeout_s,
             )
 
-            pid = proc.pid if proc is not None else None
+            pid = proc.pid if proc is not None else target.pid
             cases: list[dict[str, Any]] = []
             nonce_cursor = 100
             async with KeepAliveHttpClient(target.url, api_key=target.api_key, timeout_s=config.timeout_s) as client:
-                env = _EngineRunEnv(client=client, monitor=monitor, target=target, config=config, pid=pid)
-                for prompt_len in config.prefill_lens:
+                env = _EngineRunEnv(client=client, monitor=monitor, target=target, config=config, plan=plan, pid=pid)
+                for prompt_len in plan.prefill_lens:
                     cases.append(await _bench_prefill(env, prompt_len=prompt_len, nonce_base=nonce_cursor))
                     nonce_cursor += 1000
 
-                for batch_size in config.batches:
-                    cases.append(await _bench_decode(env, batch_size=batch_size, nonce_base=nonce_cursor))
-                    nonce_cursor += 1000
+                for batch_size in plan.batches:
+                    for corpus in plan.corpora:
+                        cases.append(
+                            await _bench_decode(
+                                env,
+                                batch_size=batch_size,
+                                corpus=corpus,
+                                nonce_base=nonce_cursor,
+                            )
+                        )
+                        nonce_cursor += 1000
 
                 parity = await _run_parity_check(client, target, decode_tokens=config.decode_tokens)
         finally:
@@ -464,18 +858,25 @@ async def _run_single_engine(
 
     combined_reasons = 0
     peak_vram_mib = 0.0
+    peak_rss_mib = 0.0
+    peak_vm_lck_mib = 0.0
     mismatched_cases: list[str] = []
     for case in cases:
         combined_reasons |= int(case["clocks_event_reasons"])
         peak_vram_mib = max(peak_vram_mib, float(case["vram_peak_mib"]))
+        peak_rss_mib = max(peak_rss_mib, float(case.get("rss_peak_mib", 0.0)))
+        peak_vm_lck_mib = max(peak_vm_lck_mib, float(case.get("vm_lck_peak_mib", 0.0)))
         if case["token_count_mismatch"]:
             mismatched_cases.append(str(case["id"]))
 
     return {
         "schema_version": 1,
-        "scenario": "scenario_1_dense_non_mtp",
+        "scenario": plan.scenario_id,
         "name": target.name,
         "model": target.model,
+        "model_family": (
+            target.model_family or config.model_family or infer_model_family(target.model) or plan.default_model_family
+        ),
         "quant_label": target.quant_label,
         "version": version,
         "url": target.url,
@@ -483,7 +884,10 @@ async def _run_single_engine(
         "throttled": is_throttled(combined_reasons),
         "clocks_event_reasons": combined_reasons,
         "vram_peak_mib": peak_vram_mib,
+        "rss_peak_mib": peak_rss_mib,
+        "vm_lck_peak_mib": peak_vm_lck_mib,
         "token_count_mismatches": mismatched_cases,
+        "quality": quality,
         "parity": parity,
         "cases": cases,
     }
@@ -499,6 +903,21 @@ def _fmt_ratio(numerator: float | None, denominator: float | None) -> str:
     if numerator is None or denominator is None or denominator <= 0.0:
         return "-"
     return f"{numerator / denominator:.2f}\u00d7"
+
+
+def _fmt_quality(quality: dict[str, Any] | None) -> str:
+    if not isinstance(quality, dict):
+        return "-"
+    parts: list[str] = []
+    fsa = quality.get("forced_score_mean_abs_nats")
+    if isinstance(fsa, (int, float)):
+        parts.append(f"fsa={fsa:.4f} nats")
+    ppl = quality.get("got_ppl")
+    if isinstance(ppl, (int, float)):
+        parts.append(f"ppl={ppl:.3f}")
+    if quality.get("passed") is False:
+        parts.append("FAIL")
+    return ", ".join(parts) if parts else "-"
 
 
 def _select_ratio_pair(
@@ -525,32 +944,95 @@ def _collect_case_ids(reports: list[dict[str, Any]]) -> list[str]:
     return case_ids
 
 
+def _detect_report_features(reports: list[dict[str, Any]]) -> tuple[bool, bool]:
+    has_spec = False
+    has_moe = False
+    for report in reports:
+        for case in report["cases"]:
+            if case.get("mean_accepted_per_step") is not None:
+                has_spec = True
+            if case.get("moe_gpu_pct") is not None:
+                has_moe = True
+    return has_spec, has_moe
+
+
+def _format_per_case_row(
+    cid: str,
+    engine_name: str,
+    case: dict[str, Any],
+    *,
+    has_spec: bool,
+    has_moe: bool,
+) -> str:
+    itl_col = f"{case['itl_p50_ms']:.2f} / {case['itl_p95_ms']:.2f}" if case["itl_p50_ms"] is not None else "-"
+    mbu_col = f"{case['mbu_pct']:.1f}%" if case["mbu_pct"] is not None else "-"
+    ram_val = case.get("rss_peak_mib")
+    ram_col = f"{float(ram_val):.1f}" if isinstance(ram_val, (int, float)) else "-"
+    tok_col = str(case["completion_tokens"])
+    if case["token_count_mismatch"]:
+        tok_col = f"{tok_col} (!= {case['expected_completion_tokens']})"
+    cols = [
+        cid,
+        engine_name,
+        _fmt_num(case["tok_s_p50"]),
+        _fmt_num(case["ttft_p50_ms"]),
+        itl_col,
+        mbu_col,
+        f"{case['vram_peak_mib']:.1f}",
+        ram_col,
+    ]
+    if has_spec:
+        cols.append(_fmt_num(case.get("mean_accepted_per_step")))
+        cols.append(_fmt_num(case.get("drafter_ms_per_step")))
+    if has_moe:
+        gpu_pct = case.get("moe_gpu_pct")
+        cpu_pct = case.get("moe_cpu_pct")
+        moe_col = f"{gpu_pct:.1f}% / {cpu_pct:.1f}%" if gpu_pct is not None and cpu_pct is not None else "-"
+        cols.append(moe_col)
+    cols.append(tok_col)
+    return "| " + " | ".join(cols) + " |"
+
+
 def _render_per_case_section(
     reports: list[dict[str, Any]],
     case_ids: list[str],
     by_engine: dict[str, dict[str, dict[str, Any]]],
+    *,
+    has_spec: bool,
+    has_moe: bool,
 ) -> list[str]:
+    headers = [
+        "Case",
+        "Engine",
+        "tok/s (p50)",
+        "TTFT p50 (ms)",
+        "ITL p50 / p95 (ms)",
+        "MBU%",
+        "VRAM (MiB)",
+        "RAM (MiB)",
+    ]
+    aligns = [":---", ":---", "---:", "---:", "---:", "---:", "---:", "---:"]
+    if has_spec:
+        headers.extend(["\u03c4 (tok/step)", "Drafter (ms)"])
+        aligns.extend(["---:", "---:"])
+    if has_moe:
+        headers.append("MoE GPU/CPU%")
+        aligns.append("---:")
+    headers.append("Tokens")
+    aligns.append(":---:")
+
     lines = [
         "### Per-Case Metrics",
         "",
-        "| Case | Engine | tok/s (p50) | TTFT p50 (ms) | ITL p50 / p95 (ms) | MBU% | VRAM (MiB) | Tokens |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: |",
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(aligns) + " |",
     ]
     for cid in case_ids:
         for report in reports:
             case = by_engine[str(report["name"])].get(cid)
             if case is None:
                 continue
-            itl_col = f"{case['itl_p50_ms']:.2f} / {case['itl_p95_ms']:.2f}" if case["itl_p50_ms"] is not None else "-"
-            mbu_col = f"{case['mbu_pct']:.1f}%" if case["mbu_pct"] is not None else "-"
-            tok_col = str(case["completion_tokens"])
-            if case["token_count_mismatch"]:
-                tok_col = f"{tok_col} (!= {case['expected_completion_tokens']})"
-            lines.append(
-                f"| {cid} | {report['name']} | {_fmt_num(case['tok_s_p50'])} | "
-                f"{_fmt_num(case['ttft_p50_ms'])} | {itl_col} | {mbu_col} | "
-                f"{case['vram_peak_mib']:.1f} | {tok_col} |"
-            )
+            lines.append(_format_per_case_row(cid, str(report["name"]), case, has_spec=has_spec, has_moe=has_moe))
     lines.append("")
     return lines
 
@@ -560,29 +1042,48 @@ def _render_ratio_section(
     reference: dict[str, Any],
     case_ids: list[str],
     by_engine: dict[str, dict[str, dict[str, Any]]],
+    *,
+    has_spec: bool,
 ) -> list[str]:
     p_name = str(primary["name"])
     r_name = str(reference["name"])
+    headers = [
+        "Case",
+        f"tok/s ({p_name}/{r_name})",
+        f"TTFT ({r_name}/{p_name})",
+        f"ITL p50 ({r_name}/{p_name})",
+        f"ITL p95 ({r_name}/{p_name})",
+        f"VRAM ({p_name}/{r_name})",
+        f"RAM ({p_name}/{r_name})",
+    ]
+    aligns = [":---", "---:", "---:", "---:", "---:", "---:", "---:"]
+    if has_spec:
+        headers.append(f"\u03c4 ({p_name}/{r_name})")
+        aligns.append("---:")
+
     lines = [
         f"### Speedup Ratios (`{p_name}` vs `{r_name}`)",
         "",
-        (
-            f"| Case | tok/s ({p_name}/{r_name}) | TTFT ({r_name}/{p_name}) | "
-            f"ITL p50 ({r_name}/{p_name}) | VRAM ({p_name}/{r_name}) |"
-        ),
-        "| :--- | ---: | ---: | ---: | ---: |",
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(aligns) + " |",
     ]
     for cid in case_ids:
         p_case = by_engine[p_name].get(cid)
         r_case = by_engine[r_name].get(cid)
         if p_case is None or r_case is None:
             continue
-        lines.append(
-            f"| {cid} | {_fmt_ratio(p_case['tok_s_p50'], r_case['tok_s_p50'])} | "
-            f"{_fmt_ratio(r_case['ttft_p50_ms'], p_case['ttft_p50_ms'])} | "
-            f"{_fmt_ratio(r_case['itl_p50_ms'], p_case['itl_p50_ms'])} | "
-            f"{_fmt_ratio(p_case['vram_peak_mib'], r_case['vram_peak_mib'])} |"
-        )
+        cols = [
+            cid,
+            _fmt_ratio(p_case["tok_s_p50"], r_case["tok_s_p50"]),
+            _fmt_ratio(r_case["ttft_p50_ms"], p_case["ttft_p50_ms"]),
+            _fmt_ratio(r_case["itl_p50_ms"], p_case["itl_p50_ms"]),
+            _fmt_ratio(r_case.get("itl_p95_ms"), p_case.get("itl_p95_ms")),
+            _fmt_ratio(p_case["vram_peak_mib"], r_case["vram_peak_mib"]),
+            _fmt_ratio(p_case.get("rss_peak_mib"), r_case.get("rss_peak_mib")),
+        ]
+        if has_spec:
+            cols.append(_fmt_ratio(p_case.get("mean_accepted_per_step"), r_case.get("mean_accepted_per_step")))
+        lines.append("| " + " | ".join(cols) + " |")
     lines.append("")
     return lines
 
@@ -592,33 +1093,42 @@ def render_comparison_markdown(
     *,
     baseline_engine: str | None = None,
 ) -> str:
-    """Render comparative Markdown summary with speedup/ratio columns and parity details."""
+    """Render comparative Markdown summary with speedup/ratio columns, RAM, tau, and quality details."""
+    scenario_id = str(reports[0].get("scenario", "scenario_1_dense_non_mtp")) if reports else "scenario_1_dense_non_mtp"
+    title = _SCENARIO_TITLES.get(scenario_id, scenario_id)
     lines = [
-        "## Competitive Comparison — Scenario 1 (Non-MTP)",
+        f"## Competitive Comparison \u2014 {title}",
         "",
         "### Engines",
         "",
-        "| Engine | Model | Quant | Version | Peak VRAM (MiB) | Throttled | Parity SHA-256 (12) |",
-        "| :--- | :--- | :--- | :--- | ---: | :---: | :--- |",
+        (
+            "| Engine | Model | Quant | Version | Peak VRAM (MiB) | Peak RAM (MiB) | "
+            "Quality | Throttled | Parity SHA-256 (12) |"
+        ),
+        "| :--- | :--- | :--- | :--- | ---: | ---: | :--- | :---: | :--- |",
     ]
     for report in reports:
         sha_short = str(report.get("parity", {}).get("sha256", ""))[:12] or "-"
+        rss_val = report.get("rss_peak_mib")
+        rss_col = f"{float(rss_val):.1f}" if isinstance(rss_val, (int, float)) else "-"
         lines.append(
             f"| {report['name']} | {report['model']} | {report['quant_label'] or '-'} | "
-            f"{report['version']} | {report['vram_peak_mib']:.1f} | "
+            f"{report['version']} | {report['vram_peak_mib']:.1f} | {rss_col} | "
+            f"{_fmt_quality(report.get('quality'))} | "
             f"{'YES' if report['throttled'] else 'no'} | `{sha_short}` |"
         )
     lines.append("")
 
     case_ids = _collect_case_ids(reports)
+    has_spec, has_moe = _detect_report_features(reports)
     by_engine: dict[str, dict[str, dict[str, Any]]] = {
         str(r["name"]): {str(c["id"]): c for c in r["cases"]} for r in reports
     }
-    lines.extend(_render_per_case_section(reports, case_ids, by_engine))
+    lines.extend(_render_per_case_section(reports, case_ids, by_engine, has_spec=has_spec, has_moe=has_moe))
 
     ratio_pair = _select_ratio_pair(reports, baseline_engine)
     if ratio_pair is not None:
-        lines.extend(_render_ratio_section(ratio_pair[0], ratio_pair[1], case_ids, by_engine))
+        lines.extend(_render_ratio_section(ratio_pair[0], ratio_pair[1], case_ids, by_engine, has_spec=has_spec))
 
     lines.extend(["### Output Parity Excerpts", ""])
     for report in reports:
@@ -635,7 +1145,7 @@ def _slugify_filename(name: str) -> str:
     return slug or "engine"
 
 
-def _validate_compete_config(config: CompeteConfig) -> None:
+def _validate_compete_config(config: CompeteConfig) -> _ResolvedRunPlan:
     if not config.engines:
         raise ValueError("at least one engine must be specified via --config or --engine")
     if config.warmup < 0:
@@ -644,9 +1154,18 @@ def _validate_compete_config(config: CompeteConfig) -> None:
         raise ValueError("--passes must be >= 1")
     if config.decode_tokens < 1:
         raise ValueError("--decode-tokens must be >= 1")
+    if config.model_family is not None and config.model_family not in MODEL_FOOTPRINT_SPECS:
+        valid = ", ".join(sorted(MODEL_FOOTPRINT_SPECS))
+        raise ValueError(f"unsupported --model-family {config.model_family!r} (expected one of: {valid})")
+    return resolve_scenario_plan(config)
 
 
-def _write_compete_outputs(config: CompeteConfig, reports: list[dict[str, Any]], markdown: str) -> None:
+def _write_compete_outputs(
+    config: CompeteConfig,
+    plan: _ResolvedRunPlan,
+    reports: list[dict[str, Any]],
+    markdown: str,
+) -> None:
     if config.out_dir is not None:
         config.out_dir.mkdir(parents=True, exist_ok=True)
         for report in reports:
@@ -654,7 +1173,13 @@ def _write_compete_outputs(config: CompeteConfig, reports: list[dict[str, Any]],
             out_file.write_text(json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
         summary_file = config.out_dir / "summary.json"
         summary_file.write_text(
-            json.dumps({"schema_version": 1, "engines": reports}, indent=2, sort_keys=True, allow_nan=False) + "\n",
+            json.dumps(
+                {"schema_version": 1, "scenario": plan.scenario_id, "engines": reports},
+                indent=2,
+                sort_keys=True,
+                allow_nan=False,
+            )
+            + "\n",
             encoding="utf-8",
         )
     if config.markdown_out is not None:
@@ -668,7 +1193,7 @@ async def run_compete_async(
     monitor: NvmlMonitor | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Run all configured engines sequentially and emit JSON reports + Markdown comparison."""
-    _validate_compete_config(config)
+    plan = _validate_compete_config(config)
     owned_monitor = monitor is None
     if monitor is None:
         monitor = (
@@ -680,14 +1205,15 @@ async def run_compete_async(
     try:
         idle_vram_mib = monitor.read_snapshot().vram_used_mib if monitor.available else 0.0
         reports = [
-            await _run_single_engine(target, config, monitor, idle_vram_mib=idle_vram_mib) for target in config.engines
+            await _run_single_engine(target, config, plan, monitor, idle_vram_mib=idle_vram_mib)
+            for target in config.engines
         ]
     finally:
         if owned_monitor:
             monitor.close()
 
     markdown = render_comparison_markdown(reports, baseline_engine=config.baseline_engine)
-    _write_compete_outputs(config, reports, markdown)
+    _write_compete_outputs(config, plan, reports, markdown)
     return reports, markdown
 
 
@@ -716,8 +1242,10 @@ def _resolve_gddr7_bw_gbs(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Generic config-driven OpenAI HTTP/SSE competitive comparator.")
-    parser.add_argument("--config", type=Path, default=None, help="JSON config describing engine targets.")
+    parser = argparse.ArgumentParser(
+        description="Multi-scenario config-driven OpenAI HTTP/SSE competitive comparator (compete_v1)."
+    )
+    parser.add_argument("--config", type=Path, default=None, help="JSON config describing scenario and engine targets.")
     parser.add_argument(
         "--engine",
         action="append",
@@ -725,22 +1253,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Engine target as JSON object or key=value CSV (repeatable).",
     )
     parser.add_argument(
+        "--scenario",
+        type=str,
+        choices=tuple(SCENARIO_SPECS),
+        default=None,
+        help="Benchmark scenario preset: 1 (dense 12B), 1_mtp (dense 12B prose+code), or 2 (MoE 26B-A4B).",
+    )
+    parser.add_argument(
+        "--include-speculative",
+        action="store_true",
+        help="For --scenario 1, also run realistic prose & code speculative cases alongside default decode.",
+    )
+    parser.add_argument(
         "--prefill-lens",
         type=str,
-        default="512,4096,32768",
-        help="Comma-separated prefill prompt lengths (default: 512,4096,32768).",
+        default=None,
+        help="Comma-separated prefill prompt lengths (overrides scenario default; empty string disables prefill).",
     )
     parser.add_argument(
         "--decode-tokens",
         type=int,
-        default=DEFAULT_DECODE_TOKENS,
+        default=None,
         help=f"Decode generation token count (default: {DEFAULT_DECODE_TOKENS}).",
     )
     parser.add_argument(
         "--batches",
         type=str,
-        default="1,4",
-        help="Comma-separated decode concurrency batch sizes (default: 1,4).",
+        default=None,
+        help="Comma-separated decode concurrency batch sizes (overrides scenario default; empty disables decode).",
+    )
+    parser.add_argument(
+        "--corpora",
+        type=str,
+        default=None,
+        help=f"Comma-separated decode corpora override (valid: {', '.join(VALID_CORPORA)}).",
     )
     parser.add_argument("--warmup", type=int, default=1, help="Warmup passes per case (default: 1).")
     parser.add_argument("--passes", type=int, default=5, help="Measured passes per case (default: 5).")
@@ -755,6 +1301,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="CMake build dir containing warp-probe.",
     )
     parser.add_argument("--no-probe", action="store_true", help="Skip warp-probe lookup for GDDR7 bandwidth.")
+    parser.add_argument(
+        "--model-family",
+        type=str,
+        choices=tuple(sorted(MODEL_FOOTPRINT_SPECS)),
+        default=None,
+        help="Model family for MBU%% active-weight/KV footprint lookup.",
+    )
     parser.add_argument("--active-weight-bytes", type=int, default=None, help="Override active weight bytes for MBU%%.")
     parser.add_argument("--device", type=int, default=0, help="GPU device index for NVML (default: 0).")
     parser.add_argument("--no-nvml", action="store_true", help="Disable NVML telemetry/VRAM settling.")
@@ -775,10 +1328,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_engines_from_args(args: argparse.Namespace) -> tuple[EngineTarget, ...]:
+def _parse_optional_int_list(raw: object, name: str) -> tuple[int, ...] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, list) and all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in raw):
+        return tuple(raw)
+    raise ValueError(f"config '{name}' must be a list of positive integers")
+
+
+def _build_compete_config_from_args(args: argparse.Namespace) -> CompeteConfig:
+    cfg_meta: dict[str, Any] = {}
     engines: list[EngineTarget] = []
     if args.config is not None:
-        engines.extend(load_engines_from_config(args.config))
+        cfg_meta, cfg_engines = _load_config_payload(args.config)
+        engines.extend(cfg_engines)
     engines.extend(parse_engine_cli_spec(spec) for spec in args.engine)
     if not engines:
         raise ValueError(
@@ -786,38 +1349,70 @@ def _resolve_engines_from_args(args: argparse.Namespace) -> tuple[EngineTarget, 
         )
     if len({e.name for e in engines}) != len(engines):
         raise ValueError("duplicate engine names across --config / --engine inputs")
-    return tuple(engines)
+
+    scenario = args.scenario or (str(cfg_meta["scenario"]) if "scenario" in cfg_meta else "1")
+    include_spec = bool(args.include_speculative or cfg_meta.get("include_speculative", False))
+    prefill_lens = (
+        _parse_int_csv(args.prefill_lens, "prefill-lens")
+        if args.prefill_lens is not None
+        else _parse_optional_int_list(cfg_meta.get("prefill_lens"), "prefill_lens")
+    )
+    batches = (
+        _parse_int_csv(args.batches, "batches")
+        if args.batches is not None
+        else _parse_optional_int_list(cfg_meta.get("batches"), "batches")
+    )
+    corpora = _parse_corpora_csv(args.corpora) if args.corpora is not None else None
+    decode_tokens = (
+        args.decode_tokens
+        if args.decode_tokens is not None
+        else int(cfg_meta.get("decode_tokens", DEFAULT_DECODE_TOKENS))
+    )
+    baseline_engine = args.baseline_engine or (
+        str(cfg_meta["baseline_engine"]) if isinstance(cfg_meta.get("baseline_engine"), str) else None
+    )
+    model_family = args.model_family or (
+        str(cfg_meta["model_family"]) if isinstance(cfg_meta.get("model_family"), str) else None
+    )
+    active_weight_bytes = args.active_weight_bytes
+    if active_weight_bytes is None and isinstance(cfg_meta.get("active_weight_bytes_per_token"), int):
+        active_weight_bytes = int(cfg_meta["active_weight_bytes_per_token"])
+
+    gddr7_bw_gbs = _resolve_gddr7_bw_gbs(
+        args.gddr7_bw_gbs,
+        args.l2_baseline,
+        args.build,
+        no_probe=args.no_probe,
+    )
+    return CompeteConfig(
+        engines=tuple(engines),
+        scenario=scenario,
+        include_speculative=include_spec,
+        prefill_lens=prefill_lens,
+        decode_tokens=decode_tokens,
+        batches=batches,
+        corpora=corpora,
+        warmup=args.warmup,
+        passes=args.passes,
+        timeout_s=args.timeout,
+        baseline_engine=baseline_engine,
+        gddr7_bw_gbs=gddr7_bw_gbs,
+        model_family=model_family,
+        active_weight_bytes=active_weight_bytes,
+        device_index=args.device,
+        no_nvml=args.no_nvml,
+        vram_settle_tolerance_mib=args.vram_settle_tolerance_mib,
+        vram_settle_timeout_s=args.vram_settle_timeout,
+        out_dir=args.out_dir,
+        markdown_out=args.markdown_out,
+        strict=args.strict,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        engines = _resolve_engines_from_args(args)
-        gddr7_bw_gbs = _resolve_gddr7_bw_gbs(
-            args.gddr7_bw_gbs,
-            args.l2_baseline,
-            args.build,
-            no_probe=args.no_probe,
-        )
-        config = CompeteConfig(
-            engines=engines,
-            prefill_lens=_parse_int_csv(args.prefill_lens, "prefill-lens"),
-            decode_tokens=args.decode_tokens,
-            batches=_parse_int_csv(args.batches, "batches"),
-            warmup=args.warmup,
-            passes=args.passes,
-            timeout_s=args.timeout,
-            baseline_engine=args.baseline_engine,
-            gddr7_bw_gbs=gddr7_bw_gbs,
-            active_weight_bytes=args.active_weight_bytes,
-            device_index=args.device,
-            no_nvml=args.no_nvml,
-            vram_settle_tolerance_mib=args.vram_settle_tolerance_mib,
-            vram_settle_timeout_s=args.vram_settle_timeout,
-            out_dir=args.out_dir,
-            markdown_out=args.markdown_out,
-            strict=args.strict,
-        )
+        config = _build_compete_config_from_args(args)
         reports, markdown = asyncio.run(run_compete_async(config))
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

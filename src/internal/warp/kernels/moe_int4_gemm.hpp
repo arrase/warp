@@ -153,10 +153,8 @@ moe_int4_w4a16_tile_scratch_layout(int64_t m, int64_t hidden_size, int64_t inter
         !warp::checked_mul(static_cast<size_t>(ks_gu), gu_elems, gu_partial_elems)) {
         return {};
     }
-    if (ks_dn > 1) {
-        if (!warp::checked_mul(static_cast<size_t>(ks_dn), slot_elems, dn_partial_elems)) {
-            return {};
-        }
+    if (ks_dn > 1 && !warp::checked_mul(static_cast<size_t>(ks_dn), slot_elems, dn_partial_elems)) {
+        return {};
     }
     const size_t max_partial_elems = std::max(gu_partial_elems, dn_partial_elems);
 

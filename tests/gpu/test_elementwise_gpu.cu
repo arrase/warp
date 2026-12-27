@@ -4,6 +4,7 @@
 #include "warp/pdl_state.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
@@ -1355,6 +1356,558 @@ TEST(ElementwiseGpuTest, RmsNormWeightOffsetOnePlusWAndRedControl) {
         EXPECT_EQ(std::memcmp(before.data(), after.data(), before.size() * sizeof(__nv_bfloat16)),
                   0);
     }
+}
+
+TEST(ElementwiseGpuTest, ParallelFfnInputsF32AllPathsDtypesAndStandaloneParity) {
+    StreamGuard st;
+    uint32_t rng = 0x16031111U;
+
+    auto make_rand_f16 = [&](size_t n, float lo, float hi) {
+        std::vector<__half> v(n);
+        for (__half& x : v) {
+            x = __float2half_rn(rand_range(rng, lo, hi));
+        }
+        return v;
+    };
+
+    struct DtypeCombo {
+        WarpElemDType d1;
+        WarpElemDType d2;
+        WarpElemDType dr;
+    };
+    const std::array<DtypeCombo, 3> combos = {{
+        {WarpElemDType::BF16, WarpElemDType::BF16, WarpElemDType::F32},
+        {WarpElemDType::F32, WarpElemDType::F16, WarpElemDType::BF16},
+        {WarpElemDType::F16, WarpElemDType::F32, WarpElemDType::F16},
+    }};
+
+    for (const int hidden : std::array<int, 3>{2816, 4608, 131}) {
+        constexpr int64_t kRows = 4LL;
+        const size_t total = static_cast<size_t>(kRows) * static_cast<size_t>(hidden);
+        auto h_x = make_rand_f32(total, rng, -3.5F, 3.5F);
+        // Zero out row 0 to validate eps == 0.0F safe_inv_rms handling as well.
+        std::fill_n(h_x.begin(), hidden, 0.0F);
+        const std::vector<double> x_f64(h_x.begin(), h_x.end());
+
+        const auto h_w_bf16 = make_rand_bf16(static_cast<size_t>(hidden), rng, -1.5F, 2.0F);
+        const auto h_w_f32 = make_rand_f32(static_cast<size_t>(hidden), rng, 0.25F, 1.75F);
+        const auto h_w_f16 = make_rand_f16(static_cast<size_t>(hidden), -1.0F, 1.5F);
+
+        const DevBuf<float> d_x(h_x);
+        const DevBuf<__nv_bfloat16> d_w_bf16(h_w_bf16);
+        const DevBuf<float> d_w_f32(h_w_f32);
+        const DevBuf<__half> d_w_f16(h_w_f16);
+        DevBuf<__nv_bfloat16> d_o1(total);
+        DevBuf<__nv_bfloat16> d_o2(total);
+        DevBuf<__nv_bfloat16> d_or(total);
+
+        auto weight_ptr = [&](WarpElemDType dt) -> const void* {
+            if (dt == WarpElemDType::BF16) {
+                return d_w_bf16.ptr;
+            }
+            if (dt == WarpElemDType::F32) {
+                return d_w_f32.ptr;
+            }
+            return d_w_f16.ptr;
+        };
+        auto weight_val = [&](WarpElemDType dt, int i) -> double {
+            if (dt == WarpElemDType::BF16) {
+                return static_cast<double>(__bfloat162float(h_w_bf16[i]));
+            }
+            if (dt == WarpElemDType::F32) {
+                return static_cast<double>(h_w_f32[i]);
+            }
+            return static_cast<double>(__half2float(h_w_f16[i]));
+        };
+
+        for (const DtypeCombo& cb : combos) {
+            for (const float eps : {kEps, 0.0F}) {
+                const float w_off = (cb.d1 == WarpElemDType::F16) ? 1.0F : 0.0F;
+                d_o1.fill_sentinel();
+                d_o2.fill_sentinel();
+                d_or.fill_sentinel();
+
+                const ParallelFfnInputsF32Params p{
+                    .x_residual_f32 = d_x.ptr,
+                    .w_pre_ffw_1 = weight_ptr(cb.d1),
+                    .w_pre_ffw_1_dtype = cb.d1,
+                    .w_pre_ffw_2 = weight_ptr(cb.d2),
+                    .w_pre_ffw_2_dtype = cb.d2,
+                    .w_router_scale = weight_ptr(cb.dr),
+                    .w_router_scale_dtype = cb.dr,
+                    .out_pre_ffw_1 = d_o1.ptr,
+                    .out_pre_ffw_2 = d_o2.ptr,
+                    .out_router_bf16 = d_or.ptr,
+                    .rows = kRows,
+                    .hidden_dim = hidden,
+                    .eps = eps,
+                    .weight_offset = w_off,
+                };
+                ASSERT_EQ(parallel_ffn_inputs_f32(p, st.handle), WARP_OK);
+                ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+
+                const auto got1 = d_o1.download();
+                const auto got2 = d_o2.download();
+                const auto gotr = d_or.download();
+
+                const double inv_sqrt_h = 1.0 / std::sqrt(static_cast<double>(hidden));
+                uint32_t max_u1 = 0U;
+                uint32_t max_u2 = 0U;
+                uint32_t max_ur = 0U;
+                size_t red_offset_diffs = 0U;
+                for (int64_t r = 0LL; r < kRows; ++r) {
+                    const size_t off = static_cast<size_t>(r) * static_cast<size_t>(hidden);
+                    double ss = 0.0;
+                    for (int i = 0; i < hidden; ++i) {
+                        ss += x_f64[off + i] * x_f64[off + i];
+                    }
+                    const double mean_sq =
+                        (ss / static_cast<double>(hidden)) + static_cast<double>(eps);
+                    const double inv = (mean_sq > 0.0) ? (1.0 / std::sqrt(mean_sq)) : 0.0;
+                    for (int i = 0; i < hidden; ++i) {
+                        const double xv = x_f64[off + i];
+                        const double w1 = weight_val(cb.d1, i) + static_cast<double>(w_off);
+                        const double w2 = weight_val(cb.d2, i) + static_cast<double>(w_off);
+                        const double wr = weight_val(cb.dr, i);
+                        ASSERT_TRUE(std::isfinite(__bfloat162float(got1[off + i])));
+                        ASSERT_TRUE(std::isfinite(__bfloat162float(got2[off + i])));
+                        ASSERT_TRUE(std::isfinite(__bfloat162float(gotr[off + i])));
+                        max_u1 = std::max(max_u1,
+                                          bf16_ulp_dist(got1[off + i], f64_to_bf16(xv * inv * w1)));
+                        max_u2 = std::max(max_u2,
+                                          bf16_ulp_dist(got2[off + i], f64_to_bf16(xv * inv * w2)));
+                        max_ur = std::max(
+                            max_ur,
+                            bf16_ulp_dist(gotr[off + i], f64_to_bf16(xv * inv * inv_sqrt_h * wr)));
+                        if (w_off != 0.0F && r > 0LL &&
+                            bf16_ulp_dist(got1[off + i],
+                                          f64_to_bf16(xv * inv * weight_val(cb.d1, i))) > 1U) {
+                            ++red_offset_diffs;
+                        }
+                    }
+                }
+                EXPECT_LE(max_u1, 1U) << "hidden=" << hidden << " eps=" << eps;
+                EXPECT_LE(max_u2, 1U) << "hidden=" << hidden << " eps=" << eps;
+                EXPECT_LE(max_ur, 1U) << "hidden=" << hidden << " eps=" << eps;
+                if (w_off != 0.0F) {
+                    EXPECT_GT(red_offset_diffs, (total - static_cast<size_t>(hidden)) / 2U);
+                }
+
+                // Bit-exact parity with standalone rmsnorm_f32_to_bf16 on BF16 weights + eps > 0.
+                if (cb.d1 == WarpElemDType::BF16 && cb.d2 == WarpElemDType::BF16 && eps > 0.0F) {
+                    DevBuf<__nv_bfloat16> d_ref1(total);
+                    d_ref1.fill_sentinel();
+                    ASSERT_EQ(rmsnorm_f32_to_bf16(d_x.ptr, d_w_bf16.ptr, WarpElemDType::BF16,
+                                                  d_ref1.ptr, kRows, hidden, eps, st.handle, w_off),
+                              WARP_OK);
+                    ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+                    const auto ref1 = d_ref1.download();
+                    EXPECT_EQ(std::memcmp(got1.data(), ref1.data(), total * sizeof(__nv_bfloat16)),
+                              0)
+                        << "hidden=" << hidden;
+                    EXPECT_EQ(std::memcmp(got2.data(), ref1.data(), total * sizeof(__nv_bfloat16)),
+                              0)
+                        << "hidden=" << hidden;
+                }
+            }
+        }
+    }
+}
+
+TEST(ElementwiseGpuTest, ParallelFfnMergeResidualScaleNextNormAllPathsDtypesAndGraph) {
+    StreamGuard st;
+    uint32_t rng = 0x16032222U;
+
+    auto make_rand_f16 = [&](size_t n, float lo, float hi) {
+        std::vector<__half> v(n);
+        for (__half& x : v) {
+            x = __float2half_rn(rand_range(rng, lo, hi));
+        }
+        return v;
+    };
+
+    for (const int hidden : std::array<int, 3>{2816, 4608, 131}) {
+        constexpr int64_t kRows = 3LL;
+        const size_t total = static_cast<size_t>(kRows) * static_cast<size_t>(hidden);
+        const auto h_x0 = make_rand_f32(total, rng, -4.0F, 4.0F);
+        const auto h_b1 = make_rand_bf16(total, rng, -3.0F, 3.0F);
+        const auto h_b2 = make_rand_bf16(total, rng, -3.0F, 3.0F);
+        const auto h_w1_bf16 = make_rand_bf16(static_cast<size_t>(hidden), rng, 0.2F, 2.0F);
+        const auto h_w2_f32 = make_rand_f32(static_cast<size_t>(hidden), rng, 0.2F, 2.0F);
+        const auto h_wp_f16 = make_rand_f16(static_cast<size_t>(hidden), 0.2F, 2.0F);
+        const auto h_wn_bf16 = make_rand_bf16(static_cast<size_t>(hidden), rng, 0.2F, 2.0F);
+        const auto h_w2_bf16 = make_rand_bf16(static_cast<size_t>(hidden), rng, 0.2F, 2.0F);
+        const auto h_wp_bf16 = make_rand_bf16(static_cast<size_t>(hidden), rng, 0.2F, 2.0F);
+        const std::vector<__half> h_sc_f16 = {__float2half_rn(0.375F)};
+        const std::vector<__nv_bfloat16> h_sc_bf16 = {f64_to_bf16(0.375)};
+
+        // Clean-room FP64 oracle for mixed dtypes (w1=BF16, w2=F32, wp=F16, sc=F16, wn=BF16).
+        std::vector<double> b1_f64(total);
+        std::vector<double> b2_f64(total);
+        for (size_t i = 0U; i < total; ++i) {
+            b1_f64[i] = static_cast<double>(__bfloat162float(h_b1[i]));
+            b2_f64[i] = static_cast<double>(__bfloat162float(h_b2[i]));
+        }
+        std::vector<double> ref_x(total);
+        const double sc_val = static_cast<double>(__half2float(h_sc_f16[0]));
+        for (int64_t r = 0LL; r < kRows; ++r) {
+            const size_t off = static_cast<size_t>(r) * static_cast<size_t>(hidden);
+            const double inv1 = row_inv_rms_f64(b1_f64, off, hidden);
+            const double inv2 = row_inv_rms_f64(b2_f64, off, hidden);
+            std::vector<double> s_row(static_cast<size_t>(hidden));
+            for (int i = 0; i < hidden; ++i) {
+                const double w1 = static_cast<double>(__bfloat162float(h_w1_bf16[i]));
+                const double w2 = static_cast<double>(h_w2_f32[i]);
+                s_row[i] = (b1_f64[off + i] * inv1 * w1) + (b2_f64[off + i] * inv2 * w2);
+            }
+            const double inv_post = row_inv_rms_f64(s_row, 0U, hidden);
+            for (int i = 0; i < hidden; ++i) {
+                const double wp = static_cast<double>(__half2float(h_wp_f16[i]));
+                ref_x[off + i] =
+                    (static_cast<double>(h_x0[off + i]) + (s_row[i] * inv_post * wp)) * sc_val;
+            }
+        }
+
+        DevBuf<float> d_x(h_x0);
+        DevBuf<__nv_bfloat16> d_b1(h_b1);
+        const DevBuf<__nv_bfloat16> d_b2(h_b2);
+        const DevBuf<__nv_bfloat16> d_w1(h_w1_bf16);
+        const DevBuf<float> d_w2(h_w2_f32);
+        const DevBuf<__half> d_wp(h_wp_f16);
+        const DevBuf<__half> d_sc(h_sc_f16);
+        const DevBuf<__nv_bfloat16> d_wn(h_wn_bf16);
+        DevBuf<__nv_bfloat16> d_next(total);
+
+        // Mode 1: without next_input_w / next_out.
+        const ParallelFfnMergeParams p_no_next{
+            .x_residual_f32 = d_x.ptr,
+            .h_branch_1 = d_b1.ptr,
+            .h_branch_2 = d_b2.ptr,
+            .w_post_1 = d_w1.ptr,
+            .w_post_2 = d_w2.ptr,
+            .w_post_ffw = d_wp.ptr,
+            .layer_scalar = d_sc.ptr,
+            .next_input_w = nullptr,
+            .next_out = nullptr,
+            .rows = kRows,
+            .hidden_dim = hidden,
+            .eps = kEps,
+            .w_post_1_dtype = WarpElemDType::BF16,
+            .w_post_2_dtype = WarpElemDType::F32,
+            .w_post_ffw_dtype = WarpElemDType::F16,
+            .layer_scalar_dtype = WarpElemDType::F16,
+            .next_input_w_dtype = WarpElemDType::BF16,
+        };
+        ASSERT_EQ(parallel_ffn_merge_residual_scale_next_norm(p_no_next, st.handle), WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+        EXPECT_LT(compute_rel_l2(d_x.download(), ref_x), 1.0e-6) << "no_next hidden=" << hidden;
+
+        // Mode 2: with next_input_w / next_out (separate buffer AND aliased to h_branch_1).
+        for (const bool alias_b1 : {false, true}) {
+            d_x.upload(h_x0);
+            d_b1.upload(h_b1);
+            d_next.fill_sentinel();
+            ParallelFfnMergeParams p_next = p_no_next;
+            p_next.next_input_w = d_wn.ptr;
+            p_next.next_input_w_dtype = WarpElemDType::BF16;
+            p_next.next_out = alias_b1 ? d_b1.ptr : d_next.ptr;
+            ASSERT_EQ(parallel_ffn_merge_residual_scale_next_norm(p_next, st.handle), WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+            EXPECT_LT(compute_rel_l2(d_x.download(), ref_x), 1.0e-6)
+                << "next hidden=" << hidden << " alias=" << alias_b1;
+            const auto got_next = alias_b1 ? d_b1.download() : d_next.download();
+            EXPECT_LE(max_rmsnorm_bf16_ulp(got_next, ref_x, h_wn_bf16, kRows, hidden, true), 1U)
+                << "next hidden=" << hidden << " alias=" << alias_b1;
+        }
+
+        // Mode 3: Gate C agreement vs standalone 4-kernel BF16 chain at hidden == 2816.
+        if (hidden == 2816) {
+            const DevBuf<__nv_bfloat16> d_w2_b(h_w2_bf16);
+            const DevBuf<__nv_bfloat16> d_wp_b(h_wp_bf16);
+            const DevBuf<__nv_bfloat16> d_sc_b(h_sc_bf16);
+            DevBuf<float> d_x_fused(h_x0);
+            DevBuf<float> d_x_stand(h_x0);
+            DevBuf<__nv_bfloat16> d_n1(total);
+            DevBuf<__nv_bfloat16> d_n2(total);
+            DevBuf<__nv_bfloat16> d_next_fused(total);
+            DevBuf<__nv_bfloat16> d_next_stand(total);
+            d_b1.upload(h_b1);
+            d_n1.fill_sentinel();
+            d_n2.fill_sentinel();
+            d_next_fused.fill_sentinel();
+            d_next_stand.fill_sentinel();
+
+            const ParallelFfnMergeParams p_bf16{
+                .x_residual_f32 = d_x_fused.ptr,
+                .h_branch_1 = d_b1.ptr,
+                .h_branch_2 = d_b2.ptr,
+                .w_post_1 = d_w1.ptr,
+                .w_post_2 = d_w2_b.ptr,
+                .w_post_ffw = d_wp_b.ptr,
+                .layer_scalar = d_sc_b.ptr,
+                .next_input_w = d_wn.ptr,
+                .next_out = d_next_fused.ptr,
+                .rows = kRows,
+                .hidden_dim = hidden,
+                .eps = kEps,
+                .w_post_1_dtype = WarpElemDType::BF16,
+                .w_post_2_dtype = WarpElemDType::BF16,
+                .w_post_ffw_dtype = WarpElemDType::BF16,
+                .layer_scalar_dtype = WarpElemDType::BF16,
+                .next_input_w_dtype = WarpElemDType::BF16,
+            };
+            ASSERT_EQ(parallel_ffn_merge_residual_scale_next_norm(p_bf16, st.handle), WARP_OK);
+
+            ASSERT_EQ(rmsnorm_bf16_to_bf16(d_b1.ptr, d_w1.ptr, WarpElemDType::BF16, true, d_n1.ptr,
+                                           kRows, hidden, kEps, st.handle),
+                      WARP_OK);
+            ASSERT_EQ(rmsnorm_bf16_to_bf16(d_b2.ptr, d_w2_b.ptr, WarpElemDType::BF16, true,
+                                           d_n2.ptr, kRows, hidden, kEps, st.handle),
+                      WARP_OK);
+            ASSERT_EQ(residual_add_bf16(d_n1.ptr, d_n2.ptr, kRows, hidden, st.handle), WARP_OK);
+            ASSERT_EQ(residual_add_rmsnorm_scale_next_norm(
+                          d_x_stand.ptr, d_n1.ptr, d_wp_b.ptr, WarpElemDType::BF16, d_sc_b.ptr,
+                          WarpElemDType::BF16, d_wn.ptr, WarpElemDType::BF16, d_next_stand.ptr,
+                          kRows, hidden, kEps, st.handle),
+                      WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+
+            const auto xf = d_x_fused.download();
+            const auto xs = d_x_stand.download();
+            const std::vector<double> xs_f64(xs.begin(), xs.end());
+            EXPECT_LT(compute_rel_l2(xf, xs_f64), 5.0e-3);
+        }
+    }
+
+    // PdlScope + CUDA Graph capture bit-exactness chaining entry -> merge at hidden = 2816.
+    {
+        constexpr int64_t kRows = 2LL;
+        constexpr int kHidden = 2816;
+        const size_t total = static_cast<size_t>(kRows * kHidden);
+        const auto h_x0 = make_rand_f32(total, rng, -3.0F, 3.0F);
+        const auto h_w1 = make_rand_bf16(kHidden, rng, 0.3F, 1.8F);
+        const auto h_w2 = make_rand_bf16(kHidden, rng, 0.3F, 1.8F);
+        const auto h_wr = make_rand_f32(kHidden, rng, 0.5F, 1.5F);
+        const std::vector<__nv_bfloat16> h_sc = {f64_to_bf16(0.5)};
+
+        const DevBuf<__nv_bfloat16> d_w1(h_w1);
+        const DevBuf<__nv_bfloat16> d_w2(h_w2);
+        const DevBuf<float> d_wr(h_wr);
+        const DevBuf<__nv_bfloat16> d_sc(h_sc);
+        DevBuf<float> d_x(h_x0);
+        DevBuf<__nv_bfloat16> d_o1(total);
+        DevBuf<__nv_bfloat16> d_o2(total);
+        DevBuf<__nv_bfloat16> d_or(total);
+        DevBuf<__nv_bfloat16> d_next(total);
+
+        auto run_chain = [&](cudaStream_t stream) {
+            const warp::PdlScope scope;
+            const ParallelFfnInputsF32Params pin{
+                .x_residual_f32 = d_x.ptr,
+                .w_pre_ffw_1 = d_w1.ptr,
+                .w_pre_ffw_1_dtype = WarpElemDType::BF16,
+                .w_pre_ffw_2 = d_w2.ptr,
+                .w_pre_ffw_2_dtype = WarpElemDType::BF16,
+                .w_router_scale = d_wr.ptr,
+                .w_router_scale_dtype = WarpElemDType::F32,
+                .out_pre_ffw_1 = d_o1.ptr,
+                .out_pre_ffw_2 = d_o2.ptr,
+                .out_router_bf16 = d_or.ptr,
+                .rows = kRows,
+                .hidden_dim = kHidden,
+                .eps = kEps,
+                .weight_offset = 0.0F,
+            };
+            ASSERT_EQ(parallel_ffn_inputs_f32(pin, stream), WARP_OK);
+            const ParallelFfnMergeParams pm{
+                .x_residual_f32 = d_x.ptr,
+                .h_branch_1 = d_o1.ptr,
+                .h_branch_2 = d_o2.ptr,
+                .w_post_1 = d_w1.ptr,
+                .w_post_2 = d_w2.ptr,
+                .w_post_ffw = d_w1.ptr,
+                .layer_scalar = d_sc.ptr,
+                .next_input_w = d_w2.ptr,
+                .next_out = d_next.ptr,
+                .rows = kRows,
+                .hidden_dim = kHidden,
+                .eps = kEps,
+                .w_post_1_dtype = WarpElemDType::BF16,
+                .w_post_2_dtype = WarpElemDType::BF16,
+                .w_post_ffw_dtype = WarpElemDType::BF16,
+                .layer_scalar_dtype = WarpElemDType::BF16,
+                .next_input_w_dtype = WarpElemDType::BF16,
+            };
+            ASSERT_EQ(parallel_ffn_merge_residual_scale_next_norm(pm, stream), WARP_OK);
+        };
+
+        d_o1.fill_sentinel();
+        d_o2.fill_sentinel();
+        d_or.fill_sentinel();
+        d_next.fill_sentinel();
+        run_chain(st.handle);
+        ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+        const auto eager_x = d_x.download();
+        const auto eager_r = d_or.download();
+        const auto eager_n = d_next.download();
+
+        d_x.upload(h_x0);
+        d_o1.fill_sentinel();
+        d_o2.fill_sentinel();
+        d_or.fill_sentinel();
+        d_next.fill_sentinel();
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ASSERT_EQ(cudaStreamBeginCapture(st.handle, cudaStreamCaptureModeThreadLocal), cudaSuccess);
+        run_chain(st.handle);
+        ASSERT_EQ(cudaStreamEndCapture(st.handle, &graph), cudaSuccess);
+        ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0ULL), cudaSuccess);
+        ASSERT_EQ(cudaGraphLaunch(exec, st.handle), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+
+        const auto graph_x = d_x.download();
+        const auto graph_r = d_or.download();
+        const auto graph_n = d_next.download();
+        EXPECT_EQ(std::memcmp(eager_x.data(), graph_x.data(), total * sizeof(float)), 0);
+        EXPECT_EQ(std::memcmp(eager_r.data(), graph_r.data(), total * sizeof(__nv_bfloat16)), 0);
+        EXPECT_EQ(std::memcmp(eager_n.data(), graph_n.data(), total * sizeof(__nv_bfloat16)), 0);
+        ASSERT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+        ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    }
+}
+
+TEST(ElementwiseGpuTest, ParallelFfnNegativeGuardsLeaveSentinelsUntouched) {
+    StreamGuard st;
+    constexpr int kHidden = 64;
+    DevBuf<float> d_x(kHidden);
+    DevBuf<__nv_bfloat16> d_b(kHidden);
+    DevBuf<__nv_bfloat16> d_o1(kHidden);
+    DevBuf<__nv_bfloat16> d_o2(kHidden);
+    DevBuf<__nv_bfloat16> d_or(kHidden);
+    DevBuf<__nv_bfloat16> d_next(kHidden);
+
+    d_x.fill_sentinel();
+    d_o1.fill_sentinel();
+    d_o2.fill_sentinel();
+    d_or.fill_sentinel();
+    d_next.fill_sentinel();
+    const auto x_before = d_x.download();
+    const auto o1_before = d_o1.download();
+    const auto o2_before = d_o2.download();
+    const auto or_before = d_or.download();
+    const auto next_before = d_next.download();
+
+    const ParallelFfnInputsF32Params ok_in{
+        .x_residual_f32 = d_x.ptr,
+        .w_pre_ffw_1 = d_b.ptr,
+        .w_pre_ffw_1_dtype = WarpElemDType::BF16,
+        .w_pre_ffw_2 = d_b.ptr,
+        .w_pre_ffw_2_dtype = WarpElemDType::BF16,
+        .w_router_scale = d_b.ptr,
+        .w_router_scale_dtype = WarpElemDType::BF16,
+        .out_pre_ffw_1 = d_o1.ptr,
+        .out_pre_ffw_2 = d_o2.ptr,
+        .out_router_bf16 = d_or.ptr,
+        .rows = 1LL,
+        .hidden_dim = kHidden,
+        .eps = kEps,
+        .weight_offset = 0.0F,
+    };
+    const ParallelFfnMergeParams ok_m{
+        .x_residual_f32 = d_x.ptr,
+        .h_branch_1 = d_b.ptr,
+        .h_branch_2 = d_b.ptr,
+        .w_post_1 = d_b.ptr,
+        .w_post_2 = d_b.ptr,
+        .w_post_ffw = d_b.ptr,
+        .layer_scalar = d_b.ptr,
+        .next_input_w = nullptr,
+        .next_out = nullptr,
+        .rows = 1LL,
+        .hidden_dim = kHidden,
+        .eps = kEps,
+        .w_post_1_dtype = WarpElemDType::BF16,
+        .w_post_2_dtype = WarpElemDType::BF16,
+        .w_post_ffw_dtype = WarpElemDType::BF16,
+        .layer_scalar_dtype = WarpElemDType::BF16,
+        .next_input_w_dtype = WarpElemDType::BF16,
+    };
+
+    {
+        auto p = ok_in;
+        p.x_residual_f32 = nullptr;
+        EXPECT_EQ(parallel_ffn_inputs_f32(p, st.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = ok_in;
+        p.out_router_bf16 = nullptr;
+        EXPECT_EQ(parallel_ffn_inputs_f32(p, st.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = ok_in;
+        p.w_router_scale_dtype = static_cast<WarpElemDType>(99U);
+        EXPECT_EQ(parallel_ffn_inputs_f32(p, st.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = ok_in;
+        p.rows = 0LL;
+        EXPECT_EQ(parallel_ffn_inputs_f32(p, st.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = ok_in;
+        p.eps = -1.0F;
+        EXPECT_EQ(parallel_ffn_inputs_f32(p, st.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = ok_in;
+        p.weight_offset = std::numeric_limits<float>::quiet_NaN();
+        EXPECT_EQ(parallel_ffn_inputs_f32(p, st.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = ok_m;
+        p.h_branch_2 = nullptr;
+        EXPECT_EQ(parallel_ffn_merge_residual_scale_next_norm(p, st.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = ok_m;
+        p.layer_scalar = nullptr;
+        EXPECT_EQ(parallel_ffn_merge_residual_scale_next_norm(p, st.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = ok_m;
+        p.next_input_w = d_b.ptr; // next_out still null -> mismatch
+        EXPECT_EQ(parallel_ffn_merge_residual_scale_next_norm(p, st.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = ok_m;
+        p.next_out = d_next.ptr; // next_input_w still null -> mismatch
+        EXPECT_EQ(parallel_ffn_merge_residual_scale_next_norm(p, st.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = ok_m;
+        p.next_input_w = d_b.ptr;
+        p.next_out = d_next.ptr;
+        p.next_input_w_dtype = static_cast<WarpElemDType>(99U);
+        EXPECT_EQ(parallel_ffn_merge_residual_scale_next_norm(p, st.handle), WARP_ERR_INVALID_ARG);
+    }
+    {
+        auto p = ok_m;
+        p.hidden_dim = 0;
+        EXPECT_EQ(parallel_ffn_merge_residual_scale_next_norm(p, st.handle), WARP_ERR_INVALID_ARG);
+    }
+
+    ASSERT_EQ(cudaStreamSynchronize(st.handle), cudaSuccess);
+    const auto x_after = d_x.download();
+    const auto o1_after = d_o1.download();
+    const auto o2_after = d_o2.download();
+    const auto or_after = d_or.download();
+    const auto next_after = d_next.download();
+    EXPECT_EQ(std::memcmp(x_before.data(), x_after.data(), kHidden * sizeof(float)), 0);
+    EXPECT_EQ(std::memcmp(o1_before.data(), o1_after.data(), kHidden * sizeof(__nv_bfloat16)), 0);
+    EXPECT_EQ(std::memcmp(o2_before.data(), o2_after.data(), kHidden * sizeof(__nv_bfloat16)), 0);
+    EXPECT_EQ(std::memcmp(or_before.data(), or_after.data(), kHidden * sizeof(__nv_bfloat16)), 0);
+    EXPECT_EQ(std::memcmp(next_before.data(), next_after.data(), kHidden * sizeof(__nv_bfloat16)),
+              0);
 }
 
 } // namespace

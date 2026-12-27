@@ -222,6 +222,12 @@ bind_moe_align_workspace(void* scratch_base, size_t scratch_bytes,
                                                           int64_t hidden_size, float eps,
                                                           cudaStream_t stream) noexcept;
 
+// FP32-residual overload preserving full FP32 residual precision prior to router projection.
+[[nodiscard]] warp_status_t
+moe_router_prenorm_scale_f32(const float* x_f32, const void* router_scale,
+                             MoeScaleDtype scale_dtype, __nv_bfloat16* out_bf16, int64_t m,
+                             int32_t hidden_size, float eps, cudaStream_t stream) noexcept;
+
 // FP32 full-expert softmax -> deterministic top-K (lowest expert_id tie-break) -> optional renorm
 // (always applied for PreNormScaledSoftmax; controlled by norm_topk_prob for SoftmaxTopK) ->
 // optional post-renorm multiplication by per_expert_scale[topk_idx].

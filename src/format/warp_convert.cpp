@@ -381,6 +381,9 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
     if (inputs.experts_size > 0ULL) {
         footprint[std::string(kSectionExperts)] = inputs.experts_size;
     }
+    if (inputs.drafter_mtp_size > 0ULL) {
+        footprint[std::string(kSectionDrafterMtp)] = inputs.drafter_mtp_size;
+    }
 
     nlohmann::json meta_json{
         {"schema_version", 1},
@@ -399,6 +402,9 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
         {"tokenizer_config", std::move(inputs.tokenizer_config)},
         {"chat_template", std::move(inputs.chat_template)},
     };
+    if (inputs.drafter_mtp_size > 0ULL) {
+        meta_json["drafter"] = std::move(inputs.drafter_meta);
+    }
     if (readout_plan.has_value()) {
         meta_json["readout_temperature"] = readout_plan->temperature;
         meta_json["readout_protocol"] = readout_plan->protocol;
@@ -421,8 +427,9 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
         "failed to converge meta footprint byte size to fixed point");
 }
 
-struct QuantizedDensePlanSpec {
+struct QuantizedPlanSpec {
     std::string name;
+    std::string_view section = "dense";
     WarpCodec codec = WarpCodec::INT4_SYM_G32;
     uint64_t rows = 0;
     uint64_t cols = 0;
@@ -437,7 +444,7 @@ struct QuantizedDensePlanSpec {
     int32_t layer_index = -1;
 };
 
-Result<PlannedTensor> build_quantized_dense_plan(QuantizedDensePlanSpec spec, uint64_t& cursor) {
+Result<PlannedTensor> build_quantized_plan(QuantizedPlanSpec spec, uint64_t& cursor) {
     uint64_t codes_offset = 0;
     uint64_t codes_end = 0;
     if (!checked_round_up_u64(cursor, kWarpPlaneAlign, codes_offset) ||
@@ -456,7 +463,7 @@ Result<PlannedTensor> build_quantized_dense_plan(QuantizedDensePlanSpec spec, ui
 
     PlannedTensor planned;
     planned.desc.name = std::move(spec.name);
-    planned.desc.section = "dense";
+    planned.desc.section = std::string(spec.section);
     planned.desc.codec = spec.codec;
     planned.desc.shape = {spec.rows, spec.cols};
     planned.desc.data_offset = codes_offset;
@@ -710,7 +717,7 @@ Result<bool> append_dense_passthroughs(const SafetensorsCheckpoint& ckpt,
 
 Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
                                        const std::vector<SliceSpec>& slices, uint64_t& cursor,
-                                       int32_t layer_index) {
+                                       int32_t layer_index, std::string_view section) {
     auto col_res = collect_2d_linear_slices(ckpt, name, slices);
     if (!col_res.ok()) {
         return Result<PlannedTensor>::failure(std::move(col_res.error));
@@ -732,9 +739,10 @@ Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt, const 
         return Result<PlannedTensor>::failure("INT4_SYM_G32 size overflow for '" + name + "'");
     }
 
-    return build_quantized_dense_plan(
-        QuantizedDensePlanSpec{
+    return build_quantized_plan(
+        QuantizedPlanSpec{
             .name = name,
+            .section = section,
             .codec = WarpCodec::INT4_SYM_G32,
             .rows = col.total_n,
             .cols = col.shared_k,
@@ -753,7 +761,7 @@ Result<PlannedTensor> plan_int4_tensor(const SafetensorsCheckpoint& ckpt, const 
 
 Result<PlannedTensor> plan_mxfp8_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
                                         std::string_view src_name, uint64_t& cursor,
-                                        int32_t layer_index) {
+                                        int32_t layer_index, std::string_view section) {
     const TensorInfo* info = ckpt.find(src_name);
     if (info == nullptr) {
         return Result<PlannedTensor>::failure(
@@ -781,9 +789,10 @@ Result<PlannedTensor> plan_mxfp8_tensor(const SafetensorsCheckpoint& ckpt, const
         return Result<PlannedTensor>::failure("MXFP8 size overflow for '" + name + "'");
     }
 
-    return build_quantized_dense_plan(
-        QuantizedDensePlanSpec{
+    return build_quantized_plan(
+        QuantizedPlanSpec{
             .name = name,
+            .section = section,
             .codec = WarpCodec::MXFP8,
             .rows = rows,
             .cols = cols,
@@ -802,7 +811,7 @@ Result<PlannedTensor> plan_mxfp8_tensor(const SafetensorsCheckpoint& ckpt, const
 
 Result<PlannedTensor> plan_fp8_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
                                       const std::vector<SliceSpec>& slices, uint64_t& cursor,
-                                      int32_t layer_index) {
+                                      int32_t layer_index, std::string_view section) {
     auto col_res = collect_2d_linear_slices(ckpt, name, slices);
     if (!col_res.ok()) {
         return Result<PlannedTensor>::failure(std::move(col_res.error));
@@ -820,9 +829,10 @@ Result<PlannedTensor> plan_fp8_tensor(const SafetensorsCheckpoint& ckpt, const s
         return Result<PlannedTensor>::failure("FP8 size overflow for '" + name + "'");
     }
 
-    return build_quantized_dense_plan(
-        QuantizedDensePlanSpec{
+    return build_quantized_plan(
+        QuantizedPlanSpec{
             .name = name,
+            .section = section,
             .codec = WarpCodec::FP8,
             .rows = col.total_n,
             .cols = col.shared_k,
@@ -839,7 +849,7 @@ Result<PlannedTensor> plan_fp8_tensor(const SafetensorsCheckpoint& ckpt, const s
 
 Result<PlannedTensor> plan_nvfp4_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
                                         const std::vector<SliceSpec>& slices, uint64_t& cursor,
-                                        int32_t layer_index) {
+                                        int32_t layer_index, std::string_view section) {
     auto col_res = collect_2d_linear_slices(ckpt, name, slices);
     if (!col_res.ok()) {
         return Result<PlannedTensor>::failure(std::move(col_res.error));
@@ -858,9 +868,10 @@ Result<PlannedTensor> plan_nvfp4_tensor(const SafetensorsCheckpoint& ckpt, const
         return Result<PlannedTensor>::failure("NVFP4_PLANES size overflow for '" + name + "'");
     }
 
-    return build_quantized_dense_plan(
-        QuantizedDensePlanSpec{
+    return build_quantized_plan(
+        QuantizedPlanSpec{
             .name = name,
+            .section = section,
             .codec = WarpCodec::NVFP4_PLANES,
             .rows = col.total_n,
             .cols = col.shared_k,
@@ -1024,6 +1035,9 @@ std::optional<bool> parse_string_option_flag(std::string_view arg,
     if (arg == "--expert-profile") {
         return require_path_arg(arg, args, index, result, cfg.expert_profile_path);
     }
+    if (arg == "--drafter-dir") {
+        return require_path_arg(arg, args, index, result, cfg.drafter_dir);
+    }
     if (arg == "--model-id") {
         return require_non_empty_arg(arg, args, index, result, cfg.model_id);
     }
@@ -1032,6 +1046,12 @@ std::optional<bool> parse_string_option_flag(std::string_view arg,
     }
     if (arg == "--upstream-revision") {
         return require_non_empty_arg(arg, args, index, result, cfg.upstream_revision);
+    }
+    if (arg == "--drafter-repo") {
+        return require_non_empty_arg(arg, args, index, result, cfg.drafter_repo);
+    }
+    if (arg == "--drafter-revision") {
+        return require_non_empty_arg(arg, args, index, result, cfg.drafter_revision);
     }
     return std::nullopt;
 }
@@ -1153,6 +1173,9 @@ std::string_view convert_cli_usage() noexcept {
            "  --upstream-repo <repo>     Upstream Hugging Face repo id override\n"
            "  --upstream-revision <rev>  Upstream Hugging Face revision override\n"
            "  --mxfp8-lm-head            Emit untied MXFP8 (VEC32_UE8M0) lm_head in dense\n"
+           "  --drafter-dir <path>       Optional HF assistant directory for drafter/mtp section\n"
+           "  --drafter-repo <repo>      Upstream Hugging Face repo id override for drafter\n"
+           "  --drafter-revision <rev>   Upstream Hugging Face revision override for drafter\n"
            "  --calibration-dir <dir>    Directory containing per-layer calibration Hessians\n"
            "  --expert-profile <path>    Optional MoE profile (.prof or .json) for experts.prof\n"
            "  --nvfp4-method <method>    NVFP4 method: "
@@ -1235,6 +1258,30 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
     }
     detail::LayoutPlan& layout = *layout_res.value;
 
+    std::optional<SafetensorsCheckpoint> drafter_ckpt;
+    if (!options.drafter_dir.empty()) {
+        if (std::error_code ec; !std::filesystem::is_directory(options.drafter_dir, ec)) {
+            return Result<ConvertSummary>::failure(
+                "drafter_dir does not exist or is not a directory: '" +
+                options.drafter_dir.string() + "'");
+        }
+        auto dckpt_res = SafetensorsCheckpoint::open(options.drafter_dir);
+        if (!dckpt_res.ok()) {
+            return Result<ConvertSummary>::failure(std::move(dckpt_res.error));
+        }
+        drafter_ckpt.emplace(std::move(*dckpt_res.value));
+        drafter_ckpt->advise_sequential();
+
+        size_t drafter_quantized = 0U;
+        auto drafter_res = detail::plan_drafter_mtp(options, arch_id, *drafter_ckpt, meta_inputs,
+                                                    drafter_quantized);
+        if (!drafter_res.ok()) {
+            return Result<ConvertSummary>::failure(std::move(drafter_res.error));
+        }
+        layout.quantized_tensors += drafter_quantized;
+        layout.drafter_plan = std::move(*drafter_res.value);
+    }
+
     if (auto cal_res =
             detail::calibrate_backend_global_scales(options, ckpt, layout, quant_backend);
         !cal_res.ok()) {
@@ -1243,14 +1290,20 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
 
     WarpTensorIndex tensor_index;
     tensor_index.schema_version = 1U;
-    tensor_index.tensors.reserve((layout.readout_plan.has_value() ? 2U : 1U) +
-                                 layout.dense_plan.size());
+    tensor_index.tensors.reserve(
+        (layout.readout_plan.has_value() ? 2U : 1U) + layout.dense_plan.size() +
+        (layout.drafter_plan.has_value() ? layout.drafter_plan->tensors.size() : 0U));
     if (layout.readout_plan.has_value()) {
         tensor_index.tensors.push_back(layout.readout_plan->tensor.desc);
     }
     tensor_index.tensors.push_back(layout.embed_plan.desc);
     for (const detail::PlannedTensor& pt : layout.dense_plan) {
         tensor_index.tensors.push_back(pt.desc);
+    }
+    if (layout.drafter_plan.has_value()) {
+        for (const detail::PlannedTensor& pt : layout.drafter_plan->tensors) {
+            tensor_index.tensors.push_back(pt.desc);
+        }
     }
     const std::string tensor_index_text = serialize_tensor_index(tensor_index);
 
@@ -1267,6 +1320,10 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
         meta_inputs.experts_prof_size = static_cast<uint64_t>(layout.moe_plan->prof_bytes.size());
         meta_inputs.experts_size = layout.moe_plan->layout.total_experts_bytes;
     }
+    if (layout.drafter_plan.has_value()) {
+        meta_inputs.drafter_mtp_size = layout.drafter_plan->section_size;
+        meta_inputs.drafter_meta = layout.drafter_plan->meta_json;
+    }
     auto meta_text_res =
         detail::build_meta_json(options, model_id, meta_inputs, layout.readout_plan);
     if (!meta_text_res.ok()) {
@@ -1278,8 +1335,10 @@ Result<ConvertSummary> convert_hf_to_warp(const ConvertOptions& options,
         .tokenizer_bytes = meta_inputs.tokenizer_bytes,
         .tensor_index_text = tensor_index_text,
     };
-    auto summary_res =
-        detail::stream_warp_sections(options, arch_id, ckpt, meta_sections, layout, quant_backend);
+    const SafetensorsCheckpoint* drafter_ckpt_ptr =
+        drafter_ckpt.has_value() ? &(*drafter_ckpt) : nullptr;
+    auto summary_res = detail::stream_warp_sections(options, arch_id, ckpt, meta_sections, layout,
+                                                    quant_backend, drafter_ckpt_ptr);
     if (!summary_res.ok()) {
         return Result<ConvertSummary>::failure(std::move(summary_res.error));
     }

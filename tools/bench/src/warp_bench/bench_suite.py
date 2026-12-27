@@ -43,12 +43,16 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
         l2_baseline="l2_gemma4_12b.json",
         l3_baseline="l3_gemma4_12b.json",
         # All chat L3 cases use unique cold-nonce prompts without an HTTP cache-clear endpoint;
-        # disable prefix caching so dead nonces do not accumulate across cases (matching L2's
-        # per-pass warp_cache_clear and the v0.1 L3 baseline).
-        l3_server_args=("--disable-prefix-cache",),
+        # disable prefix caching so dead nonces do not accumulate across cases, and disable
+        # speculative decoding so a bundled drafter/mtp section does not regress v0.1 VRAM by +346 MiB.
+        l3_server_args=("--disable-prefix-cache", "--speculative", "disabled"),
     ),
     "gemma4:26b-a4b-it-qat": ModelBenchSpec(
         slug="gemma4_26b",
+        l2_baseline="l2_gemma4_26b.json",
+        l3_baseline="l3_gemma4_26b.json",
+        # Match bench_l2.cu's kL2Gemma26bMaxBatch = 2 so KV headroom goes to VA_MoE hot experts.
+        l3_server_args=("--disable-prefix-cache", "--max-batch", "2"),
     ),
     "pplx-decider:4b": ModelBenchSpec(
         slug="pplx_decider_4b",

@@ -57,6 +57,24 @@ struct AttnPrepAppendParams {
     AttnLayerConfig cfg{};
 };
 
+// Q-only per-head preparation (zero VA_KV reads/writes): applies direct (weight_offset + w)
+// per-head FP32 RMSNorm (or unweighted RMSNorm when q_norm_w == nullptr) and NeoX RoPE/p-RoPE.
+// Supports head_dim in {64, 128, 256, 512}. q_out is tightly packed [total_rows, n_head, head_dim]
+// and may alias q_src when q_in_row_stride is tightly packed (or total_rows == 1).
+struct AttnPrepQOnlyParams {
+    const __nv_bfloat16* q_src = nullptr;
+    int64_t q_in_row_stride = 0LL; // 0 -> tightly packed (n_head * head_dim)
+    __nv_bfloat16* q_out = nullptr;
+    const __nv_bfloat16* q_norm_w = nullptr; // nullptr -> unweighted RMSNorm
+    float eps = 1.0e-6F;
+    float weight_offset = 0.0F;
+    warp::kernels::RopeTab rope_tab{};
+    int total_rows = 0;
+    const int32_t* d_positions = nullptr;
+    int n_head = 0;
+    int head_dim = 0;
+};
+
 struct AttnPrefillParams {
     const __nv_bfloat16* q = nullptr;
     __nv_bfloat16* out = nullptr;
@@ -146,6 +164,9 @@ struct AttnNonPagedParams {
 
 [[nodiscard]] warp_status_t attn_prep_and_kv_append_bf16(const AttnPrepAppendParams& params,
                                                          cudaStream_t stream) noexcept;
+
+[[nodiscard]] warp_status_t attn_prep_q_only_bf16(const AttnPrepQOnlyParams& params,
+                                                  cudaStream_t stream) noexcept;
 
 [[nodiscard]] warp_status_t attn_prefill_paged_bf16(const AttnPrefillParams& params,
                                                     cudaStream_t stream) noexcept;

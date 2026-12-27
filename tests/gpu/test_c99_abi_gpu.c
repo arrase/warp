@@ -993,6 +993,43 @@ static int test_pplx_classify_ram_parking_and_coexistence(warp_engine_t* eng, in
         check_status("coexist_models_query", warp_models_query(eng, infos, 4U, &count), WARP_OK);
     failures += check_cond("coexist_count_2", count == 2U);
 
+    /* 1b) Active DRY_RUN rejection for unsupported speculative modes on stateless pplx-decider. */
+    {
+        warp_model_config_t spec_cfg;
+        warp_model_load_result_t spec_res;
+
+        (void)memset(&spec_cfg, 0, sizeof(spec_cfg));
+        spec_cfg.struct_size = (uint32_t)sizeof(spec_cfg);
+        spec_cfg.flags = WARP_MODEL_FLAG_DRY_RUN;
+        spec_cfg.model_id = K_PPLX_MODEL_ID;
+        spec_cfg.model_path = NULL;
+        spec_cfg.max_batch = 1U;
+        spec_cfg.max_context_tokens = 4096U;
+        spec_cfg.target_residency = (uint32_t)WARP_TARGET_RESIDENCY_VRAM_ACTIVE;
+        spec_cfg.kv_codec = (uint32_t)WARP_KV_CODEC_AUTO;
+        spec_cfg.priority = (uint32_t)WARP_MODEL_PRIORITY_P0_SYSTEM1;
+
+        spec_cfg.speculative = (uint32_t)WARP_SPECULATIVE_ENABLED;
+        (void)memset(&spec_res, 0, sizeof(spec_res));
+        spec_res.struct_size = (uint32_t)sizeof(spec_res);
+        failures += check_status("pplx_dry_run_reject_spec_enabled",
+                                 warp_model_load(eng, &spec_cfg, &spec_res), WARP_ERR_UNSUPPORTED);
+        failures += check_cond("pplx_dry_run_spec_enabled_reason",
+                               spec_res.feasible == 0U &&
+                                   spec_res.feasibility.infeasible_reason ==
+                                       (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE);
+
+        spec_cfg.speculative = (uint32_t)WARP_SPECULATIVE_SUFFIX_ONLY;
+        (void)memset(&spec_res, 0, sizeof(spec_res));
+        spec_res.struct_size = (uint32_t)sizeof(spec_res);
+        failures += check_status("pplx_dry_run_reject_spec_suffix",
+                                 warp_model_load(eng, &spec_cfg, &spec_res), WARP_ERR_UNSUPPORTED);
+        failures += check_cond("pplx_dry_run_spec_suffix_reason",
+                               spec_res.feasible == 0U &&
+                                   spec_res.feasibility.infeasible_reason ==
+                                       (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE);
+    }
+
     /* 2) Run baseline classify pass and capture exact FP32 logits. */
     failures += run_pplx_classify_once(eng, efd, 8001ULL, baseline);
 
@@ -1584,7 +1621,8 @@ static int test_phase13_governor_dry_run_and_hot_reconfig(warp_engine_t* eng, in
     failures += check_cond(
         "p13_model_info_per_arena_fields",
         count == 1U && info_before.kv_codec == (uint32_t)WARP_KV_CODEC_BF16 &&
-            info_before.speculative == (uint32_t)WARP_SPECULATIVE_DISABLED &&
+            (info_before.speculative == (uint32_t)WARP_SPECULATIVE_ENABLED ||
+             info_before.speculative == (uint32_t)WARP_SPECULATIVE_DISABLED) &&
             info_before.priority == (uint32_t)WARP_MODEL_PRIORITY_P1 &&
             info_before.prefix_cache_enabled == 1U && info_before.cuda_graphs_enabled == 1U &&
             info_before.vram_weights_bytes > 0ULL && info_before.vram_kv_budget_bytes > 0ULL &&
@@ -1675,25 +1713,54 @@ static int test_phase13_governor_dry_run_and_hot_reconfig(warp_engine_t* eng, in
                                        (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC);
 
         dry_cfg.kv_codec = (uint32_t)WARP_KV_CODEC_AUTO;
-        dry_cfg.speculative = (uint32_t)WARP_SPECULATIVE_ENABLED;
-        (void)memset(&dry_res, 0, sizeof(dry_res));
-        dry_res.struct_size = (uint32_t)sizeof(dry_res);
-        failures += check_status("p13_dry_run_reject_spec_enabled",
-                                 warp_model_load(eng, &dry_cfg, &dry_res), WARP_ERR_UNSUPPORTED);
-        failures += check_cond("p13_dry_run_spec_reason",
-                               dry_res.feasible == 0U &&
-                                   dry_res.feasibility.infeasible_reason ==
-                                       (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE);
+        if (info_before.speculative == (uint32_t)WARP_SPECULATIVE_ENABLED) {
+            dry_cfg.speculative = (uint32_t)WARP_SPECULATIVE_ENABLED;
+            (void)memset(&dry_res, 0, sizeof(dry_res));
+            dry_res.struct_size = (uint32_t)sizeof(dry_res);
+            failures += check_status("p13_dry_run_spec_enabled",
+                                     warp_model_load(eng, &dry_cfg, &dry_res), WARP_OK);
+            failures += check_cond("p13_dry_run_spec_enabled_res",
+                                   dry_res.feasible == 1U &&
+                                       dry_res.speculative == (uint32_t)WARP_SPECULATIVE_ENABLED);
 
-        dry_cfg.speculative = (uint32_t)WARP_SPECULATIVE_SUFFIX_ONLY;
+            dry_cfg.speculative = (uint32_t)WARP_SPECULATIVE_SUFFIX_ONLY;
+            (void)memset(&dry_res, 0, sizeof(dry_res));
+            dry_res.struct_size = (uint32_t)sizeof(dry_res);
+            failures += check_status("p13_dry_run_spec_suffix",
+                                     warp_model_load(eng, &dry_cfg, &dry_res), WARP_OK);
+            failures +=
+                check_cond("p13_dry_run_spec_suffix_res",
+                           dry_res.feasible == 1U &&
+                               dry_res.speculative == (uint32_t)WARP_SPECULATIVE_SUFFIX_ONLY);
+        } else {
+            dry_cfg.speculative = (uint32_t)WARP_SPECULATIVE_ENABLED;
+            (void)memset(&dry_res, 0, sizeof(dry_res));
+            dry_res.struct_size = (uint32_t)sizeof(dry_res);
+            failures +=
+                check_status("p13_dry_run_reject_spec_enabled",
+                             warp_model_load(eng, &dry_cfg, &dry_res), WARP_ERR_UNSUPPORTED);
+            failures += check_cond("p13_dry_run_spec_reason",
+                                   dry_res.feasible == 0U &&
+                                       dry_res.feasibility.infeasible_reason ==
+                                           (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE);
+
+            dry_cfg.speculative = (uint32_t)WARP_SPECULATIVE_SUFFIX_ONLY;
+            (void)memset(&dry_res, 0, sizeof(dry_res));
+            dry_res.struct_size = (uint32_t)sizeof(dry_res);
+            failures +=
+                check_status("p13_dry_run_reject_spec_suffix",
+                             warp_model_load(eng, &dry_cfg, &dry_res), WARP_ERR_UNSUPPORTED);
+            failures += check_cond("p13_dry_run_spec_suffix_reason",
+                                   dry_res.feasible == 0U &&
+                                       dry_res.feasibility.infeasible_reason ==
+                                           (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE);
+        }
+
+        dry_cfg.speculative = 99U;
         (void)memset(&dry_res, 0, sizeof(dry_res));
         dry_res.struct_size = (uint32_t)sizeof(dry_res);
-        failures += check_status("p13_dry_run_reject_spec_suffix",
-                                 warp_model_load(eng, &dry_cfg, &dry_res), WARP_ERR_UNSUPPORTED);
-        failures += check_cond("p13_dry_run_spec_suffix_reason",
-                               dry_res.feasible == 0U &&
-                                   dry_res.feasibility.infeasible_reason ==
-                                       (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE);
+        failures += check_status("p13_dry_run_reject_spec_invalid",
+                                 warp_model_load(eng, &dry_cfg, &dry_res), WARP_ERR_INVALID_ARG);
 
         /* Verify dry_run had zero side effects on model state and metrics. */
         (void)memset(&info_after, 0, sizeof(info_after));

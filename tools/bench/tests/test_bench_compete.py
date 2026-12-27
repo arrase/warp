@@ -14,15 +14,22 @@ import pytest
 
 from warp_bench import bench_compete
 from warp_bench.bench_compete import (
+    MODEL_FOOTPRINT_SPECS,
     CompeteConfig,
     EngineTarget,
     _build_request_payload,
+    _EngineRunEnv,
+    _resolve_mbu,
+    infer_model_family,
     load_engines_from_config,
     parse_engine_cli_spec,
     render_comparison_markdown,
+    resolve_scenario_plan,
     run_compete_async,
 )
-from warp_bench.nvml_helper import NvmlMonitor, NvmlSnapshot, wait_for_clean_vram
+from warp_bench.bench_serve import compute_decode_mbu_pct
+from warp_bench.nvml_helper import NullNvmlBackend, NvmlMonitor, NvmlSnapshot, wait_for_clean_vram
+from warp_bench.sse_client import KeepAliveHttpClient
 
 _MOCK_OPENAI_ENGINE_SCRIPT = """#!/usr/bin/env python3
 import http.server
@@ -291,13 +298,23 @@ def test_parse_engine_specs_and_markdown_ratio_math() -> None:
     with pytest.raises(ValueError, match="expected key=value"):
         parse_engine_cli_spec("not_a_pair")
 
-    def make_rep(name: str, tok_s: float, ttft: float, itl: float, vram: float) -> dict[str, Any]:
+    def make_rep(
+        name: str,
+        tok_s: float,
+        ttft: float,
+        itl: float,
+        vram: float,
+        *,
+        rss: float = 4000.0,
+        tau: float | None = None,
+    ) -> dict[str, Any]:
         return {
             "name": name,
             "model": "gemma4:12b-it-qat",
             "quant_label": "4bit",
             "version": "1.0",
             "vram_peak_mib": vram,
+            "rss_peak_mib": rss,
             "throttled": False,
             "parity": {"sha256": "abcdef0123456789", "excerpt": "hello"},
             "cases": [
@@ -306,9 +323,12 @@ def test_parse_engine_specs_and_markdown_ratio_math() -> None:
                     "tok_s_p50": tok_s,
                     "ttft_p50_ms": ttft,
                     "itl_p50_ms": itl,
-                    "itl_p95_ms": itl + 1.0,
+                    "itl_p95_ms": itl * 1.1,
                     "mbu_pct": 80.0,
                     "vram_peak_mib": vram,
+                    "rss_peak_mib": rss,
+                    "mean_accepted_per_step": tau,
+                    "drafter_ms_per_step": 1.5 if tau is not None else None,
                     "completion_tokens": 256,
                     "expected_completion_tokens": 256,
                     "token_count_mismatch": False,
@@ -317,10 +337,26 @@ def test_parse_engine_specs_and_markdown_ratio_math() -> None:
         }
 
     md = render_comparison_markdown(
-        [make_rep("warp", 100.0, 20.0, 10.0, 7000.0), make_rep("basalt", 50.0, 40.0, 20.0, 7000.0)],
+        [
+            make_rep("warp", 100.0, 20.0, 10.0, 7000.0, rss=3000.0),
+            make_rep("basalt", 50.0, 40.0, 20.0, 7000.0, rss=6000.0),
+        ],
         baseline_engine="basalt",
     )
-    assert "| tg256_b1 | 2.00\u00d7 | 2.00\u00d7 | 2.00\u00d7 | 1.00\u00d7 |" in md
+    assert "| tg256_b1 | 2.00\u00d7 | 2.00\u00d7 | 2.00\u00d7 | 2.00\u00d7 | 1.00\u00d7 | 0.50\u00d7 |" in md
+
+    md_spec = render_comparison_markdown(
+        [
+            make_rep("warp", 150.0, 20.0, 6.0, 7400.0, rss=3200.0, tau=3.0),
+            make_rep("basalt", 100.0, 40.0, 12.0, 7400.0, rss=6400.0, tau=2.0),
+        ],
+        baseline_engine="basalt",
+    )
+    expected_spec_row = (
+        "| tg256_b1 | 1.50\u00d7 | 2.00\u00d7 | 2.00\u00d7 | 2.00\u00d7 | 1.00\u00d7 | 0.50\u00d7 | 1.50\u00d7 |"
+    )
+    assert expected_spec_row in md_spec
+    assert "\u03c4 (tok/step)" in md_spec
 
 
 def test_extra_body_cannot_overwrite_invariants_but_overrides_optional_keys() -> None:
@@ -476,3 +512,421 @@ server.serve_forever()
     assert len({r["messages"][0]["content"] for r in pp_reqs}) == 4
     for r in pp_reqs[-2:]:
         assert len(r["messages"][0]["content"].split()) + 14 == 512
+
+
+_MOCK_SPEC_MOE_ENGINE_SCRIPT = """#!/usr/bin/env python3
+import http.server
+import json
+import signal
+import sys
+import time
+
+port = int(sys.argv[1])
+delay_ms = float(sys.argv[2])
+accepted_per_req = int(sys.argv[3])
+log_path = sys.argv[4]
+counters = {
+    "draft": 0,
+    "accepted": 0,
+    "verify": 0,
+    "suffix": 0,
+    "drafter_us": 0,
+    "moe_gpu_us": 0,
+    "moe_cpu_us": 0,
+    "moe_cold": 0,
+}
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    def log_message(self, *_args):
+        return
+    def _send(self, code, ctype, body):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(200, "application/json", b'{"status":"ok","loaded":true}')
+        elif self.path == "/metrics":
+            prom = "\\n".join([
+                f"warp_engine_spec_draft_tokens_total {counters['draft']}",
+                f"warp_engine_spec_accepted_tokens_total {counters['accepted']}",
+                f"warp_engine_spec_verify_steps_total {counters['verify']}",
+                f"warp_engine_spec_suffix_hits_total {counters['suffix']}",
+                f"warp_engine_spec_drafter_time_us_total {counters['drafter_us']}",
+                f"warp_engine_moe_gpu_time_us_total {counters['moe_gpu_us']}",
+                f"warp_engine_moe_cpu_time_us_total {counters['moe_cpu_us']}",
+                f"warp_engine_moe_cold_experts_total {counters['moe_cold']}",
+                "warp_engine_vram_moe_bytes 8589934592",
+                'warp_model_vram_moe_bytes{model="gemma4:26b-a4b-it-qat"} 8589934592',
+                'warp_model_moe_hot_experts{model="gemma4:26b-a4b-it-qat"} 2880',
+                'warp_model_moe_total_experts{model="gemma4:26b-a4b-it-qat"} 3840',
+            ]) + "\\n"
+            self._send(200, "text/plain", prom.encode("utf-8"))
+        else:
+            self._send(404, "application/json", b'{"error":"not found"}')
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload) + "\\n")
+        max_tokens = int(payload.get("max_tokens", 6))
+        if max_tokens > 1:
+            counters["draft"] += 25
+            counters["accepted"] += accepted_per_req
+            counters["verify"] += 5
+            counters["suffix"] += 2
+            counters["drafter_us"] += 10000
+            counters["moe_gpu_us"] += 75000
+            counters["moe_cpu_us"] += 25000
+            counters["moe_cold"] += 16
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        def write_chunk(raw):
+            self.wfile.write(f"{len(raw):x}\\r\\n".encode("ascii") + raw + b"\\r\\n")
+            self.wfile.flush()
+        write_chunk(b'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\\n\\n')
+        for idx in range(max_tokens):
+            time.sleep(delay_ms / 1000.0)
+            frame = {"choices": [{"index": 0, "delta": {"content": f"t{idx} "}}]}
+            write_chunk(f"data: {json.dumps(frame, separators=(',', ':'))}\\n\\n".encode("utf-8"))
+        write_chunk(b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\\n\\n')
+        prompt_toks = 64 if max_tokens == 1 else 160
+        usage = {"choices": [], "usage": {"prompt_tokens": prompt_toks, "completion_tokens": max_tokens}}
+        write_chunk(f"data: {json.dumps(usage, separators=(',', ':'))}\\n\\n".encode("utf-8"))
+        write_chunk(b"data: [DONE]\\n\\n")
+        self.wfile.write(b"0\\r\\n\\r\\n")
+        self.wfile.flush()
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
+server.serve_forever()
+"""
+
+
+def test_scenario_plan_resolution_model_family_inference_and_validation() -> None:
+    dummy_target = EngineTarget(name="warp", model="gemma4:12b-it-qat", url="http://127.0.0.1:8080")
+    p1 = resolve_scenario_plan(CompeteConfig(engines=(dummy_target,), scenario="1"))
+    assert p1.scenario_id == "scenario_1_dense_non_mtp"
+    assert p1.prefill_lens == (512, 4096, 32768)
+    assert p1.batches == (1, 4)
+    assert p1.corpora == ("default",)
+
+    p1_spec = resolve_scenario_plan(CompeteConfig(engines=(dummy_target,), scenario="1", include_speculative=True))
+    assert p1_spec.scenario_id == "scenario_1_dense_mtp"
+    assert p1_spec.corpora == ("default", "prose", "code")
+
+    p1_mtp = resolve_scenario_plan(CompeteConfig(engines=(dummy_target,), scenario="1_mtp"))
+    assert p1_mtp.scenario_id == "scenario_1_dense_mtp"
+    assert p1_mtp.corpora == ("prose", "code")
+
+    p2 = resolve_scenario_plan(CompeteConfig(engines=(dummy_target,), scenario="2"))
+    assert p2.scenario_id == "scenario_2_moe_26b"
+    assert p2.prefill_lens == (4096, 32768)
+    assert p2.batches == (1, 2)
+    assert p2.corpora == ("prose", "code")
+
+    assert infer_model_family("gemma4:12b-it-qat") == "gemma4_12b"
+    assert infer_model_family("gemma4:26b-a4b-it-qat") == "gemma4_26b"
+    assert infer_model_family("qwen4:35b-a3b") == "qwen4_35b"
+    assert infer_model_family("custom:7b") is None
+
+    with pytest.raises(ValueError, match="unsupported --scenario"):
+        resolve_scenario_plan(CompeteConfig(engines=(dummy_target,), scenario="99"))
+    with pytest.raises(ValueError, match="unsupported corpus"):
+        resolve_scenario_plan(CompeteConfig(engines=(dummy_target,), scenario="1", corpora=("poetry",)))
+    with pytest.raises(ValueError, match="unsupported model_family"):
+        parse_engine_cli_spec(
+            json.dumps(
+                {
+                    "name": "x",
+                    "model": "m",
+                    "url": "http://127.0.0.1:8080",
+                    "model_family": "unknown_family",
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="must be > 0"):
+        parse_engine_cli_spec(
+            json.dumps(
+                {
+                    "name": "x",
+                    "model": "m",
+                    "url": "http://127.0.0.1:8080",
+                    "active_weight_bytes_per_token": 0,
+                }
+            )
+        )
+
+
+def _write_mock_spec_moe_script(tmp_path: Path) -> Path:
+    script = tmp_path / "mock_spec_moe.py"
+    script.write_text(_MOCK_SPEC_MOE_ENGINE_SCRIPT, encoding="utf-8")
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    return script
+
+
+def test_bench_compete_scenario_2_moe_26b_metrics_ram_and_quality(tmp_path: Path) -> None:
+    script = _write_mock_spec_moe_script(tmp_path)
+    port_warp = _pick_free_port()
+    port_basalt = _pick_free_port()
+
+    warp_qual_path = tmp_path / "warp_eval_26b.json"
+    warp_qual_path.write_text(
+        json.dumps(
+            {
+                "mode": "forced-score",
+                "passed": True,
+                "ref_ppl": 7.12,
+                "got_ppl": 7.14,
+                "forced_score": {"mean_abs_nats": 0.0285, "passed": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    basalt_qual_path = tmp_path / "basalt_eval_26b.json"
+    basalt_qual_path.write_text(
+        json.dumps({"passed": True, "ppl": 7.19, "forced_score_agreement": 0.0312}),
+        encoding="utf-8",
+    )
+
+    cfg_path = tmp_path / "scenario2.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "scenario": "2",
+                "baseline_engine": "basalt",
+                "prefill_lens": [64],
+                "decode_tokens": 6,
+                "batches": [1, 2],
+                "engines": [
+                    {
+                        "name": "warp",
+                        "model": "gemma4:26b-a4b-it-qat",
+                        "model_family": "gemma4_26b",
+                        "url": f"http://127.0.0.1:{port_warp}",
+                        "cmd": [sys.executable, str(script), str(port_warp), "2.0", "15", str(tmp_path / "w.jsonl")],
+                        "version_cmd": [sys.executable, "-c", "print('warp 0.3.0')"],
+                        "quant_label": "INT4_SYM_G32",
+                        "scrape_warp_metrics": True,
+                        "quality_report_json": str(warp_qual_path),
+                    },
+                    {
+                        "name": "basalt",
+                        "model": "gemma4:26b-a4b-it-qat",
+                        "active_weight_bytes_per_token": 2_600_000_000,
+                        "url": f"http://127.0.0.1:{port_basalt}",
+                        "metrics_url": f"http://127.0.0.1:{port_basalt}/metrics",
+                        "cmd": [sys.executable, str(script), str(port_basalt), "4.0", "10", str(tmp_path / "b.jsonl")],
+                        "version_cmd": [sys.executable, "-c", "print('basalt v0.8.0')"],
+                        "quant_label": "Q4_0",
+                        "quality_report_json": str(basalt_qual_path),
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "s2_reports"
+    md_out = tmp_path / "s2_compare.md"
+    rc = bench_compete.main(
+        [
+            "--config",
+            str(cfg_path),
+            "--warmup",
+            "0",
+            "--passes",
+            "2",
+            "--gddr7-bw-gbs",
+            "420.1",
+            "--no-nvml",
+            "--no-probe",
+            "--out-dir",
+            str(out_dir),
+            "--markdown-out",
+            str(md_out),
+            "--strict",
+        ]
+    )
+    assert rc == 0
+
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["scenario"] == "scenario_2_moe_26b"
+    warp_rep, basalt_rep = summary["engines"]
+    assert warp_rep["model_family"] == "gemma4_26b"
+    assert warp_rep["rss_peak_mib"] > 0.0
+    assert basalt_rep["rss_peak_mib"] > 0.0
+    assert warp_rep["quality"]["forced_score_mean_abs_nats"] == pytest.approx(0.0285)
+    assert basalt_rep["quality"]["got_ppl"] == pytest.approx(7.19)
+    assert [c["id"] for c in warp_rep["cases"]] == [
+        "pp64",
+        "tg6_b1_prose",
+        "tg6_b1_code",
+        "tg6_b2_prose",
+        "tg6_b2_code",
+    ]
+    warp_code = next(c for c in warp_rep["cases"] if c["id"] == "tg6_b1_code")
+    basalt_code = next(c for c in basalt_rep["cases"] if c["id"] == "tg6_b1_code")
+    assert warp_code["mean_accepted_per_step"] == pytest.approx(4.0)
+    assert basalt_code["mean_accepted_per_step"] == pytest.approx(3.0)
+    assert warp_code["drafter_ms_per_step"] == pytest.approx(2.0)
+    assert warp_code["moe_gpu_pct"] == pytest.approx(75.0)
+    assert warp_code["moe_cpu_pct"] == pytest.approx(25.0)
+    assert warp_code["vram_moe_mib"] == pytest.approx(8192.0)
+    assert warp_code["mbu_pct"] is not None
+    assert basalt_code["mbu_pct"] is not None
+
+    md = md_out.read_text(encoding="utf-8")
+    assert "## Competitive Comparison \u2014 Scenario 2 (MoE Spilled / Resident)" in md
+    assert "Peak RAM (MiB)" in md
+    assert "fsa=0.0285 nats, ppl=7.140" in md
+    assert "75.0% / 25.0%" in md
+    assert "\u03c4 (warp/basalt)" in md
+    assert "1.33\u00d7" in md
+
+
+def test_bench_compete_scenario_1_include_speculative_uses_real_corpora(tmp_path: Path) -> None:
+    script = _write_mock_spec_moe_script(tmp_path)
+    port_s1 = _pick_free_port()
+    s1_log = tmp_path / "s1_mtp.jsonl"
+    s1_target = EngineTarget(
+        name="warp_12b",
+        model="gemma4:12b-it-qat",
+        url=f"http://127.0.0.1:{port_s1}",
+        cmd=(sys.executable, str(script), str(port_s1), "1.0", "15", str(s1_log)),
+        scrape_warp_metrics=True,
+    )
+    s1_reports, s1_md = asyncio.run(
+        run_compete_async(
+            CompeteConfig(
+                engines=(s1_target,),
+                scenario="1",
+                include_speculative=True,
+                prefill_lens=(),
+                decode_tokens=4,
+                batches=(1,),
+                warmup=0,
+                passes=1,
+                no_nvml=True,
+            )
+        )
+    )
+    assert s1_reports[0]["scenario"] == "scenario_1_dense_mtp"
+    assert [c["id"] for c in s1_reports[0]["cases"]] == ["tg4_b1", "tg4_b1_prose", "tg4_b1_code"]
+    assert "Scenario 1 (Dense + MTP)" in s1_md
+    s1_reqs = [json.loads(line) for line in s1_log.read_text(encoding="utf-8").splitlines()]
+    s1_prompts = [str(r["messages"][0]["content"]) for r in s1_reqs]
+    assert any("Technical review request #" in p for p in s1_prompts)
+    assert any("Engineering task #" in p and "```" in p for p in s1_prompts)
+
+
+def test_bench_compete_model_family_precedence_and_plan_default_fallback(tmp_path: Path) -> None:
+    # 1) _resolve_mbu precedence: target.model_family > config.model_family > infer > plan.default_model_family
+    opaque_target = EngineTarget(name="opaque", model="local-gguf-model", url="http://127.0.0.1:9")
+    cfg_with_family = CompeteConfig(
+        engines=(opaque_target,),
+        scenario="2",
+        model_family="qwen4_35b",
+        decode_tokens=128,
+        gddr7_bw_gbs=420.0,
+    )
+    plan_with_family = resolve_scenario_plan(cfg_with_family)
+    env_cfg = _EngineRunEnv(
+        client=KeepAliveHttpClient(opaque_target.url),
+        monitor=NvmlMonitor(NullNvmlBackend()),
+        target=opaque_target,
+        config=cfg_with_family,
+        plan=plan_with_family,
+        pid=None,
+    )
+    qwen_spec = MODEL_FOOTPRINT_SPECS["qwen4_35b"]
+    expected_qwen_mbu = compute_decode_mbu_pct(
+        100.0, 420.0, qwen_spec.active_weight_bytes_per_token, qwen_spec.kv_bytes_per_seq(192), 1
+    )
+    assert _resolve_mbu(env_cfg, tok_s_p50=100.0, batch_size=1, prompt_tokens=128) == pytest.approx(expected_qwen_mbu)
+
+    # Without target.model_family or config.model_family, opaque model falls back to plan.default_model_family.
+    cfg_default = CompeteConfig(
+        engines=(opaque_target,),
+        scenario="2",
+        decode_tokens=128,
+        gddr7_bw_gbs=420.0,
+    )
+    plan_default = resolve_scenario_plan(cfg_default)
+    env_default = _EngineRunEnv(
+        client=KeepAliveHttpClient(opaque_target.url),
+        monitor=NvmlMonitor(NullNvmlBackend()),
+        target=opaque_target,
+        config=cfg_default,
+        plan=plan_default,
+        pid=None,
+    )
+    g26_spec = MODEL_FOOTPRINT_SPECS["gemma4_26b"]
+    expected_26b_mbu = compute_decode_mbu_pct(
+        100.0, 420.0, g26_spec.active_weight_bytes_per_token, g26_spec.kv_bytes_per_seq(192), 1
+    )
+    assert _resolve_mbu(env_default, tok_s_p50=100.0, batch_size=1, prompt_tokens=128) == pytest.approx(
+        expected_26b_mbu
+    )
+
+    # 2) End-to-end report JSON emits effective model_family from config.model_family / plan.default_model_family.
+    script = _write_mock_spec_moe_script(tmp_path)
+    port_a = _pick_free_port()
+    target_a = EngineTarget(
+        name="engine_a",
+        model="local-gguf-model",
+        url=f"http://127.0.0.1:{port_a}",
+        cmd=(sys.executable, str(script), str(port_a), "1.0", "15", str(tmp_path / "a.jsonl")),
+    )
+    reports_cfg, _ = asyncio.run(
+        run_compete_async(
+            CompeteConfig(
+                engines=(target_a,),
+                scenario="2",
+                model_family="qwen4_35b",
+                prefill_lens=(),
+                decode_tokens=4,
+                batches=(1,),
+                corpora=("prose",),
+                warmup=0,
+                passes=1,
+                gddr7_bw_gbs=420.0,
+                no_nvml=True,
+            )
+        )
+    )
+    assert reports_cfg[0]["model_family"] == "qwen4_35b"
+    assert reports_cfg[0]["cases"][0]["mbu_pct"] is not None
+
+    port_b = _pick_free_port()
+    target_b = EngineTarget(
+        name="engine_b",
+        model="local-gguf-model",
+        url=f"http://127.0.0.1:{port_b}",
+        cmd=(sys.executable, str(script), str(port_b), "1.0", "15", str(tmp_path / "b.jsonl")),
+    )
+    reports_plan, _ = asyncio.run(
+        run_compete_async(
+            CompeteConfig(
+                engines=(target_b,),
+                scenario="2",
+                prefill_lens=(),
+                decode_tokens=4,
+                batches=(1,),
+                corpora=("prose",),
+                warmup=0,
+                passes=1,
+                gddr7_bw_gbs=420.0,
+                no_nvml=True,
+            )
+        )
+    )
+    assert reports_plan[0]["model_family"] == "gemma4_26b"
+    assert reports_plan[0]["cases"][0]["mbu_pct"] is not None

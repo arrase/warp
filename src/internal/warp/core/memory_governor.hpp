@@ -136,6 +136,7 @@ struct ModelFootprintSpec {
     uint64_t vram_weights_tied_bf16_bytes = 0ULL;
     uint64_t pinned_embed_bytes = 0ULL;
     uint64_t host_ram_bytes = 0ULL;
+    uint64_t vram_drafter_bytes = 0ULL;
 
     [[nodiscard]] static ModelFootprintSpec
     from_c(const warp_feasibility_model_spec_t& spec) noexcept;
@@ -145,9 +146,13 @@ struct ModelFootprintSpec {
     [[nodiscard]] static Result<ModelFootprintSpec>
     from_warp_meta_json(uint32_t arch_id, std::string_view meta_json,
                         uint64_t weights_section_bytes = 0ULL, uint64_t embed_section_bytes = 0ULL,
-                        uint64_t lm_head_section_bytes = 0ULL);
+                        uint64_t lm_head_section_bytes = 0ULL,
+                        uint64_t drafter_section_bytes = 0ULL);
 
     [[nodiscard]] uint64_t effective_vram_weights_bytes(uint32_t model_flags) const noexcept;
+    [[nodiscard]] uint64_t
+    effective_vram_weights_bytes(uint32_t model_flags,
+                                 warp_speculative_mode_t resolved_spec) const noexcept;
     [[nodiscard]] uint64_t effective_pinned_embed_bytes(uint32_t model_flags) const noexcept;
     [[nodiscard]] bool is_moe() const noexcept { return moe.vram_experts_bytes > 0ULL; }
     [[nodiscard]] bool has_kv_cache() const noexcept {
@@ -616,7 +621,8 @@ class MemoryGovernorCore {
 
     [[nodiscard]] static warp_profile_t
     resolve_profile(const ModelFootprintSpec& spec, const BudgetSnapshot& budget,
-                    uint32_t model_flags = WARP_MODEL_FLAG_NONE) noexcept;
+                    uint32_t model_flags = WARP_MODEL_FLAG_NONE,
+                    warp_speculative_mode_t resolved_spec = WARP_SPECULATIVE_DISABLED) noexcept;
 
     [[nodiscard]] static uint64_t
     estimate_persistent_scratch_bytes(const ModelFootprintSpec& spec, uint32_t max_batch,

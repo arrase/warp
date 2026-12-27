@@ -64,6 +64,8 @@ def test_shared_file_with_models_include_fails(tmp_path: Path) -> None:
         ("src/internal/helper.hpp", 'constexpr const char* kTag = "<|think|>";\n', "<|think|>"),
         ("src/gdn/gdn_layout.cpp", "// pplx layout note\n", "pplx"),
         ("src/gdn/gdn_state_pool.cpp", "// qwen4 state pool\n", "qwen4"),
+        ("src/speculative/suffix_drafter.cpp", "// gemma4 suffix tuning\n", "gemma4"),
+        ("src/speculative/draft_policy.cpp", 'constexpr const char* kTag = "<|channel>";\n', "<|channel>"),
     ],
 )
 def test_shared_file_with_model_name_or_dialect_tag_fails(
@@ -86,6 +88,18 @@ def test_shared_cmake_referencing_warp_model_target_fails(tmp_path: Path) -> Non
     assert res.returncode == 1
     assert "src/scheduler/CMakeLists.txt:1: no-cmake-model-dep:" in res.stderr
     assert "warp_model_gemma4_12b" in res.stderr
+
+
+def test_shared_cmake_referencing_warp_speculative_mtp_target_fails(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/speculative/CMakeLists.txt",
+        "target_link_libraries(warp_speculative_core PRIVATE warp_speculative_mtp)\n",
+    )
+    res = _run_cli(tmp_path)
+    assert res.returncode == 1
+    assert "src/speculative/CMakeLists.txt:1: no-cmake-model-dep:" in res.stderr
+    assert "warp_speculative_mtp" in res.stderr
 
 
 def test_shared_cmake_referencing_models_path_fails(tmp_path: Path) -> None:

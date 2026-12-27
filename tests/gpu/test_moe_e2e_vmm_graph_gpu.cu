@@ -2714,6 +2714,134 @@ TEST(MoeE2eVmmGraphGpuTest, Test5bExpertPtrsOnlyResidencyWithoutExpertSlot) {
 }
 
 // =========================================================================
+// Test 5c: Multi-batch moe_int4_dispatch_slots_bf16 + single final
+// moe_weighted_finalize_bf16 matches single-batch full-resident
+// moe_int4_dispatch_layer_bf16 BIT-EXACT across TileOnly, HybridSplit,
+// and GroupedOnly regimes regardless of expert batch partitioning.
+// =========================================================================
+TEST(MoeE2eVmmGraphGpuTest, Test5cInt4SlotAccumulationBitExactAcrossBatchPartitions) {
+    ASSERT_EQ(moe_int4_dispatch_prepare(64LL), WARP_OK);
+    ScopedStream stream;
+    const int sm = device_sm_count();
+    const MoeDispatchCalibration cal = default_moe_dispatch_calibration(sm);
+    const MoeLayerGeometry geom = make_int4_geom();
+    auto lay_res = compute_moe_blob_layout(make_blob_layout_spec(geom));
+    ASSERT_TRUE(lay_res.ok()) << lay_res.error;
+    const MoeExpertBlobLayout& blob_layout = *lay_res.value;
+
+    uint32_t rng = 0x5C01A77CU;
+    std::vector<uint8_t> h_blobs(static_cast<size_t>(blob_layout.total_experts_bytes));
+    for (int32_t e = 0; e < geom.num_experts; ++e) {
+        fill_int4_expert_blob(h_blobs.data() +
+                                  (static_cast<size_t>(e) * blob_layout.blob_stride_bytes),
+                              blob_layout, rng);
+    }
+    const DevBuf<uint8_t> d_blobs(h_blobs);
+    const MoeInt4ExpertWeights full_w = make_moe_int4_expert_weights(blob_layout, d_blobs.ptr);
+    DevBuf<MoeInt4SlotTmaDescs> d_tma(static_cast<size_t>(geom.num_experts));
+    ASSERT_EQ(moe_int4_encode_tma_table_slots(full_w, geom.num_experts, geom.hidden_size,
+                                              geom.intermediate_size, d_tma.ptr, stream.handle),
+              WARP_OK);
+    ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+
+    struct RegimeCase {
+        const char* name;
+        int64_t m;
+        bool zipf;
+    };
+    const std::array<RegimeCase, 3U> cases = {{
+        {"TileOnly_M8", 8LL, true},
+        {"HybridSplit_M128_Zipf", 128LL, true},
+        {"GroupedOnly_M256_Uniform", 256LL, false},
+    }};
+    const std::array<int32_t, 2U> batch_counts = {2, 5};
+
+    for (const RegimeCase& rc : cases) {
+        SCOPED_TRACE(rc.name);
+        const std::vector<__nv_bfloat16> h_x = make_bf16_input(rc.m, geom.hidden_size, rng);
+        const RoutingData rt = make_routing(rc.m, geom.num_experts, geom.top_k, rc.zipf, rng);
+        const DevBuf<__nv_bfloat16> d_x(h_x);
+        const DevBuf<int32_t> d_idx(rt.indices);
+        const DevBuf<float> d_w(rt.weights);
+
+        const MoeInt4DispatchScratchLayout sc_lay =
+            moe_int4_dispatch_scratch_layout(rc.m, geom, cal);
+        ASSERT_GT(sc_lay.total_bytes, 0U);
+        DevBuf<uint8_t> d_scratch(sc_lay.total_bytes);
+        DevBuf<__nv_bfloat16> d_ref(static_cast<size_t>(rc.m * geom.hidden_size));
+        DevBuf<__nv_bfloat16> d_got(static_cast<size_t>(rc.m * geom.hidden_size));
+
+        // Full-resident single-batch reference.
+        d_scratch.fill_sentinel(kSentinelByte, stream.handle);
+        d_ref.fill_sentinel(kSentinelByte, stream.handle);
+        const MoeInt4DispatchParams ref_params{
+            .x_bf16 = d_x.ptr,
+            .topk_indices = d_idx.ptr,
+            .topk_weights = d_w.ptr,
+            .weights = full_w,
+            .d_tma_table = d_tma.ptr,
+            .tma_indexed_by_expert = false,
+            .m = rc.m,
+            .geom = geom,
+            .cal = cal,
+            .scratch = d_scratch.ptr,
+            .scratch_bytes = d_scratch.bytes(),
+        };
+        ASSERT_EQ(moe_int4_dispatch_layer_bf16(ref_params, d_ref.ptr, stream.handle), WARP_OK);
+        ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+        const std::vector<__nv_bfloat16> h_ref = d_ref.download();
+
+        // Multi-batch disjoint expert partitions -> slot accumulation -> single final finalize.
+        DevBuf<const void*> d_ptrs(static_cast<size_t>(geom.num_experts));
+        std::vector<const void*> h_ptrs(static_cast<size_t>(geom.num_experts), nullptr);
+        for (const int32_t num_batches : batch_counts) {
+            d_scratch.fill_sentinel(kSentinelByte, stream.handle);
+            d_got.fill_sentinel(kSentinelByte, stream.handle);
+            __nv_bfloat16* d_slot_out = nullptr;
+            for (int32_t b = 0; b < num_batches; ++b) {
+                std::fill(h_ptrs.begin(), h_ptrs.end(), nullptr);
+                for (int32_t e = 0; e < geom.num_experts; ++e) {
+                    if ((e % num_batches) == b) {
+                        h_ptrs[static_cast<size_t>(e)] =
+                            d_blobs.ptr + (static_cast<size_t>(e) * blob_layout.blob_stride_bytes);
+                    }
+                }
+                ASSERT_EQ(cudaMemcpyAsync(d_ptrs.ptr, h_ptrs.data(),
+                                          h_ptrs.size() * sizeof(const void*),
+                                          cudaMemcpyHostToDevice, stream.handle),
+                          cudaSuccess);
+                const MoeInt4DispatchParams batch_params{
+                    .x_bf16 = d_x.ptr,
+                    .topk_indices = d_idx.ptr,
+                    .topk_weights = d_w.ptr,
+                    .weights =
+                        make_moe_int4_expert_weights(blob_layout, nullptr, nullptr, d_ptrs.ptr),
+                    .d_tma_table = d_tma.ptr,
+                    .tma_indexed_by_expert = true,
+                    .m = rc.m,
+                    .geom = geom,
+                    .cal = cal,
+                    .scratch = d_scratch.ptr,
+                    .scratch_bytes = d_scratch.bytes(),
+                };
+                ASSERT_EQ(moe_int4_dispatch_slots_bf16(batch_params, &d_slot_out, stream.handle),
+                          WARP_OK);
+                ASSERT_NE(d_slot_out, nullptr);
+            }
+            ASSERT_EQ(moe_weighted_finalize_bf16(d_slot_out, d_idx.ptr, d_w.ptr, nullptr, nullptr,
+                                                 d_got.ptr, rc.m, geom.hidden_size,
+                                                 geom.num_experts, geom.top_k, stream.handle),
+                      WARP_OK);
+            ASSERT_EQ(cudaStreamSynchronize(stream.handle), cudaSuccess);
+            const std::vector<__nv_bfloat16> h_got = d_got.download();
+            EXPECT_EQ(std::memcmp(h_got.data(), h_ref.data(), h_ref.size() * sizeof(__nv_bfloat16)),
+                      0)
+                << rc.name << " num_batches=" << num_batches;
+        }
+    }
+}
+
+// =========================================================================
 // Test 6: Negative argument & sentinel preservation checks across
 // moe_router_forward, moe_int4_dispatch_*, and moe_nvfp4_dispatch_*.
 // =========================================================================
@@ -2894,6 +3022,16 @@ TEST(MoeE2eVmmGraphGpuTest, Test6NegativeArgsAndSentinelPreservation) {
     bad_i4.weights.experts_base = nullptr;
     EXPECT_EQ(moe_int4_dispatch_layer_bf16(bad_i4, d_out_bf16.ptr, stream.handle),
               WARP_ERR_INVALID_ARG);
+
+    // moe_int4_dispatch_slots_bf16 negative controls (null output pointer, cold worklist rejected).
+    bad_i4.weights = make_moe_int4_expert_weights(*i4_blob_res.value, d_dummy_blob.ptr);
+    EXPECT_EQ(moe_int4_dispatch_slots_bf16(bad_i4, nullptr, stream.handle), WARP_ERR_INVALID_ARG);
+    __nv_bfloat16* dummy_slot_out = reinterpret_cast<__nv_bfloat16*>(0x1234U);
+    bad_i4.d_pinned_cold_worklist = pinned_wl.ptr;
+    EXPECT_EQ(moe_int4_dispatch_slots_bf16(bad_i4, &dummy_slot_out, stream.handle),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(dummy_slot_out, reinterpret_cast<__nv_bfloat16*>(0x1234U));
+    bad_i4.d_pinned_cold_worklist = nullptr;
 
     expect_all_sentinel(d_i4_scratch, "int4_negative_scratch");
     expect_all_sentinel(d_out_bf16, "int4_negative_out_bf16");

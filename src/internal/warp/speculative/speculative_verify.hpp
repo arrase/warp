@@ -1,0 +1,62 @@
+#pragma once
+
+#include "warp.h"
+#include "warp/speculative/speculative_types.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace warp::speculative {
+
+enum class ForcedVerifyMode : uint8_t {
+    Normal = 0U,
+    ForceZeroAccept = 1U,
+    ForceFullAccept = 2U,
+};
+
+struct VerifyDecision {
+    int accepted_count = 0;
+    int committed_count = 0;
+    int rejected_pos = -1;
+    bool all_drafts_accepted = false;
+    int32_t bonus_or_recovery_token = -1;
+    std::array<int32_t, static_cast<size_t>(kMaxSpecVerifyTokens)> committed_tokens{};
+};
+
+// Fair, priority-preserving round-robin draft budget allocator enforcing:
+//   sum_i (1 + granted_k_out[i]) <= max_total_rows (<= kMaxSpecBatchRows)
+//   0 <= granted_k_out[i] <= min(requested_k[i], kMaxSpecDraftTokens).
+[[nodiscard]] warp_status_t allocate_batch_draft_budgets(std::span<const int> requested_k,
+                                                         int max_total_rows,
+                                                         std::span<int> granted_k_out) noexcept;
+
+// Pure-CPU Philox4x32-10 uniform draw in [0, 1) matching the GPU sampler PRNG parameters.
+[[nodiscard]] float philox_uniform_f32(uint64_t seed, uint64_t step_idx) noexcept;
+
+// Applies optional token bitmask (bit == 0 -> -inf) before temperature scaling and FP64 softmax,
+// writing normalized probabilities into probs_out (zero allocations).
+[[nodiscard]] warp_status_t compute_masked_softmax_probs(std::span<const float> logits,
+                                                         float temperature,
+                                                         std::span<const uint32_t> bitmask,
+                                                         std::span<float> probs_out) noexcept;
+
+// Lossless greedy (T = 0) prefix verification against target argmax IDs of length K + 1.
+[[nodiscard]] warp_status_t verify_greedy_prefix(std::span<const int32_t> draft_tokens,
+                                                 std::span<const int32_t> target_argmax_ids,
+                                                 ForcedVerifyMode forced_mode,
+                                                 VerifyDecision& out) noexcept;
+
+// Lossless stochastic (T > 0) speculative verification supporting both:
+//   - Point-mass draft distributions (draft_probs empty, q_j = delta_{d_j})
+//   - Full draft distributions (draft_probs length K * vocab_size, a_j = min(1, p'_j / q_j))
+// Target probabilities target_probs have row-major shape [K + 1, vocab_size] and must already
+// incorporate any active grammar masks and renormalization before calling.
+[[nodiscard]] warp_status_t
+verify_stochastic_prefix(std::span<const int32_t> draft_tokens, std::span<const float> target_probs,
+                         std::span<const float> draft_probs, int vocab_size,
+                         std::span<const float> accept_uniforms, float resample_uniform,
+                         ForcedVerifyMode forced_mode, VerifyDecision& out) noexcept;
+
+} // namespace warp::speculative

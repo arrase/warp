@@ -3,6 +3,7 @@
 #include "format_internal.hpp"
 #include "json_parse.hpp"
 #include "warp/moe_layout.hpp"
+#include "warp/warp_convert.hpp"
 
 #include <algorithm>
 #include <array>
@@ -434,6 +435,106 @@ void verify_meta_embed_and_readout(const nlohmann::json& doc,
     }
 }
 
+void verify_meta_drafter(const nlohmann::json& doc, std::span<const SectionEntry> active_sections,
+                         std::vector<std::string>& errors) {
+    const SectionEntry* drafter_sec = find_active_section(active_sections, kSectionDrafterMtp);
+    const auto drafter_it = doc.find("drafter");
+    const auto caps_it = doc.find("capabilities");
+
+    if (drafter_sec == nullptr) {
+        if (drafter_it != doc.end() && !drafter_it->is_null()) {
+            errors.emplace_back(
+                "meta section contains 'drafter' metadata without a 'drafter/mtp' section");
+        }
+        if (caps_it != doc.end() && caps_it->is_object()) {
+            if (const auto mtp_it = caps_it->find("mtp");
+                mtp_it != caps_it->end() && mtp_it->is_boolean() && mtp_it->get<bool>()) {
+                errors.emplace_back(
+                    "meta section capabilities.mtp is true without a 'drafter/mtp' section");
+            }
+        }
+        return;
+    }
+
+    if (caps_it != doc.end() && caps_it->is_object()) {
+        if (const auto mtp_it = caps_it->find("mtp");
+            mtp_it == caps_it->end() || !mtp_it->is_boolean() || !mtp_it->get<bool>()) {
+            errors.emplace_back(
+                "meta section capabilities.mtp must be true when 'drafter/mtp' section is present");
+        }
+    }
+
+    if (drafter_it == doc.end() || !drafter_it->is_object()) {
+        errors.emplace_back(
+            "meta section 'drafter' must be a JSON object when 'drafter/mtp' section is present");
+        return;
+    }
+    const nlohmann::json& dr = *drafter_it;
+
+    if (const auto type_it = dr.find("type");
+        type_it == dr.end() || !type_it->is_string() ||
+        type_it->get_ref<const std::string&>() != "frozen_kv_mtp") {
+        errors.emplace_back("meta section drafter.type must be 'frozen_kv_mtp'");
+    }
+    if (const auto mt_it = dr.find("model_type");
+        mt_it == dr.end() || !mt_it->is_string() || mt_it->get_ref<const std::string&>().empty()) {
+        errors.emplace_back("meta section drafter.model_type must be a non-empty string");
+    }
+
+    constexpr std::array<std::string_view, 10> kPosU64Keys = {
+        "hidden_size",
+        "intermediate_size",
+        "num_layers",
+        "backbone_hidden_size",
+        "head_dim",
+        "global_head_dim",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "num_global_key_value_heads",
+        "sliding_window",
+    };
+    for (const std::string_view key : kPosU64Keys) {
+        const auto it = dr.find(key);
+        if (uint64_t val = 0ULL; it == dr.end() || !parse_u64(*it, val) || val == 0ULL) {
+            errors.push_back(
+                std::format("meta section drafter.{} must be a positive integer", key));
+        }
+    }
+    for (const std::string_view key : {"target_swa_layer", "target_global_layer"}) {
+        const auto it = dr.find(key);
+        if (uint64_t val = 0ULL; it == dr.end() || !parse_u64(*it, val)) {
+            errors.push_back(
+                std::format("meta section drafter.{} must be a non-negative integer", key));
+        }
+    }
+
+    const auto eps_it = dr.find("rms_norm_eps");
+    if (eps_it == dr.end() || eps_it->is_boolean() || !eps_it->is_number() ||
+        !std::isfinite(eps_it->get<double>()) || eps_it->get<double>() <= 0.0) {
+        errors.emplace_back("meta section drafter.rms_norm_eps must be a finite positive number");
+    }
+    const auto sc_it = dr.find("final_logit_softcapping");
+    if (sc_it == dr.end() || sc_it->is_boolean() || !sc_it->is_number() ||
+        !std::isfinite(sc_it->get<double>()) || sc_it->get<double>() < 0.0) {
+        errors.emplace_back(
+            "meta section drafter.final_logit_softcapping must be a finite non-negative number");
+    }
+    if (const auto ord_it = dr.find("use_ordered_embeddings");
+        ord_it == dr.end() || !ord_it->is_boolean() || ord_it->get<bool>()) {
+        errors.emplace_back("meta section drafter.use_ordered_embeddings must be false");
+    }
+    if (const auto bc_it = dr.find("body_codec");
+        bc_it == dr.end() || !bc_it->is_string() ||
+        bc_it->get_ref<const std::string&>() != warp_codec_name(WarpCodec::INT4_SYM_G32)) {
+        errors.emplace_back("meta section drafter.body_codec must be 'INT4_SYM_G32'");
+    }
+    if (const auto lm_it = dr.find("lm_head_codec");
+        lm_it == dr.end() || !lm_it->is_string() ||
+        lm_it->get_ref<const std::string&>() != warp_codec_name(WarpCodec::MXFP8)) {
+        errors.emplace_back("meta section drafter.lm_head_codec must be 'MXFP8'");
+    }
+}
+
 void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
                          std::span<const SectionEntry> active_sections,
                          std::optional<size_t>& out_readout_code_count,
@@ -464,6 +565,7 @@ void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
             std::format("meta section arch does not match header arch '{}'", expected_arch));
     }
     verify_meta_embed_and_readout(doc, active_sections, out_readout_code_count, errors);
+    verify_meta_drafter(doc, active_sections, errors);
     const auto fp_it = doc.find("footprint");
     if (fp_it == doc.end() || !fp_it->is_object()) {
         errors.emplace_back("meta section footprint must be a JSON object");
@@ -905,6 +1007,67 @@ void verify_moe_sections(int fd, std::span<const SectionEntry> active_sections, 
     }
 }
 
+void verify_drafter_mtp_section(std::span<const SectionEntry> active_sections,
+                                const std::optional<WarpTensorIndex>& index,
+                                std::vector<std::string>& errors) {
+    const SectionEntry* drafter_sec = find_active_section(active_sections, kSectionDrafterMtp);
+    if (drafter_sec == nullptr) {
+        return;
+    }
+    if (drafter_sec->alignment != kWarpAlign2M) {
+        errors.push_back(std::format("drafter/mtp section must use ALIGN_2M alignment (got {})",
+                                     drafter_sec->alignment));
+    }
+    if (!index.has_value()) {
+        if (find_active_section(active_sections, "tensors.index") == nullptr) {
+            errors.emplace_back("drafter/mtp section requires tensors.index");
+        }
+        return;
+    }
+
+    size_t drafter_tensor_count = 0U;
+    const WarpTensorDesc* pre_proj = nullptr;
+    const WarpTensorDesc* post_proj = nullptr;
+    const WarpTensorDesc* norm = nullptr;
+    const WarpTensorDesc* lm_head = nullptr;
+    for (const WarpTensorDesc& desc : index->tensors) {
+        if (desc.section != kSectionDrafterMtp) {
+            continue;
+        }
+        ++drafter_tensor_count;
+        if (desc.name == "drafter.mtp.pre_projection.weight") {
+            pre_proj = &desc;
+        } else if (desc.name == "drafter.mtp.post_projection.weight") {
+            post_proj = &desc;
+        } else if (desc.name == "drafter.mtp.norm.weight") {
+            norm = &desc;
+        } else if (desc.name == "drafter.mtp.lm_head.weight") {
+            lm_head = &desc;
+        }
+    }
+    if (drafter_tensor_count == 0U) {
+        errors.emplace_back("drafter/mtp section contains no tensors in tensors.index");
+        return;
+    }
+    if (pre_proj == nullptr || post_proj == nullptr || norm == nullptr || lm_head == nullptr) {
+        errors.emplace_back(
+            "drafter/mtp section is missing required tensors "
+            "(pre_projection.weight, post_projection.weight, norm.weight, lm_head.weight)");
+        return;
+    }
+    if (lm_head->codec != WarpCodec::MXFP8) {
+        errors.push_back(std::format("drafter/mtp tensor '{}' must have codec MXFP8 (got '{}')",
+                                     lm_head->name, warp_codec_name(lm_head->codec)));
+    }
+    for (const WarpTensorDesc* proj : {pre_proj, post_proj}) {
+        if (proj->codec != WarpCodec::INT4_SYM_G32) {
+            errors.push_back(
+                std::format("drafter/mtp tensor '{}' must have codec INT4_SYM_G32 (got '{}')",
+                            proj->name, warp_codec_name(proj->codec)));
+        }
+    }
+}
+
 void verify_meta_and_index(int fd, uint32_t arch_id, std::span<const SectionEntry> active_sections,
                            VerifyReport& report, std::optional<WarpTensorIndex>& out_index,
                            std::optional<size_t>& out_readout_code_count) {
@@ -986,12 +1149,32 @@ Result<bool> verify_nvfp4_tensor_scales(int fd, const WarpTensorDesc& desc,
         });
 }
 
+Result<bool> verify_int4_tensor_scales(int fd, const WarpTensorDesc& desc,
+                                       uint64_t scales_file_offset, std::vector<std::byte>& buf) {
+    return scan_tensor_scale_bytes(
+        fd, desc, scales_file_offset, buf, "INT4_SYM_G32",
+        [&desc, scales_file_offset](std::span<const std::byte> chunk, uint64_t done) {
+            for (size_t off = 0U; off + sizeof(uint16_t) <= chunk.size(); off += sizeof(uint16_t)) {
+                uint16_t raw = 0U;
+                std::memcpy(&raw, chunk.subspan(off, sizeof(raw)).data(), sizeof(raw));
+                if ((raw & 0x7C00U) == 0x7C00U) {
+                    const uint64_t rel_off = done + off;
+                    return Result<bool>::failure(std::format(
+                        "INT4_SYM_G32 tensor '{}' contains non-finite F16 scale 0x{:04X} at "
+                        "scales offset {} (file offset {})",
+                        desc.name, raw, rel_off, scales_file_offset + rel_off));
+                }
+            }
+            return Result<bool>::success(true);
+        });
+}
+
 void verify_quantized_scales(int fd, std::span<const SectionEntry> active_sections,
                              const WarpTensorIndex& index, std::vector<std::byte>& buf,
                              std::vector<std::string>& errors) {
     using enum WarpCodec;
     for (const WarpTensorDesc& desc : index.tensors) {
-        if (desc.codec != MXFP8 && desc.codec != NVFP4_PLANES) {
+        if (desc.codec != MXFP8 && desc.codec != NVFP4_PLANES && desc.codec != INT4_SYM_G32) {
             continue;
         }
         const SectionEntry* sec = find_active_section(active_sections, desc.section);
@@ -1001,10 +1184,15 @@ void verify_quantized_scales(int fd, std::span<const SectionEntry> active_sectio
         }
 
         const uint64_t scales_file_offset = sec->offset + desc.scales_offset;
-        if (auto res = (desc.codec == MXFP8)
-                           ? verify_mxfp8_tensor_scales(fd, desc, scales_file_offset, buf)
-                           : verify_nvfp4_tensor_scales(fd, desc, scales_file_offset, buf);
-            !res.ok()) {
+        Result<bool> res = Result<bool>::success(true);
+        if (desc.codec == MXFP8) {
+            res = verify_mxfp8_tensor_scales(fd, desc, scales_file_offset, buf);
+        } else if (desc.codec == NVFP4_PLANES) {
+            res = verify_nvfp4_tensor_scales(fd, desc, scales_file_offset, buf);
+        } else {
+            res = verify_int4_tensor_scales(fd, desc, scales_file_offset, buf);
+        }
+        if (!res.ok()) {
             errors.push_back(std::move(res.error));
         }
     }
@@ -1289,6 +1477,7 @@ VerifyReport verify_warp_file(const std::filesystem::path& path, const VerifyOpt
     verify_readout_section(fd.get(), active_sections, parsed_index, meta_readout_code_count,
                            !options.quick, io_buf, report.errors);
     verify_moe_sections(fd.get(), active_sections, !options.quick, io_buf, report.errors);
+    verify_drafter_mtp_section(active_sections, parsed_index, report.errors);
 
     if (!options.quick) {
         (void)::posix_fadvise(fd.get(), 0, 0, POSIX_FADV_SEQUENTIAL);

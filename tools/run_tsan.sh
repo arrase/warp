@@ -70,6 +70,9 @@ TSAN_TARGETS=(
   test_vmm_moe_arena
   test_moe_planner
   test_expert_pool
+  test_speculative_core
+  test_prefix_cache
+  test_scheduler_core
 )
 
 for bin_name in "${TSAN_TARGETS[@]}"; do

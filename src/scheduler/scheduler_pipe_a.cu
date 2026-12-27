@@ -288,6 +288,61 @@ class StreamSyncOnExit {
     return ev;
 }
 
+[[nodiscard]] speculative::SuffixDrafterConfig
+build_suffix_drafter_config(const SchedulerConfig& cfg) {
+    speculative::SuffixDrafterConfig s{};
+    s.max_seq_slots = std::max(1, cfg.max_batch);
+    s.max_spec_tokens = speculative::kMaxSpecDraftTokens;
+    return s;
+}
+
+[[nodiscard]] speculative::DraftPolicyConfig
+build_draft_policy_config(PipeAModelBackend& backend, const SchedulerConfig& cfg) noexcept {
+    speculative::DraftPolicyConfig p{};
+    p.mode = cfg.speculative;
+    p.max_seq_slots = std::max(1, cfg.max_batch);
+    p.max_draft_tokens = speculative::kMaxSpecDraftTokens;
+    p.is_hybrid_elastic = cfg.is_hybrid_elastic || !backend.supports_full_resident_graphs();
+    const speculative::NeuralDrafter* drafter = backend.neural_drafter();
+    p.has_neural_drafter = (drafter != nullptr && drafter->is_ready());
+    return p;
+}
+
+class SpecStepRollbackGuard {
+  public:
+    SpecStepRollbackGuard(SchedulerCore& core, const DecodePlan& plan) noexcept
+        : core_(core), plan_(plan) {}
+    ~SpecStepRollbackGuard() noexcept {
+        if (armed_) {
+            core_.rollback_speculative_decode_step(plan_);
+        }
+    }
+
+    SpecStepRollbackGuard(const SpecStepRollbackGuard&) = delete;
+    SpecStepRollbackGuard& operator=(const SpecStepRollbackGuard&) = delete;
+
+    void disarm() noexcept { armed_ = false; }
+
+  private:
+    SchedulerCore& core_;
+    const DecodePlan& plan_;
+    bool armed_ = true;
+};
+
+class ScopedBoolFlag {
+  public:
+    explicit ScopedBoolFlag(bool& flag) noexcept : flag_(flag) { flag_ = true; }
+    ~ScopedBoolFlag() noexcept { flag_ = false; }
+
+    ScopedBoolFlag(const ScopedBoolFlag&) = delete;
+    ScopedBoolFlag& operator=(const ScopedBoolFlag&) = delete;
+
+    void release() noexcept { flag_ = false; }
+
+  private:
+    bool& flag_;
+};
+
 } // namespace
 
 Result<std::unique_ptr<PipeAEngineFacade>>
@@ -326,10 +381,14 @@ SchedulerPipeA::SchedulerPipeA(PrivateTag, std::unique_ptr<PipeAModelBackend> ba
     : backend_(std::move(backend)), config_(effective_config), trace_hooks_(trace_hooks),
       prefix_cache_(cache_cfg, backend_->swa_kv_arena(), backend_->global_kv_arena()),
       core_(config_, prefix_cache_, backend_->graphs_budget()),
-      slot_rt_(static_cast<size_t>(config_.max_batch)) {}
+      slot_rt_(static_cast<size_t>(config_.max_batch)),
+      suffix_drafter_(
+          std::make_unique<speculative::SuffixDrafter>(build_suffix_drafter_config(config_))),
+      draft_policy_(build_draft_policy_config(*backend_, config_)) {}
 
 SchedulerPipeA::~SchedulerPipeA() noexcept {
     invalidate_graphs();
+    release_spec_resources();
 
     if (mask_ready_event_ != nullptr) {
         (void)cudaEventDestroy(mask_ready_event_);
@@ -369,6 +428,205 @@ void SchedulerPipeA::invalidate_graphs() noexcept {
     }
     captured_graphs_.clear();
     core_.clear_captured_graphs();
+    if (backend_) {
+        backend_->invalidate_graphs();
+    }
+}
+
+void SchedulerPipeA::release_spec_resources() noexcept {
+    if (mask_copy_stream_ != nullptr) {
+        (void)cudaStreamSynchronize(mask_copy_stream_);
+    }
+    if (stream_ != nullptr) {
+        (void)cudaStreamSynchronize(stream_);
+    }
+    spec_device_buf_.reset();
+    spec_draft_logits_buf_.reset();
+    spec_host_buf_.reset();
+    d_slot_last_x_norm_ = nullptr;
+    d_decode_x_norm_buf_ = nullptr;
+    d_spec_row_params_ = nullptr;
+    d_spec_results_ = nullptr;
+    d_spec_bitmasks_ = nullptr;
+    spec_host_params_off_ = 0U;
+    spec_host_results_off_ = 0U;
+    spec_host_bitmasks_off_ = 0U;
+    spec_alloc_max_batch_ = 0;
+    spec_alloc_max_rows_ = 0;
+    spec_alloc_has_xnorm_ = false;
+    for (SlotRuntime& rt : slot_rt_) {
+        rt.has_last_x_norm = false;
+    }
+}
+
+warp_status_t SchedulerPipeA::ensure_spec_resources() {
+    const bool need_xnorm = (backend_->neural_drafter() != nullptr);
+    if (spec_device_buf_.data != nullptr && spec_host_buf_.data != nullptr &&
+        spec_alloc_max_batch_ == config_.max_batch && spec_alloc_max_rows_ == max_bucket_rows_ &&
+        spec_alloc_has_xnorm_ == need_xnorm) {
+        return WARP_OK;
+    }
+
+    release_spec_resources();
+
+    const int hidden_size = backend_->model_info().hidden_size;
+    if (hidden_size <= 0 || config_.max_batch <= 0 || max_bucket_rows_ <= 0 ||
+        mask_stride_bytes_ == 0U) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    size_t dev_cursor = 0U;
+    auto push_field = [](size_t& cur, size_t bytes, size_t& out_off) noexcept -> bool {
+        if (!align_up_size(cur, kStageFieldAlign, out_off)) {
+            return false;
+        }
+        return checked_add(out_off, std::max<size_t>(1U, bytes), cur);
+    };
+
+    const size_t params_bytes =
+        static_cast<size_t>(max_bucket_rows_) * sizeof(sampling::SpecVerifyRowParams);
+    const size_t results_bytes =
+        static_cast<size_t>(max_bucket_rows_) * sizeof(sampling::SpecVerifyRowOutput);
+    size_t masks_bytes = 0U;
+    if (!checked_mul(static_cast<size_t>(max_bucket_rows_), mask_stride_bytes_, masks_bytes)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    size_t dev_params_off = 0U;
+    size_t dev_results_off = 0U;
+    size_t dev_masks_off = 0U;
+    size_t dev_slot_xnorm_off = 0U;
+    size_t dev_dec_xnorm_off = 0U;
+    size_t dev_total_bytes = 0U;
+
+    const size_t slot_xnorm_bytes = static_cast<size_t>(config_.max_batch) *
+                                    static_cast<size_t>(hidden_size) * sizeof(uint16_t);
+    const size_t dec_xnorm_bytes =
+        static_cast<size_t>(max_bucket_rows_) * static_cast<size_t>(hidden_size) * sizeof(uint16_t);
+
+    bool ok = push_field(dev_cursor, params_bytes, dev_params_off) &&
+              push_field(dev_cursor, results_bytes, dev_results_off) &&
+              push_field(dev_cursor, masks_bytes, dev_masks_off);
+    if (ok && need_xnorm) {
+        ok = push_field(dev_cursor, slot_xnorm_bytes, dev_slot_xnorm_off) &&
+             push_field(dev_cursor, dec_xnorm_bytes, dev_dec_xnorm_off);
+    }
+    if (!ok || !align_up_size(dev_cursor, kStageFieldAlign, dev_total_bytes)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    size_t host_cursor = 0U;
+    size_t host_params_off = 0U;
+    size_t host_results_off = 0U;
+    size_t host_masks_off = 0U;
+    size_t host_total_bytes = 0U;
+    if (!push_field(host_cursor, params_bytes, host_params_off) ||
+        !push_field(host_cursor, results_bytes, host_results_off) ||
+        !push_field(host_cursor, masks_bytes, host_masks_off) ||
+        !align_up_size(host_cursor, kStageFieldAlign, host_total_bytes)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    SpecDeviceBuffer new_dev;
+    void* raw_dev = nullptr;
+    if (const cudaError_t err = cudaMalloc(&raw_dev, dev_total_bytes); err != cudaSuccess) {
+        return cuda_to_warp(err);
+    }
+    new_dev.data = static_cast<std::byte*>(raw_dev);
+    new_dev.bytes = dev_total_bytes;
+
+    SpecPinnedBuffer new_host;
+    void* raw_host = nullptr;
+    if (const cudaError_t err = cudaHostAlloc(&raw_host, host_total_bytes, cudaHostAllocPortable);
+        err != cudaSuccess) {
+        return cuda_to_warp(err);
+    }
+    new_host.data = static_cast<std::byte*>(raw_host);
+    new_host.bytes = host_total_bytes;
+
+    std::memset(new_host.data, 0, host_total_bytes);
+    std::memset(new_host.data + host_masks_off, 0xFF, masks_bytes);
+
+    if (const cudaError_t err = cudaMemsetAsync(new_dev.data, 0, dev_total_bytes, stream_);
+        err != cudaSuccess) {
+        return cuda_to_warp(err);
+    }
+    if (const cudaError_t err =
+            cudaMemsetAsync(new_dev.data + dev_masks_off, 0xFF, masks_bytes, stream_);
+        err != cudaSuccess) {
+        return cuda_to_warp(err);
+    }
+    if (const cudaError_t err = cudaStreamSynchronize(stream_); err != cudaSuccess) {
+        return cuda_to_warp(err);
+    }
+
+    spec_device_buf_ = std::move(new_dev);
+    spec_host_buf_ = std::move(new_host);
+    d_spec_row_params_ =
+        reinterpret_cast<sampling::SpecVerifyRowParams*>(spec_device_buf_.data + dev_params_off);
+    d_spec_results_ =
+        reinterpret_cast<sampling::SpecVerifyRowOutput*>(spec_device_buf_.data + dev_results_off);
+    d_spec_bitmasks_ = spec_device_buf_.data + dev_masks_off;
+    d_slot_last_x_norm_ =
+        need_xnorm ? reinterpret_cast<uint16_t*>(spec_device_buf_.data + dev_slot_xnorm_off)
+                   : nullptr;
+    d_decode_x_norm_buf_ =
+        need_xnorm ? reinterpret_cast<uint16_t*>(spec_device_buf_.data + dev_dec_xnorm_off)
+                   : nullptr;
+    spec_host_params_off_ = host_params_off;
+    spec_host_results_off_ = host_results_off;
+    spec_host_bitmasks_off_ = host_masks_off;
+    spec_alloc_max_batch_ = config_.max_batch;
+    spec_alloc_max_rows_ = max_bucket_rows_;
+    spec_alloc_has_xnorm_ = need_xnorm;
+    return WARP_OK;
+}
+
+warp_status_t SchedulerPipeA::ensure_spec_draft_logits_buffer(int rows) {
+    const int vocab_size = backend_->model_info().vocab_size;
+    if (rows <= 0 || vocab_size <= 0) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    size_t elems = 0U;
+    size_t bytes = 0U;
+    if (!checked_mul(static_cast<size_t>(rows), static_cast<size_t>(vocab_size), elems) ||
+        !checked_mul(elems, sizeof(float), bytes)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (spec_draft_logits_buf_.data != nullptr && spec_draft_logits_buf_.bytes >= bytes) {
+        return WARP_OK;
+    }
+
+    SpecDeviceBuffer new_buf;
+    void* raw = nullptr;
+    if (const cudaError_t err = cudaMalloc(&raw, bytes); err != cudaSuccess) {
+        return cuda_to_warp(err);
+    }
+    new_buf.data = static_cast<std::byte*>(raw);
+    new_buf.bytes = bytes;
+    if (const cudaError_t err = cudaMemsetAsync(new_buf.data, 0, bytes, stream_);
+        err != cudaSuccess) {
+        return cuda_to_warp(err);
+    }
+    if (const cudaError_t err = cudaStreamSynchronize(stream_); err != cudaSuccess) {
+        return cuda_to_warp(err);
+    }
+    spec_draft_logits_buf_ = std::move(new_buf);
+    return WARP_OK;
+}
+
+void SchedulerPipeA::sync_speculative_state_after_reconfigure() {
+    if (active_speculative_mode() == WARP_SPECULATIVE_DISABLED) {
+        release_spec_resources();
+    } else if (spec_device_buf_.data != nullptr &&
+               (spec_alloc_max_batch_ != config_.max_batch ||
+                spec_alloc_max_rows_ != max_bucket_rows_ ||
+                spec_alloc_has_xnorm_ != (backend_->neural_drafter() != nullptr))) {
+        release_spec_resources();
+    }
+    suffix_drafter_ =
+        std::make_unique<speculative::SuffixDrafter>(build_suffix_drafter_config(config_));
+    (void)draft_policy_.reconfigure(build_draft_policy_config(*backend_, config_));
 }
 
 void SchedulerPipeA::release_dynamic_resources() noexcept {
@@ -600,6 +858,10 @@ void SchedulerPipeA::clear_slot_runtime(size_t slot_idx) noexcept {
     if (slot_idx < slot_rt_.size()) {
         slot_rt_[slot_idx] = SlotRuntime{};
     }
+    if (suffix_drafter_ != nullptr) {
+        (void)suffix_drafter_->reset_slot(slot_idx);
+    }
+    draft_policy_.reset_slot(slot_idx);
 }
 
 void SchedulerPipeA::record_llg_cpu_latency(uint64_t latency_ns) noexcept {
@@ -979,6 +1241,7 @@ warp_status_t SchedulerPipeA::capture_decode_graph(int bucket_rows) {
         .global_layer_stride_entries = global_layer_stride_entries_,
         .total_rows = bucket_rows,
         .max_kv_len = config_.max_context_tokens,
+        .d_final_norm_out_optional = d_decode_x_norm_buf_,
         .trace_hooks = nullptr,
     };
 
@@ -1077,6 +1340,14 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
     const RequestSlot& slot = core_.slot(plan.slot_idx);
     SlotRuntime& rt = slot_rt_[plan.slot_idx];
     const bool run_sampling = plan.is_final_prompt_chunk && slot.max_new_tokens > 0;
+    const bool capture_prefill_xnorm = run_sampling &&
+                                       (active_speculative_mode() != WARP_SPECULATIVE_DISABLED) &&
+                                       (backend_->neural_drafter() != nullptr);
+    if (capture_prefill_xnorm) {
+        if (const warp_status_t st = ensure_spec_resources(); st != WARP_OK) {
+            return st;
+        }
+    }
 
     SampledSlotMeta meta{};
     meta.slot_idx = plan.slot_idx;
@@ -1184,6 +1455,16 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
         }
 
         if (run_sampling) {
+            if (capture_prefill_xnorm && d_slot_last_x_norm_ != nullptr) {
+                const size_t xnorm_bytes =
+                    static_cast<size_t>(backend_->model_info().hidden_size) * sizeof(uint16_t);
+                if (const cudaError_t err =
+                        cudaMemcpyAsync(dev_slot_last_x_norm(plan.slot_idx), norm_out, xnorm_bytes,
+                                        cudaMemcpyDeviceToDevice, stream_);
+                    err != cudaSuccess) {
+                    return cuda_to_warp(err);
+                }
+            }
             if (const warp_status_t st = backend_->forward_lm_head_rows(
                     norm_out, 1LL, backend_->d_decode_logits_buffer(), stream_);
                 st != WARP_OK) {
@@ -1218,6 +1499,9 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
         }
         if (run_sampling) {
             sampled_res = host_results_ptr()[0];
+            if (capture_prefill_xnorm && d_slot_last_x_norm_ != nullptr) {
+                rt.has_last_x_norm = true;
+            }
         }
     }
 
@@ -1264,9 +1548,27 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
         }
         clear_slot_runtime(plan.slot_idx);
     } else {
+        if (suffix_drafter_ != nullptr) {
+            (void)suffix_drafter_->reset_slot(plan.slot_idx);
+            (void)suffix_drafter_->ingest_tokens(plan.slot_idx,
+                                                 core_.slot(plan.slot_idx).prompt_span());
+            for (const StepEvent& ev : events) {
+                if (ev.token_id >= 0) {
+                    (void)suffix_drafter_->ingest_tokens(
+                        plan.slot_idx, std::span<const int32_t>(&ev.token_id, 1U));
+                }
+            }
+        }
+        draft_policy_.reset_slot(plan.slot_idx);
         for (const PendingFfEnqueue& enq : ff_enqueues) {
             core_.enqueue_ff_tokens(enq.slot_idx, enq.tokens, enq.grammar_stopped);
         }
+    }
+
+    if (const warp_status_t st =
+            backend_->on_slots_committed(static_cast<int>(events.size()), stream_);
+        st != WARP_OK) {
+        return st;
     }
 
     if (on_event) {
@@ -1283,6 +1585,14 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
     const size_t slot_count = plan.slot_indices.size();
     for (size_t s = 0U; s < slot_count; ++s) {
         if (const warp_status_t st = ensure_slot_sampler(plan.slot_indices[s]); st != WARP_OK) {
+            return st;
+        }
+    }
+
+    const bool capture_decode_xnorm = (active_speculative_mode() != WARP_SPECULATIVE_DISABLED) &&
+                                      (backend_->neural_drafter() != nullptr);
+    if (capture_decode_xnorm) {
+        if (const warp_status_t st = ensure_spec_resources(); st != WARP_OK) {
             return st;
         }
     }
@@ -1450,6 +1760,7 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
                 .global_layer_stride_entries = global_layer_stride_entries_,
                 .total_rows = live_rows,
                 .max_kv_len = plan.max_kv_len,
+                .d_final_norm_out_optional = d_decode_x_norm_buf_,
                 .trace_hooks = trace_hooks_,
             };
             const PdlScope pdl_scope;
@@ -1611,22 +1922,59 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
         return st;
     }
 
-    for (size_t s = 0U; s < slot_count; ++s) {
-        const size_t slot_idx = plan.slot_indices[s];
-        if (finished_flags[s] || core_.slot(slot_idx).phase == SlotPhase::Free ||
-            core_.slot(slot_idx).request_id != slot_req_ids[s]) {
-            const warp_finish_reason_t fallback_reason =
-                slot_grammar_stopped[s] ? WARP_FINISH_GRAMMAR_STOP : WARP_FINISH_LENGTH;
-            if (!per_slot_events[s].empty()) {
-                per_slot_events[s].back().is_finished = true;
-                if (per_slot_events[s].back().finish_reason == WARP_FINISH_NONE) {
-                    per_slot_events[s].back().finish_reason = fallback_reason;
+    int total_committed_tokens = 0;
+    const int hidden_size = backend_->model_info().hidden_size;
+    {
+        const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+        for (size_t s = 0U; s < slot_count; ++s) {
+            const size_t slot_idx = plan.slot_indices[s];
+            const DecodeSlotSlice sl = plan.slot_slices.empty()
+                                           ? DecodeSlotSlice{.slot_idx = slot_idx,
+                                                             .start_row = static_cast<int>(s),
+                                                             .row_count = 1,
+                                                             .ff_token_count = 0,
+                                                             .sample_last_row = true}
+                                           : plan.slot_slices[s];
+            total_committed_tokens += static_cast<int>(per_slot_events[s].size());
+            if (finished_flags[s] || core_.slot(slot_idx).phase == SlotPhase::Free ||
+                core_.slot(slot_idx).request_id != slot_req_ids[s]) {
+                const warp_finish_reason_t fallback_reason =
+                    slot_grammar_stopped[s] ? WARP_FINISH_GRAMMAR_STOP : WARP_FINISH_LENGTH;
+                if (!per_slot_events[s].empty()) {
+                    per_slot_events[s].back().is_finished = true;
+                    if (per_slot_events[s].back().finish_reason == WARP_FINISH_NONE) {
+                        per_slot_events[s].back().finish_reason = fallback_reason;
+                    }
+                } else {
+                    per_slot_events[s].push_back(
+                        make_terminal_step_event(slot_req_ids[s], slot_phases[s], fallback_reason));
                 }
+                clear_slot_runtime(slot_idx);
             } else {
-                per_slot_events[s].push_back(
-                    make_terminal_step_event(slot_req_ids[s], slot_phases[s], fallback_reason));
+                if (suffix_drafter_ != nullptr) {
+                    for (const StepEvent& ev : per_slot_events[s]) {
+                        if (ev.token_id >= 0) {
+                            (void)suffix_drafter_->ingest_tokens(
+                                slot_idx, std::span<const int32_t>(&ev.token_id, 1U));
+                        }
+                    }
+                }
+                if (capture_decode_xnorm && d_decode_x_norm_buf_ != nullptr &&
+                    d_slot_last_x_norm_ != nullptr && sl.row_count > 0) {
+                    const int last_row = sl.start_row + sl.row_count - 1;
+                    const uint16_t* src_row =
+                        d_decode_x_norm_buf_ +
+                        (static_cast<size_t>(last_row) * static_cast<size_t>(hidden_size));
+                    const size_t xnorm_bytes = static_cast<size_t>(hidden_size) * sizeof(uint16_t);
+                    if (const cudaError_t err =
+                            cudaMemcpyAsync(dev_slot_last_x_norm(slot_idx), src_row, xnorm_bytes,
+                                            cudaMemcpyDeviceToDevice, stream_);
+                        err != cudaSuccess) {
+                        return cuda_to_warp(err);
+                    }
+                    slot_rt_[slot_idx].has_last_x_norm = true;
+                }
             }
-            clear_slot_runtime(slot_idx);
         }
     }
 
@@ -1634,6 +1982,11 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
         if (core_.slot(enq.slot_idx).phase == SlotPhase::Decoding) {
             core_.enqueue_ff_tokens(enq.slot_idx, enq.tokens, enq.grammar_stopped);
         }
+    }
+
+    if (const warp_status_t st = backend_->on_slots_committed(total_committed_tokens, stream_);
+        st != WARP_OK) {
+        return st;
     }
 
     if (on_event) {
@@ -1646,11 +1999,1046 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
     return WARP_OK;
 }
 
-warp_status_t SchedulerPipeA::step(const StepCallback& on_event) {
-    StepPlan plan{};
-    if (const warp_status_t st = core_.plan_next_step(plan); st != WARP_OK) {
+warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> decode_slots,
+                                                       const StepCallback& on_event) {
+    const size_t initial_slot_count = decode_slots.size();
+    for (const size_t slot_idx : decode_slots) {
+        if (const warp_status_t st = ensure_slot_sampler(slot_idx); st != WARP_OK) {
+            return st;
+        }
+    }
+    if (const warp_status_t st = ensure_spec_resources(); st != WARP_OK) {
         return st;
     }
+
+    const int32_t vocab_size = backend_->model_info().vocab_size;
+    const int32_t hidden_size = backend_->model_info().hidden_size;
+    const sampling::ReasoningDialect& dialect = backend_->dialect();
+    speculative::NeuralDrafter* const drafter = backend_->neural_drafter();
+    const bool neural_ready = (drafter != nullptr && drafter->is_ready());
+    const TargetFrozenKvViews frozen_views = backend_->target_frozen_kv_views();
+
+    // ---- Stage 1: Draft Proposal (SuffixDrafter -> NeuralDrafter under DraftPolicy) ----
+    struct SlotDraftPlan {
+        size_t slot_idx = 0U;
+        speculative::DraftSource source = speculative::DraftSource::None;
+        std::array<int32_t, static_cast<size_t>(speculative::kMaxSpecDraftTokens)> tokens{};
+        int draft_len = 0;
+        const float* d_draft_logits = nullptr;
+        uint64_t drafter_time_us = 0ULL;
+        bool grammar_active = false;
+        bool is_idle_fork = false;
+        bool is_reasoning_forced = false;
+        bool grammar_truncated = false;
+        bool mask_error = false;
+        uint64_t llg_cpu_ns = 0ULL;
+        sampling::ReasoningPhase pre_phase = sampling::ReasoningPhase::Answer;
+        bool was_in_tool_call = false;
+    };
+
+    std::vector<SlotDraftPlan> draft_plans(initial_slot_count);
+    std::vector<int> requested_k(initial_slot_count, 0);
+    std::vector<int> granted_k(initial_slot_count, 0);
+    std::vector<speculative::DraftDecision> decisions(initial_slot_count);
+
+    for (size_t s = 0U; s < initial_slot_count; ++s) {
+        const size_t slot_idx = decode_slots[s];
+        const RequestSlot& slot = core_.slot(slot_idx);
+        SlotRuntime& rt = slot_rt_[slot_idx];
+        SlotDraftPlan& dp = draft_plans[s];
+        dp.slot_idx = slot_idx;
+        dp.pre_phase = rt.sampler.phase();
+        dp.was_in_tool_call = rt.sampler.controller().in_tool_call();
+
+        const std::optional<int32_t> forced = rt.sampler.next_forced_token();
+        dp.is_reasoning_forced = forced.has_value();
+        if (!dp.is_reasoning_forced && rt.llg.has_matcher()) {
+            dp.grammar_active = rt.llg.is_active_for_phase(dp.pre_phase);
+            dp.is_idle_fork = rt.llg.needs_idle_fork_handling(dp.pre_phase);
+        }
+
+        const int rem_ctx = std::max(0, config_.max_context_tokens - slot.kv_len);
+        const int rem_gen = std::max(0, slot.max_new_tokens - slot.generated_tokens);
+        const int chunk_extra = std::max(0, config_.max_chunk_tokens - 1);
+        const bool block_spec = dp.is_reasoning_forced || dp.is_idle_fork || slot.grammar.stopped ||
+                                dp.pre_phase == sampling::ReasoningPhase::Forcing ||
+                                dp.pre_phase == sampling::ReasoningPhase::WaitingUtf8;
+        const int slot_max_k = block_spec
+                                   ? 0
+                                   : std::min({speculative::kMaxSpecDraftTokens, chunk_extra,
+                                               std::max(0, rem_ctx - 1), std::max(0, rem_gen - 1)});
+        if (slot_max_k <= 0) {
+            continue;
+        }
+
+        const bool can_use_neural = neural_ready && rt.has_last_x_norm &&
+                                    d_slot_last_x_norm_ != nullptr && slot.kv_len > 0 &&
+                                    slot.last_token_id >= 0 && slot.last_token_id < vocab_size;
+        const speculative::DraftPolicyRequest pol_req{
+            .slot_idx = slot_idx,
+            .max_draft_len = slot_max_k,
+            .active_batch_size = static_cast<int>(initial_slot_count),
+            .grammar_forbids_suffix = false,
+            .grammar_forbids_neural = !can_use_neural,
+        };
+        decisions[s] = draft_policy_.choose_draft(pol_req, suffix_drafter_.get());
+
+        if (forced_verify_mode_ != speculative::ForcedVerifyMode::Normal &&
+            decisions[s].target_k == 0) {
+            if (can_use_neural) {
+                decisions[s].source = speculative::DraftSource::Neural;
+                decisions[s].target_k = std::min(4, slot_max_k);
+            } else if (suffix_drafter_ != nullptr) {
+                speculative::DraftProposal forced_prop{};
+                if (suffix_drafter_->propose(slot_idx, slot_max_k, forced_prop) &&
+                    forced_prop.draft_len > 0) {
+                    decisions[s].source = speculative::DraftSource::Suffix;
+                    decisions[s].target_k = forced_prop.draft_len;
+                    decisions[s].suffix_proposal = forced_prop;
+                }
+            }
+        }
+        requested_k[s] = std::max(0, decisions[s].target_k);
+    }
+
+    if (const warp_status_t st =
+            speculative::allocate_batch_draft_budgets(requested_k, kMaxSpecBatchRows, granted_k);
+        st != WARP_OK) {
+        return st;
+    }
+
+    std::vector<size_t> neural_plan_indices;
+    std::vector<speculative::NeuralDraftRequest> neural_reqs;
+    int prob_slot_count = 0;
+    int total_prob_rows = 0;
+
+    for (size_t s = 0U; s < initial_slot_count; ++s) {
+        SlotDraftPlan& dp = draft_plans[s];
+        const int k = granted_k[s];
+        if (k <= 0) {
+            continue;
+        }
+        if (decisions[s].source == speculative::DraftSource::Suffix) {
+            dp.source = speculative::DraftSource::Suffix;
+            dp.draft_len = std::min(k, decisions[s].suffix_proposal.draft_len);
+            for (int j = 0; j < dp.draft_len; ++j) {
+                dp.tokens[static_cast<size_t>(j)] =
+                    decisions[s].suffix_proposal.token_ids[static_cast<size_t>(j)];
+            }
+        } else if (decisions[s].source == speculative::DraftSource::Neural && neural_ready) {
+            const SlotRuntime& rt = slot_rt_[dp.slot_idx];
+            const sampling::SamplingParams& sp = rt.sampler.sampling_params();
+            const bool want_probs =
+                (forced_verify_mode_ == speculative::ForcedVerifyMode::Normal) &&
+                (sp.temperature > 0.0F) && (sp.top_k != 1) &&
+                drafter->provides_draft_distributions();
+            if (want_probs) {
+                ++prob_slot_count;
+                total_prob_rows += k;
+            }
+            neural_plan_indices.push_back(s);
+        }
+    }
+
+    if (!neural_plan_indices.empty()) {
+        if (prob_slot_count > 1) {
+            if (const warp_status_t st = ensure_spec_draft_logits_buffer(total_prob_rows);
+                st != WARP_OK) {
+                return st;
+            }
+        }
+
+        const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+        StreamSyncOnExit sync_on_exit(stream_);
+
+        std::byte* h_base = host_stage_ptr();
+        for (const size_t s : neural_plan_indices) {
+            const size_t slot_idx = draft_plans[s].slot_idx;
+            pack_slot_block_tables(slot_idx, core_.slot(slot_idx).kv_state);
+        }
+
+        const uint32_t* d_last_swa_tbl = nullptr;
+        if (frozen_views.last_swa_group_idx >= 0 && swa_layer_stride_entries_ > 0) {
+            const size_t layer_off = static_cast<size_t>(frozen_views.last_swa_group_idx) *
+                                     static_cast<size_t>(swa_layer_stride_entries_) *
+                                     sizeof(uint32_t);
+            const size_t copy_bytes =
+                static_cast<size_t>(swa_layer_stride_entries_) * sizeof(uint32_t);
+            if (const cudaError_t err =
+                    cudaMemcpyAsync(d_stage_base_ + stage_layout_.swa_tables_off + layer_off,
+                                    h_base + stage_layout_.swa_tables_off + layer_off, copy_bytes,
+                                    cudaMemcpyHostToDevice, stream_);
+                err != cudaSuccess) {
+                return cuda_to_warp(err);
+            }
+            d_last_swa_tbl = reinterpret_cast<const uint32_t*>(
+                d_stage_base_ + stage_layout_.swa_tables_off + layer_off);
+        }
+
+        const uint32_t* d_last_global_tbl = nullptr;
+        if (frozen_views.last_global_group_idx >= 0 && global_layer_stride_entries_ > 0) {
+            const size_t layer_off = static_cast<size_t>(frozen_views.last_global_group_idx) *
+                                     static_cast<size_t>(global_layer_stride_entries_) *
+                                     sizeof(uint32_t);
+            const size_t copy_bytes =
+                static_cast<size_t>(global_layer_stride_entries_) * sizeof(uint32_t);
+            if (const cudaError_t err =
+                    cudaMemcpyAsync(d_stage_base_ + stage_layout_.global_tables_off + layer_off,
+                                    h_base + stage_layout_.global_tables_off + layer_off,
+                                    copy_bytes, cudaMemcpyHostToDevice, stream_);
+                err != cudaSuccess) {
+                return cuda_to_warp(err);
+            }
+            d_last_global_tbl = reinterpret_cast<const uint32_t*>(
+                d_stage_base_ + stage_layout_.global_tables_off + layer_off);
+        }
+        sync_on_exit.arm();
+
+        neural_reqs.reserve(neural_plan_indices.size());
+        int prob_row_cursor = 0;
+        for (const size_t s : neural_plan_indices) {
+            const SlotDraftPlan& dp = draft_plans[s];
+            const RequestSlot& slot = core_.slot(dp.slot_idx);
+            const SlotRuntime& rt = slot_rt_[dp.slot_idx];
+            const sampling::SamplingParams& sp = rt.sampler.sampling_params();
+            const int k = granted_k[s];
+            const bool want_probs =
+                (forced_verify_mode_ == speculative::ForcedVerifyMode::Normal) &&
+                (sp.temperature > 0.0F) && (sp.top_k != 1) &&
+                drafter->provides_draft_distributions();
+            float* logits_dst = nullptr;
+            if (want_probs && prob_slot_count > 1) {
+                logits_dst =
+                    reinterpret_cast<float*>(spec_draft_logits_buf_.data) +
+                    (static_cast<size_t>(prob_row_cursor) * static_cast<size_t>(vocab_size));
+                prob_row_cursor += k;
+            }
+            neural_reqs.push_back(speculative::NeuralDraftRequest{
+                .slot_idx = static_cast<int>(dp.slot_idx),
+                .seq_id = static_cast<int>(dp.slot_idx),
+                .draft_len = k,
+                .anchor_position = slot.kv_len,
+                .kv_len_before = slot.kv_len,
+                .anchor_token_id = slot.last_token_id,
+                .d_target_x_norm = dev_slot_last_x_norm(dp.slot_idx),
+                .d_swa_block_table = d_last_swa_tbl,
+                .d_global_block_table = d_last_global_tbl,
+                .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
+                .max_global_blocks_per_seq = max_global_blocks_per_seq_,
+                .output_draft_probs = want_probs,
+                .d_draft_logits_out = logits_dst,
+                .temperature = want_probs ? sp.temperature : 0.0F,
+                .seed = want_probs ? sp.seed : 0ULL,
+                .step_idx = want_probs ? static_cast<uint64_t>(slot.generated_tokens) : 0ULL,
+            });
+        }
+
+        std::vector<speculative::NeuralDraftResult> neural_outs(neural_reqs.size());
+        if (const warp_status_t st = drafter->draft_batch(neural_reqs, neural_outs, stream_);
+            st != WARP_OK) {
+            return st;
+        }
+        sync_on_exit.disarm();
+
+        for (size_t i = 0U; i < neural_plan_indices.size(); ++i) {
+            SlotDraftPlan& dp = draft_plans[neural_plan_indices[i]];
+            const speculative::NeuralDraftResult& res = neural_outs[i];
+            dp.source = speculative::DraftSource::Neural;
+            dp.draft_len = std::min(res.proposal.draft_len, speculative::kMaxSpecDraftTokens);
+            for (int j = 0; j < dp.draft_len; ++j) {
+                dp.tokens[static_cast<size_t>(j)] = res.proposal.token_ids[static_cast<size_t>(j)];
+            }
+            dp.d_draft_logits = res.d_draft_logits;
+            dp.drafter_time_us = res.drafter_time_us;
+        }
+    }
+
+    // Grammar pre-validation (SuffixDrafter and NeuralDrafter never bypass active grammar).
+    for (SlotDraftPlan& dp : draft_plans) {
+        int clean_len = 0;
+        while (clean_len < dp.draft_len) {
+            const int32_t tok = dp.tokens[static_cast<size_t>(clean_len)];
+            if (tok < 0 || tok >= vocab_size) {
+                break;
+            }
+            ++clean_len;
+        }
+        dp.draft_len = clean_len;
+
+        if (!dp.grammar_active || dp.draft_len <= 0) {
+            continue;
+        }
+        SlotRuntime& rt = slot_rt_[dp.slot_idx];
+        std::array<uint32_t, static_cast<size_t>(speculative::kMaxSpecDraftTokens)> u32_toks{};
+        for (int j = 0; j < dp.draft_len; ++j) {
+            u32_toks[static_cast<size_t>(j)] =
+                static_cast<uint32_t>(dp.tokens[static_cast<size_t>(j)]);
+        }
+        uint64_t val_ns = 0ULL;
+        ++llg_validate_count_;
+        const int32_t valid =
+            rt.llg.validate_tokens(u32_toks.data(), static_cast<size_t>(dp.draft_len), &val_ns);
+        dp.llg_cpu_ns += val_ns;
+        record_llg_cpu_latency(val_ns);
+        if (valid < 0) {
+            dp.mask_error = true;
+            dp.grammar_truncated = true;
+            dp.draft_len = 0;
+        } else if (valid < dp.draft_len) {
+            llg_reject_count_ += static_cast<uint64_t>(dp.draft_len - valid);
+            dp.draft_len = valid;
+            dp.grammar_truncated = true;
+        }
+    }
+
+    // ---- Stage 2: Target Verify Forward (NT = 1 + K, sum_i NT_i <= 16) ----
+    std::vector<std::span<const int32_t>> per_slot_drafts(static_cast<size_t>(config_.max_batch));
+    std::vector<size_t> slot_to_plan_idx(static_cast<size_t>(config_.max_batch),
+                                         initial_slot_count);
+    for (size_t s = 0U; s < initial_slot_count; ++s) {
+        const SlotDraftPlan& dp = draft_plans[s];
+        slot_to_plan_idx[dp.slot_idx] = s;
+        if (dp.draft_len > 0) {
+            per_slot_drafts[dp.slot_idx] =
+                std::span<const int32_t>(dp.tokens.data(), static_cast<size_t>(dp.draft_len));
+        }
+    }
+
+    StepPlan step_plan{};
+    if (const warp_status_t st = core_.build_speculative_decode_step(per_slot_drafts, step_plan);
+        st != WARP_OK) {
+        return st;
+    }
+    if (step_plan.kind != StepKind::DecodeBatch) {
+        return dispatch_step_plan(step_plan, on_event);
+    }
+
+    const DecodePlan& plan = step_plan.decode;
+    SpecStepRollbackGuard rollback_guard(core_, plan);
+    ScopedBoolFlag in_spec_guard(in_spec_step_);
+
+    const int live_rows = plan.live_rows;
+    const size_t slot_count = plan.slot_indices.size();
+    bool launch_graph = plan.use_cuda_graph && backend_->supports_full_resident_graphs();
+
+    std::vector<int> spec_consumed_drafts(slot_count, 0);
+    std::vector<int> slot_llg_stopped_at_draft(slot_count, -1);
+    std::vector<uint8_t> slot_needs_mask(slot_count, 0U);
+    std::vector<uint8_t> slot_mask_error(slot_count, 0U);
+    std::vector<uint8_t> slot_is_idle_fork(slot_count, 0U);
+    std::vector<uint8_t> slot_is_reasoning_forced(slot_count, 0U);
+    std::vector<uint64_t> slot_llg_cpu_ns(slot_count, 0ULL);
+
+    auto rollback_spec_llg = [&]() noexcept {
+        for (size_t s = 0U; s < slot_count; ++s) {
+            if (spec_consumed_drafts[s] > 0) {
+                SlotRuntime& rt = slot_rt_[plan.slot_indices[s]];
+                if (rt.llg.has_matcher() && !rt.llg.is_error()) {
+                    (void)rt.llg.rollback(static_cast<size_t>(spec_consumed_drafts[s]));
+                }
+                spec_consumed_drafts[s] = 0;
+            }
+        }
+    };
+
+    float verify_ms = 0.0F;
+    {
+        const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+        StreamSyncOnExit sync_on_exit(stream_);
+
+        const int bucket_rows = launch_graph ? plan.graph_bucket_rows : live_rows;
+        if (launch_graph && !captured_graphs_.contains(bucket_rows)) {
+            if (core_.should_capture_graph(bucket_rows)) {
+                if (const warp_status_t st = capture_decode_graph(bucket_rows); st != WARP_OK) {
+                    core_.release_captured_graph(bucket_rows);
+                    return st;
+                }
+            } else {
+                launch_graph = false;
+            }
+        }
+
+        std::byte* base = host_stage_ptr();
+        auto* tok_ids = reinterpret_cast<int32_t*>(base + stage_layout_.token_ids_off);
+        auto* positions = reinterpret_cast<int32_t*>(base + stage_layout_.positions_off);
+        auto* kv_lens = reinterpret_cast<int32_t*>(base + stage_layout_.kv_lens_off);
+        auto* row_to_seq = reinterpret_cast<int32_t*>(base + stage_layout_.row_to_seq_off);
+        auto* bias_dst =
+            reinterpret_cast<sampling::LogitBiasEntry*>(base + stage_layout_.bias_entries_off);
+        sampling::SpecVerifyRowParams* h_spec_params = host_spec_row_params_ptr();
+
+        for (int r = 0; r < live_rows; ++r) {
+            const auto ru = static_cast<size_t>(r);
+            tok_ids[r] = plan.token_ids[ru];
+            positions[r] = plan.positions[ru];
+            kv_lens[r] = plan.kv_lens[ru];
+            row_to_seq[r] = plan.row_to_seq[ru];
+        }
+        for (int r = live_rows; r < bucket_rows; ++r) {
+            tok_ids[r] = -1;
+            positions[r] = -1;
+            kv_lens[r] = 0;
+            row_to_seq[r] = -1;
+        }
+
+        size_t bias_cursor = 0U;
+        uint32_t max_top_lp = 0U;
+        bool any_needs_mask = false;
+
+        for (size_t s = 0U; s < slot_count; ++s) {
+            const DecodeSlotSlice& sl = plan.slot_slices[s];
+            const RequestSlot& slot = core_.slot(sl.slot_idx);
+            SlotRuntime& rt = slot_rt_[sl.slot_idx];
+            const size_t dp_idx = slot_to_plan_idx[sl.slot_idx];
+            const SlotDraftPlan* dp =
+                (dp_idx < draft_plans.size()) ? &draft_plans[dp_idx] : nullptr;
+
+            pack_slot_block_tables(sl.slot_idx, slot.kv_state);
+
+            const std::optional<int32_t> forced = rt.sampler.next_forced_token();
+            slot_is_reasoning_forced[s] = forced.has_value() ? 1U : 0U;
+            if (dp != nullptr) {
+                slot_mask_error[s] = dp->mask_error ? 1U : 0U;
+                slot_is_idle_fork[s] = dp->is_idle_fork ? 1U : 0U;
+                slot_llg_cpu_ns[s] = dp->llg_cpu_ns;
+                if (!forced.has_value() && (dp->grammar_active || dp->is_idle_fork)) {
+                    slot_needs_mask[s] = 1U;
+                    any_needs_mask = true;
+                }
+            }
+
+            const std::vector<sampling::LogitBiasEntry> biases = rt.sampler.effective_logit_bias();
+            if (bias_cursor + biases.size() > max_bias_entries_) {
+                return WARP_ERR_INVALID_ARG;
+            }
+            if (!biases.empty()) {
+                std::memcpy(bias_dst + bias_cursor, biases.data(),
+                            biases.size() * sizeof(sampling::LogitBiasEntry));
+            }
+            const sampling::DeviceLogitBiasSlice bias_slice{
+                .offset = static_cast<int32_t>(bias_cursor),
+                .count = static_cast<int32_t>(biases.size()),
+            };
+            bias_cursor += biases.size();
+
+            const sampling::SamplingParams& sp = rt.sampler.sampling_params();
+            max_top_lp = std::max(max_top_lp, sp.top_logprobs);
+
+            const int draft_k = sl.spec_draft_count;
+            const float* slot_draft_logits =
+                (dp != nullptr && dp->source == speculative::DraftSource::Neural)
+                    ? dp->d_draft_logits
+                    : nullptr;
+
+            for (int j = 0; j < sl.row_count; ++j) {
+                const int r = sl.start_row + j;
+                const bool is_draft_row = (j < draft_k);
+                const int32_t draft_tok =
+                    is_draft_row ? plan.token_ids[static_cast<size_t>(r + 1)] : -1;
+                const float* row_draft_logits =
+                    (is_draft_row && slot_draft_logits != nullptr)
+                        ? (slot_draft_logits +
+                           (static_cast<size_t>(j) * static_cast<size_t>(vocab_size)))
+                        : nullptr;
+                const bool use_full = (row_draft_logits != nullptr);
+
+                h_spec_params[r] = sampling::SpecVerifyRowParams{
+                    .sample_params =
+                        sampling::DeviceSamplingRowParams{
+                            .temperature = sp.temperature,
+                            .top_k = sp.top_k,
+                            .top_p = sp.top_p,
+                            .min_p = sp.min_p,
+                            .seed = sp.seed,
+                            .step_idx = rt.sampling_step_idx + static_cast<uint64_t>(j),
+                            .top_logprobs = sp.top_logprobs,
+                            .forced_token_id = (j == 0) ? forced.value_or(-1) : -1,
+                            .bias_slice = bias_slice,
+                            .d_bitmask = (slot_needs_mask[s] != 0U && slot_mask_error[s] == 0U)
+                                             ? dev_spec_bitmask_ptr(static_cast<size_t>(r))
+                                             : nullptr,
+                            .flags = 0U,
+                        },
+                    .draft_token_id = draft_tok,
+                    .d_draft_logits = row_draft_logits,
+                    .draft_temperature = (sp.temperature > 0.0F) ? sp.temperature : 1.0F,
+                    .reject_mode =
+                        static_cast<uint8_t>(use_full ? sampling::SpecRejectMode::FullDistribution
+                                                      : sampling::SpecRejectMode::PointMass),
+                    .forced_mode = static_cast<uint8_t>(forced_verify_mode_),
+                };
+            }
+        }
+
+        if (const warp_status_t st = upload_stage_async(stage_layout_.total_bytes); st != WARP_OK) {
+            return st;
+        }
+        if (const cudaError_t err = cudaMemcpyAsync(d_spec_row_params_, h_spec_params,
+                                                    static_cast<size_t>(live_rows) *
+                                                        sizeof(sampling::SpecVerifyRowParams),
+                                                    cudaMemcpyHostToDevice, stream_);
+            err != cudaSuccess) {
+            return cuda_to_warp(err);
+        }
+        sync_on_exit.arm();
+
+        const auto verify_t0 = std::chrono::steady_clock::now();
+
+        if (launch_graph) {
+            const cudaGraphExec_t exec = captured_graphs_.at(bucket_rows);
+            if (const cudaError_t err = cudaGraphLaunch(exec, stream_); err != cudaSuccess) {
+                return cuda_to_warp(err);
+            }
+        } else {
+            if (const warp_status_t st =
+                    backend_->prepare_for_capture(live_rows, plan.max_kv_len, stream_);
+                st != WARP_OK) {
+                return st;
+            }
+            const DecodeRunArgs eager_args{
+                .d_token_ids =
+                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.token_ids_off),
+                .d_positions =
+                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.positions_off),
+                .d_kv_lens =
+                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.kv_lens_off),
+                .d_row_to_seq =
+                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.row_to_seq_off),
+                .d_swa_block_tables =
+                    reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.swa_tables_off),
+                .d_global_block_tables = reinterpret_cast<const uint32_t*>(
+                    d_stage_base_ + stage_layout_.global_tables_off),
+                .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
+                .max_global_blocks_per_seq = max_global_blocks_per_seq_,
+                .swa_layer_stride_entries = swa_layer_stride_entries_,
+                .global_layer_stride_entries = global_layer_stride_entries_,
+                .total_rows = live_rows,
+                .max_kv_len = plan.max_kv_len,
+                .d_final_norm_out_optional = d_decode_x_norm_buf_,
+                .trace_hooks = trace_hooks_,
+            };
+            const PdlScope pdl_scope;
+            if (const warp_status_t st = backend_->forward_decode_batch(
+                    eager_args, backend_->d_decode_logits_buffer(), stream_);
+                st != WARP_OK) {
+                return st;
+            }
+        }
+
+        // ---- Stage 3a: Overlapped per-row llguidance mask_j computation & H2D upload ----
+        if (any_needs_mask) {
+            bool any_mask_copied = false;
+            StreamSyncOnExit mask_sync_on_exit(mask_copy_stream_);
+
+            for (size_t s = 0U; s < slot_count; ++s) {
+                if (slot_needs_mask[s] == 0U || slot_mask_error[s] != 0U) {
+                    continue;
+                }
+                const DecodeSlotSlice& sl = plan.slot_slices[s];
+                SlotRuntime& rt = slot_rt_[sl.slot_idx];
+                const int draft_k = sl.spec_draft_count;
+                const bool idle_fork = (slot_is_idle_fork[s] != 0U);
+
+                for (int j = 0; j < sl.row_count; ++j) {
+                    const int r = sl.start_row + j;
+                    uint32_t* const h_mask = host_spec_bitmask_ptr(static_cast<size_t>(r));
+
+                    if (j > 0 && rt.llg.is_stopped_cleanly()) {
+                        slot_llg_stopped_at_draft[s] = j - 1;
+                        // Fill remaining unused row masks cleanly by copying the previous mask.
+                        const uint32_t* prev_mask =
+                            host_spec_bitmask_ptr(static_cast<size_t>(r - 1));
+                        for (int rem = j; rem < sl.row_count; ++rem) {
+                            const int rr = sl.start_row + rem;
+                            uint32_t* dst_m = host_spec_bitmask_ptr(static_cast<size_t>(rr));
+                            std::memcpy(dst_m, prev_mask, mask_bytes_per_slot_);
+                            if (const cudaError_t err =
+                                    cudaMemcpyAsync(dev_spec_bitmask_ptr(static_cast<size_t>(rr)),
+                                                    dst_m, mask_bytes_per_slot_,
+                                                    cudaMemcpyHostToDevice, mask_copy_stream_);
+                                err != cudaSuccess) {
+                                rollback_spec_llg();
+                                return cuda_to_warp(err);
+                            }
+                            mask_sync_on_exit.arm();
+                            any_mask_copied = true;
+                        }
+                        break;
+                    }
+
+                    ++llg_mask_count_;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const warp_status_t mask_st = rt.llg.compute_step_mask_checked(
+                        h_mask, mask_bytes_per_slot_, vocab_size, idle_fork, dialect);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    slot_llg_cpu_ns[s] += static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+                    if (mask_st != WARP_OK) {
+                        slot_mask_error[s] = 1U;
+                        break;
+                    }
+                    if (const cudaError_t err = cudaMemcpyAsync(
+                            dev_spec_bitmask_ptr(static_cast<size_t>(r)), h_mask,
+                            mask_bytes_per_slot_, cudaMemcpyHostToDevice, mask_copy_stream_);
+                        err != cudaSuccess) {
+                        rollback_spec_llg();
+                        return cuda_to_warp(err);
+                    }
+                    mask_sync_on_exit.arm();
+                    any_mask_copied = true;
+
+                    if (j < draft_k) {
+                        const int32_t draft_tok = plan.token_ids[static_cast<size_t>(r + 1)];
+                        const auto ct0 = std::chrono::steady_clock::now();
+                        const warp_status_t c_st =
+                            rt.llg.consume_token(static_cast<uint32_t>(draft_tok));
+                        const auto ct1 = std::chrono::steady_clock::now();
+                        slot_llg_cpu_ns[s] += static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(ct1 - ct0)
+                                .count());
+                        if (c_st != WARP_OK) {
+                            slot_mask_error[s] = 1U;
+                            break;
+                        }
+                        ++spec_consumed_drafts[s];
+                    }
+                }
+            }
+
+            if (any_mask_copied) {
+                if (const cudaError_t err = cudaEventRecord(mask_ready_event_, mask_copy_stream_);
+                    err != cudaSuccess) {
+                    rollback_spec_llg();
+                    return cuda_to_warp(err);
+                }
+                if (const cudaError_t err = cudaStreamWaitEvent(stream_, mask_ready_event_, 0U);
+                    err != cudaSuccess) {
+                    rollback_spec_llg();
+                    return cuda_to_warp(err);
+                }
+                mask_sync_on_exit.disarm();
+            }
+        }
+
+        // ---- Stage 3b: GPU Lossless Speculative Verification & Residual Resampling ----
+        {
+            const PdlScope pdl_scope;
+            const auto* d_bias_entries = reinterpret_cast<const sampling::LogitBiasEntry*>(
+                d_stage_base_ + stage_layout_.bias_entries_off);
+            if (const warp_status_t st = sampling::speculative_verify_and_resample_f32(
+                    backend_->d_decode_logits_buffer(), d_spec_row_params_, d_bias_entries,
+                    d_spec_results_, d_sampling_scratch_, d_sampling_scratch_bytes_, live_rows,
+                    vocab_size, max_top_lp, backend_->final_logit_softcap(), stream_);
+                st != WARP_OK) {
+                rollback_spec_llg();
+                return st;
+            }
+        }
+
+        if (const cudaError_t err = cudaMemcpyAsync(host_spec_results_ptr(), d_spec_results_,
+                                                    static_cast<size_t>(live_rows) *
+                                                        sizeof(sampling::SpecVerifyRowOutput),
+                                                    cudaMemcpyDeviceToHost, stream_);
+            err != cudaSuccess) {
+            rollback_spec_llg();
+            return cuda_to_warp(err);
+        }
+
+        const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+        sync_on_exit.disarm();
+        if (sync_err != cudaSuccess) {
+            rollback_spec_llg();
+            return cuda_to_warp(sync_err);
+        }
+
+        const auto verify_t1 = std::chrono::steady_clock::now();
+        verify_ms = static_cast<float>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(verify_t1 - verify_t0)
+                            .count()) *
+                    1.0e-3F;
+    }
+
+    // ---- Stage 3c: Host prefix accept/reject walk & LlgSlotController synchronization ----
+    struct SlotCommitBuffers {
+        std::array<int32_t, static_cast<size_t>(kMaxSpecVerifyRows)> tokens{};
+        std::array<float, static_cast<size_t>(kMaxSpecVerifyRows)> logprobs{};
+        std::array<uint32_t, static_cast<size_t>(kMaxSpecVerifyRows)> top_counts{};
+        std::array<std::array<sampling::TopLogprobEntry, sampling::kMaxTopLogprobs>,
+                   static_cast<size_t>(kMaxSpecVerifyRows)>
+            top_logprobs{};
+        std::array<uint8_t, static_cast<size_t>(kMaxSpecVerifyRows)> grammar_mutated{};
+        std::array<uint8_t, static_cast<size_t>(kMaxSpecVerifyRows)> is_forced{};
+        std::array<warp_finish_reason_t, static_cast<size_t>(kMaxSpecVerifyRows)> finish_reasons{};
+        int count = 0;
+        int accepted_drafts = 0;
+        int grammar_consumed_total = 0;
+        bool slot_grammar_mutated = false;
+        bool bypassed_idle_thought = false;
+        bool cancelled = false;
+        warp_status_t error_status = WARP_OK;
+    };
+
+    std::vector<SlotCommitBuffers> commit_bufs(slot_count);
+    std::vector<SpecSlotCommitInput> commit_inputs(slot_count);
+    const sampling::SpecVerifyRowOutput* h_results = host_spec_results_ptr();
+
+    for (size_t s = 0U; s < slot_count; ++s) {
+        const DecodeSlotSlice& sl = plan.slot_slices[s];
+        const RequestSlot& slot = core_.slot(sl.slot_idx);
+        SlotRuntime& rt = slot_rt_[sl.slot_idx];
+        SlotCommitBuffers& cb = commit_bufs[s];
+        const size_t dp_idx = slot_to_plan_idx[sl.slot_idx];
+        const SlotDraftPlan* dp = (dp_idx < draft_plans.size()) ? &draft_plans[dp_idx] : nullptr;
+        const int draft_k = sl.spec_draft_count;
+
+        if (pending_cancel_ids_.erase(slot.request_id) > 0U) {
+            if (spec_consumed_drafts[s] > 0 && rt.llg.has_matcher() && !rt.llg.is_error()) {
+                (void)rt.llg.rollback(static_cast<size_t>(spec_consumed_drafts[s]));
+            }
+            cb.cancelled = true;
+            SpecSlotCommitInput cancel_in{};
+            cancel_in.slot_idx = sl.slot_idx;
+            cancel_in.sampler = &rt.sampler;
+            cancel_in.sampling_step_idx = &rt.sampling_step_idx;
+            cancel_in.cancelled = true;
+            commit_inputs[s] = cancel_in;
+            continue;
+        }
+
+        if (slot_mask_error[s] != 0U) {
+            if (spec_consumed_drafts[s] > 0 && rt.llg.has_matcher() && !rt.llg.is_error()) {
+                (void)rt.llg.rollback(static_cast<size_t>(spec_consumed_drafts[s]));
+            }
+            cb.error_status = WARP_ERR_GRAMMAR;
+            cb.slot_grammar_mutated = true;
+            SpecSlotCommitInput err_in{};
+            err_in.slot_idx = sl.slot_idx;
+            err_in.sampler = &rt.sampler;
+            err_in.sampling_step_idx = &rt.sampling_step_idx;
+            err_in.grammar_mutated = true;
+            err_in.error_status = WARP_ERR_GRAMMAR;
+            commit_inputs[s] = err_in;
+            continue;
+        }
+
+        int accepted = 0;
+        for (int j = 0; j < draft_k; ++j) {
+            const sampling::SpecVerifyRowOutput& out = h_results[sl.start_row + j];
+            if (out.accepted != 0U) {
+                ++accepted;
+            } else {
+                break;
+            }
+        }
+
+        bool stopped_on_accepted_draft = false;
+        int cand_count = accepted + 1;
+        if (slot_llg_stopped_at_draft[s] >= 0 && accepted >= (slot_llg_stopped_at_draft[s] + 1)) {
+            accepted = slot_llg_stopped_at_draft[s] + 1;
+            cand_count = accepted;
+            stopped_on_accepted_draft = true;
+        }
+
+        cb.count = cand_count;
+        cb.accepted_drafts = accepted;
+
+        for (int j = 0; j < cand_count; ++j) {
+            const sampling::SamplingTokenResult& tres = h_results[sl.start_row + j].token_result;
+            const auto ju = static_cast<size_t>(j);
+            cb.tokens[ju] = tres.sampled_id;
+            cb.logprobs[ju] = tres.sampled_logprob;
+            cb.top_counts[ju] = tres.top_count;
+            cb.top_logprobs[ju] = tres.top_entries;
+            cb.is_forced[ju] = (j == 0 && slot_is_reasoning_forced[s] != 0U) ? 1U : 0U;
+            cb.finish_reasons[ju] = WARP_FINISH_NONE;
+        }
+
+        if (slot_needs_mask[s] != 0U) {
+            if (slot_is_idle_fork[s] != 0U) {
+                const std::optional<int32_t> thought_tok =
+                    rt.llg.expected_idle_thought_token(dialect);
+                if (thought_tok.has_value() && cb.tokens[0] == *thought_tok) {
+                    cb.bypassed_idle_thought = true;
+                    rt.llg.observe_idle_thought_token();
+                } else {
+                    const auto ct0 = std::chrono::steady_clock::now();
+                    const warp_status_t c_st =
+                        rt.llg.consume_token(static_cast<uint32_t>(cb.tokens[0]));
+                    const auto ct1 = std::chrono::steady_clock::now();
+                    slot_llg_cpu_ns[s] += static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(ct1 - ct0).count());
+                    if (c_st != WARP_OK) {
+                        cb.error_status = WARP_ERR_GRAMMAR;
+                    } else {
+                        cb.grammar_consumed_total = 1;
+                        if (rt.llg.is_stopped_cleanly()) {
+                            cb.finish_reasons[0] = WARP_FINISH_GRAMMAR_STOP;
+                        }
+                    }
+                }
+            } else if (stopped_on_accepted_draft) {
+                cb.grammar_consumed_total = cand_count;
+                cb.finish_reasons[static_cast<size_t>(cand_count - 1)] = WARP_FINISH_GRAMMAR_STOP;
+            } else {
+                const int rollback_n = spec_consumed_drafts[s] - accepted;
+                const auto ct0 = std::chrono::steady_clock::now();
+                warp_status_t g_st = WARP_OK;
+                if (rollback_n > 0) {
+                    g_st = rt.llg.rollback(static_cast<size_t>(rollback_n));
+                }
+                if (g_st == WARP_OK) {
+                    const int32_t bonus_tok = cb.tokens[static_cast<size_t>(accepted)];
+                    g_st = rt.llg.consume_token(static_cast<uint32_t>(bonus_tok));
+                }
+                const auto ct1 = std::chrono::steady_clock::now();
+                slot_llg_cpu_ns[s] += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(ct1 - ct0).count());
+                if (g_st != WARP_OK) {
+                    cb.error_status = WARP_ERR_GRAMMAR;
+                } else {
+                    cb.grammar_consumed_total = accepted + 1;
+                    if (rt.llg.is_stopped_cleanly()) {
+                        cb.finish_reasons[static_cast<size_t>(accepted)] = WARP_FINISH_GRAMMAR_STOP;
+                    }
+                }
+            }
+        }
+
+        const bool tok_mutated = (slot_needs_mask[s] != 0U) && !cb.bypassed_idle_thought;
+        cb.slot_grammar_mutated = tok_mutated || (dp != nullptr && dp->grammar_truncated);
+        for (int j = 0; j < cand_count; ++j) {
+            cb.grammar_mutated[static_cast<size_t>(j)] = tok_mutated ? 1U : 0U;
+        }
+
+        const auto cnt_u = static_cast<size_t>(cb.count);
+        commit_inputs[s] = SpecSlotCommitInput{
+            .slot_idx = sl.slot_idx,
+            .sampler = &rt.sampler,
+            .sampling_step_idx = &rt.sampling_step_idx,
+            .accepted_tokens = (cb.error_status == WARP_OK)
+                                   ? std::span<const int32_t>(cb.tokens.data(), cnt_u)
+                                   : std::span<const int32_t>{},
+            .token_logprobs = (cb.error_status == WARP_OK)
+                                  ? std::span<const float>(cb.logprobs.data(), cnt_u)
+                                  : std::span<const float>{},
+            .top_counts = (cb.error_status == WARP_OK)
+                              ? std::span<const uint32_t>(cb.top_counts.data(), cnt_u)
+                              : std::span<const uint32_t>{},
+            .top_logprobs =
+                (cb.error_status == WARP_OK)
+                    ? std::span<
+                          const std::array<sampling::TopLogprobEntry, sampling::kMaxTopLogprobs>>(
+                          cb.top_logprobs.data(), cnt_u)
+                    : std::span<
+                          const std::array<sampling::TopLogprobEntry, sampling::kMaxTopLogprobs>>{},
+            .token_grammar_mutated =
+                (cb.error_status == WARP_OK)
+                    ? std::span<const uint8_t>(cb.grammar_mutated.data(), cnt_u)
+                    : std::span<const uint8_t>{},
+            .token_is_forced = (cb.error_status == WARP_OK)
+                                   ? std::span<const uint8_t>(cb.is_forced.data(), cnt_u)
+                                   : std::span<const uint8_t>{},
+            .token_finish_reasons =
+                (cb.error_status == WARP_OK)
+                    ? std::span<const warp_finish_reason_t>(cb.finish_reasons.data(), cnt_u)
+                    : std::span<const warp_finish_reason_t>{},
+            .grammar_mutated = cb.slot_grammar_mutated,
+            .cancelled = false,
+            .error_status = cb.error_status,
+        };
+    }
+
+    // ---- Stage 4: DraftPolicy Online Update (excluding grammar_mutated windows from EWMA/K) ----
+    for (size_t s = 0U; s < slot_count; ++s) {
+        const SlotCommitBuffers& cb = commit_bufs[s];
+        if (cb.cancelled || cb.error_status != WARP_OK) {
+            continue;
+        }
+        const DecodeSlotSlice& sl = plan.slot_slices[s];
+        const size_t dp_idx = slot_to_plan_idx[sl.slot_idx];
+        const SlotDraftPlan* dp = (dp_idx < draft_plans.size()) ? &draft_plans[dp_idx] : nullptr;
+        const speculative::PolicyStepObservation obs{
+            .slot_idx = sl.slot_idx,
+            .source = (dp != nullptr && sl.spec_draft_count > 0) ? dp->source
+                                                                 : speculative::DraftSource::None,
+            .drafted_tokens = sl.spec_draft_count,
+            .accepted_tokens = std::min(cb.accepted_drafts, sl.spec_draft_count),
+            .drafter_ms =
+                (dp != nullptr) ? (static_cast<float>(dp->drafter_time_us) * 1.0e-3F) : 0.0F,
+            .verify_ms = verify_ms,
+            .grammar_mutated = cb.slot_grammar_mutated,
+        };
+        (void)draft_policy_.observe_step(obs);
+    }
+
+    // ---- Stage 5: Transactional commit_slots(KV) + x_norm capture + SuffixDrafter ingest ----
+    std::vector<StepEvent> emitted_events;
+    emitted_events.reserve(static_cast<size_t>(live_rows));
+    auto collect_event = [&emitted_events](const StepEvent& ev) { emitted_events.push_back(ev); };
+
+    DecodePlan effective_plan = plan;
+    effective_plan.use_cuda_graph = launch_graph;
+    std::vector<SpecSlotCommitResult> commit_results;
+
+    rollback_guard.disarm();
+    const warp_status_t commit_st =
+        core_.commit_slots(effective_plan, commit_inputs, collect_event, commit_results);
+    in_spec_guard.release();
+    if (commit_st != WARP_OK) {
+        return commit_st;
+    }
+
+    int total_committed_tokens = 0;
+    {
+        const auto exec_guard = backend_->quiescer().acquire_execution_guard();
+        for (size_t s = 0U; s < slot_count; ++s) {
+            const DecodeSlotSlice& sl = plan.slot_slices[s];
+            const SpecSlotCommitResult& cr = commit_results[s];
+            const SlotCommitBuffers& cb = commit_bufs[s];
+            total_committed_tokens += cr.actual_committed_count;
+
+            if (cr.slot_released) {
+                clear_slot_runtime(sl.slot_idx);
+                continue;
+            }
+
+            SlotRuntime& rt = slot_rt_[sl.slot_idx];
+            if (cb.grammar_consumed_total > cr.actual_committed_count && rt.llg.has_matcher() &&
+                !rt.llg.is_error()) {
+                (void)rt.llg.rollback(
+                    static_cast<size_t>(cb.grammar_consumed_total - cr.actual_committed_count));
+            }
+
+            if (cr.actual_committed_count > 0) {
+                if (suffix_drafter_ != nullptr) {
+                    (void)suffix_drafter_->ingest_tokens(
+                        sl.slot_idx,
+                        std::span<const int32_t>(cb.tokens.data(),
+                                                 static_cast<size_t>(cr.actual_committed_count)));
+                }
+                if (d_decode_x_norm_buf_ != nullptr && d_slot_last_x_norm_ != nullptr) {
+                    const int last_row = sl.start_row + cr.actual_committed_count - 1;
+                    const uint16_t* src_row =
+                        d_decode_x_norm_buf_ +
+                        (static_cast<size_t>(last_row) * static_cast<size_t>(hidden_size));
+                    const size_t xnorm_bytes = static_cast<size_t>(hidden_size) * sizeof(uint16_t);
+                    if (const cudaError_t err =
+                            cudaMemcpyAsync(dev_slot_last_x_norm(sl.slot_idx), src_row, xnorm_bytes,
+                                            cudaMemcpyDeviceToDevice, stream_);
+                        err != cudaSuccess) {
+                        return cuda_to_warp(err);
+                    }
+                    rt.has_last_x_norm = true;
+                }
+            }
+        }
+    }
+
+    if (const warp_status_t st = backend_->on_slots_committed(total_committed_tokens, stream_);
+        st != WARP_OK) {
+        return st;
+    }
+
+    // ---- Stage 6: llg_matcher_compute_ff_tokens Enqueue & lazy tool trigger ----
+    for (size_t s = 0U; s < slot_count; ++s) {
+        const DecodeSlotSlice& sl = plan.slot_slices[s];
+        const SpecSlotCommitResult& cr = commit_results[s];
+        if (cr.slot_released) {
+            if (slot_needs_mask[s] != 0U && !commit_bufs[s].bypassed_idle_thought &&
+                commit_bufs[s].error_status == WARP_OK) {
+                record_llg_cpu_latency(slot_llg_cpu_ns[s]);
+            }
+            continue;
+        }
+        SlotRuntime& rt = slot_rt_[sl.slot_idx];
+        if (!rt.llg.has_matcher()) {
+            continue;
+        }
+        const size_t dp_idx = slot_to_plan_idx[sl.slot_idx];
+        const SlotDraftPlan* dp = (dp_idx < draft_plans.size()) ? &draft_plans[dp_idx] : nullptr;
+        const bool was_in_tool_call = (dp != nullptr) ? dp->was_in_tool_call : false;
+        const sampling::ReasoningPhase pre_phase =
+            (dp != nullptr) ? dp->pre_phase : sampling::ReasoningPhase::Answer;
+
+        const bool tool_just_triggered = rt.llg.config().lazy_tool_trigger &&
+                                         !rt.llg.tool_triggered() && !was_in_tool_call &&
+                                         rt.sampler.controller().in_tool_call();
+        const bool thought_just_closed =
+            (pre_phase != sampling::ReasoningPhase::Answer) &&
+            (rt.sampler.phase() == sampling::ReasoningPhase::Answer) &&
+            rt.llg.is_active_for_phase(sampling::ReasoningPhase::Answer);
+        const bool grammar_active_now =
+            (slot_needs_mask[s] != 0U && !commit_bufs[s].bypassed_idle_thought) ||
+            tool_just_triggered || thought_just_closed;
+        if (!grammar_active_now) {
+            continue;
+        }
+
+        const auto find_last_event = [&](uint64_t req_id) -> StepEvent* {
+            for (auto it = emitted_events.rbegin(); it != emitted_events.rend(); ++it) {
+                if (it->request_id == req_id) {
+                    return &(*it);
+                }
+            }
+            return nullptr;
+        };
+
+        std::vector<int32_t> new_ff;
+        bool grammar_err = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (tool_just_triggered) {
+            if (rt.llg.on_tool_trigger(dialect.tool_call_start_seq) != WARP_OK) {
+                grammar_err = true;
+            }
+        }
+        if (!grammar_err && !rt.llg.is_stopped_cleanly()) {
+            if (rt.llg.compute_and_consume_ff_tokens(new_ff, kMaxFfTokensQuery) != WARP_OK) {
+                grammar_err = true;
+            }
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        slot_llg_cpu_ns[s] += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+
+        if (grammar_err) {
+            if (StepEvent* ev = find_last_event(cr.request_id); ev != nullptr) {
+                ev->status = WARP_ERR_GRAMMAR;
+                ev->is_finished = true;
+                ev->finish_reason = WARP_FINISH_ERROR;
+            }
+            (void)core_.cancel(cr.request_id);
+            clear_slot_runtime(sl.slot_idx);
+            continue;
+        }
+
+        record_llg_cpu_latency(slot_llg_cpu_ns[s]);
+
+        const bool stopped_after_ff = rt.llg.is_stopped_cleanly();
+        if (new_ff.empty() && stopped_after_ff) {
+            if (StepEvent* ev = find_last_event(cr.request_id); ev != nullptr) {
+                ev->is_finished = true;
+                ev->finish_reason = WARP_FINISH_GRAMMAR_STOP;
+            }
+            (void)core_.cancel(cr.request_id);
+            clear_slot_runtime(sl.slot_idx);
+            continue;
+        }
+        if (!new_ff.empty()) {
+            llg_ff_tokens_total_ += static_cast<uint64_t>(new_ff.size());
+            core_.enqueue_ff_tokens(sl.slot_idx, new_ff, stopped_after_ff);
+        }
+    }
+
+    if (on_event) {
+        for (const StepEvent& ev : emitted_events) {
+            on_event(ev);
+        }
+    }
+    return WARP_OK;
+}
+
+warp_status_t SchedulerPipeA::dispatch_step_plan(const StepPlan& plan,
+                                                 const StepCallback& on_event) {
     switch (plan.kind) {
     case StepKind::Idle:
         return WARP_OK;
@@ -1661,6 +3049,7 @@ warp_status_t SchedulerPipeA::step(const StepCallback& on_event) {
     case StepKind::CapacityReject:
         pending_llg_.erase(plan.reject.request_id);
         pending_answer_now_.erase(plan.reject.request_id);
+        pending_cancel_ids_.erase(plan.reject.request_id);
         if (plan.reject.slot_idx < slot_rt_.size() &&
             slot_rt_[plan.reject.slot_idx].request_id == plan.reject.request_id) {
             clear_slot_runtime(plan.reject.slot_idx);
@@ -1679,6 +3068,28 @@ warp_status_t SchedulerPipeA::step(const StepCallback& on_event) {
     return WARP_ERR_INTERNAL;
 }
 
+warp_status_t SchedulerPipeA::step(const StepCallback& on_event) {
+    if (active_speculative_mode() != WARP_SPECULATIVE_DISABLED && !core_.has_pending_prefill()) {
+        const std::vector<size_t> decode_slots = core_.active_decode_slots();
+        if (!decode_slots.empty() &&
+            decode_slots.size() < static_cast<size_t>(speculative::kMaxSpecBatchRows)) {
+            const bool any_ff_pending =
+                std::ranges::any_of(decode_slots, [this](size_t idx) noexcept {
+                    return !core_.slot(idx).grammar.pending_ff_tokens.empty();
+                });
+            if (!any_ff_pending) {
+                return execute_speculative_step(decode_slots, on_event);
+            }
+        }
+    }
+
+    StepPlan plan{};
+    if (const warp_status_t st = core_.plan_next_step(plan); st != WARP_OK) {
+        return st;
+    }
+    return dispatch_step_plan(plan, on_event);
+}
+
 warp_status_t SchedulerPipeA::run_until_idle(const StepCallback& on_event) {
     while (core_.has_active_or_waiting()) {
         if (const warp_status_t st = step(on_event); st != WARP_OK) {
@@ -1690,10 +3101,17 @@ warp_status_t SchedulerPipeA::run_until_idle(const StepCallback& on_event) {
 
 warp_status_t SchedulerPipeA::cancel(uint64_t request_id) {
     const std::optional<size_t> slot_idx = core_.find_slot(request_id);
+    if (in_spec_step_ && slot_idx.has_value() && core_.slot(*slot_idx).spec_kv_snapshot.active) {
+        pending_cancel_ids_.insert(request_id);
+        pending_llg_.erase(request_id);
+        pending_answer_now_.erase(request_id);
+        return WARP_OK;
+    }
     const warp_status_t st = core_.cancel(request_id);
     if (st == WARP_OK) {
         pending_llg_.erase(request_id);
         pending_answer_now_.erase(request_id);
+        pending_cancel_ids_.erase(request_id);
         if (slot_idx.has_value()) {
             clear_slot_runtime(*slot_idx);
         }
@@ -2168,7 +3586,9 @@ EngineMetrics SchedulerPipeA::metrics() const {
     m.vram_kv_bytes =
         (backend_->swa_kv_arena().mapped_pages() + backend_->global_kv_arena().mapped_pages()) *
         kVmmPageBytes;
+    m.llg_validate_count = llg_validate_count_;
     m.llg_mask_count = llg_mask_count_;
+    m.llg_reject_count = llg_reject_count_;
     m.llg_ff_tokens_total = llg_ff_tokens_total_;
     if (validate_ns_count_ > 0U) {
         std::vector<uint64_t> samples(validate_ns_ring_.begin(),
@@ -2179,6 +3599,13 @@ EngineMetrics SchedulerPipeA::metrics() const {
                          samples.end());
         m.llg_validate_p50_ns = samples[mid];
     }
+    const speculative::SpeculativeStepStats sp = draft_policy_.stats();
+    m.spec_draft_tokens_total = sp.draft_tokens;
+    m.spec_accepted_tokens_total = sp.accepted_tokens;
+    m.spec_verify_steps_total = sp.verify_steps;
+    m.spec_suffix_hits_total = sp.suffix_hits;
+    m.spec_drafter_time_us = sp.drafter_time_us;
+    backend_->fill_moe_metrics(m);
     return m;
 }
 
@@ -2221,11 +3648,16 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
     const bool micro_batch_changed =
         (effective.eval_lm_head_micro_batch != old_cfg.eval_lm_head_micro_batch);
     const bool ctx_changed = (effective.max_context_tokens != old_cfg.max_context_tokens);
+    const bool spec_or_moe_changed =
+        (effective.speculative != old_cfg.speculative) ||
+        (effective.moe_max_pages != old_cfg.moe_max_pages) ||
+        (effective.moe_vram_budget_bytes != old_cfg.moe_vram_budget_bytes) ||
+        (effective.is_hybrid_elastic != old_cfg.is_hybrid_elastic);
 
     // Delta-aware selective reconfig (Gate A2 winner): when no dynamic buffer dimensions changed
-    // (e.g., prefix_cache toggle, cuda_graphs toggle, or KV page cap rebalance only).
+    // (e.g., prefix_cache/speculative/MoE/cuda_graphs toggle or KV page cap rebalance only).
     if (!batch_changed && !chunk_changed && !micro_batch_changed && !ctx_changed) {
-        if (!effective.enable_cuda_graphs && old_cfg.enable_cuda_graphs) {
+        if (spec_or_moe_changed || (!effective.enable_cuda_graphs && old_cfg.enable_cuda_graphs)) {
             invalidate_graphs();
         }
         if (!effective.enable_prefix_cache) {
@@ -2239,11 +3671,15 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
             st != WARP_OK) {
             return st;
         }
+        if (!backend_->supports_full_resident_graphs()) {
+            effective.enable_cuda_graphs = false;
+        }
         if (const warp_status_t st = core_.reconfigure(effective); st != WARP_OK) {
             (void)backend_->reconfigure(old_cfg, old_swa_max_pages, old_global_max_pages);
             return st;
         }
         config_ = effective;
+        sync_speculative_state_after_reconfigure();
         return WARP_OK;
     }
 
@@ -2344,14 +3780,19 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
         fill_all_block_tables_guard();
 
         (void)prefix_cache_.reconfigure(build_prefix_cache_config(*backend_, effective));
+        if (!backend_->supports_full_resident_graphs()) {
+            effective.enable_cuda_graphs = false;
+        }
         (void)core_.reconfigure(effective);
         config_ = effective;
+        sync_speculative_state_after_reconfigure();
         return WARP_OK;
     }
 
     // Batch/chunk/micro-batch dimension changes: preserve PrefixCache when chunk size is unchanged
     // and cache stays enabled; rebuild dynamic staging/bitmask/sampling buffers.
     invalidate_graphs();
+    release_spec_resources();
     if (chunk_changed || !effective.enable_prefix_cache) {
         prefix_cache_.clear();
     } else if (backend_->swa_kv_arena().mapped_pages() > new_swa_max_pages ||
@@ -2375,6 +3816,9 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
         return dyn_st;
     }
 
+    if (!backend_->supports_full_resident_graphs()) {
+        effective.enable_cuda_graphs = false;
+    }
     (void)prefix_cache_.reconfigure(build_prefix_cache_config(*backend_, effective));
     (void)core_.reconfigure(effective);
     config_ = effective;
@@ -2382,6 +3826,8 @@ warp_status_t SchedulerPipeA::reconfigure(const SchedulerConfig& new_cfg, size_t
     slot_rt_.resize(static_cast<size_t>(effective.max_batch));
     pending_llg_.clear();
     pending_answer_now_.clear();
+    pending_cancel_ids_.clear();
+    sync_speculative_state_after_reconfigure();
     return WARP_OK;
 }
 
@@ -2394,6 +3840,7 @@ warp_status_t SchedulerPipeA::on_before_park() {
         return WARP_ERR_BUSY;
     }
     invalidate_graphs();
+    release_spec_resources();
     core_.clear_cache();
     if (backend_->swa_kv_arena().mapped_pages() > 0U ||
         backend_->global_kv_arena().mapped_pages() > 0U) {
@@ -2407,7 +3854,11 @@ void SchedulerPipeA::on_weights_parked() noexcept {
 }
 
 warp_status_t SchedulerPipeA::on_weights_reactivated() noexcept {
-    return backend_->on_weights_reactivated();
+    const warp_status_t st = backend_->on_weights_reactivated();
+    if (st == WARP_OK) {
+        (void)draft_policy_.reconfigure(build_draft_policy_config(*backend_, config_));
+    }
+    return st;
 }
 
 size_t SchedulerPipeA::reclaimable_kv_pages() const noexcept {
@@ -2472,6 +3923,39 @@ uint64_t SchedulerPipeA::pinned_staging_bytes() const noexcept {
 
 std::pair<uint32_t, uint32_t> SchedulerPipeA::available_kv_blocks() const noexcept {
     return core_.available_kv_blocks();
+}
+
+warp::MoeArena* SchedulerPipeA::moe_arena() noexcept {
+    return backend_->moe_arena();
+}
+
+uint64_t SchedulerPipeA::vram_moe_bytes() const noexcept {
+    return backend_->vram_moe_bytes();
+}
+
+uint32_t SchedulerPipeA::moe_hot_experts() const noexcept {
+    return backend_->moe_hot_experts();
+}
+
+uint32_t SchedulerPipeA::moe_total_experts() const noexcept {
+    return backend_->moe_total_experts();
+}
+
+uint64_t SchedulerPipeA::vram_drafter_bytes() const noexcept {
+    return backend_->vram_drafter_bytes();
+}
+
+warp_speculative_mode_t SchedulerPipeA::active_speculative_mode() const noexcept {
+    const warp_speculative_mode_t mode = config_.speculative;
+    if (mode == WARP_SPECULATIVE_DISABLED) {
+        return WARP_SPECULATIVE_DISABLED;
+    }
+    const speculative::NeuralDrafter* drafter = backend_->neural_drafter();
+    const bool has_ready_drafter = (drafter != nullptr && drafter->is_ready());
+    if (mode == WARP_SPECULATIVE_AUTO || mode == WARP_SPECULATIVE_ENABLED) {
+        return has_ready_drafter ? WARP_SPECULATIVE_ENABLED : WARP_SPECULATIVE_SUFFIX_ONLY;
+    }
+    return mode;
 }
 
 } // namespace warp::scheduler

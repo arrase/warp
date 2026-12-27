@@ -25,6 +25,7 @@ use crate::metrics::ServerMetrics;
 
 const MODELS_QUERY_CAPACITY: u32 = 16;
 const WARP_ARCH_GEMMA4_UNIFIED: u32 = 1;
+const WARP_ARCH_GEMMA4: u32 = 2;
 const WARP_ARCH_QWEN3_5: u32 = 3;
 
 #[derive(Debug, Clone)]
@@ -34,6 +35,8 @@ pub struct ModelLoadSpec {
     pub max_batch: u32,
     pub max_context_tokens: u32,
     pub flags: u32,
+    pub speculative: sys::warp_speculative_mode_t,
+    pub moe_vram_budget_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -52,6 +55,9 @@ pub struct ModelQueryEntry {
     pub host_mlocked_bytes: u64,
     pub host_parked_bytes: u64,
     pub is_mlocked: bool,
+    pub vram_moe_bytes: u64,
+    pub moe_hot_experts: u32,
+    pub moe_total_experts: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -846,7 +852,7 @@ fn prepare_model_host_state(spec: &ModelLoadSpec) -> Result<PreparedModel, WarpE
     let format_file = WarpFormatFile::open(&spec.path)?;
     let arch_id = format_file.header()?.arch_id;
     match arch_id {
-        WARP_ARCH_GEMMA4_UNIFIED => {
+        WARP_ARCH_GEMMA4_UNIFIED | WARP_ARCH_GEMMA4 => {
             let chat = LoadedModel::load_from_format_file(
                 &spec.path,
                 &format_file,
@@ -890,6 +896,8 @@ impl WarpRuntime {
             model_cfg.flags = spec.flags;
             model_cfg.max_batch = spec.max_batch;
             model_cfg.max_context_tokens = spec.max_context_tokens;
+            model_cfg.speculative = spec.speculative;
+            model_cfg.moe_vram_budget_bytes = spec.moe_vram_budget_bytes;
 
             let load_result = engine.model_load(&model_cfg)?;
             models.insert(model_id, prepared.apply_load_result_and_wrap(&load_result));
@@ -997,6 +1005,9 @@ impl InferenceBackend for WarpRuntime {
                 host_mlocked_bytes: info.host_mlocked_bytes,
                 host_parked_bytes: info.host_parked_bytes,
                 is_mlocked: info.is_mlocked != 0,
+                vram_moe_bytes: info.vram_moe_bytes,
+                moe_hot_experts: info.moe_hot_experts,
+                moe_total_experts: info.moe_total_experts,
             })
             .collect())
     }

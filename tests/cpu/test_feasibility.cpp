@@ -3,6 +3,7 @@
 #include "warp/attn/attn_types.hpp"
 #include "warp/gdn/gdn_types.hpp"
 #include "warp/moe_layout.hpp"
+#include "warp/warp_convert.hpp"
 #include "warp/warp_feasibility_c.h"
 #include "warp/warp_format.hpp"
 
@@ -873,6 +874,17 @@ TEST(FeasibilityElasticMoETest, SixteenGHybridElasticTwentyFourToNinetySixGFullR
     EXPECT_EQ(rt.moe.layers, moe.moe.layers);
     EXPECT_EQ(rt.moe.num_experts, moe.moe.num_experts);
     EXPECT_EQ(rt.moe.blob_stride_bytes, moe.moe.blob_stride_bytes);
+
+    // 7. Exact 26B MoE persistent scratch metadata accounting (2,129,920 B = 2.03125 MiB):
+    //    d_expert_slot (15360) + d_online_counts (15360) + d_stream_ptrs[2] (2048) +
+    //    d_tma_bank[2] (131072) + d_tma_slots (1966080).
+    ModelFootprintSpec non_moe = moe;
+    non_moe.moe = MoeSpec{};
+    const uint64_t moe_pers =
+        MemoryGovernorCore::estimate_persistent_scratch_bytes(moe, 4U, 32768U, 512U, 64U);
+    const uint64_t non_moe_pers =
+        MemoryGovernorCore::estimate_persistent_scratch_bytes(non_moe, 4U, 32768U, 512U, 64U);
+    EXPECT_EQ(moe_pers - non_moe_pers, 2129920ULL);
 }
 
 TEST(FeasibilityElasticMoETest, AutoMoeTightPinnedHostRecommendsFullResidentAndB1Fallback) {
@@ -1031,8 +1043,180 @@ TEST(FeasibilityElasticMoETest, InspectWarpFileParsesExpertsSectionAndExpertsLay
     EXPECT_EQ(c_spec.moe_layers, layout.num_layers);
     EXPECT_EQ(c_spec.moe_num_experts, layout.num_experts);
     EXPECT_EQ(c_spec.moe_blob_stride_bytes, layout.blob_stride_bytes);
+    EXPECT_EQ(c_spec.vram_drafter_bytes, 0ULL);
 
     std::filesystem::remove(tmp_warp, ec);
+}
+
+TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesOnlyWhenEnabled) {
+    const std::filesystem::path tmp_warp =
+        std::filesystem::temp_directory_path() / "warp_test_feas_drafter_mtp.warp";
+    std::error_code ec;
+    std::filesystem::remove(tmp_warp, ec);
+
+    // Build a .warp containing dense (4 KiB -> 2 MiB), drafter/mtp (3 MiB -> 4 MiB), AND an
+    // unknown ALIGN_2M section "vision" (16 MiB, simulating Phase 17). inspect_warp_file() MUST
+    // capture drafter/mtp into vram_drafter_bytes and NEVER leak "vision" into fixed VRAM!
+    constexpr uint64_t kDrafterRawBytes = mib(3ULL);
+    constexpr uint64_t kVisionRawBytes = mib(16ULL);
+    const nlohmann::json meta = {
+        {"arch", "gemma4_unified"},
+        {"pipeline", "A"},
+        {"embed_placement", "vram"},
+        {"capabilities",
+         {
+             {"chat", true},
+             {"mtp", true},
+             {"suffix_drafter", true},
+             {"vision", true},
+         }},
+        {"hf_config",
+         {
+             {"model_type", "gemma4_unified"},
+             {"vocab_size", 4096},
+             {"hidden_size", 256},
+             {"num_hidden_layers", 2},
+             {"num_attention_heads", 4},
+             {"num_key_value_heads", 2},
+             {"head_dim", 64},
+             {"max_position_embeddings", 32768},
+             {"layer_types", {"sliding_attention", "full_attention"}},
+         }},
+        {"footprint",
+         {
+             {"dense", 4096},
+             {std::string(kSectionDrafterMtp), kDrafterRawBytes},
+             {"vision", kVisionRawBytes},
+         }},
+    };
+    const std::string meta_str = meta.dump();
+    const std::vector<std::byte> dense_payload(4096U, std::byte{0x11});
+    const std::vector<std::byte> drafter_payload(static_cast<size_t>(kDrafterRawBytes),
+                                                 std::byte{0x22});
+    const std::vector<std::byte> vision_payload(static_cast<size_t>(kVisionRawBytes),
+                                                std::byte{0x33});
+
+    {
+        auto writer_res = WarpWriter::create(tmp_warp, WarpArchId::GEMMA4_UNIFIED);
+        ASSERT_TRUE(writer_res.ok()) << writer_res.error;
+        WarpWriter& w = *writer_res.value;
+        ASSERT_TRUE(
+            w.write_section("meta", kWarpAlign4K,
+                            std::as_bytes(std::span<const char>(meta_str.data(), meta_str.size())))
+                .ok());
+        ASSERT_TRUE(w.write_section("dense", kWarpAlign2M, dense_payload).ok());
+        ASSERT_TRUE(w.write_section(kSectionDrafterMtp, kWarpAlign2M, drafter_payload).ok());
+        ASSERT_TRUE(w.write_section("vision", kWarpAlign2M, vision_payload).ok());
+        ASSERT_TRUE(w.finalize().ok());
+    }
+
+    warp_feasibility_model_spec_t c_spec{};
+    c_spec.struct_size = static_cast<uint32_t>(sizeof(c_spec));
+    ASSERT_EQ(warp_feasibility_inspect_path(tmp_warp.c_str(), &c_spec), WARP_OK);
+    // Fixed dense only; excludes drafter/mtp and unknown ALIGN_2M ("vision") sections!
+    EXPECT_EQ(c_spec.vram_weights_bytes, kVmmPageBytes);
+    EXPECT_EQ(c_spec.vram_drafter_bytes, round_up_u64(kDrafterRawBytes, kVmmPageBytes));
+    EXPECT_EQ(c_spec.supported_speculative_mask,
+              WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY);
+
+    const ModelFootprintSpec rt = ModelFootprintSpec::from_c(c_spec);
+    EXPECT_EQ(rt.vram_drafter_bytes, c_spec.vram_drafter_bytes);
+    EXPECT_EQ(rt.to_c().vram_drafter_bytes, c_spec.vram_drafter_bytes);
+    std::filesystem::remove(tmp_warp, ec);
+
+    // Suffix-only capabilities without MTP set WARP_SPEC_MASK_SUFFIX_ONLY and 0 B drafter VRAM.
+    {
+        nlohmann::json suffix_meta = meta;
+        suffix_meta["capabilities"]["mtp"] = false;
+        suffix_meta["footprint"].erase(std::string(kSectionDrafterMtp));
+        const auto s_res = ModelFootprintSpec::from_warp_meta_json(
+            static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED), suffix_meta.dump());
+        ASSERT_TRUE(s_res.ok()) << s_res.error;
+        EXPECT_EQ(s_res.value->supported_speculative_mask, WARP_SPEC_MASK_SUFFIX_ONLY);
+        EXPECT_EQ(s_res.value->vram_drafter_bytes, 0ULL);
+        EXPECT_EQ(
+            *MemoryGovernorCore::validate_speculative(*s_res.value, WARP_SPECULATIVE_AUTO).value,
+            WARP_SPECULATIVE_SUFFIX_ONLY);
+        EXPECT_FALSE(
+            MemoryGovernorCore::validate_speculative(*s_res.value, WARP_SPECULATIVE_ENABLED).ok());
+    }
+
+    // Dense 12B + 348 MiB MTP drafter: charged ONLY when resolved_spec == WARP_SPECULATIVE_ENABLED.
+    ModelFootprintSpec gemma = make_gemma4_spec();
+    gemma.supported_speculative_mask = WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY;
+    gemma.vram_drafter_bytes = mib(348ULL);
+
+    const BudgetSnapshot b16 = make_budget(14856ULL, 732ULL, 48ULL, 24ULL);
+    warp_model_config_t cfg{};
+    cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+    cfg.max_batch = 4U;
+    cfg.max_context_tokens = 32768U;
+    cfg.max_chunk_tokens = 512U;
+
+    cfg.speculative = WARP_SPECULATIVE_DISABLED;
+    const warp_feasibility_t f_off = MemoryGovernorCore::evaluate_feasibility(gemma, b16, &cfg);
+    cfg.speculative = WARP_SPECULATIVE_SUFFIX_ONLY;
+    const warp_feasibility_t f_suf = MemoryGovernorCore::evaluate_feasibility(gemma, b16, &cfg);
+    cfg.speculative = WARP_SPECULATIVE_ENABLED;
+    const warp_feasibility_t f_on = MemoryGovernorCore::evaluate_feasibility(gemma, b16, &cfg);
+    cfg.speculative = WARP_SPECULATIVE_AUTO;
+    const warp_feasibility_t f_auto = MemoryGovernorCore::evaluate_feasibility(gemma, b16, &cfg);
+
+    EXPECT_EQ(f_off.feasible, 1U);
+    EXPECT_EQ(f_suf.feasible, 1U);
+    EXPECT_EQ(f_on.feasible, 1U);
+    EXPECT_EQ(f_auto.feasible, 1U);
+    EXPECT_EQ(f_off.vram_weights_bytes, gemma.vram_weights_bytes);
+    EXPECT_EQ(f_suf.vram_weights_bytes, gemma.vram_weights_bytes);
+    EXPECT_EQ(f_on.vram_weights_bytes, gemma.vram_weights_bytes + gemma.vram_drafter_bytes);
+    EXPECT_EQ(f_auto.vram_weights_bytes, gemma.vram_weights_bytes + gemma.vram_drafter_bytes);
+    EXPECT_EQ(f_on.vram_total_required_bytes,
+              f_off.vram_total_required_bytes + gemma.vram_drafter_bytes);
+    EXPECT_EQ(f_suf.vram_total_required_bytes, f_off.vram_total_required_bytes);
+
+    // Tight VRAM boundary: fits without drafter (DISABLED/SUFFIX_ONLY), fails with ENABLED/AUTO.
+    const uint64_t tight_usable_mib =
+        (f_off.vram_total_required_bytes / kMiB) + 64ULL; // > f_off, < f_off + 348 MiB
+    const BudgetSnapshot b_tight = make_budget(tight_usable_mib, 732ULL, 48ULL, 24ULL);
+    cfg.speculative = WARP_SPECULATIVE_DISABLED;
+    EXPECT_EQ(MemoryGovernorCore::evaluate_feasibility(gemma, b_tight, &cfg).feasible, 1U);
+    cfg.speculative = WARP_SPECULATIVE_SUFFIX_ONLY;
+    EXPECT_EQ(MemoryGovernorCore::evaluate_feasibility(gemma, b_tight, &cfg).feasible, 1U);
+    cfg.speculative = WARP_SPECULATIVE_ENABLED;
+    const warp_feasibility_t f_tight_on =
+        MemoryGovernorCore::evaluate_feasibility(gemma, b_tight, &cfg);
+    EXPECT_EQ(f_tight_on.feasible, 0U);
+    EXPECT_EQ(f_tight_on.infeasible_reason, static_cast<uint32_t>(WARP_INFEASIBLE_VRAM_BUDGET));
+    EXPECT_GT(f_tight_on.vram_deficit_bytes, 0ULL);
+
+    // RAM_PARKED accounts vram_drafter_bytes in host_mlocked_bytes iff ENABLED.
+    warp_model_config_t park_cfg = cfg;
+    park_cfg.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
+    park_cfg.speculative = WARP_SPECULATIVE_DISABLED;
+    const warp_feasibility_t p_off =
+        MemoryGovernorCore::evaluate_feasibility(gemma, b16, &park_cfg);
+    park_cfg.speculative = WARP_SPECULATIVE_ENABLED;
+    const warp_feasibility_t p_on = MemoryGovernorCore::evaluate_feasibility(gemma, b16, &park_cfg);
+    EXPECT_EQ(p_off.host_mlocked_bytes, gemma.vram_weights_bytes);
+    EXPECT_EQ(p_on.host_mlocked_bytes, gemma.vram_weights_bytes + gemma.vram_drafter_bytes);
+
+    // Elastic 26B MoE + 348 MiB MTP drafter on 16 GB: VA_MoE shrinks by drafter bytes when
+    // ENABLED, stays unchanged when DISABLED/SUFFIX_ONLY, and matches binary-search oracle!
+    ModelFootprintSpec moe = make_elastic_moe_26b_spec();
+    moe.supported_speculative_mask = WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY;
+    moe.vram_drafter_bytes = mib(348ULL);
+
+    cfg.speculative = WARP_SPECULATIVE_DISABLED;
+    const warp_feasibility_t m_off = MemoryGovernorCore::evaluate_feasibility(moe, b16, &cfg);
+    cfg.speculative = WARP_SPECULATIVE_ENABLED;
+    const warp_feasibility_t m_on = MemoryGovernorCore::evaluate_feasibility(moe, b16, &cfg);
+    EXPECT_EQ(m_off.feasible, 1U);
+    EXPECT_EQ(m_on.feasible, 1U);
+    EXPECT_EQ(m_on.vram_weights_bytes, m_off.vram_weights_bytes + moe.vram_drafter_bytes);
+    EXPECT_EQ(m_on.vram_moe_budget_bytes + moe.vram_drafter_bytes, m_off.vram_moe_budget_bytes);
+    EXPECT_GE(m_on.vram_kv_budget_bytes, kGiB);
+    EXPECT_EQ(m_on.max_achievable_context_tokens,
+              binary_search_reference_solver(moe, b16, cfg, m_on.recommended_kv_codec));
 }
 
 } // namespace

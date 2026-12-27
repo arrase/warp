@@ -55,6 +55,21 @@ struct SequenceKvState {
     uint64_t cow_reallocations = 0ULL;
 };
 
+struct SpeculativeKvSnapshot {
+    struct SwaSlotRecord {
+        int32_t logical_block = -1;
+        int32_t ring_idx = -1;
+        int32_t prev_logical = -1;
+        std::vector<uint32_t> prev_block_ids;
+    };
+
+    int base_kv_len = 0;
+    int speculative_kv_len = 0;
+    int prev_global_blocks = 0;
+    bool active = false;
+    std::vector<SwaSlotRecord> swa_slots;
+};
+
 struct PrefixCacheStats {
     size_t global_cached_groups = 0U;
     size_t global_pinned_groups = 0U;
@@ -86,6 +101,25 @@ class PrefixCache {
     // Guarantees shared blocks (ref_count > 1) are never mutated in-place (Static Ring + CoW).
     [[nodiscard]] warp_status_t allocate_blocks_for_range(SequenceKvState& seq, int start_pos,
                                                           int count);
+
+    // Returns true iff the SWA ring satisfies the speculative anti-overwrite invariant:
+    // swa_ring_capacity_tokens >= swa_window_size + nt + swa_block_tokens (for swa_layers > 0 and
+    // nt > 1).
+    [[nodiscard]] bool supports_speculative_nt(int nt) const noexcept;
+
+    // Captures a rollback snapshot, enforces the SWA ring anti-overwrite invariant for speculative
+    // nt > 1, and allocates KV blocks for [base_kv_len, base_kv_len + nt).
+    [[nodiscard]] warp_status_t allocate_speculative_range(SequenceKvState& seq, int base_kv_len,
+                                                           int nt,
+                                                           SpeculativeKvSnapshot& out_snapshot);
+
+    // Transactionally rolls back uncommitted speculative KV allocations beyond `committed_kv_len`
+    // (where snapshot.base_kv_len <= committed_kv_len <= snapshot.speculative_kv_len), releasing
+    // every newly allocated Global and SWA block strictly beyond committed_kv_len and restoring
+    // seq.swa_ring_logical_blocks cleanly across ring wraps and CoW splits.
+    [[nodiscard]] warp_status_t rollback_range(SequenceKvState& seq,
+                                               const SpeculativeKvSnapshot& snapshot,
+                                               int committed_kv_len) noexcept;
 
     // Publishes completed align_tokens-aligned Global & live-window SWA super-blocks.
     [[nodiscard]] warp_status_t publish_prefix_blocks(SequenceKvState& seq,

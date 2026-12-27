@@ -698,7 +698,7 @@ static int test_phase13_struct_layouts_and_enums(void) {
     failures += check_cond("model_config_size_64", sizeof(warp_model_config_t) == 64U);
     failures += check_cond("model_load_result_size_216", sizeof(warp_model_load_result_t) == 216U);
     failures += check_cond("model_info_size_320", sizeof(warp_model_info_t) == 320U);
-    failures += check_cond("engine_metrics_size_304", sizeof(warp_engine_metrics_t) == 304U);
+    failures += check_cond("engine_metrics_size_368", sizeof(warp_engine_metrics_t) == 368U);
 
     failures += check_cond("feasibility_off_vram_moe_budget",
                            offsetof(warp_feasibility_t, vram_moe_budget_bytes) == 144U);
@@ -734,6 +734,22 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_engine_metrics_t, refused_capacity_total) == 288U);
     failures += check_cond("engine_metrics_off_vram_moe",
                            offsetof(warp_engine_metrics_t, vram_moe_bytes) == 296U);
+    failures += check_cond("engine_metrics_off_spec_draft_tokens",
+                           offsetof(warp_engine_metrics_t, spec_draft_tokens_total) == 304U);
+    failures += check_cond("engine_metrics_off_spec_accepted_tokens",
+                           offsetof(warp_engine_metrics_t, spec_accepted_tokens_total) == 312U);
+    failures += check_cond("engine_metrics_off_spec_verify_steps",
+                           offsetof(warp_engine_metrics_t, spec_verify_steps_total) == 320U);
+    failures += check_cond("engine_metrics_off_spec_suffix_hits",
+                           offsetof(warp_engine_metrics_t, spec_suffix_hits_total) == 328U);
+    failures += check_cond("engine_metrics_off_spec_drafter_time_us",
+                           offsetof(warp_engine_metrics_t, spec_drafter_time_us) == 336U);
+    failures += check_cond("engine_metrics_off_moe_gpu_time_us",
+                           offsetof(warp_engine_metrics_t, moe_gpu_time_us) == 344U);
+    failures += check_cond("engine_metrics_off_moe_cpu_time_us",
+                           offsetof(warp_engine_metrics_t, moe_cpu_time_us) == 352U);
+    failures += check_cond("engine_metrics_off_moe_cold_experts",
+                           offsetof(warp_engine_metrics_t, moe_cold_experts_total) == 360U);
 
     /* Verify every evolved field is accessible under strict ISO C99. */
     {
@@ -802,6 +818,14 @@ static int test_phase13_struct_layouts_and_enums(void) {
         m.host_parked_peak_bytes = 10ULL;
         m.refused_capacity_total = 11ULL;
         m.vram_moe_bytes = 12ULL;
+        m.spec_draft_tokens_total = 13ULL;
+        m.spec_accepted_tokens_total = 14ULL;
+        m.spec_verify_steps_total = 15ULL;
+        m.spec_suffix_hits_total = 16ULL;
+        m.spec_drafter_time_us = 17ULL;
+        m.moe_gpu_time_us = 18ULL;
+        m.moe_cpu_time_us = 19ULL;
+        m.moe_cold_experts_total = 20ULL;
         failures += check_cond(
             "engine_metrics_fields_c99",
             m.vram_scratch_bytes == 1ULL && m.vram_cuda_graphs_reserved_bytes == 2ULL &&
@@ -809,7 +833,11 @@ static int test_phase13_struct_layouts_and_enums(void) {
                 m.vram_mmu_overhead_bytes == 5ULL && m.pinned_driver_ram_overhead_bytes == 6ULL &&
                 m.vram_reservoir_used_bytes == 7ULL && m.vram_reservoir_free_bytes == 8ULL &&
                 m.host_parked_current_bytes == 9ULL && m.host_parked_peak_bytes == 10ULL &&
-                m.refused_capacity_total == 11ULL && m.vram_moe_bytes == 12ULL);
+                m.refused_capacity_total == 11ULL && m.vram_moe_bytes == 12ULL &&
+                m.spec_draft_tokens_total == 13ULL && m.spec_accepted_tokens_total == 14ULL &&
+                m.spec_verify_steps_total == 15ULL && m.spec_suffix_hits_total == 16ULL &&
+                m.spec_drafter_time_us == 17ULL && m.moe_gpu_time_us == 18ULL &&
+                m.moe_cpu_time_us == 19ULL && m.moe_cold_experts_total == 20ULL);
     }
 
     return failures;

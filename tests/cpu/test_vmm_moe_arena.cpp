@@ -670,6 +670,12 @@ TEST(MoeArenaTest, ScratchEncoderBorrowDeficitFixAndGovernorMoEPrecedence) {
         EXPECT_EQ(moe.stats().mapped_pages, 2U);
         EXPECT_EQ(moe.stats().max_pages, 2U);
         EXPECT_EQ(moe.expand_tail_pages(3U), WARP_REFUSED_CAPACITY);
+
+        // set_min_pages updates reclaimable tail cleanly and rejects > max_pages.
+        EXPECT_EQ(moe.set_min_pages(3U), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(moe.set_min_pages(1U), WARP_OK);
+        EXPECT_EQ(moe.stats().min_pages, 1U);
+        EXPECT_EQ(moe.reclaimable_pages(), 1U);
     }
     driver.expect_zero_leaks();
 }

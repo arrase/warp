@@ -53,6 +53,8 @@ impl LiveReconfigServer {
             max_batch,
             max_context_tokens,
             flags: sys::WARP_MODEL_FLAG_NONE,
+            speculative: sys::WARP_SPECULATIVE_AUTO,
+            moe_vram_budget_bytes: 0,
         }];
         let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));
         let state = Arc::new(
