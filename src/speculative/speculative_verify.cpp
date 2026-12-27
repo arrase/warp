@@ -143,6 +143,69 @@ void finalize_decision(std::span<const int32_t> draft_tokens, int accepted, int3
     out.committed_tokens[static_cast<size_t>(accepted)] = next_token;
 }
 
+// Validate stochastic verification shapes, token bounds, uniforms, and simplex rows up front
+// so the rejection sampling loop cannot observe invalid probabilities or indices.
+[[nodiscard]] bool validate_stochastic_verify_inputs(
+    std::span<const int32_t> draft_tokens, std::span<const float> target_probs,
+    std::span<const float> draft_probs, int vocab_size, std::span<const float> accept_uniforms,
+    float resample_uniform, ForcedVerifyMode forced_mode) noexcept {
+    const size_t draft_len = draft_tokens.size();
+    if (!is_valid_forced_mode(forced_mode) || vocab_size <= 0 ||
+        draft_len > static_cast<size_t>(kMaxSpecDraftTokens) ||
+        accept_uniforms.size() != draft_len || !is_valid_uniform(resample_uniform)) {
+        return false;
+    }
+
+    const auto vocab_u = static_cast<size_t>(vocab_size);
+    const bool has_full_draft_probs = !draft_probs.empty();
+    if (target_probs.size() != (draft_len + 1U) * vocab_u ||
+        (has_full_draft_probs && draft_probs.size() != draft_len * vocab_u)) {
+        return false;
+    }
+
+    for (size_t j = 0U; j < draft_len; ++j) {
+        if (draft_tokens[j] < 0 || draft_tokens[j] >= vocab_size ||
+            !is_valid_uniform(accept_uniforms[j])) {
+            return false;
+        }
+    }
+
+    for (size_t j = 0U; j <= draft_len; ++j) {
+        double row_sum = 0.0;
+        if (!validate_prob_row(target_probs.subspan(j * vocab_u, vocab_u), true, row_sum)) {
+            return false;
+        }
+    }
+    if (has_full_draft_probs) {
+        for (size_t j = 0U; j < draft_len; ++j) {
+            double row_sum = 0.0;
+            if (!validate_prob_row(draft_probs.subspan(j * vocab_u, vocab_u), true, row_sum)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Compute lossless Leviathan/Chen acceptance probability min(1, p(d) / q(d)); when draft_row is
+// empty the draft distribution is a point mass at d so q(d) = 1.
+[[nodiscard]] double compute_stochastic_accept_prob(std::span<const float> p_row,
+                                                    std::span<const float> q_row,
+                                                    int32_t draft_token) noexcept {
+    const auto p_d = static_cast<double>(p_row[static_cast<size_t>(draft_token)]);
+    if (q_row.empty()) {
+        return std::min(1.0, p_d);
+    }
+    const auto q_d = static_cast<double>(q_row[static_cast<size_t>(draft_token)]);
+    if (p_d <= 0.0) {
+        return 0.0;
+    }
+    if (q_d <= 0.0) {
+        return 1.0;
+    }
+    return std::min(1.0, p_d / q_d);
+}
+
 } // namespace
 
 warp_status_t allocate_batch_draft_budgets(std::span<const int> requested_k, int max_total_rows,
@@ -239,11 +302,7 @@ warp_status_t compute_masked_softmax_probs(std::span<const float> logits, float 
         if (!is_allowed(i)) {
             continue;
         }
-        if (std::isnan(logits[i])) {
-            std::ranges::fill(probs_out, 0.0F);
-            return WARP_ERR_INVALID_ARG;
-        }
-        if (logits[i] == -std::numeric_limits<float>::infinity()) {
+        if (std::isinf(logits[i]) && std::signbit(logits[i])) {
             continue;
         }
         if (!std::isfinite(logits[i])) {
@@ -323,6 +382,8 @@ warp_status_t verify_greedy_prefix(std::span<const int32_t> draft_tokens,
     return WARP_OK;
 }
 
+// Run lossless stochastic speculative rejection sampling across draft_tokens against target_probs
+// (and optional full draft_probs), returning accepted prefix plus bonus or residual recovery token.
 warp_status_t verify_stochastic_prefix(std::span<const int32_t> draft_tokens,
                                        std::span<const float> target_probs,
                                        std::span<const float> draft_probs, int vocab_size,
@@ -330,44 +391,14 @@ warp_status_t verify_stochastic_prefix(std::span<const int32_t> draft_tokens,
                                        float resample_uniform, ForcedVerifyMode forced_mode,
                                        VerifyDecision& out) noexcept {
     out = VerifyDecision{};
+    if (!validate_stochastic_verify_inputs(draft_tokens, target_probs, draft_probs, vocab_size,
+                                           accept_uniforms, resample_uniform, forced_mode)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
     const size_t draft_len = draft_tokens.size();
-    if (!is_valid_forced_mode(forced_mode) || vocab_size <= 0 ||
-        draft_len > static_cast<size_t>(kMaxSpecDraftTokens) ||
-        accept_uniforms.size() != draft_len || !is_valid_uniform(resample_uniform)) {
-        return WARP_ERR_INVALID_ARG;
-    }
-
     const auto vocab_u = static_cast<size_t>(vocab_size);
-    const size_t expected_target_elems = (draft_len + 1U) * vocab_u;
     const bool has_full_draft_probs = !draft_probs.empty();
-    if (target_probs.size() != expected_target_elems) {
-        return WARP_ERR_INVALID_ARG;
-    }
-    if (has_full_draft_probs && draft_probs.size() != draft_len * vocab_u) {
-        return WARP_ERR_INVALID_ARG;
-    }
-
-    for (size_t j = 0U; j < draft_len; ++j) {
-        if (draft_tokens[j] < 0 || draft_tokens[j] >= vocab_size ||
-            !is_valid_uniform(accept_uniforms[j])) {
-            return WARP_ERR_INVALID_ARG;
-        }
-    }
-
-    for (size_t j = 0U; j <= draft_len; ++j) {
-        double row_sum = 0.0;
-        if (!validate_prob_row(target_probs.subspan(j * vocab_u, vocab_u), true, row_sum)) {
-            return WARP_ERR_INVALID_ARG;
-        }
-    }
-    if (has_full_draft_probs) {
-        for (size_t j = 0U; j < draft_len; ++j) {
-            double row_sum = 0.0;
-            if (!validate_prob_row(draft_probs.subspan(j * vocab_u, vocab_u), true, row_sum)) {
-                return WARP_ERR_INVALID_ARG;
-            }
-        }
-    }
 
     if (forced_mode == ForcedVerifyMode::ForceZeroAccept) {
         const int32_t tok = sample_categorical(target_probs.subspan(0U, vocab_u), resample_uniform);
@@ -389,28 +420,15 @@ warp_status_t verify_stochastic_prefix(std::span<const int32_t> draft_tokens,
 
     for (size_t j = 0U; j < draft_len; ++j) {
         const std::span<const float> p_row = target_probs.subspan(j * vocab_u, vocab_u);
+        const std::span<const float> q_row = has_full_draft_probs
+                                                 ? draft_probs.subspan(j * vocab_u, vocab_u)
+                                                 : std::span<const float>{};
         const int32_t d = draft_tokens[j];
-        const auto p_d = static_cast<double>(p_row[static_cast<size_t>(d)]);
-
-        double accept_prob = std::min(1.0, p_d);
-        if (has_full_draft_probs) {
-            const std::span<const float> q_row = draft_probs.subspan(j * vocab_u, vocab_u);
-            const auto q_d = static_cast<double>(q_row[static_cast<size_t>(d)]);
-            if (p_d <= 0.0) {
-                accept_prob = 0.0;
-            } else if (q_d <= 0.0) {
-                accept_prob = 1.0;
-            } else {
-                accept_prob = std::min(1.0, p_d / q_d);
-            }
-        }
-
-        if (static_cast<double>(accept_uniforms[j]) >= accept_prob) {
-            const int32_t recovery =
-                has_full_draft_probs
-                    ? sample_residual_full(p_row, draft_probs.subspan(j * vocab_u, vocab_u),
-                                           resample_uniform)
-                    : sample_residual_point_mass(p_row, d, resample_uniform);
+        if (static_cast<double>(accept_uniforms[j]) >=
+            compute_stochastic_accept_prob(p_row, q_row, d)) {
+            const int32_t recovery = has_full_draft_probs
+                                         ? sample_residual_full(p_row, q_row, resample_uniform)
+                                         : sample_residual_point_mass(p_row, d, resample_uniform);
             if (recovery < 0) {
                 return WARP_ERR_INTERNAL;
             }

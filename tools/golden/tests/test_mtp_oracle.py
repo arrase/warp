@@ -10,7 +10,6 @@ from typing import Any
 import ml_dtypes
 import numpy as np
 import pytest
-import torch
 from safetensors import safe_open
 from safetensors.numpy import save_file
 
@@ -40,6 +39,14 @@ from warp_golden.package import (
     GoldenError,
     verify_package,
 )
+
+_TORCH: Any
+try:
+    import torch as _torch_mod
+
+    _TORCH = _torch_mod
+except ModuleNotFoundError:
+    _TORCH = None
 
 HIDDEN_SIZE = 64
 DENSE_INTER = 96
@@ -319,7 +326,7 @@ def test_moe_runner_eval_captures_router_all_layers_and_cuda_parity(tmp_path: Pa
     )
     assert run_cli(["verify", str(cli_dir)]) == 0
 
-    if torch.cuda.is_available():
+    if _TORCH is not None and _TORCH.cuda.is_available():
         cuda_dir = tmp_path / "moe_cuda"
         capture_runner_eval_package(
             ckpt_dir,
@@ -457,7 +464,7 @@ def test_capture_mtp_trace_math_and_cuda_parity(
     )
     assert run_cli(["verify", str(cli_out)]) == 0
 
-    if torch.cuda.is_available():
+    if _TORCH is not None and _TORCH.cuda.is_available():
         cuda_out = tmp_path / "mtp_cuda"
         capture_mtp_trace_package(
             target_dir,

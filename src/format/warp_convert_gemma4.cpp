@@ -378,6 +378,102 @@ Result<double> parse_drafter_rms_eps(const nlohmann::json& text_cfg) {
     return Result<double>::success(val);
 }
 
+Result<bool> reject_ordered_drafter_embeddings(const nlohmann::json& cfg,
+                                               const nlohmann::json& tc) {
+    auto ordered_res = parse_optional_json_bool(cfg, "use_ordered_embeddings");
+    if (!ordered_res.ok()) {
+        return Result<bool>::failure("drafter " + ordered_res.error);
+    }
+    if (!ordered_res.value->has_value()) {
+        ordered_res = parse_optional_json_bool(tc, "use_ordered_embeddings");
+        if (!ordered_res.ok()) {
+            return Result<bool>::failure("drafter " + ordered_res.error);
+        }
+    }
+    if (ordered_res.value->value_or(false)) {
+        return Result<bool>::failure("drafter use_ordered_embeddings=true is not supported");
+    }
+    return Result<bool>::success(true);
+}
+
+// Verify that the FROZEN_KV_MTP drafter shares the target backbone's exact hidden size, vocab,
+// KV-head counts, head dims, and sliding window so it can read the target's frozen KV cache.
+Result<bool> validate_drafter_target_compat(const DrafterMtpConfig& out,
+                                            const DrafterTargetGeom& target) {
+    if (out.backbone_hidden_size != target.hidden_size) {
+        return Result<bool>::failure(
+            std::format("drafter backbone_hidden_size ({}) does not match target hidden_size ({})",
+                        out.backbone_hidden_size, target.hidden_size));
+    }
+    if (out.vocab_size != target.vocab_size) {
+        return Result<bool>::failure(
+            std::format("drafter vocab_size ({}) does not match target vocab_size ({})",
+                        out.vocab_size, target.vocab_size));
+    }
+    if (out.num_key_value_heads != target.num_kv_heads) {
+        return Result<bool>::failure(std::format(
+            "drafter num_key_value_heads ({}) does not match target num_key_value_heads ({})",
+            out.num_key_value_heads, target.num_kv_heads));
+    }
+    if (out.num_global_key_value_heads != target.num_global_kv_heads) {
+        return Result<bool>::failure(
+            std::format("drafter num_global_key_value_heads ({}) does not match target "
+                        "num_global_key_value_heads ({})",
+                        out.num_global_key_value_heads, target.num_global_kv_heads));
+    }
+    if (out.head_dim != target.head_dim || out.global_head_dim != target.global_head_dim) {
+        return Result<bool>::failure(std::format(
+            "drafter head_dim/global_head_dim ({}/{}) does not match target ({}/{})", out.head_dim,
+            out.global_head_dim, target.head_dim, target.global_head_dim));
+    }
+    if (target.sliding_window.has_value() && out.sliding_window != *target.sliding_window) {
+        return Result<bool>::failure(
+            std::format("drafter sliding_window ({}) does not match target sliding_window ({})",
+                        out.sliding_window, *target.sliding_window));
+    }
+    return Result<bool>::success(true);
+}
+
+// Parse drafter layer_types and bind each attention flavor to the target's final matching KV layer.
+Result<bool> parse_drafter_layer_types(const nlohmann::json& tc, const DrafterTargetGeom& target,
+                                       DrafterMtpConfig& out) {
+    auto lt_res = parse_layer_types(tc, out.num_layers);
+    if (!lt_res.ok()) {
+        return Result<bool>::failure("drafter " + lt_res.error);
+    }
+    if (lt_res.value->empty()) {
+        return Result<bool>::failure("drafter config.json missing required layer_types array");
+    }
+    out.layer_types = std::move(*lt_res.value);
+
+    bool uses_swa = false;
+    bool uses_global = false;
+    for (uint64_t i = 0ULL; i < out.layer_types.size(); ++i) {
+        if (out.layer_types[i] == "sliding_attention") {
+            uses_swa = true;
+        } else if (out.layer_types[i] == "full_attention") {
+            uses_global = true;
+        } else {
+            return Result<bool>::failure(std::format(
+                "unsupported drafter layer_types[{}] '{}' (expected 'sliding_attention' or "
+                "'full_attention')",
+                i, out.layer_types[i]));
+        }
+    }
+    if (uses_swa && !target.last_swa_layer.has_value()) {
+        return Result<bool>::failure(
+            "drafter uses sliding_attention but target model has no sliding_attention layers");
+    }
+    if (uses_global && !target.last_global_layer.has_value()) {
+        return Result<bool>::failure(
+            "drafter uses full_attention but target model has no full_attention layers");
+    }
+    out.target_swa_layer = target.last_swa_layer.value_or(0ULL);
+    out.target_global_layer = target.last_global_layer.value_or(0ULL);
+    return Result<bool>::success(true);
+}
+
+// Parse and validate the HF assistant config.json against the target Gemma 4 backbone geometry.
 Result<DrafterMtpConfig> parse_drafter_mtp_config(const nlohmann::json& cfg,
                                                   const DrafterTargetGeom& target) {
     auto tc_res = resolve_text_config(cfg);
@@ -393,20 +489,8 @@ Result<DrafterMtpConfig> parse_drafter_mtp_config(const nlohmann::json& cfg,
             "'gemma4_assistant')",
             model_type));
     }
-
-    auto ordered_res = parse_optional_json_bool(cfg, "use_ordered_embeddings");
-    if (!ordered_res.ok()) {
-        return Result<DrafterMtpConfig>::failure("drafter " + ordered_res.error);
-    }
-    if (!ordered_res.value->has_value()) {
-        ordered_res = parse_optional_json_bool(tc, "use_ordered_embeddings");
-        if (!ordered_res.ok()) {
-            return Result<DrafterMtpConfig>::failure("drafter " + ordered_res.error);
-        }
-    }
-    if (ordered_res.value->value_or(false)) {
-        return Result<DrafterMtpConfig>::failure(
-            "drafter use_ordered_embeddings=true is not supported");
+    if (auto ord = reject_ordered_drafter_embeddings(cfg, tc); !ord.ok()) {
+        return Result<DrafterMtpConfig>::failure(std::move(ord.error));
     }
 
     DrafterMtpConfig out;
@@ -433,12 +517,11 @@ Result<DrafterMtpConfig> parse_drafter_mtp_config(const nlohmann::json& cfg,
             "drafter config.json has invalid global attention geometry");
     }
     if (!read_pos_u64(tc, "sliding_window", out.sliding_window)) {
-        if (target.sliding_window.has_value()) {
-            out.sliding_window = *target.sliding_window;
-        } else {
+        if (!target.sliding_window.has_value()) {
             return Result<DrafterMtpConfig>::failure(
                 "drafter config.json missing valid positive integer sliding_window");
         }
+        out.sliding_window = *target.sliding_window;
     }
 
     auto eps_res = parse_drafter_rms_eps(tc);
@@ -453,72 +536,12 @@ Result<DrafterMtpConfig> parse_drafter_mtp_config(const nlohmann::json& cfg,
     }
     out.final_logit_softcapping = *sc_res.value;
 
-    if (out.backbone_hidden_size != target.hidden_size) {
-        return Result<DrafterMtpConfig>::failure(
-            std::format("drafter backbone_hidden_size ({}) does not match target hidden_size ({})",
-                        out.backbone_hidden_size, target.hidden_size));
+    if (auto compat = validate_drafter_target_compat(out, target); !compat.ok()) {
+        return Result<DrafterMtpConfig>::failure(std::move(compat.error));
     }
-    if (out.vocab_size != target.vocab_size) {
-        return Result<DrafterMtpConfig>::failure(
-            std::format("drafter vocab_size ({}) does not match target vocab_size ({})",
-                        out.vocab_size, target.vocab_size));
+    if (auto lt = parse_drafter_layer_types(tc, target, out); !lt.ok()) {
+        return Result<DrafterMtpConfig>::failure(std::move(lt.error));
     }
-    if (out.num_key_value_heads != target.num_kv_heads) {
-        return Result<DrafterMtpConfig>::failure(std::format(
-            "drafter num_key_value_heads ({}) does not match target num_key_value_heads ({})",
-            out.num_key_value_heads, target.num_kv_heads));
-    }
-    if (out.num_global_key_value_heads != target.num_global_kv_heads) {
-        return Result<DrafterMtpConfig>::failure(
-            std::format("drafter num_global_key_value_heads ({}) does not match target "
-                        "num_global_key_value_heads ({})",
-                        out.num_global_key_value_heads, target.num_global_kv_heads));
-    }
-    if (out.head_dim != target.head_dim || out.global_head_dim != target.global_head_dim) {
-        return Result<DrafterMtpConfig>::failure(std::format(
-            "drafter head_dim/global_head_dim ({}/{}) does not match target ({}/{})", out.head_dim,
-            out.global_head_dim, target.head_dim, target.global_head_dim));
-    }
-    if (target.sliding_window.has_value() && out.sliding_window != *target.sliding_window) {
-        return Result<DrafterMtpConfig>::failure(
-            std::format("drafter sliding_window ({}) does not match target sliding_window ({})",
-                        out.sliding_window, *target.sliding_window));
-    }
-
-    auto lt_res = parse_layer_types(tc, out.num_layers);
-    if (!lt_res.ok()) {
-        return Result<DrafterMtpConfig>::failure("drafter " + lt_res.error);
-    }
-    if (lt_res.value->empty()) {
-        return Result<DrafterMtpConfig>::failure(
-            "drafter config.json missing required layer_types array");
-    }
-    out.layer_types = std::move(*lt_res.value);
-
-    bool uses_swa = false;
-    bool uses_global = false;
-    for (uint64_t i = 0ULL; i < out.layer_types.size(); ++i) {
-        if (out.layer_types[i] == "sliding_attention") {
-            uses_swa = true;
-        } else if (out.layer_types[i] == "full_attention") {
-            uses_global = true;
-        } else {
-            return Result<DrafterMtpConfig>::failure(std::format(
-                "unsupported drafter layer_types[{}] '{}' (expected 'sliding_attention' or "
-                "'full_attention')",
-                i, out.layer_types[i]));
-        }
-    }
-    if (uses_swa && !target.last_swa_layer.has_value()) {
-        return Result<DrafterMtpConfig>::failure(
-            "drafter uses sliding_attention but target model has no sliding_attention layers");
-    }
-    if (uses_global && !target.last_global_layer.has_value()) {
-        return Result<DrafterMtpConfig>::failure(
-            "drafter uses full_attention but target model has no full_attention layers");
-    }
-    out.target_swa_layer = target.last_swa_layer.value_or(0ULL);
-    out.target_global_layer = target.last_global_layer.value_or(0ULL);
     return Result<DrafterMtpConfig>::success(std::move(out));
 }
 
@@ -637,8 +660,70 @@ Result<bool> plan_drafter_mtp_layer(const SafetensorsCheckpoint& ckpt, const Dra
                                          1ULL, drafter, layer_i32);
 }
 
+Result<bool> append_drafter_lm_head(const SafetensorsCheckpoint& ckpt, const DrafterMtpConfig& cfg,
+                                    DrafterPlan& drafter, size_t& out_quantized) {
+    auto lm_res = plan_mxfp8_tensor(ckpt, "drafter.mtp.lm_head.weight", "model.embed_tokens.weight",
+                                    drafter.section_size, -1, kSectionDrafterMtp);
+    if (!lm_res.ok()) {
+        return Result<bool>::failure(std::move(lm_res.error));
+    }
+    if (lm_res.value->desc.shape.size() != 2U || lm_res.value->desc.shape[0] != cfg.vocab_size ||
+        lm_res.value->desc.shape[1] != cfg.hidden_size) {
+        return Result<bool>::failure(
+            std::format("drafter model.embed_tokens.weight must have shape [{}, {}]",
+                        cfg.vocab_size, cfg.hidden_size));
+    }
+    drafter.tensors.push_back(std::move(*lm_res.value));
+    ++out_quantized;
+    return Result<bool>::success(true);
+}
+
+nlohmann::json build_drafter_mtp_meta(const ConvertOptions& options, WarpArchId arch_id,
+                                      const DrafterMtpConfig& cfg) {
+    std::string detected_repo;
+    std::string detected_rev;
+    detect_hf_cache_provenance(options.drafter_dir, detected_repo, detected_rev);
+
+    const std::string_view default_repo =
+        (arch_id == WarpArchId::GEMMA4) ? kDefaultGemma4MoeDrafterRepo : kDefaultGemma4DrafterRepo;
+    std::string repo = options.drafter_repo;
+    if (repo.empty()) {
+        repo = detected_repo.empty() ? std::string(default_repo) : detected_repo;
+    }
+    std::string revision = options.drafter_revision;
+    if (revision.empty()) {
+        revision = detected_rev.empty() ? std::string(kDefaultDrafterRevision) : detected_rev;
+    }
+
+    return nlohmann::json{
+        {"type", "frozen_kv_mtp"},
+        {"model_type", cfg.model_type},
+        {"hidden_size", cfg.hidden_size},
+        {"intermediate_size", cfg.intermediate_size},
+        {"num_layers", cfg.num_layers},
+        {"layer_types", cfg.layer_types},
+        {"backbone_hidden_size", cfg.backbone_hidden_size},
+        {"target_swa_layer", cfg.target_swa_layer},
+        {"target_global_layer", cfg.target_global_layer},
+        {"head_dim", cfg.head_dim},
+        {"global_head_dim", cfg.global_head_dim},
+        {"num_attention_heads", cfg.num_attention_heads},
+        {"num_key_value_heads", cfg.num_key_value_heads},
+        {"num_global_key_value_heads", cfg.num_global_key_value_heads},
+        {"sliding_window", cfg.sliding_window},
+        {"rms_norm_eps", cfg.rms_norm_eps},
+        {"final_logit_softcapping", cfg.final_logit_softcapping},
+        {"use_ordered_embeddings", false},
+        {"body_codec", warp_codec_name(WarpCodec::INT4_SYM_G32)},
+        {"lm_head_codec", warp_codec_name(WarpCodec::MXFP8)},
+        {"repo", std::move(repo)},
+        {"revision", std::move(revision)},
+    };
+}
+
 } // namespace
 
+// Plan the optional drafter/mtp binary section (INT4_SYM_G32 body + MXFP8 lm_head) and metadata.
 Result<DrafterPlan> plan_drafter_mtp(const ConvertOptions& options, WarpArchId arch_id,
                                      const SafetensorsCheckpoint& drafter_ckpt,
                                      const CommonMetaInputs& meta_inputs,
@@ -698,61 +783,12 @@ Result<DrafterPlan> plan_drafter_mtp(const ConvertOptions& options, WarpArchId a
         !r.ok()) {
         return Result<DrafterPlan>::failure(std::move(r.error));
     }
-
-    auto lm_res =
-        plan_mxfp8_tensor(drafter_ckpt, "drafter.mtp.lm_head.weight", "model.embed_tokens.weight",
-                          drafter.section_size, -1, kSectionDrafterMtp);
-    if (!lm_res.ok()) {
-        return Result<DrafterPlan>::failure(std::move(lm_res.error));
-    }
-    if (lm_res.value->desc.shape.size() != 2U || lm_res.value->desc.shape[0] != cfg.vocab_size ||
-        lm_res.value->desc.shape[1] != cfg.hidden_size) {
-        return Result<DrafterPlan>::failure(
-            std::format("drafter model.embed_tokens.weight must have shape [{}, {}]",
-                        cfg.vocab_size, cfg.hidden_size));
-    }
-    drafter.tensors.push_back(std::move(*lm_res.value));
-    ++out_quantized_tensors;
-
-    std::string detected_repo;
-    std::string detected_rev;
-    detect_hf_cache_provenance(options.drafter_dir, detected_repo, detected_rev);
-
-    const std::string_view default_repo =
-        (arch_id == WarpArchId::GEMMA4) ? kDefaultGemma4MoeDrafterRepo : kDefaultGemma4DrafterRepo;
-    std::string repo = options.drafter_repo;
-    if (repo.empty()) {
-        repo = detected_repo.empty() ? std::string(default_repo) : detected_repo;
-    }
-    std::string revision = options.drafter_revision;
-    if (revision.empty()) {
-        revision = detected_rev.empty() ? std::string(kDefaultDrafterRevision) : detected_rev;
+    if (auto r = append_drafter_lm_head(drafter_ckpt, cfg, drafter, out_quantized_tensors);
+        !r.ok()) {
+        return Result<DrafterPlan>::failure(std::move(r.error));
     }
 
-    drafter.meta_json = nlohmann::json{
-        {"type", "frozen_kv_mtp"},
-        {"model_type", cfg.model_type},
-        {"hidden_size", cfg.hidden_size},
-        {"intermediate_size", cfg.intermediate_size},
-        {"num_layers", cfg.num_layers},
-        {"layer_types", cfg.layer_types},
-        {"backbone_hidden_size", cfg.backbone_hidden_size},
-        {"target_swa_layer", cfg.target_swa_layer},
-        {"target_global_layer", cfg.target_global_layer},
-        {"head_dim", cfg.head_dim},
-        {"global_head_dim", cfg.global_head_dim},
-        {"num_attention_heads", cfg.num_attention_heads},
-        {"num_key_value_heads", cfg.num_key_value_heads},
-        {"num_global_key_value_heads", cfg.num_global_key_value_heads},
-        {"sliding_window", cfg.sliding_window},
-        {"rms_norm_eps", cfg.rms_norm_eps},
-        {"final_logit_softcapping", cfg.final_logit_softcapping},
-        {"use_ordered_embeddings", false},
-        {"body_codec", warp_codec_name(WarpCodec::INT4_SYM_G32)},
-        {"lm_head_codec", warp_codec_name(WarpCodec::MXFP8)},
-        {"repo", std::move(repo)},
-        {"revision", std::move(revision)},
-    };
+    drafter.meta_json = build_drafter_mtp_meta(options, arch_id, cfg);
     return Result<DrafterPlan>::success(std::move(drafter));
 }
 
