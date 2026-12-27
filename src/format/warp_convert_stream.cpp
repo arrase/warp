@@ -42,8 +42,28 @@ Result<bool> write_bytes_chunked(WarpWriter& writer, std::span<const std::byte> 
     return Result<bool>::success(true);
 }
 
+Result<bool> validate_bf16_chunk_finite(std::span<const std::byte> chunk, std::string_view src_name,
+                                        uint64_t elem_base) {
+    if ((chunk.size() % sizeof(uint16_t)) != 0U) {
+        return Result<bool>::failure(
+            std::format("BF16 tensor '{}' byte size is not a multiple of 2", src_name));
+    }
+    const size_t elem_count = chunk.size() / sizeof(uint16_t);
+    for (size_t i = 0; i < elem_count; ++i) {
+        uint16_t raw = 0U;
+        std::memcpy(&raw, chunk.subspan(i * sizeof(uint16_t), sizeof(raw)).data(), sizeof(raw));
+        if ((raw & 0x7F80U) == 0x7F80U) {
+            return Result<bool>::failure(
+                std::format("non-finite BF16 value 0x{:04X} in tensor '{}' at element {}", raw,
+                            src_name, elem_base + i));
+        }
+    }
+    return Result<bool>::success(true);
+}
+
 Result<bool> stream_passthrough_tensor(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
-                                       std::string_view src_name) {
+                                       std::string_view src_name,
+                                       bool validate_finite_bf16 = false) {
     auto bytes = ckpt.tensor_bytes(src_name);
     if (!bytes.ok()) {
         return Result<bool>::failure(std::move(bytes.error));
@@ -52,7 +72,15 @@ Result<bool> stream_passthrough_tensor(WarpWriter& writer, const SafetensorsChec
     size_t offset = 0;
     while (offset < data.size()) {
         const size_t chunk_len = std::min<size_t>(kStreamChunkBytes, data.size() - offset);
-        auto res = writer.write_chunk(data.subspan(offset, chunk_len));
+        const std::span<const std::byte> chunk = data.subspan(offset, chunk_len);
+        if (validate_finite_bf16) {
+            if (auto fin = validate_bf16_chunk_finite(chunk, src_name, offset / sizeof(uint16_t));
+                !fin.ok()) {
+                ckpt.advise_dontneed(src_name);
+                return fin;
+            }
+        }
+        auto res = writer.write_chunk(chunk);
         ckpt.advise_dontneed_subrange(src_name, static_cast<uint64_t>(offset),
                                       static_cast<uint64_t>(chunk_len));
         if (!res.ok()) {
@@ -61,6 +89,37 @@ Result<bool> stream_passthrough_tensor(WarpWriter& writer, const SafetensorsChec
         offset += chunk_len;
     }
     ckpt.advise_dontneed(src_name);
+    return Result<bool>::success(true);
+}
+
+Result<bool> stream_passthrough_planned_tensor(WarpWriter& writer,
+                                               const SafetensorsCheckpoint& ckpt,
+                                               const PlannedTensor& pt, bool validate_finite_bf16) {
+    if (pt.src_names.empty()) {
+        return Result<bool>::failure(
+            std::format("internal error: empty src_names for '{}'", pt.desc.name));
+    }
+    const bool check_bf16 = validate_finite_bf16 && (pt.desc.codec == WarpCodec::BF16);
+    uint64_t total_bytes = 0ULL;
+    for (const std::string& src_name : pt.src_names) {
+        const TensorInfo* info = ckpt.find(src_name);
+        if (info == nullptr) {
+            return Result<bool>::failure(
+                std::format("missing source tensor '{}' during streaming", src_name));
+        }
+        if (auto w = stream_passthrough_tensor(writer, ckpt, src_name, check_bf16); !w.ok()) {
+            return w;
+        }
+        if (!checked_add_u64(total_bytes, info->nbytes, total_bytes)) {
+            return Result<bool>::failure(
+                std::format("byte size overflow streaming passthrough tensor '{}'", pt.desc.name));
+        }
+    }
+    if (total_bytes != pt.desc.data_size) {
+        return Result<bool>::failure(
+            std::format("passthrough byte size mismatch for '{}' (expected {}, wrote {})",
+                        pt.desc.name, pt.desc.data_size, total_bytes));
+    }
     return Result<bool>::success(true);
 }
 
@@ -469,7 +528,7 @@ struct DenseWriteSlot {
 
 Result<bool> write_dense_slot(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
                               const DenseWriteSlot& slot, size_t num_threads,
-                              uint64_t& dense_written) {
+                              bool validate_finite_bf16, uint64_t& dense_written) {
     const PlannedTensor& pt = *slot.pt;
     if (pt.desc.data_offset > dense_written) {
         if (auto z = writer.write_zeros(pt.desc.data_offset - dense_written); !z.ok()) {
@@ -484,7 +543,8 @@ Result<bool> write_dense_slot(WarpWriter& writer, const SafetensorsCheckpoint& c
     }
 
     if (pt.desc.codec == BF16 || pt.desc.codec == F16 || pt.desc.codec == F32) {
-        if (auto w = stream_passthrough_tensor(writer, ckpt, pt.src_names[0]); !w.ok()) {
+        if (auto w = stream_passthrough_planned_tensor(writer, ckpt, pt, validate_finite_bf16);
+            !w.ok()) {
             return w;
         }
         dense_written += pt.desc.data_size;
@@ -518,6 +578,7 @@ struct DenseStreamState {
     WarpWriter* writer = nullptr;
     const SafetensorsCheckpoint* ckpt = nullptr;
     size_t num_threads = 0;
+    bool validate_finite_bf16 = false;
     std::array<DenseWriteSlot, 2> slots;
     uint64_t dense_written = 0;
     std::atomic<bool> failed{false};
@@ -545,7 +606,7 @@ void run_dense_writer(DenseStreamState& state) noexcept {
                 return;
             }
             if (auto res = write_dense_slot(*state.writer, *state.ckpt, slot, state.num_threads,
-                                            state.dense_written);
+                                            state.validate_finite_bf16, state.dense_written);
                 !res.ok()) {
                 state.writer_err = std::move(res.error);
                 state.failed.store(true);
@@ -671,12 +732,17 @@ std::string produce_dense_slots(const SafetensorsCheckpoint& ckpt, const Convert
     return {};
 }
 
+struct TensorSectionDesc {
+    std::string_view name;
+    std::span<const PlannedTensor> plan;
+    uint64_t expected_bytes = 0ULL;
+    bool validate_finite_bf16 = false;
+};
+
 Result<bool> stream_tensor_section(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
-                                   std::string_view section_name,
-                                   std::span<const PlannedTensor> section_plan,
-                                   uint64_t expected_bytes, const ConvertOptions& options,
+                                   const TensorSectionDesc& section, const ConvertOptions& options,
                                    const ConvertQuantBackend* quant_backend) {
-    if (auto b = writer.begin_section(section_name, kWarpAlign2M); !b.ok()) {
+    if (auto b = writer.begin_section(section.name, kWarpAlign2M); !b.ok()) {
         return b;
     }
 
@@ -684,11 +750,12 @@ Result<bool> stream_tensor_section(WarpWriter& writer, const SafetensorsCheckpoi
     state.writer = &writer;
     state.ckpt = &ckpt;
     state.num_threads = options.num_threads;
+    state.validate_finite_bf16 = section.validate_finite_bf16;
     std::string producer_err;
 
     {
         std::jthread writer_thread(run_dense_writer, std::ref(state));
-        producer_err = produce_dense_slots(ckpt, options, quant_backend, section_plan, state);
+        producer_err = produce_dense_slots(ckpt, options, quant_backend, section.plan, state);
     }
 
     if (const char* fatal = state.fatal_err.load(); fatal != nullptr) {
@@ -700,9 +767,16 @@ Result<bool> stream_tensor_section(WarpWriter& writer, const SafetensorsCheckpoi
     if (!producer_err.empty()) {
         return Result<bool>::failure(std::move(producer_err));
     }
-    if (state.dense_written != expected_bytes) {
+    if (state.dense_written < section.expected_bytes &&
+        (section.expected_bytes - state.dense_written) < kWarpPlaneAlign) {
+        if (auto z = writer.write_zeros(section.expected_bytes - state.dense_written); !z.ok()) {
+            return z;
+        }
+        state.dense_written = section.expected_bytes;
+    }
+    if (state.dense_written != section.expected_bytes) {
         return Result<bool>::failure(
-            std::format("internal error: section '{}' written byte count mismatch", section_name));
+            std::format("internal error: section '{}' written byte count mismatch", section.name));
     }
     if (auto end_res = writer.end_section(); !end_res.ok()) {
         return Result<bool>::failure(std::move(end_res.error));
@@ -1103,6 +1177,7 @@ struct PlannedSectionSizes {
     uint64_t dense = 0;
     uint64_t experts = 0;
     uint64_t drafter_mtp = 0;
+    uint64_t vision = 0;
 };
 
 uint64_t compute_planned_warp_file_size(const PlannedSectionSizes& sizes) noexcept {
@@ -1120,6 +1195,7 @@ uint64_t compute_planned_warp_file_size(const PlannedSectionSizes& sizes) noexce
         {sizes.dense, kWarpAlign2M},
         {sizes.experts, kWarpAlign2M},
         {sizes.drafter_mtp, kWarpAlign2M},
+        {sizes.vision, kWarpAlign2M},
     });
     for (const auto& [sz, align] : sections) {
         if (sz == 0ULL) {
@@ -1152,6 +1228,9 @@ PlannedSectionSizes build_planned_section_sizes(const StreamMetaSections& meta_s
     }
     if (layout.drafter_plan.has_value()) {
         sizes.drafter_mtp = layout.drafter_plan->section_size;
+    }
+    if (layout.vision_plan.has_value()) {
+        sizes.vision = layout.vision_plan->section_size;
     }
     return sizes;
 }
@@ -1240,7 +1319,12 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
     if (auto emb = stream_embeddings_section(writer, ckpt, layout.embed_plan); !emb.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(emb.error));
     }
-    if (auto d = stream_tensor_section(writer, ckpt, "dense", layout.dense_plan, layout.dense_size,
+    if (auto d = stream_tensor_section(writer, ckpt,
+                                       TensorSectionDesc{
+                                           .name = "dense",
+                                           .plan = layout.dense_plan,
+                                           .expected_bytes = layout.dense_size,
+                                       },
                                        options, quant_backend);
         !d.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(d.error));
@@ -1256,11 +1340,28 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
             return Result<WarpWriteSummary>::failure(
                 "internal error: missing drafter checkpoint for drafter/mtp section");
         }
-        if (auto dr = stream_tensor_section(writer, *drafter_ckpt, kSectionDrafterMtp,
-                                            layout.drafter_plan->tensors,
-                                            layout.drafter_plan->section_size, options, nullptr);
+        if (auto dr = stream_tensor_section(writer, *drafter_ckpt,
+                                            TensorSectionDesc{
+                                                .name = kSectionDrafterMtp,
+                                                .plan = layout.drafter_plan->tensors,
+                                                .expected_bytes = layout.drafter_plan->section_size,
+                                            },
+                                            options, nullptr);
             !dr.ok()) {
             return Result<WarpWriteSummary>::failure(std::move(dr.error));
+        }
+    }
+    if (layout.vision_plan.has_value()) {
+        if (auto vis = stream_tensor_section(writer, ckpt,
+                                             TensorSectionDesc{
+                                                 .name = kSectionVision,
+                                                 .plan = layout.vision_plan->tensors,
+                                                 .expected_bytes = layout.vision_plan->section_size,
+                                                 .validate_finite_bf16 = true,
+                                             },
+                                             options, nullptr);
+            !vis.ok()) {
+            return Result<WarpWriteSummary>::failure(std::move(vis.error));
         }
     }
     return writer.finalize();

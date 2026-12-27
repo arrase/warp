@@ -1136,5 +1136,256 @@ TEST(MoeArenaTest, MultiThreadedTsanStressActivationsPromotionsAndGovernorReclai
     driver.expect_zero_leaks();
 }
 
+TEST(MoeArenaTest, ScopedEncoderBorrowAutoDropRestoresAllRetractedMoePagesZeroLeftover) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x70U)), WARP_OK);
+
+    {
+        // Tight zero-headroom reservoir: max_pages = 12 (11 usable + 1 Zero-Page):
+        // - ScratchArena slab = 2 pages
+        // - MoeArena = 7 pages (min_pages = 2 -> 5 reclaimable)
+        // - KvArena = 2 pages (reclaimable, must stay untouched)
+        // Total in-use = 11, free_pool = 0!
+        auto reservoir = create_reservoir_or_fail(driver, 12ULL);
+        ASSERT_NE(reservoir, nullptr);
+
+        auto scratch_out =
+            ScratchArena::create(*reservoir, quiescer,
+                                 ScratchArenaConfig{.slab_bytes = 2ULL * kVmmPageBytes,
+                                                    .encoder_region_bytes = 8ULL * kVmmPageBytes,
+                                                    .persistent_bytes = 0ULL});
+        ASSERT_TRUE(scratch_out.ok()) << scratch_out.error;
+        ScratchArena scratch = std::move(*scratch_out.value);
+
+        MoeArenaConfig moe_cfg{};
+        moe_cfg.num_layers = 2U;
+        moe_cfg.num_experts = 4U;
+        moe_cfg.blob_stride_bytes = kStride1769K;
+        moe_cfg.backing_mode = MoeBackingMode::FullResidentDirect;
+        moe_cfg.min_pages = 2U;
+        auto moe_out = MoeArena::create(*reservoir, quiescer, moe_cfg);
+        ASSERT_TRUE(moe_out.ok()) << moe_out.error;
+        MoeArena& moe = **moe_out.value;
+        ASSERT_EQ(moe.seed_from_profile({}, 7U), WARP_OK);
+
+        auto kv_out = KvArena::create(*reservoir, quiescer,
+                                      KvArenaConfig{.va_capacity_bytes = 4ULL * kVmmPageBytes,
+                                                    .sub_block_bytes = kKvSubBlock64KiB});
+        ASSERT_TRUE(kv_out.ok()) << kv_out.error;
+        KvArena kv = std::move(*kv_out.value);
+        std::vector<uint32_t> blocks;
+        for (int i = 0; i < 64; ++i) {
+            auto blk = kv.acquire_block();
+            ASSERT_TRUE(blk.ok());
+            blocks.push_back(*blk.value);
+        }
+        for (uint32_t b : blocks) {
+            ASSERT_EQ(kv.release_block(b), WARP_OK);
+        }
+        ASSERT_EQ(reservoir->in_use_pages(), 11U);
+        ASSERT_EQ(reservoir->free_pool_pages(), 0U);
+
+        core::MemoryGovernorCore gov;
+        core::GovernorArenaDescriptor moe_desc = moe.make_governor_descriptor("m:va_moe", "m");
+        moe_desc.callbacks.restore_pages_fn = [&moe](size_t max_pages) -> size_t {
+            const MoeArenaStats st = moe.stats();
+            const size_t target = std::min(st.mapped_pages + max_pages, st.max_pages);
+            if (target <= st.mapped_pages) {
+                return 0U;
+            }
+            (void)moe.expand_tail_pages(target);
+            const size_t after = moe.stats().mapped_pages;
+            return (after > st.mapped_pages) ? (after - st.mapped_pages) : 0U;
+        };
+        ASSERT_EQ(gov.register_arena(std::move(moe_desc)), WARP_OK);
+
+        core::GovernorArenaDescriptor kv_desc{};
+        kv_desc.arena_id = "m:va_kv";
+        kv_desc.owner_model_id = "m";
+        kv_desc.accounting_class = core::ArenaAccountingClass::VramElasticKv;
+        kv_desc.callbacks.mapped_pages_fn = [&kv]() noexcept { return kv.mapped_pages(); };
+        kv_desc.callbacks.reclaimable_pages_fn = [&kv]() noexcept { return kv.mapped_pages(); };
+        kv_desc.callbacks.reclaim_pages_fn = [&kv](size_t max_p) {
+            auto r = kv.reclaim_empty_pages(max_p);
+            return r.ok() ? *r.value : 0U;
+        };
+        ASSERT_EQ(gov.register_arena(std::move(kv_desc)), WARP_OK);
+
+        scratch.set_encoder_borrow_reclaim_callback([&](size_t needed_pages) -> warp_status_t {
+            const size_t reclaimed = gov.reclaim_unpinned_pages_for_borrow(needed_pages);
+            return (reclaimed >= needed_pages) ? WARP_OK : WARP_REFUSED_CAPACITY;
+        });
+        scratch.set_encoder_borrow_release_callback(
+            [&](size_t released_pages) { (void)gov.on_encoder_borrow_released(released_pages); });
+
+        // Single borrow: retracts 5 pages from VA_MoE (7 -> 2), then drop restores 100% (2 -> 7)
+        // with 0 unreturned pages left in the reservoir free pool.
+        {
+            auto borrow = ScopedEncoderBorrow::acquire_auto(scratch, 5U);
+            ASSERT_TRUE(borrow.ok()) << borrow.error;
+            EXPECT_EQ(borrow.value->rel_start_page(), 0U);
+            EXPECT_EQ(moe.stats().mapped_pages, 2U);
+            EXPECT_EQ(kv.mapped_pages(), 2U);
+            EXPECT_EQ(gov.borrowed_deficit_pages("m:va_moe"), 5U);
+            EXPECT_EQ(scratch.encoder_mapped_pages(), 5U);
+        }
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+        EXPECT_EQ(moe.stats().mapped_pages, 7U);
+        EXPECT_EQ(kv.mapped_pages(), 2U);
+        EXPECT_EQ(gov.borrowed_deficit_pages("m:va_moe"), 0U);
+        EXPECT_EQ(reservoir->in_use_pages(), 11U);
+        EXPECT_EQ(reservoir->free_pool_pages(), 0U);
+
+        // Concurrent Pipeline A + Pipeline B style multi-borrow under TSan: two threads borrow
+        // 2 pages each concurrently (4 <= 5 reclaimable) -> disjoint VA ranges, 100% restored.
+        std::mutex check_mu;
+        std::vector<uint8_t> active_pages(scratch.encoder_total_pages(), 0U);
+        std::atomic<bool> overlap_found{false};
+        auto run_worker = [&]() {
+            for (int i = 0; i < 20; ++i) {
+                auto b = ScopedEncoderBorrow::acquire_auto(scratch, 2U);
+                ASSERT_TRUE(b.ok()) << b.error;
+                const size_t start = b.value->rel_start_page();
+                {
+                    const std::scoped_lock lk(check_mu);
+                    for (size_t p = 0U; p < 2U; ++p) {
+                        if (active_pages[start + p] != 0U) {
+                            overlap_found.store(true, std::memory_order_relaxed);
+                        }
+                        active_pages[start + p] = 1U;
+                    }
+                }
+                std::this_thread::yield();
+                {
+                    const std::scoped_lock lk(check_mu);
+                    for (size_t p = 0U; p < 2U; ++p) {
+                        active_pages[start + p] = 0U;
+                    }
+                }
+            }
+        };
+        std::thread t1(run_worker);
+        std::thread t2(run_worker);
+        t1.join();
+        t2.join();
+
+        EXPECT_FALSE(overlap_found.load());
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+        EXPECT_EQ(moe.stats().mapped_pages, 7U);
+        EXPECT_EQ(gov.borrowed_deficit_pages(), 0U);
+        EXPECT_EQ(reservoir->in_use_pages(), 11U);
+        EXPECT_EQ(reservoir->free_pool_pages(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
+TEST(MoeArenaTest, FailedEncoderBorrowRollbackRestoresReclaimedMoePages) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x71U)), WARP_OK);
+
+    {
+        // Tight zero-headroom reservoir: max_pages = 10 (9 usable + 1 Zero-Page):
+        // - ScratchArena slab = 2 pages
+        // - MoeArena = 7 pages (min_pages = 2 -> 5 reclaimable)
+        // Total in-use = 9, free_pool = 0!
+        auto reservoir = create_reservoir_or_fail(driver, 10ULL);
+        ASSERT_NE(reservoir, nullptr);
+
+        auto scratch_out =
+            ScratchArena::create(*reservoir, quiescer,
+                                 ScratchArenaConfig{.slab_bytes = 2ULL * kVmmPageBytes,
+                                                    .encoder_region_bytes = 8ULL * kVmmPageBytes,
+                                                    .persistent_bytes = 0ULL});
+        ASSERT_TRUE(scratch_out.ok()) << scratch_out.error;
+        ScratchArena scratch = std::move(*scratch_out.value);
+
+        MoeArenaConfig moe_cfg{};
+        moe_cfg.num_layers = 2U;
+        moe_cfg.num_experts = 4U;
+        moe_cfg.blob_stride_bytes = kStride1769K;
+        moe_cfg.backing_mode = MoeBackingMode::FullResidentDirect;
+        moe_cfg.min_pages = 2U;
+        auto moe_out = MoeArena::create(*reservoir, quiescer, moe_cfg);
+        ASSERT_TRUE(moe_out.ok()) << moe_out.error;
+        MoeArena& moe = **moe_out.value;
+        ASSERT_EQ(moe.seed_from_profile({}, 7U), WARP_OK);
+        ASSERT_EQ(reservoir->in_use_pages(), 9U);
+        ASSERT_EQ(reservoir->free_pool_pages(), 0U);
+
+        core::MemoryGovernorCore gov;
+        core::GovernorArenaDescriptor moe_desc = moe.make_governor_descriptor("m:va_moe", "m");
+        moe_desc.callbacks.restore_pages_fn = [&moe](size_t max_pages) -> size_t {
+            const MoeArenaStats st = moe.stats();
+            const size_t target = std::min(st.mapped_pages + max_pages, st.max_pages);
+            if (target <= st.mapped_pages) {
+                return 0U;
+            }
+            (void)moe.expand_tail_pages(target);
+            const size_t after = moe.stats().mapped_pages;
+            return (after > st.mapped_pages) ? (after - st.mapped_pages) : 0U;
+        };
+        ASSERT_EQ(gov.register_arena(std::move(moe_desc)), WARP_OK);
+
+        bool inject_memmap_fault_after_reclaim = false;
+        scratch.set_encoder_borrow_reclaim_callback([&](size_t needed_pages) -> warp_status_t {
+            const size_t reclaimed = gov.reclaim_unpinned_pages_for_borrow(needed_pages);
+            if (reclaimed < needed_pages) {
+                return WARP_REFUSED_CAPACITY;
+            }
+            if (inject_memmap_fault_after_reclaim) {
+                inject_memmap_fault_after_reclaim = false;
+                driver.inject_fault(VmmOp::MemMap, 2ULL, WARP_ERR_CUDA);
+            }
+            return WARP_OK;
+        });
+        scratch.set_encoder_borrow_release_callback(
+            [&](size_t released_pages) { (void)gov.on_encoder_borrow_released(released_pages); });
+
+        // 1. Partial-reclaim failure: request 6 pages when VA_MoE only has 5 reclaimable.
+        //    All 5 reclaimed pages must roll back into VA_MoE with 0 stranded pages and 0 deficit.
+        const auto partial_fail = ScopedEncoderBorrow::acquire_auto(scratch, 6U);
+        EXPECT_FALSE(partial_fail.ok());
+        EXPECT_EQ(partial_fail.status, WARP_REFUSED_CAPACITY);
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+        EXPECT_EQ(moe.stats().mapped_pages, 7U);
+        EXPECT_EQ(gov.borrowed_deficit_pages("m:va_moe"), 0U);
+        EXPECT_EQ(gov.borrowed_deficit_pages(), 0U);
+        EXPECT_EQ(reservoir->in_use_pages(), 9U);
+        EXPECT_EQ(reservoir->free_pool_pages(), 0U);
+
+        // 2. Post-reclaim MemMap failure: VA_MoE retracts all 5 pages, retry map_range fails on
+        //    page 1 (rolls back page 0 to Zero-Page without poisoning), and ScratchArena restores
+        //    all 5 pages back to VA_MoE outside encoder_mu_.
+        inject_memmap_fault_after_reclaim = true;
+        const auto memmap_fail = ScopedEncoderBorrow::acquire_auto(scratch, 5U);
+        EXPECT_FALSE(memmap_fail.ok());
+        EXPECT_EQ(memmap_fail.status, WARP_ERR_CUDA);
+        EXPECT_FALSE(scratch.virtual_arena().is_poisoned());
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+        EXPECT_EQ(moe.stats().mapped_pages, 7U);
+        EXPECT_EQ(gov.borrowed_deficit_pages("m:va_moe"), 0U);
+        EXPECT_EQ(gov.borrowed_deficit_pages(), 0U);
+        EXPECT_EQ(reservoir->in_use_pages(), 9U);
+        EXPECT_EQ(reservoir->free_pool_pages(), 0U);
+
+        // Positive control: reservation was released cleanly so a 5-page borrow succeeds next.
+        {
+            auto ok_borrow = ScopedEncoderBorrow::acquire_auto(scratch, 5U);
+            ASSERT_TRUE(ok_borrow.ok()) << ok_borrow.error;
+            EXPECT_EQ(ok_borrow.value->rel_start_page(), 0U);
+            EXPECT_EQ(moe.stats().mapped_pages, 2U);
+            EXPECT_EQ(gov.borrowed_deficit_pages("m:va_moe"), 5U);
+        }
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+        EXPECT_EQ(moe.stats().mapped_pages, 7U);
+        EXPECT_EQ(gov.borrowed_deficit_pages(), 0U);
+        EXPECT_EQ(reservoir->in_use_pages(), 9U);
+        EXPECT_EQ(reservoir->free_pool_pages(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
 } // namespace
 } // namespace warp

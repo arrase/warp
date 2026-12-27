@@ -193,6 +193,42 @@ void classify_spec_commit_event(StepEvent& ev, warp_finish_reason_t ext_reason, 
     return ev;
 }
 
+[[nodiscard]] bool validate_media_spans(std::span<const MediaSpanDesc> spans, size_t prompt_len,
+                                        int max_chunk_tokens) noexcept {
+    int64_t prev_end = 0;
+    const auto prompt_len_i64 = static_cast<int64_t>(prompt_len);
+    for (const MediaSpanDesc& span : spans) {
+        if (span.token_offset < 0 || span.token_count <= 0 || span.token_count > max_chunk_tokens) {
+            return false;
+        }
+        const auto s = static_cast<int64_t>(span.token_offset);
+        const int64_t e = s + static_cast<int64_t>(span.token_count);
+        if (e > prompt_len_i64 || s < prev_end) {
+            return false;
+        }
+        prev_end = e;
+    }
+    return true;
+}
+
+[[nodiscard]] int
+align_prefill_chunk_for_media_spans(int q_offset, int chunk_len,
+                                    std::span<const MediaSpanDesc> spans) noexcept {
+    int aligned_len = chunk_len;
+    for (const MediaSpanDesc& span : spans) {
+        const int s = span.token_offset;
+        const int e = span.token_offset + span.token_count;
+        if (s < q_offset + aligned_len && e > q_offset + aligned_len) {
+            if (s > q_offset) {
+                aligned_len = s - q_offset;
+            } else {
+                return 0;
+            }
+        }
+    }
+    return aligned_len;
+}
+
 [[nodiscard]] GenerationRequest request_from_slot(RequestSlot& slot) {
     GenerationRequest req{};
     req.request_id = slot.request_id;
@@ -204,6 +240,8 @@ void classify_spec_commit_event(StepEvent& ev, warp_finish_reason_t ext_reason, 
     req.grammar_matcher = slot.grammar.matcher;
     req.grammar_after_thought = slot.grammar.after_thought;
     req.grammar_lazy_tool_trigger = slot.grammar.lazy_tool_trigger;
+    req.media_spans = std::move(slot.media.spans);
+    req.on_media_consumed = std::move(slot.media.on_consumed);
     return req;
 }
 
@@ -243,6 +281,11 @@ struct SchedulerCoreOps {
 
     static void release_slot(SchedulerCore& core, size_t slot_idx) {
         RequestSlot& slot = core.slots_[slot_idx];
+        if (slot.media.on_consumed) {
+            auto cb = std::move(slot.media.on_consumed);
+            slot.media.on_consumed = nullptr;
+            cb();
+        }
         core.prefix_cache_.release_sequence(slot.kv_state);
         slot = RequestSlot{};
         core.kv_admission_blocked_ = false;
@@ -282,11 +325,13 @@ struct SchedulerCoreOps {
             slot.grammar.matcher = req.grammar_matcher;
             slot.grammar.after_thought = req.grammar_after_thought;
             slot.grammar.lazy_tool_trigger = req.grammar_lazy_tool_trigger;
+            slot.media.spans = std::move(req.media_spans);
+            slot.media.on_consumed = std::move(req.on_media_consumed);
 
-            const int hit_tokens =
-                core.config_.enable_prefix_cache
-                    ? core.prefix_cache_.lookup_and_pin(slot.prompt_span(), slot.kv_state)
-                    : 0;
+            const int hit_tokens = core.config_.enable_prefix_cache
+                                       ? core.prefix_cache_.lookup_and_pin(
+                                             slot.prompt_span(), slot.kv_state, slot.media.spans)
+                                       : 0;
             if (hit_tokens > 0) {
                 ++core.prefix_cache_hits_;
                 core.prefix_cache_hit_tokens_ += static_cast<uint64_t>(hit_tokens);
@@ -351,8 +396,13 @@ struct SchedulerCoreOps {
         RequestSlot& slot = core.slots_[slot_idx];
         const auto prompt_len = static_cast<int>(slot.prompt_span().size());
         const int remaining = prompt_len - slot.prefilled_tokens;
-        const int chunk_len = std::min(remaining, std::max(1, core.config_.max_chunk_tokens));
+        const int base_chunk_len = std::min(remaining, std::max(1, core.config_.max_chunk_tokens));
         const int q_offset = slot.prefilled_tokens;
+        const int chunk_len =
+            align_prefill_chunk_for_media_spans(q_offset, base_chunk_len, slot.media.spans);
+        if (chunk_len <= 0) {
+            return WARP_ERR_INVALID_ARG;
+        }
 
         warp_status_t st =
             core.prefix_cache_.allocate_blocks_for_range(slot.kv_state, q_offset, chunk_len);
@@ -745,7 +795,8 @@ struct SchedulerCoreOps {
             if (const int align = core.prefix_cache_.align_tokens();
                 align > 0 && (committed_kv_len / align) > (base_kv / align)) {
                 if (const warp_status_t st = core.prefix_cache_.publish_prefix_blocks(
-                        slot.kv_state, slot.committed_kv_tokens, committed_kv_len);
+                        slot.kv_state, slot.committed_kv_tokens, committed_kv_len,
+                        slot.media.spans);
                     st != WARP_OK) {
                     return st;
                 }
@@ -1028,8 +1079,20 @@ SchedulerCore::SchedulerCore(const SchedulerConfig& config, PrefixCache& prefix_
       slots_(static_cast<size_t>(std::max(1, config.max_batch))) {}
 
 SchedulerCore::~SchedulerCore() noexcept {
+    while (!waiting_.empty()) {
+        auto cb = std::move(waiting_.front().on_media_consumed);
+        waiting_.pop_front();
+        if (cb) {
+            cb();
+        }
+    }
     for (RequestSlot& slot : slots_) {
         if (slot.phase != SlotPhase::Free) {
+            if (slot.media.on_consumed) {
+                auto cb = std::move(slot.media.on_consumed);
+                slot.media.on_consumed = nullptr;
+                cb();
+            }
             prefix_cache_.release_sequence(slot.kv_state);
             slot.phase = SlotPhase::Free;
         }
@@ -1041,6 +1104,7 @@ warp_status_t SchedulerCore::submit(const GenerationRequest& req) {
     if (const std::span<const int32_t> prompt = req.prompt_span();
         prompt.empty() || req.max_new_tokens < 0 ||
         std::cmp_greater(prompt.size(), config_.max_context_tokens) ||
+        !validate_media_spans(req.media_spans, prompt.size(), config_.max_chunk_tokens) ||
         SchedulerCoreOps::has_request_id(*this, req.request_id)) {
         return WARP_ERR_INVALID_ARG;
     }
@@ -1101,8 +1165,8 @@ warp_status_t SchedulerCore::complete_prefill_chunk(const PrefillPlan& plan,
     slot.kv_len = plan.kv_len_after;
 
     if (config_.enable_prefix_cache) {
-        if (const warp_status_t st =
-                prefix_cache_.publish_prefix_blocks(slot.kv_state, slot.prompt_span(), slot.kv_len);
+        if (const warp_status_t st = prefix_cache_.publish_prefix_blocks(
+                slot.kv_state, slot.prompt_span(), slot.kv_len, slot.media.spans);
             st != WARP_OK) {
             return st;
         }
@@ -1229,7 +1293,11 @@ void SchedulerCore::rollback_speculative_decode_step(const DecodePlan& plan) noe
 warp_status_t SchedulerCore::cancel(uint64_t request_id) {
     for (auto it = waiting_.begin(); it != waiting_.end(); ++it) {
         if (it->request_id == request_id) {
+            auto cb = std::move(it->on_media_consumed);
             waiting_.erase(it);
+            if (cb) {
+                cb();
+            }
             return WARP_OK;
         }
     }

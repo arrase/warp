@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -143,15 +144,18 @@ void VmmSlotTable::prepare(size_t usable_pages, size_t total_pages,
     base_va_ = 0ULL;
     usable_pages_ = usable_pages;
     mapped_pages_ = 0U;
-    poisoned_ = false;
-    poison_status_ = WARP_OK;
+    if (poison_ == nullptr) {
+        poison_ = std::make_unique<PoisonState>();
+    }
+    poison_->poisoned.store(false);
+    poison_->poison_status.store(WARP_OK);
     slots_ = std::move(slots);
 }
 
 void VmmSlotTable::mark_poisoned(warp_status_t err) noexcept {
-    if (!poisoned_) {
-        poisoned_ = true;
-        poison_status_ = (err != WARP_OK) ? err : WARP_ERR_INTERNAL;
+    if (poison_ != nullptr && !poison_->poisoned.load()) {
+        poison_->poison_status.store((err != WARP_OK) ? err : WARP_ERR_INTERNAL);
+        poison_->poisoned.store(true);
     }
 }
 

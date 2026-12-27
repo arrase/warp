@@ -13,6 +13,7 @@ import pytest
 from safetensors import safe_open
 from safetensors.numpy import save_file
 
+import warp_golden.vision_oracle as vision_oracle_mod
 from warp_golden import extract_qat_package, verify_package, write_package
 from warp_golden.cli import run_cli
 from warp_golden.package import (
@@ -1072,3 +1073,21 @@ def test_cli_generate_gdn_ref_roundtrip(tmp_path: Path) -> None:
     assert "gdn_decode_replay.accept5_state_ref" in names
     assert "attn_bidir_varlen.o_prune_last_ref" in names
     assert "attn_isolated.o_prune_last_ref" in names
+
+
+def test_vision_oracle_missing_hf_extra_raises_golden_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(vision_oracle_mod, "_PIL", None)
+    monkeypatch.setattr(vision_oracle_mod, "_TORCH", None)
+    monkeypatch.setattr(vision_oracle_mod, "_TORCHVISION", None)
+    monkeypatch.setattr(vision_oracle_mod, "_TRANSFORMERS", None)
+
+    with pytest.raises(GoldenError, match="requires the optional 'hf' extra"):
+        vision_oracle_mod.generate_vision_dsp_package(tmp_path / "vdsp")
+
+    with pytest.raises(GoldenError, match="requires the optional 'hf' extra"):
+        vision_oracle_mod.capture_vision_vit_package(tmp_path / "vvit", input_dir=tmp_path)
+
+    assert run_cli(["generate-vision-dsp", "--output", str(tmp_path / "vdsp_cli")]) == 1

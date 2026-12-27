@@ -8,6 +8,7 @@
 #include "warp/kernels/moe_dispatch.hpp"
 #include "warp/kernels/moe_gemm.hpp"
 #include "warp/kernels/moe_int4_gemm.hpp"
+#include "warp/kernels/pdl.cuh"
 #include "warp/kernels/quantize.hpp"
 #include "warp/pdl_state.hpp"
 #include "warp/scheduler/scheduler_core.hpp"
@@ -36,6 +37,58 @@ namespace {
 inline constexpr uint64_t kScratchAlign = 256ULL;
 inline constexpr uint64_t kMinStageMarginBytes = 16ULL * 1024ULL * 1024ULL;
 inline constexpr uint32_t kExpertPoolSpinUs = 200U;
+
+[[nodiscard]] const int32_t* d_expert_slot_layer(const Gemma4_26bWeights& w, int layer) noexcept {
+    return w.moe().d_expert_slot +
+           (static_cast<size_t>(layer) * static_cast<size_t>(w.meta().config.dims.num_experts));
+}
+
+[[nodiscard]] uint32_t* d_online_counts_layer(const Gemma4_26bWeights& w, int layer) noexcept {
+    return w.moe().d_online_counts +
+           (static_cast<size_t>(layer) * static_cast<size_t>(w.meta().config.dims.num_experts));
+}
+
+[[nodiscard]] const void** d_stream_ptrs_bank(const Gemma4_26bWeights& w, uint32_t bank) noexcept {
+    return w.moe().d_stream_ptrs +
+           (static_cast<size_t>(bank) * static_cast<size_t>(w.meta().config.dims.num_experts));
+}
+
+[[nodiscard]] kernels::MoeInt4SlotTmaDescs* d_tma_bank(const Gemma4_26bWeights& w,
+                                                       uint32_t bank) noexcept {
+    return w.moe().d_tma_bank +
+           (static_cast<size_t>(bank) * static_cast<size_t>(w.meta().config.dims.num_experts));
+}
+
+[[nodiscard]] kernels::CpuMoeLayerView cpu_layer_view(const Gemma4_26bWeights& w,
+                                                      int layer) noexcept {
+    return kernels::CpuMoeLayerView{
+        .layout = w.meta().moe_blob_layout,
+        .host_experts_base =
+            w.moe().moe_arena ? w.moe().moe_arena->host_expert_ptr(static_cast<uint32_t>(layer), 0U)
+                              : nullptr,
+        .host_experts_scales = nullptr,
+    };
+}
+
+// Overwrites [residual_row_start, residual_row_start + num_rows) in d_residual_f32 with
+// unscaled BF16->FP32 visual embeddings (never multiplying by text embed_scale = 53.0f).
+__global__ void scatter_visual_embeds_bf16_to_f32_kernel(
+    const __nv_bfloat16* __restrict__ d_visual_embeds, float* __restrict__ d_residual_f32,
+    int32_t embed_row_start, int32_t residual_row_start, int32_t num_rows, int32_t hidden_size) {
+    warp::kernels::pdl_wait();
+    const int64_t total = static_cast<int64_t>(num_rows) * static_cast<int64_t>(hidden_size);
+    const int64_t idx =
+        (static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x)) + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+    const __nv_bfloat16* src = d_visual_embeds + (static_cast<int64_t>(embed_row_start) *
+                                                  static_cast<int64_t>(hidden_size));
+    float* dst = d_residual_f32 +
+                 (static_cast<int64_t>(residual_row_start) * static_cast<int64_t>(hidden_size));
+    for (int64_t i = idx; i < total; i += stride) {
+        dst[i] = __bfloat162float(src[i]);
+    }
+    warp::kernels::pdl_launch_dependents();
+}
 
 [[nodiscard]] warp_status_t cuda_to_warp(cudaError_t err) noexcept {
     if (err == cudaSuccess) {
@@ -155,12 +208,14 @@ struct Gemma4_26bBackendOps {
         size_t ptr0_off = 0U;
         size_t ptr1_off = 0U;
         size_t cnt_off = 0U;
+        size_t bidir_off = 0U;
         push_slice(cold_elems * sizeof(uint16_t), x_off);
         push_slice(cold_elems * sizeof(float), y_off);
         push_slice(sizeof(kernels::CpuColdWorklist), wl_off);
         push_slice(num_experts * sizeof(const void*), ptr0_off);
         push_slice(num_experts * sizeof(const void*), ptr1_off);
         push_slice(num_layers * num_experts * sizeof(uint32_t), cnt_off);
+        push_slice(kMaxChunkBidirSpans * sizeof(attn::AttnBidirSpan), bidir_off);
         const size_t total_ipc_bytes = static_cast<size_t>(round_up_u64(cursor, kScratchAlign));
 
         auto ipc_res = PinnedWarpArena::allocate_unregistered(total_ipc_bytes);
@@ -186,10 +241,14 @@ struct Gemma4_26bBackendOps {
         self.host_ipc_.h_stream_ptrs_pinned[0] = reinterpret_cast<const void**>(h_base + ptr0_off);
         self.host_ipc_.h_stream_ptrs_pinned[1] = reinterpret_cast<const void**>(h_base + ptr1_off);
         self.host_ipc_.h_online_counts_pinned = reinterpret_cast<uint32_t*>(h_base + cnt_off);
+        self.host_ipc_.h_bidir_spans_pinned =
+            reinterpret_cast<attn::AttnBidirSpan*>(h_base + bidir_off);
 
         if (cudaEventCreateWithFlags(&self.events_.ev_cold_worklist_ready,
                                      cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&self.events_.ev_stage2b_ready, cudaEventDisableTiming) !=
+                cudaSuccess ||
+            cudaEventCreateWithFlags(&self.events_.ev_rgb8_dma_done, cudaEventDisableTiming) !=
                 cudaSuccess) {
             return WARP_ERR_CUDA;
         }
@@ -691,7 +750,7 @@ struct Gemma4_26bBackendOps {
                 .topk_weights = ffn_moe.d_topk_weights,
                 .weights = kernels::make_moe_int4_expert_weights(
                     meta.moe_blob_layout, self.weights_->va_moe_base(),
-                    self.weights_->d_expert_slot_layer(layer_idx)),
+                    d_expert_slot_layer(*self.weights_, layer_idx)),
                 .d_tma_table = moe.d_tma_slots,
                 .tma_indexed_by_expert = false,
                 .m = rows,
@@ -700,7 +759,7 @@ struct Gemma4_26bBackendOps {
                 .scratch = ffn_moe.d_moe_dispatch_scratch,
                 .scratch_bytes = ffn_moe.d_moe_dispatch_scratch_bytes,
                 .d_online_counts = moe.is_hybrid_elastic
-                                       ? self.weights_->d_online_counts_layer(layer_idx)
+                                       ? d_online_counts_layer(*self.weights_, layer_idx)
                                        : nullptr,
                 .d_pinned_cold_worklist = nullptr,
                 .ev_cold_worklist_ready = nullptr,
@@ -805,7 +864,7 @@ struct Gemma4_26bBackendOps {
                 h_ptrs[e] = (va != 0ULL) ? reinterpret_cast<const void*>(static_cast<uintptr_t>(va))
                                          : nullptr;
             }
-            const void** const d_ptrs = self.weights_->d_stream_ptrs_bank(cur_bank);
+            const void** const d_ptrs = d_stream_ptrs_bank(*self.weights_, cur_bank);
             if (const cudaError_t err = cudaMemcpyAsync(
                     d_ptrs, h_ptrs, static_cast<size_t>(num_experts) * sizeof(const void*),
                     cudaMemcpyHostToDevice, stream);
@@ -814,7 +873,7 @@ struct Gemma4_26bBackendOps {
             }
 
             kernels::MoeInt4SlotTmaDescs* const d_tma =
-                need_tma ? self.weights_->d_tma_bank(cur_bank) : nullptr;
+                need_tma ? d_tma_bank(*self.weights_, cur_bank) : nullptr;
             if (need_tma) {
                 if (const warp_status_t st = kernels::moe_int4_encode_tma_table_ptrs(
                         h_ptrs, num_experts, int4_offsets, h, mc.dims.moe_intermediate_size, d_tma,
@@ -844,7 +903,7 @@ struct Gemma4_26bBackendOps {
                 .scratch = ffn_moe.d_moe_dispatch_scratch,
                 .scratch_bytes = ffn_moe.d_moe_dispatch_scratch_bytes,
                 .d_online_counts = (bi == 0U && moe.is_hybrid_elastic)
-                                       ? self.weights_->d_online_counts_layer(layer_idx)
+                                       ? d_online_counts_layer(*self.weights_, layer_idx)
                                        : nullptr,
                 .d_pinned_cold_worklist = nullptr,
                 .ev_cold_worklist_ready = nullptr,
@@ -919,8 +978,8 @@ struct Gemma4_26bBackendOps {
         kernels::MoeAlignWorkspace ws{};
         if (const warp_status_t st = kernels::moe_align_and_split(
                 ffn_moe.d_topk_indices, ffn_moe.d_topk_weights,
-                self.weights_->d_expert_slot_layer(layer_idx), nullptr,
-                self.weights_->d_online_counts_layer(layer_idx), rows, mc.dims.num_experts,
+                d_expert_slot_layer(*self.weights_, layer_idx), nullptr,
+                d_online_counts_layer(*self.weights_, layer_idx), rows, mc.dims.num_experts,
                 mc.dims.top_k_experts, meta.moe_cal.m_e_switch_int4, lay.block_m,
                 sc_base + lay.align_offset, lay.align.total_bytes, self.host_ipc_.h_worklist_dev,
                 &ws, stream);
@@ -943,7 +1002,7 @@ struct Gemma4_26bBackendOps {
         }
         const kernels::MoeInt4ExpertWeights hot_w = kernels::make_moe_int4_expert_weights(
             meta.moe_blob_layout, self.weights_->va_moe_base(),
-            self.weights_->d_expert_slot_layer(layer_idx));
+            d_expert_slot_layer(*self.weights_, layer_idx));
         if (const warp_status_t st = kernels::moe_int4_w4a16_tile_layer_f32(
                 ffn_moe.d_pre_ffw2_bf16, ffn_moe.d_topk_indices, ffn_moe.d_topk_weights, hot_w, ws,
                 ffn_moe.d_moe_accum_f32, rows, h, mc.dims.moe_intermediate_size,
@@ -972,7 +1031,7 @@ struct Gemma4_26bBackendOps {
         const auto cpu_t0 = std::chrono::steady_clock::now();
         const warp_status_t cpu_st = self.expert_pool_->execute_layer(
             *self.host_ipc_.h_worklist_host, self.host_ipc_.h_x_moe_bf16_host,
-            self.weights_->cpu_layer_view(layer_idx), self.host_ipc_.h_y_cpu_f32_host);
+            cpu_layer_view(*self.weights_, layer_idx), self.host_ipc_.h_y_cpu_f32_host);
         const auto cpu_t1 = std::chrono::steady_clock::now();
         self.telemetry_.moe_cpu_time_us += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(cpu_t1 - cpu_t0).count());
@@ -1033,10 +1092,9 @@ struct Gemma4_26bBackendOps {
         return kernels::parallel_ffn_merge_residual_scale_next_norm(mp, stream);
     }
 
-    [[nodiscard]] static warp_status_t
-    forward_transformer_layers_prefill(Gemma4_26bBackend& self,
-                                       const scheduler::PrefillRunArgs& args, bool use_w4a8,
-                                       cudaStream_t stream) {
+    [[nodiscard]] static warp_status_t forward_transformer_layers_prefill(
+        Gemma4_26bBackend& self, const scheduler::PrefillRunArgs& args, bool use_w4a8,
+        const attn::AttnBidirSpan* d_bidir_spans, int num_bidir_spans, cudaStream_t stream) {
         const Gemma4_26bWeights::ModelMeta& meta = self.weights_->meta();
         const Gemma4_26bConfig& mc = meta.config;
         const int64_t m = static_cast<int64_t>(args.chunk_len);
@@ -1133,6 +1191,8 @@ struct Gemma4_26bBackendOps {
                 .rope_tab = rope_tab,
                 .kv_table = kv_view,
                 .cfg = attn_cfg,
+                .d_bidir_spans = lw.is_global ? nullptr : d_bidir_spans,
+                .num_bidir_spans = lw.is_global ? 0 : num_bidir_spans,
             };
             if (const warp_status_t st = attn::attn_prefill_paged_bf16(prefill_params, stream);
                 st != WARP_OK) {
@@ -1368,7 +1428,7 @@ struct Gemma4_26bBackendOps {
                     .topk_weights = ffn_moe.d_topk_weights,
                     .weights = kernels::make_moe_int4_expert_weights(
                         meta.moe_blob_layout, self.weights_->va_moe_base(),
-                        self.weights_->d_expert_slot_layer(l)),
+                        d_expert_slot_layer(*self.weights_, l)),
                     .d_tma_table = moe.d_tma_slots,
                     .tma_indexed_by_expert = false,
                     .m = m,
@@ -1402,6 +1462,16 @@ struct Gemma4_26bBackendOps {
         }
         return WARP_OK;
     }
+
+    static void set_moe_trace_hooks(Gemma4_26bBackend& self,
+                                    const Gemma4_26bMoeTraceHooks* hooks) noexcept {
+        self.moe_trace_hooks_ = hooks;
+    }
+
+    [[nodiscard]] static const Gemma4_26bScratchBudget&
+    scratch_budget(const Gemma4_26bBackend& self) noexcept {
+        return self.scratch_budget_;
+    }
 };
 
 Gemma4_26bBackend::Gemma4_26bBackend(PrivateTag,
@@ -1426,6 +1496,10 @@ Gemma4_26bBackend::~Gemma4_26bBackend() noexcept {
     if (events_.ev_stage2b_ready != nullptr) {
         (void)cudaEventDestroy(events_.ev_stage2b_ready);
         events_.ev_stage2b_ready = nullptr;
+    }
+    if (events_.ev_rgb8_dma_done != nullptr) {
+        (void)cudaEventDestroy(events_.ev_rgb8_dma_done);
+        events_.ev_rgb8_dma_done = nullptr;
     }
     for (cudaEvent_t& ev : events_.ev_bank_ready) {
         if (ev != nullptr) {
@@ -1466,6 +1540,7 @@ Gemma4_26bBackend::create(const Gemma4_26bOptions& options) {
 
     auto backend = std::make_unique<Gemma4_26bBackend>(PrivateTag{}, std::move(*weights_res.value));
     backend->current_cfg_ = options.scheduler;
+    backend->current_cfg_.vision_mode = backend->weights_->vision().mode;
     backend->moe_trace_hooks_ = options.moe_trace_hooks;
 
     if (const warp_status_t st = Gemma4_26bBackendOps::init_runtime_resources(*backend);
@@ -1573,6 +1648,9 @@ warp_status_t Gemma4_26bBackend::forward_prefill_chunk(const scheduler::PrefillR
         args.d_token_ids == nullptr || args.d_positions == nullptr) {
         return WARP_ERR_INVALID_ARG;
     }
+    if (const warp_status_t st = weights_->verify_full_resident_moe(); st != WARP_OK) {
+        return st;
+    }
 
     const Gemma4_26bWeights::ModelMeta& meta = weights_->meta();
     const Gemma4_26bWeights::TensorViews& tensors = weights_->tensors();
@@ -1582,10 +1660,43 @@ warp_status_t Gemma4_26bBackend::forward_prefill_chunk(const scheduler::PrefillR
                                                             mc.dims.hidden_size) ==
                            kernels::Int4GemmRegime::PrefillW4A8);
 
-    if (const warp_status_t st =
-            Gemma4_26bBackendOps::embed_gather_tokens(*this, args.d_token_ids, m, stream);
-        st != WARP_OK) {
-        return st;
+    {
+        const PdlScope embed_pdl;
+        if (const warp_status_t st =
+                Gemma4_26bBackendOps::embed_gather_tokens(*this, args.d_token_ids, m, stream);
+            st != WARP_OK) {
+            return st;
+        }
+        if (active_media_request_id_.has_value() && *active_media_request_id_ == args.request_id &&
+            !encoded_media_scatters_.empty()) {
+            const auto* d_vis = reinterpret_cast<const __nv_bfloat16*>(
+                weights_->arenas().vision_embed_arena.base_va());
+            const int chunk_beg = args.q_offset;
+            const int chunk_end = args.q_offset + args.chunk_len;
+            for (const scheduler::EncodedMediaScatter& sc : encoded_media_scatters_) {
+                const int ov_start = std::max(chunk_beg, sc.token_offset);
+                const int ov_end = std::min(chunk_end, sc.token_offset + sc.token_count);
+                if (ov_start >= ov_end) {
+                    continue;
+                }
+                const int32_t num_rows = ov_end - ov_start;
+                const int32_t embed_row =
+                    static_cast<int32_t>(sc.embed_row_offset) + (ov_start - sc.token_offset);
+                const int32_t res_row = ov_start - chunk_beg;
+                const int64_t total_elems =
+                    static_cast<int64_t>(num_rows) * static_cast<int64_t>(mc.dims.hidden_size);
+                constexpr uint32_t kThreads = 256U;
+                const auto blocks = static_cast<uint32_t>(
+                    std::min<int64_t>(512LL, (total_elems + kThreads - 1LL) / kThreads));
+                if (const warp_status_t st = kernels::launch_pdl(
+                        scatter_visual_embeds_bf16_to_f32_kernel, dim3(blocks), dim3(kThreads), 0U,
+                        stream, d_vis, scratch_.core.d_residual_f32, embed_row, res_row, num_rows,
+                        mc.dims.hidden_size);
+                    st != WARP_OK) {
+                    return st;
+                }
+            }
+        }
     }
     if (args.trace_hooks != nullptr && args.trace_hooks->on_embed != nullptr) {
         if (const cudaError_t err = cudaStreamSynchronize(stream); err != cudaSuccess) {
@@ -1594,8 +1705,27 @@ warp_status_t Gemma4_26bBackend::forward_prefill_chunk(const scheduler::PrefillR
         args.trace_hooks->on_embed(scratch_.core.d_residual_f32, m);
     }
 
-    if (const warp_status_t st =
-            Gemma4_26bBackendOps::forward_transformer_layers_prefill(*this, args, use_w4a8, stream);
+    const attn::AttnBidirSpan* d_bidir_spans = nullptr;
+    int num_bidir_spans = 0;
+    if (!args.bidir_spans.empty()) {
+        if (args.bidir_spans.size() > kMaxChunkBidirSpans ||
+            weights_->vision().d_bidir_spans == nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        const size_t bytes = args.bidir_spans.size() * sizeof(attn::AttnBidirSpan);
+        std::memcpy(host_ipc_.h_bidir_spans_pinned, args.bidir_spans.data(), bytes);
+        if (const cudaError_t err =
+                cudaMemcpyAsync(weights_->vision().d_bidir_spans, host_ipc_.h_bidir_spans_pinned,
+                                bytes, cudaMemcpyHostToDevice, stream);
+            err != cudaSuccess) {
+            return cuda_to_warp(err);
+        }
+        d_bidir_spans = weights_->vision().d_bidir_spans;
+        num_bidir_spans = static_cast<int>(args.bidir_spans.size());
+    }
+
+    if (const warp_status_t st = Gemma4_26bBackendOps::forward_transformer_layers_prefill(
+            *this, args, use_w4a8, d_bidir_spans, num_bidir_spans, stream);
         st != WARP_OK) {
         return st;
     }
@@ -1659,6 +1789,9 @@ warp_status_t Gemma4_26bBackend::forward_decode_batch(const scheduler::DecodeRun
     const bool capturing = is_stream_capturing(stream);
     if (hybrid && capturing) {
         return WARP_ERR_UNSUPPORTED;
+    }
+    if (const warp_status_t st = weights_->verify_full_resident_moe(); st != WARP_OK) {
+        return st;
     }
 
     const bool use_hybrid_cpu_moe = hybrid && m <= static_cast<int64_t>(kernels::kMoeMaxColdTokens);
@@ -1772,6 +1905,7 @@ warp_status_t Gemma4_26bBackend::reconfigure(const scheduler::SchedulerConfig& n
     events_.bank_used = {false, false};
 
     const scheduler::SchedulerConfig old_cfg = current_cfg_;
+    const warp_vision_mode_t old_vision_mode = weights_->vision().mode;
     const size_t old_swa_max = weights_->arenas().swa_kv_arena.max_pages();
     const size_t old_global_max = weights_->arenas().global_kv_arena.max_pages();
     const size_t old_moe_cap =
@@ -1795,7 +1929,8 @@ warp_status_t Gemma4_26bBackend::reconfigure(const scheduler::SchedulerConfig& n
 
     if (const warp_status_t st = weights_->reconfigure(
             new_cfg.max_context_tokens, new_swa_max_pages, new_global_max_pages,
-            new_cfg.max_chunk_tokens, new_cfg.moe_max_pages, new_cfg.moe_vram_budget_bytes);
+            new_cfg.max_chunk_tokens, new_cfg.moe_max_pages, new_cfg.moe_vram_budget_bytes,
+            new_cfg.vision_mode, weights_parked_);
         st != WARP_OK) {
         if (!weights_parked_ && had_drafter && !want_drafter) {
             (void)drafter_->set_enabled(true);
@@ -1807,7 +1942,8 @@ warp_status_t Gemma4_26bBackend::reconfigure(const scheduler::SchedulerConfig& n
         limits_.max_context_tokens = prev_max_context;
         const size_t rb_moe_pages = moe_budget_requested ? old_moe_cap : 0U;
         (void)weights_->reconfigure(old_cfg.max_context_tokens, old_swa_max, old_global_max,
-                                    old_cfg.max_chunk_tokens, rb_moe_pages, 0ULL);
+                                    old_cfg.max_chunk_tokens, rb_moe_pages, 0ULL, old_vision_mode,
+                                    weights_parked_);
         if (drafter_ != nullptr) {
             (void)drafter_->update_target_context(
                 target_frozen_kv_views(), weights_->meta().swa_attn_cfg,
@@ -1868,6 +2004,7 @@ warp_status_t Gemma4_26bBackend::reconfigure(const scheduler::SchedulerConfig& n
     }
 
     current_cfg_ = new_cfg;
+    current_cfg_.vision_mode = weights_->vision().mode;
     limits_.max_context_tokens = new_cfg.max_context_tokens;
     return WARP_OK;
 }
@@ -1935,12 +2072,174 @@ speculative::NeuralDrafter* Gemma4_26bBackend::neural_drafter() noexcept {
     return drafter_.get();
 }
 
+std::vector<std::pair<int32_t, int32_t>>
+Gemma4_26bBackend::suffix_drafter_ignored_token_ranges() const {
+    if (!weights_->vision_enabled()) {
+        return {};
+    }
+    const int32_t img_tok = weights_->meta().config.vision.image_token_id;
+    return {{img_tok, img_tok}};
+}
+
+warp_status_t Gemma4_26bBackend::encode_request_media(
+    uint64_t request_id, std::span<const scheduler::MediaSpanDesc> media_spans,
+    scheduler::VisionMetrics& metrics_out, cudaStream_t stream) {
+    if (weights_parked_) {
+        return WARP_ERR_BUSY;
+    }
+    if (!weights_->vision_enabled()) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    if (media_spans.empty()) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (active_media_request_id_.has_value() && *active_media_request_id_ != request_id) {
+        return WARP_ERR_BUSY;
+    }
+
+    const Gemma4_26bVisionConfig& vcfg = weights_->meta().config.vision;
+    const encoders::gemma4_vit::Gemma4ViTConfig& vit_cfg = vcfg.vit;
+    std::vector<encoders::gemma4_vit::VisionImageInput> images;
+    images.reserve(media_spans.size());
+    for (const scheduler::MediaSpanDesc& span : media_spans) {
+        if (span.kind != static_cast<uint32_t>(WARP_MEDIA_IMAGE_RGB8) || span.dim0 == 0U ||
+            span.dim1 == 0U || span.dim2 != 3U || span.host_bytes == nullptr ||
+            span.token_count <= 0) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        const uint64_t expected_bytes = static_cast<uint64_t>(span.dim0) *
+                                        static_cast<uint64_t>(span.dim1) *
+                                        static_cast<uint64_t>(span.dim2);
+        if (span.byte_length != expected_bytes) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        images.push_back(encoders::gemma4_vit::VisionImageInput{
+            .width = static_cast<int>(span.dim1),
+            .height = static_cast<int>(span.dim0),
+            .host_rgb8 = reinterpret_cast<const uint8_t*>(span.host_bytes),
+            .rgb8_bytes = span.byte_length,
+        });
+    }
+
+    int total_patches = 0;
+    int total_soft_tokens = 0;
+    if (const warp_status_t vst = encoders::gemma4_vit::Gemma4ViT26b::validate_images(
+            vit_cfg, images, total_patches, total_soft_tokens);
+        vst != WARP_OK) {
+        return vst;
+    }
+
+    std::vector<scheduler::EncodedMediaScatter> scatters;
+    scatters.reserve(media_spans.size());
+    size_t embed_row_cursor = 0U;
+    for (size_t i = 0U; i < media_spans.size(); ++i) {
+        const int ph = images[i].height / vit_cfg.patch_size;
+        const int pw = images[i].width / vit_cfg.patch_size;
+        const int soft_i = (ph / vit_cfg.pooling_kernel_size) * (pw / vit_cfg.pooling_kernel_size);
+        if (soft_i != media_spans[i].token_count) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        scatters.push_back(scheduler::EncodedMediaScatter{
+            .token_offset = media_spans[i].token_offset,
+            .token_count = media_spans[i].token_count,
+            .embed_row_offset = embed_row_cursor,
+        });
+        embed_row_cursor += static_cast<size_t>(soft_i);
+    }
+
+    const size_t embed_bytes = static_cast<size_t>(total_soft_tokens) *
+                               static_cast<size_t>(weights_->meta().config.dims.hidden_size) *
+                               sizeof(__nv_bfloat16);
+    const size_t needed_pages =
+        static_cast<size_t>(round_up_u64(embed_bytes, kVmmPageBytes) / kVmmPageBytes);
+    VirtualArena& emb_arena = weights_->arenas().vision_embed_arena;
+    if (!emb_arena.valid() || needed_pages == 0U || needed_pages > emb_arena.usable_pages()) {
+        return WARP_ERR_OUT_OF_MEMORY;
+    }
+    if (emb_arena.mapped_pages() > 0U) {
+        if (const warp_status_t ust = emb_arena.unmap_range(0U, emb_arena.mapped_pages());
+            ust != WARP_OK) {
+            return ust;
+        }
+    }
+    if (const warp_status_t mst = emb_arena.map_range(0U, needed_pages); mst != WARP_OK) {
+        if (emb_arena.mapped_pages() > 0U) {
+            (void)emb_arena.unmap_range(0U, emb_arena.mapped_pages());
+        }
+        return mst;
+    }
+
+    const cudaStream_t compute_s =
+        (stream != nullptr) ? stream : weights_->runtime().compute_stream();
+    const cudaStream_t copy_s = weights_->moe().copy_stream;
+    const bool vram_mode = (weights_->vision().mode == WARP_VISION_MODE_VRAM);
+    const cudaEvent_t rgb8_dma_done_event = vram_mode ? events_.ev_rgb8_dma_done : nullptr;
+
+    auto* d_out_embeds = reinterpret_cast<__nv_bfloat16*>(emb_arena.base_va());
+    encoders::gemma4_vit::Gemma4ViTRunStats stats{};
+    core::PipelineARuntime& rt = weights_->runtime();
+    const auto t0 = std::chrono::steady_clock::now();
+    const warp_status_t enc_st = encoders::gemma4_vit::Gemma4ViT26b::encode(
+        vit_cfg, weights_->vision().weight_source, images, d_out_embeds, rt.scratch_arena(),
+        rt.cublaslt_executor(), rt.cublaslt_pipeline(), compute_s, copy_s, rgb8_dma_done_event,
+        nullptr, &stats);
+    const auto t1 = std::chrono::steady_clock::now();
+    if (enc_st != WARP_OK) {
+        (void)cudaStreamSynchronize(compute_s);
+        if (emb_arena.mapped_pages() > 0U) {
+            (void)emb_arena.unmap_range(0U, emb_arena.mapped_pages());
+        }
+        return enc_st;
+    }
+
+    // In VRAM-resident mode synchronize ONLY the tiny RGB8 DMA event so the scheduler can release
+    // the caller's StagingLease immediately while the 27L ViT completes asynchronously on stream.
+    // In EncoderRegion mode ScopedEncoderBorrow teardown already guarantees DMA completion.
+    if (vram_mode && rgb8_dma_done_event != nullptr) {
+        if (const cudaError_t err = cudaEventSynchronize(rgb8_dma_done_event); err != cudaSuccess) {
+            (void)cudaStreamSynchronize(compute_s);
+            if (emb_arena.mapped_pages() > 0U) {
+                (void)emb_arena.unmap_range(0U, emb_arena.mapped_pages());
+            }
+            return cuda_to_warp(err);
+        }
+    }
+
+    const uint64_t elapsed_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+    metrics_out.vision_images_total += static_cast<uint64_t>(media_spans.size());
+    metrics_out.vision_encode_time_us += elapsed_us;
+    if (stats.encoder_borrowed_pages > 0U) {
+        metrics_out.encoder_borrow_count += 1ULL;
+        metrics_out.encoder_borrow_time_us += stats.encoder_borrow_time_us;
+    }
+
+    active_media_request_id_ = request_id;
+    encoded_media_scatters_ = std::move(scatters);
+    return WARP_OK;
+}
+
+void Gemma4_26bBackend::release_request_media(uint64_t request_id) noexcept {
+    if (active_media_request_id_.has_value() && *active_media_request_id_ == request_id) {
+        active_media_request_id_.reset();
+        encoded_media_scatters_.clear();
+        VirtualArena& emb_arena = weights_->arenas().vision_embed_arena;
+        if (emb_arena.valid() && emb_arena.mapped_pages() > 0U) {
+            (void)emb_arena.unmap_range(0U, emb_arena.mapped_pages());
+        }
+    }
+}
+
 warp_status_t Gemma4_26bBackend::on_slots_committed(int /*committed_tokens_total*/,
                                                     cudaStream_t stream) noexcept {
     if (expert_pool_ != nullptr) {
         expert_pool_->quiesce();
     }
     Gemma4_26bBackendOps::drain_pending_moe_gpu_timing(*this);
+
+    if (const warp_status_t rst = weights_->verify_full_resident_moe(); rst != WARP_OK) {
+        return rst;
+    }
 
     Gemma4_26bWeights::MoeState& moe = weights_->moe();
     if (!moe.is_hybrid_elastic || !telemetry_.online_counts_dirty || moe.moe_arena == nullptr) {
@@ -2029,6 +2328,8 @@ scheduler::BackendMemoryStats Gemma4_26bBackend::memory_stats() const noexcept {
                               ? (static_cast<uint64_t>(arena->stats().mapped_pages) * kVmmPageBytes)
                               : 0ULL,
         .vram_drafter_bytes = (drafter_ != nullptr) ? drafter_->vram_bytes() : 0ULL,
+        .vram_vision_bytes = weights_->vram_vision_bytes(),
+        .pinned_vision_bytes = weights_->pinned_vision_bytes(),
         .moe_hot_experts =
             (arena != nullptr) ? static_cast<uint32_t>(arena->stats().hot_expert_count) : 0U,
         .moe_total_experts = static_cast<uint32_t>(mc.dims.num_hidden_layers) *
@@ -2041,6 +2342,15 @@ void Gemma4_26bBackend::fill_moe_metrics(scheduler::EngineMetrics& out) const no
     out.moe.gpu_time_us = moe_gpu_time_us_;
     out.moe.cpu_time_us = telemetry_.moe_cpu_time_us;
     out.moe.cold_experts_total = telemetry_.moe_cold_experts_total;
+}
+
+void set_moe_trace_hooks(Gemma4_26bBackend& backend,
+                         const Gemma4_26bMoeTraceHooks* hooks) noexcept {
+    Gemma4_26bBackendOps::set_moe_trace_hooks(backend, hooks);
+}
+
+const Gemma4_26bScratchBudget& scratch_budget(const Gemma4_26bBackend& backend) noexcept {
+    return Gemma4_26bBackendOps::scratch_budget(backend);
 }
 
 Result<std::unique_ptr<scheduler::PipeAEngineFacade>>

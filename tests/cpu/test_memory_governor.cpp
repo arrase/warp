@@ -1088,5 +1088,219 @@ TEST(MemoryGovernorMoETest, SubMinimumExplicitMoeBudgetNeverFlipsFeasibleViaEvic
     EXPECT_TRUE(plan.parking_plan.victims_to_unload.empty());
 }
 
+TEST(MemoryGovernorMoETest, PostBorrowRestorePrioritizesMoEHandlesPartialZeroAndUnregister) {
+    const BudgetSnapshot b16 =
+        make_tier_budget_snapshot(mib(15852ULL), mib(15200ULL), mib(0ULL), 36U);
+    MemoryGovernorCore gov(b16);
+
+    const ModelFootprintSpec spec =
+        make_synthetic_moe_spec(static_cast<uint32_t>(WarpArchId::GEMMA4), gib(2ULL));
+    ASSERT_EQ(gov.register_model(make_record("m_p1", spec, WARP_MODEL_PRIORITY_P1,
+                                             ModelLifecycleState::VramActive, true, 500ULL)),
+              WARP_OK);
+    ASSERT_EQ(gov.register_model(make_record("m_p2", spec, WARP_MODEL_PRIORITY_P2,
+                                             ModelLifecycleState::VramActive, true, 100ULL)),
+              WARP_OK);
+
+    size_t p1_moe_pages = 6U;
+    size_t p2_moe_pages = 4U;
+    size_t p2_kv_pages = 4U;
+    size_t p1_restore_limit = 2U; // Force partial restore on first release!
+    size_t p2_moe_restore_calls = 0U;
+    std::vector<std::string> restore_order;
+
+    auto make_arena = [&](std::string arena_id, std::string owner, ArenaAccountingClass cls,
+                          size_t& mapped, size_t max_cap, size_t* restore_limit = nullptr,
+                          size_t* call_counter = nullptr) {
+        GovernorArenaDescriptor d{};
+        d.arena_id = std::move(arena_id);
+        d.owner_model_id = std::move(owner);
+        d.accounting_class = cls;
+        d.callbacks.mapped_pages_fn = [&mapped]() noexcept { return mapped; };
+        d.callbacks.reclaimable_pages_fn = [&mapped]() noexcept { return mapped; };
+        d.callbacks.reclaim_pages_fn = [&mapped](size_t max_p) {
+            const size_t take = std::min(mapped, max_p);
+            mapped -= take;
+            return take;
+        };
+        d.callbacks.restore_pages_fn = [&mapped, &restore_order, tag = d.arena_id, max_cap,
+                                        restore_limit, call_counter](size_t max_p) {
+            if (call_counter != nullptr) {
+                ++(*call_counter);
+            }
+            const size_t cap_headroom = (max_cap > mapped) ? (max_cap - mapped) : 0U;
+            size_t give = std::min(max_p, cap_headroom);
+            if (restore_limit != nullptr) {
+                give = std::min(give, *restore_limit);
+            }
+            mapped += give;
+            if (give > 0U) {
+                restore_order.push_back(tag);
+            }
+            return give;
+        };
+        return d;
+    };
+
+    ASSERT_EQ(
+        gov.register_arena(make_arena("m_p1:va_moe", "m_p1", ArenaAccountingClass::VramElasticMoE,
+                                      p1_moe_pages, 6U, &p1_restore_limit)),
+        WARP_OK);
+    ASSERT_EQ(
+        gov.register_arena(make_arena("m_p2:va_moe", "m_p2", ArenaAccountingClass::VramElasticMoE,
+                                      p2_moe_pages, 4U, nullptr, &p2_moe_restore_calls)),
+        WARP_OK);
+    ASSERT_EQ(gov.register_arena(make_arena("m_p2:va_kv", "m_p2",
+                                            ArenaAccountingClass::VramElasticKv, p2_kv_pages, 4U)),
+              WARP_OK);
+
+    // Reclaim 12 pages: P2 MoE (4) + P2 KV (4) + P1 MoE (4).
+    ASSERT_EQ(gov.reclaim_unpinned_pages_for_borrow(12U), 12U);
+    EXPECT_EQ(gov.borrowed_deficit_pages("m_p1:va_moe"), 4U);
+    EXPECT_EQ(gov.borrowed_deficit_pages("m_p2:va_moe"), 4U);
+    EXPECT_EQ(gov.borrowed_deficit_pages("m_p2:va_kv"), 4U);
+    EXPECT_EQ(gov.borrowed_deficit_pages(), 12U);
+
+    // 0 released pages is a strict no-op.
+    EXPECT_EQ(gov.on_encoder_borrow_released(0U), 0U);
+    EXPECT_TRUE(restore_order.empty());
+
+    // Release 6 pages: restores P1 MoE FIRST (higher priority than P2 MoE, and MoE before KV).
+    // P1 MoE claims 4, partially restores 2 (2 returned to deficit); P2 MoE claims 2, restores 2.
+    EXPECT_EQ(gov.on_encoder_borrow_released(6U), 4U);
+    ASSERT_EQ(restore_order.size(), 2U);
+    EXPECT_EQ(restore_order[0], "m_p1:va_moe");
+    EXPECT_EQ(restore_order[1], "m_p2:va_moe");
+    EXPECT_EQ(p1_moe_pages, 4U); // 2 + 2
+    EXPECT_EQ(p2_moe_pages, 2U); // 0 + 2
+    EXPECT_EQ(p2_kv_pages, 0U);
+    EXPECT_EQ(gov.borrowed_deficit_pages("m_p1:va_moe"), 2U);
+    EXPECT_EQ(gov.borrowed_deficit_pages("m_p2:va_moe"), 2U);
+
+    // Unregistering m_p2:va_moe cleanly removes both its restore hook and its deficit.
+    const size_t calls_before_unreg = p2_moe_restore_calls;
+    ASSERT_EQ(gov.unregister_arena("m_p2:va_moe"), WARP_OK);
+    EXPECT_EQ(gov.borrowed_deficit_pages("m_p2:va_moe"), 0U);
+    EXPECT_EQ(gov.set_arena_restore_callback("m_p2:va_moe", {}), WARP_ERR_NOT_FOUND);
+    EXPECT_EQ(gov.set_arena_restore_callback("", {}), WARP_ERR_INVALID_ARG);
+
+    // Remove partial limit on P1 MoE and release 6 pages -> restores remaining 2 on P1 MoE + 4 KV.
+    p1_restore_limit = 10U;
+    EXPECT_EQ(gov.on_encoder_borrow_released(6U), 6U);
+    EXPECT_EQ(p2_moe_restore_calls, calls_before_unreg);
+    EXPECT_EQ(p1_moe_pages, 6U);
+    EXPECT_EQ(p2_kv_pages, 4U);
+    EXPECT_EQ(gov.borrowed_deficit_pages(), 0U);
+}
+
+TEST(MemoryGovernorConcurrencyTest, PostBorrowRestoreCallbacksRunOutsideGovernorMutexTsan) {
+    const BudgetSnapshot b16 =
+        make_tier_budget_snapshot(mib(15852ULL), mib(15200ULL), mib(0ULL), 36U);
+    MemoryGovernorCore gov(b16);
+
+    std::mutex arena_mu;
+    size_t mapped_pages = 16U;
+    constexpr size_t kMaxPages = 16U;
+
+    GovernorArenaDescriptor moe{};
+    moe.arena_id = "model_moe:va_moe";
+    moe.owner_model_id = "model_moe";
+    moe.accounting_class = ArenaAccountingClass::VramElasticMoE;
+    moe.callbacks.mapped_pages_fn = [&]() {
+        const std::scoped_lock lk(arena_mu);
+        return mapped_pages;
+    };
+    moe.callbacks.reclaimable_pages_fn = [&]() {
+        const std::scoped_lock lk(arena_mu);
+        return mapped_pages;
+    };
+    moe.callbacks.reclaim_pages_fn = [&](size_t max_p) {
+        const std::scoped_lock lk(arena_mu);
+        (void)gov.current_budget();
+        const size_t take = std::min(mapped_pages, max_p);
+        mapped_pages -= take;
+        return take;
+    };
+    ASSERT_EQ(gov.register_arena(std::move(moe)), WARP_OK);
+
+    // Attach restore callback via set_arena_restore_callback; re-entering gov.current_budget()
+    // under arena_mu proves restore callbacks run strictly outside mu_.
+    ASSERT_EQ(gov.set_arena_restore_callback("model_moe:va_moe",
+                                             [&](size_t max_p) {
+                                                 const std::scoped_lock lk(arena_mu);
+                                                 (void)gov.current_budget();
+                                                 const size_t give =
+                                                     std::min(max_p, kMaxPages - mapped_pages);
+                                                 mapped_pages += give;
+                                                 return give;
+                                             }),
+              WARP_OK);
+
+    std::atomic<bool> stop{false};
+    std::thread observer([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            (void)gov.reconcile_vram_accounting();
+            (void)gov.borrowed_deficit_pages();
+        }
+    });
+
+    std::vector<std::thread> borrowers;
+    borrowers.reserve(4U);
+    for (int t = 0; t < 4; ++t) {
+        borrowers.emplace_back([&]() {
+            for (int iter = 0; iter < 50; ++iter) {
+                const size_t got = gov.reclaim_unpinned_pages_for_borrow(3U);
+                std::this_thread::yield();
+                if (got > 0U) {
+                    (void)gov.on_encoder_borrow_released(got);
+                }
+            }
+        });
+    }
+
+    for (std::thread& th : borrowers) {
+        th.join();
+    }
+    stop.store(true, std::memory_order_release);
+    observer.join();
+
+    // Flush any deficit that raced between concurrent threads (at most 16 pages).
+    (void)gov.on_encoder_borrow_released(kMaxPages);
+    EXPECT_EQ(gov.borrowed_deficit_pages(), 0U);
+    EXPECT_EQ(mapped_pages, kMaxPages);
+}
+
+TEST(MemoryGovernorAccountingTest, VisionVramAccountingAndInvalidVisionModeRejection) {
+    const BudgetSnapshot b24 =
+        make_tier_budget_snapshot(gib(24ULL), mib(22528ULL), mib(1024ULL), 70U);
+    MemoryGovernorCore gov(b24);
+
+    ModelFootprintSpec spec =
+        make_synthetic_moe_spec(static_cast<uint32_t>(WarpArchId::GEMMA4), gib(4ULL));
+    spec.vision.bytes = mib(1092ULL);
+    spec.vision.encoder_borrow_pages = 180U;
+    EXPECT_TRUE(spec.has_vision());
+
+    RegisteredModelRecord rec = make_record("vision_vram", spec, WARP_MODEL_PRIORITY_P1,
+                                            ModelLifecycleState::VramActive, true, 100ULL);
+    rec.vision.vram_bytes = mib(1092ULL);
+    ASSERT_EQ(gov.register_model(rec), WARP_OK);
+
+    const BudgetSnapshot cur = gov.current_budget();
+    EXPECT_EQ(cur.vram_occupied_by_other_models_bytes, gib(4ULL) + mib(1092ULL));
+    EXPECT_EQ(cur.vram_reclaimable_by_parking_bytes, gib(4ULL) + mib(1092ULL));
+
+    const VramAccountingSnapshot acct = gov.reconcile_vram_accounting();
+    EXPECT_EQ(acct.vram_vision_bytes, mib(1092ULL));
+    EXPECT_EQ(acct.vram_total_committed_bytes,
+              b24.vram_reserved_runtime_overhead_bytes + gib(4ULL) + mib(1092ULL));
+
+    // Invalid vision_mode enum rejected cleanly.
+    warp_model_config_t bad_cfg = make_model_cfg("incoming_bad_vision", 1U, 4096U);
+    bad_cfg.vision_mode = static_cast<uint32_t>(WARP_VISION_MODE_DISABLED) + 1U;
+    const LoadPlanOutcome bad_out = gov.plan_load_or_reconfig(spec, bad_cfg);
+    EXPECT_EQ(bad_out.status, WARP_ERR_INVALID_ARG);
+}
+
 } // namespace
 } // namespace warp::core

@@ -68,6 +68,7 @@ TSAN_TARGETS=(
   test_warp_convert
   test_warp_verify
   test_vmm_moe_arena
+  test_vmm_scratch_arena
   test_moe_planner
   test_expert_pool
   test_speculative_core

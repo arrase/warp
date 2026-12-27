@@ -71,44 +71,84 @@ template <int kHeadDim> struct ContiguousKvLoader {
                                                           int tid) const noexcept {
         using L = Fa2PrefillLayout<kHeadDim>;
         constexpr int kVecsPerRow = kHeadDim / 8;
-        constexpr int kRowsPerStep = L::kThreads / kVecsPerRow;
-        static_assert((L::kThreads % kVecsPerRow) == 0);
 
-        const int r_tid = tid / kVecsPerRow;
-        const int c_vec = tid - (r_tid * kVecsPerRow);
-        const size_t col_off = kv_head_off + static_cast<size_t>(c_vec * 8);
+        if constexpr ((L::kThreads % kVecsPerRow) == 0) {
+            constexpr int kRowsPerStep = L::kThreads / kVecsPerRow;
+            const int r_tid = tid / kVecsPerRow;
+            const int c_vec = tid - (r_tid * kVecsPerRow);
+            const size_t col_off = kv_head_off + static_cast<size_t>(c_vec * 8);
 
-        if ((tile_k_start + kPrefillBc) <= k_end) {
+            if ((tile_k_start + kPrefillBc) <= k_end) {
+#pragma unroll
+                for (int r = r_tid; r < kPrefillBc; r += kRowsPerStep) {
+                    const int k_pos = tile_k_start + r;
+                    const int dst_off = (r * L::kStride) + (c_vec * 8);
+                    cp_async_cg_16(s_k + dst_off,
+                                   k_base + (static_cast<size_t>(k_pos) * k_row_stride) + col_off);
+                    cp_async_cg_16(s_v + dst_off,
+                                   v_base + (static_cast<size_t>(k_pos) * v_row_stride) + col_off);
+                }
+                return;
+            }
+
 #pragma unroll
             for (int r = r_tid; r < kPrefillBc; r += kRowsPerStep) {
                 const int k_pos = tile_k_start + r;
                 const int dst_off = (r * L::kStride) + (c_vec * 8);
-                cp_async_cg_16(s_k + dst_off,
-                               k_base + (static_cast<size_t>(k_pos) * k_row_stride) + col_off);
-                cp_async_cg_16(s_v + dst_off,
-                               v_base + (static_cast<size_t>(k_pos) * v_row_stride) + col_off);
+                if (k_pos < k_end) {
+                    cp_async_cg_16(s_k + dst_off,
+                                   k_base + (static_cast<size_t>(k_pos) * k_row_stride) + col_off,
+                                   16);
+                    cp_async_cg_16(s_v + dst_off,
+                                   v_base + (static_cast<size_t>(k_pos) * v_row_stride) + col_off,
+                                   16);
+                } else {
+                    cp_async_cg_16(s_k + dst_off, k_base, 0);
+                    cp_async_cg_16(s_v + dst_off, v_base, 0);
+                }
             }
-            return;
-        }
+        } else {
+            constexpr int kTotalVecs = kPrefillBc * kVecsPerRow;
+            if ((tile_k_start + kPrefillBc) <= k_end) {
+#pragma unroll
+                for (int idx = tid; idx < kTotalVecs; idx += L::kThreads) {
+                    const int r = idx / kVecsPerRow;
+                    const int c_vec = idx - (r * kVecsPerRow);
+                    const int k_pos = tile_k_start + r;
+                    const int dst_off = (r * L::kStride) + (c_vec * 8);
+                    const size_t col_off = kv_head_off + static_cast<size_t>(c_vec * 8);
+                    cp_async_cg_16(s_k + dst_off,
+                                   k_base + (static_cast<size_t>(k_pos) * k_row_stride) + col_off);
+                    cp_async_cg_16(s_v + dst_off,
+                                   v_base + (static_cast<size_t>(k_pos) * v_row_stride) + col_off);
+                }
+                return;
+            }
 
 #pragma unroll
-        for (int r = r_tid; r < kPrefillBc; r += kRowsPerStep) {
-            const int k_pos = tile_k_start + r;
-            const int dst_off = (r * L::kStride) + (c_vec * 8);
-            if (k_pos < k_end) {
-                cp_async_cg_16(s_k + dst_off,
-                               k_base + (static_cast<size_t>(k_pos) * k_row_stride) + col_off, 16);
-                cp_async_cg_16(s_v + dst_off,
-                               v_base + (static_cast<size_t>(k_pos) * v_row_stride) + col_off, 16);
-            } else {
-                cp_async_cg_16(s_k + dst_off, k_base, 0);
-                cp_async_cg_16(s_v + dst_off, v_base, 0);
+            for (int idx = tid; idx < kTotalVecs; idx += L::kThreads) {
+                const int r = idx / kVecsPerRow;
+                const int c_vec = idx - (r * kVecsPerRow);
+                const int k_pos = tile_k_start + r;
+                const int dst_off = (r * L::kStride) + (c_vec * 8);
+                const size_t col_off = kv_head_off + static_cast<size_t>(c_vec * 8);
+                if (k_pos < k_end) {
+                    cp_async_cg_16(s_k + dst_off,
+                                   k_base + (static_cast<size_t>(k_pos) * k_row_stride) + col_off,
+                                   16);
+                    cp_async_cg_16(s_v + dst_off,
+                                   v_base + (static_cast<size_t>(k_pos) * v_row_stride) + col_off,
+                                   16);
+                } else {
+                    cp_async_cg_16(s_k + dst_off, k_base, 0);
+                    cp_async_cg_16(s_v + dst_off, v_base, 0);
+                }
             }
         }
     }
 };
 
-template <int kHeadDim, int kMaxSpans, bool kApplyGate>
+template <int kHeadDim, int kMaxSpans, bool kApplyGate, int kUnpaddedHeadDim = kHeadDim>
 __global__ void __launch_bounds__(Fa2PrefillLayout<kHeadDim>::kThreads, kPrefillMinCtas<kHeadDim>)
     fa2_nonpaged_kernel(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                         __nv_bfloat16* out, const __nv_bfloat16* gate, size_t q_row_stride,
@@ -154,6 +194,17 @@ __global__ void __launch_bounds__(Fa2PrefillLayout<kHeadDim>::kThreads, kPrefill
             .gate = gate,
             .gate_row_stride = gate_row_stride,
             .gate_head_stride = gate_head_stride,
+        };
+        fa2_prefill_execute_tile<kHeadDim, kMaxSpans, NoMask>(
+            smem_raw, q, q_row_stride, q_tile_start, q_row_end, 0, 0, 0, q_head, 0, attn_scale,
+            s0_beg, s0_end, s1_beg, s1_end, kv_loader, epilogue);
+    } else if constexpr (kUnpaddedHeadDim != kHeadDim) {
+        (void)gate;
+        (void)gate_row_stride;
+        (void)gate_head_stride;
+        const UnpadStoreEpilogue<kHeadDim, kUnpaddedHeadDim> epilogue{
+            .out = out,
+            .out_row_stride = out_row_stride,
         };
         fa2_prefill_execute_tile<kHeadDim, kMaxSpans, NoMask>(
             smem_raw, q, q_row_stride, q_tile_start, q_row_end, 0, 0, 0, q_head, 0, attn_scale,
@@ -282,15 +333,75 @@ __global__ void __launch_bounds__(kPrepBlockThreads) attn_qkv_prep_gated_hd256_k
     warp::kernels::pdl_launch_dependents();
 }
 
-template <int kMaxSpans> [[nodiscard]] warp_status_t prepare_nonpaged_span_kernels() noexcept {
-    constexpr size_t kSmem = Fa2PrefillLayout<kNonPagedHd>::kTotalBytes;
+template <int kHeadDim, int kMaxSpans>
+[[nodiscard]] warp_status_t prepare_nonpaged_hd_kernels() noexcept {
+    constexpr size_t kSmem = Fa2PrefillLayout<kHeadDim>::kTotalBytes;
     if (const warp_status_t st = warp::kernels::prepare_dynamic_smem(
-            fa2_nonpaged_kernel<kNonPagedHd, kMaxSpans, false>, kSmem);
+            fa2_nonpaged_kernel<kHeadDim, kMaxSpans, false, kHeadDim>, kSmem);
         st != WARP_OK) {
         return st;
     }
-    return warp::kernels::prepare_dynamic_smem(fa2_nonpaged_kernel<kNonPagedHd, kMaxSpans, true>,
-                                               kSmem);
+    if constexpr (kHeadDim == 80) {
+        return warp::kernels::prepare_dynamic_smem(fa2_nonpaged_kernel<80, kMaxSpans, false, 72>,
+                                                   kSmem);
+    }
+    if constexpr (kHeadDim == 256) {
+        return warp::kernels::prepare_dynamic_smem(fa2_nonpaged_kernel<256, kMaxSpans, true, 256>,
+                                                   kSmem);
+    }
+    return WARP_OK;
+}
+
+template <int kMaxSpans>
+[[nodiscard]] warp_status_t prepare_nonpaged_span_kernels(int head_dim) noexcept {
+    switch (head_dim) {
+    case 64:
+        return prepare_nonpaged_hd_kernels<64, kMaxSpans>();
+    case 80:
+        return prepare_nonpaged_hd_kernels<80, kMaxSpans>();
+    case 256:
+        return prepare_nonpaged_hd_kernels<256, kMaxSpans>();
+    default:
+        return WARP_ERR_INVALID_ARG;
+    }
+}
+
+template <int kHeadDim, int kMaxSpans>
+[[nodiscard]] warp_status_t
+dispatch_nonpaged_hd(const AttnNonPagedParams& params, size_t q_stride, size_t k_stride,
+                     size_t v_stride, size_t out_stride, size_t gate_row_stride,
+                     size_t gate_head_stride, cudaStream_t stream) noexcept {
+    using L = Fa2PrefillLayout<kHeadDim>;
+    const dim3 grid(static_cast<uint32_t>(params.num_q_tiles),
+                    static_cast<uint32_t>(params.cfg.n_head));
+    const dim3 block(static_cast<uint32_t>(L::kThreads));
+    const int group_size = params.cfg.n_head / params.cfg.n_kv;
+    const AttnNonPagedQTileDesc* const tiles_ptr =
+        params.d_tiles + static_cast<size_t>(params.tile_offset);
+
+    if constexpr (kHeadDim == 256) {
+        if (params.gate != nullptr) {
+            return warp::kernels::launch_pdl(
+                fa2_nonpaged_kernel<256, kMaxSpans, true, 256>, grid, block, L::kTotalBytes, stream,
+                params.q, params.k, params.v, params.out, params.gate, q_stride, k_stride, v_stride,
+                out_stride, gate_row_stride, gate_head_stride, params.total_q, params.total_k,
+                group_size, params.cfg.attn_scale, tiles_ptr);
+        }
+    }
+    if constexpr (kHeadDim == 80) {
+        if (params.unpadded_head_dim == 72) {
+            return warp::kernels::launch_pdl(
+                fa2_nonpaged_kernel<80, kMaxSpans, false, 72>, grid, block, L::kTotalBytes, stream,
+                params.q, params.k, params.v, params.out, params.gate, q_stride, k_stride, v_stride,
+                out_stride, gate_row_stride, gate_head_stride, params.total_q, params.total_k,
+                group_size, params.cfg.attn_scale, tiles_ptr);
+        }
+    }
+    return warp::kernels::launch_pdl(
+        fa2_nonpaged_kernel<kHeadDim, kMaxSpans, false, kHeadDim>, grid, block, L::kTotalBytes,
+        stream, params.q, params.k, params.v, params.out, params.gate, q_stride, k_stride, v_stride,
+        out_stride, gate_row_stride, gate_head_stride, params.total_q, params.total_k, group_size,
+        params.cfg.attn_scale, tiles_ptr);
 }
 
 template <int kMaxSpans>
@@ -298,24 +409,20 @@ template <int kMaxSpans>
 dispatch_nonpaged_span(const AttnNonPagedParams& params, size_t q_stride, size_t k_stride,
                        size_t v_stride, size_t out_stride, size_t gate_row_stride,
                        size_t gate_head_stride, cudaStream_t stream) noexcept {
-    using L = Fa2PrefillLayout<kNonPagedHd>;
-    const dim3 grid(static_cast<uint32_t>(params.num_q_tiles),
-                    static_cast<uint32_t>(params.cfg.n_head));
-    const dim3 block(static_cast<uint32_t>(L::kThreads));
-    const int group_size = params.cfg.n_head / params.cfg.n_kv;
-
-    if (params.gate != nullptr) {
-        return warp::kernels::launch_pdl(
-            fa2_nonpaged_kernel<kNonPagedHd, kMaxSpans, true>, grid, block, L::kTotalBytes, stream,
-            params.q, params.k, params.v, params.out, params.gate, q_stride, k_stride, v_stride,
-            out_stride, gate_row_stride, gate_head_stride, params.total_q, params.total_k,
-            group_size, params.cfg.attn_scale, params.d_tiles);
+    switch (params.cfg.head_dim) {
+    case 64:
+        return dispatch_nonpaged_hd<64, kMaxSpans>(params, q_stride, k_stride, v_stride, out_stride,
+                                                   gate_row_stride, gate_head_stride, stream);
+    case 80:
+        return dispatch_nonpaged_hd<80, kMaxSpans>(params, q_stride, k_stride, v_stride, out_stride,
+                                                   gate_row_stride, gate_head_stride, stream);
+    case 256:
+        return dispatch_nonpaged_hd<256, kMaxSpans>(params, q_stride, k_stride, v_stride,
+                                                    out_stride, gate_row_stride, gate_head_stride,
+                                                    stream);
+    default:
+        return WARP_ERR_INVALID_ARG;
     }
-    return warp::kernels::launch_pdl(
-        fa2_nonpaged_kernel<kNonPagedHd, kMaxSpans, false>, grid, block, L::kTotalBytes, stream,
-        params.q, params.k, params.v, params.out, params.gate, q_stride, k_stride, v_stride,
-        out_stride, gate_row_stride, gate_head_stride, params.total_q, params.total_k, group_size,
-        params.cfg.attn_scale, params.d_tiles);
 }
 
 } // namespace
@@ -326,17 +433,16 @@ warp_status_t attn_nonpaged_prepare(const AttnNonPagedConfig& cfg) noexcept {
         return WARP_ERR_INVALID_ARG;
     }
     if (cfg.mask == AttnNonPagedMask::IsolatedQuestions) {
-        return prepare_nonpaged_span_kernels<2>();
+        return prepare_nonpaged_span_kernels<2>(cfg.head_dim);
     }
-    return prepare_nonpaged_span_kernels<1>();
+    return prepare_nonpaged_span_kernels<1>(cfg.head_dim);
 }
 
 warp_status_t attn_qkv_prep_gated_bf16(const AttnNonPagedQkvPrepParams& params,
                                        cudaStream_t stream) noexcept {
-    if (!is_supported_phase11_nonpaged_head_dim(params.head_dim) || params.n_head <= 0 ||
-        params.n_kv <= 0 || (params.n_head % params.n_kv) != 0 ||
-        (params.n_head / params.n_kv) > kAttnMaxGroupSize || params.q_rows < 0 ||
-        params.k_rows < 0 || (params.q_rows == 0 && params.k_rows == 0) ||
+    if (params.head_dim != kNonPagedHd || params.n_head <= 0 || params.n_kv <= 0 ||
+        (params.n_head % params.n_kv) != 0 || (params.n_head / params.n_kv) > kAttnMaxGroupSize ||
+        params.q_rows < 0 || params.k_rows < 0 || (params.q_rows == 0 && params.k_rows == 0) ||
         !std::isfinite(params.eps) || params.eps < 0.0F || !std::isfinite(params.weight_offset) ||
         !is_valid_partial_rope_tab(params.rope_tab, params.head_dim)) {
         return WARP_ERR_INVALID_ARG;
@@ -392,12 +498,13 @@ warp_status_t attn_qkv_prep_gated_bf16(const AttnNonPagedQkvPrepParams& params,
 warp_status_t attn_nonpaged_bf16(const AttnNonPagedParams& params, cudaStream_t stream) noexcept {
     if (validate_attn_nonpaged_config(params.cfg) != WARP_OK ||
         !is_supported_phase11_nonpaged_head_dim(params.cfg.head_dim) ||
+        !is_supported_nonpaged_unpad_head_dim(params.cfg.head_dim, params.unpadded_head_dim) ||
         params.cfg.n_head > kMaxGridY) {
         return WARP_ERR_INVALID_ARG;
     }
     if (params.q == nullptr || params.k == nullptr || params.v == nullptr ||
         params.out == nullptr || params.d_tiles == nullptr || params.total_q <= 0 ||
-        params.total_k <= 0 || params.num_q_tiles <= 0) {
+        params.total_k <= 0 || params.num_q_tiles <= 0 || params.tile_offset < 0) {
         return WARP_ERR_INVALID_ARG;
     }
     if (!is_aligned(params.q, 16U) || !is_aligned(params.k, 16U) || !is_aligned(params.v, 16U) ||
@@ -405,10 +512,14 @@ warp_status_t attn_nonpaged_bf16(const AttnNonPagedParams& params, cudaStream_t 
         return WARP_ERR_INVALID_ARG;
     }
 
+    const int eff_out_hd =
+        (params.unpadded_head_dim == 0) ? params.cfg.head_dim : params.unpadded_head_dim;
     const int64_t packed_q_stride =
         static_cast<int64_t>(params.cfg.n_head) * static_cast<int64_t>(params.cfg.head_dim);
     const int64_t packed_kv_stride =
         static_cast<int64_t>(params.cfg.n_kv) * static_cast<int64_t>(params.cfg.head_dim);
+    const int64_t packed_out_stride =
+        static_cast<int64_t>(params.cfg.n_head) * static_cast<int64_t>(eff_out_hd);
     size_t q_stride = 0U;
     size_t k_stride = 0U;
     size_t v_stride = 0U;
@@ -416,14 +527,14 @@ warp_status_t attn_nonpaged_bf16(const AttnNonPagedParams& params, cudaStream_t 
     if (!resolve_bf16_row_stride(params.q_row_stride, packed_q_stride, q_stride) ||
         !resolve_bf16_row_stride(params.k_row_stride, packed_kv_stride, k_stride) ||
         !resolve_bf16_row_stride(params.v_row_stride, packed_kv_stride, v_stride) ||
-        !resolve_bf16_row_stride(params.out_row_stride, packed_q_stride, out_stride)) {
+        !resolve_bf16_row_stride(params.out_row_stride, packed_out_stride, out_stride)) {
         return WARP_ERR_INVALID_ARG;
     }
 
     size_t gate_head_stride = 0U;
     size_t gate_row_stride = 0U;
     if (params.gate != nullptr) {
-        if (!is_aligned(params.gate, 16U)) {
+        if (params.cfg.head_dim != kNonPagedHd || !is_aligned(params.gate, 16U)) {
             return WARP_ERR_INVALID_ARG;
         }
         const int eff_gate_head =

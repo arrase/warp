@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod dto;
+pub mod media;
 pub mod metrics;
 pub mod routes;
 pub mod server;
@@ -23,6 +24,6 @@ pub use state::{
     AppState, CancelHandle, ClassifySubmitParams, EventFields, EventSlab, EventStreamRx,
     EventTopLogprobs, InferenceBackend, LoadedChatModel, LoadedClassifyModel, LoadedModel,
     LoadedModelKind, MockEvent, ModelHandle, ModelLoadSpec, ModelLookupError, ModelQueryEntry,
-    PrepareInput, PreparedPrompt, ReceivedEvent, SubmitParams, WarpRuntime,
+    PrepareInput, PreparedPrompt, ReceivedEvent, StagedMediaInput, SubmitParams, WarpRuntime,
     resolve_default_model_id,
 };

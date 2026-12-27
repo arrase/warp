@@ -23,6 +23,7 @@ from warp_bench.bench_diff import is_schema_v1, load_json
 REPO_ROOT = Path(__file__).resolve().parents[4]
 BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
 BENCH_SERVE_SCRIPT = Path(__file__).resolve().with_name("bench_serve.py")
+DEFAULT_IMAGE_DSP_BIN = REPO_ROOT / "target" / "release" / "bench_image_dsp"
 MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu")
 DEFAULT_L2_MODEL_ID = "gemma4:12b-it-qat"
 
@@ -31,6 +32,7 @@ DEFAULT_L2_MODEL_ID = "gemma4:12b-it-qat"
 class ModelBenchSpec:
     slug: str
     gemm_suite: str | None = None
+    vision_suite: str | None = None
     l2_baseline: str | None = None
     l3_baseline: str | None = None
     l3_server_args: tuple[str, ...] = ()
@@ -49,6 +51,7 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
     ),
     "gemma4:26b-a4b-it-qat": ModelBenchSpec(
         slug="gemma4_26b",
+        vision_suite="vision",
         l2_baseline="l2_gemma4_26b.json",
         l3_baseline="l3_gemma4_26b.json",
         # Match bench_l2.cu's kL2Gemma26bMaxBatch = 2 so KV headroom goes to VA_MoE hot experts.
@@ -64,7 +67,12 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
 MODEL_GEMM_SUITES: frozenset[str] = frozenset(
     spec.gemm_suite for spec in MODEL_BENCH_SPECS.values() if spec.gemm_suite is not None
 )
-VALID_SUITES = frozenset((*MODEL_INDEPENDENT_SUITES, "io", "gemm_ref", *MODEL_GEMM_SUITES, "l2", "l3"))
+MODEL_VISION_SUITES: frozenset[str] = frozenset(
+    spec.vision_suite for spec in MODEL_BENCH_SPECS.values() if spec.vision_suite is not None
+)
+VALID_SUITES = frozenset(
+    (*MODEL_INDEPENDENT_SUITES, "image_dsp", "io", "gemm_ref", *MODEL_GEMM_SUITES, *MODEL_VISION_SUITES, "l2", "l3")
+)
 
 WARP_MAGIC = b"WARPFILE"
 WARP_VERSION = 1
@@ -102,11 +110,13 @@ class _WarpModelInput:
     model_id: str
     spec: ModelBenchSpec | None
     reference_path: Path
+    has_vision: bool
 
 
 @dataclass(frozen=True)
 class _SuiteContext:
     build_dir: Path
+    image_dsp_bin: Path
     baselines_dir: Path
     reference_dir: Path
     tmp_dir: Path
@@ -125,7 +135,7 @@ def _resolve_warp_inputs(warp_files: Sequence[Path], reference_dir: Path) -> tup
     resolved: list[_WarpModelInput] = []
     seen_models: set[str] = set()
     for warp_file in warp_files:
-        model_id = read_warp_model_id(warp_file)
+        model_id, has_vision = _read_warp_header_info(warp_file)
         if model_id is None:
             raise ValueError(f"{warp_file}: .warp meta section missing model_id")
         if model_id in seen_models:
@@ -137,6 +147,7 @@ def _resolve_warp_inputs(warp_files: Sequence[Path], reference_dir: Path) -> tup
                 model_id=model_id,
                 spec=MODEL_BENCH_SPECS.get(model_id),
                 reference_path=reference_dir / gemm_ref_filename(model_id),
+                has_vision=has_vision,
             )
         )
     return tuple(resolved)
@@ -148,6 +159,8 @@ def _open_suite_run(
     benchmarks_dir: Path,
     warp_files: Sequence[Path],
     l3_options: L3SuiteOptions | None,
+    *,
+    image_dsp_bin: Path = DEFAULT_IMAGE_DSP_BIN,
 ) -> Iterator[_SuiteRunSetup]:
     env = probe_environment(build_dir)
     baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
@@ -157,6 +170,7 @@ def _open_suite_run(
     with tempfile.TemporaryDirectory(prefix="warp_bench_suite_") as tmp_name:
         ctx = _SuiteContext(
             build_dir=build_dir,
+            image_dsp_bin=image_dsp_bin,
             baselines_dir=baselines_dir,
             reference_dir=reference_dir,
             tmp_dir=Path(tmp_name),
@@ -165,12 +179,16 @@ def _open_suite_run(
         yield _SuiteRunSetup(env=env, ctx=ctx, warp_inputs=warp_inputs, l3_options=resolved_l3)
 
 
-def _find_meta_section_range(table_bytes: bytes) -> tuple[int, int] | None:
+def _inspect_section_table(table_bytes: bytes) -> tuple[tuple[int, int] | None, bool]:
+    meta_range: tuple[int, int] | None = None
+    has_vision = False
     for raw_name, offset, size, _, _, _, _, _ in WARP_SECTION_ENTRY_STRUCT.iter_unpack(table_bytes):
         name = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-        if name == "meta":
-            return offset, size
-    return None
+        if name == "meta" and meta_range is None:
+            meta_range = (offset, size)
+        elif name == "vision":
+            has_vision = True
+    return meta_range, has_vision
 
 
 def _read_meta_model_id(
@@ -193,7 +211,7 @@ def _read_meta_model_id(
     return model_id if isinstance(model_id, str) and model_id else None
 
 
-def read_warp_model_id(warp_path: Path) -> str | None:
+def _read_warp_header_info(warp_path: Path) -> tuple[str | None, bool]:
     with warp_path.open("rb") as handle:
         actual_file_size = os.fstat(handle.fileno()).st_size
         header_bytes = handle.read(WARP_FILE_HEADER_STRUCT.size)
@@ -211,10 +229,14 @@ def read_warp_model_id(warp_path: Path) -> str | None:
         if len(table_bytes) != table_size:
             raise ValueError(f"{warp_path}: truncated .warp section table")
 
-        meta_range = _find_meta_section_range(table_bytes)
+        meta_range, has_vision = _inspect_section_table(table_bytes)
         if meta_range is None:
-            return None
-        return _read_meta_model_id(handle, meta_range[0], meta_range[1], actual_file_size, warp_path)
+            return None, has_vision
+        return _read_meta_model_id(handle, meta_range[0], meta_range[1], actual_file_size, warp_path), has_vision
+
+
+def read_warp_model_id(warp_path: Path) -> str | None:
+    return _read_warp_header_info(warp_path)[0]
 
 
 def probe_environment(build_dir: Path) -> ProbeEnvironment:
@@ -332,6 +354,14 @@ def _validate_selected_l1_suites(
     for gemm_suite in sorted(suites & MODEL_GEMM_SUITES):
         if gemm_suite not in available_gemm:
             raise ValueError(f"--suites {gemm_suite!r} matched no provided --warp-file")
+    available_vision = {
+        inp.spec.vision_suite
+        for inp in warp_inputs
+        if inp.has_vision and inp.spec is not None and inp.spec.vision_suite is not None
+    }
+    for vision_suite in sorted(suites & MODEL_VISION_SUITES):
+        if vision_suite not in available_vision:
+            raise ValueError(f"--suites {vision_suite!r} matched no provided --warp-file with a 'vision' section")
 
 
 def _match_explicit_model_warp(warp_inputs: Sequence[_WarpModelInput], model_id: str) -> Path | None:
@@ -469,6 +499,28 @@ def run_warp_bench(  # noqa: PLR0913
     return load_json(Path(resolved_output))
 
 
+def run_image_dsp_bench(
+    image_dsp_bin: Path,
+    gpu_slug: str,
+    output_path: Path,
+) -> dict[str, Any]:
+    safe_slug = _validate_cli_token(gpu_slug, "gpu_slug")
+    resolved_output = _resolve_cli_path(output_path, "output_path")
+    cmd = [
+        _resolve_cli_path(image_dsp_bin, "image_dsp_bin"),
+        "--gpu-slug",
+        safe_slug,
+        "--output",
+        resolved_output,
+    ]
+    # Invoking the local bench_image_dsp binary with explicit argument list (no shell).
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"bench_image_dsp failed: {detail}")
+    return load_json(Path(resolved_output))
+
+
 def run_bench_serve(  # noqa: PLR0913
     build_dir: Path,
     output_path: Path,
@@ -602,28 +654,52 @@ def _check_reference_suite(
     return tmp_ref
 
 
+def _check_image_dsp_baseline(ctx: _SuiteContext, env: ProbeEnvironment) -> bool:
+    filename = "l1_image_dsp.json"
+    baseline_path = ctx.baselines_dir / filename
+    if not baseline_path.is_file():
+        print(
+            f"error: missing baseline {baseline_path}; run '{_format_update_hint(())}' first",
+            file=sys.stderr,
+        )
+        return False
+
+    current_path = ctx.tmp_dir / filename
+    print("[bench_suite] RUN l1_image_dsp")
+    run_image_dsp_bench(ctx.image_dsp_bin, env.gpu_slug, current_path)
+    return run_bench_diff(baseline_path, current_path)
+
+
+def _select_model_suite(
+    suites: set[str] | None,
+    candidate: str | None,
+) -> str | None:
+    if suites is None:
+        return candidate
+    return candidate if candidate is not None and candidate in suites else None
+
+
 def _check_model_l1(
     run: _SuiteRunSetup,
     inp: _WarpModelInput,
     suites: set[str] | None,
 ) -> bool:
     want_ref = suites is None or "gemm_ref" in suites
-    if suites is None:
-        gemm_suite: str | None = _require_model_spec(inp).gemm_suite
-    else:
-        gemm_suite = (
-            inp.spec.gemm_suite
-            if inp.spec is not None and inp.spec.gemm_suite is not None and inp.spec.gemm_suite in suites
-            else None
-        )
+    spec = _require_model_spec(inp) if suites is None else inp.spec
+    gemm_suite = _select_model_suite(suites, spec.gemm_suite if spec is not None else None)
+    vision_suite = _select_model_suite(suites, spec.vision_suite if spec is not None else None)
 
-    if not want_ref and gemm_suite is None:
-        return True
-
-    active_ref = _check_reference_suite(run.ctx, run.env, inp)
-    if gemm_suite is None:
-        return True
-    return _check_baseline_suite(run.ctx, gemm_suite, inp.warp_file, active_ref)
+    ok = True
+    if want_ref or gemm_suite is not None:
+        active_ref = _check_reference_suite(run.ctx, run.env, inp)
+        if gemm_suite is not None:
+            ok = _check_baseline_suite(run.ctx, gemm_suite, inp.warp_file, active_ref) and ok
+    if vision_suite is not None:
+        if inp.has_vision:
+            ok = _check_baseline_suite(run.ctx, vision_suite, inp.warp_file) and ok
+        else:
+            print(f"[bench_suite] SKIP l1_{vision_suite}: {inp.warp_file} has no 'vision' section")
+    return ok
 
 
 def _check_l2_baseline(ctx: _SuiteContext, warp_file: Path, model_id: str) -> bool:
@@ -698,6 +774,8 @@ def _run_check_targets(
         for suite in MODEL_INDEPENDENT_SUITES
         if suites is None or suite in suites
     ]
+    if suites is None or "image_dsp" in suites:
+        results.append(_check_image_dsp_baseline(run.ctx, run.env))
     if run.warp_inputs and (suites is None or "io" in suites):
         results.append(_check_baseline_suite(run.ctx, "io", run.warp_inputs[0].warp_file))
     results.extend(_check_model_l1(run, inp, suites) for inp in run.warp_inputs)
@@ -717,8 +795,9 @@ def run_check(  # noqa: PLR0913
     suites: set[str] | None = None,
     skip_l2: bool = False,
     l3_options: L3SuiteOptions | None = None,
+    image_dsp_bin: Path = DEFAULT_IMAGE_DSP_BIN,
 ) -> int:
-    with _open_suite_run(build_dir, benchmarks_dir, warp_files, l3_options) as run:
+    with _open_suite_run(build_dir, benchmarks_dir, warp_files, l3_options, image_dsp_bin=image_dsp_bin) as run:
         return 0 if _run_check_targets(run, model_id, skip_l2=skip_l2, suites=suites) else 1
 
 
@@ -808,8 +887,24 @@ def _atomic_write_file(src: Path, dst: Path) -> None:
         raise
 
 
+def _run_image_dsp_for_update(
+    ctx: _SuiteContext,
+    env: ProbeEnvironment,
+    target_path: Path,
+) -> Path | None:
+    tmp_out = ctx.tmp_dir / target_path.name
+    label = target_path.stem
+    print(f"[bench_suite] RUN {label}")
+    doc = run_image_dsp_bench(ctx.image_dsp_bin, env.gpu_slug, tmp_out)
+    if (reason := _validate_update_doc(label, doc)) is not None:
+        print(f"error: refusing to update benchmarks because {reason}", file=sys.stderr)
+        return None
+    return tmp_out
+
+
 def _stage_independent_updates(
     ctx: _SuiteContext,
+    env: ProbeEnvironment,
     suites: set[str] | None,
 ) -> list[tuple[Path, Path]] | None:
     staged: list[tuple[Path, Path]] = []
@@ -821,28 +916,21 @@ def _stage_independent_updates(
         if tmp_out is None:
             return None
         staged.append((tmp_out, dst))
+    if suites is None or "image_dsp" in suites:
+        dst = ctx.baselines_dir / "l1_image_dsp.json"
+        tmp_out = _run_image_dsp_for_update(ctx, env, dst)
+        if tmp_out is None:
+            return None
+        staged.append((tmp_out, dst))
     return staged
 
 
-def _stage_model_l1_update(
+def _stage_model_gemm_update(
     run: _SuiteRunSetup,
     inp: _WarpModelInput,
-    suites: set[str] | None,
-) -> list[tuple[Path, Path]] | None:
-    want_ref = suites is None or "gemm_ref" in suites
-    if suites is None:
-        gemm_suite: str | None = _require_model_spec(inp).gemm_suite
-    else:
-        gemm_suite = (
-            inp.spec.gemm_suite
-            if inp.spec is not None and inp.spec.gemm_suite is not None and inp.spec.gemm_suite in suites
-            else None
-        )
-
-    if not want_ref and gemm_suite is None:
-        return []
-
-    staged: list[tuple[Path, Path]] = []
+    gemm_suite: str | None,
+    staged: list[tuple[Path, Path]],
+) -> bool:
     if reference_matches(inp.reference_path, run.env, inp.model_id):
         print(
             f"[bench_suite] SKIP l1_gemm_ref: {inp.reference_path} already matches "
@@ -853,7 +941,7 @@ def _stage_model_l1_update(
     else:
         ref_tmp = _run_for_update(run.ctx, "gemm_ref", inp.reference_path, inp.warp_file)
         if ref_tmp is None:
-            return None
+            return False
         staged.append((ref_tmp, inp.reference_path))
         active_ref_path = ref_tmp
 
@@ -861,9 +949,33 @@ def _stage_model_l1_update(
         gemm_dst = run.ctx.baselines_dir / f"l1_{gemm_suite}.json"
         gemm_tmp = _run_for_update(run.ctx, gemm_suite, gemm_dst, inp.warp_file, active_ref_path)
         if gemm_tmp is None:
-            return None
+            return False
         staged.append((gemm_tmp, gemm_dst))
+    return True
 
+
+def _stage_model_l1_update(
+    run: _SuiteRunSetup,
+    inp: _WarpModelInput,
+    suites: set[str] | None,
+) -> list[tuple[Path, Path]] | None:
+    want_ref = suites is None or "gemm_ref" in suites
+    spec = _require_model_spec(inp) if suites is None else inp.spec
+    gemm_suite = _select_model_suite(suites, spec.gemm_suite if spec is not None else None)
+    vision_suite = _select_model_suite(suites, spec.vision_suite if spec is not None else None)
+
+    staged: list[tuple[Path, Path]] = []
+    if (want_ref or gemm_suite is not None) and not _stage_model_gemm_update(run, inp, gemm_suite, staged):
+        return None
+    if vision_suite is not None:
+        if inp.has_vision:
+            vision_dst = run.ctx.baselines_dir / f"l1_{vision_suite}.json"
+            vision_tmp = _run_for_update(run.ctx, vision_suite, vision_dst, inp.warp_file)
+            if vision_tmp is None:
+                return None
+            staged.append((vision_tmp, vision_dst))
+        else:
+            print(f"[bench_suite] SKIP l1_{vision_suite}: {inp.warp_file} has no 'vision' section")
     return staged
 
 
@@ -939,11 +1051,12 @@ def run_update(  # noqa: PLR0913
     suites: set[str] | None = None,
     skip_l2: bool = False,
     l3_options: L3SuiteOptions | None = None,
+    image_dsp_bin: Path = DEFAULT_IMAGE_DSP_BIN,
 ) -> int:
-    with _open_suite_run(build_dir, benchmarks_dir, warp_files, l3_options) as run:
+    with _open_suite_run(build_dir, benchmarks_dir, warp_files, l3_options, image_dsp_bin=image_dsp_bin) as run:
         l2_targets, l3_targets = _resolve_suite_targets(run, model_id, skip_l2=skip_l2, suites=suites)
 
-        staged = _stage_independent_updates(run.ctx, suites)
+        staged = _stage_independent_updates(run.ctx, run.env, suites)
         if staged is None:
             return 1
 
@@ -1030,6 +1143,12 @@ def build_parser() -> argparse.ArgumentParser:
             help="Path to CMake build directory containing warp-probe and warp-bench.",
         )
         sub.add_argument(
+            "--image-dsp-bin",
+            type=Path,
+            default=DEFAULT_IMAGE_DSP_BIN,
+            help="Path to Rust bench_image_dsp release binary (default: target/release/bench_image_dsp).",
+        )
+        sub.add_argument(
             "--benchmarks-dir",
             type=Path,
             default=REPO_ROOT / "benchmarks",
@@ -1057,6 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
                 suites=suites,
                 skip_l2=args.skip_l2,
                 l3_options=l3_options,
+                image_dsp_bin=args.image_dsp_bin,
             )
         return run_update(
             args.build,
@@ -1066,6 +1186,7 @@ def main(argv: list[str] | None = None) -> int:
             suites=suites,
             skip_l2=args.skip_l2,
             l3_options=l3_options,
+            image_dsp_bin=args.image_dsp_bin,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

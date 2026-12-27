@@ -81,6 +81,14 @@ struct alignas(16) AttnNonPagedQTileDesc {
 static_assert(sizeof(AttnNonPagedQTileDesc) == 32U);
 static_assert(std::is_trivially_copyable_v<AttnNonPagedQTileDesc>);
 
+// Model-agnostic bidirectional token span [start, end) inside paged SWA prefill.
+struct AttnBidirSpan {
+    int32_t start = 0; // inclusive absolute token position
+    int32_t end = 0;   // exclusive absolute token position
+};
+static_assert(sizeof(AttnBidirSpan) == 8U);
+static_assert(std::is_trivially_copyable_v<AttnBidirSpan>);
+
 struct KvBlockGeometry {
     uint32_t bytes_per_token_kv = 0U;
     uint32_t bytes_per_token_total = 0U;
@@ -110,6 +118,15 @@ struct AttnSplitKvPlan {
 [[nodiscard]] bool is_supported_phase06_head_dim(int head_dim) noexcept;
 
 [[nodiscard]] bool is_supported_phase11_nonpaged_head_dim(int head_dim) noexcept;
+
+[[nodiscard]] bool is_supported_nonpaged_unpad_head_dim(int head_dim,
+                                                        int unpadded_head_dim) noexcept;
+
+[[nodiscard]] warp_status_t validate_nonpaged_tile_slice(int total_tiles, int tile_offset,
+                                                         int num_q_tiles) noexcept;
+
+[[nodiscard]] warp_status_t validate_attn_bidir_spans(std::span<const AttnBidirSpan> spans,
+                                                      int kv_len) noexcept;
 
 [[nodiscard]] warp_status_t validate_attn_layer_config(const AttnLayerConfig& cfg) noexcept;
 

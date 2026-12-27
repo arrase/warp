@@ -35,3 +35,11 @@ vex httparse::simd::avx2::
 # Out-of-line Rust std/core AVX2 load intrinsic invoked by runtime-dispatched
 # callers above (target/release/warp):
 vex core::core_arch::x86::avx::
+
+# Runtime-dispatched AVX2 paths in Rust `zune-jpeg` (via `image` crate in target/release/warp):
+vex zune_jpeg::color_convert::avx::
+vex zune_jpeg::idct::avx2::
+vex zune_jpeg::upsampler::avx2::
+
+# Runtime-dispatched AVX2 path in Rust `simd-adler32` (via `png`/`flate2` in target/release/warp):
+vex simd_adler32::imp::avx2::

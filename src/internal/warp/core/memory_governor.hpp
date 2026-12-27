@@ -77,6 +77,7 @@ struct GovernorArenaCallbacks {
     std::function<size_t()> reclaimable_pages_fn;
     std::function<size_t(size_t max_pages)> reclaim_pages_fn;
     std::function<warp_status_t(size_t new_cap_pages)> set_page_cap_fn;
+    std::function<size_t(size_t max_pages)> restore_pages_fn;
 };
 
 struct GovernorArenaDescriptor {
@@ -117,6 +118,11 @@ struct MoeSpec {
     uint64_t blob_stride_bytes = 0ULL;
 };
 
+struct VisionSpec {
+    uint64_t bytes = 0ULL;
+    uint32_t encoder_borrow_pages = 0U;
+};
+
 struct ModelFootprintSpec {
     uint32_t arch_id = 0U;
     warp_pipeline_t pipeline_kind = WARP_PIPELINE_A;
@@ -129,6 +135,7 @@ struct ModelFootprintSpec {
     KvAttentionSpec kv{};
     GdnSpec gdn{};
     MoeSpec moe{};
+    VisionSpec vision{};
     bool stateless_readout = false;
     bool uses_quantized_scales = false;
     uint32_t default_max_batch = 4U;
@@ -161,6 +168,7 @@ struct ModelFootprintSpec {
     [[nodiscard]] bool has_gdn_state() const noexcept {
         return !stateless_readout && gdn.layers > 0U;
     }
+    [[nodiscard]] bool has_vision() const noexcept { return vision.bytes > 0ULL; }
 };
 
 struct HostBudget {
@@ -223,6 +231,7 @@ struct ResolvedModelConfig {
     warp_speculative_mode_t speculative = WARP_SPECULATIVE_DISABLED;
     warp_model_priority_t priority = WARP_MODEL_PRIORITY_P1;
     warp_profile_t profile = WARP_PROFILE_HYBRID_ELASTIC;
+    warp_vision_mode_t vision_mode = WARP_VISION_MODE_AUTO;
     uint64_t moe_vram_budget_bytes = 0ULL;
     bool prefix_cache_enabled = true;
     bool cuda_graphs_enabled = true;
@@ -237,6 +246,8 @@ struct LoadPlanOutcome {
     uint64_t planned_swa_kv_pages = 0ULL;
     uint64_t planned_global_kv_pages = 0ULL;
     uint64_t planned_moe_pages = 0ULL;
+    uint64_t planned_vram_vision_bytes = 0ULL;
+    uint64_t planned_pinned_vision_bytes = 0ULL;
     uint64_t planned_persistent_scratch_bytes = 0ULL;
     uint64_t planned_pinned_staging_bytes = 0ULL;
     std::string error;
@@ -251,6 +262,11 @@ struct RegisteredMoeStats {
     uint32_t total_experts = 0U;
 };
 
+struct RegisteredVisionStats {
+    uint64_t vram_bytes = 0ULL;
+    uint64_t pinned_bytes = 0ULL;
+};
+
 struct RegisteredModelRecord {
     std::string model_id;
     ModelFootprintSpec spec{};
@@ -261,6 +277,7 @@ struct RegisteredModelRecord {
     uint64_t last_active_ns = 0ULL;
     uint64_t vram_weights_bytes = 0ULL;
     RegisteredMoeStats moe{};
+    RegisteredVisionStats vision{};
     uint64_t vram_kv_budget_bytes = 0ULL;
     uint64_t vram_kv_mapped_bytes = 0ULL;
     uint64_t vram_gdn_bytes = 0ULL;
@@ -297,6 +314,7 @@ struct VramAccountingSnapshot {
     MoeAccountingSnapshot moe{};
     KvAccountingSnapshot kv{};
     uint64_t vram_gdn_bytes = 0ULL;
+    uint64_t vram_vision_bytes = 0ULL;
     uint64_t vram_graphs_reserved_bytes = 0ULL;
     uint64_t vram_mmu_overhead_bytes = 0ULL;
     uint64_t vram_total_committed_bytes = 0ULL;
@@ -598,12 +616,6 @@ class ModelAdmissionSlot {
 class MemoryGovernorCore {
   public:
     explicit MemoryGovernorCore(const BudgetSnapshot& base_budget = {}) noexcept;
-    ~MemoryGovernorCore() noexcept = default;
-
-    MemoryGovernorCore(const MemoryGovernorCore&) = delete;
-    MemoryGovernorCore& operator=(const MemoryGovernorCore&) = delete;
-    MemoryGovernorCore(MemoryGovernorCore&&) = delete;
-    MemoryGovernorCore& operator=(MemoryGovernorCore&&) = delete;
 
     void set_base_budget(const BudgetSnapshot& base_budget);
     [[nodiscard]] BudgetSnapshot base_budget() const;
@@ -653,14 +665,24 @@ class MemoryGovernorCore {
     [[nodiscard]] std::optional<RegisteredModelRecord> find_model(std::string_view model_id) const;
     [[nodiscard]] std::vector<RegisteredModelRecord> list_models() const;
 
+    using BorrowRestoreFn = std::function<size_t(size_t max_pages)>;
+
     [[nodiscard]] warp_status_t register_arena(const GovernorArenaDescriptor& desc);
     [[nodiscard]] warp_status_t unregister_arena(std::string_view arena_id);
+    [[nodiscard]] warp_status_t set_arena_restore_callback(std::string_view arena_id,
+                                                           BorrowRestoreFn restore_pages_fn);
     [[nodiscard]] std::vector<GovernorArenaDescriptor>
     list_arenas(std::string_view owner_model_id = {}) const;
 
     // Slow-path page reclamation across registered elastic arenas (e.g., for encoder borrows).
     [[nodiscard]] size_t reclaim_unpinned_pages_for_borrow(size_t needed_pages,
                                                            std::string_view exclude_model_id = {});
+
+    // Post-borrow restoration invoked when ScopedEncoderBorrow returns pages to the reservoir.
+    // Prioritizes VramElasticMoE arenas with pending borrowed_deficit_pages outside mu_.
+    [[nodiscard]] size_t on_encoder_borrow_released(size_t released_pages);
+
+    [[nodiscard]] size_t borrowed_deficit_pages(std::string_view arena_id = {}) const;
 
     // Capacity claim & victim selection (P2 -> P1 -> P0_SYSTEM1 -> P0_ULTRA, LRU tie-break,
     // independent of incoming model priority).
@@ -694,16 +716,16 @@ class MemoryGovernorCore {
         }
     };
 
+    struct ArenaEntry {
+        GovernorArenaDescriptor desc{};
+        size_t borrowed_deficit_pages = 0U;
+    };
+
+    friend struct MemoryGovernorOps;
+
     using ModelMap =
         std::unordered_map<std::string, RegisteredModelRecord, StringViewHash, std::equal_to<>>;
-    using ArenaMap =
-        std::unordered_map<std::string, GovernorArenaDescriptor, StringViewHash, std::equal_to<>>;
-
-    [[nodiscard]] BudgetSnapshot current_budget_locked(std::string_view exclude_model_id) const;
-    [[nodiscard]] ParkingPlan plan_evictions_locked(uint64_t vram_needed_bytes,
-                                                    uint64_t model_ram_req_bytes,
-                                                    uint64_t pinned_needed_bytes,
-                                                    std::string_view exclude_model_id) const;
+    using ArenaMap = std::unordered_map<std::string, ArenaEntry, StringViewHash, std::equal_to<>>;
 
     mutable std::mutex mu_;
     BudgetSnapshot base_budget_{};

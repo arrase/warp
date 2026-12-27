@@ -143,6 +143,7 @@ fn config_validation_rules() {
     let default_cfg = SecurityConfig::default();
     assert_eq!(default_cfg.bind_ip, DEFAULT_BIND_IP);
     assert_eq!(default_cfg.port, DEFAULT_PORT);
+    assert_eq!(DEFAULT_MAX_BODY_BYTES, 96 * 1024 * 1024);
     assert_eq!(default_cfg.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
     assert!(default_cfg.is_loopback());
     assert!(default_cfg.api_key_sha256.is_none());
@@ -294,6 +295,34 @@ async fn api_error_constructors_emit_openai_envelope() {
             "invalid_request_error",
             None,
             Some("unsupported_media_type"),
+        ),
+        (
+            ApiError::invalid_image("corrupt png"),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            None,
+            Some("invalid_image"),
+        ),
+        (
+            ApiError::unsupported_image_codec("tiff disabled"),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            None,
+            Some("unsupported_image_codec"),
+        ),
+        (
+            ApiError::image_too_large("decoded image exceeds 32 MiB"),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            None,
+            Some("image_too_large"),
+        ),
+        (
+            ApiError::unsupported_media_source("remote URLs not enabled"),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            None,
+            Some("unsupported_media_source"),
         ),
         (
             ApiError::capacity_exceeded("busy"),
@@ -1001,7 +1030,7 @@ async fn real_http1_chunked_stream_exceeding_limit_returns_json_413() {
 }
 
 #[tokio::test]
-async fn default_32mib_limit_overrides_axum_2mib_default() {
+async fn default_96mib_limit_overrides_axum_2mib_default() {
     let cfg = Arc::new(SecurityConfig::default());
     let app = build_test_router(cfg);
 
@@ -1016,10 +1045,29 @@ async fn default_32mib_limit_overrides_axum_2mib_default() {
         .body(Body::from(payload))
         .unwrap();
 
-    let res = app.oneshot(req).await.unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let body = res.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(body.as_ref(), payload_len.to_string().as_bytes());
+
+    let over_96mib = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/bytes")
+        .header(header::HOST, "localhost:8080")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            header::CONTENT_LENGTH,
+            (96 * 1024 * 1024 + 1usize).to_string(),
+        )
+        .body(panic_if_body_polled())
+        .unwrap();
+    assert_openai_error(
+        app.oneshot(over_96mib).await.unwrap(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "invalid_request_error",
+        Some("payload_too_large"),
+    )
+    .await;
 }
 
 #[test]

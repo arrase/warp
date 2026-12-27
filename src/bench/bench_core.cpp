@@ -493,7 +493,7 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
 
 std::string validate_l1_suite(const BenchCliOptions& options) {
     if (options.suite == "io" || options.suite == "gemm_ref" || options.suite == "gemm_int4" ||
-        options.suite == "gemm_sm120a") {
+        options.suite == "gemm_sm120a" || options.suite == "vision") {
         if (options.file_path.empty()) {
             return std::format("--file <path.warp> is required for --level l1 --suite {}",
                                options.suite);
@@ -509,7 +509,7 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
     }
     return std::format("unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', "
                        "'gemm_ref', 'gemm_int4', 'gemm_sm120a', 'vmm', 'attn', 'gdn', "
-                       "'moe_gpu', or 'moe_cpu')",
+                       "'moe_gpu', 'moe_cpu', or 'vision')",
                        options.suite);
 }
 
@@ -561,8 +561,8 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     }
     if (!has_suite_flags) {
         return "missing mode flag; pass --self-test, --level l1 --suite "
-               "<io|prober|gemm_ref|gemm_int4|gemm_sm120a|vmm|attn|gdn|moe_gpu|moe_cpu>, or "
-               "--level l2 --model <id> --file <path.warp> (see --help)";
+               "<io|prober|gemm_ref|gemm_int4|gemm_sm120a|vmm|attn|gdn|moe_gpu|moe_cpu|vision>, "
+               "or --level l2 --model <id> --file <path.warp> (see --help)";
     }
     if (options.level.empty()) {
         return "--level must be specified";
@@ -1017,6 +1017,8 @@ std::string_view bench_cli_usage() noexcept {
            "  warp-bench --level l1 --suite moe_cpu [--device <id>] [--output <path>] [--warmup "
            "<N>]\n"
            "             [--iters <N>]\n"
+           "  warp-bench --level l1 --suite vision --file <path.warp> [--device <id>]\n"
+           "             [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "  warp-bench --level l2 --model <id> --file <path.warp> [--coexist-file <path.warp>]\n"
            "             [--device <id>] [--tied-bf16-lm-head] [--speculative <mode>]\n"
            "             [--moe-vram-budget <bytes>] [--cases <csv>] [--output <path>]\n"
@@ -1027,11 +1029,11 @@ std::string_view bench_cli_usage() noexcept {
            "bench_result.v1.json\n"
            "  --level <level>         Benchmark level (supported: l1, l2)\n"
            "  --suite <suite>         Benchmark suite (l1: io, prober, gemm_ref, gemm_int4, "
-           "gemm_sm120a, vmm, attn, gdn, moe_gpu, moe_cpu; l2: engine)\n"
+           "gemm_sm120a, vmm, attn, gdn, moe_gpu, moe_cpu, vision; l2: engine)\n"
            "  --model <id>            Model identifier for L2 (supported: gemma4:12b-it-qat, "
            "gemma4:26b-a4b-it-qat, pplx-decider:4b)\n"
            "  --file <path>           Input .warp file path (required for l1 "
-           "io/gemm_ref/gemm_int4/gemm_sm120a and l2)\n"
+           "io/gemm_ref/gemm_int4/gemm_sm120a/vision and l2)\n"
            "  --coexist-file <path>   Optional secondary .warp file (gemma4:12b-it-qat) for L2 "
            "pplx-decider:4b coexistence\n"
            "  --reference <path>      Optional l1_gemm_ref_<model>.json path for "

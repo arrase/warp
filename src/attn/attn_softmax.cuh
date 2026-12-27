@@ -1,5 +1,7 @@
 #pragma once
 
+#include "warp/attn/attn_types.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -68,6 +70,71 @@ struct SlidingWindowMask {
         const int max_min_k =
             (window_size > 0 && q_max >= window_size) ? (q_max - window_size + 1) : 0;
         return k_tile_start >= max_min_k && q_min >= 0 && k_tile_end <= (q_min + 1);
+    }
+};
+
+struct SwaHybridSpanMask {
+    const AttnBidirSpan* spans = nullptr;
+    int num_spans = 0;
+
+    static __host__ __device__ __forceinline__ bool
+    in_same_span(int q_pos, int k_pos, const AttnBidirSpan* spans, int num_spans) noexcept {
+        for (int i = 0; i < num_spans; ++i) {
+            const AttnBidirSpan s = spans[i];
+            if (q_pos >= s.start && q_pos < s.end && k_pos >= s.start && k_pos < s.end) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static __host__ __device__ __forceinline__ bool is_valid(int q_pos, int k_pos, int window_size,
+                                                             const AttnBidirSpan* spans,
+                                                             int num_spans) noexcept {
+        const int min_k = (window_size > 0 && q_pos >= window_size) ? (q_pos - window_size + 1) : 0;
+        if (k_pos < min_k) {
+            return false;
+        }
+        return (k_pos <= q_pos) || in_same_span(q_pos, k_pos, spans, num_spans);
+    }
+
+    static __host__ __device__ __forceinline__ void
+    compute_kv_tile_bounds(int q_min, int q_max, int kv_len, int window_size,
+                           const AttnBidirSpan* spans, int num_spans, int& k_start,
+                           int& k_end) noexcept {
+        if (q_max < 0 || kv_len <= 0) {
+            k_start = 0;
+            k_end = 0;
+            return;
+        }
+        const int start = (window_size > 0 && q_min >= window_size) ? (q_min - window_size + 1) : 0;
+        int max_end = q_max + 1;
+        for (int i = 0; i < num_spans; ++i) {
+            const AttnBidirSpan s = spans[i];
+            if (s.start < s.end && s.start <= q_max && s.end > q_min && s.end > max_end) {
+                max_end = s.end;
+            }
+        }
+        const int end = (max_end < kv_len) ? max_end : kv_len;
+        k_start = (start < end) ? start : end;
+        k_end = end;
+    }
+
+    static __host__ __device__ __forceinline__ bool
+    is_tile_fully_unmasked(int q_min, int q_max, int k_tile_start, int k_tile_end, int window_size,
+                           const AttnBidirSpan* spans, int num_spans) noexcept {
+        if (!SlidingWindowMask::is_tile_fully_unmasked(q_min, q_max, k_tile_start, k_tile_end,
+                                                       window_size)) {
+            return false;
+        }
+        for (int i = 0; i < num_spans; ++i) {
+            const AttnBidirSpan s = spans[i];
+            if (s.start < s.end && ((s.start <= q_max && s.end > q_min) ||
+                                    (s.start < k_tile_end && s.end > k_tile_start))) {
+                return false;
+            }
+        }
+        return true;
     }
 };
 

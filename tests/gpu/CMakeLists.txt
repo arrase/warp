@@ -175,8 +175,28 @@ warp_add_gpu_test(
 warp_add_gpu_test(
   NAME test_attn_nonpaged_gpu
   SOURCES test_attn_nonpaged_gpu.cu
-  LIBS warp_attn warp_vmm warp_golden
+  LIBS warp_attn_nonpaged warp_vmm warp_golden
   DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+
+warp_add_gpu_test(
+  NAME test_attn_nonpaged_hd80
+  SOURCES test_attn_nonpaged_hd80.cu
+  LIBS warp_attn_nonpaged
+)
+
+warp_add_gpu_test(
+  NAME test_gemma4_vit
+  SOURCES test_gemma4_vit.cu
+  LIBS warp_gemma4_vit warp_format warp_golden warp_loader
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_gemma4_vit PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
+  NAME test_attn_swa_hybrid_span
+  SOURCES test_attn_swa_hybrid_span.cu
+  LIBS warp_attn warp_vmm
 )
 
 warp_add_gpu_test(
@@ -221,6 +241,14 @@ warp_add_gpu_test(
 set_tests_properties(test_gemma4_26b_runner_gpu PROPERTIES RUN_SERIAL TRUE)
 
 warp_add_gpu_test(
+  NAME test_gemma4_26b_vision
+  SOURCES test_gemma4_26b_vision.cu
+  LIBS warp_core warp_model_gemma4_26b warp_golden warp_format
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_gemma4_26b_vision PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
   NAME test_speculative_mtp_gpu
   SOURCES test_speculative_mtp_gpu.cu
   LIBS warp_model_gemma4_12b warp_speculative_mtp warp_golden nlohmann_json::nlohmann_json
@@ -247,7 +275,7 @@ set_tests_properties(test_pplx_decider_runner_gpu PROPERTIES RUN_SERIAL TRUE)
 warp_add_gpu_test(
   NAME test_warp_eval_gpu
   SOURCES test_warp_eval_gpu.cu
-  LIBS warp_eval_core warp_core warp_model_gemma4_12b warp_golden
+  LIBS warp_eval_core warp_core warp_model_gemma4_12b warp_model_gemma4_26b warp_golden
   DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 

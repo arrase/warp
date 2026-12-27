@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import stat
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -25,14 +26,22 @@ from warp_bench.bench_suite import (
     probe_environment,
     read_warp_model_id,
     reference_matches,
+    run_image_dsp_bench,
     run_warp_bench,
 )
 
 
-def write_fake_warp(path: Path, meta_payload: bytes | None, *, section_name: str = "meta") -> Path:
+def write_fake_warp(
+    path: Path,
+    meta_payload: bytes | None,
+    *,
+    section_name: str = "meta",
+    extra_sections: Sequence[tuple[str, bytes]] = (),
+) -> Path:
     sections: list[tuple[str, bytes]] = []
     if meta_payload is not None:
         sections.append((section_name, meta_payload))
+    sections.extend(extra_sections)
 
     data_offset = 65536
     entries = bytearray()
@@ -266,11 +275,29 @@ def _make_fake_subprocess(
         "driver_version": "595.112.07",
     }
 
+    def _run_fake_image_dsp(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        out_path = Path(cmd[cmd.index("--output") + 1])
+        gpu_slug = cmd[cmd.index("--gpu-slug") + 1]
+        if bench_fail_suite == "image_dsp":
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="image_dsp boom")
+        doc = make_bench_doc(
+            gpu_slug=gpu_slug,
+            cuda_version="cpu-only",
+            driver_version="cpu-only",
+            model_id=None,
+            throttled="image_dsp" in throttled or out_path.stem in throttled,
+            **overrides,
+        )
+        out_path.write_text(json.dumps(doc), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
     def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         recorded_cmds.append(cmd)
         exe = Path(cmd[0]).name
         if exe == "warp-probe":
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(probe_fields), stderr="")
+        if exe == "bench_image_dsp":
+            return _run_fake_image_dsp(cmd)
         if exe == "warp-bench":
             level = cmd[cmd.index("--level") + 1]
             model = cmd[cmd.index("--model") + 1] if level == "l2" else None
@@ -315,6 +342,7 @@ def test_check_skips_matching_gemm_ref_and_checks_baselines(
     (baselines_dir / "l1_gdn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (reference_dir / "l1_gemm_ref_gemma4_12b.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
@@ -338,6 +366,7 @@ def test_check_skips_matching_gemm_ref_and_checks_baselines(
     out = capsys.readouterr().out
     assert rc == 0
     assert "SKIP l1_gemm_ref" in out
+    assert "RUN l1_image_dsp" in out
     bench_cmds = [cmd for cmd in recorded if Path(cmd[0]).name == "warp-bench"]
     assert [cmd[cmd.index("--suite") + 1] for cmd in bench_cmds] == [
         "prober",
@@ -349,6 +378,9 @@ def test_check_skips_matching_gemm_ref_and_checks_baselines(
         "io",
         "gemm_int4",
     ]
+    dsp_cmds = [cmd for cmd in recorded if Path(cmd[0]).name == "bench_image_dsp"]
+    assert len(dsp_cmds) == 1
+    assert dsp_cmds[0][dsp_cmds[0].index("--gpu-slug") + 1] == "rtx5060ti_16g"
     int4_cmd = bench_cmds[-1]
     assert int4_cmd[int4_cmd.index("--reference") + 1] == str(reference_dir / "l1_gemm_ref_gemma4_12b.json")
 
@@ -369,6 +401,7 @@ def test_check_reruns_gemm_ref_when_driver_changes_and_warns_if_throttled(
     (baselines_dir / "l1_gdn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (reference_dir / "l1_gemm_ref_gemma4_12b.json").write_text(
@@ -434,6 +467,7 @@ def test_check_passes_fresh_tmp_reference_when_reference_missing_or_corrupt(
     (baselines_dir / "l1_gdn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     if ref_state == "corrupt":
@@ -520,7 +554,13 @@ def test_check_fails_on_missing_baseline_or_diff_failure(
 
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
 
-    for failing_suite in ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu"):
+    rc_missing_dsp = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
+    assert rc_missing_dsp == 1
+    assert "l1_image_dsp.json" in capsys.readouterr().err
+
+    (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+
+    for failing_suite in ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu", "image_dsp"):
         monkeypatch.setattr(
             subprocess,
             "run",
@@ -562,6 +602,7 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_gdn.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_gpu.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_cpu.json",
+        benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_image_dsp.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_io.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_gemm_int4.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l2_gemma4_12b.json",
@@ -626,7 +667,19 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
 
 @pytest.mark.parametrize(
     "throttled_suite",
-    ["prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu", "io", "gemm_ref", "gemm_int4", "l2_gemma4_12b"],
+    [
+        "prober",
+        "vmm",
+        "attn",
+        "gdn",
+        "moe_gpu",
+        "moe_cpu",
+        "image_dsp",
+        "io",
+        "gemm_ref",
+        "gemm_int4",
+        "l2_gemma4_12b",
+    ],
 )
 def test_update_refuses_to_write_any_json_when_throttled(
     monkeypatch: pytest.MonkeyPatch,
@@ -664,6 +717,7 @@ def test_update_refuses_to_write_any_json_when_throttled(
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_gdn.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_gpu.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_cpu.json").exists()
+    assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_image_dsp.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_io.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_gemm_int4.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l2_gemma4_12b.json").exists()
@@ -737,6 +791,7 @@ def test_check_resolves_dot_build_dir_and_warns_on_debug_reference_and_missing_i
     (baselines_dir / "l1_gdn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     warp_file = write_fake_warp(tmp_path / "model.warp", b'{"model_id":"gemma4:12b-it-qat"}')
 
     recorded: list[list[str]] = []
@@ -835,6 +890,7 @@ def test_check_runs_l2_when_baseline_present_and_respects_skip_l2(
     (baselines_dir / "l1_gdn.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l2_gemma4_12b.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
@@ -1076,11 +1132,13 @@ def test_single_pplx_warp_file_update_check_and_missing_baseline_failure(
     assert (baselines_dir / "l1_gdn.json").is_file()
     assert (baselines_dir / "l1_moe_gpu.json").is_file()
     assert (baselines_dir / "l1_moe_cpu.json").is_file()
+    assert (baselines_dir / "l1_image_dsp.json").is_file()
     assert (baselines_dir / "l1_io.json").is_file()
     assert (baselines_dir / "l1_gemm_sm120a.json").is_file()
     assert (baselines_dir / "l2_pplx_decider_4b.json").is_file()
     assert (reference_dir / "l1_gemm_ref_pplx_decider_4b.json").is_file()
     assert not (baselines_dir / "l1_gemm_int4.json").exists()
+    assert not (baselines_dir / "l1_vision.json").exists()
     assert not (baselines_dir / "l2_gemma4_12b.json").exists()
 
     upd_cmds = [cmd for cmd in recorded_upd if Path(cmd[0]).name == "warp-bench"]
@@ -1217,6 +1275,7 @@ def test_multi_model_update_check_and_atomic_throttle_rejection(
         baselines_dir / "l1_gdn.json",
         baselines_dir / "l1_moe_gpu.json",
         baselines_dir / "l1_moe_cpu.json",
+        baselines_dir / "l1_image_dsp.json",
         baselines_dir / "l1_io.json",
         baselines_dir / "l1_gemm_int4.json",
         baselines_dir / "l1_gemm_sm120a.json",
@@ -1518,7 +1577,11 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    gemma4_26b_warp = write_fake_warp(tmp_path / "gemma4_26b.warp", b'{"model_id":"gemma4:26b-a4b-it-qat"}')
+    gemma4_26b_warp = write_fake_warp(
+        tmp_path / "gemma4_26b.warp",
+        b'{"model_id":"gemma4:26b-a4b-it-qat"}',
+        extra_sections=[("vision", b"vit")],
+    )
     benchmarks_dir = tmp_path / "benchmarks"
     baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
     reference_dir = benchmarks_dir / "reference" / "rtx5060ti_16g"
@@ -1544,7 +1607,9 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "l1_gdn.json",
         "l1_moe_gpu.json",
         "l1_moe_cpu.json",
+        "l1_image_dsp.json",
         "l1_io.json",
+        "l1_vision.json",
         "l2_gemma4_26b.json",
     ):
         assert (baselines_dir / filename).is_file()
@@ -1565,6 +1630,7 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "moe_cpu",
         "io",
         "gemm_ref",
+        "vision",
     ]
     assert [cmd[cmd.index("--model") + 1] for cmd in l2_upd_cmds] == ["gemma4:26b-a4b-it-qat"]
 
@@ -1594,10 +1660,11 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "moe_gpu",
         "moe_cpu",
         "io",
+        "vision",
     ]
     assert [cmd[cmd.index("--model") + 1] for cmd in l2_chk_cmds] == ["gemma4:26b-a4b-it-qat"]
 
-    # Missing reference re-runs gemm_ref cleanly and still skips model-specific GEMM.
+    # Missing reference re-runs gemm_ref cleanly and still runs vision without model GEMM.
     ref_26b.unlink()
     recorded_stale: list[list[str]] = []
     monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_stale))
@@ -1626,6 +1693,7 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "moe_cpu",
         "io",
         "gemm_ref",
+        "vision",
     ]
     assert [cmd[cmd.index("--model") + 1] for cmd in l2_stale_cmds] == ["gemma4:26b-a4b-it-qat"]
 
@@ -1656,7 +1724,11 @@ def test_gemma4_26b_combined_with_gemma4_12b_and_pplx_without_suites(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     gemma4_12b_warp = write_fake_warp(tmp_path / "gemma4_12b.warp", b'{"model_id":"gemma4:12b-it-qat"}')
-    gemma4_26b_warp = write_fake_warp(tmp_path / "gemma4_26b.warp", b'{"model_id":"gemma4:26b-a4b-it-qat"}')
+    gemma4_26b_warp = write_fake_warp(
+        tmp_path / "gemma4_26b.warp",
+        b'{"model_id":"gemma4:26b-a4b-it-qat"}',
+        extra_sections=[("vision", b"vit")],
+    )
     pplx_warp = write_fake_warp(tmp_path / "pplx.warp", b'{"model_id":"pplx-decider:4b"}')
     benchmarks_dir = tmp_path / "benchmarks"
     baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
@@ -1687,8 +1759,10 @@ def test_gemma4_26b_combined_with_gemma4_12b_and_pplx_without_suites(
         baselines_dir / "l1_gdn.json",
         baselines_dir / "l1_moe_gpu.json",
         baselines_dir / "l1_moe_cpu.json",
+        baselines_dir / "l1_image_dsp.json",
         baselines_dir / "l1_io.json",
         baselines_dir / "l1_gemm_int4.json",
+        baselines_dir / "l1_vision.json",
         baselines_dir / "l1_gemm_sm120a.json",
         baselines_dir / "l2_gemma4_12b.json",
         baselines_dir / "l2_gemma4_26b.json",
@@ -1713,6 +1787,7 @@ def test_gemma4_26b_combined_with_gemma4_12b_and_pplx_without_suites(
         "gemm_ref",
         "gemm_int4",
         "gemm_ref",
+        "vision",
         "gemm_ref",
         "gemm_sm120a",
     ]
@@ -1753,6 +1828,7 @@ def test_gemma4_26b_combined_with_gemma4_12b_and_pplx_without_suites(
         "moe_cpu",
         "io",
         "gemm_int4",
+        "vision",
         "gemm_sm120a",
     ]
     assert [cmd[cmd.index("--model") + 1] for cmd in l2_chk] == [
@@ -1914,3 +1990,255 @@ def test_gemma4_26b_l3_update_and_check_via_bench_suite(
     )
     assert rc_chk == 0
     assert "RUN l3_gemma4_26b" in capsys.readouterr().out
+
+
+def test_image_dsp_suite_standalone_update_check_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert parse_suites_filter("image_dsp,vision") == {"image_dsp", "vision"}
+    benchmarks_dir = tmp_path / "benchmarks"
+    custom_dsp_bin = tmp_path / "bin" / "bench_image_dsp"
+
+    recorded_upd: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_upd))
+    rc_upd = main(
+        [
+            "update",
+            "--suites",
+            "image_dsp",
+            "--image-dsp-bin",
+            str(custom_dsp_bin),
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    dsp_baseline = benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_image_dsp.json"
+    assert dsp_baseline.is_file()
+    assert not [cmd for cmd in recorded_upd if Path(cmd[0]).name == "warp-bench"]
+    dsp_cmds = [cmd for cmd in recorded_upd if Path(cmd[0]).name == "bench_image_dsp"]
+    assert len(dsp_cmds) == 1
+    assert dsp_cmds[0][0] == str(custom_dsp_bin.resolve())
+    assert dsp_cmds[0][dsp_cmds[0].index("--gpu-slug") + 1] == "rtx5060ti_16g"
+
+    recorded_chk: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
+    rc_chk = main(
+        [
+            "check",
+            "--suites",
+            "image_dsp",
+            "--image-dsp-bin",
+            str(custom_dsp_bin),
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    assert "RUN l1_image_dsp" in capsys.readouterr().out
+    assert not [cmd for cmd in recorded_chk if Path(cmd[0]).name == "warp-bench"]
+
+    # Non-zero exit from bench_image_dsp surfaces clearly.
+    recorded_err: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        _make_fake_subprocess(bench_fail_suite="image_dsp", recorded_cmds=recorded_err),
+    )
+    with pytest.raises(RuntimeError, match="bench_image_dsp failed: image_dsp boom"):
+        run_image_dsp_bench(custom_dsp_bin, "rtx5060ti_16g", tmp_path / "out.json")
+
+
+def test_vision_suite_gemma4_26b_only_update_check_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    gemma4_12b_warp = write_fake_warp(tmp_path / "gemma4_12b.warp", b'{"model_id":"gemma4:12b-it-qat"}')
+    gemma4_26b_warp = write_fake_warp(
+        tmp_path / "gemma4_26b.warp",
+        b'{"model_id":"gemma4:26b-a4b-it-qat"}',
+        extra_sections=[("vision", b"vit")],
+    )
+    pplx_warp = write_fake_warp(tmp_path / "pplx.warp", b'{"model_id":"pplx-decider:4b"}')
+    benchmarks_dir = tmp_path / "benchmarks"
+
+    # --suites vision requires a vision-capable model (gemma4:26b-a4b-it-qat).
+    recorded_bad: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_bad))
+    for bad_argv in (
+        ["check", "--suites", "vision", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)],
+        [
+            "check",
+            "--warp-file",
+            str(gemma4_12b_warp),
+            "--suites",
+            "vision",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ],
+        [
+            "check",
+            "--warp-file",
+            str(pplx_warp),
+            "--suites",
+            "vision",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ],
+    ):
+        assert main(bad_argv) == 1
+        assert "matched no provided --warp-file" in capsys.readouterr().err
+
+    # --suites vision on gemma4:26b runs ONLY l1_vision (no gemm_ref, no image_dsp).
+    recorded_upd: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_upd))
+    rc_upd = main(
+        [
+            "update",
+            "--warp-file",
+            str(gemma4_12b_warp),
+            "--warp-file",
+            str(gemma4_26b_warp),
+            "--suites",
+            "vision",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    vision_baseline = benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_vision.json"
+    assert vision_baseline.is_file()
+    assert not (benchmarks_dir / "reference").exists()
+    upd_cmds = [cmd for cmd in recorded_upd if Path(cmd[0]).name == "warp-bench"]
+    assert [cmd[cmd.index("--suite") + 1] for cmd in upd_cmds] == ["vision"]
+    assert upd_cmds[0][upd_cmds[0].index("--file") + 1] == str(gemma4_26b_warp)
+
+    recorded_chk: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
+    rc_chk = main(
+        [
+            "check",
+            "--warp-file",
+            str(gemma4_26b_warp),
+            "--suites",
+            "vision",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    assert "RUN l1_vision" in capsys.readouterr().out
+    chk_cmds = [cmd for cmd in recorded_chk if Path(cmd[0]).name == "warp-bench"]
+    assert [cmd[cmd.index("--suite") + 1] for cmd in chk_cmds] == ["vision"]
+
+    # Missing l1_vision.json fails check loudly.
+    vision_baseline.unlink()
+    rc_missing = main(
+        [
+            "check",
+            "--warp-file",
+            str(gemma4_26b_warp),
+            "--suites",
+            "vision",
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_missing == 1
+    assert "l1_vision.json" in capsys.readouterr().err
+
+
+def test_text_only_gemma4_26b_skips_vision_by_default_and_rejects_explicit_vision_suite(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    text_only_26b_warp = write_fake_warp(tmp_path / "gemma4_26b_text.warp", b'{"model_id":"gemma4:26b-a4b-it-qat"}')
+    benchmarks_dir = tmp_path / "benchmarks"
+    baselines_dir = benchmarks_dir / "baselines" / "rtx5060ti_16g"
+
+    # Default update (suites=None) skips l1_vision cleanly with a SKIP log.
+    recorded_upd: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_upd))
+    rc_upd = main(
+        [
+            "update",
+            "--warp-file",
+            str(text_only_26b_warp),
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    assert "[bench_suite] SKIP l1_vision" in capsys.readouterr().out
+    assert not (baselines_dir / "l1_vision.json").exists()
+    assert (baselines_dir / "l2_gemma4_26b.json").is_file()
+    upd_l1 = [
+        cmd[cmd.index("--suite") + 1]
+        for cmd in recorded_upd
+        if Path(cmd[0]).name == "warp-bench" and cmd[cmd.index("--level") + 1] == "l1"
+    ]
+    assert "vision" not in upd_l1
+
+    # Default check (suites=None) also skips l1_vision cleanly without requiring l1_vision.json.
+    recorded_chk: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
+    rc_chk = main(
+        [
+            "check",
+            "--warp-file",
+            str(text_only_26b_warp),
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    assert "[bench_suite] SKIP l1_vision" in capsys.readouterr().out
+    chk_l1 = [
+        cmd[cmd.index("--suite") + 1]
+        for cmd in recorded_chk
+        if Path(cmd[0]).name == "warp-bench" and cmd[cmd.index("--level") + 1] == "l1"
+    ]
+    assert "vision" not in chk_l1
+
+    # Explicit --suites vision rejects text-only 26b before running any GPU suite.
+    for command in ("check", "update"):
+        recorded_bad: list[list[str]] = []
+        monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_bad))
+        rc_bad = main(
+            [
+                command,
+                "--warp-file",
+                str(text_only_26b_warp),
+                "--suites",
+                "vision",
+                "--build",
+                str(tmp_path / "build"),
+                "--benchmarks-dir",
+                str(benchmarks_dir),
+            ]
+        )
+        assert rc_bad == 1
+        assert "matched no provided --warp-file with a 'vision' section" in capsys.readouterr().err
+        assert not [cmd for cmd in recorded_bad if Path(cmd[0]).name == "warp-bench"]

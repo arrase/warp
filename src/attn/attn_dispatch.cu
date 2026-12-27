@@ -435,6 +435,16 @@ warp_status_t attn_prefill_paged_bf16(const AttnPrefillParams& params,
         params.seq_id < 0 || !is_valid_kv_table(params.kv_table)) {
         return WARP_ERR_INVALID_ARG;
     }
+    if (params.num_bidir_spans < 0 ||
+        (params.num_bidir_spans > 0 && params.d_bidir_spans == nullptr) ||
+        (params.d_bidir_spans != nullptr &&
+         !is_aligned(params.d_bidir_spans, alignof(AttnBidirSpan)))) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (params.num_bidir_spans > 0 &&
+        (params.cfg.window_size <= 0 || params.cfg.head_dim != 256 || params.cfg.k_eq_v)) {
+        return WARP_ERR_INVALID_ARG;
+    }
 
     const int64_t required_kv_len =
         static_cast<int64_t>(params.q_offset) + static_cast<int64_t>(params.q_len);

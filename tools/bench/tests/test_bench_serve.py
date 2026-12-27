@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import ctypes
 import json
 import os
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,6 +34,7 @@ from warp_bench.bench_serve import (
     _resolve_case_mbu,
     _resolve_kv_bytes_per_seq,
     _RunContext,
+    _server_supports_vision,
     _validate_serve_flags,
     build_phase16_case_extras,
     calibrate_cold_word_budget,
@@ -43,6 +47,8 @@ from warp_bench.bench_serve import (
     format_bench_result_json,
     make_code_corpus_prompt,
     make_cold_prompt,
+    make_deterministic_png_bytes,
+    make_deterministic_png_data_uri,
     make_prose_corpus_prompt,
     parse_l3_case_filter,
     parse_phase16_metrics,
@@ -121,6 +127,17 @@ class _MockSseServer:
     vram_moe_bytes: int = 0
     moe_hot_experts: int = 0
     moe_total_experts: int = 0
+    expose_vision_metrics: bool = False
+    model_has_vision: int = 1
+    vision_mode: int | None = None
+    vision_encode_us_per_req: int = 0
+    encoder_borrow_per_req: int = 0
+    encoder_borrow_us_per_req: int = 0
+    vram_vision_bytes: int = 0
+    pinned_vision_bytes: int = 0
+    vision_encode_us_total: int = 0
+    encoder_borrow_total: int = 0
+    encoder_borrow_us_total: int = 0
     spec_draft_total: int = 0
     spec_accepted_total: int = 0
     spec_verify_total: int = 0
@@ -300,6 +317,20 @@ class _MockSseServer:
                     f'warp_model_moe_total_experts{{model="{primary_id}"}} {self.moe_total_experts}',
                 ]
             )
+        if self.expose_vision_metrics:
+            primary_id = self.model_ids[0] if self.model_ids else GEMMA4_26B_MODEL_ID
+            prom_lines.extend(
+                [
+                    f'warp_model_has_vision{{model="{primary_id}"}} {self.model_has_vision}',
+                    f'warp_model_vram_vision_bytes{{model="{primary_id}"}} {self.vram_vision_bytes}',
+                    f'warp_model_pinned_vision_bytes{{model="{primary_id}"}} {self.pinned_vision_bytes}',
+                    f"warp_engine_vision_encode_time_us_total {self.vision_encode_us_total}",
+                    f"warp_engine_encoder_borrow_count {self.encoder_borrow_total}",
+                    f"warp_engine_encoder_borrow_time_us_total {self.encoder_borrow_us_total}",
+                ]
+            )
+            if self.vision_mode is not None:
+                prom_lines.append(f'warp_model_vision_mode{{model="{primary_id}"}} {self.vision_mode}')
         prom = ("\n".join(prom_lines) + "\n").encode()
         await self._write_response(writer, 200, "text/plain; version=0.0.4", prom)
 
@@ -320,6 +351,15 @@ class _MockSseServer:
             self.moe_gpu_us_total += self.moe_gpu_us_per_req
             self.moe_cpu_us_total += self.moe_cpu_us_per_req
             self.moe_cold_total += self.moe_cold_per_req
+        if self.expose_vision_metrics:
+            messages = payload.get("messages", [])
+            content = messages[0].get("content") if messages else None
+            if isinstance(content, list) and any(
+                isinstance(part, dict) and part.get("type") == "image_url" for part in content
+            ):
+                self.vision_encode_us_total += self.vision_encode_us_per_req
+                self.encoder_borrow_total += self.encoder_borrow_per_req
+                self.encoder_borrow_us_total += self.encoder_borrow_us_per_req
         await self._send_sse_response(writer, payload)
 
     async def _handle_classify_post(self, writer: asyncio.StreamWriter, body: bytes) -> None:
@@ -2522,6 +2562,8 @@ def test_bench_serve_gemma4_26b_full_profile_realistic_corpora_and_extras(tmp_pa
         "l3_tg128_b1_llg_json_mtp_itl_ms",
         "l3_tg128_b1_llg_tools_mtp_tok_s",
         "l3_tg128_b1_llg_tools_mtp_itl_ms",
+        "l3_vision_single_img_ttft",
+        "l3_vision_multi_img_ttft",
     ]
     assert [c["id"] for c in doc["cases"]] == expected_ids
 
@@ -2540,16 +2582,22 @@ def test_bench_serve_gemma4_26b_full_profile_realistic_corpora_and_extras(tmp_pa
     assert extras["vram_peak_mib"] == pytest.approx(12_300.0)
     assert extras["rss_peak_mib"] > 0.0
 
-    # Verify realistic code & prose prompts were sent to the server.
+    # Verify realistic code, prose, and multimodal vision prompts were sent to the server.
     contents = [str(r["messages"][0]["content"]) for r in reqs]
     assert any("Technical review request #" in c for c in contents)
     assert any("Engineering task #" in c and "```" in c for c in contents)
     assert any(r.get("response_format", {}).get("type") == "json_schema" for r in reqs)
     assert any(bool(r.get("tools")) for r in reqs)
+    vision_reqs = [r for r in reqs if isinstance(r["messages"][0]["content"], list)]
+    assert len(vision_reqs) == 4
+    single_img_parts = [p for p in vision_reqs[0]["messages"][0]["content"] if p["type"] == "image_url"]
+    multi_img_parts = [p for p in vision_reqs[-1]["messages"][0]["content"] if p["type"] == "image_url"]
+    assert len(single_img_parts) == 1
+    assert len(multi_img_parts) == 2
 
     report, violations = compare_runs(doc, copy.deepcopy(doc))
     assert not violations
-    assert "Result: PASS (20 case(s))" in report
+    assert "Result: PASS (22 case(s))" in report
 
 
 def test_bench_serve_speculative_and_moe_vram_budget_cli_forwarding_and_12b_compat(tmp_path: Path) -> None:
@@ -2557,8 +2605,19 @@ def test_bench_serve_speculative_and_moe_vram_budget_cli_forwarding_and_12b_comp
     assert default_l3_cases("gemma4:12b-it-qat", speculative="disabled") == bench_serve.L3_VALID_CASES
     assert default_l3_cases("gemma4:12b-it-qat", speculative=None) == bench_serve.L3_VALID_CASES
     assert default_l3_cases("gemma4:12b-it-qat", speculative="enabled") == bench_serve.L3_GEMMA4_12B_ALL_CASES
-    assert default_l3_cases(GEMMA4_26B_MODEL_ID, speculative="disabled") == bench_serve.L3_GEMMA4_26B_NON_MTP_CASES
+    assert default_l3_cases(GEMMA4_26B_MODEL_ID, speculative="disabled") == (
+        *bench_serve.L3_GEMMA4_26B_NON_MTP_CASES,
+        *bench_serve.L3_GEMMA4_26B_VISION_CASES,
+    )
+    assert (
+        default_l3_cases(GEMMA4_26B_MODEL_ID, speculative="disabled", include_vision=False)
+        == bench_serve.L3_GEMMA4_26B_NON_MTP_CASES
+    )
     assert default_l3_cases(GEMMA4_26B_MODEL_ID, speculative="auto") == bench_serve.L3_GEMMA4_26B_VALID_CASES
+    assert (
+        default_l3_cases(GEMMA4_26B_MODEL_ID, speculative="auto", include_vision=False)
+        == bench_serve.L3_GEMMA4_26B_TEXT_CASES
+    )
     assert parse_l3_case_filter("tg256_b1_code_mtp,pp512", model_id="gemma4:12b-it-qat") == (
         "pp512",
         "tg256_b1_code_mtp",
@@ -2827,3 +2886,170 @@ def test_nvml_helper_proc_read_oserror_paths(tmp_path: Path) -> None:
     # Omit 200/status so _read_single_pid_host_ram_kib hits its OSError path.
     assert collect_process_tree_pids(200, proc_root=proc_root) == {200}
     assert read_process_tree_host_ram_mib(200, proc_root=proc_root) == HostRamSnapshot(0.0, 0.0)
+
+
+def test_deterministic_png_generator_valid_768x768_and_unique_seeds() -> None:
+    png_a = make_deterministic_png_bytes(768, 768, seed=1)
+    png_a_repeat = make_deterministic_png_bytes(768, 768, seed=1)
+    png_b = make_deterministic_png_bytes(768, 768, seed=2)
+    assert png_a == png_a_repeat
+    assert png_a != png_b
+    assert png_a[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # Parse every PNG chunk, verify CRC32, IHDR geometry, and decompressed RGB scanline length.
+    offset = 8
+    chunks: dict[bytes, bytes] = {}
+    while offset < len(png_a):
+        length = struct.unpack(">I", png_a[offset : offset + 4])[0]
+        ctype = png_a[offset + 4 : offset + 8]
+        cdata = png_a[offset + 8 : offset + 8 + length]
+        crc = struct.unpack(">I", png_a[offset + 8 + length : offset + 12 + length])[0]
+        assert crc == (zlib.crc32(ctype + cdata) & 0xFFFFFFFF)
+        chunks[ctype] = cdata
+        offset += 12 + length
+
+    width, height, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", chunks[b"IHDR"])
+    assert (width, height, bit_depth, color_type, comp, flt, interlace) == (768, 768, 8, 2, 0, 0, 0)
+    raw = zlib.decompress(chunks[b"IDAT"])
+    assert len(raw) == 768 * (1 + 768 * 3)
+
+    uri = make_deterministic_png_data_uri(768, 768, seed=3)
+    assert uri.startswith("data:image/png;base64,")
+    assert base64.b64decode(uri.removeprefix("data:image/png;base64,")) == make_deterministic_png_bytes(
+        768, 768, seed=3
+    )
+    with pytest.raises(ValueError, match="must be positive"):
+        make_deterministic_png_bytes(0, 768)
+
+
+def test_bench_serve_gemma4_26b_vision_cases_and_telemetry(tmp_path: Path) -> None:
+    l2_doc = _make_sample_l2_baseline()
+    l2_doc["model_id"] = GEMMA4_26B_MODEL_ID
+    l2_doc["cases"] = []
+    l2_path = tmp_path / "l2_gemma4_26b.json"
+    l2_path.write_text(json.dumps(l2_doc), encoding="utf-8")
+
+    async def run_vision_cases() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        server = _MockSseServer(
+            chunked=True,
+            delay_per_token_s=0.001,
+            model_ids=[GEMMA4_26B_MODEL_ID],
+            expose_vision_metrics=True,
+            model_has_vision=1,
+            vision_encode_us_per_req=25_000,
+            encoder_borrow_per_req=1,
+            encoder_borrow_us_per_req=2_800,
+            vram_vision_bytes=0,
+            pinned_vision_bytes=1_145_588_832,
+        )
+        url = await server.start()
+        snap = NvmlSnapshot(2760, 13801, 140.0, 58, 0x0, 13_400.0, 2600.0, 16000.0)
+        fake_nvml = NvmlMonitor(_FakeNvmlBackend([snap]))
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                server_pid=os.getpid(),
+                model_id=GEMMA4_26B_MODEL_ID,
+                cases=("vision_single_img", "vision_multi_img"),
+                warmup=1,
+                passes=2,
+                no_probe=True,
+                l2_baseline_path=l2_path,
+            )
+            doc, _ = await run_l3_bench_async(config, monitor=fake_nvml)
+            return doc, list(server.requests_received)
+        finally:
+            await server.stop()
+
+    doc, reqs = asyncio.run(run_vision_cases())
+    assert [c["id"] for c in doc["cases"]] == ["l3_vision_single_img_ttft", "l3_vision_multi_img_ttft"]
+    for case in doc["cases"]:
+        assert case["level"] == "L3"
+        assert case["metric"] == "vision_ttft"
+        assert case["unit"] == "ms"
+        assert case["direction"] == "lower_is_better"
+        assert case["vram_peak_mib"] == pytest.approx(13_400.0)
+        assert case["rss_peak_mib"] > 0.0
+        assert case["extras"]["vision_encode_ms_per_req"] == pytest.approx(25.0)
+        assert case["extras"]["encoder_borrow_count"] == 2
+        assert case["extras"]["encoder_borrow_ms"] == pytest.approx(5.6)
+        assert case["extras"]["pinned_vision_mib"] == pytest.approx(1_145_588_832 / (1024.0 * 1024.0))
+
+    # 1 warmup + 2 timed for single (3 reqs) and 1 warmup + 2 timed for multi (3 reqs), max_tokens=32.
+    assert len(reqs) == 6
+    assert all(r["max_tokens"] == 32 for r in reqs)
+    single_parts = reqs[0]["messages"][0]["content"]
+    assert [p["type"] for p in single_parts] == ["image_url", "text"]
+    assert single_parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
+    multi_parts = reqs[-1]["messages"][0]["content"]
+    assert [p["type"] for p in multi_parts] == ["image_url", "image_url", "text"]
+    assert multi_parts[0]["image_url"]["url"] != multi_parts[1]["image_url"]["url"]
+
+    # Comparing new vision cases against a text-only Phase 16 baseline passes bench_diff --strict as NEW.
+    text_only_baseline = copy.deepcopy(doc)
+    text_only_baseline["cases"] = []
+    report_new, violations_new = compare_runs(text_only_baseline, doc)
+    assert not violations_new
+    assert "NEW" in report_new
+
+
+def test_bench_serve_gemma4_26b_vision_auto_detection_and_include_flag(tmp_path: Path) -> None:
+    l2_doc = _make_sample_l2_baseline()
+    l2_doc["model_id"] = GEMMA4_26B_MODEL_ID
+    l2_doc["cases"] = []
+    l2_path = tmp_path / "l2_gemma4_26b.json"
+    l2_path.write_text(json.dumps(l2_doc), encoding="utf-8")
+
+    async def run_text_only_26b(*, include_vision: bool | None) -> list[str]:
+        server = _MockSseServer(
+            chunked=True,
+            delay_per_token_s=0.0,
+            model_ids=[GEMMA4_26B_MODEL_ID],
+            expose_vision_metrics=True,
+            model_has_vision=0,
+        )
+        url = await server.start()
+        fake_nvml = NvmlMonitor(NullNvmlBackend())
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                model_id=GEMMA4_26B_MODEL_ID,
+                speculative="disabled",
+                include_vision=include_vision,
+                warmup=0,
+                passes=1,
+                max_tokens=4,
+                no_probe=True,
+                l2_baseline_path=l2_path,
+            )
+            result_doc, _ = await run_l3_bench_async(config, monitor=fake_nvml)
+            return [c["id"] for c in result_doc["cases"]]
+        finally:
+            await server.stop()
+
+    auto_ids = asyncio.run(run_text_only_26b(include_vision=None))
+    assert "l3_vision_single_img_ttft" not in auto_ids
+    assert "l3_vision_multi_img_ttft" not in auto_ids
+    forced_ids = asyncio.run(run_text_only_26b(include_vision=True))
+    assert forced_ids[-2:] == ["l3_vision_single_img_ttft", "l3_vision_multi_img_ttft"]
+
+
+def test_server_supports_vision_respects_vision_mode_disabled() -> None:
+    async def check_mode(vision_mode: int) -> bool:
+        server = _MockSseServer(
+            chunked=True,
+            delay_per_token_s=0.0,
+            model_ids=[GEMMA4_26B_MODEL_ID],
+            expose_vision_metrics=True,
+            model_has_vision=1,
+            vision_mode=vision_mode,
+        )
+        url = await server.start()
+        try:
+            async with KeepAliveHttpClient(url) as client:
+                return await _server_supports_vision(client, GEMMA4_26B_MODEL_ID)
+        finally:
+            await server.stop()
+
+    assert asyncio.run(check_mode(3)) is False
+    assert asyncio.run(check_mode(2)) is True

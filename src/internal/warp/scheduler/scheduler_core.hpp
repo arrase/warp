@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <span>
 #include <unordered_set>
@@ -102,6 +103,11 @@ struct RequestSlot {
         SpeculativeKvSnapshot kv_snapshot{};
     };
 
+    struct MediaState {
+        std::vector<MediaSpanDesc> spans;
+        std::function<void()> on_consumed;
+    };
+
     SlotPhase phase = SlotPhase::Free;
     uint64_t request_id = 0ULL;
     uint64_t admission_seq = 0ULL;
@@ -111,6 +117,7 @@ struct RequestSlot {
     sampling::SamplingParams sampling{};
     sampling::ReasoningConfig reasoning{};
     GrammarState grammar{};
+    MediaState media{};
     int prefilled_tokens = 0;
     int generated_tokens = 0;
     int kv_len = 0;

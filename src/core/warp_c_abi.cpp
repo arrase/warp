@@ -32,35 +32,53 @@ constexpr uint32_t kValidModelFlags =
 constexpr uint32_t kValidReqFlags =
     WARP_REQ_FLAG_ENABLE_THINKING | WARP_REQ_FLAG_PROMPT_OPENS_THOUGHT |
     WARP_REQ_FLAG_GRAMMAR_AFTER_THOUGHT | WARP_REQ_FLAG_USE_PREFIX_CACHE |
-    WARP_REQ_FLAG_GRAMMAR_LAZY_TOOL_TRIGGER;
+    WARP_REQ_FLAG_GRAMMAR_LAZY_TOOL_TRIGGER | WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
 
 static_assert(sizeof(warp_event_t) == WARP_EVENT_SIZE_BYTES);
 static_assert(alignof(warp_event_t) == WARP_EVENT_SIZE_BYTES);
 static_assert(sizeof(warp_classify_payload_header_t) == 48U);
-static_assert(sizeof(warp_feasibility_t) == 152U);
+static_assert(sizeof(warp_media_payload_header_t) == 32U);
+static_assert(alignof(warp_media_payload_header_t) == 8U);
+static_assert(sizeof(warp_media_item_desc_t) == 56U);
+static_assert(alignof(warp_media_item_desc_t) == 8U);
+static_assert(sizeof(warp_feasibility_t) == 176U);
 static_assert(alignof(warp_feasibility_t) == 8U);
-static_assert(sizeof(warp_model_config_t) == 64U);
+static_assert(sizeof(warp_model_config_t) == 72U);
 static_assert(alignof(warp_model_config_t) == 8U);
-static_assert(sizeof(warp_model_load_result_t) == 216U);
+static_assert(sizeof(warp_model_load_result_t) == 264U);
 static_assert(alignof(warp_model_load_result_t) == 8U);
-static_assert(sizeof(warp_model_info_t) == 320U);
+static_assert(sizeof(warp_model_info_t) == 344U);
 static_assert(alignof(warp_model_info_t) == 8U);
-static_assert(sizeof(warp_engine_metrics_t) == 368U);
+static_assert(sizeof(warp_engine_metrics_t) == 400U);
 static_assert(alignof(warp_engine_metrics_t) == 8U);
 static_assert(offsetof(warp_feasibility_t, vram_moe_budget_bytes) == 144U);
+static_assert(offsetof(warp_feasibility_t, vram_vision_bytes) == 152U);
+static_assert(offsetof(warp_feasibility_t, pinned_vision_bytes) == 160U);
+static_assert(offsetof(warp_feasibility_t, recommended_vision_mode) == 168U);
+static_assert(offsetof(warp_feasibility_t, reserved_v17) == 172U);
 static_assert(offsetof(warp_model_config_t, target_residency) == 40U);
 static_assert(offsetof(warp_model_config_t, kv_codec) == 44U);
 static_assert(offsetof(warp_model_config_t, speculative) == 48U);
 static_assert(offsetof(warp_model_config_t, priority) == 52U);
 static_assert(offsetof(warp_model_config_t, moe_vram_budget_bytes) == 56U);
+static_assert(offsetof(warp_model_config_t, vision_mode) == 64U);
+static_assert(offsetof(warp_model_config_t, reserved_v17) == 68U);
 static_assert(offsetof(warp_model_load_result_t, vram_weights_bytes) == 40U);
 static_assert(offsetof(warp_model_load_result_t, feasibility) == 64U);
+static_assert(offsetof(warp_model_load_result_t, vision_mode) == 240U);
+static_assert(offsetof(warp_model_load_result_t, reserved_v17) == 244U);
+static_assert(offsetof(warp_model_load_result_t, vram_vision_bytes) == 248U);
+static_assert(offsetof(warp_model_load_result_t, pinned_vision_bytes) == 256U);
 static_assert(offsetof(warp_model_info_t, is_mlocked) == 196U);
 static_assert(offsetof(warp_model_info_t, vram_weights_bytes) == 200U);
 static_assert(offsetof(warp_model_info_t, host_parked_bytes) == 296U);
 static_assert(offsetof(warp_model_info_t, vram_moe_bytes) == 304U);
 static_assert(offsetof(warp_model_info_t, moe_hot_experts) == 312U);
 static_assert(offsetof(warp_model_info_t, moe_total_experts) == 316U);
+static_assert(offsetof(warp_model_info_t, vision_mode) == 320U);
+static_assert(offsetof(warp_model_info_t, has_vision) == 324U);
+static_assert(offsetof(warp_model_info_t, vram_vision_bytes) == 328U);
+static_assert(offsetof(warp_model_info_t, pinned_vision_bytes) == 336U);
 static_assert(offsetof(warp_engine_metrics_t, vram_scratch_bytes) == 208U);
 static_assert(offsetof(warp_engine_metrics_t, refused_capacity_total) == 288U);
 static_assert(offsetof(warp_engine_metrics_t, vram_moe_bytes) == 296U);
@@ -72,6 +90,10 @@ static_assert(offsetof(warp_engine_metrics_t, spec_drafter_time_us) == 336U);
 static_assert(offsetof(warp_engine_metrics_t, moe_gpu_time_us) == 344U);
 static_assert(offsetof(warp_engine_metrics_t, moe_cpu_time_us) == 352U);
 static_assert(offsetof(warp_engine_metrics_t, moe_cold_experts_total) == 360U);
+static_assert(offsetof(warp_engine_metrics_t, vision_images_total) == 368U);
+static_assert(offsetof(warp_engine_metrics_t, vision_encode_time_us) == 376U);
+static_assert(offsetof(warp_engine_metrics_t, encoder_borrow_count) == 384U);
+static_assert(offsetof(warp_engine_metrics_t, encoder_borrow_time_us) == 392U);
 static_assert(std::is_standard_layout_v<warp_engine_options_t>);
 static_assert(std::is_standard_layout_v<warp_feasibility_t>);
 static_assert(std::is_standard_layout_v<warp_model_config_t>);
@@ -79,6 +101,8 @@ static_assert(std::is_standard_layout_v<warp_model_load_result_t>);
 static_assert(std::is_standard_layout_v<warp_model_info_t>);
 static_assert(std::is_standard_layout_v<warp_staging_lease_t>);
 static_assert(std::is_standard_layout_v<warp_classify_payload_header_t>);
+static_assert(std::is_standard_layout_v<warp_media_payload_header_t>);
+static_assert(std::is_standard_layout_v<warp_media_item_desc_t>);
 static_assert(std::is_standard_layout_v<warp_request_t>);
 static_assert(std::is_standard_layout_v<warp_event_t>);
 static_assert(std::is_standard_layout_v<warp_engine_metrics_t>);
@@ -151,6 +175,10 @@ validate_model_config(const warp_model_config_t* cfg,
     if (cfg->priority > static_cast<uint32_t>(WARP_MODEL_PRIORITY_P2)) {
         return WARP_ERR_INVALID_ARG;
     }
+    if (cfg->vision_mode > static_cast<uint32_t>(WARP_VISION_MODE_DISABLED) ||
+        cfg->reserved_v17 != 0U) {
+        return WARP_ERR_INVALID_ARG;
+    }
     if (cfg->model_id == nullptr || cfg->model_id[0] == '\0' ||
         bounded_strlen(std::span<const char>(cfg->model_id, WARP_MODEL_ID_MAX_LEN)) >=
             WARP_MODEL_ID_MAX_LEN) {
@@ -211,6 +239,9 @@ validate_model_config(const warp_model_config_t* cfg,
     if (req.staging_lease_handle == 0ULL) {
         return WARP_ERR_INVALID_ARG;
     }
+    if ((req.flags & WARP_REQ_FLAG_MULTIMODAL_PAYLOAD) != 0U) {
+        return WARP_ERR_INVALID_ARG;
+    }
     if (req.grammar_matcher != nullptr || req.logit_bias_count != 0U || req.max_new_tokens != 0U ||
         req.top_logprobs != 0U) {
         return WARP_ERR_INVALID_ARG;
@@ -255,6 +286,10 @@ validate_model_config(const warp_model_config_t* cfg,
         return validate_classify_request(*req);
     }
     if (req->prompt_tokens == nullptr || req->prompt_token_count == 0U) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if ((req->flags & WARP_REQ_FLAG_MULTIMODAL_PAYLOAD) != 0U &&
+        req->staging_lease_handle == 0ULL) {
         return WARP_ERR_INVALID_ARG;
     }
     return (req->task_kind == static_cast<uint32_t>(WARP_TASK_GENERATE))

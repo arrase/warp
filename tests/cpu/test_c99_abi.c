@@ -303,6 +303,21 @@ static int test_engine_and_model_contracts(void) {
                                  warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
 
         bad = valid;
+        bad.vision_mode = (uint32_t)WARP_VISION_MODE_DISABLED + 1U;
+        failures += check_status("model_load_bad_vision_mode",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.reserved_v17 = 1U;
+        failures += check_status("model_load_nonzero_reserved_v17",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.vision_mode = (uint32_t)WARP_VISION_MODE_ENCODER_REGION;
+        failures += check_status("model_load_valid_vision_mode_null_engine",
+                                 warp_model_load(NULL, &bad, &valid_res), WARP_ERR_INVALID_ARG);
+
+        bad = valid;
         bad.flags = (1U << 30U);
         failures += check_status("model_load_bad_flags", warp_model_load(NULL, &bad, &valid_res),
                                  WARP_ERR_INVALID_ARG);
@@ -542,6 +557,25 @@ static int test_runtime_and_control_contracts(void) {
         failures += check_status("submit_score_with_grammar", warp_submit(NULL, &bad),
                                  WARP_ERR_INVALID_ARG);
 
+        bad = valid;
+        bad.flags = WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+        bad.staging_lease_handle = 0ULL;
+        failures += check_status("submit_multimodal_missing_lease", warp_submit(NULL, &bad),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.flags = WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+        bad.staging_lease_handle = 1ULL;
+        failures += check_status("submit_multimodal_valid_null_engine", warp_submit(NULL, &bad),
+                                 WARP_ERR_INVALID_ARG);
+
+        bad = valid;
+        bad.task_kind = WARP_TASK_SCORE_FORCED;
+        bad.flags = WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+        bad.staging_lease_handle = 1ULL;
+        failures += check_status("submit_multimodal_score_valid_null_engine",
+                                 warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
         /* WARP_TASK_CLASSIFY validation checks */
         {
             warp_request_t cls;
@@ -574,6 +608,11 @@ static int test_runtime_and_control_contracts(void) {
             bad = cls;
             bad.top_logprobs = 1U;
             failures += check_status("submit_classify_nonzero_top_logprobs",
+                                     warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
+
+            bad = cls;
+            bad.flags = WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+            failures += check_status("submit_classify_with_multimodal_flag",
                                      warp_submit(NULL, &bad), WARP_ERR_INVALID_ARG);
 
             {
@@ -691,17 +730,32 @@ static int test_phase13_struct_layouts_and_enums(void) {
     failures += check_cond("enum_model_priority_auto_0", (uint32_t)WARP_MODEL_PRIORITY_AUTO == 0U);
     failures +=
         check_cond("enum_target_residency_auto_0", (uint32_t)WARP_TARGET_RESIDENCY_AUTO == 0U);
+    failures += check_cond("enum_vision_mode_auto_0", (uint32_t)WARP_VISION_MODE_AUTO == 0U);
+    failures += check_cond("enum_media_image_rgb8_1", (uint32_t)WARP_MEDIA_IMAGE_RGB8 == 1U);
     failures += check_cond("enum_infeasible_none_0", (uint32_t)WARP_INFEASIBLE_NONE == 0U);
+    failures += check_cond("enum_infeasible_vision_8",
+                           (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE == 8U);
+    failures += check_cond("media_magic", WARP_MEDIA_PAYLOAD_MAGIC == 0x574D4544U);
 
     /* Flat zero-padding struct sizes and field offsets (in lockstep with warp_c_abi.cpp/sys.rs). */
-    failures += check_cond("feasibility_size_152", sizeof(warp_feasibility_t) == 152U);
-    failures += check_cond("model_config_size_64", sizeof(warp_model_config_t) == 64U);
-    failures += check_cond("model_load_result_size_216", sizeof(warp_model_load_result_t) == 216U);
-    failures += check_cond("model_info_size_320", sizeof(warp_model_info_t) == 320U);
-    failures += check_cond("engine_metrics_size_368", sizeof(warp_engine_metrics_t) == 368U);
+    failures += check_cond("media_header_size_32", sizeof(warp_media_payload_header_t) == 32U);
+    failures += check_cond("media_item_size_56", sizeof(warp_media_item_desc_t) == 56U);
+    failures += check_cond("feasibility_size_176", sizeof(warp_feasibility_t) == 176U);
+    failures += check_cond("model_config_size_72", sizeof(warp_model_config_t) == 72U);
+    failures += check_cond("model_load_result_size_264", sizeof(warp_model_load_result_t) == 264U);
+    failures += check_cond("model_info_size_344", sizeof(warp_model_info_t) == 344U);
+    failures += check_cond("engine_metrics_size_400", sizeof(warp_engine_metrics_t) == 400U);
 
     failures += check_cond("feasibility_off_vram_moe_budget",
                            offsetof(warp_feasibility_t, vram_moe_budget_bytes) == 144U);
+    failures += check_cond("feasibility_off_vram_vision",
+                           offsetof(warp_feasibility_t, vram_vision_bytes) == 152U);
+    failures += check_cond("feasibility_off_pinned_vision",
+                           offsetof(warp_feasibility_t, pinned_vision_bytes) == 160U);
+    failures += check_cond("feasibility_off_rec_vision_mode",
+                           offsetof(warp_feasibility_t, recommended_vision_mode) == 168U);
+    failures += check_cond("feasibility_off_reserved_v17",
+                           offsetof(warp_feasibility_t, reserved_v17) == 172U);
     failures += check_cond("model_config_off_target_residency",
                            offsetof(warp_model_config_t, target_residency) == 40U);
     failures +=
@@ -712,10 +766,22 @@ static int test_phase13_struct_layouts_and_enums(void) {
         check_cond("model_config_off_priority", offsetof(warp_model_config_t, priority) == 52U);
     failures += check_cond("model_config_off_moe_vram_budget",
                            offsetof(warp_model_config_t, moe_vram_budget_bytes) == 56U);
+    failures += check_cond("model_config_off_vision_mode",
+                           offsetof(warp_model_config_t, vision_mode) == 64U);
+    failures += check_cond("model_config_off_reserved_v17",
+                           offsetof(warp_model_config_t, reserved_v17) == 68U);
     failures += check_cond("model_load_result_off_vram_weights",
                            offsetof(warp_model_load_result_t, vram_weights_bytes) == 40U);
     failures += check_cond("model_load_result_off_feasibility",
                            offsetof(warp_model_load_result_t, feasibility) == 64U);
+    failures += check_cond("model_load_result_off_vision_mode",
+                           offsetof(warp_model_load_result_t, vision_mode) == 240U);
+    failures += check_cond("model_load_result_off_reserved_v17",
+                           offsetof(warp_model_load_result_t, reserved_v17) == 244U);
+    failures += check_cond("model_load_result_off_vram_vision",
+                           offsetof(warp_model_load_result_t, vram_vision_bytes) == 248U);
+    failures += check_cond("model_load_result_off_pinned_vision",
+                           offsetof(warp_model_load_result_t, pinned_vision_bytes) == 256U);
     failures +=
         check_cond("model_info_off_is_mlocked", offsetof(warp_model_info_t, is_mlocked) == 196U);
     failures += check_cond("model_info_off_vram_weights",
@@ -728,6 +794,14 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_model_info_t, moe_hot_experts) == 312U);
     failures += check_cond("model_info_off_moe_total_experts",
                            offsetof(warp_model_info_t, moe_total_experts) == 316U);
+    failures +=
+        check_cond("model_info_off_vision_mode", offsetof(warp_model_info_t, vision_mode) == 320U);
+    failures +=
+        check_cond("model_info_off_has_vision", offsetof(warp_model_info_t, has_vision) == 324U);
+    failures += check_cond("model_info_off_vram_vision",
+                           offsetof(warp_model_info_t, vram_vision_bytes) == 328U);
+    failures += check_cond("model_info_off_pinned_vision",
+                           offsetof(warp_model_info_t, pinned_vision_bytes) == 336U);
     failures += check_cond("engine_metrics_off_vram_scratch",
                            offsetof(warp_engine_metrics_t, vram_scratch_bytes) == 208U);
     failures += check_cond("engine_metrics_off_refused_capacity",
@@ -750,6 +824,14 @@ static int test_phase13_struct_layouts_and_enums(void) {
                            offsetof(warp_engine_metrics_t, moe_cpu_time_us) == 352U);
     failures += check_cond("engine_metrics_off_moe_cold_experts",
                            offsetof(warp_engine_metrics_t, moe_cold_experts_total) == 360U);
+    failures += check_cond("engine_metrics_off_vision_images",
+                           offsetof(warp_engine_metrics_t, vision_images_total) == 368U);
+    failures += check_cond("engine_metrics_off_vision_encode_us",
+                           offsetof(warp_engine_metrics_t, vision_encode_time_us) == 376U);
+    failures += check_cond("engine_metrics_off_encoder_borrow_count",
+                           offsetof(warp_engine_metrics_t, encoder_borrow_count) == 384U);
+    failures += check_cond("engine_metrics_off_encoder_borrow_us",
+                           offsetof(warp_engine_metrics_t, encoder_borrow_time_us) == 392U);
 
     /* Verify every evolved field is accessible under strict ISO C99. */
     {

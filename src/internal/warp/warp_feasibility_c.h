@@ -56,6 +56,9 @@ typedef struct warp_feasibility_model_spec_t {
     uint32_t moe_num_experts;
     uint64_t moe_blob_stride_bytes;
     uint64_t vram_drafter_bytes;
+    uint64_t vision_bytes;
+    uint32_t vision_encoder_borrow_pages;
+    uint32_t reserved_v17;
 } warp_feasibility_model_spec_t;
 
 typedef struct warp_feasibility_budget_t {

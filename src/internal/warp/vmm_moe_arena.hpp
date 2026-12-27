@@ -154,6 +154,11 @@ class MoeArena {
     submit_pending_promotions(VmmStreamHandle copy_stream,
                               VmmStreamHandle compute_stream = nullptr);
 
+    // Stages async transfers to refill every currently free slot (including 0-score cold experts)
+    // in descending score order with zero quiesce overhead; caller commits via
+    // `poll_and_commit_promotions()`.
+    [[nodiscard]] VmmOutcome<size_t> refill_free_slots_async(VmmStreamHandle copy_stream);
+
     // Polls completion events and atomically commits ready promotions into `expert_to_slot` +
     // uploads `d_expert_slot` on `compute_stream` at a quiesced step/layer boundary.
     [[nodiscard]] VmmOutcome<size_t>

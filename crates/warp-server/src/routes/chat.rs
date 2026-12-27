@@ -16,10 +16,12 @@ use http::{HeaderName, HeaderValue, StatusCode, header};
 use pin_project_lite::pin_project;
 use tokio::sync::OwnedSemaphorePermit;
 use warp_ffi::sys;
+use warp_media_image::ImageProfile;
 use warp_parsers::ParsedDelta;
 use warp_parsers::gemma4::{Gemma4ParserConfig, Gemma4StreamParser};
 use warp_security::{ApiError, ErrorEnvelope, map_body_or_json_rejection};
 use warp_tokenizer::TokenizerError;
+use warp_tokenizer::gemma4::{ChatMessage, MessageContent, PromptSegment, RenderedPrompt};
 
 use crate::dto::{
     ChatCompletionChoice, ChatCompletionChunk, ChatCompletionChunkChoice, ChatCompletionRequest,
@@ -27,10 +29,11 @@ use crate::dto::{
     TokenLogprob, ToolCall, ToolCallDelta, ToolCallFunction, ToolCallFunctionDelta, TopLogprob,
     Usage,
 };
+use crate::media;
 use crate::state::{
     AppState, CancelHandle, EventFields, EventStreamRx, EventTopLogprobs, ModelHandle,
-    ModelLookupError, PrepareInput, ReceivedEvent, SubmitParams, map_warp_error,
-    unix_timestamp_secs,
+    ModelLookupError, PrepareInput, PreparedPrompt, ReceivedEvent, StagedMediaInput, SubmitParams,
+    map_warp_error, unix_timestamp_secs,
 };
 
 const ROUTE_CHAT_COMPLETIONS: &str = "/v1/chat/completions";
@@ -62,9 +65,11 @@ async fn handle_chat_completions(
     let req: ChatCompletionRequest = serde_json::from_slice(&raw_bytes).map_err(|err| {
         ApiError::bad_request_with_code(format!("Invalid JSON body: {err}"), "invalid_json")
     })?;
+    drop(raw_bytes);
 
     // 1. Validate DTO and look up model before admission or GPU work.
     let validated = req.validate()?;
+    let image_count = count_image_parts(&req.messages);
     let model = state
         .backend
         .get_chat_model(&req.model)
@@ -81,6 +86,20 @@ async fn handle_chat_completions(
                 "unsupported_model_capability",
             ),
         })?;
+
+    let vision_profile = if image_count > 0 {
+        let Some(&profile) = model.vision_profile() else {
+            return Err(ApiError::bad_request_param(
+                "model does not support image inputs",
+                "messages",
+                "vision_not_supported",
+            ));
+        };
+        media::validate_image_count(image_count)?;
+        Some(profile)
+    } else {
+        None
+    };
 
     let vocab_size = model.vocab_size();
     for entry in &validated.user_logit_biases {
@@ -124,14 +143,30 @@ async fn handle_chat_completions(
             Some(warp_tokenizer::gemma4::ToolChoice::None)
         );
 
-    let model_for_pool = Arc::clone(&model);
-    let prepared = state
-        .tokenizer_pool
-        .run(approx_bytes, force_pool, move |is_cancelled| {
-            model_for_pool.prepare_request(&prepare_input, is_cancelled)
-        })
-        .await
-        .map_err(map_tokenizer_error)?;
+    let (prepared, media_items) = match vision_profile {
+        None => {
+            let model_for_pool = Arc::clone(&model);
+            let prepared = state
+                .tokenizer_pool
+                .run(approx_bytes, force_pool, move |is_cancelled| {
+                    model_for_pool.prepare_request(&prepare_input, is_cancelled)
+                })
+                .await
+                .map_err(map_tokenizer_error)?;
+            (prepared, Vec::new())
+        }
+        Some(profile) => {
+            prepare_multimodal_request(
+                &state,
+                &model,
+                prepare_input,
+                profile,
+                approx_bytes,
+                force_pool,
+            )
+            .await?
+        }
+    };
 
     if prepared.prompt_tokens.is_empty() {
         return Err(ApiError::bad_request_with_code(
@@ -173,6 +208,9 @@ async fn handle_chat_completions(
     if prepared.grammar.matcher.is_some() && prepared.grammar.lazy_tool_trigger {
         flags |= sys::WARP_REQ_FLAG_GRAMMAR_LAZY_TOOL_TRIGGER;
     }
+    if !media_items.is_empty() {
+        flags |= sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+    }
 
     let mut logit_biases = validated.user_logit_biases;
     for (token_id, bias) in prepared.grammar.extra_logit_biases {
@@ -198,6 +236,7 @@ async fn handle_chat_completions(
         request_id,
         model_id: req.model.clone(),
         prompt_tokens: prepared.prompt_tokens,
+        media_items,
         logit_biases,
         grammar_matcher: prepared.grammar.matcher,
         seed: req.seed.unwrap_or(0),
@@ -289,6 +328,100 @@ async fn handle_chat_completions(
         }
         Ok(resp)
     }
+}
+
+async fn prepare_multimodal_request(
+    state: &AppState,
+    model: &Arc<dyn ModelHandle>,
+    mut prepare_input: PrepareInput,
+    vision_profile: ImageProfile,
+    approx_bytes: usize,
+    force_pool: bool,
+) -> Result<(PreparedPrompt, Vec<StagedMediaInput>), ApiError> {
+    // Move potentially large Base64 messages into render_input so they are freed immediately
+    // after template rendering, before Base64 decoding allocates raw image buffers.
+    let render_input = PrepareInput {
+        messages: std::mem::take(&mut prepare_input.messages),
+        tools: prepare_input.tools.clone(),
+        tool_choice: prepare_input.tool_choice.clone(),
+        parallel_tool_calls: prepare_input.parallel_tool_calls,
+        response_format: None,
+        enable_thinking: prepare_input.enable_thinking,
+        preserve_thinking: prepare_input.preserve_thinking,
+    };
+
+    let model_for_render = Arc::clone(model);
+    let mut rendered = state
+        .tokenizer_pool
+        .run(approx_bytes, false, move |is_cancelled| {
+            model_for_render.render_prompt(&render_input, is_cancelled)
+        })
+        .await
+        .map_err(map_tokenizer_error)?;
+
+    let image_urls = std::mem::take(&mut rendered.image_urls);
+    let processed_images =
+        media::preprocess_inline_image_urls(&state.media_pool, image_urls, vision_profile).await?;
+
+    let soft_counts: Vec<u32> = processed_images
+        .iter()
+        .map(|img| img.meta.soft_tokens)
+        .collect();
+    let text_approx_bytes = rendered_text_approx_bytes(&rendered);
+
+    let model_for_finalize = Arc::clone(model);
+    let prepared = state
+        .tokenizer_pool
+        .run(text_approx_bytes, force_pool, move |is_cancelled| {
+            model_for_finalize.finalize_multimodal_prompt(
+                &prepare_input,
+                &rendered,
+                &soft_counts,
+                is_cancelled,
+            )
+        })
+        .await
+        .map_err(map_tokenizer_error)?;
+
+    if prepared.image_spans.len() != processed_images.len() {
+        return Err(ApiError::internal(format!(
+            "multimodal span count mismatch: {} spans for {} images",
+            prepared.image_spans.len(),
+            processed_images.len()
+        )));
+    }
+
+    let media_items = processed_images
+        .into_iter()
+        .zip(prepared.image_spans.iter().copied())
+        .map(|(image, span)| StagedMediaInput { image, span })
+        .collect();
+
+    Ok((prepared, media_items))
+}
+
+fn count_image_parts(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .filter_map(|msg| match &msg.content {
+            Some(MessageContent::Parts(parts)) => Some(parts),
+            _ => None,
+        })
+        .flatten()
+        .filter(|part| part.kind == "image_url")
+        .count()
+}
+
+fn rendered_text_approx_bytes(rendered: &RenderedPrompt) -> usize {
+    rendered
+        .segments
+        .iter()
+        .map(|seg| match seg {
+            PromptSegment::Control(s) | PromptSegment::UserText(s) => s.len(),
+            PromptSegment::ImageSlot(_) => 0,
+        })
+        .sum::<usize>()
+        .max(1)
 }
 
 struct ActiveRegistrationGuard {

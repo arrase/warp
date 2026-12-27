@@ -25,6 +25,7 @@ add_library(warp_bench STATIC
   bench_gdn.cu
   bench_moe_gpu.cu
   bench_moe_cpu.cu
+  bench_vision.cu
   bench_l2.cu
   l2_flush.cu
 )
@@ -47,7 +48,10 @@ target_link_libraries(warp_bench
     warp_kernels_moe_gpu
     warp_kernels_cpu
     warp_attn
+    warp_attn_nonpaged
     warp_gdn
+    warp_gemma4_vit
+    warp_model_gemma4_26b
     warp_vmm
     CUDA::cudart_static
 )

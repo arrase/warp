@@ -32,9 +32,23 @@ struct SchedulerConfig {
     bool enable_prefix_cache = true;
     bool enable_cuda_graphs = true;
     warp_speculative_mode_t speculative = WARP_SPECULATIVE_AUTO;
+    warp_vision_mode_t vision_mode = WARP_VISION_MODE_AUTO;
     uint64_t moe_vram_budget_bytes = 0ULL;
     size_t moe_max_pages = 0U;
     bool is_hybrid_elastic = false;
+};
+
+struct MediaSpanDesc {
+    uint32_t kind = 0U;       // warp_media_kind_t
+    int32_t token_offset = 0; // inclusive start index of placeholder tokens
+    int32_t token_count = 0;  // N_i tokens (excluding causal boundary tokens)
+    uint32_t dim0 = 0U;       // height (px)
+    uint32_t dim1 = 0U;       // width (px)
+    uint32_t dim2 = 0U;       // channels
+    const std::byte* host_bytes = nullptr;
+    size_t byte_length = 0U;
+    uint64_t content_hash_lo = 0ULL;
+    uint64_t content_hash_hi = 0ULL;
 };
 
 struct GenerationRequest {
@@ -47,6 +61,8 @@ struct GenerationRequest {
     LlgMatcher* grammar_matcher = nullptr;
     bool grammar_after_thought = false;
     bool grammar_lazy_tool_trigger = false;
+    std::vector<MediaSpanDesc> media_spans;
+    std::function<void()> on_media_consumed;
 
     [[nodiscard]] std::span<const int32_t> prompt_span() const noexcept {
         return !prompt_tokens_view.empty() ? prompt_tokens_view
@@ -74,6 +90,9 @@ struct ForcedScoreRequest {
     int lm_head_micro_batch = 64;
     bool capture_full_logits = false;
     bool use_prefix_cache = false;
+    uint64_t request_id = 0ULL;
+    std::vector<MediaSpanDesc> media_spans;
+    std::function<void()> on_media_consumed;
 };
 
 struct ForcedScoreResult {
@@ -97,7 +116,22 @@ struct EngineModelInfo {
     uint64_t swa_active_kv_bytes_per_seq = 0ULL;
 };
 
+struct VisionCapabilities {
+    bool supported = false;
+    bool has_weights = false;
+    warp_vision_mode_t active_mode = WARP_VISION_MODE_DISABLED;
+};
+
+struct VisionMetrics {
+    uint64_t vision_images_total = 0ULL;
+    uint64_t vision_encode_time_us = 0ULL;
+    uint64_t encoder_borrow_count = 0ULL;
+    uint64_t encoder_borrow_time_us = 0ULL;
+};
+
 struct EngineMetrics {
+    using VisionMetrics = warp::scheduler::VisionMetrics;
+
     struct LlgMetrics {
         uint64_t validate_count = 0ULL;
         uint64_t validate_p50_ns = 0ULL;
@@ -134,6 +168,7 @@ struct EngineMetrics {
     LlgMetrics llg{};
     SpecMetrics spec{};
     MoeMetrics moe{};
+    VisionMetrics vision{};
 };
 
 struct EngineMemorySnapshot {
@@ -145,6 +180,8 @@ struct EngineMemorySnapshot {
     uint64_t pinned_staging_bytes = 0ULL;
     uint64_t vram_moe_bytes = 0ULL;
     uint64_t vram_drafter_bytes = 0ULL;
+    uint64_t vram_vision_bytes = 0ULL;
+    uint64_t pinned_vision_bytes = 0ULL;
     uint32_t moe_hot_experts = 0U;
     uint32_t moe_total_experts = 0U;
 };
@@ -216,9 +253,15 @@ class PipeAEngineFacade {
         return {0U, 0U};
     }
     [[nodiscard]] virtual warp::MoeArena* moe_arena() noexcept { return nullptr; }
+    [[nodiscard]] virtual size_t restore_borrowed_moe_pages(size_t max_pages) {
+        (void)max_pages;
+        return 0U;
+    }
+    [[nodiscard]] virtual VisionCapabilities vision_capabilities() const noexcept { return {}; }
     [[nodiscard]] virtual warp_speculative_mode_t active_speculative_mode() const noexcept {
         return WARP_SPECULATIVE_DISABLED;
     }
+    [[nodiscard]] virtual bool has_active_prefill() const noexcept { return false; }
 
   protected:
     PipeAEngineFacade() = default;

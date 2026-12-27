@@ -77,7 +77,10 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     [[nodiscard]] SchedulerConfig active_config() const noexcept override { return config_; }
     [[nodiscard]] std::pair<uint32_t, uint32_t> available_kv_blocks() const noexcept override;
     [[nodiscard]] warp::MoeArena* moe_arena() noexcept override;
+    [[nodiscard]] size_t restore_borrowed_moe_pages(size_t max_pages) override;
+    [[nodiscard]] VisionCapabilities vision_capabilities() const noexcept override;
     [[nodiscard]] warp_speculative_mode_t active_speculative_mode() const noexcept override;
+    [[nodiscard]] bool has_active_prefill() const noexcept override;
 
     // Speculative verification test controls and policy inspection helpers.
     void set_forced_verify_mode(speculative::ForcedVerifyMode mode) noexcept {
@@ -168,6 +171,8 @@ class SchedulerPipeA final : public PipeAEngineFacade {
         uint64_t sampling_step_idx = 0ULL;
         bool initialized = false;
         bool has_last_x_norm = false;
+        bool media_prepared = false;
+        bool has_backend_media = false;
     };
 
     struct StageLayout {
@@ -350,6 +355,7 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     uint64_t llg_mask_count_ = 0ULL;
     uint64_t llg_reject_count_ = 0ULL;
     uint64_t llg_ff_tokens_total_ = 0ULL;
+    VisionMetrics vision_metrics_{};
 };
 
 } // namespace warp::scheduler

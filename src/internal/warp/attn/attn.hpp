@@ -86,6 +86,8 @@ struct AttnPrefillParams {
     warp::kernels::RopeTab rope_tab{};
     AttnKvTableDeviceView kv_table{};
     AttnLayerConfig cfg{};
+    const AttnBidirSpan* d_bidir_spans = nullptr;
+    int num_bidir_spans = 0;
 };
 
 struct AttnDecodeParams {
@@ -134,8 +136,11 @@ struct AttnNonPagedQkvPrepParams {
 };
 
 // Non-paged bidirectional_varlen / isolated_questions FA2 with optional FP32 o * sigmoid(gate).
-// - d_tiles points to num_q_tiles device-resident AttnNonPagedQTileDesc entries.
+// - d_tiles points to device-resident AttnNonPagedQTileDesc entries; launch indexes
+//   d_tiles[tile_offset .. tile_offset + num_q_tiles).
 // - *_row_stride == 0 -> tightly packed row width in BF16 elements.
+// - unpadded_head_dim == 0 or == cfg.head_dim stores full padded head_dim; unpadded_head_dim == 72
+//   with cfg.head_dim == 80 (gate == nullptr) stores packed 72-elem BF16 heads directly from SMEM.
 // - gate == nullptr disables gating; for interleaved q_proj [T_q, n_head, 2 * head_dim], pass
 //   gate = q_proj + head_dim, gate_head_stride = 2 * head_dim, gate_row_stride = 0.
 struct AttnNonPagedParams {
@@ -155,6 +160,8 @@ struct AttnNonPagedParams {
     const AttnNonPagedQTileDesc* d_tiles = nullptr;
     int num_q_tiles = 0;
     AttnNonPagedConfig cfg{};
+    int unpadded_head_dim = 0;
+    int tile_offset = 0;
 };
 
 [[nodiscard]] warp_status_t attn_prepare(const AttnLayerConfig& cfg) noexcept;

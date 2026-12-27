@@ -138,6 +138,50 @@ impl ApiError {
     }
 
     #[must_use]
+    pub fn invalid_image(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            None,
+            Some("invalid_image".to_owned()),
+        )
+    }
+
+    #[must_use]
+    pub fn unsupported_image_codec(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            None,
+            Some("unsupported_image_codec".to_owned()),
+        )
+    }
+
+    #[must_use]
+    pub fn image_too_large(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            message,
+            None,
+            Some("image_too_large".to_owned()),
+        )
+    }
+
+    #[must_use]
+    pub fn unsupported_media_source(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            None,
+            Some("unsupported_media_source".to_owned()),
+        )
+    }
+
+    #[must_use]
     pub fn capacity_exceeded(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,

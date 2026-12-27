@@ -220,13 +220,44 @@ template <typename MapT>
     return reclaimable;
 }
 
-[[nodiscard]] std::vector<PrefixHash> compute_prefix_hashes(std::span<const int32_t> prompt_tokens,
-                                                            size_t max_super, size_t align_u) {
+[[nodiscard]] size_t
+clamp_super_for_media_spans(size_t cand_super, int align_tokens,
+                            std::span<const MediaSpanDesc> media_spans) noexcept {
+    if (cand_super == 0U || align_tokens <= 0 || media_spans.empty()) {
+        return cand_super;
+    }
+    const auto align64 = static_cast<int64_t>(align_tokens);
+    int64_t matched = static_cast<int64_t>(cand_super) * align64;
+    bool changed = true;
+    while (changed && matched > 0) {
+        changed = false;
+        for (const MediaSpanDesc& span : media_spans) {
+            if (span.token_count <= 0) {
+                continue;
+            }
+            const auto s = static_cast<int64_t>(span.token_offset);
+            const int64_t e = s + static_cast<int64_t>(span.token_count);
+            if (s < matched && matched < e) {
+                const int64_t clamped_super = (s > 0) ? (s / align64) : 0;
+                matched = clamped_super * align64;
+                changed = true;
+                break;
+            }
+        }
+    }
+    return static_cast<size_t>(matched / align64);
+}
+
+[[nodiscard]] std::vector<PrefixHash>
+compute_prefix_hashes(std::span<const int32_t> prompt_tokens, size_t max_super, size_t align_u,
+                      std::span<const MediaSpanDesc> media_spans) {
     std::vector<PrefixHash> hashes;
     hashes.reserve(max_super);
     PrefixHash cur = kPrefixHashSeed;
     for (size_t s = 0U; s < max_super; ++s) {
-        cur = hash_prefix_super_block(cur, prompt_tokens.subspan(s * align_u, align_u));
+        const auto block_start = static_cast<int32_t>(s * align_u);
+        cur = hash_prefix_super_block(cur, prompt_tokens.subspan(s * align_u, align_u), block_start,
+                                      media_spans);
         hashes.push_back(cur);
     }
     return hashes;
@@ -628,7 +659,8 @@ struct PrefixCacheOps {
 
     [[nodiscard]] static size_t find_swa_hit_super(const PrefixCache& cache,
                                                    std::span<const PrefixHash> hashes,
-                                                   size_t full_super) {
+                                                   size_t full_super,
+                                                   std::span<const MediaSpanDesc> media_spans) {
         std::vector swa_run(full_super, 0);
         int run = 0;
         for (size_t s = 0U; s < full_super; ++s) {
@@ -639,21 +671,32 @@ struct PrefixCacheOps {
             }
             swa_run[s] = run;
         }
-        for (size_t k = full_super; k >= 1U; --k) {
+        for (size_t k = full_super; k >= 1U;) {
+            const size_t clamped =
+                clamp_super_for_media_spans(k, cache.geometry_.align_tokens, media_spans);
+            if (clamped == 0U) {
+                return 0U;
+            }
+            if (clamped < k) {
+                k = clamped;
+                continue;
+            }
             const int cand_tokens = static_cast<int>(k) * cache.geometry_.align_tokens;
             const int live_start_pos =
                 std::max(0, cand_tokens - (cache.config_.swa_window_size - 1));
             const int first_live_super = live_start_pos / cache.geometry_.align_tokens;
-            const int required_super = static_cast<int>(k) - first_live_super;
-            if (swa_run[k - 1U] >= required_super) {
+            if (const int required_super = static_cast<int>(k) - first_live_super;
+                swa_run[k - 1U] >= required_super) {
                 return k;
             }
+            --k;
         }
         return 0U;
     }
 
     [[nodiscard]] static size_t find_hit_super_count(const PrefixCache& cache,
-                                                     std::span<const PrefixHash> hashes) {
+                                                     std::span<const PrefixHash> hashes,
+                                                     std::span<const MediaSpanDesc> media_spans) {
         size_t full_super = hashes.size();
         if (cache.config_.global_layers > 0) {
             full_super = 0U;
@@ -661,10 +704,12 @@ struct PrefixCacheOps {
                 ++full_super;
             }
         }
+        full_super =
+            clamp_super_for_media_spans(full_super, cache.geometry_.align_tokens, media_spans);
         if (full_super == 0U || cache.config_.swa_layers <= 0) {
             return full_super;
         }
-        return find_swa_hit_super(cache, hashes, full_super);
+        return find_swa_hit_super(cache, hashes, full_super, media_spans);
     }
 
     [[nodiscard]] static bool pin_global_super_blocks(PrefixCache& cache,
@@ -851,6 +896,45 @@ PrefixHash hash_prefix_super_block(PrefixHash parent, std::span<const int32_t> t
     return PrefixHash{.lo = lo, .hi = hi};
 }
 
+PrefixHash hash_prefix_super_block(PrefixHash parent, std::span<const int32_t> tokens,
+                                   int32_t block_start,
+                                   std::span<const MediaSpanDesc> media_spans) noexcept {
+    const PrefixHash base = hash_prefix_super_block(parent, tokens);
+    if (media_spans.empty() || tokens.empty()) {
+        return base;
+    }
+    const auto block_beg = static_cast<int64_t>(block_start);
+    const int64_t block_end = block_beg + static_cast<int64_t>(tokens.size());
+    uint64_t lo = base.lo;
+    uint64_t hi = base.hi;
+    bool any_overlap = false;
+    for (const MediaSpanDesc& span : media_spans) {
+        if (span.token_count <= 0) {
+            continue;
+        }
+        const auto span_beg = static_cast<int64_t>(span.token_offset);
+        if (const int64_t span_end = span_beg + static_cast<int64_t>(span.token_count);
+            span_end <= block_beg || span_beg >= block_end) {
+            continue;
+        }
+        any_overlap = true;
+        const uint64_t meta0 = (static_cast<uint64_t>(span.kind) << 32U) ^
+                               static_cast<uint64_t>(static_cast<uint32_t>(span.token_offset));
+        const uint64_t meta1 =
+            static_cast<uint64_t>(static_cast<uint32_t>(span.token_count)) ^ 0xD1B54A32D192ED03ULL;
+        lo = splitmix64(lo ^ meta0 ^ span.content_hash_lo);
+        hi = splitmix64(hi ^ meta1 ^ span.content_hash_hi);
+        lo = splitmix64(lo ^ (span.content_hash_hi + 0x9E3779B97F4A7C15ULL));
+        hi = splitmix64(hi ^ (span.content_hash_lo * 0x94D049BB133111EBULL));
+    }
+    if (!any_overlap) {
+        return base;
+    }
+    lo = splitmix64(lo ^ hi);
+    hi = splitmix64(hi ^ lo);
+    return PrefixHash{.lo = lo, .hi = hi};
+}
+
 PrefixCache::PrefixCache(const PrefixCacheConfig& config, KvArena& swa_arena, KvArena& global_arena)
     : config_(config), swa_arena_(swa_arena), global_arena_(global_arena),
       geometry_(compute_geometry(config)) {}
@@ -1013,8 +1097,8 @@ size_t PrefixCache::reclaimable_unpinned_blocks() const noexcept {
     return reclaimable_unpinned_swa_blocks() + reclaimable_unpinned_global_blocks();
 }
 
-int PrefixCache::lookup_and_pin(std::span<const int32_t> prompt_tokens,
-                                SequenceKvState& out_state) {
+int PrefixCache::lookup_and_pin(std::span<const int32_t> prompt_tokens, SequenceKvState& out_state,
+                                std::span<const MediaSpanDesc> media_spans) {
     release_sequence(out_state);
     PrefixCacheOps::init_sequence_tables(*this, out_state);
 
@@ -1029,8 +1113,9 @@ int PrefixCache::lookup_and_pin(std::span<const int32_t> prompt_tokens,
         return 0;
     }
 
-    const std::vector<PrefixHash> hashes = compute_prefix_hashes(prompt_tokens, max_super, align_u);
-    const size_t hit_super = PrefixCacheOps::find_hit_super_count(*this, hashes);
+    const std::vector<PrefixHash> hashes =
+        compute_prefix_hashes(prompt_tokens, max_super, align_u, media_spans);
+    const size_t hit_super = PrefixCacheOps::find_hit_super_count(*this, hashes, media_spans);
     if (hit_super == 0U) {
         return 0;
     }
@@ -1181,13 +1266,19 @@ warp_status_t PrefixCache::rollback_range(SequenceKvState& seq,
 
 warp_status_t PrefixCache::publish_prefix_blocks(SequenceKvState& seq,
                                                  std::span<const int32_t> tokens,
-                                                 int published_upto) {
+                                                 int published_upto,
+                                                 std::span<const MediaSpanDesc> media_spans) {
     if (!config_.enabled || geometry_.align_tokens <= 0 || published_upto <= 0) {
         return WARP_OK;
     }
 
     const int capped_tokens = std::min(published_upto, static_cast<int>(tokens.size()));
-    const int num_super = capped_tokens / geometry_.align_tokens;
+    const int raw_super = capped_tokens / geometry_.align_tokens;
+    if (raw_super <= 0) {
+        return WARP_OK;
+    }
+    const auto num_super = static_cast<int>(clamp_super_for_media_spans(
+        static_cast<size_t>(raw_super), geometry_.align_tokens, media_spans));
     if (num_super <= 0) {
         return WARP_OK;
     }
@@ -1199,8 +1290,10 @@ warp_status_t PrefixCache::publish_prefix_blocks(SequenceKvState& seq,
 
     PrefixHash cur = kPrefixHashSeed;
     for (int s = 0; s < num_super; ++s) {
+        const auto block_start = static_cast<int32_t>(static_cast<size_t>(s) * align_u);
         cur =
-            hash_prefix_super_block(cur, tokens.subspan(static_cast<size_t>(s) * align_u, align_u));
+            hash_prefix_super_block(cur, tokens.subspan(static_cast<size_t>(s) * align_u, align_u),
+                                    block_start, media_spans);
         if (config_.global_layers > 0) {
             if (const warp_status_t st = PrefixCacheOps::publish_global_super(*this, seq, s, cur);
                 st != WARP_OK) {

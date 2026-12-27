@@ -384,6 +384,14 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
     if (inputs.sizes.drafter_mtp > 0ULL) {
         footprint[std::string(kSectionDrafterMtp)] = inputs.sizes.drafter_mtp;
     }
+    if (inputs.sizes.vision > 0ULL) {
+        footprint[std::string(kSectionVision)] = inputs.sizes.vision;
+    }
+
+    nlohmann::json modalities = nlohmann::json::array({"text"});
+    if (inputs.sizes.vision > 0ULL) {
+        modalities.push_back("image");
+    }
 
     nlohmann::json meta_json{
         {"schema_version", 1},
@@ -392,7 +400,7 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
         {"pipeline", inputs.pipeline},
         {"upstream_repo", upstream_repo},
         {"upstream_revision", upstream_revision},
-        {"modalities", nlohmann::json::array({"text"})},
+        {"modalities", std::move(modalities)},
         {"embed_placement", inputs.embed_placement},
         {"capabilities", std::move(inputs.capabilities)},
         {"tokenizer_format", "hf_tokenizer_json"},
@@ -404,6 +412,9 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
     };
     if (inputs.sizes.drafter_mtp > 0ULL) {
         meta_json["drafter"] = std::move(inputs.drafter_meta);
+    }
+    if (inputs.sizes.vision > 0ULL) {
+        meta_json["vision_config"] = std::move(inputs.vision_meta);
     }
     if (readout_plan.has_value()) {
         meta_json["readout_temperature"] = readout_plan->temperature;
@@ -1175,6 +1186,9 @@ WarpTensorIndex build_tensor_index(const detail::LayoutPlan& layout) {
     if (layout.drafter_plan.has_value()) {
         tensor_cap += layout.drafter_plan->tensors.size();
     }
+    if (layout.vision_plan.has_value()) {
+        tensor_cap += layout.vision_plan->tensors.size();
+    }
     tensor_index.tensors.reserve(tensor_cap);
     if (layout.readout_plan.has_value()) {
         tensor_index.tensors.push_back(layout.readout_plan->tensor.desc);
@@ -1185,6 +1199,11 @@ WarpTensorIndex build_tensor_index(const detail::LayoutPlan& layout) {
     }
     if (layout.drafter_plan.has_value()) {
         for (const detail::PlannedTensor& pt : layout.drafter_plan->tensors) {
+            tensor_index.tensors.push_back(pt.desc);
+        }
+    }
+    if (layout.vision_plan.has_value()) {
+        for (const detail::PlannedTensor& pt : layout.vision_plan->tensors) {
             tensor_index.tensors.push_back(pt.desc);
         }
     }
@@ -1207,6 +1226,10 @@ void populate_meta_section_sizes(const detail::LayoutPlan& layout, uint64_t tens
     if (layout.drafter_plan.has_value()) {
         meta_inputs.sizes.drafter_mtp = layout.drafter_plan->section_size;
         meta_inputs.drafter_meta = layout.drafter_plan->meta_json;
+    }
+    if (layout.vision_plan.has_value()) {
+        meta_inputs.sizes.vision = layout.vision_plan->section_size;
+        meta_inputs.vision_meta = layout.vision_plan->vision_meta;
     }
 }
 

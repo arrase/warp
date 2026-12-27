@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace warp::attn {
 
@@ -53,6 +54,7 @@ template <int kHeadDim> struct Fa2PrefillLayout {
 };
 
 static_assert(Fa2PrefillLayout<64>::kTotalBytes == 18432U);
+static_assert(Fa2PrefillLayout<80>::kTotalBytes == 22528U);
 static_assert(Fa2PrefillLayout<128>::kTotalBytes == 34816U);
 static_assert(Fa2PrefillLayout<256>::kTotalBytes == 83968U);
 
@@ -77,28 +79,72 @@ struct NoMask {
     }
 };
 
+template <typename MaskPolicy>
+__device__ __forceinline__ bool
+mask_is_tile_fully_unmasked(const MaskPolicy& mask, int q_min, int q_max, int k_tile_start,
+                            int k_tile_end, int window_size) noexcept {
+    if constexpr (std::is_same_v<MaskPolicy, SwaHybridSpanMask>) {
+        return SwaHybridSpanMask::is_tile_fully_unmasked(q_min, q_max, k_tile_start, k_tile_end,
+                                                         window_size, mask.spans, mask.num_spans);
+    } else {
+        (void)mask;
+        return MaskPolicy::is_tile_fully_unmasked(q_min, q_max, k_tile_start, k_tile_end,
+                                                  window_size);
+    }
+}
+
+template <typename MaskPolicy>
+__device__ __forceinline__ bool mask_is_valid(const MaskPolicy& mask, int q_pos, int k_pos,
+                                              int window_size) noexcept {
+    if constexpr (std::is_same_v<MaskPolicy, SwaHybridSpanMask>) {
+        return SwaHybridSpanMask::is_valid(q_pos, k_pos, window_size, mask.spans, mask.num_spans);
+    } else {
+        (void)mask;
+        return MaskPolicy::is_valid(q_pos, k_pos, window_size);
+    }
+}
+
 template <int kHeadDim>
 __device__ __forceinline__ void
 load_q_tile_cp_async(__nv_bfloat16* s_q, const __nv_bfloat16* q, int q_tile_start, int q_row_end,
                      size_t q_row_stride, int q_head, int tid) noexcept {
     using L = Fa2PrefillLayout<kHeadDim>;
     constexpr int kVecsPerRow = kHeadDim / 8;
-    constexpr int kRowsPerStep = L::kThreads / kVecsPerRow;
-    static_assert((L::kThreads % kVecsPerRow) == 0);
 
-    const int r_tid = tid / kVecsPerRow;
-    const int c_vec = tid - (r_tid * kVecsPerRow);
-    const size_t head_off = (static_cast<size_t>(q_head) * static_cast<size_t>(kHeadDim)) +
-                            static_cast<size_t>(c_vec * 8);
+    if constexpr ((L::kThreads % kVecsPerRow) == 0) {
+        constexpr int kRowsPerStep = L::kThreads / kVecsPerRow;
+        const int r_tid = tid / kVecsPerRow;
+        const int c_vec = tid - (r_tid * kVecsPerRow);
+        const size_t head_off = (static_cast<size_t>(q_head) * static_cast<size_t>(kHeadDim)) +
+                                static_cast<size_t>(c_vec * 8);
 
 #pragma unroll
-    for (int r = r_tid; r < L::kBr; r += kRowsPerStep) {
-        const int q_row = q_tile_start + r;
-        __nv_bfloat16* const dst = s_q + (r * L::kStride) + (c_vec * 8);
-        if (q_row < q_row_end) {
-            cp_async_cg_16(dst, q + (static_cast<size_t>(q_row) * q_row_stride) + head_off, 16);
-        } else {
-            cp_async_cg_16(dst, q, 0);
+        for (int r = r_tid; r < L::kBr; r += kRowsPerStep) {
+            const int q_row = q_tile_start + r;
+            __nv_bfloat16* const dst = s_q + (r * L::kStride) + (c_vec * 8);
+            if (q_row < q_row_end) {
+                cp_async_cg_16(dst, q + (static_cast<size_t>(q_row) * q_row_stride) + head_off, 16);
+            } else {
+                cp_async_cg_16(dst, q, 0);
+            }
+        }
+    } else {
+        constexpr int kTotalVecs = L::kBr * kVecsPerRow;
+        const size_t head_base = static_cast<size_t>(q_head) * static_cast<size_t>(kHeadDim);
+#pragma unroll
+        for (int idx = tid; idx < kTotalVecs; idx += L::kThreads) {
+            const int r = idx / kVecsPerRow;
+            const int c_vec = idx - (r * kVecsPerRow);
+            const int q_row = q_tile_start + r;
+            __nv_bfloat16* const dst = s_q + (r * L::kStride) + (c_vec * 8);
+            if (q_row < q_row_end) {
+                cp_async_cg_16(dst,
+                               q + (static_cast<size_t>(q_row) * q_row_stride) + head_base +
+                                   static_cast<size_t>(c_vec * 8),
+                               16);
+            } else {
+                cp_async_cg_16(dst, q, 0);
+            }
         }
     }
 }
@@ -130,19 +176,105 @@ template <int kHeadDim> struct PlainStoreEpilogue {
         __syncthreads();
 
         constexpr int kVecsPerRow = kHeadDim / 8;
-        constexpr int kRowsPerStep = L::kThreads / kVecsPerRow;
-        const int r_tid = tid / kVecsPerRow;
-        const int c_vec = tid - (r_tid * kVecsPerRow);
-        const size_t head_off = (static_cast<size_t>(q_head) * static_cast<size_t>(kHeadDim)) +
-                                static_cast<size_t>(c_vec * 8);
+        if constexpr ((L::kThreads % kVecsPerRow) == 0) {
+            constexpr int kRowsPerStep = L::kThreads / kVecsPerRow;
+            const int r_tid = tid / kVecsPerRow;
+            const int c_vec = tid - (r_tid * kVecsPerRow);
+            const size_t head_off = (static_cast<size_t>(q_head) * static_cast<size_t>(kHeadDim)) +
+                                    static_cast<size_t>(c_vec * 8);
 #pragma unroll
-        for (int r = r_tid; r < L::kBr; r += kRowsPerStep) {
-            const int q_row = q_tile_start + r;
-            if (q_row < q_row_end) {
-                const auto val =
-                    *reinterpret_cast<const uint4*>(smem_bf16 + (r * L::kStride) + (c_vec * 8));
-                *reinterpret_cast<uint4*>(out + (static_cast<size_t>(q_row) * out_row_stride) +
-                                          head_off) = val;
+            for (int r = r_tid; r < L::kBr; r += kRowsPerStep) {
+                const int q_row = q_tile_start + r;
+                if (q_row < q_row_end) {
+                    const auto val =
+                        *reinterpret_cast<const uint4*>(smem_bf16 + (r * L::kStride) + (c_vec * 8));
+                    *reinterpret_cast<uint4*>(out + (static_cast<size_t>(q_row) * out_row_stride) +
+                                              head_off) = val;
+                }
+            }
+        } else {
+            constexpr int kTotalVecs = L::kBr * kVecsPerRow;
+            const size_t head_base = static_cast<size_t>(q_head) * static_cast<size_t>(kHeadDim);
+#pragma unroll
+            for (int idx = tid; idx < kTotalVecs; idx += L::kThreads) {
+                const int r = idx / kVecsPerRow;
+                const int c_vec = idx - (r * kVecsPerRow);
+                const int q_row = q_tile_start + r;
+                if (q_row < q_row_end) {
+                    const auto val =
+                        *reinterpret_cast<const uint4*>(smem_bf16 + (r * L::kStride) + (c_vec * 8));
+                    *reinterpret_cast<uint4*>(out + (static_cast<size_t>(q_row) * out_row_stride) +
+                                              head_base + static_cast<size_t>(c_vec * 8)) = val;
+                }
+            }
+        }
+    }
+};
+
+// Fused unpadding BF16 store epilogue: writes packed [row, q_head, kUnpaddedHeadDim] directly from
+// SMEM without an extra unpad kernel (e.g., padded HD=80 -> packed HD=72).
+template <int kHeadDim, int kUnpaddedHeadDim> struct UnpadStoreEpilogue {
+    static_assert(kUnpaddedHeadDim > 0 && kUnpaddedHeadDim < kHeadDim);
+    static_assert((kUnpaddedHeadDim % 8) == 0);
+
+    __nv_bfloat16* out = nullptr;
+    size_t out_row_stride = 0U;
+
+    __device__ __forceinline__ void
+    store(uint8_t* smem_raw, const float (&o_acc)[Fa2PrefillLayout<kHeadDim>::kWarpOBlocks][4],
+          float inv_l0, float inv_l1, int q_tile_start, int q_row_end, int q_head, int rg,
+          int group, int tid_in_group, int d_warp_base, int tid) const noexcept {
+        using L = Fa2PrefillLayout<kHeadDim>;
+        auto* const smem_bf16 = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+        const int s_row0 = (rg * 16) + group;
+        const int s_row1 = s_row0 + 8;
+        auto* const s_out_u32 = reinterpret_cast<uint32_t*>(smem_bf16);
+        constexpr int kStrideU32 = L::kStride / 2;
+        const int col_base_u32 = (d_warp_base / 2) + tid_in_group;
+
+#pragma unroll
+        for (int ob = 0; ob < L::kWarpOBlocks; ++ob) {
+            if ((d_warp_base + (ob * 8)) < kUnpaddedHeadDim) {
+                const int col_u32 = col_base_u32 + (ob * 4);
+                s_out_u32[(s_row0 * kStrideU32) + col_u32] =
+                    pack_bf16x2_from_f32(o_acc[ob][0] * inv_l0, o_acc[ob][1] * inv_l0);
+                s_out_u32[(s_row1 * kStrideU32) + col_u32] =
+                    pack_bf16x2_from_f32(o_acc[ob][2] * inv_l1, o_acc[ob][3] * inv_l1);
+            }
+        }
+        __syncthreads();
+
+        constexpr int kOutVecsPerRow = kUnpaddedHeadDim / 8;
+        const size_t head_base =
+            static_cast<size_t>(q_head) * static_cast<size_t>(kUnpaddedHeadDim);
+        if constexpr ((L::kThreads % kOutVecsPerRow) == 0) {
+            constexpr int kRowsPerStep = L::kThreads / kOutVecsPerRow;
+            const int r_tid = tid / kOutVecsPerRow;
+            const int c_vec = tid - (r_tid * kOutVecsPerRow);
+            const size_t head_off = head_base + static_cast<size_t>(c_vec * 8);
+#pragma unroll
+            for (int r = r_tid; r < L::kBr; r += kRowsPerStep) {
+                const int q_row = q_tile_start + r;
+                if (q_row < q_row_end) {
+                    const auto val =
+                        *reinterpret_cast<const uint4*>(smem_bf16 + (r * L::kStride) + (c_vec * 8));
+                    *reinterpret_cast<uint4*>(out + (static_cast<size_t>(q_row) * out_row_stride) +
+                                              head_off) = val;
+                }
+            }
+        } else {
+            constexpr int kTotalVecs = L::kBr * kOutVecsPerRow;
+#pragma unroll
+            for (int idx = tid; idx < kTotalVecs; idx += L::kThreads) {
+                const int r = idx / kOutVecsPerRow;
+                const int c_vec = idx - (r * kOutVecsPerRow);
+                const int q_row = q_tile_start + r;
+                if (q_row < q_row_end) {
+                    const auto val =
+                        *reinterpret_cast<const uint4*>(smem_bf16 + (r * L::kStride) + (c_vec * 8));
+                    *reinterpret_cast<uint4*>(out + (static_cast<size_t>(q_row) * out_row_stride) +
+                                              head_base + static_cast<size_t>(c_vec * 8)) = val;
+                }
             }
         }
     }
@@ -239,14 +371,16 @@ template <int kHeadDim> struct GatedSigmoidStoreEpilogue {
 };
 
 template <int kHeadDim, typename MaskPolicy, typename KvLoader>
-__device__ __forceinline__ void fa2_prefill_step_kv_tile(
-    __nv_bfloat16* s_k_base, __nv_bfloat16* s_v_base, float2* s_sx_f2,
-    const uint32_t (&q_frag)[Fa2PrefillLayout<kHeadDim>::kWarpDBlocks][4],
-    float (&o_acc)[Fa2PrefillLayout<kHeadDim>::kWarpOBlocks][4], float& m0, float& m1, float& l0,
-    float& l1, int tile_k_start, int cur_k_end, int next_k_start, int next_k_end, int cur, int nxt,
-    bool has_next, int q_pos0, int q_pos1, int q_min, int q_max, int window_size, float scale_log2,
-    int k_ld_row_off, int k_ld_col_off, int v_ld_row_off, int v_ld_col_off, int rg, int ds,
-    int lane, int tid_in_group, int tid, const KvLoader& kv_loader) noexcept {
+__device__ __forceinline__ void
+fa2_prefill_step_kv_tile(__nv_bfloat16* s_k_base, __nv_bfloat16* s_v_base, float2* s_sx_f2,
+                         const uint32_t (&q_frag)[Fa2PrefillLayout<kHeadDim>::kWarpDBlocks][4],
+                         float (&o_acc)[Fa2PrefillLayout<kHeadDim>::kWarpOBlocks][4], float& m0,
+                         float& m1, float& l0, float& l1, int tile_k_start, int cur_k_end,
+                         int next_k_start, int next_k_end, int cur, int nxt, bool has_next,
+                         int q_pos0, int q_pos1, int q_min, int q_max, int window_size,
+                         float scale_log2, int k_ld_row_off, int k_ld_col_off, int v_ld_row_off,
+                         int v_ld_col_off, int rg, int ds, int lane, int tid_in_group, int tid,
+                         const KvLoader& kv_loader, const MaskPolicy& mask) noexcept {
     using L = Fa2PrefillLayout<kHeadDim>;
     constexpr bool kPipeLd = kPrefillPipeLd<kHeadDim>;
 
@@ -363,22 +497,22 @@ __device__ __forceinline__ void fa2_prefill_step_kv_tile(
 
     const int step_k_end = tile_k_start + kPrefillBc;
     if ((step_k_end > cur_k_end) ||
-        !MaskPolicy::is_tile_fully_unmasked(q_min, q_max, tile_k_start, step_k_end, window_size)) {
+        !mask_is_tile_fully_unmasked(mask, q_min, q_max, tile_k_start, step_k_end, window_size)) {
         const int k_base = tile_k_start + (2 * tid_in_group);
 #pragma unroll
         for (int n = 0; n < L::kNBlocks; ++n) {
             const int k0_pos = k_base + (n * 8);
             const int k1_pos = k0_pos + 1;
-            if (k0_pos >= cur_k_end || !MaskPolicy::is_valid(q_pos0, k0_pos, window_size)) {
+            if (k0_pos >= cur_k_end || !mask_is_valid(mask, q_pos0, k0_pos, window_size)) {
                 s_acc[n][0] = kAttnNegInf;
             }
-            if (k1_pos >= cur_k_end || !MaskPolicy::is_valid(q_pos0, k1_pos, window_size)) {
+            if (k1_pos >= cur_k_end || !mask_is_valid(mask, q_pos0, k1_pos, window_size)) {
                 s_acc[n][1] = kAttnNegInf;
             }
-            if (k0_pos >= cur_k_end || !MaskPolicy::is_valid(q_pos1, k0_pos, window_size)) {
+            if (k0_pos >= cur_k_end || !mask_is_valid(mask, q_pos1, k0_pos, window_size)) {
                 s_acc[n][2] = kAttnNegInf;
             }
-            if (k1_pos >= cur_k_end || !MaskPolicy::is_valid(q_pos1, k1_pos, window_size)) {
+            if (k1_pos >= cur_k_end || !mask_is_valid(mask, q_pos1, k1_pos, window_size)) {
                 s_acc[n][3] = kAttnNegInf;
             }
         }
@@ -501,18 +635,18 @@ __device__ __forceinline__ void fa2_prefill_step_kv_tile(
 }
 
 // Shared BF16 m16n8k16 FA2 prefill tile loop parameterized by:
-// - kHeadDim:    head dimension (64, 128, 256)
+// - kHeadDim:    head dimension (64, 80, 128, 256)
 // - kMaxSpans:   1 for single contiguous KV span, 2 for analytical 2-span KV iteration
-// - MaskPolicy:  CausalMask, SlidingWindowMask, or NoMask
+// - MaskPolicy:  CausalMask, SlidingWindowMask, SwaHybridSpanMask, or NoMask
 // - KvLoader:    paged VA_KV loader or contiguous non-paged loader
-// - Epilogue:    PlainStoreEpilogue or GatedSigmoidStoreEpilogue
+// - Epilogue:    PlainStoreEpilogue, UnpadStoreEpilogue, or GatedSigmoidStoreEpilogue
 template <int kHeadDim, int kMaxSpans, typename MaskPolicy, typename KvLoader, typename Epilogue>
 __device__ __forceinline__ void
 fa2_prefill_execute_tile(uint8_t* smem_raw, const __nv_bfloat16* q, size_t q_row_stride,
                          int q_tile_start, int q_row_end, int q_pos_base, int q_min, int q_max,
                          int q_head, int window_size, float attn_scale, int span0_beg,
                          int span0_end, int span1_beg, int span1_end, const KvLoader& kv_loader,
-                         const Epilogue& epilogue) noexcept {
+                         const Epilogue& epilogue, const MaskPolicy& mask = MaskPolicy{}) noexcept {
     static_assert(kMaxSpans == 1 || kMaxSpans == 2);
     using L = Fa2PrefillLayout<kHeadDim>;
 
@@ -597,7 +731,7 @@ fa2_prefill_execute_tile(uint8_t* smem_raw, const __nv_bfloat16* q, size_t q_row
                     s_k_base, s_v_base, s_sx_f2, q_frag, o_acc, m0, m1, l0, l1, tile_k_start, s_end,
                     next_k_start, s_end, cur, nxt, has_next, q_pos0, q_pos1, q_min, q_max,
                     window_size, scale_log2, k_ld_row_off, k_ld_col_off, v_ld_row_off, v_ld_col_off,
-                    rg, ds, lane, tid_in_group, tid, kv_loader);
+                    rg, ds, lane, tid_in_group, tid, kv_loader, mask);
             }
         }
     }

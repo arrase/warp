@@ -612,8 +612,22 @@ TEST(FeasibilityC99ShimTest, ValidationNullableConfigAndRoundTrip) {
     warp_feasibility_model_spec_t spec{};
     spec.struct_size = static_cast<uint32_t>(sizeof(spec));
     EXPECT_EQ(warp_feasibility_inspect_path(nullptr, &spec), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_feasibility_inspect_path("", &spec), WARP_ERR_INVALID_ARG);
     EXPECT_EQ(warp_feasibility_inspect_path("/nonexistent_warp_file_12345.warp", &spec),
               WARP_ERR_NOT_FOUND);
+    EXPECT_EQ(warp_feasibility_inspect_path("/dev/null", &spec), WARP_ERR_IO);
+
+    {
+        const std::filesystem::path bad_warp =
+            std::filesystem::temp_directory_path() / "warp_bad_feasibility_shim.warp";
+        {
+            std::ofstream ofs(bad_warp, std::ios::binary | std::ios::trunc);
+            ofs << "not-a-warp-file";
+        }
+        EXPECT_EQ(warp_feasibility_inspect_path(bad_warp.c_str(), &spec), WARP_ERR_FORMAT);
+        std::error_code ec;
+        std::filesystem::remove(bad_warp, ec);
+    }
 
     warp_prober_result_t prober{};
     prober.struct_size = static_cast<uint32_t>(sizeof(prober));
@@ -631,6 +645,8 @@ TEST(FeasibilityC99ShimTest, ValidationNullableConfigAndRoundTrip) {
     prober.max_pinned_ram_budget_bytes = gib(24ULL);
 
     warp_feasibility_budget_t budget{};
+    EXPECT_EQ(warp_feasibility_budget_from_prober(nullptr, &budget), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_feasibility_budget_from_prober(&prober, &budget), WARP_ERR_STRUCT_SIZE);
     budget.struct_size = static_cast<uint32_t>(sizeof(budget));
     ASSERT_EQ(warp_feasibility_budget_from_prober(&prober, &budget), WARP_OK);
     EXPECT_EQ(budget.base_runtime_overhead_bytes, mib(732ULL));
@@ -638,12 +654,16 @@ TEST(FeasibilityC99ShimTest, ValidationNullableConfigAndRoundTrip) {
     spec = make_gemma4_spec().to_c();
     warp_feasibility_t out{};
 
+    EXPECT_EQ(warp_feasibility_evaluate(nullptr, &budget, nullptr, &out), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(warp_feasibility_evaluate(&bad_spec, &budget, nullptr, &out), WARP_ERR_STRUCT_SIZE);
+
     // req_cfg == nullptr allowed.
     ASSERT_EQ(warp_feasibility_evaluate(&spec, &budget, nullptr, &out), WARP_OK);
     EXPECT_EQ(out.feasible, 1U);
 
     // req_cfg with model_id == nullptr and model_path == nullptr allowed.
     warp_model_config_t cfg{};
+    EXPECT_EQ(warp_feasibility_evaluate(&spec, &budget, &cfg, &out), WARP_ERR_STRUCT_SIZE);
     cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
     cfg.model_id = nullptr;
     cfg.model_path = nullptr;
@@ -1054,11 +1074,13 @@ TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesO
     std::error_code ec;
     std::filesystem::remove(tmp_warp, ec);
 
-    // Build a .warp containing dense (4 KiB -> 2 MiB), drafter/mtp (3 MiB -> 4 MiB), AND an
-    // unknown ALIGN_2M section "vision" (16 MiB, simulating Phase 17). inspect_warp_file() MUST
-    // capture drafter/mtp into vram_drafter_bytes and NEVER leak "vision" into fixed VRAM!
+    // Build a .warp containing dense (4 KiB -> 2 MiB), drafter/mtp (3 MiB -> 4 MiB), vision
+    // (16 MiB), AND an unknown ALIGN_2M section "audio" (8 MiB). inspect_warp_file() MUST
+    // capture drafter/mtp into vram_drafter_bytes and vision into vision_bytes, and NEVER leak
+    // vision or unknown ALIGN_2M sections into fixed VRAM!
     constexpr uint64_t kDrafterRawBytes = mib(3ULL);
     constexpr uint64_t kVisionRawBytes = mib(16ULL);
+    constexpr uint64_t kAudioRawBytes = mib(8ULL);
     const nlohmann::json meta = {
         {"arch", "gemma4_unified"},
         {"pipeline", "A"},
@@ -1087,6 +1109,7 @@ TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesO
              {"dense", 4096},
              {std::string(kSectionDrafterMtp), kDrafterRawBytes},
              {"vision", kVisionRawBytes},
+             {"audio", kAudioRawBytes},
          }},
     };
     const std::string meta_str = meta.dump();
@@ -1095,6 +1118,8 @@ TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesO
                                                  std::byte{0x22});
     const std::vector<std::byte> vision_payload(static_cast<size_t>(kVisionRawBytes),
                                                 std::byte{0x33});
+    const std::vector<std::byte> audio_payload(static_cast<size_t>(kAudioRawBytes),
+                                               std::byte{0x44});
 
     {
         auto writer_res = WarpWriter::create(tmp_warp, WarpArchId::GEMMA4_UNIFIED);
@@ -1107,21 +1132,28 @@ TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesO
         ASSERT_TRUE(w.write_section("dense", kWarpAlign2M, dense_payload).ok());
         ASSERT_TRUE(w.write_section(kSectionDrafterMtp, kWarpAlign2M, drafter_payload).ok());
         ASSERT_TRUE(w.write_section("vision", kWarpAlign2M, vision_payload).ok());
+        ASSERT_TRUE(w.write_section("audio", kWarpAlign2M, audio_payload).ok());
         ASSERT_TRUE(w.finalize().ok());
     }
 
     warp_feasibility_model_spec_t c_spec{};
     c_spec.struct_size = static_cast<uint32_t>(sizeof(c_spec));
     ASSERT_EQ(warp_feasibility_inspect_path(tmp_warp.c_str(), &c_spec), WARP_OK);
-    // Fixed dense only; excludes drafter/mtp and unknown ALIGN_2M ("vision") sections!
+    // Fixed dense only; excludes drafter/mtp, vision, and unknown ALIGN_2M ("audio") sections!
     EXPECT_EQ(c_spec.vram_weights_bytes, kVmmPageBytes);
     EXPECT_EQ(c_spec.vram_drafter_bytes, round_up_u64(kDrafterRawBytes, kVmmPageBytes));
+    EXPECT_EQ(c_spec.vision_bytes, round_up_u64(kVisionRawBytes, kVmmPageBytes));
+    EXPECT_EQ(c_spec.vision_encoder_borrow_pages, 180U);
     EXPECT_EQ(c_spec.supported_speculative_mask,
               WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY);
 
     const ModelFootprintSpec rt = ModelFootprintSpec::from_c(c_spec);
     EXPECT_EQ(rt.vram_drafter_bytes, c_spec.vram_drafter_bytes);
+    EXPECT_EQ(rt.vision.bytes, c_spec.vision_bytes);
+    EXPECT_EQ(rt.vision.encoder_borrow_pages, c_spec.vision_encoder_borrow_pages);
     EXPECT_EQ(rt.to_c().vram_drafter_bytes, c_spec.vram_drafter_bytes);
+    EXPECT_EQ(rt.to_c().vision_bytes, c_spec.vision_bytes);
+    EXPECT_EQ(rt.to_c().vision_encoder_borrow_pages, c_spec.vision_encoder_borrow_pages);
     std::filesystem::remove(tmp_warp, ec);
 
     // Suffix-only capabilities without MTP set WARP_SPEC_MASK_SUFFIX_ONLY and 0 B drafter VRAM.
@@ -1217,6 +1249,190 @@ TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesO
     EXPECT_GE(m_on.vram_kv_budget_bytes, kGiB);
     EXPECT_EQ(m_on.max_achievable_context_tokens,
               binary_search_reference_solver(moe, b16, cfg, m_on.recommended_kv_codec));
+}
+
+TEST(FeasibilityVisionModeTest, ZeroDriftAccountingAcrossTiersModesAndTextOnlyRejection) {
+    ModelFootprintSpec moe_vis = make_elastic_moe_26b_spec();
+    moe_vis.vision.bytes = round_up_u64(1145594880ULL, kVmmPageBytes); // 1,147,142,144 B (547*2MiB)
+    moe_vis.vision.encoder_borrow_pages = 172U;
+
+    const ModelFootprintSpec moe_text = make_elastic_moe_26b_spec();
+
+    warp_model_config_t cfg{};
+    cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+    cfg.max_batch = 4U;
+    cfg.max_context_tokens = 32768U;
+    cfg.max_chunk_tokens = 512U;
+
+    // 1. 16 GB tier: AUTO -> ENCODER_REGION (0 B VRAM at rest, +vision_bytes pinned RAM with
+    //    pinned/36 driver RAM + pinned/512 VRAM MMU tax, 0 B drift).
+    BudgetSnapshot b16 = make_budget(14856ULL, 732ULL, 48ULL, 24ULL);
+    b16.gpu_tier = WARP_TIER_16G;
+    const warp_feasibility_t f16 = MemoryGovernorCore::evaluate_feasibility(moe_vis, b16, &cfg);
+    EXPECT_EQ(f16.feasible, 1U);
+    EXPECT_EQ(f16.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
+    EXPECT_EQ(f16.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_ENCODER_REGION));
+    EXPECT_EQ(f16.vram_vision_bytes, 0ULL);
+    EXPECT_EQ(f16.pinned_vision_bytes, moe_vis.vision.bytes);
+    EXPECT_GE(f16.pinned_ram_bytes, moe_vis.moe.vram_experts_bytes + moe_vis.vision.bytes);
+    EXPECT_EQ(f16.pinned_driver_ram_overhead_bytes,
+              pinned_driver_ram_overhead_bytes(f16.pinned_ram_bytes));
+    EXPECT_EQ(f16.vram_mmu_overhead_bytes, pinned_mmu_vram_overhead_bytes(f16.pinned_ram_bytes));
+    EXPECT_EQ(f16.vram_total_required_bytes,
+              f16.vram_weights_bytes + f16.vram_moe_budget_bytes + f16.vram_vision_bytes +
+                  f16.vram_kv_budget_bytes + f16.vram_gdn_bytes + f16.vram_runtime_overhead_bytes +
+                  f16.vram_mmu_overhead_bytes);
+    EXPECT_EQ(f16.max_achievable_context_tokens,
+              binary_search_reference_solver(moe_vis, b16, cfg, f16.recommended_kv_codec));
+
+    // 2. 24 GB tier: AUTO -> ENCODER_REGION by default (for co-residency), while explicit VRAM
+    //    succeeds in FULL_RESIDENT with +vision_bytes VRAM and 0 B pinned vision.
+    BudgetSnapshot b24 = make_budget(22000ULL, 1026ULL, 64ULL, 32ULL);
+    b24.gpu_tier = WARP_TIER_24G;
+    const warp_feasibility_t f24_auto =
+        MemoryGovernorCore::evaluate_feasibility(moe_vis, b24, &cfg);
+    EXPECT_EQ(f24_auto.feasible, 1U);
+    EXPECT_EQ(f24_auto.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT));
+    EXPECT_EQ(f24_auto.recommended_vision_mode,
+              static_cast<uint32_t>(WARP_VISION_MODE_ENCODER_REGION));
+    EXPECT_EQ(f24_auto.vram_vision_bytes, 0ULL);
+    EXPECT_EQ(f24_auto.pinned_vision_bytes, moe_vis.vision.bytes);
+    EXPECT_EQ(f24_auto.pinned_driver_ram_overhead_bytes,
+              pinned_driver_ram_overhead_bytes(f24_auto.pinned_ram_bytes));
+    EXPECT_EQ(f24_auto.vram_mmu_overhead_bytes,
+              pinned_mmu_vram_overhead_bytes(f24_auto.pinned_ram_bytes));
+
+    warp_model_config_t cfg_vram = cfg;
+    cfg_vram.vision_mode = WARP_VISION_MODE_VRAM;
+    const warp_feasibility_t f24_vram =
+        MemoryGovernorCore::evaluate_feasibility(moe_vis, b24, &cfg_vram);
+    EXPECT_EQ(f24_vram.feasible, 1U);
+    EXPECT_EQ(f24_vram.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT));
+    EXPECT_EQ(f24_vram.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
+    EXPECT_EQ(f24_vram.vram_vision_bytes, moe_vis.vision.bytes);
+    EXPECT_EQ(f24_vram.pinned_vision_bytes, 0ULL);
+    EXPECT_EQ(f24_vram.vram_total_required_bytes,
+              f24_vram.vram_weights_bytes + f24_vram.vram_moe_budget_bytes +
+                  f24_vram.vram_vision_bytes + f24_vram.vram_kv_budget_bytes +
+                  f24_vram.vram_gdn_bytes + f24_vram.vram_runtime_overhead_bytes +
+                  f24_vram.vram_mmu_overhead_bytes);
+
+    // 3. 32 GB tier: AUTO -> VRAM default with FULL_RESIDENT and 0 B pinned vision.
+    BudgetSnapshot b32 = make_budget(30000ULL, 1272ULL, 64ULL, 32ULL);
+    b32.gpu_tier = WARP_TIER_32G;
+    const warp_feasibility_t f32_auto =
+        MemoryGovernorCore::evaluate_feasibility(moe_vis, b32, &cfg);
+    EXPECT_EQ(f32_auto.feasible, 1U);
+    EXPECT_EQ(f32_auto.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_FULL_RESIDENT));
+    EXPECT_EQ(f32_auto.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
+    EXPECT_EQ(f32_auto.vram_vision_bytes, moe_vis.vision.bytes);
+    EXPECT_EQ(f32_auto.pinned_vision_bytes, 0ULL);
+    EXPECT_EQ(f32_auto.max_achievable_context_tokens,
+              binary_search_reference_solver(moe_vis, b32, cfg, f32_auto.recommended_kv_codec));
+
+    // 4. DISABLED mode: exact 0 B vision VRAM & pinned RAM, bit-identical to text-only spec!
+    warp_model_config_t cfg_dis = cfg;
+    cfg_dis.vision_mode = WARP_VISION_MODE_DISABLED;
+    const warp_feasibility_t f16_dis =
+        MemoryGovernorCore::evaluate_feasibility(moe_vis, b16, &cfg_dis);
+    const warp_feasibility_t f16_text =
+        MemoryGovernorCore::evaluate_feasibility(moe_text, b16, &cfg);
+    EXPECT_EQ(f16_dis.feasible, 1U);
+    EXPECT_EQ(f16_dis.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_DISABLED));
+    EXPECT_EQ(f16_dis.vram_vision_bytes, 0ULL);
+    EXPECT_EQ(f16_dis.pinned_vision_bytes, 0ULL);
+    EXPECT_EQ(f16_dis.vram_total_required_bytes, f16_text.vram_total_required_bytes);
+    EXPECT_EQ(f16_dis.pinned_ram_bytes, f16_text.pinned_ram_bytes);
+    EXPECT_EQ(f16_dis.vram_moe_budget_bytes, f16_text.vram_moe_budget_bytes);
+
+    // 5. Negative red control: explicit VRAM / ENCODER_REGION on text-only model returns
+    //    WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE!
+    for (const warp_vision_mode_t bad_mode :
+         {WARP_VISION_MODE_VRAM, WARP_VISION_MODE_ENCODER_REGION}) {
+        warp_model_config_t bad_cfg = cfg;
+        bad_cfg.vision_mode = static_cast<uint32_t>(bad_mode);
+        const warp_feasibility_t bad_f =
+            MemoryGovernorCore::evaluate_feasibility(moe_text, b32, &bad_cfg);
+        EXPECT_EQ(bad_f.feasible, 0U);
+        EXPECT_EQ(bad_f.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE));
+        EXPECT_EQ(bad_f.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_DISABLED));
+    }
+
+    // 6. C-ABI shim rejects out-of-range vision_mode enum with WARP_ERR_INVALID_ARG.
+    {
+        const warp_feasibility_model_spec_t c_spec = moe_vis.to_c();
+        const warp_feasibility_budget_t c_budget = b32.to_c();
+        warp_model_config_t bad_enum_cfg = cfg;
+        bad_enum_cfg.vision_mode = 99U;
+        warp_feasibility_t out{};
+        EXPECT_EQ(warp_feasibility_evaluate(&c_spec, &c_budget, &bad_enum_cfg, &out),
+                  WARP_ERR_INVALID_ARG);
+    }
+
+    // 7. RAM_PARKED with ENCODER_REGION keeps vision in pinned RAM (not double-parked into
+    //    host_mlocked_bytes); RAM_PARKED with VRAM parks vision into host_mlocked_bytes.
+    {
+        warp_model_config_t park_enc = cfg;
+        park_enc.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
+        park_enc.vision_mode = WARP_VISION_MODE_ENCODER_REGION;
+        const warp_feasibility_t p_enc =
+            MemoryGovernorCore::evaluate_feasibility(moe_vis, b16, &park_enc);
+        EXPECT_EQ(p_enc.feasible, 1U);
+        EXPECT_EQ(p_enc.vram_vision_bytes, 0ULL);
+        EXPECT_EQ(p_enc.pinned_vision_bytes, moe_vis.vision.bytes);
+        EXPECT_EQ(p_enc.host_mlocked_bytes, moe_vis.vram_weights_bytes);
+
+        warp_model_config_t park_vram = cfg;
+        park_vram.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
+        park_vram.vision_mode = WARP_VISION_MODE_VRAM;
+        const warp_feasibility_t p_vram =
+            MemoryGovernorCore::evaluate_feasibility(moe_vis, b32, &park_vram);
+        EXPECT_EQ(p_vram.feasible, 1U);
+        EXPECT_EQ(p_vram.vram_vision_bytes, 0ULL);
+        EXPECT_EQ(p_vram.pinned_vision_bytes, 0ULL);
+        EXPECT_EQ(p_vram.host_mlocked_bytes, moe_vis.vram_weights_bytes +
+                                                 moe_vis.moe.vram_experts_bytes +
+                                                 moe_vis.vision.bytes);
+    }
+
+    // 8. Parsing meta["vision_config"] computes bounded vision_encoder_borrow_pages <= 180.
+    {
+        const nlohmann::json vis_meta = {
+            {"arch", "gemma4"},
+            {"pipeline", "A"},
+            {"embed_placement", "vram"},
+            {"capabilities", {{"chat", true}, {"vision", true}, {"moe", true}}},
+            {"hf_config",
+             {
+                 {"model_type", "gemma4"},
+                 {"vocab_size", 262144},
+                 {"hidden_size", 2816},
+                 {"num_hidden_layers", 30},
+                 {"num_attention_heads", 16},
+                 {"num_key_value_heads", 8},
+                 {"head_dim", 256},
+                 {"max_position_embeddings", 262144},
+             }},
+            {"footprint", {{"dense", 4096}, {"vision", 1145594880ULL}}},
+            {"vision_config",
+             {
+                 {"num_layers", 27U},
+                 {"hidden_size", 1152U},
+                 {"intermediate_size", 4304U},
+                 {"pooling_kernel_size", 3U},
+                 {"max_soft_tokens", 280U},
+                 {"non_layer_bytes", 55448064ULL},
+                 {"max_layer_bytes", 40375808ULL},
+             }},
+        };
+        const auto parsed = ModelFootprintSpec::from_warp_meta_json(
+            static_cast<uint32_t>(WarpArchId::GEMMA4), vis_meta.dump());
+        ASSERT_TRUE(parsed.ok()) << parsed.error;
+        EXPECT_EQ(parsed.value->vision.bytes, round_up_u64(1145594880ULL, kVmmPageBytes));
+        EXPECT_GE(parsed.value->vision.encoder_borrow_pages, 1U);
+        EXPECT_LE(parsed.value->vision.encoder_borrow_pages, 180U);
+    }
 }
 
 } // namespace

@@ -138,6 +138,16 @@ struct KvAdmissionGeometry {
 };
 
 struct ModelAdmissionRecord {
+    struct KvAtomics {
+        std::atomic<uint32_t> swa_layers{0U};
+        std::atomic<uint32_t> swa_block_tokens{0U};
+        std::atomic<uint32_t> swa_ids_per_logical{1U};
+        std::atomic<uint32_t> swa_ring_blocks{0U};
+        std::atomic<uint32_t> global_layers{0U};
+        std::atomic<uint32_t> global_block_tokens{0U};
+        std::atomic<uint32_t> global_ids_per_logical{1U};
+    };
+
     std::string model_id;
     ModelKind kind = ModelKind::Generate;
     ModelAdmissionSlot slot;
@@ -148,14 +158,10 @@ struct ModelAdmissionRecord {
     std::atomic<uint32_t> eval_lm_head_micro_batch{0U};
     std::atomic<uint32_t> max_logits_rows{0U};
     std::atomic<int32_t> vocab_size{0};
+    std::atomic<uint32_t> hidden_size{0U};
+    std::atomic<bool> supports_vision{false};
 
-    std::atomic<uint32_t> swa_layers{0U};
-    std::atomic<uint32_t> swa_block_tokens{0U};
-    std::atomic<uint32_t> swa_ids_per_logical{1U};
-    std::atomic<uint32_t> swa_ring_blocks{0U};
-    std::atomic<uint32_t> global_layers{0U};
-    std::atomic<uint32_t> global_block_tokens{0U};
-    std::atomic<uint32_t> global_ids_per_logical{1U};
+    KvAtomics kv;
     std::atomic<uint64_t> last_active_ns{0ULL};
 
     std::mutex reactivate_mu;
@@ -163,13 +169,13 @@ struct ModelAdmissionRecord {
     bool reactivation_in_progress = false;
 
     void store_geometry(const KvAdmissionGeometry& g) noexcept {
-        swa_layers.store(g.swa_layers);
-        swa_block_tokens.store(g.swa_block_tokens);
-        swa_ids_per_logical.store(g.swa_ids_per_logical);
-        swa_ring_blocks.store(g.swa_ring_blocks);
-        global_layers.store(g.global_layers);
-        global_block_tokens.store(g.global_block_tokens);
-        global_ids_per_logical.store(g.global_ids_per_logical);
+        kv.swa_layers.store(g.swa_layers);
+        kv.swa_block_tokens.store(g.swa_block_tokens);
+        kv.swa_ids_per_logical.store(g.swa_ids_per_logical);
+        kv.swa_ring_blocks.store(g.swa_ring_blocks);
+        kv.global_layers.store(g.global_layers);
+        kv.global_block_tokens.store(g.global_block_tokens);
+        kv.global_ids_per_logical.store(g.global_ids_per_logical);
     }
 };
 
@@ -183,11 +189,14 @@ struct ModelMemoryUsage {
     uint64_t vram_kv_budget_bytes = 0ULL;
     uint64_t vram_gdn_bytes = 0ULL;
     uint64_t vram_graphs_bytes = 0ULL;
+    uint64_t vram_vision_bytes = 0ULL;
     uint64_t persistent_scratch_bytes = 0ULL;
     uint64_t pinned_ram_bytes = 0ULL;
+    uint64_t pinned_vision_bytes = 0ULL;
     uint64_t host_mlocked_bytes = 0ULL;
     uint64_t host_parked_bytes = 0ULL;
     bool is_mlocked = false;
+    bool has_vision = false;
 };
 
 struct ModelSnapshot {
@@ -221,6 +230,7 @@ struct ModelLoadPayload {
     uint32_t speculative = WARP_SPECULATIVE_AUTO;
     uint32_t priority = WARP_MODEL_PRIORITY_AUTO;
     uint64_t moe_vram_budget_bytes = 0ULL;
+    uint32_t vision_mode = WARP_VISION_MODE_AUTO;
     warp_model_load_result_t result{};
 };
 
@@ -324,6 +334,8 @@ class WarpEngine {
         uint64_t request_id = 0ULL;
         std::string model_id;
         uint64_t staging_lease_handle = kInvalidHandle;
+        std::shared_ptr<std::atomic<uint64_t>> shared_lease;
+        bool is_multimodal = false;
         bool needs_top_logprobs = false;
         bool pending_answer_now = false;
         scheduler::GenerationRequest gen{};
@@ -334,6 +346,7 @@ class WarpEngine {
     struct ActiveRequestState {
         std::string model_id;
         uint64_t staging_lease_handle = kInvalidHandle;
+        std::shared_ptr<std::atomic<uint64_t>> shared_lease;
         uint32_t step_index = 0U;
         bool needs_top_logprobs = false;
         bool is_score_forced = false;
@@ -412,7 +425,7 @@ class WarpEngine {
     [[nodiscard]] static warp_status_t
     validate_submit_against_admission(const warp_request_t& req, const ModelAdmissionRecord& rec,
                                       const std::optional<StagingLeaseView>& lease_view,
-                                      SubmitItem& item) noexcept;
+                                      SubmitItem& item);
     [[nodiscard]] std::shared_ptr<ModelAdmissionRecord>
     lookup_admission_record(std::string_view model_id) const;
     void sync_governor_live_stats();

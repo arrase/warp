@@ -932,6 +932,46 @@ VmmOutcome<size_t> MoeArena::submit_pending_promotions(VmmStreamHandle copy_stre
     return VmmOutcome<size_t>::success(submitted);
 }
 
+VmmOutcome<size_t> MoeArena::refill_free_slots_async(VmmStreamHandle copy_stream) {
+    const std::scoped_lock transition_lock(transition_mu_);
+    TransitionCtx ctx = detail::MoeArenaTransitionAccess::make(*this);
+    if (const warp_status_t ready = detail::check_arena_ready(arena_); ready != WARP_OK) {
+        return VmmOutcome<size_t>::failure(ready, "MoeArena is not ready");
+    }
+
+    size_t cur_mapped_pages = 0U;
+    std::vector<float> scores_snap;
+    {
+        const std::scoped_lock state_lock(state_mu_);
+        cur_mapped_pages = state_.mapped_pages;
+        scores_snap = state_.scores;
+    }
+
+    const size_t cap = cap_slots_for_cfg(cfg_, cur_mapped_pages);
+    if (cap == 0U) {
+        return VmmOutcome<size_t>::success(0U);
+    }
+    const std::vector<size_t> free_slots = collect_free_slots(ctx, cap);
+    if (free_slots.empty()) {
+        return VmmOutcome<size_t>::success(0U);
+    }
+
+    std::vector<uint32_t> cold_cands;
+    cold_cands.reserve(cfg_.total_experts);
+    for (uint32_t e = 0U; e < cfg_.total_experts; ++e) {
+        if (state_.expert_to_slot[e] < 0 && !is_expert_in_flight(ctx, e)) {
+            cold_cands.push_back(e);
+        }
+    }
+    if (cold_cands.empty()) {
+        return VmmOutcome<size_t>::success(0U);
+    }
+    std::ranges::stable_sort(cold_cands, [&scores_snap](uint32_t a, uint32_t b) noexcept {
+        return scores_snap[a] > scores_snap[b];
+    });
+    return stage_free_slot_promotions(ctx, cold_cands, free_slots, free_slots.size(), copy_stream);
+}
+
 VmmOutcome<size_t> MoeArena::poll_and_commit_promotions(VmmStreamHandle compute_stream) {
     const std::scoped_lock transition_lock(transition_mu_);
     TransitionCtx ctx = detail::MoeArenaTransitionAccess::make(*this);

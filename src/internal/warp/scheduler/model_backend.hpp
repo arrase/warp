@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
+#include <utility>
 #include <vector>
 
 #if defined(__CUDACC__) || defined(WARP_KERNELS_CUDA_API)
@@ -29,6 +31,12 @@ struct RunnerTraceHooks {
 
 #if defined(__CUDACC__) || defined(WARP_KERNELS_CUDA_API)
 
+struct EncodedMediaScatter {
+    int32_t token_offset = 0;     // absolute prompt token offset
+    int32_t token_count = 0;      // N_i encoded tokens
+    size_t embed_row_offset = 0U; // row offset inside backend's encoded media buffer
+};
+
 struct PrefillRunArgs {
     const int32_t* d_token_ids = nullptr;
     const int32_t* d_positions = nullptr;
@@ -45,6 +53,8 @@ struct PrefillRunArgs {
     int kv_len_after = 0;
     float* d_residual_out_optional = nullptr;
     const RunnerTraceHooks* trace_hooks = nullptr;
+    uint64_t request_id = 0ULL;
+    std::span<const attn::AttnBidirSpan> bidir_spans;
 };
 
 struct DecodeRunArgs {
@@ -80,6 +90,8 @@ struct BackendMemoryStats {
     uint64_t persistent_scratch_bytes = 0ULL;
     uint64_t vram_moe_bytes = 0ULL;
     uint64_t vram_drafter_bytes = 0ULL;
+    uint64_t vram_vision_bytes = 0ULL;
+    uint64_t pinned_vision_bytes = 0ULL;
     uint32_t moe_hot_experts = 0U;
     uint32_t moe_total_experts = 0U;
 };
@@ -168,7 +180,30 @@ class PipeAModelBackend {
         return WARP_OK;
     }
     [[nodiscard]] virtual warp::MoeArena* moe_arena() noexcept { return nullptr; }
+    [[nodiscard]] virtual size_t restore_borrowed_moe_pages(size_t max_pages) {
+        (void)max_pages;
+        return 0U;
+    }
     virtual void fill_moe_metrics(EngineMetrics& out) const noexcept { (void)out; }
+    [[nodiscard]] virtual VisionCapabilities vision_capabilities() const noexcept { return {}; }
+    [[nodiscard]] virtual std::vector<std::pair<int32_t, int32_t>>
+    suffix_drafter_ignored_token_ranges() const {
+        return {};
+    }
+    // Encodes all uncached media spans for `request_id` before text prefill begins and accumulates
+    // vision telemetry into `metrics_out`. Implementations must finish reading every span's
+    // `host_bytes` before returning WARP_OK so the scheduler can immediately invoke
+    // `on_media_consumed()` and release host staging memory.
+    [[nodiscard]] virtual warp_status_t
+    encode_request_media(uint64_t request_id, std::span<const MediaSpanDesc> media_spans,
+                         VisionMetrics& metrics_out, cudaStream_t stream) {
+        (void)request_id;
+        (void)media_spans;
+        (void)metrics_out;
+        (void)stream;
+        return WARP_ERR_UNSUPPORTED;
+    }
+    virtual void release_request_media(uint64_t request_id) noexcept { (void)request_id; }
 
   protected:
     PipeAModelBackend() = default;

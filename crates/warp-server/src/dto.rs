@@ -4,7 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use warp_ffi::sys;
 use warp_security::ApiError;
 use warp_tokenizer::gemma4::{
-    ChatMessage, MessageContent, ResponseFormat, ToolChoice, ToolDefinition,
+    ChatMessage, ContentPart, MessageContent, ResponseFormat, ToolChoice, ToolDefinition,
 };
 use warp_tokenizer::qwen35::ClassifyMode;
 
@@ -350,6 +350,17 @@ impl ChatCompletionRequest {
     }
 
     #[must_use]
+    pub fn has_image_parts(&self) -> bool {
+        self.messages.iter().any(|msg| {
+            matches!(
+                &msg.content,
+                Some(MessageContent::Parts(parts))
+                    if parts.iter().any(|part| part.kind == "image_url")
+            )
+        })
+    }
+
+    #[must_use]
     pub fn approx_input_bytes(&self) -> usize {
         let mut total = 0usize;
         for msg in &self.messages {
@@ -362,6 +373,9 @@ impl ChatCompletionRequest {
                             total += part.kind.len();
                             if let Some(text) = &part.text {
                                 total += text.len();
+                            }
+                            if let Some(image_url) = &part.image_url {
+                                total += image_url.url.len();
                             }
                         }
                     }
@@ -399,6 +413,50 @@ pub struct ValidatedRequestParams {
     pub include_usage: bool,
 }
 
+fn validate_content_part(role: &str, part: &ContentPart) -> Result<(), ApiError> {
+    match part.kind.as_str() {
+        "text" => {
+            if part.text.is_none() {
+                return Err(ApiError::bad_request_param(
+                    "text content part requires a 'text' string",
+                    "messages",
+                    "invalid_content_part",
+                ));
+            }
+        }
+        "image_url" => {
+            if role != "user" && role != "tool" {
+                return Err(ApiError::bad_request_param(
+                    format!("content part type 'image_url' is not supported for role '{role}'"),
+                    "messages",
+                    "unsupported_content_part",
+                ));
+            }
+            let has_url = part
+                .image_url
+                .as_ref()
+                .is_some_and(|img| !img.url.trim().is_empty());
+            if !has_url {
+                return Err(ApiError::bad_request_param(
+                    "image_url content part requires a non-empty 'image_url.url' string",
+                    "messages",
+                    "invalid_content_part",
+                ));
+            }
+        }
+        other => {
+            return Err(ApiError::bad_request_param(
+                format!(
+                    "unsupported content part type '{other}': only 'text' and 'image_url' are supported"
+                ),
+                "messages",
+                "unsupported_content_part",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_messages(messages: &[ChatMessage]) -> Result<(), ApiError> {
     for msg in messages {
         match msg.role.as_str() {
@@ -411,25 +469,16 @@ fn validate_messages(messages: &[ChatMessage]) -> Result<(), ApiError> {
                 ));
             }
         }
+        if msg.role != "assistant" && msg.tool_calls.as_deref().is_some_and(|tc| !tc.is_empty()) {
+            return Err(ApiError::bad_request_param(
+                format!("tool_calls is not supported for role '{}'", msg.role),
+                "messages",
+                "invalid_tool_calls",
+            ));
+        }
         if let Some(MessageContent::Parts(parts)) = &msg.content {
             for part in parts {
-                if part.kind != "text" {
-                    return Err(ApiError::bad_request_param(
-                        format!(
-                            "unsupported content part type '{}': multimodal inputs are not supported in v0.1",
-                            part.kind
-                        ),
-                        "messages",
-                        "unsupported_content_part",
-                    ));
-                }
-                if part.text.is_none() {
-                    return Err(ApiError::bad_request_param(
-                        "text content part requires a 'text' string",
-                        "messages",
-                        "invalid_content_part",
-                    ));
-                }
+                validate_content_part(&msg.role, part)?;
             }
         }
     }

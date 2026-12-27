@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gemma4_vit/gemma4_vit.hpp"
 #include "warp/attn/attn_types.hpp"
 #include "warp/core/pipeline_a_runtime.hpp"
 #include "warp/cublaslt_executor.hpp"
@@ -79,6 +80,28 @@ struct LayerSchedule {
     std::vector<int> group_index;
 };
 
+inline constexpr size_t kMaxChunkBidirSpans = 64U;
+inline constexpr uint64_t kVisionEmbedArenaVaBytes = 32ULL * kMiB;
+
+struct Gemma4_26bVisionConfig {
+    bool present = false;
+    encoders::gemma4_vit::Gemma4ViTConfig vit{};
+    int32_t hidden_size = 1152;
+    int32_t num_heads = 16;
+    int32_t num_kv_heads = 16;
+    int32_t head_dim = 72;
+    int32_t position_embedding_size = 10240;
+    bool standardize = true;
+    bool use_clipped_linears = false;
+    int32_t boi_token_id = 255999;
+    int32_t image_token_id = 258880;
+    int32_t eoi_token_id = 258882;
+    uint64_t non_layer_bytes = 0ULL;
+    uint64_t max_layer_bytes = 0ULL;
+    std::vector<uint64_t> layer_offsets;
+    std::vector<uint64_t> layer_sizes;
+};
+
 struct Gemma4_26bConfig {
     std::string model_id;
     ModelDims dims{};
@@ -96,6 +119,7 @@ struct Gemma4_26bConfig {
     NormEmbedConfig norm{};
     LayerSchedule layers{};
     sampling::ReasoningDialect dialect{};
+    Gemma4_26bVisionConfig vision{};
 };
 
 [[nodiscard]] Result<Gemma4_26bConfig> parse_gemma4_26b_config(std::string_view meta_json_text,
@@ -162,8 +186,11 @@ class Gemma4_26bWeights {
     struct Arenas {
         VirtualArena dense_arena;
         VirtualArena embed_vram_arena;
+        VirtualArena vision_vram_arena;
+        VirtualArena vision_embed_arena;
         PinnedWarpArena embed_pinned_arena;
         PinnedWarpArena experts_pinned_arena;
+        PinnedWarpArena vision_pinned_arena;
         KvArena swa_kv_arena;
         KvArena global_kv_arena;
 
@@ -176,6 +203,7 @@ class Gemma4_26bWeights {
         ScopedPersistentScratch d_stream_ptrs_scratch;
         ScopedPersistentScratch d_tma_bank_scratch;
         ScopedPersistentScratch d_tma_slots_scratch;
+        ScopedPersistentScratch d_bidir_spans_scratch;
     };
 
     struct ModelMeta {
@@ -221,6 +249,16 @@ class Gemma4_26bWeights {
         bool is_hybrid_elastic = true;
     };
 
+    struct VisionState {
+        warp_vision_mode_t mode = WARP_VISION_MODE_DISABLED;
+        encoders::gemma4_vit::VisionWeightSource weight_source{};
+        attn::AttnBidirSpan* d_bidir_spans = nullptr;
+        uint64_t section_offset = 0ULL;
+        uint64_t section_size = 0ULL;
+        bool vit_prepared = false;
+        bool moe_restore_failed = false;
+    };
+
     [[nodiscard]] static Result<std::unique_ptr<Gemma4_26bWeights>>
     load(const Gemma4_26bOptions& options);
 
@@ -239,8 +277,22 @@ class Gemma4_26bWeights {
     [[nodiscard]] const Arenas& arenas() const noexcept { return arenas_; }
     [[nodiscard]] MoeState& moe() noexcept { return moe_; }
     [[nodiscard]] const MoeState& moe() const noexcept { return moe_; }
+    [[nodiscard]] VisionState& vision() noexcept { return vision_; }
+    [[nodiscard]] const VisionState& vision() const noexcept { return vision_; }
 
-    // MoE residency, streams, and persistent metadata views.
+    [[nodiscard]] bool has_vision_weights() const noexcept { return meta_.config.vision.present; }
+    [[nodiscard]] bool vision_enabled() const noexcept {
+        return meta_.config.vision.present && vision_.mode != WARP_VISION_MODE_DISABLED;
+    }
+    [[nodiscard]] uint64_t vram_vision_bytes() const noexcept;
+    [[nodiscard]] uint64_t pinned_vision_bytes() const noexcept;
+    [[nodiscard]] size_t restore_borrowed_moe_pages(size_t max_pages);
+    [[nodiscard]] warp_status_t verify_full_resident_moe() const noexcept;
+    [[nodiscard]] warp_status_t ensure_vit_prepared(cudaStream_t stream);
+    [[nodiscard]] warp_status_t set_vision_mode(warp_vision_mode_t target_mode,
+                                                bool is_parked = false);
+
+    // MoE residency base pointer.
     [[nodiscard]] const void* va_moe_base() const noexcept {
         if (!moe_.moe_arena) {
             return nullptr;
@@ -249,41 +301,16 @@ class Gemma4_26bWeights {
         return reinterpret_cast<const void*>(
             static_cast<uintptr_t>(moe_.moe_arena->virtual_arena().base_va()));
     }
-    [[nodiscard]] const int32_t* d_expert_slot_layer(int layer) const noexcept {
-        return moe_.d_expert_slot +
-               (static_cast<size_t>(layer) * static_cast<size_t>(meta_.config.dims.num_experts));
-    }
-    [[nodiscard]] uint32_t* d_online_counts_layer(int layer) const noexcept {
-        return moe_.d_online_counts +
-               (static_cast<size_t>(layer) * static_cast<size_t>(meta_.config.dims.num_experts));
-    }
-    [[nodiscard]] const void** d_stream_ptrs_bank(uint32_t bank) const noexcept {
-        return moe_.d_stream_ptrs +
-               (static_cast<size_t>(bank) * static_cast<size_t>(meta_.config.dims.num_experts));
-    }
-    [[nodiscard]] kernels::MoeInt4SlotTmaDescs* d_tma_bank(uint32_t bank) const noexcept {
-        return moe_.d_tma_bank +
-               (static_cast<size_t>(bank) * static_cast<size_t>(meta_.config.dims.num_experts));
-    }
-    [[nodiscard]] kernels::CpuMoeLayerView cpu_layer_view(int layer) const noexcept {
-        return kernels::CpuMoeLayerView{
-            .layout = meta_.moe_blob_layout,
-            .host_experts_base =
-                moe_.moe_arena ? moe_.moe_arena->host_expert_ptr(static_cast<uint32_t>(layer), 0U)
-                               : nullptr,
-            .host_experts_scales = nullptr,
-        };
-    }
 
     // Returns fixed VRAM arenas only (dense + optional VRAM embed); NEVER VA_MoE (avoids double
     // parking Phase 14 Gate A CudaPinned host experts).
     [[nodiscard]] std::vector<VirtualArena*> weight_arenas();
     [[nodiscard]] uint64_t persistent_scratch_bytes() const noexcept;
-    [[nodiscard]] warp_status_t reconfigure(int new_max_context_tokens, size_t new_swa_max_pages,
-                                            size_t new_global_max_pages,
-                                            int new_max_chunk_tokens = 0,
-                                            size_t new_moe_max_pages = 0U,
-                                            uint64_t new_moe_vram_budget_bytes = 0ULL);
+    [[nodiscard]] warp_status_t
+    reconfigure(int new_max_context_tokens, size_t new_swa_max_pages, size_t new_global_max_pages,
+                int new_max_chunk_tokens = 0, size_t new_moe_max_pages = 0U,
+                uint64_t new_moe_vram_budget_bytes = 0ULL,
+                warp_vision_mode_t new_vision_mode = WARP_VISION_MODE_AUTO, bool is_parked = false);
     void on_weights_parked() noexcept;
     [[nodiscard]] warp_status_t on_weights_reactivated() noexcept;
 
@@ -295,7 +322,8 @@ class Gemma4_26bWeights {
 
   private:
     // Teardown order (reverse of declaration, after ~Gemma4_26bWeights resets moe_.moe_arena and
-    // copy_stream): moe_ -> tensors_ -> meta_ -> arenas_ -> direct_loader_ctx_ -> warp_file_.
+    // copy_stream): vision_ -> moe_ -> tensors_ -> meta_ -> arenas_ -> direct_loader_ctx_ ->
+    // warp_file_.
     core::PipelineARuntime* runtime_ = nullptr;
     WarpFile warp_file_;
     std::unique_ptr<DirectExpertsLoaderCtx> direct_loader_ctx_;
@@ -303,6 +331,7 @@ class Gemma4_26bWeights {
     ModelMeta meta_;
     TensorViews tensors_;
     MoeState moe_;
+    VisionState vision_;
 };
 
 } // namespace warp::models::gemma4_26b

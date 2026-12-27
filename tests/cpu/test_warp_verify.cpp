@@ -1659,5 +1659,252 @@ TEST(WarpVerifyDrafterMtpTest, RejectsInvalidDrafterMetadataAndTensorIndexEntrie
     });
 }
 
+void write_synthetic_vision_warp_fixture(const std::filesystem::path& path) {
+    constexpr uint64_t kVisHidden = 64U;
+    constexpr uint64_t kVisInter = 128U;
+    constexpr uint64_t kVisHeadDim = 16U;
+    constexpr uint64_t kVisPatchDim = 48U;
+    constexpr uint64_t kVisPosSize = 32U;
+    constexpr uint64_t kTextHidden = 128U;
+
+    WarpTensorIndex idx;
+    idx.schema_version = 1U;
+    std::vector<std::byte> vis_payload;
+
+    auto append_bf16 = [&](std::string name, std::vector<uint64_t> shape,
+                           std::vector<WarpFusedSlice> slices = {}) {
+        const uint64_t off = round_up_u64(vis_payload.size(), kWarpPlaneAlign);
+        vis_payload.resize(static_cast<size_t>(off), std::byte{0});
+        uint64_t numel = 1ULL;
+        for (uint64_t d : shape) {
+            numel *= d;
+        }
+        const uint64_t nbytes = numel * sizeof(uint16_t);
+        const uint16_t one_bf16 = f32_to_bf16(1.0F);
+        const size_t start = vis_payload.size();
+        vis_payload.resize(start + static_cast<size_t>(nbytes));
+        for (uint64_t i = 0ULL; i < numel; ++i) {
+            std::memcpy(vis_payload.data() + start + (i * sizeof(uint16_t)), &one_bf16,
+                        sizeof(one_bf16));
+        }
+        WarpTensorDesc d;
+        d.name = std::move(name);
+        d.section = std::string(kSectionVision);
+        d.codec = WarpCodec::BF16;
+        d.shape = std::move(shape);
+        d.data_offset = off;
+        d.data_size = nbytes;
+        d.fused_slices = std::move(slices);
+        idx.tensors.push_back(std::move(d));
+    };
+
+    append_bf16("model.vision_tower.patch_embedder.input_proj.weight", {kVisHidden, kVisPatchDim});
+    append_bf16("model.vision_tower.patch_embedder.position_embedding_table",
+                {2U, kVisPosSize, kVisHidden});
+    append_bf16("model.vision_tower.std_bias", {kVisHidden});
+    append_bf16("model.vision_tower.std_scale", {kVisHidden});
+    append_bf16("model.embed_vision.embedding_projection.weight", {kTextHidden, kVisHidden});
+    const uint64_t non_layer_bytes = round_up_u64(vis_payload.size(), kWarpPlaneAlign);
+    vis_payload.resize(static_cast<size_t>(non_layer_bytes), std::byte{0});
+
+    const uint64_t layer0_off = vis_payload.size();
+    const std::string p = "model.vision_tower.encoder.layers.0.";
+    append_bf16(p + "input_layernorm.weight", {kVisHidden});
+    append_bf16(p + "self_attn.qkv_proj.weight", {kVisHidden * 3U, kVisHidden},
+                {{"q_proj", kVisHidden}, {"k_proj", kVisHidden}, {"v_proj", kVisHidden}});
+    append_bf16(p + "self_attn.q_norm.weight", {kVisHeadDim});
+    append_bf16(p + "self_attn.k_norm.weight", {kVisHeadDim});
+    append_bf16(p + "self_attn.o_proj.weight", {kVisHidden, kVisHidden});
+    append_bf16(p + "post_attention_layernorm.weight", {kVisHidden});
+    append_bf16(p + "pre_feedforward_layernorm.weight", {kVisHidden});
+    append_bf16(p + "mlp.gate_up_proj.weight", {kVisInter * 2U, kVisHidden},
+                {{"gate_proj", kVisInter}, {"up_proj", kVisInter}});
+    append_bf16(p + "mlp.down_proj.weight", {kVisHidden, kVisInter});
+    append_bf16(p + "post_feedforward_layernorm.weight", {kVisHidden});
+    const uint64_t layer0_end = round_up_u64(vis_payload.size(), kWarpPlaneAlign);
+    vis_payload.resize(static_cast<size_t>(layer0_end), std::byte{0});
+    const uint64_t layer0_size = layer0_end - layer0_off;
+
+    const std::string tok_json = R"({"version":"1.0"})";
+    const std::string idx_text = serialize_tensor_index(idx);
+    const nlohmann::json meta_doc{
+        {"schema_version", 1},
+        {"model_id", "gemma4:26b-vis-verify-test"},
+        {"arch", "gemma4"},
+        {"pipeline", "A"},
+        {"modalities", nlohmann::json::array({"text", "image"})},
+        {"capabilities", {{"chat", true}, {"vision", true}, {"moe", false}}},
+        {"footprint",
+         {
+             {"meta", 0ULL},
+             {"tokenizer", static_cast<uint64_t>(tok_json.size())},
+             {"tensors.index", static_cast<uint64_t>(idx_text.size())},
+             {std::string(kSectionVision), static_cast<uint64_t>(vis_payload.size())},
+         }},
+        {"vision_config",
+         {
+             {"num_layers", 1U},
+             {"hidden_size", kVisHidden},
+             {"num_heads", 4U},
+             {"head_dim", kVisHeadDim},
+             {"intermediate_size", kVisInter},
+             {"patch_size", 4U},
+             {"pooling_kernel_size", 2U},
+             {"max_soft_tokens", 16U},
+             {"rope_theta", 100.0},
+             {"standardize", true},
+             {"use_clipped_linears", false},
+             {"vision_out_dim", kTextHidden},
+             {"boi_token_id", 255999U},
+             {"image_token_id", 258880U},
+             {"eoi_token_id", 258882U},
+             {"fused_projections", true},
+             {"non_layer_bytes", non_layer_bytes},
+             {"layer_offsets", nlohmann::json::array({layer0_off})},
+             {"layer_sizes", nlohmann::json::array({layer0_size})},
+             {"max_layer_bytes", layer0_size},
+         }},
+    };
+    const std::string meta_text = serialize_meta_converged(meta_doc);
+
+    auto w = WarpWriter::create(path, WarpArchId::GEMMA4);
+    ASSERT_TRUE(w.ok()) << w.error;
+    ASSERT_TRUE(
+        w.value
+            ->write_section("meta", kWarpAlign4K, std::as_bytes(std::span<const char>(meta_text)))
+            .ok());
+    ASSERT_TRUE(w.value
+                    ->write_section("tokenizer", kWarpAlign4K,
+                                    std::as_bytes(std::span<const char>(tok_json)))
+                    .ok());
+    ASSERT_TRUE(w.value
+                    ->write_section("tensors.index", kWarpAlign4K,
+                                    std::as_bytes(std::span<const char>(idx_text)))
+                    .ok());
+    ASSERT_TRUE(w.value->write_section(kSectionVision, kWarpAlign2M, vis_payload).ok());
+    ASSERT_TRUE(w.value->finalize().ok());
+}
+
+TEST(WarpVerifyVisionTest, AuditsVisionAlignmentSha256NonFiniteBf16AndMissingTensors) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    const auto base_warp = tmp.path / "vision_fused_valid.warp";
+    write_synthetic_vision_warp_fixture(base_warp);
+    ASSERT_TRUE(verify_warp_file(base_warp, VerifyOptions{.quick = true}).valid);
+    ASSERT_TRUE(verify_warp_file(base_warp, VerifyOptions{.quick = false}).valid);
+
+    auto wf_res = WarpFile::open(base_warp);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    const WarpFile& wf = *wf_res.value;
+    const SectionEntry* vis_sec = wf.find_section(kSectionVision);
+    ASSERT_NE(vis_sec, nullptr);
+    auto orig_vis_res = wf.read_section_bytes(kSectionVision);
+    ASSERT_TRUE(orig_vis_res.ok()) << orig_vis_res.error;
+    auto idx_res = wf.load_tensor_index();
+    ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+
+    // 1. Red control: tampered vision payload bit-flip -> passes open & quick, FAILS full SHA-256.
+    {
+        const auto p = tmp.path / "vision_tampered_sha.warp";
+        std::filesystem::copy_file(base_warp, p);
+        std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        f.seekg(static_cast<std::streamoff>(vis_sec->offset));
+        char b = 0;
+        f.read(&b, 1);
+        b ^= 0x01;
+        f.seekp(static_cast<std::streamoff>(vis_sec->offset));
+        f.write(&b, 1);
+        f.close();
+
+        EXPECT_TRUE(WarpFile::open(p).ok());
+        EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("SHA-256 mismatch"), std::string::npos) << full.errors[0];
+    }
+
+    // 2. Red control: NaN and +Inf BF16 inside vision (with recomputed valid SHA-256) ->
+    //    passes quick, FAILS full non-finite BF16 scan!
+    const WarpTensorDesc* emb_vis =
+        idx_res.value->find("model.embed_vision.embedding_projection.weight");
+    ASSERT_NE(emb_vis, nullptr);
+    for (const uint16_t bad_bf16 : {uint16_t{0x7FC0U}, uint16_t{0x7F80U}}) {
+        std::vector<std::byte> bad_vis = *orig_vis_res.value;
+        std::memcpy(bad_vis.data() + emb_vis->data_offset, &bad_bf16, sizeof(bad_bf16));
+        const auto p = tmp.path / ("vision_nonfinite_" + std::to_string(bad_bf16) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, kSectionVision, bad_vis);
+
+        EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("non-finite BF16"), std::string::npos) << full.errors[0];
+        EXPECT_NE(full.errors[0].find("embedding_projection.weight"), std::string::npos)
+            << full.errors[0];
+    }
+
+    // 3. Red control: missing model.embed_vision.embedding_projection.weight in tensors.index.
+    {
+        auto idx_text = wf.read_section_text("tensors.index");
+        ASSERT_TRUE(idx_text.ok()) << idx_text.error;
+        nlohmann::json idx_doc = nlohmann::json::parse(*idx_text.value);
+        filter_index_tensors_out(idx_doc, "name", "model.embed_vision.embedding_projection.weight");
+        const std::string text = idx_doc.dump(2) + "\n";
+        const auto p = tmp.path / "vision_missing_embed_tensor.warp";
+        rewrite_warp_replacing_section(base_warp, p, "tensors.index",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("missing required tensor"), std::string::npos)
+            << rep.errors[0];
+    }
+
+    // 4. Red control: ALIGN_4K vision section rejected.
+    {
+        const auto p = tmp.path / "vision_align4k.warp";
+        auto w = WarpWriter::create(p, WarpArchId::GEMMA4);
+        ASSERT_TRUE(w.ok()) << w.error;
+        const std::vector<std::byte> payload(kWarpAlign4K, std::byte{0x00});
+        ASSERT_TRUE(w.value->write_section(kSectionVision, kWarpAlign4K, payload).ok());
+        ASSERT_TRUE(w.value->finalize().ok());
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("ALIGN_2M"), std::string::npos) << rep.errors[0];
+    }
+
+    // 5. Red controls on meta vision fields (capabilities.vision=false, missing 'image' modality,
+    //    bad max_layer_bytes).
+    auto meta_text = wf.read_section_text("meta");
+    ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+    const nlohmann::json base_meta = nlohmann::json::parse(*meta_text.value);
+    auto run_bad_vis_meta = [&](std::string_view tag, std::string_view expected_substr,
+                                const std::function<void(nlohmann::json&)>& mut) {
+        nlohmann::json m = base_meta;
+        mut(m);
+        const std::string text = serialize_meta_converged(std::move(m));
+        const auto p = tmp.path / ("vision_bad_meta_" + std::string(tag) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, "meta",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid) << tag;
+        ASSERT_FALSE(rep.errors.empty()) << tag;
+        EXPECT_NE(rep.errors[0].find(expected_substr), std::string::npos)
+            << tag << ": " << rep.errors[0];
+    };
+
+    run_bad_vis_meta("caps_false", "capabilities.vision",
+                     [](nlohmann::json& m) { m["capabilities"]["vision"] = false; });
+    run_bad_vis_meta("missing_image_mod", "modalities must include 'image'",
+                     [](nlohmann::json& m) { m["modalities"] = nlohmann::json::array({"text"}); });
+    run_bad_vis_meta("bad_max_layer", "max_layer_bytes",
+                     [](nlohmann::json& m) { m["vision_config"]["max_layer_bytes"] = 256ULL; });
+    run_bad_vis_meta("unfused_projs", "fused_projections must be true",
+                     [](nlohmann::json& m) { m["vision_config"]["fused_projections"] = false; });
+}
+
 } // namespace
 } // namespace warp

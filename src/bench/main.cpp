@@ -105,6 +105,14 @@ warp::BenchResult run_selected_bench(const warp::BenchCliOptions& opts) {
             .m_values = {},
         });
     }
+    if (opts.suite == "vision") {
+        return warp::run_vision_bench(warp::VisionBenchOptions{
+            .file_path = opts.file_path,
+            .device_index = opts.device_index,
+            .warmup = opts.warmup,
+            .iters = opts.iters,
+        });
+    }
     return warp::run_io_bench(warp::IoBenchOptions{
         .file_path = opts.file_path,
         .device_index = opts.device_index,

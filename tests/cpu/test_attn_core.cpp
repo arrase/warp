@@ -684,10 +684,28 @@ TEST(AttnCoreTest, ActiveFlopsAndDecodeActiveBytes) {
 }
 
 TEST(AttnCoreTest, NonPagedConfigAndCuSeqlensValidation) {
-    EXPECT_TRUE(is_supported_phase11_nonpaged_head_dim(256));
-    for (const int hd : {-256, 0, 64, 72, 80, 128, 512}) {
+    for (const int hd : {64, 80, 256}) {
+        EXPECT_TRUE(is_supported_phase11_nonpaged_head_dim(hd)) << "hd=" << hd;
+    }
+    for (const int hd : {-256, 0, 32, 72, 96, 128, 512}) {
         EXPECT_FALSE(is_supported_phase11_nonpaged_head_dim(hd)) << "hd=" << hd;
     }
+
+    // Non-paged unpadded store epilogue support matrix.
+    EXPECT_TRUE(is_supported_nonpaged_unpad_head_dim(64, 0));
+    EXPECT_TRUE(is_supported_nonpaged_unpad_head_dim(64, 64));
+    EXPECT_FALSE(is_supported_nonpaged_unpad_head_dim(64, 72));
+    EXPECT_TRUE(is_supported_nonpaged_unpad_head_dim(80, 0));
+    EXPECT_TRUE(is_supported_nonpaged_unpad_head_dim(80, 80));
+    EXPECT_TRUE(is_supported_nonpaged_unpad_head_dim(80, 72));
+    EXPECT_FALSE(is_supported_nonpaged_unpad_head_dim(80, 64));
+    EXPECT_FALSE(is_supported_nonpaged_unpad_head_dim(80, 88));
+    EXPECT_FALSE(is_supported_nonpaged_unpad_head_dim(80, -1));
+    EXPECT_TRUE(is_supported_nonpaged_unpad_head_dim(256, 0));
+    EXPECT_TRUE(is_supported_nonpaged_unpad_head_dim(256, 256));
+    EXPECT_FALSE(is_supported_nonpaged_unpad_head_dim(256, 72));
+    EXPECT_FALSE(is_supported_nonpaged_unpad_head_dim(128, 0));
+    EXPECT_FALSE(is_supported_nonpaged_unpad_head_dim(72, 72));
 
     const AttnNonPagedConfig base{
         .n_head = 16,
@@ -697,6 +715,24 @@ TEST(AttnCoreTest, NonPagedConfigAndCuSeqlensValidation) {
         .mask = AttnNonPagedMask::BidirectionalVarlen,
     };
     EXPECT_EQ(validate_attn_nonpaged_config(base), WARP_OK);
+
+    const AttnNonPagedConfig hd80_unit_scale{
+        .n_head = 16,
+        .n_kv = 16,
+        .head_dim = 80,
+        .attn_scale = 1.0F,
+        .mask = AttnNonPagedMask::BidirectionalVarlen,
+    };
+    EXPECT_EQ(validate_attn_nonpaged_config(hd80_unit_scale), WARP_OK);
+
+    const AttnNonPagedConfig hd64_cfg{
+        .n_head = 12,
+        .n_kv = 12,
+        .head_dim = 64,
+        .attn_scale = 1.0F,
+        .mask = AttnNonPagedMask::BidirectionalVarlen,
+    };
+    EXPECT_EQ(validate_attn_nonpaged_config(hd64_cfg), WARP_OK);
 
     AttnNonPagedConfig iso = base;
     iso.mask = AttnNonPagedMask::IsolatedQuestions;
@@ -1030,6 +1066,74 @@ TEST(AttnCoreTest, IsolatedQuestionsTilePlannerFullPruneAndChunked) {
               WARP_ERR_INVALID_ARG);
     EXPECT_DOUBLE_EQ(attn_isolated_active_flops(16, 256, unit_offs, seg_lens, kTotalK, bad_q_oob),
                      0.0);
+}
+
+TEST(AttnCoreTest, NonPagedTileOffsetSliceValidation) {
+    const std::array<int32_t, 4> cu_seqlens{0, 630, 1260, 3780};
+    std::vector<AttnNonPagedQTileDesc> tiles;
+    ASSERT_EQ(build_nonpaged_varlen_q_tiles(cu_seqlens, cu_seqlens, 3780, 3780, tiles), WARP_OK);
+    // 630 -> 10 tiles, 630 -> 10 tiles, 2520 -> 40 tiles => 60 tiles total.
+    ASSERT_EQ(tiles.size(), 60U);
+    const auto total_tiles = static_cast<int>(tiles.size());
+
+    // Cooperative sub-range slicing conserves exact active FLOPs.
+    constexpr std::array<std::pair<int, int>, 3> kSlices{{{0, 13}, {13, 24}, {37, 23}}};
+    double sliced_flops = 0.0;
+    for (const auto& [offset, count] : kSlices) {
+        EXPECT_EQ(validate_nonpaged_tile_slice(total_tiles, offset, count), WARP_OK);
+        const std::span<const AttnNonPagedQTileDesc> sub(tiles.data() + offset,
+                                                         static_cast<size_t>(count));
+        sliced_flops += attn_nonpaged_tiles_active_flops(16, 80, sub);
+    }
+    EXPECT_DOUBLE_EQ(sliced_flops, attn_nonpaged_tiles_active_flops(16, 80, tiles));
+
+    // Boundary and negative / overflow rejections.
+    EXPECT_EQ(validate_nonpaged_tile_slice(0, 0, 1), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(validate_nonpaged_tile_slice(-1, 0, 1), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(validate_nonpaged_tile_slice(total_tiles, -1, 1), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(validate_nonpaged_tile_slice(total_tiles, 0, 0), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(validate_nonpaged_tile_slice(total_tiles, 0, -4), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(validate_nonpaged_tile_slice(total_tiles, total_tiles, 1), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(validate_nonpaged_tile_slice(total_tiles, total_tiles - 1, 2), WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(validate_nonpaged_tile_slice(total_tiles, 1, std::numeric_limits<int>::max()),
+              WARP_ERR_INVALID_ARG);
+}
+
+TEST(AttnCoreTest, AttnBidirSpanValidation) {
+    static_assert(sizeof(AttnBidirSpan) == 8U);
+
+    // Empty spans are valid for any non-negative kv_len.
+    EXPECT_EQ(validate_attn_bidir_spans({}, 0), WARP_OK);
+    EXPECT_EQ(validate_attn_bidir_spans({}, 1024), WARP_OK);
+    EXPECT_EQ(validate_attn_bidir_spans({}, -1), WARP_ERR_INVALID_ARG);
+
+    // Single image span, multi-image separated spans, and adjacent disjoint spans.
+    const std::array<AttnBidirSpan, 1> single{{{20, 300}}};
+    EXPECT_EQ(validate_attn_bidir_spans(single, 300), WARP_OK);
+    EXPECT_EQ(validate_attn_bidir_spans(single, 512), WARP_OK);
+    EXPECT_EQ(validate_attn_bidir_spans(single, 299), WARP_ERR_INVALID_ARG);
+
+    const std::array<AttnBidirSpan, 2> multi{{{15, 295}, {335, 615}}};
+    EXPECT_EQ(validate_attn_bidir_spans(multi, 640), WARP_OK);
+
+    const std::array<AttnBidirSpan, 2> adjacent{{{0, 64}, {64, 128}}};
+    EXPECT_EQ(validate_attn_bidir_spans(adjacent, 128), WARP_OK);
+
+    // Negative red-controls: negative start, empty, inverted, overlapping, unsorted, past kv_len.
+    const std::array<AttnBidirSpan, 1> neg_start{{{-1, 10}}};
+    EXPECT_EQ(validate_attn_bidir_spans(neg_start, 64), WARP_ERR_INVALID_ARG);
+
+    const std::array<AttnBidirSpan, 1> empty_span{{{10, 10}}};
+    EXPECT_EQ(validate_attn_bidir_spans(empty_span, 64), WARP_ERR_INVALID_ARG);
+
+    const std::array<AttnBidirSpan, 1> inverted_span{{{20, 10}}};
+    EXPECT_EQ(validate_attn_bidir_spans(inverted_span, 64), WARP_ERR_INVALID_ARG);
+
+    const std::array<AttnBidirSpan, 2> overlapping{{{10, 50}, {49, 80}}};
+    EXPECT_EQ(validate_attn_bidir_spans(overlapping, 128), WARP_ERR_INVALID_ARG);
+
+    const std::array<AttnBidirSpan, 2> unsorted{{{50, 80}, {10, 40}}};
+    EXPECT_EQ(validate_attn_bidir_spans(unsorted, 128), WARP_ERR_INVALID_ARG);
 }
 
 } // namespace

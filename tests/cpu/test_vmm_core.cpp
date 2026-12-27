@@ -338,6 +338,31 @@ TEST(VmmCoreScopedEncoderBorrowTest, SuccessMoveAndOomRollbackZeroLeaks) {
         EXPECT_EQ(ScopedEncoderBorrow::acquire(scratch, 0U, 0U).status, WARP_ERR_INVALID_ARG);
         EXPECT_EQ(ScopedEncoderBorrow::acquire(scratch, 8U, 1U).status, WARP_ERR_INVALID_ARG);
         EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+
+        // 5. Auto-allocated ScopedEncoderBorrow::acquire_auto picks disjoint ranges and rolls back
+        // reservations cleanly on failure.
+        {
+            auto auto_a = ScopedEncoderBorrow::acquire_auto(scratch, 3U);
+            ASSERT_TRUE(auto_a.ok()) << auto_a.error;
+            EXPECT_EQ(auto_a.value->rel_start_page(), 0U);
+            EXPECT_EQ(auto_a.value->page_count(), 3U);
+            EXPECT_EQ(auto_a.value->base_va(), scratch.encoder_base_va());
+
+            auto auto_b = ScopedEncoderBorrow::acquire_auto(scratch, 2U);
+            ASSERT_TRUE(auto_b.ok()) << auto_b.error;
+            EXPECT_EQ(auto_b.value->rel_start_page(), 3U);
+            EXPECT_EQ(auto_b.value->page_count(), 2U);
+            EXPECT_EQ(auto_b.value->base_va(), scratch.encoder_base_va() + (3ULL * kVmmPageBytes));
+            EXPECT_EQ(scratch.encoder_mapped_pages(), 5U);
+
+            // Exceeding remaining contiguous slots fails without leaking reservations.
+            EXPECT_EQ(ScopedEncoderBorrow::acquire_auto(scratch, 4U).status, WARP_REFUSED_CAPACITY);
+            EXPECT_EQ(ScopedEncoderBorrow::acquire_auto(scratch, 0U).status, WARP_ERR_INVALID_ARG);
+            EXPECT_EQ(ScopedEncoderBorrow::acquire_auto(scratch, 9U).status, WARP_ERR_INVALID_ARG);
+            EXPECT_EQ(scratch.encoder_mapped_pages(), 5U);
+        }
+        EXPECT_EQ(scratch.encoder_mapped_pages(), 0U);
+        EXPECT_EQ(res->in_use_pages(), 4U);
     }
     driver.expect_zero_leaks();
 }

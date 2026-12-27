@@ -22,6 +22,7 @@ extern "C" {
 #define WARP_MAX_TOP_LOGPROBS 20U
 #define WARP_EVENT_SIZE_BYTES 64U
 #define WARP_CLASSIFY_PAYLOAD_MAGIC 0x57434C53U
+#define WARP_MEDIA_PAYLOAD_MAGIC 0x574D4544U
 
 #define WARP_ENGINE_FLAG_NONE 0U
 
@@ -37,6 +38,7 @@ extern "C" {
 #define WARP_REQ_FLAG_GRAMMAR_AFTER_THOUGHT (1U << 2U)
 #define WARP_REQ_FLAG_USE_PREFIX_CACHE (1U << 3U)
 #define WARP_REQ_FLAG_GRAMMAR_LAZY_TOOL_TRIGGER (1U << 4U)
+#define WARP_REQ_FLAG_MULTIMODAL_PAYLOAD (1U << 5U)
 
 #define WARP_EVENT_FLAG_NONE 0U
 #define WARP_EVENT_FLAG_FINISHED (1U << 0U)
@@ -104,6 +106,15 @@ typedef enum warp_speculative_mode_t {
     WARP_SPECULATIVE_DISABLED = 3
 } warp_speculative_mode_t;
 
+typedef enum warp_vision_mode_t {
+    WARP_VISION_MODE_AUTO = 0,
+    WARP_VISION_MODE_VRAM = 1,
+    WARP_VISION_MODE_ENCODER_REGION = 2,
+    WARP_VISION_MODE_DISABLED = 3
+} warp_vision_mode_t;
+
+typedef enum warp_media_kind_t { WARP_MEDIA_IMAGE_RGB8 = 1 } warp_media_kind_t;
+
 typedef enum warp_model_priority_t {
     WARP_MODEL_PRIORITY_AUTO = 0,
     WARP_MODEL_PRIORITY_P0_ULTRA = 1,
@@ -127,7 +138,8 @@ typedef enum warp_infeasible_reason_t {
     WARP_INFEASIBLE_PERSISTENT_SCRATCH = 4,
     WARP_INFEASIBLE_UNSUPPORTED_KV_CODEC = 5,
     WARP_INFEASIBLE_UNSUPPORTED_SPECULATIVE = 6,
-    WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE = 7
+    WARP_INFEASIBLE_CONTEXT_EXCEEDS_NATIVE = 7,
+    WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE = 8
 } warp_infeasible_reason_t;
 
 typedef enum warp_task_kind_t {
@@ -316,6 +328,10 @@ typedef struct warp_feasibility_t {
     uint64_t host_ram_bytes;
     uint64_t ram_deficit_bytes;
     uint64_t vram_moe_budget_bytes;
+    uint64_t vram_vision_bytes;
+    uint64_t pinned_vision_bytes;
+    uint32_t recommended_vision_mode; /* warp_vision_mode_t */
+    uint32_t reserved_v17;
 } warp_feasibility_t;
 
 typedef struct warp_model_config_t {
@@ -332,6 +348,8 @@ typedef struct warp_model_config_t {
     uint32_t speculative;           /* warp_speculative_mode_t; 0 = AUTO */
     uint32_t priority;              /* warp_model_priority_t; 0 = AUTO */
     uint64_t moe_vram_budget_bytes; /* 0 = AUTO */
+    uint32_t vision_mode;           /* warp_vision_mode_t; 0 = AUTO */
+    uint32_t reserved_v17;
 } warp_model_config_t;
 
 typedef struct warp_model_load_result_t {
@@ -349,6 +367,10 @@ typedef struct warp_model_load_result_t {
     uint64_t vram_kv_budget_bytes;
     uint64_t pinned_ram_bytes;
     warp_feasibility_t feasibility;
+    uint32_t vision_mode; /* warp_vision_mode_t */
+    uint32_t reserved_v17;
+    uint64_t vram_vision_bytes;
+    uint64_t pinned_vision_bytes;
 } warp_model_load_result_t;
 
 typedef struct warp_model_info_t {
@@ -387,6 +409,10 @@ typedef struct warp_model_info_t {
     uint64_t vram_moe_bytes;
     uint32_t moe_hot_experts;
     uint32_t moe_total_experts;
+    uint32_t vision_mode; /* warp_vision_mode_t */
+    uint32_t has_vision;
+    uint64_t vram_vision_bytes;
+    uint64_t pinned_vision_bytes;
 } warp_model_info_t;
 
 typedef struct warp_staging_lease_t {
@@ -426,6 +452,29 @@ typedef struct warp_classify_payload_header_t {
     uint32_t markers_byte_offset;     /* Byte offset to 32-bit question marker positions. */
     uint32_t reserved;
 } warp_classify_payload_header_t;
+
+typedef struct warp_media_payload_header_t {
+    uint32_t struct_size;
+    uint32_t magic; /* WARP_MEDIA_PAYLOAD_MAGIC */
+    uint32_t token_count;
+    uint32_t item_count;
+    uint32_t tokens_byte_offset; /* 4-byte aligned int32_t[token_count] */
+    uint32_t items_byte_offset;  /* 8-byte aligned warp_media_item_desc_t[item_count] */
+    uint64_t total_payload_bytes;
+} warp_media_payload_header_t;
+
+typedef struct warp_media_item_desc_t {
+    uint32_t kind;         /* warp_media_kind_t */
+    uint32_t token_offset; /* First <|image|> placeholder index in prompt_tokens. */
+    uint32_t token_count;  /* N_i soft tokens (excluding causal BOI/EOI). */
+    uint32_t dim0;         /* Height (px). */
+    uint32_t dim1;         /* Width (px). */
+    uint32_t dim2;         /* Channels (3 for IMAGE_RGB8). */
+    uint64_t byte_offset;  /* 64-byte aligned offset into staging lease. */
+    uint64_t byte_length;  /* dim0 * dim1 * dim2 bytes. */
+    uint64_t content_hash_lo;
+    uint64_t content_hash_hi;
+} warp_media_item_desc_t;
 
 typedef struct warp_request_t {
     uint32_t struct_size;
@@ -524,6 +573,10 @@ typedef struct warp_engine_metrics_t {
     uint64_t moe_gpu_time_us;
     uint64_t moe_cpu_time_us;
     uint64_t moe_cold_experts_total;
+    uint64_t vision_images_total;
+    uint64_t vision_encode_time_us;
+    uint64_t encoder_borrow_count;
+    uint64_t encoder_borrow_time_us;
 } warp_engine_metrics_t;
 
 warp_status_t warp_prober_run(const warp_prober_options_t* opts,

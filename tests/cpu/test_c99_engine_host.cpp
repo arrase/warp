@@ -3678,5 +3678,655 @@ TEST(C99EngineHostTest, RamParkedToVramActiveReconfigOrdersBeforeUnparkAndRollsB
     res_env.driver.expect_zero_leaks();
 }
 
+namespace {
+
+class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
+  public:
+    struct Counters {
+        std::atomic<uint64_t> submits{0ULL};
+        std::atomic<uint64_t> media_consumed_calls{0ULL};
+        std::atomic<uint64_t> last_media_span_count{0ULL};
+        std::atomic<bool> block_decode{false};
+        std::atomic<bool> prefill_consumed{false};
+        std::atomic<bool> two_chunk_prefill{false};
+        std::atomic<bool> block_second_prefill_chunk{false};
+        std::atomic<bool> mid_prefill_reached{false};
+        std::atomic<bool> score_ran_during_active_prefill{false};
+        std::atomic<uint64_t> score_forced_calls{0ULL};
+    };
+
+    FakeVisionPipeAFacade(std::string model_id, bool vision_enabled,
+                          std::shared_ptr<Counters> counters)
+        : vision_enabled_(vision_enabled), counters_(std::move(counters)) {
+        info_.model_id = std::move(model_id);
+        info_.vocab_size = kFakeVocabSize;
+        info_.hidden_size = 2816;
+        info_.num_layers = 30;
+        info_.max_context_tokens = 8192;
+        info_.vram_weights_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        dialect_.eos_token_ids = {1};
+    }
+
+    warp_status_t submit(const scheduler::GenerationRequest& req) override {
+        if (!req.media_spans.empty() && !vision_enabled_) {
+            return WARP_ERR_UNSUPPORTED;
+        }
+        counters_->submits.fetch_add(1ULL);
+        counters_->last_media_span_count.store(req.media_spans.size());
+        Slot s{};
+        s.request_id = req.request_id;
+        s.max_new_tokens = req.max_new_tokens;
+        s.media_count = req.media_spans.size();
+        s.on_media_consumed = req.on_media_consumed;
+        slots_.push_back(std::move(s));
+        return WARP_OK;
+    }
+
+    warp_status_t step(const scheduler::StepCallback& on_event) override {
+        if (slots_.empty()) {
+            return WARP_OK;
+        }
+        Slot& s = slots_.front();
+        if (!s.prefill_done) {
+            if (s.on_media_consumed) {
+                auto cb = std::move(s.on_media_consumed);
+                s.on_media_consumed = nullptr;
+                cb();
+                counters_->media_consumed_calls.fetch_add(1ULL);
+            }
+            if (s.prefill_chunks_done == 0) {
+                vision_images_total_ += s.media_count;
+                vision_encode_time_us_ += (s.media_count > 0U) ? 1234ULL : 0ULL;
+            }
+            if (counters_->two_chunk_prefill.load()) {
+                if (s.prefill_chunks_done == 0) {
+                    s.prefill_chunks_done = 1;
+                    counters_->mid_prefill_reached.store(true);
+                    return WARP_OK;
+                }
+                if (counters_->block_second_prefill_chunk.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    return WARP_OK;
+                }
+            }
+            s.prefill_chunks_done = 2;
+            s.prefill_done = true;
+            counters_->prefill_consumed.store(true);
+            return WARP_OK;
+        }
+        if (counters_->block_decode.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return WARP_OK;
+        }
+        ++s.generated;
+        const bool done = (s.generated >= s.max_new_tokens);
+        scheduler::StepEvent ev{};
+        ev.request_id = s.request_id;
+        ev.token_id = 42;
+        ev.logprob = -0.25F;
+        ev.is_finished = done;
+        ev.status = WARP_OK;
+        ev.finish_reason = done ? WARP_FINISH_LENGTH : WARP_FINISH_NONE;
+        if (on_event) {
+            on_event(ev);
+        }
+        if (done) {
+            slots_.pop_front();
+        }
+        return WARP_OK;
+    }
+
+    warp_status_t run_until_idle(const scheduler::StepCallback& on_event) override {
+        while (!slots_.empty()) {
+            if (const warp_status_t st = step(on_event); st != WARP_OK) {
+                return st;
+            }
+        }
+        return WARP_OK;
+    }
+
+    warp_status_t cancel(uint64_t request_id) override {
+        std::erase_if(slots_, [request_id](const Slot& s) { return s.request_id == request_id; });
+        return WARP_OK;
+    }
+    warp_status_t answer_now(uint64_t) override { return WARP_OK; }
+    warp_status_t clear_cache() override { return WARP_OK; }
+    warp_status_t score_forced(const scheduler::ForcedScoreRequest&,
+                               scheduler::ForcedScoreResult&) override {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    warp_status_t score_forced_chunks(const scheduler::ForcedScoreRequest& req,
+                                      const scheduler::ScoreChunkCallback& on_chunk) override {
+        if (!req.media_spans.empty() && !vision_enabled_) {
+            return WARP_ERR_UNSUPPORTED;
+        }
+        if (has_active_prefill()) {
+            counters_->score_ran_during_active_prefill.store(true);
+        }
+        counters_->score_forced_calls.fetch_add(1ULL);
+        counters_->last_media_span_count.store(req.media_spans.size());
+        if (req.on_media_consumed) {
+            req.on_media_consumed();
+            counters_->media_consumed_calls.fetch_add(1ULL);
+        }
+        vision_images_total_ += req.media_spans.size();
+        vision_encode_time_us_ += (!req.media_spans.empty()) ? 500ULL : 0ULL;
+        const size_t n = req.token_ids.size() - 1U;
+        std::vector<warp_score_entry_t> entries(n, warp_score_entry_t{-0.5F, 10});
+        return on_chunk(0U, entries, 0U, true);
+    }
+
+    scheduler::EngineMetrics metrics() const override {
+        scheduler::EngineMetrics m{};
+        m.vram_weights_bytes = info_.vram_weights_bytes;
+        m.vision.vision_images_total = vision_images_total_;
+        m.vision.vision_encode_time_us = vision_encode_time_us_;
+        return m;
+    }
+    const scheduler::EngineModelInfo& model_info() const override { return info_; }
+    const sampling::ReasoningDialect& dialect() const override { return dialect_; }
+    scheduler::VisionCapabilities vision_capabilities() const noexcept override {
+        return scheduler::VisionCapabilities{
+            .supported = vision_enabled_,
+            .has_weights = vision_enabled_,
+            .active_mode =
+                vision_enabled_ ? WARP_VISION_MODE_ENCODER_REGION : WARP_VISION_MODE_DISABLED,
+        };
+    }
+    bool has_active_prefill() const noexcept override {
+        return std::ranges::any_of(slots_, [](const Slot& s) noexcept {
+            return !s.prefill_done && s.prefill_chunks_done > 0;
+        });
+    }
+
+  private:
+    struct Slot {
+        uint64_t request_id = 0ULL;
+        int32_t max_new_tokens = 0;
+        int32_t generated = 0;
+        size_t media_count = 0U;
+        int prefill_chunks_done = 0;
+        bool prefill_done = false;
+        std::function<void()> on_media_consumed;
+    };
+
+    bool vision_enabled_ = false;
+    std::shared_ptr<Counters> counters_;
+    scheduler::EngineModelInfo info_{};
+    sampling::ReasoningDialect dialect_{};
+    std::deque<Slot> slots_;
+    uint64_t vision_images_total_ = 0ULL;
+    uint64_t vision_encode_time_us_ = 0ULL;
+};
+
+struct StagedMultimodalPayload {
+    const int32_t* tokens_ptr = nullptr;
+    uint32_t token_count = 0U;
+};
+
+StagedMultimodalPayload pack_test_multimodal_lease(void* lease_data, uint64_t lease_cap,
+                                                   std::span<const int32_t> tokens,
+                                                   std::span<const warp_media_item_desc_t> items) {
+    auto* base = static_cast<uint8_t*>(lease_data);
+    std::memset(base, 0, static_cast<size_t>(lease_cap));
+    const uint32_t tok_off = sizeof(warp_media_payload_header_t);
+    const uint32_t tok_bytes = static_cast<uint32_t>(tokens.size() * sizeof(int32_t));
+    const uint32_t items_off = (tok_off + tok_bytes + 7U) & ~7U;
+    const uint32_t items_bytes =
+        static_cast<uint32_t>(items.size() * sizeof(warp_media_item_desc_t));
+    uint64_t cursor = (static_cast<uint64_t>(items_off) + items_bytes + 63ULL) & ~63ULL;
+
+    std::memcpy(base + tok_off, tokens.data(), tok_bytes);
+    for (size_t i = 0U; i < items.size(); ++i) {
+        warp_media_item_desc_t d = items[i];
+        if (d.byte_offset == 0ULL) {
+            d.byte_offset = cursor;
+        }
+        std::memcpy(base + items_off + (i * sizeof(d)), &d, sizeof(d));
+        if (d.byte_offset + d.byte_length > cursor) {
+            cursor = (d.byte_offset + d.byte_length + 63ULL) & ~63ULL;
+        }
+    }
+
+    warp_media_payload_header_t hdr{};
+    hdr.struct_size = sizeof(hdr);
+    hdr.magic = WARP_MEDIA_PAYLOAD_MAGIC;
+    hdr.token_count = static_cast<uint32_t>(tokens.size());
+    hdr.item_count = static_cast<uint32_t>(items.size());
+    hdr.tokens_byte_offset = tok_off;
+    hdr.items_byte_offset = items_off;
+    hdr.total_payload_bytes = cursor;
+    std::memcpy(base, &hdr, sizeof(hdr));
+    return StagedMultimodalPayload{
+        .tokens_ptr = reinterpret_cast<const int32_t*>(base + tok_off),
+        .token_count = hdr.token_count,
+    };
+}
+
+} // namespace
+
+TEST(C99EngineHostTest, MultimodalStagingValidationAndImmediateLeaseRelease) {
+    auto vis_counters = std::make_shared<FakeVisionPipeAFacade::Counters>();
+    auto txt_counters = std::make_shared<FakeVisionPipeAFacade::Counters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 4ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.model_loader = [vis_counters, txt_counters](const warp_model_config_t& cfg,
+                                                      const scheduler::SchedulerConfig&,
+                                                      const warp_prober_result_t&) {
+        const bool is_vis = (std::string_view(cfg.model_id) == "vision-model");
+        return ModelLoadOutcome{
+            .facade = std::make_unique<FakeVisionPipeAFacade>(cfg.model_id, is_vis,
+                                                              is_vis ? vis_counters : txt_counters),
+            .classify_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = 0ULL,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    warp_model_config_t vcfg{};
+    vcfg.struct_size = sizeof(vcfg);
+    vcfg.model_id = "vision-model";
+    vcfg.model_path = "/synthetic/vision.warp";
+    vcfg.max_batch = 2U;
+    vcfg.max_context_tokens = 8192U;
+    vcfg.max_chunk_tokens = 512U;
+    ASSERT_EQ(warp_model_load(eng.get(), &vcfg, nullptr), WARP_OK);
+
+    warp_model_config_t tcfg = vcfg;
+    tcfg.model_id = "text-only-model";
+    ASSERT_EQ(warp_model_load(eng.get(), &tcfg, nullptr), WARP_OK);
+
+    const std::array<int32_t, 8> prompt = {2, 10, 11, 12, 13, 14, 15, 16};
+    // Each valid Gemma 4 vision image has dims divisible by 48 (16*3) and
+    // (dim0/48)*(dim1/48) == token_count: 48x96 -> 1*2 == 2 soft tokens, 48*96*3 == 13824 B.
+    const std::array<warp_media_item_desc_t, 2> two_items{{
+        warp_media_item_desc_t{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 1U,
+            .token_count = 2U,
+            .dim0 = 48U,
+            .dim1 = 96U,
+            .dim2 = 3U,
+            .byte_offset = 0ULL,
+            .byte_length = 48ULL * 96ULL * 3ULL,
+            .content_hash_lo = 0x1111ULL,
+            .content_hash_hi = 0x2222ULL,
+        },
+        warp_media_item_desc_t{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 4U,
+            .token_count = 2U,
+            .dim0 = 48U,
+            .dim1 = 96U,
+            .dim2 = 3U,
+            .byte_offset = 0ULL,
+            .byte_length = 48ULL * 96ULL * 3ULL,
+            .content_hash_lo = 0x3333ULL,
+            .content_hash_hi = 0x4444ULL,
+        },
+    }};
+
+    auto make_mm_req = [](uint64_t id, const char* mid, const StagedMultimodalPayload& p,
+                          uint64_t lease_h, uint32_t task_kind) {
+        warp_request_t r{};
+        r.struct_size = sizeof(r);
+        r.task_kind = task_kind;
+        r.request_id = id;
+        r.model_id = mid;
+        r.prompt_tokens = p.tokens_ptr;
+        r.prompt_token_count = p.token_count;
+        r.staging_lease_handle = lease_h;
+        r.max_new_tokens = (task_kind == WARP_TASK_GENERATE) ? 4U : 0U;
+        r.flags = WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+        r.top_p = 1.0F;
+        return r;
+    };
+
+    // 1. Negative red-controls: corrupt magic, misaligned pixels, OOB, overlapping spans,
+    //    dim2 != 3, dim0/dim1/token_count mismatch, > 64 spans, > 32 MiB visual soft tokens,
+    //    wrong prompt ptr, and multimodal on text-only model.
+    {
+        warp_staging_lease_t lease{};
+        lease.struct_size = sizeof(lease);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 65536ULL, &lease), WARP_OK);
+        auto staged =
+            pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt, two_items);
+
+        // Text-only model -> WARP_ERR_UNSUPPORTED.
+        auto r_txt =
+            make_mm_req(100ULL, "text-only-model", staged, lease.handle, WARP_TASK_GENERATE);
+        EXPECT_EQ(warp_submit(eng.get(), &r_txt), WARP_ERR_UNSUPPORTED);
+
+        // Wrong prompt_tokens pointer (not lease_base + tokens_byte_offset).
+        auto r_ptr = make_mm_req(101ULL, "vision-model", staged, lease.handle, WARP_TASK_GENERATE);
+        r_ptr.prompt_tokens = prompt.data();
+        EXPECT_EQ(warp_submit(eng.get(), &r_ptr), WARP_ERR_INVALID_ARG);
+
+        // Corrupt magic.
+        auto* hdr = static_cast<warp_media_payload_header_t*>(lease.data);
+        hdr->magic = 0xDEADBEEFU;
+        auto r_bad = make_mm_req(102ULL, "vision-model", staged, lease.handle, WARP_TASK_GENERATE);
+        EXPECT_EQ(warp_submit(eng.get(), &r_bad), WARP_ERR_INVALID_ARG);
+        hdr->magic = WARP_MEDIA_PAYLOAD_MAGIC;
+
+        // Misaligned pixel byte_offset (+1 off 64 B alignment).
+        auto* item0 = reinterpret_cast<warp_media_item_desc_t*>(static_cast<uint8_t*>(lease.data) +
+                                                                hdr->items_byte_offset);
+        auto* item1 = item0 + 1;
+        const uint64_t orig_off = item0->byte_offset;
+        item0->byte_offset = orig_off + 1ULL;
+        EXPECT_EQ(warp_submit(eng.get(), &r_bad), WARP_ERR_INVALID_ARG);
+        item0->byte_offset = orig_off;
+
+        // OOB total_payload_bytes > lease.capacity_bytes.
+        const uint64_t orig_total = hdr->total_payload_bytes;
+        hdr->total_payload_bytes = lease.capacity_bytes + 64ULL;
+        EXPECT_EQ(warp_submit(eng.get(), &r_bad), WARP_ERR_INVALID_ARG);
+        hdr->total_payload_bytes = orig_total;
+
+        // Overlapping token spans (valid dims, overlapping offsets [1,3) and [2,4)).
+        item1->token_offset = 2U;
+        EXPECT_EQ(warp_submit(eng.get(), &r_bad), WARP_ERR_INVALID_ARG);
+        item1->token_offset = 4U;
+
+        // Bad dim0/dim1/token_count mismatch: dim0 not divisible by 48.
+        item0->dim0 = 50U;
+        item0->byte_length = 50ULL * 96ULL * 3ULL;
+        EXPECT_EQ(warp_submit(eng.get(), &r_bad), WARP_ERR_INVALID_ARG);
+        item0->dim0 = 48U;
+        item0->byte_length = 48ULL * 96ULL * 3ULL;
+
+        // Bad dim0/dim1/token_count mismatch: (dim0/48)*(dim1/48) != token_count.
+        item0->token_count = 1U;
+        EXPECT_EQ(warp_submit(eng.get(), &r_bad), WARP_ERR_INVALID_ARG);
+        item0->token_count = 2U;
+
+        // Invalid channel count dim2 != 3.
+        item0->dim2 = 4U;
+        item0->byte_length = 48ULL * 96ULL * 4ULL;
+        EXPECT_EQ(warp_submit(eng.get(), &r_bad), WARP_ERR_INVALID_ARG);
+
+        // Caller retains lease ownership after all rejections.
+        EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
+    }
+
+    // 1b. Upfront admission caps: > 64 spans, single image > 280 soft tokens, and > 32 MiB total
+    //     visual embeddings MUST be rejected synchronously at warp_submit() while preserving lease.
+    {
+        // > 64 spans (65 valid 48x48 1-token images sharing one 64B-aligned pixel buffer).
+        const std::vector<int32_t> prompt65(132U, 10);
+        const uint64_t tok_off = sizeof(warp_media_payload_header_t);
+        const uint64_t items_off = (tok_off + (prompt65.size() * sizeof(int32_t)) + 7ULL) & ~7ULL;
+        const uint64_t pix_off =
+            (items_off + (65ULL * sizeof(warp_media_item_desc_t)) + 63ULL) & ~63ULL;
+        std::vector<warp_media_item_desc_t> spans65(65U);
+        for (uint32_t i = 0U; i < 65U; ++i) {
+            spans65[i] = warp_media_item_desc_t{
+                .kind = WARP_MEDIA_IMAGE_RGB8,
+                .token_offset = 1U + (i * 2U),
+                .token_count = 1U,
+                .dim0 = 48U,
+                .dim1 = 48U,
+                .dim2 = 3U,
+                .byte_offset = pix_off,
+                .byte_length = 48ULL * 48ULL * 3ULL,
+                .content_hash_lo = i + 1ULL,
+                .content_hash_hi = 0ULL,
+            };
+        }
+        warp_staging_lease_t lease65{};
+        lease65.struct_size = sizeof(lease65);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 65536ULL, &lease65), WARP_OK);
+        auto staged65 =
+            pack_test_multimodal_lease(lease65.data, lease65.capacity_bytes, prompt65, spans65);
+        auto r65 =
+            make_mm_req(103ULL, "vision-model", staged65, lease65.handle, WARP_TASK_GENERATE);
+        EXPECT_EQ(warp_submit(eng.get(), &r65), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(warp_staging_release(eng.get(), lease65.handle), WARP_OK);
+
+        // Single image > 280 soft tokens (15*48 x 19*48 = 720x912 -> 285 soft tokens).
+        const std::vector<int32_t> prompt285(300U, 10);
+        const std::array<warp_media_item_desc_t, 1> span285{{
+            warp_media_item_desc_t{
+                .kind = WARP_MEDIA_IMAGE_RGB8,
+                .token_offset = 1U,
+                .token_count = 285U,
+                .dim0 = 720U,
+                .dim1 = 912U,
+                .dim2 = 3U,
+                .byte_offset = 0ULL,
+                .byte_length = 720ULL * 912ULL * 3ULL,
+                .content_hash_lo = 1ULL,
+                .content_hash_hi = 2ULL,
+            },
+        }};
+        warp_staging_lease_t lease285{};
+        lease285.struct_size = sizeof(lease285);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 2ULL * kMiB, &lease285), WARP_OK);
+        auto staged285 =
+            pack_test_multimodal_lease(lease285.data, lease285.capacity_bytes, prompt285, span285);
+        auto r285 =
+            make_mm_req(104ULL, "vision-model", staged285, lease285.handle, WARP_TASK_GENERATE);
+        EXPECT_EQ(warp_submit(eng.get(), &r285), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(warp_staging_release(eng.get(), lease285.handle), WARP_OK);
+
+        // > 32 MiB total visual soft tokens: 22 valid 280-token images (14*48 x 20*48 = 672x960)
+        // = 6160 soft tokens * 2816 hidden * 2 B = 34,693,120 B > 32 MiB (33,554,432 B).
+        const std::vector<int32_t> prompt22(6200U, 10);
+        const uint64_t items_off22 = (tok_off + (prompt22.size() * sizeof(int32_t)) + 7ULL) & ~7ULL;
+        const uint64_t pix_off22 =
+            (items_off22 + (22ULL * sizeof(warp_media_item_desc_t)) + 63ULL) & ~63ULL;
+        std::vector<warp_media_item_desc_t> spans22(22U);
+        for (uint32_t i = 0U; i < 22U; ++i) {
+            spans22[i] = warp_media_item_desc_t{
+                .kind = WARP_MEDIA_IMAGE_RGB8,
+                .token_offset = 1U + (i * 280U),
+                .token_count = 280U,
+                .dim0 = 672U,
+                .dim1 = 960U,
+                .dim2 = 3U,
+                .byte_offset = pix_off22,
+                .byte_length = 672ULL * 960ULL * 3ULL,
+                .content_hash_lo = 100ULL + i,
+                .content_hash_hi = 0ULL,
+            };
+        }
+        warp_staging_lease_t lease22{};
+        lease22.struct_size = sizeof(lease22);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 3ULL * kMiB, &lease22), WARP_OK);
+        auto staged22 =
+            pack_test_multimodal_lease(lease22.data, lease22.capacity_bytes, prompt22, spans22);
+        auto r22 =
+            make_mm_req(105ULL, "vision-model", staged22, lease22.handle, WARP_TASK_GENERATE);
+        EXPECT_EQ(warp_submit(eng.get(), &r22), WARP_ERR_INVALID_ARG);
+        EXPECT_EQ(warp_staging_release(eng.get(), lease22.handle), WARP_OK);
+    }
+
+    // 2. Valid multimodal GENERATE: StagingLease MUST be released immediately after encode while
+    //    decode is still blocked (staging_leases_live == 0 during decode!).
+    {
+        vis_counters->block_decode.store(true);
+        vis_counters->prefill_consumed.store(false);
+        warp_staging_lease_t lease{};
+        lease.struct_size = sizeof(lease);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 65536ULL, &lease), WARP_OK);
+        auto staged =
+            pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt, two_items);
+        auto req = make_mm_req(200ULL, "vision-model", staged, lease.handle, WARP_TASK_GENERATE);
+        ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!vis_counters->prefill_consumed.load() &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_TRUE(vis_counters->prefill_consumed.load());
+
+        warp_engine_metrics_t mid_m{};
+        mid_m.struct_size = sizeof(mid_m);
+        ASSERT_EQ(warp_engine_metrics(eng.get(), &mid_m), WARP_OK);
+        EXPECT_EQ(mid_m.staging_leases_live, 0ULL);
+        EXPECT_EQ(vis_counters->last_media_span_count.load(), 2ULL);
+        EXPECT_EQ(vis_counters->media_consumed_calls.load(), 1ULL);
+
+        vis_counters->block_decode.store(false);
+        bool finished = false;
+        while (!finished && std::chrono::steady_clock::now() < deadline) {
+            std::array<warp_event_t, 16> evs{};
+            uint32_t got = 0U;
+            ASSERT_EQ(warp_drain_events(eng.get(), WARP_PIPELINE_A, evs.data(), 16U, &got),
+                      WARP_OK);
+            for (uint32_t i = 0U; i < got; ++i) {
+                if (evs[i].request_id == 200ULL &&
+                    (evs[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    finished = true;
+                }
+            }
+            if (!finished) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        ASSERT_TRUE(finished);
+        warp_engine_metrics_t end_m{};
+        end_m.struct_size = sizeof(end_m);
+        ASSERT_EQ(warp_engine_metrics(eng.get(), &end_m), WARP_OK);
+        EXPECT_EQ(end_m.staging_leases_live, 0ULL);
+        EXPECT_EQ(end_m.vision_images_total, 2ULL);
+        EXPECT_GT(end_m.vision_encode_time_us, 0ULL);
+    }
+
+    // 3. Valid multimodal SCORE_FORCED (with request_id == 0ULL) releases staging lease cleanly
+    //    and drains score chunks.
+    {
+        warp_staging_lease_t lease{};
+        lease.struct_size = sizeof(lease);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 65536ULL, &lease), WARP_OK);
+        auto staged =
+            pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt, two_items);
+        auto req = make_mm_req(0ULL, "vision-model", staged, lease.handle, WARP_TASK_SCORE_FORCED);
+        ASSERT_EQ(warp_submit(eng.get(), &req), WARP_OK);
+
+        bool finished = false;
+        uint32_t scored_total = 0U;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!finished && std::chrono::steady_clock::now() < deadline) {
+            std::array<warp_event_t, 16> evs{};
+            uint32_t got = 0U;
+            ASSERT_EQ(warp_drain_events(eng.get(), WARP_PIPELINE_A, evs.data(), 16U, &got),
+                      WARP_OK);
+            for (uint32_t i = 0U; i < got; ++i) {
+                if (evs[i].output_slab_handle != 0ULL) {
+                    EXPECT_EQ(warp_output_release(eng.get(), evs[i].output_slab_handle), WARP_OK);
+                }
+                if (evs[i].request_id == 0ULL) {
+                    EXPECT_EQ(evs[i].status, static_cast<uint32_t>(WARP_OK));
+                    scored_total += evs[i].top_logprobs_count;
+                    if ((evs[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                        finished = true;
+                    }
+                }
+            }
+            if (!finished) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        ASSERT_TRUE(finished);
+        EXPECT_EQ(scored_total, 7U);
+        warp_engine_metrics_t m{};
+        m.struct_size = sizeof(m);
+        ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+        EXPECT_EQ(m.staging_leases_live, 0ULL);
+        EXPECT_EQ(m.output_slabs_live, 0ULL);
+        EXPECT_EQ(m.vision_images_total, 4ULL);
+    }
+
+    // 4. Queued WARP_TASK_SCORE_FORCED MUST defer while target model has an active mid-prefill,
+    //    then execute immediately after prefill finishes without colliding on vision_embed_arena_.
+    {
+        vis_counters->two_chunk_prefill.store(true);
+        vis_counters->block_second_prefill_chunk.store(true);
+        vis_counters->mid_prefill_reached.store(false);
+        vis_counters->score_ran_during_active_prefill.store(false);
+        const uint64_t score_calls_before = vis_counters->score_forced_calls.load();
+
+        warp_staging_lease_t gen_lease{};
+        gen_lease.struct_size = sizeof(gen_lease);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 65536ULL, &gen_lease), WARP_OK);
+        auto gen_staged =
+            pack_test_multimodal_lease(gen_lease.data, gen_lease.capacity_bytes, prompt, two_items);
+        auto gen_req =
+            make_mm_req(400ULL, "vision-model", gen_staged, gen_lease.handle, WARP_TASK_GENERATE);
+        ASSERT_EQ(warp_submit(eng.get(), &gen_req), WARP_OK);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!vis_counters->mid_prefill_reached.load() &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_TRUE(vis_counters->mid_prefill_reached.load());
+
+        // Submit SCORE_FORCED while request 400 is paused mid-prefill.
+        warp_staging_lease_t score_lease{};
+        score_lease.struct_size = sizeof(score_lease);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 65536ULL, &score_lease), WARP_OK);
+        auto score_staged = pack_test_multimodal_lease(score_lease.data, score_lease.capacity_bytes,
+                                                       prompt, two_items);
+        auto score_req = make_mm_req(401ULL, "vision-model", score_staged, score_lease.handle,
+                                     WARP_TASK_SCORE_FORCED);
+        ASSERT_EQ(warp_submit(eng.get(), &score_req), WARP_OK);
+
+        // Give the worker several iterations while chunk 2 is blocked: SCORE_FORCED must remain
+        // deferred!
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_EQ(vis_counters->score_forced_calls.load(), score_calls_before);
+        EXPECT_FALSE(vis_counters->score_ran_during_active_prefill.load());
+
+        // Unblock chunk 2 -> prefill completes, deferred SCORE_FORCED runs cleanly, both finish.
+        vis_counters->block_second_prefill_chunk.store(false);
+        bool gen_done = false;
+        bool score_done = false;
+        while ((!gen_done || !score_done) && std::chrono::steady_clock::now() < deadline) {
+            std::array<warp_event_t, 16> evs{};
+            uint32_t got = 0U;
+            ASSERT_EQ(warp_drain_events(eng.get(), WARP_PIPELINE_A, evs.data(), 16U, &got),
+                      WARP_OK);
+            for (uint32_t i = 0U; i < got; ++i) {
+                if (evs[i].output_slab_handle != 0ULL) {
+                    EXPECT_EQ(warp_output_release(eng.get(), evs[i].output_slab_handle), WARP_OK);
+                }
+                if (evs[i].request_id == 400ULL &&
+                    (evs[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    EXPECT_EQ(evs[i].status, static_cast<uint32_t>(WARP_OK));
+                    gen_done = true;
+                }
+                if (evs[i].request_id == 401ULL &&
+                    (evs[i].flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    EXPECT_EQ(evs[i].status, static_cast<uint32_t>(WARP_OK));
+                    score_done = true;
+                }
+            }
+            if (!gen_done || !score_done) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        ASSERT_TRUE(gen_done);
+        ASSERT_TRUE(score_done);
+        EXPECT_EQ(vis_counters->score_forced_calls.load(), score_calls_before + 1ULL);
+        EXPECT_FALSE(vis_counters->score_ran_during_active_prefill.load());
+        vis_counters->two_chunk_prefill.store(false);
+    }
+}
+
 } // namespace
 } // namespace warp::core
