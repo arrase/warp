@@ -371,45 +371,34 @@ impl ChatCompletionRequest {
 
     #[must_use]
     pub fn approx_input_bytes(&self) -> usize {
-        let mut total = 0usize;
-        for msg in &self.messages {
-            total += msg.role.len();
-            if let Some(content) = &msg.content {
-                match content {
-                    MessageContent::Text(s) => total += s.len(),
-                    MessageContent::Parts(parts) => {
-                        for part in parts {
-                            total += part.kind.len();
-                            if let Some(text) = &part.text {
-                                total += text.len();
-                            }
-                            if let Some(image_url) = &part.image_url {
-                                total += image_url.url.len();
-                            }
-                            if let Some(input_audio) = &part.input_audio {
-                                total += input_audio.data.len();
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(reasoning) = &msg.reasoning {
-                total += reasoning.len();
-            }
-            if let Some(reasoning_content) = &msg.reasoning_content {
-                total += reasoning_content.len();
-            }
-        }
+        let mut total: usize = self.messages.iter().map(approx_message_bytes).sum();
         if let Some(tools) = &self.tools {
             for tool in tools {
                 total += tool.function.name.len() + 64;
-                if let Some(desc) = &tool.function.description {
-                    total += desc.len();
-                }
+                total += tool.function.description.as_ref().map_or(0, String::len);
             }
         }
         total.max(1)
     }
+}
+
+fn approx_message_bytes(msg: &ChatMessage) -> usize {
+    let content_bytes = match &msg.content {
+        Some(MessageContent::Text(s)) => s.len(),
+        Some(MessageContent::Parts(parts)) => parts.iter().map(approx_part_bytes).sum(),
+        None => 0,
+    };
+    msg.role.len()
+        + content_bytes
+        + msg.reasoning.as_ref().map_or(0, String::len)
+        + msg.reasoning_content.as_ref().map_or(0, String::len)
+}
+
+fn approx_part_bytes(part: &ContentPart) -> usize {
+    part.kind.len()
+        + part.text.as_ref().map_or(0, String::len)
+        + part.image_url.as_ref().map_or(0, |img| img.url.len())
+        + part.input_audio.as_ref().map_or(0, |aud| aud.data.len())
 }
 
 #[derive(Debug, Clone)]

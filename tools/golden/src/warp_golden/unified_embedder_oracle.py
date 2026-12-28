@@ -22,6 +22,12 @@ from warp_golden.package import (
     load_checkpoint_weight_map,
     write_sharded_package,
 )
+from warp_golden.vision_oracle import (
+    _default_revision_from_path,
+    _load_prefixed_state_dict,
+    _resolve_torch_device_for,
+    resolve_hf_cache_snapshot,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -229,31 +235,11 @@ def _require_unified_hf_deps(operation: str) -> None:
 
 def resolve_default_gemma4_12b_snapshot() -> Path:
     """Resolve the local Hugging Face cache snapshot for gemma-4-12B-it-qat-q4_0-unquantized."""
-    snapshots_dir = Path.home() / ".cache" / "huggingface" / "hub" / HF_CACHE_MODEL_DIR / "snapshots"
-    if not snapshots_dir.is_dir():
-        raise GoldenError(f"HF snapshot directory not found: {snapshots_dir}")
-    candidates = sorted(p for p in snapshots_dir.iterdir() if p.is_dir())
-    if not candidates:
-        raise GoldenError(f"no snapshot found under {snapshots_dir}")
-    return candidates[-1]
-
-
-def _default_revision_from_path(input_root: Path) -> str:
-    if input_root.parent.name == "snapshots":
-        return input_root.name
-    return "local"
+    return resolve_hf_cache_snapshot(HF_CACHE_MODEL_DIR)
 
 
 def _resolve_torch_device(device: str) -> torch.device:
-    if device not in _SUPPORTED_DEVICES:
-        raise GoldenError(f"unsupported --device '{device}'; expected one of {sorted(_SUPPORTED_DEVICES)}")
-    if device == "auto":
-        resolved: torch.device = _TORCH.device("cuda" if _TORCH.cuda.is_available() else "cpu")
-        return resolved
-    if device == "cuda" and not _TORCH.cuda.is_available():
-        raise GoldenError("--device cuda requested, but torch.cuda.is_available() is False")
-    resolved_explicit: torch.device = _TORCH.device(device)
-    return resolved_explicit
+    return _resolve_torch_device_for(device, _TORCH)
 
 
 def _bf16_tensor_to_numpy(tensor: torch.Tensor) -> np.ndarray:
@@ -357,27 +343,6 @@ def _extract_unified_subconfigs(cfg: Gemma4UnifiedConfig) -> _UnifiedSubconfigs:
         audio_token_id=resolved_ids["audio_token_id"],
         eoa_token_id=resolved_ids["eoa_token_index"],
     )
-
-
-def _load_prefixed_state_dict(
-    weight_map: dict[str, Path],
-    prefix: str,
-    device: torch.device,
-) -> dict[str, torch.Tensor]:
-    matching = sorted(name for name in weight_map if name.startswith(prefix))
-    if not matching:
-        raise GoldenError(f"no tensors matching prefix '{prefix}' in checkpoint")
-
-    by_shard: dict[Path, list[str]] = {}
-    for name in matching:
-        by_shard.setdefault(weight_map[name], []).append(name)
-
-    state: dict[str, torch.Tensor] = {}
-    for shard_path, names in by_shard.items():
-        with safe_open(str(shard_path), framework="pt", device=str(device)) as reader:
-            for full_name in names:
-                state[full_name[len(prefix) :]] = reader.get_tensor(full_name)
-    return state
 
 
 def _load_unified_embedder_modules(
@@ -692,30 +657,12 @@ def _build_e2e_prompts(
     return [img_builder.build(), aud_builder.build(), tri_builder.build()]
 
 
-def _build_prompt_inputs_embeds(
-    subcfg: _UnifiedSubconfigs,
-    weight_map: dict[str, Path],
+def _scatter_prompt_media_embeds(
+    inputs_embeds: torch.Tensor,
     prompt: _E2EPromptSpec,
+    subcfg: _UnifiedSubconfigs,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build scaled text embeddings with unscaled multimodal embeddings scattered into placeholder slots."""
-    pad_token_id = 0 if subcfg.text.pad_token_id is None else int(subcfg.text.pad_token_id)
-    placeholder_ids = {subcfg.image_token_id, subcfg.audio_token_id}
-    llm_ids = [pad_token_id if tok in placeholder_ids else tok for tok in prompt.prompt_tokens]
-
-    unique_ids = sorted(set(llm_ids))
-    id_to_row = {tok: idx for idx, tok in enumerate(unique_ids)}
-
-    embed_shard = weight_map[EMBED_TOKENS_TENSOR]
-    with safe_open(str(embed_shard), framework="pt", device="cpu") as reader:
-        embed_slice = reader.get_slice(EMBED_TOKENS_TENSOR)
-        rows = [embed_slice[tok : tok + 1, :] for tok in unique_ids]
-    table = _TORCH.cat(rows, dim=0).to(device=device, dtype=_TORCH.bfloat16)
-
-    gather_idx = _TORCH.tensor([id_to_row[tok] for tok in llm_ids], device=device, dtype=_TORCH.long)
-    embed_scale = _TORCH.tensor(float(subcfg.text.hidden_size) ** 0.5, device=device, dtype=_TORCH.bfloat16)
-    inputs_embeds: torch.Tensor = table[gather_idx] * embed_scale
-
+) -> None:
     scattered_image = 0
     scattered_audio = 0
     for span in prompt.media_spans:
@@ -742,6 +689,33 @@ def _build_prompt_inputs_embeds(
             f"{prompt.case_id}: placeholder count mismatch "
             f"(img {scattered_image}/{expected_image}, aud {scattered_audio}/{expected_audio})"
         )
+
+
+def _build_prompt_inputs_embeds(
+    subcfg: _UnifiedSubconfigs,
+    weight_map: dict[str, Path],
+    prompt: _E2EPromptSpec,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build scaled text embeddings with unscaled multimodal embeddings scattered into placeholder slots."""
+    pad_token_id = 0 if subcfg.text.pad_token_id is None else int(subcfg.text.pad_token_id)
+    placeholder_ids = {subcfg.image_token_id, subcfg.audio_token_id}
+    llm_ids = [pad_token_id if tok in placeholder_ids else tok for tok in prompt.prompt_tokens]
+
+    unique_ids = sorted(set(llm_ids))
+    id_to_row = {tok: idx for idx, tok in enumerate(unique_ids)}
+
+    embed_shard = weight_map[EMBED_TOKENS_TENSOR]
+    with safe_open(str(embed_shard), framework="pt", device="cpu") as reader:
+        embed_slice = reader.get_slice(EMBED_TOKENS_TENSOR)
+        rows = [embed_slice[tok : tok + 1, :] for tok in unique_ids]
+    table = _TORCH.cat(rows, dim=0).to(device=device, dtype=_TORCH.bfloat16)
+
+    gather_idx = _TORCH.tensor([id_to_row[tok] for tok in llm_ids], device=device, dtype=_TORCH.long)
+    embed_scale = _TORCH.tensor(float(subcfg.text.hidden_size) ** 0.5, device=device, dtype=_TORCH.bfloat16)
+    inputs_embeds: torch.Tensor = table[gather_idx] * embed_scale
+
+    _scatter_prompt_media_embeds(inputs_embeds, prompt, subcfg, device)
 
     mm_types = [
         MM_TYPE_IMAGE
@@ -877,8 +851,8 @@ def _collect_audio_shard(
         pcm16k = _make_audio_waveform(length, kind, seed + 200 + idx)
         trace = _capture_audio_case(encoders.audio_extractor, encoders.embed_audio, pcm16k, encoders.device)
         if kind == "silence" and (
-            not bool(np.all(trace["after_rmsnorm"].astype(np.float32) == 0.0))
-            or not bool(np.all(trace["audio_embeds"].astype(np.float32) == 0.0))
+            np.count_nonzero(trace["after_rmsnorm"].astype(np.float32)) != 0
+            or np.count_nonzero(trace["audio_embeds"].astype(np.float32)) != 0
         ):
             raise GoldenError("aud_silence did not produce exact zero embeddings")
         for suffix, arr in trace.items():

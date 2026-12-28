@@ -587,8 +587,9 @@ TEST(Gemma4_12bMultimodalE2E, EmbedOutAndForcedScoreParityAllThreeGoldenCases) {
     auto eng_res = create_gemma4_12b_engine(opts, &hooks);
     ASSERT_TRUE(eng_res.ok()) << eng_res.error;
     auto& engine = **eng_res.value;
-    EXPECT_TRUE(engine.vision_capabilities().supported);
-    EXPECT_TRUE(engine.audio_capabilities().supported);
+    const scheduler::MediaCapabilities media_caps = engine.media_capabilities();
+    EXPECT_TRUE(media_caps.vision.supported);
+    EXPECT_TRUE(media_caps.audio.supported);
     EXPECT_EQ(engine.memory_snapshot().vram_vision_bytes, kExpectedUnifiedVramBytes);
 
     uint64_t req_id = 100ULL;

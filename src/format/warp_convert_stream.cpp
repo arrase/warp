@@ -1277,6 +1277,50 @@ Result<bool> stream_embeddings_section(WarpWriter& writer, const SafetensorsChec
     return Result<bool>::success(true);
 }
 
+Result<bool> stream_optional_trailing_sections(WarpWriter& writer,
+                                               const SafetensorsCheckpoint& ckpt,
+                                               const ConvertOptions& options,
+                                               const LayoutPlan& layout,
+                                               const ConvertQuantBackend* quant_backend,
+                                               const SafetensorsCheckpoint* drafter_ckpt) {
+    if (layout.moe_plan.has_value()) {
+        if (auto e = stream_experts_section(writer, ckpt, options, *layout.moe_plan, quant_backend);
+            !e.ok()) {
+            return Result<bool>::failure(std::move(e.error));
+        }
+    }
+    if (layout.drafter_plan.has_value()) {
+        if (drafter_ckpt == nullptr) {
+            return Result<bool>::failure(
+                "internal error: missing drafter checkpoint for drafter/mtp section");
+        }
+        if (auto dr = stream_tensor_section(writer, *drafter_ckpt,
+                                            TensorSectionDesc{
+                                                .name = kSectionDrafterMtp,
+                                                .plan = layout.drafter_plan->tensors,
+                                                .expected_bytes = layout.drafter_plan->section_size,
+                                            },
+                                            options, nullptr);
+            !dr.ok()) {
+            return Result<bool>::failure(std::move(dr.error));
+        }
+    }
+    if (layout.vision_plan.has_value()) {
+        if (auto vis = stream_tensor_section(writer, ckpt,
+                                             TensorSectionDesc{
+                                                 .name = kSectionVision,
+                                                 .plan = layout.vision_plan->tensors,
+                                                 .expected_bytes = layout.vision_plan->section_size,
+                                                 .validate_finite_bf16 = true,
+                                             },
+                                             options, nullptr);
+            !vis.ok()) {
+            return Result<bool>::failure(std::move(vis.error));
+        }
+    }
+    return Result<bool>::success(true);
+}
+
 } // namespace
 
 Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, WarpArchId arch_id,
@@ -1348,40 +1392,10 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
         !d.ok()) {
         return Result<WarpWriteSummary>::failure(std::move(d.error));
     }
-    if (layout.moe_plan.has_value()) {
-        if (auto e = stream_experts_section(writer, ckpt, options, *layout.moe_plan, quant_backend);
-            !e.ok()) {
-            return Result<WarpWriteSummary>::failure(std::move(e.error));
-        }
-    }
-    if (layout.drafter_plan.has_value()) {
-        if (drafter_ckpt == nullptr) {
-            return Result<WarpWriteSummary>::failure(
-                "internal error: missing drafter checkpoint for drafter/mtp section");
-        }
-        if (auto dr = stream_tensor_section(writer, *drafter_ckpt,
-                                            TensorSectionDesc{
-                                                .name = kSectionDrafterMtp,
-                                                .plan = layout.drafter_plan->tensors,
-                                                .expected_bytes = layout.drafter_plan->section_size,
-                                            },
-                                            options, nullptr);
-            !dr.ok()) {
-            return Result<WarpWriteSummary>::failure(std::move(dr.error));
-        }
-    }
-    if (layout.vision_plan.has_value()) {
-        if (auto vis = stream_tensor_section(writer, ckpt,
-                                             TensorSectionDesc{
-                                                 .name = kSectionVision,
-                                                 .plan = layout.vision_plan->tensors,
-                                                 .expected_bytes = layout.vision_plan->section_size,
-                                                 .validate_finite_bf16 = true,
-                                             },
-                                             options, nullptr);
-            !vis.ok()) {
-            return Result<WarpWriteSummary>::failure(std::move(vis.error));
-        }
+    if (auto trail = stream_optional_trailing_sections(writer, ckpt, options, layout, quant_backend,
+                                                       drafter_ckpt);
+        !trail.ok()) {
+        return Result<WarpWriteSummary>::failure(std::move(trail.error));
     }
     return writer.finalize();
 }

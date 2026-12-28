@@ -3871,18 +3871,20 @@ class FakeVisionPipeAFacade final : public scheduler::PipeAEngineFacade {
     }
     const scheduler::EngineModelInfo& model_info() const override { return info_; }
     const sampling::ReasoningDialect& dialect() const override { return dialect_; }
-    scheduler::VisionCapabilities vision_capabilities() const noexcept override {
-        return scheduler::VisionCapabilities{
-            .supported = vision_enabled_,
-            .has_weights = vision_enabled_,
-            .active_mode =
-                vision_enabled_ ? WARP_VISION_MODE_ENCODER_REGION : WARP_VISION_MODE_DISABLED,
-        };
-    }
-    scheduler::AudioCapabilities audio_capabilities() const noexcept override {
-        return scheduler::AudioCapabilities{
-            .supported = audio_enabled_,
-            .has_weights = audio_enabled_,
+    scheduler::MediaCapabilities media_capabilities() const noexcept override {
+        return scheduler::MediaCapabilities{
+            .vision =
+                scheduler::VisionCapabilities{
+                    .supported = vision_enabled_,
+                    .has_weights = vision_enabled_,
+                    .active_mode = vision_enabled_ ? WARP_VISION_MODE_ENCODER_REGION
+                                                   : WARP_VISION_MODE_DISABLED,
+                },
+            .audio =
+                scheduler::AudioCapabilities{
+                    .supported = audio_enabled_,
+                    .has_weights = audio_enabled_,
+                },
         };
     }
     bool has_active_prefill() const noexcept override {
@@ -4889,7 +4891,7 @@ TEST(C99EngineHostTest, AlwaysResidentUnifiedDisabledClearsCapabilitiesAndReject
         spec.vram_weights_bytes = 2ULL * kGiB;
         spec.vision.bytes = 100ULL * kMiB;
         spec.vision.always_resident = true;
-        spec.has_audio = true;
+        spec.vision.has_audio = true;
         return Result<ModelFootprintSpec>::success(spec);
     };
     hooks.model_loader = [counters](const warp_model_config_t& cfg,

@@ -19,6 +19,7 @@ from safetensors.numpy import save_file
 
 from warp_golden import activations as activations_mod
 from warp_golden import unified_embedder_oracle as oracle_mod
+from warp_golden import vision_oracle as vision_oracle_mod
 from warp_golden.cli import run_cli
 from warp_golden.package import (
     EMBED_TOKENS_TENSOR,
@@ -51,11 +52,9 @@ from warp_golden.unified_embedder_oracle import (
     _capture_audio_case,
     _capture_vision_case,
     _collect_audio_shard,
-    _default_revision_from_path,
     _direct_48x48x3_bf16_and_pos,
     _E2EPromptSpec,
     _extract_unified_subconfigs,
-    _load_prefixed_state_dict,
     _make_audio_waveform,
     _make_lowvar_rgb8,
     _MediaSpanSpec,
@@ -66,6 +65,7 @@ from warp_golden.unified_embedder_oracle import (
     capture_unified_embedder_package,
     resolve_default_gemma4_12b_snapshot,
 )
+from warp_golden.vision_oracle import _default_revision_from_path, _load_prefixed_state_dict
 
 PATCH_DIM = MODEL_PATCH_SIZE * MODEL_PATCH_SIZE * 3
 MM_EMBED_DIM = 8
@@ -159,6 +159,9 @@ class _UnifiedTensor(FakeTensor):
     def __getitem__(self, key: Any) -> _UnifiedTensor:
         return _UnifiedTensor(self.arr[_unwrap_arr(key)], device=self.device)
 
+    def __eq__(self, other: object) -> Any:
+        return _UnifiedTensor(self.arr == _unwrap_arr(other), device=self.device)
+
     def __ne__(self, other: object) -> Any:
         return _UnifiedTensor(self.arr != _unwrap_arr(other), device=self.device)
 
@@ -169,22 +172,12 @@ class _UnifiedTensor(FakeTensor):
         return _UnifiedTensor(self.arr / _unwrap_arr(other), device=self.device)
 
 
-class _UnifiedNN:
-    def Parameter(self, tensor: _UnifiedTensor, *, requires_grad: bool = False) -> _UnifiedTensor:  # noqa: N802
-        _ = requires_grad
-        return tensor
-
-
 class _UnifiedTorch(FakeTorch):
     __version__ = "2.15.0-fake"
     Tensor = _UnifiedTensor
     uint8 = np.dtype(np.uint8)
     int32 = np.dtype(np.int32)
     long = np.dtype(np.int64)
-
-    def __init__(self, *, cuda_available: bool = True) -> None:
-        super().__init__(cuda_available=cuda_available)
-        self.nn = _UnifiedNN()  # type: ignore[assignment]
 
     def device(self, name: str) -> Any:
         return _FakeDevice(name)
@@ -682,6 +675,7 @@ def _install_unified_fakes(
     )
     monkeypatch.setattr(oracle_mod, "_UNIFIED_MODELING_MOD", modeling_mod)
     monkeypatch.setattr(oracle_mod, "safe_open", _unified_safe_open)
+    monkeypatch.setattr(vision_oracle_mod, "safe_open", _unified_safe_open)
     monkeypatch.setattr(activations_mod, "_TORCH", fake_torch)
     monkeypatch.setattr(activations_mod, "safe_open", _unified_safe_open)
     return fake_torch, modeling_mod

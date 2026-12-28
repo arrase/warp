@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <format>
+#include <functional>
 #include <limits>
 #include <new>
 #include <nlohmann/json.hpp>
@@ -682,10 +683,12 @@ bool verify_meta_gemma4_unified_vision_config(const nlohmann::json& doc,
     (void)parse_u64(vc.at("output_proj_dims"), parsed.output_proj_dims);
 
     uint64_t merged_patch = 0ULL;
-    uint64_t patch_area = 0ULL;
-    if (!checked_mul_u64(patch_size, pooling_kernel_size, merged_patch) ||
-        !checked_mul_u64(merged_patch, merged_patch, patch_area) ||
-        !checked_mul_u64(patch_area, 3ULL, parsed.patch_dim)) {
+    if (!checked_mul_u64(patch_size, pooling_kernel_size, merged_patch)) {
+        errors.emplace_back("meta section vision_config patch dimension overflow");
+        return false;
+    }
+    if (uint64_t patch_area = 0ULL; !checked_mul_u64(merged_patch, merged_patch, patch_area) ||
+                                    !checked_mul_u64(patch_area, 3ULL, parsed.patch_dim)) {
         errors.emplace_back("meta section vision_config patch dimension overflow");
         return false;
     }
@@ -947,12 +950,15 @@ void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry>
     }
 }
 
+struct VerifiedMetaOutputs {
+    std::optional<size_t> readout_code_count;
+    std::optional<VerifiedVisionMeta> vision_meta;
+    std::optional<VerifiedGemma4UnifiedMeta> unified_meta;
+};
+
 void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
                          std::span<const SectionEntry> active_sections,
-                         std::optional<size_t>& out_readout_code_count,
-                         std::optional<VerifiedVisionMeta>& out_vision_meta,
-                         std::optional<VerifiedGemma4UnifiedMeta>& out_unified_meta,
-                         std::vector<std::string>& errors) {
+                         VerifiedMetaOutputs& out_meta, std::vector<std::string>& errors) {
     auto meta_text = read_section_text_fd(fd, meta_sec);
     if (!meta_text.ok()) {
         errors.push_back(std::move(meta_text.error));
@@ -978,9 +984,9 @@ void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
         errors.push_back(
             std::format("meta section arch does not match header arch '{}'", expected_arch));
     }
-    verify_meta_embed_and_readout(doc, active_sections, out_readout_code_count, errors);
+    verify_meta_embed_and_readout(doc, active_sections, out_meta.readout_code_count, errors);
     verify_meta_drafter(doc, active_sections, errors);
-    verify_meta_vision(doc, active_sections, out_vision_meta, out_unified_meta, errors);
+    verify_meta_vision(doc, active_sections, out_meta.vision_meta, out_meta.unified_meta, errors);
     const auto fp_it = doc.find("footprint");
     if (fp_it == doc.end() || !fp_it->is_object()) {
         errors.emplace_back("meta section footprint must be a JSON object");
@@ -1618,19 +1624,18 @@ void verify_vision_section(int fd, std::span<const SectionEntry> active_sections
 void verify_gemma4_unified_tensor_shapes(
     const WarpTensorIndex& index, const std::optional<VerifiedGemma4UnifiedMeta>& unified_meta,
     std::vector<std::string>& errors) {
-    std::array<const WarpTensorDesc*, kGemma4UnifiedTensorNames.size()> found{};
-    bool all_present = true;
-    for (size_t i = 0; i < kGemma4UnifiedTensorNames.size(); ++i) {
-        const WarpTensorDesc* desc = index.find(kGemma4UnifiedTensorNames[i]);
+    std::vector<std::reference_wrapper<const WarpTensorDesc>> found;
+    found.reserve(kGemma4UnifiedTensorNames.size());
+    for (const std::string_view name : kGemma4UnifiedTensorNames) {
+        const WarpTensorDesc* desc = index.find(name);
         if (desc == nullptr || desc->section != kSectionGemma4Unified) {
-            errors.push_back(std::format("gemma4_unified section is missing required tensor '{}'",
-                                         kGemma4UnifiedTensorNames[i]));
-            all_present = false;
+            errors.push_back(
+                std::format("gemma4_unified section is missing required tensor '{}'", name));
         } else {
-            found[i] = desc;
+            found.emplace_back(*desc);
         }
     }
-    if (!all_present) {
+    if (found.size() != kGemma4UnifiedTensorNames.size()) {
         return;
     }
 
@@ -1638,21 +1643,21 @@ void verify_gemma4_unified_tensor_shapes(
     if (unified_meta.has_value()) {
         dims = *unified_meta;
     } else {
-        const WarpTensorDesc* dense_w = found[2];
-        const WarpTensorDesc* pos_emb = found[6];
-        const WarpTensorDesc* vis_proj = found[9];
-        const WarpTensorDesc* aud_proj = found[10];
-        if (dense_w->shape.size() != 2U || pos_emb->shape.size() != 3U ||
-            vis_proj->shape.size() != 2U || aud_proj->shape.size() != 2U) {
+        const WarpTensorDesc& dense_w = found[2].get();
+        const WarpTensorDesc& pos_emb = found[6].get();
+        const WarpTensorDesc& vis_proj = found[9].get();
+        const WarpTensorDesc& aud_proj = found[10].get();
+        if (dense_w.shape.size() != 2U || pos_emb.shape.size() != 3U ||
+            vis_proj.shape.size() != 2U || aud_proj.shape.size() != 2U) {
             errors.emplace_back(
                 "gemma4_unified tensors have invalid ranks for shape consistency check");
             return;
         }
-        dims.mm_embed_dim = dense_w->shape[0];
-        dims.patch_dim = dense_w->shape[1];
-        dims.mm_posemb_size = pos_emb->shape[0];
-        dims.output_proj_dims = vis_proj->shape[0];
-        dims.audio_embed_dim = aud_proj->shape[1];
+        dims.mm_embed_dim = dense_w.shape[0];
+        dims.patch_dim = dense_w.shape[1];
+        dims.mm_posemb_size = pos_emb.shape[0];
+        dims.output_proj_dims = vis_proj.shape[0];
+        dims.audio_embed_dim = aud_proj.shape[1];
     }
 
     const std::array<uint64_t, 1> patch_1d{dims.patch_dim};
@@ -1667,7 +1672,7 @@ void verify_gemma4_unified_tensor_shapes(
     };
 
     for (size_t i = 0; i < found.size(); ++i) {
-        const WarpTensorDesc& desc = *found[i];
+        const WarpTensorDesc& desc = found[i].get();
         const std::span<const uint64_t> exp = expected_shapes[i];
         if (desc.shape.size() != exp.size() ||
             !std::equal(desc.shape.begin(), desc.shape.end(), exp.begin())) {
@@ -1754,14 +1759,11 @@ void verify_gemma4_unified_section(int fd, std::span<const SectionEntry> active_
 
 void verify_meta_and_index(int fd, uint32_t arch_id, std::span<const SectionEntry> active_sections,
                            VerifyReport& report, std::optional<WarpTensorIndex>& out_index,
-                           std::optional<size_t>& out_readout_code_count,
-                           std::optional<VerifiedVisionMeta>& out_vision_meta,
-                           std::optional<VerifiedGemma4UnifiedMeta>& out_unified_meta) {
+                           VerifiedMetaOutputs& out_meta) {
     for (const SectionEntry& sec : active_sections) {
         const std::string_view name = section_entry_name(sec);
         if (name == "meta") {
-            verify_meta_section(fd, sec, arch_id, active_sections, out_readout_code_count,
-                                out_vision_meta, out_unified_meta, report.errors);
+            verify_meta_section(fd, sec, arch_id, active_sections, out_meta, report.errors);
         } else if (name == "tensors.index") {
             verify_tensor_index_section(fd, sec, active_sections, report, out_index);
         }
@@ -2155,21 +2157,19 @@ VerifyReport verify_warp_file(const std::filesystem::path& path, const VerifyOpt
     }
 
     std::optional<WarpTensorIndex> parsed_index;
-    std::optional<size_t> meta_readout_code_count;
-    std::optional<VerifiedVisionMeta> vision_meta;
-    std::optional<VerifiedGemma4UnifiedMeta> unified_meta;
+    VerifiedMetaOutputs meta_outputs;
     verify_meta_and_index(fd.get(), block.file_header.arch_id, active_sections, report,
-                          parsed_index, meta_readout_code_count, vision_meta, unified_meta);
+                          parsed_index, meta_outputs);
 
     std::vector<std::byte> io_buf;
-    verify_readout_section(fd.get(), active_sections, parsed_index, meta_readout_code_count,
+    verify_readout_section(fd.get(), active_sections, parsed_index, meta_outputs.readout_code_count,
                            !options.quick, io_buf, report.errors);
     verify_moe_sections(fd.get(), active_sections, !options.quick, io_buf, report.errors);
     verify_drafter_mtp_section(active_sections, parsed_index, report.errors);
-    verify_vision_section(fd.get(), active_sections, parsed_index, vision_meta, !options.quick,
-                          io_buf, report.errors);
-    verify_gemma4_unified_section(fd.get(), active_sections, parsed_index, unified_meta,
-                                  !options.quick, io_buf, report.errors);
+    verify_vision_section(fd.get(), active_sections, parsed_index, meta_outputs.vision_meta,
+                          !options.quick, io_buf, report.errors);
+    verify_gemma4_unified_section(fd.get(), active_sections, parsed_index,
+                                  meta_outputs.unified_meta, !options.quick, io_buf, report.errors);
 
     if (!options.quick) {
         (void)::posix_fadvise(fd.get(), 0, 0, POSIX_FADV_SEQUENTIAL);

@@ -113,9 +113,9 @@ template <typename Fn> [[nodiscard]] warp_status_t feasibility_ffi_guard(Fn&& fn
         budget->struct_size != sizeof(warp_feasibility_budget_t)) {
         return WARP_ERR_STRUCT_SIZE;
     }
-    constexpr uint32_t kValidMediaFlags =
-        WARP_MEDIA_SPEC_ALWAYS_RESIDENT | WARP_MEDIA_SPEC_HAS_AUDIO;
-    if ((spec->media_flags & ~kValidMediaFlags) != 0U) {
+    if (constexpr uint32_t kValidMediaFlags =
+            WARP_MEDIA_SPEC_ALWAYS_RESIDENT | WARP_MEDIA_SPEC_HAS_AUDIO;
+        (spec->media_flags & ~kValidMediaFlags) != 0U) {
         return WARP_ERR_INVALID_ARG;
     }
     if (req_cfg != nullptr) {

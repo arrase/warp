@@ -1511,7 +1511,7 @@ TEST(FeasibilityAlwaysResidentUnifiedTest, ZeroDriftMxfp8AndTiedBf16AllTiersAndM
 
     const ModelFootprintSpec rt = ModelFootprintSpec::from_c(c_spec);
     EXPECT_TRUE(rt.vision.always_resident);
-    EXPECT_TRUE(rt.has_audio);
+    EXPECT_TRUE(rt.vision.has_audio);
     EXPECT_EQ(rt.vision.bytes, c_spec.vision_bytes);
     EXPECT_EQ(rt.vision.encoder_borrow_pages, 0U);
     EXPECT_EQ(rt.to_c().media_flags, c_spec.media_flags);
@@ -1549,7 +1549,7 @@ TEST(FeasibilityAlwaysResidentUnifiedTest, ZeroDriftMxfp8AndTiedBf16AllTiersAndM
     unified_12b.vision.bytes = kUnified12bVmmBytes;
     unified_12b.vision.encoder_borrow_pages = 0U;
     unified_12b.vision.always_resident = true;
-    unified_12b.has_audio = true;
+    unified_12b.vision.has_audio = true;
 
     const uint64_t text_pers =
         MemoryGovernorCore::estimate_persistent_scratch_bytes(text_12b, 4U, 32768U, 512U, 64U);

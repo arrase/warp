@@ -221,6 +221,46 @@ Result<bool> parse_gemma4_unified_processor_fields(const nlohmann::json& process
     return Result<bool>::success(true);
 }
 
+Result<bool> parse_gemma4_unified_vision_fields(const nlohmann::json& vis_cfg,
+                                                uint64_t text_hidden_size,
+                                                Gemma4UnifiedConfig& out) {
+    if (!read_pos_u32(vis_cfg, "patch_size", out.patch_size) ||
+        !read_pos_u32(vis_cfg, "pooling_kernel_size", out.pooling_kernel_size) ||
+        !read_pos_u32(vis_cfg, "mm_embed_dim", out.mm_embed_dim) ||
+        !read_pos_u32(vis_cfg, "mm_posemb_size", out.mm_posemb_size) ||
+        !read_pos_u32(vis_cfg, "output_proj_dims", out.output_proj_dims)) {
+        return Result<bool>::failure(
+            "vision_config missing required positive integer geometry fields");
+    }
+    if (out.output_proj_dims != text_hidden_size) {
+        return Result<bool>::failure(
+            std::format("vision_config.output_proj_dims ({}) does not match text hidden_size ({})",
+                        out.output_proj_dims, text_hidden_size));
+    }
+
+    uint64_t merged_patch = 0ULL;
+    if (!checked_mul_u64(out.patch_size, out.pooling_kernel_size, merged_patch)) {
+        return Result<bool>::failure("vision_config patch dimension overflow");
+    }
+    if (uint64_t patch_area = 0ULL; !checked_mul_u64(merged_patch, merged_patch, patch_area) ||
+                                    !checked_mul_u64(patch_area, 3ULL, out.patch_dim)) {
+        return Result<bool>::failure("vision_config patch dimension overflow");
+    }
+
+    if (const auto ln_it = vis_cfg.find("layer_norm_eps");
+        ln_it != vis_cfg.end() && !ln_it->is_null() &&
+        !read_pos_f64(vis_cfg, "layer_norm_eps", out.layer_norm_eps)) {
+        return Result<bool>::failure(
+            "vision_config.layer_norm_eps must be a finite positive number");
+    }
+    if (const auto rms_it = vis_cfg.find("rms_norm_eps");
+        rms_it != vis_cfg.end() && !rms_it->is_null() &&
+        !read_pos_f64(vis_cfg, "rms_norm_eps", out.vision_rms_norm_eps)) {
+        return Result<bool>::failure("vision_config.rms_norm_eps must be a finite positive number");
+    }
+    return Result<bool>::success(true);
+}
+
 Result<Gemma4UnifiedConfig> parse_gemma4_unified_config(const nlohmann::json& hf_config,
                                                         const nlohmann::json& processor_config,
                                                         uint64_t text_hidden_size) {
@@ -254,39 +294,9 @@ Result<Gemma4UnifiedConfig> parse_gemma4_unified_config(const nlohmann::json& hf
     const nlohmann::json& aud_cfg = *aud_it;
 
     Gemma4UnifiedConfig out;
-    if (!read_pos_u32(vis_cfg, "patch_size", out.patch_size) ||
-        !read_pos_u32(vis_cfg, "pooling_kernel_size", out.pooling_kernel_size) ||
-        !read_pos_u32(vis_cfg, "mm_embed_dim", out.mm_embed_dim) ||
-        !read_pos_u32(vis_cfg, "mm_posemb_size", out.mm_posemb_size) ||
-        !read_pos_u32(vis_cfg, "output_proj_dims", out.output_proj_dims)) {
-        return Result<Gemma4UnifiedConfig>::failure(
-            "vision_config missing required positive integer geometry fields");
-    }
-    if (out.output_proj_dims != text_hidden_size) {
-        return Result<Gemma4UnifiedConfig>::failure(
-            std::format("vision_config.output_proj_dims ({}) does not match text hidden_size ({})",
-                        out.output_proj_dims, text_hidden_size));
-    }
-
-    uint64_t merged_patch = 0ULL;
-    uint64_t patch_area = 0ULL;
-    if (!checked_mul_u64(out.patch_size, out.pooling_kernel_size, merged_patch) ||
-        !checked_mul_u64(merged_patch, merged_patch, patch_area) ||
-        !checked_mul_u64(patch_area, 3ULL, out.patch_dim)) {
-        return Result<Gemma4UnifiedConfig>::failure("vision_config patch dimension overflow");
-    }
-
-    if (const auto ln_it = vis_cfg.find("layer_norm_eps");
-        ln_it != vis_cfg.end() && !ln_it->is_null() &&
-        !read_pos_f64(vis_cfg, "layer_norm_eps", out.layer_norm_eps)) {
-        return Result<Gemma4UnifiedConfig>::failure(
-            "vision_config.layer_norm_eps must be a finite positive number");
-    }
-    if (const auto rms_it = vis_cfg.find("rms_norm_eps");
-        rms_it != vis_cfg.end() && !rms_it->is_null() &&
-        !read_pos_f64(vis_cfg, "rms_norm_eps", out.vision_rms_norm_eps)) {
-        return Result<Gemma4UnifiedConfig>::failure(
-            "vision_config.rms_norm_eps must be a finite positive number");
+    if (auto vis_res = parse_gemma4_unified_vision_fields(vis_cfg, text_hidden_size, out);
+        !vis_res.ok()) {
+        return Result<Gemma4UnifiedConfig>::failure(std::move(vis_res.error));
     }
 
     if (!read_pos_u32(aud_cfg, "audio_embed_dim", out.audio_embed_dim)) {

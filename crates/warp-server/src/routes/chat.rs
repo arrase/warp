@@ -57,6 +57,61 @@ pub async fn chat_completions(
     }
 }
 
+fn resolve_media_profiles(
+    model: &dyn ModelHandle,
+    image_count: usize,
+    audio_count: usize,
+) -> Result<(Option<ImageProfile>, Option<AudioProfile>), ApiError> {
+    let vision_profile = if image_count > 0 {
+        let Some(&profile) = model.vision_profile() else {
+            return Err(ApiError::bad_request_param(
+                "model does not support image inputs",
+                "messages",
+                "vision_not_supported",
+            ));
+        };
+        Some(profile)
+    } else {
+        None
+    };
+
+    let audio_profile = if audio_count > 0 {
+        let Some(profile) = model.audio_profile() else {
+            return Err(ApiError::audio_not_supported(
+                "model does not support audio inputs",
+            ));
+        };
+        Some(profile)
+    } else {
+        None
+    };
+
+    if image_count > 0 || audio_count > 0 {
+        media::validate_media_item_count(image_count, audio_count)?;
+    }
+
+    Ok((vision_profile, audio_profile))
+}
+
+fn validate_logit_bias_ids(
+    biases: &[sys::warp_logit_bias_t],
+    vocab_size: usize,
+) -> Result<(), ApiError> {
+    for entry in biases {
+        if entry.token_id < 0 || (entry.token_id as usize) >= vocab_size {
+            return Err(ApiError::bad_request_param(
+                format!(
+                    "logit_bias token id {} out of range [0, {vocab_size})",
+                    entry.token_id
+                ),
+                "logit_bias",
+                "invalid_value",
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn handle_chat_completions(
     state: Arc<AppState>,
     body: Result<Bytes, BytesRejection>,
@@ -89,47 +144,9 @@ async fn handle_chat_completions(
             ),
         })?;
 
-    let vision_profile = if image_count > 0 {
-        let Some(&profile) = model.vision_profile() else {
-            return Err(ApiError::bad_request_param(
-                "model does not support image inputs",
-                "messages",
-                "vision_not_supported",
-            ));
-        };
-        Some(profile)
-    } else {
-        None
-    };
-
-    let audio_profile = if audio_count > 0 {
-        let Some(profile) = model.audio_profile() else {
-            return Err(ApiError::audio_not_supported(
-                "model does not support audio inputs",
-            ));
-        };
-        Some(profile)
-    } else {
-        None
-    };
-
-    if image_count > 0 || audio_count > 0 {
-        media::validate_media_item_count(image_count, audio_count)?;
-    }
-
-    let vocab_size = model.vocab_size();
-    for entry in &validated.user_logit_biases {
-        if entry.token_id < 0 || (entry.token_id as usize) >= vocab_size {
-            return Err(ApiError::bad_request_param(
-                format!(
-                    "logit_bias token id {} out of range [0, {vocab_size})",
-                    entry.token_id
-                ),
-                "logit_bias",
-                "invalid_value",
-            ));
-        }
-    }
+    let (vision_profile, audio_profile) =
+        resolve_media_profiles(model.as_ref(), image_count, audio_count)?;
+    validate_logit_bias_ids(&validated.user_logit_biases, model.vocab_size())?;
 
     // 2. Admission permit (immediate 503 capacity_exceeded when full).
     let permit = state

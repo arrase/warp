@@ -8,7 +8,7 @@ import struct
 import zlib
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 from safetensors import safe_open
@@ -505,9 +505,9 @@ def generate_vision_dsp_package(
     )
 
 
-def resolve_default_gemma4_26b_snapshot() -> Path:
-    """Resolve the local Hugging Face cache snapshot for gemma-4-26B-A4B-it-qat-q4_0-unquantized."""
-    snapshots_dir = Path.home() / ".cache" / "huggingface" / "hub" / HF_CACHE_MODEL_DIR / "snapshots"
+def resolve_hf_cache_snapshot(model_cache_dir: str) -> Path:
+    """Resolve the newest local Hugging Face cache snapshot for a given hub model directory."""
+    snapshots_dir = Path.home() / ".cache" / "huggingface" / "hub" / model_cache_dir / "snapshots"
     if not snapshots_dir.is_dir():
         raise GoldenError(f"HF snapshot directory not found: {snapshots_dir}")
     candidates = sorted(p for p in snapshots_dir.iterdir() if p.is_dir())
@@ -516,22 +516,41 @@ def resolve_default_gemma4_26b_snapshot() -> Path:
     return candidates[-1]
 
 
+def resolve_default_gemma4_26b_snapshot() -> Path:
+    """Resolve the local Hugging Face cache snapshot for gemma-4-26B-A4B-it-qat-q4_0-unquantized."""
+    return resolve_hf_cache_snapshot(HF_CACHE_MODEL_DIR)
+
+
 def _default_revision_from_path(input_root: Path) -> str:
     if input_root.parent.name == "snapshots":
         return input_root.name
     return "local"
 
 
-def _resolve_torch_device(device: str) -> torch.device:
+class _TorchCudaLike(Protocol):
+    def is_available(self) -> bool: ...
+
+
+class _TorchDeviceModule(Protocol):
+    cuda: _TorchCudaLike
+
+    def device(self, name: str) -> torch.device: ...
+
+
+def _resolve_torch_device_for(device: str, torch_mod: _TorchDeviceModule) -> torch.device:
     if device not in _SUPPORTED_DEVICES:
         raise GoldenError(f"unsupported --device '{device}'; expected one of {sorted(_SUPPORTED_DEVICES)}")
     if device == "auto":
-        resolved: torch.device = _TORCH.device("cuda" if _TORCH.cuda.is_available() else "cpu")
+        resolved: torch.device = torch_mod.device("cuda" if torch_mod.cuda.is_available() else "cpu")
         return resolved
-    if device == "cuda" and not _TORCH.cuda.is_available():
+    if device == "cuda" and not torch_mod.cuda.is_available():
         raise GoldenError("--device cuda requested, but torch.cuda.is_available() is False")
-    resolved_explicit: torch.device = _TORCH.device(device)
+    resolved_explicit: torch.device = torch_mod.device(device)
     return resolved_explicit
+
+
+def _resolve_torch_device(device: str) -> torch.device:
+    return _resolve_torch_device_for(device, _TORCH)
 
 
 def _load_prefixed_state_dict(

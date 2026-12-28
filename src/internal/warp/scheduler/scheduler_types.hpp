@@ -137,6 +137,11 @@ struct AudioCapabilities {
     bool has_weights = false;
 };
 
+struct MediaCapabilities {
+    VisionCapabilities vision{};
+    AudioCapabilities audio{};
+};
+
 struct VisionMetrics {
     uint64_t vision_images_total = 0ULL;
     uint64_t vision_encode_time_us = 0ULL;
@@ -274,8 +279,7 @@ class PipeAEngineFacade {
         (void)max_pages;
         return 0U;
     }
-    [[nodiscard]] virtual VisionCapabilities vision_capabilities() const noexcept { return {}; }
-    [[nodiscard]] virtual AudioCapabilities audio_capabilities() const noexcept { return {}; }
+    [[nodiscard]] virtual MediaCapabilities media_capabilities() const noexcept { return {}; }
     [[nodiscard]] virtual warp_speculative_mode_t active_speculative_mode() const noexcept {
         return WARP_SPECULATIVE_DISABLED;
     }

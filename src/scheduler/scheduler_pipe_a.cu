@@ -4186,12 +4186,11 @@ size_t SchedulerPipeA::restore_borrowed_moe_pages(size_t max_pages) {
     return backend_->restore_borrowed_moe_pages(max_pages);
 }
 
-VisionCapabilities SchedulerPipeA::vision_capabilities() const noexcept {
-    return backend_->vision_capabilities();
-}
-
-AudioCapabilities SchedulerPipeA::audio_capabilities() const noexcept {
-    return backend_->audio_capabilities();
+MediaCapabilities SchedulerPipeA::media_capabilities() const noexcept {
+    return MediaCapabilities{
+        .vision = backend_->vision_capabilities(),
+        .audio = backend_->audio_capabilities(),
+    };
 }
 
 warp_speculative_mode_t SchedulerPipeA::active_speculative_mode() const noexcept {

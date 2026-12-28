@@ -195,6 +195,10 @@ class _FakeNN:
     def __init__(self) -> None:
         self.functional = _FakeFunctional()
 
+    def Parameter(self, tensor: Any, *, requires_grad: bool = False) -> Any:  # noqa: N802
+        _ = requires_grad
+        return tensor
+
 
 class FakeTorch:
     """Deterministic NumPy-backed stand-in for the torch module."""

@@ -405,7 +405,7 @@ void parse_capabilities_and_codecs(const nlohmann::json& meta, ModelFootprintSpe
         spec.stateless_readout = true;
     }
     if (read_json_bool_eq(caps, "audio", true)) {
-        spec.has_audio = true;
+        spec.vision.has_audio = true;
     }
     (void)read_json_bool(caps, "tie_word_embeddings", tie_word_embeddings);
 
@@ -597,7 +597,7 @@ void read_footprint_bytes(const nlohmann::json& meta, MetaFootprintBytes& out) {
     if (fp.unified_media > 0ULL) {
         spec.vision.bytes = round_up_u64(fp.unified_media, kVmmPageBytes);
         spec.vision.always_resident = true;
-        spec.has_audio = true;
+        spec.vision.has_audio = true;
     } else {
         spec.vision.bytes = (fp.vision > 0ULL) ? round_up_u64(fp.vision, kVmmPageBytes) : 0ULL;
     }
@@ -2235,7 +2235,7 @@ ModelFootprintSpec ModelFootprintSpec::from_c(const warp_feasibility_model_spec_
     out.vision.bytes = spec.vision_bytes;
     out.vision.encoder_borrow_pages = spec.vision_encoder_borrow_pages;
     out.vision.always_resident = (spec.media_flags & WARP_MEDIA_SPEC_ALWAYS_RESIDENT) != 0U;
-    out.has_audio = (spec.media_flags & WARP_MEDIA_SPEC_HAS_AUDIO) != 0U;
+    out.vision.has_audio = (spec.media_flags & WARP_MEDIA_SPEC_HAS_AUDIO) != 0U;
     return out;
 }
 
@@ -2284,7 +2284,7 @@ warp_feasibility_model_spec_t ModelFootprintSpec::to_c() const noexcept {
     if (vision.always_resident) {
         out.media_flags |= WARP_MEDIA_SPEC_ALWAYS_RESIDENT;
     }
-    if (has_audio) {
+    if (vision.has_audio) {
         out.media_flags |= WARP_MEDIA_SPEC_HAS_AUDIO;
     }
     return out;
