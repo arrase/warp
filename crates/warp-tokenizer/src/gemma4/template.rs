@@ -977,6 +977,42 @@ fn strip_thinking(text: &str) -> String {
     out.trim().to_owned()
 }
 
+fn build_template_content_part(
+    role: &str,
+    part: &ContentPart,
+    subst: &mut SentinelTable,
+    image_urls: &mut Vec<String>,
+    audio_inputs: &mut Vec<InputAudioPart>,
+) -> serde_json::Value {
+    let mut pmap = serde_json::Map::new();
+    pmap.insert(
+        "type".to_owned(),
+        serde_json::Value::String(part.kind.clone()),
+    );
+    match part.kind.as_str() {
+        "image_url" => {
+            if let Some(image_url) = &part.image_url {
+                image_urls.push(image_url.url.clone());
+            }
+        }
+        "input_audio" => {
+            if let Some(input_audio) = &part.input_audio {
+                audio_inputs.push(input_audio.clone());
+            }
+        }
+        _ => {
+            if let Some(text) = &part.text {
+                let prepared = prepare_content_text(role, text);
+                pmap.insert(
+                    "text".to_owned(),
+                    serde_json::Value::String(subst.insert(prepared)),
+                );
+            }
+        }
+    }
+    serde_json::Value::Object(pmap)
+}
+
 fn build_template_messages(
     messages: &[NormalizedMessage],
     subst: &mut SentinelTable,
@@ -1002,27 +1038,13 @@ fn build_template_messages(
                         parts
                             .iter()
                             .map(|part| {
-                                let mut pmap = serde_json::Map::new();
-                                pmap.insert(
-                                    "type".to_owned(),
-                                    serde_json::Value::String(part.kind.clone()),
-                                );
-                                if part.kind == "image_url" {
-                                    if let Some(image_url) = &part.image_url {
-                                        image_urls.push(image_url.url.clone());
-                                    }
-                                } else if part.kind == "input_audio" {
-                                    if let Some(input_audio) = &part.input_audio {
-                                        audio_inputs.push(input_audio.clone());
-                                    }
-                                } else if let Some(text) = &part.text {
-                                    let prepared = prepare_content_text(&msg.role, text);
-                                    pmap.insert(
-                                        "text".to_owned(),
-                                        serde_json::Value::String(subst.insert(prepared)),
-                                    );
-                                }
-                                serde_json::Value::Object(pmap)
+                                build_template_content_part(
+                                    &msg.role,
+                                    part,
+                                    subst,
+                                    image_urls,
+                                    audio_inputs,
+                                )
                             })
                             .collect(),
                     ),

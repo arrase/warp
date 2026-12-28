@@ -4328,6 +4328,61 @@ TEST(C99EngineHostTest, MultimodalStagingValidationAndImmediateLeaseRelease) {
     }
 }
 
+// Builds a multimodal warp_request_t bound to a staged pinned lease for negative rejection checks.
+warp_request_t make_multimodal_rejection_request(uint64_t id, const char* model_id,
+                                                 const StagedMultimodalPayload& payload,
+                                                 uint64_t lease_handle, uint32_t task_kind) {
+    warp_request_t req{};
+    req.struct_size = sizeof(req);
+    req.task_kind = task_kind;
+    req.request_id = id;
+    req.model_id = model_id;
+    req.prompt_tokens = payload.tokens_ptr;
+    req.prompt_token_count = payload.token_count;
+    req.staging_lease_handle = lease_handle;
+    req.max_new_tokens = (task_kind == WARP_TASK_GENERATE) ? 4U : 0U;
+    req.flags = WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+    req.top_p = 1.0F;
+    return req;
+}
+
+// Verifies audio multimodal payloads are rejected synchronously without leaking the caller's lease.
+void assert_audio_payload_rejected_without_leak(warp_engine_t* eng, std::span<const int32_t> prompt,
+                                                uint64_t req_id_base,
+                                                std::span<const warp_media_item_desc_t> items) {
+    auto assert_live_leases = [&](uint64_t expected) {
+        warp_engine_metrics_t metrics{};
+        metrics.struct_size = sizeof(metrics);
+        ASSERT_EQ(warp_engine_metrics(eng, &metrics), WARP_OK);
+        EXPECT_EQ(metrics.staging_leases_live, expected);
+    };
+
+    warp_staging_lease_t lease{};
+    lease.struct_size = sizeof(lease);
+    ASSERT_EQ(warp_staging_acquire(eng, 65536ULL, &lease), WARP_OK);
+    assert_live_leases(1ULL);
+
+    auto staged = pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt, items);
+    auto r_gen = make_multimodal_rejection_request(req_id_base, "vision-model", staged,
+                                                   lease.handle, WARP_TASK_GENERATE);
+    EXPECT_EQ(warp_submit(eng, &r_gen), WARP_ERR_INVALID_ARG);
+
+    auto r_score = make_multimodal_rejection_request(req_id_base + 1ULL, "vision-model", staged,
+                                                     lease.handle, WARP_TASK_SCORE_FORCED);
+    EXPECT_EQ(warp_submit(eng, &r_score), WARP_ERR_INVALID_ARG);
+
+    auto r_txt = make_multimodal_rejection_request(req_id_base + 2ULL, "text-only-model", staged,
+                                                   lease.handle, WARP_TASK_GENERATE);
+    EXPECT_EQ(warp_submit(eng, &r_txt), WARP_ERR_UNSUPPORTED);
+
+    // Caller retains lease ownership on synchronous rejection and releases cleanly.
+    assert_live_leases(1ULL);
+    EXPECT_EQ(warp_staging_release(eng, lease.handle), WARP_OK);
+    assert_live_leases(0ULL);
+}
+
+// Phase 18 negative control: C++ engine rejects audio kinds on image-only/text-only models
+// until Phases 19/20 wire the audio runners, without leaking staged leases or invoking runners.
 TEST(C99EngineHostTest, RejectsAudioMultimodalPayloadsWithoutLeakingLeases) {
     auto vis_counters = std::make_shared<FakeVisionPipeAFacade::Counters>();
     auto txt_counters = std::make_shared<FakeVisionPipeAFacade::Counters>();
@@ -4370,6 +4425,7 @@ TEST(C99EngineHostTest, RejectsAudioMultimodalPayloadsWithoutLeakingLeases) {
     tcfg.model_id = "text-only-model";
     ASSERT_EQ(warp_model_load(eng.get(), &tcfg, nullptr), WARP_OK);
 
+    // Stage standalone AUDIO_PCM16K, standalone AUDIO_MEL128, and mixed IMAGE_RGB8 + AUDIO_PCM16K.
     const std::array<int32_t, 8> prompt = {2, 10, 11, 12, 13, 14, 15, 16};
     const warp_media_item_desc_t pcm_item{
         .kind = WARP_MEDIA_AUDIO_PCM16K,
@@ -4422,58 +4478,11 @@ TEST(C99EngineHostTest, RejectsAudioMultimodalPayloadsWithoutLeakingLeases) {
         },
     }};
 
-    auto make_req = [](uint64_t id, const char* mid, const StagedMultimodalPayload& p,
-                       uint64_t lease_h, uint32_t task_kind) {
-        warp_request_t r{};
-        r.struct_size = sizeof(r);
-        r.task_kind = task_kind;
-        r.request_id = id;
-        r.model_id = mid;
-        r.prompt_tokens = p.tokens_ptr;
-        r.prompt_token_count = p.token_count;
-        r.staging_lease_handle = lease_h;
-        r.max_new_tokens = (task_kind == WARP_TASK_GENERATE) ? 4U : 0U;
-        r.flags = WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
-        r.top_p = 1.0F;
-        return r;
-    };
-
-    auto assert_live_leases = [&](uint64_t expected) {
-        warp_engine_metrics_t m{};
-        m.struct_size = sizeof(m);
-        ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
-        EXPECT_EQ(m.staging_leases_live, expected);
-    };
-
-    auto check_rejected_payload = [&](uint64_t req_id_base,
-                                      std::span<const warp_media_item_desc_t> items) {
-        warp_staging_lease_t lease{};
-        lease.struct_size = sizeof(lease);
-        ASSERT_EQ(warp_staging_acquire(eng.get(), 65536ULL, &lease), WARP_OK);
-        assert_live_leases(1ULL);
-
-        auto staged = pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt, items);
-        auto r_gen =
-            make_req(req_id_base, "vision-model", staged, lease.handle, WARP_TASK_GENERATE);
-        EXPECT_EQ(warp_submit(eng.get(), &r_gen), WARP_ERR_INVALID_ARG);
-
-        auto r_score = make_req(req_id_base + 1ULL, "vision-model", staged, lease.handle,
-                                WARP_TASK_SCORE_FORCED);
-        EXPECT_EQ(warp_submit(eng.get(), &r_score), WARP_ERR_INVALID_ARG);
-
-        auto r_txt = make_req(req_id_base + 2ULL, "text-only-model", staged, lease.handle,
-                              WARP_TASK_GENERATE);
-        EXPECT_EQ(warp_submit(eng.get(), &r_txt), WARP_ERR_UNSUPPORTED);
-
-        // Caller retains lease ownership on synchronous rejection and releases cleanly.
-        assert_live_leases(1ULL);
-        EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
-        assert_live_leases(0ULL);
-    };
-
-    check_rejected_payload(500ULL, std::span<const warp_media_item_desc_t>(&pcm_item, 1U));
-    check_rejected_payload(510ULL, std::span<const warp_media_item_desc_t>(&mel_item, 1U));
-    check_rejected_payload(520ULL, mixed_items);
+    assert_audio_payload_rejected_without_leak(
+        eng.get(), prompt, 500ULL, std::span<const warp_media_item_desc_t>(&pcm_item, 1U));
+    assert_audio_payload_rejected_without_leak(
+        eng.get(), prompt, 510ULL, std::span<const warp_media_item_desc_t>(&mel_item, 1U));
+    assert_audio_payload_rejected_without_leak(eng.get(), prompt, 520ULL, mixed_items);
 
     EXPECT_EQ(vis_counters->media_consumed_calls.load(), 0ULL);
     EXPECT_EQ(txt_counters->media_consumed_calls.load(), 0ULL);

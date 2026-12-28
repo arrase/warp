@@ -47,6 +47,158 @@ pub struct DecodedMonoAudio {
     pub samples: Vec<f32>,
 }
 
+struct DecodeStreamState {
+    is_aac: bool,
+    pcm_sample_bytes: Option<usize>,
+    authoritative_num_frames: bool,
+    declared_frames: Option<u64>,
+    max_samples_16k: usize,
+    expected_rate: Option<u32>,
+    expected_channels: Option<usize>,
+    max_src_frames: Option<u64>,
+    first_packet_checked: bool,
+}
+
+impl DecodeStreamState {
+    fn check_declared_duration(&self) -> Result<(), AudioDspError> {
+        if self.authoritative_num_frames
+            && let (Some(sr), Some(cap), Some(n_frames)) = (
+                self.expected_rate,
+                self.max_src_frames,
+                self.declared_frames,
+            )
+            && n_frames > cap
+        {
+            return Err(AudioDspError::DurationExceeded {
+                actual_samples_16k: resampled_len_u64(n_frames, sr, TARGET_SAMPLE_RATE),
+                max_samples_16k: self.max_samples_16k,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_packet_spec(
+        &mut self,
+        pkt_data_len: usize,
+        pkt_rate: u32,
+        pkt_channels: usize,
+    ) -> Result<(), AudioDspError> {
+        validate_sample_rate(pkt_rate)?;
+        if pkt_channels == 0 {
+            return Err(AudioDspError::InvalidFormat(
+                "decoded packet has 0 channels".to_owned(),
+            ));
+        }
+        self.validate_pcm_alignment(pkt_data_len, pkt_channels)?;
+        self.validate_or_init_rate(pkt_rate)?;
+        self.validate_or_init_channels(pkt_channels)?;
+        self.first_packet_checked = true;
+        Ok(())
+    }
+
+    fn validate_pcm_alignment(
+        &self,
+        pkt_data_len: usize,
+        pkt_channels: usize,
+    ) -> Result<(), AudioDspError> {
+        if let Some(bps) = self.pcm_sample_bytes {
+            let frame_bytes = bps.checked_mul(pkt_channels).ok_or_else(|| {
+                AudioDspError::InvalidFormat("PCM frame byte size overflow".to_owned())
+            })?;
+            if !pkt_data_len.is_multiple_of(frame_bytes) {
+                return Err(AudioDspError::Decode(
+                    "truncated PCM audio frame".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_or_init_rate(&mut self, pkt_rate: u32) -> Result<(), AudioDspError> {
+        if let Some(exp_rate) = self.expected_rate {
+            if pkt_rate == exp_rate {
+                return Ok(());
+            }
+            if self.is_aac && !self.first_packet_checked {
+                return Err(AudioDspError::UnsupportedCodec(format!(
+                    "AAC sample rate mismatch (container {exp_rate} Hz vs decoded {pkt_rate} Hz)"
+                )));
+            }
+            return Err(AudioDspError::Decode(format!(
+                "mid-stream sample rate changed from {exp_rate} Hz to {pkt_rate} Hz"
+            )));
+        }
+
+        self.expected_rate = Some(pkt_rate);
+        self.max_src_frames = Some(max_source_frames_for_cap(pkt_rate, self.max_samples_16k));
+        self.check_declared_duration()
+    }
+
+    fn validate_or_init_channels(&mut self, pkt_channels: usize) -> Result<(), AudioDspError> {
+        if let Some(exp_ch) = self.expected_channels {
+            if pkt_channels != exp_ch {
+                return Err(AudioDspError::Decode(format!(
+                    "mid-stream channel count changed from {exp_ch} to {pkt_channels}"
+                )));
+            }
+        } else {
+            self.expected_channels = Some(pkt_channels);
+        }
+        Ok(())
+    }
+
+    fn check_streaming_cap(
+        &self,
+        current_frames: usize,
+        pkt_frames: usize,
+        pkt_rate: u32,
+    ) -> Result<(), AudioDspError> {
+        let cap = self.max_src_frames.unwrap_or(0);
+        let new_total = (current_frames as u64)
+            .checked_add(pkt_frames as u64)
+            .ok_or(AudioDspError::DurationExceeded {
+                actual_samples_16k: u64::MAX,
+                max_samples_16k: self.max_samples_16k,
+            })?;
+        if new_total > cap {
+            return Err(AudioDspError::DurationExceeded {
+                actual_samples_16k: resampled_len_u64(new_total, pkt_rate, TARGET_SAMPLE_RATE),
+                max_samples_16k: self.max_samples_16k,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn validate_eof_stream(
+    format_id: symphonia::core::formats::FormatId,
+    has_mp3_xing_lame: bool,
+    declared_frames: Option<u64>,
+    decoded_frames: usize,
+    bytes: &[u8],
+) -> Result<(), AudioDspError> {
+    if format_id == FORMAT_ID_WAVE
+        && let Some(expected) = declared_frames
+        && (decoded_frames as u64) != expected
+    {
+        return Err(AudioDspError::Decode(format!(
+            "truncated WAV audio stream (decoded {decoded_frames} of {expected} declared frames)"
+        )));
+    }
+    if format_id == FORMAT_ID_MP3 {
+        if has_mp3_xing_lame
+            && let Some(expected) = declared_frames
+            && (decoded_frames as u64) < expected
+        {
+            return Err(AudioDspError::Decode(format!(
+                "truncated MP3 audio stream (decoded {decoded_frames} of {expected} declared frames)"
+            )));
+        }
+        validate_mp3_frame_chain(bytes)?;
+    }
+    Ok(())
+}
+
 pub fn decode_to_mono_f32(
     bytes: &[u8],
     max_samples_16k: usize,
@@ -91,22 +243,19 @@ pub fn decode_to_mono_f32(
         .ok_or_else(|| AudioDspError::InvalidFormat("missing audio codec parameters".to_owned()))?
         .clone();
 
-    let mut expected_rate = validate_audio_codec_params(&audio_params)?;
-    let is_aac = audio_params.codec == CODEC_ID_AAC;
-    let pcm_sample_bytes = pcm_bytes_per_sample(audio_params.codec);
-    let mut expected_channels = audio_params.channels.as_ref().map(|c| c.count());
-    let mut max_src_frames = expected_rate.map(|sr| max_source_frames_for_cap(sr, max_samples_16k));
-
-    if authoritative_num_frames
-        && let (Some(sr), Some(cap), Some(n_frames)) =
-            (expected_rate, max_src_frames, declared_frames)
-        && n_frames > cap
-    {
-        return Err(AudioDspError::DurationExceeded {
-            actual_samples_16k: resampled_len_u64(n_frames, sr, TARGET_SAMPLE_RATE),
-            max_samples_16k,
-        });
-    }
+    let expected_rate = validate_audio_codec_params(&audio_params)?;
+    let mut state = DecodeStreamState {
+        is_aac: audio_params.codec == CODEC_ID_AAC,
+        pcm_sample_bytes: pcm_bytes_per_sample(audio_params.codec),
+        authoritative_num_frames,
+        declared_frames,
+        max_samples_16k,
+        expected_rate,
+        expected_channels: audio_params.channels.as_ref().map(|c| c.count()),
+        max_src_frames: expected_rate.map(|sr| max_source_frames_for_cap(sr, max_samples_16k)),
+        first_packet_checked: false,
+    };
+    state.check_declared_duration()?;
 
     let mut decoder = get_codecs()
         .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
@@ -118,19 +267,11 @@ pub fn decode_to_mono_f32(
         .min(INITIAL_MONO_RESERVE_CAP);
     let mut mono = Vec::with_capacity(initial_cap);
     let mut downmix_acc = Vec::new();
-    let mut first_packet_checked = false;
 
-    loop {
-        let packet = match format.next_packet() {
-            Ok(Some(pkt)) => pkt,
-            Ok(None) => break,
-            Err(err) => return Err(map_stream_error(err)),
-        };
-
+    while let Some(packet) = format.next_packet().map_err(map_stream_error)? {
         if packet.track_id != track_id {
             continue;
         }
-
         let pkt_data_len = packet.data.len();
         let decoded = decoder.decode(&packet).map_err(map_stream_error)?;
         let spec = decoded.spec();
@@ -138,112 +279,28 @@ pub fn decode_to_mono_f32(
         let pkt_channels = spec.channels().count();
         let pkt_frames = decoded.frames();
 
-        validate_sample_rate(pkt_rate)?;
-        if pkt_channels == 0 {
-            return Err(AudioDspError::InvalidFormat(
-                "decoded packet has 0 channels".to_owned(),
-            ));
-        }
-
-        if let Some(bps) = pcm_sample_bytes {
-            let frame_bytes = bps.checked_mul(pkt_channels).ok_or_else(|| {
-                AudioDspError::InvalidFormat("PCM frame byte size overflow".to_owned())
-            })?;
-            if pkt_data_len % frame_bytes != 0 {
-                return Err(AudioDspError::Decode(
-                    "truncated PCM audio frame".to_owned(),
-                ));
-            }
-        }
-
-        if let Some(exp_rate) = expected_rate {
-            if pkt_rate != exp_rate {
-                if is_aac && !first_packet_checked {
-                    return Err(AudioDspError::UnsupportedCodec(format!(
-                        "AAC sample rate mismatch (container {exp_rate} Hz vs decoded {pkt_rate} Hz)"
-                    )));
-                }
-                return Err(AudioDspError::Decode(format!(
-                    "mid-stream sample rate changed from {exp_rate} Hz to {pkt_rate} Hz"
-                )));
-            }
-        } else {
-            expected_rate = Some(pkt_rate);
-            let cap = max_source_frames_for_cap(pkt_rate, max_samples_16k);
-            max_src_frames = Some(cap);
-            if authoritative_num_frames
-                && let Some(n_frames) = declared_frames
-                && n_frames > cap
-            {
-                return Err(AudioDspError::DurationExceeded {
-                    actual_samples_16k: resampled_len_u64(n_frames, pkt_rate, TARGET_SAMPLE_RATE),
-                    max_samples_16k,
-                });
-            }
-        }
-
-        if let Some(exp_ch) = expected_channels {
-            if pkt_channels != exp_ch {
-                return Err(AudioDspError::Decode(format!(
-                    "mid-stream channel count changed from {exp_ch} to {pkt_channels}"
-                )));
-            }
-        } else {
-            expected_channels = Some(pkt_channels);
-        }
-
-        first_packet_checked = true;
-
+        state.validate_packet_spec(pkt_data_len, pkt_rate, pkt_channels)?;
         if pkt_frames == 0 {
             continue;
         }
-
-        let cap = max_src_frames.unwrap_or(0);
-        let new_total = (mono.len() as u64).checked_add(pkt_frames as u64).ok_or(
-            AudioDspError::DurationExceeded {
-                actual_samples_16k: u64::MAX,
-                max_samples_16k,
-            },
-        )?;
-        if new_total > cap {
-            return Err(AudioDspError::DurationExceeded {
-                actual_samples_16k: resampled_len_u64(new_total, pkt_rate, TARGET_SAMPLE_RATE),
-                max_samples_16k,
-            });
-        }
-
+        state.check_streaming_cap(mono.len(), pkt_frames, pkt_rate)?;
         downmix_planar(decoded, &mut downmix_acc, &mut mono)?;
     }
 
-    if format_id == FORMAT_ID_WAVE
-        && let Some(expected) = declared_frames
-        && (mono.len() as u64) != expected
-    {
-        return Err(AudioDspError::Decode(format!(
-            "truncated WAV audio stream (decoded {} of {expected} declared frames)",
-            mono.len()
-        )));
-    }
-
-    if format_id == FORMAT_ID_MP3 {
-        if has_mp3_xing_lame
-            && let Some(expected) = declared_frames
-            && (mono.len() as u64) < expected
-        {
-            return Err(AudioDspError::Decode(format!(
-                "truncated MP3 audio stream (decoded {} of {expected} declared frames)",
-                mono.len()
-            )));
-        }
-        validate_mp3_frame_chain(bytes)?;
-    }
+    validate_eof_stream(
+        format_id,
+        has_mp3_xing_lame,
+        declared_frames,
+        mono.len(),
+        bytes,
+    )?;
 
     if mono.is_empty() {
         return Err(AudioDspError::EmptyInput);
     }
 
-    let sample_rate = expected_rate.ok_or(AudioDspError::EmptyInput)?;
-    let orig_channels = u16::try_from(expected_channels.unwrap_or(1))
+    let sample_rate = state.expected_rate.ok_or(AudioDspError::EmptyInput)?;
+    let orig_channels = u16::try_from(state.expected_channels.unwrap_or(1))
         .map_err(|_| AudioDspError::InvalidFormat("channel count exceeds u16 range".to_owned()))?;
 
     Ok(DecodedMonoAudio {
@@ -587,9 +644,7 @@ fn find_first_mpeg_frame(bytes: &[u8], start: usize) -> Option<(usize, MpegFrame
     first_valid
 }
 
-/// Verifies that an MP3 bitstream's MPEG frame chain does not terminate mid-frame.
-/// Symphonia 0.6.1's `MpaReader::next_packet` converts mid-frame `UnexpectedEof` into `Ok(None)`.
-fn validate_mp3_frame_chain(bytes: &[u8]) -> Result<(), AudioDspError> {
+fn skip_leading_id3v2_tags(bytes: &[u8]) -> usize {
     let mut pos = 0usize;
     while pos + 10 <= bytes.len() && &bytes[pos..pos + 3] == b"ID3" {
         let sz = &bytes[pos + 6..pos + 10];
@@ -613,30 +668,54 @@ fn validate_mp3_frame_chain(bytes: &[u8]) -> Result<(), AudioDspError> {
         }
         pos = next_pos;
     }
+    pos
+}
 
-    let Some((first_pos, first_info)) = find_first_mpeg_frame(bytes, pos) else {
+fn is_mp3_trailing_tag(tail: &[u8]) -> bool {
+    (tail.len() == 128 && tail.starts_with(b"TAG"))
+        || tail.starts_with(b"APETAGEX")
+        || tail.starts_with(b"LYRICSBEGIN")
+        || tail.starts_with(b"3DI")
+}
+
+fn is_truncated_mpeg_sync(tail: &[u8]) -> bool {
+    (tail.len() == 1 && tail[0] == 0xFF)
+        || (tail.len() >= 2 && tail[0] == 0xFF && (tail[1] & 0xE0) == 0xE0)
+}
+
+fn find_next_matching_mpeg_sync(
+    bytes: &[u8],
+    start: usize,
+    first_info: MpegFrameInfo,
+) -> Option<usize> {
+    let limit = bytes.len().saturating_sub(3);
+    (start..limit).find(|&scan| {
+        parse_mpeg_frame_header(read_be_u32(bytes, scan)).is_some_and(|cand| {
+            cand.version == first_info.version
+                && cand.layer == first_info.layer
+                && cand.sample_rate == first_info.sample_rate
+                && cand.channels == first_info.channels
+        })
+    })
+}
+
+/// Verifies that an MP3 bitstream's MPEG frame chain does not terminate mid-frame.
+/// Symphonia 0.6.1's `MpaReader::next_packet` converts mid-frame `UnexpectedEof` into `Ok(None)`.
+fn validate_mp3_frame_chain(bytes: &[u8]) -> Result<(), AudioDspError> {
+    let start = skip_leading_id3v2_tags(bytes);
+    let Some((mut pos, first_info)) = find_first_mpeg_frame(bytes, start) else {
         return Ok(());
     };
-    pos = first_pos;
-
     let has_trailing_id3v1 =
         bytes.len() >= pos + 128 && &bytes[bytes.len() - 128..bytes.len() - 125] == b"TAG";
 
     while pos < bytes.len() {
-        let rem = bytes.len() - pos;
-        if rem == 128 && &bytes[pos..pos + 3] == b"TAG" {
+        let tail = &bytes[pos..];
+        if is_mp3_trailing_tag(tail) {
             break;
         }
-        if bytes[pos..].starts_with(b"APETAGEX")
-            || bytes[pos..].starts_with(b"LYRICSBEGIN")
-            || bytes[pos..].starts_with(b"3DI")
-        {
-            break;
-        }
-        if rem < 4 {
-            let truncated_sync = (rem == 1 && bytes[pos] == 0xFF)
-                || (rem >= 2 && bytes[pos] == 0xFF && (bytes[pos + 1] & 0xE0) == 0xE0);
-            if truncated_sync {
+        if tail.len() < 4 {
+            if is_truncated_mpeg_sync(tail) {
                 return Err(AudioDspError::Decode("truncated MP3 frame".to_owned()));
             }
             break;
@@ -650,24 +729,10 @@ fn validate_mp3_frame_chain(bytes: &[u8]) -> Result<(), AudioDspError> {
                 return Err(AudioDspError::Decode("truncated MP3 frame".to_owned()));
             }
             pos = end;
+        } else if let Some(sync_pos) = find_next_matching_mpeg_sync(bytes, pos + 1, first_info) {
+            pos = sync_pos;
         } else {
-            let limit = bytes.len().saturating_sub(3);
-            let mut next_sync = None;
-            for scan in (pos + 1)..limit {
-                if let Some(cand) = parse_mpeg_frame_header(read_be_u32(bytes, scan))
-                    && cand.version == first_info.version
-                    && cand.layer == first_info.layer
-                    && cand.sample_rate == first_info.sample_rate
-                    && cand.channels == first_info.channels
-                {
-                    next_sync = Some(scan);
-                    break;
-                }
-            }
-            match next_sync {
-                Some(sync_pos) => pos = sync_pos,
-                None => break,
-            }
+            break;
         }
     }
 
