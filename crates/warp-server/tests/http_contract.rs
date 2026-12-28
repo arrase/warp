@@ -1748,6 +1748,7 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
         kind: "image_url".to_owned(),
         text: None,
         image_url: None,
+        input_audio: None,
     }]));
     assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
 
@@ -1759,6 +1760,7 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
             url: "   ".to_owned(),
             detail: None,
         }),
+        input_audio: None,
     }]));
     assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
 
@@ -1771,6 +1773,7 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
             url: "data:image/png;base64,AAAA".to_owned(),
             detail: None,
         }),
+        input_audio: None,
     }]));
     assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
 
@@ -1782,6 +1785,7 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
             url: "data:image/png;base64,AAAA".to_owned(),
             detail: None,
         }),
+        input_audio: None,
     }]));
     assert!(r.validate().is_ok());
     assert!(r.has_image_parts());
@@ -1791,6 +1795,7 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
         kind: "text".to_owned(),
         text: None,
         image_url: None,
+        input_audio: None,
     }]));
     assert_eq!(r.validate().unwrap_err().status, StatusCode::BAD_REQUEST);
 
@@ -1799,6 +1804,7 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
         kind: "text".to_owned(),
         text: Some("ok part".to_owned()),
         image_url: None,
+        input_audio: None,
     }]));
     assert!(r.validate().is_ok());
     assert!(!r.has_image_parts());
@@ -1993,11 +1999,13 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
                 kind: "text".to_owned(),
                 text: Some("part".to_owned()),
                 image_url: None,
+                input_audio: None,
             },
             ContentPart {
                 kind: "text".to_owned(),
                 text: None,
                 image_url: None,
+                input_audio: None,
             },
         ])),
         name: None,
@@ -2019,6 +2027,7 @@ fn dto_validation_covers_all_fields_bounds_and_helpers() {
                 url: "data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
                 detail: None,
             }),
+            input_audio: None,
         }])),
         name: None,
         tool_call_id: None,

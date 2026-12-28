@@ -19,6 +19,12 @@ from warp_golden.attention import (
     DEFAULT_ATTN_REVISION,
     generate_attention_package,
 )
+from warp_golden.audio_oracle import (
+    DEFAULT_AUDIO_DSP_REPO_ID,
+    DEFAULT_AUDIO_DSP_REVISION,
+    DEFAULT_AUDIO_SEED,
+    generate_audio_dsp_package,
+)
 from warp_golden.gdn_oracle import (
     DEFAULT_GDN_REPO_ID,
     DEFAULT_GDN_REVISION,
@@ -192,6 +198,31 @@ def _add_capture_mtp_trace_parser(
         choices=("cpu", "cuda"),
         default="cpu",
         help="Execution device ('cpu' pure-NumPy or 'cuda' layer-streamed PyTorch).",
+    )
+
+
+def _add_audio_parsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    gen_adsp = subparsers.add_parser(
+        "generate-audio-dsp",
+        help="Generate deterministic Audio DSP fixtures with FP64 torchaudio and Gemma4AudioFeatureExtractor.",
+    )
+    gen_adsp.add_argument(
+        "--output",
+        default="",
+        help=_HELP_OUTPUT_DIR,
+    )
+    gen_adsp.add_argument("--seed", type=int, default=DEFAULT_AUDIO_SEED, help=_HELP_RNG_SEED)
+    gen_adsp.add_argument(
+        "--repo-id",
+        default=DEFAULT_AUDIO_DSP_REPO_ID,
+        help=_HELP_REPO_ID,
+    )
+    gen_adsp.add_argument(
+        "--revision",
+        default=DEFAULT_AUDIO_DSP_REVISION,
+        help=_HELP_REVISION_MANIFEST,
     )
 
 
@@ -463,6 +494,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     _add_vision_parsers(subparsers)
+    _add_audio_parsers(subparsers)
 
     ver = subparsers.add_parser("verify", help="Verify an existing golden package.")
     ver.add_argument("package_dir", type=Path, help="Path to the golden package directory.")
@@ -647,6 +679,17 @@ def _run_generate_moe_ref(args: argparse.Namespace) -> None:
     print(f"generated MoE reference golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
 
 
+def _run_generate_audio_dsp(args: argparse.Namespace) -> None:
+    output_dir = _resolve_output_dir(args.output)
+    manifest = generate_audio_dsp_package(
+        output_dir=output_dir,
+        seed=args.seed,
+        repo_id=args.repo_id,
+        revision=args.revision,
+    )
+    print(f"generated Audio DSP golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
 def _run_generate_vision_dsp(args: argparse.Namespace) -> None:
     output_dir = _resolve_output_dir(args.output)
     manifest = generate_vision_dsp_package(
@@ -687,6 +730,7 @@ def run_cli(argv: list[str]) -> int:
         "generate-gdn-ref": _run_generate_gdn_ref,
         "generate-moe-ref": _run_generate_moe_ref,
         "generate-vision-dsp": _run_generate_vision_dsp,
+        "generate-audio-dsp": _run_generate_audio_dsp,
         "capture-vision-vit": _run_capture_vision_vit,
         "extract-qat": _run_extract_qat,
         "capture-activations": _run_capture_activations,

@@ -5,9 +5,10 @@ use image::{DynamicImage, ImageBuffer, ImageFormat, Luma, LumaA, Rgb, RgbImage, 
 use warp_golden::{GoldenPackage, Tolerances, compare_tensors};
 use warp_media_image::{
     AlphaPolicy, Gemma4Profile, ImageDspError, ImageProfile, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS,
-    MAX_INPUT_BYTES, MediaPool, MediaPoolConfig, compute_content_hash, preprocess_image_into,
-    preprocess_image_to_vec, resize_rgb8_bicubic_into,
+    MAX_INPUT_BYTES, compute_content_hash, preprocess_image_into, preprocess_image_to_vec,
+    resize_rgb8_bicubic_into,
 };
+use warp_media_pool::{MediaPool, MediaPoolConfig};
 
 fn vision_dsp_golden_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.warp_golden/vision_dsp")
@@ -601,8 +602,8 @@ async fn media_pool_executes_on_dedicated_threads_and_handles_close() {
     assert_eq!(pool.num_threads(), 2);
     assert_eq!(pool.max_queued(), 4);
 
-    let thread_name = pool
-        .run(|_| Ok(std::thread::current().name().unwrap_or("").to_owned()))
+    let thread_name: String = pool
+        .run::<_, ImageDspError, _>(|_| Ok(std::thread::current().name().unwrap_or("").to_owned()))
         .await
         .unwrap();
     assert!(
@@ -611,21 +612,25 @@ async fn media_pool_executes_on_dedicated_threads_and_handles_close() {
     );
 
     let png = minimal_valid_1x1_png();
+    let profile = Gemma4Profile::profile();
     let processed = pool
-        .preprocess_to_vec(png, Gemma4Profile::profile())
+        .run::<_, ImageDspError, _>(move |_| preprocess_image_to_vec(&png, &profile))
         .await
         .unwrap();
     assert_eq!((processed.meta.width, processed.meta.height), (768, 768));
 
     pool.close();
-    let closed_err = pool.run(|_| Ok(())).await.unwrap_err();
+    let closed_err = pool
+        .run::<(), ImageDspError, _>(|_| Ok(()))
+        .await
+        .unwrap_err();
     assert!(matches!(closed_err, ImageDspError::PoolClosed));
 
     // Default pool & worker panic recovery.
     let default_pool = MediaPool::with_defaults().unwrap();
     assert!(default_pool.num_threads() >= 1);
     let panic_err = default_pool
-        .run::<(), _>(|_| panic!("intentional worker panic"))
+        .run::<(), ImageDspError, _>(|_| panic!("intentional worker panic"))
         .await
         .unwrap_err();
     assert!(matches!(panic_err, ImageDspError::Internal(_)));

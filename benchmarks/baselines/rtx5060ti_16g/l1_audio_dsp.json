@@ -1,0 +1,27 @@
+{
+  "build_type": "Release",
+  "cases": [
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"30s_wav_44k1_stereo_pcm16k","iqr":0.2635462500000001,"level":"L1","mbu_pct":null,"metric":"audio_dsp_latency","mfu_pct":null,"min":7.545006,"p50":7.7521664999999995,"p95":8.333638800000001,"p99":8.42944895,"pinned_ram_peak_mib":0.0,"rss_peak_mib":45.265625,"sla_limit":null,"suite":"audio_dsp","telemetry":{"clip_duration_s":30.0,"mel_frames":0,"output_bytes":1920000,"rtf_p50":0.00025840555,"rtf_p95":0.00027778796000000006,"samples_16k":480000,"source_channels":2,"source_sr":44100},"unit":"ms","vram_peak_mib":0.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"30s_wav_44k1_stereo_mel128","iqr":0.22479374999999813,"level":"L1","mbu_pct":null,"metric":"audio_dsp_latency","mfu_pct":null,"min":8.54515,"p50":8.7285845,"p95":9.6408113,"p99":10.20612246,"pinned_ram_peak_mib":0.0,"rss_peak_mib":47.5703125,"sla_limit":null,"suite":"audio_dsp","telemetry":{"clip_duration_s":30.0,"mel_frames":2999,"output_bytes":1535488,"rtf_p50":0.00029095281666666667,"rtf_p95":0.00032136037666666663,"samples_16k":480000,"source_channels":2,"source_sr":44100},"unit":"ms","vram_peak_mib":0.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"30s_wav_48k_stereo_pcm16k","iqr":0.13554500000000047,"level":"L1","mbu_pct":null,"metric":"audio_dsp_latency","mfu_pct":null,"min":7.972620999999999,"p50":8.6791495,"p95":9.0775103,"p99":9.29063947,"pinned_ram_peak_mib":0.0,"rss_peak_mib":47.828125,"sla_limit":null,"suite":"audio_dsp","telemetry":{"clip_duration_s":30.0,"mel_frames":0,"output_bytes":1920000,"rtf_p50":0.00028930498333333326,"rtf_p95":0.0003025836766666667,"samples_16k":480000,"source_channels":2,"source_sr":48000},"unit":"ms","vram_peak_mib":0.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"30s_wav_48k_stereo_mel128","iqr":0.31456024999999954,"level":"L1","mbu_pct":null,"metric":"audio_dsp_latency","mfu_pct":null,"min":9.66488,"p50":9.916852500000001,"p95":10.657948249999997,"p99":11.10661735,"pinned_ram_peak_mib":0.0,"rss_peak_mib":47.8359375,"sla_limit":null,"suite":"audio_dsp","telemetry":{"clip_duration_s":30.0,"mel_frames":2999,"output_bytes":1535488,"rtf_p50":0.00033056175000000003,"rtf_p95":0.00035526494166666656,"samples_16k":480000,"source_channels":2,"source_sr":48000},"unit":"ms","vram_peak_mib":0.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"30s_wav_16k_mono_pcm16k_bypass","iqr":0.03286350000000038,"level":"L1","mbu_pct":null,"metric":"audio_dsp_latency","mfu_pct":null,"min":1.809139,"p50":1.97169,"p95":2.02018465,"p99":2.05424563,"pinned_ram_peak_mib":0.0,"rss_peak_mib":47.8359375,"sla_limit":null,"suite":"audio_dsp","telemetry":{"clip_duration_s":30.0,"mel_frames":0,"output_bytes":1920000,"rtf_p50":0.000065723,"rtf_p95":0.00006733948833333334,"samples_16k":480000,"source_channels":1,"source_sr":16000},"unit":"ms","vram_peak_mib":0.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"30s_wav_16k_mono_mel128","iqr":0.27146099999999995,"level":"L1","mbu_pct":null,"metric":"audio_dsp_latency","mfu_pct":null,"min":2.835999,"p50":2.939246,"p95":3.24428625,"p99":3.4966393000000004,"pinned_ram_peak_mib":0.0,"rss_peak_mib":47.83984375,"sla_limit":null,"suite":"audio_dsp","telemetry":{"clip_duration_s":30.0,"mel_frames":2999,"output_bytes":1535488,"rtf_p50":0.00009797486666666666,"rtf_p95":0.00010814287500000001,"samples_16k":480000,"source_channels":1,"source_sr":16000},"unit":"ms","vram_peak_mib":0.0},
+    {"ddr_bw_pct":null,"direction":"lower_is_better","id":"batch4x_30s_wav_48k_stereo_mel128","iqr":0.7771152500000014,"level":"L1","mbu_pct":null,"metric":"audio_dsp_latency","mfu_pct":null,"min":19.663114,"p50":20.1621415,"p95":22.545524999999998,"p99":23.47798024,"pinned_ram_peak_mib":0.0,"rss_peak_mib":74.94140625,"sla_limit":null,"suite":"audio_dsp","telemetry":{"clip_duration_s":120.0,"mel_frames":11996,"output_bytes":6141952,"rtf_p50":0.00016801784583333335,"rtf_p95":0.00018787937499999997,"samples_16k":1920000,"source_channels":2,"source_sr":48000},"unit":"ms","vram_peak_mib":0.0}
+  ],
+  "clocks_event_reasons": 0,
+  "cpu_isa": "AVX2+VNNI",
+  "cpu_model": "13th Gen Intel(R) Core(TM) i5-13400F",
+  "cuda_version": "cpu-only",
+  "driver_version": "cpu-only",
+  "git_sha": "c2acb985d7d162b68baa2b86aa546b1acde99467",
+  "gpu_name": "cpu-only",
+  "gpu_slug": "rtx5060ti_16g",
+  "model_id": null,
+  "model_sha256": null,
+  "prober_roofline": null,
+  "schema_version": 1,
+  "sm_count": 0,
+  "throttled": false,
+  "vram_usable_mib": 0.0
+}

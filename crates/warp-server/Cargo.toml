@@ -22,7 +22,9 @@ tokio.workspace = true
 tower.workspace = true
 tracing.workspace = true
 warp-ffi = { path = "../warp-ffi" }
+warp-media-audio = { path = "../warp-media-audio" }
 warp-media-image = { path = "../warp-media-image" }
+warp-media-pool = { path = "../warp-media-pool" }
 warp-parsers = { path = "../warp-parsers" }
 warp-security = { path = "../warp-security" }
 warp-tokenizer = { path = "../warp-tokenizer" }

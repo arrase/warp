@@ -113,7 +113,11 @@ typedef enum warp_vision_mode_t {
     WARP_VISION_MODE_DISABLED = 3
 } warp_vision_mode_t;
 
-typedef enum warp_media_kind_t { WARP_MEDIA_IMAGE_RGB8 = 1 } warp_media_kind_t;
+typedef enum warp_media_kind_t {
+    WARP_MEDIA_IMAGE_RGB8 = 1,
+    WARP_MEDIA_AUDIO_PCM16K = 2,
+    WARP_MEDIA_AUDIO_MEL128 = 3
+} warp_media_kind_t;
 
 typedef enum warp_model_priority_t {
     WARP_MODEL_PRIORITY_AUTO = 0,
@@ -465,11 +469,11 @@ typedef struct warp_media_payload_header_t {
 
 typedef struct warp_media_item_desc_t {
     uint32_t kind;         /* warp_media_kind_t */
-    uint32_t token_offset; /* First <|image|> placeholder index in prompt_tokens. */
-    uint32_t token_count;  /* N_i soft tokens (excluding causal BOI/EOI). */
-    uint32_t dim0;         /* Height (px). */
-    uint32_t dim1;         /* Width (px). */
-    uint32_t dim2;         /* Channels (3 for IMAGE_RGB8). */
+    uint32_t token_offset; /* First media placeholder index in prompt_tokens. */
+    uint32_t token_count;  /* Soft token count (excluding causal begin/end markers). */
+    uint32_t dim0;         /* IMAGE_RGB8: height; AUDIO_PCM16K: samples; AUDIO_MEL128: frames. */
+    uint32_t dim1;         /* IMAGE_RGB8: width; AUDIO_PCM16K: 1; AUDIO_MEL128: 128. */
+    uint32_t dim2;         /* IMAGE_RGB8: 3; AUDIO_PCM16K / AUDIO_MEL128: 4 (sizeof(float)). */
     uint64_t byte_offset;  /* 64-byte aligned offset into staging lease. */
     uint64_t byte_length;  /* dim0 * dim1 * dim2 bytes. */
     uint64_t content_hash_lo;

@@ -27,10 +27,11 @@ pub enum PromptSegment {
     Control(String),
     UserText(String),
     ImageSlot(usize),
+    AudioSlot(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImageTokenSpan {
+pub struct MediaTokenSpan {
     pub token_offset: u32,
     pub token_count: u32,
 }
@@ -38,7 +39,8 @@ pub struct ImageTokenSpan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedMultimodalPrompt {
     pub tokens: Vec<i32>,
-    pub image_spans: Vec<ImageTokenSpan>,
+    pub image_spans: Vec<MediaTokenSpan>,
+    pub audio_spans: Vec<MediaTokenSpan>,
 }
 
 pub(crate) struct UserTokenizeCtx {
@@ -142,7 +144,7 @@ impl Gemma4Tokenizer {
             .iter()
             .map(|seg| match seg {
                 PromptSegment::Control(s) | PromptSegment::UserText(s) => s.len(),
-                PromptSegment::ImageSlot(_) => 0,
+                PromptSegment::ImageSlot(_) | PromptSegment::AudioSlot(_) => 0,
             })
             .sum();
         let mut out = Vec::with_capacity((approx_bytes / 4).max(16));
@@ -153,7 +155,12 @@ impl Gemma4Tokenizer {
                 PromptSegment::UserText(text) => self.encode_user_into(text, &mut out)?,
                 PromptSegment::ImageSlot(_) => {
                     return Err(TokenizerError::BadRequest(
-                        "PromptSegment::ImageSlot requires encode_segments_with_images".into(),
+                        "PromptSegment::ImageSlot requires encode_segments_multimodal".into(),
+                    ));
+                }
+                PromptSegment::AudioSlot(_) => {
+                    return Err(TokenizerError::BadRequest(
+                        "PromptSegment::AudioSlot requires encode_segments_multimodal".into(),
                     ));
                 }
             }
@@ -162,25 +169,26 @@ impl Gemma4Tokenizer {
         Ok(out)
     }
 
-    pub fn encode_segments_with_images(
+    pub fn encode_segments_multimodal(
         &self,
         segments: &[PromptSegment],
         image_soft_token_counts: &[u32],
+        audio_soft_token_counts: &[u32],
     ) -> Result<EncodedMultimodalPrompt, TokenizerError> {
         let has_image_slots = segments
             .iter()
             .any(|seg| matches!(seg, PromptSegment::ImageSlot(_)));
         let image_tokens = if has_image_slots {
-            let boi = self.token_to_id("<|image>").ok_or_else(|| {
-                TokenizerError::Tokenize("tokenizer missing '<|image>' special token".into())
-            })?;
-            let img = self.token_to_id("<|image|>").ok_or_else(|| {
-                TokenizerError::Tokenize("tokenizer missing '<|image|>' special token".into())
-            })?;
-            let eoi = self.token_to_id("<image|>").ok_or_else(|| {
-                TokenizerError::Tokenize("tokenizer missing '<image|>' special token".into())
-            })?;
-            Some((boi, img, eoi))
+            Some(self.resolve_media_tokens("<|image>", "<|image|>", "<image|>")?)
+        } else {
+            None
+        };
+
+        let has_audio_slots = segments
+            .iter()
+            .any(|seg| matches!(seg, PromptSegment::AudioSlot(_)));
+        let audio_tokens = if has_audio_slots {
+            Some(self.resolve_media_tokens("<|audio>", "<|audio|>", "<audio|>")?)
         } else {
             None
         };
@@ -189,53 +197,49 @@ impl Gemma4Tokenizer {
             .iter()
             .map(|seg| match seg {
                 PromptSegment::Control(s) | PromptSegment::UserText(s) => s.len(),
-                PromptSegment::ImageSlot(_) => 0,
+                PromptSegment::ImageSlot(_) | PromptSegment::AudioSlot(_) => 0,
             })
             .sum();
-        let total_image_tokens: usize = image_soft_token_counts
+        let total_media_tokens: usize = image_soft_token_counts
             .iter()
+            .chain(audio_soft_token_counts.iter())
             .map(|&n| (n as usize).saturating_add(2))
             .sum();
         let mut tokens = Vec::with_capacity(
             (approx_text_bytes / 4)
                 .max(16)
-                .saturating_add(total_image_tokens),
+                .saturating_add(total_media_tokens),
         );
         let mut image_spans = Vec::with_capacity(image_soft_token_counts.len());
+        let mut audio_spans = Vec::with_capacity(audio_soft_token_counts.len());
 
         for segment in segments {
             match segment {
                 PromptSegment::Control(text) => self.encode_control_into(text, &mut tokens)?,
                 PromptSegment::UserText(text) => self.encode_user_into(text, &mut tokens)?,
                 PromptSegment::ImageSlot(idx) => {
-                    if *idx != image_spans.len() || *idx >= image_soft_token_counts.len() {
-                        return Err(TokenizerError::BadRequest(format!(
-                            "unexpected ImageSlot({idx}) for {} image soft token counts (expected slot {})",
-                            image_soft_token_counts.len(),
-                            image_spans.len(),
-                        )));
-                    }
-                    let count = image_soft_token_counts[*idx];
-                    if count == 0 {
-                        return Err(TokenizerError::BadRequest(
-                            "image soft token count must be greater than zero".into(),
-                        ));
-                    }
-                    let (boi_id, img_id, eoi_id) =
+                    let ids =
                         image_tokens.expect("image tokens resolved when ImageSlot is present");
-                    tokens.push(boi_id);
-                    let token_offset = u32::try_from(tokens.len()).map_err(|_| {
-                        TokenizerError::Tokenize("prompt token count overflows u32".into())
-                    })?;
-                    token_offset.checked_add(count).ok_or_else(|| {
-                        TokenizerError::Tokenize("image token span overflows u32".into())
-                    })?;
-                    tokens.extend(std::iter::repeat_n(img_id, count as usize));
-                    tokens.push(eoi_id);
-                    image_spans.push(ImageTokenSpan {
-                        token_offset,
-                        token_count: count,
-                    });
+                    push_media_slot(
+                        "image",
+                        *idx,
+                        image_soft_token_counts,
+                        ids,
+                        &mut tokens,
+                        &mut image_spans,
+                    )?;
+                }
+                PromptSegment::AudioSlot(idx) => {
+                    let ids =
+                        audio_tokens.expect("audio tokens resolved when AudioSlot is present");
+                    push_media_slot(
+                        "audio",
+                        *idx,
+                        audio_soft_token_counts,
+                        ids,
+                        &mut tokens,
+                        &mut audio_spans,
+                    )?;
                 }
             }
         }
@@ -247,11 +251,37 @@ impl Gemma4Tokenizer {
                 image_soft_token_counts.len(),
             )));
         }
+        if audio_spans.len() != audio_soft_token_counts.len() {
+            return Err(TokenizerError::BadRequest(format!(
+                "audio slot count ({}) does not match audio_soft_token_counts length ({})",
+                audio_spans.len(),
+                audio_soft_token_counts.len(),
+            )));
+        }
 
         Ok(EncodedMultimodalPrompt {
             tokens,
             image_spans,
+            audio_spans,
         })
+    }
+
+    fn resolve_media_tokens(
+        &self,
+        start_tok: &str,
+        pad_tok: &str,
+        end_tok: &str,
+    ) -> Result<(i32, i32, i32), TokenizerError> {
+        let start = self.token_to_id(start_tok).ok_or_else(|| {
+            TokenizerError::Tokenize(format!("tokenizer missing '{start_tok}' special token"))
+        })?;
+        let pad = self.token_to_id(pad_tok).ok_or_else(|| {
+            TokenizerError::Tokenize(format!("tokenizer missing '{pad_tok}' special token"))
+        })?;
+        let end = self.token_to_id(end_tok).ok_or_else(|| {
+            TokenizerError::Tokenize(format!("tokenizer missing '{end_tok}' special token"))
+        })?;
+        Ok((start, pad, end))
     }
 
     pub fn encode_control(&self, text: &str) -> Result<Vec<i32>, TokenizerError> {
@@ -322,6 +352,43 @@ impl Gemma4Tokenizer {
         let raw_ids = self.user_ctx.encode_u32(text)?;
         push_u32_ids(&raw_ids, out)
     }
+}
+
+fn push_media_slot(
+    kind: &str,
+    idx: usize,
+    counts: &[u32],
+    media_tokens: (i32, i32, i32),
+    tokens: &mut Vec<i32>,
+    spans: &mut Vec<MediaTokenSpan>,
+) -> Result<(), TokenizerError> {
+    if idx != spans.len() || idx >= counts.len() {
+        return Err(TokenizerError::BadRequest(format!(
+            "unexpected {kind} slot {idx} for {} {kind} soft token counts (expected slot {})",
+            counts.len(),
+            spans.len(),
+        )));
+    }
+    let count = counts[idx];
+    if count == 0 {
+        return Err(TokenizerError::BadRequest(format!(
+            "{kind} soft token count must be greater than zero"
+        )));
+    }
+    let (start_id, pad_id, end_id) = media_tokens;
+    tokens.push(start_id);
+    let token_offset = u32::try_from(tokens.len())
+        .map_err(|_| TokenizerError::Tokenize("prompt token count overflows u32".into()))?;
+    token_offset
+        .checked_add(count)
+        .ok_or_else(|| TokenizerError::Tokenize(format!("{kind} token span overflows u32")))?;
+    tokens.extend(std::iter::repeat_n(pad_id, count as usize));
+    tokens.push(end_id);
+    spans.push(MediaTokenSpan {
+        token_offset,
+        token_count: count,
+    });
+    Ok(())
 }
 
 fn push_u32_ids(ids: &[u32], out: &mut Vec<i32>) -> Result<(), TokenizerError> {

@@ -87,12 +87,16 @@ impl From<sys::warp_vision_mode_t> for VisionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MediaKind {
     ImageRgb8,
+    AudioPcm16k,
+    AudioMel128,
 }
 
 impl MediaKind {
     pub const fn to_raw(self) -> sys::warp_media_kind_t {
         match self {
             Self::ImageRgb8 => sys::WARP_MEDIA_IMAGE_RGB8,
+            Self::AudioPcm16k => sys::WARP_MEDIA_AUDIO_PCM16K,
+            Self::AudioMel128 => sys::WARP_MEDIA_AUDIO_MEL128,
         }
     }
 }
@@ -123,6 +127,46 @@ fn align_up_checked(value: usize, align: usize) -> Option<usize> {
     debug_assert!(align.is_power_of_two());
     let mask = align - 1;
     value.checked_add(mask).map(|v| v & !mask)
+}
+
+fn validate_media_item_dims(spec: &MediaItemWriteSpec) -> Result<(), WarpError> {
+    match spec.kind {
+        MediaKind::ImageRgb8 => {
+            if spec.dim0 == 0 || spec.dim1 == 0 || spec.dim2 != 3 {
+                return Err(WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    "IMAGE_RGB8 requires dim0 > 0, dim1 > 0, and dim2 == 3",
+                ));
+            }
+        }
+        MediaKind::AudioPcm16k => {
+            if spec.dim0 == 0 || spec.dim1 != 1 || spec.dim2 != 4 {
+                return Err(WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    "AUDIO_PCM16K requires dim0 > 0, dim1 == 1, and dim2 == 4",
+                ));
+            }
+        }
+        MediaKind::AudioMel128 => {
+            if spec.dim0 == 0 || spec.dim1 != 128 || spec.dim2 != 4 {
+                return Err(WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    "AUDIO_MEL128 requires dim0 > 0, dim1 == 128, and dim2 == 4",
+                ));
+            }
+        }
+    }
+    let expected_bytes = u64::from(spec.dim0)
+        .checked_mul(u64::from(spec.dim1))
+        .and_then(|v| v.checked_mul(u64::from(spec.dim2)))
+        .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+    if spec.byte_length != expected_bytes {
+        return Err(WarpError::with_detail(
+            sys::WARP_ERR_INVALID_ARG,
+            "media item byte_length must equal dim0 * dim1 * dim2",
+        ));
+    }
+    Ok(())
 }
 
 pub fn prober_run(
@@ -960,11 +1004,11 @@ impl StagingLease {
 
     /// Writes `warp_media_payload_header_t`, `tokens`, and `warp_media_item_desc_t[]` into this
     /// pinned lease (zeroing inter-section alignment padding) and returns the exact 64-byte-aligned
-    /// `Range<usize>` byte slices inside `self.as_mut_slice()` for zero-copy item pixel writes.
+    /// `Range<usize>` byte slices inside `self.as_mut_slice()` for zero-copy item payload writes.
     ///
-    /// Never overwrites the returned item byte ranges, so callers may either fill pixels after
-    /// calling this method or fill pixels first using `multimodal_payload_layout()` and commit the
-    /// header/descriptors (with finalized `content_hash`) afterward.
+    /// Never overwrites the returned item byte ranges, so callers may either fill item bytes after
+    /// calling this method or fill item bytes first using `multimodal_payload_layout()` and commit
+    /// the header/descriptors (with finalized `content_hash`) afterward.
     pub fn prepare_multimodal_payload(
         &mut self,
         tokens: &[i32],
@@ -1003,26 +1047,7 @@ impl StagingLease {
                 ));
             }
             prev_span_end = span_end;
-            match spec.kind {
-                MediaKind::ImageRgb8 => {
-                    if spec.dim0 == 0 || spec.dim1 == 0 || spec.dim2 != 3 {
-                        return Err(WarpError::with_detail(
-                            sys::WARP_ERR_INVALID_ARG,
-                            "IMAGE_RGB8 requires dim0 > 0, dim1 > 0, and dim2 == 3",
-                        ));
-                    }
-                    let expected_bytes = u64::from(spec.dim0)
-                        .checked_mul(u64::from(spec.dim1))
-                        .and_then(|px| px.checked_mul(u64::from(spec.dim2)))
-                        .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
-                    if spec.byte_length != expected_bytes {
-                        return Err(WarpError::with_detail(
-                            sys::WARP_ERR_INVALID_ARG,
-                            "IMAGE_RGB8 byte_length must equal dim0 * dim1 * dim2",
-                        ));
-                    }
-                }
-            }
+            validate_media_item_dims(spec)?;
             let len = usize::try_from(spec.byte_length)
                 .map_err(|_| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
             item_lengths.push(len);
@@ -2047,6 +2072,292 @@ mod tests {
             .prepare_multimodal_payload(&tokens, &[make_spec(2, 1), make_spec(2, 1)])
             .expect_err("duplicate token spans must be rejected");
         assert_eq!(dup_err.status(), sys::WARP_ERR_INVALID_ARG);
+
+        lease.disarm();
+    }
+
+    #[test]
+    fn multimodal_audio_pcm16k_mel128_interleaved_and_validation() {
+        let engine = WarpEngine::new_dangling_for_test(0x7002);
+        let mut backing = vec![
+            Aligned64 {
+                _bytes: [0xA5u8; 64]
+            };
+            128
+        ];
+        let mut lease = StagingLease {
+            engine: Arc::clone(&engine),
+            handle: NonZeroU64::new(12),
+            data: NonNull::new(backing.as_mut_ptr().cast::<u8>()).unwrap(),
+            capacity_bytes: (backing.len() * 64) as u64,
+            staged_token_count: 0,
+            staged_multimodal: false,
+            staged_tokens_byte_offset: 0,
+        };
+
+        // 1. Standalone AUDIO_PCM16K zero-copy staging with sentinel pre-fill and re-commit.
+        let tokens_pcm = [2, 105, 256_000, 258_881, 258_883, 106];
+        let pcm_samples: [f32; 5] = [0.25, -0.5, 0.75, -1.0, 0.125];
+        let pcm_bytes: Vec<u8> = pcm_samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let pcm_hash = [0x11u8; 16];
+        let pcm_spec = MediaItemWriteSpec {
+            kind: MediaKind::AudioPcm16k,
+            token_offset: 3,
+            token_count: 1,
+            dim0: 5,
+            dim1: 1,
+            dim2: 4,
+            byte_length: 20,
+            content_hash: pcm_hash,
+        };
+
+        let ranges = lease
+            .prepare_multimodal_payload(&tokens_pcm, &[pcm_spec])
+            .expect("AUDIO_PCM16K prepare succeeds");
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].start % MULTIMODAL_ITEM_ALIGN, 0);
+        assert_eq!(ranges[0].len(), 20);
+        // Sentinel bytes inside item range must remain untouched until caller writes them.
+        assert!(
+            lease.as_mut_slice()[ranges[0].clone()]
+                .iter()
+                .all(|&b| b == 0xA5)
+        );
+        lease.as_mut_slice()[ranges[0].clone()].copy_from_slice(&pcm_bytes);
+
+        let updated_pcm_spec = MediaItemWriteSpec {
+            content_hash: [0x22u8; 16],
+            ..pcm_spec
+        };
+        let ranges_recommit = lease
+            .prepare_multimodal_payload(&tokens_pcm, &[updated_pcm_spec])
+            .expect("AUDIO_PCM16K re-commit succeeds");
+        assert_eq!(ranges_recommit, ranges);
+        assert_eq!(
+            &lease.as_mut_slice()[ranges[0].clone()],
+            pcm_bytes.as_slice()
+        );
+
+        let raw_ptr = backing.as_ptr().cast::<u8>();
+        let hdr = unsafe { ptr::read(raw_ptr.cast::<sys::warp_media_payload_header_t>()) };
+        assert_eq!(hdr.magic, sys::WARP_MEDIA_PAYLOAD_MAGIC);
+        assert_eq!(hdr.token_count, 6);
+        assert_eq!(hdr.item_count, 1);
+        let desc = unsafe {
+            ptr::read(
+                raw_ptr
+                    .add(hdr.items_byte_offset as usize)
+                    .cast::<sys::warp_media_item_desc_t>(),
+            )
+        };
+        assert_eq!(desc.kind, sys::WARP_MEDIA_AUDIO_PCM16K as u32);
+        assert_eq!((desc.dim0, desc.dim1, desc.dim2), (5, 1, 4));
+        assert_eq!(desc.byte_offset, ranges[0].start as u64);
+        assert_eq!(desc.byte_length, 20);
+        assert_eq!(desc.content_hash_lo, u64::from_le_bytes([0x22; 8]));
+        assert_eq!(desc.content_hash_hi, u64::from_le_bytes([0x22; 8]));
+
+        // 2. Standalone AUDIO_MEL128 (2 frames * 128 bins * 4 bytes = 1024 bytes).
+        backing.fill(Aligned64 { _bytes: [0xA5; 64] });
+        let mel_frames = 2u32;
+        let mel_byte_len = (mel_frames as usize) * 128 * 4;
+        let mel_bytes: Vec<u8> = (0..mel_byte_len).map(|i| (i & 0xFF) as u8).collect();
+        let mel_spec = MediaItemWriteSpec {
+            kind: MediaKind::AudioMel128,
+            token_offset: 3,
+            token_count: 1,
+            dim0: mel_frames,
+            dim1: 128,
+            dim2: 4,
+            byte_length: mel_byte_len as u64,
+            content_hash: [0x33; 16],
+        };
+        let written_mel = lease
+            .write_multimodal_payload(&tokens_pcm, &[(mel_spec, &mel_bytes)])
+            .expect("AUDIO_MEL128 write succeeds");
+        let mel_hdr = unsafe { ptr::read(raw_ptr.cast::<sys::warp_media_payload_header_t>()) };
+        assert_eq!(mel_hdr.total_payload_bytes as usize, written_mel);
+        let mel_desc = unsafe {
+            ptr::read(
+                raw_ptr
+                    .add(mel_hdr.items_byte_offset as usize)
+                    .cast::<sys::warp_media_item_desc_t>(),
+            )
+        };
+        assert_eq!(mel_desc.kind, sys::WARP_MEDIA_AUDIO_MEL128 as u32);
+        assert_eq!((mel_desc.dim0, mel_desc.dim1, mel_desc.dim2), (2, 128, 4));
+        assert_eq!(mel_desc.byte_offset as usize % MULTIMODAL_ITEM_ALIGN, 0);
+        assert_eq!(mel_desc.byte_length, mel_byte_len as u64);
+        let mel_slice = unsafe {
+            std::slice::from_raw_parts(raw_ptr.add(mel_desc.byte_offset as usize), mel_byte_len)
+        };
+        assert_eq!(mel_slice, mel_bytes.as_slice());
+
+        // 3. Interleaved ImageRgb8 + AudioPcm16k in ascending disjoint spans with 64B alignment.
+        backing.fill(Aligned64 { _bytes: [0xA5; 64] });
+        let mixed_tokens = [
+            2, 105, 255_999, 258_880, 258_880, 258_882, 256_000, 258_881, 258_883, 106,
+        ];
+        let img_spec = MediaItemWriteSpec {
+            kind: MediaKind::ImageRgb8,
+            token_offset: 3,
+            token_count: 2,
+            dim0: 2,
+            dim1: 3,
+            dim2: 3,
+            byte_length: 18,
+            content_hash: [0x44; 16],
+        };
+        let mixed_pcm_spec = MediaItemWriteSpec {
+            kind: MediaKind::AudioPcm16k,
+            token_offset: 7,
+            token_count: 1,
+            dim0: 5,
+            dim1: 1,
+            dim2: 4,
+            byte_length: 20,
+            content_hash: [0x55; 16],
+        };
+        let mixed_ranges = lease
+            .prepare_multimodal_payload(&mixed_tokens, &[img_spec, mixed_pcm_spec])
+            .expect("interleaved ImageRgb8 + AudioPcm16k prepare succeeds");
+        assert_eq!(mixed_ranges.len(), 2);
+        assert_eq!(mixed_ranges[0].start % MULTIMODAL_ITEM_ALIGN, 0);
+        assert_eq!(mixed_ranges[1].start % MULTIMODAL_ITEM_ALIGN, 0);
+        assert!(mixed_ranges[1].start >= mixed_ranges[0].end);
+        assert_eq!(mixed_ranges[0].len(), 18);
+        assert_eq!(mixed_ranges[1].len(), 20);
+        // Zeroed inter-item alignment padding (no 0xA5 sentinel leakage).
+        let pad_between = &lease.as_mut_slice()[mixed_ranges[0].end..mixed_ranges[1].start];
+        assert!(!pad_between.is_empty());
+        assert!(pad_between.iter().all(|&b| b == 0));
+
+        let img_data: Vec<u8> = (10u8..28).collect();
+        lease.as_mut_slice()[mixed_ranges[0].clone()].copy_from_slice(&img_data);
+        lease.as_mut_slice()[mixed_ranges[1].clone()].copy_from_slice(&pcm_bytes);
+        // Re-commit preserves both item buffers zero-copy.
+        let recom_mixed = lease
+            .prepare_multimodal_payload(&mixed_tokens, &[img_spec, mixed_pcm_spec])
+            .expect("mixed re-commit succeeds");
+        assert_eq!(recom_mixed, mixed_ranges);
+        assert_eq!(
+            &lease.as_mut_slice()[mixed_ranges[0].clone()],
+            img_data.as_slice()
+        );
+        assert_eq!(
+            &lease.as_mut_slice()[mixed_ranges[1].clone()],
+            pcm_bytes.as_slice()
+        );
+
+        let m_hdr = unsafe { ptr::read(raw_ptr.cast::<sys::warp_media_payload_header_t>()) };
+        let m_desc0 = unsafe {
+            ptr::read(
+                raw_ptr
+                    .add(m_hdr.items_byte_offset as usize)
+                    .cast::<sys::warp_media_item_desc_t>(),
+            )
+        };
+        let m_desc1 = unsafe {
+            ptr::read(
+                raw_ptr
+                    .add(
+                        m_hdr.items_byte_offset as usize + size_of::<sys::warp_media_item_desc_t>(),
+                    )
+                    .cast::<sys::warp_media_item_desc_t>(),
+            )
+        };
+        assert_eq!(m_desc0.kind, sys::WARP_MEDIA_IMAGE_RGB8 as u32);
+        assert_eq!(m_desc1.kind, sys::WARP_MEDIA_AUDIO_PCM16K as u32);
+
+        // 4. Negative rejections for AUDIO_PCM16K, AUDIO_MEL128, and unsorted mixed spans.
+        let invalid_specs = [
+            MediaItemWriteSpec {
+                dim0: 0,
+                byte_length: 0,
+                ..pcm_spec
+            },
+            MediaItemWriteSpec {
+                dim1: 0,
+                byte_length: 0,
+                ..pcm_spec
+            },
+            MediaItemWriteSpec {
+                dim1: 2,
+                byte_length: 40,
+                ..pcm_spec
+            },
+            MediaItemWriteSpec {
+                dim2: 3,
+                byte_length: 15,
+                ..pcm_spec
+            },
+            MediaItemWriteSpec {
+                byte_length: 24,
+                ..pcm_spec
+            },
+            MediaItemWriteSpec {
+                dim0: 0,
+                byte_length: 0,
+                ..mel_spec
+            },
+            MediaItemWriteSpec {
+                dim1: 64,
+                byte_length: 512,
+                ..mel_spec
+            },
+            MediaItemWriteSpec {
+                dim1: 127,
+                byte_length: 2 * 127 * 4,
+                ..mel_spec
+            },
+            MediaItemWriteSpec {
+                dim2: 2,
+                byte_length: 2 * 128 * 2,
+                ..mel_spec
+            },
+            MediaItemWriteSpec {
+                byte_length: (mel_byte_len + 4) as u64,
+                ..mel_spec
+            },
+        ];
+        for bad in invalid_specs {
+            assert_eq!(
+                lease
+                    .prepare_multimodal_payload(&tokens_pcm, &[bad])
+                    .unwrap_err()
+                    .status(),
+                sys::WARP_ERR_INVALID_ARG
+            );
+        }
+
+        // Unsorted interleaved ImageRgb8 + AudioPcm16k spans must be rejected.
+        assert_eq!(
+            lease
+                .prepare_multimodal_payload(&mixed_tokens, &[mixed_pcm_spec, img_spec])
+                .unwrap_err()
+                .status(),
+            sys::WARP_ERR_INVALID_ARG
+        );
+        // Overlapping ImageRgb8 [3,5) + AudioPcm16k [4,5) must be rejected.
+        let overlapping_pcm = MediaItemWriteSpec {
+            token_offset: 4,
+            ..mixed_pcm_spec
+        };
+        assert_eq!(
+            lease
+                .prepare_multimodal_payload(&mixed_tokens, &[img_spec, overlapping_pcm])
+                .unwrap_err()
+                .status(),
+            sys::WARP_ERR_INVALID_ARG
+        );
+        // Slice length mismatch in write_multimodal_payload must be rejected.
+        assert_eq!(
+            lease
+                .write_multimodal_payload(&tokens_pcm, &[(pcm_spec, &pcm_bytes[..16])])
+                .unwrap_err()
+                .status(),
+            sys::WARP_ERR_INVALID_ARG
+        );
 
         lease.disarm();
     }

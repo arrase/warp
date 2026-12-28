@@ -19,6 +19,7 @@ benchmarks/
 │   ├── l1_moe_cpu.json        # warp-bench --level l1 --suite moe_cpu
 │   ├── l1_vision.json         # warp-bench --level l1 --suite vision --file <gemma4-26b-vision.warp>
 │   ├── l1_image_dsp.json      # target/release/bench_image_dsp --gpu-slug <gpu_slug>
+│   ├── l1_audio_dsp.json      # target/release/bench_audio_dsp --gpu-slug <gpu_slug>
 │   ├── l2_gemma4_12b.json     # warp-bench --level l2 --model gemma4:12b-it-qat --file <model-mxfp8.warp>
 │   ├── l2_gemma4_26b.json     # warp-bench --level l2 --model gemma4:26b-a4b-it-qat --file <gemma4-26b.warp>
 │   ├── l2_pplx_decider_4b.json # warp-bench --level l2 --model pplx-decider:4b --file <pplx-decider.warp>
@@ -33,7 +34,7 @@ benchmarks/
 
 ### `baselines/<gpu_slug>/` (Code-Dependent Gates)
 
-Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, `l1_gemm_sm120a`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, `l1_moe_cpu`, `l1_vision`, `l1_image_dsp`, `l2_gemma4_12b`, `l2_gemma4_26b`, `l2_pplx_decider_4b`, `l3_gemma4_12b`, `l3_gemma4_26b`, `l3_pplx_decider_4b`, and future L2/L3 kernel and engine suites).
+Stores results for suites whose performance depends directly on Warp code (`l1_prober`, `l1_vmm`, `l1_io`, `l1_gemm_int4`, `l1_gemm_sm120a`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, `l1_moe_cpu`, `l1_vision`, `l1_image_dsp`, `l1_audio_dsp`, `l2_gemma4_12b`, `l2_gemma4_26b`, `l2_pplx_decider_4b`, `l3_gemma4_12b`, `l3_gemma4_26b`, `l3_pplx_decider_4b`, and future L2/L3 kernel and engine suites).
 
 - Always re-run during verification and compared with `uv run --project tools bench-diff --strict`.
 - `l1_gemm_int4` runs custom `INT4_SYM_G32` kernels (`W4A16` decode + `W4A8` TMA prefill over real `.warp` weights with `L2Flush`), a 14-kernel Gemma 4 SWA CUDA Graph `PdlScope` chain, Gate D fused prefill epilogues (`geglu_q8_g32_bf16`, `rmsnorm_q8_g32_f32`), and `lm_head` `MXFP8` (`act_mxfp8_g32_bf16` + `CublasLtExecutor` `FP32` logits). When `--reference <l1_gemm_ref_gemma4_12b.json>` is passed (automatic in `bench-suite`), it also emits direct `unit: "x"` speedup ratios against `cuBLASLt` `BF16` and `FP8` (`AGENTS.md` §3).
@@ -44,6 +45,7 @@ Stores results for suites whose performance depends directly on Warp code (`l1_p
 - `l1_moe_cpu` runs 32 model-independent CPU MoE cases (`LlcFlush > 2× LLC` across `avx2` + `avx2_vnni` ISA tiers): `INT4_SYM_G32` (`704×2816` GeGLU) and `NVFP4_PLANES` (`512×2048` SwiGLU) over `NT ∈ {1, 2, 4, 8}`, reporting latency (`µs/expert`), effective weight bandwidth (`GB/s`), and `ddr_bw_pct`.
 - `l1_vision` runs 10 multimodal Gemma 4 26B vision cases over a multimodal `.warp` (`vision` section): 180-page `EncoderRegion` VMM retract → borrow → unmap → restore (`encoder_region_borrow_unmap_180p`), non-paged `HD = 72 → 80` bidirectional varlen FA2 (`UnpadStoreEpilogue<80, 72>` across `630`, `2520`, `4×2520`), paged SWA hybrid-span vs text-only prefill (`swa_hybrid_span_1img_280`, `swa_text_only_pp512`), and full 27-layer `Gemma4ViT` + `embed_vision` (VRAM-resident `1×2520` and 2-slot `EncoderRegion` streaming `1×2520`, `2×2520`, `4×2520`).
 - `l1_image_dsp` runs 7 pure-safe-Rust CPU `warp-media-image` preprocessing cases (decode, EXIF orientation, 22-bit bicubic resize via `MediaPool` Rayon row stripes, RGB8 staging) across `512²`, `1080p` PNG/JPEG EXIF-6, `4K` PNG/WebP, `16 MP` PNG, and `4× 1080p` batch.
+- `l1_audio_dsp` runs 7 pure-safe-Rust CPU `warp-media-audio` preprocessing cases (`symphonia 0.6.1` planar decode, `f64` sparse polyphase `sinc_interp_hann` FIR resampling + `16 kHz` bypass, `realfft` `f64` R2C + sparse HTK Mel projection over `MediaPool`, zero-copy 64-byte-aligned staging) across `30 s` `44.1 / 48 / 16 kHz` `AUDIO_PCM16K` and `AUDIO_MEL128` plus `4× 30 s` parallel batch, recording `p50/p95` latency (`ms`) and `rtf_p50`/`rtf_p95` telemetry.
 - `l2_gemma4_12b` runs the end-to-end 48-layer Gemma 4 12B QAT text runner exclusively through the flat 17-function C99 C-ABI (`MXFP8 lm_head` + UVA `embed_tokens`, `StaticRingCow` SWA paging, `C = 512`, `FusedPostGraph` GPU sampling, `Sync` decode loop, CUDA Graphs with `PdlScope`, `GraphOverlappedMask` + `MultiRowDecodeGraph` `llguidance`, Dekker `eventfd` + blocking wait, and `MultiClass` output slabs) across `pp512`, `pp4096`, `pp32768`, `pp4096_cached`, `tg128`/`tg512` (`B = 1, 2, 4`), constrained `tg128_b1_llg_json` / `tg128_b1_llg_tools`, in-place `hot_reconfig` (`l2_hot_reconfig_pause_ms`), and realistic Phase 16 speculative decoding cases (`tg256_b1_{prose,code}_{off,mtp}` + `tg128_b1_llg_json_mtp` using `SuffixDrafter` → 4L QAT `INT4_SYM_G32` MTP), enforcing `graph_hits_pct >= 99.0%` SLA.
 - `l2_gemma4_26b` runs the end-to-end 30-layer Gemma 4 26B-A4B MoE runner (`128` experts, `top-8`, Tied BF16 `lm_head` + `INT4_SYM_G32` dense/MoE + `VA_MoE` `HYBRID_ELASTIC` / `FULL_RESIDENT` + overlapped `Ovl_E2` CPU `ExpertPool` + `SuffixDrafter` → 4L QAT `INT4_SYM_G32` MTP) exclusively through the flat 17-function C99 C-ABI across `pp512`, `pp4096`, `pp32768`, `pp4096_cached`, `tg128` (`B = 1, 2`), and realistic prose/code/JSON-grammar speculative cases (`off` & `mtp`), reporting `tok/s`, `TTFT`, `ITL`, `MBU%`, `vram_peak_mib`, `rss_peak_mib`, `τ`, `drafter_ms_per_step`, and `moe_gpu_pct` / `moe_cpu_pct`.
 - `l3_gemma4_26b` benchmarks the unified `warp` binary over HTTP/1.1 keep-alive `POST /v1/chat/completions` (`bench-serve --model gemma4:26b-a4b-it-qat --server-arg=--disable-prefix-cache --server-arg=--max-batch --server-arg=2`) with speculative decoding enabled by default (`auto`), covering `pp512/4096/32768`, `tg128` (`B = 1, 2`), realistic prose/code `tg256` (`B = 1, 2`), and constrained `llguidance` JSON/tools decode (`tg128_b1_llg_{json,tools}_mtp`).
@@ -67,6 +69,7 @@ Build in **Release** mode first (`bench-diff` rejects non-`Release` results):
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build
 cargo build --release -p warp-media-image --bin bench_image_dsp
+cargo build --release -p warp-media-audio --bin bench_audio_dsp
 ```
 
 ### Check Against Baselines (Skips Matching `gemm_ref`)
@@ -80,7 +83,7 @@ uv run --project tools bench-suite check \
   --warp-file .warp_golden/pplx-decider:4b.warp
 ```
 
-Omit `--warp-file` to run only the model-independent suites (`l1_prober`, `l1_vmm`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, `l1_moe_cpu`, and `l1_image_dsp`), or pass `--suites attn,gdn,moe_gpu,moe_cpu,image_dsp` to target specific suites. Pass a multimodal `gemma4:26b-a4b-it-qat.warp` (with embedded `vision` section) to include `l1_vision` (text-only `26b` `.warp` files automatically skip `l1_vision` unless `--suites vision` is explicitly requested).
+Omit `--warp-file` to run only the model-independent suites (`l1_prober`, `l1_vmm`, `l1_attn`, `l1_gdn`, `l1_moe_gpu`, `l1_moe_cpu`, `l1_image_dsp`, and `l1_audio_dsp`), or pass `--suites attn,gdn,moe_gpu,moe_cpu,image_dsp,audio_dsp` to target specific suites. Pass a multimodal `gemma4:26b-a4b-it-qat.warp` (with embedded `vision` section) to include `l1_vision` (text-only `26b` `.warp` files automatically skip `l1_vision` unless `--suites vision` is explicitly requested).
 
 ### Regenerate Baselines and Stale References
 
@@ -102,6 +105,7 @@ uv run --project tools bench-suite update \
 ./build/warp-bench --level l1 --suite moe_cpu --output /tmp/l1_moe_cpu.json
 ./build/warp-bench --level l1 --suite vision --file .warp_golden/gemma4:26b-a4b-it-qat.warp --output /tmp/l1_vision.json
 ./target/release/bench_image_dsp --gpu-slug <gpu_slug> --output /tmp/l1_image_dsp.json
+./target/release/bench_audio_dsp --gpu-slug <gpu_slug> --output /tmp/l1_audio_dsp.json
 ./build/warp-bench --level l1 --suite io --file .warp_golden/gemma4:12b-it-qat.warp --output /tmp/l1_io.json
 ./build/warp-bench --level l1 --suite gemm_ref --file .warp_golden/gemma4:12b-it-qat.warp --output /tmp/l1_gemm_ref_gemma4_12b.json
 ./build/warp-bench --level l1 --suite gemm_ref --file .warp_golden/gemma4:26b-a4b-it-qat.warp --output /tmp/l1_gemm_ref_gemma4_26b.json
@@ -123,6 +127,7 @@ uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_mo
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_moe_cpu.json /tmp/l1_moe_cpu.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_vision.json /tmp/l1_vision.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_image_dsp.json /tmp/l1_image_dsp.json
+uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l1_audio_dsp.json /tmp/l1_audio_dsp.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_gemma4_12b.json /tmp/l2_gemma4_12b.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_gemma4_26b.json /tmp/l2_gemma4_26b.json
 uv run --project tools bench-diff --strict benchmarks/baselines/<gpu_slug>/l2_pplx_decider_4b.json /tmp/l2_pplx_decider_4b.json
@@ -468,3 +473,28 @@ Verified with `0` regressions via `bench-diff --strict` against Phase 16 baselin
 - **`l3_gemma4_26b.json` (extended with `2` multimodal SSE cases over `target/release/warp serve --max-batch 2`, `vision_mode = ENCODER_REGION`, `3141 / 3840` hot MoE experts restored after every encode, `0 MiB` vision VRAM at rest):**
   - `l3_vision_single_img_ttft`: **`331.32 ms`** p50 / **`333.21 ms`** p95 (`vision_encode = 103.2 ms/req`, `13,880 MiB` peak VRAM, `0` residual borrowed pages).
   - `l3_vision_multi_img_ttft` (`2` images): **`629.86 ms`** p50 / **`632.02 ms`** p95 (`vision_encode = 179.3 ms/req`, `13,900 MiB` peak VRAM, `0` residual borrowed pages).
+
+## Phase 18 Empirical Silicon Gates (Gates A–D, `i5-13400F`, `warp-media-audio`)
+
+Every architectural, precision, SIMD, parallelism, and staging choice in pure-safe-Rust **`warp-media-audio`** (`#![forbid(unsafe_code)]`) was gated empirically on `Intel Core i5-13400F` (`6P + 4E`, `MediaPool` `4` threads, DDR4-3200, `Release` build, baseline `x86-64` `.cargo/config.toml`, `WARMUP = 5`, `ITERS = 30`), and all losing A/B branches (plus `bench_gates` hooks and direct `rustfft` dependency) were pruned before locking `benchmarks/baselines/rtx5060ti_16g/l1_audio_dsp.json`:
+
+| Gate | Component | Winning Decision | Measured Evidence & Rationale |
+| :---: | :--- | :--- | :--- |
+| **Gate A** | `symphonia 0.6.1` SIMD (`opt-simd-sse+avx` vs scalar) & downmix (`Planar` vs `Interleaved`, `30 s` stereo across WAV/FLAC/MP3/M4A/Vorbis) | Locked **`(A1)` `opt-simd-sse` + `opt-simd-avx`** & **`(A3)` Direct Planar `AudioBuffer<f32>` Downmix**; **pruned scalar fallback & `(A4)` interleaved `SampleBuffer` path** | `(A1)` activates `symphonia-core/dsp/fft` over `rustfft` SSE/AVX (`0` `EVEX`, `0` `VEX_VNNI`, audited `vex rustfft::avx::` in `tools/isa_isolation.allow`), speeding up `30 s` AAC-LC M4A by **`1.26×–1.31×`** (`44.1 kHz`: `24.202 → 19.243 ms`; `48 kHz`: `27.175 → 20.831 ms`) and Ogg Vorbis by **`1.32×–1.33×`** (`44.1 kHz`: `26.615 → 20.158 ms`; `48 kHz`: `28.325 → 21.289 ms`). `(A3)` planar downmix beats `(A4)` interleaved on `9/10` fixtures (`1.005×–1.053×`; `m4a 44.1k`: `19.243` vs `20.255 ms`, `flac 44.1k`: `18.657` vs `19.341 ms`, `mp3 48k`: `29.560` vs `30.421 ms`) while eliminating the interleaved scratch buffer. |
+| **Gate B** | Sparse Polyphase FIR `sinc_interp_hann` (`ST` vs `MediaPool` `PAR`, `f64` vs `f32` taps/dot-product, `8..96 kHz` `30 s` + `16 kHz` bypass) | Locked **`(B2)` `MediaPool` Rayon Chunk Parallelism (`>= 32,768` samples / `~2 s`) + `f64` taps/accumulation**; **pruned `f32` taps/dot-product & separate ST-only variants** | `par_f64` beats `st_f64` by **`3.32×–3.66×`** on `30 s` clips (`44.1 kHz`: `6.273 → 1.772 ms` [`3.54×`], `48 kHz`: `8.265 → 2.362 ms` [`3.50×`], `96 kHz`: `15.077 → 4.279 ms` [`3.52×`], `24 kHz`: `4.295 → 1.293 ms`, `11.025 kHz`: `2.835 → 0.778 ms`, `8 kHz`: `3.298 → 0.901 ms`; crossover at `2 s` `1.75×–1.85×`, ST kept `< 2 s`) and is thread-count-invariant (bit-exact). `f32` dot-product (`1.194 ms` @ `44.1 kHz`) cleared isolated resample (`3.576e-7 < 1e-6`) but **failed 6/9 lossless golden containers end-to-end in `AUDIO_MEL128`** (`worst = 7.248e-5 > 1e-5` on `flac_s16_stereo_48000`, up to `3.613e-3` on resampled pure tones via `1000×` `ln(mel + 0.001)` amplification). Locked `f64` achieves **`1.137e-13`** worst error across all `74` resample cases, **`0.000e0`** PCM error + **`4.768e-7`** Mel error across all `9` lossless containers. |
+| **Gate C** | `AUDIO_MEL128` STFT (`realfft` vs `rustfft` C2C, `f64` vs `f32` FFT, sparse vs dense Mel, `ST` vs `MediaPool` `PAR`, `["sse", "avx"]` vs `["sse"]`-only) | Locked **`(C1)` `realfft` `f64` R2C (`["sse", "avx"]`) + `(C3)` Sparse HTK Mel + `(C4)` `MediaPool` Rayon Frame-Striping (`>= 64` frames)**; **pruned direct `rustfft` dep, `f32` FFT, dense bank, & ST-only loop** | `realfft` beats raw `rustfft` C2C by **`1.33×–1.35×`** (`30 s`: `4.413` vs `5.891 ms`; `5 s`: `0.724` vs `0.975 ms`). Sparse Mel beats dense `257×128` by **`9.14×–9.88×`** (`30 s`: `4.413` vs `43.060 ms`, bit-exact). `MediaPool` frame-striping adds **`1.48×`** @ `1 s` (`99f`: `0.144 → 0.097 ms`), **`3.76×`** @ `5 s` (`499f`: `0.724 → 0.193 ms`), and **`3.84×`** @ `30 s` (`2,999f`: `4.413 → 1.150 ms`, bit-exact). `["sse", "avx"]` beats `["sse"]`-only by **`1.18×–1.73×`** (`30 s par`: `1.150` vs `1.362 ms`; `5 s par`: `0.193` vs `0.334 ms`). `f32` FFT **failed 8/17 golden Mel cases** (`max_abs_err = 5.833e-3` on `mel_chirp`, `2.382e-3` on `mel_dc_1_0` > `1e-5`), whereas locked `f64` passes **17/17** (`worst = 4.768e-7`, `min_cosine = 1.000000000`). |
+| **Gate D** | Zero-copy 64-byte-aligned staging (`preprocess_audio_into` vs `preprocess_audio_to_vec` + `memcpy`, `30 s` clips) | Locked **`(D1)` Direct Zero-Copy `preprocess_audio_into`** | Beats `(D2)` `Vec` + `memcpy` across `5/5` workloads while removing `1.46–1.83 MiB` transient heap allocation per request: `30 s 16 kHz` bypass **`1.990` vs `3.470 ms` (`1.743×`, `-1.479 ms`)**, `44.1 kHz PCM16K` **`7.622` vs `7.962 ms` (`1.045×`)**, `44.1 kHz MEL128` **`8.781` vs `9.049 ms` (`1.031×`)**, `48 kHz PCM16K` **`8.645` vs `8.907 ms` (`1.030×`)**, and `48 kHz MEL128` **`9.870` vs `9.995 ms` (`1.013×`)**. |
+
+### Official `l1_audio_dsp` Baseline (`benchmarks/baselines/rtx5060ti_16g/l1_audio_dsp.json`)
+
+Recorded on `i5-13400F` (`Release`, `throttled == false`, pure-safe Rust `warp-media-audio` + `MediaPool`, `7` self-contained `30 s` WAV cases, `bench-suite check --suites audio_dsp` **PASS**):
+
+| Case | Latency p50 / p95 (ms) | IQR (ms) | `rtf_p50` | `rtf_p95` | Real-Time Speedup | Output Shape / Bytes |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `30s_wav_16k_mono_pcm16k_bypass` | **`1.972 / 2.020`** | `0.033` | `0.000066` | `0.000067` | **`15,213×`** | `[480000]` f32 (`1.83 MiB`) |
+| `30s_wav_16k_mono_mel128` | **`2.939 / 3.244`** | `0.271` | `0.000098` | `0.000108` | **`10,208×`** | `[2999, 128]` f32 (`1.46 MiB`) |
+| `30s_wav_44k1_stereo_pcm16k` | **`7.752 / 8.334`** | `0.264` | `0.000258` | `0.000278` | **`3,870×`** | `[480000]` f32 (`1.83 MiB`) |
+| `30s_wav_44k1_stereo_mel128` | **`8.729 / 9.641`** | `0.225` | `0.000291` | `0.000321` | **`3,437×`** | `[2999, 128]` f32 (`1.46 MiB`) |
+| `30s_wav_48k_stereo_pcm16k` | **`8.679 / 9.078`** | `0.136` | `0.000289` | `0.000303` | **`3,457×`** | `[480000]` f32 (`1.83 MiB`) |
+| `30s_wav_48k_stereo_mel128` | **`9.917 / 10.658`** | `0.315` | `0.000331` | `0.000355` | **`3,025×`** | `[2999, 128]` f32 (`1.46 MiB`) |
+| `batch4x_30s_wav_48k_stereo_mel128` | **`20.162 / 22.546`** | `0.777` | `0.000168` | `0.000188` | **`5,952×`** | `4 × [2999, 128]` (`5.86 MiB`) |

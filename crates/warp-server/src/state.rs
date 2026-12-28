@@ -12,11 +12,12 @@ use warp_ffi::{
     OutputSlabGuard, RequestCancelGuard, StagingLease, VisionMode, WarpEngine, WarpError,
     WarpFormatFile, WarpModelConfig, WarpPipeline, WarpRequest, sys,
 };
-use warp_media_image::{AlphaPolicy, ImageProfile, MediaPool, ProcessedImage, ResizePolicy};
+use warp_media_image::{AlphaPolicy, ImageProfile, ProcessedImage, ResizePolicy};
+use warp_media_pool::MediaPool;
 use warp_security::ApiError;
 use warp_tokenizer::gemma4::{
     ChatMessage, CompiledGrammar, Gemma4GrammarCompiler, Gemma4Template, Gemma4Tokenizer,
-    ImageTokenSpan, RenderOptions, RenderedPrompt, ResponseFormat, ToolChoice, ToolDefinition,
+    MediaTokenSpan, RenderOptions, RenderedPrompt, ResponseFormat, ToolChoice, ToolDefinition,
     prompt_tokens_open_thought,
 };
 use warp_tokenizer::qwen35::{DEFAULT_MAX_LENGTH, DeciderEncoder};
@@ -81,14 +82,14 @@ pub struct PrepareInput {
 pub struct PreparedPrompt {
     pub prompt_tokens: Vec<i32>,
     pub prompt_opens_thought: bool,
-    pub image_spans: Vec<ImageTokenSpan>,
+    pub image_spans: Vec<MediaTokenSpan>,
     pub grammar: CompiledGrammar,
 }
 
 #[derive(Debug, Clone)]
 pub struct StagedMediaInput {
     pub image: ProcessedImage,
-    pub span: ImageTokenSpan,
+    pub span: MediaTokenSpan,
 }
 
 pub struct SubmitParams {
@@ -738,9 +739,11 @@ impl ModelHandle for LoadedModel {
             return Err(TokenizerError::Cancelled);
         }
 
-        let encoded = self
-            .tokenizer
-            .encode_segments_with_images(&rendered.segments, image_soft_token_counts)?;
+        let encoded = self.tokenizer.encode_segments_multimodal(
+            &rendered.segments,
+            image_soft_token_counts,
+            &[],
+        )?;
         let prompt_opens_thought =
             rendered.prompt_opens_thought || prompt_tokens_open_thought(&encoded.tokens);
 

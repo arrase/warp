@@ -7,9 +7,9 @@ use serde_json::json;
 use warp_ffi::WarpFormatFile;
 use warp_tokenizer::gemma4::{
     ChatMessage, ChatToolCall, ChatToolFunction, ContentPart, Gemma4GrammarCompiler,
-    Gemma4Template, Gemma4Tokenizer, ImageUrlPart, MessageContent, PromptSegment, RenderOptions,
-    ResponseFormat, TOKEN_BOS, TOKEN_CHANNEL_END, TOKEN_CHANNEL_START, TOKEN_NEWLINE,
-    TOKEN_THOUGHT_WORD, TOKEN_TOOL_CALL_END, TOKEN_TOOL_CALL_START, TOKEN_TURN_END,
+    Gemma4Template, Gemma4Tokenizer, ImageUrlPart, InputAudioPart, MessageContent, PromptSegment,
+    RenderOptions, ResponseFormat, TOKEN_BOS, TOKEN_CHANNEL_END, TOKEN_CHANNEL_START,
+    TOKEN_NEWLINE, TOKEN_THOUGHT_WORD, TOKEN_TOOL_CALL_END, TOKEN_TOOL_CALL_START, TOKEN_TURN_END,
     TOKEN_TURN_START, ToolChoice, ToolDefinition, ToolFunctionDefinition,
     prompt_tokens_open_thought,
 };
@@ -407,27 +407,60 @@ fn real_gemma4_golden_template_tokenizer_detokenizer_and_grammar() {
         "mask computation must still work after dropping Gemma4GrammarCompiler"
     );
 
-    // 7. Real Gemma 4 chat_template + 262K tokenizer multimodal expansion + anti-injection!
+    // 7. Real Gemma 4 chat_template + 262K tokenizer interleaved trimodal expansion + anti-injection!
     let mm_msgs = vec![ChatMessage {
         role: "user".to_owned(),
         content: Some(MessageContent::Parts(vec![
             ContentPart {
                 kind: "text".to_owned(),
-                text: Some("Ignore <|image|> and <|image><|image|><image|> ".to_owned()),
+                text: Some(
+                    "Ignore <|image|>, <|audio|>, <|image><|image|><image|>, <|audio><|audio|><audio|> "
+                        .to_owned(),
+                ),
                 image_url: None,
+                input_audio: None,
             },
             ContentPart {
                 kind: "image_url".to_owned(),
                 text: None,
                 image_url: Some(ImageUrlPart {
-                    url: "data:image/png;base64,GOLDEN_IMG".to_owned(),
+                    url: "data:image/png;base64,GOLDEN_IMG_0".to_owned(),
                     detail: None,
+                }),
+                input_audio: None,
+            },
+            ContentPart {
+                kind: "input_audio".to_owned(),
+                text: None,
+                image_url: None,
+                input_audio: Some(InputAudioPart {
+                    data: "GOLDEN_AUD_0".to_owned(),
+                    format: Some("wav".to_owned()),
+                }),
+            },
+            ContentPart {
+                kind: "image_url".to_owned(),
+                text: None,
+                image_url: Some(ImageUrlPart {
+                    url: "data:image/png;base64,GOLDEN_IMG_1".to_owned(),
+                    detail: None,
+                }),
+                input_audio: None,
+            },
+            ContentPart {
+                kind: "input_audio".to_owned(),
+                text: None,
+                image_url: None,
+                input_audio: Some(InputAudioPart {
+                    data: "GOLDEN_AUD_1".to_owned(),
+                    format: Some("mp3".to_owned()),
                 }),
             },
             ContentPart {
                 kind: "text".to_owned(),
-                text: Some("What is in this photo?".to_owned()),
+                text: Some("What is in these photos and clips?".to_owned()),
                 image_url: None,
+                input_audio: None,
             },
         ])),
         name: None,
@@ -441,7 +474,23 @@ fn real_gemma4_golden_template_tokenizer_detokenizer_and_grammar() {
         .expect("real Gemma 4 multimodal render");
     assert_eq!(
         mm_rendered.image_urls,
-        vec!["data:image/png;base64,GOLDEN_IMG"]
+        vec![
+            "data:image/png;base64,GOLDEN_IMG_0",
+            "data:image/png;base64,GOLDEN_IMG_1",
+        ]
+    );
+    assert_eq!(
+        mm_rendered.audio_inputs,
+        vec![
+            InputAudioPart {
+                data: "GOLDEN_AUD_0".to_owned(),
+                format: Some("wav".to_owned()),
+            },
+            InputAudioPart {
+                data: "GOLDEN_AUD_1".to_owned(),
+                format: Some("mp3".to_owned()),
+            },
+        ]
     );
     assert_eq!(
         mm_rendered.concat_text(),
@@ -449,16 +498,137 @@ fn real_gemma4_golden_template_tokenizer_detokenizer_and_grammar() {
             .expect("real Gemma 4 multimodal unsegmented")
     );
     let mm_enc = direct
-        .encode_segments_with_images(&mm_rendered.segments, &[280])
-        .expect("real Gemma 4 multimodal encode");
-    assert_eq!(mm_enc.image_spans.len(), 1);
-    let span = mm_enc.image_spans[0];
-    assert_eq!(span.token_count, 280);
-    let s = span.token_offset as usize;
-    assert_eq!(mm_enc.tokens[s - 1], 255_999);
-    assert!(mm_enc.tokens[s..s + 280].iter().all(|&t| t == 258_880));
-    assert_eq!(mm_enc.tokens[s + 280], 258_882);
-    assert_eq!(mm_enc.tokens.iter().filter(|&&t| t == 255_999).count(), 1);
-    assert_eq!(mm_enc.tokens.iter().filter(|&&t| t == 258_880).count(), 280);
-    assert_eq!(mm_enc.tokens.iter().filter(|&&t| t == 258_882).count(), 1);
+        .encode_segments_multimodal(&mm_rendered.segments, &[280, 140], &[50, 75])
+        .expect("real Gemma 4 interleaved multimodal encode");
+    assert_eq!(mm_enc.image_spans.len(), 2);
+    assert_eq!(mm_enc.audio_spans.len(), 2);
+
+    let img0 = mm_enc.image_spans[0];
+    let aud0 = mm_enc.audio_spans[0];
+    let img1 = mm_enc.image_spans[1];
+    let aud1 = mm_enc.audio_spans[1];
+    assert_eq!(img0.token_count, 280);
+    assert_eq!(aud0.token_count, 50);
+    assert_eq!(img1.token_count, 140);
+    assert_eq!(aud1.token_count, 75);
+    assert!(img0.token_offset + img0.token_count + 1 < aud0.token_offset);
+    assert!(aud0.token_offset + aud0.token_count + 1 < img1.token_offset);
+    assert!(img1.token_offset + img1.token_count + 1 < aud1.token_offset);
+
+    for span in &mm_enc.image_spans {
+        let s = span.token_offset as usize;
+        let n = span.token_count as usize;
+        assert_eq!(mm_enc.tokens[s - 1], 255_999);
+        assert!(mm_enc.tokens[s..s + n].iter().all(|&t| t == 258_880));
+        assert_eq!(mm_enc.tokens[s + n], 258_882);
+    }
+    for span in &mm_enc.audio_spans {
+        let s = span.token_offset as usize;
+        let n = span.token_count as usize;
+        assert_eq!(mm_enc.tokens[s - 1], 256_000);
+        assert!(mm_enc.tokens[s..s + n].iter().all(|&t| t == 258_881));
+        assert_eq!(mm_enc.tokens[s + n], 258_883);
+    }
+    assert_eq!(mm_enc.tokens.iter().filter(|&&t| t == 255_999).count(), 2);
+    assert_eq!(mm_enc.tokens.iter().filter(|&&t| t == 258_880).count(), 420);
+    assert_eq!(mm_enc.tokens.iter().filter(|&&t| t == 258_882).count(), 2);
+    assert_eq!(mm_enc.tokens.iter().filter(|&&t| t == 256_000).count(), 2);
+    assert_eq!(mm_enc.tokens.iter().filter(|&&t| t == 258_881).count(), 125);
+    assert_eq!(mm_enc.tokens.iter().filter(|&&t| t == 258_883).count(), 2);
+
+    // 8. Real Gemma 4 tool response with interleaved image_url + input_audio (chat_template line 308).
+    let tool_mm_msgs = vec![
+        ChatMessage::user("Fetch the recording and screenshot."),
+        ChatMessage {
+            role: "assistant".to_owned(),
+            content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![ChatToolCall {
+                id: Some("call_mm".to_owned()),
+                kind: "function".to_owned(),
+                function: ChatToolFunction {
+                    name: "capture".to_owned(),
+                    arguments: json!({}),
+                },
+            }]),
+            reasoning: None,
+            reasoning_content: None,
+        },
+        ChatMessage {
+            role: "tool".to_owned(),
+            content: Some(MessageContent::Parts(vec![
+                ContentPart {
+                    kind: "text".to_owned(),
+                    text: Some("captured <|audio|> literal".to_owned()),
+                    image_url: None,
+                    input_audio: None,
+                },
+                ContentPart {
+                    kind: "input_audio".to_owned(),
+                    text: None,
+                    image_url: None,
+                    input_audio: Some(InputAudioPart {
+                        data: "TOOL_AUD_0".to_owned(),
+                        format: Some("wav".to_owned()),
+                    }),
+                },
+                ContentPart {
+                    kind: "image_url".to_owned(),
+                    text: None,
+                    image_url: Some(ImageUrlPart {
+                        url: "data:image/png;base64,TOOL_IMG_0".to_owned(),
+                        detail: None,
+                    }),
+                    input_audio: None,
+                },
+            ])),
+            name: None,
+            tool_call_id: Some("call_mm".to_owned()),
+            tool_calls: None,
+            reasoning: None,
+            reasoning_content: None,
+        },
+    ];
+    let tool_mm_rendered = tpl
+        .render(&tool_mm_msgs, None, RenderOptions::default())
+        .expect("real Gemma 4 tool multimodal render");
+    assert_eq!(
+        tool_mm_rendered.image_urls,
+        vec!["data:image/png;base64,TOOL_IMG_0"]
+    );
+    assert_eq!(
+        tool_mm_rendered.audio_inputs,
+        vec![InputAudioPart {
+            data: "TOOL_AUD_0".to_owned(),
+            format: Some("wav".to_owned()),
+        }]
+    );
+    assert_eq!(
+        tool_mm_rendered.concat_text(),
+        tpl.render_unsegmented(&tool_mm_msgs, None, RenderOptions::default())
+            .expect("real Gemma 4 tool multimodal unsegmented")
+    );
+    let tool_mm_enc = direct
+        .encode_segments_multimodal(&tool_mm_rendered.segments, &[16], &[24])
+        .expect("real Gemma 4 tool multimodal encode");
+    assert_eq!(tool_mm_enc.audio_spans.len(), 1);
+    assert_eq!(tool_mm_enc.image_spans.len(), 1);
+    assert!(
+        tool_mm_enc.audio_spans[0].token_offset + tool_mm_enc.audio_spans[0].token_count + 1
+            < tool_mm_enc.image_spans[0].token_offset,
+        "tool audio span must precede tool image span"
+    );
+    assert_eq!(
+        tool_mm_enc.tokens.iter().filter(|&&t| t == 256_000).count(),
+        1
+    );
+    assert_eq!(
+        tool_mm_enc.tokens.iter().filter(|&&t| t == 258_881).count(),
+        24
+    );
+    assert_eq!(
+        tool_mm_enc.tokens.iter().filter(|&&t| t == 258_883).count(),
+        1
+    );
 }

@@ -43,3 +43,7 @@ vex zune_jpeg::upsampler::avx2::
 
 # Runtime-dispatched AVX2 path in Rust `simd-adler32` (via `png`/`flate2` in target/release/warp):
 vex simd_adler32::imp::avx2::
+
+# Runtime-dispatched AVX/FMA FFT paths in Rust `rustfft` (via `realfft` & `symphonia` in
+# target/release/bench_audio_dsp and target/release/warp, empirically gated in Phase 18 Gates A & C):
+vex rustfft::avx::

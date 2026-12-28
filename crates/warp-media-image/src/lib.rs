@@ -2,15 +2,14 @@
 
 mod bicubic;
 mod decode;
-mod pool;
 mod profile;
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use warp_media_pool::MediaPoolError;
 
 pub use bicubic::resize_rgb8_bicubic_into;
 pub use decode::{MAX_ALLOC_BYTES, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS, MAX_INPUT_BYTES};
-pub use pool::{MediaPool, MediaPoolConfig};
 pub use profile::{AlphaPolicy, Gemma4Profile, ImageProfile, ResizePolicy, TargetGeometry};
 
 pub const WARP_MEDIA_IMAGE_RGB8: u32 = 1;
@@ -53,6 +52,16 @@ pub enum ImageDspError {
 
     #[error("media internal error: {0}")]
     Internal(String),
+}
+
+impl From<MediaPoolError> for ImageDspError {
+    fn from(err: MediaPoolError) -> Self {
+        match err {
+            MediaPoolError::PoolClosed => Self::PoolClosed,
+            MediaPoolError::Cancelled => Self::Cancelled,
+            MediaPoolError::Internal(msg) => Self::Internal(msg),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

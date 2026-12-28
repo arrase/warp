@@ -171,6 +171,50 @@ impl ApiError {
     }
 
     #[must_use]
+    pub fn invalid_audio(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            None,
+            Some("invalid_audio".to_owned()),
+        )
+    }
+
+    #[must_use]
+    pub fn unsupported_audio_codec(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            None,
+            Some("unsupported_audio_codec".to_owned()),
+        )
+    }
+
+    #[must_use]
+    pub fn audio_too_long(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            None,
+            Some("audio_too_long".to_owned()),
+        )
+    }
+
+    #[must_use]
+    pub fn audio_too_large(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            message,
+            None,
+            Some("audio_too_large".to_owned()),
+        )
+    }
+
+    #[must_use]
     pub fn unsupported_media_source(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
@@ -230,6 +274,61 @@ impl IntoResponse for ApiError {
                 .into_response()
         } else {
             (self.status, payload).into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http::StatusCode;
+    use http_body_util::BodyExt;
+
+    use super::{ApiError, ErrorEnvelope, IntoResponse};
+
+    #[tokio::test]
+    async fn audio_api_error_constructors_emit_expected_status_and_json_body() {
+        let cases = [
+            (
+                ApiError::unsupported_audio_codec("opus is not supported"),
+                StatusCode::BAD_REQUEST,
+                "unsupported_audio_codec",
+                "opus is not supported",
+            ),
+            (
+                ApiError::invalid_audio("corrupt wav header"),
+                StatusCode::BAD_REQUEST,
+                "invalid_audio",
+                "corrupt wav header",
+            ),
+            (
+                ApiError::audio_too_long("clip exceeds 30s limit"),
+                StatusCode::BAD_REQUEST,
+                "audio_too_long",
+                "clip exceeds 30s limit",
+            ),
+            (
+                ApiError::audio_too_large("input exceeds 32 MiB"),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "audio_too_large",
+                "input exceeds 32 MiB",
+            ),
+        ];
+
+        for (err, expected_status, expected_code, expected_msg) in cases {
+            let response = err.into_response();
+            assert_eq!(response.status(), expected_status);
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("read response body")
+                .to_bytes();
+            let envelope: ErrorEnvelope =
+                serde_json::from_slice(&bytes).expect("valid OpenAI error JSON");
+            assert_eq!(envelope.error.error_type, "invalid_request_error");
+            assert_eq!(envelope.error.message, expected_msg);
+            assert_eq!(envelope.error.param, None);
+            assert_eq!(envelope.error.code.as_deref(), Some(expected_code));
         }
     }
 }

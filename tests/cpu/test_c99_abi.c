@@ -732,6 +732,8 @@ static int test_phase13_struct_layouts_and_enums(void) {
         check_cond("enum_target_residency_auto_0", (uint32_t)WARP_TARGET_RESIDENCY_AUTO == 0U);
     failures += check_cond("enum_vision_mode_auto_0", (uint32_t)WARP_VISION_MODE_AUTO == 0U);
     failures += check_cond("enum_media_image_rgb8_1", (uint32_t)WARP_MEDIA_IMAGE_RGB8 == 1U);
+    failures += check_cond("enum_media_audio_pcm16k_2", (uint32_t)WARP_MEDIA_AUDIO_PCM16K == 2U);
+    failures += check_cond("enum_media_audio_mel128_3", (uint32_t)WARP_MEDIA_AUDIO_MEL128 == 3U);
     failures += check_cond("enum_infeasible_none_0", (uint32_t)WARP_INFEASIBLE_NONE == 0U);
     failures += check_cond("enum_infeasible_vision_8",
                            (uint32_t)WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE == 8U);
@@ -740,6 +742,12 @@ static int test_phase13_struct_layouts_and_enums(void) {
     /* Flat zero-padding struct sizes and field offsets (in lockstep with warp_c_abi.cpp/sys.rs). */
     failures += check_cond("media_header_size_32", sizeof(warp_media_payload_header_t) == 32U);
     failures += check_cond("media_item_size_56", sizeof(warp_media_item_desc_t) == 56U);
+    failures += check_cond("media_header_off_total_payload",
+                           offsetof(warp_media_payload_header_t, total_payload_bytes) == 24U);
+    failures += check_cond("media_item_off_byte_offset",
+                           offsetof(warp_media_item_desc_t, byte_offset) == 24U);
+    failures += check_cond("media_item_off_content_hash_hi",
+                           offsetof(warp_media_item_desc_t, content_hash_hi) == 48U);
     failures += check_cond("feasibility_size_176", sizeof(warp_feasibility_t) == 176U);
     failures += check_cond("model_config_size_72", sizeof(warp_model_config_t) == 72U);
     failures += check_cond("model_load_result_size_264", sizeof(warp_model_load_result_t) == 264U);
@@ -920,6 +928,54 @@ static int test_phase13_struct_layouts_and_enums(void) {
                 m.spec_verify_steps_total == 15ULL && m.spec_suffix_hits_total == 16ULL &&
                 m.spec_drafter_time_us == 17ULL && m.moe_gpu_time_us == 18ULL &&
                 m.moe_cpu_time_us == 19ULL && m.moe_cold_experts_total == 20ULL);
+
+        {
+            warp_media_payload_header_t mhdr;
+            warp_media_item_desc_t pcm_item;
+            warp_media_item_desc_t mel_item;
+
+            (void)memset(&mhdr, 0, sizeof(mhdr));
+            mhdr.struct_size = (uint32_t)sizeof(warp_media_payload_header_t);
+            mhdr.magic = WARP_MEDIA_PAYLOAD_MAGIC;
+            mhdr.token_count = 16U;
+            mhdr.item_count = 2U;
+            mhdr.tokens_byte_offset = 32U;
+            mhdr.items_byte_offset = 96U;
+            mhdr.total_payload_bytes = 5120ULL;
+
+            (void)memset(&pcm_item, 0, sizeof(pcm_item));
+            pcm_item.kind = (uint32_t)WARP_MEDIA_AUDIO_PCM16K;
+            pcm_item.token_offset = 2U;
+            pcm_item.token_count = 1U;
+            pcm_item.dim0 = 640U;
+            pcm_item.dim1 = 1U;
+            pcm_item.dim2 = 4U;
+            pcm_item.byte_offset = 256ULL;
+            pcm_item.byte_length = 2560ULL;
+            pcm_item.content_hash_lo = 0x0123456789ABCDEFULL;
+            pcm_item.content_hash_hi = 0xFEDCBA9876543210ULL;
+
+            (void)memset(&mel_item, 0, sizeof(mel_item));
+            mel_item.kind = (uint32_t)WARP_MEDIA_AUDIO_MEL128;
+            mel_item.token_offset = 6U;
+            mel_item.token_count = 1U;
+            mel_item.dim0 = 4U;
+            mel_item.dim1 = 128U;
+            mel_item.dim2 = 4U;
+            mel_item.byte_offset = 2816ULL;
+            mel_item.byte_length = 2048ULL;
+            mel_item.content_hash_lo = 0x1111222233334444ULL;
+            mel_item.content_hash_hi = 0x5555666677778888ULL;
+
+            failures += check_cond(
+                "media_audio_structs_c99",
+                mhdr.struct_size == 32U && mhdr.magic == WARP_MEDIA_PAYLOAD_MAGIC &&
+                    mhdr.item_count == 2U && mhdr.total_payload_bytes == 5120ULL &&
+                    pcm_item.kind == 2U && pcm_item.dim0 == 640U && pcm_item.dim1 == 1U &&
+                    pcm_item.dim2 == 4U && pcm_item.byte_length == 2560ULL && mel_item.kind == 3U &&
+                    mel_item.dim0 == 4U && mel_item.dim1 == 128U && mel_item.dim2 == 4U &&
+                    mel_item.byte_length == 2048ULL);
+        }
     }
 
     return failures;

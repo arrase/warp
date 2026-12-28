@@ -4328,5 +4328,156 @@ TEST(C99EngineHostTest, MultimodalStagingValidationAndImmediateLeaseRelease) {
     }
 }
 
+TEST(C99EngineHostTest, RejectsAudioMultimodalPayloadsWithoutLeakingLeases) {
+    auto vis_counters = std::make_shared<FakeVisionPipeAFacade::Counters>();
+    auto txt_counters = std::make_shared<FakeVisionPipeAFacade::Counters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 4ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.model_loader = [vis_counters, txt_counters](const warp_model_config_t& cfg,
+                                                      const scheduler::SchedulerConfig&,
+                                                      const warp_prober_result_t&) {
+        const bool is_vis = (std::string_view(cfg.model_id) == "vision-model");
+        return ModelLoadOutcome{
+            .facade = std::make_unique<FakeVisionPipeAFacade>(cfg.model_id, is_vis,
+                                                              is_vis ? vis_counters : txt_counters),
+            .classify_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = 0ULL,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    warp_model_config_t vcfg{};
+    vcfg.struct_size = sizeof(vcfg);
+    vcfg.model_id = "vision-model";
+    vcfg.model_path = "/synthetic/vision.warp";
+    vcfg.max_batch = 2U;
+    vcfg.max_context_tokens = 8192U;
+    vcfg.max_chunk_tokens = 512U;
+    ASSERT_EQ(warp_model_load(eng.get(), &vcfg, nullptr), WARP_OK);
+
+    warp_model_config_t tcfg = vcfg;
+    tcfg.model_id = "text-only-model";
+    ASSERT_EQ(warp_model_load(eng.get(), &tcfg, nullptr), WARP_OK);
+
+    const std::array<int32_t, 8> prompt = {2, 10, 11, 12, 13, 14, 15, 16};
+    const warp_media_item_desc_t pcm_item{
+        .kind = WARP_MEDIA_AUDIO_PCM16K,
+        .token_offset = 1U,
+        .token_count = 1U,
+        .dim0 = 640U,
+        .dim1 = 1U,
+        .dim2 = 4U,
+        .byte_offset = 0ULL,
+        .byte_length = 640ULL * 4ULL,
+        .content_hash_lo = 0xAA01ULL,
+        .content_hash_hi = 0xBB02ULL,
+    };
+    const warp_media_item_desc_t mel_item{
+        .kind = WARP_MEDIA_AUDIO_MEL128,
+        .token_offset = 1U,
+        .token_count = 1U,
+        .dim0 = 4U,
+        .dim1 = 128U,
+        .dim2 = 4U,
+        .byte_offset = 0ULL,
+        .byte_length = 4ULL * 128ULL * 4ULL,
+        .content_hash_lo = 0xCC03ULL,
+        .content_hash_hi = 0xDD04ULL,
+    };
+    const std::array<warp_media_item_desc_t, 2> mixed_items{{
+        warp_media_item_desc_t{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = 1U,
+            .token_count = 2U,
+            .dim0 = 48U,
+            .dim1 = 96U,
+            .dim2 = 3U,
+            .byte_offset = 0ULL,
+            .byte_length = 48ULL * 96ULL * 3ULL,
+            .content_hash_lo = 0x1111ULL,
+            .content_hash_hi = 0x2222ULL,
+        },
+        warp_media_item_desc_t{
+            .kind = WARP_MEDIA_AUDIO_PCM16K,
+            .token_offset = 4U,
+            .token_count = 1U,
+            .dim0 = 640U,
+            .dim1 = 1U,
+            .dim2 = 4U,
+            .byte_offset = 0ULL,
+            .byte_length = 640ULL * 4ULL,
+            .content_hash_lo = 0x3333ULL,
+            .content_hash_hi = 0x4444ULL,
+        },
+    }};
+
+    auto make_req = [](uint64_t id, const char* mid, const StagedMultimodalPayload& p,
+                       uint64_t lease_h, uint32_t task_kind) {
+        warp_request_t r{};
+        r.struct_size = sizeof(r);
+        r.task_kind = task_kind;
+        r.request_id = id;
+        r.model_id = mid;
+        r.prompt_tokens = p.tokens_ptr;
+        r.prompt_token_count = p.token_count;
+        r.staging_lease_handle = lease_h;
+        r.max_new_tokens = (task_kind == WARP_TASK_GENERATE) ? 4U : 0U;
+        r.flags = WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+        r.top_p = 1.0F;
+        return r;
+    };
+
+    auto assert_live_leases = [&](uint64_t expected) {
+        warp_engine_metrics_t m{};
+        m.struct_size = sizeof(m);
+        ASSERT_EQ(warp_engine_metrics(eng.get(), &m), WARP_OK);
+        EXPECT_EQ(m.staging_leases_live, expected);
+    };
+
+    auto check_rejected_payload = [&](uint64_t req_id_base,
+                                      std::span<const warp_media_item_desc_t> items) {
+        warp_staging_lease_t lease{};
+        lease.struct_size = sizeof(lease);
+        ASSERT_EQ(warp_staging_acquire(eng.get(), 65536ULL, &lease), WARP_OK);
+        assert_live_leases(1ULL);
+
+        auto staged = pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt, items);
+        auto r_gen =
+            make_req(req_id_base, "vision-model", staged, lease.handle, WARP_TASK_GENERATE);
+        EXPECT_EQ(warp_submit(eng.get(), &r_gen), WARP_ERR_INVALID_ARG);
+
+        auto r_score = make_req(req_id_base + 1ULL, "vision-model", staged, lease.handle,
+                                WARP_TASK_SCORE_FORCED);
+        EXPECT_EQ(warp_submit(eng.get(), &r_score), WARP_ERR_INVALID_ARG);
+
+        auto r_txt = make_req(req_id_base + 2ULL, "text-only-model", staged, lease.handle,
+                              WARP_TASK_GENERATE);
+        EXPECT_EQ(warp_submit(eng.get(), &r_txt), WARP_ERR_UNSUPPORTED);
+
+        // Caller retains lease ownership on synchronous rejection and releases cleanly.
+        assert_live_leases(1ULL);
+        EXPECT_EQ(warp_staging_release(eng.get(), lease.handle), WARP_OK);
+        assert_live_leases(0ULL);
+    };
+
+    check_rejected_payload(500ULL, std::span<const warp_media_item_desc_t>(&pcm_item, 1U));
+    check_rejected_payload(510ULL, std::span<const warp_media_item_desc_t>(&mel_item, 1U));
+    check_rejected_payload(520ULL, mixed_items);
+
+    EXPECT_EQ(vis_counters->media_consumed_calls.load(), 0ULL);
+    EXPECT_EQ(txt_counters->media_consumed_calls.load(), 0ULL);
+}
+
 } // namespace
 } // namespace warp::core

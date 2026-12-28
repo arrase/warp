@@ -19,6 +19,7 @@ const RAISE_EXCEPTION_PREFIX: &str = "__WARP_RAISE_EXCEPTION__:";
 const GEMMA4_BOS_TOKEN: &str = "<bos>";
 const THOUGHT_OPEN_SUFFIX: &str = "<|channel>thought\n";
 const IMAGE_MARKER: &str = "<|image|>";
+const AUDIO_MARKER: &str = "<|audio|>";
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -33,6 +34,13 @@ pub struct ImageUrlPart {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputAudioPart {
+    pub data: String,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContentPart {
     #[serde(rename = "type")]
@@ -41,6 +49,8 @@ pub struct ContentPart {
     pub text: Option<String>,
     #[serde(default)]
     pub image_url: Option<ImageUrlPart>,
+    #[serde(default)]
+    pub input_audio: Option<InputAudioPart>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -171,6 +181,7 @@ pub struct RenderedPrompt {
     pub segments: Vec<PromptSegment>,
     pub prompt_opens_thought: bool,
     pub image_urls: Vec<String>,
+    pub audio_inputs: Vec<InputAudioPart>,
 }
 
 impl RenderedPrompt {
@@ -181,6 +192,7 @@ impl RenderedPrompt {
             .map(|seg| match seg {
                 PromptSegment::Control(s) | PromptSegment::UserText(s) => s.len(),
                 PromptSegment::ImageSlot(_) => IMAGE_MARKER.len(),
+                PromptSegment::AudioSlot(_) => AUDIO_MARKER.len(),
             })
             .sum();
         let mut out = String::with_capacity(total);
@@ -188,6 +200,7 @@ impl RenderedPrompt {
             match seg {
                 PromptSegment::Control(s) | PromptSegment::UserText(s) => out.push_str(s),
                 PromptSegment::ImageSlot(_) => out.push_str(IMAGE_MARKER),
+                PromptSegment::AudioSlot(_) => out.push_str(AUDIO_MARKER),
             }
         }
         out
@@ -250,16 +263,22 @@ impl Gemma4Template {
         let prefix = pick_non_colliding_prefix(&self.source, &normalized_messages, tools_slice);
         let mut subst = SentinelTable::new(prefix);
         let mut image_urls = Vec::new();
+        let mut audio_inputs = Vec::new();
 
-        let template_messages =
-            build_template_messages(&normalized_messages, &mut subst, &mut image_urls);
+        let template_messages = build_template_messages(
+            &normalized_messages,
+            &mut subst,
+            &mut image_urls,
+            &mut audio_inputs,
+        );
         let template_tools = tools_slice
             .map(|t| build_template_tools(t, &mut subst))
             .transpose()?;
 
         let rendered = self.render_raw(template_messages, template_tools, options)?;
         let raw_segments = split_on_sentinels(&rendered, &subst)?;
-        let segments = expand_control_image_slots(raw_segments, image_urls.len())?;
+        let segments =
+            expand_control_media_slots(raw_segments, image_urls.len(), audio_inputs.len())?;
         let prompt_opens_thought = matches!(
             segments.last(),
             Some(PromptSegment::Control(s)) if s.ends_with(THOUGHT_OPEN_SUFFIX)
@@ -269,6 +288,7 @@ impl Gemma4Template {
             segments,
             prompt_opens_thought,
             image_urls,
+            audio_inputs,
         })
     }
 
@@ -488,7 +508,9 @@ fn content_to_plain_json(content: &MessageContent) -> serde_json::Value {
                 .map(|p| {
                     let mut m = serde_json::Map::new();
                     m.insert("type".to_owned(), serde_json::Value::String(p.kind.clone()));
-                    if let Some(text) = &p.text {
+                    if p.kind == "text"
+                        && let Some(text) = &p.text
+                    {
                         m.insert("text".to_owned(), serde_json::Value::String(text.clone()));
                     }
                     serde_json::Value::Object(m)
@@ -580,9 +602,26 @@ fn validate_content_parts(
                     ));
                 }
             }
+            "input_audio" => {
+                if role != "user" && role != "tool" {
+                    return Err(TokenizerError::BadRequest(format!(
+                        "content part type 'input_audio' is not supported for role '{role}'"
+                    )));
+                }
+                let valid_data = part
+                    .input_audio
+                    .as_ref()
+                    .is_some_and(|audio| !audio.data.trim().is_empty());
+                if !valid_data {
+                    return Err(TokenizerError::BadRequest(
+                        "content part type 'input_audio' requires a non-empty input_audio.data"
+                            .into(),
+                    ));
+                }
+            }
             other => {
                 return Err(TokenizerError::BadRequest(format!(
-                    "unsupported content part type '{other}': only 'text' and 'image_url' are supported"
+                    "unsupported content part type '{other}': only 'text', 'image_url', and 'input_audio' are supported"
                 )));
             }
         }
@@ -942,6 +981,7 @@ fn build_template_messages(
     messages: &[NormalizedMessage],
     subst: &mut SentinelTable,
     image_urls: &mut Vec<String>,
+    audio_inputs: &mut Vec<InputAudioPart>,
 ) -> Vec<serde_json::Value> {
     messages
         .iter()
@@ -970,6 +1010,10 @@ fn build_template_messages(
                                 if part.kind == "image_url" {
                                     if let Some(image_url) = &part.image_url {
                                         image_urls.push(image_url.url.clone());
+                                    }
+                                } else if part.kind == "input_audio" {
+                                    if let Some(input_audio) = &part.input_audio {
+                                        audio_inputs.push(input_audio.clone());
                                     }
                                 } else if let Some(text) = &part.text {
                                     let prepared = prepare_content_text(&msg.role, text);
@@ -1286,29 +1330,66 @@ fn split_on_sentinels(
     Ok(segments)
 }
 
-fn expand_control_image_slots(
+#[derive(Clone, Copy)]
+enum MediaMarkerKind {
+    Image,
+    Audio,
+}
+
+fn find_next_media_marker(text: &str) -> Option<(usize, MediaMarkerKind)> {
+    match (text.find(IMAGE_MARKER), text.find(AUDIO_MARKER)) {
+        (Some(img_pos), Some(aud_pos)) => {
+            if img_pos <= aud_pos {
+                Some((img_pos, MediaMarkerKind::Image))
+            } else {
+                Some((aud_pos, MediaMarkerKind::Audio))
+            }
+        }
+        (Some(img_pos), None) => Some((img_pos, MediaMarkerKind::Image)),
+        (None, Some(aud_pos)) => Some((aud_pos, MediaMarkerKind::Audio)),
+        (None, None) => None,
+    }
+}
+
+fn expand_control_media_slots(
     raw_segments: Vec<PromptSegment>,
     expected_images: usize,
+    expected_audios: usize,
 ) -> Result<Vec<PromptSegment>, TokenizerError> {
     let mut out = Vec::with_capacity(raw_segments.len());
     let mut next_image_idx = 0usize;
+    let mut next_audio_idx = 0usize;
 
     for seg in raw_segments {
         match seg {
             PromptSegment::Control(text) => {
                 let mut rest = text.as_str();
-                while let Some(pos) = rest.find(IMAGE_MARKER) {
+                while let Some((pos, kind)) = find_next_media_marker(rest) {
                     if pos > 0 {
                         push_control(&mut out, &rest[..pos]);
                     }
-                    if next_image_idx >= expected_images {
-                        return Err(TokenizerError::TemplateRender(format!(
-                            "chat template emitted more image markers than structured image_url parts ({expected_images})"
-                        )));
+                    match kind {
+                        MediaMarkerKind::Image => {
+                            if next_image_idx >= expected_images {
+                                return Err(TokenizerError::TemplateRender(format!(
+                                    "chat template emitted more image markers than structured image_url parts ({expected_images})"
+                                )));
+                            }
+                            out.push(PromptSegment::ImageSlot(next_image_idx));
+                            next_image_idx += 1;
+                            rest = &rest[pos + IMAGE_MARKER.len()..];
+                        }
+                        MediaMarkerKind::Audio => {
+                            if next_audio_idx >= expected_audios {
+                                return Err(TokenizerError::TemplateRender(format!(
+                                    "chat template emitted more audio markers than structured input_audio parts ({expected_audios})"
+                                )));
+                            }
+                            out.push(PromptSegment::AudioSlot(next_audio_idx));
+                            next_audio_idx += 1;
+                            rest = &rest[pos + AUDIO_MARKER.len()..];
+                        }
                     }
-                    out.push(PromptSegment::ImageSlot(next_image_idx));
-                    next_image_idx += 1;
-                    rest = &rest[pos + IMAGE_MARKER.len()..];
                 }
                 if !rest.is_empty() {
                     push_control(&mut out, rest);
@@ -1316,12 +1397,18 @@ fn expand_control_image_slots(
             }
             PromptSegment::UserText(text) => push_user_text(&mut out, &text),
             PromptSegment::ImageSlot(idx) => out.push(PromptSegment::ImageSlot(idx)),
+            PromptSegment::AudioSlot(idx) => out.push(PromptSegment::AudioSlot(idx)),
         }
     }
 
     if next_image_idx != expected_images {
         return Err(TokenizerError::BadRequest(format!(
             "structured image_url count ({expected_images}) does not match template image slots ({next_image_idx})"
+        )));
+    }
+    if next_audio_idx != expected_audios {
+        return Err(TokenizerError::BadRequest(format!(
+            "structured input_audio count ({expected_audios}) does not match template audio slots ({next_audio_idx})"
         )));
     }
 
