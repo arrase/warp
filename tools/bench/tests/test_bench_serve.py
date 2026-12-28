@@ -34,6 +34,7 @@ from warp_bench.bench_serve import (
     _resolve_case_mbu,
     _resolve_kv_bytes_per_seq,
     _RunContext,
+    _server_supports_multimodal,
     _server_supports_vision,
     _validate_serve_flags,
     build_phase16_case_extras,
@@ -49,6 +50,8 @@ from warp_bench.bench_serve import (
     make_cold_prompt,
     make_deterministic_png_bytes,
     make_deterministic_png_data_uri,
+    make_deterministic_wav_base64,
+    make_deterministic_wav_bytes,
     make_prose_corpus_prompt,
     parse_l3_case_filter,
     parse_phase16_metrics,
@@ -129,13 +132,17 @@ class _MockSseServer:
     moe_total_experts: int = 0
     expose_vision_metrics: bool = False
     model_has_vision: int = 1
+    model_has_audio: int | None = None
     vision_mode: int | None = None
     vision_encode_us_per_req: int = 0
+    audio_encode_us_per_req: int = 0
     encoder_borrow_per_req: int = 0
     encoder_borrow_us_per_req: int = 0
     vram_vision_bytes: int = 0
     pinned_vision_bytes: int = 0
     vision_encode_us_total: int = 0
+    audio_encode_us_total: int = 0
+    audio_clips_total: int = 0
     encoder_borrow_total: int = 0
     encoder_borrow_us_total: int = 0
     spec_draft_total: int = 0
@@ -331,6 +338,14 @@ class _MockSseServer:
             )
             if self.vision_mode is not None:
                 prom_lines.append(f'warp_model_vision_mode{{model="{primary_id}"}} {self.vision_mode}')
+            if self.model_has_audio is not None:
+                prom_lines.extend(
+                    [
+                        f'warp_model_has_audio{{model="{primary_id}"}} {self.model_has_audio}',
+                        f"warp_engine_audio_clips_total {self.audio_clips_total}",
+                        f"warp_engine_audio_encode_time_us_total {self.audio_encode_us_total}",
+                    ]
+                )
         prom = ("\n".join(prom_lines) + "\n").encode()
         await self._write_response(writer, 200, "text/plain; version=0.0.4", prom)
 
@@ -360,6 +375,11 @@ class _MockSseServer:
                 self.vision_encode_us_total += self.vision_encode_us_per_req
                 self.encoder_borrow_total += self.encoder_borrow_per_req
                 self.encoder_borrow_us_total += self.encoder_borrow_us_per_req
+            if isinstance(content, list) and any(
+                isinstance(part, dict) and part.get("type") == "input_audio" for part in content
+            ):
+                self.audio_clips_total += 1
+                self.audio_encode_us_total += self.audio_encode_us_per_req
         await self._send_sse_response(writer, payload)
 
     async def _handle_classify_post(self, writer: asyncio.StreamWriter, body: bytes) -> None:
@@ -2601,10 +2621,19 @@ def test_bench_serve_gemma4_26b_full_profile_realistic_corpora_and_extras(tmp_pa
 
 
 def test_bench_serve_speculative_and_moe_vram_budget_cli_forwarding_and_12b_compat(tmp_path: Path) -> None:
-    # 12B non-MTP compatibility vs optional MTP cases, and 26B --speculative disabled subset.
-    assert default_l3_cases("gemma4:12b-it-qat", speculative="disabled") == bench_serve.L3_VALID_CASES
-    assert default_l3_cases("gemma4:12b-it-qat", speculative=None) == bench_serve.L3_VALID_CASES
+    # 12B non-MTP compatibility vs optional MTP/multimodal cases, and 26B --speculative disabled subset.
+    assert default_l3_cases("gemma4:12b-it-qat", speculative="disabled", include_vision=False) == (
+        bench_serve.L3_VALID_CASES
+    )
+    assert default_l3_cases("gemma4:12b-it-qat", speculative=None, include_vision=False) == bench_serve.L3_VALID_CASES
+    assert default_l3_cases("gemma4:12b-it-qat", speculative="disabled") == (
+        *bench_serve.L3_VALID_CASES,
+        *bench_serve.L3_GEMMA4_12B_MULTIMODAL_CASES,
+    )
     assert default_l3_cases("gemma4:12b-it-qat", speculative="enabled") == bench_serve.L3_GEMMA4_12B_ALL_CASES
+    assert default_l3_cases("gemma4:12b-it-qat", speculative="enabled", include_vision=False) == (
+        bench_serve.L3_GEMMA4_12B_TEXT_ALL_CASES
+    )
     assert default_l3_cases(GEMMA4_26B_MODEL_ID, speculative="disabled") == (
         *bench_serve.L3_GEMMA4_26B_NON_MTP_CASES,
         *bench_serve.L3_GEMMA4_26B_VISION_CASES,
@@ -3053,3 +3082,182 @@ def test_server_supports_vision_respects_vision_mode_disabled() -> None:
 
     assert asyncio.run(check_mode(3)) is False
     assert asyncio.run(check_mode(2)) is True
+
+
+def test_deterministic_wav_generator_valid_48khz_pcm16_and_unique_seeds() -> None:
+    wav_a = make_deterministic_wav_bytes(1.0, sample_rate=48_000, seed=1)
+    wav_a_repeat = make_deterministic_wav_bytes(1.0, sample_rate=48_000, seed=1)
+    wav_b = make_deterministic_wav_bytes(1.0, sample_rate=48_000, seed=2)
+    assert wav_a == wav_a_repeat
+    assert wav_a != wav_b
+
+    (
+        riff,
+        riff_size,
+        wave,
+        fmt,
+        fmt_size,
+        audio_fmt,
+        channels,
+        sr,
+        byte_rate,
+        block_align,
+        bps,
+        data_tag,
+        data_size,
+    ) = struct.unpack("<4sI4s4sIHHIIHH4sI", wav_a[:44])
+    assert (riff, wave, fmt, fmt_size, audio_fmt, channels, sr, bps, data_tag) == (
+        b"RIFF",
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        48_000,
+        16,
+        b"data",
+    )
+    assert byte_rate == 48_000 * 2
+    assert block_align == 2
+    assert data_size == 48_000 * 2
+    assert riff_size == 36 + data_size
+    assert len(wav_a) == 44 + data_size
+
+    wav_30s_b64 = make_deterministic_wav_base64(30.0, sample_rate=48_000, seed=5)
+    assert not wav_30s_b64.startswith("data:")
+    wav_30s_raw = base64.b64decode(wav_30s_b64)
+    assert len(wav_30s_raw) == 44 + 30 * 48_000 * 2
+    assert wav_30s_raw[:4] == b"RIFF"
+
+    with pytest.raises(ValueError, match="duration_s"):
+        make_deterministic_wav_bytes(0.0)
+    with pytest.raises(ValueError, match="sample_rate"):
+        make_deterministic_wav_bytes(1.0, sample_rate=0)
+
+
+def test_bench_serve_gemma4_12b_multimodal_cases_payloads_and_telemetry(tmp_path: Path) -> None:
+    l2_doc = _make_sample_l2_baseline()
+    l2_doc["model_id"] = "gemma4:12b-it-qat"
+    l2_doc["cases"] = []
+    l2_path = tmp_path / "l2_gemma4_12b.json"
+    l2_path.write_text(json.dumps(l2_doc), encoding="utf-8")
+
+    async def run_mm_cases() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        server = _MockSseServer(
+            chunked=True,
+            delay_per_token_s=0.001,
+            model_ids=["gemma4:12b-it-qat"],
+            expose_vision_metrics=True,
+            model_has_vision=1,
+            model_has_audio=1,
+            vision_mode=1,
+            vision_encode_us_per_req=1_800,
+            audio_encode_us_per_req=400,
+            vram_vision_bytes=104_857_600,
+            pinned_vision_bytes=0,
+        )
+        url = await server.start()
+        snap = NvmlSnapshot(2760, 13801, 140.0, 58, 0x0, 7_500.0, 2600.0, 16000.0)
+        fake_nvml = NvmlMonitor(_FakeNvmlBackend([snap]))
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                server_pid=os.getpid(),
+                model_id="gemma4:12b-it-qat",
+                cases=bench_serve.L3_GEMMA4_12B_MULTIMODAL_CASES,
+                warmup=1,
+                passes=2,
+                no_probe=True,
+                l2_baseline_path=l2_path,
+            )
+            doc, _ = await run_l3_bench_async(config, monitor=fake_nvml)
+            return doc, list(server.requests_received)
+        finally:
+            await server.stop()
+
+    doc, reqs = asyncio.run(run_mm_cases())
+    assert [c["id"] for c in doc["cases"]] == [
+        "l3_vision_single_img_ttft",
+        "l3_audio_30s_wav_ttft",
+        "l3_trimodal_img_audio_ttft",
+    ]
+    assert [c["metric"] for c in doc["cases"]] == ["vision_ttft", "audio_ttft", "trimodal_ttft"]
+    vis_case, aud_case, tri_case = doc["cases"]
+    assert vis_case["extras"]["vision_encode_ms_per_req"] == pytest.approx(1.8)
+    assert vis_case["extras"]["vram_vision_mib"] == pytest.approx(100.0)
+    assert aud_case["extras"]["audio_encode_ms_per_req"] == pytest.approx(0.4)
+    assert tri_case["extras"]["vision_encode_ms_per_req"] == pytest.approx(1.8)
+    assert tri_case["extras"]["audio_encode_ms_per_req"] == pytest.approx(0.4)
+
+    # 3 cases * (1 warmup + 2 measured) = 9 requests.
+    assert len(reqs) == 9
+    vis_parts = reqs[0]["messages"][0]["content"]
+    assert [p["type"] for p in vis_parts] == ["image_url", "text"]
+    assert vis_parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
+
+    aud_parts = reqs[3]["messages"][0]["content"]
+    assert [p["type"] for p in aud_parts] == ["input_audio", "text"]
+    assert aud_parts[0]["input_audio"]["format"] == "wav"
+    assert not aud_parts[0]["input_audio"]["data"].startswith("data:")
+    aud_wav = base64.b64decode(aud_parts[0]["input_audio"]["data"])
+    assert aud_wav[:4] == b"RIFF"
+    assert len(aud_wav) == 44 + 30 * 48_000 * 2
+
+    tri_parts = reqs[6]["messages"][0]["content"]
+    assert [p["type"] for p in tri_parts] == ["image_url", "input_audio", "text"]
+    assert tri_parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert tri_parts[1]["input_audio"]["format"] == "wav"
+
+
+def test_bench_serve_gemma4_12b_multimodal_auto_detection(tmp_path: Path) -> None:
+    l2_doc = _make_sample_l2_baseline()
+    l2_doc["model_id"] = "gemma4:12b-it-qat"
+    l2_doc["cases"] = []
+    l2_path = tmp_path / "l2_gemma4_12b.json"
+    l2_path.write_text(json.dumps(l2_doc), encoding="utf-8")
+
+    async def probe_and_run(*, has_vision: int, has_audio: int | None, vision_mode: int) -> tuple[bool, list[str]]:
+        server = _MockSseServer(
+            chunked=True,
+            delay_per_token_s=0.0,
+            model_ids=["gemma4:12b-it-qat"],
+            expose_vision_metrics=True,
+            model_has_vision=has_vision,
+            model_has_audio=has_audio,
+            vision_mode=vision_mode,
+        )
+        url = await server.start()
+        fake_nvml = NvmlMonitor(NullNvmlBackend())
+        try:
+            async with KeepAliveHttpClient(url) as client:
+                supported = await _server_supports_multimodal(client, "gemma4:12b-it-qat")
+            config = ServeBenchConfig(
+                url=url,
+                model_id="gemma4:12b-it-qat",
+                speculative="disabled",
+                warmup=0,
+                passes=1,
+                max_tokens=4,
+                no_probe=True,
+                l2_baseline_path=l2_path,
+            )
+            doc, _ = await run_l3_bench_async(config, monitor=fake_nvml)
+            return supported, [c["id"] for c in doc["cases"]]
+        finally:
+            await server.stop()
+
+    sup_mm, ids_mm = asyncio.run(probe_and_run(has_vision=1, has_audio=1, vision_mode=1))
+    assert sup_mm is True
+    assert ids_mm[-3:] == [
+        "l3_vision_single_img_ttft",
+        "l3_audio_30s_wav_ttft",
+        "l3_trimodal_img_audio_ttft",
+    ]
+
+    sup_no_audio, ids_no_audio = asyncio.run(probe_and_run(has_vision=1, has_audio=0, vision_mode=1))
+    assert sup_no_audio is False
+    assert "l3_audio_30s_wav_ttft" not in ids_no_audio
+
+    sup_disabled, ids_disabled = asyncio.run(probe_and_run(has_vision=1, has_audio=1, vision_mode=3))
+    assert sup_disabled is False
+    assert "l3_vision_single_img_ttft" not in ids_disabled

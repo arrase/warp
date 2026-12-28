@@ -13,6 +13,7 @@
 #include <format>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -223,7 +224,109 @@ build_and_upload_rope_table(ScratchArena& scratch, int head_dim, int rotary_pair
     return WARP_OK;
 }
 
+[[nodiscard]] encoders::unified_embedder::UnifiedEmbedderConfig
+make_unified_embedder_cfg(const Gemma4_12bUnifiedConfig& uc, float rms_eps) noexcept {
+    return encoders::unified_embedder::UnifiedEmbedderConfig{
+        .patch_size = uc.patch_size,
+        .pooling_kernel_size = uc.pooling_kernel_size,
+        .max_soft_tokens = uc.max_soft_tokens,
+        .mm_embed_dim = uc.mm_embed_dim,
+        .mm_posemb_size = uc.mm_posemb_size,
+        .output_proj_dims = uc.output_proj_dims,
+        .layer_norm_eps = uc.layer_norm_eps,
+        .rms_norm_eps = rms_eps,
+        .audio_embed_dim = uc.audio_embed_dim,
+        .audio_samples_per_token = uc.audio_samples_per_token,
+    };
+}
+
+[[nodiscard]] Result<bool>
+resolve_unified_weights(const WarpTensorIndex& index, const Gemma4_12bUnifiedConfig& uc,
+                        const std::byte* unified_base, uint64_t unified_bytes,
+                        encoders::unified_embedder::UnifiedVisionWeights& vis_out,
+                        encoders::unified_embedder::UnifiedAudioWeights& aud_out) {
+    const auto side =
+        static_cast<uint64_t>(uc.patch_size) * static_cast<uint64_t>(uc.pooling_kernel_size);
+    const uint64_t patch_dim = side * side * 3ULL;
+    const auto mm_dim = static_cast<uint64_t>(uc.mm_embed_dim);
+    const auto pos_size = static_cast<uint64_t>(uc.mm_posemb_size);
+    const auto out_dim = static_cast<uint64_t>(uc.output_proj_dims);
+    const auto aud_dim = static_cast<uint64_t>(uc.audio_embed_dim);
+
+    const std::array<uint64_t, 1U> patch_1d{patch_dim};
+    const std::array<uint64_t, 2U> dense_2d{mm_dim, patch_dim};
+    const std::array<uint64_t, 1U> mm_1d{mm_dim};
+    const std::array<uint64_t, 3U> pos_3d{pos_size, 2ULL, mm_dim};
+    const std::array<uint64_t, 2U> vis_proj_2d{out_dim, mm_dim};
+    const std::array<uint64_t, 2U> aud_proj_2d{out_dim, aud_dim};
+
+    auto get_bf16 = [&](std::string_view name,
+                        std::span<const uint64_t> shape) -> Result<const __nv_bfloat16*> {
+        auto r = resolve_bf16_tensor(index, name, kSectionGemma4Unified, unified_base,
+                                     unified_bytes, shape);
+        if (!r.ok()) {
+            return Result<const __nv_bfloat16*>::failure(std::move(r.error));
+        }
+        return Result<const __nv_bfloat16*>::success(static_cast<const __nv_bfloat16*>(*r.value));
+    };
+
+    auto ln1_w = get_bf16("model.vision_embedder.patch_ln1.weight", patch_1d);
+    auto ln1_b = get_bf16("model.vision_embedder.patch_ln1.bias", patch_1d);
+    auto dense_w = get_bf16("model.vision_embedder.patch_dense.weight", dense_2d);
+    auto dense_b = get_bf16("model.vision_embedder.patch_dense.bias", mm_1d);
+    auto ln2_w = get_bf16("model.vision_embedder.patch_ln2.weight", mm_1d);
+    auto ln2_b = get_bf16("model.vision_embedder.patch_ln2.bias", mm_1d);
+    auto pos_emb = get_bf16("model.vision_embedder.pos_embedding", pos_3d);
+    auto pnorm_w = get_bf16("model.vision_embedder.pos_norm.weight", mm_1d);
+    auto pnorm_b = get_bf16("model.vision_embedder.pos_norm.bias", mm_1d);
+    auto vproj_w = get_bf16("model.embed_vision.embedding_projection.weight", vis_proj_2d);
+    auto aproj_w = get_bf16("model.embed_audio.embedding_projection.weight", aud_proj_2d);
+
+    for (const auto* r : {&ln1_w, &ln1_b, &dense_w, &dense_b, &ln2_w, &ln2_b, &pos_emb, &pnorm_w,
+                          &pnorm_b, &vproj_w, &aproj_w}) {
+        if (!r->ok()) {
+            return Result<bool>::failure(r->error);
+        }
+    }
+
+    vis_out = encoders::unified_embedder::UnifiedVisionWeights{
+        .patch_ln1_weight = *ln1_w.value,
+        .patch_ln1_bias = *ln1_b.value,
+        .patch_dense_weight = *dense_w.value,
+        .patch_dense_bias = *dense_b.value,
+        .patch_ln2_weight = *ln2_w.value,
+        .patch_ln2_bias = *ln2_b.value,
+        .pos_embedding = *pos_emb.value,
+        .pos_norm_weight = *pnorm_w.value,
+        .pos_norm_bias = *pnorm_b.value,
+        .embedding_projection_weight = *vproj_w.value,
+    };
+    aud_out = encoders::unified_embedder::UnifiedAudioWeights{
+        .embedding_projection_weight = *aproj_w.value,
+    };
+    return Result<bool>::success(true);
+}
+
 } // namespace
+
+Gemma4_12bWeights::~Gemma4_12bWeights() noexcept {
+    drafter_.reset();
+    if (copy_stream_ != nullptr) {
+        (void)cudaStreamSynchronize(copy_stream_);
+    }
+    if (runtime_ != nullptr) {
+        (void)cudaStreamSynchronize(runtime_->compute_stream());
+    }
+    if (copy_stream_registered_ && runtime_ != nullptr && copy_stream_ != nullptr) {
+        (void)runtime_->quiescer().unregister_stream(
+            reinterpret_cast<VmmStreamHandle>(copy_stream_));
+        copy_stream_registered_ = false;
+    }
+    if (copy_stream_ != nullptr) {
+        (void)cudaStreamDestroy(copy_stream_);
+        copy_stream_ = nullptr;
+    }
+}
 
 Result<std::unique_ptr<Gemma4_12bWeights>>
 Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
@@ -279,6 +382,7 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
 
     auto out = std::make_unique<Gemma4_12bWeights>(PrivateTag{});
     out->runtime_ = options.runtime;
+    out->warp_path_ = options.warp_path;
     out->vocab_ = std::move(*vocab_res.value);
     out->config_ = std::move(*cfg_res.value);
     out->int4_cal_ = kernels::calibrate_int4_gemm_from_roofline(
@@ -659,6 +763,64 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(std::format(
             "CublasLtExecutor::prepare_one failed for lm_head (status={})", static_cast<int>(st)));
     }
+
+    // Optional always-resident UnifiedEmbedder (vision + audio, 99.9 MiB BF16 -> 50-page VMM).
+    const SectionEntry* unified_sec = warp_file.find_section(kSectionGemma4Unified);
+    if (out->config_.unified.present != (unified_sec != nullptr)) {
+        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
+            ".warp vision_config/audio_config metadata and 'gemma4_unified' section mismatch");
+    }
+    if (options.scheduler.vision_mode == WARP_VISION_MODE_ENCODER_REGION) {
+        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
+            "WARP_VISION_MODE_ENCODER_REGION is unsupported for Gemma 4 12B UnifiedEmbedder");
+    }
+    if (out->config_.unified.present) {
+        const size_t bidir_bytes = static_cast<size_t>(round_up_u64(
+            static_cast<uint64_t>(scheduler::kMaxMultimodalSpans) * sizeof(attn::AttnBidirSpan),
+            kScratchAlign));
+        auto bidir_alloc =
+            ScopedPersistentScratch::allocate(rt.scratch_arena(), bidir_bytes, kScratchAlign);
+        if (!bidir_alloc.ok()) {
+            return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
+                std::format("VA_Scratch persistent slice exhausted allocating d_bidir_spans: {}",
+                            bidir_alloc.error));
+        }
+        out->d_bidir_spans_scratch_ = std::move(*bidir_alloc.value);
+        out->d_bidir_spans_ =
+            reinterpret_cast<attn::AttnBidirSpan*>(out->d_bidir_spans_scratch_.va());
+
+        auto media_emb_res = VirtualArena::create(
+            rt.reservoir(), rt.quiescer(),
+            VirtualArenaConfig{.virtual_bytes = scheduler::kMediaEmbedArenaVaBytes,
+                               .trailing_guard_pages = 1U,
+                               .internal_guard_pages = {}});
+        if (!media_emb_res.ok()) {
+            return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
+                std::format("failed to reserve media_embed_arena: {}", media_emb_res.error));
+        }
+        out->media_embed_arena_ = std::move(*media_emb_res.value);
+
+        out->unified_vision_cfg_ = make_unified_embedder_cfg(
+            out->config_.unified, out->config_.unified.vision_rms_norm_eps);
+        out->unified_audio_cfg_ = make_unified_embedder_cfg(
+            out->config_.unified, out->config_.unified.audio_rms_norm_eps);
+
+        if (options.scheduler.vision_mode == WARP_VISION_MODE_DISABLED) {
+            out->unified_mode_ = WARP_VISION_MODE_DISABLED;
+        } else {
+            if (const warp_status_t uni_st = out->load_unified_into_vram(&warp_file, &tensor_idx);
+                uni_st != WARP_OK) {
+                return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(std::format(
+                    "failed to initialize Gemma 4 12B UnifiedEmbedder in VRAM (status={})",
+                    static_cast<int>(uni_st)));
+            }
+            out->unified_mode_ = WARP_VISION_MODE_VRAM;
+        }
+    } else if (options.scheduler.vision_mode == WARP_VISION_MODE_VRAM) {
+        return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
+            "WARP_VISION_MODE_VRAM requested for text-only .warp file without 'gemma4_unified'");
+    }
+
     if (cudaStreamSynchronize(rt.compute_stream()) != cudaSuccess) {
         return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
             "failed to synchronize compute stream after weight/RoPE/cuBLASLt setup");
@@ -736,19 +898,256 @@ std::vector<VirtualArena*> Gemma4_12bWeights::weight_arenas() {
     if (embed_vram_arena_.valid()) {
         out.push_back(&embed_vram_arena_);
     }
+    if (unified_arena_.valid() && unified_mode_ == WARP_VISION_MODE_VRAM) {
+        out.push_back(&unified_arena_);
+    }
     return out;
+}
+
+warp_status_t Gemma4_12bWeights::load_unified_into_vram(const WarpFile* open_file,
+                                                        const WarpTensorIndex* open_index) {
+    if (runtime_ == nullptr || !config_.unified.present) {
+        return WARP_ERR_INTERNAL;
+    }
+    core::PipelineARuntime& rt = *runtime_;
+
+    if (!d_bidir_spans_scratch_.valid()) {
+        const size_t bidir_bytes = static_cast<size_t>(round_up_u64(
+            static_cast<uint64_t>(scheduler::kMaxMultimodalSpans) * sizeof(attn::AttnBidirSpan),
+            kScratchAlign));
+        auto bidir_alloc =
+            ScopedPersistentScratch::allocate(rt.scratch_arena(), bidir_bytes, kScratchAlign);
+        if (!bidir_alloc.ok()) {
+            return WARP_REFUSED_CAPACITY;
+        }
+        d_bidir_spans_scratch_ = std::move(*bidir_alloc.value);
+        d_bidir_spans_ = reinterpret_cast<attn::AttnBidirSpan*>(d_bidir_spans_scratch_.va());
+    }
+    if (!media_embed_arena_.valid()) {
+        auto media_emb_res = VirtualArena::create(
+            rt.reservoir(), rt.quiescer(),
+            VirtualArenaConfig{.virtual_bytes = scheduler::kMediaEmbedArenaVaBytes,
+                               .trailing_guard_pages = 1U,
+                               .internal_guard_pages = {}});
+        if (!media_emb_res.ok()) {
+            return WARP_ERR_OUT_OF_MEMORY;
+        }
+        media_embed_arena_ = std::move(*media_emb_res.value);
+    }
+    if (copy_stream_ == nullptr) {
+        if (const cudaError_t err = cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking);
+            err != cudaSuccess) {
+            return WARP_ERR_CUDA;
+        }
+    }
+    if (!copy_stream_registered_) {
+        if (const warp_status_t reg_st =
+                rt.quiescer().register_stream(reinterpret_cast<VmmStreamHandle>(copy_stream_));
+            reg_st != WARP_OK) {
+            return reg_st;
+        }
+        copy_stream_registered_ = true;
+    }
+
+    std::optional<WarpFile> owned_file;
+    const WarpFile* wf = open_file;
+    if (wf == nullptr) {
+        auto wf_res = WarpFile::open(warp_path_);
+        if (!wf_res.ok()) {
+            return WARP_ERR_IO;
+        }
+        owned_file = std::move(*wf_res.value);
+        wf = &(*owned_file);
+    }
+    const SectionEntry* unified_sec = wf->find_section(kSectionGemma4Unified);
+    if (unified_sec == nullptr || unified_sec->size == 0ULL) {
+        return WARP_ERR_IO;
+    }
+
+    std::optional<WarpTensorIndex> owned_idx;
+    const WarpTensorIndex* idx = open_index;
+    if (idx == nullptr) {
+        auto idx_res = wf->load_tensor_index();
+        if (!idx_res.ok()) {
+            return WARP_ERR_IO;
+        }
+        owned_idx = std::move(*idx_res.value);
+        idx = &(*owned_idx);
+    }
+
+    if (!unified_arena_.valid()) {
+        const uint64_t unified_va_bytes = round_up_u64(unified_sec->size, kVmmPageBytes);
+        auto uni_arena_res =
+            VirtualArena::create(rt.reservoir(), rt.quiescer(),
+                                 VirtualArenaConfig{.virtual_bytes = unified_va_bytes,
+                                                    .trailing_guard_pages = 1U,
+                                                    .internal_guard_pages = {}});
+        if (!uni_arena_res.ok()) {
+            return WARP_ERR_OUT_OF_MEMORY;
+        }
+        unified_arena_ = std::move(*uni_arena_res.value);
+    }
+
+    const bool already_mapped = (unified_arena_.mapped_pages() == unified_arena_.usable_pages());
+    if (!already_mapped) {
+        if (unified_arena_.mapped_pages() > 0U) {
+            if (const warp_status_t ust =
+                    unified_arena_.unmap_range(0U, unified_arena_.usable_pages());
+                ust != WARP_OK) {
+                return ust;
+            }
+        }
+        if (const warp_status_t map_st =
+                unified_arena_.map_range(0U, unified_arena_.usable_pages());
+            map_st != WARP_OK) {
+            if (unified_arena_.mapped_pages() > 0U) {
+                (void)unified_arena_.unmap_range(0U, unified_arena_.usable_pages());
+            }
+            return map_st;
+        }
+        if (auto sr = WarpVramStreamer::stream_section(
+                *wf, kSectionGemma4Unified, reinterpret_cast<void*>(unified_arena_.base_va()),
+                unified_arena_.usable_bytes());
+            !sr.ok()) {
+            (void)unified_arena_.unmap_range(0U, unified_arena_.usable_pages());
+            return WARP_ERR_IO;
+        }
+    }
+
+    encoders::unified_embedder::UnifiedVisionWeights vis_w{};
+    encoders::unified_embedder::UnifiedAudioWeights aud_w{};
+    const auto* uni_base = reinterpret_cast<const std::byte*>(unified_arena_.base_va());
+    if (auto ur = resolve_unified_weights(*idx, config_.unified, uni_base, unified_sec->size, vis_w,
+                                          aud_w);
+        !ur.ok()) {
+        if (!already_mapped) {
+            (void)unified_arena_.unmap_range(0U, unified_arena_.usable_pages());
+        }
+        return WARP_ERR_INTERNAL;
+    }
+
+    if (!unified_prepared_) {
+        if (const warp_status_t prep_st = encoders::unified_embedder::UnifiedEmbedder::prepare(
+                unified_vision_cfg_, rt.cublaslt_executor(), rt.cublaslt_pipeline(),
+                rt.compute_stream());
+            prep_st != WARP_OK) {
+            if (!already_mapped) {
+                (void)unified_arena_.unmap_range(0U, unified_arena_.usable_pages());
+            }
+            return prep_st;
+        }
+        unified_prepared_ = true;
+    }
+    if (cudaStreamSynchronize(rt.compute_stream()) != cudaSuccess) {
+        if (!already_mapped) {
+            (void)unified_arena_.unmap_range(0U, unified_arena_.usable_pages());
+        }
+        return WARP_ERR_CUDA;
+    }
+
+    unified_vision_weights_ = vis_w;
+    unified_audio_weights_ = aud_w;
+    return WARP_OK;
+}
+
+warp_status_t Gemma4_12bWeights::set_unified_mode(warp_vision_mode_t target_mode, bool is_parked) {
+    if (runtime_ == nullptr) {
+        return WARP_ERR_INTERNAL;
+    }
+    if (target_mode == WARP_VISION_MODE_AUTO) {
+        return WARP_OK;
+    }
+    if (target_mode == WARP_VISION_MODE_ENCODER_REGION) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    if (target_mode != WARP_VISION_MODE_VRAM && target_mode != WARP_VISION_MODE_DISABLED) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (!config_.unified.present) {
+        return (target_mode == WARP_VISION_MODE_DISABLED) ? WARP_OK : WARP_ERR_UNSUPPORTED;
+    }
+    if (target_mode == unified_mode_) {
+        return WARP_OK;
+    }
+
+    if (copy_stream_ != nullptr) {
+        (void)cudaStreamSynchronize(copy_stream_);
+    }
+    (void)cudaStreamSynchronize(runtime_->compute_stream());
+
+    if (target_mode == WARP_VISION_MODE_DISABLED) {
+        if (media_embed_arena_.valid() && media_embed_arena_.mapped_pages() > 0U) {
+            if (const warp_status_t st =
+                    media_embed_arena_.unmap_range(0U, media_embed_arena_.mapped_pages());
+                st != WARP_OK) {
+                return st;
+            }
+        }
+        if (unified_arena_.valid() && unified_arena_.mapped_pages() > 0U) {
+            if (const warp_status_t st =
+                    unified_arena_.unmap_range(0U, unified_arena_.usable_pages());
+                st != WARP_OK) {
+                return st;
+            }
+        }
+        unified_vision_weights_ = {};
+        unified_audio_weights_ = {};
+        unified_mode_ = WARP_VISION_MODE_DISABLED;
+        return WARP_OK;
+    }
+
+    if (!is_parked) {
+        if (const warp_status_t st = load_unified_into_vram(nullptr, nullptr); st != WARP_OK) {
+            return st;
+        }
+    }
+    unified_mode_ = WARP_VISION_MODE_VRAM;
+    return WARP_OK;
+}
+
+warp_status_t Gemma4_12bWeights::on_weights_reactivated() noexcept {
+    if (runtime_ == nullptr || !config_.unified.present) {
+        return WARP_OK;
+    }
+    if (unified_mode_ == WARP_VISION_MODE_VRAM) {
+        if (!unified_arena_.valid() ||
+            unified_arena_.mapped_pages() < unified_arena_.usable_pages() ||
+            unified_vision_weights_.patch_ln1_weight == nullptr) {
+            return load_unified_into_vram(nullptr, nullptr);
+        }
+        return WARP_OK;
+    }
+    if (unified_arena_.valid() && unified_arena_.mapped_pages() > 0U) {
+        (void)unified_arena_.unmap_range(0U, unified_arena_.usable_pages());
+    }
+    unified_vision_weights_ = {};
+    unified_audio_weights_ = {};
+    return WARP_OK;
+}
+
+void Gemma4_12bWeights::unmap_unified_for_rollback() noexcept {
+    if (unified_arena_.valid() && unified_arena_.mapped_pages() > 0U) {
+        (void)unified_arena_.unmap_range(0U, unified_arena_.usable_pages());
+    }
 }
 
 uint64_t Gemma4_12bWeights::persistent_scratch_bytes() const noexcept {
     return static_cast<uint64_t>(swa_rope_lo_scratch_.size_bytes()) +
            static_cast<uint64_t>(swa_rope_hi_scratch_.size_bytes()) +
            static_cast<uint64_t>(global_rope_lo_scratch_.size_bytes()) +
-           static_cast<uint64_t>(global_rope_hi_scratch_.size_bytes());
+           static_cast<uint64_t>(global_rope_hi_scratch_.size_bytes()) +
+           static_cast<uint64_t>(d_bidir_spans_scratch_.size_bytes());
+}
+
+uint64_t Gemma4_12bWeights::vram_vision_bytes() const noexcept {
+    const size_t pages = (unified_arena_.valid() ? unified_arena_.mapped_pages() : 0U) +
+                         (media_embed_arena_.valid() ? media_embed_arena_.mapped_pages() : 0U);
+    return static_cast<uint64_t>(pages) * kVmmPageBytes;
 }
 
 warp_status_t Gemma4_12bWeights::reconfigure(int new_max_context_tokens, size_t new_swa_max_pages,
-                                             size_t new_global_max_pages,
-                                             int new_max_chunk_tokens) {
+                                             size_t new_global_max_pages, int new_max_chunk_tokens,
+                                             warp_vision_mode_t new_vision_mode, bool is_parked) {
     if (runtime_ == nullptr) {
         return WARP_ERR_INTERNAL;
     }
@@ -756,18 +1155,59 @@ warp_status_t Gemma4_12bWeights::reconfigure(int new_max_context_tokens, size_t 
         new_max_context_tokens > config_.dims.max_position_embeddings || new_max_chunk_tokens < 0) {
         return WARP_ERR_INVALID_ARG;
     }
+    if (new_vision_mode == WARP_VISION_MODE_ENCODER_REGION) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    if (new_vision_mode != WARP_VISION_MODE_AUTO && new_vision_mode != WARP_VISION_MODE_VRAM &&
+        new_vision_mode != WARP_VISION_MODE_DISABLED) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (!config_.unified.present && new_vision_mode == WARP_VISION_MODE_VRAM) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+
+    const warp_vision_mode_t old_vision_mode = unified_mode_;
+    const bool vision_mode_changing =
+        (new_vision_mode != WARP_VISION_MODE_AUTO && new_vision_mode != old_vision_mode);
+    const bool releasing_vision_vram =
+        vision_mode_changing && (old_vision_mode == WARP_VISION_MODE_VRAM);
+
+    // Disable-first: unmap unified_arena_ before KV resize so freed pages can be reused.
+    if (releasing_vision_vram) {
+        if (const warp_status_t vst = set_unified_mode(new_vision_mode, is_parked);
+            vst != WARP_OK) {
+            return vst;
+        }
+    }
 
     const size_t old_swa_max = swa_kv_arena_.max_pages();
     const size_t old_global_max = global_kv_arena_.max_pages();
+    auto rollback_kv_and_vision = [&]() noexcept {
+        swa_kv_arena_.set_max_pages(old_swa_max);
+        global_kv_arena_.set_max_pages(old_global_max);
+        if (unified_mode_ != old_vision_mode) {
+            (void)set_unified_mode(old_vision_mode, is_parked);
+        }
+    };
 
     if (const warp_status_t st = swa_kv_arena_.shrink_to_max_pages(new_swa_max_pages);
         st != WARP_OK) {
+        rollback_kv_and_vision();
         return st;
     }
     if (const warp_status_t st = global_kv_arena_.shrink_to_max_pages(new_global_max_pages);
         st != WARP_OK) {
-        swa_kv_arena_.set_max_pages(old_swa_max);
+        rollback_kv_and_vision();
         return st;
+    }
+
+    // Enable after KV shrink so freed KV pages are available for unified_arena_.
+    if (vision_mode_changing && !releasing_vision_vram) {
+        if (const warp_status_t vst = set_unified_mode(new_vision_mode, is_parked);
+            vst != WARP_OK) {
+            rollback_kv_and_vision();
+            return vst;
+        }
     }
 
     const bool ctx_changed = (new_max_context_tokens != max_context_tokens_);
@@ -800,8 +1240,7 @@ warp_status_t Gemma4_12bWeights::reconfigure(int new_max_context_tokens, size_t 
                 static_cast<uint64_t>(swa_rope_hi_scratch_.size_bytes()) +
                 static_cast<uint64_t>(global_rope_hi_scratch_.size_bytes());
             if (need_hi_bytes > scratch.persistent_free_bytes() + current_hi_bytes) {
-                swa_kv_arena_.set_max_pages(old_swa_max);
-                global_kv_arena_.set_max_pages(old_global_max);
+                rollback_kv_and_vision();
                 return WARP_REFUSED_CAPACITY;
             }
 
@@ -834,8 +1273,7 @@ warp_status_t Gemma4_12bWeights::reconfigure(int new_max_context_tokens, size_t 
             }
             if (up_st == WARP_REFUSED_CAPACITY) {
                 if (cudaStreamSynchronize(stream) != cudaSuccess) {
-                    swa_kv_arena_.set_max_pages(old_swa_max);
-                    global_kv_arena_.set_max_pages(old_global_max);
+                    rollback_kv_and_vision();
                     return WARP_ERR_CUDA;
                 }
                 swa_rope_hi_scratch_.reset();
@@ -867,8 +1305,7 @@ warp_status_t Gemma4_12bWeights::reconfigure(int new_max_context_tokens, size_t 
                         global_rope_tab_.hi = nullptr;
                     }
                 }
-                swa_kv_arena_.set_max_pages(old_swa_max);
-                global_kv_arena_.set_max_pages(old_global_max);
+                rollback_kv_and_vision();
                 return up_st;
             }
 
@@ -908,6 +1345,7 @@ warp_status_t Gemma4_12bWeights::reconfigure(int new_max_context_tokens, size_t 
             if (const warp_status_t st = drafter_->update_target_context(
                     target_frozen_kv_views(), swa_attn_cfg_, global_attn_cfg_, max_context_tokens_);
                 st != WARP_OK) {
+                rollback_kv_and_vision();
                 return st;
             }
         }

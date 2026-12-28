@@ -113,6 +113,14 @@ warp::BenchResult run_selected_bench(const warp::BenchCliOptions& opts) {
             .iters = opts.iters,
         });
     }
+    if (opts.suite == "unified_embedder") {
+        return warp::run_unified_embedder_bench(warp::UnifiedEmbedderBenchOptions{
+            .file_path = opts.file_path,
+            .device_index = opts.device_index,
+            .warmup = opts.warmup,
+            .iters = opts.iters,
+        });
+    }
     return warp::run_io_bench(warp::IoBenchOptions{
         .file_path = opts.file_path,
         .device_index = opts.device_index,

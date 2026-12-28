@@ -1435,5 +1435,236 @@ TEST(FeasibilityVisionModeTest, ZeroDriftAccountingAcrossTiersModesAndTextOnlyRe
     }
 }
 
+TEST(FeasibilityAlwaysResidentUnifiedTest, ZeroDriftMxfp8AndTiedBf16AllTiersAndModeContract) {
+    // 1. Inspect a synthetic .warp containing gemma4_unified (ALIGN_4K, placed before ALIGN_2M
+    //    embeddings & dense). Verify 0 B double-counting, always_resident + has_audio flags,
+    //    0 borrow pages, and exact C-ABI round-trip.
+    const std::filesystem::path tmp_warp =
+        std::filesystem::temp_directory_path() / "warp_test_feas_gemma4_unified.warp";
+    std::error_code ec;
+    std::filesystem::remove(tmp_warp, ec);
+
+    constexpr uint64_t kUnifiedRawBytes = 3ULL * kMiB + 4096ULL; // rounds to 4 MiB (2 VMM pages)
+    constexpr uint64_t kEmbedRawBytes = 4ULL * kMiB;
+    constexpr uint64_t kDenseRawBytes = 6ULL * kMiB;
+    const nlohmann::json meta = {
+        {"arch", "gemma4_unified"},
+        {"pipeline", "A"},
+        {"embed_placement", "pinned_ram"},
+        {"capabilities",
+         {
+             {"chat", true},
+             {"vision", true},
+             {"audio", true},
+             {"tie_word_embeddings", true},
+         }},
+        {"hf_config",
+         {
+             {"model_type", "gemma4_unified"},
+             {"vocab_size", 4096},
+             {"hidden_size", 256},
+             {"num_hidden_layers", 2},
+             {"num_attention_heads", 4},
+             {"num_key_value_heads", 2},
+             {"head_dim", 64},
+             {"max_position_embeddings", 262144},
+             {"tie_word_embeddings", true},
+             {"layer_types", {"sliding_attention", "full_attention"}},
+         }},
+        {"footprint",
+         {
+             {"dense", kDenseRawBytes},
+             {"embeddings", kEmbedRawBytes},
+             {std::string(kSectionGemma4Unified), kUnifiedRawBytes},
+         }},
+    };
+    const std::string meta_str = meta.dump();
+    const std::vector<std::byte> unified_payload(static_cast<size_t>(kUnifiedRawBytes),
+                                                 std::byte{0x5A});
+    const std::vector<std::byte> embed_payload(static_cast<size_t>(kEmbedRawBytes),
+                                               std::byte{0x11});
+    const std::vector<std::byte> dense_payload(static_cast<size_t>(kDenseRawBytes),
+                                               std::byte{0x22});
+
+    {
+        auto writer_res = WarpWriter::create(tmp_warp, WarpArchId::GEMMA4_UNIFIED);
+        ASSERT_TRUE(writer_res.ok()) << writer_res.error;
+        WarpWriter& w = *writer_res.value;
+        ASSERT_TRUE(
+            w.write_section("meta", kWarpAlign4K,
+                            std::as_bytes(std::span<const char>(meta_str.data(), meta_str.size())))
+                .ok());
+        ASSERT_TRUE(w.write_section(kSectionGemma4Unified, kWarpAlign4K, unified_payload).ok());
+        ASSERT_TRUE(w.write_section("embeddings", kWarpAlign2M, embed_payload).ok());
+        ASSERT_TRUE(w.write_section("dense", kWarpAlign2M, dense_payload).ok());
+        ASSERT_TRUE(w.finalize().ok());
+    }
+
+    warp_feasibility_model_spec_t c_spec{};
+    c_spec.struct_size = static_cast<uint32_t>(sizeof(c_spec));
+    ASSERT_EQ(warp_feasibility_inspect_path(tmp_warp.c_str(), &c_spec), WARP_OK);
+    EXPECT_EQ(c_spec.vram_weights_bytes, round_up_u64(kDenseRawBytes, kVmmPageBytes));
+    EXPECT_EQ(c_spec.pinned_embed_bytes, kEmbedRawBytes);
+    EXPECT_EQ(c_spec.vision_bytes, round_up_u64(kUnifiedRawBytes, kVmmPageBytes));
+    EXPECT_EQ(c_spec.vision_encoder_borrow_pages, 0U);
+    EXPECT_EQ(c_spec.media_flags, WARP_MEDIA_SPEC_ALWAYS_RESIDENT | WARP_MEDIA_SPEC_HAS_AUDIO);
+
+    const ModelFootprintSpec rt = ModelFootprintSpec::from_c(c_spec);
+    EXPECT_TRUE(rt.vision.always_resident);
+    EXPECT_TRUE(rt.has_audio);
+    EXPECT_EQ(rt.vision.bytes, c_spec.vision_bytes);
+    EXPECT_EQ(rt.vision.encoder_borrow_pages, 0U);
+    EXPECT_EQ(rt.to_c().media_flags, c_spec.media_flags);
+    std::filesystem::remove(tmp_warp, ec);
+
+    // Negative red control: reject unknown media_flags bit at C-ABI shim.
+    {
+        warp_feasibility_model_spec_t bad_flags_spec = c_spec;
+        bad_flags_spec.media_flags |= (1U << 7U);
+        const warp_feasibility_budget_t c_budget =
+            make_budget(14856ULL, 732ULL, 48ULL, 24ULL).to_c();
+        warp_feasibility_t out{};
+        EXPECT_EQ(warp_feasibility_evaluate(&bad_flags_spec, &c_budget, nullptr, &out),
+                  WARP_ERR_INVALID_ARG);
+    }
+
+    // Negative red control: reject meta declaring both 'vision' and 'gemma4_unified'.
+    {
+        nlohmann::json dual_meta = meta;
+        dual_meta["footprint"][std::string(kSectionVision)] = mib(16ULL);
+        const auto dual_res = ModelFootprintSpec::from_warp_meta_json(
+            static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED), dual_meta.dump());
+        EXPECT_FALSE(dual_res.ok());
+    }
+
+    // 2. Real 12B UnifiedEmbedder footprint (104,759,808 B -> 50 * 2 MiB = 100 MiB VMM):
+    //    exact 0 B drift in BOTH default MXFP8 and tied-BF16 modes, plus exact +512 B
+    //    persistent d_bidir_spans scratch accounting.
+    constexpr uint64_t kUnified12bRawBytes = 104759808ULL;
+    constexpr uint64_t kUnified12bVmmBytes = round_up_u64(kUnified12bRawBytes, kVmmPageBytes);
+    ASSERT_EQ(kUnified12bVmmBytes, 100ULL * kMiB);
+
+    const ModelFootprintSpec text_12b = make_gemma4_spec();
+    ModelFootprintSpec unified_12b = text_12b;
+    unified_12b.vision.bytes = kUnified12bVmmBytes;
+    unified_12b.vision.encoder_borrow_pages = 0U;
+    unified_12b.vision.always_resident = true;
+    unified_12b.has_audio = true;
+
+    const uint64_t text_pers =
+        MemoryGovernorCore::estimate_persistent_scratch_bytes(text_12b, 4U, 32768U, 512U, 64U);
+    const uint64_t unified_pers =
+        MemoryGovernorCore::estimate_persistent_scratch_bytes(unified_12b, 4U, 32768U, 512U, 64U);
+    EXPECT_EQ(unified_pers - text_pers, 64ULL * sizeof(attn::AttnBidirSpan));
+    EXPECT_EQ(unified_pers - text_pers, 512ULL);
+
+    warp_model_config_t cfg{};
+    cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+    cfg.max_batch = 4U;
+    cfg.max_context_tokens = 32768U;
+    cfg.max_chunk_tokens = 512U;
+
+    // 3. AUTO -> VRAM across ALL 16 / 24 / 32 / 48 / 96 GB tiers (never demoting to ENCODER_REGION).
+    struct TierCase {
+        warp_gpu_tier_t tier;
+        uint64_t usable_mib;
+        uint64_t overhead_mib;
+    };
+    const std::array<TierCase, 5U> tiers{{
+        {WARP_TIER_16G, 14856ULL, 732ULL},
+        {WARP_TIER_24G, 22000ULL, 1026ULL},
+        {WARP_TIER_32G, 30000ULL, 1272ULL},
+        {WARP_TIER_48G, 45000ULL, 1376ULL},
+        {WARP_TIER_96G, 92000ULL, 1376ULL},
+    }};
+    for (const TierCase& tc : tiers) {
+        BudgetSnapshot b = make_budget(tc.usable_mib, tc.overhead_mib, 64ULL, 32ULL);
+        b.gpu_tier = tc.tier;
+        const warp_feasibility_t f_mxfp8 =
+            MemoryGovernorCore::evaluate_feasibility(unified_12b, b, &cfg);
+        EXPECT_EQ(f_mxfp8.feasible, 1U);
+        EXPECT_EQ(f_mxfp8.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
+        EXPECT_EQ(f_mxfp8.vram_weights_bytes, text_12b.vram_weights_bytes);
+        EXPECT_EQ(f_mxfp8.vram_vision_bytes, kUnified12bVmmBytes);
+        EXPECT_EQ(f_mxfp8.pinned_vision_bytes, 0ULL);
+        EXPECT_EQ(f_mxfp8.vram_total_required_bytes,
+                  f_mxfp8.vram_weights_bytes + f_mxfp8.vram_vision_bytes +
+                      f_mxfp8.vram_kv_budget_bytes + f_mxfp8.vram_runtime_overhead_bytes +
+                      f_mxfp8.vram_mmu_overhead_bytes);
+        EXPECT_EQ(
+            f_mxfp8.max_achievable_context_tokens,
+            binary_search_reference_solver(unified_12b, b, cfg, f_mxfp8.recommended_kv_codec));
+
+        warp_model_config_t tied_cfg = cfg;
+        tied_cfg.flags = WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD;
+        const warp_feasibility_t f_tied =
+            MemoryGovernorCore::evaluate_feasibility(unified_12b, b, &tied_cfg);
+        EXPECT_EQ(f_tied.feasible, 1U);
+        EXPECT_EQ(f_tied.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
+        EXPECT_EQ(f_tied.vram_weights_bytes, text_12b.vram_weights_tied_bf16_bytes);
+        EXPECT_EQ(f_tied.vram_vision_bytes, kUnified12bVmmBytes);
+        EXPECT_EQ(f_tied.pinned_vision_bytes, 0ULL);
+        EXPECT_EQ(f_tied.vram_total_required_bytes,
+                  f_tied.vram_weights_bytes + f_tied.vram_vision_bytes +
+                      f_tied.vram_kv_budget_bytes + f_tied.vram_runtime_overhead_bytes +
+                      f_tied.vram_mmu_overhead_bytes);
+        EXPECT_EQ(
+            f_tied.max_achievable_context_tokens,
+            binary_search_reference_solver(unified_12b, b, tied_cfg, f_tied.recommended_kv_codec));
+    }
+
+    // 4. Explicit ENCODER_REGION is rejected cleanly with WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE
+    //    and MemoryGovernorCore::plan_load_or_reconfig returns WARP_ERR_UNSUPPORTED.
+    const BudgetSnapshot b16 = make_budget(14856ULL, 732ULL, 64ULL, 32ULL);
+    {
+        warp_model_config_t enc_cfg = cfg;
+        enc_cfg.vision_mode = WARP_VISION_MODE_ENCODER_REGION;
+        const warp_feasibility_t f_enc =
+            MemoryGovernorCore::evaluate_feasibility(unified_12b, b16, &enc_cfg);
+        EXPECT_EQ(f_enc.feasible, 0U);
+        EXPECT_EQ(f_enc.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE));
+        EXPECT_EQ(f_enc.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
+
+        MemoryGovernorCore gov(b16);
+        const LoadPlanOutcome plan = gov.plan_load_or_reconfig(unified_12b, enc_cfg);
+        EXPECT_EQ(plan.status, WARP_ERR_UNSUPPORTED);
+        EXPECT_EQ(plan.feasibility.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE));
+    }
+
+    // 5. Explicit DISABLED skips loading gemma4_unified (0 B vision VRAM & 0 B pinned vision),
+    //    and RAM_PARKED accounts the 100 MiB projector iff enabled.
+    {
+        warp_model_config_t dis_cfg = cfg;
+        dis_cfg.vision_mode = WARP_VISION_MODE_DISABLED;
+        const warp_feasibility_t f_dis =
+            MemoryGovernorCore::evaluate_feasibility(unified_12b, b16, &dis_cfg);
+        const warp_feasibility_t f_text =
+            MemoryGovernorCore::evaluate_feasibility(text_12b, b16, &cfg);
+        EXPECT_EQ(f_dis.feasible, 1U);
+        EXPECT_EQ(f_dis.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_DISABLED));
+        EXPECT_EQ(f_dis.vram_vision_bytes, 0ULL);
+        EXPECT_EQ(f_dis.pinned_vision_bytes, 0ULL);
+        EXPECT_EQ(f_dis.vram_total_required_bytes, f_text.vram_total_required_bytes);
+
+        warp_model_config_t park_vram = cfg;
+        park_vram.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
+        const warp_feasibility_t p_vram =
+            MemoryGovernorCore::evaluate_feasibility(unified_12b, b16, &park_vram);
+        EXPECT_EQ(p_vram.feasible, 1U);
+        EXPECT_EQ(p_vram.vram_vision_bytes, 0ULL);
+        EXPECT_EQ(p_vram.pinned_vision_bytes, 0ULL);
+        EXPECT_EQ(p_vram.host_mlocked_bytes, text_12b.vram_weights_bytes + kUnified12bVmmBytes);
+
+        warp_model_config_t park_dis = park_vram;
+        park_dis.vision_mode = WARP_VISION_MODE_DISABLED;
+        const warp_feasibility_t p_dis =
+            MemoryGovernorCore::evaluate_feasibility(unified_12b, b16, &park_dis);
+        EXPECT_EQ(p_dis.feasible, 1U);
+        EXPECT_EQ(p_dis.host_mlocked_bytes, text_12b.vram_weights_bytes);
+    }
+}
+
 } // namespace
 } // namespace warp::core

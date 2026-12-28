@@ -387,11 +387,18 @@ void populate_spec_from_generate_facade(scheduler::PipeAEngineFacade& facade,
     spec.vram_weights_bytes = info.vram_weights_bytes;
     spec.pinned_embed_bytes = outcome_pinned_ram_bytes;
     spec.vram_drafter_bytes = mem.vram_drafter_bytes;
-    if (const scheduler::VisionCapabilities vis_caps = facade.vision_capabilities();
-        vis_caps.has_weights || vis_caps.supported || mem.vram_vision_bytes > 0ULL ||
+    const scheduler::VisionCapabilities vis_caps = facade.vision_capabilities();
+    const scheduler::AudioCapabilities aud_caps = facade.audio_capabilities();
+    if (aud_caps.has_weights || aud_caps.supported) {
+        spec.has_audio = true;
+    }
+    if (vis_caps.has_weights || vis_caps.supported || mem.vram_vision_bytes > 0ULL ||
         mem.pinned_vision_bytes > 0ULL) {
         spec.vision.bytes =
             std::max({mem.vram_vision_bytes, mem.pinned_vision_bytes, kVmmPageBytes});
+        spec.vision.always_resident =
+            aud_caps.has_weights || (vis_caps.active_mode == WARP_VISION_MODE_VRAM &&
+                                     spec.vision.encoder_borrow_pages == 0U);
     }
 
     if (const warp_speculative_mode_t active_spec = facade.active_speculative_mode();
@@ -517,6 +524,8 @@ void sync_admission_record_metadata(detail::ModelAdmissionRecord& rec,
     rec.hidden_size.store(hidden_sz);
     rec.supports_vision.store(entry.kind == ModelKind::Generate && entry.chat_facade != nullptr &&
                               entry.chat_facade->vision_capabilities().supported);
+    rec.supports_audio.store(entry.kind == ModelKind::Generate && entry.chat_facade != nullptr &&
+                             entry.chat_facade->audio_capabilities().supported);
     if (entry.kind == ModelKind::Generate) {
         rec.store_geometry(compute_kv_admission_geometry(entry.spec, entry.max_chunk_tokens,
                                                          entry.active_config.kv_codec));
@@ -1097,11 +1106,6 @@ void release_lease_once(StagingLeasePool& pool,
     }
 }
 
-constexpr uint32_t kMaxMultimodalSpans =
-    static_cast<uint32_t>(models::gemma4_26b::kMaxChunkBidirSpans);
-constexpr uint64_t kVisionSideMultiple = 48ULL;
-constexpr uint64_t kMaxVisionSoftTokensPerImage = 280ULL;
-
 [[nodiscard]] warp_status_t validate_multimodal_header(const warp_request_t& req,
                                                        const StagingLeaseView& lease,
                                                        warp_media_payload_header_t& out_hdr,
@@ -1115,7 +1119,7 @@ constexpr uint64_t kMaxVisionSoftTokensPerImage = 280ULL;
     if (out_hdr.struct_size != sizeof(warp_media_payload_header_t) ||
         out_hdr.magic != WARP_MEDIA_PAYLOAD_MAGIC || out_hdr.token_count == 0U ||
         out_hdr.token_count != req.prompt_token_count || out_hdr.item_count == 0U ||
-        out_hdr.item_count > kMaxMultimodalSpans ||
+        out_hdr.item_count > scheduler::kMaxMultimodalSpans ||
         out_hdr.tokens_byte_offset != sizeof(warp_media_payload_header_t) ||
         out_hdr.total_payload_bytes > lease.capacity_bytes) {
         return WARP_ERR_INVALID_ARG;
@@ -1149,54 +1153,100 @@ constexpr uint64_t kMaxVisionSoftTokensPerImage = 280ULL;
     return WARP_OK;
 }
 
-[[nodiscard]] bool validate_multimodal_item_desc(const warp_media_item_desc_t& desc,
-                                                 const warp_media_payload_header_t& hdr,
-                                                 uint32_t max_chunk_tokens, uint64_t items_end,
-                                                 uint64_t& prev_tok_end,
-                                                 uint64_t& total_soft_tokens) noexcept {
+[[nodiscard]] warp_status_t validate_image_rgb8_desc(const warp_media_item_desc_t& desc,
+                                                     uint32_t max_chunk_tokens,
+                                                     bool supports_vision) noexcept {
+    if (!supports_vision) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    if (desc.token_count > scheduler::kMaxVisionSoftTokensPerImage ||
+        (max_chunk_tokens > 0U && desc.token_count > max_chunk_tokens)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    uint64_t expected_soft_tokens = 0ULL;
+    if (desc.dim0 == 0U || desc.dim1 == 0U || desc.dim2 != 3U ||
+        (desc.dim0 % scheduler::kVisionSideMultiple) != 0U ||
+        (desc.dim1 % scheduler::kVisionSideMultiple) != 0U ||
+        !checked_mul_u64(desc.dim0 / scheduler::kVisionSideMultiple,
+                         desc.dim1 / scheduler::kVisionSideMultiple, expected_soft_tokens) ||
+        expected_soft_tokens != desc.token_count) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    uint64_t hw = 0ULL;
+    uint64_t expected_bytes = 0ULL;
+    if (!checked_mul_u64(desc.dim0, desc.dim1, hw) ||
+        !checked_mul_u64(hw, desc.dim2, expected_bytes) || desc.byte_length != expected_bytes) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    return WARP_OK;
+}
+
+[[nodiscard]] warp_status_t validate_audio_pcm16k_desc(const warp_media_item_desc_t& desc,
+                                                       uint32_t max_context_tokens,
+                                                       bool supports_audio) noexcept {
+    if (!supports_audio) {
+        return WARP_ERR_UNSUPPORTED;
+    }
+    if (desc.dim0 == 0U || desc.dim0 > scheduler::kMaxAudioPcm16kSamples || desc.dim1 != 1U ||
+        desc.dim2 != static_cast<uint32_t>(sizeof(float)) ||
+        (max_context_tokens > 0U && desc.token_count > max_context_tokens)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    const uint64_t expected_soft_tokens =
+        (static_cast<uint64_t>(desc.dim0) +
+         static_cast<uint64_t>(scheduler::kAudioPcm16kSamplesPerToken) - 1ULL) /
+        static_cast<uint64_t>(scheduler::kAudioPcm16kSamplesPerToken);
+    uint64_t expected_bytes = 0ULL;
+    if (desc.token_count != expected_soft_tokens ||
+        !checked_mul_u64(desc.dim0, sizeof(float), expected_bytes) ||
+        desc.byte_length != expected_bytes) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    return WARP_OK;
+}
+
+[[nodiscard]] warp_status_t
+validate_multimodal_item_desc(const warp_media_item_desc_t& desc,
+                              const warp_media_payload_header_t& hdr, uint32_t max_context_tokens,
+                              uint32_t max_chunk_tokens, uint64_t items_end, bool supports_vision,
+                              bool supports_audio, uint64_t& prev_tok_end,
+                              uint64_t& total_soft_tokens) noexcept {
     uint64_t tok_end = 0ULL;
-    if (desc.kind != static_cast<uint32_t>(WARP_MEDIA_IMAGE_RGB8) || desc.token_count == 0U ||
-        desc.token_count > kMaxVisionSoftTokensPerImage || desc.token_offset > kMaxI32 ||
-        desc.token_count > kMaxI32 ||
-        (max_chunk_tokens > 0U && desc.token_count > max_chunk_tokens) ||
+    if (desc.token_count == 0U || desc.token_offset > kMaxI32 || desc.token_count > kMaxI32 ||
         !checked_add_u64(desc.token_offset, desc.token_count, tok_end) ||
         tok_end > hdr.token_count || desc.token_offset < prev_tok_end) {
-        return false;
+        return WARP_ERR_INVALID_ARG;
     }
 
-    if (uint64_t expected_soft_tokens = 0ULL;
-        desc.dim0 == 0U || desc.dim1 == 0U || desc.dim2 != 3U ||
-        (desc.dim0 % kVisionSideMultiple) != 0U || (desc.dim1 % kVisionSideMultiple) != 0U ||
-        !checked_mul_u64(desc.dim0 / kVisionSideMultiple, desc.dim1 / kVisionSideMultiple,
-                         expected_soft_tokens) ||
-        expected_soft_tokens != desc.token_count) {
-        return false;
+    warp_status_t kind_st = WARP_ERR_INVALID_ARG;
+    if (desc.kind == static_cast<uint32_t>(WARP_MEDIA_IMAGE_RGB8)) {
+        kind_st = validate_image_rgb8_desc(desc, max_chunk_tokens, supports_vision);
+    } else if (desc.kind == static_cast<uint32_t>(WARP_MEDIA_AUDIO_PCM16K)) {
+        kind_st = validate_audio_pcm16k_desc(desc, max_context_tokens, supports_audio);
+    } else if (desc.kind == static_cast<uint32_t>(WARP_MEDIA_AUDIO_MEL128)) {
+        kind_st = WARP_ERR_UNSUPPORTED;
+    }
+    if (kind_st != WARP_OK) {
+        return kind_st;
     }
 
-    uint64_t hw = 0ULL;
-    if (!checked_mul_u64(desc.dim0, desc.dim1, hw)) {
-        return false;
-    }
-    if (uint64_t expected_bytes = 0ULL;
-        !checked_mul_u64(hw, desc.dim2, expected_bytes) || desc.byte_length != expected_bytes) {
-        return false;
-    }
     if (uint64_t byte_end = 0ULL;
         (desc.byte_offset % 64ULL) != 0ULL || desc.byte_offset < items_end ||
         !checked_add_u64(desc.byte_offset, desc.byte_length, byte_end) ||
         byte_end > hdr.total_payload_bytes ||
         !checked_add_u64(total_soft_tokens, desc.token_count, total_soft_tokens)) {
-        return false;
+        return WARP_ERR_INVALID_ARG;
     }
 
     prev_tok_end = tok_end;
-    return true;
+    return WARP_OK;
 }
 
-// Validates a staged multimodal payload header, item spans, and vision embedding VA capacity.
+// Validates a staged multimodal payload header, item spans, and media embedding VA capacity.
 [[nodiscard]] warp_status_t
 validate_multimodal_payload(const warp_request_t& req, const StagingLeaseView& lease,
-                            uint32_t max_chunk_tokens, uint32_t hidden_size,
+                            uint32_t max_context_tokens, uint32_t max_chunk_tokens,
+                            uint32_t hidden_size, bool supports_vision, bool supports_audio,
                             std::vector<scheduler::MediaSpanDesc>& out_spans) {
     out_spans.clear();
     warp_media_payload_header_t hdr{};
@@ -1216,10 +1266,12 @@ validate_multimodal_payload(const warp_request_t& req, const StagingLeaseView& l
                                   (static_cast<uint64_t>(i) * sizeof(warp_media_item_desc_t));
         std::memcpy(&desc, lease_bytes + desc_off, sizeof(desc));
 
-        if (!validate_multimodal_item_desc(desc, hdr, max_chunk_tokens, items_end, prev_tok_end,
-                                           total_soft_tokens)) {
+        if (const warp_status_t item_st = validate_multimodal_item_desc(
+                desc, hdr, max_context_tokens, max_chunk_tokens, items_end, supports_vision,
+                supports_audio, prev_tok_end, total_soft_tokens);
+            item_st != WARP_OK) {
             out_spans.clear();
-            return WARP_ERR_INVALID_ARG;
+            return item_st;
         }
         out_spans.push_back(scheduler::MediaSpanDesc{
             .kind = desc.kind,
@@ -1241,7 +1293,7 @@ validate_multimodal_payload(const warp_request_t& req, const StagingLeaseView& l
         return WARP_ERR_INVALID_ARG;
     }
     if (uint64_t embed_bytes = 0ULL; !checked_mul_u64(embed_elems, sizeof(uint16_t), embed_bytes) ||
-                                     embed_bytes > models::gemma4_26b::kVisionEmbedArenaVaBytes) {
+                                     embed_bytes > scheduler::kMediaEmbedArenaVaBytes) {
         out_spans.clear();
         return WARP_ERR_INVALID_ARG;
     }
@@ -1334,6 +1386,23 @@ void populate_classify_model_entry(const ResolvedModelConfig& resolved,
     };
 }
 
+void sync_entry_media_presence(detail::LoadedModelEntry& entry,
+                               const scheduler::VisionCapabilities& vis_caps,
+                               const scheduler::AudioCapabilities& aud_caps) noexcept {
+    if (vis_caps.has_weights) {
+        entry.active_config.vision_mode = vis_caps.active_mode;
+    }
+    const bool always_res_disabled = entry.spec.vision.always_resident &&
+                                     (entry.active_config.vision_mode == WARP_VISION_MODE_DISABLED);
+    entry.mem.has_vision =
+        always_res_disabled ? false : (vis_caps.has_weights || entry.spec.has_vision());
+    entry.mem.has_audio =
+        always_res_disabled ? false : (aud_caps.has_weights || entry.spec.has_audio);
+    if (!entry.mem.has_vision) {
+        entry.active_config.vision_mode = WARP_VISION_MODE_DISABLED;
+    }
+}
+
 void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade> chat_facade,
                                    const LoadPlanOutcome& plan, detail::LoadedModelEntry& entry,
                                    detail::ModelSnapshot& snap,
@@ -1364,14 +1433,10 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
     }
     entry.active_config.speculative = entry.chat_facade->active_speculative_mode();
     const scheduler::VisionCapabilities vis_caps = entry.chat_facade->vision_capabilities();
+    const scheduler::AudioCapabilities aud_caps = entry.chat_facade->audio_capabilities();
     entry.mem.vram_vision_bytes = mem.vram_vision_bytes;
     entry.mem.pinned_vision_bytes = mem.pinned_vision_bytes;
-    entry.mem.has_vision = vis_caps.has_weights || entry.spec.has_vision();
-    if (vis_caps.has_weights) {
-        entry.active_config.vision_mode = vis_caps.active_mode;
-    } else if (!entry.mem.has_vision) {
-        entry.active_config.vision_mode = WARP_VISION_MODE_DISABLED;
-    }
+    sync_entry_media_presence(entry, vis_caps, aud_caps);
     if (mem.kv_budget_bytes > 0ULL) {
         entry.mem.vram_kv_budget_bytes = mem.kv_budget_bytes;
     } else if (plan.feasibility.vram_kv_budget_bytes > 0ULL) {
@@ -1411,6 +1476,7 @@ void populate_generate_model_entry(std::unique_ptr<scheduler::PipeAEngineFacade>
     snap.mem.vram_vision_bytes = entry.mem.vram_vision_bytes;
     snap.mem.pinned_vision_bytes = entry.mem.pinned_vision_bytes;
     snap.mem.has_vision = entry.mem.has_vision;
+    snap.mem.has_audio = entry.mem.has_audio;
 
     scheduler::PipeAEngineFacade* raw_chat = entry.chat_facade.get();
     parkable_arenas = raw_chat->weight_arenas();
@@ -1481,6 +1547,7 @@ void sync_snapshot_from_entry_locked(detail::ModelSnapshot& snap,
     snap.mem.pinned_ram_bytes = entry.mem.pinned_ram_bytes;
     snap.mem.pinned_vision_bytes = entry.mem.pinned_vision_bytes;
     snap.mem.has_vision = entry.mem.has_vision;
+    snap.mem.has_audio = entry.mem.has_audio;
     snap.mem.host_mlocked_bytes = entry.mem.host_mlocked_bytes;
     snap.mem.host_parked_bytes = entry.mem.host_parked_bytes;
     snap.mem.is_mlocked = entry.mem.is_mlocked;
@@ -1548,11 +1615,10 @@ void sync_active_generate_facade_stats(detail::LoadedModelEntry& entry) noexcept
     }
     entry.active_config.speculative = facade.active_speculative_mode();
     const scheduler::VisionCapabilities vis_caps = facade.vision_capabilities();
+    const scheduler::AudioCapabilities aud_caps = facade.audio_capabilities();
     entry.mem.vram_vision_bytes = mem.vram_vision_bytes;
     entry.mem.pinned_vision_bytes = mem.pinned_vision_bytes;
-    if (vis_caps.has_weights) {
-        entry.active_config.vision_mode = vis_caps.active_mode;
-    }
+    sync_entry_media_presence(entry, vis_caps, aud_caps);
 }
 
 void rollback_facade_reconfigure(detail::LoadedModelEntry& entry,
@@ -1601,10 +1667,7 @@ void sync_generate_entry_after_reconfig(detail::LoadedModelEntry& entry,
         entry.mem.vram_graphs_bytes = 0ULL;
         entry.mem.vram_vision_bytes = 0ULL;
         entry.mem.pinned_vision_bytes = mem.pinned_vision_bytes;
-        if (const scheduler::VisionCapabilities vis_caps = facade.vision_capabilities();
-            vis_caps.has_weights) {
-            entry.active_config.vision_mode = vis_caps.active_mode;
-        }
+        sync_entry_media_presence(entry, facade.vision_capabilities(), facade.audio_capabilities());
     }
 
     entry.mem.persistent_scratch_bytes = (mem.persistent_scratch_bytes > 0ULL)
@@ -1867,6 +1930,8 @@ void populate_model_info_from_snapshot(const detail::ModelSnapshot& snap,
     dst.vision_mode = static_cast<uint32_t>(snap.active_config.vision_mode);
     dst.has_vision = snap.mem.has_vision ? 1U : 0U;
     dst.pinned_vision_bytes = snap.mem.pinned_vision_bytes;
+    dst.has_audio = snap.mem.has_audio ? 1U : 0U;
+    dst.reserved_v19 = 0U;
 }
 
 struct ModelTelemetry {
@@ -1883,6 +1948,8 @@ struct ModelTelemetry {
     warp_vision_mode_t vision_mode = WARP_VISION_MODE_DISABLED;
     bool has_speculative = false;
     bool has_vision_mode = false;
+    bool has_vision = false;
+    bool has_audio = false;
 };
 
 void accumulate_generate_metrics(scheduler::EngineMetrics& agg,
@@ -1914,6 +1981,8 @@ void accumulate_generate_metrics(scheduler::EngineMetrics& agg,
     agg.vision.vision_encode_time_us += m.vision.vision_encode_time_us;
     agg.vision.encoder_borrow_count += m.vision.encoder_borrow_count;
     agg.vision.encoder_borrow_time_us += m.vision.encoder_borrow_time_us;
+    agg.vision.audio_clips_total += m.vision.audio_clips_total;
+    agg.vision.audio_encode_time_us += m.vision.audio_encode_time_us;
 }
 
 void apply_model_telemetry_locked(std::vector<detail::ModelSnapshot>& snapshots,
@@ -1935,6 +2004,8 @@ void apply_model_telemetry_locked(std::vector<detail::ModelSnapshot>& snapshots,
     }
     if (tel.has_vision_mode) {
         snap->active_config.vision_mode = tel.vision_mode;
+        snap->mem.has_vision = tel.has_vision;
+        snap->mem.has_audio = tel.has_audio;
     }
 }
 
@@ -2061,6 +2132,7 @@ struct ModelLifecycleOps {
         uint32_t live_moe_hot = 0U;
         warp_speculative_mode_t live_spec = entry.active_config.speculative;
         const scheduler::VisionCapabilities vis_caps = facade.vision_capabilities();
+        const scheduler::AudioCapabilities aud_caps = facade.audio_capabilities();
         const warp_vision_mode_t live_vis_mode =
             vis_caps.has_weights ? vis_caps.active_mode : entry.active_config.vision_mode;
         if (active) {
@@ -2092,6 +2164,7 @@ struct ModelLifecycleOps {
         entry.mem.vram_weights_bytes = live_weights;
         entry.active_config.speculative = live_spec;
         entry.active_config.vision_mode = live_vis_mode;
+        sync_entry_media_presence(entry, vis_caps, aud_caps);
         if (live_changed) {
             sync_governor_live_generate_footprint(id, entry, active);
         }
@@ -2111,6 +2184,8 @@ struct ModelLifecycleOps {
             .vision_mode = entry.active_config.vision_mode,
             .has_speculative = true,
             .has_vision_mode = true,
+            .has_vision = entry.mem.has_vision,
+            .has_audio = entry.mem.has_audio,
         };
     }
 
@@ -2194,6 +2269,12 @@ struct ModelLifecycleOps {
         }
         if (entry.admission != nullptr) {
             if (settled_state == VramActive) {
+                const bool is_gen =
+                    (entry.kind == ModelKind::Generate && entry.chat_facade != nullptr);
+                entry.admission->supports_vision.store(
+                    is_gen && entry.chat_facade->vision_capabilities().supported);
+                entry.admission->supports_audio.store(
+                    is_gen && entry.chat_facade->audio_capabilities().supported);
                 const auto [swa_cap, global_cap] = resolve_kv_block_caps(
                     entry, entry.planned_swa_kv_pages, entry.planned_global_kv_pages);
                 (void)entry.admission->slot.finish_transition(VramActive, entry.max_batch, swa_cap,
@@ -2353,6 +2434,8 @@ struct ModelLifecycleOps {
             sync_residency_from_manager(eng.residency_manager_.get(), entry);
             return st;
         }
+        entry.residency = WARP_RESIDENCY_VRAM_ACTIVE;
+        sync_residency_model_arenas(entry);
 
         if (const warp_status_t cap_st = apply_unparked_kv_caps(entry, out_plan);
             cap_st != WARP_OK) {
@@ -2429,6 +2512,15 @@ struct ModelLifecycleOps {
         }
 
         execute_reconfig_transition(model_it->second, tr);
+    }
+
+    void sync_residency_model_arenas(const WarpEngine::LoadedModelEntry& entry) {
+        if (eng.residency_manager_ == nullptr || entry.residency != WARP_RESIDENCY_VRAM_ACTIVE ||
+            entry.kind != ModelKind::Generate || entry.chat_facade == nullptr) {
+            return;
+        }
+        (void)eng.residency_manager_->update_model_arenas(entry.model_id,
+                                                          entry.chat_facade->weight_arenas());
     }
 
     void fail_reconfig_transition(const WarpEngine::LoadedModelEntry& entry,
@@ -2516,6 +2608,7 @@ struct ModelLifecycleOps {
             fail_reconfig_transition(entry, tr, *payload, plan, tr.prev_state, reconfig_st);
             return;
         }
+        sync_residency_model_arenas(entry);
 
         if (unparking_from_parked) {
             if (moe_for_cap != nullptr && plan.planned_moe_pages > 0ULL &&
@@ -2537,11 +2630,13 @@ struct ModelLifecycleOps {
             entry.mem.host_parked_bytes = 0ULL;
             entry.mem.host_mlocked_bytes = 0ULL;
             entry.mem.is_mlocked = false;
+            sync_residency_model_arenas(entry);
         } else if (parking_from_active) {
             if (const warp_status_t pk_st = eng.residency_manager_->park(entry.model_id, 0U);
                 pk_st != WARP_OK) {
                 sync_residency_from_manager(eng.residency_manager_.get(), entry);
                 rollback_facade_reconfigure(entry, old_snap);
+                sync_residency_model_arenas(entry);
                 fail_reconfig_transition(entry, tr, *payload, plan,
                                          residency_to_settled_lifecycle(entry.residency), pk_st);
                 return;
@@ -4467,10 +4562,12 @@ namespace {
 
 [[nodiscard]] warp_status_t
 validate_submit_multimodal(const warp_request_t& req, const detail::ModelAdmissionRecord& rec,
-                           const std::optional<StagingLeaseView>& lease_view, uint32_t max_chunk,
-                           warp_task_kind_t task_kind,
+                           const std::optional<StagingLeaseView>& lease_view, uint32_t max_ctx,
+                           uint32_t max_chunk, warp_task_kind_t task_kind,
                            std::vector<scheduler::MediaSpanDesc>& spans_out) {
-    if (!rec.supports_vision.load()) {
+    const bool supports_vision = rec.supports_vision.load();
+    const bool supports_audio = rec.supports_audio.load();
+    if (!supports_vision && !supports_audio) {
         return WARP_ERR_UNSUPPORTED;
     }
     if (!lease_view.has_value()) {
@@ -4479,7 +4576,8 @@ validate_submit_multimodal(const warp_request_t& req, const detail::ModelAdmissi
     const uint32_t effective_chunk =
         (task_kind == WARP_TASK_SCORE_FORCED && req.score_chunk_size > 0U) ? req.score_chunk_size
                                                                            : max_chunk;
-    return validate_multimodal_payload(req, *lease_view, effective_chunk, rec.hidden_size.load(),
+    return validate_multimodal_payload(req, *lease_view, max_ctx, effective_chunk,
+                                       rec.hidden_size.load(), supports_vision, supports_audio,
                                        spans_out);
 }
 
@@ -4531,8 +4629,8 @@ warp_status_t WarpEngine::validate_submit_against_admission(
     if (item.is_multimodal) {
         auto& spans_out =
             (item.task_kind == WARP_TASK_GENERATE) ? item.gen.media_spans : item.score.media_spans;
-        if (const warp_status_t vst = validate_submit_multimodal(req, rec, lease_view, max_chunk,
-                                                                 item.task_kind, spans_out);
+        if (const warp_status_t vst = validate_submit_multimodal(
+                req, rec, lease_view, max_ctx, max_chunk, item.task_kind, spans_out);
             vst != WARP_OK) {
             return vst;
         }
@@ -4867,6 +4965,8 @@ warp_status_t WarpEngine::metrics(warp_engine_metrics_t& out_metrics) const {
     out_metrics.vision_encode_time_us = snap.vision.vision_encode_time_us;
     out_metrics.encoder_borrow_count = snap.vision.encoder_borrow_count;
     out_metrics.encoder_borrow_time_us = snap.vision.encoder_borrow_time_us;
+    out_metrics.audio_clips_total = snap.vision.audio_clips_total;
+    out_metrics.audio_encode_time_us = snap.vision.audio_encode_time_us;
     return WARP_OK;
 }
 

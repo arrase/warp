@@ -13,7 +13,11 @@ use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tower::ServiceExt;
-use warp_ffi::sys;
+use warp_ffi::{MediaKind, sys};
+use warp_media_audio::{
+    AudioOutputKind, AudioProfile, MAX_AUDIO_INPUT_BYTES, WARP_MEDIA_AUDIO_PCM16K,
+    compute_content_hash as compute_audio_content_hash, pcm16k_soft_tokens,
+};
 use warp_media_image::{
     AlphaPolicy, ImageProfile, MAX_INPUT_BYTES, ResizePolicy, compute_content_hash,
 };
@@ -21,7 +25,7 @@ use warp_security::{ApiError, SecurityConfig};
 use warp_server::{
     AppState, CancelHandle, EventFields, EventStreamRx, InferenceBackend, LoadedModel, MockEvent,
     ModelHandle, ModelQueryEntry, PrepareInput, PreparedPrompt, ServerRuntimeConfig,
-    StagedMediaInput, SubmitParams, build_router,
+    StagedMediaInput, StagedMediaPayload, SubmitParams, build_router,
 };
 use warp_tokenizer::TokenizerError;
 use warp_tokenizer::gemma4::{
@@ -32,9 +36,13 @@ use warp_tokenizer::gemma4::{
 };
 
 const BOI_ID: i32 = 255_999;
+const BOA_ID: i32 = 256_000;
 const IMG_ID: i32 = 258_880;
+const AUD_ID: i32 = 258_881;
 const EOI_ID: i32 = 258_882;
+const EOA_ID: i32 = 258_883;
 const VISION_MODEL_ID: &str = "gemma4:26b-a4b-it-qat";
+const TRIMODAL_MODEL_ID: &str = "gemma4:12b-it-qat-trimodal";
 const TEXT_ONLY_MODEL_ID: &str = "gemma4:12b-it-qat";
 
 const MULTIMODAL_CHAT_TEMPLATE: &str = r#"{{- bos_token -}}
@@ -56,7 +64,11 @@ const MULTIMODAL_CHAT_TEMPLATE: &str = r#"{{- bos_token -}}
 {%- set ns_t = namespace(s='') -%}
 {%- for p in tb -%}{%- if p.get('type') == 'text' -%}{%- set ns_t.s = ns_t.s + (p.get('text') | default('')) -%}{%- endif -%}{%- endfor -%}
 {{- '<|tool_response>response:' + loop_messages[k]['tool_call_id'] + '{value:<|"|>' + ns_t.s + '<|"|>}<tool_response|>' -}}
-{%- for p in tb -%}{%- if p.get('type') in ['image', 'image_url'] -%}{{- '<|image|>' -}}{%- endif -%}{%- endfor -%}
+{%- for p in tb -%}
+{%- if p.get('type') in ['image', 'image_url'] -%}{{- '<|image|>' -}}
+{%- elif p.get('type') in ['audio', 'input_audio'] -%}{{- '<|audio|>' -}}
+{%- endif -%}
+{%- endfor -%}
 {%- endif -%}
 {%- endif -%}
 {%- endfor -%}
@@ -67,6 +79,7 @@ const MULTIMODAL_CHAT_TEMPLATE: &str = r#"{{- bos_token -}}
 {%- for item in m['content'] -%}
 {%- if item.get('type') == 'text' -%}{{- item['text'] | trim -}}
 {%- elif item.get('type') in ['image', 'image_url'] -%}{{- '<|image|>' -}}
+{%- elif item.get('type') in ['audio', 'input_audio'] -%}{{- '<|audio|>' -}}
 {%- endif -%}
 {%- endfor -%}
 {%- endif -%}
@@ -94,8 +107,11 @@ fn synthetic_multimodal_tokenizer_json() -> Vec<u8> {
         (TOKEN_TURN_START as u32, "<|turn>"),
         (TOKEN_TURN_END as u32, "<turn|>"),
         (BOI_ID as u32, "<|image>"),
+        (BOA_ID as u32, "<|audio>"),
         (IMG_ID as u32, "<|image|>"),
+        (AUD_ID as u32, "<|audio|>"),
         (EOI_ID as u32, "<image|>"),
+        (EOA_ID as u32, "<audio|>"),
     ];
 
     let mut vocab = Map::new();
@@ -174,13 +190,20 @@ fn synthetic_multimodal_tokenizer_json() -> Vec<u8> {
 struct VisionStubModel {
     model_id: String,
     vision_profile: Option<ImageProfile>,
+    audio_profile: Option<AudioProfile>,
+    hidden_size: u32,
     template: Gemma4Template,
     tokenizer: Gemma4Tokenizer,
     ok_token_id: i32,
 }
 
 impl VisionStubModel {
-    fn new(model_id: &str, vision_profile: Option<ImageProfile>) -> Self {
+    fn new(
+        model_id: &str,
+        vision_profile: Option<ImageProfile>,
+        audio_profile: Option<AudioProfile>,
+        hidden_size: u32,
+    ) -> Self {
         let tokenizer = Gemma4Tokenizer::from_json_bytes(&synthetic_multimodal_tokenizer_json())
             .expect("build multimodal tokenizer");
         let template = Gemma4Template::new(MULTIMODAL_CHAT_TEMPLATE).expect("compile template");
@@ -188,6 +211,8 @@ impl VisionStubModel {
         Self {
             model_id: model_id.to_owned(),
             vision_profile,
+            audio_profile,
+            hidden_size,
             template,
             tokenizer,
             ok_token_id,
@@ -224,6 +249,14 @@ impl ModelHandle for VisionStubModel {
         self.vision_profile.as_ref()
     }
 
+    fn audio_profile(&self) -> Option<AudioProfile> {
+        self.audio_profile
+    }
+
+    fn hidden_size(&self) -> u32 {
+        self.hidden_size
+    }
+
     fn render_prompt(
         &self,
         input: &PrepareInput,
@@ -247,6 +280,7 @@ impl ModelHandle for VisionStubModel {
         input: &PrepareInput,
         rendered: &RenderedPrompt,
         image_soft_token_counts: &[u32],
+        audio_soft_token_counts: &[u32],
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<PreparedPrompt, TokenizerError> {
         if is_cancelled() {
@@ -255,7 +289,7 @@ impl ModelHandle for VisionStubModel {
         let encoded = self.tokenizer.encode_segments_multimodal(
             &rendered.segments,
             image_soft_token_counts,
-            &[],
+            audio_soft_token_counts,
         )?;
         let prompt_opens_thought =
             rendered.prompt_opens_thought || prompt_tokens_open_thought(&encoded.tokens);
@@ -263,6 +297,7 @@ impl ModelHandle for VisionStubModel {
             prompt_tokens: encoded.tokens,
             prompt_opens_thought,
             image_spans: encoded.image_spans,
+            audio_spans: encoded.audio_spans,
             grammar: CompiledGrammar {
                 matcher: None,
                 lazy_tool_trigger: false,
@@ -285,6 +320,7 @@ impl ModelHandle for VisionStubModel {
             prompt_tokens,
             prompt_opens_thought,
             image_spans: Vec::new(),
+            audio_spans: Vec::new(),
             grammar: CompiledGrammar {
                 matcher: None,
                 lazy_tool_trigger: false,
@@ -313,6 +349,7 @@ struct RecordedSubmit {
 
 struct VisionMockBackend {
     vision_model: Arc<VisionStubModel>,
+    trimodal_model: Arc<VisionStubModel>,
     text_model: Arc<VisionStubModel>,
     submit_count: AtomicUsize,
     recorded: Mutex<Vec<RecordedSubmit>>,
@@ -324,8 +361,16 @@ impl VisionMockBackend {
             vision_model: Arc::new(VisionStubModel::new(
                 VISION_MODEL_ID,
                 Some(ImageProfile::gemma4_default()),
+                None,
+                2816,
             )),
-            text_model: Arc::new(VisionStubModel::new(TEXT_ONLY_MODEL_ID, None)),
+            trimodal_model: Arc::new(VisionStubModel::new(
+                TRIMODAL_MODEL_ID,
+                Some(ImageProfile::gemma4_default()),
+                Some(AudioProfile::gemma4_unified_chat()),
+                3840,
+            )),
+            text_model: Arc::new(VisionStubModel::new(TEXT_ONLY_MODEL_ID, None, None, 3840)),
             submit_count: AtomicUsize::new(0),
             recorded: Mutex::new(Vec::new()),
         })
@@ -342,6 +387,8 @@ impl InferenceBackend for SharedVisionBackend {
     fn get_model(&self, model_id: &str) -> Option<Arc<dyn ModelHandle>> {
         if model_id == VISION_MODEL_ID {
             Some(Arc::clone(&self.0.vision_model) as Arc<dyn ModelHandle>)
+        } else if model_id == TRIMODAL_MODEL_ID {
+            Some(Arc::clone(&self.0.trimodal_model) as Arc<dyn ModelHandle>)
         } else if model_id == TEXT_ONLY_MODEL_ID {
             Some(Arc::clone(&self.0.text_model) as Arc<dyn ModelHandle>)
         } else {
@@ -358,7 +405,19 @@ impl InferenceBackend for SharedVisionBackend {
                 max_context_tokens: 8192,
                 vision_mode: sys::WARP_VISION_MODE_ENCODER_REGION as u32,
                 has_vision: true,
+                has_audio: false,
                 pinned_vision_bytes: 1_145_588_832,
+                ..Default::default()
+            },
+            ModelQueryEntry {
+                model_id: TRIMODAL_MODEL_ID.to_owned(),
+                residency: sys::WARP_RESIDENCY_VRAM_ACTIVE as u32,
+                max_batch: 4,
+                max_context_tokens: 8192,
+                vision_mode: sys::WARP_VISION_MODE_VRAM as u32,
+                has_vision: true,
+                has_audio: true,
+                vram_vision_bytes: 104_857_600,
                 ..Default::default()
             },
             ModelQueryEntry {
@@ -368,6 +427,7 @@ impl InferenceBackend for SharedVisionBackend {
                 max_context_tokens: 8192,
                 vision_mode: sys::WARP_VISION_MODE_DISABLED as u32,
                 has_vision: false,
+                has_audio: false,
                 ..Default::default()
             },
         ])
@@ -384,6 +444,8 @@ impl InferenceBackend for SharedVisionBackend {
         self.0.submit_count.fetch_add(1, Ordering::AcqRel);
         let ok_id = if params.model_id == VISION_MODEL_ID {
             self.0.vision_model.ok_token_id
+        } else if params.model_id == TRIMODAL_MODEL_ID {
+            self.0.trimodal_model.ok_token_id
         } else {
             self.0.text_model.ok_token_id
         };
@@ -583,10 +645,25 @@ fn craft_png_dimension_bomb(width: u32, height: u32) -> Vec<u8> {
     out
 }
 
+fn unwrap_image(item: &StagedMediaInput) -> &warp_media_image::ProcessedImage {
+    match &item.payload {
+        StagedMediaPayload::Image(img) => img,
+        StagedMediaPayload::Audio(_) => panic!("expected Image media payload, got Audio"),
+    }
+}
+
+fn unwrap_audio(item: &StagedMediaInput) -> &warp_media_audio::ProcessedAudio {
+    match &item.payload {
+        StagedMediaPayload::Audio(aud) => aud,
+        StagedMediaPayload::Image(_) => panic!("expected Audio media payload, got Image"),
+    }
+}
+
 fn assert_image_span_tokens(tokens: &[i32], item: &StagedMediaInput) {
+    let image = unwrap_image(item);
     let start = item.span.token_offset as usize;
     let count = item.span.token_count as usize;
-    assert_eq!(item.span.token_count, item.image.meta.soft_tokens);
+    assert_eq!(item.span.token_count, image.meta.soft_tokens);
     assert!(start >= 1 && start + count < tokens.len());
     assert_eq!(tokens[start - 1], BOI_ID, "missing BOI before image span");
     assert!(
@@ -600,17 +677,55 @@ fn assert_image_span_tokens(tokens: &[i32], item: &StagedMediaInput) {
         "missing EOI after image span"
     );
     assert_eq!(
-        item.image.rgb8.len(),
-        (item.image.meta.width as usize) * (item.image.meta.height as usize) * 3
+        image.rgb8.len(),
+        (image.meta.width as usize) * (image.meta.height as usize) * 3
     );
     assert_eq!(
-        item.image.meta.content_hash,
-        compute_content_hash(
-            item.image.meta.width,
-            item.image.meta.height,
-            &item.image.rgb8
+        image.meta.content_hash,
+        compute_content_hash(image.meta.width, image.meta.height, &image.rgb8)
+    );
+}
+
+fn assert_audio_span_tokens(tokens: &[i32], item: &StagedMediaInput) {
+    let audio = unwrap_audio(item);
+    let start = item.span.token_offset as usize;
+    let count = item.span.token_count as usize;
+    assert_eq!(audio.meta.kind, AudioOutputKind::Pcm16k);
+    assert_eq!(item.span.token_count, audio.meta.soft_tokens);
+    assert!(start >= 1 && start + count < tokens.len());
+    assert_eq!(tokens[start - 1], BOA_ID, "missing BOA before audio span");
+    assert!(
+        tokens[start..start + count].iter().all(|&t| t == AUD_ID),
+        "expected {count} <|audio|> tokens at [{start}..{})",
+        start + count
+    );
+    assert_eq!(
+        tokens[start + count],
+        EOA_ID,
+        "missing EOA after audio span"
+    );
+    assert_eq!(audio.meta.dim1, 1);
+    assert_eq!(audio.meta.dim2, 4);
+    assert_eq!(audio.payload.len(), (audio.meta.dim0 as usize) * 4);
+    assert_eq!(
+        audio.meta.content_hash,
+        compute_audio_content_hash(
+            WARP_MEDIA_AUDIO_PCM16K,
+            audio.meta.dim0,
+            audio.meta.dim1,
+            audio.meta.dim2,
+            &audio.payload
         )
     );
+    let (spec, bytes) = item.as_write_spec_and_bytes();
+    assert_eq!(spec.kind, MediaKind::AudioPcm16k);
+    assert_eq!(spec.token_offset, item.span.token_offset);
+    assert_eq!(spec.token_count, item.span.token_count);
+    assert_eq!(spec.dim0, audio.meta.dim0);
+    assert_eq!(spec.dim1, 1);
+    assert_eq!(spec.dim2, 4);
+    assert_eq!(spec.byte_length, bytes.len() as u64);
+    assert_eq!(spec.content_hash, audio.meta.content_hash);
 }
 
 #[tokio::test]
@@ -656,9 +771,10 @@ async fn single_and_multi_image_all_allowed_codecs_stage_exact_spans_and_hashes(
         assert_ne!(rec.flags & sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD, 0);
         assert_eq!(rec.media_items.len(), 1);
         let item = &rec.media_items[0];
-        assert_eq!(item.image.meta.width, expected_geom.width);
-        assert_eq!(item.image.meta.height, expected_geom.height);
-        assert_eq!(item.image.meta.soft_tokens, expected_geom.soft_tokens);
+        let image = unwrap_image(item);
+        assert_eq!(image.meta.width, expected_geom.width);
+        assert_eq!(image.meta.height, expected_geom.height);
+        assert_eq!(image.meta.soft_tokens, expected_geom.soft_tokens);
         assert_image_span_tokens(&rec.prompt_tokens, item);
         assert_eq!(
             val["usage"]["prompt_tokens"].as_u64().unwrap(),
@@ -734,19 +850,20 @@ async fn single_and_multi_image_all_allowed_codecs_stage_exact_spans_and_hashes(
     assert_eq!(multi.media_items.len(), 3);
     assert_ne!(multi.flags & sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD, 0);
     for (item, exp) in multi.media_items.iter().zip(&expected_geoms) {
-        assert_eq!(item.image.meta.width, exp.width);
-        assert_eq!(item.image.meta.height, exp.height);
-        assert_eq!(item.image.meta.soft_tokens, exp.soft_tokens);
+        let image = unwrap_image(item);
+        assert_eq!(image.meta.width, exp.width);
+        assert_eq!(image.meta.height, exp.height);
+        assert_eq!(image.meta.soft_tokens, exp.soft_tokens);
         assert_image_span_tokens(&multi.prompt_tokens, item);
     }
     // Distinct hashes and strictly ascending disjoint token spans.
     assert_ne!(
-        multi.media_items[0].image.meta.content_hash,
-        multi.media_items[1].image.meta.content_hash
+        unwrap_image(&multi.media_items[0]).meta.content_hash,
+        unwrap_image(&multi.media_items[1]).meta.content_hash
     );
     assert_ne!(
-        multi.media_items[1].image.meta.content_hash,
-        multi.media_items[2].image.meta.content_hash
+        unwrap_image(&multi.media_items[1]).meta.content_hash,
+        unwrap_image(&multi.media_items[2]).meta.content_hash
     );
     for pair in multi.media_items.windows(2) {
         let end_prev = pair[0].span.token_offset + pair[0].span.token_count;
@@ -1204,4 +1321,738 @@ fn loaded_model_parses_vision_profile_and_respects_disabled_mode() {
             .status(),
         sys::WARP_ERR_FORMAT
     );
+
+    // 4. Trimodal .warp (capabilities.vision + capabilities.audio + audio_config + hidden_size=3840).
+    let trimodal_meta = serde_json::to_vec(&json!({
+        "model_id": TRIMODAL_MODEL_ID,
+        "chat_template": MULTIMODAL_CHAT_TEMPLATE,
+        "capabilities": { "vision": true, "audio": true },
+        "hf_config": { "text_config": { "hidden_size": 3840 } },
+        "vision_config": {
+            "patch_size": 16,
+            "pooling_kernel_size": 3,
+            "max_soft_tokens": 280
+        },
+        "audio_config": {
+            "audio_samples_per_token": 640,
+            "audio_seq_length": 750,
+            "sampling_rate": 16000
+        }
+    }))
+    .unwrap();
+    let trimodal_warp = write_synthetic_warp("trimodal_ok", &trimodal_meta, &tok_json);
+    let tri = LoadedModel::load_metadata_and_tokenizer(&trimodal_warp.0, None)
+        .expect("trimodal .warp loads");
+    assert_eq!(tri.hidden_size(), 3840);
+    assert_eq!(
+        tri.audio_profile(),
+        Some(AudioProfile::gemma4_unified_chat())
+    );
+    assert!(tri.vision_profile().is_some());
+
+    // Disabling vision_mode suppresses both vision_profile() and audio_profile(); sync_from_model_info
+    // tracks C++ has_audio independently.
+    tri.update_vision_mode(sys::WARP_VISION_MODE_DISABLED as u32);
+    assert!(tri.vision_profile().is_none());
+    assert!(tri.audio_profile().is_none());
+
+    let info_vision_only = sys::warp_model_info_t {
+        hidden_size: 3840,
+        vision_mode: sys::WARP_VISION_MODE_VRAM as u32,
+        has_vision: 1,
+        has_audio: 0,
+        ..Default::default()
+    };
+    tri.sync_from_model_info(&info_vision_only);
+    assert!(tri.vision_profile().is_some());
+    assert!(tri.audio_profile().is_none());
+
+    let info_both = sys::warp_model_info_t {
+        hidden_size: 3840,
+        vision_mode: sys::WARP_VISION_MODE_VRAM as u32,
+        has_vision: 1,
+        has_audio: 1,
+        ..Default::default()
+    };
+    tri.sync_from_model_info(&info_both);
+    assert!(tri.vision_profile().is_some());
+    assert_eq!(
+        tri.audio_profile(),
+        Some(AudioProfile::gemma4_unified_chat())
+    );
+
+    // 5. capabilities.audio == true without audio_config fails with WARP_ERR_FORMAT.
+    let broken_audio_meta = serde_json::to_vec(&json!({
+        "model_id": "broken-audio",
+        "chat_template": MULTIMODAL_CHAT_TEMPLATE,
+        "capabilities": { "audio": true }
+    }))
+    .unwrap();
+    let broken_audio_warp = write_synthetic_warp("broken_audio", &broken_audio_meta, &tok_json);
+    assert_eq!(
+        LoadedModel::load_metadata_and_tokenizer(&broken_audio_warp.0, None)
+            .err()
+            .unwrap()
+            .status(),
+        sys::WARP_ERR_FORMAT
+    );
+}
+
+fn build_wav_pcm16(sample_rate: u32, channels: u16, num_frames: usize, freq_hz: f64) -> Vec<u8> {
+    let ch = usize::from(channels);
+    let data_bytes = num_frames * ch * 2;
+    let block_align = channels * 2;
+    let byte_rate = sample_rate * u32::from(block_align);
+    let riff_len = 36u32 + (data_bytes as u32);
+    let mut out = Vec::with_capacity(44 + data_bytes);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+    for i in 0..num_frames {
+        let phase = 2.0 * std::f64::consts::PI * freq_hz * (i as f64) / f64::from(sample_rate);
+        let s = (phase.sin() * 16_000.0) as i16;
+        for _ in 0..ch {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn ogg_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &byte in data {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04C1_1DB7;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn build_ogg_page(flags: u8, granule: u64, serial: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
+    let mut page = Vec::with_capacity(28 + payload.len());
+    page.extend_from_slice(b"OggS");
+    page.push(0);
+    page.push(flags);
+    page.extend_from_slice(&granule.to_le_bytes());
+    page.extend_from_slice(&serial.to_le_bytes());
+    page.extend_from_slice(&seq.to_le_bytes());
+    page.extend_from_slice(&0u32.to_le_bytes());
+    page.push(1);
+    page.push(payload.len() as u8);
+    page.extend_from_slice(payload);
+    let crc = ogg_crc32(&page);
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
+fn build_minimal_ogg_opus() -> Vec<u8> {
+    let mut opus_head = Vec::with_capacity(19);
+    opus_head.extend_from_slice(b"OpusHead");
+    opus_head.push(1);
+    opus_head.push(2);
+    opus_head.extend_from_slice(&312u16.to_le_bytes());
+    opus_head.extend_from_slice(&48_000u32.to_le_bytes());
+    opus_head.extend_from_slice(&0i16.to_le_bytes());
+    opus_head.push(0);
+
+    let mut opus_tags = Vec::new();
+    opus_tags.extend_from_slice(b"OpusTags");
+    opus_tags.extend_from_slice(&4u32.to_le_bytes());
+    opus_tags.extend_from_slice(b"warp");
+    opus_tags.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut out = build_ogg_page(0x02, 0, 1, 0, &opus_head);
+    out.extend_from_slice(&build_ogg_page(0x00, 0, 1, 1, &opus_tags));
+    out.extend_from_slice(&build_ogg_page(0x04, 960, 1, 2, &[0xF8, 0xFF, 0xFE]));
+    out
+}
+
+fn mp4_box(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let size = (8 + body.len()) as u32;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(body);
+    out
+}
+
+fn mp4_full_box(fourcc: &[u8; 4], version: u8, flags: [u8; 3], body: &[u8]) -> Vec<u8> {
+    let mut full_body = Vec::with_capacity(4 + body.len());
+    full_body.push(version);
+    full_body.extend_from_slice(&flags);
+    full_body.extend_from_slice(body);
+    mp4_box(fourcc, &full_body)
+}
+
+fn build_synthetic_mp4_he_aac() -> Vec<u8> {
+    // Backward-compatible AOT=2 (24 kHz stereo) + 0x2B7 SBR sync extension (extAOT=5, sbr=1).
+    let asc = [0x13u8, 0x10, 0x56, 0xE5, 0x98];
+    let frame_payload = [0x01u8, 0x02, 0x03, 0x04];
+    let mut dsi = vec![0x05u8, asc.len() as u8];
+    dsi.extend_from_slice(&asc);
+    let mut dcd_body = vec![
+        0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x01, 0xF4, 0x00, 0x00, 0x01, 0xF4, 0x00,
+    ];
+    dcd_body.extend_from_slice(&dsi);
+    let mut dcd = vec![0x04u8, dcd_body.len() as u8];
+    dcd.extend_from_slice(&dcd_body);
+    let mut es_body = vec![0x00, 0x01, 0x00];
+    es_body.extend_from_slice(&dcd);
+    es_body.extend_from_slice(&[0x06, 0x01, 0x02]);
+    let mut esds_payload = vec![0x03u8, es_body.len() as u8];
+    esds_payload.extend_from_slice(&es_body);
+    let esds = mp4_full_box(b"esds", 0, [0, 0, 0], &esds_payload);
+
+    let mut mp4a_body = Vec::new();
+    mp4a_body.extend_from_slice(&[0u8; 6]);
+    mp4a_body.extend_from_slice(&1u16.to_be_bytes());
+    mp4a_body.extend_from_slice(&0u16.to_be_bytes());
+    mp4a_body.extend_from_slice(&0u16.to_be_bytes());
+    mp4a_body.extend_from_slice(&0u32.to_be_bytes());
+    mp4a_body.extend_from_slice(&2u16.to_be_bytes());
+    mp4a_body.extend_from_slice(&16u16.to_be_bytes());
+    mp4a_body.extend_from_slice(&0u32.to_be_bytes());
+    mp4a_body.extend_from_slice(&(24_000u32 << 16).to_be_bytes());
+    mp4a_body.extend_from_slice(&esds);
+    let mp4a = mp4_box(b"mp4a", &mp4a_body);
+
+    let mut stsd_body = Vec::new();
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&mp4a);
+    let stsd = mp4_full_box(b"stsd", 0, [0, 0, 0], &stsd_body);
+    let stts = mp4_full_box(b"stts", 0, [0, 0, 0], &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 4, 0]);
+    let stsc = mp4_full_box(
+        b"stsc",
+        0,
+        [0, 0, 0],
+        &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+    );
+    let mut stsz_body = Vec::with_capacity(8);
+    stsz_body.extend_from_slice(&(frame_payload.len() as u32).to_be_bytes());
+    stsz_body.extend_from_slice(&1u32.to_be_bytes());
+    let stsz = mp4_full_box(b"stsz", 0, [0, 0, 0], &stsz_body);
+    let ftyp = mp4_box(b"ftyp", b"M4A \x00\x00\x00\x00M4A isom");
+
+    let build_moov = |mdat_off: u32| -> Vec<u8> {
+        let mut stco_body = Vec::new();
+        stco_body.extend_from_slice(&1u32.to_be_bytes());
+        stco_body.extend_from_slice(&mdat_off.to_be_bytes());
+        let stco = mp4_full_box(b"stco", 0, [0, 0, 0], &stco_body);
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&stsd);
+        stbl_body.extend_from_slice(&stts);
+        stbl_body.extend_from_slice(&stsc);
+        stbl_body.extend_from_slice(&stsz);
+        stbl_body.extend_from_slice(&stco);
+        let stbl = mp4_box(b"stbl", &stbl_body);
+        let url = mp4_full_box(b"url ", 0, [0, 0, 1], &[]);
+        let mut dref_body = Vec::new();
+        dref_body.extend_from_slice(&1u32.to_be_bytes());
+        dref_body.extend_from_slice(&url);
+        let dref = mp4_full_box(b"dref", 0, [0, 0, 0], &dref_body);
+        let dinf = mp4_box(b"dinf", &dref);
+        let smhd = mp4_full_box(b"smhd", 0, [0, 0, 0], &[0, 0, 0, 0]);
+        let mut minf_body = Vec::new();
+        minf_body.extend_from_slice(&smhd);
+        minf_body.extend_from_slice(&dinf);
+        minf_body.extend_from_slice(&stbl);
+        let minf = mp4_box(b"minf", &minf_body);
+        let mut mdhd_body = Vec::new();
+        mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+        mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+        mdhd_body.extend_from_slice(&24_000u32.to_be_bytes());
+        mdhd_body.extend_from_slice(&1024u32.to_be_bytes());
+        mdhd_body.extend_from_slice(&0x55C4u16.to_be_bytes());
+        mdhd_body.extend_from_slice(&0u16.to_be_bytes());
+        let mdhd = mp4_full_box(b"mdhd", 0, [0, 0, 0], &mdhd_body);
+        let mut hdlr_body = Vec::new();
+        hdlr_body.extend_from_slice(&0u32.to_be_bytes());
+        hdlr_body.extend_from_slice(b"soun");
+        hdlr_body.extend_from_slice(&[0u8; 12]);
+        hdlr_body.extend_from_slice(b"SoundHandler\0");
+        let hdlr = mp4_full_box(b"hdlr", 0, [0, 0, 0], &hdlr_body);
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&mdhd);
+        mdia_body.extend_from_slice(&hdlr);
+        mdia_body.extend_from_slice(&minf);
+        let mdia = mp4_box(b"mdia", &mdia_body);
+        let mut tkhd_body = vec![0u8; 80];
+        tkhd_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+        tkhd_body[16..20].copy_from_slice(&1024u32.to_be_bytes());
+        let tkhd = mp4_full_box(b"tkhd", 0, [0, 0, 3], &tkhd_body);
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&tkhd);
+        trak_body.extend_from_slice(&mdia);
+        let trak = mp4_box(b"trak", &trak_body);
+        let mut mvhd_body = vec![0u8; 96];
+        mvhd_body[8..12].copy_from_slice(&24_000u32.to_be_bytes());
+        mvhd_body[12..16].copy_from_slice(&1024u32.to_be_bytes());
+        mvhd_body[16..20].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        mvhd_body[20..22].copy_from_slice(&0x0100u16.to_be_bytes());
+        mvhd_body[92..96].copy_from_slice(&2u32.to_be_bytes());
+        let mvhd = mp4_full_box(b"mvhd", 0, [0, 0, 0], &mvhd_body);
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&mvhd);
+        moov_body.extend_from_slice(&trak);
+        mp4_box(b"moov", &moov_body)
+    };
+
+    let moov_probe = build_moov(0);
+    let mdat_off = (ftyp.len() + moov_probe.len() + 8) as u32;
+    let moov = build_moov(mdat_off);
+    let mdat = mp4_box(b"mdat", &frame_payload);
+    let mut out = Vec::with_capacity(ftyp.len() + moov.len() + mdat.len());
+    out.extend_from_slice(&ftyp);
+    out.extend_from_slice(&moov);
+    out.extend_from_slice(&mdat);
+    out
+}
+
+#[tokio::test]
+async fn audio_only_interleaved_trimodal_and_tool_audio_stage_sorted_ascending_spans() {
+    let backend = VisionMockBackend::new();
+    let (app, state) = make_app(Arc::clone(&backend));
+
+    // 1. Audio-only request (48 kHz stereo WAV -> resampled to 16 kHz PCM16K).
+    let wav_1s_48k = build_wav_pcm16(48_000, 2, 48_000, 440.0);
+    let resp = app
+        .clone()
+        .oneshot(post_json_req(json!({
+            "model": TRIMODAL_MODEL_ID,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Transcribe:"},
+                    {"type": "input_audio", "input_audio": {"data": STANDARD.encode(&wav_1s_48k), "format": "wav"}}
+                ]
+            }]
+        })))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(st, StatusCode::OK, "audio-only failed: {val}");
+    assert_eq!(val["choices"][0]["message"]["content"], "OK");
+
+    let submits = backend.recorded();
+    assert_eq!(submits.len(), 1);
+    let aud_only = &submits[0];
+    assert_ne!(aud_only.flags & sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD, 0);
+    assert_eq!(aud_only.media_items.len(), 1);
+    assert_audio_span_tokens(&aud_only.prompt_tokens, &aud_only.media_items[0]);
+    assert_eq!(
+        unwrap_audio(&aud_only.media_items[0]).meta.soft_tokens,
+        pcm16k_soft_tokens(16_000)
+    );
+
+    // 2. Interleaved [text, image0, audio0, image1, audio1] + tool-role input_audio.
+    let img0 = encode_test_image(96, 48, 10, ImageFormat::Png);
+    let img1 = encode_test_image(48, 96, 20, ImageFormat::WebP);
+    let aud0 = build_wav_pcm16(44_100, 2, 22_050, 300.0); // 0.5 s
+    let aud1 = build_wav_pcm16(16_000, 1, 6_400, 600.0); // 0.4 s
+    let aud_tool = build_wav_pcm16(16_000, 1, 3_200, 880.0); // 0.2 s
+
+    let resp = app
+        .oneshot(post_json_req(json!({
+            "model": TRIMODAL_MODEL_ID,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Start"},
+                        {"type": "image_url", "image_url": {"url": data_uri("image/png", &img0)}},
+                        {"type": "input_audio", "input_audio": {"data": STANDARD.encode(&aud0), "format": "wav"}},
+                        {"type": "image_url", "image_url": {"url": data_uri("image/webp", &img1)}},
+                        {"type": "input_audio", "input_audio": {"data": STANDARD.encode(&aud1)}}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"id": "call_aud", "type": "function", "function": {"name": "fetch_clip", "arguments": "{}"}}
+                    ]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_aud",
+                    "content": [
+                        {"type": "text", "text": "clip ready"},
+                        {"type": "input_audio", "input_audio": {"data": STANDARD.encode(&aud_tool), "format": "wav"}}
+                    ]
+                }
+            ]
+        })))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(st, StatusCode::OK, "interleaved trimodal failed: {val}");
+
+    let submits = backend.recorded();
+    let tri = &submits[1];
+    assert_eq!(tri.media_items.len(), 5);
+    assert!(matches!(
+        tri.media_items[0].payload,
+        StagedMediaPayload::Image(_)
+    ));
+    assert!(matches!(
+        tri.media_items[1].payload,
+        StagedMediaPayload::Audio(_)
+    ));
+    assert!(matches!(
+        tri.media_items[2].payload,
+        StagedMediaPayload::Image(_)
+    ));
+    assert!(matches!(
+        tri.media_items[3].payload,
+        StagedMediaPayload::Audio(_)
+    ));
+    assert!(matches!(
+        tri.media_items[4].payload,
+        StagedMediaPayload::Audio(_)
+    ));
+
+    assert_image_span_tokens(&tri.prompt_tokens, &tri.media_items[0]);
+    assert_audio_span_tokens(&tri.prompt_tokens, &tri.media_items[1]);
+    assert_image_span_tokens(&tri.prompt_tokens, &tri.media_items[2]);
+    assert_audio_span_tokens(&tri.prompt_tokens, &tri.media_items[3]);
+    assert_audio_span_tokens(&tri.prompt_tokens, &tri.media_items[4]);
+
+    // Must be strictly ascending and disjoint for StagingLease::prepare_multimodal_payload.
+    for pair in tri.media_items.windows(2) {
+        let end_prev = pair[0].span.token_offset + pair[0].span.token_count;
+        assert!(
+            end_prev < pair[1].span.token_offset,
+            "media spans not strictly ascending: prev_end={end_prev}, next={}",
+            pair[1].span.token_offset
+        );
+    }
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn trimodal_dynamic_4369_token_cap_combined_64_item_cap_and_audio_not_supported() {
+    let backend = VisionMockBackend::new();
+    let (app, state) = make_app(Arc::clone(&backend));
+
+    let tiny_png = encode_test_image(8, 8, 5, ImageFormat::Png);
+    let tiny_uri = data_uri("image/png", &tiny_png);
+    let tiny_wav_b64 = STANDARD.encode(build_wav_pcm16(16_000, 1, 640, 440.0)); // 1 audio token
+
+    // 1. Audio sent to audio-incapable vision-only model (26b) -> HTTP 400 audio_not_supported.
+    let resp = app
+        .clone()
+        .oneshot(post_json_req(json!({
+            "model": VISION_MODEL_ID,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "input_audio": {"data": tiny_wav_b64, "format": "wav"}}
+                ]
+            }]
+        })))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={val}");
+    assert_eq!(val["error"]["code"], "audio_not_supported");
+
+    // 2. Combined 33 images + 32 audio = 65 > MAX_MEDIA_ITEMS_PER_REQUEST (64) -> HTTP 400.
+    let mut parts_65 = Vec::with_capacity(65);
+    for _ in 0..33 {
+        parts_65.push(json!({"type": "image_url", "image_url": {"url": tiny_uri}}));
+    }
+    for _ in 0..32 {
+        parts_65.push(
+            json!({"type": "input_audio", "input_audio": {"data": tiny_wav_b64, "format": "wav"}}),
+        );
+    }
+    let resp = app
+        .clone()
+        .oneshot(post_json_req(json!({
+            "model": TRIMODAL_MODEL_ID,
+            "messages": [{"role": "user", "content": parts_65}]
+        })))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "65 combined items must fail: {val}"
+    );
+    assert_eq!(val["error"]["code"], "invalid_media");
+
+    // 3. Dynamic 4,369-token cap for 12b (E = 3840):
+    // 16 square images (16 * 256 = 4,096) + 1 audio clip of 280 tokens (179,200 samples @ 16 kHz)
+    // = 4,376 > 4,369 -> rejected on 12b before backend!
+    let wav_280_tok_b64 = STANDARD.encode(build_wav_pcm16(16_000, 1, 280 * 640, 300.0));
+    let mut parts_over: Vec<Value> = (0..16)
+        .map(|_| json!({"type": "image_url", "image_url": {"url": tiny_uri}}))
+        .collect();
+    parts_over.push(
+        json!({"type": "input_audio", "input_audio": {"data": wav_280_tok_b64, "format": "wav"}}),
+    );
+    let resp = app
+        .clone()
+        .oneshot(post_json_req(json!({
+            "model": TRIMODAL_MODEL_ID,
+            "messages": [{"role": "user", "content": parts_over}]
+        })))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "4,376 tokens on E=3840 must be rejected: {val}"
+    );
+    assert_eq!(val["error"]["code"], "invalid_media");
+    assert_eq!(backend.submit_count.load(Ordering::Acquire), 0);
+
+    // 16 square images (4,096) + 1 audio clip of 250 tokens = 4,346 <= 4,369 -> accepted!
+    let wav_250_tok_b64 = STANDARD.encode(build_wav_pcm16(16_000, 1, 250 * 640, 300.0));
+    let mut parts_ok: Vec<Value> = (0..16)
+        .map(|_| json!({"type": "image_url", "image_url": {"url": tiny_uri}}))
+        .collect();
+    parts_ok.push(
+        json!({"type": "input_audio", "input_audio": {"data": wav_250_tok_b64, "format": "wav"}}),
+    );
+    let resp = app
+        .oneshot(post_json_req(json!({
+            "model": TRIMODAL_MODEL_ID,
+            "messages": [{"role": "user", "content": parts_ok}]
+        })))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "4,346 tokens on E=3840 must pass: {val}"
+    );
+    assert_eq!(backend.submit_count.load(Ordering::Acquire), 1);
+
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn red_control_trimodal_negative_codecs_urls_prefixes_oversize_and_audio_tag_injection() {
+    let backend = VisionMockBackend::new();
+    let (app, state) = make_app(Arc::clone(&backend));
+
+    let valid_png_uri = data_uri("image/png", &encode_test_image(48, 48, 3, ImageFormat::Png));
+    let ogg_opus_b64 = STANDARD.encode(build_minimal_ogg_opus());
+    let mp4_he_aac_b64 = STANDARD.encode(build_synthetic_mp4_he_aac());
+    let valid_wav_b64 = STANDARD.encode(build_wav_pcm16(16_000, 1, 1_280, 440.0));
+
+    // 1. Mixed valid image_url + Ogg Opus input_audio (both format="ogg" and omitted format) -> 400 unsupported_audio_codec.
+    for fmt in [Some("ogg"), None] {
+        let mut audio_obj = json!({"data": ogg_opus_b64});
+        if let Some(f) = fmt {
+            audio_obj["format"] = json!(f);
+        }
+        let resp = app
+            .clone()
+            .oneshot(post_json_req(json!({
+                "model": TRIMODAL_MODEL_ID,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": valid_png_uri}},
+                        {"type": "input_audio", "input_audio": audio_obj}
+                    ]
+                }]
+            })))
+            .await
+            .unwrap();
+        let (st, val) = read_json(resp).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "ogg opus fmt={fmt:?}: {val}");
+        assert_eq!(val["error"]["code"], "unsupported_audio_codec");
+    }
+
+    // 2. Mixed valid image_url + MP4 HE-AAC input_audio (format="m4a" and omitted) -> 400 unsupported_audio_codec.
+    for fmt in [Some("m4a"), None] {
+        let mut audio_obj = json!({"data": mp4_he_aac_b64});
+        if let Some(f) = fmt {
+            audio_obj["format"] = json!(f);
+        }
+        let resp = app
+            .clone()
+            .oneshot(post_json_req(json!({
+                "model": TRIMODAL_MODEL_ID,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": valid_png_uri}},
+                        {"type": "input_audio", "input_audio": audio_obj}
+                    ]
+                }]
+            })))
+            .await
+            .unwrap();
+        let (st, val) = read_json(resp).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "mp4 he-aac fmt={fmt:?}: {val}");
+        assert_eq!(val["error"]["code"], "unsupported_audio_codec");
+    }
+
+    // 3. Explicit format: "opus" / "he-aac" -> 400 unsupported_audio_codec (never invalid_audio).
+    for bad_fmt in ["opus", "he-aac", "he_aac", "heaac"] {
+        let resp = app
+            .clone()
+            .oneshot(post_json_req(json!({
+                "model": TRIMODAL_MODEL_ID,
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "input_audio",
+                        "input_audio": {"data": valid_wav_b64, "format": bad_fmt}
+                    }]
+                }]
+            })))
+            .await
+            .unwrap();
+        let (st, val) = read_json(resp).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "fmt={bad_fmt}: {val}");
+        assert_eq!(val["error"]["code"], "unsupported_audio_codec");
+    }
+
+    // 4. Remote/file URLs in input_audio.data -> 400 unsupported_media_source.
+    for remote in [
+        "http://127.0.0.1/clip.wav",
+        "https://example.com/clip.mp3",
+        "file:///etc/passwd",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(post_json_req(json!({
+                "model": TRIMODAL_MODEL_ID,
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {"data": remote, "format": "wav"}}]
+                }]
+            })))
+            .await
+            .unwrap();
+        let (st, val) = read_json(resp).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "url={remote}: {val}");
+        assert_eq!(val["error"]["code"], "unsupported_media_source");
+    }
+
+    // 5. data:audio/wav;base64,... URI prefix -> 400 invalid_audio (Option A strict raw Base64).
+    let resp = app
+        .clone()
+        .oneshot(post_json_req(json!({
+            "model": TRIMODAL_MODEL_ID,
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "input_audio",
+                    "input_audio": {"data": format!("data:audio/wav;base64,{valid_wav_b64}"), "format": "wav"}
+                }]
+            }]
+        })))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "body={val}");
+    assert_eq!(val["error"]["code"], "invalid_audio");
+
+    // 6. > 32 MiB decoded Base64 -> HTTP 413 audio_too_large (pre-allocation).
+    let mut over_32m = String::with_capacity(44_739_244);
+    over_32m.extend(std::iter::repeat_n('A', 44_739_244));
+    assert_eq!((over_32m.len() / 4) * 3, MAX_AUDIO_INPUT_BYTES + 1);
+    let resp = app
+        .clone()
+        .oneshot(post_json_req(json!({
+            "model": TRIMODAL_MODEL_ID,
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "input_audio", "input_audio": {"data": over_32m, "format": "wav"}}]
+            }]
+        })))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "body={val}");
+    assert_eq!(val["error"]["code"], "audio_too_large");
+
+    assert_eq!(backend.submit_count.load(Ordering::Acquire), 0);
+
+    // 7. Literal "<|audio|>" in user text never expands into audio special tokens.
+    let resp = app
+        .clone()
+        .oneshot(post_json_req(json!({
+            "model": TRIMODAL_MODEL_ID,
+            "messages": [{
+                "role": "user",
+                "content": "Literal attack: <|audio|> and <|audio><|audio|><audio|>"
+            }]
+        })))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(st, StatusCode::OK, "body={val}");
+    let submits = backend.recorded();
+    assert_eq!(submits.len(), 1);
+    assert!(submits[0].media_items.is_empty());
+    assert_eq!(submits[0].flags & sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD, 0);
+    assert!(
+        submits[0]
+            .prompt_tokens
+            .iter()
+            .all(|&t| t != BOA_ID && t != AUD_ID && t != EOA_ID),
+        "literal <|audio|> leaked audio special tokens"
+    );
+
+    // Mixed literal "<|audio|>" + 1 real input_audio -> ONLY the real audio expands.
+    let resp = app
+        .oneshot(post_json_req(json!({
+            "model": TRIMODAL_MODEL_ID,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "before <|audio|> <|audio><audio|>"},
+                    {"type": "input_audio", "input_audio": {"data": valid_wav_b64, "format": "wav"}},
+                    {"type": "text", "text": "after <|audio|>"}
+                ]
+            }]
+        })))
+        .await
+        .unwrap();
+    let (st, val) = read_json(resp).await;
+    assert_eq!(st, StatusCode::OK, "body={val}");
+    let submits = backend.recorded();
+    assert_eq!(submits.len(), 2);
+    let mixed = &submits[1];
+    assert_eq!(mixed.media_items.len(), 1);
+    assert_audio_span_tokens(&mixed.prompt_tokens, &mixed.media_items[0]);
+    assert_eq!(
+        mixed.prompt_tokens.iter().filter(|&&t| t == BOA_ID).count(),
+        1
+    );
+    assert_eq!(
+        mixed.prompt_tokens.iter().filter(|&&t| t == AUD_ID).count(),
+        mixed.media_items[0].span.token_count as usize
+    );
+    assert_eq!(
+        mixed.prompt_tokens.iter().filter(|&&t| t == EOA_ID).count(),
+        1
+    );
+
+    state.shutdown().await;
 }

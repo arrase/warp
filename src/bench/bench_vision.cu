@@ -2,6 +2,7 @@
 #include "bench_gpu_common.cuh"
 #include "gemma4_vit/gemma4_vit.hpp"
 #include "l2_flush.hpp"
+#include "unified_embedder/unified_embedder.hpp"
 #include "warp.h"
 #include "warp/attn/attn.hpp"
 #include "warp/attn/attn_types.hpp"
@@ -41,6 +42,7 @@ namespace {
 
 using bench_detail::BenchSampleWindow;
 using bench_detail::CaseTelemetry;
+using bench_detail::compute_bw_mbu_pct;
 using bench_detail::cuda_check;
 using bench_detail::fill_bf16_device;
 using bench_detail::finalize_result_telemetry;
@@ -58,6 +60,7 @@ using bench_detail::ScopedDeviceMem;
 using bench_detail::warp_check;
 
 constexpr std::string_view kSuiteName = "vision";
+constexpr std::string_view kUnifiedSuiteName = "unified_embedder";
 
 constexpr size_t kBorrowPages = 180U;
 constexpr size_t kBorrowMoeTargetPages = 200U;
@@ -991,6 +994,476 @@ BenchResult run_vision_bench(const VisionBenchOptions& options) {
     benchmark_fa2_nonpaged_hd80(ctx, roofline, options, result.cases);
     benchmark_swa_hybrid_span(ctx, roofline, options, result.cases);
     benchmark_gemma4_vit_27l(ctx, roofline, opened, options, result.cases);
+
+    finalize_result_telemetry(result);
+    return result;
+}
+
+namespace {
+
+struct ScopedDisableTimingEvent {
+    cudaEvent_t event = nullptr;
+
+    ScopedDisableTimingEvent() {
+        cuda_check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming),
+                   "cudaEventCreateWithFlags(DisableTiming)");
+    }
+
+    ~ScopedDisableTimingEvent() noexcept {
+        if (event != nullptr) {
+            (void)cudaEventDestroy(event);
+        }
+    }
+
+    ScopedDisableTimingEvent(const ScopedDisableTimingEvent&) = delete;
+    ScopedDisableTimingEvent& operator=(const ScopedDisableTimingEvent&) = delete;
+    ScopedDisableTimingEvent(ScopedDisableTimingEvent&&) = delete;
+    ScopedDisableTimingEvent& operator=(ScopedDisableTimingEvent&&) = delete;
+};
+
+struct LoadedUnifiedSection {
+    encoders::unified_embedder::UnifiedEmbedderConfig vis_cfg{};
+    encoders::unified_embedder::UnifiedEmbedderConfig aud_cfg{};
+    ScopedDeviceMem d_weights;
+    encoders::unified_embedder::UnifiedVisionWeights vis_weights{};
+    encoders::unified_embedder::UnifiedAudioWeights aud_weights{};
+};
+
+[[nodiscard]] size_t require_unified_tensor(const WarpTensorIndex& index, std::string_view name,
+                                            uint64_t section_bytes,
+                                            std::span<const uint64_t> expected_shape) {
+    const WarpTensorDesc* desc = index.find(name);
+    if (desc == nullptr) {
+        throw BenchError(std::format("missing gemma4_unified tensor '{}' in tensors.index", name));
+    }
+    if (desc->section != kSectionGemma4Unified || desc->codec != WarpCodec::BF16) {
+        throw BenchError(
+            std::format("gemma4_unified tensor '{}' expected gemma4_unified/BF16", name));
+    }
+    if (desc->shape.size() != expected_shape.size() ||
+        !std::equal(desc->shape.begin(), desc->shape.end(), expected_shape.begin())) {
+        throw BenchError(std::format("gemma4_unified tensor '{}' shape mismatch", name));
+    }
+    uint64_t end_off = 0ULL;
+    if ((desc->data_offset % encoders::unified_embedder::kUnifiedAlignBytes) != 0ULL ||
+        !checked_add_u64(desc->data_offset, desc->data_size, end_off) || end_off > section_bytes) {
+        throw BenchError(
+            std::format("gemma4_unified tensor '{}' alignment/bounds violation", name));
+    }
+    return static_cast<size_t>(desc->data_offset);
+}
+
+[[nodiscard]] LoadedUnifiedSection load_unified_section_from_warp(const OpenedBenchWarp& opened) {
+    using namespace encoders::unified_embedder;
+
+    const SectionEntry* unified_sec = opened.file.find_section(kSectionGemma4Unified);
+    if (unified_sec == nullptr) {
+        throw BenchError(
+            ".warp file missing required 'gemma4_unified' section for --suite unified_embedder");
+    }
+
+    const std::string meta_text =
+        unwrap_result(opened.file.read_section_text("meta"), "read_section_text(meta)");
+    const nlohmann::json meta = nlohmann::json::parse(meta_text, nullptr, false);
+    if (meta.is_discarded() || !meta.is_object() || !meta.contains("vision_config") ||
+        !meta["vision_config"].is_object() || !meta.contains("audio_config") ||
+        !meta["audio_config"].is_object()) {
+        throw BenchError(".warp meta missing vision_config or audio_config object");
+    }
+
+    const nlohmann::json& vc = meta["vision_config"];
+    const nlohmann::json& ac = meta["audio_config"];
+
+    UnifiedEmbedderConfig vis_cfg{
+        .patch_size = vc.at("patch_size").get<int>(),
+        .pooling_kernel_size = vc.at("pooling_kernel_size").get<int>(),
+        .max_soft_tokens = vc.at("max_soft_tokens").get<int>(),
+        .mm_embed_dim = vc.at("mm_embed_dim").get<int>(),
+        .mm_posemb_size = vc.at("mm_posemb_size").get<int>(),
+        .output_proj_dims = vc.at("output_proj_dims").get<int>(),
+        .layer_norm_eps = static_cast<float>(vc.at("layer_norm_eps").get<double>()),
+        .rms_norm_eps = static_cast<float>(vc.at("rms_norm_eps").get<double>()),
+        .audio_embed_dim = ac.at("audio_embed_dim").get<int>(),
+        .audio_samples_per_token = ac.at("audio_samples_per_token").get<int>(),
+    };
+    UnifiedEmbedderConfig aud_cfg = vis_cfg;
+    aud_cfg.rms_norm_eps = static_cast<float>(ac.at("rms_norm_eps").get<double>());
+
+    LoadedUnifiedSection out{};
+    out.vis_cfg = vis_cfg;
+    out.aud_cfg = aud_cfg;
+    out.d_weights = ScopedDeviceMem(static_cast<size_t>(unified_sec->size));
+    (void)unwrap_result(WarpVramStreamer::stream_section(opened.file, kSectionGemma4Unified,
+                                                         out.d_weights.ptr, out.d_weights.bytes),
+                        "WarpVramStreamer::stream_section(gemma4_unified)");
+
+    const auto* const base = static_cast<const std::byte*>(out.d_weights.ptr);
+    const uint64_t sec_bytes = unified_sec->size;
+    const auto p_dim = static_cast<uint64_t>(vis_cfg.patch_dim());
+    const auto mm_e = static_cast<uint64_t>(vis_cfg.mm_embed_dim);
+    const auto pos_n = static_cast<uint64_t>(vis_cfg.mm_posemb_size);
+    const auto out_d = static_cast<uint64_t>(vis_cfg.output_proj_dims);
+    const auto aud_d = static_cast<uint64_t>(vis_cfg.audio_embed_dim);
+
+    const std::array<uint64_t, 1U> p_shape{p_dim};
+    const std::array<uint64_t, 2U> dense_shape{mm_e, p_dim};
+    const std::array<uint64_t, 1U> mm_shape{mm_e};
+    const std::array<uint64_t, 3U> pos_shape{pos_n, 2ULL, mm_e};
+    const std::array<uint64_t, 2U> vproj_shape{out_d, mm_e};
+    const std::array<uint64_t, 2U> aproj_shape{out_d, aud_d};
+
+    auto tensor_ptr = [&](std::string_view name,
+                          std::span<const uint64_t> shape) -> const __nv_bfloat16* {
+        const size_t off = require_unified_tensor(opened.index, name, sec_bytes, shape);
+        return reinterpret_cast<const __nv_bfloat16*>(base + off);
+    };
+
+    out.vis_weights = UnifiedVisionWeights{
+        .patch_ln1_weight = tensor_ptr("model.vision_embedder.patch_ln1.weight", p_shape),
+        .patch_ln1_bias = tensor_ptr("model.vision_embedder.patch_ln1.bias", p_shape),
+        .patch_dense_weight = tensor_ptr("model.vision_embedder.patch_dense.weight", dense_shape),
+        .patch_dense_bias = tensor_ptr("model.vision_embedder.patch_dense.bias", mm_shape),
+        .patch_ln2_weight = tensor_ptr("model.vision_embedder.patch_ln2.weight", mm_shape),
+        .patch_ln2_bias = tensor_ptr("model.vision_embedder.patch_ln2.bias", mm_shape),
+        .pos_embedding = tensor_ptr("model.vision_embedder.pos_embedding", pos_shape),
+        .pos_norm_weight = tensor_ptr("model.vision_embedder.pos_norm.weight", mm_shape),
+        .pos_norm_bias = tensor_ptr("model.vision_embedder.pos_norm.bias", mm_shape),
+        .embedding_projection_weight =
+            tensor_ptr("model.embed_vision.embedding_projection.weight", vproj_shape),
+    };
+    out.aud_weights = UnifiedAudioWeights{
+        .embedding_projection_weight =
+            tensor_ptr("model.embed_audio.embedding_projection.weight", aproj_shape),
+    };
+    return out;
+}
+
+struct SyntheticUnifiedRgbBatch {
+    PinnedWarpArena arena;
+    std::vector<encoders::unified_embedder::UnifiedVisionImageInput> images;
+};
+
+[[nodiscard]] SyntheticUnifiedRgbBatch make_synthetic_unified_rgb_batch(int num_images, int width,
+                                                                        int height) {
+    const size_t img_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3U;
+    const size_t total_bytes = img_bytes * static_cast<size_t>(num_images);
+
+    SyntheticUnifiedRgbBatch batch{};
+    batch.arena = unwrap_result(PinnedWarpArena::allocate_unregistered(total_bytes),
+                                "PinnedWarpArena::allocate_unregistered(unified rgb8)");
+    unwrap_result(batch.arena.register_with_cuda(HostRegisterMode::Portable),
+                  "PinnedWarpArena::register_with_cuda(unified rgb8)");
+
+    auto* const base = reinterpret_cast<uint8_t*>(batch.arena.data());
+    batch.images.reserve(static_cast<size_t>(num_images));
+    for (int i = 0; i < num_images; ++i) {
+        uint8_t* const ptr = base + (static_cast<size_t>(i) * img_bytes);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const size_t off =
+                    (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) *
+                    3U;
+                ptr[off + 0U] = static_cast<uint8_t>((x * 7 + y * 13 + i * 31) & 0xFF);
+                ptr[off + 1U] = static_cast<uint8_t>((x * 11 + y * 5 + i * 53 + 64) & 0xFF);
+                ptr[off + 2U] = static_cast<uint8_t>((x * 3 + y * 17 + i * 97 + 128) & 0xFF);
+            }
+        }
+        batch.images.push_back(encoders::unified_embedder::UnifiedVisionImageInput{
+            .width = width,
+            .height = height,
+            .host_rgb8 = ptr,
+            .rgb8_bytes = img_bytes,
+        });
+    }
+    return batch;
+}
+
+struct SyntheticUnifiedAudioBatch {
+    PinnedWarpArena arena;
+    std::vector<encoders::unified_embedder::UnifiedAudioClipInput> clips;
+    size_t total_samples = 0U;
+};
+
+[[nodiscard]] SyntheticUnifiedAudioBatch
+make_synthetic_unified_audio_batch(std::span<const size_t> clip_samples) {
+    size_t total_samples = 0U;
+    for (const size_t n : clip_samples) {
+        total_samples += n;
+    }
+    const size_t total_bytes = total_samples * sizeof(float);
+
+    SyntheticUnifiedAudioBatch batch{};
+    batch.total_samples = total_samples;
+    batch.arena = unwrap_result(PinnedWarpArena::allocate_unregistered(total_bytes),
+                                "PinnedWarpArena::allocate_unregistered(unified pcm)");
+    unwrap_result(batch.arena.register_with_cuda(HostRegisterMode::Portable),
+                  "PinnedWarpArena::register_with_cuda(unified pcm)");
+
+    auto* const base = reinterpret_cast<float*>(batch.arena.data());
+    batch.clips.reserve(clip_samples.size());
+    size_t cursor = 0U;
+    for (size_t c = 0U; c < clip_samples.size(); ++c) {
+        const size_t n = clip_samples[c];
+        float* const ptr = base + cursor;
+        const float freq = 220.0F + (static_cast<float>(c) * 110.0F);
+        constexpr float kTwoPi = 6.283185307179586F;
+        for (size_t i = 0U; i < n; ++i) {
+            const float t = static_cast<float>(i) / 16000.0F;
+            ptr[i] = (0.35F * std::sin(kTwoPi * freq * t)) +
+                     (0.15F * std::sin(kTwoPi * (2.0F * freq) * t));
+        }
+        batch.clips.push_back(encoders::unified_embedder::UnifiedAudioClipInput{
+            .host_pcm = ptr,
+            .num_samples = n,
+        });
+        cursor += n;
+    }
+    return batch;
+}
+
+[[nodiscard]] double
+compute_unified_vision_flops(const encoders::unified_embedder::UnifiedEmbedderConfig& cfg,
+                             int total_tokens) noexcept {
+    const double n = static_cast<double>(total_tokens);
+    const double p = static_cast<double>(cfg.patch_dim());
+    const double e = static_cast<double>(cfg.mm_embed_dim);
+    const double d = static_cast<double>(cfg.output_proj_dims);
+    return (2.0 * n * e * p) + (2.0 * n * d * e);
+}
+
+[[nodiscard]] uint64_t
+compute_unified_vision_dram_bytes(const encoders::unified_embedder::UnifiedEmbedderConfig& cfg,
+                                  int num_images, int width, int height,
+                                  int total_tokens) noexcept {
+    const auto n = static_cast<uint64_t>(total_tokens);
+    const auto p = static_cast<uint64_t>(cfg.patch_dim());
+    const auto e = static_cast<uint64_t>(cfg.mm_embed_dim);
+    const auto d = static_cast<uint64_t>(cfg.output_proj_dims);
+    const auto gw = static_cast<uint64_t>(width / cfg.patch_side());
+    const auto gh = static_cast<uint64_t>(height / cfg.patch_side());
+    constexpr uint64_t kBf16 = sizeof(__nv_bfloat16);
+
+    const uint64_t weights_bytes =
+        ((2ULL * p) + (e * p) + e + (2ULL * e) + ((gw + gh) * e) + (2ULL * e) + (d * e)) * kBf16;
+    const uint64_t rgb_bytes = static_cast<uint64_t>(num_images) * static_cast<uint64_t>(width) *
+                               static_cast<uint64_t>(height) * 3ULL;
+    const uint64_t act_bytes = ((2ULL * n * p) + (4ULL * n * e) + (n * d)) * kBf16;
+    return weights_bytes + rgb_bytes + act_bytes;
+}
+
+[[nodiscard]] double
+compute_unified_audio_flops(const encoders::unified_embedder::UnifiedEmbedderConfig& cfg,
+                            int total_tokens) noexcept {
+    const double m = static_cast<double>(total_tokens);
+    const double d = static_cast<double>(cfg.output_proj_dims);
+    const double a = static_cast<double>(cfg.audio_embed_dim);
+    return 2.0 * m * d * a;
+}
+
+[[nodiscard]] uint64_t
+compute_unified_audio_dram_bytes(const encoders::unified_embedder::UnifiedEmbedderConfig& cfg,
+                                 size_t total_samples, int total_tokens) noexcept {
+    const auto m = static_cast<uint64_t>(total_tokens);
+    const auto d = static_cast<uint64_t>(cfg.output_proj_dims);
+    const auto a = static_cast<uint64_t>(cfg.audio_embed_dim);
+    constexpr uint64_t kBf16 = sizeof(__nv_bfloat16);
+
+    const uint64_t weight_bytes = d * a * kBf16;
+    const uint64_t pcm_bytes = static_cast<uint64_t>(total_samples) * sizeof(float);
+    const uint64_t act_bytes = ((2ULL * m * a) + (m * d)) * kBf16;
+    return weight_bytes + pcm_bytes + act_bytes;
+}
+
+void benchmark_unified_embedder(const GpuBenchContext& ctx, const ProberRoofline& roofline,
+                                const OpenedBenchWarp& opened,
+                                const UnifiedEmbedderBenchOptions& options,
+                                std::vector<BenchCase>& cases_out) {
+    using namespace encoders::unified_embedder;
+
+    LoadedUnifiedSection unified = load_unified_section_from_warp(opened);
+
+    const ScopedCudaStream compute_stream;
+    const ScopedCudaStream copy_stream;
+    const ScopedCudaEvent start_event;
+    const ScopedCudaEvent stop_event;
+    const ScopedDisableTimingEvent dma_done_event;
+    const ScopedDisableTimingEvent scratch_ready_event;
+    L2Flush l2_flush(ctx.probe_res.l2_cache_bytes);
+
+    const L1TimingEnv timing{
+        .ctx = ctx,
+        .l2_flush = l2_flush,
+        .stream = compute_stream.stream,
+        .start_event = start_event.event,
+        .stop_event = stop_event.event,
+        .warmup = options.warmup,
+        .iters = options.iters,
+    };
+
+    const ScopedDeviceMem cublas_ws(kCublasWorkspaceBytes);
+    CublasLtPipelineState cublas_state;
+    warp_check(cublas_state.init(CublasLtSession::shared(), static_cast<std::byte*>(cublas_ws.ptr),
+                                 cublas_ws.bytes),
+               "CublasLtPipelineState::init(unified)");
+    CublasLtExecutor cublas(CublasLtSession::shared());
+    warp_check(
+        UnifiedEmbedder::prepare(unified.vis_cfg, cublas, cublas_state, compute_stream.stream),
+        "UnifiedEmbedder::prepare");
+
+    constexpr int kUnifiedImgW = 960;
+    constexpr int kUnifiedImgH = 672;
+    const SyntheticUnifiedRgbBatch vis_k1 =
+        make_synthetic_unified_rgb_batch(1, kUnifiedImgW, kUnifiedImgH);
+    const SyntheticUnifiedRgbBatch vis_k2 =
+        make_synthetic_unified_rgb_batch(2, kUnifiedImgW, kUnifiedImgH);
+    const SyntheticUnifiedRgbBatch vis_k4 =
+        make_synthetic_unified_rgb_batch(4, kUnifiedImgW, kUnifiedImgH);
+
+    constexpr std::array<size_t, 1U> kAud1s{16000U};
+    constexpr std::array<size_t, 1U> kAud10s{160000U};
+    constexpr std::array<size_t, 1U> kAud30s{480000U};
+    constexpr std::array<size_t, 1U> kAud120s{1920000U};
+    constexpr std::array<size_t, 2U> kAud2x30s{480000U, 480000U};
+
+    const SyntheticUnifiedAudioBatch aud_1s = make_synthetic_unified_audio_batch(kAud1s);
+    const SyntheticUnifiedAudioBatch aud_10s = make_synthetic_unified_audio_batch(kAud10s);
+    const SyntheticUnifiedAudioBatch aud_30s = make_synthetic_unified_audio_batch(kAud30s);
+    const SyntheticUnifiedAudioBatch aud_120s = make_synthetic_unified_audio_batch(kAud120s);
+    const SyntheticUnifiedAudioBatch aud_2x30s = make_synthetic_unified_audio_batch(kAud2x30s);
+
+    size_t vis_k4_scratch = 0U;
+    size_t aud_120s_scratch = 0U;
+    size_t aud_2x30s_scratch = 0U;
+    warp_check(UnifiedEmbedder::required_vision_scratch_bytes(unified.vis_cfg, vis_k4.images, false,
+                                                              vis_k4_scratch),
+               "required_vision_scratch_bytes(k4)");
+    warp_check(UnifiedEmbedder::required_audio_scratch_bytes(unified.aud_cfg, aud_120s.clips,
+                                                             aud_120s_scratch),
+               "required_audio_scratch_bytes(120s)");
+    warp_check(UnifiedEmbedder::required_audio_scratch_bytes(unified.aud_cfg, aud_2x30s.clips,
+                                                             aud_2x30s_scratch),
+               "required_audio_scratch_bytes(2x30s)");
+
+    const size_t max_scratch_bytes =
+        std::max({vis_k4_scratch, aud_120s_scratch, aud_2x30s_scratch});
+    const ScopedDeviceMem d_scratch(max_scratch_bytes);
+
+    constexpr size_t kMaxOutTokens = 3000U;
+    const ScopedDeviceMem d_out_embeds(kMaxOutTokens *
+                                       static_cast<size_t>(unified.vis_cfg.output_proj_dims) *
+                                       sizeof(__nv_bfloat16));
+    const double pinned_mib =
+        static_cast<double>(PinnedHostMemory::global().peak_pinned_bytes()) / kBytesPerMib;
+
+    struct VisionCaseEntry {
+        const char* id;
+        int num_images;
+        int total_tokens;
+        const SyntheticUnifiedRgbBatch* batch;
+    };
+    const std::array<VisionCaseEntry, 3U> vis_cases{{
+        {.id = "unified_vis_k1_n280", .num_images = 1, .total_tokens = 280, .batch = &vis_k1},
+        {.id = "unified_vis_k2_n560", .num_images = 2, .total_tokens = 560, .batch = &vis_k2},
+        {.id = "unified_vis_k4_n1120", .num_images = 4, .total_tokens = 1120, .batch = &vis_k4},
+    }};
+
+    for (const VisionCaseEntry& vc : vis_cases) {
+        CaseTelemetry tel;
+        const std::vector<double> samples = measure_timed_case(
+            timing, true,
+            [&]() {
+                warp_check(UnifiedEmbedder::encode_vision(
+                               unified.vis_cfg, unified.vis_weights, vc.batch->images,
+                               static_cast<__nv_bfloat16*>(d_out_embeds.ptr),
+                               static_cast<std::byte*>(d_scratch.ptr), d_scratch.bytes, cublas,
+                               cublas_state, compute_stream.stream, dma_done_event.event, nullptr),
+                           "UnifiedEmbedder::encode_vision");
+            },
+            tel);
+        const BenchStats stats = compute_stats(samples);
+        const double flops = compute_unified_vision_flops(unified.vis_cfg, vc.total_tokens);
+        const uint64_t dram_bytes = compute_unified_vision_dram_bytes(
+            unified.vis_cfg, vc.num_images, kUnifiedImgW, kUnifiedImgH, vc.total_tokens);
+        BenchCase bc = make_l1_bench_case(kUnifiedSuiteName, vc.id, "unified_vision_latency", "ms",
+                                          "lower_is_better", stats, tel,
+                                          compute_bw_mbu_pct(dram_bytes, stats.p50, roofline),
+                                          compute_mfu_pct(flops, stats.p50, roofline));
+        bc.pinned_ram_peak_mib = pinned_mib;
+        bc.extras.emplace("num_images", static_cast<uint64_t>(vc.num_images));
+        bc.extras.emplace("total_soft_tokens", static_cast<uint64_t>(vc.total_tokens));
+        bc.extras.emplace("image_width", static_cast<uint64_t>(kUnifiedImgW));
+        bc.extras.emplace("image_height", static_cast<uint64_t>(kUnifiedImgH));
+        cases_out.push_back(std::move(bc));
+    }
+
+    struct AudioCaseEntry {
+        const char* id;
+        int total_tokens;
+        const SyntheticUnifiedAudioBatch* batch;
+    };
+    const std::array<AudioCaseEntry, 5U> aud_cases{{
+        {.id = "unified_aud_1s", .total_tokens = 25, .batch = &aud_1s},
+        {.id = "unified_aud_10s", .total_tokens = 250, .batch = &aud_10s},
+        {.id = "unified_aud_30s", .total_tokens = 750, .batch = &aud_30s},
+        {.id = "unified_aud_120s", .total_tokens = 3000, .batch = &aud_120s},
+        {.id = "unified_aud_2x30s", .total_tokens = 1500, .batch = &aud_2x30s},
+    }};
+
+    for (const AudioCaseEntry& ac : aud_cases) {
+        CaseTelemetry tel;
+        const std::vector<double> samples = measure_timed_case(
+            timing, true,
+            [&]() {
+                warp_check(UnifiedEmbedder::encode_audio(
+                               unified.aud_cfg, unified.aud_weights, ac.batch->clips,
+                               static_cast<__nv_bfloat16*>(d_out_embeds.ptr),
+                               static_cast<std::byte*>(d_scratch.ptr), d_scratch.bytes, cublas,
+                               cublas_state, compute_stream.stream, copy_stream.stream,
+                               dma_done_event.event, scratch_ready_event.event, nullptr),
+                           "UnifiedEmbedder::encode_audio");
+            },
+            tel);
+        const BenchStats stats = compute_stats(samples);
+        const double flops = compute_unified_audio_flops(unified.aud_cfg, ac.total_tokens);
+        const uint64_t dram_bytes = compute_unified_audio_dram_bytes(
+            unified.aud_cfg, ac.batch->total_samples, ac.total_tokens);
+        BenchCase bc = make_l1_bench_case(kUnifiedSuiteName, ac.id, "unified_audio_latency", "ms",
+                                          "lower_is_better", stats, tel,
+                                          compute_bw_mbu_pct(dram_bytes, stats.p50, roofline),
+                                          compute_mfu_pct(flops, stats.p50, roofline));
+        bc.pinned_ram_peak_mib = pinned_mib;
+        bc.extras.emplace("num_clips", static_cast<uint64_t>(ac.batch->clips.size()));
+        bc.extras.emplace("total_samples", static_cast<uint64_t>(ac.batch->total_samples));
+        bc.extras.emplace("total_soft_tokens", static_cast<uint64_t>(ac.total_tokens));
+        cases_out.push_back(std::move(bc));
+    }
+}
+
+} // namespace
+
+BenchResult run_unified_embedder_bench(const UnifiedEmbedderBenchOptions& options) {
+    if (options.device_index < 0) {
+        throw std::invalid_argument("device_index must be >= 0");
+    }
+    if (options.warmup < kMinWarmupIters) {
+        throw std::invalid_argument("warmup must be >= 1");
+    }
+    if (options.iters < kMinL1Iters) {
+        throw std::invalid_argument("L1 benchmarks require iters >= 30");
+    }
+    if (options.file_path.empty()) {
+        throw std::invalid_argument("file_path must not be empty");
+    }
+
+    const GpuBenchContext ctx(options.device_index);
+    BenchResult result = ctx.make_result();
+    const ProberRoofline roofline = result.prober_roofline.value_or(ProberRoofline{});
+
+    const OpenedBenchWarp opened = open_bench_warp(options.file_path);
+    result.model_id = opened.model_id;
+    result.model_sha256 = opened.file.header_sha256_hex();
+
+    benchmark_unified_embedder(ctx, roofline, opened, options, result.cases);
 
     finalize_result_telemetry(result);
     return result;

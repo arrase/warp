@@ -38,6 +38,30 @@ struct LayerSchedule {
     std::vector<int> group_index;
 };
 
+struct Gemma4_12bUnifiedConfig {
+    bool present = false;
+    int32_t patch_size = 16;
+    int32_t pooling_kernel_size = 3;
+    int32_t max_soft_tokens = 280;
+    int32_t mm_embed_dim = 3840;
+    int32_t mm_posemb_size = 1120;
+    int32_t output_proj_dims = 3840;
+    float layer_norm_eps = 1.0e-5F;
+    float vision_rms_norm_eps = 1.0e-6F;
+    int32_t boi_token_id = 255999;
+    int32_t image_token_id = 258880;
+    int32_t eoi_token_id = 258882;
+
+    int32_t audio_embed_dim = 640;
+    int32_t audio_samples_per_token = 640;
+    int32_t audio_seq_length = 750;
+    int32_t sampling_rate = 16000;
+    float audio_rms_norm_eps = 1.0e-6F;
+    int32_t boa_token_id = 256000;
+    int32_t audio_token_id = 258881;
+    int32_t eoa_token_id = 258883;
+};
+
 struct Gemma4_12bConfig {
     std::string model_id;
     ModelDims dims{};
@@ -54,6 +78,7 @@ struct Gemma4_12bConfig {
     NormEmbedConfig norm{};
     LayerSchedule layers{};
     sampling::ReasoningDialect dialect{};
+    Gemma4_12bUnifiedConfig unified{};
 };
 
 [[nodiscard]] Result<Gemma4_12bConfig> parse_gemma4_12b_config(std::string_view meta_json_text,

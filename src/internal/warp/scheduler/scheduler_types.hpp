@@ -23,6 +23,12 @@ class VirtualArena;
 namespace warp::scheduler {
 
 inline constexpr int kMaxFfDecodeRows = 16;
+inline constexpr uint32_t kMaxMultimodalSpans = 64U;
+inline constexpr uint64_t kMediaEmbedArenaVaBytes = 32ULL * 1024ULL * 1024ULL;
+inline constexpr uint32_t kVisionSideMultiple = 48U;
+inline constexpr uint32_t kMaxVisionSoftTokensPerImage = 280U;
+inline constexpr uint32_t kAudioPcm16kSamplesPerToken = 640U;
+inline constexpr uint32_t kMaxAudioPcm16kSamples = 1920000U;
 
 struct SchedulerConfig {
     int max_batch = 4;
@@ -42,14 +48,18 @@ struct MediaSpanDesc {
     uint32_t kind = 0U;       // warp_media_kind_t
     int32_t token_offset = 0; // inclusive start index of placeholder tokens
     int32_t token_count = 0;  // N_i tokens (excluding causal boundary tokens)
-    uint32_t dim0 = 0U;       // height (px)
-    uint32_t dim1 = 0U;       // width (px)
-    uint32_t dim2 = 0U;       // channels
+    uint32_t dim0 = 0U;       // IMAGE_RGB8: height; AUDIO_PCM16K: samples
+    uint32_t dim1 = 0U;       // IMAGE_RGB8: width; AUDIO_PCM16K: 1
+    uint32_t dim2 = 0U;       // IMAGE_RGB8: 3; AUDIO_PCM16K: 4
     const std::byte* host_bytes = nullptr;
     size_t byte_length = 0U;
     uint64_t content_hash_lo = 0ULL;
     uint64_t content_hash_hi = 0ULL;
 };
+
+[[nodiscard]] constexpr bool is_bidir_media_span(const MediaSpanDesc& span) noexcept {
+    return span.kind == static_cast<uint32_t>(WARP_MEDIA_IMAGE_RGB8);
+}
 
 struct GenerationRequest {
     uint64_t request_id = 0ULL;
@@ -122,11 +132,18 @@ struct VisionCapabilities {
     warp_vision_mode_t active_mode = WARP_VISION_MODE_DISABLED;
 };
 
+struct AudioCapabilities {
+    bool supported = false;
+    bool has_weights = false;
+};
+
 struct VisionMetrics {
     uint64_t vision_images_total = 0ULL;
     uint64_t vision_encode_time_us = 0ULL;
     uint64_t encoder_borrow_count = 0ULL;
     uint64_t encoder_borrow_time_us = 0ULL;
+    uint64_t audio_clips_total = 0ULL;
+    uint64_t audio_encode_time_us = 0ULL;
 };
 
 struct EngineMetrics {
@@ -258,6 +275,7 @@ class PipeAEngineFacade {
         return 0U;
     }
     [[nodiscard]] virtual VisionCapabilities vision_capabilities() const noexcept { return {}; }
+    [[nodiscard]] virtual AudioCapabilities audio_capabilities() const noexcept { return {}; }
     [[nodiscard]] virtual warp_speculative_mode_t active_speculative_mode() const noexcept {
         return WARP_SPECULATIVE_DISABLED;
     }

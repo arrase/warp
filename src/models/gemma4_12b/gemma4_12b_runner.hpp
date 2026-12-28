@@ -13,6 +13,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace warp::models::gemma4_12b {
@@ -22,7 +25,7 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] static Result<std::unique_ptr<Gemma4_12bBackend>>
     create(const Gemma4_12bOptions& options);
 
-    ~Gemma4_12bBackend() noexcept override = default;
+    ~Gemma4_12bBackend() noexcept override;
 
     Gemma4_12bBackend(const Gemma4_12bBackend&) = delete;
     Gemma4_12bBackend& operator=(const Gemma4_12bBackend&) = delete;
@@ -42,6 +45,14 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] scheduler::BackendRuntimeRefs runtime_refs() noexcept override;
     [[nodiscard]] scheduler::BackendOutputBuffers output_buffers() noexcept override;
     [[nodiscard]] scheduler::BackendMemoryStats memory_stats() const noexcept override;
+    [[nodiscard]] scheduler::VisionCapabilities vision_capabilities() const noexcept override;
+    [[nodiscard]] scheduler::AudioCapabilities audio_capabilities() const noexcept override;
+    [[nodiscard]] std::vector<std::pair<int32_t, int32_t>>
+    suffix_drafter_ignored_token_ranges() const override;
+    [[nodiscard]] warp_status_t
+    encode_request_media(uint64_t request_id, std::span<const scheduler::MediaSpanDesc> media_spans,
+                         scheduler::VisionMetrics& metrics_out, cudaStream_t stream) override;
+    void release_request_media(uint64_t request_id) noexcept override;
 
     [[nodiscard]] warp_status_t prepare_for_capture(int max_decode_rows, int max_kv_len,
                                                     cudaStream_t stream) override;
@@ -72,15 +83,27 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     }
     void on_weights_parked() noexcept override {
         weights_parked_ = true;
+        active_media_request_id_.reset();
+        encoded_media_scatters_.clear();
+        d_active_media_embeds_ = nullptr;
+        active_media_uses_arena_ = false;
+        VirtualArena& emb_arena = weights_->media_embed_arena();
+        if (emb_arena.valid() && emb_arena.mapped_pages() > 0U) {
+            (void)emb_arena.unmap_range(0U, emb_arena.mapped_pages());
+        }
         if (auto* d = weights_->drafter(); d != nullptr && d->is_ready()) {
             drafter_was_enabled_before_park_ = true;
             (void)d->set_enabled(false);
         }
     }
     [[nodiscard]] warp_status_t on_weights_reactivated() noexcept override {
+        if (const warp_status_t st = weights_->on_weights_reactivated(); st != WARP_OK) {
+            return st;
+        }
         if (drafter_was_enabled_before_park_) {
             if (auto* d = weights_->drafter(); d != nullptr) {
                 if (const warp_status_t st = d->set_enabled(true); st != WARP_OK) {
+                    weights_->unmap_unified_for_rollback();
                     return st;
                 }
             }
@@ -104,6 +127,7 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
         : weights_(std::move(weights)) {}
 
   private:
+    [[nodiscard]] warp_status_t init_multimodal_resources();
     [[nodiscard]] warp_status_t alloc_scratch_buffers(const scheduler::SchedulerConfig& cfg);
 
     std::unique_ptr<Gemma4_12bWeights> weights_;
@@ -137,6 +161,25 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     uint8_t* d_lm_mxfp8_codes_ = nullptr;
     uint8_t* d_lm_mxfp8_scales_ = nullptr;
     float* d_decode_logits_ = nullptr;
+
+    // VA_Scratch partitioning for UnifiedEmbedder transient scratch & single-chunk media outputs.
+    std::byte* d_unified_scratch_base_ = nullptr;
+    size_t d_unified_scratch_prefix_bytes_ = 0U;
+    size_t d_unified_scratch_full_bytes_ = 0U;
+    __nv_bfloat16* d_media_scratch_out_ = nullptr;
+    size_t d_media_scratch_out_bytes_ = 0U;
+
+    // Multimodal synchronization & host-pinned bidir span staging (cudaHostAlloc -> 0 B drift).
+    attn::AttnBidirSpan* h_bidir_spans_pinned_ = nullptr;
+    cudaEvent_t ev_vision_dma_done_ = nullptr;
+    cudaEvent_t ev_audio_dma_done_ = nullptr;
+    cudaEvent_t ev_scratch_ready_ = nullptr;
+
+    // Active per-request multimodal scatter state.
+    std::optional<uint64_t> active_media_request_id_;
+    std::vector<scheduler::EncodedMediaScatter> encoded_media_scatters_;
+    const __nv_bfloat16* d_active_media_embeds_ = nullptr;
+    bool active_media_uses_arena_ = false;
 };
 
 } // namespace warp::models::gemma4_12b

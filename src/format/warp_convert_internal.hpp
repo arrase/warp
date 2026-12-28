@@ -69,6 +69,13 @@ struct VisionPlan {
     nlohmann::json vision_meta;
 };
 
+struct UnifiedPlan {
+    std::vector<PlannedTensor> tensors;
+    uint64_t section_size = 0;
+    nlohmann::json vision_meta;
+    nlohmann::json audio_meta;
+};
+
 struct LayoutPlan {
     PlannedTensor embed_plan;
     std::optional<ReadoutPlan> readout_plan;
@@ -76,6 +83,7 @@ struct LayoutPlan {
     std::optional<MoePlan> moe_plan;
     std::optional<DrafterPlan> drafter_plan;
     std::optional<VisionPlan> vision_plan;
+    std::optional<UnifiedPlan> unified_plan;
     uint64_t readout_size = 0;
     uint64_t embeddings_size = 0;
     uint64_t dense_size = 0;
@@ -94,6 +102,7 @@ struct CommonMetaInputs {
         uint64_t experts = 0;
         uint64_t drafter_mtp = 0;
         uint64_t vision = 0;
+        uint64_t gemma4_unified = 0;
     };
 
     WarpArchId arch_id = WarpArchId::GEMMA4_UNIFIED;
@@ -105,11 +114,13 @@ struct CommonMetaInputs {
     nlohmann::json hf_config;
     nlohmann::json generation_config;
     nlohmann::json tokenizer_config;
+    nlohmann::json processor_config;
     nlohmann::json chat_template;
     std::vector<std::byte> tokenizer_bytes;
     SectionSizes sizes{};
     nlohmann::json drafter_meta;
     nlohmann::json vision_meta;
+    nlohmann::json audio_meta;
 };
 
 [[nodiscard]] Result<std::vector<std::byte>> read_file_bytes(const std::filesystem::path& path);

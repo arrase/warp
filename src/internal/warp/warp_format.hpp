@@ -57,6 +57,7 @@ inline constexpr std::string_view kWarpNvfp4ScalesDtype = "UE4M3";
 inline constexpr std::string_view kWarpNvfp4ScaleLayout = "tiled_128x4";
 inline constexpr std::string_view kWarpNvfp4CodesLayout = "row_k_lo_hi";
 inline constexpr std::string_view kSectionVision = "vision";
+inline constexpr std::string_view kSectionGemma4Unified = "gemma4_unified";
 
 enum class WarpArchId : uint8_t {
     GEMMA4_UNIFIED = 1U, // HF model_type "gemma4_unified"

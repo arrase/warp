@@ -79,6 +79,7 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     [[nodiscard]] warp::MoeArena* moe_arena() noexcept override;
     [[nodiscard]] size_t restore_borrowed_moe_pages(size_t max_pages) override;
     [[nodiscard]] VisionCapabilities vision_capabilities() const noexcept override;
+    [[nodiscard]] AudioCapabilities audio_capabilities() const noexcept override;
     [[nodiscard]] warp_speculative_mode_t active_speculative_mode() const noexcept override;
     [[nodiscard]] bool has_active_prefill() const noexcept override;
 
@@ -216,6 +217,10 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     void sync_speculative_state_after_reconfigure();
     [[nodiscard]] warp_status_t ensure_slot_sampler(size_t slot_idx);
     void clear_slot_runtime(size_t slot_idx) noexcept;
+
+    [[nodiscard]] warp_status_t
+    encode_request_media_with_kv_eviction(uint64_t request_id,
+                                          std::span<const MediaSpanDesc> uncached_spans);
 
     [[nodiscard]] warp_status_t dispatch_step_plan(const StepPlan& plan,
                                                    const StepCallback& on_event);

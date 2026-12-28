@@ -736,13 +736,14 @@ struct TensorSectionDesc {
     std::string_view name;
     std::span<const PlannedTensor> plan;
     uint64_t expected_bytes = 0ULL;
+    uint32_t alignment = kWarpAlign2M;
     bool validate_finite_bf16 = false;
 };
 
 Result<bool> stream_tensor_section(WarpWriter& writer, const SafetensorsCheckpoint& ckpt,
                                    const TensorSectionDesc& section, const ConvertOptions& options,
                                    const ConvertQuantBackend* quant_backend) {
-    if (auto b = writer.begin_section(section.name, kWarpAlign2M); !b.ok()) {
+    if (auto b = writer.begin_section(section.name, section.alignment); !b.ok()) {
         return b;
     }
 
@@ -1173,6 +1174,7 @@ struct PlannedSectionSizes {
     uint64_t experts_layout = 0;
     uint64_t experts_scales = 0;
     uint64_t experts_prof = 0;
+    uint64_t gemma4_unified = 0;
     uint64_t embeddings = 0;
     uint64_t dense = 0;
     uint64_t experts = 0;
@@ -1191,6 +1193,7 @@ uint64_t compute_planned_warp_file_size(const PlannedSectionSizes& sizes) noexce
         {sizes.experts_layout, kWarpAlign4K},
         {sizes.experts_scales, kWarpAlign4K},
         {sizes.experts_prof, kWarpAlign4K},
+        {sizes.gemma4_unified, kWarpAlign4K},
         {sizes.embeddings, kWarpAlign2M},
         {sizes.dense, kWarpAlign2M},
         {sizes.experts, kWarpAlign2M},
@@ -1231,6 +1234,9 @@ PlannedSectionSizes build_planned_section_sizes(const StreamMetaSections& meta_s
     }
     if (layout.vision_plan.has_value()) {
         sizes.vision = layout.vision_plan->section_size;
+    }
+    if (layout.unified_plan.has_value()) {
+        sizes.gemma4_unified = layout.unified_plan->section_size;
     }
     return sizes;
 }
@@ -1314,6 +1320,19 @@ Result<WarpWriteSummary> stream_warp_sections(const ConvertOptions& options, War
     if (layout.moe_plan.has_value()) {
         if (auto m = write_moe_metadata_sections(writer, *layout.moe_plan); !m.ok()) {
             return Result<WarpWriteSummary>::failure(std::move(m.error));
+        }
+    }
+    if (layout.unified_plan.has_value()) {
+        const TensorSectionDesc unified_sec{
+            .name = kSectionGemma4Unified,
+            .plan = layout.unified_plan->tensors,
+            .expected_bytes = layout.unified_plan->section_size,
+            .alignment = kWarpAlign4K,
+            .validate_finite_bf16 = true,
+        };
+        if (auto uni = stream_tensor_section(writer, ckpt, unified_sec, options, nullptr);
+            !uni.ok()) {
+            return Result<WarpWriteSummary>::failure(std::move(uni.error));
         }
     }
     if (auto emb = stream_embeddings_section(writer, ckpt, layout.embed_plan); !emb.ok()) {

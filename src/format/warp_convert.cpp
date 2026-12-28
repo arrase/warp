@@ -187,6 +187,10 @@ Result<CommonMetaInputs> load_common_meta_inputs(const std::filesystem::path& in
     if (!tok_cfg_res.ok()) {
         return Result<CommonMetaInputs>::failure(std::move(tok_cfg_res.error));
     }
+    auto proc_cfg_res = read_optional_json_file(input_dir / "processor_config.json");
+    if (!proc_cfg_res.ok()) {
+        return Result<CommonMetaInputs>::failure(std::move(proc_cfg_res.error));
+    }
     auto chat_tpl_res = read_optional_text_file(input_dir / "chat_template.jinja");
     if (!chat_tpl_res.ok()) {
         return Result<CommonMetaInputs>::failure(std::move(chat_tpl_res.error));
@@ -197,6 +201,7 @@ Result<CommonMetaInputs> load_common_meta_inputs(const std::filesystem::path& in
     out.hf_config = std::move(*config_res.value);
     out.generation_config = std::move(*gen_cfg_res.value);
     out.tokenizer_config = std::move(*tok_cfg_res.value);
+    out.processor_config = std::move(*proc_cfg_res.value);
     out.chat_template = std::move(*chat_tpl_res.value);
     out.tokenizer_bytes = std::move(*tokenizer_bytes.value);
     return Result<CommonMetaInputs>::success(std::move(out));
@@ -387,10 +392,16 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
     if (inputs.sizes.vision > 0ULL) {
         footprint[std::string(kSectionVision)] = inputs.sizes.vision;
     }
+    if (inputs.sizes.gemma4_unified > 0ULL) {
+        footprint[std::string(kSectionGemma4Unified)] = inputs.sizes.gemma4_unified;
+    }
 
     nlohmann::json modalities = nlohmann::json::array({"text"});
-    if (inputs.sizes.vision > 0ULL) {
+    if (inputs.sizes.vision > 0ULL || inputs.sizes.gemma4_unified > 0ULL) {
         modalities.push_back("image");
+    }
+    if (inputs.sizes.gemma4_unified > 0ULL) {
+        modalities.push_back("audio");
     }
 
     nlohmann::json meta_json{
@@ -413,8 +424,11 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
     if (inputs.sizes.drafter_mtp > 0ULL) {
         meta_json["drafter"] = std::move(inputs.drafter_meta);
     }
-    if (inputs.sizes.vision > 0ULL) {
+    if (inputs.sizes.vision > 0ULL || inputs.sizes.gemma4_unified > 0ULL) {
         meta_json["vision_config"] = std::move(inputs.vision_meta);
+    }
+    if (inputs.sizes.gemma4_unified > 0ULL) {
+        meta_json["audio_config"] = std::move(inputs.audio_meta);
     }
     if (readout_plan.has_value()) {
         meta_json["readout_temperature"] = readout_plan->temperature;
@@ -1117,6 +1131,10 @@ bool parse_convert_flag(std::string_view arg, std::span<const std::string_view> 
         result.options.convert.mxfp8_lm_head = true;
         return true;
     }
+    if (arg == "--tied-bf16-lm-head") {
+        result.options.convert.mxfp8_lm_head = false;
+        return true;
+    }
     if (arg == "--fuse-gate-up") {
         result.options.convert.fuse_gate_up = true;
         return true;
@@ -1183,6 +1201,9 @@ WarpTensorIndex build_tensor_index(const detail::LayoutPlan& layout) {
     if (layout.readout_plan.has_value()) {
         ++tensor_cap;
     }
+    if (layout.unified_plan.has_value()) {
+        tensor_cap += layout.unified_plan->tensors.size();
+    }
     if (layout.drafter_plan.has_value()) {
         tensor_cap += layout.drafter_plan->tensors.size();
     }
@@ -1192,6 +1213,11 @@ WarpTensorIndex build_tensor_index(const detail::LayoutPlan& layout) {
     tensor_index.tensors.reserve(tensor_cap);
     if (layout.readout_plan.has_value()) {
         tensor_index.tensors.push_back(layout.readout_plan->tensor.desc);
+    }
+    if (layout.unified_plan.has_value()) {
+        for (const detail::PlannedTensor& pt : layout.unified_plan->tensors) {
+            tensor_index.tensors.push_back(pt.desc);
+        }
     }
     tensor_index.tensors.push_back(layout.embed_plan.desc);
     for (const detail::PlannedTensor& pt : layout.dense_plan) {
@@ -1230,6 +1256,11 @@ void populate_meta_section_sizes(const detail::LayoutPlan& layout, uint64_t tens
     if (layout.vision_plan.has_value()) {
         meta_inputs.sizes.vision = layout.vision_plan->section_size;
         meta_inputs.vision_meta = layout.vision_plan->vision_meta;
+    }
+    if (layout.unified_plan.has_value()) {
+        meta_inputs.sizes.gemma4_unified = layout.unified_plan->section_size;
+        meta_inputs.vision_meta = layout.unified_plan->vision_meta;
+        meta_inputs.audio_meta = layout.unified_plan->audio_meta;
     }
 }
 
@@ -1286,6 +1317,7 @@ std::string_view convert_cli_usage() noexcept {
            "  --upstream-repo <repo>     Upstream Hugging Face repo id override\n"
            "  --upstream-revision <rev>  Upstream Hugging Face revision override\n"
            "  --mxfp8-lm-head            Emit untied MXFP8 (VEC32_UE8M0) lm_head in dense\n"
+           "  --tied-bf16-lm-head        Keep tied BF16 lm_head (default)\n"
            "  --drafter-dir <path>       Optional HF assistant directory for drafter/mtp section\n"
            "  --drafter-repo <repo>      Upstream Hugging Face repo id override for drafter\n"
            "  --drafter-revision <rev>   Upstream Hugging Face revision override for drafter\n"

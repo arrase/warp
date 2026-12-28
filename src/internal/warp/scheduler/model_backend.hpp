@@ -186,6 +186,7 @@ class PipeAModelBackend {
     }
     virtual void fill_moe_metrics(EngineMetrics& out) const noexcept { (void)out; }
     [[nodiscard]] virtual VisionCapabilities vision_capabilities() const noexcept { return {}; }
+    [[nodiscard]] virtual AudioCapabilities audio_capabilities() const noexcept { return {}; }
     [[nodiscard]] virtual std::vector<std::pair<int32_t, int32_t>>
     suffix_drafter_ignored_token_ranges() const {
         return {};

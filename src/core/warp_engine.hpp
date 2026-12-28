@@ -160,6 +160,7 @@ struct ModelAdmissionRecord {
     std::atomic<int32_t> vocab_size{0};
     std::atomic<uint32_t> hidden_size{0U};
     std::atomic<bool> supports_vision{false};
+    std::atomic<bool> supports_audio{false};
 
     KvAtomics kv;
     std::atomic<uint64_t> last_active_ns{0ULL};
@@ -197,6 +198,7 @@ struct ModelMemoryUsage {
     uint64_t host_parked_bytes = 0ULL;
     bool is_mlocked = false;
     bool has_vision = false;
+    bool has_audio = false;
 };
 
 struct ModelSnapshot {

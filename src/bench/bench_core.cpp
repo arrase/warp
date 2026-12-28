@@ -272,6 +272,9 @@ constexpr auto kL2GemmaValidCases = std::to_array<std::string_view>({
     "tg128_b1_llg_json",
     "tg128_b1_llg_tools",
     "hot_reconfig",
+    "pp_image",
+    "pp_audio_30s",
+    "pp_trimodal",
     "tg256_b1_prose_off",
     "tg256_b1_prose_mtp",
     "tg256_b1_code_off",
@@ -493,7 +496,8 @@ bool parse_value_flag(std::string_view arg, std::span<const std::string_view> ar
 
 std::string validate_l1_suite(const BenchCliOptions& options) {
     if (options.suite == "io" || options.suite == "gemm_ref" || options.suite == "gemm_int4" ||
-        options.suite == "gemm_sm120a" || options.suite == "vision") {
+        options.suite == "gemm_sm120a" || options.suite == "vision" ||
+        options.suite == "unified_embedder") {
         if (options.file_path.empty()) {
             return std::format("--file <path.warp> is required for --level l1 --suite {}",
                                options.suite);
@@ -509,7 +513,7 @@ std::string validate_l1_suite(const BenchCliOptions& options) {
     }
     return std::format("unsupported --suite '{}' for level 'l1' (expected 'io', 'prober', "
                        "'gemm_ref', 'gemm_int4', 'gemm_sm120a', 'vmm', 'attn', 'gdn', "
-                       "'moe_gpu', 'moe_cpu', or 'vision')",
+                       "'moe_gpu', 'moe_cpu', 'vision', or 'unified_embedder')",
                        options.suite);
 }
 
@@ -561,8 +565,8 @@ std::string validate_mode_options(const BenchCliOptions& options, const ParsedFl
     }
     if (!has_suite_flags) {
         return "missing mode flag; pass --self-test, --level l1 --suite "
-               "<io|prober|gemm_ref|gemm_int4|gemm_sm120a|vmm|attn|gdn|moe_gpu|moe_cpu|vision>, "
-               "or --level l2 --model <id> --file <path.warp> (see --help)";
+               "<io|prober|gemm_ref|gemm_int4|gemm_sm120a|vmm|attn|gdn|moe_gpu|moe_cpu|vision|"
+               "unified_embedder>, or --level l2 --model <id> --file <path.warp> (see --help)";
     }
     if (options.level.empty()) {
         return "--level must be specified";
@@ -910,8 +914,9 @@ Result<std::vector<std::string>> parse_l2_case_filter(std::string_view csv,
         valid_cases = kL2GemmaValidCases;
         allowed_desc = "pp512, pp4096, pp32768, pp4096_cached, tg128_b1, tg128_b2, tg128_b4, "
                        "tg512_b1, tg512_b2, tg512_b4, tg128_b1_llg_json, tg128_b1_llg_tools, "
-                       "hot_reconfig, tg256_b1_prose_off, tg256_b1_prose_mtp, tg256_b1_code_off, "
-                       "tg256_b1_code_mtp, tg128_b1_llg_json_mtp";
+                       "hot_reconfig, pp_image, pp_audio_30s, pp_trimodal, tg256_b1_prose_off, "
+                       "tg256_b1_prose_mtp, tg256_b1_code_off, tg256_b1_code_mtp, "
+                       "tg128_b1_llg_json_mtp";
     } else if (model_id == "gemma4:26b-a4b-it-qat") {
         valid_cases = kL2Gemma26bValidCases;
         allowed_desc = "pp512, pp4096, pp32768, pp4096_cached, tg128_b1, tg128_b2, "
@@ -1019,6 +1024,8 @@ std::string_view bench_cli_usage() noexcept {
            "             [--iters <N>]\n"
            "  warp-bench --level l1 --suite vision --file <path.warp> [--device <id>]\n"
            "             [--output <path>] [--warmup <N>] [--iters <N>]\n"
+           "  warp-bench --level l1 --suite unified_embedder --file <path.warp> [--device <id>]\n"
+           "             [--output <path>] [--warmup <N>] [--iters <N>]\n"
            "  warp-bench --level l2 --model <id> --file <path.warp> [--coexist-file <path.warp>]\n"
            "             [--device <id>] [--tied-bf16-lm-head] [--speculative <mode>]\n"
            "             [--moe-vram-budget <bytes>] [--cases <csv>] [--output <path>]\n"
@@ -1029,11 +1036,11 @@ std::string_view bench_cli_usage() noexcept {
            "bench_result.v1.json\n"
            "  --level <level>         Benchmark level (supported: l1, l2)\n"
            "  --suite <suite>         Benchmark suite (l1: io, prober, gemm_ref, gemm_int4, "
-           "gemm_sm120a, vmm, attn, gdn, moe_gpu, moe_cpu, vision; l2: engine)\n"
+           "gemm_sm120a, vmm, attn, gdn, moe_gpu, moe_cpu, vision, unified_embedder; l2: engine)\n"
            "  --model <id>            Model identifier for L2 (supported: gemma4:12b-it-qat, "
            "gemma4:26b-a4b-it-qat, pplx-decider:4b)\n"
            "  --file <path>           Input .warp file path (required for l1 "
-           "io/gemm_ref/gemm_int4/gemm_sm120a/vision and l2)\n"
+           "io/gemm_ref/gemm_int4/gemm_sm120a/vision/unified_embedder and l2)\n"
            "  --coexist-file <path>   Optional secondary .warp file (gemma4:12b-it-qat) for L2 "
            "pplx-decider:4b coexistence\n"
            "  --reference <path>      Optional l1_gemm_ref_<model>.json path for "
@@ -1048,8 +1055,8 @@ std::string_view bench_cli_usage() noexcept {
            "  --moe-vram-budget <B>   Elastic MoE VRAM cap for L2 in bytes or KiB/MiB/GiB (0 = "
            "auto)\n"
            "  --cases <csv>           Optional L2 workload filter (gemma4:12b: "
-           "pp512..hot_reconfig,tg256_b1_prose_off..tg128_b1_llg_json_mtp; gemma4:26b: "
-           "pp512..tg128_b1_llg_json_mtp; "
+           "pp512..hot_reconfig,pp_image..pp_trimodal,tg256_b1_prose_off..tg128_b1_llg_json_mtp; "
+           "gemma4:26b: pp512..tg128_b1_llg_json_mtp; "
            "pplx-decider:4b: classify_short_m32..coexist_12b_pplx)\n"
            "  --output <path>         Write JSON output to file instead of stdout\n"
            "  --warmup <N>            Warmup iterations (default: 10 for l1, 2 for l2; minimum: "

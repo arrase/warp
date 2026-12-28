@@ -195,6 +195,30 @@ class ModelResidencyManager {
                               std::move(callbacks));
     }
 
+    [[nodiscard]] warp_status_t update_model_arenas(std::string_view model_id,
+                                                    std::vector<VirtualArena*> arenas) {
+        for (size_t i = 0U; i < arenas.size(); ++i) {
+            if (arenas[i] == nullptr) {
+                return WARP_ERR_INVALID_ARG;
+            }
+            for (size_t j = i + 1U; j < arenas.size(); ++j) {
+                if (arenas[i] == arenas[j]) {
+                    return WARP_ERR_INVALID_ARG;
+                }
+            }
+        }
+        const std::scoped_lock locks(transition_mu_, state_mu_);
+        const auto it = entries_.find(model_id);
+        if (it == entries_.end()) {
+            return WARP_ERR_NOT_FOUND;
+        }
+        if (it->second.residency != WARP_RESIDENCY_VRAM_ACTIVE) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        it->second.arenas = std::move(arenas);
+        return WARP_OK;
+    }
+
     [[nodiscard]] warp_status_t set_residency(std::string_view model_id,
                                               warp_residency_t target_residency,
                                               uint32_t in_flight_requests) {

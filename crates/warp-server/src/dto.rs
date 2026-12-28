@@ -350,14 +350,23 @@ impl ChatCompletionRequest {
     }
 
     #[must_use]
+    pub fn count_image_parts(&self) -> usize {
+        count_content_parts_of_kind(&self.messages, "image_url")
+    }
+
+    #[must_use]
+    pub fn count_audio_parts(&self) -> usize {
+        count_content_parts_of_kind(&self.messages, "input_audio")
+    }
+
+    #[must_use]
     pub fn has_image_parts(&self) -> bool {
-        self.messages.iter().any(|msg| {
-            matches!(
-                &msg.content,
-                Some(MessageContent::Parts(parts))
-                    if parts.iter().any(|part| part.kind == "image_url")
-            )
-        })
+        self.count_image_parts() > 0
+    }
+
+    #[must_use]
+    pub fn has_audio_parts(&self) -> bool {
+        self.count_audio_parts() > 0
     }
 
     #[must_use]
@@ -376,6 +385,9 @@ impl ChatCompletionRequest {
                             }
                             if let Some(image_url) = &part.image_url {
                                 total += image_url.url.len();
+                            }
+                            if let Some(input_audio) = &part.input_audio {
+                                total += input_audio.data.len();
                             }
                         }
                     }
@@ -413,6 +425,18 @@ pub struct ValidatedRequestParams {
     pub include_usage: bool,
 }
 
+fn count_content_parts_of_kind(messages: &[ChatMessage], kind: &str) -> usize {
+    messages
+        .iter()
+        .filter_map(|msg| match &msg.content {
+            Some(MessageContent::Parts(parts)) => Some(parts),
+            _ => None,
+        })
+        .flatten()
+        .filter(|part| part.kind == kind)
+        .count()
+}
+
 fn validate_content_part(role: &str, part: &ContentPart) -> Result<(), ApiError> {
     match part.kind.as_str() {
         "text" => {
@@ -444,10 +468,30 @@ fn validate_content_part(role: &str, part: &ContentPart) -> Result<(), ApiError>
                 ));
             }
         }
+        "input_audio" => {
+            if role != "user" && role != "tool" {
+                return Err(ApiError::bad_request_param(
+                    format!("content part type 'input_audio' is not supported for role '{role}'"),
+                    "messages",
+                    "unsupported_content_part",
+                ));
+            }
+            let has_data = part
+                .input_audio
+                .as_ref()
+                .is_some_and(|audio| !audio.data.trim().is_empty());
+            if !has_data {
+                return Err(ApiError::bad_request_param(
+                    "input_audio content part requires a non-empty 'input_audio.data' string",
+                    "messages",
+                    "invalid_content_part",
+                ));
+            }
+        }
         other => {
             return Err(ApiError::bad_request_param(
                 format!(
-                    "unsupported content part type '{other}': only 'text' and 'image_url' are supported"
+                    "unsupported content part type '{other}': only 'text', 'image_url', and 'input_audio' are supported"
                 ),
                 "messages",
                 "unsupported_content_part",

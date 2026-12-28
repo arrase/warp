@@ -567,7 +567,16 @@ TEST(CliParserTest, ParsesConvertAndVerifyArguments) {
         EXPECT_EQ(res.options.convert.fp8_method, Fp8QuantMethod::Mse);
         EXPECT_EQ(res.options.convert.device_index, 2);
         EXPECT_NE(convert_cli_usage().find("--mxfp8-lm-head"), std::string_view::npos);
+        EXPECT_NE(convert_cli_usage().find("--tied-bf16-lm-head"), std::string_view::npos);
         EXPECT_NE(convert_cli_usage().find("--calibration-dir"), std::string_view::npos);
+
+        const std::array<std::string_view, 6> tied_args{
+            "--input",       "/tmp/hf",         "--output",
+            "/tmp/out.warp", "--mxfp8-lm-head", "--tied-bf16-lm-head",
+        };
+        const ConvertCliParseResult tied_res = parse_convert_cli_args(tied_args);
+        ASSERT_TRUE(tied_res.ok()) << tied_res.error;
+        EXPECT_FALSE(tied_res.options.convert.mxfp8_lm_head);
         EXPECT_NE(convert_cli_usage().find("--expert-profile"), std::string_view::npos);
         EXPECT_NE(convert_cli_usage().find("--nvfp4-method"), std::string_view::npos);
         EXPECT_NE(convert_cli_usage().find("--fp8-method"), std::string_view::npos);
@@ -3268,6 +3277,401 @@ TEST(WarpConvertGemma4VisionTest, RejectsNonFiniteMissingEmbedVisionAndBadVision
         ASSERT_TRUE(meta_text.ok()) << meta_text.error;
         const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
         EXPECT_EQ(meta.at("vision_config").at("num_kv_heads").get<uint32_t>(), 4U);
+    }
+}
+
+std::vector<SyntheticTensor> build_synthetic_gemma4_unified_tensors() {
+    std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
+
+    constexpr uint64_t kPatchSize = 4U;
+    constexpr uint64_t kPoolKernel = 2U;
+    constexpr uint64_t kPatchDim = 3U * (kPatchSize * kPoolKernel) * (kPatchSize * kPoolKernel);
+    constexpr uint64_t kMmEmbedDim = 64U;
+    constexpr uint64_t kPosEmbSize = 32U;
+    constexpr uint64_t kTextHidden = 128U;
+    constexpr uint64_t kAudioEmbedDim = 64U;
+
+    tensors.push_back(
+        make_bf16_tensor("model.vision_embedder.patch_ln1.weight", {kPatchDim}, 700U));
+    tensors.push_back(make_bf16_tensor("model.vision_embedder.patch_ln1.bias", {kPatchDim}, 701U));
+    tensors.push_back(make_bf16_tensor("model.vision_embedder.patch_dense.weight",
+                                       {kMmEmbedDim, kPatchDim}, 702U));
+    tensors.push_back(
+        make_bf16_tensor("model.vision_embedder.patch_dense.bias", {kMmEmbedDim}, 703U));
+    tensors.push_back(
+        make_bf16_tensor("model.vision_embedder.patch_ln2.weight", {kMmEmbedDim}, 704U));
+    tensors.push_back(
+        make_bf16_tensor("model.vision_embedder.patch_ln2.bias", {kMmEmbedDim}, 705U));
+    tensors.push_back(make_bf16_tensor("model.vision_embedder.pos_embedding",
+                                       {kPosEmbSize, 2U, kMmEmbedDim}, 706U));
+    tensors.push_back(
+        make_bf16_tensor("model.vision_embedder.pos_norm.weight", {kMmEmbedDim}, 707U));
+    tensors.push_back(make_bf16_tensor("model.vision_embedder.pos_norm.bias", {kMmEmbedDim}, 708U));
+    tensors.push_back(make_bf16_tensor("model.embed_vision.embedding_projection.weight",
+                                       {kTextHidden, kMmEmbedDim}, 709U));
+    tensors.push_back(make_bf16_tensor("model.embed_audio.embedding_projection.weight",
+                                       {kTextHidden, kAudioEmbedDim}, 710U));
+    return tensors;
+}
+
+void write_synthetic_gemma4_unified_checkpoint(const std::filesystem::path& dir,
+                                               std::span<const SyntheticTensor> tensors,
+                                               bool write_processor_config = true,
+                                               bool use_eoa_token_index = true) {
+    write_synthetic_gemma4_checkpoint(dir, tensors, false);
+    nlohmann::json cfg = load_json_file(dir / "config.json");
+    cfg["boi_token_id"] = 255999;
+    cfg["image_token_id"] = 258880;
+    cfg["eoi_token_id"] = 258882;
+    cfg["boa_token_id"] = 256000;
+    cfg["audio_token_id"] = 258881;
+    if (use_eoa_token_index) {
+        cfg["eoa_token_index"] = 258883;
+    } else {
+        cfg["eoa_token_id"] = 258883;
+    }
+    cfg["vision_config"] = {
+        {"model_type", "gemma4_unified_vision"},
+        {"patch_size", 4},
+        {"pooling_kernel_size", 2},
+        {"mm_embed_dim", 64},
+        {"mm_posemb_size", 32},
+        {"output_proj_dims", 128},
+        {"rms_norm_eps", 1.0e-6},
+    };
+    cfg["audio_config"] = {
+        {"model_type", "gemma4_unified_audio"},
+        {"audio_embed_dim", 64},
+        {"rms_norm_eps", 1.0e-6},
+    };
+    write_text_file(dir / "config.json", cfg.dump(2));
+
+    if (write_processor_config) {
+        const nlohmann::json proc{
+            {"audio_seq_length", 100},
+            {"image_processor",
+             {
+                 {"max_soft_tokens", 16},
+                 {"patch_size", 4},
+                 {"pooling_kernel_size", 2},
+             }},
+            {"feature_extractor",
+             {
+                 {"audio_samples_per_token", 64},
+                 {"sampling_rate", 16000},
+             }},
+        };
+        write_text_file(dir / "processor_config.json", proc.dump(2));
+    }
+}
+
+TEST(WarpConvertGemma4UnifiedTest, ConvertsUnifiedEmbedderAloneAndWithDrafterMxfp8AndTied) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_unified_tensors();
+    StringMap<const SyntheticTensor*> by_name;
+    for (const SyntheticTensor& t : tensors) {
+        by_name.emplace(t.name, &t);
+    }
+
+    const auto ckpt_dir = tmp.path / "gemma4_unified_ckpt";
+    write_synthetic_gemma4_unified_checkpoint(ckpt_dir, tensors, true, true);
+
+    // 1. Standalone gemma4_unified (tied BF16 lm_head).
+    {
+        const auto out_warp = tmp.path / "gemma4_unified_tied.warp";
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_warp;
+        opts.num_threads = 2U;
+        const auto conv = convert_hf_to_warp(opts);
+        ASSERT_TRUE(conv.ok()) << conv.error;
+        // meta, tokenizer, tensors.index, gemma4_unified (4K), embeddings, dense (2M).
+        EXPECT_EQ(conv.value->section_count, 6U);
+        // 24 base tensors + 11 unified tensors = 35 tensors.
+        EXPECT_EQ(conv.value->tensor_count, 35U);
+        EXPECT_EQ(conv.value->quantized_tensors, 8U);
+
+        ASSERT_TRUE(verify_warp_file(out_warp, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full =
+            verify_warp_file(out_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+        auto wf_res = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        const WarpFile& wf = *wf_res.value;
+
+        // Verify strict ALIGN_4K-before-ALIGN_2M contiguous section layout.
+        ASSERT_EQ(wf.sections().size(), 6U);
+        EXPECT_EQ(section_entry_name(wf.sections()[0]), "meta");
+        EXPECT_EQ(section_entry_name(wf.sections()[1]), "tokenizer");
+        EXPECT_EQ(section_entry_name(wf.sections()[2]), "tensors.index");
+        EXPECT_EQ(section_entry_name(wf.sections()[3]), kSectionGemma4Unified);
+        EXPECT_EQ(wf.sections()[3].alignment, kWarpAlign4K);
+        EXPECT_EQ(wf.sections()[3].offset, wf.sections()[2].offset + wf.sections()[2].stored_size);
+        EXPECT_EQ(section_entry_name(wf.sections()[4]), "embeddings");
+        EXPECT_EQ(wf.sections()[4].alignment, kWarpAlign2M);
+        EXPECT_EQ(section_entry_name(wf.sections()[5]), "dense");
+        EXPECT_EQ(wf.sections()[5].alignment, kWarpAlign2M);
+
+        auto meta_text = wf.read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_TRUE(meta.at("capabilities").at("vision").get<bool>());
+        EXPECT_TRUE(meta.at("capabilities").at("audio").get<bool>());
+        EXPECT_FALSE(meta.at("capabilities").at("mtp").get<bool>());
+        EXPECT_EQ(meta.at("modalities"), nlohmann::json::array({"text", "image", "audio"}));
+        EXPECT_EQ(meta.at("embed_placement").get<std::string>(), "vram");
+        EXPECT_EQ(meta.at("footprint").at(std::string(kSectionGemma4Unified)).get<uint64_t>(),
+                  wf.sections()[3].size);
+
+        const nlohmann::json& vc = meta.at("vision_config");
+        EXPECT_EQ(vc.at("patch_size").get<uint32_t>(), 4U);
+        EXPECT_EQ(vc.at("pooling_kernel_size").get<uint32_t>(), 2U);
+        EXPECT_EQ(vc.at("max_soft_tokens").get<uint32_t>(), 16U);
+        EXPECT_EQ(vc.at("mm_embed_dim").get<uint32_t>(), 64U);
+        EXPECT_EQ(vc.at("mm_posemb_size").get<uint32_t>(), 32U);
+        EXPECT_EQ(vc.at("output_proj_dims").get<uint32_t>(), 128U);
+        EXPECT_DOUBLE_EQ(vc.at("layer_norm_eps").get<double>(), 1.0e-5);
+        EXPECT_DOUBLE_EQ(vc.at("rms_norm_eps").get<double>(), 1.0e-6);
+        EXPECT_EQ(vc.at("boi_token_id").get<uint32_t>(), 255999U);
+        EXPECT_EQ(vc.at("image_token_id").get<uint32_t>(), 258880U);
+        EXPECT_EQ(vc.at("eoi_token_id").get<uint32_t>(), 258882U);
+
+        const nlohmann::json& ac = meta.at("audio_config");
+        EXPECT_EQ(ac.at("audio_embed_dim").get<uint32_t>(), 64U);
+        EXPECT_EQ(ac.at("audio_samples_per_token").get<uint32_t>(), 64U);
+        EXPECT_EQ(ac.at("audio_seq_length").get<uint32_t>(), 100U);
+        EXPECT_EQ(ac.at("sampling_rate").get<uint32_t>(), 16000U);
+        EXPECT_DOUBLE_EQ(ac.at("rms_norm_eps").get<double>(), 1.0e-6);
+        EXPECT_EQ(ac.at("boa_token_id").get<uint32_t>(), 256000U);
+        EXPECT_EQ(ac.at("audio_token_id").get<uint32_t>(), 258881U);
+        EXPECT_EQ(ac.at("eoa_token_id").get<uint32_t>(), 258883U);
+
+        // Bit-exact roundtrip verification of all 11 BF16 tensors and 256 B alignment.
+        auto idx_res = wf.load_tensor_index();
+        ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+        auto uni_bytes_res = wf.read_section_bytes(kSectionGemma4Unified);
+        ASSERT_TRUE(uni_bytes_res.ok()) << uni_bytes_res.error;
+        const std::vector<std::byte>& uni_bytes = *uni_bytes_res.value;
+
+        size_t unified_seen = 0U;
+        for (const WarpTensorDesc& desc : idx_res.value->tensors) {
+            if (desc.section != kSectionGemma4Unified) {
+                continue;
+            }
+            ++unified_seen;
+            EXPECT_EQ(desc.codec, WarpCodec::BF16) << desc.name;
+            EXPECT_EQ(desc.data_offset % kWarpPlaneAlign, 0ULL) << desc.name;
+            const SyntheticTensor& src = *by_name.at(desc.name);
+            ASSERT_EQ(desc.data_size, src.raw_bytes.size()) << desc.name;
+            EXPECT_EQ(std::memcmp(uni_bytes.data() + desc.data_offset, src.raw_bytes.data(),
+                                  src.raw_bytes.size()),
+                      0)
+                << desc.name;
+        }
+        EXPECT_EQ(unified_seen, 11U);
+    }
+
+    // 2. Combined with --drafter-dir under both --mxfp8-lm-head and --tied-bf16-lm-head.
+    const auto drafter_dir = tmp.path / "gemma4_unified_drafter";
+    write_synthetic_drafter_mtp_checkpoint(drafter_dir, build_synthetic_drafter_mtp_tensors());
+
+    for (const bool mxfp8_lm : {true, false}) {
+        const auto out_warp =
+            tmp.path / (mxfp8_lm ? "gemma4_unified_dr_mxfp8.warp" : "gemma4_unified_dr_tied.warp");
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_warp;
+        opts.drafter_dir = drafter_dir;
+        opts.mxfp8_lm_head = mxfp8_lm;
+        opts.num_threads = 2U;
+
+        const auto conv = convert_hf_to_warp(opts);
+        ASSERT_TRUE(conv.ok()) << (mxfp8_lm ? "mxfp8" : "tied") << ": " << conv.error;
+        EXPECT_EQ(conv.value->section_count, 7U);
+
+        ASSERT_TRUE(verify_warp_file(out_warp, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full =
+            verify_warp_file(out_warp, VerifyOptions{.quick = false, .num_threads = 2U});
+        ASSERT_TRUE(full.valid) << verify_report_to_text(full);
+
+        auto wf_res = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        const WarpFile& wf = *wf_res.value;
+        ASSERT_EQ(wf.sections().size(), 7U);
+        EXPECT_EQ(section_entry_name(wf.sections()[3]), kSectionGemma4Unified);
+        EXPECT_EQ(wf.sections()[3].alignment, kWarpAlign4K);
+        EXPECT_EQ(section_entry_name(wf.sections()[4]), "embeddings");
+        EXPECT_EQ(wf.sections()[4].alignment, kWarpAlign2M);
+        EXPECT_EQ(section_entry_name(wf.sections()[6]), kSectionDrafterMtp);
+        EXPECT_EQ(wf.sections()[6].alignment, kWarpAlign2M);
+
+        auto meta_text = wf.read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_TRUE(meta.at("capabilities").at("vision").get<bool>());
+        EXPECT_TRUE(meta.at("capabilities").at("audio").get<bool>());
+        EXPECT_TRUE(meta.at("capabilities").at("mtp").get<bool>());
+        EXPECT_EQ(meta.at("embed_placement").get<std::string>(), mxfp8_lm ? "pinned_ram" : "vram");
+
+        auto idx_res = wf.load_tensor_index();
+        ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+        EXPECT_EQ(idx_res.value->find("model.language_model.lm_head.weight") != nullptr, mxfp8_lm);
+        EXPECT_NE(idx_res.value->find("drafter.mtp.lm_head.weight"), nullptr);
+        EXPECT_NE(idx_res.value->find("model.embed_audio.embedding_projection.weight"), nullptr);
+    }
+
+    // 3. Fallback when processor_config.json is absent and config uses eoa_token_id instead of
+    //    eoa_token_index.
+    {
+        const auto fallback_dir = tmp.path / "gemma4_unified_no_proc";
+        write_synthetic_gemma4_unified_checkpoint(fallback_dir, tensors, false, false);
+        const auto out_warp = tmp.path / "gemma4_unified_no_proc.warp";
+
+        ConvertOptions opts;
+        opts.input_dir = fallback_dir;
+        opts.output_path = out_warp;
+        const auto conv = convert_hf_to_warp(opts);
+        ASSERT_TRUE(conv.ok()) << conv.error;
+        ASSERT_TRUE(verify_warp_file(out_warp, VerifyOptions{.quick = false}).valid);
+
+        auto wf_res = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        auto meta_text = wf_res.value->read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_EQ(meta.at("vision_config").at("max_soft_tokens").get<uint32_t>(), 280U);
+        EXPECT_EQ(meta.at("audio_config").at("audio_samples_per_token").get<uint32_t>(), 64U);
+        EXPECT_EQ(meta.at("audio_config").at("audio_seq_length").get<uint32_t>(), 750U);
+        EXPECT_EQ(meta.at("audio_config").at("sampling_rate").get<uint32_t>(), 16000U);
+        EXPECT_EQ(meta.at("audio_config").at("eoa_token_id").get<uint32_t>(), 258883U);
+    }
+}
+
+TEST(WarpConvertGemma4UnifiedTest, RejectsPartialCheckpointNonFiniteWrongDtypeAndBadConfig) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_unified_tensors();
+
+    // 1. Partial checkpoints (missing 1 tensor, or only 1 of 11 present) must be rejected cleanly.
+    {
+        const auto dir = tmp.path / "uni_partial_10_of_11";
+        write_synthetic_gemma4_unified_checkpoint(
+            dir, drop_synthetic_tensor(tensors, "model.embed_audio.embedding_projection.weight"));
+        const auto out = tmp.path / "uni_partial_10_of_11.warp";
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = out;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("partial gemma4_unified"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(out));
+    }
+    {
+        std::vector<SyntheticTensor> only_one = build_synthetic_gemma4_tensors();
+        only_one.push_back(
+            make_bf16_tensor("model.vision_embedder.patch_ln1.weight", {192U}, 700U));
+        const auto dir = tmp.path / "uni_partial_1_of_11";
+        write_synthetic_gemma4_unified_checkpoint(dir, only_one);
+        const auto out = tmp.path / "uni_partial_1_of_11.warp";
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = out;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("partial gemma4_unified"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(out));
+    }
+
+    // 2. Non-finite BF16 (NaN and +Inf) inside gemma4_unified fails cleanly and removes output.
+    for (const uint16_t bad_bf16 : {uint16_t{0x7FC0U}, uint16_t{0x7F80U}}) {
+        std::vector<SyntheticTensor> bad_tensors = tensors;
+        for (SyntheticTensor& t : bad_tensors) {
+            if (t.name == "model.vision_embedder.pos_embedding") {
+                std::memcpy(t.raw_bytes.data(), &bad_bf16, sizeof(bad_bf16));
+                break;
+            }
+        }
+        const auto dir = tmp.path / std::format("uni_nonfinite_{}", bad_bf16);
+        write_synthetic_gemma4_unified_checkpoint(dir, bad_tensors);
+        const auto out = tmp.path / std::format("uni_nonfinite_{}.warp", bad_bf16);
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = out;
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("non-finite BF16"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(out));
+    }
+
+    // 3. Wrong dtype (F32 instead of BF16) and wrong shape (transposed pos_embedding) fail cleanly.
+    {
+        const auto dir = tmp.path / "uni_bad_dtype";
+        write_synthetic_gemma4_unified_checkpoint(
+            dir,
+            replace_synthetic_tensor(
+                tensors, make_f32_tensor("model.vision_embedder.patch_ln1.weight", {192U}, 700U)));
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "uni_bad_dtype.warp";
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("must be BF16"), std::string::npos) << res.error;
+    }
+    {
+        const auto dir = tmp.path / "uni_bad_shape";
+        const SyntheticTensor bad_pos =
+            make_bf16_tensor("model.vision_embedder.pos_embedding", {2U, 32U, 64U}, 706U);
+        write_synthetic_gemma4_unified_checkpoint(dir, replace_synthetic_tensor(tensors, bad_pos));
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "uni_bad_shape.warp";
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("unexpected shape"), std::string::npos) << res.error;
+    }
+
+    // 4. Config & processor_config.json errors fail strictly.
+    {
+        const auto dir = tmp.path / "uni_bad_cfg";
+        write_synthetic_gemma4_unified_checkpoint(dir, tensors);
+        const nlohmann::json base_cfg = load_json_file(dir / "config.json");
+        const nlohmann::json base_proc = load_json_file(dir / "processor_config.json");
+
+        auto run_bad_cfg = [&](std::string_view tag,
+                               const std::function<void(nlohmann::json&)>& mut) {
+            nlohmann::json cfg = base_cfg;
+            mut(cfg);
+            write_text_file(dir / "config.json", cfg.dump(2));
+            write_text_file(dir / "processor_config.json", base_proc.dump(2));
+            ConvertOptions opts;
+            opts.input_dir = dir;
+            opts.output_path = tmp.path / ("uni_cfg_" + std::string(tag) + ".warp");
+            EXPECT_FALSE(convert_hf_to_warp(opts).ok()) << tag;
+        };
+
+        run_bad_cfg("output_proj_mismatch",
+                    [](nlohmann::json& c) { c["vision_config"]["output_proj_dims"] = 64; });
+        run_bad_cfg("missing_audio_cfg", [](nlohmann::json& c) { c.erase("audio_config"); });
+        run_bad_cfg("bad_eoa_index_no_fallback", [](nlohmann::json& c) {
+            c["eoa_token_index"] = -1;
+            c["eoa_token_id"] = 258883;
+        });
+
+        write_text_file(dir / "config.json", base_cfg.dump(2));
+        nlohmann::json bad_proc = base_proc;
+        bad_proc["feature_extractor"]["audio_samples_per_token"] = 128;
+        write_text_file(dir / "processor_config.json", bad_proc.dump(2));
+        ConvertOptions proc_opts;
+        proc_opts.input_dir = dir;
+        proc_opts.output_path = tmp.path / "uni_bad_proc_samples.warp";
+        const auto proc_res = convert_hf_to_warp(proc_opts);
+        EXPECT_FALSE(proc_res.ok());
+        EXPECT_NE(proc_res.error.find("audio_samples_per_token"), std::string::npos)
+            << proc_res.error;
+
+        write_text_file(dir / "processor_config.json", "{malformed json");
+        proc_opts.output_path = tmp.path / "uni_malformed_proc.warp";
+        EXPECT_FALSE(convert_hf_to_warp(proc_opts).ok());
     }
 }
 

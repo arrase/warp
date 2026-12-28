@@ -1906,5 +1906,256 @@ TEST(WarpVerifyVisionTest, AuditsVisionAlignmentSha256NonFiniteBf16AndMissingTen
                      [](nlohmann::json& m) { m["vision_config"]["fused_projections"] = false; });
 }
 
+void write_synthetic_gemma4_unified_warp_fixture(const std::filesystem::path& path) {
+    constexpr uint64_t kPatchSize = 4U;
+    constexpr uint64_t kPoolKernel = 2U;
+    constexpr uint64_t kPatchDim = 3U * (kPatchSize * kPoolKernel) * (kPatchSize * kPoolKernel);
+    constexpr uint64_t kMmEmbedDim = 64U;
+    constexpr uint64_t kPosEmbSize = 32U;
+    constexpr uint64_t kTextHidden = 128U;
+    constexpr uint64_t kAudioEmbedDim = 64U;
+
+    std::vector<SyntheticTensor> tensors = build_synthetic_gemma4_tensors();
+    tensors.push_back(
+        make_bf16_tensor("model.vision_embedder.patch_ln1.weight", {kPatchDim}, 700U));
+    tensors.push_back(make_bf16_tensor("model.vision_embedder.patch_ln1.bias", {kPatchDim}, 701U));
+    tensors.push_back(make_bf16_tensor("model.vision_embedder.patch_dense.weight",
+                                       {kMmEmbedDim, kPatchDim}, 702U));
+    tensors.push_back(
+        make_bf16_tensor("model.vision_embedder.patch_dense.bias", {kMmEmbedDim}, 703U));
+    tensors.push_back(
+        make_bf16_tensor("model.vision_embedder.patch_ln2.weight", {kMmEmbedDim}, 704U));
+    tensors.push_back(
+        make_bf16_tensor("model.vision_embedder.patch_ln2.bias", {kMmEmbedDim}, 705U));
+    tensors.push_back(make_bf16_tensor("model.vision_embedder.pos_embedding",
+                                       {kPosEmbSize, 2U, kMmEmbedDim}, 706U));
+    tensors.push_back(
+        make_bf16_tensor("model.vision_embedder.pos_norm.weight", {kMmEmbedDim}, 707U));
+    tensors.push_back(make_bf16_tensor("model.vision_embedder.pos_norm.bias", {kMmEmbedDim}, 708U));
+    tensors.push_back(make_bf16_tensor("model.embed_vision.embedding_projection.weight",
+                                       {kTextHidden, kMmEmbedDim}, 709U));
+    tensors.push_back(make_bf16_tensor("model.embed_audio.embedding_projection.weight",
+                                       {kTextHidden, kAudioEmbedDim}, 710U));
+
+    const auto ckpt_dir = path.parent_path() / "gemma4_unified_verify_ckpt";
+    write_synthetic_gemma4_checkpoint(ckpt_dir, tensors, false);
+    {
+        std::ifstream cfg_in(ckpt_dir / "config.json");
+        nlohmann::json cfg = nlohmann::json::parse(cfg_in);
+        cfg["boi_token_id"] = 255999;
+        cfg["image_token_id"] = 258880;
+        cfg["eoi_token_id"] = 258882;
+        cfg["boa_token_id"] = 256000;
+        cfg["audio_token_id"] = 258881;
+        cfg["eoa_token_index"] = 258883;
+        cfg["vision_config"] = {
+            {"model_type", "gemma4_unified_vision"},
+            {"patch_size", kPatchSize},
+            {"pooling_kernel_size", kPoolKernel},
+            {"mm_embed_dim", kMmEmbedDim},
+            {"mm_posemb_size", kPosEmbSize},
+            {"output_proj_dims", kTextHidden},
+            {"rms_norm_eps", 1.0e-6},
+        };
+        cfg["audio_config"] = {
+            {"model_type", "gemma4_unified_audio"},
+            {"audio_embed_dim", kAudioEmbedDim},
+            {"rms_norm_eps", 1.0e-6},
+        };
+        write_text_file(ckpt_dir / "config.json", cfg.dump(2));
+    }
+    const nlohmann::json proc_cfg{
+        {"audio_seq_length", 100},
+        {"image_processor", {{"max_soft_tokens", 16}}},
+        {"feature_extractor",
+         {
+             {"audio_samples_per_token", kAudioEmbedDim},
+             {"sampling_rate", 16000},
+         }},
+    };
+    write_text_file(ckpt_dir / "processor_config.json", proc_cfg.dump(2));
+
+    ConvertOptions opts;
+    opts.input_dir = ckpt_dir;
+    opts.output_path = path;
+    opts.num_threads = 2U;
+    const auto conv = convert_hf_to_warp(opts);
+    ASSERT_TRUE(conv.ok()) << conv.error;
+}
+
+TEST(WarpVerifyGemma4UnifiedTest, AuditsAlignmentSha256NonFiniteBf16TensorsMetaAndMutualExclusion) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    const auto base_warp = tmp.path / "gemma4_unified_valid.warp";
+    write_synthetic_gemma4_unified_warp_fixture(base_warp);
+    ASSERT_TRUE(verify_warp_file(base_warp, VerifyOptions{.quick = true}).valid);
+    ASSERT_TRUE(verify_warp_file(base_warp, VerifyOptions{.quick = false}).valid);
+
+    auto wf_res = WarpFile::open(base_warp);
+    ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+    const WarpFile& wf = *wf_res.value;
+    const SectionEntry* uni_sec = wf.find_section(kSectionGemma4Unified);
+    ASSERT_NE(uni_sec, nullptr);
+    EXPECT_EQ(uni_sec->alignment, kWarpAlign4K);
+    auto orig_uni_res = wf.read_section_bytes(kSectionGemma4Unified);
+    ASSERT_TRUE(orig_uni_res.ok()) << orig_uni_res.error;
+    auto idx_res = wf.load_tensor_index();
+    ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+
+    // 1. Red control: corrupted gemma4_unified payload bit-flip -> passes open & quick, FAILS full
+    //    SHA-256.
+    {
+        const auto p = tmp.path / "unified_tampered_sha.warp";
+        std::filesystem::copy_file(base_warp, p);
+        std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        f.seekg(static_cast<std::streamoff>(uni_sec->offset));
+        char b = 0;
+        f.read(&b, 1);
+        b ^= 0x01;
+        f.seekp(static_cast<std::streamoff>(uni_sec->offset));
+        f.write(&b, 1);
+        f.close();
+
+        EXPECT_TRUE(WarpFile::open(p).ok());
+        EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("SHA-256 mismatch"), std::string::npos) << full.errors[0];
+    }
+
+    // 2. Red control: injected NaN and +Inf BF16 inside gemma4_unified (with valid recomputed
+    //    SHA-256) -> passes quick, FAILS full non-finite BF16 audit!
+    const WarpTensorDesc* aud_proj =
+        idx_res.value->find("model.embed_audio.embedding_projection.weight");
+    ASSERT_NE(aud_proj, nullptr);
+    for (const uint16_t bad_bf16 : {uint16_t{0x7FC0U}, uint16_t{0x7F80U}}) {
+        std::vector<std::byte> bad_uni = *orig_uni_res.value;
+        std::memcpy(bad_uni.data() + aud_proj->data_offset, &bad_bf16, sizeof(bad_bf16));
+        const auto p = tmp.path / ("unified_nonfinite_" + std::to_string(bad_bf16) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, kSectionGemma4Unified, bad_uni);
+
+        EXPECT_TRUE(verify_warp_file(p, VerifyOptions{.quick = true}).valid);
+        const VerifyReport full = verify_warp_file(p, VerifyOptions{.quick = false});
+        EXPECT_FALSE(full.valid);
+        ASSERT_FALSE(full.errors.empty());
+        EXPECT_NE(full.errors[0].find("non-finite BF16"), std::string::npos) << full.errors[0];
+        EXPECT_NE(full.errors[0].find("embed_audio.embedding_projection.weight"), std::string::npos)
+            << full.errors[0];
+    }
+
+    // 3. Red control: wrong ALIGN_2M alignment on gemma4_unified -> rejected.
+    {
+        const auto p = tmp.path / "unified_align2m.warp";
+        auto w = WarpWriter::create(p, WarpArchId::GEMMA4_UNIFIED);
+        ASSERT_TRUE(w.ok()) << w.error;
+        const std::vector<std::byte> payload(kWarpAlign4K, std::byte{0x00});
+        ASSERT_TRUE(w.value->write_section(kSectionGemma4Unified, kWarpAlign2M, payload).ok());
+        ASSERT_TRUE(w.value->finalize().ok());
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("ALIGN_4K"), std::string::npos) << rep.errors[0];
+    }
+
+    // 4. Red control: missing tensor and wrong shape in tensors.index for gemma4_unified.
+    auto idx_text = wf.read_section_text("tensors.index");
+    ASSERT_TRUE(idx_text.ok()) << idx_text.error;
+    const nlohmann::json base_idx = nlohmann::json::parse(*idx_text.value);
+    {
+        nlohmann::json mutated = base_idx;
+        filter_index_tensors_out(mutated, "name", "model.embed_audio.embedding_projection.weight");
+        const std::string text = mutated.dump(2) + "\n";
+        const auto p = tmp.path / "unified_missing_tensor.warp";
+        rewrite_warp_replacing_section(base_warp, p, "tensors.index",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("exactly 11 tensors"), std::string::npos) << rep.errors[0];
+    }
+    {
+        nlohmann::json mutated = base_idx;
+        for (nlohmann::json& t : mutated["tensors"]) {
+            if (t.at("name").get<std::string>() == "model.vision_embedder.pos_embedding") {
+                t["shape"] = nlohmann::json::array({2U, 32U, 64U});
+                break;
+            }
+        }
+        const std::string text = mutated.dump(2) + "\n";
+        const auto p = tmp.path / "unified_bad_shape.warp";
+        rewrite_warp_replacing_section(base_warp, p, "tensors.index",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        ASSERT_FALSE(rep.errors.empty());
+        EXPECT_NE(rep.errors[0].find("inconsistent shape"), std::string::npos) << rep.errors[0];
+    }
+
+    // 5. Red control: file containing BOTH 'gemma4_unified' (4K) and 'vision' (2M) -> rejected!
+    {
+        const auto p = tmp.path / "both_unified_and_vision.warp";
+        auto w = WarpWriter::create(p, WarpArchId::GEMMA4_UNIFIED);
+        ASSERT_TRUE(w.ok()) << w.error;
+        for (const SectionEntry& sec : wf.sections()) {
+            const std::string_view name = section_entry_name(sec);
+            auto bytes = wf.read_section_bytes(name);
+            ASSERT_TRUE(bytes.ok()) << bytes.error;
+            ASSERT_TRUE(w.value->write_section(name, sec.alignment, *bytes.value).ok());
+        }
+        const std::vector<std::byte> dummy_vis(kWarpAlign4K, std::byte{0x00});
+        ASSERT_TRUE(w.value->write_section(kSectionVision, kWarpAlign2M, dummy_vis).ok());
+        ASSERT_TRUE(w.value->finalize().ok());
+
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid);
+        bool saw_both_err = false;
+        for (const std::string& e : rep.errors) {
+            if (e.find("cannot contain both 'vision' and 'gemma4_unified'") != std::string::npos) {
+                saw_both_err = true;
+            }
+        }
+        EXPECT_TRUE(saw_both_err) << verify_report_to_text(rep);
+    }
+
+    // 6. Red controls on meta fields for gemma4_unified.
+    auto meta_text = wf.read_section_text("meta");
+    ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+    const nlohmann::json base_meta = nlohmann::json::parse(*meta_text.value);
+    auto run_bad_uni_meta = [&](std::string_view tag, std::string_view expected_substr,
+                                const std::function<void(nlohmann::json&)>& mut) {
+        nlohmann::json m = base_meta;
+        mut(m);
+        const std::string text = serialize_meta_converged(std::move(m));
+        const auto p = tmp.path / ("unified_bad_meta_" + std::string(tag) + ".warp");
+        rewrite_warp_replacing_section(base_warp, p, "meta",
+                                       std::as_bytes(std::span<const char>(text)));
+        const VerifyReport rep = verify_warp_file(p, VerifyOptions{.quick = true});
+        EXPECT_FALSE(rep.valid) << tag;
+        ASSERT_FALSE(rep.errors.empty()) << tag;
+        EXPECT_NE(rep.errors[0].find(expected_substr), std::string::npos)
+            << tag << ": " << rep.errors[0];
+    };
+
+    run_bad_uni_meta("caps_vision_false", "capabilities.vision",
+                     [](nlohmann::json& m) { m["capabilities"]["vision"] = false; });
+    run_bad_uni_meta("caps_audio_false", "capabilities.audio",
+                     [](nlohmann::json& m) { m["capabilities"]["audio"] = false; });
+    run_bad_uni_meta(
+        "missing_audio_modality", "modalities must include 'audio'",
+        [](nlohmann::json& m) { m["modalities"] = nlohmann::json::array({"text", "image"}); });
+    run_bad_uni_meta("missing_audio_config", "audio_config",
+                     [](nlohmann::json& m) { m.erase("audio_config"); });
+    run_bad_uni_meta("bad_ln_eps", "layer_norm_eps",
+                     [](nlohmann::json& m) { m["vision_config"]["layer_norm_eps"] = 0.0; });
+    run_bad_uni_meta("samples_dim_mismatch", "audio_samples_per_token",
+                     [](nlohmann::json& m) { m["audio_config"]["audio_samples_per_token"] = 128; });
+    run_bad_uni_meta("footprint_mismatch", "footprint size mismatch", [](nlohmann::json& m) {
+        const std::string key(kSectionGemma4Unified);
+        m["footprint"][key] = m["footprint"][key].get<uint64_t>() + 1ULL;
+    });
+}
+
 } // namespace
 } // namespace warp

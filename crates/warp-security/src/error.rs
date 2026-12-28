@@ -215,6 +215,17 @@ impl ApiError {
     }
 
     #[must_use]
+    pub fn audio_not_supported(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            None,
+            Some("audio_not_supported".to_owned()),
+        )
+    }
+
+    #[must_use]
     pub fn unsupported_media_source(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
@@ -311,6 +322,12 @@ mod tests {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "audio_too_large",
                 "input exceeds 32 MiB",
+            ),
+            (
+                ApiError::audio_not_supported("model does not support audio inputs"),
+                StatusCode::BAD_REQUEST,
+                "audio_not_supported",
+                "model does not support audio inputs",
             ),
         ];
 

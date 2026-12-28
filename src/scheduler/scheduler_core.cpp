@@ -198,7 +198,8 @@ void classify_spec_commit_event(StepEvent& ev, warp_finish_reason_t ext_reason, 
     int64_t prev_end = 0;
     const auto prompt_len_i64 = static_cast<int64_t>(prompt_len);
     for (const MediaSpanDesc& span : spans) {
-        if (span.token_offset < 0 || span.token_count <= 0 || span.token_count > max_chunk_tokens) {
+        if (span.token_offset < 0 || span.token_count <= 0 ||
+            (is_bidir_media_span(span) && span.token_count > max_chunk_tokens)) {
             return false;
         }
         const auto s = static_cast<int64_t>(span.token_offset);
@@ -216,6 +217,9 @@ align_prefill_chunk_for_media_spans(int q_offset, int chunk_len,
                                     std::span<const MediaSpanDesc> spans) noexcept {
     int aligned_len = chunk_len;
     for (const MediaSpanDesc& span : spans) {
+        if (!is_bidir_media_span(span)) {
+            continue;
+        }
         const int s = span.token_offset;
         const int e = span.token_offset + span.token_count;
         if (s < q_offset + aligned_len && e > q_offset + aligned_len) {
@@ -1040,6 +1044,70 @@ std::vector<ForcedScoreChunkPlan> plan_forced_score_chunks(int total_tokens, int
         q_offset += chunk_len;
     }
     return chunks;
+}
+
+std::vector<ForcedScoreChunkPlan>
+plan_media_aligned_score_chunks(int hit_tokens, int total_tokens, int chunk_size,
+                                int lm_head_micro_batch, std::span<const MediaSpanDesc> spans) {
+    const int rem_tokens = total_tokens - hit_tokens;
+    if (rem_tokens <= 0 || chunk_size <= 0 || lm_head_micro_batch <= 0) {
+        return {};
+    }
+    if (spans.empty()) {
+        return plan_forced_score_chunks(rem_tokens, chunk_size, lm_head_micro_batch);
+    }
+    std::vector<ForcedScoreChunkPlan> plans;
+    int rel = 0;
+    while (rel < rem_tokens) {
+        const int abs_start = hit_tokens + rel;
+        int len = std::min(chunk_size, rem_tokens - rel);
+        for (const MediaSpanDesc& span : spans) {
+            if (!is_bidir_media_span(span)) {
+                continue;
+            }
+            const int s = span.token_offset;
+            const int e = span.token_offset + span.token_count;
+            if (s < abs_start + len && e > abs_start + len && s > abs_start) {
+                len = s - abs_start;
+            }
+        }
+        ForcedScoreChunkPlan p{};
+        p.q_offset = rel;
+        p.chunk_len = len;
+        p.kv_len_after = rel + len;
+        for (int local = 0; local < len; local += lm_head_micro_batch) {
+            const int mb_count = std::min(lm_head_micro_batch, len - local);
+            p.lm_head_micro_batches.push_back(MicroBatchRange{
+                .local_offset = local,
+                .global_offset = rel + local,
+                .count = mb_count,
+            });
+        }
+        plans.push_back(std::move(p));
+        rel += len;
+    }
+    return plans;
+}
+
+std::vector<attn::AttnBidirSpan>
+collect_chunk_bidir_spans(std::span<const MediaSpanDesc> media_spans, int chunk_beg,
+                          int chunk_end) {
+    std::vector<attn::AttnBidirSpan> out;
+    if (media_spans.empty() || chunk_end <= chunk_beg) {
+        return out;
+    }
+    out.reserve(media_spans.size());
+    for (const MediaSpanDesc& span : media_spans) {
+        if (!is_bidir_media_span(span)) {
+            continue;
+        }
+        const int s = span.token_offset;
+        const int e = span.token_offset + span.token_count;
+        if (s < chunk_end && e > chunk_beg) {
+            out.push_back(attn::AttnBidirSpan{.start = s, .end = e});
+        }
+    }
+    return out;
 }
 
 bool consume_ff_burst_tokens(uint64_t request_id, std::span<const int32_t> ff_tokens,
