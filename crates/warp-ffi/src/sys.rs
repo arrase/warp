@@ -173,6 +173,8 @@ pub use warp_vision_mode_t::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum warp_media_kind_t {
     WARP_MEDIA_IMAGE_RGB8 = 1,
+    WARP_MEDIA_AUDIO_PCM16K = 2,
+    WARP_MEDIA_AUDIO_MEL128 = 3,
 }
 pub use warp_media_kind_t::*;
 

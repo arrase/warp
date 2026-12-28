@@ -1,0 +1,23 @@
+[package]
+name = "warp-media-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rayon.workspace = true
+realfft.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+warp-media-pool = { path = "../warp-media-pool" }
+
+[[bin]]
+name = "bench_audio_dsp"
+path = "src/bin/bench_audio_dsp.rs"
+
+[dev-dependencies]
+tokio.workspace = true
+warp-golden = { path = "../warp-golden" }

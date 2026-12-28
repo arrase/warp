@@ -252,9 +252,11 @@ impl ModelHandle for VisionStubModel {
         if is_cancelled() {
             return Err(TokenizerError::Cancelled);
         }
-        let encoded = self
-            .tokenizer
-            .encode_segments_with_images(&rendered.segments, image_soft_token_counts)?;
+        let encoded = self.tokenizer.encode_segments_multimodal(
+            &rendered.segments,
+            image_soft_token_counts,
+            &[],
+        )?;
         let prompt_opens_thought =
             rendered.prompt_opens_thought || prompt_tokens_open_thought(&encoded.tokens);
         Ok(PreparedPrompt {

@@ -278,19 +278,23 @@ pub fn synthetic_tokenizer() -> Gemma4Tokenizer {
     Gemma4Tokenizer::from_json_bytes(&bytes).expect("synthetic tokenizer loads")
 }
 
-/// Extends `synthetic_gemma4_tokenizer_json()` with exact Gemma 4 vision special token IDs
-/// (`<|image>` = 255999, `<|image|>` = 258880, `<image|>` = 258882).
+/// Extends `synthetic_gemma4_tokenizer_json()` with exact Gemma 4 vision and audio special token
+/// IDs (`<|image>` = 255999, `<|audio>` = 256000, `<|image|>` = 258880, `<|audio|>` = 258881,
+/// `<image|>` = 258882, `<audio|>` = 258883).
 pub fn synthetic_multimodal_gemma4_tokenizer_json() -> Vec<u8> {
     let mut doc: Value = serde_json::from_slice(&synthetic_gemma4_tokenizer_json())
         .expect("synthetic tokenizer JSON parses");
-    let vision_specials: &[(u32, &str)] = &[
+    let media_specials: &[(u32, &str)] = &[
         (255_999, "<|image>"),
+        (256_000, "<|audio>"),
         (258_880, "<|image|>"),
+        (258_881, "<|audio|>"),
         (258_882, "<image|>"),
+        (258_883, "<audio|>"),
     ];
     {
         let vocab = doc["model"]["vocab"].as_object_mut().expect("vocab map");
-        for &(id, content) in vision_specials {
+        for &(id, content) in media_specials {
             vocab.insert(content.to_owned(), Value::from(id as u64));
         }
     }
@@ -298,7 +302,7 @@ pub fn synthetic_multimodal_gemma4_tokenizer_json() -> Vec<u8> {
         let added = doc["added_tokens"]
             .as_array_mut()
             .expect("added_tokens array");
-        for &(id, content) in vision_specials {
+        for &(id, content) in media_specials {
             added.push(json!({
                 "id": id,
                 "content": content,

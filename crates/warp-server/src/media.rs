@@ -5,10 +5,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use http::StatusCode;
 use rayon::prelude::*;
+use warp_media_audio::AudioDspError;
 use warp_media_image::{
-    ImageDspError, ImageProfile, MAX_INPUT_BYTES, MediaPool, ProcessedImage,
-    preprocess_image_to_vec,
+    ImageDspError, ImageProfile, MAX_INPUT_BYTES, ProcessedImage, preprocess_image_to_vec,
 };
+use warp_media_pool::MediaPool;
 use warp_security::ApiError;
 
 const DATA_SCHEME_PREFIX: &str = "data:";
@@ -128,6 +129,32 @@ pub fn map_image_dsp_error(err: ImageDspError) -> ApiError {
         ImageDspError::InvalidProfile(_)
         | ImageDspError::OutputBufferMismatch { .. }
         | ImageDspError::Internal(_) => ApiError::internal(err.to_string()),
+    }
+}
+
+pub fn map_audio_dsp_error(err: AudioDspError) -> ApiError {
+    match err {
+        AudioDspError::UnsupportedCodec(_) => ApiError::unsupported_audio_codec(err.to_string()),
+        AudioDspError::InputTooLarge { .. } => ApiError::audio_too_large(err.to_string()),
+        AudioDspError::DurationExceeded { .. } => ApiError::audio_too_long(err.to_string()),
+        AudioDspError::EmptyInput
+        | AudioDspError::AudioTooShort { .. }
+        | AudioDspError::NonFiniteSample
+        | AudioDspError::InvalidFormat(_)
+        | AudioDspError::Decode(_) => ApiError::invalid_audio(err.to_string()),
+        AudioDspError::PoolClosed => {
+            ApiError::capacity_exceeded("media processing pool is unavailable")
+        }
+        AudioDspError::Cancelled => ApiError::new(
+            StatusCode::from_u16(CLIENT_CLOSED_REQUEST_STATUS).expect("valid HTTP 499 status"),
+            "request_cancelled",
+            "audio processing cancelled",
+            None,
+            Some("request_cancelled".to_owned()),
+        ),
+        AudioDspError::InvalidProfile(_)
+        | AudioDspError::OutputBufferMismatch { .. }
+        | AudioDspError::Internal(_) => ApiError::internal(err.to_string()),
     }
 }
 
@@ -381,6 +408,85 @@ mod tests {
             map_image_dsp_error(ImageDspError::PoolClosed).status,
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn map_audio_dsp_error_covers_all_variants() {
+        let cases = [
+            (
+                AudioDspError::UnsupportedCodec("opus".to_owned()),
+                400,
+                "unsupported_audio_codec",
+            ),
+            (
+                AudioDspError::InputTooLarge {
+                    actual: 33_554_433,
+                    max: 33_554_432,
+                },
+                413,
+                "audio_too_large",
+            ),
+            (
+                AudioDspError::DurationExceeded {
+                    actual_samples_16k: 480_001,
+                    max_samples_16k: 480_000,
+                },
+                400,
+                "audio_too_long",
+            ),
+            (AudioDspError::EmptyInput, 400, "invalid_audio"),
+            (
+                AudioDspError::AudioTooShort {
+                    samples_16k: 100,
+                    min_samples_16k: 201,
+                },
+                400,
+                "invalid_audio",
+            ),
+            (AudioDspError::NonFiniteSample, 400, "invalid_audio"),
+            (
+                AudioDspError::InvalidFormat("zero channels".to_owned()),
+                400,
+                "invalid_audio",
+            ),
+            (
+                AudioDspError::Decode("truncated header".to_owned()),
+                400,
+                "invalid_audio",
+            ),
+            (AudioDspError::PoolClosed, 503, "capacity_exceeded"),
+            (AudioDspError::Cancelled, 499, "request_cancelled"),
+            (
+                AudioDspError::InvalidProfile("bad cap".to_owned()),
+                500,
+                "internal_error",
+            ),
+            (
+                AudioDspError::OutputBufferMismatch {
+                    expected: 64,
+                    actual: 32,
+                },
+                500,
+                "internal_error",
+            ),
+            (
+                AudioDspError::Internal("worker panicked".to_owned()),
+                500,
+                "internal_error",
+            ),
+        ];
+
+        assert_eq!(cases.len(), 13);
+        for (err, expected_status, expected_code) in cases {
+            let api_err = map_audio_dsp_error(err);
+            assert_eq!(api_err.status.as_u16(), expected_status);
+            assert_eq!(api_err.body.code.as_deref(), Some(expected_code));
+        }
+
+        let cancelled = map_audio_dsp_error(AudioDspError::Cancelled);
+        assert_eq!(cancelled.body.error_type, "request_cancelled");
+        assert_eq!(cancelled.body.message, "audio processing cancelled");
+        assert_eq!(cancelled.body.param, None);
     }
 
     #[test]

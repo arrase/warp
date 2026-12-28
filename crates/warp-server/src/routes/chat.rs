@@ -418,7 +418,7 @@ fn rendered_text_approx_bytes(rendered: &RenderedPrompt) -> usize {
         .iter()
         .map(|seg| match seg {
             PromptSegment::Control(s) | PromptSegment::UserText(s) => s.len(),
-            PromptSegment::ImageSlot(_) => 0,
+            PromptSegment::ImageSlot(_) | PromptSegment::AudioSlot(_) => 0,
         })
         .sum::<usize>()
         .max(1)

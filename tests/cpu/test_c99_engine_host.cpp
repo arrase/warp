@@ -4328,5 +4328,140 @@ TEST(C99EngineHostTest, MultimodalStagingValidationAndImmediateLeaseRelease) {
     }
 }
 
+// Builds a multimodal warp_request_t bound to a staged pinned lease for negative rejection checks.
+warp_request_t make_multimodal_rejection_request(uint64_t id, const char* model_id,
+                                                 const StagedMultimodalPayload& payload,
+                                                 uint64_t lease_handle, uint32_t task_kind) {
+    warp_request_t req{};
+    req.struct_size = sizeof(req);
+    req.task_kind = task_kind;
+    req.request_id = id;
+    req.model_id = model_id;
+    req.prompt_tokens = payload.tokens_ptr;
+    req.prompt_token_count = payload.token_count;
+    req.staging_lease_handle = lease_handle;
+    req.max_new_tokens = (task_kind == WARP_TASK_GENERATE) ? 4U : 0U;
+    req.flags = WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+    req.top_p = 1.0F;
+    return req;
+}
+
+// Verifies audio multimodal payloads are rejected synchronously without leaking the caller's lease.
+void assert_audio_payload_rejected_without_leak(warp_engine_t* eng, std::span<const int32_t> prompt,
+                                                uint64_t req_id_base,
+                                                std::span<const warp_media_item_desc_t> items) {
+    auto assert_live_leases = [&](uint64_t expected) {
+        warp_engine_metrics_t metrics{};
+        metrics.struct_size = sizeof(metrics);
+        ASSERT_EQ(warp_engine_metrics(eng, &metrics), WARP_OK);
+        EXPECT_EQ(metrics.staging_leases_live, expected);
+    };
+
+    warp_staging_lease_t lease{};
+    lease.struct_size = sizeof(lease);
+    ASSERT_EQ(warp_staging_acquire(eng, 65536ULL, &lease), WARP_OK);
+    assert_live_leases(1ULL);
+
+    auto staged = pack_test_multimodal_lease(lease.data, lease.capacity_bytes, prompt, items);
+    auto r_gen = make_multimodal_rejection_request(req_id_base, "vision-model", staged,
+                                                   lease.handle, WARP_TASK_GENERATE);
+    EXPECT_EQ(warp_submit(eng, &r_gen), WARP_ERR_INVALID_ARG);
+
+    auto r_score = make_multimodal_rejection_request(req_id_base + 1ULL, "vision-model", staged,
+                                                     lease.handle, WARP_TASK_SCORE_FORCED);
+    EXPECT_EQ(warp_submit(eng, &r_score), WARP_ERR_INVALID_ARG);
+
+    auto r_txt = make_multimodal_rejection_request(req_id_base + 2ULL, "text-only-model", staged,
+                                                   lease.handle, WARP_TASK_GENERATE);
+    EXPECT_EQ(warp_submit(eng, &r_txt), WARP_ERR_UNSUPPORTED);
+
+    // Caller retains lease ownership on synchronous rejection and releases cleanly.
+    assert_live_leases(1ULL);
+    EXPECT_EQ(warp_staging_release(eng, lease.handle), WARP_OK);
+    assert_live_leases(0ULL);
+}
+
+warp_media_item_desc_t make_test_media_desc(uint32_t kind, uint32_t token_offset,
+                                            uint32_t token_count, uint32_t dim0, uint32_t dim1,
+                                            uint32_t dim2, uint64_t hash_lo, uint64_t hash_hi) {
+    return warp_media_item_desc_t{
+        .kind = kind,
+        .token_offset = token_offset,
+        .token_count = token_count,
+        .dim0 = dim0,
+        .dim1 = dim1,
+        .dim2 = dim2,
+        .byte_offset = 0ULL,
+        .byte_length = static_cast<uint64_t>(dim0) * dim1 * dim2,
+        .content_hash_lo = hash_lo,
+        .content_hash_hi = hash_hi,
+    };
+}
+
+// Phase 18 negative control: C++ engine rejects audio kinds on image-only/text-only models
+// until Phases 19/20 wire the audio runners, without leaking staged leases or invoking runners.
+TEST(C99EngineHostTest, RejectsAudioMultimodalPayloadsWithoutLeakingLeases) {
+    auto vis_counters = std::make_shared<FakeVisionPipeAFacade::Counters>();
+    auto txt_counters = std::make_shared<FakeVisionPipeAFacade::Counters>();
+
+    warp_engine_options_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.spsc_ring_capacity = 64U;
+    opts.staging_pool_bytes = 4ULL * kMiB;
+
+    EngineTestHooks hooks{};
+    hooks.model_loader = [vis_counters, txt_counters](const warp_model_config_t& cfg,
+                                                      const scheduler::SchedulerConfig&,
+                                                      const warp_prober_result_t&) {
+        const bool is_vis = (std::string_view(cfg.model_id) == "vision-model");
+        return ModelLoadOutcome{
+            .facade = std::make_unique<FakeVisionPipeAFacade>(cfg.model_id, is_vis,
+                                                              is_vis ? vis_counters : txt_counters),
+            .classify_facade = nullptr,
+            .vram_kv_budget_bytes = 0ULL,
+            .pinned_ram_bytes = 0ULL,
+            .status = WARP_OK,
+            .error = {},
+        };
+    };
+
+    warp_engine_t* raw = nullptr;
+    ASSERT_EQ(create_test_engine(&opts, std::move(hooks), &raw), WARP_OK);
+    UniqueEngine eng(raw);
+
+    warp_model_config_t vcfg{};
+    vcfg.struct_size = sizeof(vcfg);
+    vcfg.model_id = "vision-model";
+    vcfg.model_path = "/synthetic/vision.warp";
+    vcfg.max_batch = 2U;
+    vcfg.max_context_tokens = 8192U;
+    vcfg.max_chunk_tokens = 512U;
+    ASSERT_EQ(warp_model_load(eng.get(), &vcfg, nullptr), WARP_OK);
+
+    warp_model_config_t tcfg = vcfg;
+    tcfg.model_id = "text-only-model";
+    ASSERT_EQ(warp_model_load(eng.get(), &tcfg, nullptr), WARP_OK);
+
+    // Stage standalone AUDIO_PCM16K, standalone AUDIO_MEL128, and mixed IMAGE_RGB8 + AUDIO_PCM16K.
+    const std::array<int32_t, 8> prompt = {2, 10, 11, 12, 13, 14, 15, 16};
+    const auto pcm_item =
+        make_test_media_desc(WARP_MEDIA_AUDIO_PCM16K, 1U, 1U, 640U, 1U, 4U, 0xAA01ULL, 0xBB02ULL);
+    const auto mel_item =
+        make_test_media_desc(WARP_MEDIA_AUDIO_MEL128, 1U, 1U, 4U, 128U, 4U, 0xCC03ULL, 0xDD04ULL);
+    const std::array<warp_media_item_desc_t, 2> mixed_items{{
+        make_test_media_desc(WARP_MEDIA_IMAGE_RGB8, 1U, 2U, 48U, 96U, 3U, 0x1111ULL, 0x2222ULL),
+        make_test_media_desc(WARP_MEDIA_AUDIO_PCM16K, 4U, 1U, 640U, 1U, 4U, 0x3333ULL, 0x4444ULL),
+    }};
+
+    assert_audio_payload_rejected_without_leak(
+        eng.get(), prompt, 500ULL, std::span<const warp_media_item_desc_t>(&pcm_item, 1U));
+    assert_audio_payload_rejected_without_leak(
+        eng.get(), prompt, 510ULL, std::span<const warp_media_item_desc_t>(&mel_item, 1U));
+    assert_audio_payload_rejected_without_leak(eng.get(), prompt, 520ULL, mixed_items);
+
+    EXPECT_EQ(vis_counters->media_consumed_calls.load(), 0ULL);
+    EXPECT_EQ(txt_counters->media_consumed_calls.load(), 0ULL);
+}
+
 } // namespace
 } // namespace warp::core

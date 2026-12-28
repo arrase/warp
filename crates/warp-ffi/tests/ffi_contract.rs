@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use warp_ffi::llg::llg_anchor_count;
 use warp_ffi::{
-    LlgTokenizerHandle, MediaKind, ModelLoadError, SubmitError, VisionMode, WarpEngine,
-    WarpEngineOptions, WarpError, WarpFormatFile, WarpModelConfig, WarpPipeline, WarpRequest,
-    budget_from_prober, evaluate_feasibility, inspect_model_spec, prober_run, status_message, sys,
+    LlgTokenizerHandle, MediaItemWriteSpec, MediaKind, ModelLoadError, StagingLease, SubmitError,
+    VisionMode, WarpEngine, WarpEngineOptions, WarpError, WarpFormatFile, WarpModelConfig,
+    WarpPipeline, WarpRequest, budget_from_prober, evaluate_feasibility, inspect_model_spec,
+    prober_run, status_message, sys,
 };
 
 fn make_byte_tokenizer() -> LlgTokenizerHandle {
@@ -905,6 +906,17 @@ fn sys_status_conversions_defaults_error_helpers_and_cpu_constructors() {
     let media_desc = sys::warp_media_item_desc_t::default();
     assert_eq!(media_desc.kind, 0);
     assert_eq!(MediaKind::ImageRgb8.to_raw(), sys::WARP_MEDIA_IMAGE_RGB8);
+    assert_eq!(
+        MediaKind::AudioPcm16k.to_raw(),
+        sys::WARP_MEDIA_AUDIO_PCM16K
+    );
+    assert_eq!(
+        MediaKind::AudioMel128.to_raw(),
+        sys::WARP_MEDIA_AUDIO_MEL128
+    );
+    assert_eq!(sys::WARP_MEDIA_IMAGE_RGB8 as u32, 1);
+    assert_eq!(sys::WARP_MEDIA_AUDIO_PCM16K as u32, 2);
+    assert_eq!(sys::WARP_MEDIA_AUDIO_MEL128 as u32, 3);
     assert_eq!(sys::WARP_INFEASIBLE_UNSUPPORTED_VISION_MODE as u32, 8);
     assert_eq!(sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD, 1 << 5);
 
@@ -1227,4 +1239,72 @@ fn feasibility_cpu_only_c_abi_and_infeasible_breakdown() {
         assert_eq!(golden_feas.feasible, 1);
         assert!(golden_feas.vram_kv_budget_bytes > 0);
     }
+}
+
+#[test]
+fn multimodal_audio_and_interleaved_layout_contract() {
+    let img_spec = MediaItemWriteSpec {
+        kind: MediaKind::ImageRgb8,
+        token_offset: 2,
+        token_count: 2,
+        dim0: 48,
+        dim1: 96,
+        dim2: 3,
+        byte_length: 48 * 96 * 3,
+        content_hash: [0x11; 16],
+    };
+    let pcm_spec = MediaItemWriteSpec {
+        kind: MediaKind::AudioPcm16k,
+        token_offset: 6,
+        token_count: 1,
+        dim0: 640,
+        dim1: 1,
+        dim2: 4,
+        byte_length: 640 * 4,
+        content_hash: [0x22; 16],
+    };
+    let mel_spec = MediaItemWriteSpec {
+        kind: MediaKind::AudioMel128,
+        token_offset: 9,
+        token_count: 1,
+        dim0: 4,
+        dim1: 128,
+        dim2: 4,
+        byte_length: 4 * 128 * 4,
+        content_hash: [0x33; 16],
+    };
+
+    assert_eq!(img_spec.kind.to_raw() as u32, 1);
+    assert_eq!(pcm_spec.kind.to_raw() as u32, 2);
+    assert_eq!(mel_spec.kind.to_raw() as u32, 3);
+
+    // Odd token count (11) verifies 8-byte descriptor alignment + 64-byte item alignment across
+    // interleaved ImageRgb8 + AudioPcm16k + AudioMel128 items.
+    let lengths = [
+        img_spec.byte_length as usize,
+        pcm_spec.byte_length as usize,
+        mel_spec.byte_length as usize,
+    ];
+    let layout = StagingLease::multimodal_payload_layout(11, &lengths)
+        .expect("interleaved multimodal layout must succeed");
+    assert_eq!(layout.tokens_byte_offset, 32);
+    // 32 + 11 * 4 = 76 -> aligned to 8 = 80.
+    assert_eq!(layout.items_byte_offset, 80);
+    assert_eq!(layout.item_byte_offsets.len(), 3);
+    for (idx, (&off, &len)) in layout.item_byte_offsets.iter().zip(&lengths).enumerate() {
+        assert_eq!(
+            off % 64,
+            0,
+            "item {idx} offset {off} must be 64-byte aligned"
+        );
+        if idx > 0 {
+            let prev_end = layout.item_byte_offsets[idx - 1] + lengths[idx - 1];
+            assert!(off >= prev_end, "item {idx} overlaps previous item");
+        }
+        assert!(off + len <= layout.total_payload_bytes);
+    }
+    assert_eq!(
+        layout.total_payload_bytes,
+        layout.item_byte_offsets[2] + lengths[2]
+    );
 }

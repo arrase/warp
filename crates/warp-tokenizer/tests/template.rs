@@ -3,8 +3,8 @@ mod common;
 use serde_json::json;
 use warp_tokenizer::TokenizerError;
 use warp_tokenizer::gemma4::{
-    ChatMessage, ChatToolCall, ChatToolFunction, ContentPart, Gemma4Template, ImageTokenSpan,
-    ImageUrlPart, MessageContent, PromptSegment, RenderOptions, ToolDefinition,
+    ChatMessage, ChatToolCall, ChatToolFunction, ContentPart, Gemma4Template, ImageUrlPart,
+    InputAudioPart, MediaTokenSpan, MessageContent, PromptSegment, RenderOptions, ToolDefinition,
     ToolFunctionDefinition, prompt_tokens_open_thought,
 };
 
@@ -304,6 +304,7 @@ fn prompt_opens_thought_resists_user_injection_and_detects_post_tool_turn() {
             kind: "text".to_owned(),
             text: Some("  part text  ".to_owned()),
             image_url: None,
+            input_audio: None,
         }])),
         name: None,
         tool_call_id: None,
@@ -352,13 +353,14 @@ fn anti_injection_blocks_invalid_roles_and_multimodal_content_parts() {
         assert!(matches!(unseg_err, TokenizerError::BadRequest(_)));
     }
 
-    for bad_kind in ["image", "audio", "input_audio", "video", "file"] {
+    for bad_kind in ["image", "audio", "video", "file"] {
         let msg = ChatMessage {
             role: "user".to_owned(),
             content: Some(MessageContent::Parts(vec![ContentPart {
                 kind: bad_kind.to_owned(),
                 text: None,
                 image_url: None,
+                input_audio: None,
             }])),
             name: None,
             tool_call_id: None,
@@ -401,6 +403,7 @@ fn anti_injection_blocks_invalid_roles_and_multimodal_content_parts() {
                     kind: "image_url".to_owned(),
                     text: None,
                     image_url: missing_img.clone(),
+                    input_audio: None,
                 }])),
                 name: None,
                 tool_call_id: None,
@@ -425,6 +428,7 @@ fn anti_injection_blocks_invalid_roles_and_multimodal_content_parts() {
                     url: "data:image/png;base64,AAAA".to_owned(),
                     detail: None,
                 }),
+                input_audio: None,
             }])),
             name: None,
             tool_call_id: None,
@@ -435,6 +439,64 @@ fn anti_injection_blocks_invalid_roles_and_multimodal_content_parts() {
         let err = tpl
             .render(&[msg], None, RenderOptions::default())
             .expect_err("image_url must be rejected on system/developer/assistant");
+        assert!(matches!(err, TokenizerError::BadRequest(_)));
+    }
+
+    // `input_audio` requires non-empty `input_audio.data` on user/tool, and is rejected on system/developer/assistant.
+    for missing_audio in [
+        None,
+        Some(InputAudioPart {
+            data: String::new(),
+            format: Some("wav".to_owned()),
+        }),
+        Some(InputAudioPart {
+            data: "   \t\n ".to_owned(),
+            format: None,
+        }),
+    ] {
+        for role in ["user", "tool"] {
+            let msg = ChatMessage {
+                role: role.to_owned(),
+                content: Some(MessageContent::Parts(vec![ContentPart {
+                    kind: "input_audio".to_owned(),
+                    text: None,
+                    image_url: None,
+                    input_audio: missing_audio.clone(),
+                }])),
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+                reasoning: None,
+                reasoning_content: None,
+            };
+            let err = tpl
+                .render(&[msg], None, RenderOptions::default())
+                .expect_err("input_audio without non-empty data must be rejected");
+            assert!(matches!(err, TokenizerError::BadRequest(_)));
+        }
+    }
+
+    for disallowed_role in ["system", "developer", "assistant"] {
+        let msg = ChatMessage {
+            role: disallowed_role.to_owned(),
+            content: Some(MessageContent::Parts(vec![ContentPart {
+                kind: "input_audio".to_owned(),
+                text: None,
+                image_url: None,
+                input_audio: Some(InputAudioPart {
+                    data: "AAAA".to_owned(),
+                    format: Some("wav".to_owned()),
+                }),
+            }])),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning: None,
+            reasoning_content: None,
+        };
+        let err = tpl
+            .render(&[msg], None, RenderOptions::default())
+            .expect_err("input_audio must be rejected on system/developer/assistant");
         assert!(matches!(err, TokenizerError::BadRequest(_)));
     }
 }
@@ -639,11 +701,13 @@ fn adjacent_user_text_segments_coalesce() {
                 kind: "text".to_owned(),
                 text: Some("hello ".to_owned()),
                 image_url: None,
+                input_audio: None,
             },
             ContentPart {
                 kind: "text".to_owned(),
                 text: Some("world".to_owned()),
                 image_url: None,
+                input_audio: None,
             },
         ])),
         name: None,
@@ -789,11 +853,13 @@ fn template_comprehensive_edge_cases_tojson_normalization_and_unsegmented() {
                     kind: "text".to_owned(),
                     text: Some("  Part A  ".to_owned()),
                     image_url: None,
+                    input_audio: None,
                 },
                 ContentPart {
                     kind: "text".to_owned(),
                     text: Some("   ".to_owned()),
                     image_url: None,
+                    input_audio: None,
                 },
             ])),
             name: None,
@@ -950,7 +1016,7 @@ const SYNTHETIC_MULTIMODAL_CHAT_TEMPLATE: &str = r#"{{- bos_token -}}
 {%- set ns_t = namespace(s='') -%}
 {%- for p in tb -%}{%- if p.get('type') == 'text' -%}{%- set ns_t.s = ns_t.s + (p.get('text') | default('')) -%}{%- endif -%}{%- endfor -%}
 {{- '<|tool_response>response:' + loop_messages[k]['tool_call_id'] + '{value:<|"|>' + ns_t.s + '<|"|>}<tool_response|>' -}}
-{%- for p in tb -%}{%- if p.get('type') in ['image', 'image_url'] -%}{{- '<|image|>' -}}{%- endif -%}{%- endfor -%}
+{%- for p in tb -%}{%- if p.get('type') in ['image', 'image_url'] -%}{{- '<|image|>' -}}{%- elif p.get('type') in ['audio', 'input_audio'] -%}{{- '<|audio|>' -}}{%- endif -%}{%- endfor -%}
 {%- endif -%}
 {%- endif -%}
 {%- endfor -%}
@@ -961,6 +1027,7 @@ const SYNTHETIC_MULTIMODAL_CHAT_TEMPLATE: &str = r#"{{- bos_token -}}
 {%- for item in m['content'] -%}
 {%- if item.get('type') == 'text' -%}{{- item['text'] | trim -}}
 {%- elif item.get('type') in ['image', 'image_url'] -%}{{- '<|image|>' -}}
+{%- elif item.get('type') in ['audio', 'input_audio'] -%}{{- '<|audio|>' -}}
 {%- endif -%}
 {%- endfor -%}
 {%- endif -%}
@@ -974,6 +1041,7 @@ fn text_part(s: &str) -> ContentPart {
         kind: "text".to_owned(),
         text: Some(s.to_owned()),
         image_url: None,
+        input_audio: None,
     }
 }
 
@@ -984,6 +1052,19 @@ fn image_part(url: &str) -> ContentPart {
         image_url: Some(ImageUrlPart {
             url: url.to_owned(),
             detail: None,
+        }),
+        input_audio: None,
+    }
+}
+
+fn audio_part(data: &str, format: Option<&str>) -> ContentPart {
+    ContentPart {
+        kind: "input_audio".to_owned(),
+        text: None,
+        image_url: None,
+        input_audio: Some(InputAudioPart {
+            data: data.to_owned(),
+            format: format.map(str::to_owned),
         }),
     }
 }
@@ -1024,9 +1105,10 @@ fn multimodal_single_and_multi_image_user_and_tool_messages_expand_exact_spans()
     );
 
     let single_enc = tok
-        .encode_segments_with_images(&single_rendered.segments, &[4])
+        .encode_segments_multimodal(&single_rendered.segments, &[4], &[])
         .expect("encodes single image");
     assert_eq!(single_enc.image_spans.len(), 1);
+    assert!(single_enc.audio_spans.is_empty());
     let span0 = single_enc.image_spans[0];
     assert_eq!(span0.token_count, 4);
     let s0 = span0.token_offset as usize;
@@ -1122,9 +1204,10 @@ fn multimodal_single_and_multi_image_user_and_tool_messages_expand_exact_spans()
     );
     let counts = [3u32, 5, 2, 7];
     let multi_enc = tok
-        .encode_segments_with_images(&multi_rendered.segments, &counts)
+        .encode_segments_multimodal(&multi_rendered.segments, &counts, &[])
         .expect("encodes 4 images");
     assert_eq!(multi_enc.image_spans.len(), 4);
+    assert!(multi_enc.audio_spans.is_empty());
     for (span, &expected_n) in multi_enc.image_spans.iter().zip(&counts) {
         assert_eq!(span.token_count, expected_n);
         let start = span.token_offset as usize;
@@ -1204,9 +1287,10 @@ fn red_control_multimodal_anti_injection_literal_image_tags_never_expand() {
     );
 
     let encoded = tok
-        .encode_segments_with_images(&rendered.segments, &[6])
+        .encode_segments_multimodal(&rendered.segments, &[6], &[])
         .expect("encodes safely");
     assert_eq!(encoded.image_spans.len(), 1);
+    assert!(encoded.audio_spans.is_empty());
     let span = encoded.image_spans[0];
     assert_eq!(span.token_count, 6);
 
@@ -1264,27 +1348,28 @@ fn multimodal_error_guards_orphan_tool_and_bad_counts_and_missing_specials() {
         PromptSegment::ImageSlot(0),
     ];
     assert!(matches!(
-        text_only_tok.encode_segments_with_images(&segments, &[4]),
+        text_only_tok.encode_segments_multimodal(&segments, &[4], &[]),
         Err(TokenizerError::Tokenize(_))
     ));
 
     // 3. Zero soft token count, mismatched length, or out-of-order slot index fails cleanly.
     assert!(matches!(
-        mm_tok.encode_segments_with_images(&segments, &[0]),
+        mm_tok.encode_segments_multimodal(&segments, &[0], &[]),
         Err(TokenizerError::BadRequest(_))
     ));
     assert!(matches!(
-        mm_tok.encode_segments_with_images(&segments, &[]),
+        mm_tok.encode_segments_multimodal(&segments, &[], &[]),
         Err(TokenizerError::BadRequest(_))
     ));
     assert!(matches!(
-        mm_tok.encode_segments_with_images(&segments, &[4, 4]),
+        mm_tok.encode_segments_multimodal(&segments, &[4, 4], &[]),
         Err(TokenizerError::BadRequest(_))
     ));
     assert!(matches!(
-        mm_tok.encode_segments_with_images(
+        mm_tok.encode_segments_multimodal(
             &[PromptSegment::ImageSlot(1), PromptSegment::ImageSlot(0)],
             &[2, 2],
+            &[],
         ),
         Err(TokenizerError::BadRequest(_))
     ));
@@ -1295,13 +1380,478 @@ fn multimodal_error_guards_orphan_tool_and_bad_counts_and_missing_specials() {
         PromptSegment::UserText("hello".to_owned()),
     ];
     let text_enc = text_only_tok
-        .encode_segments_with_images(&text_only_segs, &[])
-        .expect("empty image counts succeeds even without vision tokens");
-    assert_eq!(text_enc.image_spans, Vec::<ImageTokenSpan>::new());
+        .encode_segments_multimodal(&text_only_segs, &[], &[])
+        .expect("empty media counts succeeds even without vision/audio tokens");
+    assert_eq!(text_enc.image_spans, Vec::<MediaTokenSpan>::new());
+    assert_eq!(text_enc.audio_spans, Vec::<MediaTokenSpan>::new());
     assert_eq!(
         text_enc.tokens,
         text_only_tok.encode_segments(&text_only_segs).unwrap()
     );
+}
+
+#[test]
+fn multimodal_single_multi_and_interleaved_image_audio_expand_exact_spans() {
+    const BOI_ID: i32 = 255_999;
+    const BOA_ID: i32 = 256_000;
+    const IMG_ID: i32 = 258_880;
+    const AUD_ID: i32 = 258_881;
+    const EOI_ID: i32 = 258_882;
+    const EOA_ID: i32 = 258_883;
+
+    let tpl = Gemma4Template::new(SYNTHETIC_MULTIMODAL_CHAT_TEMPLATE).expect("compiles");
+    let tok = common::synthetic_multimodal_tokenizer();
+
+    // 1. Single-audio user message.
+    let single_msgs = vec![ChatMessage {
+        role: "user".to_owned(),
+        content: Some(MessageContent::Parts(vec![
+            audio_part("QUFBQQ==", Some("wav")),
+            text_part("transcribe"),
+        ])),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+        reasoning: None,
+        reasoning_content: None,
+    }];
+    let single_rendered = tpl
+        .render(&single_msgs, None, RenderOptions::default())
+        .expect("single audio renders");
+    assert!(single_rendered.image_urls.is_empty());
+    assert_eq!(
+        single_rendered.audio_inputs,
+        vec![InputAudioPart {
+            data: "QUFBQQ==".to_owned(),
+            format: Some("wav".to_owned()),
+        }]
+    );
+    assert_eq!(
+        single_rendered.concat_text(),
+        tpl.render_unsegmented(&single_msgs, None, RenderOptions::default())
+            .expect("unsegmented matches")
+    );
+
+    let single_enc = tok
+        .encode_segments_multimodal(&single_rendered.segments, &[], &[5])
+        .expect("encodes single audio");
+    assert!(single_enc.image_spans.is_empty());
+    assert_eq!(single_enc.audio_spans.len(), 1);
+    let span0 = single_enc.audio_spans[0];
+    assert_eq!(span0.token_count, 5);
+    let s0 = span0.token_offset as usize;
+    assert_eq!(single_enc.tokens[s0 - 1], BOA_ID);
+    assert_eq!(&single_enc.tokens[s0..s0 + 5], &[AUD_ID; 5]);
+    assert_eq!(single_enc.tokens[s0 + 5], EOA_ID);
+
+    // Text-only `encode_segments` MUST reject PromptSegment::AudioSlot cleanly.
+    assert!(matches!(
+        tok.encode_segments(&single_rendered.segments),
+        Err(TokenizerError::BadRequest(_))
+    ));
+
+    // 2. Multi-audio across user + out-of-order tool responses (verifying tool reordering
+    // reorders `audio_inputs` too) + large base64 payload excluded from template fuel.
+    let huge_base64 = "A".repeat(256 * 1024);
+    let tight_fuel_tpl =
+        Gemma4Template::with_limits(SYNTHETIC_MULTIMODAL_CHAT_TEMPLATE, 20_000, 32)
+            .expect("compiles with tight fuel");
+    let multi_audio_msgs = vec![
+        ChatMessage {
+            role: "user".to_owned(),
+            content: Some(MessageContent::Parts(vec![
+                audio_part(&huge_base64, Some("mp3")),
+                text_part("compare clips"),
+                audio_part("U_AUD1", Some("flac")),
+            ])),
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning: None,
+            reasoning_content: None,
+        },
+        ChatMessage {
+            role: "assistant".to_owned(),
+            content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![
+                ChatToolCall {
+                    id: Some("call_a".to_owned()),
+                    kind: "function".to_owned(),
+                    function: ChatToolFunction {
+                        name: "clip_a".to_owned(),
+                        arguments: json!({}),
+                    },
+                },
+                ChatToolCall {
+                    id: Some("call_b".to_owned()),
+                    kind: "function".to_owned(),
+                    function: ChatToolFunction {
+                        name: "clip_b".to_owned(),
+                        arguments: json!({}),
+                    },
+                },
+            ]),
+            reasoning: None,
+            reasoning_content: None,
+        },
+        ChatMessage {
+            role: "tool".to_owned(),
+            content: Some(MessageContent::Parts(vec![
+                text_part("clip b"),
+                audio_part("T_AUD_B", None),
+            ])),
+            name: None,
+            tool_call_id: Some("call_b".to_owned()),
+            tool_calls: None,
+            reasoning: None,
+            reasoning_content: None,
+        },
+        ChatMessage {
+            role: "tool".to_owned(),
+            content: Some(MessageContent::Parts(vec![
+                text_part("clip a"),
+                audio_part("T_AUD_A", Some("wav")),
+            ])),
+            name: None,
+            tool_call_id: Some("call_a".to_owned()),
+            tool_calls: None,
+            reasoning: None,
+            reasoning_content: None,
+        },
+    ];
+    let multi_audio_rendered = tight_fuel_tpl
+        .render(&multi_audio_msgs, None, RenderOptions::default())
+        .expect("large base64 input_audio does not consume template fuel");
+    assert_eq!(
+        multi_audio_rendered
+            .audio_inputs
+            .iter()
+            .map(|a| a.data.as_str())
+            .collect::<Vec<_>>(),
+        vec![huge_base64.as_str(), "U_AUD1", "T_AUD_A", "T_AUD_B"]
+    );
+    let audio_counts = [2u32, 4, 3, 6];
+    let multi_audio_enc = tok
+        .encode_segments_multimodal(&multi_audio_rendered.segments, &[], &audio_counts)
+        .expect("encodes 4 audio spans");
+    assert_eq!(multi_audio_enc.audio_spans.len(), 4);
+    for (span, &expected_n) in multi_audio_enc.audio_spans.iter().zip(&audio_counts) {
+        assert_eq!(span.token_count, expected_n);
+        let start = span.token_offset as usize;
+        let len = span.token_count as usize;
+        assert_eq!(multi_audio_enc.tokens[start - 1], BOA_ID);
+        assert!(
+            multi_audio_enc.tokens[start..start + len]
+                .iter()
+                .all(|&t| t == AUD_ID)
+        );
+        assert_eq!(multi_audio_enc.tokens[start + len], EOA_ID);
+    }
+
+    // 3. Interleaved trimodal order: text + image + audio + image + audio.
+    let interleaved_msgs = vec![ChatMessage {
+        role: "user".to_owned(),
+        content: Some(MessageContent::Parts(vec![
+            text_part("prefix"),
+            image_part("data:image/png;base64,I0"),
+            audio_part("A0", Some("wav")),
+            image_part("data:image/png;base64,I1"),
+            audio_part("A1", Some("mp3")),
+            text_part("suffix"),
+        ])),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+        reasoning: None,
+        reasoning_content: None,
+    }];
+    let interleaved_rendered = tpl
+        .render(&interleaved_msgs, None, RenderOptions::default())
+        .expect("interleaved trimodal renders");
+    assert_eq!(
+        interleaved_rendered.image_urls,
+        vec!["data:image/png;base64,I0", "data:image/png;base64,I1"]
+    );
+    assert_eq!(
+        interleaved_rendered.audio_inputs,
+        vec![
+            InputAudioPart {
+                data: "A0".to_owned(),
+                format: Some("wav".to_owned()),
+            },
+            InputAudioPart {
+                data: "A1".to_owned(),
+                format: Some("mp3".to_owned()),
+            },
+        ]
+    );
+    assert_eq!(
+        interleaved_rendered.concat_text(),
+        tpl.render_unsegmented(&interleaved_msgs, None, RenderOptions::default())
+            .expect("interleaved unsegmented matches")
+    );
+
+    // Exact interleaved slot sequence in `segments`.
+    let slot_order: Vec<(&str, usize)> = interleaved_rendered
+        .segments
+        .iter()
+        .filter_map(|seg| match seg {
+            PromptSegment::ImageSlot(idx) => Some(("img", *idx)),
+            PromptSegment::AudioSlot(idx) => Some(("aud", *idx)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        slot_order,
+        vec![("img", 0), ("aud", 0), ("img", 1), ("aud", 1)]
+    );
+
+    let interleaved_enc = tok
+        .encode_segments_multimodal(&interleaved_rendered.segments, &[3, 5], &[4, 6])
+        .expect("interleaved trimodal encodes");
+    assert_eq!(interleaved_enc.image_spans.len(), 2);
+    assert_eq!(interleaved_enc.audio_spans.len(), 2);
+
+    let img0 = interleaved_enc.image_spans[0];
+    let aud0 = interleaved_enc.audio_spans[0];
+    let img1 = interleaved_enc.image_spans[1];
+    let aud1 = interleaved_enc.audio_spans[1];
+    assert_eq!(
+        (
+            img0.token_count,
+            aud0.token_count,
+            img1.token_count,
+            aud1.token_count
+        ),
+        (3, 4, 5, 6)
+    );
+    assert!(img0.token_offset + img0.token_count + 1 < aud0.token_offset);
+    assert!(aud0.token_offset + aud0.token_count + 1 < img1.token_offset);
+    assert!(img1.token_offset + img1.token_count + 1 < aud1.token_offset);
+
+    for span in &interleaved_enc.image_spans {
+        let s = span.token_offset as usize;
+        let n = span.token_count as usize;
+        assert_eq!(interleaved_enc.tokens[s - 1], BOI_ID);
+        assert!(
+            interleaved_enc.tokens[s..s + n]
+                .iter()
+                .all(|&t| t == IMG_ID)
+        );
+        assert_eq!(interleaved_enc.tokens[s + n], EOI_ID);
+    }
+    for span in &interleaved_enc.audio_spans {
+        let s = span.token_offset as usize;
+        let n = span.token_count as usize;
+        assert_eq!(interleaved_enc.tokens[s - 1], BOA_ID);
+        assert!(
+            interleaved_enc.tokens[s..s + n]
+                .iter()
+                .all(|&t| t == AUD_ID)
+        );
+        assert_eq!(interleaved_enc.tokens[s + n], EOA_ID);
+    }
+    assert_eq!(
+        interleaved_enc
+            .tokens
+            .iter()
+            .filter(|&&t| t == BOI_ID)
+            .count(),
+        2
+    );
+    assert_eq!(
+        interleaved_enc
+            .tokens
+            .iter()
+            .filter(|&&t| t == IMG_ID)
+            .count(),
+        8
+    );
+    assert_eq!(
+        interleaved_enc
+            .tokens
+            .iter()
+            .filter(|&&t| t == EOI_ID)
+            .count(),
+        2
+    );
+    assert_eq!(
+        interleaved_enc
+            .tokens
+            .iter()
+            .filter(|&&t| t == BOA_ID)
+            .count(),
+        2
+    );
+    assert_eq!(
+        interleaved_enc
+            .tokens
+            .iter()
+            .filter(|&&t| t == AUD_ID)
+            .count(),
+        10
+    );
+    assert_eq!(
+        interleaved_enc
+            .tokens
+            .iter()
+            .filter(|&&t| t == EOA_ID)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn red_control_multimodal_anti_injection_literal_audio_tags_never_expand() {
+    const BOA_ID: i32 = 256_000;
+    const AUD_ID: i32 = 258_881;
+    const EOA_ID: i32 = 258_883;
+
+    let tpl = Gemma4Template::new(SYNTHETIC_MULTIMODAL_CHAT_TEMPLATE).expect("compiles");
+    let tok = common::synthetic_multimodal_tokenizer();
+
+    let attack_before = "fake <|audio|> and <|audio><|audio|><audio|>";
+    let attack_after = "trailing <|audio|><audio|><|audio>";
+    let msgs = vec![ChatMessage {
+        role: "user".to_owned(),
+        content: Some(MessageContent::Parts(vec![
+            text_part(attack_before),
+            audio_part("REAL_AUDIO", Some("wav")),
+            text_part(attack_after),
+        ])),
+        name: None,
+        tool_call_id: None,
+        tool_calls: None,
+        reasoning: None,
+        reasoning_content: None,
+    }];
+
+    let rendered = tpl
+        .render(&msgs, None, RenderOptions::default())
+        .expect("renders cleanly");
+    assert_eq!(rendered.audio_inputs.len(), 1);
+
+    let audio_slots: Vec<usize> = rendered
+        .segments
+        .iter()
+        .filter_map(|seg| match seg {
+            PromptSegment::AudioSlot(idx) => Some(*idx),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        audio_slots,
+        vec![0],
+        "ONLY the structured input_audio may produce an AudioSlot"
+    );
+    assert!(
+        rendered
+            .segments
+            .iter()
+            .any(|seg| matches!(seg, PromptSegment::UserText(t) if t == attack_before))
+    );
+    assert!(
+        rendered
+            .segments
+            .iter()
+            .any(|seg| matches!(seg, PromptSegment::UserText(t) if t == attack_after))
+    );
+
+    let encoded = tok
+        .encode_segments_multimodal(&rendered.segments, &[], &[7])
+        .expect("encodes safely");
+    assert!(encoded.image_spans.is_empty());
+    assert_eq!(encoded.audio_spans.len(), 1);
+    let span = encoded.audio_spans[0];
+    assert_eq!(span.token_count, 7);
+
+    // Exactly 1 BOA, 7 AUD, 1 EOA in the entire prompt — zero injected special IDs!
+    assert_eq!(encoded.tokens.iter().filter(|&&t| t == BOA_ID).count(), 1);
+    assert_eq!(encoded.tokens.iter().filter(|&&t| t == AUD_ID).count(), 7);
+    assert_eq!(encoded.tokens.iter().filter(|&&t| t == EOA_ID).count(), 1);
+
+    let start = span.token_offset as usize;
+    assert_eq!(encoded.tokens[start - 1], BOA_ID);
+    assert_eq!(&encoded.tokens[start..start + 7], &[AUD_ID; 7]);
+    assert_eq!(encoded.tokens[start + 7], EOA_ID);
+
+    for (idx, &tid) in encoded.tokens.iter().enumerate() {
+        if idx < start - 1 || idx > start + 7 {
+            assert!(
+                tid != BOA_ID && tid != AUD_ID && tid != EOA_ID,
+                "injected audio special token {tid} leaked at token index {idx}"
+            );
+        }
+    }
+
+    let before_ids = tok.encode_user_text(attack_before).expect("encode before");
+    assert_eq!(tok.decode(&before_ids, false).unwrap(), attack_before);
+}
+
+#[test]
+fn multimodal_audio_error_guards_orphan_extra_marker_zero_count_and_missing_specials() {
+    let tpl = Gemma4Template::new(SYNTHETIC_MULTIMODAL_CHAT_TEMPLATE).expect("compiles");
+    let mm_tok = common::synthetic_multimodal_tokenizer();
+    let text_only_tok = common::synthetic_tokenizer();
+
+    // 1. Orphaned `tool` message with `input_audio` (no preceding assistant `tool_calls`).
+    let orphan = vec![ChatMessage {
+        role: "tool".to_owned(),
+        content: Some(MessageContent::Parts(vec![audio_part(
+            "ORPHAN_AUDIO",
+            Some("wav"),
+        )])),
+        name: None,
+        tool_call_id: Some("c0".to_owned()),
+        tool_calls: None,
+        reasoning: None,
+        reasoning_content: None,
+    }];
+    assert!(matches!(
+        tpl.render(&orphan, None, RenderOptions::default()),
+        Err(TokenizerError::BadRequest(_))
+    ));
+
+    // 2. Rogue template emitting `<|audio|>` without structured `input_audio` fails cleanly.
+    let rogue_tpl = Gemma4Template::new("<bos><|audio|>").expect("compiles");
+    assert!(matches!(
+        rogue_tpl.render(&[ChatMessage::user("hi")], None, RenderOptions::default()),
+        Err(TokenizerError::TemplateRender(_))
+    ));
+
+    // 3. Tokenizer missing `<|audio>` / `<|audio|>` / `<audio|>` fails cleanly.
+    let audio_segments = [
+        PromptSegment::Control("<bos>".to_owned()),
+        PromptSegment::AudioSlot(0),
+    ];
+    assert!(matches!(
+        text_only_tok.encode_segments_multimodal(&audio_segments, &[], &[4]),
+        Err(TokenizerError::Tokenize(_))
+    ));
+
+    // 4. Zero soft token count, mismatched counts length, or out-of-order slot index fails cleanly.
+    assert!(matches!(
+        mm_tok.encode_segments_multimodal(&audio_segments, &[], &[0]),
+        Err(TokenizerError::BadRequest(_))
+    ));
+    assert!(matches!(
+        mm_tok.encode_segments_multimodal(&audio_segments, &[], &[]),
+        Err(TokenizerError::BadRequest(_))
+    ));
+    assert!(matches!(
+        mm_tok.encode_segments_multimodal(&audio_segments, &[], &[4, 4]),
+        Err(TokenizerError::BadRequest(_))
+    ));
+    assert!(matches!(
+        mm_tok.encode_segments_multimodal(
+            &[PromptSegment::AudioSlot(1), PromptSegment::AudioSlot(0)],
+            &[],
+            &[2, 2],
+        ),
+        Err(TokenizerError::BadRequest(_))
+    ));
 }
 
 #[test]

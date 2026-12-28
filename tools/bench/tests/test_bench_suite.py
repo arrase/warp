@@ -26,6 +26,7 @@ from warp_bench.bench_suite import (
     probe_environment,
     read_warp_model_id,
     reference_matches,
+    run_audio_dsp_bench,
     run_image_dsp_bench,
     run_warp_bench,
 )
@@ -275,29 +276,31 @@ def _make_fake_subprocess(
         "driver_version": "595.112.07",
     }
 
-    def _run_fake_image_dsp(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    def _run_fake_dsp(cmd: list[str], suite_name: str) -> subprocess.CompletedProcess[str]:
         out_path = Path(cmd[cmd.index("--output") + 1])
         gpu_slug = cmd[cmd.index("--gpu-slug") + 1]
-        if bench_fail_suite == "image_dsp":
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="image_dsp boom")
+        if bench_fail_suite == suite_name:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"{suite_name} boom")
         doc = make_bench_doc(
             gpu_slug=gpu_slug,
             cuda_version="cpu-only",
             driver_version="cpu-only",
             model_id=None,
-            throttled="image_dsp" in throttled or out_path.stem in throttled,
+            throttled=suite_name in throttled or out_path.stem in throttled,
             **overrides,
         )
         out_path.write_text(json.dumps(doc), encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    dsp_bins = {"bench_image_dsp": "image_dsp", "bench_audio_dsp": "audio_dsp"}
 
     def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         recorded_cmds.append(cmd)
         exe = Path(cmd[0]).name
         if exe == "warp-probe":
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(probe_fields), stderr="")
-        if exe == "bench_image_dsp":
-            return _run_fake_image_dsp(cmd)
+        if exe in dsp_bins:
+            return _run_fake_dsp(cmd, dsp_bins[exe])
         if exe == "warp-bench":
             level = cmd[cmd.index("--level") + 1]
             model = cmd[cmd.index("--model") + 1] if level == "l2" else None
@@ -343,6 +346,7 @@ def test_check_skips_matching_gemm_ref_and_checks_baselines(
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (reference_dir / "l1_gemm_ref_gemma4_12b.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
@@ -367,6 +371,7 @@ def test_check_skips_matching_gemm_ref_and_checks_baselines(
     assert rc == 0
     assert "SKIP l1_gemm_ref" in out
     assert "RUN l1_image_dsp" in out
+    assert "RUN l1_audio_dsp" in out
     bench_cmds = [cmd for cmd in recorded if Path(cmd[0]).name == "warp-bench"]
     assert [cmd[cmd.index("--suite") + 1] for cmd in bench_cmds] == [
         "prober",
@@ -381,6 +386,9 @@ def test_check_skips_matching_gemm_ref_and_checks_baselines(
     dsp_cmds = [cmd for cmd in recorded if Path(cmd[0]).name == "bench_image_dsp"]
     assert len(dsp_cmds) == 1
     assert dsp_cmds[0][dsp_cmds[0].index("--gpu-slug") + 1] == "rtx5060ti_16g"
+    audio_dsp_cmds = [cmd for cmd in recorded if Path(cmd[0]).name == "bench_audio_dsp"]
+    assert len(audio_dsp_cmds) == 1
+    assert audio_dsp_cmds[0][audio_dsp_cmds[0].index("--gpu-slug") + 1] == "rtx5060ti_16g"
     int4_cmd = bench_cmds[-1]
     assert int4_cmd[int4_cmd.index("--reference") + 1] == str(reference_dir / "l1_gemm_ref_gemma4_12b.json")
 
@@ -402,6 +410,7 @@ def test_check_reruns_gemm_ref_when_driver_changes_and_warns_if_throttled(
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (reference_dir / "l1_gemm_ref_gemma4_12b.json").write_text(
@@ -468,6 +477,7 @@ def test_check_passes_fresh_tmp_reference_when_reference_missing_or_corrupt(
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     if ref_state == "corrupt":
@@ -560,7 +570,13 @@ def test_check_fails_on_missing_baseline_or_diff_failure(
 
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
 
-    for failing_suite in ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu", "image_dsp"):
+    rc_missing_audio_dsp = main(["check", "--build", str(tmp_path / "build"), "--benchmarks-dir", str(benchmarks_dir)])
+    assert rc_missing_audio_dsp == 1
+    assert "l1_audio_dsp.json" in capsys.readouterr().err
+
+    (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+
+    for failing_suite in ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu", "image_dsp", "audio_dsp"):
         monkeypatch.setattr(
             subprocess,
             "run",
@@ -603,6 +619,7 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_gpu.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_cpu.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_image_dsp.json",
+        benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_audio_dsp.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_io.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_gemm_int4.json",
         benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l2_gemma4_12b.json",
@@ -675,6 +692,7 @@ def test_update_writes_all_jsons_and_skips_matching_reference_on_second_run(
         "moe_gpu",
         "moe_cpu",
         "image_dsp",
+        "audio_dsp",
         "io",
         "gemm_ref",
         "gemm_int4",
@@ -718,6 +736,7 @@ def test_update_refuses_to_write_any_json_when_throttled(
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_gpu.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_moe_cpu.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_image_dsp.json").exists()
+    assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_audio_dsp.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_io.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_gemm_int4.json").exists()
     assert not (benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l2_gemma4_12b.json").exists()
@@ -792,6 +811,7 @@ def test_check_resolves_dot_build_dir_and_warns_on_debug_reference_and_missing_i
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     warp_file = write_fake_warp(tmp_path / "model.warp", b'{"model_id":"gemma4:12b-it-qat"}')
 
     recorded: list[list[str]] = []
@@ -891,6 +911,7 @@ def test_check_runs_l2_when_baseline_present_and_respects_skip_l2(
     (baselines_dir / "l1_moe_gpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_moe_cpu.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_image_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
+    (baselines_dir / "l1_audio_dsp.json").write_text(json.dumps(make_bench_doc(model_id=None)), encoding="utf-8")
     (baselines_dir / "l1_io.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l1_gemm_int4.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
     (baselines_dir / "l2_gemma4_12b.json").write_text(json.dumps(make_bench_doc()), encoding="utf-8")
@@ -1133,6 +1154,7 @@ def test_single_pplx_warp_file_update_check_and_missing_baseline_failure(
     assert (baselines_dir / "l1_moe_gpu.json").is_file()
     assert (baselines_dir / "l1_moe_cpu.json").is_file()
     assert (baselines_dir / "l1_image_dsp.json").is_file()
+    assert (baselines_dir / "l1_audio_dsp.json").is_file()
     assert (baselines_dir / "l1_io.json").is_file()
     assert (baselines_dir / "l1_gemm_sm120a.json").is_file()
     assert (baselines_dir / "l2_pplx_decider_4b.json").is_file()
@@ -1276,6 +1298,7 @@ def test_multi_model_update_check_and_atomic_throttle_rejection(
         baselines_dir / "l1_moe_gpu.json",
         baselines_dir / "l1_moe_cpu.json",
         baselines_dir / "l1_image_dsp.json",
+        baselines_dir / "l1_audio_dsp.json",
         baselines_dir / "l1_io.json",
         baselines_dir / "l1_gemm_int4.json",
         baselines_dir / "l1_gemm_sm120a.json",
@@ -1608,6 +1631,7 @@ def test_gemma4_26b_standalone_update_and_check_without_suites(
         "l1_moe_gpu.json",
         "l1_moe_cpu.json",
         "l1_image_dsp.json",
+        "l1_audio_dsp.json",
         "l1_io.json",
         "l1_vision.json",
         "l2_gemma4_26b.json",
@@ -1760,6 +1784,7 @@ def test_gemma4_26b_combined_with_gemma4_12b_and_pplx_without_suites(
         baselines_dir / "l1_moe_gpu.json",
         baselines_dir / "l1_moe_cpu.json",
         baselines_dir / "l1_image_dsp.json",
+        baselines_dir / "l1_audio_dsp.json",
         baselines_dir / "l1_io.json",
         baselines_dir / "l1_gemm_int4.json",
         baselines_dir / "l1_vision.json",
@@ -2053,6 +2078,70 @@ def test_image_dsp_suite_standalone_update_check_and_errors(
     )
     with pytest.raises(RuntimeError, match="bench_image_dsp failed: image_dsp boom"):
         run_image_dsp_bench(custom_dsp_bin, "rtx5060ti_16g", tmp_path / "out.json")
+
+
+def test_audio_dsp_suite_standalone_update_check_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert parse_suites_filter("audio_dsp,image_dsp") == {"audio_dsp", "image_dsp"}
+    benchmarks_dir = tmp_path / "benchmarks"
+    custom_audio_bin = tmp_path / "bin" / "bench_audio_dsp"
+
+    recorded_upd: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_upd))
+    rc_upd = main(
+        [
+            "update",
+            "--suites",
+            "audio_dsp",
+            "--audio-dsp-bin",
+            str(custom_audio_bin),
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_upd == 0
+    dsp_baseline = benchmarks_dir / "baselines" / "rtx5060ti_16g" / "l1_audio_dsp.json"
+    assert dsp_baseline.is_file()
+    assert not [cmd for cmd in recorded_upd if Path(cmd[0]).name == "warp-bench"]
+    assert not [cmd for cmd in recorded_upd if Path(cmd[0]).name == "bench_image_dsp"]
+    dsp_cmds = [cmd for cmd in recorded_upd if Path(cmd[0]).name == "bench_audio_dsp"]
+    assert len(dsp_cmds) == 1
+    assert dsp_cmds[0][0] == str(custom_audio_bin.resolve())
+    assert dsp_cmds[0][dsp_cmds[0].index("--gpu-slug") + 1] == "rtx5060ti_16g"
+
+    recorded_chk: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _make_fake_subprocess(recorded_cmds=recorded_chk))
+    rc_chk = main(
+        [
+            "check",
+            "--suites",
+            "audio_dsp",
+            "--audio-dsp-bin",
+            str(custom_audio_bin),
+            "--build",
+            str(tmp_path / "build"),
+            "--benchmarks-dir",
+            str(benchmarks_dir),
+        ]
+    )
+    assert rc_chk == 0
+    assert "RUN l1_audio_dsp" in capsys.readouterr().out
+    assert not [cmd for cmd in recorded_chk if Path(cmd[0]).name == "warp-bench"]
+
+    # Non-zero exit from bench_audio_dsp surfaces clearly.
+    recorded_err: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        _make_fake_subprocess(bench_fail_suite="audio_dsp", recorded_cmds=recorded_err),
+    )
+    with pytest.raises(RuntimeError, match="bench_audio_dsp failed: audio_dsp boom"):
+        run_audio_dsp_bench(custom_audio_bin, "rtx5060ti_16g", tmp_path / "out.json")
 
 
 def test_vision_suite_gemma4_26b_only_update_check_and_validation(

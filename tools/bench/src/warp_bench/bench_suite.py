@@ -24,6 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 BENCH_DIFF_SCRIPT = Path(__file__).resolve().with_name("bench_diff.py")
 BENCH_SERVE_SCRIPT = Path(__file__).resolve().with_name("bench_serve.py")
 DEFAULT_IMAGE_DSP_BIN = REPO_ROOT / "target" / "release" / "bench_image_dsp"
+DEFAULT_AUDIO_DSP_BIN = REPO_ROOT / "target" / "release" / "bench_audio_dsp"
 MODEL_INDEPENDENT_SUITES = ("prober", "vmm", "attn", "gdn", "moe_gpu", "moe_cpu")
 DEFAULT_L2_MODEL_ID = "gemma4:12b-it-qat"
 
@@ -71,7 +72,17 @@ MODEL_VISION_SUITES: frozenset[str] = frozenset(
     spec.vision_suite for spec in MODEL_BENCH_SPECS.values() if spec.vision_suite is not None
 )
 VALID_SUITES = frozenset(
-    (*MODEL_INDEPENDENT_SUITES, "image_dsp", "io", "gemm_ref", *MODEL_GEMM_SUITES, *MODEL_VISION_SUITES, "l2", "l3")
+    (
+        *MODEL_INDEPENDENT_SUITES,
+        "image_dsp",
+        "audio_dsp",
+        "io",
+        "gemm_ref",
+        *MODEL_GEMM_SUITES,
+        *MODEL_VISION_SUITES,
+        "l2",
+        "l3",
+    )
 )
 
 WARP_MAGIC = b"WARPFILE"
@@ -117,6 +128,7 @@ class _WarpModelInput:
 class _SuiteContext:
     build_dir: Path
     image_dsp_bin: Path
+    audio_dsp_bin: Path
     baselines_dir: Path
     reference_dir: Path
     tmp_dir: Path
@@ -154,13 +166,14 @@ def _resolve_warp_inputs(warp_files: Sequence[Path], reference_dir: Path) -> tup
 
 
 @contextlib.contextmanager
-def _open_suite_run(
+def _open_suite_run(  # noqa: PLR0913
     build_dir: Path,
     benchmarks_dir: Path,
     warp_files: Sequence[Path],
     l3_options: L3SuiteOptions | None,
     *,
     image_dsp_bin: Path = DEFAULT_IMAGE_DSP_BIN,
+    audio_dsp_bin: Path = DEFAULT_AUDIO_DSP_BIN,
 ) -> Iterator[_SuiteRunSetup]:
     env = probe_environment(build_dir)
     baselines_dir = benchmarks_dir / "baselines" / env.gpu_slug
@@ -171,6 +184,7 @@ def _open_suite_run(
         ctx = _SuiteContext(
             build_dir=build_dir,
             image_dsp_bin=image_dsp_bin,
+            audio_dsp_bin=audio_dsp_bin,
             baselines_dir=baselines_dir,
             reference_dir=reference_dir,
             tmp_dir=Path(tmp_name),
@@ -499,26 +513,35 @@ def run_warp_bench(  # noqa: PLR0913
     return load_json(Path(resolved_output))
 
 
-def run_image_dsp_bench(
-    image_dsp_bin: Path,
+def _run_dsp_bench(
+    dsp_bin: Path,
+    suite: str,
     gpu_slug: str,
     output_path: Path,
 ) -> dict[str, Any]:
     safe_slug = _validate_cli_token(gpu_slug, "gpu_slug")
     resolved_output = _resolve_cli_path(output_path, "output_path")
     cmd = [
-        _resolve_cli_path(image_dsp_bin, "image_dsp_bin"),
+        _resolve_cli_path(dsp_bin, f"{suite}_bin"),
         "--gpu-slug",
         safe_slug,
         "--output",
         resolved_output,
     ]
-    # Invoking the local bench_image_dsp binary with explicit argument list (no shell).
+    # Invoking the local Rust DSP benchmark binary with explicit argument list (no shell).
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-        raise RuntimeError(f"bench_image_dsp failed: {detail}")
+        raise RuntimeError(f"bench_{suite} failed: {detail}")
     return load_json(Path(resolved_output))
+
+
+def run_image_dsp_bench(image_dsp_bin: Path, gpu_slug: str, output_path: Path) -> dict[str, Any]:
+    return _run_dsp_bench(image_dsp_bin, "image_dsp", gpu_slug, output_path)
+
+
+def run_audio_dsp_bench(audio_dsp_bin: Path, gpu_slug: str, output_path: Path) -> dict[str, Any]:
+    return _run_dsp_bench(audio_dsp_bin, "audio_dsp", gpu_slug, output_path)
 
 
 def run_bench_serve(  # noqa: PLR0913
@@ -654,8 +677,8 @@ def _check_reference_suite(
     return tmp_ref
 
 
-def _check_image_dsp_baseline(ctx: _SuiteContext, env: ProbeEnvironment) -> bool:
-    filename = "l1_image_dsp.json"
+def _check_dsp_baseline(ctx: _SuiteContext, env: ProbeEnvironment, suite: str, dsp_bin: Path) -> bool:
+    filename = f"l1_{suite}.json"
     baseline_path = ctx.baselines_dir / filename
     if not baseline_path.is_file():
         print(
@@ -665,8 +688,8 @@ def _check_image_dsp_baseline(ctx: _SuiteContext, env: ProbeEnvironment) -> bool
         return False
 
     current_path = ctx.tmp_dir / filename
-    print("[bench_suite] RUN l1_image_dsp")
-    run_image_dsp_bench(ctx.image_dsp_bin, env.gpu_slug, current_path)
+    print(f"[bench_suite] RUN l1_{suite}")
+    _run_dsp_bench(dsp_bin, suite, env.gpu_slug, current_path)
     return run_bench_diff(baseline_path, current_path)
 
 
@@ -774,8 +797,9 @@ def _run_check_targets(
         for suite in MODEL_INDEPENDENT_SUITES
         if suites is None or suite in suites
     ]
-    if suites is None or "image_dsp" in suites:
-        results.append(_check_image_dsp_baseline(run.ctx, run.env))
+    for suite, dsp_bin in (("image_dsp", run.ctx.image_dsp_bin), ("audio_dsp", run.ctx.audio_dsp_bin)):
+        if suites is None or suite in suites:
+            results.append(_check_dsp_baseline(run.ctx, run.env, suite, dsp_bin))
     if run.warp_inputs and (suites is None or "io" in suites):
         results.append(_check_baseline_suite(run.ctx, "io", run.warp_inputs[0].warp_file))
     results.extend(_check_model_l1(run, inp, suites) for inp in run.warp_inputs)
@@ -796,8 +820,16 @@ def run_check(  # noqa: PLR0913
     skip_l2: bool = False,
     l3_options: L3SuiteOptions | None = None,
     image_dsp_bin: Path = DEFAULT_IMAGE_DSP_BIN,
+    audio_dsp_bin: Path = DEFAULT_AUDIO_DSP_BIN,
 ) -> int:
-    with _open_suite_run(build_dir, benchmarks_dir, warp_files, l3_options, image_dsp_bin=image_dsp_bin) as run:
+    with _open_suite_run(
+        build_dir,
+        benchmarks_dir,
+        warp_files,
+        l3_options,
+        image_dsp_bin=image_dsp_bin,
+        audio_dsp_bin=audio_dsp_bin,
+    ) as run:
         return 0 if _run_check_targets(run, model_id, skip_l2=skip_l2, suites=suites) else 1
 
 
@@ -887,15 +919,17 @@ def _atomic_write_file(src: Path, dst: Path) -> None:
         raise
 
 
-def _run_image_dsp_for_update(
+def _run_dsp_for_update(
     ctx: _SuiteContext,
     env: ProbeEnvironment,
+    suite: str,
+    dsp_bin: Path,
     target_path: Path,
 ) -> Path | None:
     tmp_out = ctx.tmp_dir / target_path.name
     label = target_path.stem
     print(f"[bench_suite] RUN {label}")
-    doc = run_image_dsp_bench(ctx.image_dsp_bin, env.gpu_slug, tmp_out)
+    doc = _run_dsp_bench(dsp_bin, suite, env.gpu_slug, tmp_out)
     if (reason := _validate_update_doc(label, doc)) is not None:
         print(f"error: refusing to update benchmarks because {reason}", file=sys.stderr)
         return None
@@ -916,9 +950,11 @@ def _stage_independent_updates(
         if tmp_out is None:
             return None
         staged.append((tmp_out, dst))
-    if suites is None or "image_dsp" in suites:
-        dst = ctx.baselines_dir / "l1_image_dsp.json"
-        tmp_out = _run_image_dsp_for_update(ctx, env, dst)
+    for suite, dsp_bin in (("image_dsp", ctx.image_dsp_bin), ("audio_dsp", ctx.audio_dsp_bin)):
+        if suites is not None and suite not in suites:
+            continue
+        dst = ctx.baselines_dir / f"l1_{suite}.json"
+        tmp_out = _run_dsp_for_update(ctx, env, suite, dsp_bin, dst)
         if tmp_out is None:
             return None
         staged.append((tmp_out, dst))
@@ -1052,8 +1088,16 @@ def run_update(  # noqa: PLR0913
     skip_l2: bool = False,
     l3_options: L3SuiteOptions | None = None,
     image_dsp_bin: Path = DEFAULT_IMAGE_DSP_BIN,
+    audio_dsp_bin: Path = DEFAULT_AUDIO_DSP_BIN,
 ) -> int:
-    with _open_suite_run(build_dir, benchmarks_dir, warp_files, l3_options, image_dsp_bin=image_dsp_bin) as run:
+    with _open_suite_run(
+        build_dir,
+        benchmarks_dir,
+        warp_files,
+        l3_options,
+        image_dsp_bin=image_dsp_bin,
+        audio_dsp_bin=audio_dsp_bin,
+    ) as run:
         l2_targets, l3_targets = _resolve_suite_targets(run, model_id, skip_l2=skip_l2, suites=suites)
 
         staged = _stage_independent_updates(run.ctx, run.env, suites)
@@ -1149,6 +1193,12 @@ def build_parser() -> argparse.ArgumentParser:
             help="Path to Rust bench_image_dsp release binary (default: target/release/bench_image_dsp).",
         )
         sub.add_argument(
+            "--audio-dsp-bin",
+            type=Path,
+            default=DEFAULT_AUDIO_DSP_BIN,
+            help="Path to Rust bench_audio_dsp release binary (default: target/release/bench_audio_dsp).",
+        )
+        sub.add_argument(
             "--benchmarks-dir",
             type=Path,
             default=REPO_ROOT / "benchmarks",
@@ -1177,6 +1227,7 @@ def main(argv: list[str] | None = None) -> int:
                 skip_l2=args.skip_l2,
                 l3_options=l3_options,
                 image_dsp_bin=args.image_dsp_bin,
+                audio_dsp_bin=args.audio_dsp_bin,
             )
         return run_update(
             args.build,
@@ -1187,6 +1238,7 @@ def main(argv: list[str] | None = None) -> int:
             skip_l2=args.skip_l2,
             l3_options=l3_options,
             image_dsp_bin=args.image_dsp_bin,
+            audio_dsp_bin=args.audio_dsp_bin,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

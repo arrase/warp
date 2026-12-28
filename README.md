@@ -40,7 +40,7 @@
 ---
 
 > [!NOTE]
-> **Active Development — 17 / 27 sprints completed.**
+> **Active Development — 18 / 27 sprints completed.**
 > Warp is built incrementally across 6 milestones (`v0.0` → `v1.0`) from the [MVP v1.0 Design Specification](docs/design/warp_mvp_v1_spec.md).
 
 ## Roadmap
@@ -84,11 +84,11 @@
 | **16** | [`gemma4:26b-a4b` MoE Runner & MTP QAT Speculative Decoding](docs/phases/16_v0.3_gemma4_26b_moe_runner_and_mtp_qat_speculative.md) | ✅ Completed |
 | **17** | [`EncoderRegion`, Rust Image DSP & `Gemma4ViT`](docs/phases/17_v0.3_encoder_region_image_dsp_and_gemma4_vit.md) | ✅ Completed |
 
-### `v0.4` — Audio Multimodality & Pipeline B Embeddings / Rerank `(0/3)`
+### `v0.4` — Audio Multimodality & Pipeline B Embeddings / Rerank `(1/3)`
 
 | # | Step | Status |
 | :---: | :--- | :---: |
-| **18** | [Pure-Rust Audio DSP (`symphonia`, FIR & Mel HTK)](docs/phases/18_v0.4_rust_symphonia_audio_dsp_fir_and_mel_htk.md) | ⬜ Pending |
+| **18** | [Pure-Rust Audio DSP (`symphonia`, FIR & Mel HTK)](docs/phases/18_v0.4_rust_symphonia_audio_dsp_fir_and_mel_htk.md) | ✅ Completed |
 | **19** | [`UnifiedEmbedder` & `gemma4:12b` Image + Audio](docs/phases/19_v0.4_unified_embedder_gemma4_12b_image_and_audio.md) | ⬜ Pending |
 | **20** | [Pipeline B (`embeddinggemma-2`), Green Contexts & `/v1/embeddings` / `/v1/rerank`](docs/phases/20_v0.4_pipeline_b_embeddinggemma2_green_ctx_embeddings_rerank.md) | ⬜ Pending |
 
