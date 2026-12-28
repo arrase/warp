@@ -4381,6 +4381,23 @@ void assert_audio_payload_rejected_without_leak(warp_engine_t* eng, std::span<co
     assert_live_leases(0ULL);
 }
 
+warp_media_item_desc_t make_test_media_desc(uint32_t kind, uint32_t token_offset,
+                                            uint32_t token_count, uint32_t dim0, uint32_t dim1,
+                                            uint32_t dim2, uint64_t hash_lo, uint64_t hash_hi) {
+    return warp_media_item_desc_t{
+        .kind = kind,
+        .token_offset = token_offset,
+        .token_count = token_count,
+        .dim0 = dim0,
+        .dim1 = dim1,
+        .dim2 = dim2,
+        .byte_offset = 0ULL,
+        .byte_length = static_cast<uint64_t>(dim0) * dim1 * dim2,
+        .content_hash_lo = hash_lo,
+        .content_hash_hi = hash_hi,
+    };
+}
+
 // Phase 18 negative control: C++ engine rejects audio kinds on image-only/text-only models
 // until Phases 19/20 wire the audio runners, without leaking staged leases or invoking runners.
 TEST(C99EngineHostTest, RejectsAudioMultimodalPayloadsWithoutLeakingLeases) {
@@ -4427,55 +4444,13 @@ TEST(C99EngineHostTest, RejectsAudioMultimodalPayloadsWithoutLeakingLeases) {
 
     // Stage standalone AUDIO_PCM16K, standalone AUDIO_MEL128, and mixed IMAGE_RGB8 + AUDIO_PCM16K.
     const std::array<int32_t, 8> prompt = {2, 10, 11, 12, 13, 14, 15, 16};
-    const warp_media_item_desc_t pcm_item{
-        .kind = WARP_MEDIA_AUDIO_PCM16K,
-        .token_offset = 1U,
-        .token_count = 1U,
-        .dim0 = 640U,
-        .dim1 = 1U,
-        .dim2 = 4U,
-        .byte_offset = 0ULL,
-        .byte_length = 640ULL * 4ULL,
-        .content_hash_lo = 0xAA01ULL,
-        .content_hash_hi = 0xBB02ULL,
-    };
-    const warp_media_item_desc_t mel_item{
-        .kind = WARP_MEDIA_AUDIO_MEL128,
-        .token_offset = 1U,
-        .token_count = 1U,
-        .dim0 = 4U,
-        .dim1 = 128U,
-        .dim2 = 4U,
-        .byte_offset = 0ULL,
-        .byte_length = 4ULL * 128ULL * 4ULL,
-        .content_hash_lo = 0xCC03ULL,
-        .content_hash_hi = 0xDD04ULL,
-    };
+    const auto pcm_item =
+        make_test_media_desc(WARP_MEDIA_AUDIO_PCM16K, 1U, 1U, 640U, 1U, 4U, 0xAA01ULL, 0xBB02ULL);
+    const auto mel_item =
+        make_test_media_desc(WARP_MEDIA_AUDIO_MEL128, 1U, 1U, 4U, 128U, 4U, 0xCC03ULL, 0xDD04ULL);
     const std::array<warp_media_item_desc_t, 2> mixed_items{{
-        warp_media_item_desc_t{
-            .kind = WARP_MEDIA_IMAGE_RGB8,
-            .token_offset = 1U,
-            .token_count = 2U,
-            .dim0 = 48U,
-            .dim1 = 96U,
-            .dim2 = 3U,
-            .byte_offset = 0ULL,
-            .byte_length = 48ULL * 96ULL * 3ULL,
-            .content_hash_lo = 0x1111ULL,
-            .content_hash_hi = 0x2222ULL,
-        },
-        warp_media_item_desc_t{
-            .kind = WARP_MEDIA_AUDIO_PCM16K,
-            .token_offset = 4U,
-            .token_count = 1U,
-            .dim0 = 640U,
-            .dim1 = 1U,
-            .dim2 = 4U,
-            .byte_offset = 0ULL,
-            .byte_length = 640ULL * 4ULL,
-            .content_hash_lo = 0x3333ULL,
-            .content_hash_hi = 0x4444ULL,
-        },
+        make_test_media_desc(WARP_MEDIA_IMAGE_RGB8, 1U, 2U, 48U, 96U, 3U, 0x1111ULL, 0x2222ULL),
+        make_test_media_desc(WARP_MEDIA_AUDIO_PCM16K, 4U, 1U, 640U, 1U, 4U, 0x3333ULL, 0x4444ULL),
     }};
 
     assert_audio_payload_rejected_without_leak(
