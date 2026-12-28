@@ -161,14 +161,16 @@ class Gemma4ViT {
                                                        int& out_total_soft_tokens) noexcept;
 
     // Encodes 1..K RGB8 images layer-major into caller-owned d_out_embeds ([total_soft_tokens,
-    // out_dim] BF16, 256 B-aligned, located OUTSIDE EncoderRegion).
+    // out_dim] BF16, 256 B-aligned, located OUTSIDE EncoderRegion). When local_act_scratch is
+    // provided in VRAM-resident mode, transient activations are carved from it instead of the
+    // shared VA_Scratch (preserving mutex-safe EncoderRegion fallback on scratch).
     [[nodiscard]] static warp_status_t
     encode(const Gemma4ViTConfig& cfg, const VisionWeightSource& weights,
            std::span<const VisionImageInput> images, __nv_bfloat16* d_out_embeds,
            ScratchArena& scratch, CublasLtExecutor& cublas, CublasLtPipelineState& cublas_state,
            cudaStream_t compute_stream, cudaStream_t copy_stream,
            cudaEvent_t rgb8_dma_done_event = nullptr, const Gemma4ViTTraceHooks* trace = nullptr,
-           Gemma4ViTRunStats* out_stats = nullptr);
+           Gemma4ViTRunStats* out_stats = nullptr, ScratchArena* local_act_scratch = nullptr);
 };
 
 using Gemma4ViT26b = Gemma4ViT<1152, 16, 72, 80, true>;

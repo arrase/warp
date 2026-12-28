@@ -1330,6 +1330,7 @@ BenchResult run_gemm_sm120a_bench(const GemmSm120aBenchOptions& options) {
     TierBudget budget{};
     budget.cublaslt_workspaces_bytes = ctx.probe_res.cublaslt_workspaces_bytes;
     budget.green_ctx_enabled = (ctx.probe_res.green_ctx_enabled != 0U);
+    budget.green_ctx_p0_sms = ctx.probe_res.green_ctx_p0_sms;
     const CublasLtWorkspaceLayout ws_layout = derive_cublaslt_workspace_layout(budget);
     const ScopedDeviceMem workspace(static_cast<size_t>(ws_layout.per_workspace_bytes));
     cuda_check(cudaMemsetAsync(workspace.ptr, 0, workspace.bytes, stream.stream),

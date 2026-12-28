@@ -32,6 +32,8 @@ typedef struct FakeCublasLtState {
     int last_layout_attr;
     uint64_t last_layout_attr_value;
     unsigned int pointer_mode_device_calls;
+    unsigned int sm_count_target_calls;
+    int32_t last_sm_count_target;
     uint32_t seen_scale_modes_mask;
     uint64_t seen_layout_types_mask;
     const void* last_matmul_alpha;
@@ -149,6 +151,14 @@ unsigned int fake_cublaslt_get_pointer_mode_device_calls(void) {
     return g_state.pointer_mode_device_calls;
 }
 
+unsigned int fake_cublaslt_get_sm_count_target_calls(void) {
+    return g_state.sm_count_target_calls;
+}
+
+int32_t fake_cublaslt_get_last_sm_count_target(void) {
+    return g_state.last_sm_count_target;
+}
+
 uint32_t fake_cublaslt_get_seen_scale_modes_mask(void) {
     return g_state.seen_scale_modes_mask;
 }
@@ -224,6 +234,11 @@ cublasStatus_t cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t matmulDesc,
         if (mode == (int32_t)CUBLASLT_POINTER_MODE_DEVICE) {
             g_state.pointer_mode_device_calls += 1U;
         }
+    } else if (attr == CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET && sizeInBytes == sizeof(int32_t)) {
+        int32_t sm_target = 0;
+        memcpy(&sm_target, buf, sizeof(sm_target));
+        g_state.sm_count_target_calls += 1U;
+        g_state.last_sm_count_target = sm_target;
     } else if ((attr == CUBLASLT_MATMUL_DESC_A_SCALE_MODE ||
                 attr == CUBLASLT_MATMUL_DESC_B_SCALE_MODE) &&
                sizeInBytes == sizeof(int32_t)) {

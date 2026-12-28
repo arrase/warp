@@ -26,13 +26,48 @@ PipelineARuntime::~PipelineARuntime() noexcept {
         compute_stream_registered_ = false;
     }
     if (compute_stream_ != nullptr) {
-        (void)cudaStreamDestroy(compute_stream_);
+        if (stream_from_green_ctx_ && green_ctx_partition_ != nullptr) {
+            (void)green_ctx_partition_->destroy_stream(
+                reinterpret_cast<VmmStreamHandle>(compute_stream_));
+        } else {
+            (void)cudaStreamDestroy(compute_stream_);
+        }
         compute_stream_ = nullptr;
     }
 }
 
+Result<cudaStream_t> PipelineARuntime::create_aux_stream() const {
+    if (green_ctx_partition_ != nullptr) {
+        auto s = green_ctx_partition_->create_backfill_stream();
+        if (!s.ok()) {
+            return Result<cudaStream_t>::failure(
+                std::format("failed to create Pipeline A Green Context aux stream: {}", s.error));
+        }
+        return Result<cudaStream_t>::success(reinterpret_cast<cudaStream_t>(*s.value));
+    }
+    cudaStream_t stream = nullptr;
+    if (const cudaError_t err = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+        err != cudaSuccess) {
+        return Result<cudaStream_t>::failure(
+            std::format("failed to create Pipeline A aux stream: {}", cudaGetErrorString(err)));
+    }
+    return Result<cudaStream_t>::success(stream);
+}
+
+void PipelineARuntime::destroy_aux_stream(cudaStream_t stream) const noexcept {
+    if (stream == nullptr) {
+        return;
+    }
+    if (green_ctx_partition_ != nullptr) {
+        (void)green_ctx_partition_->destroy_stream(reinterpret_cast<VmmStreamHandle>(stream));
+    } else {
+        (void)cudaStreamDestroy(stream);
+    }
+}
+
 Result<std::unique_ptr<PipelineARuntime>>
-PipelineARuntime::create(const warp_prober_result_t& prober, int device_index) {
+PipelineARuntime::create(const warp_prober_result_t& prober, int device_index,
+                         GreenCtxPartition* green_ctx_partition) {
     if (device_index < 0) {
         return Result<std::unique_ptr<PipelineARuntime>>::failure(
             "PipelineARuntime::create requires device_index >= 0");
@@ -41,6 +76,10 @@ PipelineARuntime::create(const warp_prober_result_t& prober, int device_index) {
         prober.sm_count == 0U || prober.vram_total_bytes == 0ULL) {
         return Result<std::unique_ptr<PipelineARuntime>>::failure(
             "PipelineARuntime::create received invalid or mismatched warp_prober_result_t");
+    }
+    if (green_ctx_partition != nullptr && green_ctx_partition->device_index() != device_index) {
+        return Result<std::unique_ptr<PipelineARuntime>>::failure(
+            "PipelineARuntime::create received GreenCtxPartition for mismatched device_index");
     }
 
     if (const cudaError_t err = cudaSetDevice(device_index); err != cudaSuccess) {
@@ -72,10 +111,21 @@ PipelineARuntime::create(const warp_prober_result_t& prober, int device_index) {
     out->tier_budget_ = *tb_out.budget;
     out->device_index_ = device_index;
     out->vmm_ops_ = *vmm_ops_res.value;
+    out->green_ctx_partition_ = green_ctx_partition;
 
-    if (const cudaError_t err =
-            cudaStreamCreateWithFlags(&out->compute_stream_, cudaStreamNonBlocking);
-        err != cudaSuccess) {
+    if (green_ctx_partition != nullptr) {
+        out->green_ctx_active_ = true;
+        out->green_ctx_backfill_sms_ = green_ctx_partition->backfill_sms();
+        out->stream_from_green_ctx_ = true;
+        auto s = green_ctx_partition->create_backfill_stream();
+        if (!s.ok()) {
+            return Result<std::unique_ptr<PipelineARuntime>>::failure(std::format(
+                "failed to create Pipeline A Green Context compute stream: {}", s.error));
+        }
+        out->compute_stream_ = reinterpret_cast<cudaStream_t>(*s.value);
+    } else if (const cudaError_t err =
+                   cudaStreamCreateWithFlags(&out->compute_stream_, cudaStreamNonBlocking);
+               err != cudaSuccess) {
         return Result<std::unique_ptr<PipelineARuntime>>::failure(
             std::format("failed to create Pipeline A compute stream: {}", cudaGetErrorString(err)));
     }
@@ -122,7 +172,7 @@ PipelineARuntime::create(const warp_prober_result_t& prober, int device_index) {
     out->cublaslt_workspace_ = std::move(*ws_res.value);
     if (const warp_status_t st = out->cublaslt_pipeline_.init(
             CublasLtSession::shared(), static_cast<std::byte*>(out->cublaslt_workspace_.data()),
-            out->cublaslt_workspace_.size());
+            out->cublaslt_workspace_.size(), out->sm_count_target());
         st != WARP_OK) {
         return Result<std::unique_ptr<PipelineARuntime>>::failure(
             std::format("CublasLtPipelineState::init failed (status={})", static_cast<int>(st)));

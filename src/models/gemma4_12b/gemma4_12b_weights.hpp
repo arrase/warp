@@ -114,6 +114,10 @@ class Gemma4_12bWeights {
         return runtime_->cublaslt_executor();
     }
     [[nodiscard]] const CublasLtAlgoKey& lm_head_key() const noexcept { return lm_head_key_; }
+    [[nodiscard]] const CublasLtAlgoKey& lm_head_slice_key() const noexcept {
+        return lm_head_slice_key_;
+    }
+    [[nodiscard]] int lm_head_vocab_slices() const noexcept { return lm_head_vocab_slices_; }
 
     [[nodiscard]] const __nv_bfloat16* embed_table() const noexcept { return embed_table_; }
     [[nodiscard]] const void* final_norm_w() const noexcept { return final_norm_w_; }
@@ -200,6 +204,8 @@ class Gemma4_12bWeights {
     ScopedPersistentScratch d_bidir_spans_scratch_;
 
     CublasLtAlgoKey lm_head_key_{};
+    CublasLtAlgoKey lm_head_slice_key_{};
+    int lm_head_vocab_slices_ = 1;
     cudaStream_t copy_stream_ = nullptr;
     bool copy_stream_registered_ = false;
     bool unified_prepared_ = false;

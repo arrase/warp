@@ -200,21 +200,23 @@ TEST(WarpFormatTest, ArchIdsAndNamesMatchHfModelTypes) {
     EXPECT_TRUE(is_valid_warp_arch_id(2U));
     EXPECT_TRUE(is_valid_warp_arch_id(3U));
     EXPECT_TRUE(is_valid_warp_arch_id(4U));
-    EXPECT_FALSE(is_valid_warp_arch_id(5U));
+    EXPECT_TRUE(is_valid_warp_arch_id(5U));
+    EXPECT_FALSE(is_valid_warp_arch_id(6U));
     EXPECT_FALSE(is_valid_warp_arch_id(255U));
 
     EXPECT_EQ(warp_arch_name(WarpArchId::GEMMA4_UNIFIED), "gemma4_unified");
     EXPECT_EQ(warp_arch_name(WarpArchId::GEMMA4), "gemma4");
     EXPECT_EQ(warp_arch_name(WarpArchId::QWEN3_5), "qwen3_5");
     EXPECT_EQ(warp_arch_name(WarpArchId::QWEN4EXP), "qwen4exp");
+    EXPECT_EQ(warp_arch_name(WarpArchId::EMBEDDING_GEMMA2), "embedding_gemma2");
 
     ScopedTempDir tmp(std::filesystem::current_path());
-    EXPECT_FALSE(WarpWriter::create(tmp.path / "bad_arch.warp", static_cast<WarpArchId>(5U)).ok());
+    EXPECT_FALSE(WarpWriter::create(tmp.path / "bad_arch.warp", static_cast<WarpArchId>(6U)).ok());
 
     WarpHeaderBlock block{};
     block.file_header.magic = kWarpMagic;
     block.file_header.version = kWarpVersion;
-    block.file_header.arch_id = 5U;
+    block.file_header.arch_id = 6U;
     block.file_header.section_count = 1U;
     block.file_header.file_size = kWarpHeaderSize + kWarpAlign4K;
     std::memcpy(block.sections[0].name.data(), "meta", 4U);

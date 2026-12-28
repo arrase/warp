@@ -82,6 +82,10 @@ impl EventReactor {
             task.shutdown_notify.notify_one();
             let _ = task.handle.await;
         }
+        self.subscribers
+            .lock()
+            .expect("reactor registry poisoned")
+            .clear();
     }
 
     pub fn shutdown_blocking(&self) {
@@ -91,6 +95,10 @@ impl EventReactor {
             task.shutdown_notify.notify_one();
             task.handle.abort();
         }
+        self.subscribers
+            .lock()
+            .expect("reactor registry poisoned")
+            .clear();
     }
 }
 
@@ -279,18 +287,22 @@ fn start_async_fd(
             };
 
             let outcome = guard.try_io(|_| {
-                // SAFETY: `state` owns the exclusive consumer claim for `pipeline`.
-                let Ok(count) =
-                    (unsafe { state.engine.drain_events(pipeline, batch.as_mut_slice()) })
-                else {
-                    return Ok(false);
-                };
-                if count == 0 {
-                    // C++ already drained the eventfd and armed Dekker; clear Tokio readiness.
-                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                loop {
+                    // SAFETY: `state` owns the exclusive consumer claim for `pipeline`.
+                    let Ok(count) =
+                        (unsafe { state.engine.drain_events(pipeline, batch.as_mut_slice()) })
+                    else {
+                        return Ok(false);
+                    };
+                    if count == 0 {
+                        // C++ already drained the eventfd and armed Dekker; clear Tokio readiness.
+                        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    }
+                    dispatch_batch(&state.engine, &subscribers, &batch.as_mut_slice()[..count]);
+                    if flag_task.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
                 }
-                dispatch_batch(&state.engine, &subscribers, &batch.as_mut_slice()[..count]);
-                Ok(true)
             });
 
             match outcome {
@@ -368,5 +380,39 @@ mod tests {
         }
         assert!(engine.try_claim_consumer(WarpPipeline::A));
         engine.release_consumer(WarpPipeline::A);
+    }
+
+    #[tokio::test]
+    async fn shutdown_clears_subscribers_and_closes_receivers() {
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(Notify::new());
+        let notify_task = Arc::clone(&shutdown_notify);
+        let handle = tokio::spawn(async move {
+            notify_task.notified().await;
+        });
+        let reactor = EventReactor {
+            pipeline: WarpPipeline::B,
+            subscribers: Arc::new(Mutex::new(HashMap::new())),
+            task: Mutex::new(Some(ReactorTask {
+                shutdown_flag,
+                shutdown_notify,
+                handle,
+            })),
+        };
+
+        let mut rx = reactor.register(77);
+        assert_eq!(reactor.active_subscribers(), 1);
+        reactor.shutdown().await;
+        assert_eq!(reactor.active_subscribers(), 0);
+        assert!(
+            rx.recv().await.is_none(),
+            "shutdown must drop registered senders so waiters terminate cleanly"
+        );
+
+        let mut rx_blocking = reactor.register(78);
+        assert_eq!(reactor.active_subscribers(), 1);
+        reactor.shutdown_blocking();
+        assert_eq!(reactor.active_subscribers(), 0);
+        assert!(rx_blocking.recv().await.is_none());
     }
 }

@@ -1,6 +1,6 @@
 #include "gemma4_vit/gemma4_vit.hpp"
 
-#include "warp/attn/attn.hpp"
+#include "warp/attn/attn_nonpaged.hpp"
 #include "warp/attn/attn_types.hpp"
 #include "warp/checked_math.hpp"
 #include "warp/pdl_state.hpp"
@@ -33,7 +33,8 @@ inline constexpr int kMaxProjChunkRows = 2560;
     return (err == cudaErrorInvalidValue) ? WARP_ERR_INVALID_ARG : WARP_ERR_CUDA;
 }
 
-[[nodiscard]] constexpr CublasLtAlgoKey make_bf16_key(uint64_t n, uint64_t k) noexcept {
+[[nodiscard]] constexpr CublasLtAlgoKey make_bf16_key(uint64_t n, uint64_t k,
+                                                      uint32_t sm_count_target) noexcept {
     return CublasLtAlgoKey{
         .precision = CublasLtPrecision::BF16,
         .n = n,
@@ -42,6 +43,7 @@ inline constexpr int kMaxProjChunkRows = 2560;
         .output_dtype = CublasLtOutputDtype::BF16,
         .output_layout = CublasLtOutputLayout::RowMajor,
         .pointer_mode = CublasLtPointerMode::Host,
+        .sm_count_target = sm_count_target,
     };
 }
 
@@ -50,7 +52,7 @@ inline constexpr int kMaxProjChunkRows = 2560;
                                           uint64_t n, uint64_t k, const __nv_bfloat16* weight,
                                           const __nv_bfloat16* activation, __nv_bfloat16* output,
                                           cudaStream_t stream) noexcept {
-    const CublasLtAlgoKey key = make_bf16_key(n, k);
+    const CublasLtAlgoKey key = make_bf16_key(n, k, cublas_state.sm_count_target());
     const CublasLtOperands ops{
         .m = m,
         .weight = reinterpret_cast<const std::byte*>(weight),
@@ -218,13 +220,14 @@ warp_status_t Gemma4ViT<kEmbed, kHeads, kHeadDim, kPaddedHeadDim, kStandardize>:
     const uint64_t patch_k =
         3ULL * static_cast<uint64_t>(cfg.patch_size) * static_cast<uint64_t>(cfg.patch_size);
 
+    const uint32_t sm_target = cublas_state.sm_count_target();
     const std::array<CublasLtPrepareSpec, 6U> specs{{
-        {.key = make_bf16_key(e, patch_k)},    // input_proj
-        {.key = make_bf16_key(3ULL * e, e)},   // qkv_proj
-        {.key = make_bf16_key(e, e)},          // o_proj
-        {.key = make_bf16_key(2ULL * ffn, e)}, // gate_up_proj
-        {.key = make_bf16_key(e, ffn)},        // down_proj
-        {.key = make_bf16_key(out_d, e)},      // embed_vision_proj
+        {.key = make_bf16_key(e, patch_k, sm_target)},    // input_proj
+        {.key = make_bf16_key(3ULL * e, e, sm_target)},   // qkv_proj
+        {.key = make_bf16_key(e, e, sm_target)},          // o_proj
+        {.key = make_bf16_key(2ULL * ffn, e, sm_target)}, // gate_up_proj
+        {.key = make_bf16_key(e, ffn, sm_target)},        // down_proj
+        {.key = make_bf16_key(out_d, e, sm_target)},      // embed_vision_proj
     }};
 
     return cublas.prepare(cublas_state, specs, stream);
@@ -284,7 +287,7 @@ warp_status_t Gemma4ViT<kEmbed, kHeads, kHeadDim, kPaddedHeadDim, kStandardize>:
     std::span<const VisionImageInput> images, __nv_bfloat16* d_out_embeds, ScratchArena& scratch,
     CublasLtExecutor& cublas, CublasLtPipelineState& cublas_state, cudaStream_t compute_stream,
     cudaStream_t copy_stream, cudaEvent_t rgb8_dma_done_event, const Gemma4ViTTraceHooks* trace,
-    Gemma4ViTRunStats* out_stats) {
+    Gemma4ViTRunStats* out_stats, ScratchArena* local_act_scratch) {
     if (d_out_embeds == nullptr ||
         !is_cublaslt_aligned(reinterpret_cast<const std::byte*>(d_out_embeds)) ||
         weights.layers.size() != static_cast<size_t>(cfg.num_layers)) {
@@ -393,13 +396,49 @@ warp_status_t Gemma4ViT<kEmbed, kHeads, kHeadDim, kPaddedHeadDim, kStandardize>:
         .max_y = max_y,
         .activation_bytes = act.total_bytes,
     };
-    if (const warp_status_t st = session.init(weights, s_cfg, scratch); st != WARP_OK) {
+    if (const warp_status_t st = session.init(weights, s_cfg, scratch, local_act_scratch);
+        st != WARP_OK) {
         return st;
     }
 
+    // Hold StreamQuiescer::ExecutionGuard across all GPU H2D copies and kernel launches AFTER
+    // ScopedEncoderBorrow succeeds, then sync streams and drop ExecutionGuard BEFORE
+    // session.finish() unmaps borrowed pages via quiesce_and_run().
+    StreamQuiescer* const quiescer =
+        (local_act_scratch != nullptr) ? local_act_scratch->quiescer() : scratch.quiescer();
+    StreamQuiescer::ExecutionGuard exec_guard = (quiescer != nullptr)
+                                                    ? quiescer->acquire_execution_guard()
+                                                    : StreamQuiescer::ExecutionGuard{};
+
+    struct EncoderStreamSyncGuard {
+        cudaStream_t compute = nullptr;
+        cudaStream_t copy = nullptr;
+        bool sync_copy = false;
+        bool armed = true;
+        ~EncoderStreamSyncGuard() noexcept {
+            if (armed) {
+                if (sync_copy && copy != nullptr) {
+                    (void)cudaStreamSynchronize(copy);
+                }
+                if (compute != nullptr) {
+                    (void)cudaStreamSynchronize(compute);
+                }
+            }
+        }
+    } stream_sync_guard{compute_stream, copy_stream, !session.is_vram_resident(), true};
+
     warp_status_t status = WARP_OK;
+    const auto finish_session = [&](bool ok) noexcept {
+        if (!session.is_vram_resident()) {
+            (void)cudaStreamSynchronize(copy_stream);
+        }
+        (void)cudaStreamSynchronize(compute_stream);
+        stream_sync_guard.armed = false;
+        exec_guard = StreamQuiescer::ExecutionGuard{};
+        session.finish(ok, compute_stream, copy_stream);
+    };
     const auto fail = [&](warp_status_t st) noexcept -> warp_status_t {
-        session.finish(false, compute_stream, copy_stream);
+        finish_session(false);
         return st;
     };
 
@@ -678,7 +717,7 @@ warp_status_t Gemma4ViT<kEmbed, kHeads, kHeadDim, kPaddedHeadDim, kStandardize>:
     }
 
     const size_t borrowed_pages = session.borrowed_pages();
-    session.finish(true, compute_stream, copy_stream);
+    finish_session(true);
 
     if (out_stats != nullptr) {
         out_stats->total_patches = total_patches;

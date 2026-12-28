@@ -20,6 +20,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -256,11 +257,69 @@ class StreamSyncOnExit {
 
     void arm() noexcept { armed_ = true; }
     void disarm() noexcept { armed_ = false; }
+    [[nodiscard]] bool& armed_flag() noexcept { return armed_; }
 
   private:
     cudaStream_t stream_ = nullptr;
     bool armed_ = false;
 };
+
+[[nodiscard]] std::vector<std::pair<int, int>> compute_layer_segments(int num_layers,
+                                                                      uint32_t requested_segments) {
+    const int segs = std::max(
+        1, std::min(num_layers, static_cast<int>(std::max<uint32_t>(1U, requested_segments))));
+    std::vector<std::pair<int, int>> out;
+    out.reserve(static_cast<size_t>(segs));
+    const int base = num_layers / segs;
+    const int rem = num_layers % segs;
+    int cur = 0;
+    for (int s = 0; s < segs; ++s) {
+        const int len = base + ((s < rem) ? 1 : 0);
+        out.emplace_back(cur, cur + len);
+        cur += len;
+    }
+    return out;
+}
+
+[[nodiscard]] warp_status_t wait_pace_stream(cudaStream_t stream,
+                                             const std::atomic<uint32_t>* pipe_b_pending) noexcept {
+    // Busy-poll stream completion directly when pace_depth == 0 (avoiding per-segment
+    // cudaEventRecord commands in the GPU pushbuffer), yielding to blocking sync as soon as
+    // Pipeline B arrives so libcuda's context lock stays uncontended for P0-Ultra launches.
+    for (;;) {
+        if (pipe_b_pending != nullptr && pipe_b_pending->load(std::memory_order_acquire) > 0U) {
+            return cuda_to_warp(cudaStreamSynchronize(stream));
+        }
+        const cudaError_t q = cudaStreamQuery(stream);
+        if (q == cudaSuccess) {
+            return WARP_OK;
+        }
+        if (q != cudaErrorNotReady) {
+            return cuda_to_warp(q);
+        }
+        __builtin_ia32_pause();
+    }
+}
+
+[[nodiscard]] warp_status_t wait_pace_event(cudaEvent_t ev,
+                                            const std::atomic<uint32_t>* pipe_b_pending) noexcept {
+    // Busy-poll when Pipeline B is idle to avoid OS futex wakeup gaps between sub-millisecond
+    // segments, but yield to blocking sync immediately once Pipeline B arrives so libcuda's
+    // context lock stays uncontended for P0-Ultra launches.
+    for (;;) {
+        if (pipe_b_pending != nullptr && pipe_b_pending->load(std::memory_order_acquire) > 0U) {
+            return cuda_to_warp(cudaEventSynchronize(ev));
+        }
+        const cudaError_t q = cudaEventQuery(ev);
+        if (q == cudaSuccess) {
+            return WARP_OK;
+        }
+        if (q != cudaErrorNotReady) {
+            return cuda_to_warp(q);
+        }
+        __builtin_ia32_pause();
+    }
+}
 
 [[nodiscard]] StepEvent make_grammar_error_event(uint64_t request_id,
                                                  sampling::ReasoningPhase phase) noexcept {
@@ -478,13 +537,25 @@ SchedulerPipeA::~SchedulerPipeA() noexcept {
         (void)cudaEventDestroy(mask_ready_event_);
         mask_ready_event_ = nullptr;
     }
+    for (cudaEvent_t& ev : pace_events_) {
+        if (ev != nullptr) {
+            (void)cudaEventDestroy(ev);
+            ev = nullptr;
+        }
+    }
     if (mask_stream_registered_ && backend_) {
         (void)backend_->runtime_refs().quiescer->unregister_stream(
             reinterpret_cast<VmmStreamHandle>(mask_copy_stream_));
         mask_stream_registered_ = false;
     }
     if (mask_copy_stream_ != nullptr) {
-        (void)cudaStreamDestroy(mask_copy_stream_);
+        if (streams_from_green_ctx_ && backend_ &&
+            backend_->runtime_refs().green_ctx_partition != nullptr) {
+            (void)backend_->runtime_refs().green_ctx_partition->destroy_stream(
+                reinterpret_cast<VmmStreamHandle>(mask_copy_stream_));
+        } else {
+            (void)cudaStreamDestroy(mask_copy_stream_);
+        }
         mask_copy_stream_ = nullptr;
     }
     if (stream_registered_ && backend_) {
@@ -493,7 +564,13 @@ SchedulerPipeA::~SchedulerPipeA() noexcept {
         stream_registered_ = false;
     }
     if (stream_ != nullptr) {
-        (void)cudaStreamDestroy(stream_);
+        if (streams_from_green_ctx_ && backend_ &&
+            backend_->runtime_refs().green_ctx_partition != nullptr) {
+            (void)backend_->runtime_refs().green_ctx_partition->destroy_stream(
+                reinterpret_cast<VmmStreamHandle>(stream_));
+        } else {
+            (void)cudaStreamDestroy(stream_);
+        }
         stream_ = nullptr;
     }
 }
@@ -505,17 +582,328 @@ void SchedulerPipeA::invalidate_graphs() noexcept {
     if (stream_ != nullptr) {
         (void)cudaStreamSynchronize(stream_);
     }
-    for (auto& [bucket, exec] : captured_graphs_) {
-        if (exec != nullptr) {
-            (void)cudaGraphExecDestroy(exec);
+    for (auto& [bucket, entry] : captured_graphs_) {
+        for (cudaGraphExec_t exec : entry.segments) {
+            if (exec != nullptr) {
+                (void)cudaGraphExecDestroy(exec);
+            }
         }
         core_.release_captured_graph(bucket);
     }
     captured_graphs_.clear();
+    graphs_captured_segmented_ = false;
     core_.clear_captured_graphs();
     if (backend_) {
         backend_->invalidate_graphs();
     }
+}
+
+void SchedulerPipeA::set_preempt_config(PreemptConfig cfg) noexcept {
+    const bool prev_segmented = use_segmented_decode_graphs();
+    const uint32_t prev_segments = preempt_cfg_.decode_graph_segments;
+    const bool prev_has_pending = (preempt_cfg_.pipe_b_pending != nullptr);
+    const std::atomic<uint32_t>* prev_active = preempt_cfg_.pipe_b_active_models;
+    preempt_cfg_ = std::move(cfg);
+    const bool graphs_changed = (use_segmented_decode_graphs() != prev_segmented) ||
+                                (preempt_cfg_.decode_graph_segments != prev_segments) ||
+                                ((preempt_cfg_.pipe_b_pending != nullptr) != prev_has_pending) ||
+                                (preempt_cfg_.pipe_b_active_models != prev_active);
+    if (graphs_changed) {
+        invalidate_graphs();
+    }
+}
+
+bool SchedulerPipeA::cooperative_preempt_enabled() const noexcept {
+    if (preempt_cfg_.pipe_b_pending == nullptr || streams_from_green_ctx_ ||
+        backend_->num_transformer_layers() <= 1) {
+        return false;
+    }
+    return preempt_cfg_.pipe_b_active_models == nullptr ||
+           preempt_cfg_.pipe_b_active_models->load(std::memory_order_acquire) > 0U;
+}
+
+bool SchedulerPipeA::use_segmented_decode_graphs() const noexcept {
+    return cooperative_preempt_enabled() &&
+           preempt_cfg_.decode_mode == PreemptDecodeMode::SegmentedGraph &&
+           preempt_cfg_.decode_graph_segments > 1U;
+}
+
+warp_status_t SchedulerPipeA::maybe_yield_for_pipe_b(StreamQuiescer::ExecutionGuard& exec_guard,
+                                                     bool& sync_armed) {
+    if (preempt_cfg_.pipe_b_pending == nullptr ||
+        preempt_cfg_.pipe_b_pending->load(std::memory_order_acquire) == 0U) {
+        return WARP_OK;
+    }
+    // Never execute safe-point arena mutations mid-step (could retract VA_MoE or park a model
+    // mid-forward); if a safepoint is pending, finish the current step promptly instead of waiting.
+    if (preempt_cfg_.safe_point_pending != nullptr &&
+        preempt_cfg_.safe_point_pending->load(std::memory_order_acquire)) {
+        return WARP_OK;
+    }
+
+    if (sync_armed) {
+        const cudaError_t sync_err = cudaStreamSynchronize(stream_);
+        sync_armed = false;
+        if (sync_err != cudaSuccess) {
+            return cuda_to_warp(sync_err);
+        }
+    }
+
+    // Release ExecutionGuard so StreamQuiescer (e.g., Pipeline B EncoderRegion borrow) never
+    // stalls behind a yielded Pipeline A step, then wait until Pipeline B drains or a safepoint
+    // arrives.
+    exec_guard = StreamQuiescer::ExecutionGuard{};
+    if (preempt_cfg_.preempt_yields_out != nullptr) {
+        preempt_cfg_.preempt_yields_out->fetch_add(1ULL, std::memory_order_relaxed);
+    }
+
+    constexpr auto kMaxYieldWait = std::chrono::microseconds(4000);
+    const auto deadline = std::chrono::steady_clock::now() + kMaxYieldWait;
+    const auto should_wake = [&]() noexcept {
+        return preempt_cfg_.pipe_b_pending->load(std::memory_order_acquire) == 0U ||
+               (preempt_cfg_.safe_point_pending != nullptr &&
+                preempt_cfg_.safe_point_pending->load(std::memory_order_acquire));
+    };
+
+    if (preempt_cfg_.yield_mu != nullptr && preempt_cfg_.yield_cv != nullptr) {
+        std::unique_lock<std::mutex> lk(*preempt_cfg_.yield_mu);
+        (void)preempt_cfg_.yield_cv->wait_until(lk, deadline, should_wake);
+    } else {
+        constexpr auto kPollStep = std::chrono::microseconds(25);
+        while (!should_wake() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(kPollStep);
+        }
+    }
+
+    exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
+    return WARP_OK;
+}
+
+warp_status_t SchedulerPipeA::launch_prefill_forward(const PrefillRunArgs& args, uint16_t* norm_out,
+                                                     bool compute_all_norm_rows,
+                                                     StreamQuiescer::ExecutionGuard& exec_guard,
+                                                     bool& sync_armed) {
+    if (!cooperative_preempt_enabled() ||
+        preempt_cfg_.decode_mode == PreemptDecodeMode::MonolithicGraph) {
+        return backend_->forward_prefill_chunk(args, norm_out, compute_all_norm_rows, stream_);
+    }
+
+    const int num_layers = backend_->num_transformer_layers();
+    const uint32_t pace_depth = preempt_cfg_.pace_depth;
+    for (int l = 0; l < num_layers; ++l) {
+        if (l > 0) {
+            if (pace_depth == 0U) {
+                if (const warp_status_t st = wait_pace_stream(stream_, preempt_cfg_.pipe_b_pending);
+                    st != WARP_OK) {
+                    return st;
+                }
+                sync_armed = false;
+            } else if (l >= 2) {
+                if (const warp_status_t st =
+                        wait_pace_event(pace_events_[static_cast<size_t>((l - 2) & 1)],
+                                        preempt_cfg_.pipe_b_pending);
+                    st != WARP_OK) {
+                    return st;
+                }
+            }
+        }
+        if (const warp_status_t st = maybe_yield_for_pipe_b(exec_guard, sync_armed);
+            st != WARP_OK) {
+            return st;
+        }
+        sync_armed = true;
+        if (const warp_status_t st = backend_->forward_prefill_chunk_layers(
+                args, l, l + 1, /*run_embed=*/(l == 0), /*run_final_norm=*/(l + 1 == num_layers),
+                norm_out, compute_all_norm_rows, stream_);
+            st != WARP_OK) {
+            return st;
+        }
+        if (pace_depth > 0U && l + 1 < num_layers) {
+            if (const cudaError_t err =
+                    cudaEventRecord(pace_events_[static_cast<size_t>(l & 1)], stream_);
+                err != cudaSuccess) {
+                return cuda_to_warp(err);
+            }
+        }
+    }
+    return WARP_OK;
+}
+
+warp_status_t SchedulerPipeA::launch_decode_forward(const DecodeRunArgs& eager_args,
+                                                    bool& launch_graph_inout, int bucket_rows,
+                                                    StreamQuiescer::ExecutionGuard& exec_guard,
+                                                    bool& sync_armed) {
+    if (launch_graph_inout && cooperative_preempt_enabled() &&
+        preempt_cfg_.decode_mode == PreemptDecodeMode::AdaptiveEager &&
+        preempt_cfg_.pipe_b_pending->load(std::memory_order_acquire) > 0U) {
+        launch_graph_inout = false;
+    }
+
+    const uint32_t pace_depth = preempt_cfg_.pace_depth;
+
+    if (launch_graph_inout) {
+        const CapturedDecodeBucket& bucket = captured_graphs_.at(bucket_rows);
+        if (bucket.segments.size() == 1U) {
+            sync_armed = true;
+            if (const cudaError_t err = cudaGraphLaunch(bucket.segments[0], stream_);
+                err != cudaSuccess) {
+                return cuda_to_warp(err);
+            }
+            return WARP_OK;
+        }
+        for (size_t s = 0U; s < bucket.segments.size(); ++s) {
+            if (s > 0U) {
+                if (pace_depth == 0U) {
+                    if (const warp_status_t st =
+                            wait_pace_stream(stream_, preempt_cfg_.pipe_b_pending);
+                        st != WARP_OK) {
+                        return st;
+                    }
+                    sync_armed = false;
+                } else if (s >= 2U) {
+                    if (const warp_status_t st = wait_pace_event(pace_events_[(s - 2U) & 1U],
+                                                                 preempt_cfg_.pipe_b_pending);
+                        st != WARP_OK) {
+                        return st;
+                    }
+                }
+            }
+            if (const warp_status_t st = maybe_yield_for_pipe_b(exec_guard, sync_armed);
+                st != WARP_OK) {
+                return st;
+            }
+            sync_armed = true;
+            if (const cudaError_t err = cudaGraphLaunch(bucket.segments[s], stream_);
+                err != cudaSuccess) {
+                return cuda_to_warp(err);
+            }
+            if (pace_depth > 0U && s + 1U < bucket.segments.size()) {
+                if (const cudaError_t err = cudaEventRecord(pace_events_[s & 1U], stream_);
+                    err != cudaSuccess) {
+                    return cuda_to_warp(err);
+                }
+            }
+        }
+        return WARP_OK;
+    }
+
+    if (const warp_status_t st =
+            backend_->prepare_for_capture(eager_args.total_rows, eager_args.max_kv_len, stream_);
+        st != WARP_OK) {
+        return st;
+    }
+
+    float* const d_logits = backend_->output_buffers().d_decode_logits;
+    if (cooperative_preempt_enabled() &&
+        preempt_cfg_.decode_mode != PreemptDecodeMode::MonolithicGraph) {
+        const auto ranges =
+            compute_layer_segments(backend_->num_transformer_layers(),
+                                   std::max<uint32_t>(2U, preempt_cfg_.decode_graph_segments));
+        const bool slice_lm_head = (backend_->lm_head_vocab_slices() > 1);
+        for (size_t s = 0U; s < ranges.size(); ++s) {
+            if (s > 0U) {
+                if (pace_depth == 0U) {
+                    if (const warp_status_t st =
+                            wait_pace_stream(stream_, preempt_cfg_.pipe_b_pending);
+                        st != WARP_OK) {
+                        return st;
+                    }
+                    sync_armed = false;
+                } else if (s >= 2U) {
+                    if (const warp_status_t st = wait_pace_event(pace_events_[(s - 2U) & 1U],
+                                                                 preempt_cfg_.pipe_b_pending);
+                        st != WARP_OK) {
+                        return st;
+                    }
+                }
+            }
+            if (const warp_status_t st = maybe_yield_for_pipe_b(exec_guard, sync_armed);
+                st != WARP_OK) {
+                return st;
+            }
+            sync_armed = true;
+            const PdlScope pdl_scope;
+            if (const warp_status_t st = backend_->forward_decode_batch_layers(
+                    eager_args, ranges[s].first, ranges[s].second, /*run_embed=*/(s == 0U),
+                    /*run_final_norm=*/(s + 1U == ranges.size()),
+                    slice_lm_head ? nullptr : d_logits, stream_);
+                st != WARP_OK) {
+                return st;
+            }
+            if (pace_depth > 0U && (s + 1U < ranges.size() || slice_lm_head)) {
+                if (const cudaError_t err = cudaEventRecord(pace_events_[s & 1U], stream_);
+                    err != cudaSuccess) {
+                    return cuda_to_warp(err);
+                }
+            }
+        }
+        if (slice_lm_head) {
+            if (pace_depth == 0U) {
+                if (const warp_status_t st = wait_pace_stream(stream_, preempt_cfg_.pipe_b_pending);
+                    st != WARP_OK) {
+                    return st;
+                }
+                sync_armed = false;
+            }
+            return launch_lm_head_forward(nullptr, eager_args.total_rows, d_logits, exec_guard,
+                                          sync_armed);
+        }
+        return WARP_OK;
+    }
+
+    sync_armed = true;
+    const PdlScope pdl_scope;
+    return backend_->forward_decode_batch(eager_args, d_logits, stream_);
+}
+
+warp_status_t SchedulerPipeA::launch_lm_head_forward(const uint16_t* d_norm_bf16, int64_t rows,
+                                                     float* d_logits_out,
+                                                     StreamQuiescer::ExecutionGuard& exec_guard,
+                                                     bool& sync_armed) {
+    const int lm_slices = backend_->lm_head_vocab_slices();
+    if (!cooperative_preempt_enabled() ||
+        preempt_cfg_.decode_mode == PreemptDecodeMode::MonolithicGraph || lm_slices <= 1) {
+        sync_armed = true;
+        return backend_->forward_lm_head_rows(d_norm_bf16, rows, d_logits_out, stream_);
+    }
+
+    const uint32_t pace_depth = preempt_cfg_.pace_depth;
+    for (int c = 0; c < lm_slices; ++c) {
+        if (c > 0) {
+            if (pace_depth == 0U) {
+                if (const warp_status_t st = wait_pace_stream(stream_, preempt_cfg_.pipe_b_pending);
+                    st != WARP_OK) {
+                    return st;
+                }
+                sync_armed = false;
+            } else if (c >= 2) {
+                if (const warp_status_t st =
+                        wait_pace_event(pace_events_[static_cast<size_t>((c - 2) & 1)],
+                                        preempt_cfg_.pipe_b_pending);
+                    st != WARP_OK) {
+                    return st;
+                }
+            }
+        }
+        if (const warp_status_t st = maybe_yield_for_pipe_b(exec_guard, sync_armed);
+            st != WARP_OK) {
+            return st;
+        }
+        sync_armed = true;
+        if (const warp_status_t st =
+                backend_->forward_lm_head_rows_slice(d_norm_bf16, rows, c, d_logits_out, stream_);
+            st != WARP_OK) {
+            return st;
+        }
+        if (pace_depth > 0U && c + 1 < lm_slices) {
+            if (const cudaError_t err =
+                    cudaEventRecord(pace_events_[static_cast<size_t>(c & 1)], stream_);
+                err != cudaSuccess) {
+                return cuda_to_warp(err);
+            }
+        }
+    }
+    return WARP_OK;
 }
 
 void SchedulerPipeA::release_spec_resources() noexcept {
@@ -881,33 +1269,62 @@ warp_status_t SchedulerPipeA::alloc_dynamic_resources(const SchedulerConfig& cfg
 }
 
 warp_status_t SchedulerPipeA::init_gpu_resources() {
-    if (const cudaError_t err = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
-        err != cudaSuccess) {
+    const BackendRuntimeRefs rt = backend_->runtime_refs();
+    if (rt.green_ctx_partition != nullptr) {
+        streams_from_green_ctx_ = true;
+        auto main_s = rt.green_ctx_partition->create_backfill_stream();
+        if (!main_s.ok()) {
+            return main_s.status;
+        }
+        stream_ = reinterpret_cast<cudaStream_t>(*main_s.value);
+    } else if (const cudaError_t err = cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
+               err != cudaSuccess) {
         return cuda_to_warp(err);
     }
-    if (const warp_status_t st = backend_->runtime_refs().quiescer->register_stream(
-            reinterpret_cast<VmmStreamHandle>(stream_));
+    if (const warp_status_t st =
+            rt.quiescer->register_stream(reinterpret_cast<VmmStreamHandle>(stream_));
         st != WARP_OK) {
         return st;
     }
     stream_registered_ = true;
 
-    if (const cudaError_t err =
-            cudaStreamCreateWithFlags(&mask_copy_stream_, cudaStreamNonBlocking);
-        err != cudaSuccess) {
+    if (rt.green_ctx_partition != nullptr) {
+        auto mask_s = rt.green_ctx_partition->create_backfill_stream();
+        if (!mask_s.ok()) {
+            return mask_s.status;
+        }
+        mask_copy_stream_ = reinterpret_cast<cudaStream_t>(*mask_s.value);
+    } else if (const cudaError_t err =
+                   cudaStreamCreateWithFlags(&mask_copy_stream_, cudaStreamNonBlocking);
+               err != cudaSuccess) {
         return cuda_to_warp(err);
     }
-    if (const warp_status_t st = backend_->runtime_refs().quiescer->register_stream(
-            reinterpret_cast<VmmStreamHandle>(mask_copy_stream_));
+    if (const warp_status_t st =
+            rt.quiescer->register_stream(reinterpret_cast<VmmStreamHandle>(mask_copy_stream_));
         st != WARP_OK) {
         return st;
     }
     mask_stream_registered_ = true;
 
+    if (rt.green_ctx_partition == nullptr && rt.pipe_b_pending != nullptr) {
+        preempt_cfg_.pipe_b_pending = rt.pipe_b_pending;
+        preempt_cfg_.preempt_yields_out = rt.pipe_a_preempt_yields;
+        preempt_cfg_.safe_point_pending = rt.safe_point_pending;
+        preempt_cfg_.yield_mu = rt.yield_mu;
+        preempt_cfg_.yield_cv = rt.yield_cv;
+        preempt_cfg_.pipe_b_active_models = rt.pipe_b_active_models;
+    }
+
     if (const cudaError_t err =
             cudaEventCreateWithFlags(&mask_ready_event_, cudaEventDisableTiming);
         err != cudaSuccess) {
         return cuda_to_warp(err);
+    }
+    for (cudaEvent_t& ev : pace_events_) {
+        if (const cudaError_t err = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+            err != cudaSuccess) {
+            return cuda_to_warp(err);
+        }
     }
 
     return alloc_dynamic_resources(config_);
@@ -1363,31 +1780,91 @@ warp_status_t SchedulerPipeA::capture_decode_graph(int bucket_rows) {
         }
     }
 
-    if (const cudaError_t err = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
-        err != cudaSuccess) {
-        return cuda_to_warp(err);
-    }
-    const warp_status_t body_st = run_body();
-    cudaGraph_t graph = nullptr;
-    const cudaError_t end_err = cudaStreamEndCapture(stream_, &graph);
-    if (body_st != WARP_OK || end_err != cudaSuccess || graph == nullptr) {
-        if (graph != nullptr) {
-            (void)cudaGraphDestroy(graph);
+    auto capture_one_segment = [&](auto&& body_fn, cudaGraphExec_t& exec_out) -> warp_status_t {
+        if (const cudaError_t err =
+                cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal);
+            err != cudaSuccess) {
+            return cuda_to_warp(err);
         }
-        return (body_st != WARP_OK) ? body_st : cuda_to_warp(end_err);
+        const warp_status_t body_st = body_fn();
+        cudaGraph_t graph = nullptr;
+        const cudaError_t end_err = cudaStreamEndCapture(stream_, &graph);
+        if (body_st != WARP_OK || end_err != cudaSuccess || graph == nullptr) {
+            if (graph != nullptr) {
+                (void)cudaGraphDestroy(graph);
+            }
+            return (body_st != WARP_OK) ? body_st : cuda_to_warp(end_err);
+        }
+        cudaGraphExec_t exec = nullptr;
+        const cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, 0ULL);
+        (void)cudaGraphDestroy(graph);
+        if (inst_err != cudaSuccess || exec == nullptr) {
+            if (exec != nullptr) {
+                (void)cudaGraphExecDestroy(exec);
+            }
+            return cuda_to_warp(inst_err);
+        }
+        exec_out = exec;
+        return WARP_OK;
+    };
+
+    CapturedDecodeBucket bucket{};
+    const bool segmented = use_segmented_decode_graphs();
+    if (segmented) {
+        const auto ranges = compute_layer_segments(backend_->num_transformer_layers(),
+                                                   preempt_cfg_.decode_graph_segments);
+        const int lm_slices = backend_->lm_head_vocab_slices();
+        const bool slice_lm_head = (lm_slices > 1);
+        bucket.segments.reserve(ranges.size() +
+                                (slice_lm_head ? static_cast<size_t>(lm_slices) : 0U));
+        float* const d_logits = backend_->output_buffers().d_decode_logits;
+        for (size_t s = 0U; s < ranges.size(); ++s) {
+            cudaGraphExec_t seg_exec = nullptr;
+            const warp_status_t cap_st = capture_one_segment(
+                [&]() -> warp_status_t {
+                    const PdlScope pdl_scope;
+                    return backend_->forward_decode_batch_layers(
+                        graph_args, ranges[s].first, ranges[s].second, /*run_embed=*/(s == 0U),
+                        /*run_final_norm=*/(s + 1U == ranges.size()),
+                        slice_lm_head ? nullptr : d_logits, stream_);
+                },
+                seg_exec);
+            if (cap_st != WARP_OK) {
+                for (cudaGraphExec_t e : bucket.segments) {
+                    (void)cudaGraphExecDestroy(e);
+                }
+                return cap_st;
+            }
+            bucket.segments.push_back(seg_exec);
+        }
+        if (slice_lm_head) {
+            for (int c = 0; c < lm_slices; ++c) {
+                cudaGraphExec_t seg_exec = nullptr;
+                const warp_status_t cap_st = capture_one_segment(
+                    [&]() -> warp_status_t {
+                        return backend_->forward_lm_head_rows_slice(nullptr, bucket_rows, c,
+                                                                    d_logits, stream_);
+                    },
+                    seg_exec);
+                if (cap_st != WARP_OK) {
+                    for (cudaGraphExec_t e : bucket.segments) {
+                        (void)cudaGraphExecDestroy(e);
+                    }
+                    return cap_st;
+                }
+                bucket.segments.push_back(seg_exec);
+            }
+        }
+    } else {
+        cudaGraphExec_t exec = nullptr;
+        if (const warp_status_t cap_st = capture_one_segment(run_body, exec); cap_st != WARP_OK) {
+            return cap_st;
+        }
+        bucket.segments.push_back(exec);
     }
 
-    cudaGraphExec_t exec = nullptr;
-    const cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, 0ULL);
-    (void)cudaGraphDestroy(graph);
-    if (inst_err != cudaSuccess || exec == nullptr) {
-        if (exec != nullptr) {
-            (void)cudaGraphExecDestroy(exec);
-        }
-        return cuda_to_warp(inst_err);
-    }
-
-    captured_graphs_.emplace(bucket_rows, exec);
+    graphs_captured_segmented_ = segmented;
+    captured_graphs_.emplace(bucket_rows, std::move(bucket));
     return WARP_OK;
 }
 
@@ -1542,7 +2019,7 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
     sampling::SamplingTokenResult sampled_res{};
 
     {
-        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
+        auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         StreamSyncOnExit sync_on_exit(stream_);
 
         std::byte* base = host_stage_ptr();
@@ -1634,8 +2111,9 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
 
         const BackendOutputBuffers out_bufs = backend_->output_buffers();
         uint16_t* const norm_out = run_sampling ? out_bufs.d_prefill_norm : nullptr;
-        if (const warp_status_t st = backend_->forward_prefill_chunk(
-                args, norm_out, /*compute_all_norm_rows=*/false, stream_);
+        if (const warp_status_t st =
+                launch_prefill_forward(args, norm_out, /*compute_all_norm_rows=*/false, exec_guard,
+                                       sync_on_exit.armed_flag());
             st != WARP_OK) {
             return st;
         }
@@ -1651,8 +2129,8 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
                     return cuda_to_warp(err);
                 }
             }
-            if (const warp_status_t st = backend_->forward_lm_head_rows(
-                    norm_out, 1LL, out_bufs.d_decode_logits, stream_);
+            if (const warp_status_t st = launch_lm_head_forward(
+                    norm_out, 1LL, out_bufs.d_decode_logits, exec_guard, sync_on_exit.armed_flag());
                 st != WARP_OK) {
                 return st;
             }
@@ -1796,8 +2274,12 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
     bool any_sampled = false;
     bool all_identity_rows = (static_cast<int>(slot_count) == live_rows);
 
+    if (!captured_graphs_.empty() && use_segmented_decode_graphs() != graphs_captured_segmented_) {
+        invalidate_graphs();
+    }
+
     {
-        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
+        auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         StreamSyncOnExit sync_on_exit(stream_);
 
         // Lazily capture graph before packing the live step into the staging buffer.
@@ -1922,45 +2404,32 @@ warp_status_t SchedulerPipeA::execute_decode_step(const DecodePlan& plan,
         }
         sync_on_exit.arm();
 
-        if (launch_graph) {
-            const cudaGraphExec_t exec = captured_graphs_.at(bucket_rows);
-            if (const cudaError_t err = cudaGraphLaunch(exec, stream_); err != cudaSuccess) {
-                return cuda_to_warp(err);
-            }
-        } else {
-            if (const warp_status_t st =
-                    backend_->prepare_for_capture(live_rows, plan.max_kv_len, stream_);
-                st != WARP_OK) {
-                return st;
-            }
-            const DecodeRunArgs eager_args{
-                .d_token_ids =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.token_ids_off),
-                .d_positions =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.positions_off),
-                .d_kv_lens =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.kv_lens_off),
-                .d_row_to_seq =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.row_to_seq_off),
-                .d_swa_block_tables =
-                    reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.swa_tables_off),
-                .d_global_block_tables = reinterpret_cast<const uint32_t*>(
-                    d_stage_base_ + stage_layout_.global_tables_off),
-                .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
-                .max_global_blocks_per_seq = max_global_blocks_per_seq_,
-                .swa_layer_stride_entries = swa_layer_stride_entries_,
-                .global_layer_stride_entries = global_layer_stride_entries_,
-                .total_rows = live_rows,
-                .max_kv_len = plan.max_kv_len,
-                .d_final_norm_out_optional = d_decode_x_norm_buf_,
-                .trace_hooks = trace_hooks_,
-            };
-            const PdlScope pdl_scope;
-            if (const warp_status_t st = backend_->forward_decode_batch(
-                    eager_args, backend_->output_buffers().d_decode_logits, stream_);
-                st != WARP_OK) {
-                return st;
-            }
+        const DecodeRunArgs eager_args{
+            .d_token_ids =
+                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.token_ids_off),
+            .d_positions =
+                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.positions_off),
+            .d_kv_lens =
+                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.kv_lens_off),
+            .d_row_to_seq =
+                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.row_to_seq_off),
+            .d_swa_block_tables =
+                reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.swa_tables_off),
+            .d_global_block_tables =
+                reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.global_tables_off),
+            .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
+            .max_global_blocks_per_seq = max_global_blocks_per_seq_,
+            .swa_layer_stride_entries = swa_layer_stride_entries_,
+            .global_layer_stride_entries = global_layer_stride_entries_,
+            .total_rows = live_rows,
+            .max_kv_len = plan.max_kv_len,
+            .d_final_norm_out_optional = d_decode_x_norm_buf_,
+            .trace_hooks = trace_hooks_,
+        };
+        if (const warp_status_t st = launch_decode_forward(eager_args, launch_graph, bucket_rows,
+                                                           exec_guard, sync_on_exit.armed_flag());
+            st != WARP_OK) {
+            return st;
         }
 
         // Gate A (GraphOverlappedMask): compute CPU masks + H2D on mask_copy_stream_ while GPU
@@ -2534,9 +3003,13 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
         }
     };
 
+    if (!captured_graphs_.empty() && use_segmented_decode_graphs() != graphs_captured_segmented_) {
+        invalidate_graphs();
+    }
+
     float verify_ms = 0.0F;
     {
-        const auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
+        auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
         StreamSyncOnExit sync_on_exit(stream_);
 
         const int bucket_rows = launch_graph ? plan.graph_bucket_rows : live_rows;
@@ -2677,45 +3150,32 @@ warp_status_t SchedulerPipeA::execute_speculative_step(std::span<const size_t> d
 
         const auto verify_t0 = std::chrono::steady_clock::now();
 
-        if (launch_graph) {
-            const cudaGraphExec_t exec = captured_graphs_.at(bucket_rows);
-            if (const cudaError_t err = cudaGraphLaunch(exec, stream_); err != cudaSuccess) {
-                return cuda_to_warp(err);
-            }
-        } else {
-            if (const warp_status_t st =
-                    backend_->prepare_for_capture(live_rows, plan.max_kv_len, stream_);
-                st != WARP_OK) {
-                return st;
-            }
-            const DecodeRunArgs eager_args{
-                .d_token_ids =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.token_ids_off),
-                .d_positions =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.positions_off),
-                .d_kv_lens =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.kv_lens_off),
-                .d_row_to_seq =
-                    reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.row_to_seq_off),
-                .d_swa_block_tables =
-                    reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.swa_tables_off),
-                .d_global_block_tables = reinterpret_cast<const uint32_t*>(
-                    d_stage_base_ + stage_layout_.global_tables_off),
-                .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
-                .max_global_blocks_per_seq = max_global_blocks_per_seq_,
-                .swa_layer_stride_entries = swa_layer_stride_entries_,
-                .global_layer_stride_entries = global_layer_stride_entries_,
-                .total_rows = live_rows,
-                .max_kv_len = plan.max_kv_len,
-                .d_final_norm_out_optional = d_decode_x_norm_buf_,
-                .trace_hooks = trace_hooks_,
-            };
-            const PdlScope pdl_scope;
-            if (const warp_status_t st = backend_->forward_decode_batch(
-                    eager_args, backend_->output_buffers().d_decode_logits, stream_);
-                st != WARP_OK) {
-                return st;
-            }
+        const DecodeRunArgs eager_args{
+            .d_token_ids =
+                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.token_ids_off),
+            .d_positions =
+                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.positions_off),
+            .d_kv_lens =
+                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.kv_lens_off),
+            .d_row_to_seq =
+                reinterpret_cast<const int32_t*>(d_stage_base_ + stage_layout_.row_to_seq_off),
+            .d_swa_block_tables =
+                reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.swa_tables_off),
+            .d_global_block_tables =
+                reinterpret_cast<const uint32_t*>(d_stage_base_ + stage_layout_.global_tables_off),
+            .max_swa_blocks_per_seq = max_swa_blocks_per_seq_,
+            .max_global_blocks_per_seq = max_global_blocks_per_seq_,
+            .swa_layer_stride_entries = swa_layer_stride_entries_,
+            .global_layer_stride_entries = global_layer_stride_entries_,
+            .total_rows = live_rows,
+            .max_kv_len = plan.max_kv_len,
+            .d_final_norm_out_optional = d_decode_x_norm_buf_,
+            .trace_hooks = trace_hooks_,
+        };
+        if (const warp_status_t st = launch_decode_forward(eager_args, launch_graph, bucket_rows,
+                                                           exec_guard, sync_on_exit.armed_flag());
+            st != WARP_OK) {
+            return st;
         }
 
         // ---- Stage 3a: Overlapped per-row llguidance mask_j computation & H2D upload ----
@@ -3644,8 +4104,7 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
             }
             uint16_t* const norm_buf = out_bufs.d_prefill_norm;
             {
-                const auto exec_guard =
-                    backend_->runtime_refs().quiescer->acquire_execution_guard();
+                auto exec_guard = backend_->runtime_refs().quiescer->acquire_execution_guard();
                 StreamSyncOnExit sync_on_exit(stream_);
 
                 for (int i = 0; i < chunk_len; ++i) {
@@ -3688,8 +4147,9 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
                     .bidir_spans = chunk_bidir_spans,
                 };
 
-                if (const warp_status_t st = backend_->forward_prefill_chunk(
-                        args, norm_buf, /*compute_all_norm_rows=*/true, stream_);
+                if (const warp_status_t st =
+                        launch_prefill_forward(args, norm_buf, /*compute_all_norm_rows=*/true,
+                                               exec_guard, sync_on_exit.armed_flag());
                     st != WARP_OK) {
                     return st;
                 }

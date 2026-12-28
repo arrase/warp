@@ -1302,5 +1302,70 @@ TEST(MemoryGovernorAccountingTest, VisionVramAccountingAndInvalidVisionModeRejec
     EXPECT_EQ(bad_out.status, WARP_ERR_INVALID_ARG);
 }
 
+TEST(MemoryGovernorAccountingTest, AudioVramAccountingZeroDriftAndInvalidAudioModeRejection) {
+    const BudgetSnapshot b24 =
+        make_tier_budget_snapshot(gib(24ULL), mib(22528ULL), mib(1026ULL), 70U);
+    MemoryGovernorCore gov(b24);
+
+    ModelFootprintSpec emb{};
+    emb.arch_id = static_cast<uint32_t>(WarpArchId::EMBEDDING_GEMMA2);
+    emb.pipeline_kind = WARP_PIPELINE_B;
+    emb.default_priority = WARP_MODEL_PRIORITY_P0_ULTRA;
+    emb.native_context_tokens = 8192U;
+    emb.vocab_size = 262144U;
+    emb.hidden_size = 512U;
+    emb.embedding_dim = 768U;
+    emb.default_max_batch = 16U;
+    emb.vram_weights_bytes = mib(518ULL);
+    emb.vision.bytes = mib(320ULL);
+    emb.vision.encoder_borrow_pages = 32U;
+    emb.audio.bytes = mib(584ULL);
+    emb.audio.encoder_borrow_pages = 40U;
+    EXPECT_TRUE(emb.has_audio());
+    EXPECT_TRUE(emb.has_independent_audio());
+
+    // 1. Plan on 24 GB tier resolves AUTO -> FULL residency (vision=VRAM, audio=VRAM, P0_ULTRA).
+    warp_model_config_t cfg = make_model_cfg("embg2", 0U, 0U);
+    const LoadPlanOutcome plan = gov.plan_load_or_reconfig(emb, cfg);
+    ASSERT_TRUE(plan.ok()) << plan.error;
+    EXPECT_EQ(plan.resolved.priority, WARP_MODEL_PRIORITY_P0_ULTRA);
+    EXPECT_EQ(plan.resolved.vision_mode, WARP_VISION_MODE_VRAM);
+    EXPECT_EQ(plan.resolved.audio_mode, WARP_AUDIO_MODE_VRAM);
+    EXPECT_EQ(plan.feasibility.vram_vision_bytes, mib(320ULL));
+    EXPECT_EQ(plan.feasibility.vram_audio_bytes, mib(584ULL));
+    EXPECT_EQ(plan.feasibility.pinned_audio_bytes, 0ULL);
+
+    // 2. Registering resident audio accounts vram_audio_bytes cleanly with 0 B drift.
+    RegisteredModelRecord rec = make_record("embg2", emb, WARP_MODEL_PRIORITY_P0_ULTRA,
+                                            ModelLifecycleState::VramActive, true, 100ULL);
+    rec.vision.vram_bytes = mib(320ULL);
+    rec.audio.vram_bytes = mib(584ULL);
+    ASSERT_EQ(gov.register_model(rec), WARP_OK);
+
+    const BudgetSnapshot cur = gov.current_budget();
+    EXPECT_EQ(cur.vram_occupied_by_other_models_bytes, mib(518ULL + 320ULL + 584ULL));
+
+    const VramAccountingSnapshot acct = gov.reconcile_vram_accounting();
+    EXPECT_EQ(acct.vram_vision_bytes, mib(320ULL));
+    EXPECT_EQ(acct.vram_audio_bytes, mib(584ULL));
+    EXPECT_EQ(acct.vram_total_committed_bytes,
+              b24.vram_reserved_runtime_overhead_bytes + mib(518ULL + 320ULL + 584ULL));
+
+    // 3. Invalid audio_mode enum rejected cleanly with WARP_ERR_INVALID_ARG.
+    warp_model_config_t bad_cfg = make_model_cfg("incoming_bad_audio", 1U, 4096U);
+    bad_cfg.audio_mode = static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED) + 1U;
+    const LoadPlanOutcome bad_out = gov.plan_load_or_reconfig(emb, bad_cfg);
+    EXPECT_EQ(bad_out.status, WARP_ERR_INVALID_ARG);
+
+    // 4. Unsupported audio_mode on audio-less model rejected with WARP_ERR_UNSUPPORTED.
+    const ModelFootprintSpec text_spec = make_gemma4_12b_v02_spec();
+    warp_model_config_t unsup_cfg = make_model_cfg("text_bad_audio", 1U, 4096U);
+    unsup_cfg.audio_mode = WARP_AUDIO_MODE_VRAM;
+    const LoadPlanOutcome unsup_out = gov.plan_load_or_reconfig(text_spec, unsup_cfg);
+    EXPECT_EQ(unsup_out.status, WARP_ERR_UNSUPPORTED);
+    EXPECT_EQ(unsup_out.feasibility.infeasible_reason,
+              static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE));
+}
+
 } // namespace
 } // namespace warp::core

@@ -764,6 +764,27 @@ Gemma4_12bWeights::load(const Gemma4_12bOptions& options) {
             "CublasLtExecutor::prepare_one failed for lm_head (status={})", static_cast<int>(st)));
     }
 
+    constexpr uint64_t kLmHeadVocabSliceRows = 16384ULL;
+    if (vocab_u64 >= (2ULL * kLmHeadVocabSliceRows) &&
+        (vocab_u64 % kLmHeadVocabSliceRows) == 0ULL) {
+        out->lm_head_slice_key_ = out->lm_head_key_;
+        out->lm_head_slice_key_.n = kLmHeadVocabSliceRows;
+        const CublasLtPrepareSpec lm_slice_spec{
+            .key = out->lm_head_slice_key_,
+            .weight_sample =
+                out->uses_mxfp8_lm_head_ ? out->lm_head_mxfp8_.codes : out->lm_head_bf16_,
+            .weight_scale_sample = out->uses_mxfp8_lm_head_ ? out->lm_head_mxfp8_.scales : nullptr,
+        };
+        if (const warp_status_t st = rt.cublaslt_executor().prepare_one(
+                rt.cublaslt_pipeline(), lm_slice_spec, rt.compute_stream());
+            st != WARP_OK) {
+            return Result<std::unique_ptr<Gemma4_12bWeights>>::failure(
+                std::format("CublasLtExecutor::prepare_one failed for lm_head slice (status={})",
+                            static_cast<int>(st)));
+        }
+        out->lm_head_vocab_slices_ = static_cast<int>(vocab_u64 / kLmHeadVocabSliceRows);
+    }
+
     // Optional always-resident UnifiedEmbedder (vision + audio, 99.9 MiB BF16 -> 50-page VMM).
     const SectionEntry* unified_sec = warp_file.find_section(kSectionGemma4Unified);
     if (out->config_.unified.present != (unified_sec != nullptr)) {

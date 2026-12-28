@@ -13,6 +13,14 @@ Supports reproducible head-to-head comparisons across `warp`, `basalt v0.8.0`, `
   (`tg256_b1_prose`, `tg256_b1_code`, `tg256_b2_prose`, `tg256_b2_code`), reporting `tok/s`,
   `TTFT`, `ITL p50/p95`, `MBU%`, peak VRAM + Host RAM (`rss_peak_mib`), speculative `tau`,
   `drafter_ms_per_step`, `moe_gpu_pct` / `moe_cpu_pct`, and matched quality gate metadata.
+- **Scenario 5 (`--scenario 5`):**
+  E2E Multimodal Image + Audio across chat (`mm_chat_vision_single`, `mm_chat_audio_30s`) and
+  trimodal embeddings (`mm_embed_trimodal`), gracefully recording `"status": "unsupported"` for
+  modalities not supported by a given engine.
+- **Scenario 6 (`--scenario 6`):**
+  Multi-Model Coexistence & `P0-Ultra` / `P0-System1` under continuous background Pipeline A
+  `/v1/chat/completions` saturation (`B=1..2`), measuring `coexist_p0_ultra_embed`,
+  `coexist_p0_system1_classify`, `coexist_rerank_hybrid`, HTTP `503` counts, and decode retention%.
 
 Note on **`basalt v0.8.0`** speculative serving:
 `basalt serve` requires explicit `--spec N` where `N = K_draft + 1` (for example
@@ -33,6 +41,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
@@ -47,17 +56,28 @@ from warp_bench.bench_serve import (
     GEMMA4_SWA_WINDOW,
     Phase16CaseMetrics,
     Phase16MetricsSnapshot,
+    PipeBCaseMetrics,
+    PipeBMetricsSnapshot,
+    build_classify_short_noul_payload,
+    build_embed_short_text_payload,
+    build_embed_trimodal_payload,
+    build_rerank_payload,
     calibrate_cold_word_budget,
     collect_batch_decode_itl_ms,
     compute_batch_decode_tok_s,
     compute_decode_mbu_pct,
     compute_phase16_metrics_delta,
+    compute_pipe_b_metrics_delta,
+    compute_saturation_decode_tok_s,
     compute_stats,
     make_code_corpus_prompt,
     make_cold_prompt,
     make_decode_prompt,
+    make_deterministic_png_data_uri,
+    make_deterministic_wav_base64,
     make_prose_corpus_prompt,
     parse_phase16_metrics,
+    parse_pipe_b_metrics,
     run_warp_probe,
     terminate_process,
     wait_for_health,
@@ -70,7 +90,7 @@ from warp_bench.nvml_helper import (
     is_throttled,
     wait_for_clean_vram,
 )
-from warp_bench.sse_client import KeepAliveHttpClient, StreamMetrics
+from warp_bench.sse_client import HttpStatusError, KeepAliveHttpClient, StreamMetrics
 
 DEFAULT_PREFILL_LENS = (512, 4096, 32768)
 DEFAULT_DECODE_TOKENS = 256
@@ -84,6 +104,7 @@ _GEMMA4_12B_GLOBAL_KV_BYTES_PER_TOKEN = 8_192
 _QWEN4_35B_ACTIVE_WEIGHT_BYTES = 3_200_000_000
 _QWEN4_35B_GLOBAL_KV_BYTES_PER_TOKEN = 10_240
 _HTTP_OK = 200
+_HTTP_SERVICE_UNAVAILABLE = 503
 _MIN_DIVISOR = 1e-12
 _PARITY_EXCERPT_CHARS = 120
 _PARITY_PROMPT = (
@@ -92,6 +113,17 @@ _PARITY_PROMPT = (
 )
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 _MIN_ENGINES_FOR_RATIO = 2
+_SCENARIO_5_DECODE_TOKENS = 32
+_SCENARIO_5_IMAGE_SIZE = 768
+_SCENARIO_5_AUDIO_DURATION_S = 30.0
+_SCENARIO_5_AUDIO_SAMPLE_RATE = 48_000
+_SCENARIO_6_MIN_SHORT_PASSES = 15
+_SCENARIO_6_DEFAULT_PASSES_THRESHOLD = 5
+_SCENARIO_6_IDLE_MAX_PASSES = 3
+_SCENARIO_6_RERANK_DIM = 256
+_SCENARIO_6_RERANK_TOP_N = 3
+_SCENARIO_5_ID = "scenario_5_multimodal_e2e"
+_SCENARIO_6_ID = "scenario_6_coexistence_p0_ultra"
 
 
 @dataclass(frozen=True)
@@ -175,12 +207,34 @@ SCENARIO_SPECS: dict[str, ScenarioSpec] = {
         default_corpora=("prose", "code"),
         default_model_family="gemma4_26b",
     ),
+    "5": ScenarioSpec(
+        key="5",
+        scenario_id=_SCENARIO_5_ID,
+        title="Scenario 5 (E2E Multimodal Image + Audio)",
+        default_prefill_lens=(),
+        default_decode_tokens=_SCENARIO_5_DECODE_TOKENS,
+        default_batches=(),
+        default_corpora=("default",),
+        default_model_family="gemma4_12b",
+    ),
+    "6": ScenarioSpec(
+        key="6",
+        scenario_id=_SCENARIO_6_ID,
+        title="Scenario 6 (Multi-Model Coexistence & P0-Ultra / P0-System1)",
+        default_prefill_lens=(),
+        default_decode_tokens=DEFAULT_DECODE_TOKENS,
+        default_batches=(1,),
+        default_corpora=("default",),
+        default_model_family="gemma4_12b",
+    ),
 }
 
 _SCENARIO_TITLES: dict[str, str] = {
     "scenario_1_dense_non_mtp": "Scenario 1 (Dense, Non-MTP)",
     "scenario_1_dense_mtp": "Scenario 1 (Dense + MTP)",
     "scenario_2_moe_26b": "Scenario 2 (MoE Spilled / Resident)",
+    _SCENARIO_5_ID: "Scenario 5 (E2E Multimodal Image + Audio)",
+    _SCENARIO_6_ID: "Scenario 6 (Multi-Model Coexistence & P0-Ultra / P0-System1)",
 }
 
 
@@ -204,6 +258,15 @@ class EngineTarget:
     cwd: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     pid: int | None = None
+    chat_model: str | None = None
+    embed_model: str | None = None
+    classify_model: str | None = None
+    rerank_model: str | None = None
+    embed_url: str | None = None
+    classify_url: str | None = None
+    multimodal_vision: bool = False
+    multimodal_audio: bool = False
+    supports_embeddings: bool = False
 
 
 @dataclass(frozen=True)
@@ -344,7 +407,7 @@ def _parse_optional_bool(entry: dict[str, Any], key: str) -> bool:
 
 def _parse_optional_str(entry: dict[str, Any], key: str) -> str | None:
     val = entry.get(key)
-    return val if isinstance(val, str) else None
+    return val if isinstance(val, str) and val else None
 
 
 def _parse_str_dict(entry: dict[str, Any], key: str) -> dict[str, str]:
@@ -374,13 +437,23 @@ def _validate_required_str_fields(entry: dict[str, Any], keys: tuple[str, ...]) 
 
 
 def _parse_engine_entry(entry: dict[str, Any]) -> EngineTarget:
-    _validate_required_str_fields(entry, ("name", "model", "url"))
+    _validate_required_str_fields(entry, ("name", "url"))
+    chat_model = _parse_optional_str(entry, "chat_model")
+    embed_model = _parse_optional_str(entry, "embed_model")
+    raw_model = _parse_optional_str(entry, "model") or chat_model or embed_model
+    if not raw_model:
+        raise ValueError("engine entry missing non-empty string 'model'")
     extra_body = entry.get("extra_body", {})
     if not isinstance(extra_body, dict):
         raise ValueError(f"engine {entry['name']!r}: 'extra_body' must be a JSON object")
+    supports_embeddings = (
+        _parse_optional_bool(entry, "supports_embeddings")
+        if "supports_embeddings" in entry
+        else (embed_model is not None)
+    )
     return EngineTarget(
         name=entry["name"],
-        model=entry["model"],
+        model=raw_model,
         url=entry["url"],
         cmd=_as_str_tuple(entry.get("cmd"), "cmd"),
         version_cmd=_as_str_tuple(entry.get("version_cmd"), "version_cmd"),
@@ -397,6 +470,15 @@ def _parse_engine_entry(entry: dict[str, Any]) -> EngineTarget:
         cwd=_parse_optional_str(entry, "cwd"),
         env=_parse_str_dict(entry, "env"),
         pid=_parse_optional_pos_int(entry, "pid"),
+        chat_model=chat_model,
+        embed_model=embed_model,
+        classify_model=_parse_optional_str(entry, "classify_model"),
+        rerank_model=_parse_optional_str(entry, "rerank_model"),
+        embed_url=_parse_optional_str(entry, "embed_url"),
+        classify_url=_parse_optional_str(entry, "classify_url"),
+        multimodal_vision=_parse_optional_bool(entry, "multimodal_vision"),
+        multimodal_audio=_parse_optional_bool(entry, "multimodal_audio"),
+        supports_embeddings=supports_embeddings,
     )
 
 
@@ -512,6 +594,9 @@ def _build_decode_prompt_for_corpus(corpus: str, *, nonce: int, slot: int) -> st
     return make_decode_prompt(nonce=nonce, slot=slot)
 
 
+_SERVICE_ENDPOINT_SUFFIXES = ("/v1/embeddings", "/v1/classify", "/v1/rerank")
+
+
 def _split_endpoint_url(base_url: str, endpoint_url: str | None, default_path: str) -> tuple[str, str]:
     if not endpoint_url:
         return base_url, default_path
@@ -519,10 +604,24 @@ def _split_endpoint_url(base_url: str, endpoint_url: str | None, default_path: s
         return base_url, endpoint_url
     parsed = urlsplit(endpoint_url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
-    path = parsed.path or default_path
+    path = parsed.path if parsed.path and parsed.path != "/" else default_path
     if parsed.query:
         path = f"{path}?{parsed.query}"
     return origin, path
+
+
+def _normalize_service_base_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    parsed = urlsplit(url)
+    if not parsed.scheme or not parsed.netloc:
+        return url.rstrip("/") or "/"
+    path = parsed.path.rstrip("/")
+    for suffix in _SERVICE_ENDPOINT_SUFFIXES:
+        if path.endswith(suffix):
+            path = path.removesuffix(suffix)
+            break
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
 
 
 @dataclass(frozen=True)
@@ -535,9 +634,9 @@ class _EngineRunEnv:
     pid: int | None
 
 
-async def _scrape_engine_metrics(env: _EngineRunEnv) -> Phase16MetricsSnapshot | None:
+async def _fetch_engine_metrics_text(env: _EngineRunEnv) -> str:
     if not env.target.scrape_warp_metrics and env.target.metrics_url is None:
-        return None
+        return ""
     origin, path = _split_endpoint_url(env.target.url, env.target.metrics_url, "/metrics")
     try:
         if origin == env.target.url:
@@ -546,10 +645,18 @@ async def _scrape_engine_metrics(env: _EngineRunEnv) -> Phase16MetricsSnapshot |
             async with KeepAliveHttpClient(origin, api_key=env.target.api_key, timeout_s=5.0) as metrics_client:
                 status, text = await metrics_client.get_text(path)
     except (OSError, ValueError):
-        return None
-    if status != _HTTP_OK or not text:
-        return None
-    return parse_phase16_metrics(text, model_id=env.target.model)
+        return ""
+    return text if status == _HTTP_OK and text else ""
+
+
+async def _scrape_engine_metrics(env: _EngineRunEnv) -> Phase16MetricsSnapshot | None:
+    text = await _fetch_engine_metrics_text(env)
+    return parse_phase16_metrics(text, model_id=env.target.model) if text else None
+
+
+async def _scrape_pipe_b_metrics(env: _EngineRunEnv) -> PipeBMetricsSnapshot | None:
+    text = await _fetch_engine_metrics_text(env)
+    return parse_pipe_b_metrics(text) if text else None
 
 
 def _resolve_mbu(
@@ -772,13 +879,668 @@ async def _bench_decode(
     }
 
 
+def _make_unsupported_case(case_id: str, *, kind: str, reason: str) -> dict[str, Any]:
+    return {
+        "id": case_id,
+        "kind": kind,
+        "status": "unsupported",
+        "reason": reason,
+        "ttft_p50_ms": None,
+        "ttft_p95_ms": None,
+        "tok_s_p50": None,
+        "tok_s_p95": None,
+        "e2e_ms": None,
+        "e2e_p50_ms": None,
+        "e2e_p95_ms": None,
+        "itl_p50_ms": None,
+        "itl_p95_ms": None,
+        "p50_ms": None,
+        "p95_ms": None,
+        "max_ms": None,
+        "http_503_count": 0,
+        "zero_503": True,
+        "pipe_a_decode_tok_s": None,
+        "pipe_a_idle_decode_tok_s": None,
+        "decode_retention_pct": None,
+        "mbu_pct": None,
+        "vram_peak_mib": 0.0,
+        "rss_peak_mib": 0.0,
+        "vm_lck_peak_mib": 0.0,
+        "clocks_event_reasons": 0,
+        "throttled": False,
+        "completion_tokens": 0,
+        "expected_completion_tokens": 0,
+        "token_count_mismatch": False,
+    }
+
+
+def _build_chat_payload_for_model(
+    target: EngineTarget,
+    *,
+    model_id: str,
+    content: str | list[dict[str, Any]],
+    max_tokens: int,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "temperature": 0.0,
+        "enable_thinking": False,
+        "stream_options": {"include_usage": True},
+    }
+    if target.extra_body:
+        payload.update(target.extra_body)
+    payload["model"] = model_id
+    payload["messages"] = [{"role": "user", "content": content}]
+    payload["max_tokens"] = max_tokens
+    payload["stream"] = True
+    return payload
+
+
+def _build_mm_chat_payload(
+    target: EngineTarget,
+    *,
+    modality: str,
+    seed: int,
+    max_tokens: int,
+) -> dict[str, Any]:
+    chat_model = target.chat_model or target.model
+    if modality == "vision":
+        content: list[dict[str, Any]] = [
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": make_deterministic_png_data_uri(_SCENARIO_5_IMAGE_SIZE, _SCENARIO_5_IMAGE_SIZE, seed=seed)
+                },
+            },
+            {
+                "type": "text",
+                "text": (
+                    f"Visual query #{seed:06d}. Describe the main colors and geometric pattern in one concise sentence."
+                ),
+            },
+        ]
+    else:
+        content = [
+            {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": make_deterministic_wav_base64(
+                        _SCENARIO_5_AUDIO_DURATION_S,
+                        sample_rate=_SCENARIO_5_AUDIO_SAMPLE_RATE,
+                        seed=seed,
+                    ),
+                    "format": "wav",
+                },
+            },
+            {
+                "type": "text",
+                "text": (
+                    f"Audio query #{seed:06d}. Describe the acoustic tones and cadence heard in one concise sentence."
+                ),
+            },
+        ]
+    return _build_chat_payload_for_model(target, model_id=chat_model, content=content, max_tokens=max_tokens)
+
+
+async def _bench_mm_chat(
+    env: _EngineRunEnv,
+    *,
+    case_id: str,
+    modality: str,
+    nonce_base: int,
+) -> dict[str, Any]:
+    await env.client.prewarm(1)
+    gen_tokens = env.config.decode_tokens
+    for w_idx in range(env.config.warmup):
+        warmup_payload = _build_mm_chat_payload(
+            env.target, modality=modality, seed=nonce_base + w_idx, max_tokens=gen_tokens
+        )
+        await env.client.stream_chat_completion(warmup_payload)
+
+    pass_payloads = [
+        _build_mm_chat_payload(
+            env.target, modality=modality, seed=nonce_base + env.config.warmup + p_idx, max_tokens=gen_tokens
+        )
+        for p_idx in range(env.config.passes)
+    ]
+    ttft_samples: list[float] = []
+    tok_s_samples: list[float] = []
+    e2e_samples: list[float] = []
+    itl_samples: list[float] = []
+    comp_counts: list[int] = []
+    with (
+        VramPeakPoller(env.monitor, pid=env.pid) as poller,
+        HostRamPeakPoller(pid=env.pid) as ram_poller,
+    ):
+        for payload in pass_payloads:
+            metrics = await env.client.stream_chat_completion(payload)
+            ttft_samples.append(metrics.ttft_ms)
+            tok_s_samples.append(compute_batch_decode_tok_s([metrics]))
+            e2e_samples.append(metrics.e2e_ms)
+            itl_samples.extend(metrics.itl_ms_list)
+            toks = metrics.completion_tokens if metrics.completion_tokens > 0 else metrics.emitted_deltas
+            comp_counts.append(toks)
+        poll = poller.stop()
+        ram_poll = ram_poller.stop()
+
+    ttft_stats = compute_stats(ttft_samples)
+    tok_stats = compute_stats(tok_s_samples)
+    e2e_stats = compute_stats(e2e_samples)
+    itl_stats = compute_stats(itl_samples) if itl_samples else None
+    median_comp = round(compute_stats([float(c) for c in comp_counts]).p50)
+    return {
+        "id": case_id,
+        "kind": "multimodal_chat",
+        "status": "ok",
+        "modality": modality,
+        "ttft_p50_ms": ttft_stats.p50,
+        "ttft_p95_ms": ttft_stats.p95,
+        "tok_s_p50": tok_stats.p50,
+        "tok_s_p95": tok_stats.p95,
+        "e2e_ms": e2e_stats.p50,
+        "e2e_p50_ms": e2e_stats.p50,
+        "e2e_p95_ms": e2e_stats.p95,
+        "itl_p50_ms": itl_stats.p50 if itl_stats is not None else None,
+        "itl_p95_ms": itl_stats.p95 if itl_stats is not None else None,
+        "mbu_pct": None,
+        "vram_peak_mib": poll.vram_peak_mib,
+        "rss_peak_mib": ram_poll.rss_peak_mib,
+        "vm_lck_peak_mib": ram_poll.vm_lck_peak_mib,
+        "clocks_event_reasons": poll.clocks_event_reasons,
+        "throttled": is_throttled(poll.clocks_event_reasons),
+        "completion_tokens": median_comp,
+        "expected_completion_tokens": gen_tokens,
+        "token_count_mismatch": False,
+    }
+
+
+async def _post_json_checked(client: KeepAliveHttpClient, path: str, payload: dict[str, Any]) -> float:
+    elapsed_ms, status_code, body = await client.post_json(path, payload)
+    if status_code != _HTTP_OK:
+        detail = body if isinstance(body, str) else json.dumps(body)
+        raise HttpStatusError(status_code, detail)
+    return elapsed_ms
+
+
+async def _open_optional_client(
+    stack: contextlib.AsyncExitStack,
+    env: _EngineRunEnv,
+    override_url: str | None,
+) -> KeepAliveHttpClient:
+    normalized = _normalize_service_base_url(override_url)
+    if not normalized or normalized == env.target.url.rstrip("/"):
+        return env.client
+    return await stack.enter_async_context(
+        KeepAliveHttpClient(normalized, api_key=env.target.api_key, timeout_s=env.config.timeout_s)
+    )
+
+
+async def _bench_mm_embed_trimodal(env: _EngineRunEnv, *, nonce_base: int) -> dict[str, Any]:
+    embed_model = env.target.embed_model or env.target.model
+    async with contextlib.AsyncExitStack() as stack:
+        embed_client = await _open_optional_client(stack, env, env.target.embed_url)
+        await embed_client.prewarm(1)
+        for w_idx in range(env.config.warmup):
+            await _post_json_checked(
+                embed_client,
+                "/v1/embeddings",
+                build_embed_trimodal_payload(embed_model, seed=nonce_base + w_idx),
+            )
+        pass_payloads = [
+            build_embed_trimodal_payload(embed_model, seed=nonce_base + env.config.warmup + p_idx)
+            for p_idx in range(env.config.passes)
+        ]
+        with (
+            VramPeakPoller(env.monitor, pid=env.pid) as poller,
+            HostRamPeakPoller(pid=env.pid) as ram_poller,
+        ):
+            e2e_samples = [await _post_json_checked(embed_client, "/v1/embeddings", p) for p in pass_payloads]
+            poll = poller.stop()
+            ram_poll = ram_poller.stop()
+
+    e2e_stats = compute_stats(e2e_samples)
+    return {
+        "id": "mm_embed_trimodal",
+        "kind": "multimodal_embed",
+        "status": "ok",
+        "modality": "trimodal",
+        "ttft_p50_ms": None,
+        "ttft_p95_ms": None,
+        "tok_s_p50": None,
+        "tok_s_p95": None,
+        "e2e_ms": e2e_stats.p50,
+        "e2e_p50_ms": e2e_stats.p50,
+        "e2e_p95_ms": e2e_stats.p95,
+        "itl_p50_ms": None,
+        "itl_p95_ms": None,
+        "mbu_pct": None,
+        "vram_peak_mib": poll.vram_peak_mib,
+        "rss_peak_mib": ram_poll.rss_peak_mib,
+        "vm_lck_peak_mib": ram_poll.vm_lck_peak_mib,
+        "clocks_event_reasons": poll.clocks_event_reasons,
+        "throttled": is_throttled(poll.clocks_event_reasons),
+        "completion_tokens": 0,
+        "expected_completion_tokens": 0,
+        "token_count_mismatch": False,
+    }
+
+
+async def _run_scenario_5_cases(env: _EngineRunEnv) -> list[dict[str, Any]]:
+    cases: list[dict[str, Any]] = []
+    if env.target.multimodal_vision:
+        cases.append(await _bench_mm_chat(env, case_id="mm_chat_vision_single", modality="vision", nonce_base=100))
+    else:
+        cases.append(
+            _make_unsupported_case("mm_chat_vision_single", kind="multimodal_chat", reason="multimodal_vision=false")
+        )
+
+    if env.target.multimodal_audio:
+        cases.append(await _bench_mm_chat(env, case_id="mm_chat_audio_30s", modality="audio", nonce_base=1100))
+    else:
+        cases.append(
+            _make_unsupported_case("mm_chat_audio_30s", kind="multimodal_chat", reason="multimodal_audio=false")
+        )
+
+    if env.target.supports_embeddings:
+        cases.append(await _bench_mm_embed_trimodal(env, nonce_base=2100))
+    else:
+        cases.append(
+            _make_unsupported_case("mm_embed_trimodal", kind="multimodal_embed", reason="supports_embeddings=false")
+        )
+    return cases
+
+
+async def _measure_idle_chat_decode_tok_s(
+    env: _EngineRunEnv,
+    *,
+    chat_model: str,
+    batch_size: int,
+    nonce_base: int,
+) -> float:
+    await env.client.prewarm(batch_size)
+
+    async def run_batch(nonce: int) -> list[StreamMetrics]:
+        payloads = [
+            _build_chat_payload_for_model(
+                env.target,
+                model_id=chat_model,
+                content=make_decode_prompt(nonce=nonce, slot=slot),
+                max_tokens=env.config.decode_tokens,
+            )
+            for slot in range(batch_size)
+        ]
+        return list(await asyncio.gather(*(env.client.stream_chat_completion(p) for p in payloads)))
+
+    for w_idx in range(env.config.warmup):
+        await run_batch(nonce_base + w_idx)
+    idle_passes = max(1, min(env.config.passes, _SCENARIO_6_IDLE_MAX_PASSES))
+    rates = [
+        compute_batch_decode_tok_s(await run_batch(nonce_base + env.config.warmup + p_idx))
+        for p_idx in range(idle_passes)
+    ]
+    return compute_stats(rates).p50
+
+
+@dataclass(frozen=True)
+class _SaturationHandle:
+    chat_model: str
+    first_token_event: asyncio.Event
+    stop_event: asyncio.Event
+
+
+async def _chat_saturation_slot_worker(
+    env: _EngineRunEnv,
+    sat: _SaturationHandle,
+    *,
+    slot: int,
+    nonce_base: int,
+) -> list[StreamMetrics]:
+    completed: list[StreamMetrics] = []
+    idx = 0
+    while not sat.stop_event.is_set():
+        payload = _build_chat_payload_for_model(
+            env.target,
+            model_id=sat.chat_model,
+            content=make_decode_prompt(nonce=nonce_base + slot * 100 + idx, slot=slot),
+            max_tokens=env.config.decode_tokens,
+        )
+        idx += 1
+        metrics = await env.client.stream_chat_completion(
+            payload,
+            first_token_event=sat.first_token_event if not sat.first_token_event.is_set() else None,
+        )
+        completed.append(metrics)
+        if not sat.first_token_event.is_set():
+            sat.first_token_event.set()
+        await asyncio.sleep(0)
+    return completed
+
+
+async def _wait_for_saturation_start(
+    workers: list[asyncio.Task[list[StreamMetrics]]],
+    first_token_event: asyncio.Event,
+) -> None:
+    waiter = asyncio.create_task(first_token_event.wait())
+    try:
+        await asyncio.wait((*workers, waiter), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiter
+    for worker in workers:
+        if worker.done():
+            await worker
+
+
+def _pipe_b_delta_fields(delta: PipeBCaseMetrics | None) -> dict[str, int | None]:
+    if delta is None:
+        return {
+            "pipe_a_preempt_yields": None,
+            "embed_graph_launches": None,
+            "green_ctx_active": None,
+        }
+    return {
+        "pipe_a_preempt_yields": delta.pipe_a_preempt_yields,
+        "embed_graph_launches": delta.embed_graph_launches,
+        "green_ctx_active": delta.green_ctx_active,
+    }
+
+
+@dataclass(frozen=True)
+class _CoexistProbeSpec:
+    case_id: str
+    path: str
+    make_payload: Callable[[int], dict[str, Any]]
+    override_url: str | None = None
+    is_short: bool = False
+
+
+@dataclass(frozen=True)
+class _CoexistBatchCtx:
+    chat_model: str
+    sat_batch: int
+    idle_decode_tok_s: float
+    nonce_base: int
+
+
+async def _send_coexist_probe_request(
+    client: KeepAliveHttpClient,
+    path: str,
+    payload: dict[str, Any],
+) -> float | None:
+    elapsed_ms, status_code, body = await client.post_json(path, payload)
+    if status_code == _HTTP_SERVICE_UNAVAILABLE:
+        return None
+    if status_code != _HTTP_OK:
+        detail = body if isinstance(body, str) else json.dumps(body)
+        raise HttpStatusError(status_code, detail)
+    return elapsed_ms
+
+
+async def _run_saturated_probe_loop(
+    probe_client: KeepAliveHttpClient,
+    workers: list[asyncio.Task[list[StreamMetrics]]],
+    path: str,
+    pass_payloads: list[dict[str, Any]],
+) -> tuple[list[float], int]:
+    lat_samples: list[float] = []
+    http_503_count = 0
+    for payload in pass_payloads:
+        for worker in workers:
+            if worker.done():
+                await worker
+        elapsed = await _send_coexist_probe_request(probe_client, path, payload)
+        if elapsed is None:
+            http_503_count += 1
+        else:
+            lat_samples.append(elapsed)
+    return lat_samples, http_503_count
+
+
+async def _bench_coexist_probe(
+    env: _EngineRunEnv,
+    spec: _CoexistProbeSpec,
+    batch_ctx: _CoexistBatchCtx,
+) -> dict[str, Any]:
+    effective_passes = (
+        max(env.config.passes, _SCENARIO_6_MIN_SHORT_PASSES)
+        if spec.is_short and env.config.passes >= _SCENARIO_6_DEFAULT_PASSES_THRESHOLD
+        else env.config.passes
+    )
+    async with contextlib.AsyncExitStack() as stack:
+        probe_client = await _open_optional_client(stack, env, spec.override_url)
+        await env.client.prewarm(batch_ctx.sat_batch + (1 if probe_client is env.client else 0))
+        if probe_client is not env.client:
+            await probe_client.prewarm(1)
+
+        for w_idx in range(env.config.warmup):
+            await _post_json_checked(probe_client, spec.path, spec.make_payload(batch_ctx.nonce_base + w_idx))
+
+        pass_payloads = [
+            spec.make_payload(batch_ctx.nonce_base + env.config.warmup + p_idx) for p_idx in range(effective_passes)
+        ]
+        pb_before = await _scrape_pipe_b_metrics(env)
+
+        sat = _SaturationHandle(
+            chat_model=batch_ctx.chat_model,
+            first_token_event=asyncio.Event(),
+            stop_event=asyncio.Event(),
+        )
+        workers = [
+            asyncio.create_task(
+                _chat_saturation_slot_worker(env, sat, slot=slot, nonce_base=batch_ctx.nonce_base + 500)
+            )
+            for slot in range(batch_ctx.sat_batch)
+        ]
+
+        try:
+            await _wait_for_saturation_start(workers, sat.first_token_event)
+            with (
+                VramPeakPoller(env.monitor, pid=env.pid) as poller,
+                HostRamPeakPoller(pid=env.pid) as ram_poller,
+            ):
+                lat_samples, http_503_count = await _run_saturated_probe_loop(
+                    probe_client, workers, spec.path, pass_payloads
+                )
+                poll = poller.stop()
+                ram_poll = ram_poller.stop()
+            sat.stop_event.set()
+            slot_results = list(await asyncio.gather(*workers))
+        except BaseException:
+            sat.stop_event.set()
+            for worker in workers:
+                worker.cancel()
+            for worker in workers:
+                with contextlib.suppress(BaseException):
+                    await worker
+            raise
+
+    pb_after = await _scrape_pipe_b_metrics(env)
+    pb_delta = compute_pipe_b_metrics_delta(pb_before, pb_after) if (pb_before and pb_after) else None
+    sat_decode_tok_s = compute_saturation_decode_tok_s(slot_results)
+    idle_tok_s = batch_ctx.idle_decode_tok_s
+    retention_pct = (sat_decode_tok_s / idle_tok_s) * 100.0 if idle_tok_s > 0.0 else None
+    stats = compute_stats(lat_samples) if lat_samples else None
+    return {
+        "id": spec.case_id,
+        "kind": "coexist",
+        "status": "ok" if lat_samples else "saturated_503",
+        "saturation_batch_size": batch_ctx.sat_batch,
+        "p50_ms": stats.p50 if stats is not None else None,
+        "p95_ms": stats.p95 if stats is not None else None,
+        "max_ms": max(lat_samples) if lat_samples else None,
+        "http_503_count": http_503_count,
+        "zero_503": http_503_count == 0,
+        "total_requests": len(lat_samples) + http_503_count,
+        "pipe_a_decode_tok_s": sat_decode_tok_s,
+        "pipe_a_idle_decode_tok_s": idle_tok_s,
+        "decode_retention_pct": retention_pct,
+        "vram_peak_mib": poll.vram_peak_mib,
+        "rss_peak_mib": ram_poll.rss_peak_mib,
+        "vm_lck_peak_mib": ram_poll.vm_lck_peak_mib,
+        "clocks_event_reasons": poll.clocks_event_reasons,
+        "throttled": is_throttled(poll.clocks_event_reasons),
+        "completion_tokens": 0,
+        "expected_completion_tokens": 0,
+        "token_count_mismatch": False,
+        **_pipe_b_delta_fields(pb_delta),
+    }
+
+
+async def _run_scenario_6_batch(
+    env: _EngineRunEnv,
+    *,
+    chat_model: str,
+    sat_batch: int,
+    suffix: str,
+    nonce_base: int,
+) -> list[dict[str, Any]]:
+    idle_tok_s = await _measure_idle_chat_decode_tok_s(
+        env, chat_model=chat_model, batch_size=sat_batch, nonce_base=nonce_base
+    )
+    cases: list[dict[str, Any]] = []
+    embed_id = env.target.embed_model
+    classify_id = env.target.classify_model
+    rerank_model_id = env.target.rerank_model or embed_id
+
+    if embed_id:
+        embed_model_id = embed_id
+
+        def make_embed_payload(nonce: int) -> dict[str, Any]:
+            return build_embed_short_text_payload(embed_model_id, encoding_format="base64", nonce=nonce)
+
+        cases.append(
+            await _bench_coexist_probe(
+                env,
+                _CoexistProbeSpec(
+                    case_id=f"coexist_p0_ultra_embed{suffix}",
+                    path="/v1/embeddings",
+                    make_payload=make_embed_payload,
+                    override_url=env.target.embed_url,
+                    is_short=True,
+                ),
+                _CoexistBatchCtx(
+                    chat_model=chat_model,
+                    sat_batch=sat_batch,
+                    idle_decode_tok_s=idle_tok_s,
+                    nonce_base=nonce_base + 1000,
+                ),
+            )
+        )
+    else:
+        cases.append(
+            _make_unsupported_case(
+                f"coexist_p0_ultra_embed{suffix}",
+                kind="coexist",
+                reason="embed_model not configured",
+            )
+        )
+
+    if classify_id:
+        classify_model_id = classify_id
+
+        def make_classify_payload(_nonce: int) -> dict[str, Any]:
+            return build_classify_short_noul_payload(classify_model_id)
+
+        cases.append(
+            await _bench_coexist_probe(
+                env,
+                _CoexistProbeSpec(
+                    case_id=f"coexist_p0_system1_classify{suffix}",
+                    path="/v1/classify",
+                    make_payload=make_classify_payload,
+                    override_url=env.target.classify_url,
+                    is_short=True,
+                ),
+                _CoexistBatchCtx(
+                    chat_model=chat_model,
+                    sat_batch=sat_batch,
+                    idle_decode_tok_s=idle_tok_s,
+                    nonce_base=nonce_base + 2000,
+                ),
+            )
+        )
+    else:
+        cases.append(
+            _make_unsupported_case(
+                f"coexist_p0_system1_classify{suffix}",
+                kind="coexist",
+                reason="classify_model not configured",
+            )
+        )
+
+    if rerank_model_id and classify_id:
+        hybrid_rerank_id = rerank_model_id
+        hybrid_classify_id = classify_id
+
+        def make_rerank_payload(_nonce: int) -> dict[str, Any]:
+            return build_rerank_payload(
+                hybrid_rerank_id,
+                mode="hybrid",
+                dimensions=_SCENARIO_6_RERANK_DIM,
+                top_n=_SCENARIO_6_RERANK_TOP_N,
+                cross_encoder_model=hybrid_classify_id,
+            )
+
+        cases.append(
+            await _bench_coexist_probe(
+                env,
+                _CoexistProbeSpec(
+                    case_id=f"coexist_rerank_hybrid{suffix}",
+                    path="/v1/rerank",
+                    make_payload=make_rerank_payload,
+                    override_url=env.target.embed_url,
+                ),
+                _CoexistBatchCtx(
+                    chat_model=chat_model,
+                    sat_batch=sat_batch,
+                    idle_decode_tok_s=idle_tok_s,
+                    nonce_base=nonce_base + 3000,
+                ),
+            )
+        )
+    else:
+        cases.append(
+            _make_unsupported_case(
+                f"coexist_rerank_hybrid{suffix}",
+                kind="coexist",
+                reason="requires both embed_model and classify_model",
+            )
+        )
+    return cases
+
+
+async def _run_scenario_6_cases(env: _EngineRunEnv) -> list[dict[str, Any]]:
+    chat_model = env.target.chat_model or env.target.model
+    batches = env.plan.batches or (1,)
+    cases: list[dict[str, Any]] = []
+    for idx, sat_batch in enumerate(batches):
+        suffix = "" if len(batches) == 1 else f"_b{sat_batch}"
+        cases.extend(
+            await _run_scenario_6_batch(
+                env,
+                chat_model=chat_model,
+                sat_batch=sat_batch,
+                suffix=suffix,
+                nonce_base=100 + idx * 10_000,
+            )
+        )
+    return cases
+
+
 async def _run_parity_check(
     client: KeepAliveHttpClient,
     target: EngineTarget,
     *,
     decode_tokens: int,
 ) -> dict[str, Any]:
-    payload = _build_request_payload(target, _PARITY_PROMPT, max_tokens=min(decode_tokens, 64))
+    chat_model = target.chat_model or target.model
+    payload = _build_chat_payload_for_model(
+        target,
+        model_id=chat_model,
+        content=_PARITY_PROMPT,
+        max_tokens=min(decode_tokens, 64),
+    )
     metrics = await client.stream_chat_completion(payload)
     digest = hashlib.sha256(metrics.content_text.encode("utf-8")).hexdigest()
     excerpt = " ".join(metrics.content_text.split())[:_PARITY_EXCERPT_CHARS]
@@ -789,6 +1551,41 @@ async def _run_parity_check(
         "completion_tokens": metrics.completion_tokens if metrics.completion_tokens > 0 else metrics.emitted_deltas,
         "finish_reason": metrics.finish_reason,
     }
+
+
+def _should_run_chat_parity(target: EngineTarget, plan: _ResolvedRunPlan) -> bool:
+    if plan.scenario_id != _SCENARIO_5_ID:
+        return True
+    return target.multimodal_vision or target.multimodal_audio or target.chat_model is not None
+
+
+async def _execute_engine_plan(env: _EngineRunEnv) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if env.plan.scenario_id == _SCENARIO_5_ID:
+        cases = await _run_scenario_5_cases(env)
+    elif env.plan.scenario_id == _SCENARIO_6_ID:
+        cases = await _run_scenario_6_cases(env)
+    else:
+        cases = []
+        nonce_cursor = 100
+        for prompt_len in env.plan.prefill_lens:
+            cases.append(await _bench_prefill(env, prompt_len=prompt_len, nonce_base=nonce_cursor))
+            nonce_cursor += 1000
+        for batch_size in env.plan.batches:
+            for corpus in env.plan.corpora:
+                cases.append(await _bench_decode(env, batch_size=batch_size, corpus=corpus, nonce_base=nonce_cursor))
+                nonce_cursor += 1000
+
+    if _should_run_chat_parity(env.target, env.plan):
+        parity = await _run_parity_check(env.client, env.target, decode_tokens=env.config.decode_tokens)
+    else:
+        parity = {
+            "prompt": "",
+            "sha256": "",
+            "excerpt": "",
+            "completion_tokens": 0,
+            "finish_reason": None,
+        }
+    return cases, parity
 
 
 def _spawn_engine_process(
@@ -842,27 +1639,9 @@ async def _run_single_engine(
             )
 
             pid = proc.pid if proc is not None else target.pid
-            cases: list[dict[str, Any]] = []
-            nonce_cursor = 100
             async with KeepAliveHttpClient(target.url, api_key=target.api_key, timeout_s=config.timeout_s) as client:
                 env = _EngineRunEnv(client=client, monitor=monitor, target=target, config=config, plan=plan, pid=pid)
-                for prompt_len in plan.prefill_lens:
-                    cases.append(await _bench_prefill(env, prompt_len=prompt_len, nonce_base=nonce_cursor))
-                    nonce_cursor += 1000
-
-                for batch_size in plan.batches:
-                    for corpus in plan.corpora:
-                        cases.append(
-                            await _bench_decode(
-                                env,
-                                batch_size=batch_size,
-                                corpus=corpus,
-                                nonce_base=nonce_cursor,
-                            )
-                        )
-                        nonce_cursor += 1000
-
-                parity = await _run_parity_check(client, target, decode_tokens=config.decode_tokens)
+                cases, parity = await _execute_engine_plan(env)
         finally:
             if proc is not None:
                 terminate_process(proc)
@@ -1105,6 +1884,204 @@ def _render_ratio_section(
     return lines
 
 
+def _format_case_status(case: dict[str, Any]) -> str:
+    status = str(case.get("status", "ok"))
+    reason = case.get("reason")
+    if status == "unsupported" and isinstance(reason, str) and reason:
+        return f"unsupported ({reason})"
+    return status
+
+
+def _render_scenario_5_sections(
+    reports: list[dict[str, Any]],
+    case_ids: list[str],
+    by_engine: dict[str, dict[str, dict[str, Any]]],
+    ratio_pair: tuple[dict[str, Any], dict[str, Any]] | None,
+) -> list[str]:
+    headers = [
+        "Case",
+        "Engine",
+        "Status",
+        "TTFT p50 (ms)",
+        "Decode tok/s",
+        "E2E p50 / p95 (ms)",
+        "VRAM (MiB)",
+        "RAM (MiB)",
+    ]
+    aligns = [":---", ":---", ":---", "---:", "---:", "---:", "---:", "---:"]
+    lines = [
+        "### Per-Case Multimodal Metrics",
+        "",
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(aligns) + " |",
+    ]
+    for cid in case_ids:
+        for report in reports:
+            case = by_engine[str(report["name"])].get(cid)
+            if case is None:
+                continue
+            status = _format_case_status(case)
+            if case.get("status") != "ok":
+                cols = [cid, str(report["name"]), status, "-", "-", "-", "-", "-"]
+            else:
+                e2e_col = (
+                    f"{case['e2e_p50_ms']:.2f} / {case['e2e_p95_ms']:.2f}"
+                    if case.get("e2e_p50_ms") is not None and case.get("e2e_p95_ms") is not None
+                    else "-"
+                )
+                cols = [
+                    cid,
+                    str(report["name"]),
+                    status,
+                    _fmt_num(case.get("ttft_p50_ms")),
+                    _fmt_num(case.get("tok_s_p50")),
+                    e2e_col,
+                    f"{float(case['vram_peak_mib']):.1f}",
+                    f"{float(case.get('rss_peak_mib', 0.0)):.1f}",
+                ]
+            lines.append("| " + " | ".join(cols) + " |")
+    lines.append("")
+
+    if ratio_pair is not None:
+        p_name = str(ratio_pair[0]["name"])
+        r_name = str(ratio_pair[1]["name"])
+        r_headers = [
+            "Case",
+            f"TTFT ({r_name}/{p_name})",
+            f"E2E ({r_name}/{p_name})",
+            f"tok/s ({p_name}/{r_name})",
+            f"VRAM ({p_name}/{r_name})",
+            f"RAM ({p_name}/{r_name})",
+        ]
+        r_aligns = [":---", "---:", "---:", "---:", "---:", "---:"]
+        lines.extend(
+            [
+                f"### Speedup Ratios (`{p_name}` vs `{r_name}`)",
+                "",
+                "| " + " | ".join(r_headers) + " |",
+                "| " + " | ".join(r_aligns) + " |",
+            ]
+        )
+        for cid in case_ids:
+            p_case = by_engine[p_name].get(cid)
+            r_case = by_engine[r_name].get(cid)
+            if p_case is None or r_case is None or p_case.get("status") != "ok" or r_case.get("status") != "ok":
+                continue
+            r_cols = [
+                cid,
+                _fmt_ratio(r_case.get("ttft_p50_ms"), p_case.get("ttft_p50_ms")),
+                _fmt_ratio(r_case.get("e2e_p50_ms"), p_case.get("e2e_p50_ms")),
+                _fmt_ratio(p_case.get("tok_s_p50"), r_case.get("tok_s_p50")),
+                _fmt_ratio(p_case.get("vram_peak_mib"), r_case.get("vram_peak_mib")),
+                _fmt_ratio(p_case.get("rss_peak_mib"), r_case.get("rss_peak_mib")),
+            ]
+            lines.append("| " + " | ".join(r_cols) + " |")
+        lines.append("")
+    return lines
+
+
+def _format_scenario_6_row(cid: str, engine_name: str, case: dict[str, Any]) -> str:
+    status = _format_case_status(case)
+    if case.get("status") == "unsupported":
+        cols = [cid, engine_name, status, "-", "-", "-", "-", "-", "-", "-", "-"]
+        return "| " + " | ".join(cols) + " |"
+    idle_val = case.get("pipe_a_idle_decode_tok_s")
+    sat_val = case.get("pipe_a_decode_tok_s")
+    pipe_a_col = (
+        f"{float(idle_val):.1f} -> {float(sat_val):.1f}"
+        if isinstance(idle_val, (int, float)) and isinstance(sat_val, (int, float))
+        else "-"
+    )
+    ret_val = case.get("decode_retention_pct")
+    ret_col = f"{float(ret_val):.1f}%" if isinstance(ret_val, (int, float)) else "-"
+    cols = [
+        cid,
+        engine_name,
+        status,
+        _fmt_num(case.get("p50_ms")),
+        _fmt_num(case.get("p95_ms")),
+        _fmt_num(case.get("max_ms")),
+        str(int(case.get("http_503_count", 0))),
+        pipe_a_col,
+        ret_col,
+        f"{float(case['vram_peak_mib']):.1f}",
+        f"{float(case.get('rss_peak_mib', 0.0)):.1f}",
+    ]
+    return "| " + " | ".join(cols) + " |"
+
+
+def _render_scenario_6_sections(
+    reports: list[dict[str, Any]],
+    case_ids: list[str],
+    by_engine: dict[str, dict[str, dict[str, Any]]],
+    ratio_pair: tuple[dict[str, Any], dict[str, Any]] | None,
+) -> list[str]:
+    headers = [
+        "Case",
+        "Engine",
+        "Status",
+        "p50 (ms)",
+        "p95 (ms)",
+        "max (ms)",
+        "503s",
+        "Pipe A tok/s (idle -> sat)",
+        "Retention%",
+        "VRAM (MiB)",
+        "RAM (MiB)",
+    ]
+    aligns = [":---", ":---", ":---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:"]
+    lines = [
+        "### Per-Case Coexistence Metrics",
+        "",
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(aligns) + " |",
+    ]
+    for cid in case_ids:
+        for report in reports:
+            case = by_engine[str(report["name"])].get(cid)
+            if case is None:
+                continue
+            lines.append(_format_scenario_6_row(cid, str(report["name"]), case))
+    lines.append("")
+
+    if ratio_pair is not None:
+        p_name = str(ratio_pair[0]["name"])
+        r_name = str(ratio_pair[1]["name"])
+        r_headers = [
+            "Case",
+            f"p50 ({r_name}/{p_name})",
+            f"p95 ({r_name}/{p_name})",
+            f"Retention ({p_name}/{r_name})",
+            f"VRAM ({p_name}/{r_name})",
+            f"RAM ({p_name}/{r_name})",
+        ]
+        r_aligns = [":---", "---:", "---:", "---:", "---:", "---:"]
+        lines.extend(
+            [
+                f"### Speedup Ratios (`{p_name}` vs `{r_name}`)",
+                "",
+                "| " + " | ".join(r_headers) + " |",
+                "| " + " | ".join(r_aligns) + " |",
+            ]
+        )
+        for cid in case_ids:
+            p_case = by_engine[p_name].get(cid)
+            r_case = by_engine[r_name].get(cid)
+            if p_case is None or r_case is None or p_case.get("status") != "ok" or r_case.get("status") != "ok":
+                continue
+            r_cols = [
+                cid,
+                _fmt_ratio(r_case.get("p50_ms"), p_case.get("p50_ms")),
+                _fmt_ratio(r_case.get("p95_ms"), p_case.get("p95_ms")),
+                _fmt_ratio(p_case.get("decode_retention_pct"), r_case.get("decode_retention_pct")),
+                _fmt_ratio(p_case.get("vram_peak_mib"), r_case.get("vram_peak_mib")),
+                _fmt_ratio(p_case.get("rss_peak_mib"), r_case.get("rss_peak_mib")),
+            ]
+            lines.append("| " + " | ".join(r_cols) + " |")
+        lines.append("")
+    return lines
+
+
 def render_comparison_markdown(
     reports: list[dict[str, Any]],
     *,
@@ -1137,22 +2114,29 @@ def render_comparison_markdown(
     lines.append("")
 
     case_ids = _collect_case_ids(reports)
-    has_spec, has_moe = _detect_report_features(reports)
     by_engine: dict[str, dict[str, dict[str, Any]]] = {
         str(r["name"]): {str(c["id"]): c for c in r["cases"]} for r in reports
     }
-    lines.extend(_render_per_case_section(reports, case_ids, by_engine, has_spec=has_spec, has_moe=has_moe))
-
     ratio_pair = _select_ratio_pair(reports, baseline_engine)
-    if ratio_pair is not None:
-        lines.extend(_render_ratio_section(ratio_pair[0], ratio_pair[1], case_ids, by_engine, has_spec=has_spec))
 
-    lines.extend(["### Output Parity Excerpts", ""])
-    for report in reports:
-        parity = report.get("parity", {})
-        excerpt = str(parity.get("excerpt", ""))
-        sha = str(parity.get("sha256", ""))[:16]
-        lines.append(f"- **{report['name']}** (`{sha}`): {excerpt}")
+    if scenario_id == _SCENARIO_5_ID:
+        lines.extend(_render_scenario_5_sections(reports, case_ids, by_engine, ratio_pair))
+    elif scenario_id == _SCENARIO_6_ID:
+        lines.extend(_render_scenario_6_sections(reports, case_ids, by_engine, ratio_pair))
+    else:
+        has_spec, has_moe = _detect_report_features(reports)
+        lines.extend(_render_per_case_section(reports, case_ids, by_engine, has_spec=has_spec, has_moe=has_moe))
+        if ratio_pair is not None:
+            lines.extend(_render_ratio_section(ratio_pair[0], ratio_pair[1], case_ids, by_engine, has_spec=has_spec))
+
+    parity_lines = [
+        f"- **{report['name']}** (`{str(report.get('parity', {}).get('sha256', ''))[:16]}`): "
+        f"{report.get('parity', {}).get('excerpt', '')}"
+        for report in reports
+        if report.get("parity", {}).get("sha256") or report.get("parity", {}).get("excerpt")
+    ]
+    if parity_lines:
+        lines.extend(["### Output Parity Excerpts", "", *parity_lines])
 
     return "\n".join(lines) + "\n"
 
@@ -1262,7 +2246,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Multi-scenario config-driven OpenAI HTTP/SSE competitive comparator (compete_v1)."
     )
-    parser.add_argument("--config", type=Path, default=None, help="JSON config describing scenario and engine targets.")
+    parser.add_argument(
+        "--config",
+        "--engines-config",
+        dest="config",
+        type=Path,
+        default=None,
+        help="JSON config describing scenario and engine targets.",
+    )
     parser.add_argument(
         "--engine",
         action="append",
@@ -1274,7 +2265,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         choices=tuple(SCENARIO_SPECS),
         default=None,
-        help="Benchmark scenario preset: 1 (dense 12B), 1_mtp (dense 12B prose+code), or 2 (MoE 26B-A4B).",
+        help=(
+            "Benchmark scenario preset: 1 (dense 12B), 1_mtp (dense 12B prose+code), "
+            "2 (MoE 26B-A4B), 5 (E2E multimodal), or 6 (coexistence P0-Ultra / P0-System1)."
+        ),
     )
     parser.add_argument(
         "--include-speculative",
@@ -1399,10 +2393,11 @@ def _build_compete_config_from_args(args: argparse.Namespace) -> CompeteConfig:
     scenario = args.scenario or str(cfg_meta.get("scenario", "1"))
     include_spec = bool(args.include_speculative or cfg_meta.get("include_speculative", False))
     corpora = _parse_corpora_csv(args.corpora) if args.corpora is not None else None
+    default_decode = (
+        SCENARIO_SPECS[scenario].default_decode_tokens if scenario in SCENARIO_SPECS else DEFAULT_DECODE_TOKENS
+    )
     decode_tokens = (
-        args.decode_tokens
-        if args.decode_tokens is not None
-        else int(cfg_meta.get("decode_tokens", DEFAULT_DECODE_TOKENS))
+        args.decode_tokens if args.decode_tokens is not None else int(cfg_meta.get("decode_tokens", default_decode))
     )
     gddr7_bw_gbs = _resolve_gddr7_bw_gbs(
         args.gddr7_bw_gbs,

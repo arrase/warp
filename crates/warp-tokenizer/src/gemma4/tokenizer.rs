@@ -84,6 +84,40 @@ impl UserTokenizeCtx {
         }
         Ok(())
     }
+
+    fn encode_i32_into(&self, text: &str, out: &mut Vec<i32>) -> Result<(), TokenizerError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let mut pre = PreTokenizedString::from(text);
+        if let Some(normalizer) = self.control_tok.get_normalizer() {
+            pre.normalize(|ns| normalizer.normalize(ns))
+                .map_err(|err| TokenizerError::Tokenize(err.to_string()))?;
+        }
+        if let Some(pre_tokenizer) = self.control_tok.get_pre_tokenizer() {
+            pre_tokenizer
+                .pre_tokenize(&mut pre)
+                .map_err(|err| TokenizerError::Tokenize(err.to_string()))?;
+        }
+
+        let model = self.control_tok.get_model();
+        for (split, _, _) in pre.get_splits(OffsetReferential::Original, OffsetType::None) {
+            if split.is_empty() {
+                continue;
+            }
+            let tokens = model
+                .tokenize(split)
+                .map_err(|err| TokenizerError::Tokenize(err.to_string()))?;
+            out.reserve(tokens.len());
+            for token in tokens {
+                let id = i32::try_from(token.id).map_err(|_| {
+                    TokenizerError::Tokenize(format!("token id {} overflows i32", token.id))
+                })?;
+                out.push(id);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct Gemma4Tokenizer {
@@ -345,12 +379,12 @@ impl Gemma4Tokenizer {
         push_u32_ids(encoding.get_ids(), out)
     }
 
-    fn encode_user_into(&self, text: &str, out: &mut Vec<i32>) -> Result<(), TokenizerError> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        let raw_ids = self.user_ctx.encode_u32(text)?;
-        push_u32_ids(&raw_ids, out)
+    pub(crate) fn encode_user_into(
+        &self,
+        text: &str,
+        out: &mut Vec<i32>,
+    ) -> Result<(), TokenizerError> {
+        self.user_ctx.encode_i32_into(text, out)
     }
 }
 

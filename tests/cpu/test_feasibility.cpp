@@ -1666,5 +1666,395 @@ TEST(FeasibilityAlwaysResidentUnifiedTest, ZeroDriftMxfp8AndTiedBf16AllTiersAndM
     }
 }
 
+TEST(FeasibilityAudioModeAndPipelineBTest, FullResidency24GbVs16GbEncoderRegionAndModeMatrix) {
+    // 1. Inspect a synthetic Pipeline B trimodal .warp with independent vision + audio sections.
+    const std::filesystem::path tmp_warp =
+        std::filesystem::temp_directory_path() / "warp_test_feas_pipeline_b.warp";
+    std::error_code ec;
+    std::filesystem::remove(tmp_warp, ec);
+
+    constexpr uint64_t kEmbRaw = 2ULL * kMiB;
+    constexpr uint64_t kDenseRaw = 4ULL * kMiB;
+    constexpr uint64_t kVisRaw = 3ULL * kMiB;
+    constexpr uint64_t kAudRaw = 5ULL * kMiB;
+    const nlohmann::json meta = {
+        {"arch", "embedding_gemma2"},
+        {"pipeline", "B"},
+        {"embed_placement", "vram"},
+        {"capabilities",
+         {
+             {"embed", true},
+             {"embedding_dim", 768U},
+             {"vision", true},
+             {"audio", true},
+         }},
+        {"hf_config",
+         {
+             {"model_type", "embedding_gemma2"},
+             {"text_config",
+              {
+                  {"vocab_size", 262144},
+                  {"hidden_size", 512},
+                  {"embedding_dim", 768},
+                  {"num_hidden_layers", 24},
+                  {"num_attention_heads", 4},
+                  {"num_key_value_heads", 2},
+                  {"head_dim", 256},
+                  {"max_position_embeddings", 8192},
+                  {"layer_types", nlohmann::json::array({"sliding_attention", "full_attention"})},
+              }},
+         }},
+        {"vision_config",
+         {
+             {"num_layers", 16U},
+             {"hidden_size", 768U},
+             {"intermediate_size", 3072U},
+             {"pooling_kernel_size", 3U},
+             {"max_soft_tokens", 280U},
+             {"non_layer_bytes", 16ULL * kMiB},
+             {"max_layer_bytes", 18ULL * kMiB},
+         }},
+        {"audio_config",
+         {
+             {"kind", "mel128"},
+             {"num_layers", 12U},
+             {"hidden_size", 1024U},
+             {"intermediate_size", 4096U},
+             {"max_soft_tokens", 750U},
+             {"non_layer_bytes", 12ULL * kMiB},
+             {"max_layer_bytes", 48ULL * kMiB},
+         }},
+        {"footprint",
+         {
+             {"embeddings", kEmbRaw},
+             {"dense", kDenseRaw},
+             {"vision", kVisRaw},
+             {"audio", kAudRaw},
+         }},
+    };
+    const std::string meta_str = meta.dump();
+    {
+        auto writer_res = WarpWriter::create(tmp_warp, WarpArchId::EMBEDDING_GEMMA2);
+        ASSERT_TRUE(writer_res.ok()) << writer_res.error;
+        WarpWriter& w = *writer_res.value;
+        ASSERT_TRUE(
+            w.write_section("meta", kWarpAlign4K,
+                            std::as_bytes(std::span<const char>(meta_str.data(), meta_str.size())))
+                .ok());
+        ASSERT_TRUE(w.write_section("embeddings", kWarpAlign2M,
+                                    std::vector<std::byte>(kEmbRaw, std::byte{0x11}))
+                        .ok());
+        ASSERT_TRUE(w.write_section("dense", kWarpAlign2M,
+                                    std::vector<std::byte>(kDenseRaw, std::byte{0x22}))
+                        .ok());
+        ASSERT_TRUE(w.write_section(kSectionVision, kWarpAlign2M,
+                                    std::vector<std::byte>(kVisRaw, std::byte{0x33}))
+                        .ok());
+        ASSERT_TRUE(w.write_section(kSectionAudio, kWarpAlign2M,
+                                    std::vector<std::byte>(kAudRaw, std::byte{0x44}))
+                        .ok());
+        ASSERT_TRUE(w.finalize().ok());
+    }
+
+    warp_feasibility_model_spec_t c_spec{};
+    c_spec.struct_size = static_cast<uint32_t>(sizeof(c_spec));
+    ASSERT_EQ(warp_feasibility_inspect_path(tmp_warp.c_str(), &c_spec), WARP_OK);
+    EXPECT_EQ(c_spec.pipeline_kind, static_cast<uint32_t>(WARP_PIPELINE_B));
+    EXPECT_EQ(c_spec.default_priority, static_cast<uint32_t>(WARP_MODEL_PRIORITY_P0_ULTRA));
+    EXPECT_EQ(c_spec.default_max_batch, 64U);
+    EXPECT_EQ(c_spec.embedding_dim, 768U);
+    EXPECT_EQ(c_spec.vram_weights_bytes, kEmbRaw + kDenseRaw);
+    EXPECT_EQ(c_spec.vision_bytes, round_up_u64(kVisRaw, kVmmPageBytes));
+    EXPECT_EQ(c_spec.audio_bytes, round_up_u64(kAudRaw, kVmmPageBytes));
+    EXPECT_GE(c_spec.audio_encoder_borrow_pages, 1U);
+    EXPECT_EQ(c_spec.media_flags, WARP_MEDIA_SPEC_HAS_AUDIO);
+    const ModelFootprintSpec rt = ModelFootprintSpec::from_c(c_spec);
+    EXPECT_EQ(rt.to_c().audio_bytes, c_spec.audio_bytes);
+    EXPECT_EQ(rt.to_c().audio_encoder_borrow_pages, c_spec.audio_encoder_borrow_pages);
+    EXPECT_EQ(rt.to_c().embedding_dim, 768U);
+    EXPECT_FALSE(rt.has_kv_cache());
+    EXPECT_FALSE(rt.has_gdn_state());
+    std::filesystem::remove(tmp_warp, ec);
+
+    // 2. Real embeddinggemma-2 BF16 scale footprints (518 MiB text + 320 MiB vision + 584 MiB audio
+    //    = 1422 MiB ~= 1.39 GiB FULL, 0 B KV cache).
+    ModelFootprintSpec emb{};
+    emb.arch_id = static_cast<uint32_t>(WarpArchId::EMBEDDING_GEMMA2);
+    emb.pipeline_kind = WARP_PIPELINE_B;
+    emb.default_priority = WARP_MODEL_PRIORITY_P0_ULTRA;
+    emb.native_context_tokens = 8192U;
+    emb.vocab_size = 262144U;
+    emb.hidden_size = 512U;
+    emb.embedding_dim = 768U;
+    emb.default_max_batch = 16U;
+    emb.vram_weights_bytes = mib(518ULL);
+    emb.vision.bytes = mib(320ULL);
+    emb.vision.encoder_borrow_pages = 32U;
+    emb.audio.bytes = mib(584ULL);
+    emb.audio.encoder_borrow_pages = 40U;
+
+    warp_model_config_t cfg{};
+    cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+
+    // 16 GB tier: AUTO -> vision=ENCODER_REGION, audio=ENCODER_REGION (0 B VRAM at rest for both).
+    BudgetSnapshot b16 = make_budget(14856ULL, 732ULL, 48ULL, 24ULL);
+    b16.gpu_tier = WARP_TIER_16G;
+    const warp_feasibility_t f16 = MemoryGovernorCore::evaluate_feasibility(emb, b16, &cfg);
+    EXPECT_EQ(f16.feasible, 1U);
+    EXPECT_EQ(f16.vram_kv_budget_bytes, 0ULL);
+    EXPECT_EQ(f16.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_ENCODER_REGION));
+    EXPECT_EQ(f16.recommended_audio_mode, static_cast<uint32_t>(WARP_AUDIO_MODE_ENCODER_REGION));
+    EXPECT_EQ(f16.vram_vision_bytes, 0ULL);
+    EXPECT_EQ(f16.pinned_vision_bytes, mib(320ULL));
+    EXPECT_EQ(f16.vram_audio_bytes, 0ULL);
+    EXPECT_EQ(f16.pinned_audio_bytes, mib(584ULL));
+    EXPECT_EQ(f16.pinned_ram_bytes, mib(320ULL + 584ULL));
+    EXPECT_EQ(f16.vram_mmu_overhead_bytes, pinned_mmu_vram_overhead_bytes(f16.pinned_ram_bytes));
+    EXPECT_EQ(f16.pinned_driver_ram_overhead_bytes,
+              pinned_driver_ram_overhead_bytes(f16.pinned_ram_bytes));
+    EXPECT_EQ(f16.vram_total_required_bytes,
+              f16.vram_weights_bytes + f16.vram_vision_bytes + f16.vram_audio_bytes +
+                  f16.vram_runtime_overhead_bytes + f16.vram_mmu_overhead_bytes);
+
+    // 24 GB tier: AUTO -> FULL residency (vision=VRAM, audio=VRAM, 0 B pinned)!
+    BudgetSnapshot b24 = make_budget(22000ULL, 1026ULL, 64ULL, 32ULL);
+    b24.gpu_tier = WARP_TIER_24G;
+    const warp_feasibility_t f24 = MemoryGovernorCore::evaluate_feasibility(emb, b24, &cfg);
+    EXPECT_EQ(f24.feasible, 1U);
+    EXPECT_EQ(f24.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
+    EXPECT_EQ(f24.recommended_audio_mode, static_cast<uint32_t>(WARP_AUDIO_MODE_VRAM));
+    EXPECT_EQ(f24.vram_vision_bytes, mib(320ULL));
+    EXPECT_EQ(f24.vram_audio_bytes, mib(584ULL));
+    EXPECT_EQ(f24.pinned_vision_bytes, 0ULL);
+    EXPECT_EQ(f24.pinned_audio_bytes, 0ULL);
+    EXPECT_EQ(f24.vram_total_required_bytes,
+              mib(518ULL + 320ULL + 584ULL) + f24.vram_runtime_overhead_bytes);
+
+    // Tight 24 GB: 1100 MiB free -> text+vision (518+320=838 MiB) fits in VRAM, while
+    // text+vision+audio (1422 MiB) overflows -> audio automatically demotes to ENCODER_REGION!
+    BudgetSnapshot b24_tight = b24;
+    b24_tight.vram_occupied_by_other_models_bytes =
+        b24_tight.vram_budget_for_arenas_bytes - mib(1100ULL);
+    const warp_feasibility_t f24_tight =
+        MemoryGovernorCore::evaluate_feasibility(emb, b24_tight, &cfg);
+    EXPECT_EQ(f24_tight.feasible, 1U);
+    EXPECT_EQ(f24_tight.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
+    EXPECT_EQ(f24_tight.recommended_audio_mode,
+              static_cast<uint32_t>(WARP_AUDIO_MODE_ENCODER_REGION));
+    EXPECT_EQ(f24_tight.vram_vision_bytes, mib(320ULL));
+    EXPECT_EQ(f24_tight.vram_audio_bytes, 0ULL);
+    EXPECT_EQ(f24_tight.pinned_audio_bytes, mib(584ULL));
+
+    // Very tight 24 GB: 700 MiB free -> both vision and audio demote to ENCODER_REGION.
+    BudgetSnapshot b24_very_tight = b24;
+    b24_very_tight.vram_occupied_by_other_models_bytes =
+        b24_very_tight.vram_budget_for_arenas_bytes - mib(700ULL);
+    const warp_feasibility_t f24_vt =
+        MemoryGovernorCore::evaluate_feasibility(emb, b24_very_tight, &cfg);
+    EXPECT_EQ(f24_vt.feasible, 1U);
+    EXPECT_EQ(f24_vt.recommended_vision_mode,
+              static_cast<uint32_t>(WARP_VISION_MODE_ENCODER_REGION));
+    EXPECT_EQ(f24_vt.recommended_audio_mode, static_cast<uint32_t>(WARP_AUDIO_MODE_ENCODER_REGION));
+    EXPECT_EQ(f24_vt.vram_vision_bytes, 0ULL);
+    EXPECT_EQ(f24_vt.vram_audio_bytes, 0ULL);
+    EXPECT_EQ(f24_vt.pinned_vision_bytes, mib(320ULL));
+    EXPECT_EQ(f24_vt.pinned_audio_bytes, mib(584ULL));
+
+    // Explicit DISABLED audio: 0 B audio VRAM & 0 B audio pinned.
+    warp_model_config_t cfg_aud_dis = cfg;
+    cfg_aud_dis.audio_mode = WARP_AUDIO_MODE_DISABLED;
+    const warp_feasibility_t f24_aud_dis =
+        MemoryGovernorCore::evaluate_feasibility(emb, b24, &cfg_aud_dis);
+    EXPECT_EQ(f24_aud_dis.feasible, 1U);
+    EXPECT_EQ(f24_aud_dis.recommended_audio_mode, static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED));
+    EXPECT_EQ(f24_aud_dis.vram_audio_bytes, 0ULL);
+    EXPECT_EQ(f24_aud_dis.pinned_audio_bytes, 0ULL);
+
+    // RAM_PARKED with VRAM vs ENCODER_REGION audio: zero double-parking.
+    {
+        warp_model_config_t park_vram = cfg;
+        park_vram.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
+        park_vram.vision_mode = WARP_VISION_MODE_VRAM;
+        park_vram.audio_mode = WARP_AUDIO_MODE_VRAM;
+        const warp_feasibility_t p_vram =
+            MemoryGovernorCore::evaluate_feasibility(emb, b24, &park_vram);
+        EXPECT_EQ(p_vram.feasible, 1U);
+        EXPECT_EQ(p_vram.host_mlocked_bytes, mib(518ULL + 320ULL + 584ULL));
+        EXPECT_EQ(p_vram.pinned_audio_bytes, 0ULL);
+
+        warp_model_config_t park_enc = park_vram;
+        park_enc.audio_mode = WARP_AUDIO_MODE_ENCODER_REGION;
+        const warp_feasibility_t p_enc =
+            MemoryGovernorCore::evaluate_feasibility(emb, b16, &park_enc);
+        EXPECT_EQ(p_enc.feasible, 1U);
+        EXPECT_EQ(p_enc.host_mlocked_bytes, mib(518ULL + 320ULL));
+        EXPECT_EQ(p_enc.pinned_audio_bytes, mib(584ULL));
+    }
+
+    // 3. Red controls: text-only model rejects VRAM/ENCODER_REGION audio_mode; coupled always-
+    //    resident multimodal rejects ENCODER_REGION audio_mode and follows vision_mode otherwise;
+    //    C-ABI shim rejects out-of-range audio_mode enum.
+    const ModelFootprintSpec text_only = make_gemma4_spec();
+    for (const warp_audio_mode_t bad_am : {WARP_AUDIO_MODE_VRAM, WARP_AUDIO_MODE_ENCODER_REGION}) {
+        warp_model_config_t bad_cfg = cfg;
+        bad_cfg.audio_mode = static_cast<uint32_t>(bad_am);
+        const warp_feasibility_t bad_f =
+            MemoryGovernorCore::evaluate_feasibility(text_only, b24, &bad_cfg);
+        EXPECT_EQ(bad_f.feasible, 0U);
+        EXPECT_EQ(bad_f.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE));
+    }
+
+    ModelFootprintSpec coupled = text_only;
+    coupled.vision.bytes = mib(100ULL);
+    coupled.vision.always_resident = true;
+    coupled.vision.has_audio = true;
+    {
+        const warp_feasibility_t f_auto =
+            MemoryGovernorCore::evaluate_feasibility(coupled, b16, &cfg);
+        EXPECT_EQ(f_auto.feasible, 1U);
+        EXPECT_EQ(f_auto.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
+        EXPECT_EQ(f_auto.recommended_audio_mode, static_cast<uint32_t>(WARP_AUDIO_MODE_VRAM));
+        EXPECT_EQ(f_auto.vram_audio_bytes, 0ULL); // No double-counting with vram_vision_bytes.
+
+        warp_model_config_t enc_cfg = cfg;
+        enc_cfg.audio_mode = WARP_AUDIO_MODE_ENCODER_REGION;
+        const warp_feasibility_t f_enc =
+            MemoryGovernorCore::evaluate_feasibility(coupled, b16, &enc_cfg);
+        EXPECT_EQ(f_enc.feasible, 0U);
+        EXPECT_EQ(f_enc.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE));
+
+        // Coupled projector with vision DISABLED: AUTO/DISABLED auto-disables audio, whereas
+        // explicit audio_mode == VRAM is rejected instead of silently downgrading.
+        warp_model_config_t vis_dis_auto = cfg;
+        vis_dis_auto.vision_mode = WARP_VISION_MODE_DISABLED;
+        vis_dis_auto.audio_mode = WARP_AUDIO_MODE_AUTO;
+        const warp_feasibility_t f_dis_auto =
+            MemoryGovernorCore::evaluate_feasibility(coupled, b16, &vis_dis_auto);
+        EXPECT_EQ(f_dis_auto.feasible, 1U);
+        EXPECT_EQ(f_dis_auto.recommended_vision_mode,
+                  static_cast<uint32_t>(WARP_VISION_MODE_DISABLED));
+        EXPECT_EQ(f_dis_auto.recommended_audio_mode,
+                  static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED));
+
+        warp_model_config_t vis_dis_dis = vis_dis_auto;
+        vis_dis_dis.audio_mode = WARP_AUDIO_MODE_DISABLED;
+        const warp_feasibility_t f_dis_dis =
+            MemoryGovernorCore::evaluate_feasibility(coupled, b16, &vis_dis_dis);
+        EXPECT_EQ(f_dis_dis.feasible, 1U);
+        EXPECT_EQ(f_dis_dis.recommended_audio_mode,
+                  static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED));
+
+        warp_model_config_t vis_dis_vram = vis_dis_auto;
+        vis_dis_vram.audio_mode = WARP_AUDIO_MODE_VRAM;
+        const warp_feasibility_t f_dis_vram =
+            MemoryGovernorCore::evaluate_feasibility(coupled, b16, &vis_dis_vram);
+        EXPECT_EQ(f_dis_vram.feasible, 0U);
+        EXPECT_EQ(f_dis_vram.infeasible_reason,
+                  static_cast<uint32_t>(WARP_INFEASIBLE_UNSUPPORTED_AUDIO_MODE));
+        EXPECT_EQ(f_dis_vram.recommended_audio_mode,
+                  static_cast<uint32_t>(WARP_AUDIO_MODE_DISABLED));
+    }
+    {
+        const warp_feasibility_model_spec_t c_emb = emb.to_c();
+        const warp_feasibility_budget_t c_b24 = b24.to_c();
+        warp_model_config_t bad_enum = cfg;
+        bad_enum.audio_mode = 99U;
+        warp_feasibility_t out{};
+        EXPECT_EQ(warp_feasibility_evaluate(&c_emb, &c_b24, &bad_enum, &out), WARP_ERR_INVALID_ARG);
+    }
+}
+
+TEST(FeasibilityElasticMoeTest, AutoHybridMoeCoexistsWithResidentPipelineBWithoutParking) {
+    const ModelFootprintSpec moe = make_elastic_moe_26b_spec();
+    const BudgetSnapshot b16_empty = make_budget(14856ULL, 732ULL, 48ULL, 24ULL);
+
+    warp_model_config_t cfg{};
+    cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
+    cfg.max_batch = 2U;
+    cfg.max_context_tokens = 4096U;
+    cfg.flags = WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE;
+    cfg.moe_vram_budget_bytes = 0ULL; // AUTO
+
+    const warp_feasibility_t f_empty =
+        MemoryGovernorCore::evaluate_feasibility(moe, b16_empty, &cfg);
+    ASSERT_EQ(f_empty.feasible, 1U);
+    ASSERT_EQ(f_empty.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
+    EXPECT_EQ(f_empty.models_to_park_count, 0U);
+
+    // 1. Resident Pipeline B model occupies 520 MiB (parkable): auto elastic MoE MUST shrink
+    //    VA_MoE to arena_avail_no_park and coexist without parking Pipeline B.
+    BudgetSnapshot b16_with_pipe_b = b16_empty;
+    b16_with_pipe_b.vram_occupied_by_other_models_bytes = mib(520ULL);
+    b16_with_pipe_b.vram_reclaimable_by_parking_bytes = mib(520ULL);
+
+    const uint64_t vram_avail_no_park =
+        (b16_with_pipe_b.vram_budget_for_arenas_bytes - mib(520ULL)) +
+        b16_with_pipe_b.vram_reserved_runtime_overhead_bytes;
+    const warp_feasibility_t f_coexist =
+        MemoryGovernorCore::evaluate_feasibility(moe, b16_with_pipe_b, &cfg);
+    ASSERT_EQ(f_coexist.feasible, 1U);
+    EXPECT_EQ(f_coexist.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
+    EXPECT_EQ(f_coexist.models_to_park_count, 0U);
+    EXPECT_LE(f_coexist.vram_total_required_bytes, vram_avail_no_park);
+    EXPECT_GT(f_coexist.vram_moe_budget_bytes, 0ULL);
+    EXPECT_LT(f_coexist.vram_moe_budget_bytes, f_empty.vram_moe_budget_bytes);
+
+    // Verify full MemoryGovernorCore ledger planning produces zero parking victims.
+    MemoryGovernorCore gov(b16_empty);
+    ModelFootprintSpec emb{};
+    emb.arch_id = static_cast<uint32_t>(WarpArchId::EMBEDDING_GEMMA2);
+    emb.pipeline_kind = WARP_PIPELINE_B;
+    emb.default_priority = WARP_MODEL_PRIORITY_P0_ULTRA;
+    emb.default_max_batch = 64U;
+    emb.native_context_tokens = 2048U;
+    emb.vram_weights_bytes = mib(520ULL);
+
+    RegisteredModelRecord pipe_b_rec{};
+    pipe_b_rec.model_id = "embeddinggemma-2";
+    pipe_b_rec.spec = emb;
+    pipe_b_rec.active_config.max_batch = 64U;
+    pipe_b_rec.active_config.max_context_tokens = 2048U;
+    pipe_b_rec.active_config.priority = WARP_MODEL_PRIORITY_P0_ULTRA;
+    pipe_b_rec.state = ModelLifecycleState::VramActive;
+    pipe_b_rec.parkable = true;
+    pipe_b_rec.vram_weights_bytes = mib(520ULL);
+    ASSERT_EQ(gov.register_model(pipe_b_rec), WARP_OK);
+
+    cfg.model_id = "gemma4:26b";
+    const LoadPlanOutcome plan = gov.plan_load_or_reconfig(moe, cfg);
+    ASSERT_TRUE(plan.ok()) << plan.error;
+    EXPECT_EQ(plan.feasibility.models_to_park_count, 0U);
+    EXPECT_TRUE(plan.parking_plan.victims_to_park.empty());
+    EXPECT_TRUE(plan.parking_plan.victims_to_unload.empty());
+    EXPECT_EQ(plan.feasibility.vram_moe_budget_bytes, f_coexist.vram_moe_budget_bytes);
+
+    // 2. Fallback to parking when arena_avail_no_park genuinely cannot fit moe_min_bytes.
+    BudgetSnapshot b16_crowded = b16_empty;
+    b16_crowded.vram_occupied_by_other_models_bytes = mib(12500ULL);
+    b16_crowded.vram_reclaimable_by_parking_bytes = mib(12500ULL);
+    const warp_feasibility_t f_park =
+        MemoryGovernorCore::evaluate_feasibility(moe, b16_crowded, &cfg);
+    ASSERT_EQ(f_park.feasible, 1U);
+    EXPECT_EQ(f_park.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
+    EXPECT_EQ(f_park.models_to_park_count, 1U);
+    EXPECT_EQ(f_park.vram_moe_budget_bytes, f_empty.vram_moe_budget_bytes);
+
+    // 3. Verify Pipeline B AUTO max_batch resolves to 64 and AUTO max_context_tokens resolves
+    //    to 2048 even when native_context_tokens (max_position_embeddings) is 262144.
+    ModelFootprintSpec emb_262k = emb;
+    emb_262k.native_context_tokens = 262144U;
+    warp_model_config_t emb_cfg{};
+    emb_cfg.struct_size = static_cast<uint32_t>(sizeof(emb_cfg));
+    emb_cfg.max_batch = 0U;
+    emb_cfg.max_context_tokens = 0U;
+    const warp_feasibility_t f_emb =
+        MemoryGovernorCore::evaluate_feasibility(emb_262k, b16_empty, &emb_cfg);
+    ASSERT_EQ(f_emb.feasible, 1U);
+    EXPECT_EQ(f_emb.recommended_max_batch, 64U);
+    EXPECT_EQ(f_emb.recommended_context_tokens, 2048U);
+}
+
 } // namespace
 } // namespace warp::core

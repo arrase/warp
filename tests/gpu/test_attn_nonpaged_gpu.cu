@@ -1578,7 +1578,7 @@ TEST(AttnNonPagedGpu, NegativeLauncherMatrixZeroKernelLaunch) {
     };
 
     // 1. attn_nonpaged_prepare rejections.
-    for (const int bad_hd : {-256, 0, 72, 128, 512}) {
+    for (const int bad_hd : {-256, 0, 72, 128}) {
         AttnNonPagedConfig c = good_cfg;
         c.head_dim = bad_hd;
         EXPECT_EQ(attn_nonpaged_prepare(c), WARP_ERR_INVALID_ARG);

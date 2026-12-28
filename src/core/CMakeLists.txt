@@ -24,6 +24,32 @@ target_link_libraries(warp_pipeline_a_runtime
     CUDA::cudart_static
 )
 
+add_library(warp_pipeline_b_runtime STATIC
+  pipeline_b_runtime.cu
+)
+set_target_properties(warp_pipeline_b_runtime PROPERTIES
+  CUDA_ARCHITECTURES 120
+  CUDA_RUNTIME_LIBRARY Static
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+target_include_directories(warp_pipeline_b_runtime
+  PUBLIC
+    "${CMAKE_SOURCE_DIR}/include"
+    "${CMAKE_SOURCE_DIR}/src/internal"
+)
+target_include_directories(warp_pipeline_b_runtime SYSTEM PUBLIC
+  ${CUDAToolkit_INCLUDE_DIRS}
+)
+target_link_libraries(warp_pipeline_b_runtime
+  PUBLIC
+    warp_vmm
+    warp_cublaslt_executor
+    warp_prober
+    warp_loader
+  PRIVATE
+    CUDA::cudart_static
+)
+
 add_library(warp_core STATIC
   residency_manager.cu
   warp_engine.cpp
@@ -53,9 +79,11 @@ target_link_libraries(warp_core
     warp_model_gemma4_12b
     warp_model_gemma4_26b
     warp_model_pplx_decider
+    warp_pipe_b_embgemma2
     warp_speculative_mtp
     warp_speculative_core
     warp_pipeline_a_runtime
+    warp_pipeline_b_runtime
     warp_format
     warp_llguidance_headers
     nlohmann_json::nlohmann_json
@@ -78,10 +106,13 @@ cpu_only_archive=$<TARGET_FILE:warp_core_host>\n\
 archive=$<TARGET_FILE:warp_model_gemma4_12b>\n\
 archive=$<TARGET_FILE:warp_unified_embedder>\n\
 archive=$<TARGET_FILE:warp_model_gemma4_26b>\n\
+archive=$<TARGET_FILE:warp_pipe_b_embgemma2>\n\
 archive=$<TARGET_FILE:warp_gemma4_vit>\n\
+archive=$<TARGET_FILE:warp_usm_conformer>\n\
 archive=$<TARGET_FILE:warp_model_pplx_decider>\n\
 archive=$<TARGET_FILE:warp_speculative_mtp>\n\
 archive=$<TARGET_FILE:warp_pipeline_a_runtime>\n\
+archive=$<TARGET_FILE:warp_pipeline_b_runtime>\n\
 archive=$<TARGET_FILE:warp_scheduler>\n\
 archive=$<TARGET_FILE:warp_scheduler_core>\n\
 cpu_only_archive=$<TARGET_FILE:warp_speculative_core>\n\

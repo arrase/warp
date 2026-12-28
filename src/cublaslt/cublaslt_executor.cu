@@ -20,6 +20,7 @@ inline constexpr int kMaxHeuristicCandidates = 16;
 inline constexpr uint64_t kDecodeInvarianceM = 8ULL;
 inline constexpr uint64_t kPrefillChunkM = 256ULL;
 inline constexpr uint64_t kPrefillFullM = 512ULL;
+inline constexpr uint64_t kPrefillWarmupM = 64ULL;
 inline constexpr size_t kMaxWeightPatternBytes = 4ULL * 1024ULL * 1024ULL;
 inline constexpr int kBenchWarmupIters = 2;
 inline constexpr int kBenchTimedIters = 5;
@@ -407,19 +408,20 @@ struct PrepareScratch {
 
 [[nodiscard]] cublasStatus_t bind_descriptors(const DispatchCtx& ctx, const CublasLtAlgoKey& key,
                                               uint64_t m, const std::byte* weight_scales,
-                                              const std::byte* activation_scales) noexcept {
+                                              const std::byte* activation_scales,
+                                              uint64_t output_ld = 0ULL) noexcept {
     const bool row_major = (key.output_layout == CublasLtOutputLayout::RowMajor);
     const auto k_ld = static_cast<int64_t>(key.k);
     const uint64_t d_rows = row_major ? key.n : m;
     const uint64_t d_cols = row_major ? m : key.n;
+    const int64_t d_ld = static_cast<int64_t>((output_ld != 0ULL) ? output_ld : d_rows);
 
     cublasStatus_t st = update_layout_dims(*ctx.session, ctx.a_desc, key.k, d_rows, k_ld);
     if (st == CUBLAS_STATUS_SUCCESS) {
         st = update_layout_dims(*ctx.session, ctx.b_desc, key.k, d_cols, k_ld);
     }
     if (st == CUBLAS_STATUS_SUCCESS) {
-        st = update_layout_dims(*ctx.session, ctx.d_desc, d_rows, d_cols,
-                                static_cast<int64_t>(d_rows));
+        st = update_layout_dims(*ctx.session, ctx.d_desc, d_rows, d_cols, d_ld);
     }
     if (st != CUBLAS_STATUS_SUCCESS || key.precision == CublasLtPrecision::BF16) {
         return st;
@@ -440,8 +442,8 @@ struct PrepareScratch {
                                             const cublasLtMatmulAlgo_t& algo,
                                             const CublasLtOperands& operands,
                                             cudaStream_t stream) noexcept {
-    const cublasStatus_t bind_st =
-        bind_descriptors(ctx, key, operands.m, operands.weight_scales, operands.activation_scales);
+    const cublasStatus_t bind_st = bind_descriptors(ctx, key, operands.m, operands.weight_scales,
+                                                    operands.activation_scales, operands.output_ld);
     if (bind_st != CUBLAS_STATUS_SUCCESS) {
         return cublas_status_to_warp_status(bind_st);
     }
@@ -516,15 +518,23 @@ void collect_candidates(const DispatchCtx& ctx, cublasLtMatmulPreference_t pref,
     };
 
     if (key.regime == CublasLtRegime::Decode) {
-        // Query the joint deterministic mask (NONE + COMPUTE_TYPE split-K) first so
-        // candidates start in cuBLASLt's own deterministic heuristic order, followed by
-        // NONE-only queries as fallback.
+        // For tiny-N Decode GEMMs (N <= kDecodePreferSplitKMaxN), query COMPUTE_TYPE split-K first
+        // to avoid SM starvation. For large-N Decode GEMMs (e.g. vocab-sliced lm_head), prefer
+        // single-kernel NONE reduction first so split-K workspace traffic doesn't slow down wide
+        // grids that already saturate all SMs.
         const uint32_t det_mask = cublaslt_reduction_scheme_mask_for_regime(CublasLtRegime::Decode);
         const auto none_mask = static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE);
-        query_one(det_mask, 1ULL);
-        query_one(det_mask, kDecodeInvarianceM);
-        query_one(none_mask, 1ULL);
-        query_one(none_mask, kDecodeInvarianceM);
+        if (key.n > kDecodePreferSplitKMaxN) {
+            query_one(none_mask, 1ULL);
+            query_one(none_mask, kDecodeInvarianceM);
+            query_one(det_mask, 1ULL);
+            query_one(det_mask, kDecodeInvarianceM);
+        } else {
+            query_one(det_mask, 1ULL);
+            query_one(det_mask, kDecodeInvarianceM);
+            query_one(none_mask, 1ULL);
+            query_one(none_mask, kDecodeInvarianceM);
+        }
         return;
     }
     query_one(cublaslt_reduction_scheme_mask_for_regime(CublasLtRegime::Prefill), kPrefillFullM);
@@ -762,17 +772,47 @@ filter_bit_equivalent_entries(const DispatchCtx& ctx, const CublasLtAlgoKey& key
     return samples[samples.size() / 2U];
 }
 
+struct StreamSyncGuard {
+    cudaStream_t stream = nullptr;
+    bool armed = true;
+
+    explicit StreamSyncGuard(cudaStream_t s) noexcept : stream(s) {}
+    ~StreamSyncGuard() noexcept {
+        if (armed) {
+            (void)cudaStreamSynchronize(stream);
+        }
+    }
+    StreamSyncGuard(const StreamSyncGuard&) = delete;
+    StreamSyncGuard& operator=(const StreamSyncGuard&) = delete;
+    StreamSyncGuard(StreamSyncGuard&&) = delete;
+    StreamSyncGuard& operator=(StreamSyncGuard&&) = delete;
+};
+
+[[nodiscard]] warp_status_t resolve_pipeline_key(const CublasLtPipelineState& pipeline,
+                                                 const CublasLtAlgoKey& key,
+                                                 CublasLtAlgoKey& out_key) noexcept {
+    if (key.sm_count_target != 0U && key.sm_count_target != pipeline.sm_count_target()) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    out_key = key;
+    out_key.sm_count_target = pipeline.sm_count_target();
+    return WARP_OK;
+}
+
 } // namespace
 
 CublasLtExecutor::CublasLtExecutor(const CublasLtSession& session) noexcept : session_(&session) {}
 
 warp_status_t CublasLtExecutor::prepare(CublasLtPipelineState& pipeline,
                                         std::span<const CublasLtPrepareSpec> specs,
-                                        cudaStream_t stream) {
+                                        cudaStream_t stream, bool run_graph_warmup) {
     for (const CublasLtPrepareSpec& spec : specs) {
         if (const warp_status_t st = prepare_one(pipeline, spec, stream); st != WARP_OK) {
             return st;
         }
+    }
+    if (run_graph_warmup) {
+        return warmup_for_graph_capture(pipeline, specs, stream);
     }
     return WARP_OK;
 }
@@ -785,7 +825,12 @@ warp_status_t CublasLtExecutor::prepare_one(CublasLtPipelineState& pipeline,
     if (!pipeline.valid() || pipeline.session_ != session_) {
         return WARP_ERR_INVALID_ARG;
     }
-    if (const warp_status_t key_st = validate_cublaslt_key(spec.key); key_st != WARP_OK) {
+    CublasLtAlgoKey effective_key{};
+    if (const warp_status_t key_st = resolve_pipeline_key(pipeline, spec.key, effective_key);
+        key_st != WARP_OK) {
+        return key_st;
+    }
+    if (const warp_status_t key_st = validate_cublaslt_key(effective_key); key_st != WARP_OK) {
         return key_st;
     }
 
@@ -797,12 +842,18 @@ warp_status_t CublasLtExecutor::prepare_one(CublasLtPipelineState& pipeline,
     if (capture_status != cudaStreamCaptureStatusNone) {
         return WARP_ERR_INVALID_ARG;
     }
-    if (cache_.contains(spec.key)) {
+    if (cache_.contains(effective_key)) {
         return WARP_OK;
     }
 
+    const CublasLtPrepareSpec effective_spec{
+        .key = effective_key,
+        .weight_sample = spec.weight_sample,
+        .weight_scale_sample = spec.weight_scale_sample,
+    };
+
     PrepareScratch scratch;
-    if (const warp_status_t sc_st = scratch.init(spec, stream); sc_st != WARP_OK) {
+    if (const warp_status_t sc_st = scratch.init(effective_spec, stream); sc_st != WARP_OK) {
         return sc_st;
     }
     ScopedPreference pref(*session_);
@@ -810,38 +861,38 @@ warp_status_t CublasLtExecutor::prepare_one(CublasLtPipelineState& pipeline,
         return pref_st;
     }
 
-    const size_t ab_idx = CublasLtPipelineState::ab_layout_index(spec.key.precision);
-    const size_t out_idx = (spec.key.output_dtype == CublasLtOutputDtype::BF16) ? 0U : 1U;
+    const size_t ab_idx = CublasLtPipelineState::ab_layout_index(effective_key.precision);
+    const size_t out_idx = (effective_key.output_dtype == CublasLtOutputDtype::BF16) ? 0U : 1U;
     const DispatchCtx ctx{session_,
                           pipeline.handle_,
                           pipeline.op_descs_[CublasLtPipelineState::op_desc_index(
-                              spec.key.precision, spec.key.pointer_mode)],
+                              effective_key.precision, effective_key.pointer_mode)],
                           pipeline.a_layouts_[ab_idx],
                           pipeline.b_layouts_[ab_idx],
                           pipeline.d_layouts_[out_idx],
                           pipeline.workspace_,
                           pipeline.workspace_bytes_};
 
-    const size_t reserve_count = (spec.key.regime == CublasLtRegime::Decode)
+    const size_t reserve_count = (effective_key.regime == CublasLtRegime::Decode)
                                      ? static_cast<size_t>(4 * kMaxHeuristicCandidates)
                                      : static_cast<size_t>(kMaxHeuristicCandidates);
     std::vector<cublasLtMatmulHeuristicResult_t> candidates;
     candidates.reserve(reserve_count);
-    collect_candidates(ctx, pref.pref, spec.key, scratch, candidates);
+    collect_candidates(ctx, pref.pref, effective_key, scratch, candidates);
 
     std::vector<CublasLtAlgoEntry> valid_entries;
     for (const auto& cand : candidates) {
         CublasLtAlgoEntry entry{};
-        if (!inspect_and_check_candidate(ctx, spec.key, scratch, cand.algo, entry)) {
+        if (!inspect_and_check_candidate(ctx, effective_key, scratch, cand.algo, entry)) {
             continue;
         }
         const bool invariant =
-            (spec.key.regime == CublasLtRegime::Decode)
-                ? verify_decode_invariance(ctx, spec.key, entry.algo, scratch, stream)
-                : (verify_prefill_split(ctx, spec.key, entry.algo, scratch, kPrefillFullM,
+            (effective_key.regime == CublasLtRegime::Decode)
+                ? verify_decode_invariance(ctx, effective_key, entry.algo, scratch, stream)
+                : (verify_prefill_split(ctx, effective_key, entry.algo, scratch, kPrefillFullM,
                                         kPrefillChunkM, stream) &&
-                   (is_block_scaled(spec.key.precision) ||
-                    verify_prefill_split(ctx, spec.key, entry.algo, scratch, 128ULL, 64ULL,
+                   (is_block_scaled(effective_key.precision) ||
+                    verify_prefill_split(ctx, effective_key, entry.algo, scratch, 128ULL, 64ULL,
                                          stream)));
         if (invariant) {
             valid_entries.push_back(entry);
@@ -854,7 +905,8 @@ warp_status_t CublasLtExecutor::prepare_one(CublasLtPipelineState& pipeline,
     // Pin the reduction tree (algo_id, reduction_scheme, splitk_num) purely from deterministic
     // heuristic order so runtime timing jitter never flips numerical outputs across processes.
     size_t anchor_idx = 0U;
-    if (spec.key.regime == CublasLtRegime::Decode && spec.key.n <= kDecodePreferSplitKMaxN) {
+    if (effective_key.regime == CublasLtRegime::Decode &&
+        effective_key.n <= kDecodePreferSplitKMaxN) {
         for (size_t i = 0U; i < valid_entries.size(); ++i) {
             if (valid_entries[i].reduction_scheme ==
                 static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE)) {
@@ -877,7 +929,7 @@ warp_status_t CublasLtExecutor::prepare_one(CublasLtPipelineState& pipeline,
 
     if (equiv_entries.size() > 1U) {
         if (const warp_status_t st =
-                filter_bit_equivalent_entries(ctx, spec.key, scratch, stream, equiv_entries);
+                filter_bit_equivalent_entries(ctx, effective_key, scratch, stream, equiv_entries);
             st != WARP_OK) {
             return st;
         }
@@ -891,8 +943,8 @@ warp_status_t CublasLtExecutor::prepare_one(CublasLtPipelineState& pipeline,
         }
         float best_ms = std::numeric_limits<float>::infinity();
         for (size_t i = 0U; i < equiv_entries.size(); ++i) {
-            const float ms = benchmark_candidate_ms(ctx, spec.key, equiv_entries[i].algo, scratch,
-                                                    events.start, events.stop, stream);
+            const float ms = benchmark_candidate_ms(ctx, effective_key, equiv_entries[i].algo,
+                                                    scratch, events.start, events.stop, stream);
             if (ms < best_ms) {
                 best_ms = ms;
                 best_idx = i;
@@ -903,8 +955,237 @@ warp_status_t CublasLtExecutor::prepare_one(CublasLtPipelineState& pipeline,
         }
     }
 
-    cache_.insert(spec.key, equiv_entries[best_idx]);
+    cache_.insert(effective_key, equiv_entries[best_idx]);
     return WARP_OK;
+}
+
+warp_status_t CublasLtExecutor::warmup_for_graph_capture(CublasLtPipelineState& pipeline,
+                                                         std::span<const CublasLtPrepareSpec> specs,
+                                                         cudaStream_t stream) {
+    if (session_ == nullptr || !session_->available()) {
+        return WARP_ERR_CUDA;
+    }
+    if (!pipeline.valid() || pipeline.session_ != session_) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    if (const cudaError_t cap_err = cudaStreamIsCapturing(stream, &capture_status);
+        cap_err != cudaSuccess) {
+        return cuda_to_warp(cap_err);
+    }
+    if (capture_status != cudaStreamCaptureStatusNone) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (specs.empty()) {
+        return WARP_OK;
+    }
+
+    struct WarmupItem {
+        CublasLtAlgoKey key{};
+        CublasLtAlgoEntry entry{};
+        uint64_t m = 1ULL;
+        const std::byte* weight_sample = nullptr;
+        const std::byte* weight_scale_sample = nullptr;
+    };
+
+    std::vector<WarmupItem> items;
+    items.reserve(specs.size());
+
+    size_t max_w_bytes = 0U;
+    size_t max_act_bytes = 0U;
+    size_t max_out_bytes = 0U;
+    size_t max_mxfp8_ws_bytes = 0U;
+    size_t max_mxfp8_as_bytes = 0U;
+    size_t max_nvfp4_ws_bytes = 0U;
+    size_t max_nvfp4_as_bytes = 0U;
+    bool need_dev_scalars = false;
+    bool need_fp8_scalar = false;
+
+    for (const CublasLtPrepareSpec& spec : specs) {
+        CublasLtAlgoKey eff_key{};
+        if (const warp_status_t st = resolve_pipeline_key(pipeline, spec.key, eff_key);
+            st != WARP_OK) {
+            return st;
+        }
+        if (const warp_status_t st = validate_cublaslt_key(eff_key); st != WARP_OK) {
+            return st;
+        }
+        if ((spec.weight_sample != nullptr && !is_cublaslt_aligned(spec.weight_sample)) ||
+            (spec.weight_scale_sample != nullptr &&
+             !is_cublaslt_aligned(spec.weight_scale_sample))) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        const std::optional<CublasLtAlgoEntry> entry = cache_.find(eff_key);
+        if (!entry.has_value() || pipeline.workspace_bytes_ < entry->required_workspace_bytes) {
+            return WARP_ERR_INVALID_ARG;
+        }
+
+        const uint64_t warmup_m =
+            (eff_key.regime == CublasLtRegime::Decode) ? 1ULL : kPrefillWarmupM;
+        if (spec.weight_sample == nullptr) {
+            max_w_bytes = std::max(
+                max_w_bytes, cublaslt_ab_matrix_bytes(eff_key.precision, eff_key.n, eff_key.k));
+        }
+        max_act_bytes = std::max(max_act_bytes,
+                                 cublaslt_ab_matrix_bytes(eff_key.precision, warmup_m, eff_key.k));
+        max_out_bytes = std::max(max_out_bytes, static_cast<size_t>(warmup_m * eff_key.n) *
+                                                    out_elem_bytes(eff_key.output_dtype));
+
+        if (eff_key.pointer_mode == CublasLtPointerMode::Device) {
+            need_dev_scalars = true;
+        }
+        if (eff_key.precision == CublasLtPrecision::FP8) {
+            need_fp8_scalar = true;
+        } else if (eff_key.precision == CublasLtPrecision::MXFP8) {
+            if (spec.weight_scale_sample == nullptr) {
+                max_mxfp8_ws_bytes =
+                    std::max(max_mxfp8_ws_bytes, cublaslt_mxfp8_scale_bytes(eff_key.n, eff_key.k));
+            }
+            max_mxfp8_as_bytes =
+                std::max(max_mxfp8_as_bytes, cublaslt_mxfp8_scale_bytes(warmup_m, eff_key.k));
+        } else if (eff_key.precision == CublasLtPrecision::NVFP4) {
+            if (spec.weight_scale_sample == nullptr) {
+                max_nvfp4_ws_bytes =
+                    std::max(max_nvfp4_ws_bytes, cublaslt_nvfp4_scale_bytes(eff_key.n, eff_key.k));
+            }
+            max_nvfp4_as_bytes =
+                std::max(max_nvfp4_as_bytes, cublaslt_nvfp4_scale_bytes(warmup_m, eff_key.k));
+        }
+
+        items.push_back(WarmupItem{
+            .key = eff_key,
+            .entry = *entry,
+            .m = warmup_m,
+            .weight_sample = spec.weight_sample,
+            .weight_scale_sample = spec.weight_scale_sample,
+        });
+    }
+
+    DeviceBuffer d_weight;
+    DeviceBuffer d_act;
+    DeviceBuffer d_out;
+    DeviceBuffer d_alpha_dev;
+    DeviceBuffer d_beta_dev;
+    DeviceBuffer d_fp8_one;
+    DeviceBuffer d_mxfp8_ws;
+    DeviceBuffer d_mxfp8_as;
+    DeviceBuffer d_nvfp4_ws;
+    DeviceBuffer d_nvfp4_as;
+    // Declared after all DeviceBuffers so early returns synchronize stream before cudaFree.
+    StreamSyncGuard sync_guard(stream);
+
+    if (max_w_bytes > 0U) {
+        if (const warp_status_t st = d_weight.alloc_memset(0, max_w_bytes, stream); st != WARP_OK) {
+            return st;
+        }
+    }
+    if (const warp_status_t st = d_act.alloc_memset(0, max_act_bytes, stream); st != WARP_OK) {
+        return st;
+    }
+    if (const warp_status_t st = d_out.alloc_memset(0, max_out_bytes, stream); st != WARP_OK) {
+        return st;
+    }
+    if (need_dev_scalars) {
+        const float one = 1.0F;
+        const float zero = 0.0F;
+        if (const warp_status_t st = d_alpha_dev.alloc_copy(&one, sizeof(one), stream);
+            st != WARP_OK) {
+            return st;
+        }
+        if (const warp_status_t st = d_beta_dev.alloc_copy(&zero, sizeof(zero), stream);
+            st != WARP_OK) {
+            return st;
+        }
+    }
+    if (need_fp8_scalar) {
+        const float one = 1.0F;
+        if (const warp_status_t st = d_fp8_one.alloc_copy(&one, sizeof(one), stream);
+            st != WARP_OK) {
+            return st;
+        }
+    }
+    if (max_mxfp8_ws_bytes > 0U) {
+        if (const warp_status_t st = d_mxfp8_ws.alloc_memset(0x7F, max_mxfp8_ws_bytes, stream);
+            st != WARP_OK) {
+            return st;
+        }
+    }
+    if (max_mxfp8_as_bytes > 0U) {
+        if (const warp_status_t st = d_mxfp8_as.alloc_memset(0x7F, max_mxfp8_as_bytes, stream);
+            st != WARP_OK) {
+            return st;
+        }
+    }
+    if (max_nvfp4_ws_bytes > 0U) {
+        if (const warp_status_t st = d_nvfp4_ws.alloc_memset(0x38, max_nvfp4_ws_bytes, stream);
+            st != WARP_OK) {
+            return st;
+        }
+    }
+    if (max_nvfp4_as_bytes > 0U) {
+        if (const warp_status_t st = d_nvfp4_as.alloc_memset(0x38, max_nvfp4_as_bytes, stream);
+            st != WARP_OK) {
+            return st;
+        }
+    }
+
+    for (const WarmupItem& item : items) {
+        const std::byte* w_scales = item.weight_scale_sample;
+        const std::byte* a_scales = nullptr;
+        if (item.key.precision == CublasLtPrecision::FP8) {
+            if (w_scales == nullptr) {
+                w_scales = d_fp8_one.ptr;
+            }
+            a_scales = d_fp8_one.ptr;
+        } else if (item.key.precision == CublasLtPrecision::MXFP8) {
+            if (w_scales == nullptr) {
+                w_scales = d_mxfp8_ws.ptr;
+            }
+            a_scales = d_mxfp8_as.ptr;
+        } else if (item.key.precision == CublasLtPrecision::NVFP4) {
+            if (w_scales == nullptr) {
+                w_scales = d_nvfp4_ws.ptr;
+            }
+            a_scales = d_nvfp4_as.ptr;
+        }
+
+        const bool dev_mode = (item.key.pointer_mode == CublasLtPointerMode::Device);
+        const CublasLtOperands ops{
+            .m = item.m,
+            .weight = (item.weight_sample != nullptr) ? item.weight_sample : d_weight.ptr,
+            .activation = d_act.ptr,
+            .output = d_out.ptr,
+            .residual = nullptr,
+            .weight_scales = w_scales,
+            .activation_scales = a_scales,
+            .alpha = 1.0F,
+            .beta = 0.0F,
+            .alpha_dev = dev_mode ? reinterpret_cast<const float*>(d_alpha_dev.ptr) : nullptr,
+            .beta_dev = dev_mode ? reinterpret_cast<const float*>(d_beta_dev.ptr) : nullptr,
+        };
+
+        const size_t ab_idx = CublasLtPipelineState::ab_layout_index(item.key.precision);
+        const size_t out_idx = (item.key.output_dtype == CublasLtOutputDtype::BF16) ? 0U : 1U;
+        const DispatchCtx ctx{
+            session_,
+            pipeline.handle_,
+            pipeline.op_descs_[CublasLtPipelineState::op_desc_index(item.key.precision,
+                                                                    item.key.pointer_mode)],
+            pipeline.a_layouts_[ab_idx],
+            pipeline.b_layouts_[ab_idx],
+            pipeline.d_layouts_[out_idx],
+            pipeline.workspace_,
+            pipeline.workspace_bytes_,
+        };
+        if (const warp_status_t st = dispatch_matmul(ctx, item.key, item.entry.algo, ops, stream);
+            st != WARP_OK) {
+            return st;
+        }
+    }
+
+    const cudaError_t sync_err = cudaStreamSynchronize(stream);
+    sync_guard.armed = false;
+    return cuda_to_warp(sync_err);
 }
 
 warp_status_t CublasLtExecutor::execute(CublasLtPipelineState& pipeline, const CublasLtAlgoKey& key,
@@ -916,28 +1197,33 @@ warp_status_t CublasLtExecutor::execute(CublasLtPipelineState& pipeline, const C
     if (!pipeline.valid() || pipeline.session_ != session_) {
         return WARP_ERR_INVALID_ARG;
     }
-    const std::optional<CublasLtAlgoEntry> entry = cache_.find(key);
+    CublasLtAlgoKey effective_key{};
+    if (const warp_status_t key_st = resolve_pipeline_key(pipeline, key, effective_key);
+        key_st != WARP_OK) {
+        return key_st;
+    }
+    const std::optional<CublasLtAlgoEntry> entry = cache_.find(effective_key);
     if (!entry.has_value()) {
         return WARP_ERR_INVALID_ARG;
     }
     if (const warp_status_t val_st =
-            validate_cublaslt_operands(key, operands, pipeline.workspace_,
+            validate_cublaslt_operands(effective_key, operands, pipeline.workspace_,
                                        pipeline.workspace_bytes_, entry->required_workspace_bytes);
         val_st != WARP_OK) {
         return val_st;
     }
-    const size_t ab_idx = CublasLtPipelineState::ab_layout_index(key.precision);
-    const size_t out_idx = (key.output_dtype == CublasLtOutputDtype::BF16) ? 0U : 1U;
-    const DispatchCtx ctx{
-        session_,
-        pipeline.handle_,
-        pipeline.op_descs_[CublasLtPipelineState::op_desc_index(key.precision, key.pointer_mode)],
-        pipeline.a_layouts_[ab_idx],
-        pipeline.b_layouts_[ab_idx],
-        pipeline.d_layouts_[out_idx],
-        pipeline.workspace_,
-        pipeline.workspace_bytes_};
-    return dispatch_matmul(ctx, key, entry->algo, operands, stream);
+    const size_t ab_idx = CublasLtPipelineState::ab_layout_index(effective_key.precision);
+    const size_t out_idx = (effective_key.output_dtype == CublasLtOutputDtype::BF16) ? 0U : 1U;
+    const DispatchCtx ctx{session_,
+                          pipeline.handle_,
+                          pipeline.op_descs_[CublasLtPipelineState::op_desc_index(
+                              effective_key.precision, effective_key.pointer_mode)],
+                          pipeline.a_layouts_[ab_idx],
+                          pipeline.b_layouts_[ab_idx],
+                          pipeline.d_layouts_[out_idx],
+                          pipeline.workspace_,
+                          pipeline.workspace_bytes_};
+    return dispatch_matmul(ctx, effective_key, entry->algo, operands, stream);
 }
 
 } // namespace warp

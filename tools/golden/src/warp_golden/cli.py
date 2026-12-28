@@ -25,6 +25,11 @@ from warp_golden.audio_oracle import (
     DEFAULT_AUDIO_SEED,
     generate_audio_dsp_package,
 )
+from warp_golden.embeddinggemma2_oracle import (
+    DEFAULT_EMBEDDINGGEMMA2_REPO_ID,
+    DEFAULT_EMBEDDINGGEMMA2_SEED,
+    capture_embeddinggemma2_package,
+)
 from warp_golden.gdn_oracle import (
     DEFAULT_GDN_REPO_ID,
     DEFAULT_GDN_REVISION,
@@ -328,6 +333,51 @@ def _add_vision_parsers(
     )
 
 
+def _add_capture_embeddinggemma2_parser(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    cap_eg2 = subparsers.add_parser(
+        "capture-embeddinggemma2",
+        help="Capture bisectable HF BF16 google/embeddinggemma-2 trimodal goldens and retrieval nDCG fixture.",
+    )
+    cap_eg2.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        help="Optional local HF checkpoint directory (defaults to cached google/embeddinggemma-2 snapshot).",
+    )
+    cap_eg2.add_argument(
+        "--output",
+        default="",
+        help=_HELP_OUTPUT_DIR,
+    )
+    cap_eg2.add_argument(
+        "--repo-id",
+        default=DEFAULT_EMBEDDINGGEMMA2_REPO_ID,
+        help=_HELP_REPO_ID,
+    )
+    cap_eg2.add_argument(
+        "--revision",
+        default="",
+        help=_HELP_REVISION_LOCAL,
+    )
+    cap_eg2.add_argument("--seed", type=int, default=DEFAULT_EMBEDDINGGEMMA2_SEED, help=_HELP_RNG_SEED)
+    cap_eg2.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help="Execution device ('auto', 'cpu', or 'cuda').",
+    )
+
+
+def _add_multimodal_parsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    _add_vision_parsers(subparsers)
+    _add_audio_parsers(subparsers)
+    _add_capture_embeddinggemma2_parser(subparsers)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="warp-golden",
@@ -531,8 +581,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help=_HELP_REVISION_MANIFEST,
     )
 
-    _add_vision_parsers(subparsers)
-    _add_audio_parsers(subparsers)
+    _add_multimodal_parsers(subparsers)
 
     ver = subparsers.add_parser("verify", help="Verify an existing golden package.")
     ver.add_argument("package_dir", type=Path, help="Path to the golden package directory.")
@@ -766,6 +815,19 @@ def _run_capture_unified_embedder(args: argparse.Namespace) -> None:
     print(f"captured UnifiedEmbedder golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
 
 
+def _run_capture_embeddinggemma2(args: argparse.Namespace) -> None:
+    output_dir = _resolve_output_dir(args.output)
+    manifest = capture_embeddinggemma2_package(
+        output_dir=output_dir,
+        input_dir=args.input,
+        repo_id=args.repo_id,
+        revision=args.revision,
+        seed=args.seed,
+        device=args.device,
+    )
+    print(f"captured EmbeddingGemma2 golden package at {output_dir} ({len(manifest['tensors'])} tensors)")
+
+
 def _run_verify(args: argparse.Namespace) -> None:
     manifest = verify_package(args.package_dir)
     print(f"verified golden package at {args.package_dir} ({len(manifest['tensors'])} tensors)")
@@ -784,6 +846,7 @@ def run_cli(argv: list[str]) -> int:
         "generate-audio-dsp": _run_generate_audio_dsp,
         "capture-vision-vit": _run_capture_vision_vit,
         "capture-unified-embedder": _run_capture_unified_embedder,
+        "capture-embeddinggemma2": _run_capture_embeddinggemma2,
         "extract-qat": _run_extract_qat,
         "capture-activations": _run_capture_activations,
         "capture-runner-eval": _run_capture_runner_eval,

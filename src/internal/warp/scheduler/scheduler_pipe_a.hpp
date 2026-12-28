@@ -16,9 +16,13 @@
 #include "warp/speculative/suffix_drafter.hpp"
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -29,6 +33,25 @@
 #include <cuda_runtime_api.h>
 
 namespace warp::scheduler {
+
+enum class PreemptDecodeMode : uint8_t {
+    SegmentedGraph = 0U,
+    MonolithicGraph = 1U,
+    AdaptiveEager = 2U,
+};
+
+struct PreemptConfig {
+    std::atomic<uint32_t>* pipe_b_pending = nullptr;
+    std::atomic<uint64_t>* preempt_yields_out = nullptr;
+    std::atomic<bool>* safe_point_pending = nullptr;
+    std::mutex* yield_mu = nullptr;
+    std::condition_variable* yield_cv = nullptr;
+    std::atomic<uint32_t>* pipe_b_active_models = nullptr;
+    uint32_t p2_quantum_us = 500U;
+    uint32_t decode_graph_segments = 48U;
+    uint32_t pace_depth = 0U;
+    PreemptDecodeMode decode_mode = PreemptDecodeMode::SegmentedGraph;
+};
 
 // Model-agnostic GPU Pipe A continuous-batching scheduler and CUDA Graph executor.
 class SchedulerPipeA final : public PipeAEngineFacade {
@@ -96,6 +119,10 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     [[nodiscard]] speculative::SpeculativeStepStats draft_policy_stats() const noexcept {
         return draft_policy_.stats();
     }
+
+    // < 64 SM intra-layer preemption / Gate D mode control (for tests & benchmarks).
+    void set_preempt_config(PreemptConfig cfg) noexcept;
+    [[nodiscard]] const PreemptConfig& preempt_config() const noexcept { return preempt_cfg_; }
 
   private:
     struct PrivateTag {};
@@ -246,6 +273,28 @@ class SchedulerPipeA final : public PipeAEngineFacade {
                              bool& out_finished, std::vector<PendingFfEnqueue>& out_ff_enqueues);
     void record_llg_cpu_latency(uint64_t latency_ns) noexcept;
 
+    struct CapturedDecodeBucket {
+        std::vector<cudaGraphExec_t> segments;
+    };
+
+    [[nodiscard]] bool cooperative_preempt_enabled() const noexcept;
+    [[nodiscard]] bool use_segmented_decode_graphs() const noexcept;
+    [[nodiscard]] warp_status_t maybe_yield_for_pipe_b(StreamQuiescer::ExecutionGuard& exec_guard,
+                                                       bool& sync_armed);
+    [[nodiscard]] warp_status_t launch_prefill_forward(const PrefillRunArgs& args,
+                                                       uint16_t* norm_out,
+                                                       bool compute_all_norm_rows,
+                                                       StreamQuiescer::ExecutionGuard& exec_guard,
+                                                       bool& sync_armed);
+    [[nodiscard]] warp_status_t launch_decode_forward(const DecodeRunArgs& eager_args,
+                                                      bool& launch_graph_inout, int bucket_rows,
+                                                      StreamQuiescer::ExecutionGuard& exec_guard,
+                                                      bool& sync_armed);
+    [[nodiscard]] warp_status_t launch_lm_head_forward(const uint16_t* d_norm_bf16, int64_t rows,
+                                                       float* d_logits_out,
+                                                       StreamQuiescer::ExecutionGuard& exec_guard,
+                                                       bool& sync_armed);
+
     [[nodiscard]] warp_status_t capture_decode_graph(int bucket_rows);
     [[nodiscard]] warp_status_t upload_stage_async(size_t bytes);
 
@@ -293,7 +342,10 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     bool stream_registered_ = false;
     cudaStream_t mask_copy_stream_ = nullptr;
     bool mask_stream_registered_ = false;
+    bool streams_from_green_ctx_ = false;
     cudaEvent_t mask_ready_event_ = nullptr;
+    std::array<cudaEvent_t, 2U> pace_events_{nullptr, nullptr};
+    PreemptConfig preempt_cfg_{};
 
     int max_bucket_rows_ = 1;
     int max_meta_rows_ = 1;
@@ -330,7 +382,8 @@ class SchedulerPipeA final : public PipeAEngineFacade {
     std::unordered_map<uint64_t, LlgSlotController> pending_llg_;
     std::unordered_set<uint64_t> pending_answer_now_;
     std::unordered_set<uint64_t> pending_cancel_ids_;
-    std::unordered_map<int, cudaGraphExec_t> captured_graphs_;
+    std::unordered_map<int, CapturedDecodeBucket> captured_graphs_;
+    bool graphs_captured_segmented_ = false;
 
     speculative::ForcedVerifyMode forced_verify_mode_ = speculative::ForcedVerifyMode::Normal;
     std::unique_ptr<speculative::SuffixDrafter> suffix_drafter_;

@@ -3,6 +3,7 @@
 #include "attn_softmax.cuh"
 #include "fa2_prefill_core.cuh"
 #include "warp/attn/attn.hpp"
+#include "warp/attn/attn_nonpaged.hpp"
 #include "warp/kernels/pdl.cuh"
 #include "warp/kernels/rope.cuh"
 
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
 namespace warp::attn {
 namespace {
@@ -49,6 +51,16 @@ inline constexpr int kPrepBlockThreads = kPrepWarpsPerBlock * 32;
            is_aligned(tab.hi, 8U);
 }
 
+__device__ __forceinline__ uint2 load_bf16_u2(const __nv_bfloat16* base, int vec_idx,
+                                              bool aligned_8) noexcept {
+    if (aligned_8) {
+        return reinterpret_cast<const uint2*>(base)[vec_idx];
+    }
+    uint2 out{};
+    memcpy(&out, base + (vec_idx * 4), sizeof(out));
+    return out;
+}
+
 __device__ __forceinline__ uint4 load_bf16_u4(const __nv_bfloat16* base, int vec_idx,
                                               bool aligned_16) noexcept {
     if (aligned_16) {
@@ -57,6 +69,41 @@ __device__ __forceinline__ uint4 load_bf16_u4(const __nv_bfloat16* base, int vec
     uint4 out{};
     memcpy(&out, base + (vec_idx * 8), sizeof(out));
     return out;
+}
+
+// Symmetric inclusive bidirectional sliding-window mask: |q_pos - k_pos| <= window_size.
+struct BidirWindowMask {
+    static __host__ __device__ __forceinline__ bool is_valid(int q_pos, int k_pos,
+                                                             int window_size) noexcept {
+        const int diff = q_pos - k_pos;
+        return (diff >= -window_size) && (diff <= window_size);
+    }
+
+    static __host__ __device__ __forceinline__ bool
+    is_tile_fully_unmasked(int q_min, int q_max, int k_tile_start, int k_tile_end,
+                           int window_size) noexcept {
+        const auto w = static_cast<int64_t>(window_size);
+        return (static_cast<int64_t>(k_tile_start) >= (static_cast<int64_t>(q_max) - w)) &&
+               ((static_cast<int64_t>(k_tile_end) - 1LL) <= (static_cast<int64_t>(q_min) + w));
+    }
+};
+
+// On-the-fly FP32 NeoX RoPE cos/sin using 3-part Cody-Waite reduction modulo 2*pi so __sincosf
+// stays on hardware MUFU with 0 B local stack and < 1e-6 rad accuracy across long sequences.
+__device__ __forceinline__ void rope_cos_sin_inline(float pos, int pair_idx,
+                                                    float neg2_log2_theta_over_hd, float& out_cos,
+                                                    float& out_sin) noexcept {
+    constexpr float kInvTwoPi = 0x1.45f306p-3F;
+    constexpr float kTwoPiHi = 0x1.922p+2F;
+    constexpr float kTwoPiMid = -0x1.2b0p-16F;
+    constexpr float kTwoPiLo = 0x1.10b462p-28F;
+    const float inv_freq = exp2f(static_cast<float>(pair_idx) * neg2_log2_theta_over_hd);
+    const float angle = pos * inv_freq;
+    const float k = rintf(angle * kInvTwoPi);
+    float reduced = fmaf(-k, kTwoPiHi, angle);
+    reduced = fmaf(-k, kTwoPiMid, reduced);
+    reduced = fmaf(-k, kTwoPiLo, reduced);
+    __sincosf(reduced, &out_sin, &out_cos);
 }
 
 template <int kHeadDim> struct ContiguousKvLoader {
@@ -148,13 +195,15 @@ template <int kHeadDim> struct ContiguousKvLoader {
     }
 };
 
-template <int kHeadDim, int kMaxSpans, bool kApplyGate, int kUnpaddedHeadDim = kHeadDim>
+template <int kHeadDim, int kMaxSpans, bool kApplyGate, int kUnpaddedHeadDim = kHeadDim,
+          typename MaskPolicy = NoMask>
 __global__ void __launch_bounds__(Fa2PrefillLayout<kHeadDim>::kThreads, kPrefillMinCtas<kHeadDim>)
     fa2_nonpaged_kernel(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                         __nv_bfloat16* out, const __nv_bfloat16* gate, size_t q_row_stride,
                         size_t k_row_stride, size_t v_row_stride, size_t out_row_stride,
                         size_t gate_row_stride, size_t gate_head_stride, int total_q, int total_k,
-                        int group_size, float attn_scale, const AttnNonPagedQTileDesc* d_tiles) {
+                        int group_size, float attn_scale, int window_size,
+                        const AttnNonPagedQTileDesc* d_tiles) {
     warp::kernels::pdl_wait();
 
     const AttnNonPagedQTileDesc desc = d_tiles[blockIdx.x];
@@ -167,7 +216,10 @@ __global__ void __launch_bounds__(Fa2PrefillLayout<kHeadDim>::kThreads, kPrefill
 
     const int q_tile_start = desc.q_row_start;
     const int rem_q = total_q - q_tile_start;
-    const int q_row_end = q_tile_start + ((desc.q_row_count < rem_q) ? desc.q_row_count : rem_q);
+    const int capped_q = (desc.q_row_count < Fa2PrefillLayout<kHeadDim>::kBr)
+                             ? desc.q_row_count
+                             : Fa2PrefillLayout<kHeadDim>::kBr;
+    const int q_row_end = q_tile_start + ((capped_q < rem_q) ? capped_q : rem_q);
 
     int s0_beg = (desc.span0_k_beg > 0) ? desc.span0_k_beg : 0;
     int s0_end = (desc.span0_k_end < total_k) ? desc.span0_k_end : total_k;
@@ -176,6 +228,32 @@ __global__ void __launch_bounds__(Fa2PrefillLayout<kHeadDim>::kThreads, kPrefill
     if constexpr (kMaxSpans == 2) {
         s1_beg = (desc.span1_k_beg > 0) ? desc.span1_k_beg : 0;
         s1_end = (desc.span1_k_end < total_k) ? desc.span1_k_end : total_k;
+    }
+
+    int q_pos_base = 0;
+    int q_min = 0;
+    int q_max = 0;
+    int eff_window = 0;
+    if constexpr (std::is_same_v<MaskPolicy, BidirWindowMask>) {
+        q_pos_base = q_tile_start;
+        q_min = q_tile_start;
+        q_max = q_row_end - 1;
+        eff_window = window_size;
+        if (s0_beg < s0_end) {
+            const auto w64 = static_cast<int64_t>(window_size);
+            const int64_t win_beg = static_cast<int64_t>(q_min) - w64;
+            const int64_t win_end = static_cast<int64_t>(q_max) + w64 + 1LL;
+            if (win_beg > static_cast<int64_t>(s0_beg)) {
+                s0_beg =
+                    (win_beg < static_cast<int64_t>(s0_end)) ? static_cast<int>(win_beg) : s0_end;
+            }
+            if (win_end < static_cast<int64_t>(s0_end)) {
+                s0_end =
+                    (win_end > static_cast<int64_t>(s0_beg)) ? static_cast<int>(win_end) : s0_beg;
+            }
+        }
+    } else {
+        (void)window_size;
     }
 
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -195,9 +273,9 @@ __global__ void __launch_bounds__(Fa2PrefillLayout<kHeadDim>::kThreads, kPrefill
             .gate_row_stride = gate_row_stride,
             .gate_head_stride = gate_head_stride,
         };
-        fa2_prefill_execute_tile<kHeadDim, kMaxSpans, NoMask>(
-            smem_raw, q, q_row_stride, q_tile_start, q_row_end, 0, 0, 0, q_head, 0, attn_scale,
-            s0_beg, s0_end, s1_beg, s1_end, kv_loader, epilogue);
+        fa2_prefill_execute_tile<kHeadDim, kMaxSpans, MaskPolicy>(
+            smem_raw, q, q_row_stride, q_tile_start, q_row_end, q_pos_base, q_min, q_max, q_head,
+            eff_window, attn_scale, s0_beg, s0_end, s1_beg, s1_end, kv_loader, epilogue);
     } else if constexpr (kUnpaddedHeadDim != kHeadDim) {
         (void)gate;
         (void)gate_row_stride;
@@ -206,17 +284,17 @@ __global__ void __launch_bounds__(Fa2PrefillLayout<kHeadDim>::kThreads, kPrefill
             .out = out,
             .out_row_stride = out_row_stride,
         };
-        fa2_prefill_execute_tile<kHeadDim, kMaxSpans, NoMask>(
-            smem_raw, q, q_row_stride, q_tile_start, q_row_end, 0, 0, 0, q_head, 0, attn_scale,
-            s0_beg, s0_end, s1_beg, s1_end, kv_loader, epilogue);
+        fa2_prefill_execute_tile<kHeadDim, kMaxSpans, MaskPolicy>(
+            smem_raw, q, q_row_stride, q_tile_start, q_row_end, q_pos_base, q_min, q_max, q_head,
+            eff_window, attn_scale, s0_beg, s0_end, s1_beg, s1_end, kv_loader, epilogue);
     } else {
         (void)gate;
         (void)gate_row_stride;
         (void)gate_head_stride;
         const PlainStoreEpilogue<kHeadDim> epilogue{.out = out, .out_row_stride = out_row_stride};
-        fa2_prefill_execute_tile<kHeadDim, kMaxSpans, NoMask>(
-            smem_raw, q, q_row_stride, q_tile_start, q_row_end, 0, 0, 0, q_head, 0, attn_scale,
-            s0_beg, s0_end, s1_beg, s1_end, kv_loader, epilogue);
+        fa2_prefill_execute_tile<kHeadDim, kMaxSpans, MaskPolicy>(
+            smem_raw, q, q_row_stride, q_tile_start, q_row_end, q_pos_base, q_min, q_max, q_head,
+            eff_window, attn_scale, s0_beg, s0_end, s1_beg, s1_end, kv_loader, epilogue);
     }
 
     warp::kernels::pdl_launch_dependents();
@@ -333,21 +411,197 @@ __global__ void __launch_bounds__(kPrepBlockThreads) attn_qkv_prep_gated_hd256_k
     warp::kernels::pdl_launch_dependents();
 }
 
+// 1-warp-per-head fused QKV prep for head_dim in {256, 512} (0 B SMEM, 0 B stack):
+//   - Q/K: direct (*w) FP32 RMSNorm + full standard NeoX RoPE across all head_dim / 2 pairs.
+//   - V:   unweighted FP32 RMSNorm.
+//   - Plain pointers (never __restrict__) so loads cannot hoist above pdl_wait().
+template <int kHeadDim>
+__global__ void __launch_bounds__(kPrepBlockThreads)
+    attn_nonpaged_qkv_norm_rope_kernel(const __nv_bfloat16* d_qkv, const __nv_bfloat16* d_q_norm_w,
+                                       const __nv_bfloat16* d_k_norm_w, const int32_t* d_positions,
+                                       __nv_bfloat16* d_q, __nv_bfloat16* d_k, __nv_bfloat16* d_v,
+                                       int64_t total_heads, int n_head, int n_kv, float eps,
+                                       float neg2_log2_theta_over_hd) {
+    static_assert(kHeadDim == 256 || kHeadDim == 512);
+    warp::kernels::pdl_wait();
+
+    const int warp = static_cast<int>(threadIdx.x >> 5U);
+    const int lane = static_cast<int>(threadIdx.x & 31U);
+    const int64_t flat_idx =
+        (static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(kPrepWarpsPerBlock)) + warp;
+
+    if (flat_idx < total_heads) {
+        const int heads_per_row = n_head + (2 * n_kv);
+        const auto row = static_cast<size_t>(flat_idx / static_cast<int64_t>(heads_per_row));
+        const int slot = static_cast<int>(flat_idx - (static_cast<int64_t>(row) * heads_per_row));
+
+        const size_t src_off =
+            ((row * static_cast<size_t>(heads_per_row)) + static_cast<size_t>(slot)) *
+            static_cast<size_t>(kHeadDim);
+        const __nv_bfloat16* const src_ptr = d_qkv + src_off;
+
+        const bool is_q = (slot < n_head);
+        const bool is_k = (!is_q) && (slot < (n_head + n_kv));
+
+        __nv_bfloat16* dst_ptr = nullptr;
+        const __nv_bfloat16* w_ptr = nullptr;
+        if (is_q) {
+            dst_ptr = d_q + (((row * static_cast<size_t>(n_head)) + static_cast<size_t>(slot)) *
+                             static_cast<size_t>(kHeadDim));
+            w_ptr = d_q_norm_w;
+        } else if (is_k) {
+            const auto kv_h = static_cast<size_t>(slot - n_head);
+            dst_ptr =
+                d_k + (((row * static_cast<size_t>(n_kv)) + kv_h) * static_cast<size_t>(kHeadDim));
+            w_ptr = d_k_norm_w;
+        } else {
+            const auto kv_h = static_cast<size_t>(slot - n_head - n_kv);
+            dst_ptr =
+                d_v + (((row * static_cast<size_t>(n_kv)) + kv_h) * static_cast<size_t>(kHeadDim));
+        }
+
+        constexpr int kPairsPerLane = kHeadDim / 64;
+        constexpr int kU32PerHalf = kPairsPerLane / 2;
+        constexpr int kHalfDim = kHeadDim / 2;
+
+        uint32_t raw_lo[kU32PerHalf];
+        uint32_t raw_hi[kU32PerHalf];
+        if constexpr (kHeadDim == 256) {
+            const uint2 v_lo = reinterpret_cast<const uint2*>(src_ptr)[lane];
+            const uint2 v_hi = reinterpret_cast<const uint2*>(src_ptr + kHalfDim)[lane];
+            raw_lo[0] = v_lo.x;
+            raw_lo[1] = v_lo.y;
+            raw_hi[0] = v_hi.x;
+            raw_hi[1] = v_hi.y;
+        } else {
+            const uint4 v_lo = reinterpret_cast<const uint4*>(src_ptr)[lane];
+            const uint4 v_hi = reinterpret_cast<const uint4*>(src_ptr + kHalfDim)[lane];
+            raw_lo[0] = v_lo.x;
+            raw_lo[1] = v_lo.y;
+            raw_lo[2] = v_lo.z;
+            raw_lo[3] = v_lo.w;
+            raw_hi[0] = v_hi.x;
+            raw_hi[1] = v_hi.y;
+            raw_hi[2] = v_hi.z;
+            raw_hi[3] = v_hi.w;
+        }
+
+        float x_lo[kPairsPerLane];
+        float x_hi[kPairsPerLane];
+        float ss = 0.0F;
+#pragma unroll
+        for (int p = 0; p < kU32PerHalf; ++p) {
+            const float2 fl = unpack_bf16x2_to_f32(raw_lo[p]);
+            const float2 fh = unpack_bf16x2_to_f32(raw_hi[p]);
+            x_lo[2 * p] = fl.x;
+            x_lo[(2 * p) + 1] = fl.y;
+            x_hi[2 * p] = fh.x;
+            x_hi[(2 * p) + 1] = fh.y;
+            ss = fmaf(fl.x, fl.x, fmaf(fl.y, fl.y, fmaf(fh.x, fh.x, fmaf(fh.y, fh.y, ss))));
+        }
+
+        const float total_ss = warp_reduce_sum_32(ss);
+        const float inv_rms = 1.0F / sqrtf((total_ss / static_cast<float>(kHeadDim)) + eps);
+
+        if (w_ptr != nullptr) {
+            uint32_t w_lo_bits[kU32PerHalf];
+            uint32_t w_hi_bits[kU32PerHalf];
+            if constexpr (kHeadDim == 256) {
+                const bool aligned_8 = (reinterpret_cast<uintptr_t>(w_ptr) & 7U) == 0U;
+                const uint2 wl = load_bf16_u2(w_ptr, lane, aligned_8);
+                const uint2 wh = load_bf16_u2(w_ptr + kHalfDim, lane, aligned_8);
+                w_lo_bits[0] = wl.x;
+                w_lo_bits[1] = wl.y;
+                w_hi_bits[0] = wh.x;
+                w_hi_bits[1] = wh.y;
+            } else {
+                const bool aligned_16 = (reinterpret_cast<uintptr_t>(w_ptr) & 15U) == 0U;
+                const uint4 wl = load_bf16_u4(w_ptr, lane, aligned_16);
+                const uint4 wh = load_bf16_u4(w_ptr + kHalfDim, lane, aligned_16);
+                w_lo_bits[0] = wl.x;
+                w_lo_bits[1] = wl.y;
+                w_lo_bits[2] = wl.z;
+                w_lo_bits[3] = wl.w;
+                w_hi_bits[0] = wh.x;
+                w_hi_bits[1] = wh.y;
+                w_hi_bits[2] = wh.z;
+                w_hi_bits[3] = wh.w;
+            }
+
+            const float pos_f = static_cast<float>(d_positions[row]);
+            const int pair_base = lane * kPairsPerLane;
+#pragma unroll
+            for (int p = 0; p < kU32PerHalf; ++p) {
+                const float2 wl = unpack_bf16x2_to_f32(w_lo_bits[p]);
+                const float2 wh = unpack_bf16x2_to_f32(w_hi_bits[p]);
+                const float a0 = (x_lo[2 * p] * inv_rms) * wl.x;
+                const float a1 = (x_lo[(2 * p) + 1] * inv_rms) * wl.y;
+                const float b0 = (x_hi[2 * p] * inv_rms) * wh.x;
+                const float b1 = (x_hi[(2 * p) + 1] * inv_rms) * wh.y;
+
+                float c0 = 1.0F;
+                float s0 = 0.0F;
+                float c1 = 1.0F;
+                float s1 = 0.0F;
+                rope_cos_sin_inline(pos_f, pair_base + (2 * p), neg2_log2_theta_over_hd, c0, s0);
+                rope_cos_sin_inline(pos_f, pair_base + (2 * p) + 1, neg2_log2_theta_over_hd, c1,
+                                    s1);
+
+                float y_lo0 = 0.0F;
+                float y_hi0 = 0.0F;
+                float y_lo1 = 0.0F;
+                float y_hi1 = 0.0F;
+                warp::kernels::rope_rotate_neox_f32(a0, b0, c0, s0, y_lo0, y_hi0);
+                warp::kernels::rope_rotate_neox_f32(a1, b1, c1, s1, y_lo1, y_hi1);
+                raw_lo[p] = pack_bf16x2_from_f32(y_lo0, y_lo1);
+                raw_hi[p] = pack_bf16x2_from_f32(y_hi0, y_hi1);
+            }
+        } else {
+#pragma unroll
+            for (int p = 0; p < kU32PerHalf; ++p) {
+                raw_lo[p] =
+                    pack_bf16x2_from_f32(x_lo[2 * p] * inv_rms, x_lo[(2 * p) + 1] * inv_rms);
+                raw_hi[p] =
+                    pack_bf16x2_from_f32(x_hi[2 * p] * inv_rms, x_hi[(2 * p) + 1] * inv_rms);
+            }
+        }
+
+        if constexpr (kHeadDim == 256) {
+            reinterpret_cast<uint2*>(dst_ptr)[lane] = make_uint2(raw_lo[0], raw_lo[1]);
+            reinterpret_cast<uint2*>(dst_ptr + kHalfDim)[lane] = make_uint2(raw_hi[0], raw_hi[1]);
+        } else {
+            reinterpret_cast<uint4*>(dst_ptr)[lane] =
+                make_uint4(raw_lo[0], raw_lo[1], raw_lo[2], raw_lo[3]);
+            reinterpret_cast<uint4*>(dst_ptr + kHalfDim)[lane] =
+                make_uint4(raw_hi[0], raw_hi[1], raw_hi[2], raw_hi[3]);
+        }
+    }
+
+    warp::kernels::pdl_launch_dependents();
+}
+
 template <int kHeadDim, int kMaxSpans>
 [[nodiscard]] warp_status_t prepare_nonpaged_hd_kernels() noexcept {
     constexpr size_t kSmem = Fa2PrefillLayout<kHeadDim>::kTotalBytes;
     if (const warp_status_t st = warp::kernels::prepare_dynamic_smem(
-            fa2_nonpaged_kernel<kHeadDim, kMaxSpans, false, kHeadDim>, kSmem);
+            fa2_nonpaged_kernel<kHeadDim, kMaxSpans, false, kHeadDim, NoMask>, kSmem);
         st != WARP_OK) {
         return st;
     }
+    if constexpr (kMaxSpans == 1) {
+        if (const warp_status_t st = warp::kernels::prepare_dynamic_smem(
+                fa2_nonpaged_kernel<kHeadDim, 1, false, kHeadDim, BidirWindowMask>, kSmem);
+            st != WARP_OK) {
+            return st;
+        }
+    }
     if constexpr (kHeadDim == 80) {
-        return warp::kernels::prepare_dynamic_smem(fa2_nonpaged_kernel<80, kMaxSpans, false, 72>,
-                                                   kSmem);
+        return warp::kernels::prepare_dynamic_smem(
+            fa2_nonpaged_kernel<80, kMaxSpans, false, 72, NoMask>, kSmem);
     }
     if constexpr (kHeadDim == 256) {
-        return warp::kernels::prepare_dynamic_smem(fa2_nonpaged_kernel<256, kMaxSpans, true, 256>,
-                                                   kSmem);
+        return warp::kernels::prepare_dynamic_smem(
+            fa2_nonpaged_kernel<256, kMaxSpans, true, 256, NoMask>, kSmem);
     }
     return WARP_OK;
 }
@@ -367,10 +621,11 @@ template <int kMaxSpans>
 }
 
 template <int kHeadDim, int kMaxSpans>
-[[nodiscard]] warp_status_t
-dispatch_nonpaged_hd(const AttnNonPagedParams& params, size_t q_stride, size_t k_stride,
-                     size_t v_stride, size_t out_stride, size_t gate_row_stride,
-                     size_t gate_head_stride, cudaStream_t stream) noexcept {
+[[nodiscard]] warp_status_t dispatch_nonpaged_hd(const AttnNonPagedParams& params, size_t q_stride,
+                                                 size_t k_stride, size_t v_stride,
+                                                 size_t out_stride, size_t gate_row_stride,
+                                                 size_t gate_head_stride, int32_t eff_window_size,
+                                                 cudaStream_t stream) noexcept {
     using L = Fa2PrefillLayout<kHeadDim>;
     const dim3 grid(static_cast<uint32_t>(params.num_q_tiles),
                     static_cast<uint32_t>(params.cfg.n_head));
@@ -379,47 +634,60 @@ dispatch_nonpaged_hd(const AttnNonPagedParams& params, size_t q_stride, size_t k
     const AttnNonPagedQTileDesc* const tiles_ptr =
         params.d_tiles + static_cast<size_t>(params.tile_offset);
 
+    if constexpr (kMaxSpans == 1) {
+        if (eff_window_size > 0) {
+            return warp::kernels::launch_pdl(
+                fa2_nonpaged_kernel<kHeadDim, 1, false, kHeadDim, BidirWindowMask>, grid, block,
+                L::kTotalBytes, stream, params.q, params.k, params.v, params.out, params.gate,
+                q_stride, k_stride, v_stride, out_stride, gate_row_stride, gate_head_stride,
+                params.total_q, params.total_k, group_size, params.cfg.attn_scale, eff_window_size,
+                tiles_ptr);
+        }
+    }
     if constexpr (kHeadDim == 256) {
         if (params.gate != nullptr) {
             return warp::kernels::launch_pdl(
-                fa2_nonpaged_kernel<256, kMaxSpans, true, 256>, grid, block, L::kTotalBytes, stream,
-                params.q, params.k, params.v, params.out, params.gate, q_stride, k_stride, v_stride,
-                out_stride, gate_row_stride, gate_head_stride, params.total_q, params.total_k,
-                group_size, params.cfg.attn_scale, tiles_ptr);
+                fa2_nonpaged_kernel<256, kMaxSpans, true, 256, NoMask>, grid, block, L::kTotalBytes,
+                stream, params.q, params.k, params.v, params.out, params.gate, q_stride, k_stride,
+                v_stride, out_stride, gate_row_stride, gate_head_stride, params.total_q,
+                params.total_k, group_size, params.cfg.attn_scale, 0, tiles_ptr);
         }
     }
     if constexpr (kHeadDim == 80) {
         if (params.unpadded_head_dim == 72) {
             return warp::kernels::launch_pdl(
-                fa2_nonpaged_kernel<80, kMaxSpans, false, 72>, grid, block, L::kTotalBytes, stream,
-                params.q, params.k, params.v, params.out, params.gate, q_stride, k_stride, v_stride,
-                out_stride, gate_row_stride, gate_head_stride, params.total_q, params.total_k,
-                group_size, params.cfg.attn_scale, tiles_ptr);
+                fa2_nonpaged_kernel<80, kMaxSpans, false, 72, NoMask>, grid, block, L::kTotalBytes,
+                stream, params.q, params.k, params.v, params.out, params.gate, q_stride, k_stride,
+                v_stride, out_stride, gate_row_stride, gate_head_stride, params.total_q,
+                params.total_k, group_size, params.cfg.attn_scale, 0, tiles_ptr);
         }
     }
     return warp::kernels::launch_pdl(
-        fa2_nonpaged_kernel<kHeadDim, kMaxSpans, false, kHeadDim>, grid, block, L::kTotalBytes,
-        stream, params.q, params.k, params.v, params.out, params.gate, q_stride, k_stride, v_stride,
-        out_stride, gate_row_stride, gate_head_stride, params.total_q, params.total_k, group_size,
-        params.cfg.attn_scale, tiles_ptr);
+        fa2_nonpaged_kernel<kHeadDim, kMaxSpans, false, kHeadDim, NoMask>, grid, block,
+        L::kTotalBytes, stream, params.q, params.k, params.v, params.out, params.gate, q_stride,
+        k_stride, v_stride, out_stride, gate_row_stride, gate_head_stride, params.total_q,
+        params.total_k, group_size, params.cfg.attn_scale, 0, tiles_ptr);
 }
 
 template <int kMaxSpans>
 [[nodiscard]] warp_status_t
 dispatch_nonpaged_span(const AttnNonPagedParams& params, size_t q_stride, size_t k_stride,
                        size_t v_stride, size_t out_stride, size_t gate_row_stride,
-                       size_t gate_head_stride, cudaStream_t stream) noexcept {
+                       size_t gate_head_stride, int32_t eff_window_size,
+                       cudaStream_t stream) noexcept {
     switch (params.cfg.head_dim) {
     case 64:
         return dispatch_nonpaged_hd<64, kMaxSpans>(params, q_stride, k_stride, v_stride, out_stride,
-                                                   gate_row_stride, gate_head_stride, stream);
+                                                   gate_row_stride, gate_head_stride,
+                                                   eff_window_size, stream);
     case 80:
         return dispatch_nonpaged_hd<80, kMaxSpans>(params, q_stride, k_stride, v_stride, out_stride,
-                                                   gate_row_stride, gate_head_stride, stream);
+                                                   gate_row_stride, gate_head_stride,
+                                                   eff_window_size, stream);
     case 256:
         return dispatch_nonpaged_hd<256, kMaxSpans>(params, q_stride, k_stride, v_stride,
                                                     out_stride, gate_row_stride, gate_head_stride,
-                                                    stream);
+                                                    eff_window_size, stream);
     default:
         return WARP_ERR_INVALID_ARG;
     }
@@ -432,10 +700,69 @@ warp_status_t attn_nonpaged_prepare(const AttnNonPagedConfig& cfg) noexcept {
         !is_supported_phase11_nonpaged_head_dim(cfg.head_dim)) {
         return WARP_ERR_INVALID_ARG;
     }
+    if (cfg.head_dim == kAttnSplitDHeadDim) {
+        if (cfg.mask != AttnNonPagedMask::BidirectionalVarlen) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return detail::prepare_nonpaged_split_d_hd512_kernels();
+    }
     if (cfg.mask == AttnNonPagedMask::IsolatedQuestions) {
+        if (cfg.window_size > 0) {
+            return WARP_ERR_INVALID_ARG;
+        }
         return prepare_nonpaged_span_kernels<2>(cfg.head_dim);
     }
     return prepare_nonpaged_span_kernels<1>(cfg.head_dim);
+}
+
+warp_status_t attn_qkv_norm_rope_nonpaged_bf16(const AttnNonPagedQkvNormRopeParams& params,
+                                               cudaStream_t stream) noexcept {
+    if ((params.head_dim != 256 && params.head_dim != kAttnSplitDHeadDim) ||
+        params.total_tokens <= 0 || params.n_head <= 0 || params.n_kv <= 0 ||
+        (params.n_head % params.n_kv) != 0 || (params.n_head / params.n_kv) > kAttnMaxGroupSize ||
+        !std::isfinite(params.rope_theta) || params.rope_theta <= 0.0F ||
+        !std::isfinite(params.eps) || params.eps < 0.0F) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (params.d_qkv == nullptr || params.d_q_norm_w == nullptr || params.d_k_norm_w == nullptr ||
+        params.d_positions == nullptr || params.d_q == nullptr || params.d_k == nullptr ||
+        params.d_v == nullptr) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (!is_aligned(params.d_qkv, 16U) || !is_aligned(params.d_q, 16U) ||
+        !is_aligned(params.d_k, 16U) || !is_aligned(params.d_v, 16U) ||
+        !is_aligned(params.d_q_norm_w, alignof(__nv_bfloat16)) ||
+        !is_aligned(params.d_k_norm_w, alignof(__nv_bfloat16)) ||
+        !is_aligned(params.d_positions, alignof(int32_t))) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    const int heads_per_row = params.n_head + (2 * params.n_kv);
+    const int64_t total_heads =
+        static_cast<int64_t>(params.total_tokens) * static_cast<int64_t>(heads_per_row);
+    const int64_t num_blocks = ((total_heads - 1LL) / kPrepWarpsPerBlock) + 1LL;
+    if (num_blocks > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    const auto neg2_log2_theta_over_hd =
+        static_cast<float>((-2.0 * std::log2(static_cast<double>(params.rope_theta))) /
+                           static_cast<double>(params.head_dim));
+    const dim3 grid(static_cast<uint32_t>(num_blocks));
+    const dim3 block(static_cast<uint32_t>(kPrepBlockThreads));
+
+    if (params.head_dim == 256) {
+        return warp::kernels::launch_pdl(attn_nonpaged_qkv_norm_rope_kernel<256>, grid, block, 0U,
+                                         stream, params.d_qkv, params.d_q_norm_w, params.d_k_norm_w,
+                                         params.d_positions, params.d_q, params.d_k, params.d_v,
+                                         total_heads, params.n_head, params.n_kv, params.eps,
+                                         neg2_log2_theta_over_hd);
+    }
+    return warp::kernels::launch_pdl(attn_nonpaged_qkv_norm_rope_kernel<kAttnSplitDHeadDim>, grid,
+                                     block, 0U, stream, params.d_qkv, params.d_q_norm_w,
+                                     params.d_k_norm_w, params.d_positions, params.d_q, params.d_k,
+                                     params.d_v, total_heads, params.n_head, params.n_kv,
+                                     params.eps, neg2_log2_theta_over_hd);
 }
 
 warp_status_t attn_qkv_prep_gated_bf16(const AttnNonPagedQkvPrepParams& params,
@@ -550,12 +877,33 @@ warp_status_t attn_nonpaged_bf16(const AttnNonPagedParams& params, cudaStream_t 
         }
     }
 
+    if (params.window_size < 0 || (params.window_size > 0 && params.cfg.window_size > 0 &&
+                                   params.window_size != params.cfg.window_size)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    const int32_t eff_window_size =
+        (params.window_size > 0) ? params.window_size : params.cfg.window_size;
+    if (eff_window_size > 0 &&
+        (params.cfg.mask != AttnNonPagedMask::BidirectionalVarlen || params.gate != nullptr ||
+         params.total_q != params.total_k ||
+         (params.unpadded_head_dim != 0 && params.unpadded_head_dim != params.cfg.head_dim))) {
+        return WARP_ERR_INVALID_ARG;
+    }
+
+    if (params.cfg.head_dim == kAttnSplitDHeadDim) {
+        if (params.cfg.mask != AttnNonPagedMask::BidirectionalVarlen || params.gate != nullptr) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return detail::launch_nonpaged_split_d_hd512(params, q_stride, k_stride, v_stride,
+                                                     out_stride, eff_window_size, stream);
+    }
+
     if (params.cfg.mask == AttnNonPagedMask::IsolatedQuestions) {
         return dispatch_nonpaged_span<2>(params, q_stride, k_stride, v_stride, out_stride,
-                                         gate_row_stride, gate_head_stride, stream);
+                                         gate_row_stride, gate_head_stride, 0, stream);
     }
     return dispatch_nonpaged_span<1>(params, q_stride, k_stride, v_stride, out_stride,
-                                     gate_row_stride, gate_head_stride, stream);
+                                     gate_row_stride, gate_head_stride, eff_window_size, stream);
 }
 
 } // namespace warp::attn

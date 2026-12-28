@@ -737,6 +737,7 @@ void benchmark_lm_head_mxfp8(const Int4BenchEnv& env, const WarpFile& file,
     TierBudget budget{};
     budget.cublaslt_workspaces_bytes = env.ctx.probe_res.cublaslt_workspaces_bytes;
     budget.green_ctx_enabled = (env.ctx.probe_res.green_ctx_enabled != 0U);
+    budget.green_ctx_p0_sms = env.ctx.probe_res.green_ctx_p0_sms;
     const CublasLtWorkspaceLayout ws_layout = derive_cublaslt_workspace_layout(budget);
     const ScopedDeviceMem workspace(static_cast<size_t>(ws_layout.per_workspace_bytes));
 

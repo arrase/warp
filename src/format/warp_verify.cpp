@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -556,7 +557,16 @@ void verify_meta_drafter(const nlohmann::json& doc, std::span<const SectionEntry
 struct VerifiedVisionMeta {
     uint64_t num_layers = 0ULL;
     uint64_t non_layer_bytes = 0ULL;
+    uint64_t position_embedding_size = 0ULL;
     bool standardize = false;
+    std::vector<uint64_t> layer_offsets;
+    std::vector<uint64_t> layer_sizes;
+};
+
+struct VerifiedAudioMeta {
+    uint64_t num_layers = 0ULL;
+    uint64_t non_layer_bytes = 0ULL;
+    bool use_clipped_linears = true;
     std::vector<uint64_t> layer_offsets;
     std::vector<uint64_t> layer_sizes;
 };
@@ -625,12 +635,13 @@ void verify_meta_vision_absent(const nlohmann::json& doc, std::vector<std::strin
 
 void verify_meta_audio_absent(const nlohmann::json& doc, std::vector<std::string>& errors) {
     if (const auto aud_it = doc.find("audio_config"); aud_it != doc.end() && !aud_it->is_null()) {
-        errors.emplace_back(
-            "meta section contains 'audio_config' metadata without a 'gemma4_unified' section");
+        errors.emplace_back("meta section contains 'audio_config' metadata without an 'audio' or "
+                            "'gemma4_unified' section");
     }
     if (has_capability_true(doc, "audio")) {
         errors.emplace_back(
-            "meta section capabilities.audio is true without a 'gemma4_unified' section");
+            "meta section capabilities.audio is true without an 'audio' or 'gemma4_unified' "
+            "section");
     }
 }
 
@@ -778,21 +789,22 @@ void verify_meta_gemma4_unified(const nlohmann::json& doc,
     }
 }
 
-void verify_meta_vision_slabs(const nlohmann::json& vc, uint64_t section_size, uint64_t num_layers,
-                              uint64_t non_layer_bytes, uint64_t recorded_max_layer_bytes,
-                              VerifiedVisionMeta& parsed, std::vector<std::string>& errors) {
-    const auto offs_it = vc.find("layer_offsets");
-    const auto sizes_it = vc.find("layer_sizes");
-    if (offs_it == vc.end() || !offs_it->is_array() || offs_it->size() != num_layers ||
-        sizes_it == vc.end() || !sizes_it->is_array() || sizes_it->size() != num_layers) {
-        errors.push_back(std::format(
-            "meta section vision_config.layer_offsets and layer_sizes must be arrays of length {}",
-            num_layers));
+void verify_meta_slab_array(const nlohmann::json& obj, std::string_view cfg_name,
+                            uint64_t section_size, uint64_t num_layers, uint64_t non_layer_bytes,
+                            uint64_t recorded_max_layer_bytes, std::vector<uint64_t>& out_offsets,
+                            std::vector<uint64_t>& out_sizes, std::vector<std::string>& errors) {
+    const auto offs_it = obj.find("layer_offsets");
+    const auto sizes_it = obj.find("layer_sizes");
+    if (offs_it == obj.end() || !offs_it->is_array() || offs_it->size() != num_layers ||
+        sizes_it == obj.end() || !sizes_it->is_array() || sizes_it->size() != num_layers) {
+        errors.push_back(
+            std::format("meta section {}.layer_offsets and layer_sizes must be arrays of length {}",
+                        cfg_name, num_layers));
         return;
     }
 
-    parsed.layer_offsets.reserve(static_cast<size_t>(num_layers));
-    parsed.layer_sizes.reserve(static_cast<size_t>(num_layers));
+    out_offsets.reserve(static_cast<size_t>(num_layers));
+    out_sizes.reserve(static_cast<size_t>(num_layers));
     uint64_t prev_end = non_layer_bytes;
     uint64_t computed_max = 0ULL;
     for (size_t i = 0; i < static_cast<size_t>(num_layers); ++i) {
@@ -800,33 +812,159 @@ void verify_meta_vision_slabs(const nlohmann::json& vc, uint64_t section_size, u
         uint64_t sz = 0ULL;
         if (!parse_u64((*offs_it)[i], off) || !parse_u64((*sizes_it)[i], sz) || sz == 0ULL) {
             errors.push_back(std::format(
-                "meta section vision_config layer {} must have valid non-negative offset and "
-                "positive size",
-                i));
+                "meta section {} layer {} must have valid non-negative offset and positive size",
+                cfg_name, i));
             return;
         }
         if ((off % kWarpPlaneAlign) != 0ULL || (sz % kWarpPlaneAlign) != 0ULL) {
             errors.push_back(std::format(
-                "meta section vision_config layer {} offset/size must be 256-byte aligned", i));
+                "meta section {} layer {} offset/size must be 256-byte aligned", cfg_name, i));
             return;
         }
         if (off < prev_end || off > section_size || sz > section_size - off) {
             errors.push_back(std::format(
-                "meta section vision_config layer {} slab [{}, {}) is out of bounds or overlapping "
+                "meta section {} layer {} slab [{}, {}) is out of bounds or overlapping "
                 "(section size {})",
-                i, off, off + sz, section_size));
+                cfg_name, i, off, off + sz, section_size));
             return;
         }
-        parsed.layer_offsets.push_back(off);
-        parsed.layer_sizes.push_back(sz);
+        out_offsets.push_back(off);
+        out_sizes.push_back(sz);
         prev_end = off + sz;
         computed_max = std::max(computed_max, sz);
     }
     if (computed_max == 0ULL || computed_max != recorded_max_layer_bytes) {
-        errors.push_back(std::format(
-            "meta section vision_config.max_layer_bytes ({}) does not match max(layer_sizes) ({})",
-            recorded_max_layer_bytes, computed_max));
+        errors.push_back(
+            std::format("meta section {}.max_layer_bytes ({}) does not match max(layer_sizes) ({})",
+                        cfg_name, recorded_max_layer_bytes, computed_max));
     }
+}
+
+void verify_meta_audio(const nlohmann::json& doc, const SectionEntry& audio_sec,
+                       std::optional<VerifiedAudioMeta>& out_audio_meta,
+                       std::vector<std::string>& errors) {
+    if (!has_capability_true(doc, "audio")) {
+        errors.emplace_back(
+            "meta section capabilities.audio must be true when 'audio' section is present");
+    }
+    if (!has_modality(doc, "audio")) {
+        errors.emplace_back(
+            "meta section modalities must include 'audio' when 'audio' section is present");
+    }
+
+    const auto ac_it = doc.find("audio_config");
+    if (ac_it == doc.end() || !ac_it->is_object()) {
+        errors.emplace_back(
+            "meta section 'audio_config' must be a JSON object when 'audio' section is present");
+        return;
+    }
+    const nlohmann::json& ac = *ac_it;
+
+    if (const auto kind_it = ac.find("kind"); kind_it == ac.end() || !kind_it->is_string() ||
+                                              kind_it->get_ref<const std::string&>() != "mel128") {
+        errors.emplace_back("meta section audio_config.kind must be 'mel128'");
+    }
+
+    constexpr std::array<std::string_view, 16> kPosU64Keys = {
+        "num_layers",
+        "hidden_size",
+        "num_heads",
+        "head_dim",
+        "intermediate_size",
+        "output_proj_dims",
+        "audio_out_dim",
+        "conv_kernel_size",
+        "attention_chunk_size",
+        "attention_context_left",
+        "sampling_rate",
+        "max_samples_16k",
+        "max_soft_tokens",
+        "audio_ms_per_token",
+        "non_layer_bytes",
+        "max_layer_bytes",
+    };
+    bool dims_ok = true;
+    for (const std::string_view key : kPosU64Keys) {
+        if (!has_valid_u64(ac, key, true)) {
+            errors.push_back(
+                std::format("meta section audio_config.{} must be a positive integer", key));
+            dims_ok = false;
+        }
+    }
+    for (const std::string_view key :
+         {"attention_context_right", "boa_token_id", "audio_token_id", "eoa_token_id"}) {
+        if (!has_valid_u64(ac, key, false)) {
+            errors.push_back(
+                std::format("meta section audio_config.{} must be a non-negative integer", key));
+        }
+    }
+    for (const std::string_view key :
+         {"attention_logit_cap", "gradient_clipping", "residual_weight", "rms_norm_eps"}) {
+        if (!has_valid_positive_f64(ac, key)) {
+            errors.push_back(
+                std::format("meta section audio_config.{} must be a finite positive number", key));
+        }
+    }
+    if (const auto inv_it = ac.find("attention_invalid_logits_value");
+        inv_it == ac.end() || inv_it->is_boolean() || !inv_it->is_number() ||
+        !std::isfinite(inv_it->get<double>())) {
+        errors.emplace_back(
+            "meta section audio_config.attention_invalid_logits_value must be a finite number");
+    }
+    if (const auto sc_it = ac.find("subsampling_conv_channels");
+        sc_it == ac.end() || !sc_it->is_array() || sc_it->size() != 2U) {
+        errors.emplace_back(
+            "meta section audio_config.subsampling_conv_channels must be a 2-element array");
+    } else {
+        for (size_t i = 0U; i < 2U; ++i) {
+            uint64_t ch = 0ULL;
+            if (!parse_u64((*sc_it)[i], ch) || ch == 0ULL) {
+                errors.push_back(std::format(
+                    "meta section audio_config.subsampling_conv_channels[{}] must be positive", i));
+            }
+        }
+    }
+    const auto clip_it = ac.find("use_clipped_linears");
+    const bool clip_ok = clip_it != ac.end() && clip_it->is_boolean() && clip_it->get<bool>();
+    if (!clip_ok) {
+        errors.emplace_back("meta section audio_config.use_clipped_linears must be true");
+    }
+    if (!dims_ok || !clip_ok) {
+        return;
+    }
+
+    uint64_t num_layers = 0ULL;
+    uint64_t non_layer_bytes = 0ULL;
+    uint64_t max_layer_bytes = 0ULL;
+    (void)parse_u64(ac.at("num_layers"), num_layers);
+    (void)parse_u64(ac.at("non_layer_bytes"), non_layer_bytes);
+    (void)parse_u64(ac.at("max_layer_bytes"), max_layer_bytes);
+    if ((non_layer_bytes % kWarpPlaneAlign) != 0ULL || non_layer_bytes > audio_sec.size) {
+        errors.push_back(std::format(
+            "meta section audio_config.non_layer_bytes ({}) must be 256-byte aligned and <= "
+            "audio section size ({})",
+            non_layer_bytes, audio_sec.size));
+        return;
+    }
+
+    VerifiedAudioMeta parsed;
+    parsed.num_layers = num_layers;
+    parsed.non_layer_bytes = non_layer_bytes;
+    parsed.use_clipped_linears = true;
+    const size_t prev_err_count = errors.size();
+    verify_meta_slab_array(ac, "audio_config", audio_sec.size, num_layers, non_layer_bytes,
+                           max_layer_bytes, parsed.layer_offsets, parsed.layer_sizes, errors);
+    if (errors.size() == prev_err_count) {
+        out_audio_meta = std::move(parsed);
+    }
+}
+
+void verify_meta_vision_slabs(const nlohmann::json& vc, uint64_t section_size, uint64_t num_layers,
+                              uint64_t non_layer_bytes, uint64_t recorded_max_layer_bytes,
+                              VerifiedVisionMeta& parsed, std::vector<std::string>& errors) {
+    verify_meta_slab_array(vc, "vision_config", section_size, num_layers, non_layer_bytes,
+                           recorded_max_layer_bytes, parsed.layer_offsets, parsed.layer_sizes,
+                           errors);
 }
 
 void verify_meta_vision_capability_and_modality(const nlohmann::json& doc,
@@ -887,23 +1025,33 @@ bool verify_meta_vision_config_scalars(const nlohmann::json& vc, std::vector<std
     return dims_ok && std_ok && fused_ok;
 }
 
-// Validates optional vision/audio metadata against either 'vision' (Gemma4ViT) or
-// 'gemma4_unified' (UnifiedEmbedder), rejecting files that contain both.
+// Validates optional vision/audio metadata against 'vision'/'audio' or
+// 'gemma4_unified' (UnifiedEmbedder), rejecting files that mix them.
 void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry> active_sections,
                         std::optional<VerifiedVisionMeta>& out_vision_meta,
+                        std::optional<VerifiedAudioMeta>& out_audio_meta,
                         std::optional<VerifiedGemma4UnifiedMeta>& out_unified_meta,
                         std::vector<std::string>& errors) {
     const SectionEntry* vision_sec = find_active_section(active_sections, kSectionVision);
+    const SectionEntry* audio_sec = find_active_section(active_sections, kSectionAudio);
     const SectionEntry* unified_sec = find_active_section(active_sections, kSectionGemma4Unified);
     if (vision_sec != nullptr && unified_sec != nullptr) {
         errors.emplace_back("file cannot contain both 'vision' and 'gemma4_unified' sections");
+        return;
+    }
+    if (audio_sec != nullptr && unified_sec != nullptr) {
+        errors.emplace_back("file cannot contain both 'audio' and 'gemma4_unified' sections");
         return;
     }
     if (unified_sec != nullptr) {
         verify_meta_gemma4_unified(doc, out_unified_meta, errors);
         return;
     }
-    verify_meta_audio_absent(doc, errors);
+    if (audio_sec == nullptr) {
+        verify_meta_audio_absent(doc, errors);
+    } else {
+        verify_meta_audio(doc, *audio_sec, out_audio_meta, errors);
+    }
     if (vision_sec == nullptr) {
         verify_meta_vision_absent(doc, errors);
         return;
@@ -924,6 +1072,16 @@ void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry>
         return;
     }
 
+    uint64_t pos_emb_size = 0ULL;
+    if (const auto pos_it = vc.find("position_embedding_size");
+        pos_it != vc.end() && !pos_it->is_null()) {
+        if (!parse_u64(*pos_it, pos_emb_size) || pos_emb_size == 0ULL) {
+            errors.emplace_back(
+                "meta section vision_config.position_embedding_size must be a positive integer");
+            return;
+        }
+    }
+
     uint64_t num_layers = 0ULL;
     uint64_t non_layer_bytes = 0ULL;
     uint64_t max_layer_bytes = 0ULL;
@@ -941,6 +1099,7 @@ void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry>
     VerifiedVisionMeta parsed;
     parsed.num_layers = num_layers;
     parsed.non_layer_bytes = non_layer_bytes;
+    parsed.position_embedding_size = pos_emb_size;
     parsed.standardize = standardize;
     const size_t prev_err_count = errors.size();
     verify_meta_vision_slabs(vc, vision_sec->size, num_layers, non_layer_bytes, max_layer_bytes,
@@ -953,6 +1112,7 @@ void verify_meta_vision(const nlohmann::json& doc, std::span<const SectionEntry>
 struct VerifiedMetaOutputs {
     std::optional<size_t> readout_code_count;
     std::optional<VerifiedVisionMeta> vision_meta;
+    std::optional<VerifiedAudioMeta> audio_meta;
     std::optional<VerifiedGemma4UnifiedMeta> unified_meta;
 };
 
@@ -986,7 +1146,8 @@ void verify_meta_section(int fd, const SectionEntry& meta_sec, uint32_t arch_id,
     }
     verify_meta_embed_and_readout(doc, active_sections, out_meta.readout_code_count, errors);
     verify_meta_drafter(doc, active_sections, errors);
-    verify_meta_vision(doc, active_sections, out_meta.vision_meta, out_meta.unified_meta, errors);
+    verify_meta_vision(doc, active_sections, out_meta.vision_meta, out_meta.audio_meta,
+                       out_meta.unified_meta, errors);
     const auto fp_it = doc.find("footprint");
     if (fp_it == doc.end() || !fp_it->is_object()) {
         errors.emplace_back("meta section footprint must be a JSON object");
@@ -1518,6 +1679,16 @@ void verify_vision_required_tensors(const WarpTensorIndex& index, const Verified
                           vm.non_layer_bytes);
     require_vision_tensor("model.vision_tower.patch_embedder.position_embedding_table", 0ULL,
                           vm.non_layer_bytes);
+    if (vm.position_embedding_size > 0ULL) {
+        if (const WarpTensorDesc* pos =
+                index.find("model.vision_tower.patch_embedder.position_embedding_table");
+            pos != nullptr && (pos->shape.size() != 3U || pos->shape[0] != 2ULL ||
+                               pos->shape[1] != vm.position_embedding_size)) {
+            errors.push_back(
+                std::format("vision tensor '{}' shape does not match position_embedding_size ({})",
+                            pos->name, vm.position_embedding_size));
+        }
+    }
     if (vm.standardize) {
         require_vision_tensor("model.vision_tower.std_bias", 0ULL, vm.non_layer_bytes);
         require_vision_tensor("model.vision_tower.std_scale", 0ULL, vm.non_layer_bytes);
@@ -1618,6 +1789,210 @@ void verify_vision_section(int fd, std::span<const SectionEntry> active_sections
 
     if (full_mode) {
         scan_section_bf16_tensors_finite(fd, *vision_sec, kSectionVision, *index, buf, errors);
+    }
+}
+
+constexpr std::array<std::string_view, 8> kAudioNonLayerTensors = {
+    "model.audio_tower.subsample_conv_projection.layer0.conv.weight",
+    "model.audio_tower.subsample_conv_projection.layer0.norm.weight",
+    "model.audio_tower.subsample_conv_projection.layer1.conv.weight",
+    "model.audio_tower.subsample_conv_projection.layer1.norm.weight",
+    "model.audio_tower.subsample_conv_projection.input_proj_linear.weight",
+    "model.audio_tower.output_proj.weight",
+    "model.audio_tower.output_proj.bias",
+    "model.embed_audio.embedding_projection.weight",
+};
+
+constexpr std::array<std::string_view, 10> kAudioClippedLinearBases = {
+    "feed_forward1.ffw_layer_1", "feed_forward1.ffw_layer_2", "self_attn.q_proj",
+    "self_attn.k_proj",          "self_attn.v_proj",          "self_attn.post",
+    "lconv1d.linear_start",      "lconv1d.linear_end",        "feed_forward2.ffw_layer_1",
+    "feed_forward2.ffw_layer_2",
+};
+
+constexpr std::array<std::string_view, 12> kAudioLayerUnclippedTensors = {
+    "feed_forward1.pre_layer_norm.weight",
+    "feed_forward1.post_layer_norm.weight",
+    "norm_pre_attn.weight",
+    "self_attn.per_dim_scale",
+    "self_attn.relative_k_proj.weight",
+    "norm_post_attn.weight",
+    "lconv1d.pre_layer_norm.weight",
+    "lconv1d.depthwise_conv1d.weight",
+    "lconv1d.conv_norm.weight",
+    "feed_forward2.pre_layer_norm.weight",
+    "feed_forward2.post_layer_norm.weight",
+    "norm_out.weight",
+};
+
+Result<float> read_section_bf16_scalar(int fd, const SectionEntry& sec, const WarpTensorDesc& desc,
+                                       std::string_view label) {
+    if (desc.data_size != sizeof(uint16_t) || desc.data_offset > sec.size ||
+        desc.data_size > sec.size - desc.data_offset) {
+        return Result<float>::failure(
+            std::format("{} scalar '{}' must be a 2-byte in-bounds BF16 tensor", label, desc.name));
+    }
+    uint16_t raw = 0U;
+    int err = 0;
+    if (!read_exact_pread(fd, std::as_writable_bytes(std::span<uint16_t, 1>(&raw, 1)).data(),
+                          sizeof(raw), sec.offset + desc.data_offset, err)) {
+        const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
+        return Result<float>::failure(
+            std::format("failed reading {} scalar '{}': {}", label, desc.name, detail));
+    }
+    if ((raw & 0x7F80U) == 0x7F80U) {
+        return Result<float>::failure(
+            std::format("{} scalar '{}' is non-finite BF16 (0x{:04X})", label, desc.name, raw));
+    }
+    return Result<float>::success(std::bit_cast<float>(static_cast<uint32_t>(raw) << 16U));
+}
+
+void verify_audio_clamp_pair(int fd, const SectionEntry& audio_sec, const WarpTensorIndex& index,
+                             std::string_view base_name, std::string_view min_suffix,
+                             std::string_view max_suffix, std::vector<std::string>& errors) {
+    const std::string min_name = std::format("{}.{}", base_name, min_suffix);
+    const std::string max_name = std::format("{}.{}", base_name, max_suffix);
+    const WarpTensorDesc* min_desc = index.find(min_name);
+    const WarpTensorDesc* max_desc = index.find(max_name);
+    if (min_desc == nullptr || max_desc == nullptr || min_desc->section != kSectionAudio ||
+        max_desc->section != kSectionAudio) {
+        return;
+    }
+    auto min_v = read_section_bf16_scalar(fd, audio_sec, *min_desc, "audio");
+    if (!min_v.ok()) {
+        errors.push_back(std::move(min_v.error));
+        return;
+    }
+    auto max_v = read_section_bf16_scalar(fd, audio_sec, *max_desc, "audio");
+    if (!max_v.ok()) {
+        errors.push_back(std::move(max_v.error));
+        return;
+    }
+    if (*min_v.value > *max_v.value) {
+        errors.push_back(std::format("audio clamp pair '{}' has {} ({}) > {} ({})", base_name,
+                                     min_suffix, *min_v.value, max_suffix, *max_v.value));
+    }
+}
+
+void verify_audio_required_tensors(int fd, const SectionEntry& audio_sec,
+                                   const WarpTensorIndex& index, const VerifiedAudioMeta& am,
+                                   bool full_mode, size_t actual_tensor_count,
+                                   std::vector<std::string>& errors) {
+    auto require_audio_tensor = [&](std::string_view name, uint64_t range_lo, uint64_t range_hi) {
+        const WarpTensorDesc* desc = index.find(name);
+        if (desc == nullptr || desc->section != kSectionAudio) {
+            errors.push_back(std::format("audio section is missing required tensor '{}'", name));
+            return;
+        }
+        if (desc->data_offset < range_lo || desc->data_offset + desc->data_size > range_hi) {
+            errors.push_back(std::format(
+                "audio tensor '{}' [{}, {}) lies outside expected slab [{}, {})", name,
+                desc->data_offset, desc->data_offset + desc->data_size, range_lo, range_hi));
+        }
+    };
+
+    for (const std::string_view name : kAudioNonLayerTensors) {
+        require_audio_tensor(name, 0ULL, am.non_layer_bytes);
+    }
+
+    for (uint64_t l = 0ULL; l < am.num_layers; ++l) {
+        const uint64_t lo = am.layer_offsets[static_cast<size_t>(l)];
+        const uint64_t hi = lo + am.layer_sizes[static_cast<size_t>(l)];
+        const std::string p = std::format("model.audio_tower.layers.{}.", l);
+
+        for (const std::string_view suffix : kAudioLayerUnclippedTensors) {
+            require_audio_tensor(p + std::string(suffix), lo, hi);
+        }
+        for (const std::string_view base : kAudioClippedLinearBases) {
+            const std::string full_base = p + std::string(base);
+            require_audio_tensor(full_base + ".linear.weight", lo, hi);
+            require_audio_tensor(full_base + ".input_min", lo, hi);
+            require_audio_tensor(full_base + ".input_max", lo, hi);
+            require_audio_tensor(full_base + ".output_min", lo, hi);
+            require_audio_tensor(full_base + ".output_max", lo, hi);
+            if (full_mode) {
+                verify_audio_clamp_pair(fd, audio_sec, index, full_base, "input_min", "input_max",
+                                        errors);
+                verify_audio_clamp_pair(fd, audio_sec, index, full_base, "output_min", "output_max",
+                                        errors);
+            }
+        }
+    }
+
+    const size_t expected_count =
+        kAudioNonLayerTensors.size() +
+        (static_cast<size_t>(am.num_layers) *
+         (kAudioLayerUnclippedTensors.size() + (kAudioClippedLinearBases.size() * 5U)));
+    if (actual_tensor_count != expected_count) {
+        errors.push_back(
+            std::format("audio section tensor count ({}) does not match expected coverage ({})",
+                        actual_tensor_count, expected_count));
+    }
+}
+
+void verify_audio_section(int fd, std::span<const SectionEntry> active_sections,
+                          const std::optional<WarpTensorIndex>& index,
+                          const std::optional<VerifiedAudioMeta>& audio_meta, bool full_mode,
+                          std::vector<std::byte>& buf, std::vector<std::string>& errors) {
+    const SectionEntry* audio_sec = find_active_section(active_sections, kSectionAudio);
+    if (audio_sec == nullptr) {
+        return;
+    }
+    if (find_active_section(active_sections, kSectionGemma4Unified) != nullptr &&
+        find_active_section(active_sections, "meta") == nullptr) {
+        errors.emplace_back("file cannot contain both 'audio' and 'gemma4_unified' sections");
+    }
+    if (audio_sec->alignment != kWarpAlign2M) {
+        errors.push_back(std::format("audio section must use ALIGN_2M alignment (got {})",
+                                     audio_sec->alignment));
+    }
+    if (!index.has_value()) {
+        if (find_active_section(active_sections, "tensors.index") == nullptr) {
+            errors.emplace_back("audio section requires tensors.index");
+        }
+        return;
+    }
+
+    size_t audio_tensor_count = 0U;
+    uint64_t prev_end = 0ULL;
+    for (const WarpTensorDesc& desc : index->tensors) {
+        if (desc.section != kSectionAudio) {
+            continue;
+        }
+        ++audio_tensor_count;
+        if (desc.codec != WarpCodec::BF16) {
+            errors.push_back(std::format("audio tensor '{}' must have codec BF16 (got '{}')",
+                                         desc.name, warp_codec_name(desc.codec)));
+        }
+        if (!desc.fused_slices.empty()) {
+            errors.push_back(
+                std::format("audio tensor '{}' must not have fused_slices", desc.name));
+        }
+        if ((desc.data_offset % kWarpPlaneAlign) != 0ULL) {
+            errors.push_back(std::format("audio tensor '{}' offset {} is not 256-byte aligned",
+                                         desc.name, desc.data_offset));
+        }
+        if (desc.data_offset < prev_end || desc.data_offset > audio_sec->size ||
+            desc.data_size > audio_sec->size - desc.data_offset) {
+            errors.push_back(
+                std::format("audio tensor '{}' [{}, {}) is out of bounds or overlapping", desc.name,
+                            desc.data_offset, desc.data_offset + desc.data_size));
+        } else {
+            prev_end = desc.data_offset + desc.data_size;
+        }
+    }
+    if (audio_tensor_count == 0U) {
+        errors.emplace_back("audio section contains no tensors in tensors.index");
+        return;
+    }
+
+    if (audio_meta.has_value()) {
+        verify_audio_required_tensors(fd, *audio_sec, *index, *audio_meta, full_mode,
+                                      audio_tensor_count, errors);
+    }
+
+    if (full_mode) {
+        scan_section_bf16_tensors_finite(fd, *audio_sec, kSectionAudio, *index, buf, errors);
     }
 }
 
@@ -1754,6 +2129,32 @@ void verify_gemma4_unified_section(int fd, std::span<const SectionEntry> active_
     if (full_mode) {
         scan_section_bf16_tensors_finite(fd, *unified_sec, kSectionGemma4Unified, *index, buf,
                                          errors);
+    }
+}
+
+void verify_embedding_gemma2_sections(int fd, uint32_t arch_id,
+                                      std::span<const SectionEntry> active_sections,
+                                      const std::optional<WarpTensorIndex>& index, bool full_mode,
+                                      std::vector<std::byte>& buf,
+                                      std::vector<std::string>& errors) {
+    if (arch_id != static_cast<uint32_t>(WarpArchId::EMBEDDING_GEMMA2)) {
+        return;
+    }
+    for (const std::string_view sec_name : {"embeddings", "dense"}) {
+        const SectionEntry* sec = find_active_section(active_sections, sec_name);
+        if (sec == nullptr) {
+            errors.push_back(
+                std::format("embedding_gemma2 file is missing required '{}' section", sec_name));
+            continue;
+        }
+        if (sec->alignment != kWarpAlign2M) {
+            errors.push_back(
+                std::format("embedding_gemma2 '{}' section must use ALIGN_2M alignment (got {})",
+                            sec_name, sec->alignment));
+        }
+        if (full_mode && index.has_value()) {
+            scan_section_bf16_tensors_finite(fd, *sec, sec_name, *index, buf, errors);
+        }
     }
 }
 
@@ -2168,8 +2569,12 @@ VerifyReport verify_warp_file(const std::filesystem::path& path, const VerifyOpt
     verify_drafter_mtp_section(active_sections, parsed_index, report.errors);
     verify_vision_section(fd.get(), active_sections, parsed_index, meta_outputs.vision_meta,
                           !options.quick, io_buf, report.errors);
+    verify_audio_section(fd.get(), active_sections, parsed_index, meta_outputs.audio_meta,
+                         !options.quick, io_buf, report.errors);
     verify_gemma4_unified_section(fd.get(), active_sections, parsed_index,
                                   meta_outputs.unified_meta, !options.quick, io_buf, report.errors);
+    verify_embedding_gemma2_sections(fd.get(), block.file_header.arch_id, active_sections,
+                                     parsed_index, !options.quick, io_buf, report.errors);
 
     if (!options.quick) {
         (void)::posix_fadvise(fd.get(), 0, 0, POSIX_FADV_SEQUENTIAL);

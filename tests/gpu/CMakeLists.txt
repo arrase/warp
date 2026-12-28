@@ -265,6 +265,20 @@ warp_add_gpu_test(
 set_tests_properties(test_gemma4_26b_vision PROPERTIES RUN_SERIAL TRUE)
 
 warp_add_gpu_test(
+  NAME test_attn_nonpaged_embgemma2
+  SOURCES test_attn_nonpaged_embgemma2.cu
+  LIBS warp_attn_nonpaged
+)
+
+warp_add_gpu_test(
+  NAME test_usm_conformer
+  SOURCES test_usm_conformer.cu
+  LIBS warp_usm_conformer warp_format warp_golden warp_loader
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_usm_conformer PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
   NAME test_speculative_mtp_gpu
   SOURCES test_speculative_mtp_gpu.cu
   LIBS warp_model_gemma4_12b warp_speculative_mtp warp_golden nlohmann_json::nlohmann_json
@@ -391,6 +405,22 @@ warp_add_gpu_test(
   LIBS warp_kernels_moe_sm120a warp_kernels_moe_gpu warp_kernels_cpu warp_vmm warp_prober warp_loader
 )
 set_tests_properties(test_moe_hybrid_gpu_cpu PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
+  NAME test_embgemma2_runner
+  SOURCES test_embgemma2_runner.cu
+  LIBS warp_pipe_b_embgemma2 warp_golden warp_prober nlohmann_json::nlohmann_json
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_embgemma2_runner PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
+  NAME test_pipe_b_coexistence_gpu
+  SOURCES test_pipe_b_coexistence_gpu.cu
+  LIBS warp_core warp_pipe_b_embgemma2 warp_model_gemma4_12b warp_pipeline_b_runtime warp_pipeline_a_runtime warp_scheduler
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_pipe_b_coexistence_gpu PROPERTIES RUN_SERIAL TRUE)
 
 add_executable(vmm_prot_read_fault
   vmm_prot_read_fault.cu

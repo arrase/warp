@@ -7,9 +7,10 @@ pub mod reactor;
 pub mod sys;
 
 pub use engine::{
-    MediaItemWriteSpec, MediaKind, ModelLoadError, MultimodalPayloadLayout, OutputSlabGuard,
-    RequestCancelGuard, StagingLease, SubmitError, VisionMode, WarpEngine, WarpEngineOptions,
-    WarpModelConfig, WarpPipeline, WarpRequest, prober_run,
+    AudioMode, EmbedMediaItemWriteSpec, EmbedPayloadLayout, MediaItemWriteSpec, MediaKind,
+    ModelLoadError, MultimodalPayloadLayout, OutputSlabGuard, RequestCancelGuard, StagingLease,
+    SubmitError, VisionMode, WarpEngine, WarpEngineOptions, WarpModelConfig, WarpPipeline,
+    WarpRequest, prober_run,
 };
 pub use error::{WarpError, status_message};
 pub use feasibility::{budget_from_prober, evaluate_feasibility, inspect_model_spec};

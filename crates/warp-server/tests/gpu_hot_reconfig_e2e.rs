@@ -10,8 +10,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Barrier, oneshot};
 use warp_ffi::{
-    ModelLoadError, VisionMode, WarpEngine, WarpEngineOptions, WarpModelConfig, inspect_model_spec,
-    prober_run, sys,
+    AudioMode, ModelLoadError, VisionMode, WarpEngine, WarpEngineOptions, WarpModelConfig,
+    inspect_model_spec, prober_run, sys,
 };
 use warp_security::SecurityConfig;
 use warp_server::{
@@ -56,6 +56,7 @@ impl LiveReconfigServer {
             speculative: sys::WARP_SPECULATIVE_AUTO,
             moe_vram_budget_bytes: 0,
             vision_mode: VisionMode::Auto,
+            audio_mode: AudioMode::Auto,
         }];
         let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));
         let state = Arc::new(

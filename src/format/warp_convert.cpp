@@ -147,13 +147,17 @@ Result<WarpArchId> arch_id_from_hf_config(const nlohmann::json& config,
     if (model_type == "qwen3_5" || model_type == "qwen3_5_text") {
         return Result<WarpArchId>::success(WarpArchId::QWEN3_5);
     }
+    if (model_type == "embedding_gemma2" || model_type == "embedding_gemma2_text") {
+        return Result<WarpArchId>::success(WarpArchId::EMBEDDING_GEMMA2);
+    }
     if (model_type.empty()) {
         return Result<WarpArchId>::failure(
-            "config.json missing model_type (expected 'gemma4_unified', 'gemma4', or 'qwen3_5')");
+            "config.json missing model_type (expected 'gemma4_unified', 'gemma4', 'qwen3_5', or "
+            "'embedding_gemma2')");
     }
     return Result<WarpArchId>::failure(
-        std::format("unsupported model_type '{}' (expected 'gemma4_unified', 'gemma4', or "
-                    "'qwen3_5')",
+        std::format("unsupported model_type '{}' (expected 'gemma4_unified', 'gemma4', 'qwen3_5', "
+                    "or 'embedding_gemma2')",
                     model_type));
 }
 
@@ -191,6 +195,14 @@ Result<CommonMetaInputs> load_common_meta_inputs(const std::filesystem::path& in
     if (!proc_cfg_res.ok()) {
         return Result<CommonMetaInputs>::failure(std::move(proc_cfg_res.error));
     }
+    auto st_cfg_res = read_optional_json_file(input_dir / "config_sentence_transformers.json");
+    if (!st_cfg_res.ok()) {
+        return Result<CommonMetaInputs>::failure(std::move(st_cfg_res.error));
+    }
+    auto pool_cfg_res = read_optional_json_file(input_dir / "1_Pooling" / "config.json");
+    if (!pool_cfg_res.ok()) {
+        return Result<CommonMetaInputs>::failure(std::move(pool_cfg_res.error));
+    }
     auto chat_tpl_res = read_optional_text_file(input_dir / "chat_template.jinja");
     if (!chat_tpl_res.ok()) {
         return Result<CommonMetaInputs>::failure(std::move(chat_tpl_res.error));
@@ -202,6 +214,8 @@ Result<CommonMetaInputs> load_common_meta_inputs(const std::filesystem::path& in
     out.generation_config = std::move(*gen_cfg_res.value);
     out.tokenizer_config = std::move(*tok_cfg_res.value);
     out.processor_config = std::move(*proc_cfg_res.value);
+    out.sentence_transformers_config = std::move(*st_cfg_res.value);
+    out.pooling_config = std::move(*pool_cfg_res.value);
     out.chat_template = std::move(*chat_tpl_res.value);
     out.tokenizer_bytes = std::move(*tokenizer_bytes.value);
     return Result<CommonMetaInputs>::success(std::move(out));
@@ -392,6 +406,9 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
     if (inputs.sizes.vision > 0ULL) {
         footprint[std::string(kSectionVision)] = inputs.sizes.vision;
     }
+    if (inputs.sizes.audio > 0ULL) {
+        footprint[std::string(kSectionAudio)] = inputs.sizes.audio;
+    }
     if (inputs.sizes.gemma4_unified > 0ULL) {
         footprint[std::string(kSectionGemma4Unified)] = inputs.sizes.gemma4_unified;
     }
@@ -400,7 +417,7 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
     if (inputs.sizes.vision > 0ULL || inputs.sizes.gemma4_unified > 0ULL) {
         modalities.push_back("image");
     }
-    if (inputs.sizes.gemma4_unified > 0ULL) {
+    if (inputs.sizes.audio > 0ULL || inputs.sizes.gemma4_unified > 0ULL) {
         modalities.push_back("audio");
     }
 
@@ -421,13 +438,22 @@ Result<std::string> build_meta_json(const ConvertOptions& options, const std::st
         {"tokenizer_config", std::move(inputs.tokenizer_config)},
         {"chat_template", std::move(inputs.chat_template)},
     };
+    if (!inputs.variant_codec.empty()) {
+        meta_json["variant_codec"] = std::move(inputs.variant_codec);
+    }
+    if (!inputs.task_prompts.is_null()) {
+        meta_json["task_prompts"] = std::move(inputs.task_prompts);
+    }
+    if (!inputs.pooling_config.is_null()) {
+        meta_json["pooling_config"] = std::move(inputs.pooling_config);
+    }
     if (inputs.sizes.drafter_mtp > 0ULL) {
         meta_json["drafter"] = std::move(inputs.drafter_meta);
     }
     if (inputs.sizes.vision > 0ULL || inputs.sizes.gemma4_unified > 0ULL) {
         meta_json["vision_config"] = std::move(inputs.vision_meta);
     }
-    if (inputs.sizes.gemma4_unified > 0ULL) {
+    if (inputs.sizes.audio > 0ULL || inputs.sizes.gemma4_unified > 0ULL) {
         meta_json["audio_config"] = std::move(inputs.audio_meta);
     }
     if (readout_plan.has_value()) {
@@ -834,6 +860,63 @@ Result<PlannedTensor> plan_mxfp8_tensor(const SafetensorsCheckpoint& ckpt, const
         cursor);
 }
 
+Result<PlannedTensor> plan_mxfp8_fused_tensor(const SafetensorsCheckpoint& ckpt,
+                                              const std::string& name,
+                                              const std::vector<SliceSpec>& slices,
+                                              uint64_t& cursor, int32_t layer_index,
+                                              std::string_view section) {
+    auto col_res = collect_2d_linear_slices(ckpt, name, slices);
+    if (!col_res.ok()) {
+        return Result<PlannedTensor>::failure(std::move(col_res.error));
+    }
+    CollectedSlices& col = *col_res.value;
+
+    for (const std::string& src_name : col.src_names) {
+        if (const TensorInfo* info = ckpt.find(src_name);
+            info == nullptr || info->dtype != DType::BF16) {
+            return Result<PlannedTensor>::failure(
+                std::format("MXFP8 tensor '{}' requires BF16 source '{}'", name, src_name));
+        }
+    }
+    if ((col.shared_k % kWarpMxfp8GroupSize) != 0ULL) {
+        return Result<PlannedTensor>::failure(
+            std::format("MXFP8 tensor '{}' requires cols % 32 == 0 (got [{}, {}])", name,
+                        col.total_n, col.shared_k));
+    }
+
+    uint64_t codes_size = 0ULL;
+    const uint64_t scales_size = warp_mxfp8_scale_bytes(col.total_n, col.shared_k);
+    if (!checked_mul_u64(col.total_n, col.shared_k, codes_size) || scales_size == 0ULL) {
+        return Result<PlannedTensor>::failure("MXFP8 size overflow for '" + name + "'");
+    }
+
+    return build_quantized_plan(
+        QuantizedPlanSpec{
+            .name = name,
+            .section = section,
+            .codec = WarpCodec::MXFP8,
+            .rows = col.total_n,
+            .cols = col.shared_k,
+            .codes_size = codes_size,
+            .scales_size = scales_size,
+            .scales_dtype = kWarpMxfp8ScalesDtype,
+            .scale_layout = kWarpMxfp8ScaleLayout,
+            .codes_layout = {},
+            .group_size = kWarpMxfp8GroupSize,
+            .fused_slices = std::move(col.fused_slices),
+            .src_names = std::move(col.src_names),
+            .layer_index = layer_index,
+        },
+        cursor);
+}
+
+Result<bool> append_dense_mxfp8(const SafetensorsCheckpoint& ckpt, const std::string& name,
+                                const std::vector<SliceSpec>& slices, LayoutPlan& plan,
+                                int32_t layer_index) {
+    return append_quantized_dense_plan(
+        plan_mxfp8_fused_tensor(ckpt, name, slices, plan.dense_size, layer_index), plan);
+}
+
 Result<PlannedTensor> plan_fp8_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
                                       const std::vector<SliceSpec>& slices, uint64_t& cursor,
                                       int32_t layer_index, std::string_view section) {
@@ -1093,6 +1176,10 @@ std::optional<bool> parse_quant_option_flag(std::string_view arg,
         return parse_quant_method_flag(arg, args, index, result, parse_fp8_quant_method,
                                        cfg.fp8_method);
     }
+    if (arg == "--embedding-precision") {
+        return parse_quant_method_flag(arg, args, index, result, parse_embedding_precision,
+                                       cfg.embedding_precision);
+    }
     if (arg == "--device") {
         size_t dev = 0;
         if (index >= args.size() || !detail::parse_cli_size(args[index], dev) ||
@@ -1160,6 +1247,8 @@ Result<detail::LayoutPlan> plan_arch_layout(const ConvertOptions& options,
         return detail::plan_gemma4_moe(options, ckpt, meta_inputs);
     case QWEN3_5:
         return detail::plan_qwen3_5(options, ckpt, meta_inputs);
+    case EMBEDDING_GEMMA2:
+        return detail::plan_embedding_gemma2(options, ckpt, meta_inputs);
     default:
         return Result<detail::LayoutPlan>::failure("unsupported WarpArchId");
     }
@@ -1210,6 +1299,9 @@ WarpTensorIndex build_tensor_index(const detail::LayoutPlan& layout) {
     if (layout.vision_plan.has_value()) {
         tensor_cap += layout.vision_plan->tensors.size();
     }
+    if (layout.audio_plan.has_value()) {
+        tensor_cap += layout.audio_plan->tensors.size();
+    }
     tensor_index.tensors.reserve(tensor_cap);
     if (layout.readout_plan.has_value()) {
         tensor_index.tensors.push_back(layout.readout_plan->tensor.desc);
@@ -1230,6 +1322,11 @@ WarpTensorIndex build_tensor_index(const detail::LayoutPlan& layout) {
     }
     if (layout.vision_plan.has_value()) {
         for (const detail::PlannedTensor& pt : layout.vision_plan->tensors) {
+            tensor_index.tensors.push_back(pt.desc);
+        }
+    }
+    if (layout.audio_plan.has_value()) {
+        for (const detail::PlannedTensor& pt : layout.audio_plan->tensors) {
             tensor_index.tensors.push_back(pt.desc);
         }
     }
@@ -1256,6 +1353,10 @@ void populate_meta_section_sizes(const detail::LayoutPlan& layout, uint64_t tens
     if (layout.vision_plan.has_value()) {
         meta_inputs.sizes.vision = layout.vision_plan->section_size;
         meta_inputs.vision_meta = layout.vision_plan->vision_meta;
+    }
+    if (layout.audio_plan.has_value()) {
+        meta_inputs.sizes.audio = layout.audio_plan->section_size;
+        meta_inputs.audio_meta = layout.audio_plan->audio_meta;
     }
     if (layout.unified_plan.has_value()) {
         meta_inputs.sizes.gemma4_unified = layout.unified_plan->section_size;
@@ -1306,6 +1407,20 @@ std::optional<Fp8QuantMethod> parse_fp8_quant_method(std::string_view name) noex
     return std::nullopt;
 }
 
+std::optional<EmbeddingPrecision> parse_embedding_precision(std::string_view name) noexcept {
+    using enum EmbeddingPrecision;
+    if (name == "bf16") {
+        return BF16;
+    }
+    if (name == "fp8") {
+        return FP8;
+    }
+    if (name == "mxfp8") {
+        return MXFP8;
+    }
+    return std::nullopt;
+}
+
 std::string_view convert_cli_usage() noexcept {
     return "Usage: warp-convert --input <hf_dir> --output <path.warp> [options]\n"
            "\n"
@@ -1326,6 +1441,8 @@ std::string_view convert_cli_usage() noexcept {
            "  --nvfp4-method <method>    NVFP4 method: "
            "auto|rtn|4over6|gptq|gptq-static|awq-lite-46\n"
            "  --fp8-method <method>      FP8 method: auto|absmax|mse|gptq\n"
+           "  --embedding-precision <p>  Embedding backbone precision: bf16|fp8|mxfp8 "
+           "(default: bf16)\n"
            "  --device <idx>             CUDA device index for GPU quantization (default: 0)\n"
            "  --fuse-gate-up             Fuse MLP gate_proj + up_proj into gate_up_proj (default)\n"
            "  --no-fuse-gate-up          Keep MLP gate_proj and up_proj separate\n"

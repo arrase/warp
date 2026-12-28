@@ -4,6 +4,7 @@ add_library(warp_vmm_core STATIC
   vmm_kv_arena.cpp
   vmm_moe_arena.cpp
   vmm_scratch_arena.cpp
+  vmm_green_ctx.cpp
 )
 target_include_directories(warp_vmm_core
   PUBLIC
@@ -19,6 +20,7 @@ target_link_libraries(warp_vmm_core
 
 add_library(warp_vmm STATIC
   vmm_cuda.cu
+  vmm_green_ctx_cuda.cu
 )
 set_target_properties(warp_vmm PROPERTIES
   CUDA_RUNTIME_LIBRARY Static

@@ -543,7 +543,8 @@ TEST(MemoryGovernorGpuTest, LiveV02CoexistenceAndByteExactReconciliation) {
 
     const warp_engine_metrics_t m_empty = query_metrics(eng);
     const uint64_t expected_cublaslt_ws =
-        prober.cublaslt_workspaces_bytes / ((prober.green_ctx_enabled != 0U) ? 2ULL : 1ULL);
+        prober.cublaslt_workspaces_bytes /
+        ((prober.green_ctx_enabled != 0U || prober.green_ctx_p0_sms > 0U) ? 2ULL : 1ULL);
     EXPECT_EQ(m_empty.vram_scratch_bytes, prober.va_scratch_bytes);
     EXPECT_EQ(m_empty.vram_cuda_graphs_reserved_bytes, 0ULL);
     EXPECT_EQ(m_empty.vram_cublaslt_reserved_bytes, prober.cublaslt_workspaces_bytes);

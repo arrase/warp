@@ -2102,5 +2102,120 @@ TEST(BenchCliTest, ParsesByteSizesAndL2PolicyFlags) {
     EXPECT_TRUE(bench_case.extras.contains(std::string_view("profile")));
 }
 
+TEST(BenchCliTest, ParsesL1Embgemma2EncodersSuiteAndCaseFilters) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("embgemma2_encoders"), std::string_view::npos);
+    EXPECT_NE(usage.find("--case-filter"), std::string_view::npos);
+
+    const std::vector<std::string_view> default_args{
+        "--level", "l1", "--suite", "embgemma2_encoders", "--file", "/tmp/embeddinggemma-2.warp",
+    };
+    const auto default_res = parse_bench_cli_args(default_args);
+    ASSERT_TRUE(default_res.ok()) << default_res.error;
+    EXPECT_EQ(default_res.options.level, "l1");
+    EXPECT_EQ(default_res.options.suite, "embgemma2_encoders");
+    EXPECT_EQ(default_res.options.file_path, "/tmp/embeddinggemma-2.warp");
+    EXPECT_TRUE(default_res.options.case_filter.empty());
+
+    const std::vector<std::string_view> filtered_args{
+        "--level",       "L1",
+        "--suite",       "embgemma2_encoders",
+        "--file",        "/tmp/embeddinggemma-2.warp",
+        "--case-filter", "attn_nonpaged_splitd_hd512_b1_s512,vit_embed2_vram_1img",
+        "--output",      "/tmp/l1_embgemma2_encoders.json",
+        "--warmup",      "2",
+        "--iters",       "35",
+    };
+    const auto filtered_res = parse_bench_cli_args(filtered_args);
+    ASSERT_TRUE(filtered_res.ok()) << filtered_res.error;
+    EXPECT_EQ(filtered_res.options.case_filter,
+              "attn_nonpaged_splitd_hd512_b1_s512,vit_embed2_vram_1img");
+
+    const auto canon = parse_l1_embgemma2_case_filter(
+        "conformer_attn_12x24_30s,vit_embed2_vram_1img,conformer_attn_12x24_30s");
+    ASSERT_TRUE(canon.ok()) << canon.error;
+    const std::vector<std::string> expected{"vit_embed2_vram_1img", "conformer_attn_12x24_30s"};
+    EXPECT_EQ(*canon.value, expected);
+
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"--level", "l1", "--suite", "embgemma2_encoders"},
+        {"--level", "l1", "--suite", "embgemma2_encoders", "--file", "/tmp/e.warp", "--cases",
+         "bogus"},
+        {"--level", "l1", "--suite", "embgemma2_encoders", "--file", "/tmp/e.warp", "--case-filter",
+         ""},
+        {"--level", "l1", "--suite", "embgemma2_encoders", "--file", "/tmp/e.warp", "--reference",
+         "/tmp/r.json"},
+        {"--level", "l1", "--suite", "embgemma2_encoders", "--file", "/tmp/e.warp", "--io-mib",
+         "64"},
+        {"--level", "l1", "--suite", "embgemma2_encoders", "--file", "/tmp/e.warp", "--threads",
+         "2"},
+        {"--level", "l1", "--suite", "vision", "--file", "/tmp/v.warp", "--case-filter",
+         "vit_embed2_vram_1img"},
+    };
+    for (const auto& args : invalid_cases) {
+        const auto res = parse_bench_cli_args(args);
+        EXPECT_FALSE(res.ok());
+        EXPECT_FALSE(res.error.empty());
+    }
+}
+
+TEST(BenchCliTest, ParsesL2EmbeddingGemma2FlagsCoexistFileAndCaseFilters) {
+    const std::string_view usage = bench_cli_usage();
+    EXPECT_NE(usage.find("embeddinggemma-2"), std::string_view::npos);
+    EXPECT_NE(usage.find("embeddinggemma-2:latest"), std::string_view::npos);
+
+    EXPECT_TRUE(is_embeddinggemma2_model_id("embeddinggemma-2"));
+    EXPECT_TRUE(is_embeddinggemma2_model_id("embeddinggemma-2:latest"));
+    EXPECT_FALSE(is_embeddinggemma2_model_id("gemma4:12b-it-qat"));
+
+    for (const std::string_view model :
+         std::array<std::string_view, 2U>{"embeddinggemma-2", "embeddinggemma-2:latest"}) {
+        const std::vector<std::string_view> minimal_args{
+            "--level", "L2", "--model", model, "--file", "/tmp/embeddinggemma-2.warp",
+        };
+        const auto minimal = parse_bench_cli_args(minimal_args);
+        ASSERT_TRUE(minimal.ok()) << minimal.error;
+        EXPECT_EQ(minimal.options.level, "l2");
+        EXPECT_EQ(minimal.options.suite, "engine");
+        EXPECT_EQ(minimal.options.model_id, model);
+        EXPECT_EQ(minimal.options.warmup, kDefaultL2Warmup);
+        EXPECT_EQ(minimal.options.iters, kDefaultL2Iters);
+
+        const std::vector<std::string_view> coexist_args{
+            "--level",        "l2",
+            "--model",        model,
+            "--file",         "/tmp/embeddinggemma-2.warp",
+            "--coexist-file", "/tmp/gemma4_12b.warp",
+            "--case-filter",  "coexist_p0_ultra_b1_s32,embed_text_b1_s32",
+        };
+        const auto coexist = parse_bench_cli_args(coexist_args);
+        ASSERT_TRUE(coexist.ok()) << coexist.error;
+        EXPECT_EQ(coexist.options.coexist_file_path, "/tmp/gemma4_12b.warp");
+
+        const auto subset = parse_l2_case_filter(
+            "embed_trimodal_e2e,embed_text_b1_s32,embed_audio_30s,embed_text_b1_s32", model);
+        ASSERT_TRUE(subset.ok()) << subset.error;
+        const std::vector<std::string> expected{"embed_text_b1_s32", "embed_audio_30s",
+                                                "embed_trimodal_e2e"};
+        EXPECT_EQ(*subset.value, expected);
+    }
+
+    const std::vector<std::vector<std::string_view>> invalid_cases{
+        {"--level", "l2", "--model", "embeddinggemma-2", "--file", "/tmp/e.warp", "--cases",
+         "coexist_p0_ultra_b1_s32"},
+        {"--level", "l2", "--model", "embeddinggemma-2:latest", "--file", "/tmp/e.warp",
+         "--case-filter", "coexist_p0_ultra_b1_s32"},
+        {"--level", "l2", "--model", "embeddinggemma-2", "--file", "/tmp/e.warp", "--cases",
+         "pp512"},
+        {"--level", "l2", "--model", "embeddinggemma-2:latest", "--file", "/tmp/e.warp",
+         "--coexist-file", ""},
+    };
+    for (const auto& args : invalid_cases) {
+        const auto res = parse_bench_cli_args(args);
+        EXPECT_FALSE(res.ok());
+        EXPECT_FALSE(res.error.empty());
+    }
+}
+
 } // namespace
 } // namespace warp

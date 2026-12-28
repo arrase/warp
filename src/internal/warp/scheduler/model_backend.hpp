@@ -7,11 +7,15 @@
 #include "warp/scheduler/scheduler_types.hpp"
 #include "warp/speculative/neural_drafter.hpp"
 #include "warp/vmm_arenas.hpp"
+#include "warp/vmm_green_ctx.hpp"
 #include "warp/warp_vocab.hpp"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -113,6 +117,13 @@ struct BackendRuntimeRefs {
     StreamQuiescer* quiescer = nullptr;
     CudaGraphsPoolBudget* graphs_budget = nullptr;
     const warp_prober_result_t* prober_result = nullptr;
+    GreenCtxPartition* green_ctx_partition = nullptr;
+    std::atomic<uint32_t>* pipe_b_pending = nullptr;
+    std::atomic<uint64_t>* pipe_a_preempt_yields = nullptr;
+    std::atomic<bool>* safe_point_pending = nullptr;
+    std::mutex* yield_mu = nullptr;
+    std::condition_variable* yield_cv = nullptr;
+    std::atomic<uint32_t>* pipe_b_active_models = nullptr;
 };
 
 struct BackendOutputBuffers {
@@ -149,9 +160,57 @@ class PipeAModelBackend {
     [[nodiscard]] virtual warp_status_t
     forward_decode_batch(const DecodeRunArgs& args, float* d_logits_out, cudaStream_t stream) = 0;
 
+    // Optional layer-range forward hooks for < 64 SM intra-layer cooperative preemption and
+    // segmented decode graphlets (Phase 20 Gate D). Default implementations return 0 /
+    // WARP_ERR_UNSUPPORTED so backends that do not implement layer-range execution remain intact.
+    [[nodiscard]] virtual int num_transformer_layers() const noexcept { return 0; }
+    [[nodiscard]] virtual warp_status_t
+    forward_prefill_chunk_layers(const PrefillRunArgs& args, int layer_begin, int layer_end,
+                                 bool run_embed, bool run_final_norm,
+                                 uint16_t* d_final_norm_bf16_out, bool compute_all_norm_rows,
+                                 cudaStream_t stream) {
+        (void)args;
+        (void)layer_begin;
+        (void)layer_end;
+        (void)run_embed;
+        (void)run_final_norm;
+        (void)d_final_norm_bf16_out;
+        (void)compute_all_norm_rows;
+        (void)stream;
+        return WARP_ERR_UNSUPPORTED;
+    }
+    [[nodiscard]] virtual warp_status_t
+    forward_decode_batch_layers(const DecodeRunArgs& args, int layer_begin, int layer_end,
+                                bool run_embed, bool run_final_norm, float* d_logits_out,
+                                cudaStream_t stream) {
+        (void)args;
+        (void)layer_begin;
+        (void)layer_end;
+        (void)run_embed;
+        (void)run_final_norm;
+        (void)d_logits_out;
+        (void)stream;
+        return WARP_ERR_UNSUPPORTED;
+    }
+
     [[nodiscard]] virtual warp_status_t forward_lm_head_rows(const uint16_t* d_norm_bf16,
                                                              int64_t rows, float* d_logits_f32_out,
                                                              cudaStream_t stream) = 0;
+
+    // Optional vocab-sliced lm_head for sub-millisecond cooperative preemption on < 64 SM GPUs.
+    // When forward_decode_batch_layers is called with run_final_norm=true and d_logits_out=nullptr,
+    // backends supporting slicing run only final RMSNorm and accept d_norm_bf16=nullptr here.
+    [[nodiscard]] virtual int lm_head_vocab_slices() const noexcept { return 1; }
+
+    [[nodiscard]] virtual warp_status_t forward_lm_head_rows_slice(const uint16_t* d_norm_bf16,
+                                                                   int64_t rows, int slice_idx,
+                                                                   float* d_logits_f32_out,
+                                                                   cudaStream_t stream) {
+        if (slice_idx != 0) {
+            return WARP_ERR_INVALID_ARG;
+        }
+        return forward_lm_head_rows(d_norm_bf16, rows, d_logits_f32_out, stream);
+    }
 
     [[nodiscard]] virtual warp_status_t reconfigure(const SchedulerConfig& new_cfg,
                                                     size_t new_swa_max_pages,

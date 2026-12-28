@@ -353,7 +353,7 @@ bool is_supported_phase06_head_dim(int head_dim) noexcept {
 }
 
 bool is_supported_phase11_nonpaged_head_dim(int head_dim) noexcept {
-    return head_dim == 64 || head_dim == 80 || head_dim == 256;
+    return head_dim == 64 || head_dim == 80 || head_dim == 256 || head_dim == 512;
 }
 
 bool is_supported_nonpaged_unpad_head_dim(int head_dim, int unpadded_head_dim) noexcept {
@@ -406,6 +406,9 @@ warp_status_t validate_attn_nonpaged_config(const AttnNonPagedConfig& cfg) noexc
         return WARP_ERR_INVALID_ARG;
     }
     if (!is_valid_nonpaged_mask(cfg.mask)) {
+        return WARP_ERR_INVALID_ARG;
+    }
+    if (cfg.window_size < 0) {
         return WARP_ERR_INVALID_ARG;
     }
     return WARP_OK;

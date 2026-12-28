@@ -684,10 +684,10 @@ TEST(AttnCoreTest, ActiveFlopsAndDecodeActiveBytes) {
 }
 
 TEST(AttnCoreTest, NonPagedConfigAndCuSeqlensValidation) {
-    for (const int hd : {64, 80, 256}) {
+    for (const int hd : {64, 80, 256, 512}) {
         EXPECT_TRUE(is_supported_phase11_nonpaged_head_dim(hd)) << "hd=" << hd;
     }
-    for (const int hd : {-256, 0, 32, 72, 96, 128, 512}) {
+    for (const int hd : {-256, 0, 32, 72, 96, 128}) {
         EXPECT_FALSE(is_supported_phase11_nonpaged_head_dim(hd)) << "hd=" << hd;
     }
 

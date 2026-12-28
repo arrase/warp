@@ -25,9 +25,11 @@ import pytest
 from warp_bench import bench_serve, sse_client
 from warp_bench.bench_diff import compare_runs, is_schema_v1
 from warp_bench.bench_serve import (
+    EMBEDDING_GEMMA2_MODEL_ID,
     GEMMA4_12B_ACTIVE_WEIGHT_BYTES,
     GEMMA4_26B_ACTIVE_WEIGHT_BYTES,
     GEMMA4_26B_MODEL_ID,
+    PPLX_DECIDER_MODEL_ID,
     ServeBenchConfig,
     _MbuQuery,
     _resolve_active_weight_bytes,
@@ -38,14 +40,17 @@ from warp_bench.bench_serve import (
     _server_supports_vision,
     _validate_serve_flags,
     build_phase16_case_extras,
+    build_pipe_b_case_extras,
     calibrate_cold_word_budget,
     collect_batch_decode_itl_ms,
     compute_batch_decode_tok_s,
     compute_phase16_metrics_delta,
+    compute_pipe_b_metrics_delta,
     compute_stats,
     default_cold_word_budget,
     default_l3_cases,
     format_bench_result_json,
+    is_embedding_gemma2_model,
     make_code_corpus_prompt,
     make_cold_prompt,
     make_deterministic_png_bytes,
@@ -55,6 +60,7 @@ from warp_bench.bench_serve import (
     make_prose_corpus_prompt,
     parse_l3_case_filter,
     parse_phase16_metrics,
+    parse_pipe_b_metrics,
     parse_prometheus_metrics,
     read_proc_vm_hwm_mib,
     render_l3_vs_l2_overhead,
@@ -160,11 +166,30 @@ class _MockSseServer:
     classify_status_code: int = 200
     classify_raw_error_body: bytes | None = None
     classify_delay_s: float = 0.001
+    embed_status_code: int = 200
+    embed_delay_s: float = 0.001
+    rerank_status_code: int = 200
+    rerank_delay_s: float = 0.001
+    expose_pipe_b_metrics: bool = False
+    embed_requests_total: int = 0
+    embed_items_total: int = 0
+    embed_graph_launches_total: int = 0
+    embed_eager_launches_total: int = 0
+    pipe_a_preempt_yields_per_embed: int = 0
+    pipe_a_preempt_yields_total: int = 0
+    green_ctx_active: int = 0
+    green_ctx_p0_sms: int = 0
+    green_ctx_backfill_sms: int = 0
+    vram_audio_bytes: int = 0
+    pinned_audio_bytes: int = 0
     chat_chunks_emitted: int = 0
     chat_streams_completed: int = 0
     classify_overlap_observations: list[tuple[int, int]] = field(default_factory=list)
+    embed_overlap_observations: list[tuple[int, int]] = field(default_factory=list)
     requests_received: list[dict[str, Any]] = field(default_factory=list)
     classify_requests_received: list[dict[str, Any]] = field(default_factory=list)
+    embed_requests_received: list[dict[str, Any]] = field(default_factory=list)
+    rerank_requests_received: list[dict[str, Any]] = field(default_factory=list)
     auth_headers_seen: list[str | None] = field(default_factory=list)
     _server: asyncio.AbstractServer | None = None
     port: int = 0
@@ -346,6 +371,22 @@ class _MockSseServer:
                         f"warp_engine_audio_encode_time_us_total {self.audio_encode_us_total}",
                     ]
                 )
+        if self.expose_pipe_b_metrics:
+            primary_id = self.model_ids[0] if self.model_ids else EMBEDDING_GEMMA2_MODEL_ID
+            prom_lines.extend(
+                [
+                    f"warp_embed_requests_total {self.embed_requests_total}",
+                    f"warp_embed_items_total {self.embed_items_total}",
+                    f"warp_embed_graph_launches_total {self.embed_graph_launches_total}",
+                    f"warp_embed_eager_launches_total {self.embed_eager_launches_total}",
+                    f"warp_pipe_a_preempt_yields_total {self.pipe_a_preempt_yields_total}",
+                    f"warp_green_ctx_active {self.green_ctx_active}",
+                    f"warp_green_ctx_p0_sms {self.green_ctx_p0_sms}",
+                    f"warp_green_ctx_backfill_sms {self.green_ctx_backfill_sms}",
+                    f'warp_model_vram_audio_bytes{{model="{primary_id}"}} {self.vram_audio_bytes}',
+                    f'warp_model_pinned_audio_bytes{{model="{primary_id}"}} {self.pinned_audio_bytes}',
+                ]
+            )
         prom = ("\n".join(prom_lines) + "\n").encode()
         await self._write_response(writer, 200, "text/plain; version=0.0.4", prom)
 
@@ -408,6 +449,69 @@ class _MockSseServer:
         resp_bytes = json.dumps(resp_obj, separators=(",", ":")).encode("utf-8")
         await self._write_response(writer, 200, "application/json", resp_bytes)
 
+    async def _handle_embeddings_post(self, writer: asyncio.StreamWriter, body: bytes) -> None:
+        self.embed_overlap_observations.append((self.chat_chunks_emitted, self.chat_streams_completed))
+        payload = json.loads(body.decode("utf-8"))
+        self.embed_requests_received.append(payload)
+        if self.embed_delay_s > 0.0:
+            await asyncio.sleep(self.embed_delay_s)
+        if self.embed_status_code != 200:
+            err_body = json.dumps({"error": {"message": "embeddings failed"}}).encode("utf-8")
+            await self._write_response(writer, self.embed_status_code, "application/json", err_body)
+            return
+        raw_input = payload.get("input")
+        item_count = len(raw_input) if isinstance(raw_input, list) else 1
+        dim = int(payload.get("dimensions", 768))
+        enc_fmt = str(payload.get("encoding_format", "float"))
+        self.embed_requests_total += 1
+        self.embed_items_total += item_count
+        if item_count == 1 and isinstance(raw_input, str):
+            self.embed_graph_launches_total += 1
+        else:
+            self.embed_eager_launches_total += 1
+        self.pipe_a_preempt_yields_total += self.pipe_a_preempt_yields_per_embed
+        b64_vec = base64.b64encode(struct.pack(f"<{dim}f", *([0.125] * dim))).decode("ascii")
+        data = [
+            {
+                "object": "embedding",
+                "index": idx,
+                "embedding": b64_vec if enc_fmt == "base64" else [0.125] * min(dim, 8),
+            }
+            for idx in range(item_count)
+        ]
+        resp_obj = {
+            "object": "list",
+            "data": data,
+            "model": payload.get("model", EMBEDDING_GEMMA2_MODEL_ID),
+            "usage": {"prompt_tokens": 32 * item_count, "total_tokens": 32 * item_count},
+        }
+        await self._write_response(writer, 200, "application/json", json.dumps(resp_obj).encode("utf-8"))
+
+    async def _handle_rerank_post(self, writer: asyncio.StreamWriter, body: bytes) -> None:
+        payload = json.loads(body.decode("utf-8"))
+        self.rerank_requests_received.append(payload)
+        if self.rerank_delay_s > 0.0:
+            await asyncio.sleep(self.rerank_delay_s)
+        if self.rerank_status_code != 200:
+            err_body = json.dumps({"error": {"message": "rerank failed"}}).encode("utf-8")
+            await self._write_response(writer, self.rerank_status_code, "application/json", err_body)
+            return
+        docs = payload.get("documents", [])
+        top_n = int(payload.get("top_n", len(docs)))
+        mode = str(payload.get("mode", "dense"))
+        self.embed_requests_total += 1
+        self.embed_items_total += 1 + len(docs)
+        self.embed_eager_launches_total += 1
+        results = [{"index": idx, "relevance_score": 1.0 - idx * 0.05} for idx in range(min(top_n, len(docs)))]
+        resp_obj = {
+            "id": "rerank-1",
+            "model": payload.get("model", EMBEDDING_GEMMA2_MODEL_ID),
+            "mode": mode,
+            "results": results,
+            "usage": {"total_tokens": 256},
+        }
+        await self._write_response(writer, 200, "application/json", json.dumps(resp_obj).encode("utf-8"))
+
     async def _dispatch_request(
         self,
         writer: asyncio.StreamWriter,
@@ -435,6 +539,10 @@ class _MockSseServer:
             await self._handle_chat_post(writer, body)
         elif method == "POST" and path == "/v1/classify":
             await self._handle_classify_post(writer, body)
+        elif method == "POST" and path == "/v1/embeddings":
+            await self._handle_embeddings_post(writer, body)
+        elif method == "POST" and path == "/v1/rerank":
+            await self._handle_rerank_post(writer, body)
         else:
             await self._write_response(writer, 404, "application/json", b'{"error":"not found"}')
 
@@ -3261,3 +3369,503 @@ def test_bench_serve_gemma4_12b_multimodal_auto_detection(tmp_path: Path) -> Non
     sup_disabled, ids_disabled = asyncio.run(probe_and_run(has_vision=1, has_audio=1, vision_mode=3))
     assert sup_disabled is False
     assert "l3_vision_single_img_ttft" not in ids_disabled
+
+
+def test_embgemma2_model_normalization_case_filters_and_pipe_b_metrics() -> None:
+    assert is_embedding_gemma2_model(EMBEDDING_GEMMA2_MODEL_ID) is True
+    assert is_embedding_gemma2_model("embeddinggemma-2") is True
+    assert is_embedding_gemma2_model("EMBEDDINGGEMMA-2:fp8") is True
+    assert is_embedding_gemma2_model("gemma4:12b-it-qat") is False
+    assert is_embedding_gemma2_model(None) is False
+
+    assert default_l3_cases(EMBEDDING_GEMMA2_MODEL_ID) == bench_serve.L3_EMBGEMMA2_VALID_CASES
+    assert default_l3_cases("embeddinggemma-2", coexist_models=("gemma4:12b-it-qat",)) == (
+        *bench_serve.L3_EMBGEMMA2_VALID_CASES,
+        bench_serve.L3_EMBGEMMA2_COEXIST_12B_CASE,
+    )
+    assert (
+        default_l3_cases(
+            EMBEDDING_GEMMA2_MODEL_ID,
+            coexist_models=("gemma4:12b-it-qat", GEMMA4_26B_MODEL_ID, PPLX_DECIDER_MODEL_ID),
+        )
+        == bench_serve.L3_EMBGEMMA2_ALL_CASES
+    )
+    assert parse_l3_case_filter(
+        "rerank_dense_16,embed_text_b1_s32_b64,coexist_26b_embgemma2",
+        model_id="embeddinggemma-2",
+    ) == ("embed_text_b1_s32_b64", "rerank_dense_16", "coexist_26b_embgemma2")
+    with pytest.raises(ValueError, match="unsupported --cases"):
+        parse_l3_case_filter("pp512", model_id=EMBEDDING_GEMMA2_MODEL_ID)
+
+    before_prom = "\n".join(
+        [
+            "warp_embed_requests_total 10",
+            "warp_embed_items_total 20",
+            "warp_embed_graph_launches_total 8",
+            "warp_embed_eager_launches_total 2",
+            "warp_pipe_a_preempt_yields_total 5",
+            "warp_green_ctx_active 1",
+            "warp_green_ctx_p0_sms 16",
+            "warp_green_ctx_backfill_sms 154",
+            "warp_engine_pinned_ram_peak_bytes 536870912",
+        ]
+    )
+    after_prom = "\n".join(
+        [
+            "warp_embed_requests_total 25",
+            "warp_embed_items_total 84",
+            "warp_embed_graph_launches_total 22",
+            "warp_embed_eager_launches_total 3",
+            "warp_pipe_a_preempt_yields_total 17",
+            "warp_green_ctx_active 1",
+            "warp_green_ctx_p0_sms 16",
+            "warp_green_ctx_backfill_sms 154",
+            "warp_engine_pinned_ram_peak_bytes 536870912",
+        ]
+    )
+    delta = compute_pipe_b_metrics_delta(parse_pipe_b_metrics(before_prom), parse_pipe_b_metrics(after_prom))
+    assert delta.embed_requests == 15
+    assert delta.embed_items == 64
+    assert delta.embed_graph_launches == 14
+    assert delta.embed_eager_launches == 1
+    assert delta.pipe_a_preempt_yields == 12
+    assert delta.green_ctx_active == 1
+    assert delta.green_ctx_p0_sms == 16
+    assert delta.green_ctx_backfill_sms == 154
+    extras = build_pipe_b_case_extras(delta, vram_peak_mib=1420.0, rss_peak_mib=980.0, pipe_a_decode_tok_s=52.3)
+    assert extras["pipe_a_preempt_yields"] == 12
+    assert extras["embed_graph_launches"] == 14
+    assert extras["green_ctx_active"] == 1
+    assert extras["green_ctx_p0_sms"] == 16
+    assert extras["green_ctx_backfill_sms"] == 154
+    assert extras["pipe_a_decode_tok_s"] == pytest.approx(52.3)
+
+
+def test_bench_serve_embgemma2_full_l3_suite_and_bench_diff(tmp_path: Path) -> None:
+    l2_doc = _make_sample_l2_baseline()
+    l2_doc["model_id"] = EMBEDDING_GEMMA2_MODEL_ID
+    l2_doc["cases"] = []
+    l2_path = tmp_path / "l2_embgemma2.json"
+    l2_path.write_text(json.dumps(l2_doc), encoding="utf-8")
+
+    async def run_embgemma2() -> tuple[dict[str, Any], _MockSseServer]:
+        server = _MockSseServer(
+            embed_delay_s=0.0005,
+            rerank_delay_s=0.001,
+            model_ids=[EMBEDDING_GEMMA2_MODEL_ID],
+            expose_pipe_b_metrics=True,
+            green_ctx_active=0,
+            vram_audio_bytes=0,
+            pinned_audio_bytes=611_221_504,
+            pinned_ram_bytes=940 * 1024 * 1024,
+        )
+        url = await server.start()
+        fake_nvml = NvmlMonitor(_FakeNvmlBackend([NvmlSnapshot(2775, 13801, 75.0, 52, 0x0, 1450.0, 14550.0, 16000.0)]))
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                server_pid=os.getpid(),
+                model_id="embeddinggemma-2",
+                warmup=1,
+                passes=2,
+                no_probe=True,
+                l2_baseline_path=l2_path,
+            )
+            doc, _ = await run_l3_bench_async(config, monitor=fake_nvml)
+            return doc, server
+        finally:
+            await server.stop()
+
+    doc, server = asyncio.run(run_embgemma2())
+    assert is_schema_v1(doc)
+    assert doc["model_id"] == EMBEDDING_GEMMA2_MODEL_ID
+    assert doc["throttled"] is False
+    # Embed-only run must never send any /v1/chat/completions warmup or timed requests.
+    assert server.requests_received == []
+    assert [c["id"] for c in doc["cases"]] == [
+        "l3_embed_text_b1_s32_float_ms",
+        "l3_embed_text_b1_s32_b64_ms",
+        "l3_embed_text_b64_s64_emb_s",
+        "l3_embed_image_single_ms",
+        "l3_embed_audio_30s_ms",
+        "l3_embed_trimodal_ms",
+        "l3_rerank_dense_16_ms",
+    ]
+    by_id = {c["id"]: c for c in doc["cases"]}
+    assert by_id["l3_embed_text_b1_s32_float_ms"]["sla_limit"] == 2.5
+    assert by_id["l3_embed_text_b1_s32_b64_ms"]["sla_limit"] == 2.5
+    assert by_id["l3_embed_text_b64_s64_emb_s"]["unit"] == "emb/s"
+    assert by_id["l3_embed_text_b64_s64_emb_s"]["direction"] == "higher_is_better"
+    assert by_id["l3_embed_text_b1_s32_b64_ms"]["extras"]["embed_graph_launches"] == 2
+    assert by_id["l3_embed_text_b64_s64_emb_s"]["extras"]["embed_items"] == 128
+    assert by_id["l3_embed_audio_30s_ms"]["extras"]["pinned_audio_mib"] == pytest.approx(611_221_504 / (1024.0**2))
+    assert by_id["l3_rerank_dense_16_ms"]["extras"]["rerank_docs_s"] > 0.0
+
+    # Verify exact request wire payloads across float, base64, B=64, image, 30s audio, trimodal, and dense rerank.
+    embed_reqs = server.embed_requests_received
+    assert any(
+        r["encoding_format"] == "float" and r["dimensions"] == 768 and isinstance(r["input"], str) for r in embed_reqs
+    )
+    assert any(
+        r["encoding_format"] == "base64" and r["dimensions"] == 768 and isinstance(r["input"], str) for r in embed_reqs
+    )
+    assert any(isinstance(r["input"], list) and len(r["input"]) == 64 for r in embed_reqs)
+    mm_reqs = [r["input"]["content"] for r in embed_reqs if isinstance(r["input"], dict)]
+    assert any([p["type"] for p in parts] == ["image_url"] for parts in mm_reqs)
+    assert any([p["type"] for p in parts] == ["input_audio"] for parts in mm_reqs)
+    assert any([p["type"] for p in parts] == ["text", "image_url", "input_audio"] for parts in mm_reqs)
+
+    assert len(server.rerank_requests_received) == 3  # 1 warmup + 2 passes
+    rerank_req = server.rerank_requests_received[0]
+    assert rerank_req["mode"] == "dense"
+    assert rerank_req["dimensions"] == 256
+    assert len(rerank_req["documents"]) == 16
+
+    report, violations = compare_runs(doc, copy.deepcopy(doc))
+    assert not violations
+    assert "Result: PASS (7 case(s))" in report
+
+
+def test_bench_serve_embgemma2_coexist_12b_26b_and_hybrid() -> None:
+    async def run_coexist_all() -> tuple[dict[str, Any], _MockSseServer]:
+        server = _MockSseServer(
+            chunked=True,
+            delay_per_token_s=0.015,
+            embed_delay_s=0.0005,
+            rerank_delay_s=0.001,
+            model_ids=[
+                "gemma4:12b-it-qat",
+                GEMMA4_26B_MODEL_ID,
+                PPLX_DECIDER_MODEL_ID,
+                EMBEDDING_GEMMA2_MODEL_ID,
+            ],
+            expose_pipe_b_metrics=True,
+            pipe_a_preempt_yields_per_embed=3,
+            green_ctx_active=0,
+        )
+        url = await server.start()
+        try:
+            config = ServeBenchConfig(
+                url=url,
+                cases=("coexist_12b_embgemma2", "coexist_26b_embgemma2", "rerank_hybrid_16"),
+                warmup=0,
+                passes=2,
+                max_tokens=8,
+                no_probe=True,
+                no_nvml=True,
+            )
+            doc, _ = await run_l3_bench_async(config)
+            return doc, server
+        finally:
+            await server.stop()
+
+    doc, server = asyncio.run(run_coexist_all())
+    # Auto-detects embeddinggemma-2:latest even when gemma4:12b-it-qat appears first in /v1/models.
+    assert doc["model_id"] == EMBEDDING_GEMMA2_MODEL_ID
+    assert [c["id"] for c in doc["cases"]] == [
+        "l3_coexist_12b_embgemma2_ms",
+        "l3_coexist_26b_embgemma2_ms",
+        "l3_rerank_hybrid_16_ms",
+    ]
+    c12, c26, chybrid = doc["cases"]
+    for coexist_case in (c12, c26):
+        assert coexist_case["sla_limit"] == 2.5
+        extras = coexist_case["extras"]
+        assert extras["pipe_a_preempt_yields"] == 6
+        assert extras["embed_graph_launches"] == 2
+        assert extras["green_ctx_active"] == 0
+        assert extras["pipe_a_decode_tok_s"] > 0.0
+
+    # Background chat saturation hit both 12b and 26b, and embeddings overlapped active chat chunks.
+    chat_models = {r["model"] for r in server.requests_received}
+    assert chat_models == {"gemma4:12b-it-qat", GEMMA4_26B_MODEL_ID}
+    assert server.embed_overlap_observations[0][0] >= 1
+    assert server.embed_overlap_observations[0][1] == 0
+
+    assert len(server.rerank_requests_received) == 2
+    hreq = server.rerank_requests_received[0]
+    assert hreq["mode"] == "hybrid"
+    assert hreq["dimensions"] == 256
+    assert hreq["top_n"] == 3
+    assert hreq["pre_filter_k"] == 9
+    assert hreq["cross_encoder_model"] == PPLX_DECIDER_MODEL_ID
+    assert len(hreq["documents"]) == 16
+    assert chybrid["unit"] == "ms"
+
+
+def test_bench_serve_embgemma2_cli_aliases_and_error_paths(tmp_path: Path) -> None:
+    emb_file = tmp_path / "emb.warp"
+    chat_file = tmp_path / "12b.warp"
+    parsed = bench_serve.build_parser().parse_args(
+        [
+            "--warp-bin",
+            str(tmp_path / "warp"),
+            "--warp-file",
+            str(emb_file),
+            "--coexist-file",
+            str(chat_file),
+            "--coexist-model",
+            "gemma4:12b-it-qat",
+        ]
+    )
+    assert parsed.model_path == emb_file
+    assert parsed.extra_model_path == [chat_file]
+    assert parsed.coexist_model == "gemma4:12b-it-qat"
+
+    with pytest.raises(ValueError, match="requires --extra-model-path"):
+        asyncio.run(
+            run_l3_bench_async(
+                ServeBenchConfig(
+                    warp_bin=tmp_path / "warp",
+                    model_path=emb_file,
+                    cases=("coexist_12b_embgemma2",),
+                    no_probe=True,
+                    no_nvml=True,
+                )
+            )
+        )
+
+    # Chat error during coexistence aborts immediately without calling /v1/embeddings.
+    async def run_chat_fail() -> list[dict[str, Any]]:
+        fail_srv = _MockSseServer(chat_status_code=500, model_ids=[EMBEDDING_GEMMA2_MODEL_ID, "gemma4:12b-it-qat"])
+        fail_url = await fail_srv.start()
+        try:
+            with pytest.raises(HttpStatusError) as exc_info:
+                await run_l3_bench_async(
+                    ServeBenchConfig(
+                        url=fail_url,
+                        model_id=EMBEDDING_GEMMA2_MODEL_ID,
+                        cases=("coexist_12b_embgemma2",),
+                        warmup=0,
+                        passes=1,
+                        no_probe=True,
+                        no_nvml=True,
+                    )
+                )
+            assert exc_info.value.status_code == 500
+            return list(fail_srv.embed_requests_received)
+        finally:
+            await fail_srv.stop()
+
+    assert asyncio.run(run_chat_fail()) == []
+
+    # Embeddings and rerank HTTP errors propagate cleanly via HttpStatusError.
+    async def run_pipe_b_errors() -> None:
+        err_srv = _MockSseServer(
+            embed_status_code=400,
+            rerank_status_code=404,
+            model_ids=[EMBEDDING_GEMMA2_MODEL_ID],
+        )
+        err_url = await err_srv.start()
+        try:
+            with pytest.raises(HttpStatusError) as emb_exc:
+                await run_l3_bench_async(
+                    ServeBenchConfig(
+                        url=err_url,
+                        model_id=EMBEDDING_GEMMA2_MODEL_ID,
+                        cases=("embed_text_b1_s32_b64",),
+                        warmup=0,
+                        passes=1,
+                        no_probe=True,
+                        no_nvml=True,
+                    )
+                )
+            assert emb_exc.value.status_code == 400
+            with pytest.raises(HttpStatusError) as rrk_exc:
+                await run_l3_bench_async(
+                    ServeBenchConfig(
+                        url=err_url,
+                        model_id=EMBEDDING_GEMMA2_MODEL_ID,
+                        cases=("rerank_dense_16",),
+                        warmup=0,
+                        passes=1,
+                        no_probe=True,
+                        no_nvml=True,
+                    )
+                )
+            assert rrk_exc.value.status_code == 404
+        finally:
+            await err_srv.stop()
+
+    asyncio.run(run_pipe_b_errors())
+
+
+def test_bench_serve_embgemma2_coexist_routing_and_l3_vs_l2_overhead() -> None:
+    # 1. --coexist-model without "pplx" routes cleanly to rerank_hybrid_16 when no chat coexist is active.
+    async def run_custom_rerank_model() -> list[dict[str, Any]]:
+        srv = _MockSseServer(
+            rerank_delay_s=0.0005,
+            model_ids=[EMBEDDING_GEMMA2_MODEL_ID, "custom-reranker:4b"],
+            expose_pipe_b_metrics=True,
+        )
+        url = await srv.start()
+        try:
+            await run_l3_bench_async(
+                ServeBenchConfig(
+                    url=url,
+                    model_id=EMBEDDING_GEMMA2_MODEL_ID,
+                    coexist_model_id="custom-reranker:4b",
+                    cases=("rerank_hybrid_16",),
+                    warmup=0,
+                    passes=1,
+                    no_probe=True,
+                    no_nvml=True,
+                )
+            )
+            return list(srv.rerank_requests_received)
+        finally:
+            await srv.stop()
+
+    rerank_reqs = asyncio.run(run_custom_rerank_model())
+    assert len(rerank_reqs) == 1
+    assert rerank_reqs[0]["cross_encoder_model"] == "custom-reranker:4b"
+
+    # 2. Both 12b + 26b coexist selected together: --coexist-model overrides ONLY the matching family.
+    async def run_dual_family_override() -> list[str]:
+        srv = _MockSseServer(
+            chunked=True,
+            delay_per_token_s=0.008,
+            embed_delay_s=0.0005,
+            model_ids=[EMBEDDING_GEMMA2_MODEL_ID, "gemma4:12b-custom", GEMMA4_26B_MODEL_ID],
+            expose_pipe_b_metrics=True,
+        )
+        url = await srv.start()
+        try:
+            await run_l3_bench_async(
+                ServeBenchConfig(
+                    url=url,
+                    model_id=EMBEDDING_GEMMA2_MODEL_ID,
+                    coexist_model_id="gemma4:12b-custom",
+                    cases=("coexist_12b_embgemma2", "coexist_26b_embgemma2"),
+                    warmup=0,
+                    passes=1,
+                    max_tokens=4,
+                    no_probe=True,
+                    no_nvml=True,
+                )
+            )
+            return sorted({r["model"] for r in srv.requests_received})
+        finally:
+            await srv.stop()
+
+    assert asyncio.run(run_dual_family_override()) == ["gemma4:12b-custom", GEMMA4_26B_MODEL_ID]
+
+    # 3. Non-default chat model loaded in coexist_models is selected instead of unloaded gemma4:12b-it-qat.
+    fake_client = KeepAliveHttpClient("http://127.0.0.1:1")
+    ctx_fallback = _RunContext(
+        client=fake_client,
+        monitor=NvmlMonitor(NullNvmlBackend()),
+        model_id=EMBEDDING_GEMMA2_MODEL_ID,
+        server_pid=None,
+        warmup=0,
+        passes=1,
+        max_tokens=8,
+        gddr7_bw_gbs=0.0,
+        active_weight_bytes=None,
+        l2_baseline=None,
+        coexist_models=("qwen4:14b-custom", PPLX_DECIDER_MODEL_ID),
+    )
+    assert (
+        bench_serve._resolve_embgemma2_coexist_chat_id(
+            ctx_fallback, default_chat_model="gemma4:12b-it-qat", both_chat_coexist=False
+        )
+        == "qwen4:14b-custom"
+    )
+
+    # 4. render_l3_vs_l2_overhead pairs L3 embedding cases with l2_embed_* baselines automatically.
+    l2_doc = {
+        "cases": [
+            {
+                "id": "l2_embed_text_b1_s32_ms",
+                "metric": "embed_latency",
+                "unit": "ms",
+                "direction": "lower_is_better",
+                "p50": 1.70,
+            },
+            {
+                "id": "l2_embed_text_b64_s64_emb_s",
+                "metric": "embed_throughput",
+                "unit": "emb/s",
+                "direction": "higher_is_better",
+                "p50": 1900.0,
+            },
+            {
+                "id": "l2_embed_image_1img_ms",
+                "metric": "embed_image_latency",
+                "unit": "ms",
+                "direction": "lower_is_better",
+                "p50": 40.0,
+            },
+            {
+                "id": "l2_embed_audio_30s_ms",
+                "metric": "embed_audio_latency",
+                "unit": "ms",
+                "direction": "lower_is_better",
+                "p50": 62.0,
+            },
+            {
+                "id": "l2_embed_trimodal_e2e_ms",
+                "metric": "embed_trimodal_latency",
+                "unit": "ms",
+                "direction": "lower_is_better",
+                "p50": 100.0,
+            },
+        ]
+    }
+    l3_doc = {
+        "cases": [
+            {
+                "id": "l3_embed_text_b1_s32_float_ms",
+                "metric": "embed_latency",
+                "unit": "ms",
+                "direction": "lower_is_better",
+                "p50": 1.91,
+            },
+            {
+                "id": "l3_embed_text_b1_s32_b64_ms",
+                "metric": "embed_latency",
+                "unit": "ms",
+                "direction": "lower_is_better",
+                "p50": 1.87,
+            },
+            {
+                "id": "l3_embed_text_b64_s64_emb_s",
+                "metric": "embed_throughput",
+                "unit": "emb/s",
+                "direction": "higher_is_better",
+                "p50": 1750.0,
+            },
+            {
+                "id": "l3_embed_image_single_ms",
+                "metric": "embed_image_latency",
+                "unit": "ms",
+                "direction": "lower_is_better",
+                "p50": 39.0,
+            },
+            {
+                "id": "l3_embed_audio_30s_ms",
+                "metric": "embed_audio_latency",
+                "unit": "ms",
+                "direction": "lower_is_better",
+                "p50": 74.0,
+            },
+            {
+                "id": "l3_embed_trimodal_ms",
+                "metric": "embed_trimodal_latency",
+                "unit": "ms",
+                "direction": "lower_is_better",
+                "p50": 90.0,
+            },
+        ]
+    }
+    md, violations = render_l3_vs_l2_overhead(l2_doc, l3_doc)
+    assert not violations
+    for expected_id in (
+        "l3_embed_text_b1_s32_float_ms",
+        "l3_embed_text_b1_s32_b64_ms",
+        "l3_embed_text_b64_s64_emb_s",
+        "l3_embed_image_single_ms",
+        "l3_embed_audio_30s_ms",
+        "l3_embed_trimodal_ms",
+    ):
+        assert expected_id in md

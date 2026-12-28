@@ -105,6 +105,7 @@ inline constexpr uint64_t kScaleRowStride = 16ULL;
 [[nodiscard]] cublasStatus_t create_configured_desc(const CublasLtSession& session,
                                                     CublasLtPrecision precision,
                                                     CublasLtPointerMode pointer_mode,
+                                                    uint32_t sm_count_target,
                                                     cublasLtMatmulDesc_t& out_desc) noexcept {
     cublasStatus_t st = session.matmul_desc_create(&out_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
     if (st != CUBLAS_STATUS_SUCCESS) {
@@ -126,6 +127,14 @@ inline constexpr uint64_t kScaleRowStride = 16ULL;
     st = session.matmul_desc_set_attribute(out_desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, ptr_mode);
     if (st != CUBLAS_STATUS_SUCCESS) {
         return st;
+    }
+    if (sm_count_target > 0U) {
+        const auto sm_target = static_cast<int32_t>(sm_count_target);
+        st = session.matmul_desc_set_attribute(out_desc, CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET,
+                                               sm_target);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            return st;
+        }
     }
     if (precision == CublasLtPrecision::BF16) {
         return CUBLAS_STATUS_SUCCESS;
@@ -198,7 +207,8 @@ inline constexpr uint64_t kScaleRowStride = 16ULL;
 } // namespace
 
 CublasLtWorkspaceLayout derive_cublaslt_workspace_layout(const TierBudget& budget) noexcept {
-    const uint32_t count = budget.green_ctx_enabled ? 2U : 1U;
+    const bool dual = budget.green_ctx_enabled || (budget.green_ctx_p0_sms > 0U);
+    const uint32_t count = dual ? 2U : 1U;
     const uint64_t per_slot = budget.cublaslt_workspaces_bytes / static_cast<uint64_t>(count);
     return CublasLtWorkspaceLayout{
         .workspace_count = count,
@@ -215,6 +225,7 @@ size_t CublasLtAlgoKeyHash::operator()(const CublasLtAlgoKey& key) const noexcep
     h = hash_mix(h, static_cast<uint64_t>(key.output_dtype));
     h = hash_mix(h, static_cast<uint64_t>(key.output_layout));
     h = hash_mix(h, static_cast<uint64_t>(key.pointer_mode));
+    h = hash_mix(h, static_cast<uint64_t>(key.sm_count_target));
     return static_cast<size_t>(h);
 }
 
@@ -261,7 +272,8 @@ warp_status_t validate_cublaslt_key(const CublasLtAlgoKey& key) noexcept {
         !is_valid_pointer_mode(key.pointer_mode)) {
         return WARP_ERR_INVALID_ARG;
     }
-    if (key.n == 0ULL || key.k == 0ULL || key.n > kMaxCublasDim || key.k > kMaxCublasDim) {
+    if (key.n == 0ULL || key.k == 0ULL || key.n > kMaxCublasDim || key.k > kMaxCublasDim ||
+        static_cast<uint64_t>(key.sm_count_target) > kMaxCublasDim) {
         return WARP_ERR_INVALID_ARG;
     }
     if (key.precision == CublasLtPrecision::MXFP8 && (key.k % kCublasLtMxfp8GroupSize) != 0ULL) {
@@ -296,6 +308,16 @@ warp_status_t validate_cublaslt_operands(const CublasLtAlgoKey& key,
     if (!validate_pointer_mode_scalars(key.pointer_mode, operands) ||
         !validate_scale_pointers(key.precision, operands)) {
         return WARP_ERR_INVALID_ARG;
+    }
+    if (operands.output_ld != 0ULL) {
+        const uint64_t min_ld =
+            (key.output_layout == CublasLtOutputLayout::RowMajor) ? key.n : operands.m;
+        const size_t elem_sz = (key.output_dtype == CublasLtOutputDtype::BF16) ? 2U : 4U;
+        if (operands.output_ld < min_ld || operands.output_ld > kMaxCublasDim ||
+            ((static_cast<size_t>(operands.output_ld) * elem_sz) % kCublasLtMinAlignmentBytes) !=
+                0U) {
+            return WARP_ERR_INVALID_ARG;
+        }
     }
     return WARP_OK;
 }
@@ -374,12 +396,14 @@ CublasLtPipelineState::~CublasLtPipelineState() noexcept {
 
 CublasLtPipelineState::CublasLtPipelineState(CublasLtPipelineState&& other) noexcept
     : session_(other.session_), handle_(other.handle_), workspace_(other.workspace_),
-      workspace_bytes_(other.workspace_bytes_), op_descs_(other.op_descs_),
-      a_layouts_(other.a_layouts_), b_layouts_(other.b_layouts_), d_layouts_(other.d_layouts_) {
+      workspace_bytes_(other.workspace_bytes_), sm_count_target_(other.sm_count_target_),
+      op_descs_(other.op_descs_), a_layouts_(other.a_layouts_), b_layouts_(other.b_layouts_),
+      d_layouts_(other.d_layouts_) {
     other.session_ = nullptr;
     other.handle_ = nullptr;
     other.workspace_ = nullptr;
     other.workspace_bytes_ = 0U;
+    other.sm_count_target_ = 0U;
     other.op_descs_.fill(nullptr);
     other.a_layouts_.fill(nullptr);
     other.b_layouts_.fill(nullptr);
@@ -395,6 +419,7 @@ CublasLtPipelineState& CublasLtPipelineState::operator=(CublasLtPipelineState&& 
     handle_ = other.handle_;
     workspace_ = other.workspace_;
     workspace_bytes_ = other.workspace_bytes_;
+    sm_count_target_ = other.sm_count_target_;
     op_descs_ = other.op_descs_;
     a_layouts_ = other.a_layouts_;
     b_layouts_ = other.b_layouts_;
@@ -403,6 +428,7 @@ CublasLtPipelineState& CublasLtPipelineState::operator=(CublasLtPipelineState&& 
     other.handle_ = nullptr;
     other.workspace_ = nullptr;
     other.workspace_bytes_ = 0U;
+    other.sm_count_target_ = 0U;
     other.op_descs_.fill(nullptr);
     other.a_layouts_.fill(nullptr);
     other.b_layouts_.fill(nullptr);
@@ -411,18 +437,21 @@ CublasLtPipelineState& CublasLtPipelineState::operator=(CublasLtPipelineState&& 
 }
 
 warp_status_t CublasLtPipelineState::init(const CublasLtSession& session, std::byte* workspace,
-                                          size_t workspace_bytes) noexcept {
+                                          size_t workspace_bytes,
+                                          uint32_t sm_count_target) noexcept {
     reset();
     if (!session.available()) {
         return WARP_ERR_CUDA;
     }
-    if (!is_cublaslt_aligned(workspace) || workspace_bytes == 0U) {
+    if (!is_cublaslt_aligned(workspace) || workspace_bytes == 0U ||
+        static_cast<uint64_t>(sm_count_target) > kMaxCublasDim) {
         return WARP_ERR_INVALID_ARG;
     }
 
     session_ = &session;
     workspace_ = workspace;
     workspace_bytes_ = workspace_bytes;
+    sm_count_target_ = sm_count_target;
 
     cublasStatus_t st = session.create(&handle_);
     if (st != CUBLAS_STATUS_SUCCESS) {
@@ -443,7 +472,8 @@ warp_status_t CublasLtPipelineState::init(const CublasLtSession& session, std::b
     for (const CublasLtPrecision precision : kPrecisions) {
         for (const CublasLtPointerMode pointer_mode : kPointerModes) {
             const size_t idx = op_desc_index(precision, pointer_mode);
-            st = create_configured_desc(session, precision, pointer_mode, op_descs_[idx]);
+            st = create_configured_desc(session, precision, pointer_mode, sm_count_target_,
+                                        op_descs_[idx]);
             if (st != CUBLAS_STATUS_SUCCESS) {
                 reset();
                 return cublas_status_to_warp_status(st);
@@ -514,6 +544,7 @@ void CublasLtPipelineState::reset() noexcept {
     session_ = nullptr;
     workspace_ = nullptr;
     workspace_bytes_ = 0U;
+    sm_count_target_ = 0U;
 }
 
 bool CublasLtPipelineState::valid() const noexcept {

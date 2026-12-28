@@ -32,7 +32,6 @@ target_link_libraries(warp_gemma4_vit
     warp_cublaslt_executor
     warp_kernels_host
   PRIVATE
-    warp_kernels_dense_int4
     CUDA::cudart_static
 )
 

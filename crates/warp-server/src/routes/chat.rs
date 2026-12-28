@@ -150,7 +150,7 @@ async fn handle_chat_completions(
 
     // 2. Admission permit (immediate 503 capacity_exceeded when full).
     let permit = state
-        .admission
+        .admission_pipe_a
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::capacity_exceeded("Server concurrency capacity exceeded"))?;

@@ -472,6 +472,7 @@ impl InferenceBackend for SharedVisionBackend {
             },
             top_logprobs: Vec::new(),
             classify_logits: Vec::new(),
+            embed_floats: Vec::new(),
         });
         let _ = tx.send(MockEvent {
             event: EventFields {
@@ -488,6 +489,7 @@ impl InferenceBackend for SharedVisionBackend {
             },
             top_logprobs: Vec::new(),
             classify_logits: Vec::new(),
+            embed_floats: Vec::new(),
         });
 
         let cancel_handle = CancelHandle::Backend {

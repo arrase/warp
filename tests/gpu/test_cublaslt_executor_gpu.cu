@@ -1649,5 +1649,216 @@ TEST_F(CublasLtExecutorGpuTest, PrepareOneDeterministicAcrossRepeatedExecutors) 
     }
 }
 
+TEST_F(CublasLtExecutorGpuTest, WarmupForGraphCaptureAndSmCountTarget) {
+    int dev_sms = 0;
+    ASSERT_EQ(cudaDeviceGetAttribute(&dev_sms, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+    ASSERT_GT(dev_sms, 0);
+    const uint32_t sm_target = std::min<uint32_t>(16U, static_cast<uint32_t>(dev_sms));
+
+    GpuBuf ws_sm(kWorkspaceBytes);
+    CublasLtPipelineState pipeline_sm;
+    ASSERT_EQ(pipeline_sm.init(CublasLtSession::shared(), ws_sm.ptr, ws_sm.bytes, sm_target),
+              WARP_OK);
+    EXPECT_EQ(pipeline_sm.sm_count_target(), sm_target);
+
+    constexpr uint64_t kN = 128ULL;
+    constexpr uint64_t kK = 256ULL;
+    constexpr uint64_t kPrefillM = 64ULL;
+
+    GpuBuf d_w_bf16((kN * kK * sizeof(__nv_bfloat16)) + 256U);
+    GpuBuf d_x_bf16(kPrefillM * kK * sizeof(__nv_bfloat16));
+    GpuBuf d_out_bf16_dec(kN * sizeof(__nv_bfloat16));
+    GpuBuf d_out_bf16_pre(kPrefillM * kN * sizeof(__nv_bfloat16));
+    GpuBuf d_w_nv(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, kN, kK));
+    GpuBuf d_x_nv(cublaslt_ab_matrix_bytes(CublasLtPrecision::NVFP4, 1ULL, kK));
+    GpuBuf d_sw_nv(cublaslt_nvfp4_scale_bytes(kN, kK) + 256U);
+    GpuBuf d_sx_nv(cublaslt_nvfp4_scale_bytes(1ULL, kK));
+    GpuBuf d_out_nv(kN * sizeof(__nv_bfloat16));
+    GpuBuf d_alpha(sizeof(float));
+    GpuBuf d_beta(sizeof(float));
+
+    d_w_bf16.fill(0x3C);
+    d_x_bf16.fill(0x3D);
+    d_w_nv.fill(0x23);
+    d_x_nv.fill(0x41);
+    d_sw_nv.fill(0x38);
+    d_sx_nv.fill(0x38);
+    const float one = 1.0F;
+    const float zero = 0.0F;
+    d_alpha.upload(&one, sizeof(one));
+    d_beta.upload(&zero, sizeof(zero));
+
+    // Spec 0 leaves sm_count_target == 0 (resolved to pipeline_sm's sm_target); others set it.
+    CublasLtAlgoKey bf16_dec_wild = make_key(CublasLtPrecision::BF16, kN, kK,
+                                             CublasLtRegime::Decode, CublasLtOutputDtype::BF16);
+    CublasLtAlgoKey bf16_dec_sm = bf16_dec_wild;
+    bf16_dec_sm.sm_count_target = sm_target;
+
+    CublasLtAlgoKey bf16_pre_sm = make_key(CublasLtPrecision::BF16, kN, kK, CublasLtRegime::Prefill,
+                                           CublasLtOutputDtype::BF16);
+    bf16_pre_sm.sm_count_target = sm_target;
+
+    CublasLtAlgoKey fp8_dec_sm =
+        make_key(CublasLtPrecision::FP8, kN, kK, CublasLtRegime::Decode, CublasLtOutputDtype::BF16);
+    fp8_dec_sm.sm_count_target = sm_target;
+
+    CublasLtAlgoKey mxfp8_dec_sm = make_key(CublasLtPrecision::MXFP8, kN, kK,
+                                            CublasLtRegime::Decode, CublasLtOutputDtype::FP32);
+    mxfp8_dec_sm.sm_count_target = sm_target;
+
+    CublasLtAlgoKey nvfp4_dec_sm = make_key(
+        CublasLtPrecision::NVFP4, kN, kK, CublasLtRegime::Decode, CublasLtOutputDtype::BF16,
+        CublasLtOutputLayout::RowMajor, CublasLtPointerMode::Device);
+    nvfp4_dec_sm.sm_count_target = sm_target;
+
+    const std::array<CublasLtPrepareSpec, 5U> specs = {{
+        {.key = bf16_dec_wild},
+        {.key = bf16_pre_sm, .weight_sample = d_w_bf16.ptr},
+        {.key = fp8_dec_sm},
+        {.key = mxfp8_dec_sm},
+        {.key = nvfp4_dec_sm, .weight_sample = d_w_nv.ptr, .weight_scale_sample = d_sw_nv.ptr},
+    }};
+
+    // prepare(..., run_graph_warmup=true) prepares and warms all specs for graph capture.
+    ASSERT_EQ(executor_.prepare(pipeline_sm, specs, stream_.handle, /*run_graph_warmup=*/true),
+              WARP_OK);
+    EXPECT_TRUE(executor_.cache().contains(bf16_dec_sm));
+    EXPECT_FALSE(executor_.cache().contains(bf16_dec_wild));
+    EXPECT_TRUE(executor_.cache().contains(bf16_pre_sm));
+    EXPECT_TRUE(executor_.cache().contains(fp8_dec_sm));
+    EXPECT_TRUE(executor_.cache().contains(mxfp8_dec_sm));
+    EXPECT_TRUE(executor_.cache().contains(nvfp4_dec_sm));
+
+    // Direct warmup_for_graph_capture calls (empty and populated).
+    EXPECT_EQ(executor_.warmup_for_graph_capture(pipeline_sm, {}, stream_.handle), WARP_OK);
+    EXPECT_EQ(executor_.warmup_for_graph_capture(pipeline_sm, specs, stream_.handle), WARP_OK);
+
+    // CUDA Graph capture + replay immediately after warmup matches eager execution bit-exact.
+    const auto* const alpha_dev = reinterpret_cast<const float*>(d_alpha.ptr);
+    const auto* const beta_dev = reinterpret_cast<const float*>(d_beta.ptr);
+    const auto run_seq = [&]() {
+        ASSERT_EQ(executor_.execute(pipeline_sm, bf16_dec_wild,
+                                    {.m = 1ULL,
+                                     .weight = d_w_bf16.ptr,
+                                     .activation = d_x_bf16.ptr,
+                                     .output = d_out_bf16_dec.ptr},
+                                    stream_.handle),
+                  WARP_OK);
+        ASSERT_EQ(executor_.execute(pipeline_sm, bf16_pre_sm,
+                                    {.m = kPrefillM,
+                                     .weight = d_w_bf16.ptr,
+                                     .activation = d_x_bf16.ptr,
+                                     .output = d_out_bf16_pre.ptr},
+                                    stream_.handle),
+                  WARP_OK);
+        ASSERT_EQ(executor_.execute(pipeline_sm, nvfp4_dec_sm,
+                                    {.m = 1ULL,
+                                     .weight = d_w_nv.ptr,
+                                     .activation = d_x_nv.ptr,
+                                     .output = d_out_nv.ptr,
+                                     .weight_scales = d_sw_nv.ptr,
+                                     .activation_scales = d_sx_nv.ptr,
+                                     .alpha_dev = alpha_dev,
+                                     .beta_dev = beta_dev},
+                                    stream_.handle),
+                  WARP_OK);
+    };
+
+    d_out_bf16_dec.fill_async(0xA5, d_out_bf16_dec.bytes, stream_.handle);
+    d_out_bf16_pre.fill_async(0xA5, d_out_bf16_pre.bytes, stream_.handle);
+    d_out_nv.fill_async(0xA5, d_out_nv.bytes, stream_.handle);
+    run_seq();
+    ASSERT_EQ(cudaStreamSynchronize(stream_.handle), cudaSuccess);
+
+    std::vector<std::byte> eager_dec(d_out_bf16_dec.bytes);
+    std::vector<std::byte> eager_pre(d_out_bf16_pre.bytes);
+    std::vector<std::byte> eager_nv(d_out_nv.bytes);
+    d_out_bf16_dec.download(eager_dec.data(), eager_dec.size());
+    d_out_bf16_pre.download(eager_pre.data(), eager_pre.size());
+    d_out_nv.download(eager_nv.data(), eager_nv.size());
+
+    ASSERT_EQ(cudaStreamBeginCapture(stream_.handle, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    run_seq();
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream_.handle, &graph), cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+    cudaGraphExec_t graph_exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&graph_exec, graph, 0ULL), cudaSuccess);
+
+    d_out_bf16_dec.fill_async(0x5A, d_out_bf16_dec.bytes, stream_.handle);
+    d_out_bf16_pre.fill_async(0x5A, d_out_bf16_pre.bytes, stream_.handle);
+    d_out_nv.fill_async(0x5A, d_out_nv.bytes, stream_.handle);
+    ASSERT_EQ(cudaGraphLaunch(graph_exec, stream_.handle), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream_.handle), cudaSuccess);
+
+    std::vector<std::byte> graph_dec(d_out_bf16_dec.bytes);
+    std::vector<std::byte> graph_pre(d_out_bf16_pre.bytes);
+    std::vector<std::byte> graph_nv(d_out_nv.bytes);
+    d_out_bf16_dec.download(graph_dec.data(), graph_dec.size());
+    d_out_bf16_pre.download(graph_pre.data(), graph_pre.size());
+    d_out_nv.download(graph_nv.data(), graph_nv.size());
+
+    EXPECT_EQ(std::memcmp(eager_dec.data(), graph_dec.data(), eager_dec.size()), 0);
+    EXPECT_EQ(std::memcmp(eager_pre.data(), graph_pre.data(), eager_pre.size()), 0);
+    EXPECT_EQ(std::memcmp(eager_nv.data(), graph_nv.data(), eager_nv.size()), 0);
+    ASSERT_EQ(cudaGraphExecDestroy(graph_exec), cudaSuccess);
+    ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+
+    // Negative controls: sm_count_target mismatch, unprepared key, misaligned samples, capture.
+    CublasLtAlgoKey mismatched_sm = bf16_dec_sm;
+    mismatched_sm.sm_count_target = sm_target + 8U;
+    const std::array<CublasLtPrepareSpec, 1U> bad_sm_spec = {{{.key = mismatched_sm}}};
+    EXPECT_EQ(executor_.prepare_one(pipeline_sm, bad_sm_spec[0], stream_.handle),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(executor_.warmup_for_graph_capture(pipeline_sm, bad_sm_spec, stream_.handle),
+              WARP_ERR_INVALID_ARG);
+    EXPECT_EQ(executor_.execute(pipeline_sm, mismatched_sm,
+                                {.m = 1ULL,
+                                 .weight = d_w_bf16.ptr,
+                                 .activation = d_x_bf16.ptr,
+                                 .output = d_out_bf16_dec.ptr},
+                                stream_.handle),
+              WARP_ERR_INVALID_ARG);
+    // Pipeline with sm_count_target == 0 also rejects non-zero key sm_count_target.
+    const std::array<CublasLtPrepareSpec, 1U> nonzero_spec = {{{.key = bf16_dec_sm}}};
+    EXPECT_EQ(executor_.warmup_for_graph_capture(pipeline_, nonzero_spec, stream_.handle),
+              WARP_ERR_INVALID_ARG);
+
+    CublasLtAlgoKey uncached_sm = bf16_dec_sm;
+    uncached_sm.n = 256ULL;
+    const std::array<CublasLtPrepareSpec, 1U> uncached_spec = {{{.key = uncached_sm}}};
+    EXPECT_EQ(executor_.warmup_for_graph_capture(pipeline_sm, uncached_spec, stream_.handle),
+              WARP_ERR_INVALID_ARG);
+
+    const std::array<CublasLtPrepareSpec, 1U> bad_w_align = {
+        {{.key = bf16_pre_sm, .weight_sample = d_w_bf16.ptr + 16U}}};
+    EXPECT_EQ(executor_.warmup_for_graph_capture(pipeline_sm, bad_w_align, stream_.handle),
+              WARP_ERR_INVALID_ARG);
+
+    const std::array<CublasLtPrepareSpec, 1U> bad_sw_align = {
+        {{.key = nvfp4_dec_sm, .weight_scale_sample = d_sw_nv.ptr + 16U}}};
+    EXPECT_EQ(executor_.warmup_for_graph_capture(pipeline_sm, bad_sw_align, stream_.handle),
+              WARP_ERR_INVALID_ARG);
+
+    const CublasLtSession other_session;
+    ASSERT_TRUE(other_session.available());
+    CublasLtExecutor other_executor(other_session);
+    EXPECT_EQ(other_executor.warmup_for_graph_capture(pipeline_sm, specs, stream_.handle),
+              WARP_ERR_INVALID_ARG);
+
+    ASSERT_EQ(cudaStreamBeginCapture(stream_.handle, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    EXPECT_EQ(executor_.warmup_for_graph_capture(pipeline_sm, specs, stream_.handle),
+              WARP_ERR_INVALID_ARG);
+    cudaGraph_t bad_graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream_.handle, &bad_graph), cudaSuccess);
+    if (bad_graph != nullptr) {
+        ASSERT_EQ(cudaGraphDestroy(bad_graph), cudaSuccess);
+    }
+
+    pipeline_sm.reset();
+}
+
 } // namespace
 } // namespace warp

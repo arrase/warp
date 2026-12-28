@@ -707,6 +707,83 @@ TEST(OutputSlabPoolTest, ConcurrentMultiThreadReleaseSameHandleAndMpscStress) {
     }
 }
 
+TEST(OutputSlabPoolTest, DisjointClassIdBaseLockFreeRoutingAndValidation) {
+    OutputSlabPool pool_a(OutputSlabPoolConfig{
+        .class0_slots = 4U,
+        .class1_slots = 2U,
+        .class2_slots = 2U,
+        .class_id_base = 0U,
+    });
+    OutputSlabPool pool_b(OutputSlabPoolConfig{
+        .class0_slots = 1U,
+        .class1_slots = 1U,
+        .class2_slots = 1U,
+        .class_id_base = 4U,
+    });
+    EXPECT_EQ(pool_a.class_id_base(), 0U);
+    EXPECT_EQ(pool_b.class_id_base(), 4U);
+
+    // Invalid handles are owned by neither pool.
+    EXPECT_FALSE(pool_a.owns_handle(kInvalidHandle));
+    EXPECT_FALSE(pool_b.owns_handle(kInvalidHandle));
+    EXPECT_FALSE(pool_a.owns_handle(encode_handle(1U, 3U, 0U)));
+    EXPECT_FALSE(pool_b.owns_handle(encode_handle(1U, 3U, 0U)));
+    EXPECT_FALSE(pool_b.owns_handle(encode_handle(1U, 7U, 0U)));
+
+    // Acquire one lease from each size class in both pools and verify disjoint ownership.
+    const std::array<uint32_t, 3> req_sizes = {128U, 768U, 4096U};
+    std::array<OutputSlabLease, 3> leases_a{};
+    std::array<OutputSlabLease, 3> leases_b{};
+    for (size_t i = 0U; i < req_sizes.size(); ++i) {
+        leases_a[i] = pool_a.acquire(req_sizes[i], WARP_SLAB_TOP_LOGPROBS);
+        leases_b[i] = pool_b.acquire(req_sizes[i], WARP_SLAB_EMBED);
+        ASSERT_TRUE(leases_a[i].valid());
+        ASSERT_TRUE(leases_b[i].valid());
+
+        EXPECT_EQ(decode_handle(leases_a[i].handle).class_id, static_cast<uint8_t>(i));
+        EXPECT_EQ(decode_handle(leases_b[i].handle).class_id, static_cast<uint8_t>(4U + i));
+
+        EXPECT_TRUE(pool_a.owns_handle(leases_a[i].handle));
+        EXPECT_FALSE(pool_b.owns_handle(leases_a[i].handle));
+        EXPECT_TRUE(pool_b.owns_handle(leases_b[i].handle));
+        EXPECT_FALSE(pool_a.owns_handle(leases_b[i].handle));
+
+        // Cross-pool release must deterministically reject without mutating either pool.
+        EXPECT_EQ(pool_a.release(leases_b[i].handle), WARP_ERR_INVALID_HANDLE);
+        EXPECT_EQ(pool_b.release(leases_a[i].handle), WARP_ERR_INVALID_HANDLE);
+    }
+    EXPECT_EQ(pool_a.live_count(), 3ULL);
+    EXPECT_EQ(pool_b.live_count(), 3ULL);
+
+    // Lock-free route each handle by owns_handle(), verify recycle + ABA rejection on pool_b.
+    const uint64_t b0_first = leases_b[0].handle;
+    for (size_t i = 0U; i < req_sizes.size(); ++i) {
+        OutputSlabPool& owner_a = pool_b.owns_handle(leases_a[i].handle) ? pool_b : pool_a;
+        OutputSlabPool& owner_b = pool_b.owns_handle(leases_b[i].handle) ? pool_b : pool_a;
+        EXPECT_EQ(owner_a.release(leases_a[i].handle), WARP_OK);
+        EXPECT_EQ(owner_b.release(leases_b[i].handle), WARP_OK);
+    }
+    EXPECT_EQ(pool_a.live_count(), 0ULL);
+    EXPECT_EQ(pool_b.live_count(), 0ULL);
+
+    const OutputSlabLease b0_second = pool_b.acquire(128U, WARP_SLAB_EMBED);
+    ASSERT_TRUE(b0_second.valid());
+    EXPECT_EQ(decode_handle(b0_second.handle).class_id, 4U);
+    EXPECT_EQ(decode_handle(b0_second.handle).generation, 3U);
+    EXPECT_EQ(pool_b.release(b0_first), WARP_ERR_INVALID_HANDLE);
+    EXPECT_EQ(pool_b.release(b0_second.handle), WARP_OK);
+    EXPECT_EQ(pool_b.live_count(), 0ULL);
+
+    // Boundary check: class_id_base overflowing uint8_t class namespace is rejected cleanly.
+    EXPECT_THROW((void)OutputSlabPool(OutputSlabPoolConfig{
+                     .class0_slots = 1U,
+                     .class1_slots = 1U,
+                     .class2_slots = 1U,
+                     .class_id_base = 254U,
+                 }),
+                 std::invalid_argument);
+}
+
 // ---- StagingLeasePool ----
 
 TEST(StagingLeasePoolTest, VariableSizes64BTo32MiBAndCoalescing) {

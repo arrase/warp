@@ -9,7 +9,7 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
-use warp_ffi::{VisionMode, WarpEngine, WarpEngineOptions, prober_run, sys};
+use warp_ffi::{AudioMode, VisionMode, WarpEngine, WarpEngineOptions, prober_run, sys};
 use warp_security::{DEFAULT_BIND_IP, DEFAULT_MAX_BODY_BYTES, DEFAULT_PORT, SecurityConfig};
 use warp_server::{
     AppState, DEFAULT_MAX_CONCURRENCY, ModelLoadSpec, ServerRuntimeConfig, WarpRuntime,
@@ -73,6 +73,26 @@ impl VisionCliMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum AudioCliMode {
+    Auto,
+    Vram,
+    #[value(name = "encoder_region", alias = "encoder-region")]
+    EncoderRegion,
+    Disabled,
+}
+
+impl AudioCliMode {
+    const fn to_ffi(self) -> AudioMode {
+        match self {
+            Self::Auto => AudioMode::Auto,
+            Self::Vram => AudioMode::Vram,
+            Self::EncoderRegion => AudioMode::EncoderRegion,
+            Self::Disabled => AudioMode::Disabled,
+        }
+    }
+}
+
 fn parse_byte_size(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -130,17 +150,21 @@ struct ServeArgs {
     #[arg(long)]
     model_id: Option<String>,
 
-    /// Maximum concurrent batch size inside the scheduler
-    #[arg(long, default_value_t = 4)]
-    max_batch: u32,
+    /// Maximum concurrent batch size inside the scheduler (default: model-native auto)
+    #[arg(long)]
+    max_batch: Option<u32>,
 
-    /// Maximum context length in tokens
-    #[arg(long, default_value_t = 32768)]
-    max_context: u32,
+    /// Maximum context length in tokens (default: model-native auto)
+    #[arg(long)]
+    max_context: Option<u32>,
 
     /// Maximum concurrent admitted HTTP requests
     #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENCY)]
     max_concurrency: usize,
+
+    /// Enable CUDA Green Contexts SM partitioning for Pipeline B (requires >= 64 SMs)
+    #[arg(long, env = "WARP_ENABLE_GREEN_CTX")]
+    enable_green_ctx: bool,
 
     /// Force tied BF16 LM head instead of MXFP8 LM head
     #[arg(long)]
@@ -165,6 +189,10 @@ struct ServeArgs {
     /// Vision encoder placement mode (auto, vram, encoder_region, disabled)
     #[arg(long, value_enum, default_value_t = VisionCliMode::Auto)]
     vision_mode: VisionCliMode,
+
+    /// Audio encoder placement mode (auto, vram, encoder_region, disabled)
+    #[arg(long, value_enum, env = "WARP_AUDIO_MODE", default_value_t = AudioCliMode::Auto)]
+    audio_mode: AudioCliMode,
 
     /// Maximum HTTP request body size in bytes (default: 96MiB; accepts KiB/MiB/GiB)
     #[arg(long, default_value_t = DEFAULT_MAX_BODY_BYTES, value_parser = parse_usize_byte_size)]
@@ -208,6 +236,7 @@ fn run_serve(args: ServeArgs) -> Result<(), String> {
     }
 
     let model_specs = resolve_model_specs(&args)?;
+    let engine_flags = build_engine_flags(&args);
 
     let runtime_cfg = ServerRuntimeConfig {
         max_concurrency: args.max_concurrency,
@@ -224,6 +253,7 @@ fn run_serve(args: ServeArgs) -> Result<(), String> {
             prober_run(0, 0, true).map_err(|err| format!("hardware probe failed: {err}"))?;
 
         let engine = WarpEngine::create(&WarpEngineOptions {
+            flags: engine_flags,
             preprobed_result: Some(prober),
             ..Default::default()
         })
@@ -294,6 +324,14 @@ fn validate_preload_id(preload_id: &str) -> Result<(&str, String), String> {
     Ok((base_id, file_name))
 }
 
+fn build_engine_flags(args: &ServeArgs) -> u32 {
+    if args.enable_green_ctx {
+        sys::WARP_ENGINE_FLAG_ENABLE_GREEN_CTX
+    } else {
+        sys::WARP_ENGINE_FLAG_NONE
+    }
+}
+
 fn build_model_flags(args: &ServeArgs) -> u32 {
     let mut flags = sys::WARP_MODEL_FLAG_NONE;
     if args.tied_bf16_lm_head {
@@ -349,12 +387,13 @@ fn build_explicit_model_spec(
     Ok(ModelLoadSpec {
         path: path.to_path_buf(),
         model_id_override,
-        max_batch: args.max_batch,
-        max_context_tokens: args.max_context,
+        max_batch: args.max_batch.unwrap_or(0),
+        max_context_tokens: args.max_context.unwrap_or(0),
         flags,
         speculative: args.speculative.to_ffi(),
         moe_vram_budget_bytes: args.moe_vram_budget,
         vision_mode: args.vision_mode.to_ffi(),
+        audio_mode: args.audio_mode.to_ffi(),
     })
 }
 
@@ -386,12 +425,13 @@ fn build_preload_model_spec(
     Ok(ModelLoadSpec {
         path,
         model_id_override: Some(id_override),
-        max_batch: args.max_batch,
-        max_context_tokens: args.max_context,
+        max_batch: args.max_batch.unwrap_or(0),
+        max_context_tokens: args.max_context.unwrap_or(0),
         flags,
         speculative: args.speculative.to_ffi(),
         moe_vram_budget_bytes: args.moe_vram_budget,
         vision_mode: args.vision_mode.to_ffi(),
+        audio_mode: args.audio_mode.to_ffi(),
     })
 }
 
@@ -707,6 +747,7 @@ mod tests {
             assert_eq!(specs[0].speculative, sys::WARP_SPECULATIVE_AUTO);
             assert_eq!(specs[0].moe_vram_budget_bytes, 0);
             assert_eq!(specs[0].vision_mode, VisionMode::Auto);
+            assert_eq!(specs[0].audio_mode, AudioMode::Auto);
         }
     }
 
@@ -815,5 +856,80 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn serve_args_parses_audio_mode() {
+        let dir = TempDirGuard::new("audio_cli");
+        let file = dir.0.join("embeddinggemma-2.warp");
+        fs::write(&file, b"stub").expect("write model");
+        let file_str = file.to_str().expect("utf8");
+
+        let default_args = parse_serve_args(&["--model", file_str]);
+        assert_eq!(default_args.audio_mode, AudioCliMode::Auto);
+
+        for (raw, expected) in [
+            ("auto", AudioMode::Auto),
+            ("vram", AudioMode::Vram),
+            ("encoder_region", AudioMode::EncoderRegion),
+            ("encoder-region", AudioMode::EncoderRegion),
+            ("disabled", AudioMode::Disabled),
+        ] {
+            let args = parse_serve_args(&["--model", file_str, "--audio-mode", raw]);
+            let specs = resolve_model_specs(&args).expect("audio mode resolves");
+            assert_eq!(specs[0].audio_mode, expected);
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "warp",
+                "serve",
+                "--model",
+                file_str,
+                "--audio-mode",
+                "invalid"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn serve_args_defaults_to_auto_batch_context_and_supports_green_ctx_flag() {
+        let dir = TempDirGuard::new("auto_defaults_green_ctx");
+        let file = dir.0.join("embeddinggemma-2.warp");
+        fs::write(&file, b"stub").expect("write model");
+        let file_str = file.to_str().expect("utf8");
+
+        let default_args = parse_serve_args(&["--model", file_str]);
+        assert_eq!(default_args.max_batch, None);
+        assert_eq!(default_args.max_context, None);
+        assert!(!default_args.enable_green_ctx);
+        assert_eq!(
+            build_engine_flags(&default_args),
+            sys::WARP_ENGINE_FLAG_NONE
+        );
+        let default_specs = resolve_model_specs(&default_args).expect("default specs resolve");
+        assert_eq!(default_specs[0].max_batch, 0);
+        assert_eq!(default_specs[0].max_context_tokens, 0);
+
+        let explicit_args = parse_serve_args(&[
+            "--model",
+            file_str,
+            "--max-batch",
+            "16",
+            "--max-context",
+            "4096",
+            "--enable-green-ctx",
+        ]);
+        assert_eq!(explicit_args.max_batch, Some(16));
+        assert_eq!(explicit_args.max_context, Some(4096));
+        assert!(explicit_args.enable_green_ctx);
+        assert_eq!(
+            build_engine_flags(&explicit_args),
+            sys::WARP_ENGINE_FLAG_ENABLE_GREEN_CTX
+        );
+        let explicit_specs = resolve_model_specs(&explicit_args).expect("explicit specs resolve");
+        assert_eq!(explicit_specs[0].max_batch, 16);
+        assert_eq!(explicit_specs[0].max_context_tokens, 4096);
     }
 }

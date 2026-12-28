@@ -186,6 +186,7 @@ impl MockBackend {
             has_audio: true,
             vram_vision_bytes: 0,
             pinned_vision_bytes: 1_145_588_832,
+            ..Default::default()
         };
         let metrics = sys::warp_engine_metrics_t {
             decode_steps: 42,
@@ -280,6 +281,7 @@ fn token_event(
         },
         top_logprobs: Vec::new(),
         classify_logits: Vec::new(),
+        embed_floats: Vec::new(),
     }
 }
 
@@ -1068,7 +1070,7 @@ async fn cancel_on_drop_and_capacity_exceeded_503_over_real_tcp() {
         "active_requests must be cleaned up on drop"
     );
     assert_eq!(
-        state.admission.available_permits(),
+        state.admission_pipe_a.available_permits(),
         1,
         "admission permit must be returned on drop"
     );
@@ -1162,6 +1164,7 @@ fn error_event(status: sys::warp_status_t) -> MockEvent {
         },
         top_logprobs: Vec::new(),
         classify_logits: Vec::new(),
+        embed_floats: Vec::new(),
     }
 }
 
@@ -1184,6 +1187,7 @@ fn complete_event(
         },
         top_logprobs: Vec::new(),
         classify_logits: Vec::new(),
+        embed_floats: Vec::new(),
     }
 }
 
@@ -1367,7 +1371,7 @@ async fn engine_errors_and_unexpected_channel_drop_never_forge_stop() {
     );
     assert!(state.active_requests.read().expect("lock").is_empty());
     assert_eq!(
-        state.admission.available_permits(),
+        state.admission_pipe_a.available_permits(),
         ServerRuntimeConfig::default().max_concurrency
     );
 }
@@ -2741,7 +2745,7 @@ async fn admission_capacity_grows_on_live_max_batch_expansion() {
     };
     let (app, state) = make_app(Arc::clone(&backend), SecurityConfig::default(), runtime_cfg);
     assert_eq!(state.admission_capacity(), 1);
-    assert_eq!(state.admission.available_permits(), 1);
+    assert_eq!(state.admission_pipe_a.available_permits(), 1);
 
     let payload = json!({
         "model": "test-model",
@@ -2754,7 +2758,7 @@ async fn admission_capacity_grows_on_live_max_batch_expansion() {
             .oneshot(post_json_req("/v1/chat/completions", payload.clone())),
     )];
     wait_for_submitted(&held_txs, &submitted_notify, 1).await;
-    assert_eq!(state.admission.available_permits(), 0);
+    assert_eq!(state.admission_pipe_a.available_permits(), 0);
 
     let resp_busy = app
         .clone()
@@ -2770,7 +2774,7 @@ async fn admission_capacity_grows_on_live_max_batch_expansion() {
     backend.models_snapshot.lock().expect("lock")[0].max_batch = 4;
     state.sync_admission_capacity();
     assert_eq!(state.admission_capacity(), 4);
-    assert_eq!(state.admission.available_permits(), 3);
+    assert_eq!(state.admission_pipe_a.available_permits(), 3);
 
     // 3. Admit 3 more concurrent requests alongside Request 1 -> all 4 execute concurrently!
     for _ in 0..3 {
@@ -2780,7 +2784,7 @@ async fn admission_capacity_grows_on_live_max_batch_expansion() {
         ));
     }
     wait_for_submitted(&held_txs, &submitted_notify, 4).await;
-    assert_eq!(state.admission.available_permits(), 0);
+    assert_eq!(state.admission_pipe_a.available_permits(), 0);
 
     // A 5th concurrent request while all 4 permits are held still fails fast with 503.
     let resp_fifth = app
@@ -2804,7 +2808,7 @@ async fn admission_capacity_grows_on_live_max_batch_expansion() {
         assert_eq!(val["choices"][0]["message"]["content"], "Hello");
     }
     assert_eq!(state.admission_capacity(), 4);
-    assert_eq!(state.admission.available_permits(), 4);
+    assert_eq!(state.admission_pipe_a.available_permits(), 4);
 
     // 4. Co-resident active models sum their max_batch while RAM-parked models are excluded.
     {
@@ -2826,7 +2830,7 @@ async fn admission_capacity_grows_on_live_max_batch_expansion() {
     }
     state.sync_admission_capacity();
     assert_eq!(state.admission_capacity(), 6);
-    assert_eq!(state.admission.available_permits(), 6);
+    assert_eq!(state.admission_pipe_a.available_permits(), 6);
 
     // 5. Shrinking live max_batch never underflows or shrinks admission_capacity (C++ enforces shrink).
     {
@@ -2836,11 +2840,11 @@ async fn admission_capacity_grows_on_live_max_batch_expansion() {
     }
     state.sync_admission_capacity();
     assert_eq!(state.admission_capacity(), 6);
-    assert_eq!(state.admission.available_permits(), 6);
+    assert_eq!(state.admission_pipe_a.available_permits(), 6);
 
     // 6. Transient models_query failure is a safe no-op.
     backend.fail_models_query.store(true, Ordering::Release);
     state.sync_admission_capacity();
     assert_eq!(state.admission_capacity(), 6);
-    assert_eq!(state.admission.available_permits(), 6);
+    assert_eq!(state.admission_pipe_a.available_permits(), 6);
 }

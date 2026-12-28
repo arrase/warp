@@ -63,6 +63,9 @@ typedef struct warp_feasibility_model_spec_t {
     uint64_t vision_bytes;
     uint32_t vision_encoder_borrow_pages;
     uint32_t media_flags; /* Bitmask of WARP_MEDIA_SPEC_* */
+    uint64_t audio_bytes;
+    uint32_t audio_encoder_borrow_pages;
+    uint32_t embedding_dim;
 } warp_feasibility_model_spec_t;
 
 typedef struct warp_feasibility_budget_t {

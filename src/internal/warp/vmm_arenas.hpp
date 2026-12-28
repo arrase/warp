@@ -179,6 +179,7 @@ class VirtualArena {
     [[nodiscard]] bool is_poisoned() const noexcept { return slots_.is_poisoned(); }
     [[nodiscard]] warp_status_t poison_status() const noexcept { return slots_.poison_status(); }
     [[nodiscard]] const PhysicalPageReservoir* reservoir() const noexcept { return reservoir_; }
+    [[nodiscard]] StreamQuiescer* quiescer() const noexcept { return quiescer_; }
 
     [[nodiscard]] bool is_guard_page(size_t page_idx) const noexcept;
     [[nodiscard]] bool is_page_mapped(size_t page_idx) const noexcept;
@@ -255,6 +256,7 @@ class KvArena {
     [[nodiscard]] std::array<uint64_t, 2> page_occupancy_mask(size_t page_idx) const noexcept;
     [[nodiscard]] VmmOutcome<VmmDevicePtr> block_va(uint32_t block_id) const noexcept;
     [[nodiscard]] const VirtualArena& virtual_arena() const noexcept { return arena_; }
+    [[nodiscard]] StreamQuiescer* quiescer() const noexcept { return arena_.quiescer(); }
 
   private:
     struct PageMeta {
@@ -393,6 +395,7 @@ class ScratchArena {
         return arena_.page_va(state_.encoder_start_page + state_.encoder_pages);
     }
     [[nodiscard]] const VirtualArena& virtual_arena() const noexcept { return arena_; }
+    [[nodiscard]] StreamQuiescer* quiescer() const noexcept { return arena_.quiescer(); }
 
   private:
     struct PersistentBlock {

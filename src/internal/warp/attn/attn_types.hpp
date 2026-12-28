@@ -59,6 +59,8 @@ struct AttnNonPagedConfig {
     int head_dim = 0;
     float attn_scale = 1.0F;
     AttnNonPagedMask mask = AttnNonPagedMask::BidirectionalVarlen;
+    // 0 = full bidirectional; > 0 = inclusive symmetric radius |q - k| <= window_size.
+    int32_t window_size = 0;
 };
 
 // Compact 32-byte POD describing one Q-row tile (up to tile_br rows) and up to 2 disjoint

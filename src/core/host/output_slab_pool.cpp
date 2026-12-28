@@ -12,7 +12,11 @@
 
 namespace warp::core {
 
-OutputSlabPool::OutputSlabPool(OutputSlabPoolConfig cfg) : class_count_(kOutputSlabMaxClasses) {
+OutputSlabPool::OutputSlabPool(OutputSlabPoolConfig cfg)
+    : class_count_(kOutputSlabMaxClasses), class_id_base_(cfg.class_id_base) {
+    if (static_cast<uint32_t>(class_id_base_) + class_count_ > (kHandleClassMask + 1U)) {
+        throw std::invalid_argument("OutputSlabPool class_id_base exceeds 8-bit class range");
+    }
     constexpr std::array<uint32_t, kOutputSlabMaxClasses> slot_bytes = {
         kOutputSlabClass0Bytes,
         kOutputSlabClass1Bytes,
@@ -137,7 +141,8 @@ OutputSlabLease OutputSlabPool::acquire(uint32_t bytes, warp_slab_kind_t kind) n
     ++return_cons_.acquired_local;
     return_cons_.acquired_total.store(return_cons_.acquired_local, std::memory_order_release);
 
-    const uint64_t handle = encode_handle(next_gen, static_cast<uint8_t>(cid), slot_index);
+    const auto encoded_class_id = static_cast<uint8_t>(class_id_base_ + static_cast<uint8_t>(cid));
+    const uint64_t handle = encode_handle(next_gen, encoded_class_id, slot_index);
     const size_t block_offset =
         (static_cast<size_t>(slot_index) * static_cast<size_t>(cls.slot_bytes)) / kCacheLineBytes;
     void* const ptr = cls.arena[block_offset].bytes.data();
@@ -149,16 +154,29 @@ OutputSlabLease OutputSlabPool::acquire(uint32_t bytes, warp_slab_kind_t kind) n
     };
 }
 
+bool OutputSlabPool::owns_handle(uint64_t handle) const noexcept {
+    if (handle == kInvalidHandle) {
+        return false;
+    }
+    const DecodedHandle decoded = decode_handle(handle);
+    return decoded.class_id >= class_id_base_ &&
+           static_cast<uint32_t>(decoded.class_id - class_id_base_) < class_count_;
+}
+
 warp_status_t OutputSlabPool::release(uint64_t handle) noexcept {
     if (handle == kInvalidHandle) {
         return WARP_ERR_INVALID_HANDLE;
     }
     const DecodedHandle decoded = decode_handle(handle);
-    if (!is_active_generation(decoded.generation) || decoded.class_id >= class_count_) {
+    if (!is_active_generation(decoded.generation) || decoded.class_id < class_id_base_) {
+        return WARP_ERR_INVALID_HANDLE;
+    }
+    const auto local_cid = static_cast<uint8_t>(decoded.class_id - class_id_base_);
+    if (local_cid >= class_count_) {
         return WARP_ERR_INVALID_HANDLE;
     }
 
-    SlabClass& cls = classes_[decoded.class_id];
+    SlabClass& cls = classes_[local_cid];
     if (decoded.slot_index >= cls.slot_count) {
         return WARP_ERR_INVALID_HANDLE;
     }
@@ -173,7 +191,7 @@ warp_status_t OutputSlabPool::release(uint64_t handle) noexcept {
     while (cell.seq.load(std::memory_order_acquire) != pos) {
         _mm_pause();
     }
-    cell.packed = (static_cast<uint32_t>(decoded.class_id) << kHandleSlotBits) | decoded.slot_index;
+    cell.packed = (static_cast<uint32_t>(local_cid) << kHandleSlotBits) | decoded.slot_index;
     cell.seq.store(pos + 1ULL, std::memory_order_seq_cst);
 
     return_prod_.released_total.fetch_add(1ULL, std::memory_order_release);

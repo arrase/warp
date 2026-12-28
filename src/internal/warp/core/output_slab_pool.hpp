@@ -21,6 +21,7 @@ struct OutputSlabPoolConfig {
     uint32_t class0_slots = 512U;
     uint32_t class1_slots = 256U;
     uint32_t class2_slots = 256U;
+    uint8_t class_id_base = 0U;
 };
 
 struct OutputSlabLease {
@@ -57,6 +58,8 @@ class OutputSlabPool {
     // lock-free.
     [[nodiscard]] warp_status_t release(uint64_t handle) noexcept;
 
+    [[nodiscard]] bool owns_handle(uint64_t handle) const noexcept;
+    [[nodiscard]] uint8_t class_id_base() const noexcept { return class_id_base_; }
     [[nodiscard]] uint64_t live_count() const noexcept;
     [[nodiscard]] uint32_t class_count() const noexcept { return class_count_; }
     [[nodiscard]] uint32_t total_slots() const noexcept { return total_slots_; }
@@ -103,6 +106,7 @@ class OutputSlabPool {
     [[nodiscard]] static int select_class(uint32_t bytes) noexcept;
 
     uint32_t class_count_ = 0U;
+    uint8_t class_id_base_ = 0U;
     uint32_t total_slots_ = 0U;
     uint64_t total_arena_bytes_ = 0ULL;
     std::array<SlabClass, kOutputSlabMaxClasses> classes_;

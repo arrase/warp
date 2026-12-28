@@ -125,6 +125,11 @@ struct VisionSpec {
     bool has_audio = false;
 };
 
+struct AudioSpec {
+    uint64_t bytes = 0ULL;
+    uint32_t encoder_borrow_pages = 0U;
+};
+
 struct ModelFootprintSpec {
     uint32_t arch_id = 0U;
     warp_pipeline_t pipeline_kind = WARP_PIPELINE_A;
@@ -134,10 +139,12 @@ struct ModelFootprintSpec {
     uint32_t native_context_tokens = 32768U;
     uint32_t vocab_size = 0U;
     uint32_t hidden_size = 0U;
+    uint32_t embedding_dim = 0U;
     KvAttentionSpec kv{};
     GdnSpec gdn{};
     MoeSpec moe{};
     VisionSpec vision{};
+    AudioSpec audio{};
     bool stateless_readout = false;
     bool uses_quantized_scales = false;
     uint32_t default_max_batch = 4U;
@@ -165,12 +172,15 @@ struct ModelFootprintSpec {
     [[nodiscard]] uint64_t effective_pinned_embed_bytes(uint32_t model_flags) const noexcept;
     [[nodiscard]] bool is_moe() const noexcept { return moe.vram_experts_bytes > 0ULL; }
     [[nodiscard]] bool has_kv_cache() const noexcept {
-        return !stateless_readout && (kv.swa_layers > 0U || kv.global_layers > 0U);
+        return pipeline_kind != WARP_PIPELINE_B && !stateless_readout &&
+               (kv.swa_layers > 0U || kv.global_layers > 0U);
     }
     [[nodiscard]] bool has_gdn_state() const noexcept {
-        return !stateless_readout && gdn.layers > 0U;
+        return pipeline_kind != WARP_PIPELINE_B && !stateless_readout && gdn.layers > 0U;
     }
     [[nodiscard]] bool has_vision() const noexcept { return vision.bytes > 0ULL; }
+    [[nodiscard]] bool has_independent_audio() const noexcept { return audio.bytes > 0ULL; }
+    [[nodiscard]] bool has_audio() const noexcept { return audio.bytes > 0ULL || vision.has_audio; }
 };
 
 struct HostBudget {
@@ -234,6 +244,7 @@ struct ResolvedModelConfig {
     warp_model_priority_t priority = WARP_MODEL_PRIORITY_P1;
     warp_profile_t profile = WARP_PROFILE_HYBRID_ELASTIC;
     warp_vision_mode_t vision_mode = WARP_VISION_MODE_AUTO;
+    warp_audio_mode_t audio_mode = WARP_AUDIO_MODE_AUTO;
     uint64_t moe_vram_budget_bytes = 0ULL;
     bool prefix_cache_enabled = true;
     bool cuda_graphs_enabled = true;
@@ -250,6 +261,8 @@ struct LoadPlanOutcome {
     uint64_t planned_moe_pages = 0ULL;
     uint64_t planned_vram_vision_bytes = 0ULL;
     uint64_t planned_pinned_vision_bytes = 0ULL;
+    uint64_t planned_vram_audio_bytes = 0ULL;
+    uint64_t planned_pinned_audio_bytes = 0ULL;
     uint64_t planned_persistent_scratch_bytes = 0ULL;
     uint64_t planned_pinned_staging_bytes = 0ULL;
     std::string error;
@@ -269,6 +282,11 @@ struct RegisteredVisionStats {
     uint64_t pinned_bytes = 0ULL;
 };
 
+struct RegisteredAudioStats {
+    uint64_t vram_bytes = 0ULL;
+    uint64_t pinned_bytes = 0ULL;
+};
+
 struct RegisteredModelRecord {
     std::string model_id;
     ModelFootprintSpec spec{};
@@ -280,6 +298,7 @@ struct RegisteredModelRecord {
     uint64_t vram_weights_bytes = 0ULL;
     RegisteredMoeStats moe{};
     RegisteredVisionStats vision{};
+    RegisteredAudioStats audio{};
     uint64_t vram_kv_budget_bytes = 0ULL;
     uint64_t vram_kv_mapped_bytes = 0ULL;
     uint64_t vram_gdn_bytes = 0ULL;
@@ -317,6 +336,7 @@ struct VramAccountingSnapshot {
     KvAccountingSnapshot kv{};
     uint64_t vram_gdn_bytes = 0ULL;
     uint64_t vram_vision_bytes = 0ULL;
+    uint64_t vram_audio_bytes = 0ULL;
     uint64_t vram_graphs_reserved_bytes = 0ULL;
     uint64_t vram_mmu_overhead_bytes = 0ULL;
     uint64_t vram_total_committed_bytes = 0ULL;
@@ -700,8 +720,9 @@ class MemoryGovernorCore {
                                              std::string_view exclude_model_id = {},
                                              uint64_t pinned_needed_bytes = 0ULL) const;
 
-    [[nodiscard]] LoadPlanOutcome plan_load_or_reconfig(const ModelFootprintSpec& spec,
-                                                        const warp_model_config_t& req_cfg) const;
+    [[nodiscard]] LoadPlanOutcome
+    plan_load_or_reconfig(const ModelFootprintSpec& spec, const warp_model_config_t& req_cfg,
+                          const BudgetSnapshot* base_budget_override = nullptr) const;
 
     [[nodiscard]] VramAccountingSnapshot
     reconcile_vram_accounting(std::optional<uint64_t> live_pinned_ram_bytes = std::nullopt,

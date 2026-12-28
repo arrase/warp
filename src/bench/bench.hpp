@@ -244,6 +244,14 @@ struct UnifiedEmbedderBenchOptions {
     int iters = 50;
 };
 
+struct Embgemma2EncodersBenchOptions {
+    std::string file_path;
+    std::string case_filter;
+    int device_index = 0;
+    int warmup = 10;
+    int iters = 50;
+};
+
 struct BenchCliParseResult {
     BenchCliOptions options;
     std::string error;
@@ -288,6 +296,8 @@ parse_bench_speculative_mode(std::string_view text) noexcept;
                                                  uint64_t active_weight_bytes) noexcept;
 [[nodiscard]] double compute_pplx_short_classify_sla_ms(uint32_t tier, double gddr7_bw_gbs,
                                                         bool is_m32) noexcept;
+[[nodiscard]] bool is_embeddinggemma2_model_id(std::string_view model_id) noexcept;
+[[nodiscard]] Result<std::vector<std::string>> parse_l1_embgemma2_case_filter(std::string_view csv);
 [[nodiscard]] Result<std::vector<std::string>>
 parse_l2_case_filter(std::string_view csv, std::string_view model_id = "gemma4:12b-it-qat");
 
@@ -311,6 +321,8 @@ parse_l2_case_filter(std::string_view csv, std::string_view model_id = "gemma4:1
 [[nodiscard]] BenchResult run_gemm_sm120a_bench(const GemmSm120aBenchOptions& options);
 [[nodiscard]] BenchResult run_vision_bench(const VisionBenchOptions& options);
 [[nodiscard]] BenchResult run_unified_embedder_bench(const UnifiedEmbedderBenchOptions& options);
+[[nodiscard]] BenchResult
+run_embgemma2_encoders_bench(const Embgemma2EncodersBenchOptions& options);
 [[nodiscard]] BenchResult run_l2_bench(const BenchCliOptions& options);
 
 } // namespace warp

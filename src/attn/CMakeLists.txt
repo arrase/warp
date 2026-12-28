@@ -47,6 +47,7 @@ add_custom_command(TARGET warp_attn POST_BUILD
 
 add_library(warp_attn_nonpaged STATIC
   fa2_nonpaged.cu
+  split_d_hd512_nonpaged.cu
 )
 set_target_properties(warp_attn_nonpaged PROPERTIES
   CUDA_ARCHITECTURES 120

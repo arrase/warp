@@ -128,7 +128,8 @@ class VisionStreamSession {
     VisionStreamSession& operator=(VisionStreamSession&&) = delete;
 
     [[nodiscard]] warp_status_t init(const VisionWeightSource& weights,
-                                     const VisionStreamSessionConfig& cfg, ScratchArena& scratch);
+                                     const VisionStreamSessionConfig& cfg, ScratchArena& scratch,
+                                     ScratchArena* local_act_scratch = nullptr);
 
     // Enqueues non-layer H2D + initial layer prefetch (no-op in VRAM-resident mode).
     [[nodiscard]] warp_status_t start_non_layer_and_prefetch(cudaStream_t compute_stream,
@@ -167,7 +168,7 @@ class VisionStreamSession {
     bool is_vram_resident_ = true;
     int num_layers_ = 0;
 
-    ScratchArena* scratch_ = nullptr;
+    ScratchArena* marked_scratch_ = nullptr;
     bool has_scratch_mark_ = false;
     ScratchMark scratch_mark_{};
     ScopedEncoderBorrow borrow_;

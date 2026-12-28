@@ -69,6 +69,12 @@ struct VisionPlan {
     nlohmann::json vision_meta;
 };
 
+struct AudioPlan {
+    std::vector<PlannedTensor> tensors;
+    uint64_t section_size = 0;
+    nlohmann::json audio_meta;
+};
+
 struct UnifiedPlan {
     std::vector<PlannedTensor> tensors;
     uint64_t section_size = 0;
@@ -83,6 +89,7 @@ struct LayoutPlan {
     std::optional<MoePlan> moe_plan;
     std::optional<DrafterPlan> drafter_plan;
     std::optional<VisionPlan> vision_plan;
+    std::optional<AudioPlan> audio_plan;
     std::optional<UnifiedPlan> unified_plan;
     uint64_t readout_size = 0;
     uint64_t embeddings_size = 0;
@@ -102,6 +109,7 @@ struct CommonMetaInputs {
         uint64_t experts = 0;
         uint64_t drafter_mtp = 0;
         uint64_t vision = 0;
+        uint64_t audio = 0;
         uint64_t gemma4_unified = 0;
     };
 
@@ -110,11 +118,15 @@ struct CommonMetaInputs {
     std::string default_upstream_repo;
     std::string pipeline = "A";
     std::string embed_placement = "vram";
+    std::string variant_codec;
     nlohmann::json capabilities;
     nlohmann::json hf_config;
     nlohmann::json generation_config;
     nlohmann::json tokenizer_config;
     nlohmann::json processor_config;
+    nlohmann::json sentence_transformers_config;
+    nlohmann::json pooling_config;
+    nlohmann::json task_prompts;
     nlohmann::json chat_template;
     std::vector<std::byte> tokenizer_bytes;
     SectionSizes sizes{};
@@ -165,6 +177,16 @@ plan_passthrough_tensor(const SafetensorsCheckpoint& ckpt, std::string_view name
                                                       std::string_view src_name, uint64_t& cursor,
                                                       int32_t layer_index = -1,
                                                       std::string_view section = "dense");
+
+[[nodiscard]] Result<PlannedTensor>
+plan_mxfp8_fused_tensor(const SafetensorsCheckpoint& ckpt, const std::string& name,
+                        const std::vector<SliceSpec>& slices, uint64_t& cursor,
+                        int32_t layer_index = -1, std::string_view section = "dense");
+
+[[nodiscard]] Result<bool> append_dense_mxfp8(const SafetensorsCheckpoint& ckpt,
+                                              const std::string& name,
+                                              const std::vector<SliceSpec>& slices,
+                                              LayoutPlan& plan, int32_t layer_index = -1);
 
 [[nodiscard]] Result<PlannedTensor> plan_fp8_tensor(const SafetensorsCheckpoint& ckpt,
                                                     const std::string& name,
@@ -217,6 +239,9 @@ void advise_dontneed_planned_sources(const SafetensorsCheckpoint& ckpt,
 [[nodiscard]] Result<LayoutPlan> plan_qwen3_5(const ConvertOptions& options,
                                               const SafetensorsCheckpoint& ckpt,
                                               CommonMetaInputs& meta_inputs);
+[[nodiscard]] Result<LayoutPlan> plan_embedding_gemma2(const ConvertOptions& options,
+                                                       const SafetensorsCheckpoint& ckpt,
+                                                       CommonMetaInputs& meta_inputs);
 
 [[nodiscard]] Result<DrafterPlan> plan_drafter_mtp(const ConvertOptions& options,
                                                    WarpArchId arch_id,

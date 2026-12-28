@@ -191,8 +191,9 @@ warp_status_t vision_copy_h2d_async(VmmDevicePtr dst_va, const std::byte* src_ho
 VisionStreamSession::~VisionStreamSession() noexcept {
     if (borrow_.valid()) {
         borrow_.reset();
-    } else if (has_scratch_mark_ && scratch_ != nullptr) {
-        (void)scratch_->reset(scratch_mark_);
+    } else if (has_scratch_mark_ && marked_scratch_ != nullptr) {
+        (void)marked_scratch_->reset(scratch_mark_);
+        marked_scratch_ = nullptr;
         has_scratch_mark_ = false;
     }
     destroy_events();
@@ -239,8 +240,11 @@ const VisionLayerDeviceView* VisionStreamSession::vram_layer_view(int layer_idx)
 }
 
 warp_status_t VisionStreamSession::init(const VisionWeightSource& weights,
-                                        const VisionStreamSessionConfig& cfg,
-                                        ScratchArena& scratch) {
+                                        const VisionStreamSessionConfig& cfg, ScratchArena& scratch,
+                                        ScratchArena* local_act_scratch) {
+    if (local_act_scratch != nullptr && !local_act_scratch->valid()) {
+        return WARP_ERR_INVALID_ARG;
+    }
     size_t max_layer_bytes = 0U;
     if (const warp_status_t st = validate_weight_source(weights, cfg, max_layer_bytes);
         st != WARP_OK) {
@@ -251,7 +255,8 @@ warp_status_t VisionStreamSession::init(const VisionWeightSource& weights,
     cfg_ = cfg;
     is_vram_resident_ = weights.is_vram_resident;
     num_layers_ = static_cast<int>(weights.layers.size());
-    scratch_ = &scratch;
+    marked_scratch_ = nullptr;
+    has_scratch_mark_ = false;
 
     const auto e = static_cast<size_t>(cfg.embed_dim);
     const size_t bf16 = sizeof(__nv_bfloat16);
@@ -279,14 +284,18 @@ warp_status_t VisionStreamSession::init(const VisionWeightSource& weights,
             vram_layers_[i] = resolve_layer_view(base + weights.layers[i].byte_offset);
         }
 
-        // Prefer zero-borrow transient VA_Scratch in VRAM mode; fall back to an activation-only
-        // EncoderRegion borrow when multi-image activations exceed remaining VA_Scratch.
-        if (scratch.remaining_bytes() >= act_aligned + kVisionAlignBytes) {
-            scratch_mark_ = scratch.mark();
+        // Prefer zero-borrow transient scratch (pipeline-local when provided to avoid racing
+        // Pipeline A's unmutexed VA_Scratch); fall back to an activation-only mutex-safe
+        // EncoderRegion borrow when multi-image activations exceed remaining capacity.
+        ScratchArena& act_arena = (local_act_scratch != nullptr) ? *local_act_scratch : scratch;
+        if (act_arena.remaining_bytes() >= act_aligned + kVisionAlignBytes) {
+            scratch_mark_ = act_arena.mark();
+            marked_scratch_ = &act_arena;
             has_scratch_mark_ = true;
-            auto slice = scratch.alloc(act_aligned, kVisionAlignBytes);
+            auto slice = act_arena.alloc(act_aligned, kVisionAlignBytes);
             if (!slice.ok()) {
-                (void)scratch.reset(scratch_mark_);
+                (void)act_arena.reset(scratch_mark_);
+                marked_scratch_ = nullptr;
                 has_scratch_mark_ = false;
                 return slice.status;
             }
@@ -572,8 +581,9 @@ void VisionStreamSession::finish(bool ok, cudaStream_t compute_stream,
         const auto t1 = std::chrono::steady_clock::now();
         borrow_time_us_ += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
-    } else if (has_scratch_mark_ && scratch_ != nullptr) {
-        (void)scratch_->reset(scratch_mark_);
+    } else if (has_scratch_mark_ && marked_scratch_ != nullptr) {
+        (void)marked_scratch_->reset(scratch_mark_);
+        marked_scratch_ = nullptr;
         has_scratch_mark_ = false;
     }
     destroy_events();

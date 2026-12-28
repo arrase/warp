@@ -14,6 +14,7 @@ add_library(warp_format STATIC
   warp_convert_gemma4.cpp
   warp_convert_gemma4_moe.cpp
   warp_convert_qwen3_5.cpp
+  warp_convert_embedding_gemma2.cpp
   warp_convert_stream.cpp
   warp_convert.cpp
   warp_verify.cpp

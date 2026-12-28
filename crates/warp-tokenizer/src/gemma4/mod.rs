@@ -1,7 +1,9 @@
+pub mod embed;
 pub mod grammar;
 pub mod template;
 pub mod tokenizer;
 
+pub use embed::{EMBED_VALID_DIMENSIONS, EmbedContentPart, EmbeddingGemma2Encoder};
 pub use grammar::{
     CompiledGrammar, DEFAULT_MATCHER_CACHE_CAPACITY, Gemma4GrammarCompiler, ResponseFormat,
     ToolChoice, translate_tools_to_lark,

@@ -3675,5 +3675,183 @@ TEST(WarpConvertGemma4UnifiedTest, RejectsPartialCheckpointNonFiniteWrongDtypeAn
     }
 }
 
+TEST(WarpConvertEmbeddingGemma2Test, CliParsingAndTrimodalBf16Mxfp8Fp8PrecisionContract) {
+    // 1. CLI parsing for --embedding-precision bf16|fp8|mxfp8 and invalid values.
+    {
+        const std::array<std::string_view, 6> args_mxfp8{
+            "--input", "/tmp/in", "--output", "/tmp/out.warp", "--embedding-precision", "mxfp8",
+        };
+        const auto parsed = parse_convert_cli_args(args_mxfp8);
+        ASSERT_TRUE(parsed.ok()) << parsed.error;
+        EXPECT_EQ(parsed.options.convert.embedding_precision, EmbeddingPrecision::MXFP8);
+
+        const std::array<std::string_view, 6> args_fp8{
+            "--input", "/tmp/in", "--output", "/tmp/out.warp", "--embedding-precision", "fp8",
+        };
+        const auto parsed_fp8 = parse_convert_cli_args(args_fp8);
+        ASSERT_TRUE(parsed_fp8.ok()) << parsed_fp8.error;
+        EXPECT_EQ(parsed_fp8.options.convert.embedding_precision, EmbeddingPrecision::FP8);
+
+        const std::array<std::string_view, 6> args_bad{
+            "--input", "/tmp/in", "--output", "/tmp/out.warp", "--embedding-precision", "int4",
+        };
+        EXPECT_FALSE(parse_convert_cli_args(args_bad).ok());
+    }
+
+    ScopedTempDir tmp(std::filesystem::current_path());
+    const std::vector<SyntheticTensor> tensors = build_synthetic_embedding_gemma2_tensors("");
+    const auto ckpt_dir = tmp.path / "embeddinggemma2_ckpt";
+    write_synthetic_embedding_gemma2_checkpoint(ckpt_dir, tensors);
+
+    // 2. Convert in BF16, pure-CPU MXFP8, and mock-backend FP8, verifying section layout,
+    //    precision discipline (ONLY 24-layer text transformer linears quantized), and rich meta.
+    struct PrecCase {
+        EmbeddingPrecision prec;
+        const char* tag;
+        WarpCodec expected_linear_codec;
+        uint64_t expected_quantized_tensors;
+    };
+    const std::array<PrecCase, 3U> cases{{
+        {EmbeddingPrecision::BF16, "bf16", WarpCodec::BF16, 0ULL},
+        {EmbeddingPrecision::MXFP8, "mxfp8", WarpCodec::MXFP8, 8ULL}, // 2 layers * 4 fused linears
+        {EmbeddingPrecision::FP8, "fp8", WarpCodec::FP8, 8ULL},
+    }};
+
+    for (const PrecCase& tc : cases) {
+        SCOPED_TRACE(tc.tag);
+        const auto out_warp = tmp.path / (std::string("embg2_") + tc.tag + ".warp");
+        MockCpuQuantBackend mock_quant;
+        const ConvertQuantBackend mock_ops = mock_quant.make_ops();
+        ConvertOptions opts;
+        opts.input_dir = ckpt_dir;
+        opts.output_path = out_warp;
+        opts.embedding_precision = tc.prec;
+        opts.num_threads = 2U;
+
+        const auto conv = (tc.prec == EmbeddingPrecision::FP8) ? convert_hf_to_warp(opts, &mock_ops)
+                                                               : convert_hf_to_warp(opts);
+        ASSERT_TRUE(conv.ok()) << conv.error;
+        EXPECT_EQ(conv.value->arch_id, WarpArchId::EMBEDDING_GEMMA2);
+        EXPECT_EQ(conv.value->model_id, "embeddinggemma-2:latest");
+        // Sections: meta, vocab, tensors.index, embeddings, dense, vision, audio.
+        EXPECT_EQ(conv.value->section_count, 7U);
+        EXPECT_EQ(conv.value->quantized_tensors, tc.expected_quantized_tensors);
+
+        const VerifyReport full = verify_warp_file(out_warp, VerifyOptions{.quick = false});
+        EXPECT_TRUE(full.valid) << verify_report_to_text(full);
+
+        auto wf_res = WarpFile::open(out_warp);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        const WarpFile& wf = *wf_res.value;
+        const SectionEntry* vis_sec = wf.find_section(kSectionVision);
+        const SectionEntry* aud_sec = wf.find_section(kSectionAudio);
+        ASSERT_NE(vis_sec, nullptr);
+        ASSERT_NE(aud_sec, nullptr);
+        EXPECT_EQ(vis_sec->alignment, kWarpAlign2M);
+        EXPECT_EQ(aud_sec->alignment, kWarpAlign2M);
+
+        auto meta_text = wf.read_section_text("meta");
+        ASSERT_TRUE(meta_text.ok()) << meta_text.error;
+        const nlohmann::json meta = nlohmann::json::parse(*meta_text.value);
+        EXPECT_EQ(meta.at("arch").get<std::string>(), "embedding_gemma2");
+        EXPECT_EQ(meta.at("pipeline").get<std::string>(), "B");
+        EXPECT_EQ(meta.at("variant_codec").get<std::string>(), tc.tag);
+        EXPECT_EQ(meta.at("modalities"), nlohmann::json::array({"text", "image", "audio"}));
+        EXPECT_TRUE(meta.at("capabilities").at("embed").get<bool>());
+        EXPECT_EQ(meta.at("capabilities").at("embedding_dim").get<uint32_t>(), 768U);
+        EXPECT_EQ(meta.at("capabilities").at("mrl_dims"),
+                  nlohmann::json::array({768U, 512U, 256U, 128U}));
+        EXPECT_TRUE(meta.at("capabilities").at("vision").get<bool>());
+        EXPECT_TRUE(meta.at("capabilities").at("audio").get<bool>());
+        EXPECT_EQ(meta.at("task_prompts").at("query").get<std::string>(),
+                  "task: search result | query: ");
+        EXPECT_EQ(meta.at("vision_config").at("standardize").get<bool>(), false);
+        EXPECT_EQ(meta.at("vision_config").at("position_embedding_size").get<uint32_t>(), 128U);
+        EXPECT_EQ(meta.at("audio_config").at("kind").get<std::string>(), "mel128");
+        EXPECT_EQ(meta.at("audio_config").at("max_samples_16k").get<uint32_t>(), 480000U);
+        EXPECT_EQ(meta.at("audio_config").at("max_soft_tokens").get<uint32_t>(), 750U);
+        EXPECT_EQ(meta.at("audio_config").at("audio_ms_per_token").get<uint32_t>(), 40U);
+        EXPECT_EQ(meta.at("footprint").at("vision").get<uint64_t>(), vis_sec->size);
+        EXPECT_EQ(meta.at("footprint").at("audio").get<uint64_t>(), aud_sec->size);
+
+        auto idx_res = wf.load_tensor_index();
+        ASSERT_TRUE(idx_res.ok()) << idx_res.error;
+        const WarpTensorIndex& idx = *idx_res.value;
+
+        // Verify per_layer_config global layer 1 QKV shape ([768, 128]: q 512 | k 128 | v 128)
+        // vs sliding layer 0 QKV shape ([512, 128]: q 256 | k 128 | v 128).
+        const WarpTensorDesc* l0_qkv =
+            idx.find("model.language_model.layers.0.self_attn.qkv_proj.weight");
+        const WarpTensorDesc* l1_qkv =
+            idx.find("model.language_model.layers.1.self_attn.qkv_proj.weight");
+        ASSERT_NE(l0_qkv, nullptr);
+        ASSERT_NE(l1_qkv, nullptr);
+        EXPECT_EQ(l0_qkv->shape, (std::vector<uint64_t>{512U, 128U}));
+        EXPECT_EQ(l1_qkv->shape, (std::vector<uint64_t>{768U, 128U}));
+        EXPECT_EQ(l0_qkv->codec, tc.expected_linear_codec);
+        EXPECT_EQ(l1_qkv->codec, tc.expected_linear_codec);
+
+        // Verify non-quantized tensors STAY strict BF16 in all precisions!
+        for (const std::string_view bf16_only : {
+                 "model.language_model.embed_tokens.weight",
+                 "model.language_model.ple.per_layer_model_projection.weight",
+                 "model.language_model.ple.per_layer_projection_norm.weight",
+                 "model.language_model.layers.0.ple_block.per_layer_input_gate.weight",
+                 "model.language_model.layers.0.ple_block.per_layer_projection.weight",
+                 "model.language_model.layers.0.layer_scalar",
+                 "model.language_model.norm.weight",
+                 "model.language_model.embedding_projection.weight",
+                 "model.vision_tower.encoder.layers.0.self_attn.qkv_proj.weight",
+                 "model.embed_vision.embedding_projection.weight",
+                 "model.audio_tower.layers.0.self_attn.q_proj.linear.weight",
+                 "model.audio_tower.layers.0.self_attn.q_proj.input_min",
+                 "model.embed_audio.embedding_projection.weight",
+             }) {
+            const WarpTensorDesc* d = idx.find(bf16_only);
+            ASSERT_NE(d, nullptr) << bf16_only;
+            EXPECT_EQ(d->codec, WarpCodec::BF16) << bf16_only;
+        }
+    }
+
+    // 3. Red controls at convert time: inverted audio clamp (min > max) and non-finite BF16 fail.
+    {
+        std::vector<SyntheticTensor> bad_clamp = tensors;
+        for (SyntheticTensor& t : bad_clamp) {
+            if (t.name == "audio_tower.layers.0.self_attn.q_proj.input_min") {
+                t = make_bf16_scalar_tensor(t.name, 20.0F); // > input_max (12.0)
+                break;
+            }
+        }
+        const auto bad_dir = tmp.path / "embg2_bad_clamp";
+        write_synthetic_embedding_gemma2_checkpoint(bad_dir, bad_clamp);
+        ConvertOptions opts;
+        opts.input_dir = bad_dir;
+        opts.output_path = tmp.path / "embg2_bad_clamp.warp";
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("audio clamp pair"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(opts.output_path));
+    }
+    {
+        std::vector<SyntheticTensor> bad_nf = tensors;
+        const uint16_t nan_bf16 = 0x7FC0U;
+        for (SyntheticTensor& t : bad_nf) {
+            if (t.name == "audio_tower.output_proj.bias") {
+                std::memcpy(t.raw_bytes.data(), &nan_bf16, sizeof(nan_bf16));
+                break;
+            }
+        }
+        const auto bad_dir = tmp.path / "embg2_nonfinite_audio";
+        write_synthetic_embedding_gemma2_checkpoint(bad_dir, bad_nf);
+        ConvertOptions opts;
+        opts.input_dir = bad_dir;
+        opts.output_path = tmp.path / "embg2_nonfinite_audio.warp";
+        const auto res = convert_hf_to_warp(opts);
+        EXPECT_FALSE(res.ok());
+        EXPECT_NE(res.error.find("non-finite BF16"), std::string::npos) << res.error;
+        EXPECT_FALSE(std::filesystem::exists(opts.output_path));
+    }
+}
+
 } // namespace
 } // namespace warp

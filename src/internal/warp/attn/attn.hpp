@@ -1,5 +1,6 @@
 #pragma once
 
+#include "warp/attn/attn_nonpaged.hpp"
 #include "warp/attn/attn_types.hpp"
 #include "warp/kernels/elementwise.hpp"
 
@@ -135,35 +136,6 @@ struct AttnNonPagedQkvPrepParams {
     warp::kernels::RopeTab rope_tab{};
 };
 
-// Non-paged bidirectional_varlen / isolated_questions FA2 with optional FP32 o * sigmoid(gate).
-// - d_tiles points to device-resident AttnNonPagedQTileDesc entries; launch indexes
-//   d_tiles[tile_offset .. tile_offset + num_q_tiles).
-// - *_row_stride == 0 -> tightly packed row width in BF16 elements.
-// - unpadded_head_dim == 0 or == cfg.head_dim stores full padded head_dim; unpadded_head_dim == 72
-//   with cfg.head_dim == 80 (gate == nullptr) stores packed 72-elem BF16 heads directly from SMEM.
-// - gate == nullptr disables gating; for interleaved q_proj [T_q, n_head, 2 * head_dim], pass
-//   gate = q_proj + head_dim, gate_head_stride = 2 * head_dim, gate_row_stride = 0.
-struct AttnNonPagedParams {
-    const __nv_bfloat16* q = nullptr;
-    const __nv_bfloat16* k = nullptr;
-    const __nv_bfloat16* v = nullptr;
-    __nv_bfloat16* out = nullptr;
-    const __nv_bfloat16* gate = nullptr;
-    int64_t q_row_stride = 0LL;
-    int64_t k_row_stride = 0LL;
-    int64_t v_row_stride = 0LL;
-    int64_t out_row_stride = 0LL;
-    int64_t gate_row_stride = 0LL;
-    int gate_head_stride = 0;
-    int total_q = 0;
-    int total_k = 0;
-    const AttnNonPagedQTileDesc* d_tiles = nullptr;
-    int num_q_tiles = 0;
-    AttnNonPagedConfig cfg{};
-    int unpadded_head_dim = 0;
-    int tile_offset = 0;
-};
-
 [[nodiscard]] warp_status_t attn_prepare(const AttnLayerConfig& cfg) noexcept;
 
 [[nodiscard]] warp_status_t kv_cache_append_bf16(const AttnAppendParams& params,
@@ -181,13 +153,8 @@ struct AttnNonPagedParams {
 [[nodiscard]] warp_status_t attn_decode_paged_bf16(const AttnDecodeParams& params,
                                                    cudaStream_t stream) noexcept;
 
-[[nodiscard]] warp_status_t attn_nonpaged_prepare(const AttnNonPagedConfig& cfg) noexcept;
-
 [[nodiscard]] warp_status_t attn_qkv_prep_gated_bf16(const AttnNonPagedQkvPrepParams& params,
                                                      cudaStream_t stream) noexcept;
-
-[[nodiscard]] warp_status_t attn_nonpaged_bf16(const AttnNonPagedParams& params,
-                                               cudaStream_t stream) noexcept;
 
 #endif
 
