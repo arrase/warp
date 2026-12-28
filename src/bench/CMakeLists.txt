@@ -33,6 +33,10 @@ set_target_properties(warp_bench PROPERTIES
   CUDA_RUNTIME_LIBRARY Static
   CUDA_SEPARABLE_COMPILATION OFF
 )
+target_include_directories(warp_bench
+  PRIVATE
+    "${CMAKE_SOURCE_DIR}/src/encoders"
+)
 target_link_libraries(warp_bench
   PUBLIC warp_bench_core
   PRIVATE
@@ -51,6 +55,7 @@ target_link_libraries(warp_bench
     warp_attn_nonpaged
     warp_gdn
     warp_gemma4_vit
+    warp_unified_embedder
     warp_model_gemma4_26b
     warp_vmm
     CUDA::cudart_static

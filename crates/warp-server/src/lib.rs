@@ -24,6 +24,6 @@ pub use state::{
     AppState, CancelHandle, ClassifySubmitParams, EventFields, EventSlab, EventStreamRx,
     EventTopLogprobs, InferenceBackend, LoadedChatModel, LoadedClassifyModel, LoadedModel,
     LoadedModelKind, MockEvent, ModelHandle, ModelLoadSpec, ModelLookupError, ModelQueryEntry,
-    PrepareInput, PreparedPrompt, ReceivedEvent, StagedMediaInput, SubmitParams, WarpRuntime,
-    resolve_default_model_id,
+    PrepareInput, PreparedPrompt, ReceivedEvent, StagedMediaInput, StagedMediaPayload,
+    SubmitParams, WarpRuntime, resolve_default_model_id,
 };

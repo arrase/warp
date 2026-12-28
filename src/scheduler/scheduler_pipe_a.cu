@@ -380,11 +380,32 @@ class ScopedBoolFlag {
     bool& flag_;
 };
 
+[[nodiscard]] warp_status_t
+validate_media_span_capabilities(std::span<const MediaSpanDesc> spans,
+                                 const VisionCapabilities& vis_caps,
+                                 const AudioCapabilities& aud_caps) noexcept {
+    for (const MediaSpanDesc& span : spans) {
+        if (span.kind == static_cast<uint32_t>(WARP_MEDIA_IMAGE_RGB8)) {
+            if (!vis_caps.supported) {
+                return WARP_ERR_UNSUPPORTED;
+            }
+        } else if (span.kind == static_cast<uint32_t>(WARP_MEDIA_AUDIO_PCM16K)) {
+            if (!aud_caps.supported) {
+                return WARP_ERR_UNSUPPORTED;
+            }
+        } else {
+            return WARP_ERR_UNSUPPORTED;
+        }
+    }
+    return WARP_OK;
+}
+
 [[nodiscard]] bool validate_forced_score_media_spans(std::span<const MediaSpanDesc> spans,
                                                      int total_tokens, int chunk_size) noexcept {
     int64_t prev_end = 0;
     for (const MediaSpanDesc& span : spans) {
-        if (span.token_offset < 0 || span.token_count <= 0 || span.token_count > chunk_size) {
+        if (span.token_offset < 0 || span.token_count <= 0 ||
+            (is_bidir_media_span(span) && span.token_count > chunk_size)) {
             return false;
         }
         const auto s = static_cast<int64_t>(span.token_offset);
@@ -395,43 +416,6 @@ class ScopedBoolFlag {
         prev_end = e;
     }
     return true;
-}
-
-[[nodiscard]] std::vector<ForcedScoreChunkPlan>
-plan_media_aligned_score_chunks(int hit_tokens, int total_tokens, int chunk_size,
-                                int lm_head_micro_batch, std::span<const MediaSpanDesc> spans) {
-    const int rem_tokens = total_tokens - hit_tokens;
-    if (spans.empty()) {
-        return plan_forced_score_chunks(rem_tokens, chunk_size, lm_head_micro_batch);
-    }
-    std::vector<ForcedScoreChunkPlan> plans;
-    int rel = 0;
-    while (rel < rem_tokens) {
-        const int abs_start = hit_tokens + rel;
-        int len = std::min(chunk_size, rem_tokens - rel);
-        for (const MediaSpanDesc& span : spans) {
-            const int s = span.token_offset;
-            const int e = span.token_offset + span.token_count;
-            if (s < abs_start + len && e > abs_start + len && s > abs_start) {
-                len = s - abs_start;
-            }
-        }
-        ForcedScoreChunkPlan p{};
-        p.q_offset = rel;
-        p.chunk_len = len;
-        p.kv_len_after = rel + len;
-        for (int local = 0; local < len; local += lm_head_micro_batch) {
-            const int mb_count = std::min(lm_head_micro_batch, len - local);
-            p.lm_head_micro_batches.push_back(MicroBatchRange{
-                .local_offset = local,
-                .global_offset = rel + local,
-                .count = mb_count,
-            });
-        }
-        plans.push_back(std::move(p));
-        rel += len;
-    }
-    return plans;
 }
 
 } // namespace
@@ -1408,8 +1392,10 @@ warp_status_t SchedulerPipeA::capture_decode_graph(int bucket_rows) {
 }
 
 warp_status_t SchedulerPipeA::submit(const GenerationRequest& req) {
-    if (!req.media_spans.empty() && !backend_->vision_capabilities().supported) {
-        return WARP_ERR_UNSUPPORTED;
+    if (const warp_status_t media_st = validate_media_span_capabilities(
+            req.media_spans, backend_->vision_capabilities(), backend_->audio_capabilities());
+        media_st != WARP_OK) {
+        return media_st;
     }
     const int32_t vocab_size = backend_->model_info().vocab_size;
     if (const warp_status_t st = sampling::validate_sampling_params(req.sampling, vocab_size);
@@ -1442,6 +1428,30 @@ warp_status_t SchedulerPipeA::submit(const GenerationRequest& req) {
     return WARP_OK;
 }
 
+warp_status_t SchedulerPipeA::encode_request_media_with_kv_eviction(
+    uint64_t request_id, std::span<const MediaSpanDesc> uncached_spans) {
+    const warp_status_t st =
+        backend_->encode_request_media(request_id, uncached_spans, vision_metrics_, stream_);
+    if (st != WARP_ERR_OUT_OF_MEMORY && st != WARP_REFUSED_CAPACITY) {
+        return st;
+    }
+
+    uint64_t total_uncached_tokens = 0ULL;
+    for (const MediaSpanDesc& span : uncached_spans) {
+        if (span.token_count > 0) {
+            total_uncached_tokens += static_cast<uint64_t>(span.token_count);
+        }
+    }
+    const auto hidden = static_cast<uint64_t>(std::max(0, backend_->model_info().hidden_size));
+    const uint64_t embed_bytes = total_uncached_tokens * hidden * sizeof(uint16_t);
+    const size_t needed_pages = std::max<size_t>(
+        1U, static_cast<size_t>(round_up_u64(embed_bytes, kVmmPageBytes) / kVmmPageBytes));
+    if (prefix_cache_.evict_unpinned_pages(needed_pages) == 0U) {
+        return st;
+    }
+    return backend_->encode_request_media(request_id, uncached_spans, vision_metrics_, stream_);
+}
+
 warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
                                                    const StepCallback& on_event) {
     if (const warp_status_t st = ensure_slot_sampler(plan.slot_idx); st != WARP_OK) {
@@ -1464,8 +1474,8 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
             }
         }
         if (!uncached_spans.empty()) {
-            if (const warp_status_t st = backend_->encode_request_media(
-                    slot.request_id, uncached_spans, vision_metrics_, stream_);
+            if (const warp_status_t st =
+                    encode_request_media_with_kv_eviction(slot.request_id, uncached_spans);
                 st != WARP_OK) {
                 const uint64_t failed_req_id = slot.request_id;
                 backend_->release_request_media(failed_req_id);
@@ -1519,19 +1529,8 @@ warp_status_t SchedulerPipeA::execute_prefill_step(const PrefillPlan& plan,
         }
     }
 
-    std::vector<attn::AttnBidirSpan> chunk_bidir_spans;
-    if (!slot.media.spans.empty()) {
-        const int chunk_beg = plan.q_offset;
-        const int chunk_end = plan.q_offset + plan.chunk_len;
-        chunk_bidir_spans.reserve(slot.media.spans.size());
-        for (const MediaSpanDesc& span : slot.media.spans) {
-            const int s = span.token_offset;
-            const int e = span.token_offset + span.token_count;
-            if (s < chunk_end && e > chunk_beg) {
-                chunk_bidir_spans.push_back(attn::AttnBidirSpan{.start = s, .end = e});
-            }
-        }
-    }
+    const std::vector<attn::AttnBidirSpan> chunk_bidir_spans =
+        collect_chunk_bidir_spans(slot.media.spans, plan.q_offset, plan.q_offset + plan.chunk_len);
 
     SampledSlotMeta meta{};
     meta.slot_idx = plan.slot_idx;
@@ -3372,8 +3371,10 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
 
     const int total_tokens = static_cast<int>(req.token_ids.size());
     if (!req.media_spans.empty()) {
-        if (!backend_->vision_capabilities().supported) {
-            return WARP_ERR_UNSUPPORTED;
+        if (const warp_status_t media_st = validate_media_span_capabilities(
+                req.media_spans, backend_->vision_capabilities(), backend_->audio_capabilities());
+            media_st != WARP_OK) {
+            return media_st;
         }
         if (req.chunk_size == 1 ||
             !validate_forced_score_media_spans(req.media_spans, total_tokens, req.chunk_size)) {
@@ -3400,8 +3401,8 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
             }
         }
         if (!uncached_spans.empty()) {
-            if (const warp_status_t st = backend_->encode_request_media(
-                    score_req_id, uncached_spans, vision_metrics_, stream_);
+            if (const warp_status_t st =
+                    encode_request_media_with_kv_eviction(score_req_id, uncached_spans);
                 st != WARP_OK) {
                 backend_->release_request_media(score_req_id);
                 return st;
@@ -3633,17 +3634,8 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
             const int chunk_len = chunk.chunk_len;
             const int kv_len_after = q_offset + chunk_len;
 
-            std::vector<attn::AttnBidirSpan> chunk_bidir_spans;
-            if (!req.media_spans.empty()) {
-                chunk_bidir_spans.reserve(req.media_spans.size());
-                for (const MediaSpanDesc& span : req.media_spans) {
-                    const int s = span.token_offset;
-                    const int e = span.token_offset + span.token_count;
-                    if (s < kv_len_after && e > q_offset) {
-                        chunk_bidir_spans.push_back(attn::AttnBidirSpan{.start = s, .end = e});
-                    }
-                }
-            }
+            const std::vector<attn::AttnBidirSpan> chunk_bidir_spans =
+                collect_chunk_bidir_spans(req.media_spans, q_offset, kv_len_after);
 
             if (const warp_status_t st =
                     prefix_cache_.allocate_blocks_for_range(seq_kv, q_offset, chunk_len);
@@ -4194,8 +4186,11 @@ size_t SchedulerPipeA::restore_borrowed_moe_pages(size_t max_pages) {
     return backend_->restore_borrowed_moe_pages(max_pages);
 }
 
-VisionCapabilities SchedulerPipeA::vision_capabilities() const noexcept {
-    return backend_->vision_capabilities();
+MediaCapabilities SchedulerPipeA::media_capabilities() const noexcept {
+    return MediaCapabilities{
+        .vision = backend_->vision_capabilities(),
+        .audio = backend_->audio_capabilities(),
+    };
 }
 
 warp_speculative_mode_t SchedulerPipeA::active_speculative_mode() const noexcept {

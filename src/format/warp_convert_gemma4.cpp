@@ -3,10 +3,12 @@
 #include "format_internal.hpp"
 #include "json_parse.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
@@ -27,6 +29,413 @@ constexpr std::string_view kDefaultGemma4MoeDrafterRepo =
     "google/gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant";
 constexpr std::string_view kDefaultDrafterRevision = "local";
 constexpr double kDefaultRmsNormEps = 1.0e-6;
+constexpr double kDefaultLayerNormEps = 1.0e-5;
+constexpr uint32_t kDefaultUnifiedMaxSoftTokens = 280U;
+constexpr uint32_t kDefaultUnifiedAudioSeqLength = 750U;
+constexpr uint32_t kDefaultUnifiedSamplingRate = 16000U;
+
+constexpr std::array<std::string_view, 11> kGemma4UnifiedTensorNames = {
+    "model.vision_embedder.patch_ln1.weight",
+    "model.vision_embedder.patch_ln1.bias",
+    "model.vision_embedder.patch_dense.weight",
+    "model.vision_embedder.patch_dense.bias",
+    "model.vision_embedder.patch_ln2.weight",
+    "model.vision_embedder.patch_ln2.bias",
+    "model.vision_embedder.pos_embedding",
+    "model.vision_embedder.pos_norm.weight",
+    "model.vision_embedder.pos_norm.bias",
+    "model.embed_vision.embedding_projection.weight",
+    "model.embed_audio.embedding_projection.weight",
+};
+
+struct Gemma4UnifiedConfig {
+    uint32_t patch_size = 0U;
+    uint32_t pooling_kernel_size = 0U;
+    uint32_t max_soft_tokens = kDefaultUnifiedMaxSoftTokens;
+    uint32_t mm_embed_dim = 0U;
+    uint32_t mm_posemb_size = 0U;
+    uint32_t output_proj_dims = 0U;
+    uint64_t patch_dim = 0ULL;
+    double layer_norm_eps = kDefaultLayerNormEps;
+    double vision_rms_norm_eps = kDefaultRmsNormEps;
+    uint32_t boi_token_id = 0U;
+    uint32_t image_token_id = 0U;
+    uint32_t eoi_token_id = 0U;
+
+    uint32_t audio_embed_dim = 0U;
+    uint32_t audio_samples_per_token = 0U;
+    uint32_t audio_seq_length = kDefaultUnifiedAudioSeqLength;
+    uint32_t sampling_rate = kDefaultUnifiedSamplingRate;
+    double audio_rms_norm_eps = kDefaultRmsNormEps;
+    uint32_t boa_token_id = 0U;
+    uint32_t audio_token_id = 0U;
+    uint32_t eoa_token_id = 0U;
+};
+
+bool read_pos_u32(const nlohmann::json& obj, std::string_view key, uint32_t& out) {
+    const auto it = obj.find(key);
+    uint64_t raw = 0ULL;
+    if (it == obj.end() || !parse_u64(*it, raw) || raw == 0ULL ||
+        raw > std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    out = static_cast<uint32_t>(raw);
+    return true;
+}
+
+bool read_non_neg_u32(const nlohmann::json& obj, std::string_view key, uint32_t& out) {
+    const auto it = obj.find(key);
+    uint64_t raw = 0ULL;
+    if (it == obj.end() || !parse_u64(*it, raw) || raw > std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    out = static_cast<uint32_t>(raw);
+    return true;
+}
+
+bool read_pos_f64(const nlohmann::json& obj, std::string_view key, double& out) {
+    const auto it = obj.find(key);
+    if (it == obj.end() || it->is_boolean() || !it->is_number()) {
+        return false;
+    }
+    const double val = it->get<double>();
+    if (!std::isfinite(val) || val <= 0.0) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+Result<bool> detect_gemma4_unified_tensors(const SafetensorsCheckpoint& ckpt) {
+    size_t present_count = 0U;
+    std::string_view first_missing;
+    for (const std::string_view name : kGemma4UnifiedTensorNames) {
+        if (ckpt.contains(name)) {
+            ++present_count;
+        } else if (first_missing.empty()) {
+            first_missing = name;
+        }
+    }
+    if (present_count == 0U) {
+        return Result<bool>::success(false);
+    }
+    if (present_count != kGemma4UnifiedTensorNames.size()) {
+        return Result<bool>::failure(std::format(
+            "partial gemma4_unified checkpoint: found {}/{} UnifiedEmbedder tensors; missing "
+            "required tensor '{}'",
+            present_count, kGemma4UnifiedTensorNames.size(), first_missing));
+    }
+    return Result<bool>::success(true);
+}
+
+Result<uint32_t> parse_eoa_token_id(const nlohmann::json& hf_config) {
+    if (const auto it = hf_config.find("eoa_token_index");
+        it != hf_config.end() && !it->is_null()) {
+        uint32_t val = 0U;
+        if (!read_non_neg_u32(hf_config, "eoa_token_index", val)) {
+            return Result<uint32_t>::failure(
+                "config.json eoa_token_index must be a non-negative integer");
+        }
+        return Result<uint32_t>::success(val);
+    }
+    if (const auto it = hf_config.find("eoa_token_id"); it != hf_config.end() && !it->is_null()) {
+        uint32_t val = 0U;
+        if (!read_non_neg_u32(hf_config, "eoa_token_id", val)) {
+            return Result<uint32_t>::failure(
+                "config.json eoa_token_id must be a non-negative integer");
+        }
+        return Result<uint32_t>::success(val);
+    }
+    return Result<uint32_t>::failure("config.json missing required eoa_token_index / eoa_token_id");
+}
+
+Result<bool> parse_gemma4_unified_processor_fields(const nlohmann::json& processor_config,
+                                                   const nlohmann::json& vis_cfg,
+                                                   Gemma4UnifiedConfig& out) {
+    out.max_soft_tokens = kDefaultUnifiedMaxSoftTokens;
+    out.audio_samples_per_token = out.audio_embed_dim;
+    out.audio_seq_length = kDefaultUnifiedAudioSeqLength;
+    out.sampling_rate = kDefaultUnifiedSamplingRate;
+
+    if (const auto vc_mst = vis_cfg.find("max_soft_tokens");
+        vc_mst != vis_cfg.end() && !vc_mst->is_null() &&
+        !read_pos_u32(vis_cfg, "max_soft_tokens", out.max_soft_tokens)) {
+        return Result<bool>::failure("vision_config.max_soft_tokens must be a positive integer");
+    }
+
+    if (processor_config.is_null()) {
+        return Result<bool>::success(true);
+    }
+    if (!processor_config.is_object()) {
+        return Result<bool>::failure("processor_config.json root must be a JSON object");
+    }
+
+    if (const auto ip_it = processor_config.find("image_processor");
+        ip_it != processor_config.end() && !ip_it->is_null()) {
+        if (!ip_it->is_object()) {
+            return Result<bool>::failure(
+                "processor_config.json image_processor must be a JSON object");
+        }
+        if (const auto mst_it = ip_it->find("max_soft_tokens");
+            mst_it != ip_it->end() && !mst_it->is_null() &&
+            !read_pos_u32(*ip_it, "max_soft_tokens", out.max_soft_tokens)) {
+            return Result<bool>::failure(
+                "processor_config.json image_processor.max_soft_tokens must be a positive integer");
+        }
+    }
+
+    if (const auto fe_it = processor_config.find("feature_extractor");
+        fe_it != processor_config.end() && !fe_it->is_null()) {
+        if (!fe_it->is_object()) {
+            return Result<bool>::failure(
+                "processor_config.json feature_extractor must be a JSON object");
+        }
+        if (const auto spt_it = fe_it->find("audio_samples_per_token");
+            spt_it != fe_it->end() && !spt_it->is_null() &&
+            !read_pos_u32(*fe_it, "audio_samples_per_token", out.audio_samples_per_token)) {
+            return Result<bool>::failure(
+                "processor_config.json feature_extractor.audio_samples_per_token must be a "
+                "positive integer");
+        }
+        if (const auto sr_it = fe_it->find("sampling_rate");
+            sr_it != fe_it->end() && !sr_it->is_null() &&
+            !read_pos_u32(*fe_it, "sampling_rate", out.sampling_rate)) {
+            return Result<bool>::failure(
+                "processor_config.json feature_extractor.sampling_rate must be a positive integer");
+        }
+    }
+
+    if (const auto asl_it = processor_config.find("audio_seq_length");
+        asl_it != processor_config.end() && !asl_it->is_null() &&
+        !read_pos_u32(processor_config, "audio_seq_length", out.audio_seq_length)) {
+        return Result<bool>::failure(
+            "processor_config.json audio_seq_length must be a positive integer");
+    }
+
+    if (out.audio_samples_per_token != out.audio_embed_dim) {
+        return Result<bool>::failure(std::format(
+            "processor_config.json feature_extractor.audio_samples_per_token ({}) does not match "
+            "audio_config.audio_embed_dim ({})",
+            out.audio_samples_per_token, out.audio_embed_dim));
+    }
+    return Result<bool>::success(true);
+}
+
+Result<bool> parse_gemma4_unified_vision_fields(const nlohmann::json& vis_cfg,
+                                                uint64_t text_hidden_size,
+                                                Gemma4UnifiedConfig& out) {
+    if (!read_pos_u32(vis_cfg, "patch_size", out.patch_size) ||
+        !read_pos_u32(vis_cfg, "pooling_kernel_size", out.pooling_kernel_size) ||
+        !read_pos_u32(vis_cfg, "mm_embed_dim", out.mm_embed_dim) ||
+        !read_pos_u32(vis_cfg, "mm_posemb_size", out.mm_posemb_size) ||
+        !read_pos_u32(vis_cfg, "output_proj_dims", out.output_proj_dims)) {
+        return Result<bool>::failure(
+            "vision_config missing required positive integer geometry fields");
+    }
+    if (out.output_proj_dims != text_hidden_size) {
+        return Result<bool>::failure(
+            std::format("vision_config.output_proj_dims ({}) does not match text hidden_size ({})",
+                        out.output_proj_dims, text_hidden_size));
+    }
+
+    uint64_t merged_patch = 0ULL;
+    if (!checked_mul_u64(out.patch_size, out.pooling_kernel_size, merged_patch)) {
+        return Result<bool>::failure("vision_config patch dimension overflow");
+    }
+    if (uint64_t patch_area = 0ULL; !checked_mul_u64(merged_patch, merged_patch, patch_area) ||
+                                    !checked_mul_u64(patch_area, 3ULL, out.patch_dim)) {
+        return Result<bool>::failure("vision_config patch dimension overflow");
+    }
+
+    if (const auto ln_it = vis_cfg.find("layer_norm_eps");
+        ln_it != vis_cfg.end() && !ln_it->is_null() &&
+        !read_pos_f64(vis_cfg, "layer_norm_eps", out.layer_norm_eps)) {
+        return Result<bool>::failure(
+            "vision_config.layer_norm_eps must be a finite positive number");
+    }
+    if (const auto rms_it = vis_cfg.find("rms_norm_eps");
+        rms_it != vis_cfg.end() && !rms_it->is_null() &&
+        !read_pos_f64(vis_cfg, "rms_norm_eps", out.vision_rms_norm_eps)) {
+        return Result<bool>::failure("vision_config.rms_norm_eps must be a finite positive number");
+    }
+    return Result<bool>::success(true);
+}
+
+Result<Gemma4UnifiedConfig> parse_gemma4_unified_config(const nlohmann::json& hf_config,
+                                                        const nlohmann::json& processor_config,
+                                                        uint64_t text_hidden_size) {
+    auto tc_res = resolve_text_config(hf_config);
+    if (!tc_res.ok()) {
+        return Result<Gemma4UnifiedConfig>::failure(std::move(tc_res.error));
+    }
+    const nlohmann::json& text_cfg = **tc_res.value;
+    if (const auto h_it = text_cfg.find("hidden_size");
+        h_it != text_cfg.end() && !h_it->is_null()) {
+        uint64_t cfg_hidden = 0ULL;
+        if (!parse_u64(*h_it, cfg_hidden) || cfg_hidden != text_hidden_size) {
+            return Result<Gemma4UnifiedConfig>::failure(
+                std::format("text_config.hidden_size does not match embed_tokens hidden_size ({})",
+                            text_hidden_size));
+        }
+    }
+
+    const auto vis_it = hf_config.find("vision_config");
+    if (vis_it == hf_config.end() || !vis_it->is_object()) {
+        return Result<Gemma4UnifiedConfig>::failure(
+            "config.json missing required vision_config object for gemma4_unified");
+    }
+    const nlohmann::json& vis_cfg = *vis_it;
+
+    const auto aud_it = hf_config.find("audio_config");
+    if (aud_it == hf_config.end() || !aud_it->is_object()) {
+        return Result<Gemma4UnifiedConfig>::failure(
+            "config.json missing required audio_config object for gemma4_unified");
+    }
+    const nlohmann::json& aud_cfg = *aud_it;
+
+    Gemma4UnifiedConfig out;
+    if (auto vis_res = parse_gemma4_unified_vision_fields(vis_cfg, text_hidden_size, out);
+        !vis_res.ok()) {
+        return Result<Gemma4UnifiedConfig>::failure(std::move(vis_res.error));
+    }
+
+    if (!read_pos_u32(aud_cfg, "audio_embed_dim", out.audio_embed_dim)) {
+        return Result<Gemma4UnifiedConfig>::failure(
+            "audio_config missing required positive integer audio_embed_dim");
+    }
+    if (const auto arms_it = aud_cfg.find("rms_norm_eps");
+        arms_it != aud_cfg.end() && !arms_it->is_null() &&
+        !read_pos_f64(aud_cfg, "rms_norm_eps", out.audio_rms_norm_eps)) {
+        return Result<Gemma4UnifiedConfig>::failure(
+            "audio_config.rms_norm_eps must be a finite positive number");
+    }
+
+    if (!read_non_neg_u32(hf_config, "boi_token_id", out.boi_token_id) ||
+        !read_non_neg_u32(hf_config, "image_token_id", out.image_token_id) ||
+        !read_non_neg_u32(hf_config, "eoi_token_id", out.eoi_token_id) ||
+        !read_non_neg_u32(hf_config, "boa_token_id", out.boa_token_id) ||
+        !read_non_neg_u32(hf_config, "audio_token_id", out.audio_token_id)) {
+        return Result<Gemma4UnifiedConfig>::failure(
+            "config.json missing required boi/image/eoi/boa/audio token IDs");
+    }
+    auto eoa_res = parse_eoa_token_id(hf_config);
+    if (!eoa_res.ok()) {
+        return Result<Gemma4UnifiedConfig>::failure(std::move(eoa_res.error));
+    }
+    out.eoa_token_id = *eoa_res.value;
+
+    if (auto proc_res = parse_gemma4_unified_processor_fields(processor_config, vis_cfg, out);
+        !proc_res.ok()) {
+        return Result<Gemma4UnifiedConfig>::failure(std::move(proc_res.error));
+    }
+    return Result<Gemma4UnifiedConfig>::success(out);
+}
+
+Result<bool> append_unified_bf16_tensor(const SafetensorsCheckpoint& ckpt, std::string_view name,
+                                        std::span<const uint64_t> expected_shape,
+                                        UnifiedPlan& unified) {
+    const TensorInfo* info = ckpt.find(name);
+    if (info == nullptr) {
+        return Result<bool>::failure(
+            std::format("missing required gemma4_unified tensor '{}'", name));
+    }
+    if (info->dtype != DType::BF16) {
+        return Result<bool>::failure(std::format(
+            "gemma4_unified tensor '{}' must be BF16 (got '{}')", name, dtype_name(info->dtype)));
+    }
+    if (info->shape.size() != expected_shape.size() ||
+        !std::equal(info->shape.begin(), info->shape.end(), expected_shape.begin())) {
+        return Result<bool>::failure(
+            std::format("unexpected shape for gemma4_unified tensor '{}'", name));
+    }
+
+    auto pt =
+        plan_passthrough_tensor(ckpt, name, name, kSectionGemma4Unified, unified.section_size);
+    if (!pt.ok()) {
+        return Result<bool>::failure(std::move(pt.error));
+    }
+    unified.tensors.push_back(std::move(*pt.value));
+    return Result<bool>::success(true);
+}
+
+Result<std::optional<UnifiedPlan>> plan_optional_gemma4_unified(const SafetensorsCheckpoint& ckpt,
+                                                                const CommonMetaInputs& meta_inputs,
+                                                                uint64_t text_hidden_size) {
+    auto present_res = detect_gemma4_unified_tensors(ckpt);
+    if (!present_res.ok()) {
+        return Result<std::optional<UnifiedPlan>>::failure(std::move(present_res.error));
+    }
+    if (!*present_res.value) {
+        return Result<std::optional<UnifiedPlan>>::success(std::nullopt);
+    }
+
+    auto ucfg_res = parse_gemma4_unified_config(meta_inputs.hf_config, meta_inputs.processor_config,
+                                                text_hidden_size);
+    if (!ucfg_res.ok()) {
+        return Result<std::optional<UnifiedPlan>>::failure(std::move(ucfg_res.error));
+    }
+    const Gemma4UnifiedConfig& ucfg = *ucfg_res.value;
+
+    UnifiedPlan unified;
+    unified.tensors.reserve(kGemma4UnifiedTensorNames.size());
+
+    const std::array<uint64_t, 1> patch_1d{ucfg.patch_dim};
+    const std::array<uint64_t, 2> patch_dense_2d{ucfg.mm_embed_dim, ucfg.patch_dim};
+    const std::array<uint64_t, 1> mm_1d{ucfg.mm_embed_dim};
+    const std::array<uint64_t, 3> pos_3d{ucfg.mm_posemb_size, 2ULL, ucfg.mm_embed_dim};
+    const std::array<uint64_t, 2> vis_proj_2d{ucfg.output_proj_dims, ucfg.mm_embed_dim};
+    const std::array<uint64_t, 2> aud_proj_2d{ucfg.output_proj_dims, ucfg.audio_embed_dim};
+
+    struct UnifiedTensorShape {
+        std::string_view name;
+        std::span<const uint64_t> shape;
+    };
+    const std::array<UnifiedTensorShape, 11> specs{
+        {
+            {.name = kGemma4UnifiedTensorNames[0], .shape = patch_1d},
+            {.name = kGemma4UnifiedTensorNames[1], .shape = patch_1d},
+            {.name = kGemma4UnifiedTensorNames[2], .shape = patch_dense_2d},
+            {.name = kGemma4UnifiedTensorNames[3], .shape = mm_1d},
+            {.name = kGemma4UnifiedTensorNames[4], .shape = mm_1d},
+            {.name = kGemma4UnifiedTensorNames[5], .shape = mm_1d},
+            {.name = kGemma4UnifiedTensorNames[6], .shape = pos_3d},
+            {.name = kGemma4UnifiedTensorNames[7], .shape = mm_1d},
+            {.name = kGemma4UnifiedTensorNames[8], .shape = mm_1d},
+            {.name = kGemma4UnifiedTensorNames[9], .shape = vis_proj_2d},
+            {.name = kGemma4UnifiedTensorNames[10], .shape = aud_proj_2d},
+        },
+    };
+    for (const UnifiedTensorShape& spec : specs) {
+        if (auto r = append_unified_bf16_tensor(ckpt, spec.name, spec.shape, unified); !r.ok()) {
+            return Result<std::optional<UnifiedPlan>>::failure(std::move(r.error));
+        }
+    }
+
+    unified.vision_meta = nlohmann::json{
+        {"patch_size", ucfg.patch_size},
+        {"pooling_kernel_size", ucfg.pooling_kernel_size},
+        {"max_soft_tokens", ucfg.max_soft_tokens},
+        {"mm_embed_dim", ucfg.mm_embed_dim},
+        {"mm_posemb_size", ucfg.mm_posemb_size},
+        {"output_proj_dims", ucfg.output_proj_dims},
+        {"layer_norm_eps", ucfg.layer_norm_eps},
+        {"rms_norm_eps", ucfg.vision_rms_norm_eps},
+        {"boi_token_id", ucfg.boi_token_id},
+        {"image_token_id", ucfg.image_token_id},
+        {"eoi_token_id", ucfg.eoi_token_id},
+    };
+    unified.audio_meta = nlohmann::json{
+        {"audio_embed_dim", ucfg.audio_embed_dim},
+        {"audio_samples_per_token", ucfg.audio_samples_per_token},
+        {"audio_seq_length", ucfg.audio_seq_length},
+        {"sampling_rate", ucfg.sampling_rate},
+        {"rms_norm_eps", ucfg.audio_rms_norm_eps},
+        {"boa_token_id", ucfg.boa_token_id},
+        {"audio_token_id", ucfg.audio_token_id},
+        {"eoa_token_id", ucfg.eoa_token_id},
+    };
+    return Result<std::optional<UnifiedPlan>>::success(std::move(unified));
+}
 
 struct Gemma4Config {
     uint64_t num_hidden_layers = 0;
@@ -235,6 +644,10 @@ Result<LayoutPlan> plan_gemma4(const ConvertOptions& options, const SafetensorsC
     if (!embed_res.ok()) {
         return Result<LayoutPlan>::failure(std::move(embed_res.error));
     }
+    if (embed_res.value->desc.shape.size() != 2U) {
+        return Result<LayoutPlan>::failure("embed_tokens.weight must be a 2D tensor");
+    }
+    const uint64_t embed_hidden_size = embed_res.value->desc.shape[1];
     plan.embed_plan = std::move(*embed_res.value);
     plan.dense_plan.reserve(static_cast<size_t>((cfg.num_hidden_layers * 11ULL) +
                                                 (options.mxfp8_lm_head ? 2ULL : 1ULL)));
@@ -246,6 +659,16 @@ Result<LayoutPlan> plan_gemma4(const ConvertOptions& options, const SafetensorsC
     }
     if (auto r = append_gemma4_tail_norm_and_lm_head(options, ckpt, plan); !r.ok()) {
         return Result<LayoutPlan>::failure(std::move(r.error));
+    }
+
+    auto unified_res = plan_optional_gemma4_unified(ckpt, meta_inputs, embed_hidden_size);
+    if (!unified_res.ok()) {
+        return Result<LayoutPlan>::failure(std::move(unified_res.error));
+    }
+    if (unified_res.value->has_value()) {
+        meta_inputs.capabilities["vision"] = true;
+        meta_inputs.capabilities["audio"] = true;
+        plan.unified_plan = std::move(**unified_res.value);
     }
     return Result<LayoutPlan>::success(std::move(plan));
 }

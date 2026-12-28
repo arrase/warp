@@ -2152,5 +2152,241 @@ TEST(SchedulerCoreTest, TeardownInvokesOnMediaConsumedForAdmittedAndWaitingReque
     driver.expect_zero_leaks();
 }
 
+TEST(SchedulerCoreTest, CausalAudioSplitsAcrossChunksWhileVisionStaysAtomicAndBidirExcludesAudio) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x34U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 64ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa = make_arena_or_fail(*res, quiescer, 32U);
+        KvArena glob = make_arena_or_fail(*res, quiescer, 16U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.swa_layers = 1;
+        pc_cfg.global_layers = 1;
+        pc_cfg.swa_window_size = 1024;
+        pc_cfg.swa_block_tokens = 8;
+        pc_cfg.global_block_tokens = 64;
+        pc_cfg.swa_ring_capacity_tokens = 1600;
+        pc_cfg.enabled = false;
+        PrefixCache cache(pc_cfg, swa, glob);
+
+        SchedulerConfig sc_cfg{};
+        sc_cfg.max_batch = 2;
+        sc_cfg.max_context_tokens = 4096;
+        sc_cfg.max_chunk_tokens = 512;
+        sc_cfg.enable_prefix_cache = false;
+
+        CudaGraphsPoolBudget graphs_budget(4ULL * kEstimatedBytesPerGraph);
+        SchedulerCore sched(sc_cfg, cache, graphs_budget);
+
+        // Red controls: oversized vision (> 512) and OOB/overlapping audio are still rejected.
+        {
+            GenerationRequest bad_vis = make_request(901ULL, 1000, 1, 100);
+            bad_vis.media_spans.push_back(MediaSpanDesc{
+                .kind = WARP_MEDIA_IMAGE_RGB8,
+                .token_offset = 10,
+                .token_count = 513,
+            });
+            EXPECT_EQ(sched.submit(bad_vis), WARP_ERR_INVALID_ARG);
+
+            GenerationRequest oob_aud = make_request(902ULL, 700, 1, 100);
+            oob_aud.media_spans.push_back(MediaSpanDesc{
+                .kind = WARP_MEDIA_AUDIO_PCM16K,
+                .token_offset = 10,
+                .token_count = 750,
+            });
+            EXPECT_EQ(sched.submit(oob_aud), WARP_ERR_INVALID_ARG);
+
+            GenerationRequest overlap_aud = make_request(903ULL, 1200, 1, 100);
+            overlap_aud.media_spans.push_back(MediaSpanDesc{
+                .kind = WARP_MEDIA_AUDIO_PCM16K,
+                .token_offset = 100,
+                .token_count = 750,
+            });
+            overlap_aud.media_spans.push_back(MediaSpanDesc{
+                .kind = WARP_MEDIA_IMAGE_RGB8,
+                .token_offset = 800,
+                .token_count = 280,
+            });
+            EXPECT_EQ(sched.submit(overlap_aud), WARP_ERR_INVALID_ARG);
+        }
+
+        // Case 1: Standalone 750-token causal audio span [0, 750) splits cleanly across two
+        // 512-token chunks (512 + 238) and NEVER emits bidirectional mask spans!
+        {
+            GenerationRequest audio_req = make_request(1ULL, 750, 1, 1000);
+            audio_req.media_spans.push_back(MediaSpanDesc{
+                .kind = WARP_MEDIA_AUDIO_PCM16K,
+                .token_offset = 0,
+                .token_count = 750,
+                .dim0 = 480000U,
+                .dim1 = 1U,
+                .dim2 = 4U,
+                .content_hash_lo = 0xAA01ULL,
+                .content_hash_hi = 0xBB02ULL,
+            });
+            const std::vector<MediaSpanDesc> spans = audio_req.media_spans;
+            ASSERT_EQ(sched.submit(audio_req), WARP_OK);
+
+            StepPlan plan{};
+            ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+            ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+            EXPECT_EQ(plan.prefill.q_offset, 0);
+            EXPECT_EQ(plan.prefill.chunk_len, 512);
+            EXPECT_FALSE(plan.prefill.is_final_prompt_chunk);
+            EXPECT_TRUE(collect_chunk_bidir_spans(spans, 0, 512).empty());
+            ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill), WARP_OK);
+
+            ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+            ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+            EXPECT_EQ(plan.prefill.q_offset, 512);
+            EXPECT_EQ(plan.prefill.chunk_len, 238);
+            EXPECT_TRUE(plan.prefill.is_final_prompt_chunk);
+            EXPECT_TRUE(collect_chunk_bidir_spans(spans, 512, 750).empty());
+            ASSERT_EQ(sched.complete_prefill_chunk(plan.prefill, 42, true), WARP_OK);
+            EXPECT_FALSE(sched.has_active_or_waiting());
+
+            const std::vector<ForcedScoreChunkPlan> score_chunks =
+                plan_media_aligned_score_chunks(0, 750, 512, 64, spans);
+            ASSERT_EQ(score_chunks.size(), 2U);
+            EXPECT_EQ(score_chunks[0].q_offset, 0);
+            EXPECT_EQ(score_chunks[0].chunk_len, 512);
+            EXPECT_EQ(score_chunks[1].q_offset, 512);
+            EXPECT_EQ(score_chunks[1].chunk_len, 238);
+        }
+
+        // Case 2: Interleaved trimodal image (280) + audio (750) + image (280):
+        //   img1  = [10, 290)    (atomic bidir)
+        //   audio = [300, 1050)  (causal, splits cleanly across 512 boundary)
+        //   img2  = [1060, 1340) (atomic bidir, straddles 1536 if unaligned -> stays intact!)
+        //   Plus variant where img2 = [900, 1180) after audio [300, 890) forces chunk 2 to break
+        //   cleanly at 900 before img2 while splitting audio across [0, 512) and [512, 900)!
+        {
+            GenerationRequest tri_req = make_request(2ULL, 1400, 1, 2000);
+            tri_req.media_spans = {
+                MediaSpanDesc{
+                    .kind = WARP_MEDIA_IMAGE_RGB8,
+                    .token_offset = 10,
+                    .token_count = 280,
+                    .content_hash_lo = 0x1111ULL,
+                    .content_hash_hi = 0x2222ULL,
+                },
+                MediaSpanDesc{
+                    .kind = WARP_MEDIA_AUDIO_PCM16K,
+                    .token_offset = 300,
+                    .token_count = 750,
+                    .content_hash_lo = 0x3333ULL,
+                    .content_hash_hi = 0x4444ULL,
+                },
+                MediaSpanDesc{
+                    .kind = WARP_MEDIA_IMAGE_RGB8,
+                    .token_offset = 1060,
+                    .token_count = 280,
+                    .content_hash_lo = 0x5555ULL,
+                    .content_hash_hi = 0x6666ULL,
+                },
+            };
+            const std::vector<MediaSpanDesc> spans = tri_req.media_spans;
+            ASSERT_EQ(sched.submit(tri_req), WARP_OK);
+
+            std::vector<std::pair<int, int>> chunks;
+            StepPlan plan{};
+            while (sched.has_active_or_waiting()) {
+                ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+                ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+                chunks.emplace_back(plan.prefill.q_offset, plan.prefill.kv_len_after);
+                const bool fin = plan.prefill.is_final_prompt_chunk;
+                ASSERT_EQ(sched.complete_prefill_chunk(
+                              plan.prefill, fin ? std::optional<int32_t>(77) : std::nullopt, fin),
+                          WARP_OK);
+            }
+            ASSERT_EQ(chunks.size(), 3U);
+            EXPECT_EQ(chunks[0], std::make_pair(0, 512));
+            EXPECT_EQ(chunks[1], std::make_pair(512, 1024));
+            EXPECT_EQ(chunks[2], std::make_pair(1024, 1400));
+
+            // Critical bidir mask filter check: ONLY image spans appear; audio NEVER appears!
+            const auto b0 = collect_chunk_bidir_spans(spans, 0, 512);
+            ASSERT_EQ(b0.size(), 1U);
+            EXPECT_EQ(b0[0].start, 10);
+            EXPECT_EQ(b0[0].end, 290);
+
+            const auto b1 = collect_chunk_bidir_spans(spans, 512, 1024);
+            EXPECT_TRUE(b1.empty());
+
+            const auto b2 = collect_chunk_bidir_spans(spans, 1024, 1400);
+            ASSERT_EQ(b2.size(), 1U);
+            EXPECT_EQ(b2[0].start, 1060);
+            EXPECT_EQ(b2[0].end, 1340);
+
+            // Forced-score chunking matches prefill chunking identically.
+            const std::vector<ForcedScoreChunkPlan> score_chunks =
+                plan_media_aligned_score_chunks(0, 1400, 512, 64, spans);
+            ASSERT_EQ(score_chunks.size(), 3U);
+            EXPECT_EQ(score_chunks[0].q_offset, 0);
+            EXPECT_EQ(score_chunks[0].chunk_len, 512);
+            EXPECT_EQ(score_chunks[1].q_offset, 512);
+            EXPECT_EQ(score_chunks[1].chunk_len, 512);
+            EXPECT_EQ(score_chunks[2].q_offset, 1024);
+            EXPECT_EQ(score_chunks[2].chunk_len, 376);
+        }
+
+        // Case 3: Audio [100, 850) (750 tok) + straddling Image [860, 1140) (280 tok):
+        // Chunk 1: [0, 512)   (splits audio)
+        // Chunk 2: [512, 860) (finishes audio, breaks cleanly before img2 at 860!)
+        // Chunk 3: [860, 1200) (keeps img2 [860, 1140) completely atomic!)
+        {
+            GenerationRequest straddle_req = make_request(3ULL, 1200, 1, 3000);
+            straddle_req.media_spans = {
+                MediaSpanDesc{
+                    .kind = WARP_MEDIA_AUDIO_PCM16K,
+                    .token_offset = 100,
+                    .token_count = 750,
+                    .content_hash_lo = 0xAAAAULL,
+                    .content_hash_hi = 0xBBBBULL,
+                },
+                MediaSpanDesc{
+                    .kind = WARP_MEDIA_IMAGE_RGB8,
+                    .token_offset = 860,
+                    .token_count = 280,
+                    .content_hash_lo = 0xCCCCULL,
+                    .content_hash_hi = 0xDDDDULL,
+                },
+            };
+            const std::vector<MediaSpanDesc> spans = straddle_req.media_spans;
+            ASSERT_EQ(sched.submit(straddle_req), WARP_OK);
+
+            std::vector<std::pair<int, int>> chunks;
+            StepPlan plan{};
+            while (sched.has_active_or_waiting()) {
+                ASSERT_EQ(sched.plan_next_step(plan), WARP_OK);
+                ASSERT_EQ(plan.kind, StepKind::PrefillChunk);
+                chunks.emplace_back(plan.prefill.q_offset, plan.prefill.kv_len_after);
+                const bool fin = plan.prefill.is_final_prompt_chunk;
+                ASSERT_EQ(sched.complete_prefill_chunk(
+                              plan.prefill, fin ? std::optional<int32_t>(88) : std::nullopt, fin),
+                          WARP_OK);
+            }
+            ASSERT_EQ(chunks.size(), 3U);
+            EXPECT_EQ(chunks[0], std::make_pair(0, 512));
+            EXPECT_EQ(chunks[1], std::make_pair(512, 860));
+            EXPECT_EQ(chunks[2], std::make_pair(860, 1200));
+
+            EXPECT_TRUE(collect_chunk_bidir_spans(spans, 0, 512).empty());
+            EXPECT_TRUE(collect_chunk_bidir_spans(spans, 512, 860).empty());
+            const auto b_last = collect_chunk_bidir_spans(spans, 860, 1200);
+            ASSERT_EQ(b_last.size(), 1U);
+            EXPECT_EQ(b_last[0].start, 860);
+            EXPECT_EQ(b_last[0].end, 1140);
+        }
+
+        EXPECT_EQ(swa.live_blocks(), 0U);
+        EXPECT_EQ(glob.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
 } // namespace
 } // namespace warp::scheduler

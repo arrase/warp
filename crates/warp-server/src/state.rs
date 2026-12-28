@@ -12,6 +12,10 @@ use warp_ffi::{
     OutputSlabGuard, RequestCancelGuard, StagingLease, VisionMode, WarpEngine, WarpError,
     WarpFormatFile, WarpModelConfig, WarpPipeline, WarpRequest, sys,
 };
+use warp_media_audio::{
+    AudioOutputKind, AudioProfile, DEFAULT_MAX_SAMPLES_16K, MAX_CHAT_SAMPLES_16K,
+    PCM16K_SAMPLES_PER_TOKEN, ProcessedAudio, TARGET_SAMPLE_RATE,
+};
 use warp_media_image::{AlphaPolicy, ImageProfile, ProcessedImage, ResizePolicy};
 use warp_media_pool::MediaPool;
 use warp_security::ApiError;
@@ -27,6 +31,7 @@ use crate::config::ServerRuntimeConfig;
 use crate::metrics::ServerMetrics;
 
 const MODELS_QUERY_CAPACITY: u32 = 16;
+const DEFAULT_HIDDEN_SIZE: u32 = 2816;
 const WARP_ARCH_GEMMA4_UNIFIED: u32 = 1;
 const WARP_ARCH_GEMMA4: u32 = 2;
 const WARP_ARCH_QWEN3_5: u32 = 3;
@@ -64,6 +69,7 @@ pub struct ModelQueryEntry {
     pub moe_total_experts: u32,
     pub vision_mode: u32,
     pub has_vision: bool,
+    pub has_audio: bool,
     pub vram_vision_bytes: u64,
     pub pinned_vision_bytes: u64,
 }
@@ -83,13 +89,81 @@ pub struct PreparedPrompt {
     pub prompt_tokens: Vec<i32>,
     pub prompt_opens_thought: bool,
     pub image_spans: Vec<MediaTokenSpan>,
+    pub audio_spans: Vec<MediaTokenSpan>,
     pub grammar: CompiledGrammar,
 }
 
 #[derive(Debug, Clone)]
+pub enum StagedMediaPayload {
+    Image(ProcessedImage),
+    Audio(ProcessedAudio),
+}
+
+#[derive(Debug, Clone)]
 pub struct StagedMediaInput {
-    pub image: ProcessedImage,
+    pub payload: StagedMediaPayload,
     pub span: MediaTokenSpan,
+}
+
+impl StagedMediaInput {
+    #[must_use]
+    pub fn image(image: ProcessedImage, span: MediaTokenSpan) -> Self {
+        Self {
+            payload: StagedMediaPayload::Image(image),
+            span,
+        }
+    }
+
+    #[must_use]
+    pub fn audio(audio: ProcessedAudio, span: MediaTokenSpan) -> Self {
+        Self {
+            payload: StagedMediaPayload::Audio(audio),
+            span,
+        }
+    }
+
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        match &self.payload {
+            StagedMediaPayload::Image(img) => img.rgb8.len(),
+            StagedMediaPayload::Audio(aud) => aud.payload.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn as_write_spec_and_bytes(&self) -> (MediaItemWriteSpec, &[u8]) {
+        match &self.payload {
+            StagedMediaPayload::Image(img) => (
+                MediaItemWriteSpec {
+                    kind: MediaKind::ImageRgb8,
+                    token_offset: self.span.token_offset,
+                    token_count: self.span.token_count,
+                    dim0: img.meta.height,
+                    dim1: img.meta.width,
+                    dim2: 3,
+                    byte_length: img.rgb8.len() as u64,
+                    content_hash: img.meta.content_hash,
+                },
+                img.rgb8.as_slice(),
+            ),
+            StagedMediaPayload::Audio(aud) => (
+                MediaItemWriteSpec {
+                    kind: match aud.meta.kind {
+                        AudioOutputKind::Pcm16k => MediaKind::AudioPcm16k,
+                        AudioOutputKind::Mel128 => MediaKind::AudioMel128,
+                    },
+                    token_offset: self.span.token_offset,
+                    token_count: self.span.token_count,
+                    dim0: aud.meta.dim0,
+                    dim1: aud.meta.dim1,
+                    dim2: aud.meta.dim2,
+                    byte_length: aud.payload.len() as u64,
+                    content_hash: aud.meta.content_hash,
+                },
+                aud.payload.as_slice(),
+            ),
+        }
+    }
 }
 
 pub struct SubmitParams {
@@ -290,6 +364,12 @@ pub trait ModelHandle: Send + Sync + 'static {
     fn vision_profile(&self) -> Option<&ImageProfile> {
         None
     }
+    fn audio_profile(&self) -> Option<AudioProfile> {
+        None
+    }
+    fn hidden_size(&self) -> u32 {
+        DEFAULT_HIDDEN_SIZE
+    }
     fn prepare_request(
         &self,
         input: &PrepareInput,
@@ -310,9 +390,16 @@ pub trait ModelHandle: Send + Sync + 'static {
         input: &PrepareInput,
         rendered: &RenderedPrompt,
         image_soft_token_counts: &[u32],
+        audio_soft_token_counts: &[u32],
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<PreparedPrompt, TokenizerError> {
-        let _ = (input, rendered, image_soft_token_counts, is_cancelled);
+        let _ = (
+            input,
+            rendered,
+            image_soft_token_counts,
+            audio_soft_token_counts,
+            is_cancelled,
+        );
         Err(TokenizerError::BadRequest(
             "model does not support multimodal prompt finalization".into(),
         ))
@@ -502,6 +589,13 @@ impl LoadedModelKind {
             m.update_vision_mode(vision_mode);
         }
     }
+
+    pub fn sync_from_model_info(&self, info: &sys::warp_model_info_t) {
+        match self {
+            Self::Chat(m) => m.sync_from_model_info(info),
+            Self::Classify(m) => m.update_limits(info.max_context_tokens, info.max_batch),
+        }
+    }
 }
 
 #[must_use]
@@ -576,8 +670,11 @@ fn resolve_warp_model_id(
 pub struct LoadedModel {
     pub model_id: String,
     limits: AtomicModelLimits,
+    hidden_size: AtomicU32,
     vision_profile: Option<ImageProfile>,
     vision_enabled: AtomicBool,
+    audio_profile: Option<AudioProfile>,
+    audio_enabled: AtomicBool,
     pub default_temperature: f32,
     pub default_top_k: i32,
     pub default_top_p: f32,
@@ -590,10 +687,12 @@ pub struct LoadedModel {
 struct ParsedWarpMeta {
     model_id: String,
     chat_template: String,
+    hidden_size: u32,
     default_temperature: f32,
     default_top_k: i32,
     default_top_p: f32,
     vision_profile: Option<ImageProfile>,
+    audio_profile: Option<AudioProfile>,
 }
 
 impl LoadedModel {
@@ -635,11 +734,15 @@ impl LoadedModel {
             })?;
 
         let has_vision = parsed.vision_profile.is_some();
+        let has_audio = parsed.audio_profile.is_some();
         Ok(Self {
             model_id: parsed.model_id,
             limits: AtomicModelLimits::new(32768, 4),
+            hidden_size: AtomicU32::new(parsed.hidden_size),
             vision_profile: parsed.vision_profile,
             vision_enabled: AtomicBool::new(has_vision),
+            audio_profile: parsed.audio_profile,
+            audio_enabled: AtomicBool::new(has_audio),
             default_temperature: parsed.default_temperature,
             default_top_k: parsed.default_top_k,
             default_top_p: parsed.default_top_p,
@@ -664,9 +767,24 @@ impl LoadedModel {
     }
 
     pub fn update_vision_mode(&self, vision_mode: u32) {
-        let enabled =
-            self.vision_profile.is_some() && vision_mode != sys::WARP_VISION_MODE_DISABLED as u32;
-        self.vision_enabled.store(enabled, Ordering::Release);
+        let active = vision_mode != sys::WARP_VISION_MODE_DISABLED as u32;
+        self.vision_enabled
+            .store(self.vision_profile.is_some() && active, Ordering::Release);
+        self.audio_enabled
+            .store(self.audio_profile.is_some() && active, Ordering::Release);
+    }
+
+    pub fn sync_from_model_info(&self, info: &sys::warp_model_info_t) {
+        self.update_limits(info.max_context_tokens, info.max_batch);
+        let vision_ok = self.vision_profile.is_some()
+            && info.has_vision != 0
+            && info.vision_mode != sys::WARP_VISION_MODE_DISABLED as u32;
+        self.vision_enabled.store(vision_ok, Ordering::Release);
+        let audio_ok = self.audio_profile.is_some() && info.has_audio != 0;
+        self.audio_enabled.store(audio_ok, Ordering::Release);
+        if info.hidden_size > 0 {
+            self.hidden_size.store(info.hidden_size, Ordering::Release);
+        }
     }
 }
 
@@ -703,6 +821,18 @@ impl ModelHandle for LoadedModel {
         }
     }
 
+    fn audio_profile(&self) -> Option<AudioProfile> {
+        if self.audio_enabled.load(Ordering::Acquire) {
+            self.audio_profile
+        } else {
+            None
+        }
+    }
+
+    fn hidden_size(&self) -> u32 {
+        self.hidden_size.load(Ordering::Acquire)
+    }
+
     fn render_prompt(
         &self,
         input: &PrepareInput,
@@ -733,6 +863,7 @@ impl ModelHandle for LoadedModel {
         input: &PrepareInput,
         rendered: &RenderedPrompt,
         image_soft_token_counts: &[u32],
+        audio_soft_token_counts: &[u32],
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<PreparedPrompt, TokenizerError> {
         if is_cancelled() {
@@ -742,7 +873,7 @@ impl ModelHandle for LoadedModel {
         let encoded = self.tokenizer.encode_segments_multimodal(
             &rendered.segments,
             image_soft_token_counts,
-            &[],
+            audio_soft_token_counts,
         )?;
         let prompt_opens_thought =
             rendered.prompt_opens_thought || prompt_tokens_open_thought(&encoded.tokens);
@@ -757,6 +888,7 @@ impl ModelHandle for LoadedModel {
             prompt_tokens: encoded.tokens,
             prompt_opens_thought,
             image_spans: encoded.image_spans,
+            audio_spans: encoded.audio_spans,
             grammar,
         })
     }
@@ -786,6 +918,7 @@ impl ModelHandle for LoadedModel {
             prompt_tokens,
             prompt_opens_thought,
             image_spans: Vec::new(),
+            audio_spans: Vec::new(),
             grammar,
         })
     }
@@ -910,9 +1043,9 @@ fn parse_warp_meta(
                     ".warp meta has capabilities.vision=true without vision_config object",
                 )
             })?;
-        let patch_size = read_positive_u32(vc, "patch_size")?;
-        let pooling_kernel_size = read_positive_u32(vc, "pooling_kernel_size")?;
-        let max_soft_tokens = read_positive_u32(vc, "max_soft_tokens")?;
+        let patch_size = read_positive_u32(vc, "vision_config", "patch_size")?;
+        let pooling_kernel_size = read_positive_u32(vc, "vision_config", "pooling_kernel_size")?;
+        let max_soft_tokens = read_positive_u32(vc, "vision_config", "max_soft_tokens")?;
         Some(ImageProfile {
             alpha_policy: AlphaPolicy::CompositeWhite,
             resize_policy: ResizePolicy::Gemma4AspectRatio {
@@ -925,18 +1058,99 @@ fn parse_warp_meta(
         None
     };
 
+    let has_audio = meta
+        .get("capabilities")
+        .and_then(|c| c.get("audio"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    let audio_profile = if has_audio {
+        let ac = meta
+            .get("audio_config")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| {
+                WarpError::with_detail(
+                    sys::WARP_ERR_FORMAT,
+                    ".warp meta has capabilities.audio=true without audio_config object",
+                )
+            })?;
+        let samples_per_token = read_positive_u32(ac, "audio_config", "audio_samples_per_token")?;
+        if samples_per_token as usize != PCM16K_SAMPLES_PER_TOKEN {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_FORMAT,
+                format!(
+                    ".warp meta audio_config.audio_samples_per_token={samples_per_token} unsupported (expected {PCM16K_SAMPLES_PER_TOKEN})"
+                ),
+            ));
+        }
+        if ac.contains_key("sampling_rate") {
+            let sr = read_positive_u32(ac, "audio_config", "sampling_rate")?;
+            if sr != TARGET_SAMPLE_RATE {
+                return Err(WarpError::with_detail(
+                    sys::WARP_ERR_FORMAT,
+                    format!(
+                        ".warp meta audio_config.sampling_rate={sr} unsupported (expected {TARGET_SAMPLE_RATE})"
+                    ),
+                ));
+            }
+        }
+        let max_samples_16k = if ac.contains_key("audio_seq_length") {
+            let seq_len = read_positive_u32(ac, "audio_config", "audio_seq_length")?;
+            (seq_len as usize)
+                .saturating_mul(samples_per_token as usize)
+                .clamp(1, MAX_CHAT_SAMPLES_16K)
+        } else {
+            DEFAULT_MAX_SAMPLES_16K
+        };
+        let profile =
+            AudioProfile::gemma4_unified_chat_with_max_samples(max_samples_16k).map_err(|err| {
+                WarpError::with_detail(
+                    sys::WARP_ERR_FORMAT,
+                    format!("invalid .warp meta audio_config: {err}"),
+                )
+            })?;
+        Some(profile)
+    } else {
+        None
+    };
+
+    let hidden_size = parse_meta_hidden_size(&meta).unwrap_or(DEFAULT_HIDDEN_SIZE);
+
     Ok(ParsedWarpMeta {
         model_id,
         chat_template,
+        hidden_size,
         default_temperature,
         default_top_k,
         default_top_p,
         vision_profile,
+        audio_profile,
+    })
+}
+
+fn parse_meta_hidden_size(meta: &serde_json::Value) -> Option<u32> {
+    let candidates = [
+        meta.get("text_config").and_then(|t| t.get("hidden_size")),
+        meta.get("hf_config")
+            .and_then(|h| h.get("text_config"))
+            .and_then(|t| t.get("hidden_size")),
+        meta.get("hf_config").and_then(|h| h.get("hidden_size")),
+        meta.get("hidden_size"),
+        meta.get("vision_config")
+            .and_then(|v| v.get("output_proj_dims")),
+        meta.get("vision_config")
+            .and_then(|v| v.get("vision_out_dim")),
+    ];
+    candidates.into_iter().flatten().find_map(|v| {
+        v.as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
     })
 }
 
 fn read_positive_u32(
     obj: &serde_json::Map<String, serde_json::Value>,
+    section: &str,
     key: &str,
 ) -> Result<u32, WarpError> {
     obj.get(key)
@@ -946,7 +1160,7 @@ fn read_positive_u32(
         .ok_or_else(|| {
             WarpError::with_detail(
                 sys::WARP_ERR_FORMAT,
-                format!(".warp meta vision_config.{key} must be a positive integer"),
+                format!(".warp meta {section}.{key} must be a positive integer"),
             )
         })
 }
@@ -1065,11 +1279,13 @@ impl WarpRuntime {
 
         let reactor = EventReactor::start(Arc::clone(&engine), WarpPipeline::A)?;
 
-        Ok(Self {
+        let runtime = Self {
             reactor,
             engine,
             models,
-        })
+        };
+        runtime.refresh_model_limits()?;
+        Ok(runtime)
     }
 
     pub async fn shutdown(&self) {
@@ -1110,8 +1326,7 @@ impl WarpRuntime {
         for info in &raw_models {
             let id = c_buf_to_string(&info.model_id);
             if let Some(model) = self.models.get(&id) {
-                model.update_limits(info.max_context_tokens, info.max_batch);
-                model.update_vision_mode(info.vision_mode);
+                model.sync_from_model_info(info);
             }
         }
         Ok(())
@@ -1172,6 +1387,7 @@ impl InferenceBackend for WarpRuntime {
                 moe_total_experts: info.moe_total_experts,
                 vision_mode: info.vision_mode,
                 has_vision: info.has_vision != 0,
+                has_audio: info.has_audio != 0,
                 vram_vision_bytes: info.vram_vision_bytes,
                 pinned_vision_bytes: info.pinned_vision_bytes,
             })
@@ -1205,7 +1421,7 @@ impl InferenceBackend for WarpRuntime {
             let item_lens: Vec<usize> = params
                 .media_items
                 .iter()
-                .map(|item| item.image.rgb8.len())
+                .map(StagedMediaInput::byte_len)
                 .collect();
             let layout =
                 StagingLease::multimodal_payload_layout(params.prompt_tokens.len(), &item_lens)
@@ -1219,19 +1435,7 @@ impl InferenceBackend for WarpRuntime {
             let items: Vec<(MediaItemWriteSpec, &[u8])> = params
                 .media_items
                 .iter()
-                .map(|item| {
-                    let spec = MediaItemWriteSpec {
-                        kind: MediaKind::ImageRgb8,
-                        token_offset: item.span.token_offset,
-                        token_count: item.span.token_count,
-                        dim0: item.image.meta.height,
-                        dim1: item.image.meta.width,
-                        dim2: 3,
-                        byte_length: item.image.rgb8.len() as u64,
-                        content_hash: item.image.meta.content_hash,
-                    };
-                    (spec, item.image.rgb8.as_slice())
-                })
+                .map(StagedMediaInput::as_write_spec_and_bytes)
                 .collect();
             lease
                 .write_multimodal_payload(&params.prompt_tokens, &items)

@@ -1436,5 +1436,102 @@ TEST(PrefixCacheTest, MultimodalPartialHitClampsCleanlyToSpanStartAligned64) {
     driver.expect_zero_leaks();
 }
 
+TEST(PrefixCacheTest, CausalAudio750TokenContentHashNonCollisionReuseAndPartialClamping) {
+    FakeVmmDriver driver;
+    StreamQuiescer quiescer(driver.make_ops());
+    ASSERT_EQ(quiescer.register_stream(make_stream(0x21U)), WARP_OK);
+    {
+        auto res = create_reservoir_or_fail(driver, 64ULL);
+        ASSERT_NE(res, nullptr);
+        KvArena swa_arena = make_arena_or_fail(*res, quiescer, 32U);
+        KvArena global_arena = make_arena_or_fail(*res, quiescer, 16U);
+
+        PrefixCacheConfig cfg{};
+        cfg.swa_layers = 1;
+        cfg.global_layers = 1;
+        cfg.swa_window_size = 1024;
+        cfg.swa_block_tokens = 8;
+        cfg.global_block_tokens = 64;
+        cfg.swa_ring_capacity_tokens = 1536;
+        cfg.enabled = true;
+        PrefixCache cache(cfg, swa_arena, global_arena);
+
+        // 960-token prompt with a 750-token (30 s) causal audio span [100, 850) crossing 12
+        // super-blocks of 64 tokens ([64, 128) .. [832, 896)).
+        std::vector<int32_t> prompt(960U, 500);
+        for (size_t i = 0U; i < 99U; ++i) {
+            prompt[i] = static_cast<int32_t>(1000U + i);
+        }
+        prompt[99] = 256000; // <|audio>
+        for (size_t i = 100U; i < 850U; ++i) {
+            prompt[i] = 258881; // <|audio|>
+        }
+        prompt[850] = 258883; // <audio|>
+
+        const std::array<MediaSpanDesc, 1U> clip_a = {MediaSpanDesc{
+            .kind = WARP_MEDIA_AUDIO_PCM16K,
+            .token_offset = 100,
+            .token_count = 750,
+            .dim0 = 480000U,
+            .dim1 = 1U,
+            .dim2 = 4U,
+            .content_hash_lo = 0x1020304050607080ULL,
+            .content_hash_hi = 0x90A0B0C0D0E0F001ULL,
+        }};
+        std::array<MediaSpanDesc, 1U> clip_b = clip_a;
+        clip_b[0].content_hash_lo ^= 1ULL;
+        std::array<MediaSpanDesc, 1U> clip_c = clip_a;
+        clip_c[0].content_hash_hi ^= 1ULL;
+        std::array<MediaSpanDesc, 1U> wrong_kind = clip_a;
+        wrong_kind[0].kind = WARP_MEDIA_IMAGE_RGB8;
+
+        SequenceKvState seq_a{};
+        ASSERT_EQ(cache.lookup_and_pin(prompt, seq_a, clip_a), 0);
+        ASSERT_EQ(cache.allocate_blocks_for_range(seq_a, 0, 512), WARP_OK);
+        // Chunk 1 publish (512 tokens, mid-clip) MUST clamp down to 64 (1 super-block).
+        ASSERT_EQ(cache.publish_prefix_blocks(seq_a, prompt, 512, clip_a), WARP_OK);
+        EXPECT_EQ(cache.stats().global_cached_groups, 1U);
+
+        ASSERT_EQ(cache.allocate_blocks_for_range(seq_a, 512, 448), WARP_OK);
+        // Chunk 2 publish (960 tokens, past clip end 850) publishes all 15 super-blocks.
+        ASSERT_EQ(cache.publish_prefix_blocks(seq_a, prompt, 960, clip_a), WARP_OK);
+        EXPECT_EQ(cache.stats().global_cached_groups, 15U);
+        cache.release_sequence(seq_a);
+
+        // Distinct audio clips with identical placeholder token IDs MUST NOT collide past [0, 64)!
+        SequenceKvState seq_b{};
+        EXPECT_EQ(cache.lookup_and_pin(prompt, seq_b, clip_b), 64);
+        cache.release_sequence(seq_b);
+
+        SequenceKvState seq_c{};
+        EXPECT_EQ(cache.lookup_and_pin(prompt, seq_c, clip_c), 64);
+        cache.release_sequence(seq_c);
+
+        // Modality domain separation: same hash with IMAGE kind MUST NOT hit AUDIO blocks!
+        SequenceKvState seq_kind{};
+        EXPECT_EQ(cache.lookup_and_pin(prompt, seq_kind, wrong_kind), 64);
+        cache.release_sequence(seq_kind);
+
+        // Turn 2 with identical 750-token clip + follow-up text hits full cached prefix (960)!
+        std::vector<int32_t> turn2 = prompt;
+        turn2.resize(1024U, 999);
+        SequenceKvState seq_t2{};
+        EXPECT_EQ(cache.lookup_and_pin(turn2, seq_t2, clip_a), 960);
+        cache.release_sequence(seq_t2);
+
+        // Partial mid-clip query (851 tokens -> raw max_super = 13 -> 832 inside [100, 850))
+        // MUST clamp cleanly down to floor(100 / 64) * 64 == 64 (no mid-clip split!).
+        const std::vector<int32_t> mid_query(prompt.begin(), prompt.begin() + 851);
+        SequenceKvState seq_mid{};
+        EXPECT_EQ(cache.lookup_and_pin(mid_query, seq_mid, clip_a), 64);
+        cache.release_sequence(seq_mid);
+
+        cache.clear();
+        EXPECT_EQ(swa_arena.live_blocks(), 0U);
+        EXPECT_EQ(global_arena.live_blocks(), 0U);
+    }
+    driver.expect_zero_leaks();
+}
+
 } // namespace
 } // namespace warp::scheduler

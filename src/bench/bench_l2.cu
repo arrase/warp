@@ -77,6 +77,14 @@ inline constexpr int kPplxMultiQuestionTokens = 64;
 inline constexpr int kPplxCoexistGenPromptLen = 128;
 inline constexpr int kPplxCoexistGenTokens = 64;
 inline constexpr uint32_t kPplxCoexistMaxContext = 4096U;
+inline constexpr uint32_t kL2MediaImageWidth = 960U;
+inline constexpr uint32_t kL2MediaImageHeight = 672U;
+inline constexpr uint32_t kL2MediaImageSoftTokens = 280U;
+inline constexpr uint32_t kL2MediaAudio30sSamples = 480000U;
+inline constexpr uint32_t kL2MediaAudio30sSoftTokens = 750U;
+inline constexpr int kL2MediaPrefixTextTokens = 8;
+inline constexpr int kL2MediaMidTextTokens = 4;
+inline constexpr int kL2MediaSuffixTextTokens = 8;
 
 struct DecodeWorkload {
     std::string_view key;
@@ -484,6 +492,12 @@ void read_i32_list(const nlohmann::json& obj, std::string_view key, std::vector<
 struct L2MetaInfo {
     int32_t bos_token_id = -1;
     int32_t pad_token_id = -1;
+    int32_t boi_token_id = -1;
+    int32_t image_token_id = -1;
+    int32_t eoi_token_id = -1;
+    int32_t boa_token_id = -1;
+    int32_t audio_token_id = -1;
+    int32_t eoa_token_id = -1;
     std::vector<int32_t> eos_token_ids;
     std::vector<int32_t> suppress_token_ids;
     std::unordered_set<int32_t> special_token_ids;
@@ -524,6 +538,19 @@ struct L2MetaInfo {
         read_i32_list(text_cfg, "eos_token_id", info.eos_token_ids);
     }
     read_i32_list(gen_cfg, "suppress_tokens", info.suppress_token_ids);
+
+    if (const auto vis_it = meta.find("vision_config");
+        vis_it != meta.end() && vis_it->is_object()) {
+        (void)read_i32_field(*vis_it, "boi_token_id", info.boi_token_id);
+        (void)read_i32_field(*vis_it, "image_token_id", info.image_token_id);
+        (void)read_i32_field(*vis_it, "eoi_token_id", info.eoi_token_id);
+    }
+    if (const auto aud_it = meta.find("audio_config");
+        aud_it != meta.end() && aud_it->is_object()) {
+        (void)read_i32_field(*aud_it, "boa_token_id", info.boa_token_id);
+        (void)read_i32_field(*aud_it, "audio_token_id", info.audio_token_id);
+        (void)read_i32_field(*aud_it, "eoa_token_id", info.eoa_token_id);
+    }
 
     int32_t sliding_window = 0;
     int32_t num_kv_heads = 0;
@@ -1922,6 +1949,271 @@ struct StagingLeaseGuard {
     StagingLeaseGuard& operator=(StagingLeaseGuard&&) = delete;
 };
 
+struct L2MediaItem {
+    uint32_t kind = WARP_MEDIA_IMAGE_RGB8;
+    uint32_t token_offset = 0U;
+    uint32_t token_count = 0U;
+    uint32_t dim0 = 0U;
+    uint32_t dim1 = 0U;
+    uint32_t dim2 = 0U;
+    std::span<const std::byte> bytes;
+};
+
+struct L2MultimodalPrompt {
+    std::vector<int32_t> tokens;
+    std::vector<L2MediaItem> items;
+    uint32_t total_soft_tokens = 0U;
+    bool has_image = false;
+    bool has_audio = false;
+};
+
+[[nodiscard]] std::vector<std::byte> make_l2_media_rgb8(uint32_t width, uint32_t height) {
+    const size_t total_bytes =
+        static_cast<size_t>(width) * static_cast<size_t>(height) * size_t{3U};
+    std::vector<std::byte> out(total_bytes);
+    auto* const ptr = reinterpret_cast<uint8_t*>(out.data());
+    for (uint32_t y = 0U; y < height; ++y) {
+        for (uint32_t x = 0U; x < width; ++x) {
+            const size_t off =
+                (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) *
+                size_t{3U};
+            ptr[off + 0U] = static_cast<uint8_t>((x * 7U + y * 13U) & 0xFFU);
+            ptr[off + 1U] = static_cast<uint8_t>((x * 11U + y * 5U + 64U) & 0xFFU);
+            ptr[off + 2U] = static_cast<uint8_t>((x * 3U + y * 17U + 128U) & 0xFFU);
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] std::vector<std::byte> make_l2_media_pcm16k(uint32_t num_samples) {
+    std::vector<std::byte> out(static_cast<size_t>(num_samples) * sizeof(float));
+    auto* const ptr = reinterpret_cast<float*>(out.data());
+    constexpr float kTwoPi = 6.283185307179586F;
+    for (uint32_t i = 0U; i < num_samples; ++i) {
+        const float t = static_cast<float>(i) / 16000.0F;
+        ptr[i] = (0.35F * std::sin(kTwoPi * 220.0F * t)) + (0.15F * std::sin(kTwoPi * 440.0F * t));
+    }
+    return out;
+}
+
+[[nodiscard]] L2MultimodalPrompt build_l2_multimodal_prompt(const L2BenchRuntime& rt,
+                                                            bool with_image, bool with_audio,
+                                                            const std::vector<std::byte>& rgb8,
+                                                            const std::vector<std::byte>& pcm16k) {
+    L2MultimodalPrompt out{};
+    out.has_image = with_image;
+    out.has_audio = with_audio;
+
+    const std::vector<int32_t> prefix = make_prompt_tokens(rt.token_pool, rt.meta_info.bos_token_id,
+                                                           kL2MediaPrefixTextTokens, 0x4D4D0001ULL);
+    out.tokens.insert(out.tokens.end(), prefix.begin(), prefix.end());
+
+    if (with_image) {
+        if (rt.meta_info.boi_token_id < 0 || rt.meta_info.image_token_id < 0 ||
+            rt.meta_info.eoi_token_id < 0) {
+            throw BenchError("multimodal L2 image case requires vision_config token IDs in meta");
+        }
+        out.tokens.push_back(rt.meta_info.boi_token_id);
+        const auto tok_offset = static_cast<uint32_t>(out.tokens.size());
+        out.tokens.insert(out.tokens.end(), kL2MediaImageSoftTokens, rt.meta_info.image_token_id);
+        out.tokens.push_back(rt.meta_info.eoi_token_id);
+        out.items.push_back(L2MediaItem{
+            .kind = WARP_MEDIA_IMAGE_RGB8,
+            .token_offset = tok_offset,
+            .token_count = kL2MediaImageSoftTokens,
+            .dim0 = kL2MediaImageHeight,
+            .dim1 = kL2MediaImageWidth,
+            .dim2 = 3U,
+            .bytes = rgb8,
+        });
+        out.total_soft_tokens += kL2MediaImageSoftTokens;
+    }
+
+    if (with_image && with_audio) {
+        const std::vector<int32_t> mid =
+            make_suffix_tokens(rt.token_pool, kL2MediaMidTextTokens, 0x4D4D0002ULL);
+        out.tokens.insert(out.tokens.end(), mid.begin(), mid.end());
+    }
+
+    if (with_audio) {
+        if (rt.meta_info.boa_token_id < 0 || rt.meta_info.audio_token_id < 0 ||
+            rt.meta_info.eoa_token_id < 0) {
+            throw BenchError("multimodal L2 audio case requires audio_config token IDs in meta");
+        }
+        out.tokens.push_back(rt.meta_info.boa_token_id);
+        const auto tok_offset = static_cast<uint32_t>(out.tokens.size());
+        out.tokens.insert(out.tokens.end(), kL2MediaAudio30sSoftTokens,
+                          rt.meta_info.audio_token_id);
+        out.tokens.push_back(rt.meta_info.eoa_token_id);
+        out.items.push_back(L2MediaItem{
+            .kind = WARP_MEDIA_AUDIO_PCM16K,
+            .token_offset = tok_offset,
+            .token_count = kL2MediaAudio30sSoftTokens,
+            .dim0 = kL2MediaAudio30sSamples,
+            .dim1 = 1U,
+            .dim2 = static_cast<uint32_t>(sizeof(float)),
+            .bytes = pcm16k,
+        });
+        out.total_soft_tokens += kL2MediaAudio30sSoftTokens;
+    }
+
+    const std::vector<int32_t> suffix =
+        make_suffix_tokens(rt.token_pool, kL2MediaSuffixTextTokens, 0x4D4D0003ULL);
+    out.tokens.insert(out.tokens.end(), suffix.begin(), suffix.end());
+    return out;
+}
+
+void submit_multimodal_l2_request(warp_engine_t* engine, const char* model_id, uint64_t req_id,
+                                  const L2MultimodalPrompt& mm_prompt, uint64_t hash_seed) {
+    const uint64_t tok_off = sizeof(warp_media_payload_header_t);
+    const uint64_t tok_bytes = static_cast<uint64_t>(mm_prompt.tokens.size()) * sizeof(int32_t);
+    const uint64_t items_off = (tok_off + tok_bytes + 7ULL) & ~7ULL;
+    const uint64_t items_bytes =
+        static_cast<uint64_t>(mm_prompt.items.size()) * sizeof(warp_media_item_desc_t);
+    uint64_t cursor = (items_off + items_bytes + 63ULL) & ~63ULL;
+    std::vector<uint64_t> item_offsets;
+    item_offsets.reserve(mm_prompt.items.size());
+    for (const L2MediaItem& item : mm_prompt.items) {
+        item_offsets.push_back(cursor);
+        cursor = (cursor + static_cast<uint64_t>(item.bytes.size()) + 63ULL) & ~63ULL;
+    }
+
+    warp_staging_lease_t lease{};
+    lease.struct_size = sizeof(warp_staging_lease_t);
+    check_status(warp_staging_acquire(engine, cursor, &lease), "warp_staging_acquire(multimodal)");
+    StagingLeaseGuard lease_guard(engine, lease.handle);
+
+    auto* const base = static_cast<std::byte*>(lease.data);
+    warp_media_payload_header_t hdr{};
+    hdr.struct_size = sizeof(warp_media_payload_header_t);
+    hdr.magic = WARP_MEDIA_PAYLOAD_MAGIC;
+    hdr.token_count = static_cast<uint32_t>(mm_prompt.tokens.size());
+    hdr.item_count = static_cast<uint32_t>(mm_prompt.items.size());
+    hdr.tokens_byte_offset = static_cast<uint32_t>(tok_off);
+    hdr.items_byte_offset = static_cast<uint32_t>(items_off);
+    hdr.total_payload_bytes = cursor;
+    std::memcpy(base, &hdr, sizeof(hdr));
+    std::memcpy(base + tok_off, mm_prompt.tokens.data(), static_cast<size_t>(tok_bytes));
+
+    for (size_t i = 0U; i < mm_prompt.items.size(); ++i) {
+        const L2MediaItem& item = mm_prompt.items[i];
+        warp_media_item_desc_t desc{};
+        desc.kind = item.kind;
+        desc.token_offset = item.token_offset;
+        desc.token_count = item.token_count;
+        desc.dim0 = item.dim0;
+        desc.dim1 = item.dim1;
+        desc.dim2 = item.dim2;
+        desc.byte_offset = item_offsets[i];
+        desc.byte_length = static_cast<uint64_t>(item.bytes.size());
+        desc.content_hash_lo = mix_seed(hash_seed + (i * 2ULL) + 1ULL);
+        desc.content_hash_hi = mix_seed((hash_seed << 8U) ^ (i + 17ULL));
+        std::memcpy(base + items_off + (i * sizeof(desc)), &desc, sizeof(desc));
+        std::memcpy(base + item_offsets[i], item.bytes.data(), item.bytes.size());
+    }
+
+    warp_request_t req{};
+    req.struct_size = sizeof(warp_request_t);
+    req.task_kind = static_cast<uint32_t>(WARP_TASK_GENERATE);
+    req.request_id = req_id;
+    req.model_id = model_id;
+    req.prompt_tokens = reinterpret_cast<const int32_t*>(base + tok_off);
+    req.prompt_token_count = hdr.token_count;
+    req.staging_lease_handle = lease.handle;
+    req.max_new_tokens = 1U;
+    req.priority = static_cast<uint32_t>(WARP_PRIORITY_P2);
+    req.flags = WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
+    req.temperature = 0.0F;
+    req.top_p = 1.0F;
+    check_status(warp_submit(engine, &req), "warp_submit(multimodal)");
+    lease_guard.dismiss();
+}
+
+void run_multimodal_prefill_case(L2BenchRuntime& rt, std::string_view key,
+                                 const L2MultimodalPrompt& mm_prompt,
+                                 std::vector<BenchCase>& out_cases) {
+    uint64_t hash_seed = 0x51500001ULL;
+    auto run_once = [&](bool verify_cold, uint64_t* vis_us_acc, uint64_t* aud_us_acc) -> double {
+        check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
+        const warp_engine_metrics_t before = query_metrics(rt.engine);
+
+        const uint64_t req_id = rt.next_request_id++;
+        int emitted = 0;
+        bool finished = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        submit_multimodal_l2_request(rt.engine, rt.model_info.model_id, req_id, mm_prompt,
+                                     hash_seed++);
+        drain_events_until(
+            rt.engine, rt.event_fd, [&]() { return finished; },
+            [&](const warp_event_t& ev) {
+                check_status(static_cast<warp_status_t>(ev.status), "multimodal warp_event_t");
+                ++emitted;
+                if ((ev.flags & WARP_EVENT_FLAG_FINISHED) != 0U) {
+                    finished = true;
+                }
+            });
+        const auto t1 = std::chrono::steady_clock::now();
+
+        if (emitted != 1) {
+            throw BenchError(std::format("{} expected 1 emitted token, got {}", key, emitted));
+        }
+        const warp_engine_metrics_t after = query_metrics(rt.engine);
+        if (verify_cold && after.prefix_cache_hit_tokens != before.prefix_cache_hit_tokens) {
+            throw BenchError(std::format("{} expected cold prefill with 0 prefix cache hits", key));
+        }
+        if (mm_prompt.has_image && after.vision_images_total <= before.vision_images_total) {
+            throw BenchError(std::format("{} expected vision_images_total to advance", key));
+        }
+        if (mm_prompt.has_audio && after.audio_clips_total <= before.audio_clips_total) {
+            throw BenchError(std::format("{} expected audio_clips_total to advance", key));
+        }
+        if (vis_us_acc != nullptr) {
+            *vis_us_acc +=
+                sat_sub_u64_local(after.vision_encode_time_us, before.vision_encode_time_us);
+        }
+        if (aud_us_acc != nullptr) {
+            *aud_us_acc +=
+                sat_sub_u64_local(after.audio_encode_time_us, before.audio_encode_time_us);
+        }
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+
+    for (int i = 0; i < rt.warmup; ++i) {
+        (void)run_once(false, nullptr, nullptr);
+    }
+    cuda_check(cudaDeviceSynchronize(), "cudaDeviceSynchronize before L2 multimodal prefill");
+
+    std::vector<double> ttft_samples;
+    ttft_samples.reserve(static_cast<size_t>(rt.iters));
+    uint64_t total_vis_us = 0ULL;
+    uint64_t total_aud_us = 0ULL;
+
+    BenchSampleWindow window(rt.ctx);
+    for (int i = 0; i < rt.iters; ++i) {
+        ttft_samples.push_back(run_once(true, &total_vis_us, &total_aud_us));
+        window.sample_peak();
+    }
+    const CaseTelemetry telemetry = window.finish();
+    const double pinned_mib = current_pinned_peak_mib(rt.engine);
+    check_status(warp_cache_clear(rt.engine, nullptr), "warp_cache_clear");
+
+    BenchExtraMap extras;
+    extras.emplace("prompt_tokens", static_cast<uint64_t>(mm_prompt.tokens.size()));
+    extras.emplace("media_soft_tokens", static_cast<uint64_t>(mm_prompt.total_soft_tokens));
+    if (total_vis_us > 0ULL) {
+        extras.emplace("vision_encode_ms_per_req", (static_cast<double>(total_vis_us) / 1000.0) /
+                                                       static_cast<double>(rt.iters));
+    }
+    if (total_aud_us > 0ULL) {
+        extras.emplace("audio_encode_ms_per_req", (static_cast<double>(total_aud_us) / 1000.0) /
+                                                      static_cast<double>(rt.iters));
+    }
+
+    out_cases.push_back(make_l2_case(std::format("l2_{}_ttft_ms", key), "ttft_multimodal", "ms",
+                                     "lower_is_better", compute_stats(ttft_samples), telemetry,
+                                     pinned_mib, std::nullopt, std::nullopt, std::move(extras)));
+}
+
 struct ScopedModelUnload {
     warp_engine_t* engine = nullptr;
     std::string model_id;
@@ -2884,6 +3176,41 @@ BenchResult run_l2_bench(const BenchCliOptions& options) {
         }
         if (is_enabled("hot_reconfig")) {
             run_hot_reconfig_case(rt, options.tied_bf16_lm_head, result.cases);
+        }
+
+        const bool has_trimodal = (rt.model_info.has_vision != 0U && rt.model_info.has_audio != 0U);
+        const bool want_pp_image = is_enabled("pp_image");
+        const bool want_pp_audio = is_enabled("pp_audio_30s");
+        const bool want_pp_trimodal = is_enabled("pp_trimodal");
+        const bool any_trimodal_wanted = want_pp_image || want_pp_audio || want_pp_trimodal;
+        if (!selected_cases.empty() && any_trimodal_wanted && !has_trimodal) {
+            throw BenchError(
+                "trimodal L2 cases (pp_image, pp_audio_30s, pp_trimodal) require a multimodal "
+                ".warp file with both vision and audio");
+        }
+        if (has_trimodal && any_trimodal_wanted) {
+            const std::vector<std::byte> rgb8 =
+                (want_pp_image || want_pp_trimodal)
+                    ? make_l2_media_rgb8(kL2MediaImageWidth, kL2MediaImageHeight)
+                    : std::vector<std::byte>{};
+            const std::vector<std::byte> pcm16k =
+                (want_pp_audio || want_pp_trimodal) ? make_l2_media_pcm16k(kL2MediaAudio30sSamples)
+                                                    : std::vector<std::byte>{};
+            if (want_pp_image) {
+                const L2MultimodalPrompt p =
+                    build_l2_multimodal_prompt(rt, true, false, rgb8, pcm16k);
+                run_multimodal_prefill_case(rt, "pp_image", p, result.cases);
+            }
+            if (want_pp_audio) {
+                const L2MultimodalPrompt p =
+                    build_l2_multimodal_prompt(rt, false, true, rgb8, pcm16k);
+                run_multimodal_prefill_case(rt, "pp_audio_30s", p, result.cases);
+            }
+            if (want_pp_trimodal) {
+                const L2MultimodalPrompt p =
+                    build_l2_multimodal_prompt(rt, true, true, rgb8, pcm16k);
+                run_multimodal_prefill_case(rt, "pp_trimodal", p, result.cases);
+            }
         }
     }
 

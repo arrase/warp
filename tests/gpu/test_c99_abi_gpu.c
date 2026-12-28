@@ -1651,7 +1651,7 @@ static int test_phase13_governor_dry_run_and_hot_reconfig(warp_engine_t* eng, in
                 m_before.pinned_driver_ram_overhead_bytes <= expected_driver_floor + 4ULL &&
                 m_before.vram_reservoir_used_bytes ==
                     (m_before.vram_scratch_bytes + m_before.vram_weights_bytes +
-                     m_before.vram_kv_bytes) &&
+                     info_before.vram_vision_bytes + m_before.vram_kv_bytes) &&
                 m_before.host_parked_current_bytes == 0ULL);
     }
 
@@ -1973,8 +1973,8 @@ int main(void) {
             "load_res_valid",
             load_res.feasible == 1U && load_res.residency == (uint32_t)WARP_RESIDENCY_VRAM_ACTIVE &&
                 load_res.vram_weights_bytes > 0ULL && load_res.max_batch == K_SAT_BATCH &&
-                load_res.vision_mode == (uint32_t)WARP_VISION_MODE_DISABLED &&
-                load_res.vram_vision_bytes == 0ULL && load_res.pinned_vision_bytes == 0ULL);
+                load_res.vision_mode == (uint32_t)WARP_VISION_MODE_VRAM &&
+                load_res.vram_vision_bytes == 104857600ULL && load_res.pinned_vision_bytes == 0ULL);
 
         (void)memset(&info, 0, sizeof(info));
         info.struct_size = (uint32_t)sizeof(info);
@@ -1987,17 +1987,19 @@ int main(void) {
                 info.vram_weights_bytes > 0ULL &&
                 info.residency == (uint32_t)WARP_RESIDENCY_VRAM_ACTIVE &&
                 info.in_flight_requests == 0U && info.kv_bytes_per_token_per_seq > 0ULL &&
-                info.swa_active_kv_bytes_per_seq > 0ULL && info.has_vision == 0U &&
-                info.vision_mode == (uint32_t)WARP_VISION_MODE_DISABLED &&
-                info.vram_vision_bytes == 0ULL && info.pinned_vision_bytes == 0ULL);
+                info.swa_active_kv_bytes_per_seq > 0ULL && info.has_vision == 1U &&
+                info.has_audio == 1U && info.vision_mode == (uint32_t)WARP_VISION_MODE_VRAM &&
+                info.vram_vision_bytes == 104857600ULL && info.pinned_vision_bytes == 0ULL);
 
-        /* Text-only model must reject WARP_REQ_FLAG_MULTIMODAL_PAYLOAD with WARP_ERR_UNSUPPORTED
-         * and retain caller lease ownership. */
+        /* Multimodal Gemma 4 12B must reject unaligned 4x4 RGB8 image with WARP_ERR_INVALID_ARG
+         * and WARP_MEDIA_AUDIO_MEL128 with WARP_ERR_UNSUPPORTED, retaining caller lease ownership
+         * with 0 leaked StagingLeases. */
         {
             warp_staging_lease_t mm_lease;
+            warp_engine_metrics_t mm_metrics;
             (void)memset(&mm_lease, 0, sizeof(mm_lease));
             mm_lease.struct_size = (uint32_t)sizeof(mm_lease);
-            failures += check_status("text_only_mm_lease_acq",
+            failures += check_status("mm_invalid_lease_acq",
                                      warp_staging_acquire(eng, 4096ULL, &mm_lease), WARP_OK);
             uint8_t* base = (uint8_t*)mm_lease.data;
             (void)memset(base, 0, 4096U);
@@ -2028,10 +2030,22 @@ int main(void) {
                 make_gen_request(77777ULL, (const int32_t*)(base + hdr.tokens_byte_offset), 4U,
                                  mm_lease.handle, 4U, 0U, NULL, 0U);
             mm_req.flags = WARP_REQ_FLAG_MULTIMODAL_PAYLOAD;
-            failures += check_status("text_only_mm_rejected", warp_submit(eng, &mm_req),
+            failures += check_status("mm_4x4_image_invalid", warp_submit(eng, &mm_req),
+                                     WARP_ERR_INVALID_ARG);
+
+            item.kind = (uint32_t)WARP_MEDIA_AUDIO_MEL128;
+            (void)memcpy(base + hdr.items_byte_offset, &item, sizeof(item));
+            mm_req.request_id = 77778ULL;
+            failures += check_status("mm_mel128_unsupported", warp_submit(eng, &mm_req),
                                      WARP_ERR_UNSUPPORTED);
-            failures += check_status("text_only_mm_lease_rel",
+
+            failures += check_status("mm_invalid_lease_rel",
                                      warp_staging_release(eng, mm_lease.handle), WARP_OK);
+            (void)memset(&mm_metrics, 0, sizeof(mm_metrics));
+            mm_metrics.struct_size = (uint32_t)sizeof(mm_metrics);
+            failures +=
+                check_status("mm_invalid_metrics", warp_engine_metrics(eng, &mm_metrics), WARP_OK);
+            failures += check_cond("mm_zero_leaked_leases", mm_metrics.staging_leases_live == 0ULL);
         }
     }
 

@@ -417,6 +417,8 @@ typedef struct warp_model_info_t {
     uint32_t has_vision;
     uint64_t vram_vision_bytes;
     uint64_t pinned_vision_bytes;
+    uint32_t has_audio;
+    uint32_t reserved_v19;
 } warp_model_info_t;
 
 typedef struct warp_staging_lease_t {
@@ -581,6 +583,8 @@ typedef struct warp_engine_metrics_t {
     uint64_t vision_encode_time_us;
     uint64_t encoder_borrow_count;
     uint64_t encoder_borrow_time_us;
+    uint64_t audio_clips_total;
+    uint64_t audio_encode_time_us;
 } warp_engine_metrics_t;
 
 warp_status_t warp_prober_run(const warp_prober_options_t* opts,

@@ -34,6 +34,7 @@ class ModelBenchSpec:
     slug: str
     gemm_suite: str | None = None
     vision_suite: str | None = None
+    vision_section: str | None = None
     l2_baseline: str | None = None
     l3_baseline: str | None = None
     l3_server_args: tuple[str, ...] = ()
@@ -43,6 +44,8 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
     "gemma4:12b-it-qat": ModelBenchSpec(
         slug="gemma4_12b",
         gemm_suite="gemm_int4",
+        vision_suite="unified_embedder",
+        vision_section="gemma4_unified",
         l2_baseline="l2_gemma4_12b.json",
         l3_baseline="l3_gemma4_12b.json",
         # All chat L3 cases use unique cold-nonce prompts without an HTTP cache-clear endpoint;
@@ -53,6 +56,7 @@ MODEL_BENCH_SPECS: dict[str, ModelBenchSpec] = {
     "gemma4:26b-a4b-it-qat": ModelBenchSpec(
         slug="gemma4_26b",
         vision_suite="vision",
+        vision_section="vision",
         l2_baseline="l2_gemma4_26b.json",
         l3_baseline="l3_gemma4_26b.json",
         # Match bench_l2.cu's kL2Gemma26bMaxBatch = 2 so KV headroom goes to VA_MoE hot experts.
@@ -71,6 +75,12 @@ MODEL_GEMM_SUITES: frozenset[str] = frozenset(
 MODEL_VISION_SUITES: frozenset[str] = frozenset(
     spec.vision_suite for spec in MODEL_BENCH_SPECS.values() if spec.vision_suite is not None
 )
+VISION_SUITE_SECTIONS: dict[str, str] = {
+    spec.vision_suite: spec.vision_section
+    for spec in MODEL_BENCH_SPECS.values()
+    if spec.vision_suite is not None and spec.vision_section is not None
+}
+MEDIA_SECTION_NAMES: frozenset[str] = frozenset(VISION_SUITE_SECTIONS.values())
 VALID_SUITES = frozenset(
     (
         *MODEL_INDEPENDENT_SUITES,
@@ -121,7 +131,15 @@ class _WarpModelInput:
     model_id: str
     spec: ModelBenchSpec | None
     reference_path: Path
-    has_vision: bool
+    media_sections: frozenset[str]
+
+    @property
+    def has_vision(self) -> bool:
+        return (
+            self.spec is not None
+            and self.spec.vision_section is not None
+            and self.spec.vision_section in self.media_sections
+        )
 
 
 @dataclass(frozen=True)
@@ -147,7 +165,7 @@ def _resolve_warp_inputs(warp_files: Sequence[Path], reference_dir: Path) -> tup
     resolved: list[_WarpModelInput] = []
     seen_models: set[str] = set()
     for warp_file in warp_files:
-        model_id, has_vision = _read_warp_header_info(warp_file)
+        model_id, media_sections = _read_warp_header_info(warp_file)
         if model_id is None:
             raise ValueError(f"{warp_file}: .warp meta section missing model_id")
         if model_id in seen_models:
@@ -159,7 +177,7 @@ def _resolve_warp_inputs(warp_files: Sequence[Path], reference_dir: Path) -> tup
                 model_id=model_id,
                 spec=MODEL_BENCH_SPECS.get(model_id),
                 reference_path=reference_dir / gemm_ref_filename(model_id),
-                has_vision=has_vision,
+                media_sections=media_sections,
             )
         )
     return tuple(resolved)
@@ -193,16 +211,16 @@ def _open_suite_run(  # noqa: PLR0913
         yield _SuiteRunSetup(env=env, ctx=ctx, warp_inputs=warp_inputs, l3_options=resolved_l3)
 
 
-def _inspect_section_table(table_bytes: bytes) -> tuple[tuple[int, int] | None, bool]:
+def _inspect_section_table(table_bytes: bytes) -> tuple[tuple[int, int] | None, frozenset[str]]:
     meta_range: tuple[int, int] | None = None
-    has_vision = False
+    media_sections: set[str] = set()
     for raw_name, offset, size, _, _, _, _, _ in WARP_SECTION_ENTRY_STRUCT.iter_unpack(table_bytes):
         name = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
         if name == "meta" and meta_range is None:
             meta_range = (offset, size)
-        elif name == "vision":
-            has_vision = True
-    return meta_range, has_vision
+        elif name in MEDIA_SECTION_NAMES:
+            media_sections.add(name)
+    return meta_range, frozenset(media_sections)
 
 
 def _read_meta_model_id(
@@ -225,7 +243,7 @@ def _read_meta_model_id(
     return model_id if isinstance(model_id, str) and model_id else None
 
 
-def _read_warp_header_info(warp_path: Path) -> tuple[str | None, bool]:
+def _read_warp_header_info(warp_path: Path) -> tuple[str | None, frozenset[str]]:
     with warp_path.open("rb") as handle:
         actual_file_size = os.fstat(handle.fileno()).st_size
         header_bytes = handle.read(WARP_FILE_HEADER_STRUCT.size)
@@ -243,10 +261,10 @@ def _read_warp_header_info(warp_path: Path) -> tuple[str | None, bool]:
         if len(table_bytes) != table_size:
             raise ValueError(f"{warp_path}: truncated .warp section table")
 
-        meta_range, has_vision = _inspect_section_table(table_bytes)
+        meta_range, media_sections = _inspect_section_table(table_bytes)
         if meta_range is None:
-            return None, has_vision
-        return _read_meta_model_id(handle, meta_range[0], meta_range[1], actual_file_size, warp_path), has_vision
+            return None, media_sections
+        return _read_meta_model_id(handle, meta_range[0], meta_range[1], actual_file_size, warp_path), media_sections
 
 
 def read_warp_model_id(warp_path: Path) -> str | None:
@@ -375,7 +393,8 @@ def _validate_selected_l1_suites(
     }
     for vision_suite in sorted(suites & MODEL_VISION_SUITES):
         if vision_suite not in available_vision:
-            raise ValueError(f"--suites {vision_suite!r} matched no provided --warp-file with a 'vision' section")
+            section = VISION_SUITE_SECTIONS.get(vision_suite, "vision")
+            raise ValueError(f"--suites {vision_suite!r} matched no provided --warp-file with a {section!r} section")
 
 
 def _match_explicit_model_warp(warp_inputs: Sequence[_WarpModelInput], model_id: str) -> Path | None:
@@ -721,7 +740,8 @@ def _check_model_l1(
         if inp.has_vision:
             ok = _check_baseline_suite(run.ctx, vision_suite, inp.warp_file) and ok
         else:
-            print(f"[bench_suite] SKIP l1_{vision_suite}: {inp.warp_file} has no 'vision' section")
+            section = VISION_SUITE_SECTIONS.get(vision_suite, "vision")
+            print(f"[bench_suite] SKIP l1_{vision_suite}: {inp.warp_file} has no {section!r} section")
     return ok
 
 
@@ -1011,7 +1031,8 @@ def _stage_model_l1_update(
                 return None
             staged.append((vision_tmp, vision_dst))
         else:
-            print(f"[bench_suite] SKIP l1_{vision_suite}: {inp.warp_file} has no 'vision' section")
+            section = VISION_SUITE_SECTIONS.get(vision_suite, "vision")
+            print(f"[bench_suite] SKIP l1_{vision_suite}: {inp.warp_file} has no {section!r} section")
     return staged
 
 

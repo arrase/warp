@@ -1,6 +1,7 @@
 #pragma once
 
 #include "warp.h"
+#include "warp/attn/attn_types.hpp"
 #include "warp/sampling/phase_sampler.hpp"
 #include "warp/scheduler/prefix_cache.hpp"
 #include "warp/scheduler/scheduler_types.hpp"
@@ -151,6 +152,17 @@ struct ForcedScoreChunkPlan {
 // Plans chunked forward ranges and lm_head micro-batches for teacher-forced scoring.
 [[nodiscard]] std::vector<ForcedScoreChunkPlan>
 plan_forced_score_chunks(int total_tokens, int chunk_size, int lm_head_micro_batch);
+
+// Plans chunked forward ranges for multimodal teacher-forced scoring, keeping bidirectional
+// vision spans atomic inside a single chunk while allowing causal audio spans to split cleanly.
+[[nodiscard]] std::vector<ForcedScoreChunkPlan>
+plan_media_aligned_score_chunks(int hit_tokens, int total_tokens, int chunk_size,
+                                int lm_head_micro_batch, std::span<const MediaSpanDesc> spans);
+
+// Filters media spans overlapping [chunk_beg, chunk_end) to strictly bidirectional spans
+// (WARP_MEDIA_IMAGE_RGB8). Causal audio spans are never emitted into SWA bidirectional masks.
+[[nodiscard]] std::vector<attn::AttnBidirSpan>
+collect_chunk_bidir_spans(std::span<const MediaSpanDesc> media_spans, int chunk_beg, int chunk_end);
 
 // Consumes fast-forward tokens through `sampler`, appending forced StepEvents to `out_events`.
 // Stops immediately on error, EOS stop token, or max_new_tokens limit, returning true if finished.

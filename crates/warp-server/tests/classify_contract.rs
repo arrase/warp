@@ -142,6 +142,7 @@ impl ModelHandle for StubChatModel {
             prompt_tokens: vec![2, 10, 11],
             prompt_opens_thought: false,
             image_spans: Vec::new(),
+            audio_spans: Vec::new(),
             grammar: CompiledGrammar {
                 matcher: None,
                 lazy_tool_trigger: false,

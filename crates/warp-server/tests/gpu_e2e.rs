@@ -1,9 +1,13 @@
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,6 +26,16 @@ struct LiveServer {
 
 impl LiveServer {
     async fn start(max_batch: u32, max_concurrency: usize, model_flags: u32) -> Self {
+        Self::start_with_vision_mode(max_batch, max_concurrency, model_flags, VisionMode::Auto)
+            .await
+    }
+
+    async fn start_with_vision_mode(
+        max_batch: u32,
+        max_concurrency: usize,
+        model_flags: u32,
+        vision_mode: VisionMode,
+    ) -> Self {
         let model_path = resolve_test_model_path();
         let prober = prober_run(0, 0, true).expect("warp_prober_run");
         let engine = WarpEngine::create(&WarpEngineOptions {
@@ -42,7 +56,7 @@ impl LiveServer {
             flags: model_flags,
             speculative: sys::WARP_SPECULATIVE_AUTO,
             moe_vram_budget_bytes: 0,
-            vision_mode: VisionMode::Auto,
+            vision_mode,
         }];
         let runtime = Arc::new(WarpRuntime::start(engine, &specs).expect("WarpRuntime::start"));
         let state = Arc::new(
@@ -1274,4 +1288,425 @@ async fn gpu_e2e_08_multimodel_coexistence_chat_and_classify() {
     drop(runtime);
     let _ = shutdown_tx.send(());
     handle.await.expect("server task join");
+}
+
+fn build_e2e_png_data_uri(width: u32, height: u32) -> String {
+    let mut img = RgbImage::new(width, height);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = if x < width / 2 {
+            Rgb([220, 30, 30])
+        } else {
+            Rgb([30, 60, 220])
+        };
+        let _ = y;
+    }
+    let mut buf = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(img)
+        .write_to(&mut buf, ImageFormat::Png)
+        .expect("encode PNG");
+    format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(buf.into_inner())
+    )
+}
+
+fn build_e2e_wav_b64(sample_rate: u32, channels: u16, num_frames: usize, freq_hz: f64) -> String {
+    let ch = usize::from(channels);
+    let data_bytes = num_frames * ch * 2;
+    let block_align = channels * 2;
+    let byte_rate = sample_rate * u32::from(block_align);
+    let riff_len = 36u32 + (data_bytes as u32);
+    let mut out = Vec::with_capacity(44 + data_bytes);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+    for i in 0..num_frames {
+        let phase = 2.0 * std::f64::consts::PI * freq_hz * (i as f64) / f64::from(sample_rate);
+        let s = (phase.sin() * 14_000.0) as i16;
+        for _ in 0..ch {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+    STANDARD.encode(out)
+}
+
+fn build_e2e_mp3_44k1_b64(num_frames: usize) -> String {
+    // Valid silent MPEG-1 Layer III 128 kbps 44.1 kHz mono frames (417 bytes each, ~26 ms/frame).
+    let frame_len = (144 * 128_000 / 44_100) as usize;
+    let mut frame = vec![0u8; frame_len];
+    frame[0] = 0xFF;
+    frame[1] = 0xFB; // MPEG-1, Layer 3, no CRC
+    frame[2] = 0x90; // 128 kbps (idx=9), 44.1 kHz (idx=0), no padding
+    frame[3] = 0xC4; // mono
+    let mut out = Vec::with_capacity(frame_len * num_frames);
+    for _ in 0..num_frames {
+        out.extend_from_slice(&frame);
+    }
+    STANDARD.encode(out)
+}
+
+fn build_e2e_ogg_opus_b64() -> String {
+    fn ogg_crc(data: &[u8]) -> u32 {
+        let mut crc = 0u32;
+        for &byte in data {
+            crc ^= u32::from(byte) << 24;
+            for _ in 0..8 {
+                crc = if (crc & 0x8000_0000) != 0 {
+                    (crc << 1) ^ 0x04C1_1DB7
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+    fn page(flags: u8, granule: u64, seq: u32, payload: &[u8]) -> Vec<u8> {
+        let mut p = Vec::with_capacity(28 + payload.len());
+        p.extend_from_slice(b"OggS");
+        p.push(0);
+        p.push(flags);
+        p.extend_from_slice(&granule.to_le_bytes());
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(&seq.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.push(1);
+        p.push(payload.len() as u8);
+        p.extend_from_slice(payload);
+        let crc = ogg_crc(&p);
+        p[22..26].copy_from_slice(&crc.to_le_bytes());
+        p
+    }
+    let mut head = Vec::with_capacity(19);
+    head.extend_from_slice(b"OpusHead");
+    head.push(1);
+    head.push(2);
+    head.extend_from_slice(&312u16.to_le_bytes());
+    head.extend_from_slice(&48_000u32.to_le_bytes());
+    head.extend_from_slice(&0i16.to_le_bytes());
+    head.push(0);
+    let mut tags = Vec::new();
+    tags.extend_from_slice(b"OpusTags");
+    tags.extend_from_slice(&4u32.to_le_bytes());
+    tags.extend_from_slice(b"warp");
+    tags.extend_from_slice(&0u32.to_le_bytes());
+    let mut out = page(0x02, 0, 0, &head);
+    out.extend_from_slice(&page(0x00, 0, 1, &tags));
+    out.extend_from_slice(&page(0x04, 960, 2, &[0xF8, 0xFF, 0xFE]));
+    STANDARD.encode(out)
+}
+
+#[tokio::test]
+#[ignore = "requires sm_120 GPU and multimodal gemma4:12b .warp model"]
+async fn gpu_e2e_09_trimodal_image_audio_sse_json_schema_and_red_controls() {
+    let srv = LiveServer::start(4, 16, sys::WARP_MODEL_FLAG_NONE).await;
+
+    let initial_metrics = scrape_metrics(srv.addr).await;
+    assert_eq!(
+        initial_metrics.get("warp_model_has_vision").copied(),
+        Some(1.0),
+        "expected multimodal 12b to report warp_model_has_vision=1"
+    );
+    assert_eq!(
+        initial_metrics.get("warp_model_has_audio").copied(),
+        Some(1.0),
+        "expected multimodal 12b to report warp_model_has_audio=1"
+    );
+
+    let img_uri = build_e2e_png_data_uri(192, 96);
+    let wav_48k_b64 = build_e2e_wav_b64(48_000, 2, 48_000, 440.0); // 1.0 s 48 kHz stereo
+    let wav_44k1_b64 = build_e2e_wav_b64(44_100, 2, 22_050, 880.0); // 0.5 s 44.1 kHz stereo
+
+    // 1. Trimodal SSE streaming (inline PNG + 48 kHz stereo WAV + text).
+    let sse_resp = http_request(
+        srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "model": srv.model_id,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Briefly describe the colors in this image and confirm you received the audio tone."},
+                    {"type": "image_url", "image_url": {"url": img_uri}},
+                    {"type": "input_audio", "input_audio": {"data": wav_48k_b64, "format": "wav"}}
+                ]
+            }],
+            "temperature": 0.0,
+            "max_tokens": 48,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "enable_thinking": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        sse_resp.status,
+        200,
+        "trimodal SSE failed: {}",
+        String::from_utf8_lossy(&sse_resp.body)
+    );
+    let sse_text = String::from_utf8(sse_resp.body).expect("sse utf8");
+    let data_lines: Vec<&str> = sse_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .collect();
+    assert_eq!(*data_lines.last().unwrap(), "[DONE]");
+    let mut streamed_text = String::new();
+    for raw in &data_lines[..data_lines.len() - 1] {
+        let frame: Value = serde_json::from_str(raw).expect("valid SSE frame");
+        assert!(
+            frame.get("error").is_none(),
+            "unexpected SSE error: {frame}"
+        );
+        if let Some(c) = frame["choices"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|ch| ch["delta"]["content"].as_str())
+        {
+            streamed_text.push_str(c);
+        }
+    }
+    assert!(
+        !streamed_text.trim().is_empty(),
+        "expected coherent non-empty trimodal SSE response"
+    );
+
+    // 2. Trimodal structured output (JSON Schema) combining inline PNG + 44.1 kHz WAV.
+    let (st, schema_val) = http_json(
+        srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "model": srv.model_id,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": img_uri}},
+                    {"type": "input_audio", "input_audio": {"data": wav_44k1_b64, "format": "wav"}},
+                    {"type": "text", "text": "Return JSON indicating has_red and has_audio booleans."}
+                ]
+            }],
+            "temperature": 0.0,
+            "max_tokens": 48,
+            "enable_thinking": false,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "trimodal_check",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "has_red": {"type": "boolean"},
+                            "has_audio": {"type": "boolean"}
+                        },
+                        "required": ["has_red", "has_audio"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "trimodal JSON schema failed: {schema_val}");
+    let schema_content = schema_val["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("schema content");
+    let parsed_schema: Value = serde_json::from_str(schema_content)
+        .unwrap_or_else(|e| panic!("invalid JSON output '{schema_content}': {e}"));
+    assert!(parsed_schema["has_red"].is_boolean());
+    assert!(parsed_schema["has_audio"].is_boolean());
+
+    // 3. Interleaved trimodal [image0, wav48k, image1, mp3_44k1] with tools (tool_choice="required").
+    let img_uri_2 = build_e2e_png_data_uri(96, 192);
+    let mp3_44k1_b64 = build_e2e_mp3_44k1_b64(12); // ~0.31 s 44.1 kHz MP3
+    let (st, tool_val) = http_json(
+        srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "model": srv.model_id,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Log the multimodal summary using report_media."},
+                    {"type": "image_url", "image_url": {"url": img_uri}},
+                    {"type": "input_audio", "input_audio": {"data": wav_48k_b64, "format": "wav"}},
+                    {"type": "image_url", "image_url": {"url": img_uri_2}},
+                    {"type": "input_audio", "input_audio": {"data": mp3_44k1_b64, "format": "mp3"}}
+                ]
+            }],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "report_media",
+                    "description": "Report observed media summary",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "summary": {"type": "string"}
+                        },
+                        "required": ["summary"],
+                        "additionalProperties": false
+                    }
+                }
+            }],
+            "tool_choice": "required",
+            "temperature": 0.0,
+            "max_tokens": 64,
+            "enable_thinking": false
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "interleaved trimodal tools failed: {tool_val}");
+    assert_eq!(tool_val["choices"][0]["finish_reason"], "tool_calls");
+    let tool_calls = tool_val["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("tool_calls array");
+    assert_eq!(tool_calls.len(), 1);
+    assert_eq!(tool_calls[0]["function"]["name"], "report_media");
+
+    // 4. Verify vision & audio Prometheus metrics incremented cleanly across all 4 images & 4 clips.
+    let after_metrics = scrape_metrics(srv.addr).await;
+    assert!(
+        after_metrics
+            .get("warp_engine_vision_images_total")
+            .copied()
+            .unwrap_or(0.0)
+            >= 4.0,
+        "expected warp_engine_vision_images_total >= 4, got {after_metrics:?}"
+    );
+    assert!(
+        after_metrics
+            .get("warp_engine_audio_clips_total")
+            .copied()
+            .unwrap_or(0.0)
+            >= 4.0,
+        "expected warp_engine_audio_clips_total >= 4, got {after_metrics:?}"
+    );
+    assert!(
+        after_metrics
+            .get("warp_engine_audio_encode_time_us_total")
+            .copied()
+            .unwrap_or(0.0)
+            > 0.0
+    );
+
+    // 5. Negative red control: valid image_url + Ogg Opus input_audio -> HTTP 400 unsupported_audio_codec, 0 leaks.
+    let opus_b64 = build_e2e_ogg_opus_b64();
+    let (bad_st, bad_val) = http_json(
+        srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "model": srv.model_id,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": img_uri}},
+                    {"type": "input_audio", "input_audio": {"data": opus_b64, "format": "ogg"}}
+                ]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(bad_st, 400, "ogg opus must fail 400: {bad_val}");
+    assert_eq!(bad_val["error"]["code"], "unsupported_audio_codec");
+
+    let post_err_metrics = scrape_metrics(srv.addr).await;
+    assert_eq!(
+        post_err_metrics
+            .get("warp_engine_staging_leases_live")
+            .copied(),
+        Some(0.0)
+    );
+
+    srv.clear_prefix_cache();
+    wait_for_zero_leaks(srv.addr).await;
+    srv.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires sm_120 GPU and gemma4:12b .warp model"]
+async fn gpu_e2e_10_disabled_vision_mode_rejects_audio_and_vision_zero_leaks() {
+    let srv = LiveServer::start_with_vision_mode(
+        4,
+        16,
+        sys::WARP_MODEL_FLAG_DISABLE_PREFIX_CACHE,
+        VisionMode::Disabled,
+    )
+    .await;
+
+    let m = scrape_metrics(srv.addr).await;
+    assert_eq!(m.get("warp_model_has_vision").copied(), Some(0.0));
+    assert_eq!(m.get("warp_model_has_audio").copied(), Some(0.0));
+
+    let wav_b64 = build_e2e_wav_b64(16_000, 1, 1_600, 440.0);
+    let (st, val) = http_json(
+        srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "model": srv.model_id,
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "input_audio", "input_audio": {"data": wav_b64, "format": "wav"}}]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, 400, "audio must be rejected in disabled mode: {val}");
+    assert_eq!(val["error"]["code"], "audio_not_supported");
+
+    let img_uri = build_e2e_png_data_uri(48, 48);
+    let (st, val) = http_json(
+        srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "model": srv.model_id,
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": img_uri}}]
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, 400, "image must be rejected in disabled mode: {val}");
+    assert_eq!(val["error"]["code"], "vision_not_supported");
+
+    // Text-only request still works cleanly.
+    let (st, ok_val) = http_json(
+        srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&json!({
+            "model": srv.model_id,
+            "messages": [{"role": "user", "content": "Reply with one word: ready."}],
+            "temperature": 0.0,
+            "max_tokens": 8,
+            "enable_thinking": false
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "text chat failed in disabled mode: {ok_val}");
+    assert!(
+        !ok_val["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+
+    wait_for_zero_leaks(srv.addr).await;
+    srv.stop().await;
 }

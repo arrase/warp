@@ -34,7 +34,7 @@ static_assert(offsetof(warp_feasibility_model_spec_t, moe_blob_stride_bytes) == 
 static_assert(offsetof(warp_feasibility_model_spec_t, vram_drafter_bytes) == 160U);
 static_assert(offsetof(warp_feasibility_model_spec_t, vision_bytes) == 168U);
 static_assert(offsetof(warp_feasibility_model_spec_t, vision_encoder_borrow_pages) == 176U);
-static_assert(offsetof(warp_feasibility_model_spec_t, reserved_v17) == 180U);
+static_assert(offsetof(warp_feasibility_model_spec_t, media_flags) == 180U);
 
 static_assert(std::is_standard_layout_v<warp_feasibility_budget_t>);
 static_assert(std::is_trivially_copyable_v<warp_feasibility_budget_t>);
@@ -112,6 +112,11 @@ template <typename Fn> [[nodiscard]] warp_status_t feasibility_ffi_guard(Fn&& fn
     if (spec->struct_size != sizeof(warp_feasibility_model_spec_t) ||
         budget->struct_size != sizeof(warp_feasibility_budget_t)) {
         return WARP_ERR_STRUCT_SIZE;
+    }
+    if (constexpr uint32_t kValidMediaFlags =
+            WARP_MEDIA_SPEC_ALWAYS_RESIDENT | WARP_MEDIA_SPEC_HAS_AUDIO;
+        (spec->media_flags & ~kValidMediaFlags) != 0U) {
+        return WARP_ERR_INVALID_ARG;
     }
     if (req_cfg != nullptr) {
         if (req_cfg->struct_size != sizeof(warp_model_config_t)) {

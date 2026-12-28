@@ -121,6 +121,8 @@ struct MoeSpec {
 struct VisionSpec {
     uint64_t bytes = 0ULL;
     uint32_t encoder_borrow_pages = 0U;
+    bool always_resident = false;
+    bool has_audio = false;
 };
 
 struct ModelFootprintSpec {

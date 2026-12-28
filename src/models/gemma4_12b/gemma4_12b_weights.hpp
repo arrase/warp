@@ -3,6 +3,7 @@
 #include "gemma4_12b_config.hpp"
 #include "gemma4_12b_engine.hpp"
 #include "gemma4_mtp_drafter.hpp"
+#include "unified_embedder/unified_embedder.hpp"
 
 #include "warp/attn/attn_types.hpp"
 #include "warp/core/pipeline_a_runtime.hpp"
@@ -19,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <vector>
 
@@ -64,7 +66,7 @@ class Gemma4_12bWeights {
     [[nodiscard]] static Result<std::unique_ptr<Gemma4_12bWeights>>
     load(const Gemma4_12bOptions& options);
 
-    ~Gemma4_12bWeights() noexcept = default;
+    ~Gemma4_12bWeights() noexcept;
 
     Gemma4_12bWeights(const Gemma4_12bWeights&) = delete;
     Gemma4_12bWeights& operator=(const Gemma4_12bWeights&) = delete;
@@ -131,9 +133,42 @@ class Gemma4_12bWeights {
 
     [[nodiscard]] std::vector<VirtualArena*> weight_arenas();
     [[nodiscard]] uint64_t persistent_scratch_bytes() const noexcept;
-    [[nodiscard]] warp_status_t reconfigure(int new_max_context_tokens, size_t new_swa_max_pages,
-                                            size_t new_global_max_pages,
-                                            int new_max_chunk_tokens = 0);
+    [[nodiscard]] uint64_t vram_vision_bytes() const noexcept;
+    [[nodiscard]] bool has_unified_weights() const noexcept { return config_.unified.present; }
+    [[nodiscard]] bool unified_enabled() const noexcept {
+        return config_.unified.present && unified_mode_ != WARP_VISION_MODE_DISABLED;
+    }
+    [[nodiscard]] warp_vision_mode_t unified_mode() const noexcept { return unified_mode_; }
+    [[nodiscard]] const encoders::unified_embedder::UnifiedEmbedderConfig&
+    unified_vision_cfg() const noexcept {
+        return unified_vision_cfg_;
+    }
+    [[nodiscard]] const encoders::unified_embedder::UnifiedEmbedderConfig&
+    unified_audio_cfg() const noexcept {
+        return unified_audio_cfg_;
+    }
+    [[nodiscard]] const encoders::unified_embedder::UnifiedVisionWeights&
+    unified_vision_weights() const noexcept {
+        return unified_vision_weights_;
+    }
+    [[nodiscard]] const encoders::unified_embedder::UnifiedAudioWeights&
+    unified_audio_weights() const noexcept {
+        return unified_audio_weights_;
+    }
+    [[nodiscard]] attn::AttnBidirSpan* d_bidir_spans() const noexcept { return d_bidir_spans_; }
+    [[nodiscard]] VirtualArena& media_embed_arena() noexcept { return media_embed_arena_; }
+    [[nodiscard]] const VirtualArena& media_embed_arena() const noexcept {
+        return media_embed_arena_;
+    }
+    [[nodiscard]] cudaStream_t copy_stream() const noexcept { return copy_stream_; }
+    [[nodiscard]] warp_status_t set_unified_mode(warp_vision_mode_t target_mode,
+                                                 bool is_parked = false);
+    [[nodiscard]] warp_status_t on_weights_reactivated() noexcept;
+    void unmap_unified_for_rollback() noexcept;
+    [[nodiscard]] warp_status_t
+    reconfigure(int new_max_context_tokens, size_t new_swa_max_pages, size_t new_global_max_pages,
+                int new_max_chunk_tokens = 0,
+                warp_vision_mode_t new_vision_mode = WARP_VISION_MODE_AUTO, bool is_parked = false);
 
   private:
     struct PrivateTag {};
@@ -142,12 +177,18 @@ class Gemma4_12bWeights {
     explicit Gemma4_12bWeights(PrivateTag) noexcept {}
 
   private:
+    [[nodiscard]] warp_status_t load_unified_into_vram(const WarpFile* open_file,
+                                                       const WarpTensorIndex* open_index);
+
     // Non-owning shared Pipeline A runtime (must outlive Gemma4_12bWeights).
     // Model-owned arenas and persistent scratch handles release cleanly back to runtime_.
     core::PipelineARuntime* runtime_ = nullptr;
+    std::filesystem::path warp_path_;
 
     VirtualArena dense_arena_;
     VirtualArena embed_vram_arena_;
+    VirtualArena unified_arena_;
+    VirtualArena media_embed_arena_;
     PinnedWarpArena embed_pinned_arena_;
     KvArena swa_kv_arena_;
     KvArena global_kv_arena_;
@@ -156,8 +197,18 @@ class Gemma4_12bWeights {
     ScopedPersistentScratch swa_rope_hi_scratch_;
     ScopedPersistentScratch global_rope_lo_scratch_;
     ScopedPersistentScratch global_rope_hi_scratch_;
+    ScopedPersistentScratch d_bidir_spans_scratch_;
 
     CublasLtAlgoKey lm_head_key_{};
+    cudaStream_t copy_stream_ = nullptr;
+    bool copy_stream_registered_ = false;
+    bool unified_prepared_ = false;
+    warp_vision_mode_t unified_mode_ = WARP_VISION_MODE_DISABLED;
+    encoders::unified_embedder::UnifiedEmbedderConfig unified_vision_cfg_{};
+    encoders::unified_embedder::UnifiedEmbedderConfig unified_audio_cfg_{};
+    encoders::unified_embedder::UnifiedVisionWeights unified_vision_weights_{};
+    encoders::unified_embedder::UnifiedAudioWeights unified_audio_weights_{};
+    attn::AttnBidirSpan* d_bidir_spans_ = nullptr;
 
     WarpVocabTable vocab_;
     Gemma4_12bConfig config_{};

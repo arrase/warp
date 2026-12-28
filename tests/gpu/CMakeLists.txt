@@ -194,6 +194,14 @@ warp_add_gpu_test(
 set_tests_properties(test_gemma4_vit PROPERTIES RUN_SERIAL TRUE)
 
 warp_add_gpu_test(
+  NAME test_unified_embedder
+  SOURCES test_unified_embedder.cu
+  LIBS warp_unified_embedder warp_format warp_golden warp_loader
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_unified_embedder PROPERTIES RUN_SERIAL TRUE)
+
+warp_add_gpu_test(
   NAME test_attn_swa_hybrid_span
   SOURCES test_attn_swa_hybrid_span.cu
   LIBS warp_attn warp_vmm
@@ -231,6 +239,14 @@ warp_add_gpu_test(
   LIBS warp_model_gemma4_12b warp_golden
   DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
+
+warp_add_gpu_test(
+  NAME test_gemma4_12b_multimodal
+  SOURCES test_gemma4_12b_multimodal.cu
+  LIBS warp_core warp_model_gemma4_12b warp_golden warp_format
+  DEFS WARP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_gemma4_12b_multimodal PROPERTIES RUN_SERIAL TRUE)
 
 warp_add_gpu_test(
   NAME test_gemma4_26b_runner_gpu
