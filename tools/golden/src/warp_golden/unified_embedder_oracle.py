@@ -160,7 +160,6 @@ E2E_TRIMODAL_AUD0_SAMPLES = 1280
 E2E_TRIMODAL_AUD1_SAMPLES = 641
 
 _TWO_PI = 2.0 * math.pi
-_SUPPORTED_DEVICES = frozenset({"auto", "cpu", "cuda"})
 
 
 class _TokenizerProto(Protocol):

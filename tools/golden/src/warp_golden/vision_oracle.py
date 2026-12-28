@@ -528,13 +528,15 @@ def _default_revision_from_path(input_root: Path) -> str:
 
 
 class _TorchCudaLike(Protocol):
-    def is_available(self) -> bool: ...
+    def is_available(self) -> bool:
+        """Return whether a CUDA device is available."""
 
 
 class _TorchDeviceModule(Protocol):
     cuda: _TorchCudaLike
 
-    def device(self, name: str) -> torch.device: ...
+    def device(self, name: str) -> torch.device:
+        """Construct a torch.device handle."""
 
 
 def _resolve_torch_device_for(device: str, torch_mod: _TorchDeviceModule) -> torch.device:
