@@ -150,6 +150,43 @@ fn dispatch_batch(
     }
 }
 
+fn drain_until_empty_with(
+    engine: &Arc<WarpEngine>,
+    subscribers: &SubscriberMap,
+    batch: &mut [sys::warp_event_t],
+    mut drain_once: impl FnMut(&mut [sys::warp_event_t]) -> Result<usize, WarpError>,
+) -> Result<(), WarpError> {
+    loop {
+        let count = drain_once(batch)?;
+        if count == 0 {
+            return Ok(());
+        }
+        dispatch_batch(engine, subscribers, &batch[..count]);
+    }
+}
+
+fn drain_ready_batches(
+    engine: &Arc<WarpEngine>,
+    subscribers: &SubscriberMap,
+    batch: &mut [sys::warp_event_t],
+    shutdown_flag: &AtomicBool,
+    mut drain_once: impl FnMut(&mut [sys::warp_event_t]) -> Result<usize, WarpError>,
+) -> io::Result<bool> {
+    loop {
+        let Ok(count) = drain_once(batch) else {
+            return Ok(false);
+        };
+        if count == 0 {
+            // C++ already drained the eventfd and armed Dekker; clear Tokio readiness.
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        dispatch_batch(engine, subscribers, &batch[..count]);
+        if shutdown_flag.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+    }
+}
+
 /// Drains `warp_drain_events` until `out_count == 0`, which arms C++'s Dekker `consumer_armed_`
 /// after clearing any stale eventfd counter internally.
 ///
@@ -161,14 +198,10 @@ unsafe fn drain_until_empty(
     subscribers: &SubscriberMap,
     batch: &mut [sys::warp_event_t],
 ) -> Result<(), WarpError> {
-    loop {
+    drain_until_empty_with(engine, subscribers, batch, |buf| {
         // SAFETY: Caller holds the exclusive consumer claim for `pipeline`.
-        let count = unsafe { engine.drain_events(pipeline, batch) }?;
-        if count == 0 {
-            return Ok(());
-        }
-        dispatch_batch(engine, subscribers, &batch[..count]);
-    }
+        unsafe { engine.drain_events(pipeline, buf) }
+    })
 }
 
 struct EventBatch(Vec<sys::warp_event_t>);
@@ -287,22 +320,16 @@ fn start_async_fd(
             };
 
             let outcome = guard.try_io(|_| {
-                loop {
-                    // SAFETY: `state` owns the exclusive consumer claim for `pipeline`.
-                    let Ok(count) =
-                        (unsafe { state.engine.drain_events(pipeline, batch.as_mut_slice()) })
-                    else {
-                        return Ok(false);
-                    };
-                    if count == 0 {
-                        // C++ already drained the eventfd and armed Dekker; clear Tokio readiness.
-                        return Err(io::Error::from(io::ErrorKind::WouldBlock));
-                    }
-                    dispatch_batch(&state.engine, &subscribers, &batch.as_mut_slice()[..count]);
-                    if flag_task.load(Ordering::Acquire) {
-                        return Ok(false);
-                    }
-                }
+                drain_ready_batches(
+                    &state.engine,
+                    &subscribers,
+                    batch.as_mut_slice(),
+                    &flag_task,
+                    |buf| {
+                        // SAFETY: `state` owns the exclusive consumer claim for `pipeline`.
+                        unsafe { state.engine.drain_events(pipeline, buf) }
+                    },
+                )
             });
 
             match outcome {
@@ -414,5 +441,199 @@ mod tests {
         reactor.shutdown_blocking();
         assert_eq!(reactor.active_subscribers(), 0);
         assert!(rx_blocking.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reactor_pipeline_unregister_and_blocking_shutdown_abort_task() {
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(Notify::new());
+        let handle = tokio::spawn(std::future::pending::<()>());
+        let reactor = EventReactor {
+            pipeline: WarpPipeline::A,
+            subscribers: Arc::new(Mutex::new(HashMap::new())),
+            task: Mutex::new(Some(ReactorTask {
+                shutdown_flag: Arc::clone(&shutdown_flag),
+                shutdown_notify,
+                handle,
+            })),
+        };
+
+        assert_eq!(reactor.pipeline(), WarpPipeline::A);
+        let _rx1 = reactor.register(1);
+        let mut rx2 = reactor.register(2);
+        assert_eq!(reactor.active_subscribers(), 2);
+        reactor.unregister(1);
+        assert_eq!(reactor.active_subscribers(), 1);
+
+        reactor.shutdown_blocking();
+        assert!(shutdown_flag.load(Ordering::Acquire));
+        assert_eq!(reactor.active_subscribers(), 0);
+        assert!(rx2.recv().await.is_none());
+    }
+
+    #[test]
+    fn dup_cloexec_duplicates_with_cloexec_and_rejects_bad_fd() {
+        use std::os::fd::AsRawFd;
+
+        let orig = create_test_eventfd();
+        let dup = dup_cloexec(orig.as_raw_fd()).expect("dup valid eventfd");
+        // SAFETY: `dup` is a valid owned file descriptor.
+        let flags = unsafe { libc::fcntl(dup.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && (flags & libc::FD_CLOEXEC) != 0);
+
+        let err = dup_cloexec(-1).expect_err("negative fd must fail");
+        assert_eq!(err.status(), sys::WARP_ERR_IO);
+    }
+
+    #[test]
+    fn dispatch_batch_routes_finishes_and_prunes_closed_subscribers() {
+        let engine = WarpEngine::new_dangling_for_test(0x7000);
+        let subscribers: SubscriberMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx_live, mut rx_live) = mpsc::unbounded_channel();
+        let (tx_closed, rx_closed) = mpsc::unbounded_channel();
+        drop(rx_closed);
+        {
+            let mut map = subscribers.lock().unwrap();
+            map.insert(10, tx_live);
+            map.insert(20, tx_closed);
+        }
+
+        // Empty slice is a no-op.
+        dispatch_batch(&engine, &subscribers, &[]);
+        assert_eq!(subscribers.lock().unwrap().len(), 2);
+
+        let ev_stream = sys::warp_event_t {
+            request_id: 10,
+            token_id: 42,
+            ..Default::default()
+        };
+        let ev_closed = sys::warp_event_t {
+            request_id: 20,
+            token_id: 99,
+            ..Default::default()
+        };
+        let ev_unknown = sys::warp_event_t {
+            request_id: 999,
+            token_id: 7,
+            ..Default::default()
+        };
+        dispatch_batch(&engine, &subscribers, &[ev_stream, ev_closed, ev_unknown]);
+
+        let got = rx_live.try_recv().expect("live subscriber receives event");
+        assert_eq!(got.event.token_id, 42);
+        assert!(got.slab.is_none());
+        // Closed subscriber pruned; live subscriber remains.
+        assert_eq!(subscribers.lock().unwrap().len(), 1);
+
+        let ev_finish = sys::warp_event_t {
+            request_id: 10,
+            token_id: 43,
+            flags: sys::WARP_EVENT_FLAG_FINISHED,
+            ..Default::default()
+        };
+        dispatch_batch(&engine, &subscribers, &[ev_finish]);
+        assert_eq!(rx_live.try_recv().unwrap().event.token_id, 43);
+        assert!(subscribers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn drain_until_empty_and_ready_batches_drain_all_then_wouldblock() {
+        let engine = WarpEngine::new_dangling_for_test(0x8000);
+        let subscribers: SubscriberMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        subscribers.lock().unwrap().insert(5, tx);
+        let mut batch = EventBatch::new();
+        assert_eq!(batch.as_mut_slice().len(), DRAIN_BATCH_CAPACITY);
+
+        // Multi-batch drain_until_empty_with consumes two batches then stops at 0.
+        let mut step = 0usize;
+        drain_until_empty_with(&engine, &subscribers, batch.as_mut_slice(), |buf| {
+            step += 1;
+            match step {
+                1 => {
+                    buf[0] = sys::warp_event_t {
+                        request_id: 5,
+                        token_id: 1,
+                        ..Default::default()
+                    };
+                    Ok(1)
+                }
+                2 => {
+                    buf[0] = sys::warp_event_t {
+                        request_id: 5,
+                        token_id: 2,
+                        ..Default::default()
+                    };
+                    Ok(1)
+                }
+                _ => Ok(0),
+            }
+        })
+        .expect("drain_until_empty_with succeeds");
+        assert_eq!(rx.try_recv().unwrap().event.token_id, 1);
+        assert_eq!(rx.try_recv().unwrap().event.token_id, 2);
+
+        // Error propagation in drain_until_empty_with.
+        let err = drain_until_empty_with(&engine, &subscribers, batch.as_mut_slice(), |_| {
+            Err(WarpError::from_status(sys::WARP_ERR_IO))
+        })
+        .expect_err("drain error propagates");
+        assert_eq!(err.status(), sys::WARP_ERR_IO);
+
+        // drain_ready_batches drains two batches and returns WouldBlock on 0.
+        let shutdown_flag = AtomicBool::new(false);
+        let mut ready_step = 0usize;
+        let res = drain_ready_batches(
+            &engine,
+            &subscribers,
+            batch.as_mut_slice(),
+            &shutdown_flag,
+            |buf| {
+                ready_step += 1;
+                if ready_step <= 2 {
+                    buf[0] = sys::warp_event_t {
+                        request_id: 5,
+                        token_id: 10 + ready_step as i32,
+                        ..Default::default()
+                    };
+                    Ok(1)
+                } else {
+                    Ok(0)
+                }
+            },
+        );
+        assert_eq!(res.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(rx.try_recv().unwrap().event.token_id, 11);
+        assert_eq!(rx.try_recv().unwrap().event.token_id, 12);
+
+        // Shutdown flag terminates drain_ready_batches after dispatching current batch.
+        shutdown_flag.store(true, Ordering::Release);
+        let stop_res = drain_ready_batches(
+            &engine,
+            &subscribers,
+            batch.as_mut_slice(),
+            &shutdown_flag,
+            |buf| {
+                buf[0] = sys::warp_event_t {
+                    request_id: 5,
+                    token_id: 99,
+                    flags: sys::WARP_EVENT_FLAG_FINISHED,
+                    ..Default::default()
+                };
+                Ok(1)
+            },
+        );
+        assert!(matches!(stop_res, Ok(false)));
+        assert_eq!(rx.try_recv().unwrap().event.token_id, 99);
+
+        // Drain error returns Ok(false) cleanly.
+        let err_res = drain_ready_batches(
+            &engine,
+            &subscribers,
+            batch.as_mut_slice(),
+            &shutdown_flag,
+            |_| Err(WarpError::from_status(sys::WARP_ERR_INTERNAL)),
+        );
+        assert!(matches!(err_res, Ok(false)));
     }
 }

@@ -356,7 +356,10 @@ build_suffix_drafter_config(const PipeAModelBackend& backend, const SchedulerCon
     speculative::SuffixDrafterConfig s{};
     s.max_seq_slots = std::max(1, cfg.max_batch);
     s.max_spec_tokens = speculative::kMaxSpecDraftTokens;
-    s.ignored_token_ranges = backend.suffix_drafter_ignored_token_ranges();
+    const BackendMediaInfo media = backend.media_info();
+    s.ignored_token_ranges.assign(media.ignored_token_ranges.begin(),
+                                  media.ignored_token_ranges.begin() +
+                                      static_cast<std::ptrdiff_t>(media.ignored_token_range_count));
     return s;
 }
 
@@ -615,7 +618,7 @@ void SchedulerPipeA::set_preempt_config(PreemptConfig cfg) noexcept {
 
 bool SchedulerPipeA::cooperative_preempt_enabled() const noexcept {
     if (preempt_cfg_.pipe_b_pending == nullptr || streams_from_green_ctx_ ||
-        backend_->num_transformer_layers() <= 1) {
+        backend_->attn_geometry().num_transformer_layers <= 1) {
         return false;
     }
     return preempt_cfg_.pipe_b_active_models == nullptr ||
@@ -688,7 +691,7 @@ warp_status_t SchedulerPipeA::launch_prefill_forward(const PrefillRunArgs& args,
         return backend_->forward_prefill_chunk(args, norm_out, compute_all_norm_rows, stream_);
     }
 
-    const int num_layers = backend_->num_transformer_layers();
+    const int num_layers = backend_->attn_geometry().num_transformer_layers;
     const uint32_t pace_depth = preempt_cfg_.pace_depth;
     for (int l = 0; l < num_layers; ++l) {
         if (l > 0) {
@@ -712,9 +715,15 @@ warp_status_t SchedulerPipeA::launch_prefill_forward(const PrefillRunArgs& args,
             return st;
         }
         sync_armed = true;
-        if (const warp_status_t st = backend_->forward_prefill_chunk_layers(
-                args, l, l + 1, /*run_embed=*/(l == 0), /*run_final_norm=*/(l + 1 == num_layers),
-                norm_out, compute_all_norm_rows, stream_);
+        PrefillRunArgs seg_args = args;
+        seg_args.layer_range = LayerRangeSpec{
+            .layer_begin = l,
+            .layer_end = l + 1,
+            .run_embed = (l == 0),
+            .run_final_norm = (l + 1 == num_layers),
+        };
+        if (const warp_status_t st =
+                backend_->forward_prefill_chunk(seg_args, norm_out, compute_all_norm_rows, stream_);
             st != WARP_OK) {
             return st;
         }
@@ -796,10 +805,11 @@ warp_status_t SchedulerPipeA::launch_decode_forward(const DecodeRunArgs& eager_a
     float* const d_logits = backend_->output_buffers().d_decode_logits;
     if (cooperative_preempt_enabled() &&
         preempt_cfg_.decode_mode != PreemptDecodeMode::MonolithicGraph) {
+        const BackendAttnGeometry geom = backend_->attn_geometry();
         const auto ranges =
-            compute_layer_segments(backend_->num_transformer_layers(),
+            compute_layer_segments(geom.num_transformer_layers,
                                    std::max<uint32_t>(2U, preempt_cfg_.decode_graph_segments));
-        const bool slice_lm_head = (backend_->lm_head_vocab_slices() > 1);
+        const bool slice_lm_head = (geom.lm_head_vocab_slices > 1);
         for (size_t s = 0U; s < ranges.size(); ++s) {
             if (s > 0U) {
                 if (pace_depth == 0U) {
@@ -823,10 +833,15 @@ warp_status_t SchedulerPipeA::launch_decode_forward(const DecodeRunArgs& eager_a
             }
             sync_armed = true;
             const PdlScope pdl_scope;
-            if (const warp_status_t st = backend_->forward_decode_batch_layers(
-                    eager_args, ranges[s].first, ranges[s].second, /*run_embed=*/(s == 0U),
-                    /*run_final_norm=*/(s + 1U == ranges.size()),
-                    slice_lm_head ? nullptr : d_logits, stream_);
+            DecodeRunArgs seg_args = eager_args;
+            seg_args.layer_range = LayerRangeSpec{
+                .layer_begin = ranges[s].first,
+                .layer_end = ranges[s].second,
+                .run_embed = (s == 0U),
+                .run_final_norm = (s + 1U == ranges.size()),
+            };
+            if (const warp_status_t st = backend_->forward_decode_batch(
+                    seg_args, slice_lm_head ? nullptr : d_logits, stream_);
                 st != WARP_OK) {
                 return st;
             }
@@ -860,7 +875,7 @@ warp_status_t SchedulerPipeA::launch_lm_head_forward(const uint16_t* d_norm_bf16
                                                      float* d_logits_out,
                                                      StreamQuiescer::ExecutionGuard& exec_guard,
                                                      bool& sync_armed) {
-    const int lm_slices = backend_->lm_head_vocab_slices();
+    const int lm_slices = backend_->attn_geometry().lm_head_vocab_slices;
     if (!cooperative_preempt_enabled() ||
         preempt_cfg_.decode_mode == PreemptDecodeMode::MonolithicGraph || lm_slices <= 1) {
         sync_armed = true;
@@ -1811,9 +1826,10 @@ warp_status_t SchedulerPipeA::capture_decode_graph(int bucket_rows) {
     CapturedDecodeBucket bucket{};
     const bool segmented = use_segmented_decode_graphs();
     if (segmented) {
-        const auto ranges = compute_layer_segments(backend_->num_transformer_layers(),
-                                                   preempt_cfg_.decode_graph_segments);
-        const int lm_slices = backend_->lm_head_vocab_slices();
+        const BackendAttnGeometry geom = backend_->attn_geometry();
+        const auto ranges =
+            compute_layer_segments(geom.num_transformer_layers, preempt_cfg_.decode_graph_segments);
+        const int lm_slices = geom.lm_head_vocab_slices;
         const bool slice_lm_head = (lm_slices > 1);
         bucket.segments.reserve(ranges.size() +
                                 (slice_lm_head ? static_cast<size_t>(lm_slices) : 0U));
@@ -1823,10 +1839,15 @@ warp_status_t SchedulerPipeA::capture_decode_graph(int bucket_rows) {
             const warp_status_t cap_st = capture_one_segment(
                 [&]() -> warp_status_t {
                     const PdlScope pdl_scope;
-                    return backend_->forward_decode_batch_layers(
-                        graph_args, ranges[s].first, ranges[s].second, /*run_embed=*/(s == 0U),
-                        /*run_final_norm=*/(s + 1U == ranges.size()),
-                        slice_lm_head ? nullptr : d_logits, stream_);
+                    DecodeRunArgs seg_args = graph_args;
+                    seg_args.layer_range = LayerRangeSpec{
+                        .layer_begin = ranges[s].first,
+                        .layer_end = ranges[s].second,
+                        .run_embed = (s == 0U),
+                        .run_final_norm = (s + 1U == ranges.size()),
+                    };
+                    return backend_->forward_decode_batch(
+                        seg_args, slice_lm_head ? nullptr : d_logits, stream_);
                 },
                 seg_exec);
             if (cap_st != WARP_OK) {
@@ -1869,8 +1890,9 @@ warp_status_t SchedulerPipeA::capture_decode_graph(int bucket_rows) {
 }
 
 warp_status_t SchedulerPipeA::submit(const GenerationRequest& req) {
-    if (const warp_status_t media_st = validate_media_span_capabilities(
-            req.media_spans, backend_->vision_capabilities(), backend_->audio_capabilities());
+    const MediaCapabilities media_caps = backend_->media_info().capabilities;
+    if (const warp_status_t media_st =
+            validate_media_span_capabilities(req.media_spans, media_caps.vision, media_caps.audio);
         media_st != WARP_OK) {
         return media_st;
     }
@@ -3831,8 +3853,9 @@ warp_status_t SchedulerPipeA::score_forced_impl(const ForcedScoreRequest& req,
 
     const int total_tokens = static_cast<int>(req.token_ids.size());
     if (!req.media_spans.empty()) {
+        const MediaCapabilities media_caps = backend_->media_info().capabilities;
         if (const warp_status_t media_st = validate_media_span_capabilities(
-                req.media_spans, backend_->vision_capabilities(), backend_->audio_capabilities());
+                req.media_spans, media_caps.vision, media_caps.audio);
             media_st != WARP_OK) {
             return media_st;
         }
@@ -4647,10 +4670,7 @@ size_t SchedulerPipeA::restore_borrowed_moe_pages(size_t max_pages) {
 }
 
 MediaCapabilities SchedulerPipeA::media_capabilities() const noexcept {
-    return MediaCapabilities{
-        .vision = backend_->vision_capabilities(),
-        .audio = backend_->audio_capabilities(),
-    };
+    return backend_->media_info().capabilities;
 }
 
 warp_speculative_mode_t SchedulerPipeA::active_speculative_mode() const noexcept {

@@ -9,8 +9,10 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use http::{HeaderName, HeaderValue, StatusCode, header};
-use tokio::sync::{OwnedSemaphorePermit, oneshot};
+use tokio::sync::oneshot;
 use warp_ffi::sys;
+use warp_media_audio::AudioProfile;
+use warp_media_image::ImageProfile;
 use warp_security::{ApiError, map_body_or_json_rejection};
 use warp_tokenizer::TokenizerError;
 use warp_tokenizer::gemma4::{EMBED_VALID_DIMENSIONS, EmbedContentPart, InputAudioPart};
@@ -19,9 +21,10 @@ use crate::dto::{
     EmbeddingDataDto, EmbeddingRequest, EmbeddingResponse, EmbeddingUsageDto, EmbeddingVectorDto,
 };
 use crate::media;
+use crate::routes::{ActiveRequestGuard, StreamBatchGuard};
 use crate::state::{
-    AppState, CancelHandle, EmbedSubmitParams, EventFields, LoadedEmbedModel, ModelLookupError,
-    ReceivedEvent, StagedMediaInput, map_warp_error,
+    AppState, EmbedSubmitParams, EventFields, LoadedEmbedModel, ModelLookupError, ReceivedEvent,
+    StagedMediaInput, map_warp_error,
 };
 
 const ROUTE_EMBEDDINGS: &str = "/v1/embeddings";
@@ -67,6 +70,13 @@ impl ParsedEmbedItem {
                 }
                 (imgs, auds)
             }
+        }
+    }
+
+    fn multimodal_parts(&self) -> &[ParsedEmbedPart] {
+        match self {
+            Self::Multimodal(parts) => parts,
+            Self::Text(_) | Self::Tokens(_) => &[],
         }
     }
 
@@ -485,84 +495,6 @@ pub async fn embeddings(
     }
 }
 
-struct EmbedRequestGuard {
-    state: Arc<AppState>,
-    permit: Option<OwnedSemaphorePermit>,
-    request_start: Instant,
-    recorded: bool,
-}
-
-impl EmbedRequestGuard {
-    fn new(state: Arc<AppState>, permit: OwnedSemaphorePermit, request_start: Instant) -> Self {
-        state.metrics.inc_active_requests();
-        Self {
-            state,
-            permit: Some(permit),
-            request_start,
-            recorded: false,
-        }
-    }
-
-    fn finish(mut self) {
-        self.state
-            .metrics
-            .record_e2e(self.request_start.elapsed().as_secs_f64());
-        self.recorded = true;
-        self.state.metrics.dec_active_requests();
-        let _ = self.permit.take();
-    }
-}
-
-impl Drop for EmbedRequestGuard {
-    fn drop(&mut self) {
-        if !self.recorded {
-            self.recorded = true;
-            self.state.metrics.dec_active_requests();
-            let _ = self.permit.take();
-        }
-    }
-}
-
-struct EmbedBatchGuard {
-    state: Arc<AppState>,
-    request_id: u64,
-    cancel_handle: Option<CancelHandle>,
-    finished: bool,
-}
-
-impl EmbedBatchGuard {
-    fn new(state: Arc<AppState>, request_id: u64, cancel_handle: CancelHandle) -> Self {
-        Self {
-            state,
-            request_id,
-            cancel_handle: Some(cancel_handle),
-            finished: false,
-        }
-    }
-
-    fn mark_finished(&mut self) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-        if let Some(handle) = self.cancel_handle.as_mut() {
-            handle.disarm();
-        }
-        let _ = self.cancel_handle.take();
-        self.state.backend.unregister_embed_stream(self.request_id);
-    }
-}
-
-impl Drop for EmbedBatchGuard {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.finished = true;
-            drop(self.cancel_handle.take());
-            self.state.backend.unregister_embed_stream(self.request_id);
-        }
-    }
-}
-
 pub(crate) fn validate_embed_dimensions(
     dimensions: Option<u32>,
     model_dim: u32,
@@ -591,6 +523,169 @@ fn parse_encoding_format(raw: Option<&str>) -> Result<EmbedEncodingFormat, ApiEr
             "invalid_value",
         )),
     }
+}
+
+struct ValidatedEmbedMedia {
+    vision_profile: Option<ImageProfile>,
+    audio_profile: Option<AudioProfile>,
+    image_urls: Vec<String>,
+    audio_inputs: Vec<InputAudioPart>,
+}
+
+fn validate_embed_media(
+    model: &LoadedEmbedModel,
+    items: &[ParsedEmbedItem],
+) -> Result<ValidatedEmbedMedia, ApiError> {
+    let mut total_images = 0usize;
+    let mut total_audios = 0usize;
+    for item in items {
+        let (imgs, auds) = item.count_media();
+        total_images += imgs;
+        total_audios += auds;
+    }
+
+    let vision_profile = if total_images > 0 {
+        Some(model.vision_profile().ok_or_else(|| {
+            ApiError::bad_request_param(
+                "model does not support image inputs",
+                "input",
+                "vision_not_supported",
+            )
+        })?)
+    } else {
+        None
+    };
+
+    let audio_profile =
+        if total_audios > 0 {
+            Some(model.audio_profile().ok_or_else(|| {
+                ApiError::audio_not_supported("model does not support audio inputs")
+            })?)
+        } else {
+            None
+        };
+
+    if total_images > 0 || total_audios > 0 {
+        media::validate_media_item_count(total_images, total_audios)?;
+    }
+
+    let mut image_urls = Vec::with_capacity(total_images);
+    let mut audio_inputs = Vec::with_capacity(total_audios);
+    for part in items.iter().flat_map(ParsedEmbedItem::multimodal_parts) {
+        match part {
+            ParsedEmbedPart::Text(_) => {}
+            ParsedEmbedPart::Image(url) => {
+                media::parse_inline_image_url(url)?;
+                image_urls.push(url.clone());
+            }
+            ParsedEmbedPart::Audio(aud) => {
+                media::parse_inline_audio_input(&aud.data, aud.format.as_deref())?;
+                audio_inputs.push(aud.clone());
+            }
+        }
+    }
+
+    Ok(ValidatedEmbedMedia {
+        vision_profile,
+        audio_profile,
+        image_urls,
+        audio_inputs,
+    })
+}
+
+fn attach_media_payloads(
+    encoded_without_payloads: Vec<EncodedItemSpans>,
+    processed_media: media::ProcessedMultimodalInputs,
+) -> Result<(u32, Vec<EncodedEmbedItem>), ApiError> {
+    let mut img_iter = processed_media.images.into_iter();
+    let mut aud_iter = processed_media.audios.into_iter();
+    let mut encoded_items = Vec::with_capacity(encoded_without_payloads.len());
+    let mut total_tokens_usize = 0usize;
+
+    for raw_encoded in encoded_without_payloads {
+        total_tokens_usize = total_tokens_usize.saturating_add(raw_encoded.tokens.len());
+        let mut media_items =
+            Vec::with_capacity(raw_encoded.image_spans.len() + raw_encoded.audio_spans.len());
+        for span in raw_encoded.image_spans {
+            let img = img_iter
+                .next()
+                .ok_or_else(|| ApiError::internal("decoded image count mismatch"))?;
+            media_items.push(StagedMediaInput::image(img, span));
+        }
+        for span in raw_encoded.audio_spans {
+            let aud = aud_iter
+                .next()
+                .ok_or_else(|| ApiError::internal("decoded audio count mismatch"))?;
+            media_items.push(StagedMediaInput::audio(aud, span));
+        }
+        media_items.sort_unstable_by_key(|m| m.span.token_offset);
+        encoded_items.push(EncodedEmbedItem {
+            tokens: raw_encoded.tokens,
+            media_items,
+        });
+    }
+
+    let prompt_tokens = u32::try_from(total_tokens_usize)
+        .map_err(|_| ApiError::bad_request("total prompt tokens exceed u32::MAX"))?;
+    Ok((prompt_tokens, encoded_items))
+}
+
+fn build_embeddings_http_response(
+    model: String,
+    external_id: &str,
+    encoding_format: EmbedEncodingFormat,
+    dimensions: u32,
+    prompt_tokens: u32,
+    embeddings: Vec<Vec<f32>>,
+) -> Result<Response, ApiError> {
+    let mut b64_scratch = [0u8; MAX_EMBED_DIM * 4];
+    let data: Vec<EmbeddingDataDto> = embeddings
+        .into_iter()
+        .enumerate()
+        .map(|(index, vec)| {
+            let embedding = match encoding_format {
+                EmbedEncodingFormat::Float => EmbeddingVectorDto::Float(vec),
+                EmbedEncodingFormat::Base64 => {
+                    EmbeddingVectorDto::Base64(encode_embedding_base64(&vec, &mut b64_scratch))
+                }
+            };
+            EmbeddingDataDto {
+                object: "embedding",
+                index,
+                embedding,
+            }
+        })
+        .collect();
+
+    let per_item_estimate = match encoding_format {
+        EmbedEncodingFormat::Float => 64usize.saturating_add((dimensions as usize) * 16),
+        EmbedEncodingFormat::Base64 => 64usize.saturating_add((dimensions as usize) * 6),
+    };
+    let mut json_buf =
+        Vec::with_capacity(256usize.saturating_add(data.len().saturating_mul(per_item_estimate)));
+    let response = EmbeddingResponse {
+        object: "list",
+        data,
+        model,
+        usage: EmbeddingUsageDto {
+            prompt_tokens,
+            total_tokens: prompt_tokens,
+        },
+    };
+    serde_json::to_writer(&mut json_buf, &response)
+        .map_err(|err| ApiError::internal(format!("failed to serialize embedding JSON: {err}")))?;
+
+    let mut http_resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, CONTENT_TYPE_JSON.clone())
+        .body(Body::from(json_buf))
+        .map_err(|err| ApiError::internal(format!("failed to build HTTP response: {err}")))?;
+    if let Ok(val) = HeaderValue::from_str(external_id) {
+        http_resp
+            .headers_mut()
+            .insert(HEADER_X_REQUEST_ID.clone(), val);
+    }
+    Ok(http_resp)
 }
 
 async fn handle_embeddings(
@@ -629,63 +724,7 @@ async fn handle_embeddings(
         })?;
 
     let dimensions = validate_embed_dimensions(req.dimensions, model.embedding_dim)?;
-
-    // Count media and pre-validate modalities & inline URIs BEFORE admission or decoding.
-    let mut total_images = 0usize;
-    let mut total_audios = 0usize;
-    for item in &items {
-        let (imgs, auds) = item.count_media();
-        total_images += imgs;
-        total_audios += auds;
-    }
-
-    let vision_profile = if total_images > 0 {
-        let Some(profile) = model.vision_profile() else {
-            return Err(ApiError::bad_request_param(
-                "model does not support image inputs",
-                "input",
-                "vision_not_supported",
-            ));
-        };
-        Some(profile)
-    } else {
-        None
-    };
-
-    let audio_profile = if total_audios > 0 {
-        let Some(profile) = model.audio_profile() else {
-            return Err(ApiError::audio_not_supported(
-                "model does not support audio inputs",
-            ));
-        };
-        Some(profile)
-    } else {
-        None
-    };
-
-    if total_images > 0 || total_audios > 0 {
-        media::validate_media_item_count(total_images, total_audios)?;
-    }
-
-    let mut flat_image_urls = Vec::with_capacity(total_images);
-    let mut flat_audio_inputs = Vec::with_capacity(total_audios);
-    for item in &items {
-        if let ParsedEmbedItem::Multimodal(parts) = item {
-            for part in parts {
-                match part {
-                    ParsedEmbedPart::Text(_) => {}
-                    ParsedEmbedPart::Image(url) => {
-                        media::parse_inline_image_url(url)?;
-                        flat_image_urls.push(url.clone());
-                    }
-                    ParsedEmbedPart::Audio(aud) => {
-                        media::parse_inline_audio_input(&aud.data, aud.format.as_deref())?;
-                        flat_audio_inputs.push(aud.clone());
-                    }
-                }
-            }
-        }
-    }
+    let validated_media = validate_embed_media(&model, &items)?;
 
     // Acquire isolated Pipeline B admission permit (independent of Pipeline A chat saturation).
     let permit = state
@@ -693,24 +732,25 @@ async fn handle_embeddings(
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::capacity_exceeded("Server concurrency capacity exceeded"))?;
-    let req_guard = EmbedRequestGuard::new(Arc::clone(&state), permit, request_start);
+    let req_guard = ActiveRequestGuard::new(Arc::clone(&state), Some(permit), request_start);
 
-    let processed_media = if !flat_image_urls.is_empty() || !flat_audio_inputs.is_empty() {
-        media::preprocess_inline_multimodal(
-            &state.media_pool,
-            flat_image_urls,
-            flat_audio_inputs,
-            vision_profile,
-            audio_profile,
-            model.hidden_size(),
-        )
-        .await?
-    } else {
-        media::ProcessedMultimodalInputs {
-            images: Vec::new(),
-            audios: Vec::new(),
-        }
-    };
+    let processed_media =
+        if !validated_media.image_urls.is_empty() || !validated_media.audio_inputs.is_empty() {
+            media::preprocess_inline_multimodal(
+                &state.media_pool,
+                validated_media.image_urls,
+                validated_media.audio_inputs,
+                validated_media.vision_profile,
+                validated_media.audio_profile,
+                model.hidden_size(),
+            )
+            .await?
+        } else {
+            media::ProcessedMultimodalInputs {
+                images: Vec::new(),
+                audios: Vec::new(),
+            }
+        };
 
     let image_soft_tokens: Vec<u32> = processed_media
         .images
@@ -770,38 +810,8 @@ async fn handle_embeddings(
             EmbedCoalescer::execute_text_batch(&state, &req.model, dimensions, vec![seq]).await?;
         (prompt_tokens, vecs)
     } else {
-        // Attach decoded image/audio payloads to each item's sequence-local media spans.
-        let mut img_iter = processed_media.images.into_iter();
-        let mut aud_iter = processed_media.audios.into_iter();
-        let mut encoded_items = Vec::with_capacity(encoded_without_payloads.len());
-        let mut total_tokens_usize = 0usize;
-
-        for raw_encoded in encoded_without_payloads {
-            total_tokens_usize = total_tokens_usize.saturating_add(raw_encoded.tokens.len());
-            let mut media_items =
-                Vec::with_capacity(raw_encoded.image_spans.len() + raw_encoded.audio_spans.len());
-            for span in raw_encoded.image_spans {
-                let img = img_iter
-                    .next()
-                    .ok_or_else(|| ApiError::internal("decoded image count mismatch"))?;
-                media_items.push(StagedMediaInput::image(img, span));
-            }
-            for span in raw_encoded.audio_spans {
-                let aud = aud_iter
-                    .next()
-                    .ok_or_else(|| ApiError::internal("decoded audio count mismatch"))?;
-                media_items.push(StagedMediaInput::audio(aud, span));
-            }
-            media_items.sort_unstable_by_key(|m| m.span.token_offset);
-            encoded_items.push(EncodedEmbedItem {
-                tokens: raw_encoded.tokens,
-                media_items,
-            });
-        }
-
-        let prompt_tokens = u32::try_from(total_tokens_usize)
-            .map_err(|_| ApiError::bad_request("total prompt tokens exceed u32::MAX"))?;
-
+        let (prompt_tokens, encoded_items) =
+            attach_media_payloads(encoded_without_payloads, processed_media)?;
         let max_batch = model.max_batch().max(1) as usize;
         let vecs =
             dispatch_encoded_embed_items(&state, &req.model, dimensions, max_batch, encoded_items)
@@ -809,57 +819,18 @@ async fn handle_embeddings(
         (prompt_tokens, vecs)
     };
 
-    let mut b64_scratch = [0u8; MAX_EMBED_DIM * 4];
-    let data: Vec<EmbeddingDataDto> = embeddings
-        .into_iter()
-        .enumerate()
-        .map(|(index, vec)| {
-            let embedding = match encoding_format {
-                EmbedEncodingFormat::Float => EmbeddingVectorDto::Float(vec),
-                EmbedEncodingFormat::Base64 => {
-                    EmbeddingVectorDto::Base64(encode_embedding_base64(&vec, &mut b64_scratch))
-                }
-            };
-            EmbeddingDataDto {
-                object: "embedding",
-                index,
-                embedding,
-            }
-        })
-        .collect();
-
     let (_, external_id) = state.allocate_embed_id();
-    let per_item_estimate = match encoding_format {
-        EmbedEncodingFormat::Float => 64usize.saturating_add((dimensions as usize) * 16),
-        EmbedEncodingFormat::Base64 => 64usize.saturating_add((dimensions as usize) * 6),
-    };
-    let mut json_buf =
-        Vec::with_capacity(256usize.saturating_add(data.len().saturating_mul(per_item_estimate)));
-    let response = EmbeddingResponse {
-        object: "list",
-        data,
-        model: req.model,
-        usage: EmbeddingUsageDto {
-            prompt_tokens,
-            total_tokens: prompt_tokens,
-        },
-    };
-    serde_json::to_writer(&mut json_buf, &response)
-        .map_err(|err| ApiError::internal(format!("failed to serialize embedding JSON: {err}")))?;
+    let http_resp = build_embeddings_http_response(
+        req.model,
+        &external_id,
+        encoding_format,
+        dimensions,
+        prompt_tokens,
+        embeddings,
+    )?;
 
     req_guard.finish();
     state.metrics.record_request(ROUTE_EMBEDDINGS, 200);
-
-    let mut http_resp = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, CONTENT_TYPE_JSON.clone())
-        .body(Body::from(json_buf))
-        .map_err(|err| ApiError::internal(format!("failed to build HTTP response: {err}")))?;
-    if let Ok(val) = HeaderValue::from_str(&external_id) {
-        http_resp
-            .headers_mut()
-            .insert(HEADER_X_REQUEST_ID.clone(), val);
-    }
     Ok(http_resp)
 }
 
@@ -1092,7 +1063,7 @@ async fn execute_embed_batch(
     };
 
     let (mut rx, cancel_handle) = state.backend.register_and_submit_embed(submit_params)?;
-    let mut guard = EmbedBatchGuard::new(Arc::clone(state), request_id, cancel_handle);
+    let mut guard = StreamBatchGuard::new(Arc::clone(state), request_id, cancel_handle, true);
 
     let mut out: Vec<Option<Vec<f32>>> = vec![None; batch_size];
     let mut received_count = 0usize;

@@ -356,12 +356,9 @@ class ScratchArena {
     void reset_arena() noexcept;
 
     [[nodiscard]] bool valid() const noexcept { return arena_.valid(); }
-    [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
     [[nodiscard]] VmmDevicePtr slab_base_va() const noexcept { return arena_.base_va(); }
     [[nodiscard]] uint64_t slab_bytes() const noexcept { return state_.slab_pages * kVmmPageBytes; }
     [[nodiscard]] size_t slab_pages() const noexcept { return state_.slab_pages; }
-    [[nodiscard]] VmmDevicePtr persistent_base_va() const noexcept { return slab_base_va(); }
-    [[nodiscard]] uint64_t persistent_bytes() const noexcept { return state_.persistent_bytes; }
     [[nodiscard]] uint64_t persistent_used_bytes() const noexcept {
         return state_.persistent_used_bytes;
     }

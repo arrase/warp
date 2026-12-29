@@ -260,6 +260,235 @@ fn validate_media_item_dims(spec: &MediaItemWriteSpec) -> Result<(), WarpError> 
     Ok(())
 }
 
+fn resolve_multimodal_prompt_buffer(
+    req: &WarpRequest<'_>,
+    staging_lease: Option<&StagingLease>,
+) -> Result<(*const i32, u32), WarpError> {
+    if req.task_kind == sys::WARP_TASK_CLASSIFY || req.task_kind == sys::WARP_TASK_EMBED {
+        return Err(WarpError::with_detail(
+            sys::WARP_ERR_INVALID_ARG,
+            "WARP_REQ_FLAG_MULTIMODAL_PAYLOAD cannot be combined with WARP_TASK_CLASSIFY or WARP_TASK_EMBED",
+        ));
+    }
+    let lease = staging_lease.ok_or_else(|| {
+        WarpError::with_detail(
+            sys::WARP_ERR_INVALID_ARG,
+            "WARP_REQ_FLAG_MULTIMODAL_PAYLOAD requires a multimodal-staged StagingLease",
+        )
+    })?;
+    if !lease.staged_multimodal || lease.staged_token_count == 0 {
+        return Err(WarpError::with_detail(
+            sys::WARP_ERR_INVALID_ARG,
+            "WARP_REQ_FLAG_MULTIMODAL_PAYLOAD requires a StagingLease prepared via prepare_multimodal_payload",
+        ));
+    }
+    let slice_mismatch = !req.prompt_tokens.is_empty()
+        && req.prompt_tokens.len() != lease.staged_token_count as usize;
+    let count_mismatch =
+        req.prompt_token_count != 0 && req.prompt_token_count != lease.staged_token_count;
+    if slice_mismatch || count_mismatch {
+        return Err(WarpError::with_detail(
+            sys::WARP_ERR_INVALID_ARG,
+            "prompt_token_count does not match multimodal-staged token count",
+        ));
+    }
+    // SAFETY: `prepare_multimodal_payload` verified `staged_tokens_byte_offset` +
+    // `staged_token_count * 4 <= capacity_bytes` and 4-byte alignment.
+    let tokens_ptr = unsafe {
+        lease
+            .data
+            .as_ptr()
+            .add(lease.staged_tokens_byte_offset)
+            .cast::<i32>() as *const i32
+    };
+    Ok((tokens_ptr, lease.staged_token_count))
+}
+
+fn resolve_submit_prompt_buffer(
+    req: &WarpRequest<'_>,
+    staging_lease: Option<&StagingLease>,
+) -> Result<(*const i32, u32), WarpError> {
+    if (req.flags & sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD) != 0 {
+        return resolve_multimodal_prompt_buffer(req, staging_lease);
+    }
+    if staging_lease.is_some_and(|l| l.staged_multimodal) {
+        return Err(WarpError::with_detail(
+            sys::WARP_ERR_INVALID_ARG,
+            "multimodal-staged StagingLease requires WARP_REQ_FLAG_MULTIMODAL_PAYLOAD",
+        ));
+    }
+    match req.task_kind {
+        sys::WARP_TASK_CLASSIFY => {
+            let count = if req.prompt_token_count > 0 {
+                req.prompt_token_count
+            } else {
+                staging_lease.map_or(0, |l| l.staged_token_count)
+            };
+            Ok((ptr::null(), count))
+        }
+        sys::WARP_TASK_EMBED => {
+            if staging_lease.is_none() {
+                return Err(WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    "WARP_TASK_EMBED requires a StagingLease",
+                ));
+            }
+            Ok((ptr::null(), 0))
+        }
+        _ => {
+            if let Some(lease) = staging_lease
+                && req.prompt_tokens.is_empty()
+                && lease.staged_token_count > 0
+            {
+                return Ok((
+                    lease.data.as_ptr().cast::<i32>() as *const i32,
+                    lease.staged_token_count,
+                ));
+            }
+            let count = u32::try_from(req.prompt_tokens.len()).map_err(|_| {
+                WarpError::with_detail(
+                    sys::WARP_ERR_INVALID_ARG,
+                    "prompt_tokens length exceeds u32::MAX",
+                )
+            })?;
+            let prompt_ptr = if req.prompt_tokens.is_empty() {
+                ptr::null()
+            } else {
+                req.prompt_tokens.as_ptr()
+            };
+            Ok((prompt_ptr, count))
+        }
+    }
+}
+
+fn validate_embed_seq_offsets(
+    tokens: &[i32],
+    seq_offsets: &[u32],
+) -> Result<(usize, u32), WarpError> {
+    if seq_offsets.len() < 2 {
+        return Err(WarpError::with_detail(
+            sys::WARP_ERR_INVALID_ARG,
+            "embed payload requires seq_offsets with length >= 2",
+        ));
+    }
+    let batch_size = seq_offsets.len() - 1;
+    let total_tokens = u32::try_from(tokens.len()).map_err(|_| {
+        WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "tokens length exceeds u32::MAX")
+    })?;
+    if seq_offsets[0] != 0 || seq_offsets[batch_size] != total_tokens {
+        return Err(WarpError::with_detail(
+            sys::WARP_ERR_INVALID_ARG,
+            "embed seq_offsets must start at 0 and end at tokens.len()",
+        ));
+    }
+    for pair in seq_offsets.windows(2) {
+        if pair[1] <= pair[0] {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "embed seq_offsets must be strictly increasing with non-empty sequences",
+            ));
+        }
+    }
+    Ok((batch_size, total_tokens))
+}
+
+fn validate_embed_media_items(
+    batch_size: usize,
+    seq_offsets: &[u32],
+    items: &[(EmbedMediaItemWriteSpec, &[u8])],
+) -> Result<Vec<usize>, WarpError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut item_lengths = Vec::with_capacity(items.len());
+    let mut prev_end_per_seq = vec![0u32; batch_size];
+    for (item_spec, payload) in items {
+        let seq_idx = item_spec.seq_index as usize;
+        if seq_idx >= batch_size {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "embed media item seq_index out of batch range",
+            ));
+        }
+        let spec = &item_spec.spec;
+        if spec.token_count == 0 {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "media item token_count must be greater than zero",
+            ));
+        }
+        let seq_len = seq_offsets[seq_idx + 1] - seq_offsets[seq_idx];
+        let span_end = spec
+            .token_offset
+            .checked_add(spec.token_count)
+            .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
+        if span_end > seq_len {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "embed media item token span exceeds sequence length",
+            ));
+        }
+        if spec.token_offset < prev_end_per_seq[seq_idx] {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "embed media item spans within a sequence must be strictly ascending and disjoint",
+            ));
+        }
+        prev_end_per_seq[seq_idx] = span_end;
+        validate_media_item_dims(spec)?;
+        if (payload.len() as u64) != spec.byte_length {
+            return Err(WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "media item payload length does not match spec.byte_length",
+            ));
+        }
+        item_lengths.push(payload.len());
+    }
+    Ok(item_lengths)
+}
+
+unsafe fn zero_gap(base_ptr: *mut u8, from: usize, to: usize) {
+    if to > from {
+        // SAFETY: Caller guarantees `[from, to)` lies inside the exclusively owned staging buffer.
+        unsafe { ptr::write_bytes(base_ptr.add(from), 0, to - from) };
+    }
+}
+
+unsafe fn copy_embed_media_items(
+    base_ptr: *mut u8,
+    layout: &EmbedPayloadLayout,
+    seq_offsets_end: usize,
+    items: &[(EmbedMediaItemWriteSpec, &[u8])],
+) {
+    let desc_bytes = size_of::<sys::warp_media_item_desc_t>();
+    // SAFETY: Caller verified `layout.total_payload_bytes <= capacity_bytes`, alignment, and
+    // non-overlapping source slices.
+    unsafe {
+        zero_gap(base_ptr, seq_offsets_end, layout.items_byte_offset);
+        let items_end = layout.items_byte_offset + items.len() * desc_bytes;
+        zero_gap(base_ptr, items_end, layout.item_seq_indices_byte_offset);
+        let mut prev_end = layout.item_seq_indices_byte_offset + items.len() * size_of::<u32>();
+        for (idx, ((item_spec, payload), &item_off)) in
+            items.iter().zip(&layout.item_byte_offsets).enumerate()
+        {
+            let desc = build_media_item_desc(&item_spec.spec, item_off);
+            ptr::copy_nonoverlapping(
+                ptr::from_ref(&desc).cast::<u8>(),
+                base_ptr.add(layout.items_byte_offset + idx * desc_bytes),
+                desc_bytes,
+            );
+            ptr::copy_nonoverlapping(
+                ptr::from_ref(&item_spec.seq_index).cast::<u8>(),
+                base_ptr.add(layout.item_seq_indices_byte_offset + idx * size_of::<u32>()),
+                size_of::<u32>(),
+            );
+            zero_gap(base_ptr, prev_end, item_off);
+            ptr::copy_nonoverlapping(payload.as_ptr(), base_ptr.add(item_off), payload.len());
+            prev_end = item_off + payload.len();
+        }
+    }
+}
+
 pub fn prober_run(
     device_index: i32,
     desktop_reserve_bytes: u64,
@@ -726,157 +955,17 @@ impl WarpEngine {
         staging_lease: Option<StagingLease>,
         grammar_matcher: Option<LlgMatcherGuard>,
     ) -> Result<(), SubmitError> {
-        if let Some(ref lease) = staging_lease
-            && lease.engine.raw.as_ptr() != self.raw.as_ptr()
-        {
-            return Err(SubmitError {
-                error: WarpError::from_status(sys::WARP_ERR_INVALID_HANDLE),
-                staging_lease,
-                grammar_matcher,
-            });
-        }
-
-        let c_model_id = match CString::new(req.model_id) {
-            Ok(cstr) => cstr,
-            Err(_) => {
-                return Err(SubmitError {
-                    error: WarpError::with_detail(
-                        sys::WARP_ERR_INVALID_ARG,
-                        "model_id contains NUL",
-                    ),
-                    staging_lease,
-                    grammar_matcher,
-                });
-            }
-        };
-
-        let is_multimodal = (req.flags & sys::WARP_REQ_FLAG_MULTIMODAL_PAYLOAD) != 0;
-        if is_multimodal
-            && (req.task_kind == sys::WARP_TASK_CLASSIFY || req.task_kind == sys::WARP_TASK_EMBED)
-        {
-            return Err(SubmitError {
-                error: WarpError::with_detail(
-                    sys::WARP_ERR_INVALID_ARG,
-                    "WARP_REQ_FLAG_MULTIMODAL_PAYLOAD cannot be combined with WARP_TASK_CLASSIFY or WARP_TASK_EMBED",
-                ),
-                staging_lease,
-                grammar_matcher,
-            });
-        }
-        if !is_multimodal && staging_lease.as_ref().is_some_and(|l| l.staged_multimodal) {
-            return Err(SubmitError {
-                error: WarpError::with_detail(
-                    sys::WARP_ERR_INVALID_ARG,
-                    "multimodal-staged StagingLease requires WARP_REQ_FLAG_MULTIMODAL_PAYLOAD",
-                ),
-                staging_lease,
-                grammar_matcher,
-            });
-        }
-
-        let (prompt_ptr, prompt_count) = if is_multimodal {
-            let Some(ref lease) = staging_lease else {
-                return Err(SubmitError {
-                    error: WarpError::with_detail(
-                        sys::WARP_ERR_INVALID_ARG,
-                        "WARP_REQ_FLAG_MULTIMODAL_PAYLOAD requires a multimodal-staged StagingLease",
-                    ),
-                    staging_lease,
-                    grammar_matcher,
-                });
-            };
-            if !lease.staged_multimodal || lease.staged_token_count == 0 {
-                return Err(SubmitError {
-                    error: WarpError::with_detail(
-                        sys::WARP_ERR_INVALID_ARG,
-                        "WARP_REQ_FLAG_MULTIMODAL_PAYLOAD requires a StagingLease prepared via prepare_multimodal_payload",
-                    ),
-                    staging_lease,
-                    grammar_matcher,
-                });
-            }
-            if (!req.prompt_tokens.is_empty()
-                && req.prompt_tokens.len() != lease.staged_token_count as usize)
-                || (req.prompt_token_count != 0
-                    && req.prompt_token_count != lease.staged_token_count)
-            {
-                return Err(SubmitError {
-                    error: WarpError::with_detail(
-                        sys::WARP_ERR_INVALID_ARG,
-                        "prompt_token_count does not match multimodal-staged token count",
-                    ),
-                    staging_lease,
-                    grammar_matcher,
-                });
-            }
-            // SAFETY: `prepare_multimodal_payload` verified `staged_tokens_byte_offset` +
-            // `staged_token_count * 4 <= capacity_bytes` and 4-byte alignment.
-            let tokens_ptr = unsafe {
-                lease
-                    .data
-                    .as_ptr()
-                    .add(lease.staged_tokens_byte_offset)
-                    .cast::<i32>() as *const i32
-            };
-            (tokens_ptr, lease.staged_token_count)
-        } else if req.task_kind == sys::WARP_TASK_CLASSIFY {
-            let count = if req.prompt_token_count > 0 {
-                req.prompt_token_count
-            } else {
-                staging_lease.as_ref().map_or(0, |l| l.staged_token_count)
-            };
-            (ptr::null(), count)
-        } else if req.task_kind == sys::WARP_TASK_EMBED {
-            if staging_lease.is_none() {
-                return Err(SubmitError {
-                    error: WarpError::with_detail(
-                        sys::WARP_ERR_INVALID_ARG,
-                        "WARP_TASK_EMBED requires a StagingLease",
-                    ),
-                    staging_lease,
-                    grammar_matcher,
-                });
-            }
-            (ptr::null(), 0)
-        } else {
-            match &staging_lease {
-                Some(lease) if req.prompt_tokens.is_empty() && lease.staged_token_count > 0 => (
-                    lease.data.as_ptr().cast::<i32>() as *const i32,
-                    lease.staged_token_count,
-                ),
-                _ => {
-                    let Ok(count) = u32::try_from(req.prompt_tokens.len()) else {
-                        return Err(SubmitError {
-                            error: WarpError::with_detail(
-                                sys::WARP_ERR_INVALID_ARG,
-                                "prompt_tokens length exceeds u32::MAX",
-                            ),
-                            staging_lease,
-                            grammar_matcher,
-                        });
-                    };
-                    (
-                        if req.prompt_tokens.is_empty() {
-                            ptr::null()
-                        } else {
-                            req.prompt_tokens.as_ptr()
-                        },
-                        count,
-                    )
+        let (c_model_id, prompt_ptr, prompt_count, logit_bias_count) =
+            match self.validate_submit_inputs(req, staging_lease.as_ref()) {
+                Ok(validated) => validated,
+                Err(error) => {
+                    return Err(SubmitError {
+                        error,
+                        staging_lease,
+                        grammar_matcher,
+                    });
                 }
-            }
-        };
-
-        let Ok(logit_bias_count) = u32::try_from(req.logit_biases.len()) else {
-            return Err(SubmitError {
-                error: WarpError::with_detail(
-                    sys::WARP_ERR_INVALID_ARG,
-                    "logit_biases length exceeds u32::MAX",
-                ),
-                staging_lease,
-                grammar_matcher,
-            });
-        };
+            };
 
         let raw_req = sys::warp_request_t {
             task_kind: req.task_kind as u32,
@@ -919,6 +1008,27 @@ impl WarpEngine {
         // SAFETY: All pointers in `raw_req` stay live during `warp_submit`. Ownership of
         // `staging_lease` and `grammar_matcher` transfers to C++ strictly when `WARP_OK`.
         unsafe { self.submit_raw(&raw_req, staging_lease, grammar_matcher) }
+    }
+
+    fn validate_submit_inputs(
+        &self,
+        req: &WarpRequest<'_>,
+        staging_lease: Option<&StagingLease>,
+    ) -> Result<(CString, *const i32, u32, u32), WarpError> {
+        if staging_lease.is_some_and(|lease| lease.engine.raw.as_ptr() != self.raw.as_ptr()) {
+            return Err(WarpError::from_status(sys::WARP_ERR_INVALID_HANDLE));
+        }
+        let c_model_id = CString::new(req.model_id).map_err(|_| {
+            WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "model_id contains NUL")
+        })?;
+        let (prompt_ptr, prompt_count) = resolve_submit_prompt_buffer(req, staging_lease)?;
+        let logit_bias_count = u32::try_from(req.logit_biases.len()).map_err(|_| {
+            WarpError::with_detail(
+                sys::WARP_ERR_INVALID_ARG,
+                "logit_biases length exceeds u32::MAX",
+            )
+        })?;
+        Ok((c_model_id, prompt_ptr, prompt_count, logit_bias_count))
     }
 
     /// Low-level submission helper that enforces atomic RAII ownership transfer:
@@ -1383,77 +1493,8 @@ impl StagingLease {
         seq_offsets: &[u32],
         items: &[(EmbedMediaItemWriteSpec, &[u8])],
     ) -> Result<(), WarpError> {
-        if seq_offsets.len() < 2 {
-            return Err(WarpError::with_detail(
-                sys::WARP_ERR_INVALID_ARG,
-                "embed payload requires seq_offsets with length >= 2",
-            ));
-        }
-        let batch_size = seq_offsets.len() - 1;
-        let total_tokens = u32::try_from(tokens.len()).map_err(|_| {
-            WarpError::with_detail(sys::WARP_ERR_INVALID_ARG, "tokens length exceeds u32::MAX")
-        })?;
-        if seq_offsets[0] != 0 || seq_offsets[batch_size] != total_tokens {
-            return Err(WarpError::with_detail(
-                sys::WARP_ERR_INVALID_ARG,
-                "embed seq_offsets must start at 0 and end at tokens.len()",
-            ));
-        }
-        for pair in seq_offsets.windows(2) {
-            if pair[1] <= pair[0] {
-                return Err(WarpError::with_detail(
-                    sys::WARP_ERR_INVALID_ARG,
-                    "embed seq_offsets must be strictly increasing with non-empty sequences",
-                ));
-            }
-        }
-
-        let mut item_lengths = Vec::with_capacity(items.len());
-        if !items.is_empty() {
-            let mut prev_end_per_seq = vec![0u32; batch_size];
-            for (item_spec, payload) in items {
-                let seq_idx = item_spec.seq_index as usize;
-                if seq_idx >= batch_size {
-                    return Err(WarpError::with_detail(
-                        sys::WARP_ERR_INVALID_ARG,
-                        "embed media item seq_index out of batch range",
-                    ));
-                }
-                let spec = &item_spec.spec;
-                if spec.token_count == 0 {
-                    return Err(WarpError::with_detail(
-                        sys::WARP_ERR_INVALID_ARG,
-                        "media item token_count must be greater than zero",
-                    ));
-                }
-                let seq_len = seq_offsets[seq_idx + 1] - seq_offsets[seq_idx];
-                let span_end = spec
-                    .token_offset
-                    .checked_add(spec.token_count)
-                    .ok_or_else(|| WarpError::from_status(sys::WARP_ERR_INVALID_ARG))?;
-                if span_end > seq_len {
-                    return Err(WarpError::with_detail(
-                        sys::WARP_ERR_INVALID_ARG,
-                        "embed media item token span exceeds sequence length",
-                    ));
-                }
-                if spec.token_offset < prev_end_per_seq[seq_idx] {
-                    return Err(WarpError::with_detail(
-                        sys::WARP_ERR_INVALID_ARG,
-                        "embed media item spans within a sequence must be strictly ascending and disjoint",
-                    ));
-                }
-                prev_end_per_seq[seq_idx] = span_end;
-                validate_media_item_dims(spec)?;
-                if (payload.len() as u64) != spec.byte_length {
-                    return Err(WarpError::with_detail(
-                        sys::WARP_ERR_INVALID_ARG,
-                        "media item payload length does not match spec.byte_length",
-                    ));
-                }
-                item_lengths.push(payload.len());
-            }
-        }
+        let (batch_size, total_tokens) = validate_embed_seq_offsets(tokens, seq_offsets)?;
+        let item_lengths = validate_embed_media_items(batch_size, seq_offsets, items)?;
 
         let layout = Self::embed_batch_payload_layout(batch_size, tokens.len(), &item_lengths)
             .ok_or_else(|| {
@@ -1484,7 +1525,6 @@ impl StagingLease {
         let seq_offsets_bytes = std::mem::size_of_val(seq_offsets);
         let tokens_end = layout.tokens_byte_offset + tokens_bytes;
         let seq_offsets_end = layout.seq_offsets_byte_offset + seq_offsets_bytes;
-        let desc_bytes = size_of::<sys::warp_media_item_desc_t>();
 
         let header = sys::warp_embed_payload_header_t {
             struct_size: header_bytes as u32,
@@ -1505,74 +1545,20 @@ impl StagingLease {
         // exclusively owned staging lease.
         unsafe {
             ptr::copy_nonoverlapping(ptr::from_ref(&header).cast::<u8>(), base_ptr, header_bytes);
-            if layout.tokens_byte_offset > header_bytes {
-                ptr::write_bytes(
-                    base_ptr.add(header_bytes),
-                    0,
-                    layout.tokens_byte_offset - header_bytes,
-                );
-            }
+            zero_gap(base_ptr, header_bytes, layout.tokens_byte_offset);
             ptr::copy_nonoverlapping(
                 tokens.as_ptr().cast::<u8>(),
                 base_ptr.add(layout.tokens_byte_offset),
                 tokens_bytes,
             );
-            if layout.seq_offsets_byte_offset > tokens_end {
-                ptr::write_bytes(
-                    base_ptr.add(tokens_end),
-                    0,
-                    layout.seq_offsets_byte_offset - tokens_end,
-                );
-            }
+            zero_gap(base_ptr, tokens_end, layout.seq_offsets_byte_offset);
             ptr::copy_nonoverlapping(
                 seq_offsets.as_ptr().cast::<u8>(),
                 base_ptr.add(layout.seq_offsets_byte_offset),
                 seq_offsets_bytes,
             );
-
             if !items.is_empty() {
-                if layout.items_byte_offset > seq_offsets_end {
-                    ptr::write_bytes(
-                        base_ptr.add(seq_offsets_end),
-                        0,
-                        layout.items_byte_offset - seq_offsets_end,
-                    );
-                }
-                let items_end = layout.items_byte_offset + items.len() * desc_bytes;
-                if layout.item_seq_indices_byte_offset > items_end {
-                    ptr::write_bytes(
-                        base_ptr.add(items_end),
-                        0,
-                        layout.item_seq_indices_byte_offset - items_end,
-                    );
-                }
-                let seq_indices_end =
-                    layout.item_seq_indices_byte_offset + items.len() * size_of::<u32>();
-                let mut prev_end = seq_indices_end;
-                for (idx, ((item_spec, payload), &item_off)) in
-                    items.iter().zip(&layout.item_byte_offsets).enumerate()
-                {
-                    let desc = build_media_item_desc(&item_spec.spec, item_off);
-                    ptr::copy_nonoverlapping(
-                        ptr::from_ref(&desc).cast::<u8>(),
-                        base_ptr.add(layout.items_byte_offset + idx * desc_bytes),
-                        desc_bytes,
-                    );
-                    ptr::copy_nonoverlapping(
-                        ptr::from_ref(&item_spec.seq_index).cast::<u8>(),
-                        base_ptr.add(layout.item_seq_indices_byte_offset + idx * size_of::<u32>()),
-                        size_of::<u32>(),
-                    );
-                    if item_off > prev_end {
-                        ptr::write_bytes(base_ptr.add(prev_end), 0, item_off - prev_end);
-                    }
-                    ptr::copy_nonoverlapping(
-                        payload.as_ptr(),
-                        base_ptr.add(item_off),
-                        payload.len(),
-                    );
-                    prev_end = item_off + payload.len();
-                }
+                copy_embed_media_items(base_ptr, &layout, seq_offsets_end, items);
             }
         }
 

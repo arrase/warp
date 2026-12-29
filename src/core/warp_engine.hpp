@@ -330,7 +330,7 @@ class WarpEngine {
     WarpEngine& operator=(WarpEngine&&) = delete;
 
     [[nodiscard]] int event_fd(warp_pipeline_t pipeline = WARP_PIPELINE_A) const noexcept {
-        return (pipeline == WARP_PIPELINE_B) ? eventfd_b_.fd() : eventfd_.fd();
+        return (pipeline == WARP_PIPELINE_B) ? pipe_b_.eventfd.fd() : pipe_a_.eventfd.fd();
     }
 
     [[nodiscard]] warp_status_t model_load(const warp_model_config_t& cfg,
@@ -362,6 +362,7 @@ class WarpEngine {
     friend struct EngineWorkerB;
     friend struct ModelLifecycleOps;
     friend struct PipeBModelLifecycleOps;
+    friend struct PipelineSharedOps;
     friend struct ScopedEncoderOwnerLockA;
 
     struct PrivateTag {};
@@ -504,9 +505,9 @@ class WarpEngine {
 
     void notify_pipe_b_yield_waiters() noexcept {
         {
-            const std::scoped_lock lk(pipe_b_yield_mu_);
+            const std::scoped_lock lk(sync_.pipe_b_yield_mu);
         }
-        pipe_b_yield_cv_.notify_all();
+        sync_.pipe_b_yield_cv.notify_all();
     }
 
     template <typename Fn> auto run_on_worker_a_safepoint(Fn&& fn) -> decltype(fn()) {
@@ -514,9 +515,9 @@ class WarpEngine {
         bool is_worker_a = false;
         bool alive = false;
         {
-            const std::scoped_lock lk(safe_point_mu_);
-            is_worker_a = (std::this_thread::get_id() == worker_a_thread_id_);
-            alive = worker_a_alive_.load(std::memory_order_acquire);
+            const std::scoped_lock lk(sync_.mu);
+            is_worker_a = (std::this_thread::get_id() == sync_.worker_a_thread_id);
+            alive = sync_.worker_a_alive.load();
         }
         if (is_worker_a) {
             return fn();
@@ -531,105 +532,145 @@ class WarpEngine {
 
         if constexpr (std::is_void_v<Ret>) {
             auto task = std::make_shared<SafePointTask>();
-            task->fn = [&] { fn(); };
+            task->fn = [&fn] { fn(); };
             std::future<void> fut = task->done.get_future();
             {
-                const std::scoped_lock lk(safe_point_mu_);
-                if (!worker_a_alive_.load(std::memory_order_acquire)) {
+                const std::scoped_lock lk(sync_.mu);
+                if (!sync_.worker_a_alive.load()) {
                     return;
                 }
-                safe_point_queue_.push_back(task);
-                safe_point_pending_.store(true, std::memory_order_release);
+                sync_.queue.push_back(task);
+                sync_.pending.store(true);
             }
             notify_pipe_b_yield_waiters();
-            control_channel_.notify_space_available();
-            safe_point_cv_.notify_all();
+            pipe_a_.control_channel.notify_space_available();
+            sync_.cv.notify_all();
             fut.get();
         } else {
             std::optional<Ret> result;
             auto task = std::make_shared<SafePointTask>();
-            task->fn = [&] { result.emplace(fn()); };
+            task->fn = [&fn, &result] { result.emplace(fn()); };
             std::future<void> fut = task->done.get_future();
             {
-                const std::scoped_lock lk(safe_point_mu_);
-                if (!worker_a_alive_.load(std::memory_order_acquire)) {
+                const std::scoped_lock lk(sync_.mu);
+                if (!sync_.worker_a_alive.load()) {
                     return Ret{};
                 }
-                safe_point_queue_.push_back(task);
-                safe_point_pending_.store(true, std::memory_order_release);
+                sync_.queue.push_back(task);
+                sync_.pending.store(true);
             }
             notify_pipe_b_yield_waiters();
-            control_channel_.notify_space_available();
-            safe_point_cv_.notify_all();
+            pipe_a_.control_channel.notify_space_available();
+            sync_.cv.notify_all();
             fut.get();
             return result.has_value() ? std::move(*result) : Ret{};
         }
     }
 
+    struct PipelineChannels {
+        SpscRing spsc_ring;
+        EventFdNotifier eventfd;
+        OutputSlabPool output_slabs;
+        ControlChannel<SubmitItem> control_channel;
+
+        PipelineChannels(uint64_t spsc_capacity, const OutputSlabPoolConfig& slab_cfg)
+            : spsc_ring(spsc_capacity), output_slabs(slab_cfg) {}
+    };
+
+    struct EngineCounters {
+        std::atomic<uint64_t> spsc_backpressure_stalls{0ULL};
+        std::atomic<uint64_t> refused_capacity_total{0ULL};
+    };
+
+    struct PipeBCounters {
+        std::atomic<uint32_t> pending{0U};
+        std::atomic<uint32_t> active_models{0U};
+        std::atomic<uint64_t> pipe_a_preempt_yields{0ULL};
+        std::atomic<uint64_t> cublaslt_allocated_bytes{0ULL};
+        std::atomic<uint64_t> local_scratch_bytes{0ULL};
+        std::atomic<bool> budget_accounted{false};
+        std::atomic<uint64_t> embed_requests_total{0ULL};
+        std::atomic<uint64_t> embed_items_total{0ULL};
+        std::atomic<uint64_t> embed_graph_launches{0ULL};
+        std::atomic<uint64_t> embed_eager_launches{0ULL};
+        std::atomic<uint64_t> vision_images_total{0ULL};
+        std::atomic<uint64_t> vision_encode_time_us{0ULL};
+        std::atomic<uint64_t> audio_clips_total{0ULL};
+        std::atomic<uint64_t> audio_encode_time_us{0ULL};
+        std::atomic<uint64_t> encoder_borrow_count{0ULL};
+        std::atomic<uint64_t> encoder_borrow_time_us{0ULL};
+    };
+
+    struct RuntimeSubsystems {
+        // Reverse-destruction order: residency_manager -> cuda_residency_transfer
+        // -> pipe_b_runtime -> pipe_a_runtime -> green_ctx_partition -> governor.
+        MemoryGovernorCore governor;
+        GovernorRuntimeBindings bindings{};
+        std::unique_ptr<GreenCtxPartition> green_ctx_partition;
+        std::unique_ptr<PipelineARuntime> pipe_a_runtime;
+        std::unique_ptr<PipelineBRuntime> pipe_b_runtime;
+        std::unique_ptr<CudaResidencyTransfer> cuda_residency_transfer;
+        std::unique_ptr<ModelResidencyManager> residency_manager;
+
+        RuntimeSubsystems(const BudgetSnapshot& base_budget,
+                          const GovernorRuntimeBindings& runtime_bindings,
+                          std::unique_ptr<GreenCtxPartition> green_ctx,
+                          std::unique_ptr<PipelineARuntime> pipe_a,
+                          std::unique_ptr<CudaResidencyTransfer> transfer,
+                          std::unique_ptr<ModelResidencyManager> residency) noexcept;
+        ~RuntimeSubsystems() noexcept;
+        RuntimeSubsystems(const RuntimeSubsystems&) = delete;
+        RuntimeSubsystems& operator=(const RuntimeSubsystems&) = delete;
+        RuntimeSubsystems(RuntimeSubsystems&&) = delete;
+        RuntimeSubsystems& operator=(RuntimeSubsystems&&) = delete;
+    };
+
+    struct SafePointCoordinator {
+        std::mutex encoder_owner_mu;
+        mutable std::mutex accounting_mu;
+        std::mutex pipe_b_yield_mu;
+        std::condition_variable pipe_b_yield_cv;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::shared_ptr<SafePointTask>> queue;
+        std::atomic<bool> pending{false};
+        std::atomic<bool> worker_a_alive{false};
+        std::thread::id worker_a_thread_id;
+    };
+
+    struct AdmissionDir {
+        mutable std::shared_mutex mu;
+        std::vector<std::shared_ptr<ModelAdmissionRecord>> records;
+    };
+
+    struct WorkerThreads {
+        // Reverse-destruction order: b joins/destroys before a.
+        std::jthread a;
+        std::jthread b;
+    };
+
     // Cache-line aligned (64 B) lock-free/sync primitives first to minimize class padding.
-    SpscRing spsc_ring_;
-    EventFdNotifier eventfd_;
-    OutputSlabPool output_slabs_;
-    ControlChannel<SubmitItem> control_channel_;
-
-    SpscRing spsc_ring_b_;
-    EventFdNotifier eventfd_b_;
-    OutputSlabPool output_slabs_b_;
-    ControlChannel<SubmitItem> control_channel_b_;
-
+    PipelineChannels pipe_a_;
+    PipelineChannels pipe_b_;
     std::unique_ptr<StagingLeasePool> staging_pool_;
-    std::atomic<uint64_t> spsc_backpressure_stalls_{0ULL};
-    std::atomic<uint64_t> refused_capacity_total_{0ULL};
-    std::atomic<uint32_t> pipe_b_pending_{0U};
-    std::atomic<uint32_t> pipe_b_active_models_{0U};
-    std::atomic<uint64_t> pipe_a_preempt_yields_{0ULL};
-    std::atomic<uint64_t> pipe_b_cublaslt_allocated_bytes_{0ULL};
-    std::atomic<uint64_t> pipe_b_local_scratch_bytes_{0ULL};
-    std::atomic<bool> pipe_b_budget_accounted_{false};
-    std::atomic<uint64_t> embed_requests_total_{0ULL};
-    std::atomic<uint64_t> embed_items_total_{0ULL};
-    std::atomic<uint64_t> embed_graph_launches_{0ULL};
-    std::atomic<uint64_t> embed_eager_launches_{0ULL};
-    std::atomic<uint64_t> pipe_b_vision_images_total_{0ULL};
-    std::atomic<uint64_t> pipe_b_vision_encode_time_us_{0ULL};
-    std::atomic<uint64_t> pipe_b_audio_clips_total_{0ULL};
-    std::atomic<uint64_t> pipe_b_audio_encode_time_us_{0ULL};
-    std::atomic<uint64_t> pipe_b_encoder_borrow_count_{0ULL};
-    std::atomic<uint64_t> pipe_b_encoder_borrow_time_us_{0ULL};
+    EngineCounters counters_;
+    PipeBCounters pipe_b_stats_;
 
-    // Destruction order (reverse): worker_b_ -> worker_ -> models_b_ -> models_
-    // -> residency_manager_ -> cuda_residency_transfer_ -> pipe_b_runtime_ -> pipe_a_runtime_
-    // -> green_ctx_partition_ -> governor_.
-    MemoryGovernorCore governor_;
-    GovernorRuntimeBindings runtime_bindings_{};
-    std::unique_ptr<GreenCtxPartition> green_ctx_partition_;
-    std::unique_ptr<PipelineARuntime> pipe_a_runtime_;
-    std::unique_ptr<PipelineBRuntime> pipe_b_runtime_;
-    std::unique_ptr<CudaResidencyTransfer> cuda_residency_transfer_;
-    std::unique_ptr<ModelResidencyManager> residency_manager_;
+    // Destruction order (reverse): workers_.b -> workers_.a -> models_b_ -> models_
+    // -> rt_.residency_manager -> rt_.cuda_residency_transfer -> rt_.pipe_b_runtime
+    // -> rt_.pipe_a_runtime -> rt_.green_ctx_partition -> rt_.governor.
+    RuntimeSubsystems rt_;
     EngineConfig config_;
-
-    std::mutex encoder_owner_mu_;
-    mutable std::mutex accounting_mu_;
-    std::mutex pipe_b_yield_mu_;
-    std::condition_variable pipe_b_yield_cv_;
-    std::mutex safe_point_mu_;
-    std::condition_variable safe_point_cv_;
-    std::deque<std::shared_ptr<SafePointTask>> safe_point_queue_;
-    std::atomic<bool> safe_point_pending_{false};
-    std::atomic<bool> worker_a_alive_{false};
-    std::thread::id worker_a_thread_id_;
+    SafePointCoordinator sync_;
 
     detail::LoadedModelMap models_;
     detail::LoadedModelMap models_b_;
     WorkerState worker_state_;
     WorkerBState worker_b_state_;
-    mutable std::shared_mutex admission_dir_mu_;
-    std::vector<std::shared_ptr<ModelAdmissionRecord>> admission_dir_;
+    AdmissionDir admission_dir_;
     mutable std::mutex state_mu_;
     SharedState shared_;
-    std::jthread worker_;
-    std::jthread worker_b_;
+    WorkerThreads workers_;
 };
 
 [[nodiscard]] warp_status_t create_test_engine(const warp_engine_options_t* opts,

@@ -50,31 +50,14 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
     Gemma4_26bBackend& operator=(Gemma4_26bBackend&&) = delete;
 
     // Execution and MoE commit entry points.
-    [[nodiscard]] int num_transformer_layers() const noexcept override {
-        return weights_->meta().config.dims.num_hidden_layers;
-    }
-
     [[nodiscard]] warp_status_t forward_prefill_chunk(const scheduler::PrefillRunArgs& args,
                                                       uint16_t* d_final_norm_bf16_out,
                                                       bool compute_all_norm_rows,
                                                       cudaStream_t stream) override;
 
-    [[nodiscard]] warp_status_t forward_prefill_chunk_layers(const scheduler::PrefillRunArgs& args,
-                                                             int layer_begin, int layer_end,
-                                                             bool run_embed, bool run_final_norm,
-                                                             uint16_t* d_final_norm_bf16_out,
-                                                             bool compute_all_norm_rows,
-                                                             cudaStream_t stream) override;
-
     [[nodiscard]] warp_status_t forward_decode_batch(const scheduler::DecodeRunArgs& args,
                                                      float* d_logits_out,
                                                      cudaStream_t stream) override;
-
-    [[nodiscard]] warp_status_t forward_decode_batch_layers(const scheduler::DecodeRunArgs& args,
-                                                            int layer_begin, int layer_end,
-                                                            bool run_embed, bool run_final_norm,
-                                                            float* d_logits_out,
-                                                            cudaStream_t stream) override;
 
     [[nodiscard]] warp_status_t on_slots_committed(int committed_tokens_total,
                                                    cudaStream_t stream) noexcept override;
@@ -82,10 +65,6 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] warp_status_t forward_lm_head_rows(const uint16_t* d_norm_bf16, int64_t rows,
                                                      float* d_logits_f32_out,
                                                      cudaStream_t stream) override;
-
-    [[nodiscard]] int lm_head_vocab_slices() const noexcept override {
-        return weights_->meta().lm_head_vocab_slices;
-    }
 
     [[nodiscard]] warp_status_t forward_lm_head_rows_slice(const uint16_t* d_norm_bf16,
                                                            int64_t rows, int slice_idx,
@@ -102,15 +81,7 @@ class Gemma4_26bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] size_t restore_borrowed_moe_pages(size_t max_pages) override {
         return weights_->restore_borrowed_moe_pages(max_pages);
     }
-    [[nodiscard]] scheduler::VisionCapabilities vision_capabilities() const noexcept override {
-        return scheduler::VisionCapabilities{
-            .supported = weights_->vision_enabled(),
-            .has_weights = weights_->has_vision_weights(),
-            .active_mode = weights_->vision().mode,
-        };
-    }
-    [[nodiscard]] std::vector<std::pair<int32_t, int32_t>>
-    suffix_drafter_ignored_token_ranges() const override;
+    [[nodiscard]] scheduler::BackendMediaInfo media_info() const noexcept override;
     [[nodiscard]] warp_status_t
     encode_request_media(uint64_t request_id, std::span<const scheduler::MediaSpanDesc> media_spans,
                          scheduler::VisionMetrics& metrics_out, cudaStream_t stream) override;

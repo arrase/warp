@@ -118,6 +118,9 @@ _SCENARIO_5_IMAGE_SIZE = 768
 _SCENARIO_5_AUDIO_DURATION_S = 30.0
 _SCENARIO_5_AUDIO_SAMPLE_RATE = 48_000
 _SCENARIO_6_MIN_SHORT_PASSES = 15
+_EMBEDDINGS_PATH = "/v1/embeddings"
+_COL_VRAM_MIB = "VRAM (MiB)"
+_COL_RAM_MIB = "RAM (MiB)"
 _SCENARIO_6_DEFAULT_PASSES_THRESHOLD = 5
 _SCENARIO_6_IDLE_MAX_PASSES = 3
 _SCENARIO_6_RERANK_DIM = 256
@@ -594,7 +597,7 @@ def _build_decode_prompt_for_corpus(corpus: str, *, nonce: int, slot: int) -> st
     return make_decode_prompt(nonce=nonce, slot=slot)
 
 
-_SERVICE_ENDPOINT_SUFFIXES = ("/v1/embeddings", "/v1/classify", "/v1/rerank")
+_SERVICE_ENDPOINT_SUFFIXES = (_EMBEDDINGS_PATH, "/v1/classify", "/v1/rerank")
 
 
 def _split_endpoint_url(base_url: str, endpoint_url: str | None, default_path: str) -> tuple[str, str]:
@@ -1082,7 +1085,7 @@ async def _bench_mm_embed_trimodal(env: _EngineRunEnv, *, nonce_base: int) -> di
         for w_idx in range(env.config.warmup):
             await _post_json_checked(
                 embed_client,
-                "/v1/embeddings",
+                _EMBEDDINGS_PATH,
                 build_embed_trimodal_payload(embed_model, seed=nonce_base + w_idx),
             )
         pass_payloads = [
@@ -1093,7 +1096,7 @@ async def _bench_mm_embed_trimodal(env: _EngineRunEnv, *, nonce_base: int) -> di
             VramPeakPoller(env.monitor, pid=env.pid) as poller,
             HostRamPeakPoller(pid=env.pid) as ram_poller,
         ):
-            e2e_samples = [await _post_json_checked(embed_client, "/v1/embeddings", p) for p in pass_payloads]
+            e2e_samples = [await _post_json_checked(embed_client, _EMBEDDINGS_PATH, p) for p in pass_payloads]
             poll = poller.stop()
             ram_poll = ram_poller.stop()
 
@@ -1297,6 +1300,31 @@ async def _run_saturated_probe_loop(
     return lat_samples, http_503_count
 
 
+async def _cancel_saturation_workers(workers: list[asyncio.Task[list[StreamMetrics]]]) -> None:
+    for worker in workers:
+        worker.cancel()
+    for worker in workers:
+        with contextlib.suppress(BaseException):
+            await worker
+
+
+def _format_coexist_latency_fields(lat_samples: list[float], http_503_count: int) -> dict[str, Any]:
+    if lat_samples:
+        stats = compute_stats(lat_samples)
+        status, p50_ms, p95_ms, max_ms = "ok", stats.p50, stats.p95, max(lat_samples)
+    else:
+        status, p50_ms, p95_ms, max_ms = "saturated_503", None, None, None
+    return {
+        "status": status,
+        "p50_ms": p50_ms,
+        "p95_ms": p95_ms,
+        "max_ms": max_ms,
+        "http_503_count": http_503_count,
+        "zero_503": http_503_count == 0,
+        "total_requests": len(lat_samples) + http_503_count,
+    }
+
+
 async def _bench_coexist_probe(
     env: _EngineRunEnv,
     spec: _CoexistProbeSpec,
@@ -1348,11 +1376,7 @@ async def _bench_coexist_probe(
             slot_results = list(await asyncio.gather(*workers))
         except BaseException:
             sat.stop_event.set()
-            for worker in workers:
-                worker.cancel()
-            for worker in workers:
-                with contextlib.suppress(BaseException):
-                    await worker
+            await _cancel_saturation_workers(workers)
             raise
 
     pb_after = await _scrape_pipe_b_metrics(env)
@@ -1360,18 +1384,11 @@ async def _bench_coexist_probe(
     sat_decode_tok_s = compute_saturation_decode_tok_s(slot_results)
     idle_tok_s = batch_ctx.idle_decode_tok_s
     retention_pct = (sat_decode_tok_s / idle_tok_s) * 100.0 if idle_tok_s > 0.0 else None
-    stats = compute_stats(lat_samples) if lat_samples else None
     return {
         "id": spec.case_id,
         "kind": "coexist",
-        "status": "ok" if lat_samples else "saturated_503",
         "saturation_batch_size": batch_ctx.sat_batch,
-        "p50_ms": stats.p50 if stats is not None else None,
-        "p95_ms": stats.p95 if stats is not None else None,
-        "max_ms": max(lat_samples) if lat_samples else None,
-        "http_503_count": http_503_count,
-        "zero_503": http_503_count == 0,
-        "total_requests": len(lat_samples) + http_503_count,
+        **_format_coexist_latency_fields(lat_samples, http_503_count),
         "pipe_a_decode_tok_s": sat_decode_tok_s,
         "pipe_a_idle_decode_tok_s": idle_tok_s,
         "decode_retention_pct": retention_pct,
@@ -1414,7 +1431,7 @@ async def _run_scenario_6_batch(
                 env,
                 _CoexistProbeSpec(
                     case_id=f"coexist_p0_ultra_embed{suffix}",
-                    path="/v1/embeddings",
+                    path=_EMBEDDINGS_PATH,
                     make_payload=make_embed_payload,
                     override_url=env.target.embed_url,
                     is_short=True,
@@ -1804,8 +1821,8 @@ def _render_per_case_section(
         "TTFT p50 (ms)",
         "ITL p50 / p95 (ms)",
         "MBU%",
-        "VRAM (MiB)",
-        "RAM (MiB)",
+        _COL_VRAM_MIB,
+        _COL_RAM_MIB,
     ]
     aligns = [":---", ":---", "---:", "---:", "---:", "---:", "---:", "---:"]
     if has_spec:
@@ -1892,92 +1909,60 @@ def _format_case_status(case: dict[str, Any]) -> str:
     return status
 
 
-def _render_scenario_5_sections(
-    reports: list[dict[str, Any]],
-    case_ids: list[str],
-    by_engine: dict[str, dict[str, dict[str, Any]]],
-    ratio_pair: tuple[dict[str, Any], dict[str, Any]] | None,
-) -> list[str]:
-    headers = [
-        "Case",
-        "Engine",
-        "Status",
-        "TTFT p50 (ms)",
-        "Decode tok/s",
-        "E2E p50 / p95 (ms)",
-        "VRAM (MiB)",
-        "RAM (MiB)",
-    ]
-    aligns = [":---", ":---", ":---", "---:", "---:", "---:", "---:", "---:"]
-    lines = [
-        "### Per-Case Multimodal Metrics",
-        "",
-        "| " + " | ".join(headers) + " |",
-        "| " + " | ".join(aligns) + " |",
-    ]
-    for cid in case_ids:
-        for report in reports:
-            case = by_engine[str(report["name"])].get(cid)
-            if case is None:
-                continue
-            status = _format_case_status(case)
-            if case.get("status") != "ok":
-                cols = [cid, str(report["name"]), status, "-", "-", "-", "-", "-"]
-            else:
-                e2e_col = (
-                    f"{case['e2e_p50_ms']:.2f} / {case['e2e_p95_ms']:.2f}"
-                    if case.get("e2e_p50_ms") is not None and case.get("e2e_p95_ms") is not None
-                    else "-"
-                )
-                cols = [
-                    cid,
-                    str(report["name"]),
-                    status,
-                    _fmt_num(case.get("ttft_p50_ms")),
-                    _fmt_num(case.get("tok_s_p50")),
-                    e2e_col,
-                    f"{float(case['vram_peak_mib']):.1f}",
-                    f"{float(case.get('rss_peak_mib', 0.0)):.1f}",
-                ]
-            lines.append("| " + " | ".join(cols) + " |")
-    lines.append("")
+@dataclass(frozen=True)
+class _RatioColumn:
+    label: str
+    key: str
+    ref_over_primary: bool = False
 
-    if ratio_pair is not None:
-        p_name = str(ratio_pair[0]["name"])
-        r_name = str(ratio_pair[1]["name"])
-        r_headers = [
-            "Case",
-            f"TTFT ({r_name}/{p_name})",
-            f"E2E ({r_name}/{p_name})",
-            f"tok/s ({p_name}/{r_name})",
-            f"VRAM ({p_name}/{r_name})",
-            f"RAM ({p_name}/{r_name})",
-        ]
-        r_aligns = [":---", "---:", "---:", "---:", "---:", "---:"]
-        lines.extend(
-            [
-                f"### Speedup Ratios (`{p_name}` vs `{r_name}`)",
-                "",
-                "| " + " | ".join(r_headers) + " |",
-                "| " + " | ".join(r_aligns) + " |",
-            ]
-        )
-        for cid in case_ids:
-            p_case = by_engine[p_name].get(cid)
-            r_case = by_engine[r_name].get(cid)
-            if p_case is None or r_case is None or p_case.get("status") != "ok" or r_case.get("status") != "ok":
-                continue
-            r_cols = [
-                cid,
-                _fmt_ratio(r_case.get("ttft_p50_ms"), p_case.get("ttft_p50_ms")),
-                _fmt_ratio(r_case.get("e2e_p50_ms"), p_case.get("e2e_p50_ms")),
-                _fmt_ratio(p_case.get("tok_s_p50"), r_case.get("tok_s_p50")),
-                _fmt_ratio(p_case.get("vram_peak_mib"), r_case.get("vram_peak_mib")),
-                _fmt_ratio(p_case.get("rss_peak_mib"), r_case.get("rss_peak_mib")),
-            ]
-            lines.append("| " + " | ".join(r_cols) + " |")
-        lines.append("")
-    return lines
+
+@dataclass(frozen=True)
+class _ScenarioTableSpec:
+    heading: str
+    headers: tuple[str, ...]
+    aligns: tuple[str, ...]
+    format_row: Callable[[str, str, dict[str, Any]], str]
+    ratio_columns: tuple[_RatioColumn, ...]
+
+
+_SCENARIO_5_RATIO_COLUMNS: tuple[_RatioColumn, ...] = (
+    _RatioColumn("TTFT", "ttft_p50_ms", ref_over_primary=True),
+    _RatioColumn("E2E", "e2e_p50_ms", ref_over_primary=True),
+    _RatioColumn("tok/s", "tok_s_p50"),
+    _RatioColumn("VRAM", "vram_peak_mib"),
+    _RatioColumn("RAM", "rss_peak_mib"),
+)
+
+_SCENARIO_6_RATIO_COLUMNS: tuple[_RatioColumn, ...] = (
+    _RatioColumn("p50", "p50_ms", ref_over_primary=True),
+    _RatioColumn("p95", "p95_ms", ref_over_primary=True),
+    _RatioColumn("Retention", "decode_retention_pct"),
+    _RatioColumn("VRAM", "vram_peak_mib"),
+    _RatioColumn("RAM", "rss_peak_mib"),
+)
+
+
+def _format_scenario_5_row(cid: str, engine_name: str, case: dict[str, Any]) -> str:
+    status = _format_case_status(case)
+    if case.get("status") != "ok":
+        cols = [cid, engine_name, status, "-", "-", "-", "-", "-"]
+        return "| " + " | ".join(cols) + " |"
+    e2e_col = (
+        f"{case['e2e_p50_ms']:.2f} / {case['e2e_p95_ms']:.2f}"
+        if case.get("e2e_p50_ms") is not None and case.get("e2e_p95_ms") is not None
+        else "-"
+    )
+    cols = [
+        cid,
+        engine_name,
+        status,
+        _fmt_num(case.get("ttft_p50_ms")),
+        _fmt_num(case.get("tok_s_p50")),
+        e2e_col,
+        f"{float(case['vram_peak_mib']):.1f}",
+        f"{float(case.get('rss_peak_mib', 0.0)):.1f}",
+    ]
+    return "| " + " | ".join(cols) + " |"
 
 
 def _format_scenario_6_row(cid: str, engine_name: str, case: dict[str, Any]) -> str:
@@ -2010,13 +1995,26 @@ def _format_scenario_6_row(cid: str, engine_name: str, case: dict[str, Any]) -> 
     return "| " + " | ".join(cols) + " |"
 
 
-def _render_scenario_6_sections(
-    reports: list[dict[str, Any]],
-    case_ids: list[str],
-    by_engine: dict[str, dict[str, dict[str, Any]]],
-    ratio_pair: tuple[dict[str, Any], dict[str, Any]] | None,
-) -> list[str]:
-    headers = [
+_SCENARIO_5_TABLE_SPEC = _ScenarioTableSpec(
+    heading="### Per-Case Multimodal Metrics",
+    headers=(
+        "Case",
+        "Engine",
+        "Status",
+        "TTFT p50 (ms)",
+        "Decode tok/s",
+        "E2E p50 / p95 (ms)",
+        _COL_VRAM_MIB,
+        _COL_RAM_MIB,
+    ),
+    aligns=(":---", ":---", ":---", "---:", "---:", "---:", "---:", "---:"),
+    format_row=_format_scenario_5_row,
+    ratio_columns=_SCENARIO_5_RATIO_COLUMNS,
+)
+
+_SCENARIO_6_TABLE_SPEC = _ScenarioTableSpec(
+    heading="### Per-Case Coexistence Metrics",
+    headers=(
         "Case",
         "Engine",
         "Status",
@@ -2026,59 +2024,78 @@ def _render_scenario_6_sections(
         "503s",
         "Pipe A tok/s (idle -> sat)",
         "Retention%",
-        "VRAM (MiB)",
-        "RAM (MiB)",
+        _COL_VRAM_MIB,
+        _COL_RAM_MIB,
+    ),
+    aligns=(":---", ":---", ":---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:"),
+    format_row=_format_scenario_6_row,
+    ratio_columns=_SCENARIO_6_RATIO_COLUMNS,
+)
+
+
+def _render_ok_ratio_section(
+    ratio_pair: tuple[dict[str, Any], dict[str, Any]],
+    case_ids: list[str],
+    by_engine: dict[str, dict[str, dict[str, Any]]],
+    columns: tuple[_RatioColumn, ...],
+) -> list[str]:
+    p_name = str(ratio_pair[0]["name"])
+    r_name = str(ratio_pair[1]["name"])
+    headers = [
+        "Case",
+        *(
+            f"{col.label} ({r_name}/{p_name})" if col.ref_over_primary else f"{col.label} ({p_name}/{r_name})"
+            for col in columns
+        ),
     ]
-    aligns = [":---", ":---", ":---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:"]
+    aligns = [":---", *("---:" for _ in columns)]
     lines = [
-        "### Per-Case Coexistence Metrics",
+        f"### Speedup Ratios (`{p_name}` vs `{r_name}`)",
         "",
         "| " + " | ".join(headers) + " |",
         "| " + " | ".join(aligns) + " |",
+    ]
+    for cid in case_ids:
+        p_case = by_engine[p_name].get(cid)
+        r_case = by_engine[r_name].get(cid)
+        if p_case is None or r_case is None or p_case.get("status") != "ok" or r_case.get("status") != "ok":
+            continue
+        r_cols = [
+            cid,
+            *(
+                _fmt_ratio(r_case.get(col.key), p_case.get(col.key))
+                if col.ref_over_primary
+                else _fmt_ratio(p_case.get(col.key), r_case.get(col.key))
+                for col in columns
+            ),
+        ]
+        lines.append("| " + " | ".join(r_cols) + " |")
+    lines.append("")
+    return lines
+
+
+def _render_scenario_sections(
+    spec: _ScenarioTableSpec,
+    reports: list[dict[str, Any]],
+    case_ids: list[str],
+    by_engine: dict[str, dict[str, dict[str, Any]]],
+    ratio_pair: tuple[dict[str, Any], dict[str, Any]] | None,
+) -> list[str]:
+    lines = [
+        spec.heading,
+        "",
+        "| " + " | ".join(spec.headers) + " |",
+        "| " + " | ".join(spec.aligns) + " |",
     ]
     for cid in case_ids:
         for report in reports:
             case = by_engine[str(report["name"])].get(cid)
             if case is None:
                 continue
-            lines.append(_format_scenario_6_row(cid, str(report["name"]), case))
+            lines.append(spec.format_row(cid, str(report["name"]), case))
     lines.append("")
-
     if ratio_pair is not None:
-        p_name = str(ratio_pair[0]["name"])
-        r_name = str(ratio_pair[1]["name"])
-        r_headers = [
-            "Case",
-            f"p50 ({r_name}/{p_name})",
-            f"p95 ({r_name}/{p_name})",
-            f"Retention ({p_name}/{r_name})",
-            f"VRAM ({p_name}/{r_name})",
-            f"RAM ({p_name}/{r_name})",
-        ]
-        r_aligns = [":---", "---:", "---:", "---:", "---:", "---:"]
-        lines.extend(
-            [
-                f"### Speedup Ratios (`{p_name}` vs `{r_name}`)",
-                "",
-                "| " + " | ".join(r_headers) + " |",
-                "| " + " | ".join(r_aligns) + " |",
-            ]
-        )
-        for cid in case_ids:
-            p_case = by_engine[p_name].get(cid)
-            r_case = by_engine[r_name].get(cid)
-            if p_case is None or r_case is None or p_case.get("status") != "ok" or r_case.get("status") != "ok":
-                continue
-            r_cols = [
-                cid,
-                _fmt_ratio(r_case.get("p50_ms"), p_case.get("p50_ms")),
-                _fmt_ratio(r_case.get("p95_ms"), p_case.get("p95_ms")),
-                _fmt_ratio(p_case.get("decode_retention_pct"), r_case.get("decode_retention_pct")),
-                _fmt_ratio(p_case.get("vram_peak_mib"), r_case.get("vram_peak_mib")),
-                _fmt_ratio(p_case.get("rss_peak_mib"), r_case.get("rss_peak_mib")),
-            ]
-            lines.append("| " + " | ".join(r_cols) + " |")
-        lines.append("")
+        lines.extend(_render_ok_ratio_section(ratio_pair, case_ids, by_engine, spec.ratio_columns))
     return lines
 
 
@@ -2120,9 +2137,9 @@ def render_comparison_markdown(
     ratio_pair = _select_ratio_pair(reports, baseline_engine)
 
     if scenario_id == _SCENARIO_5_ID:
-        lines.extend(_render_scenario_5_sections(reports, case_ids, by_engine, ratio_pair))
+        lines.extend(_render_scenario_sections(_SCENARIO_5_TABLE_SPEC, reports, case_ids, by_engine, ratio_pair))
     elif scenario_id == _SCENARIO_6_ID:
-        lines.extend(_render_scenario_6_sections(reports, case_ids, by_engine, ratio_pair))
+        lines.extend(_render_scenario_sections(_SCENARIO_6_TABLE_SPEC, reports, case_ids, by_engine, ratio_pair))
     else:
         has_spec, has_moe = _detect_report_features(reports)
         lines.extend(_render_per_case_section(reports, case_ids, by_engine, has_spec=has_spec, has_moe=has_moe))

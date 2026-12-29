@@ -540,7 +540,7 @@ TEST_F(EmbeddingGemma2GpuTest, TrimodalE2EVramAndEncoderRegion) {
             const GoldenTensorEntry* rgb_e = golden_->find_tensor(pfx + ".rgb8");
             ASSERT_NE(rgb_e, nullptr);
             const auto [tok_off, tok_cnt] =
-                find_contiguous_token_span(ids, runner->config().vision.image_token_id);
+                find_contiguous_token_span(ids, runner->config().vision.tokens.image_token_id);
             const std::array<uint32_t, 2U> offs{0U, static_cast<uint32_t>(ids.size())};
             const core::EmbedMediaSpan span{
                 .kind = WARP_MEDIA_IMAGE_RGB8,
@@ -588,7 +588,7 @@ TEST_F(EmbeddingGemma2GpuTest, TrimodalE2EVramAndEncoderRegion) {
             const GoldenTensorEntry* mel_e = golden_->find_tensor(pfx + ".mel128_f32");
             ASSERT_NE(mel_e, nullptr);
             const auto [tok_off, tok_cnt] =
-                find_contiguous_token_span(ids, runner->config().audio.audio_token_id);
+                find_contiguous_token_span(ids, runner->config().audio.tokens.audio_token_id);
             const std::array<uint32_t, 2U> offs{0U, static_cast<uint32_t>(ids.size())};
             const core::EmbedMediaSpan span{
                 .kind = WARP_MEDIA_AUDIO_MEL128,
@@ -1167,7 +1167,7 @@ TEST_F(EmbeddingGemma2GpuTest, GateA5PrecisionAblationAndRetrievalNdcg) {
             auto rgb = *golden_->read_u8("vision.vis_textured.rgb8").value;
             const GoldenTensorEntry* e = golden_->find_tensor("vision.vis_textured.rgb8");
             const auto [off, cnt] =
-                find_contiguous_token_span(ids, runner->config().vision.image_token_id);
+                find_contiguous_token_span(ids, runner->config().vision.tokens.image_token_id);
             const std::array<uint32_t, 2U> offs{0U, static_cast<uint32_t>(ids.size())};
             const core::EmbedMediaSpan sp{
                 .kind = WARP_MEDIA_IMAGE_RGB8,
@@ -1198,7 +1198,7 @@ TEST_F(EmbeddingGemma2GpuTest, GateA5PrecisionAblationAndRetrievalNdcg) {
             auto mel = *golden_->read_f32("audio.aud_short_44k.mel128_f32").value;
             const GoldenTensorEntry* e = golden_->find_tensor("audio.aud_short_44k.mel128_f32");
             const auto [off, cnt] =
-                find_contiguous_token_span(ids, runner->config().audio.audio_token_id);
+                find_contiguous_token_span(ids, runner->config().audio.tokens.audio_token_id);
             const std::array<uint32_t, 2U> offs{0U, static_cast<uint32_t>(ids.size())};
             const core::EmbedMediaSpan sp{
                 .kind = WARP_MEDIA_AUDIO_MEL128,
@@ -1319,8 +1319,8 @@ TEST_F(EmbeddingGemma2GpuTest, GateA5PrecisionAblationAndRetrievalNdcg) {
                 prefill_sentinel(m_emb[i], dim);
                 if (mod == "image") {
                     auto rgb = *golden_->read_u8(std::format("retrieval.{}.rgb8", pid)).value;
-                    const auto [off, cnt] =
-                        find_contiguous_token_span(mids, runner->config().vision.image_token_id);
+                    const auto [off, cnt] = find_contiguous_token_span(
+                        mids, runner->config().vision.tokens.image_token_id);
                     const core::EmbedMediaSpan sp{
                         .kind = WARP_MEDIA_IMAGE_RGB8,
                         .seq_index = 0U,
@@ -1341,8 +1341,8 @@ TEST_F(EmbeddingGemma2GpuTest, GateA5PrecisionAblationAndRetrievalNdcg) {
                 } else {
                     auto mel =
                         *golden_->read_f32(std::format("retrieval.{}.mel128_f32", pid)).value;
-                    const auto [off, cnt] =
-                        find_contiguous_token_span(mids, runner->config().audio.audio_token_id);
+                    const auto [off, cnt] = find_contiguous_token_span(
+                        mids, runner->config().audio.tokens.audio_token_id);
                     const core::EmbedMediaSpan sp{
                         .kind = WARP_MEDIA_AUDIO_MEL128,
                         .seq_index = 0U,

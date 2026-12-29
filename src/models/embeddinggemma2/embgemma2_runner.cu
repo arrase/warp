@@ -424,7 +424,7 @@ struct BackboneState {
     const int h_ple = cfg.hidden_size_per_layer_input;
     const int ffn = cfg.intermediate_size;
     const int n_layers = cfg.num_hidden_layers;
-    const float eps = cfg.rms_norm_eps;
+    const float eps = cfg.norm.rms_norm_eps;
     const auto t_sz = static_cast<size_t>(t);
     const auto h_sz = static_cast<size_t>(h);
     const auto t_i64 = static_cast<int64_t>(t);
@@ -438,7 +438,8 @@ struct BackboneState {
 
     // Step 2: Scaled word embeddings + unscaled vision/audio scatter.
     if (const warp_status_t err = detail::launch_embgemma2_embed_gather_scale_bf16(
-            st.w.embed_table(), st.d_tokens, d_h, t, h, cfg.vocab_size, cfg.embed_scale, st.stream);
+            st.w.embed_table(), st.d_tokens, d_h, t, h, cfg.vocab_size, cfg.norm.embed_scale,
+            st.stream);
         err != WARP_OK) {
         return err;
     }
@@ -487,7 +488,7 @@ struct BackboneState {
         if (trace_ple) {
             if (const warp_status_t err = detail::launch_embgemma2_ple_scale_rmsnorm_bf16(
                     d_ple_raw, st.w.ple_proj_norm_w(), d_ple_layers, t, n_layers, h_ple,
-                    cfg.ple_proj_scale, eps, false, st.stream);
+                    cfg.norm.ple_proj_scale, eps, false, st.stream);
                 err != WARP_OK) {
                 return err;
             }
@@ -495,7 +496,7 @@ struct BackboneState {
         }
         if (const warp_status_t err = detail::launch_embgemma2_ple_scale_rmsnorm_bf16(
                 d_ple_raw, st.w.ple_proj_norm_w(), d_ple_layers, t, n_layers, h_ple,
-                cfg.ple_proj_scale, eps, true, st.stream);
+                cfg.norm.ple_proj_scale, eps, true, st.stream);
             err != WARP_OK) {
             return err;
         }
@@ -522,7 +523,7 @@ struct BackboneState {
 
     for (int l = 0; l < n_layers; ++l) {
         const TextLayerWeights& lw = layers[static_cast<size_t>(l)];
-        const int q_dim = cfg.num_attention_heads * lw.head_dim;
+        const int q_dim = cfg.attn.num_attention_heads * lw.head_dim;
         const int kv_dim = lw.num_kv_heads * lw.head_dim;
         const int qkv_dim = q_dim + (2 * kv_dim);
 
@@ -555,10 +556,10 @@ struct BackboneState {
                 .d_k = d_k,
                 .d_v = d_v,
                 .total_tokens = t,
-                .n_head = cfg.num_attention_heads,
+                .n_head = cfg.attn.num_attention_heads,
                 .n_kv = lw.num_kv_heads,
                 .head_dim = lw.head_dim,
-                .rope_theta = lw.is_global ? cfg.global_rope_theta : cfg.swa_rope_theta,
+                .rope_theta = lw.is_global ? cfg.attn.global_rope_theta : cfg.attn.swa_rope_theta,
                 .eps = eps,
             };
             if (const warp_status_t err = attn::attn_qkv_norm_rope_nonpaged_bf16(prep_p, st.stream);
@@ -580,7 +581,7 @@ struct BackboneState {
                 .cfg = lw.is_global ? st.w.global_attn_cfg() : st.w.swa_attn_cfg(),
                 .unpadded_head_dim = 0,
                 .tile_offset = 0,
-                .window_size = lw.is_global ? 0 : cfg.sliding_window,
+                .window_size = lw.is_global ? 0 : cfg.attn.sliding_window,
             };
             if (const warp_status_t err = attn::attn_nonpaged_bf16(attn_p, st.stream);
                 err != WARP_OK) {
@@ -708,7 +709,7 @@ struct BackboneState {
                 }
                 if (const warp_status_t err = detail::launch_embgemma2_ple_scale_rmsnorm_bf16(
                         d_ple_tmp, st.w.ple_proj_norm_w(), d_ple_tmp, t, 1, h_ple,
-                        cfg.ple_proj_scale, eps, false, st.stream);
+                        cfg.norm.ple_proj_scale, eps, false, st.stream);
                     err != WARP_OK) {
                     return err;
                 }

@@ -36,9 +36,9 @@ PipelineBRuntime::~PipelineBRuntime() noexcept {
     if (copy_stream_ != nullptr) {
         (void)cudaStreamSynchronize(copy_stream_);
     }
-    cublaslt_executor_.cache().clear();
-    cublaslt_pipeline_.reset();
-    cublaslt_workspace_ = CudaDeviceArena{};
+    cublaslt_.executor.cache().clear();
+    cublaslt_.pipeline.reset();
+    cublaslt_.workspace = CudaDeviceArena{};
     if (copy_stream_registered_ && quiescer_ != nullptr) {
         (void)quiescer_->unregister_stream(reinterpret_cast<VmmStreamHandle>(copy_stream_));
         copy_stream_registered_ = false;
@@ -182,11 +182,11 @@ PipelineBRuntime::create(const warp_prober_result_t& prober, const PipelineBRunt
             std::format("failed to allocate Pipeline B cuBLASLt workspace ({} bytes): {}", ws_bytes,
                         ws_res.error));
     }
-    out->cublaslt_workspace_ = std::move(*ws_res.value);
+    out->cublaslt_.workspace = std::move(*ws_res.value);
 
-    if (const warp_status_t st = out->cublaslt_pipeline_.init(
-            CublasLtSession::shared(), static_cast<std::byte*>(out->cublaslt_workspace_.data()),
-            out->cublaslt_workspace_.size(), out->sm_count_target());
+    if (const warp_status_t st = out->cublaslt_.pipeline.init(
+            CublasLtSession::shared(), static_cast<std::byte*>(out->cublaslt_.workspace.data()),
+            out->cublaslt_.workspace.size(), out->sm_count_target());
         st != WARP_OK) {
         return Result<std::unique_ptr<PipelineBRuntime>>::failure(std::format(
             "Pipeline B CublasLtPipelineState::init failed (status={})", static_cast<int>(st)));

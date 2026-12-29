@@ -37,10 +37,9 @@ TEST(VmmCoreScratchPartitionTest, Default224MiBSlabPartitions8MiBPersistentAnd21
         ScratchArena scratch = std::move(*out.value);
 
         EXPECT_EQ(scratch.slab_bytes(), kVaScratchBytes);
-        EXPECT_EQ(scratch.persistent_bytes(), kDefaultPersistentScratchBytes);
+        EXPECT_EQ(scratch.slab_bytes() - scratch.transient_bytes(), kDefaultPersistentScratchBytes);
         EXPECT_EQ(scratch.persistent_used_bytes(), 0ULL);
         EXPECT_EQ(scratch.persistent_free_bytes(), kDefaultPersistentScratchBytes);
-        EXPECT_EQ(scratch.persistent_base_va(), scratch.slab_base_va());
         EXPECT_EQ(scratch.transient_base_va(),
                   scratch.slab_base_va() + kDefaultPersistentScratchBytes);
         EXPECT_EQ(scratch.transient_bytes(), kVaScratchBytes - kDefaultPersistentScratchBytes);
@@ -119,7 +118,7 @@ TEST(VmmCoreScratchPartitionTest, PersistentCoalescingAcrossAllFreeOrdersAndScop
             ASSERT_TRUE(a.ok() && b.ok() && c.ok());
 
             const std::array<uint64_t, 3> vas{*a.value, *b.value, *c.value};
-            EXPECT_EQ(vas[0], scratch.persistent_base_va());
+            EXPECT_EQ(vas[0], scratch.slab_base_va());
             EXPECT_EQ(vas[1] % 4096ULL, 0ULL);
             EXPECT_GE(vas[1], vas[0] + (512ULL * 1024ULL));
             EXPECT_GE(vas[2], vas[1] + (512ULL * 1024ULL));
@@ -138,7 +137,7 @@ TEST(VmmCoreScratchPartitionTest, PersistentCoalescingAcrossAllFreeOrdersAndScop
             // Full 2 MiB single contiguous allocation proves complete coalescing.
             const auto full = scratch.alloc_persistent(kPersistBytes, 256U);
             ASSERT_TRUE(full.ok()) << full.error;
-            EXPECT_EQ(*full.value, scratch.persistent_base_va());
+            EXPECT_EQ(*full.value, scratch.slab_base_va());
             scratch.free_persistent(*full.value);
             EXPECT_EQ(scratch.persistent_used_bytes(), 0ULL);
         }
@@ -163,7 +162,7 @@ TEST(VmmCoreScratchPartitionTest, PersistentCoalescingAcrossAllFreeOrdersAndScop
 
         // Unknown / zero / double-free VA calls are safe no-ops.
         scratch.free_persistent(0ULL);
-        scratch.free_persistent(scratch.persistent_base_va() + 12345ULL);
+        scratch.free_persistent(scratch.slab_base_va() + 12345ULL);
 
         // RAII ScopedPersistentScratch / ScratchPersistentHandle move & arbitrary unload order.
         {

@@ -81,6 +81,7 @@ _HELP_REVISION_LOCAL = "Revision identifier recorded in manifest.json (defaults 
 _HELP_REVISION_MANIFEST = "Revision identifier recorded in manifest.json."
 _HELP_RNG_SEED = "Deterministic RNG seed."
 _HELP_PROMPT_IDS = "Comma-separated prompt token IDs (defaults to the pinned 64-token Gemma 4 prompt)."
+_DEVICE_HELP = "Execution device ('auto', 'cpu', or 'cuda')."
 
 
 def _add_capture_runner_eval_parser(
@@ -290,7 +291,7 @@ def _add_vision_parsers(
         "--device",
         choices=("auto", "cpu", "cuda"),
         default="auto",
-        help="Execution device ('auto', 'cpu', or 'cuda').",
+        help=_DEVICE_HELP,
     )
     cap_vit.add_argument(
         "--max-logit-rows",
@@ -329,7 +330,7 @@ def _add_vision_parsers(
         "--device",
         choices=("auto", "cpu", "cuda"),
         default="auto",
-        help="Execution device ('auto', 'cpu', or 'cuda').",
+        help=_DEVICE_HELP,
     )
 
 
@@ -366,7 +367,7 @@ def _add_capture_embeddinggemma2_parser(
         "--device",
         choices=("auto", "cpu", "cuda"),
         default="auto",
-        help="Execution device ('auto', 'cpu', or 'cuda').",
+        help=_DEVICE_HELP,
     )
 
 

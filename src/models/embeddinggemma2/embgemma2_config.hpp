@@ -21,6 +21,19 @@ struct TextLayerConfig {
     int num_kv_heads = 2;
 };
 
+struct MediaSlabLayout {
+    uint64_t non_layer_bytes = 0ULL;
+    uint64_t max_layer_bytes = 0ULL;
+    std::vector<uint64_t> layer_offsets;
+    std::vector<uint64_t> layer_sizes;
+};
+
+struct VisionSpecialTokens {
+    int32_t boi_token_id = 0;
+    int32_t image_token_id = 0;
+    int32_t eoi_token_id = 0;
+};
+
 struct VisionMetaConfig {
     bool present = false;
     int num_layers = 16;
@@ -37,13 +50,34 @@ struct VisionMetaConfig {
     float rope_theta = 100.0F;
     float rms_norm_eps = 1.0e-6F;
     bool standardize = false;
-    int32_t boi_token_id = 0;
-    int32_t image_token_id = 0;
-    int32_t eoi_token_id = 0;
-    uint64_t non_layer_bytes = 0ULL;
-    uint64_t max_layer_bytes = 0ULL;
-    std::vector<uint64_t> layer_offsets;
-    std::vector<uint64_t> layer_sizes;
+    VisionSpecialTokens tokens{};
+    MediaSlabLayout slabs{};
+};
+
+struct AudioDspConfig {
+    int feature_size = 128;
+    int subsampling_c0 = 128;
+    int subsampling_c1 = 32;
+    int conv_kernel_size = 5;
+    int max_mel_frames = 2999;
+    int max_soft_tokens = 750;
+};
+
+struct AudioAttnConfig {
+    int chunk_size = 12;
+    int context_left = 13;
+    int context_right = 0;
+    float logit_cap = 50.0F;
+    float invalid_logits_value = -1.0e9F;
+    float gradient_clipping = 1.0e10F;
+    float residual_weight = 0.5F;
+    float rms_norm_eps = 1.0e-6F;
+};
+
+struct AudioSpecialTokens {
+    int32_t boa_token_id = 0;
+    int32_t audio_token_id = 0;
+    int32_t eoa_token_id = 0;
 };
 
 struct AudioMetaConfig {
@@ -55,27 +89,27 @@ struct AudioMetaConfig {
     int intermediate_size = 4096;
     int output_proj_dims = 1536;
     int audio_out_dim = 512;
-    int feature_size = 128;
-    int subsampling_c0 = 128;
-    int subsampling_c1 = 32;
-    int conv_kernel_size = 5;
-    int attention_chunk_size = 12;
-    int attention_context_left = 13;
-    int attention_context_right = 0;
-    int max_mel_frames = 2999;
-    int max_soft_tokens = 750;
-    float attention_logit_cap = 50.0F;
-    float attention_invalid_logits_value = -1.0e9F;
-    float gradient_clipping = 1.0e10F;
-    float residual_weight = 0.5F;
+    AudioDspConfig dsp{};
+    AudioAttnConfig attn{};
+    AudioSpecialTokens tokens{};
+    MediaSlabLayout slabs{};
+};
+
+struct TextAttnConfig {
+    int num_attention_heads = 4;
+    int swa_num_kv_heads = 2;
+    int swa_head_dim = 256;
+    int global_num_kv_heads = 1;
+    int global_head_dim = 512;
+    int sliding_window = 512;
+    float swa_rope_theta = 10000.0F;
+    float global_rope_theta = 1000000.0F;
+};
+
+struct TextNormScales {
     float rms_norm_eps = 1.0e-6F;
-    int32_t boa_token_id = 0;
-    int32_t audio_token_id = 0;
-    int32_t eoa_token_id = 0;
-    uint64_t non_layer_bytes = 0ULL;
-    uint64_t max_layer_bytes = 0ULL;
-    std::vector<uint64_t> layer_offsets;
-    std::vector<uint64_t> layer_sizes;
+    float embed_scale = 22.625F;
+    float ple_proj_scale = 0.0441941738F;
 };
 
 struct EmbeddingGemma2Config {
@@ -88,20 +122,10 @@ struct EmbeddingGemma2Config {
     int intermediate_size = 2048;
     int embedding_dim = 768;
     int num_hidden_layers = 24;
-    int num_attention_heads = 4;
-    int swa_num_kv_heads = 2;
-    int swa_head_dim = 256;
-    int global_num_kv_heads = 1;
-    int global_head_dim = 512;
-    int sliding_window = 512;
     int max_position_embeddings = 262144;
 
-    float rms_norm_eps = 1.0e-6F;
-    float embed_scale = 22.625F;
-    float ple_proj_scale = 0.0441941738F;
-    float swa_rope_theta = 10000.0F;
-    float global_rope_theta = 1000000.0F;
-
+    TextAttnConfig attn{};
+    TextNormScales norm{};
     std::vector<TextLayerConfig> layers;
     VisionMetaConfig vision{};
     AudioMetaConfig audio{};

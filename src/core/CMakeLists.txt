@@ -107,6 +107,7 @@ archive=$<TARGET_FILE:warp_model_gemma4_12b>\n\
 archive=$<TARGET_FILE:warp_unified_embedder>\n\
 archive=$<TARGET_FILE:warp_model_gemma4_26b>\n\
 archive=$<TARGET_FILE:warp_pipe_b_embgemma2>\n\
+cpu_only_archive=$<TARGET_FILE:warp_pipe_b_embgemma2_config>\n\
 archive=$<TARGET_FILE:warp_gemma4_vit>\n\
 archive=$<TARGET_FILE:warp_usm_conformer>\n\
 archive=$<TARGET_FILE:warp_model_pplx_decider>\n\

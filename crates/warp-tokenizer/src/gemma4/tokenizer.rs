@@ -54,7 +54,11 @@ impl UserTokenizeCtx {
         Ok(out)
     }
 
-    fn encode_u32_into(&self, text: &str, out: &mut Vec<u32>) -> Result<(), TokenizerError> {
+    fn encode_splits(
+        &self,
+        text: &str,
+        mut on_tokens: impl FnMut(&[tokenizers::Token]) -> Result<(), TokenizerError>,
+    ) -> Result<(), TokenizerError> {
         if text.is_empty() {
             return Ok(());
         }
@@ -77,37 +81,21 @@ impl UserTokenizeCtx {
             let tokens = model
                 .tokenize(split)
                 .map_err(|err| TokenizerError::Tokenize(err.to_string()))?;
-            out.reserve(tokens.len());
-            for token in tokens {
-                out.push(token.id);
-            }
+            on_tokens(&tokens)?;
         }
         Ok(())
     }
 
-    fn encode_i32_into(&self, text: &str, out: &mut Vec<i32>) -> Result<(), TokenizerError> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        let mut pre = PreTokenizedString::from(text);
-        if let Some(normalizer) = self.control_tok.get_normalizer() {
-            pre.normalize(|ns| normalizer.normalize(ns))
-                .map_err(|err| TokenizerError::Tokenize(err.to_string()))?;
-        }
-        if let Some(pre_tokenizer) = self.control_tok.get_pre_tokenizer() {
-            pre_tokenizer
-                .pre_tokenize(&mut pre)
-                .map_err(|err| TokenizerError::Tokenize(err.to_string()))?;
-        }
+    fn encode_u32_into(&self, text: &str, out: &mut Vec<u32>) -> Result<(), TokenizerError> {
+        self.encode_splits(text, |tokens| {
+            out.reserve(tokens.len());
+            out.extend(tokens.iter().map(|token| token.id));
+            Ok(())
+        })
+    }
 
-        let model = self.control_tok.get_model();
-        for (split, _, _) in pre.get_splits(OffsetReferential::Original, OffsetType::None) {
-            if split.is_empty() {
-                continue;
-            }
-            let tokens = model
-                .tokenize(split)
-                .map_err(|err| TokenizerError::Tokenize(err.to_string()))?;
+    fn encode_i32_into(&self, text: &str, out: &mut Vec<i32>) -> Result<(), TokenizerError> {
+        self.encode_splits(text, |tokens| {
             out.reserve(tokens.len());
             for token in tokens {
                 let id = i32::try_from(token.id).map_err(|_| {
@@ -115,8 +103,8 @@ impl UserTokenizeCtx {
                 })?;
                 out.push(id);
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 

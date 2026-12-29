@@ -10,6 +10,7 @@
 #include "warp/vmm_green_ctx.hpp"
 #include "warp/warp_vocab.hpp"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -41,6 +42,13 @@ struct EncodedMediaScatter {
     size_t embed_row_offset = 0U; // row offset inside backend's encoded media buffer
 };
 
+struct LayerRangeSpec {
+    int layer_begin = 0;
+    int layer_end = -1; // -1 = all transformer layers
+    bool run_embed = true;
+    bool run_final_norm = true;
+};
+
 struct PrefillRunArgs {
     const int32_t* d_token_ids = nullptr;
     const int32_t* d_positions = nullptr;
@@ -59,6 +67,7 @@ struct PrefillRunArgs {
     const RunnerTraceHooks* trace_hooks = nullptr;
     uint64_t request_id = 0ULL;
     std::span<const attn::AttnBidirSpan> bidir_spans;
+    LayerRangeSpec layer_range{};
 };
 
 struct DecodeRunArgs {
@@ -76,6 +85,7 @@ struct DecodeRunArgs {
     int max_kv_len = 0;
     uint16_t* d_final_norm_out_optional = nullptr;
     const RunnerTraceHooks* trace_hooks = nullptr;
+    LayerRangeSpec layer_range{};
 };
 
 struct TargetFrozenKvViews {
@@ -105,8 +115,16 @@ struct BackendAttnGeometry {
     const attn::AttnLayerConfig* global_attn_config = nullptr;
     int num_swa_layers = 0;
     int num_global_layers = 0;
+    int num_transformer_layers = 0;
+    int lm_head_vocab_slices = 1;
     float final_logit_softcap = 0.0F;
     bool supports_full_resident_graphs = false;
+};
+
+struct BackendMediaInfo {
+    MediaCapabilities capabilities{};
+    std::array<std::pair<int32_t, int32_t>, 2U> ignored_token_ranges{};
+    size_t ignored_token_range_count = 0U;
 };
 
 struct BackendRuntimeRefs {
@@ -160,48 +178,14 @@ class PipeAModelBackend {
     [[nodiscard]] virtual warp_status_t
     forward_decode_batch(const DecodeRunArgs& args, float* d_logits_out, cudaStream_t stream) = 0;
 
-    // Optional layer-range forward hooks for < 64 SM intra-layer cooperative preemption and
-    // segmented decode graphlets (Phase 20 Gate D). Default implementations return 0 /
-    // WARP_ERR_UNSUPPORTED so backends that do not implement layer-range execution remain intact.
-    [[nodiscard]] virtual int num_transformer_layers() const noexcept { return 0; }
-    [[nodiscard]] virtual warp_status_t
-    forward_prefill_chunk_layers(const PrefillRunArgs& args, int layer_begin, int layer_end,
-                                 bool run_embed, bool run_final_norm,
-                                 uint16_t* d_final_norm_bf16_out, bool compute_all_norm_rows,
-                                 cudaStream_t stream) {
-        (void)args;
-        (void)layer_begin;
-        (void)layer_end;
-        (void)run_embed;
-        (void)run_final_norm;
-        (void)d_final_norm_bf16_out;
-        (void)compute_all_norm_rows;
-        (void)stream;
-        return WARP_ERR_UNSUPPORTED;
-    }
-    [[nodiscard]] virtual warp_status_t
-    forward_decode_batch_layers(const DecodeRunArgs& args, int layer_begin, int layer_end,
-                                bool run_embed, bool run_final_norm, float* d_logits_out,
-                                cudaStream_t stream) {
-        (void)args;
-        (void)layer_begin;
-        (void)layer_end;
-        (void)run_embed;
-        (void)run_final_norm;
-        (void)d_logits_out;
-        (void)stream;
-        return WARP_ERR_UNSUPPORTED;
-    }
-
     [[nodiscard]] virtual warp_status_t forward_lm_head_rows(const uint16_t* d_norm_bf16,
                                                              int64_t rows, float* d_logits_f32_out,
                                                              cudaStream_t stream) = 0;
 
     // Optional vocab-sliced lm_head for sub-millisecond cooperative preemption on < 64 SM GPUs.
-    // When forward_decode_batch_layers is called with run_final_norm=true and d_logits_out=nullptr,
-    // backends supporting slicing run only final RMSNorm and accept d_norm_bf16=nullptr here.
-    [[nodiscard]] virtual int lm_head_vocab_slices() const noexcept { return 1; }
-
+    // When forward_decode_batch is called with layer_range.run_final_norm=true and
+    // d_logits_out=nullptr, backends supporting slicing run only final RMSNorm and accept
+    // d_norm_bf16=nullptr here.
     [[nodiscard]] virtual warp_status_t forward_lm_head_rows_slice(const uint16_t* d_norm_bf16,
                                                                    int64_t rows, int slice_idx,
                                                                    float* d_logits_f32_out,
@@ -244,12 +228,7 @@ class PipeAModelBackend {
         return 0U;
     }
     virtual void fill_moe_metrics(EngineMetrics& out) const noexcept { (void)out; }
-    [[nodiscard]] virtual VisionCapabilities vision_capabilities() const noexcept { return {}; }
-    [[nodiscard]] virtual AudioCapabilities audio_capabilities() const noexcept { return {}; }
-    [[nodiscard]] virtual std::vector<std::pair<int32_t, int32_t>>
-    suffix_drafter_ignored_token_ranges() const {
-        return {};
-    }
+    [[nodiscard]] virtual BackendMediaInfo media_info() const noexcept { return {}; }
     // Encodes all uncached media spans for `request_id` before text prefill begins and accumulates
     // vision telemetry into `metrics_out`. Implementations must finish reading every span's
     // `host_bytes` before returning WARP_OK so the scheduler can immediately invoke

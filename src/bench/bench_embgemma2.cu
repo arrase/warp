@@ -204,8 +204,8 @@ build_embgemma2_vision_layout(const WarpTensorIndex& index,
 
     src.layers.reserve(static_cast<size_t>(vc.num_layers));
     for (int l = 0; l < vc.num_layers; ++l) {
-        const uint64_t l_off = vc.layer_offsets[static_cast<size_t>(l)];
-        const uint64_t l_sz = vc.layer_sizes[static_cast<size_t>(l)];
+        const uint64_t l_off = vc.slabs.layer_offsets[static_cast<size_t>(l)];
+        const uint64_t l_sz = vc.slabs.layer_sizes[static_cast<size_t>(l)];
         uint64_t l_end = 0ULL;
         if ((l_off % kVisionAlignBytes) != 0ULL || l_sz == 0ULL ||
             !checked_add_u64(l_off, l_sz, l_end) || l_end > section_bytes) {
@@ -496,10 +496,10 @@ build_embgemma2_audio_layout(const WarpTensorIndex& index,
     const auto ffn = static_cast<uint64_t>(ac.intermediate_size);
     const auto out_proj = static_cast<uint64_t>(ac.output_proj_dims);
     const auto out_dim = static_cast<uint64_t>(ac.audio_out_dim);
-    const auto c0 = static_cast<uint64_t>(ac.subsampling_c0);
-    const auto c1 = static_cast<uint64_t>(ac.subsampling_c1);
-    const auto conv_k = static_cast<uint64_t>(ac.conv_kernel_size);
-    const uint64_t sscp_in = c1 * (static_cast<uint64_t>(ac.feature_size) / 4ULL);
+    const auto c0 = static_cast<uint64_t>(ac.dsp.subsampling_c0);
+    const auto c1 = static_cast<uint64_t>(ac.dsp.subsampling_c1);
+    const auto conv_k = static_cast<uint64_t>(ac.dsp.conv_kernel_size);
+    const uint64_t sscp_in = c1 * (static_cast<uint64_t>(ac.dsp.feature_size) / 4ULL);
 
     const std::array<uint64_t, 4U> c0_shape{c0, 1ULL, 3ULL, 3ULL};
     const std::array<uint64_t, 1U> n0_shape{c0};
@@ -551,8 +551,8 @@ build_embgemma2_audio_layout(const WarpTensorIndex& index,
 
     src.layers.reserve(static_cast<size_t>(ac.num_layers));
     for (int l = 0; l < ac.num_layers; ++l) {
-        const uint64_t l_off = ac.layer_offsets[static_cast<size_t>(l)];
-        const uint64_t l_sz = ac.layer_sizes[static_cast<size_t>(l)];
+        const uint64_t l_off = ac.slabs.layer_offsets[static_cast<size_t>(l)];
+        const uint64_t l_sz = ac.slabs.layer_sizes[static_cast<size_t>(l)];
         uint64_t l_end = 0ULL;
         if ((l_off % kAudioAlignBytes) != 0ULL || l_sz == 0ULL ||
             !checked_add_u64(l_off, l_sz, l_end) || l_end > section_bytes) {
@@ -705,20 +705,20 @@ void benchmark_conformer_audio(const GpuBenchContext& ctx, const ProberRoofline&
         .ffn_dim = cfg.audio.intermediate_size,
         .output_proj_dims = cfg.audio.output_proj_dims,
         .out_dim = cfg.audio.audio_out_dim,
-        .feature_size = cfg.audio.feature_size,
-        .subsampling_c0 = cfg.audio.subsampling_c0,
-        .subsampling_c1 = cfg.audio.subsampling_c1,
-        .conv_kernel_size = cfg.audio.conv_kernel_size,
-        .attention_chunk_size = cfg.audio.attention_chunk_size,
-        .attention_context_left = cfg.audio.attention_context_left,
-        .attention_context_right = cfg.audio.attention_context_right,
-        .max_mel_frames = cfg.audio.max_mel_frames,
-        .max_soft_tokens = cfg.audio.max_soft_tokens,
-        .attention_logit_cap = cfg.audio.attention_logit_cap,
-        .attention_invalid_logits_value = cfg.audio.attention_invalid_logits_value,
-        .gradient_clipping = cfg.audio.gradient_clipping,
-        .residual_weight = cfg.audio.residual_weight,
-        .rms_norm_eps = cfg.audio.rms_norm_eps,
+        .feature_size = cfg.audio.dsp.feature_size,
+        .subsampling_c0 = cfg.audio.dsp.subsampling_c0,
+        .subsampling_c1 = cfg.audio.dsp.subsampling_c1,
+        .conv_kernel_size = cfg.audio.dsp.conv_kernel_size,
+        .attention_chunk_size = cfg.audio.attn.chunk_size,
+        .attention_context_left = cfg.audio.attn.context_left,
+        .attention_context_right = cfg.audio.attn.context_right,
+        .max_mel_frames = cfg.audio.dsp.max_mel_frames,
+        .max_soft_tokens = cfg.audio.dsp.max_soft_tokens,
+        .attention_logit_cap = cfg.audio.attn.logit_cap,
+        .attention_invalid_logits_value = cfg.audio.attn.invalid_logits_value,
+        .gradient_clipping = cfg.audio.attn.gradient_clipping,
+        .residual_weight = cfg.audio.attn.residual_weight,
+        .rms_norm_eps = cfg.audio.attn.rms_norm_eps,
     };
     const AudioWeightSource base_layout =
         build_embgemma2_audio_layout(opened.index, cfg.audio, audio_sec->size);
@@ -1027,8 +1027,8 @@ void benchmark_conformer_attn_12x24(const GpuBenchContext& ctx, const ProberRoof
                            static_cast<const __nv_bfloat16*>(d_post_max.ptr),
                            static_cast<const aud_detail::AudioAttnBlockDesc*>(d_blocks.ptr),
                            static_cast<int>(h_blocks.size()),
-                           static_cast<__nv_bfloat16*>(d_out.ptr), cfg.audio.attention_logit_cap,
-                           cfg.audio.attention_invalid_logits_value, true, stream.stream),
+                           static_cast<__nv_bfloat16*>(d_out.ptr), cfg.audio.attn.logit_cap,
+                           cfg.audio.attn.invalid_logits_value, true, stream.stream),
                        "launch_conformer_local_attn_12x24_bf16");
         },
         tel);
@@ -1037,7 +1037,7 @@ void benchmark_conformer_attn_12x24(const GpuBenchContext& ctx, const ProberRoof
     const uint64_t dram_bytes = (4ULL * qkv_elems + rel_elems) * sizeof(__nv_bfloat16);
     const double flops =
         compute_conformer_attn_flops(kAudTokens30s, UsmConformerAudio::kNumHeads,
-                                     UsmConformerAudio::kHeadDim, cfg.audio.attention_context_left);
+                                     UsmConformerAudio::kHeadDim, cfg.audio.attn.context_left);
     BenchCase bc = make_l1_bench_case(
         kSuiteName, "conformer_attn_12x24_30s", "conformer_local_attn_latency", "ms",
         "lower_is_better", stats, tel, compute_bw_mbu_pct(dram_bytes, stats.p50, roofline),

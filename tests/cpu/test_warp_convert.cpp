@@ -3853,5 +3853,203 @@ TEST(WarpConvertEmbeddingGemma2Test, CliParsingAndTrimodalBf16Mxfp8Fp8PrecisionC
     }
 }
 
+TEST(WarpConvertEmbeddingGemma2Test, TextOnlyModelPrefixUnfusedGateUpAndValidationPaths) {
+    ScopedTempDir tmp(std::filesystem::current_path());
+
+    // 1. Text-only checkpoint with "model." prefix, fuse_gate_up=false, non-768 embedding_dim,
+    //    omitted hidden_size_per_layer_input, plain layer key "1", and absent task prompts.
+    {
+        std::vector<SyntheticTensor> tensors =
+            build_synthetic_embedding_gemma2_tensors("model.", /*include_vision=*/false,
+                                                     /*include_audio=*/false);
+        tensors = replace_synthetic_tensor(
+            tensors, make_bf16_tensor("model.language_model.embedding_projection.weight",
+                                      {512U, 128U}, 900U));
+        const auto dir = tmp.path / "embg2_text_only";
+        write_synthetic_embedding_gemma2_checkpoint(dir, tensors, /*include_vision=*/false,
+                                                    /*include_audio=*/false);
+
+        nlohmann::json cfg = load_json_file(dir / "config.json");
+        cfg["text_config"].erase("hidden_size_per_layer_input");
+        cfg["text_config"]["embedding_dim"] = 512;
+        cfg["text_config"]["per_layer_config"] = {
+            {"0", nullptr},
+            {"1", {{"head_dim", 128}, {"num_key_value_heads", 1}}},
+        };
+        write_text_file(dir / "config.json", cfg.dump(2));
+        std::filesystem::remove(dir / "config_sentence_transformers.json");
+
+        ConvertOptions opts;
+        opts.input_dir = dir;
+        opts.output_path = tmp.path / "embg2_text_only.warp";
+        opts.fuse_gate_up = false;
+        opts.embedding_precision = EmbeddingPrecision::MXFP8;
+        const auto res = convert_hf_to_warp(opts);
+        ASSERT_TRUE(res.ok()) << res.error;
+        EXPECT_EQ(res.value->section_count, 5U);
+        EXPECT_EQ(res.value->quantized_tensors, 10U); // 2 layers * (qkv, o, gate, up, down)
+
+        auto wf_res = WarpFile::open(opts.output_path);
+        ASSERT_TRUE(wf_res.ok()) << wf_res.error;
+        const nlohmann::json meta =
+            nlohmann::json::parse(*wf_res.value->read_section_text("meta").value);
+        EXPECT_EQ(meta.at("modalities"), nlohmann::json::array({"text"}));
+        EXPECT_FALSE(meta.at("capabilities").at("vision").get<bool>());
+        EXPECT_FALSE(meta.at("capabilities").at("audio").get<bool>());
+        EXPECT_EQ(meta.at("capabilities").at("mrl_dims"), nlohmann::json::array({512U}));
+    }
+
+    // 2. Trimodal config/tensor validation errors exercise error paths cleanly.
+    const std::vector<SyntheticTensor> full_tensors = build_synthetic_embedding_gemma2_tensors("");
+    const auto base_dir = tmp.path / "embg2_err_base";
+    write_synthetic_embedding_gemma2_checkpoint(base_dir, full_tensors);
+    const nlohmann::json base_cfg = load_json_file(base_dir / "config.json");
+    const nlohmann::json base_proc = load_json_file(base_dir / "processor_config.json");
+    const nlohmann::json base_st = load_json_file(base_dir / "config_sentence_transformers.json");
+    const nlohmann::json base_pool = load_json_file(base_dir / "1_Pooling" / "config.json");
+
+    auto run_cfg_err = [&](std::string_view tag, const std::function<void(nlohmann::json&)>& mut) {
+        nlohmann::json cfg = base_cfg;
+        mut(cfg);
+        write_text_file(base_dir / "config.json", cfg.dump(2));
+        write_text_file(base_dir / "processor_config.json", base_proc.dump(2));
+        write_text_file(base_dir / "config_sentence_transformers.json", base_st.dump(2));
+        write_text_file(base_dir / "1_Pooling" / "config.json", base_pool.dump(2));
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / (std::string("embg2_err_") + std::string(tag) + ".warp");
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok()) << tag;
+    };
+
+    run_cfg_err("missing_vocab", [](nlohmann::json& c) { c["text_config"].erase("vocab_size"); });
+    run_cfg_err("bad_layer_types", [](nlohmann::json& c) {
+        c["text_config"]["layer_types"] = nlohmann::json::array();
+    });
+    run_cfg_err("bad_plc_root",
+                [](nlohmann::json& c) { c["text_config"]["per_layer_config"] = 7; });
+    run_cfg_err("bad_plc_entry",
+                [](nlohmann::json& c) { c["text_config"]["per_layer_config"]["01"] = "bad"; });
+    run_cfg_err("bad_plc_hd", [](nlohmann::json& c) {
+        c["text_config"]["per_layer_config"]["01"]["head_dim"] = 0;
+    });
+    run_cfg_err("bad_plc_kv", [](nlohmann::json& c) {
+        c["text_config"]["per_layer_config"]["01"]["num_key_value_heads"] = 0;
+    });
+    run_cfg_err("missing_vis_cfg", [](nlohmann::json& c) { c.erase("vision_config"); });
+    run_cfg_err("missing_aud_cfg", [](nlohmann::json& c) { c.erase("audio_config"); });
+    run_cfg_err("aud_bad_div",
+                [](nlohmann::json& c) { c["audio_config"]["num_attention_heads"] = 3; });
+    run_cfg_err("aud_bad_ctx_r",
+                [](nlohmann::json& c) { c["audio_config"]["attention_context_right"] = -1; });
+    run_cfg_err("aud_bad_sub_len", [](nlohmann::json& c) {
+        c["audio_config"]["subsampling_conv_channels"] = nlohmann::json::array({8});
+    });
+    run_cfg_err("aud_bad_sub_zero", [](nlohmann::json& c) {
+        c["audio_config"]["subsampling_conv_channels"] = nlohmann::json::array({0, 4});
+    });
+    run_cfg_err("aud_bad_logit_cap",
+                [](nlohmann::json& c) { c["audio_config"]["attention_logit_cap"] = 0.0; });
+    run_cfg_err("aud_bad_inv_logits", [](nlohmann::json& c) {
+        c["audio_config"]["attention_invalid_logits_value"] = "x";
+    });
+    run_cfg_err("aud_unclipped",
+                [](nlohmann::json& c) { c["audio_config"]["use_clipped_linears"] = false; });
+    run_cfg_err("aud_missing_boa", [](nlohmann::json& c) { c.erase("boa_token_id"); });
+    run_cfg_err("aud_missing_eoa", [](nlohmann::json& c) {
+        c.erase("eoa_token_index");
+        c.erase("eoa_token_id");
+    });
+
+    // Auxiliary JSON error paths (processor_config, sentence_transformers, pooling_config).
+    write_text_file(base_dir / "config.json", base_cfg.dump(2));
+    {
+        nlohmann::json bad_proc = base_proc;
+        bad_proc["audio_ms_per_token"] = 0;
+        write_text_file(base_dir / "processor_config.json", bad_proc.dump(2));
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / "embg2_bad_proc_ms.warp";
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+
+        bad_proc = base_proc;
+        bad_proc["feature_extractor"] = "bad";
+        write_text_file(base_dir / "processor_config.json", bad_proc.dump(2));
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+
+        bad_proc = base_proc;
+        bad_proc["feature_extractor"]["sampling_rate"] = 0;
+        write_text_file(base_dir / "processor_config.json", bad_proc.dump(2));
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+    write_text_file(base_dir / "processor_config.json", base_proc.dump(2));
+    {
+        write_text_file(base_dir / "config_sentence_transformers.json", R"({"prompts": 123})");
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / "embg2_bad_st.warp";
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+
+        write_text_file(base_dir / "config_sentence_transformers.json",
+                        R"({"prompts": {"query": 42}})");
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+    write_text_file(base_dir / "config_sentence_transformers.json", base_st.dump(2));
+    {
+        write_text_file(base_dir / "1_Pooling" / "config.json", R"({"include_prompt": "yes"})");
+        ConvertOptions opts;
+        opts.input_dir = base_dir;
+        opts.output_path = tmp.path / "embg2_bad_pool.warp";
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+
+    // Missing embed_tokens and bad quantized linear dtype/shape.
+    {
+        const auto missing_emb = tmp.path / "embg2_missing_emb";
+        write_synthetic_embedding_gemma2_checkpoint(
+            missing_emb, drop_synthetic_tensor(full_tensors, "language_model.embed_tokens.weight"));
+        ConvertOptions opts;
+        opts.input_dir = missing_emb;
+        opts.output_path = tmp.path / "embg2_missing_emb.warp";
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+    {
+        const auto bad_lin = tmp.path / "embg2_bad_lin_dtype";
+        write_synthetic_embedding_gemma2_checkpoint(
+            bad_lin,
+            replace_synthetic_tensor(
+                full_tensors, make_f32_tensor("language_model.layers.0.self_attn.q_proj.weight",
+                                              {256U, 128U}, 910U)));
+        ConvertOptions opts;
+        opts.input_dir = bad_lin;
+        opts.output_path = tmp.path / "embg2_bad_lin_dtype.warp";
+        opts.embedding_precision = EmbeddingPrecision::MXFP8;
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+    {
+        const auto bad_shape = tmp.path / "embg2_bad_lin_shape";
+        write_synthetic_embedding_gemma2_checkpoint(
+            bad_shape,
+            replace_synthetic_tensor(
+                full_tensors, make_bf16_tensor("language_model.layers.0.self_attn.q_proj.weight",
+                                               {128U, 128U}, 911U)));
+        ConvertOptions opts;
+        opts.input_dir = bad_shape;
+        opts.output_path = tmp.path / "embg2_bad_lin_shape.warp";
+        opts.embedding_precision = EmbeddingPrecision::MXFP8;
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+    {
+        const auto bad_emb_shape = tmp.path / "embg2_bad_emb_shape";
+        write_synthetic_embedding_gemma2_checkpoint(
+            bad_emb_shape, replace_synthetic_tensor(
+                               full_tensors, make_bf16_tensor("language_model.embed_tokens.weight",
+                                                              {32U, 128U}, 912U)));
+        ConvertOptions opts;
+        opts.input_dir = bad_emb_shape;
+        opts.output_path = tmp.path / "embg2_bad_emb_shape.warp";
+        EXPECT_FALSE(convert_hf_to_warp(opts).ok());
+    }
+}
+
 } // namespace
 } // namespace warp

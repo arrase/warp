@@ -130,6 +130,14 @@ struct AudioSpec {
     uint32_t encoder_borrow_pages = 0U;
 };
 
+struct ModelWeightBytes {
+    uint64_t vram_bytes = 0ULL;
+    uint64_t vram_tied_bf16_bytes = 0ULL;
+    uint64_t pinned_embed_bytes = 0ULL;
+    uint64_t host_ram_bytes = 0ULL;
+    uint64_t vram_drafter_bytes = 0ULL;
+};
+
 struct ModelFootprintSpec {
     uint32_t arch_id = 0U;
     warp_pipeline_t pipeline_kind = WARP_PIPELINE_A;
@@ -148,11 +156,7 @@ struct ModelFootprintSpec {
     bool stateless_readout = false;
     bool uses_quantized_scales = false;
     uint32_t default_max_batch = 4U;
-    uint64_t vram_weights_bytes = 0ULL;
-    uint64_t vram_weights_tied_bf16_bytes = 0ULL;
-    uint64_t pinned_embed_bytes = 0ULL;
-    uint64_t host_ram_bytes = 0ULL;
-    uint64_t vram_drafter_bytes = 0ULL;
+    ModelWeightBytes weights{};
 
     [[nodiscard]] static ModelFootprintSpec
     from_c(const warp_feasibility_model_spec_t& spec) noexcept;
@@ -287,6 +291,14 @@ struct RegisteredAudioStats {
     uint64_t pinned_bytes = 0ULL;
 };
 
+struct RegisteredHostStats {
+    uint64_t pinned_ram_bytes = 0ULL;
+    uint64_t parked_bytes = 0ULL;
+    uint64_t mlocked_bytes = 0ULL;
+    uint64_t ram_bytes = 0ULL;
+    bool is_mlocked = false;
+};
+
 struct RegisteredModelRecord {
     std::string model_id;
     ModelFootprintSpec spec{};
@@ -304,11 +316,7 @@ struct RegisteredModelRecord {
     uint64_t vram_gdn_bytes = 0ULL;
     uint64_t vram_graphs_bytes = 0ULL;
     uint64_t persistent_scratch_bytes = 0ULL;
-    uint64_t pinned_ram_bytes = 0ULL;
-    uint64_t host_parked_bytes = 0ULL;
-    uint64_t host_mlocked_bytes = 0ULL;
-    uint64_t host_ram_bytes = 0ULL;
-    bool is_mlocked = false;
+    RegisteredHostStats host{};
 };
 
 struct MoeAccountingSnapshot {
@@ -324,6 +332,14 @@ struct KvAccountingSnapshot {
 struct ScratchAccountingSnapshot {
     uint64_t used_bytes = 0ULL;
     uint64_t capacity_bytes = 0ULL;
+};
+
+struct HostAccountingSnapshot {
+    uint64_t pinned_ram_bytes = 0ULL;
+    uint64_t pinned_driver_ram_overhead_bytes = 0ULL;
+    uint64_t parked_bytes = 0ULL;
+    uint64_t mlocked_bytes = 0ULL;
+    uint64_t ram_bytes = 0ULL;
 };
 
 struct VramAccountingSnapshot {
@@ -342,11 +358,7 @@ struct VramAccountingSnapshot {
     uint64_t vram_total_committed_bytes = 0ULL;
     uint64_t vram_free_headroom_bytes = 0ULL;
     ScratchAccountingSnapshot persistent_scratch{};
-    uint64_t pinned_ram_bytes = 0ULL;
-    uint64_t pinned_driver_ram_overhead_bytes = 0ULL;
-    uint64_t host_parked_bytes = 0ULL;
-    uint64_t host_mlocked_bytes = 0ULL;
-    uint64_t host_ram_bytes = 0ULL;
+    HostAccountingSnapshot host{};
     uint64_t recommended_reservoir_max_pages = 0ULL;
 };
 

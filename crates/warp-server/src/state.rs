@@ -2111,24 +2111,17 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn from_runtime(
-        runtime: Arc<WarpRuntime>,
+    fn new_inner(
+        backend: Arc<dyn InferenceBackend>,
+        runtime: Option<Arc<WarpRuntime>>,
         prober: sys::warp_prober_result_t,
         config: ServerRuntimeConfig,
+        loaded_pipe_b_batch: usize,
     ) -> Result<Self, TokenizerError> {
         let tokenizer_pool = Arc::new(TokenizerPool::new(config.tokenizer_pool_config())?);
         let media_pool = Arc::new(MediaPool::with_defaults().map_err(|err| {
             TokenizerError::Tokenize(format!("failed to initialize media worker pool: {err}"))
         })?);
-        let loaded_pipe_b_batch: usize = runtime
-            .models
-            .values()
-            .filter_map(|kind| match kind {
-                LoadedModelKind::Embed(m) => Some(m.max_batch() as usize),
-                LoadedModelKind::Chat(_) | LoadedModelKind::Classify(_) => None,
-            })
-            .fold(0usize, usize::saturating_add);
-        let backend: Arc<dyn InferenceBackend> = Arc::clone(&runtime) as Arc<dyn InferenceBackend>;
         let pipe_a_concurrency = config.max_concurrency.max(1);
         let p0_system1_concurrency = pipe_a_concurrency.max(MIN_P0_SYSTEM1_CONCURRENCY);
         let pipe_b_concurrency = pipe_a_concurrency
@@ -2136,7 +2129,7 @@ impl AppState {
             .max(loaded_pipe_b_batch);
         Ok(Self {
             backend,
-            runtime: Some(runtime),
+            runtime,
             prober,
             tokenizer_pool,
             media_pool,
@@ -2154,35 +2147,34 @@ impl AppState {
         })
     }
 
+    pub fn from_runtime(
+        runtime: Arc<WarpRuntime>,
+        prober: sys::warp_prober_result_t,
+        config: ServerRuntimeConfig,
+    ) -> Result<Self, TokenizerError> {
+        let loaded_pipe_b_batch: usize = runtime
+            .models
+            .values()
+            .filter_map(|kind| match kind {
+                LoadedModelKind::Embed(m) => Some(m.max_batch() as usize),
+                LoadedModelKind::Chat(_) | LoadedModelKind::Classify(_) => None,
+            })
+            .fold(0usize, usize::saturating_add);
+        let backend: Arc<dyn InferenceBackend> = Arc::clone(&runtime) as Arc<dyn InferenceBackend>;
+        Self::new_inner(backend, Some(runtime), prober, config, loaded_pipe_b_batch)
+    }
+
     pub fn from_backend_for_test(
         backend: Arc<dyn InferenceBackend>,
         config: ServerRuntimeConfig,
     ) -> Result<Self, TokenizerError> {
-        let tokenizer_pool = Arc::new(TokenizerPool::new(config.tokenizer_pool_config())?);
-        let media_pool = Arc::new(MediaPool::with_defaults().map_err(|err| {
-            TokenizerError::Tokenize(format!("failed to initialize media worker pool: {err}"))
-        })?);
-        let pipe_a_concurrency = config.max_concurrency.max(1);
-        let p0_system1_concurrency = pipe_a_concurrency.max(MIN_P0_SYSTEM1_CONCURRENCY);
-        let pipe_b_concurrency = pipe_a_concurrency.max(MIN_PIPE_B_CONCURRENCY);
-        Ok(Self {
+        Self::new_inner(
             backend,
-            runtime: None,
-            prober: sys::warp_prober_result_t::default(),
-            tokenizer_pool,
-            media_pool,
-            admission_pipe_a: Arc::new(Semaphore::new(pipe_a_concurrency)),
-            admission_p0_system1: Arc::new(Semaphore::new(p0_system1_concurrency)),
-            admission_pipe_b: Arc::new(Semaphore::new(pipe_b_concurrency)),
-            admission_capacity: AtomicUsize::new(pipe_a_concurrency),
-            admission_pipe_b_capacity: AtomicUsize::new(pipe_b_concurrency),
-            embed_coalescer: Arc::new(EmbedCoalescer::new()),
-            active_requests: Arc::new(RwLock::new(HashMap::new())),
-            next_request_id: AtomicU64::new(1),
-            metrics: Arc::new(ServerMetrics::new()),
+            None,
+            sys::warp_prober_result_t::default(),
             config,
-            started_at_unix: unix_timestamp_secs(),
-        })
+            0,
+        )
     }
 
     #[must_use]
@@ -2333,4 +2325,467 @@ pub fn unix_timestamp_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn minimal_tokenizer() -> Arc<Gemma4Tokenizer> {
+        let bytes = serde_json::to_vec(&json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "model": {
+                "type": "BPE",
+                "unk_token": "<unk>",
+                "vocab": {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3, "a": 4},
+                "merges": []
+            }
+        }))
+        .unwrap();
+        Arc::new(Gemma4Tokenizer::from_json_bytes(&bytes).unwrap())
+    }
+
+    fn dummy_embed_model(with_vision: bool, with_audio: bool) -> LoadedEmbedModel {
+        let encoder = Arc::new(EmbeddingGemma2Encoder::from_tokenizer_and_meta(
+            minimal_tokenizer(),
+            HashMap::from([("SearchQuery".to_owned(), "q: ".to_owned())]),
+            2048,
+        ));
+        let image = with_vision.then_some(ImageProfile {
+            alpha_policy: AlphaPolicy::CompositeWhite,
+            resize_policy: ResizePolicy::Gemma4AspectRatio {
+                patch_size: 16,
+                pooling_kernel_size: 3,
+                max_soft_tokens: 280,
+            },
+        });
+        let audio = with_audio.then_some(AudioProfile {
+            output_kind: AudioOutputKind::Mel128,
+            max_samples_16k: DEFAULT_MAX_SAMPLES_16K,
+            max_soft_tokens: DEFAULT_AUDIO_SEQ_LENGTH,
+        });
+        LoadedEmbedModel::from_parts(
+            "embed-test",
+            encoder,
+            32,
+            1024,
+            512,
+            768,
+            image,
+            audio,
+            HashMap::new(),
+        )
+    }
+
+    struct StubBackend {
+        models: Mutex<Result<Vec<ModelQueryEntry>, ApiError>>,
+        shutdown_called: AtomicBool,
+        unregistered: Mutex<Vec<u64>>,
+    }
+
+    impl StubBackend {
+        fn new(models: Result<Vec<ModelQueryEntry>, ApiError>) -> Self {
+            Self {
+                models: Mutex::new(models),
+                shutdown_called: AtomicBool::new(false),
+                unregistered: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl InferenceBackend for StubBackend {
+        fn get_model(&self, _model_id: &str) -> Option<Arc<dyn ModelHandle>> {
+            None
+        }
+        fn models_query(&self) -> Result<Vec<ModelQueryEntry>, ApiError> {
+            self.models.lock().unwrap().clone()
+        }
+        fn engine_metrics(&self) -> Result<sys::warp_engine_metrics_t, ApiError> {
+            Ok(sys::warp_engine_metrics_t::default())
+        }
+        fn register_and_submit(
+            &self,
+            _params: SubmitParams,
+        ) -> Result<(EventStreamRx, CancelHandle), ApiError> {
+            Err(ApiError::internal("stub"))
+        }
+        fn unregister_stream(&self, request_id: u64) {
+            self.unregistered.lock().unwrap().push(request_id);
+        }
+        fn cancel(&self, _request_id: u64) {}
+        fn answer_now(&self, _request_id: u64) -> Result<(), ApiError> {
+            Ok(())
+        }
+        fn shutdown_blocking(&self) {
+            self.shutdown_called.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn loaded_embed_model_limits_media_modes_and_sync() {
+        let model = dummy_embed_model(true, true);
+        assert_eq!(model.max_batch(), 32);
+        assert_eq!(model.max_context_tokens(), 1024);
+        assert_eq!(model.hidden_size(), 512);
+        assert_eq!(model.vision_mode(), sys::WARP_VISION_MODE_AUTO as u32);
+        assert_eq!(model.audio_mode(), sys::WARP_AUDIO_MODE_AUTO as u32);
+        assert!(model.vision_profile().is_some());
+        assert!(model.audio_profile().is_some());
+
+        model.update_limits(512, 16);
+        assert_eq!(model.max_context_tokens(), 512);
+        assert_eq!(model.max_batch(), 16);
+        assert_eq!(model.encoder.max_context_tokens(), 512);
+
+        model.update_media_modes(
+            sys::WARP_VISION_MODE_DISABLED as u32,
+            sys::WARP_AUDIO_MODE_VRAM as u32,
+        );
+        assert!(model.vision_profile().is_none());
+        assert!(model.audio_profile().is_some());
+
+        let kind = LoadedModelKind::Embed(Arc::new(model));
+        kind.update_vision_mode(sys::WARP_VISION_MODE_VRAM as u32);
+        kind.update_media_modes(
+            sys::WARP_VISION_MODE_VRAM as u32,
+            sys::WARP_AUDIO_MODE_DISABLED as u32,
+        );
+        let LoadedModelKind::Embed(m) = &kind else {
+            unreachable!()
+        };
+        assert!(m.vision_profile().is_some());
+        assert!(m.audio_profile().is_none());
+
+        let info = sys::warp_model_info_t {
+            max_context_tokens: 2048,
+            max_batch: 64,
+            hidden_size: 768,
+            has_vision: 1,
+            has_audio: 1,
+            vision_mode: sys::WARP_VISION_MODE_ENCODER_REGION as u32,
+            audio_mode: sys::WARP_AUDIO_MODE_ENCODER_REGION as u32,
+            ..Default::default()
+        };
+        kind.sync_from_model_info(&info);
+        assert_eq!(m.max_context_tokens(), 2048);
+        assert_eq!(m.max_batch(), 64);
+        assert_eq!(m.hidden_size(), 768);
+        assert!(m.vision_profile().is_some());
+        assert!(m.audio_profile().is_some());
+
+        let load_res = sys::warp_model_load_result_t {
+            max_context_tokens: 768,
+            max_batch: 8,
+            vision_mode: sys::WARP_VISION_MODE_DISABLED as u32,
+            audio_mode: sys::WARP_AUDIO_MODE_DISABLED as u32,
+            ..Default::default()
+        };
+        let prepared = PreparedModel::Embed(Box::new(dummy_embed_model(true, true)));
+        assert_eq!(prepared.model_id(), "embed-test");
+        let LoadedModelKind::Embed(wrapped) = prepared.apply_load_result_and_wrap(&load_res) else {
+            unreachable!()
+        };
+        assert_eq!(wrapped.max_context_tokens(), 768);
+        assert_eq!(wrapped.max_batch(), 8);
+        assert!(wrapped.vision_profile().is_none());
+        assert!(wrapped.audio_profile().is_none());
+    }
+
+    #[test]
+    fn embed_and_chat_meta_parsers_validate_valid_and_invalid_configs() {
+        // Vision profile parsing
+        assert!(parse_optional_vision_profile(&json!({})).unwrap().is_none());
+        assert!(parse_optional_vision_profile(&json!({"capabilities": {"vision": true}})).is_err());
+        let vis = parse_optional_vision_profile(&json!({
+            "capabilities": {"vision": true},
+            "vision_config": {"patch_size": 16, "pooling_kernel_size": 3, "max_soft_tokens": 280}
+        }))
+        .unwrap()
+        .expect("valid vision profile");
+        assert!(matches!(
+            vis.resize_policy,
+            ResizePolicy::Gemma4AspectRatio {
+                patch_size: 16,
+                pooling_kernel_size: 3,
+                max_soft_tokens: 280
+            }
+        ));
+
+        // Chat audio profile parsing
+        assert!(parse_chat_audio_profile(&json!({})).unwrap().is_none());
+        assert!(parse_chat_audio_profile(&json!({"capabilities": {"audio": true}})).is_err());
+        assert!(
+            parse_chat_audio_profile(&json!({
+                "capabilities": {"audio": true},
+                "audio_config": {"audio_samples_per_token": 123}
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_chat_audio_profile(&json!({
+                "capabilities": {"audio": true},
+                "audio_config": {"audio_samples_per_token": PCM16K_SAMPLES_PER_TOKEN, "sampling_rate": 8000}
+            }))
+            .is_err()
+        );
+        let chat_aud = parse_chat_audio_profile(&json!({
+            "capabilities": {"audio": true},
+            "audio_config": {
+                "audio_samples_per_token": PCM16K_SAMPLES_PER_TOKEN,
+                "sampling_rate": TARGET_SAMPLE_RATE,
+                "audio_seq_length": 100
+            }
+        }))
+        .unwrap()
+        .expect("valid chat audio");
+        assert_eq!(chat_aud.max_samples_16k, 100 * PCM16K_SAMPLES_PER_TOKEN);
+
+        // Embed audio profile parsing
+        assert!(parse_embed_audio_profile(&json!({})).unwrap().is_none());
+        assert!(parse_embed_audio_profile(&json!({"capabilities": {"audio": true}})).is_err());
+        assert!(
+            parse_embed_audio_profile(&json!({
+                "capabilities": {"audio": true},
+                "audio_config": {"kind": "pcm16k"}
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_embed_audio_profile(&json!({
+                "capabilities": {"audio": true},
+                "audio_config": {"kind": "mel128", "sampling_rate": 48000}
+            }))
+            .is_err()
+        );
+        let emb_aud = parse_embed_audio_profile(&json!({
+            "capabilities": {"audio": true},
+            "audio_config": {
+                "kind": "mel128",
+                "sampling_rate": TARGET_SAMPLE_RATE,
+                "feature_size": MEL_BINS,
+                "frame_length": MEL_FRAME_LENGTH,
+                "hop_length": MEL_HOP_LENGTH,
+                "fft_length": MEL_FFT_LENGTH,
+                "max_samples_16k": 160_000,
+                "max_soft_tokens": 250
+            }
+        }))
+        .unwrap()
+        .expect("valid embed audio");
+        assert_eq!(emb_aud.output_kind, AudioOutputKind::Mel128);
+        assert_eq!(emb_aud.max_samples_16k, 160_000);
+        assert_eq!(emb_aud.max_soft_tokens, 250);
+
+        // Embed dim, hidden size, task prompts, model id
+        assert_eq!(
+            parse_embed_meta_dim(&json!({"embedding_dim": 768})),
+            Some(768)
+        );
+        assert_eq!(
+            parse_embed_meta_dim(&json!({"pooling_config": {"embedding_dimension": 512}})),
+            Some(512)
+        );
+        assert_eq!(parse_embed_meta_dim(&json!({"embedding_dim": 0})), None);
+        assert_eq!(
+            parse_meta_hidden_size(&json!({"vision_config": {"vision_out_dim": 1152}})),
+            Some(1152)
+        );
+        assert!(parse_embed_task_prompts(&json!({})).unwrap().is_empty());
+        assert!(
+            parse_embed_task_prompts(&json!({"task_prompts": null}))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_embed_task_prompts(&json!({"task_prompts": []})).is_err());
+        assert!(parse_embed_task_prompts(&json!({"task_prompts": {"a": 1}})).is_err());
+        let prompts = parse_embed_task_prompts(&json!({"task_prompts": {"Q": "q: "}})).unwrap();
+        assert_eq!(prompts.get("Q").map(String::as_str), Some("q: "));
+
+        let p = Path::new("/tmp/my-embed.warp");
+        assert_eq!(
+            resolve_warp_model_id(p, "{}", Some("override")).unwrap(),
+            "override"
+        );
+        assert_eq!(
+            resolve_warp_model_id(p, r#"{"model_id":"meta-id"}"#, None).unwrap(),
+            "meta-id"
+        );
+        assert_eq!(resolve_warp_model_id(p, "{}", None).unwrap(), "my-embed");
+        assert!(resolve_warp_model_id(p, "{bad", None).is_err());
+
+        let parsed = parse_warp_meta(p, r#"{"chat_template":"{{ bos }}"}"#, None).unwrap();
+        assert_eq!(parsed.model_id, "my-embed");
+        assert_eq!(parsed.hidden_size, DEFAULT_HIDDEN_SIZE);
+        assert!(parse_warp_meta(p, "{}", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn app_state_admission_sync_ids_slab_and_backend_defaults() {
+        let entries = vec![
+            ModelQueryEntry {
+                model_id: "chat".to_owned(),
+                residency: sys::WARP_RESIDENCY_VRAM_ACTIVE as u32,
+                pipeline: sys::WARP_PIPELINE_A as u32,
+                max_batch: 24,
+                ..Default::default()
+            },
+            ModelQueryEntry {
+                model_id: "embed".to_owned(),
+                residency: sys::WARP_RESIDENCY_VRAM_ACTIVE as u32,
+                pipeline: sys::WARP_PIPELINE_B as u32,
+                max_batch: 96,
+                ..Default::default()
+            },
+            ModelQueryEntry {
+                model_id: "parked".to_owned(),
+                residency: sys::WARP_RESIDENCY_RAM_PARKED as u32,
+                pipeline: sys::WARP_PIPELINE_B as u32,
+                max_batch: 500,
+                ..Default::default()
+            },
+        ];
+        let stub = Arc::new(StubBackend::new(Ok(entries)));
+        let backend: Arc<dyn InferenceBackend> = stub.clone();
+        assert!(matches!(
+            backend.get_chat_model("x"),
+            Err(ModelLookupError::NotFound)
+        ));
+        assert!(matches!(
+            backend.get_classify_model("x"),
+            Err(ModelLookupError::NotFound)
+        ));
+        assert!(matches!(
+            backend.get_embed_model("x"),
+            Err(ModelLookupError::NotFound)
+        ));
+        assert!(backend.find_default_classify_model().is_none());
+        assert!(backend.find_default_embed_model().is_none());
+        assert!(
+            backend
+                .register_and_submit_embed(EmbedSubmitParams {
+                    request_id: 1,
+                    model_id: "e".to_owned(),
+                    tokens: vec![1],
+                    seq_offsets: vec![0, 1],
+                    media_items: Vec::new(),
+                    dimensions: 128,
+                })
+                .is_err()
+        );
+        backend.unregister_embed_stream(42);
+        assert_eq!(*stub.unregistered.lock().unwrap(), vec![42]);
+
+        let cfg = ServerRuntimeConfig {
+            max_concurrency: 4,
+            ..Default::default()
+        };
+        let state = AppState::from_backend_for_test(backend, cfg).expect("build AppState");
+        assert!(state.runtime().is_none());
+        assert_eq!(state.admission_capacity(), 4);
+        assert_eq!(
+            state.admission_p0_system1.available_permits(),
+            MIN_P0_SYSTEM1_CONCURRENCY
+        );
+        assert_eq!(
+            state.admission_pipe_b.available_permits(),
+            MIN_PIPE_B_CONCURRENCY
+        );
+
+        state.sync_admission_capacity();
+        assert_eq!(state.admission_capacity(), 24);
+        assert_eq!(state.admission_pipe_a.available_permits(), 24);
+        assert_eq!(state.admission_pipe_b.available_permits(), 96);
+
+        assert!(state.allocate_request_id().1.starts_with("chatcmpl-"));
+        assert!(state.allocate_classify_id().1.starts_with("cls-"));
+        assert!(state.allocate_embed_id().1.starts_with("emb-"));
+        assert!(state.allocate_rerank_id().1.starts_with("rerank-"));
+        assert!(state.allocate_internal_request_id() > 0);
+        assert!(state.refresh_model_limits().is_err());
+        assert!(
+            state
+                .reconfigure_model(&WarpModelConfig::new("m", PathBuf::from("/nonexistent")))
+                .is_err()
+        );
+
+        // EventSlab and EventStreamRx::Mock variants
+        assert!(EventSlab::None.as_slice(4).is_empty());
+        assert!(EventSlab::None.as_classify_logits().is_err());
+        assert!(EventSlab::None.as_embed_f32().is_err());
+        assert_eq!(
+            EventSlab::ClassifyLogits(vec![1.0])
+                .as_classify_logits()
+                .unwrap(),
+            &[1.0]
+        );
+        assert_eq!(
+            EventSlab::EmbedFloats(vec![0.5, -0.5])
+                .as_embed_f32()
+                .unwrap(),
+            &[0.5, -0.5]
+        );
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut stream = EventStreamRx::Mock(rx);
+        let ev = EventFields::from(&sys::warp_event_t::default());
+        tx.send(MockEvent {
+            event: ev,
+            top_logprobs: Vec::new(),
+            classify_logits: Vec::new(),
+            embed_floats: vec![0.25, 0.75],
+        })
+        .unwrap();
+        let recv = stream.recv().await.expect("receive mock embed event");
+        assert_eq!(recv.as_embed_f32().unwrap(), &[0.25, 0.75]);
+        assert!(recv.as_classify_logits().is_err());
+
+        // Error mapping, c_buf_to_string, and missing-path prepare_model_host_state
+        assert_eq!(
+            map_warp_error(WarpError::from_status(sys::WARP_REFUSED_CAPACITY)).status,
+            http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            map_warp_error(WarpError::from_status(sys::WARP_ERR_NOT_FOUND)).status,
+            http::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            map_warp_error(WarpError::from_status(sys::WARP_ERR_INVALID_ARG)).status,
+            http::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            map_warp_error(WarpError::from_status(sys::WARP_ERR_INTERNAL)).status,
+            http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let buf = [
+            b'o' as std::ffi::c_char,
+            b'k' as std::ffi::c_char,
+            0,
+            b'x' as std::ffi::c_char,
+        ];
+        assert_eq!(c_buf_to_string(&buf), "ok");
+        assert!(unix_timestamp_secs() > 0);
+        assert!(
+            prepare_model_host_state(&ModelLoadSpec {
+                path: PathBuf::from("/nonexistent/phase20.warp"),
+                model_id_override: None,
+                flags: 0,
+                max_batch: 0,
+                max_context_tokens: 0,
+                speculative: sys::WARP_SPECULATIVE_AUTO,
+                moe_vram_budget_bytes: 0,
+                vision_mode: VisionMode::Auto,
+                audio_mode: AudioMode::Auto,
+            })
+            .is_err()
+        );
+
+        state.shutdown().await;
+        assert!(stub.shutdown_called.load(Ordering::Acquire));
+    }
 }

@@ -317,10 +317,10 @@ merge_reconfig_defaults(const warp_model_config_t& req_cfg,
     if (eff.vision_mode == static_cast<uint32_t>(WARP_VISION_MODE_AUTO)) {
         eff.vision_mode = static_cast<uint32_t>(cur.vision_mode);
     }
-    const bool coupled_vision_toggled = (existing.spec.audio.bytes == 0ULL) &&
-                                        existing.spec.vision.has_audio &&
-                                        (eff.vision_mode != static_cast<uint32_t>(cur.vision_mode));
-    if (eff.audio_mode == static_cast<uint32_t>(WARP_AUDIO_MODE_AUTO) && !coupled_vision_toggled) {
+    if (const bool coupled_vision_toggled =
+            (existing.spec.audio.bytes == 0ULL) && existing.spec.vision.has_audio &&
+            (eff.vision_mode != static_cast<uint32_t>(cur.vision_mode));
+        eff.audio_mode == static_cast<uint32_t>(WARP_AUDIO_MODE_AUTO) && !coupled_vision_toggled) {
         eff.audio_mode = static_cast<uint32_t>(cur.audio_mode);
     }
     return eff;
@@ -563,11 +563,14 @@ build_vram_accounting_snapshot(const BudgetSnapshot& base, const LedgerTotals& l
                 .used_bytes = ledger.persistent_used,
                 .capacity_bytes = base.persistent_scratch_capacity_bytes,
             },
-        .pinned_ram_bytes = pinned_ram,
-        .pinned_driver_ram_overhead_bytes = driver_ram,
-        .host_parked_bytes = host_parked,
-        .host_mlocked_bytes = host_mlocked,
-        .host_ram_bytes = ledger.host_ram,
+        .host =
+            HostAccountingSnapshot{
+                .pinned_ram_bytes = pinned_ram,
+                .pinned_driver_ram_overhead_bytes = driver_ram,
+                .parked_bytes = host_parked,
+                .mlocked_bytes = host_mlocked,
+                .ram_bytes = ledger.host_ram,
+            },
         .recommended_reservoir_max_pages = recommended_pages,
     };
 }
@@ -592,13 +595,13 @@ struct MemoryGovernorOps {
                 rec.state == ModelLifecycleState::Unloaded) {
                 continue;
             }
-            const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.pinned_ram_bytes);
-            const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.pinned_ram_bytes);
+            const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.host.pinned_ram_bytes);
+            const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.host.pinned_ram_bytes);
 
-            snap.host.pinned_used_bytes += rec.pinned_ram_bytes + driver_ram;
+            snap.host.pinned_used_bytes += rec.host.pinned_ram_bytes + driver_ram;
             snap.host.ram_used_by_models_bytes +=
-                rec.pinned_ram_bytes + driver_ram + rec.host_parked_bytes + rec.host_ram_bytes;
-            mlocked_used += rec.host_mlocked_bytes;
+                rec.host.pinned_ram_bytes + driver_ram + rec.host.parked_bytes + rec.host.ram_bytes;
+            mlocked_used += rec.host.mlocked_bytes;
             snap.persistent_scratch_used_bytes += rec.persistent_scratch_bytes;
 
             if (is_vram_resident_state(rec.state)) {
@@ -655,10 +658,10 @@ struct MemoryGovernorOps {
                 rec.state == ModelLifecycleState::Unloaded) {
                 continue;
             }
-            const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.pinned_ram_bytes);
-            const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.pinned_ram_bytes);
-            const uint64_t pinned_total = rec.pinned_ram_bytes + driver_ram;
-            current_host_ram_used += pinned_total + rec.host_parked_bytes + rec.host_ram_bytes;
+            const uint64_t driver_ram = pinned_driver_ram_overhead_bytes(rec.host.pinned_ram_bytes);
+            const uint64_t vram_mmu = pinned_mmu_vram_overhead_bytes(rec.host.pinned_ram_bytes);
+            const uint64_t pinned_total = rec.host.pinned_ram_bytes + driver_ram;
+            current_host_ram_used += pinned_total + rec.host.parked_bytes + rec.host.ram_bytes;
 
             if (rec.in_flight_requests != 0U) {
                 continue;
@@ -681,7 +684,7 @@ struct MemoryGovernorOps {
                     .vram_freed_bytes = rec.vram_weights_bytes + rec.moe.vram_budget_bytes +
                                         rec.vram_kv_budget_bytes + rec.vram_gdn_bytes +
                                         rec.vision.vram_bytes + rec.audio.vram_bytes,
-                    .ram_freed_bytes = pinned_total + rec.host_ram_bytes,
+                    .ram_freed_bytes = pinned_total + rec.host.ram_bytes,
                     .pinned_freed_bytes = pinned_total,
                     .mmu_freed_bytes = vram_mmu,
                 });
@@ -691,7 +694,7 @@ struct MemoryGovernorOps {
                     .rank = eviction_rank(rec.active_config.priority),
                     .parkable = false,
                     .last_active_ns = rec.last_active_ns,
-                    .ram_freed_bytes = rec.host_parked_bytes + pinned_total + rec.host_ram_bytes,
+                    .ram_freed_bytes = rec.host.parked_bytes + pinned_total + rec.host.ram_bytes,
                     .pinned_freed_bytes = pinned_total,
                     .mmu_freed_bytes = vram_mmu,
                 });
@@ -1326,10 +1329,10 @@ VramAccountingSnapshot MemoryGovernorCore::reconcile_vram_accounting(
                 ledger.vram_graphs += rec.vram_graphs_bytes;
             }
             ledger.persistent_used += rec.persistent_scratch_bytes;
-            ledger.pinned_ram += rec.pinned_ram_bytes;
-            ledger.host_parked += rec.host_parked_bytes;
-            ledger.host_mlocked += rec.host_mlocked_bytes;
-            ledger.host_ram += rec.host_ram_bytes;
+            ledger.pinned_ram += rec.host.pinned_ram_bytes;
+            ledger.host_parked += rec.host.parked_bytes;
+            ledger.host_mlocked += rec.host.mlocked_bytes;
+            ledger.host_ram += rec.host.ram_bytes;
         }
         queries.reserve(arenas_.size());
         for (const auto& [id, entry] : arenas_) {

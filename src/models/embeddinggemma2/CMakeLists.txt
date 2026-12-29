@@ -1,5 +1,22 @@
-add_library(warp_pipe_b_embgemma2 STATIC
+add_library(warp_pipe_b_embgemma2_config STATIC
   embgemma2_config.cpp
+)
+target_include_directories(warp_pipe_b_embgemma2_config
+  PUBLIC
+    "${CMAKE_SOURCE_DIR}/include"
+    "${CMAKE_SOURCE_DIR}/src/internal"
+    "${CMAKE_SOURCE_DIR}/src/models"
+  PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_link_libraries(warp_pipe_b_embgemma2_config
+  PUBLIC
+    warp_format
+  PRIVATE
+    nlohmann_json::nlohmann_json
+)
+
+add_library(warp_pipe_b_embgemma2 STATIC
   embgemma2_weights.cu
   embgemma2_kernels.cu
   embgemma2_runner.cu
@@ -29,6 +46,7 @@ target_compile_options(warp_pipe_b_embgemma2 PRIVATE
 )
 target_link_libraries(warp_pipe_b_embgemma2
   PUBLIC
+    warp_pipe_b_embgemma2_config
     warp_pipeline_b_runtime
     warp_gemma4_vit
     warp_usm_conformer

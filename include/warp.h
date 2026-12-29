@@ -543,7 +543,8 @@ typedef struct warp_request_t {
     int32_t thinking_loop_tokens;
     uint32_t score_chunk_size;
     uint32_t score_lm_head_micro_batch;
-    uint32_t embed_dimensions; /* 0 = model default (768), else {128, 256, 512, 768} */
+    uint32_t
+        embed_dimensions; /* 0 uses model default (768); supported MRL dims: 128, 256, 512, or 768. */
 } warp_request_t;
 
 typedef struct __attribute__((aligned(64))) warp_event_t {

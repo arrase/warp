@@ -371,20 +371,15 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk(const scheduler::PrefillR
                                                        uint16_t* d_final_norm_bf16_out,
                                                        bool compute_all_norm_rows,
                                                        cudaStream_t stream) {
-    return forward_prefill_chunk_layers(args, 0, weights_->config().dims.num_hidden_layers, true,
-                                        true, d_final_norm_bf16_out, compute_all_norm_rows, stream);
-}
-
-warp_status_t Gemma4_12bBackend::forward_prefill_chunk_layers(const scheduler::PrefillRunArgs& args,
-                                                              int layer_begin, int layer_end,
-                                                              bool run_embed, bool run_final_norm,
-                                                              uint16_t* d_final_norm_bf16_out,
-                                                              bool compute_all_norm_rows,
-                                                              cudaStream_t stream) {
     if (weights_parked_) {
         return WARP_ERR_BUSY;
     }
     const Gemma4_12bConfig& mc = weights_->config();
+    const int layer_begin = args.layer_range.layer_begin;
+    const int layer_end =
+        (args.layer_range.layer_end < 0) ? mc.dims.num_hidden_layers : args.layer_range.layer_end;
+    const bool run_embed = args.layer_range.run_embed;
+    const bool run_final_norm = args.layer_range.run_final_norm;
     if (args.chunk_len <= 0 || args.chunk_len > max_chunk_tokens_ || args.q_offset < 0 ||
         args.kv_len_after <= 0 || args.kv_len_after > max_context_tokens_ ||
         args.d_token_ids == nullptr || args.d_positions == nullptr || layer_begin < 0 ||
@@ -673,19 +668,15 @@ warp_status_t Gemma4_12bBackend::forward_prefill_chunk_layers(const scheduler::P
 
 warp_status_t Gemma4_12bBackend::forward_decode_batch(const scheduler::DecodeRunArgs& args,
                                                       float* d_logits_out, cudaStream_t stream) {
-    return forward_decode_batch_layers(args, 0, weights_->config().dims.num_hidden_layers, true,
-                                       true, d_logits_out, stream);
-}
-
-warp_status_t Gemma4_12bBackend::forward_decode_batch_layers(const scheduler::DecodeRunArgs& args,
-                                                             int layer_begin, int layer_end,
-                                                             bool run_embed, bool run_final_norm,
-                                                             float* d_logits_out,
-                                                             cudaStream_t stream) {
     if (weights_parked_) {
         return WARP_ERR_BUSY;
     }
     const Gemma4_12bConfig& mc = weights_->config();
+    const int layer_begin = args.layer_range.layer_begin;
+    const int layer_end =
+        (args.layer_range.layer_end < 0) ? mc.dims.num_hidden_layers : args.layer_range.layer_end;
+    const bool run_embed = args.layer_range.run_embed;
+    const bool run_final_norm = args.layer_range.run_final_norm;
     if (args.total_rows <= 0 || args.total_rows > max_decode_rows_ || args.max_kv_len <= 0 ||
         args.max_kv_len > max_context_tokens_ || args.d_token_ids == nullptr ||
         args.d_positions == nullptr || layer_begin < 0 || layer_end < layer_begin ||
@@ -1097,28 +1088,24 @@ warp_status_t Gemma4_12bBackend::reconfigure(const scheduler::SchedulerConfig& n
     return WARP_OK;
 }
 
-scheduler::VisionCapabilities Gemma4_12bBackend::vision_capabilities() const noexcept {
-    return scheduler::VisionCapabilities{
+scheduler::BackendMediaInfo Gemma4_12bBackend::media_info() const noexcept {
+    scheduler::BackendMediaInfo info{};
+    info.capabilities.vision = scheduler::VisionCapabilities{
         .supported = weights_->unified_enabled(),
         .has_weights = weights_->has_unified_weights(),
         .active_mode = weights_->unified_mode(),
     };
-}
-
-scheduler::AudioCapabilities Gemma4_12bBackend::audio_capabilities() const noexcept {
-    return scheduler::AudioCapabilities{
+    info.capabilities.audio = scheduler::AudioCapabilities{
         .supported = weights_->unified_enabled(),
         .has_weights = weights_->has_unified_weights(),
     };
-}
-
-std::vector<std::pair<int32_t, int32_t>>
-Gemma4_12bBackend::suffix_drafter_ignored_token_ranges() const {
-    if (!weights_->unified_enabled()) {
-        return {};
+    if (weights_->unified_enabled()) {
+        const Gemma4_12bUnifiedConfig& uc = weights_->config().unified;
+        info.ignored_token_ranges[0] = {uc.image_token_id, uc.image_token_id};
+        info.ignored_token_ranges[1] = {uc.audio_token_id, uc.audio_token_id};
+        info.ignored_token_range_count = 2U;
     }
-    const Gemma4_12bUnifiedConfig& uc = weights_->config().unified;
-    return {{uc.image_token_id, uc.image_token_id}, {uc.audio_token_id, uc.audio_token_id}};
+    return info;
 }
 
 warp_status_t Gemma4_12bBackend::encode_request_media(
@@ -1410,6 +1397,8 @@ scheduler::BackendAttnGeometry Gemma4_12bBackend::attn_geometry() const noexcept
         .global_attn_config = &weights_->global_attn_cfg(),
         .num_swa_layers = mc.num_swa_layers,
         .num_global_layers = mc.num_global_layers,
+        .num_transformer_layers = mc.dims.num_hidden_layers,
+        .lm_head_vocab_slices = weights_->lm_head_vocab_slices(),
         .final_logit_softcap = mc.final_logit_softcapping,
         .supports_full_resident_graphs = true,
     };

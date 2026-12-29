@@ -15,6 +15,7 @@ use crate::dto::{
     ClassifyResultItemDto, RerankDocumentDto, RerankRequest, RerankResponse, RerankResultDto,
     RerankUsageDto,
 };
+use crate::routes::ActiveRequestGuard;
 use crate::routes::classify::execute_classify_request;
 use crate::routes::embeddings::{embed_text_inputs, validate_embed_dimensions};
 use crate::state::{AppState, LoadedClassifyModel, LoadedEmbedModel, ModelLookupError};
@@ -51,40 +52,6 @@ enum ResolvedRerankPlan {
     },
 }
 
-struct RerankActiveGuard {
-    state: Arc<AppState>,
-    request_start: Instant,
-    recorded: bool,
-}
-
-impl RerankActiveGuard {
-    fn new(state: Arc<AppState>, request_start: Instant) -> Self {
-        state.metrics.inc_active_requests();
-        Self {
-            state,
-            request_start,
-            recorded: false,
-        }
-    }
-
-    fn finish(mut self) {
-        self.state
-            .metrics
-            .record_e2e(self.request_start.elapsed().as_secs_f64());
-        self.recorded = true;
-        self.state.metrics.dec_active_requests();
-    }
-}
-
-impl Drop for RerankActiveGuard {
-    fn drop(&mut self) {
-        if !self.recorded {
-            self.recorded = true;
-            self.state.metrics.dec_active_requests();
-        }
-    }
-}
-
 pub async fn rerank(
     State(state): State<Arc<AppState>>,
     body: Result<Bytes, BytesRejection>,
@@ -116,6 +83,140 @@ fn parse_rerank_mode(raw: Option<&str>) -> Result<RequestedRerankMode, ApiError>
     }
 }
 
+fn resolve_optional_classify_model(
+    state: &AppState,
+    model_id: Option<&str>,
+) -> Result<Option<Arc<LoadedClassifyModel>>, ApiError> {
+    let Some(id) = model_id else {
+        return Ok(None);
+    };
+    if id.trim().is_empty() {
+        return Err(ApiError::bad_request_param(
+            "cross_encoder_model must not be empty",
+            "cross_encoder_model",
+            "invalid_model",
+        ));
+    }
+    state
+        .backend
+        .get_classify_model(id)
+        .map(Some)
+        .map_err(|err| match err {
+            ModelLookupError::NotFound => {
+                ApiError::not_found(format!("Cross-encoder model '{id}' not found"))
+            }
+            ModelLookupError::UnsupportedCapability => ApiError::bad_request_param(
+                format!("Model '{id}' does not support cross-encoder reranking"),
+                "cross_encoder_model",
+                "unsupported_model_capability",
+            ),
+        })
+}
+
+fn resolve_optional_embed_model(
+    state: &AppState,
+    model_id: Option<&str>,
+) -> Result<Option<Arc<LoadedEmbedModel>>, ApiError> {
+    let Some(id) = model_id else {
+        return Ok(None);
+    };
+    if id.trim().is_empty() {
+        return Err(ApiError::bad_request_param(
+            "embed_model must not be empty",
+            "embed_model",
+            "invalid_model",
+        ));
+    }
+    state
+        .backend
+        .get_embed_model(id)
+        .map(Some)
+        .map_err(|err| match err {
+            ModelLookupError::NotFound => {
+                ApiError::not_found(format!("Embedding model '{id}' not found"))
+            }
+            ModelLookupError::UnsupportedCapability => ApiError::bad_request_param(
+                format!("Model '{id}' does not support dense embeddings"),
+                "embed_model",
+                "unsupported_model_capability",
+            ),
+        })
+}
+
+fn validate_cross_encoder_dimensions(dimensions: Option<u32>) -> Result<(), ApiError> {
+    if let Some(d) = dimensions
+        && !EMBED_VALID_DIMENSIONS.contains(&d)
+    {
+        return Err(ApiError::bad_request_param(
+            format!(
+                "invalid dimensions {d}: expected one of {:?}",
+                EMBED_VALID_DIMENSIONS
+            ),
+            "dimensions",
+            "invalid_dimensions",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_dense_dim(requested: Option<u32>, embed: &LoadedEmbedModel) -> Result<u32, ApiError> {
+    let dim = requested.unwrap_or_else(|| DEFAULT_RERANK_DENSE_DIM.min(embed.embedding_dim));
+    validate_embed_dimensions(Some(dim), embed.embedding_dim)
+}
+
+fn resolve_pre_filter_k(requested: Option<usize>, top_n: usize, doc_count: usize) -> usize {
+    requested
+        .unwrap_or_else(|| top_n.saturating_mul(HYBRID_DEFAULT_OVERFETCH_FACTOR))
+        .clamp(top_n, doc_count)
+}
+
+fn missing_rerank_model_error(
+    has_default: bool,
+    not_found_msg: &str,
+    unsupported_msg: String,
+) -> ApiError {
+    if has_default {
+        ApiError::bad_request_param(unsupported_msg, "model", "unsupported_model_capability")
+    } else {
+        ApiError::not_found(not_found_msg)
+    }
+}
+
+fn resolve_auto_rerank_plan(
+    state: &AppState,
+    req: &RerankRequest,
+    primary_embed: Option<Arc<LoadedEmbedModel>>,
+    primary_classify: Option<Arc<LoadedClassifyModel>>,
+    explicit_classify: Option<Arc<LoadedClassifyModel>>,
+    top_n: usize,
+    doc_count: usize,
+) -> Result<ResolvedRerankPlan, ApiError> {
+    if let Some(classify) = primary_classify {
+        validate_cross_encoder_dimensions(req.dimensions)?;
+        return Ok(ResolvedRerankPlan::CrossEncoder { classify });
+    }
+    let embed = primary_embed.ok_or_else(|| {
+        ApiError::bad_request_param(
+            format!("Model '{}' does not support /v1/rerank", req.model),
+            "model",
+            "unsupported_model_capability",
+        )
+    })?;
+    let dimensions = resolve_dense_dim(req.dimensions, &embed)?;
+    let co_classify = explicit_classify.or_else(|| state.backend.find_default_classify_model());
+    if let Some(classify) = co_classify
+        && doc_count > AUTO_HYBRID_DOC_THRESHOLD
+    {
+        return Ok(ResolvedRerankPlan::Hybrid {
+            embed,
+            classify,
+            dimensions,
+            pre_filter_k: resolve_pre_filter_k(req.pre_filter_k, top_n, doc_count),
+        });
+    }
+    Ok(ResolvedRerankPlan::Dense { embed, dimensions })
+}
+
 fn resolve_rerank_plan(
     state: &AppState,
     req: &RerankRequest,
@@ -137,110 +238,33 @@ fn resolve_rerank_plan(
 
     let primary_embed = embed_lookup.ok();
     let primary_classify = classify_lookup.ok();
-
-    let explicit_classify = match req.cross_encoder_model.as_deref() {
-        Some(id) if !id.trim().is_empty() => Some(state.backend.get_classify_model(id).map_err(
-            |err| match err {
-                ModelLookupError::NotFound => {
-                    ApiError::not_found(format!("Cross-encoder model '{id}' not found"))
-                }
-                ModelLookupError::UnsupportedCapability => ApiError::bad_request_param(
-                    format!("Model '{id}' does not support cross-encoder reranking"),
-                    "cross_encoder_model",
-                    "unsupported_model_capability",
-                ),
-            },
-        )?),
-        Some(_) => {
-            return Err(ApiError::bad_request_param(
-                "cross_encoder_model must not be empty",
-                "cross_encoder_model",
-                "invalid_model",
-            ));
-        }
-        None => None,
-    };
-
-    let explicit_embed = match req.embed_model.as_deref() {
-        Some(id) if !id.trim().is_empty() => {
-            Some(state.backend.get_embed_model(id).map_err(|err| match err {
-                ModelLookupError::NotFound => {
-                    ApiError::not_found(format!("Embedding model '{id}' not found"))
-                }
-                ModelLookupError::UnsupportedCapability => ApiError::bad_request_param(
-                    format!("Model '{id}' does not support dense embeddings"),
-                    "embed_model",
-                    "unsupported_model_capability",
-                ),
-            })?)
-        }
-        Some(_) => {
-            return Err(ApiError::bad_request_param(
-                "embed_model must not be empty",
-                "embed_model",
-                "invalid_model",
-            ));
-        }
-        None => None,
-    };
-
-    let default_dense_dim = |embed: &LoadedEmbedModel| -> Result<u32, ApiError> {
-        let dim = req
-            .dimensions
-            .unwrap_or_else(|| DEFAULT_RERANK_DENSE_DIM.min(embed.embedding_dim));
-        validate_embed_dimensions(Some(dim), embed.embedding_dim)
-    };
-
-    let resolve_pre_filter_k = || -> usize {
-        req.pre_filter_k
-            .unwrap_or_else(|| top_n.saturating_mul(HYBRID_DEFAULT_OVERFETCH_FACTOR))
-            .clamp(top_n, doc_count)
-    };
+    let explicit_classify =
+        resolve_optional_classify_model(state, req.cross_encoder_model.as_deref())?;
+    let explicit_embed = resolve_optional_embed_model(state, req.embed_model.as_deref())?;
 
     match requested_mode {
         RequestedRerankMode::Dense => {
             let embed = primary_embed.or(explicit_embed).ok_or_else(|| {
-                if state.backend.find_default_embed_model().is_none() {
-                    ApiError::not_found("dense rerank requires a loaded embedding model")
-                } else {
-                    ApiError::bad_request_param(
-                        format!("Model '{}' does not support dense reranking", req.model),
-                        "model",
-                        "unsupported_model_capability",
-                    )
-                }
+                missing_rerank_model_error(
+                    state.backend.find_default_embed_model().is_some(),
+                    "dense rerank requires a loaded embedding model",
+                    format!("Model '{}' does not support dense reranking", req.model),
+                )
             })?;
-            let dimensions = default_dense_dim(&embed)?;
+            let dimensions = resolve_dense_dim(req.dimensions, &embed)?;
             Ok(ResolvedRerankPlan::Dense { embed, dimensions })
         }
         RequestedRerankMode::CrossEncoder => {
-            if let Some(d) = req.dimensions
-                && !EMBED_VALID_DIMENSIONS.contains(&d)
-            {
-                return Err(ApiError::bad_request_param(
-                    format!(
-                        "invalid dimensions {d}: expected one of {:?}",
-                        EMBED_VALID_DIMENSIONS
-                    ),
-                    "dimensions",
-                    "invalid_dimensions",
-                ));
-            }
+            validate_cross_encoder_dimensions(req.dimensions)?;
             let classify = primary_classify.or(explicit_classify).ok_or_else(|| {
-                if state.backend.find_default_classify_model().is_none() {
-                    ApiError::not_found(
-                        "cross_encoder rerank requires a loaded classify/cross-encoder model",
-                    )
-                } else {
-                    ApiError::bad_request_param(
-                        format!(
-                            "Model '{}' does not support cross_encoder reranking",
-                            req.model
-                        ),
-                        "model",
-                        "unsupported_model_capability",
-                    )
-                }
+                missing_rerank_model_error(
+                    state.backend.find_default_classify_model().is_some(),
+                    "cross_encoder rerank requires a loaded classify/cross-encoder model",
+                    format!(
+                        "Model '{}' does not support cross_encoder reranking",
+                        req.model
+                    ),
+                )
             })?;
             Ok(ResolvedRerankPlan::CrossEncoder { classify })
         }
@@ -259,52 +283,23 @@ fn resolve_rerank_plan(
                         "hybrid rerank requires a loaded classify/cross-encoder model",
                     )
                 })?;
-            let dimensions = default_dense_dim(&embed)?;
+            let dimensions = resolve_dense_dim(req.dimensions, &embed)?;
             Ok(ResolvedRerankPlan::Hybrid {
                 embed,
                 classify,
                 dimensions,
-                pre_filter_k: resolve_pre_filter_k(),
+                pre_filter_k: resolve_pre_filter_k(req.pre_filter_k, top_n, doc_count),
             })
         }
-        RequestedRerankMode::Auto => {
-            if let Some(classify) = primary_classify {
-                if let Some(d) = req.dimensions
-                    && !EMBED_VALID_DIMENSIONS.contains(&d)
-                {
-                    return Err(ApiError::bad_request_param(
-                        format!(
-                            "invalid dimensions {d}: expected one of {:?}",
-                            EMBED_VALID_DIMENSIONS
-                        ),
-                        "dimensions",
-                        "invalid_dimensions",
-                    ));
-                }
-                return Ok(ResolvedRerankPlan::CrossEncoder { classify });
-            }
-            let embed = primary_embed.ok_or_else(|| {
-                ApiError::bad_request_param(
-                    format!("Model '{}' does not support /v1/rerank", req.model),
-                    "model",
-                    "unsupported_model_capability",
-                )
-            })?;
-            let dimensions = default_dense_dim(&embed)?;
-            let co_classify =
-                explicit_classify.or_else(|| state.backend.find_default_classify_model());
-            if let Some(classify) = co_classify
-                && doc_count > AUTO_HYBRID_DOC_THRESHOLD
-            {
-                return Ok(ResolvedRerankPlan::Hybrid {
-                    embed,
-                    classify,
-                    dimensions,
-                    pre_filter_k: resolve_pre_filter_k(),
-                });
-            }
-            Ok(ResolvedRerankPlan::Dense { embed, dimensions })
-        }
+        RequestedRerankMode::Auto => resolve_auto_rerank_plan(
+            state,
+            req,
+            primary_embed,
+            primary_classify,
+            explicit_classify,
+            top_n,
+            doc_count,
+        ),
     }
 }
 
@@ -361,7 +356,7 @@ async fn handle_rerank(
     let requested_mode = parse_rerank_mode(req.mode.as_deref())?;
     let plan = resolve_rerank_plan(&state, &req, requested_mode, top_n, doc_count)?;
 
-    let active_guard = RerankActiveGuard::new(Arc::clone(&state), request_start);
+    let active_guard = ActiveRequestGuard::new(Arc::clone(&state), None, request_start);
     let (first_req_id, external_id) = state.allocate_rerank_id();
 
     let docs: Vec<String> = req

@@ -139,30 +139,7 @@ inline constexpr int kExpectedAudioFeat = 128;
     return true;
 }
 
-[[nodiscard]] Result<bool> parse_text_config(const nlohmann::json& tc, EmbeddingGemma2Config& out) {
-    if (!read_pos_int(tc, "vocab_size", out.vocab_size) ||
-        !read_pos_int(tc, "hidden_size", out.hidden_size) ||
-        !read_pos_int(tc, "intermediate_size", out.intermediate_size) ||
-        !read_pos_int(tc, "embedding_dim", out.embedding_dim) ||
-        !read_pos_int(tc, "num_hidden_layers", out.num_hidden_layers) ||
-        !read_pos_int(tc, "num_attention_heads", out.num_attention_heads) ||
-        !read_pos_int(tc, "num_key_value_heads", out.swa_num_kv_heads) ||
-        !read_pos_int(tc, "head_dim", out.swa_head_dim) ||
-        !read_pos_int(tc, "sliding_window", out.sliding_window) ||
-        !read_pos_int(tc, "max_position_embeddings", out.max_position_embeddings)) {
-        return Result<bool>::failure(
-            "embedding_gemma2 text_config missing required positive geometry fields");
-    }
-    if (!read_pos_int(tc, "hidden_size_per_layer_input", out.hidden_size_per_layer_input)) {
-        out.hidden_size_per_layer_input = out.hidden_size;
-    }
-
-    double eps = 0.0;
-    if (!read_f64(tc, "rms_norm_eps", eps) || eps <= 0.0) {
-        return Result<bool>::failure("embedding_gemma2 text_config missing valid rms_norm_eps");
-    }
-    out.rms_norm_eps = static_cast<float>(eps);
-
+[[nodiscard]] Result<bool> parse_text_rope_params(const nlohmann::json& tc, TextAttnConfig& out) {
     const auto rope_it = tc.find("rope_parameters");
     if (rope_it == tc.end() || !rope_it->is_object()) {
         return Result<bool>::failure("embedding_gemma2 text_config missing rope_parameters");
@@ -180,7 +157,12 @@ inline constexpr int kExpectedAudioFeat = 128;
     }
     out.swa_rope_theta = static_cast<float>(swa_theta);
     out.global_rope_theta = static_cast<float>(full_theta);
+    return Result<bool>::success(true);
+}
 
+[[nodiscard]] Result<bool> parse_text_layer_types(const nlohmann::json& tc,
+                                                  EmbeddingGemma2Config& out, int& swa_count,
+                                                  int& global_count) {
     const auto lt_it = tc.find("layer_types");
     if (lt_it == tc.end() || !lt_it->is_array() ||
         lt_it->size() != static_cast<size_t>(out.num_hidden_layers)) {
@@ -189,8 +171,8 @@ inline constexpr int kExpectedAudioFeat = 128;
 
     out.layers.clear();
     out.layers.reserve(lt_it->size());
-    int swa_count = 0;
-    int global_count = 0;
+    swa_count = 0;
+    global_count = 0;
     for (const nlohmann::json& item : *lt_it) {
         if (!item.is_string()) {
             return Result<bool>::failure("layer_types entry must be a string");
@@ -199,15 +181,15 @@ inline constexpr int kExpectedAudioFeat = 128;
         if (kind == "sliding_attention") {
             out.layers.push_back(TextLayerConfig{
                 .is_global = false,
-                .head_dim = out.swa_head_dim,
-                .num_kv_heads = out.swa_num_kv_heads,
+                .head_dim = out.attn.swa_head_dim,
+                .num_kv_heads = out.attn.swa_num_kv_heads,
             });
             ++swa_count;
         } else if (kind == "full_attention") {
             out.layers.push_back(TextLayerConfig{
                 .is_global = true,
-                .head_dim = out.swa_head_dim,
-                .num_kv_heads = out.swa_num_kv_heads,
+                .head_dim = out.attn.swa_head_dim,
+                .num_kv_heads = out.attn.swa_num_kv_heads,
             });
             ++global_count;
         } else {
@@ -215,50 +197,61 @@ inline constexpr int kExpectedAudioFeat = 128;
                 std::format("unsupported embedding_gemma2 layer_type '{}'", kind));
         }
     }
+    return Result<bool>::success(true);
+}
 
-    if (const auto plc_it = tc.find("per_layer_config"); plc_it != tc.end() && !plc_it->is_null()) {
-        if (!plc_it->is_object()) {
-            return Result<bool>::failure("text_config.per_layer_config must be a JSON object");
+[[nodiscard]] Result<bool> apply_text_layer_override(const nlohmann::json& entry,
+                                                     TextLayerConfig& lc) {
+    if (!entry.is_object()) {
+        return Result<bool>::failure("per_layer_config entry must be an object");
+    }
+    if (entry.contains("head_dim") && !entry["head_dim"].is_null() &&
+        !read_pos_int(entry, "head_dim", lc.head_dim)) {
+        return Result<bool>::failure("invalid per_layer_config.head_dim");
+    }
+    if (entry.contains("num_key_value_heads") && !entry["num_key_value_heads"].is_null() &&
+        !read_pos_int(entry, "num_key_value_heads", lc.num_kv_heads)) {
+        return Result<bool>::failure("invalid per_layer_config.num_key_value_heads");
+    }
+    return Result<bool>::success(true);
+}
+
+[[nodiscard]] Result<bool> parse_text_per_layer_config(const nlohmann::json& tc,
+                                                       EmbeddingGemma2Config& out) {
+    const auto plc_it = tc.find("per_layer_config");
+    if (plc_it == tc.end() || plc_it->is_null()) {
+        return Result<bool>::success(true);
+    }
+    if (!plc_it->is_object()) {
+        return Result<bool>::failure("text_config.per_layer_config must be a JSON object");
+    }
+    for (int l = 0; l < out.num_hidden_layers; ++l) {
+        auto it = plc_it->find(std::format("{:02}", l));
+        if (it == plc_it->end()) {
+            it = plc_it->find(std::to_string(l));
         }
-        for (int l = 0; l < out.num_hidden_layers; ++l) {
-            auto it = plc_it->find(std::format("{:02}", l));
-            if (it == plc_it->end()) {
-                it = plc_it->find(std::to_string(l));
-            }
-            if (it == plc_it->end() || it->is_null()) {
-                continue;
-            }
-            if (!it->is_object()) {
-                return Result<bool>::failure("per_layer_config entry must be an object");
-            }
-            TextLayerConfig& lc = out.layers[static_cast<size_t>(l)];
-            if (it->contains("head_dim") && !(*it)["head_dim"].is_null() &&
-                !read_pos_int(*it, "head_dim", lc.head_dim)) {
-                return Result<bool>::failure("invalid per_layer_config.head_dim");
-            }
-            if (it->contains("num_key_value_heads") && !(*it)["num_key_value_heads"].is_null() &&
-                !read_pos_int(*it, "num_key_value_heads", lc.num_kv_heads)) {
-                return Result<bool>::failure("invalid per_layer_config.num_key_value_heads");
-            }
+        if (it == plc_it->end() || it->is_null()) {
+            continue;
+        }
+        if (auto r = apply_text_layer_override(*it, out.layers[static_cast<size_t>(l)]); !r.ok()) {
+            return r;
         }
     }
+    return Result<bool>::success(true);
+}
 
-    for (const TextLayerConfig& lc : out.layers) {
-        if (lc.is_global) {
-            out.global_head_dim = lc.head_dim;
-            out.global_num_kv_heads = lc.num_kv_heads;
-        }
-    }
-
+[[nodiscard]] Result<bool> validate_text_geometry(const EmbeddingGemma2Config& out, int swa_count,
+                                                  int global_count) {
     if (out.vocab_size != kExpectedVocab || out.hidden_size != kExpectedHidden ||
         out.hidden_size_per_layer_input != kExpectedHiddenPle ||
         out.intermediate_size != kExpectedIntermediate || out.embedding_dim != kExpectedEmbedDim ||
         out.num_hidden_layers != kExpectedLayers || swa_count != kExpectedSwaLayers ||
-        global_count != kExpectedGlobalLayers || out.num_attention_heads != kExpectedHeads ||
-        out.swa_num_kv_heads != kExpectedSwaKvHeads || out.swa_head_dim != kExpectedSwaHeadDim ||
-        out.global_num_kv_heads != kExpectedGlobalKvHeads ||
-        out.global_head_dim != kExpectedGlobalHeadDim ||
-        out.sliding_window != kExpectedSlidingWindow) {
+        global_count != kExpectedGlobalLayers || out.attn.num_attention_heads != kExpectedHeads ||
+        out.attn.swa_num_kv_heads != kExpectedSwaKvHeads ||
+        out.attn.swa_head_dim != kExpectedSwaHeadDim ||
+        out.attn.global_num_kv_heads != kExpectedGlobalKvHeads ||
+        out.attn.global_head_dim != kExpectedGlobalHeadDim ||
+        out.attn.sliding_window != kExpectedSlidingWindow) {
         return Result<bool>::failure(
             "embedding_gemma2 text geometry mismatch against 24L/512H/2048FFN/768D specification");
     }
@@ -272,10 +265,60 @@ inline constexpr int kExpectedAudioFeat = 128;
                 std::format("embedding_gemma2 layer {} head geometry mismatch", l));
         }
     }
+    return Result<bool>::success(true);
+}
+
+[[nodiscard]] Result<bool> parse_text_config(const nlohmann::json& tc, EmbeddingGemma2Config& out) {
+    if (!read_pos_int(tc, "vocab_size", out.vocab_size) ||
+        !read_pos_int(tc, "hidden_size", out.hidden_size) ||
+        !read_pos_int(tc, "intermediate_size", out.intermediate_size) ||
+        !read_pos_int(tc, "embedding_dim", out.embedding_dim) ||
+        !read_pos_int(tc, "num_hidden_layers", out.num_hidden_layers) ||
+        !read_pos_int(tc, "num_attention_heads", out.attn.num_attention_heads) ||
+        !read_pos_int(tc, "num_key_value_heads", out.attn.swa_num_kv_heads) ||
+        !read_pos_int(tc, "head_dim", out.attn.swa_head_dim) ||
+        !read_pos_int(tc, "sliding_window", out.attn.sliding_window) ||
+        !read_pos_int(tc, "max_position_embeddings", out.max_position_embeddings)) {
+        return Result<bool>::failure(
+            "embedding_gemma2 text_config missing required positive geometry fields");
+    }
+    if (!read_pos_int(tc, "hidden_size_per_layer_input", out.hidden_size_per_layer_input)) {
+        out.hidden_size_per_layer_input = out.hidden_size;
+    }
+
+    double eps = 0.0;
+    if (!read_f64(tc, "rms_norm_eps", eps) || eps <= 0.0) {
+        return Result<bool>::failure("embedding_gemma2 text_config missing valid rms_norm_eps");
+    }
+    out.norm.rms_norm_eps = static_cast<float>(eps);
+
+    if (auto r = parse_text_rope_params(tc, out.attn); !r.ok()) {
+        return r;
+    }
+
+    int swa_count = 0;
+    int global_count = 0;
+    if (auto r = parse_text_layer_types(tc, out, swa_count, global_count); !r.ok()) {
+        return r;
+    }
+    if (auto r = parse_text_per_layer_config(tc, out); !r.ok()) {
+        return r;
+    }
+
+    for (const TextLayerConfig& lc : out.layers) {
+        if (lc.is_global) {
+            out.attn.global_head_dim = lc.head_dim;
+            out.attn.global_num_kv_heads = lc.num_kv_heads;
+        }
+    }
+
+    if (auto r = validate_text_geometry(out, swa_count, global_count); !r.ok()) {
+        return r;
+    }
 
     const auto h_f64 = static_cast<double>(out.hidden_size);
-    out.embed_scale = round_f32_to_bf16_as_f32(static_cast<float>(std::sqrt(h_f64)));
-    out.ple_proj_scale = static_cast<float>(1.0 / std::sqrt(h_f64));
+    out.norm.embed_scale = round_f32_to_bf16_as_f32(static_cast<float>(std::sqrt(h_f64)));
+    out.norm.ple_proj_scale = static_cast<float>(1.0 / std::sqrt(h_f64));
     return Result<bool>::success(true);
 }
 
@@ -306,14 +349,15 @@ inline constexpr int kExpectedAudioFeat = 128;
         !read_pos_int(v, "position_embedding_size", out.position_embedding_size) ||
         !read_pos_int(v, "max_soft_tokens", out.max_soft_tokens) ||
         !read_pos_int(v, "vision_out_dim", out.vision_out_dim) ||
-        !read_i32(v, "boi_token_id", out.boi_token_id) ||
-        !read_i32(v, "image_token_id", out.image_token_id) ||
-        !read_i32(v, "eoi_token_id", out.eoi_token_id) || !read_f64(v, "rope_theta", rope_theta) ||
-        !read_f64(v, "rms_norm_eps", eps) || !read_bool(v, "standardize", out.standardize) ||
+        !read_i32(v, "boi_token_id", out.tokens.boi_token_id) ||
+        !read_i32(v, "image_token_id", out.tokens.image_token_id) ||
+        !read_i32(v, "eoi_token_id", out.tokens.eoi_token_id) ||
+        !read_f64(v, "rope_theta", rope_theta) || !read_f64(v, "rms_norm_eps", eps) ||
+        !read_bool(v, "standardize", out.standardize) ||
         !read_bool(v, "use_clipped_linears", use_clipped) ||
         !read_bool(v, "fused_projections", fused) ||
-        !read_u64(v, "non_layer_bytes", out.non_layer_bytes) ||
-        !read_u64(v, "max_layer_bytes", out.max_layer_bytes)) {
+        !read_u64(v, "non_layer_bytes", out.slabs.non_layer_bytes) ||
+        !read_u64(v, "max_layer_bytes", out.slabs.max_layer_bytes)) {
         return Result<bool>::failure("embedding_gemma2 vision_config missing required fields");
     }
 
@@ -328,8 +372,9 @@ inline constexpr int kExpectedAudioFeat = 128;
     }
 
     if (!read_u64_array(v, "layer_offsets", static_cast<size_t>(out.num_layers),
-                        out.layer_offsets) ||
-        !read_u64_array(v, "layer_sizes", static_cast<size_t>(out.num_layers), out.layer_sizes)) {
+                        out.slabs.layer_offsets) ||
+        !read_u64_array(v, "layer_sizes", static_cast<size_t>(out.num_layers),
+                        out.slabs.layer_sizes)) {
         return Result<bool>::failure(
             "embedding_gemma2 vision_config missing 16-entry layer_offsets/layer_sizes");
     }
@@ -365,22 +410,22 @@ inline constexpr int kExpectedAudioFeat = 128;
         !read_pos_int(a, "intermediate_size", out.intermediate_size) ||
         !read_pos_int(a, "output_proj_dims", out.output_proj_dims) ||
         !read_pos_int(a, "audio_out_dim", out.audio_out_dim) ||
-        !read_pos_int(a, "feature_size", out.feature_size) ||
-        !read_pos_int(a, "conv_kernel_size", out.conv_kernel_size) ||
-        !read_pos_int(a, "attention_chunk_size", out.attention_chunk_size) ||
-        !read_pos_int(a, "attention_context_left", out.attention_context_left) ||
-        !read_non_neg_int(a, "attention_context_right", out.attention_context_right) ||
-        !read_pos_int(a, "max_soft_tokens", out.max_soft_tokens) ||
-        !read_i32(a, "boa_token_id", out.boa_token_id) ||
-        !read_i32(a, "audio_token_id", out.audio_token_id) ||
-        !read_i32(a, "eoa_token_id", out.eoa_token_id) ||
+        !read_pos_int(a, "feature_size", out.dsp.feature_size) ||
+        !read_pos_int(a, "conv_kernel_size", out.dsp.conv_kernel_size) ||
+        !read_pos_int(a, "attention_chunk_size", out.attn.chunk_size) ||
+        !read_pos_int(a, "attention_context_left", out.attn.context_left) ||
+        !read_non_neg_int(a, "attention_context_right", out.attn.context_right) ||
+        !read_pos_int(a, "max_soft_tokens", out.dsp.max_soft_tokens) ||
+        !read_i32(a, "boa_token_id", out.tokens.boa_token_id) ||
+        !read_i32(a, "audio_token_id", out.tokens.audio_token_id) ||
+        !read_i32(a, "eoa_token_id", out.tokens.eoa_token_id) ||
         !read_f64(a, "attention_logit_cap", logit_cap) ||
         !read_f64(a, "attention_invalid_logits_value", invalid_val) ||
         !read_f64(a, "gradient_clipping", grad_clip) ||
         !read_f64(a, "residual_weight", res_weight) || !read_f64(a, "rms_norm_eps", eps) ||
         !read_bool(a, "use_clipped_linears", use_clipped) ||
-        !read_u64(a, "non_layer_bytes", out.non_layer_bytes) ||
-        !read_u64(a, "max_layer_bytes", out.max_layer_bytes)) {
+        !read_u64(a, "non_layer_bytes", out.slabs.non_layer_bytes) ||
+        !read_u64(a, "max_layer_bytes", out.slabs.max_layer_bytes)) {
         return Result<bool>::failure("embedding_gemma2 audio_config missing required fields");
     }
 
@@ -389,36 +434,63 @@ inline constexpr int kExpectedAudioFeat = 128;
         !(*sc_it)[0].is_number_integer() || !(*sc_it)[1].is_number_integer()) {
         return Result<bool>::failure("audio_config missing 2-element subsampling_conv_channels");
     }
-    out.subsampling_c0 = (*sc_it)[0].get<int>();
-    out.subsampling_c1 = (*sc_it)[1].get<int>();
+    out.dsp.subsampling_c0 = (*sc_it)[0].get<int>();
+    out.dsp.subsampling_c1 = (*sc_it)[1].get<int>();
 
     if (out.num_layers != kExpectedAudioLayers || out.hidden_size != kExpectedAudioHidden ||
         out.num_heads != kExpectedAudioHeads || out.head_dim != kExpectedAudioHeadDim ||
         out.intermediate_size != kExpectedAudioFfn ||
         out.output_proj_dims != kExpectedAudioOutProj || out.audio_out_dim != text_hidden ||
-        out.feature_size != kExpectedAudioFeat || out.subsampling_c0 != kExpectedAudioSubC0 ||
-        out.subsampling_c1 != kExpectedAudioSubC1 || out.conv_kernel_size != kExpectedAudioConvK ||
-        out.attention_chunk_size != kExpectedAudioChunk ||
-        out.attention_context_left != kExpectedAudioCtxLeft ||
-        out.attention_context_right != kExpectedAudioCtxRight || logit_cap <= 0.0 ||
-        grad_clip <= 0.0 || res_weight <= 0.0 || eps <= 0.0 || !use_clipped) {
+        out.dsp.feature_size != kExpectedAudioFeat ||
+        out.dsp.subsampling_c0 != kExpectedAudioSubC0 ||
+        out.dsp.subsampling_c1 != kExpectedAudioSubC1 ||
+        out.dsp.conv_kernel_size != kExpectedAudioConvK ||
+        out.attn.chunk_size != kExpectedAudioChunk ||
+        out.attn.context_left != kExpectedAudioCtxLeft ||
+        out.attn.context_right != kExpectedAudioCtxRight || logit_cap <= 0.0 || grad_clip <= 0.0 ||
+        res_weight <= 0.0 || eps <= 0.0 || !use_clipped) {
         return Result<bool>::failure(
             "embedding_gemma2 audio_config geometry mismatch against 12L USM Conformer");
     }
 
     if (!read_u64_array(a, "layer_offsets", static_cast<size_t>(out.num_layers),
-                        out.layer_offsets) ||
-        !read_u64_array(a, "layer_sizes", static_cast<size_t>(out.num_layers), out.layer_sizes)) {
+                        out.slabs.layer_offsets) ||
+        !read_u64_array(a, "layer_sizes", static_cast<size_t>(out.num_layers),
+                        out.slabs.layer_sizes)) {
         return Result<bool>::failure(
             "embedding_gemma2 audio_config missing 12-entry layer_offsets/layer_sizes");
     }
 
-    out.attention_logit_cap = static_cast<float>(logit_cap);
-    out.attention_invalid_logits_value = static_cast<float>(invalid_val);
-    out.gradient_clipping = static_cast<float>(grad_clip);
-    out.residual_weight = static_cast<float>(res_weight);
-    out.rms_norm_eps = static_cast<float>(eps);
+    out.attn.logit_cap = static_cast<float>(logit_cap);
+    out.attn.invalid_logits_value = static_cast<float>(invalid_val);
+    out.attn.gradient_clipping = static_cast<float>(grad_clip);
+    out.attn.residual_weight = static_cast<float>(res_weight);
+    out.attn.rms_norm_eps = static_cast<float>(eps);
     out.present = true;
+    return Result<bool>::success(true);
+}
+
+[[nodiscard]] Result<bool> parse_variant_codec(const nlohmann::json& meta,
+                                               EmbeddingGemma2LinearPrecision& out) {
+    using enum EmbeddingGemma2LinearPrecision;
+    const auto vc_it = meta.find("variant_codec");
+    if (vc_it == meta.end() || vc_it->is_null()) {
+        return Result<bool>::success(true);
+    }
+    if (!vc_it->is_string()) {
+        return Result<bool>::failure(".warp meta variant_codec must be a string");
+    }
+    const std::string_view vc = vc_it->get_ref<const std::string&>();
+    if (vc == "bf16") {
+        out = BF16;
+    } else if (vc == "fp8") {
+        out = FP8;
+    } else if (vc == "mxfp8") {
+        out = MXFP8;
+    } else {
+        return Result<bool>::failure(
+            std::format("unsupported embedding_gemma2 variant_codec '{}'", vc));
+    }
     return Result<bool>::success(true);
 }
 
@@ -430,8 +502,8 @@ Result<EmbeddingGemma2Config> parse_embedding_gemma2_config(std::string_view met
         return Result<EmbeddingGemma2Config>::failure("failed to parse .warp meta JSON object");
     }
 
-    const auto arch_it = meta.find("arch");
-    if (arch_it == meta.end() || !arch_it->is_string() ||
+    if (const auto arch_it = meta.find("arch");
+        arch_it == meta.end() || !arch_it->is_string() ||
         arch_it->get_ref<const std::string&>() != "embedding_gemma2") {
         return Result<EmbeddingGemma2Config>::failure(".warp meta arch must be 'embedding_gemma2'");
     }
@@ -443,22 +515,8 @@ Result<EmbeddingGemma2Config> parse_embedding_gemma2_config(std::string_view met
         out.model_id = "embeddinggemma-2:latest";
     }
 
-    if (const auto vc_it = meta.find("variant_codec"); vc_it != meta.end() && !vc_it->is_null()) {
-        if (!vc_it->is_string()) {
-            return Result<EmbeddingGemma2Config>::failure(
-                ".warp meta variant_codec must be a string");
-        }
-        const std::string_view vc = vc_it->get_ref<const std::string&>();
-        if (vc == "bf16") {
-            out.linear_precision = EmbeddingGemma2LinearPrecision::BF16;
-        } else if (vc == "fp8") {
-            out.linear_precision = EmbeddingGemma2LinearPrecision::FP8;
-        } else if (vc == "mxfp8") {
-            out.linear_precision = EmbeddingGemma2LinearPrecision::MXFP8;
-        } else {
-            return Result<EmbeddingGemma2Config>::failure(
-                std::format("unsupported embedding_gemma2 variant_codec '{}'", vc));
-        }
+    if (auto r = parse_variant_codec(meta, out.linear_precision); !r.ok()) {
+        return Result<EmbeddingGemma2Config>::failure(std::move(r.error));
     }
 
     const auto hf_it = meta.find("hf_config");

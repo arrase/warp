@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -25,6 +25,8 @@ from warp_golden.package import (
 from warp_golden.vision_oracle import (
     _default_revision_from_path,
     _load_prefixed_state_dict,
+    _make_input_hook_for,
+    _make_output_hook_for,
     _resolve_torch_device_for,
     resolve_hf_cache_snapshot,
 )
@@ -394,31 +396,6 @@ def _direct_48x48x3_bf16_and_pos(rgb8: np.ndarray) -> tuple[torch.Tensor, torch.
     return patches_bf16, positions
 
 
-def _make_output_hook(
-    captured: dict[str, torch.Tensor],
-    key: str,
-) -> Callable[[torch.nn.Module, tuple[object, ...], torch.Tensor | tuple[object, ...]], None]:
-    def _fn(_mod: torch.nn.Module, _inp: tuple[object, ...], out: torch.Tensor | tuple[object, ...]) -> None:
-        raw: object = out[0] if isinstance(out, tuple) and out else out
-        if not isinstance(raw, _TORCH.Tensor):
-            raise GoldenError(f"unexpected non-tensor hook output for '{key}'")
-        captured[key] = raw.detach()
-
-    return _fn
-
-
-def _make_input_hook(
-    captured: dict[str, torch.Tensor],
-    key: str,
-) -> Callable[[torch.nn.Module, tuple[object, ...]], None]:
-    def _fn(_mod: torch.nn.Module, inp: tuple[object, ...]) -> None:
-        if not inp or not isinstance(inp[0], _TORCH.Tensor):
-            raise GoldenError(f"unexpected non-tensor hook input for '{key}'")
-        captured[key] = inp[0].detach()
-
-    return _fn
-
-
 def _capture_vision_case(
     img_processor: Gemma4UnifiedImageProcessor,
     embed_vision: Gemma4UnifiedVisionEmbedder,
@@ -448,14 +425,15 @@ def _capture_vision_case(
         raise GoldenError("HF merged image_position_ids mismatch direct (x, y) grid coordinates")
 
     captured: dict[str, torch.Tensor] = {}
+    tensor_cls = _TORCH.Tensor
     handles: list[RemovableHandle] = [
-        embed_vision.patch_ln1.register_forward_hook(_make_output_hook(captured, "after_ln1")),
-        embed_vision.patch_dense.register_forward_hook(_make_output_hook(captured, "after_dense")),
-        embed_vision.patch_ln2.register_forward_hook(_make_output_hook(captured, "after_ln2")),
-        embed_vision.pos_norm.register_forward_pre_hook(_make_input_hook(captured, "after_add_pos")),
-        embed_vision.pos_norm.register_forward_hook(_make_output_hook(captured, "after_pos_norm")),
+        embed_vision.patch_ln1.register_forward_hook(_make_output_hook_for(captured, "after_ln1", tensor_cls)),
+        embed_vision.patch_dense.register_forward_hook(_make_output_hook_for(captured, "after_dense", tensor_cls)),
+        embed_vision.patch_ln2.register_forward_hook(_make_output_hook_for(captured, "after_ln2", tensor_cls)),
+        embed_vision.pos_norm.register_forward_pre_hook(_make_input_hook_for(captured, "after_add_pos", tensor_cls)),
+        embed_vision.pos_norm.register_forward_hook(_make_output_hook_for(captured, "after_pos_norm", tensor_cls)),
         embed_vision.multimodal_embedder.embedding_pre_projection_norm.register_forward_hook(
-            _make_output_hook(captured, "after_rmsnorm")
+            _make_output_hook_for(captured, "after_rmsnorm", tensor_cls)
         ),
     ]
 
@@ -510,7 +488,7 @@ def _capture_audio_case(
 
     captured: dict[str, torch.Tensor] = {}
     handle: RemovableHandle = embed_audio.embedding_pre_projection_norm.register_forward_hook(
-        _make_output_hook(captured, "after_rmsnorm")
+        _make_output_hook_for(captured, "after_rmsnorm", _TORCH.Tensor)
     )
     try:
         with _TORCH.inference_mode():

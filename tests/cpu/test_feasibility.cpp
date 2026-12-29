@@ -75,9 +75,9 @@ constexpr uint64_t gib(uint64_t n) noexcept {
     s.kv.global_k_eq_v = true;
     s.kv.global_rotary_pairs = 64U;
     s.default_max_batch = 4U;
-    s.vram_weights_bytes = 7172259840ULL;           // 6.680 GiB
-    s.vram_weights_tied_bf16_bytes = 8147435520ULL; // 7.588 GiB
-    s.pinned_embed_bytes = 2013265920ULL;           // 1.875 GiB
+    s.weights.vram_bytes = 7172259840ULL;           // 6.680 GiB
+    s.weights.vram_tied_bf16_bytes = 8147435520ULL; // 7.588 GiB
+    s.weights.pinned_embed_bytes = 2013265920ULL;   // 1.875 GiB
     return s;
 }
 
@@ -102,7 +102,7 @@ constexpr uint64_t gib(uint64_t n) noexcept {
     s.gdn.head_dim = 128U;
     s.gdn.conv_kernel = 4U;
     s.default_max_batch = 2U;
-    s.vram_weights_bytes = align_up_u64(mib(4400ULL), kVmmPageBytes);
+    s.weights.vram_bytes = align_up_u64(mib(4400ULL), kVmmPageBytes);
     return s;
 }
 
@@ -371,9 +371,9 @@ TEST(FeasibilityInspectTest, SafetensorsDirectoryReadoutFastPathAndNonReadout) {
     EXPECT_FALSE(spec.has_kv_cache());
     EXPECT_FALSE(spec.has_gdn_state());
     EXPECT_EQ(spec.default_priority, WARP_MODEL_PRIORITY_P0_SYSTEM1);
-    EXPECT_EQ(spec.pinned_embed_bytes, align_up_u64(8192ULL, kPageAlign4K));
+    EXPECT_EQ(spec.weights.pinned_embed_bytes, align_up_u64(8192ULL, kPageAlign4K));
     // Visual, MTP, and lm_head excluded; only layers.0 (65536) + readout (4096) aligned up to 2 MiB.
-    EXPECT_EQ(spec.vram_weights_bytes, kVmmPageBytes);
+    EXPECT_EQ(spec.weights.vram_bytes, kVmmPageBytes);
     EXPECT_EQ(spec.kv.global_layers, 8U);
     EXPECT_EQ(spec.gdn.layers, 24U);
     EXPECT_EQ(spec.kv.global_rotary_pairs, 32U);
@@ -396,7 +396,7 @@ TEST(FeasibilityInspectTest, SafetensorsDirectoryReadoutFastPathAndNonReadout) {
     EXPECT_EQ(f.feasible, 1U);
     EXPECT_EQ(f.vram_kv_budget_bytes, 0ULL);
     EXPECT_EQ(f.vram_gdn_bytes, 0ULL);
-    EXPECT_EQ(f.pinned_ram_bytes, spec.pinned_embed_bytes + kPageAlign4K);
+    EXPECT_EQ(f.pinned_ram_bytes, spec.weights.pinned_embed_bytes + kPageAlign4K);
 
     // Quantized .warp metadata for the same geometry adds (24*3 + 8*4 + 1) * 256 = 26880 B
     // FP8 device scales, and round-trips through warp_feasibility_model_spec_t unchanged in ABI.
@@ -572,9 +572,9 @@ TEST(FeasibilityGateDTest, GoldenWarpFilesExactZeroDriftAndSubMillisecondBenchma
     if (std::filesystem::is_regular_file(p_gemma_mxfp8)) {
         const auto s = ModelFootprintSpec::from_path(p_gemma_mxfp8);
         ASSERT_TRUE(s.ok());
-        EXPECT_EQ(s.value->vram_weights_bytes, 7172259840ULL);
-        EXPECT_EQ(s.value->pinned_embed_bytes, 2013265920ULL);
-        EXPECT_EQ(s.value->vram_weights_tied_bf16_bytes, 8147435520ULL);
+        EXPECT_EQ(s.value->weights.vram_bytes, 7172259840ULL);
+        EXPECT_EQ(s.value->weights.pinned_embed_bytes, 2013265920ULL);
+        EXPECT_EQ(s.value->weights.vram_tied_bf16_bytes, 8147435520ULL);
         EXPECT_EQ(s.value->effective_vram_weights_bytes(WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD),
                   8147435520ULL);
         EXPECT_EQ(s.value->effective_pinned_embed_bytes(WARP_MODEL_FLAG_FORCE_TIED_BF16_LM_HEAD),
@@ -584,22 +584,22 @@ TEST(FeasibilityGateDTest, GoldenWarpFilesExactZeroDriftAndSubMillisecondBenchma
     if (std::filesystem::is_regular_file(p_gemma_tied)) {
         const auto s = ModelFootprintSpec::from_path(p_gemma_tied);
         ASSERT_TRUE(s.ok());
-        EXPECT_EQ(s.value->vram_weights_bytes, 8147435520ULL);
-        EXPECT_EQ(s.value->pinned_embed_bytes, 0ULL);
+        EXPECT_EQ(s.value->weights.vram_bytes, 8147435520ULL);
+        EXPECT_EQ(s.value->weights.pinned_embed_bytes, 0ULL);
         bench_file(p_gemma_tied, "gemma4:12b-it-qat.warp");
     }
     if (std::filesystem::is_regular_file(p_pplx)) {
         const auto s = ModelFootprintSpec::from_path(p_pplx);
         ASSERT_TRUE(s.ok());
-        EXPECT_EQ(s.value->vram_weights_bytes, 2585788416ULL);
-        EXPECT_EQ(s.value->pinned_embed_bytes, 1271398400ULL);
+        EXPECT_EQ(s.value->weights.vram_bytes, 2585788416ULL);
+        EXPECT_EQ(s.value->weights.pinned_embed_bytes, 1271398400ULL);
         EXPECT_TRUE(s.value->stateless_readout);
         EXPECT_TRUE(s.value->uses_quantized_scales);
         EXPECT_EQ(s.value->default_priority, WARP_MODEL_PRIORITY_P0_SYSTEM1);
         EXPECT_EQ(MemoryGovernorCore::estimate_pinned_staging_bytes(*s.value, 1U, 32768U, 512U),
                   kPageAlign4K);
         const warp_feasibility_t pf = MemoryGovernorCore::evaluate_feasibility(*s.value, b16);
-        EXPECT_EQ(pf.pinned_ram_bytes, s.value->pinned_embed_bytes + kPageAlign4K);
+        EXPECT_EQ(pf.pinned_ram_bytes, s.value->weights.pinned_embed_bytes + kPageAlign4K);
         bench_file(p_pplx, "pplx-decider:4b.warp");
     }
 }
@@ -702,23 +702,23 @@ TEST(FeasibilityRamParkedTest, ContextValidationMemlockSoftDegradationAndRetaine
     const uint64_t expected_staging =
         MemoryGovernorCore::estimate_pinned_staging_bytes(gemma, 2U, 32768U, 512U);
     EXPECT_GT(expected_staging, 0ULL);
-    b.host.rlimit_memlock_remaining_bytes = gemma.vram_weights_bytes;
+    b.host.rlimit_memlock_remaining_bytes = gemma.weights.vram_bytes;
     const warp_feasibility_t mlock_f = MemoryGovernorCore::evaluate_feasibility(gemma, b, &cfg);
     EXPECT_EQ(mlock_f.feasible, 1U);
     EXPECT_EQ(mlock_f.vram_weights_bytes, 0ULL);
-    EXPECT_EQ(mlock_f.host_mlocked_bytes, gemma.vram_weights_bytes);
-    EXPECT_EQ(mlock_f.host_ram_bytes, gemma.host_ram_bytes);
-    EXPECT_EQ(mlock_f.pinned_ram_bytes, gemma.pinned_embed_bytes + expected_staging);
+    EXPECT_EQ(mlock_f.host_mlocked_bytes, gemma.weights.vram_bytes);
+    EXPECT_EQ(mlock_f.host_ram_bytes, gemma.weights.host_ram_bytes);
+    EXPECT_EQ(mlock_f.pinned_ram_bytes, gemma.weights.pinned_embed_bytes + expected_staging);
     EXPECT_EQ(mlock_f.vram_mmu_overhead_bytes,
-              pinned_mmu_vram_overhead_bytes(gemma.pinned_embed_bytes + expected_staging));
+              pinned_mmu_vram_overhead_bytes(gemma.weights.pinned_embed_bytes + expected_staging));
 
     // 3. RLIMIT_MEMLOCK below weights_vram matches HostPinnedBudgetTracker::reserve_mlocked
     //    all-or-nothing soft degradation: 0 B mlocked, full weights_vram in host_ram_bytes.
-    b.host.rlimit_memlock_remaining_bytes = gemma.vram_weights_bytes - kPageAlign4K;
+    b.host.rlimit_memlock_remaining_bytes = gemma.weights.vram_bytes - kPageAlign4K;
     const warp_feasibility_t degraded_f = MemoryGovernorCore::evaluate_feasibility(gemma, b, &cfg);
     EXPECT_EQ(degraded_f.feasible, 1U);
     EXPECT_EQ(degraded_f.host_mlocked_bytes, 0ULL);
-    EXPECT_EQ(degraded_f.host_ram_bytes, gemma.host_ram_bytes + gemma.vram_weights_bytes);
+    EXPECT_EQ(degraded_f.host_ram_bytes, gemma.weights.host_ram_bytes + gemma.weights.vram_bytes);
     EXPECT_EQ(degraded_f.ram_deficit_bytes, 0ULL);
 
     // 4. Retained persistent scratch overflow is caught even for RAM_PARKED.
@@ -780,7 +780,7 @@ TEST(FeasibilityCodecAndSpeculativeTest, CodecAwarePersistentScratchAndPinnedSta
     s.kv.global_k_eq_v = true;
     s.kv.global_rotary_pairs = 256U;
     s.default_max_batch = 4U;
-    s.vram_weights_bytes = align_up_u64(mib(2336ULL), kVmmPageBytes); // 2.28 GiB fixed base
+    s.weights.vram_bytes = align_up_u64(mib(2336ULL), kVmmPageBytes); // 2.28 GiB fixed base
     s.moe.layers = 30U;
     s.moe.num_experts = 128U;
     s.moe.blob_stride_bytes = 3346432ULL; // 817 * 4096 B
@@ -805,7 +805,7 @@ TEST(FeasibilityElasticMoETest, SixteenGHybridElasticTwentyFourToNinetySixGFullR
     const warp_feasibility_t f16 = MemoryGovernorCore::evaluate_feasibility(moe, b16, &cfg);
     EXPECT_EQ(f16.feasible, 1U);
     EXPECT_EQ(f16.recommended_profile, static_cast<uint32_t>(WARP_PROFILE_HYBRID_ELASTIC));
-    EXPECT_EQ(f16.vram_weights_bytes, moe.vram_weights_bytes);
+    EXPECT_EQ(f16.vram_weights_bytes, moe.weights.vram_bytes);
     EXPECT_EQ(f16.vram_moe_budget_bytes % kVmmPageBytes, 0ULL);
     EXPECT_GE(f16.vram_moe_budget_bytes, static_cast<uint64_t>(8.15 * static_cast<double>(kGiB)));
     EXPECT_LE(f16.vram_moe_budget_bytes, static_cast<uint64_t>(8.95 * static_cast<double>(kGiB)));
@@ -885,7 +885,7 @@ TEST(FeasibilityElasticMoETest, SixteenGHybridElasticTwentyFourToNinetySixGFullR
     const warp_feasibility_t f_park = MemoryGovernorCore::evaluate_feasibility(moe, b16, &park_cfg);
     EXPECT_EQ(f_park.feasible, 1U);
     EXPECT_EQ(f_park.vram_moe_budget_bytes, 0ULL);
-    EXPECT_EQ(f_park.host_mlocked_bytes, moe.vram_weights_bytes);
+    EXPECT_EQ(f_park.host_mlocked_bytes, moe.weights.vram_bytes);
     EXPECT_GE(f_park.pinned_ram_bytes, moe.moe.vram_experts_bytes);
 
     // 6. C-ABI round-trip preserves all 4 MoE spec fields.
@@ -961,7 +961,7 @@ TEST(FeasibilityElasticMoETest, AutoMoeTightPinnedHostRecommendsFullResidentAndB
     ASSERT_GT(gdn_b4, gdn_b1 + mib(128ULL));
 
     const uint64_t arena_target_bytes =
-        moe_gdn.vram_weights_bytes + moe_gdn.moe.vram_experts_bytes + gdn_b1 + mib(128ULL);
+        moe_gdn.weights.vram_bytes + moe_gdn.moe.vram_experts_bytes + gdn_b1 + mib(128ULL);
     const uint64_t overhead_mib = 732ULL;
     const uint64_t usable_mib = (arena_target_bytes / kMiB) + overhead_mib;
     const BudgetSnapshot b_b1_only = make_budget(usable_mib, overhead_mib, 48ULL, 8ULL);
@@ -1148,7 +1148,7 @@ TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesO
               WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY);
 
     const ModelFootprintSpec rt = ModelFootprintSpec::from_c(c_spec);
-    EXPECT_EQ(rt.vram_drafter_bytes, c_spec.vram_drafter_bytes);
+    EXPECT_EQ(rt.weights.vram_drafter_bytes, c_spec.vram_drafter_bytes);
     EXPECT_EQ(rt.vision.bytes, c_spec.vision_bytes);
     EXPECT_EQ(rt.vision.encoder_borrow_pages, c_spec.vision_encoder_borrow_pages);
     EXPECT_EQ(rt.to_c().vram_drafter_bytes, c_spec.vram_drafter_bytes);
@@ -1165,7 +1165,7 @@ TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesO
             static_cast<uint32_t>(WarpArchId::GEMMA4_UNIFIED), suffix_meta.dump());
         ASSERT_TRUE(s_res.ok()) << s_res.error;
         EXPECT_EQ(s_res.value->supported_speculative_mask, WARP_SPEC_MASK_SUFFIX_ONLY);
-        EXPECT_EQ(s_res.value->vram_drafter_bytes, 0ULL);
+        EXPECT_EQ(s_res.value->weights.vram_drafter_bytes, 0ULL);
         EXPECT_EQ(
             *MemoryGovernorCore::validate_speculative(*s_res.value, WARP_SPECULATIVE_AUTO).value,
             WARP_SPECULATIVE_SUFFIX_ONLY);
@@ -1176,7 +1176,7 @@ TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesO
     // Dense 12B + 348 MiB MTP drafter: charged ONLY when resolved_spec == WARP_SPECULATIVE_ENABLED.
     ModelFootprintSpec gemma = make_gemma4_spec();
     gemma.supported_speculative_mask = WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY;
-    gemma.vram_drafter_bytes = mib(348ULL);
+    gemma.weights.vram_drafter_bytes = mib(348ULL);
 
     const BudgetSnapshot b16 = make_budget(14856ULL, 732ULL, 48ULL, 24ULL);
     warp_model_config_t cfg{};
@@ -1198,12 +1198,13 @@ TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesO
     EXPECT_EQ(f_suf.feasible, 1U);
     EXPECT_EQ(f_on.feasible, 1U);
     EXPECT_EQ(f_auto.feasible, 1U);
-    EXPECT_EQ(f_off.vram_weights_bytes, gemma.vram_weights_bytes);
-    EXPECT_EQ(f_suf.vram_weights_bytes, gemma.vram_weights_bytes);
-    EXPECT_EQ(f_on.vram_weights_bytes, gemma.vram_weights_bytes + gemma.vram_drafter_bytes);
-    EXPECT_EQ(f_auto.vram_weights_bytes, gemma.vram_weights_bytes + gemma.vram_drafter_bytes);
+    EXPECT_EQ(f_off.vram_weights_bytes, gemma.weights.vram_bytes);
+    EXPECT_EQ(f_suf.vram_weights_bytes, gemma.weights.vram_bytes);
+    EXPECT_EQ(f_on.vram_weights_bytes, gemma.weights.vram_bytes + gemma.weights.vram_drafter_bytes);
+    EXPECT_EQ(f_auto.vram_weights_bytes,
+              gemma.weights.vram_bytes + gemma.weights.vram_drafter_bytes);
     EXPECT_EQ(f_on.vram_total_required_bytes,
-              f_off.vram_total_required_bytes + gemma.vram_drafter_bytes);
+              f_off.vram_total_required_bytes + gemma.weights.vram_drafter_bytes);
     EXPECT_EQ(f_suf.vram_total_required_bytes, f_off.vram_total_required_bytes);
 
     // Tight VRAM boundary: fits without drafter (DISABLED/SUFFIX_ONLY), fails with ENABLED/AUTO.
@@ -1229,14 +1230,14 @@ TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesO
         MemoryGovernorCore::evaluate_feasibility(gemma, b16, &park_cfg);
     park_cfg.speculative = WARP_SPECULATIVE_ENABLED;
     const warp_feasibility_t p_on = MemoryGovernorCore::evaluate_feasibility(gemma, b16, &park_cfg);
-    EXPECT_EQ(p_off.host_mlocked_bytes, gemma.vram_weights_bytes);
-    EXPECT_EQ(p_on.host_mlocked_bytes, gemma.vram_weights_bytes + gemma.vram_drafter_bytes);
+    EXPECT_EQ(p_off.host_mlocked_bytes, gemma.weights.vram_bytes);
+    EXPECT_EQ(p_on.host_mlocked_bytes, gemma.weights.vram_bytes + gemma.weights.vram_drafter_bytes);
 
     // Elastic 26B MoE + 348 MiB MTP drafter on 16 GB: VA_MoE shrinks by drafter bytes when
     // ENABLED, stays unchanged when DISABLED/SUFFIX_ONLY, and matches binary-search oracle!
     ModelFootprintSpec moe = make_elastic_moe_26b_spec();
     moe.supported_speculative_mask = WARP_SPEC_MASK_ENABLED | WARP_SPEC_MASK_SUFFIX_ONLY;
-    moe.vram_drafter_bytes = mib(348ULL);
+    moe.weights.vram_drafter_bytes = mib(348ULL);
 
     cfg.speculative = WARP_SPECULATIVE_DISABLED;
     const warp_feasibility_t m_off = MemoryGovernorCore::evaluate_feasibility(moe, b16, &cfg);
@@ -1244,8 +1245,9 @@ TEST(FeasibilityDrafterMtpTest, InspectsDrafterExcludesUnknownAlign2MAndChargesO
     const warp_feasibility_t m_on = MemoryGovernorCore::evaluate_feasibility(moe, b16, &cfg);
     EXPECT_EQ(m_off.feasible, 1U);
     EXPECT_EQ(m_on.feasible, 1U);
-    EXPECT_EQ(m_on.vram_weights_bytes, m_off.vram_weights_bytes + moe.vram_drafter_bytes);
-    EXPECT_EQ(m_on.vram_moe_budget_bytes + moe.vram_drafter_bytes, m_off.vram_moe_budget_bytes);
+    EXPECT_EQ(m_on.vram_weights_bytes, m_off.vram_weights_bytes + moe.weights.vram_drafter_bytes);
+    EXPECT_EQ(m_on.vram_moe_budget_bytes + moe.weights.vram_drafter_bytes,
+              m_off.vram_moe_budget_bytes);
     EXPECT_GE(m_on.vram_kv_budget_bytes, kGiB);
     EXPECT_EQ(m_on.max_achievable_context_tokens,
               binary_search_reference_solver(moe, b16, cfg, m_on.recommended_kv_codec));
@@ -1381,7 +1383,7 @@ TEST(FeasibilityVisionModeTest, ZeroDriftAccountingAcrossTiersModesAndTextOnlyRe
         EXPECT_EQ(p_enc.feasible, 1U);
         EXPECT_EQ(p_enc.vram_vision_bytes, 0ULL);
         EXPECT_EQ(p_enc.pinned_vision_bytes, moe_vis.vision.bytes);
-        EXPECT_EQ(p_enc.host_mlocked_bytes, moe_vis.vram_weights_bytes);
+        EXPECT_EQ(p_enc.host_mlocked_bytes, moe_vis.weights.vram_bytes);
 
         warp_model_config_t park_vram = cfg;
         park_vram.target_residency = WARP_TARGET_RESIDENCY_RAM_PARKED;
@@ -1391,7 +1393,7 @@ TEST(FeasibilityVisionModeTest, ZeroDriftAccountingAcrossTiersModesAndTextOnlyRe
         EXPECT_EQ(p_vram.feasible, 1U);
         EXPECT_EQ(p_vram.vram_vision_bytes, 0ULL);
         EXPECT_EQ(p_vram.pinned_vision_bytes, 0ULL);
-        EXPECT_EQ(p_vram.host_mlocked_bytes, moe_vis.vram_weights_bytes +
+        EXPECT_EQ(p_vram.host_mlocked_bytes, moe_vis.weights.vram_bytes +
                                                  moe_vis.moe.vram_experts_bytes +
                                                  moe_vis.vision.bytes);
     }
@@ -1584,7 +1586,7 @@ TEST(FeasibilityAlwaysResidentUnifiedTest, ZeroDriftMxfp8AndTiedBf16AllTiersAndM
             MemoryGovernorCore::evaluate_feasibility(unified_12b, b, &cfg);
         EXPECT_EQ(f_mxfp8.feasible, 1U);
         EXPECT_EQ(f_mxfp8.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
-        EXPECT_EQ(f_mxfp8.vram_weights_bytes, text_12b.vram_weights_bytes);
+        EXPECT_EQ(f_mxfp8.vram_weights_bytes, text_12b.weights.vram_bytes);
         EXPECT_EQ(f_mxfp8.vram_vision_bytes, kUnified12bVmmBytes);
         EXPECT_EQ(f_mxfp8.pinned_vision_bytes, 0ULL);
         EXPECT_EQ(f_mxfp8.vram_total_required_bytes,
@@ -1601,7 +1603,7 @@ TEST(FeasibilityAlwaysResidentUnifiedTest, ZeroDriftMxfp8AndTiedBf16AllTiersAndM
             MemoryGovernorCore::evaluate_feasibility(unified_12b, b, &tied_cfg);
         EXPECT_EQ(f_tied.feasible, 1U);
         EXPECT_EQ(f_tied.recommended_vision_mode, static_cast<uint32_t>(WARP_VISION_MODE_VRAM));
-        EXPECT_EQ(f_tied.vram_weights_bytes, text_12b.vram_weights_tied_bf16_bytes);
+        EXPECT_EQ(f_tied.vram_weights_bytes, text_12b.weights.vram_tied_bf16_bytes);
         EXPECT_EQ(f_tied.vram_vision_bytes, kUnified12bVmmBytes);
         EXPECT_EQ(f_tied.pinned_vision_bytes, 0ULL);
         EXPECT_EQ(f_tied.vram_total_required_bytes,
@@ -1655,14 +1657,14 @@ TEST(FeasibilityAlwaysResidentUnifiedTest, ZeroDriftMxfp8AndTiedBf16AllTiersAndM
         EXPECT_EQ(p_vram.feasible, 1U);
         EXPECT_EQ(p_vram.vram_vision_bytes, 0ULL);
         EXPECT_EQ(p_vram.pinned_vision_bytes, 0ULL);
-        EXPECT_EQ(p_vram.host_mlocked_bytes, text_12b.vram_weights_bytes + kUnified12bVmmBytes);
+        EXPECT_EQ(p_vram.host_mlocked_bytes, text_12b.weights.vram_bytes + kUnified12bVmmBytes);
 
         warp_model_config_t park_dis = park_vram;
         park_dis.vision_mode = WARP_VISION_MODE_DISABLED;
         const warp_feasibility_t p_dis =
             MemoryGovernorCore::evaluate_feasibility(unified_12b, b16, &park_dis);
         EXPECT_EQ(p_dis.feasible, 1U);
-        EXPECT_EQ(p_dis.host_mlocked_bytes, text_12b.vram_weights_bytes);
+        EXPECT_EQ(p_dis.host_mlocked_bytes, text_12b.weights.vram_bytes);
     }
 }
 
@@ -1787,7 +1789,7 @@ TEST(FeasibilityAudioModeAndPipelineBTest, FullResidency24GbVs16GbEncoderRegionA
     emb.hidden_size = 512U;
     emb.embedding_dim = 768U;
     emb.default_max_batch = 16U;
-    emb.vram_weights_bytes = mib(518ULL);
+    emb.weights.vram_bytes = mib(518ULL);
     emb.vision.bytes = mib(320ULL);
     emb.vision.encoder_borrow_pages = 32U;
     emb.audio.bytes = mib(584ULL);
@@ -2009,7 +2011,7 @@ TEST(FeasibilityElasticMoeTest, AutoHybridMoeCoexistsWithResidentPipelineBWithou
     emb.default_priority = WARP_MODEL_PRIORITY_P0_ULTRA;
     emb.default_max_batch = 64U;
     emb.native_context_tokens = 2048U;
-    emb.vram_weights_bytes = mib(520ULL);
+    emb.weights.vram_bytes = mib(520ULL);
 
     RegisteredModelRecord pipe_b_rec{};
     pipe_b_rec.model_id = "embeddinggemma-2";

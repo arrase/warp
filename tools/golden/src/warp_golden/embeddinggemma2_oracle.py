@@ -25,6 +25,8 @@ from warp_golden.package import GoldenError, sha256_file, write_sharded_package
 from warp_golden.unified_embedder_oracle import _make_lowvar_rgb8, _make_textured_rgb8
 from warp_golden.vision_oracle import (
     _default_revision_from_path,
+    _make_input_hook_for,
+    _make_output_hook_for,
     _resolve_torch_device_for,
     resolve_hf_cache_snapshot,
 )
@@ -508,9 +510,36 @@ def compute_ndcg_at_k(relevances: Sequence[float], k: int = RETRIEVAL_NDCG_K) ->
     dcg = sum((math.pow(2.0, rel) - 1.0) / math.log2(rank + 2.0) for rank, rel in enumerate(rel_list[:k]))
     ideal = sorted(rel_list, reverse=True)[:k]
     idcg = sum((math.pow(2.0, rel) - 1.0) / math.log2(rank + 2.0) for rank, rel in enumerate(ideal))
-    if idcg == 0.0:
+    if idcg <= 0.0:
         return 0.0
     return dcg / idcg
+
+
+def _mean_pool_tokens(arr: np.ndarray, attention_mask: np.ndarray | None) -> np.ndarray:
+    if attention_mask is None:
+        return np.asarray(arr.mean(axis=0, dtype=np.float32), dtype=np.float32)
+    mask = np.asarray(attention_mask, dtype=np.float32).reshape(-1)
+    if mask.shape[0] != arr.shape[0]:
+        raise GoldenError(f"attention_mask length {mask.shape[0]} does not match projected_tokens rows {arr.shape[0]}")
+    weight_sum = float(mask.sum(dtype=np.float32))
+    if weight_sum <= 0.0:
+        raise GoldenError("attention_mask has no active tokens")
+    return np.asarray((arr * mask[:, None]).sum(axis=0, dtype=np.float32) / np.float32(weight_sum), dtype=np.float32)
+
+
+def _slice_and_l2_normalize(pooled: np.ndarray, dim: int) -> np.ndarray:
+    embed_dim = int(pooled.shape[0])
+    if dim <= 0 or dim > embed_dim:
+        raise GoldenError(f"invalid MRL dimension {dim} for embedding width {embed_dim}")
+    sliced = np.ascontiguousarray(pooled[:dim], dtype=np.float32)
+    norm = float(np.linalg.norm(sliced))
+    if not math.isfinite(norm) or norm <= 0.0:
+        raise GoldenError(f"zero or non-finite L2 norm for MRL dim {dim}")
+    unit = np.ascontiguousarray(sliced / np.float32(norm), dtype=np.float32)
+    unit_norm = float(np.linalg.norm(unit))
+    if not bool(np.isfinite(unit).all()) or abs(unit_norm - 1.0) > L2_NORM_TOL:
+        raise GoldenError(f"L2 normalization drift for MRL dim {dim}: norm={unit_norm}")
+    return unit
 
 
 def pool_and_mrl_normalize(
@@ -526,34 +555,8 @@ def pool_and_mrl_normalize(
     if not bool(np.isfinite(arr).all()):
         raise GoldenError("projected_tokens contains non-finite values")
 
-    if attention_mask is None:
-        pooled = arr.mean(axis=0, dtype=np.float32)
-    else:
-        mask = np.asarray(attention_mask, dtype=np.float32).reshape(-1)
-        if mask.shape[0] != arr.shape[0]:
-            raise GoldenError(
-                f"attention_mask length {mask.shape[0]} does not match projected_tokens rows {arr.shape[0]}"
-            )
-        weight_sum = float(mask.sum(dtype=np.float32))
-        if weight_sum <= 0.0:
-            raise GoldenError("attention_mask has no active tokens")
-        pooled = (arr * mask[:, None]).sum(axis=0, dtype=np.float32) / np.float32(weight_sum)
-
-    embed_dim = int(pooled.shape[0])
-    results: dict[int, np.ndarray] = {}
-    for dim in dims:
-        if dim <= 0 or dim > embed_dim:
-            raise GoldenError(f"invalid MRL dimension {dim} for embedding width {embed_dim}")
-        sliced = np.ascontiguousarray(pooled[:dim], dtype=np.float32)
-        norm = float(np.linalg.norm(sliced))
-        if not math.isfinite(norm) or norm == 0.0:
-            raise GoldenError(f"zero or non-finite L2 norm for MRL dim {dim}")
-        unit = np.ascontiguousarray(sliced / np.float32(norm), dtype=np.float32)
-        unit_norm = float(np.linalg.norm(unit))
-        if not bool(np.isfinite(unit).all()) or abs(unit_norm - 1.0) > L2_NORM_TOL:
-            raise GoldenError(f"L2 normalization drift for MRL dim {dim}: norm={unit_norm}")
-        results[dim] = unit
-    return results
+    pooled = _mean_pool_tokens(arr, attention_mask)
+    return {dim: _slice_and_l2_normalize(pooled, dim) for dim in dims}
 
 
 def evaluate_retrieval_ndcg(
@@ -575,7 +578,7 @@ def evaluate_retrieval_ndcg(
 
     q_norms = np.linalg.norm(q_arr, axis=1, keepdims=True)
     d_norms = np.linalg.norm(d_arr, axis=1, keepdims=True)
-    if bool(np.any(q_norms == 0.0)) or bool(np.any(d_norms == 0.0)):
+    if bool(np.any(q_norms <= 0.0)) or bool(np.any(d_norms <= 0.0)):
         raise GoldenError("zero-norm embedding encountered during retrieval evaluation")
     sim_matrix = (q_arr / q_norms) @ (d_arr / d_norms).T
 
@@ -588,7 +591,7 @@ def evaluate_retrieval_ndcg(
         if len(row_qrels) != num_docs:
             raise GoldenError(f"qrels[{row_idx}] length {len(row_qrels)} != doc count {num_docs}")
         scores = [float(v) for v in sim_matrix[row_idx]]
-        order = sorted(range(num_docs), key=lambda doc_idx: (-scores[doc_idx], doc_idx))
+        order = [doc_idx for _, doc_idx in sorted((-score, doc_idx) for doc_idx, score in enumerate(scores))]
         ordered_rels = [float(row_qrels[doc_idx]) for doc_idx in order]
         cosine_rows.append(scores)
         rankings.append(order)
@@ -607,19 +610,6 @@ def _f32_tensor_to_numpy(tensor: torch.Tensor) -> np.ndarray:
     return np.ascontiguousarray(tensor.detach().to(device="cpu", dtype=_TORCH.float32).numpy(), dtype=np.float32)
 
 
-def _make_output_hook(
-    captured: dict[str, torch.Tensor],
-    key: str,
-) -> Callable[[torch.nn.Module, tuple[object, ...], torch.Tensor | tuple[object, ...]], None]:
-    def _fn(_mod: torch.nn.Module, _inp: tuple[object, ...], out: torch.Tensor | tuple[object, ...]) -> None:
-        raw: object = out[0] if isinstance(out, tuple) and out else out
-        if not isinstance(raw, _TORCH.Tensor):
-            raise GoldenError(f"unexpected non-tensor hook output for '{key}'")
-        captured[key] = raw.detach()
-
-    return _fn
-
-
 def _make_pair_output_hook(
     captured: dict[str, tuple[torch.Tensor, torch.Tensor]],
     key: str,
@@ -633,18 +623,6 @@ def _make_pair_output_hook(
         ):
             raise GoldenError(f"unexpected non-pair hook output for '{key}'")
         captured[key] = (out[0].detach(), out[1].detach())
-
-    return _fn
-
-
-def _make_input_hook(
-    captured: dict[str, torch.Tensor],
-    key: str,
-) -> Callable[[torch.nn.Module, tuple[object, ...]], None]:
-    def _fn(_mod: torch.nn.Module, inp: tuple[object, ...]) -> None:
-        if not inp or not isinstance(inp[0], _TORCH.Tensor):
-            raise GoldenError(f"unexpected non-tensor hook input for '{key}'")
-        captured[key] = inp[0].detach()
 
     return _fn
 
@@ -778,12 +756,15 @@ def _capture_short_text_case(
 
     lm = runtime.model.language_model
     captured: dict[str, torch.Tensor] = {}
+    tensor_cls = _TORCH.Tensor
     handles: list[RemovableHandle] = [
-        lm.ple.register_forward_pre_hook(_make_input_hook(captured, "inputs_embeds")),
-        lm.ple.register_forward_hook(_make_output_hook(captured, "ple_all")),
-        lm.layers[TEXT_SWA_LAYER_IDX].register_forward_hook(_make_output_hook(captured, "layer0_out")),
-        lm.layers[TEXT_GLOBAL_LAYER_IDX].register_forward_hook(_make_output_hook(captured, "layer5_out")),
-        lm.norm.register_forward_hook(_make_output_hook(captured, "final_norm")),
+        lm.ple.register_forward_pre_hook(_make_input_hook_for(captured, "inputs_embeds", tensor_cls)),
+        lm.ple.register_forward_hook(_make_output_hook_for(captured, "ple_all", tensor_cls)),
+        lm.layers[TEXT_SWA_LAYER_IDX].register_forward_hook(_make_output_hook_for(captured, "layer0_out", tensor_cls)),
+        lm.layers[TEXT_GLOBAL_LAYER_IDX].register_forward_hook(
+            _make_output_hook_for(captured, "layer5_out", tensor_cls)
+        ),
+        lm.norm.register_forward_hook(_make_output_hook_for(captured, "final_norm", tensor_cls)),
     ]
     try:
         with _TORCH.inference_mode():
@@ -828,9 +809,12 @@ def _capture_swa_boundary_case(
 
     lm = runtime.model.language_model
     captured: dict[str, torch.Tensor] = {}
+    tensor_cls = _TORCH.Tensor
     handles: list[RemovableHandle] = [
-        lm.layers[TEXT_SWA_LAYER_IDX].register_forward_hook(_make_output_hook(captured, "layer0_out")),
-        lm.layers[TEXT_GLOBAL_LAYER_IDX].register_forward_hook(_make_output_hook(captured, "layer5_out")),
+        lm.layers[TEXT_SWA_LAYER_IDX].register_forward_hook(_make_output_hook_for(captured, "layer0_out", tensor_cls)),
+        lm.layers[TEXT_GLOBAL_LAYER_IDX].register_forward_hook(
+            _make_output_hook_for(captured, "layer5_out", tensor_cls)
+        ),
     ]
     try:
         with _TORCH.inference_mode():
@@ -894,12 +878,17 @@ def _capture_vision_case(
 
     captured: dict[str, torch.Tensor] = {}
     pool_captured: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    tensor_cls = _TORCH.Tensor
     handles: list[RemovableHandle] = [
-        vt.patch_embedder.register_forward_hook(_make_output_hook(captured, "patch_embed_out")),
-        vt.encoder.layers[VISION_FIRST_LAYER_IDX].register_forward_hook(_make_output_hook(captured, "layer0_out")),
-        vt.encoder.layers[VISION_LAST_LAYER_IDX].register_forward_hook(_make_output_hook(captured, "layer15_out")),
+        vt.patch_embedder.register_forward_hook(_make_output_hook_for(captured, "patch_embed_out", tensor_cls)),
+        vt.encoder.layers[VISION_FIRST_LAYER_IDX].register_forward_hook(
+            _make_output_hook_for(captured, "layer0_out", tensor_cls)
+        ),
+        vt.encoder.layers[VISION_LAST_LAYER_IDX].register_forward_hook(
+            _make_output_hook_for(captured, "layer15_out", tensor_cls)
+        ),
         vt.pooler.register_forward_hook(_make_pair_output_hook(pool_captured, "pooler")),
-        ev.register_forward_hook(_make_output_hook(captured, "embed_vision_out")),
+        ev.register_forward_hook(_make_output_hook_for(captured, "embed_vision_out", tensor_cls)),
     ]
     try:
         with _TORCH.inference_mode():
@@ -1001,16 +990,21 @@ def _run_audio_forward_with_hooks(
 
     captured: dict[str, torch.Tensor] = {}
     sscp_captured: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    tensor_cls = _TORCH.Tensor
     handles: list[RemovableHandle] = [
-        ea.register_forward_hook(_make_output_hook(captured, "embed_audio_out")),
+        ea.register_forward_hook(_make_output_hook_for(captured, "embed_audio_out", tensor_cls)),
     ]
     if spec.capture_tower_stages:
         handles.extend(
             [
                 at.subsample_conv_projection.register_forward_hook(_make_pair_output_hook(sscp_captured, "sscp")),
-                at.layers[0].self_attn.register_forward_hook(_make_output_hook(captured, "conformer_layer0_attn_out")),
-                at.layers[0].register_forward_hook(_make_output_hook(captured, "conformer_layer0_out")),
-                at.output_proj.register_forward_hook(_make_output_hook(captured, "conformer_output_proj")),
+                at.layers[0].self_attn.register_forward_hook(
+                    _make_output_hook_for(captured, "conformer_layer0_attn_out", tensor_cls)
+                ),
+                at.layers[0].register_forward_hook(_make_output_hook_for(captured, "conformer_layer0_out", tensor_cls)),
+                at.output_proj.register_forward_hook(
+                    _make_output_hook_for(captured, "conformer_output_proj", tensor_cls)
+                ),
             ]
         )
 
@@ -1126,7 +1120,7 @@ def _collect_trimodal_e2e_shard(
 
     captured: dict[str, torch.Tensor] = {}
     handle: RemovableHandle = runtime.model.language_model.ple.register_forward_pre_hook(
-        _make_input_hook(captured, "inputs_embeds")
+        _make_input_hook_for(captured, "inputs_embeds", _TORCH.Tensor)
     )
     try:
         with _TORCH.inference_mode():

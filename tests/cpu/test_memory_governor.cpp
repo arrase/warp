@@ -75,9 +75,9 @@ make_tier_budget_snapshot(uint64_t vram_total_bytes, uint64_t vram_free_bytes,
     spec.kv.global_k_eq_v = true;
     spec.kv.global_rotary_pairs = 64U;
     spec.default_max_batch = 4U;
-    spec.vram_weights_bytes = 7172259840ULL;           // 6.680 GiB (MXFP8 lm_head)
-    spec.vram_weights_tied_bf16_bytes = 8147435520ULL; // 7.588 GiB (tied BF16)
-    spec.pinned_embed_bytes = 2013265920ULL;           // 1.875 GiB
+    spec.weights.vram_bytes = 7172259840ULL;           // 6.680 GiB (MXFP8 lm_head)
+    spec.weights.vram_tied_bf16_bytes = 8147435520ULL; // 7.588 GiB (tied BF16)
+    spec.weights.pinned_embed_bytes = 2013265920ULL;   // 1.875 GiB
     return spec;
 }
 
@@ -103,8 +103,8 @@ make_tier_budget_snapshot(uint64_t vram_total_bytes, uint64_t vram_free_bytes,
     spec.stateless_readout = true;
     spec.uses_quantized_scales = true;
     spec.default_max_batch = 1U;
-    spec.vram_weights_bytes = 2585788416ULL; // 2.408 GiB
-    spec.pinned_embed_bytes = 1271398400ULL; // 1.184 GiB
+    spec.weights.vram_bytes = 2585788416ULL;         // 2.408 GiB
+    spec.weights.pinned_embed_bytes = 1271398400ULL; // 1.184 GiB
     return spec;
 }
 
@@ -118,7 +118,7 @@ make_tier_budget_snapshot(uint64_t vram_total_bytes, uint64_t vram_free_bytes,
     spec.stateless_readout = true;
     spec.uses_quantized_scales = true;
     spec.default_max_batch = 1U;
-    spec.vram_weights_bytes = full_multimodal
+    spec.weights.vram_bytes = full_multimodal
                                   ? align_up_u64(1492501135ULL, kVmmPageBytes) // ~1.39 GiB
                                   : align_up_u64(542239621ULL, kVmmPageBytes); // ~0.505 GiB
     return spec;
@@ -148,7 +148,7 @@ make_tier_budget_snapshot(uint64_t vram_total_bytes, uint64_t vram_free_bytes,
         spec.gdn.conv_kernel = 4U;
     }
     spec.default_max_batch = 2U;
-    spec.vram_weights_bytes = align_up_u64(vram_bytes, kVmmPageBytes);
+    spec.weights.vram_bytes = align_up_u64(vram_bytes, kVmmPageBytes);
     return spec;
 }
 
@@ -196,12 +196,12 @@ make_record(std::string id, const ModelFootprintSpec& spec, warp_model_priority_
         rec.vram_kv_budget_bytes = kv_budget_bytes;
         rec.vram_gdn_bytes = gdn_bytes;
     } else if (state == ModelLifecycleState::RamParked) {
-        rec.host_parked_bytes = w_bytes;
-        rec.host_mlocked_bytes = w_bytes;
-        rec.is_mlocked = true;
+        rec.host.parked_bytes = w_bytes;
+        rec.host.mlocked_bytes = w_bytes;
+        rec.host.is_mlocked = true;
     }
-    rec.pinned_ram_bytes = spec.effective_pinned_embed_bytes(flags);
-    rec.host_ram_bytes = spec.host_ram_bytes;
+    rec.host.pinned_ram_bytes = spec.effective_pinned_embed_bytes(flags);
+    rec.host.ram_bytes = spec.weights.host_ram_bytes;
     return rec;
 }
 
@@ -297,7 +297,7 @@ TEST(MemoryGovernorTierMatrixTest, V02ActualAndV10SpecSection51CoexistenceRows) 
     MemoryGovernorCore gov_16_v10(b16_v02);
     const ModelFootprintSpec emb_small = make_emb_g2_spec(false);
     ModelFootprintSpec gemma12_v10 = gemma12;
-    gemma12_v10.vram_weights_bytes = align_up_u64(8611409428ULL, kVmmPageBytes); // 8.02 GiB
+    gemma12_v10.weights.vram_bytes = align_up_u64(8611409428ULL, kVmmPageBytes); // 8.02 GiB
 
     ASSERT_EQ(
         gov_16_v10.register_model(make_record("emb-g2", emb_small, WARP_MODEL_PRIORITY_P0_ULTRA,
@@ -497,8 +497,8 @@ TEST(MemoryGovernorAccountingTest, ReconcileAccountsMmuZeroForMlockedAndAdjustsR
         WARP_OK);
     RegisteredModelRecord pplx_parked = make_record("pplx", pplx, WARP_MODEL_PRIORITY_P0_SYSTEM1,
                                                     ModelLifecycleState::RamParked, true, 20ULL);
-    pplx_parked.host_mlocked_bytes = 0ULL; // Simulated RLIMIT_MEMLOCK soft degradation
-    pplx_parked.is_mlocked = false;
+    pplx_parked.host.mlocked_bytes = 0ULL; // Simulated RLIMIT_MEMLOCK soft degradation
+    pplx_parked.host.is_mlocked = false;
     ASSERT_EQ(gov.register_model(pplx_parked), WARP_OK);
 
     // Register elastic KV arena callback reporting 64 mapped pages (128 MiB).
@@ -510,13 +510,14 @@ TEST(MemoryGovernorAccountingTest, ReconcileAccountsMmuZeroForMlockedAndAdjustsR
     ASSERT_EQ(gov.register_arena(std::move(kv_arena)), WARP_OK);
 
     const VramAccountingSnapshot snap = gov.reconcile_vram_accounting();
-    const uint64_t expected_pinned = gemma12.pinned_embed_bytes + pplx.pinned_embed_bytes;
-    EXPECT_EQ(snap.pinned_ram_bytes, expected_pinned);
+    const uint64_t expected_pinned =
+        gemma12.weights.pinned_embed_bytes + pplx.weights.pinned_embed_bytes;
+    EXPECT_EQ(snap.host.pinned_ram_bytes, expected_pinned);
     EXPECT_EQ(snap.vram_mmu_overhead_bytes, pinned_mmu_vram_overhead_bytes(expected_pinned));
-    EXPECT_EQ(snap.pinned_driver_ram_overhead_bytes,
+    EXPECT_EQ(snap.host.pinned_driver_ram_overhead_bytes,
               pinned_driver_ram_overhead_bytes(expected_pinned));
-    EXPECT_EQ(snap.host_parked_bytes, pplx.vram_weights_bytes);
-    EXPECT_EQ(snap.host_mlocked_bytes, 0ULL);
+    EXPECT_EQ(snap.host.parked_bytes, pplx.weights.vram_bytes);
+    EXPECT_EQ(snap.host.mlocked_bytes, 0ULL);
     EXPECT_EQ(snap.kv.vram_mapped_bytes, 64ULL * kVmmPageBytes);
 
     // Reservoir cap must deduct pinned MMU overhead relative to zero-pinned baseline.
@@ -687,7 +688,7 @@ TEST(MemoryGovernorPolicyTest, NonDoubleCountedRamHeadroomAndNonZeroParkingRamDe
         make_synthetic_moe_spec(static_cast<uint32_t>(WarpArchId::GEMMA4), gib(6ULL));
     ModelFootprintSpec incoming =
         make_synthetic_moe_spec(static_cast<uint32_t>(WarpArchId::GEMMA4), gib(8ULL));
-    incoming.host_ram_bytes = gib(5ULL);
+    incoming.weights.host_ram_bytes = gib(5ULL);
 
     MemoryGovernorCore gov_fail(tight);
     ASSERT_EQ(gov_fail.register_model(make_record("parked_2g", m2, WARP_MODEL_PRIORITY_P1,
@@ -742,7 +743,7 @@ TEST(MemoryGovernorPolicyTest, NonDoubleCountedRamHeadroomAndNonZeroParkingRamDe
                                                  ModelLifecycleState::VramActive, true, 200ULL)),
         WARP_OK);
     ModelFootprintSpec incoming_no_ram = incoming;
-    incoming_no_ram.host_ram_bytes = 0ULL;
+    incoming_no_ram.weights.host_ram_bytes = 0ULL;
     const LoadPlanOutcome park_fail = gov_no_parked.plan_load_or_reconfig(incoming_no_ram, cfg);
     EXPECT_EQ(park_fail.status, WARP_REFUSED_CAPACITY);
     EXPECT_EQ(park_fail.feasibility.infeasible_reason,
@@ -773,7 +774,7 @@ TEST(MemoryGovernorPolicyTest, HostPinnedBudgetRecoveryUnloadsRamParkedThenVramA
         EXPECT_TRUE(out.parking_plan.victims_to_park.empty());
         ASSERT_EQ(out.parking_plan.victims_to_unload.size(), 1U);
         EXPECT_EQ(out.parking_plan.victims_to_unload[0], "parked_pinned");
-        EXPECT_GT(out.parking_plan.pinned_freed_bytes, gemma.pinned_embed_bytes);
+        EXPECT_GT(out.parking_plan.pinned_freed_bytes, gemma.weights.pinned_embed_bytes);
     }
 
     // 2. When no RAM_PARKED victims have pinned RAM, unload an idle VRAM_ACTIVE victim.
@@ -824,13 +825,13 @@ TEST(MemoryGovernorAccountingTest, ReactivatingIsVramResidentAndNotReclaimableBy
 
     const BudgetSnapshot cur = gov.current_budget();
     const uint64_t expected_vram =
-        pplx.vram_weights_bytes + pinned_mmu_vram_overhead_bytes(pplx.pinned_embed_bytes);
+        pplx.weights.vram_bytes + pinned_mmu_vram_overhead_bytes(pplx.weights.pinned_embed_bytes);
     EXPECT_EQ(cur.vram_occupied_by_other_models_bytes, expected_vram);
     EXPECT_EQ(cur.vram_reclaimable_by_parking_bytes, 0ULL);
     EXPECT_EQ(gov.pick_victim(), std::nullopt);
 
     const VramAccountingSnapshot snap = gov.reconcile_vram_accounting();
-    EXPECT_EQ(snap.vram_weights_bytes, pplx.vram_weights_bytes);
+    EXPECT_EQ(snap.vram_weights_bytes, pplx.weights.vram_bytes);
 }
 
 TEST(MemoryGovernorAccountingTest, ReconcileLiveZeroOverridesReplaceStaleLedgerValues) {
@@ -850,27 +851,27 @@ TEST(MemoryGovernorAccountingTest, ReconcileLiveZeroOverridesReplaceStaleLedgerV
 
     // Omitted (std::nullopt) overrides fall back to ledger sums.
     const VramAccountingSnapshot ledger_snap = gov.reconcile_vram_accounting();
-    EXPECT_EQ(ledger_snap.pinned_ram_bytes, 2ULL * pplx.pinned_embed_bytes);
+    EXPECT_EQ(ledger_snap.host.pinned_ram_bytes, 2ULL * pplx.weights.pinned_embed_bytes);
     EXPECT_EQ(ledger_snap.vram_graphs_reserved_bytes, mib(128ULL));
-    EXPECT_EQ(ledger_snap.host_parked_bytes, pplx.vram_weights_bytes);
-    EXPECT_EQ(ledger_snap.host_mlocked_bytes, pplx.vram_weights_bytes);
+    EXPECT_EQ(ledger_snap.host.parked_bytes, pplx.weights.vram_bytes);
+    EXPECT_EQ(ledger_snap.host.mlocked_bytes, pplx.weights.vram_bytes);
 
     // Explicit live 0ULL overrides MUST replace stale non-zero ledger entries.
     const VramAccountingSnapshot zero_snap = gov.reconcile_vram_accounting(0ULL, 0ULL, 0ULL, 0ULL);
-    EXPECT_EQ(zero_snap.pinned_ram_bytes, 0ULL);
+    EXPECT_EQ(zero_snap.host.pinned_ram_bytes, 0ULL);
     EXPECT_EQ(zero_snap.vram_mmu_overhead_bytes, 0ULL);
-    EXPECT_EQ(zero_snap.pinned_driver_ram_overhead_bytes, 0ULL);
+    EXPECT_EQ(zero_snap.host.pinned_driver_ram_overhead_bytes, 0ULL);
     EXPECT_EQ(zero_snap.vram_graphs_reserved_bytes, 0ULL);
-    EXPECT_EQ(zero_snap.host_parked_bytes, 0ULL);
-    EXPECT_EQ(zero_snap.host_mlocked_bytes, 0ULL);
+    EXPECT_EQ(zero_snap.host.parked_bytes, 0ULL);
+    EXPECT_EQ(zero_snap.host.mlocked_bytes, 0ULL);
 
     // Mixed overrides replace only the provided optional fields.
     const VramAccountingSnapshot mixed_snap =
         gov.reconcile_vram_accounting(std::nullopt, 0ULL, std::nullopt, 0ULL);
-    EXPECT_EQ(mixed_snap.pinned_ram_bytes, 2ULL * pplx.pinned_embed_bytes);
+    EXPECT_EQ(mixed_snap.host.pinned_ram_bytes, 2ULL * pplx.weights.pinned_embed_bytes);
     EXPECT_EQ(mixed_snap.vram_graphs_reserved_bytes, 0ULL);
-    EXPECT_EQ(mixed_snap.host_parked_bytes, pplx.vram_weights_bytes);
-    EXPECT_EQ(mixed_snap.host_mlocked_bytes, 0ULL);
+    EXPECT_EQ(mixed_snap.host.parked_bytes, pplx.weights.vram_bytes);
+    EXPECT_EQ(mixed_snap.host.mlocked_bytes, 0ULL);
 }
 
 TEST(MemoryGovernorPolicyTest, PlanLoadUsesResolvedKvCodecAndAccountsRetainedRamParkedResources) {
@@ -916,7 +917,7 @@ TEST(MemoryGovernorPolicyTest, PlanLoadUsesResolvedKvCodecAndAccountsRetainedRam
     EXPECT_GT(park_plan.planned_persistent_scratch_bytes, 0ULL);
     EXPECT_GT(park_plan.planned_pinned_staging_bytes, 0ULL);
     EXPECT_EQ(park_plan.feasibility.pinned_ram_bytes,
-              gemma.pinned_embed_bytes + park_plan.planned_pinned_staging_bytes);
+              gemma.weights.pinned_embed_bytes + park_plan.planned_pinned_staging_bytes);
 
     const warp_model_config_t bad_ctx_park =
         make_model_cfg("gemma12", 0U, gemma.native_context_tokens + 1U, WARP_MODEL_FLAG_NONE,
@@ -1023,8 +1024,8 @@ TEST(MemoryGovernorMoETest, PlanEvictionsSkipsHostBackedMoEInParkingRamCost) {
                     /*parkable=*/true, 100ULL, gib(1ULL));
     hybrid_rec.active_config.profile = WARP_PROFILE_HYBRID_ELASTIC;
     hybrid_rec.vram_weights_bytes = mib(2336ULL);
-    hybrid_rec.moe.vram_budget_bytes = mib(8704ULL); // 8.5 GiB
-    hybrid_rec.pinned_ram_bytes = mib(12258ULL);     // 11.97 GiB CudaPinned mirror
+    hybrid_rec.moe.vram_budget_bytes = mib(8704ULL);  // 8.5 GiB
+    hybrid_rec.host.pinned_ram_bytes = mib(12258ULL); // 11.97 GiB CudaPinned mirror
 
     MemoryGovernorCore gov_hybrid(tight);
     ASSERT_EQ(gov_hybrid.register_model(hybrid_rec), WARP_OK);
@@ -1045,7 +1046,7 @@ TEST(MemoryGovernorMoETest, PlanEvictionsSkipsHostBackedMoEInParkingRamCost) {
     RegisteredModelRecord full_rec = hybrid_rec;
     full_rec.model_id = "moe-full";
     full_rec.active_config.profile = WARP_PROFILE_FULL_RESIDENT;
-    full_rec.pinned_ram_bytes = 0ULL;
+    full_rec.host.pinned_ram_bytes = 0ULL;
     MemoryGovernorCore gov_full(full_tight);
     ASSERT_EQ(gov_full.register_model(full_rec), WARP_OK);
 
@@ -1064,7 +1065,7 @@ TEST(MemoryGovernorMoETest, SubMinimumExplicitMoeBudgetNeverFlipsFeasibleViaEvic
     const ModelFootprintSpec gemma = make_gemma4_12b_v02_spec();
     RegisteredModelRecord pinned_victim = make_record("idle_pinned", gemma, WARP_MODEL_PRIORITY_P2,
                                                       ModelLifecycleState::RamParked, true, 10ULL);
-    pinned_victim.pinned_ram_bytes = gib(10ULL);
+    pinned_victim.host.pinned_ram_bytes = gib(10ULL);
     ASSERT_EQ(gov.register_model(pinned_victim), WARP_OK);
 
     ModelFootprintSpec moe =
@@ -1316,7 +1317,7 @@ TEST(MemoryGovernorAccountingTest, AudioVramAccountingZeroDriftAndInvalidAudioMo
     emb.hidden_size = 512U;
     emb.embedding_dim = 768U;
     emb.default_max_batch = 16U;
-    emb.vram_weights_bytes = mib(518ULL);
+    emb.weights.vram_bytes = mib(518ULL);
     emb.vision.bytes = mib(320ULL);
     emb.vision.encoder_borrow_pages = 32U;
     emb.audio.bytes = mib(584ULL);

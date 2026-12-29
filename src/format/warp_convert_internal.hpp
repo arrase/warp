@@ -30,6 +30,18 @@ struct SliceSpec {
     std::string src_name;
 };
 
+struct SectionTensorSink {
+    std::string_view section;
+    uint64_t* cursor = nullptr;
+    std::vector<PlannedTensor>* tensors = nullptr;
+};
+
+struct FusedBf16SliceSpec {
+    std::string label;
+    std::string src_name;
+    uint64_t expected_rows = 0ULL;
+};
+
 struct ReadoutPlan {
     PlannedTensor tensor;
     std::filesystem::path source_path;
@@ -145,10 +157,31 @@ void detect_hf_cache_provenance(const std::filesystem::path& input_dir, std::str
 [[nodiscard]] std::optional<WarpCodec> float_dtype_to_codec(DType dtype) noexcept;
 [[nodiscard]] Result<const nlohmann::json*> resolve_text_config(const nlohmann::json& config);
 [[nodiscard]] std::string_view find_json_string(const nlohmann::json& obj, std::string_view key);
+[[nodiscard]] bool read_pos_u32(const nlohmann::json& obj, std::string_view key, uint32_t& out);
+[[nodiscard]] bool read_non_neg_u32(const nlohmann::json& obj, std::string_view key, uint32_t& out);
+[[nodiscard]] bool read_pos_f64(const nlohmann::json& obj, std::string_view key, double& out);
+[[nodiscard]] Result<uint32_t> parse_eoa_token_id(const nlohmann::json& hf_config);
 [[nodiscard]] Result<std::optional<bool>> parse_optional_json_bool(const nlohmann::json& obj,
                                                                    std::string_view key);
 [[nodiscard]] Result<std::vector<std::string>> parse_layer_types(const nlohmann::json& text_cfg,
                                                                  uint64_t num_hidden_layers);
+
+[[nodiscard]] Result<bool>
+append_bf16_checked_tensor(const SafetensorsCheckpoint& ckpt, std::string_view dst_name,
+                           std::string_view src_name, std::span<const uint64_t> expected_shape,
+                           SectionTensorSink sink, int32_t layer_index = -1);
+
+[[nodiscard]] Result<bool> append_fused_bf16_tensor(const SafetensorsCheckpoint& ckpt,
+                                                    const std::string& dst_name,
+                                                    std::span<const FusedBf16SliceSpec> slices,
+                                                    uint64_t expected_k, SectionTensorSink sink,
+                                                    int32_t layer_index = -1);
+
+[[nodiscard]] Result<VisionPlan> plan_gemma4_vision_section(const SafetensorsCheckpoint& ckpt,
+                                                            std::string_view src_root,
+                                                            const nlohmann::json& hf_config,
+                                                            const nlohmann::json& vis_cfg,
+                                                            uint32_t text_hidden_size);
 
 [[nodiscard]] Result<PlannedTensor>
 plan_passthrough_tensor(const SafetensorsCheckpoint& ckpt, std::string_view name,

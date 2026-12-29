@@ -309,6 +309,12 @@ warp_add_cpu_test(
   LIBS warp_vmm_core Threads::Threads
 )
 
+warp_add_cpu_test(
+  NAME test_embgemma2_config
+  SOURCES test_embgemma2_config.cpp
+  LIBS warp_pipe_b_embgemma2_config nlohmann_json::nlohmann_json
+)
+
 add_executable(tsan_red_control
   tsan_red_control.cpp
 )

@@ -789,43 +789,50 @@ void verify_meta_gemma4_unified(const nlohmann::json& doc,
     }
 }
 
-void verify_meta_slab_array(const nlohmann::json& obj, std::string_view cfg_name,
-                            uint64_t section_size, uint64_t num_layers, uint64_t non_layer_bytes,
-                            uint64_t recorded_max_layer_bytes, std::vector<uint64_t>& out_offsets,
-                            std::vector<uint64_t>& out_sizes, std::vector<std::string>& errors) {
+struct SlabArraySpec {
+    std::string_view cfg_name;
+    uint64_t section_size = 0ULL;
+    uint64_t num_layers = 0ULL;
+    uint64_t non_layer_bytes = 0ULL;
+    uint64_t recorded_max_layer_bytes = 0ULL;
+};
+
+void verify_meta_slab_array(const nlohmann::json& obj, const SlabArraySpec& spec,
+                            std::vector<uint64_t>& out_offsets, std::vector<uint64_t>& out_sizes,
+                            std::vector<std::string>& errors) {
     const auto offs_it = obj.find("layer_offsets");
     const auto sizes_it = obj.find("layer_sizes");
-    if (offs_it == obj.end() || !offs_it->is_array() || offs_it->size() != num_layers ||
-        sizes_it == obj.end() || !sizes_it->is_array() || sizes_it->size() != num_layers) {
+    if (offs_it == obj.end() || !offs_it->is_array() || offs_it->size() != spec.num_layers ||
+        sizes_it == obj.end() || !sizes_it->is_array() || sizes_it->size() != spec.num_layers) {
         errors.push_back(
             std::format("meta section {}.layer_offsets and layer_sizes must be arrays of length {}",
-                        cfg_name, num_layers));
+                        spec.cfg_name, spec.num_layers));
         return;
     }
 
-    out_offsets.reserve(static_cast<size_t>(num_layers));
-    out_sizes.reserve(static_cast<size_t>(num_layers));
-    uint64_t prev_end = non_layer_bytes;
+    out_offsets.reserve(static_cast<size_t>(spec.num_layers));
+    out_sizes.reserve(static_cast<size_t>(spec.num_layers));
+    uint64_t prev_end = spec.non_layer_bytes;
     uint64_t computed_max = 0ULL;
-    for (size_t i = 0; i < static_cast<size_t>(num_layers); ++i) {
+    for (size_t i = 0; i < static_cast<size_t>(spec.num_layers); ++i) {
         uint64_t off = 0ULL;
         uint64_t sz = 0ULL;
         if (!parse_u64((*offs_it)[i], off) || !parse_u64((*sizes_it)[i], sz) || sz == 0ULL) {
             errors.push_back(std::format(
                 "meta section {} layer {} must have valid non-negative offset and positive size",
-                cfg_name, i));
+                spec.cfg_name, i));
             return;
         }
         if ((off % kWarpPlaneAlign) != 0ULL || (sz % kWarpPlaneAlign) != 0ULL) {
             errors.push_back(std::format(
-                "meta section {} layer {} offset/size must be 256-byte aligned", cfg_name, i));
+                "meta section {} layer {} offset/size must be 256-byte aligned", spec.cfg_name, i));
             return;
         }
-        if (off < prev_end || off > section_size || sz > section_size - off) {
+        if (off < prev_end || off > spec.section_size || sz > spec.section_size - off) {
             errors.push_back(std::format(
                 "meta section {} layer {} slab [{}, {}) is out of bounds or overlapping "
                 "(section size {})",
-                cfg_name, i, off, off + sz, section_size));
+                spec.cfg_name, i, off, off + sz, spec.section_size));
             return;
         }
         out_offsets.push_back(off);
@@ -833,33 +840,14 @@ void verify_meta_slab_array(const nlohmann::json& obj, std::string_view cfg_name
         prev_end = off + sz;
         computed_max = std::max(computed_max, sz);
     }
-    if (computed_max == 0ULL || computed_max != recorded_max_layer_bytes) {
+    if (computed_max == 0ULL || computed_max != spec.recorded_max_layer_bytes) {
         errors.push_back(
             std::format("meta section {}.max_layer_bytes ({}) does not match max(layer_sizes) ({})",
-                        cfg_name, recorded_max_layer_bytes, computed_max));
+                        spec.cfg_name, spec.recorded_max_layer_bytes, computed_max));
     }
 }
 
-void verify_meta_audio(const nlohmann::json& doc, const SectionEntry& audio_sec,
-                       std::optional<VerifiedAudioMeta>& out_audio_meta,
-                       std::vector<std::string>& errors) {
-    if (!has_capability_true(doc, "audio")) {
-        errors.emplace_back(
-            "meta section capabilities.audio must be true when 'audio' section is present");
-    }
-    if (!has_modality(doc, "audio")) {
-        errors.emplace_back(
-            "meta section modalities must include 'audio' when 'audio' section is present");
-    }
-
-    const auto ac_it = doc.find("audio_config");
-    if (ac_it == doc.end() || !ac_it->is_object()) {
-        errors.emplace_back(
-            "meta section 'audio_config' must be a JSON object when 'audio' section is present");
-        return;
-    }
-    const nlohmann::json& ac = *ac_it;
-
+bool verify_meta_audio_dims_and_flags(const nlohmann::json& ac, std::vector<std::string>& errors) {
     if (const auto kind_it = ac.find("kind"); kind_it == ac.end() || !kind_it->is_string() ||
                                               kind_it->get_ref<const std::string&>() != "mel128") {
         errors.emplace_back("meta section audio_config.kind must be 'mel128'");
@@ -898,6 +886,16 @@ void verify_meta_audio(const nlohmann::json& doc, const SectionEntry& audio_sec,
                 std::format("meta section audio_config.{} must be a non-negative integer", key));
         }
     }
+    const auto clip_it = ac.find("use_clipped_linears");
+    const bool clip_ok = clip_it != ac.end() && clip_it->is_boolean() && clip_it->get<bool>();
+    if (!clip_ok) {
+        errors.emplace_back("meta section audio_config.use_clipped_linears must be true");
+    }
+    return dims_ok && clip_ok;
+}
+
+void verify_meta_audio_scalars_and_channels(const nlohmann::json& ac,
+                                            std::vector<std::string>& errors) {
     for (const std::string_view key :
          {"attention_logit_cap", "gradient_clipping", "residual_weight", "rms_norm_eps"}) {
         if (!has_valid_positive_f64(ac, key)) {
@@ -911,25 +909,44 @@ void verify_meta_audio(const nlohmann::json& doc, const SectionEntry& audio_sec,
         errors.emplace_back(
             "meta section audio_config.attention_invalid_logits_value must be a finite number");
     }
-    if (const auto sc_it = ac.find("subsampling_conv_channels");
-        sc_it == ac.end() || !sc_it->is_array() || sc_it->size() != 2U) {
+    const auto sc_it = ac.find("subsampling_conv_channels");
+    if (sc_it == ac.end() || !sc_it->is_array() || sc_it->size() != 2U) {
         errors.emplace_back(
             "meta section audio_config.subsampling_conv_channels must be a 2-element array");
-    } else {
-        for (size_t i = 0U; i < 2U; ++i) {
-            uint64_t ch = 0ULL;
-            if (!parse_u64((*sc_it)[i], ch) || ch == 0ULL) {
-                errors.push_back(std::format(
-                    "meta section audio_config.subsampling_conv_channels[{}] must be positive", i));
-            }
+        return;
+    }
+    for (size_t i = 0U; i < 2U; ++i) {
+        uint64_t ch = 0ULL;
+        if (!parse_u64((*sc_it)[i], ch) || ch == 0ULL) {
+            errors.push_back(std::format(
+                "meta section audio_config.subsampling_conv_channels[{}] must be positive", i));
         }
     }
-    const auto clip_it = ac.find("use_clipped_linears");
-    const bool clip_ok = clip_it != ac.end() && clip_it->is_boolean() && clip_it->get<bool>();
-    if (!clip_ok) {
-        errors.emplace_back("meta section audio_config.use_clipped_linears must be true");
+}
+
+void verify_meta_audio(const nlohmann::json& doc, const SectionEntry& audio_sec,
+                       std::optional<VerifiedAudioMeta>& out_audio_meta,
+                       std::vector<std::string>& errors) {
+    if (!has_capability_true(doc, "audio")) {
+        errors.emplace_back(
+            "meta section capabilities.audio must be true when 'audio' section is present");
     }
-    if (!dims_ok || !clip_ok) {
+    if (!has_modality(doc, "audio")) {
+        errors.emplace_back(
+            "meta section modalities must include 'audio' when 'audio' section is present");
+    }
+
+    const auto ac_it = doc.find("audio_config");
+    if (ac_it == doc.end() || !ac_it->is_object()) {
+        errors.emplace_back(
+            "meta section 'audio_config' must be a JSON object when 'audio' section is present");
+        return;
+    }
+    const nlohmann::json& ac = *ac_it;
+
+    const bool dims_and_clip_ok = verify_meta_audio_dims_and_flags(ac, errors);
+    verify_meta_audio_scalars_and_channels(ac, errors);
+    if (!dims_and_clip_ok) {
         return;
     }
 
@@ -952,8 +969,15 @@ void verify_meta_audio(const nlohmann::json& doc, const SectionEntry& audio_sec,
     parsed.non_layer_bytes = non_layer_bytes;
     parsed.use_clipped_linears = true;
     const size_t prev_err_count = errors.size();
-    verify_meta_slab_array(ac, "audio_config", audio_sec.size, num_layers, non_layer_bytes,
-                           max_layer_bytes, parsed.layer_offsets, parsed.layer_sizes, errors);
+    verify_meta_slab_array(ac,
+                           SlabArraySpec{
+                               .cfg_name = "audio_config",
+                               .section_size = audio_sec.size,
+                               .num_layers = num_layers,
+                               .non_layer_bytes = non_layer_bytes,
+                               .recorded_max_layer_bytes = max_layer_bytes,
+                           },
+                           parsed.layer_offsets, parsed.layer_sizes, errors);
     if (errors.size() == prev_err_count) {
         out_audio_meta = std::move(parsed);
     }
@@ -962,9 +986,15 @@ void verify_meta_audio(const nlohmann::json& doc, const SectionEntry& audio_sec,
 void verify_meta_vision_slabs(const nlohmann::json& vc, uint64_t section_size, uint64_t num_layers,
                               uint64_t non_layer_bytes, uint64_t recorded_max_layer_bytes,
                               VerifiedVisionMeta& parsed, std::vector<std::string>& errors) {
-    verify_meta_slab_array(vc, "vision_config", section_size, num_layers, non_layer_bytes,
-                           recorded_max_layer_bytes, parsed.layer_offsets, parsed.layer_sizes,
-                           errors);
+    verify_meta_slab_array(vc,
+                           SlabArraySpec{
+                               .cfg_name = "vision_config",
+                               .section_size = section_size,
+                               .num_layers = num_layers,
+                               .non_layer_bytes = non_layer_bytes,
+                               .recorded_max_layer_bytes = recorded_max_layer_bytes,
+                           },
+                           parsed.layer_offsets, parsed.layer_sizes, errors);
 }
 
 void verify_meta_vision_capability_and_modality(const nlohmann::json& doc,
@@ -1832,8 +1862,8 @@ Result<float> read_section_bf16_scalar(int fd, const SectionEntry& sec, const Wa
             std::format("{} scalar '{}' must be a 2-byte in-bounds BF16 tensor", label, desc.name));
     }
     uint16_t raw = 0U;
-    int err = 0;
-    if (!read_exact_pread(fd, std::as_writable_bytes(std::span<uint16_t, 1>(&raw, 1)).data(),
+    if (int err = 0;
+        !read_exact_pread(fd, std::as_writable_bytes(std::span<uint16_t, 1>(&raw, 1)).data(),
                           sizeof(raw), sec.offset + desc.data_offset, err)) {
         const std::string detail = (err != 0) ? std::strerror(err) : "unexpected EOF";
         return Result<float>::failure(

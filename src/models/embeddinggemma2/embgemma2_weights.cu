@@ -297,8 +297,8 @@ build_vision_layout(const WarpTensorIndex& index, const VisionMetaConfig& vcfg,
 
     src.layers.reserve(static_cast<size_t>(vcfg.num_layers));
     for (int l = 0; l < vcfg.num_layers; ++l) {
-        const uint64_t l_off = vcfg.layer_offsets[static_cast<size_t>(l)];
-        const uint64_t l_sz = vcfg.layer_sizes[static_cast<size_t>(l)];
+        const uint64_t l_off = vcfg.slabs.layer_offsets[static_cast<size_t>(l)];
+        const uint64_t l_sz = vcfg.slabs.layer_sizes[static_cast<size_t>(l)];
         uint64_t l_end = 0ULL;
         if ((l_off % kVisionAlignBytes) != 0ULL || l_sz == 0ULL ||
             !checked_add_u64(l_off, l_sz, l_end) || l_end > section_bytes) {
@@ -387,10 +387,10 @@ build_audio_layout(const WarpTensorIndex& index, const AudioMetaConfig& acfg,
     const auto ffn = static_cast<uint64_t>(acfg.intermediate_size);
     const auto out_proj = static_cast<uint64_t>(acfg.output_proj_dims);
     const auto out_dim = static_cast<uint64_t>(acfg.audio_out_dim);
-    const auto c0 = static_cast<uint64_t>(acfg.subsampling_c0);
-    const auto c1 = static_cast<uint64_t>(acfg.subsampling_c1);
-    const auto conv_k = static_cast<uint64_t>(acfg.conv_kernel_size);
-    const uint64_t sscp_in = c1 * (static_cast<uint64_t>(acfg.feature_size) / 4ULL);
+    const auto c0 = static_cast<uint64_t>(acfg.dsp.subsampling_c0);
+    const auto c1 = static_cast<uint64_t>(acfg.dsp.subsampling_c1);
+    const auto conv_k = static_cast<uint64_t>(acfg.dsp.conv_kernel_size);
+    const uint64_t sscp_in = c1 * (static_cast<uint64_t>(acfg.dsp.feature_size) / 4ULL);
 
     const std::array<uint64_t, 4U> c0_shape{c0, 1ULL, 3ULL, 3ULL};
     const std::array<uint64_t, 1U> n0_shape{c0};
@@ -446,8 +446,8 @@ build_audio_layout(const WarpTensorIndex& index, const AudioMetaConfig& acfg,
 
     src.layers.reserve(static_cast<size_t>(acfg.num_layers));
     for (int l = 0; l < acfg.num_layers; ++l) {
-        const uint64_t l_off = acfg.layer_offsets[static_cast<size_t>(l)];
-        const uint64_t l_sz = acfg.layer_sizes[static_cast<size_t>(l)];
+        const uint64_t l_off = acfg.slabs.layer_offsets[static_cast<size_t>(l)];
+        const uint64_t l_sz = acfg.slabs.layer_sizes[static_cast<size_t>(l)];
         uint64_t l_end = 0ULL;
         if ((l_off % kAudioAlignBytes) != 0ULL || l_sz == 0ULL ||
             !checked_add_u64(l_off, l_sz, l_end) || l_end > section_bytes) {
@@ -792,8 +792,8 @@ EmbeddingGemma2Weights::load(const EmbeddingGemma2Options& options) {
             first_global_layer = l;
         }
 
-        const uint64_t q_dim =
-            static_cast<uint64_t>(cfg.num_attention_heads) * static_cast<uint64_t>(lc.head_dim);
+        const uint64_t q_dim = static_cast<uint64_t>(cfg.attn.num_attention_heads) *
+                               static_cast<uint64_t>(lc.head_dim);
         const uint64_t kv_dim =
             static_cast<uint64_t>(lc.num_kv_heads) * static_cast<uint64_t>(lc.head_dim);
         const uint64_t qkv_dim = q_dim + (2ULL * kv_dim);
@@ -975,20 +975,20 @@ EmbeddingGemma2Weights::load(const EmbeddingGemma2Options& options) {
             .ffn_dim = ac.intermediate_size,
             .output_proj_dims = ac.output_proj_dims,
             .out_dim = ac.audio_out_dim,
-            .feature_size = ac.feature_size,
-            .subsampling_c0 = ac.subsampling_c0,
-            .subsampling_c1 = ac.subsampling_c1,
-            .conv_kernel_size = ac.conv_kernel_size,
-            .attention_chunk_size = ac.attention_chunk_size,
-            .attention_context_left = ac.attention_context_left,
-            .attention_context_right = ac.attention_context_right,
-            .max_mel_frames = ac.max_mel_frames,
-            .max_soft_tokens = ac.max_soft_tokens,
-            .attention_logit_cap = ac.attention_logit_cap,
-            .attention_invalid_logits_value = ac.attention_invalid_logits_value,
-            .gradient_clipping = ac.gradient_clipping,
-            .residual_weight = ac.residual_weight,
-            .rms_norm_eps = ac.rms_norm_eps,
+            .feature_size = ac.dsp.feature_size,
+            .subsampling_c0 = ac.dsp.subsampling_c0,
+            .subsampling_c1 = ac.dsp.subsampling_c1,
+            .conv_kernel_size = ac.dsp.conv_kernel_size,
+            .attention_chunk_size = ac.attn.chunk_size,
+            .attention_context_left = ac.attn.context_left,
+            .attention_context_right = ac.attn.context_right,
+            .max_mel_frames = ac.dsp.max_mel_frames,
+            .max_soft_tokens = ac.dsp.max_soft_tokens,
+            .attention_logit_cap = ac.attn.logit_cap,
+            .attention_invalid_logits_value = ac.attn.invalid_logits_value,
+            .gradient_clipping = ac.attn.gradient_clipping,
+            .residual_weight = ac.attn.residual_weight,
+            .rms_norm_eps = ac.attn.rms_norm_eps,
         };
         auto layout_res = build_audio_layout(index, ac, audio_sec->size);
         if (!layout_res.ok()) {
@@ -1038,17 +1038,17 @@ EmbeddingGemma2Weights::load(const EmbeddingGemma2Options& options) {
 
     // 6. Prepare non-paged attention dynamic SMEM attributes for SWA (HD=256) and Global (HD=512).
     out->swa_attn_cfg_ = attn::AttnNonPagedConfig{
-        .n_head = cfg.num_attention_heads,
-        .n_kv = cfg.swa_num_kv_heads,
-        .head_dim = cfg.swa_head_dim,
+        .n_head = cfg.attn.num_attention_heads,
+        .n_kv = cfg.attn.swa_num_kv_heads,
+        .head_dim = cfg.attn.swa_head_dim,
         .attn_scale = 1.0F,
         .mask = attn::AttnNonPagedMask::BidirectionalVarlen,
-        .window_size = cfg.sliding_window,
+        .window_size = cfg.attn.sliding_window,
     };
     out->global_attn_cfg_ = attn::AttnNonPagedConfig{
-        .n_head = cfg.num_attention_heads,
-        .n_kv = cfg.global_num_kv_heads,
-        .head_dim = cfg.global_head_dim,
+        .n_head = cfg.attn.num_attention_heads,
+        .n_kv = cfg.attn.global_num_kv_heads,
+        .head_dim = cfg.attn.global_head_dim,
         .attn_scale = 1.0F,
         .mask = attn::AttnNonPagedMask::BidirectionalVarlen,
         .window_size = 0,

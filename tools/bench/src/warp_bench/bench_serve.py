@@ -2495,6 +2495,23 @@ def _build_multimodal_payload(
     )
 
 
+_MULTIMODAL_MODEL_MIB_METRICS: tuple[tuple[str, str], ...] = (
+    ("warp_model_vram_vision_bytes", "vram_vision_mib"),
+    ("warp_model_pinned_vision_bytes", "pinned_vision_mib"),
+    ("warp_model_vram_audio_bytes", "vram_audio_mib"),
+    ("warp_model_pinned_audio_bytes", "pinned_audio_mib"),
+)
+
+
+def _collect_multimodal_model_mib(prom_text: str, model_id: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for prom_metric, field_name in _MULTIMODAL_MODEL_MIB_METRICS:
+        value = parse_prometheus_model_metric(prom_text, prom_metric, model_id)
+        if value is not None and value > 0.0:
+            out[field_name] = value / _BYTES_PER_MIB
+    return out
+
+
 def _merge_multimodal_telemetry_extras(
     extras: dict[str, int | float] | None,
     prom_before_text: str,
@@ -2540,22 +2557,7 @@ def _merge_multimodal_telemetry_extras(
     if borrow_us_d > 0.0:
         merged["encoder_borrow_ms"] = borrow_us_d / 1000.0
 
-    vram_vis = parse_prometheus_model_metric(prom_after_text, "warp_model_vram_vision_bytes", model_id)
-    if vram_vis is not None and vram_vis > 0.0:
-        merged["vram_vision_mib"] = vram_vis / _BYTES_PER_MIB
-
-    pinned_vis = parse_prometheus_model_metric(prom_after_text, "warp_model_pinned_vision_bytes", model_id)
-    if pinned_vis is not None and pinned_vis > 0.0:
-        merged["pinned_vision_mib"] = pinned_vis / _BYTES_PER_MIB
-
-    vram_aud = parse_prometheus_model_metric(prom_after_text, "warp_model_vram_audio_bytes", model_id)
-    if vram_aud is not None and vram_aud > 0.0:
-        merged["vram_audio_mib"] = vram_aud / _BYTES_PER_MIB
-
-    pinned_aud = parse_prometheus_model_metric(prom_after_text, "warp_model_pinned_audio_bytes", model_id)
-    if pinned_aud is not None and pinned_aud > 0.0:
-        merged["pinned_audio_mib"] = pinned_aud / _BYTES_PER_MIB
-
+    merged.update(_collect_multimodal_model_mib(prom_after_text, model_id))
     return merged or None
 
 
@@ -2735,6 +2737,19 @@ def render_l3_vs_l2_overhead(l2_doc: dict[str, Any], l3_doc: dict[str, Any]) -> 
     return "\n".join(rows), violations
 
 
+def _validate_serve_cases(config: ServeBenchConfig) -> None:
+    if config.cases is None:
+        return
+    if not config.cases or any(not tok.strip() for tok in config.cases):
+        raise ValueError("--cases must not contain empty entries")
+    if config.warp_bin is None or config.extra_model_paths:
+        return
+    coexist_requiring_extra = (L3_PPLX_COEXIST_CASE, *L3_EMBGEMMA2_EXTRA_CASES)
+    for case_name in config.cases:
+        if case_name in coexist_requiring_extra:
+            raise ValueError(f"--cases {case_name!r} with --warp-bin requires --extra-model-path")
+
+
 def _validate_serve_flags(config: ServeBenchConfig) -> None:
     if config.speculative is not None and config.speculative not in SPECULATIVE_MODES:
         valid = ", ".join(SPECULATIVE_MODES)
@@ -2743,14 +2758,7 @@ def _validate_serve_flags(config: ServeBenchConfig) -> None:
         raise ValueError(
             f"invalid --moe-vram-budget {config.moe_vram_budget!r} (expected integer bytes or KiB/MiB/GiB)"
         )
-    if config.cases is not None:
-        if not config.cases or any(not tok.strip() for tok in config.cases):
-            raise ValueError("--cases must not contain empty entries")
-        coexist_requiring_extra = (L3_PPLX_COEXIST_CASE, *L3_EMBGEMMA2_EXTRA_CASES)
-        if config.warp_bin is not None and not config.extra_model_paths:
-            for case_name in config.cases:
-                if case_name in coexist_requiring_extra:
-                    raise ValueError(f"--cases {case_name!r} with --warp-bin requires --extra-model-path")
+    _validate_serve_cases(config)
 
 
 def _validate_serve_config(config: ServeBenchConfig) -> None:
@@ -3913,26 +3921,32 @@ def _open_l3_monitor(config: ServeBenchConfig, meta: dict[str, Any]) -> NvmlMoni
     return NvmlMonitor.try_open(device_index=config.device_index, pci_bus_id=meta.get("pci_bus_id"))
 
 
+def _read_extra_model_id(extra_path: Path) -> str | None:
+    if not extra_path.is_file():
+        return None
+    try:
+        return read_warp_model_id(extra_path)
+    except (OSError, ValueError):
+        return None
+
+
+def _append_unique_coexist_id(found: list[str], candidate: str | None, primary_model_id: str) -> None:
+    if candidate and candidate != primary_model_id and candidate not in found:
+        found.append(candidate)
+
+
 async def _detect_coexist_models(
     client: KeepAliveHttpClient,
     config: ServeBenchConfig,
     primary_model_id: str,
 ) -> tuple[str, ...]:
     found: list[str] = []
-    if config.coexist_model_id and config.coexist_model_id != primary_model_id:
-        found.append(config.coexist_model_id)
+    _append_unique_coexist_id(found, config.coexist_model_id, primary_model_id)
     for extra_path in config.extra_model_paths:
-        if extra_path.is_file():
-            try:
-                detected = read_warp_model_id(extra_path)
-            except (OSError, ValueError):
-                detected = None
-            if detected and detected != primary_model_id and detected not in found:
-                found.append(detected)
-    if (config.extra_model_paths or config.coexist_model_id) and not found:
+        _append_unique_coexist_id(found, _read_extra_model_id(extra_path), primary_model_id)
+    if not found and (config.extra_model_paths or config.coexist_model_id):
         for mid in await _detect_model_ids_from_server(client):
-            if mid != primary_model_id and mid not in found:
-                found.append(mid)
+            _append_unique_coexist_id(found, mid, primary_model_id)
     return tuple(found)
 
 

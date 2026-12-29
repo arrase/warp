@@ -45,10 +45,7 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] scheduler::BackendRuntimeRefs runtime_refs() noexcept override;
     [[nodiscard]] scheduler::BackendOutputBuffers output_buffers() noexcept override;
     [[nodiscard]] scheduler::BackendMemoryStats memory_stats() const noexcept override;
-    [[nodiscard]] scheduler::VisionCapabilities vision_capabilities() const noexcept override;
-    [[nodiscard]] scheduler::AudioCapabilities audio_capabilities() const noexcept override;
-    [[nodiscard]] std::vector<std::pair<int32_t, int32_t>>
-    suffix_drafter_ignored_token_ranges() const override;
+    [[nodiscard]] scheduler::BackendMediaInfo media_info() const noexcept override;
     [[nodiscard]] warp_status_t
     encode_request_media(uint64_t request_id, std::span<const scheduler::MediaSpanDesc> media_spans,
                          scheduler::VisionMetrics& metrics_out, cudaStream_t stream) override;
@@ -57,39 +54,18 @@ class Gemma4_12bBackend final : public scheduler::PipeAModelBackend {
     [[nodiscard]] warp_status_t prepare_for_capture(int max_decode_rows, int max_kv_len,
                                                     cudaStream_t stream) override;
 
-    [[nodiscard]] int num_transformer_layers() const noexcept override {
-        return weights_->config().dims.num_hidden_layers;
-    }
-
     [[nodiscard]] warp_status_t forward_prefill_chunk(const scheduler::PrefillRunArgs& args,
                                                       uint16_t* d_final_norm_bf16_out,
                                                       bool compute_all_norm_rows,
                                                       cudaStream_t stream) override;
 
-    [[nodiscard]] warp_status_t forward_prefill_chunk_layers(const scheduler::PrefillRunArgs& args,
-                                                             int layer_begin, int layer_end,
-                                                             bool run_embed, bool run_final_norm,
-                                                             uint16_t* d_final_norm_bf16_out,
-                                                             bool compute_all_norm_rows,
-                                                             cudaStream_t stream) override;
-
     [[nodiscard]] warp_status_t forward_decode_batch(const scheduler::DecodeRunArgs& args,
                                                      float* d_logits_out,
                                                      cudaStream_t stream) override;
 
-    [[nodiscard]] warp_status_t forward_decode_batch_layers(const scheduler::DecodeRunArgs& args,
-                                                            int layer_begin, int layer_end,
-                                                            bool run_embed, bool run_final_norm,
-                                                            float* d_logits_out,
-                                                            cudaStream_t stream) override;
-
     [[nodiscard]] warp_status_t forward_lm_head_rows(const uint16_t* d_norm_bf16, int64_t rows,
                                                      float* d_logits_f32_out,
                                                      cudaStream_t stream) override;
-
-    [[nodiscard]] int lm_head_vocab_slices() const noexcept override {
-        return weights_->lm_head_vocab_slices();
-    }
 
     [[nodiscard]] warp_status_t forward_lm_head_rows_slice(const uint16_t* d_norm_bf16,
                                                            int64_t rows, int slice_idx,

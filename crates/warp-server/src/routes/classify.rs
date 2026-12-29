@@ -7,7 +7,6 @@ use axum::extract::State;
 use axum::extract::rejection::BytesRejection;
 use axum::response::{IntoResponse, Response};
 use http::{HeaderName, HeaderValue, StatusCode};
-use tokio::sync::OwnedSemaphorePermit;
 use warp_ffi::sys;
 use warp_security::{ApiError, map_body_or_json_rejection};
 use warp_tokenizer::TokenizerError;
@@ -17,9 +16,10 @@ use warp_tokenizer::qwen35::{
 };
 
 use crate::dto::{ClassifyResponse, ClassifyResultItemDto, ClassifyUsageDto, NoulProbabilitiesDto};
+use crate::routes::{ActiveRequestGuard, StreamBatchGuard};
 use crate::state::{
-    AppState, CancelHandle, ClassifySubmitParams, EventFields, LoadedClassifyModel,
-    ModelLookupError, ReceivedEvent, map_warp_error,
+    AppState, ClassifySubmitParams, EventFields, LoadedClassifyModel, ModelLookupError,
+    ReceivedEvent, map_warp_error,
 };
 
 const ROUTE_CLASSIFY: &str = "/v1/classify";
@@ -107,84 +107,6 @@ fn parse_classify_http_request(raw_bytes: &[u8]) -> Result<ParsedClassifyHttpReq
         mode,
         request,
     })
-}
-
-struct ClassifyRequestGuard {
-    state: Arc<AppState>,
-    permit: Option<OwnedSemaphorePermit>,
-    request_start: Instant,
-    recorded: bool,
-}
-
-impl ClassifyRequestGuard {
-    fn new(state: Arc<AppState>, permit: OwnedSemaphorePermit, request_start: Instant) -> Self {
-        state.metrics.inc_active_requests();
-        Self {
-            state,
-            permit: Some(permit),
-            request_start,
-            recorded: false,
-        }
-    }
-
-    fn finish(mut self) {
-        self.state
-            .metrics
-            .record_e2e(self.request_start.elapsed().as_secs_f64());
-        self.recorded = true;
-        self.state.metrics.dec_active_requests();
-        let _ = self.permit.take();
-    }
-}
-
-impl Drop for ClassifyRequestGuard {
-    fn drop(&mut self) {
-        if !self.recorded {
-            self.recorded = true;
-            self.state.metrics.dec_active_requests();
-            let _ = self.permit.take();
-        }
-    }
-}
-
-struct ClassifyBatchGuard {
-    state: Arc<AppState>,
-    request_id: u64,
-    cancel_handle: Option<CancelHandle>,
-    finished: bool,
-}
-
-impl ClassifyBatchGuard {
-    fn new(state: Arc<AppState>, request_id: u64, cancel_handle: CancelHandle) -> Self {
-        Self {
-            state,
-            request_id,
-            cancel_handle: Some(cancel_handle),
-            finished: false,
-        }
-    }
-
-    fn mark_finished(&mut self) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-        if let Some(handle) = self.cancel_handle.as_mut() {
-            handle.disarm();
-        }
-        let _ = self.cancel_handle.take();
-        self.state.backend.unregister_stream(self.request_id);
-    }
-}
-
-impl Drop for ClassifyBatchGuard {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.finished = true;
-            drop(self.cancel_handle.take());
-            self.state.backend.unregister_stream(self.request_id);
-        }
-    }
 }
 
 struct PackedBatch {
@@ -382,7 +304,7 @@ async fn handle_classify(
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::capacity_exceeded("Server concurrency capacity exceeded"))?;
-    let req_guard = ClassifyRequestGuard::new(Arc::clone(&state), permit, request_start);
+    let req_guard = ActiveRequestGuard::new(Arc::clone(&state), Some(permit), request_start);
 
     let question_keys: Vec<String> = parsed
         .request
@@ -454,7 +376,7 @@ async fn execute_classify_batch(
     };
 
     let (mut rx, cancel_handle) = state.backend.register_and_submit_classify(submit_params)?;
-    let mut guard = ClassifyBatchGuard::new(Arc::clone(state), request_id, cancel_handle);
+    let mut guard = StreamBatchGuard::new(Arc::clone(state), request_id, cancel_handle, false);
 
     let temperature = model.encoder.temperature();
     let mut received_count = 0usize;

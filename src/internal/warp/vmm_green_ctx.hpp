@@ -69,14 +69,15 @@ struct GreenCtxSmGroupParams {
 };
 
 struct GreenCtxDevResource {
-    GreenCtxResourceType type = GreenCtxResourceType::Invalid;
-    std::array<uint8_t, 92U> opaque_padding{};
     union Payload {
         GreenCtxSmResource sm;
         GreenCtxWorkqueueConfigResource wq_config;
-        std::array<uint8_t, 40U> raw_bytes;
-        constexpr Payload() noexcept : raw_bytes{} {}
-    } payload;
+        std::array<uint8_t, 40U> raw_bytes{};
+    };
+
+    GreenCtxResourceType type = GreenCtxResourceType::Invalid;
+    std::array<uint8_t, 92U> opaque_padding{};
+    Payload payload;
     GreenCtxDevResource* next_resource = nullptr;
 };
 
@@ -153,11 +154,18 @@ class GreenCtxPartition {
     struct PrivateTag {};
 
   public:
-    GreenCtxPartition(PrivateTag, const GreenCtxDriverOps& ops, int device_index,
-                      uint32_t total_sms, uint32_t sm_alignment, uint32_t p0_sms,
-                      uint32_t backfill_sms, uint32_t remainder_sms, uint32_t wq_concurrency_limit,
-                      uint32_t primary_wq_concurrency_limit, GreenCtxHandle p0_ctx,
-                      GreenCtxHandle backfill_ctx) noexcept;
+    struct InitParams {
+        GreenCtxDriverOps ops{};
+        int device_index = 0;
+        GreenCtxPartitionPlan plan{};
+        uint32_t actual_p0_sms = 0U;
+        uint32_t actual_backfill_sms = 0U;
+        uint32_t actual_remainder_sms = 0U;
+        GreenCtxHandle p0_ctx = nullptr;
+        GreenCtxHandle backfill_ctx = nullptr;
+    };
+
+    GreenCtxPartition(PrivateTag, const InitParams& params) noexcept;
 
     [[nodiscard]] static VmmOutcome<std::unique_ptr<GreenCtxPartition>>
     create(const GreenCtxDriverOps& ops, const GreenCtxPartitionConfig& config = {});
